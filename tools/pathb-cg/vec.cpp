@@ -1843,11 +1843,12 @@ struct Vectorizer {
           break;
         }
         Ref a = value(i.a, W);
-        if (nb == 2 && i.size == 1) r = i.sign ? vec(VSar, W, vec(VShl, W, a, 0, 8), 0, 8) : vec(VAnd, W, a, fixed(2, 0xff));
+        // (the range of a says that the bytes above are already those of the extension: a minimum of bytes, say, or a cast of a cast)
+        const bool fits = i.size < 4 && within(range(i.a), i.size, i.sign);
+        if (nb == 2 && i.size == 1 && !fits) r = i.sign ? vec(VSar, W, vec(VShl, W, a, 0, 8), 0, 8) : vec(VAnd, W, a, fixed(2, 0xff));
         else if (nb < 4) r = a;
         else {
-          if (i.size < 4 && !i.sign) a = vec(VAnd, W, a, fixed(4, i.size == 1 ? 0xff : 0xffff));
-          else if (i.size < 4) a = vec(VSar, W, vec(VShl, W, a, 0, 32 - 8 * i.size), 0, 32 - 8 * i.size);
+          if (i.size < 4 && !fits) a = i.sign ? vec(VSar, W, vec(VShl, W, a, 0, 32 - 8 * i.size), 0, 32 - 8 * i.size) : vec(VAnd, W, a, fixed(4, i.size == 1 ? 0xff : 0xffff));
           r = widen(a, 4, width(e), i.sign);
         }
         break;
