@@ -316,6 +316,7 @@ jobs:
               tests/qbe-as/run.sh
               tests/pathb-cg/cross.sh arm64
               tests/pathb-jit/all.sh
+              bash tests/pathb-fpatch/run.sh   # --patch-state: its arm64 assembler, flags and hidden-result thunks
               if [ "$GCC_BACKEND" = 1 ]; then NFCXX_BACKEND=gcc tests/run.sh; fi
               tests/lib/run.sh
               tests/target/run.sh
