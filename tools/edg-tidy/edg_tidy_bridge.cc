@@ -1075,6 +1075,8 @@ static a_boolean tidy_is_signed_char(a_type_ptr t) {
 }
 
 /* bugprone-signed-char-misuse: `e` is being stored into a wider integer. */
+static std::string tidy_quoted_type(a_type_ptr t);
+
 static void tidy_check_signed_char_store(an_expr_node_ptr e) {
   if (e == NULL || e->kind != enk_operation || e->variant.operation.kind != eok_cast) return;
   an_expr_node_ptr in = e->variant.operation.operands;
@@ -1084,8 +1086,9 @@ static void tidy_check_signed_char_store(an_expr_node_ptr e) {
       tidy_as_written(e) == e) {
     return;
   }
-  tidy_report(&in->expr_range.start, "bugprone-signed-char-misuse",
-              "'signed char' to wider integer conversion; consider casting to 'unsigned char' first");
+  const std::string msg = "'signed char' to " + tidy_quoted_type(e->type) +
+                          " conversion; consider casting to 'unsigned char' first.";
+  tidy_report(&in->expr_range.start, "bugprone-signed-char-misuse", msg.c_str());
 }
 
 static void tidy_check_wave6_operation(an_expr_node_ptr expr) {
@@ -1595,9 +1598,47 @@ static void tidy_check_wave8_operation(an_expr_node_ptr expr) {
   }
 }
 
+/* Whether evaluating `e` calls something that may throw, or a throwing `new`. */
+static a_boolean tidy_initializer_may_throw(an_expr_node_ptr e, int depth) {
+  if (e == NULL || depth > 16) return FALSE;
+  if (e->kind == enk_object_lifetime) return tidy_initializer_may_throw(e->variant.object_lifetime.expr, depth + 1);
+  if (e->kind == enk_new_delete) return !e->variant.new_delete->placement_new;
+  if (e->kind == enk_routine) return FALSE;
+  if (e->kind != enk_operation) return FALSE;
+  an_expr_node_ptr o = e->variant.operation.operands;
+  if (e->variant.operation.kind == eok_call && o != NULL && o->kind == enk_routine) {
+    a_routine_ptr r = o->variant.routine.ptr;
+    a_type_ptr ft = r != NULL ? skip_typerefs(r->type) : NULL;
+    if (ft != NULL && !r->compiler_generated && !r->is_declared_constexpr &&
+        ft->variant.routine.extra_info->exception_specification == NULL) {
+      return TRUE;
+    }
+  }
+  for (; o != NULL; o = o->next) {
+    if (tidy_initializer_may_throw(o, depth + 1)) return TRUE;
+  }
+  return FALSE;
+}
+
+static void tidy_report_static_throw(a_variable_ptr v) {
+  const char *name = tidy_name(&v->source_corresp);
+  char msg[256];
+  snprintf(msg, sizeof(msg),
+           "initialization of '%s' with %s storage duration may throw an exception that cannot be caught",
+           name ? name : "?", v->is_thread_local ? "thread_local" : "static");
+  a_source_position start = v->source_corresp.decl_position;
+  tidy_report(&start, "bugprone-throwing-static-initialization", msg);
+}
+
 /* A namespace-scope object built by a constructor at run time. */
 static void tidy_check_static_object(a_variable_ptr v) {
   if (v->compiler_generated || v->storage_class == sc_extern || v->is_constexpr) return;
+  if (v->init_kind == initk_dynamic && v->initializer.dynamic != NULL &&
+      v->initializer.dynamic->kind == dik_expression &&
+      tidy_initializer_may_throw(v->initializer.dynamic->variant.expression, 0)) {
+    tidy_report_static_throw(v);
+    return;
+  }
   a_type_ptr t = skip_typerefs(v->type);
   if (t->kind != tk_class && t->kind != tk_struct) return;
   if (v->init_kind != initk_dynamic || v->initializer.dynamic == NULL ||
@@ -1610,12 +1651,7 @@ static void tidy_check_static_object(a_variable_ptr v) {
               "static objects are disallowed; if possible, use a constexpr constructor instead");
   a_type_ptr ft = skip_typerefs(ctor->type);
   if (!ctor->compiler_generated && ft->variant.routine.extra_info->exception_specification == NULL) {
-    const char *name = tidy_name(&v->source_corresp);
-    char msg[256];
-    snprintf(msg, sizeof(msg),
-             "initialization of '%s' with static storage duration may throw an exception that cannot be caught",
-             name ? name : "?");
-    tidy_report(&start, "bugprone-throwing-static-initialization", msg);
+    tidy_report_static_throw(v);
   }
 }
 

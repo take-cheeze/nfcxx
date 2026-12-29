@@ -2857,13 +2857,53 @@ void check_wave4_rules(const SourceBuffer &buf,
       }
     }
 
-    /* 36. cert-err34-c: atoi / atol / atoll / atof */
-    if (do_err34 && (t.is_id("atoi") || t.is_id("atol") || t.is_id("atoll") || t.is_id("atof")) &&
-        i + 1 < n && toks[i + 1].kind == EDG_TOK_LPAREN &&
+    /* 36. cert-err34-c: atoi and friends, and `scanf` reading a number */
+    if (do_err34 && t.kind == EDG_TOK_IDENTIFIER && i + 1 < n && toks[i + 1].kind == EDG_TOK_LPAREN &&
         (i == 0 || (toks[i - 1].kind != EDG_TOK_DOT && toks[i - 1].kind != EDG_TOK_ARROW))) {
-      out.push_back({buf.path, t.line, t.col, "cert-err34-c",
-                     "'" + t.text + "' used to convert a string to a number, but function will not report conversion errors; consider using 'strtol'/'strtod' instead",
-                     {}, false});
+      std::string what, instead;
+      if (t.text == "atoi" || t.text == "atol") {
+        what = "an integer value", instead = "strtol";
+      } else if (t.text == "atoll") {
+        what = "an integer value", instead = "strtoll";
+      } else if (t.text == "atof") {
+        what = "a floating-point value", instead = "strtod";
+      } else if (t.text == "scanf" || t.text == "sscanf" || t.text == "fscanf" || t.text == "vscanf" ||
+                 t.text == "vsscanf" || t.text == "vfscanf") {
+        /* The format is the first string literal of the call that has a `%`. */
+        const size_t close = find_matching(toks, i + 1);
+        std::string format;
+        for (size_t k = i + 2; close != std::string::npos && k < close && format.empty(); ++k) {
+          if (toks[k].kind == EDG_TOK_STRING && toks[k].text.find('%') != std::string::npos) format = toks[k].text;
+        }
+        for (size_t p = format.find('%'); p != std::string::npos && what.empty(); p = format.find('%', p + 1)) {
+          size_t q = p + 1;
+          if (q < format.size() && format[q] == '%') { p = q; continue; }
+          const bool skipped = q < format.size() && format[q] == '*';
+          while (q < format.size() && (format[q] == '*' || isdigit((unsigned char)format[q]))) ++q;
+          std::string size;
+          while (q < format.size() && strchr("hljztL", format[q]) != nullptr) size += format[q++];
+          if (skipped || q >= format.size()) continue;
+          const bool wide = size == "ll" || size == "j";
+          if (strchr("di", format[q]) != nullptr) {
+            what = "an integer value", instead = wide ? "strtoll" : "strtol";
+          } else if (strchr("uoxX", format[q]) != nullptr) {
+            what = "an unsigned integer value", instead = wide ? "strtoull" : "strtoul";
+          } else if (strchr("aAeEfFgG", format[q]) != nullptr) {
+            what = "a floating-point value", instead = size == "L" ? "strtold" : size == "l" ? "strtod" : "strtof";
+          }
+        }
+      }
+      if (!what.empty()) {
+        size_t from = i;
+        if (from > 0 && toks[from - 1].kind == EDG_TOK_COLON_COLON) {
+          from -= from > 1 && toks[from - 2].is_id("std") ? 2 : 1;
+        }
+        out.push_back({buf.path, toks[from].line, toks[from].col, "cert-err34-c",
+                       "'" + t.text + "' used to convert a string to " + what +
+                           ", but function will not report conversion errors; consider using '" + instead +
+                           "' instead",
+                       {}, false});
+      }
     }
 
     /* 37. cert-flp30-c: a floating-point induction variable, in a `for` whose
@@ -3098,9 +3138,11 @@ void check_wave5_rules(const SourceBuffer &buf,
       }
     }
 
+    size_t first_arg = i + 2;
+    while (kind(first_arg) == EDG_TOK_LPAREN) ++first_arg;
     if (do_cancel && t.is_id("pthread_setcanceltype") && kind(i + 1) == EDG_TOK_LPAREN &&
-        id(i + 2, "PTHREAD_CANCEL_ASYNCHRONOUS")) {
-      report(t, "concurrency-thread-canceltype-asynchronous",
+        id(first_arg, "PTHREAD_CANCEL_ASYNCHRONOUS")) {
+      report(i > 0 && kind(i - 1) == EDG_TOK_COLON_COLON ? toks[i - 1] : t, "concurrency-thread-canceltype-asynchronous",
              "the cancel type for a pthread should not be 'PTHREAD_CANCEL_ASYNCHRONOUS'");
     }
 
