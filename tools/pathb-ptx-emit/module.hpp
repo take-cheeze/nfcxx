@@ -1,5 +1,5 @@
 // The module level of scripts/pathb-ptx-emit.rb's emit_module (phase 3 of the port): the classification of the IR's
-// top-level forms, the kernel selection, the functions kept (reachable from the kernels), the recursion check, the
+// top-level forms, the kernel selection, the functions kept (reachable from the kernels), the
 // module's declarations and the call order. The per-function lowering (Fn#compile) is not ported: plan_module stops
 // where the Ruby would compile the functions.
 #pragma once

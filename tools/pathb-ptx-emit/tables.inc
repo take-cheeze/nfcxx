@@ -163,5 +163,6 @@ static const KvAtomic ATOMICS[] = {
   {"__nfcxx_atomic_umax_l", "max", "u64"},
   {"__nfcxx_atomic_umin_l", "min", "u64"},
   {"__nfcxx_atomic_exch_l", "exch", "b64"},
+  {"__nfcxx_atomic_cas_l", "cas", "b64"},
 };
-static const size_t ATOMICS_N = 16;
+static const size_t ATOMICS_N = 17;

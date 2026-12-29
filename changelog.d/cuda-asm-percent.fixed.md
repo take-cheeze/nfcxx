@@ -1,0 +1,1 @@
+- CUDA device code: `%%` in an inline `asm` with operands reached the PTX as two characters (`%%smid`).

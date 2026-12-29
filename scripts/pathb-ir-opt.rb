@@ -724,7 +724,7 @@ def form_refusal(fn, name)
   scan.call(body)
   return "frame address" if facts[:frame]
   return "printf" if facts[:printf]
-  return "recursion" if facts[:self]
+  return "recursion" if facts[:self] || ($inline_cycles && $inline_cycles[name])
   # goto and label are inlined: expand_call gives each copy's labels a suffix of its own (subst)
   return "work-group static" if fn.any? { |f| head(f) == "slot" && contains_wgs?(f) }
   rets = facts[:rets]
@@ -1389,9 +1389,73 @@ def inline_unit(name)
   u.include?(",") ? "*" : u
 end
 
+# The functions of the module that are in a call cycle (name => true): a function is in one when it is reachable from its
+# own callees. Inlining a member of a cycle into another never ends: a recursive-descent parser whose
+# parse_ternary reaches itself through parse_unary grew to 53 MB of IR in one function at --max-depth.
+def cycle_functions(fns)
+  by_ref = {}
+  fns.each_key { |name| by_ref["&\"#{name}\""] = name }
+  refs = {}
+  fns.each do |name, fn|
+    found = {}
+    stack = [fn]
+    until stack.empty?
+      x = stack.pop
+      # a direct call only: an address that is only taken (a callback a function registers) is not a call of it
+      callee = x[0] == "call" && by_ref[x[2]]
+      found[callee] = true if callee
+      x.each { |y| stack << y if y.is_a?(Array) }
+    end
+    refs[name] = found.keys
+  end
+  # Tarjan's strongly connected components, with its own stack (call chains are long)
+  index = {}
+  low = {}
+  path = []
+  on_path = {}
+  cycle = {}
+  refs.each_key do |root|
+    next if index[root]
+    work = [[root, 0]]
+    index[root] = low[root] = index.size
+    path << root
+    on_path[root] = true
+    until work.empty?
+      frame = work.last
+      v = frame[0]
+      w = refs[v][frame[1]]
+      if w
+        frame[1] += 1
+        if !index[w]
+          index[w] = low[w] = index.size
+          path << w
+          on_path[w] = true
+          work << [w, 0]
+        elsif on_path[w] && index[w] < low[v]
+          low[v] = index[w]
+        end
+        next
+      end
+      work.pop
+      low[work.last[0]] = low[v] if !work.empty? && low[v] < low[work.last[0]]
+      next unless low[v] == index[v]
+      members = []
+      loop do
+        m = path.pop
+        on_path.delete(m)
+        members << m
+        break if m == v
+      end
+      members.each { |m| cycle[m] = true } if members.size > 1 || refs[v].include?(v)
+    end
+  end
+  cycle
+end
+
 def inline_pass(forms, max_depth, report)
   fns = {}
   forms.each { |f| fns[unq(f[1])] = f if head(f) == "function" }
+  $inline_cycles = cycle_functions(fns)
   $eh_defs_names = fns
   $eh_bad = forms.any? { |f| head(f) == "function" && f.any? { |x| head(x) == "eh-spec" } } ? throwing_functions(forms) : {}
   $big_callers = $device_module ? big_callers(fns) : {}
