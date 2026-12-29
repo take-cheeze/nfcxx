@@ -879,7 +879,19 @@ if borrow_gate == 1
     checker.insert(2, "--assume-calls", "--effects", File.join(ROOT, "scripts", "pathb-optional.effects"))
   end
   checker_err = File.join(tmp, "borrowck.err")
+  began = Time.now
   crc = tmo_status(timeout_s, *checker, out: checker_out, err: checker_err)
+  # CRuby runs the checker 2 to 3 times as long as its native build, which nothing makes on its own: said where that cost something
+  # (NFCXX_BORROWCK_NOTES=1: wherever it happens).
+  cruby = ENV["NFCXX_MRB_BACKEND"].to_s != "ruby" && ENV["NFCXX_PATHB_BORROWCK_BACKEND"].to_s != "ruby" && ENV["MRB"].to_s.empty?
+  if cruby && (ENV["NFCXX_BORROWCK_NOTES"] == "1" || (!warn_only && Time.now - began >= 10))
+    native = begin
+      NfcxxMrbbc.mrb_exe(checker.find { |a| a.end_with?("pathb-borrowck.rb") })
+    rescue NfcxxMrbbc::Unavailable
+      nil
+    end
+    warn("pathb-cc: #{src}: borrow check ran under CRuby, which is slower: run scripts/setup-mrbbc-scripts.rb --script=pathb-borrowck") unless native
+  end
   if crc == 124
     not_checked.call("the checker ran over #{timeout_s} s (--timeout) and was stopped")
     exit 0

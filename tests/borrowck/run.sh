@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # -fborrowck (the driver's flag; scripts/pathb-cc.rb --borrow-gate, docs/notes/pathb-borrowck.md, "Driver").
 # The checker runs before each Path B compile and ends the build on a lifetime error; a refused construct is a note,
-# and the program is built unchecked. Without the flag nothing changes. The compile cache keeps checked objects apart.
+# and the program is built unchecked. A C++ source built without the flag is checked as with -fborrowck=warn.
+# The compile cache keeps checked objects apart.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 nfcxx=./nfcxx
@@ -23,10 +24,25 @@ elif grep -q 'use-after-scope: x' "$tmp/err"; then ok "dangling pointer fails th
 if $nfcxx -fborrowck "$cases/uninit.cpp" -o "$tmp/uninit" 2>"$tmp/err"; then bad "uninitialized read was built"
 elif grep -q 'uninitialized: x' "$tmp/err"; then ok "uninitialized read fails the build"; else bad "uninitialized read: no diagnostic"; cat "$tmp/err"; fi
 
-# 4. The same dangling pointer builds without the flag (unchanged behaviour), and -fno-borrowck builds it too.
-if $nfcxx "$cases/dangle.cpp" -o "$tmp/dangle_off" 2>/dev/null && $nfcxx -fno-borrowck "$cases/dangle.cpp" -o "$tmp/dangle_no" 2>/dev/null; then
-  ok "without the flag, and with -fno-borrowck, the program builds"
-else bad "default build of dangle.cpp failed"; fi
+# 4. Without a flag a C++ source gets a warning and builds; -fno-borrowck and NFCXX_BORROWCK=0 say nothing, nor does a C source.
+if env -u NFCXX_BORROWCK $nfcxx "$cases/dangle.cpp" -o "$tmp/dangle_def" 2>"$tmp/err" && grep -q 'warning: borrow check' "$tmp/err"; then
+  ok "a C++ source is checked by default, with a warning"
+else bad "default build of dangle.cpp"; cat "$tmp/err"; fi
+printf 'int main(void) { int *p; { int x = 1; p = &x; } return *p; }\n' >"$tmp/dangle.c"
+for how in "-fno-borrowck $cases/dangle.cpp" "$tmp/dangle.c"; do
+  if env -u NFCXX_BORROWCK $nfcxx $how -o "$tmp/dangle_off" 2>"$tmp/err" && ! grep -q 'borrow check' "$tmp/err"; then ok "not checked: ${how##*/}"
+  else bad "checked: $how"; cat "$tmp/err"; fi
+done
+if NFCXX_BORROWCK=0 $nfcxx "$cases/dangle.cpp" -o "$tmp/dangle_env" 2>"$tmp/err" && ! grep -q 'borrow check' "$tmp/err"; then ok "NFCXX_BORROWCK=0 turns it off"
+else bad "NFCXX_BORROWCK=0"; cat "$tmp/err"; fi
+# NFCXX_BORROWCK_NOTES=1 names a checker that runs under CRuby.
+if NFCXX_BORROWCK_NOTES=1 NFCXX_MRB_BACKEND=auto $nfcxx -fborrowck -c "$cases/ok.cpp" -o "$tmp/note.o" 2>"$tmp/err"; then
+  if [ -n "$(ruby scripts/mrb.rb --which scripts/pathb-borrowck.rb)" ]; then
+    grep -q 'ran under CRuby' "$tmp/err" && bad "a CRuby note with a native checker" || ok "no CRuby note with a native checker"
+  else
+    grep -q 'ran under CRuby' "$tmp/err" && ok "a checker under CRuby is named" || { bad "no CRuby note"; cat "$tmp/err"; }
+  fi
+else bad "ok.cpp"; cat "$tmp/err"; fi
 
 # 5. The -c route checks each compile: the separate object fails, the program with no error builds.
 if $nfcxx -fborrowck -c "$cases/dangle.cpp" -o "$tmp/dangle.o" 2>"$tmp/err"; then bad "-c of dangling pointer was built"
