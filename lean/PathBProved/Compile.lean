@@ -77,6 +77,33 @@ def compileVal (m : Slots) (next x : Nat) : Src.LetVal → Option (List Op × Sl
     match m.findAll args with
     | some ss => some ([.extern next name ss], (x, next) :: m, next + 1)
     | none => none
+  | .apply f args =>
+    match m.find f, m.findArgs args with
+    | some sf, some ss => some ([.apply next sf ss], (x, next) :: m, next + 1)
+    | _, _ => none
+  | .beqVia i a b =>
+    match m.find i, m.find a, m.find b with
+    | some si, some sa, some sb => some ([.beqVia next si sa sb], (x, next) :: m, next + 1)
+    | _, _, _ => none
+  | .unit => some ([.unit next], (x, next) :: m, next + 1)
+  | .isZero a =>
+    match m.find a with
+    | some sa => some ([.const next 0, .bin .eq (next + 1) sa next], (x, next + 1) :: m, next + 2)
+    | none => none
+  | .neg v =>
+    if v.isNeg then none
+    else
+      match compileVal m next x v with
+      | some (ops, (y, s) :: _, n1) =>
+        -- The comparison is one operation into the next free slot; then the constant 1 and the difference.
+        if y = x ∧ s = next ∧ n1 = next + 1 then
+          some (ops ++ [.const (next + 1) 1, .bin .sub (next + 2) (next + 1) next], (x, next + 2) :: m, next + 3)
+        else none
+      | _ => none
+  | .over f arity caps rest =>
+    match m.findArgs caps, m.findArgs rest with
+    | some cs, some rs => some ([.papc (next + 1) f arity cs, .apply next (next + 1) rs], (x, next) :: m, next + 2)
+    | _, _ => none
 
 /-- The fields `j`, `j + 1`, ... of the value in slot `d`, into fresh slots bound to `ps`. -/
 def bindFields (d : Nat) : List Nat → Nat → Slots → Nat → List Op × Slots × Nat

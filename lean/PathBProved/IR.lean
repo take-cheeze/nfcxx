@@ -57,6 +57,30 @@ def Val.asNat : Val → Option Nat
   | .nat n => some n
   | _ => none
 
+/-- What applying a value to arguments gives (`leanrt_apply_own`), `call` being what a function of the module
+returns. A closure that still needs more arguments than it is given is a closure over those it has and those it is
+given; one that is given what it needs is called; one that is given more is called on what it needs (nothing, for
+a closure of a function without parameters), and what it returns is applied to the rest. A value that is no
+closure is stuck. `fuel` bounds the number of calls: a use gives one more than the number of arguments, which is
+enough when every call but one takes an argument; past it the meaning is stuck. -/
+def Val.apply (call : Nat → List (Option Val) → Option Val) : Nat → Val → List (Option Val) → Option Val
+  | fuel + 1, .clo f arity caps, args =>
+    if caps.length + args.length < arity then some (.clo f arity (caps ++ args))
+    else
+      match call f (caps ++ args.take (arity - caps.length)) with
+      | some v =>
+        if caps.length + args.length = arity then some v
+        else Val.apply call fuel v (args.drop (arity - caps.length))
+      | none => none
+  | _, _, _ => none
+
+/-- `(extern D "leanrt_beq_via" I A B)`: `a == b` through the `DecidableEq` instance in `I`. An instance that is a
+closure is applied to the two; for any other the helper decides by itself (`prim`). -/
+def Val.beqVia (call : Nat → List (Option Val) → Option Val) (prim : Prim) (inst a b : Val) : Option Val :=
+  match inst with
+  | .clo .. => Val.apply call 2 inst [some a, some b]
+  | _ => prim "leanrt_beq_via" [inst, a, b]
+
 /-- The two-operand operations of the dump: `(add D A B)` and the like. -/
 inductive BinOp where
   | add | sub | mul | div | mod | eq | lt
@@ -106,6 +130,12 @@ inductive Op where
   | str (d : Nat) (s : String)
   /-- `(extern D "NAME" ARGS...)`: a helper of the runtime on the slots `ARGS`. -/
   | extern (d : Nat) (name : String) (args : List Nat)
+  /-- `(apply D FN ARGS...)`: the value in slot `FN`, a closure, on the slots `ARGS`; `none` is `-1`. -/
+  | apply (d fn : Nat) (args : List (Option Nat))
+  /-- `(extern D "leanrt_beq_via" I A B)` -/
+  | beqVia (d i a b : Nat)
+  /-- `(const D 0 unit)`: the value of `Unit`. -/
+  | unit (d : Nat)
   /-- `(switch D (body (case K OPS...)... (default OPS...)))` -/
   | switch (d : Nat) (arms : Arms) (dflt : Ops)
   /-- `(switch D (body (case K OPS...)... (default (unreachable))))` -/
@@ -181,6 +211,9 @@ def Ops.lines : Ops → List String
   | .cons (.ctag d s) k => s!"(ctag {d} {s})" :: k.lines
   | .cons (.str d str) k => s!"(str {d} \"{escapeStr str}\")" :: k.lines
   | .cons (.extern d name args) k => s!"(extern {d} \"{name}\" {joinNats args})" :: k.lines
+  | .cons (.apply d fn args) k => s!"(apply {d} {fn} {joinArgs args})" :: k.lines
+  | .cons (.beqVia d i a b) k => s!"(extern {d} \"leanrt_beq_via\" {i} {a} {b})" :: k.lines
+  | .cons (.unit d) k => s!"(const {d} 0 unit)" :: k.lines
   | .cons (.switch d arms dflt) k =>
     arms.lines s!"(switch {d} (body" ++ (") (default" :: dflt.lines) ++ (")))" :: k.lines)
   | .cons (.switchX d arms) k => arms.lines s!"(switch {d} (body" ++ (") (default (unreachable))))" :: k.lines)
@@ -296,6 +329,21 @@ def Ops.exec (ext : Nat → List (Option Val) → Option Val) (prim : Prim) : Op
       | some t => k.exec ext prim L (r.set d (some (.nat t)))
       | none => none
     | none => none
+  | .cons (.apply d fn args) k, L, r =>
+    match r fn, r.readArgs args with
+    | some fv, some vs =>
+      match Val.apply ext (vs.length + 1) fv vs with
+      | some v => k.exec ext prim L (r.set d (some v))
+      | none => none
+    | _, _ => none
+  | .cons (.beqVia d i a b) k, L, r =>
+    match r i, r a, r b with
+    | some iv, some x, some y =>
+      match Val.beqVia ext prim iv x y with
+      | some v => k.exec ext prim L (r.set d (some v))
+      | none => none
+    | _, _, _ => none
+  | .cons (.unit d) k, L, r => k.exec ext prim L (r.set d (some (.nat 0)))
   | .cons (.switch d arms dflt) _, L, r =>
     match r d with
     | some (.nat v) => arms.exec ext prim L v (dflt.exec ext prim L r) r

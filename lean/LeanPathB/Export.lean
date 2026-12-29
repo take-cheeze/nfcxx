@@ -2823,6 +2823,18 @@ private def instParams (decls : Array Decl) (roots : Array Name) : Std.HashMap (
   if changed then return {}
   return table
 
+/-- What `emitFun` takes a parameter of type `t` for, as `LeanPathB/Proved.lean` is told it: the same tests, in the
+same order, as at the head of `emitFun`. -/
+private def provedParamKind (t : Expr) : Proved.PKind :=
+  if isExceptBindType t then .exceptBind
+  else if isExceptPureType t then .exceptPure
+  else if t.getAppFn.isConstOf ``MonadExcept || t.getAppFn.isConstOf ``MonadExceptOf then .monadExcept
+  else if t.getAppFn.isConstOf ``MonadState || t.getAppFn.isConstOf ``MonadStateOf then .stateT
+  else if isStateMBindType t || isStateMPureType t then .stateT
+  else if t.getAppArgs.any (fun a => a.getAppFn.isConstOf ``StateT || a.getAppFn.isConstOf ``StateM) &&
+      (t.getAppFn.isConstOf ``Bind || t.getAppFn.isConstOf ``Pure || t.getAppFn.isConstOf ``Monad) then .stateT
+  else .plain
+
 /-- Lower one compiled `Decl` to a `(fun ...)` form. `calls` resolves unit
 references (including synthetic IO wrappers) to dump indices and arities. -/
 private def emitFun (calls : Name → Option (Nat × Nat)) (known : Nat → Option Name) (d : Decl) : ExportM String := do
@@ -3304,9 +3316,10 @@ partial def exportLeanPathB (names : Array Name) (out : System.FilePath) (attemp
       try
         let tracked : Name → Nat → Option Bool := fun n i =>
           (unit.decls[n]?).bind fun c => (c.params[i]?).map fun q => tracksStateT q.type
-        let r ← (emitFun calls (fun i => (instTable[(d.name, i)]?).join) d).run { paramTracked := tracked }
+        let known : Nat → Option Name := fun i => (instTable[(d.name, i)]?).join
+        let r ← (emitFun calls known d).run { paramTracked := tracked }
         -- A function of the fragment of the proved lowering is written by it (LeanPathB/Proved.lean).
-        forms := forms.push (← Proved.viaProved calls (unit.decls[·]?) d r.1)
+        forms := forms.push (← Proved.viaProved calls (unit.decls[·]?) known (d.params.map (provedParamKind ·.type)) d r.1)
       catch e =>
         throwError "in {m}: {e.toMessageData}"
   -- Synthetic wrappers: (fun __io_X (params 0 1) (locals 3) (extern 2 "helper" 0 1) (return 2)).
