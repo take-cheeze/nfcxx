@@ -917,3 +917,79 @@ for at in 3:74 3:84 4:44 4:60 4:67 4:81; do
   assert_contains "union access $at" "$out" "union_access.cpp:$at:"
 done
 assert_eq "union access count" "6" "$(grep -c 'union-access' <<<"$out")"
+
+# Members defined outside their class but inside an anonymous namespace.
+mkdir -p "$TMP/anonmem"
+cat > "$TMP/anonmem/p.cpp" <<'EOF'
+namespace {
+class R {
+ public:
+  R(); ~R();
+  int run(int);
+  int inl() { return 1; }
+  R &operator=(const R &);
+  operator int() const;
+  static void s();
+  template <class T> void t(T);
+};
+R::R() {}
+R::~R() {}
+int R::run(int x) { return x; }
+R &R::operator=(const R &) { return *this; }
+R::operator int() const { return 0; }
+void R::s() {}
+template <class T> void R::t(T) {}
+struct O { struct I { void m(); }; };
+void O::I::m() {}
+template <class T> struct C { void f(); };
+template <class T> void C<T>::f() {}
+int free_fn() { return 0; }
+}
+namespace x { struct S { void m(); }; namespace { void S_free(); } void S::m() {} }
+struct G { void m(); };
+void G::m() {}
+EOF
+echo "=== members inside anonymous namespaces ==="
+out="$("$BIN" --checks='-*,llvm-prefer-static-over-anonymous-namespace' "$TMP/anonmem/p.cpp" -- -std=c++17 |
+  sed -n 's#^.*/p.cpp:\([0-9]*:[0-9]*\): warning: .*#\1#p' | LC_ALL=C sort -t: -k1n -k2n | tr '\n' ' ')"
+assert_eq "members inside anonymous namespaces" "$out" '12:4 13:4 14:8 15:7 16:4 17:9 18:28 20:12 22:31 23:5 '
+
+# A `static` that a macro wrote exempts the function.
+cp /dev/null "$TMP/anonmem/q.cpp"
+printf '#define FN(n) static int n()\n#define ST static\nnamespace {\nstatic int a() { return 0; }\nFN(b) { return 0; }\nST int c() { return 0; }\nint d() { return 0; }\nstatic void e();\n}\n' > "$TMP/anonmem/q.cpp"
+echo "=== macro static inside anonymous namespaces ==="
+out="$("$BIN" --checks='-*,llvm-prefer-static-over-anonymous-namespace' "$TMP/anonmem/q.cpp" -- -std=c++17 |
+  sed -n 's#^.*/q.cpp:\([0-9]*:[0-9]*\): warning: .*#\1#p' | LC_ALL=C sort -t: -k1n -k2n | tr '\n' ' ')"
+assert_eq "macro static inside anonymous namespaces" "$out" '4:12 7:5 '
+
+# A declaration that a macro starts is passed over; a name in its argument is not.
+printf '#define FN(n) int n()\n#define T int\n#define ARG(n) n\nnamespace {\nFN(b) { return 0; }\nT c() { return 0; }\nint ARG(d)() { return 0; }\n}\n' > "$TMP/anonmem/r.cpp"
+echo "=== macros starting declarations inside anonymous namespaces ==="
+out="$("$BIN" --checks='-*,llvm-prefer-static-over-anonymous-namespace' "$TMP/anonmem/r.cpp" -- -std=c++17 |
+  sed -n 's#^.*/r.cpp:\([0-9]*:[0-9]*\): warning: .*#\1#p' | tr '\n' ' ')"
+assert_eq "macro-started declarations" "$out" '7:9 '
+
+# Tuple-like bindings, later declarators and member templates.
+mkdir -p "$TMP/idlen"
+cat > "$TMP/idlen/s.cpp" <<'EOF'
+#include <map>
+#include <string>
+#include <utility>
+struct P { int first_; int second_; };
+void f(std::map<int, int> m, P p) {
+  const auto [base, k0] = p;
+  for (const auto& [e, st] : m) {}
+  for (auto [hs, le] : m) {}
+  auto [it, first] = m.emplace(1, 2);
+}
+namespace n { constexpr int AT = 2, A2 = 7, ENV = 16; }
+struct S {
+  template <class F> void edge(int s, F fit) { int v = s; }
+  static int eval(const int &in, const int &get) { return in; }
+};
+template <class T> void g(T t) { T v; auto it = t; }
+EOF
+echo "=== identifier length of bindings and later declarators ==="
+out="$("$BIN" --checks='-*,readability-identifier-length' "$TMP/idlen/s.cpp" -- -std=c++17 |
+  sed -n 's#^.*/s.cpp:\([0-9]*:[0-9]*\): warning: .*#\1#p' | LC_ALL=C sort -u -t: -k1n -k2n | tr '\n' ' ')"
+assert_eq "identifier length" "$out" '5:27 5:32 7:21 7:24 8:14 8:18 9:9 11:29 11:37 13:36 13:52 14:30 16:29 16:36 16:44 '

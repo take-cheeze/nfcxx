@@ -386,6 +386,7 @@ static bool tidy_reports_in_instance(const char *check) {
 }
 static void tidy_check_dynamic_init(a_dynamic_init_ptr d);
 static void tidy_check_bindings(a_variable_ptr container);
+static void tidy_check_length(a_source_correspondence *sc, const char *what);
 /* The structured binding whose initializer is being walked. */
 static const a_source_position *g_binding_pos = NULL;
 
@@ -1235,6 +1236,10 @@ static a_boolean tidy_is_rangefor(const char *entity) {
   return entity != NULL && strcmp(entity, "rangefor") == 0;
 }
 
+static std::string tidy_list_entity(const char *entity) {
+  return entity != NULL && strncmp(entity, "list;", 5) == 0 ? entity : "";
+}
+
 static void tidy_report(a_source_position *pos, const char *check, const char *msg,
                         const char *entity = NULL) {
   if (g_in_instance > 0 && !tidy_reports_in_instance(check)) return;
@@ -1259,8 +1264,11 @@ static void tidy_report(a_source_position *pos, const char *check, const char *m
     /* An operand can be reached twice; say it once. */
     const uint32_t col = g_columns.byte_col((uint32_t)line, (uint32_t)pos->column);
     for (size_t i = 0; i < g_diag_count; ++i) {
-      if (g_diags[i].line == (uint32_t)line && g_diags[i].col == col &&
+      /* Not the findings of the headers' passes, which come first. */
+      if (g_diags[i].header < 0 && g_diags[i].line == (uint32_t)line && g_diags[i].col == col &&
           strcmp(g_diags[i].check, check) == 0 && (g_in_instance > 0 || strcmp(g_diags[i].message, msg) == 0) &&
+          /* A construction found by its argument moves back from it later. */
+          tidy_list_entity(g_diags[i].entity_name) == tidy_list_entity(entity) &&
           /* A range-based for's own calls move to its `:` later: not the same. */
           tidy_is_rangefor(g_diags[i].entity_name) == tidy_is_rangefor(entity)) return;
     }
@@ -2556,6 +2564,9 @@ static void tidy_check_bindings(a_variable_ptr container) {
   for (an_il_entity_list_entry_ptr b = container->variant.bindings; b != NULL; b = b->next) {
     a_variable_ptr v = b->entity.kind == iek_variable ? (a_variable_ptr)b->entity.ptr : NULL;
     if (v == NULL || v->init_kind != initk_dynamic) continue;
+    /* A tuple-like binding holds a variable of its own, which clang-tidy
+       takes for one. */
+    tidy_check_length(&v->source_corresp, "variable");
     g_binding_pos = &v->source_corresp.decl_position;
     tidy_check_dynamic_init(v->initializer.dynamic);
     g_binding_pos = NULL;
@@ -2687,6 +2698,25 @@ static void tidy_check_stmt(a_statement_ptr stmt) {
                               (uint32_t)rline, (uint32_t)s->position.column, msg, vname);
               }
             }
+          }
+        }
+        /* `return Type();` value-initializes: no arguments to see. */
+        if (s->variant.return_dynamic_init != NULL && g_curr_routine != NULL) {
+          a_dynamic_init_ptr di = s->variant.return_dynamic_init;
+          a_type_ptr rft = skip_typerefs(g_curr_routine->type);
+          a_type_ptr rret = rft != NULL && rft->kind == tk_routine
+                                ? skip_typerefs(rft->variant.routine.return_type) : NULL;
+          const a_boolean empty_ctor = di->kind == dik_constructor && di->variant.constructor.args == NULL &&
+                                       di->variant.constructor.ptr != NULL &&
+                                       !di->variant.constructor.ptr->is_explicit_constructor;
+          a_line_number rline = 0;
+          if (rret != NULL && (rret->kind == tk_class || rret->kind == tk_struct || rret->kind == tk_union) &&
+              (empty_ctor || di->kind == dik_zero) && tidy_in_primary(&s->position, &rline)) {
+            /* tier2_checks.cc keeps the `return Type(` of the declared type. */
+            push_sem_diag(EDG_SEM_RETURN_BRACED_INIT, "modernize-return-braced-init-list",
+                          (uint32_t)rline, (uint32_t)s->position.column,
+                          "avoid repeating the return type from the declaration; use a braced initializer list instead",
+                          NULL);
           }
         }
         /* modernize-return-braced-init-list: `return Type(args...);` */
@@ -4141,6 +4171,16 @@ static void tidy_check_type(a_type_ptr type) {
   a_boolean user_dtor = FALSE, user_copy_ctor = FALSE, user_copy_assign = FALSE;
   a_boolean user_move_ctor = FALSE, user_move_assign = FALSE;
   a_boolean dtor_is_defaulted = FALSE, copy_is_deleted = TRUE;
+
+  /* A member template's body is only in its prototype, which is not listed
+     with the members. */
+  for (a_template_ptr tp = supp->assoc_scope != NULL ? supp->assoc_scope->templates : NULL; tp != NULL;
+       tp = tp->next) {
+    if (tp->kind == templk_function || tp->kind == templk_member_function) {
+      a_routine_ptr r = tp->prototype_instantiation.routine;
+      if (r != NULL && r->defined) tidy_check_routine(r, type);
+    }
+  }
 
   a_boolean has_method = FALSE;
   for (an_il_entity_list_entry_ptr e = supp->member_declarations; e != NULL; e = e->next) {

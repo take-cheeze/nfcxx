@@ -975,3 +975,121 @@ om.c:16:1: warning: OpenMP directive 'target teams distribute parallel for' does
 om.c:18:1: warning: OpenMP directive 'taskloop' does not specify 'default' clause, consider specifying 'default(none)' clause [openmp-use-default-none]
 om.c:22:1: warning: OpenMP directive 'parallel' specifies 'default(private)' clause, consider using 'default(none)' clause instead [openmp-use-default-none]
 EOF
+
+# Default arguments of braced, thrown and member constructions.
+cat > "$TMP/libs/dflt.cpp" <<'EOF'
+#include <string>
+#include <vector>
+struct Error { Error(std::string s, int c = 0) {} };
+struct D { D(int a, int b = 1) {} D(std::initializer_list<int>, int = 0) {} };
+struct Agg { std::string a; std::vector<int> b; int c; };
+struct Arg { std::string name; int n; };
+struct B { std::string cond; bool neg; };
+struct Fr { bool a; B b; };
+void call(int, std::vector<int> v);
+void call2(const std::vector<std::string> &v);
+void take(std::vector<Arg> a);
+void err(Error e);
+void line(const std::string &a, const std::string &b);
+void f(int x) {
+  call(1, {x});
+  call(1, {x, x});
+  call2({"a", "b"});
+  if (x) throw Error{"x"};
+  if (x > 1) throw Error("y");
+  std::vector<std::vector<std::string>> t = {{"||"}, {"&&"}, {"==", "!="}};
+  Agg g{"", {}, 1};
+  std::vector<Error> es{Error{"q"}, {"r"}};
+  err({"x"});
+  err(Error{"x"});
+  Error e{"z"};
+  Error h = {"z"};
+  D d{1};
+  D d2{{1, 2}};
+  take({{"As", 1}, {"Bs", 2}});
+  take({Arg{"As", 1}});
+  take({{std::to_string(x), x}});
+  take({{"As" + std::to_string(x), 1}});
+  Fr last{false, B{"", false}};
+  Fr l2{false, {"", false}};
+  int out = 0;
+  out = 1, line("texkill", "void");
+  std::string s = std::string(1, (char)x);
+}
+struct S { std::vector<int> a; D d; std::string s; Error e;
+  S(int n) : a{n, n}, d(n), s("x"), e{"m"} {}
+  S() : a({1}), d{2}, e("n") {}
+};
+std::vector<int> r(int x) { return {x}; }
+D r2(int x) { return {x}; }
+Error r3() { return {"e"}; }
+EOF
+echo "=== libs: default arguments of braced constructions ==="
+libs_case "braced defaults" 'fuchsia-default-arguments-calls' dflt.cpp -std=c++17 <<'EOF'
+dflt.cpp:15:11: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:16:11: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:17:9: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:17:10: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:17:15: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:18:16: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:18:22: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:19:20: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:19:26: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:20:45: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:20:46: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:20:47: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:20:54: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:20:55: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:20:62: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:20:63: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:20:69: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:21:9: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:22:22: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:22:25: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:22:31: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:22:37: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:22:38: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:23:7: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:23:8: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:24:7: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:24:13: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:25:9: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:25:11: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:26:13: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:26:14: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:27:5: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:28:5: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:29:8: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:29:10: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:29:21: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:30:8: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:30:13: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:31:8: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:32:8: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:33:20: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:34:17: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:36:17: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:36:28: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:37:19: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:40:14: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:40:23: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:40:29: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:40:37: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:40:39: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:41:9: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:41:17: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:41:23: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:41:25: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:43:36: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:44:22: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:45:21: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:45:22: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+EOF
+
+# A file-scope using directive is a declaration outside the namespace too.
+mkdir -p "$TMP/usingdir"
+printf 'using namespace std;\nnamespace n {}\nint v;\n' > "$TMP/usingdir/y.cpp"
+echo "=== using directive outside the libc namespace ==="
+out="$("$BIN" --checks='-*,llvmlibc-implementation-in-namespace' "$TMP/usingdir/y.cpp" -- -std=c++17 |
+  sed -n 's#^.*/y.cpp:\([0-9]*:[0-9]*\): warning: .*#\1#p' | LC_ALL=C sort -t: -k1n -k2n | tr '\n' ' ')"
+assert_eq "libc using directive" "$out" '1:17 2:11 3:5 '

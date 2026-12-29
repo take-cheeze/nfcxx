@@ -766,7 +766,7 @@ void limit_cpu_time(rlim_t seconds) {
 void run_semantic_checks(const SourceBuffer &buf, bool is_cpp, bool is_cuda, const std::vector<std::string> &flags,
                          const std::string &edg_base_dir, const CheckFilter &filter,
                          const std::vector<std::string> &headers, std::vector<Diagnostic> &diags, FileResult &res) {
-  if (!any_semantic_check(filter)) return;
+  if (!any_semantic_check(filter) && !filter.is_enabled("misc-include-cleaner")) return;
   warmup_host_toolchain(); /* once, not in every child */
   auto failed = [&](const std::string &why, const std::string &path) {
     res.errors += "edg-tidy: error: the EDG front end " + why + " while analyzing " + path +
@@ -874,7 +874,9 @@ FileResult process_single_file(const std::string &file_path,
   const bool any_tier1 = run_token_checks(buf, is_cpp, is_cuda, flags, check_filter, diags);
   InactiveBranches inactive(file_path, is_cpp, flags);
   if (!is_cuda) inactive.drop(buf, diags);
-  const bool any_tier2 = run_semantic && any_semantic_check(check_filter);
+  /* misc-include-cleaner asks the front end which function each name is. */
+  const bool any_tier2 = run_semantic && (any_semantic_check(check_filter) ||
+                                          (check_filter.is_enabled("misc-include-cleaner") && !is_cuda));
 
   /* The headers to report, the same for both tiers. */
   const bool system_headers = cfg.system_headers.value_or(false);
@@ -958,6 +960,17 @@ FileResult process_single_file(const std::string &file_path,
       if (hbuf.load(path)) finish_diags(hbuf, found, opts, check_filter, werror_filter, res);
     }
   }
+  /* The front end's notes of which function each name in the file is. */
+  std::map<std::pair<uint32_t, uint32_t>, std::string> refs;
+  diags.erase(std::remove_if(diags.begin(), diags.end(),
+                             [&](const Diagnostic &d) {
+                               if (d.check != "misc-include-cleaner" || d.message.compare(0, 4, "ref ") != 0) {
+                                 return false;
+                               }
+                               refs.emplace(std::make_pair(d.line, d.col), d.message);
+                               return true;
+                             }),
+              diags.end());
   /* misc-include-cleaner and google-upgrade-googletest-case: what each file
      declares, as the preprocessor sees it. */
   const bool cleaner = check_filter.is_enabled("misc-include-cleaner") && !is_cuda;
@@ -974,11 +987,22 @@ FileResult process_single_file(const std::string &file_path,
         return it == cfg.options.end() ? std::string(def) : it->second;
       };
       if (cleaner) {
+        std::vector<IncludeRepeat> uses;
         for (Diagnostic &d : include_cleaner(file_path, buf.text, out, option("UnusedIncludes", "true") != "false",
                                              option("MissingIncludes", "true") != "false",
-                                             option("IgnoreHeaders", ""))) {
+                                             option("IgnoreHeaders", ""), &uses)) {
           d.file = buf.path;
           diags.push_back(std::move(d));
+        }
+        /* The same name for another function: another report. */
+        std::set<std::pair<std::string, std::string>> named;
+        for (IncludeRepeat &u : uses) {
+          const auto ref = refs.find({u.ref_line, u.ref_col});
+          if (ref == refs.end()) continue;
+          if (named.insert({u.symbol, ref->second}).second && !u.first) {
+            u.diag.file = buf.path;
+            diags.push_back(std::move(u.diag));
+          }
         }
       }
       if (gtest) {

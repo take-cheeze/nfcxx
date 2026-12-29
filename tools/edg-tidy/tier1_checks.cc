@@ -6422,11 +6422,13 @@ void check_wave8_rules(const SourceBuffer &buf, const std::vector<Tok> &toks, bo
       }
     }
 
-    if (do_defaults && t.kind == EDG_TOK_LPAREN && i > 0 && kind(i - 1) == EDG_TOK_IDENTIFIER &&
+    if (do_defaults && t.kind == EDG_TOK_LPAREN && i > 0 &&
+        (kind(i - 1) == EDG_TOK_IDENTIFIER || kind(i - 1) == EDG_TOK_RBRACKET) &&
         !id(i - 1, "for") && !id(i - 1, "if") && !id(i - 1, "while") && !id(i - 1, "switch")) {
       const size_t close = find_matching(toks, i);
       if (close == npos || !(kind(close + 1) == EDG_TOK_SEMI || kind(close + 1) == EDG_TOK_LBRACE ||
-                             id(close + 1, "const"))) {
+                             id(close + 1, "const") || id(close + 1, ":") || id(close + 1, "->") ||
+                             id(close + 1, "noexcept") || id(close + 1, "mutable"))) {
         continue;
       }
       int depth = 0;
@@ -6768,17 +6770,20 @@ void check_unvisited_declarations(const SourceBuffer &buf, const std::vector<Tok
 
     /* Globals and static data members */
     const size_t typed = i >= 3 && is(i - 1, "::") ? i - 3 : i - 1; /* `int S::q = 0;` */
+    /* A later declarator, `T a = 1, b = 2;`. */
+    const bool later = is(typed, ",");
     if (ident(i) && i > head && typed >= head && declaring &&
-        (ident(typed) || is(typed, "*") || is(typed, "&") || is(typed, ">")) &&
+        (ident(typed) || is(typed, "*") || is(typed, "&") || is(typed, ">") || later) &&
         (is(i + 1, ";") || is(i + 1, "=") || is(i + 1, "{") || is(i + 1, "[") || is(i + 1, ","))) {
       bool is_static = false, other = false;
       int depth = 0;
       for (size_t k = head; k < i; ++k) {
-        if (is(k, "(") || is(k, "<")) ++depth;
-        else if (is(k, ")") || is(k, ">")) --depth;
+        if (is(k, "(") || is(k, "<") || is(k, "[") || is(k, "{")) ++depth;
+        else if (is(k, ")") || is(k, ">") || is(k, "]") || is(k, "}")) --depth;
         is_static |= is(k, "static");
         other |= is(k, "class") || is(k, "struct") || is(k, "enum") || is(k, "union") || is(k, "using") ||
-                 is(k, "typedef") || is(k, "namespace") || is(k, "operator") || is(k, "=") || is(k, "return") ||
+                 is(k, "typedef") || is(k, "namespace") || is(k, "operator") || (!later && is(k, "=")) ||
+                 is(k, "return") ||
                  is(k, "friend") || is(k, "goto");
       }
       if (!other && depth == 0 && (scope == 'n' || is_static)) length_report(i, "variable", 3);

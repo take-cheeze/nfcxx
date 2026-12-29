@@ -618,7 +618,30 @@ static bool declared_extern_c(a_source_position *pos) {
   const std::string &t = source_text();
   if (!scanned) {
     scanned = true;
-    for (size_t p = t.find("extern \"C\""); p != std::string::npos; p = t.find("extern \"C\"", p + 10)) {
+    /* The same words in a comment or a literal open no block. */
+    for (size_t p = 0; p < t.size(); ++p) {
+      if (t.compare(p, 2, "//") == 0) {
+        p = std::min(t.find('\n', p), t.size());
+        continue;
+      }
+      if (t.compare(p, 2, "/*") == 0) {
+        p = std::min(t.find("*/", p + 2), t.size()) + 1;
+        continue;
+      }
+      if (t[p] == 'R' && p + 1 < t.size() && t[p + 1] == '"') {
+        const size_t open = t.find('(', p + 2);
+        if (open == std::string::npos) break;
+        p = std::min(t.find(")" + t.substr(p + 2, open - p - 2) + "\"", open), t.size());
+        continue;
+      }
+      if (t[p] == '"' || (t[p] == '\'' && (p == 0 || !word_char(t[p - 1])))) {
+        const char quote = t[p];
+        for (++p; p < t.size() && t[p] != quote && t[p] != '\n'; ++p) {
+          if (t[p] == '\\') ++p;
+        }
+        continue;
+      }
+      if (t.compare(p, 10, "extern \"C\"") != 0) continue;
       size_t q = p + 10;
       while (q < t.size() && isspace((unsigned char)t[q])) ++q;
       if (q >= t.size() || t[q] != '{') continue;
@@ -2738,3 +2761,30 @@ static RegisterSem reg([] {
 }());
 
 }  // namespace tidymod
+
+/* ---- modernize-use-trailing-return-type: redeclarations ----------------- */
+
+/* The routine's own position is one declaration; clang reports each. */
+static void trailing_redeclarations(a_source_sequence_entry_ptr e) {
+  for (; e != NULL; e = e->next) {
+    if (e->entity.kind != iek_src_seq_secondary_decl) continue;
+    a_src_seq_secondary_decl_ptr sec = (a_src_seq_secondary_decl_ptr)e->entity.ptr;
+    if (sec->entity.kind != iek_routine) continue;
+    a_routine_ptr r = (a_routine_ptr)sec->entity.ptr;
+    if (r == NULL || r->compiler_generated || (r->special_kind != sfk_none && r->special_kind != sfk_operator)) continue;
+    if (r->is_template_function && !r->is_prototype_instantiation && !r->is_specialized) continue;
+    a_type_ptr t = skip_typerefs(r->type);
+    if (t == NULL || t->kind != tk_routine || t->variant.routine.return_type == NULL ||
+        skip_typerefs(t->variant.routine.return_type)->kind == tk_void) {
+      continue;
+    }
+    a_source_position pos = sec->decl_position;
+    tidy_report(&pos, "modernize-use-trailing-return-type", "use a trailing return type for this function");
+  }
+}
+
+static RegisterSem trailing_reg([] {
+  SemExtension e;
+  e.scope = [](a_scope_ptr s) { trailing_redeclarations(s->source_sequence_list); };
+  return e;
+}());

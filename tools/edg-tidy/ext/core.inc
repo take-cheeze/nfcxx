@@ -338,6 +338,54 @@ static void core_check_anonymous_function(a_routine_ptr rout) {
               "llvm-prefer-static-over-anonymous-namespace", msg, name);
 }
 
+/* A member defined outside its class but still inside an anonymous namespace.
+   The file's source sequence has every namespace's opening and end. */
+static void core_anonymous_members(a_scope_ptr scope) {
+  if (scope->kind != sck_file) return;
+  std::vector<a_boolean> open; /* per namespace entered: internal from here */
+  for (a_source_sequence_entry_ptr e = scope->source_sequence_list; e != NULL; e = e->next) {
+    a_tagged_pointer ent = e->entity;
+    if (ent.kind == iek_src_seq_secondary_decl) ent = ((a_src_seq_secondary_decl_ptr)ent.ptr)->entity;
+    if (e->entity.kind == iek_src_seq_end_of_construct) {
+      a_src_seq_end_of_construct_ptr end = (a_src_seq_end_of_construct_ptr)e->entity.ptr;
+      if (end->entity.kind == iek_namespace && !open.empty()) open.pop_back();
+      continue;
+    }
+    if (ent.kind == iek_namespace) {
+      a_namespace_ptr ns = (a_namespace_ptr)ent.ptr;
+      if (ns->is_namespace_alias) continue;
+      open.push_back(ns->has_internal_linkage || (!open.empty() && open.back()));
+      continue;
+    }
+    if (open.empty() || !open.back()) continue;
+    a_routine_ptr r = NULL;
+    if (e->entity.kind == iek_routine) {
+      r = (a_routine_ptr)ent.ptr;
+    } else if (e->entity.kind == iek_template) {
+      a_template_ptr tp = (a_template_ptr)ent.ptr;
+      if (tp->kind == templk_function || tp->kind == templk_member_function) {
+        r = tp->prototype_instantiation.routine;
+      }
+    }
+    if (r == NULL || r->compiler_generated || !r->source_corresp.is_class_member || !r->defined ||
+        r->is_defaulted || r->is_deleted || r->inline_in_class_definition) {
+      continue;
+    }
+    const char *name = tidy_name(&r->source_corresp);
+    std::string shown = name != NULL ? name : "";
+    if (r->special_kind == sfk_destructor && !shown.empty() && shown[0] != '~') shown = "~" + shown;
+    char msg[400];
+    snprintf(msg, sizeof(msg), "place definition of method '%s' outside of an anonymous namespace", shown.c_str());
+    tidy_report(&r->source_corresp.decl_position, "llvm-prefer-static-over-anonymous-namespace", msg);
+  }
+}
+
+static RegisterSem core_anonymous_reg([] {
+  SemExtension e;
+  e.scope = core_anonymous_members;
+  return e;
+}());
+
 /* ---- calls: llvm-redundant-casting, llvm-use-new-mlir-op-builder,
         cppcoreguidelines-pro-bounds-avoid-unchecked-container-access ---- */
 

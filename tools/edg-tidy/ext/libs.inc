@@ -485,11 +485,78 @@ static a_boolean lib_has_default(an_expr_node_ptr args) {
 /* The initializations already reported, at the position their context gives. */
 static std::unordered_set<a_dynamic_init_ptr> lib_default_seen;
 
-static void lib_default_ctor(a_dynamic_init_ptr d, const a_source_position &pos) {
-  if (d != NULL && d->kind == dik_constructor && lib_has_default(d->variant.constructor.args) &&
+static void lib_default_ctor(a_dynamic_init_ptr d, const a_source_position &pos,
+                             const std::string &entity = std::string()) {
+  if (pos.seq != 0 && d != NULL && d->kind == dik_constructor && lib_has_default(d->variant.constructor.args) &&
       lib_default_seen.insert(d).second) {
-    lib_report(pos, "fuchsia-default-arguments-calls", lib_default_msg);
+    lib_report(pos, "fuchsia-default-arguments-calls", lib_default_msg, entity);
   }
+}
+
+/* The first written thing inside an argument that records no position of its
+   own (EDG has none for a braced list), and how many lists surround it. */
+static a_boolean lib_written_leaf(an_expr_node_ptr e, a_source_position *pos, int *lists, int depth);
+
+static a_boolean lib_written_leaf(a_constant_ptr c, a_source_position *pos, int *lists, int depth) {
+  if (c == NULL || depth > 24) return FALSE;
+  if (c->expr != NULL && c->kind != ck_aggregate && c->kind != ck_dynamic_init) {
+    return lib_written_leaf(c->expr, pos, lists, depth + 1);
+  }
+  if (c->kind == ck_dynamic_init) {
+    a_dynamic_init_ptr d = c->variant.dynamic_init.ptr;
+    if (d == NULL) return FALSE;
+    if (d->kind == dik_expression || d->kind == dik_class_result_via_ctor) {
+      return lib_written_leaf(d->variant.expression, pos, lists, depth + 1);
+    }
+    if (d->kind == dik_constructor) {
+      return lib_written_leaf(d->variant.constructor.args, pos, lists, depth + 1);
+    }
+    if (d->kind == dik_nonconstant_aggregate || d->kind == dik_constant) {
+      /* An aggregate element, with braces of its own. */
+      const int before = *lists;
+      ++*lists;
+      if (lib_written_leaf(d->variant.constant.ptr, pos, lists, depth + 1)) return TRUE;
+      *lists = before;
+    }
+    return FALSE;
+  }
+  if (c->kind == ck_aggregate) {
+    for (a_constant_ptr e = c->variant.aggregate.first_constant; e != NULL; e = e->next) {
+      const int before = *lists;
+      if (e->kind == ck_aggregate) ++*lists; /* its own braces */
+      if (lib_written_leaf(e, pos, lists, depth + 1)) return TRUE;
+      *lists = before;
+    }
+  }
+  return FALSE;
+}
+
+static a_boolean lib_written_leaf(an_expr_node_ptr e, a_source_position *pos, int *lists, int depth) {
+  if (e == NULL || e->generated_default_arg || depth > 24) return FALSE;
+  if (e->expr_range.start.seq != 0) {
+    *pos = e->expr_range.start;
+    return TRUE;
+  }
+  if (e->kind == enk_temp_init) {
+    a_dynamic_init_ptr d = e->variant.init.dynamic_init;
+    if (d == NULL) return FALSE;
+    if (d->kind == dik_expression || d->kind == dik_class_result_via_ctor) {
+      return lib_written_leaf(d->variant.expression, pos, lists, depth + 1);
+    }
+    if (d->kind == dik_constructor) {
+      return lib_written_leaf(d->variant.constructor.args, pos, lists, depth + 1);
+    }
+    if (d->kind == dik_nonconstant_aggregate || d->kind == dik_constant) {
+      ++*lists;
+      return lib_written_leaf(d->variant.constant.ptr, pos, lists, depth + 1);
+    }
+    return FALSE;
+  }
+  if (e->kind == enk_operation) {
+    return lib_written_leaf(e->variant.operation.operands, pos, lists, depth + 1);
+  }
+  if (e->kind == enk_constant) return lib_written_leaf(e->variant.constant.ptr, pos, lists, depth + 1);
+  return FALSE;
 }
 
 /* A conversion inside a braced list or a `return` is reported at its argument. */
@@ -499,7 +566,18 @@ static void lib_default_element(a_dynamic_init_ptr d) {
   if (a == NULL || a->generated_default_arg || d->is_constructor_init) return;
   a_source_position pos = a->expr_range.start;
   if (pos.seq == 0 && g_element_pos != NULL) pos = *g_element_pos;
-  if (pos.seq != 0) lib_default_ctor(d, pos);
+  /* A converted argument shares its position with this construction, which
+     clang starts further back, at the type or the brace. */
+  if (pos.seq != 0 && a->kind != enk_temp_init) {
+    lib_default_ctor(d, pos, d->is_explicit_cast ? std::string("list;0;x") : std::string());
+    return;
+  }
+  int lists = 0;
+  if (pos.seq == 0 && !lib_written_leaf(a, &pos, &lists, 0)) return;
+  /* tier2 walks back from there to where clang starts the construction. */
+  lib_default_ctor(d, pos,
+                   "list;" + std::to_string(lists) + (d->is_explicit_cast ? ";x" : "") +
+                       (d->has_temporary_lifetime || g_element_pos != NULL ? ";t" : "") + (d->is_braced_initializer ? ";b" : ""));
 }
 
 /* ---- llvmlibc ---- */
@@ -623,6 +701,14 @@ static void lib_callee_namespace(an_expr_node_ptr e) {
   for (a_param_type_ptr p = ft->kind == tk_routine && ft->variant.routine.extra_info != NULL
                                 ? ft->variant.routine.extra_info->param_type_list : NULL;
        p != NULL; p = p->next) ++params;
+  /* For misc-include-cleaner: which function the name written here is. */
+  a_line_number line = 0;
+  a_source_position written = e->expr_range.start;
+  if (g_in_instance == 0 && g_target == NULL && tidy_in_primary(&written, &line)) {
+    char id[32];
+    snprintf(id, sizeof(id), "ref %p", (void *)r);
+    push_sem_diag(EDG_SEM_PLAIN, "misc-include-cleaner", (uint32_t)line, (uint32_t)written.column, id, NULL);
+  }
   if (lib_is_builtin(&r->source_corresp) && !(strcmp(n, "move") == 0 && params > 1)) return;
   a_boolean in_class = FALSE;
   if (lib_outer_namespace_is_libc(&r->source_corresp, &in_class) || in_class) return;
@@ -1215,11 +1301,28 @@ static void lib_type(a_type_ptr t) {
   }
 }
 
+/* A member initializer is reported at the member. */
+static void lib_default_members(a_routine_ptr r) {
+  if (r->compiler_generated || r->is_defaulted || r->is_deleted || !r->defined ||
+      r->function_def_number == NULL_function_def_number) {
+    return;
+  }
+  a_scope_ptr fscope = scope_for_routine_or_null(r);
+  if (fscope == NULL) return;
+  for (a_constructor_init_ptr ci = fscope->variant.routine.constructor_inits; ci != NULL; ci = ci->next) {
+    if (ci->compiler_generated || ci->use_field_initializer || ci->initializer == NULL) continue;
+    lib_default_ctor(ci->initializer, ci->ctor_init_range.start);
+  }
+}
+
 static RegisterSem lib_reg([] {
   SemExtension e;
   e.expr = lib_expr;
   e.statement = lib_statement;
-  e.routine = lib_routine;
+  e.routine = [](a_routine_ptr r, a_type_ptr owner) {
+    lib_routine(r, owner);
+    lib_default_members(r);
+  };
   e.type = lib_type;
   e.scope = lib_scope;
   e.ctor = lib_default_element;
