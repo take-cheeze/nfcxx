@@ -1973,6 +1973,29 @@ static a_boolean tidy_initializer_may_throw(an_expr_node_ptr e, int depth) {
   return FALSE;
 }
 
+/* A constructor that lacks `noexcept`; a defaulted one computes its own. */
+static a_boolean tidy_ctor_may_throw(a_routine_ptr ctor) {
+  if (ctor == NULL || ctor->is_declared_constexpr || ctor->compiler_generated || ctor->is_defaulted) return FALSE;
+  return skip_typerefs(ctor->type)->variant.routine.extra_info->exception_specification == NULL;
+}
+
+/* The members and elements of an aggregate initializer. */
+static a_boolean tidy_aggregate_may_throw(a_constant_ptr c, int depth) {
+  if (c == NULL || depth > 24) return FALSE;
+  if (c->kind == ck_dynamic_init) {
+    a_dynamic_init_ptr d = c->variant.dynamic_init.ptr;
+    if (d == NULL) return FALSE;
+    if (d->kind == dik_constructor) return tidy_ctor_may_throw(d->variant.constructor.ptr);
+    if (d->kind == dik_expression) return tidy_initializer_may_throw(d->variant.expression, 0);
+    return d->kind == dik_nonconstant_aggregate && tidy_aggregate_may_throw(d->variant.constant.ptr, depth + 1);
+  }
+  if (c->kind != ck_aggregate) return FALSE;
+  for (a_constant_ptr e = c->variant.aggregate.first_constant; e != NULL; e = e->next) {
+    if (tidy_aggregate_may_throw(e, depth + 1)) return TRUE;
+  }
+  return FALSE;
+}
+
 static void tidy_report_static_throw(a_variable_ptr v) {
   const char *name = tidy_name(&v->source_corresp);
   char msg[256];
@@ -1992,6 +2015,12 @@ static void tidy_check_static_object(a_variable_ptr v) {
     tidy_report_static_throw(v);
     return;
   }
+  if (v->init_kind == initk_dynamic && v->initializer.dynamic != NULL &&
+      v->initializer.dynamic->kind == dik_nonconstant_aggregate &&
+      tidy_aggregate_may_throw(v->initializer.dynamic->variant.constant.ptr, 0)) {
+    tidy_report_static_throw(v);
+    return;
+  }
   a_type_ptr t = skip_typerefs(v->type);
   if (t->kind != tk_class && t->kind != tk_struct) return;
   if (v->init_kind != initk_dynamic || v->initializer.dynamic == NULL ||
@@ -2002,10 +2031,7 @@ static void tidy_check_static_object(a_variable_ptr v) {
   /* tier2_checks.cc moves this one to the start of the declaration. */
   tidy_report(&start, "fuchsia-statically-constructed-objects",
               "static objects are disallowed; if possible, use a constexpr constructor instead");
-  a_type_ptr ft = skip_typerefs(ctor->type);
-  if (!ctor->compiler_generated && ft->variant.routine.extra_info->exception_specification == NULL) {
-    tidy_report_static_throw(v);
-  }
+  if (tidy_ctor_may_throw(ctor)) tidy_report_static_throw(v);
 }
 
 /* Semantic hooks of the ext/ files: each registers what it looks at. */
