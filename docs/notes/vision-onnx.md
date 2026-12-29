@@ -206,7 +206,8 @@ the models are what one thread gives. Parts of `pseudocolor` on subsampled forma
 other plane that is not theirs when the number of threads does not divide the height. Not there: what depends on
 what the filter made before in a way that needs a loop over the pixels (`hqdn3d`; `estdif`, which carries the slope that it found along each line), modes that choose by looking at the picture (`phase=A`), recursive float filters (`gblur`, whose x86 passes of 6.1.1 use fused multiply-add and, with SSE4, another order of
 the arithmetic, so they do not give what the C gives), and `deblock`: where one
-row of an edge does not fit its limits, 6.1.1 looks at that row again and again and leaves the rows below it, so each block depends on all above it.
+row of an edge does not fit its limits, 6.1.1 looks at that row again and again and leaves the rows below it, so each block depends on all above it. Also not there: the float formats (gbrpf32le and the
+filters that take only those, as `exposure`, `grayworld` and `tonemap`), for the models, the C and the tests are of bytes.
 `chromakey` is, like `pseudocolor`, what one filter thread gives: behind the frame's edge it takes what its thread had last.
 `overlay` takes an overlay with alpha (yuva420p, yuva422p, yuva444p or gbrap; with `format=rgb` rgba, bgra, argb or abgr over rgb24 or bgr24) on a main image without, straight or premultiplied;
 not a main image with alpha, or `format=auto`, which may choose a format of its own for the output.
@@ -214,7 +215,7 @@ Also refused: `stereo3d` to or from alternating frames, to `hdmi`, and from rows
 pixels that are not square, or up to the right or lower edge (6.1.1 fails); `yaepblur` with sums above 32 bits; `lut3d` files other than `.cube`; `normalize` with `smoothing`, which is over the frames before, and `maskfun` on frames
 of 4K and more, whose sum needs more than 32 bits.
 `rotate`, `vignette`, `perspective` and `geq` take expressions of the size, not of the time; `vignette` needs `dither=0`, whose default goes on from frame to
-frame, and `noise` has no flags `t` and `a` for the same reason. `perspective` is refused with the horizon in the frame, `guided` with a radius above 6 (the
+frame, and `noise` has no flags `t` and `a` for the same reason. `perspective` is refused with the horizon in the frame or a plane of one row or column, `guided` with a radius above 6 (the
 floats of all its pixels must be added in ffmpeg's order), `colorspace` with an odd size or error diffusion.
 `nlmeans` is refused with a research window above 15 (its default), `pp7` without `qp`, `vaguedenoiser=type=bayes`, whose thresholds are sums over the frame, and `bitplanenoise` without `filter=1`. So is `owdenoise=cs=0` on subsampled formats: 6.1.1 copies the chroma with the
 luma's size, and aborts. Another build of 6.1.1 was seen to round differently (by up to 2) from yuv420p to rgb24 at widths below 16; the models are what the stock build gives.
