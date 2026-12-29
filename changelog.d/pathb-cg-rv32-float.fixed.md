@@ -1,0 +1,1 @@
+`long double` on bare-metal RV32 is no longer wrong when other integer helpers (LiteX's compiler-rt) are linked ahead of libgcc; `CHECKS=1` of `tests/veryl/litex/run.sh` tests the target's atomics, `long double` and float on a board, on FemtoRV's FPU too.
