@@ -38,6 +38,10 @@ threads, iostreams, thread-local variables, IFUNCs, `dlopen`.
   the rest, each string's place and the strings that had none yet (files of one program share most of theirs), which are added
   in the order of the files, so the output is the one a single process writes. That took a debug link of 41 C++ files from 289
   to 234 ms.
+- Writing: a slice's sections are joined into a String of the size they need and relocated there (one that grows is moved and
+  ends with room for twice as much). Debug information's references to functions that went with their groups, which are more
+  than a third of a C++ program's relocations, are answered from the table of addresses like the others (`DROPPED`). Together
+  that took the write of the same link from 719 to 511 ms of processor time.
 - Thin archives, and debug sections compressed with zlib or zstd (`Nfld::Inflate`, `Nfld::Zstd` in `scripts/nfld-zstd.rb`, as
   mrbbc's runtime has neither library). Matches of the zstd text are copied in slices below 128 bytes: the runtime shares a longer
   slice of a String, and appending to the String then copies all of it, which made one link take a second more.

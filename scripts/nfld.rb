@@ -244,7 +244,7 @@ module Nfld
 
   # An object file: bytes [base, base + size) of data, which is the whole archive for a member of one.
   class ObjectFile
-    attr_reader :name, :data, :base, :machine, :sections, :symtab, :nsyms, :symbols, :first_global, :addresses, :groups
+    attr_reader :name, :data, :base, :machine, :sections, :symtab, :nsyms, :symbols, :first_global, :addresses, :debug_addresses, :groups
     attr_accessor :exec_stack, :archive, :features, :from_path # (a thin archive's member's file)
     attr_reader :elf_flags, :rv32
 
@@ -259,6 +259,7 @@ module Nfld
       @tree_symbols = nil
       @groups = []   # its COMDAT groups: [the number of the symbol that names it, its sections]
       @addresses = [] # (of its symbols by number, as relocations ask for them)
+      @debug_addresses = [] # (the same for what is not loaded, where a dropped function's is DROPPED)
       @rv32 = Elf32.object?(data, base, size)
       if @rv32
         @data = Elf32.widen(name, data, base, size)
@@ -3640,17 +3641,28 @@ module Nfld
       slice.data.nil? && build_id_hash? ? Digest::SHA256.digest(out) : ""
     end
 
+    # The slice's bytes: its sections' are joined into one String of the size that they need (one that grows as they are added
+    # is moved, and has room for twice as much at the end), and then relocated there.
     def slice_bytes(slice)
-      out = "".b
-      slice.parts.each do |s, low, high, from, to|
+      pieces = []
+      size = 0
+      slice.parts.each do |s, low, high, _from, _to|
         at = file_pos(s) + low - slice.pos
-        out << "\0".b * (at - out.bytesize) if at > out.bytesize
+        if at > size
+          pieces << "\0".b * (at - size)
+          size = at
+        end
+        piece = !s.records.nil? ? "\0".b * s.size : s.packed == 0 ? s.obj.data.byteslice(s.pos + low, high - low) : s.obj.bytes(s)
+        pieces << piece
+        size += piece.bytesize
+      end
+      out = pieces.join
+      slice.parts.each do |s, low, _high, from, to|
+        at = file_pos(s) + low - slice.pos
         if !s.records.nil?
-          out << "\0".b * s.size
           write_eh_frame(out, at, s)
           next
         end
-        out << (s.packed == 0 ? s.obj.data.byteslice(s.pos + low, high - low) : s.obj.bytes(s))
         relocate(out, at - low, s, from, to) if to > from
         patch(out, at, s) unless @patches.empty?
       end
@@ -3835,8 +3847,9 @@ module Nfld
     def relocate_piece(out, base, s, rels, skip)
       return riscv_relocate(out, base, s, rels, skip) if @riscv
       obj = s.obj
-      addresses = obj.addresses
       alloc = s.flags & SHF_ALLOC != 0
+      addresses = alloc ? obj.addresses : obj.debug_addresses
+      dropped = alloc ? 0 : dropped_value(s)
       delta = base - s.addr
       n = rels.size
       i = 3 * skip
@@ -3856,7 +3869,8 @@ module Nfld
         if type == 1 || type == 10 # (R_X86_64_64 and 32: nearly all of what debug information has)
           v = addresses[info >> 32]
           unless v.nil?
-            v += addend
+            # (debug information about a function that went with its group: a C++ program's has more of these than of any other)
+            v = v == DROPPED ? dropped : v + addend
             if type == 1
               put64(out, base + off, v)
             else
@@ -3889,9 +3903,12 @@ module Nfld
           v = (to.nil? || sym.plt >= 0 || sym.kind < WEAK ? (type == 4 ? target(sym) : address(sym)) : to.addr + sym.value) + addend - place
           fits(v, -0x80000000, 0x7fffffff, obj, s, sym, type) if v < -0x80000000 || v > 0x7fffffff
           put32(out, place + delta, v)
-        elsif !alloc && sym.kind < WEAK && !sym.canonical # (debug information about a dropped function: its lists end at two zeros)
-          v = s.name == ".debug_ranges" || s.name == ".debug_loc" ? 1 : 0
-          type == 1 ? put64(out, base + off, v) : type == 0 || put32(out, base + off, v)
+        elsif !alloc && sym.kind < WEAK && !sym.canonical
+          if type == 1 || type == 10
+            addresses[info >> 32] = DROPPED
+            next # (now as a dropped one)
+          end
+          put32(out, base + off, dropped) unless type == 0
         elsif type == 1 || type == 10
           addresses[info >> 32] = address(sym)
           next # (now with the address)
@@ -3902,6 +3919,11 @@ module Nfld
       end
       (i - n) / 3
     end
+
+    DROPPED = -(1 << 61) # (no address)
+
+    # What debug information about a dropped function has for its address: 0, and 1 in the lists that end at two zeros
+    def dropped_value(s) = s.name == ".debug_ranges" || s.name == ".debug_loc" ? 1 : 0
 
     def tpoff(sym) = sym.kind < WEAK ? 0 : address(sym) - @thread_pointer
 

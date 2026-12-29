@@ -90,5 +90,15 @@ gcc -O1 -c m0.c m1.c m2.c m3.c m4.c m5.c mm.c && gcc m[0-5].o mm.o -o mref || ex
 check "merged strings by several processes" 'gcc -B "$nfld" m[0-5].o mm.o -o mpar -Wl,--threads=4 && [ "$(./mpar)" = "$(./mref)" ]'
 check "the same output by one process" 'gcc -B "$nfld" m[0-5].o mm.o -o mone -Wl,--threads=1 && cmp mpar mone'
 check "equal strings of different files are one" './mpar > r && grep -q " 6$" r'
+# Debug information about a function that went with its group (an inline function that two files have): its address is 0,
+# as the two units' own are (GNU ld gives it the address of the copy that stayed), and the units' range lists end where
+# GNU ld's do.
+printf 'inline int twice(int x) { return 2 * x; }\nint one(int x) { return twice(x) + 1; }\n' > d1.cc
+printf 'inline int twice(int x) { return 2 * x; }\nint one(int);\nint main(int c, char **) { return twice(c) + one(c) == 5 ? 0 : 1; }\n' > d2.cc
+g++ -g -O0 -c d1.cc d2.cc && g++ d1.o d2.o -o dref || exit 1
+low_pcs() { readelf --debug-dump=info "$1" 2> /dev/null | grep -c "DW_AT_low_pc *: 0\(x0\)*$"; }
+check "a dropped function has address 0 in the debug information" 'g++ -B "$nfld" d1.o d2.o -o dnew && ./dnew && [ "$(low_pcs dnew)" = 3 ]'
+check "the same by one process" 'g++ -B "$nfld" d1.o d2.o -o done1 -Wl,--threads=1 && cmp dnew done1'
+check "its range lists end as with GNU ld" 'readelf --debug-dump=Ranges dnew > r1 2> /dev/null; readelf --debug-dump=Ranges dref > r2 2> /dev/null; [ "$(grep -c "<End of list>" r1)" = "$(grep -c "<End of list>" r2)" ]'
 echo "nfld mold options: $passed passed, $failed failed"
 [ "$failed" = 0 ]
