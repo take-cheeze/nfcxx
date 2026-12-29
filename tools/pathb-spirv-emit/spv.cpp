@@ -42,6 +42,8 @@ int opencl_of_glsl(int g) {
 // a double as Ruby packs it into a float ([v].pack("e"), pack.c VALUE_to_float): beyond FLT_MAX it is an infinity
 float ruby_float(double d) {
   if (std::isnan(d)) return NAN;
+  // the Ruby's to_float32: the front end prints FLT_MAX as 3.4028235E38, a double just above it, which rounds to FLT_MAX
+  if (std::fabs(d) > FLT_MAX && std::fabs(d) < 3.4028235677973366e+38) d = d < 0 ? -FLT_MAX : FLT_MAX;
   if (d < -FLT_MAX) return -INFINITY;
   if (d <= FLT_MAX) return (float)d;
   return INFINITY;
