@@ -450,7 +450,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         if (line > 0 && line < (1 << 20)) store_int_const(c, c.reg(c.nregs - 1), (static_cast<long long>(c.bt_label) << 40) | (static_cast<long long>(file) << 20) | line);
       }
     }
-    const std::vector<std::uint32_t> &x = in.args;
+    const auto &x = in.args;
     // ARY_OPERAND: the operand of this instruction is a literal array that its ARRAY did not make. The array, for the
     // receivers the try did not answer for (opnd_make), after the try (opnd_try: its result, -1 for no answer).
     AryOperand opnd;
@@ -794,7 +794,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
     if (pend_check_here && &c == &oc && host == nullptr) pend_leave_check(c);
     // ARY_INCLUDE: the `include?` of a literal array that is not made (ary_fuse) reads its items, or its table
     if (const auto far = ary_inc.far.find(in.pc); far != ary_inc.far.end()) {
-      const std::vector<std::uint32_t> &y = in.args;
+      const auto &y = in.args;
       if (far->second.strs) {
         c.line("(eval (call void &\"mrbbc_strs_include\" " + c.reg(y[0]) + " " + c.reg(y[0] + 1) + " @\"" + far->second.item +
                "\" (const long " + num(far->second.n) + ")))");
@@ -6095,7 +6095,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   };
   auto lit_code = [&](const mrb::Insn &d, std::string &code) {
     if (d.ext != 0) return false;
-    const std::vector<std::uint32_t> &y = d.args;
+    const auto &y = d.args;
     if (!y.empty() && d.op != mrb::OP_SETCONST && d.op != mrb::OP_ARYPUSH && d.op != mrb::OP_HASHADD) {
       // what the op leaves in its register: an immediate's word, or no word the run knows
       std::uint64_t w = 0;

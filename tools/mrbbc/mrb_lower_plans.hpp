@@ -2455,7 +2455,7 @@ std::set<std::size_t> landing_pcs(const mrb::Irep &irep, const std::vector<mrb::
 
 // The small integer constant a LOADI instruction gives, if it is one the layout holds unboxed.
 bool loadi_value(const mrb::Insn &in, long long &v) {
-  const std::vector<std::uint32_t> &x = in.args;
+  const auto &x = in.args;
   switch (in.op) {
     case mrb::OP_LOADI__1: v = -1; break;
     case mrb::OP_LOADI_0: case mrb::OP_LOADI_1: case mrb::OP_LOADI_2: case mrb::OP_LOADI_3:
@@ -4576,13 +4576,13 @@ bool g_live_roots = true;
 // longer), and whether it may put an object into def (ptr; the loads of immediates, the comparisons and ADDI/SUBI do not).
 // all: it reads every register (an opcode this table does not model).
 struct RegUse {
-  std::vector<unsigned> use, def;
+  mrb::SmallVec<unsigned, 6> use, def;
   bool all = false, ptr = true;
 };
 
 RegUse reg_use(const mrb::Insn &in) {
   RegUse u;
-  const std::vector<std::uint32_t> &x = in.args;
+  const auto &x = in.args;
   auto range = [&](unsigned lo, unsigned hi) {
     for (unsigned r = lo; r <= hi; ++r) u.use.push_back(r);
   };
@@ -5387,7 +5387,8 @@ RegUse flt_reg_use(const mrb::Insn &in) {
 }
 
 // whether r is among the registers of list
-bool reg_in(const std::vector<unsigned> &list, unsigned r) { return std::find(list.begin(), list.end(), r) != list.end(); }
+template <class List>
+bool reg_in(const List &list, unsigned r) { return std::find(list.begin(), list.end(), r) != list.end(); }
 
 // Puts `text` before everything the body holds so far: the function-wide variables of values kept out of their registers
 void prepend_body(Ctx &c, const std::string &text) {
@@ -6210,7 +6211,7 @@ bool vrest_tree_clean(const mrb::Irep &irep, unsigned r, bool nested) {
 // operand).
 bool vrest_writes(const mrb::Insn &in, unsigned r) {
   if (in.args.empty() || ext_prefix(in)) return false;
-  const std::vector<std::uint32_t> &x = in.args;
+  const auto &x = in.args;
   switch (in.op) {
     case mrb::OP_ENTER: case mrb::OP_JMP: case mrb::OP_JMPUW: case mrb::OP_JMPIF: case mrb::OP_JMPNOT: case mrb::OP_JMPNIL:
     case mrb::OP_SETGV: case mrb::OP_SETSV: case mrb::OP_SETIV: case mrb::OP_SETCV: case mrb::OP_SETCONST:
@@ -6391,7 +6392,7 @@ VrestPlan vrest_plan(Shared &sh, const mrb::Irep &irep, Kind kind, const Params 
   auto builtin = [&](const std::string &name) {
     return sh.defined.count(name) == 0 && sh.native_names.count(name) == 0 && (!sh.gems || sh.gems->tokens(name).empty());
   };
-  auto has = [](const std::vector<unsigned> &regs, unsigned r) { return std::find(regs.begin(), regs.end(), r) != regs.end(); };
+  auto has = [](const auto &regs, unsigned r) { return std::find(regs.begin(), regs.end(), r) != regs.end(); };
   // the instructions between a copy of R(rest) into d and its use: no jump lands on them, and they neither touch d nor read
   // R(rest)
   auto quiet = [&](const mrb::Insn &m, unsigned d) {
@@ -6471,7 +6472,7 @@ VrestPlan vrest_plan(Shared &sh, const mrb::Irep &irep, Kind kind, const Params 
 // as an Array makes it first; a forwarding call whose lowering read the splat register another way (failed) makes the
 // splat's Array instead.
 bool emit_vrest(Ctx &c, const VrestPlan &v, const mrb::Insn &in, bool failed) {
-  const std::vector<std::uint32_t> &x = in.args;
+  const auto &x = in.args;
   const std::string ext = c.reg(v.ext);
   if (v.force.count(in.pc) != 0) {
     c.line("(eval (call void &\"mrbbc_vrest_force\" " + c.reg(v.reg) + " " + ext + "))");
@@ -7040,7 +7041,7 @@ LiveClears live_clears(const mrb::Irep &irep, const std::vector<mrb::Insn> &insn
     const mrb::Insn &in = insns[i];
     uses[i] = reg_use(in);
     // the registers past nregs are never cleared, so their liveness is not needed
-    auto inside = [N](std::vector<unsigned> &v) { v.erase(std::remove_if(v.begin(), v.end(), [N](unsigned r) { return r >= N; }), v.end()); };
+    auto inside = [N](auto &v) { v.erase(std::remove_if(v.begin(), v.end(), [N](unsigned r) { return r >= N; }), v.end()); };
     inside(uses[i].use);
     inside(uses[i].def);
     auto edge = [&](std::size_t pc, int kind) {
@@ -7397,7 +7398,7 @@ struct EscFlow {
 // guarded calls, the moves and the reads of self's ivars or of a truth value let nothing out.
 std::vector<unsigned> esc_leaks(const mrb::Insn &in, const EscCall &call) {
   std::vector<unsigned> out;
-  const std::vector<std::uint32_t> &x = in.args;
+  const auto &x = in.args;
   switch (in.op) {
     case mrb::OP_MOVE: case mrb::OP_LOADSELF: case mrb::OP_JMPIF: case mrb::OP_JMPNOT: case mrb::OP_JMPNIL:
     case mrb::OP_RETURN: case mrb::OP_RETSELF:
@@ -7457,7 +7458,7 @@ bool esc_modeled(int op) {
 // working space too; the others their one destination (reg_use's).
 std::vector<unsigned> esc_writes(const mrb::Insn &in, unsigned N) {
   std::vector<unsigned> out;
-  const std::vector<std::uint32_t> &x = in.args;
+  const auto &x = in.args;
   switch (in.op) {
     case mrb::OP_SSEND: case mrb::OP_SSEND0: case mrb::OP_SSENDB: case mrb::OP_SEND: case mrb::OP_SEND0: case mrb::OP_SENDB:
     case mrb::OP_SUPER:
@@ -7468,8 +7469,11 @@ std::vector<unsigned> esc_writes(const mrb::Insn &in, unsigned N) {
       out.push_back(x[1]);
       out.push_back(x[1] + 1);
       return out;
-    default:
-      return reg_use(in).def;
+    default: {
+      const RegUse u = reg_use(in);
+      out.assign(u.def.begin(), u.def.end());
+      return out;
+    }
   }
 }
 
@@ -7562,7 +7566,7 @@ EscFlow esc_flow(const Shared &sh, const mrb::Irep &irep, std::uint64_t params) 
     for (std::size_t i = 0; i < n; ++i) {
       const mrb::Insn &in = insns[i];
       s.assign(f.in[i].begin(), f.in[i].end());
-      const std::vector<std::uint32_t> &x = in.args;
+      const auto &x = in.args;
       if (in.op == mrb::OP_MOVE) {
         if (x[0] < N && x[1] < N) s[x[0]] = f.in[i][x[1]];
       } else if (in.op == mrb::OP_LOADSELF) {
@@ -7852,7 +7856,7 @@ EscPlan esc_plan(Shared &sh, const mrb::Irep &irep, Ctx &oc) {
   bool any = false;
   for (std::size_t i = 0; i < n; ++i) {
     const mrb::Insn &in = f.insns[i];
-    const std::vector<std::uint32_t> &x = in.args;
+    const auto &x = in.args;
     const EscCall &cl = f.call[i];
     std::string pre, post;
     // a use that may let a value out: its flags go first
@@ -8870,7 +8874,7 @@ const PblkBody &pblk_body(Shared &sh, const mrb::Irep &body) {
   std::set<std::size_t> yields, calls;
   for (std::size_t i = 1; i < insns.size(); ++i) {
     const mrb::Insn &in = insns[i];
-    const std::vector<std::uint32_t> &x = in.args;
+    const auto &x = in.args;
     if (in.op == mrb::OP_SUPER || in.op == mrb::OP_ARGARY) return pb;
     if (in.op == mrb::OP_BLKPUSH) {
       if (in.ext != 0 || (x[1] & 0xf) != 0 || i + 1 >= insns.size() || insns[i + 1].op != mrb::OP_BLKCALL ||
