@@ -1134,6 +1134,9 @@ class PointerNames {
     if (!typed) return;
     /* `a * b` is a product unless a declaration can start at `a`. */
     if (star) {
+      for (const auto &scope : scopes_) {
+        if (scope.count(toks_[j].text) != 0) return; /* `(a * b)`: `a` is a variable */
+      }
       size_t h = j;
       while (h >= 2 && toks_[h - 1].kind == EDG_TOK_COLON_COLON) h -= 2;
       while (h > 0 && (toks_[h - 1].text == "const" || toks_[h - 1].text == "static" ||
@@ -1158,11 +1161,16 @@ class PointerNames {
     /* Unary `*`s in front: what is compared or assigned is what it points at. */
     int derefs = 0;
     size_t j = i;
+    while (j >= 2 && (toks_[j - 1].kind == EDG_TOK_DOT || toks_[j - 1].kind == EDG_TOK_ARROW) &&
+           toks_[j - 2].kind == EDG_TOK_IDENTIFIER) {
+      j -= 2; /* `*a.b` */
+    }
     while (j > 0 && toks_[j - 1].kind == EDG_TOK_STAR) {
       --j;
       ++derefs;
     }
-    if (derefs > 0 && j > 0) {
+    /* A product is not assigned to, so a `*` before `name =` dereferences. */
+    if (derefs > 0 && j > 0 && !(i + 1 < toks_.size() && toks_[i + 1].kind == EDG_TOK_ASSIGN)) {
       const Tok &b = toks_[j - 1];
       /* after an operand it multiplies */
       if (b.kind == EDG_TOK_NUMBER || b.kind == EDG_TOK_RPAREN || b.kind == EDG_TOK_RBRACKET ||

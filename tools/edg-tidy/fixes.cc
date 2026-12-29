@@ -521,7 +521,15 @@ void const_correctness(const Source &s, size_t i, const Diagnostic &d, Fixes &ou
   /* `T (&name)(args)`: the edit would go inside the declarator's parentheses. */
   if (s.is(at + 1, ")") && s.is(at + 2, "(")) return;
   size_t j = at;
-  if (starts(d.message, "pointee ") || (!q[1].empty() && q[1].back() == '&')) {
+  const bool pointee = starts(d.message, "pointee ") || (!q[1].empty() && q[1].back() == '&');
+  /* `static_cast<T *>(name)` further on: const would not survive it. */
+  for (size_t k = at + 1; pointee && k + 2 < s.n; ++k) {
+    if (!(s.is(k, ">") && s.is(k - 1, "*") && s.is(k + 1, "(") && s.is(k + 2, q[0].c_str()) && s.is(k + 3, ")"))) continue;
+    size_t open = k;
+    while (open > at && !s.is(open, "<")) --open;
+    if (!s.is(open + 1, "const") && (s.is(open - 1, "static_cast") || s.is(open - 1, "reinterpret_cast"))) return;
+  }
+  if (pointee) {
     while (j > i && !s.is(j - 1, "*") && !s.is(j - 1, "&") && !s.is(j - 1, "&&")) --j;
     if (j == i) return;
     out.push_back({s.begin(j - 1), 0, " const"});
@@ -586,7 +594,10 @@ void google_casting(const Source &s, size_t i, const Diagnostic &d, Fixes &out) 
       if (c == npos) return;
       const size_t e = s.unary_end(c + 1);
       if (e == npos) return;
-      const std::string cast = "static_cast<" + s.slice(i + 1, c - 1) + ">";
+      const std::string type = s.slice(i + 1, c - 1);
+      /* Nearly always from a pointer, which takes reinterpret_cast: left alone. */
+      if (ends(type, "intptr_t")) return;
+      const std::string cast = "static_cast<" + type + ">";
       if (s.is(c + 1, "(") && s.close(c + 1) == e) {
         out.push_back({s.begin(i), s.begin(c + 1) - s.begin(i), cast});
       } else {

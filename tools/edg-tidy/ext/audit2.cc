@@ -1098,7 +1098,7 @@ void more_nullptr(const TokenPass &pass, const Decls &decls) {
                                         t[i - 3].kind == EDG_TOK_COLON_COLON);
       if (is_word(t[i - 2]) && !qualified && pointer(t[i - 2].text)) report(i);
       const auto f = decls.params.find(t[i - 2].text);
-      if (f != decls.params.end() && !f->second.empty() && f->second[0].back() == '*') report(i);
+      if (!qualified && f != decls.params.end() && !f->second.empty() && f->second[0].back() == '*') report(i);
     } else if (b.kind == EDG_TOK_RPAREN && i >= 3 && t[i - 2].kind == EDG_TOK_STAR) {
       report(i); /* `(char *)0` */
     } else if (b.kind == EDG_TOK_ASSIGN && i >= 4) {
@@ -1112,7 +1112,7 @@ void more_nullptr(const TokenPass &pass, const Decls &decls) {
       }
       if (declared || (t[i - 3].kind == EDG_TOK_STAR && is_word(t[i - 2]) &&
                        (t[i - 4].kind == EDG_TOK_COLON_COLON || t[i - 4].kind == EDG_TOK_LPAREN ||
-                        t[i - 4].kind == EDG_TOK_COMMA || is_word(t[i - 4])))) {
+                        t[i - 4].kind == EDG_TOK_COMMA || (is_word(t[i - 4]) && !t[i - 4].is_id("return"))))) {
         report(i);
       }
     } else if (b.kind == EDG_TOK_LBRACE || b.kind == EDG_TOK_COMMA) {

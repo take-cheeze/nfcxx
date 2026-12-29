@@ -156,3 +156,16 @@ assert_eq "fix readability-container-size-empty" "$(cat <<'EOF'
 void sz(const std::vector<int> &v) { if (!v.empty()) {} if (v.empty()) {} if (v.empty()) {} if (!v.empty()) {} }
 EOF
 )" "$(fixed_by readability-container-size-empty)"
+cat > "$TMP/fixnp2.cc" <<'EOF'
+struct C { int *gc_flag; };
+long t(long);
+void h(long);
+bool f(long a, C &ctx, int *rel, long *v) {
+  long sa = t(a), sb = t(a);
+  h(sa * sb);
+  if (sb == 0) *ctx.gc_flag = 0;
+  if (rel) *rel = 0;
+  return *v = 0;
+}
+EOF
+assert_eq "use-nullptr: a product, a dereferenced member" "$("$BIN" --fast --checks='-*,modernize-use-nullptr' "$TMP/fixnp2.cc" -- -std=c++17 2>/dev/null)" ""
