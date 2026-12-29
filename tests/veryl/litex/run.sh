@@ -27,6 +27,7 @@
 # PAIRS=0, with CNN: each layer on its own, none in turns with the next.
 # RELAYS=0, with CONV or CNN: no groups of kernels that relieve one another (Relay in ../nvdla/driver.h).
 # If CNN has inputs.bin, labels.bin and reference.bin, those are taken, for any network (../nvdla/resnet8.py).
+# A run on the board that fails keeps what the board sent, in a file under $TMPDIR whose name it prints.
 # Skips unless scripts/setup-pathb.sh and setup-veryl.rb have run and $PYTHON (default python3) has litex (with CPU or on the board
 # also litex-boards, litedram, the VexRiscv, picolibc and compiler-rt packages, meson, ninja and a riscv64-unknown-elf-gcc in PATH).
 set -euo pipefail
@@ -43,7 +44,16 @@ tool=$([ -n "$tty" ] && echo "$loader" || echo verilator)
 command -v "$tool" >/dev/null || { echo "skip: no $tool"; exit 0; }
 [ -z "$tty${CPU:-}" ] || command -v riscv64-unknown-elf-gcc >/dev/null || { echo "skip: no riscv64-unknown-elf-gcc"; exit 0; }
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+# What the board sent is all there is to tell why a run on it failed, and it may not happen again: that is kept.
+end() {
+  local status=$?
+  if [ $status != 0 ] && [ -s "$tmp/raw" ]; then
+    local kept
+    kept=$(mktemp "${TMPDIR:-/tmp}/veryl-board-XXXXXX.log") && cp "$tmp/raw" "$kept" && echo "what the board sent: $kept"
+  fi
+  rm -rf "$tmp"
+}
+trap end EXIT
 kernels=() parts=1 run_firmware="#include \"$here/firmware.cpp\""
 if [ -n "${MNIST:-}" ]; then
   mkdir "$tmp/model"
