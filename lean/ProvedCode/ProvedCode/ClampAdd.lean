@@ -32,11 +32,11 @@ leanf_3_ub:
   movq 8(%rsi), %rcx
   addq %rcx, %rax
   testq %rax, %rax
-  jl leanf_3_ub__xbb344
+  jl leanf_3_ub__b0
   cmpq $1000, %rax
-  jge leanf_3_ub__xbb342
+  jge leanf_3_ub__b1
   cmpq $1000, %rax
-  jge leanf_3_ub__xbb341
+  jge leanf_3_ub__b2
   movq %rax, (%rdi)
   movl $1, %eax
   movq %rbp, %rsp
@@ -44,7 +44,7 @@ leanf_3_ub:
   retq⸩
 
 def clampBig : Program := ⸨prog|
-leanf_3_ub__xbb342:
+leanf_3_ub__b1:
   movq $1000, (%rdi)
   movl $1, %eax
   movq %rbp, %rsp
@@ -52,14 +52,14 @@ leanf_3_ub__xbb342:
   retq⸩
 
 def clampBail : Program := ⸨prog|
-leanf_3_ub__xbb344:
+leanf_3_ub__b0:
   xorl %eax, %eax
   movq %rbp, %rsp
   popq %rbp
   retq⸩
 
 def clampDead : Program := ⸨prog|
-leanf_3_ub__xbb341:
+leanf_3_ub__b2:
   callq abort⸩
 
 def clampCode : Program := clampEntry ++ clampBig ++ clampBail ++ clampDead
