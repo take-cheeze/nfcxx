@@ -9,7 +9,7 @@ root=$(cd "$(dirname "$0")/../../.." && pwd)
 [ -d "${INSTANTGS_DIR:-}/instantgs" ] || { echo "SKIP: cuda metal: set INSTANTGS_DIR to a checkout of InstantGS"; exit 0; }
 port=$root/tests/cuda/metal/instantgs
 out=$(mktemp -d); trap 'rm -rf "$out"' EXIT
-cp -R "$INSTANTGS_DIR/instantgs" "$out/instantgs" && patch -s -p1 -d "$out" < "$port/port.patch" || { echo "FAIL port.patch does not apply"; exit 1; }
+(cd "$INSTANTGS_DIR" && tar cf - --exclude .git .) | tar xf - -C "$out" && patch -s -p1 -d "$out" < "$port/port.patch" || { echo "FAIL port.patch does not apply"; exit 1; }
 src=$out/instantgs
 export TMPDIR=$out NFCXX_CU_CACHE=$out/cache NFCXX_CUDA_TARGET=metal NFCXX_BACKEND=gcc
 unset CUDA_HOME

@@ -33,11 +33,17 @@ How the model of CUDA maps:
 - 64-bit atomic operations are refused, except an and, or or xor whose old value is not read: those are two 32-bit ones,
   so another thread can see one half changed before the other.
 - A float atomic add on shared memory is a loop of compare and swap.
-- A threadgroup has at most 1024 threads and 32 KB of shared memory.
+- A threadgroup has at most 1024 threads and 32 KB of shared memory. A launch that asks for more is refused with a message.
+- **Mapped memory is the kernel's once its launch is over.** A host that polls a word of `cudaHostAlloc` memory can see a
+  kernel's later store before its earlier ones (seen on an M4: a "ready" word up to half a millisecond ahead of the counts
+  stored before it, `__threadfence_system` between them). After `cudaStreamSynchronize`, or once `cudaStreamQuery` no
+  longer says `cudaErrorNotReady`, the memory is as the kernel left it.
+- A buffer has no reserved address range to grow into (`cuMemAddressReserve`): a shared `MTLBuffer` costs its whole length
+  once a kernel uses any of it.
+- An exception thrown by the host code of a `.cu` file does not pass through frames of the system's compiler (below).
 - Not supported: cooperative launches, `printf` in a kernel, function pointers, and inline PTX beyond what the Vulkan target takes.
 - An event's time is taken by waiting for the GPU when the event is recorded.
 - One launch per command buffer is simple and not fast; nothing has been measured.
-- InstantGS does not work yet (below).
 
 ## Memory of another API
 
@@ -48,7 +54,20 @@ torch; CI does not run it). From Python, the buffer is `t.untyped_storage().data
 
 ## Tests
 
-`tests/cuda/metal/run.sh` builds `tests/cuda/vulkan`'s programs with `-DNFCXX_NO_DOUBLE` and `vec.cu`, and runs them.
+`tests/cuda/metal/run.sh` builds `tests/cuda/vulkan`'s programs with `-DNFCXX_NO_DOUBLE` and `vec.cu`, `match.cu`
+(`__match_any_sync`), `warp.cu` (warp operations after the lanes went different ways) and `order.cu` (launches that depend on
+the one before), and runs them.
+
+`NFCXX_METAL_DUMP=DIR` writes each kernel's Metal source as `DIR/<kernel>.metal` when it is compiled, and
+`NFCXX_METAL_SYNC=1` waits for each launch, which tells a fault of timing from one within a kernel.
+
+## A program of two compilers
+
+A Python extension has host files that include PyTorch's headers, which the system's compiler builds, and `.cu` files, which
+nfcxx builds. nfcxx's objects use its own C++ runtime (exceptions and type information) and the system's use libc++abi;
+linked into one image, libc++abi's unwinder reads the other's type information and the process dies. So the `.cu` objects
+are linked by nfcxx into a library of their own, and the host objects by the system's compiler with `-lc++ -lc++abi` named
+first (`tests/cuda/metal/instantgs/train.sh`). An exception still cannot cross from one to the other.
 
 ## InstantGS
 
@@ -64,6 +83,31 @@ What the port changes:
   sum of them. Apple's GPUs promise no forward progress between threadgroups, which a lookback's wait needs.
 - `ImageTileSplitRule::depth_factor` is a `float`.
 
-The sort and the bucket offsets are run and checked against the CPU; nothing else of InstantGS has been run. Their speed has
-not been measured. Training needs InstantGS's host side on PyTorch's MPS device, which is not done: it uses the CUDA
-driver's virtual memory for its growing buffers, PyTorch's CUDA allocator and streams, and CUDA tensors throughout.
+- `training/densification/structure_tensor_kernels.cu`: a tile of 8 rows in place of 16, for 28.7 KB of shared memory in
+  place of 47.3.
+- `tensors.cpp`: a buffer grows by a new allocation and a copy, so its address changes (upstream reserves an address range
+  with the CUDA driver).
+- `common/cuda.h` and `rasterizer/pairs.h`: a count that a kernel publishes to mapped memory is read once the launches are
+  over ("Limits").
+- Tensors are on a PyTorch device of this port, `nfcxx` (`torch_device.cpp`, `nfcxx_torch_device.py`): PyTorch's
+  `PrivateUse1` backend with an allocator over `cudaMalloc`, so a tensor's `data_ptr()` is what a kernel takes. The few
+  operations InstantGS needs of PyTorch itself (views, copies, a convolution) are there; any other runs on the CPU on a
+  copy. `shim/c10/cuda` stands in for PyTorch's CUDA headers.
+- `interface/image_loader.cpp` has no AVX2; the Python side has no `/proc`, `/dev/shm`, `prctl` or `torch.cuda`; LPIPS runs
+  on the CPU.
+
+## InstantGS end to end
+
+`tests/cuda/metal/instantgs/train.sh` builds the port, trains a synthetic scene (`synthetic_scene.py`: striped spheres,
+32 cameras of 400x300) for 999 steps and renders its test views; it needs a Python with torch and is not run by CI
+(`INSTANTGS_SCENE` and `INSTANTGS_ARGS` name another scene). On an
+M4 (10 GPU cores, 16 GB), the same 999 steps as `docs/notes/gpu.md`:
+
+| scene | Gaussians | training | PSNR | SSIM |
+|---|---|---|---|---|
+| synthetic | about 10,700 | 7 to 9 s | 34.6 | 0.969 |
+| playroom (`--compact_box_mult 0.25 --lambda_dssim 0.65`) | about 680,000 | 66 s | 30.9 | 0.913 |
+
+nvcc's playroom is 677,705 Gaussians at 30.93 dB and 0.913, in 1.6 s on its GPU: the result is the same and this is 40
+times slower, on another machine. Nothing has been tuned: each launch is a command buffer, every buffer is declared to each
+launch, the operations PyTorch runs go through the CPU, and a readback waits for all launches. The viewer is not built.

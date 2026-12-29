@@ -1,5 +1,326 @@
-Changes to InstantGS (github.com/jonggul2/InstantGS at e2a14b9, Apache-2.0) for Metal, docs/notes/cuda-metal.md.
-
+diff --git a/instantgs/__init__.py b/instantgs/__init__.py
+index f387b0d..c2efb09 100644
+--- a/instantgs/__init__.py
++++ b/instantgs/__init__.py
+@@ -1,4 +1,5 @@
+ import torch
++import nfcxx_torch_device  # Metal: the device of the tensors
+ from _instantgs import (SH_REST_VALUES, ActiveShDegree, Camera, GaussianParameters, RenderState, TrainingState,
+                         camera_upload, device, gaussian_model, image_ops)
+ 
+diff --git a/instantgs/common/cuda.h b/instantgs/common/cuda.h
+index 1fc8e12..73865b5 100644
+--- a/instantgs/common/cuda.h
++++ b/instantgs/common/cuda.h
+@@ -14,6 +14,7 @@ inline void requireCuda(cudaError_t status, const char* operation)
+ }
+ 
+ // Returns once the stream published the word; throws if the stream idles without it.
++// Metal: the host may see the word before the words the kernel stored ahead of it, so the launches are waited for.
+ template <typename Arrived>
+ void waitForMappedWord(cudaStream_t stream, const Arrived& arrived, const char* what)
+ {
+@@ -29,11 +30,13 @@ void waitForMappedWord(cudaStream_t stream, const Arrived& arrived, const char*
+ 				std::atomic_thread_fence(std::memory_order_acquire);
+ 				if (!arrived())
+ 					throw std::runtime_error(std::string(what) + ": stream idle before the word was written");
++				requireCuda(cudaStreamSynchronize(stream), what);
+ 				return;
+ 			}
+ 		}
+ 		std::this_thread::yield();
+ 	}
++	requireCuda(cudaStreamSynchronize(stream), what);
+ 	std::atomic_thread_fence(std::memory_order_acquire);
+ }
+ 
+diff --git a/instantgs/interface/camera.cpp b/instantgs/interface/camera.cpp
+index 0c6e70b..45888c8 100644
+--- a/instantgs/interface/camera.cpp
++++ b/instantgs/interface/camera.cpp
+@@ -77,7 +77,7 @@ std::pair<StackedCameraTransforms, py::list> uploadCameraTransforms(
+ {
+   const auto packed = packCameraTransforms(rotations, translations);
+   const auto count = rotations.shape(0);
+-  const auto fields = packed.to(at::kCUDA).split_with_sizes(cameraTransformRegionSizes(count));
++  const auto fields = packed.to(at::kPrivateUse1).split_with_sizes(cameraTransformRegionSizes(count));
+   const auto matrices = fields[0].reshape({count, 4, 4});
+   const auto centers = fields[1].reshape({count, 3});
+   const auto views = matrices.unbind();
+@@ -107,7 +107,7 @@ std::vector<StackedCameraImage> uploadCameraImages(const std::vector<at::Tensor>
+   for (const auto& members : indices) {
+     const auto& first = images[members.front()];
+     auto image_stack = at::empty({static_cast<int64_t>(members.size()), first.size(0), first.size(1), first.size(2)},
+-                                   first.options().device(at::kCUDA));
++                                   first.options().device(at::kPrivateUse1));
+     for (int64_t image_index = 0; image_index < static_cast<int64_t>(members.size()); ++image_index) {
+       const auto camera_index = members[image_index];
+       auto view = image_stack.select(0, image_index);
+diff --git a/instantgs/interface/gaussian_model.cpp b/instantgs/interface/gaussian_model.cpp
+index 3971e36..e0ef824 100644
+--- a/instantgs/interface/gaussian_model.cpp
++++ b/instantgs/interface/gaussian_model.cpp
+@@ -110,7 +110,7 @@ using PlyColumns = std::pair<std::vector<int64_t>, at::ScalarType>;
+ std::vector<at::Tensor> unpackPlyProperties(const py::array& records, const std::vector<PlyColumns>& properties)
+ {
+   const auto table = at::from_blob(const_cast<void*>(records.data()), {records.size(), records.itemsize()},
+-                                     at::TensorOptions().dtype(at::kByte)).cuda();
++                                     at::TensorOptions().dtype(at::kByte)).to(at::kPrivateUse1);
+   std::vector<at::Tensor> values;
+   values.reserve(properties.size());
+   for (const auto& [columns, dtype] : properties) {
+@@ -144,8 +144,8 @@ GaussianParameters pointCloudParameters(const at::Tensor& host_points, const at:
+   if (gaussian_count < 4)
+     throw py::value_error("point count must be at least 4, got " + std::to_string(gaussian_count));
+   py::gil_scoped_release release;
+-  auto fused_point_cloud = host_points.cuda();
+-  auto colors = host_colors.cuda();
++  auto fused_point_cloud = host_points.to(at::kPrivateUse1);
++  auto colors = host_colors.to(at::kPrivateUse1);
+   const auto dist2 = meanSquaredNeighborDistance(fused_point_cloud);
+   auto [dc, sh_rest, scales, rots, opacities] = STORAGE::CreateFromPcdCUDA(colors, dist2, 1e-7, opacity, sh_c0);
+   return {fused_point_cloud, opacities, scales, rots, dc, sh_rest.slice(0, 0, gaussian_count).detach()};
+diff --git a/instantgs/interface/image.cpp b/instantgs/interface/image.cpp
+index 094aabc..0596fa4 100644
+--- a/instantgs/interface/image.cpp
++++ b/instantgs/interface/image.cpp
+@@ -38,7 +38,7 @@ void bindMetricImages(py::module_& image_ops, py::module_& device)
+   image_ops.def("metric_image_pair", [](const at::Tensor& image, const at::Tensor& target) {
+     const auto normalized = [](const at::Tensor& bytes) {
+       static const auto cpu_divisor = at::scalar_tensor(static_cast<float>(kImageByteMax), at::kFloat);
+-      return byteImageToNormalized(bytes, bytes.is_cuda() ? byteImageDivisor(bytes.device()) : cpu_divisor);
++      return byteImageToNormalized(bytes, bytes.is_privateuseone() ? byteImageDivisor(bytes.device()) : cpu_divisor);
+     };
+     auto color = image.scalar_type() == at::kHalf
+         ? image.to(at::kFloat).clamp_(0.0, 1.0) : normalized(image);
+@@ -50,8 +50,9 @@ void bindMetricImages(py::module_& image_ops, py::module_& device)
+     auto bytes = image.scalar_type() == at::kHalf ? quantizeImageBytesInPlace(image.to(at::kFloat)) : image;
+     return bytes.permute({1, 2, 0}).contiguous().cpu();
+   });
++  device.def("synchronize", [] { C10_CUDA_CHECK(cudaDeviceSynchronize()); }, py::call_guard<py::gil_scoped_release>());
+   device.def("prewarm_cudnn", [] {
+-    const auto options = at::TensorOptions().device(at::kCUDA);
++    const auto options = at::TensorOptions().device(at::kPrivateUse1);
+     const std::array<int64_t, 2> unit{1, 1};
+     auto image = at::zeros({1, 3, 64, 64}, options);
+     auto filters = at::zeros({64, 3, 3, 3}, options);
+diff --git a/instantgs/interface/image_loader.cpp b/instantgs/interface/image_loader.cpp
+index 8fea5e7..b33e889 100644
+--- a/instantgs/interface/image_loader.cpp
++++ b/instantgs/interface/image_loader.cpp
+@@ -9,7 +9,6 @@
+ #include <string>
+ #include <string_view>
+ #include <vector>
+-#include <immintrin.h>
+ #include <jpeglib.h>
+ #include <libdeflate.h>
+ 
+@@ -39,11 +38,6 @@ struct WeightPair {
+   uint32_t low, high;
+ };
+ 
+-// 16-bit values [channel][row][2 neighbouring pixels].
+-struct alignas(kVectorBytes) PixelPairs {
+-  __m256i channels[kChannels];
+-};
+-
+ double bicubic(double x)
+ {
+   constexpr double a = -0.5;
+@@ -90,101 +84,57 @@ struct ResizeWeights {
+   const WeightPair* operator[](int i) const { return &values[static_cast<size_t>(i) * max_pairs]; }
+ };
+ 
+-// Only these functions use AVX2, so that a CPU without it can load the module. Tree PRE would copy the sums of the
+-// inner loops at every step.
+-#pragma GCC push_options
+-#pragma GCC target("avx2")
+-#pragma GCC optimize("no-tree-pre")
+-
+-struct WeightedSums {
+-  __m256i low, high;
+-
+-  WeightedSums() : low(_mm256_set1_epi32(1 << (kWeightBits - 1))), high(_mm256_setzero_si256()) {}
+-
+-  void add(__m256i pixels, const WeightPair& weights)
+-  {
+-    low = _mm256_add_epi32(low, _mm256_madd_epi16(pixels, _mm256_set1_epi32(weights.low)));
+-    high = _mm256_add_epi32(high, _mm256_madd_epi16(pixels, _mm256_set1_epi32(weights.high)));
+-  }
+-
+-  __m256i rounded() const
+-  {
+-    return _mm256_srai_epi32(_mm256_add_epi32(low, _mm256_slli_epi32(high, kLowWeightBits)), kWeightBits);
+-  }
+-};
++// Not x86: the sums of the AVX2 code, one value at a time. A weight is high << kLowWeightBits | low.
++int weightAt(const WeightPair* weights, int offset)
++{
++  const WeightPair& pair = weights[offset / 2];
++  const int shift = offset % 2 * 16;
++  const int low = static_cast<int>(pair.low >> shift & 0xFFFF);
++  const int high = static_cast<int16_t>(pair.high >> shift & 0xFFFF);
++  return high * (1 << kLowWeightBits) + low;
++}
+ 
+-void pairPixels(const uint8_t* input, size_t stride, int width, PixelPairs* pairs)
++uint8_t roundedByte(int64_t sum)
+ {
+-  // Bytes [R0 G0 R1 G1], [B0 R2 B1 R3] and [G2 B2 G3 B3] of 4 pixels.
+-  const __m256i neighbours = _mm256_broadcastsi128_si256(
+-      _mm_setr_epi8(0, 1, 3, 4, 2, 6, 5, 9, 7, 8, 10, 11, -1, -1, -1, -1));
+-  const __m256i low_bytes = _mm256_set1_epi16(0xFF);
+-  for (int x = 0; x < width; x += 4, input += 4 * kChannels, pairs += 2) {
+-    __m256i rows[4];
+-    for (int row = 0; row < 4; ++row)
+-      rows[row] = _mm256_shuffle_epi8(_mm256_set_m128i(
+-          _mm_loadu_si128(reinterpret_cast<const __m128i*>(input + (row + 4) * stride)),
+-          _mm_loadu_si128(reinterpret_cast<const __m128i*>(input + row * stride))), neighbours);
+-    const __m256i even = _mm256_unpacklo_epi32(rows[0], rows[2]), odd = _mm256_unpacklo_epi32(rows[1], rows[3]);
+-    const __m256i red_green = _mm256_unpacklo_epi32(even, odd), blue_red = _mm256_unpackhi_epi32(even, odd);
+-    const __m256i green_blue = _mm256_unpacklo_epi32(
+-        _mm256_unpackhi_epi32(rows[0], rows[2]), _mm256_unpackhi_epi32(rows[1], rows[3]));
+-    pairs[0] = {_mm256_and_si256(red_green, low_bytes), _mm256_srli_epi16(red_green, 8),
+-                _mm256_and_si256(blue_red, low_bytes)};
+-    pairs[1] = {_mm256_srli_epi16(blue_red, 8), _mm256_and_si256(green_blue, low_bytes),
+-                _mm256_srli_epi16(green_blue, 8)};
+-  }
++  const int64_t value = (sum + (1 << (kWeightBits - 1))) >> kWeightBits;
++  return static_cast<uint8_t>(std::min<int64_t>(std::max<int64_t>(value, 0), 255));
+ }
+ 
+-// Writes the columns [begin, end) of 8 rows as [row][channel][plane_width].
+-void resizeRows(const PixelPairs* pairs, const ResizeWeights& weights, int begin, int end, int plane_width,
+-                uint8_t* output)
++// Writes the columns [0, width) of `count` rows as [row][channel][plane_width].
++void resizeRows(const uint8_t* input, size_t input_stride, int count, const ResizeWeights& weights, int width,
++                int plane_width, uint8_t* output)
+ {
+-  const __m256i transpose = _mm256_broadcastsi128_si256(
+-      _mm_setr_epi8(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15));
+-  for (int x = begin; x < end; x += 4) {
+-    __m256i pixels[kChannels][4];
+-    for (int i = 0; i < 4; ++i) {
+-      const int column = std::min(x + i, end - 1), count = weights.counts[column];
+-      const WeightPair* const column_weights = weights[column];
+-      const PixelPairs* const input = pairs + (weights.starts[column] - weights.starts[begin]) / 2;
+-      WeightedSums sums[kChannels];
+-      for (int k = 0; k < count; ++k)
+-        for (int channel = 0; channel < kChannels; ++channel)
+-          sums[channel].add(input[k].channels[channel], column_weights[k]);
++  for (int x = 0; x < width; ++x) {
++    const WeightPair* const column = weights[x];
++    const int start = weights.starts[x], taps = 2 * weights.counts[x];
++    for (int row = 0; row < count; ++row) {
++      const uint8_t* const pixels = input + row * input_stride + static_cast<size_t>(start) * kChannels;
++      int64_t sums[kChannels] = {};
++      for (int k = 0; k < taps; ++k) {
++        const int weight = weightAt(column, k);
++        if (weight != 0)
++          for (int channel = 0; channel < kChannels; ++channel)
++            sums[channel] += static_cast<int64_t>(pixels[k * kChannels + channel]) * weight;
++      }
+       for (int channel = 0; channel < kChannels; ++channel)
+-        pixels[channel][i] = sums[channel].rounded();
+-    }
+-    for (int channel = 0; channel < kChannels; ++channel) {
+-      const __m256i* const columns = pixels[channel];
+-      const __m256i words = _mm256_packus_epi16(
+-          _mm256_packs_epi32(columns[0], columns[1]), _mm256_packs_epi32(columns[2], columns[3]));
+-      alignas(kVectorBytes) uint8_t block[kBlockRows][4];
+-      _mm256_store_si256(reinterpret_cast<__m256i*>(block), _mm256_shuffle_epi8(words, transpose));
+-      for (int row = 0; row < kBlockRows; ++row)
+-        std::memcpy(output + (static_cast<size_t>(row) * kChannels + channel) * plane_width + x, block[row], 4);
++        output[(static_cast<size_t>(row) * kChannels + channel) * plane_width + x] = roundedByte(sums[channel]);
+     }
+   }
+ }
+ 
+ void sumRows(const uint8_t* const* rows, const WeightPair* weights, int count, int size, uint8_t* output)
+ {
+-  const __m256i zero = _mm256_setzero_si256();
+-  for (int x = 0; x < size; x += kVectorBytes) {
+-    WeightedSums sums[4];
+-    for (int k = 0; k < count; ++k) {
+-      const __m256i first = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(rows[2 * k] + x));
+-      const __m256i second = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(rows[2 * k + 1] + x));
+-      const __m256i left = _mm256_unpacklo_epi8(first, second), right = _mm256_unpackhi_epi8(first, second);
+-      sums[0].add(_mm256_unpacklo_epi8(left, zero), weights[k]);
+-      sums[1].add(_mm256_unpackhi_epi8(left, zero), weights[k]);
+-      sums[2].add(_mm256_unpacklo_epi8(right, zero), weights[k]);
+-      sums[3].add(_mm256_unpackhi_epi8(right, zero), weights[k]);
+-    }
+-    _mm256_storeu_si256(reinterpret_cast<__m256i*>(output + x), _mm256_packus_epi16(
+-        _mm256_packs_epi32(sums[0].rounded(), sums[1].rounded()),
+-        _mm256_packs_epi32(sums[2].rounded(), sums[3].rounded())));
++  std::vector<int64_t> sums(size, 0);
++  for (int k = 0; k < 2 * count; ++k) {
++    const int weight = weightAt(weights, k);
++    if (weight == 0)
++      continue;
++    const uint8_t* const row = rows[k];
++    for (int x = 0; x < size; ++x)
++      sums[x] += static_cast<int64_t>(row[x]) * weight;
+   }
++  for (int x = 0; x < size; ++x)
++    output[x] = roundedByte(sums[x]);
+ }
+ 
+ void splitRow(const uint8_t* input, size_t width, size_t plane_size, uint8_t* output)
+@@ -213,13 +163,14 @@ void undoFilters(const uint8_t* input, size_t input_stride, int pixel_bytes, int
+     }
+     return pixels;
+   };
+-  const Pixels rows = {0, 1, 2, 3, 4, 5, 6, 7}, rows_above = {7, 0, 1, 2, 3, 4, 5, 6};
++  const Pixels rows = {0, 1, 2, 3, 4, 5, 6, 7};
+   const Bytes zero = {}, filter = reinterpret_cast<Bytes>((load(input, input_stride) & 0xFF) * 0x01010101);
+   const uint8_t* const above = output + (kBlockRows - 1) * output_stride;
+   Bytes left = zero, corner = zero;
+   for (int step = 0; step < width + kBlockRows - 1; ++step) {
+     const Pixels filtered = load(input + 1 + step * pixel_bytes, input_stride - pixel_bytes) & (rows <= step);
+-    Pixels pixels = __builtin_shuffle(reinterpret_cast<Pixels>(left), rows_above);
++    const Pixels left_pixels = reinterpret_cast<Pixels>(left);
++    Pixels pixels = __builtin_shufflevector(left_pixels, left_pixels, 7, 0, 1, 2, 3, 4, 5, 6);
+     std::memcpy(&pixels, above + step * kChannels, sizeof(int32_t));
+     const Bytes up = reinterpret_cast<Bytes>(pixels);
+     const Bytes average = (left & up) + ((left ^ up) >> 1);
+@@ -241,7 +192,6 @@ void undoFilters(const uint8_t* input, size_t input_stride, int pixel_bytes, int
+   }
+ }
+ 
+-#pragma GCC pop_options
+ 
+ int roundUp(int value, int multiple)
+ {
+@@ -253,23 +203,19 @@ void resizeImage(const ReadRow& read_row, int input_width, int input_height, con
+ {
+   const auto [data, width, height] = output;
+   const ResizeWeights horizontal(input_width, width, kBlockColumns), vertical(input_height, height, 1);
+-  const size_t input_stride = static_cast<size_t>(input_width) * kChannels + sizeof(__m128i);
++  const size_t input_stride = static_cast<size_t>(input_width) * kChannels + 16;
+   const int plane_width = roundUp(width, kVectorBytes), stride = kChannels * plane_width;
+   const int ring_rows = roundUp(2 * vertical.max_pairs + kBlockRows, kBlockRows);
+   std::vector<uint8_t> input(kBlockRows * input_stride), ring(static_cast<size_t>(ring_rows) * stride), row(stride);
+-  std::vector<PixelPairs> pairs(input_width / 2 + 4);
+   std::vector<const uint8_t*> rows(2 * vertical.max_pairs);
+   int next_row = 0;
+   for (int y = 0; y < height; ++y) {
+     for (; next_row < vertical.ends[y]; next_row += kBlockRows) {
+-      for (int i = 0; i < std::min(kBlockRows, input_height - next_row); ++i)
++      const int block_rows = std::min(kBlockRows, input_height - next_row);
++      for (int i = 0; i < block_rows; ++i)
+         read_row(&input[i * input_stride]);
+       uint8_t* const resized = &ring[static_cast<size_t>(next_row % ring_rows) * stride];
+-      for (int x = 0; x < width; x += kBlockColumns) {
+-        const int end = std::min(x + kBlockColumns, width), first = horizontal.starts[x];
+-        pairPixels(&input[first * kChannels], input_stride, horizontal.ends[end - 1] - first, pairs.data());
+-        resizeRows(pairs.data(), horizontal, x, end, plane_width, resized);
+-      }
++      resizeRows(input.data(), input_stride, block_rows, horizontal, width, plane_width, resized);
+     }
+     for (size_t k = 0; k < rows.size(); ++k)
+       rows[k] = &ring[(vertical.starts[y] + k) % ring_rows * stride];
 diff --git a/instantgs/rasterizer/binning.cu b/instantgs/rasterizer/binning.cu
 index 63f49b0..25279e5 100644
 --- a/instantgs/rasterizer/binning.cu
@@ -133,3 +454,492 @@ index 0a4242f..b2077dc 100644
  	p.bucket_shift = pairs < r.light_pairs ? kMinBucketShift : pairs >= r.heavy_pairs ? kMaxBucketShift
  		: kMidBucketShift;
  	return p;
+diff --git a/instantgs/rasterizer/pairs.h b/instantgs/rasterizer/pairs.h
+index 2b428e3..f775f3b 100644
+--- a/instantgs/rasterizer/pairs.h
++++ b/instantgs/rasterizer/pairs.h
+@@ -121,7 +121,8 @@ struct PairCountTracker
+ 			const int slot = (int)(tail % kSlots);
+ 			if (!slots[slot].pending) { ++tail; continue; }
+ 			if (slots[slot].due) break;
+-			if (!sentinelReady(slot))
++			// Metal: the count is the kernel's once its launch is over
++			if (!sentinelReady(slot) || cudaStreamQuery(slots[slot].stream) == cudaErrorNotReady)
+ 			{
+ 				if (!block) break;
+ 				waitSentinel(slot);
+diff --git a/instantgs/rasterizer/rasterizer.cpp b/instantgs/rasterizer/rasterizer.cpp
+index 30e509e..79477bc 100644
+--- a/instantgs/rasterizer/rasterizer.cpp
++++ b/instantgs/rasterizer/rasterizer.cpp
+@@ -28,7 +28,7 @@ static ImageTileSplitRule imageTileSplitRule(const unsigned int* d_count, unsign
+ 	const auto bound = [](double pairs) {
+ 		return pairs <= 0.0 ? 0u : (uint32_t)std::min(std::ceil(pairs), (double)std::numeric_limits<uint32_t>::max());
+ 	};
+-	return {d_count, cap, policy.tile_split_min, (uint32_t)std::max(1.0, std::round(ppp)), policy.depth_factor,
++	return {d_count, cap, policy.tile_split_min, (uint32_t)std::max(1.0, std::round(ppp)), (float)policy.depth_factor,
+ 		bound(32.0 * (kLightBucketWaves * policy.bucket_wave_warps - (double)num_tiles)),
+ 		bound(32.0 * (kHeavyBucketWaves * policy.bucket_wave_warps - (double)num_tiles))};
+ }
+diff --git a/instantgs/tensors.cpp b/instantgs/tensors.cpp
+index 85cf231..52de3d9 100644
+--- a/instantgs/tensors.cpp
++++ b/instantgs/tensors.cpp
+@@ -1,6 +1,4 @@
+-#include <cuda.h>
+ #include <cuda_runtime_api.h>
+-#include <dlfcn.h>
+ #include <cstdint>
+ #include <initializer_list>
+ #include <memory>
+@@ -24,129 +22,50 @@ namespace
+ {
+ constexpr double kScratchHeadroom = 0.125;
+ 
+-template <typename Entry>
+-Entry driverEntry(const char* name)
+-{
+-	static void* const driver = dlopen("libcuda.so.1", RTLD_NOW);
+-	void* const entry = driver ? dlsym(driver, name) : nullptr;
+-	TORCH_CHECK(entry != nullptr, name, ": ", dlerror());
+-	return reinterpret_cast<Entry>(entry);
+-}
+-#define DRIVER(name) driverEntry<decltype(&name)>(#name)
+-
+-const char* driverErrorString(const CUresult result)
+-{
+-	const char* text = "unknown error";
+-	DRIVER(cuGetErrorString)(result, &text);
+-	return text;
+-}
+-
+-void driverCheck(const CUresult result, const char* operation)
+-{
+-	TORCH_CHECK(result == CUDA_SUCCESS, operation, ": ", driverErrorString(result));
+-}
+-
++// Metal: a buffer costs its whole length once a kernel uses it, so no address range is reserved ahead. A state buffer that
++// grows is a new buffer with what the old one had; its address changes.
+ struct DeviceRange
+ {
+-	struct Handle { size_t bytes; CUmemGenericAllocationHandle handle; };
+-	CUdeviceptr base = 0;
+-	size_t reserved = 0, mapped = 0, granularity = 0;
+-	CUmemAllocationProp prop = {};
+-	std::vector<Handle> handles;
+-	decltype(&cuMemUnmap) unmap = DRIVER(cuMemUnmap);
+-	decltype(&cuMemRelease) release = DRIVER(cuMemRelease);
+-	decltype(&cuMemAddressFree) address_free = DRIVER(cuMemAddressFree);
++	void* base;
++	size_t capacity;
+ };
+ size_t g_device_range_bytes = 0;
+ 
+-DeviceRange* reserveDeviceRange(const int device)
+-{
+-	auto range = std::make_unique<DeviceRange>();
+-	range->prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+-	range->prop.location = {CU_MEM_LOCATION_TYPE_DEVICE, device};
+-	static const auto granularity = DRIVER(cuMemGetAllocationGranularity);
+-	driverCheck(granularity(&range->granularity, &range->prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM),
+-		"cuMemGetAllocationGranularity");
+-	size_t free_bytes = 0, total_bytes = 0;
+-	C10_CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+-	range->reserved = (total_bytes + range->granularity - 1) / range->granularity * range->granularity;
+-	static const auto reserve = DRIVER(cuMemAddressReserve);
+-	driverCheck(reserve(&range->base, range->reserved, 0, 0, 0), "cuMemAddressReserve");
+-	return range.release();
+-}
+-
+-void mapDeviceRange(DeviceRange& range, const size_t bytes, const char* field)
+-{
+-	if (bytes <= range.mapped)
+-		return;
+-	const size_t handle_bytes = (bytes - range.mapped + range.granularity - 1) / range.granularity * range.granularity;
+-	TORCH_CHECK(range.mapped + handle_bytes <= range.reserved, "state buffer ", field, " must be at most ",
+-		range.reserved, " bytes, got ", bytes);
+-	static const auto create = DRIVER(cuMemCreate);
+-	static const auto map = DRIVER(cuMemMap);
+-	static const auto set_access = DRIVER(cuMemSetAccess);
+-	if (range.handles.size() == range.handles.capacity())
+-		range.handles.reserve(2 * range.handles.size() + 1);
+-	CUmemGenericAllocationHandle handle = 0;
+-	CUresult created = create(&handle, handle_bytes, &range.prop, 0);
+-	if (created == CUDA_ERROR_OUT_OF_MEMORY)
+-	{
+-		c10::cuda::CUDACachingAllocator::emptyCache();
+-		created = create(&handle, handle_bytes, &range.prop, 0);
+-	}
+-	TORCH_CHECK(created == CUDA_SUCCESS, "cuMemCreate of ", handle_bytes, " bytes for state buffer ", field, ": ",
+-		driverErrorString(created));
+-	const CUdeviceptr at = range.base + range.mapped;
+-	const CUresult mapped = map(at, handle_bytes, 0, handle, 0);
+-	if (mapped != CUDA_SUCCESS)
+-	{
+-		range.release(handle);
+-		driverCheck(mapped, "cuMemMap");
+-	}
+-	const CUmemAccessDesc access = {range.prop.location, CU_MEM_ACCESS_FLAGS_PROT_READWRITE};
+-	const CUresult accessible = set_access(at, handle_bytes, &access, 1);
+-	if (accessible != CUDA_SUCCESS)
+-	{
+-		range.unmap(at, handle_bytes);
+-		range.release(handle);
+-		driverCheck(accessible, "cuMemSetAccess");
+-	}
+-	range.handles.push_back({handle_bytes, handle});
+-	range.mapped += handle_bytes;
+-	g_device_range_bytes += handle_bytes;
+-}
+-
+ void releaseDeviceRange(void* context) noexcept
+ {
+ 	DeviceRange* const range = static_cast<DeviceRange*>(context);
+-	cudaDeviceSynchronize();
+-	CUdeviceptr at = range->base;
+-	for (const DeviceRange::Handle& handle : range->handles)
+-	{
+-		range->unmap(at, handle.bytes);
+-		range->release(handle.handle);
+-		at += handle.bytes;
+-	}
+-	range->address_free(range->base, range->reserved);
+-	g_device_range_bytes -= range->mapped;
++	cudaFree(range->base);
++	g_device_range_bytes -= range->capacity;
+ 	delete range;
+ }
+ 
+ void growInPlace(at::Tensor& t, const size_t n, const char* field)
+ {
+-	DeviceRange* range = t.storage().data_ptr().cast_context<DeviceRange>(&releaseDeviceRange);
+-	const int64_t size = (int64_t)n, none = 0;
+-	if (range == nullptr)
++	DeviceRange* const range = t.storage().data_ptr().cast_context<DeviceRange>(&releaseDeviceRange);
++	const size_t bytes = n * t.element_size();
++	at::TensorImpl* const impl = t.unsafeGetTensorImpl();
++	if (range == nullptr || bytes > range->capacity)
+ 	{
+-		range = reserveDeviceRange((int)t.get_device());
+-		t.set_(c10::Storage(c10::Storage::use_byte_size_t(), 0,
+-			at::DataPtr(reinterpret_cast<void*>(range->base), range, &releaseDeviceRange, t.device())),
+-			0, at::IntArrayRef(&none, 1));
++		const size_t kept = range != nullptr ? t.storage().nbytes() : 0;
++		const size_t want = range != nullptr ? std::max(bytes, range->capacity + range->capacity / 2) : bytes;
++		DeviceRange* const next = new DeviceRange{nullptr, (want + 16383) / 16384 * 16384};
++		const cudaError_t made = cudaMalloc(&next->base, next->capacity);
++		if (made != cudaSuccess)
++		{
++			const size_t capacity = next->capacity;
++			delete next;
++			TORCH_CHECK(false, "state buffer ", field, ": no memory for ", capacity, " bytes");
++		}
++		if (kept != 0)
++			C10_CUDA_CHECK(cudaMemcpy(next->base, range->base, kept, cudaMemcpyDeviceToDevice));
++		g_device_range_bytes += next->capacity;
++		impl->set_storage_and_dtype(c10::Storage(c10::Storage::use_byte_size_t(), bytes,
++			at::DataPtr(next->base, next, &releaseDeviceRange, t.device())), t.dtype());
++		impl->set_storage_offset(0);
+ 	}
+-	const size_t bytes = n * t.element_size();
+-	mapDeviceRange(*range, bytes, field);
+-	t.storage().set_nbytes(bytes);
+-	t.set_(t.storage(), 0, at::IntArrayRef(&size, 1));
++	else
++		t.storage().set_nbytes(bytes);
++	impl->set_sizes_contiguous({(int64_t)n});
+ }
+ 
+ void ensureScratch(at::Tensor& t, size_t N, const char* field)
+diff --git a/instantgs/training/densification/structure_tensor.cpp b/instantgs/training/densification/structure_tensor.cpp
+index e3eead7..da1fdb6 100644
+--- a/instantgs/training/densification/structure_tensor.cpp
++++ b/instantgs/training/densification/structure_tensor.cpp
+@@ -28,7 +28,7 @@ static at::Tensor GaussianWeightsCUDA(const int64_t kernel_size, const double si
+ 	for (int i = 0; i < kernel_size; ++i)
+ 		host_weights[(size_t)i] = (float)((double)host_weights[(size_t)i] / sum);
+ 
+-	auto weights = at::empty({kernel_size}, at::TensorOptions().dtype(at::kFloat).device(at::kCUDA));
++	auto weights = at::empty({kernel_size}, at::TensorOptions().dtype(at::kFloat).device(at::kPrivateUse1));
+ 	C10_CUDA_CHECK(cudaMemcpyAsync(weights.data_ptr<float>(), host_weights.data(), sizeof(float) * (size_t)kernel_size,
+ 		cudaMemcpyHostToDevice, c10::cuda::getCurrentCUDAStream()));
+ 	return weights;
+diff --git a/instantgs/training/densification/structure_tensor_kernels.cu b/instantgs/training/densification/structure_tensor_kernels.cu
+index 9c39edf..592d514 100644
+--- a/instantgs/training/densification/structure_tensor_kernels.cu
++++ b/instantgs/training/densification/structure_tensor_kernels.cu
+@@ -147,7 +147,8 @@ __device__ __forceinline__ void addLevel(WeightedTensor& sum, const ResampledLev
+ 	sum.weight = sum.weight + contribution.weight;
+ }
+ 
+-constexpr int kBaseTileW = 32, kBaseTileH = 16;
++// Metal: a threadgroup has 32 KiB of shared memory, so the tile is half as high and the input rows are not padded
++constexpr int kBaseTileW = 32, kBaseTileH = 8;
+ using STRUCTURE_TENSOR::kBaseRadius;
+ constexpr int kBaseSmoothW = kBaseTileW + 2 * (kBaseRadius + 1);
+ constexpr int kBaseSmoothH = kBaseTileH + 2 * (kBaseRadius + 1);
+@@ -156,11 +157,11 @@ constexpr int kBaseInputW = kBaseSmoothW + 2 * kBaseRadius;
+ constexpr int kBaseProdW = kBaseTileW + 2 * kBaseRadius;
+ constexpr int kBaseProdH = kBaseTileH + 2 * kBaseRadius;
+ constexpr int kBaseThreads = kBaseTileW * kBaseTileH;
+-constexpr int kBaseInputPitch = kBaseSmoothW + 32, kBaseSmoothPitch = kBaseProdW + 32;
++constexpr int kBaseInputPitch = kBaseInputW, kBaseSmoothPitch = kBaseProdW + 32;
+ constexpr int kBaseRegionA = 3 * kBaseHorizH * kBaseSmoothW;
+ constexpr int kBaseRegionB = 3 * kBaseHorizH * kBaseInputPitch;
+ static_assert(3 * kBaseSmoothH * kBaseSmoothPitch <= kBaseRegionB, "smooth fits region B");
+-static_assert((kBaseRegionA + kBaseRegionB) * sizeof(float) <= 48 * 1024,
++static_assert((kBaseRegionA + kBaseRegionB) * sizeof(float) <= 32 * 1024,
+ 	"base shared storage stays within the default per-block launch limit");
+ static_assert(3 * kBaseProdH * kBaseProdW <= kBaseRegionA, "products fit region A");
+ static_assert(3 * kBaseProdH * kBaseTileW <= kBaseRegionB, "products blur fits region B");
+diff --git a/instantgs/training/optimizer.cpp b/instantgs/training/optimizer.cpp
+index 389fe44..830e333 100644
+--- a/instantgs/training/optimizer.cpp
++++ b/instantgs/training/optimizer.cpp
+@@ -67,7 +67,7 @@ void bindEntropyCounters(Optimizer& optimizer, AdamBinding& next)
+ 	if (!optimizer.entropy_counts.defined())
+ 	{
+ 		optimizer.entropy_counts = at::empty({kEntropyCountWords},
+-			at::TensorOptions().device(at::kCUDA, c10::cuda::current_device()).dtype(at::kInt));
++			at::TensorOptions().device(at::kPrivateUse1, c10::cuda::current_device()).dtype(at::kInt));
+ 		optimizer.entropy_reciprocals = at::empty({kEntropyCountWords},
+ 			optimizer.entropy_counts.options().dtype(at::kFloat));
+ 		STORAGE::ZeroTensorsCUDA({optimizer.entropy_counts});
+diff --git a/instantgs/training/training.cpp b/instantgs/training/training.cpp
+index c3bac18..9a974d3 100644
+--- a/instantgs/training/training.cpp
++++ b/instantgs/training/training.cpp
+@@ -105,7 +105,7 @@ CameraTiles cameraTileLayout(const std::vector<Camera>& selected_cameras)
+     }
+   }
+   if (!lengths.empty())
+-    layout.tiles = at::empty({tile_count}, at::TensorOptions().dtype(at::kInt).device(at::kCUDA))
++    layout.tiles = at::empty({tile_count}, at::TensorOptions().dtype(at::kInt).device(at::kPrivateUse1))
+                        .split_with_sizes(lengths);
+   return layout;
+ }
+@@ -289,7 +289,7 @@ void prewarmTrainingKernels(const TrainingDrawPlan& draws, const DensityPlan& de
+ {
+   constexpr int64_t kLoadScratchBytes = 1 << 16;
+   const auto device = c10::cuda::current_device();
+-  const auto scratch_bytes = at::empty({kLoadScratchBytes}, at::TensorOptions().dtype(at::kByte).device(at::kCUDA));
++  const auto scratch_bytes = at::empty({kLoadScratchBytes}, at::TensorOptions().dtype(at::kByte).device(at::kPrivateUse1));
+   const LoadScratch scratch{static_cast<char*>(scratch_bytes.data_ptr()), static_cast<size_t>(kLoadScratchBytes),
+                             c10::cuda::getCurrentCUDAStream()};
+   std::set<std::tuple<int, bool, bool>> draw_kinds;
+diff --git a/render.py b/render.py
+index 250556d..a3f68bb 100644
+--- a/render.py
++++ b/render.py
+@@ -23,6 +23,7 @@ def render_set(views, render_state, set_dir, quiet, metrics=None):
+ def render_batch(views, render_state, offset, render_times, writer, metrics):
+     from time import perf_counter
+     import torch
++    from instantgs import device
+     from utils.image_writer import frame_filename
+ 
+     dtype = render_state.image_dtype
+@@ -31,11 +32,11 @@ def render_batch(views, render_state, offset, render_times, writer, metrics):
+         filenames.append(frame_filename(index))
+         renderings.append(torch.empty_like(view.original_image, dtype=dtype, device=view.world_view_transform.device,
+                                            memory_format=torch.contiguous_format))
+-    torch.cuda.synchronize()
++    device.synchronize()
+     for camera, rendering in zip(views, renderings):
+         start_time = perf_counter()
+         render_state.render(camera, out=rendering)
+-        torch.cuda.synchronize()
++        device.synchronize()
+         render_times.append(perf_counter() - start_time)
+     writer.save_frames(filenames, renderings, views)
+     if metrics is not None:
+diff --git a/scene/__init__.py b/scene/__init__.py
+index 440520c..4886ec2 100644
+--- a/scene/__init__.py
++++ b/scene/__init__.py
+@@ -53,7 +53,8 @@ class Scene:
+                 print("Loading Test Cameras")
+             test.load(prefetch)
+             self.test_cameras = test
+-        torch.cuda.current_stream().synchronize()
++        from instantgs import device
++        device.synchronize()
+         prefetch.close()
+         if input_cameras is not None:
+             input_ply = os.path.join(self.model_path, "input.ply")
+diff --git a/train.py b/train.py
+index d76d94d..16ba9b8 100644
+--- a/train.py
++++ b/train.py
+@@ -20,8 +20,7 @@ def train(args, scene_manager):
+     from instantgs import prepare_training_state
+ 
+     lpips = [preload_lpips()] if args.metrics_only and args.eval and not args.skip_lpips else []
+-    torch.cuda.reset_peak_memory_stats()
+-    resident_bytes = torch.cuda.memory_allocated()
++    resident_bytes = 0  # Metal: PyTorch does not count this device's memory
+     gaussians = GaussianModel()
+     schedule = training_schedule(args)
+     prepare_output_and_config(args)
+@@ -44,7 +43,7 @@ def train(args, scene_manager):
+     training_state.finalize_training()
+     train_time = perf_counter() - train_wall_start
+ 
+-    peak_memory_bytes = torch.cuda.max_memory_allocated() - resident_bytes + training_state.state_buffer_bytes
++    peak_memory_bytes = training_state.state_buffer_bytes - resident_bytes
+     report_training_stats(args.model_path, args.iterations, gaussians.get_xyz.shape[0], train_time, peak_memory_bytes,
+                           training_state.structure_tensor_time_sec)
+     scene_manager.prefetch_next()
+@@ -91,7 +90,6 @@ def evaluate(scene, compact_box_mult, skip_lpips, *, quiet=False):
+         return {}
+     with torch.no_grad():
+         render_state = prepare_render_state(scene, compact_box_mult)
+-        torch.cuda.empty_cache()
+         metrics = ImageMetrics(None if skip_lpips else load_lpips())
+         for _, chunk in view_batches(views, quiet=quiet):
+             metrics.add(zip(render_state.render_byte_images(chunk), (view.original_image for view in chunk)))
+diff --git a/utils/general_utils.py b/utils/general_utils.py
+index afc222c..867ab6f 100644
+--- a/utils/general_utils.py
++++ b/utils/general_utils.py
+@@ -38,9 +38,7 @@ def safe_state(silent):
+         sys.stdout = TimestampedOutput(sys.stdout, silent)
+     random.seed(0)
+     np.random.seed(0)
+-    torch.cuda.init()
+     torch.manual_seed(0)
+-    torch.cuda.set_device(0)
+ 
+ 
+ def minutes_seconds(seconds):
+diff --git a/utils/image_prefetch.py b/utils/image_prefetch.py
+index 7bdef40..ac349c7 100644
+--- a/utils/image_prefetch.py
++++ b/utils/image_prefetch.py
+@@ -6,7 +6,10 @@ import multiprocessing
+ import os
+ import shutil
+ import signal
++import sys
+ import tempfile
++import threading
++import time
+ from concurrent.futures import ProcessPoolExecutor, wait
+ from functools import lru_cache
+ from multiprocessing import get_context
+@@ -17,14 +20,24 @@ from utils.colmap import read_extrinsics_binary, sparse_directory
+ 
+ 
+ def decode_pool():
+-    pool = ProcessPoolExecutor(max_workers=len(os.sched_getaffinity(0)), mp_context=get_context("fork"),
++    pool = ProcessPoolExecutor(max_workers=(len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()), mp_context=get_context("fork"),
+                                initializer=decode_worker_init)
+     pool.submit(int)
+     return pool
+ 
+ 
++def exit_with_parent(parent):
++    # not Linux: no signal comes when the parent dies, so it is watched
++    while os.getppid() == parent:
++        time.sleep(0.5)
++    os._exit(0)
++
++
+ def decode_worker_init():
+-    ctypes.CDLL(None).prctl(1, signal.SIGKILL, 0, 0, 0)
++    if sys.platform == "linux":
++        ctypes.CDLL(None).prctl(1, signal.SIGKILL, 0, 0, 0)
++    else:
++        threading.Thread(target=exit_with_parent, args=(multiprocessing.parent_process().pid,), daemon=True).start()
+     if os.getppid() != multiprocessing.parent_process().pid:
+         os._exit(0)
+ 
+@@ -77,14 +90,14 @@ class ImagePrefetch:
+         with Image.open(paths[0]) as image:
+             size = image.size
+         self.shape = image_shape(size, self.resolution)
+-        folder = "/dev/shm"
++        folder = "/dev/shm" if os.path.isdir("/dev/shm") else tempfile.gettempdir()
+         needed, free = len(paths) * math.prod(self.shape), shutil.disk_usage(folder).free
+         if needed > free:
+             raise OSError(errno.ENOSPC, f"Free space must be at least {needed} bytes, got {free}", folder)
+-        self.file = tempfile.TemporaryFile(dir=folder)
++        self.file = tempfile.NamedTemporaryFile(dir=folder)
+         self.file.truncate(needed)
+         self.block = mmap.mmap(self.file.fileno(), 0)
+-        block = f"/proc/{os.getpid()}/fd/{self.file.fileno()}", os.fstat(self.file.fileno()).st_ino
++        block = self.file.name, os.fstat(self.file.fileno()).st_ino
+         for index, path in enumerate(paths):
+             self.pending[path] = index, self.pool.submit(decode_worker, block, index, path, size, self.resolution)
+ 
+diff --git a/utils/image_utils.py b/utils/image_utils.py
+index 54eff27..aac50fd 100644
+--- a/utils/image_utils.py
++++ b/utils/image_utils.py
+@@ -1,4 +1,5 @@
+ from functools import cache
++import os
+ import torch
+ from utils.general_utils import ProgressBar
+ from concurrent.futures import ThreadPoolExecutor
+@@ -23,14 +24,15 @@ lpips_loader = ThreadPoolExecutor(max_workers=1)
+ 
+ @cache
+ def preload_lpips():
+-    return lpips_loader.submit(LPIPS)
++    # INSTANTGS_NO_LPIPS: no LPIPS (its weights are downloaded)
++    return lpips_loader.submit((lambda: None) if os.environ.get("INSTANTGS_NO_LPIPS") else LPIPS)
+ 
+ 
+ @cache
+ def load_lpips():
+     with ThreadPoolExecutor(max_workers=1) as pool:
+         cudnn_prewarm = pool.submit(device.prewarm_cudnn)
+-        lpips = preload_lpips().result().cuda()
++        lpips = preload_lpips().result()  # Metal: on the CPU
+         cudnn_prewarm.result()
+     return lpips
+ 
+@@ -54,7 +56,7 @@ class ImageMetrics:
+             self.scores["SSIM"].append(ssim(image, gt_image))
+             self.scores["PSNR"].append(psnr(image, gt_image))
+             if self.lpips is not None:
+-                self.scores["LPIPS"].append(self.lpips(image, gt_image))
++                self.scores["LPIPS"].append(self.lpips(image.cpu(), gt_image.cpu()))
+ 
+     def per_view_scores(self):
+         vectors = [torch.stack(values).reshape(-1) for values in self.scores.values()]
+diff --git a/utils/scene_manager.py b/utils/scene_manager.py
+index ee7a7ff..b90264b 100644
+--- a/utils/scene_manager.py
++++ b/utils/scene_manager.py
+@@ -28,7 +28,7 @@ class SceneManager:
+             if index:
+                 from instantgs import device
+ 
+-                torch.cuda.synchronize()
++                device.synchronize()
+                 device.reset_rasterizer_state()
+             self.index = index
+             self.prefetch, self.cam_extrinsics = self.prefetched.pop(index, None) or self.start_prefetch(job)
+@@ -42,6 +42,4 @@ class SceneManager:
+ 
+ 
+ def retain_cuda_context():
+-    import instantgs_cuda_context
+-
+-    instantgs_cuda_context.retain_cuda_context(0)
++    pass  # Metal: no context to retain
+diff --git a/utils/system_utils.py b/utils/system_utils.py
+index 76b8202..2ca0fee 100644
+--- a/utils/system_utils.py
++++ b/utils/system_utils.py
+@@ -27,7 +27,7 @@ def search_for_max_iteration(model_path):
+ 
+ 
+ def worker_count(jobs):
+-    return max(1, min(len(os.sched_getaffinity(0)), jobs))
++    return max(1, min((len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()), jobs))
+ 
+ 
+ def exit_process():

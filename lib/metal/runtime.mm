@@ -132,6 +132,13 @@ id<MTLComputePipelineState> pipeline(Ctx &c, nfcxx_vk_kernel &k, const dim3 &b) 
   if (auto it = k.pipelines.find(key); it != k.pipelines.end()) return it->second;
   NSError *error = nil;
   if (!k.compiled) {
+    // NFCXX_METAL_DUMP=DIR: the source of each kernel that is compiled, as DIR/<kernel>.metal
+    if (const char *dir = std::getenv("NFCXX_METAL_DUMP")) {
+      if (FILE *f = std::fopen((std::string(dir) + "/" + k.name.substr(0, 200) + ".metal").c_str(), "w")) {
+        std::fwrite(k.source.data(), 1, k.source.size(), f);
+        std::fclose(f);
+      }
+    }
     MTLCompileOptions *options = [MTLCompileOptions new];
     options.mathMode = MTLMathModeSafe;
     k.compiled = [c.device newLibraryWithSource:@(k.source.c_str()) options:options error:&error];
@@ -161,13 +168,25 @@ id<MTLComputePipelineState> pipeline(Ctx &c, nfcxx_vk_kernel &k, const dim3 &b) 
 cudaError_t launch(Ctx &c, const Launch &l) {
   nfcxx_vk_kernel &k = *l.kernel;
   if (c.lost) return cudaErrorLaunchFailure;
-  if (!l.grid.x || !l.grid.y || !l.grid.z || !l.block.x || !l.block.y || !l.block.z) return cudaErrorInvalidValue;
+  if (!l.grid.x || !l.grid.y || !l.grid.z || !l.block.x || !l.block.y || !l.block.z) {
+    std::fprintf(stderr, "nfcxx metal: %s is launched with a grid of %ux%ux%u blocks of %ux%ux%u threads\n", k.name.c_str(), l.grid.x,
+                 l.grid.y, l.grid.z, l.block.x, l.block.y, l.block.z);
+    return cudaErrorInvalidValue;
+  }
   const size_t shared = std::max<size_t>(16, ((k.shared + 15) / 16 * 16 + l.smem + 15) / 16 * 16);
-  if (shared > c.device.maxThreadgroupMemoryLength) return cudaErrorInvalidValue;
+  if (shared > c.device.maxThreadgroupMemoryLength) {
+    std::fprintf(stderr, "nfcxx metal: %s wants %zu bytes of shared memory, and a threadgroup of this device has %lu\n", k.name.c_str(),
+                 shared, static_cast<unsigned long>(c.device.maxThreadgroupMemoryLength));
+    return cudaErrorInvalidValue;
+  }
   @autoreleasepool {
     id<MTLComputePipelineState> p = pipeline(c, k, l.block);
     if (!p) return cudaErrorInvalidKernelImage;
-    if (static_cast<size_t>(l.block.x) * l.block.y * l.block.z > p.maxTotalThreadsPerThreadgroup) return cudaErrorInvalidValue;
+    if (static_cast<size_t>(l.block.x) * l.block.y * l.block.z > p.maxTotalThreadsPerThreadgroup) {
+      std::fprintf(stderr, "nfcxx metal: %s is launched with blocks of %ux%ux%u threads, and a threadgroup of this pipeline has %lu\n",
+                   k.name.c_str(), l.block.x, l.block.y, l.block.z, static_cast<unsigned long>(p.maxTotalThreadsPerThreadgroup));
+      return cudaErrorInvalidValue;
+    }
 
     // struct PC of the source: globals, args, the grid, and the arguments when they are short
     std::vector<char> pc(28, 0);
@@ -203,6 +222,9 @@ cudaError_t launch(Ctx &c, const Launch &l) {
     [e endEncoding];
     [cb commit];
     c.pending.push_back(cb);
+    // NFCXX_METAL_SYNC=1: each launch is waited for, to tell a fault of the order of launches from one within a kernel
+    static const bool wait = std::getenv("NFCXX_METAL_SYNC") != nullptr;
+    if (wait) [cb waitUntilCompleted];
   }
   if (c.pending.size() > 256 && !c.sync()) return cudaErrorLaunchFailure;
   return cudaSuccess;

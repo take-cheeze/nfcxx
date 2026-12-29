@@ -1745,7 +1745,10 @@ const std::vector<std::pair<string, string>> kHelpers = {
     {"f2ul", "ulong f2ul(float x) { return isnan(x) ? 0x8000000000000000ul : x <= 0.0f ? 0ul : x >= 18446744073709551616.0f ? 0xfffffffffffffffful : ulong(x); }\n"},
     {"saturatef", "float saturatef(float x) { return min(max(x, 0.0f), 1.0f); }\n"},
     {"mask2", "uint mask2(bool2 b) { return (b.x ? 0xffffu : 0u) | (b.y ? 0xffff0000u : 0u); }\n"},
-    {"match_any", "uint match_any(uint v) {\n  uint r = 0u;\n  for (;;) {\n    if (simd_broadcast_first(v) == v) { r = subgroupBallot(true).x; break; }\n  }\n  return r;\n}\n"},
+    // Each lane's value is read in turn. (Not the loop of pathb-vulkan-emit, in which the lanes that have their answer leave: Metal's
+    // compiler does not keep those out of simd_broadcast_first, so every lane got the lanes equal to the first one's value.)
+    {"match_any", "uint match_any(uint v) {\n  uint here = subgroupBallot(true).x;\n  uint r = 0u;\n  for (uint i = 0u; i < 32u; i++) {\n"
+                  "    if ((here >> i & 1u) != 0u && simd_shuffle(v, ushort(i)) == v) r |= 1u << i;\n  }\n  return r;\n}\n"},
     {"dp4a", "int dp4a(int a, int b, int c) {\n  for (int i = 0; i < 4; i++) c += bitfieldExtract(a, 8 * i, 8) * bitfieldExtract(b, 8 * i, 8);\n  return c;\n}\n"},
     {"flog2", "float flog2(float x) { return x > 0.0f && x < 1.17549435e-38f ? log2(x * 18446744073709551616.0f) - 64.0f : log2(x); }\n"},
     {"f2h", "uint16_t f2h(float x) { return as_type<ushort>(half(x)); }\n"},
