@@ -1259,6 +1259,19 @@ static size_t qualified_start(const std::vector<Tok> &toks, size_t i) {
   return i;
 }
 
+/* The number of arguments between the parentheses at `open`. */
+static int shuffle_args(const std::vector<Tok> &toks, size_t open) {
+  int depth = 0, commas = 0;
+  for (size_t k = open; k < toks.size(); ++k) {
+    const int kind = toks[k].kind;
+    if (kind == EDG_TOK_LPAREN || kind == EDG_TOK_LBRACE || kind == EDG_TOK_LBRACKET) ++depth;
+    else if (kind == EDG_TOK_RPAREN || kind == EDG_TOK_RBRACE || kind == EDG_TOK_RBRACKET) --depth;
+    else if (kind == EDG_TOK_COMMA && depth == 1) ++commas;
+    if (depth == 0) break;
+  }
+  return commas + 1;
+}
+
 static size_t statement_start(const std::vector<Tok> &toks, size_t i) {
   while (i > 0 && toks[i - 1].kind != EDG_TOK_SEMI && toks[i - 1].kind != EDG_TOK_LBRACE &&
          toks[i - 1].kind != EDG_TOK_RBRACE) {
@@ -2189,7 +2202,9 @@ void check_wave3_rules(const SourceBuffer &buf,
 
     /* 17. modernize-avoid-bind: `std::bind(...)` */
     if (do_avoid_bind && t.is_id("bind") && i >= 2 &&
-        toks[i - 1].kind == EDG_TOK_COLON_COLON && toks[i - 2].is_id("std") &&
+        ((toks[i - 1].kind == EDG_TOK_COLON_COLON && toks[i - 2].is_id("std")) ||
+         (buf.text.find("using namespace std;") != std::string::npos &&
+          (toks[i - 1].kind == EDG_TOK_ASSIGN || toks[i - 1].is_id("return")))) &&
         i + 1 < n && toks[i + 1].kind == EDG_TOK_LPAREN) {
       out.push_back({buf.path, toks[qualified_start(toks, i)].line, toks[qualified_start(toks, i)].col, "modernize-avoid-bind",
                      "prefer a lambda to std::bind", {}, false});
@@ -2212,7 +2227,10 @@ void check_wave3_rules(const SourceBuffer &buf,
     /* 20. modernize-replace-random-shuffle: `std::random_shuffle(...)` */
     if (do_rand_shuf && t.is_id("random_shuffle") && i + 1 < n && toks[i + 1].kind == EDG_TOK_LPAREN) {
       out.push_back({buf.path, toks[qualified_start(toks, i)].line, toks[qualified_start(toks, i)].col, "modernize-replace-random-shuffle",
-                     "'std::random_shuffle' has been removed in C++17; use 'std::shuffle' instead",
+                     shuffle_args(toks, i + 1) == 3
+                         ? "'std::random_shuffle' has been removed in C++17; use 'std::shuffle' and an alternative "
+                           "random mechanism instead"
+                         : "'std::random_shuffle' has been removed in C++17; use 'std::shuffle' instead",
                      {}, false});
     }
 
@@ -2424,6 +2442,7 @@ void check_wave4_rules(const SourceBuffer &buf,
       }
   }
 
+  size_t locks_reported_to = 0;
   for (size_t i = 0; i < n; ++i) {
     const Tok &t = toks[i];
 
@@ -2476,13 +2495,23 @@ void check_wave4_rules(const SourceBuffer &buf,
 
     /* 5. modernize-min-max-use-initializer-list: std::min(a, std::min(b, c)) */
     if (do_minmax_il && (t.is_id("min") || t.is_id("max")) &&
-        i >= 2 && toks[i - 1].kind == EDG_TOK_COLON_COLON && toks[i - 2].is_id("std") &&
-        i + 1 < n && toks[i + 1].kind == EDG_TOK_LPAREN) {
-      size_t rp = find_matching(toks, i + 1);
+        i >= 2 && toks[i - 1].kind == EDG_TOK_COLON_COLON && toks[i - 2].is_id("std") && i + 1 < n) {
+      const auto after_args = [&](size_t j) {
+        for (int depth = 0; j < n && (toks[j].kind == EDG_TOK_LT || depth > 0); ++j) {
+          if (toks[j].kind == EDG_TOK_LT) ++depth;
+          else if (toks[j].kind == EDG_TOK_GT) --depth;
+          else if (toks[j].kind == EDG_TOK_GT_GT) depth -= 2;
+        }
+        return j;
+      };
+      const size_t lp = after_args(i + 1);
+      size_t rp = lp < n && toks[lp].kind == EDG_TOK_LPAREN ? find_matching(toks, lp) : std::string::npos;
       if (rp != std::string::npos) {
-        for (size_t k = i + 2; k + 2 < rp; ++k) {
-          if (toks[k].is_id("std") && toks[k + 1].kind == EDG_TOK_COLON_COLON &&
-              toks[k + 2].text == t.text) {
+        for (size_t k = lp + 1; k + 3 < rp; ++k) {
+          if (toks[k].is_id("std") && toks[k + 1].kind == EDG_TOK_COLON_COLON && toks[k + 2].text == t.text) {
+            /* One with a comparator of its own does not merge. */
+            const size_t inner = after_args(k + 3);
+            if (inner < rp && toks[inner].kind == EDG_TOK_LPAREN && shuffle_args(toks, inner) == 3) continue;
             out.push_back({buf.path, toks[qualified_start(toks, i)].line, toks[qualified_start(toks, i)].col, "modernize-min-max-use-initializer-list",
                            "do not use nested 'std::" + t.text + "' calls, use an initializer list instead",
                            {}, false});
@@ -2502,7 +2531,17 @@ void check_wave4_rules(const SourceBuffer &buf,
         if (c == '\\') {
           c = t.text[++k];
           escaped = true;
-          other = c != '\\' && c != '"' && c != '\'' && c != '?';
+          if (c == 'x') {
+            unsigned v = 0;
+            while (k + 2 < t.text.size() && isxdigit((unsigned char)t.text[k + 1])) {
+              const char h = t.text[++k];
+              v = v * 16 + (isdigit((unsigned char)h) ? h - '0' : (tolower((unsigned char)h) - 'a') + 10);
+            }
+            c = (char)v;
+            other = v < 0x20 || v > 0x7e;
+          } else {
+            other = c != '\\' && c != '"' && c != '\'' && c != '?';
+          }
         }
         value += c;
       }
@@ -2512,6 +2551,17 @@ void check_wave4_rules(const SourceBuffer &buf,
         out.push_back({buf.path, t.line, t.col, "modernize-raw-string-literal",
                        "escaped string literal can be written as a raw string literal", {}, false});
       }
+    }
+
+    if (do_shrink && t.is_id("swap") && i >= 5 && toks[i - 1].kind == EDG_TOK_DOT &&
+        toks[i - 2].kind == EDG_TOK_RPAREN && toks[i - 3].kind == EDG_TOK_IDENTIFIER &&
+        toks[i - 4].kind == EDG_TOK_STAR && i + 4 < n && toks[i + 1].kind == EDG_TOK_LPAREN &&
+        toks[i + 2].kind == EDG_TOK_STAR && toks[i + 3].text == toks[i - 3].text &&
+        toks[i + 4].kind == EDG_TOK_RPAREN) {
+      const Tok &start = toks[statement_start(toks, i)];
+      out.push_back({buf.path, start.line, start.col, "modernize-shrink-to-fit",
+                     "the shrink_to_fit method should be used to reduce the capacity of a shrinkable container",
+                     {}, false});
     }
 
     /* 7. modernize-shrink-to-fit: vector<T>(v).swap(v) */
@@ -2531,7 +2581,8 @@ void check_wave4_rules(const SourceBuffer &buf,
         toks[i + 1].kind == EDG_TOK_LPAREN) {
       size_t rp = find_matching(toks, i + 1);
       if (rp != std::string::npos && rp >= i + 4 &&
-          toks[rp - 1].kind == EDG_TOK_STRING && toks[rp - 1].text == "\"\"" &&
+          toks[rp - 1].kind == EDG_TOK_STRING &&
+          (toks[rp - 1].text == "\"\"" || toks[rp - 1].text == "L\"\"") &&
           toks[rp - 2].kind == EDG_TOK_COMMA) {
         size_t del_start = toks[rp - 2].offset;
         size_t del_end = toks[rp - 1].offset + toks[rp - 1].len;
@@ -2552,17 +2603,44 @@ void check_wave4_rules(const SourceBuffer &buf,
                      {{t.offset, end_off - t.offset, "noexcept"}}, false});
     }
 
-    /* 10. modernize-use-scoped-lock: std::lock_guard<...> */
+    /* 10. modernize-use-scoped-lock: a lock_guard variable, or an alias of the
+       class. Several declared in a row are one finding. */
     if (do_scoped_lk && t.is_id("lock_guard") && i >= 2 &&
-        toks[i - 1].kind == EDG_TOK_COLON_COLON && toks[i - 2].is_id("std")) {
-      out.push_back({buf.path, t.line, t.col, "modernize-use-scoped-lock",
-                     "use 'std::scoped_lock' instead of 'std::lock_guard'", {}, false});
+        toks[i - 1].kind == EDG_TOK_COLON_COLON && toks[i - 2].is_id("std") && i + 1 < n) {
+      size_t e = i + 1;
+      for (int depth = 0; e < n && (toks[e].kind == EDG_TOK_LT || depth > 0); ++e) {
+        if (toks[e].kind == EDG_TOK_LT) ++depth;
+        else if (toks[e].kind == EDG_TOK_GT) --depth;
+        else if (toks[e].kind == EDG_TOK_GT_GT) depth -= 2;
+      }
+      const bool alias = (i >= 4 && toks[i - 3].kind == EDG_TOK_ASSIGN) || (i >= 3 && toks[i - 3].is_id("typedef"));
+      const bool variable = e + 1 < n && toks[e].kind == EDG_TOK_IDENTIFIER &&
+                            (toks[e + 1].kind == EDG_TOK_LPAREN || toks[e + 1].kind == EDG_TOK_LBRACE);
+      if (alias) {
+        out.push_back({buf.path, toks[i - 2].line, toks[i - 2].col, "modernize-use-scoped-lock",
+                       "use 'std::scoped_lock' instead of 'std::lock_guard'", {}, false});
+      } else if (variable && i - 2 >= locks_reported_to) {
+        size_t count = 0, at = i - 2;
+        while (at + 2 < n && toks[at].is_id("std") && toks[at + 2].is_id("lock_guard")) {
+          while (at < n && toks[at].kind != EDG_TOK_SEMI) ++at;
+          ++count, ++at;
+        }
+        locks_reported_to = at;
+        out.push_back({buf.path, toks[i - 2].line, toks[i - 2].col, "modernize-use-scoped-lock",
+                       count > 1 ? "use single 'std::scoped_lock' instead of multiple locks"
+                                 : "use 'std::scoped_lock' instead of 'std::lock_guard'",
+                       {}, false});
+      }
     }
 
     /* 13. modernize-use-uncaught-exceptions */
-    if (do_uncaught && t.is_id("uncaught_exception") && i + 2 < n &&
-        toks[i + 1].kind == EDG_TOK_LPAREN && toks[i + 2].kind == EDG_TOK_RPAREN) {
-      out.push_back({buf.path, toks[qualified_start(toks, i)].line, toks[qualified_start(toks, i)].col, "modernize-use-uncaught-exceptions",
+    const bool std_qualified = i >= 2 && toks[i - 1].kind == EDG_TOK_COLON_COLON && toks[i - 2].is_id("std");
+    if (do_uncaught && t.is_id("uncaught_exception") &&
+        (std_qualified || (i >= 1 && toks[i - 1].kind != EDG_TOK_COLON_COLON && toks[i - 1].kind != EDG_TOK_IDENTIFIER &&
+                           i + 2 < n && toks[i + 1].kind == EDG_TOK_LPAREN && toks[i + 2].kind == EDG_TOK_RPAREN))) {
+      /* A using-declaration is reported at the name. */
+      const size_t at = i >= 3 && toks[i - 3].is_id("using") ? i : qualified_start(toks, i);
+      out.push_back({buf.path, toks[at].line, toks[at].col, "modernize-use-uncaught-exceptions",
                      "'std::uncaught_exception' is deprecated, use 'std::uncaught_exceptions' instead",
                      {{t.offset, t.len, "uncaught_exceptions"}}, false});
     }
