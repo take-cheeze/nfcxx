@@ -41,9 +41,9 @@ cat > g.cc <<'C'
 namespace ns { struct S { int m(int); }; int S::m(int x) { return x + 1; } int total = 5; }
 int main() { ns::S s; return s.m(ns::total) - 6; }
 C
-for v in 4 5; do
+for v in 4 5; do # (readelf 2.38 writes a unit's number as T0, 2.42 as 0)
   g++ -c -g -gdwarf-$v -ggnu-pubnames -ffunction-sections g.cc -o g.o || exit 1
-  check "--gdb-index, DWARF $v" 'g++ -B "$nfld" g.o -o g -Wl,--gdb-index && ./g && readelf --debug-dump=gdb_index g > idx && grep -q "Version 7" idx && grep -q " ns::S::m: 0 \[global, function\]" idx && grep -q " ns::total: 0 " idx && [ "$(sed -n "/^Address table/,/^Symbol table/p" idx | grep -c "^0")" -ge 2 ]'
+  check "--gdb-index, DWARF $v" 'g++ -B "$nfld" g.o -o g -Wl,--gdb-index && ./g && readelf --debug-dump=gdb_index g > idx && grep -q "Version 7" idx && grep -qE " ns::S::m: T?0 \[global, function\]" idx && grep -qE " ns::total: T?0 " idx && [ "$(sed -n "/^Address table/,/^Symbol table/p" idx | grep -c "^0")" -ge 2 ]'
 done
 check "--gdb-index with compressed debug sections" 'g++ -B "$nfld" g.o -o gz -Wl,--gdb-index,--compress-debug-sections=zlib && ./gz && readelf --debug-dump=gdb_index gz > r && grep -q "ns::S::m" r'
 check "--gdb-index goes to the separate debug file" 'g++ -B "$nfld" g.o -o gs -Wl,--gdb-index,--separate-debug-file && readelf -SW gs > r && ! grep -q gdb_index r && readelf -SW gs.dbg > r && grep -q gdb_index r'
