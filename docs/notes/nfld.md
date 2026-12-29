@@ -34,6 +34,10 @@ threads, iostreams, thread-local variables, IFUNCs, `dlopen`.
   program of 40 files with `-g` is 3.7 MB rather than 6.9 MB, as GNU ld makes it. Debug strings stay as they are when one file has more
   than four fifths of them, as there is little to gain. A string that ends another one is not merged with it. Strings of wide characters
   and constants (`.rodata.cst16`) are merged the same way.
+  From a megabyte of strings on, several processes look at them: this one merges the first files' and the others send back, for
+  the rest, each string's place and the strings that had none yet (files of one program share most of theirs), which are added
+  in the order of the files, so the output is the one a single process writes. That took a debug link of 41 C++ files from 289
+  to 234 ms.
 - Thin archives, and debug sections compressed with zlib or zstd (`Nfld::Inflate`, `Nfld::Zstd` in `scripts/nfld-zstd.rb`, as
   mrbbc's runtime has neither library). Matches of the zstd text are copied in slices below 128 bytes: the runtime shares a longer
   slice of a String, and appending to the String then copies all of it, which made one link take a second more.

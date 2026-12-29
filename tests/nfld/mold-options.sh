@@ -59,5 +59,36 @@ g++ -c -g g.cc -o np.o || exit 1
 check "--gdb-index without pubnames warns and writes no index" 'g++ -B "$nfld" np.o -o np -Wl,--gdb-index 2> err && ./np && grep -q "no .gdb_index" err && readelf -SW np > r && ! grep -q gdb_index r'
 printf 'int other(int x) { return x; }\n' > m.c; gcc -c -g m.c -o m.o
 check "--gdb-index with one unit lacking pubnames writes no index" 'g++ -B "$nfld" g.o m.o -o gm -Wl,--gdb-index 2> err && readelf -SW gm > r && ! grep -q gdb_index r && grep -q "without -ggnu-pubnames" err'
+# String merging by several processes (over a megabyte of strings): strings that only later files have, shared ones, wide
+# and aligned ones. The program reads each back, and the output is the one that a single process writes.
+for i in 0 1 2 3 4 5; do
+  {
+    echo '#include <wchar.h>'
+    echo "const char *get$i(int n) { switch (n) {"
+    for n in $(seq 0 399); do
+      printf 'case %d: return "file %d string %d %s";\n' "$n" "$i" "$n" "$(printf 'x%.0s' $(seq 1 $((500 + n % 7))))"
+      printf 'case %d: return "shared string %d %s";\n' "$((n + 400))" "$((n + i))" "$(printf 'y%.0s' $(seq 1 300))"
+    done
+    echo 'default: return ""; } }'
+    echo "const wchar_t *wide$i(int n) { return n ? L\"wide of file $i\" : L\"wide of all\"; }"
+    echo "const char *aligned$i(int n) { static const char a[] __attribute__((aligned(8))) = \"x\"; return n ? a : \"padded string of every file, sixteen or more\"; }"
+  } > m$i.c
+done
+{
+  echo '#include <stdio.h>'
+  echo '#include <string.h>'
+  echo '#include <wchar.h>'
+  for i in 0 1 2 3 4 5; do echo "const char *get$i(int); const wchar_t *wide$i(int); const char *aligned$i(int);"; done
+  echo 'int main(void) { unsigned long sum = 0; int same = 0;'
+  for i in 0 1 2 3 4 5; do
+    echo "for (int n = 0; n < 800; n++) for (const char *p = get$i(n); *p; p++) sum = sum * 31 + (unsigned char)*p;"
+    echo "sum += wcslen(wide$i(0)) + 3 * wcslen(wide$i(1)) + strlen(aligned$i(0)); same += get$i(401) == get0(401 + $i) && wide$i(0) == wide0(0);"
+  done
+  echo 'printf("%lu %d\n", sum, same); return 0; }'
+} > mm.c
+gcc -O1 -c m0.c m1.c m2.c m3.c m4.c m5.c mm.c && gcc m[0-5].o mm.o -o mref || exit 1
+check "merged strings by several processes" 'gcc -B "$nfld" m[0-5].o mm.o -o mpar -Wl,--threads=4 && [ "$(./mpar)" = "$(./mref)" ]'
+check "the same output by one process" 'gcc -B "$nfld" m[0-5].o mm.o -o mone -Wl,--threads=1 && cmp mpar mone'
+check "equal strings of different files are one" './mpar > r && grep -q " 6$" r'
 echo "nfld mold options: $passed passed, $failed failed"
 [ "$failed" = 0 ]

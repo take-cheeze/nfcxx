@@ -94,11 +94,51 @@ module Nfld
   end
 
   # Where the strings of a merged input went: a place inside one goes with its start
+  # Where the string of n-byte characters at `at` ends
+  def self.wide_end(text, at, n)
+    loop do
+      zero = true
+      n.times { |i| zero = false if text.getbyte(at + i) != 0 }
+      at += n
+      return at if zero
+    end
+  end
+
   class StringPlaces
     def initialize
       @from = [] # (in order)
       @to = []
       @near = [] # for each 32 bytes of the input: the last string that starts before them or with them
+      @packed = nil
+    end
+
+    # The same from what another process found (Linker#new_strings): a word of 32 bits for each string of the section, its
+    # place, or NEW and which of `places` it has. Where the strings start is read from the section again when a place is first
+    # asked for, which is in the processes that write the output: the one that lays it out neither waits for it nor is sent it.
+    NEW = 0x80000000
+
+    def packed(section, unit, constants, words, places)
+      @packed = [section, unit, constants, words, places]
+      self
+    end
+
+    def unpack
+      s, unit, constants, words, places = @packed
+      @packed = nil
+      text = s.obj.bytes(s)
+      to = words.unpack("V*")
+      from = @from
+      near = @near
+      at = 0
+      k = 0
+      while at < s.size
+        near << k - 1 while 32 * near.size < at
+        from << at
+        to[k] = places[to[k] - NEW] if to[k] >= NEW
+        k += 1
+        at = constants ? at + unit : unit == 1 ? text.index("\0", at) + 1 : Nfld.wide_end(text, at, unit)
+      end
+      @to = to
     end
 
     def add(from, to)
@@ -108,6 +148,7 @@ module Nfld
     end
 
     def [](at)
+      unpack unless @packed.nil?
       i = @near[at >> 5] || @from.size - 1
       last = @from.size - 1
       i += 1 while i < last && @from[i + 1] <= at
@@ -2460,24 +2501,13 @@ module Nfld
       unit = first.entsize < 1 ? 1 : first.entsize
       constants = first.flags & SHF_STRINGS != SHF_STRINGS
       list.each do |s|
-        text = s.obj.bytes(s)
-        raise Error, "#{s.obj.name}: #{s.name} is not made of strings" unless constants || text.getbyte(-1) == 0
-        places = StringPlaces.new
-        at = 0
-        while at < s.size
-          stop = constants ? at + unit : unit == 1 ? text.index("\0", at) + 1 : wide_end(text, at, unit)
-          string = text.byteslice(at, stop - at)
-          to = taken[string]
-          if to.nil?
-            to = Nfld.align(data.bytesize, align)
-            data << "\0".b * (to - data.bytesize) if to > data.bytesize
-            data << string
-            taken[string] = to
-          end
-          places.add(at, to)
-          at = stop
-        end
-        s.strings = places
+        raise Error, "#{s.obj.name}: #{s.name} is not made of strings" unless constants || s.obj.bytes(s).getbyte(-1) == 0
+      end
+      jobs = merge_jobs(list)
+      if jobs > 1
+        merge_apart(list, jobs, unit, constants, data, taken)
+      else
+        list.each { |s| merge_section(s, unit, constants, align, data, taken) }
       end
       merged = Section.new(nil, first.name, SHT_PROGBITS, first.flags, data.bytesize, align, 0)
       merged.data = data
@@ -2486,15 +2516,102 @@ module Nfld
       merged
     end
 
-    # Where the string of n-byte characters at `at` ends
-    def wide_end(text, at, n)
-      loop do
-        zero = true
-        n.times { |i| zero = false if text.getbyte(at + i) != 0 }
-        at += n
-        return at if zero
+    # Puts a string that is not yet in the merged section at its end; gives its place
+    def keep_string(string, align, data, taken)
+      to = Nfld.align(data.bytesize, align)
+      data << "\0".b * (to - data.bytesize) if to > data.bytesize
+      data << string
+      taken[string] = to
+    end
+
+    def merge_section(s, unit, constants, align, data, taken)
+      text = s.obj.bytes(s)
+      places = StringPlaces.new
+      at = 0
+      while at < s.size
+        stop = constants ? at + unit : unit == 1 ? text.index("\0", at) + 1 : wide_end(text, at, unit)
+        string = text.byteslice(at, stop - at)
+        places.add(at, taken[string] || keep_string(string, align, data, taken))
+        at = stop
+      end
+      s.strings = places
+    end
+
+    MERGE_APART = 1 << 20 # (bytes of strings from which several processes pay for themselves)
+
+    def merge_jobs(list)
+      size = list.sum(&:size)
+      return 1 if size < MERGE_APART || size >= StringPlaces::NEW # (a place and NEW are told apart in 32 bits)
+      [@o.jobs || Nfld.processors, list.size].min
+    end
+
+    # merge by several processes. This one takes the first sections, as much as each of the others takes at a time: files of
+    # one program have mostly the same strings (those of the headers they share), and the others then send back only what
+    # these did not have, with the places of the rest. What they send is put together in the order of the sections, so each
+    # string is where one process alone would have put it.
+    def merge_apart(list, jobs, unit, constants, data, taken)
+      align = list[0].align
+      share = list.sum(&:size) / (4 * jobs) + 1 # (a process that is done early takes another run)
+      from = 0
+      size = 0
+      while from < list.size && size < share
+        merge_section(list[from], unit, constants, align, data, taken)
+        size += list[from].size
+        from += 1
+      end
+      runs = [] # [first section, the one after the last]
+      size = 0
+      first = from
+      while from < list.size
+        size += list[from].size
+        from += 1
+        next if size < share && from < list.size
+        runs << [first, from]
+        first = from
+        size = 0
+      end
+      found = ParallelMap.map(runs, jobs) { |run| new_strings(list, run[0], run[1], unit, constants, taken) }
+      found.each_with_index do |(strings, parts), n|
+        places = strings.map { |string| taken[string] || keep_string(string, align, data, taken) }
+        parts.each_with_index do |words, i|
+          section = list[runs[n][0] + i]
+          section.strings = StringPlaces.new.packed(section, unit, constants, words, places)
+        end
       end
     end
+
+    # The strings of list[from...to] that `taken` has no place for, and for each of those sections its strings' words: the
+    # place, or NEW and which of the new strings it is
+    def new_strings(list, from, to, unit, constants, taken)
+      numbers = {}
+      strings = []
+      parts = []
+      while from < to
+        s = list[from]
+        text = s.obj.bytes(s)
+        words = []
+        at = 0
+        while at < s.size
+          stop = constants ? at + unit : unit == 1 ? text.index("\0", at) + 1 : wide_end(text, at, unit)
+          string = text.byteslice(at, stop - at)
+          word = taken[string]
+          if word.nil?
+            word = numbers[string]
+            if word.nil?
+              word = numbers[string] = StringPlaces::NEW + strings.size
+              strings << string
+            end
+          end
+          words << word
+          at = stop
+        end
+        parts << words.pack("V*")
+        from += 1
+      end
+      [strings, parts]
+    end
+
+    def wide_end(text, at, n) = Nfld.wide_end(text, at, n)
 
     # The symbols of a merged section: a name's value is its string's new place. The section's own symbol stays 0, and the
     # relocations against it have the place in their addend (string_addend).

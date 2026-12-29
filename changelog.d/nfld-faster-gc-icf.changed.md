@@ -1,1 +1,1 @@
-- nfld links faster with `--gc-sections`, `--icf` and `--gdb-index`.
+- nfld links faster with `--gc-sections`, `--icf` and `--gdb-index`, and merges the strings of large debug links on several cores.
