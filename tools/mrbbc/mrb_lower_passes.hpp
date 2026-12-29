@@ -6158,7 +6158,7 @@ void recv_direct_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const Re
   c.new_pc = SIZE_MAX;
   c.new_m = -1;
   c.send_fact = kTyNone;
-  if ((in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0) && !in.args.empty()) {
+  if ((in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0 || in.op == mrb::OP_SENDB) && !in.args.empty()) {
     if (const auto f = facts.find(in.args.at(0)); f != facts.end()) c.send_fact = f->second;
   }
   // A class body (and a block it runs while defining) executes its defs in order: a method defined later in the body
