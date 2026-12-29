@@ -3311,7 +3311,7 @@ bool fe_self_object(const mrb::Irep &irep) {
 // The body: at most kFastEntryMax instructions of register moves, constants (closed ones too), readers of self's variables and of
 // other objects', items of Arrays, comparisons, + - * / of small integers, &, |, ^ and >>, jumps, and calls of methods that have
 // fast code themselves (fe_function): that code is as free of effects, so a caller that leaves after it has still done nothing.
-// A word is made a pointer by adding it to a null pointer loaded from mrbbc_fe_null (the IR has no conversion).
+// A word is made a pointer by `i2p`.
 // An empty string: the method has none.
 constexpr int kFastEntryMax = 200;
 // The fast code of the methods that other fast code calls: a function mrb_mN_fe(self, arguments) of words that returns the
@@ -3320,7 +3320,6 @@ std::map<int, std::string> g_fe_fns;
 std::set<int> g_fe_writes;     // those that write: they take the caller's undo log as a last argument
 std::set<int> g_fe_open;       // (being made: a method that calls itself has none)
 std::string g_fe_text;         // their definitions (lower_program appends them)
-bool g_fe_null = false;        // mrbbc_fe_null, eight zero bytes: the base that makes a word a pointer
 std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::string &bail, const std::string &logp, bool &writes);
 std::map<int, unsigned> g_fe_args;  // (the count of arguments each takes)
 bool g_fe_counted = false;  // the entry being made needs no test of the count (a specialized entry: fast_entry_ir)
@@ -3428,15 +3427,30 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
     else if (kb) ints(names.at(ra), names.at(ra));
     else ints(names.at(ra), names.at(rb));
   };
+  // (the truth a comparison just gave its register: the jump right after it branches on the comparison itself)
+  std::string bool_cond;
+  std::size_t bool_at = SIZE_MAX, step_at = 0;
+  std::uint32_t bool_reg = 0;
   auto set_bool = [&](std::uint32_t r, const std::string &cond) {
     o << "  (if " << cond << " (then (set " << reg(r) << " (const long 20))) (else (set " << reg(r) << " (const long 0))))\n";
+    bool_cond = cond, bool_at = step_at, bool_reg = r;
   };
   const std::string tag = c.fresh().substr(1);
   auto label = [&](std::size_t pc) { return "\"fe" + tag + "p" + std::to_string(pc) + "\""; };
   auto new_label = [&] { return "\"fe" + tag + "l" + c.fresh().substr(1) + "\""; };
   // the word w as a pointer; obj: of an object of the collector's kind, or bail
-  std::string null;
-  auto deref = [&](const std::string &w) { return let(P, "(offset " + null + " " + w + ")"); };
+  auto deref = [&](const std::string &w) { return let(P, "(i2p " + P + " " + w + ")"); };
+  // the index ix of an Array of len items, counted from the end when negative, or bail: an index in 0...len is one test
+  auto index_in = [&](const std::string &ix, const std::string &len) {
+    const std::string j = fresh(), within = let("bool", "(lt.u long " + ix + " " + len + ")");
+    o << "  (let " << j << " long " << ix << ")\n";
+    o << "  (if " << within << " (then) (else\n";
+    const std::string back = let("long", "(wadd long " + ix + " " + len + ")");
+    o << "  (set " << j << " " << back << ")\n";
+    to_bail(let("bool", "(lt.u long " + j + " " + len + ")"));
+    o << "  ))\n";
+    return j;
+  };
   auto obj = [&](const std::string &w, int kind) {
     const std::string m = let("long", "(and long " + w + " (const long 7))");
     to_bail(let("bool", "(eq long " + m + " (const long 0))"));
@@ -3498,12 +3512,14 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
   // Leaving undoes them all, last first (fast_entry_ir), so the body's own code starts from what the call found.
   auto put = [&](const std::string &addr, const std::string &word) {
     writes = true;
+    // (the word it had is read before the log is written: the read is then the one of the test before it)
+    const std::string old = let("long", "(load long " + addr + ")");
     const std::string cp = let("(ptr long)", "(offset " + logp + " 0)"), n = let("long", "(load long " + cp + ")");
     to_bail(let("bool", "(lt.u long " + n + " (const long " + num(kFeLog) + "))"));
     const std::string e = let(P, "(offset " + let(P, "(offset " + logp + " 8)") + " " + let("long", "(wmul long " + n + " (const long 16))") + ")");
     const std::string ea = let("(ptr (ptr long))", "(offset " + e + " 0)");
     o << "  (store (ptr long) " << ea << " " << addr << ")\n";
-    const std::string old = let("long", "(load long " + addr + ")"), eo = let("(ptr long)", "(offset " + e + " 8)");
+    const std::string eo = let("(ptr long)", "(offset " + e + " 8)");
     o << "  (store long " << eo << " " << old << ")\n";
     const std::string n1 = let("long", "(wadd long " + n + " (const long 1))");
     o << "  (store long " << cp << " " << n1 << ")\n  (store long " << addr << " " << word << ")\n";
@@ -3543,11 +3559,6 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
     self_slot[in.pc] = j;
     need = std::max(need, j + 1);
   }
-  if (!g_fe_null) {
-    g_fe_null = true;
-    sh.data << "(global \"mrbbc_fe_null\" (array 8 char) 8 8 (static) (init (zero 0 8)))\n";
-  }
-  null = let(P, "(load " + P + " " + let("(ptr " + P + ")", "(offset @\"mrbbc_fe_null\" 0)") + ")");
   // The budget: fast code that leaves costs what it ran, and a body may leave every time (a test that its values never pass,
   // an instruction the fast code has not). Each leave adds one to the body's cell and each return takes one off; past
   // kFeBudget the fast code is not tried again, so a body that leaves more often than it returns soon runs its own code
@@ -3588,8 +3599,12 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
     }
     const std::string cl = let(P, "(load " + P + " " + let("(ptr " + P + ")", "(offset " + self + " 0)") + ")");
     const std::string fam = let("int", "(load int " + let("(ptr int)", "(offset " + cl + " " + num(kClsFam) + ")") + ")");
-    to_bail(let("bool", "(le.s int (const int " + num(f.id) + ") " + fam + ")"));
-    to_bail(let("bool", "(le.s int " + fam + " (const int " + num(f.hi) + "))"));
+    if (f.id == f.hi) {
+      to_bail(let("bool", "(eq int " + fam + " (const int " + num(f.id) + "))"));
+    } else {  // (one test: the distance from the family's first number)
+      const std::string d = let("int", "(wsub int " + fam + " (const int " + num(f.id) + "))");
+      to_bail(let("bool", "(le.u int " + d + " (const int " + num(f.hi - f.id) + "))"));
+    }
     const std::string ns = let("unsigned_char", "(load unsigned_char " + let(P, "(offset " + self + " " + num(kObjNslot) + ")") + ")");
     to_bail(let("bool", "(le.u unsigned_char (const unsigned_char " + num(need) + ") " + ns + ")"));
     if (!tested.empty()) {
@@ -3711,9 +3726,7 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
         ints_of(a + 1, a + 1);
         const std::string len = let("long", "(load long " + let("(ptr long)", "(offset " + p + " 0)") + ")");
         const std::string ix = let("long", "(cshr long " + reg(a + 1) + " (const long 1))");
-        const std::string sg = let("long", "(cshr long " + ix + " (const long 63))");
-        const std::string j = let("long", "(wadd long " + ix + " " + let("long", "(and long " + sg + " " + len + ")") + ")");
-        to_bail(let("bool", "(lt.u long " + j + " " + len + ")"));
+        const std::string j = index_in(ix, len);
         const std::string items = let(P, "(load " + P + " " + let("(ptr " + P + ")", "(offset " + p + " 16)") + ")");
         put(let("(ptr long)", "(offset " + items + " " + let("long", "(wmul long " + j + " (const long 8))") + ")"), reg(a + 2));
         o << "  (set " << reg(a) << " " << reg(a + 2) << ")\n";
@@ -3739,12 +3752,11 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
         if (!zero) {
           ints_of(a + 1, a + 1);
           const std::string ix = let("long", "(cshr long " + reg(a + 1) + " (const long 1))");
-          const std::string s = let("long", "(cshr long " + ix + " (const long 63))");
-          j = let("long", "(wadd long " + ix + " " + let("long", "(and long " + s + " " + len + ")") + ")");
+          j = index_in(ix, len);
         } else {
           j = let("long", j);
+          to_bail(let("bool", "(lt.u long " + j + " " + len + ")"));
         }
-        to_bail(let("bool", "(lt.u long " + j + " " + len + ")"));
         const std::string items = let(P, "(load " + P + " " + let("(ptr " + P + ")", "(offset " + p + " 16)") + ")");
         const std::string e = let("(ptr long)", "(offset " + items + " " + let("long", "(wmul long " + j + " (const long 8))") + ")");
         const std::string val = let("long", "(load long " + e + ")");
@@ -3782,10 +3794,15 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
         const std::string d = imm ? let("long", "(const long " + num(static_cast<long long>(x.at(lv ? 2 : 1)) << 1) + ")")
                                   : let("long", "(wsub long " + reg(a + 1) + " (const long 1))");
         const std::string r = let("long", std::string("(") + (add ? "wadd" : "wsub") + " long " + reg(a) + " " + d + ")");
-        const std::string t1 = let("long", "(xor long " + reg(a) + " " + r + ")");
-        const std::string t2 = let("long", "(xor long " + (add ? d + " " + r : reg(a) + " " + d) + ")");
-        const std::string t3 = let("long", "(and long " + t1 + " " + t2 + ")");
-        to_bail(let("bool", "(le.s long (const long 0) " + t3 + ")"));
+        if (imm) {
+          // (the immediate is not negative: the sum grew or stayed, the difference shrank or stayed, unless it wrapped)
+          to_bail(let("bool", "(le.s long " + (add ? reg(a) + " " + r : r + " " + reg(a)) + ")"));
+        } else {
+          const std::string t1 = let("long", "(xor long " + reg(a) + " " + r + ")");
+          const std::string t2 = let("long", "(xor long " + (add ? d + " " + r : reg(a) + " " + d) + ")");
+          const std::string t3 = let("long", "(and long " + t1 + " " + t2 + ")");
+          to_bail(let("bool", "(le.s long (const long 0) " + t3 + ")"));
+        }
         o << "  (set " << reg(a) << " " << r << ")\n";
         break;
       }
@@ -4036,6 +4053,10 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
         std::string cnd;
         if (in.op == mrb::OP_JMPNIL) {
           cnd = let("bool", "(eq long " + reg(a) + " (const long 4))");
+        } else if (bool_at + 1 == step_at && bool_reg == a && targets.count(in.pc) == 0) {
+          rawreg[a] = 0;
+          o << "  (if " << bool_cond << (in.op == mrb::OP_JMPIF ? " (then (goto " + l + ")))\n" : " (then) (else (goto " + l + ")))\n");
+          break;
         } else {  // (nil is 4 and false 0; a slot's word that nothing reads again, RAW_SLOT: unset is 12, and a Float leaves)
           const bool rawa = rawreg.at(a) != 0;
           if (rawa) to_bail(let("bool", "(ne long " + reg(a) + " (const long 8))"));
@@ -4154,6 +4175,7 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
       o << "  (label " << label(in.pc) << ")\n";
       open = true;
     }
+    step_at = i;
     if (!open && in.op != mrb::OP_STOP) continue;  // (after a return or a jump, with no label)
     const std::streampos mark = o.tellp();
     const bool was = writes;
@@ -4249,7 +4271,9 @@ std::string fe_wrap(Ctx &c, int m, const std::string &ret, const std::string &ar
   }
   const std::string r = c.fresh(), ok = c.fresh(), rp = c.fresh();
   s += "(let " + r + " long (call long &\"" + fn + "\"" + args + "))\n  (let " + ok + " bool (ne long " + r + " (const long 8)))\n  ";
-  s += "(let " + rp + " (ptr long) (offset " + ret + " 0))\n  (if " + ok + " (then (store long " + rp + " " + r + ")) (else " + undo + call + "))";
+  const std::string done = "\"fe" + c.fresh().substr(1) + "d\"";
+  c.fe_done.push_back(done);
+  s += "(let " + rp + " (ptr long) (offset " + ret + " 0))\n  (if " + ok + " (then (store long " + rp + " " + r + ") (goto " + done + ")))\n  (unlikely)\n  " + undo + call;
   return s;
 }
 
@@ -4308,7 +4332,9 @@ std::string fe_inline(Ctx &c, int m, const std::string &ret, const std::string &
     undo = "(eval (call void &\"mrbbc_fe_undo\" " + logp + ")) ";
   }
   // (the text's lines are indented but the first, which follows what is here or the caller's own indent)
-  return s + text.substr(text.compare(0, 2, "  ") == 0 ? 2 : 0) + "  (label " + left + ")\n  " + undo + call + "\n  (label " + fi.done + ")";
+  // (the fast code's way out is the caller's to place, fe_done: behind its test for an unwinding, which that way needs not)
+  c.fe_done.push_back(fi.done);
+  return s + text.substr(text.compare(0, 2, "  ") == 0 ? 2 : 0) + "  (label " + left + ")\n  (unlikely)\n  " + undo + call;
 }
 
 std::string fast_entry_ir(Ctx &c, unsigned long req, const std::string &bail, bool counted) {
@@ -8959,8 +8985,11 @@ bool opsend_call(Ctx &c, int op, const std::string &dst, const std::string &lhs,
   opsend_find(c, id, c.reg(a), "@\"" + symbol_data(sh, name) + "\"", "@\"" + cell + "\"");
   esc_send_hook(c, id, name, a, 1);
   stk_send_hook(c, id, name, a, 1, ca.argv);
+  c.fe_defer = true;
   emit_method_branches(c, sh, name, id, c.reg(a), ca.argv, blk, ca.argc, ca.kw);
+  c.fe_defer = false;
   emit_unwind_check(c);
+  fe_place_done(c);
   c.line("(let " + neg + " bool (lt.s int " + id + " (const int 0)))");
   c.line("(if " + neg + " (then");
   call_binop(c, op, dst, lhs, rhs);

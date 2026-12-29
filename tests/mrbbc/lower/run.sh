@@ -1343,7 +1343,7 @@ prune_fns() {
 # its function (fe_wrap).
 if [ "$VALUE" = 8 ] && [ "$TARGET" = host ] && { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ fast_entry == $MRBBC_LOWER_ONLY ]]; }; then
   fe_count() { "$work/lower" --value="$VALUE" ${3:-} "$work/$1.rite" 2> /dev/null | grep -c "$2"; }
-  for name in fast_entry fast_entry_open_ops fast_entry_calls fast_entry_writes fast_entry_direct fast_entry_inline const_site; do
+  for name in fast_entry fast_entry_open_ops fast_entry_calls fast_entry_writes fast_entry_direct fast_entry_inline fast_entry_edges const_site; do
     mrbc -o "$work/fe_$name.rite" "$dir/$name.rb" > /dev/null 2>&1
   done
   on=$(fe_count fe_fast_entry '^  (label "fe[0-9]*")$')
@@ -1358,6 +1358,16 @@ if [ "$VALUE" = 8 ] && [ "$TARGET" = host ] && { [ -z "${MRBBC_LOWER_ONLY:-}" ] 
   csites=$(fe_count fe_const_site 'call void &"mrbbc_getconst_lex_c' --no-const-final)
   if [ "$inl" -lt 4 ] || [ "$csites" -lt 4 ]; then
     echo "FAIL fast_entry: $inl call sites with fast code in place in fast_entry_inline (4 or more expected), $csites constant sites with a cell in const_site (4 or more expected)"
+    fail=1
+  fi
+  # fast_entry_edges.rb: the results of fast code at a call go behind the call's test for an unwinding (a label "feNd" right
+  # behind one), a run-time accessor's body is made at its calls, and IVAR_DIRECT's guard tests a family of several classes
+  # with one unsigned comparison
+  behind=$("$work/lower" --value="$VALUE" "$work/fe_fast_entry_edges.rite" 2> /dev/null | grep -A3 'mrbbc_rt_unwind_pending' | grep -c '(label "fe[0-9]*d")')
+  dyn=$(fe_count fe_fast_entry_edges 'call void &"mrbbc_dyn_attr_call"')
+  fam=$(fe_count fe_fast_entry_edges '(lt.u int (const int [0-9]*) %')
+  if [ "$behind" -lt 4 ] || [ "$dyn" -lt 10 ] || [ "$fam" -lt 4 ]; then
+    echo "FAIL fast_entry: in fast_entry_edges $behind results of fast code behind the test for an unwinding (4 or more expected), $dyn calls of a run-time accessor's body (10 or more expected), $fam family guards of one comparison (4 or more expected)"
     fail=1
   fi
   if [ "$on" -lt 13 ] || [ "$off" != 0 ] || [ "$ops" != 5 ] || [ "$fns" -lt 3 ] || [ "$logs" -lt 10 ] || [ "$direct" -lt 4 ]; then

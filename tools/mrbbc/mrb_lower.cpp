@@ -1080,6 +1080,10 @@ struct Ctx {
   std::string ivar_ok, ivar_cref;
   int fe_inlines = 0;  // the call sites that have a method's fast code as their own (fe_inline)
   long ivar_need = 0;  // the slots the guard ivar_ok found self to have
+  // FAST_ENTRY at a call (fe_wrap, fe_inline): the labels the fast code's results go to, which the call's site places behind
+  // the call and its test for an unwinding (fe_place_done)
+  std::vector<std::string> fe_done;
+  bool fe_defer = false;  // (the site places them itself, behind its own test: emit_method_branches leaves them)
   bool heap = false;  // the frame is on the heap (mrbbc_gc_enter_heap, see root_frame): the closures it makes own it
   bool owns = false;  // the function's frame is on the heap: heap of the function itself, and the same in its regions, which run on its frame
   bool frame_in_gcf = false;  // the stack frame is in the slot "gcf", after the record (root_frame's mrbbc_method_enter_bind4)
@@ -1343,7 +1347,6 @@ extern std::set<int> g_fe_open;
 extern std::set<int> g_fe_writes;
 extern std::map<int, unsigned> g_fe_args;
 extern std::string g_fe_text;
-extern bool g_fe_null;
 // the largest frame it unrolls (one store a register); a larger one calls mrbbc_method_enter_bind
 constexpr unsigned long kEnterInlineMax = 64;
 // MRBBC_SYMTAB_HEAD (mrbrt.h): the indexes a two-byte Thumb movs loads
@@ -6795,7 +6798,6 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_fe_writes.clear();
   g_fe_args.clear();
   g_fe_text.clear();
-  g_fe_null = false;
   g_static_dyn_sends = options.static_dynamic_sends;
   g_literal_respond_to = options.literal_respond_to;
   g_enumerable_mixin = options.enumerable_mixin;
@@ -6964,7 +6966,6 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   g_fe_writes.clear();
   g_fe_args.clear();
   g_fe_text.clear();
-  g_fe_null = false;
   g_static_dyn_sends = options.static_dynamic_sends;
   g_literal_respond_to = options.literal_respond_to;
   g_enumerable_mixin = options.enumerable_mixin;
@@ -8053,7 +8054,6 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_fe_writes.clear();
   g_fe_args.clear();
   g_fe_text.clear();
-  g_fe_null = false;
   g_static_dyn_sends = options.static_dynamic_sends;
   g_literal_respond_to = options.literal_respond_to;
   g_enumerable_mixin = options.enumerable_mixin;

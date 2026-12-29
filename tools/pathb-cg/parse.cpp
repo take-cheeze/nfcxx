@@ -875,6 +875,9 @@ struct Parser {
         q.tab = std::move(t);
         return;
       }
+      case "rare"_k:   // the block is run rarely: cold (build_cfg)
+        f.blk[cur].rare = true;
+        return;
       case "dbgloc"_k: {
         dirs = true;
         auto place = [&]() {

@@ -2326,13 +2326,16 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
             c.line("(let " + id + " int (call int &\"" + sym_ns_fn("mrbbc_find_ic") + "\" (const int 2) " + rcv + " " +
                    sym_ns_arg(sh, name) + " " + ca.argc + " " + ca.kw + " " + send_ic(sh) + "))");
           }
+          c.fe_defer = !emit_blk_site;  // (FAST_ENTRY: its results go behind the test for an unwinding, as lower_send's)
           const bool shared_handled = emit_method_branches(c, sh, name, id, c.reg(x[0]), ca.argv, blk, ca.argc, ca.kw);
+          c.fe_defer = false;
           // the method found may be a native one or, for a module, another module's (a World's Kernel#sleep, called from a
           // later module): the runtime's dispatch runs it, as the branches above run only this program's own
           if ((g_module_mode || sh.native_names.count(name) != 0) && !shared_handled)
             emit_native_call(c, id, c.reg(x[0]), ca.argv, blk, ca.argc, ca.kw, k);
           if (emit_blk_site) emit_block_site(c, c.reg(x[0]), in.pc + in.len);
           else emit_unwind_check(c);
+          fe_place_done(c);
           const std::string missing = c.fresh();
           c.line("(let " + missing + " bool (lt.s int " + id + " (const int 0)))");
           c.line("(if " + missing + " (then");
@@ -3658,9 +3661,11 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           vtaken = vcall != vsites.calls.end();
           esc_send_hook(c, id, name, x[0], n);
           stk_send_hook(c, id, name, x[0], n, ca.argv);
+          c.fe_defer = nv == 0 && in.op != mrb::OP_SSENDB;  // (FAST_ENTRY: its results go behind the test below)
           const bool shared_handled =
               emit_method_branches(c, sh, name, id, c.reg(x[0]), ca.argv, blk, ca.argc, ca.kw, nv != 0 ? &mret_ids : nullptr,
                                    spread, vtaken ? &vcall->second : nullptr);
+          c.fe_defer = false;
           // a module: self's method of the name may be another module's (a subclass's override defined later)
           if (g_module_mode && !shared_handled) emit_native_call(c, id, c.reg(x[0]), ca.argv, blk, ca.argc, ca.kw, k);
           if (nv != 0) {
@@ -3676,6 +3681,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         } else if (!nb_unwind) {
           emit_unwind_check(c);
         }
+        fe_place_done(c);
         break;
       }
       case mrb::OP_SEND0:
@@ -4052,9 +4058,12 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
               c.line("(let " + id + " int (call int &\"" + sym_ns_fn("mrbbc_find_ic") + "\" (const int 1) " + c.reg(x[0]) + " " +
                      sym_ns_arg(sh, name) + " " + ca.argc + " " + ca.kw + " " + send_ic(sh) + "))");
             }
+            c.fe_defer = in.op != mrb::OP_SENDB;
             emit_method_branches(c, sh, name, id, c.reg(x[0]), ca.argv, blk, ca.argc, ca.kw);
+            c.fe_defer = false;
             if (in.op == mrb::OP_SENDB) emit_block_site(c, c.reg(x[0]), in.pc + in.len);
             else emit_unwind_check(c);
+            fe_place_done(c);
             c.line("(let " + missing + " bool (lt.s int " + id + " (const int 0)))");
             c.line("(if " + missing + " (then");
             open = true;

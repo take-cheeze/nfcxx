@@ -1276,6 +1276,9 @@ class Fn
     "%t#{@ntmp}"
   end
 
+  # (unlikely) as a statement of its own starts a block that tools/pathb-cg takes for cold (the IL's `rare`)
+  def rare_blocks? = true
+
   def newlab
     @nlab += 1
     "@b#{@nlab}"
@@ -2103,6 +2106,12 @@ def r_i2f(fn, x)
   src = v.ty
   raise Refused, "i2f from #{tyrepr(src)}" if src.nil? || src[0] != "int"
   signed = int_is_signed(src) && !src[3]
+  # (a small constant is the float it converts to, with no conversion at run time)
+  if v.t.is_a?(String) && v.t.match?(/\A-?\d{1,9}\z/) && (signed || !v.t.start_with?("-"))
+    t = fn.tmp
+    fn.emit("#{t} =#{qcls(dst)} copy #{qcls(dst)}_#{v.t}")
+    return Val.new(t, qcls(dst), dst)
+  end
   op = { ["w", true] => "swtof", ["l", true] => "sltof", ["w", false] => "uwtof", ["l", false] => "ultof" }[[v.cls, signed]]
   t = fn.tmp
   fn.emit("#{t} =#{qcls(dst)} #{op} #{v.t}")
@@ -2968,11 +2977,11 @@ def s_if(fn, x)
     fn.jnz(c.t, lt, other)
   end
   fn.label(lt)
-  fn.stmts(then_)
+  fn.stmts(hint.(then_, "likely") || hint.(then_, "unlikely") ? then_.drop(1) : then_)
   fn.jmp(lend)
   unless els.nil?
     fn.label(le)
-    fn.stmts(els)
+    fn.stmts(hint.(els, "likely") || hint.(els, "unlikely") ? els.drop(1) : els)
     fn.jmp(lend)
   end
   fn.label(lend)
@@ -3193,6 +3202,9 @@ end
 # and for the other consumers of the IR, it is a note.
 def s_hint(fn, x)
   raise BadIR, "branch hint form" if x.length != 1
+  return unless x[0] == "unlikely" && fn.rare_blocks?
+  fn.label(fn.newlab)
+  fn.emit("rare")
 end
 
 # (barrier): a compiler barrier, from an empty asm statement with a "memory" clobber. A call of an empty function

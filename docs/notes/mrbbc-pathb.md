@@ -6278,7 +6278,7 @@ What a body may hold (`fast_body`; at most 200 instructions, required parameters
   function of its own, `mrb_mN_fe(self, arguments)`, that returns the value, or the word 8, which no value is, where it would have left; the caller leaves too.
   That keeps the restart sound: a callee's fast code is as free of effects as the caller's.
 
-A word becomes a pointer by adding it to a null pointer loaded from `mrbbc_fe_null` (the IR has no conversion; gcc folds the load of a static that nothing writes).
+A word becomes a pointer by `i2p` (the C backend writes a cast).
 A method that takes a request for an unboxed Float result still has fast code: the request is taken before it, and a word returned without a Float given is the
 body's own answer for a value that is no Float local. A method that takes an array argument not made, or an object made in its caller's slot, has none.
 
@@ -6360,6 +6360,55 @@ program that `FAST_ENTRY` and `IVAR_DIRECT` did not already use, and each has a 
 Tests: `fast_entry_inline.rb`, `const_site.rb`, `dyn_attr_ic.rb`, `dyn_send_cache.rb`, `ary_rotate_short.rb`, and the counts of
 `run.sh`'s `fast_entry` check. What is left, by the last profile: the PPU's scanline block is 40 % of a frame (its tests of
 tags, kinds and bounds, and pathb-cg's traffic through the frame), the CPU's `send(*DISPATCH[op])` and its handlers about 20 %.
+
+### pathb-cg against the C backend on optcarrot
+
+The default backend ran optcarrot's frame in 55.4 million instructions where the C backend (gcc -O2 on `pathb-c-emit.rb`'s C)
+ran it in 48.0 million, 15 % apart. The steps below, each from an instruction profile of the two builds side by side
+(callgrind with `--dump-instr=yes`, the instructions of one function counted by kind and by how often they run), leave
+48.8 million against 46.4 million, 5 % apart: most of them are in the lowering, so the C backend gains from them too.
+
+In the lowering:
+
+- **The slow ways are marked.** `(unlikely)` as a statement of its own says that what follows it, up to the next label, is
+  rarely run: the runtime's read of a variable `IVAR_DIRECT` could not take from its slot, and the call that fast code at a
+  call site left for (`fe_wrap`, `fe_inline`). pathb-cg puts those blocks behind the function's others and keeps no
+  register for them (the IL's `rare`); the C emitter drops the hint.
+- **A slot's read tests unset and an unboxed Float at once** (`(v | 4) == 12`: the words 8 and 12), and both go to the
+  runtime's read, which gives nil for the one and the Float for the other.
+- **Fast code branches on the comparison itself.** A `JMPIF`/`JMPNOT` right behind `EQ`/`LT`/`LE`/`GT`/`GE` on the same
+  register, with no label between, takes the comparison's condition and makes no true or false of it first.
+- **`x + 1` and `x - 1` in fast code** test the overflow with one comparison of the result with the operand (the
+  immediate is not negative), where the general form takes two exclusive-ors.
+- **An index of an Array in fast code** is tested against the length once; only an index that fails is counted from the end
+  and tested again.
+- **A result of fast code goes behind the call's test for an unwinding** (`Ctx::fe_done`, `fe_place_done`): fast code calls
+  nothing that could leave an exit pending, so only the call it left for is followed by the test. The sites that test
+  after several arms place the labels themselves (`Ctx::fe_defer`: `lower_send`'s dispatch and the self sends).
+- **`IVAR_DIRECT`'s guard and fast code test a class's family with one comparison**: the one number where the family is
+  one class, else the unsigned distance from its first number.
+- **The word a logged store replaces is read before the log is written**, so the read is the one of the test before it.
+- **A run-time accessor's body is made at its call** (`lower_dyn_accessor`'s two calls of the runtime, in the arm of
+  `emit_method_branches` that would call its function; `mrbbc_user_call_kw` still calls the function).
+
+In `scripts/pathb-qbe-emit.rb`: `i2f` of a small constant is the Float itself (a typed Float register's first value was
+converted at run time).
+
+In `tools/pathb-cg` (`docs/notes/pathb-cg.md`): the `rare` directive; jump threading through one way of a conditional
+branch, and of a value that is its own test; and a load of a local's slot that only some of the ways to a block know is
+read at the ends of the others (`Opt::forward`, `PartHeld`). The last one is what the registers of a frame need: the
+slow way of each site ends in a call, which may have written any register, so every read behind the site was a read of
+memory on the fast way too.
+
+What is left, by the last profile (millions of instructions a frame, pathb-cg less C): the PPU's scanline block 0.7,
+`mrbbc_user_call_kw` 0.6 (the C emitter makes it a table of functions; the IL has no jump table and the dispatcher is a
+tree of comparisons), the CPU's loop 0.3 (gcc inlines small functions and threads the test of a method number it has
+just compared), and under 0.2 each in the APU's samplers and the CPU's handlers. Wall time is closer than the counts:
+interleaved on a quiet machine, 600 frames, medians of five runs, pathb-cg gives 254 fps and the C backend 252 (203 and 248
+before these steps), with Ruby 4.1 `--yjit` at 182, `--zjit` at 209 and TruffleRuby 34 at 209 in the same rounds.
+
+Tests: `tests/mrbbc/lower/fast_entry_edges.rb` and the counts of `run.sh`'s `fast_entry` check;
+`tests/pathb-cg/run.sh` ("partial loads and rare blocks").
 
 ### Where the compiled code is behind gcc's C++ (the battle simulator)
 

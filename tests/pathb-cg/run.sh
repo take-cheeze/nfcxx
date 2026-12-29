@@ -436,6 +436,97 @@ if "$cg" -o "$work/jthread.s" "$work/jthread.il" && cc -o "$work/jthread" "$work
   echo "ok jump threading"
 else echo "FAIL jump threading"; fail=1; fi
 
+# a slot that one way to a block wrote and a call on the other way may have written is read at the end of the call's way only
+# (Opt::forward, PartHeld: the read behind the block's branch is a phi); a block marked `rare` goes behind the function's
+# others; a branch one of whose ways gives a phi its constant goes where that decides (jumpthread)
+cat > "$work/partial.il" <<'EOF'
+export function l $pl(l %c, l %v, l %g) {
+@start
+	%s =l alloc8 16
+	call $pl_keep(l %s)
+	jnz %c, @a, @b
+@a
+	storel %v, %s
+	jmp @j
+@b
+	call $pl_set(l %s)
+	jmp @j
+@j
+	jnz %g, @u, @w
+@u
+	%r =l loadl %s
+	ret %r
+@w
+	ret 0
+}
+export function l $pc(l %c, l %v, l %g) {
+@start
+	%s =l alloc8 16
+	call $pl_keep(l %s)
+	jnz %c, @a, @b
+@a
+	storel %v, %s
+	jmp @j
+@b
+	call $pl_set(l %s)
+	jmp @j
+@j
+	call $pl_bump()
+	jnz %g, @u, @w
+@u
+	%r =l loadl %s
+	ret %r
+@w
+	ret 0
+}
+export function w $rr(w %x) {
+@start
+	jnz %x, @hot, @cold
+@cold
+	rare
+	%a =w call $rr_slow(w %x)
+	ret %a
+@hot
+	%b =w add %x, 1
+	ret %b
+}
+export function w $ja(w %x, w %y) {
+@start
+	jnz %x, @j, @q
+@q
+	%t =w call $rr_slow(w %y)
+	jmp @j
+@j
+	%p =w phi @start 1, @q %t
+	jnz %p, @yes, @no
+@yes
+	ret 10
+@no
+	ret 20
+}
+EOF
+cat > "$work/partial.c" <<'EOF'
+long *kept;
+void pl_keep(long *p) { kept = p; }
+void pl_set(long *p) { *p = 77; }
+void pl_bump(void) { *kept += 1; }
+int rr_slow(int x) { return x - 9; }
+long pl(long, long, long), pc(long, long, long);
+int rr(int), ja(int, int);
+int main(void) {
+  if (pl(1, 30, 1) != 30 || pl(0, 30, 2) != 77 || pl(1, 30, 0) != 0 || pl(0, 30, 0) != 0 || *kept != 77) return 1;
+  if (pc(1, 30, 1) != 31 || pc(0, 30, 2) != 78 || pc(1, 30, 0) != 0) return 2;   /* (a call between: the slot is read behind it) */
+  if (rr(4) != 5 || rr(0) != -9) return 3;
+  if (ja(1, 9) != 10 || ja(0, 9) != 20 || ja(0, 12) != 10) return 4;
+  return 0;
+}
+EOF
+if "$cg" -o "$work/partial.s" "$work/partial.il" && cc -o "$work/partial" "$work/partial.c" "$work/partial.s" && "$work/partial" &&
+   [ "$(awk '/^pl:/ { f = 1 } /^pc:/ { f = 0 } f && /callq pl_set/ { s = 1; next } f && /movq -[0-9]+\(%rbp\), %r/ { n++; if (s) a++ } { s = 0 } END { print n + 0, a + 0 }' "$work/partial.s")" = "1 1" ] &&
+   [ "$(awk '/^rr:/ { f = 1 } /^ja:/ { f = 0 } f && /ret$/ && !r { r = NR } f && /rr_slow/ { c = NR } END { print (r && c > r) ? "last" : "first" }' "$work/partial.s")" = last ]; then
+  echo "ok partial loads and rare blocks"
+else echo "FAIL partial loads and rare blocks"; fail=1; fi
+
 # a loop's test that is read again behind the loop (rotate_ivsr, opt.cpp): the search of a list that asks at its end whether it found something
 # (jump threading takes the && of its condition away, which leaves the test of the pointer alone in the loop's head)
 cat > "$work/rotuse.il" <<'EOF'

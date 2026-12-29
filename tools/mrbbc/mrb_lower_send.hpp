@@ -867,6 +867,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     // (FAST_ENTRY: the method's fast code first, for the plain call)
     c.line(spec == plain && c.spec_name != name ? fe_wrap(c, m, c.reg(a), ca.argv, ca.argc, ca.kw, call) : call);
     if (!method_cannot_unwind(sh, m)) emit_unwind_check(c);
+    fe_place_done(c);
   };
   // PROVEN_ARM: the facts name the receiver's class, so the arm needs no test
   if (arm_site && !guard_table_mode() && (c.recv_pc != in.pc || sh.accessors.count(c.recv_m) != 0)) {
@@ -1857,8 +1858,12 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
         direct_only.insert(direct_m);
         only = &direct_only;
       }
+      // (FAST_ENTRY: a call without a block that fast code answered has nothing to unwind and no native method to run, so its
+      // results go behind both)
+      c.fe_defer = !has_blk;
       const bool shared_handled = emit_method_branches(c, sh, name, id, c.reg(a), ca.argv, blk, ca.argc, ca.kw, nullptr, "", va,
                                                        only);
+      c.fe_defer = false;
       // a native method's id is not a program method's: the hook runs it (it ignores the program's ids, as the branches above do)
       if ((native || runtime_id(sh, name) || g_module_mode) && !shared_handled) emit_native_call(c, id, c.reg(a), ca.argv, blk, ca.argc, ca.kw, k);
       if (has_blk) {
@@ -1867,6 +1872,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
                    method_cannot_unwind(sh, direct_m))) {
         emit_unwind_check(c);
       }
+      fe_place_done(c);
       const std::string neg = c.fresh();
       c.line("(let " + neg + " bool (lt.s int " + id + " (const int 0)))");
       c.line("(if " + neg + " (then");

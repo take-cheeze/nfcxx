@@ -46,9 +46,11 @@ loop-only passes (`hoist`, `reduce`, `heads`, `vectorize`, `hoist_syms`, `hoist_
 function has no loops, and SLP (`straight`) bails out before `count_uses` when no block has a candidate store pair.
 
 1. `parse.cpp`: the IL, one definition after another, a function as instructions over numbered temporaries. The classes of the operands are checked at the function's end. A `dbgloc` is no instruction: it becomes an attribute of the
-   instructions after it, so `-g` cannot change the code.
+   instructions after it, so `-g` cannot change the code. Neither is `rare`, which pathb-cg adds to the IL: a line of a block that says the
+   block is rarely run, as one that ends in a trap is. Such a block goes behind the function's others and no value is kept in a register for it.
 2. `opt.cpp`: reachable blocks, dominators, loops; SSA form for temporaries with several definitions; value numbering with
-   simplifications; divisions by constants; jump threading (`jumpthread`: redirects unconditional predecessors through side-effect-free `jnz` blocks whose incoming phi or integer comparison is known along the edge, updating successor phis while preserving SSA dominance and natural loops); what a loop computes from values made before it goes before it (`hoist`: sums, products,
+   simplifications; divisions by constants; jump threading (`jumpthread`: redirects unconditional predecessors through side-effect-free `jnz` blocks whose incoming phi or integer comparison is known along the edge, updating successor phis while preserving SSA dominance and natural loops; one way of a conditional branch is redirected like an unconditional one, and where the phi is not a constant but the
+   predecessor's own value, the predecessor branches on that value itself); what a loop computes from values made before it goes before it (`hoist`: sums, products,
    shifts, extensions, conversions of ints, which cannot fail; into the one block that leads to the loop); a product of the loop's
    count gets a count of its own (`reduce`: `b + (k * 48 + j) * 8` is a pointer that 384 is added to; where the count steps by a
    number, three instructions or more go for it, three such values a loop at most).
@@ -126,6 +128,10 @@ alias). Stores to an object that nothing reads go.
   or 8 bytes is a load and a store from the start (`copies` in `promote.cpp`; not with 32-bit registers).
 - A copy of 16 to 64 bytes that were stored 8 bytes or less at a time reads them so too, not 16 at once (`Opt::parts`).
 - A branch on a condition that a branch before it has decided goes (`Opt::known`).
+- A load of a local's slot that some of the ways to a block left a value in and others did not (a call on them may have written it)
+  is read at the end of each of the others, and is the phi of them all (`Opt::forward`, `PartHeld`). It stays so down the blocks
+  with one predecessor while nothing writes there. Each of the other ways must end in a jump to the block; a read on a way that
+  never comes to the load is one of the function's own slot, which is always there. Blocks of two to four predecessors.
 
 These matter beyond the instructions they save. A processor cannot forward two stores to one load: the load waits until both are in the
 cache, and with a load that misses the cache before them that is long. In `tests/mrustc/bench/hash.rs` two such loads took 5 ms of 37,

@@ -1249,13 +1249,17 @@ std::string ivar_direct_guard(Ctx &c, const IvarFam &f, long need) {
   c.line("(let " + cl + " (ptr unsigned_char) (load (ptr unsigned_char) " + cp + "))");
   c.line("(let " + fp + " (ptr int) (offset " + cl + " " + num(kClsFam) + "))");
   c.line("(let " + fam + " int (load int " + fp + "))");
-  c.line("(let " + lo + " bool (lt.s int " + fam + " (const int " + num(f.id) + ")))");
-  c.line("(let " + hi + " bool (lt.s int (const int " + num(f.hi) + ") " + fam + "))");
+  // (outside the family's numbers: one test, of the one number or of the distance from the first)
+  if (f.id == f.hi) {
+    c.line("(let " + lo + " bool (ne int " + fam + " (const int " + num(f.id) + ")))");
+  } else {
+    c.line("(let " + hi + " int (wsub int " + fam + " (const int " + num(f.id) + ")))");
+    c.line("(let " + lo + " bool (lt.u int (const int " + num(f.hi - f.id) + ") " + hi + "))");
+  }
   c.line("(let " + np + " (ptr unsigned_char) (offset " + o + " " + num(kObjNslot) + "))");
   c.line("(let " + ns + " unsigned_char (load unsigned_char " + np + "))");
   c.line("(let " + few + " bool (lt.u unsigned_char " + ns + " (const unsigned_char " + num(need) + ")))");
-  c.line("(if " + lo + " (then) (else (if " + hi + " (then) (else (if " + few + " (then) (else (set " + ok +
-         " (const bool 1))))))))");
+  c.line("(if " + lo + " (then) (else (if " + few + " (then) (else (set " + ok + " (const bool 1))))))");
   c.line("))))))");
   return ok;
 }
@@ -1302,6 +1306,10 @@ void emit_getconst_lex(Ctx &c, Shared &sh, const std::string &dst, const std::st
   c.line("(label " + done + ")");
 }
 
+void fe_place_done(Ctx &c) {
+  for (const std::string &l : c.fe_done) c.line("(label " + l + ")");
+  c.fe_done.clear();
+}
 std::string fe_wrap(Ctx &c, int m, const std::string &ret, const std::string &argv, const std::string &argc, const std::string &kw,
                     const std::string &call);  // (FAST_ENTRY, mrb_lower_plans.hpp)
 // IVAR_DIRECT: a pointer to slot j of the object at self, under a guard.
@@ -1324,18 +1332,21 @@ std::string getiv_direct_open(Ctx &c, const std::string &ok, const std::string &
   c.line("(if " + ok + " (then");
   const std::string vp = ivar_direct_slot(c, j, self, o), v = c.fresh(), isf = c.fresh(), un = c.fresh(), dp = c.fresh();
   c.line("(let " + v + " " + w + " (load " + w + " " + vp + "))");
-  c.line("(let " + isf + " bool (eq " + w + " " + v + " " + wconst(8) + "))");
   if (give) {
+    c.line("(let " + isf + " bool (eq " + w + " " + v + " " + wconst(8) + "))");
     const std::string fp = c.fresh(), fd = c.fresh();
     c.line("(if " + isf + " (then (let " + fp + " (ptr double) (offset " + o + " " + num(kObjSlots + kObjSlotBytes * j + 8) +
            ")) (let " + fd + " double (load double " + fp + ")) " + fret_give_ir(fd) + " (goto " + done + ")))");
   }
-  c.line("(if " + isf + " (then) (else");
-  c.line("(let " + un + " bool (eq " + w + " " + v + " " + wconst(12) + "))");
+  // (the words 8, an unboxed Float, and 12, unset, are one test: both go to the slow read, which gives nil for an unset one)
+  const std::string v4 = c.fresh();
+  c.line("(let " + v4 + " " + w + " (or " + w + " " + v + " " + wconst(4) + "))");
+  c.line("(let " + un + " bool (eq " + w + " " + v4 + " " + wconst(12) + "))");
+  c.line("(if " + un + " (then) (else");
   c.line("(let " + dp + " (ptr " + w + ") (offset " + dst + " 0))");
-  c.line("(if " + un + " (then (store " + w + " " + dp + " " + wconst(word_of_tag(kTagNil)) + ")) (else (store " + w + " " + dp +
-         " " + v + ")))");
+  c.line("(store " + w + " " + dp + " " + v + ")");
   c.line("(goto " + done + ")))))");
+  c.line("(unlikely)");
   return done;
 }
 void emit_getiv_direct(Ctx &c, const std::string &ok, const std::string &self, long j, const std::string &dst,
@@ -1364,6 +1375,7 @@ std::string setiv_direct_open(Ctx &c, const std::string &ok, const std::string &
   const std::string vw = load_word(c, val);
   c.line("(store " + w + " " + vp + " " + vw + ")");
   c.line("(goto " + done + ")))))))");
+  c.line("(unlikely)");
   return done;
 }
 void emit_setiv_direct(Ctx &c, const std::string &ok, const std::string &self, long j, const std::string &val,
@@ -1440,6 +1452,17 @@ bool emit_method_branches(Ctx &c, Shared &sh, const std::string &name, const std
         std::string hit = c.fresh();
         c.line("(let " + hit + " bool (eq int " + id + " (const int " + num(m) + ")))");
         std::string call = method_call(sh, m, argv, ret + " " + argv + " " + blk + " " + argc + " " + kw);
+        const std::string whole = call;
+        // (a run-time accessor's body is two calls of the runtime, lower_dyn_accessor's: they are made here, with no function between)
+        const auto dyn_attr = [&](const std::string &made) {
+          if (made != whole || (m != sh.dyn_reader && m != sh.dyn_writer) || made.find("\"mrb_m" + std::to_string(m) + "\"") == std::string::npos)
+            return made;
+          // (mrbbc_method_frame of no frame: the alias's owner is taken)
+          return std::string(g_rt_direct ? "(store long @\"mrbbc_rt_alias_owner\" (const long 0))"
+                                         : "(eval (call void &\"mrbbc_method_frame\" (const long 0)))") +
+                 " (eval (call void &\"mrbbc_dyn_attr_call\" " + ret + " " + argv +
+                 " (const int " + (m == sh.dyn_writer ? "1" : "0") + ")))";
+        };
         call = pblk_call(pb, m, ret + " " + argv + " " + blk + " " + argc + " " + kw, call);
         const std::string plain = call;
         if (pb == nullptr && va == nullptr) call = spec_call(c, m, name, argc, ret + " " + argv + " " + blk + " " + argc + " " + kw, call);
@@ -1461,13 +1484,21 @@ bool emit_method_branches(Ctx &c, Shared &sh, const std::string &name, const std
             c.line(") (else");
             closes.push_back(1);
           }
-        } else if (i + 1 == hi) {
-          if (fe_site) call = fe_wrap(c, m, ret, argv, argc, kw, call);
-          c.line("(if " + hit + " (then " + call + "))");
         } else {
+          // (a call with no fast code is one line, which fold_direct_unwind reads; fast code's results go behind the call, or
+          // behind the site's test for an unwinding where the site places them, fe_defer)
+          const std::size_t pending = c.fe_done.size();
           if (fe_site) call = fe_wrap(c, m, ret, argv, argc, kw, call);
-          c.line("(if " + hit + " (then " + call + ") (else");
-          closes.push_back(1);
+          call = dyn_attr(call);
+          const char *close = i + 1 == hi ? "))" : ") (else";
+          if (c.fe_done.size() == pending) {
+            c.line("(if " + hit + " (then " + call + close);
+          } else {
+            c.line("(if " + hit + " (then " + call);
+            if (!c.fe_defer) fe_place_done(c);
+            c.line(close);
+          }
+          if (i + 1 != hi) closes.push_back(1);
         }
       }
       for (std::size_t i = 0; i < closes.size(); ++i) c.line("))");
