@@ -2644,8 +2644,114 @@ static std::string helper_launch_rewrite(const std::string &text) {
 }
 
 // Ruby launch_prepare (line 1509): the launch forms before the scan.
+// The parameter lists of the __global__ functions named name, declarations and definitions: each parameter's default
+// argument, or "". Lists of one length are one kernel's (C++ lets a declaration and the definition share the defaults out);
+// a template's parameter names are in tparams.
+std::map<size_t, std::vector<std::string>> kernel_defaults(const std::string &src, const std::vector<Piece> &pieces,
+                                                           const std::string &name, std::vector<std::string> &tparams,
+                                                           bool &has_pack) {
+  std::map<size_t, std::vector<std::string>> out;
+  has_pack = false;
+  for (const auto &pc : pieces) {
+    if (pc.kind == "pp") continue;
+    std::string t = blank_comments(sl(src, pc.st, pc.en));
+    if (str_index(t, "__global__", 0) < 0 || str_index(t, name, 0) < 0) continue;
+    std::string q = remove_words(t, DEVICE_QUALIFIERS);
+    long k = 0;
+    std::vector<std::string> toks = tokens_of(q);
+    if (!toks.empty() && toks.front() == "template") {
+      long lt = index_code(q, '<', 0);
+      long close = matching_angle(q, lt);
+      if (lt < 0 || close < 0) continue;
+      tparams.clear();
+      for (const auto &part : split_top(sl(q, lt + 1, close))) tparams.push_back(declared_name(part));
+      k = close + 1;
+    }
+    if (function_name(sl(q, k, (long)q.size())) != name) continue;
+    long open = index_code(q, '(', k);
+    long close = open < 0 ? -1 : matching_paren(q, open);
+    if (close < 0) continue;
+    std::vector<std::string> parts = split_top(sl(q, open + 1, close));
+    std::vector<std::string> &defs = out[parts.size()];
+    defs.resize(parts.size());
+    for (size_t i = 0; i < parts.size(); i++) {
+      if (parts[i].find("...") != std::string::npos) has_pack = true;
+      std::string head = ruby_split_eq0(parts[i]);
+      if (head.size() < parts[i].size()) defs[i] = strip(parts[i].substr(head.size() + 1));
+    }
+  }
+  return out;
+}
+
+// A kernel is launched through its address, which has no default arguments: a launch that leaves some out gets them
+// written into its argument list.
+std::string fill_default_arguments(const std::string &text) {
+  const std::string &src = g_has_kernel_text ? g_kernel_text : text;
+  std::vector<Piece> pieces;
+  std::map<long, std::string> inserts;  // the position of an argument list's `)` => what goes before it
+  for (long i = str_index(text, "<<<", 0); i >= 0; i = str_index(text, "<<<", i + 3)) {
+    long b = i - 1;
+    while (b >= 0 && white_c(ch(text, b))) b -= 1;
+    std::string targs;
+    if (ch(text, b) == '>') {
+      auto [from, to] = targs_span(text, i);
+      targs = sl(text, from, to);
+      b = from - 2;
+      while (b >= 0 && white_c(ch(text, b))) b -= 1;
+    }
+    long e = b;
+    while (b >= 0 && ident_c(ch(text, b))) b -= 1;
+    std::string name = sl(text, b + 1, e + 1);
+    std::vector<std::string> args;
+    if (name.empty() || !launch_arguments(text, i, args)) continue;
+    bool expands = false;  // a pack expansion: the number of arguments is not known here
+    for (const auto &arg : args) expands = expands || arg.find("...") != std::string::npos;
+    if (expands) continue;
+    if (pieces.empty()) kernel_search_pieces(src, 0, pieces);
+    std::vector<std::string> tparams;
+    bool has_pack = false;
+    const auto lists = kernel_defaults(src, pieces, name, tparams, has_pack);
+    if (has_pack || lists.count(args.size())) continue;
+    const std::vector<std::string> *only = nullptr;
+    int fits = 0;
+    for (const auto &[n, defs] : lists) {
+      if (n <= args.size()) continue;
+      bool all = true;
+      for (size_t k = args.size(); k < n; k++) all = all && !defs[k].empty();
+      if (all) { only = &defs; fits++; }
+    }
+    if (fits != 1) continue;
+    std::string added;
+    for (size_t k = args.size(); k < only->size(); k++) added += (added.empty() && args.empty() ? "" : ", ") + (*only)[k];
+    std::vector<std::string> explicit_args = split_top(targs);
+    if (!tparams.empty() && explicit_args.size() == tparams.size())
+      added = substitute(added, tparams, explicit_args, false, 0);
+    // the list's `)`: the first `(` after the configuration opens it
+    long p = i + 3;
+    for (long depth = 0; p < (long)text.size(); p++) {
+      long skip = skip_literal(text, p);
+      if (skip >= 0) { p = skip - 1; continue; }
+      int c = ch(text, p);
+      if (c == '(' || c == '[' || c == '{') depth++;
+      else if (c == ')' || c == ']' || c == '}') depth--;
+      else if (depth == 0 && sl_n(text, p, 3) == ">>>") break;
+    }
+    p = str_index(text, "(", p);
+    long close = p < 0 ? -1 : matching_paren(text, p);
+    if (close >= 0) inserts[close] = added;
+  }
+  if (inserts.empty()) return text;
+  std::string out;
+  long from = 0;
+  for (const auto &[at, added] : inserts) {
+    out += sl(text, from, at) + added;
+    from = at;
+  }
+  return out + sl(text, from, (long)text.size());
+}
+
 std::string launch_prepare(const std::string &text) {
-  std::string t = expand_launch_macros(helper_launch_rewrite(text), 0);
+  std::string t = fill_default_arguments(expand_launch_macros(helper_launch_rewrite(text), 0));
   g_expanded = t;
   return deduce_launch_targs(t);
 }
