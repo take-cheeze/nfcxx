@@ -4,5 +4,5 @@
 #error "lanes_expect.c is the host's side"
 #endif
 void lanes_expect(const unsigned short *a, const unsigned short *b, const unsigned short *c, const unsigned *w, unsigned short *out, float *fout) {
-  lanes_ops(a, b, c, w, out, fout, 0);
+  lanes_ops(a, b, c, w, out, fout, 0, 0);
 }

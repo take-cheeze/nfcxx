@@ -9,7 +9,7 @@
 #include <vector>
 
 extern "C" void lanes_expect(const unsigned short *a, const unsigned short *b, const unsigned short *c, const unsigned *w, unsigned short *out, float *fout);
-constexpr int kBlocks = 256, NL = 128, kHalves = 22, kFloats = 3, N = kBlocks * NL;
+constexpr int kBlocks = 256, NL = 128, kHalves = 25, kFloats = 7, N = kBlocks * NL;
 
 __global__ void lanes(const unsigned short *a, const unsigned short *b, const unsigned short *c, const unsigned *w, unsigned short *out, float *fout) {}
 
@@ -46,8 +46,10 @@ int main() {
   cudaMemcpy(out.data(), dout, 2 * kHalves * N, cudaMemcpyDeviceToHost);
   cudaMemcpy(fout.data(), dfout, 4 * kFloats * N, cudaMemcpyDeviceToHost);
   static const char *names[kHalves] = {"splat", "quads", "and", "or", "andn", "not", "gt", "eq16", "mux", "mux 2", "any", "neg", "add16", "sub", "fma", "mul",
-                                       "float sum", "ex2", "ex2 of any half", "f2h", "chain", "sum of chain"};
-  static const char *fnames[kFloats] = {"float of half", "product", "product and sum"};
+                                       "float sum", "ex2", "ex2 of any half", "f2h", "floats in the lanes' order", "rcp", "rcp from the table",
+                                       "chain", "sum of chain"};
+  static const char *fnames[kFloats] = {"float of half", "product", "product and sum", "quarter", "half of a quarter's sum", "quarter rotated",
+                                        "quarter by small numbers"};
   int bad = 0;
   for (int op = 0; op < kHalves; op++) {
     int wrong = 0, first = -1;
