@@ -29,6 +29,16 @@ extern "C" Sum sum_to(int x) {
   return s;
 }
 
+// a helper that writes through a struct's address: inlined, the struct is registers; not inlined, it is memory
+struct Pair {
+  int a, b;
+};
+extern "C" inline __attribute__((always_inline)) int twice(int x) { return 2 * x; }
+extern "C" void bump(Pair *p) {
+  p->a += 1;
+  p->b += twice(p->a);
+}
+
 extern "C" void k(int *out, int n) {
   int i = (int)__nfcxx_tid_x();
   if (i >= n) return;
@@ -36,5 +46,7 @@ extern "C" void k(int *out, int n) {
   Sum s = sum_to(x);
   // a choice between comparisons: the front end gives it an int and sets bools into it
   int less = (x & 1) ? (unsigned)(x - 4) < 5u : x - 4 < 5;
-  out[i] = less * 100000000 + fib(x) * 100000 + even(x) * 10000 + s.count * 100 + s.total;
+  Pair p{x, 0};
+  bump(&p);
+  out[i] = p.b * 0 + (p.b - 2 * x - 2) + less * 100000000 + fib(x) * 100000 + even(x) * 10000 + s.count * 100 + s.total;
 }

@@ -48,6 +48,11 @@ if grep -q '&"odd"' <<<"$even" && ! grep -q '&"even"' <<<"$even" && run "$out/op
 else
   echo "after the IR passes: FAIL"; fail=1
 fi
+# Without the emitter's inlining, and one level deep: the same values.
+for opt in --inline=off --inline-depth=1; do
+  "$root/build/pathb-ptx-emit" --emit $opt --checks=off --kernel=k "$out/recursion.ir" > "$out/less.ptx"
+  if run "$out/less.ptx" | diff -q "$out/want" - >/dev/null; then echo "$opt: ok"; else echo "$opt: FAIL"; fail=1; fi
+done
 # a mutant (fib's second call takes x - 1) must be caught
 sed 's/sub\.s32 \(%r[0-9]*\), \(%r[0-9]*\), 2;/sub.s32 \1, \2, 1;/' "$out/recursion.ptx" > "$out/mut.ptx"
 if cmp -s "$out/recursion.ptx" "$out/mut.ptx"; then echo "mutant: FAIL (nothing changed)"; fail=1

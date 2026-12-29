@@ -190,6 +190,11 @@ placeholders, and each device module is registered with the runtime.
   (`intrinsics/inline_device.cu`). On its own it did not speed up llama.cpp's kernels (the local-memory traffic stayed);
   promotion is what makes the difference. Inlined kernels of llama.cpp's flash attention need `NFCXX_CUDA_MAX_PTX_LINES`
   above the 60000 default.
+- **Kernels too big for ptxas.** Each inlining level multiplies the copies, and ptxas needs memory and time that grow
+  faster than the module: on one kernel of gpucc (a C++ compiler written as CUDA kernels) ptxas took 2 GB for 213k
+  lines, 7 GB for 410k, and ran out of 12 GB at 1.3M. Both layers have to be turned down, since the emitter inlines what
+  the IR passes leave: `--ir-opt=sroa` (no inlining there) with `NFCXX_INLINE_DEPTH=1` or `0` (the emitter's depth,
+  default 4), or `NFCXX_INLINE_DEVICE=0`.
 - **Float contraction and fast math.** The driver passes `--fmad=on`: f32 and f64 `add`, `sub` and `mul` have no
   rounding modifier, so ptxas may fuse a multiply and an add into an `fma`, as nvcc does by default (`-fmad=true`).
   `NFCXX_CUDA_FMAD=0` keeps each operation rounded (`.rn`). `NFCXX_CUDA_FAST_MATH=1` is nvcc's `-use_fast_math`

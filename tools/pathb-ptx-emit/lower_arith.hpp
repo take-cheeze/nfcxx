@@ -143,6 +143,8 @@ void prove_checks(std::vector<std::string> &lines, const std::vector<std::string
 // call (Fn::inline_call), as nvcc inlines the __device__ helpers of a kernel. A callee the inliner does not take (a
 // struct argument, a bool, a printf, a call inside the inlined body) is still a call.
 extern bool g_inline_device;
+// --inline-depth=N (default 4): how many inlined bodies nest before a call stays a call
+extern int g_inline_depth;
 
 // --promote=slots (the default; --promote=off turns it off): a frame slot whose every use is a whole load or store of its
 // scalar type (a 4- or 8-byte integer, a pointer, a float) lives in a register (Fn::promote_slots); the frame keeps its

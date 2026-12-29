@@ -305,7 +305,8 @@ bool reads_only(const std::vector<const Node *> &body, const std::string &reg) {
 }
 
 // The inlined bodies nested in one another (--inline=device): a call past this depth stays a call.
-constexpr int kMaxInlineDepth = 4;
+// (--inline-depth=N, g_inline_depth: each level multiplies the copies, and ptxas needs memory and time that grow faster
+// than the module does)
 
 // The half-precision helpers (the __nfcxx_half and __nfcxx_half2 functions: constructors, conversions, operators) are
 // inlined at any depth: they sit under the flash kernel's call chain, past the depth limit, and their calls cost more than
@@ -2947,7 +2948,7 @@ void Fn::call_site(const Node &x, const std::string &dest, const Ty *ty) {
     expect(*ty, *callee->ret);
   }
   if (callee->sret && head_of(args[0]) != "sret") throw BadIR("call of " + cname + " without its sret argument");
-  if (g_inline_device && (inline_depth_ < kMaxInlineDepth || always_inline(cname)) && inline_ok(callee) &&
+  if (g_inline_device && (inline_depth_ < g_inline_depth || always_inline(cname)) && inline_ok(callee) &&
       !keep_big_call(callee)) {
     inline_call(callee, x, dest);
     return;
@@ -3153,7 +3154,7 @@ void Fn::inline_call(Fn *callee, const Node &x, const std::string &dest) {
   std::vector<const Node *> body;
   for (size_t i = 2; i < form->items.size(); i++) {
     std::string h = head_of(form->items[i]);
-    if (h != "ret" && h != "params" && h != "static" && h != "weak" && h != "slot") body.push_back(&form->items[i]);
+    if (h != "ret" && h != "params" && h != "static" && h != "weak" && h != "always-inline" && h != "slot") body.push_back(&form->items[i]);
   }
   // The callee's frame is part of this one: its slots are rebased to the frame made here for the call.
   // One frame region per callee in this function: inlined bodies never overlap in time (no recursion, and a body's locals
@@ -4410,7 +4411,7 @@ std::vector<const Node *> Fn::body_forms(const Fn *f, std::unique_ptr<Node> &hol
   std::vector<const Node *> body;
   for (size_t i = 2; i < form->items.size(); i++) {
     std::string h = head_of(form->items[i]);
-    if (h != "ret" && h != "params" && h != "static" && h != "weak" && h != "slot") body.push_back(&form->items[i]);
+    if (h != "ret" && h != "params" && h != "static" && h != "weak" && h != "always-inline" && h != "slot") body.push_back(&form->items[i]);
   }
   return body;
 }
@@ -4599,7 +4600,8 @@ void Fn::scan_aliases(const std::vector<const Node *> &body, const std::set<std:
     }
     if (aliased.empty()) return;
     const Node &sym = at(c, 2);
-    if (!module_fns || (depth >= kMaxInlineDepth && !always_inline(sym.text)) || !(sym.kind == Node::Sym && sym.sig == '&')) {
+    // (a struct in registers needs its callee inlined: with --inline=off it stays in memory)
+    if (!module_fns || !g_inline_device || (depth >= g_inline_depth && !always_inline(sym.text)) || !(sym.kind == Node::Sym && sym.sig == '&')) {
       sra_fail(out, __LINE__);
       return;
     }
