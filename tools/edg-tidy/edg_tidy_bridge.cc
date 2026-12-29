@@ -4198,6 +4198,14 @@ static void tidy_check_type(a_type_ptr type) {
     if (r && !r->compiler_generated && !tidy_is_static_member(r)) has_method = TRUE;
   }
 
+  /* The cppcoreguidelines form leaves a class whose data is all public alone. */
+  a_boolean some_hidden = FALSE;
+  for (an_il_entity_list_entry_ptr e = supp->member_declarations; e != NULL; e = e->next) {
+    if (e->entity.kind != iek_field) continue;
+    a_field_ptr f = (a_field_ptr)e->entity.ptr;
+    if (f != NULL && !f->compiler_generated && f->source_corresp.access != as_public) some_hidden = TRUE;
+  }
+
   for (an_il_entity_list_entry_ptr entry = supp->member_declarations;
        entry != NULL; entry = entry->next) {
     switch (entry->entity.kind) {
@@ -4285,6 +4293,12 @@ static void tidy_check_type(a_type_ptr type) {
                           "misc-non-private-member-variables-in-classes",
                           (uint32_t)fline, (uint32_t)f->source_corresp.decl_position.column,
                           msg, fname);
+            if (some_hidden) {
+              push_sem_diag(EDG_SEM_NON_PRIVATE_MEMBER_VARS,
+                            "cppcoreguidelines-non-private-member-variables-in-classes",
+                            (uint32_t)fline, (uint32_t)f->source_corresp.decl_position.column,
+                            msg, fname);
+            }
           }
         }
         break;

@@ -2640,20 +2640,59 @@ void check_wave3_rules(const SourceBuffer &buf,
       }
     }
 
-    /* 25. readability-use-std-min-max: `if (a < b) a = b;` or `if (a > b) a = b;` */
-    if (do_std_minmax && t.is_id("if") && i + 8 < n &&
-        toks[i + 1].kind == EDG_TOK_LPAREN && toks[i + 2].kind == EDG_TOK_IDENTIFIER &&
-        (toks[i + 3].kind == EDG_TOK_LT || toks[i + 3].kind == EDG_TOK_GT) &&
-        toks[i + 4].kind == EDG_TOK_IDENTIFIER && toks[i + 5].kind == EDG_TOK_RPAREN) {
-      size_t body = i + 6;
-      if (toks[body].kind == EDG_TOK_LBRACE && body + 1 < n) ++body;
-      if (body + 3 < n && toks[body].text == toks[i + 2].text &&
-          toks[body + 1].kind == EDG_TOK_ASSIGN && toks[body + 2].text == toks[i + 4].text &&
-          toks[body + 3].kind == EDG_TOK_SEMI) {
-        out.push_back({buf.path, t.line, t.col, "readability-use-std-min-max",
-                       toks[i + 3].kind == EDG_TOK_LT ? "use `std::max` instead of `<`"
-                                                      : "use `std::min` instead of `>`",
-                       {}, false});
+    /* 25. readability-use-std-min-max: `if (a < b) a = b;`, either operand
+       assigned the other. */
+    if (do_std_minmax && t.is_id("if") && i + 1 < n && toks[i + 1].kind == EDG_TOK_LPAREN &&
+        (i == 0 || !toks[i - 1].is_id("else"))) {
+      const size_t close = find_matching(toks, i + 1);
+      size_t op = 0;
+      bool single = close != std::string::npos;
+      for (size_t k = i + 2; single && k < close; ++k) {
+        const int kk = toks[k].kind;
+        if (kk == EDG_TOK_LPAREN) {
+          k = find_matching(toks, k);
+          single = k != std::string::npos && k < close;
+        } else if (kk == EDG_TOK_AMP_AMP || kk == EDG_TOK_PIPE_PIPE || kk == EDG_TOK_QUESTION) {
+          single = false;
+        } else if ((toks[k].text == "<" || toks[k].text == ">" || toks[k].text == "<=" || toks[k].text == ">=") &&
+                   !template_opens(toks, k)) {
+          if (op != 0 && toks[k].text == "<") single = false;
+          if (op == 0) op = k;
+        }
+      }
+      if (single && op > i + 2 && op + 1 < close && close + 1 < n) {
+        size_t body = close + 1;
+        const bool braced = toks[body].kind == EDG_TOK_LBRACE;
+        if (braced) ++body;
+        /* Whether the tokens at `at` spell the condition's [from, to). */
+        const auto spells = [&](size_t at, size_t from, size_t to) {
+          if (at + (to - from) >= n) return false;
+          for (size_t k = 0; k < to - from; ++k) {
+            if (toks[at + k].text != toks[from + k].text) return false;
+          }
+          return true;
+        };
+        int assigned = 0; /* 1: the left operand, 2: the right one */
+        size_t end = 0;
+        for (int side = 1; side <= 2 && assigned == 0; ++side) {
+          const size_t lf = side == 1 ? i + 2 : op + 1, lt = side == 1 ? op : close;
+          const size_t rf = side == 1 ? op + 1 : i + 2, rt = side == 1 ? close : op;
+          const size_t eq = body + (lt - lf), semi = eq + 1 + (rt - rf);
+          if (spells(body, lf, lt) && eq < n && toks[eq].kind == EDG_TOK_ASSIGN && spells(eq + 1, rf, rt) &&
+              semi < n && toks[semi].kind == EDG_TOK_SEMI) {
+            assigned = side;
+            end = semi;
+          }
+        }
+        if (braced && assigned != 0 && (end + 1 >= n || toks[end + 1].kind != EDG_TOK_RBRACE)) assigned = 0;
+        if (braced) ++end;
+        if (assigned != 0 && (end + 1 >= n || !toks[end + 1].is_id("else"))) {
+          const bool less = toks[op].text[0] == '<';
+          out.push_back({buf.path, t.line, t.col, "readability-use-std-min-max",
+                         std::string("use `std::") + (less == (assigned == 1) ? "max" : "min") + "` instead of `" +
+                             toks[op].text + "`",
+                         {}, false});
+        }
       }
     }
 

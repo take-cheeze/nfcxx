@@ -292,7 +292,7 @@ static const std::vector<CheckInfo> &builtin_checks() {
       {"cert-fio38-c", 1, false, "misc-non-copyable-objects"},
       {"cppcoreguidelines-c-copy-assignment-signature", 2, false, "misc-unconventional-assign-operator"},
       {"cppcoreguidelines-macro-to-enum", 1, false, "modernize-macro-to-enum"},
-      {"cppcoreguidelines-non-private-member-variables-in-classes", 2, false, "misc-non-private-member-variables-in-classes"},
+      {"cppcoreguidelines-non-private-member-variables-in-classes", 2, false, nullptr},
       /* Wave 6 */
       {"portability-std-allocator-const", 1, false, nullptr},
       {"concurrency-mt-unsafe", 1, false, nullptr},
