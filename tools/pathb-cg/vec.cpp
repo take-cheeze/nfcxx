@@ -560,6 +560,33 @@ struct Vectorizer {
       if ((t.i.op == Mul || t.i.op == Sar) && t.i.cls == L && info[t.i.to].k == Lane && !opt.avx) return false;
     return true;
   }
+  // The signed shifts of l values by 32 places or less whose results are only read for their low 32 bits: there a shift without a sign gives
+  // the same, and AVX2 has that one. Not a result that is extended again (`kept` takes its lane as it is).
+  std::vector<char> lowly;
+  void lows() {
+    lowly.assign(f.tmp.size(), 0);
+    if (nb != 4 || opt.avx512 || opt.rvv) return;
+    for (const Item &t : items)
+      if (t.i.op == Sar && t.i.cls == L && t.i.to > 0 && info[t.i.to].k == Lane && f.isnum(t.i.b) && (f.num(t.i.b) & 63) <= 32) lowly[(size_t)t.i.to] = 1;
+    for (const Item &t : items) {
+      const Ins &i = t.i;
+      auto full = [&](Ref r) { if (r > 0) lowly[(size_t)r] = 0; };
+      if (i.op == Store) {
+        if (i.size > 4) full(i.a);
+        continue;
+      }
+      if (t.red >= 0 && red[(size_t)t.red].cls != W) full(i.a);
+      if (i.op == Cmp ? i.acls == W : i.cls == W && (i.op == Add || i.op == Sub || i.op == Mul || i.op == And || i.op == Or || i.op == Xor || i.op == Neg || i.op == Shl || i.op == Shr || i.op == Sar || i.op == Select)) continue;
+      full(i.a), full(i.b);
+      if (i.op == Select) full((Ref)i.aux);
+    }
+  }
+  // Is the extension of R's low 32 bits R itself? (Then its lane is the result, with nothing to take apart and extend.)
+  bool kept(const Ins &i) {
+    if (nb != 4 || i.size != 4 || width(i.cls) != 8 || i.a <= 0 || info[i.a].k != Lane || f.tmp[i.a].cls != L) return false;
+    const Rng q = range64(i.a);
+    return i.sign ? q.lo >= INT32_MIN && q.hi <= INT32_MAX : q.lo >= 0 && q.hi <= (int64_t)UINT32_MAX;
+  }
   // T = (x * c + r) >> k of w values, k from 16 up, as High.
   bool rounded(Item &t) {
     const Ins &i = t.i;
@@ -1656,7 +1683,7 @@ struct Vectorizer {
         break;
       }
       case Sar:
-        if (e == L && !range64(i.a).lo >= 0 && !opt.avx512) {   // (AVX2 has no such shift: the sign of the bit that was the top one is spread)
+        if (e == L && !range64(i.a).lo >= 0 && !opt.avx512 && !lowly[(size_t)i.to]) {   // (AVX2 has no such shift: the sign of the bit that was the top one is spread)
           const int k = (int)(f.num(i.b) & 63);
           r = value(i.a, e);
           if (!k) break;
@@ -1665,9 +1692,13 @@ struct Vectorizer {
           break;
         }
         // fall through
-      case Shl: case Shr: r = vec(i.op == Shl ? VShl : i.op == Shr || (e == L && range64(i.a).lo >= 0) || (e == W && nb == 2 && range(i.a).lo >= 0) ? VShr : VSar, e, value(i.a, e), 0, (int32_t)(f.num(i.b) & (e == W ? 31 : 63))); break;
+      case Shl: case Shr: r = vec(i.op == Shl ? VShl : i.op == Shr || (e == L && (range64(i.a).lo >= 0 || lowly[(size_t)i.to])) || (e == W && nb == 2 && range(i.a).lo >= 0) ? VShr : VSar, e, value(i.a, e), 0, (int32_t)(f.num(i.b) & (e == W ? 31 : 63))); break;
       case Cast: r = value(i.a, i.acls); break;
       case Ext: {
+        if (kept(i)) {
+          r = lane[i.a];
+          break;
+        }
         Ref a = value(i.a, W);
         if (nb == 2 && i.size == 1) r = i.sign ? vec(VSar, W, vec(VShl, W, a, 0, 8), 0, 8) : vec(VAnd, W, a, fixed(2, 0xff));
         else if (nb < 4) r = a;
@@ -2037,6 +2068,7 @@ struct Vectorizer {
       f.blk[V].phi.push_back({d.v, c, {Q, V}, {d.v0, 0}});
     }
     at = V;
+    lows();
     for (const Item &t : items) {
       loc = t.i.loc;
       build(t);
