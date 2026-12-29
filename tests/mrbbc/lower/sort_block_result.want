@@ -1,0 +1,1 @@
+[[3, 2, 1], [1, 2, 3], [ArgumentError, "comparison of Integer with 2 failed"], [ArgumentError, "comparison of String with 0 failed"], [ArgumentError, "comparison of Symbol with 0 failed"], [ArgumentError, "comparison of String with 0 failed"], [ArgumentError, "comparison of Integer with 2 failed"], [ArgumentError, "comparison of String with 0 failed"]]

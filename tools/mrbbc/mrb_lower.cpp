@@ -6937,6 +6937,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
     }
     std::sort(owner_out->begin(), owner_out->end());
   }
+  core_each_refused(sh);
   // a body whose scan stops (a malformed operand past a refused instruction) is reported and the next body goes on
   auto scan = [&](const mrb::Irep &irep, const std::string &fname, Kind kind) {
     try {
@@ -8193,6 +8194,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   esc_prepare(sh);
   stk_prepare(sh, root);
   pblk_prepare(sh, root);
+  core_each_refused(sh);
   lower_irep(sh, root, "mrb_irep_0", Kind::Main);
   for (std::size_t m = 0; m < sh.methods.size(); ++m) {
     const int id = g_method_base + static_cast<int>(m);

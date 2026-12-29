@@ -6293,6 +6293,28 @@ bool case_eq_is_core(Shared &sh) {
   return ok;
 }
 
+// CORE_EACH: a program that defines `each` in Array, Hash or Range themselves is refused. The pinned mruby builds most of
+// those classes' methods on each (map, select, inject, include?, min, sum, zip, any? and the rest call the program's), and
+// the runtime's builtins iterate on their own and call none of the program's on a core value (what the const-rom Strings
+// rule relies on: docs/notes/mrbbc-pathb.md, "What the taint assumes about the core classes"). The two would differ
+// without a word, so the redefinition is refused; a subclass's each, and each of a program class, are the program's own
+// and are called as before. Not seen: an each given to those classes another way (define_method, an alias, a module
+// prepended to them), which only a send of the name reaches, as before.
+void core_each_refused(const Shared &sh) {
+  for (const auto &[body, mname] : sh.method_names) {
+    if (mname != "each" || sh.singleton_bodies.count(body) != 0) continue;
+    const auto mc = sh.method_class.find(body);
+    if (mc == sh.method_class.end() || sh.sclass_bodies.count(mc->second) != 0) continue;
+    const auto lx = sh.lexical.find(mc->second);
+    if (lx == sh.lexical.end()) continue;
+    for (const char *core : {"Array", "Hash", "Range"}) {
+      if (lx->second == core)
+        refuse_or_record("mrb_irep_0", "", std::string("refused: ") + core + "#each is redefined: the builtins of " + core +
+                         " do not call the program's each (give the method another name, or define it in a subclass)");
+    }
+  }
+}
+
 // CASE_GUARD: where the program as a whole does not prove case_eq_is_core (a module with an ==, a name made at run time: any
 // large program), the runtime does: mrbbc_rt_case_eq is 0 while no method table gives one of those classes an == or an ===, and
 // each test in place is made only then; else the call. Not for a program that has such a def in one of the classes themselves,

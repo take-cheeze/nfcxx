@@ -4523,10 +4523,38 @@ microcontroller), linked into the class's lists in place instead of being built 
   A method of a new name on a core class (`String#blank?`) costs nothing but the sends of that name. Not seen: a
   `prepend` whose class and module both come from variables, and what `--module` or the dynamic switches already turn off
   (`define_method` and `send` of a computed name answer no through `dm_dynamic`; `method_missing` answers no).
-  `tests/mrbbc/lower/const_rom_strings_core.rb` is the static side and the eleven `const_rom_strings_core_*.rb` programs
-  the breaking one. The tests are known to detect the holes: the lowerer before the nested rule (`3f50a7c5d`) lowers
+  `tests/mrbbc/lower/const_rom_strings_core.rb` is the static side and the `const_rom_strings_core_*.rb` programs
+  the breaking one (eleven, and `const_rom_strings_core_string_eq.rb`, below). The tests are known to detect the holes: the lowerer before the nested rule (`3f50a7c5d`) lowers
   `const_rom_strings_nested.rb` and its binary ends with a fault (exit 139, a write into read-only memory), and the one
   before this paragraph does the same for ten of the eleven core programs and for `const_rom_strings_core.rb`.
+
+  *Where a builtin does call the program.* Three places in the runtime call a method of the program that the paragraph
+  above would otherwise read as "only builtins", and the rule already answers no for each:
+  - `STR_OWN_OP`: once the program defines `==`, `!=`, `<`, `<=`, `>` or `>=` in String itself, the comparisons of two
+    Strings that the runtime makes in place (`mrbbc_binop`, `mrbbc_eq_strlit`, `mrbbc_case_str`, `mrbbc_strs_include`,
+    `value_eq`: `include?`, `index`, `delete`, `count`, `assoc`, `Array#==`, `Hash#==`, a `when` of a literal) call the
+    program's method, as the pinned mruby does (its VM sends `==`, `!=` and `<` of two Strings; `+` it adds itself, so
+    a program's `String#+` is still not called for two Strings). The test is one word per comparison
+    (`str_own_state`, looked up again after a change of a method table that may give String such a method), which a
+    loop of nothing but String comparisons pays as 6.5% more instructions (callgrind, 299.7M to 319.3M). Such a def is a core method's name in a value class, so `core_methods_changed` keeps
+    every constant on the heap (`const_rom_strings_core_string_eq.rb`; `string_own_ops.rb` is the dispatch, and the
+    builtin's comparisons before the def runs).
+  - `SET_SMALL`: `Array#-`, `#&`, `#|`, `difference`, `union`, `intersection`, `intersect?` and `uniq` of Arrays that
+    hold an instance of a program class with an `==` of its own ask that `==` (`#|` asks `eql?`) element by element up
+    to 32 elements, as the pinned mruby does; past that, and for an instance without one, the comparison is by `hash`
+    and `eql?` as before. A String is asked the program's `String#==` the same way. The comparison methods of the program were already readers that may change their argument
+    (`const_rom_strings_set_eq.rb` runs the write; `ary_set_ops_own.rb` is the order of the calls).
+  - `SPLAT_COUNTS` and `NAMED_MORE` add no call of the program: a builtin called with a splat (`K.first(*n)`) is lowered
+    as the call of each count the splat may have, each classified as the call written with its arguments
+    (`const_rom_strings_splat_first.rb`: one constant static, two not), and a send of a computed name answers no by
+    itself.
+
+  A program that defines `each` in Array, Hash or Range themselves is refused (`CORE_EACH`, `core_each_refused`): the
+  pinned mruby builds `map`, `select`, `inject`, `include?` and most of the rest on `each`, the runtime's builtins
+  iterate the value themselves, and the two would differ without a word. The each of a subclass or of a class of the
+  program is the program's own (`core_each_subclass.rb`; `err/core_each_redefined.rb` is the refusal). Still different
+  from mruby, and not refused: `map` and the like of an instance of a *subclass* of Array with an each of its own, which
+  the runtime does not run through that each.
 
 Each node's `next` is the node the lowering expects before it on the same list (the class bodies in the order the boot runs
 them). The runtime links a node only when the list's static part is that node and the list has none of the node's names,
