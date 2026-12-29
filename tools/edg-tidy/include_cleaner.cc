@@ -153,6 +153,7 @@ struct Declarations {
   std::unordered_map<std::string, std::set<std::string>> by_last; /* last part -> qualified */
   std::set<int> specialising; /* files that specialise a template or declare operators */
   std::unordered_map<std::string, Names> bases; /* class name -> the names of its bases */
+  std::vector<std::pair<std::string, int>> directives; /* global `using namespace`, and its file */
 
   void add(const std::vector<std::string> &scope, const std::string &name, int file) {
     std::string q;
@@ -218,6 +219,13 @@ class Parser {
           i = skip_statement(i);
         }
       } else {
+        if (s == "using" && at(i + 1) == "namespace" && scope_.empty()) {
+          std::string name;
+          for (size_t j = i + 2; j < t_.size() && at(j) != ";"; ++j) {
+            if (plain_name(t_[j])) name += (name.empty() ? "" : "::") + at(j);
+          }
+          d_.directives.emplace_back(name, t_[i].file);
+        }
         i = declaration(i);
       }
     }
@@ -840,6 +848,11 @@ std::vector<Diagnostic> include_cleaner(const std::string &path, const std::stri
         own.insert(t.text);
       }
     }
+  }
+
+  /* A header's `using namespace` is in force in the file that includes it. */
+  for (const auto &[name, file] : u.decls.directives) {
+    if (file > 0 && !u.files[file].system) used_namespaces.push_back(name);
   }
 
   /* Lines in a branch the preprocessor left out refer to nothing. */
