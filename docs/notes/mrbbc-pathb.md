@@ -6322,9 +6322,9 @@ Array subclass its own `[]`), and the counts in `run.sh`.
 ### Fast code at the call, and what else optcarrot's frame needed
 
 optcarrot's native build (see "Lookup speed") ran 109 million instructions a frame in the steady state (callgrind, a 60-frame
-run less a 20-frame one), about 110 fps on the hot-path figure. The steps below bring it to 55 million with QBE and
+run less a 20-frame one), about 110 fps on the hot-path figure. The steps below bring it to 55 million with pathb-cg (the default backend, `MRBBC_BACKEND=qbe`: the IL is QBE's, the code generator is `tools/pathb-cg`) and
 48 million with the C backend. Measured interleaved on one machine, 600 frames of `Lan_Master.nes`, median of five runs:
-native QBE 206 fps, native C backend 251, Ruby 4.1 `--yjit` 175, `--zjit` 210, the interpreter 47, TruffleRuby 34 167 (it
+native with pathb-cg 206 fps, native with the C backend 251, Ruby 4.1 `--yjit` 175, `--zjit` 210, the interpreter 47, TruffleRuby 34 167 (it
 reaches 207 to 232 once warm, at 3000 frames, where the native builds give 197 and 241). Each step was taken from a profile of the one before; none uses a fact of the
 program that `FAST_ENTRY` and `IVAR_DIRECT` did not already use, and each has a program that breaks its assumption.
 
@@ -6359,7 +6359,7 @@ program that `FAST_ENTRY` and `IVAR_DIRECT` did not already use, and each has a 
 
 Tests: `fast_entry_inline.rb`, `const_site.rb`, `dyn_attr_ic.rb`, `dyn_send_cache.rb`, `ary_rotate_short.rb`, and the counts of
 `run.sh`'s `fast_entry` check. What is left, by the last profile: the PPU's scanline block is 40 % of a frame (its tests of
-tags, kinds and bounds, and QBE's traffic through the frame), the CPU's `send(*DISPATCH[op])` and its handlers about 20 %.
+tags, kinds and bounds, and pathb-cg's traffic through the frame), the CPU's `send(*DISPATCH[op])` and its handlers about 20 %.
 
 ### Where the compiled code is behind gcc's C++ (the battle simulator)
 
