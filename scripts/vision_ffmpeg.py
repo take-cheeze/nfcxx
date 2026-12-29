@@ -394,6 +394,13 @@ def _plain(*lines):
     return add
 
 
+def _waits(name, order):
+    """realtime and cue: they hold frames back and hand them on as they are."""
+    def add(f, args, _):
+        options(name, args, order)
+    return add
+
+
 def _transpose(f, args, _):
     names = {"cclock_flip": 0, "clock": 1, "cclock": 2, "clock_flip": 3}
     o = options("transpose", args, ["dir", "passthrough"], names)
@@ -532,7 +539,8 @@ def _scale(f, args, flags, fmt, ref=None):
 
 FILTERS = {"negate": _negate, "lut": _lut, "lutyuv": _lut, "lutrgb": _lut, "limiter": _limiter, "hflip": _plain("hflip"),
            "vflip": _plain("vflip"), "transpose": _transpose, "crop": _crop, "convolution": _convolution,
-           "null": _plain(), "copy": _plain(), "pixdesctest": _plain()}
+           "null": _plain(), "copy": _plain(), "pixdesctest": _plain(),
+           "realtime": _waits("realtime", ["limit", "speed"]), "cue": _waits("cue", ["cue", "preroll", "buffer"])}
 
 
 def _format(name, args, now):

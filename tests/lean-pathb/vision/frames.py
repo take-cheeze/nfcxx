@@ -20,6 +20,7 @@ import vision_ffmpeg_text
 import vision_host
 
 FORMATS = ("gray", "gbrp", "yuv420p", "yuv422p")
+HINTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "hints.txt")
 P4 = ("yuv420p", "yuv422p", "yuv444p", "yuv440p")
 CASES = [(f, c) for fs, cs in (
     (FORMATS, (
@@ -47,6 +48,13 @@ CASES = [(f, c) for fs, cs in (
     (("rgb24", "bgr24"), ("photosensitivity", "photosensitivity=frames=4:t=3:skip=3", "photosensitivity=f=2:threshold=.1", "photosensitivity=bypass=1,negate", "photosensitivity=f=6:t=20")),
     (("yuva420p", "yuva422p", "yuva444p", "gbrap"), ("backgroundkey", "backgroundkey=threshold=0:similarity=.4", "backgroundkey=.3:.3:.2", "backgroundkey=1:.05:1")),
     (P4, ("signalstats=out=brng", "signalstats=out=tout:c=red", "signalstats=stat=tout+vrep:out=vrep:color=blue")),
+    # at another rate, between two frames
+    (("gray", "yuv420p", "yuva420p"), ("minterpolate=fps=50:mi_mode=dup", "minterpolate=mi_mode=blend", "minterpolate=fps=10:mi_mode=blend:scd=none",
+                                       "minterpolate=fps=40:mi_mode=blend:scd_threshold=1")),
+    # fields of the frames around
+    (("gray", "yuv420p", "gbrp"), (f"fieldhint=hint={HINTS}:mode=pattern", f"negate,fieldhint={HINTS}:pattern,hflip")),
+    (("yuv420p", "yuv422p", "yuv444p"), ("fieldmatch=combmatch=none", "fieldmatch=order=bff:combmatch=none", "fieldmatch=field=bottom:order=tff:combmatch=none:mchroma=0",
+                                        "setfield=tff,fieldmatch=mode=pc:combmatch=none:y0=10:y1=30")),
     # a part of each frame, resized
     (("gray", "yuv420p", "yuv444p", "gbrp"), ("zoompan=z=1.5:x=iw/4:y=ih/4:d=1:s=80x60", "zoompan=z=zoom+0.7:x=iw/2-(iw/zoom/2):y=ih/2-(ih/zoom/2):d=1:s=56x64",
                                               "zoompan=d=1:s=33x25")),
@@ -92,6 +100,7 @@ REFUSED = ["tmix,tmix", "framestep=2,tmix", "yadif=1,tmedian", "split[a][b];[a]f
            "telecine=pattern=0", "shuffleframes=1 0 -1", "shuffleframes=5", "tile=2x2:overlap=1", "tile=3x3:nb_frames=4", "tile=0x2", "untile=3x3", "kerndeint", "doubleweave,yadif", "weave,yadif=deint=interlaced", "tinterlace=9", "bwdif=3",
            "framerate=ntsc", "tmix,framerate", "tmidequalizer=17", "tmix,tmidequalizer", "framestep=2,tmidequalizer",
            "format=yuv420p,tile=2x2:padding=1", "split[a][b];[a]tmedian[c];[b][c]hstack",
+           "minterpolate", "minterpolate=fps=90001/3000:mi_mode=dup", "tmix,minterpolate=mi_mode=dup", "fieldhint", "fieldmatch", f"fieldhint={HINTS}", "tmix,fieldmatch=combmatch=none",
            "trim=start=1", "trim=duration=1", "tpad=start=2", "tpad=stop=2", "tpad=stop=-1:stop_mode=clone", "loop=-1:3", "random", "select='n'", "select='mod(n,3)+n'", "select='gt(t,1)'", "select='not(mod(n,2))':n=2",
            "fade=in:st=1", "fade=out:d=1", "tmix,fade", "yadif=1,fade", "framestep=2,fade", "fade,reverse", "fade=in:0:5,trim=end_frame=3", "fade=alpha=1", "format=gray,fade",
            "fps=10,reverse,fps=5", "fps=60,reverse", "yadif,fps=15", "trim=start_frame=2,fps=10", "fps=10,trim=end_frame=3", "tmix,fps=10", "fps=10:start_time=1", "fps=0",
@@ -126,6 +135,20 @@ def repeats(frames, seed):
         while r.random() < .5:
             out.append([np.clip(p + (r.integers(0, 40, p.shape) == 0) * r.integers(-9, 10, p.shape), 0, 255).astype(np.uint8) for p in out[-1]] if r.random() < .6 else out[-1])
     return out[:len(frames)]
+
+
+def telecined(fmt, w, h, n, seed):
+    """Frames of which the fields are of two times of a picture that moves, three and two in turn, with a little noise."""
+    r = np.random.default_rng(seed)
+    pictures = [r.integers(0, 4, (s[0], s[1] // 3 + 1) if len(s) == 2 else s).repeat(3, 1)[:, :s[1]] * 60 + 30 for s in vision_ffmpeg.Frame(fmt, w, h).shape()]
+    at = lambda k: [np.clip(np.roll(p, 5 * k, 1) + r.integers(-2, 3, p.shape), 0, 255).astype(np.uint8) for p in pictures]
+    moments = [at(k) for k in range(n + 2)]
+    out = []
+    for i in range(n):
+        a, b = divmod(i, 5)
+        top, bottom = [(0, 0), (1, 1), (1, 2), (2, 3), (3, 3)][b]
+        out.append([np.where(np.arange(p.shape[0])[:, None] % 2 == 0, p, q) for p, q in zip(moments[4 * a + top], moments[4 * a + bottom])])
+    return out
 
 
 def video(fmt, w, h, n, seed):
@@ -191,7 +214,7 @@ def main():
     def against(i, case):
         fmt, graph, (w, h), n, some = case
         cmd = front.command(fmt, w, h, graph, "-filter_complex" if ";" in graph else "-vf", "-fps_mode passthrough")
-        frames = video(fmt, w, h, n, i)
+        frames = (telecined if "fieldmatch" in graph and i % 2 else video)(fmt, w, h, n, i)
         if re.search("decimate|thumbnail", graph):
             frames = repeats(frames, i)
         try:

@@ -136,7 +136,7 @@ COMMANDS = [("gray", c) for c in (
     f"convolution=0m='{G3}'", f"convolution='{G5}':0bias=3", f"convolution=0m={G3.replace(' ', '|')}:0rdiv=1/20",
     "convolution=0m='0 -1 0 -1 5 -1 0 -1 0'", "transpose", "transpose=1", "transpose=dir=cclock", "transpose=clock_flip",
     "crop=20:30", "crop=iw/2:ih/3:5:7", "crop=w=in_w-11:h=ow/2:x=iw-ow:y=(ih-oh)/4", "crop=out_w=oh:out_h=21", "crop=20:30:1000:-5",
-    "null,copy,pixdesctest", "hflip@first,transpose=clock,erosion,lut=val/2,negate", "hflip , vflip , negate")]
+    "null,copy,pixdesctest", "realtime=speed=50,cue", "hflip@first,transpose=clock,erosion,lut=val/2,negate", "hflip , vflip , negate")]
 COMMANDS += [(f, c) for f in ("yuv420p", "yuv444p", "gbrp") for c in (
     "hflip,negate", "lut=val+9", "lut=c0=255-val:c2=maxval+minval-val", "crop=31:27:3:5", "crop=31:27:3:5:exact=1", "transpose=1,vflip",
     f"convolution=0m='{G3}':1m='{G5}':2bias=4", "erosion=threshold1=0,dilation", "limiter=30:90:planes=5")]

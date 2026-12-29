@@ -545,6 +545,134 @@ def _framerate(f, o):
         out.append(got)
     return out if len(out) > 1 else out[0]
 
+def _minterpolate(f, o):
+    """vf_minterpolate.c with mi_mode=dup or blend: output frame i is at i * s / r frames of the input, made of the frame before
+    that and the one behind in 1024ths, which the times in ticks give. Its last frame is at the last but one of the input."""
+    if not f.timing or f.view:
+        raise ValueError("the times of the frames are not known here")
+    step, per_second = f.timing
+    source = per_second / step
+    mode = _choice(o, "mi_mode", "mci", {"dup": "dup", "0": "dup", "blend": "blend", "1": "blend"})
+    ratio = _rate(o.get("fps", "60"), source) / source
+    r, s = ratio.numerator, ratio.denominator
+    if r > 64 or s > 64:
+        raise ValueError(f"from the rate {source} to {source * ratio}: the frames would repeat only after {s}")
+    scd = _choice(o, "scd", "fdiff", {"fdiff": True, "1": True, "none": False, "0": False}) and mode == "blend"
+    threshold = _float(o, "scd_threshold", 10, 0, 100)
+    if scd and f.w < 32:  # its x86 sum of differences then takes bytes behind the row
+        raise ValueError("a width below 32 with the detection of changes of scene")
+    out = Results()
+    for i in range(r):
+        k, m = divmod(i * s, r)
+        ticks = (2 * i * 1024 * step * s + r) // (2 * r)  # av_rescale: to the nearest, halves up
+        alpha = (ticks - k * 1024 * step) // step if m else 0
+        after = k + 1 + (m > 0)
+        if alpha in (0, 1024) or mode == "dup":
+            out.append(f.times([k + (alpha > 512)], step=s, after=after, least=3)[0])
+            continue
+        fs = f.times([k, k + 1, k - 1] if scd else [k, k + 1], step=s, after=after, least=3)
+        for g in fs:
+            g.flush()
+        got = fs[0].fork()
+        for p in range(len(got.sub)):
+            name = got._name()
+            inp = [fs[0].names[p], fs[1].names[p]] + ([fs[2].names[0], fs[0].names[0], fs[1].names[0]] if scd else [])
+            got._node("minterpolate", inp, [name], alpha=alpha, threshold=float(threshold))
+            got.names[p] = name
+        out.append(got)
+    return out if len(out) > 1 else out[0]
+
+
+def _hints(path):
+    """The lines of the file of fieldhint: (the frame of the top field, of the bottom one, the two letters behind)."""
+    try:
+        with open(path) as file:
+            lines = file.read().split("\n")
+    except OSError as e:
+        raise ValueError(f"the file {path}: {e.strerror}") from None
+    got = []
+    for line in lines[:-1] if lines[-1] == "" else lines:
+        if line.startswith(("#", ";")):
+            continue
+        m = re.fullmatch(r"\s*(-?[01]),\s*(-?[01])(?:\s+([-+=bt])(?:\s+([=bt]))?)?\s*", line)
+        if not m or len(line) > 1000:
+            raise ValueError(f"the file {path}: the line '{line[:40]}' (frames -1, 0 or 1, a hint -=+bt and a field =bt)")
+        got.append((int(m[1]), int(m[2]), m[3] or "=", m[4] or "="))
+    return got
+
+
+def _fieldhint(f, o):
+    """vf_fieldhint.c, mode=pattern: frame n takes its top field from frame n+tf and the bottom one from n+bf, after line n of
+    the file, which starts over at its end. Before the first frame and behind the last one it takes that one again."""
+    if _choice(o, "mode", "absolute", {"absolute": 0, "0": 0, "relative": 1, "1": 1, "pattern": 2, "2": 2}) != 2:
+        raise ValueError("mode=absolute and relative end the video where the file does: only mode=pattern")
+    if "hint" not in o:
+        raise ValueError("no hint file")
+    hints = _hints(o["hint"])
+    if not 1 <= len(hints) <= 32:
+        raise ValueError(f"{len(hints)} lines of hints, not from 1 to 32")
+    heights = [f.size(p)[0] for p in range(len(f.sub))]
+    if any(h % 2 for h in heights) or any(f.h & ((1 << sh) - 1) for _, sh in f.sub):
+        raise ValueError("an odd height of a plane, where ffmpeg reads behind the picture")
+    if any(h[2] == "+" for h in hints):
+        raise ValueError("the hint +, which marks the frame as interlaced in the field order of the input")
+    out = Results()
+    for j, (top, bottom, hint, field) in enumerate(hints):
+        frames, rows = [j + top, j + bottom], [0, 1]  # of the frame of each field, the row that it starts at
+        for c in (field, hint):
+            if c == "b":
+                frames[0], rows[0] = frames[1], 1
+            elif c == "t":
+                frames[1], rows[1] = frames[0], 0
+        same = frames[0] == frames[1]
+        fs = f.times(frames[:1] if same else frames, step=len(hints), after=j)
+        for p, n in enumerate(heights):
+            y = np.arange(n)
+            take = y - y % 2 + np.where(y % 2 == 0, rows[0], rows[1])
+            if not same:
+                take = np.where(y % 2 == 0, take, take + n)
+            if not same or (take != y).any():
+                pick(fs, p, take)
+        out.append(_marked(fs[0], None) if hint == "-" else fs[0])
+    return out if len(out) > 1 else out[0]
+
+
+def _fieldmatch(f, o):
+    """vf_fieldmatch.c with combmatch=none: each frame is as it is, or has one of its fields from the frame before (or behind),
+    as the comparison of the fields says."""
+    if _choice(o, "combmatch", "sc", {"none": 0, "0": 0, "sc": 1, "1": 1, "full": 2, "2": 2}):
+        raise ValueError("combmatch looks for combs in what it made: only combmatch=none")
+    _choice(o, "mode", "pc_n", {m: 0 for m in ("pc", "0", "pc_n", "1", "pc_u", "2", "pc_n_ub", "3")})  # they differ with combmatch
+    for k in ("ppsrc",):
+        if switch(o.get(k, "0")):
+            raise ValueError(f"{k} is not supported")
+    if _choice(o, "combdbg", "none", {"none": 0, "0": 0, "pcn": 1, "1": 1, "pcnub": 2, "2": 2}):
+        raise ValueError("combdbg is not supported")
+    orders = {"auto": -1, "-1": -1, "bff": 0, "0": 0, "tff": 1, "1": 1}
+    order = _choice(o, "order", "auto", orders)
+    if order < 0:
+        order = {"bff": 0, "tff": 1, None: 1}[f.interlaced()]
+    field = _choice(o, "field", "auto", {"auto": -1, "-1": -1, "bottom": 0, "0": 0, "top": 1, "1": 1})
+    field = order if field < 0 else field
+    y0, y1 = _int(o, "y0", 0, 0, 2 ** 31 - 1), _int(o, "y1", 0, 0, 2 ** 31 - 1)
+    chroma = switch(o.get("mchroma", "1"))
+    if f.w < 17 or any(f.size(p)[0] % 2 or f.size(p)[0] < 8 for p in range(len(f.sub))):
+        raise ValueError(f"{f.w}x{f.h}: a plane of an odd height (its comparison reads a row that it did not write), or a small frame")
+    if any(f.h & ((1 << sh) - 1) for _, sh in f.sub):
+        raise ValueError(f"the height {f.h} of {f.fmt}")
+    fs = f.times([-1, 0, 1])
+    for g in fs:
+        g.flush()
+    out = fs[1].fork()
+    names = [out._name() for _ in out.sub]
+    planes = 3 if chroma else 1
+    subs = [out.sub[p] for p in range(3)]
+    out._node("fieldmatch", [g.names[p] for g in fs for p in range(3)], names, field=field, other=int(field != order),
+              y0=y0, y1=y1, planes=planes, shifts=[s for pair in subs for s in pair], width=f.w)
+    out.names = names
+    return _marked(out, None)
+
+
 def _framestep(f, o):
     step = _int(o, "step", 1, 1, 2 ** 31 - 1)
     return f.times([0], False, step=step)[0] if step > 1 else f
@@ -1014,6 +1142,9 @@ FILTERS = {
     "framestep": (ALL, ["step"], one(_framestep)),
     "setpts": (ALL, ["expr"], one(_setpts)),
     "fps": (ALL, ["fps", "start_time", "round", "eof_action"], one(_fps)),
+    "minterpolate": (("gray", *P4, "yuva420p", "yuva422p", "yuva444p"), ["fps", "mi_mode", "scd", "scd_threshold"], one(_minterpolate)),
+    "fieldhint": (("gray", *P4, "rgb24", "bgr24", "gbrp", "gbrap", "yuva420p", "yuva422p", "yuva444p"), ["hint", "mode"], one(_fieldhint)),
+    "fieldmatch": (("yuv420p", "yuv422p", "yuv444p"), ["order", "mode", "ppsrc", "field", "mchroma", "y0", "y1", "combmatch", "combdbg"], one(_fieldmatch)),
     "zoompan": (("gray", *P4, "gbrp"), ["zoom/z", "x", "y", "d", "s", "fps"], one(_zoompan)),
     "fade": (_FADED, ["type/t", "start_frame/s", "nb_frames/n", "alpha", "start_time/st", "duration/d", "color/c"], one(_fade)),
     "shuffleframes": (ALL, ["mapping"], one(_shuffleframes)),

@@ -15,6 +15,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../
 import vision_run  # noqa: E402
 
 FFMPEG = os.environ.get("FFMPEG", "ffmpeg")
+HINTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "hints.txt")
 BT709 = "-colorspace bt709 -color_primaries bt709 -color_trc bt709 -color_range tv"
 SOURCES = {
     "hd.mp4": f"-f lavfi -i testsrc2=s=320x180:r=30000/1001 -f lavfi -i sine=440 -t 1 -c:v libx264 -bf 2 {BT709} -c:a aac -metadata title=Hello",
@@ -31,6 +32,7 @@ SOURCES = {
     "mapx.mkv": "-f lavfi -i nullsrc=s=120x90:r=25 -t 0.6 -vf format=gray16le,geq=lum='mod(X*2+Y+5*N\\,200)' -c:v ffv1 -pix_fmt gray16le",
     "mapy.mkv": "-f lavfi -i nullsrc=s=120x90:r=25 -frames:v 1 -vf format=gray16le,geq=lum='Y*7/4+X/16' -c:v ffv1 -pix_fmt gray16le",
     "tone.mka": "-f lavfi -i sine=880 -t 1.2 -c:a aac",
+    "tele.mkv": "-f lavfi -i testsrc2=s=176x144:r=20 -t 1 -vf telecine -c:v ffv1 -pix_fmt yuv420p",
     "field.mkv": "-f lavfi -i testsrc2=s=160x120:r=25 -t 1 -c:v ffv1 -pix_fmt yuv420p -vf setfield=bff -field_order bb",
 }
 COMMANDS = [
@@ -87,6 +89,9 @@ COMMANDS = [
     "-i sd.mkv -i other.mkv -filter_complex streamselect=map=1 -c:v ffv1 OUT.mkv",
     "-i other.mkv -i sd.mkv -filter_complex [1:v][0:v]scale2ref=iw/4:ih/4[a][b];[a]format=yuv420p[c];[b][c]overlay=8:8 -c:v ffv1 OUT.mkv",
     "-i dup.mkv -vf thumbnail=12,setpts=N/FRAME_RATE/TB -c:v ffv1 -an OUT.mkv", "-i dup.mkv -vf thumbnail -frames:v 1 OUT.png", "-i hd.mp4 -vf thumbnail=10,scale=80:45 -frames:v 1 OUT.png",
+    # between the frames, and fields of the frames around
+    "-i sd.mkv -vf minterpolate=fps=40:mi_mode=blend:scd_threshold=2 -c:v ffv1 OUT.mkv", "-i hd.mp4 -vf minterpolate=fps=60000/1001:mi_mode=dup -c:v ffv1 -an OUT.mkv",
+    f"-i sd.mkv -vf fieldhint=hint={HINTS}:mode=pattern -c:v ffv1 OUT.mkv", "-i tele.mkv -vf fieldmatch=order=tff:combmatch=none,realtime=speed=50,cue -c:v ffv1 OUT.mkv",
 ]
 REFUSED = ["-i sd.mkv -vf trim=start_frame=3,fade=st=1 -c:v ffv1 OUT.mkv", "-i sd.mkv -vf yadif=1,lagfun -c:v ffv1 OUT.mkv", "-i sd.mkv -vf lagfun,framestep=2 -c:v ffv1 OUT.mkv", "-i dup.mkv -vf mpdecimate -c:v ffv1 OUT.mkv", "-i dup.mkv -vf thumbnail -c:v ffv1 OUT.mkv", "-i dup.mkv -vf decimate,setpts=N/FRAME_RATE/TB -c:v ffv1 OUT.mkv", "-i sd.mkv -vf select=not(mod(n\\,3)) -c:v ffv1 OUT.mkv", "-i sd.mkv -vf split[a][b];[a][b]interleave -c:v ffv1 OUT.mkv", "-i sd.mkv -vf delogo=20:20:30:20 -c:v ffv1 OUT.mkv", "-i sd.mkv -vf telecine -c:v ffv1 OUT.mkv", "-i sd.mkv -vf untile=2x2 -c:v ffv1 OUT.mkv", "-i field.mkv -vf yadif -c:v ffv1 OUT.mkv", "-i sd.mkv -vf tinterlace=6 -c:v ffv1 OUT.mkv", "-i rgb.mkv -vf crop=160:120,negate -c:v libx264 OUT.mp4", "-i hd.mp4 -vf hflip -c:v mjpeg -pix_fmt yuvj420p OUT.avi", "-i vfr.mkv -vf hflip OUT.mkv", "-i hd.mp4 -vf hflip -r 10 OUT.mkv", "-ss 1 -i hd.mp4 -vf hflip OUT.mkv", "-i none.mp4 -vf hflip OUT.mkv",
            "-i sd.mkv -i hd.mp4 -filter_complex vstack -c:v ffv1 OUT.mkv", "-i sd.mkv -i other.mkv -filter_complex overlay=eof_action=pass -c:v ffv1 OUT.mkv",

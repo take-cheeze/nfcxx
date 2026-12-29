@@ -1,0 +1,6 @@
+# fieldhint mode=pattern
+-1,0
+0,0 -
+1,0 = b
+0,1 t
+0,-1
