@@ -21,6 +21,7 @@ SOURCES = {
     "sd.mkv": "-f lavfi -i testsrc2=s=176x144:r=25 -t 1 -c:v ffv1 -pix_fmt yuv420p -vf setsar=12/11",
     "full.mkv": "-f lavfi -i testsrc2=s=160x120:r=50 -t 1 -c:v ffv1 -pix_fmt yuv420p -color_range pc",
     "rgb.mkv": "-f lavfi -i testsrc=s=161x121:r=10 -t 1 -c:v ffv1 -pix_fmt gbrp",
+    "float.raw": "-f lavfi -i testsrc=s=161x121:r=10 -t 1 -vf format=gbrpf32le -c:v rawvideo -f rawvideo",
     "vfr.mkv": "-f lavfi -i testsrc2=s=160x120:r=25 -t 1 -vf setpts=PTS+gt(N\\,5)*3/25/TB -fps_mode passthrough -c:v ffv1 -pix_fmt yuv420p",
     "alpha.mkv": "-f lavfi -i testsrc=s=160x120:r=10 -t 1 -vf format=rgba,colorkey=red:.4:.2 -c:v ffv1 -pix_fmt bgra", "yuva.mkv": "-f lavfi -i testsrc2=s=160x120:r=10 -t 1 -c:v ffv1 -pix_fmt yuva420p",
     "dup.mkv": "-f lavfi -i testsrc2=s=160x120:r=10 -t 4 -vf fps=50 -c:v ffv1 -pix_fmt yuv420p",
@@ -39,7 +40,7 @@ COMMANDS = [
     "-i hd.mp4 -filter_complex split[a][b];[b]scale=iw/2:ih/2,negate[c];[a][c]overlay=W-w:H-h -c:v libx264 OUT.mp4",
     "-i sd.mkv -vf crop=100:80,transpose=1 -c:v libx264 OUT.mp4", "-i sd.mkv -vf pad=200:160:-1:-1:navy -c:v ffv1 OUT.mkv", "-i sd.mkv -vf scale=80:60 -c:v rawvideo OUT.avi",
     "-i full.mkv -vf scale=80:60 -c:v ffv1 OUT.mkv", "-i full.mkv -vf boxblur -c:v ffv1 OUT.mkv", "-i full.mkv -vf format=gbrp -c:v ffv1 OUT.mkv",
-    "-i rgb.mkv -vf vibrance=1 -c:v ffv1 OUT.mkv", "-i rgb.mkv -vf crop=160:120,negate,format=gbrp -c:v ffv1 OUT.mkv",
+    "-i rgb.mkv -vf vibrance=1 -c:v ffv1 OUT.mkv", "-f rawvideo -pix_fmt gbrpf32le -s 161x121 -i float.raw -vf exposure=1,tonemap=hable -c:v rawvideo -f rawvideo OUT.raw", "-i rgb.mkv -vf crop=160:120,negate,format=gbrp -c:v ffv1 OUT.mkv",
     # with alpha
     "-i alpha.mkv -vf colorkey=blue:.3:.1,hflip -c:v ffv1 OUT.mkv", "-i alpha.mkv -vf despill,hqx=2 -c:v ffv1 OUT.mkv", "-i alpha.mkv -vf crop=100:80,format=yuv420p,delogo=20:20:30:20 -c:v ffv1 OUT.mkv",
     "-i yuva.mkv -vf lumakey=.4:.2:.1 -c:v ffv1 OUT.mkv", "-i hd.mp4 -vf format=rgba,colorhold=red:.4 -c:v ffv1 -pix_fmt bgra OUT.mkv", "-i hd.mp4 -vf format=rgb24,lut3d,format=yuv420p -c:v ffv1 OUT.mkv",
@@ -102,6 +103,9 @@ def ff(*args):
 
 def seen(path):
     """The frames of all streams with their times, and what ffmpeg says of the streams, without their bit rates."""
+    if path.endswith(".raw"):  # no file says what is in it
+        with open(path, "rb") as f:
+            return f.read(), []
     lines = [re.sub(r", \d+ kb/s", "", s) for s in ff("-i", path, "-f", "null", "-").stderr.split("Output #0")[0].splitlines() if "Stream #" in s or "title" in s]
     return ff("-v", "error", "-i", path, "-map", "0", "-f", "framemd5", "-").stdout, lines
 
