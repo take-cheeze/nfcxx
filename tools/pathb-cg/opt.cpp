@@ -915,12 +915,15 @@ struct Opt {
     }
   }
   // Whether N bytes at R were stored in parts of 8 bytes or less, by what is known: a copy that reads 16 of them at once would have to wait
-  // until both stores are in the cache, and they wait for each instruction before them.
+  // until both stores are in the cache, and they wait for each instruction before them. (A store of 16 where the copy reads 16 is
+  // no such part: a vector that is passed by value is stored whole, and its callee reads it whole.)
   bool parts(Ref r, int64_t n) {
     Ref root = 0;
     int64_t off = 0;
     return n >= 16 && n <= 64 && where(r, &root, &off) &&
-           std::any_of(now.begin(), now.end(), [&](const Held &h) { return h.store && h.root == root && h.off >= off && h.off + h.size <= off + n; });
+           std::any_of(now.begin(), now.end(), [&](const Held &h) {
+             return h.store && h.root == root && h.off >= off && h.off + h.size <= off + n && (h.size < 16 || (h.off - off) % 16);
+           });
   }
   void copied(Ins &i) {   // what is known of its source is of the copy too
     i.sign = parts(i.a, i.aux);
@@ -1154,7 +1157,15 @@ struct Opt {
         Ins &i = b.ins[k];
         i.a = find(i.a, uclass(i, false));
         i.b = find(i.b, uclass(i, true));
-        if (i.op == Select) i.aux = find(i.aux, W);
+        if (i.op == Select) {
+          i.aux = find(i.aux, W);
+          // (a branch that this block is behind has decided it: the width of bitscans(), where the value was tested against 0)
+          if (const int is = f.isnum(i.aux) ? (int32_t)f.num(i.aux) != 0 : i.aux > 0 ? known(i.aux, bi) : -1; is >= 0) {
+            rep[i.to] = is ? i.a : i.b;
+            i.op = Nop;
+            continue;
+          }
+        }
         if (i.op == Maskstore) i.aux = find(i.aux, X);
         if (i.op == Call) {
           CallInfo &c = f.calls[i.aux];
@@ -3668,10 +3679,112 @@ static bool boundschecks(Fn &f) {
   return any;
 }
 
+// The count of the zero bits below the lowest bit that is set, written as the sum of the bits of ~x & (x - 1) (what a front end
+// without an instruction for it makes of __builtin_ctz: 20 instructions and four constants of 64 bits): x86-64 has bsf, which gives
+// it for an x that is not 0, and a select puts the width there for 0, as the sum does. The sum's own instructions are left to
+// unused(): they stay where another value reads one of them.
+static bool bitscans(Fn &f) {
+  std::vector<const Ins *> def(f.tmp.size(), nullptr);
+  bool sums = false;
+  for (int32_t b : f.order)
+    for (const Ins &i : f.blk[b].ins) {
+      if (i.to > 0) def[i.to] = &i;
+      sums = sums || (i.op == Mul && f.isnum(i.b) && (uint32_t)f.num(i.b) == 0x01010101u);
+    }
+  if (!sums) return false;
+  // The instruction that R is, through copies; an operation OP of class C, or none.
+  auto is = [&](Ref r, uint8_t op, uint8_t c) -> const Ins * {
+    for (int depth = 0; r > 0 && def[r] && depth < 8; depth++) {
+      const Ins *d = def[r];
+      if (d->op == Copy && d->cls == c && d->a > 0 && f.tmp[d->a].cls == c) r = d->a;
+      else return d->op == op && d->cls == c ? d : nullptr;
+    }
+    return nullptr;
+  };
+  auto same = [&](Ref x, Ref y) {   // (the same value, through copies)
+    for (int side = 0; side < 2; side++, std::swap(x, y))
+      for (int depth = 0; x > 0 && def[x] && def[x]->op == Copy && def[x]->cls == f.tmp[x].cls && depth < 8; depth++) {
+        if (def[x]->a <= 0 || f.tmp[def[x]->a].cls != f.tmp[x].cls) break;
+        x = def[x]->a;
+      }
+    return x == y;
+  };
+  auto con = [&](Ref r, uint64_t v, uint8_t c) { return f.isnum(r) && (c == W ? (uint32_t)f.num(r) == (uint32_t)v : (uint64_t)f.num(r) == v); };
+  // x & K or K & x: x
+  auto masked = [&](Ref r, uint64_t k, uint8_t c) -> Ref {
+    const Ins *d = is(r, And, c);
+    if (!d) return 0;
+    return con(d->b, k, c) ? d->a : con(d->a, k, c) ? d->b : 0;
+  };
+  auto shifted = [&](Ref r, int n, uint8_t c) -> Ref {   // x >> N: x
+    const Ins *d = is(r, Shr, c);
+    return d && f.isnum(d->b) && f.num(d->b) == n ? d->a : 0;
+  };
+  // R is the count of the bits of a value: that value, or 0.
+  auto bits = [&](const Ins &i) -> Ref {
+    const uint8_t c = i.cls;
+    const uint64_t m1 = 0x5555555555555555ull, m2 = 0x3333333333333333ull, m4 = 0x0f0f0f0f0f0f0f0full, h = 0x0101010101010101ull;
+    if (i.op != Shr || (c != W && c != L) || !f.isnum(i.b) || f.num(i.b) != (c == W ? 24 : 56)) return 0;
+    const Ins *mul = is(i.a, Mul, c);
+    if (!mul) return 0;
+    const Ref low = con(mul->b, h, c) ? mul->a : con(mul->a, h, c) ? mul->b : 0;
+    const Ins *sum = is(masked(low, m4, c), Add, c);
+    if (!sum) return 0;
+    Ref x2 = 0;
+    if (Ref y = shifted(sum->b, 4, c); y && same(y, sum->a)) x2 = sum->a;
+    else if (Ref y = shifted(sum->a, 4, c); y && same(y, sum->b)) x2 = sum->b;
+    const Ins *pairs = is(x2, Add, c);
+    if (!pairs) return 0;
+    Ref x1 = 0;
+    for (int side = 0; side < 2 && !x1; side++) {
+      const Ref lo = masked(side ? pairs->b : pairs->a, m2, c), hi = shifted(masked(side ? pairs->a : pairs->b, m2, c), 2, c);
+      if (lo && hi && same(lo, hi)) x1 = lo;
+    }
+    const Ins *sub = is(x1, Sub, c);
+    if (!sub) return 0;
+    const Ref odd = shifted(masked(sub->b, m1, c), 1, c);
+    return odd && same(odd, sub->a) ? sub->a : 0;
+  };
+  // V is ~x & (x - 1): x, or 0.
+  auto below = [&](Ref v, uint8_t c) -> Ref {
+    const Ins *d = is(v, And, c);
+    if (!d) return 0;
+    for (int side = 0; side < 2; side++) {
+      const Ins *n = is(side ? d->b : d->a, Xor, c);
+      const Ref other = side ? d->a : d->b;
+      if (!n || !con(n->b, ~0ull, c)) continue;
+      if (const Ins *m = is(other, Sub, c); m && con(m->b, 1, c) && same(m->a, n->a)) return n->a;
+      if (const Ins *m = is(other, Add, c); m && con(m->b, ~0ull, c) && same(m->a, n->a)) return n->a;
+    }
+    return 0;
+  };
+  struct Scan { int32_t b; size_t k; Ref x; };
+  std::vector<Scan> found;
+  for (int32_t b : f.order)
+    for (size_t k = 0; k < f.blk[b].ins.size(); k++) {
+      const Ins &i = f.blk[b].ins[k];
+      if (i.to <= 0) continue;
+      const Ref v = bits(i);
+      if (const Ref x = v ? below(v, i.cls) : 0; x > 0) found.push_back({b, k, x});
+    }
+  for (size_t n = found.size(); n-- > 0;) {   // (from the end: the places before one stay)
+    std::vector<Ins> &v = f.blk[found[n].b].ins;
+    const Ins at = v[found[n].k];
+    Ins scan, zero;
+    scan.op = Bsf, scan.cls = scan.acls = at.cls, scan.a = found[n].x, scan.to = f.newtmp(at.cls), scan.loc = at.loc;
+    zero.op = Cmp, zero.cc = CcNE, zero.cls = W, zero.acls = at.cls, zero.a = found[n].x, zero.b = f.number(0), zero.to = f.newtmp(W), zero.loc = at.loc;
+    Ins &sel = v[found[n].k];
+    sel.op = Select, sel.acls = at.cls, sel.a = scan.to, sel.b = f.number(at.cls == W ? 32 : 64), sel.aux = zero.to;
+    v.insert(v.begin() + (ptrdiff_t)found[n].k, {scan, zero});
+  }
+  return !found.empty();
+}
+
 void optimize(Module &m, Fn &f) {
   const Options &opt = m.opt;
   {
     fpmath(m, f);
+    if (opt.arch == X64 && !opt.ia32) bitscans(f);
     Opt o(f, opt.ptr(), &m);
     o.gvn();
     if (o.changed) {
@@ -3679,6 +3792,7 @@ void optimize(Module &m, Fn &f) {
       repair(f);
     }
   }
+  if (opt.arch == X64 && !opt.ia32 && !opt.nofp) vector_tests(f);
   {
     Opt o(f, opt.ptr(), &m);
     if (!opt.csky && !opt.nomul) o.divisions(opt);   // (which has an instruction for them and none for the high half of a product)

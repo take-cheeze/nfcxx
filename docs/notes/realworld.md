@@ -200,13 +200,19 @@ and exit 0. A Path B build that fell back to the gcc backend fails the script. I
   `if constexpr` chain that returned, once for each pattern, and "support for trigraphs is disabled" for a `??)`
   inside a raw string literal. Both are noise; neither is fixed.
 - **Speed** (measured 2026-12-29, the project's `benchmarks/bench.cpp` without CTRE, `-O2`, 30 patterns on 5460
-  bytes, three runs in turn): clang 18 12.5 us an iteration, the gcc backend 25 us, Path B 20.5 us. Path B took 318 us
-  before: callgrind put 80 % of its instructions in the prefilter scanners (`find_lit_simd`, `find_triples_simd`,
-  `find_byte_simd`) and the `__nfcxx_vh_*` helpers they called, one call through memory for each GNU vector operation.
-  `tools/pathb-cg` now makes the plain operations SSE2 instructions on vectors in registers (`pathb-vectors.md`,
-  "Plain operations as instructions"): 1.85 billion instructions for the run became 0.49 billion. What is left against
-  clang: `simd_splat` is not inlined into `find_lit_simd`, the masks that go to its lambda by value are stored, and
-  `__builtin_ctzll` is a population count.
+  bytes, the best of 30 runs in turn): clang 18 12.6 us an iteration, the gcc backend 24.8 us, Path B 14.3 us. Path B
+  took 318 us at first: callgrind put 80 % of its instructions in the prefilter scanners (`find_lit_simd`,
+  `find_triples_simd`, `find_byte_simd`) and the `__nfcxx_vh_*` helpers they called, one call through memory for each
+  GNU vector operation. `tools/pathb-cg` now makes the plain operations SSE2 instructions on vectors in registers
+  (`pathb-vectors.md`, "Plain operations as instructions"), which gave 20.5 us. The rest came from profiles against
+  clang's build, one cause at a time: a vector that is passed by value was stored as two words and read as one (a load
+  that waits for both stores), `__builtin_ctzll` was a population count of 20 instructions (now `bsf`), "any byte set"
+  was two `movq` and an `or` (now `pmovmskb`), and the assignment of a capture, 17 bytes, was a call of `memcpy`.
+  1.85 billion instructions for the run became 0.46 billion; clang's build takes 0.37 billion. In the scanners Path B
+  is level with clang. What is left is spread over the matchers: clang inlines `find_byte_simd`, `try_match_at` and
+  `fill_result` into each `search<Pattern>`, and Path B's inliner stops at its budget for the module's growth
+  (`--max-growth`); a tier between 40 and 150 nodes that inlined `simd_splat` and `simd_first_match` gained 1 % and
+  was not kept.
 
 ## C inputs and Lua 5.4
 

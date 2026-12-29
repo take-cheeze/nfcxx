@@ -1,0 +1,172 @@
+# The count of the zero bits below the lowest one that is set, written as the sum of the bits of ~x & (x - 1) (what __builtin_ctz is
+# without an instruction for it): on x86-64 it is bsf, with the width for 0 as the sum gives it. $both tests against 0 before, which
+# leaves the bsf alone; $bits is the sum of any value and stays; in $kept another value reads a part of the sum.
+
+export
+function l $low(l %x) {
+@start
+	%nx =l xor %x, -1
+	%m =l sub %x, 1
+	%v =l and %nx, %m
+	%s1 =l shr %v, 1
+	%t1 =l and %s1, 6148914691236517205
+	%x1 =l sub %v, %t1
+	%a =l and %x1, 3689348814741910323
+	%s2 =l shr %x1, 2
+	%b =l and %s2, 3689348814741910323
+	%x2 =l add %a, %b
+	%s4 =l shr %x2, 4
+	%x4 =l add %x2, %s4
+	%c =l and %x4, 1085102592571150095
+	%p =l mul %c, 72340172838076673
+	%r =l shr %p, 56
+	ret %r
+}
+
+export
+function w $loww(w %x) {
+@start
+	%m =w add %x, -1
+	%nx =w xor %x, -1
+	%v =w and %m, %nx
+	%s1 =w shr %v, 1
+	%t1 =w and %s1, 1431655765
+	%x1 =w sub %v, %t1
+	%s2 =w shr %x1, 2
+	%b =w and %s2, 858993459
+	%a =w and %x1, 858993459
+	%x2 =w add %b, %a
+	%s4 =w shr %x2, 4
+	%x4 =w add %s4, %x2
+	%c =w and %x4, 252645135
+	%p =w mul %c, 16843009
+	%r =w shr %p, 24
+	ret %r
+}
+
+export
+function l $both(l %x, l %y) {
+@start
+	%z =w cnel %x, 0
+	jnz %z, @first, @second
+@first
+	%r =l call $low(l %x)
+	%nx =l xor %x, -1
+	%m =l sub %x, 1
+	%v =l and %nx, %m
+	jmp @sum
+@second
+	%nx =l xor %y, -1
+	%m =l sub %y, 1
+	%v =l and %nx, %m
+	jmp @sum
+@sum
+	%s1 =l shr %v, 1
+	%t1 =l and %s1, 6148914691236517205
+	%x1 =l sub %v, %t1
+	%a =l and %x1, 3689348814741910323
+	%s2 =l shr %x1, 2
+	%b =l and %s2, 3689348814741910323
+	%x2 =l add %a, %b
+	%s4 =l shr %x2, 4
+	%x4 =l add %x2, %s4
+	%c =l and %x4, 1085102592571150095
+	%p =l mul %c, 72340172838076673
+	%n =l shr %p, 56
+	ret %n
+}
+
+export
+function l $near(l %x) {
+@start
+	%z =w cnel %x, 0
+	jnz %z, @some, @none
+@some
+	%nx =l xor %x, -1
+	%m =l sub %x, 1
+	%v =l and %nx, %m
+	%s1 =l shr %v, 1
+	%t1 =l and %s1, 6148914691236517205
+	%x1 =l sub %v, %t1
+	%a =l and %x1, 3689348814741910323
+	%s2 =l shr %x1, 2
+	%b =l and %s2, 3689348814741910323
+	%x2 =l add %a, %b
+	%s4 =l shr %x2, 4
+	%x4 =l add %x2, %s4
+	%c =l and %x4, 1085102592571150095
+	%p =l mul %c, 72340172838076673
+	%n =l shr %p, 56
+	%r =l shr %n, 3
+	ret %r
+@none
+	ret 8
+}
+
+export
+function l $bits(l %v) {
+@start
+	%s1 =l shr %v, 1
+	%t1 =l and %s1, 6148914691236517205
+	%x1 =l sub %v, %t1
+	%a =l and %x1, 3689348814741910323
+	%s2 =l shr %x1, 2
+	%b =l and %s2, 3689348814741910323
+	%x2 =l add %a, %b
+	%s4 =l shr %x2, 4
+	%x4 =l add %x2, %s4
+	%c =l and %x4, 1085102592571150095
+	%p =l mul %c, 72340172838076673
+	%r =l shr %p, 56
+	ret %r
+}
+
+export
+function l $kept(l %x) {
+@start
+	%nx =l xor %x, -1
+	%m =l sub %x, 1
+	%v =l and %nx, %m
+	%s1 =l shr %v, 1
+	%t1 =l and %s1, 6148914691236517205
+	%x1 =l sub %v, %t1
+	%a =l and %x1, 3689348814741910323
+	%s2 =l shr %x1, 2
+	%b =l and %s2, 3689348814741910323
+	%x2 =l add %a, %b
+	%s4 =l shr %x2, 4
+	%x4 =l add %x2, %s4
+	%c =l and %x4, 1085102592571150095
+	%p =l mul %c, 72340172838076673
+	%n =l shr %p, 56
+	%k =l and %x2, 15
+	%e =l mul %k, 1000
+	%r =l add %n, %e
+	%r =l add %r, %v
+	ret %r
+}
+
+# >>> driver
+# extern unsigned long long low(unsigned long long), both(unsigned long long, unsigned long long), near(unsigned long long);
+# extern unsigned long long bits(unsigned long long), kept(unsigned long long);
+# extern unsigned loww(unsigned);
+# static unsigned count(unsigned long long v) { unsigned n = 0; for (; v; v &= v - 1) n++; return n; }
+# static unsigned zeros(unsigned long long x, unsigned width) { unsigned n = 0; while (n < width && !(x >> n & 1)) n++; return n; }
+# int main() {
+# 	unsigned long long s = 0x9e3779b97f4a7c15ull;
+# 	if (low(0) != 64 || loww(0) != 32 || both(0, 0) != 64 || near(0) != 8 || bits(0) != 0 || bits(~0ull) != 64) return 1;
+# 	for (int i = 0; i < 4000; i++) {
+# 		s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+# 		unsigned long long x = s << (i % 64), y = (s >> 3) << ((i / 64) % 64);
+# 		if (i % 7 == 0) x = 0;
+# 		if (i % 11 == 0) y = 0;
+# 		if (low(x) != zeros(x, 64) || loww((unsigned)x) != zeros((unsigned)x, 32)) return 2;
+# 		if (both(x, y) != zeros(x ? x : y, 64) || near(x) != (x ? zeros(x, 64) >> 3 : 8)) return 3;
+# 		if (bits(x) != count(x)) return 4;
+# 		unsigned long long v = ~x & (x - 1), x1 = v - (v >> 1 & 0x5555555555555555ull);
+# 		unsigned long long x2 = (x1 & 0x3333333333333333ull) + (x1 >> 2 & 0x3333333333333333ull);
+# 		if (kept(x) != zeros(x, 64) + (x2 & 15) * 1000 + v) return 5;
+# 	}
+# 	return 0;
+# }
+# <<<

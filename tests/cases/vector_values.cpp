@@ -3,7 +3,10 @@
 // registers on x86-64 (vval.cpp; the helpers of docs/notes/pathb-vectors.md elsewhere). Each result is compared with
 // the same operation on the elements: all lane sizes, the comparisons with and without a sign, a vector that lives
 // across a call, one that a loop carries, one that only some paths store to, a destination that is an operand, and
-// the forms of a scanner (a byte in all lanes, a load from a string, the halves of the mask).
+// the forms of a scanner (a byte in all lanes, a load from a string, the halves of the mask). Then what a function that
+// is not inlined sees of a vector: a parameter by value whose halves are read, a result built from one byte, "is any
+// byte set" of a mask (pmovmskb) and of a vector that is no mask (where the top bits would say something else), the
+// count of the zero bits below the first one of a half (bsf), and a structure of 16 bytes that is no vector.
 #include <string.h>
 typedef signed char i8x16 __attribute__((vector_size(16)));
 typedef unsigned char u8x16 __attribute__((vector_size(16)));
@@ -118,6 +121,62 @@ __attribute__((noinline)) static unsigned long scan(const unsigned char *p, unsi
   return n;
 }
 
+// A vector by value in a function of its own: the caller stores it whole, the callee takes the halves out of it.
+template <class V> __attribute__((noinline)) static unsigned long first_out(V v, unsigned long base) {
+  unsigned long long lanes[2];
+  memcpy(lanes, &v, 16);
+  if (lanes[0] != 0) return base + ((unsigned long)__builtin_ctzll(lanes[0]) >> 3);
+  return base + 8 + ((unsigned long)__builtin_ctzll(lanes[1]) >> 3);
+}
+__attribute__((noinline)) static i8x16 splat_out(unsigned char ub) {
+  const signed char b = (signed char)ub;
+  return i8x16{b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b};
+}
+template <class V> __attribute__((noinline)) static bool any_out(V v) {
+  unsigned long long lanes[2];
+  memcpy(lanes, &v, 16);
+  return (lanes[0] | lanes[1]) != 0;
+}
+// (the vector is the result of comparisons here, and of what is no comparison in ANY_BITS)
+__attribute__((noinline)) static int any_flags(const unsigned char *p, unsigned char c, unsigned char d) {
+  i8x16 v;
+  memcpy(&v, p, 16);
+  const auto m = (v == splat_out(c)) | (v == splat_out(d));
+  unsigned long long lanes[2];
+  memcpy(lanes, &m, 16);
+  if ((lanes[0] | lanes[1]) == 0) return -1;
+  return (int)first_out(m, 0);
+}
+__attribute__((noinline)) static int any_bits(const unsigned char *p, unsigned char mask) {
+  i8x16 v;
+  memcpy(&v, p, 16);
+  const auto m = v & splat_out(mask);
+  unsigned long long lanes[2];
+  memcpy(lanes, &m, 16);
+  return (lanes[0] | lanes[1]) != 0;
+}
+// The count of the low zero bits where nothing says that the value is not 0 before it is asked.
+__attribute__((noinline)) static unsigned low_zeros(unsigned long long x, unsigned y) {
+  unsigned n = 0;
+  if (x) n += (unsigned)__builtin_ctzll(x);
+  if (y) n += 100 * (unsigned)__builtin_ctz(y);
+  return n;
+}
+// 16 bytes that are two numbers: passed and copied as any structure is.
+struct Two { unsigned long long lo, hi; };
+__attribute__((noinline)) static Two swap(Two t) {
+  Two r = t;
+  r.lo = t.hi;
+  r.hi = t.lo + 1;
+  return r;
+}
+__attribute__((noinline)) static unsigned long long both(Two t, const unsigned char *p) {
+  Two u = swap(t), w;
+  memcpy(&w, p, 16);
+  Two x = w;
+  return u.lo * 3 + u.hi + x.lo + ((unsigned char *)&x)[9];
+}
+
 int main() {
   arith<i8x16, signed char>();
   arith<u8x16, unsigned char>();
@@ -157,6 +216,41 @@ int main() {
       const unsigned long got = scan(text + 1, n, 'a', 'b'), exp = at >= 1 && at - 1 < n ? at - 1 : n;
       if (got != exp) fails |= 32;
     }
+  }
+
+  for (unsigned at = 0; at < 16; at++) {
+    u64x2 w = {0, 0};
+    w[at / 8] = 0xffull << (8 * (at % 8));
+    if (at < 15) ((unsigned char *)&w)[15] = 0xff;
+    if (first_out(w, 100) != 100 + at) fails |= 64;
+    i8x16 one = {};
+    one[at] = 1;                                  // no top bit is set, and a byte is
+    if (!any_out(one) || any_out(one ^ one)) fails |= 64;
+    unsigned char bytes[16];
+    memset(bytes, 0x21, 16);
+    bytes[at] = at & 1 ? 0x40 : 0x7f;
+    if (any_flags(bytes, 0x40, 0x7f) != (int)at || any_flags(bytes, 0x41, 0x7e) != -1) fails |= 128;
+    if (!any_bits(bytes, 0x01) || any_bits(bytes, 0x80) || !any_bits(bytes, 0x40)) fails |= 128;
+    bytes[at] = 0x80;
+    if (!any_bits(bytes, 0x80) || any_flags(bytes, 0x80, 0x80) != (int)at) fails |= 128;
+  }
+  {
+    const i8x16 s = splat_out(0xa5);
+    for (int k = 0; k < 16; k++)
+      if (s[k] != (signed char)0xa5) fails |= 256;
+    if (!any_out(s) || any_out(splat_out(0))) fails |= 256;
+  }
+  for (unsigned k = 0; k < 64; k++) {
+    const unsigned long long x = (rnd() | 1) << k;
+    if (low_zeros(x, 0) != k || low_zeros(0, 1u << (k & 31)) != 100 * (k & 31) || low_zeros(x, 8) != k + 300) fails |= 512;
+  }
+  if (low_zeros(0, 0) != 0) fails |= 512;
+  {
+    unsigned char bytes[16];
+    for (int k = 0; k < 16; k++) bytes[k] = (unsigned char)(k + 1);
+    unsigned long long lo;
+    memcpy(&lo, bytes, 8);
+    if (both(Two{5, 9}, bytes) != 9 * 3 + 6 + lo + 10) fails |= 1024;
   }
   return fails;
 }
