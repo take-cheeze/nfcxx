@@ -5,8 +5,8 @@
  * mrbbc_native_user_call, then to nfcx_native_hook: the hook makes the call's frame (self, arguments, block) for mrb_get_args,
  * mrb_yield and mrb_block_given_p, roots the arguments and the block while the C function runs, and stores its result.
  *
- * Not here: keyword arguments, floats, methods of core classes other than Object, and arguments after a rest parameter. The
- * registration raises NotImplementedError for those (or the call does), so a gem fails loudly rather than silently. */
+ * Not here: methods of core classes other than Object (some work via mrb_define_method), Proc objects made in C, and
+ * dynamic sends of unlisted native names. Unsupported forms raise NotImplementedError loudly rather than silently. */
 #ifndef NFCX_MRUBY_NATIVE_H
 #define NFCX_MRUBY_NATIVE_H
 
@@ -35,7 +35,37 @@ typedef struct nfcx_frame {
   const mrb_value *argv;   /* argv[0] is the first argument (self is the runtime's argv[-1]) */
   mrb_value blk;           /* the block, or nil */
   struct RProc *proc;      /* the method's proc when it was defined from one (mrb_proc_cfunc_env_get), else NULL */
+  char *cstr_one;          /* single malloc'd 'z' copy owned by this frame (NULL when none) */
+  char **cstr_more;        /* overflow list when a call makes more than one 'z' copy */
+  int cstr_n;              /* count of entries in cstr_more */
 } nfcx_frame;
+
+static inline void nfcx_frame_free_cstrs(nfcx_frame *f) {
+  if (f->cstr_one != NULL) {
+    free(f->cstr_one);
+    f->cstr_one = NULL;
+  }
+  if (f->cstr_more != NULL) {
+    for (int j = 0; j < f->cstr_n; j++) free(f->cstr_more[j]);
+    free(f->cstr_more);
+    f->cstr_more = NULL;
+    f->cstr_n = 0;
+  }
+}
+
+static inline void nfcx_frame_track_cstr(nfcx_frame *f, char *s) {
+  if (f->cstr_one == NULL) {
+    f->cstr_one = s;
+    return;
+  }
+  char **p = (char **)realloc(f->cstr_more, sizeof(char *) * (size_t)(f->cstr_n + 1));
+  if (p == NULL) {
+    free(s);
+    mrbbc_raise("NoMemoryError", "failed to allocate memory");
+  }
+  f->cstr_more = p;
+  f->cstr_more[f->cstr_n++] = s;
+}
 
 inline nfcx_frame *nfcx_frames = NULL;
 inline int nfcx_frame_n = 0, nfcx_frame_cap = 0;
@@ -156,6 +186,9 @@ static inline int nfcx_native_invoke(mrb_func_t fn, struct RProc *proc, MV *ret,
   f.argv = buf + 1;
   f.blk = buf[argc + 1];
   f.proc = proc;
+  f.cstr_one = NULL;
+  f.cstr_more = NULL;
+  f.cstr_n = 0;
   nfcx_frames[nfcx_frame_n++] = f;
   const long arena = mrbbc_arena_save();
 #ifdef NFCX_MRUBY_CXX_EXCEPTION
@@ -166,6 +199,7 @@ static inline int nfcx_native_invoke(mrb_func_t fn, struct RProc *proc, MV *ret,
     nfcx_runtime_zone = 0;
     failed = nfcx_native_call_cxx(fn, f.self, &r, &exc);
     nfcx_runtime_zone = saved;
+    nfcx_frame_free_cstrs(&nfcx_frames[nfcx_frame_n - 1]);
     nfcx_frame_n--;
     if (failed == 0) nfcx_rc_count(r);  /* (the caller's register, before the arena lets go of r) */
     mrbbc_arena_restore(arena);
@@ -179,6 +213,7 @@ static inline int nfcx_native_invoke(mrb_func_t fn, struct RProc *proc, MV *ret,
   }
 #else
   r = fn(nfcx_M, f.self);
+  nfcx_frame_free_cstrs(&nfcx_frames[nfcx_frame_n - 1]);
   nfcx_frame_n--;
   nfcx_rc_count(r);  /* (the caller's register, before the arena lets go of r) */
   mrbbc_arena_restore(arena);
@@ -410,8 +445,8 @@ inline mrb_int mrb_as_int(mrb_state *M, mrb_value v);                           
 __attribute__((noinline, noclone)) inline mrb_int nfcx_get_args_v(mrb_state *M, const char *fmt, va_list ap) {
   nfcx_frame *f = nfcx_top_frame();
   const char *p;
-  mrb_int req = 0, opt = 0, i = 0, argc = f->argc;
-  int seen_opt = 0, rest = 0, has_kw = 0, has_kw_hash = 0;
+  mrb_int req = 0, opt = 0, post = 0, i = 0, argc = f->argc;
+  int seen_opt = 0, rest = 0, has_kw = 0, has_kw_hash = 0, in_rest = 0;
   mrb_value kw_hash = mrb_nil_value();
   (void)M;
   for (p = fmt; *p; p++) {
@@ -420,8 +455,8 @@ __attribute__((noinline, noclone)) inline mrb_int nfcx_get_args_v(mrb_state *M, 
     else if (*p == ':') has_kw = 1;
     else if (*p == '&' || *p == '!' || *p == '?') continue;
     else if (nfcx_spec_known(*p)) {
-      if (rest) mrbbc_raise("NotImplementedError", "mrb_get_args: a specifier after * is not supported yet");
-      if (seen_opt) opt++;
+      if (rest) post++;
+      else if (seen_opt) opt++;
       else req++;
     } else {
       char msg[96];
@@ -433,11 +468,11 @@ __attribute__((noinline, noclone)) inline mrb_int nfcx_get_args_v(mrb_state *M, 
     kw_hash = f->argv[--argc];
     has_kw_hash = 1;
   }
-  if (argc < req || (!rest && argc > req + opt)) {
+  if (argc < req + post || (!rest && argc > req + opt + post)) {
     char msg[160], expected[48];
-    if (rest) snprintf(expected, sizeof expected, "%ld+", (long)req);
-    else if (opt > 0) snprintf(expected, sizeof expected, "%ld..%ld", (long)req, (long)(req + opt));
-    else snprintf(expected, sizeof expected, "%ld", (long)req);
+    if (rest) snprintf(expected, sizeof expected, "%ld+", (long)(req + post));
+    else if (opt > 0) snprintf(expected, sizeof expected, "%ld..%ld", (long)(req + post), (long)(req + opt + post));
+    else snprintf(expected, sizeof expected, "%ld", (long)(req + post));
     snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected %s)", (long)argc, expected);
     mrbbc_raise("ArgumentError", msg);
   }
@@ -503,13 +538,15 @@ __attribute__((noinline, noclone)) inline mrb_int nfcx_get_args_v(mrb_state *M, 
     if (c == '*') {
       mrb_value **out = va_arg(ap, mrb_value **);
       mrb_int *n = va_arg(ap, mrb_int *);
-      mrb_int m = argc > i ? argc - i : 0;
+      mrb_int avail = argc - post;
+      mrb_int m = avail > i ? avail - i : 0;
       *out = (mrb_value *)(f->argv + i);
       *n = m;
       i += m;
+      in_rest = 1;
       continue;
     }
-    if (i >= argc) {  /* a missing optional argument: skip its pointers, keep the caller's values */
+    if (!in_rest && i >= argc - post) {  /* a missing optional argument: skip its pointers, keep the caller's values */
       for (int k = 0; k < nfcx_spec_takes(c); k++) (void)va_arg(ap, void *);
       continue;
     }
@@ -551,12 +588,18 @@ __attribute__((noinline, noclone)) inline mrb_int nfcx_get_args_v(mrb_state *M, 
           out = va_arg(ap, const char **);
           if (c == 's') len = va_arg(ap, mrb_int *);
           /* The native frame roots v. Only z requires a NUL terminator: in place when the buffer has room, else a copy
-           * (which is not freed). */
+           * owned by the frame and freed when the native call returns or raises. */
           if (c == 's') {
             *out = RSTRING_PTR(v);
           } else {
             const char *z = mrbbc_str_cstr_inplace(&v);
-            *out = z != NULL ? z : nfcx_cstr_copy(v);
+            if (z != NULL) {
+              *out = z;
+            } else {
+              char *copy = nfcx_cstr_copy(v);
+              nfcx_frame_track_cstr(f, copy);
+              *out = copy;
+            }
           }
           if (len != NULL) *len = RSTRING_LEN(v);
           break;

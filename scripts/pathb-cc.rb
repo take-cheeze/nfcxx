@@ -62,7 +62,10 @@ def check_beside(out)
     $?.exitstatus || (128 + $?.termsig)
   end
   built = status.call(build)
-  File.write("#{shared}.none", "") unless File.file?(shared)
+  # The front end writes the check's IR in a child that the compile does not wait for: a compile that ends first leaves it
+  # writing SHARED.part. (In this order: the child renames that to SHARED.)
+  File.write("#{shared}.built", "")
+  File.write("#{shared}.none", "") unless File.file?("#{shared}.part") || File.file?(shared)
   checked = status.call(check)
   checked = 0 if ENV["NFCXX_BORROWCK"] == "warn"   # (whatever became of the check, it stops no build)
   if checked == 0
@@ -76,14 +79,19 @@ ensure
 end
 
 # --borrow-in=FILE: waits for the compile beside this check to have written FILE. False when it wrote none (its front end failed, or
-# does not write it), or when the build is gone (its directory, or for an hour): the check then runs the front end itself.
+# does not write it), ten minutes after the compile ended (its writer died), or when the build is gone (its directory, or for an
+# hour): the check then runs the front end itself.
 def borrow_ir_from(file)
   return false if file.empty?
 
+  after = 0
   720_000.times do
     return true if File.file?(file)
     return false if File.file?("#{file}.none") || !File.directory?(File.dirname(file))
 
+    # (the printer may write nothing for minutes, so a FILE.part that does not grow says nothing about its writer)
+    after += 1 if File.file?("#{file}.built")
+    return false if after >= 120_000
     sleep 0.005
   end
   false
@@ -518,6 +526,7 @@ trapchk = 0
 trapimp = 0
 uchar = 0
 openmp = 0        # --openmp: OpenMP (docs/notes/pathb-openmp.md), hosted x86-64 and arm64 Linux
+fe_preprocess = 0
 borrow_gate = 0   # --borrow-gate
 borrow_in = ""    # --borrow-in=FILE, --borrow-out=FILE: see check_beside
 borrow_out = ""
@@ -555,6 +564,7 @@ while !args.empty?
   when "--proof-lean-kernel" then proof_opts << "--lean-kernel"
   when /\A--proof-spec=/ then proof_opts << "--spec=#{x.delete_prefix("--proof-spec=")}"
   when "--openmp" then openmp = 1
+  when "--fe-preprocess" then fe_preprocess = 1   # the compile cache: the front end's -E output on stdout, nothing else
   when "--safe-pointers" then safe_on = 1
   when "--asan" then asan_on = 1
   when "--profile-ir" then ir_count = "clone"
@@ -714,6 +724,11 @@ if ENV["PATHB_IR"].to_s.empty? && !LTO[:ir] && !File.executable?(ENV["PATHB_CPFE
   die("pathb-dump: harness not built; run scripts/setup-pathb.sh")
 end
 
+if fe_preprocess == 1
+  omp_opt = openmp == 1 ? ["--openmp"] : []
+  exit tmo_status(timeout_s, *dump_cmd, "--preprocess", *omp_opt, *dump_opts, *opts, src)
+end
+
 # --create-pch=FILE (or NFCXX_PATHB_CREATE_PCH from scripts/nfcxx-pch.rb): front-end only, no IR lowering, borrowck, or codegen.
 if ENV["PATHB_IR"].to_s.empty? && !LTO[:ir] && (opts.any? { |o| o.start_with?("--create-pch=", "--create_pch=") } || !ENV["NFCXX_PATHB_CREATE_PCH"].to_s.empty?)
   pch_flag = opts.any? { |o| o.start_with?("--create-pch=", "--create_pch=") } ? [] : ["--create-pch=#{ENV["NFCXX_PATHB_CREATE_PCH"]}"]
@@ -819,6 +834,10 @@ if borrow_gate == 1
   shared = borrow_ir_from(borrow_in)
   bir = borrow_in if shared
   brc = shared ? 0 : tmo_status(timeout_s, *dump_cmd, "--ir", "--borrow", "--ir-loc", *dump_opts, *opts, src, out: bir, err: said)
+  if brc == 124
+    not_checked.call("the front end ran over #{timeout_s} s (--timeout) and was stopped")
+    exit 0
+  end
   if brc != 0
     # A program that the front end does not take without the facts either is the compile's to report, or to build with gcc.
     frc = tmo_status(timeout_s, *dump_cmd, "--ir", *dump_opts, *opts, src, out: File::NULL, err: File::NULL)
@@ -952,13 +971,17 @@ irpasses = nil
 raw = 0
 # -flto=thin: the unit has copies of other units' functions for the inliner (scripts/pathb-lto-thin.rb), which go after it
 thin_drop = LTO[:ir] && File.size?("#{LTO[:ir]}.imported") ? "--drop-imported=#{LTO[:ir]}.imported" : nil
+# PATHB_DROP_LIST=FILE: functions another unit defines, one name a line: inlined here as usual, then dropped, as thin LTO's copies are
+# (scripts/shared-instantiation.rb, the cost of a cross-file claim table)
+thin_drop ||= "--drop-imported=#{ENV["PATHB_DROP_LIST"]}" if File.size?(ENV["PATHB_DROP_LIST"].to_s)
 if thin_drop && (passes.empty? || passes == "none" || passes == "off")
   # no passes: the copies go all the same
   plain_ir = File.join(tmp, "#{n}.plain.ir")
   if status_of(RUBY, File.join(ROOT, "scripts", "pathb-ir-opt.rb"), thin_drop, ir, out: plain_ir, err: File::NULL).zero?
     FileUtils.mv(plain_ir, ir)
   end
-elsif !passes.empty? && passes != "none" && passes != "off" && ENV["PATHB_IR"].to_s.empty?
+elsif !passes.empty? && passes != "none" && passes != "off" && (ENV["PATHB_IR"].to_s.empty? || ENV["PATHB_IR_PASSES"] == "1")
+  # (PATHB_IR_PASSES=1: a given IR file goes through the passes too, so that scripts/shared-instantiation.rb times the same back end)
   size = File.size(ir)
   if size > ir_opt_max.to_i
     warn("pathb-cc: #{src}: IR is #{size} bytes, over --ir-opt-max: not optimized")

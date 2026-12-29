@@ -708,7 +708,7 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
         // (or `class << Time` in `class Time`: GETCONST of the class's own name, the same class)
         if (kind == Kind::Class && obj != nullptr && sh.lexical.count(&irep) != 0 && !sh.lexical.at(&irep).empty() &&
             sh.sclass_bodies.count(&irep) == 0 && !obj->args.empty() && obj->args[0] == in.args[0] &&
-            (obj->op == mrb::OP_LOADSELF ||
+            (obj->op == mrb::OP_LOADSELF || (obj->op == mrb::OP_MOVE && obj->args.size() >= 2 && obj->args[1] == 0) ||
              (obj->op == mrb::OP_GETCONST && sym_at(irep, obj->args[1], obj->pc) == cref_last(sh.lexical.at(&irep))))) {
           sh.sclass_self.insert(body);
           sclass_child.insert(in.args[1]);
@@ -4889,6 +4889,10 @@ void ivar_layout_prepare(Shared &sh, const mrb::Irep &root) {
         pending.erase(in.args[0]);
       } else if (in.op == mrb::OP_TDEF && sh.sclass_bodies.count(irep) == 0 && irep != &root) {
         method_class[&child_at(*irep, in.args[2], in.pc)] = irep;
+      } else if (sh.sclass_bodies.count(irep) == 0 && irep != &root && wide_def(insns, i) != nullptr &&
+                 !wide_sdef(insns, i)) {
+        // Classes with >= 256 child ireps emit OP_METHOD + OP_DEF instead of OP_TDEF.
+        method_class[&child_at(*irep, in.args[1], in.pc)] = irep;
       }
     }
   }
@@ -4918,6 +4922,13 @@ void ivar_layout_prepare(Shared &sh, const mrb::Irep &root) {
       const std::size_t p = cref.rfind("::");
       const std::string r = resolve(sup->second, p == std::string::npos ? std::string() : cref.substr(0, p));
       if (!r.empty() && classes.count(r) != 0 && r != cref) super_of[cref] = r;
+    }
+    if (super_of.count(cref) == 0) {
+      // Qualified superclass paths (OP_GETMCNST, e.g. `class Sub < A::B::Base`) are already resolved in g_class_chain.
+      if (const auto ch = g_class_chain.find(cref); ch != g_class_chain.end() && ch->second.size() >= 2) {
+        const std::string &r = ch->second[1];
+        if (classes.count(r) != 0 && r != cref) super_of[cref] = r;
+      }
     }
     const std::vector<mrb::Insn> insns = decode_lowered(*body);
     for (std::size_t i = 0; i < insns.size(); ++i) {
@@ -5169,20 +5180,11 @@ long module_slot_hint(const Shared &sh, const std::string &mod, const std::strin
 // IVAR_FLAT: when self in `irep` is statically guaranteed to be an MObj whose ROM layout has `raw` at slot `j`
 // (for `cls` and every subclass in the closed world), return `j` so mrbbc_getiv_f/mrbbc_setiv_f can omit `name` and
 // all runtime layout checks.
-long ivar_flat_slot(const Shared &sh, const Ctx &c, const mrb::Irep &irep, const std::string &raw) {
+long ivar_flat_slot_body(const Shared &sh, const mrb::Irep &irep, const std::string &raw) {
   if (!g_no_ic || g_module_mode || !g_sym_ids || !g_ivar_slot_hints) return -1;
   if (g_chain_unknown_global || g_subclass_unknown || sh.direct_disabled || sh.dm_id >= 0) return -1;
   if (sh.defined.count("allocate") != 0 || sh.native_names.count("allocate") != 0) return -1;
   if (g_strip_symtab && sh.keep_names.count(raw) != 0) return -1;
-  if (c.kind == Kind::Method) {
-    if (sh.instance_defs.count(&irep) == 0) return -1;
-  } else if (c.kind == Kind::Block) {
-    if (sh.block_unsafe_all || sh.block_unsafe.count(&irep) != 0) return -1;
-    const auto f = sh.frame_owner.find(&irep);
-    if (f == sh.frame_owner.end() || sh.instance_defs.count(f->second) == 0) return -1;
-  } else {
-    return -1;
-  }
   const auto self_cls = g_ivar_self.find(&irep);
   if (self_cls == g_ivar_self.end()) return -1;
   const std::string &cls = self_cls->second;
@@ -5208,6 +5210,19 @@ long ivar_flat_slot(const Shared &sh, const Ctx &c, const mrb::Irep &irep, const
       return -1;
   }
   return slot;
+}
+
+long ivar_flat_slot(const Shared &sh, const Ctx &c, const mrb::Irep &irep, const std::string &raw) {
+  if (c.kind == Kind::Method) {
+    if (sh.instance_defs.count(&irep) == 0) return -1;
+  } else if (c.kind == Kind::Block) {
+    if (sh.block_unsafe_all || sh.block_unsafe.count(&irep) != 0) return -1;
+    const auto f = sh.frame_owner.find(&irep);
+    if (f == sh.frame_owner.end() || sh.instance_defs.count(f->second) == 0) return -1;
+  } else {
+    return -1;
+  }
+  return ivar_flat_slot_body(sh, irep, raw);
 }
 
 // The data item of a class's layout (IVAR_LAYOUT): written at the end (ivar_layout_tables), once the symbols are numbered
@@ -6436,6 +6451,40 @@ int direct_self_target(const Shared &sh, const Ctx &c, const std::string &name, 
   return m;
 }
 
+// VERIFIED_DIRECT: the method a self call of name is predicted to find, for a site that nothing proves (a removal by name, a
+// computed send, define_method and the rest may all rebind it), or -1. A prediction needs no proof: the site asks the
+// runtime's lookup at each call and calls the method direct only when the lookup gives this number (lower_send). The one
+// def of the name in the program; with more than one, the one in the caller's own class or module.
+int predicted_self_target(const Shared &sh, const Ctx &c, const std::string &name, unsigned n) {
+  if (!g_direct_static_sends || g_module_mode || g_no_ic || (c.kind != Kind::Method && c.kind != Kind::Block)) return -1;
+  if (name == "new" || name == "call" || name == "method_missing" || name == "respond_to_missing?" || name.rfind("initialize", 0) == 0)
+    return -1;
+  const mrb::Irep *owner = &c.irep;
+  if (c.kind == Kind::Block) {
+    const auto f = sh.frame_owner.find(&c.irep);
+    if (f == sh.frame_owner.end()) return -1;
+    owner = f->second;
+  }
+  const auto caller = sh.lexical.find(owner);
+  const auto named = sh.methods_named.find(name);
+  if (named == sh.methods_named.end()) return -1;
+  std::set<int> all, own;
+  for (const int m : named->second) {
+    if (m < 0 || static_cast<std::size_t>(m) >= sh.methods.size() || sh.accessors.count(m) != 0) continue;
+    const mrb::Irep *body = sh.methods[static_cast<std::size_t>(m)];
+    if (body == nullptr || sh.instance_defs.count(body) == 0 || !method_bindable(sh, m, n)) continue;
+    all.insert(m);
+    if (caller != sh.lexical.end() && !caller->second.empty() && method_home_raw(sh, m) == caller->second) own.insert(m);
+  }
+  const std::set<int> &pick = all.size() == 1 ? all : own;
+  if (pick.size() != 1) return -1;
+  const int m = *pick.begin();
+  Params bp;
+  if (!body_params(*sh.methods[static_cast<std::size_t>(m)], bp) || bp.kd != 0 || bp.kdict) return -1;
+  if (static_cast<long>(n) < bp.req + bp.post || (bp.rest == 0 && static_cast<long>(n) > bp.len())) return -1;
+  return m;
+}
+
 // CALL_INLINE (docs/notes/bc2cpp-unported-rules.md, codegen_call_inline.rb): a direct-bound call of a straight-line callee
 // is lowered as its body, in the caller's frame, instead of being called. The callee's registers are mapped into the
 // caller's frame (Ctx::regmap): the receiver and the argument registers are the call's own registers (no copies), the
@@ -6445,12 +6494,42 @@ int direct_self_target(const Shared &sh, const Ctx &c, const std::string &name, 
 constexpr int kInlineCallMaxInsns = 24;
 bool esc_blocked(const EscPlan &p, std::size_t pc);  // defined after EscPlan
 
-// Accessors and leaf methods with no calls, closures, or block-return/break opcodes cannot trigger unwind_pending.
-bool method_cannot_unwind(Shared &sh, int m) {
+// Accessors and methods that only run non-unwinding builtins/binary ops or calls to other non-unwinding program methods
+// cannot trigger unwind_pending (non-local return/break).
+bool method_cannot_unwind_rec(Shared &sh, int m, std::set<int> &visiting);
+int inline_binary(const Shared &sh, const mrb::Irep &body, const mrb::Insn &in);
+
+bool send_name_cannot_unwind_rec(Shared &sh, const std::string &name, std::set<int> &visiting) {
+  if (g_module_mode) return false;
+  if (sh.native_names.count(name) != 0) return false;
+  if (runtime_id(sh, name)) return false;
+  if (sh.defined.count("method_missing") != 0 || sh.basic_object) return false;
+  if (mruby_object_method_name(name)) return false;
+  if (const auto it = sh.no_unwind_name_cache.find(name); it != sh.no_unwind_name_cache.end()) return it->second;
+  const auto named = sh.methods_named.find(name);
+  if (named == sh.methods_named.end() || named->second.empty()) return false;
+  for (const int cm : named->second) {
+    if (!method_cannot_unwind_rec(sh, cm, visiting)) return false;
+  }
+  if (visiting.empty()) sh.no_unwind_name_cache[name] = true;
+  return true;
+}
+
+bool send_name_cannot_unwind(Shared &sh, const std::string &name) {
+  std::set<int> visiting;
+  return send_name_cannot_unwind_rec(sh, name, visiting);
+}
+
+bool method_cannot_unwind_rec(Shared &sh, int m, std::set<int> &visiting) {
   if (m < 0 || static_cast<std::size_t>(m) >= sh.methods.size()) return false;
   if (sh.accessors.count(m) != 0) return true;
   if (const auto it = sh.no_unwind_cache.find(m); it != sh.no_unwind_cache.end()) return it->second;
-  auto cache = [&](bool v) { return sh.no_unwind_cache[m] = v; };
+  if (visiting.count(m) != 0) return false;
+  visiting.insert(m);
+  auto cache = [&](bool v) {
+    visiting.erase(m);
+    return sh.no_unwind_cache[m] = v;
+  };
   const mrb::Irep *body = method_body(sh, m);
   if (body == nullptr || sh.pruned.count(body) != 0 || !body->reps.empty()) return cache(false);
   std::vector<mrb::Insn> insns;
@@ -6463,9 +6542,21 @@ bool method_cannot_unwind(Shared &sh, int m) {
     switch (in.op) {
       case mrb::OP_SEND:
       case mrb::OP_SEND0:
-      case mrb::OP_SENDB:
       case mrb::OP_SSEND:
-      case mrb::OP_SSEND0:
+      case mrb::OP_SSEND0: {
+        if (in.op == mrb::OP_SEND || in.op == mrb::OP_SSEND) {
+          const unsigned argc = in.args.at(2);
+          if ((argc & 0x0fu) == 15u || (argc >> 4) != 0u) return cache(false);
+        }
+        const std::string name = sym_at(*body, in.args.at(1), in.pc);
+        if (in.op == mrb::OP_SEND && inline_binary(sh, *body, in) >= 0 && sh.defined.count("coerce") == 0 &&
+            (name != "!=" || sh.defined.count("==") == 0)) {
+          break;
+        }
+        if (send_name_cannot_unwind_rec(sh, name, visiting)) break;
+        return cache(false);
+      }
+      case mrb::OP_SENDB:
       case mrb::OP_SSENDB:
       case mrb::OP_SUPER:
       case mrb::OP_CALL:
@@ -6477,6 +6568,11 @@ bool method_cannot_unwind(Shared &sh, int m) {
     }
   }
   return cache(true);
+}
+
+bool method_cannot_unwind(Shared &sh, int m) {
+  std::set<int> visiting;
+  return method_cannot_unwind_rec(sh, m, visiting);
 }
 
 // CALL_INLINE: the operator of a send in an inlined body that is the runtime's own as ADD's is (`&`, `|`, `^`, `>>`, `%`, ...:
@@ -6772,6 +6868,12 @@ bool emit_inline_call(Ctx &c, Shared &sh, int m, const std::string &name, unsign
       case mrb::OP_GETIV: {
         if (g_no_ic) {
           const std::string raw = sym_at(body, x[1], q.pc);
+          const long fslot = sh.instance_defs.count(&body) != 0 ? ivar_flat_slot_body(sh, body, raw) : -1;
+          if (fslot >= 0) {
+            c.line("(eval (call void &\"mrbbc_getiv_f\" " + c.reg(x[0]) + " " + c.reg(0) + " (const int " +
+                   std::to_string(fslot) + ")))");
+            break;
+          }
           // IVAR_MODULE: a module's method inlined here reads its slot (mrbbc_getiv_s), as in its own function
           const long slot = module_slot_hint(sh, module_of_body(&body), raw);
           if (slot >= 0)
@@ -6790,6 +6892,12 @@ bool emit_inline_call(Ctx &c, Shared &sh, int m, const std::string &name, unsign
       case mrb::OP_SETIV: {
         if (g_no_ic) {
           const std::string raw = sym_at(body, x[1], q.pc);
+          const long fslot = sh.instance_defs.count(&body) != 0 ? ivar_flat_slot_body(sh, body, raw) : -1;
+          if (fslot >= 0) {
+            c.line("(eval (call void &\"mrbbc_setiv_f\" " + c.reg(0) + " " + c.reg(x[0]) + " (const int " +
+                   std::to_string(fslot) + ")))");
+            break;
+          }
           const long slot = module_slot_hint(sh, module_of_body(&body), raw);
           if (slot >= 0)
             c.line("(eval (call void &\"mrbbc_setiv_s\" " + c.reg(0) + " " + sym_iv_arg(sh, raw) + " " + c.reg(x[0]) +
@@ -7434,9 +7542,11 @@ void emit_typed_direct(Ctx &c, const mrb::Insn &in, unsigned a) {
 }
 
 // RECV_GUARD_TABLE: the call a guarded site makes in place of the shared find-and-call, with its result (meta as
-// mrbbc_find_and_call_nb's). The arms are a row of mrbbc_garms -- meta, the selector (the name's symbol index), a count, then per
-// arm the class name's index (bit 15: a reopened class's) and a method number, or for an accessor 0x8000 | writer << 14 | slot + 1 and its variable's symbol --
-// which mrbbc_guard_run searches, so a site costs one constant.
+// mrbbc_find_and_call_nb's). The arms are a row of mrbbc_garms (indexed by mrbbc_goffs, hot rows first, so frequent sites
+// take 1-byte indices) -- a 3-byte compact header (meta_idx:5 | (count-1):3, selector u16) when meta_idx < 31 and
+// 1 <= count <= 8, or an 8-byte escape header (0xff, meta u32, selector u16, count u8), then per arm the class name's
+// index (bit 15: a reopened class's) and a method number, or for an accessor 0x8000 | writer << 14 | slot + 1 and its
+// variable's symbol -- which mrbbc_guard_run searches, so a site costs one constant.
 std::string guard_call(Ctx &c, Shared &sh, long meta, const std::string &name, const std::string &self, const std::string &dst) {
   auto u16 = [](std::string &out, std::size_t v) {
     out += static_cast<char>(v & 0xff);
@@ -7446,7 +7556,10 @@ std::string guard_call(Ctx &c, Shared &sh, long meta, const std::string &name, c
   const bool sel_is_id = sym_send_fn("") == "_i";
   const std::string selector = sel_is_id ? sym_send_arg(sh, name) : "";
   std::size_t sel_gname = 0;
-  if (!sel_is_id) {
+  std::size_t sel_sym_id = 0;
+  if (sel_is_id) {
+    sel_sym_id = std::stoul(selector.substr(selector.find('\001') + 1));
+  } else {
     const std::string sel_item = symbol_data(sh, name);
     const auto sel_named = sh.guard_name_ids.emplace(sel_item, sh.guard_names.size());
     if (sel_named.second) sh.guard_names.push_back(sel_item);
@@ -7480,36 +7593,121 @@ std::string guard_call(Ctx &c, Shared &sh, long meta, const std::string &name, c
       u16(arms, 0);
     }
   }
-  std::string row;
-  u16(row, static_cast<std::size_t>(meta) & 0xffff);
-  u16(row, static_cast<std::size_t>(meta) >> 16);
-  u16(row, sel_is_id ? 0 : sel_gname);
-  row += static_cast<char>(count);
-  const std::size_t head = row.size();
-  row += arms;
-  std::string key = row + selector;
+  std::string key;
+  u16(key, static_cast<std::size_t>(meta) & 0xffff);
+  u16(key, static_cast<std::size_t>(meta) >> 16);
+  u16(key, sel_is_id ? 0 : sel_gname);
+  key += static_cast<char>(count);
+  key += arms;
+  key += selector;
   for (const auto &[at, id] : syms) key += "," + std::to_string(at) + ":" + std::to_string(id);
-  const auto found = sh.guard_row_at.emplace(key, sh.guard_rows.size());
+  const auto found = sh.guard_row_id.emplace(key, sh.guard_row_list.size());
   if (found.second) {
-    if (sel_is_id)
-      sh.guard_syms.push_back({sh.guard_rows.size() + 4, std::stoul(selector.substr(selector.find('\001') + 1))});
-    for (const auto &[at, id] : syms) sh.guard_syms.push_back({sh.guard_rows.size() + head + at, id});
-    sh.guard_rows += row;
+    Shared::GuardRow row;
+    row.meta = static_cast<std::uint32_t>(meta);
+    row.sel_gname = sel_gname;
+    row.sel_sym_id = sel_sym_id;
+    row.sel_is_id = sel_is_id;
+    row.count = count;
+    row.arms = std::move(arms);
+    row.syms = std::move(syms);
+    sh.guard_row_list.push_back(std::move(row));
   }
+  sh.guard_row_list[found.first->second].uses++;
   sh.find_and_call_nb = true;
   sh.user_call_kw = true;
   sh.find_and_call_guard = true;
-  return "(call int &\"mrbbc_find_and_call_guard\" (const long " + std::to_string(found.first->second) + ") " + self + " " + dst + ")";
+  // \004<id>\004 is patched in guard_rows_data once rows are sorted hot-first
+  return "(call int &\"mrbbc_find_and_call_guard\" (const long \004" + std::to_string(found.first->second) + "\004) " + self +
+         " " + dst + ")";
 }
 
-// mrbbc_garms, once number_sym_ids has given each symbol its index
+// mrbbc_garms, mrbbc_goffs and mrbbc_gmetas, once number_sym_ids has given each symbol its index
 void guard_rows_data(Shared &sh) {
   if (!sh.find_and_call_guard) return;
-  for (const auto &[at, id] : sh.guard_syms) {
-    const std::size_t index = sh.sym_final.at(id);
-    if (index > 0xffff) throw std::runtime_error("RECV_GUARD_TABLE: a symbol index past 16 bits");
-    sh.guard_rows[at] = static_cast<char>(index & 0xff);
-    sh.guard_rows[at + 1] = static_cast<char>(index >> 8);
+  auto u16 = [](std::string &out, std::size_t v) {
+    out += static_cast<char>(v & 0xff);
+    out += static_cast<char>((v >> 8) & 0xff);
+  };
+  auto u32 = [](std::string &out, std::uint32_t v) {
+    out += static_cast<char>(v & 0xff);
+    out += static_cast<char>((v >> 8) & 0xff);
+    out += static_cast<char>((v >> 16) & 0xff);
+    out += static_cast<char>((v >> 24) & 0xff);
+  };
+  const std::size_t n = sh.guard_row_list.size();
+  std::vector<std::size_t> order(n);
+  for (std::size_t i = 0; i < n; ++i) order[i] = i;
+  std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+    const auto &ra = sh.guard_row_list[a], &rb = sh.guard_row_list[b];
+    if (ra.uses != rb.uses) return ra.uses > rb.uses;
+    if (ra.arms.size() != rb.arms.size()) return ra.arms.size() < rb.arms.size();
+    return a < b;
+  });
+  std::vector<std::size_t> final_idx(n, 0);
+  for (std::size_t i = 0; i < n; ++i) final_idx[order[i]] = i;
+
+  std::map<std::uint32_t, std::size_t> meta_uses;
+  for (const auto &row : sh.guard_row_list) meta_uses[row.meta] += row.uses;
+  std::vector<std::uint32_t> metas;
+  metas.reserve(meta_uses.size());
+  for (const auto &[m, u] : meta_uses) {
+    (void)u;
+    metas.push_back(m);
   }
+  std::sort(metas.begin(), metas.end(), [&](std::uint32_t a, std::uint32_t b) {
+    if (meta_uses[a] != meta_uses[b]) return meta_uses[a] > meta_uses[b];
+    return a < b;
+  });
+  std::map<std::uint32_t, std::size_t> meta_idx;
+  for (std::size_t i = 0; i < metas.size(); ++i) meta_idx[metas[i]] = i;
+  std::string gmetas;
+  const std::size_t pal_n = std::min<std::size_t>(metas.size(), 31);
+  for (std::size_t i = 0; i < pal_n; ++i) u32(gmetas, metas[i]);
+  if (gmetas.empty()) u32(gmetas, 0);
+
+  std::string offs;
+  offs.reserve(n * 2);
+  sh.guard_rows.clear();
+  for (const std::size_t orig : order) {
+    const auto &row = sh.guard_row_list[orig];
+    if (sh.guard_rows.size() > 0xffff) throw std::runtime_error("RECV_GUARD_TABLE: rows past 16 bits");
+    u16(offs, sh.guard_rows.size());
+    const std::size_t sel = row.sel_is_id ? sh.sym_final.at(row.sel_sym_id) : row.sel_gname;
+    if (sel > 0xffff) throw std::runtime_error("RECV_GUARD_TABLE: a symbol index past 16 bits");
+    const std::size_t midx = meta_idx.at(row.meta);
+    if (midx < 31 && row.count >= 1 && row.count <= 8) {
+      sh.guard_rows += static_cast<char>(midx | ((row.count - 1) << 5));
+      u16(sh.guard_rows, sel);
+    } else {
+      sh.guard_rows += static_cast<char>(0xff);
+      u32(sh.guard_rows, row.meta);
+      u16(sh.guard_rows, sel);
+      sh.guard_rows += static_cast<char>(row.count);
+    }
+    std::string arms = row.arms;
+    for (const auto &[at, sym_id] : row.syms) {
+      const std::size_t index = sh.sym_final.at(sym_id);
+      if (index > 0xffff) throw std::runtime_error("RECV_GUARD_TABLE: a symbol index past 16 bits");
+      arms[at] = static_cast<char>(index & 0xff);
+      arms[at + 1] = static_cast<char>(index >> 8);
+    }
+    sh.guard_rows += arms;
+  }
+
+  std::string patched;
+  patched.reserve(sh.functions.size());
+  std::size_t from = 0;
+  for (std::size_t at = sh.functions.find('\004'); at != std::string::npos; at = sh.functions.find('\004', from)) {
+    const std::size_t end = sh.functions.find('\004', at + 1);
+    patched.append(sh.functions, from, at - from);
+    patched += std::to_string(final_idx.at(std::stoul(sh.functions.substr(at + 1, end - at - 1))));
+    from = end + 1;
+  }
+  patched.append(sh.functions, from, std::string::npos);
+  sh.functions = std::move(patched);
+
   add_data(sh, "mrbbc_garms", sh.guard_rows);
+  add_data(sh, "mrbbc_goffs", offs);
+  add_data(sh, "mrbbc_gmetas", gmetas);
 }

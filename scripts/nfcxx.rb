@@ -78,6 +78,8 @@
 #   --cache=DIR (NFCXX_CACHE=DIR): keeps each -c compile in DIR and takes it back when nothing it depends on changed (docs/notes/cxx-driver.md).
 #                  For a .cu file it keeps the device images (DIR/cu-device): an unchanged device unit skips the device
 #                  front end, the PTX emitter and ptxas; the rewriter and the host compile still run.
+#   --patch-state=DIR (NFCXX_PATCH_STATE=DIR): experimental, unoptimized objects: a -c compile after an edit recompiles only the changed
+#                  functions (docs/notes/pathb-function-patch.md). Not with the compile cache, which it replaces.
 #   --cache-log=FILE (NFCXX_CACHE_LOG=FILE): with --cache, appends each lookup's key inputs, its key, and hit or miss to FILE, to diff a miss against a hit.
 #   NFCXX_CACHE_REMOTE=gha: with the cache, objects are also kept in the GitHub Actions cache (scripts/nfcxx-cache-gha.rb), like sccache's GHA backend.
 #   -fsanitize=address: AddressSanitizer (heap/stack/global overflow, use-after-free, double free, leaks). Path B (the default
@@ -162,6 +164,12 @@ unless prefix_maps.empty?
   ENV["NFCXX_PREFIX_MAP"] = [*ENV["NFCXX_PREFIX_MAP"].to_s.split("\n"), *prefix_maps].join("\n")   # the variable's first: the last match wins
   ARGV.reject! { |a| prefix_maps.include?(a) } unless ARGV.include?("-E")
 end
+# --patch-state=DIR (NFCXX_PATCH_STATE): a Path B -c compile keeps its state in DIR and, after an edit, compiles only the
+# functions that changed (scripts/pathb-fpatch.rb, docs/notes/pathb-function-patch.md). Taken off the command line here.
+patch_flag = ARGV.reverse.find { |a| a.start_with?("--patch-state=") }
+ENV["NFCXX_PATCH_STATE"] = patch_flag.delete_prefix("--patch-state=") if patch_flag
+ARGV.reject! { |a| a.start_with?("--patch-state=") }
+ENV["NFCXX_PATCH_STATE"] = File.absolute_path(ENV["NFCXX_PATCH_STATE"]) unless ENV["NFCXX_PATCH_STATE"].to_s.empty?
 proof_flag = ARGV.reverse.find { |a| a == "-fproof" || a == "-fno-proof" }
 ARGV.reject! { |a| a == "-fproof" || a == "-fno-proof" }
 if proof_flag

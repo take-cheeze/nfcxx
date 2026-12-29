@@ -428,6 +428,7 @@ struct Shared {
   std::map<const mrb::Irep *, int> match_uses;
   std::set<int> inl_no;
   std::map<int, bool> no_unwind_cache;
+  std::map<std::string, bool> no_unwind_name_cache;
   std::map<int, std::string> acc_owners;
   // --world-methods: the instance ancestors the boot recorded for each named class (the class first, in method-resolution order).
   // has_world says the table was given; then the chain of an owner is this one, not the program's superclasses.
@@ -849,11 +850,21 @@ struct Shared {
   std::map<std::string, std::string> iter_site_names, iter_site_fns;  // iter_site_call: by the calls of the other path, by name
   mutable bool find_and_call_guard = false;
   bool loaded_used = false;                          // the load's end writes mrbbc_loaded (emit_reopened_words)
-  std::string guard_rows;                            // mrbbc_garms' bytes (guard_call)
+  struct GuardRow {
+    std::uint32_t meta = 0;
+    std::size_t sel_gname = 0;
+    std::size_t sel_sym_id = 0;
+    bool sel_is_id = false;
+    unsigned count = 0;
+    std::string arms;
+    std::vector<std::pair<std::size_t, std::size_t>> syms;  // (byte offset in arms, a symbol's first-use number)
+    std::size_t uses = 0;
+  };
+  std::string guard_rows;                            // mrbbc_garms' bytes (guard_rows_data)
+  std::vector<GuardRow> guard_row_list;              // rows collected by guard_call, sorted hot-first in guard_rows_data
   std::vector<std::string> guard_names;              // mrbbc_gnames: the data items of the rows' names
   std::map<std::string, std::size_t> guard_name_ids;
-  std::map<std::string, std::size_t> guard_row_at;   // a row's key -> its place in guard_rows
-  std::vector<std::pair<std::size_t, std::size_t>> guard_syms;  // (place in guard_rows, a symbol's first-use number)
+  std::map<std::string, std::size_t> guard_row_id;   // a row's key -> its index in guard_row_list
   std::vector<std::size_t> sym_final;                // --sym-ids: a first-use number's index (number_sym_ids)
   bool shared_init = false;
   bool new_site = false;     // a new calls mrbbc_new_site
@@ -1144,6 +1155,7 @@ struct Ctx {
   const std::map<std::uint32_t, int> *site_facts = nullptr;  // the facts at the current send
   const std::vector<std::map<std::uint32_t, int>> *maybe_facts = nullptr;  // type_facts' maybe, by instruction
   bool no_recv_guard = false;      // RECV_GUARD: lowering the fallback of a guarded send
+  bool no_verified = false;        // VERIFIED_DIRECT: lowering the fallback of a checked direct call
   // CORE_FIRST: lowering the arm of a core receiver (no program method of the name is looked up), or the other arm
   bool core_first = false, core_first_rest = false;
   // RECV_GUARD_TABLE: the arms of the send being lowered, which its shared-dispatch call takes through a thunk (guard_thunk)
@@ -1296,6 +1308,7 @@ const std::vector<TypedNative> *g_typed_natives = nullptr;  // --typed-natives' 
 const std::vector<UntypedNative> *g_untyped_natives = nullptr;  // --untyped-natives' table
 const std::vector<ModuleNative> *g_module_natives = nullptr;  // --module-natives' table
 std::set<std::pair<const mrb::Irep *, std::size_t>> g_direct_sites;  // the sends bound direct, by body and pc (counted)
+std::set<std::pair<const mrb::Irep *, std::size_t>> g_verified_sites;  // the self calls made direct behind a lookup check (counted)
 
 bool g_no_flt_inline = false;
 bool g_isa_inline = true;   // ISA_INLINE (class_test, emit_class_test)
@@ -1487,11 +1500,13 @@ std::map<std::pair<const mrb::Irep *, std::size_t>, int> g_const_fact;
 // Cross-method pools (CLASS_POOLS: bc2cpp's codegen_class_pools.rb):
 // - g_ivar_pool: (class_fact_id, ivar_name) -> joined TyK when all SETIVs agree and initialize assures it before escape.
 // - g_const_val_pool: bare constant name -> joined TyK when all SETCONSTs agree.
+// - g_global_val_pool: global variable name -> joined TyK when all SETGVs agree and root sets it unconditionally.
 // - g_unique_ret_fact: uniquely defined method name -> joined return TyK.
 // - g_class_ret_fact: (class_fact_id, method_name) -> joined return TyK.
 std::map<std::pair<int, std::string>, int> g_ivar_pool;
 std::set<const mrb::Irep *> g_init_ireps;
 std::map<std::string, int> g_const_val_pool;
+std::map<std::string, int> g_global_val_pool;
 std::map<std::string, int> g_unique_ret_fact;
 std::map<std::pair<int, std::string>, int> g_class_ret_fact;
 // TYPE_FLOW (type_flow_prepare, mrb_lower_type_flow.hpp): the kinds of parameters, instance variables and results over the
@@ -6720,6 +6735,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_untyped_natives = &options.untyped_natives;
   g_module_natives = &options.module_natives;
   g_direct_sites.clear();
+  g_verified_sites.clear();
   g_no_flt_inline = options.no_flt_inline;
   g_isa_inline = !options.no_isa_inline;
   g_core_consts = !options.no_core_consts;
@@ -6888,6 +6904,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   g_untyped_natives = &options.untyped_natives;
   g_module_natives = &options.module_natives;
   g_direct_sites.clear();
+  g_verified_sites.clear();
   g_no_flt_inline = options.no_flt_inline;
   g_isa_inline = !options.no_isa_inline;
   g_core_consts = !options.no_core_consts;
@@ -7963,6 +7980,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_untyped_natives = &options.untyped_natives;
   g_module_natives = &options.module_natives;
   g_direct_sites.clear();
+  g_verified_sites.clear();
   g_no_flt_inline = options.no_flt_inline;
   g_isa_inline = !options.no_isa_inline;
   g_core_consts = !options.no_core_consts;
@@ -8254,11 +8272,14 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
        << "  (slot \"nilb\" (struct \"MV\") " << kV() << " " << kV() << ")\n"
        << (word_layout() ? "  (store " + wty() + " $\"nilb\" " + wconst(word_of_tag(kTagNil)) + ")\n"
                          : "  (store unsigned_char $\"nilb\" (const unsigned_char " + num(kTagNil) + "))\n")
-       << "  (let %3 (ptr (const char)) (offset @\"mrbbc_garms\" %0))\n"
+       << "  (let %21 (ptr (const char)) (offset @\"mrbbc_goffs\" 0))\n"
+       << "  (let %22 long (call long &\"mrbbc_guard_off\" %21 %0))\n"
+       << "  (let %3 (ptr (const char)) (offset @\"mrbbc_garms\" %22))\n"
+       << "  (let %23 (ptr (const char)) (offset @\"mrbbc_gmetas\" 0))\n"
        << "  (let %17 (ptr (ptr char)) (offset @\"mrbbc_gnames\" 0))\n"
        << "  (let %4 (ptr char) (offset @\"mrbbc_loaded\" 0))\n"
        << "  (let %5 int (call int &\"mrbbc_guard_run\" %3 %17 %4 %2))\n"
-       << "  (let %7 long (call long &\"mrbbc_guard_meta\" %3))\n"
+       << "  (let %7 long (call long &\"mrbbc_guard_meta\" %3 %23))\n"
        << "  (let %6 bool (eq int %5 (const int -1)))\n"
        << "  (if %6 (then\n"
        << (fc_sym_ty == "int" ? "    (let %18 int (call int &\"mrbbc_guard_selector\" %3))\n"
@@ -8476,6 +8497,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   sh.functions = pack_method_calls(sh.functions);
   sh.functions = fold_direct_unwind(sh.functions);
   if (options.direct_static_sends) std::fprintf(stderr, "direct_static_sends: %zu sends bound direct\n", g_direct_sites.size());
+  if (options.direct_static_sends) std::fprintf(stderr, "verified_direct: %zu self calls bound behind a lookup check\n", g_verified_sites.size());
   if (!g_coverage_map.empty()) {
     std::ofstream cov_out(g_coverage_map);
     if (!cov_out) throw std::runtime_error("cannot write " + g_coverage_map);

@@ -16,12 +16,32 @@ HEADER = File.join(ROOT, "lib/stdpar/nfcxx_stdpar.hpp")
 # The C library's math functions that have a device instruction with the same result: the host code calls them by these names.
 MATH = %w[sqrt fabs floor ceil trunc rint fma fmin fmax sqrtf fabsf floorf ceilf truncf rintf fmaf fminf fmaxf].freeze
 
+# A loop body is a functor the kernel holds: every call that takes its address and stays a call keeps it in memory, and each
+# member is loaded from there at every use. So the kernels' callees are inlined whatever their size.
+INLINE_ALL = ["--max-callee=100000", "--max-growth=100"].freeze
+
 def run(env, *argv, out: nil)
   opts = out ? { out: out } : {}
   return if system(env, *argv, **opts)
 
   warn "stdpar-build: failed: #{argv.first(3).join(" ")} ..."
   exit($?.exitstatus || 1)
+end
+
+# A pass that was killed (the out-of-memory killer) says nothing about the code: falling back would leave an object that runs
+# the loop on the host for good. The build fails instead.
+def pass_ok(*argv, **opts)
+  ok = system(*argv, **opts)
+  return ok unless [Signal.list["KILL"], Signal.list["TERM"], Signal.list["INT"]].include?($?.termsig)
+
+  warn "stdpar-build: a device pass was killed (out of memory?)"
+  exit 1
+end
+
+# The names a function or global refers to. Locals are written like globals, so the function's own shadow them.
+def names_in(form)
+  own = form.scan(/\((?:slot|param %\d+) "([^"]+)"/).flatten.to_h { |n| [n, true] }
+  form.scan(/[&$@]"([^"]+)"/).flatten.uniq.reject { |n| own[n] }
 end
 
 # The functions and constant globals each of `roots` reaches: name => true.
@@ -49,8 +69,9 @@ def device_image(work, src, std, front, sm, fallback)
   none = [[], ""]
   ruby = ENV["RUBY"].to_s.empty? ? "ruby" : ENV["RUBY"]
   ir = File.join(work, "device.ir")
+  front = front.map { |a| a.sub(/\A-iquote/, "-I") }   # the front end takes only -I
   # the device pass: exceptions stay on (the library's headers use them) and are stripped from the IR
-  unless system({ "NFCXX_IR_DEVICE" => "1", "NFCXX_IR_RESTRICT" => "1" }, ruby, "#{ROOT}/scripts/pathb-dump.rb", "--ir", std,
+  unless pass_ok({ "NFCXX_IR_DEVICE" => "1", "NFCXX_IR_RESTRICT" => "1" }, ruby, "#{ROOT}/scripts/pathb-dump.rb", "--ir", std,
                 "-D__NFCXX_STDPAR_DEVICE__", "-include", HEADER, *front, src, out: ir)
     refuse("#{src}: the device pass does not compile it", fallback)
     return none
@@ -58,10 +79,34 @@ def device_image(work, src, std, front, sm, fallback)
   kernels = File.foreach(ir).filter_map { |l| l[/\A\(function "([^"]*__nfcxx_range_kernel[^"]*)"/, 1] }
   return none if kernels.empty?
 
+  # The IR is that of the whole unit, the host's code too (100 MB for a file of OpenFOAM): the passes get only what the kernels
+  # reach. What the host's code does with the globals is read on the way: the ones a store names directly (a type holds none of
+  # @ $ %, so the match cannot run into another instruction), and every one named.
+  stored = {}
+  refs = {}   # function or global => the names it refers to
+  text_of = {}
+  other = []
+  File.read(ir).split(/^(?=\()/).each do |f|
+    used = names_in(f)
+    here = used.to_h { |n| [n, true] }
+    f.scan(/\(store (?:\w+|\([^@$%]*?\)) @"([^"]+)"/) { |m| stored[m[0]] = true if here[m[0]] }
+    if (name = f[/\A\((?:function|global) "([^"]*)"/, 1])
+      refs[name] = used
+      text_of[name] = f
+    else
+      other << f
+    end
+  end
+  device = reach(refs, kernels)
+  named = {}   # by the host's code alone
+  refs.each { |n, r| r.each { |m| named[m] = true unless m == n } unless device[n] }
+  File.write("#{ir}.kernels", (other + text_of.select { |n, _| device[n] }.values).join)
+  text_of = refs = nil
+
   roots = File.join(work, "kernels")
   File.write(roots, kernels.map { |k| "#{k}\n" }.join)
-  unless system(ruby, "#{ROOT}/scripts/pathb-ir-opt.rb", "--strip-eh", "--inline", "--sroa", "--device-module", "--unswitch",
-                "--runtime-unroll", "--kernel-roots=#{roots}", ir, out: "#{ir}.opt")
+  unless pass_ok(ruby, "#{ROOT}/scripts/pathb-ir-opt.rb", "--strip-eh", "--inline", "--sroa", "--device-module", "--unswitch",
+                "--runtime-unroll", *INLINE_ALL, "--kernel-roots=#{roots}", "#{ir}.kernels", out: "#{ir}.opt")
     refuse("#{src}: the IR passes failed", fallback)
     return none
   end
@@ -77,20 +122,8 @@ def device_image(work, src, std, front, sm, fallback)
     end
   end
   opt_refs = {}
-  functions.merge(globals).each { |n, f| opt_refs[n] = f.scan(/[&$@]"([^"]+)"/).flatten.uniq }
+  functions.merge(globals).each { |n, f| opt_refs[n] = names_in(f) }
 
-  # What the host's code does with the globals is read from the IR as the front end wrote it (the passes dropped that code): the
-  # ones a store names directly (a type holds none of @ $ %, so the match cannot run into another instruction), and every one named
-  stored = {}
-  refs = {}   # function or global => the names it refers to
-  File.foreach(ir, "\n(") do |f|
-    f.scan(/\(store (?:\w+|\([^@$%]*?\)) @"([^"]+)"/) { |m| stored[m[0]] = true }
-    name = f[/\A\(?(?:function|global) "([^"]*)"/, 1]
-    refs[name] = f.scan(/[&@]"([^"]+)"/).flatten.uniq if name
-  end
-  device = reach(refs, kernels)
-  named = {}   # by the host's code alone
-  refs.each { |n, r| r.each { |m| named[m] = true unless m == n } unless device[n] }
   unusable = globals.keys.select do |n|
     next false if n.include?("nfcxx_block_partials")   # a kernel's shared memory
 
@@ -118,7 +151,9 @@ def device_image(work, src, std, front, sm, fallback)
     end.join
     MATH.each { |m| text.gsub!(%(&"#{m}"), %(&"__nfcxx_#{m}")) unless functions[m] }
     File.write("#{ptx_out}.ir", text)
-    system(emit, "--emit", "--sm=#{sm}", "--f2i=convert", "--int=gpu", *names.map { |k| "--kernel=#{k}" }, "#{ptx_out}.ir",
+    # NFCXX_CUDA_CHECKS=0: no null-pointer and array-bounds traps in device code, as for .cu files
+    checks = ENV["NFCXX_CUDA_CHECKS"] == "0" ? ["--checks=off"] : []
+    pass_ok(emit, "--emit", "--sm=#{sm}", "--f2i=convert", "--int=gpu", *checks, *names.map { |k| "--kernel=#{k}" }, "#{ptx_out}.ir",
            out: ptx_out, **(err ? { err: err } : {}))
   end
   return none if kernels.empty?
@@ -201,5 +236,6 @@ run({}, nfcxx, std, "-O1", *pic, "-c", reg, "-o", regobj)
 if compile_only
   run({}, "ld", "-r", host, regobj, "-o", out)
 else
-  run({}, nfcxx, *host_flags, host, regobj, *link, "-ldl", "-o", out)
+  tbb = File.exist?("/usr/include/tbb/version.h") ? ["-ltbb"] : []
+  run({}, nfcxx, *host_flags, host, regobj, *link, "-ldl", *tbb, "-o", out)
 end
