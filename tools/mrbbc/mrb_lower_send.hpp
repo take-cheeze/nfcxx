@@ -179,6 +179,7 @@ const SendRow kSendRows[] = {
     {"__autoload_note", 0, 2, 2, "mrbbc_autoload_note", "rr12", 0, ' '},
     {"__autoload_path", 0, 1, 1, "mrbbc_autoload_path", "rr1", 0, ' '},
     {"__freeze_constants", 0, 0, 0, "mrbbc_freeze_constants", "rr", 0, ' '},
+    {"__end_boot", 0, 0, 0, "mrbbc_end_boot", "rr", 0, ' '},
     // each_char, each_line and times without a block: the Array an Enumerator of them would give
     {"each_char", 0, 0, 0, "mrbbc_str_chars", "rr", 0, ' '},
     {"each_line", 0, 0, 0, "mrbbc_str_lines", "rr", 0, ' '},
@@ -1805,7 +1806,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   CallArgs compact_ca;
   const bool fc_const_ak = n != 15 && k != 15;
   std::string sd_id, sd_argv, sd_blk, sd_argc, sd_kw;
-  std::ostringstream saved_body;
+  IrText saved_body;
   if (dispatch) {
     const CallArgs ca = emit_call_args(c, "argv" + pc, c.reg(a), a, n, k, true);
     const std::string id = c.fresh();

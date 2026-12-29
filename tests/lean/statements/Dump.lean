@@ -3,6 +3,7 @@ import NfcxxIR
 import Autograd
 import Arith
 import Vision
+import PathBProved
 
 /-!
 Prints, for each name in the file `NFCXX_SPEC_LIST`, the statement of that theorem as Lean has it now, the axioms its

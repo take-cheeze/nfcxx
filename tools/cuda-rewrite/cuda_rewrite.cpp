@@ -308,7 +308,7 @@ std::string sl_n(const std::string &s, long a, long count) { return sl(s, a, a +
 
 // Ruby: s.split("=")[0] (the text before the first "="; the text itself when there is none).
 std::string ruby_split_eq0(const std::string &s) {
-  size_t p = s.find('=');
+  size_t p = blank_comments(s).find('=');  // not an `=` of a comment (`uint32_t phase, // 0=skeletons`)
   return p == std::string::npos ? s : s.substr(0, p);
 }
 
@@ -2644,8 +2644,114 @@ static std::string helper_launch_rewrite(const std::string &text) {
 }
 
 // Ruby launch_prepare (line 1509): the launch forms before the scan.
+// The parameter lists of the __global__ functions named name, declarations and definitions: each parameter's default
+// argument, or "". Lists of one length are one kernel's (C++ lets a declaration and the definition share the defaults out);
+// a template's parameter names are in tparams.
+std::map<size_t, std::vector<std::string>> kernel_defaults(const std::string &src, const std::vector<Piece> &pieces,
+                                                           const std::string &name, std::vector<std::string> &tparams,
+                                                           bool &has_pack) {
+  std::map<size_t, std::vector<std::string>> out;
+  has_pack = false;
+  for (const auto &pc : pieces) {
+    if (pc.kind == "pp") continue;
+    std::string t = blank_comments(sl(src, pc.st, pc.en));
+    if (str_index(t, "__global__", 0) < 0 || str_index(t, name, 0) < 0) continue;
+    std::string q = remove_words(t, DEVICE_QUALIFIERS);
+    long k = 0;
+    std::vector<std::string> toks = tokens_of(q);
+    if (!toks.empty() && toks.front() == "template") {
+      long lt = index_code(q, '<', 0);
+      long close = matching_angle(q, lt);
+      if (lt < 0 || close < 0) continue;
+      tparams.clear();
+      for (const auto &part : split_top(sl(q, lt + 1, close))) tparams.push_back(declared_name(part));
+      k = close + 1;
+    }
+    if (function_name(sl(q, k, (long)q.size())) != name) continue;
+    long open = index_code(q, '(', k);
+    long close = open < 0 ? -1 : matching_paren(q, open);
+    if (close < 0) continue;
+    std::vector<std::string> parts = split_top(sl(q, open + 1, close));
+    std::vector<std::string> &defs = out[parts.size()];
+    defs.resize(parts.size());
+    for (size_t i = 0; i < parts.size(); i++) {
+      if (parts[i].find("...") != std::string::npos) has_pack = true;
+      std::string head = ruby_split_eq0(parts[i]);
+      if (head.size() < parts[i].size()) defs[i] = strip(parts[i].substr(head.size() + 1));
+    }
+  }
+  return out;
+}
+
+// A kernel is launched through its address, which has no default arguments: a launch that leaves some out gets them
+// written into its argument list.
+std::string fill_default_arguments(const std::string &text) {
+  const std::string &src = g_has_kernel_text ? g_kernel_text : text;
+  std::vector<Piece> pieces;
+  std::map<long, std::string> inserts;  // the position of an argument list's `)` => what goes before it
+  for (long i = str_index(text, "<<<", 0); i >= 0; i = str_index(text, "<<<", i + 3)) {
+    long b = i - 1;
+    while (b >= 0 && white_c(ch(text, b))) b -= 1;
+    std::string targs;
+    if (ch(text, b) == '>') {
+      auto [from, to] = targs_span(text, i);
+      targs = sl(text, from, to);
+      b = from - 2;
+      while (b >= 0 && white_c(ch(text, b))) b -= 1;
+    }
+    long e = b;
+    while (b >= 0 && ident_c(ch(text, b))) b -= 1;
+    std::string name = sl(text, b + 1, e + 1);
+    std::vector<std::string> args;
+    if (name.empty() || !launch_arguments(text, i, args)) continue;
+    bool expands = false;  // a pack expansion: the number of arguments is not known here
+    for (const auto &arg : args) expands = expands || arg.find("...") != std::string::npos;
+    if (expands) continue;
+    if (pieces.empty()) kernel_search_pieces(src, 0, pieces);
+    std::vector<std::string> tparams;
+    bool has_pack = false;
+    const auto lists = kernel_defaults(src, pieces, name, tparams, has_pack);
+    if (has_pack || lists.count(args.size())) continue;
+    const std::vector<std::string> *only = nullptr;
+    int fits = 0;
+    for (const auto &[n, defs] : lists) {
+      if (n <= args.size()) continue;
+      bool all = true;
+      for (size_t k = args.size(); k < n; k++) all = all && !defs[k].empty();
+      if (all) { only = &defs; fits++; }
+    }
+    if (fits != 1) continue;
+    std::string added;
+    for (size_t k = args.size(); k < only->size(); k++) added += (added.empty() && args.empty() ? "" : ", ") + (*only)[k];
+    std::vector<std::string> explicit_args = split_top(targs);
+    if (!tparams.empty() && explicit_args.size() == tparams.size())
+      added = substitute(added, tparams, explicit_args, false, 0);
+    // the list's `)`: the first `(` after the configuration opens it
+    long p = i + 3;
+    for (long depth = 0; p < (long)text.size(); p++) {
+      long skip = skip_literal(text, p);
+      if (skip >= 0) { p = skip - 1; continue; }
+      int c = ch(text, p);
+      if (c == '(' || c == '[' || c == '{') depth++;
+      else if (c == ')' || c == ']' || c == '}') depth--;
+      else if (depth == 0 && sl_n(text, p, 3) == ">>>") break;
+    }
+    p = str_index(text, "(", p);
+    long close = p < 0 ? -1 : matching_paren(text, p);
+    if (close >= 0) inserts[close] = added;
+  }
+  if (inserts.empty()) return text;
+  std::string out;
+  long from = 0;
+  for (const auto &[at, added] : inserts) {
+    out += sl(text, from, at) + added;
+    from = at;
+  }
+  return out + sl(text, from, (long)text.size());
+}
+
 std::string launch_prepare(const std::string &text) {
-  std::string t = expand_launch_macros(helper_launch_rewrite(text), 0);
+  std::string t = fill_default_arguments(expand_launch_macros(helper_launch_rewrite(text), 0));
   g_expanded = t;
   return deduce_launch_targs(t);
 }
@@ -3857,7 +3963,8 @@ bool system_path(const std::string &path) {
   return p.compare(0, 5, "/usr/") == 0 || p.compare(0, 5, "/opt/") == 0 || p.compare(0, 16, "/usr/local/cuda/") == 0 ||
          p.find("/lib/vulkan/") != std::string::npos ||   // the CUDA runtime on Vulkan
          (p.find("/lib/cuda/host/") != std::string::npos &&
-          p.find("/lib/cuda/host/cub/device/device_select.cuh") == std::string::npos);  // it has a kernel (see there)
+          p.find("/lib/cuda/host/cub/device/device_select.cuh") == std::string::npos &&   // they have kernels (see there)
+          p.find("/lib/cuda/host/cub/device/device_scan_op.cuh") == std::string::npos);
 }
 
 // Ruby find_include (line 2128): the file a quoted or angle-bracket include names, when it exists and is not a system path.
@@ -5870,6 +5977,9 @@ std::pair<std::string, std::vector<std::string>> device_tu(const std::string &te
         pc.keep = true;
         seeds.insert(seeds.end(), pc.toks.begin(), pc.toks.end());
       }
+    } else if (scalar_device_const(pc.text)) {
+      // a const table (`static __device__ __constant__ const uint8_t t[256] = {...};`): the prelude has no __constant__
+      pc.text = remove_words(pc.text, {"__constant__"});
     }
   }
 
@@ -7360,6 +7470,15 @@ bool read_file(const std::string &path, std::string &out) {
   return true;
 }
 
+static bool g_scan_op_wanted = false;   // the unit names ExclusiveScan: see expand_includes
+// whether text has word as a whole identifier
+static bool word_in(const std::string &text, const std::string &word) {
+  for (size_t p = text.find(word); p != std::string::npos; p = text.find(word, p + 1)) {
+    const auto id = [](char c) { return std::isalnum((unsigned char)c) || c == '_'; };
+    if ((p == 0 || !id(text[p - 1])) && (p + word.size() >= text.size() || !id(text[p + word.size()]))) return true;
+  }
+  return false;
+}
 // Ruby expand_includes (line 2135): the quoted and -I includes of a unit are expanded in place, once per file.
 std::string expand_includes(const std::string &text, const std::string &dir, int depth, std::map<std::string, bool> &seen) {
   if (depth > 8) return text;
@@ -7379,7 +7498,19 @@ std::string expand_includes(const std::string &text, const std::string &dir, int
     size_t dl = after.find(quoted ? '"' : '>');
     std::string name = dl == std::string::npos ? after : after.substr(0, dl);
     std::string path;
-    if (!find_include(dir, name, quoted, path)) continue;
+    if (!find_include(dir, name, quoted, path)) {
+      // CUB's umbrella header in a unit that scans with its own operator: the shim's kernels for it follow the include
+      if (g_scan_op_wanted && name == "cub/cub.cuh" && find_include(dir, "cub/device/device_scan_op.cuh", false, path) &&
+          !seen.count(expand_path(path))) {
+        seen[expand_path(path)] = true;
+        std::string inc;
+        if (!read_file(path, inc)) refuse("cannot read " + path);
+        if (!g_hip_mode) inc = dynamic_shared_rewrite(strip_launch_bounds(g_device_mode ? blank_comments(inc) : inc));
+        out += sl(text, last, pc.en) + "\n" + expand_includes(inc, dirname_of(path), depth + 1, seen) + "\n";
+        last = pc.en;
+      }
+      continue;
+    }
     std::string key = expand_path(path);
     out += sl(text, last, pc.st);
     if (seen.count(key)) {
@@ -8478,6 +8609,12 @@ int main(int argc, char **argv) {
   text = dynamic_shared_rewrite(strip_launch_bounds(text));
   std::map<std::string, bool> seen;
   g_expanded = expand_includes(text, dirname_of(path), 0, seen);
+  if (word_in(g_expanded, "ExclusiveScan") && g_expanded.find("__nfcxx_cub_scan_op_fold") == std::string::npos) {
+    // cub::DeviceScan::ExclusiveScan: once more, with the kernels of cub/device/device_scan_op.cuh
+    g_scan_op_wanted = true;
+    seen.clear();
+    g_expanded = expand_includes(text, dirname_of(path), 0, seen);
+  }
   if (device) g_expanded = expand_table_macros(g_expanded);
   g_expanded = expand_declaration_macros(g_expanded);
   if (g_host_instances) {

@@ -30,3 +30,54 @@ out=$("$BIN" --config="{Checks: '$C', CheckOptions: {misc-header-include-cycle.I
   "$D/m.cc" -- -I"$D" 2>&1) || true
 assert_not_contains "includes: ignored files" "$out" "circular"
 assert_contains "includes: others stay" "$out" "c.h:7:10: warning: direct self-inclusion"
+
+# One report per declaration: another overload or specialization of a name
+# that was already reported is reported again, the same one is not.
+mkdir -p "$TMP/once"
+cat > "$TMP/once/decls.h" <<'END'
+#pragma once
+namespace n {
+template <class T> T id(T x) { return x; }
+void o(int);
+void o(double);
+struct S { static void make(int); static void make(double); };
+}
+END
+cat > "$TMP/once/mid.h" <<'END'
+#pragma once
+#include <string>
+#include <utility>
+#include "decls.h"
+END
+cat > "$TMP/once/once.cpp" <<'END'
+#include "mid.h"
+void f(int x, double d) {
+  n::id(x);
+  n::id(x);
+  n::id(d);
+  n::o(x);
+  n::o(x);
+  n::o(d);
+  n::S::make(x);
+  n::S::make(d);
+  auto a = std::to_string(x);
+  auto b = std::to_string(x);
+  auto c = std::to_string(d);
+  auto m1 = std::move(x);
+  auto m2 = std::move(a);
+  auto m3 = std::move(x);
+}
+END
+echo "=== includes: one report per declaration ==="
+out="$("$BIN" --checks='-*,misc-include-cleaner' "$TMP/once/once.cpp" -- -std=c++17 |
+  sed -n 's#^.*/once.cpp:\([0-9]*:[0-9]*\): warning: \(.*\) is directly.*#\1 \2#p' | LC_ALL=C sort -t: -k1n -k2n)"
+want='3:6 no header providing "n::id"
+5:6 no header providing "n::id"
+6:6 no header providing "n::o"
+8:6 no header providing "n::o"
+9:6 no header providing "n::S"
+11:17 no header providing "std::to_string"
+13:17 no header providing "std::to_string"
+14:18 no header providing "std::move"
+15:18 no header providing "std::move"'
+assert_eq "includes once per declaration" "$out" "$want"

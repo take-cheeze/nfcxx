@@ -190,6 +190,12 @@ theorem Nfcxx.Spec.stuck_is_generic (p : Nfcxx.Spec.Profile) (ρ : Nfcxx.Spec.En
   axioms: propext, Quot.sound
   statement hash: 94a5f19f2df54fab
 
+theorem PathBProved.compileProg_correct (ext : PathBProved.Ext) (prim : PathBProved.Prim) {sp : PathBProved.Src.Prog}
+  {ip : PathBProved.IR.Prog} (h : PathBProved.Compiled sp ip) (fuel i : Nat) (args : List (Option PathBProved.Val)) :
+  PathBProved.IR.Prog.run ext prim ip fuel i args = PathBProved.Src.Prog.run ext prim sp fuel i args
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: 12a5385ca0a3e5d6
+
 theorem Nfcxx.Autograd.backward_correct {R : Type} [Nfcxx.Autograd.CRing R] (F : Nfcxx.Autograd.Fns R)
   (shp : Nat → Nfcxx.Autograd.Shape) (nin : Nat) (ops : List Nfcxx.Autograd.Op) (out : Nat)
   (hwf : Nfcxx.Autograd.wfProg shp ops nin = Bool.true) (hout : out < nin + ops.length)

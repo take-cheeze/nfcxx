@@ -27,7 +27,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, here)
 from mutants import MUTANTS  # noqa: E402
 
-TARGETS = ["NfcxxIR", "Autograd", "Arith", "Vision", "nfcxx_ir", "onnx_autograd", "proved_arith", "vision_onnx"]
+TARGETS = ["NfcxxIR", "Autograd", "Arith", "Vision", "PathBProved", "nfcxx_ir", "onnx_autograd", "proved_arith", "vision_onnx"]
 
 
 def sh(cmd, cwd=root, env=None):

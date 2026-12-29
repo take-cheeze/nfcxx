@@ -18,7 +18,7 @@ if ! command -v lean >/dev/null 2>&1 || ! command -v lake >/dev/null 2>&1; then
   exit 77
 fi
 cd "$root/lean" || exit 2
-lake build NfcxxIR Autograd Arith Vision >/dev/null || { echo "FAIL tests/lean/statements: lake build"; exit 1; }
+lake build NfcxxIR Autograd Arith Vision PathBProved >/dev/null || { echo "FAIL tests/lean/statements: lake build"; exit 1; }
 work=$(mktemp -d "${TMPDIR:-/tmp}/lean-statements-XXXXXX")
 trap 'rm -rf "$work"' EXIT
 if ! NFCXX_SPEC_LIST="$root/lean/Spec/theorems.txt" NFCXX_SPEC_OUT="$work/now" lake env lean "$here/Dump.lean" \

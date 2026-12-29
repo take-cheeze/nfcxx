@@ -55,7 +55,7 @@ jobs:
 
       - name: Proofs and tools (lake)
         working-directory: lean
-        run: lake build NfcxxIR LeanPathB Autograd Arith Vision nfcxx_ir onnx_autograd proved_arith vision_onnx
+        run: lake build NfcxxIR PathBProved LeanPathB Autograd Arith Vision nfcxx_ir onnx_autograd proved_arith vision_onnx
 
       - name: The IR checker on the goldens
         run: bash tests/lean/run.sh
@@ -68,6 +68,9 @@ jobs:
 
       - name: Proof-carrying programs
         run: bash tests/lean-pathb/proofs/run.sh
+
+      - name: The proved lowering against the exporter
+        run: bash tests/lean-pathb/proved/run.sh
 
       - name: Programs run by Lean and through the lowering, output compared
         run: bash tests/lean-pathb/diff/run.sh

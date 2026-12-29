@@ -1244,10 +1244,6 @@ def translateNodes : Parsed → List (List String) → List Item → Except Stri
       | .error e => .error e
       | .ok (p1, items) => translateNodes p1 rest (items.reverse ++ acc)
 
-def emptyNames : Nat → Array (List String) → Array (List String)
-  | 0, a => a
-  | n + 1, a => emptyNames n (a.push [])
-
 def inSet (set : Array (List String)) (name : String) : Bool := (set.getD (nameHash name) []).contains name
 
 def addSet (set : Array (List String)) (name : String) : Array (List String) :=
@@ -1456,21 +1452,33 @@ def declareItems (p : Parsed) : List Item → List (List String) → List (List 
       | some words => declareItems p rest ((it.name :: words) :: acc)
       | none => declareItems p rest acc
 
+/-
+Each set of names below is made in a function of its own, which is not inlined: the empty table is then that
+function's alone and is filled in place. Written out in `translateAll`, the compiler shares one empty table between
+the uses, and each use starts by copying its 4096 buckets.
+-/
+/-- The names the nodes define. -/
+@[noinline] def madeNames (nodes : List (List String)) : Array (List String) :=
+  nodeOuts nodes (mkArray nameBuckets [])
+
+/-- `findInputs` from nothing seen. -/
+@[noinline] def inputNames (items : List Item) : List String :=
+  findInputs items (mkArray nameBuckets []) []
+
 /-- The ONNX nodes of the slice as the program: inputs first (what the nodes read that none defines, and the output
 itself when no node defines it), then the instructions. -/
 def translateAll (p : Parsed) : Except String Parsed :=
   let nodes := p.ox.nodes.reverse
-  let made := nodeOuts nodes (emptyNames nameBuckets (Array.mkEmpty nameBuckets))
+  let made := madeNames nodes
   let known := inputSizes p made nodes []
   match (if anyNodeOpen p known nodes then translateOpen known p p nodes [] else translateNodes p nodes []) with
   | .error e => .error e
   | .ok (p1, items) =>
-    let empty := emptyNames nameBuckets (Array.mkEmpty nameBuckets)
-    let inputs := findInputs items empty []
-    let defined := items.foldl (fun s it => addSet s it.name) (inputs.foldl addSet empty)
+    let inputs := inputNames items
+    -- The output is its own input when nothing defines it: one question, so the two lists are asked, not a table.
     let more :=
       match p1.out with
-      | some o => if inSet defined o then [] else [o]
+      | some o => if inputs.contains o || items.any (fun it => it.name == o) then [] else [o]
       | none => []
     match addInputs p1 (inputs ++ more) with
     | .error e => .error e

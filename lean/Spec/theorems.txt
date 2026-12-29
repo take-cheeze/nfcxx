@@ -33,6 +33,9 @@ Nfcxx.Spec.spec_eq_generic
 Nfcxx.Spec.never_stuck
 Nfcxx.Spec.stuck_is_generic
 
+# The proved lowering (PathBProved/)
+PathBProved.compileProg_correct
+
 # Autograd
 Nfcxx.Autograd.backward_correct
 Nfcxx.Autograd.backward_correct_sym

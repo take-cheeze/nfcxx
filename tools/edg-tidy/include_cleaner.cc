@@ -153,6 +153,7 @@ struct Declarations {
   std::unordered_map<std::string, std::set<std::string>> by_last; /* last part -> qualified */
   std::set<int> specialising; /* files that specialise a template or declare operators */
   std::unordered_map<std::string, Names> bases; /* class name -> the names of its bases */
+  std::vector<std::pair<std::string, int>> directives; /* global `using namespace`, and its file */
 
   void add(const std::vector<std::string> &scope, const std::string &name, int file) {
     std::string q;
@@ -218,6 +219,13 @@ class Parser {
           i = skip_statement(i);
         }
       } else {
+        if (s == "using" && at(i + 1) == "namespace" && scope_.empty()) {
+          std::string name;
+          for (size_t j = i + 2; j < t_.size() && at(j) != ";"; ++j) {
+            if (plain_name(t_[j])) name += (name.empty() ? "" : "::") + at(j);
+          }
+          d_.directives.emplace_back(name, t_[i].file);
+        }
         i = declaration(i);
       }
     }
@@ -662,7 +670,8 @@ std::vector<std::string> header_names(const std::string &path) {
 
 std::vector<Diagnostic> include_cleaner(const std::string &path, const std::string &text, const std::string &preprocessed,
                                         bool unused_includes, bool missing_includes,
-                                        const std::string &ignore_headers) {
+                                        const std::string &ignore_headers,
+                                        std::vector<IncludeRepeat> *uses) {
   static const char *const kCheck = "misc-include-cleaner";
   std::vector<Diagnostic> out;
   if (preprocessed.empty()) return out;
@@ -842,6 +851,11 @@ std::vector<Diagnostic> include_cleaner(const std::string &path, const std::stri
     }
   }
 
+  /* A header's `using namespace` is in force in the file that includes it. */
+  for (const auto &[name, file] : u.decls.directives) {
+    if (file > 0 && !u.files[file].system) used_namespaces.push_back(name);
+  }
+
   /* Lines in a branch the preprocessor left out refer to nothing. */
   std::set<uint32_t> skipped;
   {
@@ -979,9 +993,15 @@ std::vector<Diagnostic> include_cleaner(const std::string &path, const std::stri
       /* A std name the table lacks could come from several headers. */
       const bool unsure = library && table == nullptr;
       if (!provided && !in_main && !local && !unsure && (table != nullptr || !files.empty()) &&
-          reported.insert(symbol).second && missing_includes) {
-        out.push_back({path, name.line, name.col, kCheck,
-                       "no header providing \"" + symbol + "\" is directly included", {}, false});
+          missing_includes) {
+        const bool fresh = reported.insert(symbol).second;
+        Diagnostic d{path, name.line, name.col, kCheck,
+                     "no header providing \"" + symbol + "\" is directly included", {}, false};
+        if (fresh) out.push_back(d);
+        /* `T::make()` names T, not a function. */
+        if (uses != nullptr && k + 1 == chain.size()) {
+          uses->push_back({symbol, first.line, first.col, std::move(d), fresh});
+        }
       }
       break;
     }

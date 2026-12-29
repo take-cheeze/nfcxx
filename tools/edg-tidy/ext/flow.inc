@@ -900,6 +900,10 @@ class Analysis {
         s.clear();
         return;
       case enk_condition:
+        if (e->variant.condition != NULL) {
+          stmts(e->variant.condition->initialization, s);
+          tidy_condition_decls(e->variant.condition->initialization, [&](a_dynamic_init_ptr d) { dinit(d, s); });
+        }
         condition_decl(e, s);
         if (e->variant.condition != NULL) expr(e->variant.condition->expr, s);
         return;
@@ -989,6 +993,8 @@ class Analysis {
       return;
     }
     if (e->kind == enk_condition && e->variant.condition != NULL) {
+      stmts(e->variant.condition->initialization, in);
+      tidy_condition_decls(e->variant.condition->initialization, [&](a_dynamic_init_ptr d) { dinit(d, in); });
       condition_decl(e, in);
       cond(e->variant.condition->expr, in, t, f);
       return;
@@ -1719,6 +1725,8 @@ struct Walk {
         break;
       case enk_condition:
         if (e->variant.condition != NULL) {
+          stmts(e->variant.condition->initialization);
+          tidy_condition_decls(e->variant.condition->initialization, [&](a_dynamic_init_ptr d) { dinit(d); });
           if (e->variant.condition->dynamic_init != NULL) variable(e->variant.condition->dynamic_init->variable);
           dinit(e->variant.condition->dynamic_init);
           expr(e->variant.condition->expr);
@@ -2065,6 +2073,9 @@ struct Escape {
         break;
       case enk_condition:
         if (e->variant.condition != NULL) {
+          stmts(e->variant.condition->initialization, handled);
+          tidy_condition_decls(e->variant.condition->initialization,
+                               [&](a_dynamic_init_ptr d) { dinit(d, handled); });
           dinit(e->variant.condition->dynamic_init, handled);
           expr(e->variant.condition->expr, handled);
         }

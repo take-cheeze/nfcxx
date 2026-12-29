@@ -167,7 +167,7 @@ expect "groups: a module for each set of kernels that share variables" "3 4" "$(
 # --- a __constant__ variable does not keep kernels together: each image has a copy
 (cd "$out" && NFCXX_CUDA_GROUP_LINES=1 "$root/nfcxx" -I"$CUDA_HOME/include" "$OLDPWD/consts.cu" -L. -lcudart -o consts > consts.log 2>&1; LD_LIBRARY_PATH=. ./consts > consts.run)
 expect "consts: three images, and a write reaches the two that have the variable" "3 4" \
-  "$(grep -c '^load' "$out/consts.run") $(grep -c '^global scale 8' "$out/consts.run" | awk '{print $1 >= 3 ? 4 : $1}')"
+  "$(grep -c '^load' "$out/consts.run") $(grep -c '^global scale 8' "$out/consts.run" | awk '{print ($1 >= 3 ? 4 : $1)}')"
 
 # --- the separate device link (nvcc -dlink), then a host link by the C++ compiler alone
 "$root/scripts/nfcxx-cuda" -arch=sm_80 -rdc=true -dlink -shared "$out/share_main.o" "$out/share_lib.o" -L"$out" -lcudart -o "$out/dlink.o" > "$out/dlink.log" 2>&1
