@@ -702,6 +702,7 @@ static void argument_candidates(a_routine_ptr r, an_expr_node_ptr a) {
     if (e == NULL) continue;
     a_line_number line = 0;
     a_source_position *pos = at(e);
+    if (pos->seq == 0) pos = &e->position; /* a literal the front end converted */
     if (!tidy_in_primary(pos, &line)) pos = at(a);
     if (!tidy_in_primary(pos, &line)) continue;
     if (!seen.insert(((unsigned long long)line << 24) | (unsigned long long)pos->column).second) {
