@@ -342,6 +342,11 @@ struct B { CTOR(B) M m; };
 struct C { C() : ID(m()) {} M m; };
 struct D : Base { D() : Base(), m() {} D(const D&) : Base() {} M m; };
 XEOF
+options3_case "redinit.cpp 1" readability-redundant-member-init redinit.cpp "-std=c++17" '{CheckOptions: {readability-redundant-member-init.IgnoreMacros: '"'"'true'"'"'}}' <<'XEOF'
+12:25: initializer for base class 'Base' is redundant [readability-redundant-member-init]
+12:33: initializer for member 'm' is redundant [readability-redundant-member-init]
+12:54: initializer for base class 'Base' is redundant [readability-redundant-member-init]
+XEOF
 cat > "$TMP/options3/simplifybool.cpp" <<'XEOF'
 
 
@@ -2061,4 +2066,249 @@ options3_case "strcmpx.cpp 3" bugprone-suspicious-string-compare strcmpx.cpp "-s
 10:7: function 'strcmp' is compared to a suspicious constant [bugprone-suspicious-string-compare]
 11:7: function 'my_cmp' is called without explicitly comparing result [bugprone-suspicious-string-compare]
 8:7: function 'strcmp' is called without explicitly comparing result [bugprone-suspicious-string-compare]
+XEOF
+cat > "$TMP/options3/comma.cpp" <<'XEOF'
+
+
+
+
+const char* a[] = {"a", "b", "c", "d", "e" "f", "g", "h"};
+const char* b[] = {"a", "b" "c", "d"};
+const char* c[] = {"a", "b", "c", "d", "e", "f" "g" "x", "h"};
+XEOF
+options3_case "comma.cpp 0" bugprone-suspicious-missing-comma comma.cpp "-std=c++17" '{CheckOptions: {}}' <<'XEOF'
+5:40: suspicious string literal, probably missing a comma [bugprone-suspicious-missing-comma]
+7:45: suspicious string literal, probably missing a comma [bugprone-suspicious-missing-comma]
+XEOF
+options3_case "comma.cpp 1" bugprone-suspicious-missing-comma comma.cpp "-std=c++17" '{CheckOptions: {bugprone-suspicious-missing-comma.SizeThreshold: '"'"'2'"'"'}}' <<'XEOF'
+5:40: suspicious string literal, probably missing a comma [bugprone-suspicious-missing-comma]
+7:45: suspicious string literal, probably missing a comma [bugprone-suspicious-missing-comma]
+XEOF
+options3_case "comma.cpp 2" bugprone-suspicious-missing-comma comma.cpp "-std=c++17" '{CheckOptions: {bugprone-suspicious-missing-comma.RatioThreshold: '"'"'.9'"'"'}}' <<'XEOF'
+5:40: suspicious string literal, probably missing a comma [bugprone-suspicious-missing-comma]
+7:45: suspicious string literal, probably missing a comma [bugprone-suspicious-missing-comma]
+XEOF
+options3_case "comma.cpp 3" bugprone-suspicious-missing-comma comma.cpp "-std=c++17" '{CheckOptions: {bugprone-suspicious-missing-comma.MaxConcatenatedTokens: '"'"'2'"'"'}}' <<'XEOF'
+XEOF
+cat > "$TMP/options3/deldup.cpp" <<'XEOF'
+
+
+#include <vector>
+#include <vector>
+#include <string>
+#include <string>
+XEOF
+options3_case "deldup.cpp 0" readability-duplicate-include deldup.cpp "-std=c++17" '{CheckOptions: {}}' <<'XEOF'
+4:1: duplicate include [readability-duplicate-include]
+6:1: duplicate include [readability-duplicate-include]
+XEOF
+options3_case "deldup.cpp 1" readability-duplicate-include deldup.cpp "-std=c++17" '{CheckOptions: {readability-duplicate-include.IgnoredFilesList: '"'"'vector;x.*'"'"'}}' <<'XEOF'
+6:1: duplicate include [readability-duplicate-include]
+XEOF
+cat > "$TMP/options3/enumu.cpp" <<'XEOF'
+
+
+enum A { a = 1, b = 2, c = 4 };
+enum B { d = 1, e = 3, f = 5 };
+void g() { int x = a | d; int y = b | e; int z = c + f; }
+XEOF
+options3_case "enumu.cpp 0" bugprone-suspicious-enum-usage enumu.cpp "-std=c++17" '{CheckOptions: {}}' <<'XEOF'
+5:22: enum values are from different enum types [bugprone-suspicious-enum-usage]
+5:37: enum values are from different enum types [bugprone-suspicious-enum-usage]
+XEOF
+options3_case "enumu.cpp 1" bugprone-suspicious-enum-usage enumu.cpp "-std=c++17" '{CheckOptions: {bugprone-suspicious-enum-usage.StrictMode: '"'"'true'"'"'}}' <<'XEOF'
+5:22: enum values are from different enum types [bugprone-suspicious-enum-usage]
+5:37: enum values are from different enum types [bugprone-suspicious-enum-usage]
+XEOF
+cat > "$TMP/options3/err33.cpp" <<'XEOF'
+
+
+
+
+
+
+#include <cstdio>
+namespace my { struct Err {}; Err h(); int g(); }
+void f() {
+  my::h();
+  my::g();
+  (void)my::h();
+  fopen("a", "r");
+}
+XEOF
+options3_case "err33.cpp 0" cert-err33-c,bugprone-unused-return-value err33.cpp "-std=c++17" '{CheckOptions: {}}' <<'XEOF'
+13:3: the value returned by this function should not be disregarded; neglecting it may lead to errors [cert-err33-c]
+XEOF
+options3_case "err33.cpp 1" cert-err33-c,bugprone-unused-return-value err33.cpp "-std=c++17" '{CheckOptions: {cert-err33-c.CheckedReturnTypes: '"'"'^::my::Err$'"'"'}}' <<'XEOF'
+10:3: the value returned by this function should not be disregarded; neglecting it may lead to errors [cert-err33-c]
+13:3: the value returned by this function should not be disregarded; neglecting it may lead to errors [cert-err33-c]
+XEOF
+options3_case "err33.cpp 2" cert-err33-c,bugprone-unused-return-value err33.cpp "-std=c++17" '{CheckOptions: {bugprone-unused-return-value.CheckedReturnTypes: '"'"'^::my::Err$'"'"'}}' <<'XEOF'
+10:3: the value returned by this function should not be disregarded; neglecting it may lead to errors [bugprone-unused-return-value]
+12:9: the value returned by this function should not be disregarded; neglecting it may lead to errors [bugprone-unused-return-value]
+13:3: the value returned by this function should not be disregarded; neglecting it may lead to errors [cert-err33-c]
+XEOF
+options3_case "err33.cpp 3" cert-err33-c,bugprone-unused-return-value err33.cpp "-std=c++17" '{CheckOptions: {bugprone-unused-return-value.CheckedFunctions: '"'"'::my::g'"'"'}}' <<'XEOF'
+11:3: the value returned by this function should not be disregarded; neglecting it may lead to errors [bugprone-unused-return-value]
+13:3: the value returned by this function should not be disregarded; neglecting it may lead to errors [cert-err33-c]
+XEOF
+options3_case "err33.cpp 4" cert-err33-c,bugprone-unused-return-value err33.cpp "-std=c++17" '{CheckOptions: {bugprone-unused-return-value.AllowCastToVoid: '"'"'true'"'"'}}' <<'XEOF'
+13:3: the value returned by this function should not be disregarded; neglecting it may lead to errors [cert-err33-c]
+XEOF
+cat > "$TMP/options3/members.cpp" <<'XEOF'
+
+
+struct B { B(); B(const B&); };
+struct S : B { S(const S&) : B() {} S() : B() {} };
+XEOF
+options3_case "members.cpp 0" readability-redundant-member-init members.cpp "-std=c++17" '{CheckOptions: {}}' <<'XEOF'
+4:30: initializer for base class 'B' is redundant [readability-redundant-member-init]
+4:43: initializer for base class 'B' is redundant [readability-redundant-member-init]
+XEOF
+options3_case "members.cpp 1" readability-redundant-member-init members.cpp "-std=c++17" '{CheckOptions: {readability-redundant-member-init.IgnoreBaseInCopyConstructors: '"'"'true'"'"'}}' <<'XEOF'
+4:43: initializer for base class 'B' is redundant [readability-redundant-member-init]
+XEOF
+cat > "$TMP/options3/nodisc.cpp" <<'XEOF'
+
+
+struct S { int get() const; bool empty() const; };
+XEOF
+options3_case "nodisc.cpp 0" modernize-use-nodiscard nodisc.cpp "-std=c++17" '{CheckOptions: {}}' <<'XEOF'
+3:12: function 'get' should be marked [[nodiscard]] [modernize-use-nodiscard]
+3:29: function 'empty' should be marked [[nodiscard]] [modernize-use-nodiscard]
+XEOF
+options3_case "nodisc.cpp 1" modernize-use-nodiscard nodisc.cpp "-std=c++17" '{CheckOptions: {modernize-use-nodiscard.ReplacementString: '"'"'NO_DISCARD'"'"'}}' <<'XEOF'
+3:12: function 'get' should be marked NO_DISCARD [modernize-use-nodiscard]
+3:29: function 'empty' should be marked NO_DISCARD [modernize-use-nodiscard]
+XEOF
+cat > "$TMP/options3/noex.cpp" <<'XEOF'
+
+
+
+
+void f() throw();
+void g() throw(int);
+struct S { ~S() throw(int); };
+XEOF
+options3_case "noex.cpp 0" modernize-use-noexcept noex.cpp "-std=c++14" '{CheckOptions: {}}' <<'XEOF'
+5:10: dynamic exception specification 'throw()' is deprecated; consider using 'noexcept' instead [modernize-use-noexcept]
+6:10: dynamic exception specification 'throw(int)' is deprecated; consider using 'noexcept(false)' instead [modernize-use-noexcept]
+7:17: dynamic exception specification 'throw(int)' is deprecated; consider using 'noexcept(false)' instead [modernize-use-noexcept]
+XEOF
+options3_case "noex.cpp 1" modernize-use-noexcept noex.cpp "-std=c++14" '{CheckOptions: {modernize-use-noexcept.ReplacementString: '"'"'NOEXCEPT'"'"'}}' <<'XEOF'
+5:10: dynamic exception specification 'throw()' is deprecated; consider using 'NOEXCEPT' instead [modernize-use-noexcept]
+6:10: dynamic exception specification 'throw(int)' is deprecated; consider removing it instead [modernize-use-noexcept]
+7:17: dynamic exception specification 'throw(int)' is deprecated; consider removing it instead [modernize-use-noexcept]
+XEOF
+options3_case "noex.cpp 2" modernize-use-noexcept noex.cpp "-std=c++14" '{CheckOptions: {modernize-use-noexcept.UseNoexceptFalse: '"'"'false'"'"'}}' <<'XEOF'
+5:10: dynamic exception specification 'throw()' is deprecated; consider using 'noexcept' instead [modernize-use-noexcept]
+6:10: dynamic exception specification 'throw(int)' is deprecated; consider removing it instead [modernize-use-noexcept]
+7:17: dynamic exception specification 'throw(int)' is deprecated; consider using 'noexcept(false)' instead [modernize-use-noexcept]
+XEOF
+cat > "$TMP/options3/parens.cpp" <<'XEOF'
+
+
+int keep, other;
+void f() { int a = (keep); int b = (other); }
+XEOF
+options3_case "parens.cpp 0" readability-redundant-parentheses parens.cpp "-std=c++17" '{CheckOptions: {}}' <<'XEOF'
+4:20: redundant parentheses around expression [readability-redundant-parentheses]
+4:36: redundant parentheses around expression [readability-redundant-parentheses]
+XEOF
+options3_case "parens.cpp 1" readability-redundant-parentheses parens.cpp "-std=c++17" '{CheckOptions: {readability-redundant-parentheses.AllowedDecls: '"'"'std::max;keep'"'"'}}' <<'XEOF'
+4:36: redundant parentheses around expression [readability-redundant-parentheses]
+XEOF
+cat > "$TMP/options3/paths.cpp" <<'XEOF'
+
+
+enum E { A, B, C };
+void f(int x, E e) {
+  if (x == 1) {} else if (x == 2) {}
+  switch (x) { case 1: break; case 2: break; }
+  switch (e) { case A: break; case B: break; }
+}
+XEOF
+options3_case "paths.cpp 0" bugprone-unhandled-code-paths paths.cpp "-std=c++17" '{CheckOptions: {}}' <<'XEOF'
+6:3: potential uncovered code path; add a default label [bugprone-unhandled-code-paths]
+XEOF
+options3_case "paths.cpp 1" bugprone-unhandled-code-paths paths.cpp "-std=c++17" '{CheckOptions: {bugprone-unhandled-code-paths.WarnOnMissingElse: '"'"'true'"'"'}}' <<'XEOF'
+5:23: potentially uncovered codepath; add an ending else statement [bugprone-unhandled-code-paths]
+6:3: potential uncovered code path; add a default label [bugprone-unhandled-code-paths]
+XEOF
+cat > "$TMP/options3/retvoid.cpp" <<'XEOF'
+
+
+void g();
+
+void f(int x) { if (x) return g(); }
+void h(int x) { if (x) { return g(); } return g(); }
+XEOF
+options3_case "retvoid.cpp 0" readability-avoid-return-with-void-value retvoid.cpp "-std=c++17" '{CheckOptions: {}}' <<'XEOF'
+5:24: return statement within a void function should not have a specified return value [readability-avoid-return-with-void-value]
+6:26: return statement within a void function should not have a specified return value [readability-avoid-return-with-void-value]
+6:40: return statement within a void function should not have a specified return value [readability-avoid-return-with-void-value]
+XEOF
+options3_case "retvoid.cpp 1" readability-avoid-return-with-void-value retvoid.cpp "-std=c++17" '{CheckOptions: {readability-avoid-return-with-void-value.StrictMode: '"'"'false'"'"'}}' <<'XEOF'
+6:26: return statement within a void function should not have a specified return value [readability-avoid-return-with-void-value]
+6:40: return statement within a void function should not have a specified return value [readability-avoid-return-with-void-value]
+XEOF
+cat > "$TMP/options3/strctor.cpp" <<'XEOF'
+
+
+
+
+#include <string>
+namespace my { struct Str { Str(int, char); }; }
+void f() {
+  std::string a(0, 'x');
+  std::string b('x', 50);
+  std::string c(100, 'x');
+  std::string d(0x1000000, 'x');
+  my::Str e(0, 'x');
+}
+XEOF
+options3_case "strctor.cpp 0" bugprone-string-constructor strctor.cpp "-std=c++17" '{CheckOptions: {}}' <<'XEOF'
+11:15: suspicious large length parameter [bugprone-string-constructor]
+8:15: constructor creating an empty string [bugprone-string-constructor]
+9:15: string constructor parameters are probably swapped; expecting string(count, character) [bugprone-string-constructor]
+XEOF
+options3_case "strctor.cpp 1" bugprone-string-constructor strctor.cpp "-std=c++17" '{CheckOptions: {bugprone-string-constructor.WarnOnLargeLength: '"'"'false'"'"'}}' <<'XEOF'
+8:15: constructor creating an empty string [bugprone-string-constructor]
+9:15: string constructor parameters are probably swapped; expecting string(count, character) [bugprone-string-constructor]
+XEOF
+options3_case "strctor.cpp 2" bugprone-string-constructor strctor.cpp "-std=c++17" '{CheckOptions: {bugprone-string-constructor.LargeLengthThreshold: '"'"'10'"'"'}}' <<'XEOF'
+10:15: suspicious large length parameter [bugprone-string-constructor]
+11:15: suspicious large length parameter [bugprone-string-constructor]
+8:15: constructor creating an empty string [bugprone-string-constructor]
+9:15: string constructor parameters are probably swapped; expecting string(count, character) [bugprone-string-constructor]
+XEOF
+options3_case "strctor.cpp 3" bugprone-string-constructor strctor.cpp "-std=c++17" '{CheckOptions: {bugprone-string-constructor.StringNames: '"'"'::std::basic_string;::my::Str'"'"'}}' <<'XEOF'
+11:15: suspicious large length parameter [bugprone-string-constructor]
+8:15: constructor creating an empty string [bugprone-string-constructor]
+9:15: string constructor parameters are probably swapped; expecting string(count, character) [bugprone-string-constructor]
+XEOF
+cat > "$TMP/options3/tagged.cpp" <<'XEOF'
+
+
+
+
+
+enum E1 { a1, b1, c1 };
+enum E2 { a2, b2, count };
+enum E3 { a3, b3, num_e };
+struct S1 { E1 k; union { int i; float f; } u; };
+struct S2 { E2 k; union { int i; float f; } u; };
+struct S3 { E3 k; union { int i; float f; } u; };
+XEOF
+options3_case "tagged.cpp 0" bugprone-tagged-union-member-count tagged.cpp "-std=c++17" '{CheckOptions: {}}' <<'XEOF'
+XEOF
+options3_case "tagged.cpp 1" bugprone-tagged-union-member-count tagged.cpp "-std=c++17" '{CheckOptions: {bugprone-tagged-union-member-count.StrictMode: '"'"'true'"'"'}}' <<'XEOF'
+11:8: tagged union has fewer data members (2) than tags (3)! [bugprone-tagged-union-member-count]
+9:8: tagged union has fewer data members (2) than tags (3)! [bugprone-tagged-union-member-count]
+XEOF
+options3_case "tagged.cpp 2" bugprone-tagged-union-member-count tagged.cpp "-std=c++17" '{CheckOptions: {bugprone-tagged-union-member-count.EnableCountingEnumHeuristic: '"'"'false'"'"'}}' <<'XEOF'
+XEOF
+options3_case "tagged.cpp 3" bugprone-tagged-union-member-count tagged.cpp "-std=c++17" '{CheckOptions: {bugprone-tagged-union-member-count.CountingEnumPrefixes: '"'"'num'"'"'}}' <<'XEOF'
+XEOF
+options3_case "tagged.cpp 4" bugprone-tagged-union-member-count tagged.cpp "-std=c++17" '{CheckOptions: {bugprone-tagged-union-member-count.CountingEnumSuffixes: '"'"'_end'"'"'}}' <<'XEOF'
 XEOF

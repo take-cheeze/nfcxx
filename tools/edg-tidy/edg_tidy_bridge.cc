@@ -1617,6 +1617,21 @@ static void tidy_check_wave6_ctor(a_routine_ptr rout, a_type_ptr owner, a_scope_
                       "move constructor initializes base class by calling a copy constructor", bname);
       }
     }
+    if ((ci->kind == cik_direct_base_class) && !ci->compiler_generated && ci->initializer != NULL &&
+        ci->initializer->kind == dik_constructor && ci->initializer->variant.constructor.args == NULL) {
+      /* A copy constructor may name the base to avoid a compiler's warning. */
+      const a_boolean copying = pt && pt->kind == tk_pointer && pt->variant.pointer.is_reference &&
+                                !pt->variant.pointer.is_rvalue_reference &&
+                                skip_typerefs(pt->variant.pointer.type) == cls;
+      a_type_ptr base = skip_typerefs(ci->variant.base_class->type);
+      const char *bname = tidy_name(&base->source_corresp);
+      if (bname != NULL && !(copying && edg_tidy_option_bool("readability-redundant-member-init",
+                                                              "IgnoreBaseInCopyConstructors", FALSE))) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "initializer for base class '%s' is redundant", bname);
+        push_sem_diag(EDG_SEM_PLAIN, "readability-redundant-member-init", line, col, msg, bname);
+      }
+    }
     if (ci->kind != cik_field) continue;
     a_field_ptr f = ci->variant.field;
     if (ci->compiler_generated || ci->use_field_initializer) continue;
@@ -3855,7 +3870,9 @@ static void tidy_check_nodiscard(a_routine_ptr rout, a_type_ptr owner) {
   const char *name = tidy_name(&rout->source_corresp);
   if (name == NULL || !name[0]) return;
   char msg[512];
-  snprintf(msg, sizeof(msg), "function '%s' should be marked [[nodiscard]]", name);
+  const char *written = edg_tidy_option("modernize-use-nodiscard", "ReplacementString");
+  snprintf(msg, sizeof(msg), "function '%s' should be marked %s", name,
+           written != NULL ? written : "[[nodiscard]]");
   /* tier2_checks.cc moves this to the start of the declaration. */
   tidy_report(&rout->source_corresp.decl_position, "modernize-use-nodiscard", msg, name);
 }

@@ -967,6 +967,11 @@ static void core_dropped_value(an_expr_node_ptr e) {
     err33 = tidy_matches_any(tidy_option_items("cert-err33-c", "CheckedFunctions", ""),
                              tidy_qualified_name(&r->source_corresp));
   }
+  if (!err33 && edg_tidy_option("cert-err33-c", "CheckedReturnTypes") != NULL &&
+      (ret->kind == tk_class || ret->kind == tk_struct || ret->kind == tk_integer)) {
+    err33 = tidy_matches_any(tidy_option_items("cert-err33-c", "CheckedReturnTypes", ""),
+                             tidy_qualified_name(&ret->source_corresp));
+  }
   if (err33 && (!voided || !edg_tidy_option_bool("cert-err33-c", "AllowCastToVoid", TRUE))) {
     tidy_report(pos, "cert-err33-c", msg);
   }

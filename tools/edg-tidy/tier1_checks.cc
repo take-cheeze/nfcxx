@@ -1735,6 +1735,8 @@ void check_duplicate_include(const SourceBuffer &buf,
                              const std::vector<IncludeDir> &includes,
                              std::vector<Diagnostic> &out) {
   std::unordered_set<std::string> seen_top;
+  const std::vector<std::string> ignored_files =
+      option_list("readability-duplicate-include", "IgnoredFilesList", "");
   size_t checked = 0;
   for (const auto &inc : includes) {
     for (size_t p = buf.text.find('#', checked); p != std::string::npos && p < inc.offset; p = buf.text.find('#', p + 1)) {
@@ -1745,7 +1747,9 @@ void check_duplicate_include(const SourceBuffer &buf,
     }
     checked = inc.offset;
     if (inc.if_depth != 0) continue;
-    if (!seen_top.insert(inc.header).second) {
+    bool ignored_file = false;
+    for (const std::string &p : ignored_files) ignored_file |= edg_tidy_regex_found(p.c_str(), inc.header.c_str());
+    if (!seen_top.insert(inc.header).second && !ignored_file) {
       Diagnostic d;
       d.file = buf.path;
       d.line = inc.line;
@@ -1954,6 +1958,11 @@ void check_extra_token_rules(const SourceBuffer &buf,
       option_list("bugprone-empty-catch", "AllowEmptyCatchForExceptions", "");
   const bool do_assign_if = by_token(filter, "bugprone-assignment-in-if-condition");
   const bool do_miss_comma = filter.is_enabled("bugprone-suspicious-missing-comma");
+  const size_t comma_size = static_cast<size_t>(option_int("bugprone-suspicious-missing-comma", "SizeThreshold", 5));
+  const size_t comma_tokens =
+      static_cast<size_t>(option_int("bugprone-suspicious-missing-comma", "MaxConcatenatedTokens", 5));
+  const double comma_ratio =
+      std::atof(option_string("bugprone-suspicious-missing-comma", "RatioThreshold", "0.2").c_str());
   const bool do_using_ns = is_cpp && filter.is_enabled("google-build-using-namespace");
   const bool do_goto = filter.is_enabled("cppcoreguidelines-avoid-goto");
 
@@ -2196,19 +2205,28 @@ void check_extra_token_rules(const SourceBuffer &buf,
       }
     }
 
-    /* 15. bugprone-suspicious-missing-comma: adjacent string literals inside `{ ... }` */
-    if (do_miss_comma && t.kind == EDG_TOK_STRING && i + 1 < n &&
-        toks[i + 1].kind == EDG_TOK_STRING && brace_depth > 0 &&
-        ((i > 0 && (toks[i - 1].kind == EDG_TOK_COMMA || toks[i - 1].kind == EDG_TOK_LBRACE)) ||
-         (i + 2 < n && (toks[i + 2].kind == EDG_TOK_COMMA || toks[i + 2].kind == EDG_TOK_RBRACE)))) {
-      /* Only flag when on different lines or inside a comma-separated list */
-      if (i + 2 < n && (toks[i + 2].kind == EDG_TOK_COMMA || toks[i + 2].kind == EDG_TOK_RBRACE) &&
-          i > 0 && (toks[i - 1].kind == EDG_TOK_COMMA || toks[i - 1].kind == EDG_TOK_LBRACE) &&
-          list_elements(toks, i) >= 5) {
-        Diagnostic d{buf.path, toks[i].line, toks[i].col,
-                     "bugprone-suspicious-missing-comma",
-                     "suspicious string literal, probably missing a comma", {}, false};
-        out.push_back(std::move(d));
+    /* 15. bugprone-suspicious-missing-comma: in a long list of strings, the few
+       elements that are several literals. */
+    if (do_miss_comma && t.kind == EDG_TOK_LBRACE) {
+      const size_t close = find_matching(toks, i);
+      std::vector<std::pair<size_t, size_t>> parts; /* first token, token count */
+      bool strings = close != std::string::npos;
+      for (size_t k = i + 1; strings && k < close;) {
+        const size_t from = k;
+        while (k < close && toks[k].kind == EDG_TOK_STRING) ++k;
+        strings = k > from && (k == close || toks[k].kind == EDG_TOK_COMMA);
+        parts.push_back({from, k - from});
+        ++k;
+      }
+      size_t joined = 0;
+      for (const auto &p : parts) joined += p.second > 1;
+      if (strings && parts.size() >= comma_size && joined != 0 && joined != parts.size() &&
+          static_cast<double>(joined) / parts.size() <= comma_ratio) {
+        for (const auto &p : parts) {
+          if (p.second <= 1 || p.second >= comma_tokens) continue;
+          out.push_back({buf.path, toks[p.first].line, toks[p.first].col, "bugprone-suspicious-missing-comma",
+                         "suspicious string literal, probably missing a comma", {}, false});
+        }
       }
     }
 
@@ -3221,6 +3239,9 @@ void check_wave4_rules(const SourceBuffer &buf,
   bool do_shrink = is_cpp && filter.is_enabled("modernize-shrink-to-fit");
   bool do_unary_sa = is_cpp && filter.is_enabled("modernize-unary-static-assert");
   bool do_use_noexc = is_cpp && filter.is_enabled("modernize-use-noexcept");
+  const std::string noexcept_macro =
+      do_use_noexc ? option_string("modernize-use-noexcept", "ReplacementString", "") : std::string();
+  const bool noexcept_false = option_bool("modernize-use-noexcept", "UseNoexceptFalse", true);
   bool do_scoped_lk = is_cpp && filter.is_enabled("modernize-use-scoped-lock");
   bool do_uncaught = is_cpp && filter.is_enabled("modernize-use-uncaught-exceptions");
   bool do_build_ns = is_cpp && filter.is_enabled("google-build-namespaces");
@@ -3508,15 +3529,54 @@ void check_wave4_rules(const SourceBuffer &buf,
       }
     }
 
-    /* 9. modernize-use-noexcept: `throw()` -> `noexcept` */
-    if (do_use_noexc && t.is_id("throw") && i + 2 < n &&
-        toks[i + 1].kind == EDG_TOK_LPAREN && toks[i + 2].kind == EDG_TOK_RPAREN &&
-        i > 0 && (toks[i - 1].kind == EDG_TOK_RPAREN || toks[i - 1].is_id("const") ||
-                  toks[i - 1].is_id("volatile") || toks[i - 1].is_id("override"))) {
-      size_t end_off = toks[i + 2].offset + toks[i + 2].len;
-      out.push_back({buf.path, t.line, t.col, "modernize-use-noexcept",
-                     "dynamic exception specification 'throw()' is deprecated; consider using 'noexcept' instead",
-                     {{t.offset, end_off - t.offset, "noexcept"}}, false});
+    /* 9. modernize-use-noexcept: `throw()` and `throw(T)` as a specification. */
+    if (do_use_noexc && t.is_id("throw") && i + 2 < n && toks[i + 1].kind == EDG_TOK_LPAREN && i > 0 &&
+        (toks[i - 1].kind == EDG_TOK_RPAREN || toks[i - 1].is_id("const") ||
+         toks[i - 1].is_id("volatile") || toks[i - 1].is_id("override"))) {
+      const size_t rp = find_matching(toks, i + 1);
+      /* A throw expression is followed by no body, `;`, `=` or `override`. */
+      const bool spec = rp != std::string::npos && rp + 1 < n &&
+                        (rp == i + 2 || toks[rp + 1].kind == EDG_TOK_LBRACE || toks[rp + 1].kind == EDG_TOK_SEMI ||
+                         toks[rp + 1].kind == EDG_TOK_ASSIGN);
+      /* `if (c) throw (e);` is no specification. */
+      bool expression = false;
+      if (spec && rp != i + 2 && toks[i - 1].kind == EDG_TOK_RPAREN) {
+        int depth = 0;
+        for (size_t k = i; k-- > 0;) {
+          if (toks[k].kind == EDG_TOK_RPAREN) ++depth;
+          else if (toks[k].kind == EDG_TOK_LPAREN && --depth == 0) {
+            expression = k > 0 && (toks[k - 1].is_id("if") || toks[k - 1].is_id("while") ||
+                                   toks[k - 1].is_id("for") || toks[k - 1].is_id("switch"));
+            break;
+          }
+        }
+      }
+      if (spec && !expression) {
+        const size_t end_off = toks[rp].offset + toks[rp].len;
+        const std::string written = buf.text.substr(t.offset, end_off - t.offset);
+        /* A destructor or `operator delete` is noexcept unless it says not. */
+        bool releases = false;
+        for (size_t k = i; k-- > 0 && toks[k].kind != EDG_TOK_SEMI && toks[k].kind != EDG_TOK_LBRACE &&
+                           toks[k].kind != EDG_TOK_RBRACE;) {
+          releases |= toks[k].text == "~" || toks[k].is_id("delete");
+        }
+        std::string instead, fix;
+        if (rp == i + 2) {
+          fix = noexcept_macro.empty() ? "noexcept" : noexcept_macro;
+          instead = "using '" + fix + "'";
+        } else if (noexcept_macro.empty() && (releases || noexcept_false)) {
+          fix = "noexcept(false)";
+          instead = "using '" + fix + "'";
+        } else {
+          instead = "removing it";
+        }
+        Diagnostic d{buf.path, t.line, t.col, "modernize-use-noexcept",
+                     "dynamic exception specification '" + written + "' is deprecated; consider " + instead +
+                         " instead",
+                     {}, false};
+        d.fixes.push_back({t.offset, end_off - t.offset, fix});
+        out.push_back(std::move(d));
+      }
     }
 
     /* 10. modernize-use-scoped-lock: a lock_guard variable, or an alias of the
@@ -4092,6 +4152,7 @@ void check_wave5_rules(const SourceBuffer &buf,
   const bool do_nested = filter.is_enabled("readability-avoid-nested-conditional-operator");
   const bool do_uncond_pp = filter.is_enabled("readability-avoid-unconditional-preprocessor-if");
   const bool do_void_ret = filter.is_enabled("readability-avoid-return-with-void-value");
+  const bool void_ret_strict = option_bool("readability-avoid-return-with-void-value", "StrictMode", true);
   const bool do_index = filter.is_enabled("readability-misplaced-array-index");
   const bool do_subscript = is_cpp && filter.is_enabled("readability-simplify-subscript-expr");
   const bool do_del_rel = is_cpp && filter.is_enabled("readability-uniqueptr-delete-release");
@@ -4369,7 +4430,9 @@ void check_wave5_rules(const SourceBuffer &buf,
             size_t close = find_matching(toks, body);
             if (close == std::string::npos) break;
             k = close;
-          } else if (id(k, "return") && kind(k + 1) != EDG_TOK_SEMI) {
+          } else if (id(k, "return") && kind(k + 1) != EDG_TOK_SEMI &&
+                     (void_ret_strict || kind(k - 1) == EDG_TOK_LBRACE || kind(k - 1) == EDG_TOK_RBRACE ||
+                      kind(k - 1) == EDG_TOK_SEMI)) {
             report(toks[k], "readability-avoid-return-with-void-value",
                    "return statement within a void function should not have a specified return value");
           }
@@ -4789,6 +4852,8 @@ void check_wave7_rules(const SourceBuffer &buf, const std::vector<Tok> &toks, bo
   const bool do_concise = filter.is_enabled("readability-use-concise-preprocessor-directives");
   const bool do_lambda = is_cpp && filter.is_enabled("readability-redundant-lambda-parameter-list");
   const bool do_parens = filter.is_enabled("readability-redundant-parentheses");
+  const std::vector<std::string> parens_allowed =
+      option_list("readability-redundant-parentheses", "AllowedDecls", "std::max;std::min");
   const bool do_nested = filter.is_enabled("readability-redundant-nested-if");
   const bool do_ifelse = filter.is_enabled("readability-inconsistent-ifelse-braces");
   const bool do_redecl = filter.is_enabled("readability-redundant-declaration");
@@ -5059,7 +5124,7 @@ void check_wave7_rules(const SourceBuffer &buf, const std::vector<Tok> &toks, bo
       for (size_t k = 1; closed && k <= depth; ++k) closed = kind(j + k) == EDG_TOK_RPAREN;
       const size_t after = j + depth + 1;
       if (closed && !is_word(after) && kind(after) != EDG_TOK_LPAREN &&
-          kind(after) != EDG_TOK_LBRACE) {
+          kind(after) != EDG_TOK_LBRACE && !names_any(parens_allowed, toks[j].text)) {
         report(t, "readability-redundant-parentheses", "redundant parentheses around expression");
       }
     }

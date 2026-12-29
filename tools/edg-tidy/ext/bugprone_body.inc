@@ -1251,7 +1251,25 @@ struct BodyChecks : Visitor {
 
   void stmt(a_statement_ptr s) override {
     switch (s->kind) {
-      case stmk_if:
+      case stmk_if: {
+        a_statement_ptr other = s->variant.if_stmt.else_statement;
+        /* An `else if` is in a block no brace was written for. */
+        if (other != NULL && other->kind == stmk_block && other->variant.block.statements != NULL &&
+            other->variant.block.statements->next == NULL) {
+          a_statement_ptr only = other->variant.block.statements;
+          if (other->position.seq == 0 || (only->position.seq == other->position.seq &&
+                                           only->position.column == other->position.column)) {
+            other = only;
+          }
+        }
+        if (other != NULL && other->kind == stmk_if && other->variant.if_stmt.else_statement == NULL &&
+            edg_tidy_option_bool("bugprone-unhandled-code-paths", "WarnOnMissingElse", FALSE)) {
+          tidy_report(&other->position, "bugprone-unhandled-code-paths",
+                      "potentially uncovered codepath; add an ending else statement");
+        }
+        condition(s->expr);
+        break;
+      }
       case stmk_while:
       case stmk_end_test_while: condition(s->expr); break;
       case stmk_for:
