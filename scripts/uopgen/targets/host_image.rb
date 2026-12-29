@@ -873,7 +873,7 @@ module UopGen
         vs.each { |v| raise Error, "arithmetic on floats" if v.float || !image(v) || v.flat }
         both = (op == :sel ? vs[1..] : vs).map { |v| HostImage.float?(v.expr) }
         raise Error, "floats with integers" if both.uniq.size > 1
-        shape = vs.map(&:shape).max_by { |s| s.reduce(1, :*) }
+        shape = vs.map(&:shape).max_by { |s| [s.reduce(1, :*), s.size] } # (of one element: not the rank of a number)
         fits = ->(v) { v.expr.op == :const || (v.expr.op == :coef && [2, 3].all? { |a| v.shape[a] == (a == v.expr.arg.axis ? shape[a] : 1) }) }
         vs.each { |v| raise Error, "#{v.shape} with #{shape}" unless v.shape == shape || fits.(v) }
         es = vs.map(&:expr)

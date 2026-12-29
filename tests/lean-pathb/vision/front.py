@@ -472,6 +472,9 @@ def commands():
                   "colorlevels=bimin=0.261:romin=0.338:gimax=0.774", "-vf", "", (39, 45)))
     # one row of colours has the shape of a plane of 3 or 4 columns: the generated code once took it for that
     cases += [(f, c, "-vf", "", (40, 1)) for f, c in (("rgb24", "negate"), ("rgb24", "histeq"), ("rgba", "hflip"), ("bgr24", "datascope=s=40x1"))]
+    # one pixel: all operands of an addition had one element, and the result the shape of the number. A waveform of rows that have
+    # at most one or two pixels of a value: a count that its range did not say, and no model had a cast from it
+    cases += [("gray", "negate", "-vf", "", (1, 1)), ("rgb24", "negate", "-vf", "", (1, 1)), ("gray", "waveform", "-vf", "", (40, 1)), ("gray", "waveform=display=overlay", "-vf", "", (40, 2))]
     # pp's deinterlacers: at heights of 6 or 7 past a multiple of 8 the library reads lines left over from the block before
     cases += [(f, f"pp={k}", "-vf", "", size) for k in ("li", "md", "fd", "lb", "l5", "ci") for f, size in (
         ("gray", (33, 16)), ("gray", (24, 22)), ("yuv420p", (48, 30)), ("yuv422p", (48, 23)), ("yuv440p", (19, 38)), ("gbrp", (27, 31)), ("yuv444p", (48, 68)))]
