@@ -1,3 +1,4 @@
+# frozen_string_literal: true
 # Local lifetime analysis for annotated Path B IR. Run with scripts/mrb.
 # --infer-loan-ends enables conservative last-use inference; default uses explicit ends.
 # --effects FILE adds trusted call-effects forms for functions the module does not describe.

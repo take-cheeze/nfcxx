@@ -37,7 +37,7 @@ if NFCXX_BORROWCK=0 $nfcxx "$cases/dangle.cpp" -o "$tmp/dangle_env" 2>"$tmp/err"
 else bad "NFCXX_BORROWCK=0"; cat "$tmp/err"; fi
 # NFCXX_BORROWCK_NOTES=1 names a checker that runs under CRuby.
 if NFCXX_BORROWCK_NOTES=1 NFCXX_MRB_BACKEND=auto $nfcxx -fborrowck -c "$cases/ok.cpp" -o "$tmp/note.o" 2>"$tmp/err"; then
-  if [ -n "$(ruby scripts/mrb.rb --which scripts/pathb-borrowck.rb)" ]; then
+  if [ -n "$(NFCXX_MRB_BACKEND=auto ruby scripts/mrb.rb --which scripts/pathb-borrowck.rb)" ]; then
     grep -q 'ran under CRuby' "$tmp/err" && bad "a CRuby note with a native checker" || ok "no CRuby note with a native checker"
   else
     grep -q 'ran under CRuby' "$tmp/err" && ok "a checker under CRuby is named" || { bad "no CRuby note"; cat "$tmp/err"; }
