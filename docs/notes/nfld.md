@@ -220,14 +220,20 @@ is an error.
   with no-operations. `--emit-relocs` keeps the `.L` labels that `%pcrel_lo` names.
 - `-static-pie` is untested: the cross C library has no `rcrt1.o`.
 
+**Relaxation** (one pass, only what the assembler marked `R_RISCV_RELAX`; `--no-relax` turns it off): a call becomes `c.j` or
+rv32's `c.jal` within its output section, else `jal`; with a script, a call into another section only if all the program's code
+could not push it out of reach. A thread variable within 2 KiB of `tp` needs no `lui` and `add`, and data within 2 KiB of `gp`
+no `lui` or `auipc` (not in PIE or shared libraries, with `--emit-relocs`, or with `--no-relax-gp`; `.sdata` and `.sbss` are
+placed beside each other for it). GNU ld goes over the code again and again, so it still finds a few more calls in a program
+of more than a megabyte.
+
 **rv32** (`-m elf32lriscv`, `scripts/nfld-elf32.rb`): static programs at fixed addresses. An object is widened to ELF64 as it is
 read and the output narrowed at the end, so the linking is riscv64's; a GOT slot stays 8 bytes, of which `lw` reads the low
 word. Left to another linker: shared libraries and PIE, general-dynamic TLS (`-fPIC` objects with thread-local variables),
 IFUNC, `-r`, `--emit-relocs`, `--gdb-index`, and compressed or separate debug sections.
 
 **Linker scripts** (`-T`) work for riscv64 and rv32, picolibc's `picolibc.ld` among them. Relaxation runs after the script's
-layout and lays it out again; with a script only calls within one output section are relaxed, as a section held at its address
-could otherwise move out of a `jal`'s reach. GNU ld also relaxes to `gp` and to compressed jumps, so its code is smaller.
+layout and lays it out again.
 
 `-z pack-relative-relocs` puts the relative relocations at even addresses in `.relr.dyn` (with the version
 `GLIBC_ABI_DT_RELR` needed of `libc.so`); a `libc.so` that does not define that version keeps them in `.rela.dyn`. The

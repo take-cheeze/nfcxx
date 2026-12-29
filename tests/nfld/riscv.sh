@@ -350,5 +350,39 @@ for flags in "-march=rv32gc -mabi=ilp32d" "-march=rv64gc -mabi=lp64d -mcmodel=me
   done
 done
 
+# relaxation: data within gp's reach and beyond it, thread variables near tp and far from it, calls that become c.j, c.jal
+# or jal. The programs have to say what GNU ld's say, with code about as small.
+{
+  echo 'void print(int);'
+  for i in $(seq 0 199); do
+    case $((i % 5)) in
+      0) echo "int v$i = $i; static int use$i(int x) { v$i += x; return v$i; }" ;;
+      1) echo "char v$i = 3; static int use$i(int x) { return v$i + x; }" ;;
+      2) echo "static long long v$i[$((i % 7 + 1))] = {$i}; static int use$i(int x) { v$i[x % $((i % 7 + 1))] += 3; return (int)v$i[0]; }" ;;
+      3) echo "__thread int v$i = $i; static int use$i(int x) { v$i += x; return v$i; }" ;;
+      4) echo "__thread char v$i[$((i * 3 + 100))]; static int use$i(int x) { v$i[7] = x; return v$i[7] + v$i[x]; }" ;;
+    esac
+    echo "__attribute__((noinline)) int call$i(int x) { return use$i(x); }"
+  done
+  printf 'int main(void) { volatile int one = 1; int t = 0; '
+  for i in $(seq 0 199); do printf 't += call%s(one); ' "$i"; done
+  echo 'print(t); return 0; }'
+} > relax.c
+text_size() { $cross-size -A "$1" | awk '$1 == ".text" { print $2 }'; }
+for flags in "-march=rv32gc -mabi=ilp32d -O2" "-march=rv32imac -mabi=ilp32 -Os -mcmodel=medany" "-march=rv32gc -mabi=ilp32d -O2 -msmall-data-limit=64"; do
+  # shellcheck disable=SC2086
+  $cross-gcc $flags $rv32 -c start32.c relax.c && $cross-gcc $flags $rv32 start32.o relax.o -o gnu &&
+    $cross-gcc $flags $rv32 "${nfld[@]}" start32.o relax.o -o new && $cross-gcc $flags $rv32 "${nfld[@]}" start32.o relax.o -o nogp -Wl,--no-relax-gp ||
+    { bad "rv32 relax $flags: link"; continue; }
+  want=$(qemu-riscv32 ./gnu)
+  says "rv32 relax $flags" "$want" qemu-riscv32 ./new
+  says "rv32 relax $flags --no-relax-gp" "$want" qemu-riscv32 ./nogp
+  [ "$(text_size new)" -le $(($(text_size gnu) + 64)) ] && [ "$(text_size nogp)" -gt "$(text_size new)" ] && ok ||
+    bad "rv32 relax $flags: .text $(text_size new), GNU ld $(text_size gnu), --no-relax-gp $(text_size nogp)"
+done
+$cross-objdump -d new | grep -q 'jal.*<call' && $cross-objdump -d --no-show-raw-insn -M no-aliases new | grep -q 'c\.jal' && ok || bad "rv32: relax: c.jal"
+sed 's/^void print(int);$/#include <stdio.h>\nstatic void print(int t) { printf("%d\\n", t); }/' relax.c > relax64.c
+same_riscv "relax -O2" gcc -O2 relax64.c
+
 echo "nfld riscv: $pass passed, $fail failed"
 [ "$fail" = 0 ]

@@ -96,21 +96,45 @@ module Nfld
             gone << total
           end
         elsif !short.nil? && short.key?(k)
-          # auipc rs, hi; jalr rd, lo(rs) -> jal rd, target
-          rd = (@data.getbyte(s.pos + off + 4) >> 7) | (@data.getbyte(s.pos + off + 5) & 15) << 1
+          what, base, info, addend = short[k]
           text << @data.byteslice(s.pos + from, off - from)
-          text << [0x6f | rd << 7].pack("V")
-          from = off + 8
-          places << off + 4
-          total += 4
-          gone << total
-          rels[k + 1] = rels[k + 1] >> 32 << 32 | 17
+          kept = 0 # (of the instruction, or of the call's two)
+          case what
+          when :drop
+            old = @data.getbyte(s.pos + off) & 3 == 3 ? 4 : 2
+            rels[k + 1] = rels[k + 1] >> 32 << 32
+          when :base # (the register an address is taken from)
+            old = 4
+            kept = 4
+            text << [@data.byteslice(s.pos + off, 4).unpack1("V") & ~0xf8000 | base << 15].pack("V")
+            rels[k + 1] = info
+            rels[k + 2] = addend
+          when :jal # auipc rs, hi; jalr rd, lo(rs) -> jal rd, target
+            old = 8
+            kept = 4
+            text << [0x6f | riscv_rd(s, off + 4) << 7].pack("V")
+            rels[k + 1] = rels[k + 1] >> 32 << 32 | 17
+          else # c.j, c.jal
+            old = 8
+            kept = 2
+            text << [what == :cj ? 0xa001 : 0x2001].pack("v")
+            rels[k + 1] = rels[k + 1] >> 32 << 32 | 45
+          end
+          from = off + old
+          if kept < old
+            places << off + kept
+            total += old - kept
+            gone << total
+          end
         end
         k += 3
       end
       text << @data.byteslice(s.pos + from, s.size - from)
       [places, gone, total, text]
     end
+
+    # The register that the instruction of 4 bytes at `at` of s writes
+    def riscv_rd(s, at) = (@data.getbyte(s.pos + at) >> 7) | (@data.getbyte(s.pos + at + 1) & 15) << 1
 
     # Where the byte at `at` went
     def riscv_place(cut, at)
@@ -173,31 +197,25 @@ module Nfld
     # RELATIVE, DTPMOD64, DTPOFF64, TPOFF64, IRELATIVE
     RISCV_DYNAMIC = { 1 => 2, 5 => 4, 6 => 2, 7 => 5, 8 => 3, 16 => 7, 17 => 9, 18 => 11, 37 => 58 }.freeze
 
-    # With every address known once, the calls that a jal reaches are shortened and the padding is cut; the symbols move with
-    # their bytes, and the caller lays out again. A distance only gets shorter by this, but for what an alignment rounds: hence
-    # the margin below jal's 1 MiB.
+    # With every address known once, what the program's own addresses and distances allow is shortened and the padding is cut;
+    # the symbols move with their bytes, and the caller lays out again. Only what the assembler marked with R_RISCV_RELAX is
+    # changed, in one pass, as a section's R_RISCV_ALIGN is used up by it:
+    #   a call's auipc and jalr     -> c.j, c.jal (rv32) within the output section, else jal
+    #   lui %tprel_hi, add %tprel_add -> nothing, the %tprel_lo then from tp: a variable within 2 KiB of it
+    #   lui %hi, auipc %pcrel_hi    -> nothing, the %lo then from gp: data within 2 KiB of it, in a program that stays in place
+    # What moves apart by a later layout does so by what an alignment rounds: hence the margins. A distance that no longer fits
+    # is an error when it is written, not a wrong address.
     def riscv_relax
       moved = {} # by section: its cut
+      gp = riscv_relax_gp
+      code = 0 # (no call gets longer by more than all the code there is, in whatever sections a script holds)
       @objects.each do |obj|
-        calls = {}
-        obj.sections.each_with_index do |s, i|
-          next if !@o.relax || s.nil? || s.out.nil? || !s.live || s.rela.nil? || s.flags & SHF_EXEC == 0
-          rels = relocations(s)
-          k = 0
-          while k + 3 < rels.size
-            type = rels[k + 1] & 0xffffffff
-            if (type == 18 || type == 19) && rels[k + 4] & 0xffffffff == 51 && rels[k + 3] == rels[k]
-              sym = obj.symbol(rels[k + 1] >> 32)
-              # (a script may hold a section at its address: a call into another one can then get longer as code goes)
-              unless (sym.kind < WEAK && sym.plt < 0) || (!@o.scripts.empty? && sym.section&.out != s.out)
-                v = target(sym) + rels[k + 2] - (s.addr + rels[k])
-                (calls[i] ||= {})[k] = true if v > -0xfe000 && v < 0xfe000
-              end
-            end
-            k += 3
-          end
-        end
-        obj.riscv_shrink(calls).each { |i, cut| moved[obj.sections[i]] = cut }
+        obj.sections.each { |s| code += s.size if !s.nil? && s.live && s.flags & SHF_EXEC != 0 }
+      end
+      @objects.each do |obj|
+        actions = {}
+        riscv_actions(obj, gp, code, actions) if @o.relax
+        obj.riscv_shrink(actions).each { |i, cut| moved[obj.sections[i]] = cut }
         obj.symbols.each_with_index { |sym, i| riscv_moved(obj, sym, moved) if i < obj.first_global && !sym.nil? }
       end
       @globals.each_value { |sym| riscv_moved(sym.obj, sym, moved) }
@@ -206,6 +224,131 @@ module Nfld
         next if sym.nil? || sym.type != STT_SECTION || !moved.key?(sym.section)
         row[4] = sym.obj.riscv_place(moved[sym.section], row[4])
       end
+    end
+
+    # gp's value when data may be addressed from it: a program at its place, whose start-up code uses the name (and so sets gp)
+    def riscv_relax_gp
+      sym = @globals["__global_pointer$"]
+      return nil if !@o.relax || !@o.relax_gp || @o.emit_relocs || @pic || @shared || sym.nil?
+      return address(sym) if sym.kind >= WEAK
+      @o.scripts.empty? ? riscv_small_data + 0x800 : nil
+    end
+
+    def riscv_small_data
+      found = nil
+      [".sdata", ".sbss", ".data"].each do |name|
+        out = @by_name[name]
+        found = out if found.nil? && !out.nil? && !out.inputs.empty?
+      end
+      found.nil? ? @base : found.addr
+    end
+
+    def riscv_relaxed?(rels, k) = k + 3 < rels.size && rels[k + 4] & 0xffffffff == 51 && rels[k + 3] == rels[k]
+
+    # What changes in obj's code: by section number, by relocation (its index in the section's), [what, ...]. A lui's symbol
+    # changes only if every %hi and %lo of it in the object can, as nothing says which belongs to which.
+    def riscv_actions(obj, gp, code, actions)
+      luis = [] # [section, relocation, symbol's number, ...]
+      kept = {} # (symbols that stay as they are)
+      obj.sections.each_with_index do |s, i|
+        next if s.nil? || s.out.nil? || !s.live || s.rela.nil? || s.flags & SHF_EXEC == 0
+        rels = relocations(s)
+        autos = {} # (a %pcrel_hi's place -> its relocation and those of its %pcrel_lo)
+        k = 0
+        while k < rels.size
+          type = rels[k + 1] & 0xffffffff
+          case type
+          when 18, 19 then riscv_call_action(obj, s, i, rels, k, code, actions) if riscv_relaxed?(rels, k)
+          when 23
+            sym = obj.symbol(rels[k + 1] >> 32)
+            autos[rels[k]] = [k] if riscv_relaxed?(rels, k) && riscv_near_gp?(sym, rels[k + 2], gp)
+          when 26, 27, 28, 29, 30, 31, 32
+            number = rels[k + 1] >> 32
+            sym = obj.symbol(number)
+            ok = riscv_relaxed?(rels, k) && (type < 29 ? riscv_near_gp?(sym, rels[k + 2], gp) : riscv_near_tp?(sym, rels[k + 2]))
+            tag = 2 * number + (type < 29 ? 0 : 1)
+            if ok then luis << s << i << k << tag
+            else kept[tag] = true
+            end
+          end
+          k += 3
+        end
+        riscv_pcrel_actions(obj, s, i, rels, autos, actions) unless autos.empty?
+      end
+      n = 0
+      while n < luis.size
+        s = luis[n]
+        i = luis[n + 1]
+        k = luis[n + 2]
+        tag = luis[n + 3]
+        n += 4
+        next if kept.key?(tag)
+        rels = relocations(s)
+        type = rels[k + 1] & 0xffffffff
+        (actions[i] ||= {})[k] =
+          case type
+          when 26, 29, 32 then [:drop]
+          when 30, 31 then [:base, 4, rels[k + 1], rels[k + 2]] # (tp)
+          else [:base, 3, rels[k + 1] >> 32 << 32 | (type == 27 ? 47 : 48), rels[k + 2]] # (gp)
+          end
+      end
+    end
+
+    # The %pcrel_lo that name an auipc's label go to gp with it, when all of them may change
+    def riscv_pcrel_actions(obj, s, i, rels, autos, actions)
+      k = 0
+      while k < rels.size
+        type = rels[k + 1] & 0xffffffff
+        if type == 24 || type == 25
+          label = obj.symbol(rels[k + 1] >> 32)
+          list = label.section.equal?(s) ? autos[label.value] : nil
+          unless list.nil?
+            if riscv_relaxed?(rels, k) then list << k
+            else list[0] = nil
+            end
+          end
+        end
+        k += 3
+      end
+      autos.each_value do |list|
+        hi = list[0]
+        next if hi.nil? || list.size < 2
+        found = (actions[i] ||= {})
+        found[hi] = [:drop]
+        list.drop(1).each do |lo|
+          wire = rels[lo + 1] & 0xffffffff == 24 ? 47 : 48
+          found[lo] = [:base, 3, rels[hi + 1] >> 32 << 32 | wire, rels[hi + 2]]
+        end
+      end
+    end
+
+    def riscv_call_action(obj, s, i, rels, k, code, actions)
+      sym = obj.symbol(rels[k + 1] >> 32)
+      return if sym.kind < WEAK && sym.plt < 0
+      v = target(sym) + rels[k + 2] - (s.addr + rels[k])
+      same = sym.plt < 0 && !sym.section.nil? && sym.section.out == s.out
+      rd = obj.riscv_rd(s, rels[k] + 4)
+      reach = 0x800 - s.out.align - 4
+      if same && obj.elf_flags & 1 == 1 && v > -reach && v < reach && (rd == 0 || (rd == 1 && @rv32))
+        (actions[i] ||= {})[k] = [rd == 0 ? :cj : :cjal]
+      elsif v > -0xfe000 && v < 0xfe000 && (same || @o.scripts.empty? || v.abs + code < 0xfe000)
+        (actions[i] ||= {})[k] = [:jal]
+      end
+    end
+
+    def riscv_near_gp?(sym, addend, gp)
+      return false if gp.nil? || sym.kind < WEAK || sym.plt >= 0 || sym.section.nil? || sym.section.out.nil? || merged?(sym)
+      out = sym.section.out
+      return false if out.flags & (SHF_WRITE | SHF_ALLOC) != SHF_WRITE | SHF_ALLOC || out.flags & (SHF_EXEC | SHF_TLS) != 0
+      v = address(sym) + addend - gp
+      margin = out.align > 16 ? out.align : 16
+      v >= -0x800 + margin && v < 0x800 - margin
+    end
+
+    def riscv_near_tp?(sym, addend)
+      return false if @shared || sym.kind < WEAK || sym.section.nil? || sym.section.out.nil? || sym.section.out.flags & SHF_TLS == 0
+      v = address(sym) + addend - @tls_start
+      v >= -0x800 && v < 0x800
     end
 
     def riscv_moved(obj, sym, moved)
@@ -344,6 +487,10 @@ module Nfld
         riscv_half(out, at, 0xe003, (v >> 11 & 1) << 12 | (v >> 4 & 1) << 11 | (v >> 8 & 3) << 9 | (v >> 10 & 1) << 8 |
                                     (v >> 6 & 1) << 7 | (v >> 7 & 1) << 6 | (v >> 1 & 7) << 3 | (v >> 5 & 1) << 2)
       when 62, 63, 64, 65 then riscv_tlsdesc(out, at, type, sym, addend, place, s)
+      when 47, 48 # (nfld's own after riscv_relax: %lo from gp)
+        v = address(sym) + addend - address(@globals["__global_pointer$"])
+        fits(v, -0x800, 0x7ff, obj, s, sym, type)
+        type == 47 ? riscv_i(out, at, v) : riscv_s(out, at, v)
       when 52, 53 # SUB6, SET6: the low six bits of a byte
         old = out.getbyte(at)
         v = address(sym) + addend

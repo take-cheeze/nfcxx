@@ -607,7 +607,7 @@ module Nfld
                   :dynamic_lists, :list_binds, :excluded, :unresolved, :muldefs, :relocatable, :stack_size, :sysroot, :keep_boundaries,
                   :now, :textrel, :page, :image_base, :starts, :check_shlibs, :link_paths, :machine, :dependency_file, :option_files, :icf, :print_icf, :fix_843419, :fix_835769, :pack_relative,
                   :scripts, :entry_given, :check_sections
-    attr_accessor :elf32, :discard_all, :error_rwx, :spare_headers, :section_align, :start_stop_visibility
+    attr_accessor :relax_gp, :elf32, :discard_all, :error_rwx, :spare_headers, :section_align, :start_stop_visibility
 
     def initialize
       @out = "a.out"
@@ -620,6 +620,7 @@ module Nfld
       @pack_relative = false
       @relro = true
       @relax = true
+      @relax_gp = true
       @compress_debug = false
       @exec_stack = false
       @trace = false
@@ -763,6 +764,8 @@ module Nfld
       when "-S", "-strip-debug" then o.strip = 1 if o.strip == 0
       when "-relax" then o.relax = true
       when "-no-relax" then o.relax = false
+      when "-relax-gp" then o.relax_gp = true
+      when "-no-relax-gp" then o.relax_gp = false
       when "-eh-frame-hdr" then o.eh_hdr = true
       when "-no-eh-frame-hdr" then o.eh_hdr = false
       when "-t", "-trace" then o.trace = true
@@ -2307,6 +2310,10 @@ module Nfld
       r = { ".preinit_array" => 32, ".init_array" => 33, ".fini_array" => 34, ".ctors" => 35, ".dtors" => 36, ".data.rel.ro" => 37,
             ".dynamic" => 37 }[name]
       return r unless r.nil?
+      if @riscv # (the small data beside each other, where gp reaches it)
+        return 45 if name == ".sdata"
+        return 48 if name == ".sbss"
+      end
       type == SHT_NOBITS ? 50 : 40
     end
 
@@ -3266,8 +3273,7 @@ module Nfld
       end
       set.("__ehdr_start", @base) unless @o.magic
       if @riscv # (what gp is set to: nothing nfld writes is relative to it)
-        small = find.(".sdata") || find.(".sbss") || find.(".data")
-        set.("__global_pointer$", (small.nil? ? @base : small.addr) + 0x800)
+        set.("__global_pointer$", riscv_small_data + 0x800)
       end
       set.("__executable_start", @base)
       { "__rela_iplt" => ".rela.plt", "__preinit_array" => ".preinit_array", "__init_array" => ".init_array",
