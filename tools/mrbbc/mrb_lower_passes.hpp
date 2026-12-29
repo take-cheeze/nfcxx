@@ -1640,12 +1640,7 @@ bool const_rom_strings_kept(Shared &sh, const std::string &cname) {
   std::map<const mrb::Irep *, State> entry, any;  // a body's entry taint; the union of its points
   std::set<const mrb::Irep *> queue_set;
   std::vector<const mrb::Irep *> queue;
-  std::map<const mrb::Irep *, std::vector<mrb::Insn>> decoded;
-  auto insns_of = [&](const mrb::Irep *b) -> const std::vector<mrb::Insn> & {
-    auto it = decoded.find(b);
-    if (it == decoded.end()) it = decoded.emplace(b, decode_lowered(*b)).first;
-    return it->second;
-  };
+  auto insns_of = [&](const mrb::Irep *b) -> const std::vector<mrb::Insn> & { return decode_lowered(*b); };
   auto touch = [&](const mrb::Irep *b) {
     if (queue_set.insert(b).second) queue.push_back(b);
   };
@@ -1673,8 +1668,13 @@ bool const_rom_strings_kept(Shared &sh, const std::string &cname) {
     for (const mrb::Irep &c : b.reps) walk(c);
   };
   if (ok) walk(*sh.root);
+  // (BODY_NOTES: this runs once for each constant, so a body that reads no constant of a name with the bit and sends no
+  // const_get is not read again; neither line below does anything in one)
+  const std::uint64_t cname_note = name_note(cname), const_get_note = name_note("const_get");
   for (const mrb::Irep *b : all) {
     if (sh.pruned.count(b) != 0) continue;
+    const BodyNotes &notes = body_notes(*b);
+    if ((notes.consts & cname_note) == 0 && (notes.sends & const_get_note) == 0) continue;
     const std::vector<mrb::Insn> &ins = insns_of(b);
     for (std::size_t i = 0; i < ins.size(); ++i) {
       const mrb::Insn &in = ins[i];
@@ -1703,12 +1703,24 @@ bool const_rom_strings_kept(Shared &sh, const std::string &cname) {
   std::map<const mrb::Irep *, int> block_ret;
   std::map<const mrb::Irep *, const mrb::Irep *> block_creator;
   std::map<std::string, int> method_ret;
-  std::map<std::string, std::set<const mrb::Irep *>> senders;  // a name -> the bodies that send it
-  for (const mrb::Irep *b : all) {
-    for (const mrb::Insn &in : insns_of(b))
-      if (is_send(in.op))
-        senders[sym_at(*b, in.args[1], in.pc)].insert(b);
-  }
+  // a name -> the bodies that send it, found when a method of the name first returns a tainted value (BODY_NOTES: among
+  // the bodies whose sends have the name's bit)
+  std::map<std::string, std::set<const mrb::Irep *>> senders;
+  auto senders_of = [&](const std::string &name) -> const std::set<const mrb::Irep *> & {
+    const auto known = senders.find(name);
+    if (known != senders.end()) return known->second;
+    std::set<const mrb::Irep *> &found = senders[name];
+    const std::uint64_t note = name_note(name);
+    for (const mrb::Irep *b : all) {
+      if ((body_notes(*b).sends & note) == 0) continue;
+      for (const mrb::Insn &in : insns_of(b)) {
+        if (!is_send(in.op) || sym_at(*b, in.args[1], in.pc) != name) continue;
+        found.insert(b);
+        break;
+      }
+    }
+    return found;
+  };
   auto taint_params = [&](const mrb::Irep *body, int bits) {
     Params bp;
     if (!body_params(*body, bp) || bp.rest != 0 || bp.kd != 0) return false;
@@ -1809,7 +1821,7 @@ bool const_rom_strings_kept(Shared &sh, const std::string &cname) {
                   int &r = method_ret[mn->second];
                   if ((r | t(a)) != r) {
                     r |= t(a);
-                    for (const mrb::Irep *s2 : senders[mn->second]) touch(s2);
+                    for (const mrb::Irep *s2 : senders_of(mn->second)) touch(s2);
                   }
                 } else if (!returns) {
                   // (the send the block was given to takes it: see the SEND case)
@@ -5516,7 +5528,7 @@ int recv_direct_target(const Shared &sh, const std::string &scope, const std::st
 // A send whose explicit receiver the type facts prove an instance of a class binds to that class's one method of the name
 // (recv_direct_target); a new of a class object the facts prove (no new of the program's own) binds its initialize, the one
 // method of initialize on the class's chain (unique_method_on). Only sends with no block and no keyword arguments.
-void recv_direct_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const std::map<std::uint32_t, int> &facts) {
+void recv_direct_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const RegFacts &facts) {
   c.recv_pc = SIZE_MAX;
   c.recv_m = -1;
   c.new_pc = SIZE_MAX;
@@ -5582,7 +5594,7 @@ void recv_direct_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const st
 //  - instance_of?(C): false under the same condition as the false of is_a? (the object's class is C1 or below it).
 // The send must be the program's own builtin: no def, alias, native, accessor or dispatch of the name, and no
 // rebinding of a class or method at run time (sh.direct_disabled, type_class_prepare's list).
-int freeze_fold_answer(const Shared &sh, const mrb::Irep &irep, const mrb::Insn &in, const std::map<std::uint32_t, int> &facts) {
+int freeze_fold_answer(const Shared &sh, const mrb::Irep &irep, const mrb::Insn &in, const RegFacts &facts) {
   if (g_module_mode || facts.empty() || sh.direct_disabled) return -1;
   const bool self = in.op == mrb::OP_SSEND || in.op == mrb::OP_SSEND0;
   if (!(self || in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0)) return -1;
@@ -5868,7 +5880,7 @@ void emit_case_answer(Ctx &c, const CaseLitSite &site, const std::string &dst, c
 
 // EXACT_CORE_ARMS (bc2cpp exact_core_arms): push or << on a kTyArr receiver (an ARRAY literal, exactly Array in a closed
 // world where no program can subclass it into another class) takes the builtin with no tag test; see name_is_builtin_only.
-void exact_core_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const std::map<std::uint32_t, int> &facts) {
+void exact_core_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const RegFacts &facts) {
   c.exact_arr_pc = SIZE_MAX;
   if (in.op != mrb::OP_SEND || in.args.at(1) >= c.irep.syms.size()) return;
   const unsigned n = in.args.at(2) & 0x0f, k = in.args.at(2) >> 4;
@@ -5891,10 +5903,10 @@ void exact_core_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const std
 // guarded by a class test of the row's owner (emitted by lower_send, NATIVE_WRAPPER; c.typed_guard), and a receiver of any
 // other class takes the dispatch. An exact instance (the result of a `new` the program's own `new` and `allocate` never
 // touch, ty_inst_x) names its class exactly, so the table's owner must be that class.
-void untyped_direct_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const std::map<std::uint32_t, int> &facts,
+void untyped_direct_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const RegFacts &facts,
                             const std::string &name, unsigned n);
 
-void typed_direct_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const std::map<std::uint32_t, int> &facts) {
+void typed_direct_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const RegFacts &facts) {
   c.typed_pc = SIZE_MAX;
   c.typed_guard.clear();
   if (g_typed_natives == nullptr) return;
@@ -5959,7 +5971,7 @@ void typed_direct_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const s
 // Float argument (one may be held unboxed); a derived row (typed: its mrb_get_args format's types) takes each argument whose
 // fact is its parameter's type (small Integer, Float or bool), and dispatches otherwise. The name is the table's alone
 // (name_is_builtin_only), as for a typed row.
-void untyped_direct_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const std::map<std::uint32_t, int> &facts,
+void untyped_direct_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const RegFacts &facts,
                             const std::string &name, unsigned n) {
   if (g_untyped_natives == nullptr) return;
   const auto rf = facts.find(in.args.at(0));

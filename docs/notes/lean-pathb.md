@@ -164,8 +164,11 @@ complementary: ub for statically-small shapes, the C-tier for dynamically-hot on
   (`greet "world"`: prints `hello, world`; `hi`: prints without newline).
   Monad instances compile or erase; `liftM`/composed lifts refuse by name
   (projected bind closures need Lean's typeclass-method representation), as do
-  `getStdout`/streams and other actions; `println`/`print` of non-Strings panic
-  at runtime. `IO.sleep ms` (saturated direct extern or unsaturated pap of
+  `getStdout`/streams and other actions. `println`/`eprintln`/`print` of a value
+  that is not a String apply its `ToString` instance first (`shownSlot` in the
+  exporter: the instance is a closure `α → String`); the runtime takes Strings
+  only and panics on anything else, since a Bool, a Unit and a small Nat are the
+  same word (`tests/lean-pathb/diff/run.sh` compares with Lean's own output). `IO.sleep ms` (saturated direct extern or unsaturated pap of
   `leanrt_io_sleep`, nanosleep with EINTR retry) works; verified by
   `lower/iosleep` (sleeps ~50 ms for 50). Over-applied consts lower to pap+apply.
 - **Chars and String.push**: a Char is its UInt32 codepoint (small Nat). `Char.ofNatAux n h`
