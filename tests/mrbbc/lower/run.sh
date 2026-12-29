@@ -1421,7 +1421,7 @@ if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ body_notes == $MRBBC_LOWER_ONLY ]]; then
 fi
 # CONST_ROM's Strings (const_rom_strings_kept): in lower/const_rom_strings.rb three frozen literals hold Strings the program
 # only reads (EXTS and DIRS through `first` and `last` too), so their constants' nodes (mrbbc_crom) point at static objects
-# (mrbbc_cobjN), and eight hold Strings it changes (three of them through what `first` and `last` give), so they are the
+# (mrbbc_cobjN), and seven hold Strings it changes (two of them through what `first` and `last` give), so they are the
 # heap's. With one more line that changes a String of EXTS, two are static; with --no-const-rom or
 # as a module, none is (a count of 0 by default would mean the test no longer reaches the static path). --no-def-rom leaves
 # the constants static and takes the static method tables (mrbbc_dromN) away. Each static object is made once: a constant
@@ -1449,6 +1449,28 @@ if { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ const_rom_strings == $MRBBC_LOWER_ONLY
   if [ "$kept" != 3 ] || [ "$changed" != 2 ] || [ "$off" != 0 ] || [ "$mod" != 0 ] || [ ! -s "$work/crs_off.ir" ] || [ ! -s "$work/crs_mod.ir" ] ||
      [ "$nodef" != 3 ] || [ "$drom" = 0 ] || [ "$drom_off" != 0 ] || [ "$objs" = 0 ] || [ "$orphans" != 0 ]; then
     echo "FAIL const_rom_strings: $kept constants are static objects (3 expected: DIRS, EXTS, NAMES), $changed with a String of EXTS changed (2 expected), $off lines of static constants with --no-const-rom and $mod as a module (0 expected); $drom lines of static method tables (more than 0 expected), $drom_off with --no-def-rom (0 expected, and $nodef static constants, 3 expected); $orphans static objects that nothing points at (0 expected; const_rom_objects.rb has $objs static constants, more than 0 expected)"
+    fail=1
+  fi
+fi
+# The nested values of const_rom_strings_kept: in lower/const_rom_strings_nested.rb six constants are only read through values that
+# hold their Strings (a slice, a partition, an Array that holds the constant, pairs), so they are static; a String of each
+# of the others is changed through such a value (the test's output shows the change: a static one would be written in
+# read-only memory). With one more line that changes a String of K_PART through its partition, five are static; with
+# --no-const-rom or as a module, none is.
+if { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ const_rom_strings_nested == $MRBBC_LOWER_ONLY ]]; } && [ "$VALUE" = 8 ] && [ "$TARGET" = host ]; then
+  { sed '$d' "$dir/const_rom_strings_nested.rb"; echo 'Nest::K_PART.partition { |s| s.size > 1 }[0][0] << "?"'; tail -n 1 "$dir/const_rom_strings_nested.rb"; } > "$work/crn_changed.rb"
+  mrbc -o "$work/crn.rite" "$dir/const_rom_strings_nested.rb" > /dev/null 2>&1
+  mrbc -o "$work/crn_changed.rite" "$work/crn_changed.rb" > /dev/null 2>&1
+  "$work/lower" --value="$VALUE" "$work/crn.rite" > "$work/crn.ir" 2> /dev/null
+  "$work/lower" --value="$VALUE" "$work/crn_changed.rite" > "$work/crn_changed.ir" 2> /dev/null
+  "$work/lower" --value="$VALUE" --no-const-rom "$work/crn.rite" > "$work/crn_off.ir" 2> /dev/null
+  "$work/lower" --value="$VALUE" --module=100,100 "$work/crn.rite" > "$work/crn_mod.ir" 2> /dev/null
+  kept=$(crs_static "$work/crn.ir")
+  changed=$(crs_static "$work/crn_changed.ir")
+  off=$(grep -c 'mrbbc_cobj\|mrbbc_crom' "$work/crn_off.ir")
+  mod=$(grep -c 'mrbbc_cobj\|mrbbc_crom' "$work/crn_mod.ir")
+  if [ "$kept" != 6 ] || [ "$changed" != 5 ] || [ "$off" != 0 ] || [ "$mod" != 0 ] || [ ! -s "$work/crn_off.ir" ] || [ ! -s "$work/crn_mod.ir" ]; then
+    echo "FAIL const_rom_strings_nested: $kept constants are static objects (6 expected: the K_ ones), $changed with a String of K_PART changed through its partition (5 expected), $off lines of static constants with --no-const-rom and $mod as a module (0 expected)"
     fail=1
   fi
 fi

@@ -4473,10 +4473,31 @@ microcontroller), linked into the class's lists in place instead of being built 
   lowering proves (`const_rom_strings_kept`, a taint of the constant's reads over the closed world) that no write reaches
   them. The literal is still made; `mrbbc_setconst_rom` takes the static object only when the two are the same, and gives
   the register the static one, the literal's only other holder.
-  In that taint an index gives an element; `first` and `last` give an element and a new Array at once (`first(n)`, a
-  Hash's pair), so a String method on their value refuses, except with no argument and no block on a read of an Array
-  constant itself (`CONST.first.upcase`), which gives an element as `CONST[0]` does. The answer is by name and kind (an
-  Array and a Hash of one name are asked apart). `tests/mrbbc/lower/const_rom_strings.rb` has both sides.
+  That taint gives each value a set of four kinds, and a value of several kinds must be allowed as each: a *flat container*
+  (the constant; an Array whose items are its Strings), an *element* (one of the Strings), a *deep container* (its items
+  may be containers of the Strings too: a `partition`, `zip`, `each_slice`, `each_cons`, `group_by` or `product`, an
+  Enumerator, a Hash's `to_a`, an Array or Hash literal that holds a tainted container, any Hash made from tainted values,
+  what a `map` whose block gives a container makes) and a *holder* (what a builtin made from a tainted argument: it may
+  be the argument or keep it). An item of a flat Array is an element, of a Hash an element or a pair, of a deep container
+  or a holder anything; an index, `fetch`, `at`, `dig`, `first`, `last`, `min`, `max`, `find`, a destructuring (refused)
+  and the block parameters of an iteration give items, so a value read out of a nested one is still followed
+  (`CONST.partition { ... }[1][0] << "!"` and `[CONST][0][0] << "!"` answer no). An index that is not a literal Integer,
+  Symbol or String may be a Range, so `CONST[i]` is an element or a part of the Array; `first(n)` likewise. A block's
+  value goes to the send that took the block (`[1].map { CONST }`, a `break`'s value, a block's `return` to its method),
+  a method's value to every send of its name, of its aliases, of a send by name and of a `&:name` block, and to a
+  `super` in a method of that name; a local a block writes is tainted at every point of its body. An element may go to
+  the String methods that make a new value (with a block `each_char`, `scan` and the like give the receiver back, and
+  `+str` is the String itself); a method only Strings have is taken on a value that may be a container too (a container
+  raises), and one only containers have on a value that may be an element. Anything the classification does not know
+  answers no: an unknown method, a store (an instance variable, a global, `[]=`, `<<`, `push`, a method ending in `!` or
+  `=`), a Range of tainted ends, a lambda's value, a block's value given to a program method, a `yield`, a `value[x]`
+  with a tainted index when the program may hold a Proc, a method object, an operator the program defines that returns
+  a tainted value. Once a tainted value is an argument of a builtin that may look it up (`h[x]`, `dig`), the block of
+  every `new` has tainted parameters (a Hash's default block takes the key); once one is an argument of a builtin that
+  may compare it with other values (`include?`, a Hash lookup), the first parameter of the program's `==`, `eql?`,
+  `<=>`, `===` and the like is tainted. The answer is by name and kind (an Array
+  and a Hash of one name are asked apart). `tests/mrbbc/lower/const_rom_strings.rb` and
+  `tests/mrbbc/lower/const_rom_strings_nested.rb` have both sides.
 
 Each node's `next` is the node the lowering expects before it on the same list (the class bodies in the order the boot runs
 them). The runtime links a node only when the list's static part is that node and the list has none of the node's names,
