@@ -1,7 +1,8 @@
 """The seeded bugs of tests/lean/mutants/run.py: `old` is in `file` exactly once and is replaced by `new`.
 
-`expect` is `proof` for code a locked theorem is about, and `cases` for the text layers, which no theorem covers and
-only the case files of the suites hold in place.
+`expect` is `proof` for code a locked theorem is about; `nodes` for the emitter of ONNX nodes, which no theorem covers
+and lean/AutogradCheck.lean holds to the proved gradient by running both; and `cases` for the readers, which only the
+written answers of the suites hold in place.
 """
 
 MUTANTS = [
@@ -49,15 +50,59 @@ MUTANTS = [
          what="the shape check lets a binary operator take a second operand of another shape",
          old="    decide (a < n) && decide (b < n) && decide (shp a = shp n) && decide (shp b = shp n)",
          new="    decide (a < n) && decide (b < n) && decide (shp a = shp n)"),
-    # --- Autograd: the text layers (not covered by backward_correct) -----------------------------------------
+    # --- Autograd: the reader and the emitter (not covered by backward_correct) ------------------------------
     dict(name="text-neg-is-identity", file="Autograd/Text.lean", expect="cases",
          what='the reader takes "Neg" for the identity',
          old='    | "Neg", [a] => pure (addOp p name (.neg a))',
          new='    | "Neg", [a] => pure (addOp p name (.ident a))'),
-    dict(name="emit-sqrt-as-tanh", file="Autograd/Emit.lean", expect="cases",
-         what="the printer writes a sqrt instruction as a Tanh node",
+    dict(name="emit-sqrt-as-tanh", file="Autograd/Emit.lean", expect="nodes",
+         what='a sqrt instruction is written as a Tanh node',
          old='  | .sqrt a => .ok (e.node "Sqrt" out [nm a] "")',
          new='  | .sqrt a => .ok (e.node "Tanh" out [nm a] "")'),
+    dict(name="emit-sumto-keeps-leading", file="Autograd/Emit.lean", expect="nodes",
+         what='the sum over the leading axes of a broadcast keeps them, with a size only known at run time',
+         old='    e2.node "ReduceSum" out [s1, axes] "keepdims=0"',
+         new='    e2.node "ReduceSum" out [s1, axes] "keepdims=1"'),
+    dict(name="emit-sign-swapped", file="Autograd/Emit.lean", expect="nodes",
+         what='sign is written as (x < 0) - (x > 0)',
+         old='    .ok (e5.node "Sub" out [above, below] "")',
+         new='    .ok (e5.node "Sub" out [below, above] "")'),
+    dict(name="emit-btranspose-perm", file="Autograd/Emit.lean", expect="nodes",
+         what='the transpose of a stack of matrices is written with the identity permutation',
+         old='    let perm := List.range (rank - 2) ++ [rank - 1, rank - 2]',
+         new='    let perm := List.range (rank - 2) ++ [rank - 2, rank - 1]'),
+    dict(name="emit-put-mask-dropped", file="Autograd/Emit.lean", expect="nodes",
+         what='a scatter through an index table also adds the entries its padding reads',
+         old='    if anyZero maskWords then',
+         new='    if false && anyZero maskWords then'),
+    dict(name="emit-slice-end-off-by-one", file="Autograd/Emit.lean", expect="nodes",
+         what='a slice ends one place early',
+         old='  let toEnd := fun (e : Nat) => if e = 0 then "9223372036854775807" else "-" ++ toString e',
+         new='  let toEnd := fun (e : Nat) => if e = 0 then "9223372036854775807" else "-" ++ toString (e + 1)'),
+    dict(name="emit-pad-sides-swapped", file="Autograd/Emit.lean", expect="nodes",
+         what='the zeros before and after a padded axis are exchanged',
+         old='        e.vector (zerosBefore ++ toString b :: zerosAfter ++ zerosBefore ++ toString l :: zerosAfter)',
+         new='        e.vector (zerosBefore ++ toString l :: zerosAfter ++ zerosBefore ++ toString b :: zerosAfter)'),
+    dict(name="emit-rmaxsel-less-swapped", file="Autograd/Emit.lean", expect="nodes",
+         what='the mask of where a maximum is attained compares the other way round',
+         old='    let (e1, l) := e.op "Less" [nm a, nm y] ""',
+         new='    let (e1, l) := e.op "Less" [nm y, nm a] ""'),
+    dict(name="emit-take-mask-dropped", file="Autograd/Emit.lean", expect="nodes",
+         what='a read through an index table keeps the entries the table leaves out',
+         old='    e3.node "Mul" out [taken, mask] ""',
+         new='    e3.node "Identity" out [taken] ""'),
+    dict(name="emit-matmul-swapped", file="Autograd/Emit.lean", expect="nodes",
+         what='the operands of a product of stacks of matrices are exchanged',
+         old='  | .bmatmul _ _ _ _ a b => .ok (e.node "MatMul" out [nm a, nm b] "")',
+         new='  | .bmatmul _ _ _ _ a b => .ok (e.node "MatMul" out [nm b, nm a] "")'),
+    dict(name="emit-sumto-axes-unshifted", file="Autograd/Emit.lean", expect="nodes",
+         what='the sum over the kept axes of a broadcast forgets the leading axes before them',
+         old='  let kept := shiftAxes lead (reducedAxes sa t 0 []) []',
+         new='  let kept := shiftAxes 0 (reducedAxes sa t 0 []) []'),
+    dict(name="emit-recip-as-identity", file="Autograd/Emit.lean", expect="nodes",
+         what='a reciprocal is written as a product with 1',
+         old='    .ok (e1.node "Div" out [one, nm a] "")',
+         new='    .ok (e1.node "Mul" out [one, nm a] "")'),
     dict(name="onnx-gemm-transB", file="Autograd/Onnx.lean", expect="cases",
          what="Gemm's transB is read from transA",
          old='      (if (attrInt n.attrs "transB" (false, 0)).2 != 0 then "tB" else "")',

@@ -51,17 +51,19 @@ one. That is in `lean/README.md`, and is a judgement no check makes.
 ## Seeded bugs (`tests/lean/mutants`)
 
 Does a wrong definition get caught, and by what? `tests/lean/mutants/run.py` makes one wrong edit at a time
-(`mutants.py`: 22 of them, the kind of slip a change makes, such as a swapped operand, a dropped check or a wrong
-default), rebuilds, and records what notices: a proof that no longer goes through, a locked statement that differs, an
-answer of the suites that differs, or nothing. Unute did this with the fixed bugs of wasm2c; of its 11, the proofs
-refuted 7 and three were not caught, each one a limit of its theorems.
+(`mutants.py`: 33 of them, the kind of slip a change makes, such as a swapped operand, a dropped check or a wrong
+default), rebuilds, and records what notices: a proof that no longer goes through, a locked statement that differs,
+emitted nodes that no longer compute the proved gradient, an answer of the suites that differs, or nothing. Unute did
+this with the fixed bugs of wasm2c; of its 11, the proofs refuted 7 and three were not caught, each one a limit of
+its theorems.
 
 As of 2026-12-29:
 
 | Where | Mutants | Caught by |
 |---|---|---|
 | Proved definitions: `NfcxxIR/{Semantics,Poly,JitInt}`, `Autograd/Graph`, `Arith/{Poly,Requant,Accum,View}`, `Vision/Lower` | 16 | the proof, all 16 |
-| Text layers: `Autograd/{Text,Emit,Onnx}`, `Arith/Text`, `Vision/Text` | 6 | the suites' written answers, all 6 |
+| The emitter of ONNX nodes: `Autograd/Emit` | 12 | the nodes run against the proved gradient (below), all 12 |
+| Readers: `Autograd/{Text,Onnx}`, `Arith/Text`, `Vision/Text` | 5 | the suites' written answers, all 5 |
 
 "The proof" here means that lake stops building, which is weaker than Unute's count (a proof in the prover that the
 theorem is false for the mutant): a proof script can break for a reason that has nothing to do with the bug.
@@ -75,5 +77,37 @@ The first run left three of the six text-layer mutants uncaught, and showed that
 - The arith and vision suites compared nfcxx's build with Lean's build of the same sources, so a wrong text layer
   changed both alike. Both now also compare Lean's build with answers written down (`cases.want`).
 
-The harness is not in the `lean` workflow: a run rebuilds the libraries 22 times, about 15 minutes. Run it after
+## The emitted nodes against the proved gradient (`lean/AutogradCheck.lean`)
+
+Unute's printer of C is outside its proof, so the compiler parses what the printer wrote and refuses an answer that
+is not the syntax tree it printed. The same place here is `Autograd/Emit.lean`: `backward_correct` is about a list
+of instructions, and what onnxsim gets is ONNX nodes written from them. Parsing them back does not work, because the
+emitter is not one node to an instruction: `sign` is two comparisons, a broadcast is a product with ones or nothing
+at all when its reader broadcasts by itself, a scatter is a `Gather` and a sum, and what no wanted gradient reads is
+not written.
+
+So the two are run. `onnx_autograd_check` (`tests/lean-pathb/autograd/nodes.sh`) gives the inputs and the seed
+integer entries, runs the forward program and the instructions of `backward` by `evalOp`, runs the emitted lines by
+an evaluator that only knows ONNX's rules for the nodes the emitter uses, and wants every `grad` line to name a
+tensor equal to the adjoint of the proved run. Integers are exact. The functions the theorem leaves open are the
+same arbitrary integer functions in both runs; a size only known at run time is given a number.
+
+What it is not:
+
+- A proof. One point per case; a wrong node that agrees there passes. The 12 seeded bugs say how much one point sees.
+- In the answer's path. Unute refuses to output; here `onnx_autograd` and the library do not run the check, which
+  would mean compiling the evaluator into them and running every gradient twice. It is a test of the emitter on the
+  cases, in the `lean` workflow.
+- About the way in. `Autograd/Onnx.lean` and `Text.lean` turn ONNX nodes into the instructions; a slip there (a
+  `Gemm` that reads `transB` from `transA`) gives the proved gradient of another program, and the nodes agree with
+  it. Only the written answers hold that side.
+- About the other printer. Without an `emit` line the answer is instructions in the format of `Text.lean`; onnxsim
+  does not use that form.
+
+Two of the 12 seeded bugs survived the first run, both in code no case reached: a reciprocal as a node (only an
+`AveragePool` that leaves its padding out of the count has one) and the sum that undoes a broadcast with both a
+missing leading axis and an axis of size 1. `onnx_avgpool_pads`, `onnx_broadcast_middle` and `sym_broadcast_middle`
+are the cases for them.
+
+The harness is not in the `lean` workflow: a run rebuilds the libraries 33 times, about 11 minutes. Run it after
 adding a theorem or a text-layer rule, with a mutant for the new code; a mutant that survives names the missing case.

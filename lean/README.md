@@ -125,6 +125,14 @@ copied out of the proof into another language.
   windows, a reshape and a batched matrix product; `AveragePool` the same `take` and a mean; `MaxPool` the `take`
   and a maximum. A value the rewriting added and the gradient reads is printed as a node of its own.
 
+- `AutogradCheck.lean` (`onnx_autograd_check FILE...`): the way out of the proved part, tested. With an `emit` line
+  the answer is ONNX nodes (`Autograd/Emit.lean`), several to an instruction, with broadcasts left to the node that
+  reads them and what no wanted gradient reads left out, so the nodes cannot be read back into the instructions.
+  They are compared by what they compute: the instructions are run by `evalOp` and the nodes by an evaluator of
+  ONNX's own rules, over the integers, with arbitrary integer functions for the ones the theorem leaves open, and
+  every gradient must be equal entry by entry. `tests/lean-pathb/autograd/nodes.sh` does it for every case. It is a
+  test at one point, not a proof, and it is not run when a gradient is asked for.
+
 What the theorem does not cover: the text layer (names in, lines out, and the rewriting above, the window table of a
 convolution included); that `evalOp` is what an ONNX runtime computes for these operators; floating point (the proof
 is over a ring); and the derivative table itself, which is the definition of "derivative" here. That table has three
@@ -140,6 +148,7 @@ instructions. Not there: three spatial axes, training-mode `BatchNormalization`,
     ../scripts/lean-pathb-run.sh -s bundle AutogradMain.lean Nfcxx.Autograd.differentiateText   # sources for a wheel build
     ../scripts/lean-pathb-run.sh -c cbundle AutogradMain.lean Nfcxx.Autograd.differentiateText  # portable C: macOS, Windows, wasm
     ../tests/lean-pathb/autograd/run.sh               # the three builds agree on every case
+    ../tests/lean-pathb/autograd/nodes.sh             # the emitted ONNX nodes compute the proved gradient
 
 The last build is a shared library for a host program (onnxsim): the host calls `leanrt_call_string` with the program
 text and gets the gradient lines back (docs/notes/lean-pathb.md, "Library entry").

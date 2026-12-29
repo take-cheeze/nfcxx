@@ -7,12 +7,14 @@ libraries and tools are rebuilt, and the outcome is one of
   proof     lake no longer builds: a proof does not go through for the wrong definition
   statement lake builds, and a locked statement or the axioms under a proof differ (never expected: the edits are
             to definitions)
+  nodes     lake builds, and the ONNX nodes the emitter writes no longer compute the proved gradient
+            (tests/lean-pathb/autograd/nodes.sh, lean/AutogradCheck.lean)
   cases     lake builds, and the tool built by lake answers a case of the suites differently from what the suite
             has written down (the .want files of tests/lean-pathb, the outcomes of tests/lean/run.sh)
   survives  none of them: the wrong code builds and every answer the suites look at is the same
 
-and is compared with the outcome mutants.py expects. A mutant in proved code must end in `proof`; one in the text
-layers, which the theorems do not cover, must end in `cases`. The file is put back after each mutant, and at exit.
+and is compared with the outcome mutants.py expects. A mutant in proved code must end in `proof`; one in the emitter, which no
+theorem covers, in `nodes`; one in the readers, which nothing but the written answers holds in place, in `cases`. The file is put back after each mutant, and at exit.
 
   tests/lean/mutants/run.py            # every mutant, about a minute each
   tests/lean/mutants/run.py NAME...    # those
@@ -27,7 +29,8 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, here)
 from mutants import MUTANTS  # noqa: E402
 
-TARGETS = ["NfcxxIR", "Autograd", "Arith", "Vision", "PathBProved", "nfcxx_ir", "onnx_autograd", "proved_arith", "vision_onnx"]
+TARGETS = ["NfcxxIR", "Autograd", "Arith", "Vision", "PathBProved", "nfcxx_ir", "onnx_autograd",
+           "onnx_autograd_check", "proved_arith", "vision_onnx"]
 
 
 def sh(cmd, cwd=root, env=None):
@@ -51,6 +54,10 @@ def answers():
             with open(os.path.join(cases, f[:-4] + ".want")) as fh:
                 good = good and (r.stdout + f"exit {r.returncode}\n").rstrip("\n") == fh.read().rstrip("\n")
     out["autograd"] = good
+    # Only a difference the checker finds: a case the mutant makes it skip (the reader now refuses the program) is
+    # noticed by nodes.sh from the .want file, which is the written answers at work, not the check.
+    names = sorted(f for f in os.listdir(cases) if f.endswith(".txt"))
+    out["nodes"] = sh([os.path.join(bin_, "onnx_autograd_check")] + names, cwd=cases).returncode == 0
     acc = []
     with open(os.path.join(suites, "arith", "cases.txt")) as fh:
         for line in fh.read().split("\n")[:-1]:
@@ -112,7 +119,7 @@ def main():
                 else:
                     now = answers()
                     differ = [k for k in now if not now[k]]
-                    outcome = "cases" if differ else "survives"
+                    outcome = "nodes" if "nodes" in differ else "cases" if differ else "survives"
             finally:
                 with open(path, "w") as fh:
                     fh.write(original)
