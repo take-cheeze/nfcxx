@@ -42644,12 +42644,12 @@ static inline void free_owned(GCHdr *h) {
       break;
 #endif
     case GC_ARY:
-      if (!ary_inline(p)) free(((MAry *)p)->items);
-      free(((MAry *)p)->fd);
+      if (((MAry *)p)->items != NULL && !ary_inline(p)) free(((MAry *)p)->items);
+      if (((MAry *)p)->fd != NULL) free(((MAry *)p)->fd);
       break;
     case GC_HASH:
-      if (!hash_inline(p)) free(((MHash *)p)->keys); /* (and vals) */
-      free(((MHash *)p)->idx);
+      if (((MHash *)p)->keys != NULL && !hash_inline(p)) free(((MHash *)p)->keys); /* (and vals) */
+      if (((MHash *)p)->idx != NULL) free(((MHash *)p)->idx);
       break;
     case GC_BIG: free(((MBig *)p)->d); break;
     case GC_CLS:
