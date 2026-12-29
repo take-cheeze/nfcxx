@@ -1212,9 +1212,11 @@ struct Ctx {
     }
     return "%" + std::to_string(kFirstReg + static_cast<int>(i));
   }
-  // i when name is reg(i), else -1
+  // i when name is reg(i), else -1. (With a register map, i is a callee's register: only those the map has are asked,
+  // where a caller with more registers than the callee read past the map's end for a name that is no register.)
   int reg_index(const std::string &name) const {
-    for (unsigned i = 0; i < nregs; ++i) {
+    const unsigned n = regmap != nullptr && regmap->size() < nregs ? static_cast<unsigned>(regmap->size()) : nregs;
+    for (unsigned i = 0; i < n; ++i) {
       if (name == reg(i)) return static_cast<int>(i);
     }
     return -1;
