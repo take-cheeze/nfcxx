@@ -113,7 +113,7 @@ static const std::vector<CheckInfo> &builtin_checks() {
       {"misc-static-assert", 1, false, nullptr},
       /* Wave 4 Tier 1 checks (+40 -> 125 total) */
       {"performance-inefficient-algorithm", 1, false, nullptr},
-      {"performance-type-promotion-in-math-fn", 1, false, nullptr},
+      {"performance-type-promotion-in-math-fn", 2, false, nullptr},
       {"modernize-deprecated-ios-base-aliases", 1, false, nullptr},
       {"modernize-loop-convert", 1, false, nullptr},
       {"modernize-macro-to-enum", 1, false, nullptr},

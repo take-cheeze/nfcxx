@@ -318,6 +318,79 @@ static void inaccurate_erase(an_expr_node_ptr e) {
          "this call will remove at most one item even when multiple items should be removed");
 }
 
+/* ---- float arguments widened by a C math function ---- */
+
+static void math_promotion(an_expr_node_ptr e) {
+  if (!is_call(e) || e->compiler_generated) return;
+  a_routine_ptr f = callee_of(e);
+  if (f == NULL || f->source_corresp.is_class_member) return;
+  a_scope_ptr scope = f->source_corresp.parent_scope;
+  if (scope != NULL && scope->kind != sck_file) return;
+  static const std::unordered_set<std::string> names = {
+      "acos",  "acosh", "asin",      "asinh",     "atan",      "atanh",    "cbrt",    "ceil",    "cos",
+      "cosh",  "erf",   "erfc",      "exp",       "expm1",     "exp2",     "fabs",    "floor",   "lgamma",
+      "log",   "log10", "log1p",     "log2",      "logb",      "nearbyint", "rint",   "round",   "sin",
+      "sinh",  "sqrt",  "tan",       "tanh",      "tgamma",    "trunc",    "atan2",   "copysign", "fdim",
+      "fmax",  "fmin",  "fmod",      "hypot",     "nextafter", "pow",      "remainder", "fma",   "llround",
+      "lround", "llrint", "lrint"};
+  if (names.count(plain_name(f)) == 0) return;
+  for (a_param_type_ptr p = bp::param_types(f); p != NULL; p = p->next) {
+    a_type_ptr t = skip(p->type);
+    if (t->kind != tk_float || t->variant.float_kind != fk_double) return;
+  }
+  const std::vector<an_expr_node_ptr> args = call_args(e);
+  if (args.empty()) return;
+  for (an_expr_node_ptr a : args) {
+    a = bp::unfold(unwrap(a));
+    while (a != NULL && implicit_conversion(a)) a = bp::unfold(operands(a));
+    if (a == NULL) return;
+    a_type_ptr t = skip(a->type);
+    if (t->kind != tk_float || t->variant.float_kind != fk_float) return;
+  }
+  report(&e->expr_range.start, "performance-type-promotion-in-math-fn",
+         "call to '" + plain_name(f) + "' promotes float to double");
+}
+
+/* ---- a moved value bound to a const reference ---- */
+
+static void const_ref_move(an_expr_node_ptr e) {
+  if (!is_call(e)) return;
+  a_routine_ptr f = callee_of(e);
+  if (f == NULL || bp::in_std(&f->source_corresp)) return;
+  a_param_type_ptr p = bp::param_types(f);
+  for (an_expr_node_ptr a : call_args(e)) {
+    if (p == NULL) return;
+    a_type_ptr t = skip(p->type);
+    p = p->next;
+    if (t->kind != tk_pointer || !t->variant.pointer.is_reference || t->variant.pointer.is_rvalue_reference ||
+        (f_get_type_qualifiers(t->variant.pointer.type, TRUE) & TQ_CONST) == 0) {
+      continue;
+    }
+    /* The call behind the reference bindings and conversions. */
+    an_expr_node_ptr m = bp::strip(a);
+    for (int guard = 0; m != NULL && !is_call(m) && m->kind == enk_operation && operands(m) != NULL &&
+                        operands(m)->next == NULL && guard < 8; ++guard) {
+      m = bp::strip(operands(m));
+    }
+    if (m == NULL || !is_call(m) || !here(&m->expr_range.start)) continue;
+    a_routine_ptr g = callee_of(m);
+    if (g == NULL || plain_name(g) != "move" || !bp::in_std(&g->source_corresp)) continue;
+    const std::vector<an_expr_node_ptr> moved = call_args(m);
+    if (moved.size() != 1) continue;
+    an_expr_node_ptr v = bp::strip(moved[0]);
+    for (int guard = 0; v != NULL && v->kind == enk_operation && operands(v) != NULL && guard < 8; ++guard) {
+      v = bp::strip(operands(v));
+    }
+    /* A const object has its own message. */
+    if (v == NULL || v->kind != enk_variable) continue;
+    a_type_ptr vt = v->variant.variable.ptr->type;
+    if (pointee_of(vt) != NULL && skip(vt)->variant.pointer.is_reference) vt = pointee_of(vt);
+    if ((f_get_type_qualifiers(vt, TRUE) & TQ_CONST) != 0) continue;
+    report(&m->expr_range.start, "performance-move-const-arg",
+           "passing result of std::move() as a const reference argument; no move will actually happen");
+  }
+}
+
 /* ---- chained comparisons ---- */
 
 static const char *comparison_spelling(an_expr_node_ptr e) {
@@ -1356,6 +1429,8 @@ struct Checks : bp::Visitor {
     through_void(e);
     rounding(e);
     chained_comparison(e);
+    math_promotion(e);
+    const_ref_move(e);
     posix_return(e);
     inaccurate_erase(e);
     cloexec(e);

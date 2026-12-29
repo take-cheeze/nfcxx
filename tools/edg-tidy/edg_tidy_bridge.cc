@@ -1254,6 +1254,21 @@ static void tidy_assigned_in(a_statement_ptr s, std::unordered_set<const void *>
 /* The checks on a constructor's member initializers. Positions of the
    initializers themselves are found in the source by tier2_checks.cc, from the
    constructor's position and the field name. */
+/* `void swap(T&)` of `T`, or a free `swap(T&, T&)`. */
+static a_boolean tidy_is_swap(a_routine_ptr r, a_type_ptr owner) {
+  a_type_ptr t = skip_typerefs(r->type);
+  a_param_type_ptr p = t->variant.routine.extra_info->param_type_list;
+  const a_boolean member = r->source_corresp.is_class_member;
+  if (p == NULL) return FALSE;
+  a_type_ptr a = skip_typerefs(p->type);
+  if (a->kind != tk_pointer || !a->variant.pointer.is_reference || a->variant.pointer.is_rvalue_reference) return FALSE;
+  a_type_ptr obj = skip_typerefs(a->variant.pointer.type);
+  if (member) return p->next == NULL && owner != NULL && obj == skip_typerefs(owner);
+  if (p->next == NULL || p->next->next != NULL) return FALSE;
+  a_type_ptr b = skip_typerefs(p->next->type);
+  return b->kind == tk_pointer && b->variant.pointer.is_reference && skip_typerefs(b->variant.pointer.type) == obj;
+}
+
 static void tidy_check_wave6_ctor(a_routine_ptr rout, a_type_ptr owner, a_scope_ptr fscope,
                                   uint32_t line, uint32_t col) {
   if (owner == NULL || rout->special_kind != sfk_constructor) return;
@@ -1270,6 +1285,21 @@ static void tidy_check_wave6_ctor(a_routine_ptr rout, a_type_ptr owner, a_scope_
   a_boolean delegating = FALSE;
   for (a_constructor_init_ptr ci = fscope->variant.routine.constructor_inits; ci != NULL; ci = ci->next) {
     if (ci->kind == cik_delegation) delegating = TRUE;
+    if ((ci->kind == cik_direct_base_class || ci->kind == cik_virtual_base_class) && is_move &&
+        !ci->compiler_generated && ci->initializer != NULL && ci->initializer->kind == dik_constructor) {
+      a_type_ptr base = skip_typerefs(ci->variant.base_class->type);
+      a_routine_ptr used = ci->initializer->variant.constructor.ptr;
+      a_type_ptr ut = used ? skip_typerefs(used->type) : NULL;
+      a_param_type_ptr up = ut ? ut->variant.routine.extra_info->param_type_list : NULL;
+      a_type_ptr upt = up ? skip_typerefs(up->type) : NULL;
+      const char *bname = tidy_name(&base->source_corresp);
+      if (bname != NULL && upt != NULL && upt->kind == tk_pointer && upt->variant.pointer.is_reference &&
+          !upt->variant.pointer.is_rvalue_reference && skip_typerefs(upt->variant.pointer.type) == base &&
+          tidy_class_has_move_ctor(base)) {
+        push_sem_diag(EDG_SEM_PLAIN, "performance-move-constructor-init", line, col,
+                      "move constructor initializes base class by calling a copy constructor", bname);
+      }
+    }
     if (ci->kind != cik_field) continue;
     a_field_ptr f = ci->variant.field;
     if (ci->compiler_generated || ci->use_field_initializer) continue;
@@ -2190,7 +2220,9 @@ static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
                               const_msg.c_str(),
                               NULL);
               } else if (abase && (abase->kind == tk_integer || abase->kind == tk_float ||
-                                   abase->kind == tk_pointer || abase->kind == tk_enum)) {
+                                   abase->kind == tk_pointer || abase->kind == tk_enum ||
+                                   ((abase->kind == tk_class || abase->kind == tk_struct) &&
+                                    tidy_trivially_copyable(abase)))) {
                 push_sem_diag(EDG_SEM_MOVE_CONST_ARG, "performance-move-const-arg",
                               (uint32_t)eline, ecol,
                               trivial_msg.c_str(),
@@ -2411,13 +2443,13 @@ static void tidy_check_stmt(a_statement_ptr stmt) {
         }
         if (inner && inner->kind == enk_variable && inner->variant.variable.ptr != NULL) {
           a_variable_ptr lv = inner->variant.variable.ptr;
-          if (!lv->is_parameter && !lv->is_this_parameter &&
+          if (!lv->is_this_parameter &&
               lv->storage_class != sc_static && lv->type != NULL) {
             a_type_qualifier_set lq = f_get_type_qualifiers(lv->type, /*top_level=*/TRUE);
             a_type_ptr lbase = skip_typerefs(lv->type);
             a_type_ptr result = g_curr_routine != NULL
                                     ? skip_typerefs(g_curr_routine->type)->variant.routine.return_type : NULL;
-            if ((lq & TQ_CONST) != 0 && lbase != NULL && (result == NULL || skip_typerefs(result) != lbase) &&
+            if ((lq & TQ_CONST) != 0 && lbase != NULL && (lv->is_parameter || result == NULL || skip_typerefs(result) != lbase) &&
                 (lbase->kind == tk_class || lbase->kind == tk_struct) &&
                 !tidy_trivially_copyable(lbase)) {
               a_line_number rline = 0;
@@ -3475,7 +3507,7 @@ static void tidy_check_routine(a_routine_ptr rout, a_type_ptr owner) {
       if (pt && pt->kind == tk_pointer && pt->variant.pointer.is_rvalue_reference &&
           skip_typerefs(pt->variant.pointer.type) == owner) {
         an_exception_specification_ptr esp = extra->exception_specification;
-        if (esp == NULL || !esp->is_noexcept || esp->throw_any) {
+        if (esp == NULL || esp->compiler_generated) {
           push_sem_diag(EDG_SEM_NOEXCEPT_MOVE_CTOR, "performance-noexcept-move-constructor",
                         (uint32_t)line, col,
                         rout->special_kind == sfk_constructor
@@ -3498,9 +3530,9 @@ static void tidy_check_routine(a_routine_ptr rout, a_type_ptr owner) {
   }
 
   /* performance-noexcept-swap */
-  if (rname && strcmp(rname, "swap") == 0 && !rout->is_deleted && extra != NULL) {
+  if (rname && strcmp(rname, "swap") == 0 && !rout->is_deleted && extra != NULL && tidy_is_swap(rout, owner)) {
     an_exception_specification_ptr esp = extra->exception_specification;
-    if (esp == NULL || !esp->is_noexcept || esp->throw_any) {
+    if (esp == NULL || esp->compiler_generated) {
       push_sem_diag(EDG_SEM_NOEXCEPT_SWAP, "performance-noexcept-swap",
                     (uint32_t)line, col,
                     "swap functions should be marked noexcept", rname);

@@ -1575,6 +1575,27 @@ void check_wave2_token_rules(const SourceBuffer &buf,
            t.is_id("uint32_t") || t.is_id("int32_t") || t.is_id("uint64_t") || t.is_id("int64_t");
   };
 
+  /* Names declared as one of the standard strings: `string a, &b`. */
+  std::unordered_set<std::string> strings;
+  for (size_t i = 0; do_str_concat && i + 1 < n; ++i) {
+    if (!(toks[i].is_id("string") || toks[i].is_id("wstring") || toks[i].is_id("u16string") ||
+          toks[i].is_id("u32string") || toks[i].is_id("u8string"))) {
+      continue;
+    }
+    for (size_t j = i + 1; j < n; ++j) {
+      while (j < n && (toks[j].kind == EDG_TOK_AMP || toks[j].kind == EDG_TOK_STAR || toks[j].is_id("const"))) ++j;
+      if (j >= n || toks[j].kind != EDG_TOK_IDENTIFIER) break;
+      strings.insert(toks[j].text);
+      while (j + 1 < n && toks[j + 1].kind != EDG_TOK_COMMA && toks[j + 1].kind != EDG_TOK_SEMI &&
+             toks[j + 1].kind != EDG_TOK_RPAREN && toks[j + 1].kind != EDG_TOK_LPAREN &&
+             toks[j + 1].kind != EDG_TOK_LBRACE) {
+        ++j;
+      }
+      /* Another declarator only when no new type follows the comma. */
+      if (j + 3 >= n || toks[j + 1].kind != EDG_TOK_COMMA || toks[j + 3].kind == EDG_TOK_IDENTIFIER) break;
+      ++j;
+    }
+  }
   int pending_brace_kind = 0;
   int paren_depth_w2 = 0;
   for (size_t i = 0; i < n; ++i) {
@@ -1832,12 +1853,25 @@ void check_wave2_token_rules(const SourceBuffer &buf,
 
     /* 27. performance-inefficient-string-concatenation: `s = s + ...` inside a loop */
     if (do_str_concat && loop_depth > 0 && t.kind == EDG_TOK_IDENTIFIER && i + 4 < n &&
-        toks[i + 1].kind == EDG_TOK_ASSIGN && toks[i + 2].text == t.text &&
-        toks[i + 3].kind == EDG_TOK_PLUS &&
-        (toks[i + 4].kind == EDG_TOK_STRING || toks[i + 4].kind == EDG_TOK_IDENTIFIER)) {
-      out.push_back({buf.path, t.line, t.col, "performance-inefficient-string-concatenation",
-                     "string concatenation results in allocation of unnecessary temporary strings; consider using 'operator+=' or 'string::append()' instead",
-                     {}, false});
+        toks[i + 1].kind == EDG_TOK_ASSIGN && strings.count(t.text)) {
+      /* The operands of the `+` chain on the right. */
+      bool itself = false;
+      size_t pluses = 0, last = 0, k = i + 2;
+      for (; k + 1 < n && (toks[k].kind == EDG_TOK_IDENTIFIER || toks[k].kind == EDG_TOK_STRING); k += 2) {
+        itself = itself || toks[k].text == t.text;
+        if (toks[k + 1].kind != EDG_TOK_PLUS) { ++k; break; }
+        ++pluses, last = k + 1;
+      }
+      if (itself && pluses > 0 && k < n && toks[k].kind == EDG_TOK_SEMI) {
+        const char *const message =
+            "string concatenation results in allocation of unnecessary temporary strings; consider using "
+            "'operator+=' or 'string::append()' instead";
+        out.push_back({buf.path, t.line, t.col, "performance-inefficient-string-concatenation", message, {}, false});
+        if (pluses > 1) {
+          out.push_back(
+              {buf.path, toks[last].line, toks[last].col, "performance-inefficient-string-concatenation", message, {}, false});
+        }
+      }
     }
 
     /* 29. google-global-names-in-headers: `using namespace` or `using std::` at file scope in header */
@@ -2402,7 +2436,8 @@ void check_wave4_rules(const SourceBuffer &buf,
 
     /* 1. performance-inefficient-algorithm: std::find(s.begin(), s.end(), x) on set/map */
     if (do_ineff_algo &&
-        (t.is_id("find") || t.is_id("count") || t.is_id("lower_bound") || t.is_id("upper_bound")) &&
+        (t.is_id("find") || t.is_id("count") || t.is_id("lower_bound") || t.is_id("upper_bound") ||
+         t.is_id("equal_range")) &&
         i >= 2 && toks[i - 1].kind == EDG_TOK_COLON_COLON && toks[i - 2].is_id("std") &&
         i + 4 < n && toks[i + 1].kind == EDG_TOK_LPAREN &&
         toks[i + 2].kind == EDG_TOK_IDENTIFIER &&
@@ -2415,7 +2450,7 @@ void check_wave4_rules(const SourceBuffer &buf,
     }
 
     /* 2. performance-type-promotion-in-math-fn: sin(1.0f), sqrt(x_f) */
-    if (do_math_promo &&
+    if (do_math_promo && !edg_tidy_semantic_run &&
         (t.is_id("sin") || t.is_id("cos") || t.is_id("tan") || t.is_id("sqrt") ||
          t.is_id("fabs") || t.is_id("floor") || t.is_id("ceil") || t.is_id("exp") ||
          t.is_id("log") || t.is_id("pow")) &&
@@ -4645,7 +4680,15 @@ void check_declared_type_rules(const SourceBuffer &buf, const std::vector<Tok> &
         const size_t close = find_matching(toks, i + 1);
         int commas = 0;
         for (size_t k = i + 3; close != npos && k < close; ++k) commas += kind(k) == EDG_TOK_COMMA;
-        if (close != npos && commas < 2 && (is(i + 3, ",") || is(i + 3, ")"))) {
+        /* A receiver declared with another type has a `find` of its own. */
+        const Declarations::Decl *receiver = i >= 2 && ident(i - 2) ? decls.find(toks[i - 2].text, i - 2) : nullptr;
+        const std::string receiver_type = receiver != nullptr ? decls.type_name(*receiver) : std::string();
+        bool other_class = false;
+        for (size_t c = 0; !receiver_type.empty() && !other_class && c + 2 < n; ++c) {
+          other_class = (is(c, "struct") || is(c, "class")) && is(c + 1, receiver_type.c_str()) &&
+                        (kind(c + 2) == EDG_TOK_LBRACE || is(c + 2, ":"));
+        }
+        if (!other_class && close != npos && commas < 2 && (is(i + 3, ",") || is(i + 3, ")"))) {
           literal = i + 2;
           function = t.text;
         }
@@ -4661,14 +4704,17 @@ void check_declared_type_rules(const SourceBuffer &buf, const std::vector<Tok> &
         }
       }
       if (literal != npos) {
-        const std::string &s = toks[literal].text;
+        std::string s = toks[literal].text;
+        const size_t quote = s.find('"');
+        const std::string prefix = quote == std::string::npos ? "" : s.substr(0, quote);
+        if (prefix == "L" || prefix == "u" || prefix == "U" || prefix == "u8") s = s.substr(quote);
         std::string c;
         if (s.size() == 3 && s[0] == '"' && s[2] == '"') c = s[1] == '\'' ? "\\'" : std::string(1, s[1]);
         else if (s.size() == 4 && s[0] == '"' && s[3] == '"' && s[1] == '\\') c = s[2] == '"' ? "\"" : s.substr(1, 2);
         if (!c.empty()) {
           out.push_back({buf.path, toks[literal].line, toks[literal].col, "performance-faster-string-find",
                          "'" + function + "' called with a string literal consisting of a single character; consider using the more efficient overload accepting a character",
-                         {{toks[literal].offset, toks[literal].len, "'" + c + "'"}}, false});
+                         {{toks[literal].offset, toks[literal].len, prefix + "'" + c + "'"}}, false});
         }
       }
     }
@@ -5974,7 +6020,7 @@ void check_unvisited_declarations(const SourceBuffer &buf, const std::vector<Tok
 
 bool token_fallback(const CheckFilter &filter) {
   if (edg_tidy_semantic_run) return false;
-  for (const char *check : {"bugprone-casting-through-void", "bugprone-chained-comparison", "bugprone-incorrect-roundings", "bugprone-posix-return",
+  for (const char *check : {"bugprone-casting-through-void", "bugprone-chained-comparison", "performance-type-promotion-in-math-fn", "bugprone-incorrect-roundings", "bugprone-posix-return",
                             "bugprone-throw-keyword-missing", "bugprone-standalone-empty", "bugprone-inaccurate-erase",
                             "bugprone-inc-dec-in-conditions", "bugprone-dangling-handle", "bugprone-string-constructor",
                             "bugprone-dynamic-static-initializers", "bugprone-signal-handler", "bugprone-assignment-in-if-condition",
