@@ -105,6 +105,11 @@ inline cudaError_t __nfcxx_scan_integers(void *tmp, size_t &bytes, const T *in, 
   else return __nfcxx_cub_scan_sum_u64(tmp, &bytes, (const unsigned long long *)in, (unsigned long long *)out, n, inclusive, stream);
 }
 
+}  // namespace cub
+template <typename T, typename Op>
+cudaError_t __nfcxx_cub_exclusive_scan(void *tmp, size_t &bytes, const T *in, T *out, Op op, T init, long long n, cudaStream_t stream);
+namespace cub {
+
 template <typename T> class CountingInputIterator {
   T at_;
 public:
@@ -144,6 +149,12 @@ struct DeviceScan {
   template <typename T>
   static cudaError_t ExclusiveSum(void *tmp, size_t &bytes, const T *in, T *out, long long n, cudaStream_t stream = 0) {
     return __nfcxx_scan_integers(tmp, bytes, in, out, n, 0, stream);
+  }
+  // The program's own associative operator: cub/device/device_scan_op.cuh, compiled in the program's unit.
+  template <typename T, typename Op, typename Init>
+  static cudaError_t ExclusiveScan(void *tmp, size_t &bytes, const T *in, T *out, Op op, Init init, long long n,
+                                   cudaStream_t stream = 0) {
+    return __nfcxx_cub_exclusive_scan(tmp, bytes, in, out, op, (T)init, n, stream);
   }
 };
 // The radix sorts take a bit range; ggml-cuda sorts on all 32 bits of a float key, the only range of float keys

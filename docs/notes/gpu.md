@@ -195,6 +195,13 @@ placeholders, and each device module is registered with the runtime.
   lines, 7 GB for 410k, and ran out of 12 GB at 1.3M. Both layers have to be turned down, since the emitter inlines what
   the IR passes leave: `--ir-opt=sroa` (no inlining there) with `NFCXX_INLINE_DEPTH=1` or `0` (the emitter's depth,
   default 4), or `NFCXX_INLINE_DEVICE=0`.
+- **gpucc.** It builds unmodified with `--ir-opt=sroa NFCXX_INLINE_DEPTH=0 NFCXX_CUDA_MAX_PTX_LINES=4000000` (7 minutes
+  for the slowest of its four units, built side by side; nvcc's build takes 17) and passes its C99, kernel-features
+  and inline-asm suites on an RTX 5050. Its objects differ from the nvcc build's in three ways: floating-point literals
+  (it scales them with device `pow`, which here is correctly rounded for whole powers and in nvcc's libdevice is not:
+  `9.0e18` comes out as gcc has it here, one unit up there), two sign extensions of an `int` argument (`movslq` here,
+  `mov` there), and the undefined symbols of unused `scanf` declarations, which only the nvcc build lists. The last two
+  are not understood yet.
 - **Float contraction and fast math.** The driver passes `--fmad=on`: f32 and f64 `add`, `sub` and `mul` have no
   rounding modifier, so ptxas may fuse a multiply and an add into an `fma`, as nvcc does by default (`-fmad=true`).
   `NFCXX_CUDA_FMAD=0` keeps each operation rounded (`.rn`). `NFCXX_CUDA_FAST_MATH=1` is nvcc's `-use_fast_math`

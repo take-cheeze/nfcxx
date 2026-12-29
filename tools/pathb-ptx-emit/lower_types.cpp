@@ -409,6 +409,79 @@ std::optional<ByteInit> byte_const_init(const Node *init, const std::string &nam
   return ByteInit{".b8", body, size};
 }
 
+std::optional<PtrInit> ptr_table_init(const Node *init, const std::string &name, i128 size) {
+  if (!init || len(init) < 2 || !(size > 0)) return std::nullopt;
+  PtrInit out;
+  Node rest;   // the initializer without its addresses
+  rest.kind = Node::List;
+  rest.items.push_back(init->items[0]);
+  for (size_t i = 1; i < len(init); i++) {
+    const Node *f = at(init, i);
+    if (!head_is(f, "addr")) {
+      rest.items.push_back(*f);
+      continue;
+    }
+    if (len(f) != 5 || at(f, 3)->kind != Node::Sym || at(f, 3)->sig != '@') return std::nullopt;
+    PtrSlot s;
+    s.off = as_int(at(f, 1));
+    s.sym = at(f, 3)->text;
+    s.addend = as_int(at(f, 4));
+    if (s.off < 0 || s.off % 8 != 0 || s.off + 8 > size) throw Refused("global " + name + ": an address at offset " + i128_text(s.off));
+    out.addrs.push_back(s);
+  }
+  if (out.addrs.empty()) return std::nullopt;
+  if (size % 8 != 0) throw Refused("global " + name + ": an object with an address in it, and a size that is not a multiple of 8");
+  out.bytes.assign(static_cast<size_t>(size), 0);
+  if (rest.items.size() > 1) {
+    if (auto bi = byte_const_init(&rest, name, size)) {
+      // "{b0,b1,...}"
+      size_t k = 0;
+      unsigned v = 0;
+      bool digit = false;
+      for (char c : bi->body) {
+        if (c >= '0' && c <= '9') {
+          v = v * 10 + static_cast<unsigned>(c - '0');
+          digit = true;
+        } else if (digit) {
+          if (k < out.bytes.size()) out.bytes[k] = v;
+          k++;
+          v = 0;
+          digit = false;
+        }
+      }
+    } else if (!all_zero_init(&rest, size)) {
+      // zero runs only is fine too (they cover part of the object, so all_zero_init says no): anything else is not modeled
+      for (size_t i = 1; i < rest.items.size(); i++)
+        if (!head_is(&rest.items[i], "zero") &&
+            !(head_is(&rest.items[i], "scalar") && len(&rest.items[i]) == 4 && head_is(at(&rest.items[i], 3), "null")))
+          return std::nullopt;
+    }
+  }
+  for (const PtrSlot &s : out.addrs)
+    for (size_t k = 0; k < 8; k++)
+      if (out.bytes[static_cast<size_t>(s.off) + k] != 0) throw Refused("global " + name + ": initializer overlaps");
+  return out;
+}
+
+std::string ptr_table_body(const PtrInit &p, const std::function<std::string(const std::string &)> &sym_of) {
+  std::vector<const PtrSlot *> at_word(p.bytes.size() / 8, nullptr);
+  for (const PtrSlot &s : p.addrs) at_word[static_cast<size_t>(s.off / 8)] = &s;
+  std::string body = "{";
+  for (size_t w = 0; w < at_word.size(); w++) {
+    if (w) body += ",";
+    if (const PtrSlot *s = at_word[w]) {
+      body += "generic(" + sym_of(s->sym) + ")";
+      if (s->addend > 0) body += "+" + i128_text(s->addend);
+      else if (s->addend < 0) body += "-" + i128_text(-s->addend);
+    } else {
+      unsigned long long v = 0;
+      for (size_t k = 0; k < 8; k++) v |= static_cast<unsigned long long>(p.bytes[w * 8 + k] & 0xff) << (8 * k);
+      body += std::to_string(v);
+    }
+  }
+  return body + "}";
+}
+
 bool all_zero_init(const Node *init, i128 size) {
   if (!init || len(init) < 2 || !(size > 0)) return false;
   size_t n = static_cast<size_t>(size);

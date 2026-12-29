@@ -3,6 +3,7 @@
 // Refused, a `raise BadIR` is a thrown BadIR, and a Ruby `return nil` is an empty std::optional.
 #pragma once
 
+#include <functional>
 #include <cstdint>
 #include <optional>
 #include <stdexcept>
@@ -41,6 +42,23 @@ struct ByteInit {
   std::string body;
   i128 size = 0;
 };
+
+// ptr_table_init's result: the address entries of an initializer, and the object's other bytes.
+struct PtrSlot {
+  i128 off = 0;        // a multiple of 8
+  std::string sym;     // the data the pointer names
+  i128 addend = 0;
+};
+struct PtrInit {
+  std::vector<PtrSlot> addrs;
+  std::vector<unsigned> bytes;   // the whole object, zero where an address goes
+};
+// An initializer with addresses of data in it, (addr OFF TYPE @sym ADDEND): a table of string pointers
+// (`static const char *names[] = {"rax", ...}`), or a table of structs with one. nullopt when the initializer has no
+// address, or has a part that byte_const_init does not model.
+std::optional<PtrInit> ptr_table_init(const Node *init, const std::string &name, i128 size);
+// The PTX initializer of such an object as 64-bit words: sym_of gives the PTX symbol of the data an address names.
+std::string ptr_table_body(const PtrInit &p, const std::function<std::string(const std::string &)> &sym_of);
 
 // The integer value of an atom (decimal, or hexadecimal with 0x, with an optional minus). Throws BadIR otherwise.
 i128 as_int(const Node *x);

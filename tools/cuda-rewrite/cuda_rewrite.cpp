@@ -3963,7 +3963,8 @@ bool system_path(const std::string &path) {
   return p.compare(0, 5, "/usr/") == 0 || p.compare(0, 5, "/opt/") == 0 || p.compare(0, 16, "/usr/local/cuda/") == 0 ||
          p.find("/lib/vulkan/") != std::string::npos ||   // the CUDA runtime on Vulkan
          (p.find("/lib/cuda/host/") != std::string::npos &&
-          p.find("/lib/cuda/host/cub/device/device_select.cuh") == std::string::npos);  // it has a kernel (see there)
+          p.find("/lib/cuda/host/cub/device/device_select.cuh") == std::string::npos &&   // they have kernels (see there)
+          p.find("/lib/cuda/host/cub/device/device_scan_op.cuh") == std::string::npos);
 }
 
 // Ruby find_include (line 2128): the file a quoted or angle-bracket include names, when it exists and is not a system path.
@@ -7469,6 +7470,15 @@ bool read_file(const std::string &path, std::string &out) {
   return true;
 }
 
+static bool g_scan_op_wanted = false;   // the unit names ExclusiveScan: see expand_includes
+// whether text has word as a whole identifier
+static bool word_in(const std::string &text, const std::string &word) {
+  for (size_t p = text.find(word); p != std::string::npos; p = text.find(word, p + 1)) {
+    const auto id = [](char c) { return std::isalnum((unsigned char)c) || c == '_'; };
+    if ((p == 0 || !id(text[p - 1])) && (p + word.size() >= text.size() || !id(text[p + word.size()]))) return true;
+  }
+  return false;
+}
 // Ruby expand_includes (line 2135): the quoted and -I includes of a unit are expanded in place, once per file.
 std::string expand_includes(const std::string &text, const std::string &dir, int depth, std::map<std::string, bool> &seen) {
   if (depth > 8) return text;
@@ -7488,7 +7498,19 @@ std::string expand_includes(const std::string &text, const std::string &dir, int
     size_t dl = after.find(quoted ? '"' : '>');
     std::string name = dl == std::string::npos ? after : after.substr(0, dl);
     std::string path;
-    if (!find_include(dir, name, quoted, path)) continue;
+    if (!find_include(dir, name, quoted, path)) {
+      // CUB's umbrella header in a unit that scans with its own operator: the shim's kernels for it follow the include
+      if (g_scan_op_wanted && name == "cub/cub.cuh" && find_include(dir, "cub/device/device_scan_op.cuh", false, path) &&
+          !seen.count(expand_path(path))) {
+        seen[expand_path(path)] = true;
+        std::string inc;
+        if (!read_file(path, inc)) refuse("cannot read " + path);
+        if (!g_hip_mode) inc = dynamic_shared_rewrite(strip_launch_bounds(g_device_mode ? blank_comments(inc) : inc));
+        out += sl(text, last, pc.en) + "\n" + expand_includes(inc, dirname_of(path), depth + 1, seen) + "\n";
+        last = pc.en;
+      }
+      continue;
+    }
     std::string key = expand_path(path);
     out += sl(text, last, pc.st);
     if (seen.count(key)) {
@@ -8587,6 +8609,12 @@ int main(int argc, char **argv) {
   text = dynamic_shared_rewrite(strip_launch_bounds(text));
   std::map<std::string, bool> seen;
   g_expanded = expand_includes(text, dirname_of(path), 0, seen);
+  if (word_in(g_expanded, "ExclusiveScan") && g_expanded.find("__nfcxx_cub_scan_op_fold") == std::string::npos) {
+    // cub::DeviceScan::ExclusiveScan: once more, with the kernels of cub/device/device_scan_op.cuh
+    g_scan_op_wanted = true;
+    seen.clear();
+    g_expanded = expand_includes(text, dirname_of(path), 0, seen);
+  }
   if (device) g_expanded = expand_table_macros(g_expanded);
   g_expanded = expand_declaration_macros(g_expanded);
   if (g_host_instances) {
