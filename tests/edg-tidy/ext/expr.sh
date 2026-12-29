@@ -201,3 +201,38 @@ expr_case modernize-use-auto "$TMP/use_auto_template.cpp" \
 # The length limit (5, stars not counted) holds for `new` too.
 printf 'struct Cell {};\nvoid f() {\n  int *p = new int(3);\n  int s = static_cast<int>(3.5);\n  Cell *c = new Cell;\n}\n' > "$TMP/use_auto_short.cpp"
 expr_case modernize-use-auto "$TMP/use_auto_short.cpp" ""
+
+# Functional casts of arithmetic types, and casts after `>`.
+cat > "$TMP/casts.cpp" <<'EXPR_EOF'
+#include <cstdint>
+#include <cstddef>
+#include <string>
+typedef long wide_t; using u8 = unsigned char; struct S { S(int); }; enum E { A };
+template <class T> struct B { static const int v = 1; };
+void sink(long);
+extern "C" { void g(double d) { int i = int(d); } }
+void f(double d, std::string s, char *p, int k) {
+  int a = int(d);
+  auto b = std::uint64_t(1);
+  auto c = uint8_t(d);
+  auto e = wide_t(d);
+  auto f = u8(d);
+  S x = S(1);
+  E y = E(1);
+  auto g = std::size_t(k) + 1;
+  int h = k > (long)s.size();
+  auto j = unsigned(d);
+  auto l = std::string(p);
+  auto m = int{1};
+  auto n = int();
+  sink(long(k));
+  int arr[int('v')];
+  auto o = std::int64_t(1900);
+  auto q = char(k);
+  auto r = bool(k);
+}
+struct M { int v; M() : v(int(2.5)) {} };
+void g2(std::string s, int k, long n, int *a) { int h = k > (long)s.size(); auto v = (std::streamsize)n; int w = a[(size_t)~k]; }
+EXPR_EOF
+expr_case google-readability-casting "$TMP/casts.cpp" \
+  "9:11 10:12 11:12 12:12 13:12 16:12 17:15 18:12 22:8 23:11 24:12 25:12 26:12 28:27 29:61 29:86 29:116"

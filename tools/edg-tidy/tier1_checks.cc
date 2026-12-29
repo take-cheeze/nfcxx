@@ -4315,6 +4315,29 @@ static bool builtin_type_word(const std::string &w) {
   return kWords.count(w) > 0;
 }
 
+/* A built-in arithmetic type, or a standard alias of one. */
+static bool is_arithmetic_word(const std::string &w) {
+  static const std::unordered_set<std::string> words = {
+      "int",      "char",     "short",    "long",      "float",     "double",    "bool",      "unsigned",
+      "signed",   "wchar_t",  "char8_t",  "char16_t",  "char32_t",  "size_t",    "ssize_t",   "ptrdiff_t",
+      "int8_t",   "int16_t",  "int32_t",  "int64_t",   "uint8_t",   "uint16_t",  "uint32_t",  "uint64_t",
+      "intptr_t", "uintptr_t", "intmax_t", "uintmax_t", "__int128"};
+  return words.count(w) > 0;
+}
+
+/* Whether `(` at `i` opens `(long)x` or `(std::size_t)x`, which no template
+   argument list is followed by. */
+static bool cast_to_arithmetic_at(const std::vector<Tok> &toks, size_t i) {
+  size_t j = i + 1;
+  if (j + 2 < toks.size() && toks[j].is_id("std") && toks[j + 1].kind == EDG_TOK_COLON_COLON) j += 2;
+  const size_t type = j;
+  while (j < toks.size() && is_arithmetic_word(toks[j].text)) ++j;
+  if (j == type || j + 1 >= toks.size() || toks[j].kind != EDG_TOK_RPAREN) return false;
+  const Tok &next = toks[j + 1];
+  return next.kind == EDG_TOK_NUMBER || next.kind == EDG_TOK_LPAREN || (next.kind == EDG_TOK_IDENTIFIER && !next.is_id("const") &&
+                                         !next.is_id("noexcept") && !next.is_id("override") && !next.is_id("final"));
+}
+
 /* The value of a numeric literal is one clang-tidy does not call magic. */
 void check_declared_type_rules(const SourceBuffer &buf, const std::vector<Tok> &toks,
                                const std::vector<MacroDef> &macros,
@@ -4426,6 +4449,31 @@ void check_declared_type_rules(const SourceBuffer &buf, const std::vector<Tok> &
       else if (k == EDG_TOK_SEMI && depth == 0) break;
     }
     for (size_t k = i; k <= end && k < n; ++k) c_linkage[k] = true;
+  }
+
+  std::unordered_set<std::string> arithmetic_aliases;
+  for (size_t i = 0; do_cast && i + 2 < n; ++i) { /* `typedef long X;`, `using X = long;` */
+    size_t from = 0, to = 0, name = 0;
+    if (is(i, "typedef")) {
+      for (to = i + 1; to < n && kind(to) != EDG_TOK_SEMI && kind(to) != EDG_TOK_LBRACE; ++to) {
+      }
+      if (to >= n || kind(to) != EDG_TOK_SEMI || to < i + 3) continue;
+      from = i + 1;
+      name = --to;
+    } else if (is(i, "using") && ident(i + 1) && is(i + 2, "=")) {
+      name = i + 1;
+      from = i + 3;
+      for (to = from; to < n && kind(to) != EDG_TOK_SEMI; ++to) {
+      }
+    } else {
+      continue;
+    }
+    bool arithmetic = ident(name) && from < to;
+    for (size_t k = from; arithmetic && k < to; ++k) {
+      arithmetic = is(k, "std") || is(k, "::") || is_arithmetic_word(toks[k].text) ||
+                   arithmetic_aliases.count(toks[k].text);
+    }
+    if (arithmetic) arithmetic_aliases.insert(toks[name].text);
   }
 
   std::vector<bool> enum_brace;
@@ -4575,7 +4623,10 @@ void check_declared_type_rules(const SourceBuffer &buf, const std::vector<Tok> &
       const bool after_operator =
           prev.kind == EDG_TOK_IDENTIFIER ? (prev.text == "return" || prev.text == "throw" ||
                                              prev.text == "case" || prev.text == "co_return")
-                                          : (prev.kind != EDG_TOK_RBRACKET && prev.kind != EDG_TOK_GT);
+                                          : (prev.kind != EDG_TOK_RBRACKET &&
+                                             /* `a > (int)b`, not `f<T>(x)` */
+                                             (prev.kind != EDG_TOK_GT ||
+                                              cast_to_arithmetic_at(toks, i)));
       size_t j = i + 1;
       bool builtin = false, known = false, pointer = false;
       size_t names = 0;
@@ -4589,6 +4640,10 @@ void check_declared_type_rules(const SourceBuffer &buf, const std::vector<Tok> &
           const std::string &w = toks[j].text;
           if (is(j, "const") || is(j, "volatile")) {
             ++j;
+            continue;
+          }
+          if (is(j + 1, "::")) { /* a qualifier: the name after it is the type */
+            j += 2;
             continue;
           }
           if (builtin_type_word(w)) builtin = true;
@@ -4620,7 +4675,7 @@ void check_declared_type_rules(const SourceBuffer &buf, const std::vector<Tok> &
                                                    : (k == EDG_TOK_NUMBER || k == EDG_TOK_STRING ||
                                                       is(after, "'"));
       const bool more = (known || pointer) && (k == EDG_TOK_LPAREN || k == EDG_TOK_AMP || k == EDG_TOK_STAR ||
-                                               k == EDG_TOK_MINUS || k == EDG_TOK_EXCLAIM);
+                                               k == EDG_TOK_MINUS || k == EDG_TOK_EXCLAIM || is(after, "~"));
       const bool literal = k == EDG_TOK_IDENTIFIER || k == EDG_TOK_NUMBER || k == EDG_TOK_STRING ||
                            (!toks.empty() && after < n && !toks[after].text.empty() &&
                             toks[after].text[0] == '\'');
@@ -4634,6 +4689,37 @@ void check_declared_type_rules(const SourceBuffer &buf, const std::vector<Tok> &
         report(t, "google-readability-casting",
                vague ? "C-style casts are discouraged; use static_cast/const_cast/reinterpret_cast"
                      : "C-style casts are discouraged; use static_cast");
+      }
+    }
+
+    /* `T(x)` of an arithmetic type is the same cast. */
+    if (do_cast && !c_linkage[i] && i > 1 && kind(i + 1) == EDG_TOK_LPAREN && ident(i) &&
+        (is_arithmetic_word(t.text) || arithmetic_aliases.count(t.text))) {
+      const size_t first = is(i - 1, "::") && is(i - 2, "std") ? i - 2 : i;
+      const Tok &prev = toks[first > 0 ? first - 1 : 0];
+      const bool in_expression =
+          prev.kind == EDG_TOK_IDENTIFIER
+              ? prev.text == "return" || prev.text == "throw" || prev.text == "case" || prev.text == "co_return"
+              : first > 0 && prev.kind != EDG_TOK_SEMI && prev.kind != EDG_TOK_LBRACE &&
+                    prev.kind != EDG_TOK_RBRACE && prev.kind != EDG_TOK_DOT && prev.kind != EDG_TOK_ARROW &&
+                    prev.kind != EDG_TOK_COLON_COLON && prev.kind != EDG_TOK_RBRACKET;
+      const size_t close = find_matching(toks, i + 1);
+      if (in_expression && close != npos && close > i + 2) {
+        /* one argument, and not a parameter list */
+        bool one = !is(i + 2, "*") || kind(i + 3) != EDG_TOK_RPAREN;
+        int depth = 0;
+        for (size_t k = i + 2; k < close; ++k) {
+          const int kk = kind(k);
+          if (kk == EDG_TOK_LPAREN || kk == EDG_TOK_LBRACE || kk == EDG_TOK_LBRACKET) ++depth;
+          else if (kk == EDG_TOK_RPAREN || kk == EDG_TOK_RBRACE || kk == EDG_TOK_RBRACKET) --depth;
+          else if (depth == 0 && kk == EDG_TOK_COMMA) one = false;
+        }
+        const bool parameter_types = is_arithmetic_word(toks[i + 2].text) && !is(i + 3, "(");
+        const bool in_template = (is(first - 1, "<") || is(first - 1, ",")) &&
+                                 (is(close + 1, ">") || is(close + 1, ">>"));
+        if (one && !parameter_types && !is(i + 2, "const") && !is(i + 2, "*") && !in_template) {
+          report(toks[first], "google-readability-casting", "C-style casts are discouraged; use static_cast");
+        }
       }
     }
 
