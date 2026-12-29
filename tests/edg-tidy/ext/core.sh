@@ -917,3 +917,39 @@ for at in 3:74 3:84 4:44 4:60 4:67 4:81; do
   assert_contains "union access $at" "$out" "union_access.cpp:$at:"
 done
 assert_eq "union access count" "6" "$(grep -c 'union-access' <<<"$out")"
+
+# Members defined outside their class but inside an anonymous namespace.
+mkdir -p "$TMP/anonmem"
+cat > "$TMP/anonmem/p.cpp" <<'EOF'
+namespace {
+class R {
+ public:
+  R(); ~R();
+  int run(int);
+  int inl() { return 1; }
+  R &operator=(const R &);
+  operator int() const;
+  static void s();
+  template <class T> void t(T);
+};
+R::R() {}
+R::~R() {}
+int R::run(int x) { return x; }
+R &R::operator=(const R &) { return *this; }
+R::operator int() const { return 0; }
+void R::s() {}
+template <class T> void R::t(T) {}
+struct O { struct I { void m(); }; };
+void O::I::m() {}
+template <class T> struct C { void f(); };
+template <class T> void C<T>::f() {}
+int free_fn() { return 0; }
+}
+namespace x { struct S { void m(); }; namespace { void S_free(); } void S::m() {} }
+struct G { void m(); };
+void G::m() {}
+EOF
+echo "=== members inside anonymous namespaces ==="
+out="$("$BIN" --checks='-*,llvm-prefer-static-over-anonymous-namespace' "$TMP/anonmem/p.cpp" -- -std=c++17 |
+  sed -n 's#^.*/p.cpp:\([0-9]*:[0-9]*\): warning: .*#\1#p' | LC_ALL=C sort -t: -k1n -k2n | tr '\n' ' ')"
+assert_eq "members inside anonymous namespaces" "$out" '12:4 13:4 14:8 15:7 16:4 17:9 18:28 20:12 22:31 23:5 '
