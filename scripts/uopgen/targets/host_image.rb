@@ -1764,7 +1764,10 @@ module UopGen
         outer = exprs.map { |e| need.(e) }
         outer.each { |tables, keeps| (tables + keeps.flat_map { |k| need.(k.args[0])[0] }).each { |t| visit.(t) } }
         return if order.empty? || order.size > 16 || order.any? { |t| t.wide && HostImage.float?(t) }
-        return if work.size < 2 * order.size
+        # (a row that is what a table holds is read straight into the row, with nothing kept on the way: nlmeans, 1080p: 38 ms
+        # with its such rows read one at a time, 31 with gathers)
+        whole = !s.pack && exprs.size == 1 && exprs[0].op == :table && s.type == (HostImage.float?(exprs[0]) ? "float" : "int32_t")
+        return if !whole && work.size < 2 * order.size
 
         names = {}.compare_by_identity
         order.each_with_index { |t, n| names[t] = "t#{n}" }
