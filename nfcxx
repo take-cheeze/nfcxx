@@ -15,6 +15,11 @@ if ARGV[0] == "cmake" || ARGV[0] == "ctest"
   load File.join(__dir__, "scripts", "nfcxx-cmake.rb")
   exit
 end
+# "nfcxx container ...": a command in an Apple container VM (macOS, docs/notes/container.md), no compile
+if ARGV[0] == "container"
+  load File.join(__dir__, "scripts", "nfcxx-container.rb")
+  exit
+end
 # --target=csky (bare-metal CK803, docs/notes/pathb-csky.md) has a driver of its own
 rv32 = ARGV.any? { |a| a.match?(/\A--target=rv32[ifd]?\z/) }   # and bare-metal 32-bit RISC-V (docs/notes/pathb-cg.md)
 driver = File.join(__dir__, "scripts", ARGV.include?("--target=csky") ? "nfcxx-csky.rb" : rv32 ? "nfcxx-rv32.rb" : "nfcxx.rb")
