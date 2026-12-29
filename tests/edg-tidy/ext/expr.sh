@@ -289,3 +289,18 @@ int f(std::vector<std::array<int, 4>> &lits, std::vector<char> &in, const std::v
 EXPR_EOF
 expr_case bugprone-signed-bitwise "$TMP/bitwise.cpp" \
   "7:11 8:7 9:7 10:34 10:35 13:11 14:11 15:8 17:8 18:12 20:13 21:7 22:12 23:11 24:12 25:12 26:7 27:3 28:3 29:8 30:9 31:13 32:7 33:7 34:7 35:21 41:11 42:3 43:3 43:17 44:13 45:20 46:41"
+
+# Parenthesized operands, implicit `this` and returned references.
+cat > "$TMP/implicit_bool.cpp" <<'EXPR_EOF'
+struct V { int *stack; bool whole; };
+struct G { int *stack; ~G() { if (stack) return; } };
+void f(int *lang, int *al, int fl) {
+  if (lang && al) return;
+  if (!lang) return;
+  if ((fl & 1) || ((fl ^ 2) & 4)) return;
+}
+struct R { int &at(int); };
+struct M { int *p; int n; void g(R &r) { if (p) return; if ((n & 1) && r.at(0)) return; } };
+EXPR_EOF
+expr_case readability-implicit-bool-conversion "$TMP/implicit_bool.cpp" \
+  "2:35 4:7 4:15 5:8 6:7 6:19 9:46 9:61 9:72"

@@ -375,7 +375,8 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
       while (s < at && isspace((unsigned char)buf.text[s])) ++s;
       d.col -= static_cast<uint32_t>(at - s);
     }
-    if (d.check == "readability-implicit-bool-conversion" && sd.entity_name && sd.entity_name[0] == '(') {
+    if (d.check == "readability-implicit-bool-conversion" && sd.entity_name && sd.entity_name[0] == '(' &&
+        buf.text[at] != '(') {
       size_t p = at;
       while (p > 0 && isspace((unsigned char)buf.text[p - 1])) --p;
       if (p > 0 && buf.text[p - 1] == '(') {
