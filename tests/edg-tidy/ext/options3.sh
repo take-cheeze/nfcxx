@@ -776,3 +776,520 @@ options3_case "unsafecpp.cpp 0" bugprone-unsafe-functions unsafecpp.cpp "-std=c+
 XEOF
 options3_case "unsafecpp.cpp 2" bugprone-unsafe-functions unsafecpp.cpp "-std=c++17" '{CheckOptions: {bugprone-unsafe-functions.ReportDefaultFunctions: '"'"'false'"'"'}}' <<'XEOF'
 XEOF
+cat > "$TMP/options3/susp.cpp" <<'XEOF'
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+void f0(int alpha, int omega);
+void g0(int omega, int alpha) { f0(omega, alpha); }
+void f1(int len, int num);
+void g1(int length, int number) { f1(length, number); }
+void f2(int frame, int quality);
+void g2(int qualityFactor, int frameIdx) { f2(qualityFactor, frameIdx); }
+void f3(int rowCount, int widthValue);
+void g3(int maxWidthValue, int theRowCount) { f3(maxWidthValue, theRowCount); }
+void f4(int leftmost, int bottomline);
+void g4(int xbottomlinex, int yleftmosty) { f4(xbottomlinex, yleftmosty); }
+void f5(int source, int target);
+void g5(int targey, int sourse) { f5(targey, sourse); }
+void f6(int martha, int dwayne);
+void g6(int duane, int marhta) { f6(duane, marhta); }
+void f7(int nightly, int contact);
+void g7(int contract, int nighty) { f7(contract, nighty); }
+void f8(int ab, int cd);
+void g8(int cd, int ab) { f8(cd, ab); }
+void f9(int srcBuffer, int dstBuffer);
+void g9(int dst_buffer, int src_buffer) { f9(dst_buffer, src_buffer); }
+void h(int leftmost, int bottomline);
+void k(int btm, int lft) { h(btm, lft); }
+void m0(int value, int index);
+void n0(int indexOfIt, int valueOfIt) { m0(indexOfIt, valueOfIt); }
+void m1(int valueLeft, int valueRight);
+void n1(int valueRght, int valueLft) { m1(valueRght, valueLft); }
+void m2(int first, int second);
+void n2(int secondary, int firstly) { m2(secondary, firstly); }
+XEOF
+options3_case "susp.cpp 0" readability-suspicious-call-argument susp.cpp "-std=c++17" '{CheckOptions: {}}' <<'XEOF'
+25:33: 1st argument 'omega' (passed to 'alpha') looks like it might be swapped with the 2nd, 'alpha' (passed to 'omega') [readability-suspicious-call-argument]
+29:44: 1st argument 'qualityFactor' (passed to 'frame') looks like it might be swapped with the 2nd, 'frameIdx' (passed to 'quality') [readability-suspicious-call-argument]
+31:47: 1st argument 'maxWidthValue' (passed to 'rowCount') looks like it might be swapped with the 2nd, 'theRowCount' (passed to 'widthValue') [readability-suspicious-call-argument]
+33:45: 1st argument 'xbottomlinex' (passed to 'leftmost') looks like it might be swapped with the 2nd, 'yleftmosty' (passed to 'bottomline') [readability-suspicious-call-argument]
+35:35: 1st argument 'targey' (passed to 'source') looks like it might be swapped with the 2nd, 'sourse' (passed to 'target') [readability-suspicious-call-argument]
+37:34: 1st argument 'duane' (passed to 'martha') looks like it might be swapped with the 2nd, 'marhta' (passed to 'dwayne') [readability-suspicious-call-argument]
+39:37: 1st argument 'contract' (passed to 'nightly') looks like it might be swapped with the 2nd, 'nighty' (passed to 'contact') [readability-suspicious-call-argument]
+43:43: 1st argument 'dst_buffer' (passed to 'srcBuffer') looks like it might be swapped with the 2nd, 'src_buffer' (passed to 'dstBuffer') [readability-suspicious-call-argument]
+47:41: 1st argument 'indexOfIt' (passed to 'value') looks like it might be swapped with the 2nd, 'valueOfIt' (passed to 'index') [readability-suspicious-call-argument]
+49:40: 1st argument 'valueRght' (passed to 'valueLeft') looks like it might be swapped with the 2nd, 'valueLft' (passed to 'valueRight') [readability-suspicious-call-argument]
+51:39: 1st argument 'secondary' (passed to 'first') looks like it might be swapped with the 2nd, 'firstly' (passed to 'second') [readability-suspicious-call-argument]
+XEOF
+options3_case "susp.cpp 1" readability-suspicious-call-argument susp.cpp "-std=c++17" '{CheckOptions: {readability-suspicious-call-argument.Equality: '"'"'false'"'"'}}' <<'XEOF'
+25:33: 1st argument 'omega' (passed to 'alpha') looks like it might be swapped with the 2nd, 'alpha' (passed to 'omega') [readability-suspicious-call-argument]
+29:44: 1st argument 'qualityFactor' (passed to 'frame') looks like it might be swapped with the 2nd, 'frameIdx' (passed to 'quality') [readability-suspicious-call-argument]
+31:47: 1st argument 'maxWidthValue' (passed to 'rowCount') looks like it might be swapped with the 2nd, 'theRowCount' (passed to 'widthValue') [readability-suspicious-call-argument]
+33:45: 1st argument 'xbottomlinex' (passed to 'leftmost') looks like it might be swapped with the 2nd, 'yleftmosty' (passed to 'bottomline') [readability-suspicious-call-argument]
+35:35: 1st argument 'targey' (passed to 'source') looks like it might be swapped with the 2nd, 'sourse' (passed to 'target') [readability-suspicious-call-argument]
+37:34: 1st argument 'duane' (passed to 'martha') looks like it might be swapped with the 2nd, 'marhta' (passed to 'dwayne') [readability-suspicious-call-argument]
+39:37: 1st argument 'contract' (passed to 'nightly') looks like it might be swapped with the 2nd, 'nighty' (passed to 'contact') [readability-suspicious-call-argument]
+43:43: 1st argument 'dst_buffer' (passed to 'srcBuffer') looks like it might be swapped with the 2nd, 'src_buffer' (passed to 'dstBuffer') [readability-suspicious-call-argument]
+47:41: 1st argument 'indexOfIt' (passed to 'value') looks like it might be swapped with the 2nd, 'valueOfIt' (passed to 'index') [readability-suspicious-call-argument]
+49:40: 1st argument 'valueRght' (passed to 'valueLeft') looks like it might be swapped with the 2nd, 'valueLft' (passed to 'valueRight') [readability-suspicious-call-argument]
+51:39: 1st argument 'secondary' (passed to 'first') looks like it might be swapped with the 2nd, 'firstly' (passed to 'second') [readability-suspicious-call-argument]
+XEOF
+options3_case "susp.cpp 2" readability-suspicious-call-argument susp.cpp "-std=c++17" '{CheckOptions: {readability-suspicious-call-argument.Abbreviation: '"'"'false'"'"'}}' <<'XEOF'
+25:33: 1st argument 'omega' (passed to 'alpha') looks like it might be swapped with the 2nd, 'alpha' (passed to 'omega') [readability-suspicious-call-argument]
+29:44: 1st argument 'qualityFactor' (passed to 'frame') looks like it might be swapped with the 2nd, 'frameIdx' (passed to 'quality') [readability-suspicious-call-argument]
+31:47: 1st argument 'maxWidthValue' (passed to 'rowCount') looks like it might be swapped with the 2nd, 'theRowCount' (passed to 'widthValue') [readability-suspicious-call-argument]
+33:45: 1st argument 'xbottomlinex' (passed to 'leftmost') looks like it might be swapped with the 2nd, 'yleftmosty' (passed to 'bottomline') [readability-suspicious-call-argument]
+35:35: 1st argument 'targey' (passed to 'source') looks like it might be swapped with the 2nd, 'sourse' (passed to 'target') [readability-suspicious-call-argument]
+37:34: 1st argument 'duane' (passed to 'martha') looks like it might be swapped with the 2nd, 'marhta' (passed to 'dwayne') [readability-suspicious-call-argument]
+39:37: 1st argument 'contract' (passed to 'nightly') looks like it might be swapped with the 2nd, 'nighty' (passed to 'contact') [readability-suspicious-call-argument]
+43:43: 1st argument 'dst_buffer' (passed to 'srcBuffer') looks like it might be swapped with the 2nd, 'src_buffer' (passed to 'dstBuffer') [readability-suspicious-call-argument]
+47:41: 1st argument 'indexOfIt' (passed to 'value') looks like it might be swapped with the 2nd, 'valueOfIt' (passed to 'index') [readability-suspicious-call-argument]
+49:40: 1st argument 'valueRght' (passed to 'valueLeft') looks like it might be swapped with the 2nd, 'valueLft' (passed to 'valueRight') [readability-suspicious-call-argument]
+51:39: 1st argument 'secondary' (passed to 'first') looks like it might be swapped with the 2nd, 'firstly' (passed to 'second') [readability-suspicious-call-argument]
+XEOF
+options3_case "susp.cpp 3" readability-suspicious-call-argument susp.cpp "-std=c++17" '{CheckOptions: {readability-suspicious-call-argument.Prefix: '"'"'false'"'"'}}' <<'XEOF'
+25:33: 1st argument 'omega' (passed to 'alpha') looks like it might be swapped with the 2nd, 'alpha' (passed to 'omega') [readability-suspicious-call-argument]
+29:44: 1st argument 'qualityFactor' (passed to 'frame') looks like it might be swapped with the 2nd, 'frameIdx' (passed to 'quality') [readability-suspicious-call-argument]
+31:47: 1st argument 'maxWidthValue' (passed to 'rowCount') looks like it might be swapped with the 2nd, 'theRowCount' (passed to 'widthValue') [readability-suspicious-call-argument]
+33:45: 1st argument 'xbottomlinex' (passed to 'leftmost') looks like it might be swapped with the 2nd, 'yleftmosty' (passed to 'bottomline') [readability-suspicious-call-argument]
+35:35: 1st argument 'targey' (passed to 'source') looks like it might be swapped with the 2nd, 'sourse' (passed to 'target') [readability-suspicious-call-argument]
+37:34: 1st argument 'duane' (passed to 'martha') looks like it might be swapped with the 2nd, 'marhta' (passed to 'dwayne') [readability-suspicious-call-argument]
+39:37: 1st argument 'contract' (passed to 'nightly') looks like it might be swapped with the 2nd, 'nighty' (passed to 'contact') [readability-suspicious-call-argument]
+43:43: 1st argument 'dst_buffer' (passed to 'srcBuffer') looks like it might be swapped with the 2nd, 'src_buffer' (passed to 'dstBuffer') [readability-suspicious-call-argument]
+47:41: 1st argument 'indexOfIt' (passed to 'value') looks like it might be swapped with the 2nd, 'valueOfIt' (passed to 'index') [readability-suspicious-call-argument]
+49:40: 1st argument 'valueRght' (passed to 'valueLeft') looks like it might be swapped with the 2nd, 'valueLft' (passed to 'valueRight') [readability-suspicious-call-argument]
+51:39: 1st argument 'secondary' (passed to 'first') looks like it might be swapped with the 2nd, 'firstly' (passed to 'second') [readability-suspicious-call-argument]
+XEOF
+options3_case "susp.cpp 4" readability-suspicious-call-argument susp.cpp "-std=c++17" '{CheckOptions: {readability-suspicious-call-argument.Suffix: '"'"'false'"'"'}}' <<'XEOF'
+25:33: 1st argument 'omega' (passed to 'alpha') looks like it might be swapped with the 2nd, 'alpha' (passed to 'omega') [readability-suspicious-call-argument]
+29:44: 1st argument 'qualityFactor' (passed to 'frame') looks like it might be swapped with the 2nd, 'frameIdx' (passed to 'quality') [readability-suspicious-call-argument]
+31:47: 1st argument 'maxWidthValue' (passed to 'rowCount') looks like it might be swapped with the 2nd, 'theRowCount' (passed to 'widthValue') [readability-suspicious-call-argument]
+33:45: 1st argument 'xbottomlinex' (passed to 'leftmost') looks like it might be swapped with the 2nd, 'yleftmosty' (passed to 'bottomline') [readability-suspicious-call-argument]
+35:35: 1st argument 'targey' (passed to 'source') looks like it might be swapped with the 2nd, 'sourse' (passed to 'target') [readability-suspicious-call-argument]
+37:34: 1st argument 'duane' (passed to 'martha') looks like it might be swapped with the 2nd, 'marhta' (passed to 'dwayne') [readability-suspicious-call-argument]
+39:37: 1st argument 'contract' (passed to 'nightly') looks like it might be swapped with the 2nd, 'nighty' (passed to 'contact') [readability-suspicious-call-argument]
+43:43: 1st argument 'dst_buffer' (passed to 'srcBuffer') looks like it might be swapped with the 2nd, 'src_buffer' (passed to 'dstBuffer') [readability-suspicious-call-argument]
+47:41: 1st argument 'indexOfIt' (passed to 'value') looks like it might be swapped with the 2nd, 'valueOfIt' (passed to 'index') [readability-suspicious-call-argument]
+49:40: 1st argument 'valueRght' (passed to 'valueLeft') looks like it might be swapped with the 2nd, 'valueLft' (passed to 'valueRight') [readability-suspicious-call-argument]
+51:39: 1st argument 'secondary' (passed to 'first') looks like it might be swapped with the 2nd, 'firstly' (passed to 'second') [readability-suspicious-call-argument]
+XEOF
+options3_case "susp.cpp 5" readability-suspicious-call-argument susp.cpp "-std=c++17" '{CheckOptions: {readability-suspicious-call-argument.Substring: '"'"'false'"'"'}}' <<'XEOF'
+25:33: 1st argument 'omega' (passed to 'alpha') looks like it might be swapped with the 2nd, 'alpha' (passed to 'omega') [readability-suspicious-call-argument]
+29:44: 1st argument 'qualityFactor' (passed to 'frame') looks like it might be swapped with the 2nd, 'frameIdx' (passed to 'quality') [readability-suspicious-call-argument]
+31:47: 1st argument 'maxWidthValue' (passed to 'rowCount') looks like it might be swapped with the 2nd, 'theRowCount' (passed to 'widthValue') [readability-suspicious-call-argument]
+33:45: 1st argument 'xbottomlinex' (passed to 'leftmost') looks like it might be swapped with the 2nd, 'yleftmosty' (passed to 'bottomline') [readability-suspicious-call-argument]
+35:35: 1st argument 'targey' (passed to 'source') looks like it might be swapped with the 2nd, 'sourse' (passed to 'target') [readability-suspicious-call-argument]
+37:34: 1st argument 'duane' (passed to 'martha') looks like it might be swapped with the 2nd, 'marhta' (passed to 'dwayne') [readability-suspicious-call-argument]
+39:37: 1st argument 'contract' (passed to 'nightly') looks like it might be swapped with the 2nd, 'nighty' (passed to 'contact') [readability-suspicious-call-argument]
+43:43: 1st argument 'dst_buffer' (passed to 'srcBuffer') looks like it might be swapped with the 2nd, 'src_buffer' (passed to 'dstBuffer') [readability-suspicious-call-argument]
+47:41: 1st argument 'indexOfIt' (passed to 'value') looks like it might be swapped with the 2nd, 'valueOfIt' (passed to 'index') [readability-suspicious-call-argument]
+49:40: 1st argument 'valueRght' (passed to 'valueLeft') looks like it might be swapped with the 2nd, 'valueLft' (passed to 'valueRight') [readability-suspicious-call-argument]
+51:39: 1st argument 'secondary' (passed to 'first') looks like it might be swapped with the 2nd, 'firstly' (passed to 'second') [readability-suspicious-call-argument]
+XEOF
+options3_case "susp.cpp 6" readability-suspicious-call-argument susp.cpp "-std=c++17" '{CheckOptions: {readability-suspicious-call-argument.Levenshtein: '"'"'false'"'"'}}' <<'XEOF'
+25:33: 1st argument 'omega' (passed to 'alpha') looks like it might be swapped with the 2nd, 'alpha' (passed to 'omega') [readability-suspicious-call-argument]
+29:44: 1st argument 'qualityFactor' (passed to 'frame') looks like it might be swapped with the 2nd, 'frameIdx' (passed to 'quality') [readability-suspicious-call-argument]
+31:47: 1st argument 'maxWidthValue' (passed to 'rowCount') looks like it might be swapped with the 2nd, 'theRowCount' (passed to 'widthValue') [readability-suspicious-call-argument]
+33:45: 1st argument 'xbottomlinex' (passed to 'leftmost') looks like it might be swapped with the 2nd, 'yleftmosty' (passed to 'bottomline') [readability-suspicious-call-argument]
+35:35: 1st argument 'targey' (passed to 'source') looks like it might be swapped with the 2nd, 'sourse' (passed to 'target') [readability-suspicious-call-argument]
+37:34: 1st argument 'duane' (passed to 'martha') looks like it might be swapped with the 2nd, 'marhta' (passed to 'dwayne') [readability-suspicious-call-argument]
+39:37: 1st argument 'contract' (passed to 'nightly') looks like it might be swapped with the 2nd, 'nighty' (passed to 'contact') [readability-suspicious-call-argument]
+43:43: 1st argument 'dst_buffer' (passed to 'srcBuffer') looks like it might be swapped with the 2nd, 'src_buffer' (passed to 'dstBuffer') [readability-suspicious-call-argument]
+47:41: 1st argument 'indexOfIt' (passed to 'value') looks like it might be swapped with the 2nd, 'valueOfIt' (passed to 'index') [readability-suspicious-call-argument]
+49:40: 1st argument 'valueRght' (passed to 'valueLeft') looks like it might be swapped with the 2nd, 'valueLft' (passed to 'valueRight') [readability-suspicious-call-argument]
+51:39: 1st argument 'secondary' (passed to 'first') looks like it might be swapped with the 2nd, 'firstly' (passed to 'second') [readability-suspicious-call-argument]
+XEOF
+options3_case "susp.cpp 7" readability-suspicious-call-argument susp.cpp "-std=c++17" '{CheckOptions: {readability-suspicious-call-argument.JaroWinkler: '"'"'false'"'"'}}' <<'XEOF'
+25:33: 1st argument 'omega' (passed to 'alpha') looks like it might be swapped with the 2nd, 'alpha' (passed to 'omega') [readability-suspicious-call-argument]
+29:44: 1st argument 'qualityFactor' (passed to 'frame') looks like it might be swapped with the 2nd, 'frameIdx' (passed to 'quality') [readability-suspicious-call-argument]
+31:47: 1st argument 'maxWidthValue' (passed to 'rowCount') looks like it might be swapped with the 2nd, 'theRowCount' (passed to 'widthValue') [readability-suspicious-call-argument]
+33:45: 1st argument 'xbottomlinex' (passed to 'leftmost') looks like it might be swapped with the 2nd, 'yleftmosty' (passed to 'bottomline') [readability-suspicious-call-argument]
+35:35: 1st argument 'targey' (passed to 'source') looks like it might be swapped with the 2nd, 'sourse' (passed to 'target') [readability-suspicious-call-argument]
+37:34: 1st argument 'duane' (passed to 'martha') looks like it might be swapped with the 2nd, 'marhta' (passed to 'dwayne') [readability-suspicious-call-argument]
+39:37: 1st argument 'contract' (passed to 'nightly') looks like it might be swapped with the 2nd, 'nighty' (passed to 'contact') [readability-suspicious-call-argument]
+43:43: 1st argument 'dst_buffer' (passed to 'srcBuffer') looks like it might be swapped with the 2nd, 'src_buffer' (passed to 'dstBuffer') [readability-suspicious-call-argument]
+47:41: 1st argument 'indexOfIt' (passed to 'value') looks like it might be swapped with the 2nd, 'valueOfIt' (passed to 'index') [readability-suspicious-call-argument]
+49:40: 1st argument 'valueRght' (passed to 'valueLeft') looks like it might be swapped with the 2nd, 'valueLft' (passed to 'valueRight') [readability-suspicious-call-argument]
+51:39: 1st argument 'secondary' (passed to 'first') looks like it might be swapped with the 2nd, 'firstly' (passed to 'second') [readability-suspicious-call-argument]
+XEOF
+options3_case "susp.cpp 8" readability-suspicious-call-argument susp.cpp "-std=c++17" '{CheckOptions: {readability-suspicious-call-argument.Dice: '"'"'false'"'"'}}' <<'XEOF'
+25:33: 1st argument 'omega' (passed to 'alpha') looks like it might be swapped with the 2nd, 'alpha' (passed to 'omega') [readability-suspicious-call-argument]
+29:44: 1st argument 'qualityFactor' (passed to 'frame') looks like it might be swapped with the 2nd, 'frameIdx' (passed to 'quality') [readability-suspicious-call-argument]
+31:47: 1st argument 'maxWidthValue' (passed to 'rowCount') looks like it might be swapped with the 2nd, 'theRowCount' (passed to 'widthValue') [readability-suspicious-call-argument]
+33:45: 1st argument 'xbottomlinex' (passed to 'leftmost') looks like it might be swapped with the 2nd, 'yleftmosty' (passed to 'bottomline') [readability-suspicious-call-argument]
+35:35: 1st argument 'targey' (passed to 'source') looks like it might be swapped with the 2nd, 'sourse' (passed to 'target') [readability-suspicious-call-argument]
+37:34: 1st argument 'duane' (passed to 'martha') looks like it might be swapped with the 2nd, 'marhta' (passed to 'dwayne') [readability-suspicious-call-argument]
+39:37: 1st argument 'contract' (passed to 'nightly') looks like it might be swapped with the 2nd, 'nighty' (passed to 'contact') [readability-suspicious-call-argument]
+47:41: 1st argument 'indexOfIt' (passed to 'value') looks like it might be swapped with the 2nd, 'valueOfIt' (passed to 'index') [readability-suspicious-call-argument]
+51:39: 1st argument 'secondary' (passed to 'first') looks like it might be swapped with the 2nd, 'firstly' (passed to 'second') [readability-suspicious-call-argument]
+XEOF
+options3_case "susp.cpp 9" readability-suspicious-call-argument susp.cpp "-std=c++17" '{CheckOptions: {readability-suspicious-call-argument.PrefixDissimilarBelow: '"'"'0'"'"'}}' <<'XEOF'
+25:33: 1st argument 'omega' (passed to 'alpha') looks like it might be swapped with the 2nd, 'alpha' (passed to 'omega') [readability-suspicious-call-argument]
+29:44: 1st argument 'qualityFactor' (passed to 'frame') looks like it might be swapped with the 2nd, 'frameIdx' (passed to 'quality') [readability-suspicious-call-argument]
+31:47: 1st argument 'maxWidthValue' (passed to 'rowCount') looks like it might be swapped with the 2nd, 'theRowCount' (passed to 'widthValue') [readability-suspicious-call-argument]
+33:45: 1st argument 'xbottomlinex' (passed to 'leftmost') looks like it might be swapped with the 2nd, 'yleftmosty' (passed to 'bottomline') [readability-suspicious-call-argument]
+35:35: 1st argument 'targey' (passed to 'source') looks like it might be swapped with the 2nd, 'sourse' (passed to 'target') [readability-suspicious-call-argument]
+37:34: 1st argument 'duane' (passed to 'martha') looks like it might be swapped with the 2nd, 'marhta' (passed to 'dwayne') [readability-suspicious-call-argument]
+39:37: 1st argument 'contract' (passed to 'nightly') looks like it might be swapped with the 2nd, 'nighty' (passed to 'contact') [readability-suspicious-call-argument]
+43:43: 1st argument 'dst_buffer' (passed to 'srcBuffer') looks like it might be swapped with the 2nd, 'src_buffer' (passed to 'dstBuffer') [readability-suspicious-call-argument]
+47:41: 1st argument 'indexOfIt' (passed to 'value') looks like it might be swapped with the 2nd, 'valueOfIt' (passed to 'index') [readability-suspicious-call-argument]
+49:40: 1st argument 'valueRght' (passed to 'valueLeft') looks like it might be swapped with the 2nd, 'valueLft' (passed to 'valueRight') [readability-suspicious-call-argument]
+51:39: 1st argument 'secondary' (passed to 'first') looks like it might be swapped with the 2nd, 'firstly' (passed to 'second') [readability-suspicious-call-argument]
+XEOF
+options3_case "susp.cpp 10" readability-suspicious-call-argument susp.cpp "-std=c++17" '{CheckOptions: {readability-suspicious-call-argument.PrefixDissimilarBelow: '"'"'100'"'"'}}' <<'XEOF'
+25:33: 1st argument 'omega' (passed to 'alpha') looks like it might be swapped with the 2nd, 'alpha' (passed to 'omega') [readability-suspicious-call-argument]
+29:44: 1st argument 'qualityFactor' (passed to 'frame') looks like it might be swapped with the 2nd, 'frameIdx' (passed to 'quality') [readability-suspicious-call-argument]
+31:47: 1st argument 'maxWidthValue' (passed to 'rowCount') looks like it might be swapped with the 2nd, 'theRowCount' (passed to 'widthValue') [readability-suspicious-call-argument]
+33:45: 1st argument 'xbottomlinex' (passed to 'leftmost') looks like it might be swapped with the 2nd, 'yleftmosty' (passed to 'bottomline') [readability-suspicious-call-argument]
+35:35: 1st argument 'targey' (passed to 'source') looks like it might be swapped with the 2nd, 'sourse' (passed to 'target') [readability-suspicious-call-argument]
+37:34: 1st argument 'duane' (passed to 'martha') looks like it might be swapped with the 2nd, 'marhta' (passed to 'dwayne') [readability-suspicious-call-argument]
+39:37: 1st argument 'contract' (passed to 'nightly') looks like it might be swapped with the 2nd, 'nighty' (passed to 'contact') [readability-suspicious-call-argument]
+43:43: 1st argument 'dst_buffer' (passed to 'srcBuffer') looks like it might be swapped with the 2nd, 'src_buffer' (passed to 'dstBuffer') [readability-suspicious-call-argument]
+47:41: 1st argument 'indexOfIt' (passed to 'value') looks like it might be swapped with the 2nd, 'valueOfIt' (passed to 'index') [readability-suspicious-call-argument]
+49:40: 1st argument 'valueRght' (passed to 'valueLeft') looks like it might be swapped with the 2nd, 'valueLft' (passed to 'valueRight') [readability-suspicious-call-argument]
+51:39: 1st argument 'secondary' (passed to 'first') looks like it might be swapped with the 2nd, 'firstly' (passed to 'second') [readability-suspicious-call-argument]
+XEOF
+options3_case "susp.cpp 11" readability-suspicious-call-argument susp.cpp "-std=c++17" '{CheckOptions: {readability-suspicious-call-argument.PrefixSimilarAbove: '"'"'0'"'"'}}' <<'XEOF'
+25:33: 1st argument 'omega' (passed to 'alpha') looks like it might be swapped with the 2nd, 'alpha' (passed to 'omega') [readability-suspicious-call-argument]
+29:44: 1st argument 'qualityFactor' (passed to 'frame') looks like it might be swapped with the 2nd, 'frameIdx' (passed to 'quality') [readability-suspicious-call-argument]
+31:47: 1st argument 'maxWidthValue' (passed to 'rowCount') looks like it might be swapped with the 2nd, 'theRowCount' (passed to 'widthValue') [readability-suspicious-call-argument]
+33:45: 1st argument 'xbottomlinex' (passed to 'leftmost') looks like it might be swapped with the 2nd, 'yleftmosty' (passed to 'bottomline') [readability-suspicious-call-argument]
+35:35: 1st argument 'targey' (passed to 'source') looks like it might be swapped with the 2nd, 'sourse' (passed to 'target') [readability-suspicious-call-argument]
+37:34: 1st argument 'duane' (passed to 'martha') looks like it might be swapped with the 2nd, 'marhta' (passed to 'dwayne') [readability-suspicious-call-argument]
+39:37: 1st argument 'contract' (passed to 'nightly') looks like it might be swapped with the 2nd, 'nighty' (passed to 'contact') [readability-suspicious-call-argument]
+43:43: 1st argument 'dst_buffer' (passed to 'srcBuffer') looks like it might be swapped with the 2nd, 'src_buffer' (passed to 'dstBuffer') [readability-suspicious-call-argument]
+47:41: 1st argument 'indexOfIt' (passed to 'value') looks like it might be swapped with the 2nd, 'valueOfIt' (passed to 'index') [readability-suspicious-call-argument]
+49:40: 1st argument 'valueRght' (passed to 'valueLeft') looks like it might be swapped with the 2nd, 'valueLft' (passed to 'valueRight') [readability-suspicious-call-argument]
+51:39: 1st argument 'secondary' (passed to 'first') looks like it might be swapped with the 2nd, 'firstly' (passed to 'second') [readability-suspicious-call-argument]
+XEOF
+options3_case "susp.cpp 12" readability-suspicious-call-argument susp.cpp "-std=c++17" '{CheckOptions: {readability-suspicious-call-argument.PrefixSimilarAbove: '"'"'99'"'"'}}' <<'XEOF'
+25:33: 1st argument 'omega' (passed to 'alpha') looks like it might be swapped with the 2nd, 'alpha' (passed to 'omega') [readability-suspicious-call-argument]
+29:44: 1st argument 'qualityFactor' (passed to 'frame') looks like it might be swapped with the 2nd, 'frameIdx' (passed to 'quality') [readability-suspicious-call-argument]
+31:47: 1st argument 'maxWidthValue' (passed to 'rowCount') looks like it might be swapped with the 2nd, 'theRowCount' (passed to 'widthValue') [readability-suspicious-call-argument]
+33:45: 1st argument 'xbottomlinex' (passed to 'leftmost') looks like it might be swapped with the 2nd, 'yleftmosty' (passed to 'bottomline') [readability-suspicious-call-argument]
+35:35: 1st argument 'targey' (passed to 'source') looks like it might be swapped with the 2nd, 'sourse' (passed to 'target') [readability-suspicious-call-argument]
+37:34: 1st argument 'duane' (passed to 'martha') looks like it might be swapped with the 2nd, 'marhta' (passed to 'dwayne') [readability-suspicious-call-argument]
+39:37: 1st argument 'contract' (passed to 'nightly') looks like it might be swapped with the 2nd, 'nighty' (passed to 'contact') [readability-suspicious-call-argument]
+43:43: 1st argument 'dst_buffer' (passed to 'srcBuffer') looks like it might be swapped with the 2nd, 'src_buffer' (passed to 'dstBuffer') [readability-suspicious-call-argument]
+47:41: 1st argument 'indexOfIt' (passed to 'value') looks like it might be swapped with the 2nd, 'valueOfIt' (passed to 'index') [readability-suspicious-call-argument]
+49:40: 1st argument 'valueRght' (passed to 'valueLeft') looks like it might be swapped with the 2nd, 'valueLft' (passed to 'valueRight') [readability-suspicious-call-argument]
+51:39: 1st argument 'secondary' (passed to 'first') looks like it might be swapped with the 2nd, 'firstly' (passed to 'second') [readability-suspicious-call-argument]
+XEOF
+options3_case "susp.cpp 13" readability-suspicious-call-argument susp.cpp "-std=c++17" '{CheckOptions: {readability-suspicious-call-argument.SuffixDissimilarBelow: '"'"'0'"'"'}}' <<'XEOF'
+25:33: 1st argument 'omega' (passed to 'alpha') looks like it might be swapped with the 2nd, 'alpha' (passed to 'omega') [readability-suspicious-call-argument]
+29:44: 1st argument 'qualityFactor' (passed to 'frame') looks like it might be swapped with the 2nd, 'frameIdx' (passed to 'quality') [readability-suspicious-call-argument]
+31:47: 1st argument 'maxWidthValue' (passed to 'rowCount') looks like it might be swapped with the 2nd, 'theRowCount' (passed to 'widthValue') [readability-suspicious-call-argument]
+33:45: 1st argument 'xbottomlinex' (passed to 'leftmost') looks like it might be swapped with the 2nd, 'yleftmosty' (passed to 'bottomline') [readability-suspicious-call-argument]
+35:35: 1st argument 'targey' (passed to 'source') looks like it might be swapped with the 2nd, 'sourse' (passed to 'target') [readability-suspicious-call-argument]
+37:34: 1st argument 'duane' (passed to 'martha') looks like it might be swapped with the 2nd, 'marhta' (passed to 'dwayne') [readability-suspicious-call-argument]
+39:37: 1st argument 'contract' (passed to 'nightly') looks like it might be swapped with the 2nd, 'nighty' (passed to 'contact') [readability-suspicious-call-argument]
+43:43: 1st argument 'dst_buffer' (passed to 'srcBuffer') looks like it might be swapped with the 2nd, 'src_buffer' (passed to 'dstBuffer') [readability-suspicious-call-argument]
+47:41: 1st argument 'indexOfIt' (passed to 'value') looks like it might be swapped with the 2nd, 'valueOfIt' (passed to 'index') [readability-suspicious-call-argument]
+49:40: 1st argument 'valueRght' (passed to 'valueLeft') looks like it might be swapped with the 2nd, 'valueLft' (passed to 'valueRight') [readability-suspicious-call-argument]
+51:39: 1st argument 'secondary' (passed to 'first') looks like it might be swapped with the 2nd, 'firstly' (passed to 'second') [readability-suspicious-call-argument]
+XEOF
+options3_case "susp.cpp 14" readability-suspicious-call-argument susp.cpp "-std=c++17" '{CheckOptions: {readability-suspicious-call-argument.SuffixDissimilarBelow: '"'"'100'"'"'}}' <<'XEOF'
+25:33: 1st argument 'omega' (passed to 'alpha') looks like it might be swapped with the 2nd, 'alpha' (passed to 'omega') [readability-suspicious-call-argument]
+29:44: 1st argument 'qualityFactor' (passed to 'frame') looks like it might be swapped with the 2nd, 'frameIdx' (passed to 'quality') [readability-suspicious-call-argument]
+31:47: 1st argument 'maxWidthValue' (passed to 'rowCount') looks like it might be swapped with the 2nd, 'theRowCount' (passed to 'widthValue') [readability-suspicious-call-argument]
+33:45: 1st argument 'xbottomlinex' (passed to 'leftmost') looks like it might be swapped with the 2nd, 'yleftmosty' (passed to 'bottomline') [readability-suspicious-call-argument]
+35:35: 1st argument 'targey' (passed to 'source') looks like it might be swapped with the 2nd, 'sourse' (passed to 'target') [readability-suspicious-call-argument]
+37:34: 1st argument 'duane' (passed to 'martha') looks like it might be swapped with the 2nd, 'marhta' (passed to 'dwayne') [readability-suspicious-call-argument]
+39:37: 1st argument 'contract' (passed to 'nightly') looks like it might be swapped with the 2nd, 'nighty' (passed to 'contact') [readability-suspicious-call-argument]
+43:43: 1st argument 'dst_buffer' (passed to 'srcBuffer') looks like it might be swapped with the 2nd, 'src_buffer' (passed to 'dstBuffer') [readability-suspicious-call-argument]
+47:41: 1st argument 'indexOfIt' (passed to 'value') looks like it might be swapped with the 2nd, 'valueOfIt' (passed to 'index') [readability-suspicious-call-argument]
+49:40: 1st argument 'valueRght' (passed to 'valueLeft') looks like it might be swapped with the 2nd, 'valueLft' (passed to 'valueRight') [readability-suspicious-call-argument]
+51:39: 1st argument 'secondary' (passed to 'first') looks like it might be swapped with the 2nd, 'firstly' (passed to 'second') [readability-suspicious-call-argument]
+XEOF
+options3_case "susp.cpp 15" readability-suspicious-call-argument susp.cpp "-std=c++17" '{CheckOptions: {readability-suspicious-call-argument.SuffixSimilarAbove: '"'"'0'"'"'}}' <<'XEOF'
+25:33: 1st argument 'omega' (passed to 'alpha') looks like it might be swapped with the 2nd, 'alpha' (passed to 'omega') [readability-suspicious-call-argument]
+29:44: 1st argument 'qualityFactor' (passed to 'frame') looks like it might be swapped with the 2nd, 'frameIdx' (passed to 'quality') [readability-suspicious-call-argument]
+31:47: 1st argument 'maxWidthValue' (passed to 'rowCount') looks like it might be swapped with the 2nd, 'theRowCount' (passed to 'widthValue') [readability-suspicious-call-argument]
+33:45: 1st argument 'xbottomlinex' (passed to 'leftmost') looks like it might be swapped with the 2nd, 'yleftmosty' (passed to 'bottomline') [readability-suspicious-call-argument]
+35:35: 1st argument 'targey' (passed to 'source') looks like it might be swapped with the 2nd, 'sourse' (passed to 'target') [readability-suspicious-call-argument]
+37:34: 1st argument 'duane' (passed to 'martha') looks like it might be swapped with the 2nd, 'marhta' (passed to 'dwayne') [readability-suspicious-call-argument]
+39:37: 1st argument 'contract' (passed to 'nightly') looks like it might be swapped with the 2nd, 'nighty' (passed to 'contact') [readability-suspicious-call-argument]
+43:43: 1st argument 'dst_buffer' (passed to 'srcBuffer') looks like it might be swapped with the 2nd, 'src_buffer' (passed to 'dstBuffer') [readability-suspicious-call-argument]
+47:41: 1st argument 'indexOfIt' (passed to 'value') looks like it might be swapped with the 2nd, 'valueOfIt' (passed to 'index') [readability-suspicious-call-argument]
+49:40: 1st argument 'valueRght' (passed to 'valueLeft') looks like it might be swapped with the 2nd, 'valueLft' (passed to 'valueRight') [readability-suspicious-call-argument]
+51:39: 1st argument 'secondary' (passed to 'first') looks like it might be swapped with the 2nd, 'firstly' (passed to 'second') [readability-suspicious-call-argument]
+XEOF
+options3_case "susp.cpp 16" readability-suspicious-call-argument susp.cpp "-std=c++17" '{CheckOptions: {readability-suspicious-call-argument.SuffixSimilarAbove: '"'"'99'"'"'}}' <<'XEOF'
+25:33: 1st argument 'omega' (passed to 'alpha') looks like it might be swapped with the 2nd, 'alpha' (passed to 'omega') [readability-suspicious-call-argument]
+29:44: 1st argument 'qualityFactor' (passed to 'frame') looks like it might be swapped with the 2nd, 'frameIdx' (passed to 'quality') [readability-suspicious-call-argument]
+31:47: 1st argument 'maxWidthValue' (passed to 'rowCount') looks like it might be swapped with the 2nd, 'theRowCount' (passed to 'widthValue') [readability-suspicious-call-argument]
+33:45: 1st argument 'xbottomlinex' (passed to 'leftmost') looks like it might be swapped with the 2nd, 'yleftmosty' (passed to 'bottomline') [readability-suspicious-call-argument]
+35:35: 1st argument 'targey' (passed to 'source') looks like it might be swapped with the 2nd, 'sourse' (passed to 'target') [readability-suspicious-call-argument]
+37:34: 1st argument 'duane' (passed to 'martha') looks like it might be swapped with the 2nd, 'marhta' (passed to 'dwayne') [readability-suspicious-call-argument]
+39:37: 1st argument 'contract' (passed to 'nightly') looks like it might be swapped with the 2nd, 'nighty' (passed to 'contact') [readability-suspicious-call-argument]
+43:43: 1st argument 'dst_buffer' (passed to 'srcBuffer') looks like it might be swapped with the 2nd, 'src_buffer' (passed to 'dstBuffer') [readability-suspicious-call-argument]
+47:41: 1st argument 'indexOfIt' (passed to 'value') looks like it might be swapped with the 2nd, 'valueOfIt' (passed to 'index') [readability-suspicious-call-argument]
+49:40: 1st argument 'valueRght' (passed to 'valueLeft') looks like it might be swapped with the 2nd, 'valueLft' (passed to 'valueRight') [readability-suspicious-call-argument]
+51:39: 1st argument 'secondary' (passed to 'first') looks like it might be swapped with the 2nd, 'firstly' (passed to 'second') [readability-suspicious-call-argument]
+XEOF
+options3_case "susp.cpp 17" readability-suspicious-call-argument susp.cpp "-std=c++17" '{CheckOptions: {readability-suspicious-call-argument.SubstringDissimilarBelow: '"'"'0'"'"'}}' <<'XEOF'
+25:33: 1st argument 'omega' (passed to 'alpha') looks like it might be swapped with the 2nd, 'alpha' (passed to 'omega') [readability-suspicious-call-argument]
+29:44: 1st argument 'qualityFactor' (passed to 'frame') looks like it might be swapped with the 2nd, 'frameIdx' (passed to 'quality') [readability-suspicious-call-argument]
+31:47: 1st argument 'maxWidthValue' (passed to 'rowCount') looks like it might be swapped with the 2nd, 'theRowCount' (passed to 'widthValue') [readability-suspicious-call-argument]
+33:45: 1st argument 'xbottomlinex' (passed to 'leftmost') looks like it might be swapped with the 2nd, 'yleftmosty' (passed to 'bottomline') [readability-suspicious-call-argument]
+35:35: 1st argument 'targey' (passed to 'source') looks like it might be swapped with the 2nd, 'sourse' (passed to 'target') [readability-suspicious-call-argument]
+37:34: 1st argument 'duane' (passed to 'martha') looks like it might be swapped with the 2nd, 'marhta' (passed to 'dwayne') [readability-suspicious-call-argument]
+39:37: 1st argument 'contract' (passed to 'nightly') looks like it might be swapped with the 2nd, 'nighty' (passed to 'contact') [readability-suspicious-call-argument]
+43:43: 1st argument 'dst_buffer' (passed to 'srcBuffer') looks like it might be swapped with the 2nd, 'src_buffer' (passed to 'dstBuffer') [readability-suspicious-call-argument]
+47:41: 1st argument 'indexOfIt' (passed to 'value') looks like it might be swapped with the 2nd, 'valueOfIt' (passed to 'index') [readability-suspicious-call-argument]
+49:40: 1st argument 'valueRght' (passed to 'valueLeft') looks like it might be swapped with the 2nd, 'valueLft' (passed to 'valueRight') [readability-suspicious-call-argument]
+51:39: 1st argument 'secondary' (passed to 'first') looks like it might be swapped with the 2nd, 'firstly' (passed to 'second') [readability-suspicious-call-argument]
+XEOF
+options3_case "susp.cpp 18" readability-suspicious-call-argument susp.cpp "-std=c++17" '{CheckOptions: {readability-suspicious-call-argument.SubstringDissimilarBelow: '"'"'100'"'"'}}' <<'XEOF'
+25:33: 1st argument 'omega' (passed to 'alpha') looks like it might be swapped with the 2nd, 'alpha' (passed to 'omega') [readability-suspicious-call-argument]
+29:44: 1st argument 'qualityFactor' (passed to 'frame') looks like it might be swapped with the 2nd, 'frameIdx' (passed to 'quality') [readability-suspicious-call-argument]
+31:47: 1st argument 'maxWidthValue' (passed to 'rowCount') looks like it might be swapped with the 2nd, 'theRowCount' (passed to 'widthValue') [readability-suspicious-call-argument]
+33:45: 1st argument 'xbottomlinex' (passed to 'leftmost') looks like it might be swapped with the 2nd, 'yleftmosty' (passed to 'bottomline') [readability-suspicious-call-argument]
+35:35: 1st argument 'targey' (passed to 'source') looks like it might be swapped with the 2nd, 'sourse' (passed to 'target') [readability-suspicious-call-argument]
+37:34: 1st argument 'duane' (passed to 'martha') looks like it might be swapped with the 2nd, 'marhta' (passed to 'dwayne') [readability-suspicious-call-argument]
+39:37: 1st argument 'contract' (passed to 'nightly') looks like it might be swapped with the 2nd, 'nighty' (passed to 'contact') [readability-suspicious-call-argument]
+43:43: 1st argument 'dst_buffer' (passed to 'srcBuffer') looks like it might be swapped with the 2nd, 'src_buffer' (passed to 'dstBuffer') [readability-suspicious-call-argument]
+47:41: 1st argument 'indexOfIt' (passed to 'value') looks like it might be swapped with the 2nd, 'valueOfIt' (passed to 'index') [readability-suspicious-call-argument]
+49:40: 1st argument 'valueRght' (passed to 'valueLeft') looks like it might be swapped with the 2nd, 'valueLft' (passed to 'valueRight') [readability-suspicious-call-argument]
+51:39: 1st argument 'secondary' (passed to 'first') looks like it might be swapped with the 2nd, 'firstly' (passed to 'second') [readability-suspicious-call-argument]
+XEOF
+options3_case "susp.cpp 19" readability-suspicious-call-argument susp.cpp "-std=c++17" '{CheckOptions: {readability-suspicious-call-argument.SubstringSimilarAbove: '"'"'0'"'"'}}' <<'XEOF'
+25:33: 1st argument 'omega' (passed to 'alpha') looks like it might be swapped with the 2nd, 'alpha' (passed to 'omega') [readability-suspicious-call-argument]
+29:44: 1st argument 'qualityFactor' (passed to 'frame') looks like it might be swapped with the 2nd, 'frameIdx' (passed to 'quality') [readability-suspicious-call-argument]
+31:47: 1st argument 'maxWidthValue' (passed to 'rowCount') looks like it might be swapped with the 2nd, 'theRowCount' (passed to 'widthValue') [readability-suspicious-call-argument]
+33:45: 1st argument 'xbottomlinex' (passed to 'leftmost') looks like it might be swapped with the 2nd, 'yleftmosty' (passed to 'bottomline') [readability-suspicious-call-argument]
+35:35: 1st argument 'targey' (passed to 'source') looks like it might be swapped with the 2nd, 'sourse' (passed to 'target') [readability-suspicious-call-argument]
+37:34: 1st argument 'duane' (passed to 'martha') looks like it might be swapped with the 2nd, 'marhta' (passed to 'dwayne') [readability-suspicious-call-argument]
+39:37: 1st argument 'contract' (passed to 'nightly') looks like it might be swapped with the 2nd, 'nighty' (passed to 'contact') [readability-suspicious-call-argument]
+43:43: 1st argument 'dst_buffer' (passed to 'srcBuffer') looks like it might be swapped with the 2nd, 'src_buffer' (passed to 'dstBuffer') [readability-suspicious-call-argument]
+45:28: 1st argument 'btm' (passed to 'leftmost') looks like it might be swapped with the 2nd, 'lft' (passed to 'bottomline') [readability-suspicious-call-argument]
+47:41: 1st argument 'indexOfIt' (passed to 'value') looks like it might be swapped with the 2nd, 'valueOfIt' (passed to 'index') [readability-suspicious-call-argument]
+49:40: 1st argument 'valueRght' (passed to 'valueLeft') looks like it might be swapped with the 2nd, 'valueLft' (passed to 'valueRight') [readability-suspicious-call-argument]
+51:39: 1st argument 'secondary' (passed to 'first') looks like it might be swapped with the 2nd, 'firstly' (passed to 'second') [readability-suspicious-call-argument]
+XEOF
+options3_case "susp.cpp 20" readability-suspicious-call-argument susp.cpp "-std=c++17" '{CheckOptions: {readability-suspicious-call-argument.SubstringSimilarAbove: '"'"'99'"'"'}}' <<'XEOF'
+25:33: 1st argument 'omega' (passed to 'alpha') looks like it might be swapped with the 2nd, 'alpha' (passed to 'omega') [readability-suspicious-call-argument]
+29:44: 1st argument 'qualityFactor' (passed to 'frame') looks like it might be swapped with the 2nd, 'frameIdx' (passed to 'quality') [readability-suspicious-call-argument]
+31:47: 1st argument 'maxWidthValue' (passed to 'rowCount') looks like it might be swapped with the 2nd, 'theRowCount' (passed to 'widthValue') [readability-suspicious-call-argument]
+33:45: 1st argument 'xbottomlinex' (passed to 'leftmost') looks like it might be swapped with the 2nd, 'yleftmosty' (passed to 'bottomline') [readability-suspicious-call-argument]
+35:35: 1st argument 'targey' (passed to 'source') looks like it might be swapped with the 2nd, 'sourse' (passed to 'target') [readability-suspicious-call-argument]
+37:34: 1st argument 'duane' (passed to 'martha') looks like it might be swapped with the 2nd, 'marhta' (passed to 'dwayne') [readability-suspicious-call-argument]
+39:37: 1st argument 'contract' (passed to 'nightly') looks like it might be swapped with the 2nd, 'nighty' (passed to 'contact') [readability-suspicious-call-argument]
+43:43: 1st argument 'dst_buffer' (passed to 'srcBuffer') looks like it might be swapped with the 2nd, 'src_buffer' (passed to 'dstBuffer') [readability-suspicious-call-argument]
+47:41: 1st argument 'indexOfIt' (passed to 'value') looks like it might be swapped with the 2nd, 'valueOfIt' (passed to 'index') [readability-suspicious-call-argument]
+49:40: 1st argument 'valueRght' (passed to 'valueLeft') looks like it might be swapped with the 2nd, 'valueLft' (passed to 'valueRight') [readability-suspicious-call-argument]
+51:39: 1st argument 'secondary' (passed to 'first') looks like it might be swapped with the 2nd, 'firstly' (passed to 'second') [readability-suspicious-call-argument]
+XEOF
+options3_case "susp.cpp 21" readability-suspicious-call-argument susp.cpp "-std=c++17" '{CheckOptions: {readability-suspicious-call-argument.LevenshteinDissimilarBelow: '"'"'0'"'"'}}' <<'XEOF'
+25:33: 1st argument 'omega' (passed to 'alpha') looks like it might be swapped with the 2nd, 'alpha' (passed to 'omega') [readability-suspicious-call-argument]
+29:44: 1st argument 'qualityFactor' (passed to 'frame') looks like it might be swapped with the 2nd, 'frameIdx' (passed to 'quality') [readability-suspicious-call-argument]
+31:47: 1st argument 'maxWidthValue' (passed to 'rowCount') looks like it might be swapped with the 2nd, 'theRowCount' (passed to 'widthValue') [readability-suspicious-call-argument]
+33:45: 1st argument 'xbottomlinex' (passed to 'leftmost') looks like it might be swapped with the 2nd, 'yleftmosty' (passed to 'bottomline') [readability-suspicious-call-argument]
+35:35: 1st argument 'targey' (passed to 'source') looks like it might be swapped with the 2nd, 'sourse' (passed to 'target') [readability-suspicious-call-argument]
+37:34: 1st argument 'duane' (passed to 'martha') looks like it might be swapped with the 2nd, 'marhta' (passed to 'dwayne') [readability-suspicious-call-argument]
+39:37: 1st argument 'contract' (passed to 'nightly') looks like it might be swapped with the 2nd, 'nighty' (passed to 'contact') [readability-suspicious-call-argument]
+43:43: 1st argument 'dst_buffer' (passed to 'srcBuffer') looks like it might be swapped with the 2nd, 'src_buffer' (passed to 'dstBuffer') [readability-suspicious-call-argument]
+47:41: 1st argument 'indexOfIt' (passed to 'value') looks like it might be swapped with the 2nd, 'valueOfIt' (passed to 'index') [readability-suspicious-call-argument]
+49:40: 1st argument 'valueRght' (passed to 'valueLeft') looks like it might be swapped with the 2nd, 'valueLft' (passed to 'valueRight') [readability-suspicious-call-argument]
+51:39: 1st argument 'secondary' (passed to 'first') looks like it might be swapped with the 2nd, 'firstly' (passed to 'second') [readability-suspicious-call-argument]
+XEOF
+options3_case "susp.cpp 22" readability-suspicious-call-argument susp.cpp "-std=c++17" '{CheckOptions: {readability-suspicious-call-argument.LevenshteinDissimilarBelow: '"'"'100'"'"'}}' <<'XEOF'
+25:33: 1st argument 'omega' (passed to 'alpha') looks like it might be swapped with the 2nd, 'alpha' (passed to 'omega') [readability-suspicious-call-argument]
+29:44: 1st argument 'qualityFactor' (passed to 'frame') looks like it might be swapped with the 2nd, 'frameIdx' (passed to 'quality') [readability-suspicious-call-argument]
+31:47: 1st argument 'maxWidthValue' (passed to 'rowCount') looks like it might be swapped with the 2nd, 'theRowCount' (passed to 'widthValue') [readability-suspicious-call-argument]
+33:45: 1st argument 'xbottomlinex' (passed to 'leftmost') looks like it might be swapped with the 2nd, 'yleftmosty' (passed to 'bottomline') [readability-suspicious-call-argument]
+35:35: 1st argument 'targey' (passed to 'source') looks like it might be swapped with the 2nd, 'sourse' (passed to 'target') [readability-suspicious-call-argument]
+37:34: 1st argument 'duane' (passed to 'martha') looks like it might be swapped with the 2nd, 'marhta' (passed to 'dwayne') [readability-suspicious-call-argument]
+39:37: 1st argument 'contract' (passed to 'nightly') looks like it might be swapped with the 2nd, 'nighty' (passed to 'contact') [readability-suspicious-call-argument]
+43:43: 1st argument 'dst_buffer' (passed to 'srcBuffer') looks like it might be swapped with the 2nd, 'src_buffer' (passed to 'dstBuffer') [readability-suspicious-call-argument]
+47:41: 1st argument 'indexOfIt' (passed to 'value') looks like it might be swapped with the 2nd, 'valueOfIt' (passed to 'index') [readability-suspicious-call-argument]
+49:40: 1st argument 'valueRght' (passed to 'valueLeft') looks like it might be swapped with the 2nd, 'valueLft' (passed to 'valueRight') [readability-suspicious-call-argument]
+51:39: 1st argument 'secondary' (passed to 'first') looks like it might be swapped with the 2nd, 'firstly' (passed to 'second') [readability-suspicious-call-argument]
+XEOF
+options3_case "susp.cpp 23" readability-suspicious-call-argument susp.cpp "-std=c++17" '{CheckOptions: {readability-suspicious-call-argument.LevenshteinSimilarAbove: '"'"'0'"'"'}}' <<'XEOF'
+25:33: 1st argument 'omega' (passed to 'alpha') looks like it might be swapped with the 2nd, 'alpha' (passed to 'omega') [readability-suspicious-call-argument]
+27:35: 1st argument 'length' (passed to 'len') looks like it might be swapped with the 2nd, 'number' (passed to 'num') [readability-suspicious-call-argument]
+29:44: 1st argument 'qualityFactor' (passed to 'frame') looks like it might be swapped with the 2nd, 'frameIdx' (passed to 'quality') [readability-suspicious-call-argument]
+31:47: 1st argument 'maxWidthValue' (passed to 'rowCount') looks like it might be swapped with the 2nd, 'theRowCount' (passed to 'widthValue') [readability-suspicious-call-argument]
+33:45: 1st argument 'xbottomlinex' (passed to 'leftmost') looks like it might be swapped with the 2nd, 'yleftmosty' (passed to 'bottomline') [readability-suspicious-call-argument]
+35:35: 1st argument 'targey' (passed to 'source') looks like it might be swapped with the 2nd, 'sourse' (passed to 'target') [readability-suspicious-call-argument]
+37:34: 1st argument 'duane' (passed to 'martha') looks like it might be swapped with the 2nd, 'marhta' (passed to 'dwayne') [readability-suspicious-call-argument]
+39:37: 1st argument 'contract' (passed to 'nightly') looks like it might be swapped with the 2nd, 'nighty' (passed to 'contact') [readability-suspicious-call-argument]
+43:43: 1st argument 'dst_buffer' (passed to 'srcBuffer') looks like it might be swapped with the 2nd, 'src_buffer' (passed to 'dstBuffer') [readability-suspicious-call-argument]
+45:28: 1st argument 'btm' (passed to 'leftmost') looks like it might be swapped with the 2nd, 'lft' (passed to 'bottomline') [readability-suspicious-call-argument]
+47:41: 1st argument 'indexOfIt' (passed to 'value') looks like it might be swapped with the 2nd, 'valueOfIt' (passed to 'index') [readability-suspicious-call-argument]
+49:40: 1st argument 'valueRght' (passed to 'valueLeft') looks like it might be swapped with the 2nd, 'valueLft' (passed to 'valueRight') [readability-suspicious-call-argument]
+51:39: 1st argument 'secondary' (passed to 'first') looks like it might be swapped with the 2nd, 'firstly' (passed to 'second') [readability-suspicious-call-argument]
+XEOF
+options3_case "susp.cpp 24" readability-suspicious-call-argument susp.cpp "-std=c++17" '{CheckOptions: {readability-suspicious-call-argument.LevenshteinSimilarAbove: '"'"'99'"'"'}}' <<'XEOF'
+25:33: 1st argument 'omega' (passed to 'alpha') looks like it might be swapped with the 2nd, 'alpha' (passed to 'omega') [readability-suspicious-call-argument]
+29:44: 1st argument 'qualityFactor' (passed to 'frame') looks like it might be swapped with the 2nd, 'frameIdx' (passed to 'quality') [readability-suspicious-call-argument]
+31:47: 1st argument 'maxWidthValue' (passed to 'rowCount') looks like it might be swapped with the 2nd, 'theRowCount' (passed to 'widthValue') [readability-suspicious-call-argument]
+33:45: 1st argument 'xbottomlinex' (passed to 'leftmost') looks like it might be swapped with the 2nd, 'yleftmosty' (passed to 'bottomline') [readability-suspicious-call-argument]
+35:35: 1st argument 'targey' (passed to 'source') looks like it might be swapped with the 2nd, 'sourse' (passed to 'target') [readability-suspicious-call-argument]
+37:34: 1st argument 'duane' (passed to 'martha') looks like it might be swapped with the 2nd, 'marhta' (passed to 'dwayne') [readability-suspicious-call-argument]
+39:37: 1st argument 'contract' (passed to 'nightly') looks like it might be swapped with the 2nd, 'nighty' (passed to 'contact') [readability-suspicious-call-argument]
+43:43: 1st argument 'dst_buffer' (passed to 'srcBuffer') looks like it might be swapped with the 2nd, 'src_buffer' (passed to 'dstBuffer') [readability-suspicious-call-argument]
+47:41: 1st argument 'indexOfIt' (passed to 'value') looks like it might be swapped with the 2nd, 'valueOfIt' (passed to 'index') [readability-suspicious-call-argument]
+49:40: 1st argument 'valueRght' (passed to 'valueLeft') looks like it might be swapped with the 2nd, 'valueLft' (passed to 'valueRight') [readability-suspicious-call-argument]
+51:39: 1st argument 'secondary' (passed to 'first') looks like it might be swapped with the 2nd, 'firstly' (passed to 'second') [readability-suspicious-call-argument]
+XEOF
+options3_case "susp.cpp 25" readability-suspicious-call-argument susp.cpp "-std=c++17" '{CheckOptions: {readability-suspicious-call-argument.JaroWinklerDissimilarBelow: '"'"'0'"'"'}}' <<'XEOF'
+25:33: 1st argument 'omega' (passed to 'alpha') looks like it might be swapped with the 2nd, 'alpha' (passed to 'omega') [readability-suspicious-call-argument]
+29:44: 1st argument 'qualityFactor' (passed to 'frame') looks like it might be swapped with the 2nd, 'frameIdx' (passed to 'quality') [readability-suspicious-call-argument]
+31:47: 1st argument 'maxWidthValue' (passed to 'rowCount') looks like it might be swapped with the 2nd, 'theRowCount' (passed to 'widthValue') [readability-suspicious-call-argument]
+33:45: 1st argument 'xbottomlinex' (passed to 'leftmost') looks like it might be swapped with the 2nd, 'yleftmosty' (passed to 'bottomline') [readability-suspicious-call-argument]
+35:35: 1st argument 'targey' (passed to 'source') looks like it might be swapped with the 2nd, 'sourse' (passed to 'target') [readability-suspicious-call-argument]
+37:34: 1st argument 'duane' (passed to 'martha') looks like it might be swapped with the 2nd, 'marhta' (passed to 'dwayne') [readability-suspicious-call-argument]
+39:37: 1st argument 'contract' (passed to 'nightly') looks like it might be swapped with the 2nd, 'nighty' (passed to 'contact') [readability-suspicious-call-argument]
+43:43: 1st argument 'dst_buffer' (passed to 'srcBuffer') looks like it might be swapped with the 2nd, 'src_buffer' (passed to 'dstBuffer') [readability-suspicious-call-argument]
+47:41: 1st argument 'indexOfIt' (passed to 'value') looks like it might be swapped with the 2nd, 'valueOfIt' (passed to 'index') [readability-suspicious-call-argument]
+49:40: 1st argument 'valueRght' (passed to 'valueLeft') looks like it might be swapped with the 2nd, 'valueLft' (passed to 'valueRight') [readability-suspicious-call-argument]
+51:39: 1st argument 'secondary' (passed to 'first') looks like it might be swapped with the 2nd, 'firstly' (passed to 'second') [readability-suspicious-call-argument]
+XEOF
+options3_case "susp.cpp 26" readability-suspicious-call-argument susp.cpp "-std=c++17" '{CheckOptions: {readability-suspicious-call-argument.JaroWinklerDissimilarBelow: '"'"'100'"'"'}}' <<'XEOF'
+25:33: 1st argument 'omega' (passed to 'alpha') looks like it might be swapped with the 2nd, 'alpha' (passed to 'omega') [readability-suspicious-call-argument]
+29:44: 1st argument 'qualityFactor' (passed to 'frame') looks like it might be swapped with the 2nd, 'frameIdx' (passed to 'quality') [readability-suspicious-call-argument]
+31:47: 1st argument 'maxWidthValue' (passed to 'rowCount') looks like it might be swapped with the 2nd, 'theRowCount' (passed to 'widthValue') [readability-suspicious-call-argument]
+33:45: 1st argument 'xbottomlinex' (passed to 'leftmost') looks like it might be swapped with the 2nd, 'yleftmosty' (passed to 'bottomline') [readability-suspicious-call-argument]
+35:35: 1st argument 'targey' (passed to 'source') looks like it might be swapped with the 2nd, 'sourse' (passed to 'target') [readability-suspicious-call-argument]
+37:34: 1st argument 'duane' (passed to 'martha') looks like it might be swapped with the 2nd, 'marhta' (passed to 'dwayne') [readability-suspicious-call-argument]
+39:37: 1st argument 'contract' (passed to 'nightly') looks like it might be swapped with the 2nd, 'nighty' (passed to 'contact') [readability-suspicious-call-argument]
+43:43: 1st argument 'dst_buffer' (passed to 'srcBuffer') looks like it might be swapped with the 2nd, 'src_buffer' (passed to 'dstBuffer') [readability-suspicious-call-argument]
+47:41: 1st argument 'indexOfIt' (passed to 'value') looks like it might be swapped with the 2nd, 'valueOfIt' (passed to 'index') [readability-suspicious-call-argument]
+49:40: 1st argument 'valueRght' (passed to 'valueLeft') looks like it might be swapped with the 2nd, 'valueLft' (passed to 'valueRight') [readability-suspicious-call-argument]
+51:39: 1st argument 'secondary' (passed to 'first') looks like it might be swapped with the 2nd, 'firstly' (passed to 'second') [readability-suspicious-call-argument]
+XEOF
+options3_case "susp.cpp 27" readability-suspicious-call-argument susp.cpp "-std=c++17" '{CheckOptions: {readability-suspicious-call-argument.JaroWinklerSimilarAbove: '"'"'0'"'"'}}' <<'XEOF'
+25:33: 1st argument 'omega' (passed to 'alpha') looks like it might be swapped with the 2nd, 'alpha' (passed to 'omega') [readability-suspicious-call-argument]
+29:44: 1st argument 'qualityFactor' (passed to 'frame') looks like it might be swapped with the 2nd, 'frameIdx' (passed to 'quality') [readability-suspicious-call-argument]
+31:47: 1st argument 'maxWidthValue' (passed to 'rowCount') looks like it might be swapped with the 2nd, 'theRowCount' (passed to 'widthValue') [readability-suspicious-call-argument]
+33:45: 1st argument 'xbottomlinex' (passed to 'leftmost') looks like it might be swapped with the 2nd, 'yleftmosty' (passed to 'bottomline') [readability-suspicious-call-argument]
+35:35: 1st argument 'targey' (passed to 'source') looks like it might be swapped with the 2nd, 'sourse' (passed to 'target') [readability-suspicious-call-argument]
+37:34: 1st argument 'duane' (passed to 'martha') looks like it might be swapped with the 2nd, 'marhta' (passed to 'dwayne') [readability-suspicious-call-argument]
+39:37: 1st argument 'contract' (passed to 'nightly') looks like it might be swapped with the 2nd, 'nighty' (passed to 'contact') [readability-suspicious-call-argument]
+43:43: 1st argument 'dst_buffer' (passed to 'srcBuffer') looks like it might be swapped with the 2nd, 'src_buffer' (passed to 'dstBuffer') [readability-suspicious-call-argument]
+45:28: 1st argument 'btm' (passed to 'leftmost') looks like it might be swapped with the 2nd, 'lft' (passed to 'bottomline') [readability-suspicious-call-argument]
+47:41: 1st argument 'indexOfIt' (passed to 'value') looks like it might be swapped with the 2nd, 'valueOfIt' (passed to 'index') [readability-suspicious-call-argument]
+49:40: 1st argument 'valueRght' (passed to 'valueLeft') looks like it might be swapped with the 2nd, 'valueLft' (passed to 'valueRight') [readability-suspicious-call-argument]
+51:39: 1st argument 'secondary' (passed to 'first') looks like it might be swapped with the 2nd, 'firstly' (passed to 'second') [readability-suspicious-call-argument]
+XEOF
+options3_case "susp.cpp 28" readability-suspicious-call-argument susp.cpp "-std=c++17" '{CheckOptions: {readability-suspicious-call-argument.JaroWinklerSimilarAbove: '"'"'99'"'"'}}' <<'XEOF'
+25:33: 1st argument 'omega' (passed to 'alpha') looks like it might be swapped with the 2nd, 'alpha' (passed to 'omega') [readability-suspicious-call-argument]
+29:44: 1st argument 'qualityFactor' (passed to 'frame') looks like it might be swapped with the 2nd, 'frameIdx' (passed to 'quality') [readability-suspicious-call-argument]
+31:47: 1st argument 'maxWidthValue' (passed to 'rowCount') looks like it might be swapped with the 2nd, 'theRowCount' (passed to 'widthValue') [readability-suspicious-call-argument]
+33:45: 1st argument 'xbottomlinex' (passed to 'leftmost') looks like it might be swapped with the 2nd, 'yleftmosty' (passed to 'bottomline') [readability-suspicious-call-argument]
+35:35: 1st argument 'targey' (passed to 'source') looks like it might be swapped with the 2nd, 'sourse' (passed to 'target') [readability-suspicious-call-argument]
+37:34: 1st argument 'duane' (passed to 'martha') looks like it might be swapped with the 2nd, 'marhta' (passed to 'dwayne') [readability-suspicious-call-argument]
+39:37: 1st argument 'contract' (passed to 'nightly') looks like it might be swapped with the 2nd, 'nighty' (passed to 'contact') [readability-suspicious-call-argument]
+43:43: 1st argument 'dst_buffer' (passed to 'srcBuffer') looks like it might be swapped with the 2nd, 'src_buffer' (passed to 'dstBuffer') [readability-suspicious-call-argument]
+47:41: 1st argument 'indexOfIt' (passed to 'value') looks like it might be swapped with the 2nd, 'valueOfIt' (passed to 'index') [readability-suspicious-call-argument]
+49:40: 1st argument 'valueRght' (passed to 'valueLeft') looks like it might be swapped with the 2nd, 'valueLft' (passed to 'valueRight') [readability-suspicious-call-argument]
+51:39: 1st argument 'secondary' (passed to 'first') looks like it might be swapped with the 2nd, 'firstly' (passed to 'second') [readability-suspicious-call-argument]
+XEOF
+options3_case "susp.cpp 29" readability-suspicious-call-argument susp.cpp "-std=c++17" '{CheckOptions: {readability-suspicious-call-argument.DiceDissimilarBelow: '"'"'0'"'"'}}' <<'XEOF'
+25:33: 1st argument 'omega' (passed to 'alpha') looks like it might be swapped with the 2nd, 'alpha' (passed to 'omega') [readability-suspicious-call-argument]
+29:44: 1st argument 'qualityFactor' (passed to 'frame') looks like it might be swapped with the 2nd, 'frameIdx' (passed to 'quality') [readability-suspicious-call-argument]
+31:47: 1st argument 'maxWidthValue' (passed to 'rowCount') looks like it might be swapped with the 2nd, 'theRowCount' (passed to 'widthValue') [readability-suspicious-call-argument]
+33:45: 1st argument 'xbottomlinex' (passed to 'leftmost') looks like it might be swapped with the 2nd, 'yleftmosty' (passed to 'bottomline') [readability-suspicious-call-argument]
+35:35: 1st argument 'targey' (passed to 'source') looks like it might be swapped with the 2nd, 'sourse' (passed to 'target') [readability-suspicious-call-argument]
+37:34: 1st argument 'duane' (passed to 'martha') looks like it might be swapped with the 2nd, 'marhta' (passed to 'dwayne') [readability-suspicious-call-argument]
+39:37: 1st argument 'contract' (passed to 'nightly') looks like it might be swapped with the 2nd, 'nighty' (passed to 'contact') [readability-suspicious-call-argument]
+47:41: 1st argument 'indexOfIt' (passed to 'value') looks like it might be swapped with the 2nd, 'valueOfIt' (passed to 'index') [readability-suspicious-call-argument]
+51:39: 1st argument 'secondary' (passed to 'first') looks like it might be swapped with the 2nd, 'firstly' (passed to 'second') [readability-suspicious-call-argument]
+XEOF
+options3_case "susp.cpp 30" readability-suspicious-call-argument susp.cpp "-std=c++17" '{CheckOptions: {readability-suspicious-call-argument.DiceDissimilarBelow: '"'"'100'"'"'}}' <<'XEOF'
+25:33: 1st argument 'omega' (passed to 'alpha') looks like it might be swapped with the 2nd, 'alpha' (passed to 'omega') [readability-suspicious-call-argument]
+29:44: 1st argument 'qualityFactor' (passed to 'frame') looks like it might be swapped with the 2nd, 'frameIdx' (passed to 'quality') [readability-suspicious-call-argument]
+31:47: 1st argument 'maxWidthValue' (passed to 'rowCount') looks like it might be swapped with the 2nd, 'theRowCount' (passed to 'widthValue') [readability-suspicious-call-argument]
+33:45: 1st argument 'xbottomlinex' (passed to 'leftmost') looks like it might be swapped with the 2nd, 'yleftmosty' (passed to 'bottomline') [readability-suspicious-call-argument]
+35:35: 1st argument 'targey' (passed to 'source') looks like it might be swapped with the 2nd, 'sourse' (passed to 'target') [readability-suspicious-call-argument]
+37:34: 1st argument 'duane' (passed to 'martha') looks like it might be swapped with the 2nd, 'marhta' (passed to 'dwayne') [readability-suspicious-call-argument]
+39:37: 1st argument 'contract' (passed to 'nightly') looks like it might be swapped with the 2nd, 'nighty' (passed to 'contact') [readability-suspicious-call-argument]
+43:43: 1st argument 'dst_buffer' (passed to 'srcBuffer') looks like it might be swapped with the 2nd, 'src_buffer' (passed to 'dstBuffer') [readability-suspicious-call-argument]
+47:41: 1st argument 'indexOfIt' (passed to 'value') looks like it might be swapped with the 2nd, 'valueOfIt' (passed to 'index') [readability-suspicious-call-argument]
+49:40: 1st argument 'valueRght' (passed to 'valueLeft') looks like it might be swapped with the 2nd, 'valueLft' (passed to 'valueRight') [readability-suspicious-call-argument]
+51:39: 1st argument 'secondary' (passed to 'first') looks like it might be swapped with the 2nd, 'firstly' (passed to 'second') [readability-suspicious-call-argument]
+XEOF
+options3_case "susp.cpp 31" readability-suspicious-call-argument susp.cpp "-std=c++17" '{CheckOptions: {readability-suspicious-call-argument.DiceSimilarAbove: '"'"'0'"'"'}}' <<'XEOF'
+25:33: 1st argument 'omega' (passed to 'alpha') looks like it might be swapped with the 2nd, 'alpha' (passed to 'omega') [readability-suspicious-call-argument]
+29:44: 1st argument 'qualityFactor' (passed to 'frame') looks like it might be swapped with the 2nd, 'frameIdx' (passed to 'quality') [readability-suspicious-call-argument]
+31:47: 1st argument 'maxWidthValue' (passed to 'rowCount') looks like it might be swapped with the 2nd, 'theRowCount' (passed to 'widthValue') [readability-suspicious-call-argument]
+33:45: 1st argument 'xbottomlinex' (passed to 'leftmost') looks like it might be swapped with the 2nd, 'yleftmosty' (passed to 'bottomline') [readability-suspicious-call-argument]
+35:35: 1st argument 'targey' (passed to 'source') looks like it might be swapped with the 2nd, 'sourse' (passed to 'target') [readability-suspicious-call-argument]
+37:34: 1st argument 'duane' (passed to 'martha') looks like it might be swapped with the 2nd, 'marhta' (passed to 'dwayne') [readability-suspicious-call-argument]
+39:37: 1st argument 'contract' (passed to 'nightly') looks like it might be swapped with the 2nd, 'nighty' (passed to 'contact') [readability-suspicious-call-argument]
+43:43: 1st argument 'dst_buffer' (passed to 'srcBuffer') looks like it might be swapped with the 2nd, 'src_buffer' (passed to 'dstBuffer') [readability-suspicious-call-argument]
+45:28: 1st argument 'btm' (passed to 'leftmost') looks like it might be swapped with the 2nd, 'lft' (passed to 'bottomline') [readability-suspicious-call-argument]
+47:41: 1st argument 'indexOfIt' (passed to 'value') looks like it might be swapped with the 2nd, 'valueOfIt' (passed to 'index') [readability-suspicious-call-argument]
+49:40: 1st argument 'valueRght' (passed to 'valueLeft') looks like it might be swapped with the 2nd, 'valueLft' (passed to 'valueRight') [readability-suspicious-call-argument]
+51:39: 1st argument 'secondary' (passed to 'first') looks like it might be swapped with the 2nd, 'firstly' (passed to 'second') [readability-suspicious-call-argument]
+XEOF
+options3_case "susp.cpp 32" readability-suspicious-call-argument susp.cpp "-std=c++17" '{CheckOptions: {readability-suspicious-call-argument.DiceSimilarAbove: '"'"'99'"'"'}}' <<'XEOF'
+25:33: 1st argument 'omega' (passed to 'alpha') looks like it might be swapped with the 2nd, 'alpha' (passed to 'omega') [readability-suspicious-call-argument]
+29:44: 1st argument 'qualityFactor' (passed to 'frame') looks like it might be swapped with the 2nd, 'frameIdx' (passed to 'quality') [readability-suspicious-call-argument]
+31:47: 1st argument 'maxWidthValue' (passed to 'rowCount') looks like it might be swapped with the 2nd, 'theRowCount' (passed to 'widthValue') [readability-suspicious-call-argument]
+33:45: 1st argument 'xbottomlinex' (passed to 'leftmost') looks like it might be swapped with the 2nd, 'yleftmosty' (passed to 'bottomline') [readability-suspicious-call-argument]
+35:35: 1st argument 'targey' (passed to 'source') looks like it might be swapped with the 2nd, 'sourse' (passed to 'target') [readability-suspicious-call-argument]
+37:34: 1st argument 'duane' (passed to 'martha') looks like it might be swapped with the 2nd, 'marhta' (passed to 'dwayne') [readability-suspicious-call-argument]
+39:37: 1st argument 'contract' (passed to 'nightly') looks like it might be swapped with the 2nd, 'nighty' (passed to 'contact') [readability-suspicious-call-argument]
+47:41: 1st argument 'indexOfIt' (passed to 'value') looks like it might be swapped with the 2nd, 'valueOfIt' (passed to 'index') [readability-suspicious-call-argument]
+51:39: 1st argument 'secondary' (passed to 'first') looks like it might be swapped with the 2nd, 'firstly' (passed to 'second') [readability-suspicious-call-argument]
+XEOF
+options3_case "susp.cpp 33" readability-suspicious-call-argument susp.cpp "-std=c++17" '{CheckOptions: {readability-suspicious-call-argument.MinimumIdentifierNameLength: '"'"'2'"'"'}}' <<'XEOF'
+25:33: 1st argument 'omega' (passed to 'alpha') looks like it might be swapped with the 2nd, 'alpha' (passed to 'omega') [readability-suspicious-call-argument]
+29:44: 1st argument 'qualityFactor' (passed to 'frame') looks like it might be swapped with the 2nd, 'frameIdx' (passed to 'quality') [readability-suspicious-call-argument]
+31:47: 1st argument 'maxWidthValue' (passed to 'rowCount') looks like it might be swapped with the 2nd, 'theRowCount' (passed to 'widthValue') [readability-suspicious-call-argument]
+33:45: 1st argument 'xbottomlinex' (passed to 'leftmost') looks like it might be swapped with the 2nd, 'yleftmosty' (passed to 'bottomline') [readability-suspicious-call-argument]
+35:35: 1st argument 'targey' (passed to 'source') looks like it might be swapped with the 2nd, 'sourse' (passed to 'target') [readability-suspicious-call-argument]
+37:34: 1st argument 'duane' (passed to 'martha') looks like it might be swapped with the 2nd, 'marhta' (passed to 'dwayne') [readability-suspicious-call-argument]
+39:37: 1st argument 'contract' (passed to 'nightly') looks like it might be swapped with the 2nd, 'nighty' (passed to 'contact') [readability-suspicious-call-argument]
+41:27: 1st argument 'cd' (passed to 'ab') looks like it might be swapped with the 2nd, 'ab' (passed to 'cd') [readability-suspicious-call-argument]
+43:43: 1st argument 'dst_buffer' (passed to 'srcBuffer') looks like it might be swapped with the 2nd, 'src_buffer' (passed to 'dstBuffer') [readability-suspicious-call-argument]
+47:41: 1st argument 'indexOfIt' (passed to 'value') looks like it might be swapped with the 2nd, 'valueOfIt' (passed to 'index') [readability-suspicious-call-argument]
+49:40: 1st argument 'valueRght' (passed to 'valueLeft') looks like it might be swapped with the 2nd, 'valueLft' (passed to 'valueRight') [readability-suspicious-call-argument]
+51:39: 1st argument 'secondary' (passed to 'first') looks like it might be swapped with the 2nd, 'firstly' (passed to 'second') [readability-suspicious-call-argument]
+XEOF
+options3_case "susp.cpp 34" readability-suspicious-call-argument susp.cpp "-std=c++17" '{CheckOptions: {readability-suspicious-call-argument.MinimumIdentifierNameLength: '"'"'6'"'"'}}' <<'XEOF'
+31:47: 1st argument 'maxWidthValue' (passed to 'rowCount') looks like it might be swapped with the 2nd, 'theRowCount' (passed to 'widthValue') [readability-suspicious-call-argument]
+33:45: 1st argument 'xbottomlinex' (passed to 'leftmost') looks like it might be swapped with the 2nd, 'yleftmosty' (passed to 'bottomline') [readability-suspicious-call-argument]
+35:35: 1st argument 'targey' (passed to 'source') looks like it might be swapped with the 2nd, 'sourse' (passed to 'target') [readability-suspicious-call-argument]
+39:37: 1st argument 'contract' (passed to 'nightly') looks like it might be swapped with the 2nd, 'nighty' (passed to 'contact') [readability-suspicious-call-argument]
+43:43: 1st argument 'dst_buffer' (passed to 'srcBuffer') looks like it might be swapped with the 2nd, 'src_buffer' (passed to 'dstBuffer') [readability-suspicious-call-argument]
+49:40: 1st argument 'valueRght' (passed to 'valueLeft') looks like it might be swapped with the 2nd, 'valueLft' (passed to 'valueRight') [readability-suspicious-call-argument]
+XEOF
+options3_case "susp.cpp 35" readability-suspicious-call-argument susp.cpp "-std=c++17" '{CheckOptions: {readability-suspicious-call-argument.Abbreviations: '"'"'lft=leftmost;btm=bottomline'"'"'}}' <<'XEOF'
+25:33: 1st argument 'omega' (passed to 'alpha') looks like it might be swapped with the 2nd, 'alpha' (passed to 'omega') [readability-suspicious-call-argument]
+29:44: 1st argument 'qualityFactor' (passed to 'frame') looks like it might be swapped with the 2nd, 'frameIdx' (passed to 'quality') [readability-suspicious-call-argument]
+31:47: 1st argument 'maxWidthValue' (passed to 'rowCount') looks like it might be swapped with the 2nd, 'theRowCount' (passed to 'widthValue') [readability-suspicious-call-argument]
+33:45: 1st argument 'xbottomlinex' (passed to 'leftmost') looks like it might be swapped with the 2nd, 'yleftmosty' (passed to 'bottomline') [readability-suspicious-call-argument]
+35:35: 1st argument 'targey' (passed to 'source') looks like it might be swapped with the 2nd, 'sourse' (passed to 'target') [readability-suspicious-call-argument]
+37:34: 1st argument 'duane' (passed to 'martha') looks like it might be swapped with the 2nd, 'marhta' (passed to 'dwayne') [readability-suspicious-call-argument]
+39:37: 1st argument 'contract' (passed to 'nightly') looks like it might be swapped with the 2nd, 'nighty' (passed to 'contact') [readability-suspicious-call-argument]
+43:43: 1st argument 'dst_buffer' (passed to 'srcBuffer') looks like it might be swapped with the 2nd, 'src_buffer' (passed to 'dstBuffer') [readability-suspicious-call-argument]
+45:28: 1st argument 'btm' (passed to 'leftmost') looks like it might be swapped with the 2nd, 'lft' (passed to 'bottomline') [readability-suspicious-call-argument]
+47:41: 1st argument 'indexOfIt' (passed to 'value') looks like it might be swapped with the 2nd, 'valueOfIt' (passed to 'index') [readability-suspicious-call-argument]
+49:40: 1st argument 'valueRght' (passed to 'valueLeft') looks like it might be swapped with the 2nd, 'valueLft' (passed to 'valueRight') [readability-suspicious-call-argument]
+51:39: 1st argument 'secondary' (passed to 'first') looks like it might be swapped with the 2nd, 'firstly' (passed to 'second') [readability-suspicious-call-argument]
+XEOF
