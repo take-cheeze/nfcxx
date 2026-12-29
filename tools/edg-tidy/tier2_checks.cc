@@ -1,4 +1,6 @@
 #include "tier2_checks.h"
+
+#include "macros.h"
 #include "ext.h"
 #include "edg_tidy_bridge.h"
 
@@ -907,7 +909,11 @@ bool run_tier2_checks(const SourceBuffer &buf,
   std::vector<std::vector<const EdgSemanticDiag *>> per_file(headers.size() + 1);
   for (size_t i = 0; i < sem_count; ++i) {
     const size_t file = static_cast<size_t>(sem_diags[i].header + 1);
-    if (sem_diags[i].check == nullptr) {
+    if (sem_diags[i].check != nullptr && strcmp(sem_diags[i].check, "@macro") == 0) {
+      unsigned end_line = 0, end_col = 0;
+      sscanf(sem_diags[i].message, "%u %u", &end_line, &end_col);
+      note_macro_range(buf.path, sem_diags[i].line, sem_diags[i].col, end_line, end_col);
+    } else if (sem_diags[i].check == nullptr) {
       crashed.push_back(headers[file - 1]);
     } else {
       per_file[file].push_back(&sem_diags[i]);

@@ -4702,6 +4702,28 @@ void cpp_driver(void) {
   exp_system_header_name = FALSE;
 }
 
+#if RECORD_MACRO_INVOCATIONS
+/* Where each macro invocation written in the primary file begins and ends, as
+   "@macro" entries: the IgnoreMacros options are applied outside the tree. */
+static void tidy_note_macros(a_macro_invocation_record_block_ptr block) {
+  if (block == NULL) return;
+  tidy_note_macros(block->left_subtree);
+  for (int i = 0; i < MACRO_INVOCATION_RECORDS_PER_BLOCK; ++i) {
+    const a_macro_invocation_record &r = block->records[i];
+    if (r.assoc_macro == NULL || r.parent_macro_index != NO_PARENT_MACRO_INVOCATION || r.start.seq == 0) continue;
+    a_source_position from = null_source_position, to = null_source_position;
+    from.seq = r.start.seq;
+    to.seq = r.end.seq != 0 ? r.end.seq : r.start.seq;
+    a_line_number line = 0, end_line = 0;
+    if (!tidy_in_primary(&from, &line) || !tidy_in_primary(&to, &end_line)) continue;
+    const std::string end = std::to_string(end_line) + " " +
+        std::to_string(g_columns.byte_col((uint32_t)end_line, r.end.seq != 0 ? r.end.column : r.start.column));
+    push_sem_diag(EDG_SEM_PLAIN, "@macro", (uint32_t)line, (uint32_t)r.start.column, end.c_str(), NULL);
+  }
+  tidy_note_macros(block->right_subtree);
+}
+#endif /* RECORD_MACRO_INVOCATIONS */
+
 static void tidy_run_pass(void) {
   std::unordered_set<const void *> visited;
   g_visited = &visited;
@@ -4811,6 +4833,9 @@ void back_end(void) {
   /* Before the primary file's pass, so that the children start clean. */
   for (size_t i = 0; i < g_header_count; ++i) tidy_run_header_pass(i);
   tidy_run_pass();
+#if RECORD_MACRO_INVOCATIONS
+  tidy_note_macros(il_header.root_macro_invocation_record_block);
+#endif
 }
 
 END_EDG_NAMESPACE
