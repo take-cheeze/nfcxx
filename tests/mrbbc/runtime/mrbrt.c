@@ -23028,7 +23028,14 @@ static __attribute__((noinline)) int ic_hit(SendIC *ic, int finder, const MV *ca
   MHit h = {ic->def, ic->row};
   const MDef *d = hit_def(h, &buf);
   int id;
-  if (finder == 1) return visible_arity_from(d, caller, recv, name, argc, kw);
+  if (finder == 1) {
+    /* (a public method passes any caller, and the cell has checked this count for it: a run-time accessor's hit, which
+     * is never fast, at every call) */
+    if (ic->checked == IC_CALL(argc, kw) && d->visibility == 0 && d->id >= 0) return def_pending(d);
+    id = visible_arity_from(d, caller, recv, name, argc, kw);
+    if (d->visibility == 0 && id >= 0) ic->checked = IC_CALL(argc, kw);
+    return id;
+  }
   if (ic->checked == IC_CALL(argc, kw)) return def_pending(d);
   id = check_arity(d, argc, kw);
   ic->checked = IC_CALL(argc, kw);

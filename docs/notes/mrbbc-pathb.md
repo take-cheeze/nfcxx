@@ -6319,6 +6319,48 @@ The tests are `fast_entry.rb`, `fast_entry_calls.rb` and `fast_entry_writes.rb` 
 Array subclass its own `[]`), and the counts in `run.sh`.
 
 
+### Fast code at the call, and what else optcarrot's frame needed
+
+optcarrot's native build (see "Lookup speed") ran 109 million instructions a frame in the steady state (callgrind, a 60-frame
+run less a 20-frame one), about 110 fps on the hot-path figure. The steps below bring it to 56 million with QBE and about
+48 million with the C backend. Measured interleaved on one machine, 600 frames of `Lan_Master.nes`, median of seven runs:
+native QBE 197 fps, native C backend 229, Ruby 4.1 `--yjit` 175, `--zjit` 204 (the interpreter 46; TruffleRuby 34 reaches 125
+in 600 frames and 240 once warm, at 3000). Each step was taken from a profile of the one before; none uses a fact of the
+program that `FAST_ENTRY` and `IVAR_DIRECT` did not already use, and each has a program that breaks its assumption.
+
+- **A body with an instruction the fast code has not** keeps its fast code: that instruction leaves, as a failed test does,
+  so `Fiber.yield if @target <= @clock` is fast on the way that does not yield. A body is refused only when no return is
+  reached past such an instruction.
+- **A budget per fast body** (`mrbbc_febN`): a leave adds one and a return takes one off; past 256 the fast code is not tried,
+  so a body that leaves more often than it returns stops paying for both copies.
+- **More instructions**: `%` of small integers, `ary << v` onto an Array with room (not frozen, boxed items; the length is in
+  the undo log), `AREF` (an item of the Array of a multiple assignment), and calls from a body's own code of fast code that
+  writes (`fe_wrap` passes the caller's undo log, and `mrbbc_fe_undo` takes the writes back before the ordinary call).
+- **`FE_INLINE`**: a call of a small method (100 instructions at most, 32 sites a function) from a body's own code has the
+  method's fast code in place (`fe_inline`), on the words of the call's vector, with the call as it was where it leaves.
+  Where the receiver is the caller's self (the words are compared) and the caller's `IVAR_DIRECT` guard holds for a family
+  inside the callee's, the copy tests self no further than its count of slots.
+- **`IVAR_DIRECT` in a body `CALL_INLINE` lowers** at a self call: the reads and writes use the caller's guard, whose count of
+  slots covers the variables of the methods the caller's sends may inline.
+- **`RAW_SLOT`**: fast code keeps a slot's word as it read it (8: a Float kept unboxed, 12: unset) while the uses are tests that
+  leave on both anyway (a small integer's, an object's kind) or the truth of a word nothing reads again. Any other use, a
+  jump and a label settle the word first (`settle`: 8 leaves, 12 becomes nil); the liveness is `arrs_liveness`'s.
+- **`CONST_SITE`**: a constant read in a lexical scope (`mrbbc_getconst_lex`) has a 32-byte cell that names the entry of the
+  runtime's constant cache that answered it and the method epoch then. The lowered code takes the entry's value while the
+  epoch is the cell's and the entry still has the cell's keys; `mrbbc_getconst_lex_c` fills the cell. Every definition and
+  removal of a constant moves the epoch, which the table itself relies on. (optcarrot's constants are not static: the
+  program calls `const_get`.)
+- **`DYN_SEND_CACHE`**: `send(*DISPATCH[op])` and `send(mode, ...)` looked the name up through its text at every call. The
+  answers are kept by the receiver's class, the Symbol's word and the call, for one method epoch, only for an object with
+  no singleton methods and no extended modules whose class's method is the one found and needs no entry state.
+- **`DYN_ATTR_IC`**: a reader made at run time (`attr_reader id` in a loop, optcarrot's `@conf.loglevel` at every CPU
+  instruction) reads through an inline cache cell of its name (`mrbbc_dyn_attr_call`).
+- `rotate!(n)` of an Array of 32 items or fewer goes round by one copy on the stack (the PPU's sixteen pixels a tile).
+
+Tests: `fast_entry_inline.rb`, `const_site.rb`, `dyn_attr_ic.rb`, `dyn_send_cache.rb`, `ary_rotate_short.rb`, and the counts of
+`run.sh`'s `fast_entry` check. What is left, by the last profile: the PPU's scanline block is 40 % of a frame (its tests of
+tags, kinds and bounds, and QBE's traffic through the frame), the CPU's `send(*DISPATCH[op])` and its handlers about 20 %.
+
 ### Where the compiled code is behind gcc's C++ (the battle simulator)
 
 `tools/battlesim/rpg2k.rb` is `rpg2k.hpp` statement for statement, so the two can be compared method by method (callgrind; the Ruby through the C backend and
