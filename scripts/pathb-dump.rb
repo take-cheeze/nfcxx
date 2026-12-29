@@ -221,16 +221,17 @@ if csky
   $host_sys_cxx = "#{prefix}g++"
   $host_sys_cc = "#{prefix}gcc"
 end
-# rv32 and rv32i (bare-metal RISC-V, ILP32 soft float): the front end's linux_riscv32 target, hosted with riscv32-none-elf-g++'s
+# rv32, rv32i, rv32f and rv32d (bare-metal RISC-V, ILP32): the front end's linux_riscv32 target, hosted with riscv32-none-elf-g++'s
 # (RV32_PREFIX) headers, and with that compiler's predefined macros in place of the front end's
-rv32 = %w[rv32 rv32i].include?(target)
+rv32 = %w[rv32 rv32i rv32f rv32d].include?(target)
 if rv32
   require_relative "pathb-rv32"
-  march = target == "rv32i" ? "rv32i" : "rv32im"
+  march = PathbRv32.march(target)
+  abi = PathbRv32.abi(target)
   target = "linux_riscv32"
   $host_sys_cxx = "#{PathbRv32.prefix}g++"
   $host_sys_cc = "#{PathbRv32.prefix}gcc"
-  $host_sys_flags = ["-march=#{march}", "-mabi=ilp32"]
+  $host_sys_flags = ["-march=#{march}", "-mabi=#{abi}"]
 end
 unless target.empty?
   die("pathb-dump: --target needs --freestanding (the host's library headers are the host target's)") unless hosted == "0" || mingw || csky || rv32

@@ -1,0 +1,1 @@
+- `--target=rv32`: hardware floats (`-mabi=ilp32f` and `ilp32d`), `long double` values, `std::atomic` and the `__atomic_`/`__sync_` built-ins (interrupts masked; one hart, machine mode), `-flto` and `tools/pathb-cg --obj`. CI runs the RV32 tests with xPack's toolchain.

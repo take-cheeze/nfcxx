@@ -1,0 +1,1 @@
+- Path B (x86-64): a 32-bit comparison of a 64-bit value in memory with a constant could compare all 64 bits, so `(int)*p == 0` on a `long` was false when only the high half was set.

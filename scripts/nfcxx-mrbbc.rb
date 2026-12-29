@@ -176,7 +176,9 @@ module NfcxxMrbbc
                         pathb-ssa-structurize llvm-to-pathb sycl-rewrite cpp-feature-checklist cpp-feature-report
                         driver-options response-file pathb-c-emit].map do |name|
     Helper.new(name: name, var: "NFCXX_#{name.upcase.tr('-', '_')}_BACKEND", build: ["scripts/#{name}.rb"], stale: [],
-               status: false, script: "#{name}.rb", gc_max: name == "pathb-borrowck" ? 384 : nil)
+               status: false, script: "#{name}.rb", gc_max: name == "pathb-borrowck" ? 384 : nil,
+               # a kernel of a few MB of IR is emitted before a collection would be needed
+               gc_first: name == "pathb-spirv-emit" ? 384 : nil)
   end + [
     Helper.new(name: "pathb-ssa", var: "NFCXX_PATHB_SSA_BACKEND", build: %w[scripts/pathb-ssa.rb scripts/pathb-ssa-main.rb],
                stale: [], status: true, script: "pathb-ssa.rb"),

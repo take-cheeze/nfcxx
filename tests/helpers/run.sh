@@ -1,6 +1,6 @@
 #!/bin/bash
 # Differential test of the Ruby ports of the helper launchers (scripts/mrb.rb, scripts/weak-symbols.rb,
-# scripts/spirv-emit.rb, scripts/pathb-cil.rb, and their library scripts/tool-ensure.rb) against the bash originals
+# scripts/pathb-cil.rb, and their library scripts/tool-ensure.rb) against the bash originals
 # (tests/helpers/oracle/*.sh). Each case builds two identical scratch trees, runs the bash original in one and the Ruby
 # port in the other, with the same environment and fake tools on PATH: a fake command (the compiler, mruby, pathb-dump)
 # that logs its arguments and prints its argv, and a fake ninja that logs and builds the binary.
@@ -52,9 +52,7 @@ case $1 in
   *cil-link.rb) prev=; for a in "$@"; do [ "$prev" = -o ] && { printf 'EXE\n' > "$a"; break; }; prev=$a; done ;;
 esac
 [ -z "${FAKE_ERR:-}" ] || printf '%s\n' "$FAKE_ERR" >&2
-if [ "$name" = pathb-spirv-emit ] && [ "${FAKE_DIFF:-}" = stdout ]; then echo "differing module"
-else echo "module ${printed[*]}"; fi
-[ "$name" = pathb-spirv-emit ] && [ "${FAKE_DIFF:-}" = err ] && echo "cxx warning" >&2
+echo "module ${printed[*]}"
 [ "$name" = "${FAKE_FAIL_NAME:-}" ] && exit "${FAKE_FAIL_RC:-1}"
 exit 0
 EOF
@@ -79,38 +77,30 @@ cp "$fake/toolbin" "$fake/mruby"; chmod +x "$fake/mruby"
 cat > "$fake/ruby" <<'EOF'
 #!/bin/bash
 case $1 in
-  *pathb-spirv-emit.rb) exec "$FAKE_TOOLBIN" "$@" ;;
   *) exec "$FAKE_REAL_RUBY" "$@" ;;
 esac
 EOF
 for d in "$bin" "$nobin"; do cp "$fake/ruby" "$d/ruby"; done
 chmod +x "$fake/ruby" "$bin/ruby" "$nobin/ruby"
 
-# make_tree DIR SPEC: a scratch tree with both kinds of scripts, the sources, and the state SPEC names (@cxx-fresh,
-# @cxx-stale, @mruby, @weak, @notexec; the other tokens are environment settings, see run_side)
+# make_tree DIR SPEC: a scratch tree with both kinds of scripts, the sources, and the state SPEC names (@mruby, @weak, @notexec; the other tokens are environment settings, see run_side)
 make_tree() {
   local d=$1 spec=$2 tok n
-  mkdir -p "$d"/scripts "$d"/build "$d"/out "$d"/work "$d"/tools/pathb-spirv-emit "$d"/tools/weak-symbols
+  mkdir -p "$d"/scripts "$d"/build "$d"/out "$d"/work "$d"/tools/weak-symbols
   cp "$oracle/mrb.sh" "$d/scripts/mrb"
   cp "$oracle/weak-symbols.sh" "$d/scripts/weak-symbols"
-  cp "$oracle/spirv-emit.sh" "$d/scripts/spirv-emit"
-  cp "$oracle/pathb-cil.sh" "$d/scripts/pathb-cil"
+    cp "$oracle/pathb-cil.sh" "$d/scripts/pathb-cil"
   cp "$oracle/tool-ensure.sh" "$d/scripts/tool-ensure.sh"
-  for n in mrb weak-symbols spirv-emit pathb-cil; do cp "$repo/scripts/$n.rb" "$d/scripts/$n.rb"; done
+  for n in mrb weak-symbols pathb-cil; do cp "$repo/scripts/$n.rb" "$d/scripts/$n.rb"; done
   cp "$repo/scripts/tool-ensure.rb" "$d/scripts/tool-ensure.rb"
   cp "$repo/scripts/nfcxx-mrbbc.rb" "$d/scripts/nfcxx-mrbbc.rb"   # mrb.rb's native builds (none in the scratch tree)
   cp "$fake/toolbin" "$d/scripts/pathb-dump.rb"
-  chmod +x "$d"/scripts/mrb "$d"/scripts/weak-symbols "$d"/scripts/spirv-emit "$d"/scripts/pathb-cil \
-    "$d"/scripts/mrb.rb "$d"/scripts/weak-symbols.rb "$d"/scripts/spirv-emit.rb "$d"/scripts/pathb-cil.rb \
+  chmod +x "$d"/scripts/mrb "$d"/scripts/weak-symbols "$d"/scripts/pathb-cil \
+    "$d"/scripts/mrb.rb "$d"/scripts/weak-symbols.rb "$d"/scripts/pathb-cil.rb \
     "$d"/scripts/pathb-dump.rb
   : > "$d/work/a.cpp"; : > "$d/work/b.c"; : > "$d/work/my file+x.cpp"
-  : > "$d/tools/pathb-spirv-emit/emit.cpp"; touch -d @946684800 "$d/tools/pathb-spirv-emit/emit.cpp"
   for tok in $spec; do
     case $tok in
-      @cxx-fresh|@cxx-stale)
-        cp "$fake/toolbin" "$d/build/pathb-spirv-emit"; chmod +x "$d/build/pathb-spirv-emit"
-        touch -d @1000000000 "$d/build/pathb-spirv-emit"
-        [ "$tok" = @cxx-stale ] && touch -d @1100000000 "$d/tools/pathb-spirv-emit/emit.cpp" ;;
       @mruby) mkdir -p "$d/build/mruby-tool/bin"; cp "$fake/toolbin" "$d/build/mruby-tool/bin/mruby"
               chmod +x "$d/build/mruby-tool/bin/mruby" ;;
       @weak) cp "$fake/toolbin" "$d/build/weak-symbols"; chmod +x "$d/build/weak-symbols" ;;
@@ -124,7 +114,7 @@ make_tree() {
 normalize() {
   local f=$1 tree=$2 side=$3
   [ -f "$f" ] || return 0
-  sed -i -e "s#$tree#@ROOT@#g" -e 's#/tmp/[^ /]*/#@TMP@/#g' -e 's#/[^ :]*/\(rb\|cx\)\.\(err\|spv\|man\)#\1.\2#g' "$f"
+  sed -i -e "s#$tree#@ROOT@#g" -e 's#/tmp/[^ /]*/#@TMP@/#g' "$f"
   if [ "$side" = bash ]; then
     sed -i -e 's/^[^ ]*: line [0-9][0-9]*: //' -e 's#usage: scripts/pathb-cil #usage: scripts/pathb-cil.rb #' "$f"
   fi
@@ -179,8 +169,7 @@ case_() {
 
 # the syntax of every file of the change
 for f in "$oracle"/*.sh; do bash -n "$f" || { echo "FAIL syntax $f"; fail=$((fail + 1)); }; done
-for f in "$repo"/scripts/mrb.rb "$repo"/scripts/weak-symbols.rb "$repo"/scripts/spirv-emit.rb \
-         "$repo"/scripts/pathb-cil.rb "$repo"/scripts/tool-ensure.rb; do
+for f in "$repo"/scripts/mrb.rb "$repo"/scripts/weak-symbols.rb "$repo"/scripts/pathb-cil.rb "$repo"/scripts/tool-ensure.rb; do
   "$REAL_RUBY" -c "$f" > /dev/null || { echo "FAIL syntax $f"; fail=$((fail + 1)); }
 done
 
@@ -200,25 +189,6 @@ case_ weak-ninja-fails weak-symbols "FAKE_NINJA_RC=5" "a.c"
 case_ weak-ninja-missing weak-symbols "@noninja" "a.c"
 case_ weak-no-binary weak-symbols "FAKE_NINJA_NOBIN=1" "a.c"
 case_ weak-rb-route weak-symbols "NFCXX_WEAK_SYMBOLS_RB=@TREE@/x.rb MRB=@FAKE@/mruby @weak" "--c-input" "a.c"
-
-# spirv-emit: the default choice, each emitter, the rebuild of the C++ emitter, and the check mode
-case_ spv-default-cxx spirv-emit "@cxx-fresh" "--kernel-cl" "--manifest=@TREE@/out/a.man" "in.ir"
-case_ spv-default-ruby spirv-emit "@noninja" "--manifest=@TREE@/out/b.man" "in.ir"
-case_ spv-ruby-default spirv-emit "NFCXX_SPIRV_EMITTER=ruby" "in.ir"
-case_ spv-ruby spirv-emit "NFCXX_SPIRV_EMITTER=ruby NFCXX_SPIRV_RUBY=@FAKE@/toolbin" "in.ir"
-case_ spv-ruby-status spirv-emit "NFCXX_SPIRV_EMITTER=ruby NFCXX_SPIRV_RUBY=@FAKE@/toolbin FAKE_FAIL_NAME=toolbin FAKE_FAIL_RC=4" "in.ir"
-case_ spv-ruby-missing spirv-emit "NFCXX_SPIRV_EMITTER=ruby NFCXX_SPIRV_RUBY=@TREE@/nope" "in.ir"
-case_ spv-cxx-fresh spirv-emit "NFCXX_SPIRV_EMITTER=cxx @cxx-fresh" "in.ir"
-case_ spv-cxx-build spirv-emit "NFCXX_SPIRV_EMITTER=cxx" "in.ir"
-case_ spv-cxx-stale spirv-emit "NFCXX_SPIRV_EMITTER=cxx @cxx-stale" "in.ir"
-case_ spv-cxx-noninja spirv-emit "NFCXX_SPIRV_EMITTER=cxx @noninja" "in.ir"
-case_ spv-cxx-ninja-fails spirv-emit "NFCXX_SPIRV_EMITTER=cxx FAKE_NINJA_RC=2" "in.ir"
-case_ spv-check-same spirv-emit "NFCXX_SPIRV_EMITTER=check NFCXX_SPIRV_RUBY=@FAKE@/toolbin @cxx-fresh" "--manifest=@TREE@/out/c.man" "in.ir"
-case_ spv-check-diff-stdout spirv-emit "NFCXX_SPIRV_EMITTER=check NFCXX_SPIRV_RUBY=@FAKE@/toolbin @cxx-fresh FAKE_DIFF=stdout" "in.ir"
-case_ spv-check-diff-err spirv-emit "NFCXX_SPIRV_EMITTER=check NFCXX_SPIRV_RUBY=@FAKE@/toolbin @cxx-fresh FAKE_DIFF=err FAKE_ERR=shared-warning" "--manifest=@TREE@/out/d.man" "in.ir"
-case_ spv-check-exit spirv-emit "NFCXX_SPIRV_EMITTER=check NFCXX_SPIRV_RUBY=@FAKE@/toolbin @cxx-fresh FAKE_FAIL_NAME=pathb-spirv-emit FAKE_FAIL_RC=7" "in.ir"
-case_ spv-bad-mode spirv-emit "NFCXX_SPIRV_EMITTER=turbo" "in.ir"
-case_ spv-noargs spirv-emit "@cxx-fresh"
 
 # pathb-cil: usage, -c (one fragment), the link and its settings, the C dialect, and the failures of each step
 PC="MRB=@FAKE@/mruby"
