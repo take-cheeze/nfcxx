@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # What of InstantGS's kernels builds for Metal (docs/notes/cuda-metal.md, "InstantGS"). Each device file is built and each of
-# its kernels' shaders compiled; nothing is run. Fails when a file listed in `builds` no longer does. INSTANTGS_DIR is a
+# its kernels' shaders compiled; nothing of InstantGS is run. Fails when a file listed in `builds` no longer does. INSTANTGS_DIR is a
 # checkout of github.com/jonggul2/InstantGS at e2a14b9; without it, or off macOS, or without the Path B front end: skip.
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 [ "$(uname -s)" = Darwin ] || { echo "SKIP: cuda metal: needs macOS"; exit 0; }
@@ -28,4 +28,14 @@ for f in $builds; do
     *) echo "FAIL $f.cu: a shader does not compile"; rc=1;;
   esac
 done
+# common/radix_sort.cu uses CUB's onesweep agents: instantgs/radix_sort.cu is its replacement, and this one runs
+port=$root/tests/cuda/metal/instantgs
+flags=(-std=c++17 -I"$root/lib/vulkan" -I"$root/lib/cuda/host" -I"$src")
+if "$root/nfcxx" "${flags[@]}" -c "$port/radix_sort.cu" -o "$out/radix_sort.o" > "$out/log" 2>&1 &&
+   "$root/nfcxx" "${flags[@]}" "$port/radix_sort_test.cu" "$out/radix_sort.o" -L"$root/build" -lnfcxx_cudart_mtl \
+     -Wl,-rpath,"$root/build" -o "$out/radix_sort_test" > "$out/log" 2>&1; then
+  "$out/radix_sort_test" || rc=1
+else
+  echo "FAIL the radix sort does not build"; tail -n 20 "$out/log"; rc=1
+fi
 exit $rc

@@ -50,7 +50,9 @@ without running anything (`tests/cuda/metal/instantgs.sh`, which CI runs). 11 of
 
 - `rasterizer/binning.cu`: a lookback over blocks in 64-bit words (`atomicExch`), and `double` in `imageTileSplitPlan`
   (`rasterizer/kernels.h`). Apple's GPUs also promise no forward progress between threadgroups, which a lookback's wait needs.
-- `common/radix_sort.cu`: CUB's onesweep agents, refused on every target.
+- `common/radix_sort.cu`: CUB's onesweep agents, refused on every target. `tests/cuda/metal/instantgs/radix_sort.cu` replaces
+  it, behind the same header: a stable sort without a lookback, three launches a pass, checked against `std::stable_sort` on an
+  M4. Its speed has not been measured, and the trainer has not been run with it.
 
-The Vulkan port of InstantGS has a sort without lookback and its own host side (PyTorch on a `PrivateUse1` device); it has not
+The Vulkan port of InstantGS has its own sort without lookback and its own host side (PyTorch on a `PrivateUse1` device); it has not
 been tried here.
