@@ -7322,7 +7322,8 @@ void static_names_table(Shared &sh) {
   text.insert(body, "  (eval (call void &\"mrbbc_static_names_init\" @\"mrbbc_static_names\" (const long " + std::to_string(n) + ")))\n");
 }
 
-// A closed-world program says its constants are final, first thing (mrbbc_consts_final in mrbrt.c; --no-const-final leaves it out)
+// A closed-world program says its constants are final, first thing (mrbbc_consts_final in mrbrt.c; --no-const-final leaves it
+// out). One that calls Object.__end_boot says when it has booted, and the rule starts there.
 void consts_final_call(Shared &sh) {
   std::string &text = sh.functions;
   std::size_t body = text.find("(function \"mrb_irep_0\" ");
@@ -8408,7 +8409,8 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   // only mrbbc_find_dyn reads mrbbc_static_names (static_dyn_check in mrbrt.c)
   if (g_static_dyn_sends && !g_no_sym_names && sh.functions.find("&\"mrbbc_find_dyn\"") != std::string::npos)
     static_names_table(sh);
-  if (!options.module_mode && !options.no_const_final) consts_final_call(sh);
+  if (!options.module_mode && !options.no_const_final && sh.functions.find("&\"mrbbc_end_boot\"") == std::string::npos)
+    consts_final_call(sh);
   if (sh.static_mixins) forbid_dynamic_mixins(sh);
   definition_hooks(sh);
   if (!g_core_first_natives.empty()) check_core_natives(sh);

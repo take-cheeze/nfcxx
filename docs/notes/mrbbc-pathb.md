@@ -6462,6 +6462,16 @@ The Discourse world does not boot under it as it is: ActiveSupport moves `Enumer
 `mime_types_implementation=`). A patch that logged instead of raising found no other site over boot and one round of the 32
 probed pages. Build that world with `BC2CPP_MRBBC_NO_CONST_FINAL=1` (`--no-const-final`); the same goes for any program that loads ActiveSupport's Enumerable.
 
+## End of boot (`Object.__end_boot`)
+
+A program that calls `Object.__end_boot` marks the point where it has booted. The lowering then leaves out the first-thing
+`mrbbc_consts_final`, so boot redefines and removes constants as ever; from the call on, reassigning or removing a constant
+raises `FrozenError`, and so does redefining, removing or undefining a method (`--no-const-final` leaves the methods rule in
+place). A redefinition is a second definition on the same method table, or a definition on a core class of a name it has a
+builtin for. New methods, overrides in a program's subclass, `include`, `prepend`, `extend` and changes of visibility still work.
+Discourse as it is would not serve under this: a probe after boot counted about 60 to 130 run-time definition events a round
+(per-object extend, class_attribute writers, a few defs and aliases).
+
 ## Constant freeze (`Object.__freeze_constants`)
 
 The closed world's rule that a booted program redefines no constant, as an opt-in call: after it, setting, reassigning or removing a

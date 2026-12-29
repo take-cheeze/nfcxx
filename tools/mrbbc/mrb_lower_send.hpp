@@ -179,6 +179,7 @@ const SendRow kSendRows[] = {
     {"__autoload_note", 0, 2, 2, "mrbbc_autoload_note", "rr12", 0, ' '},
     {"__autoload_path", 0, 1, 1, "mrbbc_autoload_path", "rr1", 0, ' '},
     {"__freeze_constants", 0, 0, 0, "mrbbc_freeze_constants", "rr", 0, ' '},
+    {"__end_boot", 0, 0, 0, "mrbbc_end_boot", "rr", 0, ' '},
     // each_char, each_line and times without a block: the Array an Enumerator of them would give
     {"each_char", 0, 0, 0, "mrbbc_str_chars", "rr", 0, ' '},
     {"each_line", 0, 0, 0, "mrbbc_str_lines", "rr", 0, ' '},

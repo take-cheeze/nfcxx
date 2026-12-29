@@ -3430,6 +3430,20 @@ static void def_note(const MV *recv, MV name, int singleton) {
   if (def_hook != NULL && !def_hook_held) def_hook(recv, name, singleton);
 }
 
+/* Object.__end_boot (mrbbc_end_boot): the program says it has booted, and from here on a method that exists is not redefined,
+ * removed or undefined (a new one is as ever, one that overrides an inherited method of a program class included), nor is a
+ * constant (consts_final). methods_as_is counts a change of visibility, which puts the same method back. */
+static int methods_final;
+static int methods_as_is;
+static void method_final_raise(const char *name) {
+  char msg[300];
+  snprintf(msg, sizeof msg, "can't redefine method '%.200s': methods are final after boot",
+           name != NULL && name != sym_placeholder ? name : "(unnamed)");
+  mrbbc_raise("FrozenError", msg);
+}
+/* a definition on a core class of a name that class has a builtin for is a redefinition too */
+static void core_method_final_check(const MClass *c, const char *name);
+
 /* Defines the name on the list (a redefinition takes the place of the name's entry, a run's row included, so the list holds
  * a name once) and returns the entry, which the caller may change further. */
 static MDef *add_def(MDef **head, const char *name, int id, long min, long max, int flags) {
@@ -3446,6 +3460,7 @@ static MDef *add_def(MDef **head, const char *name, int id, long min, long max, 
   if (name != NULL) METH_NAME_CHANGED(name);
   else METH_TABLES_CHANGED();
   h = find_hit(*head, name, &look);
+  if (methods_final && methods_as_is == 0 && (h.node != NULL || id == -1)) method_final_raise(name); /* (-1: undef) */
   if (h.node != NULL && h.row < 0) {
     d = h.node;
   } else {
@@ -3916,6 +3931,7 @@ void mrbbc_alias(const MV *target, const char *name, const char *old) {
   MV owner = ptr_value(MRBBC_CLS, c);
   MDef buf;
   def_mutable(&owner, 0);
+  core_method_final_check(c, name);
   const MDef *d = find_chain(c, old, NULL, &buf);
   if (d == NULL) d = find_core_super(c, old, &buf);
   if (d == NULL) {
@@ -3947,6 +3963,7 @@ void mrbbc_alias(const MV *target, const char *name, const char *old) {
 void mrbbc_def(const char *name, int id, long min, long max, int flags) {
   MV owner = ptr_value(MRBBC_CLS, object_cls());
   def_mutable(&owner, 0);
+  core_method_final_check(object_cls(), name);
   add_def(&object_cls()->defs, name, id, min, max, flags)->visibility = 1;
   set_owner(id, object_cls(), OWNER_INSTANCE);
   def_note(&owner, hook_name(name), 0);
@@ -3993,6 +4010,7 @@ static MDef *def_in(const MV *cls, const char *name, int id, long min, long max,
   MDef *d;
   if (tag_of(cls) != MRBBC_CLS) mrbbc_raise("TypeError", "a method is defined on a class");
   def_mutable(cls, 0);
+  core_method_final_check(cls_of(cls), name);
   d = add_def(&cls_of(cls)->defs, name, id, min, max, flags);
   set_owner(id, cls_of(cls), OWNER_INSTANCE);
   if (core_first_n > 0 && is_native_id(id)) core_first_check(cls_of(cls));
@@ -4013,6 +4031,7 @@ static void set_def_mode(MDef *d, const MV *mode) {
 void mrbbc_def_mode(const char *name, int id, long min, long max, int flags, const MV *mode) {
   MV owner = ptr_value(MRBBC_CLS, object_cls());
   def_mutable(&owner, 0);
+  core_method_final_check(object_cls(), name);
   set_def_mode(add_def(&object_cls()->defs, name, id, min, max, flags), mode);
   set_owner(id, object_cls(), OWNER_INSTANCE);
   def_note(&owner, hook_name(name), 0);
@@ -4193,6 +4212,8 @@ void mrbbc_def_table_slice(const MV *cls, const char *const *names, const unsign
   } else {
     mrbbc_raise("TypeError", "a singleton method is defined on a class or an object (not lowered yet for this receiver)");
   }
+  if (methods_final && kind == OWNER_INSTANCE)
+    for (i = 0; i < n; i++) core_method_final_check(owner, drow_name(names, info, i));
   add_rows(list, names, info, start, n, vis);
   for (i = 0; i < n; i++) set_owner(drow_read(names, info + rb * (size_t)i).w & 0x3fff, owner, kind);
   /* after a bare module_function, each def is also a public singleton method of the module (mrbbc_def_in_mode) */
@@ -4295,6 +4316,8 @@ void mrbbc_def_rom(const MV *cls, const void *node, const MV *mode, int how, lon
     return;
   }
   def_mutable(target, !(how == 0 || how == 2 || how == 3));
+  if (methods_final && kind == OWNER_INSTANCE)
+    for (i = 0; i < r->n; i++) core_method_final_check(owner, mrun_name(r, (int)i));
   meth_epoch++;
   *at = (MDef *)(uintptr_t)r;
   names_changed(*at, 0);
@@ -4409,7 +4432,8 @@ static int const_rom_link(MClass *c, MV *val, long k);
  * constants. */
 static int consts_frozen;
 static int consts_of_runtime;
-/* consts_final (mrbbc_consts_final, called first by a closed-world program unless --no-const-final): a constant that exists is not
+/* consts_final (mrbbc_consts_final, called first by a closed-world program that never calls Object.__end_boot, unless
+ * --no-const-final; else set at that call): a constant that exists is not
  * reassigned or removed. A new one, and a class or module reopened, are as ever. */
 static int consts_final;
 void mrbbc_consts_final(void) { consts_final = 1; }
@@ -4611,6 +4635,7 @@ static int remove_def(MDef **head, const char *name) {
   MHit h = find_hit(*head, name, &sym);
   MDef **at = head;
   if (h.node == NULL) return 0;
+  if (methods_final) method_final_raise(name);
   METH_TABLES_CHANGED();
   if (h.row >= 0) {
     if (rom_run(h.node)) h.node = list_own(head, h.node);
@@ -7903,6 +7928,19 @@ void mrbbc_freeze_constants(MV *dst, const MV *recv) {
   rc_fput(dst, nil_value());
 }
 
+static void core_method_final_check(const MClass *c, const char *name) {
+  if (methods_final && name != NULL && name != sym_placeholder && builtin_class_p(c) && core_method_known(c, name))
+    method_final_raise(name);
+}
+
+/* Object.__end_boot: see methods_final. There is no way back. */
+void mrbbc_end_boot(MV *dst, const MV *recv) {
+  if (tag_of(recv) != MRBBC_CLS || cls_of(recv) != object_cls()) no_method("__end_boot", recv);
+  consts_final = 1;
+  methods_final = 1;
+  rc_fput(dst, nil_value());
+}
+
 /* A constant read in a lexical scope ("Outer::Inner", innermost first): the constants of Outer::Inner, then of Outer, and then
  * the top level (mrbbc_getconst). A scope that names no class is skipped. The walk reads the scope string in place, by its
  * length: it nests (a scope's const_missing, a `class << self` scope) and takes no name buffer of the C stack. */
@@ -10826,7 +10864,9 @@ static void def_visibility(MClass *c, const char *name, int visibility) {
   /* a row of c's own list with the visibility already: nothing changes (a static run's row stays in place) */
   if (where == c && found == &buf && found->visibility == visibility) return;
   saved = *found;
+  methods_as_is++;
   d = add_def(&c->defs, name, saved.id, saved.min, saved.max, saved.kd | (saved.fast ? 2 : 0));
+  methods_as_is--;
   dm_copy(d, &saved);
   d->visibility = visibility;
   d->alias_owner = where == c ? saved.alias_owner : c;
@@ -10900,7 +10940,9 @@ void mrbbc_visibility_singleton(MV *dst, const MV *self, MV *argv, long argc, in
       mrbbc_raise("NameError", msg);
     }
     saved = *found;
+    methods_as_is++;
     d = add_def(list, name, saved.id, saved.min, saved.max, saved.kd | (saved.fast ? 2 : 0));
+    methods_as_is--;
     dm_copy(d, &saved);
     d->visibility = visibility;
     d->alias_owner = tag_of(self) == MRBBC_CLS ? cls_of(self) : obj_of(self)->cls;
