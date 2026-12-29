@@ -459,6 +459,11 @@ static a_variable_ptr tidy_variable_of(an_expr_node_ptr e) {
       e = e->variant.init.dynamic_init->variant.constructor.args;
     } else if (e->kind == enk_operation && tidy_is_conversion(e->variant.operation.kind)) {
       e = e->variant.operation.operands;
+    } else if (e->kind == enk_operation && e->compiler_generated &&
+               e->variant.operation.kind == eok_dot_member_call && e->variant.operation.operands != NULL &&
+               e->variant.operation.operands->kind == enk_routine &&
+               e->variant.operation.operands->variant.routine.ptr->special_kind == sfk_conversion) {
+      e = e->variant.operation.operands->next; /* an implicit `operator T()` */
     } else {
       break;
     }
@@ -3267,6 +3272,15 @@ struct TidyParamUse {
       a_variable_ptr v = tidy_variable_of(ops->next);
       if (fn != NULL && v != NULL) member.emplace_back(fn, v);
     }
+    /* A class assigned: clang calls the one `operator=` for both. */
+    if (op == eok_assign && ops != NULL && ops->next != NULL && e->type != NULL &&
+        tidy_is_class(skip_typerefs(e->type))) {
+      if (a_variable_ptr v = tidy_variable_of(ops->next)) {
+        char key[64];
+        snprintf(key, sizeof(key), "=%p", (void *)skip_typerefs(e->type));
+        passed.emplace_back(key, v);
+      }
+    }
     for (an_expr_node_ptr o = ops; o != NULL; o = o->next) calls(o);
   }
 
@@ -3283,6 +3297,9 @@ struct TidyParamUse {
     m.dinit(d);
     together.push_back(m.referenced);
     if (d->kind == dik_expression || d->kind == dik_class_result_via_ctor) calls(d->variant.expression);
+    if (d->kind == dik_constructor) {
+      for (an_expr_node_ptr a = d->variant.constructor.args; a != NULL; a = a->next) calls(a);
+    }
   }
   void stmt(a_statement_ptr s) {
     for (; s != NULL; s = s->next) {
@@ -3423,6 +3440,9 @@ static void tidy_check_swappable(a_routine_ptr rout, a_scope_ptr fscope) {
   const a_boolean together = edg_tidy_option_bool(check, "SuppressParametersUsedTogether", TRUE);
   TidyParamUse use;
   if (fscope->assoc_block != NULL) use.stmt(fscope->assoc_block);
+  for (a_constructor_init_ptr ci = fscope->variant.routine.constructor_inits; ci != NULL; ci = ci->next) {
+    use.init(ci->initializer);
+  }
   for (size_t i = 0; i < ps.size();) {
     if (tidy_swap_ignored(ps[i])) { ++i; continue; }
     size_t j = i + 1;
