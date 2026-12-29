@@ -40,7 +40,6 @@ How the model of CUDA maps:
   longer says `cudaErrorNotReady`, the memory is as the kernel left it.
 - A buffer has no reserved address range to grow into (`cuMemAddressReserve`): a shared `MTLBuffer` costs its whole length
   once a kernel uses any of it.
-- An exception thrown by the host code of a `.cu` file does not pass through frames of the system's compiler (below).
 - Not supported: cooperative launches, `printf` in a kernel, function pointers, and inline PTX beyond what the Vulkan target takes.
 - An event's time is taken by waiting for the GPU when the event is recorded.
 - One launch per command buffer; the host's part of a launch is about 12 microseconds with 66 buffers declared.
@@ -71,7 +70,11 @@ A Python extension has host files that include PyTorch's headers, which the syst
 nfcxx builds. nfcxx's objects use its own C++ runtime (exceptions and type information) and the system's use libc++abi;
 linked into one image, libc++abi's unwinder reads the other's type information and the process dies. So the `.cu` objects
 are linked by nfcxx into a library of their own, and the host objects by the system's compiler with `-lc++ -lc++abi` named
-first (`tests/cuda/metal/instantgs/train.sh`). An exception still cannot cross from one to the other.
+first (`tests/cuda/metal/instantgs/train.sh`).
+
+An exception that nfcxx's code throws reaches a handler of the system's compiler: when nfcxx's runtime has no handler of
+its own for it, it asks the frames' personalities and hands the object to libc++abi (`tests/cuda/metal/throw.cpp`). One
+that the system's code throws is not seen by a handler of nfcxx's.
 
 ## InstantGS
 

@@ -36,6 +36,13 @@ if ! NFCXX_BACKEND=gcc "$root/nfcxx" -std=c++17 -shared -fPIC "$guard.cpp" -o "$
   echo "FAIL guard.cpp does not build"; tail -n 30 "$out/log"; exit 1
 fi
 "$out/guard" || exit 1
+# an exception out of a shared library nfcxx builds, caught by the system compiler's handlers
+thr=$root/tests/cuda/metal/throw
+if ! NFCXX_BACKEND=gcc "$root/nfcxx" -std=c++17 -shared -fPIC "$thr.cpp" -o "$out/libthrow.dylib" > "$out/log" 2>&1 ||
+   ! "${CXX:-c++}" -std=c++17 "${thr}_main.cpp" "$out/libthrow.dylib" -Wl,-rpath,"$out" -o "$out/throw" >> "$out/log" 2>&1; then
+  echo "FAIL throw.cpp does not build"; tail -n 30 "$out/log"; exit 1
+fi
+"$out/throw" || exit 1
 rc=0
 for t in target fmad vec match warp order; do
   "$out/$t" > "$out/run" 2>&1; s=$?

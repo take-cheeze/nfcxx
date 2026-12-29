@@ -151,7 +151,9 @@ EDG's `std::bad_alloc::what()` is `""`, libstdc++'s is `"std::bad_alloc"`.
   another thread needs a copy that is made there while the first still runs (`keepThrown` in `lib/ast/nix/nfcast_nix_state.cpp`).
 - Shared objects loaded by a program (`nfcxx -shared`, nfceval snippets) get the shim from the executable, which must be linked by
   `nfcxx` and export its symbols (`-rdynamic`, as nfceval requires); the shared object itself is built without the shim
-  (`tests/eval/host.cpp`). A shared object loaded by a program that was not built this way aborts as before.
+  (`tests/eval/host.cpp`). A shared object loaded by a program that was not built this way aborts as before, except on macOS,
+  where the runtime hands an exception that no handler of its own takes to the handler of a foreign frame
+  (`tests/cuda/metal/throw.cpp`; not multi-level pointers, pointers to members or an object an `exception_ptr` holds).
 - `std::make_exception_ptr` of a multi-level pointer or a pointer to member gives an empty `exception_ptr` (the runtime's
   `ptr_flags` array is not built); single-level pointers work (`eh_exception_ptr.cpp`).
 - Hexagon is not covered.
