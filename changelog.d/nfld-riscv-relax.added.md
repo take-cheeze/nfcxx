@@ -1,0 +1,1 @@
+- nfld relaxes more RISC-V code: compressed jumps, `gp`-relative data (`--no-relax-gp` turns it off) and thread variables near `tp`.

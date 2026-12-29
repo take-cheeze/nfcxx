@@ -1,0 +1,1 @@
+- nfld writes `.gdb_index` for `--gdb-index`, which it accepted and ignored before (objects built with `-ggnu-pubnames`).

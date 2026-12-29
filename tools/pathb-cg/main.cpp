@@ -353,6 +353,7 @@ int main(int argc, char **argv) {
         name = f.name;
         build_cfg(f);
         make_ssa(f);
+        vector_values(m, f);
         promote(f, m.opt.ptr());
         if (m.opt.csky || m.opt.mips || m.opt.rv32) soften(m, f);
         if (m.opt.words()) split_longs(m, f);
@@ -410,6 +411,7 @@ int main(int argc, char **argv) {
           j.fn_pos = slice.fn;
           build_cfg(j.fn);
           make_ssa(j.fn);
+          vector_values(wm, j.fn);
           promote(j.fn, wm.opt.ptr());
           if (wm.opt.csky || wm.opt.mips || wm.opt.rv32) soften(wm, j.fn);
           if (wm.opt.words()) split_longs(wm, j.fn);

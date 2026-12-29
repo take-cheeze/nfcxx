@@ -262,6 +262,7 @@ struct X64Emit : Emit {
         if (fp) return move(i.d, i.a, 16);
         t(w ? "\tvmovd " : "\tvmovq "), r(i.a, 16), comma(), r(i.d, w ? 4 : 8);
         return nl();
+      case VBits: t("\tvpmovmskb "), r(i.a, 16), comma(), r(i.d, 4); return nl();
       case VHalf: t("\tvextracti128 $1, "), r(i.a, 32); break;
       case VPair: t("\tvinserti128 $1, "), r(i.b, 16), comma(), r(i.a, 32); break;
       case VMull: t("\tvpmulld "), src(i, i.b, z), comma(), r(i.a, z); break;
@@ -625,6 +626,7 @@ struct X64Emit : Emit {
             t(fp ? "\tmovaps " : w ? "\tmovd " : "\tmovq ");
             r(i.a, 16), comma(), r(i.d, fp ? 16 : w ? 4 : 8);
             return nl();
+          case VBits: t("\tpmovmskb "), r(i.a, 16), comma(), r(i.d, 4); return nl();
         }
         if (name) {
           o += '\t';

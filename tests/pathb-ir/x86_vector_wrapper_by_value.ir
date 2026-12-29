@@ -504,7 +504,7 @@
   (slot "tmp.2" (array 16 unsigned_char) 16 16)
   (copy 16 $"tmp" %1)
   (copy 16 $"tmp.1" %2)
-  (eval (call void &"__nfcxx_vh_a9a25d401771b020" $"tmp.2" $"tmp" $"tmp.1"))
+  (eval (call void &"__nfcxx_vh_a9a25d401771b020_v16add4" $"tmp.2" $"tmp" $"tmp.1"))
   (copy 16 %0 $"tmp.2")
   (return))
 

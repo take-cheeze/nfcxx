@@ -466,6 +466,20 @@ jobs:
           tests/uop/metal/run.sh
           tests/uop/coreml/run.sh
 
+      # CUDA source on Metal (docs/notes/cuda-metal.md), on the runner's GPU
+      - name: CUDA on Metal
+        if: matrix.backend == 'pathb'
+        run: tests/cuda/metal/run.sh
+
+      # InstantGS's kernels build for Metal and their shaders compile (nothing of InstantGS is run)
+      - name: InstantGS on Metal
+        if: matrix.backend == 'pathb'
+        run: |
+          git init -q "$RUNNER_TEMP/instantgs"
+          git -C "$RUNNER_TEMP/instantgs" fetch -q --depth 1 https://github.com/jonggul2/InstantGS.git e2a14b9df502f1dc5222d28f2b1e26707de389a2
+          git -C "$RUNNER_TEMP/instantgs" checkout -q FETCH_HEAD
+          INSTANTGS_DIR="$RUNNER_TEMP/instantgs" tests/cuda/metal/instantgs.sh
+
       # The in-process JIT (docs/notes/pathb-jit.md, "macOS"), and lib/eval, which uses it
       - name: JIT suites
         if: matrix.backend == 'pathb'

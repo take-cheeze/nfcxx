@@ -48,7 +48,7 @@ gcc -O1 -ffreestanding -fno-pic -fno-asynchronous-unwind-tables -c s.c
 "${mine[@]}" -T q.ld -q -o new s.o || bad "-q with a script: link"
 ./new; [ $? = 4 ] && ok || bad "-q with a script: it runs"
 says "-q with a script: the relocations" "ok" ruby "$here/relocs.rb" new
-leaves "x86-64 only" -m aarch64linux -q s.o
+leaves "x86-64 and riscv64 only" -m aarch64linux -q s.o
 refuses "--emit-relocs with --strip-all" -q -s s.o
 
 # -n and -N: one segment for everything, and the headers are not loaded
