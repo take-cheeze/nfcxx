@@ -91,7 +91,7 @@ module Nfld
               addend += of.addr - of.out.addr + (sym.type == STT_SECTION ? 0 : sym.value)
             end
           end
-          if type == 41 || type == 42
+          if !@riscv && (type == 41 || type == 42) # (x86-64's GOTPCRELX)
             text ||= obj.bytes(s)
             op = relax_got(text, off, type, sym)
             unless op.nil?

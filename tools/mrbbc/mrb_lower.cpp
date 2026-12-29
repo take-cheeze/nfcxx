@@ -1411,6 +1411,7 @@ bool int_inline_here(const Ctx &c) { return g_int_inline_all || g_int_inline.cou
 // and the unwind flag), an instance variable's read or write is mrbbc_getiv_ic or mrbbc_setiv_ic, and the inline forms that
 // have a switch of their own are off.
 bool g_compact = false;
+bool g_big_endian = false;  // LowerOptions::big_endian: a word of a String is read byte by byte (emit_str_word)
 bool g_case_guard = true;  // CASE_GUARD (--no-case-guard turns it off)
 bool g_jump_thread = true;  // LowerOptions::jump_thread
 bool g_cmp_direct = true;   // LowerOptions::cmp_direct (off with COMPACT)
@@ -2518,6 +2519,91 @@ void emit_str_setbyte(Ctx &c, const std::string &dst, const std::string &recv, c
   if (word_layout()) store_small(c, dst, r);
   else store_int(c, dst, r);
   c.line("(goto " + done + ")");
+  close_ifs(c, opened);
+}
+
+// WORD_LOAD: dst = recv.byteslice(at, n).unpack1(format) for a little-endian Integer of `size` bytes (sign: a signed one), then
+// `jump`, when recv is a String of no program class, at and n are Integers of the inline range, n is the size and the place is
+// wholly inside (at >= 0). A word of 4 or 8 bytes is one load, which the backends make without an alignment (the C backend's
+// is a memcpy), on a little-endian target; `--big-endian` reads the bytes one by one, as the 2 of a short one always are. An
+// Integer that the layout does not hold inline (a 64-bit one past the small range, an unsigned one past 2^63) is the calls'
+// to make, as every other case and every error is.
+void emit_str_word(Ctx &c, const std::string &dst, const std::string &recv, const std::string &at, const std::string &n, int size,
+                   bool sign, const std::string &jump) {
+  int opened = 0;
+  const std::string it = ary_ity(), p = open_if_kind(c, recv, kGcStr, kTagStr, opened);
+  auto k = [&](long long v) { return "(const " + it + " " + num(v) + ")"; };
+  auto test = [&](const std::string &cond) {
+    const std::string b = c.fresh();
+    c.line("(let " + b + " bool " + cond + ")");
+    c.line("(if " + b + " (then");
+    ++opened;
+  };
+  // (MStr's sub is the second byte after len, cap and p, as emit_chr_at reads it: 1 for an instance of a subclass, which may
+  // have a byteslice of its own)
+  const std::string sp = c.fresh(), sub = c.fresh();
+  c.line("(let " + sp + " (ptr unsigned_char) (offset " + p + " " + num(3 * g_pointer_bytes + 1) + "))");
+  c.line("(let " + sub + " unsigned_char (load unsigned_char " + sp + "))");
+  test("(eq unsigned_char " + sub + " (const unsigned_char 0))");
+  const std::string count = open_if_index(c, n, opened);
+  test("(eq " + it + " " + count + " " + k(size) + ")");
+  const std::string i = open_if_index(c, at, opened);
+  // 0 <= at <= len - size
+  const std::string lp = c.fresh(), len = c.fresh(), room = c.fresh();
+  c.line("(let " + lp + " (ptr " + it + ") (offset " + p + " 0))");
+  c.line("(let " + len + " " + it + " (load " + it + " " + lp + "))");
+  c.line("(let " + room + " " + it + " (wsub " + it + " " + len + " " + k(size) + "))");
+  test("(le.s " + it + " " + k(0) + " " + room + ")");
+  test("(le.u " + it + " " + i + " " + room + ")");
+  const std::string bpp = c.fresh(), bytes = c.fresh(), e = c.fresh();
+  c.line("(let " + bpp + " (ptr (ptr unsigned_char)) (offset " + p + " " + num(2 * g_pointer_bytes) + "))");
+  c.line("(let " + bytes + " (ptr unsigned_char) (load (ptr unsigned_char) " + bpp + "))");
+  c.line("(let " + e + " (ptr unsigned_char) (offset " + bytes + " " + i + "))");
+  std::string v;
+  const bool whole = size > 2 && !g_big_endian;
+  if (whole) {
+    const std::string wt = size == 8 ? it : "int", wp = c.fresh(), w = c.fresh();
+    c.line("(let " + wp + " (ptr " + wt + ") (offset " + e + " 0))");
+    c.line("(let " + w + " " + wt + " (load " + wt + " " + wp + "))");
+    v = w;
+    if (size == 4) {  // (widened with its sign, which goes: the unsigned word, as the bytes give it)
+      const std::string wide = c.fresh(), low = c.fresh();
+      c.line("(let " + wide + " " + it + " (iconv " + it + " " + w + "))");
+      c.line("(let " + low + " " + it + " (and " + it + " " + wide + " " + k(0xffffffffLL) + "))");
+      v = low;
+    }
+  }
+  for (int b = 0; !whole && b < size; ++b) {
+    const std::string bp = c.fresh(), byte = c.fresh(), w = c.fresh();
+    c.line("(let " + bp + " (ptr unsigned_char) (offset " + e + " " + num(b) + "))");
+    c.line("(let " + byte + " unsigned_char (load unsigned_char " + bp + "))");
+    c.line("(let " + w + " " + it + " (iconv " + it + " " + byte + "))");
+    if (b == 0) {
+      v = w;
+      continue;
+    }
+    const std::string sh = c.fresh(), acc = c.fresh();
+    c.line("(let " + sh + " " + it + " (wshl " + it + " " + w + " " + k(8 * b) + "))");
+    c.line("(let " + acc + " " + it + " (or " + it + " " + v + " " + sh + "))");
+    v = acc;
+  }
+  if (size == 8) {
+    if (!sign) test("(le.s " + it + " " + k(0) + " " + v + ")");
+    if (word_layout()) {
+      const std::string up = c.fresh();
+      c.line("(let " + up + " " + it + " (wadd " + it + " " + v + " " + k(small_max() + 1) + "))");
+      test("(le.u " + it + " " + up + " " + k(2 * small_max() + 1) + ")");
+    }
+  } else if (sign) {
+    // (the sign bit's weight taken twice off: x ^ m - m)
+    const std::string x = c.fresh(), r = c.fresh();
+    c.line("(let " + x + " " + it + " (xor " + it + " " + v + " " + k(1LL << (8 * size - 1)) + "))");
+    c.line("(let " + r + " " + it + " (wsub " + it + " " + x + " " + k(1LL << (8 * size - 1)) + "))");
+    v = r;
+  }
+  if (word_layout()) store_small(c, dst, v);
+  else store_int(c, dst, v);
+  c.line(jump);
   close_ifs(c, opened);
 }
 
@@ -8112,6 +8198,7 @@ bool irep_names(const mrb::Irep &irep, const std::string &name) {
 std::string lower_module(const mrb::Module &module, const std::string &source_name, const LowerOptions &given) {
   LowerOptions options = given;
   g_utf8_strings = irep_names(module.root, "__utf8_strings");
+  g_big_endian = options.big_endian;
   g_compact = !options.module_mode && (options.compact < 0 ? irep_count(module.root) >= kCompactIreps : options.compact != 0);
   if (g_compact) {
     options.no_enter_inline = options.no_send_ic_inline = options.no_inline_calls = true;

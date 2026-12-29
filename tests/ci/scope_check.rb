@@ -307,12 +307,12 @@ end
 %w[docs/notes/nfld.md tools/ocamlbc/ocaml_lower.cpp lib/ast/rb/a.rb].each do |path|
   check.call("the nfld filter leaves out #{path}") { !nfld_matches.call(path) }
 end
-Dir[File.join(repo, 'tests/nfld/*.sh')].map { |file| File.basename(file) }.grep_v(/\A(?:lib|options|gnu|aarch64|script|riscv|compress|emit)\.sh\z/).each do |file| # (run.sh runs the others)
+Dir[File.join(repo, 'tests/nfld/*.sh')].map { |file| File.basename(file) }.grep_v(/\A(?:lib|options|gnu|aarch64|script|riscv|compress|emit|mold-options)\.sh\z/).each do |file| # (run.sh runs the others)
   check.call("the nfld job runs tests/nfld/#{file}") do
     ci_workflow.fetch('jobs').fetch('nfld').fetch('steps').any? { |step| step['run'].to_s.include?("tests/nfld/#{file}") }
   end
 end
-%w[options gnu aarch64 script riscv compress emit].each do |name|
+%w[options gnu aarch64 script riscv compress emit mold-options].each do |name|
   check.call("run.sh runs #{name}.sh") { File.read(File.join(repo, 'tests/nfld/run.sh')).include?("\"$here/#{name}.sh\"") }
 end
 
