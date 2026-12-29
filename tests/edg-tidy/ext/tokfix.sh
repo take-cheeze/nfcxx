@@ -673,3 +673,33 @@ auto l1 = [](const std::string &s) -> std::string { return s; };
 auto l2 = [](int x) mutable noexcept -> std::uint64_t { return static_cast<std::uint64_t>(x); };
 SRC
 )" "$(diff "$TMP/tokfix_cast.cc" "$TMP/tokfix_cast_fixed.cc" | sed -n 's/^> //p' | sed 's/^auto f(/void f(/')"
+
+# --fix of simplify-boolean-expr: De Morgan and the literal comparisons.
+cat > "$TMP/tokfix_demorgan.cc" <<'SRC'
+struct S { bool ok() const; bool b; };
+void f(bool a, bool c, int x, int y, S s, S *p, double d) {
+  bool r1 = !(x != 1 || y != 2);
+  if (c || !(x != 1 || !a)) {}
+  if (c && !(x == 1 || y == 2)) {}
+  bool r2 = !(x <= 1 || s.ok() || !s.b);
+  bool r3 = !(d < 1 || d > 2);
+  bool r4 = !(!(a && c) || x == 1);
+  bool r5 = !((x == 1 || y == 1) && a == c);
+  bool r6 = !(x + 1 == y * 2 || (x & 1) != 0 || !p->ok());
+}
+bool g(bool a, bool b) { return a == true || b != false; }
+SRC
+cp "$TMP/tokfix_demorgan.cc" "$TMP/tokfix_demorgan_fixed.cc"
+"$BIN" --semantic --fix --checks='-*,readability-simplify-boolean-expr' "$TMP/tokfix_demorgan_fixed.cc" -- -std=c++17 >/dev/null 2>&1 || true
+assert_eq "De Morgan is written out" "$(cat <<'SRC'
+  bool r1 = x == 1 && y == 2;
+  if (c || (x == 1 && a)) {}
+  if (c && x != 1 && y != 2) {}
+  bool r2 = x > 1 && !s.ok() && s.b;
+  bool r3 = d >= 1 && d <= 2;
+  bool r4 = (a && c) && x != 1;
+  bool r5 = (x != 1 && y != 1) || a != c;
+  bool r6 = x + 1 != y * 2 && (x & 1) == 0 && p->ok();
+bool g(bool a, bool b) { return a || b; }
+SRC
+)" "$(diff "$TMP/tokfix_demorgan.cc" "$TMP/tokfix_demorgan_fixed.cc" | sed -n 's/^> //p')"

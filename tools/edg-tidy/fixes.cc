@@ -1057,6 +1057,116 @@ void trailing_return(const Source &s, size_t i, const Diagnostic &d, Fixes &out)
   out.push_back({s.end(at - 1), 0, " -> " + type});
 }
 
+/* The binary operators of the expression in [l, r], outermost level only:
+   each token index, and whether an operand could not be told. */
+std::vector<size_t> operators_in(const Source &s, size_t l, size_t r) {
+  std::vector<size_t> out;
+  for (size_t j = l; j <= r;) {
+    const size_t e = s.unary_end(j);
+    if (e == npos || e > r) return {};
+    if (e == r) break;
+    if (Source::precedence(s.text(e + 1)) < 0) return {};
+    out.push_back(e + 1);
+    j = e + 2;
+  }
+  return out;
+}
+
+/* Edits that negate [l, r] by De Morgan's laws.  `parent` is the `&&` or `||`
+   the result is an operand of, or "". */
+bool negate_range(const Source &s, size_t l, size_t r, const std::string &parent, Fixes &out) {
+  if (l > r) return false;
+  const std::vector<size_t> ops = operators_in(s, l, r);
+  if (ops.empty() && s.unary_end(l) != r) return false; /* `?:`, an assignment */
+  for (const char *split : {"||", "&&"}) {
+    std::vector<size_t> at;
+    for (size_t j : ops) {
+      if (s.is(j, split)) at.push_back(j);
+    }
+    if (at.empty()) continue;
+    const std::string result = std::string(split) == "||" ? "&&" : "||";
+    const bool wrap = !parent.empty() && parent != result;
+    if (wrap) out.push_back({s.begin(l), 0, "("});
+    size_t from = l;
+    at.push_back(r + 1);
+    for (size_t j : at) {
+      if (!negate_range(s, from, j - 1, result, out)) return false;
+      if (j <= r) out.push_back({s.begin(j), s.t[j].len, result});
+      from = j + 1;
+    }
+    if (wrap) out.push_back({s.end(r), 0, ")"});
+    return true;
+  }
+  static const std::pair<const char *, const char *> opposite[] = {{"==", "!="}, {"!=", "=="}, {"<", ">="},
+                                                                  {">=", "<"},  {">", "<="},  {"<=", ">"}};
+  size_t compared = npos, comparisons = 0;
+  const char *other = nullptr;
+  for (size_t j : ops) {
+    for (const auto &o : opposite) {
+      if (s.is(j, o.first)) compared = j, other = o.second, ++comparisons;
+    }
+  }
+  bool loose = false; /* an operator that binds looser than the comparison */
+  for (size_t j : ops) loose |= Source::precedence(s.text(j)) < 5;
+  if (comparisons == 1 && !loose) {
+    out.push_back({s.begin(compared), s.t[compared].len, other});
+  } else if (!ops.empty()) {
+    out.push_back({s.begin(l), 0, "!("});
+    out.push_back({s.end(r), 0, ")"});
+  } else if (s.is(l, "!")) {
+    out.push_back({s.begin(l), s.t[l].len, ""});
+  } else if (s.is(l, "(") && s.close(l) == r && !s.cast_at(l)) {
+    return negate_range(s, l + 1, r - 1, "", out);
+  } else if (l == r && (s.is(l, "true") || s.is(l, "false"))) {
+    out.push_back({s.begin(l), s.t[l].len, s.is(l, "true") ? "false" : "true"});
+  } else {
+    out.push_back({s.begin(l), 0, "!"});
+  }
+  return true;
+}
+
+/* `!(a != 1 || !b)` -> `a == 1 && b`, and `b == true` -> `b`. */
+void simplify_boolean(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
+  if (d.message.find("supplied to boolean operator") != npos) {
+    /* At the literal of `b == true`, `b != false` (keeps b) and the like. */
+    if (i < 2 || !(s.is(i - 1, "==") || s.is(i - 1, "!=")) || s.unary_end(i - 2) != i - 2) return;
+    if (i >= 3 && (s.is(i - 3, "!") || s.is(i - 3, ".") || s.is(i - 3, "->") || s.is(i - 3, "::"))) return;
+    if (s.is(i, "true") != s.is(i - 1, "==")) out.push_back({s.begin(i - 2), 0, "!"});
+    out.push_back({s.end(i - 2), s.end(i) - s.end(i - 2), ""});
+    return;
+  }
+  if (d.message.find("DeMorgan") == npos || !s.is(i, "!") || !s.is(i + 1, "(")) return;
+  const size_t c = s.close(i + 1);
+  if (c == npos || c < i + 3) return;
+  /* The literal's own fix goes first. */
+  for (size_t j = i + 2; j < c; ++j) {
+    if (s.is(j, "true") || s.is(j, "false")) return;
+  }
+  const std::vector<size_t> ops = operators_in(s, i + 2, c - 1);
+  std::string result;
+  for (size_t j : ops) {
+    if (s.is(j, "||")) result = "&&";
+    else if (s.is(j, "&&") && result.empty()) result = "||";
+  }
+  if (result.empty()) return;
+  /* The parentheses stay where an operator next to them would split the result. */
+  const std::string before = i > 0 ? s.text(i - 1) : std::string();
+  const std::string after = c + 1 < s.n ? s.text(c + 1) : std::string();
+  bool wrap = before == "!";
+  for (const std::string &n : {before, after}) {
+    if (Source::precedence(n) >= 0 && n != result) wrap = true;
+  }
+  Fixes edits;
+  if (!negate_range(s, i + 2, c - 1, "", edits)) return;
+  if (wrap) {
+    out.push_back({s.begin(i), s.t[i].len, ""});
+  } else {
+    out.push_back({s.begin(i), s.begin(i + 2) - s.begin(i), ""});
+    out.push_back({s.end(c - 1), s.end(c) - s.end(c - 1), ""});
+  }
+  out.insert(out.end(), edits.begin(), edits.end());
+}
+
 struct Rule {
   const char *check;
   void (*make)(const Source &, size_t, const Diagnostic &, Fixes &);
@@ -1085,6 +1195,7 @@ const Rule rules[] = {
     {"readability-isolate-declaration", isolate_declaration},
     {"readability-math-missing-parentheses", math_parentheses},
     {"readability-qualified-auto", qualified_auto},
+    {"readability-simplify-boolean-expr", simplify_boolean},
 };
 
 }  // namespace
