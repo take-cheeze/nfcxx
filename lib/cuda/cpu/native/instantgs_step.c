@@ -116,7 +116,7 @@ static inline dir_t dir_of(v3 d) { return (dir_t){d.x, d.y, d.z, d.x * d.x, d.y 
 static const f32 SH_C2[] = {1.0925484305920792f, -1.0925484305920792f, 0.31539156525252005f, -1.0925484305920792f, 0.5462742152960396f};
 static const f32 SH_C3[] = {-0.5900435899266435f, 2.890611442640554f, -0.4570457994644658f, 0.3731763325901154f, -0.4570457994644658f,
                             1.445305721320277f, -0.5900435899266435f};
-static inline f32 basis(int k, const dir_t *d) {   // shRestBasis<false>
+NFC_INLINE f32 basis(int k, const dir_t *d) {   // shRestBasis<false>
   switch (k) {
     case 0: return SH_C1 * -d->y;
     case 1: return SH_C1 * d->z;
@@ -318,9 +318,10 @@ static void main_adam(const step_t *s, f32 *param, u16 *moments, i8 *exponents, 
 }
 
 // sharedSecondMomentStep for the 32 Gaussians of a warp: three first moments and one root in a word (words[lane]; old has what
-// was read, 0 for a Gaussian that is not live), their four exponents in `exponents`. param (or null) has three parameters for a
-// Gaussian, which take the step. delta gets the step of each. The result is the next exponents.
-static u32 shared_step(f32 *param, u32 *words, const u32 *old, u32 exponents, f32 (*g)[3], u32 live_mask, u32 update_mask, f32 beta1,
+// was read, 0 for a Gaussian that is not live), their four exponents in `exponents`. g has a row of 32 gradients for each of the
+// three. param (or null) has three parameters for a Gaussian, which take the step. delta gets the step of each. The result is
+// the next exponents.
+static u32 shared_step(f32 *param, u32 *words, const u32 *old, u32 exponents, f32 (*g)[LANES], u32 live_mask, u32 update_mask, f32 beta1,
                        f32 beta2, f32 moment2_weight, f32 eps, f32 step_size, f32 ibc2, u32 step_hash, int idx0, u32 stream, f32 (*delta)[3]) {
   f32 root[LANES], stored[LANES][3];
   u32 root_bits = 0, m1_bits[3] = {0, 0, 0};
@@ -332,13 +333,13 @@ static u32 shared_step(f32 *param, u32 *words, const u32 *old, u32 exponents, f3
     const u32 word = old[l];
     const f32 old_value[4] = {e4m3_f[word & 0xffu] * scale[0], e4m3_f[word >> 8 & 0xffu] * scale[1], e4m3_f[word >> 16 & 0xffu] * scale[2],
                               e4m3_f[word >> 24] * scale[3]};
-    const f32 square_sum = fma_rn(g[l][2], g[l][2], fma_rn(g[l][1], g[l][1], g[l][0] * g[l][0]));
+    const f32 square_sum = fma_rn(g[2][l], g[2][l], fma_rn(g[1][l], g[1][l], g[0][l] * g[0][l]));
     const f32 rt = update ? __builtin_sqrtf(fma_rn(moment2_weight, square_sum, (old_value[3] * old_value[3]) * beta2)) : old_value[3];
     const f32 inv_denominator = rcp(fma_rn(rt, ibc2, eps));
     root[l] = rt;
     if (live && abs_bits(rt) > root_bits) root_bits = abs_bits(rt);
     for (int k = 0; k < 3; k++) {
-      const f32 next_m1 = fma_rn(one_beta1, g[l][k], old_value[k] * beta1);
+      const f32 next_m1 = fma_rn(one_beta1, g[k][l], old_value[k] * beta1);
       delta[l][k] = update ? (step_size * next_m1) * inv_denominator : 0.0f;
       if (param && live && update) {
         const f32 old_param = param[3 * l + k], x = old_param - delta[l][k];
@@ -359,6 +360,68 @@ static u32 shared_step(f32 *param, u32 *words, const u32 *old, u32 exponents, f3
   }
   return pack_exponents(m1_exponent[0], m1_exponent[1], m1_exponent[2], root_exponent);
 }
+
+// ---- shRestGradient for a warp: the sum over the views of a coefficient's basis times the view's colour gradient, for the
+// Gaussians that take the step for the view. On a Hexagon DSP the 32 Gaussians are a vector of floats: its products, sums and
+// differences round as the processor's do (measured against this file's loops: the same bits), and it has no fused ones.
+#ifdef __HVX__
+#include <hexagon_types.h>
+#include <hvx_hexagon_protos.h>
+#define ROW_ALIGN __attribute__((aligned(128)))
+#else
+#define ROW_ALIGN
+#endif
+typedef struct { f32 d[9][LANES], g[3][LANES]; u32 on[LANES]; } ROW_ALIGN rows_t;   // d: x, y, z, xx, yy, zz, xy, yz, xz
+#ifdef __HVX__
+typedef HVX_Vector fv;
+static inline fv fv_set(f32 x) { return Q6_V_vsplat_R((i32)nfc_u32_of(x)); }
+static inline fv fv_mul(fv a, fv b) { return Q6_Vsf_vmpy_VsfVsf(a, b); }
+static inline fv fv_sub(fv a, fv b) { return Q6_Vsf_vsub_VsfVsf(a, b); }
+static inline fv fv_neg(fv a) { return Q6_V_vxor_VV(a, Q6_V_vsplat_R((i32)0x80000000u)); }
+static inline fv basis_rows(int k, const rows_t *r) {   // basis(), a row at a time
+  const fv *const d = (const fv *)r->d;
+  enum { X, Y, Z, XX, YY, ZZ, XY, YZ, XZ };
+  switch (k) {
+    case 0: return fv_mul(fv_set(SH_C1), fv_neg(d[Y]));
+    case 1: return fv_mul(fv_set(SH_C1), d[Z]);
+    case 2: return fv_mul(fv_set(SH_C1), fv_neg(d[X]));
+    case 3: return fv_mul(fv_set(SH_C2[0]), d[XY]);
+    case 4: return fv_mul(fv_set(SH_C2[1]), d[YZ]);
+    case 5: return fv_mul(fv_set(SH_C2[2]), fv_sub(fv_sub(fv_mul(fv_set(2.0f), d[ZZ]), d[XX]), d[YY]));
+    case 6: return fv_mul(fv_set(SH_C2[3]), d[XZ]);
+    case 7: return fv_mul(fv_set(SH_C2[4]), fv_sub(d[XX], d[YY]));
+    case 8: return fv_mul(fv_set(SH_C3[0]), fv_mul(d[Y], fv_sub(fv_mul(fv_set(3.0f), d[XX]), d[YY])));
+    case 9: return fv_mul(fv_set(SH_C3[1]), fv_mul(d[XY], d[Z]));
+    case 10: return fv_mul(fv_set(SH_C3[2]), fv_mul(d[Y], fv_sub(fv_sub(fv_mul(fv_set(4.0f), d[ZZ]), d[XX]), d[YY])));
+    case 11: return fv_mul(fv_set(SH_C3[3]), fv_mul(d[Z], fv_sub(fv_sub(fv_mul(fv_set(2.0f), d[ZZ]), fv_mul(fv_set(3.0f), d[XX])), fv_mul(fv_set(3.0f), d[YY]))));
+    case 12: return fv_mul(fv_set(SH_C3[4]), fv_mul(d[X], fv_sub(fv_sub(fv_mul(fv_set(4.0f), d[ZZ]), d[XX]), d[YY])));
+    case 13: return fv_mul(fv_set(SH_C3[5]), fv_mul(d[Z], fv_sub(d[XX], d[YY])));
+    default: return fv_mul(fv_set(SH_C3[6]), fv_mul(d[X], fv_sub(d[XX], fv_mul(fv_set(3.0f), d[YY]))));
+  }
+}
+static inline void rest_gradient(int k, const rows_t *rows, int B, f32 (*g)[LANES]) {
+  fv sum[3] = {Q6_V_vzero(), Q6_V_vzero(), Q6_V_vzero()};
+  for (int v = 0; v < B; v++) {
+    const fv b = basis_rows(k, &rows[v]);
+    const HVX_VectorPred on = Q6_Q_vand_VR(*(const fv *)rows[v].on, -1);
+    for (int c = 0; c < 3; c++) sum[c] = Q6_V_vmux_QVV(on, Q6_Vsf_vadd_VsfVsf(sum[c], fv_mul(b, *(const fv *)rows[v].g[c])), sum[c]);
+  }
+  for (int c = 0; c < 3; c++) *(fv *)g[c] = sum[c];
+}
+#else
+static inline void rest_gradient(int k, const rows_t *rows, int B, f32 (*g)[LANES]) {
+  for (int l = 0; l < LANES; l++) {
+    v3 sum = {0.f, 0.f, 0.f};
+    for (int v = 0; v < B; v++) {
+      if (!rows[v].on[l]) continue;
+      const f32 *const d = &rows[v].d[0][l];
+      const dir_t dl = {d[0], d[LANES], d[2 * LANES], d[3 * LANES], d[4 * LANES], d[5 * LANES], d[6 * LANES], d[7 * LANES], d[8 * LANES]};
+      sum = v3_add(sum, scale_v3(basis(k, &dl), (v3){rows[v].g[0][l], rows[v].g[1][l], rows[v].g[2][l]}));
+    }
+    g[0][l] = sum.x; g[1][l] = sum.y; g[2][l] = sum.z;
+  }
+}
+#endif
 
 // ---- a warp: the Gaussians idx0 to idx0 + 31
 static void warp(const step_t *s, const int idx0, const u32 step_hash) {
@@ -465,7 +528,7 @@ static void warp(const step_t *s, const int idx0, const u32 step_hash) {
   const u32 *const rest_exponents = (const u32 *)(rest + SH_VALUES * LANES);
   u32 color_views[LANES], active_mask = 0;
   v3 direction[LANES][VIEWS], gradient[LANES][VIEWS];
-  f32 xyz_grad[LANES * 3], dc_grad[LANES][3];
+  f32 xyz_grad[LANES * 3], dc_grad[3][LANES];
   for (int l = 0; l < LANES; l++) {
     const int idx = idx0 + l;
     const u32 views = vv[l];
@@ -516,7 +579,7 @@ static void warp(const step_t *s, const int idx0, const u32 step_hash) {
       dc_gradient = B == 1 ? g : v3_add(dc_gradient, g);
     }
     xyz_grad[3 * l] = xyz_accum.x; xyz_grad[3 * l + 1] = xyz_accum.y; xyz_grad[3 * l + 2] = xyz_accum.z;
-    dc_grad[l][0] = dc_gradient.x; dc_grad[l][1] = dc_gradient.y; dc_grad[l][2] = dc_gradient.z;
+    dc_grad[0][l] = dc_gradient.x; dc_grad[1][l] = dc_gradient.y; dc_grad[2][l] = dc_gradient.z;
   }
   const u32 live_mask = P - idx0 >= LANES ? 0xffffffffu : (1u << (P - idx0)) - 1u;
   if (update_mask) {   // dcAdamStepGaussian
@@ -557,9 +620,16 @@ static void warp(const step_t *s, const int idx0, const u32 step_hash) {
     moment_words[l] = next_moment_words[l] = l < coefficients ? moment_exponents[l] : 0u;
     param_words[l] = next_param_words[l] = l < coefficients ? param_exponents[l] : 0u;
   }
-  dir_t sd[LANES][VIEWS];
-  for (int l = 0; l < LANES; l++)
-    for (int v = 0; v < B; v++) sd[l][v] = dir_of(direction[l][v]);
+  // a view's directions, colour gradients and the Gaussians that take the step for it, a row of 32 for each value
+  rows_t rows[VIEWS];
+  for (int v = 0; v < B; v++)
+    for (int l = 0; l < LANES; l++) {
+      const dir_t d = dir_of(direction[l][v]);
+      const f32 dv[9] = {d.x, d.y, d.z, d.xx, d.yy, d.zz, d.xy, d.yz, d.xz};
+      for (int i = 0; i < 9; i++) rows[v].d[i][l] = dv[i];
+      rows[v].g[0][l] = gradient[l][v].x; rows[v].g[1][l] = gradient[l][v].y; rows[v].g[2][l] = gradient[l][v].z;
+      rows[v].on[l] = color_views[l] >> v & 1u ? 0xffffffffu : 0u;
+    }
   const f32 moment2_weight = (1.0f - s->sh_beta2) * (1.0f / 3.0f);
   for (int k = 0; k < coefficients; k++) {
     i8 *const row = values + 3 * k * LANES;
@@ -567,17 +637,14 @@ static void warp(const step_t *s, const int idx0, const u32 step_hash) {
     u32 old[LANES];
     u16 old_red_green[LANES];
     i8 old_blue[LANES];
-    f32 g[LANES][3], delta[LANES][3];
+    f32 g[3][LANES] ROW_ALIGN, delta[LANES][3];
     for (int l = 0; l < LANES; l++) {
       const bool live = sh_live >> l & 1u;
       old[l] = live ? words_k[l] : 0u;
       old_red_green[l] = live ? ((const u16 *)row)[l] : 0u;
       old_blue[l] = live ? row[2 * LANES + l] : 0;
-      v3 sum = {0.f, 0.f, 0.f};   // shRestGradient
-      for (int v = 0; v < B; v++)
-        if (color_views[l] >> v & 1u) sum = v3_add(sum, scale_v3(basis(k, &sd[l][v]), gradient[l][v]));
-      g[l][0] = sum.x; g[l][1] = sum.y; g[l][2] = sum.z;
     }
+    rest_gradient(k, rows, B, g);
     // shAdamStepCoefficient
     const u32 next_exponents = shared_step(0, words_k, old, moment_words[k], g, sh_live, active_mask, s->sh_beta1, s->sh_beta2, moment2_weight,
                                            s->sh_eps, s->sh_step, s->ibc2, step_hash, idx0, STREAM_SH_ROOT + (u32)k * 3u, delta);

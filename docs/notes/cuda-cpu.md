@@ -212,7 +212,10 @@ its 14 device files give 152 kernels, and none is refused.
   and the pruning, and after 12 steps on one thread of the DSP); where they are fused, the two compilations fuse different pairs
   and the results differ in the last place. The kernel tests its module's flag of too many pairs first: a kernel by hand finds a
   module's variable by the end of its name (`nfc_launch_var`). The DSP runs the step 2.5 times as fast (4 threads: 4.9 s to
-  1.9 s for the 24 launches with four views), this processor too (one thread: 1.85 s to 0.74 s).
+  1.9 s for the 24 launches with four views), this processor too (one thread: 1.85 s to 0.74 s). On the DSP the sums of a
+  colour coefficient's gradient over the views are in the vector unit, 32 Gaussians a vector (products, sums and differences of
+  floats, which round as the processor's: the same bits again): 1.9 s to 1.77 s. The rest of the step does not go there with the
+  same results: fused products, square roots, reciprocals and the rounding down of the stochastic rounding have no vector form.
 
 - `lib/cuda/cpu/native/instantgs_project.c` is the projection (`preprocessCUDA` of `rasterizer/forward.cu` with
   `rasterizer/tile_walk.cuh`, its four variants: with and without the keys of the tiles, for a batch of views and for one). A
@@ -237,7 +240,7 @@ What the DSP's time was after the renders, and what became of it (the 30 steps, 
   in kernels and 19.4 s for the 30 steps.
 - With the rounding without the library (above) the optimizer's step went from 5.7 s to 4.9 s, and by hand to 1.9 s: 13.9 s in
   kernels and 15.0 s for the 30 steps (SSIM 0.5639, PSNR 15.51). With the projection by hand too: 12.0 s in kernels and 13.4 s
-  for the 30 steps. What is left: the forward render's split tiles (1.9 s), the optimizer's step (2.1 s, scalar code), the
+  for the 30 steps. What is left: the forward render's split tiles (1.9 s), the optimizer's step (2.0 s, mostly scalar code), the
   nearest neighbours of the first step (`boxMeanDist`, 1.5 s), the gathers of a densification (1.2 s), the SSIM loss (1.1 s).
 - The run had 210 million operations of a warp (72 for each thread of the optimizer's step, 700 for each of the SSIM loss's).
   Those that are left are still about a quarter of the DSP's time; the rest of the optimizer's step is its own code, a thread after the other.
