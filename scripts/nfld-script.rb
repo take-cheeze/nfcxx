@@ -2074,6 +2074,7 @@ module Nfld
       each = ->(g) { ph.(g.type, g.flags, g.pos, g.addr, g.load_addr, g.filesz, g.memsz, g.type == 1 ? @page : g.align) }
       unless @script.phdrs.nil?
         @segments.each { |g| each.(g) }
+        check_rwx(heads)
         return heads
       end
       one = ->(type, flags, o, align) { ph.(type, flags, o.pos, o.addr, o.addr, o.size, o.size, align) }
@@ -2101,6 +2102,7 @@ module Nfld
       ph.(0x6474e553, 4, file_pos(@property), @property.addr, @property.addr, @property.size, @property.size, 8) unless @property.nil?
       ph.(0, 0, 0, 0, 0, 0, 0, 0) while heads.bytesize < 56 * @phnum
       raise Error, "internal: #{heads.bytesize / 56} program headers, not #{@phnum}" if heads.bytesize != 56 * @phnum
+      check_rwx(heads)
       heads
     end
 
@@ -2179,7 +2181,10 @@ module Nfld
         next if s.kind >= WEAK
         name = boundary(s.name)
         out = name.nil? ? nil : @outs.find { |o| o.name == name }
-        set.(s.name, s.name.start_with?("__start_") ? out.addr : out.addr + out.size) unless out.nil?
+        unless out.nil?
+          set.(s.name, s.name.start_with?("__start_") ? out.addr : out.addr + out.size)
+          s.other = @o.start_stop_visibility unless @o.start_stop_visibility == 0
+        end
         error("undefined symbol #{s.name} (-u)") if s.kind < SHARED && !@shared && @o.undefined.include?(s.name)
       end
     end

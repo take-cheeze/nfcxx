@@ -600,6 +600,7 @@ module Nfld
                   :dynamic_lists, :list_binds, :excluded, :unresolved, :muldefs, :relocatable, :stack_size, :sysroot, :keep_boundaries,
                   :now, :textrel, :page, :image_base, :starts, :check_shlibs, :link_paths, :machine, :dependency_file, :option_files, :icf, :print_icf, :fix_843419, :fix_835769, :pack_relative,
                   :scripts, :entry_given, :check_sections
+    attr_accessor :discard_all, :error_rwx, :spare_headers, :section_align, :start_stop_visibility
 
     def initialize
       @out = "a.out"
@@ -671,6 +672,11 @@ module Nfld
       @stack_size = 0
       @sysroot = ""
       @keep_boundaries = true # -z nostart-stop-gc: a section whose __start_ is used stays
+      @discard_all = false    # -x: no local symbols in .symtab
+      @error_rwx = false      # --error-rwx-segments
+      @spare_headers = 0      # --spare-program-headers: PT_NULL ones more
+      @section_align = {}     # --section-align: an output section's least alignment
+      @start_stop_visibility = 0 # -z start-stop-visibility=hidden: st_other of __start_ and __stop_
       @now = false        # -z now: a library's functions are found at the start, not at their first call
       @textrel = :warn    # an address in a read-only section that the dynamic linker has to write: :warn, true or false (-z text)
       @page = nil         # -z max-page-size (the machine's)
@@ -753,6 +759,7 @@ module Nfld
       when "-eh-frame-hdr" then o.eh_hdr = true
       when "-no-eh-frame-hdr" then o.eh_hdr = false
       when "-t", "-trace" then o.trace = true
+      when "-mmap-output-file" then nil
       when "-m", /\A-m(.+)/
         m = $1 || value.(a)
         o.machine = { "elf_x86_64" => X86_64, "aarch64linux" => AARCH64, "elf64lriscv" => RISCV }[m]
@@ -802,6 +809,9 @@ module Nfld
              "sectionheader", "nomark-plt", "call-nop=prefix-addr", "norewrite-endbr"
           nil
         when "noexecstack", "separate-code", "noseparate-code" then nil
+        # (both as nfld does it: an input's .note.GNU-stack may ask for an executable stack, and each PT_LOAD has its own pages)
+        when "execstack-if-needed", "separate-loadable-segments" then nil
+        when "start-stop-visibility=hidden" then o.start_stop_visibility = 2
         when "pack-relative-relocs" then o.pack_relative = true
         when "nopack-relative-relocs" then o.pack_relative = false
         when /\Acommon-page-size=/, /\A(cet|lam-u48|lam-u57|lam)-report=/, /\Alam-u(48|57)\z/, /\Ax86-64-(baseline|v[234])\z/ then nil
@@ -880,9 +890,20 @@ module Nfld
            "-warn-execstack", "-warn-rwx-segments", "-no-warn-mismatch", "-no-ld-generated-unwind-info", "-ld-generated-unwind-info",
            "-undefined-version", "-no-undefined-version", "-no-rosegment", "-rosegment", "-gdb-index", "-no-gdb-index",
            "-no-warn-symbol-ordering", "-no-call-graph-profile-sort", "-no-demangle", "-demangle", "-Qy", "-no-allow-multiple-definition",
-           "-no-mmap-output-file", "-mmap-output-file", "-no-fork", "-fork", "-traditional-format",
-           "-error-limit=0"
+           "-no-mmap-output-file", "-no-fork", "-fork", "-traditional-format",
+           "-error-limit=0",
+           # (nfld keeps each function's address its own unless --icf)
+           "-ignore-data-address-equality"
         nil
+      when "-x", "-discard-all" then o.discard_all = true
+      when "-noinhibit-exec" then o.unresolved = :warn if o.unresolved == :error
+      when "-error-rwx-segments" then o.error_rwx = true
+      when /\A-spare-program-headers(=(.*))?\z/ then o.spare_headers = Integer($2 || value.(a))
+      when /\A-section-align(=(.*))?\z/
+        name, align = ($2 || value.(a)).split("=", 2)
+        n = address_of(a, align.to_s)
+        raise Error, "#{a}: #{align} is no power of two" if n == 0 || n & (n - 1) != 0
+        o.section_align[name] = n
       when "-hash-style" then hash_style(o, value.(a))
       when /\A-hash-style=(.*)/ then hash_style(o, $1)
       when "-build-id" then o.build_id = "sha1"
@@ -970,6 +991,7 @@ module Nfld
     if o.relocatable
       raise Error, "-r with -shared" if o.shared
       raise Unsupported, "-r with -T: not supported" unless o.scripts.empty?
+      raise Unsupported, "-r with --section-align: not supported" unless o.section_align.empty?
       raise Unsupported, "-r with --gc-sections: not supported" if o.gc
       raise Unsupported, "-r with -Map: not supported" unless o.map.nil?
       o.static = true
@@ -978,6 +1000,8 @@ module Nfld
       o.inputs.reject! { |kind, what| kind == :static && !what }
     end
     o.pie = false if o.shared
+    raise Unsupported, "--section-align with -T: not supported (the script aligns)" unless o.section_align.empty? || o.scripts.empty?
+    raise Unsupported, "--spare-program-headers with -T: not supported" unless o.spare_headers == 0 || o.scripts.empty?
     check_emit(o)
     o
   end
@@ -998,9 +1022,9 @@ module Nfld
   end
 
   def self.hash_style(o, style)
-    raise Unsupported, "--hash-style=#{style}: gnu, sysv or both" unless %w[gnu sysv both].include?(style)
-    o.gnu_hash = style != "sysv"
-    o.sysv_hash = style != "gnu"
+    raise Unsupported, "--hash-style=#{style}: gnu, sysv, both or none" unless %w[gnu sysv both none].include?(style)
+    o.gnu_hash = style == "gnu" || style == "both"
+    o.sysv_hash = style == "sysv" || style == "both"
   end
 
   def self.page_size(text)
@@ -3113,7 +3137,8 @@ module Nfld
       @segments = []
       starts = @o.starts.select { |name, _| loaded.any? { |out| out.name == name } }
       @loads_max = (@o.magic ? 1 : 3) + starts.size
-      phnum = @loads_max + 1 + (tls.empty? ? 0 : 1) + 1 + (@hdr_section.nil? ? 0 : 1) + loaded.count { |out| out.type == SHT_NOTE } +
+      loaded.each { |out| out.align = @o.section_align[out.name] if (@o.section_align[out.name] || 0) > out.align }
+      phnum = @loads_max + @o.spare_headers + 1 + (tls.empty? ? 0 : 1) + 1 + (@hdr_section.nil? ? 0 : 1) + loaded.count { |out| out.type == SHT_NOTE } +
               (@interp.nil? ? 0 : 2) + (@dynamic ? 1 : 0) + (@property.nil? ? 0 : 1)
       pos = 64 + 56 * phnum
       addr = @base + pos
@@ -3232,7 +3257,9 @@ module Nfld
         next if s.kind >= WEAK
         name = boundary(s.name)
         out = name.nil? ? nil : find.(name)
-        set.(s.name, s.name.start_with?("__start_") ? out.addr : out.addr + out.size) unless out.nil?
+        next if out.nil?
+        set.(s.name, s.name.start_with?("__start_") ? out.addr : out.addr + out.size)
+        s.other = @o.start_stop_visibility unless @o.start_stop_visibility == 0
       end
       set.("_DYNAMIC", @dynamic_section.addr) if @dynamic
       @thread_pointer = thread_pointer
@@ -4012,6 +4039,15 @@ module Nfld
       at
     end
 
+    # --error-rwx-segments: a PT_LOAD that is writable and executable
+    def check_rwx(heads)
+      return unless @o.error_rwx
+      (heads.bytesize / 56).times do |i|
+        type, flags = heads.byteslice(56 * i, 8).unpack("VV")
+        raise Error, "a segment is writable and executable (--error-rwx-segments)" if type == 1 && flags == 7
+      end
+    end
+
     def program_headers
       heads = "".b
       ph = lambda do |type, flags, pos, addr, filesz, memsz, align|
@@ -4022,7 +4058,7 @@ module Nfld
         ph.(3, 4, file_pos(@interp), @interp.addr, @interp.size, @interp.size, 1)
       end
       @segments.each { |flags, pos, addr, filesz, memsz| ph.(1, flags, pos, addr, filesz, memsz, @o.magic ? @magic_align : @page) }
-      (@loads_max - @segments.size).times { ph.(0, 0, 0, 0, 0, 0, 0) }
+      (@loads_max - @segments.size + @o.spare_headers).times { ph.(0, 0, 0, 0, 0, 0, 0) }
       ph.(2, 6, file_pos(@dynamic_section), @dynamic_section.addr, @dynamic_section.size, @dynamic_section.size, 8) if @dynamic
       @outs.each { |o| ph.(4, 4, o.pos, o.addr, o.size, o.size, o.align) if o.type == SHT_NOTE && o.flags & SHF_ALLOC != 0 }
       ph.(0x6474e553, 4, file_pos(@property), @property.addr, @property.size, @property.size, 8) unless @property.nil?
@@ -4040,6 +4076,7 @@ module Nfld
         ph.(0, 0, 0, 0, 0, 0, 0)
       end
       raise Error, "internal: #{heads.bytesize / 56} program headers, not #{@phnum}" if heads.bytesize != 56 * @phnum
+      check_rwx(heads)
       heads
     end
 
@@ -4064,7 +4101,8 @@ module Nfld
       strtab = "\0".b
       words = [0, 0, 0, 0, 0, 0] # (32-bit ones, six a symbol)
       emit_section_symbols(words) if @o.emit_relocs
-      @objects.each do |obj|
+      # (-x, which a relocation that is kept cannot go with: it names them)
+      (@o.discard_all && !@o.emit_relocs ? [] : @objects).each do |obj|
         i = 1
         while i < obj.first_global
           w = obj.symtab[3 * i]

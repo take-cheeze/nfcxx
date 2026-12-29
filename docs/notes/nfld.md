@@ -66,6 +66,9 @@ rustc (programs and cdylibs), Go's external linking with cgo, gcc's and clang's 
   `--Bsymbolic-non-weak-functions`, `--Bno-symbolic`, `--no-icf`, `-z nodump`.
 - `--start-lib`/`--end-lib`, `--undefined-glob`, `--unique`, `--reverse-sections`, `--shuffle-sections`, `-z nocopyreloc`.
   `-C` is not taken: the native build cannot change directory.
+- `-x`, `--discard-all` (no local symbols in `.symtab`), `--hash-style=none`, `--section-align=NAME=N`, `--spare-program-headers`,
+  `--noinhibit-exec` (an undefined name is a warning), `--error-rwx-segments`, `-z start-stop-visibility=hidden`. nfld already does
+  what `-z execstack-if-needed` and `-z separate-loadable-segments` ask. `tests/nfld/mold-options.sh` has them.
 - Options about warnings, statistics and how the process ends (`-w`, `--stats`, `--perf`, `--quick-exit`, ...) are accepted.
 
 ## One object of several: `-r`
