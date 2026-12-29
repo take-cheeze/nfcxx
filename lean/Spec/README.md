@@ -51,9 +51,9 @@ one. That is in `lean/README.md`, and is a judgement no check makes.
 ## Seeded bugs (`tests/lean/mutants`)
 
 Does a wrong definition get caught, and by what? `tests/lean/mutants/run.py` makes one wrong edit at a time
-(`mutants.py`: 33 of them, the kind of slip a change makes, such as a swapped operand, a dropped check or a wrong
+(`mutants.py`: 44 of them, the kind of slip a change makes, such as a swapped operand, a dropped check or a wrong
 default), rebuilds, and records what notices: a proof that no longer goes through, a locked statement that differs,
-emitted nodes that no longer compute the proved gradient, an answer of the suites that differs, or nothing. Unute did
+a reader or an emitter that no longer agrees with the instructions when both are run, an answer of the suites that differs, or nothing. Unute did
 this with the fixed bugs of wasm2c; of its 11, the proofs refuted 7 and three were not caught, each one a limit of
 its theorems.
 
@@ -62,8 +62,9 @@ As of 2026-12-29:
 | Where | Mutants | Caught by |
 |---|---|---|
 | Proved definitions: `NfcxxIR/{Semantics,Poly,JitInt}`, `Autograd/Graph`, `Arith/{Poly,Requant,Accum,View}`, `Vision/Lower` | 16 | the proof, all 16 |
+| The readers of ONNX nodes: `Autograd/{Onnx,Text}` | 14 | the caller's nodes run against the program (below), 13; the proved shape check refuses the program of the other one, which the written answers notice |
 | The emitter of ONNX nodes: `Autograd/Emit` | 12 | the nodes run against the proved gradient (below), all 12 |
-| Readers: `Autograd/{Text,Onnx}`, `Arith/Text`, `Vision/Text` | 5 | the suites' written answers, all 5 |
+| Other text layers: `Arith/Text`, `Vision/Text` | 2 | the suites' written answers, both |
 
 "The proof" here means that lake stops building, which is weaker than Unute's count (a proof in the prover that the
 theorem is false for the mutant): a proof script can break for a reason that has nothing to do with the bug.
@@ -77,37 +78,58 @@ The first run left three of the six text-layer mutants uncaught, and showed that
 - The arith and vision suites compared nfcxx's build with Lean's build of the same sources, so a wrong text layer
   changed both alike. Both now also compare Lean's build with answers written down (`cases.want`).
 
-## The emitted nodes against the proved gradient (`lean/AutogradCheck.lean`)
+## The two ends against the proved middle (`lean/AutogradCheck.lean`)
 
 Unute's printer of C is outside its proof, so the compiler parses what the printer wrote and refuses an answer that
-is not the syntax tree it printed. The same place here is `Autograd/Emit.lean`: `backward_correct` is about a list
-of instructions, and what onnxsim gets is ONNX nodes written from them. Parsing them back does not work, because the
-emitter is not one node to an instruction: `sign` is two comparisons, a broadcast is a product with ones or nothing
-at all when its reader broadcasts by itself, a scatter is a `Gather` and a sum, and what no wanted gradient reads is
-not written.
+is not the syntax tree it printed. Here both ends of the autograd are outside: `backward_correct` is about a list of
+instructions, onnxsim hands over ONNX nodes (`Autograd/Onnx.lean` and `Text.lean` make the instructions of them) and
+gets ONNX nodes back (`Autograd/Emit.lean` writes them from the instructions). Comparing text does not work at either
+end. A `Conv` is a read through the table of its windows, a reshape and a product; `sign` is written as two
+comparisons; a broadcast is a product with ones, or nothing at all when its reader broadcasts by itself; what no
+wanted gradient reads is not written.
 
-So the two are run. `onnx_autograd_check` (`tests/lean-pathb/autograd/nodes.sh`) gives the inputs and the seed
-integer entries, runs the forward program and the instructions of `backward` by `evalOp`, runs the emitted lines by
-an evaluator that only knows ONNX's rules for the nodes the emitter uses, and wants every `grad` line to name a
-tensor equal to the adjoint of the proved run. Integers are exact. The functions the theorem leaves open are the
-same arbitrary integer functions in both runs; a size only known at run time is given a number.
+So both ends are run (`onnx_autograd_check`, `tests/lean-pathb/autograd/nodes.sh`, in the `lean` workflow). The
+inputs and the seed get integer entries, and the forward program and the instructions of `backward` are run by
+`evalOp`. Then:
+
+- The way in. Each node of the caller is run as ONNX defines its operator (an evaluator of 50 operators that knows
+  nothing of the instructions), on the program's own values of its operands, and must give the program's value of
+  that name.
+- The way out. The emitted lines are run by ONNX's rules for the nodes the emitter uses, and every `grad` line must
+  name a tensor equal to the adjoint of the proved run.
+
+Integers are exact. The functions the theorem leaves open are the same arbitrary integer functions on every side,
+`a / b` is `a * recip b`, and a size only known at run time is given a number. Two places need a convention because
+the readers use real arithmetic the integers do not have: `exp` is 1 at 0 (`Elu` is read through `exp (-relu (-x))`),
+and `Max`/`Min` are compared as the program's constant for 0.5 times twice the extreme (they are read as half of
+`a + b ± |a - b|`).
 
 What it is not:
 
-- A proof. One point per case; a wrong node that agrees there passes. The 12 seeded bugs say how much one point sees.
+- A proof. One point per case; a wrong rule that agrees there passes. The seeded bugs say how much one point sees.
 - In the answer's path. Unute refuses to output; here `onnx_autograd` and the library do not run the check, which
-  would mean compiling the evaluator into them and running every gradient twice. It is a test of the emitter on the
-  cases, in the `lean` workflow.
-- About the way in. `Autograd/Onnx.lean` and `Text.lean` turn ONNX nodes into the instructions; a slip there (a
-  `Gemm` that reads `transB` from `transA`) gives the proved gradient of another program, and the nodes agree with
-  it. Only the written answers hold that side.
-- About the other printer. Without an `emit` line the answer is instructions in the format of `Text.lean`; onnxsim
-  does not use that form.
+  would mean compiling both evaluators into them and running every gradient twice. It is a test on the cases.
+- About the functions. That the instruction `tanh` is the hyperbolic tangent is not something the integers can say;
+  the check only sees that a `Tanh` node is read as the instruction `tanh` and written back as a `Tanh` node.
+- About the caller's conventions. `QuantizeLinear`, `DequantizeLinear`, `Dropout` and `Cast` have no rule in the
+  evaluator: the readers take them as the identity by convention, not by ONNX's definition. A node without a rule is
+  reported, and `nodes.sh` fails on one in a case that has an answer.
+- About the other syntax. `node NAME OP ARG...` lines (the format of `Text.lean`, in and out) are not run; onnxsim
+  uses neither. The cases written that way reach `Text.lean` only where an `onnx` case reaches the same rule.
 
-Two of the 12 seeded bugs survived the first run, both in code no case reached: a reciprocal as a node (only an
-`AveragePool` that leaves its padding out of the count has one) and the sum that undoes a broadcast with both a
-missing leading axis and an axis of size 1. `onnx_avgpool_pads`, `onnx_broadcast_middle` and `sym_broadcast_middle`
-are the cases for them.
+What the seeded bugs found missing:
 
-The harness is not in the `lean` workflow: a run rebuilds the libraries 33 times, about 11 minutes. Run it after
+- Emitter, two of 12 survived the first run, both in code no case reached: a reciprocal as a node (only an
+  `AveragePool` that leaves its padding out of the count has one) and the sum that undoes a broadcast with both a
+  missing leading axis and an axis of size 1. Cases `onnx_avgpool_pads`, `onnx_broadcast_middle`,
+  `sym_broadcast_middle`.
+- Readers: no `onnx` case had a `Conv` of two spatial axes, a normalization other than `LayerNormalization`, an
+  activation, an extreme, or a reshape. Eleven cases do now (`onnx_conv2d`, `onnx_conv_groups`, `onnx_pools`,
+  `onnx_norms`, `onnx_activations`, `onnx_extremes`, `onnx_shapes`, `onnx_reduces`, `onnx_elu`, `onnx_gemm_square`,
+  `onnx_negative_indices`). The readers agreed with ONNX on all of them; no bug was found in the unchanged code.
+- A reader slip that changes a shape is refused rather than answered wrongly: the caller declares every tensor's
+  shape, and the proved `wfProg` runs before `backward`. `Gemm`'s `transB` read from `transA` was only refused until
+  a case had a square matrix (`onnx_gemm_square`), where it gives another product of the same shape.
+
+The harness is not in the `lean` workflow: a run rebuilds the libraries 44 times, about 20 minutes. Run it after
 adding a theorem or a text-layer rule, with a mutant for the new code; a mutant that survives names the missing case.
