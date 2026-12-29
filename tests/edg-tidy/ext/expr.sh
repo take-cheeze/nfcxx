@@ -409,3 +409,192 @@ void f(std::vector<std::vector<int>> &vv, std::vector<std::unique_ptr<int>> &u, 
 EXPR_EOF
 expr_case modernize-use-emplace "$TMP/emplace2.cpp" \
   "10:6 12:6 17:6 18:5 19:5"
+
+# misc-const-correctness: conditions, several declarators, names from using-
+# declarations, classes written with their bodies, forwarding references.
+cat > "$TMP/const-locals.cpp" <<'EXPR_EOF'
+#include <string>
+#include <vector>
+std::string reg(); double g(); int fi(); int *fp(); void use(int); void use(double); void use(const std::string&);
+struct P { int made; }; P *findp();
+struct Section { int n; void touch(); };
+void multi() {
+  double f[7], off = g();
+  f[0] = off; use(f[0]);
+  std::string r = reg(), neg = reg();
+  use(r); neg += "x";
+  std::string r2 = reg(), neg2 = reg();
+  r2 += "x"; use(neg2);
+  std::string r3 = reg(), neg3 = reg();
+  use(r3); use(neg3);
+  std::size_t len, have = fi();
+  len = 1; use((int)have + (int)len);
+}
+void cond() {
+  if (P *m = findp()) use(m->made);
+  if (P *m2 = findp(); m2) use(m2->made);
+  if (int n = fi() ? 0 : 3) use(n);
+  while (P *w = findp()) use(w->made);
+  switch (int s = fi()) { default: use(s); }
+  for (int i = 0; int j = fi(); ) use(j + i);
+}
+void loops(std::vector<Section> &sections, std::vector<int> &cs) {
+  for (Section &s : sections) use(s.n);
+  for (Section &s : sections) s.touch();
+  int at = 0;
+  for (int gg : cs) cs.emplace_back(gg + (at += 16));
+  for (int gg : cs) use(gg), at += 8;
+}
+#define OP(name, expr) case name: { int x = fi(); use(expr); break; }
+void macro(int k) {
+  switch (k) {
+    OP(1, x + 1)
+    OP(2, x - 1)
+  }
+}
+void lam(std::vector<long> &d) {
+  auto work = [&] { use(1); };
+  work();
+  auto S = [&](long x) { return x + 1; };
+  use((int)S(1));
+  for (long x : d) use((int)S(x));
+}
+void st(const char *ix, const char *saved) {
+  struct RestoreIx { const char*& r; const char* v; ~RestoreIx() { r = v; } } restore_ix{ix, saved};
+  struct Literals {
+    int a = 0;
+  } literals;
+  use(literals.a);
+  struct {
+    const char *n; int v;
+  } getters[] = {{"a", 0}, {"b", 1}};
+  for (auto &gt : getters) use(gt.v);
+  struct { const char *n; int v; } one = {"a", 1};
+  use(one.v);
+  struct N { const char *n; int v; } two[] = {{"a", 0}};
+  use(two[0].v);
+  struct N three[] = {{"a", 0}};
+  use(three[0].v);
+  N four[2] = {};
+  use(four[0].v);
+  P six[] = {{1}, {2}};
+  use(six[0].made);
+}
+EXPR_EOF
+expr_case misc-const-correctness "$TMP/const-locals.cpp" \
+  "7:3 9:3 13:3 15:3 19:7 20:7 21:7 22:10 23:11 24:8 24:19 27:8 30:8 31:8 36:5 37:5 40:10 41:3 43:3 45:8 48:3 49:3 56:8 57:3 59:3 61:3 63:3 65:3"
+
+cat > "$TMP/const-decls.cpp" <<'EXPR_EOF'
+int *fp(); int fi(); struct S{int v;}; 
+void m(int *o){
+  int x, y = 2;
+  x = y;
+  int *p = o, q = 2;
+  *p = q; p = o;
+  int *p2, q2 = 2;
+  p2 = o; *p2 = q2;
+  int u = 1, *w = o;
+  u++; *o = *w;
+  int &r = *o, z = 2;
+  r++; *o = z;
+  const int &cr = *o, z2 = 2;
+  *o = z2 + cr;
+  int *a1 = o, *a2 = o;
+  *a1 = 1; *o = *a2;
+  int v1 = 1, &v2 = v1;
+  *o = v1 + v2;
+  S s1, s2 = {2};
+  s1.v = 1; *o = s2.v;
+  int arr[2], n = 2;
+  arr[0] = n;
+  for (int i = 0, e = fi(); i < e; ++i) {}
+}
+void use(int);
+void m2(int *o){
+  const int *cp = o, z = 2;
+  cp = o; use(z);
+  int *const pc = o, z3 = 2;
+  *pc = z3;
+  int x = 1, *cp2 = o;
+  use(x + *cp2);
+  int *p = o, *q = o;
+  *p = 1; use(*q);
+  int *p5 = o, q5 = 2;
+  use(*p5 + q5);
+  extern int ex; int after = ex;
+  use(after);
+  int w, v = 3;
+  w = 1; use(v + w);
+  static int st, st2 = 3;
+  st = st2;
+}
+EXPR_EOF
+expr_case misc-const-correctness "$TMP/const-decls.cpp" \
+  "3:3 7:3 17:3 21:3 31:3 35:3 37:18 39:3 41:3"
+
+cat > "$TMP/const-ranges.cpp" <<'EXPR_EOF'
+#include <vector>
+struct S{int v; void t(); int g() const;}; 
+void use(int);
+void m(){
+  int a[] = {1,2};
+  for (int &x : a) use(x);
+  int b[] = {1,2};
+  for (auto &x : b) use(x);
+  int c[] = {1,2};
+  for (auto &&x : c) use(x);
+  int d[] = {1,2};
+  for (const int &x : d) use(x);
+  int e[] = {1,2};
+  for (int x : e) use(x);
+  std::vector<int> f{1};
+  for (int &x : f) use(x);
+  std::vector<int> g{1};
+  for (auto &x : g) use(x);
+  S h[] = {{1}};
+  for (S &x : h) use(x.v);
+  std::vector<S> i{{1}};
+  for (auto &x : i) use(x.g());
+}
+EXPR_EOF
+expr_case misc-const-correctness "$TMP/const-ranges.cpp" \
+  "6:8 8:8 11:3 13:3 14:8 15:3 16:8 17:3 18:8 20:8 21:3 22:8"
+
+cat > "$TMP/const-refs.cpp" <<'EXPR_EOF'
+void use(int); int fi(); struct S{int v;}; S fs();
+void m(){
+  int v = 1;
+  int &r = v;
+  use(r);
+  int w = 2;
+  auto &&x = w;
+  use(x);
+  auto &&y = fi();
+  use(y);
+  S s = fs();
+  auto &sr = s;
+  use(sr.v);
+}
+EXPR_EOF
+expr_case misc-const-correctness "$TMP/const-refs.cpp" \
+  "3:3 4:3 6:3 11:3 12:3"
+
+cat > "$TMP/const-forward.cpp" <<'EXPR_EOF'
+#include <new>
+#include <utility>
+#include <string>
+std::string mk();
+template<class T> void take(T &&t) { std::string c = t; (void)c; }
+template<class T> void fw(T &&t) { take(std::forward<T>(t)); }
+template<class... A> void fwv(A &&...a) { take(std::forward<A>(a)...); }
+template<class... A> void pn(void *p, A &&...a) { ::new (p) std::string(std::forward<A>(a)...); }
+struct Box { std::string s; template<class... A> void put(void *p, A &&...a) { pn(p, std::forward<A>(a)...); } };
+void a() { std::string s1 = mk(); take(s1); }
+void b() { std::string s2 = mk(); fw(s2); }
+void c() { std::string s3 = mk(); fwv(s3); }
+void d(void *p) { std::string s4 = mk(); pn(p, s4); }
+void e(void *p, Box &b) { std::string s5 = mk(); b.put(p, s5); }
+EXPR_EOF
+expr_case misc-const-correctness "$TMP/const-forward.cpp" \
+  "5:38 10:12 11:12 12:12 13:19 14:27"
+
