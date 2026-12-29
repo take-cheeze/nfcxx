@@ -4346,7 +4346,7 @@ void check_declared_type_rules(const SourceBuffer &buf, const std::vector<Tok> &
   const bool do_magic = filter.is_enabled("readability-magic-numbers");
   const bool do_float = filter.is_enabled("google-runtime-float");
   const bool do_cast = is_cpp && filter.is_enabled("google-readability-casting");
-  const bool do_emplace = is_cpp && filter.is_enabled("modernize-use-emplace");
+  const bool do_emplace = is_cpp && by_token(filter, "modernize-use-emplace");
   const bool do_vector = is_cpp && filter.is_enabled("performance-inefficient-vector-operation");
   const bool do_find = is_cpp && filter.is_enabled("performance-faster-string-find");
   const bool do_loop = is_cpp && filter.is_enabled("modernize-loop-convert");

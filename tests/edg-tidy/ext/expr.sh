@@ -340,3 +340,72 @@ void f(int a, int b, int c, int d, double x, int *p, unsigned long long u) {
 EXPR_EOF
 expr_case readability-math-missing-parentheses "$TMP/math.cpp" \
   "3:11 4:11 5:8 8:7 9:11 15:7 17:7 18:9 19:9 21:7 22:7 23:7 24:7 25:7 27:11 27:27 28:14 28:22 29:14"
+
+# Temporaries and implicit conversions handed to push.
+cat > "$TMP/emplace.cpp" <<'EXPR_EOF'
+#include <vector>
+#include <string>
+#include <utility>
+#include <deque>
+struct Agg { int a, b; };
+struct Ctor { Ctor(int); Ctor(int, int); Ctor(); };
+struct Def { int a = 0; };
+struct V { V(); int x; };
+struct Holder { std::vector<Ctor> cs; std::vector<std::pair<int, int>> ps; std::vector<V> vs; std::vector<std::string> ss; };
+void f(std::vector<Agg> &ag, std::vector<Ctor> &c, std::vector<std::pair<int,int>> &p, std::vector<Def> &d, int i, Ctor x, const char *s, std::vector<std::string> &ss, Holder &h) {
+  ag.push_back(Agg{1, 2});
+  ag.push_back({1, 2});
+  c.push_back(Ctor(1));
+  c.push_back(Ctor{1, 2});
+  c.push_back({1, 2});
+  c.push_back(i);
+  c.push_back(x);
+  c.push_back(Ctor());
+  p.push_back({1, 2});
+  p.push_back(std::pair<int,int>(1, 2));
+  p.push_back(std::make_pair(1, 2));
+  d.push_back(Def());
+  d.push_back(Def{});
+  d.push_back({});
+  ss.push_back(std::string("a"));
+  ss.push_back(s);
+  ss.push_back("x");
+  ss.push_back({s, 1});
+  h.cs.push_back(Ctor(2));
+  h.ps.push_back({i, i});
+  h.vs.push_back(V());
+  h.ss.push_back(std::string());
+}
+struct S { std::vector<V> vs; void g(V v) { vs.push_back(V()); vs.push_back(v); this->vs.push_back(V{}); } };
+struct Q { Q(int); }; struct R { std::vector<Q> qs; void g() { qs.push_back(Q(1)); } };
+EXPR_EOF
+expr_case modernize-use-emplace "$TMP/emplace.cpp" \
+  "13:5 14:5 15:5 16:5 18:5 19:5 20:5 21:5 22:5 25:6 26:6 27:6 28:6 29:8 30:8 31:8 32:8 34:48 34:90 35:67"
+
+# Temporaries and implicit conversions handed to push.
+cat > "$TMP/emplace2.cpp" <<'EXPR_EOF'
+#include <vector>
+#include <string>
+#include <memory>
+#include <set>
+#include <stack>
+#include <list>
+struct Ctor { Ctor(int); Ctor(int, int); Ctor(); Ctor(int *); };
+void f(std::vector<std::vector<int>> &vv, std::vector<std::unique_ptr<int>> &u, std::vector<Ctor> &c, std::set<Ctor> &sc, std::stack<Ctor> &st, std::list<Ctor> &l, std::vector<int> &vi, int n) {
+  vv.push_back({1, 2});
+  vv.push_back(std::vector<int>(3, 1));
+  vv.push_back(std::vector<int>{1, 2});
+  vv.push_back({});
+  u.push_back(std::unique_ptr<int>(new int(1)));
+  u.push_back(std::make_unique<int>(1));
+  c.push_back(new int(1));
+  c.push_back(Ctor(new int(1)));
+  st.push(Ctor(1));
+  l.push_front(Ctor(1));
+  c.push_back({});
+  c.push_back(n ? Ctor(1) : Ctor(2));
+  vi.push_back(int(3));
+}
+EXPR_EOF
+expr_case modernize-use-emplace "$TMP/emplace2.cpp" \
+  "10:6 12:6 17:6 18:5 19:5"

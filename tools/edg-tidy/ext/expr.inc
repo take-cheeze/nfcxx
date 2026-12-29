@@ -370,7 +370,108 @@ static void math_parentheses(an_expr_node_ptr e) {
   }
 }
 
+/* ---- modernize-use-emplace ---- */
+
+/* The temporary or call behind an argument that binds a reference. */
+static an_expr_node_ptr bound_value(an_expr_node_ptr e) {
+  for (int guard = 0; e != NULL && guard < 16; ++guard) {
+    if (e->kind == enk_object_lifetime) {
+      e = e->variant.object_lifetime.expr;
+      continue;
+    }
+    if (e->kind != enk_operation) break;
+    const an_expr_operator_kind k = e->variant.operation.kind;
+    if (k != eok_reference_to && k != eok_address_of && k != eok_ref_indirect && k != eok_lvalue_adjust &&
+        k != eok_class_rvalue_adjust && !(k == eok_cast && e->compiler_generated)) {
+      break;
+    }
+    e = e->variant.operation.operands;
+  }
+  return e;
+}
+
+static bool made_by_make(an_expr_node_ptr e) {
+  if (!a1::is_call(e)) return false;
+  a_routine_ptr f = bp::callee_of(e);
+  if (f == NULL || f->source_corresp.is_class_member || !bp::in_std(&f->source_corresp)) return false;
+  const std::string name = bp::name_of(&f->source_corresp);
+  return name == "make_pair" || name == "make_tuple";
+}
+
+/* Whether `arg` is an element built only to be copied or moved into place,
+   which `emplace` could build there instead. */
+static bool temporary_element(an_expr_node_ptr arg, int depth) {
+  an_expr_node_ptr e = bound_value(arg);
+  if (e == NULL || depth > 8) return false;
+  if (made_by_make(e)) return true;
+  if (e->kind != enk_temp_init || e->variant.init.dynamic_init == NULL) return false;
+  a_dynamic_init_ptr d = e->variant.init.dynamic_init;
+  if (d->kind == dik_expression || d->kind == dik_class_result_via_ctor) {
+    return temporary_element(d->variant.expression, depth + 1);
+  }
+  /* A constexpr constructor's result is folded. An aggregate is one too, but
+     a pair or a tuple never is. */
+  if (d->kind == dik_constant) {
+    return bp::std_class(e->type, "pair") || bp::std_class(e->type, "tuple");
+  }
+  if (d->kind != dik_constructor || d->variant.constructor.ptr == NULL) return false;
+  a_routine_ptr ctor = d->variant.constructor.ptr;
+  a_type_ptr made = bp::owner_of(ctor);
+  a_param_type_ptr param = bp::param_types(ctor);
+  an_expr_node_ptr first = d->variant.constructor.args;
+  if (param != NULL && made != NULL) {
+    a_type_ptr to = bp::skip(param->type);
+    if (bp::std_class(to, "initializer_list")) return false;
+    /* A copy or move is worth it only of another temporary. */
+    if (to->kind == tk_pointer && to->variant.pointer.is_reference &&
+        bp::skip(to->variant.pointer.type) == bp::skip(made)) {
+      return temporary_element(first, depth + 1);
+    }
+  }
+  for (an_expr_node_ptr a = first; a != NULL; a = a->next) {
+    an_expr_node_ptr v = bound_value(a);
+    if (v != NULL && v->kind == enk_new_delete) return false; /* it would leak if emplace threw */
+  }
+  return true;
+}
+
+static void use_emplace(an_expr_node_ptr e) {
+  if (!a1::is_call(e)) return;
+  a_routine_ptr f = bp::callee_of(e);
+  if (f == NULL) return;
+  a_type_ptr owner = bp::owner_of(f);
+  if (owner == NULL) return;
+  const std::string name = bp::name_of(&f->source_corresp);
+  const auto in = [&](std::initializer_list<const char *> classes) {
+    for (const char *c : classes) {
+      if (bp::std_class(owner, c)) return true;
+    }
+    return false;
+  };
+  if (!(name == "push_back" ? in({"vector", "list", "deque"})
+        : name == "push_front" ? in({"list", "deque", "forward_list"})
+        : name == "push" && in({"stack", "queue", "priority_queue"}))) {
+    return;
+  }
+  const std::vector<an_expr_node_ptr> args = a1::call_args(e);
+  if (args.size() != 1) return;
+  a_type_ptr element = bp::first_type_arg(owner);
+  if (element != NULL && (bp::std_class(element, "unique_ptr") || bp::std_class(element, "shared_ptr"))) return;
+  if (!temporary_element(args[0], 0)) return;
+  const std::string to = name == "push" ? "emplace" : "emplace" + name.substr(4);
+  /* The call's position is its `(`; clang-tidy points at the name. */
+  a_source_position at = e->position;
+  const size_t paren = a1::offset_of(&at);
+  if (paren == std::string::npos) return;
+  size_t i = paren;
+  while (i > 0 && g_text[i - 1] == ' ') --i;
+  while (i > 0 && a1::word_char(g_text[i - 1])) --i;
+  at.column -= (a_column_number)(paren - i);
+  a1::report(&at, "modernize-use-emplace", "use " + to + " instead of " + name);
+}
+
 static void expression(an_expr_node_ptr e) {
+  use_emplace(e);
   math_parentheses(e);
   chained_comparison(e);
   signed_bitwise(e);
