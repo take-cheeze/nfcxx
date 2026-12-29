@@ -46,10 +46,11 @@ static void tokfix_throw_copy(an_expr_node_ptr e) {
   a_type_ptr owner = parent_class_of(ctor);
   a_type_qualifier_set qualifiers;
   if (owner == NULL || !is_copy_constructor(ctor, skip_typerefs(owner), &qualifiers, FALSE, FALSE)) return;
-  a_type_ptr type = skip_typerefs(ctor->type);
-  if (type->variant.routine.extra_info->exception_specification != NULL) return;
+  if (bp::declared_noexcept(ctor) == 1) return;
   a_source_position pos = e->expr_range.start;
   pos.column += 6; /* past `throw ` */
+  an_expr_node_ptr arg = di->variant.constructor.args;
+  if (arg != NULL && arg->expr_range.start.column > pos.column) pos = arg->expr_range.start;
   tidy_report(&pos, "bugprone-exception-copy-constructor-throws",
               "thrown exception type is not nothrow copy constructible");
 }

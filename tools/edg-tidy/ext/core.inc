@@ -499,6 +499,15 @@ static a_boolean core_from_bool(an_expr_node_ptr e) {
          core_is_bool(e->variant.operation.operands->type) && !core_is_bool(e->type);
 }
 
+/* `true` or `false`, already converted by the front end. */
+static a_boolean core_bool_literal(an_expr_node_ptr e) {
+  a_line_number line = 0;
+  a_source_position pos = e->expr_range.start;
+  if (pos.seq == 0 || !tidy_in_primary(&pos, &line) || line <= 0 || (size_t)line > g_line_starts.size()) return FALSE;
+  const size_t at = g_line_starts[line - 1] + g_columns.byte_col((uint32_t)line, (uint32_t)pos.column) - 1;
+  return g_text.compare(at, 4, "true") == 0 || g_text.compare(at, 5, "false") == 0;
+}
+
 static a_boolean core_one_bit(an_expr_node_ptr e) {
   while (e != NULL && e->kind == enk_operation && e->variant.operation.operands != NULL) {
     const an_expr_operator_kind op = e->variant.operation.kind;
@@ -525,9 +534,16 @@ static void core_implicit_bool(an_expr_node_ptr e) {
   an_expr_node_ptr a = e->variant.operation.operands;
   if (a == NULL) return;
   /* Comparing two bools, and `b |= c`, convert nothing the source shows. */
-  if ((op == eok_eq || op == eok_ne) && core_from_bool(a) && core_from_bool(a->next)) {
-    core_bool_skip.insert(a);
-    core_bool_skip.insert(a->next);
+  if ((op == eok_eq || op == eok_ne) && a->next != NULL &&
+      ((core_from_bool(a) && (core_from_bool(a->next) || core_bool_literal(a->next))) ||
+       (core_from_bool(a->next) && core_bool_literal(a)))) {
+    for (an_expr_node_ptr side : {a, a->next}) {
+      core_bool_skip.insert(side);
+      /* A converted literal is folded, and keeps what it was folded from. */
+      if (side->kind == enk_constant && side->variant.constant.ptr->expr != NULL) {
+        core_bool_skip.insert(side->variant.constant.ptr->expr);
+      }
+    }
   }
   if ((op == eok_or_assign || op == eok_and_assign || op == eok_xor_assign) && core_is_bool(a->type) &&
       a->next != NULL) {
@@ -569,7 +585,92 @@ static void core_implicit_bool(an_expr_node_ptr e) {
               a->is_parenthesized ? "(" : NULL);
 }
 
+/* `const int *` and `int *` differ in qualifiers only. */
+static a_boolean core_similar_types(a_type_ptr a, a_type_ptr b) {
+  a = skip_typerefs(a), b = skip_typerefs(b);
+  while (a->kind == tk_pointer && b->kind == tk_pointer) {
+    a = skip_typerefs(a->variant.pointer.type);
+    b = skip_typerefs(b->variant.pointer.type);
+  }
+  if (a->kind == tk_routine && b->kind == tk_routine) {
+    /* `noexcept` is not a difference a cast has to bridge. */
+    std::string x = tidy_type_str(a, TRUE, NULL), y = tidy_type_str(b, TRUE, NULL);
+    for (std::string *s : {&x, &y}) {
+      const size_t at = s->find(" noexcept");
+      if (at != std::string::npos) s->erase(at, 9);
+    }
+    return x == y;
+  }
+  return identical_types(a, b);
+}
+
+/* A `const` of `from` that `to` lacks, at any pointer level. */
+static a_boolean core_drops_const(a_type_ptr to, a_type_ptr from) {
+  while (to != NULL && from != NULL) {
+    if ((f_get_type_qualifiers(from, TRUE) & TQ_CONST) != 0 && (f_get_type_qualifiers(to, TRUE) & TQ_CONST) == 0) {
+      return TRUE;
+    }
+    to = skip_typerefs(to), from = skip_typerefs(from);
+    if (to->kind != tk_pointer || from->kind != tk_pointer) break;
+    to = to->variant.pointer.type, from = from->variant.pointer.type;
+  }
+  return FALSE;
+}
+
+/* cppcoreguidelines-pro-type-cstyle-cast: a written cast that does what a
+   static_cast cannot do safely.  core.cc keeps only those spelled `(T)x`. */
+static void core_cstyle_cast(an_expr_node_ptr e) {
+  if (e->kind != enk_operation || e->compiler_generated) return;
+  const an_expr_operator_kind op = e->variant.operation.kind;
+  if (op != eok_cast && op != eok_lvalue_cast && op != eok_ref_cast && op != eok_base_class_cast &&
+      op != eok_derived_class_cast) {
+    return;
+  }
+  an_expr_node_ptr o = e->variant.operation.operands;
+  if (o == NULL || e->type == NULL || o->type == NULL) return;
+  a_type_ptr to = skip_typerefs(e->type), from = skip_typerefs(o->type);
+  a_type_ptr tp = e->type, fp = o->type; /* what is pointed at, or referred to */
+  const char *msg = NULL;
+  std::string text;
+  if (!(e->is_lvalue || e->is_xvalue)) {
+    if (to->kind == tk_pointer && from->kind == tk_pointer) {
+      tp = to->variant.pointer.type;
+      fp = from->variant.pointer.type;
+    } else if ((to->kind == tk_pointer && from->kind == tk_integer && o->kind != enk_constant) ||
+               (to->kind == tk_integer && from->kind == tk_pointer && to->variant.integer.bool_type == 0)) {
+      msg = "do not use C-style cast to convert between unrelated types";
+    } else {
+      return;
+    }
+  }
+  if (msg == NULL) {
+    a_type_ptr t = skip_typerefs(tp), f = skip_typerefs(fp);
+    if (t->kind == tk_template_param || f->kind == tk_template_param) return;
+    const a_boolean classes = (t->kind == tk_class || t->kind == tk_struct) &&
+                              (f->kind == tk_class || f->kind == tk_struct);
+    if (classes && t != f && is_derived_from(t, f)) {
+      text = "do not use C-style cast to downcast from a base to a derived class";
+      if (f->variant.class_struct_union.any_virtual_functions_including_in_base_classes) {
+        text += "; use dynamic_cast instead";
+      }
+      msg = text.c_str();
+    } else if (classes && is_derived_from(f, t)) {
+      return;
+    } else if (t->kind == tk_void) {
+      return;
+    } else if (!core_similar_types(t, f)) {
+      msg = "do not use C-style cast to convert between unrelated types";
+    } else if (core_drops_const(tp, fp)) {
+      msg = "do not use C-style cast to cast away constness";
+    } else {
+      return;
+    }
+  }
+  tidy_report(&e->position, "cppcoreguidelines-pro-type-cstyle-cast", msg);
+}
+
 static void core_expr(an_expr_node_ptr e) {
+  core_cstyle_cast(e);
   core_vararg(e);
   core_implicit_bool(e);
   if (e->kind == enk_operation) core_check_call(e);
@@ -657,4 +758,124 @@ static void core_type(a_type_ptr t) {
   }
 }
 
-static RegisterSem core_reg({core_expr, NULL, core_routine, core_type, core_scope});
+/* `std::vector::empty`, `fclose`: a function's name as clang-tidy's lists
+   spell it, or empty outside `std` and the global namespace. */
+static std::string core_listed_name(a_routine_ptr r) {
+  const char *n = tidy_name(&r->source_corresp);
+  if (n == NULL) return std::string();
+  std::string name = n;
+  a_scope_ptr s = r->source_corresp.parent_scope;
+  if (r->source_corresp.is_class_member) {
+    a_type_ptr c = parent_class_of(r);
+    const char *cn = c != NULL ? tidy_name(&c->source_corresp) : NULL;
+    if (cn == NULL) return std::string();
+    name = std::string(cn) + "::" + name;
+    s = c->source_corresp.parent_scope;
+  }
+  std::string outer;
+  while (s != NULL && s->kind == sck_namespace) {
+    a_namespace_ptr ns = s->variant.assoc_namespace;
+    const char *nn = ns != NULL ? tidy_name(&ns->source_corresp) : NULL;
+    if (nn != NULL && !ns->is_inline) outer = nn; /* the outermost one wins */
+    if (nn != NULL && !ns->is_inline && ns->source_corresp.parent_scope != NULL &&
+        ns->source_corresp.parent_scope->kind == sck_namespace && strcmp(nn, "__cxx11") != 0) {
+      return std::string(); /* a namespace inside another */
+    }
+    s = ns != NULL ? ns->source_corresp.parent_scope : NULL;
+  }
+  if (outer.empty()) return name;
+  return outer == "std" ? "std::" + name : std::string();
+}
+
+/* A statement that drops what a call returns: bugprone-unused-return-value and
+   cert-err33-c, which differ in their lists and in what `(void)` means. */
+static void core_dropped_value(an_expr_node_ptr e) {
+  static const std::unordered_set<std::string> kUnused = {
+      "std::async", "std::launder", "std::remove", "std::remove_if", "std::unique", "std::unique_ptr::release",
+      "std::basic_string::empty", "std::vector::empty", "std::back_inserter", "std::distance", "std::find",
+      "std::find_if", "std::inserter", "std::lower_bound", "std::make_pair", "std::map::count", "std::map::find",
+      "std::map::lower_bound", "std::multimap::equal_range", "std::multimap::upper_bound", "std::set::count",
+      "std::set::find", "std::setfill", "std::setprecision", "std::setw", "std::upper_bound", "std::vector::at",
+      "bsearch", "ferror", "feof", "isalnum", "isalpha", "isblank", "iscntrl", "isdigit", "isgraph", "islower",
+      "isprint", "ispunct", "isspace", "isupper", "iswalnum", "iswprint", "iswspace", "isxdigit", "memchr", "memcmp",
+      "strcmp", "strcoll", "strncmp", "strpbrk", "strrchr", "strspn", "strstr", "wcscmp", "access", "bind",
+      "connect", "difftime", "dlsym", "fnmatch", "getaddrinfo", "getopt", "htonl", "htons", "iconv_open",
+      "inet_addr", "isascii", "isatty", "mmap", "newlocale", "openat", "pathconf", "pthread_equal",
+      "pthread_getspecific", "pthread_mutex_trylock", "readdir", "readlink", "recvmsg", "regexec", "scandir",
+      "semget", "setjmp", "shm_open", "shmget", "sigismember", "strcasecmp", "strsignal", "ttyname",
+  };
+  static const std::unordered_set<std::string> kErr33 = {
+      "aligned_alloc", "asctime_s", "at_quick_exit", "atexit", "bsearch", "bsearch_s", "btowc", "c16rtomb",
+      "c32rtomb", "calloc", "clock", "cnd_broadcast", "cnd_init", "cnd_signal", "cnd_timedwait", "cnd_wait",
+      "ctime_s", "fclose", "fflush", "fgetc", "fgetpos", "fgets", "fgetwc", "fopen", "fopen_s", "fprintf",
+      "fprintf_s", "fputc", "fputs", "fputwc", "fputws", "fread", "freopen", "freopen_s", "fscanf", "fscanf_s",
+      "fseek", "fsetpos", "ftell", "fwprintf", "fwprintf_s", "fwrite", "fwscanf", "fwscanf_s", "getc", "getchar",
+      "getenv", "getenv_s", "gets_s", "getwc", "getwchar", "gmtime", "gmtime_s", "localtime", "localtime_s",
+      "malloc", "mbrtoc16", "mbrtoc32", "mbsrtowcs", "mbsrtowcs_s", "mbstowcs", "mbstowcs_s", "memchr", "mktime",
+      "mtx_init", "mtx_lock", "mtx_timedlock", "mtx_trylock", "mtx_unlock", "printf_s", "putc", "putwc", "raise",
+      "realloc", "remove", "rename", "scanf", "scanf_s", "setlocale", "setvbuf", "signal", "snprintf", "snprintf_s",
+      "sprintf", "sprintf_s", "sscanf", "sscanf_s", "strchr", "strerror_s", "strftime", "strpbrk", "strrchr",
+      "strstr", "strtod", "strtof", "strtoimax", "strtok", "strtok_s", "strtol", "strtold", "strtoll", "strtoul",
+      "strtoull", "strtoumax", "strxfrm", "swprintf", "swprintf_s", "swscanf", "swscanf_s", "thrd_create",
+      "thrd_detach", "thrd_join", "thrd_sleep", "time", "timespec_get", "tmpfile", "tmpfile_s", "tmpnam", "tmpnam_s",
+      "tss_create", "tss_get", "tss_set", "ungetc", "ungetwc", "vfprintf", "vfprintf_s", "vfscanf", "vfscanf_s",
+      "vfwprintf", "vfwprintf_s", "vfwscanf", "vfwscanf_s", "vprintf_s", "vscanf", "vscanf_s", "vsnprintf",
+      "vsnprintf_s", "vsprintf", "vsprintf_s", "vsscanf", "vsscanf_s", "vswprintf", "vswprintf_s", "vswscanf",
+      "vswscanf_s", "vwprintf_s", "vwscanf", "vwscanf_s", "wcrtomb", "wcschr", "wcsftime", "wcspbrk", "wcsrchr",
+      "wcsrtombs", "wcsrtombs_s", "wcsstr", "wcstod", "wcstof", "wcstoimax", "wcstok", "wcstok_s", "wcstol",
+      "wcstold", "wcstoll", "wcstombs", "wcstombs_s", "wcstoul", "wcstoull", "wcstoumax", "wcsxfrm", "wctob",
+      "wctrans", "wctype", "wmemchr", "wprintf_s", "wscanf", "wscanf_s",
+  };
+  a_boolean voided = FALSE;
+  while (e != NULL) {
+    if (e->kind == enk_object_lifetime) {
+      e = e->variant.object_lifetime.expr;
+    } else if (e->kind == enk_temp_init && e->variant.init.dynamic_init != NULL &&
+               (e->variant.init.dynamic_init->kind == dik_expression ||
+                e->variant.init.dynamic_init->kind == dik_class_result_via_ctor)) {
+      e = e->variant.init.dynamic_init->variant.expression;
+    } else if (e->kind == enk_operation && e->variant.operation.kind == eok_cast && !e->compiler_generated &&
+               skip_typerefs(e->type)->kind == tk_void) {
+      voided = TRUE;
+      e = e->variant.operation.operands;
+    } else if (e->kind == enk_operation && (e->variant.operation.kind == eok_parens ||
+                                            e->variant.operation.kind == eok_ref_indirect ||
+                                            (e->compiler_generated && e->variant.operation.kind == eok_cast))) {
+      e = e->variant.operation.operands;
+    } else {
+      break;
+    }
+  }
+  if (e == NULL || e->kind != enk_operation) return;
+  const an_expr_operator_kind op = e->variant.operation.kind;
+  an_expr_node_ptr f = e->variant.operation.operands;
+  if ((op != eok_call && op != eok_dot_member_call && op != eok_points_to_member_call) || f == NULL ||
+      f->kind != enk_routine || f->variant.routine.ptr == NULL) {
+    return;
+  }
+  a_routine_ptr r = f->variant.routine.ptr;
+  a_type_ptr rt = skip_typerefs(r->type);
+  if (rt->kind != tk_routine) return;
+  a_type_ptr ret = skip_typerefs(rt->variant.routine.return_type);
+  if (ret->kind == tk_void) return;
+  const std::string name = core_listed_name(r);
+  const char *msg = "the value returned by this function should not be disregarded; neglecting it may lead to errors";
+  a_boolean unused = kUnused.count(name) != 0;
+  if (!unused && (ret->kind == tk_class || ret->kind == tk_struct || ret->kind == tk_integer)) {
+    const char *tn = tidy_name(&ret->source_corresp);
+    unused = tn != NULL && (strcmp(tn, "error_code") == 0 || strcmp(tn, "error_condition") == 0 ||
+                            strcmp(tn, "errc") == 0 || strcmp(tn, "expected") == 0);
+  }
+  a_source_position *pos = e->expr_range.start.seq != 0 ? &e->expr_range.start : &e->position;
+  if (unused) tidy_report(pos, "bugprone-unused-return-value", msg);
+  if (!voided && kErr33.count(name) != 0) tidy_report(pos, "cert-err33-c", msg);
+}
+
+static void core_statement(a_statement_ptr s) {
+  if (s->kind == stmk_expr && !s->compiler_generated) core_dropped_value(s->expr);
+  if (s->kind == stmk_for && s->variant.for_loop.extra_info != NULL) {
+    core_dropped_value(s->variant.for_loop.extra_info->increment);
+  }
+}
+
+static RegisterSem core_reg({core_expr, core_statement, core_routine, core_type, core_scope});

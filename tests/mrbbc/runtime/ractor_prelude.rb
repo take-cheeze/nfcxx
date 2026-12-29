@@ -14,32 +14,84 @@ class Ractor
     end
   end
 
-  # A pipe that any process forked after it writes, and one reads: its owner. A second pipe holds one byte, which a writer
-  # takes for as long as it writes, so that messages of several writers stay whole.
+  # A socket pair that one process reads, its owner, and any process that has the writing end writes. A second pair holds one
+  # byte, which a writer takes for as long as it writes, so that messages of several writers stay whole. Descriptors go along
+  # with a message (__mrbbc_sock 16 to 19), so a port may be sent in one, to a process that was forked before it was made.
   class Port
-    def initialize
-      @r, @w = ::IO.pipe
-      @lock_r, @lock_w = ::IO.pipe
-      @lock_w.write("t")
+    MOST_PORTS = 40 # in one message: three descriptors each
+
+    attr_reader :id
+
+    # (__from: the id and the writing descriptors of a port that came in a message)
+    def initialize(__from: nil)
       @closed = false
+      @r = nil
+      if __from.nil?
+        @r, @w = __mrbbc_sock(16)
+        @lock_r, @lock_w = __mrbbc_sock(16)
+        __mrbbc_sock(17, @lock_w, "t", [])
+        @id = ::Ractor.__id
+      else
+        @id = __from[0]
+        @w, @lock_r, @lock_w = __from[1]
+      end
       ::Ractor.__port(self)
     end
+
+    def ==(other) = other.class == ::Ractor::Port && other.id == @id
 
     def send(object, move: false) = __post(object)
     def <<(object) = __post(object)
 
     def __post(object)
-      raise ::Ractor::ClosedError, "The port was already closed" if @w.closed?
-      data = ::Marshal.dump(object)
-      token = @lock_r.read(1)
+      raise ::Ractor::ClosedError, "The port was already closed" if @w.nil?
+      found = []
+      data = ::Marshal.dump([__strip(object, [], found), found.map { |at, port| [at, port.id] }])
+      fds = []
+      found.each { |_, port| port.__give(fds) }
+      raise ::ArgumentError, "too many ports in one message" if found.size > MOST_PORTS
+      token = __mrbbc_sock(18, @lock_r, 1)[0]
       begin
-        @w.write(data)
-      rescue ::Errno::EPIPE
+        __mrbbc_sock(17, @w, [data.bytesize, fds.size].pack("NN"), fds)
+        __mrbbc_sock(17, @w, data, [])
+      rescue ::Errno::EPIPE, ::Errno::ECONNRESET
         raise ::Ractor::ClosedError, "The port was already closed"
       ensure
-        @lock_w.write(token)
+        __mrbbc_sock(17, @lock_w, token, [])
       end
       self
+    end
+
+    # object with nil in place of every port of it, each noted in found as [its path, the port]. Arrays and the values of
+    # Hashes are looked into, and copied only where they hold one.
+    def __strip(object, path, found, seen = [])
+      if ::Ractor::Port === object
+        found << [path, object]
+        return nil
+      end
+      return object unless ::Array === object || ::Hash === object
+      i = 0
+      while i < seen.size
+        return object if seen[i].equal?(object)
+        i += 1
+      end
+      seen.push(object)
+      copy = nil
+      keys = ::Array === object ? (0...object.size) : object.keys
+      keys.each do |key|
+        value = object[key]
+        stripped = __strip(value, path + [key], found, seen)
+        next if stripped.equal?(value)
+        copy ||= object.dup
+        copy[key] = stripped
+      end
+      seen.pop
+      copy.nil? ? object : copy
+    end
+
+    def __give(fds)
+      raise ::Ractor::ClosedError, "The port was already closed" if @w.nil?
+      fds << @w << @lock_r << @lock_w
     end
 
     def receive
@@ -49,17 +101,38 @@ class Ractor
 
     def __fd
       raise ::Ractor::ClosedError, "The port was already closed" if @closed
-      raise ::Ractor::Error, "only allowed from the creator Ractor of this port" if @r.closed?
-      @r.fileno
+      raise ::Ractor::Error, "only allowed from the creator Ractor of this port" if @r.nil?
+      @r
     end
 
-    def __take = ::Marshal.load(@r)
+    def __take
+      head = __mrbbc_sock(18, @r, 8)
+      raise ::Ractor::ClosedError, "The port was already closed" if head.nil?
+      size, = head[0].unpack("N")
+      fds = head[1]
+      object, ports = ::Marshal.load(__mrbbc_sock(18, @r, size)[0])
+      i = 0
+      while i < ports.size
+        at, id = ports[i]
+        port = ::Ractor.__named(id, fds[3 * i, 3])
+        if at.empty?
+          object = port
+        else
+          holder = object
+          at[0...-1].each { |key| holder = holder[key] }
+          holder[at.last] = port
+        end
+        i += 1
+      end
+      object
+    end
+
     def __done? = false
 
     def close
-      raise ::Ractor::Error, "closing port by other ractors is not allowed" if @r.closed? && !@closed
+      raise ::Ractor::Error, "closing port by other ractors is not allowed" if @r.nil? && !@closed
       @closed = true
-      @r.close unless @r.closed?
+      __disown
       self
     end
 
@@ -67,13 +140,16 @@ class Ractor
 
     # (in a process that does not own it: the reading end is the owner's alone, so that a write to a port nobody reads fails)
     def __disown
-      @r.close unless @r.closed?
+      __mrbbc_sock(19, @r) unless @r.nil?
+      @r = nil
     end
 
     def __release
-      @w.close unless @w.closed?
-      @lock_r.close unless @lock_r.closed?
-      @lock_w.close unless @lock_w.closed?
+      return if @w.nil?
+      __mrbbc_sock(19, @w)
+      __mrbbc_sock(19, @lock_r)
+      __mrbbc_sock(19, @lock_w)
+      @w = nil
     end
   end
 
@@ -82,6 +158,7 @@ class Ractor
   @ports = [] # every port this process knows of
   @made = []  # the ractors this process made: a new one closes their result pipes, which it got with the fork
   @locals = {}
+  @serial = 0
   # A pipe whose writing end only the main ractor holds: its end of file tells a waiting ractor that the program is over
   @life = nil
   @alive = nil
@@ -136,6 +213,25 @@ class Ractor
       end
       exit! if all.size > fds.size && ready[fds.size]
     end
+  end
+
+  # A name no other port of the program has
+  def self.__id
+    @serial += 1
+    "#{Process.pid}:#{@serial}"
+  end
+
+  # The port of a message: the one this process already has, or one made of the descriptors that came
+  def self.__named(id, fds)
+    i = 0
+    while i < @ports.size
+      if @ports[i].id == id
+        fds.each { |fd| __mrbbc_sock(19, fd) }
+        return @ports[i]
+      end
+      i += 1
+    end
+    ::Ractor::Port.new(__from: [id, fds])
   end
 
   def self.__port(port) = @ports.push(port)

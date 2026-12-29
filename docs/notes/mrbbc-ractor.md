@@ -8,8 +8,9 @@ shared between threads and every static rule of the closed world stays true in i
   `Ractor.current`, `Ractor.main`, `default_port`, `Ractor[]`, `name`, `make_shareable` (its argument), `RemoteError`
   (with `ractor` and `cause`), `ClosedError`. `tests/mrbbc/runtime/ractor_prelude.rb` is the whole of it, compiled into a
   program that calls `Ractor.new` or `Ractor::Port.new`.
-- **A port is a pipe**, so a process writes it only when it was forked after the port was made. A ractor gets a port as an
-  argument of `Ractor.new`, as `Ractor.main`, or as a ractor made before it. A port cannot be sent in a message.
+- **A port is a socket pair**, and may be sent in a message (in Arrays and the values of Hashes, at most 40 in one): its
+  descriptors go along with it, so the receiver can write it though it was forked before the port was made. Only its
+  creator receives from it. A port cannot be a Hash key or part of a block's value.
 - **Cost:** a ractor costs about 1 ms to start. On 4 processors, 8 ractors of 260 ms of work each take 0.55 s, 3.7 times
   less than one after another; of 2 ms each, ractors take about as long as, or longer than, not using them.
 - **Isolation is checked by the build** (`bc2cpp/tools/script_world/ractor_check.rb`): the block written at `Ractor.new`

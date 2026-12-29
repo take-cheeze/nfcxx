@@ -1,0 +1,1 @@
+- mrbbc: a closed-world program may no longer reassign or remove a constant (`FrozenError`); `--no-const-final` (`BC2CPP_MRBBC_NO_CONST_FINAL=1` for a bc2cpp build) allows it again. Programs that load ActiveSupport's Enumerable need the flag.
