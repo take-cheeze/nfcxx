@@ -1691,8 +1691,11 @@ module UopGen
         end
         ready.each_with_index { |from, n| out << "    const int32_t *o#{n} = #{from};" if from }
         reads = "    for (int k = 0; k < n; k++) { #{names.each_with_index.map { |g, n| "u#{n}[k] = a#{g.id}[o#{n}[k]];" }.join(" ")} }"
+        # not where the places take a division: the divider is what such a row waits for, and gathers, in a loop of their own, only
+        # add to that (perspective, 1080p: 8.7 ms with them, 5.2 with the reads one at a time)
+        divided = gathers.any? { |_, _, reads| reads.any? { |r| [r.args[0], *r.args[0].leaves(:keep)].any? { |x| !x.leaves(:fdiv).empty? } } }
         if names.all? { |g| g.type == "uint8_t" }
-          takes = names.each_with_index.map { |g, n| "image_take(u#{n}, a#{g.id}, o#{n}, n);" }
+          takes = names.each_with_index.map { |g, n| "#{divided ? "image_pick" : "image_take"}(u#{n}, a#{g.id}, o#{n}, n);" }
           reads = "#ifdef IMAGE_TAKE\n    #{takes.join(" ")}\n#else\n#{reads}\n#endif"
         end
         out << reads
@@ -2195,6 +2198,10 @@ module UopGen
                            : "memory", "cc", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9");
         }
         for (int j = k; j < n; j++) u[j] = a[o[j]];
+      }
+      // the same without gathers, for places that take a division. One table to a loop, which nfcc unrolls
+      static void image_pick(uint8_t *u, const uint8_t *a, const int32_t *o, int n) {
+        for (int j = 0; j < n; j++) u[j] = a[o[j]];
       }
       #endif
 

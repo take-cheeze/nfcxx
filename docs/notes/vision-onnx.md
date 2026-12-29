@@ -177,6 +177,9 @@ off). It is not the vectorizer's work: 8 places fill a vector of 32-bit words, s
 loop behind does not get forwarded, and that was slower than the scalar reads (deband 8.19 ms against 7.27 at 1080p). Gathering
 32 bytes and storing them at once takes `deband` from 7.33 to 6.38 ms and `rotate` from 8.62 to 7.91 on one thread of a
 Sapphire Rapids Xeon. Where gathers are microcode (Intel before it, with the Downfall mitigation) they may well lose.
+A row whose places take a division has none (`image_pick`, the reads one at a time): the divider is what it waits for, and
+gathers in a loop of their own only add to that. `perspective`, 1080p gray on one thread: 8.7 ms with them, 5.4 without
+(gcc 5.3 with `-mavx2`, 4.6 with `-march=native`).
 
 The loops that resample a row (`scale`, `smartblur`) bring the pixels from a window of the row with a permutation of bytes and
 multiply them with `vpmaddwd`, which the vectorizer makes neither of. With `-mavx2` (or AVX-512 VBMI) `nfcc` gets them as asm over
