@@ -146,10 +146,100 @@ function l $kept(l %x) {
 	ret %r
 }
 
+# Several scans in one block, and sums of other values' bits after them (the instructions that a scan adds move the later ones).
+export
+function w $after(w %x, w %y) {
+@start
+	%y1 =w add %y, 7
+	%y2 =w add %y, 3
+	%x1 =w or %x, 65536
+	%x2 =w shl %x, 3
+	%m1 =w add %x, -1
+	%nx1 =w xor %x, -1
+	%v1 =w and %m1, %nx1
+	%sa1 =w shr %v1, 1
+	%ta1 =w and %sa1, 1431655765
+	%xa1 =w sub %v1, %ta1
+	%sb1 =w shr %xa1, 2
+	%bb1 =w and %sb1, 858993459
+	%ab1 =w and %xa1, 858993459
+	%xb1 =w add %bb1, %ab1
+	%sc1 =w shr %xb1, 4
+	%xc1 =w add %sc1, %xb1
+	%cc1 =w and %xc1, 252645135
+	%pp1 =w mul %cc1, 16843009
+	%r1 =w shr %pp1, 24
+	%m2 =w add %x1, -1
+	%nx2 =w xor %x1, -1
+	%v2 =w and %m2, %nx2
+	%sa2 =w shr %v2, 1
+	%ta2 =w and %sa2, 1431655765
+	%xa2 =w sub %v2, %ta2
+	%sb2 =w shr %xa2, 2
+	%bb2 =w and %sb2, 858993459
+	%ab2 =w and %xa2, 858993459
+	%xb2 =w add %bb2, %ab2
+	%sc2 =w shr %xb2, 4
+	%xc2 =w add %sc2, %xb2
+	%cc2 =w and %xc2, 252645135
+	%pp2 =w mul %cc2, 16843009
+	%r2 =w shr %pp2, 24
+	%m3 =w add %x2, -1
+	%nx3 =w xor %x2, -1
+	%v3 =w and %m3, %nx3
+	%sa3 =w shr %v3, 1
+	%ta3 =w and %sa3, 1431655765
+	%xa3 =w sub %v3, %ta3
+	%sb3 =w shr %xa3, 2
+	%bb3 =w and %sb3, 858993459
+	%ab3 =w and %xa3, 858993459
+	%xb3 =w add %bb3, %ab3
+	%sc3 =w shr %xb3, 4
+	%xc3 =w add %sc3, %xb3
+	%cc3 =w and %xc3, 252645135
+	%pp3 =w mul %cc3, 16843009
+	%r3 =w shr %pp3, 24
+	%qa1 =w shr %y1, 1
+	%qb1 =w and %qa1, 1431655765
+	%qc1 =w sub %y1, %qb1
+	%qd1 =w and %qc1, 858993459
+	%qe1 =w shr %qc1, 2
+	%qf1 =w and %qe1, 858993459
+	%qg1 =w add %qd1, %qf1
+	%qh1 =w shr %qg1, 4
+	%qi1 =w add %qg1, %qh1
+	%qj1 =w and %qi1, 252645135
+	%qk1 =w mul %qj1, 16843009
+	%ql1 =w shr %qk1, 24
+	%par1 =w and %ql1, 1
+	%qa2 =w shr %y2, 1
+	%qb2 =w and %qa2, 1431655765
+	%qc2 =w sub %y2, %qb2
+	%qd2 =w and %qc2, 858993459
+	%qe2 =w shr %qc2, 2
+	%qf2 =w and %qe2, 858993459
+	%qg2 =w add %qd2, %qf2
+	%qh2 =w shr %qg2, 4
+	%qi2 =w add %qg2, %qh2
+	%qj2 =w and %qi2, 252645135
+	%qk2 =w mul %qj2, 16843009
+	%ql2 =w shr %qk2, 24
+	%par2 =w and %ql2, 1
+	%t1 =w shl %r2, 6
+	%t2 =w shl %r3, 12
+	%t3 =w shl %par1, 18
+	%t4 =w shl %par2, 19
+	%u1 =w add %r1, %t1
+	%u2 =w add %u1, %t2
+	%u3 =w add %u2, %t3
+	%u4 =w add %u3, %t4
+	ret %u4
+}
+
 # >>> driver
 # extern unsigned long long low(unsigned long long), both(unsigned long long, unsigned long long), near(unsigned long long);
 # extern unsigned long long bits(unsigned long long), kept(unsigned long long);
-# extern unsigned loww(unsigned);
+# extern unsigned loww(unsigned), after(unsigned, unsigned);
 # static unsigned count(unsigned long long v) { unsigned n = 0; for (; v; v &= v - 1) n++; return n; }
 # static unsigned zeros(unsigned long long x, unsigned width) { unsigned n = 0; while (n < width && !(x >> n & 1)) n++; return n; }
 # int main() {
@@ -163,6 +253,8 @@ function l $kept(l %x) {
 # 		if (low(x) != zeros(x, 64) || loww((unsigned)x) != zeros((unsigned)x, 32)) return 2;
 # 		if (both(x, y) != zeros(x ? x : y, 64) || near(x) != (x ? zeros(x, 64) >> 3 : 8)) return 3;
 # 		if (bits(x) != count(x)) return 4;
+# 		unsigned a = (unsigned)x, b = (unsigned)y;
+# 		if (after(a, b) != zeros(a, 32) + (zeros(a | 65536, 32) << 6) + (zeros(a << 3, 32) << 12) + ((count(b + 7) & 1) << 18) + ((count(b + 3) & 1) << 19)) return 6;
 # 		unsigned long long v = ~x & (x - 1), x1 = v - (v >> 1 & 0x5555555555555555ull);
 # 		unsigned long long x2 = (x1 & 0x3333333333333333ull) + (x1 >> 2 & 0x3333333333333333ull);
 # 		if (kept(x) != zeros(x, 64) + (x2 & 15) * 1000 + v) return 5;

@@ -3879,7 +3879,7 @@ void optimize(Module &m, Fn &f) {
   const Options &opt = m.opt;
   {
     fpmath(m, f);
-    if (opt.arch == X64 && !opt.ia32) bitscans(f);
+    if (opt.arch == X64 && !opt.ia32 && bitscans(f)) place(f);   // (it adds instructions: where each value is made moves)
     Opt o(f, opt.ptr(), &m);
     o.gvn();
     if (o.changed) {
@@ -3887,7 +3887,7 @@ void optimize(Module &m, Fn &f) {
       repair(f);
     }
   }
-  if (opt.arch == X64 && !opt.ia32 && !opt.nofp) vector_tests(f);
+  if (opt.arch == X64 && !opt.ia32 && !opt.nofp && vector_tests(f)) place(f);
   {
     Opt o(f, opt.ptr(), &m);
     if (!opt.csky && !opt.nomul) o.divisions(opt);   // (which has an instruction for them and none for the high half of a product)
