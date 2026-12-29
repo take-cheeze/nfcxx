@@ -11,6 +11,9 @@
 # nextpnr's. CLOCK=N is the SoC's clock on the board in MHz, 48, with CONV 63 or with CONV=4 60. COPIES=dma is for copies over the bus there;
 # sdram, a port to the SDRAM, is the default. PADS=1 puts the SDRAM's registers into the pads
 # and needs a GOWIN_PACK that can do that (docs/notes/veryl-fpga.md). CPU_VARIANT is LiteX's for the VexRiscv, standard or with CONV=4 lite and on the board minimal.
+# CHECKS=1 with TTY=: features.cpp instead, without kernels: std::atomic, long double and float arithmetic on the board's CPU.
+# CPU_TYPE is LiteX's CPU for the board then, vexriscv; CPU_TYPE=femtorv CPU_VARIANT=petitbateau has an FPU for float (NFCXX=1
+# compiles for rv32f then; LiteX downloads the CPU's Verilog into the working directory, where this leaves it).
 # MNIST=DIR with the data set, with CPU=1 or TTY=: the digit classifier of tests/veryl/onnx/mnist_model.py instead of those
 # kernels, with 8 products a cycle (LANES=4: 4), on the first IMAGES (1000 simulated, 100 on the board) of the test set. Needs
 # an $ONNX_PYTHON (default $PYTHON) with onnx, onnxruntime and numpy.
@@ -136,8 +139,9 @@ $(for size in "${sizes[@]}"; do echo "#define ${size/=/ }"; done)
 #include \"$here/cnn.cpp\""
   fi
 fi
+if [ -n "${CHECKS:-}" ]; then run_firmware="#include \"$here/features.cpp\""; fi
 for k in matmul:64 pipe:64 dot:32; do # 32 elements are too few for dot
-  if [ -n "${MNIST:-}${CONV:-}" ]; then break; fi
+  if [ -n "${MNIST:-}${CONV:-}${CHECKS:-}" ]; then break; fi
   name=${k%:*}
   ruby "$root/scripts/pathb-dump.rb" --ir "$here/../hls/$name.cpp" >"$tmp/$name.ir"
   ruby "$root/scripts/pathb-veryl-emit.rb" --top="$name" --depth="${k#*:}" "$tmp/$name.ir" >"$tmp/$name.veryl"
@@ -149,6 +153,10 @@ done
 fwmake=()
 if [ -n "${NFCXX:-}" ]; then
   target=$([ "${CPU_VARIANT:-}" = minimal ] && echo rv32i || echo rv32)
+  if [ "${CPU_VARIANT:-}" = petitbateau ]; then
+    target=rv32f
+    export NFCXX_RV32_MARCH=rv32imfc # no atomic instructions there
+  fi
   export RV32_PREFIX=${RV32_PREFIX:-riscv64-unknown-elf-}
   fwmake=("CC=$root/nfcc --target=$target -std=gnu99" "CX=$root/nfcxx --target=$target")
 fi

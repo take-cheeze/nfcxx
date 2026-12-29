@@ -47,7 +47,7 @@ if kind == "board":
             def add_sdram(self, *args, **kwargs):
                 super().add_sdram(*args, **{**kwargs, "l2_cache_size": 0})
     soc = BaseSoC(toolchain="apicula", with_led_chaser=False, with_buttons=False, integrated_rom_size=0x20000, integrated_sram_size=sram,
-                  sys_clk_freq=int(float(os.environ.get("CLOCK", "48")) * 1e6), cpu_variant=variant)
+                  sys_clk_freq=int(float(os.environ.get("CLOCK", "48")) * 1e6), cpu_type=os.environ.get("CPU_TYPE", "vexriscv"), cpu_variant=variant)
     if "PADS" in os.environ:
         registers_in_pads(soc.platform, ["serial_tx", "serial_rx", "O_sdram_cke"])
 elif kind == "cpu":

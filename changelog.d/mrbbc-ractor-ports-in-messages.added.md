@@ -1,0 +1,1 @@
+- mrbbc: a `Ractor::Port` can be sent in a message, to a ractor made before the port too.

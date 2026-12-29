@@ -1,0 +1,1 @@
+- `nfcxx cmake` takes `--preset`, `--list-presets`, `-N` and `-L[A][H]`, and `nfcxx ctest` takes `--preset` and `--output-junit` (`docs/notes/nfcast-cmake.md`, "The command line").

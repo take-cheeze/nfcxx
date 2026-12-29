@@ -1,4 +1,5 @@
 # a class's bare calls of Module's reflection methods in a program where another class has methods of the names
+# no-const-final
 class Base
   @@count = 3
   X = 1

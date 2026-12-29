@@ -44,7 +44,7 @@ bool writeall(int fd, const std::string &s) {
   return true;
 }
 
-constexpr const char *targets[] = {"amd64_sysv", "amd64_apple", "amd64_win", "i386", "i386_regparm3", "arm64", "arm64_apple", "rv64", "rv32", "rv32i", "csky", "csky_fpu", "mips_psp"};
+constexpr const char *targets[] = {"amd64_sysv", "amd64_apple", "amd64_win", "i386", "i386_regparm3", "arm64", "arm64_apple", "rv64", "rv32", "rv32i", "rv32f", "rv32d", "csky", "csky_fpu", "mips_psp"};
 
 // QBE's name for this host, the target without -t.
 const char *host_target() {
@@ -224,7 +224,8 @@ bool target(const std::string &t, Options &o) {
   o.apple = t == "arm64_apple" || t == "amd64_apple";
   o.mips = t == "mips_psp";
   o.nomul = t == "rv32i";
-  o.rv32 = t == "rv32" || o.nomul;
+  o.flen = t == "rv32f" ? 32 : t == "rv32d" ? 64 : 0;
+  o.rv32 = t == "rv32" || o.nomul || o.flen;
   o.arch = t == "arm64" || t == "arm64_apple" ? A64 : t == "rv64" || o.rv32 ? R64 : t.compare(0, 4, "csky") == 0 ? CK : o.mips ? MP : X64;
   o.win = t == "amd64_win";
   o.regparm = t == "i386_regparm3";
@@ -289,6 +290,7 @@ int main(int argc, char **argv) {
     else if (a == "-p") m.opt.pic = true;
     else if (a == "-V") m.opt.vec = true;
     else if (a == "-Y") m.opt.avx = true;
+    else if (a == "-Yq") m.opt.avx = m.opt.avx512 = true;
     else if (a == "-F") m.opt.assoc = true;
     else if (a == "-M" || a == "-Me") m.opt.math = true, m.opt.noerrno = m.opt.noerrno || a.size() > 2;
     else if (a == "-z") m.opt.optsize = true;
@@ -303,9 +305,10 @@ int main(int argc, char **argv) {
   }
   m.opt.code16 = code16;
   if (code16 && !m.opt.ia32) return fputs("pathb-cg: -m16 needs an i386 target\n", stderr), 1;
-  if (emit_obj && (m.opt.csky || m.opt.mips || m.opt.rv32))
+  if (emit_obj && (m.opt.csky || m.opt.mips))
     return fprintf(stderr, "pathb-cg: --obj is not supported for target '%s'\n", tname.c_str()), 1;
   m.opt.avx = m.opt.avx && (m.opt.arch == X64 || (m.opt.arch == R64 && !m.opt.rv32));
+  m.opt.avx512 = m.opt.avx && m.opt.avx512 && m.opt.arch == X64;
   m.opt.rvv = m.opt.avx && m.opt.arch == R64;
   if (m.opt.arch != X64) m.opt.vec = m.opt.vec && m.opt.rvv, m.opt.abs = false;
   if (m.opt.apple || m.opt.win) m.opt.guard = 0, m.opt.pic = false;   // (as QBE: no guard; what is elsewhere says so itself)
@@ -483,6 +486,7 @@ int main(int argc, char **argv) {
     as.input = files[0].name;
     if (m.opt.ia32) as.arch = ::Arch::I386;
     else if (m.opt.arch == A64) as.arch = ::Arch::ARM64;
+    else if (m.opt.rv32) as.arch = ::Arch::RISCV32, as.rvc = false, as.float_abi = m.opt.flen == 64 ? 4 : m.opt.flen ? 2 : 0;   // (no compressed instructions)
     else if (m.opt.arch == R64) as.arch = ::Arch::RISCV64;
     else as.arch = ::Arch::X86_64;
     if (m.opt.win) as.format = Format::COFF;

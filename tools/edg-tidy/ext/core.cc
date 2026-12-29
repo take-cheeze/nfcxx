@@ -1068,6 +1068,8 @@ void token_checks(const TokenPass &pass) {
 /* ---- semantic diagnostics (ext/core.inc) ---- */
 
 bool post(const SourceBuffer &buf, size_t at, const char *entity, Diagnostic &d) {
+  /* `static_cast<T>(x)` and `T(x)` start with a name. */
+  if (d.check == "cppcoreguidelines-pro-type-cstyle-cast") return at < buf.text.size() && buf.text[at] == '(';
   const std::string &t = buf.text;
   auto is_word = [](char c) { return isalnum(static_cast<unsigned char>(c)) || c == '_'; };
   auto move_to = [&](size_t to) {
@@ -1107,6 +1109,31 @@ bool post(const SourceBuffer &buf, size_t at, const char *entity, Diagnostic &d)
       d.col = col;
     }
   } else if (d.check == "llvm-prefer-static-over-anonymous-namespace") {
+    /* clang-tidy passes over a declaration that starts in a macro.  Its first
+       word is past the directives and comments before it. */
+    const std::string before = head();
+    size_t p = 0;
+    for (;;) {
+      p = before.find_first_not_of(" \t\r\n", p);
+      if (p == std::string::npos) break;
+      if (before.compare(p, 2, "/*") == 0) {
+        p = before.find("*/", p + 2);
+        if (p != std::string::npos) p += 2;
+      } else if (before.compare(p, 2, "//") == 0 || before[p] == '#') {
+        p = before.find('\n', p);
+        while (p != std::string::npos && before[p - 1] == '\\') p = before.find('\n', p + 1);
+      } else {
+        break;
+      }
+      if (p == std::string::npos) break;
+    }
+    if (p != std::string::npos) {
+      size_t q = p;
+      while (q < before.size() && (isalnum((unsigned char)before[q]) || before[q] == '_')) ++q;
+      if (q > p && std::regex_search(t, std::regex("#[ \\t]*define[ \\t]+" + before.substr(p, q - p) + "\\b"))) {
+        return false;
+      }
+    }
     if (std::regex_search(head(), std::regex("\\bstatic\\b")) && entity != nullptr) {
       d.message = std::string("place static function '") + entity +
                   "' outside of an anonymous namespace";
@@ -1185,7 +1212,9 @@ RegisterExtension reg({
      {"cppcoreguidelines-pro-bounds-avoid-unchecked-container-access", 2, false, nullptr},
      {"cppcoreguidelines-misleading-capture-default-by-value", 2, false, nullptr},
      {"cppcoreguidelines-interfaces-global-init", 2, false, nullptr},
-     {"cppcoreguidelines-prefer-member-initializer", 2, false, nullptr}},
+     {"cppcoreguidelines-prefer-member-initializer", 2, false, nullptr},
+     {"cppcoreguidelines-pro-type-cstyle-cast", 2, false, nullptr},
+     {"cert-err33-c", 2, false, nullptr}},
     {"llvm-header-guard", "llvm-include-order", "llvm-prefer-static-over-anonymous-namespace",
      "cppcoreguidelines-pro-bounds-avoid-unchecked-container-access"},
     {},

@@ -26,6 +26,7 @@ and filters that go on from what they made before (hqdn3d) are refused.
 import argparse
 import copy
 import functools
+import hashlib
 import itertools
 import math
 import re
@@ -38,16 +39,18 @@ import numpy as np
 from onnx import TensorProto, helper
 
 import vision_ffmpeg_filters
+import vision_ffmpeg_counts
 import vision_ffmpeg_key
 import vision_ffmpeg_time
 import vision_ffmpeg_denoise
 import vision_ffmpeg_warp
+import vision_filters_content
 import vision_onnx
 import vision_swscale
 from vision_ffmpeg_filters import Results
 from vision_ffmpeg_text import Expression, link, number, options, switch
 
-vision_ffmpeg_filters.FILTERS.update(vision_ffmpeg_time.FILTERS | vision_ffmpeg_key.FILTERS | vision_ffmpeg_warp.FILTERS | vision_ffmpeg_denoise.FILTERS)
+vision_ffmpeg_filters.FILTERS.update(vision_ffmpeg_time.FILTERS | vision_ffmpeg_key.FILTERS | vision_ffmpeg_warp.FILTERS | vision_ffmpeg_denoise.FILTERS | vision_ffmpeg_counts.FILTERS)
 
 # name: (the planes' log2 shrink of width and height, component of each plane in `lut`, limited range)
 FORMATS = {"gray": ([(0, 0)], "c", False), "gbrp": ([(0, 0)] * 3, "gbr", False),
@@ -59,8 +62,12 @@ FORMATS |= {name: ([(0, 0)] * 4, comps, False) for name, comps in vision_ffmpeg_
 FORMATS |= {f"yuva{n}p": ([*FORMATS[f"yuv{n}p"][0], (0, 0)], "yuva", True) for n in (420, 422, 444)}
 RGB = tuple(f for f in FORMATS if "r" in FORMATS[f][1])
 PACKED = tuple(f for f in RGB if f not in ("gbrp", "gbrap"))
+# The maps of remap: its one plane here has the two bytes of each pixel, the low one first, so it is twice as wide
+FORMATS["gray16le"] = ([(0, 0)], "w", False)
 FORMATS["gray8"] = FORMATS["gray"]
-ALIAS = {"gray8": "gray"}
+ALIAS = {"gray8": "gray", "gray16": "gray16le"}
+NUMBER = "n"  # the model's input that has the number of a frame
+STATE = "s"  # s0, s1, ...: inputs that have what a run on the frame before made as s0_new, s1_new, ...
 STOCK = ("ffmpeg", False, False, False, False, False)  # what probe() says of the source of 6.1.1
 
 # --- The filters. Each one adds to the planes' lists of vision_onnx filters.
@@ -76,8 +83,13 @@ class Frame:
 
     def __init__(self, fmt, w, h, full=None, matrix=None, like=STOCK, field=None, edge=()):
         self.first = (fmt, w, h)
-        self.window, self.around, self.several = Window(), False, False
+        self.window, self.around, self.several, self.view = Window(), False, False, ()
+        self.timed = False  # made by a filter over time
         self.field, self.edge, self.edges, self.square = field, frozenset(edge), set(), True
+        self.states = []  # their sizes; one list for all frames of a graph, like nodes
+        # the inputs it is made of, by number; how the frames of several go together, and the (prefix, format and size) of each
+        self.sources, self.syncs, self.inputs = frozenset({0}), [], [("x", self.first)]
+        self.timing = None  # (ticks of the time base per frame, ticks per second), if the times of the frames are known
         self.nodes, self.count, self.full, self.matrix, self.like = [], itertools.count(1), full, matrix, like
         self._be(fmt, w, h)
         self.names = _names("x", len(self.sub))
@@ -89,7 +101,7 @@ class Frame:
 
     def size(self, p):
         sw, sh = self.sub[p]
-        return -(-self.h >> sh), -(-self.w >> sw)
+        return -(-self.h >> sh), -(-self.w >> sw) * (2 if self.fmt == "gray16le" else 1)
 
     def shape(self):
         """The shape of a frame as an array, for a packed format; else one for each plane."""
@@ -134,6 +146,8 @@ class Frame:
         """The frames that come this much later, for a filter over time. repeat: before the first frame and behind the last one
         the filter takes these again; else it makes no frames there, as `window` (see Window) says."""
         w = self.window
+        if self.states:
+            raise ValueError("behind a filter that goes from frame to frame")
         if w.step != 1 or w.full or self.edges or self.several or repeat and (self.around or w != Window()):
             raise ValueError("behind another filter over time")
         w = w._replace(first=w.first + window.get("first", 0), after=w.after + window.get("after", 0), late=w.late + window.get("late", 0),
@@ -141,8 +155,49 @@ class Frame:
                        end=max(w.end, window.get("end", 1)))
         out = [self.at(k) for k in offsets]
         for f in out:
-            f.window = w
+            f.window, f.timed = w, True
         return out
+
+    def reorder(self, *op):
+        """The video that the filters behind see is this one with its frames taken out, again or in another order (see view_of).
+        The filters before work on a frame by itself, so it does not matter that they come first."""
+        if self.timed or self.several:
+            raise ValueError("behind another filter over time")
+        if self.states:
+            raise ValueError("behind a filter that goes from frame to frame")
+        if any(v.startswith("fps:") for v in self.view):
+            raise ValueError("behind fps")
+        if any(v.startswith("decimate:") for v in self.view):
+            raise ValueError("behind decimate, which changes the rate")
+        if any(v.split(":")[0] in vision_filters_content.NAMES for v in self.view) and op != ("setpts", "count"):
+            raise ValueError("behind a filter that keeps frames by what is in them: only setpts=N/FRAME_RATE/TB")
+        if self.numbered():
+            raise ValueError("behind a filter that counts the frames")
+        self.view = (*self.view, ":".join(map(str, op)))
+
+    def number(self):
+        """The name of an input that has the number of the frame among those of the video, as four bytes, the least first."""
+        if self.timed or self.several:
+            raise ValueError("behind another filter over time")
+        return NUMBER
+
+    def state(self, size):
+        """(name of an input, name of the output that is its value for the next frame): an image of this size that goes from each
+        frame of the video to the one behind it. Before the first frame it is zeros. The frames must come one after the other."""
+        if self.several or self.window.step != 1 or self.window.full:
+            raise ValueError("behind a filter that does not make one frame after the other")
+        name = f"{STATE}{len(self.states)}"
+        self.states.append(tuple(size))
+        return name, f"{name}_new"
+
+    def numbered(self):
+        """Whether the planes are made of the number of their frame."""
+        self.flush()
+        need = set(self.names)
+        for n in reversed(self.nodes):
+            if need & set(n.output):
+                need |= set(n.input)
+        return any(i.partition("@")[0] == NUMBER for i in need)
 
     def interlaced(self):
         """The field that comes first if the frame is marked as interlaced, else None."""
@@ -179,6 +234,8 @@ class Frame:
         o = {"in_range": None, "out_range": None, "in_matrix": "auto", "out_matrix": None, "params": [math.nan] * 2} | more
         if (fmt, w, h) == (self.fmt, self.w, self.h) and o["out_matrix"] is None and o["in_range"] == o["out_range"]:
             return
+        if "gray16le" in (self.fmt, fmt):
+            raise ValueError("scale: gray16le frames are only the maps of remap, in that format from the start")
         self.flush()
         if {"a", "x"} & {*self.comps, *FORMATS[fmt][1]}:
             return self._alpha(fmt, w, h, flags, **more)
@@ -508,9 +565,46 @@ def _wanted(steps, link, now):
     return out.pop()
 
 
-def filters(text, w=None, h=None, fmt=None, like=STOCK, after=(), flags="", full=None, matrix=None, field=None, edge=()):
+# The names of the planes of the second, third and fourth input
+PREFIX = "uvw"
+# Filters of several videos, and which frames go together (framesync.c): as many as the longest has, the last of each
+# again; up to the end of the shortest; or as many as the first has. main: as longest, but the first must not end first
+SYNC = dict.fromkeys("""overlay blend hstack vstack xstack xmedian mix lut2 maskedmin maskedmax maskedmerge maskedclamp maskedthreshold limitdiff
+alphamerge midequalizer haldclut morpho varblur""".split(), "longest") | {"mergeplanes": "shortest", "threshold": "shortest", "displace": "first",
+                                                          "premultiply": "main", "unpremultiply": "main", "remap": "first",
+                                                          "streamselect": "shortest"}
+# These say it themselves (vision_ffmpeg_time), and scale2ref puts no frames together: each of its results is of one video
+OWN_SYNC = ("xfade", "concat", "freezeframes", "scale2ref")
+
+
+def _across(name, args):
+    """For a filter whose inputs are different videos: (which frames go together, its arguments without that)."""
+    if name in OWN_SYNC:
+        return None, args
+    if name not in SYNC:
+        raise ValueError(f"{name}: of two videos")
+    rule, kept = SYNC[name], []
+    for part in args.split(":") if args else []:
+        key, _, value = (v.strip() for v in part.partition("="))
+        if key == "shortest" and value in ("1", "true", "0", "false"):
+            rule = "shortest" if value in ("1", "true") else rule
+        elif key == "eof_action" and value in ("repeat", "0", "endall", "1"):
+            rule = "shortest" if value in ("endall", "1") else rule
+        elif key == "repeatlast" and value in ("1", "true"):
+            pass
+        elif key == "duration" and name == "mix" and value in ("longest", "0", "shortest", "1", "first", "2"):
+            rule = {"0": "longest", "1": "shortest", "2": "first"}.get(value, value)
+        elif key in ("shortest", "eof_action", "repeatlast", "ts_sync_mode"):
+            raise ValueError(f"{name}: {part} with two videos")
+        else:
+            kept.append(part)
+    return rule, ":".join(kept)
+
+
+def filters(text, w=None, h=None, fmt=None, like=STOCK, after=(), flags="", full=None, matrix=None, field=None, edge=(), timing=None, others=()):
     """A filter graph's text -> the Frame it answers, or if it makes several of one, a list of them, for frames of w x h in the pixel format fmt.
     after: more filters [(name, arguments)]; flags: -sws_flags; full, matrix, field: how the frames are marked;
+    others: for the second input and those behind it, the arguments w, h, fmt, full, matrix and field of its frames, or None;
     edge: whether it is for the first or the last group of results, see Frame."""
     steps, end = link(text, vision_ffmpeg_filters.pads) if text and text.strip() else ([], None)
     for i, (name, args) in enumerate(after):
@@ -520,14 +614,25 @@ def filters(text, w=None, h=None, fmt=None, like=STOCK, after=(), flags="", full
     for i, (name, args, ins, outs) in enumerate(steps):
         if fmt is None and name in ("format", "noformat") and sum(None in s[2] for s in steps) == 1:
             fmt = _format(name, args, None)
-        if None in ins and None not in frames:
-            frames[None] = Results([_frame(fmt, w, h, full, matrix, like, field, edge)])
+        if None not in frames and any(k is None or str(k).startswith("#") for k in ins):
+            frames.update(_inputs(steps, others, fmt, w, h, full, matrix, like, field, edge, timing))
         if name not in KNOWN:
             raise ValueError(f"the filter {name} is not supported (there are {', '.join(sorted(KNOWN))})")
-        got = [Results(f.fork() for f in frames[None]) if k is None else frames.pop(k) for k in ins]
-        if len({tuple(f.window for f in g) for g in got}) > 1:
+        got = [Results(f.fork() for f in frames[k]) if k is None or str(k).startswith("#") else frames.pop(k) for k in ins]
+        rule, sources = None, frozenset().union(*(f.sources for g in got for f in g))
+        if len({f.sources for g in got for f in g}) > 1:
+            try:
+                rule, args = _across(name, args)
+            except ValueError as e:
+                raise ValueError(str(e)) from None
+        if len({tuple((f.window, f.view) for f in g) for g in got}) > 1:
             raise ValueError(f"{name}: its inputs have frames at different times")
         made = [_one(name, args, list(mine), steps[i + 1:], outs, like, flags) for mine in zip(*got)]
+        for m in made:
+            for j, f in enumerate(m):
+                f.sources = got[j][0].sources if name == "scale2ref" else sources
+        if rule:
+            made[0][0].syncs.append((rule,))
         if any(isinstance(m, Results) for m in made):
             if len(made) > 1:
                 raise ValueError(f"{name}: behind another filter over time")
@@ -536,13 +641,49 @@ def filters(text, w=None, h=None, fmt=None, like=STOCK, after=(), flags="", full
             frames[outs[0]] = made[0]
         else:
             frames.update((o, Results(m[j] for m in made)) for j, o in enumerate(outs))
-    got = frames[end] if steps else Results([_frame(fmt, w, h, full, matrix, like, field, edge)])
+    got = frames[end] if steps else Results([_frame(fmt, w, h, full, matrix, like, field, edge, timing=timing)])
+    if len(got[0].inputs) > 1:
+        _together(got)
     return got if len(got) > 1 else got[0]
+
+
+def _inputs(steps, others, fmt, w, h, full, matrix, like, field, edge, timing):
+    """The frames of the videos that the graph reads, by the name of their link; that of the first is returned, the others
+    are put where `filters` finds them."""
+    first = _frame(fmt, w, h, full, matrix, like, field, edge, timing=timing)
+    links = sorted({k for s in steps for k in s[2] if str(k).startswith("#")})
+    extra = {}
+    for name in links:
+        k = int(name[1:])
+        if k > len(others) or others[k - 1] is None:
+            raise ValueError(f"the graph reads the video of input {k}, and there is none")
+        o = others[k - 1]
+        f = _frame(o["fmt"], o["w"], o["h"], o["full"], o["matrix"], like, o["field"], edge, timing=timing)
+        f.nodes, f.count, f.states, f.edges, f.syncs, f.inputs = first.nodes, first.count, first.states, first.edges, first.syncs, first.inputs
+        f.names, f.sources = _names(PREFIX[k - 1], len(f.sub)), frozenset({k})
+        first.inputs.append((PREFIX[k - 1], f.first))
+        extra[name] = Results([f])
+    return {None: Results([first])} | extra
+
+
+def _together(got):
+    """What a graph of several videos may not have: a frame must be that of one number, or of the two that the sync says."""
+    f = got[0]
+    rules = set(f.syncs)
+    if len(got) > 1 or f.window != Window() or f.view or f.states or f.edges or f.several or f.timed:
+        raise ValueError("a filter over time, and several videos")
+    if len(rules) != 1 or f.syncs[0][0] not in ("longest", "shortest", "first", "main") and len(f.syncs) != 1:
+        raise ValueError("the videos are put together in two ways: " + ", ".join(sorted(":".join(map(str, r)) for r in f.syncs)))
+    f.flush()
+    if any(n.op_type not in ("xfade", "either") and any(i.partition("@")[0] == NUMBER for i in n.input) for n in f.nodes):
+        raise ValueError("a filter that counts the frames, and several videos")
 
 
 def _one(name, args, mine, steps, outs, like, flags):
     """What a filter makes of the frames of its inputs: a list with a frame for each output, or Results. steps: the filters behind it."""
     f = mine[0]
+    if name != "remap" and any(g.fmt == "gray16le" for g in mine):
+        raise ValueError(f"{name} of gray16le frames: they are only the maps of remap")
     try:
         if name in ("format", "noformat"):
             f.scale(_format(name, args, f.fmt), f.w, f.h, flags)
@@ -566,14 +707,16 @@ def _one(name, args, mine, steps, outs, like, flags):
     return f if isinstance(f, list) else [f]
 
 
-def _frame(fmt, w, h, *marks):
+def _frame(fmt, w, h, *marks, timing=None):
     if fmt is None:
         raise ValueError("the pixel format of the frames is not known: begin the filters with format=..., or give -pix_fmt before -i")
     if fmt not in FORMATS:
         raise ValueError(f"the pixel format {fmt} is not supported (there are {', '.join(FORMATS)})")
     if not w:
         raise ValueError("the size of the frames is not known: give --size WxH, or -s before -i")
-    return Frame(fmt, w, h, *marks)
+    frame = Frame(fmt, w, h, *marks)
+    frame.timing = timing
+    return frame
 
 
 # --- The command line.
@@ -601,7 +744,8 @@ def parse_command(command):
     args = shlex.split(command) if isinstance(command, str) else list(command)
     if args and re.search(r"(^|/)ffmpeg[^/]*$", args[0]) and not args[0].startswith("-"):
         args = args[1:]
-    got, before, inp, outs = {"graph": "", "size": None, "pix_fmt": None, "flags": ""}, True, None, 0
+    got, before, inp, outs = {"graph": "", "size": None, "pix_fmt": None, "flags": "", "inputs": 0}, True, None, 0
+    last = max((i for i, a in enumerate(args) if a == "-i"), default=0)  # what is before it is for an input
     out_fmt = out_size = simple = None
     i = 0
     while i < len(args):
@@ -618,10 +762,10 @@ def parse_command(command):
             raise ValueError(f"no value for {a}")
         value = args[i + 1]
         i += 2
+        before = i - 2 <= last
         if name == "i":
-            if inp is not None:
-                raise ValueError("more than one input")
-            inp, before = value, False
+            got["inputs"] += 1
+            inp = inp or value
         elif name in ("vf", "filter:v", "filter:v:0", "filter_complex", "lavfi"):
             if before or outs:
                 raise ValueError(f"{a} is not for the output")
@@ -630,7 +774,8 @@ def parse_command(command):
             got["graph"], simple = value, name.startswith(("vf", "filter:"))
         elif name in ("s", "video_size", "s:v"):
             if before:
-                got["size"] = parse_size(value)
+                if not got["inputs"]:
+                    got["size"] = parse_size(value)
             else:
                 out_size = parse_size(value)
         elif name == "sws_flags" and not before:
@@ -639,7 +784,8 @@ def parse_command(command):
             pass
         elif name in ("pix_fmt", "pixel_format"):
             if before:
-                got["pix_fmt"] = ALIAS.get(value, value)
+                if not got["inputs"]:
+                    got["pix_fmt"] = ALIAS.get(value, value)
             else:
                 out_fmt = ALIAS.get(value, value)
         elif name not in VALUES:
@@ -657,20 +803,23 @@ def parse_command(command):
     return got | {"after": after + ([("format", out_fmt)] if out_fmt else [])}
 
 
-def to_model(command, size=None, custom=False, like=STOCK, edge=()):
+def to_model(command, size=None, custom=False, like=STOCK, edge=(), timing=None):
     """The model of a command's filters. size: (W, H), if the command does not say. edge: see Frame."""
     c = parse_command(command)
+    if c["inputs"] > 1:
+        raise ValueError("more than one input: scripts/vision_run.py runs those")
     if size and c["size"] and tuple(size) != c["size"]:
         raise ValueError(f"the command's size is {c['size'][0]}x{c['size'][1]}")
     w, h = c["size"] or size or (None, None)
-    return frame_model(filters(c["graph"], w, h, c["pix_fmt"], like, c["after"], c["flags"], edge=edge), custom)
+    return frame_model(filters(c["graph"], w, h, c["pix_fmt"], like, c["after"], c["flags"], edge=edge, timing=timing), custom)
 
 
 def frame_model(frames, custom=False):
     """The model that makes a Frame, or the frames of a list."""
     frames = frames if isinstance(frames, list) else [frames]
     frame = frames[0]
-    first = Frame(*frame.first)
+    videos = [(v, Frame(*made)) for v, made in frame.inputs]  # the prefix of the planes of each, and a frame of its kind
+    first = videos[0][1]
     for f in frames:
         f.flush()
         if (f.fmt, f.w, f.h, f.full, f.matrix) != (frame.fmt, frame.w, frame.h, frame.full, frame.matrix):
@@ -683,13 +832,15 @@ def frame_model(frames, custom=False):
     names, nodes = [n for f in frames for n in f.names], list(frame.nodes)
     outs = [_later(n, k) for k in range(len(frames)) for n in _names("y", len(frame.sub))]
     made, new = {o for n in nodes for o in n.output}, {}
-    need, live = set(names), []
+    states = [f"{STATE}{i}" for i in range(len(frame.states))]
+    need, live = set(names) | {f"{s}_new" for s in states}, []
     for n in reversed(nodes):  # what a plane that is not used was made by
         if need & set(n.output):
             live.append(n)
             need |= set(n.input)
     nodes = live[::-1]
-    times = sorted({int(n.partition("@")[2] or 0) for n in need - made}) or [0]
+    counted = sorted({int(n.partition("@")[2] or 0) for n in need - made if n.partition("@")[0] == NUMBER})
+    times = sorted({int(n.partition("@")[2] or 0) for n in need - made if n.partition("@")[0] not in (NUMBER, *states)}) or [0]
     for name, out in zip(names, outs):
         if name in made and name not in new:
             new[name] = out
@@ -698,29 +849,42 @@ def frame_model(frames, custom=False):
     for n in nodes:
         n.input[:] = [new.get(i, i) for i in n.input]
         n.output[:] = [new.get(o, o) for o in n.output]
-    if first.fmt in PACKED:  # [1, H, W, C] -> C planes
-        c = len(first.sub)
-        nodes = [n for k in times for n in (
-            helper.make_node("Transpose", [_later("x", k)], [_later("x_planes", k)], perm=[0, 3, 1, 2]),
-            helper.make_node("Split", [_later("x_planes", k)], [_later(n, k) for n in _names("x", c)], axis=1, num_outputs=c))] + nodes
+    for v, f in reversed(videos):
+        if f.fmt in PACKED:  # [1, H, W, C] -> C planes
+            c = len(f.sub)
+            nodes = [n for k in times for n in (
+                helper.make_node("Transpose", [_later(v, k)], [_later(f"{v}_planes", k)], perm=[0, 3, 1, 2]),
+                helper.make_node("Split", [_later(f"{v}_planes", k)], [_later(n, k) for n in _names(v, c)], axis=1, num_outputs=c))] + nodes
     if frame.fmt in PACKED:
         c = len(frame.sub)
         nodes += [n for k in range(len(frames)) for n in (
             helper.make_node("Concat", outs[c * k:c * k + c], [_later("y_planes", k)], axis=1),
             helper.make_node("Transpose", [_later("y_planes", k)], [_later("y", k)], perm=[0, 2, 3, 1]))]
-    graph = helper.make_graph(nodes, "ffmpeg", ends(first, "x", times), ends(frame, "y", range(len(frames))))
+    numbers = [vision_onnx.image(_later(NUMBER, k), (1, 4)) for k in counted]
+    kept_in = [vision_onnx.image(s, size) for s, size in zip(states, frame.states)]
+    kept_out = [vision_onnx.image(f"{s}_new", size) for s, size in zip(states, frame.states)]
+    images = [i for v, f in videos for i in ends(f, v, times)]
+    graph = helper.make_graph(nodes, "ffmpeg", images + numbers + kept_in, ends(frame, "y", range(len(frames))) + kept_out)
     model = helper.make_model(graph, opset_imports=vision_onnx.imports(), ir_version=8)
     model = (vision_onnx.define if custom else vision_onnx.lower)(model)
     # For who runs it on frames that say what they are (tools/vision-gst). The matrix is that of ISO/IEC 23091-2, or -1 like the range
     matrix = {None: -1, "bt709": 1, "fcc": 4, "bt601": 6, "smpte240m": 7, "bt2020": 9}[frame.matrix]
     full = -1 if frame.full is None else int(frame.full)
     props = {"video": f"{first.fmt} {first.w}x{first.h} {frame.fmt} {frame.w}x{frame.h} {full} {matrix}"}
-    if times != [0] or len(frames) > 1 or frame.window != Window():
+    if times != [0] or len(frames) > 1 or frame.window != Window() or frame.view or counted or states or frame.syncs:
         w = frame.window
         after = ",".join(str(f.window.after) for f in frames)
         props["window"] = f"frames={','.join(map(str, times))} first={w.first} step={w.step} after={after} late={w.late} full={int(w.full)} least={w.least} end={w.end}"
         if frame.edges:
             props["window"] += f" edges={','.join(sorted(frame.edges))}"
+        if frame.view:
+            props["window"] += f" view={';'.join(frame.view)}"
+        if counted:
+            props["window"] += f" numbered={','.join(map(str, counted))}"
+        if states:
+            props["window"] += f" state={len(states)}"
+        if len(videos) > 1:
+            props["window"] += f" sync={':'.join(map(str, frame.syncs[0]))}"
     helper.set_model_props(model, props)
     return model
 
@@ -732,17 +896,225 @@ def _later(name, k):
 def window(model):
     """The property `window` of a model as {name: numbers}; edges: names."""
     text = next((p.value for p in model.metadata_props if p.key == "window"), "frames=0 first=0 step=1 after=0 late=0 full=0 least=1 end=1")
-    return {"edges": []} | {k: v.split(",") if k == "edges" else [int(x) for x in v.split(",")] for k, v in (p.split("=") for p in text.split())}
+    words = {"edges": lambda v: v.split(","), "view": lambda v: v.split(";"), "sync": lambda v: v.split(":")}
+    return {"edges": [], "view": [], "numbered": [], "state": [0], "sync": []} | {k: words.get(k, lambda v: [int(x) for x in v.split(",")])(v) for k, v in (p.split("=") for p in text.split())}
 
 
-def groups(model, have):
+def _lfg(seed, n, size):
+    """The frames that vf_random.c answers of n, one after the other: it keeps `size` of them and answers the one that av_lfg_get
+    picks, in whose place the next one goes; at the end it answers what it has from the last place to the first."""
+    state, tmp = [0] * 64, bytes(16)
+    for i in range(8, 64, 4):
+        tmp = hashlib.md5(seed.to_bytes(4, "little") + bytes([i]) + tmp[5:]).digest()
+        state[i:i + 4] = (int.from_bytes(tmp[k:k + 4], "little") for k in (0, 4, 8, 12))
+    kept, out = list(range(min(n, size))), []
+    for i, frame in enumerate(range(size, n)):
+        state[i & 63] = (state[(i - 24) & 63] + state[(i - 55) & 63]) & 0xffffffff
+        at = state[i & 63] % size
+        out.append(kept[at])
+        kept[at] = frame
+    return out + kept[::-1]
+
+
+def _view(op, get):
+    """get(i) -> (the number of frame i of a video, None), or (None, how many frames there are) if there is no frame i. The same
+    for the video that the operation `op` of Frame.reorder makes of it."""
+    name, *args = op.split(":")
+
+    def length():
+        return get(1 << 62)[1]
+    if name == "trim":
+        first, end = (int(v) for v in args)
+
+        def trim(i):
+            if i < end - first:
+                got = get(first + i)
+                if got[1] is None:
+                    return got
+            return None, max(0, min(length(), end) - first)
+        return trim
+    if name == "tpad":
+        before, after = (int(v) for v in args)
+
+        def tpad(i):
+            if i < before:
+                return get(0)
+            got = get(i - before)
+            if got[1] is None:
+                return got
+            n = got[1]
+            if n and i < before + n + after:
+                return get(n - 1)
+            return None, before + n + after if n else 0
+        return tpad
+    if name == "loop":
+        times, size, first = (int(v) for v in args)
+
+        def loop(i):
+            if i < first:
+                return get(i)
+            last = get(first + size - 1)
+            kept = size if last[1] is None else max(0, last[1] - first)
+            if not kept:
+                return get(i)
+            if i - first < kept * (times + 1):
+                return get(first + (i - first) % kept)
+            got = get(i - kept * times)
+            return got if got[1] is None else (None, got[1] + kept * times)
+        return loop
+    if name == "freeze":  # frames first..last are frame `source`
+        first, last, source = (int(v) for v in args)
+
+        def freeze(i):
+            got = get(i)
+            if not first <= i:
+                return got
+            taken = get(source)
+            if taken[1] is not None and first <= last:  # there is no such frame: the video ends where it is wanted
+                if taken[1] > first:
+                    return None, first
+                return got
+            return taken if i <= last and got[1] is None else got
+        return freeze
+    if name == "fps":
+        def fps(i):
+            a, b = int(args[0]), int(args[1])
+            want = _fps_source(a, b, args[2], i)
+            got = get(want)
+            if got[1] is None:
+                return got
+            n = got[1]
+            count = _rounded(n * a, b, args[3]) if n else 0
+            return get(n - 1) if i < count else (None, count)
+        return fps
+    if name == "setpts":
+        return get
+    if name == "select":
+        head, period = int(args[0]), int(args[1])
+        prefix, rest = ([int(v) for v in a.split(".") if v] for a in args[2:])
+
+        def select(i):
+            want = None
+            if i < len(prefix):
+                want = prefix[i]
+            elif rest:
+                turns, k = divmod(i - len(prefix), len(rest))
+                want = head + turns * period + rest[k]
+            if want is not None:
+                got = get(want)
+                if got[1] is None:
+                    return got
+            n = length()
+            return None, sum(v < n for v in prefix) + sum(max(0, -((head + v - n) // period)) for v in rest)
+        return select
+    if name == "reverse":
+        def reverse(i):
+            n = length()
+            return get(n - 1 - i) if i < n else (None, n)
+        return reverse
+    assert name == "random", name
+    seed, size = (int(v) for v in args)
+    made = []
+
+    def shuffled(i):
+        if not made:
+            made.append(_lfg(seed, length(), size))
+        return get(made[0][i]) if i < len(made[0]) else (None, len(made[0]))
+    return shuffled
+
+
+def _rounded(a, b, how):
+    """a / b rounded to a whole number, both from 0 on: down, up, or near, with halves up."""
+    return (2 * a + b) // (2 * b) if how == "near" else (a + (b - 1) * (how == "up")) // b
+
+
+def _fps_source(a, b, how, i):
+    """The last frame whose number times a / b is rounded to i or less."""
+    if how == "near":
+        return -(-(2 * i + 1) * b // (2 * a)) - 1
+    return i * b // a if how == "up" else -(-(i + 1) * b // a) - 1
+
+
+class _Source:
+    """The frames of the video for scripts/vision_filters_content.py."""
+
+    def __init__(self, get, frames, release):
+        self.get, self.planes, self.done = get, frames, release
+
+    def there(self, j):
+        return self.get(j)[1] is None
+
+
+def _content(name, args, video):
+    made, kept = vision_filters_content.chosen(name, video, args), []
+
+    def get(i):
+        while len(kept) <= i:
+            j = next(made, None)
+            if j is None:
+                return None, len(kept)
+            kept.append(j)
+        return kept[i], None
+    return get
+
+
+def view_of(ops, have, frames=None, release=lambda j: None):
+    """For the operations of Frame.reorder on a video that `have` is of (see groups): (that function for the video they make,
+    the number that its frame i has in the video)."""
+    def get(i):
+        n = have(i)
+        return (i, None) if n > i else (None, n)
+    for k, op in enumerate(ops):
+        name, *args = op.split(":")
+        if name in vision_filters_content.NAMES:
+            if k or frames is None:
+                raise ValueError(f"{name}: it needs the frames, which are not here")
+            get = _content(name, args, _Source(get, frames, release))
+        else:
+            get = _view(op, get)
+        get = functools.lru_cache(maxsize=None)(get)
+
+    def has(i):
+        got = get(i)
+        return i + 1 if got[1] is None else got[1]
+    return has, lambda i: get(i)[0]
+
+
+def keeps(ops, i):
+    """The first frame of the video that the frames from i on of what `ops` make of it may be."""
+    for op in reversed(ops):
+        name, *args = op.split(":")
+        if name == "trim":
+            i += int(args[0])
+        elif name == "tpad":
+            i = max(0, i - int(args[0]))
+        elif name == "freeze":
+            i = min(i, int(args[2]))
+        elif name == "fps":
+            a, b = int(args[0]), int(args[1])
+            i = max(0, _fps_source(a, b, args[2], i) - b // a - 2)  # the last frame may be taken again
+        elif name not in ("select", "setpts", *vision_filters_content.NAMES):  # they go back: all are kept
+            return 0
+    return i  # a frame that select keeps does not come before its number there
+
+
+class Numbers(list):
+    """The frames of the video that a run takes; counted: the further inputs of the model, which say their numbers."""
+    counted = ()
+
+
+def groups(model, have, frames=None, release=lambda j: None):
     """How a model runs over a video, for each run: (the numbers of its input frames, how many of its results there are, its edges
     among those that the property names). have: the number of frames, or a function of i that says how many of the first i + 1
-    frames there are. So a video can be read on the way: only frames that `have` was asked for are used."""
+    frames there are. So a video can be read on the way: only frames that `have` was asked for are used. frames(j): the planes
+    of frame j, for the filters that keep frames by what is in them, which call release(j) for those that they drop."""
     if isinstance(have, int):
         have = functools.partial(lambda n, i: min(n, i + 1), have)
     w = window(model)
     first, step, full, least, end = (w[k][0] for k in ("first", "step", "full", "least", "end"))
+    source = int
+    if w["view"]:
+        have, source = view_of(w["view"], have, frames, release)
     n = have(least - 1)
     if 0 < n < least:
         raise ValueError(f"{n} frames: the filters want {least} or more")
@@ -756,7 +1128,11 @@ def groups(model, have):
             return
         at = [(max(t + k, 0), have(max(t + k, 0))) for k in w["frames"]]
         edges = [e for e in w["edges"] if (t == first if e == "first" else have(t + step + w["after"][0]) <= t + step + w["after"][0])]
-        yield [i if i < n else n - end for i, n in at], count, edges
+        numbers = Numbers(source(i if i < n else n - end) for i, n in at)
+        if w["numbered"]:
+            counted = [(max(t + k, 0), have(max(t + k, 0))) for k in w["numbered"]]
+            numbers.counted = [np.frombuffer(int(i if i < n else n - end).to_bytes(4, "little"), np.uint8).reshape(1, 4) for i, n in counted]
+        yield numbers, count, edges
         t += step
 
 
@@ -787,6 +1163,76 @@ def probe(ffmpeg="ffmpeg"):
     return ("ffmpeg" if edge == 19 else "reflect101",
             int(run([100] * 20, "0m='0 0 0 0 1 1 0 0 0':0rdiv=0.25")[4]) == 50, turned == bytes([191, 126, 17]), ends[8:9] not in (b"", b"\0"), geq("'p(X,Y)'") == bytes([150]),
             geq("'9-lerp(2,4,.5)'") == bytes([6]))
+
+
+def synced(model, have):
+    """As `groups`, for a model of several videos: have[k](i) says how many of the first i + 1 frames of video k there are.
+    For each run: ([(video, number of its frame), ...], 1, []). The model's inputs are the planes of each, one video after the
+    other, and then the numbers. The property's sync: "longest", "shortest", "first", "concat", "xfade:s:e" (the first frame
+    of the transition and its last), "main" (longest, the first one not ending first) and "freeze:first:last:replace"."""
+    kind, *at = window(model)["sync"]
+    at = [int(v) for v in at]
+    inputs = len(have)
+
+    def there(k, i):
+        return have[k](i) > i
+
+    def run(numbers, n=None):
+        got = Numbers(enumerate(numbers))
+        if n is not None:
+            got.counted = [np.frombuffer(int(n).to_bytes(4, "little"), np.uint8).reshape(1, 4)]
+        return got, 1, []
+    for k in range(inputs):
+        if not there(k, 0):
+            raise ValueError(f"the video of input {k} has no frame")
+    if kind == "main":
+        for i in itertools.count():
+            if not any(there(k, i) for k in range(inputs)):
+                return
+            if not there(0, i):  # premultiply.c then ends after one frame more
+                raise ValueError("premultiply: the first video ends before the second")
+            yield run([min(i, have[k](i) - 1) for k in range(inputs)])
+    elif kind in ("longest", "shortest", "first"):
+        done = {"longest": lambda i: not any(there(k, i) for k in range(inputs)), "shortest": lambda i: not all(there(k, i) for k in range(inputs)),
+                "first": lambda i: not there(0, i)}[kind]
+        for i in itertools.count():
+            if done(i):
+                return
+            yield run([min(i, have[k](i) - 1) for k in range(inputs)])
+    elif kind == "xfade":
+        first, last = at
+        for i in itertools.count():
+            if i < first:
+                if not there(0, i):
+                    raise ValueError("xfade: the first video ends before the transition begins")
+                yield run([i, 0], i)
+                continue
+            if i == first and not there(0, i):
+                raise ValueError("xfade: the first video ends before the transition begins")
+            if not there(1, i - first):
+                return
+            faded = i <= last and there(0, i)
+            yield run([i if faded else have[0](i) - 1, i - first], i if faded else last + 1)
+    elif kind == "concat":
+        if not there(0, 1):
+            raise ValueError("concat: a first video of one frame, whose second would begin at the same time")
+        for i in itertools.count():
+            if there(0, i):
+                yield run([i, 0], 0)
+                continue
+            ended = have[0](i)
+            if not there(1, i - ended):
+                return
+            yield run([ended - 1, i - ended], 1)
+    else:
+        assert kind == "freeze"
+        first, last, replace = at
+        if not there(1, replace):
+            raise ValueError(f"freezeframes: the second video has no frame {replace}")
+        for i in itertools.count():
+            if not there(0, i):
+                return
+            yield run([i, replace], int(first <= i <= last))
 
 
 def main():

@@ -1,0 +1,1 @@
+- mrbbc runtime: `BC2CPP_MRBBC_PGO=generate:DIR` and `use:DIR` build the runtime with gcc's profile-guided optimisation, and `-DMRBBC_HUGE_TEXT=1` (Linux) puts the program's code on transparent huge pages at startup. Both are off by default.

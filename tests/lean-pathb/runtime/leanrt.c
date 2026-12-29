@@ -1385,11 +1385,10 @@ void leanrt_io_print(LO *dst, LO *argv) {
   make_ok(dst, &unit, &world);
 }
 
-/* IO.println for String messages: prints + newline, returns `EStateM.Result.ok ((), world)` so `bind` sees
- * success and threads the same world token through. Non-String messages are refused loudly. */
-/* Print a value the way Lean's toString shows it, for the shapes the runtime has: numbers (small and big), strings
- * (unquoted), arrays as #[a, b, c], constructors as (tag field ...) (no Repr instance is followed), and closures
- * as <closure>. Scalars are numbers: Bool and Unit print as 0 and 1, since the runtime does not know their type. */
+/* Print a value by its shape, for the driver's `result` line and for debugging only: numbers (small and big),
+ * strings (unquoted), arrays as #[a, b, c], constructors as (tag field ...), and closures as <closure>. Scalars are
+ * numbers: Bool and Unit print as 0 and 1, since the runtime does not know their type. This is NOT what Lean's
+ * toString gives, so no IO action of a program goes through it (see io_write_line). */
 void leanrt_print_value(LO v) {
   if (LEANRT_IS_SCALAR(v)) {
     printf("%lld", (long long)LEANRT_UNBOX(v));
@@ -1440,25 +1439,23 @@ void leanrt_print_value(LO v) {
   }
 }
 
-void leanrt_io_println(LO *dst, LO *argv) {
+/* IO.println and IO.eprintln: the exporter applies the message's ToString instance, so the message is a String here.
+ * Anything else is refused: the runtime cannot tell a Bool from a Nat, and printing a guess would be a wrong answer. */
+static void io_write_line(LO *dst, LO *argv, FILE *to, const char *what) {
   LO msg = argv[0], world = argv[1];
-  leanrt_print_value(msg);
-  fputc('\n', stdout);
+  if (!is_kind(msg, LEANRT_STRING)) leanrt_panic(what);
+  fwrite(str_chars(msg), 1, (size_t)str_len(msg), to);
+  fputc('\n', to);
   LO unit = LEANRT_BOX(0);
   make_ok(dst, &unit, &world);
 }
 
+void leanrt_io_println(LO *dst, LO *argv) {
+  io_write_line(dst, argv, stdout, "println of a non-String value (its ToString instance was not applied)");
+}
+
 void leanrt_io_eprintln(LO *dst, LO *argv) {
-  LO msg = argv[0], world = argv[1];
-  if (is_kind(msg, LEANRT_STRING)) {
-    fwrite(str_chars(msg), 1, (size_t)str_len(msg), stderr);
-    fputc('\n', stderr);
-  } else {
-    leanrt_print_value(msg);
-    fputc('\n', stdout);
-  }
-  LO unit = LEANRT_BOX(0);
-  make_ok(dst, &unit, &world);
+  io_write_line(dst, argv, stderr, "eprintln of a non-String value (its ToString instance was not applied)");
 }
 
 static int g_tier_enabled_cache = -1; /* tier_enabled(): -1 until LEANTIER is read */

@@ -34,7 +34,8 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    # the vision filters' step alone takes over 30 minutes on the 4 cores here: every filter's commands, against ffmpeg
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
 
@@ -64,6 +65,9 @@ jobs:
 
       - name: Proof-carrying programs
         run: bash tests/lean-pathb/proofs/run.sh
+
+      - name: Programs run by Lean and through the lowering, output compared
+        run: bash tests/lean-pathb/diff/run.sh
 
       - name: The checker compiled by nfcxx against the lake build
         run: bash tests/lean-pathb/selfhost/run.sh

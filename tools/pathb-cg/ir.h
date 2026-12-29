@@ -51,10 +51,11 @@ enum Op : uint8_t {
   Fpw,                   // csky: cc: a FpOp on the bits of floats, which are words here (soften)
   Rol,                   // x86-64: rotate left by constant
   Fsqrt, Fmin, Fmax,     // x86-64: of S or D; min, max: a < b ? a : b, a > b ? a : b (b where one is a NaN)
+  Fround,                // x86-64, SSE4.1: a rounded to an integral value; cc: the mode (4 the current one, 9 down, 10 up, 11 to zero)
 };
 // The operations on vectors (classes X and Y).
 enum VOp : uint8_t {
-  VAdd, VSub, VMul, VDiv, VAnd, VAndn, VOr, VXor, VShl, VShr, VSar, VEq, VGt,   // VMul of w: the products of the lanes 0 and 2, as l
+  VAdd, VSub, VMul, VDiv, VAnd, VAndn, VOr, VXor, VShl, VShr, VSar, VEq, VGt,   // VMul of w: the products of the lanes 0 and 2, as l (aux 1: with a sign, AVX)
   VUnpk,                 // the first lanes of a and b in turn (aux: their bytes; + 16: the last ones; a Y: of each half)
   VBcast, VShuf, VLow,   // of a scalar; of a; the lane 0 as a scalar
   VConst,                // a and b: its halves, or those of both halves of a Y
@@ -74,6 +75,8 @@ enum VOp : uint8_t {
   VNarrow,               // the lanes of a with half the bytes, which acls is
   VTurn,                 // the lanes of a the other way round
   VSlide,                // the lanes of a from the one of number aux on
+  VRound,                // as Fround (aux: the mode)
+  VShufb,                // AVX: the bytes of a at the places that b says, 0 where the top bit of b's is set (pshufb, on an X)
 };
 enum : uint8_t { LaneB = None + 1, LaneH };   // lanes of one or two bytes (Ins::acls of a Vec)
 
@@ -250,6 +253,7 @@ struct Options {
   bool abs = false;              // -A: the address of a symbol is an immediate (gcc's kernel model)
   bool vec = false, assoc = false;   // -V, -F: vectorize loops, also sums of floats
   bool avx = false;              // -Y: with vectors of 32 bytes (AVX2)
+  bool avx512 = false;           // -Yq: and products and signed shifts of l lanes (AVX-512 DQ and VL: vpmullq, vpsraq)
   bool rvv = false;              // -Y on riscv64: the V extension, 16 bytes of its registers
   bool report = false;           // -R: say which loops are vectorized, and why the others are not
   bool math = false;             // -M: fmin, fmax and sqrt are the C library's functions
@@ -265,7 +269,8 @@ struct Options {
   bool csky = false;             // C-SKY CK803 (ABI v2, little endian): words, no unaligned access
   bool hardfp = false;           // csky_fpu: an FPU for floats, which are in general registers
   bool mips = false;             // mips_psp: the PSP's Allegrex (EABI, little endian): words, floats in the FPU's registers, no unaligned access
-  bool rv32 = false;             // RV32 (ILP32, soft float): words; the arch is R64's, whose selector and emitter have both widths
+  bool rv32 = false;             // RV32 (ILP32): words; the arch is R64's, whose selector and emitter have both widths
+  uint8_t flen = 0;              // rv32: the bits of the FPU's registers, 0 (soft float, ilp32), 32 (ilp32f) or 64 (ilp32d)
   bool nomul = false;            // rv32i: no M extension, so products and quotients are libgcc's
   bool words() const { return ia32 || csky || mips || rv32; }
   bool emutls() const { return csky || mips; }   // thread-local variables are libgcc's emulated ones
@@ -326,6 +331,16 @@ bool returnstwice(const Module &m, const Fn &f, Ref r);
 
 // long.cpp
 void split_longs(Module &m, Fn &f);   // of a 32-bit machine
+// rv32: whether an aggregate is passed in float registers (ilp32f, ilp32d): one or two numbers, a float among them, each fitting a register
+inline int rv32_floats(const Type &t, uint8_t flen) {
+  if (!flen || t.dark || t.uni || t.leaves.empty() || t.leaves.size() > 2) return 0;
+  bool fp = false;
+  for (const Type::Leaf &l : t.leaves) {
+    if (l.size > (l.fp ? flen / 8u : 4u)) return 0;
+    fp |= l.fp;
+  }
+  return fp ? (int)t.leaves.size() : 0;
+}
 
 // csky-lower.cpp
 void libmul(Module &m, Fn &f);        // rv32i: the products and quotients that are left become calls, after the optimizer
@@ -377,6 +392,8 @@ constexpr Machine Ma64{A64, {bits(0, 15) | bits(19, 28), bits(FP0, FP0 + 30)}, {
 // (the numbers are the machine's: t4 is the moves', t6 the emitter's, s0 the frame's when sp moves)
 constexpr Machine Mr64{R64, {bits(5, 7) | bit(9) | bits(10, 27) | bit(28) | bit(30), bits(FP0, FP0 + 30)}, {24, 31},
                        bit(9) | bits(18, 27) | bits(FP0 + 8, FP0 + 9) | bits(FP0 + 18, FP0 + 27), 29, FP0 + 31, false, bits(8, 15) | bits(FP0 + 8, FP0 + 15)};
+// rv32 with an FPU (ilp32f, ilp32d): rv64's float registers beside rv32's integer ones
+constexpr Machine Mr32f{R64, {Mr64.regs[0] & ~bit(28), Mr64.regs[1]}, {23, 31}, Mr64.saved, 29, FP0 + 31, false, Mr64.near, 4};
 // rv32 has no float registers: the second scratch of the moves is t3
 constexpr Machine Mr32{R64, {Mr64.regs[0] & ~bit(28), 0}, {23, 0}, bit(9) | bits(18, 27), 29, 28, false, bits(8, 15), 4};
 // (with vectors, which are in the v register of a float register's number: v0 is for masks and v1 the emitter's)
@@ -411,6 +428,7 @@ enum MOp : uint8_t {
   MFmov,       // d = the bits of a, between the kinds of registers
   MCvt,        // d = converted a or mem
   MSqrt,
+  MRound,      // d = a or mem rounded (imm: the mode)
   MFpw,        // csky: d = alu (a FpOp) of a and b
   MCall,
   MXadd,       // d = [mem], which gets a added (x64: tied); a64, r64: cc 1: d = [mem] of size bytes, 2: [mem] = a

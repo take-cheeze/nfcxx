@@ -66,6 +66,8 @@ namespace mrbbc {
 
 namespace {
 
+#include "mrb_lower_regfacts.hpp"
+
 // Tags and operator numbers of the runtime (tests/mrbbc/runtime/mrbrt.h; the string, array, symbol and block tags are
 // 4, 5, 6 and 7).
 constexpr int kTagNil = 0, kTagFalse = 1, kTagTrue = 2, kTagInt = 3;
@@ -381,7 +383,7 @@ struct SpecState {
   std::map<int, std::vector<std::vector<int>>> variants;  // a method -> its entries' facts, by k
   std::vector<std::pair<int, int>> pending;               // the entries (method, k) to lower
   const mrb::Irep *seed_irep = nullptr;                   // the body being lowered as an entry, and its parameters' facts
-  std::map<std::uint32_t, int> seed;
+  RegFacts seed;
   std::map<const mrb::Irep *, std::vector<std::pair<std::size_t, std::size_t>>> loops;  // spec_loops' answers
   std::size_t insns = 0;                                  // the instructions of the entries made so far
 };
@@ -528,11 +530,11 @@ struct Shared {
   std::map<const mrb::Irep *, std::string> method_names;  // a method body -> the name its TDEF gives (SUPER has no name operand)
   // A body's lexical class scope (cref), as "Outer::Inner" ("" at the top level): a class body's own name, and the scope
   // its methods and blocks are defined in. An unqualified constant reads the scopes innermost first (mrbbc_getconst_lex).
-  std::map<const mrb::Irep *, std::string> lexical;
+  std::unordered_map<const mrb::Irep *, std::string> lexical;
   // SCOPE_BODY: in a program that names remove_const a class of a scope's name may not be the one the code's body opened. The
   // chain of an irep is its enclosing class bodies' numbers, innermost first ("^" before one: its singleton class), or empty.
   bool scope_bodies = false;
-  std::map<const mrb::Irep *, std::string> scope_chain;
+  std::unordered_map<const mrb::Irep *, std::string> scope_chain;
   std::vector<std::pair<std::string, std::string>> aliases;  // alias name -> original name (ALIAS)
   std::set<std::string> block_given_names;  // the names an alias of Kernel#block_given? has (OpenStruct's block_given!)
   std::map<std::string, std::vector<int>> methods_named;  // a name -> the numbers of the method bodies its TDEFs give
@@ -540,6 +542,8 @@ struct Shared {
   bool static_mixins = false;                    // LowerOptions::static_mixins
   bool direct_disabled = false;                 // a refinement, prepend, extend, eval, or a removal of a method by name
   bool direct_mixin_only = false;               // direct_disabled by prepend, extend or a block eval alone (sole_self_target)
+  bool direct_pure_mixin_only = false;          // direct_disabled by prepend or extend alone (no eval or singleton_class)
+  std::set<std::string> module_defined_names;   // instance method names defined in any module body, class_block, or non-class scope
   bool visibility_all = false;                  // bare private/protected at top level or dynamic visibility call
   std::set<std::string> visibility_scopes;      // class/module scopes that call bare private/protected/module_function
   std::set<std::string> visibility_names;       // method names passed as symbols to private/protected/etc.
@@ -579,7 +583,7 @@ struct Shared {
   // the literal blocks of instance_eval and instance_exec calls (a receiver's or self's), by the call's name: a def in one
   // is a singleton method of self, the receiver (CRuby's cref there is the receiver's singleton class), when the program
   // defines no method of the call's name
-  std::map<const mrb::Irep *, std::string> instance_blocks;
+  std::unordered_map<const mrb::Irep *, std::string> instance_blocks;
   // to_enum(:m, args).each { ... } and enum_for (enum_each_site): the each call, by its site -> the argument vector of the
   // to_enum call (a slot of the function, set at the to_enum) and its count
   std::map<std::pair<const mrb::Irep *, std::size_t>, std::pair<std::string, std::string>> enum_each;
@@ -685,7 +689,7 @@ struct Shared {
   // the literal blocks of a call (the BLOCK just before it fills the call's block register): `lambda { }`, and the
   // `define_method(name) { }` and `define_singleton_method(name) { }` calls (the block is the method's body); by the name called,
   // which the program must not define for the block to be that (checked where it is used)
-  std::map<const mrb::Irep *, std::string> literal_block_of;
+  std::unordered_map<const mrb::Irep *, std::string> literal_block_of;
   std::set<const mrb::Irep *> sclass_bodies;     // the class bodies that a `class << obj` runs: their defs are singleton methods of self
   // the `class << self` bodies of a class (or module) body (SCLASS of a LOADSELF there): their lexical scope is the class's
   // name and "::<<", where their constants live (mrbbc_setconst_singleton; read by mrbbc_getconst_lex)
@@ -701,9 +705,9 @@ struct Shared {
   bool weakref = false;                        // the program names WeakRef: a WeakRef's call of a name is the runtime's (runtime_id)
   std::map<const mrb::Irep *, const mrb::Irep *> block_method;  // a block body -> the method body it is made in (at any depth)
   std::set<const mrb::Irep *> method_blocks;     // the block bodies a method makes directly (their creator is the method)
-  std::map<const mrb::Irep *, int> depth;        // a block body -> the number of blocks it is in (1: made by a non-block)
+  std::unordered_map<const mrb::Irep *, int> depth;        // a block body -> the number of blocks it is in (1: made by a non-block)
   std::map<const mrb::Irep *, const mrb::Irep *> creator;  // a block body -> the body whose BLOCK made it (its level-0 frame)
-  std::map<const mrb::Irep *, const mrb::Irep *> frame_owner;  // a block body -> the body whose frame is its %4 (the home: the
+  std::unordered_map<const mrb::Irep *, const mrb::Irep *> frame_owner;  // a block body -> the body whose frame is its %4 (the home: the
                                                  // method, main program or class body its chain of blocks starts in)
   std::set<std::string> defined;                 // the names a TDEF of the program defines
   // `freeze` defined by a class body (def_rom_inert: a literal's freeze is the core's unless one of these is Array, Hash or String's)
@@ -850,11 +854,21 @@ struct Shared {
   std::map<std::string, std::string> iter_site_names, iter_site_fns;  // iter_site_call: by the calls of the other path, by name
   mutable bool find_and_call_guard = false;
   bool loaded_used = false;                          // the load's end writes mrbbc_loaded (emit_reopened_words)
-  std::string guard_rows;                            // mrbbc_garms' bytes (guard_call)
+  struct GuardRow {
+    std::uint32_t meta = 0;
+    std::size_t sel_gname = 0;
+    std::size_t sel_sym_id = 0;
+    bool sel_is_id = false;
+    unsigned count = 0;
+    std::string arms;
+    std::vector<std::pair<std::size_t, std::size_t>> syms;  // (byte offset in arms, a symbol's first-use number)
+    std::size_t uses = 0;
+  };
+  std::string guard_rows;                            // mrbbc_garms' bytes (guard_rows_data)
+  std::vector<GuardRow> guard_row_list;              // rows collected by guard_call, sorted hot-first in guard_rows_data
   std::vector<std::string> guard_names;              // mrbbc_gnames: the data items of the rows' names
   std::map<std::string, std::size_t> guard_name_ids;
-  std::map<std::string, std::size_t> guard_row_at;   // a row's key -> its place in guard_rows
-  std::vector<std::pair<std::size_t, std::size_t>> guard_syms;  // (place in guard_rows, a symbol's first-use number)
+  std::map<std::string, std::size_t> guard_row_id;   // a row's key -> its index in guard_row_list
   std::vector<std::size_t> sym_final;                // --sym-ids: a first-use number's index (number_sym_ids)
   bool shared_init = false;
   bool new_site = false;     // a new calls mrbbc_new_site
@@ -1141,9 +1155,9 @@ struct Ctx {
   int send_fact = 0;               // the facts' kind of the current send's explicit receiver (recv_direct_prepare)
   int send_maybe = 0;              // NIL_SPLIT: that kind, when the receiver is nil or a value of it (0: no such fact)
   int send_site = 0;               // ARRAY_ELEMS: 1 when the receiver is an Array the flow follows everywhere, 2 a Hash (type_facts)
-  const std::vector<std::map<std::uint32_t, int>> *site_regs = nullptr;  // type_facts' sites, by instruction
-  const std::map<std::uint32_t, int> *site_facts = nullptr;  // the facts at the current send
-  const std::vector<std::map<std::uint32_t, int>> *maybe_facts = nullptr;  // type_facts' maybe, by instruction
+  const std::vector<RegFacts> *site_regs = nullptr;  // type_facts' sites, by instruction
+  const RegFacts *site_facts = nullptr;  // the facts at the current send
+  const std::vector<RegFacts> *maybe_facts = nullptr;  // type_facts' maybe, by instruction
   bool no_recv_guard = false;      // RECV_GUARD: lowering the fallback of a guarded send
   bool no_verified = false;        // VERIFIED_DIRECT: lowering the fallback of a checked direct call
   // CORE_FIRST: lowering the arm of a core receiver (no program method of the name is looked up), or the other arm
@@ -1210,9 +1224,11 @@ struct Ctx {
     }
     return "%" + std::to_string(kFirstReg + static_cast<int>(i));
   }
-  // i when name is reg(i), else -1
+  // i when name is reg(i), else -1. (With a register map, i is a callee's register: only those the map has are asked,
+  // where a caller with more registers than the callee read past the map's end for a name that is no register.)
   int reg_index(const std::string &name) const {
-    for (unsigned i = 0; i < nregs; ++i) {
+    const unsigned n = regmap != nullptr && regmap->size() < nregs ? static_cast<unsigned>(regmap->size()) : nregs;
+    for (unsigned i = 0; i < n; ++i) {
       if (name == reg(i)) return static_cast<int>(i);
     }
     return -1;
@@ -1490,11 +1506,13 @@ std::map<std::pair<const mrb::Irep *, std::size_t>, int> g_const_fact;
 // Cross-method pools (CLASS_POOLS: bc2cpp's codegen_class_pools.rb):
 // - g_ivar_pool: (class_fact_id, ivar_name) -> joined TyK when all SETIVs agree and initialize assures it before escape.
 // - g_const_val_pool: bare constant name -> joined TyK when all SETCONSTs agree.
+// - g_global_val_pool: global variable name -> joined TyK when all SETGVs agree and root sets it unconditionally.
 // - g_unique_ret_fact: uniquely defined method name -> joined return TyK.
 // - g_class_ret_fact: (class_fact_id, method_name) -> joined return TyK.
 std::map<std::pair<int, std::string>, int> g_ivar_pool;
 std::set<const mrb::Irep *> g_init_ireps;
 std::map<std::string, int> g_const_val_pool;
+std::map<std::string, int> g_global_val_pool;
 std::map<std::string, int> g_unique_ret_fact;
 std::map<std::pair<int, std::string>, int> g_class_ret_fact;
 // TYPE_FLOW (type_flow_prepare, mrb_lower_type_flow.hpp): the kinds of parameters, instance variables and results over the
@@ -3044,13 +3062,38 @@ std::unordered_map<const mrb::Irep *, std::vector<mrb::Insn>> g_decode_cache;
 // never into child class or method bodies (which start fresh lexical scopes).
 std::unordered_set<const mrb::Irep *> g_block_ireps;
 
+// BODY_NOTES: what a body holds, noted once when it is decoded (decode_lowered), so that a pass over the whole program
+// that asks one thing of every body leaves out the bodies that cannot answer it. A note may say more than the body holds
+// and never less: a clear bit proves that the body has no such instruction, a set bit only tells the pass to look. A note
+// decides nothing: the pass that reads one does for a body with the bit what it did before, and for one without what the
+// whole scan of that body came to (nothing).
+struct BodyNotes {
+  std::uint64_t ops[4] = {0, 0, 0, 0};  // the opcodes of its instructions, as decode_lowered gives them
+  // the names its sends call, and those of its ADD, SUB, MUL and DIV (+ - * /: opsend_name), one bit a name (name_note)
+  std::uint64_t sends = 0;
+  std::uint64_t consts = 0;  // the names its GETCONST and GETMCNST read, the same way
+  bool has(int op) const { return ((ops[(static_cast<unsigned>(op) >> 6) & 3] >> (static_cast<unsigned>(op) & 63)) & 1) != 0; }
+};
+// The bit of a name in BodyNotes::sends (several names share a bit).
+std::uint64_t name_note(const std::string &name) {
+  std::uint32_t h = 2166136261u;
+  for (const char ch : name) h = (h ^ static_cast<unsigned char>(ch)) * 16777619u;
+  return std::uint64_t{1} << ((h ^ (h >> 16)) & 63);
+}
+std::unordered_map<const mrb::Irep *, BodyNotes> g_body_notes;  // by body, as g_decode_cache
+// (MRBBC_NO_BODY_NOTES: every body has every note, so no pass leaves one out; the IR is the same with it, which
+// tests/mrbbc/lower/run.sh checks)
+const bool g_body_notes_on = std::getenv("MRBBC_NO_BODY_NOTES") == nullptr;
+
 struct DecodeCacheGuard {
   DecodeCacheGuard() {
     g_decode_cache.clear();
+    g_body_notes.clear();
     g_block_ireps.clear();
   }
   ~DecodeCacheGuard() {
     g_decode_cache.clear();
+    g_body_notes.clear();
     g_block_ireps.clear();
   }
 };
@@ -3102,7 +3145,26 @@ const std::vector<mrb::Insn> &decode_lowered(const mrb::Irep &irep) {
     in.kernel = true;
   }
   if (g_jump_thread) thread_jumps(irep, insns);
+  BodyNotes notes;
+  for (const mrb::Insn &in : insns) {
+    notes.ops[(static_cast<unsigned>(in.op) >> 6) & 3] |= std::uint64_t{1} << (static_cast<unsigned>(in.op) & 63);
+    const char *const op = in.op == mrb::OP_ADD ? "+" : in.op == mrb::OP_SUB ? "-" : in.op == mrb::OP_MUL ? "*" : in.op == mrb::OP_DIV ? "/" : nullptr;
+    if (op != nullptr) notes.sends |= name_note(op);
+    const bool cnst = in.op == mrb::OP_GETCONST || in.op == mrb::OP_GETMCNST;
+    if (!cnst && !is_send(in.op)) continue;
+    std::uint64_t &names = cnst ? notes.consts : notes.sends;
+    if (in.args.size() >= 2 && in.args[1] < irep.syms.size()) names |= name_note(irep.syms[in.args[1]]);
+    else notes.sends = notes.consts = ~std::uint64_t{0};  // (a name that does not read: any)
+  }
+  if (!g_body_notes_on) notes.ops[0] = notes.ops[1] = notes.ops[2] = notes.ops[3] = notes.sends = notes.consts = ~std::uint64_t{0};
+  g_body_notes[&irep] = notes;
   return g_decode_cache.emplace(&irep, std::move(insns)).first->second;
+}
+
+// The notes of a body (BODY_NOTES).
+const BodyNotes &body_notes(const mrb::Irep &irep) {
+  decode_lowered(irep);
+  return g_body_notes.at(&irep);
 }
 
 // The value of a bigint pool entry (codegen.c's new_litbint): the length byte, the base byte (negative for a negative
@@ -4027,12 +4089,17 @@ void def_rom_data(Shared &sh, const mrb::Irep &root, bool names_null) {
   std::string out;
   out.reserve(t.size());
   std::size_t from = 0;
-  for (std::size_t m = t.find_first_of("\002\003"); m != std::string::npos; m = t.find_first_of("\002\003", from)) {
+  // (the next marker of each kind at or after `from`, found by two searches for one byte: find_first_of tests every byte
+  // of the text against both, which took more instructions than any pass before the lowering)
+  std::size_t head_at = t.find('\002'), offset_at = t.find('\003');
+  for (std::size_t m = std::min(head_at, offset_at); m != std::string::npos; m = std::min(head_at, offset_at)) {
     const std::size_t end = t.find(t[m], m + 1);
     const std::size_t i = std::stoul(t.substr(m + 1, end - m - 1));
     out.append(t, from, m - from);
     out += std::to_string(t[m] == '\002' ? groups[group_of[i]].head : offset[i]);
     from = end + 1;
+    if (head_at < from) head_at = t.find('\002', from);
+    if (offset_at < from) offset_at = t.find('\003', from);
   }
   out.append(t, from, std::string::npos);
   t = std::move(out);
@@ -5588,15 +5655,27 @@ bool sclass_self_op(int op) {
   }
 }
 
-// class_eval or module_eval with no block in an ordinary block of a `class << obj` body (Faraday's request methods): the
-// block's self is the body's, so the call is on the singleton class of R0, as sclass_singleton_call's are
+// A self call in an ordinary block of a `class << obj` body (not inside an instance_eval/class_eval/Class.new/define_method
+// block): the block's self is the body's, so the call is on the singleton class of R0, as sclass_singleton_call's are
 const mrb::Irep *sclass_home(const Shared &sh, const mrb::Irep &irep, Kind kind);
 bool sclass_block_eval(const Shared &sh, const mrb::Irep &irep, Kind kind, const mrb::Insn &in) {
-  if (kind != Kind::Block || in.op != mrb::OP_SSEND || sh.instance_blocks.count(&irep) != 0 ||
-      sh.class_blocks.count(&irep) != 0 || sclass_home(sh, irep, kind) == nullptr)
-    return false;
+  if (kind != Kind::Block || sclass_home(sh, irep, kind) == nullptr) return false;
+  if (in.op != mrb::OP_SSEND && in.op != mrb::OP_SSEND0 && in.op != mrb::OP_SSENDB) return false;
+  for (const mrb::Irep *b = &irep; sh.block_ids.count(b) != 0;) {
+    if (sh.instance_blocks.count(b) != 0 || sh.class_blocks.count(b) != 0) return false;
+    auto it = sh.creator.find(b);
+    if (it == sh.creator.end()) return false;
+    b = it->second;
+  }
   const std::string &name = sym_at(irep, in.args[1], in.pc);
-  return name == "class_eval" || name == "module_eval";
+  if (name == "attr_reader" || name == "attr_writer" || name == "attr_accessor" || name == "attr") return false;
+  if (name == "define_method" && (in.args[2] >> 4) == 0 &&
+      ((in.op == mrb::OP_SSENDB && (in.args[2] & 0x0fu) == 1) || (in.op == mrb::OP_SSEND && (in.args[2] & 0x0fu) == 2)))
+    return false;
+  if (sh.defined.count(name) == 0 &&
+      (name == "require" || name == "require_relative" || name == "raise" || name == "fail" || name == "define_singleton_method"))
+    return false;
+  return true;
 }
 
 // Whether the SETCONST insns[i] names an Array literal made just before it, of a constant with singleton methods (sdef_consts)
@@ -7310,6 +7389,20 @@ void static_names_table(Shared &sh) {
   text.insert(body, "  (eval (call void &\"mrbbc_static_names_init\" @\"mrbbc_static_names\" (const long " + std::to_string(n) + ")))\n");
 }
 
+// A closed-world program says its constants are final, first thing (mrbbc_consts_final in mrbrt.c; --no-const-final leaves it
+// out). One that calls Object.__end_boot says when it has booted, and the rule starts there.
+void consts_final_call(Shared &sh) {
+  std::string &text = sh.functions;
+  std::size_t body = text.find("(function \"mrb_irep_0\" ");
+  if (body == std::string::npos) return;
+  body = text.find('\n', body) + 1;
+  while (text.compare(body, 8, "  (slot ") == 0) body = text.find('\n', body) + 1;
+  // mrbbc_symtab_init stays the first call of mrb_irep_0 (--sym-ids, sym_arg).
+  const std::string symtab_init = "  (eval (call void &\"mrbbc_symtab_init";
+  if (text.compare(body, symtab_init.size(), symtab_init) == 0) body = text.find('\n', body) + 1;
+  text.insert(body, "  (eval (call void &\"mrbbc_consts_final\"))\n");
+}
+
 // The name table as one string blob, a name that ends another stored as its tail, and a little-endian 16-bit offset per
 // index (mrbrt.c's sym_at). Offsets past 64 KiB: an index at or past `split` whose 16 bits are below `high` adds 0x10000.
 // That holds because the blob starts with `high` bytes of groups whose indexes are all below `split` and ends with `high`
@@ -8260,11 +8353,14 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
        << "  (slot \"nilb\" (struct \"MV\") " << kV() << " " << kV() << ")\n"
        << (word_layout() ? "  (store " + wty() + " $\"nilb\" " + wconst(word_of_tag(kTagNil)) + ")\n"
                          : "  (store unsigned_char $\"nilb\" (const unsigned_char " + num(kTagNil) + "))\n")
-       << "  (let %3 (ptr (const char)) (offset @\"mrbbc_garms\" %0))\n"
+       << "  (let %21 (ptr (const char)) (offset @\"mrbbc_goffs\" 0))\n"
+       << "  (let %22 long (call long &\"mrbbc_guard_off\" %21 %0))\n"
+       << "  (let %3 (ptr (const char)) (offset @\"mrbbc_garms\" %22))\n"
+       << "  (let %23 (ptr (const char)) (offset @\"mrbbc_gmetas\" 0))\n"
        << "  (let %17 (ptr (ptr char)) (offset @\"mrbbc_gnames\" 0))\n"
        << "  (let %4 (ptr char) (offset @\"mrbbc_loaded\" 0))\n"
        << "  (let %5 int (call int &\"mrbbc_guard_run\" %3 %17 %4 %2))\n"
-       << "  (let %7 long (call long &\"mrbbc_guard_meta\" %3))\n"
+       << "  (let %7 long (call long &\"mrbbc_guard_meta\" %3 %23))\n"
        << "  (let %6 bool (eq int %5 (const int -1)))\n"
        << "  (if %6 (then\n"
        << (fc_sym_ty == "int" ? "    (let %18 int (call int &\"mrbbc_guard_selector\" %3))\n"
@@ -8380,6 +8476,8 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   // only mrbbc_find_dyn reads mrbbc_static_names (static_dyn_check in mrbrt.c)
   if (g_static_dyn_sends && !g_no_sym_names && sh.functions.find("&\"mrbbc_find_dyn\"") != std::string::npos)
     static_names_table(sh);
+  if (!options.module_mode && !options.no_const_final && sh.functions.find("&\"mrbbc_end_boot\"") == std::string::npos)
+    consts_final_call(sh);
   if (sh.static_mixins) forbid_dynamic_mixins(sh);
   definition_hooks(sh);
   if (!g_core_first_natives.empty()) check_core_natives(sh);

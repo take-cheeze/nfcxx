@@ -7,6 +7,7 @@
 #   --kernel-cl     the OpenCL (Kernel) module instead of the Vulkan one
 #   --no-div-trap   a zero divisor (or INT_MIN / -1) divides by 1 instead of trapping
 #   --no-checks     the IR's null-pointer and bounds checks, (nonnull P) and (bounds I N), emit nothing (sycl-build.rb --ndebug)
+#   --preserve-nan  Vulkan: the kernels ask that NaN, infinity and -0 be kept (SignedZeroInfNanPreserve; sycl-build.rb --amp)
 #
 # Exit status: 0 the module was written (binary, to stdout); 3 refused (reason on stderr); 1 malformed IR.
 #
@@ -106,7 +107,10 @@ def read_string(text, i)
   end
 end
 
-def tokenize(text)
+# The IR's forms: a list is an Array, a word a String, a quoted string an IRStr, a quoted name an IRSym. One pass, with no
+# array of tokens in between.
+def parse_ir(text)
+  stack = []
   toks = []
   i = 0
   n = text.bytesize
@@ -114,45 +118,43 @@ def tokenize(text)
     c = text.getbyte(i)
     if space_byte?(c)
       i += 1
-    elsif c == 40 || c == 41
-      toks << c.chr
+    elsif c == 40
+      stack << toks
+      toks = []
+      i += 1
+    elsif c == 41
+      raise BadIR, "unbalanced ')' in IR" if stack.empty?
+      done = toks
+      toks = stack.pop
+      toks << done
       i += 1
     elsif c == 34
       s, i = read_string(text, i)
       toks << IRStr.new(s)
     elsif (c == 36 || c == 64 || c == 38) && i + 1 < n && text.getbyte(i + 1) == 34
-      s, i = read_string(text, i + 1)
-      toks << IRSym.new(c.chr, IRStr.new(s).to_s)
+      q = text.index('"', i + 2)
+      name = q && text.byteslice(i + 2, q - i - 2)
+      if name && !name.include?("\\")
+        i = q + 1
+      else
+        s, i = read_string(text, i + 1)
+        name = IRStr.new(s).to_s
+      end
+      toks << IRSym.new(c.chr, name)
     else
       j = i
       while j < n
         d = text.getbyte(j)
-        break if space_byte?(d) || d == 40 || d == 41 || d == 34
+        # space_byte? in place: a call for each byte of the IR was much of this pass in the native build
+        break if d <= 41 ? (d == 32 || d == 40 || d == 41 || d == 34 || (d >= 9 && d <= 13) || (d >= 28 && d <= 31)) : (d == 0x85 || d == 0xa0)
         j += 1
       end
       toks << text.byteslice(i, j - i)
       i = j
     end
   end
+  raise BadIR, "unbalanced '(' in IR" unless stack.empty?
   toks
-end
-
-# The list of top-level forms. A form is an Array, or an atom (String, IRStr, IRSym).
-def parse_forms(toks)
-  stack = [[]]
-  toks.each do |t|
-    if t.is_a?(String) && t == "("
-      stack << []
-    elsif t.is_a?(String) && t == ")"
-      raise BadIR, "unbalanced ')' in IR" if stack.length == 1
-      done = stack.pop
-      stack[-1] << done
-    else
-      stack[-1] << t
-    end
-  end
-  raise BadIR, "unbalanced '(' in IR" if stack.length != 1
-  stack[0]
 end
 
 # EDG's exception-handling state (lib_src/eh.h). A noexcept function (libstdc++'s std::array::operator[], for one) pushes
@@ -266,10 +268,16 @@ end
 
 def collect_calls(x, acc)
   return acc unless x.is_a?(Array)
-  if head_of(x) == "call" && x.length > 2 && x[2].is_a?(IRSym) && x[2].sig == "&"
-    acc << x[2].name
+  if x.length > 2 && x[0] == "call"
+    f = x[2]
+    acc << f.name if f.is_a?(IRSym) && f.sig == "&"
   end
-  x.each { |y| collect_calls(y, acc) }
+  i = 0
+  while i < x.length
+    y = x[i]
+    collect_calls(y, acc) if y.is_a?(Array)
+    i += 1
+  end
   acc
 end
 
@@ -280,7 +288,12 @@ def collect_fn_refs(x, acc)
     return acc
   end
   return acc unless x.is_a?(Array)
-  x.each { |y| collect_fn_refs(y, acc) }
+  i = 0
+  while i < x.length
+    y = x[i]
+    collect_fn_refs(y, acc) unless y.is_a?(String)   # a word holds no reference
+    i += 1
+  end
   acc
 end
 
@@ -376,7 +389,12 @@ def collect_global_refs(x, acc)
     return acc
   end
   return acc unless x.is_a?(Array)
-  x.each { |y| collect_global_refs(y, acc) }
+  i = 0
+  while i < x.length
+    y = x[i]
+    collect_global_refs(y, acc) unless y.is_a?(String)   # a word holds no reference
+    i += 1
+  end
   acc
 end
 
@@ -497,7 +515,12 @@ def scan_slots(x, direct, escaped)
     scan_slots(x[3], direct, escaped) if h == "store" || h == "store.v"
     return
   end
-  x.each { |y| scan_slots(y, direct, escaped) }
+  i = 0
+  while i < x.length
+    y = x[i]
+    scan_slots(y, direct, escaped) unless y.is_a?(String)
+    i += 1
+  end
 end
 
 def parse_type_safe(x)
@@ -759,6 +782,10 @@ class Spv
 
   def cap(c)
     @caps << c unless @caps.include?(c)
+  end
+
+  def has_cap?(c)
+    @caps.include?(c)
   end
 
   # OpExecutionMode of an entry point (mode, literal): the required sub-group size of a kernel
@@ -1895,11 +1922,16 @@ class SFn
     [rel, res(176, @spv.t_bool, rel, @spv.c_u64(@mod.wgs_total))]
   end
 
-  # the pointer to the 32-bit word that holds the bytes at offset rel + 4 * word_off of the static region
+  # the pointer to the 32-bit word that holds the bytes at offset rel + 4 * word_off of the static region. The index is
+  # clamped to the array: an invocation in it never is outside, but lavapipe before Mesa 26 also runs the access for the
+  # lanes that did not take the branch, with whatever offset they hold, and checks no bounds (a use of freed memory, and
+  # a segfault now and then).
   def wgs_word(rel, word_off = 0)
     t64 = @spv.t_int(64)
     r = word_off == 0 ? rel : res(IADD, t64, rel, @spv.c_u64(4 * word_off))
     widx = res(113, @spv.t_int(32), res(194, t64, r, @spv.c_u64(2)))
+    words = @spv.c_u32(@mod.wgs_total / 4)
+    widx = res(169, @spv.t_int(32), res(176, @spv.t_bool, widx, words), widx, @spv.c_u32(0))   # OpSelect
     res(65, @spv.t_ptr(SC_WORKGROUP, @spv.t_int(32)), @mod.wgs_var, widx)
   end
 
@@ -1964,7 +1996,8 @@ class SFn
   end
 
   def heap_store(addr, t, v)
-    # The OpenCL module stores a byte or a halfword with its own width (see tools/pathb-spirv-emit/emit.cpp heap_store)
+    # The OpenCL module stores a byte or a halfword with its own width: C++ makes neighbouring bytes separate memory
+    # locations, and the device orders its stores to them. The Vulkan module has no such store (it updates the word).
     if @mod.kernel_cl && t[0] == "int" && !t[3] && (t[1] == 1 || t[1] == 2)
       @spv.cap(t[1] == 1 ? 39 : 22)   # Int8, Int16
       et = @spv.t_int(t[1] * 8)
@@ -2537,7 +2570,7 @@ class SFn
       return nil
     end
     # dpct::dp4a(int, int, int): c plus the dot product of the four signed bytes of a and b. The OpenCL module uses the packed
-    # integer dot product (OpSDot), which the Intel compiler also lowers to dp4a (see tools/pathb-spirv-emit/emit.cpp)
+    # integer dot product (OpSDot), which the Intel compiler also lowers to dp4a
     return [dp4a(args), ["int", 4, true, false]] if name == DP4A_INT && @mod.kernel_cl
     callee_fn = @wgs_mode ? @mod.fns_wgs[name] : @mod.fns[name]
     raise Refused, "call of #{name}, which has no body in the device unit (a host function, or a declaration)" if callee_fn.nil?
@@ -2651,12 +2684,16 @@ class SFn
       ty = parse_type(s[2])
       v, vty = rval(s[3], ty)
       r = @regs[s[1]]
-      if r.nil?
-        vv = var_decl(sty(ty))
-        r = [:var, vv, ty]
-        @regs[s[1]] = r
+      if r.nil? && !@mutable_regs.key?(s[1])
+        @regs[s[1]] = [:val, v, ty]   # an SSA value: no variable for the device compiler to promote
+      else
+        if r.nil?
+          vv = var_decl(sty(ty))
+          r = [:var, vv, ty]
+          @regs[s[1]] = r
+        end
+        ins([62, r[1], v])
       end
-      ins([62, r[1], v])
     when "set"
       r = @regs[s[1]]
       raise BadIR, "set of #{s[1]} before its let" if r.nil?
@@ -2815,7 +2852,7 @@ class SFn
 
   def copy_bytes(d, src, n)
     if !@wgs_mode && n % 16 == 0 && n <= 256
-      # 16-byte blocks at constant offsets, one vector load and one store each (the C++ emitter does the same)
+      # 16-byte blocks at constant offsets, one vector load and one store each
       vt = @spv.t_vec(@spv.t_int(32), 4)
       (0...n).step(16) do |off|
         sp = res(120, @spv.t_ptr(psb_sc, vt), res(IADD, @spv.t_int(64), src, @spv.c_u64(off)))
@@ -2910,36 +2947,61 @@ class SFn
   def never_null?(x)
     return true if pslot_of(x)   # a pointer into a private slot (or a null one, which no access reaches)
     return %w[$ @ &].include?(x.sig) if x.is_a?(IRSym)
-    return @nn_regs.key?(x) if x.is_a?(String) && x.start_with?("%")
+    return @nn_regs[x] == true if x.is_a?(String) && x.start_with?("%")
     h = head_of(x)
     return x.length > 2 && never_null?(x[2]) if h == "bitcast"
     return x.length > 1 && never_null?(x[1]) if h == "offset" || h == "index"
     false
   end
 
+  # the registers with more than one definition (a set, or a let twice): they live in a Function variable; the others are SSA
+  # Every `let` and `set` of the body, once: @reg_defs (each register's values, for never_null_regs) and
+  # @mutable_regs (a register given a value more than once, or by a `set`).
+  def collect_mutable_regs
+    @reg_defs = {}
+    @mutable_regs = {}
+    lets = {}
+    i = 0
+    while i < @body.length
+      collect_defs(@body[i], lets)
+      i += 1
+    end
+  end
+
+  def collect_defs(x, lets)
+    return unless x.is_a?(Array)
+    h = x[0]
+    if h == "let" && x.length > 3
+      k = x[1].to_s
+      (@reg_defs[k] ||= []) << x[3]
+      @mutable_regs[k] = true if lets[k]
+      lets[k] = true
+    elsif h == "set" && x.length > 2
+      k = x[1].to_s
+      (@reg_defs[k] ||= []) << x[2]
+      @mutable_regs[k] = true
+    end
+    i = 0
+    while i < x.length
+      y = x[i]
+      collect_defs(y, lets) if y.is_a?(Array)
+      i += 1
+    end
+  end
+
   # The never-null registers: the greatest set such that each definition of each of them is never null (a register set
   # from itself plus an offset, in a loop, stays in it).
   def never_null_regs
-    defs = {}
-    walk = lambda do |x|
-      next unless x.is_a?(Array)
-      if head_of(x) == "let" && x.length > 3
-        (defs[x[1].to_s] ||= []) << x[3]
-      elsif head_of(x) == "set" && x.length > 2
-        (defs[x[1].to_s] ||= []) << x[2]
-      end
-      x.each { |y| walk.call(y) }
-    end
-    @body.each { |b| walk.call(b) }
+    defs = @reg_defs
     @nn_regs = {}
     defs.each_key { |k| @nn_regs[k] = true }
     changed = true
     while changed
       changed = false
       defs.each do |k, ds|
-        next unless @nn_regs.key?(k)
+        next unless @nn_regs[k]
         if ds.any? { |d| !never_null?(d) }
-          @nn_regs.delete(k)
+          @nn_regs[k] = false   # no delete: each one is linear in a compiled mruby Hash
           changed = true
         end
       end
@@ -2947,6 +3009,7 @@ class SFn
   end
 
   def compile
+    collect_mutable_regs
     never_null_regs
     ret_t = @ret ? sty(@ret) : @spv.t_void
     @ptypes.each { |t| @param_ids << @spv.id }
@@ -3015,22 +3078,36 @@ end
 EH_TABLE_ITEMS = %w[eh-types eh-noexcept eh-spec eh-pad eh-spec-pad].freeze
 EH_STATE_STMTS = %w[eh-state eh-inline-begin eh-inline-end eh-state-outer].freeze
 
+# In place: the forms are fresh from the parser, and copying every node was a large part of the native build's time.
 def strip_eh_stmts(x)
-  return x unless x.is_a?(Array)
-
-  x.reject { |y| y.is_a?(Array) && EH_STATE_STMTS.include?(y[0]) }.map { |y| strip_eh_stmts(y) }
+  i = 0
+  n = 0
+  while i < x.length
+    y = x[i]
+    i += 1
+    if y.is_a?(Array)
+      next if EH_STATE_STMTS.include?(y[0])
+      strip_eh_stmts(y)
+    end
+    x[n] = y
+    n += 1
+  end
+  x.pop while x.length > n
+  x
 end
 
 def strip_eh_tables(forms)
   forms.map do |f|
     next f unless f.is_a?(Array) && f[0] == "function"
 
-    strip_eh_stmts(f.reject { |p| p.is_a?(Array) && EH_TABLE_ITEMS.include?(p[0]) })
+    f.reject! { |p| p.is_a?(Array) && EH_TABLE_ITEMS.include?(p[0]) }
+    strip_eh_stmts(f)
   end
 end
 
-def emit_module(src, kernel_cl = false, no_div_trap = false, no_checks = false)
-  forms = strip_eh_tables(parse_forms(tokenize(strip_comments(src))))
+def emit_module(src, kernel_cl = false, no_div_trap = false, no_checks = false, preserve_nan = false)
+  forms = strip_eh_tables(parse_ir(strip_comments(src)))
+  vec_ctor = src.include?("__cxa_vec_ctor")   # most programs have none, and the expansion rewrites every node
   mod = Mod.new
   sizes = {}
   kernel_sg = {}   # function name => the sub-group size its [[sycl::reqd_sub_group_size(N)]] asks for (be/nfcxx_ir.c)
@@ -3058,7 +3135,7 @@ def emit_module(src, kernel_cl = false, no_div_trap = false, no_checks = false)
     next if state[name] == :done
     raise Refused, "recursive call of #{name}" if state[name] == :open
     state[name] = :open
-    expand_cxa_vec_ctor(mod.defs[name]) if mod.defs[name].is_a?(Array)
+    expand_cxa_vec_ctor(mod.defs[name]) if vec_ctor && mod.defs[name].is_a?(Array)
     callees = collect_calls(mod.defs[name], []).select { |c| mod.defs.key?(c) }.uniq
     callees.each { |c| visit.call(c) }
     state[name] = :done
@@ -3200,6 +3277,12 @@ def emit_module(src, kernel_cl = false, no_div_trap = false, no_checks = false)
     # ContractionOff (OpenCL only): the IR's fmul, fadd and fsub each round, and the driver must not fuse a multiply with the
     # add or subtract that uses it into one fused multiply-add (it did so in some inlined shapes, one ulp off the IR)
     spv.entry_flag(wr.fid, 31) if kernel_cl
+    # a driver may otherwise assume no NaN or infinity (NVIDIA folds 0 / (v - v) to a number)
+    if preserve_nan && !kernel_cl
+      spv.cap(4466)                      # SignedZeroInfNanPreserve
+      spv.entry_mode(wr.fid, 4461, 32)
+      spv.entry_mode(wr.fid, 4461, 64) if spv.has_cap?(10)
+    end
     if sg
       spv.cap(58)                        # SubgroupDispatch: the SubgroupSize execution mode needs it
       spv.entry_mode(wr.fid, 35, sgsz)
@@ -3223,6 +3306,7 @@ def main(argv)
   kernel_cl = false
   no_div_trap = false
   no_checks = false
+  preserve_nan = false
   while args.length > 0 && args[0].start_with?("--")
     opt = args.shift
     if opt.start_with?("--manifest=")
@@ -3233,14 +3317,16 @@ def main(argv)
       no_div_trap = true
     elsif opt == "--no-checks"
       no_checks = true
+    elsif opt == "--preserve-nan"
+      preserve_nan = true
     else
-      $stderr.write("usage: pathb-spirv-emit.rb [--kernel-cl] [--no-div-trap] [--no-checks] [--manifest=FILE] [FILE.ir | -] > out.spv\n")
+      $stderr.write("usage: pathb-spirv-emit.rb [--kernel-cl] [--no-div-trap] [--no-checks] [--preserve-nan] [--manifest=FILE] [FILE.ir | -] > out.spv\n")
       return 1
     end
   end
   src = (args.empty? || args[0] == "-") ? $stdin.read : read_input(args[0])
   begin
-    words, manifest, _ = emit_module(src, kernel_cl, no_div_trap, no_checks)
+    words, manifest, _ = emit_module(src, kernel_cl, no_div_trap, no_checks, preserve_nan)
   rescue Refused => e
     $stderr.write("refused: #{e.message}\n")
     return 3

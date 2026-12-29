@@ -537,11 +537,11 @@ fi
 # in name order (@a before @b here), and mrb_irep_0 hands the table over first: the names as one blob, an offset per index,
 # the count, and pack_names' split and its bytes past 64 KiB (the ROM symbols). A class's layout is
 # the indexes of its names (mrbbc_ivl_static_k); with --ivar-slot-hints a method's own ivar names its slot there too
-# (mrbbc_getiv_s: @b is slot 1). MRBBC_LOWER_FLAGS="--no-ic --sym-ids" runs the programs in that form.
+# (mrbbc_getiv_s: @b is slot 1). Where the layout proves the slot, the read is mrbbc_getiv_f of it. MRBBC_LOWER_FLAGS="--no-ic --sym-ids" runs the programs in that form.
 printf 'class C\n  def initialize; @a = :x; @b = 1; end\n  def f; @b + @b + @b; end\nend\nC.new.f\n' > "$work/symids.rb"
 if "$MRBC" -o "$work/symids.rite" "$work/symids.rb" > /dev/null 2>&1 &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids "$work/symids.rite" > "$work/symids.ir"; then
-  if ! grep -q '&"mrbbc_getiv_i" %[0-9]* %[0-9]* (const int 1))' "$work/symids.ir" ||
+  if ! grep -q '&"mrbbc_getiv_\(i" %[0-9]* %[0-9]*\|f" %[0-9]* %[0-9]*\) (const int 1))' "$work/symids.ir" ||
     ! grep -q '&"mrbbc_ivl_static_k" %[0-9]* @"mrbbc_ivl0" (const long 2))' "$work/symids.ir" ||
     ! "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids --ivar-slot-hints "$work/symids.rite" |
       grep -q '&"mrbbc_getiv_\(s" %[0-9]* %[0-9]* (const int 1)\|f" %[0-9]* %[0-9]*\) (const int 1))' ||
@@ -562,7 +562,7 @@ fi
 # mrbbc_setiv_s with the slot last); without the flag the accessors take the name lookup (ivar_attr_slots.rb)
 if "$MRBC" -o "$work/attr.rite" "$dir/ivar_attr_slots.rb" > /dev/null 2>&1 &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids --ivar-slot-hints "$work/attr.rite" > "$work/attr.ir" &&
-  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids "$work/attr.rite" > "$work/attr_plain.ir" &&
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids --no-ivar-slot-hints "$work/attr.rite" > "$work/attr_plain.ir" &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids --ivar-slot-hints --no-accessor-slot-hints "$work/attr.rite" > "$work/attr_noacc.ir"; then
   if ! grep -q '^  (eval (call void &"mrbbc_getiv_s" %0 %1 (const int [0-9]*) (const int [0-9]*)))$' "$work/attr.ir" ||
     ! grep -q '^  (eval (call void &"mrbbc_setiv_s" %1 (const int [0-9]*) %6 (const int [0-9]*)))$' "$work/attr.ir" ||
@@ -652,6 +652,17 @@ def put(s, i, v) = s.bytesplice(i, 4, [v].pack("V"))
 def put8(s, i, v) = s.bytesplice(i, 8, [v].pack("Q<"))
 def other(s, i, v) = s.bytesplice(i, 4, [v].pack("N"))
 def two(s, i, v) = s.bytesplice(i, 4, [v, v].pack("vv"))
+def looped(s)
+  i = 0
+  f = 0.5
+  while i < 2
+    s.bytesplice(i * 4, 4, [i].pack("V"))
+    f = f * 1.5
+    i += 1
+  end
+  f
+end
+looped("a".b * 8)
 put("a".b * 4, 0, 1); put8("a".b * 8, 0, 1); other("a".b * 4, 0, 1); two("a".b * 4, 0, 1)
 RUBY
   "$MRBC" -o "$work/word.rite" "$work/word.rb" > /dev/null 2>&1
@@ -661,8 +672,8 @@ RUBY
     "$MRBC" -o "$work/word.rite" "$work/word2.rb" > /dev/null 2>&1
     got="$got $(word_uses)"
   done
-  if [ "$got" != "2 0 0 0 0" ]; then
-    echo "FAIL word store: [$got], expected 2 0 0 0 0"
+  if [ "$got" != "3 0 0 0 0" ]; then
+    echo "FAIL word store: [$got], expected 3 0 0 0 0"
     fail=$((fail + 1))
   fi
   # String#setbyte writes in place (the test of the frozen and static bits, 34), not in a size build
@@ -764,7 +775,7 @@ printf '%s\n' 'class C' '  attr_accessor :a' '  def hot(x, y) = x + y' '  def co
   'c = C.new' 'c.a = 1' '[c.a, c.hot(1, 2), c.cold(1, 2), c.cold("a", "b"), c.find({ a: 1, b: 2 }), c.get({ b: 3 })]' > "$work/small.rb"
 printf 'C#hot\n' > "$work/small.hot"
 if "$MRBC" -o "$work/small.rite" "$work/small.rb" > /dev/null 2>&1 &&
-  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids --no-rt-direct --no-enter-inline --shared-dispatch \
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids --no-ivar-slot-hints --no-rt-direct --no-enter-inline --shared-dispatch \
     --no-inline-calls --no-flt-inline --int-inline-in="$work/small.hot" "$work/small.rite" > "$work/small.ir" &&
   awk -v value="$VALUE" '
        /^\(function "mrb_m/ { fn = $2; op[fn] = 0 }
@@ -1367,6 +1378,38 @@ if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ direct_static_optout == $MRBBC_LOWER_ONL
   fi
 fi
 
+# BODY_NOTES: a body's notes only leave it out of a pass that asks one thing of every body, so the IR is the same when every
+# body is noted as holding everything (MRBBC_NO_BODY_NOTES), with the static paths on, off, and as a module. In
+# lower/body_notes.rb one frozen Array's Strings are changed nowhere, so it is a static object, and one instance is kept by
+# no callee, so it is made on the stack; the Arrays whose Strings a far body changes and the kept instance are the heap's,
+# and with a const_get (body_notes_dyn.rb) no Array is static.
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ body_notes == $MRBBC_LOWER_ONLY ]]; then
+  for t in body_notes body_notes_dyn; do
+    mrbc -o "$work/bn_$t.rite" "$dir/$t.rb" > /dev/null 2>&1
+    for opts in "" --no-direct-static-sends --no-const-rom --no-recv-guards "--module=100,100"; do
+      # shellcheck disable=SC2086
+      "$work/lower" --value="$VALUE" $opts "$work/bn_$t.rite" > "$work/bn_$t.ir" 2> /dev/null
+      # shellcheck disable=SC2086
+      MRBBC_NO_BODY_NOTES=1 "$work/lower" --value="$VALUE" $opts "$work/bn_$t.rite" > "$work/bn_$t.all.ir" 2> /dev/null
+      if [ ! -s "$work/bn_$t.ir" ] || ! cmp -s "$work/bn_$t.ir" "$work/bn_$t.all.ir"; then
+        echo "FAIL body_notes: the IR of $t.rb $opts is not the one with every body noted (MRBBC_NO_BODY_NOTES=1)"
+        fail=1
+      fi
+    done
+  done
+  if [ "$VALUE" = 8 ] && [ "$TARGET" = host ]; then
+    "$work/lower" --value="$VALUE" "$work/bn_body_notes.rite" > "$work/bn_body_notes.ir" 2> /dev/null
+    "$work/lower" --value="$VALUE" "$work/bn_body_notes_dyn.rite" > "$work/bn_body_notes_dyn.ir" 2> /dev/null
+    static=$(grep -c '^(global "mrbbc_cobj[0-9]*" ' "$work/bn_body_notes.ir")
+    dyn=$(grep -c '^(global "mrbbc_cobj[0-9]*" ' "$work/bn_body_notes_dyn.ir")
+    stack=$(grep -c 'mrbbc_new_stack' "$work/bn_body_notes.ir")
+    if [ "$static" != 1 ] || [ "$dyn" != 0 ] || [ "$stack" != 1 ]; then
+      echo "FAIL body_notes: $static static Arrays (1 expected: KEPT), $dyn with a const_get (0 expected), $stack instances on the stack (1 expected: NotePen#near's)"
+      fail=1
+    fi
+  fi
+fi
+
 # MIXIN_ONLY: prepend, extend and a block class_eval leave the self calls of a name with one def bound direct (kept and near of
 # lower/direct_mixin_sole.rb, which runs the breaking cases too); a computed send with an argument under --no-static-mixins
 # may remove or alias, so then nothing binds.
@@ -1390,6 +1433,18 @@ if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ verified_direct_count == $MRBBC_LOWER_ON
   off=$("$work/lower" --value="$VALUE" --compact --sym-names --no-direct-static-sends "$work/verified_direct_count.rite" 2>&1 > /dev/null | grep -c '^verified_direct')
   if [ "$on" != 8 ] || [ "$off" != 0 ]; then
     echo "FAIL verified_direct_count: $on self calls behind a check (8 expected), $off with --no-direct-static-sends"
+    fail=1
+  fi
+fi
+
+# CONST_FINAL: a closed-world program calls mrbbc_consts_final (lower/const_final.rb runs what it refuses); a --module image and
+# --no-const-final do not.
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ const_final_calls == $MRBBC_LOWER_ONLY ]]; then
+  mrbc -o "$work/const_final_calls.rite" "$dir/const_final.rb" > /dev/null 2>&1
+  calls() { "$work/lower" --value="$VALUE" "$@" "$work/const_final_calls.rite" 2> /dev/null | grep -c '&"mrbbc_consts_final"'; }
+  on=$(calls) off=$(calls --no-const-final) module=$(calls --module=100,100)
+  if [ "$on" != 1 ] || [ "$off" != 0 ] || [ "$module" != 0 ]; then
+    echo "FAIL const_final_calls: $on calls (1 expected), $off with --no-const-final and $module with --module (0 expected)"
     fail=1
   fi
 fi
@@ -1796,6 +1851,38 @@ if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ const_alias_ancestor == $MRBBC_LOWER_ONL
   unknown=$("$work/lower" --value="$VALUE" --sym-names --closed-consts --static-const --static-const-report "$work/const_alias_ancestor.rite" 2>&1 > /dev/null | grep -c '^  ancestors_unknown=1$')
   if [ "$unknown" != 1 ]; then
     echo "FAIL const_alias_ancestor: the ancestors are not unknown for an include of a constant the program assigns ($unknown census lines, 1 expected)"
+    fail=1
+  fi
+fi
+
+# RECV_GUARD_TABLE compact layout: mrbbc_garms, mrbbc_goffs and mrbbc_gmetas are emitted, and guard rows are ordered
+# hot-first so the most frequently called row gets index 0 (1-byte immediate on Thumb-2).
+if [ "$VALUE" != 16 ] && { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ guard_table_compact == $MRBBC_LOWER_ONLY ]]; }; then
+  cat > "$work/guard_table_compact.rb" <<'RUBY'
+class GCold
+  def cold = 1
+end
+class GHot
+  def hot = 2
+end
+def go(x, y1, y2, y3)
+  x.cold + y1.hot + y2.hot + y3.hot
+end
+go(GCold.new, GHot.new, GHot.new, GHot.new)
+RUBY
+  mrbc -o "$work/guard_table_compact.rite" "$work/guard_table_compact.rb" > /dev/null 2>&1
+  if "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids --shared-dispatch \
+       "$work/guard_table_compact.rite" > "$work/guard_table_compact.ir" 2> /dev/null &&
+     grep -q '(data "mrbbc_garms"' "$work/guard_table_compact.ir" &&
+     grep -q '(data "mrbbc_goffs"' "$work/guard_table_compact.ir" &&
+     grep -q '(data "mrbbc_gmetas"' "$work/guard_table_compact.ir" &&
+     awk '/call int &"mrbbc_find_and_call_guard" \(const long [0-9]+\)/ {
+            m = $0; sub(/.*\(const long /, "", m); sub(/\).*/, "", m); c[m]++
+          }
+          END { exit !(c["0"] == 3 && c["1"] == 1) }' "$work/guard_table_compact.ir"; then
+    :
+  else
+    echo "FAIL guard_table_compact: expected compact guard tables with hot row at index 0 (3 uses) and cold row at index 1 (1 use)"
     fail=1
   fi
 fi

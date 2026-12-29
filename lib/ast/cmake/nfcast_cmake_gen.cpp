@@ -181,6 +181,12 @@ class Ninja {
       for (Target* tg : I_.target_order) target(tg);
       for (const auto& d : I_.dirs) dir_custom(d.get());
       install_rules();
+      test_files();
+      if (!compile_commands_.empty()) {
+        std::string json = "[\n";
+        for (std::size_t i = 0; i < compile_commands_.size(); ++i) json += (i ? ",\n" : "") + compile_commands_[i];
+        files.push_back({top_bin_ + "/compile_commands.json", json + "\n]\n"});
+      }
       all_and_default();
     } catch (const std::string& e) {
       error = e;
@@ -238,8 +244,7 @@ class Ninja {
       return real ? output(real) : std::string();
     }
     if (tg->imported) {
-      std::string loc = prop_or(tg, "IMPORTED_LOCATION");
-      if (loc.empty()) loc = prop_or(tg, ("IMPORTED_LOCATION_" + upper(config_)).c_str());
+      const std::string loc = imported_location(*tg, config_);
       return loc.empty() ? std::string() : I_.abs_path(tg->dir->binary, loc);
     }
     const std::string& ty = tg->type;
@@ -264,6 +269,18 @@ class Ninja {
       return dir + "/" + (pre.empty() ? "lib" : pre) + name + (prop_or(tg, "SUFFIX").empty() ? ".so" : prop_or(tg, "SUFFIX"));
     }
     return std::string();
+  }
+
+  // A shared library's names: the soname, and the file that is linked. With VERSION or SOVERSION the file and the soname
+  // carry them, and output() (the name the dependents link) is a link to the soname, which is a link to the file.
+  struct SoNames {
+    std::string real, soname;  // paths
+  };
+  SoNames so_names(const Target* tg) {
+    const std::string link = output(tg);
+    const std::string v = prop_or(tg, "VERSION"), so = prop_or(tg, "SOVERSION");
+    if (tg->type != "SHARED_LIBRARY" || (v.empty() && so.empty())) return {link, link};
+    return {link + "." + (v.empty() ? so : v), link + "." + (so.empty() ? v : so)};
   }
 
   // ---- generator expressions ----
@@ -474,7 +491,7 @@ class Ninja {
 
   // ---- link line ----
   // The libraries a link line names, in order: a target's file, an imported location, or -l for a system library.
-  void link_items(const Target* tg, std::vector<std::string>& items, std::vector<std::string>& implicit) {
+  void link_items(const Target* tg, std::vector<std::string>& items, std::vector<std::string>& implicit, bool* static_cxx = nullptr) {
     std::set<std::string> seen;
     std::function<void(const Target*, bool)> walk = [&](const Target* x, bool direct) {
       std::string list = direct ? prop_or(x, "LINK_LIBRARIES") : prop_or(x, "INTERFACE_LINK_LIBRARIES");
@@ -500,6 +517,9 @@ class Ninja {
           std::string f = output(y);
           if (f.empty() || !seen.insert(f).second) continue;
           items.push_back(f);
+          if (static_cxx && !y->imported && y->type == "STATIC_LIBRARY")
+            for (const std::string& s : split(prop_or(y, "SOURCES")))
+              if (s.compare(0, 2, "$<") != 0 && lang_of(s) == "CXX") *static_cxx = true;
           if (y->type != "EXECUTABLE") implicit.push_back(rel(f));
           walk(y, false);
           continue;
@@ -514,6 +534,49 @@ class Ninja {
       }
     };
     walk(tg, true);
+  }
+
+  // The link's RPATH as CMake sets it. In the build tree: BUILD_RPATH and the directory of every shared library linked by
+  // its path. Installed: INSTALL_RPATH, with those directories outside the project if INSTALL_RPATH_USE_LINK_PATH.
+  std::string rpath_flag(const Target* tg, const std::vector<std::string>& items, bool installed) {
+    if (truthy(topvar("CMAKE_SKIP_RPATH").value_or(""))) return "";
+    auto set = [&](const char* prop, const char* var) {
+      const std::string p = prop_or(tg, prop);
+      return truthy(p.empty() ? topvar(var).value_or("") : p);
+    };
+    if (set("BUILD_WITH_INSTALL_RPATH", "CMAKE_BUILD_WITH_INSTALL_RPATH")) installed = true;
+    if (installed && truthy(topvar("CMAKE_SKIP_INSTALL_RPATH").value_or(""))) return "";
+    if (!installed && set("SKIP_BUILD_RPATH", "CMAKE_SKIP_BUILD_RPATH")) return "";
+    std::vector<std::string> dirs;
+    auto add = [&](const std::string& d) {
+      if (!d.empty() && std::find(dirs.begin(), dirs.end(), d) == dirs.end()) dirs.push_back(d);
+    };
+    for (const std::string& d : split(prop_or(tg, installed ? "INSTALL_RPATH" : "BUILD_RPATH"))) add(d);
+    if (!installed || set("INSTALL_RPATH_USE_LINK_PATH", "CMAKE_INSTALL_RPATH_USE_LINK_PATH")) {
+      auto inside = [](const std::string& d, const std::string& top) {
+        return d == top || d.compare(0, top.size() + 1, top + "/") == 0;
+      };
+      for (const std::string& it : items) {
+        const std::string name = basename_of(it);
+        const std::size_t so = name.find(".so");
+        if (it.empty() || it[0] != '/' || so == std::string::npos || (so + 3 != name.size() && name[so + 3] != '.')) continue;
+        const std::string d = it.substr(0, it.rfind('/'));
+        if (d == "/usr/lib" || d == "/lib" || d == "/usr/lib64" || d == "/lib64" || d.compare(0, 9, "/usr/lib/") == 0) continue;
+        if (installed && (inside(d, top_bin_) || inside(d, top_src_))) continue;
+        add(d);
+      }
+    }
+    std::string joined;
+    for (const std::string& d : dirs) joined += (joined.empty() ? "" : ":") + d;
+    return joined.empty() ? "" : " " + shell_word("-Wl,-rpath," + joined);
+  }
+
+  // Whether an install() rule installs the target's linked file.
+  bool is_installed(const Target* tg) const {
+    for (const auto& dp : I_.dirs)
+      for (const InstallRule& r : dp->install)
+        if (r.kind == "TARGET" && r.item == tg->name && (r.artifact == "RUNTIME" || r.artifact == "LIBRARY")) return true;
+    return false;
   }
 
   // ---- flags of a target for a language ----
@@ -673,13 +736,32 @@ class Ninja {
         for (const std::string& o : objects) all_add(tg->dir, path_escape(rel(o)));
       return;
     }
-    std::string lang = prop_or(tg, "LINKER_LANGUAGE");
-    if (lang.empty()) lang = any_cxx ? "CXX" : "C";
     // link (or archive) edge
     std::vector<std::string> items, implicit;
-    if (tg->type != "STATIC_LIBRARY") link_items(tg, items, implicit);
-    std::string flags = build_type_flags(tg->dir, lang);
-    std::string lf;
+    bool static_cxx = false;
+    if (tg->type != "STATIC_LIBRARY") link_items(tg, items, implicit, &static_cxx);
+    std::string lang = prop_or(tg, "LINKER_LANGUAGE");
+    if (lang.empty()) lang = any_cxx || static_cxx ? "CXX" : "C";
+    // CMAKE_<LANG>_FLAGS and the configuration's, then CMAKE_<KIND>_LINKER_FLAGS, as CMake links (none for an archive)
+    std::string flags;
+    auto flag = [&](const std::string& v) {
+      if (!v.empty()) flags += (flags.empty() ? "" : " ") + v;
+    };
+    if (tg->type != "STATIC_LIBRARY") {
+      flag(dirvar(tg->dir, "CMAKE_" + lang + "_FLAGS").value_or(""));
+      flag(build_type_flags(tg->dir, lang));
+      const std::string of = tg->type == "EXECUTABLE"       ? "CMAKE_EXE_LINKER_FLAGS"
+                             : tg->type == "MODULE_LIBRARY" ? "CMAKE_MODULE_LINKER_FLAGS"
+                                                            : "CMAKE_SHARED_LINKER_FLAGS";
+      flag(dirvar(tg->dir, of).value_or(""));
+      if (!config_.empty()) flag(dirvar(tg->dir, of + "_" + upper(config_)).value_or(""));
+    }
+    std::string lf, rpath, installed_rpath;
+    if (tg->type != "STATIC_LIBRARY") {
+      rpath = rpath_flag(tg, items, false);
+      installed_rpath = rpath_flag(tg, items, true);
+      lf = rpath;
+    }
     for (const Target* u : uses) {
       for (const std::string& o : values(prop_or(u, "INTERFACE_LINK_OPTIONS"), u, lang, true)) lf += " " + o;
     }
@@ -697,7 +779,7 @@ class Ninja {
       rule(rname, "  command = rm -f $out && " + value_escape(shell_word(ar)) + " qc $out $in && " +
                       value_escape(shell_word(ranlib)) + " $out\n  description = Linking " + lang + " static library $out");
     } else {
-      rule(rname, "  command = " + value_escape(cmd) + " $FLAGS -shared $LINK_FLAGS $in -o $out $LINK_LIBRARIES\n  description = Linking " + lang + " shared library $out");
+      rule(rname, "  command = " + value_escape(cmd) + " $FLAGS -shared $LINK_FLAGS $SONAME $in -o $TARGET_FILE $LINK_LIBRARIES$SYMLINKS\n  description = Linking " + lang + " shared library $TARGET_FILE");
     }
     std::vector<std::string> deps = order_only;
     for (const std::string& p : pre_link) deps.push_back(p);
@@ -707,10 +789,47 @@ class Ninja {
     std::string fl = flags;
     if (tg->type != "STATIC_LIBRARY" && (tg->type == "SHARED_LIBRARY" || tg->type == "MODULE_LIBRARY")) fl = "-fPIC " + flags;
     if (tg->type == "EXECUTABLE" && truthy(prop_or(tg, "POSITION_INDEPENDENT_CODE"))) fl = "-fPIE " + flags;
-    edge(rel(file), rname, in_list, implicit_list);
+    std::string soname_flag, symlinks, target_file = rel(file);
+    if (tg->type == "SHARED_LIBRARY" || tg->type == "MODULE_LIBRARY") {
+      const SoNames so = so_names(tg);
+      target_file = rel(so.real);
+      if (tg->type == "SHARED_LIBRARY") soname_flag = shell_word("-Wl,-soname," + basename_of(so.soname));
+      std::string links;
+      if (so.real != file) {
+        if (so.soname != so.real) {
+          symlinks += " && ln -sfn " + shell_word(basename_of(so.real)) + " " + shell_word(rel(so.soname));
+          if (so.soname != file) links += " " + path_escape(rel(so.soname));
+        }
+        symlinks += " && ln -sfn " + shell_word(basename_of(so.soname)) + " " + shell_word(rel(file));
+        links += " " + path_escape(rel(file));
+      }
+      body_ += "build " + path_escape(target_file) + (links.empty() ? "" : " |" + links) + ": " + rname + in_list + implicit_list + "\n";
+      body_ += "  TARGET_FILE = " + value_escape(shell_word(target_file)) + "\n";
+      body_ += "  SONAME = " + value_escape(soname_flag) + "\n";
+      body_ += "  SYMLINKS = " + value_escape(symlinks) + "\n";
+    } else {
+      edge(target_file, rname, in_list, implicit_list);
+    }
     body_ += "  FLAGS = " + value_escape(trim(fl)) + "\n";
     body_ += "  LINK_FLAGS = " + value_escape(trim(lf)) + "\n";
     body_ += "  LINK_LIBRARIES = " + value_escape(trim(libs)) + "\n";
+    // An installed file with another RPATH than the build tree's is linked again, for install to copy (CMake rewrites the
+    // RPATH while installing instead).
+    if (installed_rpath != rpath && is_installed(tg)) {
+      const std::string real = tg->type == "EXECUTABLE" ? file : so_names(tg).real;
+      const std::string again = tg->dir->binary + "/CMakeFiles/CMakeRelink.dir/" + tg->name + "/" + basename_of(real);
+      body_ += "build " + path_escape(rel(again)) + ": " + rname + in_list + implicit_list + "\n";
+      if (tg->type != "EXECUTABLE") {
+        body_ += "  TARGET_FILE = " + value_escape(shell_word(rel(again))) + "\n";
+        body_ += "  SONAME = " + value_escape(soname_flag) + "\n";
+      }
+      body_ += "  FLAGS = " + value_escape(trim(fl)) + "\n";
+      body_ += "  LINK_FLAGS = " + value_escape(trim(installed_rpath + lf.substr(rpath.size()))) + "\n";
+      body_ += "  LINK_LIBRARIES = " + value_escape(trim(libs)) + "\n";
+      relinked_[tg] = again;
+      // part of "all", since --install copies what the build made and builds nothing
+      if (!truthy(prop_or(tg, "EXCLUDE_FROM_ALL"))) all_add(tg->dir, path_escape(rel(again)));
+    }
     // the target's name, then "all"
     if (rel(file) != tg->name) emit_phony(tg->name, " " + path_escape(rel(file)), {});  // the file is its own name
     // the POST_BUILD stamps run after the link, and "all" builds them with it
@@ -754,6 +873,16 @@ class Ninja {
     return I_.source_path(tg->dir->source, s);
   }
 
+  // A DEPENDS name of a custom command or target: the output of a custom command in the binary directory when there is
+  // one, else the file in the source directory.
+  std::string dep_path(const Dir* d, const std::string& x) const {
+    if (!x.empty() && x[0] != '/') {
+      const std::string b = I_.abs_path(d->binary, x);
+      if (is_generated(b)) return b;
+    }
+    return I_.abs_path(d->source, x);
+  }
+
   void edge(const std::string& out, const std::string& rule_name, const std::string& inputs, const std::string& implicit) {
     body_ += "build " + path_escape(out) + ": " + rule_name + inputs + implicit + "\n";
   }
@@ -767,10 +896,29 @@ class Ninja {
     body_ += "build " + path_escape(name) + ": phony" + deps + "\n";
   }
 
+  std::vector<std::string> compile_commands_;  // compile_commands.json's entries (EXPORT_COMPILE_COMMANDS)
+  static std::string json_string(const std::string& s) {
+    std::string out = "\"";
+    for (unsigned char c : s) {
+      if (c == '"' || c == '\\') out += '\\', out += static_cast<char>(c);
+      else if (c == '\n') out += "\\n";
+      else if (c == '\t') out += "\\t";
+      else if (c < 0x20) {
+        char buf[8];
+        std::snprintf(buf, sizeof buf, "\\u%04x", c);
+        out += buf;
+      } else out += static_cast<char>(c);
+    }
+    return out + "\"";
+  }
+  std::map<const Target*, std::string> relinked_;  // the file install copies, where it is not the build tree's
+  std::set<std::string> pch_written_;
+  std::set<std::string> joined_;  // the generated sources named both ways
+
   // One compile edge. The flags are the target's, the source's and the usage requirements of what the target links.
   void compile_edge(Target* tg, const std::string& src, const std::string& lang, const std::string& obj,
                     const std::vector<const Target*>& uses, const std::vector<std::string>& pre_build,
-                    const std::vector<std::string>& order_only, const Props* sprops) {
+                    const std::vector<std::string>& order_only, const Props* sprops, const std::string& pch_of = {}) {
     std::string defines, incs, opts;
     auto add_unique = [](std::vector<std::string>& v, const std::string& x) {
       if (std::find(v.begin(), v.end(), x) == v.end()) v.push_back(x);
@@ -851,6 +999,16 @@ class Ninja {
       auto it = sprops->find("COMPILE_FLAGS");
       if (it != sprops->end()) put(it->second);
     }
+    // the precompiled header: built once per target and language, force-included by the sources (GCC then finds the
+    // .gch beside it; another compiler reads the header itself)
+    std::vector<std::string> pch_deps;
+    if (!pch_of.empty()) {
+      put("-Winvalid-pch -x " + std::string(lang == "CXX" ? "c++-header" : "c-header") + " -include " + shell_word(pch_of));
+    } else if (const std::string header = precompiled_header(tg, lang, uses, pre_build, order_only, sprops); !header.empty()) {
+      put("-Winvalid-pch -include " + shell_word(header));
+      pch_deps.push_back(rel(header));
+      if (dirvar(tg->dir, "CMAKE_" + lang + "_COMPILER_ID").value_or("") == "GNU") pch_deps.push_back(rel(header + ".gch"));
+    }
     std::string cmd = lang == "CXX" ? cxx_ : cc_;
     if (lang == "ASM") cmd = topvar("CMAKE_ASM_COMPILER").value_or(cc_);
     // CMAKE_<LANG>_COMPILER_LAUNCHER (a list) runs before the compiler, as in CMake
@@ -862,11 +1020,71 @@ class Ninja {
                     lang + " object $out");
     std::vector<std::string> deps = order_only;
     for (const std::string& p : pre_build) deps.push_back(p);
-    edge(rel(obj), rname, " " + path_escape(src), deps_text({}, deps));  // the full path, as CMake (__FILE__)
+    std::vector<std::string> extra = pch_deps;
+    if (sprops) {
+      auto it = sprops->find("OBJECT_DEPENDS");
+      if (it != sprops->end())
+        for (const std::string& x : split(it->second)) extra.push_back(rel(I_.abs_path(tg->dir->binary, x)));
+    }
+    // the full path, as CMake (__FILE__); a generated source as the edge that makes it names it, so ninja joins the two
+    edge(rel(obj), rname, " " + path_escape(src), deps_text(extra, deps));
     body_ += "  DEP_FILE = " + value_escape(rel(obj) + ".d") + "\n";
     body_ += "  DEFINES = " + value_escape(trim(defines)) + "\n";
     body_ += "  INCLUDES = " + value_escape(trim(incs)) + "\n";
     body_ += "  FLAGS = " + value_escape(trim(all)) + "\n";
+    const std::string export_it = prop_or(tg, "EXPORT_COMPILE_COMMANDS");
+    if (truthy(export_it.empty() ? topvar("CMAKE_EXPORT_COMPILE_COMMANDS").value_or("") : export_it)) {
+      std::string line = cmd;
+      for (const std::string& part : {trim(defines), trim(incs), trim(all)})
+        if (!part.empty()) line += " " + part;
+      line += " -o " + shell_word(rel(obj)) + " -c " + shell_word(src);
+      compile_commands_.push_back("{\n  \"directory\": " + json_string(top_bin_) + ",\n  \"command\": " + json_string(line) +
+                                  ",\n  \"file\": " + json_string(src) + ",\n  \"output\": " + json_string(rel(obj)) + "\n}");
+    }
+    if (is_generated(src) && rel(src) != src && joined_.insert(src).second) emit_phony(src, " " + path_escape(rel(src)), {});
+  }
+
+  // The header a source of TG in LANG force-includes (empty: none), with its .gch edge written on first use.
+  std::string precompiled_header(Target* tg, const std::string& lang, const std::vector<const Target*>& uses,
+                                 const std::vector<std::string>& pre_build, const std::vector<std::string>& order_only,
+                                 const Props* sprops) {
+    if (lang != "C" && lang != "CXX") return "";
+    if (sprops) {
+      auto it = sprops->find("SKIP_PRECOMPILE_HEADERS");
+      if (it != sprops->end() && truthy(it->second)) return "";
+    }
+    const std::string disabled = prop_or(tg, "DISABLE_PRECOMPILE_HEADERS");
+    if (truthy(disabled.empty() ? dirvar(tg->dir, "CMAKE_DISABLE_PRECOMPILE_HEADERS").value_or("") : disabled)) return "";
+    auto header_of = [&](const Target* x) {
+      return x->dir->binary + "/CMakeFiles/" + x->name + ".dir/cmake_pch." + (lang == "CXX" ? "hxx" : "h");
+    };
+    if (const std::string from = prop_or(tg, "PRECOMPILE_HEADERS_REUSE_FROM"); !from.empty()) {
+      const Target* other = I_.find_target(from);  // its own sources write the edge
+      return other && !prop_or(other, "PRECOMPILE_HEADERS").empty() ? header_of(other) : std::string();
+    }
+    std::vector<std::string> headers;
+    auto collect = [&](const Target* x, const char* prop) {
+      for (const std::string& h : values(prop_or(x, prop), x, lang, false))
+        if (!h.empty() && std::find(headers.begin(), headers.end(), h) == headers.end()) headers.push_back(h);
+    };
+    collect(tg, "PRECOMPILE_HEADERS");
+    for (const Target* u : uses) collect(u, "INTERFACE_PRECOMPILE_HEADERS");
+    if (headers.empty()) return "";
+    const std::string header = header_of(tg);
+    if (pch_written_.insert(header).second) {
+      std::string text = "/* generated by nfcast-cmake */\n\n#pragma GCC system_header\n";
+      if (lang == "CXX") text += "#ifdef __cplusplus\n";
+      for (const std::string& h : headers)
+        text += "#include " + (h.front() == '<' || h.front() == '"' ? h : "\"" + h + "\"") + "\n";
+      if (lang == "CXX") text += "#endif // __cplusplus\n";
+      files.push_back({header, text});
+      if (dirvar(tg->dir, "CMAKE_" + lang + "_COMPILER_ID").value_or("") == "GNU") {
+        const std::string source = header + (lang == "CXX" ? ".cxx" : ".c");
+        files.push_back({source, "/* generated by nfcast-cmake */\n"});
+        compile_edge(tg, source, lang, header + ".gch", uses, pre_build, order_only, nullptr, header);
+      }
+    }
+    return header;
   }
 
   // A custom command as a stamp edge (PRE_BUILD, PRE_LINK, POST_BUILD). Returns the stamp file's path (abs).
@@ -926,7 +1144,7 @@ class Ninja {
       for (const std::string& x : c.deps) {
         Target* t = I_.find_target(x);
         if (t) deps += " " + path_escape(t->name);
-        else deps += " " + path_escape(rel(I_.abs_path(d->source, x)));
+        else deps += " " + path_escape(rel(dep_path(d, x)));
       }
       std::string first = c.outputs.empty() ? std::string() : I_.abs_path(d->binary, c.outputs[0]);
       std::string desc = c.comment.empty() ? "Generating " + rel(first) : c.comment;
@@ -949,7 +1167,7 @@ class Ninja {
         if (!c.commands.empty()) has_cmd = true;
         for (const std::string& x : c.deps) {
           Target* dep = I_.find_target(x);
-          dep_list += " " + path_escape(dep ? dep->name : rel(I_.abs_path(d->source, x)));
+          dep_list += " " + path_escape(dep ? dep->name : rel(dep_path(d, x)));
         }
       }
       if (has_cmd) {
@@ -1053,11 +1271,13 @@ class Ninja {
     while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
     const std::string D = "\"${DESTDIR}\"" + shell_word(dir);
     std::string src = r.item;
+    const bool contents = src.size() > 1 && src.back() == '/';
     while (src.size() > 1 && src.back() == '/') src.pop_back();
     const std::size_t slash = src.rfind('/');
-    const std::string parent = slash == std::string::npos || slash == 0 ? "/" : src.substr(0, slash);
-    const std::string base = src.substr(slash + 1);
-    const std::string B = D + "/" + shell_word(base);  // the installed directory
+    const std::string parent = contents ? src : slash == std::string::npos || slash == 0 ? "/" : src.substr(0, slash);
+    const std::string base = contents ? std::string() : src.substr(slash + 1);
+    const std::string B = contents ? D : D + "/" + shell_word(base);  // the installed directory
+    const std::string start = contents ? std::string(".") : "./" + shell_word(base);
     std::string sel;  // the find expression: excluded names are pruned, then the files that match
     // CMake searches the full path for a REGEX; find matches all of "./dir/..." , so an unanchored side gets ".*"
     auto regex = [](std::string r) {
@@ -1080,8 +1300,8 @@ class Ninja {
     sel += "-type f ";
     // (without FILES_MATCHING a pattern only selects which files get other permissions)
     if (r.files_matching && (!r.include_patterns.empty() || !r.include_regexes.empty())) sel += "\\( " + any(r.include_patterns, r.include_regexes) + "\\) ";
-    std::string line = "mkdir -p " + D + " && echo \"-- Installing: ${DESTDIR}\"" + shell_word(dir + "/" + base);
-    line += " && (cd " + shell_word(parent) + " && find ./" + shell_word(base) + " -regextype posix-extended " + sel + "-exec cp -f " +
+    std::string line = "mkdir -p " + D + " && echo \"-- Installing: ${DESTDIR}\"" + shell_word(contents ? dir : dir + "/" + base);
+    line += " && (cd " + shell_word(parent) + " && find " + start + " -regextype posix-extended " + sel + "-exec cp -f " +
             std::string(r.source_permissions ? "-p " : "") + "--parents -t " + D + " {} +)";
     if (!r.source_permissions)
       line += " && { [ ! -d " + B + " ] || { find " + B + " -type d -exec chmod 755 {} + && find " + B +
@@ -1095,12 +1315,20 @@ class Ninja {
   }
 
   // The steps of one rule. An artifact of a target is built, so the step depends on its file.
-  void install_steps(const Dir* d, const InstallRule& r, const std::string& prefix, std::vector<Step>& out) {
+  void install_steps(const Dir* d, const InstallRule& rule, const std::string& prefix, std::vector<Step>& out) {
+    for (const Dir* x = d; x; x = x->parent) {  // cmake installs nothing of an EXCLUDE_FROM_ALL subdirectory
+      auto it = x->props.find("EXCLUDE_FROM_ALL");
+      if (it != x->props.end() && truthy(it->second)) return;
+    }
+    InstallRule r = rule;
+    const Target* of = r.kind == "TARGET" ? I_.find_target(r.item) : nullptr;
+    r.destination = genex(r.destination, of, "", false);
+    if (r.kind == "FILE" || r.kind == "PROGRAM" || r.kind == "DIRECTORY") r.item = genex(r.item, of, "", false);
     if (r.kind == "CODE" || r.kind == "SCRIPT") {  // run the script with cmake -P, as CMake's install does
       std::string cfg = topvar("CMAKE_BUILD_TYPE").value_or("");
       Step st;
       st.component = r.component;
-      st.cmd = "cmake -DCMAKE_INSTALL_PREFIX=" + shell_word(prefix) + " -DCMAKE_INSTALL_CONFIG_NAME=" + shell_word(cfg) +
+      st.cmd = shell_word(topvar("CMAKE_COMMAND").value_or("cmake")) + " -DCMAKE_INSTALL_PREFIX=" + shell_word(prefix) + " -DCMAKE_INSTALL_CONFIG_NAME=" + shell_word(cfg) +
                " -DCMAKE_INSTALL_COMPONENT=" + shell_word(r.component) + " -P " + shell_word(r.item);
       st.excluded = r.exclude_from_all;
       out.push_back(st);
@@ -1121,7 +1349,8 @@ class Ninja {
     } else if (r.kind == "DIRECTORY") {
       items.push_back(Item{r.item, "", "", true, r.source_permissions, ""});
     } else if (r.kind == "EXPORT") {  // the export file that install_rules wrote under the binary directory
-      items.push_back(Item{top_bin_ + "/CMakeFiles/Export/" + r.export_file, octal(perm_mode(r.permissions, 0644)), "", false, false, ""});
+      for (const std::string& f : {r.export_file, export_config_file(r.export_file)})
+        items.push_back(Item{top_bin_ + "/CMakeFiles/Export/" + f, octal(perm_mode(r.permissions, 0644)), "", false, false, ""});
     } else {  // TARGET
       Target* tg = I_.find_target(r.item);
       if (!tg) fail("install TARGETS given target \"" + r.item + "\" which does not exist.");
@@ -1160,8 +1389,14 @@ class Ninja {
                        (r.artifact == "ARCHIVE" && tg->type == "STATIC_LIBRARY");
         std::string file = matches ? output(tg) : std::string();
         if (!file.empty()) {
-          unsigned def = r.artifact == "ARCHIVE" ? 0644 : 0755;
-          items.push_back(Item{file, octal(perm_mode(r.permissions, def)), file, false, false, ""});
+          const auto no_exe = topvar("CMAKE_INSTALL_SO_NO_EXE");
+          unsigned def = r.artifact == "ARCHIVE" || (r.artifact == "LIBRARY" && (no_exe ? truthy(*no_exe) : exists("/etc/debian_version"))) ? 0644 : 0755;
+          const SoNames so = r.artifact == "LIBRARY" ? so_names(tg) : SoNames{file, file};
+          const auto again = relinked_.find(tg);
+          if (again != relinked_.end()) items.push_back(Item{again->second, octal(perm_mode(r.permissions, def)), again->second, false, false, ""});
+          else items.push_back(Item{so.real, octal(perm_mode(r.permissions, def)), file, false, false, ""});
+          if (so.soname != so.real) items.push_back(Item{so.soname, "", file, false, false, ""});  // the links, as links
+          if (file != so.real) items.push_back(Item{file, "", file, false, false, ""});
         }
       }
     }
@@ -1183,9 +1418,9 @@ class Ninja {
           line += " && find " + into + " -type d -exec chmod 755 {} +";
           line += " && find " + into + " -type f -exec chmod 644 {} +";
         }
-      } else {
-        line += " && cp -f " + shell_word(it.src) + " " + D + "/" + shell_word(base);
-        line += " && chmod " + it.mode_text + " " + D + "/" + shell_word(base);
+      } else {  // a symbolic link is installed as one, as CMake does (and has no mode of its own)
+        line += " && cp -P --remove-destination " + shell_word(it.src) + " " + D + "/" + shell_word(base);
+        if (!it.mode_text.empty()) line += " && { [ -L " + D + "/" + shell_word(base) + " ] || chmod " + it.mode_text + " " + D + "/" + shell_word(base) + "; }";
       }
       if (r.optional) line = "if [ -e " + shell_word(it.src) + " ]; then " + line + "; fi";
       Step st;
@@ -1218,12 +1453,14 @@ class Ninja {
   }
 
   // One item of an INTERFACE_ property, as the export file writes it.
-  static std::vector<std::string> export_items(const std::string& list, bool include_dirs) {
+  // BUILD: the file of export(), read in the build tree, so $<BUILD_INTERFACE:> is kept and $<INSTALL_INTERFACE:> dropped
+  static std::vector<std::string> export_items(const std::string& list, bool include_dirs, bool build) {
     std::vector<std::string> out;
     for (const std::string& x : split(list)) {
-      if (x.rfind("$<BUILD_INTERFACE:", 0) == 0) continue;
+      if (x.rfind(build ? "$<INSTALL_INTERFACE:" : "$<BUILD_INTERFACE:", 0) == 0) continue;
       std::string v = x;
-      if (v.rfind("$<INSTALL_INTERFACE:", 0) == 0 && v.back() == '>') {
+      if (build && v.rfind("$<BUILD_INTERFACE:", 0) == 0 && v.back() == '>') v = v.substr(18, v.size() - 19);
+      else if (v.rfind("$<INSTALL_INTERFACE:", 0) == 0 && v.back() == '>') {
         v = v.substr(20, v.size() - 21);
         if (include_dirs) v = relocated(v);
       }
@@ -1232,7 +1469,19 @@ class Ninja {
     return out;
   }
 
-  std::string export_text(const InstallRule& ex, const std::vector<const InstallRule*>& every) {
+  // An export file <stem>.cmake comes with <stem>-<config>.cmake ("noconfig" without a build type), as CMake writes them:
+  // the artifacts' places are per configuration, so two build types can share a prefix.
+  static std::string export_stem(const std::string& file) {
+    return file.size() > 6 && file.compare(file.size() - 6, 6, ".cmake") == 0 ? file.substr(0, file.size() - 6) : file;
+  }
+  std::string export_config_file(const std::string& file) const {
+    std::string c = config_.empty() ? std::string("noconfig") : config_;
+    for (char& ch : c)
+      if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+    return export_stem(file) + "-" + c + ".cmake";
+  }
+
+  std::string export_text(const InstallRule& ex, const std::vector<const InstallRule*>& every, std::string& per_config, bool build = false) {
     std::vector<std::string> members;  // the targets of the set, in order
     std::set<std::string> names;
     for (const InstallRule* r : every)
@@ -1247,6 +1496,8 @@ class Ninja {
     }
     for (std::size_t k = 0; k < depth; ++k) text += "get_filename_component(_IMPORT_PREFIX \"${_IMPORT_PREFIX}\" PATH)\n";
     text += "if(_IMPORT_PREFIX STREQUAL \"/\")\n  set(_IMPORT_PREFIX \"\")\nendif()\n\n";
+    per_config = text;
+    const std::string config = config_.empty() ? std::string("NOCONFIG") : upper(config_);
     for (const std::string& name : members) {
       Target* tg = I_.find_target(name);
       if (!tg) fail("install(EXPORT \"" + ex.item + "\") given target \"" + name + "\" which does not exist.");
@@ -1259,22 +1510,28 @@ class Ninja {
       else if (tg->type == "INTERFACE_LIBRARY" || tg->type == "OBJECT_LIBRARY") { kind = "INTERFACE"; }  // no file is installed
       else fail("install(EXPORT \"" + ex.item + "\") given target \"" + name + "\" which cannot be exported.");
       const std::string full = ns + name;
+      text += "if(NOT TARGET " + full + ")\n";  // the package may be found again
       text += exe ? "add_executable(" + full + " IMPORTED)\n" : "add_library(" + full + " " + kind + " IMPORTED)\n";
       std::vector<std::pair<std::string, std::string>> props;
-      std::vector<std::string> incs = export_items(prop_or(tg, "INTERFACE_INCLUDE_DIRECTORIES"), true);
+      std::vector<std::string> incs = export_items(prop_or(tg, "INTERFACE_INCLUDE_DIRECTORIES"), true, build);
       if (!incs.empty()) props.push_back({"INTERFACE_INCLUDE_DIRECTORIES", quoted_list(incs)});
-      std::vector<std::string> defs = export_items(prop_or(tg, "INTERFACE_COMPILE_DEFINITIONS"), false);
+      std::vector<std::string> defs = export_items(prop_or(tg, "INTERFACE_COMPILE_DEFINITIONS"), false, build);
       if (!defs.empty()) props.push_back({"INTERFACE_COMPILE_DEFINITIONS", quoted_list(defs)});
-      std::vector<std::string> opts = export_items(prop_or(tg, "INTERFACE_COMPILE_OPTIONS"), false);
+      std::vector<std::string> opts = export_items(prop_or(tg, "INTERFACE_COMPILE_OPTIONS"), false, build);
       if (!opts.empty()) props.push_back({"INTERFACE_COMPILE_OPTIONS", quoted_list(opts)});
-      std::vector<std::string> links = export_items(prop_or(tg, "INTERFACE_LINK_LIBRARIES"), false);
-      for (std::string& x : links)
-        if (names.count(x)) x = ns + x;  // a target of the set: its name in the namespace
+      std::vector<std::string> links = export_items(prop_or(tg, "INTERFACE_LINK_LIBRARIES"), false, build);
+      for (std::string& x : links) {  // a target of the set, bare or $<LINK_ONLY:>: its name in the namespace
+        const bool only = x.rfind("$<LINK_ONLY:", 0) == 0 && x.back() == '>';
+        const std::string name = only ? x.substr(12, x.size() - 13) : x;
+        if (names.count(name)) x = only ? "$<LINK_ONLY:" + ns + name + ">" : ns + name;
+      }
       if (!links.empty()) props.push_back({"INTERFACE_LINK_LIBRARIES", quoted_list(links)});
-      if (!artifact.empty()) {  // where the artifact is installed, if it is
+      std::string location;
+      if (build && !artifact.empty()) location = "\"" + output(tg) + "\"";
+      else if (!artifact.empty()) {  // where the artifact is installed, if it is
         for (const InstallRule* r : every) {
           if (r->kind == "TARGET" && r->item == name && r->artifact == artifact) {
-            props.push_back({"IMPORTED_LOCATION", "\"" + relocated(r->destination) + "/" + basename_of(output(tg)) + "\""});
+            location = "\"" + relocated(r->destination) + "/" + basename_of(output(tg)) + "\"";
             break;
           }
         }
@@ -1284,8 +1541,15 @@ class Ninja {
         for (const auto& p : props) text += "  " + p.first + " " + p.second + "\n";
         text += ")\n";
       }
-      text += "\n";
+      text += "endif()\n\n";
+      if (!location.empty())
+        per_config += "set_property(TARGET " + full + " APPEND PROPERTY IMPORTED_CONFIGURATIONS " + config + ")\n" +
+                      "set_target_properties(" + full + " PROPERTIES IMPORTED_LOCATION_" + config + " " + location + ")\n";
     }
+    const std::string stem = export_stem(basename_of(build ? ex.item : ex.export_file));
+    text += "file(GLOB _nfcast_config_files \"${CMAKE_CURRENT_LIST_DIR}/" + stem + "-*.cmake\")\n"
+            "foreach(_nfcast_config_file IN LISTS _nfcast_config_files)\n  include(\"${_nfcast_config_file}\")\nendforeach()\n"
+            "unset(_nfcast_config_file)\nunset(_nfcast_config_files)\n";
     return text;
   }
 
@@ -1298,7 +1562,11 @@ class Ninja {
       for (const InstallRule& r : dp->install) every.push_back(&r);
     for (const InstallRule* r : every)
       if (r->kind == "EXPORT" && r->unsupported.empty())
-        files.push_back({top_bin_ + "/CMakeFiles/Export/" + r->export_file, export_text(*r, every)});
+      {
+        std::string per_config;
+        files.push_back({top_bin_ + "/CMakeFiles/Export/" + r->export_file, export_text(*r, every, per_config)});
+        files.push_back({top_bin_ + "/CMakeFiles/Export/" + export_config_file(r->export_file), per_config});
+      }
     // export(TARGETS): the same text, for the targets named, written to the file the command gave
     for (const auto& be : I_.build_exports) {
       std::vector<InstallRule> rules;
@@ -1321,7 +1589,9 @@ class Ninja {
       }
       std::vector<const InstallRule*> members;
       for (const InstallRule& r : rules) members.push_back(&r);
-      files.push_back({be.file, export_text(ex, members)});
+      std::string per_config;
+      files.push_back({be.file, export_text(ex, members, per_config, true)});
+      files.push_back({export_config_file(be.file), per_config});
     }
     for (const auto& gf : I_.generated_files) files.push_back({gf.file, genex(gf.content, nullptr, "", false)});
     for (const auto& dp : I_.dirs)  // install(CODE): the script text, written where install_steps will run it
@@ -1334,6 +1604,7 @@ class Ninja {
         install_steps(dp.get(), r, prefix, steps);
       }
     }
+    install_script(prefix);
     // the targets, components and steps, in order
     std::set<std::string> comps;
     for (const Step& st : steps) comps.insert(st.component);
@@ -1365,6 +1636,114 @@ class Ninja {
       emit(cu, list);
       body_ += "build " + path_escape("install/" + c) + ": phony " + path_escape(cu) + "\n";
     }
+  }
+
+  // ---- tests ----
+  // CTestTestfile.cmake in each directory with testing enabled, as CMake writes it (ctest reads them: CMake's, or
+  // tools/cmake's), and the "test" target that runs it.
+  static std::string test_word(const std::string& s) {
+    std::string out = "\"";
+    for (char c : s) {
+      if (c == '\\' || c == '"' || c == '$') out += '\\';
+      out += c;
+    }
+    return out + "\"";
+  }
+  static std::string test_name(const std::string& s) {
+    std::string eq = "=";
+    while (s.find("]" + eq + "]") != std::string::npos) eq += "=";
+    return "[" + eq + "[" + s + "]" + eq + "]";
+  }
+  bool tests_enabled(const Dir* d) { return truthy(dirvar(d, "CMAKE_TESTING_ENABLED").value_or("")); }
+
+  // One test's lines: the command with its target replaced by the program, and the properties.
+  std::string test_lines(const Dir* d, const std::string& name, const Props& props) {
+    auto get = [&](const char* k) {
+      auto it = props.find(k);
+      return it == props.end() ? std::string() : it->second;
+    };
+    const bool named = !get("__NAMED").empty();
+    std::vector<std::string> args;
+    const std::string joined = get("__COMMAND");
+    for (std::size_t from = 0; !joined.empty();) {
+      const std::size_t to = joined.find('\x1f', from);
+      std::string a = joined.substr(from, to == std::string::npos ? std::string::npos : to - from);
+      if (named) {
+        a = genex(a, nullptr, "", false);
+        if (!get("__EXPAND_LISTS").empty()) {
+          for (std::string& x : split(a)) args.push_back(std::move(x));
+        } else
+          args.push_back(a);
+      } else
+        args.push_back(a);
+      if (to == std::string::npos) break;
+      from = to + 1;
+    }
+    if (named && !args.empty()) {
+      Target* tg = I_.find_target(args[0]);
+      if (tg && tg->type == "EXECUTABLE") {
+        args[0] = output(tg);
+        const std::vector<std::string> emulator = split(prop_or(tg, "CROSSCOMPILING_EMULATOR"));
+        args.insert(args.begin(), emulator.begin(), emulator.end());
+      }
+    }
+    std::string text = "add_test(" + test_name(name);
+    for (const std::string& a : args) text += " " + test_word(a);
+    text += ")\n";
+    std::string set;
+    for (const auto& p : props)
+      if (p.first.compare(0, 2, "__") != 0) set += " " + p.first + " " + test_word(genex(p.second, nullptr, "", false));
+    if (!set.empty()) text += "set_tests_properties(" + test_name(name) + " PROPERTIES " + set + ")\n";
+    const std::string configs = get("__CONFIGURATIONS");
+    if (!configs.empty()) {
+      bool on = false;
+      for (const std::string& c : split(configs)) on = on || upper(c) == upper(config_);
+      if (!on) return "";  // one configuration is generated
+    }
+    return text;
+  }
+
+  void test_files() {
+    for (const auto& dp : I_.dirs) {
+      const Dir* d = dp.get();
+      if (!tests_enabled(d)) continue;
+      std::string text = "# written by nfcast-cmake: the tests of this directory\n";
+      auto includes = d->props.find("TEST_INCLUDE_FILES");
+      if (includes != d->props.end())
+        for (const std::string& f : split(includes->second)) text += "include(" + test_word(f) + ")\n";
+      for (const std::string& name : d->test_order) text += test_lines(d, name, d->tests.at(name));
+      for (const Dir* sub : d->subdirs) text += "subdirs(" + test_word(relpath(d->binary, sub->binary)) + ")\n";
+      files.push_back({d->binary + "/CTestTestfile.cmake", text});
+    }
+    if (I_.top_dir && tests_enabled(I_.top_dir) && !I_.find_target("test")) {
+      custom_rule();
+      const std::string util = "CMakeFiles/test.util";
+      body_ += "build " + path_escape(util) + ": CUSTOM_COMMAND\n";
+      body_ += "  COMMAND = " + value_escape("cd " + shell_word(top_bin_) + " && " +
+                                             shell_word(topvar("CMAKE_CTEST_COMMAND").value_or("ctest")) + " --force-new-ctest-process") + "\n";
+      body_ += "  DESC = Running tests...\n  pool = console\n";
+      body_ += "build test: phony " + path_escape(util) + "\n";
+    }
+  }
+
+  // The same steps as a script with the prefix left open, for "cmake --install [--prefix p] [--component c]" (which
+  // builds nothing): NF_PREFIX and NF_COMPONENT come from the environment.
+  void install_script(const std::string& prefix) {
+    const std::string mark = "/__NF PREFIX__";  // the space has every word that holds it quoted
+    std::vector<Step> steps;
+    for (const auto& dp : I_.dirs)
+      for (const InstallRule& r : dp->install)
+        if (config_matches(r.configs)) install_steps(dp.get(), r, mark, steps);
+    std::string text = "#!/bin/sh\n# written by nfcast-cmake: the install rules (nfcmake --install runs it)\n"
+                       "cd \"$(dirname \"$0\")/..\" || exit 1\n"
+                       "if [ -z \"${NF_PREFIX+x}\" ]; then NF_PREFIX=" + shell_word(prefix) + "; fi\n"
+                       "want() { if [ -n \"$NF_COMPONENT\" ]; then [ \"$1\" = \"$NF_COMPONENT\" ]; else [ \"$2\" = 0 ]; fi; }\n";
+    for (const Step& st : steps) {
+      std::string cmd = st.cmd;
+      for (std::size_t p; (p = cmd.find(mark)) != std::string::npos;) cmd.replace(p, mark.size(), "'\"$NF_PREFIX\"'");
+      text += "if want " + shell_word(st.component) + (st.excluded ? " 1" : " 0") + "; then\n  { " + cmd + "; } || exit 1\nfi\n";
+    }
+    files.push_back({top_bin_ + "/CMakeFiles/nfcast_install.sh", text});
   }
 
   void all_and_default() {
@@ -1422,6 +1801,11 @@ Result State::generate_ninja() {
         struct stat st;
         std::string dir = file.substr(0, slash);
         if (stat(dir.c_str(), &st) != 0) mkdir(dir.c_str(), 0777);
+      }
+      {
+        std::ifstream old(file, std::ios::binary);
+        std::ostringstream was;
+        if (old && was << old.rdbuf() && was.str() == content) continue;
       }
       std::ofstream g(file, std::ios::binary);
       if (!g || !(g << content)) {

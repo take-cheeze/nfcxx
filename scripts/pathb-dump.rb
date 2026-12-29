@@ -47,6 +47,7 @@ idafter = []
 env = {}
 
 args = ARGV.dup
+preprocess = false
 i = 0
 need = lambda do |what|
   i += 1
@@ -58,6 +59,9 @@ while i < args.size
   case arg
   when "--ir" then mode = "ir"
   when "--no-emit" then mode = "none"
+  when "--preprocess"   # EDG's -E on stdout, with the compile's options (the compile cache's key)
+    mode = "none"
+    preprocess = true
   when /\A--create[-_]pch=/ then pch_create = HostSys.abs_path(arg.sub(/\A--create[-_]pch=/, ""))
   when /\A--use[-_]pch=/ then pch_use = HostSys.abs_path(arg.sub(/\A--use[-_]pch=/, ""))
   when "--pch-verbose", "--pch_verbose" then pch_verbose = true
@@ -162,6 +166,11 @@ while i < args.size
   i += 1
 end
 die("pathb-dump: no input files") if files.empty?
+if preprocess   # read the headers, not a precompiled one
+  pch_create = pch_use = nil
+  user_opts.reject! { |o| o.start_with?("--create_pch=", "--use_pch=") }
+  user_opts << "-E"
+end
 
 # The language: C for a C standard, or for .c files without -std; else C++ (C++23 by default).
 std = (files[0].end_with?(".c") ? "--c17" : "--c++23") if std.empty?
@@ -212,16 +221,17 @@ if csky
   $host_sys_cxx = "#{prefix}g++"
   $host_sys_cc = "#{prefix}gcc"
 end
-# rv32 and rv32i (bare-metal RISC-V, ILP32 soft float): the front end's linux_riscv32 target, hosted with riscv32-none-elf-g++'s
+# rv32, rv32i, rv32f and rv32d (bare-metal RISC-V, ILP32): the front end's linux_riscv32 target, hosted with riscv32-none-elf-g++'s
 # (RV32_PREFIX) headers, and with that compiler's predefined macros in place of the front end's
-rv32 = %w[rv32 rv32i].include?(target)
+rv32 = %w[rv32 rv32i rv32f rv32d].include?(target)
 if rv32
   require_relative "pathb-rv32"
-  march = target == "rv32i" ? "rv32i" : "rv32im"
+  march = PathbRv32.march(target)
+  abi = PathbRv32.abi(target)
   target = "linux_riscv32"
   $host_sys_cxx = "#{PathbRv32.prefix}g++"
   $host_sys_cc = "#{PathbRv32.prefix}gcc"
-  $host_sys_flags = ["-march=#{march}", "-mabi=ilp32"]
+  $host_sys_flags = ["-march=#{march}", "-mabi=#{abi}"]
 end
 unless target.empty?
   die("pathb-dump: --target needs --freestanding (the host's library headers are the host target's)") unless hosted == "0" || mingw || csky || rv32
@@ -321,7 +331,7 @@ files.each do |file|
     $?
   end
   # the templates this file uses are instantiated (C has none)
-  ran = lang == "c" ? run.call([]) : HostSys.used_templates { |used| run.call(used) }
+  ran = lang == "c" || preprocess ? run.call([]) : HostSys.used_templates { |used| run.call(used) }
   unless ran.success?
     status = ran.exitstatus || 1
     # a signal is no exit status: say so, since the front end printed nothing

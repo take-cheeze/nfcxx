@@ -1,0 +1,1 @@
+- nfld: `--start-lib`/`--end-lib`, `--undefined-glob`, `--unique`, `--reverse-sections`, `--shuffle-sections` and `-z nocopyreloc`.

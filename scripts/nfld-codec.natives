@@ -1,4 +1,5 @@
 # mrbbc's --module-natives table for the compiled nfld: module, method, symbol, arity (scripts/nfld-codec.c)
+# nfld is built with type flow (scripts/nfcxx-mrbbc.rb): these functions must only read their arguments and write their result.
 NfldCodec z_deflate nfld_deflate 4
 NfldCodec z_adler32 nfld_adler32 3
 NfldCodec z_zstd nfld_zstd 4

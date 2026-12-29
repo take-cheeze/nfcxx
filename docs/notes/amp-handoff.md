@@ -2,7 +2,7 @@
 
 State of the C++ AMP work (`docs/notes/amp.md` has the design and the limits), for whoever continues it on another machine,
 in particular one with a GPU. Everything here was built and run on x86-64 Linux with Vulkan on lavapipe, a CPU
-implementation. **No GPU has run any of it.**
+implementation, and `tests/amp/run.sh` on an RTX 5050 ([amp.md](amp.md), "On a GPU").
 
 ## Where the code is
 
@@ -38,7 +38,7 @@ scripts/sycl-build.rb --amp --backend=vulkan --cxx=$PWD/nfcxx tests/amp/saxpy.cp
 
 ## To do on a GPU
 
-1. `tests/amp/run.sh` on the GPU's Vulkan driver. `members.cpp` and `math2.cpp` use `double` in kernels, so expect them to
+1. `tests/amp/run.sh` on another GPU's Vulkan driver (NVIDIA passes). `members.cpp` and `math2.cpp` use `double` in kernels, so expect them to
    fail on a device without it. `math2.cpp` holds `double` functions to a few ULP, which a driver that rewrites float
    arithmetic can break: lavapipe did until the code stopped relying on it.
 2. The other runtimes, never tried with AMP: `--backend=opencl` and `--backend=level-zero` (they need `spirv-val`, the
@@ -71,10 +71,10 @@ one to its wrapper.
 - Direct3D interop, staging `data()` and pitches, `double` precision for the math functions beyond `exp`, `exp2`, `log`,
   `log2`, `sin`, `cos`, `tan` and `pow`.
 - The texture and math API added last follows MSVC's from memory; check it against Microsoft's reference.
-- **Unsolved:** `vulkan tiles` in `tests/amp/run.sh` segfaulted once in CI. Under `valgrind --smc-check=all`, lavapipe's
-  compiled shader reads freed memory in most runs of AMP kernels that use `tile_static` (none with `LP_NUM_THREADS=0`, none
-  seen in a plain SYCL kernel with a `static thread_local`). Whether that is what crashed is not shown.
-- The float `log1p` on Vulkan is probably only absolutely accurate near 0 (seen while writing `lgamma`, not fixed).
+- Lavapipe before Mesa 26 runs a workgroup-memory access for the lanes outside its branch too and checks no bounds, which
+  made `vulkan tiles` segfault now and then. Both SPIR-V emitters clamp the word index for it.
+- `asin` (4e-4 relative) and `atan` (2e-5) are as loose as the driver on Vulkan. SYCL's own `log`, `sinh` and `tanh` are
+  the driver's too: only the AMP headers compute the fragile ranges themselves.
 
 ## Updating the front end
 

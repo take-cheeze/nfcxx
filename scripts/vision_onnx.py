@@ -26,9 +26,12 @@ import onnx
 from onnx import TensorProto, checker, helper, numpy_helper, shape_inference
 
 import vision_filters
+import vision_filters_counts
+import vision_filters_scope
 import vision_filters_geq
 import vision_filters_key
 import vision_filters_time
+import vision_filters_xfade
 import vision_filters_360
 import vision_filters_denoise
 import vision_filters_warp
@@ -108,7 +111,9 @@ OPS = {
 
 # Those that are written in scripts, on planes: (domain, name) -> (attributes, f(Ints, planes, attributes) -> planes)
 WRITTEN = {(d, n): v for d, m in ((CV, vision_resize), *((FF, m) for m in (vision_swscale, vision_filters, vision_filters_time, vision_filters_key, vision_filters_warp, vision_filters_geq,
-                                                              vision_filters_denoise, vision_filters_360))) for n, v in m.WRITTEN.items()}
+                                                              vision_filters_denoise, vision_filters_360,
+                                                              vision_filters_counts, vision_filters_scope,
+                                                              vision_filters_xfade))) for n, v in m.WRITTEN.items()}
 
 
 def custom_node(domain, name, inp, out, **attrs):

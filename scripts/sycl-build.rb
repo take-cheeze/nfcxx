@@ -205,8 +205,10 @@ st = run_status({}, [pathb.call("pathb-dump.rb")] + ["--ir", "-std=#{std}", "-D_
 exit st unless st.zero?
 
 # NFCXX_IR_OPT (see docs/notes/pathb-ir-passes.md): the IR-to-IR passes before the device emitter.
+# AMP kernels reach their lambda through <amp.h>'s wrappers: a call left in place keeps the index and the closure in the
+# invocation's stack, which is memory of the heap (across the bus on a discrete GPU), so everything is inlined.
 ir_opt = if backend == "vulkan" && !ENV.key?("NFCXX_IR_OPT")
-           "strip-eh,inline,sroa,unroll-cap-in=nfcxx_sycl_entry,unroll-limit=12"
+           "strip-eh,#{'max-callee=100000,max-growth=100,' if amp}inline,sroa,unroll-cap-in=nfcxx_sycl_entry,unroll-limit=12"
          else
            envu("NFCXX_IR_OPT", "strip-eh,inline,sroa")
          end
@@ -243,7 +245,8 @@ end
 
 rc = 0
 if backend == "vulkan"
-  st = run_status({}, [pathb.call("spirv-emit.rb")] + emitopts + ["--manifest=#{absout}.man", dev_ir], out: "#{absout}.spv")
+  st = run_status({}, [pathb.call("spirv-emit.rb")] + emitopts + (amp ? ["--preserve-nan"] : []) +
+                  ["--manifest=#{absout}.man", dev_ir], out: "#{absout}.spv")
   rc = st unless st.zero?
 elsif backend == "opencl" || backend == "level-zero"
   st = run_status({}, [pathb.call("spirv-emit.rb"), "--kernel-cl"] + emitopts + ["--manifest=#{absout}.man", dev_ir],

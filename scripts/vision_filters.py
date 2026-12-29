@@ -310,6 +310,61 @@ def _overlay(g, planes, a):
     return [_join(g, 2, rows)]
 
 
+def _alphaover(g, planes, a):
+    """The second image, of which the third is the alpha (of the luma's size), blended over the first (vf_overlay.c, blend_plane)."""
+    v, o, al = planes
+    vs, hs = a["sub"]
+    x, y = a["x"], a["y"]
+    left, top, right, bottom = max(x, 0), max(y, 0), min(x + o.w, v.w), min(y + o.h, v.h)
+    if left >= right or top >= bottom:
+        return [v]
+    al = _alpha_of(g, al, o.h, o.w, vs, hs)
+
+    def cut(plane, rows, cols):
+        return g.pick(g.pick(plane, 2, rows), 3, cols)
+
+    al, o = (cut(p, range(top - y, bottom - y), range(left - x, right - x)) for p in (al, o))
+    under = cut(v, range(top, bottom), range(left, right))
+    kind = a["premultiplied"]  # 0: straight, else the plane is 1: luma or of planar RGB, 2: chroma, 3: of packed RGB
+    d = g.add(under, -128) if kind == 2 else under
+    w = g.mul(d, _negative(g, al))
+    if not kind:
+        w = g.add(w, g.mul(o, al))
+    got = g.shr(g.mul(g.add(w, 128), 257), 16)  # FAST_DIV255
+    if not kind:
+        got = g.clamp(got)  # no more than 255, which the range does not say: the two weights add up to 255
+    elif kind == 2:  # av_clip to -128..128, and 256 does not fit in the byte
+        got = g.add(g.clamp(g.add(g.add(got, o), -128), -128, 128), 128)
+        got = g.clamp(g.where("Greater", got, 255, 0, got))
+    else:
+        got = g.clamp(g.add(g.add(got, o), -16 if kind == 1 else 0))
+        if kind == 3:  # a packed pixel of alpha 0 is left as it is
+            got = g.where("Equal", al, 0, under, got)
+    band = g.pick(v, 2, range(top, bottom))
+    row = ([g.pick(band, 3, range(left))] if left else []) + [got] + ([g.pick(band, 3, range(right, v.w))] if right < v.w else [])
+    rows = ([g.pick(v, 2, range(top))] if top else []) + [_join(g, 3, row)] + ([g.pick(v, 2, range(bottom, v.h))] if bottom < v.h else [])
+    return [_join(g, 2, rows)]
+
+
+def _alpha_of(g, al, h, w, vs, hs):
+    """The alpha of each pixel of a plane of h x w that is subsampled by vs, hs (0 or 1), from the alpha of the luma:
+    the mean of the means of two along the row and down the column, or in yuv420 of the four, but not in the last row
+    and column of the plane, whatever is below or beside them."""
+    if not vs and not hs:
+        return al
+    i, j = np.arange(h) << vs, np.arange(w) << hs
+    i1 = i + vs * (np.arange(h) < h - 1)
+    j1 = j + hs * (np.arange(w) < w - 1)
+    rows, below = (g.pick(al, 2, i), g.pick(al, 2, i1))
+    a00, a01, a10 = g.pick(rows, 3, j), g.pick(rows, 3, j1), g.pick(below, 3, j)
+    got = g.shr(g.add(g.shr(g.add(a00, a01), 1), g.shr(g.add(a00, a10), 1)), 1)
+    if not (vs and hs) or h == 1 or w == 1:
+        return got
+    four = g.shr(g.add(g.add(a00, a01), g.add(a10, g.pick(below, 3, j1))), 2)
+    inner = g.beside(g.pick(g.pick(four, 2, range(h - 1)), 3, range(w - 1)), g.pick(g.pick(got, 2, range(h - 1)), 3, [w - 1]))
+    return g.stack(inner, g.pick(got, 2, [h - 1]))
+
+
 def _swaprect(g, planes, a):
     v, w, h, (x1, y1), (x2, y2) = planes[0], a["width"], a["height"], a["first"], a["second"]
     if abs(x1 - x2) < w and abs(y1 - y2) < h:
@@ -373,6 +428,44 @@ def _faded(g, v, axis, fill, pos, size):
 def _field(g, planes, a):
     v = planes[0]
     return [g.pick(v, 2, range(int(a["type"] == "bottom"), v.h, 2))]
+
+
+def _pp(g, planes, a):
+    """A deinterlacer of libpostproc (its SSE2 build), down each column: interpolating ones change the rows of one parity.
+
+    The library works in blocks of 8 rows and keeps the rows below the picture in a buffer of its own, where the lines that
+    are not the picture's last row again are, at some heights, left over from the block before: rows 8 above are read then.
+    """
+    v, kind = planes[0], a["kind"]
+    first, ahead = {"li": (5, 5), "md": (5, 5), "fd": (5, 6), "lb": (4, 6), "l5": (4, 6), "ci": (6, 8)}[kind]
+    rows = [b for b in range(v.h) if kind in ("lb", "l5") or b % 2 == (kind != "ci")]
+
+    def at(d):
+        index = []
+        for b in rows:
+            m, y = b + d, 8 * ((b - first) // 8)
+            left = v.h - y < 8 and max(v.h - y, ahead) <= m - y <= 7
+            index.append(max(m, 0) if m < v.h else m - 8 if left else v.h - 1)
+        return g.pick(v, 2, index)
+
+    def avg(x, y):
+        return g.shr(g.add(g.add(x, y), 1), 1)
+    near = avg(at(-1), at(1))
+    if kind == "li":
+        got = near
+    elif kind == "md":
+        x, y, z = at(-1), at(0), at(1)
+        got = g.max(g.min(x, y), g.min(g.max(x, y), z))
+    elif kind == "fd":
+        got = g.clamp(g.shr(g.add(g.sub(g.mul(near, 4), avg(at(-2), at(2))), at(0)), 2))
+    elif kind == "lb":
+        got = avg(near, at(0))
+    elif kind == "l5":
+        got = g.clamp(g.shr(g.sub(g.add(g.mul(at(0), 3), g.mul(near, 2)), avg(at(-2), at(2))), 2))
+    else:
+        got = g.clamp(g.sub(near, g.shr(g.sub(avg(at(-3), at(3)), near), 3)))
+    place = {b: v.h + i for i, b in enumerate(rows)}
+    return [g.pick(g.stack(v, got), 2, [place.get(b, b) for b in range(v.h)])]
 
 
 def _il(g, planes, a):
@@ -671,10 +764,12 @@ WRITTEN = {
     "pad": (("x", "y", "width", "height", "value"), _pad),
     "hstack": ((), _stack(3)), "vstack": ((), _stack(2)),
     "overlay": (("x", "y"), _overlay),
+    "alphaover": (("x", "y", "sub", "premultiplied"), _alphaover),
     "chromashift": (("x", "y", "edge"), _shift),
     "fillborders": (("left", "right", "top", "bottom", "mode", "value"), _fillborders),
     "field": (("type",), _field),
     "il": (("mode", "swap"), _il),
+    "pp": (("kind",), _pp),
     "draw": (("table", "rows", "cols", "rows_out", "cols_out"), _draw),
     "hue": (("sin", "cos"), _hue),
     "colormatrix": (("coefficients",), _colormatrix),

@@ -291,27 +291,46 @@ QBE's `rv64` has no exceptions, and stops at some functions (moves between two s
 
 ## riscv32
 
-`-t rv32` is RV32IM and `-t rv32i` the same without the M extension, both ILP32 with soft float and little endian. The arch is riscv64's, whose
-selector and emitter have both widths; floats become words in `soften` and longs pairs of words in `split_longs`, as for C-SKY.
+`-t rv32` is RV32IM and `-t rv32i` the same without the M extension, both ILP32 with soft float; `-t rv32f` and `-t rv32d` are
+RV32IM with hardware floats, ILP32F and ILP32D. All are little endian. The arch is riscv64's, whose selector and emitter have both
+widths; longs become pairs of words in `split_longs`, and the floats that the FPU does not hold become words in `soften`, as for
+C-SKY.
 
 - The calls are gcc's ILP32: words in `a0` to `a7`, then the stack; a long is two words, in an even register only when it is variadic, and on
   8 bytes on the stack; an aggregate over 8 bytes is passed by the address of the caller's copy.
+- ILP32F and ILP32D: a float (ILP32D: and a double) goes in `fa0` to `fa7` and comes back in `fa0`, and so do aggregates of one or two
+  numbers with a float among them. A variadic float, and one that finds no float register free, goes as the words of its bits
+  (`soften`). A double moves to and from two words through a slot of the frame: RV32 has no instruction between them.
 - Thread-local variables are relative to `tp`, as gcc's are. Atomics are libatomic's and libgcc's calls (no A extension is used).
 - `rv32i`: the products and quotients that the optimizer leaves become `__mulsi3`, `__divsi3` and the rest (`libmul`), after it has run.
 - Copies of aggregates make no access wider than their alignment.
-- Not done: the F and D extensions, `long double` values, `--obj`, `-flto`, and a runtime for `std::atomic` (the calls are
-  libatomic's, as gcc's are).
+- `--obj` writes the object with `tools/qbe-as` (`--arch=riscv32`), without the compressed instructions and the relaxation marks.
 
 ### C and C++
 
 `nfcxx --target=rv32i` (and `rv32`), and `nfcc` of the same, compile with `scripts/nfcxx-rv32.rb`; the toolchain
-(`RV32_PREFIX`, default `riscv32-none-elf-`, else `riscv64-unknown-elf-` with its rv32 libraries) gives the headers, assembles and links.
-`pathb-dump` reads the source as EDG's `linux_riscv32`, with the toolchain's predefined macros in place of the front end's
-(`scripts/pathb-rv32.rb`). The start-up code is the toolchain's: a bare-metal newlib one leaves `tp` unset, which `thread_local` needs.
-`-c` takes assembly (`.S`), which the toolchain assembles; `-MD`/`-MMD`/`-MP`/`-MF` write dependency files with its preprocessor.
+(`RV32_PREFIX`, default `riscv32-none-elf-`, else `riscv64-unknown-elf-` or xPack's `riscv-none-elf-` with their rv32 libraries)
+gives the headers, assembles and links. `pathb-dump` reads the source as EDG's `linux_riscv32`, with the toolchain's predefined
+macros in place of the front end's (`scripts/pathb-rv32.rb`). The start-up code is the toolchain's: a bare-metal newlib one leaves
+`tp` unset, which `thread_local` needs. `-c` takes assembly (`.S`), which the toolchain assembles; `-MD`/`-MMD`/`-MP`/`-MF` write
+dependency files with its preprocessor.
 
-`long double` is binary128. Its constants compile, so the headers that have them do (`<numbers>`, and with it C++20's containers),
-but no code for its values is made on the 32-bit targets: C++23's `<print>` is refused for that.
+- `-mabi=ilp32f` and `ilp32d` compile for `rv32f` and `rv32d`; `-march` names the machine (`rv32imafc` and `rv32imafdc` when it is
+  not given), with the M extension. A soft-float ABI takes no F or D.
+- `-flto` works as on the other targets. `NFCXX_PATHB_AS=qbe-as` assembles with `tools/qbe-as`; the default is GNU `as`, which marks
+  what the linker may relax.
+- `std::atomic` and the `__atomic_` and `__sync_` built-ins are served by `be/nfcxx_atomic32.c`, which the driver links: each
+  operation masks interrupts (`mstatus.MIE`) for its duration. That is enough for one hart in machine mode. Code that runs
+  elsewhere (user mode, several harts) defines `__nfcxx_atomic_lock` and `__nfcxx_atomic_unlock` itself; the runtime's are weak.
+- `long double` is binary128, and its values are computed by the functions of `be/nfcxx_ldrt.c` and libgcc.
+  They need the toolchain's `libgcc` for the arch and ABI, and take their own copy of what they call from it: gcc's quad routines
+  are wrong with other integer helpers linked ahead of them, as a LiteX firmware links its `compiler-rt` (gcc's own code there still
+  wants `-lgcc` first).
+- `CHECKS=1 NFCXX=1 tests/veryl/litex/run.sh` runs `features.cpp` on a Tang Nano 20K: atomics against a timer interrupt, `long
+  double` and float arithmetic. With `CPU_TYPE=femtorv CPU_VARIANT=petitbateau` the CPU has an FPU for `float`, which rounds
+  toward zero and whose division is not exactly rounded: the test has gcc's answers there.
+- A toolchain whose gcc emulates thread-local storage (xPack's) does not share `thread_local` variables between its own objects and
+  the ones that `nfcxx` compiles.
 
 Inline assembly: `r`, `m`, `A`, `I`, `J`, `K`, `i` and tied operands, `%z`, `%i`, local register variables (`asm("a7")`), clobbers,
 and `asm goto`. An operand of 8 bytes and a flag output are refused. As on the other targets, the statement is a call of a helper
@@ -319,8 +338,9 @@ that has the template (`Qbe.asm_block_rv32` in `scripts/pathb-ssa-qbe.rb`): the 
 
 `NFCXX=1 tests/veryl/litex/run.sh` builds that script's LiteX firmware with these drivers.
 
-`RV32_CC=riscv32-none-elf-gcc tests/pathb-cg/cross.sh rv32` (and `rv32i`) runs the tests under `qemu-riscv32`, the drivers' too when
-the front end is built. The compiler has to have `rv32i`/`ilp32` libraries (newlib); CI has none, so it is run by hand.
+`RV32_CC=riscv32-none-elf-gcc tests/pathb-cg/cross.sh rv32` (and `rv32i`, `rv32f`, `rv32d`) runs the tests under `qemu-riscv32`,
+the drivers' too when the front end is built. The compiler has to have newlib and libstdc++ for the arch and ABI. CI runs all four
+with xPack's toolchain (`.github/workflows/rv32.yml`).
 
 ## Loops of vectors
 
@@ -338,34 +358,45 @@ Taken:
 
 - elements of 1, 2, 4 and 8 bytes, ints and floats. With two sizes in a loop the largest fills a vector and the others are in the low part of one:
   `char` or `short` to `int`, `int` to `double`, and back. Where no value of the loop needs more than 8 or 16 bits, the lanes have 1 or 2 bytes (below);
-- add, sub, mul (not of 64 bits), div of floats, and, or, xor, shifts by constants, neg, the conversions, comparisons (of 64-bit ints with `-Y`),
+- add, sub, mul (of 64 bits with `-Y`, below), div of floats, and, or, xor, shifts by constants, neg, the conversions, comparisons and signed right shifts (of 64-bit ints with `-Y`),
   the index itself as a value, several inductions;
 - `sqrt`, `fmin`, `fmax`, and `a < b ? a : b` of floats (below), and the smaller and larger of ints, also as `b ^ ((a ^ b) & -(a < b))`;
 - the reductions add, sub, and, or, xor (of floats with `-F`), the least and the greatest of ints; also under a condition;
-- a step of one element back, in a loop either way, and of two: one element of two is read, or both are read or written.
+- a step of one element back, in a loop either way, and of two: one element of two is read, or both are read or written;
+- with `-Y`, bytes at every second or third place (rgb24, a halved plane), at 8 pixels a step or more: a load shuffles the bytes it needs
+  out of 8 or 16 bytes at a time (`vpshufb`), none before the first or after the last byte that the loop reads. Stores are written only when every
+  byte of a step is stored, without an access of the same array in between. `tests/vectorize/stride.sh`.
 
 Left scalar, because the vectors would touch memory that the scalar loop does not:
 
 - a store under a condition with SSE2, unless the other way stores at the same address too. To write the old value back is a write that another
   thread, or a page that is only read, sees (QBE does it all the same: `tri` in its `vec-if.ssa`, `fguard` in `vec-fif.ssa`). The same for a load under a condition whose address is not read in any case. `-Y` has
   `vpmaskmov` for elements of 4 and 8 bytes;
-- a store at every other element (QBE writes the ones between back).
+- a store at every other element (QBE writes the ones between back), and at some bytes of each two or three.
 
-And because of a lesser worth: products and signed right shifts of 64 bits, calls, loops with a second exit, an outer loop, loads by an index from an array, floats to unsigned.
+And because of a lesser worth: products and signed right shifts of 64 bits without `-Y` (two lanes are no gain), calls, loops with a second exit, an outer loop, loads by an index from an array, floats to unsigned.
 A loop whose body has a check left (`pathb_check`) has a second exit.
+
+**64 bits (`-Y`).** AVX2 multiplies only the low 32 bits of each 64-bit lane: `vpmuludq` without a sign, `vpmuldq` with one. `vec.cpp`
+keeps a range for each 64-bit value too (`wide`: from the 32-bit values it was extended from, through sums, products, masks and shifts; all
+of them where it could wrap) and takes one of the two where both factors are in its 32 bits. Other products are three of `vpmuludq`, and a
+signed shift is a shift, an exclusive or and a subtraction. With `-Yq` (AVX-512 DQ and VL, at 32 bytes) those are `vpmullq` and `vpsraq`.
+`tests/vectorize/wide.sh` has factors that give another result with a wrong choice.
 
 **Lanes that are as small as the values.** C computes with `int` what pixels hold in a byte. `vec.cpp` keeps a range for each value (`Rng`): from the memory it was
 loaded from, through sums, products, shifts, minima and clamps. A loop over bytes and shorts whose results are the same in 16 bits (or 8) has lanes of that size, with memory
 elements that may be smaller still: 8 or 16 pixels in a vector in place of 4 or 8. A 3x3 dilation has lanes of bytes, a box blur of 16 bits. Two forms need the high half
-of a product, which `pmulhw` and `pmulhuw` give: `(x * c + r) >> k` with `k` from 16 on, and a division by a constant, whose 16-bit inverse is tried
+of a product, which `pmulhw` and `pmulhuw` give: `(x * c + r) >> k` with `k` from 16 on (and `x * y` of two values of 16 bits with the same sign, with
+no `r` below the high half: `tests/vectorize/mulh.c`), and a division by a constant, whose 16-bit inverse is tried
 for all of the dividend's values when it is chosen. SSE2 has the smaller and larger only of unsigned bytes and signed shorts; for the other two a comparison and masks do.
 
 **Floats.** `fpmath.cpp` runs before the other passes. A comparison of floats whose outcome the ranges of both sides say is a constant, so the check that a
 float fits its integer goes away behind a clamp, and no longer is a second exit. With `-M` `sqrt`, `fmin` and `fmax` (and the `f` ones) are instructions: `sqrt` where its argument cannot be
-below 0, since else it sets `errno` (`-Me`: everywhere), `fmin` and `fmax` where one argument cannot be a NaN, which is what `minps` gives back. A module that defines one of
+below 0, since else it sets `errno` (`-Me`: everywhere), `fmin` and `fmax` where one argument cannot be a NaN (a converted integer, or a
+quotient of finite numbers by what is never 0), which is what `minps` gives back. A module that defines one of
 those names itself is compiled without `-M` (`scripts/pathb-ssa-build`).
 
-**Overlap.** Up to 8 pairs of arrays are compared before the loop. Accesses to one array at several distances (`x - 3` to `x + 3`) are one range.
+**Overlap.** Up to 160 pairs of arrays are compared before the loop, and a loop has up to 256 accesses (a window of 11 x 11 of two planes). Accesses to one array at several distances (`x - 3` to `x + 3`) are one range.
 
 Milliseconds for a gray 1080p frame on one thread (Ice Lake server, a shared machine), the C programs of `scripts/vision_host.py`; the pixels are the same in all columns, and gcc's options are `-O3 -march=native` with
 vectors of 64 bytes:
@@ -402,7 +433,7 @@ The last two read computed places in loops that stay scalar.
 such values (`n < 256 ? n : 256`). `gvn` only removes a check that was made before, so a table of 1920 read in a loop to 1920 kept its
 check, which is a second way out of the loop for the vectorizer. What cannot be shown stays; `tests/pathb-cg/bounds.c` runs both kinds.
 
-The vectorizer compares two arrays in C where they could overlap, at most 8 pairs a loop. Two local arrays, or a local array and a
+The vectorizer compares two arrays in C where they could overlap, at most 32 pairs a loop. Two local arrays, or a local array and a
 symbol's, need no comparison (`object`, `vec.cpp`): nothing else is known to be apart.
 
 `slp.cpp` does the same without a loop: four stores of 4 bytes side by side, or two of 8, whose values come from the same operations of loads side by side,
@@ -472,6 +503,7 @@ What the drivers make of GCC's options, `nfcc` and `nfcxx` alike (`scripts/pathb
 |---|---|
 | `-ftree-vectorize`, `-fno-tree-vectorize` | `-V` (the default), without |
 | `-mavx2`, `-mavx512*`, a `-march=` with AVX2 (`haswell`, `x86-64-v3`, `znver3`, ..., and `native` where this processor has it) | `-Y`. There are no 64-byte vectors |
+| with AVX2, `-mavx512dq -mavx512vl`, or a `-march=` with them (`x86-64-v4`, `icelake-server`, `znver4`, ..., and `native`); `-mno-avx512f`, `-dq` or `-vl` against it | `-Yq` |
 | `-mno-avx2`, `-mno-avx`, `-mprefer-vector-width=128` | without `-Y`; the first two also against a later `-march=` |
 | `-fassociative-math` | `-F` |
 | `-ffast-math`, `-funsafe-math-optimizations` | `nfcxx`: `-F`, and the first `-Me`. `nfcc` gives such a unit to gcc |

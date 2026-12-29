@@ -214,6 +214,48 @@ bool post(const SourceBuffer &buf, size_t at, const char *entity, Diagnostic &d)
     return word == "npos" || (word.size() > 6 && word.compare(word.size() - 6, 6, "::npos") == 0);
   }
   if (c == "fuchsia-default-arguments-calls") {
+    if (e.compare(0, 5, "list;") == 0) {
+      const std::vector<std::string> p = split(e);
+      /* The `{` or `(` before `i`, else `i` itself. */
+      auto open_before = [&](size_t i) {
+        size_t q = i;
+        while (q > 0 && isspace((unsigned char)buf.text[q - 1])) --q;
+        return q > 0 && (buf.text[q - 1] == '{' || buf.text[q - 1] == '(') ? q - 1 : i;
+      };
+      bool explicit_cast = false, temporary = false, braced = false;
+      for (size_t k = 2; k < p.size(); ++k) {
+        explicit_cast |= p[k] == "x";
+        temporary |= p[k] == "t";
+        braced |= p[k] == "b";
+      }
+      const int lists = atoi(p[1].c_str());
+      size_t i = at;
+      for (int k = 0; k < lists; ++k) {
+        size_t q = i;
+        /* `{Arg{1}}`: past the element's written type. */
+        while (k > 0 && q > 0 && isspace((unsigned char)buf.text[q - 1])) --q;
+        while (k > 0 && q > 0 && (ident_char(buf.text[q - 1]) || buf.text[q - 1] == ':')) --q;
+        i = open_before(q);
+      }
+      const bool named = explicit_cast || !temporary;
+      if (lists == 0 && (named || braced)) i = open_before(i);
+      if (named && (buf.text[i] == '{' || buf.text[i] == '(')) {
+        size_t q = i;
+        while (q > 0 && isspace((unsigned char)buf.text[q - 1])) --q;
+        const size_t name_end = q;
+        int angle = 0;
+        while (q > 0) {
+          const char ch = buf.text[q - 1];
+          if (ch == '>') ++angle;
+          else if (ch == '<' && angle > 0) --angle;
+          else if (!ident_char(ch) && ch != ':' && angle == 0) break;
+          --q;
+        }
+        if (q < name_end && buf.text.compare(q, name_end - q, "return") != 0) i = q;
+      }
+      if (i != at) move_to(buf, i, d);
+      return true;
+    }
     if (buf.text.compare(at, 4, "new ") == 0) {
       size_t i = at + 4;
       while (i < buf.text.size() && isspace((unsigned char)buf.text[i])) ++i;
@@ -224,6 +266,32 @@ bool post(const SourceBuffer &buf, size_t at, const char *entity, Diagnostic &d)
       size_t i = at + 6;
       while (i < buf.text.size() && isspace((unsigned char)buf.text[i])) ++i;
       move_to(buf, i, d);
+      return true;
+    }
+    /* `T(x)` in a braced list is reported at T, not at its `(`. */
+    if (buf.text[at] == '(' || buf.text[at] == '{') {
+      size_t i = at;
+      const size_t open = i;
+      int angle = 0;
+      while (i > 0) {
+        const char p = buf.text[i - 1];
+        if (p == '>') ++angle;
+        else if (p == '<' && angle > 0) --angle;
+        else if (!ident_char(p) && p != ':' && angle == 0) break;
+        --i;
+      }
+      if (i < open) {
+        size_t b = i;
+        while (b > 0 && isspace((unsigned char)buf.text[b - 1])) --b;
+        bool element = b > 0 && buf.text[b - 1] == ',';
+        if (b > 0 && buf.text[b - 1] == '{') {
+          /* The first element: `= {T(x)`, not a block's first statement. */
+          size_t q = b - 1;
+          while (q > 0 && isspace((unsigned char)buf.text[q - 1])) --q;
+          element = q > 0 && buf.text[q - 1] == '=';
+        }
+        if (element) move_to(buf, i, d);
+      }
       return true;
     }
     /* `T v = x;` converts at x, not at v. */
@@ -272,7 +340,42 @@ bool post(const SourceBuffer &buf, size_t at, const char *entity, Diagnostic &d)
     }
     return true;
   }
+  if (c == "llvmlibc-callee-namespace" && e == "funcref") {
+    /* From the variable's name to the function's, after its `=` or `{`. */
+    const size_t quote = d.message.find('\'', 1);
+    const std::string name = d.message.substr(1, quote - 1);
+    for (size_t i = buf.text.find_first_of("={", at); i != std::string::npos;
+         i = buf.text.find(name, i + 1)) {
+      if (buf.text.compare(i, name.size(), name) == 0 && !ident_char(buf.text[i - 1]) &&
+          (i + name.size() >= buf.text.size() || !ident_char(buf.text[i + name.size()]))) {
+        /* A qualified name starts at its first part. */
+        while (i > 0 && (ident_char(buf.text[i - 1]) || buf.text[i - 1] == ':')) --i;
+        move_to(buf, i, d);
+        return true;
+      }
+    }
+    return false;
+  }
+  if (c == "llvmlibc-callee-namespace" && e == "udl") {
+    /* From the literal to its suffix, where clang has the call. */
+    size_t i = at;
+    const size_t quote = buf.text.find_first_of("\"'", i);
+    if (i < buf.text.size() && !isdigit((unsigned char)buf.text[i]) && quote != std::string::npos) {
+      const char q = buf.text[quote];
+      for (i = quote + 1; i < buf.text.size() && buf.text[i] != q; ++i) {
+        if (buf.text[i] == '\\') ++i;
+      }
+      ++i;
+    } else {
+      while (i < buf.text.size() && buf.text[i] != '_') ++i;
+    }
+    if (i < buf.text.size()) move_to(buf, i, d);
+    return true;
+  }
   if (c == "llvmlibc-callee-namespace" && e == "callee") {
+    /* `errno` and the like: a system macro's own call, which clang leaves. */
+    if (d.message.compare(1, 2, "__") == 0 && d.message.compare(1, 9, "__invoke'") != 0 &&
+        buf.text.compare(at, 2, "__") != 0) return false;
     /* A namespace the file itself names as LIBC_NAMESPACE is fine. */
     /* Cached: this runs once per call in the file. */
     static std::string seen, ns;
@@ -614,6 +717,13 @@ void check_scopes(const TokenPass &pass) {
         pass.report(k[at], "llvmlibc-implementation-in-namespace",
                     "declaration must be enclosed within the 'LIBC_NAMESPACE_DECL' namespace");
       }
+    }
+    if (impl && stack.empty() && t.text == "using" && i + 2 < k.size() && k[i + 1].text == "namespace") {
+      /* At the last name of `a::b`. */
+      size_t name = i + 2;
+      while (name + 1 < k.size() && k[name + 1].kind != EDG_TOK_SEMI) ++name;
+      pass.report(k[name], "llvmlibc-implementation-in-namespace",
+                  "declaration must be enclosed within the 'LIBC_NAMESPACE_DECL' namespace");
     }
     if (t.text == "namespace" && !(i > 0 && k[i - 1].text == "using")) {
       size_t j = i + 1;

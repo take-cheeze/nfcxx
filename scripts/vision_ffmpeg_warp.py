@@ -128,6 +128,8 @@ def _cubic(d, a=-.60):
 def _perspective(f, o):
     if o.get("eval", "init") not in ("init", "0"):
         raise ValueError("perspective: eval=frame")
+    if min(n for size, _ in _sizes(f) for n in size) < 2:
+        raise ValueError("perspective: a plane of one row or column")
     env = {"W": f.w, "H": f.h}
     r = [[evaluate("perspective", o.get(f"{k}{i}", d), env, ("in", "on")) for k, d in zip("xy", ds)] for i, ds in enumerate((("0", "0"), ("W", "0"), ("0", "H"), ("W", "H")))]
     w, h = f.w, f.h

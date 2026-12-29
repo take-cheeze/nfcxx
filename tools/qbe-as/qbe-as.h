@@ -11,7 +11,7 @@
 #include <vector>
 
 
-enum class Arch : uint8_t { X86_64, I386, ARM64, RISCV64 };
+enum class Arch : uint8_t { X86_64, I386, ARM64, RISCV64, RISCV32 };
 enum class Format : uint8_t { ELF, COFF, MACHO };
 #if defined(__aarch64__)
 constexpr Arch HOST_ARCH = Arch::ARM64;
@@ -180,7 +180,10 @@ struct Asm {
 	bool relax_relocs = true, noexecstack = false;
 	bool compact_frames = true; // Mach-O: a function whose frame __compact_unwind can say has no entry in __eh_frame
 	bool rvc = false; // riscv64: compressed instructions, and a linker that relaxes (as cc -c has it)
-	bool elf32() const { return arch == Arch::I386; }
+	bool riscv() const { return arch == Arch::RISCV64 || arch == Arch::RISCV32; }
+	bool elf32() const { return arch == Arch::I386 || arch == Arch::RISCV32; }
+	unsigned float_abi = 0; // riscv32: -mabi=, as e_flags has it (2 ilp32f, 4 ilp32d)
+	unsigned used = 0;      // riscv32: the extensions whose instructions were seen (1 M, 2 A, 4 F, 8 D), for the attributes
 	bool x86() const { return arch == Arch::X86_64 || arch == Arch::I386; }
 	int address_size() const { return elf32() ? 4 : 8; }
 
@@ -320,7 +323,7 @@ struct Asm {
 		int cc = 0;
 		Value v;
 	} branched;
-	bool i386() const { return elf32(); }
+	bool i386() const { return arch == Arch::I386; }
 	bool small = false; // after .code16gcc
 	bool code16() const { return small; }
 	bool clang() const { return format == Format::MACHO; }
@@ -406,6 +409,7 @@ uint32_t arm64_reloc(uint8_t type); // the ELF relocation of an RType
 int arm64_dwarf_register(std::string_view name); // or -1
 
 const char *riscv_arch(bool rvc, bool rvv);
+std::string riscv32_arch(unsigned used);
 uint32_t riscv_reloc(uint8_t type);
 int riscv_dwarf_register(std::string_view n); // -1: none
 bool riscv_relaxable(uint8_t type); // the linker may change the instruction

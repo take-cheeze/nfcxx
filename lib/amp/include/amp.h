@@ -16,6 +16,12 @@
 #include <strings.h>
 #undef index
 
+#ifndef NFCXX_SYCL_CACHED_HEAP
+#define NFCXX_SYCL_CACHED_HEAP  // the host reads kernels' results out of the heap (rt_vulkan.hpp)
+#endif
+#ifndef NFCXX_SYCL_DEVICE_DATA
+#define NFCXX_SYCL_DEVICE_DATA  // views' and arrays' data in device memory (rt_vulkan.hpp)
+#endif
 #include <sycl/sycl.hpp>
 
 #include <algorithm>
@@ -338,7 +344,7 @@ namespace details {
 
 struct source {
   char *host = nullptr;      // the program's memory, or `owned_mem`
-  char *dev = nullptr;       // USM shadow: what kernels address
+  char *dev = nullptr;       // the shadow kernels address: device memory, which the host does not follow (or USM)
   size_t bytes = 0;
   bool owned = false;        // no program memory under it: nothing to write back when it dies
   bool host_valid = true;    // the host copy has the latest data
@@ -358,9 +364,47 @@ inline runtime &rt() { static runtime *r = new runtime; return *r; }
 inline bool &in_kernel() { static thread_local bool b = false; return b; }
 inline sycl::device accelerator_device() { return rt().queue.get_device(); }
 
+// The memory of the shadows. A backend without device memory of its own takes USM, which the host copies directly.
+inline char *device_new(size_t bytes) {
+#ifdef NFCXX_SYCL_VULKAN
+  return static_cast<char *>(sycl::detail::backend_device_alloc(bytes));
+#else
+  return static_cast<char *>(sycl::malloc_shared(bytes ? bytes : 1, rt().queue));
+#endif
+}
+inline void device_delete(char *p) {
+#ifdef NFCXX_SYCL_VULKAN
+  sycl::detail::backend_device_free(p);
+#else
+  sycl::free(p, rt().queue);
+#endif
+}
+inline void to_device(char *dev, const void *host, size_t bytes) {
+#ifdef NFCXX_SYCL_VULKAN
+  sycl::detail::backend_device_write(dev, host, bytes);
+#else
+  std::memcpy(dev, host, bytes);
+#endif
+}
+// a mirror, which only the launch that follows reads
+inline void to_device_at_launch(char *dev, const void *host, size_t bytes) {
+#ifdef NFCXX_SYCL_VULKAN
+  sycl::detail::backend_device_write_at_launch(dev, host, bytes);
+#else
+  std::memcpy(dev, host, bytes);
+#endif
+}
+inline void from_device(void *host, const char *dev, size_t bytes) {
+#ifdef NFCXX_SYCL_VULKAN
+  sycl::detail::backend_device_read(host, dev, bytes);
+#else
+  std::memcpy(host, dev, bytes);
+#endif
+}
+
 inline void download(source *s) {
   if (!s->host_valid) {
-    std::memcpy(s->host, s->dev, s->bytes);
+    from_device(s->host, s->dev, s->bytes);
     s->host_valid = true;
   }
 }
@@ -376,7 +420,7 @@ inline source *new_source(void *host, size_t bytes) {
     s->owned_mem.resize(bytes);
     s->host = s->owned_mem.data();
   }
-  s->dev = static_cast<char *>(sycl::malloc_shared(bytes ? bytes : 1, r.queue));
+  s->dev = device_new(bytes);
   if (!s->dev) throw out_of_memory("amp: out of accelerator memory");
   r.sources.push_back(s);
   return s;
@@ -415,7 +459,7 @@ inline void release(source *s) {
   if (--s->refs) return;
   if (!s->owned) download(s);
   r.sources.erase(std::find(r.sources.begin(), r.sources.end(), s));
-  sycl::free(s->dev, r.queue);
+  device_delete(s->dev);
   delete s;
 }
 
@@ -445,10 +489,10 @@ class launch {
         for (const auto &c : copies)
           if (c.first == a.first) copy = c.second;
         if (!copy) {
-          copy = static_cast<char *>(sycl::malloc_shared(a.second, r.queue));
+          copy = device_new(a.second);
           if (!copy) throw out_of_memory("amp: out of accelerator memory");
           mirrors_.push_back(copy);
-          std::memcpy(copy, a.first, a.second);
+          pending_.push_back({copy, a});
           copies.push_back({a.first, copy});
           scan(a.first, a.second);
         }
@@ -457,10 +501,11 @@ class launch {
         break;
       }
     }
+    for (const auto &m : pending_) to_device_at_launch(m.first, m.second.first, m.second.second);
     scan(bytes, size);
     for (source *s : used_) {
       if (!s->dev_valid) {
-        std::memcpy(s->dev, s->host, s->bytes);
+        to_device(s->dev, s->host, s->bytes);
         s->dev_valid = true;
       }
       s->host_valid = false;
@@ -468,12 +513,13 @@ class launch {
   }
   launch(const launch &) = delete;
   ~launch() {
-    for (char *m : mirrors_) sycl::free(m, rt().queue);
+    for (char *m : mirrors_) device_delete(m);
   }
 
  private:
   std::vector<source *> used_;
   std::vector<char *> mirrors_;
+  std::vector<std::pair<char *, std::pair<const char *, size_t>>> pending_;  // a mirror, and the object it copies
   void scan(const char *bytes, size_t size) {
     for (size_t off = 0; off + sizeof(char *) <= size; off += sizeof(char *)) {
       char *p;
@@ -1044,17 +1090,49 @@ inline float atomic_exchange(float *p, float v) { return sycl::atomic_ref<float>
 
 // ------------------------------------------------------------------------------------------------ math
 
+// Vulkan promises only an absolute accuracy for log near 1 and for sinh and tanh near 0 (lavapipe: sinh(1e-30) is -3e-8),
+// and has no expm1 or log1p: those ranges are computed here.
+namespace details {
+// log(1 + t) for -0.5 <= t <= 0.5, as 2 atanh(t / (2 + t))
+inline float lg1p(float t) {
+  const float s = t / (2.0f + t), z = s * s;
+  return s * (2.0f + z * (0.666666667f + z * (0.4f + z * (0.285714286f + z * (0.222222222f + z * (0.181818182f +
+         z * (0.153846154f + z * 0.133333333f)))))));
+}
+inline bool near_one(float x) restrict(amp) { return x >= 0.5f && x <= 2.0f; }
+inline float log_(float x) restrict(amp) { return near_one(x) ? lg1p(x - 1.0f) : sycl::log(x); }
+inline float log2_(float x) restrict(amp) { return near_one(x) ? lg1p(x - 1.0f) * 1.44269504f : sycl::log2(x); }
+inline float log1p_(float x) restrict(amp) { return x >= -0.5f && x <= 1.0f ? lg1p(x) : sycl::log(1.0f + x); }
+inline float expm1_(float x) restrict(amp) {
+  if (!(sycl::fabs(x) < 0.5f)) return sycl::exp(x) - 1.0f;
+  return x * (1.0f + x * (0.5f + x * (0.166666667f + x * (0.0416666667f + x * (0.00833333333f + x * (0.00138888889f +
+         x * (0.000198412698f + x * 0.0000248015873f)))))));
+}
+inline float sinh_(float x) restrict(amp) {
+  if (!(sycl::fabs(x) < 0.5f)) return sycl::sinh(x);
+  const float z = x * x;
+  return x + x * z * (0.166666667f + z * (0.00833333333f + z * (0.000198412698f + z * 0.00000275573192f)));
+}
+inline float tanh_(float x) restrict(amp) {
+  if (!(sycl::fabs(x) < 0.5f)) return sycl::tanh(x);
+  const float e = expm1_(2.0f * x);
+  return e / (e + 2.0f);
+}
+}  // namespace details
+
 // the float functions of <amp_math.h>; both namespaces give the same results here
 #define NFCXX_AMP_MATH1(n) \
   inline float n(float x) restrict(amp) { return sycl::n(x); } inline float n##f(float x) restrict(amp) { return sycl::n(x); }
+#define NFCXX_AMP_MATH_OWN(n) \
+  inline float n(float x) restrict(amp) { return details::n##_(x); } inline float n##f(float x) restrict(amp) { return n(x); }
 #define NFCXX_AMP_MATH2(n) \
   inline float n(float x, float y) restrict(amp) { return sycl::n(x, y); } \
   inline float n##f(float x, float y) restrict(amp) { return sycl::n(x, y); }
 #define NFCXX_AMP_MATH                                                                                       \
   NFCXX_AMP_MATH1(sqrt) NFCXX_AMP_MATH1(rsqrt) NFCXX_AMP_MATH1(exp) NFCXX_AMP_MATH1(exp2)                   \
-  NFCXX_AMP_MATH1(log) NFCXX_AMP_MATH1(log2) NFCXX_AMP_MATH1(sin) NFCXX_AMP_MATH1(cos)                      \
+  NFCXX_AMP_MATH_OWN(log) NFCXX_AMP_MATH_OWN(log2) NFCXX_AMP_MATH1(sin) NFCXX_AMP_MATH1(cos)                      \
   NFCXX_AMP_MATH1(tan) NFCXX_AMP_MATH1(asin) NFCXX_AMP_MATH1(acos) NFCXX_AMP_MATH1(atan)                    \
-  NFCXX_AMP_MATH1(sinh) NFCXX_AMP_MATH1(cosh) NFCXX_AMP_MATH1(tanh) NFCXX_AMP_MATH1(fabs)                   \
+  NFCXX_AMP_MATH_OWN(sinh) NFCXX_AMP_MATH1(cosh) NFCXX_AMP_MATH_OWN(tanh) NFCXX_AMP_MATH1(fabs)                   \
   NFCXX_AMP_MATH1(floor) NFCXX_AMP_MATH1(ceil) NFCXX_AMP_MATH1(round) NFCXX_AMP_MATH1(trunc)                \
   NFCXX_AMP_MATH2(pow) NFCXX_AMP_MATH2(atan2) NFCXX_AMP_MATH2(fmod) NFCXX_AMP_MATH2(fmin)                   \
   NFCXX_AMP_MATH2(fmax)
@@ -1062,6 +1140,7 @@ namespace fast_math { NFCXX_AMP_MATH }
 namespace precise_math { NFCXX_AMP_MATH }
 #undef NFCXX_AMP_MATH
 #undef NFCXX_AMP_MATH1
+#undef NFCXX_AMP_MATH_OWN
 #undef NFCXX_AMP_MATH2
 
 // ------------------------------------------------------------------------------------------------ direct3d intrinsics

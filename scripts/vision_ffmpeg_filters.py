@@ -34,6 +34,17 @@ def pads(name, args):
         if "grid" in o:
             n = math.prod(_grid(o["grid"]))
         return (1, n) if name == "split" else (n, 1)
+    if name == "concat":
+        o = options(name, args, ["n", "v", "a", "unsafe"])
+        if o.get("v", "1") != "1" or o.get("a", "0") != "0":
+            raise ValueError("concat: of one video and no sound")
+        return int(number(o.get("n", "2"))), 1
+    if name == "interleave":
+        o = options(name, args, ["nb_inputs/n"])
+        return int(number(o.get("nb_inputs", "2"))), 1
+    if name == "streamselect":
+        o = options(name, args, ["inputs", "map"])
+        return int(number(o.get("inputs", "2"))), len(o.get("map", "").split())
     if name == "mergeplanes":
         o = options(name, args, FILTERS[name][1])
         return max(s for s, _ in _mapping(o)) + 1, 1
@@ -45,8 +56,8 @@ def pads(name, args):
         return 1 + (options(name, args, FILTERS[name][1]).get("guidance", "off") in ("on", "1")), 1
     if name == "scale2ref":
         return 2, 2
-    return {"blend": 2, "lut2": 2, "overlay": 2, "maskedthreshold": 2, "maskedmin": 3, "maskedmax": 3, "maskedmerge": 3, "threshold": 4, "maskedclamp": 3,
-            "framepack": 2, "alphamerge": 2, "premultiply": 2, "unpremultiply": 2, "displace": 3, "haldclut": 2, "morpho": 2, "varblur": 2}.get(name, 1), 1
+    return {"xfade": 2, "blend": 2, "lut2": 2, "overlay": 2, "maskedthreshold": 2, "maskedmin": 3, "maskedmax": 3, "maskedmerge": 3, "threshold": 4, "maskedclamp": 3,
+            "framepack": 2, "freezeframes": 2, "alphamerge": 2, "premultiply": 2, "unpremultiply": 2, "displace": 3, "remap": 3, "haldclut": 2, "morpho": 2, "varblur": 2, "midequalizer": 2}.get(name, 1), 1
 
 
 def evaluate(name, text, env, never=()):
@@ -739,6 +750,34 @@ def _il(f, o):
             f.on([p], "il", mode=mode, swap=int(swap))
 
 
+_PP = {"lb": "linblenddeint", "li": "linipoldeint", "ci": "cubicipoldeint", "md": "mediandeint", "fd": "ffmpegdeint", "l5": "lowpass5"}
+
+
+def _pp(f, o):
+    """The deinterlacers of libpostproc, as in "li", "fd|y" (not on the chroma) or "md|n" (not on the luma)."""
+    text = o.get("subfilters", "de")
+    chosen = [set(), set()]  # on the luma, on the chroma
+    for token in filter(None, re.split("[,/]", text)):
+        name, *options = [t for t in re.split("[|:]", token) if t]
+        on, name = not name.startswith("-"), name.removeprefix("-")
+        kind = next((k for k, long in _PP.items() if name in (k, long)), None)
+        if kind is None or not set(options) <= {"a", "autoq", "c", "chrom", "y", "nochrom", "n", "noluma"}:
+            raise ValueError(f"subfilters={text}: of libpostproc only the deinterlacers ({', '.join(_PP)}) are supported")
+        for k, off in enumerate((("n", "noluma"), ("y", "nochrom"))):
+            chosen[k].discard(kind)
+            if on and not set(options) & set(off):
+                chosen[k].add(kind)
+    if max(map(len, chosen)) > 1:
+        raise ValueError(f"subfilters={text}: one deinterlacer at a time")
+    if f.h < 16 or f.h % (1 << f.sub[-1][1]):
+        raise ValueError(f"{f.h} rows of {f.fmt}: fewer than 16, or a last row of the chroma that is not written")
+    for p in range(len(f.sub)):
+        for kind in chosen[p > 0]:
+            if kind == "l5" and p and ((f.w + 7) // 8 * 8 >> f.sub[p][0]) % 8:
+                raise ValueError(f"lowpass5 of {f.fmt} {f.w} wide: the buffers of the chroma columns overlap")
+            f.on([p], "pp", kind=kind)
+
+
 def _drawn(f, o, name):
     """x, y, w, h and the thickness: each may depend on the others, so they are worked out six times."""
     sw, sh = f.sub[-1]
@@ -1111,21 +1150,36 @@ def _xstack(fs, o):
 
 
 def _overlay(fs, o):
-    """Of frames without alpha, which ffmpeg gives one that is opaque."""
-    _alike(fs, False)
+    """An overlay with alpha is blended as vf_overlay.c blends it on a main image without (its x86 rows give the same);
+    of one without alpha, which ffmpeg gives one that is opaque, the pixels replace the main image's."""
     f, g = fs
     wants = {"yuv420": "yuv420p", "yuv422": "yuv422p", "yuv444": "yuv444p", "gbrp": "gbrp"}
-    if o.get("format", "yuv420") not in wants or wants[o.get("format", "yuv420")] != f.fmt:
-        raise ValueError(f"format={o.get('format', 'yuv420')} would convert {f.fmt}")
-    if o.get("alpha", "straight") not in ("straight", "0"):
-        raise ValueError("alpha=premultiplied")
+    want = o.get("format", "yuv420")
+    packed = want == "rgb" and f.fmt in ("rgb24", "bgr24")
+    if not packed and (want not in wants or wants[want] != f.fmt):
+        raise ValueError(f"format={want} would convert {f.fmt}")
+    alpha = RGBA4 if packed else ({"gbrp": "gbrap"}.get(f.fmt, "yuva" + f.fmt[3:]),)
+    if g.fmt not in (f.fmt, *alpha):
+        raise ValueError(f"the inputs are {f.fmt} and {g.fmt}")
+    premultiplied = {"straight": False, "0": False, "premultiplied": True, "1": True}.get(o.get("alpha", "straight"))
+    if premultiplied is None:
+        raise ValueError(f"alpha={o['alpha']}")
     sw, sh = f.sub[-1]
     env = {"main_w": f.w, "W": f.w, "main_h": f.h, "H": f.h, "overlay_w": g.w, "w": g.w, "overlay_h": g.h, "h": g.h, "hsub": 1 << sw, "vsub": 1 << sh, "x": math.nan, "y": math.nan}
     for k in "xyx":
         env[k] = evaluate("overlay", o.get(k, "0"), env, ("n", "t", "pos"))
     x, y = whole(env["x"], "x") >> sw << sw, whole(env["y"], "y") >> sh << sh
+    for h in fs:
+        h.flush()
     for p, (a, b) in enumerate(f.sub):
-        _both(fs, "overlay", p, x=x >> a, y=y >> b)
+        if g.fmt == f.fmt:
+            _both(fs, "overlay", p, x=x >> a, y=y >> b)
+        else:
+            out = f._name()
+            q, qa = (g.comps.index(f.comps[p]), g.comps.index("a")) if packed else (p, 3)
+            kind = 3 if packed else 2 if p and f.fmt != "gbrp" else 1
+            f._node("alphaover", [f.names[p], g.names[q], g.names[qa]], [out], x=x >> a, y=y >> b, sub=[b, a], premultiplied=kind * premultiplied)
+            f.names[p] = out
     return f
 
 
@@ -1429,6 +1483,7 @@ FILTERS = {
     "mergeplanes": (ALL, ["mapping", "format", *(f"map{i}{k}" for i in range(4) for k in "sp")], _mergeplanes),
     "field": (ALL, ["type"], one(_field)),
     "il": (ALL, ["luma_mode/l", "chroma_mode/c", "alpha_mode/a", "luma_swap/ls", "chroma_swap/cs", "alpha_swap/as"], one(_il)),
+    "pp": (("gray", "yuv420p", "yuv422p", "yuv444p", "yuv440p", "gbrp"), ["subfilters"], one(_pp)),
     "drawbox": ((*P4, "rgb24", "bgr24"), _DRAW, one(_draw("drawbox"))),
     "drawgrid": ((*P4, "rgb24", "bgr24"), _DRAW, one(_draw("drawgrid"))),
     "hue": (P4, ["h", "s", "H", "b"], one(_hue)),
@@ -1441,7 +1496,7 @@ FILTERS = {
     "split": ((*ALL, *ALPHA, "bgr0"), ["outputs"], one(_split)),
     "hstack": ((*ALL, *ALPHA), ["inputs", "shortest"], _hstack), "vstack": ((*ALL, *ALPHA), ["inputs", "shortest"], _vstack),
     "xstack": (ALL, ["inputs", "layout", "grid", "shortest", "fill"], _xstack),
-    "overlay": (ALL, ["x", "y", "eof_action", "eval", "shortest", "format", "repeatlast", "alpha"], _overlay),
+    "overlay": ((*ALL, *YUVA, "gbrap", *RGBA4), ["x", "y", "eof_action", "eval", "shortest", "format", "repeatlast", "alpha"], _overlay),
     "blend": (PLANAR, [*(f"c{i}_mode" for i in range(4)), "all_mode", *(f"c{i}_expr" for i in range(4)), "all_expr", *(f"c{i}_opacity" for i in range(4)), "all_opacity",
                        "eof_action", "shortest", "repeatlast"], _blend),
     "lut2": (PLANAR, ["c0", "c1", "c2", "c3", "d", "eof_action", "shortest", "repeatlast"], _lut2),

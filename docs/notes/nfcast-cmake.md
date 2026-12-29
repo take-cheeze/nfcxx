@@ -179,7 +179,7 @@ Inside `cmake_language(CALL execute_process ...)` the process is run to its end 
 | Text and lists | `string` (`APPEND`, `PREPEND`, `CONCAT`, `JOIN`, `LENGTH`, `SUBSTRING`, `FIND`, `REPLACE`, `TOLOWER`, `TOUPPER`, `STRIP`, `REPEAT`, `COMPARE`, `REGEX MATCH/MATCHALL/REPLACE`, `ASCII`, `HEX`, `MAKE_C_IDENTIFIER`, `GENEX_STRIP`, `CONFIGURE`, `JSON` (`GET`, `TYPE`, `LENGTH`, `MEMBER`, `EQUAL`, `ERROR_VARIABLE`, read with `nfcpoly::Json`), `MD5`/`SHA*`, `TIMESTAMP`), `list` (every subcommand, including `SORT`, `FILTER`, `TRANSFORM`), `cmake_parse_arguments` (also `PARSE_ARGV`), `separate_arguments` |
 | Flow | `if`, `foreach` (`RANGE`, `IN LISTS/ITEMS/ZIP_LISTS`), `while`, `break`, `continue`, `function`, `macro`, `block`, `return`, `include`, `add_subdirectory`, `cmake_language` (`CALL`, `EVAL CODE`, `GET_MESSAGE_LOG_LEVEL`), `cmake_minimum_required`, `cmake_policy`, `project` |
 | Properties | `set_property`, `get_property`, `define_property`, `get_cmake_property`, `set/get_target_property`, `set/get_directory_property`, `set_source_files_properties`, `get_source_file_property`, `set_tests_properties`, `get_test_property` |
-| Targets | `add_executable`, `add_library` (types, `ALIAS`, `IMPORTED`, `INTERFACE`), `add_custom_target`, `add_test`, `target_include_directories`, `target_compile_definitions`, `target_compile_options`, `target_compile_features`, `target_link_libraries`, `target_link_options`, `target_sources`, `include_directories`, `add_compile_definitions`, `add_compile_options`, `add_link_options`, `add_definitions`, `link_directories`, `link_libraries`, `target_precompile_headers` (as `-include`), `source_group` (no effect) |
+| Targets | `add_executable`, `add_library` (types, `ALIAS`, `IMPORTED`, `INTERFACE`), `add_custom_target`, `add_test`, `target_include_directories`, `target_compile_definitions`, `target_compile_options`, `target_compile_features`, `target_link_libraries`, `target_link_options`, `target_sources`, `include_directories`, `add_compile_definitions`, `add_compile_options`, `add_link_options`, `add_definitions`, `link_directories`, `link_libraries`, `target_precompile_headers` (a `.gch` per target and language with GCC, `-include` otherwise), `source_group` (no effect) |
 | Files | `file` (`READ`, `STRINGS`, `WRITE`, `APPEND`, `TOUCH`, `MAKE_DIRECTORY`, `CHMOD`, `CHMOD_RECURSE`, `REMOVE`, `REMOVE_RECURSE`, `GLOB`, `GLOB_RECURSE`, `RELATIVE_PATH`, `TO_CMAKE_PATH`, `REAL_PATH`, `CONFIGURE`, `SIZE`, `GENERATE`, `COPY`), `configure_file` (`#cmakedefine`, `#cmakedefine01`, `@ONLY`), `get_filename_component`, `find_program`, `find_path`, `find_file`, `find_library`, `site_name`, `cmake_host_system_information` |
 | Processes | `execute_process` (through the graph) |
 | Accepted, no effect | `enable_testing`, `enable_language`, `source_group` |
@@ -254,11 +254,16 @@ What it writes:
   - `install(TARGETS ... EXPORT name)` and `install(EXPORT name NAMESPACE ns DESTINATION d [FILE f])` write an export file
     under `CMakeFiles/Export` at generate time and install it. This is a simplified file, not CMake's: the targets are
     IMPORTED at the places their artifacts are installed, with their INTERFACE_* properties (INSTALL_INTERFACE is relative
-    to the prefix, BUILD_INTERFACE is left out). It has no `<name>-noconfig.cmake`, so the install of an export set
-    differs from CMake's by that file.
+    to the prefix, BUILD_INTERFACE is left out). The artifacts are named in one `<name>-<config>.cmake` beside it, as in
+    CMake.
   - `install(CODE "...")` is written to a script under the binary directory at generate time, and `install(SCRIPT f)`
     names a file; each runs as `cmake -P` when the install runs, with `CMAKE_INSTALL_PREFIX`, `CMAKE_INSTALL_CONFIG_NAME`
     and `CMAKE_INSTALL_COMPONENT` set. It is a separate cmake process, not this engine, and it does not see DESTDIR.
+  - RPATH is as CMake sets it. Installed programs and libraries have `INSTALL_RPATH` (with the directories of libraries
+    outside the project under `INSTALL_RPATH_USE_LINK_PATH`), honouring `BUILD_WITH_INSTALL_RPATH`, `SKIP_BUILD_RPATH`,
+    `CMAKE_SKIP_INSTALL_RPATH` and `CMAKE_SKIP_RPATH`. CMake rewrites the file's RPATH while installing; here a target
+    whose two differ is linked a second time (under `CMakeFiles/CMakeRelink.dir`, as part of `all`) and that file is
+    installed.
   - Not generated, and each fails the generate step with its name:
     RUNTIME_DEPENDENCY_SET, the RESOURCE group and NAMELINK_ONLY. The FRAMEWORK and BUNDLE
     groups install nothing off Apple, as in CMake, and fail the generate step on Apple hosts.
@@ -279,8 +284,8 @@ shared library, and `-isystem` for SYSTEM and imported include directories. Obje
 `target_link_libraries` are linked into the target that names them. Assembly sources are compiled, with the C compiler
 and `CMAKE_ASM_FLAGS`, in a project that enables `ASM`.
 
-Not yet: `cmake_install.cmake` (the install steps are written into build.ninja instead), a `cmake` command line
-(`-S`/`-B`, `--build`, `--install`, `-E`), and any other generator.
+Not yet: `cmake_install.cmake` (the install steps are written into build.ninja and `CMakeFiles/nfcast_install.sh`
+instead), and any other generator.
 
 Verified against real CMake 3.28.3: `3rd/edg` configures to the same five files (after path normalization), and `ninja -n all`
 plans the same 660 steps (642 compiles, 650 links including 9 archives) as CMake's own generator.
@@ -295,7 +300,7 @@ from the environment, as CMake reads it) runs before the compiler on compile lin
 Verified on abseil (`abseil-cpp` at 7ebc2f0, built in a scratch copy with stubs outside the repository: `file(GENERATE)` written
 as `file(WRITE)`, and shims for CTest and a few modules): configure and generate succeed, `ninja` builds all 253 steps, and the
 compile lines match `cmake -G Ninja` except that the compiler is spelled `c++` rather than `/usr/bin/c++`. The install tree
-matches CMake's file for file and permission for permission, except the export file (see above). The archives differ from
+matches CMake's file for file and permission for permission (the export files' text is simpler, see above). The archives differ from
 CMake's only in debug information, since the object code is the same. Configure and generate together take about 170 ms
 here, and CMake 3.28 about 500 ms on the same tree.
 
@@ -311,8 +316,49 @@ tree fails at `mk_errinfo` under node 18 in this environment, with the real buil
 
 The source trees of 44 nixpkgs packages that CMake 3.28.3 configures (with no options) were configured with both, and
 the compile commands they plan compared source by source, flags as a set (their order, the link commands' flags and the
-build itself are not compared). All 44 configure and 43 plan the same compile commands. The other one differs because
-precompiled headers are not built: each header is passed with `-include` instead.
+build itself are not compared). All 44 configure and plan the same compile commands.
+
+## The command line: `nfcxx cmake`
+
+`tools/cmake` builds `build/nfcmake` (`ninja -C tools/cmake`; `nfcxx cmake ...` does it on first use), which takes:
+
+| Form | What it does |
+| --- | --- |
+| `[-S src] [-B build] [-D var[:type]=v] [-U glob] [-C script] [-G Ninja] [--toolchain f] [--install-prefix d] [--fresh]`, or one path (a source or a build directory) | configures and generates, keeping the cache in `CMakeCache.txt`; `CFLAGS`, `CXXFLAGS`, `ASMFLAGS` and `LDFLAGS` seed the flags the first time |
+| `--build dir [-t target...] [-j N] [-v] [--clean-first] [--config c] [-- ninja arguments]` | runs ninja, which configures again first when a file the configure read has changed |
+| `--install dir [--prefix d] [--component c]` | installs what is built (`CMakeFiles/nfcast_install.sh`); it builds nothing, as CMake |
+| `-E <command>` | `echo`, `echo_append`, `copy`, `copy_if_different`, `copy_directory`, `make_directory`, `rm`, `remove`, `remove_directory`, `rename`, `touch`, `touch_nocreate`, `create_symlink`, `create_hardlink`, `cat`, `compare_files`, `chdir`, `env`, `sleep`, `time`, `true`, `false`, `tar` and the `*sum` commands (the last two by the host's tools) |
+| `[-D ...] -P script` | runs a script |
+
+`CMAKE_COMMAND` is this program, so custom commands, `ExternalProject` and `FetchContent` run it too. It runs every
+command in script order (`State::sequential`): the dependency graph infers conflicts from the arguments of a process,
+and a script like `ExternalProject`'s git clone steps touches more than its arguments name.
+
+`nfcxx ctest` is `build/nfctest`, a link to the same program. A directory with `enable_testing()` gets a
+`CTestTestfile.cmake` in CMake's format (CMake's `ctest` reads it too), and the build has a `test` target. It takes
+`-N`, `-R`, `-E`, `-L`, `-LE`, `-j`, `-V`, `-Q`, `-C`, `--test-dir`, `--output-on-failure`, `--stop-on-failure`,
+`--rerun-failed`, `--repeat`, `--timeout`, `--no-tests`, `--output-junit`, `--preset` and `--build-and-test`, and honours the usual test properties: the working
+directory, environment and its modifications, pass, fail and skip expressions, `WILL_FAIL`, `DISABLED`, `TIMEOUT`,
+`DEPENDS`, fixtures, `RESOURCE_LOCK`, `RUN_SERIAL`, `PROCESSORS`, `COST`, `LABELS` and `REQUIRED_FILES`.
+`gtest_discover_tests` works through `TEST_INCLUDE_FILES`. It does no dashboard steps (`-D`, `-S`, `-T`), keeps no
+timing data between runs to order parallel tests by.
+
+`find_package` searches find modules and package configuration files (with their version files) under CMake's prefixes.
+It reads the user package registry (nothing writes it: `export(PACKAGE)` does nothing), and takes no notice of
+`NO_CMAKE_FIND_ROOT_PATH`-style re-rooting. `install(EXPORT)` and `export()` write a main file and one
+`-<config>.cmake` file for the build type, simpler than CMake's.
+
+`-N` (no configure) and `-L`, `-LA`, `-LH`, `-LAH` list the cache. `--preset` and `--list-presets` read
+`CMakePresets.json` and `CMakeUserPresets.json` (`include`, `inherits`, `hidden`, `condition`, the macros): configure
+presets for `cmake`, build presets for `--build`, test presets for `ctest`. A build or test preset uses the options
+listed above that have an equivalent here; the others are ignored.
+
+Not there, and refused where asked for: other generators, `--workflow`, `--open`, the other `-E` commands. A toolchain file is included before the project's `CMakeLists.txt`
+rather than by `project()`.
+
+Where what is installed differs from CMake's: the text of an export set's files is simpler.
+
+`tests/nfcast-cmake/cli.sh` checks both; `CMAKE=cmake cli.sh cmake` holds the same expectations against CMake itself.
 
 ## Limitations
 
@@ -328,10 +374,8 @@ precompiled headers are not built: each header is passed with `-include` instead
   there: `export(PACKAGE)`, and
   `$<TARGET_PROPERTY>` beyond the plain property lookup. `$<C_COMPILER_ID:...>` and `$<CXX_COMPILER_ID:...>` are evaluated;
   other `$<..._COMPILER_ID>` and version genexes are not.
-- `find_package()` runs in module mode only: `Find<Pkg>.cmake` is searched on `CMAKE_MODULE_PATH` and included in the caller's
-  scope, then `<Pkg>_FOUND` decides. The `<Pkg>_FIND_*` variables are set as CMake sets them (REQUIRED, QUIETLY, VERSION,
-  VERSION_EXACT, COMPONENTS, REQUIRED_<comp>). Without a module the package is not found (`<Pkg>_FOUND` is 0; REQUIRED
-  fails, a non-QUIET call warns, with CMake's text). CONFIG mode (`<Pkg>Config.cmake`) is not searched.
+- `find_package()` searches as "The command line" describes: `Find<Pkg>.cmake` modules, then the package
+  configuration files. The `<Pkg>_FIND_*` variables are set as CMake sets them.
 - `find_library()` and `find_path()` search HINTS and PATHS, `CMAKE_LIBRARY_PATH` or `CMAKE_INCLUDE_PATH`, then the system
   prefixes (`CMAKE_SYSTEM_PREFIX_PATH`, else `/usr/local`, `/usr`, `/`) with the `lib/<arch>`, `lib64` and `lib` (or `include`)
   directories and PATH_SUFFIXES, and cache the result. Names are `lib<name>.so` then `lib<name>.a`, or the name itself when it
@@ -339,7 +383,8 @@ precompiled headers are not built: each header is passed with `-include` instead
   set once C or CXX is enabled, from the directories under `/usr/lib` (as CMake does on Linux).
 - Generator expressions are evaluated only by the Ninja generator, and only the forms listed under "Generating build files".
 - A command error ends its task (script mode), where a CMake project would go on to the next command.
-- Policies are accepted and, except CMP0128, ignored: the behaviour is that of CMake 3.28 with every policy NEW.
+- `cmake_policy()` records settings (`GET`, `PUSH` and `POP` answer as CMake does), but only CMP0128 changes anything:
+  the behaviour is otherwise that of CMake 3.28 with every policy NEW.
 - `break()` and `continue()` in a macro body leave only loops inside that macro.
 - Path inference is a heuristic (above): a process whose files are not visible in its arguments can run beside a command that
   uses them.
