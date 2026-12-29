@@ -1,18 +1,50 @@
 /-!
 The dump the Lean front end writes (`lean/LeanPathB/Export.lean`, read by `tools/lean/lean_lower.cpp`), for the
-first-order `Nat`/`Bool` fragment: its syntax as data, the text it is written as, and what it means.
+first-order fragment: its syntax as data, the text it is written as, and what it means.
 
 The meaning here is a definition, not a theorem about `lean_lower.cpp`: it says what the lowering, the code
-generator and the runtime are trusted to implement. It is deliberately narrow. A slot holds a natural number of any
-size, or nothing; reading a slot that holds nothing is stuck (`none`), as is running off the end of a list of
-operations, a switch with no matching arm, `(unreachable)`, and a call with the wrong number of arguments. So a
-result `some v` is only ever given to a run that reads what was written, and every arm of which ends in a `return`.
+generator and the runtime are trusted to implement. It is deliberately narrow. A slot holds a value or nothing;
+reading a slot that holds nothing is stuck (`none`), as is running off the end of a list of operations, a switch with
+no matching arm, `(unreachable)`, arithmetic on anything but numbers, a field a value does not have, and a call with
+the wrong number of arguments. So a result `some v` is only ever given to a run that reads what was written, and
+every arm of which ends in a `return`.
+
+A value is a tree: a natural number of any size, a constructor with its fields, or a closure. A constructor without
+fields is the number of its index, as the runtime has it. Nothing is said about where a value lives: the dump of this
+fragment has no reference counts and no updates in place (the lowering adds the counts), so sharing cannot be seen.
 
 Functions outside the fragment are not modelled. A call to one is given its result by `ext`, a parameter of
 everything below: the statements hold for every `ext`.
 -/
 
 namespace PathBProved
+
+/-- A value of the dump. -/
+inductive Val where
+  /-- A natural number; also a `Bool` (0 or 1) and a constructor without fields (its index). -/
+  | nat (n : Nat)
+  /-- A constructor with fields: its index and the fields. -/
+  | ctor (tag : Nat) (fields : List Val)
+  /-- A closure of function `f`, which takes `arity` arguments, over the first of them; `none` is an erased one. -/
+  | clo (f arity : Nat) (caps : List (Option Val))
+
+instance : Inhabited Val := ⟨.nat 0⟩
+
+/-- The constructor index, as `(ctag D S)` gives it (`leanrt_ctag`). -/
+def Val.tag : Val → Option Nat
+  | .nat n => some n
+  | .ctor t _ => some t
+  | .clo .. => none
+
+/-- Field `i`, as `(proj D S I)` gives it. -/
+def Val.field : Val → Nat → Option Val
+  | .ctor _ fs, i => fs[i]?
+  | _, _ => none
+
+/-- The number a `switch` or an arithmetic operation reads. -/
+def Val.asNat : Val → Option Nat
+  | .nat n => some n
+  | _ => none
 
 /-- The two-operand operations of the dump: `(add D A B)` and the like. -/
 inductive BinOp where
@@ -21,7 +53,7 @@ inductive BinOp where
 
 /-- What an operation computes on natural numbers: Lean's own `Nat` operations (truncated subtraction, `x / 0 = 0`,
 `x % 0 = x`), with a comparison as 0 or 1. -/
-def BinOp.eval : BinOp → Nat → Nat → Nat
+def BinOp.evalNat : BinOp → Nat → Nat → Nat
   | .add, a, b => a + b
   | .sub, a, b => a - b
   | .mul, a, b => a * b
@@ -29,6 +61,11 @@ def BinOp.eval : BinOp → Nat → Nat → Nat
   | .mod, a, b => a % b
   | .eq, a, b => if a = b then 1 else 0
   | .lt, a, b => if a < b then 1 else 0
+
+/-- An operation on values: on two numbers only. -/
+def BinOp.eval (op : BinOp) : Val → Val → Option Val
+  | .nat a, .nat b => some (.nat (op.evalNat a b))
+  | _, _ => none
 
 def BinOp.name : BinOp → String
   | .add => "add" | .sub => "sub" | .mul => "mul" | .div => "div" | .mod => "mod" | .eq => "eq" | .lt => "lt"
@@ -42,14 +79,26 @@ inductive Op where
   | const (d n : Nat)
   /-- `(OP D A B)` -/
   | bin (op : BinOp) (d a b : Nat)
-  /-- `(call D F ARGS...)`: function `F` of the module on the slots `ARGS`. -/
-  | call (d f : Nat) (args : List Nat)
-  /-- `(pap D F ARITY)`: a closure of function `F` with nothing captured. No number: `D` holds nothing after it. -/
+  /-- `(call D F ARGS...)`: function `F` of the module on the slots `ARGS`; `none` is `-1`, an erased argument. -/
+  | call (d f : Nat) (args : List (Option Nat))
+  /-- `(pap D F ARITY)`: a closure of function `F` with nothing captured. -/
   | pap (d f arity : Nat)
+  /-- `(pap D F ARITY CAPS...)`: a closure of function `F` over the slots `CAPS`. -/
+  | papc (d f arity : Nat) (caps : List (Option Nat))
+  /-- `(ctor D TAG ARGS...)` -/
+  | ctor (d tag : Nat) (args : List Nat)
+  /-- `(proj D S I)` -/
+  | proj (d s i : Nat)
+  /-- `(ctag D S)` -/
+  | ctag (d s : Nat)
   /-- `(switch D (body (case K OPS...)... (default OPS...)))` -/
   | switch (d : Nat) (arms : Arms) (dflt : Ops)
   /-- `(switch D (body (case K OPS...)... (default (unreachable))))` -/
   | switchX (d : Nat) (arms : Arms)
+  /-- `switch` as it is written for an inductive type: `(case (const long K) OPS...)`, a line for each bracket. -/
+  | switchC (d : Nat) (arms : Arms) (dflt : Ops)
+  /-- `switchX`, written so. -/
+  | switchCX (d : Nat) (arms : Arms)
   /-- `(return S)` -/
   | ret (s : Nat)
 /-- A list of operations. -/
@@ -82,21 +131,37 @@ Line for line what `Export.lean` writes for the same operations (`emitLet`, `emi
 
 def joinNats (l : List Nat) : String := " ".intercalate (l.map toString)
 
+/-- Argument slots, an erased one as `-1`. -/
+def joinArgs (l : List (Option Nat)) : String :=
+  " ".intercalate (l.map fun | some s => toString s | none => "-1")
+
 mutual
 def Ops.lines : Ops → List String
   | .nil => []
   | .cons (.const d n) k => s!"(const {d} {n})" :: k.lines
   | .cons (.bin op d a b) k => s!"({op.name} {d} {a} {b})" :: k.lines
-  | .cons (.call d f args) k => s!"(call {d} {f} {joinNats args})" :: k.lines
+  | .cons (.call d f args) k => s!"(call {d} {f} {joinArgs args})" :: k.lines
   | .cons (.pap d f arity) k => s!"(pap {d} {f} {arity})" :: k.lines
+  | .cons (.papc d f arity caps) k => s!"(pap {d} {f} {arity} {joinArgs caps})" :: k.lines
+  | .cons (.ctor d tag args) k => s!"(ctor {d} {tag} {joinNats args})" :: k.lines
+  | .cons (.proj d s i) k => s!"(proj {d} {s} {i})" :: k.lines
+  | .cons (.ctag d s) k => s!"(ctag {d} {s})" :: k.lines
   | .cons (.switch d arms dflt) k =>
     arms.lines s!"(switch {d} (body" ++ (") (default" :: dflt.lines) ++ (")))" :: k.lines)
   | .cons (.switchX d arms) k => arms.lines s!"(switch {d} (body" ++ (") (default (unreachable))))" :: k.lines)
+  | .cons (.switchC d arms dflt) k =>
+    s!"(switch {d} (body" :: (arms.linesC ++ ("(default" :: dflt.lines) ++ (")" :: "))" :: k.lines))
+  | .cons (.switchCX d arms) k =>
+    s!"(switch {d} (body" :: (arms.linesC ++ ("(default (unreachable))" :: "))" :: k.lines))
   | .cons (.ret s) k => s!"(return {s})" :: k.lines
 /-- The arms, the first one after `head` on its line and each later one after the `)` that closes the one before. -/
 def Arms.lines : Arms → String → List String
   | .nil, _ => []
   | .cons key body rest, head => s!"{head} (case {key}" :: (body.lines ++ rest.lines ")")
+/-- The arms as they are written for an inductive type. -/
+def Arms.linesC : Arms → List String
+  | .nil => []
+  | .cons key body rest => s!"(case (const long {key})" :: (body.lines ++ (")" :: rest.linesC))
 end
 
 /-- The `(fun ...)` form. -/
@@ -108,55 +173,99 @@ def Fun.text (f : Fun) : String :=
 /-! ## Meaning -/
 
 /-- The slots of a running function. -/
-abbrev Regs := Nat → Option Nat
+abbrev Regs := Nat → Option Val
 
-def Regs.set (r : Regs) (d : Nat) (v : Option Nat) : Regs := fun i => if i = d then v else r i
+def Regs.set (r : Regs) (d : Nat) (v : Option Val) : Regs := fun i => if i = d then v else r i
 
-/-- The values of the slots `l`, if every one holds a number. -/
-def Regs.read (r : Regs) : List Nat → Option (List Nat)
+/-- The values of the slots `l`, if every one holds a value. -/
+def Regs.read (r : Regs) : List Nat → Option (List Val)
   | [] => some []
   | a :: l => match r a, Regs.read r l with
     | some v, some vs => some (v :: vs)
     | _, _ => none
 
-/-- The slots of a function entered with `args`: parameter `i` in slot `i`, nothing anywhere else. -/
-def Regs.init (args : List Nat) : Regs := fun i => args[i]?
+/-- The arguments in the slots `l`: every slot named must hold a value, an erased argument is `none`. -/
+def Regs.readArgs (r : Regs) : List (Option Nat) → Option (List (Option Val))
+  | [] => some []
+  | none :: l => match Regs.readArgs r l with
+    | some vs => some (none :: vs)
+    | none => none
+  | some a :: l => match r a, Regs.readArgs r l with
+    | some v, some vs => some (some v :: vs)
+    | _, _ => none
+
+/-- The slots of a function entered with `args`: parameter `i` in slot `i` (nothing for an erased one), nothing
+anywhere else. -/
+def Regs.init (args : List (Option Val)) : Regs := fun i => (args[i]?).join
 
 mutual
 /-- Run a list of operations to its `return`. -/
-def Ops.exec (ext : Nat → List Nat → Option Nat) : Ops → Regs → Option Nat
+def Ops.exec (ext : Nat → List (Option Val) → Option Val) : Ops → Regs → Option Val
   | .nil, _ => none
-  | .cons (.const d n) k, r => k.exec ext (r.set d (some n))
+  | .cons (.const d n) k, r => k.exec ext (r.set d (some (.nat n)))
   | .cons (.bin op d a b) k, r =>
     match r a, r b with
-    | some x, some y => k.exec ext (r.set d (some (op.eval x y)))
+    | some x, some y =>
+      match op.eval x y with
+      | some v => k.exec ext (r.set d (some v))
+      | none => none
     | _, _ => none
   | .cons (.call d f args) k, r =>
-    match r.read args with
+    match r.readArgs args with
     | some vs =>
       match ext f vs with
       | some v => k.exec ext (r.set d (some v))
       | none => none
     | none => none
-  | .cons (.pap d _ _) k, r => k.exec ext (r.set d none)
+  | .cons (.pap d f arity) k, r => k.exec ext (r.set d (some (.clo f arity [])))
+  | .cons (.papc d f arity caps) k, r =>
+    match r.readArgs caps with
+    | some vs => k.exec ext (r.set d (some (.clo f arity vs)))
+    | none => none
+  | .cons (.ctor d tag args) k, r =>
+    match r.read args with
+    | some vs => k.exec ext (r.set d (some (.ctor tag vs)))
+    | none => none
+  | .cons (.proj d s i) k, r =>
+    match r s with
+    | some v =>
+      match v.field i with
+      | some fv => k.exec ext (r.set d (some fv))
+      | none => none
+    | none => none
+  | .cons (.ctag d s) k, r =>
+    match r s with
+    | some v =>
+      match v.tag with
+      | some t => k.exec ext (r.set d (some (.nat t)))
+      | none => none
+    | none => none
   | .cons (.switch d arms dflt) _, r =>
     match r d with
-    | some v => arms.exec ext v (dflt.exec ext r) r
-    | none => none
+    | some (.nat v) => arms.exec ext v (dflt.exec ext r) r
+    | _ => none
   | .cons (.switchX d arms) _, r =>
     match r d with
-    | some v => arms.exec ext v none r
-    | none => none
+    | some (.nat v) => arms.exec ext v none r
+    | _ => none
+  | .cons (.switchC d arms dflt) _, r =>
+    match r d with
+    | some (.nat v) => arms.exec ext v (dflt.exec ext r) r
+    | _ => none
+  | .cons (.switchCX d arms) _, r =>
+    match r d with
+    | some (.nat v) => arms.exec ext v none r
+    | _ => none
   | .cons (.ret s) _, r => r s
 /-- Run the arm for `v`, or give `other` when there is none. An arm does not fall into the next one or out of the
 switch: one that does not return is stuck. -/
-def Arms.exec (ext : Nat → List Nat → Option Nat) : Arms → Nat → Option Nat → Regs → Option Nat
+def Arms.exec (ext : Nat → List (Option Val) → Option Val) : Arms → Nat → Option Val → Regs → Option Val
   | .nil, _, other, _ => other
   | .cons key body rest, v, other, r => if v = key then body.exec ext r else rest.exec ext v other r
 end
 
 /-- Call a function: its body on fresh slots holding the arguments. -/
-def Fun.run (ext : Nat → List Nat → Option Nat) (f : Fun) (args : List Nat) : Option Nat :=
+def Fun.run (ext : Nat → List (Option Val) → Option Val) (f : Fun) (args : List (Option Val)) : Option Val :=
   if args.length = f.nparams then f.body.exec ext (Regs.init args) else none
 
 /-- The functions of a module that are in the fragment, by their index in the dump. -/
@@ -164,7 +273,8 @@ abbrev Prog := Nat → Option Fun
 
 /-- Function `i` of the module on `args`, with calls nested at most `fuel` deep. A function that is not in `p` is
 `ext`. -/
-def Prog.run (ext : Nat → List Nat → Option Nat) (p : Prog) : Nat → Nat → List Nat → Option Nat
+def Prog.run (ext : Nat → List (Option Val) → Option Val) (p : Prog) :
+    Nat → Nat → List (Option Val) → Option Val
   | 0, _, _ => none
   | fuel + 1, i, args =>
     match p i with

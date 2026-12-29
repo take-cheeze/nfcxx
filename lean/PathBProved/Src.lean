@@ -2,25 +2,24 @@ import PathBProved.IR
 
 /-!
 The source of the proved lowering: Lean's compiled code (LCNF, after `Lean.Compiler.LCNF.compile`) for the
-first-order `Nat`/`Bool` fragment, as data, and what it means.
+first-order fragment, as data, and what it means.
 
 It is LCNF and not Lean terms because that is what the exporter lowers: a function body is a tree of `let`s that ends
 in a `return` or a `cases`. `LeanPathB/Proved.lean` reads a `Lean.Compiler.LCNF.Decl` into this form (and refuses
 whatever does not fit).
 
-A value is a natural number, or nothing (a closure, which this fragment only ever binds and passes by). A `Bool` is
-0 or 1, and so is a `Decidable`. A variable is a number; a function's parameters are 0, 1, ...
+Values are those of the dump (`PathBProved.Val`): a number, a constructor with its fields, a closure. A `Bool` is 0
+or 1, and so is a `Decidable`; a constructor without fields is its index. A variable is a number; a function's
+parameters are 0, 1, ...
 -/
 
 namespace PathBProved
 namespace Src
 
 /-- The value of a `let`. -/
-inductive Val where
-  /-- A `Nat` literal (and `Nat.zero`). -/
+inductive LetVal where
+  /-- A `Nat` literal, or a constructor without fields (`Nat.zero`, `Bool.true`, `Option.none`): its index. -/
   | lit (n : Nat)
-  /-- `Bool.true` or `Bool.false`. -/
-  | boolLit (b : Bool)
   /-- Another variable: `instOfNatNat x`, `Decidable.decide _ x`, a bare variable. -/
   | alias (x : Nat)
   /-- `instHAdd _ instAddNat a b` and the like, `Nat.add a b` and the like, `Nat.decLt a b`,
@@ -28,95 +27,173 @@ inductive Val where
   | bin (op : BinOp) (a b : Nat)
   /-- `Nat.succ a`. -/
   | succ (a : Nat)
-  /-- A function of the module on all its arguments. -/
-  | call (f : Nat) (args : List Nat)
-  /-- An instance kept as a value (`instDecidableEqNat` with no arguments): a closure of function `f`. The fragment
-  never reads it. -/
+  /-- A function of the module on all its arguments; `none` is an erased one. -/
+  | call (f : Nat) (args : List (Option Nat))
+  /-- An instance kept as a value (`instDecidableEqNat` with no arguments): a closure of function `f`. -/
   | closure (f arity : Nat)
+  /-- A function of the module on the first of its arguments. -/
+  | pap (f arity : Nat) (caps : List (Option Nat))
+  /-- A constructor on all its fields. -/
+  | ctor (tag : Nat) (args : List Nat)
+  /-- Field `i` of `x`. -/
+  | proj (i x : Nat)
   deriving Repr, Inhabited
 
-/-- A function body. -/
+/-- A function body. The arms of a `cases` on an inductive type are a chain of `alt`s that ends in `altEnd` or
+`altDefault`; they have a meaning only under their `cases`. -/
 inductive Code where
-  | let_ (x : Nat) (v : Val) (k : Code)
+  | let_ (x : Nat) (v : LetVal) (k : Code)
   /-- `cases x` with the arms `Bool.false` and `Bool.true`. -/
   | casesBool (x : Nat) (f t : Code)
   /-- `cases x` with the arms `Nat.zero` and `Nat.succ p`. -/
   | casesNat (x : Nat) (z : Code) (p : Nat) (s : Code)
+  /-- `cases x` on an inductive type. `tagged` when a constructor of the type has fields: the index is then read from
+  the value; if none has, the value is the index. -/
+  | cases (x : Nat) (tagged : Bool) (alts : Code)
+  /-- The arm of the constructor with index `tag`, binding its fields to `ps`; `rest` are the later arms. -/
+  | alt (tag : Nat) (ps : List Nat) (body : Code) (rest : Code)
+  /-- No more arms, and no default. -/
+  | altEnd
+  /-- The default arm. -/
+  | altDefault (k : Code)
   | ret (x : Nat)
   deriving Repr, Inhabited
 
 structure Fun where
   name : String
   nparams : Nat
+  /-- The `(unboxed)` mark the exporter gives the function: a hint to the lowering, with no meaning here. -/
+  unboxed : Bool
   body : Code
   deriving Repr, Inhabited
 
 /-- The variables in scope. -/
-abbrev Env := Nat → Option Nat
+abbrev Env := Nat → Option Val
 
-def Env.set (e : Env) (x : Nat) (v : Option Nat) : Env := fun i => if i = x then v else e i
+def Env.set (e : Env) (x : Nat) (v : Option Val) : Env := fun i => if i = x then v else e i
 
-def Env.read (e : Env) : List Nat → Option (List Nat)
+def Env.read (e : Env) : List Nat → Option (List Val)
   | [] => some []
   | a :: l => match e a, Env.read e l with
     | some v, some vs => some (v :: vs)
     | _, _ => none
 
-def Env.init (args : List Nat) : Env := fun i => args[i]?
+def Env.readArgs (e : Env) : List (Option Nat) → Option (List (Option Val))
+  | [] => some []
+  | none :: l => match Env.readArgs e l with
+    | some vs => some (none :: vs)
+    | none => none
+  | some a :: l => match e a, Env.readArgs e l with
+    | some v, some vs => some (some v :: vs)
+    | _, _ => none
 
-/-- The value bound by a `let`: `none` when it cannot be computed, `some none` for a closure. -/
-def Val.eval (ext : Nat → List Nat → Option Nat) (e : Env) : Val → Option (Option Nat)
-  | .lit n => some (some n)
-  | .boolLit b => some (some b.toNat)
+def Env.init (args : List (Option Val)) : Env := fun i => (args[i]?).join
+
+/-- Bind `ps` to the fields `j`, `j + 1`, ... of `v`. -/
+def Env.bindFields (e : Env) (v : Val) : List Nat → Nat → Option Env
+  | [], _ => some e
+  | p :: ps, j =>
+    match v.field j with
+    | some fv => Env.bindFields (e.set p (some fv)) v ps (j + 1)
+    | none => none
+
+/-- The value bound by a `let`: `none` when it cannot be computed, `some none` when it binds nothing (an alias of a
+variable that holds nothing). -/
+def LetVal.eval (ext : Nat → List (Option Val) → Option Val) (e : Env) : LetVal → Option (Option Val)
+  | .lit n => some (some (.nat n))
   | .alias x => some (e x)
   | .bin op a b =>
     match e a, e b with
-    | some x, some y => some (some (op.eval x y))
+    | some x, some y =>
+      match op.eval x y with
+      | some v => some (some v)
+      | none => none
     | _, _ => none
   | .succ a =>
     match e a with
-    | some x => some (some (x + 1))
-    | none => none
+    | some (.nat x) => some (some (.nat (x + 1)))
+    | _ => none
   | .call f args =>
-    match e.read args with
+    match e.readArgs args with
     | some vs =>
       match ext f vs with
       | some v => some (some v)
       | none => none
     | none => none
-  | .closure _ _ => some none
+  | .closure f arity => some (some (.clo f arity []))
+  | .pap f arity caps =>
+    match e.readArgs caps with
+    | some vs => some (some (.clo f arity vs))
+    | none => none
+  | .ctor tag args =>
+    match e.read args with
+    | some vs => some (some (.ctor tag vs))
+    | none => none
+  | .proj i x =>
+    match e x with
+    | some v =>
+      match v.field i with
+      | some fv => some (some fv)
+      | none => none
+    | none => none
 
-def Code.eval (ext : Nat → List Nat → Option Nat) : Code → Env → Option Nat
-  | .let_ x v k, e =>
+/-- What a body evaluates to. `scrut` is `none` for a body, and for the arms of a `cases` the index and the value
+that is taken apart. -/
+def Code.eval (ext : Nat → List (Option Val) → Option Val) : Code → Option (Nat × Val) → Env → Option Val
+  | .let_ x v k, none, e =>
     match v.eval ext e with
-    | some r => k.eval ext (e.set x r)
+    | some r => k.eval ext none (e.set x r)
     | none => none
-  | .casesBool x f t, e =>
+  | .let_ _ _ _, some _, _ => none
+  | .casesBool x f t, none, e =>
     match e x with
-    | some 0 => f.eval ext e
-    | some 1 => t.eval ext e
+    | some (.nat 0) => f.eval ext none e
+    | some (.nat 1) => t.eval ext none e
     | _ => none
-  | .casesNat x z p s, e =>
+  | .casesBool _ _ _, some _, _ => none
+  | .casesNat x z p s, none, e =>
     match e x with
-    | some 0 => z.eval ext e
-    | some (n + 1) => s.eval ext (e.set p (some n))
+    | some (.nat 0) => z.eval ext none e
+    | some (.nat (n + 1)) => s.eval ext none (e.set p (some (.nat n)))
+    | _ => none
+  | .casesNat _ _ _ _, some _, _ => none
+  | .cases x tagged alts, none, e =>
+    match e x with
+    | some v =>
+      match (if tagged then v.tag else v.asNat) with
+      | some t => alts.eval ext (some (t, v)) e
+      | none => none
     | none => none
-  | .ret x, e => e x
+  | .cases _ _ _, some _, _ => none
+  | .alt tag ps body rest, some (t, v), e =>
+    if t = tag then
+      match e.bindFields v ps 0 with
+      | some e' => body.eval ext none e'
+      | none => none
+    else rest.eval ext (some (t, v)) e
+  | .alt _ _ _ _, none, _ => none
+  | .altEnd, _, _ => none
+  | .altDefault k, some _, e => k.eval ext none e
+  | .altDefault _, none, _ => none
+  | .ret x, none, e => e x
+  | .ret _, some _, _ => none
 
-def Fun.run (ext : Nat → List Nat → Option Nat) (f : Fun) (args : List Nat) : Option Nat :=
-  if args.length = f.nparams then f.body.eval ext (Env.init args) else none
+def Fun.run (ext : Nat → List (Option Val) → Option Val) (f : Fun) (args : List (Option Val)) : Option Val :=
+  if args.length = f.nparams then f.body.eval ext none (Env.init args) else none
 
 abbrev Prog := Nat → Option Fun
 
 /-- Function `i` on `args`, with calls nested at most `fuel` deep; a function that is not in `p` is `ext`. -/
-def Prog.run (ext : Nat → List Nat → Option Nat) (p : Prog) : Nat → Nat → List Nat → Option Nat
+def Prog.run (ext : Nat → List (Option Val) → Option Val) (p : Prog) :
+    Nat → Nat → List (Option Val) → Option Val
   | 0, _, _ => none
   | fuel + 1, i, args =>
     match p i with
     | some f => f.run (Prog.run ext p fuel) args
     | none => ext i args
 
-theorem Prog.run_succ (ext : Nat → List Nat → Option Nat) (p : Prog) (fuel i : Nat) (args : List Nat) :
+theorem Prog.run_succ (ext : Nat → List (Option Val) → Option Val) (p : Prog) (fuel i : Nat)
+    (args : List (Option Val)) :
     Prog.run ext p (fuel + 1) i args =
       match p i with
       | some f => f.run (Prog.run ext p fuel) args
