@@ -56612,3 +56612,47 @@ void mrbbc_super_builtin_blk(MV *dst, MV *argv, long argc, long kw, const MV *bl
   mrbbc_super_builtin(dst, argv, argc, kw);
   super_block_given = NULL;
 }
+
+/* MRBBC_HUGE_TEXT=1 (Linux, off by default): before main, the program's code is moved onto transparent huge pages, so a large
+ * program's instruction fetches miss the TLB less. The code is copied to anonymous memory advised for huge pages and mremap'ed
+ * over its own addresses, which replaces the mapping in one step, so the code running it does not move. Only the whole 2 MiB
+ * pages inside the code's mapping move. It costs a copy at each start and memory that other processes of the same file no longer
+ * share, and tools that symbolise by the file's mapping (perf) no longer do. MRBBC_HUGE_TEXT=0 in the environment leaves it. */
+#if defined(MRBBC_HUGE_TEXT) && MRBBC_HUGE_TEXT && defined(__linux__) && defined(MADV_HUGEPAGE)
+#include <sys/syscall.h>
+__attribute__((constructor)) static void huge_text(void) {
+  const uintptr_t huge = (uintptr_t)2 << 20, here = (uintptr_t)&huge_text;
+  const char *env = getenv("MRBBC_HUGE_TEXT");
+  uintptr_t from = 0, to = 0, lo, hi;
+  unsigned long a, b;
+  char line[512], perms[8], *room, *copy;
+  FILE *maps;
+  if (env != NULL && env[0] == '0') return;
+  maps = fopen("/proc/self/maps", "r");
+  if (maps == NULL) return;
+  while (fgets(line, sizeof line, maps) != NULL) {
+    if (sscanf(line, "%lx-%lx %7s", &a, &b, perms) == 3 && here >= a && here < b && perms[0] == 'r' && perms[1] == '-' &&
+        perms[2] == 'x') {
+      from = a;
+      to = b;
+    }
+  }
+  fclose(maps);
+  lo = (from + huge - 1) & ~(huge - 1);
+  hi = to & ~(huge - 1);
+  if (from == 0 || hi <= lo) return;
+  /* (one huge page more, to cut an aligned piece out of) */
+  room = mmap(NULL, hi - lo + huge, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (room == MAP_FAILED) return;
+  copy = (char *)(((uintptr_t)room + huge - 1) & ~(huge - 1));
+  if (copy > room) munmap(room, (size_t)(copy - room));
+  munmap(copy + (hi - lo), (size_t)(room + (hi - lo + huge) - (copy + (hi - lo))));
+  (void)madvise(copy, hi - lo, MADV_HUGEPAGE);
+  memcpy(copy, (const void *)lo, hi - lo);
+  __builtin___clear_cache(copy, copy + (hi - lo));
+  /* (1 | 2: MREMAP_MAYMOVE | MREMAP_FIXED) */
+  if (mprotect(copy, hi - lo, PROT_READ | PROT_EXEC) != 0 ||
+      (uintptr_t)syscall(SYS_mremap, copy, hi - lo, hi - lo, 1 | 2, (void *)lo) != lo)
+    munmap(copy, hi - lo);
+}
+#endif

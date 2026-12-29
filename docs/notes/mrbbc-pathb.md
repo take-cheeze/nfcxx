@@ -6483,3 +6483,19 @@ On the Discourse world (measured with the freeze turned on by a patch, 96 reques
 warm-up round, no constant is touched and the pages are unchanged; frozen at the end of boot, requests fail, because files are still
 required at first use (`Scheduler`, `http_accept_language` and more, about 150 constant events in the first round). A server has to
 warm up every path before it freezes, and a path it missed raises.
+
+## A faster runtime: profile-guided build and huge pages for the code
+
+Both are off by default, and neither changes what a program does.
+
+- `BC2CPP_MRBBC_PGO=generate:DIR` builds the runtime's objects (gcc) to write their counts into `DIR` when the program exits;
+  run it on a typical load, then build again with `BC2CPP_MRBBC_PGO=use:DIR`. The same `DIR` and runtime sources are needed for
+  both. The program's own C is not part of it.
+- `-DMRBBC_HUGE_TEXT=1` (in `RT_CFLAGS`, Linux) moves the program's code onto transparent huge pages before `main`, when the
+  kernel allows `madvise`. It copies the code at each start and stops sharing it between processes, and `perf` no longer
+  resolves it by file. `MRBBC_HUGE_TEXT=0` in the environment turns it off at run time.
+
+On the Discourse world (32 pages, two processes run side by side, medians of 16 warm rounds, one machine): PGO 249, 252, 255 and
+254 ms to 244, 229, 245 and 245 ms (trained on the same pages, so an upper estimate); huge pages 258 and 305 ms to 248 and 270
+(the second pair was noisy; means 2 to 3% lower); both together 264 and 252 ms to 257 and 245. With huge pages, 192 MB of the
+code was on them and the resident size was 73 MB higher.
