@@ -111,7 +111,7 @@ STATS = [*(f"-i sd.mkv -i other.mkv -lavfi {m}" for m in MEASURED[:4]), "-i sd.m
          "-i hd.mp4 -vf bbox=min_val=80", "-i hd.mp4 -vf cropdetect=limit=60:round=2:skip=0:reset=9", "-i full.mkv -vf vmafmotion",
          "-i sd.mkv -vf boxblur,bbox=100,scdet=1,cropdetect=skip=1",
          "-i sd.mkv -i other.mkv -lavfi corr", "-i rgb.mkv -i rgb.mkv -lavfi [0]split[a][b];[b]boxblur=2[c];[a][c]corr",
-         "-i tele.mkv -vf idet", "-i field.mkv -vf format=gray,idet=intl_thres=1:prog_thres=1:rep_thres=1", "-i hd.mp4 -vf idet,entropy,readvitc,readeia608",
+         "-i tele.mkv -vf idet", "-i field.mkv -vf format=gray,idet=intl_thres=1:prog_thres=1:rep_thres=1", "-i hd.mp4 -vf idet",
          "-i sd.mkv -vf siti=print_summary=1", "-i full.mkv -vf siti=print_summary=1", "-i hd.mp4 -vf blurdetect",
          "-i sd.mkv -vf blurdetect=high=0.05:low=0.01:radius=3:block_width=32:block_height=16:block_pct=30", "-i rgb.mkv -vf blockdetect=planes=7",
          "-i hd.mp4 -vf blockdetect=period_min=2:period_max=9", "-i hd.mp4 -vf blackframe=amount=10:threshold=90", "-i sd.mkv -vf boxblur,blackframe=0:64"]

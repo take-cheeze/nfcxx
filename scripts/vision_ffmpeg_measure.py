@@ -250,13 +250,6 @@ def _corr(fs, _):
     return a
 
 
-def _silent(*names):
-    """A filter that only sets metadata, which nothing here reads: the frames go through, and it prints nothing."""
-    def add(fs, o):
-        return fs[0]
-    return add
-
-
 def _two(f):
     return lambda fs, o: f(fs, o)
 
@@ -285,9 +278,6 @@ FILTERS = {
     "blurdetect": (("gray", "gbrp", *P4, "gbrap", *YUVA), ["high", "low", "radius", "block_pct", "block_width", "block_height", "planes"], _one(_blurdetect)),
     "blockdetect": (("gray", "gbrp", *P4, "gbrap", *YUVA), ["period_min", "period_max", "planes"], _one(_blockdetect)),
     "blackframe": (("gray", "yuv420p", "yuv422p", "yuv444p"), ["amount", "threshold", "thresh"], _one(_blackframe)),
-    "entropy": (("gray", "gbrp", *P4), ["mode"], _silent()),
-    "readeia608": (_YUV, ["scan_min", "scan_max", "spw", "chp", "lp"], _silent()),
-    "readvitc": (_YUV, ["scan_max", "thr_b", "thr_w"], _silent()),
 }
 
 
