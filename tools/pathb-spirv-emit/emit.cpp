@@ -830,6 +830,10 @@ struct SFn {
     t64();
     uint32_t r = word_off == 0 ? rel : res(IADD, {t64(), rel, spv->c_u64(4 * word_off)});
     uint32_t widx = res(113, {t32(), res(194, {t64(), r, spv->c_u64(2)})});
+    // clamped to the array, for the lanes lavapipe runs outside the branch (see the Ruby's wgs_word)
+    uint32_t words = spv->c_u32((uint32_t)(mod->wgs_total / 4));
+    uint32_t in_array = res(176, {tbool(), widx, words});
+    widx = res(169, {t32(), in_array, widx, spv->c_u32(0)});   // OpSelect
     return res(65, {spv->t_ptr(SC_WORKGROUP, t32()), mod->wgs_var, widx});
   }
 
@@ -2053,8 +2057,36 @@ struct SFn {
 
 // ------------------------------------------------------------------ the module
 
+namespace {
+// Zero-cost exception tables (the Ruby's strip_eh_tables): nothing unwinds on this target, so a function's landing pads,
+// its table header and its exception states are dropped. A throw is still refused where it is (its __cxa_throw call).
+bool head_in(const Node &x, std::initializer_list<const char *> names) {
+  const std::string *h = head_of(x);
+  return h && std::any_of(names.begin(), names.end(), [&](const char *n) { return *h == n; });
+}
+
+void drop_forms(Node &x, std::initializer_list<const char *> names) {
+  x.items.erase(std::remove_if(x.items.begin(), x.items.end(), [&](const Node &y) { return head_in(y, names); }), x.items.end());
+}
+
+void strip_eh_stmts(Node &x) {
+  if (!x.is_list()) return;
+  drop_forms(x, {"eh-state", "eh-inline-begin", "eh-inline-end", "eh-state-outer"});
+  for (Node &y : x.items) strip_eh_stmts(y);
+}
+
+void strip_eh_tables(std::vector<Node> &forms) {
+  for (Node &f : forms) {
+    if (!head_in(f, {"function"})) continue;
+    drop_forms(f, {"eh-types", "eh-noexcept", "eh-spec", "eh-pad", "eh-spec-pad"});
+    strip_eh_stmts(f);
+  }
+}
+}  // namespace
+
 Emitted emit_module(const std::string &src, bool kernel_cl, bool no_div_trap, bool no_checks) {
   std::vector<Node> forms = read_forms(src);
+  strip_eh_tables(forms);
   Mod mod;
   std::unordered_map<std::string, int64_t> sizes;
   // function name => the sub-group size its [[sycl::reqd_sub_group_size(N)]] asks for (be/nfcxx_ir.c)

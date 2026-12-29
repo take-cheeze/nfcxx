@@ -27,7 +27,7 @@ module NfcxxSystemPaths
       value = value.to_s.empty? ? front : "#{front}:#{value}"
       applies = true
     end
-    if env["NFCXX_CUDA_TARGET"] == "vulkan"
+    if %w[vulkan cpu hexagon].include?(env["NFCXX_CUDA_TARGET"])   # the three share the runtime's header
       value = value.to_s.empty? ? "#{root}/lib/vulkan" : "#{root}/lib/vulkan:#{value}"
       applies = true
     end

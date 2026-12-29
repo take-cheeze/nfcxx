@@ -1,6 +1,9 @@
 """ffmpeg filters that take noise away, and v360: their options, as the operators of scripts/vision_filters_denoise.py and
 scripts/vision_filters_360.py (scripts/vision_ffmpeg_filters.py has the other filters)."""
 import math
+import re
+
+import numpy as np
 
 from vision_ffmpeg_filters import P4, PLANAR, YUVA, _choice, _float, _int, _planes, f32, one
 from vision_ffmpeg_text import switch
@@ -25,6 +28,67 @@ def _pp7(f, o):
         if min(f.size(p)) < 8:
             raise ValueError(f"pp7: a plane of {f.size(p)}")
         f.on([p], "pp7", qp=qp, mode=mode)
+
+
+def _smartblur(f, o):
+    luma = [_float(o, "luma_radius", 1, .1, 5), _float(o, "luma_strength", 1, -1, 1), _int(o, "luma_threshold", 0, -30, 30)]
+    # a chroma option that is not given, or is below its range, is the luma one
+    chroma = [_float(o, "chroma_radius", .1 - 1, .1 - 1, 5), _float(o, "chroma_strength", -2, -2, 1), _int(o, "chroma_threshold", -31, -31, 30)]
+    chroma = [mine if mine >= least else theirs for mine, theirs, least in zip(chroma, luma, (.1, -1, -30))]
+    for p in range(len(f.sub)):
+        radius, strength, threshold = chroma if p else luma
+        f.on([p], "smartblur", radius=radius, strength=strength, threshold=threshold)
+
+
+def _sab(f, o):
+    luma = [_float(o, "luma_radius", 1, .1, 4), _float(o, "luma_pre_filter_radius", 1, .1, 2), _float(o, "luma_strength", 1, .1, 100)]
+    chroma = [_float(o, k, .1 - 1, .1 - 1, hi) for k, hi in (("chroma_radius", 4), ("chroma_pre_filter_radius", 2), ("chroma_strength", 100))]
+    chroma = [mine if mine >= .1 else theirs for mine, theirs in zip(chroma, luma)]
+    for p in range(len(f.sub)):
+        radius, pre, strength = chroma if p else luma
+        f.on([p], "sab", radius=radius, pre=pre, strength=strength)
+
+
+def _logo_depth(mask, least):
+    """convert_mask_to_strength_mask: for the pixels of the logo, how far the edge is, made a quarter greater."""
+    d = (mask > least).astype(np.int64)
+    n = 0
+    while True:
+        n += 1
+        c = d[1:-1, 1:-1]
+        grow = (c >= n) & (d[1:-1, 2:] >= n) & (d[1:-1, :-2] >= n) & (d[2:, 1:-1] >= n) & (d[:-2, 1:-1] >= n)
+        if not grow.any():
+            break
+        c[grow] += 1
+    d[1:-1, 1:-1] += d[1:-1, 1:-1] >> 2
+    if d.max() > 255:
+        raise ValueError("removelogo: the logo is too wide")
+    return d
+
+
+def _removelogo(f, o):
+    """The mask is a file, which must be a binary PGM of the size of the frames."""
+    path = o.get("filename")
+    if not path:
+        raise ValueError("removelogo: filename is mandatory")
+    try:
+        with open(path, "rb") as file:
+            data = file.read()
+    except OSError as e:
+        raise ValueError(f"removelogo: {e}") from None
+    m = re.match(rb"P5\s+(?:#[^\n]*\n\s*)*(\d+)\s+(\d+)\s+255\s", data)
+    if not m or len(data) - m.end() < int(m[1]) * int(m[2]):
+        raise ValueError("removelogo: the mask is read only from a binary PGM file with 255 levels")
+    w, h = int(m[1]), int(m[2])
+    if (w, h) != (f.w, f.h):
+        raise ValueError(f"removelogo: a mask of {w}x{h} for frames of {f.w}x{f.h}")
+    if w % 2 or h % 2:
+        raise ValueError("removelogo: frames of an odd size, of which ffmpeg leaves chroma samples unwritten")
+    full = _logo_depth(np.frombuffer(data, np.uint8, w * h, m.end()).reshape(h, w), 16)
+    half = (full[0::2, 0::2] | full[0::2, 1::2] | full[1::2, 0::2] | full[1::2, 1::2]) != 0
+    half = _logo_depth(half.astype(np.int64), 0)
+    for p in range(3):
+        f.on([p], "removelogo", depth=(half if p else full).ravel().tolist())
 
 
 def _nlmeans(f, o):
@@ -187,6 +251,11 @@ assert set(_INTERP.values()) == set(KERNELS)
 FILTERS = {
     "bitplanenoise": (PLANAR, ["bitplane", "filter"], one(_bitplanenoise)),
     "pp7": (PLANAR, ["qp", "mode"], one(_pp7)),
+    "smartblur": (("gray", *P4), ["luma_radius/lr", "luma_strength/ls", "luma_threshold/lt", "chroma_radius/cr", "chroma_strength/cs",
+                                  "chroma_threshold/ct"], one(_smartblur)),
+    "sab": (("yuv420p", "yuv422p", "yuv444p"), ["luma_radius/lr", "luma_pre_filter_radius/lpfr", "luma_strength/ls", "chroma_radius/cr",
+                                                "chroma_pre_filter_radius/cpfr", "chroma_strength/cs"], one(_sab)),
+    "removelogo": (("yuv420p",), ["filename/f"], one(_removelogo)),
     "nlmeans": (PLANAR, ["s", "p", "pc", "r", "rc"], one(_nlmeans)),
     "vaguedenoiser": ((*PLANAR, *YUVA, "gbrap"), ["threshold", "method", "nsteps", "percent", "planes", "type"], one(_vaguedenoiser)),
     "owdenoise": ((*P4, *YUVA), ["depth", "luma_strength/ls", "chroma_strength/cs"], one(_owdenoise)),

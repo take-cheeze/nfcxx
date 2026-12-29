@@ -481,7 +481,9 @@ int main(int argc, char** argv) {
     } else if (arg.rfind("--sym-map=", 0) == 0) {
       options.sym_map = arg.substr(10);
     } else if (arg == "--ivar-slot-hints") {
-      options.ivar_slot_hints = true;
+      options.ivar_slot_hints = true;  // (the default; kept so existing command lines still work)
+    } else if (arg == "--no-ivar-slot-hints") {
+      options.ivar_slot_hints = false;
     } else if (arg == "--no-ivar-direct") {
       options.no_ivar_direct = true;
     } else if (arg == "--no-accessor-slot-hints") {

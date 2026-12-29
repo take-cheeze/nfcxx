@@ -51,10 +51,11 @@ enum Op : uint8_t {
   Fpw,                   // csky: cc: a FpOp on the bits of floats, which are words here (soften)
   Rol,                   // x86-64: rotate left by constant
   Fsqrt, Fmin, Fmax,     // x86-64: of S or D; min, max: a < b ? a : b, a > b ? a : b (b where one is a NaN)
+  Fround,                // x86-64, SSE4.1: a rounded to an integral value; cc: the mode (4 the current one, 9 down, 10 up, 11 to zero)
 };
 // The operations on vectors (classes X and Y).
 enum VOp : uint8_t {
-  VAdd, VSub, VMul, VDiv, VAnd, VAndn, VOr, VXor, VShl, VShr, VSar, VEq, VGt,   // VMul of w: the products of the lanes 0 and 2, as l
+  VAdd, VSub, VMul, VDiv, VAnd, VAndn, VOr, VXor, VShl, VShr, VSar, VEq, VGt,   // VMul of w: the products of the lanes 0 and 2, as l (aux 1: with a sign, AVX)
   VUnpk,                 // the first lanes of a and b in turn (aux: their bytes; + 16: the last ones; a Y: of each half)
   VBcast, VShuf, VLow,   // of a scalar; of a; the lane 0 as a scalar
   VConst,                // a and b: its halves, or those of both halves of a Y
@@ -74,6 +75,8 @@ enum VOp : uint8_t {
   VNarrow,               // the lanes of a with half the bytes, which acls is
   VTurn,                 // the lanes of a the other way round
   VSlide,                // the lanes of a from the one of number aux on
+  VRound,                // as Fround (aux: the mode)
+  VShufb,                // AVX: the bytes of a at the places that b says, 0 where the top bit of b's is set (pshufb, on an X)
 };
 enum : uint8_t { LaneB = None + 1, LaneH };   // lanes of one or two bytes (Ins::acls of a Vec)
 
@@ -250,6 +253,7 @@ struct Options {
   bool abs = false;              // -A: the address of a symbol is an immediate (gcc's kernel model)
   bool vec = false, assoc = false;   // -V, -F: vectorize loops, also sums of floats
   bool avx = false;              // -Y: with vectors of 32 bytes (AVX2)
+  bool avx512 = false;           // -Yq: and products and signed shifts of l lanes (AVX-512 DQ and VL: vpmullq, vpsraq)
   bool rvv = false;              // -Y on riscv64: the V extension, 16 bytes of its registers
   bool report = false;           // -R: say which loops are vectorized, and why the others are not
   bool math = false;             // -M: fmin, fmax and sqrt are the C library's functions
@@ -424,6 +428,7 @@ enum MOp : uint8_t {
   MFmov,       // d = the bits of a, between the kinds of registers
   MCvt,        // d = converted a or mem
   MSqrt,
+  MRound,      // d = a or mem rounded (imm: the mode)
   MFpw,        // csky: d = alu (a FpOp) of a and b
   MCall,
   MXadd,       // d = [mem], which gets a added (x64: tied); a64, r64: cc 1: d = [mem] of size bytes, 2: [mem] = a

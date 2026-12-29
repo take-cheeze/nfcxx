@@ -354,34 +354,45 @@ Taken:
 
 - elements of 1, 2, 4 and 8 bytes, ints and floats. With two sizes in a loop the largest fills a vector and the others are in the low part of one:
   `char` or `short` to `int`, `int` to `double`, and back. Where no value of the loop needs more than 8 or 16 bits, the lanes have 1 or 2 bytes (below);
-- add, sub, mul (not of 64 bits), div of floats, and, or, xor, shifts by constants, neg, the conversions, comparisons (of 64-bit ints with `-Y`),
+- add, sub, mul (of 64 bits with `-Y`, below), div of floats, and, or, xor, shifts by constants, neg, the conversions, comparisons and signed right shifts (of 64-bit ints with `-Y`),
   the index itself as a value, several inductions;
 - `sqrt`, `fmin`, `fmax`, and `a < b ? a : b` of floats (below), and the smaller and larger of ints, also as `b ^ ((a ^ b) & -(a < b))`;
 - the reductions add, sub, and, or, xor (of floats with `-F`), the least and the greatest of ints; also under a condition;
-- a step of one element back, in a loop either way, and of two: one element of two is read, or both are read or written.
+- a step of one element back, in a loop either way, and of two: one element of two is read, or both are read or written;
+- with `-Y`, bytes at every second or third place (rgb24, a halved plane), at 8 pixels a step or more: a load shuffles the bytes it needs
+  out of 8 or 16 bytes at a time (`vpshufb`), none before the first or after the last byte that the loop reads. Stores are written only when every
+  byte of a step is stored, without an access of the same array in between. `tests/vectorize/stride.sh`.
 
 Left scalar, because the vectors would touch memory that the scalar loop does not:
 
 - a store under a condition with SSE2, unless the other way stores at the same address too. To write the old value back is a write that another
   thread, or a page that is only read, sees (QBE does it all the same: `tri` in its `vec-if.ssa`, `fguard` in `vec-fif.ssa`). The same for a load under a condition whose address is not read in any case. `-Y` has
   `vpmaskmov` for elements of 4 and 8 bytes;
-- a store at every other element (QBE writes the ones between back).
+- a store at every other element (QBE writes the ones between back), and at some bytes of each two or three.
 
-And because of a lesser worth: products and signed right shifts of 64 bits, calls, loops with a second exit, an outer loop, loads by an index from an array, floats to unsigned.
+And because of a lesser worth: products and signed right shifts of 64 bits without `-Y` (two lanes are no gain), calls, loops with a second exit, an outer loop, loads by an index from an array, floats to unsigned.
 A loop whose body has a check left (`pathb_check`) has a second exit.
+
+**64 bits (`-Y`).** AVX2 multiplies only the low 32 bits of each 64-bit lane: `vpmuludq` without a sign, `vpmuldq` with one. `vec.cpp`
+keeps a range for each 64-bit value too (`wide`: from the 32-bit values it was extended from, through sums, products, masks and shifts; all
+of them where it could wrap) and takes one of the two where both factors are in its 32 bits. Other products are three of `vpmuludq`, and a
+signed shift is a shift, an exclusive or and a subtraction. With `-Yq` (AVX-512 DQ and VL, at 32 bytes) those are `vpmullq` and `vpsraq`.
+`tests/vectorize/wide.sh` has factors that give another result with a wrong choice.
 
 **Lanes that are as small as the values.** C computes with `int` what pixels hold in a byte. `vec.cpp` keeps a range for each value (`Rng`): from the memory it was
 loaded from, through sums, products, shifts, minima and clamps. A loop over bytes and shorts whose results are the same in 16 bits (or 8) has lanes of that size, with memory
 elements that may be smaller still: 8 or 16 pixels in a vector in place of 4 or 8. A 3x3 dilation has lanes of bytes, a box blur of 16 bits. Two forms need the high half
-of a product, which `pmulhw` and `pmulhuw` give: `(x * c + r) >> k` with `k` from 16 on, and a division by a constant, whose 16-bit inverse is tried
+of a product, which `pmulhw` and `pmulhuw` give: `(x * c + r) >> k` with `k` from 16 on (and `x * y` of two values of 16 bits with the same sign, with
+no `r` below the high half: `tests/vectorize/mulh.c`), and a division by a constant, whose 16-bit inverse is tried
 for all of the dividend's values when it is chosen. SSE2 has the smaller and larger only of unsigned bytes and signed shorts; for the other two a comparison and masks do.
 
 **Floats.** `fpmath.cpp` runs before the other passes. A comparison of floats whose outcome the ranges of both sides say is a constant, so the check that a
 float fits its integer goes away behind a clamp, and no longer is a second exit. With `-M` `sqrt`, `fmin` and `fmax` (and the `f` ones) are instructions: `sqrt` where its argument cannot be
-below 0, since else it sets `errno` (`-Me`: everywhere), `fmin` and `fmax` where one argument cannot be a NaN, which is what `minps` gives back. A module that defines one of
+below 0, since else it sets `errno` (`-Me`: everywhere), `fmin` and `fmax` where one argument cannot be a NaN (a converted integer, or a
+quotient of finite numbers by what is never 0), which is what `minps` gives back. A module that defines one of
 those names itself is compiled without `-M` (`scripts/pathb-ssa-build`).
 
-**Overlap.** Up to 8 pairs of arrays are compared before the loop. Accesses to one array at several distances (`x - 3` to `x + 3`) are one range.
+**Overlap.** Up to 160 pairs of arrays are compared before the loop, and a loop has up to 256 accesses (a window of 11 x 11 of two planes). Accesses to one array at several distances (`x - 3` to `x + 3`) are one range.
 
 Milliseconds for a gray 1080p frame on one thread (Ice Lake server, a shared machine), the C programs of `scripts/vision_host.py`; the pixels are the same in all columns, and gcc's options are `-O3 -march=native` with
 vectors of 64 bytes:
@@ -418,7 +429,7 @@ The last two read computed places in loops that stay scalar.
 such values (`n < 256 ? n : 256`). `gvn` only removes a check that was made before, so a table of 1920 read in a loop to 1920 kept its
 check, which is a second way out of the loop for the vectorizer. What cannot be shown stays; `tests/pathb-cg/bounds.c` runs both kinds.
 
-The vectorizer compares two arrays in C where they could overlap, at most 8 pairs a loop. Two local arrays, or a local array and a
+The vectorizer compares two arrays in C where they could overlap, at most 32 pairs a loop. Two local arrays, or a local array and a
 symbol's, need no comparison (`object`, `vec.cpp`): nothing else is known to be apart.
 
 `slp.cpp` does the same without a loop: four stores of 4 bytes side by side, or two of 8, whose values come from the same operations of loads side by side,
@@ -488,6 +499,7 @@ What the drivers make of GCC's options, `nfcc` and `nfcxx` alike (`scripts/pathb
 |---|---|
 | `-ftree-vectorize`, `-fno-tree-vectorize` | `-V` (the default), without |
 | `-mavx2`, `-mavx512*`, a `-march=` with AVX2 (`haswell`, `x86-64-v3`, `znver3`, ..., and `native` where this processor has it) | `-Y`. There are no 64-byte vectors |
+| with AVX2, `-mavx512dq -mavx512vl`, or a `-march=` with them (`x86-64-v4`, `icelake-server`, `znver4`, ..., and `native`); `-mno-avx512f`, `-dq` or `-vl` against it | `-Yq` |
 | `-mno-avx2`, `-mno-avx`, `-mprefer-vector-width=128` | without `-Y`; the first two also against a later `-march=` |
 | `-fassociative-math` | `-F` |
 | `-ffast-math`, `-funsafe-math-optimizations` | `nfcxx`: `-F`, and the first `-Me`. `nfcc` gives such a unit to gcc |

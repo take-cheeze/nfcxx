@@ -880,6 +880,10 @@ jobs:
               tests/vectorize/run.sh
               tests/vectorize/packed.sh
               tests/vectorize/options.sh
+              tests/vectorize/wide.sh
+              tests/vectorize/mulh.sh
+              tests/vectorize/window.sh
+              tests/vectorize/stride.sh
               tests/vectorize/assoc/run.sh
               tests/pathb-qbe/hosted.sh
               tests/pathb-qbe/static_linkage.sh

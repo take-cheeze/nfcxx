@@ -1,0 +1,1 @@
+- `scripts/objcheck.rb` compares cached and incremental builds with clean ones, function by function; `scripts/pathb-fpatch.rb` (prototype) rebuilds only the changed functions of a C++ unit; `scripts/shared-instantiation.rb` counts duplicated inline and template functions.

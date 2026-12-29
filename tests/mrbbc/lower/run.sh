@@ -562,7 +562,7 @@ fi
 # mrbbc_setiv_s with the slot last); without the flag the accessors take the name lookup (ivar_attr_slots.rb)
 if "$MRBC" -o "$work/attr.rite" "$dir/ivar_attr_slots.rb" > /dev/null 2>&1 &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids --ivar-slot-hints "$work/attr.rite" > "$work/attr.ir" &&
-  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids "$work/attr.rite" > "$work/attr_plain.ir" &&
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids --no-ivar-slot-hints "$work/attr.rite" > "$work/attr_plain.ir" &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids --ivar-slot-hints --no-accessor-slot-hints "$work/attr.rite" > "$work/attr_noacc.ir"; then
   if ! grep -q '^  (eval (call void &"mrbbc_getiv_s" %0 %1 (const int [0-9]*) (const int [0-9]*)))$' "$work/attr.ir" ||
     ! grep -q '^  (eval (call void &"mrbbc_setiv_s" %1 (const int [0-9]*) %6 (const int [0-9]*)))$' "$work/attr.ir" ||
@@ -764,7 +764,7 @@ printf '%s\n' 'class C' '  attr_accessor :a' '  def hot(x, y) = x + y' '  def co
   'c = C.new' 'c.a = 1' '[c.a, c.hot(1, 2), c.cold(1, 2), c.cold("a", "b"), c.find({ a: 1, b: 2 }), c.get({ b: 3 })]' > "$work/small.rb"
 printf 'C#hot\n' > "$work/small.hot"
 if "$MRBC" -o "$work/small.rite" "$work/small.rb" > /dev/null 2>&1 &&
-  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids --no-rt-direct --no-enter-inline --shared-dispatch \
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids --no-ivar-slot-hints --no-rt-direct --no-enter-inline --shared-dispatch \
     --no-inline-calls --no-flt-inline --int-inline-in="$work/small.hot" "$work/small.rite" > "$work/small.ir" &&
   awk -v value="$VALUE" '
        /^\(function "mrb_m/ { fn = $2; op[fn] = 0 }
@@ -1796,6 +1796,38 @@ if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ const_alias_ancestor == $MRBBC_LOWER_ONL
   unknown=$("$work/lower" --value="$VALUE" --sym-names --closed-consts --static-const --static-const-report "$work/const_alias_ancestor.rite" 2>&1 > /dev/null | grep -c '^  ancestors_unknown=1$')
   if [ "$unknown" != 1 ]; then
     echo "FAIL const_alias_ancestor: the ancestors are not unknown for an include of a constant the program assigns ($unknown census lines, 1 expected)"
+    fail=1
+  fi
+fi
+
+# RECV_GUARD_TABLE compact layout: mrbbc_garms, mrbbc_goffs and mrbbc_gmetas are emitted, and guard rows are ordered
+# hot-first so the most frequently called row gets index 0 (1-byte immediate on Thumb-2).
+if [ "$VALUE" != 16 ] && { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ guard_table_compact == $MRBBC_LOWER_ONLY ]]; }; then
+  cat > "$work/guard_table_compact.rb" <<'RUBY'
+class GCold
+  def cold = 1
+end
+class GHot
+  def hot = 2
+end
+def go(x, y1, y2, y3)
+  x.cold + y1.hot + y2.hot + y3.hot
+end
+go(GCold.new, GHot.new, GHot.new, GHot.new)
+RUBY
+  mrbc -o "$work/guard_table_compact.rite" "$work/guard_table_compact.rb" > /dev/null 2>&1
+  if "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids --shared-dispatch \
+       "$work/guard_table_compact.rite" > "$work/guard_table_compact.ir" 2> /dev/null &&
+     grep -q '(data "mrbbc_garms"' "$work/guard_table_compact.ir" &&
+     grep -q '(data "mrbbc_goffs"' "$work/guard_table_compact.ir" &&
+     grep -q '(data "mrbbc_gmetas"' "$work/guard_table_compact.ir" &&
+     awk '/call int &"mrbbc_find_and_call_guard" \(const long [0-9]+\)/ {
+            m = $0; sub(/.*\(const long /, "", m); sub(/\).*/, "", m); c[m]++
+          }
+          END { exit !(c["0"] == 3 && c["1"] == 1) }' "$work/guard_table_compact.ir"; then
+    :
+  else
+    echo "FAIL guard_table_compact: expected compact guard tables with hot row at index 0 (3 uses) and cold row at index 1 (1 use)"
     fail=1
   fi
 fi

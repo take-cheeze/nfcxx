@@ -30,6 +30,7 @@ import numpy as np
 
 import vision_ffmpeg
 import vision_ffmpeg_text
+import vision_filters_content
 import vision_host
 
 # Known to vision_ffmpeg, but they change times or streams in a way that a pipe does not carry
@@ -133,7 +134,7 @@ class Job:
         self.video, self.others = first, [s for s in streams if s != first]
         pick = ["-map", f"0:{first}"]
         _, self.have = ask([*run, *self.input, *pick, "-frames:v", "1", "-c:v", "rawvideo", "-f", "null", "-"])
-        self.rate = self._rate(pick)
+        self.rate, self.timing = self._rate(pick)
         have, want = self.have, self.want
         self.decode = [self.ffmpeg, "-v", "error", "-nostdin", *self.input, *pick, "-c:v", "rawvideo", *(["-pix_fmt", have.planar] if have.fmt in PADDED else []),
                        "-fps_mode", "passthrough", "-f", "rawvideo", "pipe:1"]
@@ -143,7 +144,7 @@ class Job:
         # Which of the frames are marked as interlaced, only the decoder knows
         like = vision_ffmpeg.probe(self.ffmpeg)
         make = functools.partial(vision_ffmpeg.filters, c["graph"], have.w, have.h, have.planar, like, after, c["flags"],
-                                 full=have.full, matrix=MATRIX.get(have.colour[0]), field="?" if have.field else None)
+                                 full=have.full, matrix=MATRIX.get(have.colour[0]), field="?" if have.field else None, timing=self.timing)
         frames = make()
         frame = frames[0] if isinstance(frames, list) else frames
         if isinstance(frames, list) and len({f.field for f in frames}) > 1:
@@ -154,6 +155,8 @@ class Job:
         last = {n: i for i, n in enumerate(names)}
         if "delogo" in names and have.sar not in (None, "0:1", "1:1"):
             raise ValueError(f"delogo of pixels of the shape {have.sar}")
+        if "interleave" in names:
+            raise ValueError("interleave: its frames keep their times, two at one time")
         if "untile" in names:
             raise ValueError("untile: ffmpeg says of each of its frames that it is there as long as the whole one was")
         if have.fmt in PADDED and any(n.op_type == "scale" for n in frame.nodes):
@@ -165,15 +168,49 @@ class Job:
         self.model = vision_ffmpeg.frame_model(frames)
         self.edge = lambda edge: vision_ffmpeg.frame_model(make(edge=edge))  # the model for the first or the last frames
         self.window = w = vision_ffmpeg.window(self.model)
-        rate = fractions.Fraction(self.rate) * len(w["after"]) / w["step"][0]
-        start = (w["first"][0] + w["late"][0]) / fractions.Fraction(self.rate)
+        given = next((fractions.Fraction(int(v[5]), int(v[6])) for v in (op.split(":") for op in w["view"]) if v[0] == "fps"), fractions.Fraction(self.rate))
+        cycle = next((int(v.split(":")[1]) for v in w["view"] if v.startswith("decimate:")), None)
+        if cycle:
+            given *= fractions.Fraction(cycle - 1, cycle)
+        rate = given * len(w["after"]) / w["step"][0]
+        trimmed, gaps = 0, False  # trim keeps the times of the frames, select leaves gaps between them; setpts undoes it
+        for name, *args in (op.split(":") for op in w["view"]):
+            if name == "trim":
+                trimmed += int(args[0])
+            elif name in ("select", "mpdecimate", "thumbnail"):
+                gaps = True
+            elif name == "setpts":
+                trimmed, gaps = 0, gaps and args[0] != "count"
+        still = self.out.lower().endswith((".png", ".ppm", ".bmp")) and any(a in ("-frames:v", "-vframes") and b == "1" for a, b in zip(self.options, self.options[1:]))
+        if gaps and not (still and any(v.startswith("thumbnail:") for v in w["view"])):  # one picture has no times
+            raise ValueError("select: its frames keep their times, which need not be equal ones (setpts=N/FRAME_RATE/TB)")
+        start = (w["first"][0] + w["late"][0] + trimmed) / given
+        if cycle and self._first_kept(w["view"]):
+            start += 1 / given  # its times begin at the first frame that stays, rounded to one of its own
         pipe = ["-f", "rawvideo", "-pix_fmt", frame.fmt if want.fmt in PADDED else want.fmt, "-s", f"{want.w}x{want.h}", "-framerate", f"{rate.numerator}/{rate.denominator}", *(["-itsoffset", f"{float(start):.9f}"] if start else []), "-i", "pipe:0"]
         maps = ["-map", "0:v:0", *(a for s in self.others for a in ("-map", f"1:{s}")), "-map_metadata", "1", "-map_chapters", "1", "-map_metadata:s:0", f"1:s:{first}",
                 "-disposition:0", "default" if want.default else "0"]
         self.encode = [self.ffmpeg, "-v", "error", *self.flags, *pipe, *self.input, *maps, "-vf", ",".join(want.marks()), *self.options, self.out]
 
+    def _first_kept(self, view):
+        """The number of the first frame that decimate keeps, which is 0 or 1: what it decides about its first frames."""
+        cycle = int(view[0].split(":")[1])
+        shapes = vision_ffmpeg.Frame(self.have.planar, self.have.w, self.have.h).shape()
+        got = subprocess.run([*self.decode[:-1], "-frames:v", str(cycle), "pipe:1"], capture_output=True)
+        size = len(_frame(shapes)[0])
+        if got.returncode or not got.stdout or len(got.stdout) % size:
+            raise ValueError(f"the first frames: {got.stderr[-500:]}")
+        frames = []
+        for at in range(0, len(got.stdout), size):
+            data, planes = _frame(shapes)
+            data[:] = got.stdout[at:at + size]
+            frames.append(planes)
+        _, source = vision_ffmpeg.view_of(view[:1], lambda i: min(len(frames), i + 1), frames.__getitem__)
+        return source(0)
+
     def _rate(self, pick):
-        """The frame rate as a fraction, or ValueError if the frames do not have one."""
+        """(The frame rate as a fraction, (ticks of the time base per frame, ticks per second)), or ValueError if the frames do
+        not have one."""
         endless = any(k in self.input for k in ("lavfi", "rawvideo"))
         got = subprocess.run([self.ffmpeg, "-v", "error", "-nostdin", *self.input, *pick, "-c", "copy", *(["-frames:v", "3"] if endless else []), "-f", "framecrc", "-"],
                              capture_output=True, text=True)
@@ -184,7 +221,9 @@ class Job:
         step = pts[1] - pts[0] if len(pts) > 1 else 0
         if pts[0] != 0 or (len(pts) > 1 and (step < 1 or any(b - a != step for a, b in zip(pts, pts[1:])))):
             raise ValueError("the frames are not at equal times from 0 on")
-        return f"{base[2]}/{int(base[1]) * step}" if step else "25"
+        if not step:
+            return "25", None
+        return f"{base[2]}/{int(base[1]) * step}", (step, fractions.Fraction(int(base[2]), int(base[1])))
 
     def run(self, threads=None):
         """Decodes, filters and encodes at the same time -> (frames, seconds, seconds of all threads in the model).
@@ -193,8 +232,15 @@ class Job:
         kernels = {(): vision_host.load(self.model, 1)}
         kernels |= {(e,): vision_host.load(self.edge((e,)), 1) for e in self.window["edges"]}
         inputs, outputs, making = kernels[()].inputs, kernels[()].outputs, threading.Lock()
+        # what goes from each frame to the next one: the last inputs and outputs. The frames are then filtered one by one
+        kept = self.window["state"][0]
+        state = [[np.zeros(s, np.uint8) for s in inputs[len(inputs) - kept:]], [np.empty(s, np.uint8) for s in inputs[len(inputs) - kept:]]]
+        outputs = outputs[:len(outputs) - kept]
+        if kept:
+            kernels = {k: v.twin(threads) for k, v in kernels.items()}  # the rows of one frame at the same time
+            rows, threads = threads, 1
         size = len(_frame(outputs)[0]) // len(self.window["after"])  # of one result
-        per = len(inputs) // len(self.window["frames"])  # planes of one frame
+        per = (len(inputs) - kept - len(self.window["numbered"])) // len(self.window["frames"])  # planes of one frame
         start, spent = time.time(), [0.0] * threads
         dec = subprocess.Popen(self.decode, stdout=subprocess.PIPE, bufsize=0)
         enc = subprocess.Popen(self.encode, stdin=subprocess.PIPE, bufsize=0)
@@ -223,31 +269,35 @@ class Job:
                 return min(n, i + 1)
             m = 0
             try:
-                for numbers, count, edges in vision_ffmpeg.groups(self.model, have):
+                for numbers, count, edges in vision_ffmpeg.groups(self.model, have, store.planes, store.release):
                     room.acquire()
                     if stop.is_set():
                         break
-                    ready.put((m, (numbers, store.use(numbers), count, tuple(edges))))
+                    ready.put((m, (numbers, store.use(numbers), numbers.counted, count, tuple(edges))))
                     m += 1
                     w = self.window
-                    store.drop(min(w["first"][0] + m * w["step"][0] + min(w["frames"]), n - w["end"][0]))
+                    needed = w["first"][0] + m * w["step"][0] + min(w["frames"])
+                    # what keeps frames by their content is first, and its choices only go forward
+                    by_content = any(v.split(":")[0] in vision_filters_content.NAMES for v in w["view"])
+                    store.drop(min(min(numbers) if by_content else vision_ffmpeg.keeps(w["view"], max(0, needed)), n - w["end"][0]))
             finally:
                 for _ in range(threads):
                     ready.put((m, None))
 
         def work(i):
-            own = {k: v.twin() for k, v in kernels.items()}
+            own = dict(kernels) if kept else {k: v.twin() for k, v in kernels.items()}
             while not stop.is_set():
                 g = free.get()  # first: so the frame whose turn it is always has memory for its result
                 n, group = ready.get()
                 if group is not None:
                     room.release()
-                    numbers, planes, count, edges = group
+                    numbers, planes, counted, count, edges = group
                     if edges not in own:  # of a video so short that its first frame is its last one
                         with making:
-                            own[edges] = vision_host.load(self.edge(edges), 1)
+                            own[edges] = vision_host.load(self.edge(edges), rows if kept else 1)
                     t = time.time()
-                    own[edges](*(p for f in planes for p in f), out=g[1])
+                    own[edges](*(p for f in planes for p in f), *counted, *state[0], out=[*g[1], *state[1]] if kept else g[1])
+                    state.reverse()
                     spent[i] += time.time() - t
                     store.done(numbers)
                 with news:
@@ -316,6 +366,15 @@ class _Store:
             self.frames[n] = f = self.spare.pop() if self.spare else _frame(self.shapes)
             self.users[n] = 0
         return f
+
+    def planes(self, n):
+        return self.frames[n][1]
+
+    def release(self, n):
+        """Nothing will ask for this frame."""
+        with self.lock:
+            if n in self.frames and not self.users[n]:
+                self.spare.append(self.frames.pop(n))
 
     def use(self, numbers):
         with self.lock:

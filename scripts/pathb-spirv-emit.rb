@@ -1895,11 +1895,16 @@ class SFn
     [rel, res(176, @spv.t_bool, rel, @spv.c_u64(@mod.wgs_total))]
   end
 
-  # the pointer to the 32-bit word that holds the bytes at offset rel + 4 * word_off of the static region
+  # the pointer to the 32-bit word that holds the bytes at offset rel + 4 * word_off of the static region. The index is
+  # clamped to the array: an invocation in it never is outside, but lavapipe before Mesa 26 also runs the access for the
+  # lanes that did not take the branch, with whatever offset they hold, and checks no bounds (a use of freed memory, and
+  # a segfault now and then).
   def wgs_word(rel, word_off = 0)
     t64 = @spv.t_int(64)
     r = word_off == 0 ? rel : res(IADD, t64, rel, @spv.c_u64(4 * word_off))
     widx = res(113, @spv.t_int(32), res(194, t64, r, @spv.c_u64(2)))
+    words = @spv.c_u32(@mod.wgs_total / 4)
+    widx = res(169, @spv.t_int(32), res(176, @spv.t_bool, widx, words), widx, @spv.c_u32(0))   # OpSelect
     res(65, @spv.t_ptr(SC_WORKGROUP, @spv.t_int(32)), @mod.wgs_var, widx)
   end
 
@@ -2651,12 +2656,16 @@ class SFn
       ty = parse_type(s[2])
       v, vty = rval(s[3], ty)
       r = @regs[s[1]]
-      if r.nil?
-        vv = var_decl(sty(ty))
-        r = [:var, vv, ty]
-        @regs[s[1]] = r
+      if r.nil? && !@mutable_regs.key?(s[1])
+        @regs[s[1]] = [:val, v, ty]   # an SSA value: no variable for the device compiler to promote
+      else
+        if r.nil?
+          vv = var_decl(sty(ty))
+          r = [:var, vv, ty]
+          @regs[s[1]] = r
+        end
+        ins([62, r[1], v])
       end
-      ins([62, r[1], v])
     when "set"
       r = @regs[s[1]]
       raise BadIR, "set of #{s[1]} before its let" if r.nil?
@@ -2917,6 +2926,22 @@ class SFn
     false
   end
 
+  # the registers with more than one definition (a set, or a let twice): they live in a Function variable; the others are SSA
+  def collect_mutable_regs
+    lets = Hash.new(0)
+    @mutable_regs = {}
+    walk = lambda do |x|
+      next unless x.is_a?(Array)
+      if head_of(x) == "let" && x.length > 3
+        @mutable_regs[x[1].to_s] = true if (lets[x[1].to_s] += 1) > 1
+      elsif head_of(x) == "set" && x.length > 2
+        @mutable_regs[x[1].to_s] = true
+      end
+      x.each { |y| walk.call(y) }
+    end
+    @body.each { |b| walk.call(b) }
+  end
+
   # The never-null registers: the greatest set such that each definition of each of them is never null (a register set
   # from itself plus an offset, in a loop, stays in it).
   def never_null_regs
@@ -2947,6 +2972,7 @@ class SFn
   end
 
   def compile
+    collect_mutable_regs
     never_null_regs
     ret_t = @ret ? sty(@ret) : @spv.t_void
     @ptypes.each { |t| @param_ids << @spv.id }

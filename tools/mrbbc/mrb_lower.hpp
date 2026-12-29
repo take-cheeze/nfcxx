@@ -220,7 +220,7 @@ struct LowerOptions {
   // --ivar-slot-hints (with --no-ic --sym-ids): an ivar site in a method of a class passes the name's slot in the class's
   // layout (mrbbc_getiv_s): no scan of the layout, for one more argument at each site (flash). Attribute accessors of a class
   // (attr_reader, attr_writer) pass theirs the same way (accessor_slot).
-  bool ivar_slot_hints = false;
+  bool ivar_slot_hints = true;
   // --no-ivar-direct: no IVAR_DIRECT (a body's instance variable sites read the slots of self once a guard at its entry has
   // found self's class in the family of the body's class): every site takes its inline cache
   bool no_ivar_direct = false;

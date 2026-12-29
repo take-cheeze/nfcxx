@@ -5173,6 +5173,9 @@ static ir_val ir_assign(an_expr_node_ptr e, int want_addr)
   if (k == eok_assign) {
     rhs = ir_rval(a1);
     lhs = ir_lval(a0);
+    /* `reinterpret_cast<S &>(*p) = s` with p a float *: the left operand arrives with the pointee's type and the right one is
+       the class. No assignment of a class to a scalar is left in a valid tree otherwise, so the class is what is copied. */
+    if (ir_is_aggregate(rhs.t) && !ir_is_aggregate(lhs.t) && !ir_is_vec(rhs.t)) lhs = ir_mk_addr(lhs.s, rhs.t, lhs.vol);
     if (ir_is_aggregate(lhs.t)) {
       /* A temporary that is made of a constant (`c ? f() : std::vector<int>()`): the copy is what makes the object (see ir_obl). */
       if (ir_borrow && a0->kind == enk_variable && lhs.s[0] == '$' && a0->variant.variable.ptr->source_corresp.name == NULL &&
@@ -11180,8 +11183,8 @@ static void ir_function(a_routine_ptr rout)
   struct ir_pending {
     a_variable_ptr var;
     char *reg;
-  } pending[256];
-  int npending = 0;
+  } *pending = NULL; /* every scalar parameter: each is stored into its slot below, however many there are */
+  int npending = 0, capending = 0;
   const char *x87_unsupported = NULL; /* a long double function whose C-convention entry thunk cannot be made */
   int x87_ints = 0;
   unsigned long long x87_stack = 0;
@@ -11292,11 +11295,14 @@ static void ir_function(a_routine_ptr rout)
 #endif
       if (ir_restrict_attr && ir_is_restrict_ro(param->type)) fputs(" (noalias-ro)", nf_out);
       fputc(')', nf_out);
-      if (npending < 256) {
-        pending[npending].var = param;
-        pending[npending].reg = reg;
-        npending++;
+      if (npending == capending) {
+        capending = capending == 0 ? 16 : capending * 2;
+        pending = (struct ir_pending *)realloc(pending, capending * sizeof *pending);
+        if (pending == NULL) abort();
       }
+      pending[npending].var = param;
+      pending[npending].reg = reg;
+      npending++;
     }
   }
   if (ir_a64_on() && x87_unsupported == NULL && ir_a64_rout(rout)) {
@@ -11365,6 +11371,7 @@ static void ir_function(a_routine_ptr rout)
       ir_store(pending[i].var->type, slot.s, pending[i].reg, 0);
     }
   }
+  free(pending);
   {
     int n = 0;
     ir_cu_reset();

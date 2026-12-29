@@ -1,0 +1,1 @@
+- `nfcxx --cache` could return a stale object: its key now also covers what EDG itself preprocesses (headers included only under `__EDG__` or a flag's macro, `__has_include`, `__TIME__`), and a unit with `.incbin` is not cached.
