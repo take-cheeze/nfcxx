@@ -278,3 +278,84 @@ def runStrPos : Nat :=
   let step := ((⟨3⟩ : String.Pos) + 'é' + '€' + '𝔸' + 'a').byteIdx
   lens + parts.length * 1000000 + pre * 100000 + step * 1000 + posDiff 9 4 + posDiff 4 9 +
     posFold (· - ·) [30, 50, 40]
+
+-- `++` and `+` inside lambdas, with a generic definition of this module beside them. The generic definition makes
+-- the exporter compile the entry a second time (then with it specialized); the lambdas lifted the first time come
+-- back with their parent although nothing refers to them, and are left out: the instances reach them as parameters
+-- no call names, so each was refused. The second function hands an instance down through nested lambdas.
+@[noinline] def showTwice {α : Type} [ToString α] (x : α) : String := toString x ++ toString x
+
+def runLamAppend : Nat :=
+  let parts := [3, 14, 159].map (fun n => showTwice n ++ "-" ++ toString (n + 1))
+  let all := parts.foldl (fun acc p => acc ++ p ++ ";") ""
+  let sums := [1, 2, 3].map (fun a => ([10, 20].map (fun b => ([100, 200].map (fun c => a + b + c)).foldl (· + ·) 0)).foldl (· + ·) a)
+  all.length * 10000 + sums.foldl (· + ·) 0 + (showTwice (parts.length + 4)).length
+
+-- Int and Nat arithmetic around 2^63, where the runtime's word form of a number ends: sums, differences, products,
+-- quotients, remainders and comparisons of every pair of values at and beside that edge (negative ones too, and a
+-- divisor of 0), powers that just fit a word and just do not, and a scan of text of 1 to 4 byte characters by
+-- `String.get` and `String.next`.
+def intMix (acc x : Int) : Int := (acc * 31 + x) % 1000000007
+
+@[noinline] def natPow (a b : Nat) : Nat := a ^ b
+
+def edgeInts (k : Int) : List Int :=
+  let b : Int := 2147483648 * 2147483648 * k  -- 2^63 when k = 2
+  [0, 1, 5, b - 1, b, b - 2, b + 1, -1, -5, -b, 1 - b, 3037000499, 3037000500, 4294967296, b / 2, b / 2 - 1, -7]
+
+def edgeFold (xs : List Int) : Int :=
+  xs.foldl (fun acc x => xs.foldl (fun acc y =>
+    let acc := intMix acc (x + y)
+    let acc := intMix acc (x - y)
+    let acc := intMix acc (x * y)
+    let acc := intMix acc (x / y)
+    let acc := intMix acc (x % y)
+    intMix acc ((if x < y then 1 else 0) + (if x ≤ y then 2 else 0) + (if x = y then 4 else 0))) acc) 0
+
+def scanChars (s : String) : Nat → String.Pos → Nat → Nat
+  | 0, _, acc => acc
+  | fuel + 1, p, acc => scanChars s fuel (s.next p) ((acc * 33 + (s.get p).toNat + p.byteIdx) % 1000003)
+
+def runIntEdges : Nat :=
+  let pows := [natPow 2 62, natPow 2 63, natPow 2 64, natPow 3 39, natPow 3 40, natPow 7 22, natPow 7 23, natPow 0 0,
+    natPow 0 5, natPow 1 100, natPow 3037000499 2, natPow 3037000500 2, natPow 2097152 3, natPow 2097151 3, natPow 10 0]
+  let ph := pows.foldl (fun acc p => (acc * 31 + p) % 1000000007) 0
+  (edgeFold (edgeInts 2)).toNat + ph * 3 + scanChars "a€b𝔸é-z" 9 0 0 * 7 + scanChars "a€b𝔸é-z" 3 ⟨2⟩ 0
+
+-- Tables. `mkArray n v` is one allocation whose slots share `v` (a list here, so it is counted n times, and not at
+-- all for n = 0); a fold whose accumulator is an array, updated by the folded function; and a structure inside a
+-- structure whose array is updated through `{ s with .. }`, where the exporter brings the projections together so
+-- that the outer structures are given up before the update. The answers are what they are with or without the
+-- updates in place; the autograd suite's instruction counts are what holds those.
+structure TabInner where
+  cells : Array (List Nat)
+  tag : Nat
+  note : String
+
+structure TabOuter where
+  name : String
+  inner : TabInner
+  count : Nat
+
+def tabPut (t : TabOuter) (k v : Nat) : TabOuter :=
+  let h := k % t.inner.cells.size
+  let old := t.inner.cells.getD h []
+  { t with inner := { t.inner with cells := t.inner.cells.set! h (v :: old) }, count := t.count + 1 }
+
+def tabAdd (cells : Array (List Nat)) (k : Nat) : Array (List Nat) :=
+  let h := k % cells.size
+  let old := cells.getD h []
+  (cells.set! h []).set! h (k :: old)
+
+def runTables : Nat :=
+  let shared : List Nat := [7, 8]
+  let a := mkArray 5 shared
+  let b := a.set! 2 (1 :: a.getD 2 [])
+  let none : Array (List Nat) := mkArray 0 shared
+  let t0 : TabOuter := { name := "t", inner := { cells := mkArray 16 [], tag := 3, note := "n" }, count := 0 }
+  let t1 := (List.range 40).foldl (fun t k => tabPut t (k * 7) k) t0
+  let c := (List.range 50).foldl tabAdd (mkArray 8 [])
+  let sizes := c.toList.map List.length
+  let sum (l : List (List Nat)) := l.foldl (fun acc x => acc * 3 + x.foldl (· + ·) x.length) 0
+  (sum a.toList + sum b.toList * 5 + none.size + sum t1.inner.cells.toList % 1000003 + t1.count * 11 + t1.inner.tag +
+    t1.name.length + t1.inner.note.length + sum c.toList % 1000003 + sizes.foldl (· + ·) 0 + shared.length) % 1000000007

@@ -62,6 +62,9 @@ check_entry runStateMSelfhost 46
 check_entry runHeadBang 22
 check_entry runListIndex 277
 check_entry runStrPos 5114667
+check_entry runLamAppend 242012
+check_entry runIntEdges 2489662094
+check_entry runTables 1375350
 check_entry runListIndexPanic "Error: index out of bounds
 3"
 check_entry runHeadPanic "PANIC at List.head! Init.Data.List.BasicAux:58:12: empty list

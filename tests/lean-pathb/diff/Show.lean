@@ -28,8 +28,8 @@ instance : ToString Color where
 /-- Printing through an instance the function is handed. -/
 @[noinline] def shout {α : Type} [ToString α] (x : α) : IO Unit := IO.println x
 
-/-! The strings are built in functions of their own: `++` inside the lambdas of a long `do` block and `+` there too, are refused by
-the route (the instance reaches the lambda as a captured value), which is a refusal at export, not a wrong answer. -/
+/-! The strings are built in functions of their own, and again in `main` itself: there `++` and `+` sit inside the
+lambdas of a long `do` block, which the instance reaches as a captured value. -/
 
 @[noinline] def shown (n : Nat) (i : Int) : String :=
   toString (isSmall n) ++ "|" ++ toString () ++ "|" ++ toString 'y' ++ "|" ++ toString (pick (n + 1)) ++ "|" ++ toString i
@@ -76,3 +76,16 @@ def main (args : List String) : IO Unit := do
   shout n
   shout "s"
   shout (pick n)
+  -- `++` and `+` in the `do` block itself (in its lifted lambdas), early and late in it
+  IO.println (toString (isSmall n) ++ "|" ++ toString () ++ "|" ++ toString 'y' ++ "|" ++ toString (pick (n + 1)) ++ "|" ++ toString i)
+  IO.println (toString (half? n) ++ " " ++ toString (half? (n + 1)))
+  IO.println (n + 7)
+  IO.println (i + 3)
+  let l := [n, n + 1].map (fun k => toString (k * 2) ++ "!")
+  IO.println (l ++ ["end"])
+  IO.println ("n" ++ toString (n + 1) ++ "/" ++ toString (i * 2 - 1))
+  shout (toString (pick (n + 2)) ++ "?")
+  IO.print (toString n ++ "\n")
+  IO.eprintln ("err " ++ toString (n + i.toNat))
+  IO.println (isSmall (n + 990))
+  IO.println (toString 'q' ++ toString (half? (n + 3)) ++ toString (n % 7 + 1))

@@ -960,3 +960,113 @@ domain becomes a tree, and the 403 open up), join points (`label`/`goto`/`copy`:
 continuation for a label, and the proof that the copies at a jump do not overwrite each other), `Nat.decLe` and the
 other helpers as operations, strings. Generating the per-function proof from the definition is separate work, and so
 is a proved reader of the dump on the C++ side.
+
+## Where a call into the libraries spends its instructions (2026-12-29)
+
+The exporter had been found to emit `String.Pos` arithmetic as a closure built and applied per character (fixed for
+`instHSubPos` and `instHAddPosChar`, 35-38% of a call into `lean/Arith`). The dumps of the other two libraries were
+then scanned for the same shape, a `pap` whose only use is an `apply` in the same function, and real requests were
+profiled (`valgrind --tool=callgrind`: the cases of `tests/lean-pathb/autograd/cases` and the requests of
+`tests/lean-pathb/vision/cases.txt`, each 20 times through `leanrt_call_string_here`).
+
+- **No more of that shape.** The autograd dump has none; the vision dump has two (`instHAddPos` in `Substring.next`
+  and `Substring.take`), which the requests hardly run. `leanrt_apply_own` is 1.8% of the autograd run and 0.8% of
+  the vision run, most of it functions that are passed on (`List.map`, `foldl`). The exporter was left as it was.
+- **Vision: `Int` arithmetic.** 65% of the run was `int_binop`, `small_int`, `set_int` and `int_cmp`: the check of
+  a quantized kernel (`Arith.Requant.ulp`, `rnd`) does a few hundred million operations on small non-negative
+  `Int`s, and each went through the general path (about 60 instructions for a sum). `leanrt_int_add`, `sub`, `mul`,
+  `lt`, `le`, `eq`, `ediv` and `emod` now start with the case of two scalar words. A scalar is a value from 0 to
+  2^63-1 (a negative `Int` is always a bignum), so the result is taken directly when it is such a value again, and
+  is the word the general path gives; everything else goes there as before. `leanrt_nat_pow` does its squarings in
+  64 bits instead of 128 (the bound tests are the same; `__divti3` was 2% of the run). 29.35 to 11.47 billion
+  instructions (-61%), with the same answers.
+- **Text.** `leanrt_string_get` and `leanrt_string_next` take an ASCII byte without `utf8_len_at` (it is its own
+  character and always a boundary). With the `Int` paths: autograd 2.575 to 2.548 billion (-1%), 100,000 varied
+  calls into `lean/Arith` 8.08 to 7.45 billion (-8%), 100,000 repeated ones 5.06 to 4.68 billion (-7%).
+- **Autograd: the name tables**, about 60% of a call on the test cases. See the next section.
+
+Fixture: `runIntEdges` in `tests/lean-pathb/proofs` (every pair of values at and beside 2^63, of both signs, through
+the eight `Int` operations; powers that just fit a word and just do not; `String.get`/`next` over characters of 1 to
+4 bytes), with the value Lean's `#eval` gives.
+
+### Tables of 4096 buckets (2026-12-29)
+
+`lean/Autograd` keeps its names in arrays of `nameBuckets` = 4096 lists. On the test cases (slices of one node, as
+onnxsim sends them) a request spent about 60% of its instructions making, copying and freeing such arrays. Three
+causes in the route, one in the source; 20 rounds over the 57 cases, same answers at every step, peak memory 71 MB
+throughout:
+
+| step | instructions | copies of a table (57 cases) |
+| --- | --- | --- |
+| before | 2.548 billion | 429 |
+| `mkArray` in one allocation | 1.605 billion | 429 |
+| projections brought together | 1.436 billion | 286 |
+| a set per function (`lean/Autograd/Onnx.lean`) | 1.274 billion | 148 |
+| `List.foldl` hands its accumulator over | 1.160 billion | 60 |
+
+- **`mkArray n v`** was not lowered, so the library built an empty table by 4096 pushes (`emptyIndex`, `emptyTens`,
+  `emptyNames`). It is `leanrt_array_mk` now: one allocation, the slots share `v`. A table made once per process
+  would not help: the first write to a shared array copies it, and a copy costs what making one does.
+- **Projections are brought together** (`hoistProjs` in Export.lean, on every declaration; `LEAN_PATHB_NOHOIST=1`
+  turns it off). The LCNF passes leave each projection where its value is first needed, so
+  `{ p with ox := { p.ox with tens := p.ox.tens.set! h v } }` read `p.ox` and `tens`, updated the array, and only
+  then read the other fields of `p.ox` and `p`: both were alive at the update and held the array, which was copied
+  on every `tensor` line however exclusive `p` was. Lean's own code generator does not have this (its
+  `struct_cases_on` pass takes the structure apart first). With all projections of a structure at the first one, the
+  structure is dead after them and gives its fields up when exclusive (the deferred projection counts), and the
+  update is in place.
+- **`List.foldl` with a function value** (`__wrap_List.foldl`) was a `loop` in the dump. A body with a loop is
+  released the old way, without liveness, so the accumulator was passed to the closure with a count of its own and
+  released after the call: a function that updates an array it is folded over copied it at every step. The wrapper
+  is now a call of itself in tail position, in a `switch` whose arms all end, which the lowering turns into a jump
+  with liveness; the accumulator moves into the `apply`. The wrappers that are still loops
+  (`__wrap_List.forIn_Except`, the `mapM` and `forIn` ones) pass their state the same old way.
+- **In the source:** `translateAll` wrote `mkArray nameBuckets []` for three sets, the compiler made them one value,
+  and each use began with a copy; one of the sets answered a single question. Two sets are now each made in a
+  function of its own that is not inlined (`madeNames`, `inputNames`), and the question is asked of the two lists.
+  This is the glue (no theorem is about it); `#print axioms` of `backward_correct`, `backward_correct_sym` and
+  `bwd_eq_bwdTR` is unchanged.
+- **Left:** about one copy a request, all where the source holds two states that share a table: `translateOpen`
+  runs the slice's state `p` and the program's state `q` side by side, starts them as the same value
+  (`translateOpen known p p`), and gives `q` the tables of `p` at each node (`{ q with ox := p1.ox, .. }`), so
+  `setTens` (in `learnShapes`) and `indexName` (in `addInputs`) write to arrays that the other state still holds.
+  That is a copy of a shared value on its first write. What remains of the tables is 15% of a call (`free_obj` of
+  them 8%, `arr_unshare` 4%, `leanrt_array_mk` 3%): a request still makes three tables of 4096 for a slice of a
+  few names.
+
+On the other libraries the grouping of projections changes little: the vision requests 11.473 to 11.505 billion
+(+0.3%), the arithmetic the same to four digits.
+
+Fixture: `runTables` in `tests/lean-pathb/proofs`.
+
+`scripts/lean-pathb-run.sh` keeps `lean_lower` and the runtime's objects between runs. They were keyed by
+modification time, in a directory all checkouts share, so a run could link the runtime of another worktree if that
+object was the newer file. The names now carry a hash of the sources, their headers, the flags and the compiler.
+
+### Lambdas of the first export (2026-12-29)
+
+`++` and `+` inside the lambdas of a `do` block, or of any function that also calls a generic definition of its own
+module, were refused ("non-String/List HAppend", "an instance that is not a known constant"). The instance was not
+the cause. A generic definition makes the exporter run twice (`attempt` 1: once the definition has been compiled, the
+compiler specializes its callers). The second run compiles the entry again and gets new lifted lambdas; the cache
+then hands back those of the first run with their parent, since the compiler sometimes reuses a lambda without
+returning it again. Nothing refers to the old ones any more, so no call site names the instances they take as
+parameters (`instParams` had nothing to ask), and they were refused: code that never runs. A lifted lambda that
+nothing refers to is now left out before emission. Other declarations are kept whether referred to or not, because
+the emission looks some of them up by name.
+
+`instParams` itself is now a fixed point with three states for a parameter (nothing known yet, one constant, not a
+constant) instead of six rounds over two. A parameter that some reference gives a run-time value, or leaves open in a
+partial application, is not a constant even if every other reference passes the same instance (before, such a
+reference was not counted); one that stops being a constant takes those it is passed on to with it; and the
+parameters of the entries are unknown. The dumps of `lean/Arith`, `lean/Autograd` and `lean/Vision` are the same
+under the new rule, byte for byte (before the dead lambdas are dropped, which removes two from the arithmetic).
+
+Fixtures: `runLamAppend` in `tests/lean-pathb/proofs`; `tests/lean-pathb/diff/Show.lean` builds its strings in the
+`do` block of `main` too.
+
+`repr` is still refused. `Std.Format` needs `++` at an instance that is neither String nor List (`Format.append`, in
+`Prod.repr` and `List.repr'`), and then the pretty printer itself: `Std.Format.prettyM` over `StateM` with a
+`MonadPrettyFormat` dictionary, whose `modify` the exporter does not recognize
+(`Std.Format.instMonadPrettyFormatStateMState._lam_0`). Either that code is lowered, or `Format.pretty` becomes a
+runtime helper that lays out groups and indentation exactly as Lean does. Neither is small.
