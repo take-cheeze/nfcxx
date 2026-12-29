@@ -96,8 +96,8 @@ void mrbbc_rc_after_ret(void *slot, MRBBC_WORD old) {
 /* The arena of the native methods (mruby_compat): a value a runtime call wrote, counted, into a native's C local is the
  * arena's (mrbbc_arena_keep) until the native returns or restores the arena (mrb_gc_arena_restore), which releases it. The
  * drain pins what it holds; under MRBBC_RC_DEFERRED that is all it does (the C local holds no count). */
-static MV *rc_arena;
-static long rc_arena_n, rc_arena_cap;
+static RT_TLS MV *rc_arena;
+static RT_TLS long rc_arena_n, rc_arena_cap;
 void mrbbc_arena_keep(const MV *v) {
   if ((v->w & 3) != 0 || v->w <= MRBBC_W_TRUE) return;
   if (rc_arena_n == rc_arena_cap) {
@@ -163,8 +163,8 @@ static inline void rc_push_item(MV *slot, MV v) {
 #if !MRBBC_GC_CONSERVATIVE
 /* The natives' arena under the precise roots, which do not see their C locals: a value kept is a root until the native
  * returns or restores the arena (mruby's GC arena). mrbbc_protect restores it when a raise leaves the native's frames. */
-static MV *rc_arena;
-static long rc_arena_n, rc_arena_cap;
+static RT_TLS MV *rc_arena;
+static RT_TLS long rc_arena_n, rc_arena_cap;
 void mrbbc_arena_keep(const MV *v) {
   if (rc_arena_n == rc_arena_cap) {
     long cap = rc_arena_cap ? rc_arena_cap * 2 : 64;
@@ -537,9 +537,9 @@ static int uri_hook(MV *dst, const MV *recv, const MV *arg, const char *name);
  * looks from the superclass of that class. */
 RT_TLS MClass *pending_alias_owner = NULL; /* (mrbbc_rt_alias_owner, RT_DIRECT) */
 /* the instance variable of the run-time accessor (MDef.ivar) a lookup has just found, for mrbbc_dyn_attr_call */
-static const char *pending_dyn_ivar = NULL;
+static RT_TLS const char *pending_dyn_ivar = NULL;
 /* the block of the define_method entry (MDef.proc) a lookup has just found, for mrbbc_dm_call; NULL for any other entry */
-static const MV *pending_dm_proc = NULL;
+static RT_TLS const MV *pending_dm_proc = NULL;
 static RT_TLS int pending_dm_kd = 0;
 /* and its super's start (MDef.dm_owner, dm_sym, dm_kind) */
 static RT_TLS struct MClass *pending_dm_owner = NULL;
@@ -861,9 +861,9 @@ static inline size_t obj_live_bytes(const GCHdr *h) { return sizeof(GCHdr) + h->
 #error "MRBBC_VALUE 4 on a 64-bit host needs MAP_32BIT (x86-64 Linux)"
 #endif
 #define ARENA_SMALL 2048 /* classes of 16 bytes up to this size, then powers of two */
-static char *arena_next, *arena_end;
-static void *arena_free_small[ARENA_SMALL / 16 + 1];
-static void *arena_free_big[33];
+static RT_TLS char *arena_next, *arena_end;
+static RT_TLS void *arena_free_small[ARENA_SMALL / 16 + 1];
+static RT_TLS void *arena_free_big[33];
 
 static size_t arena_class(size_t n, int *big) {
   size_t k = 12;
@@ -949,8 +949,8 @@ static void raw_free(void *p, unsigned block) {
 #endif
 #endif
 #define POOL_CHUNK ((size_t)MRBBC_POOL_CHUNK)
-static void *pool_free[POOL_SMALL / POOL_G + 1];
-static char *pool_next, *pool_end;
+static RT_TLS void *pool_free[POOL_SMALL / POOL_G + 1];
+static RT_TLS char *pool_next, *pool_end;
 
 #if MRBBC_GC_WALK
 /* The walking pool (MRBBC_GC_WALK, the header of mrbrt_internal.h): a chunk is cells one after another, each the size class
@@ -964,10 +964,10 @@ typedef struct BigLink {
   struct BigLink *prev;  /* (a free by count unlinks the object) */
 #endif
 } BigLink;
-static BigLink *big_objects = NULL;
-static char **pool_chunks = NULL; /* every chunk, the current one last (its cells end at pool_next) */
-static size_t pool_nchunks = 0, pool_cap = 0;
-static char *pool_empty = NULL; /* the chunks with no object (the sweep), which pool_chunks has not: each links the next */
+static RT_TLS BigLink *big_objects = NULL;
+static RT_TLS char **pool_chunks = NULL; /* every chunk, the current one last (its cells end at pool_next) */
+static RT_TLS size_t pool_nchunks = 0, pool_cap = 0;
+static RT_TLS char *pool_empty = NULL; /* the chunks with no object (the sweep), which pool_chunks has not: each links the next */
 
 /* room for one more in pool_chunks */
 static int pool_chunk_room(void) {
@@ -1002,7 +1002,7 @@ static int pool_chunk_room(void) {
 #define MRBBC_POOL_BLOCKS_AFTER ((size_t)4 << 20)
 #endif
 static char *pool_chunk_new(void) {
-  static char *next, *end;
+  static RT_TLS char *next, *end;
   char *c;
   if ((size_t)(end - next) < POOL_CHUNK && pool_nchunks * POOL_CHUNK + 1 > MRBBC_POOL_BLOCKS_AFTER && POOL_CHUNK <= POOL_BLOCK) {
     void *b = NULL;
@@ -1103,8 +1103,8 @@ typedef struct PoolChunk { uintptr_t base; uint32_t *used; int empty, fixed; } P
 typedef struct PoolChunk { uintptr_t base; uint32_t used[POOL_WORDS]; } PoolChunk;
 #define POOL_USED(w) (w)
 #endif
-static PoolChunk *pool_chunks;
-static size_t pool_nchunks, pool_chunk_cap;
+static RT_TLS PoolChunk *pool_chunks;
+static RT_TLS size_t pool_nchunks, pool_chunk_cap;
 #if POOL_RUNS
 static void pool_map_renew(void);
 #endif
@@ -1122,7 +1122,7 @@ static size_t pool_chunk_upper(uintptr_t p) {
 
 static PoolChunk *pool_chunk_of(uintptr_t p) {
   /* the chunk found last is tried first: objects made or freed together are near each other */
-  static size_t last;
+  static RT_TLS size_t last;
   size_t i;
   if (last < pool_nchunks && p - pool_chunks[last].base < POOL_CHUNK) return &pool_chunks[last];
   i = pool_chunk_upper(p);
@@ -1762,8 +1762,8 @@ static long sym_run_find(const char *name, long lo, long hi) {
 
 /* The selector a send passed with its index (mrbbc_find_shared_i, the lowering's static binding): a name of the table,
  * whose index never changes */
-static const char *sel_name;
-static long sel_idx;
+static RT_TLS const char *sel_name;
+static RT_TLS long sel_idx;
 
 /* The static index of name, or -1 */
 #ifndef MRBBC_NO_SYM_CACHE
@@ -1780,7 +1780,7 @@ static RT_TLS SymStaticCache sym_static_cache[SYM_STATIC_CACHE_SIZE];
  * the search of a table of a large program's names reads a dozen or more of them */
 #if !MRBBC_SMALL_SYMBOLS && (defined(__unix__) || defined(__APPLE__) || defined(_WIN32))
 #define SYM_TEXT_CACHE 1
-static struct { char key[28]; int32_t at; } sym_text_cache[4096]; /* at: the index + 2, 1 for none, 0 for an empty entry */
+static RT_TLS struct { char key[28]; int32_t at; } sym_text_cache[4096]; /* at: the index + 2, 1 for none, 0 for an empty entry */
 #endif
 #endif
 #ifndef SYM_TEXT_CACHE
@@ -2358,8 +2358,8 @@ static int user_method(const MV *recv, const char *name, long argc);
  * so user_method finds none of the program's of the name for this receiver (none at all for a Hash, an Array or a String: Hash#store
  * does not call the program's []=). Program code the method runs (a block, a method of an
  * element) ends it, as does an exception. */
-static const void *core_call_recv = NULL;
-static const char *core_call_name = NULL;
+static RT_TLS const void *core_call_recv = NULL;
+static RT_TLS const char *core_call_name = NULL;
 void mrbbc_core_enter(const MV *recv, const char *name) {
   core_call_recv = tag_of(recv) >= MRBBC_STR ? ptr_of(recv) : NULL;
   core_call_name = name;
@@ -2369,7 +2369,7 @@ void mrbbc_core_leave(void) { core_call_name = NULL; }
  * program's method of that name on that receiver find none: the alias took the builtin, whatever the program has defined
  * under the name since (`alias old_to_s to_s; def to_s; old_to_s; end`). */
 static RT_TLS const char *alias_skip_name = NULL;
-static const MV *alias_skip_recv = NULL;
+static RT_TLS const MV *alias_skip_recv = NULL;
 static inline int alias_skips(const MV *recv, const char *name) {
   return alias_skip_name != NULL && name != NULL && same_value(recv, alias_skip_recv) && strcmp(name, alias_skip_name) == 0;
 }
@@ -2973,9 +2973,9 @@ static RT_TLS MethCache meth_cache[METH_CACHE_SIZE];
 #if !MRBBC_SMALL_SYMBOLS && !RC_ZCT_ON && !RC_FREE_ON && !MRBBC_STABLE_LOOKUP && \
     (defined(__unix__) || defined(__APPLE__) || defined(_WIN32))
 #define METH_CACHE_PRUNE 1
-static uint32_t meth_used[METH_CACHE_SIZE / 2];
-static unsigned char meth_listed[METH_CACHE_SIZE / 2];
-static size_t meth_used_n;
+static RT_TLS uint32_t meth_used[METH_CACHE_SIZE / 2];
+static RT_TLS unsigned char meth_listed[METH_CACHE_SIZE / 2];
+static RT_TLS size_t meth_used_n;
 #define METH_OFF(e, c) ((void)((e)->off = (unsigned char)((uintptr_t)(e)->cls - (uintptr_t)(c))))
 #else
 #define METH_CACHE_PRUNE 0
@@ -3635,7 +3635,7 @@ static MHit find_in_pres_hit(MClass *c, const char *name, MClass **where, long *
 static MClass *enumerable_mod;
 static MClass *bcls[BC_COUNT];
 #if GC_TENURE
-static int gc_sweeping; /* set over the walking pool's sweep */
+static RT_TLS int gc_sweeping; /* set over the walking pool's sweep */
 #endif
 static int builtin_name(const char *name);
 /* a builtin of a Struct (its own methods), a Set or an Enumerator comes before the method that the program's Enumerable has of the name */
@@ -6599,7 +6599,7 @@ static void range_init(const MV *obj, long argc, long kw) {
 
 /* The block of the Set.new that runs now (Set.new(values) { |x| }), from the call to find_init_rest2 just after its allocation;
  * NULL for any other class, and for a subclass of Set with an initialize of its own (which gets the block as every one does) */
-static const MV *set_new_block = NULL;
+static RT_TLS const MV *set_new_block = NULL;
 static int set_takes_block(const MV *cls, const MV *blk) {
   MDef buf;
   const MClass *c;
@@ -9239,8 +9239,8 @@ typedef char pk_offsets_check[offsetof(MObj, nslot) == 16 && sizeof(MObj) == 24 
  * new object: it is made without collecting (the next allocation collects), as ary_flt_seen makes its boxes, because the
  * runtime reads a Struct's members through mrbbc_getiv while it holds new objects in C locals (an instance variable's
  * read does not allocate). A NoMemoryError gives gc_busy back (flt_seen_abort). */
-static int gc_busy;
-static int flt_seen_busy;
+static RT_TLS int gc_busy;
+static RT_TLS int flt_seen_busy;
 /* dst = the Integer member of the kind whose bytes are the low ones of w */
 static void pk_int_put(MV *dst, int kind, uint64_t w) {
   switch (kind) {
@@ -9924,7 +9924,7 @@ static MIvar *gvar_head = NULL;
 #else
 #define GVAR_CACHE 64
 #endif
-static struct { const char *name; MIvar *g; } gvar_cache[GVAR_CACHE];
+static RT_TLS struct { const char *name; MIvar *g; } gvar_cache[GVAR_CACHE];
 #endif
 static MIvar *gvar_find(const char *name) {
   MIvar *g;
@@ -10489,7 +10489,7 @@ MV *mrbbc_blk_home(const MV *blk) {
  * checked after each call of a method or a block) until the function whose frame is home takes it (mrbbc_unwind_take),
  * and that function returns the value. */
 RT_TLS int unwind_pending = 0; /* (mrbbc_rt_unwind_pending, RT_DIRECT) */
-RT_STATE(int unwind_break, 0); /* the pending exit is a break (its home is the frame of the call the block was passed to) */
+RT_STATE(RT_TLS int unwind_break, 0); /* the pending exit is a break (its home is the frame of the call the block was passed to) */
 RT_STATE(RT_TLS MV *unwind_home, NULL);
 static RT_TLS MV unwind_value = MRBBC_NIL_INIT;
 
@@ -10608,8 +10608,8 @@ void mrbbc_aref(MV *dst, const MV *v, long i) {
   }
   if (tag_of(&src) == MRBBC_OBJ && user_method(&src, "to_ary", 0) >= 0) {
     /* converted once, at the first element (the others follow it; a miss only converts again) */
-    static const void *last_obj;
-    static unsigned last_at;
+    static RT_TLS const void *last_obj;
+    static RT_TLS unsigned last_at;
     if (i == 0 || last_obj != ptr_of(&src) || conv_at - last_at > 7 || tag_of(&conv_ring[last_at % 8]) != MRBBC_ARY) {
       const unsigned at = conv_at;
       const MV view = ary_view(&src);
@@ -11712,7 +11712,7 @@ static void inspect_run(Buf *b, const char *s, long n, int upper) {
 #else
 #define INSPECT_DEPTH 64
 #endif
-static const MAry *inspecting[INSPECT_DEPTH];
+static RT_TLS const MAry *inspecting[INSPECT_DEPTH];
 static RT_TLS int inspect_depth;
 
 /* The text of a Float as CRuby's flo_to_s gives it: the shortest digits that read back as the same double (up to 17, where
@@ -12506,7 +12506,7 @@ static int method_eq(const MV *a, const MV *b) {
 #else
 #define EQ_DEPTH 32 /* 12 bytes a pair of static RAM: a microcontroller's 192 KB hold no 256-deep comparison anyway */
 #endif
-static struct { const void *x, *y; int kind; } eq_pairs[EQ_DEPTH];
+static RT_TLS struct { const void *x, *y; int kind; } eq_pairs[EQ_DEPTH];
 static RT_TLS int eq_depth;
 static int eq_seen(const void *x, const void *y, int kind) {
   int i;
@@ -12955,18 +12955,18 @@ void mrbbc_ary_lit(MV *dst, const MV *src, long n) {
  * the collector skips, never a value) and its double is fd[i]. ary_flt_seen boxes those items, frees fd and clears the bit
  * (mrbbc_it_push_flt alone sets it again, on its loop's own Array). It runs inside ary_of, where a caller may hold new
  * objects in C locals only, so it allocates without collecting (the next allocation collects). */
-static int gc_busy;
+static RT_TLS int gc_busy;
 /* gc_busy as ary_flt_seen found it while it boxes, -1 otherwise: a NoMemoryError raised by a box (raise_record) gives it back
  * (flt_seen_abort). The Array keeps its fitems bit until every item is boxed, so the next ary_of boxes the rest. */
-static int flt_seen_busy = -1;
+static RT_TLS int flt_seen_busy = -1;
 /* A native mark callback is running (traverse of a GC_FOREIGN, mrbbc_foreign_new_marked): a gem's callback may read an Array
  * through the runtime's accessors in the middle of a collection. ary_flt_seen then marks each box it makes, since the
  * collector may have traced the Array already (its unboxed items are words it skips) and the sweep would free an unmarked
  * box. Under MMTk a scan may not allocate at all: the items stay unboxed there, words that mrbbc_gc_mark skips. */
 #if MRBBC_GC_MMTK
-static __thread int foreign_marking; /* (each GC worker its own) */
+static RT_TLS __thread int foreign_marking; /* (each GC worker its own) */
 #else
-static int foreign_marking;
+static RT_TLS int foreign_marking;
 #endif
 static void mark_value(const MV *v);
 static void flt_seen_abort(void) {
@@ -14046,7 +14046,7 @@ static inline int hash_index_ready(MHash *h) {
  * may be a static object in read-only memory (the lowering's ROM_LIT).
  * hash_miss: the last lookup by an index that found nothing, and its key's code, for the store of that key right after
  * (hash_index_put). */
-static struct {
+static RT_TLS struct {
   const MHash *h;
   uint32_t code;
 } hash_miss;
@@ -16098,7 +16098,7 @@ static void object_cmp(MV *dst, const MV *a, const MV *b) {
 #define OBJ_OP_SITES 64
 static int def_plain(const MDef *d);
 typedef struct ObjOp { const MClass *cls; unsigned long epoch; int op, id; } ObjOp;
-static ObjOp obj_ops[OBJ_OP_SITES];
+static RT_TLS ObjOp obj_ops[OBJ_OP_SITES];
 static inline ObjOp *obj_op_slot(const MClass *c, int op) {
   return &obj_ops[(((uintptr_t)c >> 4) ^ ((uintptr_t)c >> 10) ^ (uintptr_t)(unsigned)op * 7) & (OBJ_OP_SITES - 1)];
 }
@@ -16347,8 +16347,8 @@ void mrbbc_binop(int op, MV *dst, const MV *a, const MV *b) {
  * def, removal, include and collection bumps. Without it, a nil, Symbol or true operand of == searched Object's list of every
  * top-level method of the program at each comparison. */
 static const MDef *object_op_def(int op, MDef *buf) {
-  static unsigned long epochs[32];
-  static MHit hits[32];
+  static RT_TLS unsigned long epochs[32];
+  static RT_TLS MHit hits[32];
   if (op < 0 || op >= 32) return find_def(object_cls()->defs, op_method(op), buf);
   if (epochs[op] != meth_epoch) {
     long sym = -2;
@@ -16399,8 +16399,8 @@ static void hash_order(int op, MV *dst, const MV *a, const MV *b) {
  * none, or this is the builtin's own run (super, an alias of it). The lookup is kept for the method epoch, as object_op_def's. Two
  * Strings never come here: the operators of two are always the builtin's, as mruby inlines them. */
 static int core_own_op(int op, MV *dst, const MV *a, const MV *b) {
-  static unsigned long epochs[5][32];
-  static MHit hits[5][32];
+  static RT_TLS unsigned long epochs[5][32];
+  static RT_TLS MHit hits[5][32];
   const int tag = tag_of(a), k = tag == MRBBC_TIME ? 0 : tag == MRBBC_ARY ? 1 : tag == MRBBC_HASH ? 2 : tag == MRBBC_RANGE ? 3 : 4;
   const char *name;
   MDef buf;
@@ -19449,7 +19449,7 @@ double *mrbbc_fpin_slot(void) { return &mrbbc_fpin_d; }
  * request is the runtime's, so both tiers of nfcast-rb see it. */
 #define MRBBC_VARGS_POS 15
 static RT_TLS long mrbbc_vargs_req;
-static const MV *mrbbc_vargs_items[MRBBC_VARGS_POS];
+static RT_TLS const MV *mrbbc_vargs_items[MRBBC_VARGS_POS];
 static RT_TLS long mrbbc_vargs_len[MRBBC_VARGS_POS];
 void mrbbc_vargs_ask(long pos, const MV *items, long n) {
   mrbbc_vargs_req |= 1L << pos;
@@ -21806,7 +21806,7 @@ void mrbbc_instance_exec(MV *dst, MV *argv, long argc, const MV *blk) {
  * (mrbbc_user_call_kw); -1 when the block has run. */
 static const char *shape_line(const char *shapes, long id);
 static void method_def(const Clo *c, MDef *d);
-static struct { const char *bshapes; int id; unsigned char kind; } kw_shape_cache[256];
+static RT_TLS struct { const char *bshapes; int id; unsigned char kind; } kw_shape_cache[256];
 
 static int kw_block_run(MV *dst, MV *argv, long argc, const MV *blk, long kw, const char *bshapes, int rebind) {
   int keywords = 0;
@@ -22973,7 +22973,7 @@ static int object_method_scan(const char *name) {
 #if MRBBC_SMALL_SYMBOLS
 #define NAME_KIND(name, bit, scan) scan(name)
 #else
-static struct { char key[31]; uint8_t kinds; } name_memo[1024];
+static RT_TLS struct { char key[31]; uint8_t kinds; } name_memo[1024];
 static uint8_t name_kinds(const char *name) {
   size_t n = 0;
   unsigned h = 0;
@@ -23330,7 +23330,7 @@ typedef struct SiteAnswer {
   signed char finder, tag;
   SendIC ic;
 } SiteAnswer;
-static SiteAnswer site_answers[SITE_ANSWERS];
+static RT_TLS SiteAnswer site_answers[SITE_ANSWERS];
 /* what an answer for recv goes by, or NULL for a receiver with methods of its own, and for one that is asked itself (a WeakRef) */
 static const void *site_key(const MV *recv, int prim, int plain) {
   if (prim) return class_of_value(recv);
@@ -27900,7 +27900,7 @@ void mrbbc_set_module_hook(MrbbcModuleHook hook) { module_hook = hook; }
 /* Class#new of the class argv[0] with the arguments argv[1..argc] (a keyword hash last when kw is 1): an instance with initialize
  * run on them. super in an extended module's `new` (concurrent-ruby's SafeInitialization) and an alias of `new`
  * (`singleton_class.send :alias_method, :private_new, :new`) come here. The block of the super in progress goes to initialize. */
-static const MV *super_block_given;
+static RT_TLS const MV *super_block_given;
 extern void mrbbc_user_call_kw(int id, MV *ret, MV *argv, MV *blk, long argc, long kw) __attribute__((weak));
 static void class_new_dyn(MV *dst, MV *argv, long argc, long kw) {
   MV roots[3], ret = nil_value();
@@ -28962,7 +28962,7 @@ static int enumerable_name(const char *key) {
  * enumerable_name's names to an object, and a miss is a walk over Object's constants (find_renamed): the miss is kept while the
  * epoch holds, which a class made or a constant set moves (as scope_find's memo). */
 static MClass *enumerable_seen(void) {
-  static unsigned long missed;
+  static RT_TLS unsigned long missed;
   MClass *m;
   if (enumerable_mod != NULL) return enumerable_mod;
   if (missed == meth_epoch) return NULL;
@@ -35048,7 +35048,7 @@ void mrbbc_floor_digits(MV *dst, const MV *recv, const MV *digits, int which) {
  * run (exit_bang by exit! alone) and exit_code is their status. */
 static RT_TLS int run_status_depth = 0;
 static RT_TLS RuntimeGuard *run_status_guard = NULL;
-static int exit_pending = 0, exit_bang = 0, exit_code = 0;
+static RT_TLS int exit_pending = 0, exit_bang = 0, exit_code = 0;
 
 /* Kernel#at_exit { ... }: the blocks run when the hosted program ends (mrbbc_run's end, exit, abort, an uncaught error before
  * it is printed), the last registered first, each once; exit! and exec skip them, as in CRuby. A block that raises ends the
@@ -40860,7 +40860,7 @@ static void marshal_send(MV *dst, const MV *args, long argc, const char *name) {
 #define GC_KIND_LIMIT (GC_IVL + 1)
 #if !MRBBC_GC_WALK
 #if !MRBBC_GC_BITS
-static GCHdr *all_objects = NULL;
+static RT_TLS GCHdr *all_objects = NULL;
 #else
 static void bits_each(void (*fn)(GCHdr *, void *), void *ctx);
 #endif
@@ -40924,16 +40924,16 @@ static void mmtk_start(void) {
   (((uint32_t)1 << (k) & ((uint32_t)1 << GC_FOREIGN | (uint32_t)1 << GC_BIG | (uint32_t)1 << GC_CLS | \
                           (uint32_t)1 << GC_REGEX | (uint32_t)1 << GC_MATCH)) != 0)
 #endif
-static long gc_count = 0;             /* the objects allocated and not yet swept */
-static size_t gc_allocated = 0;       /* bytes allocated since the last collection */
-static size_t gc_live = 0;            /* bytes that survived the last collection */
+static RT_TLS long gc_count = 0;             /* the objects allocated and not yet swept */
+static RT_TLS size_t gc_allocated = 0;       /* bytes allocated since the last collection */
+static RT_TLS size_t gc_live = 0;            /* bytes that survived the last collection */
 static size_t pk_live = 0;            /* of those, the packed arrays' records (PACKED_STRUCT; not under MMTk) */
-static size_t gc_peak = 0;            /* the most bytes of objects at once (MRBBC_GC_STATS) */
-static size_t gc_total = 0;           /* every byte allocated (MRBBC_GC_STATS) */
-static long gc_runs = 0;              /* the collections (MRBBC_GC_STATS) */
-static size_t gc_threshold = GC_MIN_THRESHOLD;
-static int gc_forced = 0;             /* the threshold is forced (MRBBC_GC_THRESHOLD, mrbbc_gc_set_threshold) */
-static int gc_busy = 0;               /* a collection is running */
+static RT_TLS size_t gc_peak = 0;            /* the most bytes of objects at once (MRBBC_GC_STATS) */
+static RT_TLS size_t gc_total = 0;           /* every byte allocated (MRBBC_GC_STATS) */
+static RT_TLS long gc_runs = 0;              /* the collections (MRBBC_GC_STATS) */
+static RT_TLS size_t gc_threshold = GC_MIN_THRESHOLD;
+static RT_TLS int gc_forced = 0;             /* the threshold is forced (MRBBC_GC_THRESHOLD, mrbbc_gc_set_threshold) */
+static RT_TLS int gc_busy = 0;               /* a collection is running */
 static RT_TLS void *stack_base = NULL;       /* the frame of mrbbc_run: the top of the C stack that the collector scans */
 static RT_TLS MV *entry_ret = NULL;          /* the result slot of the entry, while the entry runs */
 /* Every object: the ones of the walking pool (its chunks and big_objects), or the list of the other allocators */
@@ -41812,7 +41812,7 @@ int mrbbc_pool_native_free(void *p) {
  * is in the set before the caller fills it: the caller fills it before any other allocation. */
 /* The collector's counts per kind: objects ever allocated and objects swept (alive now: the difference;
  * mrbbc_gc_type_counts). */
-static size_t kind_freed[GC_KIND_LIMIT], kind_allocs[GC_KIND_LIMIT];
+static RT_TLS size_t kind_freed[GC_KIND_LIMIT], kind_allocs[GC_KIND_LIMIT];
 
 /* gc_total and gc_peak (MRBBC_GC_STATS) are brought up to date at a collection (and read with the bytes since the last one
  * at the report), not at every allocation: between two collections gc_live stays and gc_allocated only grows, so the peak
@@ -42044,8 +42044,8 @@ static void gc_grow(const void *p, size_t n) {
   gc_allocated += n;
 }
 
-static void **gray = NULL;     /* the marked objects not yet traversed */
-static size_t gray_n = 0, gray_cap = 0;
+static RT_TLS void **gray = NULL;     /* the marked objects not yet traversed */
+static RT_TLS size_t gray_n = 0, gray_cap = 0;
 
 #if RC_VERIFY_ON
 /* 1 while propagate traverses an Array's items: a mark made then is an edge the verifier counts (not a root). */
@@ -42635,12 +42635,12 @@ void mrbbc_gc_mark_maybe(uintptr_t w) {
  * with rarer parts (singleton methods), or an unboxed Float (which its first reader boxes in place), is not tenured. The
  * classes of the tenured objects are roots too (an anonymous class may have no other reference). */
 #define TENURE_CLS_MAX 64
-static MClass *tenure_cls[TENURE_CLS_MAX];
-static void **tenure_rem;
-static size_t tenure_cls_n, tenure_rem_n, tenure_rem_cap;
-static size_t gc_tenured;                          /* the bytes of the tenured objects (of the last sweep) */
-static size_t gc_tenure_due = GC_MIN_THRESHOLD / 2; /* a full collection once they are more */
-static int gc_minor;                               /* the collection leaves the tenured objects as they are */
+static RT_TLS MClass *tenure_cls[TENURE_CLS_MAX];
+static RT_TLS void **tenure_rem;
+static RT_TLS size_t tenure_cls_n, tenure_rem_n, tenure_rem_cap;
+static RT_TLS size_t gc_tenured;                          /* the bytes of the tenured objects (of the last sweep) */
+static RT_TLS size_t gc_tenure_due = GC_MIN_THRESHOLD / 2; /* a full collection once they are more */
+static RT_TLS int gc_minor;                               /* the collection leaves the tenured objects as they are */
 static void gc_remember(void *o) {
   if (tenure_rem_n == tenure_rem_cap) {
     size_t cap = tenure_rem_cap ? tenure_rem_cap * 2 : 16;
@@ -42737,13 +42737,13 @@ static void mark_error_roots(const MrbbcGCFrame *top) {
   }
 }
 
-static MV *gc_registered = NULL;
-static size_t gc_registered_n = 0, gc_registered_cap = 0;
+static RT_TLS MV *gc_registered = NULL;
+static RT_TLS size_t gc_registered_n = 0, gc_registered_cap = 0;
 
 /* the collection being marked (mark_roots bumps it): a context is scanned once per collection. Reached twice (the root as a
  * resumer and as the root of a fiber's chain, or a resumed fiber through its record), its frames would be scanned twice, and
  * the verifier would count each of their heap edges twice. */
-static unsigned ctx_mark_epoch;
+static RT_TLS unsigned ctx_mark_epoch;
 static void mark_root_set(void) {
   size_t i;
   pk_live = 0;
@@ -44174,8 +44174,8 @@ void mrbbc_gc_set_threshold(long bytes) {
 static long esc_epoch = 1;
 static int esc_off;            /* the epoch ran out: nothing is reused any more */
 static unsigned long esc_reused; /* instances a new took from a pool (MRBBC_GC_STATS=2) */
-static MV esc_cell = MRBBC_NIL_INIT;            /* the owned instance a method returned (mrbbc_esc_ret), until its caller takes it */
-static int esc_cell_set;
+static RT_TLS MV esc_cell = MRBBC_NIL_INIT;            /* the owned instance a method returned (mrbbc_esc_ret), until its caller takes it */
+static RT_TLS int esc_cell_set;
 
 long mrbbc_esc_epoch(void) { return esc_epoch; }
 
@@ -45128,7 +45128,7 @@ void mrbbc_clo_open_nested(const MV *blk, const MV *recv, long nd) {
     if ((o = clo_open_frame(blk, clo_disp(c)[k])) != NULL) own_store(&clo_disp_o(c)[k], o);
   }
 }
-static ExecCtx *switch_from; /* the context the last switch left (ASan's fiber annotations) */
+static RT_TLS ExecCtx *switch_from; /* the context the last switch left (ASan's fiber annotations) */
 static const char fiber_domain = 'F';
 
 static void ctx_save(ExecCtx *c) {
@@ -45303,7 +45303,7 @@ __asm__(".text\n"
  * overflow that passes the canary writes over whatever the heap has below the stack (the Fiber record among them). Checked
  * by every switch and at the start of Fiber.yield and resume: an overflow found aborts, since memory that is not the stack's
  * was already written. */
-static const uintptr_t *cur_canary = NULL;
+static RT_TLS const uintptr_t *cur_canary = NULL;
 static void fiber_stack_check(void) {
   int i;
   if (cur_canary == NULL) return;
