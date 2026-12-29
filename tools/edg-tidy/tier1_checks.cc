@@ -1117,10 +1117,10 @@ class PointerNames {
       return;
     }
     size_t j = i - 1;
-    bool star = false;
+    int star = 0;
     while (j > 0 && (toks_[j].kind == EDG_TOK_STAR || toks_[j].text == "&" || toks_[j].text == "&&" ||
                      toks_[j].text == "const")) {
-      star |= toks_[j].kind == EDG_TOK_STAR;
+      star += toks_[j].kind == EDG_TOK_STAR;
       --j;
     }
     if (toks_[j].kind == EDG_TOK_COMMA && declaring_) {
@@ -1155,19 +1155,34 @@ class PointerNames {
   /* `members` are the pointer members, for a name declared nowhere nearer. */
   bool pointer(size_t i, const std::unordered_set<std::string> &members) const {
     const std::string &name = toks_[i].text;
+    /* Unary `*`s in front: what is compared or assigned is what it points at. */
+    int derefs = 0;
+    size_t j = i;
+    while (j > 0 && toks_[j - 1].kind == EDG_TOK_STAR) {
+      --j;
+      ++derefs;
+    }
+    if (derefs > 0 && j > 0) {
+      const Tok &b = toks_[j - 1];
+      /* after an operand it multiplies */
+      if (b.kind == EDG_TOK_NUMBER || b.kind == EDG_TOK_RPAREN || b.kind == EDG_TOK_RBRACKET ||
+          (b.kind == EDG_TOK_IDENTIFIER && b.text != "return")) {
+        derefs = 0;
+      }
+    }
     const bool member = i > 0 && (toks_[i - 1].kind == EDG_TOK_DOT || toks_[i - 1].kind == EDG_TOK_ARROW);
     if (!member) {
       for (auto s = scopes_.rbegin(); s != scopes_.rend(); ++s) {
         const auto found = s->find(name);
-        if (found != s->end()) return found->second;
+        if (found != s->end()) return found->second > derefs;
       }
     }
-    return members.count(name) != 0;
+    return derefs == 0 && members.count(name) != 0;
   }
 
  private:
   const std::vector<Tok> &toks_;
-  std::vector<std::unordered_map<std::string, bool>> scopes_;
+  std::vector<std::unordered_map<std::string, int>> scopes_;
   bool declaring_ = false;
 };
 
@@ -1175,15 +1190,20 @@ void check_use_nullptr(const SourceBuffer &buf,
                        const std::vector<Tok> &toks,
                        std::vector<Diagnostic> &out) {
   /* Members may be declared after the functions that use them. */
-  std::unordered_set<std::string> members;
+  std::unordered_set<std::string> members, others;
   const std::vector<Scope> scopes = token_scopes(toks);
   const size_t n = toks.size();
   for (size_t i = 1; i + 1 < n; ++i) {
     if (!scopes[i].code && toks[i].kind == EDG_TOK_IDENTIFIER && toks[i - 1].kind == EDG_TOK_STAR &&
         (toks[i + 1].kind == EDG_TOK_SEMI || toks[i + 1].kind == EDG_TOK_ASSIGN)) {
       members.insert(toks[i].text);
+    } else if (!scopes[i].code && toks[i].kind == EDG_TOK_IDENTIFIER && toks[i - 1].kind == EDG_TOK_IDENTIFIER &&
+               (toks[i + 1].kind == EDG_TOK_SEMI || toks[i + 1].kind == EDG_TOK_ASSIGN)) {
+      others.insert(toks[i].text);
     }
   }
+  /* A name some class holds as a number says nothing of another's object. */
+  for (const std::string &name : others) members.erase(name);
   PointerNames names(toks);
 
   const std::vector<std::string> null_macros = option_list("modernize-use-nullptr", "NullMacros", "NULL");

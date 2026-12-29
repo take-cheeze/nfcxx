@@ -1093,7 +1093,10 @@ void more_nullptr(const TokenPass &pass, const Decls &decls) {
     if (!null(i)) continue;
     const Tok &b = t[i - 1];
     if (b.kind == EDG_TOK_LPAREN && i >= 2) {
-      if (is_word(t[i - 2]) && pointer(t[i - 2].text)) report(i); /* `m(0)` */
+      /* `m(0)`; a call of a member or of a qualified function is none. */
+      const bool qualified = i >= 3 && (t[i - 3].kind == EDG_TOK_DOT || t[i - 3].kind == EDG_TOK_ARROW ||
+                                        t[i - 3].kind == EDG_TOK_COLON_COLON);
+      if (is_word(t[i - 2]) && !qualified && pointer(t[i - 2].text)) report(i);
       const auto f = decls.params.find(t[i - 2].text);
       if (f != decls.params.end() && !f->second.empty() && f->second[0].back() == '*') report(i);
     } else if (b.kind == EDG_TOK_RPAREN && i >= 3 && t[i - 2].kind == EDG_TOK_STAR) {

@@ -108,3 +108,18 @@ struct C { auto shown() const -> int { return 1; } C() {} ~C() {} };
 auto math(int a, int b) -> int { int c = a + b * 2; return c; }
 EOF
 )" "$(fixed_by modernize-use-trailing-return-type)"
+# A dereference, a member of another class and a qualified call are not null pointers.
+cat > "$TMP/fixnp.cc" <<'EOF'
+struct V { static V number(double x); };
+void reg(int *number);
+double as_dbl(int);
+void f(int a, int b) {
+  double x = as_dbl(a), y = as_dbl(b);
+  if (y == 0) { V::number(0); }
+}
+void g(int *y, int *d) { *d = 0; }
+void h(double y, int **pp) { if (y == 0) {} if (**pp == 0) {} *pp = 0; }
+struct P { int *off; }; struct Q { int off; };
+void k(Q &q, int *off) { q.off = 0; *off = 0; }
+EOF
+assert_eq "use-nullptr leaves numbers alone" "$("$BIN" --fast --checks='-*,modernize-use-nullptr' "$TMP/fixnp.cc" -- -std=c++17 2>/dev/null | sed 's/^[^:]*:\([0-9]*:[0-9]*\):.*/\1/')" "9:69"
