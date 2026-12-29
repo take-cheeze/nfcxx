@@ -21,7 +21,8 @@ specification is unclear.
 Run `tests/amp/run.sh` with the GPU's Vulkan driver (`VK_ICD_FILENAMES`). On NVIDIA:
 
 - `--amp` asks the kernels to keep NaN and infinity (`SignedZeroInfNanPreserve`); without it the driver folded
-  `0 / (v - v)` to a number.
+  `0 / (v - v)` to a number. The runtime drops the request on lavapipe, which keeps them anyway and whose 25.2 release does the
+  folding only when asked.
 - Everything a kernel calls is inlined. A call left in place keeps values in the invocation's stack, which is heap memory
   across the bus: a 16M-element saxpy took 1371 ms a launch instead of 38 ms.
 - The heap is one host-visible buffer in system memory, host-cached so that `synchronize` reads it quickly. Kernels reach

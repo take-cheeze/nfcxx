@@ -398,6 +398,14 @@ class vk_rt {
     uint32_t w;
     while (std::fread(&w, 4, 1, f) == 1) words.push_back(w);
     std::fclose(f);
+    // lavapipe keeps NaN and infinity unasked, and Mesa 25.2's folds 0 / x to 0 when a module asks it to with
+    // SignedZeroInfNanPreserve (sycl-build.rb --amp), even for x = 0: drop that execution mode there
+    if (props.vendorID == VK_VENDOR_ID_MESA)
+      for (size_t i = 5; i < words.size() && words[i] >> 16; ) {
+        const uint32_t count = words[i] >> 16, op = words[i] & 0xffff;
+        if (op == 16 && count == 4 && words[i + 2] == 4461) words.erase(words.begin() + i, words.begin() + i + count);
+        else i += count;
+      }
     VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
     smci.codeSize = words.size() * 4;
     smci.pCode = words.data();
