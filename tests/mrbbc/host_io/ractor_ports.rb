@@ -47,4 +47,41 @@ rescue Ractor::RemoteError => e
 end
 # (a ractor still waiting when the program ends does not outlive it)
 Ractor.new { Ractor.receive }
+# ports in messages: to a ractor made before them, home again, in Arrays and Hashes, many times over
+# a ractor made before any of the ports it is sent
+worker = Ractor.new do
+  while (job = Ractor.receive) != :stop
+    n, reply = job[:n], job[:reply]
+    reply << n * n
+  end
+  :done
+end
+ports = 3.times.map { Ractor::Port.new }
+ports.each_with_index { |port, i| worker << { n: i + 2, reply: port } }
+p ports.map(&:receive)
+# a ractor's own port, sent back to its maker; ports in an Array; a port that comes home is itself
+boss = Ractor::Port.new
+child = Ractor.new(boss) do |out|
+  mine = Ractor::Port.new
+  out << [mine, out, "x" * 200_000]
+  mine.receive + 1
+end
+theirs, home, big = boss.receive
+p home == boss, theirs == boss, big.size
+theirs << 41
+p child.value
+# many messages that carry ports do not use up descriptors
+600.times do
+  worker << { n: 1, reply: boss }
+  boss.receive
+end
+p :many
+# a port handed from ractor to ractor
+a = Ractor.new { Ractor.receive << "hello" }
+b = Ractor.new { to, through = Ractor.receive; to << through; :passed }
+last = Ractor::Port.new
+b << [a.default_port, last]
+p last.receive, b.value
+worker << :stop
+p worker.value
 p :end

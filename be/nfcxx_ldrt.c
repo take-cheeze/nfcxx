@@ -204,7 +204,7 @@ void __nfcxx_i128_copy(void *d, const void *a) { i128_wr(d, i128_rd(a)); }
    Built where long double is the x87 extended format (x86-64, NFCXX_LD_BYTES = 10) or IEEE binary128 (__LDBL_MANT_DIG__ ==
    113, e.g. aarch64 Linux, NFCXX_LD_BYTES = 16). Was x86-64 only; the binary128 case is needed for the same helper names.
    Not built where long double is a double (Apple arm64), so that archive is unchanged. */
-#if defined(__SIZEOF_INT128__) && (defined(__x86_64__) || __LDBL_MANT_DIG__ == 113)
+#if (defined(__SIZEOF_INT128__) && defined(__x86_64__)) || __LDBL_MANT_DIG__ == 113
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -212,6 +212,9 @@ void __nfcxx_i128_copy(void *d, const void *a) { i128_wr(d, i128_rd(a)); }
 #include <string.h>
 
 typedef long double ld;
+#ifndef NFCXX_LD_BYTES /* no __int128, so the section above did not define it */
+#define NFCXX_LD_BYTES sizeof(ld)
+#endif
 
 #if defined(__x86_64__) && !defined(_WIN32)
 /* The x87 register of a long double result (SysV: class X87, returned in st(0)). Path A (cproc) calls the push helper
@@ -274,6 +277,23 @@ u64 __nfcxx_ld_to_u(const ld *a, int bits)
   u64 mask = bits >= 64 ? ~0ULL : ((u64)1 << bits) - 1;
   if (!(t >= 0 && t < hi)) return ((u64)1 << 63) & mask;
   return (u64)t;
+}
+#elif defined(__riscv) && __riscv_xlen == 32
+/* newlib has no truncl or ldexpl for a binary128 long double: the bounds are made from integers, the conversion is libgcc's */
+static ld ld_pow2(int n) { ld v = 1; while (n-- > 0) v *= 2; return v; }
+
+s64 __nfcxx_ld_to_s(const ld *a, int bits)
+{
+  ld hi = ld_pow2(bits - 1);
+  if (!(*a > -hi - 1 && *a < hi)) abort();
+  return (s64)*a;
+}
+
+u64 __nfcxx_ld_to_u(const ld *a, int bits)
+{
+  ld hi = ld_pow2(bits);
+  if (!(*a > -1 && *a < hi)) abort();
+  return (u64)*a;
 }
 #else
 s64 __nfcxx_ld_to_s(const ld *a, int bits)

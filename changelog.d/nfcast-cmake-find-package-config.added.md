@@ -1,0 +1,1 @@
+- nfcast-cmake: `find_package` config mode, with version files; `export()` files name the build tree's artifacts, and export files can be included twice.

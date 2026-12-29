@@ -4,6 +4,8 @@ Their inputs are the same plane of frames that come one after the other. scripts
 what that has to do with the frames of a video. Each is what libavfilter 6.1.1 computes for 8 bits; nothing here is proved:
 tests/lean-pathb/vision/front.py compares it with ffmpeg.
 """
+import functools
+
 import numpy as np
 
 from vision_filters import _clip, _distance, _join, _overlay
@@ -185,6 +187,52 @@ def _amplify(g, planes, a):
     return [g.above(a["threshold"], size, r, planes[len(planes) // 2])]
 
 
+def _fade(g, planes, a):
+    """A plane, and the number of its frame as four bytes, the least first. In the frames before number `first` the factor is 0, from
+    number `done` on 65535, and between them (n * step - base) * per / over rounded down; turn: the other way around. A pixel p becomes
+    (p - colour) * factor / 65536 and the colour, with `half` to round, unless the factor is 65535."""
+    v, number = planes
+    n = None
+    for i in range(4):
+        byte = g.mul(g.long(g.pick(number, 3, [i])), 1 << 8 * i)
+        n = byte if n is None else g.add(n, byte)
+    n = g.clamp(n, 0, a["done"])
+    f = g.clamp(g.div(g.mul(g.add(g.mul(n, a["step"]), -a["base"]), a["per"]), a["over"]), 0, 65535)
+    f = g.where("Greater", n, a["done"] - 1, 65535, g.where("Greater", n, a["first"] - 1, f, 0))
+    f = g.short(f)
+    if a["turn"]:
+        f = g.add(g.mul(f, -1), 65535)
+    f = g.pick(g.pick(f, 2, [0] * v.h), 3, [0] * v.w)
+    c = a["colour"]
+    made = g.clamp(g.shr(g.add(g.mul(g.add(v, -c), f), c * 65536 + a["half"]), 16))
+    return [g.where("Equal", f, 65535, v, made)]
+
+
+def _deflicker(g, planes, a):
+    """The luma of this frame and of those after it. This one is multiplied by the mean of their mean levels over its own, in
+    float32 and in their order: the arithmetic mean, the harmonic or the quadratic one. A frame of zeros stays one."""
+    h, w = planes[0].size
+    n = len(planes)
+    sums = [g.pick(g.pick(g.cumsum(g.cumsum(p, 3), 2), 2, [h - 1]), 3, [w - 1]) for p in planes]
+    first = g.real(g.max(sums[0], g.flat(1, 1, 1))) / (w * h)
+    level = [g.real(s) / (w * h) for s in sums]
+    if a["mode"] == "hm":
+        least = functools.reduce(g.min, sums)
+        level = [g.real(g.max(s, g.flat(1, 1, 1))) / (w * h) for s in sums]
+        level = [(v * 0 + 1) / v for v in level]
+    elif a["mode"] == "qm":
+        level = [v.square() for v in level]
+    total = functools.reduce(lambda s, v: s + v, level)
+    if a["mode"] == "hm":
+        total = g.real_above(g.real(least), 0.5, (total * 0 + n) / total, 0)
+    else:
+        total = total / n
+        if a["mode"] == "qm":
+            total = total.sqrt()
+    f = g.pick(g.pick(total / first, 2, [0] * h), 3, [0] * w)
+    return [(g.real(planes[0]) * f).byte()]
+
+
 def _atadenoise(g, planes, a):
     """The frames around the one in the middle, in the order of time. It is averaged with those before and after it, up to the first
     that differs by more than thresholds[0], or with which the differences sum to more than thresholds[1]."""
@@ -345,6 +393,87 @@ def _super2xsai(g, planes, a):
     return out
 
 
+def lagfun_table(decay):
+    """vf_lagfun.c keeps for each pixel the float32 v = max(p, v * decay) and answers it rounded. v is a byte x that was multiplied
+    by decay m times, or so small that it is rounded to 0 and every byte from 1 on takes its place: (m and x -> v rounded;
+    m and x -> the least byte that takes its place in the next frame), for m from 0 to the last whose values are not all of that kind."""
+    d = np.float32(decay)
+    rows = [np.arange(256, dtype=np.float32)]
+    while d != 1 and rows[-1][255] * d > np.float32(.5) and len(rows) <= 4096:
+        rows.append(rows[-1] * d)
+    made = np.array(rows)
+    after = made * d
+    return np.rint(made).astype(np.int32), np.where(after > np.float32(.5), np.ceil(after), 0).astype(np.int32)
+
+
+def _lagfun(g, planes, a):
+    """A plane, then for each of its pixels: the byte that v was made of, and how many frames ago, as a low byte and if need be
+    a high one. Those three are answered again, for the next frame, behind the result."""
+    p, x, *age = planes
+    made, least = lagfun_table(a["decay"])
+    ages = len(made)
+    if len(age) != (ages > 1) + (ages > 256):
+        raise ValueError(f"lagfun: {len(age)} planes of ages for {ages} ages")
+    if ages == 1:  # decay 1: the greatest so far. decay near 0: the pixel itself
+        kept = g.where("Greater", p, g.add(g.table(least[0], x), -1), p, x)
+        return [kept, kept]
+    m = age[0] if len(age) == 1 else g.add(age[0], g.mul(age[1], 256))
+    m = g.clamp(m, 0, ages - 1)
+    threshold = g.add(g.table(least.ravel(), g.add(g.mul(m, 256), x)), -1)
+    x = g.where("Greater", p, threshold, p, x)
+    m = g.where("Greater", p, threshold, 0, g.clamp(g.add(m, 1), 0, ages - 1))
+    out = g.table(made.ravel(), g.add(g.mul(m, 256), x))
+    if len(age) == 1:
+        return [out, x, m]
+    high = g.shr(m, 8)
+    return [out, x, g.clamp(g.sub(m, g.mul(high, 256))), high]
+
+
+def _tmidequalizer(g, planes, a):
+    """vf_tmidequalizer.c: the frames around the one in the middle, in the order of time. For each value the table has the mean
+    of it and of the values that the other frames have as often below them, those of the frames before weighted by `kernel` from
+    the farthest on and those behind from the nearest on, in float32. The C's histograms are counts / 256 in float, which are
+    exact, so it compares them as the counts compare."""
+    r = len(planes) // 2
+    cur = planes[r]
+    sums = [g.cumsum(g.counts(p, 256), 3) for p in planes]
+    for s in sums:
+        s.lo, s.hi = 0, cur.h * cur.w
+    values = g.cols(np.arange(256), 1)
+    total, weight = g.real(values), np.float32(1)
+    for j, other in enumerate(sums[:r] + sums[r + 1:]):
+        at = g.cols(np.zeros(256, int), 1)  # how many values of `other` have fewer pixels up to them: up to 255
+        for step in (128, 64, 32, 16, 8, 4, 2, 1):
+            at = g.where("Greater", sums[r], g.taken(other, g.add(at, step - 1)), g.add(at, step), at)
+        k = np.float32(a["kernel"][j % r])
+        weight = weight + k
+        total = total + g.real(at) * k
+    table = (total / weight).lrint()
+    table.lo, table.hi = max(table.lo, 0), min(table.hi, 255)
+    return [g.taken(table, cur)]
+
+
+def _framerate(g, planes, a):
+    """vf_framerate.c: this plane of two frames, mixed by factor / 128 with halves up, as the x86 code does. With the scene
+    score: also the luma of the two, and of the two that the score was last taken of. Where the score is `scene` or more, the
+    nearer of the two is taken. The score is the mean difference of the two, in percent, or how far it is from that mean of
+    the two before, if that is less; in double, rounded to float."""
+    x, y = planes[:2]
+    mixed = g.shr(g.sum([(x, 128 - a["factor"]), (y, a["factor"])], 64), 7)
+    if len(planes) == 2:
+        return [mixed]
+    h, w = planes[2].size
+
+    def mafd(u, v):
+        sad = g.pick(g.pick(g.cumsum(g.cumsum(_distance(g, u, v), 3), 2), 2, [h - 1]), 3, [w - 1])
+        return g.real(sad, np.float64) * np.float64(100) / np.float64(w * h) / np.float64(256)
+
+    now, before = mafd(*planes[2:4]), mafd(*planes[4:6])
+    score = now.min((now - before).max(before - now)).to(np.float32).to(np.float64)
+    score = g.pick(g.pick(score, 2, [0] * x.h), 3, [0] * x.w)
+    return [g.above(np.float64(a["scene"]), score, mixed, y if a["factor"] > 64 else x)]
+
+
 _ROWS = ("made", "second")
 WRITTEN = {
     "mean": ((), _mean),
@@ -353,10 +482,15 @@ WRITTEN = {
     "bwdif": ((*_ROWS, "intra"), _bwdif),
     "w3fdif": (("made", "complex"), _w3fdif),
     "kerndeint": (("made", "threshold", "two_way", "all", "alone", "range", "color"), _kerndeint),
+    "deflicker": (("mode",), _deflicker),
+    "fade": (("first", "done", "step", "base", "per", "over", "turn", "colour", "half"), _fade),
     "amplify": (("factor", "threshold", "tolerance", "low", "high"), _amplify),
+    "tmidequalizer": (("kernel",), _tmidequalizer),
+    "framerate": (("factor", "scene"), _framerate),
     "atadenoise": (("thresholds", "serial"), _atadenoise),
     "dotcrawl": (("spatial", "temporal"), _dotcrawl),
     "rainbows": (("temporal", "least"), _rainbows),
     "lowpass": (("first", "complex"), _lowpass),
+    "lagfun": (("decay",), _lagfun),
     "super2xsai": ((), _super2xsai),
 }

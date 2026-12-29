@@ -1,0 +1,1 @@
+- mrbbc: `Object.__freeze_constants` makes every later constant set, reassignment, removal, `private_constant`, `autoload` and new class or module raise `FrozenError` (opt-in; nothing changes without the call).

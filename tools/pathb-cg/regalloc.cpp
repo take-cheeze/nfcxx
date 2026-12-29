@@ -752,7 +752,7 @@ struct Alloc_ {
     size_t nobjs = 0;
     for (size_t i = 0; i < vals.size(); i++) {
       if (find((int32_t)i) != (int32_t)i) continue;
-      uint32_t size = f.cls[vals[i]] >= X ? bytes(f.cls[vals[i]]) : mc.word;   // (a phi and its arguments are of one class)
+      uint32_t size = f.cls[vals[i]] >= X ? bytes(f.cls[vals[i]]) : f.cls[vals[i]] == D ? 8 : mc.word;   // (a phi and its arguments are of one class)
       size_t o = 0;
       size_t from = nobjs > 64 ? nobjs - 64 : 0;
       for (o = from; o < nobjs; o++)
@@ -853,13 +853,16 @@ struct Alloc_ {
   }
 
   static uint8_t bytes(uint8_t c) { return c == L || c == D ? 8 : c == X ? 16 : c == Y ? 32 : 4; }
+  bool rv32() const { return mc.word == 4 && mc.arch == R64; }
+  // the class of a word that goes through a float register: rv32's holds 4 bytes of it (fmv.w.x, flw, fsw), not 8
+  uint8_t infreg(uint8_t c) const { return rv32() && bytes(c) == 4 ? (uint8_t)S : (uint8_t)D; }
   void mov(int d, int s, uint8_t cls) {
     MIns i;
     bool df = isfreg(d), sf = isfreg(s);
     i.op = df == sf ? MMov : MFmov;
     i.fp = df;
     i.afp = sf;
-    i.sz = df != sf ? 8 : bytes(cls);
+    i.sz = df != sf ? rv32() ? 4 : 8 : bytes(cls);
     i.d = d + 1;
     i.a = s + 1;
     out->push_back(i);
@@ -934,7 +937,7 @@ struct Alloc_ {
       int t = !mem && !isfreg(x.s.n) ? (int)mc.itmp : (int)mc.ftmp;
       Loc s = x.s;
       if (s.k == Loc::R) mov(t, s.n, isfp(x.cls) ? x.cls : (uint8_t)L);
-      else load(t, s.n, isfp(x.cls) ? x.cls : (uint8_t)(isfreg(t) ? D : L));
+      else load(t, s.n, isfp(x.cls) ? x.cls : isfreg(t) ? infreg(x.cls) : (uint8_t)L);
       for (Move &y : m)
         if (y.s == s) y.s = {Loc::R, t};
       held = t;
@@ -951,7 +954,7 @@ struct Alloc_ {
       return;
     }
     if (x.s.k == Loc::R) {
-      store(x.d.n, x.s.n, isfreg(x.s.n) && !isfp(x.cls) ? (uint8_t)D : x.cls);
+      store(x.d.n, x.s.n, isfreg(x.s.n) && !isfp(x.cls) ? infreg(x.cls) : x.cls);
       return;
     }
     if (x.s.k == Loc::C && made[x.s.n].op == MImm && !made[x.s.n].fp && (mc.amode ? (int32_t)made[x.s.n].imm == made[x.s.n].imm : !made[x.s.n].imm)) {
@@ -978,8 +981,8 @@ struct Alloc_ {
     if (x.s.k == Loc::C) remake(t, x.s.n);
     else if (t == held) {   // (through the other one, 8 bytes at a time, whatever they are)
       t = t == mc.itmp ? (int)mc.ftmp : (int)mc.itmp;
-      uint8_t c = t == mc.itmp ? L : D;
-      for (int at = 0; at < bytes(x.cls); at += 8) {
+      const uint8_t c = t == mc.itmp ? rv32() ? W : L : rv32() ? infreg(x.cls) : (uint8_t)D;
+      for (int at = 0; at < bytes(x.cls); at += bytes(c)) {
         load(t, x.s.n, c);
         out->back().mem.disp = at;
         store(x.d.n, t, c);

@@ -115,7 +115,7 @@ void Asm::align(uint64_t bytes, int fill, uint32_t max) {
 				cur->align = bytes;
 			return;
 		}
-		if (arch == Arch::RISCV64 && cur->exec() && bytes == 4) { // no alignment to gas: instructions have it
+		if (riscv() && cur->exec() && bytes == 4) { // no alignment to gas: instructions have it
 			if (cur->align < 4)
 				cur->align = 4;
 			return;
@@ -159,7 +159,7 @@ void Asm::data_value(const Value &v, int size, uint8_t rel) {
 	}
 	if (!x86() && (cur->exec() || cur->mapping == 'x'))
 		map('d');
-	if (arch == Arch::RISCV64 && (rel || (size < 4 && v.add && !v.sub)))
+	if (riscv() && (rel || (size < 4 && v.add && !v.sub)))
 		refuse("relocation not supported in data");
 	if ((rel == R_GOT_HERE || (rel == R_GOTPCREL && format == Format::MACHO)) && size == 4)
 		return fixup(v, size, R_GOT_HERE);
@@ -485,7 +485,7 @@ struct Parser {
 				std::swap(b.add, b.sub);
 				b.c = (int64_t)(0 - (uint64_t)b.c);
 			}
-			const bool code_moves = as.arch == Arch::RISCV64; // (the linker subtracts)
+			const bool code_moves = as.riscv(); // (the linker subtracts)
 			for (const Sym *x : {a.sub, b.sub}) // (clang has rules of its own for these)
 				if (x && as.clang() && (x->has_equ || (!x->sec && (a.add == x || b.add == x))))
 					refuse("difference of symbols not supported");
@@ -743,7 +743,7 @@ void Asm::directive(std::string_view d) {
 		refuse("directive not supported: " + str(d));
 	if (d.substr(0, 5) == ".cfi_")
 		return cfi_directive(d);
-	if (arch == Arch::RISCV64 && d == ".option") { // the vector extension, for all of the file
+	if (riscv() && d == ".option") { // the vector extension, for all of the file
 		ws();
 		const bool named = name() == "arch";
 		if (named)
@@ -776,7 +776,7 @@ void Asm::directive(std::string_view d) {
 			map('d');
 		if (arch == Arch::ARM64 && d == ".half")
 			refuse("directive not supported: " + str(d));
-		if (arch == Arch::RISCV64 && (what == D_INST || what == D_ARCH || what == D_LTORG || d == ".xword"))
+		if (riscv() && (what == D_INST || what == D_ARCH || what == D_LTORG || d == ".xword"))
 			refuse("directive not supported: " + str(d));
 	} else if (d == ".half" || (what == D_NOTHING && arch != Arch::X86_64) || what == D_INST || what == D_ARCH || what == D_LTORG || d == ".xword" || d == ".dword")
 		refuse("directive not supported: " + str(d));
@@ -801,7 +801,7 @@ void Asm::directive(std::string_view d) {
 		} while (eat(','));
 	};
 	auto zeros = [&](uint64_t n, uint8_t v) {
-		if (n && (arch == Arch::ARM64 || (arch == Arch::RISCV64 && cur->exec())))
+		if (n && (arch == Arch::ARM64 || (riscv() && cur->exec())))
 			map('d');
 		if (n > (uint64_t)1 << 40)
 			refuse("size out of range");
@@ -813,7 +813,7 @@ void Asm::directive(std::string_view d) {
 			refuse("too much data");
 		else {
 			cur->data.insert(cur->data.end(), n, v);
-			if (n && arch == Arch::RISCV64)
+			if (n && riscv())
 				cur->breaks.push_back(cur->here());
 		}
 	};
@@ -1004,7 +1004,7 @@ void Asm::directive(std::string_view d) {
 					put_uleb(cur->data, (uint64_t)v.c);
 				continue;
 			}
-			if (arch == Arch::RISCV64 && (sign || !v.add || !v.sub))
+			if (riscv() && (sign || !v.add || !v.sub))
 				refuse("LEB128 of symbols");
 			Frag f;
 			f.kind = sign ? Frag::Sleb : Frag::Uleb;
@@ -1036,7 +1036,7 @@ void Asm::directive(std::string_view d) {
 
 void Asm::run(const char *src) {
 	p = src;
-	rvc &= arch == Arch::RISCV64;
+	rvc &= riscv();
 	symtab.reserve(4096);
 	if (format == Format::MACHO)
 		lse = crc = true, // (Apple's processors have them)
@@ -1046,7 +1046,7 @@ void Asm::run(const char *src) {
 		data = section(".data", "", 1, 3, 0);
 		bss = section(".bss", "", 8, 3, 0);
 	}
-	if (arch == Arch::RISCV64)
+	if (riscv())
 		text->align = rvc ? 2 : 4;
 	if (format == Format::COFF)
 		text->align = data->align = bss->align = 16;
@@ -1114,7 +1114,7 @@ void Asm::run(const char *src) {
 				d.second = nullptr;
 			} else
 				d.first = mark();
-			if (arch == Arch::RISCV64) { // its relocations name it
+			if (riscv()) { // its relocations name it
 				names.push_back(".L" + std::to_string(n) + '\2' + std::to_string(++numbered_count[n]));
 				d.first->name = names.back();
 			}
@@ -1157,7 +1157,7 @@ void Asm::run(const char *src) {
 			continue;
 		else if (arch == Arch::ARM64)
 			arm64_instruction(n);
-		else if (arch == Arch::RISCV64)
+		else if (riscv())
 			riscv_instruction(n);
 		else
 			instruction(n);

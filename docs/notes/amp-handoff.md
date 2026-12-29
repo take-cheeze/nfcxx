@@ -71,10 +71,10 @@ one to its wrapper.
 - Direct3D interop, staging `data()` and pitches, `double` precision for the math functions beyond `exp`, `exp2`, `log`,
   `log2`, `sin`, `cos`, `tan` and `pow`.
 - The texture and math API added last follows MSVC's from memory; check it against Microsoft's reference.
-- **Unsolved:** `vulkan tiles` in `tests/amp/run.sh` segfaulted once in CI. Under `valgrind --smc-check=all`, lavapipe's
-  compiled shader reads freed memory in most runs of AMP kernels that use `tile_static` (none with `LP_NUM_THREADS=0`, none
-  seen in a plain SYCL kernel with a `static thread_local`). Whether that is what crashed is not shown.
-- The float `log1p` on Vulkan is probably only absolutely accurate near 0 (seen while writing `lgamma`, not fixed).
+- Lavapipe before Mesa 26 runs a workgroup-memory access for the lanes outside its branch too and checks no bounds, which
+  made `vulkan tiles` segfault now and then. Both SPIR-V emitters clamp the word index for it.
+- `asin` (4e-4 relative) and `atan` (2e-5) are as loose as the driver on Vulkan. SYCL's own `log`, `sinh` and `tanh` are
+  the driver's too: only the AMP headers compute the fragile ranges themselves.
 
 ## Updating the front end
 

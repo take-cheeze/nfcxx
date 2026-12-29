@@ -45,7 +45,7 @@ module PathbLto
   VALUE_WL = %w[-T --subsystem --out-implib --stack --image-base --export-dynamic-symbol --export-dynamic-symbol-list --version-script --dynamic-list --exclude-libs -soname --soname -h --dynamic-linker -I -Map -rpath -rpath-link].freeze
   PLAIN = %w[-shared -rdynamic -pthread -pie -no-pie -static -static-pie -static-libgcc -static-libstdc++ -s -w -g -pipe -m64 -nostartfiles
              -nostdlib -nodefaultlibs -mlittle-endian -msoft-float -mwindows -mconsole -municode -mthreads].freeze
-  PLAIN_RE = /\A(?:-[LlOgWf]|-mcpu=|-mfloat-abi=|-std=|-march=|-mtune=|-D|-I)/
+  PLAIN_RE = /\A(?:-[LlOgWf]|-mabi=|-mcpu=|-mfloat-abi=|-std=|-march=|-mtune=|-D|-I)/
   PLAIN_WL = /\A(?:--gc-sections|--no-gc-sections|--as-needed|--no-as-needed|-O\d|--build-id(?:=.*)?|-rpath(?:=.*)?|-rpath-link(?:=.*)?|--enable-new-dtags|--disable-new-dtags|--start-group|--end-group|-z|relro|norelro|now|lazy|noexecstack|defs|--no-undefined|--hash-style=.*|--icf=.*|--strip-all|--strip-debug|-s|-S|--threads(?:=.*)?|--no-threads|--fatal-warnings|--no-fatal-warnings|--color-diagnostics(?:=.*)?|--sort-common|--warn-common|--(?:no-)?warn-(?:rwx-segments|mismatch|execstack)|--print-memory-usage|-T|-T(?:text|data|bss|rodata-segment|ldata-segment)\S*|--subsystem(?:[=,].*)?|--out-implib(?:=.*)?|--stack(?:=.*)?|--image-base(?:=.*)?|--(?:enable|disable)-(?:auto-import|runtime-pseudo-reloc)|--export-all-symbols|--exclude-all-symbols|--dynamicbase|--nxcompat|--high-entropy-va|-Bstatic|-Bdynamic|--push-state|--pop-state|-(?:static|dy|dn))\z/
 
   # The bytes of section NAME of the little-endian ELF file whose content is DATA (ELF64, or ELF32 for the i386 target), or nil
@@ -236,7 +236,12 @@ module PathbLto
 
   def cross_prefix(cmd)
     return MINGW if mingw?(cmd)
-    csky?(cmd) ? cmd[0][/\A(.*-)[^-\/]+\z/, 1] : ""
+    csky?(cmd) || rv32?(cmd) ? cmd[0][/\A(.*-)[^-\/]+\z/, 1] : ""
+  end
+
+  # A link for bare-metal 32-bit RISC-V (scripts/nfcxx-rv32.rb): by its toolchain's compiler driver
+  def rv32?(cmd)
+    File.basename(cmd[0]).match?(/\Ariscv(?:32|64)?-[\w-]*(?:g\+\+|gcc)\z/)
   end
 
   # A link for bare-metal C-SKY (docs/notes/pathb-csky.md): by its toolchain's compiler driver or linker

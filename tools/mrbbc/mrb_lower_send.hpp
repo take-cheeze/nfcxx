@@ -178,6 +178,7 @@ const SendRow kSendRows[] = {
     {"itself regexp default default_proc compare_by_identity? next_float prev_float subclasses attached_object", 0, 0, 0, "mrbbc_core_named", "rrs", 0, ' '},
     {"__autoload_note", 0, 2, 2, "mrbbc_autoload_note", "rr12", 0, ' '},
     {"__autoload_path", 0, 1, 1, "mrbbc_autoload_path", "rr1", 0, ' '},
+    {"__freeze_constants", 0, 0, 0, "mrbbc_freeze_constants", "rr", 0, ' '},
     // each_char, each_line and times without a block: the Array an Enumerator of them would give
     {"each_char", 0, 0, 0, "mrbbc_str_chars", "rr", 0, ' '},
     {"each_line", 0, 0, 0, "mrbbc_str_lines", "rr", 0, ' '},
@@ -558,7 +559,7 @@ void emit_struct_kwinit(Ctx &c, const Shared &sh, unsigned a) {
   if (kw != sh.struct_kwinit.end()) c.line("(eval (call void &\"mrbbc_struct_kwinit\" " + c.reg(a) + " (const int " + num(kw->second) + ")))");
 }
 
-void call_facts_send_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const std::map<std::uint32_t, int> &facts);
+void call_facts_send_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const RegFacts &facts);
 // Whether a send of name to a value the facts prove of a core class itself is the builtin's alone: a builtin's name that the
 // program or a native defines too (else the send is the builtin's as it is), on no core class
 // site: 1 for an Array, 2 for a Hash every use of which the flow follows (ARRAY_ELEMS): no method was defined on the value
@@ -620,10 +621,10 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       c.exact_arr_pc != in.pc && (c.kind == Kind::Method || c.kind == Kind::Block)) {
     const int kind = c.send_maybe;
     c.send_maybe = kTyNone;
-    std::map<std::uint32_t, int> with = *c.site_facts;
-    const std::map<std::uint32_t, int> without = with;
+    RegFacts with = *c.site_facts;
+    const RegFacts without = with;
     with[a] = kind;
-    const auto prepare = [&](const std::map<std::uint32_t, int> &facts) {
+    const auto prepare = [&](const RegFacts &facts) {
       typed_direct_prepare(c, sh, in, facts);
       exact_core_prepare(c, sh, in, facts);
       recv_direct_prepare(c, sh, in, facts);

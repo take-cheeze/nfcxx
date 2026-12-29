@@ -1,0 +1,1 @@
+- nfld: the `ld` wrapper turns libuv's io_uring off for the native linker (a 134 MB link: 141 ms to 134 ms).

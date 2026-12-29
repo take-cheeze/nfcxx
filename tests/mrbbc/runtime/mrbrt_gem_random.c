@@ -119,8 +119,10 @@ static MtState *mt_of_default(void) {
   return mt_default;
 }
 
+#if !defined(MRBBC_NO_WORLD_IMAGE) || !MRBBC_NO_WORLD_IMAGE
 /* whether the default generator has been seeded (the world image refuses a boot that drew from it or seeded it) */
 RT_SHARED int random_default_used(void) { return mt_default_ready || mt_default_seed != 0; }
+#endif
 
 static int random_object(const MV *v) { return tag_of(v) == MRBBC_OBJ && obj_of(v)->cls == builtin_cls(BC_RANDOM); }
 

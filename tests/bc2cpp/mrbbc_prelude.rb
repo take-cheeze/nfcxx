@@ -31,9 +31,11 @@ def check(program, dir)
 
   # `# with: FILE`: another source of the runtime's directory after the prelude
   with = File.read(program).scan(/^# with: (\S+)$/).flatten.map { |file| File.join(File.dirname(PRELUDE), file) }
+  # `# no-const-final`: a program that reassigns or removes a constant (mrbbc_lower's --no-const-final)
+  const_final = !File.read(program).include?("\n# no-const-final\n")
   %w[8 4].product([nil, '1']).each do |value, threshold|
     exe = File.join(dir, "#{name}-#{value}")
-    ScriptWorldMrbbcBuild.build(sources: [PRELUDE, *with, program], output: exe, value: value, emitter: EMITTER) unless File.exist?(exe)
+    ScriptWorldMrbbcBuild.build(sources: [PRELUDE, *with, program], output: exe, value: value, emitter: EMITTER, const_final: const_final) unless File.exist?(exe)
     out, err, st = Open3.capture3({ 'MRBBC_GC_THRESHOLD' => threshold, 'MRBBC_TEST_RUBY' => RbConfig.ruby }, exe)
     raise "layout=#{value} GC=#{threshold.inspect}:\n#{out}#{err}\nwant:\n#{expected}" unless st.success? && err.empty? && out == expected
   end.size

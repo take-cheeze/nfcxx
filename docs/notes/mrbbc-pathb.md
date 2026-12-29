@@ -163,10 +163,11 @@ before the program's top level runs. `tests/mrbbc/runtime/mruby_compat/test/run_
 program calls a native class, and its output is checked.
 
 Not supported yet, and refused or raised as NotImplementedError: methods of core classes other than Object (some work via
-`mrb_define_method`), and `Proc` objects made in C. The native methods are not reached by the dynamic `send` of a name the
-program does not list. `mrb_data_object_alloc` keeps its pointer in an instance variable named `__nfcx_data`.
-`mrb_get_args` supports `:`, floats, post-rest arguments (`*` followed by trailing specifiers), and tracks any `malloc`'d
-String copy made for `z` on the native call frame so it is freed when the call returns or raises.
+`mrb_define_method`). C-function `Proc` methods are supported via `mrb_proc_new_cfunc`, `mrb_proc_new_cfunc_with_env`,
+`mrb_proc_cfunc_env_get`, and `mrb_define_method_raw` (`mruby_host.h`). The native methods are not reached by the dynamic
+`send` of a name the program does not list. `mrb_data_object_alloc` keeps its pointer in an instance variable named
+`__nfcx_data`. `mrb_get_args` supports `:`, floats, post-rest arguments (`*` followed by trailing specifiers), and tracks
+any `malloc`'d String copy made for `z` on the native call frame so it is freed when the call returns or raises.
 
 Checks: `tests/mrbbc/runtime/mruby_compat/test/run_native_gem.sh` (21 checks, value layouts 8, 4 and 16, and with
 `NATIVE_GC_STRESS=1`, which collects at every allocation) runs in `tests/mrbbc/runtime/run.sh`.
@@ -6449,3 +6450,26 @@ loads at the joins. What `MRBBC_FRAME_REGS` gains under QBE (4.5 %) gcc has by i
   program's object, the peak RSS and the runtime's malloc bytes (total and peak, `tests/mrbbc/runtime/count_alloc.c`, linked with
   `--wrap`). `LOWER_FLAGS` and `RT_FLAGS` select a variant. The `gc_*.rb` programs allocate in loops (string building,
   array churn, objects, blocks) and `int_big.rb` crosses the small-integer ranges of the word layouts.
+
+## Final constants (on by default; `--no-const-final`)
+
+A closed-world program calls `mrbbc_consts_final` first: reassigning or removing a constant that exists, a class or module
+included, raises `FrozenError` and changes nothing. New constants, classes and modules, reopening one, and removing an autoload
+that has not loaded stay allowed. `--module` images never make the call. The lowering proves nothing more from it.
+
+The Discourse world does not boot under it as it is: ActiveSupport moves `Enumerable::SoleItemExpectedError` with `remove_const`
+(core_ext/enumerable.rb), and ActionView replaces `ActionView::Template::Types` the same way (template.rb,
+`mime_types_implementation=`). A patch that logged instead of raising found no other site over boot and one round of the 32
+probed pages. Build that world with `BC2CPP_MRBBC_NO_CONST_FINAL=1` (`--no-const-final`); the same goes for any program that loads ActiveSupport's Enumerable.
+
+## Constant freeze (`Object.__freeze_constants`)
+
+The closed world's rule that a booted program redefines no constant, as an opt-in call: after it, setting, reassigning or removing a
+constant, `private_constant`, `autoload`, a `class << self` constant and a new class or module (a new constant, which may shadow an
+outer one) raise `FrozenError`. Reopening a class, `Class.new`, `Module.new` and the runtime's own lazy set-up of built-in classes
+work. The lowering proves nothing more from it: static constant slots need the values at build time.
+
+On the Discourse world (measured with the freeze turned on by a patch, 96 requests over the 32 probed pages): frozen after one
+warm-up round, no constant is touched and the pages are unchanged; frozen at the end of boot, requests fail, because files are still
+required at first use (`Scheduler`, `http_accept_language` and more, about 150 constant events in the first round). A server has to
+warm up every path before it freezes, and a path it missed raises.

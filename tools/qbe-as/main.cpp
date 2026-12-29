@@ -23,6 +23,10 @@ int main(int argc, char **argv) {
 			as.arch = Arch::ARM64;
 		else if (a == "--arch=riscv64")
 			as.arch = Arch::RISCV64;
+		else if (a == "--arch=riscv32")
+			as.arch = Arch::RISCV32;
+		else if (a == "-mabi=ilp32" || a == "-mabi=ilp32f" || a == "-mabi=ilp32d")
+			as.float_abi = a.back() == 'd' ? 4 : a.back() == 'f' ? 2 : 0;
 		else if (a == "--format=elf")
 			as.format = Format::ELF;
 		else if (a == "--format=coff")
@@ -36,7 +40,7 @@ int main(int argc, char **argv) {
 		else if (a == "-mrelax-relocations=no" || a == "-mrelax-relocations=yes")
 			as.relax_relocs = a.back() == 's';
 		else if (a == "--help") {
-			puts("usage: qbe-as [--arch=x86_64|i386|arm64|riscv64] [--format=elf|coff|macho] [--noexecstack] [-mrelax-relocations=yes|no] [-mno-relax] -o FILE.o FILE.s");
+			puts("usage: qbe-as [--arch=x86_64|i386|arm64|riscv64|riscv32] [-mabi=ilp32|ilp32f|ilp32d] [--format=elf|coff|macho] [--noexecstack] [-mrelax-relocations=yes|no] [-mno-relax] -o FILE.o FILE.s");
 			puts("-mno-relax: riscv64 without compressed instructions and linker relaxation");
 			puts("Exit status 3: something in FILE.s or the options is not supported.");
 			return 0;

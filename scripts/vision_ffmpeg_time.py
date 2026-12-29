@@ -3,12 +3,20 @@
 FILTERS is as in scripts/vision_ffmpeg_filters.py. Such a filter asks its frame for those of other times (Frame.times), and answers
 the frame that it makes, or Results if one run makes several. The arithmetic is that of scripts/vision_filters_time.py.
 """
+import fractions
+import math
+import re
+
 import numpy as np
 
 import vision_ffmpeg_filters as base
-from vision_ffmpeg_filters import ALL, P4, PLANAR, Results, _choice, _float, _int, _is, _planes, colour, f32, one, pick
-from vision_ffmpeg_text import switch
+from vision_ffmpeg_filters import ALL, P4, PLANAR, Results, _alike, _choice, _float, _int, _is, _planes, colour, f32, one, pick
+from vision_ffmpeg_text import Expression, switch
+from vision_filters_key import libm
+from vision_filters_time import lagfun_table
 
+_STUDIO = ("yuv420p", "yuv422p", "yuv444p", "yuv440p")  # black is 16 in these, 0 in the others, yuva too
+_FADED = (*(f for f in ALL if f != "gray"), *base.RGBA, "yuva420p", "yuva422p", "yuva444p")
 _TOP = {"top": 0, "t": 0, "0": 0, "bottom": 1, "b": 1, "1": 1}
 _MARK = ("tff", "bff")
 
@@ -51,6 +59,28 @@ def _amplify(f, o):
     return out
 
 
+def _tmidequalizer(f, o):
+    r = _int(o, "radius", 5, 1, 127)
+    if r > 16:
+        raise ValueError(f"the radius {r}")
+    if f.w * f.h >= 2 ** 24:
+        raise ValueError("2^24 pixels or more, which ffmpeg counts in float")
+    sigma = f32(r) * f32(_float(o, "sigma", .5, 0, 1))
+    with np.errstate(divide="ignore"):
+        exponents = [f32(np.float64(-0.5) * (n + 1) * (n + 1) / np.float64(sigma * sigma)) for n in range(r)]
+    kernel = [float(libm("expf", 1, f32)(float(e))) for e in exponents]
+    # vf_tmidequalizer.c: a video of r frames or fewer ends on copies of its first frame
+    fs = f.times(range(-r, r + 1), least=r + 1)
+    out, bits = fs[r], _int(o, "planes", 15, 0, 15)
+    before = out.fork()
+    for p in range(len(out.sub)):
+        if bits >> p & 1:
+            fs[r] = before
+            fs[0].on([p], "tmidequalizer", others=fs[1:], kernel=kernel)
+            out.names[p] = fs[0].names[p]
+    return out
+
+
 def _atadenoise(f, o):
     n = _int(o, "s", 9, 5, 129) | 1
     if n > 33:
@@ -70,6 +100,18 @@ def _atadenoise(f, o):
     return out
 
 
+def _deflicker(f, o):
+    n = _int(o, "size", 5, 2, 129)
+    mode = _choice(o, "mode", "am", {"am": "am", "0": "am", "hm": "hm", "2": "hm", "qm": "qm", "3": "qm"})  # the others are by libm
+    if switch(o.get("bypass", "0")):
+        return f
+    if 255 * f.w * f.h >= 2 ** 31:
+        raise ValueError(f"{f.w}x{f.h}: sums of more than 31 bits")
+    fs = f.times(range(n), least=n)
+    fs[0].on([0], "deflicker", others=fs[1:], mode=mode)
+    return fs[0]
+
+
 def _dedot(f, o):
     what = o.get("m", "dotcrawl+rainbows").split("+")
     if any(w not in ("dotcrawl", "rainbows", "0", "1", "2", "3") for w in what):
@@ -83,6 +125,72 @@ def _dedot(f, o):
             fs[0].on([p], name, others=fs[1:], **a)
             out.names[p] = fs[0].names[p]
     return out
+
+
+# --- by the number of the frame
+
+def _fade(f, o):
+    kind = _choice(o, "type", "in", {"in": 0, "0": 0, "out": 1, "1": 1})
+    start = _int(o, "start_frame", 0, 0, 2 ** 31 - 1)
+    frames = _int(o, "nb_frames", 25, 1, 2 ** 31 - 1)
+    alpha = int(switch(o.get("alpha", "0")))
+    rgba = colour(o.get("color", "black"))
+    black = tuple(rgba) == (0, 0, 0, 255)
+    at, length = (_microseconds(o.get(k, "0")) for k in ("start_time", "duration"))
+    if alpha and "a" not in f.comps:
+        raise ValueError(f"the alpha of {f.fmt}: it would convert")
+    if f.fmt == "gray" or "x" in f.comps or (not black and "r" not in f.comps) or (alpha and not black and f.fmt.startswith("yuva")) or (f.fmt == "gbrap" and not black and not alpha):
+        raise ValueError(f"it would convert {f.fmt}")
+    if "r" not in f.comps and f.full:
+        raise ValueError("frames of the full range: it depends on how they are named")
+    step, per_second = 1, None
+    if at or length:
+        if not f.timing or f.view:
+            raise ValueError("by the time: the times of the frames are not known here")
+        step, per_second = f.timing
+        at, length = (int(v * per_second / 1000000 + fractions.Fraction(1, 2)) for v in (at, length))  # to the nearest, halves up
+        if not length and _microseconds(o.get("duration", "0")):
+            raise ValueError("a duration of no tick")
+    # vf_fade.c: nothing before the frame `start` and the time `at`, from then on the factor grows; a start that is not given is
+    # that of the other kind at the first frame of the fade
+    first = max(start, -(-at // step))
+    base, per_frame = (start or (first if at else 0), (1 << 16) // frames) if not length else (at or (first * step if start else 0), 65535)
+    if length:
+        done = (base + length) // step + 1
+        mul, over = step, length
+    else:
+        done = base + frames + 1
+        mul, over = 1, 1
+    done = max(done, first)
+    if done > 2 ** 30 or done * mul * per_frame >= 2 ** 62:
+        raise ValueError(f"a fade that ends at the frame {done}")
+    number = f.number()
+    n = f.size(0)
+    f.flush()
+    studio = f.fmt in _STUDIO
+    rgb, packed = "r" in f.comps, "r" in f.comps and f.fmt not in ("gbrp", "gbrap")
+    for p, c in enumerate(f.comps):
+        # the alpha alone; the colours alone; or everything but the alpha, which the packed formats have among the others
+        if not (c == "a" if alpha else c != "a" if rgb and not black else c != "a" or packed):
+            continue
+        if rgb and not black and not alpha:
+            value, half = rgba["rgba".index(c)], 1 << 15
+        elif c in "uv":
+            value, half = 128, 8421367 - 128 * 65536
+        else:
+            value, half = 16 if studio and not alpha else 0, 1 << 15
+        out = f._name()
+        f._node("fade", [f.names[p], number], [out], first=first, done=done, step=mul, base=base, per=per_frame, over=over, turn=kind, colour=value, half=half)
+        f.names[p] = out
+    return f
+
+
+def _microseconds(text):
+    """A duration as ffmpeg writes one, of seconds only: [-]S[.m]."""
+    if not re.fullmatch(r"\d+(\.\d*)?", text):
+        raise ValueError(f"the duration {text}: only seconds")
+    whole, _, part = text.partition(".")
+    return int(whole or 0) * 1000000 + int((part + "000000")[:6])
 
 
 # --- interlaced video
@@ -280,6 +388,117 @@ def _telecine(f, o):
 
 # --- other numbers of frames
 
+def _setpts(f, o):
+    """The times are those that the frames are at already (PTS), or those from 0 on again: after trim (PTS-STARTPTS), or after
+    frames were taken out (N/FRAME_RATE/TB)."""
+    text = re.sub(r"\s", "", o.get("expr", "PTS"))
+    if text == "PTS":
+        return f
+    if text == "PTS-STARTPTS":
+        how = "start"
+    elif text in ("N/FRAME_RATE/TB", "N/(FRAME_RATE*TB)"):
+        how = "count"
+    else:
+        raise ValueError(f"the expression {text}: only PTS, PTS-STARTPTS, N/FRAME_RATE/TB")
+    if how == "start" and any(v.startswith("select:") for v in f.view):
+        raise ValueError("behind select: PTS-STARTPTS leaves the gaps")
+    if how == "count":
+        if not f.timing:
+            raise ValueError("the times of the frames are not known here")
+        step, per_second = f.timing
+        rate, base = per_second / step, 1 / per_second
+        rate, base = rate.numerator / rate.denominator, base.numerator / base.denominator
+        # ffmpeg computes it in double and cuts it off. The encoder rounds the time to a whole number of frames again, so it is
+        # the frame's own if less than half a frame is missing; where a frame has one tick, nothing may be. For over an hour
+        times = (int(n / (rate * base) if "/(" in text else n / rate / base) for n in range(1 << 17))
+        if any(2 * abs(t - n * step) >= step for n, t in enumerate(times)):
+            raise ValueError("cut off, this is not the time of every frame at this rate")
+    f.reorder("setpts", how)
+    return f
+
+
+_RATES = {"ntsc": fractions.Fraction(30000, 1001), "pal": fractions.Fraction(25), "film": fractions.Fraction(24), "ntsc_film": fractions.Fraction(24000, 1001)}
+_ROUND = {"zero": "down", "0": "down", "down": "down", "2": "down", "inf": "up", "1": "up", "up": "up", "3": "up", "near": "near", "5": "near"}  # of numbers from 0 on
+
+
+def _fps(f, o):
+    if o.get("start_time") is not None:
+        raise ValueError("start_time")
+    rounding = _choice(o, "round", "near", _ROUND)
+    ends = _choice(o, "eof_action", "round", {"round": rounding, "0": rounding, "pass": "up", "1": "up"})
+    if not f.timing or f.view:
+        raise ValueError("the times of the frames are not known here")
+    step, per_second = f.timing
+    source = per_second / step
+    rate = _rate(o.get("fps", "25"), source)
+    ratio = rate / source
+    f.reorder("fps", ratio.numerator, ratio.denominator, rounding, ends, rate.numerator, rate.denominator)
+    return f
+
+
+def _rate(text, source):
+    number = r"\d+(\.\d{1,6})?"
+    if text == "source_fps":
+        rate = source
+    elif text in _RATES:
+        rate = _RATES[text]
+    elif re.fullmatch(f"{number}(/{number})?", text):
+        top, _, below = text.partition("/")
+        rate = fractions.Fraction(top) / fractions.Fraction(below or 1)
+    else:
+        raise ValueError(f"the rate {text}")
+    if not 0 < rate < 2 ** 20 or max(rate.numerator, rate.denominator) >= 2 ** 31:
+        raise ValueError(f"the rate {text}")
+    return rate
+
+
+def _framerate(f, o):
+    """vf_framerate.c: output frame i is at i * s / r frames of the input. It is the frame before that, the one behind, or a mix
+    of the two."""
+    if not f.timing or f.view:
+        raise ValueError("the times of the frames are not known here")
+    step, per_second = f.timing
+    source = per_second / step
+    rate = _rate(o.get("fps", "50"), source)
+    ratio = rate / source
+    r, s = ratio.numerator, ratio.denominator
+    if r > 64 or s > 64:
+        raise ValueError(f"from the rate {source} to {rate}: the frames would repeat only after {s}")
+    first, last = _int(o, "interp_start", 15, 0, 255), _int(o, "interp_end", 240, 0, 255)
+    scene = _float(o, "scene", 8.2, 0, 100)
+    scd = _choice(o, "flags", "scd", {"scd": True, "scene_change_detect": True, "1": True, "0": False})
+    if f.h % (f.h // f.shape()[-1][0] if len(f.shape()) > 1 else 1):
+        raise ValueError("an odd height, of which ffmpeg leaves the last row of chroma as it was")
+    if scd and f.w < 32:  # its x86 sum of differences then takes bytes behind the row, and the row once more
+        raise ValueError("a width below 32 with the scene score")
+    plan = []  # of each frame: (the frame before, 128ths of the one behind that are mixed in, or 0 or 128 for one of the two)
+    for i in range(r):
+        k, m = divmod(i * s, r)
+        x, x8 = (2 * 128 * m + r) // (2 * r), (2 * 256 * m + r) // (2 * r)
+        mix = x < 128 and x8 <= last and x > 0 and x8 >= first
+        if mix and not scd and scene == 0:  # no score is below 0: the nearer of the two
+            x, mix = 128 * (x > 64), False
+        plan.append((k, x if mix else 128 if x >= 128 or x8 > last else 0))
+    scored = sorted({k for k, x in plan if 0 < x < 128})
+    out = Results()
+    for k, x in plan:
+        # the pair that was scored last: before the first one there is none, and two times the first frame differ by 0
+        j = max((n for n in [v - s for v in scored] + scored if n < k), default=0) if 0 < x < 128 else 0
+        fs = f.times([k, k + 1, j, j + 1] if 0 < x < 128 else [k, k + 1], step=s, after=k, least=2)
+        if x in (0, 128):
+            out.append(fs[x // 128])
+            continue
+        for g in fs:
+            g.flush()
+        got = fs[0].fork()
+        for p in range(len(got.sub)):
+            name = got._name()
+            inp = [fs[0].names[p], fs[1].names[p]] + ([g.names[0] for g in fs] if scd else [])
+            got._node("framerate", inp, [name], factor=x, scene=float(scene))
+            got.names[p] = name
+        out.append(got)
+    return out if len(out) > 1 else out[0]
+
 def _framestep(f, o):
     step = _int(o, "step", 1, 1, 2 ** 31 - 1)
     return f.times([0], False, step=step)[0] if step > 1 else f
@@ -345,6 +564,212 @@ def _untile(f, o):
     return out if len(out) > 1 else out[0]
 
 
+# --- frames taken out, again or in another order
+
+def _trim(f, o):
+    if not set(o) <= {"start_frame", "end_frame"}:
+        raise ValueError("times")
+    first, end = (_int(o, k, -1, -1, 2 ** 31 - 1) if k in o else d for k, d in (("start_frame", 0), ("end_frame", 2 ** 31 - 1)))
+    if first < 0 or end < 0:
+        raise ValueError("a frame number of -1")
+    f.reorder("trim", first, max(first, end))
+    return f
+
+
+def _tpad(f, o):
+    before, after = _int(o, "start", 0, 0, 1024), _int(o, "stop", 0, -1, 1024)
+    modes = {"add": "add", "0": "add", "clone": "clone", "1": "clone"}
+    start_mode, stop_mode = (_choice(o, k, "add", modes) for k in ("start_mode", "stop_mode"))
+    if after < 0:
+        raise ValueError("frames without end")
+    if before and start_mode != "clone" or after and stop_mode != "clone":
+        raise ValueError("frames of one colour: only mode=clone")
+    f.reorder("tpad", before, after)
+    return f
+
+
+def _loop(f, o):
+    times, size, start = _int(o, "loop", 0, -1, 1024), _int(o, "size", 0, 0, 32767), _int(o, "start", 0, -1, 2 ** 31 - 1)
+    if times < 0 or start < 0:
+        raise ValueError("a loop without end, or one by the time")
+    if times and size:
+        f.reorder("loop", times, size, max(start - 1, 0))  # 6.1.1 counts the frame before it asks whether it is the first
+    return f
+
+
+def _reverse(f, o):
+    f.reorder("reverse")
+    return f
+
+
+def _random(f, o):
+    size, seed = _int(o, "frames", 30, 2, 512), _int(o, "seed", -1, -1, 2 ** 32 - 1)
+    if seed < 0:
+        raise ValueError("without a seed the order is another one every time")
+    f.reorder("random", seed, size)
+    return f
+
+
+_OF_N = {"not": 1, "mod": 2, "eq": 2, "gt": 2, "gte": 2, "lt": 2, "lte": 2, "between": 3}
+
+
+def _periodic(text):
+    """For an expression of n that says which frames `select` keeps: (from which frame on it repeats, after how many frames).
+    Such are numbers, mod(n, k), comparisons of n with numbers, and what is made of these without n itself."""
+    pieces = re.findall(r"\s*(\d+|[a-z]+|.)", text)
+    head, period = 0, 1
+
+    def take(*want):
+        nonlocal at
+        if at < len(pieces) and (not want or pieces[at] in want):
+            at += 1
+            return pieces[at - 1]
+        raise ValueError(f"the expression '{text}'")
+
+    def value():
+        """"n", a number, or None for what is some other periodic thing."""
+        v = term()
+        while at < len(pieces) and pieces[at] in ("+", "*", "-"):
+            take()
+            if "n" in (v, term()):
+                raise ValueError(f"the expression '{text}': n alone does not repeat")
+            v = None
+        return v
+
+    def term():
+        nonlocal head, period
+        t = take()
+        if t == "n":
+            return t
+        if t.isdigit():
+            return int(t)
+        if t == "(":
+            v = value()
+            take(")")
+            return v
+        if t not in _OF_N:
+            raise ValueError(f"the expression '{text}': {t}")
+        take("(")
+        args = [value()]
+        while take(",", ")") == ",":
+            args.append(value())
+        if len(args) != _OF_N[t]:
+            raise ValueError(f"the expression '{text}'")
+        if "n" in args:
+            others = args[1:]
+            if args[0] != "n" or not all(isinstance(a, int) and a <= 4096 for a in others) or t == "not":
+                raise ValueError(f"the expression '{text}': what it says of n does not repeat")
+            if t == "mod":
+                if not others[0]:
+                    raise ValueError("mod(n,0)")
+                period = math.lcm(period, others[0])
+            else:
+                head = max(head, max(others) + 1)
+        return None
+    at = 0
+    if value() == "n" or at != len(pieces):
+        raise ValueError(f"the expression '{text}'")
+    return head, period
+
+
+def _select(f, o):
+    if _int(o, "outputs", 1, 1, 2 ** 31 - 1) != 1:
+        raise ValueError("more than one output")
+    text = o.get("expr", "1")
+    head, period = _periodic(text)
+    if period > 1024:
+        raise ValueError(f"a period of {period} frames")
+    kept = Expression(text, ["n"])
+    prefix, rest = ([v - at for v in range(at, at + n) if kept({"n": float(v)}) != 0] for at, n in ((0, head), (head, period)))
+    f.reorder("select", head, period, ".".join(map(str, prefix)), ".".join(map(str, rest)))
+    return f
+
+
+def _interleave(fs, o):
+    """A frame of each input in turn: of two with one time, the one of the earlier input comes first."""
+    _alike(fs)
+    return Results(f.fork() for f in fs)
+
+
+def _freezeframes(fs, o):
+    """Frames `first` to `last` are the frame `replace` of the second input, which here is the same video (split)."""
+    first, last, replace = (_int(o, k, 0, 0, 2 ** 31 - 1) for k in ("first", "last", "replace"))
+    if len(fs) != 2:
+        raise ValueError("two inputs")
+    for f in fs:
+        f.flush()
+    a, b = fs
+    if (a.fmt, a.w, a.h, a.names, a.full, a.matrix) != (b.fmt, b.w, b.h, b.names, b.full, b.matrix):
+        raise ValueError("its inputs must be the same video (split), with no filter between")
+    out = a.fork()
+    out.reorder("freeze", first, last, replace)
+    return out
+
+
+def _lagfun(f, o):
+    decay = float(f32(_float(o, "decay", .95, 0, 1)))
+    bits = _int(o, "planes", 15, 0, 15)
+    ages = len(lagfun_table(decay)[0])
+    if ages > 4096:
+        raise ValueError(f"decay={decay:.6g}: more than 4096 ages of a pixel to tell apart")
+    for p in range(len(f.sub)):
+        if bits >> p & 1:
+            states = [f.state(f.size(p)) for _ in range(1 + (ages > 1) + (ages > 256))]
+            f.flush()
+            out = f._name()
+            f._node("lagfun", [f.names[p], *(a for a, _ in states)], [out, *(b for _, b in states)], decay=decay)
+            f.names[p] = out
+    return f
+
+
+# --- frames taken out by what is in them
+
+def _by_content(f, *op):
+    """The operation is done on the frames as they come in: the filters before it must not have changed them."""
+    f.flush()
+    fmt, w, h = f.first
+    untouched = ["x"] if len(f.sub) == 1 else [f"x{p}" for p in range(len(f.sub))]
+    if f.view or f.states or (f.fmt, f.w, f.h) != ("gray" if fmt == "gray8" else fmt, w, h) or f.names != untouched:
+        raise ValueError("behind a filter: it must be the first one that changes the video or takes frames out")
+    f.reorder(*op)
+    return f
+
+
+def _mpdecimate(f, o):
+    hi, lo = (_int(o, k, 64 * n, -2 ** 31, 2 ** 31 - 1) for k, n in (("hi", 12), ("lo", 5)))
+    most, keep = _int(o, "max", 0, -2 ** 31, 2 ** 31 - 1), _int(o, "keep", 0, 0, 2 ** 31 - 1)
+    return _by_content(f, "mpdecimate", hi, lo, most, keep, float(f32(_float(o, "frac", .33, 0, 1))))
+
+
+def _decimate(f, o):
+    cycle = _int(o, "cycle", 5, 2, 25)
+    bx, by = (_int(o, k, 32, 4, 512) for k in ("blockx", "blocky"))
+    if bx & bx - 1 or by & by - 1:
+        raise ValueError("blockx and blocky must be powers of two")
+    if switch(o.get("ppsrc", "0")) or switch(o.get("mixed", "0")):
+        raise ValueError("ppsrc, or mixed (frames that are not at equal times)")
+    if not f.timing:
+        raise ValueError("the times of the frames are not known here")
+    sw, sh = f.sub[min(1, len(f.sub) - 1)]  # of the chroma, not of an alpha plane
+    return _by_content(f, "decimate", cycle, float(_float(o, "dupthresh", 1.1, 0, 100)), float(_float(o, "scthresh", 15, 0, 100)),
+                       bx, by, int(switch(o.get("chroma", "1"))), sw, sh)
+
+
+def _thumbnail(f, o):
+    n = _int(o, "n", 100, 2, 1000)
+    return _by_content(f, "thumbnail", n, int(f.fmt in ("argb", "abgr")))
+
+
+def _streamselect(fs, o):
+    order = o.get("map", "").split()
+    if len(order) != 1:
+        raise ValueError("6.1.1 aborts with more than one output, and makes none without a map")
+    if any(not v.isdigit() or int(v) >= len(fs) for v in order):
+        raise ValueError(f"the map {o.get('map')}")
+    _alike(fs)
+    return fs[int(order[0])].fork()
+
+
 _YADIF = {"send_frame": 0, "0": 0, "send_field": 1, "1": 1, "send_frame_nospatial": 2, "2": 2, "send_field_nospatial": 3, "3": 3}
 _BWDIF = {k: v for k, v in _YADIF.items() if v < 2}
 FILTERS = {
@@ -353,7 +778,10 @@ FILTERS = {
     "tblend": (PLANAR, base.FILTERS["blend"][1][:-3], one(_with_previous(base._blend))),
     "tlut2": (PLANAR, base.FILTERS["lut2"][1][:4], one(_with_previous(base._lut2))),
     "amplify": (PLANAR, ["radius", "factor", "threshold", "tolerance", "low", "high", "planes"], one(_amplify)),
+    "tmidequalizer": (("gray", *P4, "yuva420p", "yuva422p", "yuva444p", "gbrp", "gbrap"), ["radius", "sigma", "planes"], one(_tmidequalizer)),
+    "framerate": (("yuv420p", "yuv422p", "yuv440p", "yuv444p"), ["fps", "interp_start", "interp_end", "scene", "flags"], one(_framerate)),
     "atadenoise": (PLANAR, ["0a", "0b", "1a", "1b", "2a", "2b", "s", "p", "a", "0s", "1s", "2s"], one(_atadenoise)),
+    "deflicker": (("gray", *P4, "yuva420p", "yuva422p", "yuva444p"), ["size/s", "mode/m", "bypass"], one(_deflicker)),
     "dedot": (P4, ["m", "lt", "tl", "tc", "ct"], one(_dedot)),
     "yadif": (PLANAR, ["mode", "parity", "deint"], one(_deinterlace("yadif", _YADIF, "0"))),
     "bwdif": (PLANAR, ["mode", "parity", "deint"], one(_deinterlace("bwdif", _BWDIF, "1"))),
@@ -366,7 +794,23 @@ FILTERS = {
     "interlace": (("gray", *P4), ["scan", "lowpass"], one(_interlace)),
     "telecine": (ALL, ["first_field", "pattern"], one(_telecine)),
     "framestep": (ALL, ["step"], one(_framestep)),
+    "setpts": (ALL, ["expr"], one(_setpts)),
+    "fps": (ALL, ["fps", "start_time", "round", "eof_action"], one(_fps)),
+    "fade": (_FADED, ["type/t", "start_frame/s", "nb_frames/n", "alpha", "start_time/st", "duration/d", "color/c"], one(_fade)),
     "shuffleframes": (ALL, ["mapping"], one(_shuffleframes)),
     "tile": (ALL, ["layout", "nb_frames", "margin", "padding", "color", "overlap", "init_padding"], one(_tile)),
     "untile": (ALL, ["layout"], one(_untile)),
+    "trim": (ALL, ["start", "end", "start_pts", "end_pts", "duration", "start_frame", "end_frame"], one(_trim)),
+    "tpad": (ALL, ["start", "stop", "start_mode", "stop_mode"], one(_tpad)),
+    "loop": (ALL, ["loop", "size", "start"], one(_loop)),
+    "reverse": (ALL, [], one(_reverse)),
+    "random": (ALL, ["frames", "seed"], one(_random)),
+    "select": (ALL, ["expr/e", "outputs/n"], one(_select)),
+    "interleave": (ALL, ["nb_inputs/n"], _interleave),
+    "streamselect": (ALL, ["inputs", "map"], _streamselect),
+    "freezeframes": (ALL, ["first", "last", "replace"], _freezeframes),
+    "mpdecimate": ((*P4, "yuva420p", "yuva422p", "yuva444p", "gbrp"), ["max", "keep", "hi", "lo", "frac"], one(_mpdecimate)),
+    "decimate": (("gray", *P4, "yuva420p", "yuva422p", "yuva444p"), ["cycle", "dupthresh", "scthresh", "blockx", "blocky", "ppsrc", "chroma", "mixed"], one(_decimate)),
+    "thumbnail": ((*(f for f in ALL if f != "gray"), *base.RGBA, "yuva420p", "yuva422p", "yuva444p"), ["n"], one(_thumbnail)),
+    "lagfun": (PLANAR, ["decay", "planes"], one(_lagfun)),
 }

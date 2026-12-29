@@ -639,7 +639,7 @@ std::string Impl::where(const Task& t) const {
       f[top_dir->source.size()] == '/')
     f = f.substr(top_dir->source.size() + 1);
   const Cmd& c = t.cur_code->cmds[static_cast<std::size_t>(t.cur_idx)];
-  return f + ":" + std::to_string(c.line) + " (" + c.orig + ")";
+  return f + ":" + std::to_string(c.line) + " (" + (c.shown.empty() ? c.orig : c.shown) + ")";
 }
 
 std::string Impl::stack_lines(const Task& t) const {
@@ -1033,7 +1033,7 @@ bool Impl::step(Task& t) {
   const Cmd& c = code->cmds[static_cast<std::size_t>(pc)];
   t.cur_code = code;
   t.cur_idx = pc;
-  if (!t.window.empty() || c.name == "execute_process") {
+  if (!t.window.empty() || (c.name == "execute_process" && !st->sequential)) {
     switch (gate(t, c, pc)) {
       case Gate::Run: break;
       case Gate::Done: return t.st == Task::Ready;
@@ -1489,8 +1489,6 @@ State::State(std::string source_dir, std::string binary_dir) : impl_(new Impl) {
 #elif defined(__GNUC__)
   put("CMAKE_CXX_COMPILER_ID", "GNU");
   put("CMAKE_C_COMPILER_ID", "GNU");
-  put("CMAKE_COMPILER_IS_GNUCC", "1");
-  put("CMAKE_COMPILER_IS_GNUCXX", "1");
 #if !defined(__APPLE__)
   for (const std::string lang : {"C", "CXX"}) {  // what CheckPIESupported tries
     put(("_CMAKE_" + lang + "_PIE_MAY_BE_SUPPORTED_BY_LINKER").c_str(), "1");

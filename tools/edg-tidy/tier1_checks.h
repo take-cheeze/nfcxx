@@ -16,6 +16,11 @@ namespace edgtidy {
 inline int edg_tidy_cxx_year = 0;
 /* Whether `-fopenmp` was given: without it an OpenMP pragma is ignored. */
 inline bool edg_tidy_openmp = false;
+/* Whether the semantic pass runs too. */
+inline bool edg_tidy_semantic_run = false;
+
+/* Some enabled check has a token form for a run without the semantic pass. */
+bool token_fallback(const CheckFilter &filter);
 
 /* Runs all enabled Tier 1 (fast raw-lexer) checks on the EDG token stream. */
 void run_tier1_checks(const SourceBuffer &buf,

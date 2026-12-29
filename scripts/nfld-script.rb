@@ -2008,7 +2008,7 @@ module Nfld
         end
         phdr = @script.phdrs&.at(segments.index { |x| x.equal?(g) })
         at = pos + (first.addr - pos) % @page
-        with = phdr.nil? ? i == 0 && first.addr % @page >= head : phdr.file_header || phdr.headers
+        with = phdr.nil? ? !@o.magic && i == 0 && first.addr % @page >= head : phdr.file_header || phdr.headers
         if with && (phdr.nil? || i == 0)
           from = phdr.nil? || phdr.file_header ? 0 : 64
           @headers_loaded = first.addr - at if from == 0

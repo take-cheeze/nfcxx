@@ -422,7 +422,7 @@ struct Sel {
         Place rp = result(*rt);
         for (int k = 0; k < rp.n; k++) {
           bool fp = isfp(rp.p[k].cls);
-          uint32_t sz = word == 4 ? 4 : rp.p[k].cls == W || (fp && rp.p[k].size == 4) ? rp.p[k].size : 8;
+          uint32_t sz = word == 4 ? fp && rp.p[k].size == 8 ? 8 : 4 : rp.p[k].cls == W || (fp && rp.p[k].size == 4) ? rp.p[k].size : 8;   // (ilp32d: a double of a structure)
           if (!two) {   // (up to four of them, more than an instruction here defines: they are stored behind the call)
             ci.into.push_back({rp.p[k].r, slot, (int32_t)rp.p[k].off, (uint8_t)sz});
             continue;

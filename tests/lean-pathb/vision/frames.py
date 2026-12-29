@@ -4,6 +4,7 @@
 FFMPEG, ONLY, SEED and KEEP are as in front.py; CHAINS is the number of random commands. Each model runs in ONNX Runtime, with
 custom operators there, and as compiled code, on the frames that vision_ffmpeg.groups names.
 """
+import fractions
 import os
 import random
 import re
@@ -38,10 +39,86 @@ CASES = [(f, c) for fs, cs in (
         "setfield=tff,bwdif=deint=interlaced", "setfield=tff,separatefields", "setfield=bff,w3fdif", "tile=2x2,avgblur", "avgblur=2,tile=2x1", "framestep=3,framestep=1")),
     (("yuv420p",), ("setfield=tff,tinterlace=6", "framestep=2,scale=40:30", "scale=40:32,yadif=1,format=gbrp", "tmix=2,format=gray", "kerndeint=map=1,negate", "format=gbrp,tmedian,format=yuv420p")),
     (("gray",), ("split[a][b];[a]tmix[c];[b][c]hstack", "split[a][b];[a]tmix[c];[b]tmix=5[d];[c][d]blend=all_mode=difference", "split[a][b];[a]yadif=1[c];[b]yadif=3[d];[c][d]hstack", "split[a][b];[a]tblend=all_mode=average[c];[b]tlut2=x[d];[c][d]vstack")),
+    (("gray", *P4, "gbrp", "gbrap", "yuva420p"), ("tmidequalizer=1", "tmidequalizer", "tmidequalizer=radius=2:sigma=1", "tmidequalizer=3:0:5", "tmidequalizer=7:.9", "tmidequalizer=11")),
+    (("yuv420p",), ("lut=y=val*val/255,tmidequalizer=2", "tmidequalizer=2,hflip", "negate,tmidequalizer=1,framestep=2")),
+    (("yuv420p", "yuv422p", "yuv444p", "yuv440p"), ("framerate", "framerate=60", "framerate=fps=30:scene=3", "framerate=10", "framerate=100:interp_start=64:interp_end=200:flags=0",
+                                                    "framerate=75:scene=0", "framerate=fps=40:scene=100", "negate,framerate=50,hflip")),
+    # by the number of the frame
+    (("gbrp", "yuv420p", "yuv422p", "yuv444p", "rgb24"), ("fade=in:3:5", "fade=t=out:s=2:n=6", "fade=out:0:1", "fade=in:20:5", "fade=in:0:100000", "fade=in:s=2:nb_frames=7")),
+    (("rgba", "argb", "bgra"), ("fade=in:3:5", "fade=out:1:6:color=red", "fade=t=in:s=1:n=4:alpha=1", "fade=t=out:n=7:c=navy")),
+    (("gbrap", "yuva420p", "yuva444p"), ("fade=out:2:6", "fade=in:1:9:alpha=1")),
+    (("yuv420p", "gbrp"), ("fade=in:2:3,tmix", "fade=out:1:9,yadif=1", "fade=in:2:4,framestep=2", "fade=in:2:6,tile=2x2", "reverse,fade=in:1:4", "trim=start_frame=3,fade=in:1:5",
+                           "split[a][b];[a]fade=in:2:5[c];[b][c]hstack", "fade=in:0:4,tblend=all_mode=average", "fade=out:3:4,fade=in:0:3")),
+    # by the levels of this frame and of those after it
+    (("gray", "yuv420p", "yuv422p", "yuva420p"), ("deflicker", "deflicker=s=2", "deflicker=7:hm", "deflicker=size=3:mode=qm", "deflicker=12")),
+    (("yuv420p",), ("lut=y=val*val/255,deflicker=4", "deflicker=3,hflip", "negate,deflicker", "deflicker,framestep=2")),
+    # with the times set anew, which raw frames do not show
+    (("gray", "yuv420p"), ("setpts=PTS", "trim=start_frame=3,setpts=PTS-STARTPTS", "select='not(mod(n,3))',setpts=N/(FRAME_RATE*TB)", "select='gt(n,2)',setpts=N/(FRAME_RATE*TB),tmix", "reverse,setpts=PTS-STARTPTS,hflip",
+                           "trim=end_frame=7,setpts=N/(FRAME_RATE*TB),reverse")),
+    # at another rate: the videos are of 25 frames a second
+    (("gray", "yuv420p", "gbrp"), ("fps=10", "fps=50", "fps=30000/1001", "fps=7:round=up", "fps=7:round=down", "fps=12.5:round=zero", "fps=40:eof_action=pass", "fps=3", "fps=200", "fps=ntsc",
+                                    "fps=10,tmix", "negate,fps=15,hflip")),
+    (("yuv420p", "gbrp"), ("fps=30,fade=in:2:8",)),
+    # from frame to frame
+    (("gray", "gbrp", "yuv420p", "yuv422p"), ("lagfun", "lagfun=decay=1", "lagfun=decay=0", "lagfun=.5:planes=5", "lagfun=decay=.99", "lagfun=.001")),
+    (("yuv420p",), ("negate,lagfun,hflip", "tmix,lagfun", "reverse,lagfun=.9", "lagfun,lagfun=.8:planes=1", "lagfun,fade=in:2:5", "trim=start_frame=3,lagfun",
+                    "split[a][b];[a]lagfun[c];[b][c]hstack", "fps=10,lagfun")),
+    (("gray", *P4, "rgb24"), ("split[a][b];[a][b]freezeframes=first=2:last=5:replace=8", "split[a][b];[a][b]freezeframes=first=4:last=9:replace=1",
+                              "split[a][b];[a][b]freezeframes=first=3:last=3:replace=3", "split[a][b];[a][b]freezeframes", "split[a][b];[a][b]freezeframes=first=9:last=30:replace=2",
+                              "split[a][b];[a][b]freezeframes=first=4:last=2:replace=0", "split[a][b];[a][b]freezeframes=first=2:last=4:replace=12",
+                              "split[a][b];[a][b]freezeframes=first=2:last=4:replace=99")),
+    # frames taken out, again or in another order, and frames that one of the pattern's is made of
+    (("gray", *P4, "rgb24"), (
+        "trim=start_frame=3", "trim=end_frame=5", "trim=start_frame=2:end_frame=9", "reverse", "tpad=start=3:start_mode=clone", "tpad=stop=4:stop_mode=clone",
+        "tpad=start=2:stop=2:start_mode=clone:stop_mode=clone", "loop=loop=2:size=3:start=4", "loop=2:3", "loop=loop=1:size=50:start=2", "loop=loop=3:size=1:start=1", "loop=loop=2:size=4:start=30",
+        "random=frames=4:seed=7", "random=frames=2:seed=4294967295", "random=seed=1", "select='not(mod(n,3))'", "select='eq(mod(n,5),1)+eq(mod(n,5),3)'", "select='gte(n,5)'", "select='lt(n,4)'",
+        "select='between(n,2,6)'", "select='gt(n,3)*not(mod(n,2))'")),
+    (("yuv420p",), (
+        "trim=start_frame=2,tmix", "reverse,tmedian", "tpad=start=2:start_mode=clone,yadif", "negate,reverse,crop=30:20", "trim=start_frame=1,reverse,framestep=2", "reverse,trim=end_frame=6",
+        "loop=2:3:2,trim=start_frame=2:end_frame=11", "random=frames=3:seed=9,tblend=all_mode=difference", "select='not(mod(n,2))',bwdif", "reverse,bwdif=1", "tpad=stop=4:stop_mode=clone,tile=2x2")),
+    (("gray",), (
+        "split[a][b];[a]negate[c];[c][b]streamselect=map=1", "split[a][b];[a]negate[c];[b][c]streamselect=map=0",
+        "reverse,split[a][b];[a]negate[c];[b][c]hstack", "split[a][b];[a]negate[c];[c][b]interleave", "split=3[a][b][c];[a]negate[d];[b]hflip[e];[d][e][c]interleave=3,framestep=1",
+        "reverse,split[a][b];[b]vflip[c];[a][c]interleave,hflip")),
 ) for f in fs for c in cs]
 REFUSED = ["tmix,tmix", "framestep=2,tmix", "yadif=1,tmedian", "split[a][b];[a]framestep=2[c];[b][c]hstack", "tmix=99", "tmedian=60", "phase", "phase=A", "atadenoise=0s=3", "telecine=pattern=ab",
            "telecine=pattern=0", "shuffleframes=1 0 -1", "shuffleframes=5", "tile=2x2:overlap=1", "tile=3x3:nb_frames=4", "tile=0x2", "untile=3x3", "kerndeint", "doubleweave,yadif", "weave,yadif=deint=interlaced", "tinterlace=9", "bwdif=3",
-           "format=yuv420p,tile=2x2:padding=1", "split[a][b];[a]tmedian[c];[b][c]hstack"]
+           "framerate=ntsc", "tmix,framerate", "tmidequalizer=17", "tmix,tmidequalizer", "framestep=2,tmidequalizer",
+           "format=yuv420p,tile=2x2:padding=1", "split[a][b];[a]tmedian[c];[b][c]hstack",
+           "trim=start=1", "trim=duration=1", "tpad=start=2", "tpad=stop=2", "tpad=stop=-1:stop_mode=clone", "loop=-1:3", "random", "select='n'", "select='mod(n,3)+n'", "select='gt(t,1)'", "select='not(mod(n,2))':n=2",
+           "fade=in:st=1", "fade=out:d=1", "tmix,fade", "yadif=1,fade", "framestep=2,fade", "fade,reverse", "fade=in:0:5,trim=end_frame=3", "fade=alpha=1", "format=gray,fade",
+           "fps=10,reverse,fps=5", "fps=60,reverse", "yadif,fps=15", "trim=start_frame=2,fps=10", "fps=10,trim=end_frame=3", "tmix,fps=10", "fps=10:start_time=1", "fps=0",
+           "deflicker=mode=gm", "deflicker=mode=median", "deflicker=200", "framestep=2,deflicker", "format=gbrp,deflicker",
+           "lagfun,tmix", "lagfun,framestep=2", "lagfun,reverse", "yadif=1,lagfun", "framestep=2,tile=2x2,lagfun", "lagfun=decay=.9999", "negate,mpdecimate", "reverse,decimate", "scale=40:32,thumbnail", "mpdecimate,reverse", "decimate,setpts=N/FRAME_RATE/TB", "tmix,mpdecimate", "lagfun,thumbnail",
+           "decimate=ppsrc=1", "decimate=mixed=1", "decimate=blockx=12", "format=gray,mpdecimate", "thumbnail=1001",
+           "split[a][b];[b]hflip[c];[a][c]freezeframes", "setpts=2*PTS", "setpts=N/FRAME_RATE/TB", "setpts=PTS/TB", "select='not(mod(n,2))',setpts=PTS-STARTPTS", "tmix,setpts=PTS-STARTPTS",
+           "tmix,reverse", "framestep=2,trim=start_frame=1", "yadif,tpad=stop=1:stop_mode=clone", "split[a][b];[a]reverse[c];[b][c]hstack", "streamselect=map=2", "streamselect=map=1 0", "detelecine"]
+
+
+# frames kept by what is in them: longer videos, with frames that are there more than once
+CONTENT = [(f, c, size, n) for fs, size, n, cs in (
+    (("yuv420p", "yuv444p", "gbrp", "yuva420p"), (56, 64), 40, ("mpdecimate", "mpdecimate=max=2", "mpdecimate=max=-2", "mpdecimate=keep=2:frac=1", "mpdecimate=hi=200:lo=100:frac=0", "mpdecimate=hi=0:lo=0",
+                                                                 "mpdecimate,hflip")),
+    (("yuv420p", "gbrp"), (56, 64), 40, ("mpdecimate,setpts=N/(FRAME_RATE*TB),tmix", "mpdecimate,lagfun")),
+    (("gray", "yuv420p", "yuv422p", "yuva444p"), (64, 96), 43, ("decimate", "decimate=2", "decimate=cycle=7:dupthresh=0", "decimate=4:100:0", "decimate=blockx=8:blocky=16:chroma=0", "decimate=scthresh=.5:dupthresh=.1",
+                                                                 "decimate,negate")),
+    (("gray", "yuv420p"), (64, 96), 43, ("decimate,tmix", "decimate=3,lagfun=.7")),
+    (("yuv420p", "gbrp", "rgb24", "argb", "abgr", "rgba", "yuv444p", "gbrap"), (48, 40), 43, ("thumbnail=4", "thumbnail=n=10", "thumbnail=2,hflip")),
+    (("yuv420p", "gbrp", "rgb24"), (48, 40), 43, ("thumbnail=7,setpts=N/(FRAME_RATE*TB)",)),
+    (("yuv420p",), (48, 40), 230, ("thumbnail",)),
+) for f in fs for c in cs]
+TIMING = (1, fractions.Fraction(25))  # of raw frames
+
+
+def repeats(frames, seed):
+    """The same video with frames that are there twice or more, and ones that differ by little from the one before."""
+    r = np.random.default_rng(seed)
+    out = []
+    for f in frames:
+        out.append(f)
+        while r.random() < .5:
+            out.append([np.clip(p + (r.integers(0, 40, p.shape) == 0) * r.integers(-9, 10, p.shape), 0, 255).astype(np.uint8) for p in out[-1]] if r.random() < .6 else out[-1])
+    return out[:len(frames)]
 
 
 def video(fmt, w, h, n, seed):
@@ -80,6 +157,17 @@ def randoms(r):
         if r.random() < .3:
             parts.append(pick("tblend=all_mode=average", "tmedian", "framestep=2", "tile=2x1", "weave"))
         yield pick("gray", *P4, "gbrp"), ",".join(parts), (2 * r.randint(4, 40), 4 * r.randint(3, 16)), r.randint(1, 12)
+    # frames taken out, again or in another order, one after the other and before a filter over time
+    for _ in range(int(os.environ.get("CHAINS", "80"))):
+        def order():
+            k = r.randint(2, 6)
+            return r.choice((f"trim=start_frame={r.randint(0, 6)}:end_frame={r.randint(1, 14)}", "reverse", f"tpad={r.randint(0, 3)}:{r.randint(0, 3)}:start_mode=clone:stop_mode=clone",
+                             f"loop={r.randint(1, 3)}:{r.randint(1, 8)}:{r.randint(0, 9)}", f"random={r.randint(2, 9)}:{r.randint(0, 2 ** 32 - 1)}",
+                             f"select='eq(mod(n,{k}),{r.randrange(k)})+lt(n,{r.randint(0, 4)})'", f"select='between(n,{r.randint(0, 5)},{r.randint(3, 12)})+not(mod(n,{k}))'"))
+        parts = [order() for _ in range(r.randint(1, 3))]
+        if r.random() < .5:
+            parts.append(r.choice(("tmix", "yadif", "bwdif=1", "framestep=2", "tmedian", "tblend=all_mode=average", "negate", "hflip")))
+        yield r.choice(("gray", "yuv420p", "gbrp")), ",".join(parts), (2 * r.randint(8, 24), 4 * r.randint(3, 10)), r.randint(1, 24)
 
 
 def main():
@@ -87,7 +175,7 @@ def main():
     have = subprocess.run([front.FFMPEG, "-hide_banner", "-filters"], capture_output=True, text=True).stdout.split()
     only, seed = os.environ.get("ONLY"), int(os.environ.get("SEED", "4"))
     maybe = [(*c, True) for c in randoms(random.Random(seed))]
-    cases = [(f, c, (56, 64), 12, False) for f, c in CASES] + maybe
+    cases = [(f, c, (56, 64), 12, False) for f, c in CASES] + [(*c, False) for c in CONTENT] + maybe
     left = [c for c in cases if any(f[0] not in have for chain in vision_ffmpeg_text.parse_graph(c[1]) for f in chain)]
     cases = [c for c in cases if c not in left and (not only or re.search(only, c[1]))]
     if left:
@@ -97,29 +185,34 @@ def main():
         fmt, graph, (w, h), n, some = case
         cmd = front.command(fmt, w, h, graph, "-filter_complex" if ";" in graph else "-vf", "-fps_mode passthrough")
         frames = video(fmt, w, h, n, i)
+        if re.search("decimate|thumbnail", graph):
+            frames = repeats(frames, i)
         try:
-            models = {(): vision_ffmpeg.to_model(cmd, like=like)}
-            runs = list(vision_ffmpeg.groups(models[()], n))
+            models = {(): vision_ffmpeg.to_model(cmd, like=like, timing=TIMING)}
+            runs = list(vision_ffmpeg.groups(models[()], n, frames.__getitem__))
         except ValueError as e:
             return None if some else str(e)
         for _, _, edges in runs:
             if tuple(edges) not in models:
-                models[tuple(edges)] = vision_ffmpeg.to_model(cmd, like=like, edge=edges)
+                models[tuple(edges)] = vision_ffmpeg.to_model(cmd, like=like, edge=edges, timing=TIMING)
         run = subprocess.run([front.FFMPEG, *cmd[1:]], input=b"".join(p.tobytes() for f in frames for p in f), capture_output=True, timeout=60)
         kernels = {k: vision_host.load(m, i % 3 + 1, list(front.BUILDS.values())[i % 3] if os.uname().machine == "x86_64" else None) for k, m in models.items()}
-        custom = {k: vision_ffmpeg.to_model(cmd, like=like, edge=k, custom=True) for k in models}
+        custom = {k: vision_ffmpeg.to_model(cmd, like=like, edge=k, custom=True, timing=TIMING) for k in models}
         if not all(front.standard(m) for m in models.values()):
             return "custom operators"
         size, got = len(vision_ffmpeg.window(models[()])["after"]), []
+        kept = vision_ffmpeg.window(models[()])["state"][0]  # planes that go from each frame to the next
+        state = [np.zeros(s, np.uint8) for s in kernels[()].inputs[len(kernels[()].inputs) - kept:]]
         for j, (numbers, count, edges) in enumerate(runs):
             k = tuple(edges)
-            x = [p for t in numbers for p in frames[t]]
+            x = [p for t in numbers for p in frames[t]] + list(numbers.counted) + state
             y = kernels[k](*x)
             y = list(y) if isinstance(y, tuple) else [y]
             if j < 2 or edges:
                 for m, how in ((models[k], "ONNX Runtime"), (custom[k], "custom operators")):
                     if not front.same(front.by_ort(m, x), y):
                         return f"the code of run {j} against {how}"
+            y, state = y[:len(y) - kept], y[len(y) - kept:]
             got += [p.tobytes() for p in y[:len(y) // size * count]]
         got = b"".join(got)
         if run.returncode or got != run.stdout:
@@ -141,7 +234,7 @@ def main():
     print(f"{no} of {len(maybe)} random commands have no model")
     if not only:
         for text in REFUSED:
-            front.refused(f"the filters {text}", lambda t=text: vision_ffmpeg.to_model(front.command("gray", 56, 64, t), like=like))
+            front.refused(f"the filters {text}", lambda t=text: vision_ffmpeg.to_model(front.command("gray", 56, 64, t), like=like, timing=TIMING))
         front.refused("frames whose field order is not known", lambda: vision_ffmpeg.filters("yadif", 56, 64, "gray", field="?"))
         model = vision_ffmpeg.to_model(front.command("gray", 56, 64, "tile=2x2"), like=like)
         front.refused("a rest of the video", lambda: list(vision_ffmpeg.groups(model, 7)))
