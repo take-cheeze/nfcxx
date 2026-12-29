@@ -1586,8 +1586,13 @@ bool own_block_value(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
 // copied, an element to the String builtins that make a new value (or give itself, which stays E), and either may be an
 // argument a program method takes (its parameter is followed); anything else a tainted value reaches (a store, a return
 // from a method, a mutating or unknown send, a yield, a native method) answers no.
-bool const_rom_strings_kept(Shared &sh, const std::string &cname) {
-  const auto memo = sh.strings_kept.find(cname);
+// `first` and `last` give an element and a new Array (first(n), and a Hash's pair) at once, so a String method on their
+// value refuses; but with no argument and no block, sent to a read of the constant itself (the GETCONST or GETMCNST just
+// before, no jump landing between) when the constant asked about is an Array (hash false), the value is an element only,
+// as `CONST[0]` is. The answer is kept by name and kind: a Hash and an Array of one name are asked apart.
+bool const_rom_strings_kept(Shared &sh, const std::string &cname, bool hash) {
+  const std::string memo_key = hash ? cname + "\001hash" : cname;
+  const auto memo = sh.strings_kept.find(memo_key);
   if (memo != sh.strings_kept.end()) return memo->second;
   bool ok = sh.root != nullptr;
   static const std::set<std::string> e_new = {
@@ -1737,6 +1742,8 @@ bool const_rom_strings_kept(Shared &sh, const std::string &cname) {
     for (std::size_t i = 0; i < ins.size(); ++i) at_pc[ins[i].pc] = i;
     std::set<std::size_t> handlers;
     for (const mrb::Catch &h : b->catches) handlers.insert(h.target);
+    std::set<std::size_t> landings;  // the jump targets (found when a `first` or `last` asks)
+    bool landings_known = false;
     std::vector<State> in_state(ins.size() + 1);
     if (!ins.empty()) in_state[0] = entry[b];
     State everything = entry[b];
@@ -1902,9 +1909,19 @@ bool const_rom_strings_kept(Shared &sh, const std::string &cname) {
                 if (e_self.count(name) != 0) result |= 2;
                 else if (e_new.count(name) == 0) ok = false;
               }
+              // (CONST.first, CONST.last of an Array constant: an element, no new Array)
+              bool elem_only = recv == 1 && !hash && !has_blk && n == 0 && k == 0 && (name == "first" || name == "last") &&
+                               i > 0 && ins[i - 1].ext == 0 &&
+                               (ins[i - 1].op == mrb::OP_GETCONST || ins[i - 1].op == mrb::OP_GETMCNST) &&
+                               ins[i - 1].args[0] == a && sym_at(*b, ins[i - 1].args[1], ins[i - 1].pc) == cname &&
+                               handlers.count(in.pc) == 0;
+              if (elem_only) {
+                if (!landings_known) landings = landing_pcs(*b, ins), landings_known = true;
+                elem_only = landings.count(in.pc) == 0;
+              }
               if (recv & 1) {
                 if (c_elem.count(name) != 0) result |= 2;
-                if (c_new.count(name) != 0) result |= 1;
+                if (c_new.count(name) != 0 && !elem_only) result |= 1;
                 if (c_iter.count(name) != 0 && has_blk) {
                   const mrb::Irep *blk = block_body(b, i, br);
                   const bool sym_blk = blk == nullptr && i > 0 && ins[i - 1].op == mrb::OP_LOADSYM && ins[i - 1].args[0] == br &&
@@ -1969,7 +1986,7 @@ bool const_rom_strings_kept(Shared &sh, const std::string &cname) {
       }
     }
   }
-  sh.strings_kept[cname] = ok;
+  sh.strings_kept[memo_key] = ok;
   return ok;
 }
 

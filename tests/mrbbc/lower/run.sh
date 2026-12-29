@@ -1410,8 +1410,9 @@ if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ body_notes == $MRBBC_LOWER_ONLY ]]; then
   fi
 fi
 # CONST_ROM's Strings (const_rom_strings_kept): in lower/const_rom_strings.rb three frozen literals hold Strings the program
-# only reads, so their constants' nodes (mrbbc_crom) point at static objects (mrbbc_cobjN), and three hold Strings it
-# changes, so they are the heap's. With one more line that changes a String of EXTS, two are static; with --no-const-rom or
+# only reads (EXTS and DIRS through `first` and `last` too), so their constants' nodes (mrbbc_crom) point at static objects
+# (mrbbc_cobjN), and eight hold Strings it changes (three of them through what `first` and `last` give), so they are the
+# heap's. With one more line that changes a String of EXTS, two are static; with --no-const-rom or
 # as a module, none is (a count of 0 by default would mean the test no longer reaches the static path). --no-def-rom leaves
 # the constants static and takes the static method tables (mrbbc_dromN) away.
 if { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ const_rom_strings == $MRBBC_LOWER_ONLY ]]; } && [ "$VALUE" = 8 ] && [ "$TARGET" = host ]; then

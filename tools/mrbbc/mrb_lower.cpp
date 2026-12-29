@@ -507,7 +507,7 @@ struct Shared {
     long sub = -1;  // an Array or a Hash: the item is the object subs[sub] of its parent (ROM_LIT), then rom_objs[sub]
   };
   const mrb::Irep *root = nullptr;                // the program (CONST_ROM's const_rom_strings_kept walks it)
-  std::map<std::string, bool> strings_kept;       // const_rom_strings_kept's answers by constant name
+  std::map<std::string, bool> strings_kept;       // const_rom_strings_kept's answers by constant name and kind
   struct RomObj {
     int kind;  // 0 Array, 1 Hash (keys and values alternate in items), 2 String
     std::vector<RomItem> items;
@@ -3503,7 +3503,7 @@ std::size_t const_rom_site(Shared &sh, const mrb::Irep &irep, Kind kind, std::si
   return sh.const_rom_sites.size() - 1;
 }
 
-bool const_rom_strings_kept(Shared &sh, const std::string &cname);  // (below)
+bool const_rom_strings_kept(Shared &sh, const std::string &cname, bool hash);  // (below)
 
 // o and the objects its items are, the items' first (a record points only at ones before it); o's index
 long rom_obj_push(Shared &sh, Shared::RomObj &o) {
@@ -3581,7 +3581,7 @@ bool const_rom_object_simple(Shared &sh, const mrb::Irep &irep, const std::vecto
         it.str = true;
         it.str_frozen = w.op == mrb::OP_FSTRING;
         it.bytes = irep.pool[w.args[1]].s;
-        return it.str_frozen || const_rom_strings_kept(sh, cname);
+        return it.str_frozen || const_rom_strings_kept(sh, cname, out.kind == 1);
       }
       if (w.op == mrb::OP_SETCONST || w.op == mrb::OP_SETGV || w.op == mrb::OP_SETIV || w.op == mrb::OP_SETCV) continue;
       return false;

@@ -4473,6 +4473,10 @@ microcontroller), linked into the class's lists in place instead of being built 
   lowering proves (`const_rom_strings_kept`, a taint of the constant's reads over the closed world) that no write reaches
   them. The literal is still made; `mrbbc_setconst_rom` takes the static object only when the two are the same, and gives
   the register the static one, the literal's only other holder.
+  In that taint an index gives an element; `first` and `last` give an element and a new Array at once (`first(n)`, a
+  Hash's pair), so a String method on their value refuses, except with no argument and no block on a read of an Array
+  constant itself (`CONST.first.upcase`), which gives an element as `CONST[0]` does. The answer is by name and kind (an
+  Array and a Hash of one name are asked apart). `tests/mrbbc/lower/const_rom_strings.rb` has both sides.
 
 Each node's `next` is the node the lowering expects before it on the same list (the class bodies in the order the boot runs
 them). The runtime links a node only when the list's static part is that node and the list has none of the node's names,

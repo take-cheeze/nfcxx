@@ -2658,7 +2658,7 @@ bool rom_build(Shared &sh, const std::string &cname, const RomVal &c, int d, Sha
     } else if (hash && j % 2 == 0 && x.kind == RomVal::Str) {
       return false;  // (a String key is a frozen copy of the literal)
     } else if (x.kind == RomVal::Str) {
-      if (!x.frozen && !(d == 0 && const_rom_strings_kept(sh, cname))) return false;
+      if (!x.frozen && !(d == 0 && const_rom_strings_kept(sh, cname, hash))) return false;
       it = x.item;
       it.str_frozen = x.frozen;
     } else {
