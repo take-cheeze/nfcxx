@@ -571,9 +571,10 @@ PREFIX = "uvw"
 # again; up to the end of the shortest; or as many as the first has. main: as longest, but the first must not end first
 SYNC = dict.fromkeys("""overlay blend hstack vstack xstack xmedian mix lut2 maskedmin maskedmax maskedmerge maskedclamp maskedthreshold limitdiff
 alphamerge midequalizer haldclut morpho varblur""".split(), "longest") | {"mergeplanes": "shortest", "threshold": "shortest", "displace": "first",
-                                                          "premultiply": "main", "unpremultiply": "main", "remap": "first"}
-# These say it themselves (vision_ffmpeg_time)
-OWN_SYNC = ("xfade", "concat", "freezeframes")
+                                                          "premultiply": "main", "unpremultiply": "main", "remap": "first",
+                                                          "framepack": "shortest", "streamselect": "shortest"}
+# These say it themselves (vision_ffmpeg_time), and scale2ref puts no frames together: each of its results is of one video
+OWN_SYNC = ("xfade", "concat", "freezeframes", "scale2ref")
 
 
 def _across(name, args):
@@ -628,8 +629,8 @@ def filters(text, w=None, h=None, fmt=None, like=STOCK, after=(), flags="", full
             raise ValueError(f"{name}: its inputs have frames at different times")
         made = [_one(name, args, list(mine), steps[i + 1:], outs, like, flags) for mine in zip(*got)]
         for m in made:
-            for f in m:
-                f.sources = sources
+            for j, f in enumerate(m):
+                f.sources = got[j][0].sources if name == "scale2ref" else sources
         if rule:
             made[0][0].syncs.append((rule,))
         if any(isinstance(m, Results) for m in made):
