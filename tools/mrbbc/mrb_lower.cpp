@@ -4071,12 +4071,17 @@ void def_rom_data(Shared &sh, const mrb::Irep &root, bool names_null) {
   std::string out;
   out.reserve(t.size());
   std::size_t from = 0;
-  for (std::size_t m = t.find_first_of("\002\003"); m != std::string::npos; m = t.find_first_of("\002\003", from)) {
+  // (the next marker of each kind at or after `from`, found by two searches for one byte: find_first_of tests every byte
+  // of the text against both, which took more instructions than any pass before the lowering)
+  std::size_t head_at = t.find('\002'), offset_at = t.find('\003');
+  for (std::size_t m = std::min(head_at, offset_at); m != std::string::npos; m = std::min(head_at, offset_at)) {
     const std::size_t end = t.find(t[m], m + 1);
     const std::size_t i = std::stoul(t.substr(m + 1, end - m - 1));
     out.append(t, from, m - from);
     out += std::to_string(t[m] == '\002' ? groups[group_of[i]].head : offset[i]);
     from = end + 1;
+    if (head_at < from) head_at = t.find('\002', from);
+    if (offset_at < from) offset_at = t.find('\003', from);
   }
   out.append(t, from, std::string::npos);
   t = std::move(out);
