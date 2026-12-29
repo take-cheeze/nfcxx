@@ -563,6 +563,10 @@ void finish_diags(const SourceBuffer &buf, std::vector<Diagnostic> &diags, const
     if (d.not_alias != nullptr) {
       names.erase(std::remove(names.begin(), names.end(), d.not_alias), names.end());
     }
+    if (d.only_alias != nullptr) {
+      const bool named = std::find(names.begin(), names.end(), d.only_alias) != names.end();
+      names.assign(named ? 1 : 0, d.only_alias);
+    }
     if (names.empty()) continue;
     /* NOLINT takes out the names it lists; the diagnostic goes when none is left. */
     names.erase(std::remove_if(names.begin(), names.end(),

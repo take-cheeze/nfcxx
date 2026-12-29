@@ -404,6 +404,97 @@ bool is_do_while(const std::vector<Tok> &toks, size_t while_idx) {
   return false;
 }
 
+/* What `readability-else-after-return` needs of an `if`'s `else` for its options. */
+struct ElseShape {
+  bool last = false;                    /* the `if` ends its block */
+  bool declares = false;                /* the `else` block declares a name of its own */
+  bool uses_condition_variable = false; /* ... or uses one declared in the condition */
+};
+
+/* `[type] name =` or `{`: the name a segment of an `if` head declares, or empty. */
+static std::string declared_in(const std::vector<Tok> &toks, size_t from, size_t to) {
+  int depth = 0;
+  for (size_t i = from; i < to; ++i) {
+    const int k = toks[i].kind;
+    if (k == EDG_TOK_LPAREN || k == EDG_TOK_LBRACKET) ++depth;
+    else if (k == EDG_TOK_RPAREN || k == EDG_TOK_RBRACKET) --depth;
+    else if (depth == 0 && i >= from + 2 && (toks[i].text == "=" || k == EDG_TOK_LBRACE)) {
+      const Tok &name = toks[i - 1], &type = toks[i - 2];
+      const bool typed = type.kind == EDG_TOK_IDENTIFIER || type.text == "*" || type.text == "&" ||
+                         type.text == "&&" || type.text == ">" || type.text == "auto" || type.text == "]";
+      return name.kind == EDG_TOK_IDENTIFIER && typed ? name.text : std::string();
+    }
+  }
+  return std::string();
+}
+
+static ElseShape else_shape(const std::vector<Tok> &toks, size_t if_at, size_t close, size_t else_at) {
+  ElseShape shape;
+  const size_t n = toks.size();
+  const size_t else_end = find_statement_end(toks, else_at + 1);
+  if (else_end == std::string::npos) return shape;
+  shape.last = else_end + 1 >= n || toks[else_end + 1].kind == EDG_TOK_RBRACE;
+  size_t open = if_at + 1;
+  while (open < close && toks[open].kind != EDG_TOK_LPAREN) ++open;
+  std::vector<std::string> names;
+  for (size_t i = open + 1, from = i; i <= close; ++i) {
+    if (i < close && toks[i].kind != EDG_TOK_SEMI) continue;
+    const std::string name = declared_in(toks, from, i);
+    if (!name.empty()) names.push_back(name);
+    from = i + 1;
+  }
+  for (size_t i = else_at + 1; i <= else_end && !names.empty(); ++i) {
+    if (toks[i].kind != EDG_TOK_IDENTIFIER || toks[i - 1].text == "." || toks[i - 1].text == "->") continue;
+    if (std::find(names.begin(), names.end(), toks[i].text) != names.end()) shape.uses_condition_variable = true;
+  }
+  if (toks[else_at + 1].kind != EDG_TOK_LBRACE) return shape;
+  /* A statement of the `else` block that is `type name ...;`, or declares a type. */
+  int depth = 0;
+  for (size_t i = else_at + 1; i < else_end; ++i) {
+    const int k = toks[i].kind;
+    if (k == EDG_TOK_LBRACE || k == EDG_TOK_LPAREN) ++depth;
+    else if (k == EDG_TOK_RBRACE || k == EDG_TOK_RPAREN) --depth;
+    const bool starts = (k == EDG_TOK_LBRACE && i == else_at + 1) ||
+                        (depth == 1 && (k == EDG_TOK_SEMI || k == EDG_TOK_RBRACE));
+    if (!starts) continue;
+    size_t j = i + 1;
+    if (j >= else_end) break;
+    if (toks[j].is_id("using") || toks[j].is_id("typedef") || toks[j].is_id("struct") ||
+        toks[j].is_id("class") || toks[j].is_id("enum")) {
+      shape.declares = true;
+      break;
+    }
+    if (toks[j].is_id("return") || toks[j].is_id("delete") || toks[j].is_id("throw") || toks[j].is_id("goto") ||
+        toks[j].is_id("new") || toks[j].is_id("co_return") || toks[j].is_id("co_yield") || toks[j].is_id("co_await")) {
+      continue;
+    }
+    /* Qualified name and template arguments, then `*`/`&`, then the declared name. */
+    int angle = 0;
+    size_t words = 0;
+    for (; j < else_end; ++j) {
+      const Tok &t = toks[j];
+      if (t.kind == EDG_TOK_LT) ++angle;
+      else if (t.kind == EDG_TOK_GT && angle > 0) --angle;
+      else if (angle > 0) continue;
+      else if (t.kind == EDG_TOK_IDENTIFIER || t.text == "auto" || t.text == "const" || t.text == "int" ||
+               t.text == "unsigned" || t.text == "char" || t.text == "bool" || t.text == "long" ||
+               t.text == "double" || t.text == "float" || t.text == "static" || t.text == "short") {
+        if (j > i + 1 && toks[j - 1].kind == EDG_TOK_COLON_COLON) continue;
+        ++words;
+      } else if (t.kind != EDG_TOK_COLON_COLON && t.text != "*" && t.text != "&" && t.text != "&&") {
+        break;
+      }
+    }
+    if (words >= 2 && j < else_end &&
+        (toks[j].text == "=" || toks[j].kind == EDG_TOK_SEMI || toks[j].kind == EDG_TOK_LBRACE ||
+         toks[j].kind == EDG_TOK_LPAREN || toks[j].kind == EDG_TOK_LBRACKET || toks[j].text == ",")) {
+      shape.declares = true;
+      break;
+    }
+  }
+  return shape;
+}
+
 /* Check if branch [start..end] unconditionally ends with return/break/continue/throw.
    Returns the keyword name or nullptr. */
 const char *branch_terminating_keyword(const std::vector<Tok> &toks, size_t start, size_t end) {
@@ -590,11 +681,22 @@ void check_control_flow(const SourceBuffer &buf,
           if (const char *kw = branch_terminating_keyword(toks, body_start, then_end)) {
             Diagnostic d;
             d.file = buf.path;
+            const ElseShape shape = else_shape(toks, i, head_end, else_idx);
+            auto reports = [&](const char *name, bool def) {
+              const bool vars = option_exact(name, "WarnOnConditionVariables", def);
+              const bool unfixable = option_exact(name, "WarnOnUnfixable", def);
+              if (shape.declares && !shape.last) return unfixable;
+              if (shape.uses_condition_variable) return vars && (shape.last || unfixable);
+              return true;
+            };
+            const bool mine = reports("readability-else-after-return", true);
+            if (!reports("llvm-else-after-return", false)) d.not_alias = "llvm-else-after-return";
+            else if (!mine) d.only_alias = "llvm-else-after-return";
             d.line = toks[else_idx].line;
             d.col = toks[else_idx].col;
             d.check = "readability-else-after-return";
             d.message = std::string("do not use 'else' after '") + kw + "'";
-            out.push_back(std::move(d));
+            if (mine || d.only_alias != nullptr) out.push_back(std::move(d));
           }
         }
 

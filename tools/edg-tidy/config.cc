@@ -465,7 +465,8 @@ static bool renames(const std::string &name) {
       "misc-explicit-constructor", "cppcoreguidelines-explicit-constructor",
       "modernize-avoid-c-style-cast", "bugprone-assignment-in-selection-statement",
       "performance-prefer-single-char-overloads", "cert-err58-cpp", "cert-oop58-cpp",
-      "hicpp-invalid-access-moved", "fuchsia-multiple-inheritance", "llvm-namespace-comment", "llvm-qualified-auto"};
+      "hicpp-invalid-access-moved", "fuchsia-multiple-inheritance", "llvm-namespace-comment", "llvm-qualified-auto",
+      "cppcoreguidelines-non-private-member-variables-in-classes"};
   for (const char *n : kNames) {
     if (name == n) return true;
   }
@@ -479,8 +480,7 @@ static bool joins(const std::string &name) {
   static const char *const kNever[] = {
       "misc-misleading-indentation", "cert-dcl21-cpp", "cert-dcl03-c-static-assert", "cert-dcl03-c",
       "cert-oop57-cpp",
-      "cert-arr39-c", "cert-err33-c", "llvm-qualified-auto", "llvm-namespace-comment",
-      "cppcoreguidelines-non-private-member-variables-in-classes"};
+      "cert-arr39-c", "cert-err33-c", "llvm-namespace-comment"};
   for (const char *n : kNever) {
     if (name == n) return false;
   }
@@ -737,6 +737,11 @@ const std::string *find_option(const std::string &check, const std::string &name
     }
   }
   return nullptr;
+}
+
+bool option_exact(const std::string &name, const std::string &option, bool def) {
+  const auto it = g_options.find(name + "." + option);
+  return it == g_options.end() ? def : yaml_bool(it->second);
 }
 
 std::string option_string(const std::string &check, const std::string &name, const std::string &def) {
@@ -1103,6 +1108,10 @@ CompileCommand CompileDatabase::lookup(const std::string &file_path) const {
 }
 
 }  // namespace edgtidy
+
+extern "C" int edg_tidy_option_exact(const char *name, const char *option, int def) {
+  return edgtidy::option_exact(name, option, def != 0);
+}
 
 extern "C" const char *edg_tidy_option(const char *check, const char *name) {
   const std::string *v = edgtidy::find_option(check, name);
