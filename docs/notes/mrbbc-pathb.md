@@ -1970,7 +1970,9 @@ class reads `self`'s slots itself. Each class with a layout has a family number,
 below it; a body checks once at its entry that `self` is an object whose class has a number in its class's family and has
 the slots the body uses, and each site then loads or stores the slot, for the names every layout of the family has where
 the class's has them (a subclass that sets a variable of its own before `super` orders its layout otherwise). An unset
-slot reads `nil`; an unboxed Float, the first set of a variable and a frozen object take the cell's call. The runtime
+slot reads `nil`; an unboxed Float, the first set of a variable and a frozen object take the cell's call (a first set
+there is one look at the cell's slot, with no look-up of the layout's symbol: `obj_ivar_add_at` needs it only for a
+variable without a slot). The runtime
 gives a class its number only where it is laid out as the lowered code assumes and its sites find the layout's symbols
 (`mrbbc_ivl_family`), so a guard holds whatever `self` the body is run with. `ivar_direct.rb` has each case.
 An accessor in the arm of a receiver guard (`RECV_GUARD`) does the same with the receiver, whose class the guard has found:

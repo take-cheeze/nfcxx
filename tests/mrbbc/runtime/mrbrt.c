@@ -9507,17 +9507,15 @@ void mrbbc_setiv_ic(const MV *self, const char *name, const MV *val, void *cell)
     return;
   }
   /* (kslot's self is an object, which has a header) */
-  if ((v = ivar_ic_slot(ic, self)) != NULL && !HDR(ptr_of(self))->frozen) {
-    ivar_ic_fill(ic, self, v);
-    rc_set_item(v, *val);
-    return;
-  }
-  /* a first set (an initialize's): the slot the cell's class names is self's too (ivar_ic_kslot) and not set yet, so the
-   * variable is added there by the layout's symbol, with no lookup of the name */
   if ((v = ivar_ic_kslot(ic, self)) != NULL && !HDR(ptr_of(self))->frozen) {
-    MObj *o = obj_of(self);
-    const long j = (long)((IvSlot *)(void *)v - o->slot);
-    v = obj_ivar_add_at(self, ivl_sym(o->cls, j), j);
+    if (!iv_unset(v)) {
+      ivar_ic_fill(ic, self, v);
+      rc_set_item(v, *val);
+      return;
+    }
+    /* a first set (an initialize's): the slot the cell's class names is self's too and not set yet, so the variable is added
+     * there, with no lookup of the name (obj_ivar_add_at asks for the symbol only of a variable without a slot) */
+    v = obj_ivar_add_at(self, -1, (long)((IvSlot *)(void *)v - obj_of(self)->slot));
     rc_push_item(v, *val);
     return;
   }
@@ -9657,17 +9655,15 @@ void mrbbc_setiv_ic_i(const MV *self, int sym, const MV *val, void *cell) {
     return;
   }
   /* (kslot's self is an object, which has a header) */
-  if ((v = ivar_ic_slot(ic, self)) != NULL && !HDR(ptr_of(self))->frozen) {
-    ivar_ic_fill(ic, self, v);
-    rc_set_item(v, *val);
-    return;
-  }
-  /* a first set (an initialize's): the slot the cell's class names is self's too (ivar_ic_kslot) and not set yet, so the
-   * variable is added there by the layout's symbol, with no lookup of the name */
   if ((v = ivar_ic_kslot(ic, self)) != NULL && !HDR(ptr_of(self))->frozen) {
-    MObj *o = obj_of(self);
-    const long j = (long)((IvSlot *)(void *)v - o->slot);
-    v = obj_ivar_add_at(self, ivl_sym(o->cls, j), j);
+    if (!iv_unset(v)) {
+      ivar_ic_fill(ic, self, v);
+      rc_set_item(v, *val);
+      return;
+    }
+    /* a first set (an initialize's): the slot the cell's class names is self's too and not set yet, so the variable is added
+     * there, with no lookup of the name (obj_ivar_add_at asks for the symbol only of a variable without a slot) */
+    v = obj_ivar_add_at(self, -1, (long)((IvSlot *)(void *)v - obj_of(self)->slot));
     rc_push_item(v, *val);
     return;
   }

@@ -229,6 +229,9 @@ is an error.
   cutting the instructions that are then no-operations. A shared library with them is left to another linker.
 - `-r` keeps the relocations, `R_RISCV_ALIGN` and `R_RISCV_RELAX` among them, for the last link, and fills the gaps in code
   with no-operations. `--emit-relocs` keeps the `.L` labels that `%pcrel_lo` names.
+- The output's symbol table asks for a local symbol's name before the symbol (`ObjectFile#name_kind`): RISC-V code has a `.L`
+  label at every other instruction, which a link without `--emit-relocs` drops, and making an object for each was 40% of a
+  static C++ link's time.
 - `-static-pie` is untested: the cross C library has no `rcrt1.o`.
 
 **Relaxation** (one pass, only what the assembler marked `R_RISCV_RELAX`; `--no-relax` turns it off): a call becomes `c.j` or
@@ -289,7 +292,8 @@ Accepted and ignored: `-O1` and up, and
 compilation units, their address ranges and the names of `.debug_gnu_pubnames` and `.debug_gnu_pubtypes`, so the objects need
 `-ggnu-pubnames`. Unlike `mold` it keeps those two sections, and it writes no index, with a warning, when a unit with code has
 no names, for type units (`-fdebug-types-section`) and for 64-bit DWARF: gdb trusts an index for every name. One process builds it,
-about 95 ms for the 45,000 names of `tools/pathb-cg` where `mold` takes 7.
+about 95 ms for the 45,000 names of `tools/pathb-cg` where `mold` takes 7. Only the index, the new `.shstrtab` and the section
+headers are written, over the old headers at the file's end: the output's other bytes stay as they were written.
 
 ## Compressed debug sections
 

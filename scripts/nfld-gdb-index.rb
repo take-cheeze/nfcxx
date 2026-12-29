@@ -354,19 +354,27 @@ module Nfld
       header + cus + addresses + symbols + vectors + strings
     end
 
-    # The output with .gdb_index at its end, its name in a new .shstrtab, and new section headers
+    # The output with .gdb_index at its end, its name in a new .shstrtab, and new section headers. Only what is new is written,
+    # over the old section headers when they are the file's end: the rest of a large output is not copied.
     def append(data)
-      out = @file
-      shoff = out.byteslice(40, 8).unpack1("Q<")
-      out = out.byteslice(0, shoff) if shoff + 64 * @sections.size == out.bytesize
+      shoff = @file.byteslice(40, 8).unpack1("Q<")
+      base = shoff + 64 * @sections.size == @file.bytesize ? shoff : @file.bytesize
+      tail = "\0".b * (-base % 4)
+      index_at = base + tail.bytesize
+      tail << data
       name_at = @shstr.bytesize
       names = @shstr + ".gdb_index\0".b
-      index_at = Nfld.append_section(out, data, 4)
       strings = @sections[@shstrndx]
-      strings[4] = Nfld.append_section(out, names, 1)
+      strings[4] = base + tail.bytesize
       strings[5] = names.bytesize
+      tail << names
       @sections << [name_at, SHT_PROGBITS, 0, 0, index_at, data.bytesize, 0, 0, 4, 0]
-      File.binwrite(@path, Nfld.finish_elf(out, @sections, @shstrndx))
+      tail << "\0".b * (-(base + tail.bytesize) % 8)
+      heads = base + tail.bytesize
+      @sections.each { |s| tail << s.pack(SHDR) }
+      File.binwrite(@path, tail, base)
+      File.binwrite(@path, [heads].pack("Q<"), 40)
+      File.binwrite(@path, [@sections.size, @shstrndx].pack("vv"), 60)
     end
   end
 

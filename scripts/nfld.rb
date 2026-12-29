@@ -282,6 +282,13 @@ module Nfld
 
     def symbol_name(i) = cstring(@strtab + (@symtab[3 * i] & 0xffffffff))
 
+    # Whether symbol i has no name (0), or a compiler's label's, .L (1), read where it is: else 2
+    def name_kind(i)
+      at = @strtab + (@symtab[3 * i] & 0xffffffff)
+      first = @data.getbyte(at)
+      first == 0 ? 0 : first == 46 && @data.getbyte(at + 1) == 76 ? 1 : 2
+    end
+
     # Its name and its archive's as a linker script's patterns see them: a member's is its own
     def script_name = @archive.nil? ? @name : @name[/\((.*)\)\z/m, 1]
     def script_archive = @archive.nil? ? "" : @name[/\A(.*)\(.*\)\z/m, 1]
@@ -4343,18 +4350,21 @@ module Nfld
       strtab = "\0".b
       words = [0, 0, 0, 0, 0, 0] # (32-bit ones, six a symbol)
       emit_section_symbols(words) if @o.emit_relocs
+      labels = @riscv && @o.emit_relocs
       # (-x, which a relocation that is kept cannot go with: it names them)
       (@o.discard_all && !@o.emit_relocs ? [] : @objects).each do |obj|
         i = 1
         while i < obj.first_global
           w = obj.symtab[3 * i]
           type = w >> 32 & 15
-          if type != STT_SECTION
+          # (RISC-V's %pcrel_lo names the label of its auipc: a relocation that is kept needs it. A label is asked for before
+          # its symbol, which is then not made: RISC-V's code has one at every other instruction)
+          named = type == STT_SECTION ? 0 : obj.name_kind(i)
+          if named == 2 || (named == 1 && labels)
             sym = obj.symbol(i)
             if type == STT_FILE || (sym.kind >= WEAK && (sym.section.nil? || !sym.section.out.nil?))
               name = obj.symbol_name(i)
-              # (RISC-V's %pcrel_lo names the label of its auipc: a relocation that is kept needs it)
-              unless name.empty? || (name.start_with?(".L") && !(@riscv && @o.emit_relocs)) || dropped_name?(name)
+              unless dropped_name?(name)
                 emit_symbol(sym, words.size / 6) if @o.emit_relocs
                 add_symbol(words, strtab, name, sym, w >> 32 & 255, 0)
               end
