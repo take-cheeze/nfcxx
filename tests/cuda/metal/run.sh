@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # CUDA source on Metal (NFCXX_CUDA_TARGET=metal, docs/notes/cuda-metal.md): builds the programs of tests/cuda/vulkan, without
-# their parts in double, and runs them on the Mac's GPU. Skips (exit 0) off macOS or without the Path B front end. Needs no
+# their parts in double, and vec.cu, and runs them on the Mac's GPU. Skips (exit 0) off macOS or without the Path B front end. Needs no
 # CUDA toolkit.
 cd "$(dirname "$0")/../vulkan" || exit 2
 root=$(cd ../../.. && pwd)
@@ -19,8 +19,12 @@ if ! NFCXX_CUDA_FMAD=0 NFCXX_BACKEND=gcc "$root/nfcxx" "${flags[@]}" -I"$root/li
   echo "FAIL fmad.cu does not build"; tail -n 30 "$out/log"; exit 1
 fi
 echo "ok   fmad.cu builds"
+if ! NFCXX_BACKEND=gcc "$root/nfcxx" "${flags[@]}" -I"$root/lib/cuda/host" "$root/tests/cuda/metal/vec.cu" -o "$out/vec" > "$out/log" 2>&1; then
+  echo "FAIL vec.cu does not build"; tail -n 30 "$out/log"; exit 1
+fi
+echo "ok   vec.cu builds"
 rc=0
-for t in target fmad; do
+for t in target fmad vec; do
   "$out/$t" > "$out/run" 2>&1; s=$?
   cat "$out/run"
   case $s in

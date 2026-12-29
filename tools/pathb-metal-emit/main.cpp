@@ -1035,6 +1035,7 @@ struct Fn {
     return Val{e, kU32};
   }
   string helper(const string &n) { sh->helpers.insert(n); return n; }
+  static bool is_sincos(const string &n) { return n.find("__nfcxx_sincosf") != string::npos; }
   Val call(const Node &x, const Ty *ty) {
     if (!is_sym(at(x, 2), '&')) throw Refused("indirect call");
     const string &n = at(x, 2).text;
@@ -1042,6 +1043,11 @@ struct Fn {
     std::vector<const Node *> a;
     for (size_t i = 3; i < x.items.size(); i++) a.push_back(&x.items[i]);
     if (auto v = builtin(n, a, ty)) return *v;
+    // sinf and cosf of device code are a function in double (cuda-rewrite's __nfcxx_sincosf): Metal's own instead
+    if (is_sincos(n) && a.size() == 2) {
+      const string x = val(*a[0], kF32), c = val(*a[1], kS32);
+      return Val{"(" + c + " != 0 ? cos(" + x + ") : sin(" + x + "))", kF32};
+    }
     auto it = m.fns.find(n);
     if (it == m.fns.end()) throw Refused("call of " + n + " (not a function of this module)");
     Fn &f = *it->second;
@@ -1772,6 +1778,11 @@ inline uint bitfieldReverse(uint v) { return reverse_bits(v); }
 inline int findMSB(uint v) { return 31 - int(clz(v)); }
 template <class T> inline T inversesqrt(T v) { return rsqrt(v); }
 template <class T> inline T roundEven(T v) { return rint(v); }
+template <class T> inline bool2 lessThan(T a, T b) { return a < b; }
+template <class T> inline bool2 greaterThan(T a, T b) { return a > b; }
+template <class T> inline bool2 lessThanEqual(T a, T b) { return a <= b; }
+template <class T> inline bool2 greaterThanEqual(T a, T b) { return a >= b; }
+template <class T> inline bool2 equal(T a, T b) { return a == b; }
 inline long sext(int x) { return x; }
 inline long sext(long x) { return x; }
 inline long sext(ulong x) { return long(x); }
@@ -1943,7 +1954,7 @@ int run(const Input &in) {
     m.data[name] = d;
   }
   for (const string &n : order) {
-    if (!live.count(n)) continue;
+    if (!live.count(n) || Fn::is_sincos(n)) continue;
     auto f = std::make_unique<Fn>(m, *by_name[n]);
     f->kernel = std::find(roots.begin(), roots.end(), n) != roots.end();
     m.fns[n] = std::move(f);
