@@ -338,7 +338,40 @@ static void signed_bitwise(an_expr_node_ptr e) {
   }
 }
 
+/* ---- readability-math-missing-parentheses ---- */
+
+/* clang-tidy ranks the arithmetic and bitwise operators; shifts, comparisons
+   and the logical ones are left out. */
+static int precedence(an_expr_node_ptr e, const char **spelling) {
+  if (e == NULL || e->kind != enk_operation) return 0;
+  switch (e->variant.operation.kind) {
+    case eok_multiply: *spelling = "*"; return 6;
+    case eok_divide: *spelling = "/"; return 6;
+    case eok_remainder: *spelling = "%"; return 6;
+    case eok_add: case eok_padd: *spelling = "+"; return 5;
+    case eok_subtract: case eok_psubtract: case eok_pdiff: *spelling = "-"; return 5;
+    case eok_and: *spelling = "&"; return 3;
+    case eok_xor: *spelling = "^"; return 2;
+    case eok_or: *spelling = "|"; return 1;
+    default: return 0;
+  }
+}
+
+static void math_parentheses(an_expr_node_ptr e) {
+  const char *mine = "", *theirs = "";
+  const int outer = precedence(e, &mine);
+  if (outer == 0) return;
+  for (an_expr_node_ptr o = e->variant.operation.operands; o != NULL; o = o->next) {
+    an_expr_node_ptr w = unconverted(o);
+    if (w == NULL || o->is_parenthesized || w->is_parenthesized || precedence(w, &theirs) <= outer) continue;
+    a1::report(&w->expr_range.start, "readability-math-missing-parentheses",
+               std::string("'") + theirs + "' has higher precedence than '" + mine +
+                   "'; add parentheses to explicitly specify the order of operations");
+  }
+}
+
 static void expression(an_expr_node_ptr e) {
+  math_parentheses(e);
   chained_comparison(e);
   signed_bitwise(e);
 }

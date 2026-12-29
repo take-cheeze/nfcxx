@@ -394,11 +394,6 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
         continue;
       }
     }
-    if (d.check == "readability-math-missing-parentheses") {
-      size_t p = at;
-      while (p > 0 && isspace((unsigned char)buf.text[p - 1])) --p;
-      if (p > 0 && buf.text[p - 1] == '(') continue;
-    }
     if (d.check == "modernize-use-trailing-return-type" && buf.text[at] == '[') {
       const size_t body = code.find('{', at);
       if (body == std::string::npos || code.substr(at, body - at).find("->") != std::string::npos) continue;

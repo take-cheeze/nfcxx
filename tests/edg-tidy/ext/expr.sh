@@ -304,3 +304,39 @@ struct M { int *p; int n; void g(R &r) { if (p) return; if ((n & 1) && r.at(0)) 
 EXPR_EOF
 expr_case readability-implicit-bool-conversion "$TMP/implicit_bool.cpp" \
   "2:35 4:7 4:15 5:8 6:7 6:19 9:46 9:61 9:72"
+
+# Shifts are not ranked; an outer pair of parentheses does not cover an inner mix.
+cat > "$TMP/math.cpp" <<'EXPR_EOF'
+int g(int);
+void f(int a, int b, int c, int d, double x, int *p, unsigned long long u) {
+  int r = a * b + c;
+  r = a + b * c - d;
+  r = (a * b + c) / 5;
+  r = (a * b) + c;
+  r = a << 8 | b;
+  r = a & b | c;
+  r = a ^ b & c;
+  r = a | b << 2;
+  r = a + b << 2;
+  r = a * b << 2;
+  r = a && b || c;
+  r = a + b < c * d;
+  r = a * b / c + d;
+  r = a / b * c;
+  r = a % b - c;
+  r = g(a * b + c);
+  r = p[a * b + c];
+  r = ((a * b) + c) * d;
+  r = -a * b + c;
+  r = static_cast<int>(x) * 2 + 1;
+  r = (a + b) * c + d;
+  r = sizeof(int) * a + 1;
+  r = 2 * 3 + 4;
+  r += a * b;
+  r = a ? b * c + d : d - a * b;
+  double y = x * x + x / 2;
+  r = p[0] + *p * 2;
+}
+EXPR_EOF
+expr_case readability-math-missing-parentheses "$TMP/math.cpp" \
+  "3:11 4:11 5:8 8:7 9:11 15:7 17:7 18:9 19:9 21:7 22:7 23:7 24:7 25:7 27:11 27:27 28:14 28:22 29:14"

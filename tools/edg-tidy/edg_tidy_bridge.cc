@@ -1273,44 +1273,10 @@ static void tidy_check_wave6_ctor(a_routine_ptr rout, a_type_ptr owner, a_scope_
 
 /* ---- Wave 7 ---- */
 
-static int tidy_precedence(an_expr_operator_kind op) {
-  switch (op) {
-    case eok_multiply: case eok_divide: case eok_remainder: return 10;
-    case eok_add: case eok_subtract: case eok_padd: case eok_psubtract: return 9;
-    case eok_shiftl: case eok_shiftr: return 8;
-    case eok_and: return 5;
-    case eok_xor: return 4;
-    case eok_or: return 3;
-    default: return 0;
-  }
-}
-
 static void tidy_check_wave7_operation(an_expr_node_ptr expr) {
   const an_expr_operator_kind op = expr->variant.operation.kind;
   an_expr_node_ptr ops = expr->variant.operation.operands;
   if (ops == NULL) return;
-  const int prec = tidy_precedence(op);
-  for (an_expr_node_ptr o = ops; prec != 0 && o != NULL; o = o->next) {
-    an_expr_node_ptr w = tidy_as_written(o);
-    if (w == NULL || w->kind != enk_operation) continue;
-    if (tidy_precedence(w->variant.operation.kind) <= prec) continue;
-    const an_expr_operator_kind inner = w->variant.operation.kind;
-    const char *mine = op == eok_multiply ? "*" : op == eok_add || op == eok_padd ? "+"
-                       : op == eok_subtract || op == eok_psubtract ? "-" : op == eok_shiftl ? "<<"
-                       : op == eok_shiftr ? ">>" : op == eok_and ? "&" : op == eok_xor ? "^" : "|";
-    const char *theirs = inner == eok_multiply ? "*" : inner == eok_divide ? "/"
-                         : inner == eok_remainder ? "%" : inner == eok_add || inner == eok_padd ? "+"
-                         : inner == eok_subtract || inner == eok_psubtract ? "-"
-                         : inner == eok_shiftl ? "<<" : inner == eok_shiftr ? ">>"
-                         : inner == eok_and ? "&" : "^";
-    char msg[160];
-    snprintf(msg, sizeof(msg),
-             "'%s' has higher precedence than '%s'; add parentheses to explicitly specify the order of operations",
-             theirs, mine);
-    /* tier2_checks.cc drops it where the source has the parentheses. */
-    tidy_report(&w->expr_range.start, "readability-math-missing-parentheses", msg);
-  }
-
   if ((op == eok_lt || op == eok_gt || op == eok_le || op == eok_ge || op == eok_eq || op == eok_ne) &&
       ops->next != NULL) {
     int sides = 0;
