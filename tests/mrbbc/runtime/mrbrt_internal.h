@@ -724,7 +724,7 @@ enum { BC_INTEGER, BC_NUMERIC, BC_NIL, BC_TRUE, BC_FALSE, BC_STRING, BC_ARRAY, B
  * of singleton methods is what a SUPER looks in), or a singleton method of an object (owners[id] is NULL; a SUPER looks in
  * the class of self, which is the object it was defined on) */
 enum { OWNER_INSTANCE = 0, OWNER_CLASS_SINGLETON = 1, OWNER_OBJECT_SINGLETON = 2 };
-enum { DM_UM_PLAIN = 64 }; /* MDef.dm_kind of an entry with no block: define_method of an UnboundMethod of a plain def (UM_PLAIN) */
+enum { DM_UM_PLAIN = 3 }; /* MDef.dm_kind of an entry with no block: define_method of an UnboundMethod of a plain def (UM_PLAIN) */
 
 /* the collector and the Integer helper that the value accessors below use */
 RT_SHARED void *gc_alloc(uint8_t kind, size_t size);
