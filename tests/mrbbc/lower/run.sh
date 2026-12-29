@@ -537,11 +537,11 @@ fi
 # in name order (@a before @b here), and mrb_irep_0 hands the table over first: the names as one blob, an offset per index,
 # the count, and pack_names' split and its bytes past 64 KiB (the ROM symbols). A class's layout is
 # the indexes of its names (mrbbc_ivl_static_k); with --ivar-slot-hints a method's own ivar names its slot there too
-# (mrbbc_getiv_s: @b is slot 1). MRBBC_LOWER_FLAGS="--no-ic --sym-ids" runs the programs in that form.
+# (mrbbc_getiv_s: @b is slot 1). Where the layout proves the slot, the read is mrbbc_getiv_f of it. MRBBC_LOWER_FLAGS="--no-ic --sym-ids" runs the programs in that form.
 printf 'class C\n  def initialize; @a = :x; @b = 1; end\n  def f; @b + @b + @b; end\nend\nC.new.f\n' > "$work/symids.rb"
 if "$MRBC" -o "$work/symids.rite" "$work/symids.rb" > /dev/null 2>&1 &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids "$work/symids.rite" > "$work/symids.ir"; then
-  if ! grep -q '&"mrbbc_getiv_i" %[0-9]* %[0-9]* (const int 1))' "$work/symids.ir" ||
+  if ! grep -q '&"mrbbc_getiv_\(i" %[0-9]* %[0-9]*\|f" %[0-9]* %[0-9]*\) (const int 1))' "$work/symids.ir" ||
     ! grep -q '&"mrbbc_ivl_static_k" %[0-9]* @"mrbbc_ivl0" (const long 2))' "$work/symids.ir" ||
     ! "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids --ivar-slot-hints "$work/symids.rite" |
       grep -q '&"mrbbc_getiv_\(s" %[0-9]* %[0-9]* (const int 1)\|f" %[0-9]* %[0-9]*\) (const int 1))' ||
