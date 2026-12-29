@@ -132,3 +132,16 @@ struct C { int a, b; I* p;
 REAL_EOF
 real_case bugprone-easily-swappable-parameters "$TMP/real/swappable_used.cc" \
   "14:5"
+
+echo "=== real: implicit_ctor_fields ==="
+cat > "$TMP/real/implicit_ctor_fields.cc" <<'REAL_EOF'
+#include <string>
+struct C { virtual void f(); int k; };
+struct G { std::string s; int k; }; G g;
+struct J { std::string s; int k; J() = default; };
+struct L { std::string s; long k; }; void f() { L l; }
+struct U { std::string s; int k; }; void h() { U u{}; }
+struct W { std::string s; int k = 0; };  W w;
+REAL_EOF
+real_case cppcoreguidelines-pro-type-member-init "$TMP/real/implicit_ctor_fields.cc" \
+  "2:8 3:8 4:8 5:8"

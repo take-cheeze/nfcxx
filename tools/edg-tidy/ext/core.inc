@@ -832,7 +832,56 @@ static void core_scope(a_scope_ptr s) {
   core_global_initializers(s);
 }
 
+/* cppcoreguidelines-pro-type-member-init on the constructor nobody wrote:
+   where it is used, or where clang surely declares it (`= default`, virtual). */
+static void core_implicit_ctor(a_type_ptr t) {
+  if ((t->kind != tk_class && t->kind != tk_struct) || t->incomplete ||
+      t->variant.class_struct_union.is_template_class ||
+      t->variant.class_struct_union.is_prototype_instantiation ||
+      t->variant.class_struct_union.is_nonreal_class || tidy_is_lambda_class(t)) return;
+  a_class_type_supplement_ptr supp = class_type_supp(t);
+  a_line_number line = 0;
+  const char *cn = tidy_name(&t->source_corresp);
+  if (supp == NULL || cn == NULL || !tidy_in_primary(&t->source_corresp.decl_position, &line)) return;
+  a_boolean used = FALSE, always = FALSE;
+  for (an_il_entity_list_entry_ptr e = supp->member_declarations; e != NULL; e = e->next) {
+    if (e->entity.kind != iek_routine || e->entity.ptr == NULL) continue;
+    a_routine_ptr r = (a_routine_ptr)e->entity.ptr;
+    if (r->is_virtual) always = TRUE;
+    if (r->special_kind != sfk_constructor) continue;
+    a_param_type_ptr params = skip_typerefs(r->type)->variant.routine.extra_info->param_type_list;
+    if (!r->compiler_generated) {
+      if (!r->is_defaulted || params != NULL) return;
+      always = TRUE; /* `T() = default;` is a definition */
+    }
+    if (r->defined && skip_typerefs(r->type)->variant.routine.extra_info->param_type_list == NULL) used = TRUE;
+  }
+  /* A generated constructor is in the class's scope alone. */
+  for (a_routine_ptr r = supp->assoc_scope == NULL ? NULL : supp->assoc_scope->routines; r != NULL; r = r->next) {
+    if (r->special_kind == sfk_constructor && r->compiler_generated && r->defined &&
+        skip_typerefs(r->type)->variant.routine.extra_info->param_type_list == NULL) used = TRUE;
+  }
+  if (!used && !always) return;
+  std::string missing;
+  for (a_field_ptr f = t->variant.class_struct_union.field_list; f != NULL; f = f->next) {
+    a_type_ptr ft = skip_typerefs(f->type);
+    if (!edg_tidy_option_bool("cppcoreguidelines-pro-type-member-init", "IgnoreArrays", FALSE)) {
+      while (ft->kind == tk_array) ft = skip_typerefs(ft->variant.array.element_type);
+    }
+    const a_boolean scalar = ft->kind == tk_integer || ft->kind == tk_float ||
+                             (ft->kind == tk_pointer && !ft->variant.pointer.is_reference);
+    const char *fname = tidy_name(&f->source_corresp);
+    if (!scalar || fname == NULL || f->has_initializer) continue;
+    if (!missing.empty()) missing += ", ";
+    missing += fname;
+  }
+  if (missing.empty()) return;
+  const std::string msg = "constructor does not initialize these fields: " + missing;
+  tidy_report(&t->source_corresp.decl_position, "cppcoreguidelines-pro-type-member-init", msg.c_str(), cn);
+}
+
 static void core_type(a_type_ptr t) {
+  core_implicit_ctor(t);
   if ((t->kind == tk_class || t->kind == tk_struct) && t->variant.class_struct_union.extra_info &&
       t->variant.class_struct_union.extra_info->assoc_scope != NULL) {
     for (a_variable_ptr v = t->variant.class_struct_union.extra_info->assoc_scope->variables;
