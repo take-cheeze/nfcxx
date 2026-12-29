@@ -1779,21 +1779,25 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       !has_blk && k == 0 && n != 15 && c.vcall == nullptr && !esc_has_site(c) && !stk_has_site(c) &&
       !c.fret_meth && !c.fret_acc && c.spec_name != name) {
     if (const int m = predicted_self_target(sh, c, name, n); m >= 0) {
+      const bool linked = g_attr_link_pick;
       const std::string done = done_label(c), found = c.fresh(), hit = c.fresh();
       emit_find_ic(c, found, c.reg(a), sym_ns_arg(sh, name), "(const long " + num(n) + ")", "(const long 0)", send_ic(sh));
       c.line("(let " + hit + " bool (eq int " + found + " (const int " + num(m) + ")))");
       c.line("(if " + hit + " (then");
+      if (linked && g_attr_link_count) c.line("(eval (call void &\"mrbbc_attr_link_count\" (const int 1)))");
       const CallArgs ca = emit_call_args(c, "vargv" + pc, c.reg(a), a, n, 0, true);
       const std::string blk = nil_block(c, "vnil" + pc);
       c.line(sret_ask(c, m, name) + method_call(sh, m, ca.argv, c.reg(a) + " " + ca.argv + " " + blk + " " + ca.argc + " " + ca.kw));
       if (!method_cannot_unwind(sh, m)) emit_unwind_check(c);
       c.line("(goto " + done + ")");
       c.line("))");
+      if (linked && g_attr_link_count) c.line("(eval (call void &\"mrbbc_attr_link_count\" (const int 0)))");
       c.no_verified = true;
       lower_send(c, sh, in, name, a, n, k, has_blk, mode, sfx + "v", closed_blk);
       c.no_verified = false;
       c.line("(label " + done + ")");
       g_verified_sites.insert({&c.irep, in.pc});
+      if (linked) g_attr_link_sites.insert({&c.irep, in.pc});
       return;
     }
   }

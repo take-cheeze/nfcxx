@@ -566,6 +566,7 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
         ++first;
         --nargs;
       }
+      if (call == "instance_method" || call == "public_instance_method") sh.um_source = true;
       if (in.op == mrb::OP_SENDB && call == "each" && dk == 0 && dn == 0) {
         const std::size_t p = before(insns, i);
         if (p < insns.size() && insns[p].op == mrb::OP_BLOCK && insns[p].args[0] == block_reg(in.args[0], dn, dk)) {
@@ -627,6 +628,8 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
           if (p < insns.size() && insns[p].op == mrb::OP_LAMBDA && insns[p].args[0] == static_cast<unsigned>(in.args[0]) + 2)
             body = &child_at(irep, insns[p].args[1], insns[p].pc);
         }
+        // UM_PLAIN: a body that is a value (no literal lambda) may be an UnboundMethod
+        if (call == "define_method" && nargs == 2 && body == nullptr) sh.dm_value_body = true;
         sh.dm_candidates.emplace_back(&irep, in.pc, body, call);
         std::string mname;
         if (literal_name(irep, insns, i, first, mname)) sh.dm_name_candidates.emplace_back(mname, call);
@@ -662,6 +665,7 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
         }
       }
     }
+    if (g_um_plain && sh.dm_value_body && sh.um_source && !sh.um_plain) sh.um_plain = sh.singleton_alias_dyn = sh.dyn_names = true;
     if (in.op == mrb::OP_TDEF) {
       add_def(in.args[2], in.args[1], in.pc, false);
     } else if (in.op == mrb::OP_SDEF) {
@@ -7117,9 +7121,31 @@ int predicted_self_target(const Shared &sh, const Ctx &c, const std::string &nam
     all.insert(m);
     if (caller != sh.lexical.end() && !caller->second.empty() && method_home_raw(sh, m) == caller->second) own.insert(m);
   }
-  const std::set<int> &pick = all.size() == 1 ? all : own;
+  // ATTR_LINK: in a class the link gives the attribute, with no def of the name of its own, the one method of the name that a
+  // block defines (a class_eval or module_eval block's def: Rails compiles each attribute method once into a shared module and
+  // gives it to every model by define_method of its UnboundMethod, which UM_PLAIN makes an entry of this number)
+  std::set<int> linked;
+  if (own.empty() && sh.um_plain && caller != sh.lexical.end()) {
+    const auto cls = g_attr_link.classes.find(caller->second);
+    const bool writer = !name.empty() && name.back() == '=';
+    const std::string attr = writer ? name.substr(0, name.size() - 1) : name;
+    const std::string &mark = writer ? g_attr_link.writer : g_attr_link.reader;
+    if (cls != g_attr_link.classes.end() && cls->second.count(attr) != 0 && n == (writer ? 1u : 0u)) {
+      for (const int m : named->second) {
+        if (m < 0 || static_cast<std::size_t>(m) >= sh.methods.size() || sh.accessors.count(m) != 0) continue;
+        const mrb::Irep *body = sh.methods[static_cast<std::size_t>(m)];
+        if (body == nullptr || sh.block_defs.count(body) == 0 || sh.singleton_bodies.count(body) != 0 || sh.pruned.count(body) != 0 ||
+            !arity_takes(*body, n))
+          continue;
+        if (!mark.empty() && std::find(body->syms.begin(), body->syms.end(), mark) == body->syms.end()) continue;
+        linked.insert(m);
+      }
+    }
+  }
+  const std::set<int> &pick = linked.size() == 1 ? linked : all.size() == 1 ? all : own;
   if (pick.size() != 1) return -1;
   const int m = *pick.begin();
+  g_attr_link_pick = &pick == &linked;
   Params bp;
   if (!body_params(*sh.methods[static_cast<std::size_t>(m)], bp) || bp.kd != 0 || bp.kdict) return -1;
   if (static_cast<long>(n) < bp.req + bp.post || (bp.rest == 0 && static_cast<long>(n) > bp.len())) return -1;
