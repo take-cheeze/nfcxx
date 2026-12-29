@@ -168,8 +168,8 @@ static void through_void(an_expr_node_ptr e) {
   if (src == NULL || pointee_of(src->type) == NULL || is_void_ptr(src->type)) return;
   const a_source_position p = begin_of(in);
   report(&p, "bugprone-casting-through-void",
-         "do not cast " + bp::quoted(src->type) + " to " + bp::quoted(e->type) + " through " +
-             bp::quoted(in->type) + "; use reinterpret_cast instead");
+         "do not cast " + tidy_quoted_type(src->type) + " to " + tidy_quoted_type(e->type) + " through " +
+             tidy_quoted_type(in->type) + "; use reinterpret_cast instead");
 }
 
 /* ---- incorrect roundings ---- */
@@ -273,21 +273,37 @@ static void discarded_exception(an_expr_node_ptr e) {
 
 static void discarded_empty(an_expr_node_ptr e) {
   e = unwrap(e);
+  /* A constexpr call, folded: `std::array<T, N>::empty()`. */
+  if (e != NULL && e->kind == enk_constant && e->variant.constant.ptr != NULL &&
+      e->variant.constant.ptr->expr != NULL) {
+    e = unwrap(e->variant.constant.ptr->expr);
+  }
   if (!is_call(e)) return;
   a_routine_ptr f = callee_of(e);
   if (plain_name(f) != "empty" || f == NULL) return;
   a_type_ptr ret = bp::function_return(f);
-  if (ret == NULL || !bp::is_bool(ret)) return;
-  std::string what;
-  if (f->source_corresp.is_class_member && args_of(e) == NULL) {
+  if (ret == NULL || skip(ret)->kind == tk_void) return;
+  std::string what, hint;
+  if (f->source_corresp.is_class_member) {
     what = "empty()";
-  } else if (!f->source_corresp.is_class_member && bp::in_std(&f->source_corresp) && args_of(e) != NULL) {
+  } else if (args_of(e) != NULL && bp::in_std(&f->source_corresp)) {
     what = "std::empty";
+  } else if (args_of(e) != NULL && f->source_corresp.parent_scope != NULL &&
+             f->source_corresp.parent_scope->kind == sck_namespace) {
+    what = tidymod::qualified_name(&f->source_corresp);
+    a_type_ptr t = args_of(e)->type;
+    a_class_type_supplement_ptr supp = t != NULL && bp::is_class(skip(t)) ? class_type_supp(skip(t)) : NULL;
+    for (an_il_entity_list_entry_ptr m = supp ? supp->member_declarations : NULL; m != NULL; m = m->next) {
+      if (m->entity.kind == iek_routine && plain_name((a_routine_ptr)m->entity.ptr) == "clear") {
+        hint = "; did you mean 'clear()'?";
+      }
+    }
+    if (hint.empty()) return;
   } else {
     return;
   }
   a_source_position p = e->expr_range.start;
-  report(&p, "bugprone-standalone-empty", "ignoring the result of '" + what + "'");
+  report(&p, "bugprone-standalone-empty", "ignoring the result of '" + what + "'" + hint);
 }
 
 /* ---- inaccurate erase ---- */
@@ -303,8 +319,180 @@ static void inaccurate_erase(an_expr_node_ptr e) {
   a_routine_ptr g = callee_of(in);
   const std::string n = plain_name(g);
   if ((n != "remove" && n != "remove_if" && n != "unique") || !bp::in_std(&g->source_corresp)) return;
-  report(&e->expr_range.start, "bugprone-inaccurate-erase",
+  /* In a macro's argument the object is where clang puts the call; EDG's
+     position for the call itself stays at the invocation. */
+  an_expr_node_ptr object = bp::object_of(e);
+  a_source_position p = e->expr_range.start;
+  if (object != NULL && object->position.seq == p.seq && object->position.column == p.column) p = object->position;
+  report(&p, "bugprone-inaccurate-erase",
          "this call will remove at most one item even when multiple items should be removed");
+}
+
+/* ---- float arguments widened by a C math function ---- */
+
+static void math_promotion(an_expr_node_ptr e) {
+  if (!is_call(e) || e->compiler_generated) return;
+  a_routine_ptr f = callee_of(e);
+  if (f == NULL || f->source_corresp.is_class_member) return;
+  a_scope_ptr scope = f->source_corresp.parent_scope;
+  if (scope != NULL && scope->kind != sck_file) return;
+  static const std::unordered_set<std::string> names = {
+      "acos",  "acosh", "asin",      "asinh",     "atan",      "atanh",    "cbrt",    "ceil",    "cos",
+      "cosh",  "erf",   "erfc",      "exp",       "expm1",     "exp2",     "fabs",    "floor",   "lgamma",
+      "log",   "log10", "log1p",     "log2",      "logb",      "nearbyint", "rint",   "round",   "sin",
+      "sinh",  "sqrt",  "tan",       "tanh",      "tgamma",    "trunc",    "atan2",   "copysign", "fdim",
+      "fmax",  "fmin",  "fmod",      "hypot",     "nextafter", "pow",      "remainder", "fma",   "llround",
+      "lround", "llrint", "lrint"};
+  if (names.count(plain_name(f)) == 0) return;
+  for (a_param_type_ptr p = bp::param_types(f); p != NULL; p = p->next) {
+    a_type_ptr t = skip(p->type);
+    if (t->kind != tk_float || t->variant.float_kind != fk_double) return;
+  }
+  const std::vector<an_expr_node_ptr> args = call_args(e);
+  if (args.empty()) return;
+  for (an_expr_node_ptr a : args) {
+    a = bp::unfold(unwrap(a));
+    while (a != NULL && implicit_conversion(a)) a = bp::unfold(operands(a));
+    if (a == NULL) return;
+    a_type_ptr t = skip(a->type);
+    if (t->kind != tk_float || t->variant.float_kind != fk_float) return;
+  }
+  report(&e->expr_range.start, "performance-type-promotion-in-math-fn",
+         "call to '" + plain_name(f) + "' promotes float to double");
+}
+
+/* ---- a moved value bound to a const reference ---- */
+
+static void const_ref_move(an_expr_node_ptr e) {
+  if (!is_call(e)) return;
+  a_routine_ptr f = callee_of(e);
+  if (f == NULL || bp::in_std(&f->source_corresp)) return;
+  a_param_type_ptr p = bp::param_types(f);
+  for (an_expr_node_ptr a : call_args(e)) {
+    if (p == NULL) return;
+    a_type_ptr t = skip(p->type);
+    p = p->next;
+    if (t->kind != tk_pointer || !t->variant.pointer.is_reference || t->variant.pointer.is_rvalue_reference ||
+        (f_get_type_qualifiers(t->variant.pointer.type, TRUE) & TQ_CONST) == 0) {
+      continue;
+    }
+    /* The call behind the reference bindings and conversions. */
+    an_expr_node_ptr m = bp::strip(a);
+    for (int guard = 0; m != NULL && !is_call(m) && m->kind == enk_operation && operands(m) != NULL &&
+                        operands(m)->next == NULL && guard < 8; ++guard) {
+      m = bp::strip(operands(m));
+    }
+    if (m == NULL || !is_call(m) || !here(&m->expr_range.start)) continue;
+    a_routine_ptr g = callee_of(m);
+    if (g == NULL || plain_name(g) != "move" || !bp::in_std(&g->source_corresp)) continue;
+    const std::vector<an_expr_node_ptr> moved = call_args(m);
+    if (moved.size() != 1) continue;
+    an_expr_node_ptr v = bp::strip(moved[0]);
+    for (int guard = 0; v != NULL && v->kind == enk_operation && operands(v) != NULL && guard < 8; ++guard) {
+      v = bp::strip(operands(v));
+    }
+    /* A const object has its own message. */
+    if (v == NULL || v->kind != enk_variable) continue;
+    a_type_ptr vt = v->variant.variable.ptr->type;
+    if (pointee_of(vt) != NULL && skip(vt)->variant.pointer.is_reference) vt = pointee_of(vt);
+    if ((f_get_type_qualifiers(vt, TRUE) & TQ_CONST) != 0) continue;
+    report(&m->expr_range.start, "performance-move-const-arg",
+           "passing result of std::move() as a const reference argument; no move will actually happen");
+  }
+}
+
+/* ---- memcmp over bytes that are not all value ---- */
+
+/* The bytes the members of `t` account for, or 0 when some have no unique
+   representation. */
+static unsigned long long unique_bytes(a_type_ptr t, int depth = 0) {
+  t = skip(t);
+  if (t == NULL || depth > 8) return 0;
+  if (t->kind == tk_integer || (t->kind == tk_pointer && !t->variant.pointer.is_reference)) return t->size;
+  if (t->kind == tk_array) {
+    const unsigned long long one = unique_bytes(t->variant.array.element_type, depth + 1);
+    return one * t->variant.array.variant.number_of_elements;
+  }
+  if (!bp::is_class(t) || t->kind == tk_union) return t->kind == tk_union ? t->size : 0;
+  a_class_type_supplement_ptr supp = class_type_supp(t);
+  if (supp == NULL || supp->base_classes != NULL) return t->size;
+  unsigned long long sum = 0;
+  for (a_field_ptr f = t->variant.class_struct_union.field_list; f != NULL; f = f->next) {
+    if (f->is_bit_field) return t->size;
+    const unsigned long long n = unique_bytes(f->type, depth + 1);
+    if (n == 0) return 0;
+    sum += n;
+  }
+  return sum;
+}
+
+static void memory_comparison(an_expr_node_ptr e) {
+  if (!is_call(e)) return;
+  a_routine_ptr f = callee_of(e);
+  if (plain_name(f) != "memcmp") return;
+  const std::vector<an_expr_node_ptr> a = call_args(e);
+  long long size = 0;
+  if (a.size() != 3 || !bp::const_int(a[2], &size)) return;
+  for (int k = 0; k < 2; ++k) {
+    an_expr_node_ptr p = bp::unfold(unwrap(a[k]));
+    while (p != NULL && implicit_conversion(p)) p = bp::unfold(operands(p));
+    a_type_ptr t = p != NULL ? bp::pointee(p->type) : NULL;
+    t = t != NULL ? skip(t) : NULL;
+    if (t == NULL || (t->kind != tk_struct && t->kind != tk_class) || (unsigned long long)size < t->size) continue;
+    if (unique_bytes(t) == t->size) continue;
+    for (const char *check : {"bugprone-suspicious-memory-comparison", "cert-exp42-c", "cert-flp37-c"}) {
+      report(&e->expr_range.start, check,
+             "comparing object representation of type '" + std::string(name_of(&t->source_corresp)) +
+                 "' which does not have a unique object representation; consider comparing the members of the "
+                 "object manually");
+    }
+    return;
+  }
+}
+
+/* ---- chained comparisons ---- */
+
+static const char *comparison_spelling(an_expr_node_ptr e) {
+  if (e == NULL || e->kind != enk_operation) return NULL;
+  switch (e->variant.operation.kind) {
+    case eok_eq: return "==";
+    case eok_ne: return "!=";
+    case eok_lt: return "<";
+    case eok_gt: return ">";
+    case eok_le: return "<=";
+    case eok_ge: return ">=";
+    default: return NULL;
+  }
+}
+
+/* The operators of `e`, left to right, through unparenthesized comparisons. */
+static void comparison_chain(an_expr_node_ptr e, std::vector<const char *> &ops,
+                             std::unordered_set<const void *> &inner, int depth = 0) {
+  e = unwrap(e);
+  while (e != NULL && implicit_conversion(e)) e = unwrap(operands(e));
+  const char *op = comparison_spelling(e);
+  if (op == NULL || depth > 16) return;
+  if (depth > 0) inner.insert(e);
+  comparison_chain(operands(e), ops, inner, depth + 1);
+  ops.push_back(op);
+  comparison_chain(operands(e)->next, ops, inner, depth + 1);
+}
+
+static void chained_comparison(an_expr_node_ptr e) {
+  static std::unordered_set<const void *> inner;
+  if (comparison_spelling(e) == NULL || e->compiler_generated || inner.count(e) != 0 ||
+      !here(&e->expr_range.start)) {
+    return;
+  }
+  std::vector<const char *> ops;
+  comparison_chain(e, ops, inner);
+  if (ops.size() < 2) return;
+  std::string shape = "v0";
+  for (size_t i = 0; i < ops.size(); ++i) shape += " " + std::string(ops[i]) + " v" + std::to_string(i + 1);
+  report(&e->expr_range.start, "bugprone-chained-comparison",
+         "chained comparison '" + shape +
+             "' may generate unintended results, use parentheses to specify order of evaluation or a logical "
+             "operator to separate comparison expressions");
 }
 
 /* ---- increments inside conditions ---- */
@@ -660,6 +848,47 @@ static void returned_parameter(an_expr_node_ptr e, int depth = 0) {
 
 /* ---- an integer assigned to a string ---- */
 
+static bool char_typed(a_type_ptr t) {
+  t = skip(t);
+  return t->kind == tk_integer && !t->variant.integer.bool_type &&
+         (t->variant.integer.int_kind == ik_char || t->variant.integer.int_kind == ik_signed_char ||
+          t->variant.integer.int_kind == ik_unsigned_char);
+}
+
+/* An expression of type int that still computes a character: a `tolower` call,
+   a byte mask, or `x % n + 'a'`. */
+static bool computes_character(an_expr_node_ptr e, int depth = 0) {
+  e = bp::unfold(unwrap(e));
+  while (e != NULL && (implicit_conversion(e) || is_op(e, eok_parens))) e = bp::unfold(operands(e));
+  if (e == NULL || depth > 8) return false;
+  if (char_typed(e->type)) return true;
+  if (is_call(e)) {
+    const std::string n = plain_name(callee_of(e));
+    return n == "tolower" || n == "toupper";
+  }
+  const auto strip_to = [](an_expr_node_ptr x) {
+    x = bp::unfold(unwrap(x));
+    while (x != NULL && (implicit_conversion(x) || is_op(x, eok_parens))) x = bp::unfold(operands(x));
+    return x;
+  };
+  if (is_op(e, eok_and)) {
+    for (an_expr_node_ptr x = operands(e); x != NULL; x = x->next) {
+      long long v = 0;
+      if (bp::const_int(x, &v) && v >= 0 && v <= 0xff) return true;
+    }
+  }
+  if (is_op(e, eok_add)) {
+    an_expr_node_ptr l = strip_to(operands(e)), r = strip_to(operands(e)->next);
+    if (l == NULL || r == NULL) return false;
+    return (is_op(l, eok_remainder) && char_typed(r->type)) || (is_op(r, eok_remainder) && char_typed(l->type));
+  }
+  if (is_op(e, eok_question)) {
+    return computes_character(operands(e)->next, depth + 1) &&
+           computes_character(operands(e)->next->next, depth + 1);
+  }
+  return false;
+}
+
 static void string_integer(an_expr_node_ptr e) {
   if (!is_call(e)) return;
   a_routine_ptr f = callee_of(e);
@@ -678,6 +907,9 @@ static void string_integer(an_expr_node_ptr e) {
   an_expr_node_ptr arg = bp::unfold(unwrap(a[0]));
   while (arg != NULL && implicit_conversion(arg)) arg = bp::unfold(operands(arg));
   if (arg == NULL || !bp::is_plain_int(arg->type)) return;
+  if (!char_typed(arg->type) && computes_character(arg)) {
+    return;
+  }
   a_type_ptr t = skip(arg->type);
   const an_integer_kind k = t->variant.integer.int_kind;
   a_source_position pos = begin_of(arg);
@@ -785,13 +1017,28 @@ static a_source_position declaration_start(const a_source_position &name) {
   return pos;
 }
 
+/* Whether a base has a virtual method that `m` overrides. */
+static bool overrides(a_routine_ptr m, a_type_ptr cls, int depth) {
+  a_class_type_supplement_ptr supp = class_type_supp(skip(cls));
+  for (a_base_class_ptr bc = supp ? supp->base_classes : NULL; bc != NULL && depth < 8; bc = bc->next) {
+    if (!bc->direct) continue;
+    a_class_type_supplement_ptr bs = class_type_supp(skip(bc->type));
+    a_scope_ptr sc = bs ? bs->assoc_scope : NULL;
+    for (a_routine_ptr b = sc ? sc->routines : NULL; b != NULL; b = b->next) {
+      if (b->is_virtual && plain_name(b) == plain_name(m) && same_shape(m, b)) return true;
+    }
+    if (overrides(m, bc->type, depth + 1)) return true;
+  }
+  return false;
+}
+
 static void near_misses(a_type_ptr t) {
   a_class_type_supplement_ptr supp = class_type_supp(skip(t));
   if (supp == NULL || supp->assoc_scope == NULL || supp->base_classes == NULL) return;
   static std::unordered_set<const void *> done;
   if (!done.insert(skip(t)).second) return;
   for (a_routine_ptr m = supp->assoc_scope->routines; m != NULL; m = m->next) {
-    if (m->is_virtual || !plain_method(m) || !here(&m->source_corresp.decl_position)) continue;
+    if (!plain_method(m) || !here(&m->source_corresp.decl_position) || overrides(m, t, 0)) continue;
     a_routine_ptr b = near_base(m, t, t, 0);
     if (b == NULL) continue;
     const a_source_position start = declaration_start(m->source_corresp.decl_position);
@@ -927,7 +1174,12 @@ static an_expr_node_ptr condition_of(an_expr_node_ptr e) {
 static void selection(an_expr_node_ptr e, const char *where, bool parens = false) {
   e = condition_of(e);
   if (parens && e != NULL && is_op(e, eok_parens)) e = condition_of(operands(e));
-  if (!is_assignment(e) || !here(&e->position)) return;
+  /* `+=` and the like do not look like a mistyped `==`. */
+  if (!is_assignment(e) || !here(&e->position) ||
+      (e->kind == enk_operation && e->variant.operation.kind != eok_call && !is_op(e, eok_assign) &&
+       !is_op(e, eok_dot_member_call) && !is_op(e, eok_points_to_member_call))) {
+    return;
+  }
   report(&e->position, "bugprone-assignment-in-selection-statement",
          std::string("assignment within ") + where + " may indicate programmer error");
 }
@@ -957,7 +1209,10 @@ static void required(an_expr_node_ptr e, std::vector<a_variable_ptr> &out, bool 
     required(operands(e)->next, out, either, depth + 1);
   } else if (e->kind == enk_variable) {
     a_variable_ptr v = e->variant.variable.ptr;
-    if ((f_get_type_qualifiers(v->type, TRUE) & TQ_VOLATILE) == 0) out.push_back(v);
+    if ((f_get_type_qualifiers(v->type, TRUE) & TQ_VOLATILE) == 0 &&
+        (v->is_parameter || (v->source_corresp.is_local_to_function && v->storage_class != sc_static))) {
+      out.push_back(v);
+    }
   }
 }
 
@@ -1002,6 +1257,10 @@ static void nested_conditions(a_statement_ptr s, const std::vector<a_variable_pt
           if (std::find(held.begin(), held.end(), v) == held.end()) continue;
           const std::string name = name_of(&v->source_corresp);
           if (at == std::string::npos || touched(name, from, at)) continue;
+          /* `if (a) if (a)`, with no braces between, is not reported. */
+          size_t before = at;
+          while (before > 0 && isspace((unsigned char)g_text[before - 1])) --before;
+          if (before > 0 && g_text[before - 1] == ')') continue;
           report(&s->position, "bugprone-redundant-branch-condition", "redundant condition '" + name + "'");
           break;
         }
@@ -1023,7 +1282,9 @@ static void redundant_branch(a_statement_ptr s) {
   required(s->expr, held, false);
   const size_t from = offset_of(&s->position);
   if (held.empty() || from == std::string::npos) return;
-  nested_conditions(s->variant.if_stmt.then_statement, held, from, 0);
+  a_statement_ptr then = s->variant.if_stmt.then_statement;
+  if (then != NULL && then->kind == stmk_if) return;
+  nested_conditions(then, held, from, 0);
 }
 
 /* ---- predictable random seeds ---- */
@@ -1214,8 +1475,20 @@ struct Checks : bp::Visitor {
         selection(s->expr, "condition of a loop");
         inc_dec_condition(s->expr);
         break;
-      case stmk_for: selection(s->expr, "condition of a loop"); break;
+      case stmk_for:
+        selection(s->expr, "condition of a loop");
+        if (s->variant.for_loop.extra_info != NULL && s->variant.for_loop.extra_info->increment != NULL) {
+          discarded_empty(s->variant.for_loop.extra_info->increment);
+        }
+        break;
       case stmk_return:
+        if (s->variant.return_dynamic_init != NULL && s->variant.return_dynamic_init->kind == dik_constructor &&
+            s->expr == NULL) {
+          a_dynamic_init_ptr r = s->variant.return_dynamic_init;
+          if (r->variant.constructor.args != NULL) {
+            string_ctor(r, &r->variant.constructor.args->expr_range.start);
+          }
+        }
         if (routine != NULL && s->expr != NULL && const_ref(bp::function_return(routine))) returned_parameter(s->expr);
         if (routine != NULL && bp::std_class(bp::function_return(routine), "basic_string_view") &&
             (s->expr != NULL ? from_dying_string(s->expr, true) : dying_init(s->variant.return_dynamic_init, true))) {
@@ -1229,6 +1502,10 @@ struct Checks : bp::Visitor {
   void expr(an_expr_node_ptr e) override {
     through_void(e);
     rounding(e);
+    chained_comparison(e);
+    math_promotion(e);
+    const_ref_move(e);
+    memory_comparison(e);
     posix_return(e);
     inaccurate_erase(e);
     cloexec(e);
@@ -1244,6 +1521,7 @@ struct Checks : bp::Visitor {
       selection(operands(e), "condition of a ternary operator", true);
     }
     if (is_op(e, eok_land) || is_op(e, eok_lor)) {
+      inc_dec_condition(e);
       selection(operands(e), "operand of a logical operator", true);
       selection(operands(e)->next, "operand of a logical operator", true);
     }
@@ -1259,9 +1537,27 @@ struct Checks : bp::Visitor {
     if (routine != NULL && !var->is_parameter) g_locals.insert(var);
     if (!here(&var->source_corresp.decl_position)) return;
     header_static(var);
+    /* A constructor call folded at compile time, as a constexpr one is. */
+    a_constant_ptr c = d != NULL ? (d->kind == dik_constant ? d->variant.constant.ptr : NULL)
+                                 : (var->init_kind == initk_static ? var->initializer.constant : NULL);
+    if (c != NULL && c->expr != NULL && c->expr->kind == enk_initializer) {
+      a_dynamic_init_ptr folded = c->expr->variant.initializer.dyn_init;
+      if (folded != NULL && folded->kind == dik_constructor) string_ctor(folded, &var->source_corresp.decl_position);
+    }
     if (d == NULL) return;
     if (d->kind == dik_constructor && is_engine(var->type)) {
-      seed(var->source_corresp.decl_position, d->variant.constructor.args);
+      a_source_position at = var->source_corresp.decl_position;
+      size_t o = offset_of(&at);
+      if (o != std::string::npos) {
+        size_t i = o;
+        while (i < g_text.size() && (isalnum((unsigned char)g_text[i]) || g_text[i] == '_')) ++i;
+        while (i < g_text.size() && g_text[i] == ' ') ++i;
+        if (i < g_text.size() && g_text[i] == '=') {
+          for (++i; i < g_text.size() && g_text[i] == ' '; ++i) {}
+          at.column += (a_column_number)(i - o);
+        }
+      }
+      seed(at, d->variant.constructor.args);
     }
     if (d->kind == dik_constructor) string_ctor(d, &var->source_corresp.decl_position);
     a_source_position source = var->source_corresp.decl_position;

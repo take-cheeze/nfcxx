@@ -86,9 +86,9 @@ int test_tier1(int x, int y) {
 
   if (x == 5);
   for (int i = 0; i < 3; ++i);
-  while (x < 0);
+    while (x < 0);
 
-  do {
+      do {
     x++;
   } while (0);
 
@@ -386,7 +386,7 @@ int foo(void) {
   if (c = 5) {
     arr[0] = c;
   }
-  const char *s[] = { "a" "b", "c" };
+  const char *s[] = { "a" "b", "c", "d", "e", "f" };
   try {
     (void)s;
     (void)v;
@@ -572,7 +572,7 @@ void wave2_fn(int *p, std::unique_ptr<int> up, std::vector<std::string> &vec, st
   (void)cmp;
   int *np = new int(3);
   int sc = static_cast<int>(3.5);
-  (void)np; (void)sc;
+  (void)np; (void)sc; long long wide = static_cast<long long>(sc); (void)wide;
   auto u1 = std::unique_ptr<int>(new int(1));
   auto s1 = std::shared_ptr<int>(new int(2));
   (void)u1; (void)s1;
@@ -869,8 +869,8 @@ cat > "$TMP/wave4_t1.cpp" <<'EOF'
 #define ENUM_A 1
 #define ENUM_B 2
 
-#ifdef FOO
-#ifdef FOO
+#ifndef FOO
+#ifndef FOO
 int dup_pp = 0;
 #endif
 #endif
@@ -959,7 +959,11 @@ assert_contains "google-readability-todo" "$out_w4t1" "[google-readability-todo]
 assert_contains "misc-uniqueptr-reset-release" "$out_w4t1" "[misc-uniqueptr-reset-release]"
 assert_contains "misc-new-delete-overloads" "$out_w4t1" "[misc-new-delete-overloads]"
 assert_contains "misc-use-anonymous-namespace" "$out_w4t1" "[misc-use-anonymous-namespace]"
-assert_contains "readability-function-size" "$out_w4t1" "[readability-function-size]"
+# Parameters have no limit by default, as in clang-tidy.
+assert_not_contains "readability-function-size default" "$out_w4t1" "[readability-function-size]"
+assert_contains "readability-function-size" \
+  "$("$BIN" --fast --config="{Checks: '-*,readability-function-size', CheckOptions: {readability-function-size.ParameterThreshold: 6}}" "$TMP/wave4_t1.cpp")" \
+  "function 'too_many_params' exceeds recommended size/complexity thresholds"
 assert_contains "readability-redundant-casting" "$out_w4t1" "[readability-redundant-casting]"
 assert_contains "readability-redundant-preprocessor" "$out_w4t1" "[readability-redundant-preprocessor]"
 assert_contains "readability-qualified-auto" "$out_w4t1" "[readability-qualified-auto]"

@@ -304,6 +304,10 @@ static void walk_lambda(a_lambda_ptr lm, Visit &v);
 static void walk_cb_expr(an_expr_node_ptr e, an_expr_or_stmt_traversal_block_ptr tb) {
   Visit &v = *g_visit;
   if (v.expr) v.expr(e);
+  if (e->kind == enk_condition && e->variant.condition != NULL &&
+      e->variant.condition->initialization != NULL) {
+    walk_stmt(e->variant.condition->initialization, v);
+  }
   if (e->kind == enk_lambda && e->variant.init.source.lambda != NULL) {
     walk_lambda(e->variant.init.source.lambda, v);
   }
@@ -614,7 +618,30 @@ static bool declared_extern_c(a_source_position *pos) {
   const std::string &t = source_text();
   if (!scanned) {
     scanned = true;
-    for (size_t p = t.find("extern \"C\""); p != std::string::npos; p = t.find("extern \"C\"", p + 10)) {
+    /* The same words in a comment or a literal open no block. */
+    for (size_t p = 0; p < t.size(); ++p) {
+      if (t.compare(p, 2, "//") == 0) {
+        p = std::min(t.find('\n', p), t.size());
+        continue;
+      }
+      if (t.compare(p, 2, "/*") == 0) {
+        p = std::min(t.find("*/", p + 2), t.size()) + 1;
+        continue;
+      }
+      if (t[p] == 'R' && p + 1 < t.size() && t[p + 1] == '"') {
+        const size_t open = t.find('(', p + 2);
+        if (open == std::string::npos) break;
+        p = std::min(t.find(")" + t.substr(p + 2, open - p - 2) + "\"", open), t.size());
+        continue;
+      }
+      if (t[p] == '"' || (t[p] == '\'' && (p == 0 || !word_char(t[p - 1])))) {
+        const char quote = t[p];
+        for (++p; p < t.size() && t[p] != quote && t[p] != '\n'; ++p) {
+          if (t[p] == '\\') ++p;
+        }
+        continue;
+      }
+      if (t.compare(p, 10, "extern \"C\"") != 0) continue;
       size_t q = p + 10;
       while (q < t.size() && isspace((unsigned char)t[q])) ++q;
       if (q >= t.size() || t[q] != '{') continue;
@@ -2650,6 +2677,83 @@ static void run(a_scope_ptr file) {
   }
 }
 
+/* ---- modernize-use-auto: initializers clang's matcher does not see ---- */
+
+static bool leaves_temporaries(an_expr_node_ptr e, int depth) {
+  if (e == NULL || depth > 32) return false;
+  if (e->kind == enk_temp_init || e->kind == enk_object_lifetime) return true;
+  if (e->kind != enk_operation) return false;
+  for (an_expr_node_ptr o = e->variant.operation.operands; o != NULL; o = o->next) {
+    if (leaves_temporaries(o, depth + 1)) return true;
+  }
+  return false;
+}
+
+/* `std::string s = static_cast<std::string>("x")` and casts of what binds a
+   temporary to a reference need cleanups, which hides the cast from clang. */
+static void use_auto_hidden(a_statement_ptr s) {
+  if (s->kind != stmk_init) return;
+  a_dynamic_init_ptr d = s->variant.dynamic_init;
+  a_variable_ptr v = d != NULL ? d->variable : NULL;
+  if (v == NULL || v->compiler_generated || v->type == NULL) return;
+  if (d->destructor == NULL && !(d->kind == dik_expression && leaves_temporaries(d->variant.expression, 0))) return;
+  tidy_report(&v->source_corresp.decl_position, "modernize-use-auto", "withdrawn");
+}
+
+/* ---- modernize-replace-auto-ptr: a copy moves the pointer away ---- */
+
+static bool is_auto_ptr(a_type_ptr t) {
+  if (t == NULL) return false;
+  t = skip_typerefs(t);
+  if (t->kind != tk_class && t->kind != tk_struct) return false;
+  const char *n = tidy_name(&t->source_corresp);
+  return n != NULL && strcmp(n, "auto_ptr") == 0 && tidy_in_std(&t->source_corresp);
+}
+
+/* The variable or member copied from, if `a` is one. */
+static void moved_from(an_expr_node_ptr a) {
+  an_expr_node_ptr e = a;
+  while (e != NULL && e->kind == enk_operation &&
+         (e->variant.operation.kind == eok_reference_to || e->variant.operation.kind == eok_lvalue_adjust ||
+          e->variant.operation.kind == eok_cast || e->variant.operation.kind == eok_base_class_cast ||
+          e->variant.operation.kind == eok_ref_indirect)) {
+    e = e->variant.operation.operands;
+  }
+  if (e == NULL) return;
+  const bool named = e->kind == enk_variable ||
+                     (e->kind == enk_operation && (e->variant.operation.kind == eok_dot_field ||
+                                                   e->variant.operation.kind == eok_points_to_field));
+  if (!named || !is_auto_ptr(e->type)) return;
+  tidy_report(&e->expr_range.start, "modernize-replace-auto-ptr", "use std::move to transfer ownership");
+}
+
+static void auto_ptr_construct(a_dynamic_init_ptr d) {
+  if (d == NULL || d->kind != dik_constructor) return;
+  a_routine_ptr c = d->variant.constructor.ptr;
+  if (c == NULL || !c->source_corresp.is_class_member || !is_auto_ptr((a_type_ptr)parent_class_of(c))) return;
+  an_expr_node_ptr a = d->variant.constructor.args;
+  if (a != NULL && a->next == NULL) moved_from(a);
+}
+
+static void auto_ptr_assign(an_expr_node_ptr e) {
+  if (e->kind == enk_temp_init) auto_ptr_construct(e->variant.init.dynamic_init);
+  if (e->kind != enk_operation) return;
+  an_expr_node_ptr o = e->variant.operation.operands;
+  if (o == NULL || o->kind != enk_routine || o->next == NULL || o->next->next == NULL) return;
+  a_routine_ptr f = o->variant.routine.ptr;
+  if (f == NULL || f->special_kind != sfk_operator || f->variant.opname_kind != onk_assign ||
+      !f->source_corresp.is_class_member || !is_auto_ptr((a_type_ptr)parent_class_of(f))) return;
+  moved_from(o->next->next);
+}
+
+static RegisterSem cleanup_reg([] {
+  SemExtension e;
+  e.statement = use_auto_hidden;
+  e.expr = auto_ptr_assign;
+  e.ctor = auto_ptr_construct;
+  return e;
+}());
+
 static RegisterSem reg([] {
   SemExtension e;
   e.scope = run;
@@ -2657,3 +2761,30 @@ static RegisterSem reg([] {
 }());
 
 }  // namespace tidymod
+
+/* ---- modernize-use-trailing-return-type: redeclarations ----------------- */
+
+/* The routine's own position is one declaration; clang reports each. */
+static void trailing_redeclarations(a_source_sequence_entry_ptr e) {
+  for (; e != NULL; e = e->next) {
+    if (e->entity.kind != iek_src_seq_secondary_decl) continue;
+    a_src_seq_secondary_decl_ptr sec = (a_src_seq_secondary_decl_ptr)e->entity.ptr;
+    if (sec->entity.kind != iek_routine) continue;
+    a_routine_ptr r = (a_routine_ptr)sec->entity.ptr;
+    if (r == NULL || r->compiler_generated || (r->special_kind != sfk_none && r->special_kind != sfk_operator)) continue;
+    if (r->is_template_function && !r->is_prototype_instantiation && !r->is_specialized) continue;
+    a_type_ptr t = skip_typerefs(r->type);
+    if (t == NULL || t->kind != tk_routine || t->variant.routine.return_type == NULL ||
+        skip_typerefs(t->variant.routine.return_type)->kind == tk_void) {
+      continue;
+    }
+    a_source_position pos = sec->decl_position;
+    tidy_report(&pos, "modernize-use-trailing-return-type", "use a trailing return type for this function");
+  }
+}
+
+static RegisterSem trailing_reg([] {
+  SemExtension e;
+  e.scope = [](a_scope_ptr s) { trailing_redeclarations(s->source_sequence_list); };
+  return e;
+}());
