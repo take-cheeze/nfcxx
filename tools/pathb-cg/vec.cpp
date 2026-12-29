@@ -1146,9 +1146,34 @@ struct Vectorizer {
   };
   std::vector<Pair> pairs;
 
+  // -Yz: with vectors of 64 bytes for the lanes of 8 bytes, twice as many of them, can the loop be built? The others are then Y. Only what
+  // computes in 64 bits is of a Z: not a load backwards or of each second element, a store, a comparison, a choice or a sum of those, nor
+  // doubles; a counter is not widened into them either.
+  bool doubled() const {
+    if (!opt.zmm || nb != 4 || !red.empty()) return false;
+    for (const Item &t : items) {
+      const Ins &i = t.i;
+      if (i.to > 0 && info[i.to].k == Lin) continue;
+      if (i.cls == D || ((i.op == Cmp || i.op == Cast || i.op == Exts || i.op == Truncd || i.op == Sitof || i.op == Ftosi) && (i.acls == D || i.acls == L))) return false;
+      if (i.op == Store) {
+        if (i.size == 8) return false;
+        continue;
+      }
+      if (i.cls != L) continue;
+      if (i.op == Load) {
+        const Acc &a = acc[(size_t)(t.acc < 0 ? 0 : t.acc)];
+        if (t.acc < 0 || i.size == 8 || a.coef < 0 || strided(a) || a.g > 0) return false;
+        continue;
+      }
+      if (i.op != Add && i.op != Sub && i.op != Mul && i.op != And && i.op != Or && i.op != Xor && i.op != Neg && i.op != Shl && i.op != Shr && i.op != Sar && i.op != Ext && i.op != Select) return false;
+      for (Ref r : {i.a, i.b})
+        if (r > 0 && info[r].k == Lin) return false;
+    }
+    return true;
+  }
   // Can it be done with vectors of SIZE bytes?
   bool plan(int size) {
-    vs = size;
+    vs = std::min(size, 32);
     pairs.clear();
     int most = nb;
     bool forward = false, fp = false;
@@ -1164,6 +1189,10 @@ struct Vectorizer {
       if (t.i.op == Cmp || t.i.op == Cast || t.i.op == Sitof || t.i.op == Ftosi || t.i.op == Exts || t.i.op == Truncd) see(t.i.acls);
     }
     vf = vs / most;
+    if (size == 64) {
+      if (most != 8 || !doubled()) return false;
+      vf *= 2;
+    }
     const bool avx = vs == 32 || opt.rvv;
     if (most > 8) return no("a type without vectors");
     if (f.isnum(from) && f.isnum(bound) && (step > 0 ? f.num(bound) - f.num(from) : f.num(from) - f.num(bound)) / (step > 0 ? step : -step) < vf) return no("fewer iterations than a vector has lanes");
@@ -1266,7 +1295,7 @@ struct Vectorizer {
     i.a = a;
     return put(i, cls);
   }
-  uint8_t holds(int w) const { return w * vf > 16 ? Y : X; }   // the class of a vector whose lanes have W bytes
+  uint8_t holds(int w) const { return w * vf > 32 ? Z : w * vf > 16 ? Y : X; }   // the class of a vector whose lanes have W bytes
   Ref vecx(uint8_t c, uint8_t o, uint8_t e, Ref a, Ref b = 0, int32_t aux = 0) {
     Ins i;
     i.op = Vec;
@@ -1356,6 +1385,7 @@ struct Vectorizer {
       for (; from > to; from /= 2) v = vecx(X, VNarrow, from == 8 ? (uint8_t)W : from == 4 ? LaneH : LaneB, v);
       return v;
     }
+    if (holds(from) == Z) return narrow(vecx(Y, VNarrow, W, v), 4, to, clean);   // (a Z has lanes of 8 bytes only: vpmovqd)
     const bool y = holds(from) == Y;
     auto halves = [&](uint8_t o, int32_t aux, Ref v) {
       Ref a = y ? vecx(X, VHalf, L, v) : v, b = y ? vecx(X, VHalf, L, v, 0, 1) : v;
@@ -1903,7 +1933,7 @@ struct Vectorizer {
     for (const Ins &i : f.blk[H].ins) l = l ? l : i.loc;
     auto line = [&](int32_t x) { return "line " + std::to_string(f.locs[(size_t)x].first); };
     s = "pathb-cg: " + f.name + ": " + (l ? line(l) + ": " : "");
-    if (ok) s += "loop vectorized: " + std::to_string(vf) + " elements in " + std::to_string(vs) + " bytes\n";
+    if (ok) s += "loop vectorized: " + std::to_string(vf) + " elements in " + std::to_string(holds(8) == Z ? 64 : vs) + " bytes\n";
     else s += std::string("loop not vectorized: ") + (why ? why : "a loop of a form that is not looked at") + (whyloc && whyloc != l ? " (" + line(whyloc) + ")" : "") + "\n";
     fputs(s.c_str(), stderr);
   }
@@ -2060,7 +2090,7 @@ struct Vectorizer {
     // (without stores) takes two vectors a step, with a sum each (make, V2). Small unconditional store loops without reductions also benefit from 2x unrolling.
     pairwise = false;
     for (const Redn &d : red) pairwise = pairwise || (!writes && !opt.rvv && isfp(d.cls));
-    if (!pairwise && writes && red.empty() && guards.size() == 1 && acc.size() >= 2 && !opt.rvv && items.size() <= 12 && profitable(opt, {8, 80, 1})) pairwise = true;
+    if (!pairwise && !opt.zmm && writes && red.empty() && guards.size() == 1 && acc.size() >= 2 && !opt.rvv && items.size() <= 12 && profitable(opt, {8, 80, 1})) pairwise = true;
     std::vector<int> was;
     for (const Acc &a : acc) was.push_back(a.g);
     const int z = opt.rvv && red.empty() ? small() : 4;
@@ -2068,8 +2098,8 @@ struct Vectorizer {
     for (int narrow : {1, 2, 4}) {
       nb = 4;
       if (opt.rvv && narrow != 4 ? narrow != z : !narrows(narrow)) continue;
-      for (int bytes : {32, 16}) {
-        if (bytes == 32 && (!opt.avx || opt.rvv)) continue;
+      for (int bytes : {64, 32, 16}) {
+        if (bytes >= 32 && (!opt.avx || opt.rvv)) continue;
         nb = narrow;
         for (size_t q = 0; q < acc.size(); q++) acc[q].g = was[q];
         if (plan(bytes)) return true;

@@ -1203,7 +1203,7 @@ struct Opt {
         int32_t aux = i.op == Vec || i.op == Select || i.op == Tlv ? i.aux : 0;
         for (int32_t e = table[slot(key, i.a, i.b)]; e >= 0; e = ents[e].next) {
           Ent &x = ents[e];
-          if (x.key == key && x.aux == aux && x.a == i.a && x.b == i.b && dominates(x.to, bi) && (i.cls != Y || f.blk[f.tmp[x.to].blk].wide == b.wide)) {   // (a Y does not leave its loop)
+          if (x.key == key && x.aux == aux && x.a == i.a && x.b == i.b && dominates(x.to, bi) && ((i.cls != Y && i.cls != Z) || f.blk[f.tmp[x.to].blk].wide == b.wide)) {   // (a Y or Z does not leave its loop)
             rep[i.to] = x.to;
             i.op = Nop;
             hit = true;
@@ -2880,7 +2880,7 @@ static bool unroll(Fn &f, const Options &opt) {
         nbins++;
         if (i.op == Call || i.op == Alloc || i.op == Tlv || i.op == Vastart ||
             i.op == Xadd || i.op == Cmpxchg0 || i.op == Cmpxchg1 || i.op == Vload || i.op == Blit ||
-            i.op == Maskload || i.op == Maskstore || i.cls == X || i.cls == Y) {
+            i.op == Maskload || i.op == Maskstore || i.cls == X || i.cls == Y || i.cls == Z) {
           bad = true;
           break;
         }
@@ -3805,7 +3805,7 @@ static void late_values(Fn &f) {
   for (int32_t bi : f.order) {
     Blk &b = f.blk[bi];
     int n = (int)b.ins.size();
-    if (n < 64 || std::none_of(b.ins.begin(), b.ins.end(), [](const Ins &i) { return i.op == Vec && (i.cls == X || i.cls == Y); })) continue;
+    if (n < 64 || std::none_of(b.ins.begin(), b.ins.end(), [](const Ins &i) { return i.op == Vec && (i.cls == X || i.cls == Y || i.cls == Z); })) continue;
     std::vector<uint8_t> later(n, 0);
     for (int k = 0; k < n; k++) {
       const Ins &i = b.ins[k];

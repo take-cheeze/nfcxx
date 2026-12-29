@@ -21,7 +21,7 @@ struct X64Emit : Emit {
     if (ia32 && size == 8) size = 4;
     o += '%';
     if (isfreg(g)) {
-      t(size == 32 ? "ymm" : "xmm");
+      t(size == 64 ? "zmm" : size == 32 ? "ymm" : "xmm");
       n(g - XMM0);
     } else {
       const char *s = Names[g][size == 1 ? 0 : size == 2 ? 1 : size == 4 ? 2 : 3];
@@ -180,8 +180,9 @@ struct X64Emit : Emit {
   void move(int d, int s, int size) {
     if (d == s) return;
     if (isfreg(d - 1)) {
-      v("movaps ");
-      size = size == 32 ? 32 : 16;
+      if (size == 64) t("\tvmovaps ");
+      else v("movaps ");
+      size = size >= 32 ? size : 16;
       r(s, size);
       comma();
       r(d, size);
@@ -267,7 +268,7 @@ struct X64Emit : Emit {
       case VPair: t("\tvinserti128 $1, "), r(i.b, 16), comma(), r(i.a, 32); break;
       case VMull: t("\tvpmulld "), src(i, i.b, z), comma(), r(i.a, z); break;
       case VMovx:
-        t(i.imm & 16 ? "\tvpmovsx" : "\tvpmovzx"), t(i.size == LaneH ? "bw " : (i.imm & 15) == 1 ? "bd " : (i.imm & 15) == 2 ? "wd " : "dq "), r(i.a, 16);
+        t(i.imm & 16 ? "\tvpmovsx" : "\tvpmovzx"), t(i.size == LaneH ? "bw " : (i.imm & 15) == 1 ? "bd " : (i.imm & 15) == 2 ? "wd " : "dq "), r(i.a, z == 64 ? 32 : 16);
         break;
       case VMulh: t(i.imm ? "\tvpmulhuw " : "\tvpmulhw "), src(i, i.b, z), comma(), r(i.a, z); break;
       case VSqrt: t(i.size == S ? "\tvsqrtps " : "\tvsqrtpd "), r(i.a, z); break;
@@ -281,6 +282,7 @@ struct X64Emit : Emit {
         t("\tvpgatherdd "), r(mask, z), comma(), t("("), r(i.b, 8), comma(), r(i.a, z), t(",4)"), comma(), r(i.d, z);
         return nl();
       }
+      case VNarrow: t("\tvpmovqd "), r(i.a, 64), comma(), r(i.d, 32); return nl();   // (x86-64: of a Z)
       case VPermq: t("\tvpermq $"), n(i.imm), comma(), r(i.a, z); break;
       case VPerm2: t("\tvperm2i128 $"), n(i.imm), comma(), src(i, i.b, z), comma(), r(i.a, z); break;
       case VShuf2: case VCmpf:
@@ -297,7 +299,7 @@ struct X64Emit : Emit {
         t(fp ? "\tv" : "\tvp"), t(Names[i.cc]);
         if (fp) t(w ? "ps " : "pd ");
         else if (i.cc == VUnpk) t(Unpk[i.imm >> 4][i.imm & 15]);
-        else if (i.cc >= VAnd && i.cc <= VXor) o += ' ';
+        else if (i.cc >= VAnd && i.cc <= VXor) t(z == 64 ? "q " : " ");
         else if (i.size >= LaneB) t(i.size == LaneB ? "b " : i.cc == VMul ? "lw " : "w ");
         else if (i.cc == VMul) t(i.size == L ? "lq " : i.imm ? "dq " : "udq ");
         else t(w ? "d " : "q ");
@@ -407,7 +409,7 @@ struct X64Emit : Emit {
         return nl();
       }
       case MLoad:
-        if (i.fp) v(i.size == 4 ? "movss " : i.size == 8 ? "movsd " : i.sz == 32 && i.size == 16 ? "broadcasti128 " : "movups ");
+        if (i.fp) v(i.size == 4 ? "movss " : i.size == 8 ? "movsd " : i.sz == 32 && i.size == 16 ? "broadcasti128 " : i.sz == 64 && i.size == 16 ? "broadcasti32x4 " : "movups ");
         else if (i.size == 8) t("\tmovq ");
         else if (i.size == 4) t(i.sign && i.sz == 8 ? "\tmovslq " : "\tmovl ");
         else {

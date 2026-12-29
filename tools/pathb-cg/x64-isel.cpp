@@ -731,7 +731,7 @@ struct X64Sel : Sel {
           int64_t lo = f.num(i.a), hi = f.num(i.b);
           o.op = MImm;
           if (lo || hi) {
-            o.op = MLoad;   // (a Y: 16 bytes for both halves)
+            o.op = MLoad;   // (a Y or Z: 16 bytes for each of its parts)
             o.size = 16;
             o.mem.on = true;
             o.mem.fcon = pool.get(lo, 16, hi);

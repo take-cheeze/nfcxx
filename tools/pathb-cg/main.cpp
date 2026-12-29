@@ -76,6 +76,7 @@ void usage(FILE *f) {
         "  -U           no unwind tables, but for functions with exception tables\n"
         "  -V           vectorize loops; -F: also sums of floats\n"
         "  -Y           with -V: vectors of 32 bytes (AVX2)\n"
+        "  -Yz          with -V: and of 64 bytes for 64-bit lanes (AVX-512 DQ and VL)\n"
         "  -R           with -V: say which loops are vectorized, and why the others are not\n"
         "  -M           fmin, fmax and sqrt are the C library's; -Me: and nothing reads errno\n"
         "  -z           optimize for code size\n"
@@ -292,6 +293,7 @@ int main(int argc, char **argv) {
     else if (a == "-V") m.opt.vec = true;
     else if (a == "-Y") m.opt.avx = true;
     else if (a == "-Yq") m.opt.avx = m.opt.avx512 = true;
+    else if (a == "-Yz") m.opt.avx = m.opt.avx512 = m.opt.zmm = true;
     else if (a == "-F") m.opt.assoc = true;
     else if (a == "-M" || a == "-Me") m.opt.math = true, m.opt.noerrno = m.opt.noerrno || a.size() > 2;
     else if (a == "-z") m.opt.optsize = true;
@@ -310,6 +312,7 @@ int main(int argc, char **argv) {
     return fprintf(stderr, "pathb-cg: --obj is not supported for target '%s'\n", tname.c_str()), 1;
   m.opt.avx = m.opt.avx && (m.opt.arch == X64 || (m.opt.arch == R64 && !m.opt.rv32));
   m.opt.avx512 = m.opt.avx && m.opt.avx512 && m.opt.arch == X64;
+  m.opt.zmm = m.opt.zmm && m.opt.avx512;
   m.opt.rvv = m.opt.avx && m.opt.arch == R64;
   if (m.opt.arch != X64) m.opt.vec = m.opt.vec && m.opt.rvv, m.opt.abs = false;
   if (m.opt.apple || m.opt.win) m.opt.guard = 0, m.opt.pic = false;   // (as QBE: no guard; what is elsewhere says so itself)
