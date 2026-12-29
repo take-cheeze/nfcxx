@@ -268,6 +268,11 @@ std::string plan_module(const std::string &src, const std::string &sm, const std
       if (zero_form && !(as_int(at(at(init, 1), 1)) == 0 && as_int(at(at(init, 1), 2)) == size)) {
         throw Refused("global " + name + ": partial zero initializer");
       }
+      // (explicit zero initializers: a constant, not __shared__; see module_decls.cpp)
+      if (!zero_form && ((linkage && *linkage == "static") || ((linkage && *linkage == "weak") && name.rfind("_ZZ", 0) == 0))) {
+        consts[name] = ConstRec{"b8", std::string(), align, size};
+        continue;
+      }
       if ((linkage && *linkage == "static") || ((linkage && *linkage == "weak") && name.rfind("_ZZ", 0) == 0)) {
         shared[name] = {size, align};
       } else {

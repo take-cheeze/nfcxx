@@ -22,6 +22,7 @@
 #            const tables), against host results.
 #   pass:    cub_scan_op.cu (DeviceScan::ExclusiveScan with the program's operator), pointer_tables.cu (constant tables of
 #            string pointers) and pow_double.cu (double pow), each with a mutant.
+#   pass:    zero_temporary.cu (`return {0, false};` after a kernel that filled the block's shared memory), with a mutant.
 #   pass:    choice.cu (choices between two values, shifts that combine) and fp8x2.cu (cuda_fp8.h's pair conversions).
 # Needs the CUDA toolkit (CUDA_HOME, default /usr/local/cuda) and an NVIDIA GPU; skips (exit 0) when missing.
 set -euo pipefail
@@ -181,6 +182,9 @@ pass pointer_tables.cu "pointer tables: no error, 0 mismatches"
 mutant pointer_tables.cu "mismatches"
 pass pow_double.cu "pow double: no error, 0 mismatches"
 mutant pow_double.cu "mismatches"
+# a returned aggregate of zeros is a constant, not block-shared memory (which the kernel before it left full of ones)
+pass zero_temporary.cu "zero temporary: no error, 0 mismatches"
+mutant zero_temporary.cu "mismatches"
 # A shared library with device-wide CUB (a Python extension, say): the archive has to be position-independent.
 for b in pathb gcc; do
   if NFCXX_BACKEND=$b "$root/nfcxx" -fPIC -shared -I"$root/lib/cuda/host" -I"$cuda/include" cub_device_int.cu -L"$cuda/lib64" -lcudart -o "$out/cub_$b.so" > "$out/cub_so.log" 2>&1; then
