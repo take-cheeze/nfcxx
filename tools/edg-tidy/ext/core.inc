@@ -338,6 +338,54 @@ static void core_check_anonymous_function(a_routine_ptr rout) {
               "llvm-prefer-static-over-anonymous-namespace", msg, name);
 }
 
+/* A member defined outside its class but still inside an anonymous namespace.
+   The file's source sequence has every namespace's opening and end. */
+static void core_anonymous_members(a_scope_ptr scope) {
+  if (scope->kind != sck_file) return;
+  std::vector<a_boolean> open; /* per namespace entered: internal from here */
+  for (a_source_sequence_entry_ptr e = scope->source_sequence_list; e != NULL; e = e->next) {
+    a_tagged_pointer ent = e->entity;
+    if (ent.kind == iek_src_seq_secondary_decl) ent = ((a_src_seq_secondary_decl_ptr)ent.ptr)->entity;
+    if (e->entity.kind == iek_src_seq_end_of_construct) {
+      a_src_seq_end_of_construct_ptr end = (a_src_seq_end_of_construct_ptr)e->entity.ptr;
+      if (end->entity.kind == iek_namespace && !open.empty()) open.pop_back();
+      continue;
+    }
+    if (ent.kind == iek_namespace) {
+      a_namespace_ptr ns = (a_namespace_ptr)ent.ptr;
+      if (ns->is_namespace_alias) continue;
+      open.push_back(ns->has_internal_linkage || (!open.empty() && open.back()));
+      continue;
+    }
+    if (open.empty() || !open.back()) continue;
+    a_routine_ptr r = NULL;
+    if (e->entity.kind == iek_routine) {
+      r = (a_routine_ptr)ent.ptr;
+    } else if (e->entity.kind == iek_template) {
+      a_template_ptr tp = (a_template_ptr)ent.ptr;
+      if (tp->kind == templk_function || tp->kind == templk_member_function) {
+        r = tp->prototype_instantiation.routine;
+      }
+    }
+    if (r == NULL || r->compiler_generated || !r->source_corresp.is_class_member || !r->defined ||
+        r->is_defaulted || r->is_deleted || r->inline_in_class_definition) {
+      continue;
+    }
+    const char *name = tidy_name(&r->source_corresp);
+    std::string shown = name != NULL ? name : "";
+    if (r->special_kind == sfk_destructor && !shown.empty() && shown[0] != '~') shown = "~" + shown;
+    char msg[400];
+    snprintf(msg, sizeof(msg), "place definition of method '%s' outside of an anonymous namespace", shown.c_str());
+    tidy_report(&r->source_corresp.decl_position, "llvm-prefer-static-over-anonymous-namespace", msg);
+  }
+}
+
+static RegisterSem core_anonymous_reg([] {
+  SemExtension e;
+  e.scope = core_anonymous_members;
+  return e;
+}());
+
 /* ---- calls: llvm-redundant-casting, llvm-use-new-mlir-op-builder,
         cppcoreguidelines-pro-bounds-avoid-unchecked-container-access ---- */
 
@@ -563,14 +611,26 @@ static void core_implicit_bool(an_expr_node_ptr e) {
     if (owner != NULL && owner->is_lambda_closure_class) return;
   }
   a_source_position pos = e->expr_range.start;
-  if (pos.seq == 0) pos = a->expr_range.start;
+  /* A returned reference is dereferenced by a node with no position. */
+  for (an_expr_node_ptr in = a; pos.seq == 0 && in != NULL;) {
+    pos = in->expr_range.start;
+    if (in->kind != enk_operation) break;
+    const an_expr_operator_kind k = in->variant.operation.kind;
+    an_expr_node_ptr first = in->variant.operation.operands;
+    /* A call is spelled from its object, an implicit `this->m` from the member. */
+    in = first != NULL && (k == eok_call || k == eok_dot_member_call || k == eok_points_to_member_call ||
+                           (k == eok_points_to_field && first->expr_range.start.seq == 0))
+             ? first->next
+             : first;
+  }
   if (pos.seq == 0) return;
 #if RECORD_MACRO_INVOCATIONS
   if (pos.macro_context != 0) return; /* clang-tidy leaves what a macro wrote or was given */
 #endif
-  /* A parenthesized operand begins at its `(`, as clang has it. */
+  /* A parenthesized conversion begins at its `(`, as clang has it; tier2
+     does the same for a parenthesized operand. */
   a_line_number line = 0;
-  if ((a->is_parenthesized || e->is_parenthesized) && tidy_in_primary(&pos, &line) &&
+  if (!a->is_parenthesized && e->is_parenthesized && tidy_in_primary(&pos, &line) &&
       (size_t)line <= g_line_starts.size() && line > 0) {
     const size_t start = g_line_starts[line - 1];
     size_t i = start + g_columns.byte_col((uint32_t)line, (uint32_t)pos.column) - 1;
@@ -580,7 +640,6 @@ static void core_implicit_bool(an_expr_node_ptr e) {
   }
   std::string msg = "implicit conversion ";
   msg += to_bool ? tidy_quoted_type(a->type) + " -> 'bool'" : "'bool' -> " + tidy_quoted_type(e->type);
-  /* tier2 moves a parenthesized operand's report to its `(`. */
   tidy_report(&pos, "readability-implicit-bool-conversion", msg.c_str(),
               a->is_parenthesized ? "(" : NULL);
 }

@@ -92,6 +92,10 @@ struct ByteInitSrc {
   std::string src;
   i128 align, size;
 };
+struct PtrInitSrc {
+  PtrInit init;
+  i128 align, size;
+};
 
 // The initial bytes of a device variable: "{b0,...}", or nullopt when they are all zero. Bytes that no part of the
 // initializer covers (padding) are zero.
@@ -169,6 +173,7 @@ DataDecls collect_data_decls(const std::vector<Node> &forms, ModuleSymbols *syms
   OMap<bool> externs;
   OMap<std::vector<uint8_t>> strings;
   OMap<ByteInitSrc> byte_inits;
+  OMap<PtrInitSrc> ptr_inits;
 
   for (const Node &f : forms) {
     const std::string *h = head(&f);
@@ -236,6 +241,12 @@ DataDecls collect_data_decls(const std::vector<Node> &forms, ModuleSymbols *syms
           continue;
         }
       }
+      // addresses of data (a table of string pointers): 64-bit words of a read-only .const, once the module's data is
+      // known
+      if (auto pt = ptr_table_init(init, name, size)) {
+        ptr_inits.set(name, PtrInitSrc{std::move(*pt), align, size});
+        continue;
+      }
       // integer scalars and zero runs at byte offsets: a static one is a read-only .const, a global one a .global
       if (auto bi = byte_const_init(init, name, size)) {
         if (linkage == "static") {
@@ -247,7 +258,9 @@ DataDecls collect_data_decls(const std::vector<Node> &forms, ModuleSymbols *syms
       }
       // a zero initializer: the zero form, or explicit zero scalars covering the object
       bool zero_form = init && len(init) == 2 && head_is(at(init, 1), "zero");
-      if (!(zero_form || all_zero_init(init, size)))
+      // (an object with no data member, an operator's function object, has an initializer with nothing in it)
+      const bool empty_init = init && len(init) == 1;
+      if (!(zero_form || all_zero_init(init, size) || empty_init))
         throw Refused("global " + name + ": only zero initializers are lowered");
       if (zero_form && !(as_int(at(at(init, 1), 1)) == 0 && as_int(at(at(init, 1), 2)) == size))
         throw Refused("global " + name + ": partial zero initializer");
@@ -297,6 +310,27 @@ DataDecls collect_data_decls(const std::vector<Node> &forms, ModuleSymbols *syms
     auto it = first_const.emplace(key, c.first).first;
     if (it->second != c.first) alias[c.first] = it->second;
   }
+
+  // the tables of addresses: each names a string constant or a constant (by its first copy), or a global of this module.
+  // They follow the constants they name.
+  std::vector<std::pair<std::string, Const>> tables;
+  for (const auto &p : ptr_inits.items) {
+    const std::string &name = p.first;
+    const std::string body = ptr_table_body(p.second.init, [&](const std::string &sym) {
+      if (strings.has(sym)) {
+        auto it = alias.find(sym);
+        return string_const_sym(it == alias.end() ? sym : it->second);
+      }
+      if (consts.has(sym)) {
+        auto it = alias.find(sym);
+        return ptx_sym(it == alias.end() ? sym : it->second);
+      }
+      if (globals.has(sym)) return ptx_sym(sym);
+      throw Refused("global " + name + ": it holds the address of " + sym + ", which is not a constant or a global of this module");
+    });
+    tables.emplace_back(name, Const{"u64", body, 8, p.second.size / 8, p.second.size});
+  }
+  for (auto &t : tables) consts.set(t.first, std::move(t.second));
 
   if (syms) {
     for (const auto &s : shared.items) syms->shared.insert(s.first);

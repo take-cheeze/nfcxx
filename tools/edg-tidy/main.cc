@@ -415,6 +415,103 @@ void keep_preprocessed(std::vector<Header> &headers, const std::string &file, bo
                 headers.end());
 }
 
+/* clang has no code in a conditional branch the preprocessor leaves out, so
+   the token checks' findings there are not reported.  The host preprocessor is
+   run only when a finding lies inside some `#if`. */
+class InactiveBranches {
+ public:
+  InactiveBranches(const std::string &file, bool is_cpp, const std::vector<std::string> &flags)
+      : file_(file), is_cpp_(is_cpp), flags_(flags) {}
+
+  void drop(const SourceBuffer &buf, std::vector<Diagnostic> &diags) {
+    const std::vector<std::pair<uint32_t, uint32_t>> found = branches(buf.text);
+    if (found.empty()) return;
+    const std::string path = absolute_path(buf.path);
+    const auto dead = [&](const Diagnostic &d) {
+      /* It reads comments, which the preprocessor does not remove from dead branches. */
+      if (d.check == "misc-misleading-bidirectional") return false;
+      for (const auto &[first, last] : found) {
+        if (d.line < first || d.line > last || !load()) continue;
+        const std::set<uint32_t> &live = active_[path];
+        const auto it = live.lower_bound(first);
+        if (it == live.end() || *it > last) return true;
+      }
+      return false;
+    };
+    diags.erase(std::remove_if(diags.begin(), diags.end(), dead), diags.end());
+  }
+
+ private:
+  /* The first and last lines of each branch of a conditional. */
+  static std::vector<std::pair<uint32_t, uint32_t>> branches(const std::string &text) {
+    std::vector<std::pair<uint32_t, uint32_t>> found;
+    std::vector<uint32_t> open;
+    uint32_t line = 0;
+    bool comment = false;
+    for (size_t p = 0; p < text.size();) {
+      size_t e = text.find('\n', p);
+      if (e == std::string::npos) e = text.size();
+      ++line;
+      size_t i = p;
+      while (i < e && (text[i] == ' ' || text[i] == '\t')) ++i;
+      if (!comment && i < e && text[i] == '#') {
+        ++i;
+        while (i < e && (text[i] == ' ' || text[i] == '\t')) ++i;
+        const bool closes = text.compare(i, 5, "endif") == 0 || text.compare(i, 4, "else") == 0 ||
+                            text.compare(i, 4, "elif") == 0;
+        if (closes && !open.empty()) {
+          if (line > open.back() + 1) found.emplace_back(open.back() + 1, line - 1);
+          open.pop_back();
+        }
+        if (text.compare(i, 2, "if") == 0 || (closes && text.compare(i, 5, "endif") != 0)) open.push_back(line);
+      }
+      for (size_t k = p; k + 1 < e; ++k) {
+        if (comment && text[k] == '*' && text[k + 1] == '/') comment = false, ++k;
+        else if (!comment && text[k] == '/' && text[k + 1] == '/') break;
+        else if (!comment && text[k] == '/' && text[k + 1] == '*') comment = true, ++k;
+      }
+      p = e + 1;
+    }
+    return found;
+  }
+
+  /* The lines of each file that the preprocessed text has something from. */
+  bool load() {
+    if (loaded_) return ok_;
+    loaded_ = true;
+    std::string out;
+    ok_ = capture(host_preprocessor({"-E", "-dD", "-dI"}, file_, is_cpp_, flags_), out);
+    std::map<std::string, std::string> names;
+    std::set<uint32_t> *lines = nullptr;
+    uint32_t line = 0;
+    for (size_t p = 0; ok_ && p < out.size();) {
+      size_t e = out.find('\n', p);
+      if (e == std::string::npos) e = out.size();
+      if (out.compare(p, 2, "# ") == 0 && p + 2 < e && std::isdigit(static_cast<unsigned char>(out[p + 2]))) {
+        line = static_cast<uint32_t>(std::strtoul(out.c_str() + p + 2, nullptr, 10));
+        const size_t a = out.find('"', p), b = a < e ? out.find('"', a + 1) : std::string::npos;
+        if (b != std::string::npos && b < e) {
+          const std::string name = out.substr(a + 1, b - a - 1);
+          auto it = names.find(name);
+          if (it == names.end()) it = names.emplace(name, absolute_path(name)).first;
+          lines = &active_[it->second];
+        }
+      } else {
+        if (lines != nullptr && out.find_first_not_of(" \t\r", p) < e) lines->insert(line);
+        ++line;
+      }
+      p = e + 1;
+    }
+    return ok_;
+  }
+
+  const std::string file_;
+  const bool is_cpp_;
+  const std::vector<std::string> flags_;
+  bool loaded_ = false, ok_ = false;
+  std::map<std::string, std::set<uint32_t>> active_;
+};
+
 bool regex_found(const std::optional<std::string> &pattern, const std::string &path, bool def) {
   if (!pattern) return def;
   if (pattern->empty()) return false;
@@ -669,7 +766,7 @@ void limit_cpu_time(rlim_t seconds) {
 void run_semantic_checks(const SourceBuffer &buf, bool is_cpp, bool is_cuda, const std::vector<std::string> &flags,
                          const std::string &edg_base_dir, const CheckFilter &filter,
                          const std::vector<std::string> &headers, std::vector<Diagnostic> &diags, FileResult &res) {
-  if (!any_semantic_check(filter)) return;
+  if (!any_semantic_check(filter) && !filter.is_enabled("misc-include-cleaner")) return;
   warmup_host_toolchain(); /* once, not in every child */
   auto failed = [&](const std::string &why, const std::string &path) {
     res.errors += "edg-tidy: error: the EDG front end " + why + " while analyzing " + path +
@@ -775,7 +872,11 @@ FileResult process_single_file(const std::string &file_path,
   std::vector<Diagnostic> diags;
   /* Tier 1: fast raw-lexer checks */
   const bool any_tier1 = run_token_checks(buf, is_cpp, is_cuda, flags, check_filter, diags);
-  const bool any_tier2 = run_semantic && any_semantic_check(check_filter);
+  InactiveBranches inactive(file_path, is_cpp, flags);
+  if (!is_cuda) inactive.drop(buf, diags);
+  /* misc-include-cleaner asks the front end which function each name is. */
+  const bool any_tier2 = run_semantic && (any_semantic_check(check_filter) ||
+                                          (check_filter.is_enabled("misc-include-cleaner") && !is_cuda));
 
   /* The headers to report, the same for both tiers. */
   const bool system_headers = cfg.system_headers.value_or(false);
@@ -799,6 +900,7 @@ FileResult process_single_file(const std::string &file_path,
     if (!hbuf.load(h.path)) continue;
     header_diags.emplace_back();
     if (any_tier1) run_token_checks(hbuf, is_cpp, is_cuda, flags, check_filter, header_diags.back());
+    if (!is_cuda) inactive.drop(hbuf, header_diags.back());
     header_paths.push_back(h.path);
     header_bufs.push_back(std::move(hbuf));
   }
@@ -816,6 +918,12 @@ FileResult process_single_file(const std::string &file_path,
       if (d.message == kWithdraw) {
         to->erase(std::remove_if(to->begin(), to->end(),
                                  [&](const Diagnostic &o) {
+                                   /* use-auto's finding is at the type before the name, and only
+                                      the one about a cast is withdrawn. */
+                                   if (d.check == "modernize-use-auto") {
+                                     return o.check == d.check && o.line == d.line && o.col <= d.col &&
+                                            o.message.find(" cast ") != std::string::npos;
+                                   }
                                    return o.check == d.check && o.line == d.line && o.col == d.col;
                                  }),
                   to->end());
@@ -852,6 +960,17 @@ FileResult process_single_file(const std::string &file_path,
       if (hbuf.load(path)) finish_diags(hbuf, found, opts, check_filter, werror_filter, res);
     }
   }
+  /* The front end's notes of which function each name in the file is. */
+  std::map<std::pair<uint32_t, uint32_t>, std::string> refs;
+  diags.erase(std::remove_if(diags.begin(), diags.end(),
+                             [&](const Diagnostic &d) {
+                               if (d.check != "misc-include-cleaner" || d.message.compare(0, 4, "ref ") != 0) {
+                                 return false;
+                               }
+                               refs.emplace(std::make_pair(d.line, d.col), d.message);
+                               return true;
+                             }),
+              diags.end());
   /* misc-include-cleaner and google-upgrade-googletest-case: what each file
      declares, as the preprocessor sees it. */
   const bool cleaner = check_filter.is_enabled("misc-include-cleaner") && !is_cuda;
@@ -868,11 +987,22 @@ FileResult process_single_file(const std::string &file_path,
         return it == cfg.options.end() ? std::string(def) : it->second;
       };
       if (cleaner) {
+        std::vector<IncludeRepeat> uses;
         for (Diagnostic &d : include_cleaner(file_path, buf.text, out, option("UnusedIncludes", "true") != "false",
                                              option("MissingIncludes", "true") != "false",
-                                             option("IgnoreHeaders", ""))) {
+                                             option("IgnoreHeaders", ""), &uses)) {
           d.file = buf.path;
           diags.push_back(std::move(d));
+        }
+        /* The same name for another function: another report. */
+        std::set<std::pair<std::string, std::string>> named;
+        for (IncludeRepeat &u : uses) {
+          const auto ref = refs.find({u.ref_line, u.ref_col});
+          if (ref == refs.end()) continue;
+          if (named.insert({u.symbol, ref->second}).second && !u.first) {
+            u.diag.file = buf.path;
+            diags.push_back(std::move(u.diag));
+          }
         }
       }
       if (gtest) {

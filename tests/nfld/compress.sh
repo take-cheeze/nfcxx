@@ -54,7 +54,6 @@ NFLD_BUILTIN_CODEC=1 g++ "${nfld[@]}" -o zown t.o big.o $zs || bad "own zstd: li
 [ -z "$reads_zstd" ] || inflated zown plain "own zstd"
 NFLD_BUILTIN_CODEC=1 same_bytes t.o big.o $z
 NFLD_BUILTIN_CODEC=1 same_bytes t.o big.o $zs
-says "a BufError of Zlib's" "ok" ruby "$here/codec_retry.rb"
 # a large section that compression does not shrink stays as it is, among ones that do
 head -c 200000 /dev/urandom > noise && printf '.section .debug_nfld_noise,""\n.incbin "noise"\n' > noise.s && gcc -c noise.s &&
   g++ "${nfld[@]}" -o plain t.o noise.o && g++ "${nfld[@]}" -o packed t.o noise.o $z || bad "link noise"

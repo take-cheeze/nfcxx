@@ -201,7 +201,7 @@ void FnCtx::device_builtin(const std::string &name, const Node &x, const std::st
     const KvAtomic *at_ = find_atomic(name);
     std::string want = ends_with(name, "_f") ? "float" : "int";
     const int bytes = ends_with(name, "_l") ? 8 : 4;
-    if (nargs != (name == "__nfcxx_atomic_cas_i" ? 3u : 2u)) throw Refused(name + " takes (pointer, value)");
+    if (nargs != (name == "__nfcxx_atomic_cas_i" || name == "__nfcxx_atomic_cas_l" ? 3u : 2u)) throw Refused(name + " takes (pointer, value)");
     Operand pv = operand(arg(0));
     if (pv.ty.kind != "ptr") throw Refused(name + ": first operand is a " + pv.ty.kind + ", not a pointer");
     if (!(ty.kind == want && type_size(ty) == bytes)) throw Refused(name + " returns " + ty.kind);
@@ -289,7 +289,11 @@ void FnCtx::asm_stmt(const Node &s) {
   }
   std::string text;
   for (size_t i = 0; i < tmpl.size();) {
-    if (tmpl[i] == '%' && i + 1 < tmpl.size() && tmpl[i + 1] >= '0' && tmpl[i + 1] <= '9') {
+    // in an asm with operands, %% is a literal % (a special register: "mov.u32 %0, %%smid;")
+    if (s.items.size() > 2 && tmpl.compare(i, 2, "%%") == 0) {
+      text += '%';
+      i += 2;
+    } else if (tmpl[i] == '%' && i + 1 < tmpl.size() && tmpl[i + 1] >= '0' && tmpl[i + 1] <= '9') {
       size_t j = i + 1;
       size_t n = 0;
       while (j < tmpl.size() && tmpl[j] >= '0' && tmpl[j] <= '9') {

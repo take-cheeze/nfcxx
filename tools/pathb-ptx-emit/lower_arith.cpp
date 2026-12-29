@@ -394,6 +394,7 @@ bool g_select = true;
 bool g_check_stop = true;
 bool g_mem_opt = true;
 bool g_inline_device = true;
+int g_inline_depth = 4;
 bool g_promote_slots = true;
 bool g_unroll_loops = true;
 bool g_local_trace = std::getenv("LOCAL_TRACE") != nullptr;

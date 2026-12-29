@@ -7,6 +7,7 @@
 #   --kernel-cl     the OpenCL (Kernel) module instead of the Vulkan one
 #   --no-div-trap   a zero divisor (or INT_MIN / -1) divides by 1 instead of trapping
 #   --no-checks     the IR's null-pointer and bounds checks, (nonnull P) and (bounds I N), emit nothing (sycl-build.rb --ndebug)
+#   --preserve-nan  Vulkan: the kernels ask that NaN, infinity and -0 be kept (SignedZeroInfNanPreserve; sycl-build.rb --amp)
 #
 # Exit status: 0 the module was written (binary, to stdout); 3 refused (reason on stderr); 1 malformed IR.
 #
@@ -781,6 +782,10 @@ class Spv
 
   def cap(c)
     @caps << c unless @caps.include?(c)
+  end
+
+  def has_cap?(c)
+    @caps.include?(c)
   end
 
   # OpExecutionMode of an entry point (mode, literal): the required sub-group size of a kernel
@@ -3100,7 +3105,7 @@ def strip_eh_tables(forms)
   end
 end
 
-def emit_module(src, kernel_cl = false, no_div_trap = false, no_checks = false)
+def emit_module(src, kernel_cl = false, no_div_trap = false, no_checks = false, preserve_nan = false)
   forms = strip_eh_tables(parse_ir(strip_comments(src)))
   vec_ctor = src.include?("__cxa_vec_ctor")   # most programs have none, and the expansion rewrites every node
   mod = Mod.new
@@ -3272,6 +3277,12 @@ def emit_module(src, kernel_cl = false, no_div_trap = false, no_checks = false)
     # ContractionOff (OpenCL only): the IR's fmul, fadd and fsub each round, and the driver must not fuse a multiply with the
     # add or subtract that uses it into one fused multiply-add (it did so in some inlined shapes, one ulp off the IR)
     spv.entry_flag(wr.fid, 31) if kernel_cl
+    # a driver may otherwise assume no NaN or infinity (NVIDIA folds 0 / (v - v) to a number)
+    if preserve_nan && !kernel_cl
+      spv.cap(4466)                      # SignedZeroInfNanPreserve
+      spv.entry_mode(wr.fid, 4461, 32)
+      spv.entry_mode(wr.fid, 4461, 64) if spv.has_cap?(10)
+    end
     if sg
       spv.cap(58)                        # SubgroupDispatch: the SubgroupSize execution mode needs it
       spv.entry_mode(wr.fid, 35, sgsz)
@@ -3295,6 +3306,7 @@ def main(argv)
   kernel_cl = false
   no_div_trap = false
   no_checks = false
+  preserve_nan = false
   while args.length > 0 && args[0].start_with?("--")
     opt = args.shift
     if opt.start_with?("--manifest=")
@@ -3305,14 +3317,16 @@ def main(argv)
       no_div_trap = true
     elsif opt == "--no-checks"
       no_checks = true
+    elsif opt == "--preserve-nan"
+      preserve_nan = true
     else
-      $stderr.write("usage: pathb-spirv-emit.rb [--kernel-cl] [--no-div-trap] [--no-checks] [--manifest=FILE] [FILE.ir | -] > out.spv\n")
+      $stderr.write("usage: pathb-spirv-emit.rb [--kernel-cl] [--no-div-trap] [--no-checks] [--preserve-nan] [--manifest=FILE] [FILE.ir | -] > out.spv\n")
       return 1
     end
   end
   src = (args.empty? || args[0] == "-") ? $stdin.read : read_input(args[0])
   begin
-    words, manifest, _ = emit_module(src, kernel_cl, no_div_trap, no_checks)
+    words, manifest, _ = emit_module(src, kernel_cl, no_div_trap, no_checks, preserve_nan)
   rescue Refused => e
     $stderr.write("refused: #{e.message}\n")
     return 3

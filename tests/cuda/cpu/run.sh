@@ -54,4 +54,20 @@ if [ -x "$out/native" ] && [ -x "$out/lanes" ]; then
 else
   rc=1
 fi
+# Kernels with default arguments, launched with some of them left out.
+if NFCXX_BACKEND=gcc "$root/nfcxx" -std=c++17 -I"$root/lib/vulkan" -I"$root/lib/cuda/host" "$root/tests/cuda/launch/default_args.cu" \
+    -L"$root/build" -lnfcxx_cudart_cpu -Wl,-rpath,"$root/build" -o "$out/default_args" > "$out/log" 2>&1; then
+  run "default_args.cu: left-out launch arguments take the kernel's defaults" "$out/default_args"
+else
+  tail -n 20 "$out/log"; echo "FAIL default_args.cu does not build"; rc=1
+fi
+# The integer device-wide CUB algorithms (lib/cuda/cub/device.cu), their kernels run on this processor.
+if NFCXX_BACKEND=gcc "$root/nfcxx" -std=c++17 -I"$root/lib/vulkan" -I"$root/lib/cuda/host" -c "$root/lib/cuda/cub/device.cu" \
+     -o "$out/cub_device.o" > "$out/log" 2>&1 &&
+   NFCXX_BACKEND=gcc "$root/nfcxx" -std=c++17 -I"$root/lib/vulkan" -I"$root/lib/cuda/host" "$root/tests/cuda/intrinsics/cub_device_int.cu" \
+     "$out/cub_device.o" -L"$root/build" -lnfcxx_cudart_cpu -Wl,-rpath,"$root/build" -o "$out/cub_int" >> "$out/log" 2>&1; then
+  run "cub_device_int.cu: the integer device-wide CUB algorithms" "$out/cub_int"
+else
+  tail -n 20 "$out/log"; echo "FAIL cub_device_int.cu does not build"; rc=1
+fi
 exit $rc

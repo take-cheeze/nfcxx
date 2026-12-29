@@ -12,11 +12,25 @@
 // register, not by a place in the array: `f[a] = f[b]` is safe. MRBBC_REGFACTS_PARANOID (a test build's) moves the array at
 // every insertion and removal, so that an address sanitizer sees an iterator kept across one.
 
+// One register's fact, with a pair's member names, order and equality. It is a trivial type, which a std::pair is not (its
+// assignment is its own): a copy of the array is one block copy, not a loop over the registers.
+struct RegFact {
+  std::uint32_t first;
+  int second;
+  RegFact() = default;
+  RegFact(std::uint32_t k, int v) : first(k), second(v) {}
+  operator std::pair<std::uint32_t, int>() const { return {first, second}; }
+  friend bool operator==(const RegFact &a, const RegFact &b) { return a.first == b.first && a.second == b.second; }
+  friend bool operator!=(const RegFact &a, const RegFact &b) { return !(a == b); }
+  friend bool operator<(const RegFact &a, const RegFact &b) { return a.first < b.first || (a.first == b.first && a.second < b.second); }
+};
+static_assert(std::is_trivial<RegFact>::value, "RegFact is copied as a block");
+
 class RegFacts {
  public:
   using key_type = std::uint32_t;
   using mapped_type = int;
-  using value_type = std::pair<std::uint32_t, int>;
+  using value_type = RegFact;
   using Vec = std::vector<value_type>;
   using iterator = Vec::iterator;
   using const_iterator = Vec::const_iterator;

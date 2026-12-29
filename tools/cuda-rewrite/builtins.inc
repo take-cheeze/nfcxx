@@ -158,6 +158,182 @@ extern "C" unsigned __nfcxx_bfind_shiftamt(unsigned);
 // bfind.shiftamt of 0 is 0xffffffff, so __ffs(0) is 0
 static inline int __ffs(int x) { return (int)(__nfcxx_bfind_shiftamt(__nfcxx_brev((unsigned)x)) + 1u); }
 )NFCXX"},
+{"__clzll", R"NFCXX(extern "C" unsigned __nfcxx_clz(unsigned);
+static inline int __clzll(long long x) {
+  unsigned hi = (unsigned)((unsigned long long)x >> 32);
+  return hi ? (int)__nfcxx_clz(hi) : 32 + (int)__nfcxx_clz((unsigned)x);
+}
+)NFCXX"},
+{"__ffsll", R"NFCXX(extern "C" unsigned __nfcxx_brev(unsigned);
+extern "C" unsigned __nfcxx_bfind_shiftamt(unsigned);
+static inline int __ffsll(long long x) {
+  unsigned lo = (unsigned)x, hi = (unsigned)((unsigned long long)x >> 32);
+  if (lo) return (int)__nfcxx_bfind_shiftamt(__nfcxx_brev(lo)) + 1;
+  return hi ? (int)__nfcxx_bfind_shiftamt(__nfcxx_brev(hi)) + 33 : 0;
+}
+)NFCXX"},
+{"__funnelshift_r", R"NFCXX(static inline unsigned __funnelshift_r(unsigned lo, unsigned hi, unsigned s) {
+  return (unsigned)((((unsigned long long)hi << 32) | lo) >> (s & 31u));
+}
+)NFCXX"},
+{"__funnelshift_l", R"NFCXX(static inline unsigned __funnelshift_l(unsigned lo, unsigned hi, unsigned s) {
+  return (unsigned)(((((unsigned long long)hi << 32) | lo) << (s & 31u)) >> 32);
+}
+)NFCXX"},
+{"clock64", R"NFCXX(extern "C" long long __nfcxx_clock64(void);
+static inline long long clock64(void) { return __nfcxx_clock64(); }
+)NFCXX"},
+{"ldexp", R"NFCXX(static inline double __nfcxx_two_to(int e) {
+  union { unsigned long long u; double d; } v;
+  v.u = (unsigned long long)(1023 + e) << 52;
+  return v.d;
+}
+static inline double ldexp(double x, int n) {
+  if (n > 1023) {
+    x *= __nfcxx_two_to(1023); n -= 1023;
+    if (n > 1023) { x *= __nfcxx_two_to(1023); n -= 1023; if (n > 1023) n = 1023; }
+  } else if (n < -1022) {
+    // 2^-969 = 2^-1022 * 2^53: the last factor rounds once into the subnormals
+    x *= __nfcxx_two_to(-969); n += 969;
+    if (n < -1022) { x *= __nfcxx_two_to(-969); n += 969; if (n < -1022) n = -1022; }
+  }
+  return x * __nfcxx_two_to(n);
+}
+)NFCXX"},
+{"pow", R"NFCXX(#ifndef __NFCXX_DPOW
+#define __NFCXX_DPOW
+// double pow in double-double arithmetic (+ - * / and the bits only). A whole exponent up to 4096 is a product of
+// squares, rounded once (10^22 and the like are exact); any other is exp(y log x) with log x to about 70 bits.
+union __nfcxx_dbits { double d; unsigned long long u; };
+static inline unsigned long long __nfcxx_d2u(double x) { __nfcxx_dbits b; b.d = x; return b.u; }
+static inline double __nfcxx_u2d(unsigned long long u) { __nfcxx_dbits b; b.u = u; return b.d; }
+static inline double __nfcxx_dp2(int n) { return __nfcxx_u2d((unsigned long long)(n + 1023) << 52); }
+struct __nfcxx_dd { double hi, lo; };
+static inline __nfcxx_dd __nfcxx_mkdd(double hi, double lo) { __nfcxx_dd r; r.hi = hi; r.lo = lo; return r; }
+// the last bit cleared: an integer operation between a sum and its compensation term, so that nothing downstream
+// simplifies the pair algebraically or fuses it
+static inline double __nfcxx_blunt(double x) { return __nfcxx_u2d(__nfcxx_d2u(x) & ~1ULL); }
+static inline __nfcxx_dd __nfcxx_two_sum(double a, double b) {
+  const double s = __nfcxx_blunt(a + b), v = s - a;
+  return __nfcxx_mkdd(s, (a - (s - v)) + (b - v));
+}
+static inline __nfcxx_dd __nfcxx_two_prod(double a, double b) {
+  const double ah = __nfcxx_u2d(__nfcxx_d2u(a) & 0xfffffffff8000000ULL), al = a - ah;
+  const double bh = __nfcxx_u2d(__nfcxx_d2u(b) & 0xfffffffff8000000ULL), bl = b - bh;
+  const double p = __nfcxx_blunt(a * b);
+  return __nfcxx_mkdd(p, ((ah * bh - p) + ah * bl + al * bh) + al * bl);
+}
+static inline __nfcxx_dd __nfcxx_dd_mul(__nfcxx_dd a, __nfcxx_dd b) {
+  const __nfcxx_dd p = __nfcxx_two_prod(a.hi, b.hi);
+  return __nfcxx_two_sum(p.hi, p.lo + (a.hi * b.lo + a.lo * b.hi));
+}
+// exp(h + l)
+static inline double __nfcxx_dexp2part(double h, double l) {
+  if (h > 710.0) return __nfcxx_u2d(0x7ff0000000000000ULL);
+  if (h < -746.0) return 0.0;
+  const double v = h * 1.44269504088896338700;
+  const int k = (int)(v < 0.0 ? v - 0.5 : v + 0.5);
+  const double r = (h - k * 6.93147180369123816490e-01) - (k * 1.90821492927058770002e-10 - l);
+  const double p = 1.0 / 2 + r * (1.0 / 6 + r * (1.0 / 24 + r * (1.0 / 120 + r * (1.0 / 720 + r * (1.0 / 5040 +
+                   r * (1.0 / 40320 + r * (1.0 / 362880 + r * (1.0 / 3628800 + r * (1.0 / 39916800 +
+                   r * (1.0 / 479001600 + r * (1.0 / 6227020800.0)))))))))));
+  const double y = 1.0 + (r + r * r * p);
+  if (k > 1023) return y * __nfcxx_dp2(1023) * __nfcxx_dp2(k - 1023);
+  if (k < -1022) return y * __nfcxx_dp2(k + 54) * __nfcxx_dp2(-54);
+  return y * __nfcxx_dp2(k);
+}
+// log(x), x > 0 and finite
+static inline __nfcxx_dd __nfcxx_dlog_dd(double x) {
+  int k = 0;
+  if (x < 2.2250738585072014e-308) { x *= 18014398509481984.0; k = -54; }
+  const unsigned long long u = __nfcxx_d2u(x);
+  k += (int)(u >> 52) - 1023;
+  double m = __nfcxx_u2d((u & 0x000fffffffffffffULL) | 0x3ff0000000000000ULL);
+  if (m > 1.41421356237309514547) { m *= 0.5; k++; }
+  const double f = m - 1.0;
+  const __nfcxx_dd d = __nfcxx_two_sum(m, 1.0);
+  const double sh = f / d.hi;
+  const __nfcxx_dd q = __nfcxx_two_prod(sh, d.hi);
+  const double sl = (((f - q.hi) - q.lo) - sh * d.lo) / d.hi;
+  const __nfcxx_dd zz = __nfcxx_two_prod(sh, sh);
+  const double zh = zz.hi, zl = zz.lo + 2.0 * sh * sl;
+  __nfcxx_dd t = __nfcxx_two_prod(zh, 0.333333333333333314830);
+  const double tail = zh * zh * (1.0 / 5 + zh * (1.0 / 7 + zh * (1.0 / 9 + zh * (1.0 / 11 + zh * (1.0 / 13 +
+                      zh * (1.0 / 15 + zh * (1.0 / 17 + zh * (1.0 / 19 + zh * (1.0 / 21 + zh * (1.0 / 23))))))))));
+  t = __nfcxx_two_sum(t.hi, t.lo + zh * 1.85037170770859413132e-17 + zl * 0.333333333333333314830 + tail);
+  const __nfcxx_dd st = __nfcxx_two_prod(sh, t.hi);
+  const __nfcxx_dd h = __nfcxx_two_sum(2.0 * sh, 2.0 * st.hi);
+  const double l = h.lo + 2.0 * (st.lo + sh * t.lo + sl * t.hi + sl);
+  const __nfcxx_dd s = __nfcxx_two_sum(k * 6.93147180369123816490e-01, h.hi);
+  return __nfcxx_two_sum(s.hi, s.lo + l + k * 1.90821492927058770002e-10);
+}
+static inline double pow(double x, double y) {
+  const double inf = __nfcxx_u2d(0x7ff0000000000000ULL);
+  if (y == 0.0 || x == 1.0) return 1.0;
+  if (x != x || y != y) return x + y;
+  const double ax = __nfcxx_u2d(__nfcxx_d2u(x) & 0x7fffffffffffffffULL);
+  const double ay = __nfcxx_u2d(__nfcxx_d2u(y) & 0x7fffffffffffffffULL);
+  if (ay == inf) return ax == 1.0 ? 1.0 : (ax > 1.0) == (y > 0.0) ? inf : 0.0;
+  // is y an integer, and an odd one? From 2^53 up every double is an even integer.
+  bool whole = ay >= 9007199254740992.0, odd = false;
+  long long n = 0;
+  if (!whole) {
+    n = (long long)ay;
+    whole = (double)n == ay;
+    odd = whole && (n & 1);
+  }
+  const bool negative = (__nfcxx_d2u(x) >> 63) != 0 && odd;
+  if (ax == 0.0 || ax == inf) {
+    const double r = (ax == 0.0) == (y < 0.0) ? inf : 0.0;
+    return negative ? -r : r;
+  }
+  if (x < 0.0 && !whole) return __nfcxx_u2d(0x7ff8000000000000ULL);
+  if (whole && n >= 1 && n <= 4096) {
+    __nfcxx_dd r = __nfcxx_mkdd(1.0, 0.0), b = __nfcxx_mkdd(ax, 0.0);
+    for (long long e = n;;) {
+      if (e & 1) r = __nfcxx_dd_mul(r, b);
+      e >>= 1;
+      if (!e) break;
+      b = __nfcxx_dd_mul(b, b);
+    }
+    // in range, with the low part still a whole double-double (not lost under the subnormals)
+    if (r.hi < 8.0e307 && r.hi > 1.0e-280) {
+      double v = r.hi + r.lo;   // one rounding
+      if (y < 0.0) {
+        // scaled down first: the quotient of a large power would have its low half under the subnormals
+        const double sc = r.hi > 1.0e150 ? __nfcxx_dp2(-600) : 1.0, rh = r.hi * sc, rl = r.lo * sc;
+        const double q = 1.0 / rh;
+        const __nfcxx_dd t = __nfcxx_two_prod(q, rh);
+        v = (q + (((1.0 - t.hi) - t.lo) - q * rl) / rh) * sc;
+      }
+      return negative ? -v : v;
+    }
+  }
+  const __nfcxx_dd l = __nfcxx_dlog_dd(ax);
+  const double rough = y * l.hi;
+  double r;
+  if (rough > 710.0) r = inf;
+  else if (rough < -746.0) r = 0.0;
+  else {
+    const __nfcxx_dd p = __nfcxx_two_prod(y, l.hi);
+    const __nfcxx_dd s = __nfcxx_two_sum(p.hi, p.lo + y * l.lo);
+    r = __nfcxx_dexp2part(s.hi, s.lo);
+  }
+  return negative ? -r : r;
+}
+static inline double pow(double x, int y) { return pow(x, (double)y); }
+#endif
+)NFCXX"},
+{"atomicSub", R"NFCXX(extern "C" int __nfcxx_atomic_add_i(int *, int);
+static inline int atomicSub(int *p, int v) { return __nfcxx_atomic_add_i(p, (int)(0u - (unsigned)v)); }
+static inline unsigned atomicSub(unsigned *p, unsigned v) { return (unsigned)__nfcxx_atomic_add_i((int *)p, (int)(0u - v)); }
+)NFCXX"},
+{"ulonglong2 make_ulonglong2", R"NFCXX(#ifndef __NFCXX_ULONGLONG2
+#define __NFCXX_ULONGLONG2
+struct __align__(16) ulonglong2 { unsigned long long x, y; };
+static inline ulonglong2 make_ulonglong2(unsigned long long x, unsigned long long y) { ulonglong2 r = {x, y}; return r; }
+#endif
+)NFCXX"},
 {"__sincosf", R"NFCXX(static inline void __sincosf(float x, float *s, float *c) { *s = sinf(x); *c = cosf(x); }
 )NFCXX"},
 {"atomicMin", R"NFCXX(extern "C" int __nfcxx_atomic_min_i(int *, int);
@@ -193,6 +369,10 @@ static inline unsigned long atomicAnd(unsigned long *p, unsigned long v) { retur
 {"atomicCAS", R"NFCXX(extern "C" int __nfcxx_atomic_cas_i(int *, int, int);
 static inline int atomicCAS(int *p, int c, int v) { return __nfcxx_atomic_cas_i(p, c, v); }
 static inline unsigned atomicCAS(unsigned *p, unsigned c, unsigned v) { return (unsigned)__nfcxx_atomic_cas_i((int *)p, (int)c, (int)v); }
+extern "C" long long __nfcxx_atomic_cas_l(long long *, long long, long long);
+static inline long long atomicCAS(long long *p, long long c, long long v) { return __nfcxx_atomic_cas_l(p, c, v); }
+static inline unsigned long long atomicCAS(unsigned long long *p, unsigned long long c, unsigned long long v) { return (unsigned long long)__nfcxx_atomic_cas_l((long long *)p, (long long)c, (long long)v); }
+static inline unsigned long atomicCAS(unsigned long *p, unsigned long c, unsigned long v) { return (unsigned long)__nfcxx_atomic_cas_l((long long *)p, (long long)c, (long long)v); }
 )NFCXX"},
 {"__ldg", R"NFCXX(static inline float __ldg(const float *p) { return *p; }
 static inline int __ldg(const int *p) { return *p; }

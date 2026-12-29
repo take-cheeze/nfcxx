@@ -9,27 +9,22 @@ module NfldCodec
     false
   end
 
-  # Zlib::Deflate#deflate has raised BufError now and then on an AArch64 CI runner (not reproduced). A fresh stream gives the
-  # same bytes; nil after three, and the caller's own compressor takes the shard.
+  # CRuby's zlib can raise BufError from a deflate that a signal interrupted (a worker process's exit, say); a new stream on
+  # the same bytes writes the same output, so the call is made again.
   def self.z_deflate(data, from, to, level)
     return nil unless library?("zlib")
-    part = data.byteslice(from, to - from)
-    3.times do
+    tries = 0
+    begin
       z = Zlib::Deflate.new(level, -15)
-      begin
-        return z.deflate(part, Zlib::SYNC_FLUSH)
-      rescue Zlib::BufError
-        next
-      ensure
-        begin
-          # the last block is dropped; zlib before 1.3 says an unfinished stream is damaged when it is closed
-          z.finish
-          z.close
-        rescue Zlib::Error # a stream that raised need not finish
-        end
-      end
+      out = z.deflate(data.byteslice(from, to - from), Zlib::SYNC_FLUSH)
+      z.finish # (the last block is dropped; zlib before 1.3 says an unfinished stream is damaged when it is closed)
+      z.close
+      out
+    rescue Zlib::BufError
+      z.close
+      retry if (tries += 1) < 100
+      raise
     end
-    nil
   end
 
   def self.z_adler32(data, from, to)

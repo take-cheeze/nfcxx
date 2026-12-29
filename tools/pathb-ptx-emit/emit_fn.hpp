@@ -56,6 +56,7 @@ class Fn : public FnCtx {
   void release();
 
   bool kernel = true;                  // an entry point (the module's kernels), else a .func
+  bool recursive = false;              // a .func in a call cycle: never inlined, and declared ahead of the functions
   std::vector<Ty> params;              // the IR types of the parameters, in order
   std::optional<Ty> ret;               // the return type, nullopt for void
   bool uses_dynshared = false;         // the dynamic shared symbol is used (the module declares it)
@@ -81,6 +82,8 @@ class Fn : public FnCtx {
   void compile();
   // The function's PTX text (the .entry or .func, with its declarations and body).
   std::string text() const;
+  // The declaration of a .func (its header and `;`), for a call that comes before the body: recursion.
+  std::string prototype() const;
 
  private:
   void stmt(const Node &s);
@@ -97,6 +100,8 @@ class Fn : public FnCtx {
   // depth). body_writes_only_slots: the same for a whole function body.
   bool writes_only_slots(const Node &x, int depth) const;
   bool body_writes_only_slots(const Fn *f, int depth) const;
+  // The .entry or .func line and its parameter list, up to the closing parenthesis.
+  std::vector<std::string> header() const;
   // The body of the callee at the call x, with this function's state for its own registers, slots and labels; its
   // returns write dest (the call's register, or "" for a statement) and branch to the end of the inlined body.
   void inline_call(Fn *callee, const Node &x, const std::string &dest);

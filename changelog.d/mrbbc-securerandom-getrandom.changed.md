@@ -1,0 +1,1 @@
+- mrbbc runtime: `SecureRandom` asks the kernel with `getrandom` on Linux instead of opening `/dev/urandom` for each call (8 µs to 0.2 µs for 16 bytes), and a symbol name that left the address cache is put back on its next lookup.

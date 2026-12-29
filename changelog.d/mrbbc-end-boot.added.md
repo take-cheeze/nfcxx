@@ -1,0 +1,1 @@
+- mrbbc: `Object.__end_boot` marks the end of boot. From that call on, reassigning or removing a constant and redefining, removing or undefining a method raise `FrozenError`; a closed-world program that calls it may redefine constants while it boots, without `--no-const-final`.

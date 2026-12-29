@@ -63,7 +63,9 @@ inline float lgamma_(float x) {
   if (x > 0.0f) return lgamma_positive(x);
   if (x == sycl::floor(x)) return from_bits(0x7f800000u);  // the poles, and -infinity
   if (x > -0.5f) return lgamma2_(x) - lg1p(x) - sycl::log(-x);
-  const float s = sycl::sin(3.14159265f * (x - sycl::round(x)));
+  // near a pole the sine is small, and a device's sin is good to an absolute error only (NVIDIA's): its series there
+  const float a = 3.14159265f * (x - sycl::round(x)), aa = a * a;
+  const float s = sycl::fabs(a) < 0.5f ? a * (1.0f - aa / 6.0f * (1.0f - aa / 20.0f * (1.0f - aa / 42.0f))) : sycl::sin(a);
   return sycl::log(3.14159265f / sycl::fabs(x * s)) - lgamma_positive(-x);
 }
 // the recurrence down or up to [1.5, 2.5], then exp of the series
@@ -194,7 +196,8 @@ inline dd two_sum(double a, double b) {
 inline dd two_prod(double a, double b) {
   const double ah = from_bits64(to_bits64(a) & 0xfffffffff8000000ULL), al = a - ah;
   const double bh = from_bits64(to_bits64(b) & 0xfffffffff8000000ULL), bl = b - bh;
-  const double p = a * b;
+  // blunt: p is the rounded product, and a driver that fused a * b into ah * bh - p would not round it (NVIDIA does)
+  const double p = blunt(a * b);
   return make_dd(p, ((ah * bh - p) + ah * bl + al * bh) + al * bl);
 }
 // exp(h + l)

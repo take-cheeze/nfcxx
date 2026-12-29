@@ -131,11 +131,11 @@ def _waveform(g, planes, a):
         if row:
             c = _counts(g, g.add(g.rows(np.arange(v.h) * 256, v.w), v), 256 * v.h)
             got = g.taken(c, g.add(g.rows((np.arange(h) >> sh) * 256, 256), g.cols(level, h)))
-            got.hi = min(got.hi, v.w)
+            got = g.clamp(got, 0, v.w)  # no more than all: said for the range, in the model too
         else:
             c = _counts(g, g.add(g.mul(v, v.w), g.cols(np.arange(v.w), v.h)), 256 * v.w)
             got = g.taken(c, g.add(g.rows(level * v.w, w), g.cols(np.arange(w) >> sw, 256)))
-            got.hi = min(got.hi, v.h)
+            got = g.clamp(got, 0, v.h)
         base = bg[p] if display == 0 else 0
         hists.append(g.clamp(g.add(g.mul(got, a["intensity"]), base)))
     size = hists[0].size

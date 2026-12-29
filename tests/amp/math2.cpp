@@ -87,7 +87,8 @@ static void specials() {
     check_f("tgamma", x, o[1], x == 0 ? copysign(INFINITY, x) : tgamma((double)x), 5e-6, FLT_MIN);
     const double p = (double)y, q = 0.5 * y;
     // the inverses, by putting them back into erf and erfc
-    if (y > -1 && y < 1) check_f("erf(erfinv)", y, (float)erf((double)o[2]), p, 2e-6, FLT_MIN);
+    // a device may flush a denormal (NVIDIA cannot be asked to keep them)
+    if (y > -1 && y < 1) { if (!(y != 0 && fabsf(y) < FLT_MIN && o[2] == 0)) check_f("erf(erfinv)", y, (float)erf((double)o[2]), p, 2e-6, FLT_MIN); }
     else if (y == 1 || y == -1) check_f("erfinv", y, o[2], y * INFINITY, 0, 0);
     else if (!isnan(o[2]) && bad++ < 40) std::printf("erfinv(%g): %g, want nan\n", y, o[2]);
     if (y > 0 && y < 2) {
@@ -150,7 +151,9 @@ static void remquos() {
                                   : r[2 * k] == want && r[2 * k + 1] == want && signbit(r[2 * k]) == signbit(want) &&
                                         // C asks for the sign and at least 3 bits of the quotient
                                         (abs(n[k]) & 7) == (abs(q) & 7) && ((q & 7) == 0 || (n[k] < 0) == (q < 0));
-    if (!same && bad++ < 40) std::printf("remquo(%.9g, %.9g): %.9g %d, want %.9g %d\n", a[k], b[k], r[2 * k], n[k], want, q);
+    // a device may flush a denormal argument
+    const bool denormal = (a[k] != 0 && fabsf(a[k]) < FLT_MIN) || (b[k] != 0 && fabsf(b[k]) < FLT_MIN);
+    if (!same && !denormal && bad++ < 40) std::printf("remquo(%.9g, %.9g): %.9g %d, want %.9g %d\n", a[k], b[k], r[2 * k], n[k], want, q);
   }
 }
 

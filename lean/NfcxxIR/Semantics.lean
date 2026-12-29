@@ -354,7 +354,9 @@ def evalUn (op : UnOp) (t : Ty) (a : Int) : Except Outcome Int :=
     match op with
     | .wneg => .ok (wrapTo bits signed (-a))
     | .cneg =>
-      if signed && a == minOf bits then .error (.trap "negation overflow")
+      -- a checked form for signed overflow: on an unsigned type `-a` is not a value of the type
+      if !signed then .error (.stuck s!"cneg on the unsigned type {tyText t}: the checked forms are for signed types")
+      else if a == minOf bits then .error (.trap "negation overflow")
       else .ok (-a)
     | .bnot => .ok (wrapTo bits signed (-a - 1))
     | .fneg => .error (.stuck "floating-point negation is not modelled")
