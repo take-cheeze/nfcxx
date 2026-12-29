@@ -5040,7 +5040,7 @@ void Fn::plan_struct_slots() {
           if (key.first == a && type_size(ty) == w) have = true;
           else if (key.first < a + w && key.first + type_size(ty) > a) overlap = true;
         }
-        if (!have && !overlap) res.fields[{a, "u32"}] = Ty{"int", w, false, false};
+        if (!have && !overlap) res.fields[{a, "u32"}] = Ty{"int", static_cast<int>(w), false, false};
       }
     };
     add_words(4);
