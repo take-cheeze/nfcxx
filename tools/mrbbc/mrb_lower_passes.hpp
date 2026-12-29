@@ -956,7 +956,8 @@ std::string attr_fn(const Shared &sh, int m) {
 // changed: an f32, an Integer outside the small
 // range, a write to a frozen object, and a value the member does not take as it is.
 constexpr int kPkF32 = 8, kPkF64 = 9, kPkRefPtr = 40;
-constexpr int kGcObj = 5, kObjSlots = 24, kObjSlotBytes = 16, kObjNslot = 16, kClsFam = 68;
+constexpr int kGcObj = 5, kObjIv = 8, kObjSlots = 24, kObjSlotBytes = 16, kObjNslot = 16, kObjHi = 17, kObjOrdered = 18,
+              kClsFam = 68;
 bool ivar_direct_on();
 bool packed_direct(const Shared &sh, int m) {
   const auto it = sh.packed_acc.find(m);
@@ -1297,8 +1298,9 @@ void emit_getiv_direct(Ctx &c, const std::string &ok, const std::string &self, l
   c.line("(label " + done + ")");
 }
 
-// IVAR_DIRECT's SETIV of val into slot j of self, under the guard ok: stored when self is not frozen and the slot is set already (the first set of a
-// variable keeps the object's order, which `call` does).
+// IVAR_DIRECT's SETIV of val into slot j of self, under the guard ok: stored when self is not frozen and either the slot is
+// set already, or (first set in layout order) self is not stack-allocated/tenured, has no overflow IvList, is not ordered,
+// and hi <= j (matching mrbbc_setiv_ic's fast path).
 void emit_setiv_direct(Ctx &c, const std::string &ok, const std::string &self, long j, const std::string &val,
                        const std::string &call) {
   const std::string done = done_label(c), w = wty();
@@ -1313,7 +1315,32 @@ void emit_setiv_direct(Ctx &c, const std::string &ok, const std::string &self, l
   c.line("(if " + frozen + " (then) (else");
   c.line("(let " + old + " " + w + " (load " + w + " " + vp + "))");
   c.line("(let " + un + " bool (eq " + w + " " + old + " " + wconst(12) + "))");
-  c.line("(if " + un + " (then) (else");
+  c.line("(if " + un + " (then");
+  if (j >= 0 && j < 255) {
+    const std::string slm = c.fresh(), slok = c.fresh(), ivp = c.fresh(), iv = c.fresh(), ivok = c.fresh(),
+                      ordp = c.fresh(), ord = c.fresh(), ordok = c.fresh(), hip = c.fresh(), hi = c.fresh(), hiok = c.fresh();
+    // !HDR(o)->stack (bit 5 = 32) && !HDR(o)->listed (bit 6 = 64)
+    c.line("(let " + slm + " unsigned_char (and unsigned_char " + f + " (const unsigned_char 96)))");
+    c.line("(let " + slok + " bool (eq unsigned_char " + slm + " (const unsigned_char 0)))");
+    c.line("(if " + slok + " (then");
+    c.line("(let " + ivp + " (ptr " + w + ") (offset " + o + " " + num(kObjIv) + "))");
+    c.line("(let " + iv + " " + w + " (load " + w + " " + ivp + "))");
+    c.line("(let " + ivok + " bool (eq " + w + " " + iv + " " + wconst(0) + "))");
+    c.line("(if " + ivok + " (then");
+    c.line("(let " + ordp + " (ptr unsigned_char) (offset " + o + " " + num(kObjOrdered) + "))");
+    c.line("(let " + ord + " unsigned_char (load unsigned_char " + ordp + "))");
+    c.line("(let " + ordok + " bool (eq unsigned_char " + ord + " (const unsigned_char 0)))");
+    c.line("(if " + ordok + " (then");
+    c.line("(let " + hip + " (ptr unsigned_char) (offset " + o + " " + num(kObjHi) + "))");
+    c.line("(let " + hi + " unsigned_char (load unsigned_char " + hip + "))");
+    c.line("(let " + hiok + " bool (lt.u unsigned_char " + hi + " (const unsigned_char " + num(j + 1) + ")))");
+    c.line("(if " + hiok + " (then");
+    const std::string vw1 = load_word(c, val);
+    c.line("(store unsigned_char " + hip + " (const unsigned_char " + num(j + 1) + "))");
+    c.line("(store " + w + " " + vp + " " + vw1 + ")");
+    c.line("(goto " + done + ")))))))))");
+  }
+  c.line(") (else");
   const std::string vw = load_word(c, val);
   c.line("(store " + w + " " + vp + " " + vw + ")");
   c.line("(goto " + done + ")))))))");
