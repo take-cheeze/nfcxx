@@ -2,7 +2,7 @@
 
 The idea is from [Clangwerk](https://github.com/bonninr/clangwerk) (`src/part.h`, `docs/how-it-works.md`): after an edit
 of a function body, compile only that function, and do the full rebuild later. `scripts/pathb-fpatch.rb` does this for
-one C++ unit on x86-64 Linux. `nfcxx` uses it for `--patch-state=DIR` (experimental, opt-in):
+one C++ unit on x86-64 and arm64 Linux. `nfcxx` uses it for `--patch-state=DIR` (experimental, opt-in):
 
     nfcxx --patch-state=DIR -c file.cpp -o file.o      # or NFCXX_PATCH_STATE=DIR
 
@@ -131,7 +131,9 @@ data is built in full. The lowering itself must still run on the whole program e
   seen in the IR of the units tried.
 - Tested with the small unit of `tests/pathb-fpatch` (run results compared with g++), and on `opt.cpp` by comparing the
   symbol table of a patched object with a full build's. The patched `opt.o` was not run.
-- arm64 Linux: the code is in place (the host's flags and assembler, plain `char` renamed `unsigned_char`), not yet run there.
+- arm64 Linux: the host's flags and assembler, plain `char` renamed `unsigned_char` as `pathb-cc` does, and functions with
+  a hidden result (`NAME.nfcxxhid`, entered through a thunk) spliced under their own name. `tests/pathb-fpatch` passed in an
+  emulated arm64 Ubuntu 24.04 container (qemu); the times above are x86-64 only.
 
 ## The patched object linked and run
 

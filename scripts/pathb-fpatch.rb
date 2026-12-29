@@ -1,5 +1,5 @@
 #!/usr/bin/env ruby
-# Prototype (docs/notes/pathb-function-patch.md): function-level rebuild of one C++ unit on Path B, x86-64 Linux.
+# Prototype (docs/notes/pathb-function-patch.md): function-level rebuild of one C++ unit on Path B, x86-64 and arm64 Linux.
 #   ruby scripts/pathb-fpatch.rb --state=DIR [-std=.. -I.. -D..] file.cpp -o out.o [--full]
 # The first build (or --full) is pathb-cc's --ir-opt=none pipeline (front end, pathb-ssa-build, assembler) and keeps the
 # front end's IR and the assembly in DIR. A later build runs the front end again, compiles only the functions whose IR
