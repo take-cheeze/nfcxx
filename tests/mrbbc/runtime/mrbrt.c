@@ -1957,9 +1957,10 @@ static MV sym_string(const MV *v) {
 /* a binary symbol is a different key from the UTF-8 symbol of the same bytes: its hash differs too, as in CRuby */
 #define sym_code(v) (bytes_code(sym_of(v), strlen(sym_of(v))) ^ (sym_encoding(sym_index(v)) == MRBBC_ENC_BINARY ? 0x9e3779b97f4a7c15ULL : 0))
   const char *n = sym_of(v);
-  if (strstr(n, "\xC0\x80") != NULL) {
+  const size_t nlen = strlen(n);
+  if (memchr(n, 0xC0, nlen) != NULL && strstr(n, "\xC0\x80") != NULL) {
     /* a NUL byte of the name is stored as the two bytes C0 80 (mrbbc_intern, and the lowering's symbol literals) */
-    char *d = malloc(strlen(n) + 1);
+    char *d = malloc(nlen + 1);
     long len = 0;
     MV r;
     if (d == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
@@ -9742,7 +9743,7 @@ static MIvar *cvar_node(MClass *from, const char *name) {
 static MClass *scope_find(const char *scope, size_t n);
 void mrbbc_cvar_scope(MV *dst, const MV *self, const char *scope) {
   const size_t n = strlen(scope);
-  MClass *c = strstr(scope, "::<<") != NULL ? scope_class(scope, n) : scope_find(scope, n);
+  MClass *c = (memchr(scope, '<', n) != NULL && strstr(scope, "::<<") != NULL) ? scope_class(scope, n) : scope_find(scope, n);
   rc_fput(dst, c != NULL ? ptr_value(MRBBC_CLS, c) : *self);
 }
 void mrbbc_cvar_scope_i(MV *dst, const MV *self, int scope) { mrbbc_cvar_scope(dst, self, sym_at(scope)); }
@@ -13330,6 +13331,13 @@ long mrbbc_bind(MV *r1, const MV *argv, long argc, long kw, long shape) {
   if (argc == m1 && (o | r | m2 | kd | kw) == 0) {
     long k;
     for (k = 0; k < m1; k++) mv_fstore(&r1[k], argv[1 + k]);
+    return 0;
+  }
+  /* common keyword-arg call: exact required positional args + keyword hash, no optional/rest/post */
+  if (argc == m1 && kw == 1 && kd == 1 && (o | r | m2) == 0) {
+    long k;
+    for (k = 0; k < m1; k++) mv_fstore(&r1[k], argv[1 + k]);
+    mv_fstore(&r1[m1], argv[1 + m1]);
     return 0;
   }
   return bind_full(r1, argv, argc, kw, m1, o, r, m2, kd, strict);
@@ -18298,6 +18306,18 @@ static void strcat_bytes(MStr *s, const char *p, long n, unsigned char penc, int
  * no other register or object holds until the interpolation is done, so it grows in place, as mruby's STRCAT does: a String,
  * an Integer, a Symbol and nil append their bytes without a new object, anything else its to_s. A frozen or shared base (none
  * of the lowered programs makes one) would get a new String instead. */
+static unsigned long bool_to_s_epoch = 0;
+static int bool_to_s_own = 0;
+static inline int bool_to_s_overridden(void) {
+  if (bool_to_s_epoch != meth_epoch) {
+    MV fv = bool_value(0), tv = bool_value(1);
+    MDef dbuf;
+    bool_to_s_own = core_override(&fv, "to_s", &dbuf) != NULL || core_override(&tv, "to_s", &dbuf) != NULL;
+    bool_to_s_epoch = meth_epoch;
+  }
+  return bool_to_s_own;
+}
+
 void mrbbc_strcat(MV *dst, const MV *src) {
   unsigned char enc;
   MV roots[3];
@@ -18307,19 +18327,40 @@ void mrbbc_strcat(MV *dst, const MV *src) {
     MStr *s = str_of(dst);
     if (is_str(src)) {
       const MStr *o = str_of(src);
+      if (o->enc == s->enc && (size_t)(s->len + o->len) < s->cap) {
+        s->ascii_len = 0;
+        if (o->len) memcpy(s->p + s->len, o->p, (size_t)o->len);
+        s->len += o->len;
+        s->p[s->len] = '\0';
+        return;
+      }
       strcat_bytes(s, o->p, o->len, o->enc, o->enc == s->enc || (o->len > 0 && !str_is_view(o) && o->ascii_len == o->len));
       return;
     }
     switch (tag_of(src)) {
       case MRBBC_INT: {
         char buf[24], *p = int_digits(buf + sizeof buf, int_of(src));
-        strcat_bytes(s, p, (long)(buf + sizeof buf - p), s->enc, 1);
+        long n = (long)(buf + sizeof buf - p);
+        if ((size_t)(s->len + n) < s->cap) {
+          s->ascii_len = 0;
+          memcpy(s->p + s->len, p, (size_t)n);
+          s->len += n;
+          s->p[s->len] = '\0';
+          return;
+        }
+        strcat_bytes(s, p, n, s->enc, 1);
         return;
       }
       case MRBBC_NIL: return;
       case MRBBC_FALSE: {
         MDef dbuf;
-        if (core_override(src, "to_s", &dbuf) == NULL) {
+        if (!bool_to_s_overridden() || core_override(src, "to_s", &dbuf) == NULL) {
+          if ((size_t)(s->len + 5) < s->cap) {
+            s->ascii_len = 0;
+            memcpy(s->p + s->len, "false", 6);
+            s->len += 5;
+            return;
+          }
           strcat_bytes(s, "false", 5, s->enc, 1);
           return;
         }
@@ -18327,7 +18368,13 @@ void mrbbc_strcat(MV *dst, const MV *src) {
       }
       case MRBBC_TRUE: {
         MDef dbuf;
-        if (core_override(src, "to_s", &dbuf) == NULL) {
+        if (!bool_to_s_overridden() || core_override(src, "to_s", &dbuf) == NULL) {
+          if ((size_t)(s->len + 4) < s->cap) {
+            s->ascii_len = 0;
+            memcpy(s->p + s->len, "true", 5);
+            s->len += 4;
+            return;
+          }
           strcat_bytes(s, "true", 4, s->enc, 1);
           return;
         }
@@ -35119,6 +35166,7 @@ static void str_reserve(MStr *s, size_t need) {
   }
   if (need <= cap) return;
   if (need > limit) mrbbc_raise("ArgumentError", "argument too big");
+  if (s->p == s->inline_buf && cap < 64) cap = 64;
   while (cap < need) cap = cap > limit / 2 ? need : cap * 2;
   if (s->p == s->inline_buf) {
     p = alloc(cap);
@@ -35327,7 +35375,17 @@ void mrbbc_strcat_lit(MV *dst, const char *p, long n) {
   MV lit[1];
   MrbbcGCFrame frame;
   if (is_str(dst) && !HDR(ptr_of(dst))->frozen) {
-    if (n > 0) strcat_bytes(str_of(dst), p, n, MRBBC_ENC_UTF8, 0);
+    if (n > 0) {
+      MStr *s = str_of(dst);
+      if (s->enc == MRBBC_ENC_UTF8 && (size_t)(s->len + n) < s->cap) {
+        s->ascii_len = 0;
+        memcpy(s->p + s->len, p, (size_t)n);
+        s->len += n;
+        s->p[s->len] = '\0';
+        return;
+      }
+      strcat_bytes(s, p, n, MRBBC_ENC_UTF8, 0);
+    }
     return;
   }
   mrbbc_gc_enter(&frame, lit, 1);
