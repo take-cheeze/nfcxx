@@ -32,7 +32,19 @@ build_native() {   # NAME OBJECTS...
 "${CC:-cc}" -O2 -fno-math-errno -I"$root/lib/cuda/cpu" -c "$nat/lanes_expect.c" -o "$out/lanes_expect.o" || { echo "FAIL lanes_expect.c"; exit 1; }
 "$root/scripts/nfcxx-cuda-native.sh" cpu "$out/kernels.so" "$nat/kernels.c" && "$root/scripts/nfcxx-cuda-native.sh" cpu "$out/lanes.so" "$nat/lanes_kernel.c" ||
   { echo "FAIL scripts/nfcxx-cuda-native.sh cpu"; exit 1; }
-build target & build fmad NFCXX_CUDA_FMAD=0 & build_native native & build_native lanes "$out/lanes_expect.o" & wait
+# Halves (halves.cu): with their floats kept beside their bits, the default; that with the conversion in software; bits only.
+build_halves() {   # TAG FLAGS...
+  local n=$1; shift
+  if ! env "$@" NFCXX_BACKEND=gcc "$root/nfcxx" -std=c++17 -I"$root/lib/vulkan" -I"$root/lib/cuda/host" "$root/tests/cuda/cpu/halves.cu" \
+      -L"$root/build" -lnfcxx_cudart_cpu -Wl,-rpath,"$root/build" -o "$out/halves-$n" > "$out/log.halves-$n" 2>&1; then
+    echo "FAIL halves.cu ($n) does not build"; tail -n 20 "$out/log.halves-$n"; return 1
+  fi
+}
+flags=(-O2 -fno-strict-aliasing -I"$root/lib/cuda/cpu")
+grep -qE '^flags\s*:.*\bf16c\b' /proc/cpuinfo 2>/dev/null && flags+=(-mf16c)
+"${CC:-cc}" "${flags[@]}" "$root/tests/cuda/cpu/half_round.c" -o "$out/half_round" -lpthread -lm || { echo "FAIL half_round.c"; exit 1; }
+build target & build fmad NFCXX_CUDA_FMAD=0 & build_native native & build_native lanes "$out/lanes_expect.o" &
+build_halves floats NFCXX_UNUSED=1 & build_halves soft NFCXX_CPU_NATIVE_HALF=0 & build_halves bits NFCXX_CPU_HALF_FLOATS=0 NFCXX_CPU_NATIVE_HALF=0 & wait
 for t in target fmad; do
   [ -x "$out/$t" ] || { rc=1; continue; }
   for threads in 1 4; do
@@ -45,6 +57,18 @@ run() {   # WHAT COMMAND...
   timeout 120 "$@" > "$out/run" 2>&1; local s=$?
   [ $s = 0 ] && echo "ok   $what" || { cat "$out/run"; echo "FAIL $what: status $s"; rc=1; }
 }
+run "half_round.c: the halves that keep their floats round as the conversions do" "$out/half_round" 251
+if [ -x "$out/halves-floats" ] && [ -x "$out/halves-soft" ] && [ -x "$out/halves-bits" ]; then
+  want=$(NFCXX_CPU_THREADS=1 timeout 120 "$out/halves-bits" 2>&1)
+  case $want in "halves "*) ;; *) echo "FAIL halves.cu with bits only: $want"; rc=1 ;; esac
+  for t in "floats 1" "floats 4" "soft 1" "bits 4"; do
+    set -- $t
+    got=$(NFCXX_CPU_THREADS=$2 timeout 120 "$out/halves-$1" 2>&1)
+    [ "$got" = "$want" ] && echo "ok   halves.cu ($1, $2 threads) gives what the bits alone give" || { echo "FAIL halves.cu ($1, $2 threads): $got, not $want"; rc=1; }
+  done
+else
+  rc=1
+fi
 if [ -x "$out/native" ] && [ -x "$out/lanes" ]; then
   run "native.cu runs as compiled" "$out/native"
   for threads in 1 4; do

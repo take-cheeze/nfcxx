@@ -9,6 +9,18 @@
 #include <setjmp.h>
 #include <string.h>
 
+#if defined(__x86_64__) && defined(__F16C__)
+// The kernels convert halves with the processor's instructions (F16C): say so where a processor without them loads the module.
+#include <unistd.h>
+__attribute__((constructor)) static void nfc_need_f16c(void) {
+  __builtin_cpu_init();
+  if (__builtin_cpu_supports("f16c")) return;
+  static const char m[] = "nfcxx-cpu: these kernels were built for a processor with F16C, which this one lacks; rebuild with NFCXX_CPU_NATIVE_HALF=0\n";
+  if (write(2, m, sizeof m - 1) < 0) {}
+  _exit(70);
+}
+#endif
+
 enum { NFC_READY, NFC_BARRIER, NFC_XWAIT, NFC_DONE };
 
 typedef struct nfc_sched {

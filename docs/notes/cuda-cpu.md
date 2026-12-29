@@ -28,10 +28,26 @@ How the model of CUDA maps:
   (`__syncthreads`) or an operation of its warp (a shuffle, a vote, a reduction, a tensor-core product), gives its words to the scheduler
   and waits; when all lanes that the operation names are there, each takes what it needs from the others' words and goes on.
 - **Pointers have 8 bytes in memory** on a 32-bit DSP too, so the layouts are the host's. The high word is zero there.
-- **Halves** are their bits, computed in floats (a DSP's doubles are slow). A half is a float exactly, and so is a product of two; a
-  sum is too unless the exponents are far apart, and then the float's rounding does not change which half is nearest. So each is rounded once.
+- **Halves** are their bits in the IR, computed in floats (a DSP's doubles are slow). A half is a float exactly, and so is a product
+  of two; a sum is too unless the exponents are far apart, and then the float's rounding does not change which half is nearest. So
+  each is rounded once.
+- **A half keeps its float beside its bits.** Bits alone make every operation float → half → float in software between two of them:
+  that was 72 % of InstantGS's backward render kernel. So a value that an operation on halves made is two C variables, the bits and
+  the float of each half; the next operation takes the floats, and the bits are made of the floats only where something reads them
+  (a store to memory, a shuffle, a mask), which the C compiler finds out. The IR sends values through slots, so a 4-byte cell of a
+  slot keeps the floats too when it is the function's own: every use of the slot's address is a load, a store, a copy or a
+  zero-fill of whole cells at constant offsets. A masked value (`bits & mask`) keeps its float where the mask is all ones. The
+  rounding to a half is a few integer operations on the float's bits (`nfc_hr`, `nfc_hpk` of `nfcxx_kernel.h`; zeros and the halves
+  below 2^-14 by a sum with 0.5), and the results are the bits-only ones for every float. `NFCXX_CPU_HALF_FLOATS=0` gives bits only
+  (`pathb-c-emit --half-bits`).
+- **Where the processor converts halves, it does**: x86 with F16C (`-mf16c`, when the processor that builds has it) and AArch64.
+  `NFCXX_CPU_NATIVE_HALF=0` keeps the conversion in software, `1` asks for F16C. A module built with F16C says so and ends the
+  program where a processor without it loads it. The processor's conversion makes a signaling NaN quiet; nothing else differs.
 - **A tensor-core product** (`mma.sync` m16n8k8 and m16n8k16 of halves) sums the products of pairs of halves in floats, in the order of
-  the Vulkan target's shader.
+  the Vulkan target's shader. A lane gives its halves to the others as floats, so each is converted once and not by every lane that
+  reads it.
+- **The sign of a NaN is not fixed.** Of two NaN operands an operation gives one, and which one is the C compiler's choice of
+  instruction (the forms of x86's fused product and sum differ), so two builds may differ in a NaN's sign and nothing else.
 - **A product and a sum may be fused**, as nvcc does it; `NFCXX_CUDA_FMAD=0` rounds each (`-ffp-contract=off`). `-fno-math-errno` makes
   `fmaf` the processor's instruction: on Hexagon it was a call of the library, and a tenth of a kernel's time.
 - **A module is compiled a kernel a file** (`pathb-c-emit --parts`), `NFCXX_CPU_CC_JOBS` at a time (default 8): one file of a module
@@ -148,4 +164,7 @@ its 14 device files give 152 kernels, and none is refused.
 
 `tests/cuda/cpu/run.sh` and `tests/cuda/hexagon/run.sh` build the programs of `tests/cuda/vulkan` for the two targets and run them; the
 second one needs the Hexagon SDK to build and a worker to run. Both also run `tests/cuda/native`: a kernel that is replaced by one
-written by hand for half of its blocks, and the vector operations of `lanes.h` against the host's.
+written by hand for half of its blocks, and the vector operations of `lanes.h` against the host's. `tests/cuda/cpu/halves.cu` runs
+the operations on halves over values of every kind, built with the floats kept, with bits only and (on a host) with the conversion
+in software: the three print the same hash. `tests/cuda/cpu/half_round.c` checks `nfc_hr` and `nfc_hpk` against the conversions
+(every 251st float in the suite; `half_round 1` does all 2^32).
