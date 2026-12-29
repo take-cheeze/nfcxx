@@ -797,6 +797,9 @@ struct TidyMutation {
             ops->variant.operation.kind == eok_address_of) {
           cw = TRUE;
         }
+        /* A written cast to a non-const reference counts as a write. */
+        if (e->is_static_cast && (e->is_lvalue || e->is_xvalue) &&
+            (f_get_type_qualifiers(e->type, FALSE) & TQ_CONST) == 0) cw = TRUE;
         expr(ops, cw);
         return;
       }
@@ -896,6 +899,7 @@ struct TidyMutation {
         an_expr_node_ptr re = s->expr;
         if (rd != NULL && rd->kind == dik_constructor) re = rd->variant.constructor.args;
         if (rd != NULL && rd->kind == dik_bitwise_copy) re = rd->variant.bitwise_copy.source;
+        if (rd != NULL && rd->kind == dik_expression) re = rd->variant.expression;
         while (re != NULL && re->kind == enk_operation && re->variant.operation.operands != NULL &&
                (tidy_is_conversion(re->variant.operation.kind) || re->variant.operation.kind == eok_reference_to ||
                 re->variant.operation.kind == eok_address_of || re->variant.operation.kind == eok_ref_indirect)) {
@@ -3650,6 +3654,10 @@ static void tidy_check_const_pointee(a_variable_ptr v, const TidyMutation &m) {
       !edg_tidy_option_bool("misc-const-correctness", "WarnPointersAsPointers", TRUE)) {
     return;
   }
+  /* clang-tidy wants a written `*`: a typedef of a pointer is left alone. */
+  for (a_type_ptr s = v->type; s != NULL && s->kind == tk_typeref; s = s->variant.typeref.type) {
+    if (tidy_name(&s->source_corresp) != NULL) return;
+  }
   a_type_ptr u = skip_typerefs(t->variant.pointer.type);
   if (u->kind == tk_routine || u->kind == tk_template_param || u->kind == tk_unknown || u->kind == tk_error) return;
   const char *name = tidy_name(&v->source_corresp);
@@ -3716,6 +3724,11 @@ static void tidy_check_body(a_routine_ptr rout, a_type_ptr owner, a_scope_ptr fs
   if (fscope->assoc_block != NULL) m.stmt(fscope->assoc_block);
   for (a_constructor_init_ptr ci = fscope->variant.routine.constructor_inits; ci != NULL; ci = ci->next) {
     m.dinit(ci->initializer);
+  }
+  /* With NRVO the return statements do not name the local they return. */
+  if (a_variable_ptr rv = fscope->variant.routine.return_value_variable) {
+    a_type_ptr rt = skip_typerefs(rv->type);
+    if (tidy_is_class(rt) && (is_trivially_copyable_type(rt) || tidy_class_has_move_ctor(rt))) m.mutated.insert(rv);
   }
   m.settle();
   for (const void *v : m.pointee) {

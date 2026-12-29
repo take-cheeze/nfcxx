@@ -383,6 +383,27 @@ size_t start_of_declaration(const std::string &code, size_t at, bool in_list) {
     }
   }
   while (p < at && isspace((unsigned char)code[p])) ++p;
+  /* Attributes written first are not part of the declaration's range. */
+  while (p + 1 < at) {
+    size_t q = p;
+    if (code.compare(p, 2, "[[") == 0) {
+      q = code.find("]]", p + 2);
+      if (q == std::string::npos) break;
+      q += 2;
+    } else if (code.compare(p, 13, "__attribute__") == 0) {
+      int depth = 0;
+      for (q = p + 13; q < at; ++q) {
+        if (code[q] == '(') ++depth;
+        else if (code[q] == ')' && --depth == 0) break;
+      }
+      ++q;
+    } else {
+      break;
+    }
+    if (q >= at) break;
+    while (q < at && isspace((unsigned char)code[q])) ++q;
+    p = q;
+  }
   return p;
 }
 
