@@ -2588,6 +2588,42 @@ void check_wave3_rules(const SourceBuffer &buf,
   }
 }
 
+/* google-runtime-int leaves a type written in the arguments of a function with
+   a format attribute: the C library's. */
+static bool in_format_call(const std::vector<Tok> &toks, size_t i) {
+  static const std::unordered_set<std::string> format = {
+      "printf", "fprintf", "sprintf", "snprintf", "asprintf", "dprintf", "vprintf", "vfprintf",
+      "vsnprintf", "scanf", "fscanf", "sscanf", "syslog", "strftime"};
+  int depth = 0;
+  for (size_t k = i; k > 0; --k) {
+    const Tok &t = toks[k - 1];
+    if (t.kind == EDG_TOK_SEMI || t.kind == EDG_TOK_LBRACE || t.kind == EDG_TOK_RBRACE) break;
+    if (t.kind == EDG_TOK_RPAREN) {
+      ++depth;
+    } else if (t.kind == EDG_TOK_LPAREN) {
+      if (depth == 0) {
+        if (k > 1 && format.count(toks[k - 2].text) != 0) return true;
+      } else {
+        --depth;
+      }
+    }
+  }
+  return false;
+}
+
+/* ... and the type of a range-based for statement's variable. */
+static bool is_range_for_type(const std::vector<Tok> &toks, size_t i) {
+  size_t b = i;
+  while (b > 0 && (toks[b - 1].is_id("unsigned") || toks[b - 1].is_id("signed") || toks[b - 1].is_id("const"))) --b;
+  if (b < 2 || toks[b - 1].kind != EDG_TOK_LPAREN || !toks[b - 2].is_id("for")) return false;
+  size_t e = i + 1;
+  while (e < toks.size() && (toks[e].is_id("long") || toks[e].is_id("int") || toks[e].is_id("const") ||
+                             toks[e].text == "&" || toks[e].text == "&&" || toks[e].text == "*")) {
+    ++e;
+  }
+  return e + 1 < toks.size() && toks[e + 1].text == ":";
+}
+
 void check_wave4_rules(const SourceBuffer &buf,
                        const std::vector<Tok> &toks,
                        const std::vector<RawDefine> &defines,
@@ -2959,7 +2995,7 @@ void check_wave4_rules(const SourceBuffer &buf,
     if (do_rt_int && i > literal_params_end && (t.is_id("short") || t.is_id("long"))) {
       const bool prev_long = i > 0 && toks[i - 1].is_id("long");
       const bool long_double = i + 1 < n && toks[i + 1].is_id("double");
-      if (!prev_long && !long_double) {
+      if (!prev_long && !long_double && !in_format_call(toks, i) && !is_range_for_type(toks, i)) {
         /* Reported where the type's specifiers start. */
         size_t b = i;
         while (b > 0 && (toks[b - 1].is_id("unsigned") || toks[b - 1].is_id("signed"))) --b;
@@ -4564,51 +4600,227 @@ static std::vector<FunctionSpan> function_definitions(const std::vector<Tok> &to
   return found;
 }
 
-/* The cognitive complexity of the tokens in (from, to). */
-static int cognitive_complexity(const std::vector<Tok> &toks, size_t from, size_t to) {
+/* The token a definition written through a macro of this file, `FN(name)`, is
+   named by: the argument for the parameter the macro's text calls.  `name`
+   where it is no such macro. */
+static size_t macro_named(const std::string &text, const std::vector<Tok> &toks, const FunctionSpan &f) {
+  const std::regex define("#[ \\t]*define[ \\t]+" + toks[f.name].text + "\\(([^)\n]*)\\)((?:.*\\\\\r?\n)*.*)");
+  std::smatch m;
+  if (!std::regex_search(text, m, define)) return f.name;
+  const std::string params = m.str(1), body = m.str(2);
+  size_t arg = f.open + 1;
+  for (size_t b = 0; b <= params.size() && arg < f.close;) {
+    size_t e = params.find(',', b);
+    if (e == std::string::npos) e = params.size();
+    std::string param = params.substr(b, e - b);
+    param.erase(std::remove(param.begin(), param.end(), ' '), param.end());
+    if (!param.empty() && std::regex_search(body, std::regex("\\b" + param + "[ \\t]*\\("))) return arg;
+    while (arg < f.close && toks[arg].kind != EDG_TOK_COMMA) ++arg;
+    ++arg;
+    b = e + 1;
+  }
+  return f.name;
+}
+
+struct Macro {
+  bool function_like = false;
+  std::vector<Tok> body; /* what the complexity reads of it */
+};
+typedef std::unordered_map<std::string, Macro> Macros;
+
+/* The macros `text` defines: clang-tidy counts what they expand to. */
+static Macros defined_macros(const std::string &text) {
+  Macros macros;
+  static const std::regex define("#[ \\t]*define[ \\t]+([A-Za-z_]\\w*)(\\([^)\n]*\\))?((?:.*\\\\\r?\n)*.*)");
+  static const std::regex token("//[^\n]*|/\\*[^*]*\\*+(?:[^/*][^*]*\\*+)*/|\"(?:\\\\.|[^\"\\\\\n])*\"|'(?:\\\\.|[^'\\\\\n])*'|"
+                                "[A-Za-z_]\\w*|&&|\\|\\||[{}()\\[\\];?,=]");
+  for (std::sregex_iterator d(text.begin(), text.end(), define), none; d != none; ++d) {
+    Macro &m = macros[d->str(1)];
+    m.function_like = (*d)[2].matched;
+    const std::string body = d->str(3);
+    m.body.assign(1, Tok());
+    for (std::sregex_iterator t(body.begin(), body.end(), token); t != none; ++t) {
+      Tok tok;
+      tok.text = t->str();
+      const char c = tok.text[0];
+      if (c == '/' || c == '"' || c == '\'') continue;
+      tok.kind = c == '{' ? EDG_TOK_LBRACE : c == '}' ? EDG_TOK_RBRACE : c == '(' ? EDG_TOK_LPAREN
+                 : c == ')' ? EDG_TOK_RPAREN : c == '[' ? EDG_TOK_LBRACKET : c == ';' ? EDG_TOK_SEMI
+                 : c == ',' ? EDG_TOK_COMMA : c == '=' ? EDG_TOK_ASSIGN : EDG_TOK_IDENTIFIER;
+      m.body.push_back(tok);
+    }
+    Tok end;
+    end.kind = EDG_TOK_SEMI; /* `do {} while (0)` wants one */
+    end.text = ";";
+    m.body.push_back(end);
+    m.body.push_back(Tok());
+  }
+  return macros;
+}
+
+/* clang-tidy's cognitive complexity, read from a definition's tokens: what
+   each statement adds, and how deep the ones inside it then are. */
+struct Complexity {
+  const Macros &macros;
   int total = 0;
-  std::vector<bool> braces{false}; /* true: the block nests */
-  int nesting = 0;
-  bool opens_nest = false;
-  std::string last_logical;
-  for (size_t i = from + 1; i < to; ++i) {
-    const std::string &t = toks[i].text;
-    const bool after_else = i > 0 && toks[i - 1].text == "else";
-    if (t == "if" || t == "for" || t == "while" || t == "switch" || t == "catch" || t == "do") {
-      const bool do_tail = t == "while" && i > 0 && toks[i - 1].kind == EDG_TOK_RBRACE &&
-                           i + 1 < to && toks[i + 1].kind == EDG_TOK_LPAREN &&
-                           find_matching(toks, i + 1) + 1 < toks.size() &&
-                           toks[find_matching(toks, i + 1) + 1].kind == EDG_TOK_SEMI;
-      if (do_tail) continue;
-      if (!(t == "if" && after_else)) total += 1 + nesting;
-      opens_nest = true;
-    } else if (t == "else") {
-      total += 1;
-      opens_nest = true;
-    } else if (t == "?") {
-      total += 1 + nesting;
-    } else if (t == "goto") {
-      total += 1;
-    } else if (t == "&&" || t == "||" || t == "and" || t == "or") {
-      if (t != last_logical) total += 1;
-      last_logical = t;
-    } else if (toks[i].kind == EDG_TOK_LBRACKET && i > 0 &&
-               (toks[i - 1].kind == EDG_TOK_LPAREN || toks[i - 1].kind == EDG_TOK_COMMA ||
-                toks[i - 1].kind == EDG_TOK_ASSIGN || toks[i - 1].text == "return")) {
-      opens_nest = true; /* a lambda */
-    } else if (toks[i].kind == EDG_TOK_LBRACE) {
-      braces.push_back(opens_nest);
-      nesting += opens_nest;
-      opens_nest = false;
-      last_logical.clear();
-    } else if (toks[i].kind == EDG_TOK_RBRACE && braces.size() > 1) {
-      nesting -= braces.back();
-      braces.pop_back();
-    } else if (toks[i].kind == EDG_TOK_SEMI) {
-      last_logical.clear();
+  int expansions = 0;
+
+  static size_t past(const std::vector<Tok> &toks, size_t open, size_t end) {
+    const size_t close = find_matching(toks, open);
+    return close == std::string::npos || close >= end ? end : close + 1;
+  }
+
+  /* The body of the macro `toks[i]` expands to, or null. */
+  const Macro *macro_at(const std::vector<Tok> &toks, size_t i, size_t end) const {
+    if (toks[i].kind != EDG_TOK_IDENTIFIER || expansions >= 4) return nullptr;
+    const auto m = macros.find(toks[i].text);
+    if (m == macros.end() ||
+        (m->second.function_like && !(i + 1 < end && toks[i + 1].kind == EDG_TOK_LPAREN))) {
+      return nullptr;
+    }
+    return &m->second;
+  }
+
+  /* The statements of a macro's text, between its two sentinels. */
+  void expand(const Macro &m, int nesting, bool unbraced) {
+    ++expansions;
+    const size_t end = m.body.size() - 1;
+    size_t i = 1;
+    if (i < end) i = statement(m.body, i, end, nesting, unbraced);
+    /* The `while (0)` of a `do` that added nothing. */
+    if (unbraced && m.body[1].text == "do" && i + 1 < end && m.body[i].text == "while") i = past(m.body, i + 1, end);
+    while (i < end) i = statement(m.body, i, end, nesting);
+    --expansions;
+  }
+
+  /* A lambda's `[`, rather than a subscript's or an attribute's. */
+  static bool lambda_at(const std::vector<Tok> &toks, size_t i) {
+    if (toks[i].kind != EDG_TOK_LBRACKET || i == 0) return false;
+    const Tok &p = toks[i - 1];
+    return (p.kind == EDG_TOK_LPAREN || p.kind == EDG_TOK_COMMA || p.kind == EDG_TOK_ASSIGN ||
+            p.kind == EDG_TOK_LBRACE || p.kind == EDG_TOK_SEMI || p.text == "return" || p.text == "&&") &&
+           i + 1 < toks.size() && toks[i + 1].kind != EDG_TOK_LBRACKET;
+  }
+
+  /* Conditional and logical operators, lambdas and macros in [from, to). */
+  void expression(const std::vector<Tok> &toks, size_t from, size_t to, int nesting) {
+    std::vector<int> conditionals; /* the depth each one's `?` is at */
+    std::string last_logical;
+    int depth = 0;
+    for (size_t i = from; i < to && i < toks.size(); ++i) {
+      const std::string &t = toks[i].text;
+      const int inner = nesting + static_cast<int>(conditionals.size());
+      if (lambda_at(toks, i)) {
+        size_t j = past(toks, i, to);
+        if (j < to && toks[j].kind == EDG_TOK_LPAREN) j = past(toks, j, to);
+        while (j < to && toks[j].kind != EDG_TOK_LBRACE && toks[j].kind != EDG_TOK_SEMI) ++j;
+        if (j < to && toks[j].kind == EDG_TOK_LBRACE) i = statement(toks, j, to, inner + 1) - 1;
+        continue;
+      }
+      if (const Macro *m = macro_at(toks, i, to)) {
+        expand(*m, inner, false);
+        continue;
+      }
+      if (t == "(" || t == "[" || t == "{") {
+        ++depth;
+      } else if (t == ")" || t == "]" || t == "}") {
+        --depth;
+        while (!conditionals.empty() && conditionals.back() > depth) conditionals.pop_back();
+      } else if (t == "," || t == ";") {
+        while (!conditionals.empty() && conditionals.back() >= depth) conditionals.pop_back();
+        last_logical.clear();
+      } else if (t == "?") {
+        total += 1 + inner;
+        conditionals.push_back(depth);
+      } else if (t == "&&" || t == "||" || t == "and" || t == "or") {
+        /* `T &&name` declares; it does not join two conditions. */
+        if (i + 1 < to && (toks[i + 1].text == "," || toks[i + 1].text == ")")) continue;
+        if (t != last_logical) total += 1;
+        last_logical = t;
+      }
     }
   }
-  return total;
+
+  /* The statement at `i`; returns what follows it. */
+  size_t statement(const std::vector<Tok> &toks, size_t i, size_t end, int nesting, bool unbraced = false) {
+    if (i >= end) return end;
+    const std::string &t = toks[i].text;
+    if (toks[i].kind == EDG_TOK_LBRACE) {
+      const size_t after = past(toks, i, end);
+      for (size_t j = i + 1; j + 1 < after;) j = statement(toks, j, after - 1, nesting);
+      return after;
+    }
+    /* As the unbraced body of an `if` or `else`, a loop, switch or goto adds
+       nothing and nests nothing; clang-tidy walks only what is inside it. */
+    if (t == "if" || t == "for" || t == "while" || t == "switch" || t == "catch") {
+      const bool adds = !unbraced || t == "if";
+      if (adds) total += 1 + nesting;
+      return controlled(toks, i, end, nesting, adds);
+    }
+    if (t == "do") {
+      if (!unbraced) total += 1 + nesting;
+      size_t j = statement(toks, i + 1, end, nesting + !unbraced);
+      if (j < end && toks[j].text == "while" && j + 1 < end) {
+        const size_t after = past(toks, j + 1, end);
+        expression(toks, j + 2, after - 1, nesting + !unbraced);
+        j = after < end && toks[after].kind == EDG_TOK_SEMI ? after + 1 : after;
+      }
+      return j;
+    }
+    if (t == "else" || t == "try" || toks[i].kind == EDG_TOK_SEMI || toks[i].kind == EDG_TOK_RBRACE) return i + 1;
+    if (t == "goto" && !unbraced) total += 1;
+    if (const Macro *m = macro_at(toks, i, end)) {
+      expand(*m, nesting, unbraced);
+      size_t j = i + 1;
+      if (m->function_like) {
+        j = past(toks, i + 1, end);
+        expression(toks, i + 2, j - 1, nesting);
+      }
+      return j < end && toks[j].kind == EDG_TOK_SEMI ? j + 1 : j;
+    }
+    /* A declaration or expression: up to its `;`, or the `:` of a label. */
+    size_t j = i;
+    int depth = 0, asked = 0;
+    for (; j < end; ++j) {
+      const std::string &u = toks[j].text;
+      if (u == "(" || u == "[" || u == "{") ++depth;
+      else if (u == ")" || u == "]" || u == "}") --depth;
+      else if (u == "?") ++asked;
+      else if (u == ":" && depth == 0 && asked-- == 0) break;
+      else if (u == ";" && depth == 0) break;
+    }
+    expression(toks, i, j, nesting);
+    return j + 1;
+  }
+
+  /* The condition and body of the `if`, loop, switch or handler at `i`. */
+  size_t controlled(const std::vector<Tok> &toks, size_t i, size_t end, int nesting, bool adds) {
+    const bool is_if = toks[i].text == "if";
+    size_t j = i + 1;
+    if (j < end && toks[j].text == "constexpr") ++j;
+    if (j < end && toks[j].kind == EDG_TOK_LPAREN) {
+      const size_t after = past(toks, j, end);
+      expression(toks, j + 1, after - 1, nesting);
+      j = after;
+    }
+    const bool braced = j < end && toks[j].kind == EDG_TOK_LBRACE;
+    j = statement(toks, j, end, nesting + adds, is_if && !braced);
+    if (!is_if || j >= end || toks[j].text != "else") return j;
+    total += 1;
+    ++j;
+    if (j < end && toks[j].text == "if") return controlled(toks, j, end, nesting, true);
+    return statement(toks, j, end, nesting + 1, j < end && toks[j].kind != EDG_TOK_LBRACE);
+  }
+};
+
+/* The complexity of the function or lambda whose body opens at `body`, after
+   whatever its initializers from `head` add. */
+static int cognitive_complexity(const std::vector<Tok> &toks, size_t head, size_t body, size_t end,
+                                const Macros &macros) {
+  Complexity c{macros};
+  if (head < body) c.expression(toks, head, body, 0);
+  c.statement(toks, body, end + 1, 0);
+  return c.total;
 }
 
 /* `alpha, int beta` -> {"alpha", "beta"}; empty where a parameter has no name. */
@@ -6262,15 +6474,39 @@ void check_wave8_rules(const SourceBuffer &buf, const std::vector<Tok> &toks, bo
     if (close != npos && kind(close + 1) == EDG_TOK_SEMI) declared[toks[j].text].push_back(j);
   }
 
+  const long long limit = option_int("readability-function-cognitive-complexity", "Threshold", 25);
+  const Macros macros = do_complex ? defined_macros(buf.text) : Macros();
+  const auto complexity = [&](const Tok &at, const std::string &what, size_t head, size_t body, size_t end) {
+    const int score = cognitive_complexity(toks, head, body, end, macros);
+    if (score > limit) {
+      report(at, "readability-function-cognitive-complexity",
+             what + " has cognitive complexity of " + std::to_string(score) + " (threshold " +
+                 std::to_string(limit) + ")");
+    }
+  };
+  /* A lambda is also measured by itself. */
+  for (size_t i = 1; do_complex && i < n; ++i) {
+    if (kind(i) != EDG_TOK_LBRACKET ||
+        !(kind(i - 1) == EDG_TOK_LPAREN || kind(i - 1) == EDG_TOK_COMMA || kind(i - 1) == EDG_TOK_ASSIGN ||
+          kind(i - 1) == EDG_TOK_LBRACE || id(i - 1, "return")) ||
+        kind(i + 1) == EDG_TOK_LBRACKET) {
+      continue;
+    }
+    size_t j = find_matching(toks, i);
+    if (j == npos) continue;
+    ++j;
+    if (kind(j) == EDG_TOK_LPAREN) j = find_matching(toks, j);
+    if (j == npos) continue;
+    while (j < n && kind(j) != EDG_TOK_LBRACE && kind(j) != EDG_TOK_SEMI && kind(j) != EDG_TOK_RBRACE) ++j;
+    if (kind(j) != EDG_TOK_LBRACE) continue;
+    const size_t end = find_matching(toks, j);
+    if (end != npos) complexity(toks[i], "lambda", j, j, end);
+  }
+
   for (const FunctionSpan &f : functions) {
     if (do_complex) {
-      const int score = cognitive_complexity(toks, f.body, f.end);
-      const long long limit = option_int("readability-function-cognitive-complexity", "Threshold", 25);
-      if (score > limit) {
-        report(toks[f.name], "readability-function-cognitive-complexity",
-               "function '" + toks[f.name].text + "' has cognitive complexity of " +
-                   std::to_string(score) + " (threshold " + std::to_string(limit) + ")");
-      }
+      const size_t name = macro_named(buf.text, toks, f);
+      complexity(toks[name], "function '" + toks[name].text + "'", f.close + 1, f.body, f.end);
     }
 
     bool coroutine = false;

@@ -309,7 +309,7 @@ static an_expr_node_ptr unconverted(an_expr_node_ptr e) {
 /* Whether a system header's macro begins at `pos`, past any `(`: clang-tidy
    says nothing about what one expands to. Taken to be an ALL_CAPS name, with
    an underscore or arguments, that the file does not define. */
-static bool system_macro(const a_source_position &pos) {
+static bool system_macro(const a_source_position &pos, an_expr_node_ptr operand) {
   size_t at = a1::offset_of(&pos);
   if (at == std::string::npos) return false;
   while (at < g_text.size() && (g_text[at] == '(' || g_text[at] == ' ' || g_text[at] == '!')) ++at;
@@ -322,6 +322,16 @@ static bool system_macro(const a_source_position &pos) {
   for (char c : name) {
     if (!(isupper((unsigned char)c) || isdigit((unsigned char)c) || c == '_')) return false;
   }
+  /* An enumerator or variable written so is no macro, wherever declared. */
+  an_expr_node_ptr e = operand;
+  while (e != NULL && e->kind == enk_operation) e = unconverted(e->variant.operation.operands);
+  const char *written = NULL;
+  if (e != NULL && e->kind == enk_constant && e->variant.constant.ptr != NULL) {
+    written = e->variant.constant.ptr->source_corresp.name;
+  } else if (e != NULL && e->kind == enk_variable && e->variant.variable.ptr != NULL) {
+    written = e->variant.variable.ptr->source_corresp.name;
+  }
+  if (written != NULL && name == written) return false;
   return g_text.find("define " + name) == std::string::npos && g_text.find(name + " =") == std::string::npos;
 }
 
@@ -359,7 +369,7 @@ static void signed_bitwise(an_expr_node_ptr e) {
     an_expr_node_ptr spelled = written_operand(w);
     if (spelled == NULL) return;
     const a_source_position at = a1::begin_of(spelled);
-    if (system_macro(at)) return;
+    if (system_macro(at, w)) return;
     a1::report(&at, "hicpp-signed-bitwise",
                unary ? "use of a signed integer operand with a unary bitwise operator"
                      : "use of a signed integer operand with a binary bitwise operator");
