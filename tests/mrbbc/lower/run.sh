@@ -1800,6 +1800,38 @@ if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ const_alias_ancestor == $MRBBC_LOWER_ONL
   fi
 fi
 
+# RECV_GUARD_TABLE compact layout: mrbbc_garms, mrbbc_goffs and mrbbc_gmetas are emitted, and guard rows are ordered
+# hot-first so the most frequently called row gets index 0 (1-byte immediate on Thumb-2).
+if [ "$VALUE" != 16 ] && { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ guard_table_compact == $MRBBC_LOWER_ONLY ]]; }; then
+  cat > "$work/guard_table_compact.rb" <<'RUBY'
+class GCold
+  def cold = 1
+end
+class GHot
+  def hot = 2
+end
+def go(x, y1, y2, y3)
+  x.cold + y1.hot + y2.hot + y3.hot
+end
+go(GCold.new, GHot.new, GHot.new, GHot.new)
+RUBY
+  mrbc -o "$work/guard_table_compact.rite" "$work/guard_table_compact.rb" > /dev/null 2>&1
+  if "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids --shared-dispatch \
+       "$work/guard_table_compact.rite" > "$work/guard_table_compact.ir" 2> /dev/null &&
+     grep -q '(data "mrbbc_garms"' "$work/guard_table_compact.ir" &&
+     grep -q '(data "mrbbc_goffs"' "$work/guard_table_compact.ir" &&
+     grep -q '(data "mrbbc_gmetas"' "$work/guard_table_compact.ir" &&
+     awk '/call int &"mrbbc_find_and_call_guard" \(const long [0-9]+\)/ {
+            m = $0; sub(/.*\(const long /, "", m); sub(/\).*/, "", m); c[m]++
+          }
+          END { exit !(c["0"] == 3 && c["1"] == 1) }' "$work/guard_table_compact.ir"; then
+    :
+  else
+    echo "FAIL guard_table_compact: expected compact guard tables with hot row at index 0 (3 uses) and cold row at index 1 (1 use)"
+    fail=1
+  fi
+fi
+
 if [ "$fail" -ne 0 ]; then
   echo "mrbbc-lower: FAILED"
   exit 1
