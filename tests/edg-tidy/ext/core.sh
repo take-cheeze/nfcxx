@@ -1037,3 +1037,23 @@ X
     grep -o '[0-9]*:[0-9]*: warning:' | sed 's/: warning://' | tr '\n' ' ')
   assert_eq "static members through an instance" "$out" "3:3 4:3 5:3 6:9 "
 }
+
+# static calls through an instance are placed at the object.
+{
+  cat >"$TMP/statobj.cpp" <<'X'
+struct L { static void fail(int); static int v; };
+L *get();
+void f(L lx, L *p, L a[3]) {
+  lx.fail(1);
+  if (p) p->fail(2);
+  (*p).fail(3);
+  a[1].fail(4);
+  get()->fail(5);
+  (lx).v = 1;
+  int n = (*p).v + a[2].v;
+}
+X
+  out=$("$BIN" --semantic --checks='-*,readability-static-accessed-through-instance' "$TMP/statobj.cpp" -- -std=c++17 2>&1 |
+    grep -o '[0-9]*:[0-9]*: warning:' | sed 's/: warning://' | tr '\n' ' ')
+  assert_eq "static calls through an instance are placed at the object" "$out" "4:3 5:10 6:3 7:3 8:3 9:3 10:11 10:20 "
+}

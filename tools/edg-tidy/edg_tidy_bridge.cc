@@ -1417,7 +1417,9 @@ static void tidy_check_wave6_operation(an_expr_node_ptr expr) {
       (ops->next->kind == enk_variable ||
        (ops->next->kind == enk_routine && ops->next->variant.routine.ptr != NULL)) &&
       ops->type != NULL && skip_typerefs(ops->type)->kind != tk_template_param) {
-    tidy_report(&expr->expr_range.start, "readability-static-accessed-through-instance",
+    /* At the object; a call's expression starts at the member name. */
+    tidy_report(ops->expr_range.start.seq != 0 ? &ops->expr_range.start : &expr->expr_range.start,
+                "readability-static-accessed-through-instance",
                 "static member accessed through instance");
   }
 
