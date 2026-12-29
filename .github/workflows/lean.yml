@@ -65,6 +65,9 @@ jobs:
       - name: Proof-carrying programs
         run: bash tests/lean-pathb/proofs/run.sh
 
+      - name: Programs run by Lean and through the lowering, output compared
+        run: bash tests/lean-pathb/diff/run.sh
+
       - name: The checker compiled by nfcxx against the lake build
         run: bash tests/lean-pathb/selfhost/run.sh
 

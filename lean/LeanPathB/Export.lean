@@ -161,6 +161,18 @@ private def useSlot (f : FVarId) (what : String) : ExportM Nat := do
   | some n => return n
   | none => throwError "refused: use of an unbound variable ({f.name}, {what})"
 
+/-- The String that `IO.print`/`IO.println`/`IO.eprintln` write for the message `msg` with the `ToString` instance
+`inst`: the ops that make it and its slot. The instance is a function `α → String` and is applied; the runtime never
+guesses a type from a value (a `Bool`, a `Unit` and a small `Nat` are the same word). Only the String instance, when
+the instance is known here, is skipped: its message is the String already. -/
+private def shownSlot (inst msg : FVarId) (what : String) : ExportM (Array String × Nat) := do
+  let sm ← useSlot msg s!"{what} message"
+  if (← get).constNames[inst]? == some ``instToStringString then
+    return (#[], sm)
+  let si ← useSlot inst s!"{what} ToString instance"
+  let tmp ← freshSlot
+  return (#[s!"(apply {tmp} {si} {sm})"], tmp)
+
 /-- Slot for a call/pap argument: erased instances become -1 dummies (the C++
 fills small-0, the callee never reads them — instances are only passed through
 or ignored in our subset). Real values must have slots. -/
@@ -336,7 +348,7 @@ private def isMappedPrimitive (n : Name) : Bool :=
   n == ``instHashableString || n == ``instHashableNat || n == ``instHashableInt || n == ``instHashableBool || n == ``instHashableChar || n == ``instHashableName ||
   n == ``Lean.Name.mkSimple || n == ``Lean.Name.str._override || n == ``Lean.Name.num._override || n == ``Lean.Name.beq || n == ``Lean.Name.instBEq || n == ``Lean.Name.getPrefix || n == ``Lean.Name.toString ||
   n == ``String.append || n == ``String.push || n == ``String.data || n == ``String.toList || n == ``String.drop || n == ``String.toNat? || n == ``String.toInt? || n == ``panicCore || n == ``String.startsWith || n == ``String.length || n == ``String.utf8ByteSize || n == ``USize.repr || n == ``String.extract || n == ``String.atEnd || n == ``USize.ofNatCore || n == ``UInt8.ofNatCore || n == ``UInt16.ofNatCore || n == ``UInt32.ofNatCore || n == ``String.get || n == ``String.next || n == ``String.prev || n == ``Char.ofNatAux || n == ``Char.ofNat || n == ``Char.toNat || n == ``instHAppendOfAppend || n == ``liftM ||
-  n == ``instToStringOption || n == ``instToStringString || n == ``instToStringNat || n == ``instToStringInt || n == ``instToStringChar || n == ``instMonadLiftTOfMonadLift ||
+  n == ``instToStringString || n == ``instToStringNat || n == ``instToStringInt || n == ``instToStringChar || n == ``instMonadLiftTOfMonadLift ||
   n == ``Decidable.decide || n == ``instDecidableNot || n == ``String.decEq || n == ``String.decLt || n == ``Char.instDecidableLt ||
   n == ``Array.mkEmpty || n == ``Array.push || n == ``Array.size || n == ``Array.get || n == ``Array.toList ||
   n == ``Array.getD || n == ``Array.set || n == ``Array.set! || n == ``Array.get! || n == ``Array.pop || n == ``Array.swap || n == ``instGetElem?OfGetElemOfDecidable ||
@@ -481,6 +493,16 @@ private def customWrappers : Array (Name × Nat × String) := #[
   (``instToStringInt, 1,
     "(fun __wrap_instToStringInt (params 0) (locals 2)\n" ++
     "(extern 1 \"leanrt_int_tostring\" 0)\n(return 1))"),
+  -- `ToString String` and `ToString Char` as function values: an instance that is passed on (to `IO.println`, to a
+  -- polymorphic function) is applied there, so it must be a real closure.
+  (``instHAppendOfAppend, 2,
+    "(fun __wrap_String.hAppend (params 0 1) (locals 3)\n" ++
+    "(extern 2 \"leanrt_string_append\" 0 1)\n(return 2))"),
+  (``instToStringString, 1,
+    "(fun __wrap_instToStringString (params 0) (locals 1)\n(return 0))"),
+  (``instToStringChar, 1,
+    "(fun __wrap_instToStringChar (params 0) (locals 2)\n" ++
+    "(extern 1 \"leanrt_char_tostring\" 0)\n(return 1))"),
   (``Except.bind, 2,
     "(fun __wrap_Except.bind (params 0 1) (locals 5)\n" ++
     "(ctag 2 0)\n" ++
@@ -1672,6 +1694,15 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
       if t.strAppends.contains inst then return #[s!"(extern {d} \"leanrt_string_append\" {sa} {sb})"]
       if t.listAppends.contains inst then return #[s!"(extern {d} \"leanrt_list_append\" {sa} {sb})"]
       throwError "refused: non-String/List HAppend (++) not lowered yet"
+    -- `++` on Strings as a function value (`instToStringOption` hands it to its lifted body): a closure of the wrapper.
+    | [.erased, .fvar inst] => do
+      unless (← get).strAppends.contains inst do
+        throwError "refused: non-String HAppend (++) as a function value not lowered yet"
+      let d ← slotOf fvar
+      notNat
+      match calls n with
+      | some (wi, wa) => return #[s!"(pap {d} {wi} {wa})"]
+      | none => throwError s!"refused: internal error (missing {n} wrapper)"
     | _ => throwError "refused: malformed HAppend application not lowered yet"
   else if n == ``String.length || n == ``String.utf8ByteSize then
     match fvarArgs with
@@ -1688,6 +1719,12 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
       let d ← slotOf fvar
       notNat
       return #[s!"(extern {d} \"leanrt_char_tostring\" {sc})"]
+    | #[] =>
+      let d ← slotOf fvar
+      notNat
+      match calls n with
+      | some (wi, wa) => return #[s!"(pap {d} {wi} {wa})"]
+      | none => throwError s!"refused: internal error (missing {n} wrapper)"
     | _ => throwError "refused: malformed instToStringChar application not lowered yet"
   else if n == ``String.data || n == ``String.toList then
     match fvarArgs with
@@ -1747,9 +1784,11 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
       modify fun t => { t with slots := t.slots.insert fvar s }
       return #[]
     | #[] =>
+      let d ← slotOf fvar
       notNat
-      markErased fvar
-      return #[]
+      match calls n with
+      | some (wi, wa) => return #[s!"(pap {d} {wi} {wa})"]
+      | none => throwError s!"refused: internal error (missing {n} wrapper)"
     | _ => throwError "refused: malformed instToStringString application not lowered yet"
   else if n == ``instToStringNat || n == ``instToStringInt then
     let helper := if n == ``instToStringNat then "leanrt_usize_repr" else "leanrt_int_tostring"
@@ -1927,25 +1966,25 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
       notNat
       return #[s!"(extern {d} \"leanrt_string_append\" {sa} {sb})"]
     | _ => throwError "refused: malformed String.append application not lowered yet"
-  -- `IO.println msg world` (saturated): the ToString instance is ignored
-  -- (String messages only); the runtime builds an `EStateM.Result.ok`.
+  -- `IO.println msg world` (saturated): the message's `ToString` instance is applied first (`shownSlot`), so the
+  -- runtime is handed a String; it builds an `EStateM.Result.ok`.
   -- Unsaturated (`IO.println msg`, missing world) becomes a pap of the
   -- synthetic `__io_println` wrapper (same for print/getEnv below).
   else if n == ``IO.println || n == ``IO.eprintln then
     let helper := if n == ``IO.println then "leanrt_io_println" else "leanrt_io_eprintln"
     match args.toList with
-    | [.erased, .fvar _, .fvar msg, .fvar world] => do
-      let sm ← useSlot msg s!"{n} message"
+    | [.erased, .fvar inst, .fvar msg, .fvar world] => do
+      let (pre, sm) ← shownSlot inst msg s!"{n}"
       let sw ← useSlot world s!"{n} world"
       let d ← slotOf fvar
       notNat
-      return #[s!"(extern {d} \"{helper}\" {sm} {sw})"]
-    | [.erased, .fvar _, .fvar msg] => do
-      let sm ← useSlot msg s!"{n} message"
+      return pre ++ #[s!"(extern {d} \"{helper}\" {sm} {sw})"]
+    | [.erased, .fvar inst, .fvar msg] => do
+      let (pre, sm) ← shownSlot inst msg s!"{n}"
       let d ← slotOf fvar
       notNat
       match calls n with
-      | some (wi, wa) => return #[s!"(pap {d} {wi} {wa} {sm})"]
+      | some (wi, wa) => return pre ++ #[s!"(pap {d} {wi} {wa} {sm})"]
       | none => throwError s!"refused: internal error (missing {n} wrapper)"
     | _ => throwError s!"refused: malformed {n} application not lowered yet"
   else if n == ``Id.instMonad then
@@ -2197,31 +2236,21 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
       | some (wi, wa) => return #[s!"(pap {d} {wi} {wa} {sp})"]
       | none => throwError "refused: internal error (missing readFile wrapper)"
     | _ => throwError "refused: malformed IO.FS.readFile application not lowered yet"
-  -- `instToStringOption` (and similar ToString-of instances): constructed from
-  -- other instances, consumed only where ToString dictionaries are ignored
-  -- (print/println). Erase the result without touching the args (they stay in
-  -- their slots, freed by exit decs if otherwise unused). Any real value-use
-  -- of the result refuses loudly via `useSlot`, so this is fail-loud, not
-  -- silent. Extend the name list as new ToString instances appear in programs.
-  else if n == ``instToStringOption then
-    notNat
-    markErased fvar
-    return #[]
   -- `IO.print`: same shapes as println, without the newline.
   else if n == ``IO.print then
     match args.toList with
-    | [.erased, .fvar _, .fvar msg, .fvar world] => do
-      let sm ← useSlot msg "print message"
+    | [.erased, .fvar inst, .fvar msg, .fvar world] => do
+      let (pre, sm) ← shownSlot inst msg "IO.print"
       let sw ← useSlot world "print world"
       let d ← slotOf fvar
       notNat
-      return #[s!"(extern {d} \"leanrt_io_print\" {sm} {sw})"]
-    | [.erased, .fvar _, .fvar msg] => do
-      let sm ← useSlot msg "print message"
+      return pre ++ #[s!"(extern {d} \"leanrt_io_print\" {sm} {sw})"]
+    | [.erased, .fvar inst, .fvar msg] => do
+      let (pre, sm) ← shownSlot inst msg "IO.print"
       let d ← slotOf fvar
       notNat
       match calls ``IO.print with
-      | some (wi, wa) => return #[s!"(pap {d} {wi} {wa} {sm})"]
+      | some (wi, wa) => return pre ++ #[s!"(pap {d} {wi} {wa} {sm})"]
       | none => throwError "refused: internal error (missing print wrapper)"
     | _ => throwError "refused: malformed IO.print application not lowered yet"
   -- `IO.getEnv name` (unsaturated, missing world): pap of the wrapper.
@@ -2783,6 +2812,10 @@ private def hasNamePartPrefix (pfx : String) : Name → Bool
 private def isLiftedName (n : Name) : Bool :=
   hasNamePartPrefix "_lam_" n || hasNamePartPrefix "_elam_" n
 
+/-- The declaration a lifted lambda was lifted out of: the longest prefix that is not itself a lifted name. -/
+private partial def liftedParent (n : Name) : Name :=
+  if n.isAnonymous || !isLiftedName n then n else liftedParent n.getPrefix
+
 /-- The batch's declarations, with each lifted lambda specialized to the instance constants it is called with.
 Declarations nothing refers to any more (the originals of fully specialized lambdas) are dropped, except the
 requested names `keep`. -/
@@ -2902,8 +2935,11 @@ partial def exportLeanPathB (names : Array Name) (out : System.FilePath) (attemp
       cache := cache.insert d.name d
       rawNames := rawNames.insert d.name
     -- A lifted lambda of a parent returned here was compiled (and returned) by an earlier attempt only: take it from the cache.
+    -- The parent may be here under its own name or as its `_redArg` form, and the lambda may be `f._elam_0._redArg`.
     let extra := cache.fold (fun (acc : Array Decl) k d =>
-      if !rawNames.contains k && isLiftedName k && rawNames.contains k.getPrefix then acc.push d else acc) #[]
+      if !rawNames.contains k && isLiftedName k &&
+          (rawNames.contains k.getPrefix || rawNames.contains (liftedParent k) ||
+            rawNames.contains ((liftedParent k).str "_redArg")) then acc.push d else acc) #[]
     let mut decls := specializeBatch fresh (raw ++ extra)
     let got := decls.map (·.name)
     for n in fresh do
@@ -2920,7 +2956,12 @@ partial def exportLeanPathB (names : Array Name) (out : System.FilePath) (attemp
         if generic && (attempt != 0 || ((← getEnv).getModuleIdxFor? n).isSome) then
           let kept ← try csimpDecls (← compileKeepInst #[n]) catch _ => pure #[]
           if kept.any (·.name == n) then
-            decls := decls ++ kept
+            -- Its lifted lambdas may have been compiled, and returned, by an earlier attempt only (the compiler
+            -- then reuses them without returning them again): take those from the cache.
+            let have_ := (decls ++ kept).map (·.name)
+            let lifted := cache.fold (fun (acc : Array Decl) k d =>
+              if isLiftedName k && liftedParent k == n && !have_.contains k then acc.push d else acc) #[]
+            decls := decls ++ kept ++ lifted
             continue
         if generic && attempt == 0 then
           return (← exportLeanPathB names out 1 cache)
@@ -2949,6 +2990,13 @@ partial def exportLeanPathB (names : Array Name) (out : System.FilePath) (attemp
               -- A lifted lambda comes out with its parent declaration; it is never requested on its own.
               && !isLiftedName r then
             todo := r :: todo
+          else if isLiftedName r && !unit.decls.contains r then
+            -- A lifted lambda that is referred to from outside its parent (a specialization that kept the body of
+            -- an instance, `instToStringColor._elam_0`): request the parent, the lambda comes out with it.
+            let p := liftedParent r
+            if !isMappedPrimitive p && !isErasedInstance p && !natOpNames.contains p && !unit.decls.contains p
+                && !seen.contains p && !todo.contains p then
+              todo := p :: todo
   -- Emit in discovery order. Synthetic IO wrappers are appended after all real
   -- funs (indices wrapBase+i, arity 2: [payload, world]); always emitted so pap
   -- targets resolve without a pre-scan (three tiny dead functions when unused).
