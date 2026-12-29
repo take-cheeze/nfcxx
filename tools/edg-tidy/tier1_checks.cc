@@ -1023,7 +1023,9 @@ bool declares_name(const std::vector<Tok> &toks, size_t i) {
   }
   if (next != EDG_TOK_SEMI && next != EDG_TOK_ASSIGN && next != EDG_TOK_COMMA && next != EDG_TOK_RPAREN &&
       next != EDG_TOK_LPAREN && next != EDG_TOK_LBRACKET && next != EDG_TOK_LBRACE && next != EDG_TOK_COLON &&
-      next != EDG_TOK_GT) {
+      next != EDG_TOK_GT &&
+      /* `extern int x __asm__("y");` */
+      toks[i + 1].text != "__asm__" && toks[i + 1].text != "asm" && toks[i + 1].text != "__attribute__") {
     return false;
   }
   /* The type before the name. */
@@ -1042,9 +1044,27 @@ bool declares_name(const std::vector<Tok> &toks, size_t i) {
   /* `a * b` is a declaration only where one can start. */
   if (k == 0) return true;
   const int before = toks[k - 1].kind;
+  static const std::unordered_set<std::string> specifiers = {
+      "const", "static", "extern", "inline", "virtual", "constexpr", "friend", "mutable", "volatile",
+      "typedef", "struct", "class", "union", "enum", "unsigned", "signed"};
+  if (specifiers.count(toks[k - 1].text)) return true;
+  if (before == EDG_TOK_COLON && k > 1 &&
+      (toks[k - 2].is_id("public") || toks[k - 2].is_id("private") || toks[k - 2].is_id("protected"))) {
+    return true;
+  }
+  /* `__attribute__((used)) void *f(void)` */
+  if (before == EDG_TOK_RPAREN) {
+    int depth = 0;
+    for (size_t j = k - 1; j > 0; --j) {
+      if (toks[j].kind == EDG_TOK_RPAREN) ++depth;
+      else if (toks[j].kind == EDG_TOK_LPAREN && --depth == 0) {
+        return toks[j - 1].text == "__attribute__" || toks[j - 1].text == "alignas" ||
+               toks[j - 1].text == "__declspec";
+      }
+    }
+  }
   return before == EDG_TOK_SEMI || before == EDG_TOK_LBRACE || before == EDG_TOK_RBRACE ||
-         before == EDG_TOK_LPAREN || before == EDG_TOK_COMMA || toks[k - 1].is_id("const") ||
-         toks[k - 1].is_id("static") || toks[k - 1].is_id("extern") || before == EDG_TOK_STRING /* extern "C" */ ||
+         before == EDG_TOK_LPAREN || before == EDG_TOK_COMMA || before == EDG_TOK_STRING /* extern "C" */ ||
          before == EDG_TOK_COLON_COLON;
 }
 
