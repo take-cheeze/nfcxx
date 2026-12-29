@@ -3366,8 +3366,13 @@ std::string fe_function(Shared &sh, int m, unsigned n) {
   return g_fe_fns[m] = name;
 }
 
+constexpr long long kFeBudget = 256, kFeLeave = 1;  // (fast_body's budget)
 constexpr int kFeLog = 16;  // the writes one call of fast code may make (its undo log's entries)
-std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::string &bail, const std::string &logp, bool &writes) {
+int g_fe_budgets = 0;  // (the fast codes' budget cells, mrbbc_febN)
+std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::string &bail_out, const std::string &logp, bool &writes) {
+  // Leaving goes through `bail`, which charges the body's budget cell before it leaves by bail_out (below)
+  const std::string bail_tag = c.fresh().substr(1);
+  const std::string bail = "(goto \"fe" + bail_tag + "x\")";
     if (!g_fast_entry || !g_rt_direct || !word_layout() || g_value_bytes != 8 || g_pointer_bytes != 8 || g_rc_counts || g_rc_heap) return {};
   const mrb::Irep &irep = c.irep;
   Shared &sh = c.sh;
@@ -3520,6 +3525,15 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
     sh.data << "(global \"mrbbc_fe_null\" (array 8 char) 8 8 (static) (init (zero 0 8)))\n";
   }
   null = let(P, "(load " + P + " " + let("(ptr " + P + ")", "(offset @\"mrbbc_fe_null\" 0)") + ")");
+  // The budget: fast code that leaves costs what it ran, and a body may leave every time (a test that its values never pass,
+  // an instruction the fast code has not). Each leave adds one to the body's cell and each return takes one off; past
+  // kFeBudget the fast code is not tried again, so a body that leaves more often than it returns soon runs its own code
+  // alone. A return saves more than a leave costs (the frame and its record against, at most, the same tests run twice), so
+  // the credit of the returns is never outspent.
+  const std::string budget = "@\"mrbbc_feb" + std::to_string(g_fe_budgets++) + "\"";
+  const std::string spent = let("long", "(load long " + budget + ")");
+  const std::string over = let("bool", "(lt.s long (const long " + num(kFeBudget) + ") " + spent + ")");
+  o << "  (if " << over << " (then (goto \"fe" << bail_tag << "o\")))\n";
   if (!standalone && !g_fe_counted) to_bail(let("bool", "(eq long %5 (const long " + num(static_cast<long long>(req << 2)) + "))"));
   for (std::uint32_t r = 0; r < irep.nregs; ++r) {
     if (r > req) {
@@ -3543,6 +3557,8 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
     to_bail(let("bool", "(le.u unsigned_char (const unsigned_char " + num(need) + ") " + ns + ")"));
   }
   auto leave = [&](const std::string &value) {
+    const std::string less = let("long", "(wsub long " + spent + " (const long 1))");
+    o << "  (store long " << budget << " " << less << ")\n";
     if (standalone) {
       o << "  (return " << value << ")\n";
       return;
@@ -3575,16 +3591,14 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
     targets.insert(t);
   }
   bool returns = false, open = true;  // (open: the instruction is reached by falling in)
-  for (std::size_t i = 1; i < insns.size(); ++i) {
+  // One instruction's fast code; false: the fast code has none for it. Such an instruction leaves (the body's own code runs it),
+  // as a failed test does, so a body keeps its fast code for the ways that do not reach it (`Fiber.yield if @target <= @clock`).
+  std::vector<char> left(insns.size(), 0);
+  auto step = [&](std::size_t i) -> bool {
     const mrb::Insn &in = insns[i];
     const auto &x = in.args;
-    if (targets.count(in.pc) != 0) {
-      o << "  (label " << label(in.pc) << ")\n";
-      open = true;
-    }
-    if (!open && in.op != mrb::OP_STOP) continue;  // (after a return or a jump, with no label)
     const std::uint32_t a = x.empty() ? 0 : x[0];
-    if (!x.empty() && in.op != mrb::OP_JMP && a >= irep.nregs) return {};
+    if (!x.empty() && in.op != mrb::OP_JMP && a >= irep.nregs) return false;
     small_fact = [&, i](std::uint32_t r) { return kind(i, r) == kTySmall; };
     long long v = 0;
     if (loadi_value(in, v) || in.op == mrb::OP_LOADI8 || in.op == mrb::OP_LOADINEG || in.op == mrb::OP_LOADI16) {
@@ -3592,20 +3606,20 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
       else if (in.op == mrb::OP_LOADINEG) v = -static_cast<long long>(x.at(1));
       else if (in.op == mrb::OP_LOADI16) v = s16(x.at(1));
       o << "  (set " << reg(a) << " (const long " << ((v << 1) | 1) << "))\n";
-      continue;
+      return true;
     }
     switch (in.op) {
       case mrb::OP_NOP:
         break;
       case mrb::OP_MOVE:
-        if (x.at(1) >= irep.nregs) return {};
+        if (x.at(1) >= irep.nregs) return false;
         o << "  (set " << reg(a) << " " << reg(x[1]) << ")\n";
         break;
       case mrb::OP_LOADL: {
         const mrb::Pool &k = pool_at(irep, x.at(1), in.pc);
         std::int64_t value = k.kind == mrb::Pool::Kind::Int ? k.i : 0;  // (or a BigInt that fits: mrbc's form of 0xffffffff)
-        if (k.kind != mrb::Pool::Kind::Int && !(k.kind == mrb::Pool::Kind::BigInt && bigint_value(k, value))) return {};
-        if (value < small_min() || value > small_max()) return {};
+        if (k.kind != mrb::Pool::Kind::Int && !(k.kind == mrb::Pool::Kind::BigInt && bigint_value(k, value))) return false;
+        if (value < small_min() || value > small_max()) return false;
         o << "  (set " << reg(a) << " (const long " << ((value << 1) | 1) << "))\n";
         break;
       }
@@ -3621,7 +3635,7 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
           o << "  (set " << reg(a) << " " << v << ")\n";
           break;
         }
-        if (cr.kind != 1 || cr.imm_kind == 4 || (cr.imm_kind == 0 && (cr.word < small_min() || cr.word > small_max()))) return {};
+        if (cr.kind != 1 || cr.imm_kind == 4 || (cr.imm_kind == 0 && (cr.word < small_min() || cr.word > small_max()))) return false;
         o << "  (set " << reg(a) << " (const long " << (cr.imm_kind == 0 ? (cr.word << 1) | 1 : cr.imm_kind == 1 ? 4 : cr.imm_kind == 2 ? 20 : 0)
           << "))\n";
         break;
@@ -3634,7 +3648,7 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
         break;
       case mrb::OP_SETIDX: {
         // an item in range of an Array that is not frozen (emit_ary_set); the value is left in R[a]
-        if (!ary_index_plain(sh, "[]=") || a + 2 >= irep.nregs) return {};
+        if (!ary_index_plain(sh, "[]=") || a + 2 >= irep.nregs) return false;
         const bool exact = is_ary(kind(i, a));
         const std::string p = exact ? deref(reg(a)) : obj(reg(a), kGcAry);
         const std::string f = let("unsigned_char", "(load unsigned_char " + let(P, "(offset " + p + " -" + std::to_string(kFlagsBeforeObject) + ")") + ")");
@@ -3658,7 +3672,7 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
       case mrb::OP_GETIDX: case mrb::OP_GETIDX0: {
         // an item of an Array in range (emit_ary_get); nil for an index out of it is the body's own
         const bool zero = in.op == mrb::OP_GETIDX0;
-        if (!ary_index_plain(sh, "[]") || (zero ? x.at(1) >= irep.nregs : a + 1 >= irep.nregs)) return {};
+        if (!ary_index_plain(sh, "[]") || (zero ? x.at(1) >= irep.nregs : a + 1 >= irep.nregs)) return false;
         const int ak = kind(i, zero ? x[1] : a);
         const std::uint32_t ar = zero ? x[1] : a;
         const bool maybe_nil = ak == kTyNone && i < maybe.size() && maybe[i].count(ar) != 0 && maybe[i].at(ar) == kTyArr;  // (an Array or nil: nil leaves)
@@ -3689,7 +3703,7 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
         break;
       }
       case mrb::OP_EQ: case mrb::OP_LT: case mrb::OP_LE: case mrb::OP_GT: case mrb::OP_GE: {
-        if (a + 1 >= irep.nregs) return {};
+        if (a + 1 >= irep.nregs) return false;
         ints_of(a, a + 1);
         const bool swap = in.op == mrb::OP_GT || in.op == mrb::OP_GE;
         const char *cmp = in.op == mrb::OP_EQ ? "eq" : in.op == mrb::OP_LT || in.op == mrb::OP_GT ? "lt.s" : "le.s";
@@ -3701,7 +3715,7 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
         // (ADDILV a b c: the local a, working space b, the immediate c)
         const bool lv = in.op == mrb::OP_ADDILV || in.op == mrb::OP_SUBILV, imm = lv || in.op == mrb::OP_ADDI || in.op == mrb::OP_SUBI;
         const bool add = in.op == mrb::OP_ADD || in.op == mrb::OP_ADDI || in.op == mrb::OP_ADDILV;
-        if (!imm && a + 1 >= irep.nregs) return {};
+        if (!imm && a + 1 >= irep.nregs) return false;
         ints_of(a, imm ? a : a + 1);
         const std::string d = imm ? let("long", "(const long " + num(static_cast<long long>(x.at(lv ? 2 : 1)) << 1) + ")")
                                   : let("long", "(wsub long " + reg(a + 1) + " (const long 1))");
@@ -3715,7 +3729,7 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
       }
       case mrb::OP_MUL: case mrb::OP_DIV: {
         // factors of at most 31 bits, whose product is a small integer; a quotient of a dividend >= 0 and a divisor > 0
-        if (a + 1 >= irep.nregs) return {};
+        if (a + 1 >= irep.nregs) return false;
         ints_of(a, a + 1);
         const std::string p = let("long", "(cshr long " + reg(a) + " (const long 1))"), q = let("long", "(cshr long " + reg(a + 1) + " (const long 1))");
         std::string r;
@@ -3746,22 +3760,22 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
       case mrb::OP_SSEND: case mrb::OP_SSEND0: {
         // a call of self's method that the program binds (direct_self_target): a reader's slot, or the method's fast code
         const unsigned n = in.op == mrb::OP_SSEND0 ? 0 : x.at(2);
-        if (n >= 15 || a + n >= irep.nregs) return {};
+        if (n >= 15 || a + n >= irep.nregs) return false;
         if (const auto sl = self_slot.find(in.pc); sl != self_slot.end()) {
           const auto acc = sh.accessors.find(direct_self_target(sh, c, sym_at(irep, x.at(1), in.pc), 0, 0, false));
           slot(self, sl->second, a, self_cid >= 0 && acc != sh.accessors.end() && solid(self_cid, acc->second.first));
           break;
         }
         const int m = direct_self_target(sh, c, sym_at(irep, x.at(1), in.pc), n, 0, false);
-        if (m < 0 || !call_fe(m, reg(0), a, n)) return {};
+        if (m < 0 || !call_fe(m, reg(0), a, n)) return false;
         break;
       }
       case mrb::OP_SEND: case mrb::OP_SEND0: {
         const std::string name = sym_at(irep, x.at(1), in.pc);
         const unsigned n = in.op == mrb::OP_SEND0 ? 0 : x.at(2);
-        if (n >= 15 || a + n >= irep.nregs) return {};
+        if (n >= 15 || a + n >= irep.nregs) return false;
         if (n == 0 && name == "-@") {  // (of a small integer but the least: 2 - w)
-          if (!plain_op(name)) return {};
+          if (!plain_op(name)) return false;
           ints_of(a, a);
           to_bail(let("bool", "(ne long " + reg(a) + " (const long " + num(static_cast<long long>((static_cast<unsigned long long>(small_min()) << 1) | 1)) + "))"));
           const std::string neg = let("long", "(wsub long (const long 2) " + reg(a) + ")");
@@ -3769,15 +3783,70 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
           break;
         }
         if (n == 0 && name == "!") {
-          if (!plain_op(name)) return {};
+          if (!plain_op(name)) return false;
           const std::string t = let("long", "(and long " + reg(a) + " (const long -5))");
           set_bool(a, let("bool", "(eq long " + t + " (const long 0))"));
           break;
         }
-        if (n == 1 && (name == "&" || name == "|" || name == "^" || name == "!=" || name == ">>" || name == "<<")) {
+        if (n == 1 && (name == "&" || name == "|" || name == "^" || name == "!=" || name == ">>" || name == "<<" || name == "%")) {
           // an operator of two small integers that the program does not define (lower_send's `binary`)
-          if (!plain_op(name)) return {};
+          if (!plain_op(name)) return false;
+          // `ary << v`: a push onto an Array with room (mrbbc_ary_push's common case: not frozen, boxed items). The item is
+          // written past the length, which the undo log takes back. Told from the shift by the receiver's word.
+          std::string push_done;
+          if (name == "<<" && a + 1 < irep.nregs && !small_fact(a) && ary_index_plain(sh, "<<")) {
+            const bool exact = is_ary(kind(i, a));
+            std::string shift;
+            if (!exact) {
+              shift = new_label();
+              push_done = new_label();
+              const std::string t = let("long", "(and long " + reg(a) + " (const long 1))");
+              const std::string small = let("bool", "(eq long " + t + " (const long 1))");
+              o << "  (if " << small << " (then (goto " << shift << ")))\n";
+            }
+            const std::string p = exact ? deref(reg(a)) : obj(reg(a), kGcAry);
+            const std::string f = let("unsigned_char", "(load unsigned_char " + let(P, "(offset " + p + " -" + std::to_string(kFlagsBeforeObject) + ")") + ")");
+            // (ary_index_core's: no subclass of Array that has the name)
+            if (!exact && !(g_ary_sub_unknown || !sh.sdef_consts.empty() ? !sh.dyn_names : g_ary_sub_names.count("<<") == 0)) {
+              const std::string m = let("unsigned_char", "(and unsigned_char " + f + " (const unsigned_char 12))");
+              to_bail(let("bool", "(ne unsigned_char " + m + " (const unsigned_char 12))"));
+            }
+            const std::string fm = let("unsigned_char", "(and unsigned_char " + f + " (const unsigned_char 18))");  // (frozen, fitems)
+            to_bail(let("bool", "(eq unsigned_char " + fm + " (const unsigned_char 0))"));
+            const std::string lp = let("(ptr long)", "(offset " + p + " 0)"), len = let("long", "(load long " + lp + ")");
+            const std::string cap = let("long", "(load long " + let("(ptr long)", "(offset " + p + " 8)") + ")");
+            to_bail(let("bool", "(lt.s long " + len + " " + cap + ")"));
+            const std::string items = let(P, "(load " + P + " " + let("(ptr " + P + ")", "(offset " + p + " 16)") + ")");
+            const std::string e = let("(ptr long)", "(offset " + items + " " + let("long", "(wmul long " + len + " (const long 8))") + ")");
+            o << "  (store long " << e << " " << reg(a + 1) << ")\n";
+            put(lp, let("long", "(wadd long " + len + " (const long 1))"));
+            if (exact) return true;
+            o << "  (goto " << push_done << ")\n  (label " << shift << ")\n";
+          }
           ints_of(a, a + 1);
+          if (name == "%") {
+            // a divisor that is a power of two: the low bits (2p+1 & 2q-1 is 2(p & q-1)+1, for a negative p too); else the
+            // remainder of a dividend >= 0 and a divisor > 0
+            const std::string q = let("long", "(cshr long " + reg(a + 1) + " (const long 1))");
+            to_bail(let("bool", "(lt.s long (const long 0) " + q + ")"));
+            const std::string q1 = let("long", "(wsub long " + q + " (const long 1))");
+            const std::string pow2 = let("bool", "(eq long " + let("long", "(and long " + q + " " + q1 + ")") + " (const long 0))");
+            const std::string other = new_label(), done = new_label(), r = fresh();
+            o << "  (let " << r << " long (const long 1))\n";
+            o << "  (if " << pow2 << " (then) (else (goto " << other << ")))\n";
+            const std::string mask = let("long", "(wsub long " + reg(a + 1) + " (const long 2))");
+            const std::string low = let("long", "(and long " + reg(a) + " " + mask + ")");
+            o << "  (set " << r << " " << low << ")\n";
+            o << "  (goto " << done << ")\n  (label " << other << ")\n";
+            const std::string pv = let("long", "(cshr long " + reg(a) + " (const long 1))");
+            to_bail(let("bool", "(le.s long (const long 0) " + pv + ")"));
+            const std::string rem = let("long", "(crem long " + pv + " " + q + ")");
+            const std::string rem2 = let("long", "(wshl long " + rem + " (const long 1))");
+            const std::string remw = let("long", "(or long " + rem2 + " (const long 1))");
+            o << "  (set " << r << " " << remw << ")\n";
+            o << "  (label " << done << ")\n  (set " << reg(a) << " " << r << ")\n";
+            return true;
+          }
           if (name == "<<") {  // (a shift that loses no bit and stays a small integer)
             const std::string k = let("long", "(cshr long " + reg(a + 1) + " (const long 1))");
             to_bail(let("bool", "(lt.u long " + k + " (const long 62))"));
@@ -3788,6 +3857,7 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
             to_bail(let("bool", "(eq long " + let("long", "(cshr long " + w + " (const long 1))") + " " + r + ")"));
             const std::string tagged = let("long", "(or long " + w + " (const long 1))");
             o << "  (set " << reg(a) << " " << tagged << ")\n";
+            if (!push_done.empty()) o << "  (label " << push_done << ")\n";
           } else if (name == "!=") {
             set_bool(a, let("bool", "(ne long " + reg(a) + " " + reg(a + 1) + ")"));
           } else if (name == ">>") {  // (2i+1 >> k is 2(i >> k) or that plus 1)
@@ -3805,7 +3875,7 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
         }
         // a method of the receiver's class, told by its class word as RECV_GUARD tells it: a reader's slot or the method's
         // fast code; a receiver of no such class bails
-        if (!ivar_direct_on() || g_shared_dispatch) return {};
+        if (!ivar_direct_on() || g_shared_dispatch) return false;
         // slot j of an accessor of the classes (emit_accessor_guarded's: one slot in each layout), or -1
         auto acc_slot = [&](const std::pair<std::string, bool> &acc, const std::vector<std::string> &classes) {
           long j = 0;
@@ -3864,7 +3934,7 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
           }
         }
         const auto arms = recv_guard_arms(sh, name, n);
-        if (arms.empty() || guard_table_mode()) return {};
+        if (arms.empty() || guard_table_mode()) return false;
         const std::string p = obj(reg(a), kGcObj), done = new_label();
         const std::string clp = let(P, "(load " + P + " " + let("(ptr " + P + ")", "(offset " + p + " 0)") + ")");
         const std::string cl = let("long", "(load long " + let("(ptr long)", "(offset " + p + " 0)") + ")");
@@ -3891,7 +3961,7 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
           }
           o << "  (label " << next << ")\n";
         }
-        if (!any) return {};
+        if (!any) return false;
         o << "  " << bail << "\n  (label " << done << ")\n";
         break;
       }
@@ -3920,33 +3990,105 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
       case mrb::OP_STOP:
         break;
       default:
-        return {};
+        return false;
+    }
+    return true;
+  };
+  for (std::size_t i = 1; i < insns.size(); ++i) {
+    const mrb::Insn &in = insns[i];
+    if (targets.count(in.pc) != 0) {
+      o << "  (label " << label(in.pc) << ")\n";
+      open = true;
+    }
+    if (!open && in.op != mrb::OP_STOP) continue;  // (after a return or a jump, with no label)
+    const std::streampos mark = o.tellp();
+    const bool was = writes;
+    if (!step(i)) {
+      std::string kept = o.str();
+      kept.resize(static_cast<std::size_t>(mark));
+      o.str(kept);
+      o.seekp(0, std::ios_base::end);
+      writes = was;
+      o << "  " << bail << "\n";
+      open = false;
+      left[i] = 1;
     }
   }
+  // (fast code that leaves on every way to a return would only cost: some return is reached past no such instruction)
+  {
+    std::map<std::size_t, std::size_t> at;
+    for (std::size_t i = 0; i < insns.size(); ++i) at[insns[i].pc] = i;
+    std::vector<char> seen(insns.size(), 0);
+    std::vector<std::size_t> work{1};
+    bool reached = false;
+    while (!work.empty()) {
+      const std::size_t i = work.back();
+      work.pop_back();
+      if (i >= insns.size() || seen[i]) continue;
+      seen[i] = 1;
+      if (left[i]) continue;
+      const mrb::Insn &in = insns[i];
+      if (in.op == mrb::OP_RETURN || in.op == mrb::OP_RETURN_BLK || in.op == mrb::OP_RETSELF || in.op == mrb::OP_RETNIL ||
+          in.op == mrb::OP_RETTRUE || in.op == mrb::OP_RETFALSE) {
+        reached = true;
+        continue;
+      }
+      if (in.op == mrb::OP_STOP) continue;
+      if (in.op == mrb::OP_JMP) {
+        work.push_back(at.at(jump_target(in, s16(in.args.at(0)))));
+        continue;
+      }
+      if (cond_jump(in.op)) work.push_back(at.at(jump_target(in, s16(in.args.at(1)))));
+      work.push_back(i + 1);
+    }
+    if (!reached) return {};
+  }
+  {
+    o << "  (label \"fe" << bail_tag << "x\")\n";
+    const std::string now = let("long", "(load long " + budget + ")");
+    const std::string more = let("long", "(wadd long " + now + " (const long " + num(kFeLeave) + "))");
+    o << "  (store long " << budget << " " << more << ")\n  (label \"fe" << bail_tag << "o\")\n  " << bail_out << "\n";
+  }
   if (!returns || open) return {};
+  sh.data << "(global " << budget.substr(1) << " (array 8 char) 8 8 (static) (init (zero 0 8)))\n";
   return o.str();
 }
 
+// the function's undo log (a slot outside the frame), made once
+void fe_log_slot(Ctx &c) {
+  if (std::find_if(c.raw_slots.begin(), c.raw_slots.end(), [](const auto &r) { return r.first == "felog"; }) == c.raw_slots.end())
+    c.raw_slots.emplace_back("felog", 8 + 16 * kFeLog);
+}
+
 // A call of method m from a body's own code (its vector at argv, the value to ret): the method's fast code first, on the words of
-// the vector, and `call` (the call as it was, with what it asks of the callee) where that leaves. Only fast code that writes
-// nothing: this caller has no undo log. The value is the one the callee's entry would give, since that entry starts with the
-// same code.
+// the vector, and `call` (the call as it was, with what it asks of the callee) where that leaves. Fast code that writes takes
+// an undo log of this function. The value is the one the callee's entry would give, since that entry starts with the same code.
 std::string fe_wrap(Ctx &c, int m, const std::string &ret, const std::string &argv, const std::string &argc, const std::string &kw,
                     const std::string &call) {
   if (!g_fast_entry || kw != "(const long 0)" || argc.compare(0, 12, "(const long ") != 0 || c.sh.accessors.count(m) != 0) return call;
   const long n = std::atol(argc.c_str() + 12);
   if (n < 0 || n > 8 || argc != "(const long " + num(n) + ")") return call;
   const std::string fn = fe_function(c.sh, m, static_cast<unsigned>(n));
-  if (fn.empty() || g_fe_writes.count(m) != 0) return call;
-  std::string s, args;
+  if (fn.empty()) return call;
+  std::string s, args, undo;
   for (long i = 0; i <= n; ++i) {
     const std::string p = c.fresh(), w = c.fresh();
     s += "(let " + p + " (ptr long) (offset " + argv + " " + num(i * 8) + "))\n  (let " + w + " long (load long " + p + "))\n  ";
     args += " " + w;
   }
+  if (g_fe_writes.count(m) != 0) {
+    // fast code that writes: an undo log of this function (the one its own fast code has), emptied before the call; where
+    // the fast code leaves, mrbbc_fe_undo takes its writes back before the call is made
+    fe_log_slot(c);
+    const std::string lp = c.fresh(), cp = c.fresh();
+    s += "(let " + lp + " (ptr unsigned_char) (offset $\"felog\" 0))\n  (let " + cp + " (ptr long) (offset " + lp + " 0))\n  (store long " + cp +
+         " (const long 0))\n  ";
+    args += " " + lp;
+    undo = "(eval (call void &\"mrbbc_fe_undo\" " + lp + ")) ";
+  }
   const std::string r = c.fresh(), ok = c.fresh(), rp = c.fresh();
   s += "(let " + r + " long (call long &\"" + fn + "\"" + args + "))\n  (let " + ok + " bool (ne long " + r + " (const long 8)))\n  ";
-  s += "(let " + rp + " (ptr long) (offset " + ret + " 0))\n  (if " + ok + " (then (store long " + rp + " " + r + ")) (else " + call + "))";
+  s += "(let " + rp + " (ptr long) (offset " + ret + " 0))\n  (if " + ok + " (then (store long " + rp + " " + r + ")) (else " + undo + call + "))";
   return s;
 }
 
@@ -3961,7 +4103,7 @@ std::string fast_entry_ir(Ctx &c, unsigned long req, const std::string &bail, bo
   if (text.empty()) return {};
   std::ostringstream o;
   if (writes) {
-    c.raw_slots.emplace_back("felog", 8 + 16 * kFeLog);
+    fe_log_slot(c);
     o << "  (let " << logp << " " << P << " (offset $\"felog\" 0))\n";
     const std::string cp = c.fresh();
     o << "  (let " << cp << " (ptr long) (offset " << logp << " 0))\n  (store long " << cp << " (const long 0))\n";

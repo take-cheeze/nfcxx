@@ -7614,6 +7614,10 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     rfn << "(function \"" << r->fn << "\" (ret void) (params (param " << kData << " \"data\" (ptr unsigned_char)))\n";
     rfn << "  (slot \"frame\" (struct \"MV\") " << kV() * std::max<std::size_t>(region_values, 1) << " " << kAlign() << ")\n";
     rfn << "  (slot \"gcf\" (struct \"MV\") @@GCF@@ " << g_pointer_bytes << ")\n";
+    // (a region's calls take the fast code of methods that write too: an undo log of its own, fe_wrap)
+    for (const auto &s : rc.raw_slots) {
+      if (s.first == "felog") rfn << "  (slot \"" << s.first << "\" (struct \"MV\") " << s.second << " 8)\n";
+    }
     if (nest || mixed) {
       for (const Region *ch : regions) {
         if (ch->parent == r && !ch->rec.empty()) rfn << "  (slot \"" << ch->rec << "\" (struct \"MV\") " << (carriers.count(ch) != 0 ? carrier_size : rec_size) << " 8)\n";

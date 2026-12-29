@@ -40691,6 +40691,12 @@ typedef char gc_frame_words[offsetof(MrbbcGCFrame, base) == sizeof(void *) && of
                                     offsetof(MrbbcGCFrameFull, saved_error) == (GCF_TAIL_WORD + 3) * sizeof(void *) && sizeof(long) == sizeof(void *)
                                 ? 1
                                 : -1];
+void mrbbc_fe_undo(void *log) {
+  long *l = (long *)log, n = l[0];
+  while (n-- > 0) *(long *)(uintptr_t)l[1 + 2 * n] = l[2 + 2 * n];
+  l[0] = 0;
+}
+
 void mrbbc_frame_link(MrbbcGCFrame *f, MV *frame, long n) {
   f->prev = gc_top;
   f->base = frame;

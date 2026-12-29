@@ -293,6 +293,9 @@ long mrbbc_method_enter_bind4(MrbbcGCFrame *f, const MV *argv, long argc_kw, lon
 /* The same for a block (mrbbc_gc_enter, self, mrbbc_bind with no keywords) */
 long mrbbc_block_enter_bind4(MrbbcGCFrame *f, const MV *argv, long argc, long desc);
 void mrbbc_frame_link(MrbbcGCFrame *f, MV *frame, long n);
+/* FAST_ENTRY: takes back the writes a method's fast code logged before it left, last first (the log: a count, then an
+ * address and the word it held for each write), for a caller that then makes the call as it was (fe_wrap). */
+void mrbbc_fe_undo(void *log);
 /* The runtime's state that the lowered code reads and writes by name (the lowering's RT_DIRECT, mrb_lower.cpp), so that its
  * commonest steps are loads and stores instead of calls: the innermost registered frame (mrbbc_frame_link, mrbbc_gc_leave),
  * the alias owner a lookup leaves for the next frame, the pending exit (mrbbc_unwinding), and the epochs the inline caches
