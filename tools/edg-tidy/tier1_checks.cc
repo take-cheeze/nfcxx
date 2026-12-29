@@ -2841,6 +2841,7 @@ void check_wave4_rules(const SourceBuffer &buf,
   }
 
   size_t locks_reported_to = 0;
+  std::unordered_set<std::string> lock_aliases;
   for (size_t i = 0; i < n; ++i) {
     const Tok &t = toks[i];
 
@@ -3015,6 +3016,7 @@ void check_wave4_rules(const SourceBuffer &buf,
       const bool variable = e + 1 < n && toks[e].kind == EDG_TOK_IDENTIFIER &&
                             (toks[e + 1].kind == EDG_TOK_LPAREN || toks[e + 1].kind == EDG_TOK_LBRACE);
       if (alias) {
+        lock_aliases.insert(toks[i - 3].is_id("typedef") ? toks[e].text : toks[i - 4].text);
         out.push_back({buf.path, toks[i - 2].line, toks[i - 2].col, "modernize-use-scoped-lock",
                        "use 'std::scoped_lock' instead of 'std::lock_guard'", {}, false});
       } else if (variable && i - 2 >= locks_reported_to) {
@@ -3025,6 +3027,23 @@ void check_wave4_rules(const SourceBuffer &buf,
         }
         locks_reported_to = at;
         out.push_back({buf.path, toks[i - 2].line, toks[i - 2].col, "modernize-use-scoped-lock",
+                       count > 1 ? "use single 'std::scoped_lock' instead of multiple locks"
+                                 : "use 'std::scoped_lock' instead of 'std::lock_guard'",
+                       {}, false});
+      }
+    }
+
+    /* ...and variables of such an alias. */
+    if (do_scoped_lk && !lock_aliases.empty() && i >= locks_reported_to && lock_aliases.count(t.text)) {
+      size_t count = 0, at = i;
+      while (at + 2 < n && lock_aliases.count(toks[at].text) && toks[at + 1].kind == EDG_TOK_IDENTIFIER &&
+             (toks[at + 2].kind == EDG_TOK_LPAREN || toks[at + 2].kind == EDG_TOK_LBRACE)) {
+        while (at < n && toks[at].kind != EDG_TOK_SEMI) ++at;
+        ++count, ++at;
+      }
+      if (count != 0) {
+        locks_reported_to = at;
+        out.push_back({buf.path, t.line, t.col, "modernize-use-scoped-lock",
                        count > 1 ? "use single 'std::scoped_lock' instead of multiple locks"
                                  : "use 'std::scoped_lock' instead of 'std::lock_guard'",
                        {}, false});
