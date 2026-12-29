@@ -33,7 +33,9 @@ bool is_ignored_number(const std::string &text) {
     if (c != '\'') digits += c;
   }
   const bool binary = digits.size() > 1 && digits[0] == '0' && (digits[1] == 'b' || digits[1] == 'B');
+  if (option_bool(check, "IgnoreUserDefinedLiterals", false) && digits.find('_') != std::string::npos) return true;
   if (is_floating_literal(digits)) {
+    if (option_bool(check, "IgnoreAllFloatingPointValues", false)) return true;
     const double v = std::strtod(digits.c_str(), nullptr);
     if (v == 0.0) return true;
     for (const std::string &s : option_list(check, "IgnoredFloatingPointValues", "1.0;100.0;")) {
@@ -402,6 +404,85 @@ bool is_do_while(const std::vector<Tok> &toks, size_t while_idx) {
     }
   }
   return false;
+}
+
+/* What readability-function-size counts in the body `lb`..`rb` besides lines
+   and statements. */
+struct BodyCounts {
+  long long branches = 0, variables = 0, nesting = 0;
+};
+
+static BodyCounts body_counts(const std::vector<Tok> &toks, size_t lb, size_t rb) {
+  BodyCounts c;
+  long long depth = 0;
+  std::vector<bool> block; /* per open brace: a statement block, not an initializer list */
+  size_t lambda_end = 0;
+  for (size_t i = lb; i <= rb; ++i) {
+    const Tok &t = toks[i];
+    if (t.kind == EDG_TOK_LBRACE) {
+      const Tok *p = i > lb ? &toks[i - 1] : nullptr;
+      const bool is_block = !p || p->kind == EDG_TOK_RPAREN || p->kind == EDG_TOK_SEMI || p->kind == EDG_TOK_LBRACE ||
+                            p->kind == EDG_TOK_RBRACE || p->kind == EDG_TOK_COLON || p->is_id("else") ||
+                            p->is_id("do") || p->is_id("try") || p->is_id("const") || p->is_id("noexcept") ||
+                            p->is_id("mutable") || p->kind == EDG_TOK_RBRACKET;
+      block.push_back(is_block);
+      if (is_block) c.nesting = std::max(c.nesting, ++depth);
+      /* A lambda's own variables are not the function's. */
+      if (is_block && i > lambda_end && p && (p->kind == EDG_TOK_RPAREN || p->kind == EDG_TOK_RBRACKET)) {
+        size_t q = i - 1;
+        if (p->kind == EDG_TOK_RPAREN) {
+          for (int d = 0; q > lb; --q) {
+            if (toks[q].kind == EDG_TOK_RPAREN) ++d;
+            else if (toks[q].kind == EDG_TOK_LPAREN && --d == 0) break;
+          }
+          if (q > lb) --q;
+        }
+        if (toks[q].kind == EDG_TOK_RBRACKET) lambda_end = find_matching(toks, i);
+      }
+    } else if (t.kind == EDG_TOK_RBRACE && !block.empty()) {
+      if (block.back()) --depth;
+      block.pop_back();
+    }
+    if (t.is_id("if") || t.is_id("for") || t.is_id("switch") || t.is_id("do") ||
+        (t.is_id("while") && !is_do_while(toks, i))) {
+      ++c.branches;
+    }
+    const bool starts = t.kind == EDG_TOK_LBRACE || t.kind == EDG_TOK_SEMI || t.kind == EDG_TOK_RBRACE ||
+                        (t.kind == EDG_TOK_LPAREN && i > lb && toks[i - 1].is_id("for"));
+    if (!starts || i <= lambda_end || i + 2 >= rb || (i > lb && toks[i - 1].is_id("for"))) {
+      if (!(starts && t.kind == EDG_TOK_LPAREN)) continue;
+    }
+    size_t j = i + 1, words = 0;
+    if (toks[j].is_id("return") || toks[j].is_id("delete") || toks[j].is_id("throw") || toks[j].is_id("goto") ||
+        toks[j].is_id("new") || toks[j].is_id("using") || toks[j].is_id("typedef") || toks[j].is_id("case")) {
+      continue;
+    }
+    for (int angle = 0; j < rb; ++j) {
+      const Tok &w = toks[j];
+      if (w.kind == EDG_TOK_LT) ++angle;
+      else if (w.kind == EDG_TOK_GT && angle > 0) --angle;
+      else if (w.kind == EDG_TOK_GT_GT && angle > 1) angle -= 2;
+      else if (angle > 0) continue;
+      else if (w.kind == EDG_TOK_COLON_COLON || w.text == "*" || w.text == "&" || w.text == "&&") continue;
+      else if (w.text.empty() || !(std::isalpha(static_cast<unsigned char>(w.text[0])) || w.text[0] == '_')) break;
+      else if (!(j > i + 1 && toks[j - 1].kind == EDG_TOK_COLON_COLON)) ++words;
+    }
+    if (words < 2 || j >= rb) continue;
+    const int k = toks[j].kind;
+    if (!(toks[j].text == "=" || k == EDG_TOK_SEMI || k == EDG_TOK_LBRACE || k == EDG_TOK_LPAREN ||
+          k == EDG_TOK_LBRACKET || k == EDG_TOK_COMMA || k == EDG_TOK_COLON)) {
+      continue;
+    }
+    ++c.variables;
+    for (int d = 0; j < rb; ++j) { /* the further declarators */
+      const int kj = toks[j].kind;
+      if (kj == EDG_TOK_LPAREN || kj == EDG_TOK_LBRACE || kj == EDG_TOK_LBRACKET) ++d;
+      else if (kj == EDG_TOK_RPAREN || kj == EDG_TOK_RBRACE || kj == EDG_TOK_RBRACKET) --d;
+      if (d < 0 || (d == 0 && (kj == EDG_TOK_SEMI || kj == EDG_TOK_COLON))) break;
+      if (d == 0 && kj == EDG_TOK_COMMA) ++c.variables;
+    }
+  }
+  return c;
 }
 
 /* What `readability-else-after-return` needs of an `if`'s `else` for its options. */
@@ -1507,9 +1588,26 @@ void check_duplicate_include(const SourceBuffer &buf,
 void check_macro_usage(const SourceBuffer &buf,
                        const std::vector<RawDefine> &defines,
                        std::vector<Diagnostic> &out) {
+  const char *check = "cppcoreguidelines-macro-usage";
+  const std::string allowed = option_string(check, "AllowedRegexp", "^DEBUG_*");
+  const bool caps = option_bool(check, "CheckCapsOnly", false);
+  std::regex skip;
+  try {
+    skip = std::regex(allowed);
+  } catch (const std::regex_error &) {
+  }
   for (const auto &rd : defines) {
-    /* A constant is a macro of literals alone; DEBUG* is allowed. */
-    if (rd.empty_body || rd.name.rfind("DEBUG", 0) == 0) continue;
+    /* A constant is a macro of literals alone. */
+    if (!allowed.empty() && std::regex_search(rd.name, skip)) continue;
+    if (caps) {
+      if (std::any_of(rd.name.begin(), rd.name.end(), [](unsigned char c) { return std::islower(c); })) {
+        out.push_back({buf.path, rd.line, rd.col, check,
+                       "macro definition does not define the macro name '" + rd.name + "' using all uppercase characters",
+                       {}, false});
+      }
+      continue;
+    }
+    if (rd.empty_body) continue;
     if (!rd.literal_body && (!rd.is_func_like || rd.uses_hash)) continue;
     Diagnostic d;
     d.file = buf.path;
@@ -3193,7 +3291,10 @@ void check_wave4_rules(const SourceBuffer &buf,
               const long long limit = option_int(fs, option, def);
               return limit >= 0 && value > limit;
             };
-            const bool too_big = over("ParameterThreshold", -1, params) || over("StatementThreshold", 800, stmts) ||
+            const BodyCounts counts = body_counts(toks, lb, rb);
+            const bool too_big = over("BranchThreshold", -1, counts.branches) ||
+                                 over("VariableThreshold", -1, counts.variables) ||
+                                 over("NestingThreshold", -1, counts.nesting) || over("ParameterThreshold", -1, params) || over("StatementThreshold", 800, stmts) ||
                                  over("LineThreshold", -1, toks[rb].line - toks[lb].line);
             if (too_big) {
               out.push_back({buf.path, toks[i - 1].line, toks[i - 1].col,
@@ -5355,10 +5456,17 @@ void check_declared_type_rules(const SourceBuffer &buf, const std::vector<Tok> &
       }
   };
 
+  const bool ignore_widths = !do_magic || option_bool("readability-magic-numbers", "IgnoreBitFieldsWidths", true);
+  const bool ignore_aliases = do_magic && option_bool("readability-magic-numbers", "IgnoreTypeAliases", false);
+  bool in_alias = false; /* inside `using X = ...;` or `typedef ...;` */
   for (size_t i = 0; i < n; ++i) {
     const Tok &t = toks[i];
 
     if (do_magic) {
+      if (ignore_aliases) {
+        if (is(i, "typedef") || (is(i, "using") && i + 2 < n && kind(i + 2) == EDG_TOK_ASSIGN)) in_alias = true;
+        else if (t.kind == EDG_TOK_SEMI) in_alias = false;
+      }
       if (t.kind == EDG_TOK_LBRACE) {
         size_t j = i;
         while (j > 0 && (ident(j - 1) || kind(j - 1) == EDG_TOK_COLON || is(j - 1, "::"))) --j;
@@ -5431,13 +5539,13 @@ void check_declared_type_rules(const SourceBuffer &buf, const std::vector<Tok> &
           const_until = k;
         }
       }
-      if (t.kind == EDG_TOK_NUMBER && i >= const_until && !unnamed[i] && !is_ignored_number(t.text) &&
+      if (t.kind == EDG_TOK_NUMBER && !in_alias && i >= const_until && !unnamed[i] && !is_ignored_number(t.text) &&
           !(!enum_brace.empty() && enum_brace.back())) {
         /* `int a : 5;` */
         const bool bit_field = i > 2 && kind(i - 1) == EDG_TOK_COLON && ident(i - 2) &&
                                (ident(i - 3) || is(i - 3, ",")) && !is(i - 3, "case") &&
                                (is(i + 1, ";") || is(i + 1, "=") || is(i + 1, ","));
-        if (!bit_field) {
+        if (!bit_field || !ignore_widths) {
           report(t, "readability-magic-numbers",
                  t.text + " is a magic number; consider replacing it with a named constant");
         }

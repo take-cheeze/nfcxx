@@ -534,6 +534,20 @@ static void core_global_initializers(a_scope_ptr s) {
 /* ---- readability-implicit-bool-conversion ---- */
 
 static std::unordered_set<an_expr_node_ptr> core_bool_skip; /* casts clang-tidy lets pass */
+/* Conditions of statements and of `?:`, and what `!`, `&&` and `||` among them take:
+   AllowIntegerConditions and AllowPointerConditions are about these. */
+static std::unordered_set<an_expr_node_ptr> core_conditions;
+
+static void core_condition(an_expr_node_ptr e) {
+  while (e != NULL && e->kind == enk_object_lifetime) e = e->variant.object_lifetime.expr;
+  if (e != NULL && e->kind == enk_condition && e->variant.condition != NULL) e = e->variant.condition->expr;
+  while (e != NULL) {
+    if (e->kind == enk_object_lifetime) e = e->variant.object_lifetime.expr;
+    else if (e->kind == enk_operation && e->variant.operation.kind == eok_parens) e = e->variant.operation.operands;
+    else break;
+  }
+  if (e != NULL) core_conditions.insert(e);
+}
 
 static a_boolean core_is_bool(a_type_ptr t) {
   t = t != NULL ? skip_typerefs(t) : NULL;
@@ -593,6 +607,10 @@ static void core_implicit_bool(an_expr_node_ptr e) {
       }
     }
   }
+  if (op == eok_question) core_condition(a);
+  if ((op == eok_not || op == eok_land || op == eok_lor) && core_conditions.count(e)) {
+    for (an_expr_node_ptr side = a; side != NULL; side = side->next) core_condition(side);
+  }
   if ((op == eok_or_assign || op == eok_and_assign || op == eok_xor_assign) && core_is_bool(a->type) &&
       a->next != NULL) {
     core_bool_skip.insert(a->next);
@@ -609,6 +627,13 @@ static void core_implicit_bool(an_expr_node_ptr e) {
   if (g_curr_routine != NULL && g_curr_routine->source_corresp.is_class_member) {
     a_class_type_supplement_ptr owner = class_type_supp(parent_class_of(g_curr_routine));
     if (owner != NULL && owner->is_lambda_closure_class) return;
+  }
+  if (to_bool && core_conditions.count(e) &&
+      ((from->kind == tk_integer &&
+        edg_tidy_option_bool("readability-implicit-bool-conversion", "AllowIntegerConditions", FALSE)) ||
+       (from->kind == tk_pointer &&
+        edg_tidy_option_bool("readability-implicit-bool-conversion", "AllowPointerConditions", FALSE)))) {
+    return;
   }
   a_source_position pos = e->expr_range.start;
   /* A returned reference is dereferenced by a node with no position. */
@@ -931,6 +956,9 @@ static void core_dropped_value(an_expr_node_ptr e) {
 }
 
 static void core_statement(a_statement_ptr s) {
+  if (s->kind == stmk_if || s->kind == stmk_while || s->kind == stmk_end_test_while || s->kind == stmk_for) {
+    core_condition(s->expr);
+  }
   if (s->kind == stmk_expr && !s->compiler_generated) core_dropped_value(s->expr);
   if (s->kind == stmk_for && s->variant.for_loop.extra_info != NULL) {
     core_dropped_value(s->variant.for_loop.extra_info->increment);
