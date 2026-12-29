@@ -686,6 +686,21 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
     if (d.check == "modernize-use-override") {
       const size_t s = start_of_declaration(code, at, false);
       static const std::regex word("\\bvirtual\\b");
+      if (d.message.compare(0, 10, "redundant ") == 0) {
+        const bool over = d.message[10] == 'o', final_ = d.message[11] == 'f';
+        const std::string o = "'" + option_string(d.check, "OverrideSpelling", "override") + "'";
+        const std::string f = "'" + option_string(d.check, "FinalSpelling", "final") + "'";
+        const bool virt = at > s && std::regex_search(code.substr(s, at - s), word);
+        if (over && final_ && !option_bool(d.check, "AllowOverrideAndFinal", false)) {
+          d.message = o + " is redundant since the function is already declared " + f;
+        } else if (virt && over && !option_bool(d.check, "AllowVirtualAndOverride", false)) {
+          d.message = "'virtual' is redundant since the function is already declared " + o;
+        } else if (virt && final_) {
+          d.message = "'virtual' is redundant since the function is already declared " + f;
+        } else {
+          continue;
+        }
+      }
       const size_t said = d.message.find("annotate this function with ");
       if (said != std::string::npos && at > s && std::regex_search(code.substr(s, at - s), word)) {
         d.message = "prefer using " + d.message.substr(said + 28) + " instead of 'virtual'";
@@ -773,7 +788,7 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
                            d.check == "readability-redundant-member-init")) {
       place_at_initializer(buf, at, sd.entity_name, d);
     }
-    if (sd.check_kind == EDG_SEM_USE_OVERRIDE) {
+    if (sd.check_kind == EDG_SEM_USE_OVERRIDE && d.message.find(" redundant ") == std::string::npos) {
       FixIt fix;
       if (compute_override_fixit(buf, sd.line, sd.col, fix)) {
         d.fixes.push_back(std::move(fix));

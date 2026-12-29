@@ -3942,6 +3942,14 @@ static void tidy_check_routine(a_routine_ptr rout, a_type_ptr owner) {
                   said.c_str(),
                   rname);
   }
+  /* Keywords that say again what another says: tier2_checks.cc sees whether
+     `virtual` is written. */
+  if (rout->is_virtual && (rout->override || rout->final) &&
+      !(rout->special_kind == sfk_destructor &&
+        edg_tidy_option_bool("modernize-use-override", "IgnoreDestructors", FALSE))) {
+    const std::string flags = std::string("redundant ") + (rout->override ? "o" : "-") + (rout->final ? "f" : "-");
+    push_sem_diag(EDG_SEM_USE_OVERRIDE, "modernize-use-override", (uint32_t)line, col, flags.c_str(), rname);
+  }
 
   /* 2. google-explicit-constructor */
   if (rout->special_kind == sfk_constructor &&

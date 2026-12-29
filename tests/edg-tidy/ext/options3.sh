@@ -1293,3 +1293,175 @@ options3_case "susp.cpp 35" readability-suspicious-call-argument susp.cpp "-std=
 49:40: 1st argument 'valueRght' (passed to 'valueLeft') looks like it might be swapped with the 2nd, 'valueLft' (passed to 'valueRight') [readability-suspicious-call-argument]
 51:39: 1st argument 'secondary' (passed to 'first') looks like it might be swapped with the 2nd, 'firstly' (passed to 'second') [readability-suspicious-call-argument]
 XEOF
+cat > "$TMP/options3/cppoverride.cpp" <<'XEOF'
+
+
+
+
+
+struct B { virtual ~B(); virtual void a(); virtual void b(); virtual void c(); virtual void d(); virtual void e(); };
+struct D : B {
+  ~D();
+  void a() override final;
+  virtual void b() override;
+  virtual void c() final;
+  virtual void d();
+  void e();
+};
+template <class T> struct TB { virtual void f(); virtual void g(T); };
+template <class T> struct TD : TB<T> { void f(); virtual void g(T) override; };
+TD<int> inst;
+template <class T> struct U : T { void a(); virtual void b(); };
+U<B> u;
+XEOF
+options3_case "cppoverride.cpp 4" cppcoreguidelines-explicit-virtual-functions cppoverride.cpp "-std=c++17" '{CheckOptions: {cppcoreguidelines-explicit-virtual-functions.IgnoreTemplateInstantiations: '"'"'true'"'"'}}' <<'XEOF'
+10:16: 'virtual' is redundant since the function is already declared 'override' [cppcoreguidelines-explicit-virtual-functions]
+11:16: 'virtual' is redundant since the function is already declared 'final' [cppcoreguidelines-explicit-virtual-functions]
+12:16: prefer using 'override' or (rarely) 'final' instead of 'virtual' [cppcoreguidelines-explicit-virtual-functions]
+13:8: annotate this function with 'override' or (rarely) 'final' [cppcoreguidelines-explicit-virtual-functions]
+16:63: 'virtual' is redundant since the function is already declared 'override' [cppcoreguidelines-explicit-virtual-functions]
+8:3: annotate this function with 'override' or (rarely) 'final' [cppcoreguidelines-explicit-virtual-functions]
+9:8: 'override' is redundant since the function is already declared 'final' [cppcoreguidelines-explicit-virtual-functions]
+XEOF
+cat > "$TMP/options3/llvmqauto.cpp" <<'XEOF'
+
+
+
+#include <vector>
+typedef int* IP;
+using CIP = const int*;
+int* get(); const int* cget(); IP alias(); CIP calias(); int* const gc();
+void f(std::vector<int>& v) {
+  auto a = get();
+  auto b = cget();
+  auto c = alias();
+  auto d = calias();
+  auto* e = cget();
+  const auto g = get();
+  auto it = v.begin();
+  const auto h = alias();
+  auto* i = calias();
+  volatile auto j = get();
+  auto &r = *get();
+  auto k = &v[0];
+  for (auto p : std::vector<const char*>{}) {}
+}
+XEOF
+options3_case "llvmqauto.cpp 0" llvm-qualified-auto llvmqauto.cpp "-std=c++17" '{CheckOptions: {}}' <<'XEOF'
+10:3: 'auto b' can be declared as 'const auto *b' [llvm-qualified-auto]
+11:3: 'auto c' can be declared as 'auto *c' [llvm-qualified-auto]
+12:3: 'auto d' can be declared as 'const auto *d' [llvm-qualified-auto]
+14:3: 'const auto g' can be declared as 'auto *const g' [llvm-qualified-auto]
+16:3: 'const auto h' can be declared as 'auto *const h' [llvm-qualified-auto]
+18:3: 'volatile auto j' can be declared as 'auto *volatile j' [llvm-qualified-auto]
+20:3: 'auto k' can be declared as 'auto *k' [llvm-qualified-auto]
+21:8: 'auto p' can be declared as 'const auto *p' [llvm-qualified-auto]
+9:3: 'auto a' can be declared as 'auto *a' [llvm-qualified-auto]
+XEOF
+options3_case "llvmqauto.cpp 1" llvm-qualified-auto llvmqauto.cpp "-std=c++17" '{CheckOptions: {llvm-qualified-auto.AddConstToQualified: '"'"'false'"'"'}}' <<'XEOF'
+10:3: 'auto b' can be declared as 'const auto *b' [llvm-qualified-auto]
+11:3: 'auto c' can be declared as 'auto *c' [llvm-qualified-auto]
+12:3: 'auto d' can be declared as 'const auto *d' [llvm-qualified-auto]
+14:3: 'const auto g' can be declared as 'auto *const g' [llvm-qualified-auto]
+16:3: 'const auto h' can be declared as 'auto *const h' [llvm-qualified-auto]
+18:3: 'volatile auto j' can be declared as 'auto *volatile j' [llvm-qualified-auto]
+20:3: 'auto k' can be declared as 'auto *k' [llvm-qualified-auto]
+21:8: 'auto p' can be declared as 'const auto *p' [llvm-qualified-auto]
+9:3: 'auto a' can be declared as 'auto *a' [llvm-qualified-auto]
+XEOF
+options3_case "llvmqauto.cpp 2" llvm-qualified-auto llvmqauto.cpp "-std=c++17" '{CheckOptions: {llvm-qualified-auto.IgnoreAliasing: '"'"'false'"'"'}}' <<'XEOF'
+10:3: 'auto b' can be declared as 'const auto *b' [llvm-qualified-auto]
+14:3: 'const auto g' can be declared as 'auto *const g' [llvm-qualified-auto]
+18:3: 'volatile auto j' can be declared as 'auto *volatile j' [llvm-qualified-auto]
+20:3: 'auto k' can be declared as 'auto *k' [llvm-qualified-auto]
+21:8: 'auto p' can be declared as 'const auto *p' [llvm-qualified-auto]
+9:3: 'auto a' can be declared as 'auto *a' [llvm-qualified-auto]
+XEOF
+cat > "$TMP/options3/override.cpp" <<'XEOF'
+
+
+
+
+
+struct B { virtual ~B(); virtual void a(); virtual void b(); virtual void c(); virtual void d(); virtual void e(); };
+struct D : B {
+  ~D();
+  void a() override final;
+  virtual void b() override;
+  virtual void c() final;
+  virtual void d();
+  void e();
+};
+template <class T> struct TB { virtual void f(); virtual void g(T); };
+template <class T> struct TD : TB<T> { void f(); virtual void g(T) override; };
+TD<int> inst;
+template <class T> struct U : T { void a(); virtual void b(); };
+U<B> u;
+XEOF
+options3_case "override.cpp 4" modernize-use-override override.cpp "-std=c++17" '{CheckOptions: {modernize-use-override.IgnoreTemplateInstantiations: '"'"'true'"'"'}}' <<'XEOF'
+10:16: 'virtual' is redundant since the function is already declared 'override' [modernize-use-override]
+11:16: 'virtual' is redundant since the function is already declared 'final' [modernize-use-override]
+12:16: prefer using 'override' or (rarely) 'final' instead of 'virtual' [modernize-use-override]
+13:8: annotate this function with 'override' or (rarely) 'final' [modernize-use-override]
+16:63: 'virtual' is redundant since the function is already declared 'override' [modernize-use-override]
+8:3: annotate this function with 'override' or (rarely) 'final' [modernize-use-override]
+9:8: 'override' is redundant since the function is already declared 'final' [modernize-use-override]
+XEOF
+cat > "$TMP/options3/qauto.cpp" <<'XEOF'
+
+
+
+#include <vector>
+typedef int* IP;
+using CIP = const int*;
+int* get(); const int* cget(); IP alias(); CIP calias(); int* const gc();
+void f(std::vector<int>& v) {
+  auto a = get();
+  auto b = cget();
+  auto c = alias();
+  auto d = calias();
+  auto* e = cget();
+  const auto g = get();
+  auto it = v.begin();
+  const auto h = alias();
+  auto* i = calias();
+  volatile auto j = get();
+  auto &r = *get();
+  auto k = &v[0];
+  for (auto p : std::vector<const char*>{}) {}
+}
+XEOF
+options3_case "qauto.cpp 0" readability-qualified-auto qauto.cpp "-std=c++17" '{CheckOptions: {}}' <<'XEOF'
+10:3: 'auto b' can be declared as 'const auto *b' [readability-qualified-auto]
+11:3: 'auto c' can be declared as 'auto *c' [readability-qualified-auto]
+12:3: 'auto d' can be declared as 'const auto *d' [readability-qualified-auto]
+13:3: 'auto *e' can be declared as 'const auto *e' [readability-qualified-auto]
+14:3: 'const auto g' can be declared as 'auto *const g' [readability-qualified-auto]
+16:3: 'const auto h' can be declared as 'auto *const h' [readability-qualified-auto]
+17:3: 'auto *i' can be declared as 'const auto *i' [readability-qualified-auto]
+18:3: 'volatile auto j' can be declared as 'auto *volatile j' [readability-qualified-auto]
+20:3: 'auto k' can be declared as 'auto *k' [readability-qualified-auto]
+21:8: 'auto p' can be declared as 'const auto *p' [readability-qualified-auto]
+9:3: 'auto a' can be declared as 'auto *a' [readability-qualified-auto]
+XEOF
+options3_case "qauto.cpp 1" readability-qualified-auto qauto.cpp "-std=c++17" '{CheckOptions: {readability-qualified-auto.AddConstToQualified: '"'"'false'"'"'}}' <<'XEOF'
+10:3: 'auto b' can be declared as 'const auto *b' [readability-qualified-auto]
+11:3: 'auto c' can be declared as 'auto *c' [readability-qualified-auto]
+12:3: 'auto d' can be declared as 'const auto *d' [readability-qualified-auto]
+14:3: 'const auto g' can be declared as 'auto *const g' [readability-qualified-auto]
+16:3: 'const auto h' can be declared as 'auto *const h' [readability-qualified-auto]
+18:3: 'volatile auto j' can be declared as 'auto *volatile j' [readability-qualified-auto]
+20:3: 'auto k' can be declared as 'auto *k' [readability-qualified-auto]
+21:8: 'auto p' can be declared as 'const auto *p' [readability-qualified-auto]
+9:3: 'auto a' can be declared as 'auto *a' [readability-qualified-auto]
+XEOF
+options3_case "qauto.cpp 2" readability-qualified-auto qauto.cpp "-std=c++17" '{CheckOptions: {readability-qualified-auto.IgnoreAliasing: '"'"'false'"'"'}}' <<'XEOF'
+10:3: 'auto b' can be declared as 'const auto *b' [readability-qualified-auto]
+13:3: 'auto *e' can be declared as 'const auto *e' [readability-qualified-auto]
+14:3: 'const auto g' can be declared as 'auto *const g' [readability-qualified-auto]
+17:3: 'auto *i' can be declared as 'const auto *i' [readability-qualified-auto]
+18:3: 'volatile auto j' can be declared as 'auto *volatile j' [readability-qualified-auto]
+20:3: 'auto k' can be declared as 'auto *k' [readability-qualified-auto]
+21:8: 'auto p' can be declared as 'const auto *p' [readability-qualified-auto]
+9:3: 'auto a' can be declared as 'auto *a' [readability-qualified-auto]
+XEOF
