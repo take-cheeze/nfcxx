@@ -4495,9 +4495,38 @@ microcontroller), linked into the class's lists in place instead of being built 
   a tainted value. Once a tainted value is an argument of a builtin that may look it up (`h[x]`, `dig`), the block of
   every `new` has tainted parameters (a Hash's default block takes the key); once one is an argument of a builtin that
   may compare it with other values (`include?`, a Hash lookup), the first parameter of the program's `==`, `eql?`,
-  `<=>`, `===` and the like is tainted. The answer is by name and kind (an Array
+  `<=>`, `===` and the like is tainted. A builtin that compares a container's items (`sort`, `max`, `uniq`, `any?(x)`,
+  `count(x)`, `a - b`) counts as such a comparison unless its receiver is the constant itself, read right before the
+  send, with no argument or a literal one: another container may hold an object of the program, and an argument may be
+  one (`[obj, CONST[0]].sort`, `CONST.any?(obj)`). A `to_str` that returns a tainted value is not followed (answers no),
+  like `to_ary`, `to_a`, `to_proc`, `coerce`, `call` and `each`. The answer is by name and kind (an Array
   and a Hash of one name are asked apart). `tests/mrbbc/lower/const_rom_strings.rb` and
   `tests/mrbbc/lower/const_rom_strings_nested.rb` have both sides.
+  *What the taint assumes about the core classes.* Every method the classification names is taken for the builtin of
+  String, Array, Hash, Symbol, Comparable, Enumerable, Kernel and Object, and a builtin is taken to call only builtins on
+  the Strings and their containers. The program's own `def` in the body of one of those classes or at the top level is
+  read: a send of such a name to a tainted value answers no. Everything else that may change those classes makes every
+  constant's answer no (`core_methods_changed`, one test of the whole program):
+  a `prepend`, `include`, `alias_method`, `remove_method`, `undef_method`, `attr*`, `define_method`, `class_eval`,
+  `module_eval`, `class_exec` or `module_exec` sent to a core class's constant, to a value that is no constant
+  (`[String].each { |c| c.prepend M }`; a String's `prepend("text")` is told apart by the argument, which must name a
+  class or module the program opens), or to self outside the scope of a class of the program
+  (the top level is Object's: `include M` there); an `alias` or `undef` there; a `send`, `__send__` or `public_send` of
+  one of those names, or any of them to a core class's constant; `instance_eval` or `instance_exec` on a core class;
+  `refine` or `using` anywhere; a core class under another name (`S = String`); a class opened through a path counts by
+  its last name (`class Object::String`). A method the program defines in a value class (String, Array, Hash, Symbol,
+  Comparable, Enumerable, Enumerator, Set, Struct, Range, Proc, MatchData, Regexp, Integer, Float, Numeric, NilClass,
+  TrueClass, FalseClass) under the name of a core method
+  (`core_method_name`: `Array#each`, `String#==`) also answers no for all: a builtin may call it on its own. So does one
+  defined on Object, Kernel, BasicObject, Module, Class or at the top level under a name builtins send to any value
+  (`to_s`, `to_str`, `to_ary`, `==`, `hash`, `eql?`, `<=>`, `each`, `coerce`, `inspect`, `dup`, `freeze` and the like).
+  A method of a new name on a core class (`String#blank?`) costs nothing but the sends of that name. Not seen: a
+  `prepend` whose class and module both come from variables, and what `--module` or the dynamic switches already turn off
+  (`define_method` and `send` of a computed name answer no through `dm_dynamic`; `method_missing` answers no).
+  `tests/mrbbc/lower/const_rom_strings_core.rb` is the static side and the eleven `const_rom_strings_core_*.rb` programs
+  the breaking one. The tests are known to detect the holes: the lowerer before the nested rule (`3f50a7c5d`) lowers
+  `const_rom_strings_nested.rb` and its binary ends with a fault (exit 139, a write into read-only memory), and the one
+  before this paragraph does the same for ten of the eleven core programs and for `const_rom_strings_core.rb`.
 
 Each node's `next` is the node the lowering expects before it on the same list (the class bodies in the order the boot runs
 them). The runtime links a node only when the list's static part is that node and the list has none of the node's names,

@@ -1579,6 +1579,180 @@ bool own_block_value(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
   }
 }
 
+// The last name of a lexical scope ("A::String" -> "String"; "" at the top level).
+std::string core_scope_last(const std::string &scope) {
+  const std::size_t at = scope.rfind("::");
+  return at == std::string::npos ? scope : scope.substr(at + 2);
+}
+
+// The classes whose values const_rom_strings_kept follows (a String, its containers, what a builtin makes of them) and the
+// ones every value has the methods of.
+bool core_value_class(const std::string &name) {
+  static const std::set<std::string> names = {"String",  "Array",    "Hash",    "Symbol",    "Comparable", "Enumerable",
+                                              "Enumerator", "Set",   "Struct",  "Range",     "Proc",       "MatchData",
+                                              "Regexp",  "Integer",  "Float",   "Numeric",   "NilClass",   "TrueClass",
+                                              "FalseClass"};
+  return names.count(name) != 0;
+}
+bool core_root_class(const std::string &name) {
+  static const std::set<std::string> names = {"Object", "Kernel", "BasicObject", "Module", "Class"};
+  return names.count(name) != 0;
+}
+
+// CONST_ROM: whether the program may change the methods of a core class (String, Array, Hash, Symbol, Kernel, Object,
+// Comparable, Enumerable and the others above) in a way const_rom_strings_kept does not read. That rule knows a plain
+// `def` in a class body of a core name or at the top level (it refuses a send of such a name to a tainted value); it takes
+// every other method of those classes for the builtin. So this answers yes, and no constant's Strings are static, for:
+//   - a mixin, an alias, a removal, an accessor, a define_method or a block eval that may reach a core class: `prepend`,
+//     `include`, `alias_method`, `remove_method`, `undef_method`, `attr*`, `define_method`, `class_eval`, `module_eval`,
+//     `class_exec`, `module_exec` sent to a core class's constant, to a value that is no constant, or to self anywhere but
+//     in the scope of a class of the program (the top level is Object's); `alias` and `undef` there; a send by name of one
+//     of those, or any send by name to a core class's constant; `refine` and `using` anywhere;
+//   - a core class under another name (`S = String`);
+//   - a method of a builtin's name defined in a value class (String#upcase, Array#each: a builtin may call it on its own),
+//     and one of a name builtins send to any object (to_s, ==, hash, each, to_ary, coerce and the like) defined on Object,
+//     Kernel or at the top level.
+// A String's `prepend("text")` is told from a module's by its argument (a constant that names a class or module body).
+// Not seen: a send whose name is computed (the rule answers no for those by itself) and a prepend whose class and module
+// both come from variables.
+bool core_methods_changed(Shared &sh, const std::vector<const mrb::Irep *> &all) {
+  if (sh.core_changed >= 0) return sh.core_changed != 0;
+  static const std::set<std::string> mutators = {"prepend", "include", "class_eval", "module_eval", "class_exec",
+                                                 "module_exec", "define_method", "alias_method", "remove_method",
+                                                 "undef_method", "attr", "attr_reader", "attr_writer", "attr_accessor",
+                                                 "append_features", "prepend_features"};
+  static const std::set<std::string> by_name = {"send", "__send__", "public_send"};
+  static const std::set<std::string> evals = {"instance_eval", "instance_exec"};
+  // the names builtins send on their own to a value they are given
+  static const std::set<std::string> implicit = {
+      "to_ary", "to_a", "to_str", "to_s", "to_proc", "to_hash", "to_h", "to_sym", "to_int", "to_i", "to_f", "coerce", "each",
+      "hash", "eql?", "==", "!=", "equal?", "<=>", "===", "=~", "inspect", "respond_to?", "respond_to_missing?", "nil?", "!",
+      "dup", "clone", "initialize_copy", "is_a?", "kind_of?", "instance_of?", "frozen?", "freeze", "call", "succ", "size",
+      "length", "class", "itself", "then", "object_id"};
+  std::uint64_t send_mask = name_note("refine") | name_note("using");
+  for (const auto *names : {&mutators, &by_name, &evals})
+    for (const std::string &n : *names) send_mask |= name_note(n);
+  bool changed = false;
+  // the class and module bodies by the name that opens them, and the names of all of them
+  std::map<const mrb::Irep *, int> class_body;  // -> 0, or opened under a core name: 1 a value class's, 2 a root class's
+  std::set<std::string> body_names = {"Comparable", "Enumerable", "Kernel"};
+  for (const mrb::Irep *b : all) {
+    const std::vector<mrb::Insn> &ins = decode_lowered(*b);
+    for (std::size_t i = 0; i < ins.size(); ++i) {
+      const mrb::Insn &in = ins[i];
+      if ((in.op != mrb::OP_CLASS && in.op != mrb::OP_MODULE) || in.args.size() < 2) continue;
+      const std::string name = sym_at(*b, in.args[1], in.pc);
+      body_names.insert(name);
+      for (std::size_t j = i + 1; j < ins.size() && j - i <= 4; ++j) {
+        if (ins[j].op != mrb::OP_EXEC || ins[j].args.size() < 2 || ins[j].args[0] != in.args[0]) continue;
+        int &core = class_body[&child_at(*b, ins[j].args[1], ins[j].pc)];
+        core = std::max(core, core_value_class(name) ? 1 : core_root_class(name) ? 2 : 0);
+        break;
+      }
+    }
+  }
+  // a method the rule cannot leave to the builtin
+  for (const auto &[body, mname] : sh.method_names) {
+    const auto lx = sh.lexical.find(body);
+    const std::string scope = lx == sh.lexical.end() ? std::string() : core_scope_last(lx->second);
+    if (core_value_class(scope) && core_method_name(mname)) changed = true;
+    if ((scope.empty() || core_root_class(scope)) && implicit.count(mname) != 0) changed = true;
+  }
+  for (const mrb::Irep *b : all) {
+    if (changed) break;
+    const std::vector<mrb::Insn> &ins = decode_lowered(*b);
+    // whether self here is a class of the program: its body, or a method or block in its scope
+    const auto kind = class_body.find(b);
+    const auto lx = sh.lexical.find(b);
+    const std::string scope = lx == sh.lexical.end() ? std::string() : core_scope_last(lx->second);
+    const bool own_class = kind != class_body.end() ? kind->second == 0
+                                                    : !scope.empty() && !core_value_class(scope) && !core_root_class(scope);
+    // (a method defined here is a value class's: in its body, or in a method or block of its scope)
+    const bool value_scope = kind != class_body.end() ? kind->second == 1 : core_value_class(scope);
+    const bool sends = (body_notes(*b).sends & send_mask) != 0;
+    std::set<std::size_t> landings;
+    bool landings_known = false;
+    // the instruction that wrote register reg before instruction at, when no jump lands between; else ins.size()
+    auto writer = [&](std::size_t at, std::uint32_t reg) {
+      if (!landings_known) landings = landing_pcs(*b, ins), landings_known = true;
+      for (std::size_t j = at; j-- > 0 && at - j <= 32;) {
+        if (landings.count(ins[j + 1].pc) != 0) return ins.size();
+        if (!ins[j].args.empty() && ins[j].args[0] == reg) return j;
+      }
+      return ins.size();
+    };
+    // 0: not a constant; 1: a core class's; 2: another constant
+    auto constant_of = [&](std::size_t at, std::uint32_t reg, std::string &name) {
+      const std::size_t w = writer(at, reg);
+      if (w == ins.size() || (ins[w].op != mrb::OP_GETCONST && ins[w].op != mrb::OP_GETMCNST)) return 0;
+      name = sym_at(*b, ins[w].args[1], ins[w].pc);
+      return core_value_class(name) || core_root_class(name) ? 1 : 2;
+    };
+    for (std::size_t i = 0; i < ins.size() && !changed; ++i) {
+      const mrb::Insn &in = ins[i];
+      if ((in.op == mrb::OP_TDEF || in.op == mrb::OP_DEF) && in.args.size() >= 2) {
+        // a plain def outside the program's own classes: the rule refuses a send of the name to a tainted value, and a
+        // builtin must not call it on its own
+        if (own_class) continue;
+        const std::string name = sym_at(*b, in.args[1], in.pc);
+        sh.core_def_names.insert(name);
+        if (value_scope ? core_method_name(name) : implicit.count(name) != 0) changed = true;
+      } else if (in.op == mrb::OP_ALIAS || in.op == mrb::OP_UNDEF) {
+        if (!own_class) changed = true;
+      } else if (in.op == mrb::OP_SETCONST || in.op == mrb::OP_SETMCNST) {
+        std::string name;
+        if (!in.args.empty() && constant_of(i, in.args[0], name) == 1) changed = true;
+      } else if (sends && is_send(in.op) && in.args.size() >= 2) {
+        const std::string name = sym_at(*b, in.args[1], in.pc);
+        if (name == "refine" || name == "using") {
+          changed = true;
+          continue;
+        }
+        const bool mut = mutators.count(name) != 0, named = by_name.count(name) != 0, eval = evals.count(name) != 0;
+        if (!mut && !named && !eval) continue;
+        const std::uint32_t a = in.args[0];
+        const unsigned n = in.op == mrb::OP_SEND0 || in.op == mrb::OP_SSEND0 ? 0 : in.args[2] & 15;
+        bool self_send = in.op == mrb::OP_SSEND || in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB;
+        int recv = 0;  // (as constant_of)
+        if (!self_send) {
+          const std::size_t w = writer(i, a);
+          std::string cls;
+          if (w != ins.size() && ins[w].op == mrb::OP_LOADSELF) self_send = true;
+          else recv = constant_of(i, a, cls);
+        }
+        // the first argument: a Symbol literal's name, or a constant's
+        std::string arg_sym, arg_const;
+        bool arg_is_const = false;
+        if (n >= 1 && n != 15) {
+          const std::size_t w = writer(i, a + 1);
+          if (w != ins.size() && ins[w].op == mrb::OP_LOADSYM) arg_sym = sym_at(*b, ins[w].args[1], ins[w].pc);
+          if (w != ins.size() && (ins[w].op == mrb::OP_GETCONST || ins[w].op == mrb::OP_GETMCNST)) {
+            arg_is_const = true;
+            arg_const = sym_at(*b, ins[w].args[1], ins[w].pc);
+          }
+        }
+        if (named) {
+          // a send by name: to a core class any; else one of the mutators, at a place where they would count
+          if (recv == 1) changed = true;
+          else if (mutators.count(arg_sym) != 0 && !(recv == 2 || (self_send && own_class))) changed = true;
+        } else if (eval) {
+          if (recv == 1) changed = true;  // (on another value it defines singleton methods: a tainted one refuses it)
+        } else if (self_send) {
+          if (!own_class) changed = true;
+        } else if (recv == 1) {
+          changed = true;
+        } else if (recv == 0) {
+          // a value that is no constant: a String's prepend takes no module (`include` is a Module's only)
+          if (name == "prepend") changed = n == 15 || (arg_is_const && body_names.count(arg_const) != 0);
+          else changed = true;
+        }
+      }
+    }
+  }
+  sh.core_changed = changed ? 1 : 0;
+  return changed;
+}
+
 // CONST_ROM: whether the program leaves the Strings of the constant name as they are, so a frozen Array or Hash literal of
 // it may hold static Strings that are not frozen (a write would fault). A taint over the closed world, by register and
 // regardless of order. A value's taint is a set of kinds (the bits are described at item_of below): a flat container (the
@@ -1703,9 +1877,9 @@ bool const_rom_strings_kept(Shared &sh, const std::string &cname, bool hash) {
   std::set<std::string> core_defs;
   for (const auto &[body, mname] : sh.method_names) {
     const auto lx = sh.lexical.find(body);
-    static const std::set<std::string> core = {"Array", "Hash", "String", "Object", "Kernel", "Enumerable", "Comparable",
-                                               "BasicObject", "Symbol"};
-    if (lx != sh.lexical.end() && core.count(lx->second) != 0) core_defs.insert(mname);
+    // (a method at the top level is Object's)
+    const std::string scope = lx == sh.lexical.end() ? std::string() : core_scope_last(lx->second);
+    if (scope.empty() || core_value_class(scope) || core_root_class(scope)) core_defs.insert(mname);
   }
   if (sh.dm_dynamic || sh.defined.count("method_missing") != 0) ok = false;  // (a send may reach a body the taint does not see)
   // The taint is per body and per point, by a forward pass over each body until nothing changes: a body's entry has its
@@ -1744,6 +1918,8 @@ bool const_rom_strings_kept(Shared &sh, const std::string &cname, bool hash) {
     for (const mrb::Irep &c : b.reps) walk(c);
   };
   if (ok) walk(*sh.root);
+  if (ok && core_methods_changed(sh, all)) ok = false;
+  core_defs.insert(sh.core_def_names.begin(), sh.core_def_names.end());
   // (BODY_NOTES: this runs once for each constant, so a body that reads no constant of a name with the bit and sends no
   // const_get is not read again; neither line below does anything in one)
   const std::uint64_t cname_note = name_note(cname), const_get_note = name_note("const_get");
@@ -1881,7 +2057,8 @@ bool const_rom_strings_kept(Shared &sh, const std::string &cname, bool hash) {
     bool grew = false;
     for (const std::string &name : names) {
       // (a builtin sends these on its own: a conversion, an iteration)
-      static const std::set<std::string> implicit = {"to_ary", "to_a", "to_hash", "to_h", "to_proc", "coerce", "call", "each"};
+      static const std::set<std::string> implicit = {"to_ary", "to_a", "to_hash", "to_h", "to_proc", "to_str", "coerce", "call",
+                                                     "each"};
       if (op_names.count(name) != 0 || implicit.count(name) != 0) ok = false;
       if ((name == "to_s" || name == "to_str") && !senders_of("String").empty()) ok = false;  // (String(x) gives it)
       int &r = method_ret[name];
@@ -2105,6 +2282,7 @@ bool const_rom_strings_kept(Shared &sh, const std::string &cname, bool hash) {
               const char *op = in.op == mrb::OP_ADD ? "+" : in.op == mrb::OP_SUB ? "-" : "*";
               if ((t(a) | t(a + 1)) != 0 && core_defs.count(op) != 0) ok = false;
               if (t(a + 1)) pass_args(op, a, 1);
+              if (in.op == mrb::OP_SUB && (t(a) | t(a + 1)) != 0) compared();  // (a difference compares the items)
               set(a, (t(a) | t(a + 1)) & 13);  // (of two containers: one of the items of both)
               break;
             }
@@ -2232,7 +2410,26 @@ bool const_rom_strings_kept(Shared &sh, const std::string &cname, bool hash) {
                 }
               }
               if (c != 0 && container_compares.count(name) != 0) {
-                if (has_to_str()) compared();  // (a String compared with an object that has to_str asks the object)
+                // The items are compared with each other or with the argument: the constant's own are Strings (and
+                // immediates), but another container may hold an object of the program too, and an argument may be one
+                // (`[obj, CONST[0]].sort`, `CONST.any?(obj)`): its ==, <=> or === takes an element then.
+                // So only the constant itself, read right before the send, with no argument or a literal one, is left alone.
+                std::size_t j = i;
+                bool own = !hash && recv == 1 && n <= 1;
+                if (own && n == 1) {
+                  own = j > 0 && ins[j - 1].args.size() >= 1 && ins[j - 1].args[0] == a + 1 &&
+                        (ins[j - 1].op == mrb::OP_STRING || ins[j - 1].op == mrb::OP_LOADSYM || ins[j - 1].op == mrb::OP_LOADNIL);
+                  --j;
+                }
+                own = own && j > 0 && ins[j - 1].args.size() >= 2 && ins[j - 1].args[0] == a &&
+                      (ins[j - 1].op == mrb::OP_GETCONST || ins[j - 1].op == mrb::OP_GETMCNST) &&
+                      sym_at(*b, ins[j - 1].args[1], ins[j - 1].pc) == cname;
+                if (own) {
+                  if (!landings_known) landings = landing_pcs(*b, ins), landings_known = true;
+                  for (std::size_t k = j; k <= i && own; ++k)
+                    own = landings.count(ins[k].pc) == 0 && handlers.count(ins[k].pc) == 0;
+                }
+                if (!own || has_to_str()) compared();
               }
               if (c != 0) {
                 const auto known = c_class.find(name);

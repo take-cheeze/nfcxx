@@ -1474,6 +1474,37 @@ if { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ const_rom_strings_nested == $MRBBC_LOW
     fail=1
   fi
 fi
+# The core classes under const_rom_strings_kept (core_methods_changed): lower/const_rom_strings_core.rb changes only its own
+# classes (mixins, aliases, a class_eval, a method of a new name on String), so KEPT, NAMES and UNITS are static; SORTED
+# and ASKED are compared with an object whose <=> and === change the String they are given, so they are the heap's, and
+# with one more line that asks KEPT so, two are static. Each lower/const_rom_strings_core_*.rb changes a core class in a
+# way the rule does not read (a prepend to String, Array or Hash, a class_eval or module_eval block, define_method, an
+# alias, alias_method, a path or another name for String, an include at the top level): none of their constants is
+# static (their runs show the Strings changed; all but the include's wrote into read-only memory before).
+if { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ const_rom_strings_core == $MRBBC_LOWER_ONLY ]]; } && [ "$VALUE" = 8 ] && [ "$TARGET" = host ]; then
+  { sed '$d' "$dir/const_rom_strings_core.rb"; echo 'Tbl::KEPT.any?(Probe.new)'; tail -n 1 "$dir/const_rom_strings_core.rb"; } > "$work/crc_changed.rb"
+  mrbc -o "$work/crc.rite" "$dir/const_rom_strings_core.rb" > /dev/null 2>&1
+  mrbc -o "$work/crc_changed.rite" "$work/crc_changed.rb" > /dev/null 2>&1
+  "$work/lower" --value="$VALUE" "$work/crc.rite" > "$work/crc.ir" 2> /dev/null
+  "$work/lower" --value="$VALUE" "$work/crc_changed.rite" > "$work/crc_changed.ir" 2> /dev/null
+  "$work/lower" --value="$VALUE" --no-const-rom "$work/crc.rite" > "$work/crc_off.ir" 2> /dev/null
+  "$work/lower" --value="$VALUE" --module=100,100 "$work/crc.rite" > "$work/crc_mod.ir" 2> /dev/null
+  kept=$(crs_static "$work/crc.ir")
+  changed=$(crs_static "$work/crc_changed.ir")
+  off=$(grep -c 'mrbbc_cobj\|mrbbc_crom' "$work/crc_off.ir")
+  mod=$(grep -c 'mrbbc_cobj\|mrbbc_crom' "$work/crc_mod.ir")
+  broken=""
+  for f in "$dir"/const_rom_strings_core_*.rb; do
+    t=$(basename "$f" .rb)
+    mrbc -o "$work/crc_one.rite" "$f" > /dev/null 2>&1
+    "$work/lower" --value="$VALUE" "$work/crc_one.rite" > "$work/crc_one.ir" 2> /dev/null
+    if [ ! -s "$work/crc_one.ir" ] || [ "$(crs_static "$work/crc_one.ir")" != 0 ]; then broken="$broken ${t#const_rom_strings_core_}"; fi
+  done
+  if [ "$kept" != 3 ] || [ "$changed" != 2 ] || [ "$off" != 0 ] || [ "$mod" != 0 ] || [ ! -s "$work/crc_off.ir" ] || [ ! -s "$work/crc_mod.ir" ] || [ -n "$broken" ]; then
+    echo "FAIL const_rom_strings_core: $kept constants are static objects (3 expected: KEPT, NAMES, UNITS), $changed with KEPT asked by Probe#=== (2 expected), $off lines of static constants with --no-const-rom and $mod as a module (0 expected); static constants in a program that changes a core class:${broken:- none} (none expected)"
+    fail=1
+  fi
+fi
 
 # MIXIN_ONLY: prepend, extend and a block class_eval leave the self calls of a name with one def bound direct (kept and near of
 # lower/direct_mixin_sole.rb, which runs the breaking cases too); a computed send with an argument under --no-static-mixins

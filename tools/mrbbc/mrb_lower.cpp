@@ -508,6 +508,8 @@ struct Shared {
   };
   const mrb::Irep *root = nullptr;                // the program (CONST_ROM's const_rom_strings_kept walks it)
   std::map<std::string, bool> strings_kept;       // const_rom_strings_kept's answers by constant name and kind
+  int core_changed = -1;                          // core_methods_changed's answer (-1: not asked yet)
+  std::set<std::string> core_def_names;           // the methods defined outside the program's own classes (the same pass)
   struct RomObj {
     int kind;  // 0 Array, 1 Hash (keys and values alternate in items), 2 String
     std::vector<RomItem> items;

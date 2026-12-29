@@ -38,6 +38,7 @@ private_constant, const_rom_chain, const_rom_objects, const_rom_strings, scoped_
 rterr/sclass_protected_call is the runtime's NoMethodError in mruby's wording (the pinned mruby does not check the
 visibility of a singleton method).
 sdef_send_cache and tenured_objects are CRuby's runs (the pinned mruby has no singleton_class).
+const_rom_strings_core_include is CRuby's run (the pinned mruby has no `include` at the top level).
 digest_sha256 and digest_program_defined are CRuby's run (the pinned mruby has no Digest and no require).
 scoped_included_class is CRuby's run (mruby does not find a nested class of an included module through A::Name).
 visibility_protected_inside is mruby 4.1's and CRuby's value: a protected method is callable with an explicit receiver
