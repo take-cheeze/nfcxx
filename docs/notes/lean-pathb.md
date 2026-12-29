@@ -1065,8 +1065,61 @@ under the new rule, byte for byte (before the dead lambdas are dropped, which re
 Fixtures: `runLamAppend` in `tests/lean-pathb/proofs`; `tests/lean-pathb/diff/Show.lean` builds its strings in the
 `do` block of `main` too.
 
-`repr` is still refused. `Std.Format` needs `++` at an instance that is neither String nor List (`Format.append`, in
-`Prod.repr` and `List.repr'`), and then the pretty printer itself: `Std.Format.prettyM` over `StateM` with a
-`MonadPrettyFormat` dictionary, whose `modify` the exporter does not recognize
-(`Std.Format.instMonadPrettyFormatStateMState._lam_0`). Either that code is lowered, or `Format.pretty` becomes a
-runtime helper that lays out groups and indentation exactly as Lean does. Neither is small.
+`repr` was still refused at this point; the next section lowers it.
+
+## `repr`: Lean's own `Std.Format` (2026-12-29)
+
+`repr x` is lowered: the exporter takes Lean's `Repr` instances, `Std.Format` and its pretty printer
+(`Std.Format.pretty`, `prettyM`, `be`, `spaceUptoLine`) like any other code of the library. Nothing of it is
+written again in C, so the text, the escapes of `Char` and `String`, and the places where a line is broken (width
+120, or the width given to `Format.pretty`) are Lean's. Six things stood in the way, none of them about `Format`:
+
+- **`modify f` applied to the state at once.** `pushOutput s := modify fun ⟨out, col⟩ => ..` is lifted to a function
+  that takes the state as its last parameter, so `modify` has three arguments there (instance, function, state)
+  where the exporter knew two (the action as a value). With the state it is a call of the same wrapper
+  (`__wrap_StateT.modify`) instead of a closure of it. This was the "malformed modify application".
+- **A `Monad` dictionary read by a callee.** `Std.Format.be` is generic (`[Monad m] [MonadPrettyFormat m]`) and
+  the compiler does not specialize it for `pretty`: it gets both dictionaries as values and projects `bind` and
+  `pure` out of the first. The exporter keeps no value for `StateT.instMonad`: where the monad is known, binds are
+  lowered directly, and the slot of the instance is never written. So the callee projected out of a dummy, and the
+  program stopped with "projection of a non-constructor". Now `callArg` looks at the callee's parameter: if its
+  type names `StateT`/`StateM`, the callee tracks it the same way and gets the dummy as before; if it does not (a
+  monad variable), the dictionary is built by `__dict.StateT.instMonad`, a function of the dump that returns the
+  structure in the shape the compiler gives it (`Monad` = (toApplicative, toBind), `Applicative` = (toFunctor,
+  toPure, toSeq, toSeqLeft, toSeqRight), `Functor` = (map, mapConst); a class with one method is that method).
+  Its seven functions are `StateT.map`, `StateT.pure`, `StateT.bind` over `Id` and the defaults of `Applicative`,
+  written in the dump like the wrappers `__wrap_StateT.bind` and `__wrap_StateT.pure` that were there. The
+  `Applicative`, `Functor`, `bind` or `pure` of such a monad, passed on to a generic callee, are fields of the same
+  structure. The `MonadPrettyFormat` dictionary needed nothing: it is an ordinary structure of closures.
+  Functions that know their monad are emitted as before: the dumps of `lean/Arith`, `lean/Autograd` and
+  `lean/Vision` differ only in the indices of the wrappers that follow the eight new functions.
+- **`++` at an instance that is a value.** `Append` has one method, so an instance is its `append` function:
+  `a ++ b` at `Std.Format.instAppend`, at an instance of the program or at an instance parameter is an `apply` of
+  that value, and `++` as a function is the value itself. String and List keep their helpers.
+- **`==` and `!=` on `String.Pos`** (`p != s.endPos` in `spaceUptoLine`): `instDecidableEqPos` is the Nat equality
+  of the byte indices.
+- **A callee with a unit constant inlined into an `(unboxed)` function** (`lean_lower`): the raw twin of an
+  unboxed function has no form for a constant that is not a Nat and refuses the dump, and the small-call inliner
+  copied `pure ()` into one. Such a callee stays a call there (the twin runs it boxed). A dump that itself has
+  such a constant in an unboxed function is still refused (`lower/err/ub_bool`).
+- **Lifted lambdas of a generic imported definition.** `instReprTupleOfRepr` is compiled with its instances as
+  parameters (`compileKeepInst`), in both exports; the second time the compiler reuses the lambdas it lifted the
+  first time and does not return them, and what `compileKeepInst` had returned was not remembered. It is put in
+  the lambda cache now, and lambdas of the `_redArg` form are taken from it too.
+
+What is not covered: `repr` of a `Float` (refused at export, `UInt64.toFloat`); `Id.instMonad` handed to a generic
+callee still has no value (no program here does it; it would stop at run time with the same projection message,
+not at export); and a `Format` with tags or `fill` groups is lowered like the rest but no fixture prints one.
+
+Fixtures: `tests/lean-pathb/diff/Show.lean` prints `repr` of Nat (also a bignum), Int (negative too), Bool, Unit,
+Char and String with escapes and non-ASCII, Option, pairs and triples, lists (short, nested, and long enough to be
+broken), an Array, an enumeration, nested structures and inductive types with `deriving Repr`, `reprPrec`,
+`reprArg`, and `Format.pretty` at widths 40 and 30, and is compared with `lean --run` on three arguments; in
+`tests/lean-pathb/proofs`, `runGenericMonad` (a generic monadic function run in `StateM`, using `bind`, `pure`,
+`<$>`, `<*>`, `<*`, `*>` of the dictionary, and a `modify` applied to its state), `runAppendInst` (`++` at an
+instance of the program, applied and folded, and `==`/`!=` on positions) and `runRepr` (a hash of `repr` texts);
+`tests/lean-pathb/lower/unit_callee_in_unboxed.lcnf` for the inliner.
+
+Instructions (callgrind, same drivers and answers as above), before and after: autograd 1,160,173,358 and
+1,160,173,412; vision 11,504,595,746 and 11,504,598,513; arithmetic 7,451,351,874 and 7,451,349,852 (varied),
+4,681,873,539 and 4,681,871,512 (repeated).
