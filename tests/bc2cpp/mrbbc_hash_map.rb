@@ -1,5 +1,5 @@
 #!/usr/bin/env ruby
-# Hash#map with a block: the block gets each [key, value] pair and the value is an Array of the results. Compiled through
+# Hash#map with a block (the block gets each [key, value] pair and the value is an Array of the results) and Bignum keys. Compiled through
 # mrbbc and compared with CRuby's stdout and exit status (tests/mrbbc/hash_map).
 require 'open3'
 require 'rbconfig'
@@ -9,7 +9,7 @@ require_relative '../../bc2cpp/tools/script_world/mrbbc_build'
 root = File.expand_path('../..', __dir__)
 program = File.join(root, 'tests/mrbbc/hash_map/program.rb')
 entry = File.join(root, 'tests/mrbbc/hash_map/entry.rb')
-probes = %w[joined pairs empty single]
+probes = %w[joined pairs empty single bigkey]
 checks = 0
 Dir.mktmpdir('mrbbc-hash-map') do |dir|
   reference = File.join(dir, 'reference.rb')

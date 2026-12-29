@@ -107,7 +107,7 @@ if [ "${NFCXX_FORWARD:-on}" = on ]; then
   "${RUBY:-ruby}" "$root/scripts/pathb-ir-opt.rb" --forward "$absout.dev.ir" > "$absout.dev.fwd.ir" && mv "$absout.dev.fwd.ir" "$absout.dev.ir"
 fi
 rc=0
-# the SPIR-V emitter: scripts/spirv-emit.rb (NFCXX_SPIRV_EMITTER picks the Ruby script, its C++ port, or both compared)
+# the SPIR-V emitter: scripts/spirv-emit.rb (scripts/pathb-spirv-emit.rb, natively when built)
 if [ $backend = vulkan ]; then
   "$root/scripts/spirv-emit.rb" ${emitopts[@]+"${emitopts[@]}"} --manifest="$absout.man" "$absout.dev.ir" > "$absout.spv" || rc=$?
 elif [ $backend = opencl ] || [ $backend = level-zero ]; then
