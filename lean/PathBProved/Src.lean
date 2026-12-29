@@ -2,13 +2,13 @@ import PathBProved.IR
 
 /-!
 The source of the proved lowering: Lean's compiled code (LCNF, after `Lean.Compiler.LCNF.compile`) for the
-first-order fragment, as data, and what it means.
+fragment, as data, and what it means.
 
 It is LCNF and not Lean terms because that is what the exporter lowers: a function body is a tree of `let`s that ends
-in a `return` or a `cases`. `LeanPathB/Proved.lean` reads a `Lean.Compiler.LCNF.Decl` into this form (and refuses
+in a `return`, a `cases` or a jump to a join point. `LeanPathB/Proved.lean` reads a `Lean.Compiler.LCNF.Decl` into this form (and refuses
 whatever does not fit).
 
-Values are those of the dump (`PathBProved.Val`): a number, a constructor with its fields, a closure. A `Bool` is 0
+Values are those of the dump (`PathBProved.Val`): a number, a constructor with its fields, a closure, a string. A `Bool` is 0
 or 1, and so is a `Decidable`; a constructor without fields is its index. A variable is a number; a function's
 parameters are 0, 1, ...
 -/

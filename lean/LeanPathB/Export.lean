@@ -3176,7 +3176,7 @@ partial def exportLeanPathB (names : Array Name) (out : System.FilePath) (attemp
     | some d =>
       try
         let r ← (emitFun calls (fun i => (instTable[(d.name, i)]?).join) d).run {}
-        -- A function of the first-order Nat/Bool fragment is written by the proved lowering (LeanPathB/Proved.lean).
+        -- A function of the fragment of the proved lowering is written by it (LeanPathB/Proved.lean).
         forms := forms.push (← Proved.viaProved calls (unit.decls[·]?) d r.1)
       catch e =>
         throwError "in {m}: {e.toMessageData}"

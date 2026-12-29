@@ -6,7 +6,8 @@ The lowering of the fragment, as a plain function: `Src.Code` to the operations 
 It allocates slots the way `Export.lean` does: a `let` takes the next free slot, an alias takes none, `Nat.succ a`
 takes one for the constant 1 and then one for the result, the `Nat.succ p` arm of a `cases` takes the slot of `p`
 before its body and the slot of the constant 1 after it, an arm of a `cases` on an inductive type takes the slots of
-its fields before its body, and the slot of the constructor index comes after all the arms. The one difference is
+its fields before its body, and the slot of the constructor index comes after all the arms; a join point takes the
+slots of its parameters, then come the code it is in scope of, its label and its body. The one difference is
 that a variable is looked up in the bindings that are in scope, where the exporter keeps one table for the whole
 function: the two agree when every binder of the function is a different variable, which LCNF guarantees and
 `LeanPathB/Proved.lean` checks.

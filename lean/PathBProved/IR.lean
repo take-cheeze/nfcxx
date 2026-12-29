@@ -1,6 +1,6 @@
 /-!
 The dump the Lean front end writes (`lean/LeanPathB/Export.lean`, read by `tools/lean/lean_lower.cpp`), for the
-first-order fragment: its syntax as data, the text it is written as, and what it means.
+fragment of the proved lowering: its syntax as data, the text it is written as, and what it means.
 
 The meaning here is a definition, not a theorem about `lean_lower.cpp`: it says what the lowering, the code
 generator and the runtime are trusted to implement. It is deliberately narrow. A slot holds a value or nothing;
@@ -9,12 +9,17 @@ no matching arm, `(unreachable)`, arithmetic on anything but numbers, a field a 
 the wrong number of arguments. So a result `some v` is only ever given to a run that reads what was written, and
 every arm of which ends in a `return`.
 
-A value is a tree: a natural number of any size, a constructor with its fields, or a closure. A constructor without
-fields is the number of its index, as the runtime has it. Nothing is said about where a value lives: the dump of this
-fragment has no reference counts and no updates in place (the lowering adds the counts), so sharing cannot be seen.
+A value is a tree: a natural number of any size, a constructor with its fields, a closure, or a string. A constructor
+without fields is the number of its index, as the runtime has it. Nothing is said about where a value lives. The dump
+has no reference counts: the lowering adds them, and the runtime updates a string or an array in place when the
+count says nothing else holds it. Here a helper of the runtime is a function of the values it is given, so that such
+an update cannot be seen is part of what the lowering and the runtime are trusted for.
 
-Functions outside the fragment are not modelled. A call to one is given its result by `ext`, a parameter of
-everything below: the statements hold for every `ext`.
+A join point is a label: `(goto L)` goes on with the operations after `(label L)`. `Op.jp` holds the operations
+before the label and those after it, and the meaning gives a `goto` the latter as a function of the slots.
+
+Two things are not modelled and are parameters of everything below, so the statements hold for every one of them:
+`ext`, what a function outside the fragment returns, and `prim`, what a helper of the runtime (`extern`) computes.
 -/
 
 namespace PathBProved

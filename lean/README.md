@@ -47,8 +47,9 @@ golden and command: `tests/lean-pathb/selfhost/run.sh` (docs/notes/lean-pathb.md
 
 ## A proved lowering (`PathBProved/`)
 
-The step from Lean's compiled code to the dump of the Lean front end, for functions on `Nat` and `Bool`: the lowering
-as a plain function, a meaning for both sides, and `compileProg_correct`. The exporter writes those functions with it.
+The step from Lean's compiled code to the dump of the Lean front end, for functions built from numbers, constructors
+and their fields, `cases`, join points, calls, string literals and some helpers of the runtime: the lowering as a
+plain function, a meaning for both sides, and `compileProg_correct`. The exporter writes those functions with it.
 What it says, what stays trusted and the test are in `docs/notes/lean-pathb.md`, "A proved lowering".
 
 ## Reorderings (`NfcxxIR/Poly.lean`)
