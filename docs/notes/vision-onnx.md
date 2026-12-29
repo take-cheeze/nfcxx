@@ -137,16 +137,17 @@ not see a file's metadata: a rotation, or a mark that the frames have the full r
 | counts of the pixels of each value | `histeq midequalizer histogram waveform vectorscope` |
 | the pixels' values written out | `datascope` |
 | deinterlacing down each column | `pp`, its deinterlacers only (see below) |
-| several images | `split hstack vstack xstack overlay blend lut2 maskedmin maskedmax maskedmerge maskedthreshold maskedclamp threshold limitdiff mix xmedian premultiply unpremultiply framepack` |
+| several images | `split hstack vstack xstack overlay blend lut2 maskedmin maskedmax maskedmerge maskedthreshold maskedclamp threshold limitdiff mix xmedian premultiply unpremultiply framepack remap` (maps in gray16le) |
 | one video into another | `xfade` (and `concat` of video, not counted) |
 | frames around each one | `tmix tmedian tblend tlut2 amplify atadenoise dedot tmidequalizer`, and for interlaced video `yadif bwdif w3fdif kerndeint phase` |
 | other numbers of frames | `framestep shuffleframes tile untile weave doubleweave separatefields tinterlace interlace telecine framerate` |
 | frames taken out, again or in another order | `trim` (by frame numbers) `tpad` (copies of the first or last frame) `loop reverse random` (with a seed) `select` (expressions of `n` that repeat) `interleave streamselect freezeframes` |
 | the frame's number or time, and the rate | `fade` `fps` `setpts` (`PTS`, `PTS-STARTPTS`, `N/FRAME_RATE/TB`) `deflicker` (the am, hm and qm means) |
-| what goes from frame to frame | `lagfun` |
+| what goes from frame to frame | `lagfun photosensitivity backgroundkey` |
+| what a measuring filter marks on the picture | `signalstats` with `out=` |
 | frames kept by what is in them | `mpdecimate decimate thumbnail` |
 
-That is 186 of the 301 video filters of ffmpeg 6.1.1 that run on the CPU (another 67 need a GPU or a device): 62%, on 17 of its pixel
+That is 190 of the 301 video filters of ffmpeg 6.1.1 that run on the CPU (another 67 need a GPU or a device): 63%, on 17 of its pixel
 formats. Some options are refused by name. All but the first row are written in Python after ffmpeg's C and assembly (`vision_filters.py`,
 `vision_ffmpeg_filters.py`; for warps, `geq` and what else is new with them `vision_filters_warp.py`, `vision_filters_geq.py`, `vision_ffmpeg_warp.py`; for noise and wavelets `vision_filters_denoise.py`, for `v360` `vision_filters_360.py`, their options in `vision_ffmpeg_denoise.py`; for alpha and the others of that batch `vision_filters_key.py`, `vision_ffmpeg_key.py`; for the last six rows `vision_filters_time.py`, `vision_ffmpeg_time.py`, and `vision_filters_content.py` for the choice of frames), in exact integers, or in float32 or double with the same operations in the same order: tested, not proved. The filters that count pixels are in `vision_filters_counts.py` and `vision_ffmpeg_counts.py`; their
 counts come from `ScatterElements` that adds. Refused: `histeq`'s antibanding (it draws numbers one pixel after the other); `histogram`'s
@@ -203,7 +204,7 @@ image; 6.1.1 aborts). `detelecine` of 6.1.1 hands on frames that are its own mem
 writes again for the next one, so its output differs from run to run. `vibrance` and `colorlevels` of 6.1.1 step through rows wrongly on several threads when they cannot work in place;
 the models are what one thread gives. Parts of `pseudocolor` on subsampled formats start at a row of the
 other plane that is not theirs when the number of threads does not divide the height. Not there: what depends on
-what the filter made before in a way that needs a loop over the pixels (`hqdn3d`), `estdif`, modes that choose by looking at the picture (`phase=A`), recursive float filters (`gblur`, whose x86 passes of 6.1.1 use fused multiply-add and, with SSE4, another order of
+what the filter made before in a way that needs a loop over the pixels (`hqdn3d`; `estdif`, which carries the slope that it found along each line), modes that choose by looking at the picture (`phase=A`), recursive float filters (`gblur`, whose x86 passes of 6.1.1 use fused multiply-add and, with SSE4, another order of
 the arithmetic, so they do not give what the C gives), and `deblock`: where one
 row of an edge does not fit its limits, 6.1.1 looks at that row again and again and leaves the rows below it, so each block depends on all above it.
 `chromakey` is, like `pseudocolor`, what one filter thread gives: behind the frame's edge it takes what its thread had last.
@@ -220,7 +221,7 @@ luma's size, and aborts. Another build of 6.1.1 was seen to round differently (b
 `smartblur` and `sab` blur through swscale (the same columns as `scale`: a 16-bit product each, but the last two rows in C), so they need an x86 build
 of ffmpeg with its assembly; one built with `--disable-x86asm` writes wrong pixels for `smartblur`, not the ones the model gives. `smartblur` and `sab` refuse a plane smaller than a filter. `removelogo`
 takes its mask only as a binary PGM of the frame's size, and even frame sizes: 6.1.1 leaves a chroma column or row of odd ones unwritten.
-Filters that only measure (`blackdetect`, `cropdetect`, `signalstats`, ...) are not counted and not accepted: what they are for is not in the pixels.
+Filters that only measure (`blackdetect`, `cropdetect`, `signalstats` without `out=`, ...) are not counted and not accepted: what they are for is not in the pixels.
 
 Milliseconds for a 1080p frame on one thread, against the filter in stock 6.1.1 on one thread (its time less that of `null`; one run each, on a
 shared machine). Filters that ffmpeg has only in C gain most; against its hand-written SSE2 of `removegrain` the search for the closest pixel loses:
@@ -369,12 +370,14 @@ model has the planes of each as its own inputs (`x0`..., `u0`...), and its prope
 `vision_ffmpeg.synced`): what `framesync.c` makes of `overlay`, `blend`, the stacks, `lut2`, the `masked...` filters, `mix`
 and the others of that kind (as long as the longest video with the last frame of each again, or with `shortest=1` as long as the
 shortest; `mergeplanes` and `threshold` end with the first that does, `displace` with the first video, and `premultiply` is refused if
-that ends first), the frames that `xfade` takes while it goes from one video to the other (54 of its 58 named transitions; refused: `custom`,
-`hblur`, `zoomin`, `fadefast`, `fadeslow`, and `slideleft`, `slideup`, `revealleft` and `revealup` when the offset is a whole number
+that ends first), `framepack` and `streamselect` up to the end of the shortest, `remap` as long as its first input (its maps are
+videos in gray16le, of which the model reads the bytes; its source must be the first input), the frames that `xfade` takes while it
+goes from one video to the other (57 of its 58 named transitions; refused: `custom`, an expression, and `slideleft`, `slideup`, `revealleft` and `revealup` when the offset is a whole number
 of frames, for their first frame then reads memory beside the picture), the two halves of `concat` (two videos, no sound), and the
 `replace` of `freezeframes`. All videos must be at equal times of one rate and time base, or be a single picture. Refused too: a
 filter over time or one that counts the frames anywhere in such a graph, `eof_action=pass`, `repeatlast=0`, two ways of
-putting frames together in one graph, `framepack`, `scale2ref` and `streamselect` of two videos. `remap` is not there.
+putting frames together in one graph. `scale2ref` of two videos puts no frames
+together: each of its two results is of one of them.
 
 1920x1080, 200 frames of H.264, 4 cores, seconds; the container's own ffmpeg 6.1.1, best of 2. The second number has the start of the
 script, the two probes and the C compiler in it, 1 to 4 s for any length:
