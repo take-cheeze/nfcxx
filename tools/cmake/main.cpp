@@ -2,6 +2,7 @@
 //   nfcmake [-S src] [-B build] [-D var[:type]=value] ... | <path>    configure and generate (Ninja only)
 //   nfcmake --build <dir>     nfcmake --install <dir>     nfcmake -E <command>     nfcmake -P <script>
 // What it does not do is refused, not ignored.
+#include <algorithm>
 #include <cctype>
 #include <fnmatch.h>
 #include <sys/stat.h>
@@ -26,6 +27,7 @@
 
 #include "nfcast_cmake.hpp"
 #include "nfcast_cmake_impl.hpp"
+#include "presets.hpp"
 
 namespace fs = std::filesystem;
 using nfcast::cmake::State;
@@ -310,6 +312,9 @@ void write_cache(State& S, const std::string& bin, const std::string& src) {
   std::string text = "# This is the CMakeCache file, written by nfcast-cmake (nfcxx cmake).\n\n";
   for (const auto& [name, e] : cache) {
     if (name == "__ASM_ENABLED" || e.value.find('\n') != std::string::npos) continue;  // set again by every configure
+    const auto advanced = e.props.find("ADVANCED");
+    if (advanced != e.props.end() && State::is_true(advanced->second) && !cache.count(name + "-ADVANCED"))
+      text += "//ADVANCED property for variable: " + name + "\n" + name + "-ADVANCED:INTERNAL=1\n";
     if (!e.doc.empty()) {
       std::string doc = e.doc;
       for (char& c : doc)
@@ -317,7 +322,9 @@ void write_cache(State& S, const std::string& bin, const std::string& src) {
       text += "//" + doc + "\n";
     }
     const bool quote = !e.value.empty() && (std::isspace(static_cast<unsigned char>(e.value.front())) || std::isspace(static_cast<unsigned char>(e.value.back())));
-    text += (name.find(':') == std::string::npos ? name : "\"" + name + "\"") + ":" + (e.type.empty() ? "STRING" : e.type) + "=" +
+    // project() declares CMAKE_BUILD_TYPE, so one given with -D becomes a STRING
+    const std::string type = name == "CMAKE_BUILD_TYPE" && e.type == "UNINITIALIZED" ? "STRING" : e.type;
+    text += (name.find(':') == std::string::npos ? name : "\"" + name + "\"") + ":" + (type.empty() ? "STRING" : type) + "=" +
             (quote ? "'" + e.value + "'" : e.value) + "\n";
   }
   fs::create_directories(bin);
@@ -381,9 +388,14 @@ int configure(const Config& c) {
   };
   for (const Entry& e : old) S.set_cache(e.name, e.value, e.type, e.doc);
   auto& cache = S.impl()->cache;
+  for (const Entry& e : old)
+    if (e.name.size() > 9 && e.name.compare(e.name.size() - 9, 9, "-ADVANCED") == 0) {
+      if (auto it = cache.find(e.name.substr(0, e.name.size() - 9)); it != cache.end()) it->second.props["ADVANCED"] = e.value;
+      cache.erase(e.name);
+    }
   for (const Define& d : c.defines) {
     if (!d.unset) {
-      S.set_cache(d.name, d.value, d.type);
+      S.set_cache(d.name, d.value, d.type, "No help, variable specified on the command line.");
       continue;
     }
     for (auto it = cache.begin(); it != cache.end();)
@@ -456,9 +468,45 @@ int configure(const Config& c) {
   return 0;
 }
 
+// -L, -LA, -LH, -LAH: the cache after configuring (-N: without), one "NAME:TYPE=value" a line, sorted.
+void list_cache(const std::string& bin, bool all, bool help) {
+  std::vector<Entry> cache = read_cache(bin + "/CMakeCache.txt");
+  if (cache.empty()) fail("could not load cache: " + bin + "/CMakeCache.txt");
+  std::set<std::string> advanced;
+  for (const Entry& e : cache)
+    if (e.name.size() > 9 && e.name.compare(e.name.size() - 9, 9, "-ADVANCED") == 0 && State::is_true(e.value))
+      advanced.insert(e.name.substr(0, e.name.size() - 9));
+  std::sort(cache.begin(), cache.end(), [](const Entry& x, const Entry& y) { return x.name < y.name; });
+  std::printf("-- Cache values\n");
+  for (const Entry& e : cache) {
+    // the compilers are advanced in CMake (its modules mark them)
+    const bool compiler = e.type == "FILEPATH" && starts(e.name, "CMAKE_") && e.name.size() > 9 && e.name.compare(e.name.size() - 9, 9, "_COMPILER") == 0;
+    if (e.type == "INTERNAL" || e.type == "STATIC" || e.type == "UNINITIALIZED" || (!all && (compiler || advanced.count(e.name)))) continue;
+    if (help) std::printf("// %s\n", e.doc.c_str());
+    std::printf("%s:%s=%s\n", e.name.c_str(), e.type.c_str(), e.value.c_str());
+    if (help) std::printf("\n");
+  }
+}
+
+void set_environment(const nfpresets::Preset& p) {
+  for (const auto& [name, value] : p.environment) setenv(name.c_str(), value.c_str(), 1);
+}
+
+void list_presets(const std::string& src, const std::string& kind) {
+  std::printf("Available %s presets:\n\n", kind.c_str());
+  const auto all = nfpresets::list(src, kind);
+  std::size_t width = 0;
+  for (const auto& [name, shown] : all) width = std::max(width, name.size());
+  for (const auto& [name, shown] : all) {
+    if (shown.empty()) std::printf("  \"%s\"\n", name.c_str());
+    else std::printf("  \"%s\"%*s - %s\n", name.c_str(), static_cast<int>(width - name.size()), "", shown.c_str());
+  }
+}
+
 int configure_mode(const Args& a) {
   Config c;
-  std::string src, bin, path;
+  std::string src, bin, path, preset;
+  bool view_only = false, listing = false, list_all = false, list_help = false, presets_listed = false;
   for (std::size_t k = 0; k < a.size(); ++k) {
     const std::string& s = a[k];
     // "-X value" and "-Xvalue"
@@ -477,13 +525,47 @@ int configure_mode(const Args& a) {
     } else if (s == "--toolchain") c.toolchain = value(s.size());
     else if (s == "--install-prefix") c.defines.push_back(Define{"CMAKE_INSTALL_PREFIX", "PATH", absolute(value(s.size()))});
     else if (s == "--fresh") c.fresh = true;
+    else if (s == "--preset") preset = value(s.size());
+    else if (starts(s, "--preset=")) preset = s.substr(9);
+    else if (s == "--list-presets" || s == "--list-presets=configure") presets_listed = true;
+    else if (s == "-N") view_only = true;
+    else if (s == "-L" || s == "-LA" || s == "-LH" || s == "-LAH")
+      listing = true, list_all = list_all || s.find('A') != std::string::npos, list_help = list_help || s.find('H') != std::string::npos;
     else if (s == "--regenerate-during-build") continue;  // the rule that configures again passes it
     else if (s == "--no-warn-unused-cli" || starts(s, "-Wno-") || s == "-Wdev" || s == "-Wdeprecated") {
     } else if (starts(s, "-")) fail("unknown option " + s);
     else if (path.empty()) path = s;
     else fail("more than one path: " + path + " and " + s);
   }
-  if (const char* g = std::getenv("CMAKE_GENERATOR"); g && *g && std::strcmp(g, "Ninja") != 0)
+  if (presets_listed || !preset.empty()) {
+    const std::string from = absolute(!src.empty() ? src : !path.empty() ? path : ".");
+    if (presets_listed) {
+      list_presets(from, "configure");
+      return 0;
+    }
+    nfpresets::Preset p;
+    try {
+      p = nfpresets::load(from, "configure", preset);
+    } catch (const nfpresets::Unusable& u) {
+      std::fprintf(stderr, "CMake Error: %s\n", u.message.c_str());
+      if (u.list_presets) list_presets(from, "configure");
+      return 1;
+    }
+    if (const std::string g = p.get("generator"); !g.empty() && g != "Ninja")
+      fail("Could not create named generator " + g + ": only Ninja is supported.");
+    set_environment(p);
+    src = from, path.clear();
+    if (bin.empty()) bin = p.get("binaryDir");
+    if (bin.empty()) fail("Invalid preset: \"" + preset + "\" has no binaryDir");
+    if (bin[0] != '/') bin = from + "/" + bin;
+    // the command line's -D and -U come after the preset's, so they win
+    std::vector<Define> first;
+    for (const auto& [name, v] : p.cache) first.push_back(Define{name, v.first.empty() ? "UNINITIALIZED" : v.first, v.second});
+    c.defines.insert(c.defines.begin(), first.begin(), first.end());
+    if (c.toolchain.empty()) c.toolchain = p.get("toolchainFile");
+    if (const std::string d = p.get("installDir"); !d.empty())
+      c.defines.insert(c.defines.begin(), Define{"CMAKE_INSTALL_PREFIX", "PATH", d});
+  } else if (const char* g = std::getenv("CMAKE_GENERATOR"); g && *g && std::strcmp(g, "Ninja") != 0)
     fail(std::string("CMAKE_GENERATOR is ") + g + ": only Ninja is supported.");
   if (!path.empty()) {  // a build directory (it has a cache), else a source directory
     const std::string p = absolute(path);
@@ -500,7 +582,9 @@ int configure_mode(const Args& a) {
   c.bin = absolute(bin);
   if (src.empty()) src = cached(read_cache(c.bin + "/CMakeCache.txt"), "CMAKE_HOME_DIRECTORY");
   c.src = absolute(src.empty() ? "." : src);
-  return configure(c);
+  const int status = view_only ? 0 : configure(c);
+  if (status == 0 && listing) list_cache(c.bin, list_all, list_help);
+  return status;
 }
 
 // ---- -P --------------------------------------------------------------------------------------------------------------
@@ -527,7 +611,45 @@ int script_mode(const Args& all, std::size_t at) {
 }
 
 // ---- --build, --install ----------------------------------------------------------------------------------------------
-int build_mode(const Args& a) {
+int build_mode(const Args& all_args) {
+  Args a = all_args;
+  // --preset: the build directory, targets and jobs of a build preset; what the command line says comes after
+  std::string preset;
+  bool presets_listed = false;
+  for (std::size_t k = 0; k < a.size() && a[k] != "--";) {
+    if (a[k] == "--preset" && k + 1 < a.size()) preset = a[k + 1], a.erase(a.begin() + static_cast<long>(k), a.begin() + static_cast<long>(k) + 2);
+    else if (starts(a[k], "--preset=")) preset = a[k].substr(9), a.erase(a.begin() + static_cast<long>(k));
+    else if (a[k] == "--list-presets") presets_listed = true, a.erase(a.begin() + static_cast<long>(k));
+    else ++k;
+  }
+  if (presets_listed) {
+    list_presets(absolute("."), "build");
+    return 0;
+  }
+  if (!preset.empty()) {
+    const nfpresets::Preset p = nfpresets::load(absolute("."), "build", preset);
+    set_environment(p);
+    Args from;
+    const bool dir_given = !a.empty() && a[0][0] != '-';
+    if (!dir_given) {
+      if (p.get("binaryDir").empty()) fail("Invalid preset: \"" + preset + "\" has no configurePreset with a binaryDir");
+      from.push_back(p.get("binaryDir"));
+    } else
+      from.push_back(a[0]), a.erase(a.begin());
+    if (const std::string t = p.get("targets"); !t.empty()) {
+      from.push_back("--target");
+      for (const std::string& one : State::split_list(t)) from.push_back(one);
+    }
+    if (const std::string j = p.get("jobs"); !j.empty()) from.push_back("-j" + j);
+    if (p.get("verbose") == "TRUE") from.push_back("-v");
+    if (p.get("cleanFirst") == "TRUE") from.push_back("--clean-first");
+    from.insert(from.end(), a.begin(), a.end());
+    if (const std::string n = p.get("nativeToolOptions"); !n.empty()) {
+      if (std::find(from.begin(), from.end(), "--") == from.end()) from.push_back("--");
+      for (const std::string& one : State::split_list(n)) from.push_back(one);
+    }
+    a = from;
+  }
   if (a.empty()) fail("--build needs a directory");
   const std::string dir = a[0];
   const std::vector<Entry> cache = read_cache(dir + "/CMakeCache.txt");
@@ -629,6 +751,12 @@ int main(int argc, char** argv) {
     for (std::size_t k = 0; k < a.size(); ++k)
       if (a[k] == "-P") return script_mode(a, k);
     return configure_mode(a);
+  } catch (const nfpresets::Unusable& u) {
+    std::fprintf(stderr, "CMake Error: %s\n", u.message.c_str());
+    return 1;
+  } catch (const std::string& why) {  // presets
+    std::fprintf(stderr, "CMake Error: %s\n", why.c_str());
+    return 1;
   } catch (const Error& e) {
     std::fprintf(stderr, "CMake Error: %s\n", e.message.c_str());
   } catch (const fs::filesystem_error& e) {

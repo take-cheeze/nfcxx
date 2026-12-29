@@ -16,6 +16,12 @@
 #include <strings.h>
 #undef index
 
+#ifndef NFCXX_SYCL_CACHED_HEAP
+#define NFCXX_SYCL_CACHED_HEAP  // the host reads kernels' results out of the heap (rt_vulkan.hpp)
+#endif
+#ifndef NFCXX_SYCL_DEVICE_DATA
+#define NFCXX_SYCL_DEVICE_DATA  // views' and arrays' data in device memory (rt_vulkan.hpp)
+#endif
 #include <sycl/sycl.hpp>
 
 #include <algorithm>
@@ -338,7 +344,7 @@ namespace details {
 
 struct source {
   char *host = nullptr;      // the program's memory, or `owned_mem`
-  char *dev = nullptr;       // USM shadow: what kernels address
+  char *dev = nullptr;       // the shadow kernels address: device memory, which the host does not follow (or USM)
   size_t bytes = 0;
   bool owned = false;        // no program memory under it: nothing to write back when it dies
   bool host_valid = true;    // the host copy has the latest data
@@ -358,9 +364,47 @@ inline runtime &rt() { static runtime *r = new runtime; return *r; }
 inline bool &in_kernel() { static thread_local bool b = false; return b; }
 inline sycl::device accelerator_device() { return rt().queue.get_device(); }
 
+// The memory of the shadows. A backend without device memory of its own takes USM, which the host copies directly.
+inline char *device_new(size_t bytes) {
+#ifdef NFCXX_SYCL_VULKAN
+  return static_cast<char *>(sycl::detail::backend_device_alloc(bytes));
+#else
+  return static_cast<char *>(sycl::malloc_shared(bytes ? bytes : 1, rt().queue));
+#endif
+}
+inline void device_delete(char *p) {
+#ifdef NFCXX_SYCL_VULKAN
+  sycl::detail::backend_device_free(p);
+#else
+  sycl::free(p, rt().queue);
+#endif
+}
+inline void to_device(char *dev, const void *host, size_t bytes) {
+#ifdef NFCXX_SYCL_VULKAN
+  sycl::detail::backend_device_write(dev, host, bytes);
+#else
+  std::memcpy(dev, host, bytes);
+#endif
+}
+// a mirror, which only the launch that follows reads
+inline void to_device_at_launch(char *dev, const void *host, size_t bytes) {
+#ifdef NFCXX_SYCL_VULKAN
+  sycl::detail::backend_device_write_at_launch(dev, host, bytes);
+#else
+  std::memcpy(dev, host, bytes);
+#endif
+}
+inline void from_device(void *host, const char *dev, size_t bytes) {
+#ifdef NFCXX_SYCL_VULKAN
+  sycl::detail::backend_device_read(host, dev, bytes);
+#else
+  std::memcpy(host, dev, bytes);
+#endif
+}
+
 inline void download(source *s) {
   if (!s->host_valid) {
-    std::memcpy(s->host, s->dev, s->bytes);
+    from_device(s->host, s->dev, s->bytes);
     s->host_valid = true;
   }
 }
@@ -376,7 +420,7 @@ inline source *new_source(void *host, size_t bytes) {
     s->owned_mem.resize(bytes);
     s->host = s->owned_mem.data();
   }
-  s->dev = static_cast<char *>(sycl::malloc_shared(bytes ? bytes : 1, r.queue));
+  s->dev = device_new(bytes);
   if (!s->dev) throw out_of_memory("amp: out of accelerator memory");
   r.sources.push_back(s);
   return s;
@@ -415,7 +459,7 @@ inline void release(source *s) {
   if (--s->refs) return;
   if (!s->owned) download(s);
   r.sources.erase(std::find(r.sources.begin(), r.sources.end(), s));
-  sycl::free(s->dev, r.queue);
+  device_delete(s->dev);
   delete s;
 }
 
@@ -445,10 +489,10 @@ class launch {
         for (const auto &c : copies)
           if (c.first == a.first) copy = c.second;
         if (!copy) {
-          copy = static_cast<char *>(sycl::malloc_shared(a.second, r.queue));
+          copy = device_new(a.second);
           if (!copy) throw out_of_memory("amp: out of accelerator memory");
           mirrors_.push_back(copy);
-          std::memcpy(copy, a.first, a.second);
+          pending_.push_back({copy, a});
           copies.push_back({a.first, copy});
           scan(a.first, a.second);
         }
@@ -457,10 +501,11 @@ class launch {
         break;
       }
     }
+    for (const auto &m : pending_) to_device_at_launch(m.first, m.second.first, m.second.second);
     scan(bytes, size);
     for (source *s : used_) {
       if (!s->dev_valid) {
-        std::memcpy(s->dev, s->host, s->bytes);
+        to_device(s->dev, s->host, s->bytes);
         s->dev_valid = true;
       }
       s->host_valid = false;
@@ -468,12 +513,13 @@ class launch {
   }
   launch(const launch &) = delete;
   ~launch() {
-    for (char *m : mirrors_) sycl::free(m, rt().queue);
+    for (char *m : mirrors_) device_delete(m);
   }
 
  private:
   std::vector<source *> used_;
   std::vector<char *> mirrors_;
+  std::vector<std::pair<char *, std::pair<const char *, size_t>>> pending_;  // a mirror, and the object it copies
   void scan(const char *bytes, size_t size) {
     for (size_t off = 0; off + sizeof(char *) <= size; off += sizeof(char *)) {
       char *p;

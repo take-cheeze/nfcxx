@@ -20,3 +20,10 @@ __attribute__((constructor(101))) static void set_tp(void)
 		__asm__ volatile("mv tp, %0" : : "r"(block));
 	}
 }
+
+/* (xPack's newlib leaves the system's part of getentropy to the program, and libstdc++ asks for it: std::random_device) */
+__attribute__((weak)) int _getentropy(void *buf, size_t n)
+{
+	(void)buf, (void)n;
+	return -1;
+}

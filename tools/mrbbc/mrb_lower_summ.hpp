@@ -108,7 +108,7 @@ bool only_core(const Shared &sh, const std::string &name) {
 // hold it. A register of a frame that a block reads or writes, a rescue, and an instruction that is not listed are kUseOther.
 unsigned scan_param(Shared &sh, const mrb::Irep &body, unsigned r) {
   if (!body.catches.empty() || sh.pruned.count(&body) != 0) return kUseOther;
-  const std::vector<mrb::Insn> insns = decode_lowered(body);
+  const std::vector<mrb::Insn> &insns = decode_lowered(body);
   const std::size_t n = insns.size();
   std::set<unsigned> shared;  // the registers that a block of the body names
   std::vector<std::pair<const mrb::Irep *, unsigned>> todo;

@@ -248,6 +248,16 @@ void lambda_function_name(const TokenPass &pass, const std::map<std::string, Mac
     const size_t end = find_matching(toks, k);
     for (size_t b = k + 1; end != std::string::npos && b < end; ++b) {
       std::string what = toks[b].text;
+      /* A local class in the lambda has functions of its own. */
+      if (what == "class" || what == "struct" || what == "union") {
+        size_t o = b + 1;
+        while (o < end && toks[o].text != "{" && toks[o].text != ";" && toks[o].text != ")") ++o;
+        if (o < end && toks[o].text == "{") {
+          const size_t c = find_matching(toks, o);
+          if (c != std::string::npos) b = c;
+        }
+        continue;
+      }
       const auto m = named.find(what);
       if (m != named.end()) what = m->second;
       if ((what == "__func__" || what == "__FUNCTION__") && reported.insert(b).second) {
@@ -280,16 +290,31 @@ void suspicious_include(const TokenPass &pass) {
   });
 }
 
-void bad_signal(const TokenPass &pass) {
+void bad_signal(const TokenPass &pass, const std::map<std::string, Macro> &macros) {
   const char *const check = "bugprone-bad-signal-to-kill-thread";
   if (!pass.filter.is_enabled(check)) return;
   const std::vector<Tok> &toks = pass.toks;
   for (size_t i = 0; i + 1 < toks.size(); ++i) {
     if (!toks[i].is_id("pthread_kill") || toks[i + 1].kind != EDG_TOK_LPAREN) continue;
     const size_t close = find_matching(toks, i + 1);
-    if (close != std::string::npos && close > 1 && (toks[close - 1].is_id("SIGTERM") || toks[close - 1].text == "15") &&
-        toks[close - 2].text == ",") {
-      pass.report(toks[i], check, "thread should not be terminated by raising the 'SIGTERM' signal");
+    if (close == std::string::npos) continue;
+    size_t last = close - 1;
+    while (last > i + 2 && toks[last].kind == EDG_TOK_RPAREN) --last;
+    size_t comma = last - 1;
+    while (comma > i + 1 && toks[comma].kind == EDG_TOK_LPAREN) --comma;
+    if (toks[comma].text != ",") continue;
+    /* Follow `#define NAME OTHER` chains to what the argument expands to. */
+    std::string value = toks[last].text;
+    for (int depth = 0; depth < 8 && value != "SIGTERM" && value != "15"; ++depth) {
+      const auto m = macros.find(value);
+      if (m == macros.end()) break;
+      const std::vector<std::string> body = words(m->second.body);
+      if (body.size() != 1) break;
+      value = body[0];
+    }
+    if (value == "SIGTERM" || value == "15") {
+      const size_t at = i > 0 && toks[i - 1].kind == EDG_TOK_COLON_COLON ? i - 1 : i;
+      pass.report(toks[at], check, "thread should not be terminated by raising the 'SIGTERM' signal");
     }
   }
 }
@@ -360,7 +385,9 @@ void command_processor(const TokenPass &pass) {
     /* `system(NULL)` only asks whether there is a command processor */
     const std::string &a = toks[i + 2].text;
     if (i + 3 < toks.size() && toks[i + 3].text == ")" && (a == "0" || a == "NULL" || a == "nullptr")) continue;
-    pass.report(toks[i], "cert-env33-c", "calling '" + toks[i].text + "' uses a command processor");
+    size_t from = i;
+    if (from > 0 && toks[from - 1].text == "::") from -= from > 1 && toks[from - 2].is_id("std") ? 2 : 1;
+    pass.report(toks[from], "cert-env33-c", "calling '" + toks[i].text + "' uses a command processor");
   }
 }
 
@@ -370,7 +397,7 @@ void audit1_tokens(const TokenPass &pass) {
   multiple_statement(pass, macros);
   lambda_function_name(pass, macros);
   suspicious_include(pass);
-  bad_signal(pass);
+  bad_signal(pass, macros);
   todo(pass);
   make_pair(pass);
   command_processor(pass);

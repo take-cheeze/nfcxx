@@ -316,6 +316,7 @@ jobs:
               tests/qbe-as/run.sh
               tests/pathb-cg/cross.sh arm64
               tests/pathb-jit/all.sh
+              bash tests/pathb-fpatch/run.sh   # --patch-state: its arm64 assembler, flags and hidden-result thunks
               if [ "$GCC_BACKEND" = 1 ]; then NFCXX_BACKEND=gcc tests/run.sh; fi
               tests/lib/run.sh
               tests/target/run.sh
@@ -896,6 +897,8 @@ jobs:
             run: |
               sudo apt-get install -y -q spirv-tools libvulkan-dev mesa-vulkan-drivers
               scripts/setup-shokado.sh
+              # the SPIR-V emitter as a native program: the suites run it once per program
+              bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=pathb-spirv-emit
               [ -d "$HOME/.local/share/pw/node_modules/playwright" ] || npm install --prefix "$HOME/.local/share/pw" playwright
               # --with-deps runs apt-get update and stops on a failed source: drop the image's Microsoft ones, which answer 403
               sudo grep -lr packages.microsoft.com /etc/apt/sources.list.d | xargs -r sudo rm -f
@@ -941,6 +944,13 @@ jobs:
           # the runner has 4 cores and 16 GB, and the harness links with -flto, so do not oversubscribe it
           PATHB_JOBS: "4"
         run: scripts/setup-pathb.sh
+
+      # for the native SPIR-V emitter's build (the SYCL leg): the Gemfile's Prism
+      - uses: ruby/setup-ruby@v1
+        if: matrix.playwright
+        with:
+          ruby-version: "4.0"
+          bundler-cache: true
 
       - name: Restore Playwright Chromium cache
         if: matrix.playwright

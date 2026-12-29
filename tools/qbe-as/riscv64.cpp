@@ -13,6 +13,21 @@ const char *riscv_arch(bool rvc, bool rvv) {
 	return rvc ? "rv64i2p1_m2p0_a2p1_f2p2_d2p2_c2p0_zicsr2p0_zifencei2p0_zmmul1p0" : "rv64i2p0_m2p0_a2p0_f2p0_d2p0_zmmul1p0";
 }
 
+std::string riscv32_arch(unsigned used) {
+	std::string s = "rv32i2p1";
+	if (used & 1)
+		s += "_m2p0";
+	if (used & 2)
+		s += "_a2p1";
+	if (used & 12)
+		s += "_f2p2";
+	if (used & 8)
+		s += "_d2p2";
+	if (used & 12)
+		s += "_zicsr2p0";
+	return s + "_zifencei2p0";
+}
+
 bool riscv_relaxable(uint8_t type) { return type >= V_CALL && type <= V_TPREL_ADD; }
 
 uint32_t riscv_reloc(uint8_t type) {
@@ -327,6 +342,43 @@ struct Text { // the operands in the source, for Encoder
 	}
 };
 
+// RV32 reads the same table: what only RV64 has is refused, and li and the shifts by a number are those of 32 bits. True: done.
+bool riscv32(Text &in, std::string_view n, const Insn &x) {
+	const bool fp = n[0] == 'f' && n != "fence" && n != "fence.i" && n != "fence.tso";
+	if (n == "ld" || n == "sd" || n == "lwu" || n == "sext.w" || n == "negw" || n == "addw" || n == "addiw" || n == "subw" ||
+	    n == "sllw" || n == "srlw" || n == "sraw" || n == "slliw" || n == "srliw" || n == "sraiw" || n == "mulw" || n == "divw" ||
+	    n == "divuw" || n == "remw" || n == "remuw" || n == "fmv.x.d" || n == "fmv.d.x" || (fp && (n.find(".l.") != n.npos || n.find(".lu.") != n.npos)) ||
+	    (fp && n.size() > 2 && (n.substr(n.size() - 2) == ".l" || (n.size() > 3 && n.substr(n.size() - 3) == ".lu"))))
+		refuse("an instruction of RV64: " + std::string(n));
+	if (n.substr(0, 3) == "mul" || n.substr(0, 3) == "div" || n.substr(0, 3) == "rem")
+		in.as.used |= 1;
+	if (n.substr(0, 3) == "amo" || n.substr(0, 3) == "lr." || n.substr(0, 3) == "sc.")
+		in.as.used |= 2;
+	if (fp)
+		in.as.used |= n.find(".d") != n.npos || n == "fld" || n == "fsd" ? 8 : 4;
+	Encoder<Text> e(in);
+	if (x.form == F_LI) {
+		const uint32_t rd = e.reg();
+		in.comma();
+		const int64_t v = in.constant();
+		if (v < -(int64_t)0x80000000 || v > 0xffffffffll)
+			refuse("a constant of more than 32 bits");
+		const uint32_t w = (uint32_t)v, low = ((w & 0xfff) ^ 0x800) - 0x800, up = w - low;
+		if (up)
+			in.word(0x37 | rd << 7 | up);
+		if (low || !up)
+			in.word(0x13 | rd << 7 | (up ? rd : 0) << 15 | low << 20);
+		return true;
+	}
+	if (x.form == F_SH && x.size == 6) {
+		const uint32_t rd = e.reg(), a = e.next();
+		in.comma();
+		in.word(x.op | rd << 7 | a << 15 | Encoder<Text>::i(e.imm(0, 31)));
+		return true;
+	}
+	return false;
+}
+
 } // namespace
 
 int riscv_dwarf_register(std::string_view n) {
@@ -341,5 +393,7 @@ void Asm::riscv_instruction(std::string_view n) {
 	if (it->second.form >= F_VSET && !rvv)
 		refuse("a vector instruction without .option arch, +v: " + std::string(n));
 	Text in(*this, n);
+	if (arch == Arch::RISCV32 && riscv32(in, n, it->second))
+		return;
 	Encoder<Text>(in).run(it->second);
 }

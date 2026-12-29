@@ -3912,6 +3912,7 @@ end
       return false if Qbe.safe || !f.is_a?(Ref) || f.sigil != "&"
       return false unless ATOMIC_LOAD.include?(f.raw.delete('"')) && c.length == 5
       return false if Qbe.weak_order && !Qbe.xadd && !atomic_relaxed?(c[4])
+      return false if Qbe.rv32 && !atomic_relaxed?(c[4]) # RISC-V reorders: the call fences (be/nfcxx_atomic32.c)
 
       # A load is plain for every order (x86 loads are acquire), so a non-constant order (a std::atomic member function
       # emitted out of line, whose order is a parameter) is a plain load too, unless the order holds a call: the order is not
@@ -5170,12 +5171,12 @@ end
   # The helpers' text, emitted once in a module that has a volatile access: those of the operations the module uses.
   # (All of them would put SSE loads of float and double into every unit, which -mno-sse refuses.)
   def volatile_helpers(used)
-    loads = VOLATILE_LOADS.keys.select { |op_name| used.key?("ld " + op_name) && (csky || op_name == "loadl") }.flat_map do |op_name|
+    loads = VOLATILE_LOADS.keys.select { |op_name| used.key?("ld " + op_name) && (csky || rv32 || op_name == "loadl") }.flat_map do |op_name|
       cls = { "loads" => "s", "loadd" => "d" }.fetch(op_name, "l")
       ["function #{cls} $#{volatile_name("ld", op_name)}(#{kp} %p) {", "@start", "\t%v =#{cls} #{op_name} %p",
        "\tret %v", "}", ""]
     end
-    stores = VOLATILE_STORES.select { |op_name| used.key?("st " + op_name) && !(ptr32 && !csky && %w[stores stored].include?(op_name)) }.flat_map do |op_name|
+    stores = VOLATILE_STORES.select { |op_name| used.key?("st " + op_name) && !(ptr32 && !csky && !rv32 && %w[stores stored].include?(op_name)) }.flat_map do |op_name|
       cls = store_class(op_name)
       ["function $#{volatile_name("st", op_name)}(#{kp} %p, #{cls} %v) {", "@start", "\t#{op_name} %v, %p", "\tret", "}", ""]
     end

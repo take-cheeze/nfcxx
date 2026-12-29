@@ -2,14 +2,14 @@
 
 The idea is from [Clangwerk](https://github.com/bonninr/clangwerk) (`src/part.h`, `docs/how-it-works.md`): after an edit
 of a function body, compile only that function, and do the full rebuild later. `scripts/pathb-fpatch.rb` does this for
-one C++ unit on x86-64 Linux. `nfcxx` uses it for `--patch-state=DIR` (experimental, opt-in):
+one C++ unit on x86-64 and arm64 Linux. `nfcxx` uses it for `--patch-state=DIR` (experimental, opt-in):
 
     nfcxx --patch-state=DIR -c file.cpp -o file.o      # or NFCXX_PATCH_STATE=DIR
 
 It applies to Path B `-c` compiles of C++ sources; one DIR serves a whole build (the state is kept per source and output).
 The objects are unoptimised, and the compile cache is neither read nor written. The tool takes the front end's options
 (`-std`, `-I`, `-D`, `-U`, `-include`, `-isystem`, `-fno-exceptions`, `-fno-rtti` and the like); with a code generation
-option (`-fPIC`, `-mavx2`, ...), or whatever else it cannot do, `nfcxx` says so and builds as without the flag.
+option (`-mavx2`, ...), or whatever else it cannot do, `nfcxx` says so and builds as without the flag.
 `-O` flags are not passed on by the driver to Path B and do not turn patching off.
 
 Through the driver on an idle 4-core machine (`opt.cpp`, one function edited): 2.1 s, against 5.9 to 6.2 s for a normal
@@ -73,6 +73,32 @@ not explain is compiled). `tests/pathb-fpatch/run.sh` compares the patched line 
 On `opt.cpp` with `-g`: a normal build 6.9 s, the first with `--patch-state` 11.2 s, a same-line edit 2.2 s, and a line
 added at line 265 (163 functions move) 2.2 s (5.9 s when they were compiled again).
 
+## `-fPIC`
+
+Only the code generator differs (`pathb-ssa-build --pic`; the front end is run the same). The test links the patched
+object into a shared library with `-z text`.
+
+## Precompiled headers for the patch front end (measured, not used)
+
+On `opt.cpp`, cpfe takes 1.25 s for the IR: 0.17 s preprocessing alone, 0.83 s without IR output. EDG's automatic PCH
+(`--pch`) gives the same IR in 1.03 s. It saves 0.23 s of a 2.2 s rebuild for a 93 MB file per unit, and EDG judges a
+header's staleness by its time stamp, which would need a guard of its own. Not used; a `.h.gch` beside an `-include`
+header is still picked up as in any build.
+
+## A CMake Debug build
+
+`tools/pathb-cg` with `tools/qbe-as` (33 C++ files) as a CMake project, `nfcxx` as the compiler, `NFCXX_PATCH_STATE`
+set, Ninja on 4 cores; no unit fell back to a full build:
+
+| after | normal | with the state |
+|---|---|---|
+| clean build | 27.2 s | 28.8 s |
+| one function body edited | 6.0 s | 2.4 s |
+| lines added in one file | 6.2 s | 2.5 s |
+| a line added at the top of a header all files include | 19.3 s | 7.2 s |
+
+The linked program gave the same output as a normally built one on the three inputs tried.
+
 ## What is refused or handled
 
 | case | what happens |
@@ -87,7 +113,7 @@ added at line 265 (163 functions move) 2.2 s (5.9 s when they were compiled agai
 | changed linkage, an external function removed | full build |
 | `asm`, `section`, `constructor`, `destructor`, `alias` on a changed function | full build |
 | GNU vector types that need helpers | the tool stops |
-| sanitizers, `--profile`, `-fPIC`, other targets | not offered |
+| sanitizers, `--profile`, `-mavx2`, other targets | not offered |
 
 ## Closed world (mrbbc, bc2cpp)
 
@@ -105,7 +131,9 @@ data is built in full. The lowering itself must still run on the whole program e
   seen in the IR of the units tried.
 - Tested with the small unit of `tests/pathb-fpatch` (run results compared with g++), and on `opt.cpp` by comparing the
   symbol table of a patched object with a full build's. The patched `opt.o` was not run.
-- arm64 is not handled.
+- arm64 Linux: the host's flags and assembler, plain `char` renamed `unsigned_char` as `pathb-cc` does, and functions with
+  a hidden result (`NAME.nfcxxhid`, entered through a thunk) spliced under their own name. `tests/pathb-fpatch` passed in an
+  emulated arm64 Ubuntu 24.04 container (qemu); the times above are x86-64 only.
 
 ## The patched object linked and run
 

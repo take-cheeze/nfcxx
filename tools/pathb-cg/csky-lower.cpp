@@ -19,14 +19,17 @@ struct Soften {
   std::vector<Ins> out;
   std::vector<std::pair<Con, Ref>> tls;   // of this block
   int32_t loc = 0;
-  const bool fs;               // mips: floats of single precision stay
-  Soften(Module &mod, Fn &fn) : m(mod), f(fn), fs(mod.opt.mips) {}
+  const bool fs;               // floats of single precision stay: mips, and rv32 with an FPU
+  const bool fd;               // and those of double precision: rv32 ilp32d
+  Ref slot = 0;                // ilp32d: the 8 bytes through which a double's bits move to and from two words
+  Soften(Module &mod, Fn &fn) : m(mod), f(fn), fs(mod.opt.mips || mod.opt.flen), fd(mod.opt.flen == 64) {}
+  bool stays(uint8_t c) const { return (c == S && fs) || (c == D && fd); }
 
-  uint8_t word(uint8_t c) const { return c == S ? fs ? S : W : c == D ? L : c; }
+  uint8_t word(uint8_t c) const { return c == S ? fs ? S : W : c == D ? fd ? D : L : c; }
   // a constant of class s is kept as a word is, with its sign
   Ref bits(Ref r, uint8_t c) { return c == S && !fs && f.isnum(r) ? f.number((int32_t)f.num(r)) : r; }
   // mips: an aggregate that is passed by its address (what has gcc's DImode or DFmode is not)
-  bool byref(int32_t type) const { return fs && type >= 0 && m.types[type].size > 4 && !(m.types[type].size == 8 && m.types[type].align >= 8); }
+  bool byref(int32_t type) const { return m.opt.mips && type >= 0 && m.types[type].size > 4 && !(m.types[type].size == 8 && m.types[type].align >= 8); }
   std::vector<std::pair<Ref, uint32_t>> known;   // mips: such parameters and their copies, with the alignment
   Ins &put(uint8_t op, uint8_t cls, Ref a, Ref b, Ref to) {
     Ins i;
@@ -103,7 +106,7 @@ struct Soften {
 
   void arith(const Ins &i) {
     bool s = i.cls == S;
-    if (s && fs) return out.push_back(i);
+    if (stays(i.cls)) return out.push_back(i);
     Ref a = bits(i.a, i.cls), b = bits(i.b, i.cls);
     if (s && m.opt.hardfp) {
       put(Fpw, W, a, b, i.to).cc = i.op == Add ? FpAdd : i.op == Sub ? FpSub : i.op == Mul ? FpMul : FpDiv;
@@ -115,7 +118,7 @@ struct Soften {
   }
   void compare(const Ins &i) {
     bool s = i.acls == S;
-    if (s && fs) return out.push_back(i);
+    if (stays(i.acls)) return out.push_back(i);
     Ref a = bits(i.a, i.acls), b = bits(i.b, i.acls);
     if (s && m.opt.hardfp) {
       uint8_t cc = 0;
@@ -155,6 +158,41 @@ struct Soften {
     t.cc = cc;
     t.acls = W;
   }
+  // R, of class FROM, as a value of class TO of the same 8 bytes: rv32 has no instruction between a double and two words
+  void store_load(Ref r, uint8_t from, uint8_t to, Ref res) {
+    if (!slot) slot = f.newtmp(W);
+    Ins &st = put(Store, from, r, slot, 0);
+    st.size = 8;
+    put(Load, to, slot, 0, res).size = 8;
+  }
+  // rv32 with an FPU: a float that no float register takes (all 8 are in use, or it is variadic) goes as the words of its bits
+  Ref words(Ref r, uint8_t c) {
+    if (f.isnum(r)) return c == S ? f.number((int32_t)f.num(r)) : r;
+    Ref to = f.newtmp(c == S ? W : L);
+    if (c == S) put(Cast, W, r, 0, to).acls = S;
+    else store_load(r, D, L, to);
+    return to;
+  }
+  struct Taken { int ni = 0, ns = 0; };
+  // Whether the argument of class C and type TYPE is such a float; T counts the registers as r64-isel.cpp hands them out
+  bool to_words(uint8_t c, int32_t type, bool var, Taken &t) const {
+    if (type >= 0) {
+      const Type &a = m.types[type];
+      if (int n = var ? 0 : rv32_floats(a, m.opt.flen)) {
+        int nf = 0;
+        for (const Type::Leaf &l : a.leaves) nf += l.fp;
+        if (t.ns + nf <= 8 && t.ni + n - nf <= 8) {
+          t.ns += nf, t.ni += n - nf;
+          return false;
+        }
+      }
+      t.ni += a.dark || a.size > 8 ? 1 : (a.size + 3) / 4;
+      return false;
+    }
+    if (stays(c) && !var && t.ns < 8) return t.ns++, false;
+    t.ni += c == L || c == D ? 2 : 1;
+    return stays(c);
+  }
   void widen(Ref r, Ref to) {
     Ins &e = put(Ext, L, r, 0, to);
     e.size = 4;
@@ -165,6 +203,9 @@ struct Soften {
     bool s = i.cls == S || i.acls == S;
     // (the FPU converts between a float and a signed word)
     if (fs && ((i.op == Sitof && i.cls == S && i.acls == W) || (i.op == Ftosi && i.cls == W && i.acls == S))) return out.push_back(i);
+    if (m.opt.flen && ((i.op == Uitof && stays(i.cls) && i.acls == W) || (i.op == Ftoui && i.cls == W && stays(i.acls)) ||
+                       (fd && ((i.op == Sitof && i.acls == W) || (i.op == Ftosi && i.cls == W) || i.op == Exts || i.op == Truncd))))
+      return out.push_back(i);
     if (m.opt.hardfp && s && (i.cls == W || i.acls == W) && i.op != Exts && i.op != Truncd) {
       put(Fpw, W, a, 0, i.to).cc = i.op == Ftosi ? FpToi : i.op == Ftoui ? FpTou : i.op == Sitof ? FpOfi : FpOfu;
       return;
@@ -183,9 +224,15 @@ struct Soften {
     if (i.op == Call) {
       Ref env = thread(f.calls[i.aux].env);   // (it may move the calls)
       f.calls[i.aux].env = env;
+      Taken taken;
+      if (const CallInfo &c = f.calls[i.aux]; m.opt.flen && c.rettype >= 0)
+        if (const Type &t = m.types[c.rettype]; !rv32_floats(t, m.opt.flen) && (t.dark || t.size > 8)) taken.ni = 1;   // (its address)
       for (size_t k = 0; k < f.calls[i.aux].args.size(); k++) {
         Arg a = f.calls[i.aux].args[k];
         a.r = a.type >= 0 ? thread(a.r) : thread(bits(a.r, a.cls), a.cls);
+        const CallInfo &ci = f.calls[i.aux];
+        if (m.opt.flen && to_words(a.cls, a.type, ci.variadic && (int32_t)k >= ci.named, taken))
+          a.r = words(a.r, a.cls), a.cls = a.cls == S ? W : L, a.pair = a.cls == L;
         a.cls = word(a.cls);
         if (byref(a.type)) a.type = -1, a.cls = W;
         f.calls[i.aux].args[k] = a;
@@ -202,7 +249,7 @@ struct Soften {
         if (isfp(i.cls)) return arith(i);
         break;
       case Neg:
-        if (!isfp(i.cls) || (fs && i.cls == S)) break;
+        if (!isfp(i.cls) || stays(i.cls)) break;
         put(Xor, word(i.cls), bits(i.a, i.cls), i.cls == S ? f.number(INT32_MIN) : f.number(INT64_MIN), i.to);
         return;
       case Cmp:
@@ -211,6 +258,8 @@ struct Soften {
       case Exts: case Truncd: case Ftosi: case Ftoui: case Sitof: case Uitof: return convert(i);
       case Cast:
         if (fs && (i.cls == S || i.acls == S)) return out.push_back(i);
+        if (fd && i.cls == D && i.acls == L) return store_load(i.a, L, D, i.to);
+        if (fd && i.cls == L && i.acls == D) return store_load(i.a, D, L, i.to);
         put(Copy, word(i.cls), bits(i.a, i.acls), 0, i.to);
         return;
       case Xadd:
@@ -222,7 +271,7 @@ struct Soften {
         call(i.cls == L ? "__sync_val_compare_and_swap_8" : "__sync_val_compare_and_swap_4", i.cls, i.to, {{W, -1, pair.a}, {i.cls, -1, pair.b}, {i.cls, -1, i.b}});
         return;
       case Alloc:   // (sp is a multiple of 4 only: within a larger one)
-        if (const int unit = fs ? 8 : 4; i.size > unit) {
+        if (const int unit = m.opt.mips ? 8 : 4; i.size > unit) {
           int64_t al = i.size;
           Ref n = f.isnum(i.a) ? f.number(((f.num(i.a) + unit - 1) & -unit) + al - unit) : op(Add, W, i.a, f.number(al - 1));
           i.a = n;
@@ -270,6 +319,19 @@ struct Soften {
           one(al), one(cp);
           p.r = from, p.type = -1, p.cls = W;
         }
+      if (bi == 0 && m.opt.flen) {   // ... and the parameters that came as words are floats again
+        Taken taken;
+        if (f.rettype >= 0)
+          if (const Type &t = m.types[f.rettype]; !rv32_floats(t, m.opt.flen) && (t.dark || t.size > 8)) taken.ni = 1;
+        for (Param &p : f.params) {
+          if (p.env || !to_words(p.cls, p.type, false, taken)) continue;
+          const uint8_t c = p.cls;
+          Ref from = f.newtmp(c == S ? W : L);
+          if (c == S) put(Cast, S, from, 0, p.r).acls = W;
+          else store_load(from, L, D, p.r);
+          p.r = from, p.cls = c == S ? W : L, p.pair = c == D;
+        }
+      }
       // (what a phi behind it reads is made before the call that ends the block when that may go to a landing pad)
       auto phis = [&]() {
         b.succs([&](int32_t s) {
@@ -286,6 +348,11 @@ struct Soften {
       if (b.eh < 0) phis();
       if (b.jarg) b.jarg = b.jt == Jret && f.rettype < 0 ? thread(bits(b.jarg, f.ret), f.ret) : thread(b.jarg);
       made[bi] = out;
+    }
+    if (slot) {   // (in the entry block: a slot of the frame, not one more on each pass through a loop)
+      Ins al;
+      al.op = Alloc, al.cls = al.acls = W, al.to = slot, al.a = f.number(8), al.size = 8;
+      made[0].insert(made[0].begin(), al);
     }
     for (int32_t bi : f.order) f.blk[bi].ins = std::move(made[bi]);
     for (Tmp &t : f.tmp) t.cls = word(t.cls);

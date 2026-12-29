@@ -1,5 +1,5 @@
 # Builds build/gc7000, the GC7000 instruction set tool (docs/notes/gc7000.md). Run: ninja -C tools/gc7000.
-# CXX and CXXFLAGS come from the environment, as tools/pathb-spirv-emit/build.ninja has them.
+# CXX and CXXFLAGS come from the environment.
 ninja_required_version = 1.7
 root = ../..
 

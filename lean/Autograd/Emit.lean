@@ -634,9 +634,9 @@ def checkDeclared (p : Parsed) : List (List String) → Except String Parsed
 
 def analyzeOnce (lines : List String) (subst : List (String × String)) : Except String Diff :=
   match parseLines
-      { names := #[], shapes := #[], nin := 0, ops := #[], index := emptyIndex nameBuckets (Array.mkEmpty nameBuckets),
+      { names := #[], shapes := #[], nin := 0, ops := #[], index := mkArray nameBuckets [],
         syms := #[], monos := #[], out := none, pfx := "grad_", consts := [], aliases := [], emit := none, wants := [], declared := [],
-        ox := { tens := emptyTens nameBuckets (Array.mkEmpty nameBuckets), ints := [], nodes := [], fresh := "pvin_",
+        ox := { tens := mkArray nameBuckets [], ints := [], nodes := [], fresh := "pvin_",
                 count := 0, prelude := [] },
         subst := subst }
       lines with

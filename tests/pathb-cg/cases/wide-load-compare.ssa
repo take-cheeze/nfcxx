@@ -1,0 +1,27 @@
+# A word compare against a constant reads the low four bytes of a long that was loaded: folded into the compare as a
+# quad, the load's high half would count (and the fold's range check shifted a long by 64).
+
+data $v = { l 4294967296 }
+
+function w $eq(l %p) {
+@start
+	%a =l loadl %p
+	%r =w ceqw %a, 0
+	ret %r
+}
+
+function w $below(l %p) {
+@start
+	%a =l loadl %p
+	%r =w cultw %a, 1
+	ret %r
+}
+
+export function w $main() {
+@start
+	%r =w call $eq(l $v)
+	%s =w call $below(l $v)
+	%t =w add %r, %s
+	%c =w cnew %t, 2
+	ret %c
+}

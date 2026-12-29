@@ -76,7 +76,9 @@ def by_ort(model, images):
     opts.log_severity_level, opts.intra_op_num_threads = 3, 1
     s = ort.InferenceSession(model.SerializeToString(), opts, providers=["CPUExecutionProvider"])
     got = s.run(None, {i.name: x[None, None] if x.ndim == 2 else x[None] for i, x in zip(s.get_inputs(), images)})
-    return [v[0, 0] if v.shape[1] == 1 else v[0] for v in got]
+    # [1, 1, W, 3 or 4] is one row of colours if the image was, not a plane of 3 or 4 columns
+    row = any(x.ndim == 3 and x.shape[0] == 1 for x in images)
+    return [v[0, 0] if v.shape[1] == 1 and not (row and v.shape[3] in (3, 4)) else v[0] for v in got]
 
 
 def by_code(model, images, threads=None):
@@ -87,7 +89,7 @@ def by_code(model, images, threads=None):
     got = f(*images)
     got = list(got) if isinstance(got, tuple) else [got]
     # the rows that are written another way for nfcc, and the resampling loops in asm (which need AVX2), by the same compiler
-    if "#ifdef __EDG__\n  for (" in f.source or "\n  IMAGE_FIR(" in f.source or "\n  IMAGE_PICK(" in f.source:
+    if "#ifdef __EDG__\n  for (" in f.source or "\n  IMAGE_FIR(" in f.source or "\n  IMAGE_PICK(" in f.source or "\n  image_transpose(" in f.source or "\n  image_table(" in f.source:
         edg = vision_host.load(model, threads, [*(BUILDS.get(how) or vision_host.FLAGS), "-D__EDG__"])(*images)
         for i, e in enumerate(edg if isinstance(edg, tuple) else [edg]):
             if not np.array_equal(e, got[i]):
@@ -468,6 +470,15 @@ def commands():
     # a table of a float between 0 and 1
     cases.append(("rgb24", "colorchannelmixer=rr=1.836:rb=1.284:gr=1.662:gb=-0.688:br=-0.968:bb=1.192,colorbalance=bs=0.749:rm=-0.182:rh=-0.085,"
                   "colorlevels=bimin=0.261:romin=0.338:gimax=0.774", "-vf", "", (39, 45)))
+    # one row of colours has the shape of a plane of 3 or 4 columns: the generated code once took it for that
+    cases += [(f, c, "-vf", "", (40, 1)) for f, c in (("rgb24", "negate"), ("rgb24", "histeq"), ("rgba", "hflip"), ("bgr24", "datascope=s=40x1"))]
+    # one pixel: all operands of an addition had one element, and the result the shape of the number. A waveform of rows that have
+    # at most one or two pixels of a value: a count that its range did not say, and no model had a cast from it
+    cases += [("gray", "negate", "-vf", "", (1, 1)), ("rgb24", "negate", "-vf", "", (1, 1)), ("gray", "waveform", "-vf", "", (40, 1)), ("gray", "waveform=display=overlay", "-vf", "", (40, 2))]
+    # pp's deinterlacers: at heights of 6 or 7 past a multiple of 8 the library reads lines left over from the block before
+    cases += [(f, f"pp={k}", "-vf", "", size) for k in ("li", "md", "fd", "lb", "l5", "ci") for f, size in (
+        ("gray", (33, 16)), ("gray", (24, 22)), ("yuv420p", (48, 30)), ("yuv422p", (48, 23)), ("yuv440p", (19, 38)), ("gbrp", (27, 31)), ("yuv444p", (48, 68)))]
+    cases += [("yuv420p", c, "-vf", "", (48, 46)) for c in ("pp=subfilters=linblenddeint|y", "pp=fd|n", "pp=li|nochrom/-li/md|c", "pp=-ci")]
     cases += [("yuv420p", f"removelogo={path}", "-vf", "", size) for size, path in logo_masks(tempfile.mkdtemp())]
     cases += [(f, c, "-vf", "", SIZE) for f, c in WRITTEN + WARPED] + [(f, c, "-filter_complex", "", SIZE) for f, c in BRANCHES]
     cases += [(f, c, "-filter_complex", "", (256, 256)) for f, c in PAIRS] + [(f, c, "-vf", "", (200, 150)) for f, c in FEW]
@@ -520,7 +531,7 @@ def commands():
                 expect(f"{fmt} {size} {graph} {after}", not why, why)
     print(f"{no} of {len(maybe)} random chains have no model")
 
-    for text in ("crop=10:10:n:0", "crop=100:10", "format=yuv420p|yuv444p", "scale=20:20:interl=1", "scale=20:20:eval=frame",
+    for text in ("crop=10:10:n:0", "pp", "pp=hb", "pp=li/md", "pp=fd|x", "crop=100:10", "format=yuv420p|yuv444p", "scale=20:20:interl=1", "scale=20:20:eval=frame",
                  "scale=20:20:flags=fast_bilinear", "scale=20:20:flags=area+bilinear", "scale=n+20:20", "scale=20:20:in_v_chr_pos=0", "scale=0-0/0:20", "scale=20*dar:20",
                  "format=rgb24,limiter=9", "format=nv12", "noformat=gray|yuv420p", "scale=out_color_matrix=bt709,format=yuv444p", "format=yuv420p,scale=in_color_matrix=bt601:out_color_matrix=bt709", "negate=enable='gt(t,3)'",
                  "transpose=1:passthrough=portrait", "split[a][b];[a][b]blend=all_mode=interpolate", "sobel=delta=-1", "eq=contrast=t", "median=2", "drawbox=w=t*10", "split[a][b];[b]transpose[c];[a][c]hstack", "format=yuv420p,format=yuva420p,split[a][b];[a][b]hstack", "format=yuv420p,format=yuva420p,split[a][b];[a][b]vstack", "boxblur=99", "shufflepixels", "shufflepixels=2:s=1", "shufflepixels=1:h=5:s=1", "pseudocolor=preset=viridis", "pseudocolor=i=1", "lut1d=none.cube", "format=yuv420p,setfield=tff,fieldorder=bff", "curves=vintage", "split[a][b];[a][b]blend=all_expr=X", "scroll=h=0.1", "swaprect=30:30:0:0:9:9", "swaprect=x1=n",
@@ -750,6 +761,24 @@ def code():
         f = vision_host.load(model, 1, [*vision_host.FLAGS, "-D__EDG__"])
         for p in (check.rng.integers(0, 256, (40, 640), dtype=np.uint8), np.where(check.rng.random((40, 640)) < .5, 0, 255).astype(np.uint8)):
             expect(f"{text} in parts", np.array_equal(f(p), by_ort(model, [p])[0]))
+
+    # chromanr's mask rows: sums of 16 bits, cut off from their end in floats
+    model = vision_ffmpeg.to_model("ffmpeg -s 640x40 -pix_fmt yuv420p -i a -vf chromanr -f rawvideo b")
+    expect("chromanr is written in parts", "void m" in vision_host.render(model), "no part of 16 bits")
+    planes = [check.rng.integers(0, 256, s, dtype=np.uint8) for s in ((40, 640), (20, 320), (20, 320))]
+    got = vision_host.load(model, 1, [*vision_host.FLAGS, "-D__EDG__"])(*planes)
+    expect("chromanr in parts", all(np.array_equal(a, b) for a, b in zip(got, by_ort(model, planes))))
+
+    # Picks in asm (__EDG__) and in intrinsics, with AVX2: a block of 16 is taken from two windows of 16 bytes. chromanr reads
+    # its chroma shifted and held at the edges: every second place fits them, every third does not and is a byte at a time
+    if os.uname().machine == "x86_64":
+        for step in (2, 3):
+            model = vision_ffmpeg.to_model(f"ffmpeg -s 640x40 -pix_fmt yuv420p -i a -vf chromanr=sizew=12:sizeh=4:stepw={step} -f rawvideo b")
+            expect(f"stepw={step} picks", "IMAGE_PICK(uint8_t" in vision_host.render(model), "no pick")
+            want = by_ort(model, planes)
+            for edg in ([], ["-D__EDG__"]):
+                got = vision_host.load(model, 1, [*BUILDS["AVX2"], *edg])(*planes)
+                expect(f"stepw={step} picked {edg}", all(np.array_equal(a, b) for a, b in zip(got, want)))
 
     from onnx import helper
     one = helper.make_model(helper.make_graph([helper.make_node("Relu", ["x"], ["y"])], "g", [vision_onnx.image("x", (9, 9))], [vision_onnx.image("y", (9, 9))]))

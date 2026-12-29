@@ -31,6 +31,17 @@ same reachable-function walk, the same static-object handling (which is shared c
 
 ## The module
 
+`scripts/spirv-emit.rb` runs the emitter natively when that build is fresh, else on CRuby; the two write the same bytes.
+The native build needs the bundle (the Gemfile's Prism) and the submodules, and takes about a minute:
+
+```
+bundle exec scripts/setup-mrbbc-scripts.rb --script=pathb-spirv-emit
+```
+
+Measured on 4 cores (2026-12-28): a kernel of 5 MB of IR takes 0.45 s natively and 2.0 s on CRuby; the 62 programs of
+`tests/sycl` take 10 s natively and 48 s on CRuby. A C++ port did the same in 0.23 s and 6 s. It was removed: it had to be
+changed with the Ruby each time, and had drifted from it.
+
 One SPIR-V module per program (`scripts/pathb-spirv-emit.rb`), SPIR-V 1.5, Vulkan memory model with device-scope atomics:
 
 - an entry point `k<N>` per kernel. The entry is a small wrapper: it points this invocation's stack at its slot in the

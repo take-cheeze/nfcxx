@@ -69,9 +69,16 @@ class load:  # noqa: N801
     def __init__(self, model, threads=None, flags=None):
         self.plan = None
         self.source = render(model)
+        def turned(node, perm):
+            return node.op_type == "Transpose" and any(list(a.ints) == perm for a in node.attribute if a.name == "perm")
+
+        # one row of colours, [1, 1, W, C], has the shape of a plane of C columns: the nodes about it say which it is
+        colours = {n.input[0] for n in model.graph.node if turned(n, [0, 3, 1, 2])}
+        colours |= {n.output[0] for n in model.graph.node if turned(n, [0, 2, 3, 1])}
+
         def size(v):  # [1, 1, H, W] is an image of one channel, [1, H, W, C] of C
             d = tuple(d.dim_value for d in v.type.tensor_type.shape.dim)
-            return d[2:] if d[1] == 1 else d[1:]
+            return d[2:] if d[1] == 1 and not (v.name in colours and d[3] in (3, 4)) else d[1:]
         const = {t.name for t in model.graph.initializer}
         self.inputs = [size(v) for v in model.graph.input if v.name not in const]
         self.outputs = [size(v) for v in model.graph.output]

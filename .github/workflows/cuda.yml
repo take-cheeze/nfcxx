@@ -19,6 +19,8 @@ on:
       - "scripts/nfcxx-cuda-*"
       - "scripts/gcc-cc.rb"
       - "tests/gpu/ptx-interp/**"
+      - "tests/gpu/recursion.cpp"
+      - "tests/gpu/run_recursion.sh"
       - "tools/pathb-ptx-emit/**"
       - "tools/pathb-amdgpu-emit/**"
       - "tools/pathb-c-emit/**"
@@ -46,6 +48,8 @@ on:
       - "scripts/nfcxx-cuda-*"
       - "scripts/gcc-cc.rb"
       - "tests/gpu/ptx-interp/**"
+      - "tests/gpu/recursion.cpp"
+      - "tests/gpu/run_recursion.sh"
       - "tools/pathb-ptx-emit/**"
       - "tools/pathb-amdgpu-emit/**"
       - "tools/pathb-c-emit/**"
@@ -105,6 +109,9 @@ jobs:
 
       - name: Device code across units (-flto; the values on the PTX interpreter)
         run: tests/cuda/lto/run.sh
+
+      - name: Recursive device functions (the values on the PTX interpreter)
+        run: tests/gpu/run_recursion.sh
 
       # No GPU and no toolkit: the kernels become C for this machine, and one of them is replaced by a kernel written by hand.
       - name: Kernels as C on this processor (NFCXX_CUDA_TARGET=cpu)

@@ -99,7 +99,7 @@ struct Vectorizer {
     int64_t zero = 0;      // OFF of ROOT, which is the address of the first access with this sum
     int with = -1;         // the access of the other elements, of two in turn
     bool first = false;    // (it is the one behind it)
-    int group = -1;        // of bytes that are each second or third one: groups
+    int group = -1;        // of bytes that are each second, third or fourth one: groups
   };
   // Accesses of one kind (packed) that are a step apart at most: they are made together, with pshufb
   struct Group {
@@ -182,7 +182,7 @@ struct Vectorizer {
     if (at <= 0 || f.tmp[at].cls != L || info[at].k != Lin) return no("an address that does not go on by a constant (an index out of memory)", t.i.loc);
     int64_t c = info[at].coef;
     if (!c) return no(store ? "a store to one place" : "a load from one place, which the loop may write", t.i.loc);
-    const bool bytes = size == 1 && (c == 2 || c == 3) && opt.avx && !opt.rvv;   // each second or third byte
+    const bool bytes = size == 1 && c >= 2 && c <= 4 && opt.avx && !opt.rvv;   // each second, third or fourth byte
     if (!bytes && c != size && c != -size && (c != 2 * size || size != width(cls))) return no("an address that goes on by more than an element", t.i.loc);
     Acc a{at, at, 0, c, size, store, t.g};
     split(a, at, 1, 0);
@@ -559,6 +559,33 @@ struct Vectorizer {
     for (const Item &t : items)
       if ((t.i.op == Mul || t.i.op == Sar) && t.i.cls == L && info[t.i.to].k == Lane && !opt.avx) return false;
     return true;
+  }
+  // The signed shifts of l values by 32 places or less whose results are only read for their low 32 bits: there a shift without a sign gives
+  // the same, and AVX2 has that one. Not a result that is extended again (`kept` takes its lane as it is).
+  std::vector<char> lowly;
+  void lows() {
+    lowly.assign(f.tmp.size(), 0);
+    if (nb != 4 || opt.avx512 || opt.rvv) return;
+    for (const Item &t : items)
+      if (t.i.op == Sar && t.i.cls == L && t.i.to > 0 && info[t.i.to].k == Lane && f.isnum(t.i.b) && (f.num(t.i.b) & 63) <= 32) lowly[(size_t)t.i.to] = 1;
+    for (const Item &t : items) {
+      const Ins &i = t.i;
+      auto full = [&](Ref r) { if (r > 0) lowly[(size_t)r] = 0; };
+      if (i.op == Store) {
+        if (i.size > 4) full(i.a);
+        continue;
+      }
+      if (t.red >= 0 && red[(size_t)t.red].cls != W) full(i.a);
+      if (i.op == Cmp ? i.acls == W : i.cls == W && (i.op == Add || i.op == Sub || i.op == Mul || i.op == And || i.op == Or || i.op == Xor || i.op == Neg || i.op == Shl || i.op == Shr || i.op == Sar || i.op == Select)) continue;
+      full(i.a), full(i.b);
+      if (i.op == Select) full((Ref)i.aux);
+    }
+  }
+  // Is the extension of R's low 32 bits R itself? (Then its lane is the result, with nothing to take apart and extend.)
+  bool kept(const Ins &i) {
+    if (nb != 4 || i.size != 4 || width(i.cls) != 8 || i.a <= 0 || info[i.a].k != Lane || f.tmp[i.a].cls != L) return false;
+    const Rng q = range64(i.a);
+    return i.sign ? q.lo >= INT32_MIN && q.hi <= INT32_MAX : q.lo >= 0 && q.hi <= (int64_t)UINT32_MAX;
   }
   // T = (x * c + r) >> k of w values, k from 16 up, as High.
   bool rounded(Item &t) {
@@ -977,7 +1004,7 @@ struct Vectorizer {
   }
 
   bool strided(const Acc &a) const { return a.size > 1 && a.coef == 2 * a.size; }
-  bool packed(const Acc &a) const { return a.size == 1 && (a.coef == 2 || a.coef == 3); }
+  bool packed(const Acc &a) const { return a.size == 1 && a.coef >= 2 && a.coef <= 4; }
   // The groups of the packed accesses. Loads are made at the first of a group, so no store comes between its loads; stores at the
   // last, so none of the group's memory does, and all of the bytes of a step are written: what is between is not to be.
   bool group() {
@@ -985,7 +1012,7 @@ struct Vectorizer {
     for (size_t x = 0; x < acc.size(); x++) {
       if (!packed(acc[x])) continue;
       if (vs != 32) return false;   // (why of the 32-byte attempt stays)
-      if (vf < 8) return no("each second or third byte next to a type of 8 bytes");
+      if (vf < 8) return no("each second, third or fourth byte next to a type of 8 bytes");
       while (acc[x].group < 0) {
         const Acc a = acc[x];
         std::vector<int> may;
@@ -1008,9 +1035,9 @@ struct Vectorizer {
             if (have & bit) return no("two stores to one byte");
             have |= bit;
           }
-          if (have != (1u << a.coef) - 1) return no("a store to each second or third byte");
+          if (have != (1u << a.coef) - 1) return no("a store to each second, third or fourth byte");
           for (int z = g.of.front() + 1; z < g.of.back(); z++)
-            if (acc[(size_t)z].root == a.root && acc[(size_t)z].group != (int)groups.size()) return no("stores of each second or third byte with an access of the memory between them");
+            if (acc[(size_t)z].root == a.root && acc[(size_t)z].group != (int)groups.size()) return no("stores of each second, third or fourth byte with an access of the memory between them");
         }
         groups.push_back(std::move(g));
       }
@@ -1656,7 +1683,7 @@ struct Vectorizer {
         break;
       }
       case Sar:
-        if (e == L && !range64(i.a).lo >= 0 && !opt.avx512) {   // (AVX2 has no such shift: the sign of the bit that was the top one is spread)
+        if (e == L && !range64(i.a).lo >= 0 && !opt.avx512 && !lowly[(size_t)i.to]) {   // (AVX2 has no such shift: the sign of the bit that was the top one is spread)
           const int k = (int)(f.num(i.b) & 63);
           r = value(i.a, e);
           if (!k) break;
@@ -1665,9 +1692,13 @@ struct Vectorizer {
           break;
         }
         // fall through
-      case Shl: case Shr: r = vec(i.op == Shl ? VShl : i.op == Shr || (e == L && range64(i.a).lo >= 0) || (e == W && nb == 2 && range(i.a).lo >= 0) ? VShr : VSar, e, value(i.a, e), 0, (int32_t)(f.num(i.b) & (e == W ? 31 : 63))); break;
+      case Shl: case Shr: r = vec(i.op == Shl ? VShl : i.op == Shr || (e == L && (range64(i.a).lo >= 0 || lowly[(size_t)i.to])) || (e == W && nb == 2 && range(i.a).lo >= 0) ? VShr : VSar, e, value(i.a, e), 0, (int32_t)(f.num(i.b) & (e == W ? 31 : 63))); break;
       case Cast: r = value(i.a, i.acls); break;
       case Ext: {
+        if (kept(i)) {
+          r = lane[i.a];
+          break;
+        }
         Ref a = value(i.a, W);
         if (nb == 2 && i.size == 1) r = i.sign ? vec(VSar, W, vec(VShl, W, a, 0, 8), 0, 8) : vec(VAnd, W, a, fixed(2, 0xff));
         else if (nb < 4) r = a;
@@ -2037,6 +2068,7 @@ struct Vectorizer {
       f.blk[V].phi.push_back({d.v, c, {Q, V}, {d.v0, 0}});
     }
     at = V;
+    lows();
     for (const Item &t : items) {
       loc = t.i.loc;
       build(t);

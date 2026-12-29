@@ -291,27 +291,56 @@ QBE's `rv64` has no exceptions, and stops at some functions (moves between two s
 
 ## riscv32
 
-`-t rv32` is RV32IM and `-t rv32i` the same without the M extension, both ILP32 with soft float and little endian. The arch is riscv64's, whose
-selector and emitter have both widths; floats become words in `soften` and longs pairs of words in `split_longs`, as for C-SKY.
+`-t rv32` is RV32IM and `-t rv32i` the same without the M extension, both ILP32 with soft float; `-t rv32f` and `-t rv32d` are
+RV32IM with hardware floats, ILP32F and ILP32D. All are little endian. The arch is riscv64's, whose selector and emitter have both
+widths; longs become pairs of words in `split_longs`, and the floats that the FPU does not hold become words in `soften`, as for
+C-SKY.
 
 - The calls are gcc's ILP32: words in `a0` to `a7`, then the stack; a long is two words, in an even register only when it is variadic, and on
   8 bytes on the stack; an aggregate over 8 bytes is passed by the address of the caller's copy.
+- ILP32F and ILP32D: a float (ILP32D: and a double) goes in `fa0` to `fa7` and comes back in `fa0`, and so do aggregates of one or two
+  numbers with a float among them. A variadic float, and one that finds no float register free, goes as the words of its bits
+  (`soften`). A double moves to and from two words through a slot of the frame: RV32 has no instruction between them.
 - Thread-local variables are relative to `tp`, as gcc's are. Atomics are libatomic's and libgcc's calls (no A extension is used).
 - `rv32i`: the products and quotients that the optimizer leaves become `__mulsi3`, `__divsi3` and the rest (`libmul`), after it has run.
 - Copies of aggregates make no access wider than their alignment.
-- Not done: the F and D extensions, `long double` values, `--obj`, `-flto`, and a runtime for `std::atomic` (the calls are
-  libatomic's, as gcc's are).
+- `--obj` writes the object with `tools/qbe-as` (`--arch=riscv32`), without the compressed instructions and the relaxation marks.
 
 ### C and C++
 
 `nfcxx --target=rv32i` (and `rv32`), and `nfcc` of the same, compile with `scripts/nfcxx-rv32.rb`; the toolchain
-(`RV32_PREFIX`, default `riscv32-none-elf-`, else `riscv64-unknown-elf-` with its rv32 libraries) gives the headers, assembles and links.
-`pathb-dump` reads the source as EDG's `linux_riscv32`, with the toolchain's predefined macros in place of the front end's
-(`scripts/pathb-rv32.rb`). The start-up code is the toolchain's: a bare-metal newlib one leaves `tp` unset, which `thread_local` needs.
-`-c` takes assembly (`.S`), which the toolchain assembles; `-MD`/`-MMD`/`-MP`/`-MF` write dependency files with its preprocessor.
+(`RV32_PREFIX`, default `riscv32-none-elf-`, else `riscv64-unknown-elf-` or xPack's `riscv-none-elf-` with their rv32 libraries)
+gives the headers, assembles and links. `pathb-dump` reads the source as EDG's `linux_riscv32`, with the toolchain's predefined
+macros in place of the front end's (`scripts/pathb-rv32.rb`). The start-up code is the toolchain's: a bare-metal newlib one leaves
+`tp` unset, which `thread_local` needs. `-c` takes assembly (`.S`), which the toolchain assembles; `-MD`/`-MMD`/`-MP`/`-MF` write
+dependency files with its preprocessor.
 
-`long double` is binary128. Its constants compile, so the headers that have them do (`<numbers>`, and with it C++20's containers),
-but no code for its values is made on the 32-bit targets: C++23's `<print>` is refused for that.
+- `-mabi=ilp32f` and `ilp32d` compile for `rv32f` and `rv32d`; `-march` names the machine (`rv32imafc` and `rv32imafdc` when it is
+  not given), with the M extension. A soft-float ABI takes no F or D.
+- `-flto` works as on the other targets. `NFCXX_PATHB_AS=qbe-as` assembles with `tools/qbe-as`; the default is GNU `as`, which marks
+  what the linker may relax.
+- `std::atomic` and the `__atomic_` and `__sync_` built-ins are served by `be/nfcxx_atomic32.c`, which the driver links: each
+  operation masks interrupts (`mstatus.MIE`) for its duration. That is enough for one hart in machine mode. Code that runs
+  elsewhere (user mode, several harts) defines `__nfcxx_atomic_lock` and `__nfcxx_atomic_unlock` itself; the runtime's are weak.
+- `long double` is binary128, and its values are computed by the functions of `be/nfcxx_ldrt.c` and libgcc.
+  They need the toolchain's `libgcc` for the arch and ABI, and take their own copy of what they call from it: gcc's quad routines
+  are wrong with other integer helpers linked ahead of them, as a LiteX firmware links its `compiler-rt` (gcc's own code there still
+  wants `-lgcc` first).
+- Several harts: build with the A extension (`-march=rv32imac`, or the rv32f and rv32d defaults). The runtime's lock is then a
+  word that the harts take in turn as well as the interrupt mask, and function-local statics are made once
+  (`be/nfcxx_guard32.c`). Harts that share memory without A define `__nfcxx_atomic_lock` and `__nfcxx_atomic_unlock` themselves.
+  A program's startup gives each hart a stack and a thread-local block (`tp`): `tests/pathb-cg/rv32/smp` does so on qemu's virt
+  machine. Exceptions and the C library's own locks on several harts are not looked at.
+- On the board, `HARTS=2 CHECKS=1 NFCXX=1 CPU_VARIANT=minimal CLOCK=27 tests/veryl/litex/run.sh` adds a second CPU without
+  caches and a one-bit lock to the SoC and runs `harts.cpp`, which has its own lock functions and, with `NFCXX_RV32_GUARDS`,
+  the guards of local statics. A dual-core VexRiscv SMP (coherent caches, the A extension) does not fit the chip: nextpnr
+  finds no placement with the L2 cache off and TLBs of 2 entries, at 83 % of the LUTs and 363 blocks of LUT RAM.
+- Atomic loads that are not relaxed call the runtime, which fences.
+- `CHECKS=1 NFCXX=1 tests/veryl/litex/run.sh` runs `features.cpp` on a Tang Nano 20K: atomics against a timer interrupt, `long
+  double` and float arithmetic. With `CPU_TYPE=femtorv CPU_VARIANT=petitbateau` the CPU has an FPU for `float`, which rounds
+  toward zero and whose division is not exactly rounded: the test has gcc's answers there.
+- A toolchain whose gcc emulates thread-local storage (xPack's) does not share `thread_local` variables between its own objects and
+  the ones that `nfcxx` compiles.
 
 Inline assembly: `r`, `m`, `A`, `I`, `J`, `K`, `i` and tied operands, `%z`, `%i`, local register variables (`asm("a7")`), clobbers,
 and `asm goto`. An operand of 8 bytes and a flag output are refused. As on the other targets, the statement is a call of a helper
@@ -319,8 +348,9 @@ that has the template (`Qbe.asm_block_rv32` in `scripts/pathb-ssa-qbe.rb`): the 
 
 `NFCXX=1 tests/veryl/litex/run.sh` builds that script's LiteX firmware with these drivers.
 
-`RV32_CC=riscv32-none-elf-gcc tests/pathb-cg/cross.sh rv32` (and `rv32i`) runs the tests under `qemu-riscv32`, the drivers' too when
-the front end is built. The compiler has to have `rv32i`/`ilp32` libraries (newlib); CI has none, so it is run by hand.
+`RV32_CC=riscv32-none-elf-gcc tests/pathb-cg/cross.sh rv32` (and `rv32i`, `rv32f`, `rv32d`) runs the tests under `qemu-riscv32`,
+the drivers' too when the front end is built. The compiler has to have newlib and libstdc++ for the arch and ABI. CI runs all four
+with xPack's toolchain (`.github/workflows/rv32.yml`).
 
 ## Loops of vectors
 

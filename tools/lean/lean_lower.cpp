@@ -3366,12 +3366,15 @@ bool inline_kind_ok(Op::Kind k) {
   }
 }
 
-bool inline_candidate(const Fun &callee, std::size_t self, std::size_t callee_index) {
+// `into_unboxed`: the caller is (unboxed). Its raw twin has no form for a constant that is not a Nat (it refuses the
+// dump), so a callee holding one (a unit: `pure ()` of a state monad) stays a call there, which the twin runs boxed.
+bool inline_candidate(const Fun &callee, std::size_t self, std::size_t callee_index, bool into_unboxed) {
   if (callee_index == self || callee.ops.empty() || callee.ops.size() > kInlineMaxOps) return false;
   if (callee.ops.back().kind != Op::Kind::Return) return false;
   for (std::size_t i = 0; i + 1 < callee.ops.size(); ++i) {
     const Op &c = callee.ops[i];
     if (!inline_kind_ok(c.kind)) return false;
+    if (into_unboxed && c.kind == Op::Kind::Const && c.value_kind != 1) return false;
     if (c.kind == Op::Kind::Call && (std::size_t)c.a == callee_index) return false;  // a recursive call
   }
   return true;
@@ -3418,7 +3421,7 @@ void inline_ops(std::vector<Op> &ops, Fun &caller, std::size_t self, const std::
       inline_ops(o.body_ops, caller, self, orig);
       inline_ops(o.step_ops, caller, self, orig);
     }
-    if (o.kind == Op::Kind::Call && (std::size_t)o.a < orig.size() && inline_candidate(orig[(std::size_t)o.a], self, (std::size_t)o.a) &&
+    if (o.kind == Op::Kind::Call && (std::size_t)o.a < orig.size() && inline_candidate(orig[(std::size_t)o.a], self, (std::size_t)o.a, caller.unboxed) &&
         o.args.size() == orig[(std::size_t)o.a].params.size()) {
       bool erased = false;
       for (long a : o.args) erased = erased || a < 0;

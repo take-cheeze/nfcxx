@@ -471,9 +471,10 @@ module UopGen
         @uses = OnnxGraph.uses(graph)
         @stages, @inputs, @values, @planes = [], [], {}, {}
         graph.inputs.each do |v|
-          raise Error, "the input #{v.name} is no uint8 image [1, 1, H, W] or [1, H, W, 3 or 4]" unless v.dtype == OM::UINT8 && (plane?(v.dims) || colours?(v.dims))
+          packed = row_of_colours?(v) || (!plane?(v.dims) && colours?(v.dims))
+          raise Error, "the input #{v.name} is no uint8 image [1, 1, H, W] or [1, H, W, 3 or 4]" unless v.dtype == OM::UINT8 && (plane?(v.dims) || packed)
 
-          h, w, c = plane?(v.dims) ? v.dims[2, 2] : v.dims[1, 3]
+          h, w, c = packed ? v.dims[1, 3] : v.dims[2, 2]
           @inputs << add(:input, h, w * (c || 1))
           (@packed ||= []) << @inputs[-1] if c
           @values[v.name] = c ? Value.new(v.dims, nil, nil, nil, unpacked(@inputs[-1], c)) : Value.new(v.dims, whole(@inputs[-1]))
@@ -487,6 +488,16 @@ module UopGen
       def plane?(d) = d.size == 4 && d.all?(Integer) && d[0] == 1 && d[1] == 1 && d.min.positive?
 
       def colours?(d) = d.size == 4 && d.all?(Integer) && d[0] == 1 && d[1] > 1 && d[3].between?(3, 4)
+
+      # One row of colours, [1, 1, W, 3 or 4], has the shape of a plane of 3 or 4 columns: it is the one that its readers
+      # take apart as colours
+      def row_of_colours?(v)
+        d = v.dims
+        return false unless plane?(d) && d[3].between?(3, 4)
+
+        readers = @g.nodes.select { |n| n.inputs.include?(v.name) }
+        !readers.empty? && readers.all? { |n| n.op_type == "Transpose" && n["perm"] == [0, 3, 1, 2] }
+      end
 
       def unpacked(stage, n)
         Array.new(n) { |c| Value.new([1, 1, stage.h, stage.w / n], HostImage.load(stage, (0...stage.h).to_a, (c...stage.w).step(n).to_a)) }
@@ -763,7 +774,7 @@ module UopGen
         s = list(n.inputs[1]).dup
         return Value.new([v.rows * v.cols], v.expr, flat: [v.rows, v.cols]) if [[-1], [v.rows * v.cols]].include?(s) && v.expr && v.shape.size == 4
         # all pixels in one row, for ScatterElements
-        return Value.new([1, 1, 1, v.rows * v.cols], v.expr, flat: [v.rows, v.cols], long: v.long) if s[0, 3] == [1, 1, 1] && [-1, v.rows * v.cols].include?(s[3]) && v.rows > 1 && v.expr && v.shape.size == 4
+        return Value.new([1, 1, 1, v.rows * v.cols], v.expr, flat: [v.rows, v.cols], long: v.long) if s[0, 3] == [1, 1, 1] && [-1, v.rows * v.cols].include?(s[3]) && v.expr && v.shape.size == 4
 
         ok = s.size == 4 && s.all?(&:positive?) && s[0] == 1 && s[3] == v.shape[3] && s[1] * s[2] == v.rows
         raise Error, "Reshape of #{v.shape} to #{s}" unless ok
@@ -862,7 +873,7 @@ module UopGen
         vs.each { |v| raise Error, "arithmetic on floats" if v.float || !image(v) || v.flat }
         both = (op == :sel ? vs[1..] : vs).map { |v| HostImage.float?(v.expr) }
         raise Error, "floats with integers" if both.uniq.size > 1
-        shape = vs.map(&:shape).max_by { |s| s.reduce(1, :*) }
+        shape = vs.map(&:shape).max_by { |s| [s.reduce(1, :*), s.size] } # (of one element: not the rank of a number)
         fits = ->(v) { v.expr.op == :const || (v.expr.op == :coef && [2, 3].all? { |a| v.shape[a] == (a == v.expr.arg.axis ? shape[a] : 1) }) }
         vs.each { |v| raise Error, "#{v.shape} with #{shape}" unless v.shape == shape || fits.(v) }
         es = vs.map(&:expr)
@@ -1537,7 +1548,7 @@ module UopGen
               [loads.each_index.map { |i| "p#{of[i]}[#{at(cols[i], a, slope[i], x)}]" } + coefs.each_with_index.map { |c, i| c.axis == 2 ? "k#{i}" : "x#{i}[#{k}]" } +
                  ats.map { |g| "a#{g.id}" }, s.pack ? "#{exprs.size} * (#{x})" : x]
             end
-            apart = !pairs && (split(s, id, exprs, loads, coefs, ats, params, a, b, &args) || mixed(s, id, exprs, loads, coefs, ats, params, a, b, &args))
+            apart = !pairs && (split(s, id, exprs, loads, coefs, ats, params, a, b, &args) || looked(s, id, exprs, loads, coefs, ats, params, a, b, &args) || mixed(s, id, exprs, loads, coefs, ats, params, a, b, &args))
             body << (apart ? "#ifdef __EDG__\n#{apart}\n#else\n#{loop}\n#endif" : loop)
           end
         end
@@ -1673,7 +1684,103 @@ module UopGen
         out.join("\n")
       end
 
-      # A row whose arithmetic is mostly of 16 bits and ends in one of 32 bits, for a compiler that has one lane width in a loop
+      # A row that reads tables of 32-bit numbers at places that it computes, for a compiler without gathers (nfcc): a part of
+      # the row at a time, the places first, then what the tables hold there, then the rest, so that what is around the reads
+      # is in vector loops. A table at a place made from another table's value is read after it. nil: no such read, a table
+      # of double, or so little arithmetic around the reads that keeping the parts costs more than it gains.
+      def looked(s, id, exprs, loads, coefs, ats, params, a, b)
+        return unless ats.empty? && b - a >= 64
+
+        depth, work = {}.compare_by_identity, {}.compare_by_identity
+        # [the tables read in x and not inside of another read, the values kept that x uses]
+        uses = lambda do |x, tables, keeps|
+          if x.op == :table then tables[x] = true
+          elsif x.op == :keep
+            next if keeps[x]
+
+            uses.(x.args[0], tables, keeps)
+            keeps[x] = true # (after those inside of it)
+          else
+            work[x] = true unless %i[const coef load].include?(x.op)
+            x.args.each { |y| uses.(y, tables, keeps) }
+          end
+        end
+        need = lambda do |x|
+          uses.(x, t = {}.compare_by_identity, k = {}.compare_by_identity)
+          [t.keys, k.keys]
+        end
+        order = []
+        visit = lambda do |x|
+          next if depth[x]
+
+          tables, = need.(x.args[0])
+          tables.each { |t| visit.(t) }
+          depth[x] = 1 + (tables.map { |t| depth[t] }.max || 0)
+          order << x
+        end
+        outer = exprs.map { |e| need.(e) }
+        outer.each { |tables, keeps| (tables + keeps.flat_map { |k| need.(k.args[0])[0] }).each { |t| visit.(t) } }
+        return if order.empty? || order.size > 16 || order.any? { |t| t.wide && HostImage.float?(t) }
+        return if work.size < 2 * order.size
+
+        names = {}.compare_by_identity
+        order.each_with_index { |t, n| names[t] = "t#{n}" }
+        type = order.map { |t| HostImage.float?(t) ? "float" : "int32_t" }
+        @words = true
+        @wide = true
+        # a function of the row's arguments and the values that are read before it
+        helper = lambda do |name, result, x|
+          got, keeps = need.(x)
+          seen = {}.compare_by_identity
+          all = []
+          add = lambda do |k|
+            next if seen[k]
+
+            seen[k] = true
+            tables, inner = need.(k.args[0])
+            inner.each { |i| add.(i) }
+            got |= tables
+            all << k
+          end
+          keeps.each { |k| add.(k) }
+          @got = names
+          @kept = {}.compare_by_identity
+          lines = all.map do |k|
+            t = lane(HostImage.type(k.lo, k.hi, k.wide))
+            line = "  const #{t} k#{@kept.size}_ = (#{t})#{code(k.args[0], loads, coefs)};\n"
+            @kept[k] = "k#{@kept.size}_"
+            line
+          end
+          body = code(x, loads, coefs)
+          got = order & got
+          value = got.map { |t| "#{type[order.index(t)]} #{names[t]}" }
+          (@helpers ||= []) << "static inline __attribute__((always_inline)) #{result} #{name}(#{(params + value).join(", ")}) {#{"\n" + lines.join + " " unless lines.empty?} return (#{result})#{body}; }"
+          @got = nil
+          got.map { |t| order.index(t) }
+        end
+        places = order.each_with_index.map { |t, n| helper.("i#{id}_#{n}", "int32_t", t.args[0]) }
+        values = exprs.each_with_index.map { |e, i| helper.("h#{id}_#{i}", s.type, e) }
+        @wide = false
+        @words = false
+        args, place = yield("k", "(at + k)")
+        args = args.map { |x| x.sub(/\Ax(\d+)\[k\]\z/, 'y\1') }
+        lets = coefs.each_with_index.filter_map { |c, i| "const #{number(c)} y#{i} = x#{i}[k]; " unless c.axis == 2 }.join
+        call = ->(name, used) { "#{name}(#{(args + used.map { |n| "t#{n}[k]" }).join(", ")})" }
+        out = ["  for (int at = #{a}; at < #{b}; at += 256) {", "    const int n = #{b} - at < 256 ? #{b} - at : 256;"]
+        coefs.each_with_index { |c, i| out << "    const #{number(c)} *restrict x#{i} = w#{i} + at;" unless c.axis == 2 }
+        order.each_index { |n| out << "    int32_t o#{n}[256];\n    #{type[n]} t#{n}[256];" }
+        order.each_index.group_by { |n| depth[order[n]] }.sort.each do |_, level|
+          level.each_slice(4) do |some|
+            out << "    #pragma GCC ivdep\n    for (int k = 0; k < n; k++) { #{lets}#{some.map { |n| "o#{n}[k] = #{call.("i#{id}_#{n}", places[n])};" }.join(" ")} }"
+          end
+          level.each { |n| out << "    image_words(t#{n}, #{@luts[order[n].arg]}, o#{n}, n);" }
+        end
+        each = values.each_with_index.map { |used, i| "d[#{s.pack ? "#{place} + #{i}" : place}] = #{call.("h#{id}_#{i}", used)};" }
+        out << "    #pragma GCC ivdep\n    for (int k = 0; k < n; k++) { #{lets}#{each.join(" ")} }" << "  }"
+        out.join("\n")
+      end
+
+      # A row whose arithmetic is mostly of 16 bits and ends in one of 32 bits (integers or floats), for a compiler that has one lane width in a loop
       # (nfcc): a part of the row at a time, first the values of 16 bits from which the wide end is made, then that end. So the
       # first loop has twice as many lanes. nil: no such row, too little to gain, or more values between them than CUTS.
       CUTS = 32
@@ -1681,12 +1788,10 @@ module UopGen
         return unless ats.empty? && exprs.size == 1 && exprs[0].op != :load && b - a >= 64
 
         e = exprs[0]
-        return if [e, *e.leaves(:keep)].any? { |x| HostImage.float?(x) }
-
         wide = {}.compare_by_identity
         short = ->(x) { x.lo >= -32_768 && x.hi <= 32_767 || x.lo >= 0 && x.hi <= 65_535 }
         walk = lambda do |x|
-          wide.fetch(x) { wide[x] = x.args.map { |y| walk.(y) }.any? | !short.(x) }
+          wide.fetch(x) { wide[x] = x.args.map { |y| walk.(y) }.any? | HostImage.float?(x) | !short.(x) }
         end
         keeps = e.leaves(:keep) # those inside of others come first
         return if keeps.any? { |k| walk.(k.args[0]) }
@@ -1850,7 +1955,8 @@ module UopGen
           from = e.args[0] # (in range: lo and hi are those of the float; image_held_* says so to the compiler)
           "((#{wide ? "int64_t" : "int32_t"})#{wide || !HostImage.float?(from) ? a[0] : "image_held_#{from.wide ? "double" : "float"}(#{a[0]})"})"
         when :fsqrt, :ffloor, :fround then "__builtin_#{{ fsqrt: "sqrt", ffloor: "floor", fround: "rint" }[e.op]}#{"f" unless e.wide}(#{a[0]})"
-        when :fmin, :fmax then "image_#{e.op.to_s[1..]}_#{e.wide ? "double" : "float"}(#{a.join(", ")})"
+        when :fmin, :fmax # (the builtin where one is a constant: nfcc makes an instruction of that one, and a call of the others)
+          e.args.any? { |x| x.op == :const } ? "__builtin_#{e.op}#{"f" unless e.wide}(#{a.join(", ")})" : "image_#{e.op.to_s[1..]}_#{e.wide ? "double" : "float"}(#{a.join(", ")})"
         when :fadd, :fsub, :fmul, :fdiv then "(#{a.join(" #{SIGN[e.op.to_s[1..].to_sym]} ")})"
         when :min, :max then "image_#{e.op}_#{t}(#{a.join(", ")})"
         when :gt then "(#{a[0]} > #{a[1]})"
@@ -2043,15 +2149,44 @@ module UopGen
       }
       #endif
 
+      // t[k] = from[o[k]] for k < n: a table of 32-bit numbers (int or float) read at computed places
+      #ifdef __EDG__
+      static void image_words(void *t, const void *from, const int32_t *o, int n) {
+        int k = 0;
+      #ifdef IMAGE_TAKE
+        k = n & ~7;
+        if (k) {
+          char *to = (char *)t;
+          const int32_t *at = o;
+          long left = k;
+          __asm__ volatile("1:\\n\\t" "vmovdqu (%1), %%ymm0\\n\\t" "vpcmpeqd %%ymm1, %%ymm1, %%ymm1\\n\\t"
+                           "vpgatherdd %%ymm1, (%3,%%ymm0,4), %%ymm2\\n\\t" "vmovdqu %%ymm2, (%0)\\n\\t"
+                           "addq $32, %0\\n\\t" "addq $32, %1\\n\\t" "subq $8, %2\\n\\t" "jnz 1b"
+                           : "+r"(to), "+r"(at), "+r"(left) : "r"(from) : "memory", "cc", "xmm0", "xmm1", "xmm2");
+        }
+      #endif
+        for (; k < n; k++) __builtin_memcpy((char *)t + 4 * k, (const char *)from + 4 * (long)o[k], 4);
+      }
+      #endif
+
       #define EXTREMES(T) \\
         static inline T image_choose_##T(int c, T a, T b) { return (T)(b ^ ((a ^ b) & -(T)c)); } \\
         static inline T image_min_##T(T a, T b) { return a < b ? a : b; } \\
         static inline T image_max_##T(T a, T b) { return a > b ? a : b; }
       EXTREMES(uint8_t) EXTREMES(int8_t) EXTREMES(uint16_t) EXTREMES(int16_t) EXTREMES(int32_t) EXTREMES(int64_t)
+      // fmin and fmax. nfcc calls libm for the builtins, which keeps a loop from being a vector loop: there they are choices,
+      // with the same result for a NaN (the other number)
+      #ifdef __EDG__
+      static inline float image_min_float(float a, float b) { return a < b || b != b ? a : b; }
+      static inline float image_max_float(float a, float b) { return a > b || b != b ? a : b; }
+      static inline double image_min_double(double a, double b) { return a < b || b != b ? a : b; }
+      static inline double image_max_double(double a, double b) { return a > b || b != b ? a : b; }
+      #else
       static inline float image_min_float(float a, float b) { return __builtin_fminf(a, b); }
       static inline float image_max_float(float a, float b) { return __builtin_fmaxf(a, b); }
       static inline double image_min_double(double a, double b) { return __builtin_fmin(a, b); }
       static inline double image_max_double(double a, double b) { return __builtin_fmax(a, b); }
+      #endif
       // A float whose conversion to int32_t is in range. nfcc checks each conversion, and the check keeps a loop from being a
       // vector loop unless the value is seen to be in range.
       #ifdef __EDG__
@@ -2103,9 +2238,28 @@ module UopGen
         HI = IMAGE_OP(add_epi32)(HI, IMAGE_OP(madd_epi16)(IMAGE_OP(unpackhi_epi16)(a_, b_), k_)); }
       #endif
 
+      #if defined(IMAGE_FIR_ASM) && IMAGE_FIR_ASM == 512
+      // the loop below for nfcc, 64 bytes a step: a permutation of the lower half of the table and one of the upper, and by each
+      // byte's top bit one of the two
+      static inline void image_table_asm(uint8_t *d, const uint8_t *s, const uint8_t *t, long n) {
+        __asm__ volatile("vmovdqu64 (%3), %%zmm1\\n\\t" "vmovdqu64 64(%3), %%zmm2\\n\\t" "vmovdqu64 128(%3), %%zmm3\\n\\t"
+          "vmovdqu64 192(%3), %%zmm4\\n\\t"
+          "1:\\n\\t"
+          "vmovdqu64 (%1), %%zmm0\\n\\t" "vmovdqa64 %%zmm0, %%zmm5\\n\\t" "vpermi2b %%zmm2, %%zmm1, %%zmm5\\n\\t"
+          "vpmovb2m %%zmm0, %%k1\\n\\t" "vpmovm2b %%k1, %%zmm6\\n\\t" "vpermi2b %%zmm4, %%zmm3, %%zmm0\\n\\t"
+          "vpternlogd $0xca, %%zmm5, %%zmm0, %%zmm6\\n\\t"
+          "vmovdqu64 %%zmm6, (%0)\\n\\t" "addq $64, %0\\n\\t" "addq $64, %1\\n\\t" "subq $64, %2\\n\\t" "jnz 1b\\n\\t" "vzeroupper"
+          : "+r"(d), "+r"(s), "+r"(n) : "r"(t) : "memory", "cc", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7",
+            "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15");
+      }
+      #endif
       static inline void image_table(uint8_t *restrict d, const uint8_t *restrict s, const uint8_t *t, int n) {
         int x = 0;
-      #if defined(__AVX512VBMI__) && defined(__AVX512BW__)
+      #if defined(IMAGE_FIR_ASM) && IMAGE_FIR_ASM == 512
+        x = n & ~63;
+        if (x) image_table_asm(d, s, t, x);
+        for (; x < n; x++) d[x] = t[s[x]];
+      #elif defined(__AVX512VBMI__) && defined(__AVX512BW__)
         const __m512i a = _mm512_load_si512(t), b = _mm512_load_si512(t + 64), e = _mm512_load_si512(t + 128), f = _mm512_load_si512(t + 192);
         for (; x < n; x += 64) {
           const __mmask64 m = n - x >= 64 ? ~0ull : ~0ull >> (64 - (n - x));
@@ -2128,6 +2282,48 @@ module UopGen
         for (; x < n; x++) d[x] = t[s[x]];
       }
 
+      #ifdef IMAGE_FIR_ASM
+      // the 16x16 block of the loop below: row k of d is byte k of 16 rows of s
+      static inline void image_transpose_block(uint8_t *d, int64_t dp, const uint8_t *s, int64_t sp) {
+        __asm__ volatile(
+        "vmovdqu (%0), %%xmm0\\n\\t" "vmovdqu (%0,%2), %%xmm1\\n\\t"
+        "vmovdqu (%0,%2,2), %%xmm2\\n\\t" "vmovdqu (%0,%3), %%xmm3\\n\\t"
+        "leaq (%0,%2,4), %0\\n\\t" "vmovdqu (%0), %%xmm4\\n\\t"
+        "vmovdqu (%0,%2), %%xmm5\\n\\t" "vmovdqu (%0,%2,2), %%xmm6\\n\\t"
+        "vmovdqu (%0,%3), %%xmm7\\n\\t" "leaq (%0,%2,4), %0\\n\\t"
+        "vinserti128 $1, (%0), %%ymm0, %%ymm0\\n\\t" "vinserti128 $1, (%0,%2), %%ymm1, %%ymm1\\n\\t"
+        "vinserti128 $1, (%0,%2,2), %%ymm2, %%ymm2\\n\\t" "vinserti128 $1, (%0,%3), %%ymm3, %%ymm3\\n\\t"
+        "leaq (%0,%2,4), %0\\n\\t" "vinserti128 $1, (%0), %%ymm4, %%ymm4\\n\\t"
+        "vinserti128 $1, (%0,%2), %%ymm5, %%ymm5\\n\\t" "vinserti128 $1, (%0,%2,2), %%ymm6, %%ymm6\\n\\t"
+        "vinserti128 $1, (%0,%3), %%ymm7, %%ymm7\\n\\t" "vpunpcklbw %%ymm1, %%ymm0, %%ymm8\\n\\t"
+        "vpunpckhbw %%ymm1, %%ymm0, %%ymm12\\n\\t" "vpunpcklbw %%ymm3, %%ymm2, %%ymm9\\n\\t"
+        "vpunpckhbw %%ymm3, %%ymm2, %%ymm13\\n\\t" "vpunpcklbw %%ymm5, %%ymm4, %%ymm10\\n\\t"
+        "vpunpckhbw %%ymm5, %%ymm4, %%ymm14\\n\\t" "vpunpcklbw %%ymm7, %%ymm6, %%ymm11\\n\\t"
+        "vpunpckhbw %%ymm7, %%ymm6, %%ymm15\\n\\t" "vpunpcklwd %%ymm9, %%ymm8, %%ymm0\\n\\t"
+        "vpunpckhwd %%ymm9, %%ymm8, %%ymm1\\n\\t" "vpunpcklwd %%ymm11, %%ymm10, %%ymm2\\n\\t"
+        "vpunpckhwd %%ymm11, %%ymm10, %%ymm3\\n\\t" "vpunpcklwd %%ymm13, %%ymm12, %%ymm4\\n\\t"
+        "vpunpckhwd %%ymm13, %%ymm12, %%ymm5\\n\\t" "vpunpcklwd %%ymm15, %%ymm14, %%ymm6\\n\\t"
+        "vpunpckhwd %%ymm15, %%ymm14, %%ymm7\\n\\t" "vpunpckldq %%ymm2, %%ymm0, %%ymm8\\n\\t"
+        "vpunpckhdq %%ymm2, %%ymm0, %%ymm9\\n\\t" "vpunpckldq %%ymm3, %%ymm1, %%ymm10\\n\\t"
+        "vpunpckhdq %%ymm3, %%ymm1, %%ymm11\\n\\t" "vpunpckldq %%ymm6, %%ymm4, %%ymm12\\n\\t"
+        "vpunpckhdq %%ymm6, %%ymm4, %%ymm13\\n\\t" "vpunpckldq %%ymm7, %%ymm5, %%ymm14\\n\\t"
+        "vpunpckhdq %%ymm7, %%ymm5, %%ymm15\\n\\t" "vpermq $0xd8, %%ymm8, %%ymm8\\n\\t"
+        "vmovdqu %%xmm8, (%1)\\n\\t" "vextracti128 $1, %%ymm8, (%1,%4)\\n\\t" "vpermq $0xd8, %%ymm9, %%ymm9\\n\\t"
+        "vmovdqu %%xmm9, (%1,%4,2)\\n\\t" "vextracti128 $1, %%ymm9, (%1,%5)\\n\\t" "leaq (%1,%4,4), %1\\n\\t"
+        "vpermq $0xd8, %%ymm10, %%ymm10\\n\\t" "vmovdqu %%xmm10, (%1)\\n\\t" "vextracti128 $1, %%ymm10, (%1,%4)\\n\\t"
+        "vpermq $0xd8, %%ymm11, %%ymm11\\n\\t" "vmovdqu %%xmm11, (%1,%4,2)\\n\\t" "vextracti128 $1, %%ymm11, (%1,%5)\\n\\t"
+        "leaq (%1,%4,4), %1\\n\\t" "vpermq $0xd8, %%ymm12, %%ymm12\\n\\t"
+        "vmovdqu %%xmm12, (%1)\\n\\t" "vextracti128 $1, %%ymm12, (%1,%4)\\n\\t" "vpermq $0xd8, %%ymm13, %%ymm13\\n\\t"
+        "vmovdqu %%xmm13, (%1,%4,2)\\n\\t" "vextracti128 $1, %%ymm13, (%1,%5)\\n\\t" "leaq (%1,%4,4), %1\\n\\t"
+        "vpermq $0xd8, %%ymm14, %%ymm14\\n\\t" "vmovdqu %%xmm14, (%1)\\n\\t" "vextracti128 $1, %%ymm14, (%1,%4)\\n\\t"
+        "vpermq $0xd8, %%ymm15, %%ymm15\\n\\t" "vmovdqu %%xmm15, (%1,%4,2)\\n\\t" "vextracti128 $1, %%ymm15, (%1,%5)\\n\\t"
+        "leaq (%1,%4,4), %1\\n\\t"
+        "vzeroupper"
+        : "+r"(s), "+r"(d) : "r"(sp), "r"(3 * sp), "r"(dp), "r"(3 * dp) : "memory", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4",
+          "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15");
+      }
+      #endif
+
       // rows from..to of d, w pixels each, are columns of s
       static inline void image_transpose(uint8_t *restrict d, int dp, const uint8_t *restrict s, int sp, int from, int to, int w) {
         for (int y = from; y < to; y += 16) {
@@ -2142,6 +2338,8 @@ module UopGen
             }
             for (int k = 0; k < 16; k++) _mm_storeu_si128((__m128i *)(d + (int64_t)(y + k) * dp + x), a[k]);
           }
+      #elif defined(IMAGE_FIR_ASM)
+          for (; y + 16 <= to && x + 16 <= w; x += 16) image_transpose_block(d + (int64_t)y * dp + x, dp, s + (int64_t)x * sp + y, sp);
       #endif
           for (int v = y; v < to && v < y + 16; v++)
             for (int u = x; u < w; u++) d[(int64_t)v * dp + u] = s[(int64_t)u * sp + v];
@@ -2160,7 +2358,7 @@ module UopGen
       #elif defined(IMAGE_FIR_ASM) || defined(__AVX2__)
       #define IMAGE_LANES 4
       #define IMAGE_WINDOW 16
-      #define IMAGE_REACH 16
+      #define IMAGE_REACH 32 // (a pick reads two windows: every second byte of 32)
       #endif
       // at: the first byte of the windows, -1: none. which: the bytes in it. k: the weights
       typedef struct { int pairs; int32_t *at; uint8_t *which; int16_t *k; } image_fir;
@@ -2337,12 +2535,21 @@ module UopGen
       // to[b] = the window at s + at[b], permuted by which[b], for the n blocks. n > 0
       static void image_pick_asm(void *to, const void *from, const int32_t *at, const uint8_t *which, long n, long scale) {
         __asm__ volatile(
+      #if IMAGE_FIR_ASM != 512
+          // xmm4: 16 in each byte, xmm3: 112 (0x70)
+          "vpcmpeqb %%xmm3, %%xmm3, %%xmm3\n\t" "vpabsb %%xmm3, %%xmm4\n\t" "vpsllw $4, %%xmm4, %%xmm4\n\t"
+          "vpsllw $3, %%xmm4, %%xmm3\n\t" "vpsubb %%xmm4, %%xmm3, %%xmm3\n\t"
+      #endif
           "1:\n\t" "movslq (%2), %%rax\n\t" "imulq %5, %%rax\n\t"
       #if IMAGE_FIR_ASM == 512
           "vmovdqu64 (%1,%%rax), %%zmm0\n\t" "vmovdqa64 (%3), %%zmm1\n\t" "vpermt2b 64(%1,%%rax), %%zmm1, %%zmm0\n\t"
           "vmovdqu64 %%zmm0, (%0)\n\t" "addq $64, %0\n\t" "addq $64, %3\n\t"
       #else
-          "vmovdqu (%1,%%rax), %%xmm0\n\t" "vpshufb (%3), %%xmm0, %%xmm0\n\t"
+          // the pick from the two windows: pshufb takes 0 for an index with its top bit, which index + 0x70 has from 16 on and
+          // index - 16 has below 16
+          "vmovdqa (%3), %%xmm1\n\t" "vpaddusb %%xmm3, %%xmm1, %%xmm2\n\t" "vpsubb %%xmm4, %%xmm1, %%xmm1\n\t"
+          "vmovdqu (%1,%%rax), %%xmm0\n\t" "vpshufb %%xmm2, %%xmm0, %%xmm0\n\t"
+          "vmovdqu 16(%1,%%rax), %%xmm2\n\t" "vpshufb %%xmm1, %%xmm2, %%xmm2\n\t" "vpor %%xmm2, %%xmm0, %%xmm0\n\t"
           "vmovdqu %%xmm0, (%0)\n\t" "addq $16, %0\n\t" "addq $16, %3\n\t"
       #endif
           "addq $4, %2\n\t" "decq %4\n\t" "jnz 1b\n\t" "vzeroupper"
@@ -2363,7 +2570,13 @@ module UopGen
       #if IMAGE_LANES == 16
       #define IMAGE_MOVE(D, A, I) _mm512_storeu_si512(D, _mm512_permutex2var_epi8(_mm512_loadu_si512(A), _mm512_load_si512(I), _mm512_loadu_si512((const char *)(A) + 64)))
       #else
-      #define IMAGE_MOVE(D, A, I) _mm_storeu_si128((__m128i *)(D), _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(A)), _mm_load_si128((const __m128i *)(I))))
+      static inline void image_move(void *to, const void *from, const uint8_t *which) {
+        const __m128i i = _mm_load_si128((const __m128i *)which);
+        const __m128i lo = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)from), _mm_adds_epu8(i, _mm_set1_epi8(0x70)));
+        const __m128i hi = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)((const char *)from + 16)), _mm_sub_epi8(i, _mm_set1_epi8(16)));
+        _mm_storeu_si128((__m128i *)to, _mm_or_si128(lo, hi));
+      }
+      #define IMAGE_MOVE(D, A, I) image_move(D, A, I)
       #endif
       #define IMAGE_PICK(D, W, X) { \
           const int n = IMAGE_WINDOW / (int)sizeof(D); \

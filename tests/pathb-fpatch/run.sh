@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # scripts/pathb-fpatch.rb: after each edit of unit.cpp, the program with the patched object prints what a clean build of
-# the edited source by g++ prints; edits it cannot patch are built in full. x86-64 Linux; needs scripts/setup-pathb.sh
+# the edited source by g++ prints; edits it cannot patch are built in full. x86-64 and arm64 Linux; needs scripts/setup-pathb.sh
 # (or PATHB_CPFE and PATHB_BASE).
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
-if [ "$(uname -sm)" != "Linux x86_64" ]; then echo "skip: x86-64 Linux only"; exit 0; fi
+case "$(uname -sm)" in "Linux x86_64" | "Linux aarch64") ;; *) echo "skip: x86-64 and arm64 Linux only"; exit 0 ;; esac
 cpfe=${PATHB_CPFE:-$root/build/pathb/cmake/bin/cpfe}
 if [ ! -x "$cpfe" ]; then echo "skip: no Path B harness"; exit 0; fi
 work=$(mktemp -d)
@@ -58,6 +58,10 @@ step data-changed full 's/table\[3\] = {1, 2, 3}/table[3] = {4, 5, 6}/'
 step new-static patch 's/calls++;/static int twice_calls = 5; calls += ++twice_calls;/'
 step chain-1 patch 's/return mul(add(2));/return mul(add(3));/'
 step chain-2 patch 's/return mul(add(3));/return mul(add(4)) + rarely(0);/'
+# (plain char is signed on x86-64 and unsigned on arm64)
+step char-sign patch 's/return -e \* 2;/volatile char c = (char)200; return -e * 2 + (c < 0);/'
+# (arm64 enters a function with a hidden result through a thunk; the same name, a plain result, must not keep it)
+step hidden-result patch 's/std::string s = "a longer literal that is new"; s += "!";/std::string s = "another"; s += "?";/'
 # (static and inline change the object's linkage, which the kept assembly's marks would not follow)
 step linkage full 's/^double real() {/inline double real() {/'
 
@@ -75,7 +79,7 @@ dbuild; dcheck edit "1 to compile"
 sed -i 's/return x + 41;/return x + 43;/' unit.cpp
 dbuild -MMD; dcheck dep-file "1 to compile"
 grep -q unit.cpp unit.d || { echo "FAIL driver: no dependency file"; fail=1; }
-dbuild -fPIC; dcheck unsupported-option "in full without it"
+dbuild -ffunction-sections; dcheck unsupported-option "in full without it"
 dbuild --cache="$work/store"; dcheck with-cache "pathb-fpatch: "
 if [ -n "$(ls "$work/store/objects" 2>/dev/null)" ]; then echo "FAIL driver: a patched object was cached"; fail=1; fi
 # a source error is reported once, by the front end
@@ -98,4 +102,15 @@ sed -i '0,/^struct/s//\n\n\nstruct/' unit.cpp
 dbuild -g; gcheck g-moved "moved: line numbers rewritten"
 sed -i 's/return x + 47;/\n    return x + 53;/' unit.cpp
 dbuild -g; gcheck g-moved-and-edited "1 to compile"
+# -fPIC: the patched object links into a shared library without text relocations, and the program using it is right
+pcheck() { # NAME WANTED-LOG-TEXT
+  dbuild -fPIC
+  if g++ -shared -Wl,-z,text unit.o -o libunit.so && g++ main.o libunit.so -Wl,-rpath,"$work" -o patched && g++ -std=c++17 -O0 main.cpp unit.cpp -o clean &&
+     cmp -s <(./patched) <(./clean) && grep -q -- "$2" log; then echo "ok driver $1"; else echo "FAIL driver $1"; cat log; fail=1; fi
+}
+pcheck pic-first "full build"
+sed -i 's/return x + 53;/return x + 59;/' unit.cpp
+pcheck pic-edit "1 to compile"
+sed -i 's/counter += x;/counter += 3 * x; static int seen; seen += x; counter += seen;/' unit.cpp
+pcheck pic-new-static "to compile of"
 exit $fail

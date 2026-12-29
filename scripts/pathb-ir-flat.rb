@@ -792,6 +792,7 @@ class FlatInline < FlatPass
     @hoist_buf = FlatBuf.new
     @last_buf = FlatBuf.new
     @fns = []        # the number of a name -> the function
+    @cycles = []     # the number of a name -> whether that function is in a call cycle
     @k = 0           # the copies made
     @once = []
     @a0 = ir.atom("0")
@@ -949,7 +950,7 @@ class FlatInline < FlatPass
       i += 1
     end
     h = head_facts(f)
-    b.refused = frame || named || h.ctor || h.weak_attr || (h.noinline && !empty_body?(f)) || signature_refused?(f, rets)
+    b.refused = frame || named || @cycles[f.sym] || h.ctor || h.weak_attr || (h.noinline && !empty_body?(f)) || signature_refused?(f, rets)
     b
   end
 
@@ -978,6 +979,85 @@ class FlatInline < FlatPass
       return true if !head_facts(f).always && !@once[f.sym] && !body_facts(f).asm
     end
     body_facts(f).refused
+  end
+
+  # ---- call cycles ----
+
+  # The numbers of the functions that f calls directly (cycle_functions of pathb-ir-opt.rb: an address that is only taken is
+  # no call).
+  def direct_callees(f)
+    op = f.op
+    span = f.span
+    syms = @ir.syms
+    kinds = @ir.kinds
+    found = {}
+    i = 0
+    n = op.length
+    while i < n
+      if op[i] == :call && span[i] > 0
+        j = i + 1
+        e = i + span[i]
+        j += span[j] == 0 ? 1 : span[j] if j < e
+        if j < e && span[j] == 0
+          t = op[j]
+          found[syms[t]] = true if t.is_a?(Integer) && t >= 0 && kinds[t] == FlatIR::FUNC && @fns[syms[t]]
+        end
+      end
+      i += 1
+    end
+    found.keys
+  end
+
+  # Marks in @cycles the functions that are reachable from their own callees: Tarjan's strongly connected components, with its
+  # own stack (call chains are long).
+  def find_cycles(forms)
+    refs = []
+    forms.each { |f| refs[f.sym] = direct_callees(f) if f.sym }
+    index = []
+    low = []
+    path = []
+    on_path = []
+    count = 0
+    forms.each do |f|
+      root = f.sym
+      next if root.nil? || index[root]
+
+      index[root] = low[root] = count
+      count += 1
+      path << root
+      on_path[root] = true
+      work = [[root, 0]]
+      until work.empty?
+        frame = work.last
+        v = frame[0]
+        w = refs[v][frame[1]]
+        if w
+          frame[1] += 1
+          if !index[w]
+            index[w] = low[w] = count
+            count += 1
+            path << w
+            on_path[w] = true
+            work << [w, 0]
+          elsif on_path[w] && index[w] < low[v]
+            low[v] = index[w]
+          end
+          next
+        end
+        work.pop
+        low[work.last[0]] = low[v] if !work.empty? && low[v] < low[work.last[0]]
+        next unless low[v] == index[v]
+
+        members = []
+        loop do
+          m = path.pop
+          on_path[m] = false
+          members << m
+          break if m == v
+        end
+        members.each { |m| @cycles[m] = true } if members.length > 1 || refs[v].include?(v)
+      end
+    end
   end
 
   # ---- a callee's templates ----
@@ -1962,6 +2042,7 @@ class FlatInline < FlatPass
       f.sym = @ir.syms[f.op[1]]
       fns[f.sym] = f
     end
+    find_cycles(forms)
     counts = @ref_count = Array.new(@ir.texts.length, 0)
     total = 1
     forms.each do |f|
@@ -2037,6 +2118,7 @@ class FlatInline < FlatPass
     # the templates and the lists of calls have served
     forms.each { |f| f.info = f.sites = nil }
     @fns = []
+    @cycles = []
     $stderr.write("pathb-ir-flat: made #{inlined} copies\n") if report
     forms
   end

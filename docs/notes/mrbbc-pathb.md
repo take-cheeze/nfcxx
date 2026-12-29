@@ -4487,6 +4487,60 @@ microcontroller), linked into the class's lists in place instead of being built 
   lowering proves (`const_rom_strings_kept`, a taint of the constant's reads over the closed world) that no write reaches
   them. The literal is still made; `mrbbc_setconst_rom` takes the static object only when the two are the same, and gives
   the register the static one, the literal's only other holder.
+  That taint gives each value a set of four kinds, and a value of several kinds must be allowed as each: a *flat container*
+  (the constant; an Array whose items are its Strings), an *element* (one of the Strings), a *deep container* (its items
+  may be containers of the Strings too: a `partition`, `zip`, `each_slice`, `each_cons`, `group_by` or `product`, an
+  Enumerator, a Hash's `to_a`, an Array or Hash literal that holds a tainted container, any Hash made from tainted values,
+  what a `map` whose block gives a container makes) and a *holder* (what a builtin made from a tainted argument: it may
+  be the argument or keep it). An item of a flat Array is an element, of a Hash an element or a pair, of a deep container
+  or a holder anything; an index, `fetch`, `at`, `dig`, `first`, `last`, `min`, `max`, `find`, a destructuring (refused)
+  and the block parameters of an iteration give items, so a value read out of a nested one is still followed
+  (`CONST.partition { ... }[1][0] << "!"` and `[CONST][0][0] << "!"` answer no). An index that is not a literal Integer,
+  Symbol or String may be a Range, so `CONST[i]` is an element or a part of the Array; `first(n)` likewise. A block's
+  value goes to the send that took the block (`[1].map { CONST }`, a `break`'s value, a block's `return` to its method),
+  a method's value to every send of its name, of its aliases, of a send by name and of a `&:name` block, and to a
+  `super` in a method of that name; a local a block writes is tainted at every point of its body. An element may go to
+  the String methods that make a new value (with a block `each_char`, `scan` and the like give the receiver back, and
+  `+str` is the String itself); a method only Strings have is taken on a value that may be a container too (a container
+  raises), and one only containers have on a value that may be an element. Anything the classification does not know
+  answers no: an unknown method, a store (an instance variable, a global, `[]=`, `<<`, `push`, a method ending in `!` or
+  `=`), a Range of tainted ends, a lambda's value, a block's value given to a program method, a `yield`, a `value[x]`
+  with a tainted index when the program may hold a Proc, a method object, an operator the program defines that returns
+  a tainted value. Once a tainted value is an argument of a builtin that may look it up (`h[x]`, `dig`), the block of
+  every `new` has tainted parameters (a Hash's default block takes the key); once one is an argument of a builtin that
+  may compare it with other values (`include?`, a Hash lookup), the first parameter of the program's `==`, `eql?`,
+  `<=>`, `===` and the like is tainted. A builtin that compares a container's items (`sort`, `max`, `uniq`, `any?(x)`,
+  `count(x)`, `a - b`) counts as such a comparison unless its receiver is the constant itself, read right before the
+  send, with no argument or a literal one: another container may hold an object of the program, and an argument may be
+  one (`[obj, CONST[0]].sort`, `CONST.any?(obj)`). A `to_str` that returns a tainted value is not followed (answers no),
+  like `to_ary`, `to_a`, `to_proc`, `coerce`, `call` and `each`. The answer is by name and kind (an Array
+  and a Hash of one name are asked apart). `tests/mrbbc/lower/const_rom_strings.rb` and
+  `tests/mrbbc/lower/const_rom_strings_nested.rb` have both sides.
+  *What the taint assumes about the core classes.* Every method the classification names is taken for the builtin of
+  String, Array, Hash, Symbol, Comparable, Enumerable, Kernel and Object, and a builtin is taken to call only builtins on
+  the Strings and their containers. The program's own `def` in the body of one of those classes or at the top level is
+  read: a send of such a name to a tainted value answers no. Everything else that may change those classes makes every
+  constant's answer no (`core_methods_changed`, one test of the whole program):
+  a `prepend`, `include`, `alias_method`, `remove_method`, `undef_method`, `attr*`, `define_method`, `class_eval`,
+  `module_eval`, `class_exec` or `module_exec` sent to a core class's constant, to a value that is no constant
+  (`[String].each { |c| c.prepend M }`; a String's `prepend("text")` is told apart by the argument, which must name a
+  class or module the program opens), or to self outside the scope of a class of the program
+  (the top level is Object's: `include M` there); an `alias` or `undef` there; a `send`, `__send__` or `public_send` of
+  one of those names, or any of them to a core class's constant; `instance_eval` or `instance_exec` on a core class;
+  `refine` or `using` anywhere; a core class under another name (`S = String`); a class opened through a path counts by
+  its last name (`class Object::String`). A method the program defines in a value class (String, Array, Hash, Symbol,
+  Comparable, Enumerable, Enumerator, Set, Struct, Range, Proc, MatchData, Regexp, Integer, Float, Numeric, NilClass,
+  TrueClass, FalseClass) under the name of a core method
+  (`core_method_name`: `Array#each`, `String#==`) also answers no for all: a builtin may call it on its own. So does one
+  defined on Object, Kernel, BasicObject, Module, Class or at the top level under a name builtins send to any value
+  (`to_s`, `to_str`, `to_ary`, `==`, `hash`, `eql?`, `<=>`, `each`, `coerce`, `inspect`, `dup`, `freeze` and the like).
+  A method of a new name on a core class (`String#blank?`) costs nothing but the sends of that name. Not seen: a
+  `prepend` whose class and module both come from variables, and what `--module` or the dynamic switches already turn off
+  (`define_method` and `send` of a computed name answer no through `dm_dynamic`; `method_missing` answers no).
+  `tests/mrbbc/lower/const_rom_strings_core.rb` is the static side and the eleven `const_rom_strings_core_*.rb` programs
+  the breaking one. The tests are known to detect the holes: the lowerer before the nested rule (`3f50a7c5d`) lowers
+  `const_rom_strings_nested.rb` and its binary ends with a fault (exit 139, a write into read-only memory), and the one
+  before this paragraph does the same for ten of the eleven core programs and for `const_rom_strings_core.rb`.
 
 Each node's `next` is the node the lowering expects before it on the same list (the class bodies in the order the boot runs
 them). The runtime links a node only when the list's static part is that node and the list has none of the node's names,
@@ -6476,6 +6530,16 @@ The Discourse world does not boot under it as it is: ActiveSupport moves `Enumer
 `mime_types_implementation=`). A patch that logged instead of raising found no other site over boot and one round of the 32
 probed pages. Build that world with `BC2CPP_MRBBC_NO_CONST_FINAL=1` (`--no-const-final`); the same goes for any program that loads ActiveSupport's Enumerable.
 
+## End of boot (`Object.__end_boot`)
+
+A program that calls `Object.__end_boot` marks the point where it has booted. The lowering then leaves out the first-thing
+`mrbbc_consts_final`, so boot redefines and removes constants as ever; from the call on, reassigning or removing a constant
+raises `FrozenError`, and so does redefining, removing or undefining a method (`--no-const-final` leaves the methods rule in
+place). A redefinition is a second definition on the same method table, or a definition on a core class of a name it has a
+builtin for. New methods, overrides in a program's subclass, `include`, `prepend`, `extend` and changes of visibility still work.
+Discourse as it is would not serve under this: a probe after boot counted about 60 to 130 run-time definition events a round
+(per-object extend, class_attribute writers, a few defs and aliases).
+
 ## Constant freeze (`Object.__freeze_constants`)
 
 The closed world's rule that a booted program redefines no constant, as an opt-in call: after it, setting, reassigning or removing a
@@ -6487,3 +6551,19 @@ On the Discourse world (measured with the freeze turned on by a patch, 96 reques
 warm-up round, no constant is touched and the pages are unchanged; frozen at the end of boot, requests fail, because files are still
 required at first use (`Scheduler`, `http_accept_language` and more, about 150 constant events in the first round). A server has to
 warm up every path before it freezes, and a path it missed raises.
+
+## A faster runtime: profile-guided build and huge pages for the code
+
+Both are off by default, and neither changes what a program does.
+
+- `BC2CPP_MRBBC_PGO=generate:DIR` builds the runtime's objects (gcc) to write their counts into `DIR` when the program exits;
+  run it on a typical load, then build again with `BC2CPP_MRBBC_PGO=use:DIR`. The same `DIR` and runtime sources are needed for
+  both. The program's own C is not part of it.
+- `-DMRBBC_HUGE_TEXT=1` (in `RT_CFLAGS`, Linux) moves the program's code onto transparent huge pages before `main`, when the
+  kernel allows `madvise`. It copies the code at each start and stops sharing it between processes, and `perf` no longer
+  resolves it by file. `MRBBC_HUGE_TEXT=0` in the environment turns it off at run time.
+
+On the Discourse world (32 pages, two processes run side by side, medians of 16 warm rounds, one machine): PGO 249, 252, 255 and
+254 ms to 244, 229, 245 and 245 ms (trained on the same pages, so an upper estimate); huge pages 258 and 305 ms to 248 and 270
+(the second pair was noisy; means 2 to 3% lower); both together 264 and 252 ms to 257 and 245. With huge pages, 192 MB of the
+code was on them and the resident size was 73 MB higher.
