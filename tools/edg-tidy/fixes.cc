@@ -283,7 +283,8 @@ void return_void(const Source &s, size_t i, const Diagnostic &, Fixes &out) {
   }
   if (e >= s.n || e == i + 1) return;
   const size_t gap = s.begin(i + 1) - s.begin(i);
-  const bool in_block = s.is(i - 1, "{") || s.is(i - 1, ";") || s.is(i - 1, "}") || s.is(i - 1, ":");
+  /* A label's statement is the label's child, not the block's. */
+  const bool in_block = s.is(i - 1, "{") || s.is(i - 1, ";") || s.is(i - 1, "}");
   if (!in_block) {
     out.push_back({s.begin(i), 6, " {"});
     out.push_back({s.end(e), 0, " return;\n}"});
@@ -333,7 +334,19 @@ void inconsistent_braces(const Source &s, size_t, const Diagnostic &d, Fixes &ou
 }
 
 void trailing_comma(const Source &s, size_t, const Diagnostic &d, Fixes &out) {
-  if (d.message.find("should have") != npos) out.push_back({s.buf.offset_of(d.line, d.col), 0, ","});
+  const size_t at = s.buf.offset_of(d.line, d.col);
+  /* After an X macro's use the list may well end in a comma already. */
+  auto it = std::lower_bound(s.t.begin(), s.t.end(), at, [](const Tok &a, size_t o) { return a.offset < o; });
+  size_t j = static_cast<size_t>(it - s.t.begin());
+  if (j > 0 && s.is(j - 1, ")")) {
+    int depth = 0;
+    while (j-- > 0) {
+      if (s.is(j, ")")) ++depth;
+      else if (s.is(j, "(") && --depth == 0) break;
+    }
+    if (j > 0 && j != npos && (s.is(j - 2, "{") || s.is(j - 2, ","))) return;
+  }
+  if (d.message.find("should have") != npos) out.push_back({at, 0, ","});
 }
 
 void default_argument(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
@@ -623,6 +636,11 @@ bool operator_before(const Source &s, size_t i) {
   if (Source::precedence(w) >= 0 || w == "!" || w == "~" || w == "?") return true;
   if (w.size() > 1 && w.back() == '=') return true;
   if (w != "=" || i < 3) return false;
+  if (s.word(i - 2) && s.is(i - 3, ",")) {
+    for (size_t j = i - 3; j-- > 0 && !s.is(j, ";") && !s.is(j, "{") && !s.is(j, "}");) {
+      if (s.is(j, "bool") || s.is(j, "auto")) return false;
+    }
+  }
   return !(s.word(i - 2) && (s.word(i - 3) || s.is(i - 3, "*") || s.is(i - 3, "&") || s.is(i - 3, ">")));
 }
 bool operator_after(const Source &s, size_t j) {
@@ -704,9 +722,14 @@ void implicit_bool(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
   } else if (from == "bool" || (q.size() > 2 && q[1] == "bool")) {
     size_t e = s.unary_end(i);
     if (e == npos) return;
-    /* A comparison that starts here is what is converted. */
+    /* A comparison or a logical expression that starts here is what is converted. */
     const size_t whole = s.binary_end(i, 5);
-    for (size_t j = i; whole != npos && j < whole; ++j) {
+    const std::string &joined = s.text(e + 1);
+    if ((joined == "&&" || joined == "||") && i > 0 && (s.is(i - 1, "=") || s.is(i - 1, "return"))) {
+      e = s.binary_end(i, 0);
+      if (e == npos) return;
+    }
+    for (size_t j = i; e < whole && whole != npos && j < whole; ++j) {
       if (s.is(j, "(") || s.is(j, "[")) j = s.close(j);
       else if (Source::precedence(s.text(j)) == 5 || Source::precedence(s.text(j)) == 6) {
         e = s.binary_end(j + 1, 7);
@@ -855,6 +878,11 @@ void trailing_return(const Source &s, size_t i, const Diagnostic &, Fixes &out) 
                          s.is(from, "constexpr") || s.is(from, "explicit") || s.is(from, "friend") ||
                          s.is(from, "extern") || (from > 0 && s.t[from].kind == EDG_TOK_STRING))) {
     ++from;
+  }
+  while (s.is(from, "__attribute__") && s.is(from + 1, "(")) {
+    const size_t c = s.close(from + 1);
+    if (c == npos) return;
+    from = c + 1;
   }
   /* A macro that stands for specifiers stays in front. */
   auto macro_like = [](const std::string &w) {
