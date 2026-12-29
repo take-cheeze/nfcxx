@@ -49,7 +49,7 @@ p SEEN
 # a hook that raises: the constant is there
 class Strict
   def self.const_added(name)
-    raise ArgumentError, "no #{name}" if name == :BAD
+    raise ArgumentError, "no #{name}" if name.start_with?('BAD')
   end
   begin
     BAD = 1
@@ -59,7 +59,7 @@ class Strict
   p BAD
 end
 begin
-  Strict.const_set(:BAD, 2)
+  Strict.const_set(:BAD2, 2)
 rescue ArgumentError => e
   puts e.message
 end
