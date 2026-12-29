@@ -144,7 +144,7 @@ its 14 device files give 152 kernels, and none is refused.
 | this processor, 4 threads, images an eighth as wide | 30 | 0.5639 | 15.51 | 4.7 s |
 | V68 cDSP of a Radxa Dragon Q8B, the same | 30 | 0.5639 | 15.51 | 85 s |
 | the same, with the two render kernels written by hand | 30 | 0.5639 | 15.51 | 40 s |
-| the same, with the scheduler and the loads as they are now and the key sort by hand as well | 30 | 0.5639 | 15.51 | 20.7 s |
+| the same, with the scheduler and the loads as they are now, and the sorts, sums and tile ranges by hand as well | 30 | 0.5639 | 15.51 | 19.4 s |
 
 - With halves as bits only, the two render kernels were 85 % of the time on a processor, and 72 % of the backward one was the
   conversion of halves in software (36 % each way); the fibers' scheduler was 10 % beside it, the tensor-core products 5 %. With
@@ -187,6 +187,14 @@ its 14 device files give 152 kernels, and none is refused.
   scatter finds a key's place among the keys of its digit with ten votes of the warp for each key; by hand a tile of 4096 keys
   is a counting sort, a key after the other, with the same result (integers: the Gaussians after 8 steps are the same bits).
 
+- `lib/cuda/cpu/native/instantgs_binning.c` is `identifyTileRangesAndRankTies` (`rasterizer/binning.cu`): where a tile's pairs
+  begin and end, and the pairs with equal sorted bits in the order of their depth bits and splats. The kernel ranks them with
+  votes, matches and shuffles, 80 operations of the warp for a thread; by hand the 32 pairs of a warp are arrays and a vote is a
+  loop, step for step the kernel's (the same bits after 8 steps, where 11,416 pairs change places; a wrong order shows at once).
+- `lib/cuda/cpu/native/cub.c` is not InstantGS's: the integer kernels of `lib/cuda/cub/device.cu` (the sums and scans of
+  `cub::DeviceScan`, `DeviceSelect::Flagged`, the passes of `DeviceRadixSort`) as loops over a tile. `tests/cuda/native/cub.cu`
+  runs them compiled and by hand against the host.
+
 What the DSP's time was after the renders, and what became of it (the 30 steps, 4 threads, kernels by hand as named):
 
 | V68 cDSP | both renders by hand | + a reduction once for a group | + aligned loads | + lanes hand on, stacks spread | + the key sort by hand | + a thread's words together |
@@ -198,8 +206,10 @@ What the DSP's time was after the renders, and what became of it (the 30 steps, 
 | all kernels | 44.0 s | 38.6 s | 35.8 s | 25.0 s | 22.1 s | 20.2 s |
 | the 30 training steps | 40.3 s | 35.0 s | 32.4 s | 24.7 s | 22.3 s | 20.7 s |
 
-- The run has 210 million operations of a warp (72 for each thread of the optimizer's step, 700 for each of the SSIM loss's).
-  They are still about a quarter of the DSP's time; the rest of the optimizer's step is its own code, a thread after the other.
+- With the tile ranges and CUB's integer kernels by hand as well (1.5 s of kernels that were mostly operations of a warp): 18.2 s
+  in kernels and 19.4 s for the 30 steps.
+- The run had 210 million operations of a warp (72 for each thread of the optimizer's step, 700 for each of the SSIM loss's).
+  Those that are left are still about a quarter of the DSP's time; the rest of the optimizer's step is its own code, a thread after the other.
   On this processor, one thread, compiled kernels only: 19.0 s in kernels became 13.0 s, and the Gaussians after 8 steps are the
   same bits as before, with and without the three files of kernels by hand.
 - On the DSP the program is one shared object of all modules; device memory is its heap, so a scene has to fit beside it in the
@@ -217,7 +227,8 @@ What the DSP's time was after the renders, and what became of it (the 30 steps, 
 
 `tests/cuda/cpu/run.sh` and `tests/cuda/hexagon/run.sh` build the programs of `tests/cuda/vulkan` for the two targets and run them; the
 second one needs the Hexagon SDK to build and a worker to run. Both also run `tests/cuda/native`: a kernel that is replaced by one
-written by hand for half of its blocks, and the vector operations of `lanes.h` against the host's. `tests/cuda/cpu/halves.cu` runs
+written by hand for half of its blocks, the vector operations of `lanes.h` against the host's, and the integer kernels of device-wide
+CUB compiled and by hand (`cub.cu`). `tests/cuda/cpu/halves.cu` runs
 the operations on halves over values of every kind, built with the floats kept, with bits only and (on a host) with the conversion
 in software: the three print the same hash. `tests/cuda/cpu/warp.cu` checks the operations of a warp against the host's values for
 every thread: reductions over the warp, the same one again with other values, two groups of lanes at once, votes, lanes that

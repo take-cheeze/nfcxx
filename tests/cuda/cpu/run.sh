@@ -30,7 +30,8 @@ build_native() {   # NAME OBJECTS...
   echo "ok   $n.cu builds"
 }
 "${CC:-cc}" -O2 -fno-math-errno -I"$root/lib/cuda/cpu" -c "$nat/lanes_expect.c" -o "$out/lanes_expect.o" || { echo "FAIL lanes_expect.c"; exit 1; }
-"$root/scripts/nfcxx-cuda-native.sh" cpu "$out/kernels.so" "$nat/kernels.c" && "$root/scripts/nfcxx-cuda-native.sh" cpu "$out/lanes.so" "$nat/lanes_kernel.c" ||
+"$root/scripts/nfcxx-cuda-native.sh" cpu "$out/kernels.so" "$nat/kernels.c" && "$root/scripts/nfcxx-cuda-native.sh" cpu "$out/lanes.so" "$nat/lanes_kernel.c" &&
+  "$root/scripts/nfcxx-cuda-native.sh" cpu "$out/cub.so" "$root/lib/cuda/cpu/native/cub.c" ||
   { echo "FAIL scripts/nfcxx-cuda-native.sh cpu"; exit 1; }
 # Halves (halves.cu): with their floats kept beside their bits, the default; that with the conversion in software; bits only.
 build_halves() {   # TAG FLAGS...
@@ -51,7 +52,7 @@ build_warp() {
   fi
   echo "ok   warp.cu builds"
 }
-build target & build_warp & build fmad NFCXX_CUDA_FMAD=0 & build_native native & build_native lanes "$out/lanes_expect.o" &
+build target & build_warp & build_native cub "$root/lib/cuda/cub/device.cu" & build fmad NFCXX_CUDA_FMAD=0 & build_native native & build_native lanes "$out/lanes_expect.o" &
 build_halves floats NFCXX_UNUSED=1 & build_halves soft NFCXX_CPU_NATIVE_HALF=0 & build_halves bits NFCXX_CPU_HALF_FLOATS=0 NFCXX_CPU_NATIVE_HALF=0 & wait
 for t in target fmad; do
   [ -x "$out/$t" ] || { rc=1; continue; }
@@ -79,6 +80,18 @@ else
 fi
 if [ -x "$out/warp" ]; then
   for threads in 1 4; do run "warp.cu: every thread's values are the host's on $threads threads" env NFCXX_CPU_THREADS=$threads "$out/warp"; done
+else
+  rc=1
+fi
+# The integer kernels of device-wide CUB (tests/cuda/native/cub.cu): compiled, and written by hand (lib/cuda/cpu/native/cub.c),
+# where the report of NFCXX_CPU_TRACE=1 has to name all eight of them.
+if [ -x "$out/cub" ]; then
+  run "cub.cu: sort, sums and selection are the host's, compiled" "$out/cub"
+  for threads in 1 4; do
+    got=$(NFCXX_CPU_THREADS=$threads NFCXX_CPU_TRACE=1 NFCXX_CUDA_NATIVE="$out/cub.so" timeout 120 "$out/cub" 2>&1); s=$?
+    [ $s = 0 ] && [ "$(grep -c 'by hand' <<< "$got")" = 8 ] && echo "ok   cub.cu: the same with its eight kernels written by hand on $threads threads" ||
+      { echo "$got"; echo "FAIL cub.cu with kernels written by hand on $threads threads: status $s"; rc=1; }
+  done
 else
   rc=1
 fi

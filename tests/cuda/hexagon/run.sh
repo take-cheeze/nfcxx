@@ -31,7 +31,8 @@ build_native() {   # NAME OBJECTS...
   echo "ok   $n.cu builds"
 }
 "${CC:-cc}" -O2 -fno-math-errno -I"$root/lib/cuda/cpu" -c "$nat/lanes_expect.c" -o "$out/lanes_expect.o" || { echo "FAIL lanes_expect.c"; exit 1; }
-"$root/scripts/nfcxx-cuda-native.sh" hexagon "$out/kernels.o" "$nat/kernels.c" && "$root/scripts/nfcxx-cuda-native.sh" hexagon "$out/lanes.o" "$nat/lanes_kernel.c" ||
+"$root/scripts/nfcxx-cuda-native.sh" hexagon "$out/kernels.o" "$nat/kernels.c" && "$root/scripts/nfcxx-cuda-native.sh" hexagon "$out/lanes.o" "$nat/lanes_kernel.c" &&
+  "$root/scripts/nfcxx-cuda-native.sh" hexagon "$out/cub.o" "$root/lib/cuda/cpu/native/cub.c" ||
   { echo "FAIL scripts/nfcxx-cuda-native.sh hexagon"; exit 1; }
 # Halves (tests/cuda/cpu/halves.cu): with their floats kept beside their bits, the default, and with bits only.
 build_halves() {   # TAG FLAGS...
@@ -49,9 +50,9 @@ build_warp() {
   fi
   echo "ok   warp.cu builds"
 }
-build target & build_warp & build fmad NFCXX_CUDA_FMAD=0 & build_native native & build_native lanes "$out/lanes_expect.o" &
+build target & build_warp & build_native cub "$root/lib/cuda/cub/device.cu" & build fmad NFCXX_CUDA_FMAD=0 & build_native native & build_native lanes "$out/lanes_expect.o" &
 build_halves floats NFCXX_UNUSED=1 & build_halves bits NFCXX_CPU_HALF_FLOATS=0 & wait
-[ -x "$out/target" ] && [ -x "$out/fmad" ] && [ -x "$out/native" ] && [ -x "$out/lanes" ] && [ -x "$out/halves-floats" ] && [ -x "$out/halves-bits" ] && [ -x "$out/warp" ] || exit 1
+[ -x "$out/target" ] && [ -x "$out/fmad" ] && [ -x "$out/native" ] && [ -x "$out/lanes" ] && [ -x "$out/halves-floats" ] && [ -x "$out/halves-bits" ] && [ -x "$out/warp" ] && [ -x "$out/cub" ] || exit 1
 [ -n "${NFCXX_HEXAGON_WORKER:-}" ] || { echo "SKIP: cuda hexagon: no NFCXX_HEXAGON_WORKER for the runs"; exit 0; }
 rc=0
 for t in target fmad; do
@@ -70,6 +71,12 @@ for threads in 1 4; do
   [ "$got" = "$want" ] && echo "ok   halves.cu on $threads threads of the DSP gives what the bits alone give" || { echo "FAIL halves.cu on $threads threads of the DSP: $got, not $want"; rc=1; }
 done
 for threads in 1 4; do run "warp.cu: every thread's values are the host's on $threads threads of the DSP" env NFCXX_HEXAGON_THREADS=$threads "$out/warp"; done
+run "cub.cu: sort, sums and selection are the host's, compiled, on the DSP" "$out/cub"
+for threads in 1 4; do   # written by hand (lib/cuda/cpu/native/cub.c): the report has to name all eight kernels
+  got=$(NFCXX_HEXAGON_THREADS=$threads NFCXX_CPU_TRACE=1 NFCXX_CUDA_NATIVE="$out/cub.o" timeout 120 "$out/cub" 2>&1); s=$?
+  [ $s = 0 ] && [ "$(grep -c 'by hand' <<< "$got")" = 8 ] && echo "ok   cub.cu: the same with its eight kernels written by hand on $threads threads of the DSP" ||
+    { echo "$got"; echo "FAIL cub.cu with kernels written by hand on $threads threads of the DSP: status $s"; rc=1; }
+done
 run "native.cu runs as compiled on the DSP" "$out/native"
 for threads in 1 4; do
   run "native.cu runs with its kernel written by hand on $threads threads of the DSP" env NFCXX_HEXAGON_THREADS=$threads NFCXX_CUDA_NATIVE="$out/kernels.o" "$out/native" native
