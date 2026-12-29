@@ -358,8 +358,15 @@ class vk_rt {
     vkGetPhysicalDeviceMemoryProperties(pd_, &mp);
     const VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     int mt = -1;
-    for (uint32_t i = 0; i < mp.memoryTypeCount; i++)
-      if ((mr.memoryTypeBits & (1u << i)) && (mp.memoryTypes[i].propertyFlags & want) == want) { mt = (int)i; break; }
+    VkMemoryPropertyFlags prefer = 0;
+#ifdef NFCXX_SYCL_CACHED_HEAP
+    // <amp.h> copies results back from the heap with memcpy, and a discrete GPU's uncached host memory reads ~100x slower
+    prefer = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+#endif
+    for (VkMemoryPropertyFlags need : {want | prefer, want}) {
+      for (uint32_t i = 0; mt < 0 && i < mp.memoryTypeCount; i++)
+        if ((mr.memoryTypeBits & (1u << i)) && (mp.memoryTypes[i].propertyFlags & need) == need) mt = (int)i;
+    }
     if (mt < 0) fail("no host-visible coherent memory for the heap");
     VkMemoryAllocateFlagsInfo mfi{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
     mfi.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;

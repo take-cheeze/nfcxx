@@ -16,6 +16,9 @@
 #include <strings.h>
 #undef index
 
+#ifndef NFCXX_SYCL_CACHED_HEAP
+#define NFCXX_SYCL_CACHED_HEAP  // the host reads kernels' results out of the heap (rt_vulkan.hpp)
+#endif
 #include <sycl/sycl.hpp>
 
 #include <algorithm>

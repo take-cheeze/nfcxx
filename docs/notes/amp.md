@@ -2,7 +2,7 @@
 
 Status: **first step**. `lib/amp/include/amp.h` maps a part of C++ AMP onto the SYCL subset, so a kernel is a SYCL kernel
 and needs no back end of its own. Tested on the CPU path (g++ and nfcxx) and on Vulkan with lavapipe
-(`tests/amp/run.sh`). Not tested on a real GPU.
+(`tests/amp/run.sh`), where an NVIDIA GeForce RTX 5050 passes all of it (see "On a GPU").
 
 ```
 scripts/sycl-build.rb --amp --cpu prog.cpp -o prog                          # kernels are C++ loops
@@ -15,6 +15,20 @@ The interest is in running existing AMP code: Microsoft deprecated AMP in Visual
 Windows and Direct3D there is [nanoha](https://github.com/tanikaze-project/nanoha) with the
 [otoha](https://github.com/tanikaze-project/otoha) runtime, which this header takes as the reference where the
 specification is unclear.
+
+## On a GPU
+
+Run `tests/amp/run.sh` with the GPU's Vulkan driver (`VK_ICD_FILENAMES`). On NVIDIA:
+
+- `--amp` asks the kernels to keep NaN and infinity (`SignedZeroInfNanPreserve`); without it the driver folded
+  `0 / (v - v)` to a number.
+- Everything a kernel calls is inlined. A call left in place keeps values in the invocation's stack, which is heap memory
+  across the bus: a 16M-element saxpy took 1371 ms a launch instead of 38 ms.
+- The heap is one host-visible buffer in system memory, host-cached so that `synchronize` reads it quickly. Kernels reach
+  it across the bus: that saxpy runs at 5 GB/s, where the same kernel on a heap in device memory ran at 177 GB/s (tried
+  by hand with a 180 MB heap in the card's host-visible memory, which the host then reads very slowly). Shadows in device
+  memory, copied by the runtime, are what is missing.
+- NVIDIA cannot be asked to keep `float` denormals, so a math function may flush them.
 
 ## Supported
 
