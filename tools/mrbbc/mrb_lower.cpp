@@ -542,6 +542,8 @@ struct Shared {
   bool static_mixins = false;                    // LowerOptions::static_mixins
   bool direct_disabled = false;                 // a refinement, prepend, extend, eval, or a removal of a method by name
   bool direct_mixin_only = false;               // direct_disabled by prepend, extend or a block eval alone (sole_self_target)
+  bool direct_pure_mixin_only = false;          // direct_disabled by prepend or extend alone (no eval or singleton_class)
+  std::set<std::string> module_defined_names;   // instance method names defined in any module body, class_block, or non-class scope
   bool visibility_all = false;                  // bare private/protected at top level or dynamic visibility call
   std::set<std::string> visibility_scopes;      // class/module scopes that call bare private/protected/module_function
   std::set<std::string> visibility_names;       // method names passed as symbols to private/protected/etc.

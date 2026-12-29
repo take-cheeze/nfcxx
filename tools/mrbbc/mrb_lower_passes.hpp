@@ -3952,9 +3952,12 @@ void direct_static_prepare(Shared &sh, const mrb::Irep &root) {
            sh.defined.count(name) == 0;
   };
   // MIXIN_ONLY: these change which of two methods of a name a receiver finds, but give a name no method of their own. A name
-  // with one def in the program keeps it (sole_self_target); every other rule reads direct_disabled and stays off.
+  // with one def in the program keeps it (sole_self_target). When only prepend/extend appear (direct_pure_mixin_only), a name
+  // that no module body (nor core module) defines as an instance method cannot be added or overridden by prepend/extend, so
+  // bindable_name still holds for it.
   static const std::set<std::string> mixing = {"prepend", "extend", "instance_eval", "class_eval", "module_eval", "singleton_class"};
-  bool mixes = false;
+  static const std::set<std::string> pure_mixing = {"prepend", "extend"};
+  bool mixes = false, other_mixes = false;
   bool class_const = false, new_with_arg = false, alias_method_def = false, alias_method_call = false;
   for (const mrb::Irep *irep : irep_tree(root)) {
     const std::vector<mrb::Insn> insns = decode_lowered(*irep);
@@ -4029,9 +4032,14 @@ void direct_static_prepare(Shared &sh, const mrb::Irep &root) {
         case mrb::OP_UNDEF:
           sh.direct_disabled = true;
           break;
-        case mrb::OP_TDEF: case mrb::OP_SDEF: case mrb::OP_DEF:
-          alias_method_def = alias_method_def || sym_at(*irep, in.args.at(1), in.pc) == "alias_method";
+        case mrb::OP_TDEF: case mrb::OP_SDEF: case mrb::OP_DEF: {
+          const std::string dname = sym_at(*irep, in.args.at(1), in.pc);
+          alias_method_def = alias_method_def || dname == "alias_method";
+          if (in.op != mrb::OP_SDEF &&
+              (sh.module_bodies.count(irep) != 0 || sh.class_blocks.count(irep) != 0 || sh.class_ids.count(irep) == 0))
+            sh.module_defined_names.insert(dname);
           break;
+        }
         case mrb::OP_SETCONST: case mrb::OP_SETMCNST: {
           // a constant bound to another class (C = D): a subclass through C is a subclass of D, so D's name is poisoned
           for (std::size_t j = i; j-- > 0 && i - j <= 6;) {
@@ -4053,8 +4061,16 @@ void direct_static_prepare(Shared &sh, const mrb::Irep &root) {
           const unsigned n = cs.n, k = cs.k, base = cs.base;
           const bool self_call = cs.self_call && in.op != mrb::OP_SSENDB;
           if (disabling.count(name) != 0 && !raising_eval(in, name)) {
-            if (mixing.count(name) != 0) mixes = true;
+            if (pure_mixing.count(name) != 0) mixes = true;
+            else if (mixing.count(name) != 0) mixes = other_mixes = true;
             else sh.direct_disabled = true;
+          }
+          if (self_call && (sh.module_bodies.count(irep) != 0 || sh.class_blocks.count(irep) != 0) &&
+              (name == "attr_reader" || name == "attr_writer" || name == "attr_accessor" || name == "attr")) {
+            for (const std::string &an : attr_names(*irep, insns, i)) {
+              if (name != "attr_writer") sh.module_defined_names.insert(an);
+              if (name == "attr_writer" || name == "attr_accessor") sh.module_defined_names.insert(an + "=");
+            }
           }
           if (name == "alias_method") {
             // two literal names on self are an ALIAS (collect lists them in sh.aliases); any other form names no alias here
@@ -4119,7 +4135,10 @@ void direct_static_prepare(Shared &sh, const mrb::Irep &root) {
   }
   if (class_const && new_with_arg) sh.direct_disabled = true;  // Class.new(superclass): a subclass of any class
   if (alias_method_def && alias_method_call) sh.direct_disabled = true;  // the program's own alias_method may alias any names
-  if (mixes && !sh.direct_disabled) sh.direct_disabled = sh.direct_mixin_only = true;
+  if (mixes && !sh.direct_disabled) {
+    sh.direct_disabled = sh.direct_mixin_only = true;
+    sh.direct_pure_mixin_only = !other_mixes;
+  }
 }
 
 // Receiver-class facts (type_facts): the sites the program proves to hold a class's instance or class object. The proofs:
@@ -4285,7 +4304,8 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
         std::string fresh, old;
         const bool plain_alias = name == "alias_method" && in.op == mrb::OP_SSEND && sh.defined.count(name) == 0 &&
                                  alias_method_names(*irep, insns, i, fresh, old);
-        if (rebinding.count(name) != 0 && !blockless_raising_eval && !plain_alias &&
+        const bool pure_mixin = sh.direct_pure_mixin_only && (name == "prepend" || name == "extend");
+        if (rebinding.count(name) != 0 && !blockless_raising_eval && !plain_alias && !pure_mixin &&
             !static_dyn_computed(*irep, insns, i, name))
           return;
       }
@@ -4765,8 +4785,8 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
   for (const auto &a : sh.aliases) {
     if (a.first == "new") g_new_safe = false;
   }
-  g_new_exact = g_new_safe && sh.defined.count("allocate") == 0 && sh.native_names.count("allocate") == 0 &&
-                sh.direct_no_bind.count("allocate") == 0;
+  g_new_exact = g_new_safe && !sh.direct_pure_mixin_only && sh.defined.count("allocate") == 0 &&
+                sh.native_names.count("allocate") == 0 && sh.direct_no_bind.count("allocate") == 0;
   for (const auto &a : sh.aliases) {
     if (a.first == "allocate") g_new_exact = false;
   }
@@ -7134,7 +7154,8 @@ void singleton_walk(const mrb::Irep &irep, const std::string &scope, bool body) 
 
 // The gates both rules share: a name with one meaning at run time.
 bool bindable_name(const Shared &sh, const std::string &name, bool natives_ok = false) {
-  if (!g_direct_static_sends || sh.direct_disabled || sh.dm_id >= 0 || sh.dyn_reader >= 0 || sh.dyn_writer >= 0 || g_module_mode)
+  const bool mixin_ok = sh.direct_pure_mixin_only && sh.module_defined_names.count(name) == 0 && !mruby_builtin_name(name);
+  if (!g_direct_static_sends || (sh.direct_disabled && !mixin_ok) || sh.dm_id >= 0 || sh.dyn_reader >= 0 || sh.dyn_writer >= 0 || g_module_mode)
     return false;
   if (sh.direct_no_bind.count(name) != 0 || (!natives_ok && sh.native_names.count(name) != 0) || sh.top.count(name) != 0) return false;
   if (name == "new" || name == "call" || name == "method_missing" || name == "respond_to_missing?" ||
