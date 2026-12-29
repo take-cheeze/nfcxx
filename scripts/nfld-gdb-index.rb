@@ -65,15 +65,18 @@ module Nfld
       v
     end
 
+    # (a `while`: a `return` out of a `loop` block unwinds in compiled code, and this is read for every entry)
     def uleb
       v = 0
       shift = 0
-      loop do
-        b = u8
+      b = 128
+      while b >= 128
+        b = @data.getbyte(@at)
+        @at += 1
         v |= (b & 127) << shift
         shift += 7
-        return v if b < 128
       end
+      v
     end
 
     # abbreviation code -> [tag, [attribute, form, implicit value]...]

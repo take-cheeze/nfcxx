@@ -1994,15 +1994,15 @@ module Nfld
       @globals.each_value { |s| mark(s.section, work) if s.kind >= WEAK && visible?(s) }
       until work.empty?
         s = work.pop
-        follow(s.obj, relocations(s), 0, nil, work) unless s.rela.nil?
+        follow(s.obj, s.rela[0], s.rela[0] + s.rela[1], work) unless s.rela.nil?
         s.functions&.each do |eh, rec|
           next if rec.live
           rec.live = true
-          rels = relocations(eh)
-          follow(eh.obj, rels, rec.rel_from, rec.rel_to, work)
+          table = eh.rela[0] # (a record's relocations are places in its words: eight bytes each)
+          follow(eh.obj, table + 8 * rec.rel_from, table + 8 * rec.rel_to, work)
           next if rec.cie.live
           rec.cie.live = true
-          follow(eh.obj, rels, rec.cie.rel_from, rec.cie.rel_to, work)
+          follow(eh.obj, table + 8 * rec.cie.rel_from, table + 8 * rec.cie.rel_to, work)
         end
       end
       sweep
@@ -2036,18 +2036,23 @@ module Nfld
       s.followers&.each { |m| mark(m, work) }
     end
 
-    # Marks what the relocations rels[from...to] refer to.
-    def follow(obj, rels, from, to, work)
-      to ||= rels.size
-      while from < to
-        sym = obj.symbol(rels[from + 1] >> 32)
+    # Marks what the relocations in obj's bytes at ... stop refer to. Only each one's symbol is read, the high half of its
+    # second word: an Array of every table's words would be most of the pass.
+    def follow(obj, at, stop, work)
+      data = obj.data
+      last = -1
+      while at < stop
+        n = data.getbyte(at + 12) | data.getbyte(at + 13) << 8 | data.getbyte(at + 14) << 16 | data.getbyte(at + 15) << 24
+        at += 24
+        next if n == last
+        last = n
+        sym = obj.symbol(n)
         if !sym.section.nil?
           mark(sym.section, work) unless sym.section.marked
         elsif @o.keep_boundaries && sym.kind < WEAK && !sym.name.nil?
           name = boundary(sym.name)
           @named.delete(name)&.each { |s| mark(s, work) } unless name.nil?
         end
-        from += 3
       end
     end
 
@@ -2091,6 +2096,8 @@ module Nfld
       unwind = unwind_records(place)
       taken = @o.icf == :safe ? address_taken(place) : {}
       ids = {}
+      @told = {}
+      tables = {}
       kinds = {}
       classes = []
       refs = [] # by section: the candidates that it refers to
@@ -2104,7 +2111,7 @@ module Nfld
         key = "#{Nfld.out_name(s.name)} #{s.flags} #{s.size} ".b
         key << fold_targets(s.obj, relocations(s), 0, nil, 0, place, ids, uses)
         unwind[n]&.each do |eh, rec|
-          rels = relocations(eh)
+          rels = (tables[eh] ||= relocations(eh)) # (unpacked once: each function has a record in the same table)
           key << "|" << fold_record(eh, rec.cie, rels, rec.cie.rel_from, place, ids, uses)
           key << "|" << fold_record(eh, rec, rels, rec.rel_from + 3, place, ids, uses) # (without the function's address)
         end
@@ -2112,19 +2119,30 @@ module Nfld
         refs << uses
         classes << (kinds[key] ||= kinds.size)
       end
-      count = kinds.size
+      split_classes(classes, refs, kinds.size)
+      @told = nil
+      fold(list, classes, unwind)
+    end
+
+    # Splits the classes whose members refer to different classes until none does. A section alone in its class stays so, and
+    # is not looked at again.
+    def split_classes(classes, refs, count)
       loop do
+        sizes = {}
+        classes.each { |c| sizes[c] = (sizes[c] || 0) + 1 }
         kinds = {}
-        split = classes.each_with_index.map do |c, n|
+        split = {} # a member's new class
+        classes.each_with_index do |c, n|
+          next if sizes[c] == 1
           key = "#{c}".dup
           refs[n].each { |m| key << " " << classes[m].to_s }
-          kinds[key] ||= kinds.size
+          split[n] = (kinds[key] ||= count + kinds.size)
         end
-        classes = split
-        break if kinds.size == count
-        count = kinds.size
+        parts = sizes.count { |_, size| size > 1 }
+        split.each { |n, c| classes[n] = c }
+        break if kinds.size == parts
+        count += kinds.size
       end
-      fold(list, classes, unwind)
     end
 
     # A function's section: not one that is reached by its name or its place
@@ -2189,21 +2207,29 @@ module Nfld
         return false
       end
       at = data.index("\x8d".b)
+      places = nil # (where s's relocations are, read once and only if a byte looks like a lea)
       until at.nil?
         if at + 6 <= s.size && data.getbyte(at + 1) & 0xc7 == 5
           to = at + 6 + data.byteslice(at + 2, 4).unpack1("l<")
-          return true if to >= 0 && to < s.size && !relocated?(s, at + 2)
+          if to >= 0 && to < s.size
+            places ||= relocated_places(s)
+            return true unless places.key?(at + 2)
+          end
         end
         at = data.index("\x8d".b, at + 1)
       end
       false
     end
 
-    def relocated?(s, off)
+    def relocated_places(s)
+      places = {}
       rels = relocations(s)
       i = 0
-      i += 3 while i < rels.size && rels[i] != off
-      i < rels.size
+      while i < rels.size
+        places[rels[i]] = true
+        i += 3
+      end
+      places
     end
 
     # Whether a relocation is a call's or a jump's
@@ -2224,31 +2250,34 @@ module Nfld
       fold_targets(eh.obj, rels, from, rec.rel_to, rec.pos, place, ids, uses) << " " << bytes
     end
 
-    # The relocations rels[from...to] as words that are equal for equal references; the candidates referred to go to uses.
+    # The relocations rels[from...to] as bytes that are equal for equal references; the candidates referred to go to uses.
+    # Each symbol is described once (@told): a large section has many thousand relocations against few of them.
     def fold_targets(obj, rels, from, to, base, place, ids, uses)
       to ||= rels.size
       text = "".b
       while from < to
         info = rels[from + 1]
-        text << "#{rels[from] - base} #{info & 0xffffffff} #{rels[from + 2]} "
+        text << [rels[from] - base, info & 0xffffffff, rels[from + 2]].pack("q<q<q<")
         if info >> 32 == 0
           text << "- "
         else
           sym = obj.symbol(info >> 32)
-          if sym.kind < WEAK || sym.kind == SHARED || sym.type == STT_IFUNC || preemptible?(sym)
-            text << "n#{ids[sym] ||= ids.size} "
-          elsif sym.section.nil?
-            text << "a#{sym.value} "
-          elsif place.key?(sym.section)
-            uses << place[sym.section]
-            text << "c#{sym.value} "
-          else
-            text << "s#{ids[sym.section] ||= ids.size}+#{sym.value} "
-          end
+          told = (@told[sym] ||= fold_told(sym, place, ids))
+          text << told[0]
+          uses << told[1] unless told[1].nil?
         end
         from += 3
       end
       text
+    end
+
+    # [what a relocation against sym says of it, the candidate it is in or nil]
+    def fold_told(sym, place, ids)
+      return ["n#{ids[sym] ||= ids.size} ", nil] if sym.kind < WEAK || sym.kind == SHARED || sym.type == STT_IFUNC || preemptible?(sym)
+      return ["a#{sym.value} ", nil] if sym.section.nil?
+      candidate = place[sym.section]
+      return ["c#{sym.value} ", candidate] unless candidate.nil?
+      ["s#{ids[sym.section] ||= ids.size}+#{sym.value} ", nil]
     end
 
     # Each class's first section stays; the symbols of the others go to it, and their unwind information goes.

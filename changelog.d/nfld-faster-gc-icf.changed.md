@@ -1,0 +1,1 @@
+- nfld links faster with `--gc-sections`, `--icf` and `--gdb-index`.
