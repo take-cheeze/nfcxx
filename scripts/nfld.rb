@@ -888,13 +888,15 @@ module Nfld
            "-no-copy-dt-needed-entries", "-nostdlib", "-sort-common", "-warn-common", "-fatal-warnings", "-no-fatal-warnings",
            "-no-keep-memory", "-cref", "-no-print-gc-sections", "-no-warn-rwx-segments", "-no-warn-execstack",
            "-warn-execstack", "-warn-rwx-segments", "-no-warn-mismatch", "-no-ld-generated-unwind-info", "-ld-generated-unwind-info",
-           "-undefined-version", "-no-undefined-version", "-no-rosegment", "-rosegment", "-gdb-index", "-no-gdb-index",
+           "-undefined-version", "-no-undefined-version", "-no-rosegment", "-rosegment",
            "-no-warn-symbol-ordering", "-no-call-graph-profile-sort", "-no-demangle", "-demangle", "-Qy", "-no-allow-multiple-definition",
            "-no-mmap-output-file", "-no-fork", "-fork", "-traditional-format",
            "-error-limit=0",
            # (nfld keeps each function's address its own unless --icf)
            "-ignore-data-address-equality"
         nil
+      when "-gdb-index" then o.gdb_index = true
+      when "-no-gdb-index" then o.gdb_index = false
       when "-x", "-discard-all" then o.discard_all = true
       when "-noinhibit-exec" then o.unresolved = :warn if o.unresolved == :error
       when "-error-rwx-segments" then o.error_rwx = true
@@ -4436,6 +4438,7 @@ module Nfld
     end
     check_debug_file(options)
     linker_for(options).link
+    add_gdb_index(options)
     split_debug(options)
     0
   rescue Unsupported => e
@@ -4458,5 +4461,6 @@ require_relative "nfld-deflate"
 require_relative "nfld-zstd-out"
 require_relative "nfld-emit"
 require_relative "nfld-debugfile"
+require_relative "nfld-gdb-index"
 
 exit Nfld.main(ARGV) if $PROGRAM_NAME == __FILE__

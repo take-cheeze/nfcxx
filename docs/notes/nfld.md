@@ -253,6 +253,14 @@ sections, a section's address before the ones that precede it (but with `-n` or 
 Accepted and ignored: `-O1` and up, and
 `-z cet-report=error` (nfld does not look at the objects' CET marks).
 
+## The index for gdb
+
+`--gdb-index` (`scripts/nfld-gdb-index.rb`) appends `.gdb_index` (version 7) to the written output, as `mold` builds it: the
+compilation units, their address ranges and the names of `.debug_gnu_pubnames` and `.debug_gnu_pubtypes`, so the objects need
+`-ggnu-pubnames`. Unlike `mold` it keeps those two sections, and it writes no index, with a warning, when a unit with code has
+no names, for type units (`-fdebug-types-section`) and for 64-bit DWARF: gdb trusts an index for every name. One process builds it,
+about 95 ms for the 45,000 names of `tools/pathb-cg` where `mold` takes 7.
+
 ## Compressed debug sections
 
 The processes that write the output compress the debug sections they relocate, a slice of about 2 MiB at a time in shards of
