@@ -6,7 +6,8 @@
 // rounded to a float and then to a half. The DSP's vector unit does the same (its IEEE operations on halves and floats; measured on
 // a V68 against nfcxx_kernel.h: no difference), so a kernel written with these gives the bits of the compiled one.
 //
-// A mask has all bits of a lane set or none. The place of a thread among the lanes is the kernel's choice.
+// A mask has all bits of a lane set or none. The place of a thread among the lanes is the kernel's choice. A quarter of the lanes
+// as 32 floats is a `qv`, for sums across the lanes.
 #ifndef NFCXX_NATIVE_LANES_H
 #define NFCXX_NATIVE_LANES_H
 #include "../nfcxx_kernel.h"
@@ -38,13 +39,13 @@ NFC_INLINE int nl_ex2_of(nl_ex2_t *e, const nfc_launch *l) {
 
 // 1 / x of a half x, as the compiled kernel has it (a float's division, then the nearest half)
 NFC_INLINE u16 nl_rcp(u16 x) { return nfc_f2h_rn(0, 1.0f / nfc_h2f(0, x)); }
-// A second table, of 1 / x for the halves from 2^-11 to 1 (0x1000 to 0x3c00), which hv_rcp reads: what 1 - a is for an opacity a.
+// A second table, of 1 / x for the halves from 2^-9 to 1 (0x1800 to 0x3c00), which hv_rcp reads: what 1 - a is for an opacity a.
 // A kernel that uses both tables asks for NL_TABLES_BYTES, fills them in begin() (nl_tables_fill) and gets its part in a block
 // (nl_tables_of). The two tables and the places of the threads' gathers are within 64 KB.
-#define NL_RCP_LO 0x1000
-#define NL_RCP_N 0x2c01
+#define NL_RCP_LO 0x1800
+#define NL_RCP_N 0x2401
 #define NL_RCP_TABLE ((2 * NL_RCP_N + 127) & ~127)
-#define NL_TABLES_WORKERS 16
+#define NL_TABLES_WORKERS 32
 #define NL_TABLES_BYTES (NL_EX2_TABLE + NL_RCP_TABLE + 256 * NL_TABLES_WORKERS)
 typedef struct { const u16 *table; u16 *slot; } nl_rcp_t;
 NFC_INLINE void nl_tables_fill(const nfc_launch *l) {
