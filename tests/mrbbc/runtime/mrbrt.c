@@ -33326,7 +33326,17 @@ void mrbbc_array_new(MV *dst, long argc, const MV *size, const MV *val) {
   if (argc == 1 && tag_of(size) == MRBBC_ARY) {
     n = ary_of(size)->len;
     out = new_ary_value(n);
-    for (i = 0; i < n; i++) rc_push_item(&ary_of(&out)->items[ary_of(&out)->len++], ary_of(size)->items[i]);
+    {
+      MAry *da = ary_of(&out);
+      MV *items = da->items;
+      const MV *src = ary_of(size)->items;
+#if RC_COUNT_ON
+      for (i = 0; i < n; i++) rc_push_item(&items[i], src[i]);
+#else
+      if (n > 0) memcpy(items, src, (size_t)n * sizeof(MV));
+#endif
+      da->len = n;
+    }
     rc_fput(dst, out);
     return;
   }
@@ -33339,7 +33349,16 @@ void mrbbc_array_new(MV *dst, long argc, const MV *size, const MV *val) {
     out = new_ary_value(n);
     gc_unprotect(mark);
   }
-  for (i = 0; i < n; i++) rc_push_item(&ary_of(&out)->items[ary_of(&out)->len++], v);
+  {
+    MAry *da = ary_of(&out);
+    MV *items = da->items;
+#if RC_COUNT_ON
+    for (i = 0; i < n; i++) rc_push_item(&items[i], v);
+#else
+    for (i = 0; i < n; i++) items[i] = v;
+#endif
+    da->len = n;
+  }
 #if MRBBC_VALUE != 16
   /* Array.new(n, 0.0) hands its Array straight to the lowered code (its only caller), as mrbbc_ary_lit does: the lowered
    * code may store Float items of it unboxed until the runtime reads it ("Float items of Arrays", ary_flt_seen) */
