@@ -111,7 +111,8 @@ struct R64Emit : Emit {
     if (!keep.empty() && keep.back().second > 2040) from = keep[0].second, sum(T6 + 1, SP + 1, from);
     for (auto &x : keep) {
       bool fp = isfreg(x.first);
-      op(store ? fp ? "fsd" : sx() : fp ? "fld" : lx()), r(x.first + 1), comma(), n(x.second - from), t(from ? "(t6)\n" : "(sp)\n");
+      const bool fw = m.opt.flen == 32;   // (ilp32f has no fsd)
+      op(store ? fp ? fw ? "fsw" : "fsd" : sx() : fp ? fw ? "flw" : "fld" : lx()), r(x.first + 1), comma(), n(x.second - from), t(from ? "(t6)\n" : "(sp)\n");
     }
   }
   void epilogue(bool state) {
@@ -315,6 +316,7 @@ struct R64Emit : Emit {
       case MImm:
         if (!i.fp) return number(i.d, i.sz == 4 ? (int64_t)(int32_t)i.imm : i.imm);
         if (i.imm) throw Error{"a float without a constant"};
+        if (rv32 && i.sz == 8) return two("fcvt.d.w", i.d, 0);
         return two(i.sz == 8 ? "fmv.d.x" : "fmv.w.x", i.d, 0);
       case MLea: {
         const Mem &a = i.mem;

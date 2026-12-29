@@ -5,6 +5,10 @@
 #if defined(__unix__) || defined(__APPLE__)
 #include <signal.h>
 #include <poll.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <sys/uio.h>
 #include <unistd.h>
 #endif
 #if !(defined(__unix__) || defined(__APPLE__)) && defined(__has_include)
@@ -13673,6 +13677,8 @@ static int key_code(const MV *x, uint64_t *out, int depth) {
     case MRBBC_INT: c = (uint64_t)int_of(x); break;
     /* a Symbol key is eql? to the same symbol only (hash_index_linear compares the indexes) */
     case MRBBC_SYM: c = (uint64_t)sym_index(x); break;
+    /* without a code a Bignum key, or an Array holding one, turned the index off for good */
+    case MRBBC_BIG: c = value_hash(x, depth); break;
     case MRBBC_STR: c = str_key_code(str_of(x)->p, (size_t)str_of(x)->len); break;
     case MRBBC_FLT: {
       double d = flt_of(x);
@@ -35844,7 +35850,10 @@ static void sock_popen(MV *dst, MV *argv) {
  * 1 connect(ip, port, timeout) -> fd; 2 recv(fd, n) -> String, nil at the end, :wait; 3 send(fd, string) -> count or :wait;
  * 4 close(fd); 5 wait(fd, writing, timeout) -> true or false; 6 setsockopt(fd, level, option, value);
  * 11 listen on a UNIX path -> fd; 12 connect to one(path, timeout) -> fd; 13 accept(fd) -> fd or :wait; 14 socketpair() -> [fd, fd];
- * 15 shutdown(fd, 0 reading, 1 writing, 2 both). */
+ * 15 shutdown(fd, 0 reading, 1 writing, 2 both).
+ * For ractor_prelude.rb's ports, POSIX's own calls on any host layer: 16 channel() -> [read fd, write fd];
+ * 17 send_all(fd, string, fds), the descriptors going with the first byte; 18 recv_all(fd, n) -> [a String of n bytes, the
+ * descriptors that came with them], nil at the end of the stream; 19 close(fd). */
 static double sock_timeout(const MV *v) {
   return tag_of(v) == MRBBC_INT ? (double)int_of(v) : tag_of(v) == MRBBC_FLT ? flt_of(v) : -1.0;
 }
@@ -35852,10 +35861,158 @@ static long sock_int(const MV *v) {
   v = conv_arg(v, MRBBC_INT);
   return (long)int_of(v);
 }
+#define CHANNEL_FDS 120 /* descriptors in one message (Linux takes 253) */
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
+#if defined(__unix__) || defined(__APPLE__)
+typedef union {
+  struct cmsghdr head;
+  char room[CMSG_SPACE(CHANNEL_FDS * sizeof(int))];
+} ChannelControl;
+
+static void channel_error(void) { host_error(-errno); }
+
+static void channel_send(int fd, const MV *data, const MV *fds) {
+  const MStr *s = str_of(data);
+  const MAry *a = ary_of(fds);
+  long sent = 0;
+  ChannelControl control;
+  if (a->len > CHANNEL_FDS) mrbbc_raise("ArgumentError", "too many ports in one message");
+  if (a->len > 0 && s->len == 0) mrbbc_raise("ArgumentError", "bad socket operation");
+  while (sent < s->len) {
+    struct iovec io;
+    struct msghdr m;
+    ssize_t n;
+    memset(&m, 0, sizeof m);
+    io.iov_base = (char *)s->p + sent;
+    io.iov_len = (size_t)(s->len - sent);
+    m.msg_iov = &io;
+    m.msg_iovlen = 1;
+    if (sent == 0 && a->len > 0) {
+      struct cmsghdr *c;
+      int list[CHANNEL_FDS];
+      long i;
+      for (i = 0; i < a->len; i++) list[i] = (int)int_of(&a->items[i]);
+      memset(&control, 0, sizeof control);
+      m.msg_control = control.room;
+      m.msg_controllen = CMSG_SPACE((size_t)a->len * sizeof(int));
+      c = CMSG_FIRSTHDR(&m);
+      c->cmsg_level = SOL_SOCKET;
+      c->cmsg_type = SCM_RIGHTS;
+      c->cmsg_len = CMSG_LEN((size_t)a->len * sizeof(int));
+      memcpy(CMSG_DATA(c), list, (size_t)a->len * sizeof(int));
+    }
+    n = sendmsg(fd, &m, MSG_NOSIGNAL);
+    if (n < 0 && errno == EINTR) continue;
+    if (n < 0) channel_error();
+    sent += n;
+  }
+}
+
+static void channel_recv(MV *dst, int fd, long size) {
+  char *buf;
+  long got = 0, nfds = 0, i;
+  int list[CHANNEL_FDS];
+  ChannelControl control;
+  MV r[3];
+  MrbbcGCFrame frame;
+  if (size <= 0) mrbbc_raise("ArgumentError", "negative length given");
+  if ((buf = malloc((size_t)size)) == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+  while (got < size) {
+    struct iovec io;
+    struct msghdr m;
+    struct cmsghdr *c;
+    ssize_t n;
+    memset(&m, 0, sizeof m);
+    io.iov_base = buf + got;
+    io.iov_len = (size_t)(size - got);
+    m.msg_iov = &io;
+    m.msg_iovlen = 1;
+    m.msg_control = control.room;
+    m.msg_controllen = sizeof control.room;
+    n = recvmsg(fd, &m, 0);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) {
+      const int err = errno;
+      free(buf);
+      for (i = 0; i < nfds; i++) close(list[i]);
+      if (n < 0) host_error(-err);
+      rc_fput(dst, nil_value());
+      return;
+    }
+    for (c = CMSG_FIRSTHDR(&m); c != NULL; c = CMSG_NXTHDR(&m, c)) {
+      const long count = c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS ? (long)((c->cmsg_len - CMSG_LEN(0)) / sizeof(int)) : 0;
+      for (i = 0; i < count && nfds < CHANNEL_FDS; i++) {
+        memcpy(&list[nfds], CMSG_DATA(c) + i * sizeof(int), sizeof(int));
+        fcntl(list[nfds], F_SETFD, FD_CLOEXEC);
+        nfds++;
+      }
+    }
+    got += n;
+  }
+  mrbbc_gc_enter(&frame, r, 3);
+  rc_fput(&r[0], new_ary_value(2));
+  rc_fput(&r[1], new_str_enc(MRBBC_ENC_BINARY, buf, size));
+  free(buf);
+  mrbbc_ary_push(&r[0], &r[1]);
+  rc_fput(&r[1], new_ary_value(nfds));
+  for (i = 0; i < nfds; i++) {
+    r[2] = int_value(list[i]);
+    mrbbc_ary_push(&r[1], &r[2]);
+  }
+  mrbbc_ary_push(&r[0], &r[1]);
+  rc_fput(dst, r[0]);
+  mrbbc_gc_leave(&frame);
+}
+#endif
+
+static void channel_sock(MV *dst, MV *argv, long argc, long op) {
+  if (argc != (op == 16 ? 1 : op == 17 ? 4 : op == 18 ? 3 : 2)) mrbbc_raise("ArgumentError", "bad socket operation");
+#if defined(__unix__) || defined(__APPLE__)
+  if (op == 16) {
+    int fds[2], i;
+    MV r[2];
+    MrbbcGCFrame frame;
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) channel_error();
+    for (i = 0; i < 2; i++) fcntl(fds[i], F_SETFD, FD_CLOEXEC);
+    mrbbc_gc_enter(&frame, r, 2);
+    rc_fput(&r[0], new_ary_value(2));
+    for (i = 0; i < 2; i++) {
+      r[1] = int_value(fds[i]);
+      mrbbc_ary_push(&r[0], &r[1]);
+    }
+    rc_fput(dst, r[0]);
+    mrbbc_gc_leave(&frame);
+    return;
+  }
+  {
+    const int fd = (int)sock_int(&argv[2]);
+    if (op == 17) {
+      if (tag_of(&argv[3]) != MRBBC_STR || tag_of(&argv[4]) != MRBBC_ARY) mrbbc_raise("ArgumentError", "bad socket operation");
+      channel_send(fd, &argv[3], &argv[4]);
+      rc_fput(dst, nil_value());
+    } else if (op == 18) {
+      channel_recv(dst, fd, sock_int(&argv[3]));
+    } else {
+      close(fd);
+      rc_fput(dst, nil_value());
+    }
+  }
+#else
+  (void)dst; (void)argv;
+  mrbbc_raise("NotImplementedError", "ractor ports need a hosted target");
+#endif
+}
+
 void mrbbc_sock(MV *dst, MV *argv, long argc) {
   long op = argc > 0 ? sock_int(&argv[1]) : -1, r = 0;
   const long want = op == 0 || op == 4 || op == 9 ? 2 : op == 6 ? 5 : op == 2 || op == 3 ? 3 : op == 7 || op == 14 ? 1 : op == 8 ? 6 :
                     op == 11 || op == 13 ? 2 : op == 10 || op == 12 || op == 15 ? 3 : 4;
+  if (op >= 16 && op <= 19) {
+    channel_sock(dst, argv, argc, op);
+    return;
+  }
   if (argc != want || op < 0 || op > 15) mrbbc_raise("ArgumentError", "bad socket operation");
   if (op == 11 || op == 12) {
     const char *path = host_string(&argv[2], 1);

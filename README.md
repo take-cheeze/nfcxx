@@ -45,6 +45,7 @@ tests/ffi/run.sh          # nfcffi (lib/ffi): C compiled at run time, called thr
 ./nfcxx --bundle-libs x.cpp -o x # copy libstdc++, libgcc_s and the program's own .so files into x (also -shared, nfcc; docs/notes/bundle.md)
 ./nfcxx nix develop       # a user-space Nix for flakes: build, run, shell, develop, flake ... without root, daemon or /nix (docs/notes/nix.md)
 tests/nix/run.sh          # nfcxx nix: language, store paths, sandboxed builds, flakes; compared with stock nix when it is there
+./nfcxx container --wayland foot # on a Mac: a Linux program in an Apple container VM, --x11 or --wayland for windows (docs/notes/container.md)
 tests/bundle/run.sh       # nfcbundle: bundled executables and shared objects run without their libraries (both backends)
 LIBTORCH=dir tests/bundle/torch.sh # libtorch with CUDA bundled into one 2.4 GB program, plugins through --bundle-stubs (by hand)
 ./nfcc app.c -lcuda -o app   # -lcuda (or CMake's CUDA::cuda_driver) goes through libcudart: no libcuda.so.1 to link or start (docs/notes/cuda-driver.md)

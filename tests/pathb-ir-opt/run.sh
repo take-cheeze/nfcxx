@@ -89,9 +89,9 @@ if ! grep -q '(call' "$out/tail_block.ir" && grep -q '(wadd int %0 %0)' "$out/ta
 # An early-returning callee is inlined as a loop that runs once: each return stores the result slot and breaks. A callee whose
 # return is inside one of its loops is inlined too, with a done flag that a test after that loop reads.
 "${RUBY:-ruby}" "$root/scripts/pathb-ir-opt.rb" --inline early_return.ir > "$out/early_return.ir" || fail=1
-if ! grep -q '(call int &"clamp0"' "$out/early_return.ir" && grep -q '(block (store int $"ret.i1" (const int 0)) (break))' "$out/early_return.ir" \
-   && grep -q '(let %1 int (load int $"ret.i1"))' "$out/early_return.ir" && ! grep -q '(call' "$out/early_return.ir" \
-   && grep -q '(store bool $"done.i2" (const bool 1))' "$out/early_return.ir"; then
+if ! grep -q '(call int &"clamp0"' "$out/early_return.ir" && grep -q '(block (store int $"inl.ret.i1" (const int 0)) (break))' "$out/early_return.ir" \
+   && grep -q '(let %1 int (load int $"inl.ret.i1"))' "$out/early_return.ir" && ! grep -q '(call' "$out/early_return.ir" \
+   && grep -q '(store bool $"inl.done.i2" (const bool 1))' "$out/early_return.ir"; then
   echo "early return: ok"; else echo "early return: FAIL"; fail=1; fi
 # Returns inside loops and switches (a nested loop, a switch in a loop with a continue, a loop in a switch of a void callee):
 # after inlining, and after inlining and scalar replacement, main gives the results of the C program in return_in_loop.args
@@ -171,7 +171,7 @@ if grep '^(function "dtor_like"' "$out/shrink_kind1.ir" | grep -q '(slot "tmp.1"
 # --scope-facts: each inlined body is bracketed by (life-start $"x.iK") and (life-end $"x.iK") for the slots it hoists, and nothing
 # is added without the flag.
 "${RUBY:-ruby}" "$root/scripts/pathb-ir-opt.rb" --inline --scope-facts early_return.ir > "$out/early_facts.ir" || fail=1
-if grep -q '(life-start $"ret.i1")' "$out/early_facts.ir" && grep -q '(life-end $"ret.i1")' "$out/early_facts.ir" \
+if grep -q '(life-start $"inl.ret.i1")' "$out/early_facts.ir" && grep -q '(life-end $"inl.ret.i1")' "$out/early_facts.ir" \
    && ! grep -q 'life-' "$out/early_return.ir"; then echo "scope facts: ok"; else echo "scope facts: FAIL"; fail=1; fi
 # A callee with a goto and a label is inlined, and each copy's labels get a suffix of their own: two calls of it leave no call
 # and two different label names (the asm goto of the kernel's static_cpu_has is such a callee).

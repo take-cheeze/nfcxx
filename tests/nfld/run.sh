@@ -7,13 +7,14 @@ set -u
 here=$(cd "$(dirname "$0")" && pwd -P); repo=$(cd "$here/../.." && pwd -P)
 case "$(uname -sm)" in "Linux x86_64" | "Linux aarch64") ;; *) echo "nfld: skipped (Linux x86-64 and arm64 only)"; exit 0 ;; esac
 . "$here/lib.sh"
-# the options' tests, those of what GNU ld does and the linker scripts' at the same time (options.sh, gnu.sh, script.sh, riscv.sh, compress.sh)
+# the options' tests, those of what GNU ld does and the linker scripts' at the same time (options.sh, gnu.sh, script.sh, riscv.sh, compress.sh, emit.sh)
 bash "$here/options.sh" > options.log 2>&1 & options=$!
 bash "$here/gnu.sh" > gnu.log 2>&1 & gnu=$!
 own=""; if [ "$arch" = aarch64 ]; then bash "$here/aarch64.sh" > own.log 2>&1 & own=$!; fi # (what is AArch64's only)
 bash "$here/script.sh" > script.log 2>&1 & script=$!
 bash "$here/riscv.sh" > riscv.log 2>&1 & riscv=$!
 bash "$here/compress.sh" > compress.log 2>&1 & compress=$!
+bash "$here/emit.sh" > emit.log 2>&1 & emit=$!
 
 compilers=(g++); command -v clang++ > /dev/null && compilers+=(clang++)
 for cxx in "${compilers[@]}"; do
@@ -114,6 +115,11 @@ for args in "-static main.o other.o" "-pie main.o other.o" "-no-pie shmain.o -Lb
   same_bytes $args
 done
 
+# the native build has mrbbc's type flow (tests/nfld/typeflow.rb; the lowering needs the gems of the Gemfile)
+if [ -n "$native" ] && (cd "$repo" && ruby -e 'require "bundler/setup"' > /dev/null 2>&1); then
+  if (cd "$repo" && bundle exec ruby tests/nfld/typeflow.rb); then ok; else bad "type flow of the native build"; fi
+fi
+
 if [ -n "$native" ]; then # (what depends on the backend, but is in no comparison: the machine without -m, and a random build ID)
   echo 'void _start(void) { for (;;) {} }' > alone.c; gcc -c alone.c
   ruby "$repo/scripts/nfld.rb" -o ruby.out alone.o; "$repo/build/mrbbc-scripts/nfld" -o out alone.o
@@ -169,5 +175,7 @@ wait $riscv; rc=$?; cat riscv.log
 [ $rc = 0 ] || bad "riscv.sh"
 wait $compress; rc=$?; cat compress.log
 [ $rc = 0 ] || bad "compress.sh"
+wait $emit; rc=$?; cat emit.log
+[ $rc = 0 ] || bad "emit.sh"
 echo "nfld: $pass passed, $fail failed"
 [ "$fail" = 0 ]

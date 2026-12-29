@@ -230,7 +230,7 @@ static void start_relax(Asm &as, Section &s) {
 static void nops(const Asm &as, std::vector<uint8_t> &out, uint64_t n, bool after_data, bool code16) {
 	const Arch arch = as.arch;
 	const bool macho = as.format == Format::MACHO;
-	if (arch == Arch::RISCV64) {
+	if (as.riscv()) {
 		if (n % 4)
 			refuse("alignment after data in code");
 		for (; n; n -= 4)
@@ -379,7 +379,7 @@ static bool format_coff(const Asm &as) { return as.format == Format::COFF; }
 
 // A field of the section: its value, or a relocation.
 static void apply(Asm &as, Section &s, uint64_t at, Value v, int size, uint8_t type, bool pcrel) {
-	if (as.arch == Arch::RISCV64)
+	if (as.riscv())
 		return riscv_apply(as, s, at, v, size, type);
 	if (as.format == Format::MACHO)
 		return as.macho_reloc(s, at, v, size, type, pcrel);
@@ -476,12 +476,12 @@ static void apply(Asm &as, Section &s, uint64_t at, Value v, int size, uint8_t t
 			type = R_PC32;
 	}
 	t->in_reloc = true;
-	if (as.elf32()) { // the addend is in the field
+	if (as.arch == Arch::I386) { // the addend is in the field
 		if (t->name == "_GLOBAL_OFFSET_TABLE_")
 			refuse("reference to _GLOBAL_OFFSET_TABLE_");
 		store(s.out, at, (uint64_t)v.c, size);
 	}
-	s.relocs.push_back({at, arm64 ? arm64_reloc(type) : as.elf32() ? i386_reloc(type) : type, t, v.c});
+	s.relocs.push_back({at, arm64 ? arm64_reloc(type) : as.arch == Arch::I386 ? i386_reloc(type) : type, t, v.c});
 }
 
 static void convert(Asm &as, Section &s) {
@@ -507,7 +507,7 @@ static void convert(Asm &as, Section &s) {
 				out.insert(out.end(), f.size, f.fill);
 			break;
 		case Frag::Uleb:
-			if (as.arch == Arch::RISCV64 && as.rvc) { // a linker that shortens the code between the symbols: SET_ULEB128, SUB_ULEB128
+			if (as.riscv() && as.rvc) { // a linker that shortens the code between the symbols: SET_ULEB128, SUB_ULEB128
 				const Value v = as.settle(f.v, false);
 				for (Sym *x : {v.add, v.sub}) {
 					if (!x)
@@ -588,7 +588,7 @@ void Asm::finish() {
 			refuse("a symbol with the name of a section: " + std::string(s.name));
 		resolve_equ(*this, &s);
 	}
-	if (arch == Arch::RISCV64) // gas fills code to the section's alignment
+	if (riscv()) // gas fills code to the section's alignment
 		for (Section &s : sections)
 			if (s.exec() && s.here() + s.frags.size()) {
 				cur = &s;
@@ -610,11 +610,12 @@ void Asm::finish() {
 	}
 	if (!x86() && format != Format::MACHO)
 		drop_mappings();
-	if (arch == Arch::RISCV64) { // the vendor "riscv" says of the file: Tag_RISCV_arch
+	if (riscv()) { // the vendor "riscv" says of the file: Tag_RISCV_arch
 		if (by_name.count(".riscv.attributes"))
 			refuse("a .riscv.attributes section");
 		cur = section(".riscv.attributes", "", 0x70000003, 0, 0);
-		const char *const arch_name = riscv_arch(rvc, rvv);
+		const std::string arch_string = arch == Arch::RISCV32 ? riscv32_arch(used) : riscv_arch(rvc, rvv);
+		const char *const arch_name = arch_string.c_str();
 		const uint32_t tag = 6 + (uint32_t)strlen(arch_name) + 1 + (names_csr ? 4 : 0);
 		byte('A');
 		emit(4 + 6 + tag, 4);
@@ -689,6 +690,10 @@ struct ElfRela {
 struct ElfRel32 {
 	uint32_t off, info;
 };
+struct ElfRela32 {
+	uint32_t off, info;
+	int32_t addend;
+};
 struct ElfSym32 {
 	uint32_t name, value, size;
 	uint8_t info, other;
@@ -707,7 +712,7 @@ std::string Asm::write() {
 	std::vector<Shdr> sh(1);
 	Strtab shstr, str;
 	line = 0;
-	const bool e32 = elf32();
+	const bool e32 = elf32(), rel = arch == Arch::I386; // (riscv32 has RELA)
 	const uint64_t word = e32 ? 4 : 8;
 
 	// group sections come first
@@ -741,15 +746,15 @@ std::string Asm::write() {
 			sh.push_back(h);
 			continue;
 		}
-		const uint32_t prefix = e32 ? 4 : 5;
-		h.name = shstr.add((e32 ? ".rel" : ".rela") + s.name) + prefix; // the name is the end of that of its relocations
+		const uint32_t prefix = rel ? 4 : 5;
+		h.name = shstr.add((rel ? ".rel" : ".rela") + s.name) + prefix; // the name is the end of that of its relocations
 		sh.push_back(h);
 		Shdr r;
 		r.name = h.name - prefix;
-		r.type = e32 ? 9 : 4;
+		r.type = rel ? 9 : 4;
 		r.flags = 0x40 | (g ? 0x200 : 0);
 		r.align = word;
-		r.entsize = e32 ? 8 : 24;
+		r.entsize = rel ? 8 : e32 ? 12 : 24;
 		r.info = (uint32_t)s.index;
 		if (g)
 			g->push_back((uint32_t)sh.size());
@@ -835,11 +840,24 @@ std::string Asm::write() {
 	}
 	std::deque<std::vector<ElfRela>> relas;
 	std::deque<std::vector<ElfRel32>> rels;
+	std::deque<std::vector<ElfRela32>> relas32;
 	for (Section &s : sections) {
 		if (s.relocs.empty())
 			continue;
 		Shdr &h = sh[(size_t)s.index + 1];
 		h.link = symtab_index;
+		if (e32 && !rel) {
+			relas32.emplace_back();
+			std::vector<ElfRela32> &r = relas32.back();
+			for (const Reloc &x : s.relocs) {
+				if (x.sym && x.sym->index >= 1 << 24)
+					refuse("too many symbols");
+				r.push_back({(uint32_t)x.off, (uint32_t)(x.sym ? x.sym->index : 0) << 8 | x.type, (int32_t)x.addend});
+			}
+			h.data = r.data();
+			h.size = 12 * r.size();
+			continue;
+		}
 		if (e32) {
 			rels.emplace_back();
 			std::vector<ElfRel32> &r = rels.back();
@@ -933,12 +951,12 @@ std::string Asm::write() {
 	if (gnu_osabi)
 		out[7] = 3;
 	le(1, 2);
-	le(arch == Arch::RISCV64 ? 243 : arch == Arch::ARM64 ? 183 : e32 ? 3 : 62, 2); // e_machine
+	le(riscv() ? 243 : arch == Arch::ARM64 ? 183 : e32 ? 3 : 62, 2); // e_machine
 	le(1, 4);
 	le(0, w);
 	le(0, w);
 	le(shoff, w);
-	le(arch != Arch::RISCV64 ? 0 : rvc ? 5 : 4, 4); // e_flags: the double-float ABI, and RVC
+	le(!riscv() ? 0 : arch == Arch::RISCV32 ? float_abi : rvc ? 5 : 4, 4); // e_flags: the float ABI, and RVC
 	le(ehsize, 2);
 	le(0, 2);
 	le(0, 2);

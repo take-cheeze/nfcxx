@@ -6,14 +6,14 @@
 # amd64_win is Windows: on x86-64 Linux with MinGW-w64's gcc (win-cc.rb) and Wine (win-run.sh).
 # i386 and i386_regparm3 are 32-bit x86: on x86-64 Linux with gcc -m32, which needs no 32-bit C library (ia32-cc.rb).
 # csky and csky_fpu are C-SKY's CK803: on Linux with CSKY_CC, a csky-elf-gcc, and CSKY_QEMU, XuanTie's qemu-cskyv2 (csky-cc.rb).
-# rv32 and rv32i are 32-bit RISC-V with and without the M extension: on Linux with RV32_CC, a riscv32-none-elf-gcc with newlib, and
-# qemu-riscv32 (rv32-cc.rb).
+# rv32 and rv32i are 32-bit RISC-V with and without the M extension, rv32f and rv32d with hardware floats (ilp32f, ilp32d): on Linux
+# with RV32_CC, a riscv32-none-elf-gcc (or xPack's riscv-none-elf-gcc) with newlib, and qemu-riscv32 (rv32-cc.rb).
 # mips_psp is the PSP's Allegrex: on x86-64 Linux with PSP_CC, pspdev's psp-gcc (psp-cc.rb), and PSP_EMU, PPSSPP's ppsspp-headless (psp-run.sh).
-#   tests/pathb-cg/cross.sh arm64|rv64|arm64_apple|amd64_apple|amd64_win|i386|i386_regparm3|rv32|rv32i|csky|csky_fpu|mips_psp   (PATHB_CG_FUZZ: random programs of 8 functions, default 200; PATHB_CG_SEED; JOBS)
+#   tests/pathb-cg/cross.sh arm64|rv64|arm64_apple|amd64_apple|amd64_win|i386|i386_regparm3|rv32|rv32i|rv32f|rv32d|csky|csky_fpu|mips_psp   (PATHB_CG_FUZZ: random programs of 8 functions, default 200; PATHB_CG_SEED; JOBS)
 cd "$(dirname "$0")/../.." || exit 1
 repo=$PWD
 arch=${1:-arm64}
-case $arch in arm64) cpu=aarch64 ;; rv64) cpu=riscv64 ;; arm64_apple) cpu=aarch64 ;; amd64_apple | amd64_win | i386 | i386_regparm3) cpu=x86_64 ;; csky*) cpu=csky ;; rv32*) cpu=riscv32 ;; mips_psp) cpu=x86_64 ;; *) echo "usage: $0 arm64|rv64|arm64_apple|amd64_apple|amd64_win|i386|i386_regparm3|rv32|rv32i|csky|csky_fpu|mips_psp" >&2; exit 2 ;; esac
+case $arch in arm64) cpu=aarch64 ;; rv64) cpu=riscv64 ;; arm64_apple) cpu=aarch64 ;; amd64_apple | amd64_win | i386 | i386_regparm3) cpu=x86_64 ;; csky*) cpu=csky ;; rv32*) cpu=riscv32 ;; mips_psp) cpu=x86_64 ;; *) echo "usage: $0 arm64|rv64|arm64_apple|amd64_apple|amd64_win|i386|i386_regparm3|rv32|rv32i|rv32f|rv32d|csky|csky_fpu|mips_psp" >&2; exit 2 ;; esac
 cxx=-lstdc++
 skip() {   # (PATHB_CG_REQUIRE=1: that is a failure)
   echo "pathb-cg $arch: skipped ($1)"; [ "${PATHB_CG_REQUIRE:-0}" = 0 ]; exit
@@ -36,9 +36,13 @@ case "$(uname -sm) $arch" in
     cc="ruby tests/pathb-cg/ia32-cc.rb"; run=
     [ "$arch" = i386 ] || export REGPARM=1 ;;
   "Linux "*" rv32"*)
-    cc="ruby tests/pathb-cg/rv32-cc.rb"; export RV32_CC=${RV32_CC:-riscv32-none-elf-gcc} RV32_ARCH=rv32im
+    cc="ruby tests/pathb-cg/rv32-cc.rb"; export RV32_CC=${RV32_CC:-riscv32-none-elf-gcc} RV32_ARCH=rv32im RV32_ABI=ilp32
     run=${RV32_QEMU:-qemu-riscv32}; command -v $run > /dev/null || run=$run-static
-    if [ "$arch" = rv32i ]; then export RV32_ARCH=rv32i; run="$run -cpu rv32,m=false"; fi
+    case $arch in
+      rv32i) export RV32_ARCH=rv32i; run="$run -cpu rv32,m=false" ;;
+      rv32f) export RV32_ARCH=rv32imafc RV32_ABI=ilp32f ;;
+      rv32d) export RV32_ARCH=rv32imafdc RV32_ABI=ilp32d ;;
+    esac
     command -v "${RV32_CC%% *}" > /dev/null || skip "no ${RV32_CC%% *}" ;;
   "Linux "*" csky"*)
     cc="ruby tests/pathb-cg/csky-cc.rb"; export CSKY_CC=${CSKY_CC:-csky-elf-gcc} CSKY_QEMU=${CSKY_QEMU:-qemu-cskyv2}
@@ -137,7 +141,10 @@ case $arch in csky*)
 mips_psp | rv32*)   # (those of tests/il that take no 64-bit address, as tools/test-csky.sh has them)
   top="abi7 cmp1 copy cup double eucl flagsink fold1 fpcnv gvn1 gvn2 isel1 isel2 isel3 ivsr-down ivsr-giveup ivsr-outside ivsr-wadd jthread-and ldhoist loadfwd-const loop mandel max philv prime rega1 rotate spill1 vec-slp"
   # (csky/abi.ssa is of csky's layouts; eh.ssa has a driver in C++, below)
-  { ls "$repo"/tests/il/csky/*.ssa $([ "$arch" = mips_psp ] && echo "$repo/tests/pathb-cg/psp/*.ssa") 2> /dev/null | grep -v '/csky/\(abi\|eh\).ssa'; for n in abi extern long mem ops; do echo "$repo/tests/il/i386/$n.ssa"; done
+  emu='/csky/\(abi\|eh\)\.ssa'
+  # (a gcc that emulates TLS, as xPack's does, cannot compile tls.ssa's C: its thread-locals are not the ones of pathb-cg's code)
+  case $arch in rv32*) echo '__thread int x; int *f(void) { return &x; }' | $RV32_CC -march=$RV32_ARCH -mabi=$RV32_ABI -x c -S -o - - | grep -q emutls && emu='/csky/\(abi\|eh\|tls\)\.ssa' ;; esac
+  { ls "$repo"/tests/il/csky/*.ssa $([ "$arch" = mips_psp ] && echo "$repo/tests/pathb-cg/psp/*.ssa") 2> /dev/null | grep -v "$emu"; for n in abi extern long mem ops; do echo "$repo/tests/il/i386/$n.ssa"; done
     for n in $top; do echo "$repo/tests/il/$n.ssa"; done; } |
     xargs grep -LE "^# skip.* $arch( |\$)" | xargs -P "$jobs" -I{} bash -c 'ssa "$1" > "$(mktemp "$work/ssa.XXXXXX")" 2>&1' _ {}
   cat "$work"/ssa.* > "$work/ssa"; result "tests/il" "$work/ssa" ;;
@@ -206,13 +213,22 @@ case $arch in rv32*) if [ -x build/pathb/cmake/bin/cpfe ]; then
   # nfcc and nfcxx --target=$arch: C and C++ whose output has to be that of the toolchain's own build
   : > "$work/drv"
   tc=${RV32_CC%gcc}
-  ${tc}gcc -march=$RV32_ARCH -mabi=ilp32 -O1 -c tests/pathb-cg/rv32-tp.c -o "$work/tp.o"
+  ${tc}gcc -march=$RV32_ARCH -mabi=$RV32_ABI -O1 -c tests/pathb-cg/rv32-tp.c -o "$work/tp.o"
   for f in tests/pathb-cg/rv32/*.c tests/pathb-cg/rv32/*.cpp; do
     case $f in *.c) ref="${tc}gcc -std=gnu11"; ours=./nfcc ;; *) ref="${tc}g++ -std=gnu++17"; ours=./nfcxx ;; esac
     p=$work/drv.$(basename "$f" | tr . -)
-    if $ref -march=${RV32_ARCH}_zicsr_zifencei -mabi=ilp32 -O2 -static "$f" "$work/tp.o" -o "$p.ref" -lm && RV32_PREFIX=$tc $ours --target=$arch -O2 "$f" "$work/tp.o" -o "$p" -lm > "$p.log" 2>&1 &&
-      timeout 60 $run "$p.ref" > "$p.want" && timeout 60 $run "$p" > "$p.got" && cmp -s "$p.want" "$p.got"; then echo "ok $f"
-    else echo "FAIL $f"; head -5 "$p.log"; diff "$p.want" "$p.got" | head -5; fi >> "$work/drv"
+    : > "$p.log"
+    out=${f%.*}.out   # (what the program prints, where the toolchain cannot build it)
+    if [ -f "$out" ]; then cp "$out" "$p.want"
+    else $ref -march=${RV32_ARCH}_zicsr_zifencei -mabi=$RV32_ABI -O2 -static "$f" "$work/tp.o" -o "$p.ref" -lm && timeout 60 $run "$p.ref" > "$p.want" || { echo "FAIL $f: the reference"; continue; } >> "$work/drv"; fi
+    # as it is, by link-time optimization, and with tools/qbe-as as the assembler
+    for way in "" -flto qbe-as; do
+      rm -f "$p" "$p.got"
+      case $way in qbe-as) as=qbe-as opt= ;; *) as= opt=$way ;; esac
+      if RV32_PREFIX=$tc NFCXX_PATHB_AS=$as $ours --target=$arch -mabi=$RV32_ABI -march=$RV32_ARCH -O2 $opt "$f" "$work/tp.o" -o "$p" -lm > "$p.log" 2>&1 &&
+        timeout 60 $run "$p" > "$p.got" && cmp -s "$p.want" "$p.got"; then echo "ok $f $way"
+      else echo "FAIL $f $way"; head -5 "$p.log"; diff "$p.want" "$p.got" | head -5; fi >> "$work/drv"
+    done
   done
   result "nfcc and nfcxx" "$work/drv"
 fi ;; esac

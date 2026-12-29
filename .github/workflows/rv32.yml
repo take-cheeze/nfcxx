@@ -1,0 +1,86 @@
+name: RV32
+
+on:
+  push:
+    branches: [main]
+    paths: &paths
+      - "be/**"
+      - "tests/il/**"
+      - "tools/pathb-cg/**"
+      - "tools/qbe-as/**"
+      - "tests/pathb-cg/**"
+      - "scripts/pathb-*"
+      - "scripts/*rv32*"
+      - "nfcc"
+      - "nfcxx"
+      - "3rd/edg"
+      - ".github/workflows/rv32.yml"
+  pull_request:
+    paths: *paths
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # xPack's GNU RISC-V toolchain: newlib and libstdc++ for every multilib that the tests use (Ubuntu's riscv64-unknown-elf
+  # has no libstdc++)
+  XPACK_VERSION: 15.2.0-1
+  XPACK_SHA256: aaaa8060c914851a3e5ee1ba82cc3d6f80972f90638a05c6e823a37557a33758
+
+jobs:
+  rv32:
+    runs-on: ubuntu-24.04
+    name: rv32
+    env:
+      SCCACHE_GHA_ENABLED: "true"
+      CMAKE_C_COMPILER_LAUNCHER: sccache
+      CMAKE_CXX_COMPILER_LAUNCHER: sccache
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+
+      - uses: ./.github/actions/toolchain
+        with:
+          packages: python3 ruby qemu-user
+
+      - name: Restore the RISC-V toolchain
+        id: xpack
+        uses: actions/cache@v6
+        with:
+          path: ~/xpack
+          key: xpack-riscv-${{ env.XPACK_VERSION }}-${{ env.XPACK_SHA256 }}
+
+      - name: Download the RISC-V toolchain
+        if: steps.xpack.outputs.cache-hit != 'true'
+        run: |
+          file=xpack-riscv-none-elf-gcc-$XPACK_VERSION-linux-x64.tar.gz
+          curl -fsSL -o "/tmp/$file" "https://github.com/xpack-dev-tools/riscv-none-elf-gcc-xpack/releases/download/v$XPACK_VERSION/$file"
+          echo "$XPACK_SHA256  /tmp/$file" | sha256sum -c
+          mkdir -p ~/xpack && tar -xzf "/tmp/$file" -C ~/xpack
+
+      - name: Use the RISC-V toolchain
+        run: |
+          prefix=$HOME/xpack/xpack-riscv-none-elf-gcc-$XPACK_VERSION/bin/riscv-none-elf-
+          "${prefix}gcc" --version
+          echo "RV32_PREFIX=$prefix" >> "$GITHUB_ENV"
+          echo "RV32_CC=${prefix}gcc" >> "$GITHUB_ENV"
+
+      - name: Build the Path B harness
+        run: scripts/setup-pathb.sh
+
+      # rv32 (RV32IM), rv32i, rv32f (ilp32f) and rv32d (ilp32d): the code generator's tests and the drivers' programs, the latter
+      # also by link-time optimization and with tools/qbe-as as the assembler
+      - name: Run the RV32 tests
+        env:
+          PATHB_CG_REQUIRE: "1"
+          PATHB_CG_FUZZ: "200"
+        run: |
+          test -x build/pathb/cmake/bin/cpfe   # (without it cross.sh leaves the drivers' programs out)
+          fail=0
+          for arch in rv32 rv32i rv32f rv32d; do
+            tests/pathb-cg/cross.sh $arch || fail=1
+          done
+          exit $fail

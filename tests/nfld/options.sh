@@ -472,5 +472,68 @@ $distinct" ./new
   done
 done
 
+# ---- smaller options that builds pass ----
+cat > small.c <<'END'
+#include <stdio.h>
+int kept_data = 3;
+void myinit(void) { puts("init"); }
+void myfini(void) { puts("fini"); }
+int visible(void) { return 1; }
+__attribute__((weak)) int soft(void) { return 2; }
+int caller(void) { return visible() + soft(); }
+int main(void) { printf("%d\n", caller() + kept_data); return 0; }
+END
+gcc -O2 -fPIC -fno-inline -c small.c || bad "compile small.c"
+same "--init and --fini" gcc -no-pie small.o -Wl,--init=myinit,--fini=myfini
+says "--require-defined, present" "" gcc "${nfld[@]}" -o small small.o -Wl,--require-defined=visible
+says "--require-defined, missing" "" sh -c "! gcc ${nfld[*]} -o small small.o -Wl,--require-defined=nowhere 2> said && grep -q 'nfld: .*nowhere' said"
+says "--trace-symbol" "1" sh -c "gcc ${nfld[*]} -o small small.o -Wl,-y,caller | grep -c 'small.o: definition of caller'"
+printf 'main\n' > keep.txt
+says "--retain-symbols-file" "main" sh -c "gcc ${nfld[*]} -o small small.o -Wl,--retain-symbols-file=keep.txt && nm small | awk '{print \$3}'"
+gcc "${nfld[@]}" -shared -o small.so small.o -Wl,-f,aux.so,--audit=a.so,-P,d.so,--spare-dynamic-tags=3 || bad "link with auxiliary and audit entries"
+says "auxiliary, audit and depaudit entries" "3" sh -c "readelf -dW small.so | grep -c -E '(AUXILIARY|AUDIT|DEPAUDIT).*(aux|a|d)\.so'"
+dynamic_size() { echo $((16#$(readelf -SW "$1" | grep ' \.dynamic ' | sed 's/.*DYNAMIC *//' | awk '{print $3}'))); }
+gcc "${nfld[@]}" -shared -o plain.so small.o -Wl,-f,aux.so,--audit=a.so,-P,d.so || bad "link without spare tags"
+says "--spare-dynamic-tags" "48" echo $(($(dynamic_size small.so) - $(dynamic_size plain.so)))
+gcc "${nfld[@]}" -shared -o filter.so small.o -Wl,-F,real.so || bad "link with -F"
+says "-F" "1" sh -c "readelf -dW filter.so | grep -c 'FILTER.*real.so'"
+gcc "${nfld[@]}" -o small small.o "-Wl,--package-metadata=%7B%22type%22:%22deb%22%7D" || bad "link with --package-metadata"
+says "--package-metadata" "1" sh -c "readelf -nW small | grep -c -E 'FDO|7b2274797065223a2264656222'"
+says "--package-metadata's text" "1" sh -c "grep -a -c '{\"type\":\"deb\"}' small"
+for flag in -Bsymbolic-non-weak -Bsymbolic-non-weak-functions; do
+  gcc "${nfld[@]}" -shared -o small.so small.o "-Wl,$flag" || bad "link with $flag"
+  says "$flag keeps only the weak name interposable" "soft" sh -c "readelf -rW small.so | grep -o -E ' (visible|soft) ' | tr -d ' '"
+done
+gcc "${nfld[@]}" -o small small.o -Wl,--dynamic-list-data || bad "link with --dynamic-list-data"
+says "--dynamic-list-data exports data" "1" sh -c "nm -D small | grep -c ' kept_data'"
+gcc "${nfld[@]}" -no-pie -o small small.o -Wl,-w,--no-icf,--stats,--perf,--no-color-diagnostics,--no-warn-common,--warn-once,--sort-section,-z,nodump,-z,norewrite-endbr || bad "options that ask for nothing else"
+says "the program linked with them" "6" ./small
+
+# ---- --start-lib, --undefined-glob, the order of sections, --unique, -z nocopyreloc ----
+echo 'int used(void) { return 4; }' > lib_used.c
+echo 'int unused(void) { return 5; }' > lib_unused.c
+echo 'int plugin_a(void) { return 1; }' > lib_plug.c
+echo 'int used(void); int main(void) { return used() - 4; }' > lib_main.c
+gcc -c lib_used.c lib_unused.c lib_plug.c lib_main.c && ar rcs libplug.a lib_plug.o || bad "compile the --start-lib objects"
+gcc "${nfld[@]}" -o lazy lib_main.o -Wl,--start-lib lib_used.o lib_unused.o -Wl,--end-lib || bad "link with --start-lib"
+says "--start-lib reads what is needed only" "used" sh -c "./lazy && nm lazy | grep -o -w -E 'used|unused'"
+gcc "${nfld[@]}" -o glob lib_main.o lib_used.o -L. -lplug '-Wl,--undefined-glob=plugin_*,--gc-sections' || bad "link with --undefined-glob"
+says "--undefined-glob reads and keeps the members" "plugin_a" sh -c "nm glob | grep -o -w plugin_a"
+printf 'int f%s(void) { return %s; }\n' 1 1 2 2 3 3 4 4 > order.c
+echo 'int main(void) { return 0; }' >> order.c
+gcc -O2 -ffunction-sections -c order.c || bad "compile order.c"
+order() { gcc "${nfld[@]}" -o order order.o "$@" && nm -n order | awk '$3 ~ /^f[1-4]$/ { printf "%s", $3 }'; }
+says "the order as it is" "f1f2f3f4" order
+says "--reverse-sections" "f4f3f2f1" order -Wl,--reverse-sections
+first=$(order -Wl,--shuffle-sections=7)
+says "--shuffle-sections with a seed is the same each time" "$first" order -Wl,--shuffle-sections=7
+says "--shuffle-sections keeps them all" "4" sh -c "echo $first | grep -o 'f[1-4]' | sort -u | wc -l"
+gcc "${nfld[@]}" -o order order.o '-Wl,--unique=.text.f*' || bad "link with --unique"
+says "--unique" "4" sh -c "readelf -SW order | grep -c ' \.text\.f[1-4] '"
+says "the program with them runs" "" ./order
+printf '#include <stdio.h>\nint main(void) { fputs("x", stdout); return 0; }\n' > copy.c
+gcc -fno-pie -c copy.c || bad "compile copy.c"
+says "-z nocopyreloc" "" sh -c "! gcc ${nfld[*]} -no-pie -o copy copy.o -Wl,-z,nocopyreloc 2> said && grep -q 'copy relocation' said"
+
 echo "nfld options: $pass passed, $fail failed"
 [ "$fail" = 0 ]

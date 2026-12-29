@@ -75,7 +75,7 @@ dbuild; dcheck edit "1 to compile"
 sed -i 's/return x + 41;/return x + 43;/' unit.cpp
 dbuild -MMD; dcheck dep-file "1 to compile"
 grep -q unit.cpp unit.d || { echo "FAIL driver: no dependency file"; fail=1; }
-dbuild -fPIC; dcheck unsupported-option "in full without it"
+dbuild -mavx2; dcheck unsupported-option "in full without it"
 dbuild --cache="$work/store"; dcheck with-cache "pathb-fpatch: "
 if [ -n "$(ls "$work/store/objects" 2>/dev/null)" ]; then echo "FAIL driver: a patched object was cached"; fail=1; fi
 # a source error is reported once, by the front end
@@ -98,4 +98,15 @@ sed -i '0,/^struct/s//\n\n\nstruct/' unit.cpp
 dbuild -g; gcheck g-moved "moved: line numbers rewritten"
 sed -i 's/return x + 47;/\n    return x + 53;/' unit.cpp
 dbuild -g; gcheck g-moved-and-edited "1 to compile"
+# -fPIC: the patched object links into a shared library without text relocations, and the program using it is right
+pcheck() { # NAME WANTED-LOG-TEXT
+  dbuild -fPIC
+  if g++ -shared -Wl,-z,text unit.o -o libunit.so && g++ main.o libunit.so -Wl,-rpath,"$work" -o patched && g++ -std=c++17 -O0 main.cpp unit.cpp -o clean &&
+     cmp -s <(./patched) <(./clean) && grep -q -- "$2" log; then echo "ok driver $1"; else echo "FAIL driver $1"; cat log; fail=1; fi
+}
+pcheck pic-first "full build"
+sed -i 's/return x + 53;/return x + 59;/' unit.cpp
+pcheck pic-edit "1 to compile"
+sed -i 's/counter += x;/counter += 3 * x; static int seen; seen += x; counter += seen;/' unit.cpp
+pcheck pic-new-static "to compile of"
 exit $fail

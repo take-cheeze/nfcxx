@@ -141,7 +141,9 @@ struct X64Sel : Sel {
       i.imm = v;
       Ins *l = loaded(a, p);
       if (l && l->cls != L && k == L) l = nullptr;
-      if (l && l->size != i.sz) {
+      // (a load wider than the compare stays in its register: folded, the compare would read all of it)
+      if (l && l->size > i.sz) l = nullptr;
+      if (l && l->size < i.sz) {
         // a narrow value against a constant that it can have
         int n = 8 * l->size;
         if (l->sign ? v >= -(1ll << (n - 1)) && v < (1ll << (n - 1)) && (eq || cc >= CcL) : v >= 0 && v < (1ll << n)) {

@@ -9,12 +9,14 @@ namespace {
 
 constexpr int A0 = 10, FA0 = FP0 + 10;
 constexpr Sel::Regs Lp64d{A0, FA0, A0, 30, {A0, A0 + 1}, {5, 6}, bits(5, 7), false, 64, true};
+// ilp32f and ilp32d: floats come back in fa0
+constexpr Sel::Regs Ilp32f{A0, FA0, A0, 30, {A0, A0 + 1}, {5, 6}, bits(5, 7), false, 32, true, 0, A0 + 1};
 // soft float: the 8 integer registers alone, and the high half of a long in a1
 constexpr Sel::Regs Ilp32{A0, A0, A0, 30, {A0, A0 + 1}, {5, 6}, bits(5, 7), false, 32, true, 0, A0 + 1};
 
 struct R64Sel : Sel {
   const bool rv32;
-  R64Sel(Module &mod, Fn &fn, Pool &p) : Sel(mod, fn, p, mod.opt.rv32 ? &Mr32 : &Mr64), rv32(mod.opt.rv32) { rg = rv32 ? &Ilp32 : &Lp64d; }
+  R64Sel(Module &mod, Fn &fn, Pool &p) : Sel(mod, fn, p, !mod.opt.rv32 ? &Mr64 : mod.opt.flen ? &Mr32f : &Mr32), rv32(mod.opt.rv32) { rg = !rv32 ? &Lp64d : mod.opt.flen ? &Ilp32f : &Ilp32; }
 
   static bool i12(int64_t v) { return v >= -2048 && v < 2048; }
   bool num(Ref r, uint8_t k, int64_t *v) const {
@@ -296,7 +298,7 @@ struct R64Sel : Sel {
     }
     int64_t bits = f.isnum(v) ? f.num(v) : 1;
     if (i.size < 8) bits &= (1ll << (8 * i.size)) - 1;
-    if (bits == 0) o.fp = false, o.hasimm = true;
+    if (bits == 0 && !(rv32 && i.size == 8)) o.fp = false, o.hasimm = true;   // (rv32 has no store of 8 bytes of x0)
     else if (i.cls == S && f.isnum(v)) o.fp = false, o.a = use(f.number((int32_t)bits), W);
     else o.a = use(v, i.cls);
     o.mem = address(i.b, i.size);
@@ -345,7 +347,7 @@ struct R64Sel : Sel {
       if (l.fp) return (int)t.leaves.size();
     return 0;
   }
-  bool inmem(const Type &t) const override { return t.dark || t.size > (rv32 ? 8u : 16u) || !t.size; }
+  bool inmem(const Type &t) const override { return t.dark || (t.size > (rv32 ? 8u : 16u) && !(rv32 && rv32_floats(t, m.opt.flen))) || !t.size; }
   static void numbers(Place &p, const Type &t, int ni, int ns) {
     for (const Type::Leaf &l : t.leaves)
       if (l.fp) p.add(FA0 + ns++, l.size == 8 ? D : S, l.off, l.size);
@@ -354,7 +356,7 @@ struct R64Sel : Sel {
   // ILP32: words in a0 to a7 and then on the stack. A long is two of them, which only a variadic one must have in an even register;
   // on the stack it is on 8 bytes. An aggregate of up to 8 bytes is like that, a larger one a copy of the caller's.
   std::vector<Place> words(const ArgTypes &args, bool hidden, Taken *tk) {
-    int ni = hidden;
+    int ni = hidden, ns = 0;
     uint32_t off = 0;
     std::vector<Place> out;
     for (size_t k = 0; k < args.size(); k++) {
@@ -362,7 +364,23 @@ struct R64Sel : Sel {
       const bool var = (int32_t)k >= named;
       Place p;
       const Type *t = a.second >= 0 ? &m.types[a.second] : nullptr;
-      if (t && inmem(*t)) p.ptr = true, t = nullptr;
+      if (!t && isfp(a.first)) {   // (soften has made words of those that go elsewhere)
+        if (ns >= 8 || var) throw Error{"a float without a register"};
+        p.add(FA0 + ns++, a.first, 0, a.first == D ? 8 : 4);
+        out.push_back(p);
+        continue;
+      }
+      if (int n = t && !var ? rv32_floats(*t, m.opt.flen) : 0) {
+        int nf = 0;
+        for (const Type::Leaf &l : t->leaves) nf += l.fp;
+        if (ns + nf <= 8 && ni + n - nf <= 8) {
+          numbers(p, *t, ni, ns);
+          ns += nf, ni += n - nf;
+          out.push_back(p);
+          continue;
+        }
+      }
+      if (t && (t->dark || t->size > 8 || !t->size)) p.ptr = true, t = nullptr;
       const uint32_t size = t ? t->size : 4;
       const bool wide = t ? t->align >= 8 : a.pair && !p.ptr;
       if (var && wide) ni += ni & 1;
@@ -378,7 +396,7 @@ struct R64Sel : Sel {
       }
       out.push_back(p);
     }
-    *tk = {std::min(ni, 8), 0, off};
+    *tk = {std::min(ni, 8), ns, off};
     return out;
   }
   std::vector<Place> places(const ArgTypes &args, bool hidden, Taken *tk) override {
@@ -433,6 +451,7 @@ struct R64Sel : Sel {
   Place result(const Type &t) override {
     Place p;
     if (rv32) {
+      if (rv32_floats(t, m.opt.flen)) return numbers(p, t, 0, 0), p;
       for (uint32_t k = 0; k < t.size; k += 4) p.add(A0 + (int)k / 4, L, k, std::min(t.size - k, 4u));
       return p;
     }

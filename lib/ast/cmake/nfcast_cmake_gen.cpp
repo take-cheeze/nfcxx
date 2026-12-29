@@ -536,28 +536,47 @@ class Ninja {
     walk(tg, true);
   }
 
-  // -Wl,-rpath,<dirs> as CMake's build tree has it: INSTALL_RPATH, then the directory of every shared library linked by
-  // its path. Unlike CMake, the installed file keeps them (nothing rewrites it).
-  std::string build_rpath(const Target* tg, const std::vector<std::string>& items) {
+  // The link's RPATH as CMake sets it. In the build tree: BUILD_RPATH and the directory of every shared library linked by
+  // its path. Installed: INSTALL_RPATH, with those directories outside the project if INSTALL_RPATH_USE_LINK_PATH.
+  std::string rpath_flag(const Target* tg, const std::vector<std::string>& items, bool installed) {
     if (truthy(topvar("CMAKE_SKIP_RPATH").value_or(""))) return "";
+    auto set = [&](const char* prop, const char* var) {
+      const std::string p = prop_or(tg, prop);
+      return truthy(p.empty() ? topvar(var).value_or("") : p);
+    };
+    if (set("BUILD_WITH_INSTALL_RPATH", "CMAKE_BUILD_WITH_INSTALL_RPATH")) installed = true;
+    if (installed && truthy(topvar("CMAKE_SKIP_INSTALL_RPATH").value_or(""))) return "";
+    if (!installed && set("SKIP_BUILD_RPATH", "CMAKE_SKIP_BUILD_RPATH")) return "";
     std::vector<std::string> dirs;
     auto add = [&](const std::string& d) {
       if (!d.empty() && std::find(dirs.begin(), dirs.end(), d) == dirs.end()) dirs.push_back(d);
     };
-    for (const std::string& d : split(prop_or(tg, "INSTALL_RPATH"))) add(d);
-    const std::string skip = prop_or(tg, "SKIP_BUILD_RPATH");
-    if (!truthy(skip.empty() ? topvar("CMAKE_SKIP_BUILD_RPATH").value_or("") : skip))
+    for (const std::string& d : split(prop_or(tg, installed ? "INSTALL_RPATH" : "BUILD_RPATH"))) add(d);
+    if (!installed || set("INSTALL_RPATH_USE_LINK_PATH", "CMAKE_INSTALL_RPATH_USE_LINK_PATH")) {
+      auto inside = [](const std::string& d, const std::string& top) {
+        return d == top || d.compare(0, top.size() + 1, top + "/") == 0;
+      };
       for (const std::string& it : items) {
         const std::string name = basename_of(it);
         const std::size_t so = name.find(".so");
         if (it.empty() || it[0] != '/' || so == std::string::npos || (so + 3 != name.size() && name[so + 3] != '.')) continue;
         const std::string d = it.substr(0, it.rfind('/'));
         if (d == "/usr/lib" || d == "/lib" || d == "/usr/lib64" || d == "/lib64" || d.compare(0, 9, "/usr/lib/") == 0) continue;
+        if (installed && (inside(d, top_bin_) || inside(d, top_src_))) continue;
         add(d);
       }
+    }
     std::string joined;
     for (const std::string& d : dirs) joined += (joined.empty() ? "" : ":") + d;
     return joined.empty() ? "" : " " + shell_word("-Wl,-rpath," + joined);
+  }
+
+  // Whether an install() rule installs the target's linked file.
+  bool is_installed(const Target* tg) const {
+    for (const auto& dp : I_.dirs)
+      for (const InstallRule& r : dp->install)
+        if (r.kind == "TARGET" && r.item == tg->name && (r.artifact == "RUNTIME" || r.artifact == "LIBRARY")) return true;
+    return false;
   }
 
   // ---- flags of a target for a language ----
@@ -737,8 +756,12 @@ class Ninja {
       flag(dirvar(tg->dir, of).value_or(""));
       if (!config_.empty()) flag(dirvar(tg->dir, of + "_" + upper(config_)).value_or(""));
     }
-    std::string lf;
-    if (tg->type != "STATIC_LIBRARY") lf = build_rpath(tg, items);
+    std::string lf, rpath, installed_rpath;
+    if (tg->type != "STATIC_LIBRARY") {
+      rpath = rpath_flag(tg, items, false);
+      installed_rpath = rpath_flag(tg, items, true);
+      lf = rpath;
+    }
     for (const Target* u : uses) {
       for (const std::string& o : values(prop_or(u, "INTERFACE_LINK_OPTIONS"), u, lang, true)) lf += " " + o;
     }
@@ -790,6 +813,23 @@ class Ninja {
     body_ += "  FLAGS = " + value_escape(trim(fl)) + "\n";
     body_ += "  LINK_FLAGS = " + value_escape(trim(lf)) + "\n";
     body_ += "  LINK_LIBRARIES = " + value_escape(trim(libs)) + "\n";
+    // An installed file with another RPATH than the build tree's is linked again, for install to copy (CMake rewrites the
+    // RPATH while installing instead).
+    if (installed_rpath != rpath && is_installed(tg)) {
+      const std::string real = tg->type == "EXECUTABLE" ? file : so_names(tg).real;
+      const std::string again = tg->dir->binary + "/CMakeFiles/CMakeRelink.dir/" + tg->name + "/" + basename_of(real);
+      body_ += "build " + path_escape(rel(again)) + ": " + rname + in_list + implicit_list + "\n";
+      if (tg->type != "EXECUTABLE") {
+        body_ += "  TARGET_FILE = " + value_escape(shell_word(rel(again))) + "\n";
+        body_ += "  SONAME = " + value_escape(soname_flag) + "\n";
+      }
+      body_ += "  FLAGS = " + value_escape(trim(fl)) + "\n";
+      body_ += "  LINK_FLAGS = " + value_escape(trim(installed_rpath + lf.substr(rpath.size()))) + "\n";
+      body_ += "  LINK_LIBRARIES = " + value_escape(trim(libs)) + "\n";
+      relinked_[tg] = again;
+      // part of "all", since --install copies what the build made and builds nothing
+      if (!truthy(prop_or(tg, "EXCLUDE_FROM_ALL"))) all_add(tg->dir, path_escape(rel(again)));
+    }
     // the target's name, then "all"
     if (rel(file) != tg->name) emit_phony(tg->name, " " + path_escape(rel(file)), {});  // the file is its own name
     // the POST_BUILD stamps run after the link, and "all" builds them with it
@@ -871,6 +911,7 @@ class Ninja {
     }
     return out + "\"";
   }
+  std::map<const Target*, std::string> relinked_;  // the file install copies, where it is not the build tree's
   std::set<std::string> pch_written_;
   std::set<std::string> joined_;  // the generated sources named both ways
 
@@ -1351,7 +1392,9 @@ class Ninja {
           const auto no_exe = topvar("CMAKE_INSTALL_SO_NO_EXE");
           unsigned def = r.artifact == "ARCHIVE" || (r.artifact == "LIBRARY" && (no_exe ? truthy(*no_exe) : exists("/etc/debian_version"))) ? 0644 : 0755;
           const SoNames so = r.artifact == "LIBRARY" ? so_names(tg) : SoNames{file, file};
-          items.push_back(Item{so.real, octal(perm_mode(r.permissions, def)), file, false, false, ""});
+          const auto again = relinked_.find(tg);
+          if (again != relinked_.end()) items.push_back(Item{again->second, octal(perm_mode(r.permissions, def)), again->second, false, false, ""});
+          else items.push_back(Item{so.real, octal(perm_mode(r.permissions, def)), file, false, false, ""});
           if (so.soname != so.real) items.push_back(Item{so.soname, "", file, false, false, ""});  // the links, as links
           if (file != so.real) items.push_back(Item{file, "", file, false, false, ""});
         }

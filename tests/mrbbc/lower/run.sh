@@ -652,6 +652,17 @@ def put(s, i, v) = s.bytesplice(i, 4, [v].pack("V"))
 def put8(s, i, v) = s.bytesplice(i, 8, [v].pack("Q<"))
 def other(s, i, v) = s.bytesplice(i, 4, [v].pack("N"))
 def two(s, i, v) = s.bytesplice(i, 4, [v, v].pack("vv"))
+def looped(s)
+  i = 0
+  f = 0.5
+  while i < 2
+    s.bytesplice(i * 4, 4, [i].pack("V"))
+    f = f * 1.5
+    i += 1
+  end
+  f
+end
+looped("a".b * 8)
 put("a".b * 4, 0, 1); put8("a".b * 8, 0, 1); other("a".b * 4, 0, 1); two("a".b * 4, 0, 1)
 RUBY
   "$MRBC" -o "$work/word.rite" "$work/word.rb" > /dev/null 2>&1
@@ -661,8 +672,8 @@ RUBY
     "$MRBC" -o "$work/word.rite" "$work/word2.rb" > /dev/null 2>&1
     got="$got $(word_uses)"
   done
-  if [ "$got" != "2 0 0 0 0" ]; then
-    echo "FAIL word store: [$got], expected 2 0 0 0 0"
+  if [ "$got" != "3 0 0 0 0" ]; then
+    echo "FAIL word store: [$got], expected 3 0 0 0 0"
     fail=$((fail + 1))
   fi
   # String#setbyte writes in place (the test of the frozen and static bits, 34), not in a size build

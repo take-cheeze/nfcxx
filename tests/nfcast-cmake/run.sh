@@ -20,7 +20,7 @@ read -ra extra <<< "${NFCAST_CMAKE_FLAGS:-}"; flags+=("${extra[@]}")
 fail=0; tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 norm() { sed -E 's#\[/([^]]*/)?([^]/]*)\]#[\2]#g' "$1"; }
 objs=(); pids=()
-for f in lib/ast/cmake/*.cpp lib/poly/nfcpoly.cpp tests/nfcast-cmake/driver.cpp tests/nfcast-cmake/host.cpp tools/cmake/main.cpp tools/cmake/ctest.cpp; do
+for f in lib/ast/cmake/*.cpp lib/poly/nfcpoly.cpp tests/nfcast-cmake/driver.cpp tests/nfcast-cmake/host.cpp tools/cmake/main.cpp tools/cmake/ctest.cpp tools/cmake/presets.cpp; do
   o=$tmp/$(basename "$f" .cpp).o; objs+=("$o")
   ("$CXX" "${flags[@]}" -c "$f" -o "$o" > "$o.log" 2>&1 || touch "$o.failed") & pids+=($!)
 done
