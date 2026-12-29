@@ -23,6 +23,7 @@
 #   pass:    cub_scan_op.cu (DeviceScan::ExclusiveScan with the program's operator), pointer_tables.cu (constant tables of
 #            string pointers) and pow_double.cu (double pow), each with a mutant.
 #   pass:    zero_temporary.cu (`return {0, false};` after a kernel that filled the block's shared memory), with a mutant.
+#   pass:    small_inline.cu (small functions inline when NFCXX_INLINE_DEPTH is cut; the calls left in the PTX).
 #   pass:    choice.cu (choices between two values, shifts that combine) and fp8x2.cu (cuda_fp8.h's pair conversions).
 # Needs the CUDA toolkit (CUDA_HOME, default /usr/local/cuda) and an NVIDIA GPU; skips (exit 0) when missing.
 set -euo pipefail
@@ -185,6 +186,24 @@ mutant pow_double.cu "mismatches"
 # a returned aggregate of zeros is a constant, not block-shared memory (which the kernel before it left full of ones)
 pass zero_temporary.cu "zero temporary: no error, 0 mismatches"
 mutant zero_temporary.cu "mismatches"
+# With the inlining depth cut and no inlining in the IR passes (--ir-opt=sroa), small functions still inline
+# (pathb-ptx-emit --inline-small): the kernel calls mix only,
+# and with NFCXX_INLINE_SMALL=0 it calls the helpers too. The values are the same either way.
+for small in "" 0; do
+  if NFCXX_CU_CACHE=$out/sic$small NFCXX_INLINE_DEPTH=0 NFCXX_INLINE_SMALL=$small "$root/nfcxx" -c --ir-opt=sroa -I"$root/lib/cuda/host" -I"$cuda/include" small_inline.cu -o "$out/si$small.o" > "$out/si$small.log" 2>&1 \
+     && "$root/nfcxx" "$out/si$small.o" -L"$cuda/lib64" -lcudart -o "$out/si$small" >> "$out/si$small.log" 2>&1 \
+     && run=$(LD_LIBRARY_PATH="$cuda/lib64:/usr/lib/x86_64-linux-gnu" "$out/si$small") && [[ "$run" == *"no error, 0 mismatches"* ]]; then
+    calls=$(cat "$out"/sic$small/cu/*/small_inline.groups/*.ptx | awk '/^\.visible \.entry/ { on = 1 } on && / call / { n++ } on && /^}/ { on = 0 } END { print n + 0 }')
+    if { [ -z "$small" ] && [ "$calls" = 1 ]; } || { [ "$small" = 0 ] && [ "$calls" -gt 1 ]; }; then
+      echo "pass small_inline (NFCXX_INLINE_DEPTH=0${small:+ NFCXX_INLINE_SMALL=0}): $calls call(s) in the kernel"
+    else
+      echo "FAIL small_inline (NFCXX_INLINE_SMALL='$small'): $calls calls in the kernel"; fail=1
+    fi
+  else
+    echo "FAIL small_inline (NFCXX_INLINE_SMALL='$small')"; grep -m3 -E 'error|refused' "$out/si$small.log"; fail=1
+  fi
+done
+mutant small_inline.cu "mismatches"
 # A shared library with device-wide CUB (a Python extension, say): the archive has to be position-independent.
 for b in pathb gcc; do
   if NFCXX_BACKEND=$b "$root/nfcxx" -fPIC -shared -I"$root/lib/cuda/host" -I"$cuda/include" cub_device_int.cu -L"$cuda/lib64" -lcudart -o "$out/cub_$b.so" > "$out/cub_so.log" 2>&1; then

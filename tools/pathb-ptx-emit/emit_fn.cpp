@@ -308,6 +308,9 @@ bool reads_only(const std::vector<const Node *> &body, const std::string &reg) {
 // (--inline-depth=N, g_inline_depth: each level multiplies the copies, and ptxas needs memory and time that grow faster
 // than the module does)
 
+// How many small callees (Fn::small_callee) nest past the depth limit.
+constexpr int kSmallDepth = 8;
+
 // The half-precision helpers (the __nfcxx_half and __nfcxx_half2 functions: constructors, conversions, operators) are
 // inlined at any depth: they sit under the flash kernel's call chain, past the depth limit, and their calls cost more than
 // their bodies in the static count (a call is a frame and an ABI move each time).
@@ -2948,8 +2951,9 @@ void Fn::call_site(const Node &x, const std::string &dest, const Ty *ty) {
     expect(*ty, *callee->ret);
   }
   if (callee->sret && head_of(args[0]) != "sret") throw BadIR("call of " + cname + " without its sret argument");
-  if (g_inline_device && (inline_depth_ < g_inline_depth || always_inline(cname)) && inline_ok(callee) &&
-      !keep_big_call(callee)) {
+  if (g_inline_device &&
+      (inline_depth_ < g_inline_depth || always_inline(cname) || (inline_depth_ < g_inline_depth + kSmallDepth && small_callee(callee))) &&
+      inline_ok(callee) && !keep_big_call(callee)) {
     inline_call(callee, x, dest);
     return;
   }
@@ -3095,6 +3099,25 @@ bool Fn::keep_big_call(const Fn *callee) const {
   }
   big_call_[callee] = keep;
   return keep;
+}
+
+bool Fn::small_callee(const Fn *callee) const {
+  const int limit = g_inline_small >= 0 ? g_inline_small : (g_inline_depth < 4 ? 150 : 0);
+  if (limit == 0) return false;
+  auto it = small_call_.find(callee);
+  if (it != small_call_.end()) return it->second;
+  const Node *form = callee->form_.get();
+  std::unique_ptr<Node> loaded;
+  if (!form) {
+    loaded = callee->load_();
+    form = loaded.get();
+  }
+  bool forced = false;
+  for (const Node &f : form->items)
+    if (head_of(f) == "always-inline") forced = true;
+  const bool small = form_count(*form) <= static_cast<size_t>(forced ? limit : limit / 3);
+  small_call_[callee] = small;
+  return small;
 }
 
 bool Fn::inline_ok(const Fn *callee) const {
@@ -4601,7 +4624,7 @@ void Fn::scan_aliases(const std::vector<const Node *> &body, const std::set<std:
     if (aliased.empty()) return;
     const Node &sym = at(c, 2);
     // (a struct in registers needs its callee inlined: with --inline=off it stays in memory)
-    if (!module_fns || !g_inline_device || (depth >= g_inline_depth && !always_inline(sym.text)) || !(sym.kind == Node::Sym && sym.sig == '&')) {
+    if (!module_fns || !g_inline_device || !(sym.kind == Node::Sym && sym.sig == '&')) {
       sra_fail(out, __LINE__);
       return;
     }
@@ -4613,6 +4636,11 @@ void Fn::scan_aliases(const std::vector<const Node *> &body, const std::set<std:
     }
     Fn *cf = found->second;
     cf->setup();
+    // (the call's own test: Fn::call)
+    if (depth >= g_inline_depth && !always_inline(sym.text) && !(depth < g_inline_depth + kSmallDepth && small_callee(cf))) {
+      sra_fail(out, __LINE__);
+      return;
+    }
     if (cf->kernel || cf->params.size() != c.items.size() - 3 || !inline_ok(cf) || keep_big_call(cf)) {
       if (out.ok && std::getenv("NFCXX_SRA_LOG"))
         std::fprintf(stderr, "sra: callee %s not inlined (inline_ok %d, big %d)\n", sym.text.substr(0, 120).c_str(),
