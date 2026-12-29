@@ -1548,7 +1548,7 @@ module UopGen
               [loads.each_index.map { |i| "p#{of[i]}[#{at(cols[i], a, slope[i], x)}]" } + coefs.each_with_index.map { |c, i| c.axis == 2 ? "k#{i}" : "x#{i}[#{k}]" } +
                  ats.map { |g| "a#{g.id}" }, s.pack ? "#{exprs.size} * (#{x})" : x]
             end
-            apart = !pairs && (split(s, id, exprs, loads, coefs, ats, params, a, b, &args) || mixed(s, id, exprs, loads, coefs, ats, params, a, b, &args))
+            apart = !pairs && (split(s, id, exprs, loads, coefs, ats, params, a, b, &args) || looked(s, id, exprs, loads, coefs, ats, params, a, b, &args) || mixed(s, id, exprs, loads, coefs, ats, params, a, b, &args))
             body << (apart ? "#ifdef __EDG__\n#{apart}\n#else\n#{loop}\n#endif" : loop)
           end
         end
@@ -1680,6 +1680,102 @@ module UopGen
         end
         out << reads
         each = values.map { |i, (own, carry)| "d[#{s.pack ? "#{place} + #{i}" : place}] = h#{id}_#{i}(#{(args + own.map { |n| "u#{n}[k]" } + carry.map { |n| "c#{n}[k]" }).join(", ")});" }
+        out << "    #pragma GCC ivdep\n    for (int k = 0; k < n; k++) { #{lets}#{each.join(" ")} }" << "  }"
+        out.join("\n")
+      end
+
+      # A row that reads tables of 32-bit numbers at places that it computes, for a compiler without gathers (nfcc): a part of
+      # the row at a time, the places first, then what the tables hold there, then the rest, so that what is around the reads
+      # is in vector loops. A table at a place made from another table's value is read after it. nil: no such read, a table
+      # of double, or so little arithmetic around the reads that keeping the parts costs more than it gains.
+      def looked(s, id, exprs, loads, coefs, ats, params, a, b)
+        return unless ats.empty? && b - a >= 64
+
+        depth, work = {}.compare_by_identity, {}.compare_by_identity
+        # [the tables read in x and not inside of another read, the values kept that x uses]
+        uses = lambda do |x, tables, keeps|
+          if x.op == :table then tables[x] = true
+          elsif x.op == :keep
+            next if keeps[x]
+
+            uses.(x.args[0], tables, keeps)
+            keeps[x] = true # (after those inside of it)
+          else
+            work[x] = true unless %i[const coef load].include?(x.op)
+            x.args.each { |y| uses.(y, tables, keeps) }
+          end
+        end
+        need = lambda do |x|
+          uses.(x, t = {}.compare_by_identity, k = {}.compare_by_identity)
+          [t.keys, k.keys]
+        end
+        order = []
+        visit = lambda do |x|
+          next if depth[x]
+
+          tables, = need.(x.args[0])
+          tables.each { |t| visit.(t) }
+          depth[x] = 1 + (tables.map { |t| depth[t] }.max || 0)
+          order << x
+        end
+        outer = exprs.map { |e| need.(e) }
+        outer.each { |tables, keeps| (tables + keeps.flat_map { |k| need.(k.args[0])[0] }).each { |t| visit.(t) } }
+        return if order.empty? || order.size > 16 || order.any? { |t| t.wide && HostImage.float?(t) }
+        return if work.size < 2 * order.size
+
+        names = {}.compare_by_identity
+        order.each_with_index { |t, n| names[t] = "t#{n}" }
+        type = order.map { |t| HostImage.float?(t) ? "float" : "int32_t" }
+        @words = true
+        @wide = true
+        # a function of the row's arguments and the values that are read before it
+        helper = lambda do |name, result, x|
+          got, keeps = need.(x)
+          seen = {}.compare_by_identity
+          all = []
+          add = lambda do |k|
+            next if seen[k]
+
+            seen[k] = true
+            tables, inner = need.(k.args[0])
+            inner.each { |i| add.(i) }
+            got |= tables
+            all << k
+          end
+          keeps.each { |k| add.(k) }
+          @got = names
+          @kept = {}.compare_by_identity
+          lines = all.map do |k|
+            t = lane(HostImage.type(k.lo, k.hi, k.wide))
+            line = "  const #{t} k#{@kept.size}_ = (#{t})#{code(k.args[0], loads, coefs)};\n"
+            @kept[k] = "k#{@kept.size}_"
+            line
+          end
+          body = code(x, loads, coefs)
+          got = order & got
+          value = got.map { |t| "#{type[order.index(t)]} #{names[t]}" }
+          (@helpers ||= []) << "static inline __attribute__((always_inline)) #{result} #{name}(#{(params + value).join(", ")}) {#{"\n" + lines.join + " " unless lines.empty?} return (#{result})#{body}; }"
+          @got = nil
+          got.map { |t| order.index(t) }
+        end
+        places = order.each_with_index.map { |t, n| helper.("i#{id}_#{n}", "int32_t", t.args[0]) }
+        values = exprs.each_with_index.map { |e, i| helper.("h#{id}_#{i}", s.type, e) }
+        @wide = false
+        @words = false
+        args, place = yield("k", "(at + k)")
+        args = args.map { |x| x.sub(/\Ax(\d+)\[k\]\z/, 'y\1') }
+        lets = coefs.each_with_index.filter_map { |c, i| "const #{number(c)} y#{i} = x#{i}[k]; " unless c.axis == 2 }.join
+        call = ->(name, used) { "#{name}(#{(args + used.map { |n| "t#{n}[k]" }).join(", ")})" }
+        out = ["  for (int at = #{a}; at < #{b}; at += 256) {", "    const int n = #{b} - at < 256 ? #{b} - at : 256;"]
+        coefs.each_with_index { |c, i| out << "    const #{number(c)} *restrict x#{i} = w#{i} + at;" unless c.axis == 2 }
+        order.each_index { |n| out << "    int32_t o#{n}[256];\n    #{type[n]} t#{n}[256];" }
+        order.each_index.group_by { |n| depth[order[n]] }.sort.each do |_, level|
+          level.each_slice(4) do |some|
+            out << "    #pragma GCC ivdep\n    for (int k = 0; k < n; k++) { #{lets}#{some.map { |n| "o#{n}[k] = #{call.("i#{id}_#{n}", places[n])};" }.join(" ")} }"
+          end
+          level.each { |n| out << "    image_words(t#{n}, #{@luts[order[n].arg]}, o#{n}, n);" }
+        end
+        each = values.each_with_index.map { |used, i| "d[#{s.pack ? "#{place} + #{i}" : place}] = #{call.("h#{id}_#{i}", used)};" }
         out << "    #pragma GCC ivdep\n    for (int k = 0; k < n; k++) { #{lets}#{each.join(" ")} }" << "  }"
         out.join("\n")
       end
@@ -1861,7 +1957,8 @@ module UopGen
           from = e.args[0] # (in range: lo and hi are those of the float; image_held_* says so to the compiler)
           "((#{wide ? "int64_t" : "int32_t"})#{wide || !HostImage.float?(from) ? a[0] : "image_held_#{from.wide ? "double" : "float"}(#{a[0]})"})"
         when :fsqrt, :ffloor, :fround then "__builtin_#{{ fsqrt: "sqrt", ffloor: "floor", fround: "rint" }[e.op]}#{"f" unless e.wide}(#{a[0]})"
-        when :fmin, :fmax then "image_#{e.op.to_s[1..]}_#{e.wide ? "double" : "float"}(#{a.join(", ")})"
+        when :fmin, :fmax # (the builtin where one is a constant: nfcc makes an instruction of that one, and a call of the others)
+          e.args.any? { |x| x.op == :const } ? "__builtin_#{e.op}#{"f" unless e.wide}(#{a.join(", ")})" : "image_#{e.op.to_s[1..]}_#{e.wide ? "double" : "float"}(#{a.join(", ")})"
         when :fadd, :fsub, :fmul, :fdiv then "(#{a.join(" #{SIGN[e.op.to_s[1..].to_sym]} ")})"
         when :min, :max then "image_#{e.op}_#{t}(#{a.join(", ")})"
         when :gt then "(#{a[0]} > #{a[1]})"
@@ -2054,15 +2151,44 @@ module UopGen
       }
       #endif
 
+      // t[k] = from[o[k]] for k < n: a table of 32-bit numbers (int or float) read at computed places
+      #ifdef __EDG__
+      static void image_words(void *t, const void *from, const int32_t *o, int n) {
+        int k = 0;
+      #ifdef IMAGE_TAKE
+        k = n & ~7;
+        if (k) {
+          char *to = (char *)t;
+          const int32_t *at = o;
+          long left = k;
+          __asm__ volatile("1:\\n\\t" "vmovdqu (%1), %%ymm0\\n\\t" "vpcmpeqd %%ymm1, %%ymm1, %%ymm1\\n\\t"
+                           "vpgatherdd %%ymm1, (%3,%%ymm0,4), %%ymm2\\n\\t" "vmovdqu %%ymm2, (%0)\\n\\t"
+                           "addq $32, %0\\n\\t" "addq $32, %1\\n\\t" "subq $8, %2\\n\\t" "jnz 1b"
+                           : "+r"(to), "+r"(at), "+r"(left) : "r"(from) : "memory", "cc", "xmm0", "xmm1", "xmm2");
+        }
+      #endif
+        for (; k < n; k++) __builtin_memcpy((char *)t + 4 * k, (const char *)from + 4 * (long)o[k], 4);
+      }
+      #endif
+
       #define EXTREMES(T) \\
         static inline T image_choose_##T(int c, T a, T b) { return (T)(b ^ ((a ^ b) & -(T)c)); } \\
         static inline T image_min_##T(T a, T b) { return a < b ? a : b; } \\
         static inline T image_max_##T(T a, T b) { return a > b ? a : b; }
       EXTREMES(uint8_t) EXTREMES(int8_t) EXTREMES(uint16_t) EXTREMES(int16_t) EXTREMES(int32_t) EXTREMES(int64_t)
+      // fmin and fmax. nfcc calls libm for the builtins, which keeps a loop from being a vector loop: there they are choices,
+      // with the same result for a NaN (the other number)
+      #ifdef __EDG__
+      static inline float image_min_float(float a, float b) { return a < b || b != b ? a : b; }
+      static inline float image_max_float(float a, float b) { return a > b || b != b ? a : b; }
+      static inline double image_min_double(double a, double b) { return a < b || b != b ? a : b; }
+      static inline double image_max_double(double a, double b) { return a > b || b != b ? a : b; }
+      #else
       static inline float image_min_float(float a, float b) { return __builtin_fminf(a, b); }
       static inline float image_max_float(float a, float b) { return __builtin_fmaxf(a, b); }
       static inline double image_min_double(double a, double b) { return __builtin_fmin(a, b); }
       static inline double image_max_double(double a, double b) { return __builtin_fmax(a, b); }
+      #endif
       // A float whose conversion to int32_t is in range. nfcc checks each conversion, and the check keeps a loop from being a
       // vector loop unless the value is seen to be in range.
       #ifdef __EDG__
