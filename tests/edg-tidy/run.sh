@@ -869,8 +869,8 @@ cat > "$TMP/wave4_t1.cpp" <<'EOF'
 #define ENUM_A 1
 #define ENUM_B 2
 
-#ifdef FOO
-#ifdef FOO
+#ifndef FOO
+#ifndef FOO
 int dup_pp = 0;
 #endif
 #endif

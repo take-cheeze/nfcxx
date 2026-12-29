@@ -2097,17 +2097,10 @@ static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
           !dst->variant.pointer.is_rvalue_reference &&
           src && src->kind == tk_integer && !src->variant.integer.bool_type &&
           !src->variant.integer.enum_type) {
-        a_boolean is_zero_const = FALSE;
-        if (ops->kind == enk_constant && ops->variant.constant.ptr != NULL &&
-            ops->variant.constant.ptr->kind == ck_integer) {
-          a_host_large_integer v = 0;
-          a_boolean err = FALSE;
-          a_boolean is_sig = int_kind_is_signed[(int)src->variant.integer.int_kind];
-          conv_integer_value_to_host_large_integer(&ops->variant.constant.ptr->variant.integer_value,
-                                                   is_sig, &v, &err);
-          if (!err && v == 0) is_zero_const = TRUE;
-        }
-        if (!is_zero_const) {
+        /* A literal address is left alone; anything computed is not. */
+        a_constant_ptr c = ops->kind == enk_constant ? ops->variant.constant.ptr : NULL;
+        const a_boolean literal = c != NULL && c->kind == ck_integer && c->expr == NULL;
+        if (!literal) {
           push_sem_diag(EDG_SEM_NO_INT_TO_PTR, "performance-no-int-to-ptr",
                         (uint32_t)eline, ecol,
                         "integer to pointer cast pessimizes optimization opportunities", NULL);

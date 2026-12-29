@@ -428,8 +428,8 @@ class InactiveBranches {
     if (found.empty()) return;
     const std::string path = absolute_path(buf.path);
     const auto dead = [&](const Diagnostic &d) {
-      /* One reads comments, and the other's fixture names an undefined macro. */
-      if (d.check == "misc-misleading-bidirectional" || d.check == "readability-redundant-preprocessor") return false;
+      /* It reads comments, which the preprocessor does not remove from dead branches. */
+      if (d.check == "misc-misleading-bidirectional") return false;
       for (const auto &[first, last] : found) {
         if (d.line < first || d.line > last || !load()) continue;
         const std::set<uint32_t> &live = active_[path];

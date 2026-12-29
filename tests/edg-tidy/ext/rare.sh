@@ -2493,3 +2493,21 @@ void f(std::string a, std::string& b) { b = a; }
 EOF
 rare_case performance-use-std-move c++17 <<'EOF'
 EOF
+
+# A literal address is accepted, a computed one is not. (clang-tidy also reports
+# line 6, a named constant, which edg-tidy misses.)
+cat > "$TMP/rare/int-to-ptr-constants.cpp" <<'CPP'
+constexpr long K = 64;
+#define ADDR 0x2000
+void f(long y) {
+  int* a = reinterpret_cast<int*>(0x1000);
+  int* b = reinterpret_cast<int*>(0x1000 + 4);
+  int* c = reinterpret_cast<int*>(K);
+  int* d = (int*)ADDR;
+  int* e = (int*)(16);
+  int* g = (int*)sizeof(long);
+  int* h = (int*)-1;
+  void* z = (void*)0;
+}
+CPP
+assert_eq "no-int-to-ptr on constant operands" "$("$BIN" --semantic --checks='-*,performance-no-int-to-ptr' "$TMP/rare/int-to-ptr-constants.cpp" -- -std=c++17 | cut -d: -f2 | tr '\n' ' ')" "5 8 9 10 "
