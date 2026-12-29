@@ -1,0 +1,110 @@
+# --fix: the edited lines are those clang-tidy 23 writes, one check at a time.
+echo "=== fix-its agree with clang-tidy ==="
+cat > "$TMP/fixits.cc" <<'EOF'
+struct B { B(int); B(B&&); operator bool() const; int v; };
+struct C { int shown() const { return 1; } C() {} ~C() {} };
+void unnamed(int, int) {}
+void unused(int y) {}
+int math(int a, int b) { int c = a + b * 2; return c; }
+typedef unsigned long sz_t;
+typedef int (*cmp_fn)(const int *);
+void nest(bool a) {
+  if (a) if (a) nest(a);
+  for (;a;) while (a) nest(a); // note
+}
+void two() { int x = 0, *y = nullptr; x = 1; (void)y; (void)x; }
+void cond(int i, int *p, unsigned u) { bool b; if (i++) {} while (*p) {} if (!u) {} b = i + 1; int k = b; (void)k; }
+void cast(double d, const void *v) { int a = (int)d; a = int(d + 1); (void)a; }
+const char *raw = "a\\b\\c";
+#define TWICE unnamed(1, 2); unnamed(3, 4)
+void mac(bool a) { if (a) TWICE; }
+EOF
+fixed_by() {
+  cp "$TMP/fixits.cc" "$TMP/fixed.cc"
+  "$BIN" --semantic --fix --checks="-*,$1" "$TMP/fixed.cc" -- -std=c++17 >/dev/null 2>&1 || true
+  diff "$TMP/fixits.cc" "$TMP/fixed.cc" | sed -n 's/^> //p'
+}
+assert_eq "fix google-explicit-constructor" "$(cat <<'EOF'
+struct B { explicit B(int); B(B&&); explicit operator bool() const; int v; };
+EOF
+)" "$(fixed_by google-explicit-constructor)"
+assert_eq "fix modernize-use-nodiscard" "$(cat <<'EOF'
+struct C { [[nodiscard]] int shown() const { return 1; } C() {} ~C() {} };
+EOF
+)" "$(fixed_by modernize-use-nodiscard)"
+assert_eq "fix readability-named-parameter" "$(cat <<'EOF'
+void unnamed(int /*unused*/, int /*unused*/) {}
+EOF
+)" "$(fixed_by readability-named-parameter)"
+assert_eq "fix misc-unused-parameters" "$(cat <<'EOF'
+void cast(double d, const void * /*v*/) { int a = (int)d; a = int(d + 1); (void)a; }
+EOF
+)" "$(fixed_by misc-unused-parameters)"
+assert_eq "fix readability-math-missing-parentheses" "$(cat <<'EOF'
+int math(int a, int b) { int c = a + (b * 2); return c; }
+EOF
+)" "$(fixed_by readability-math-missing-parentheses)"
+assert_eq "fix modernize-use-using" "$(cat <<'EOF'
+using sz_t = unsigned long;
+using cmp_fn = int (*)(const int *);
+EOF
+)" "$(fixed_by modernize-use-using)"
+assert_eq "fix readability-braces-around-statements" "$(cat <<'EOF'
+  if (a) { if (a) { nest(a);
+}
+}
+  for (;a;) { while (a) { nest(a); // note
+}
+}
+EOF
+)" "$(fixed_by readability-braces-around-statements)"
+assert_eq "fix readability-isolate-declaration" "$(cat <<'EOF'
+void two() { int x = 0;
+int *y = nullptr; x = 1; (void)y; (void)x; }
+EOF
+)" "$(fixed_by readability-isolate-declaration)"
+assert_eq "fix readability-implicit-bool-conversion" "$(cat <<'EOF'
+void cond(int i, int *p, unsigned u) { bool b; if ((i++) != 0) {} while ((*p) != 0) {} if (u == 0u) {} b = ((i + 1) != 0); int k = static_cast<int>(b); (void)k; }
+EOF
+)" "$(fixed_by readability-implicit-bool-conversion)"
+assert_eq "fix google-readability-casting" "$(cat <<'EOF'
+void cast(double d, const void *v) { int a = static_cast<int>(d); a = static_cast<int>(d + 1); (void)a; }
+EOF
+)" "$(fixed_by google-readability-casting)"
+assert_eq "fix modernize-raw-string-literal" "$(cat <<'EOF'
+EOF
+)" "$(fixed_by modernize-raw-string-literal)"
+assert_eq "fix misc-const-correctness" "$(cat <<'EOF'
+int math(int a, int b) { int const c = a + b * 2; return c; }
+void cond(int i, int  const*p, unsigned u) { bool b; if (i++) {} while (*p) {} if (!u) {} b = i + 1; int const k = b; (void)k; }
+EOF
+)" "$(fixed_by misc-const-correctness)"
+assert_eq "fix misc-use-internal-linkage" "$(cat <<'EOF'
+static void unnamed(int, int) {}
+static void unused(int y) {}
+static int math(int a, int b) { int c = a + b * 2; return c; }
+static void nest(bool a) {
+static void two() { int x = 0, *y = nullptr; x = 1; (void)y; (void)x; }
+static void cond(int i, int *p, unsigned u) { bool b; if (i++) {} while (*p) {} if (!u) {} b = i + 1; int k = b; (void)k; }
+static void cast(double d, const void *v) { int a = (int)d; a = int(d + 1); (void)a; }
+static const char *raw = "a\\b\\c";
+static void mac(bool a) { if (a) TWICE; }
+EOF
+)" "$(fixed_by misc-use-internal-linkage)"
+assert_eq "fix modernize-use-equals-default" "$(cat <<'EOF'
+struct C { int shown() const { return 1; } C() = default; ~C() = default; };
+EOF
+)" "$(fixed_by modernize-use-equals-default)"
+assert_eq "fix performance-noexcept-move-constructor" "$(cat <<'EOF'
+struct B { B(int); B(B&&) noexcept ; operator bool() const; int v; };
+EOF
+)" "$(fixed_by performance-noexcept-move-constructor)"
+assert_eq "fix cppcoreguidelines-init-variables" "$(cat <<'EOF'
+void cond(int i, int *p, unsigned u) { bool b = false; if (i++) {} while (*p) {} if (!u) {} b = i + 1; int k = b; (void)k; }
+EOF
+)" "$(fixed_by cppcoreguidelines-init-variables)"
+assert_eq "fix modernize-use-trailing-return-type" "$(cat <<'EOF'
+struct C { auto shown() const -> int { return 1; } C() {} ~C() {} };
+auto math(int a, int b) -> int { int c = a + b * 2; return c; }
+EOF
+)" "$(fixed_by modernize-use-trailing-return-type)"

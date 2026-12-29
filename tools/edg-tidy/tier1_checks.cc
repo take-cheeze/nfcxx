@@ -465,12 +465,64 @@ bool branches_equal(const std::vector<Tok> &toks,
   return true;
 }
 
+/* What a braceless body that begins with a macro of this file is to clang-tidy:
+   '{' a compound statement, ';' several statements, 0 one statement. */
+char macro_statement_shape(const std::string &body) {
+  size_t i = body.find_first_not_of(" \t\r\n\\");
+  if (i == std::string::npos) return 0;
+  if (body[i] == '{') return '{';
+  int depth = 0;
+  for (; i < body.size(); ++i) {
+    const char c = body[i];
+    if (c == '"' || c == '\'') {
+      while (++i < body.size() && body[i] != c) i += body[i] == '\\';
+    } else if (c == '(' || c == '{') {
+      ++depth;
+    } else if (c == ')' || c == '}') {
+      --depth;
+    } else if (c == ';' && depth == 0) {
+      return ';';
+    }
+  }
+  return 0;
+}
+
+/* Where clang-tidy puts the closing brace of a body whose last token ends at
+   `p`: after the trailing comments of its line, before what follows them.
+   `ended` says that token is the `;` or `}` of the statement. */
+size_t closing_brace_position(const std::string &s, size_t p, bool ended) {
+  const size_t n = s.size();
+  if (!ended) {
+    for (;;) {
+      while (p < n && std::isspace(static_cast<unsigned char>(s[p]))) ++p;
+      if (s.compare(p, 2, "//") == 0) p = std::min(s.find('\n', p), n);
+      else if (s.compare(p, 2, "/*") == 0) p = std::min(s.find("*/", p + 2), n - 2) + 2;
+      else break;
+    }
+    if (p < n && s[p] == ';') ++p;
+  }
+  for (;;) {
+    while (p < n && (s[p] == ' ' || s[p] == '\t' || s[p] == '\v' || s[p] == '\f')) ++p;
+    if (s.compare(p, 2, "//") == 0) {
+      p = std::min(s.find_first_of("\r\n", p), n);
+    } else if (s.compare(p, 2, "/*") == 0) {
+      const size_t e = s.find("*/", p + 2);
+      if (e == std::string::npos || s.find('\n', p) < e) break;
+      p = e + 2;
+    } else {
+      break;
+    }
+  }
+  return p;
+}
+
 void check_control_flow(const SourceBuffer &buf,
                         const std::vector<Tok> &toks,
                         bool do_braces,
                         bool do_semi,
                         bool do_clone,
                         bool do_else_after_ret,
+                        const std::unordered_map<std::string, char> &macro_shapes,
                         std::vector<Diagnostic> &out) {
   const size_t n = toks.size();
   std::set<size_t> forced_primary, forced_google; /* bodies an earlier branch forces */
@@ -528,8 +580,10 @@ void check_control_flow(const SourceBuffer &buf,
 
     /* 2. readability-braces-around-statements */
     bool keep_primary = true, keep_google = true;
+    const auto macro = macro_shapes.find(toks[body_start].text);
+    const char shape = macro == macro_shapes.end() ? 0 : macro->second;
     if (do_braces && toks[body_start].kind != EDG_TOK_SEMI) {
-      const bool braced = toks[body_start].kind == EDG_TOK_LBRACE;
+      const bool braced = toks[body_start].kind == EDG_TOK_LBRACE || shape == '{';
       const size_t body_end = find_statement_end(toks, body_start);
       long long span = 0;
       bool before_else = false;
@@ -551,7 +605,7 @@ void check_control_flow(const SourceBuffer &buf,
       keep_google = wanted(
           option_int("google-readability-braces-around-statements", "ShortStatementLines", 1), forced_google);
     }
-    if (do_braces && toks[body_start].kind != EDG_TOK_LBRACE &&
+    if (do_braces && toks[body_start].kind != EDG_TOK_LBRACE && shape != '{' &&
         toks[body_start].kind != EDG_TOK_SEMI && keep_primary) {
       size_t body_end = find_statement_end(toks, body_start);
       Diagnostic d;
@@ -561,15 +615,15 @@ void check_control_flow(const SourceBuffer &buf,
       d.check = "readability-braces-around-statements";
       d.message = "statement should be inside braces";
       if (!keep_google) d.not_alias = "google-readability-braces-around-statements";
-      if (body_end != std::string::npos) {
-        size_t open_ins = toks[head_end].offset + toks[head_end].len;
-        size_t close_ins = toks[body_end].offset + toks[body_end].len;
-        d.fixes.push_back(FixIt{open_ins, 0, " {"});
-        if (toks[body_end].line == toks[head_end].line) {
-          d.fixes.push_back(FixIt{close_ins, 0, " }"});
+      /* A macro of several statements cannot be enclosed where it is used. */
+      if (body_end != std::string::npos && shape != ';') {
+        d.fixes.push_back(FixIt{toks[head_end].offset + toks[head_end].len, 0, " {"});
+        if (is_if && body_end + 1 < n && toks[body_end + 1].is_id("else")) {
+          d.fixes.push_back(FixIt{toks[body_end + 1].offset, 0, "} "});
         } else {
-          std::string indent = buf.line_indent(toks[i].line);
-          d.fixes.push_back(FixIt{close_ins, 0, "\n" + indent + "}"});
+          const bool ended = toks[body_end].kind == EDG_TOK_SEMI || toks[body_end].kind == EDG_TOK_RBRACE;
+          d.fixes.push_back(FixIt{closing_brace_position(buf.text, toks[body_end].offset + toks[body_end].len, ended),
+                                  0, "\n}"});
         }
       }
       out.push_back(std::move(d));
@@ -2878,8 +2932,10 @@ void check_wave4_rules(const SourceBuffer &buf,
       /* R"(...)", or R"lit(...)lit" when the text closes the former. */
       const size_t delimiters = value.find(")\"") == std::string::npos ? 0 : 6;
       if (escaped && !other && value.size() + 5 + delimiters <= t.text.size()) {
+        const std::string mark = delimiters ? "lit" : "";
         out.push_back({buf.path, t.line, t.col, "modernize-raw-string-literal",
-                       "escaped string literal can be written as a raw string literal", {}, false});
+                       "escaped string literal can be written as a raw string literal",
+                       {{t.offset, t.len, "R\"" + mark + "(" + value + ")" + mark + "\""}}, false});
       }
     }
 
@@ -4522,6 +4578,7 @@ static void check_named_parameters(const SourceBuffer &buf, const std::vector<To
     if (!body) continue;
     int depth = 0;
     size_t from = open + 1;
+    Diagnostic found{buf.path, 0, 0, "readability-named-parameter", "all parameters should be named in a function", {}, false};
     for (size_t k = open + 1; k <= close; ++k) {
       const std::string &t = toks[k].text;
       if (k < close && (t == "(" || t == "<" || t == "[" || t == "{")) ++depth;
@@ -4533,13 +4590,16 @@ static void check_named_parameters(const SourceBuffer &buf, const std::vector<To
         /* A comment in the name's place counts as one. */
         const size_t lo = toks[at - 1].offset + toks[at - 1].text.size(), hi = toks[at].offset;
         if (hi <= lo || buf.text.substr(lo, hi - lo).find("/*") == std::string::npos) {
-          out.push_back({buf.path, toks[at].line, toks[at].col, "readability-named-parameter",
-                         "all parameters should be named in a function", {}, false});
-          break;
+          if (found.line == 0) {
+            found.line = toks[at].line;
+            found.col = toks[at].col;
+          }
+          found.fixes.push_back({toks[at].offset, 0, " /*unused*/"});
         }
       }
       from = k + 1;
     }
+    if (found.line != 0) out.push_back(std::move(found));
   }
 }
 
@@ -6906,6 +6966,19 @@ bool token_fallback(const CheckFilter &filter) {
   return false;
 }
 
+std::vector<Tok> code_tokens(const SourceBuffer &buf, bool is_cpp) {
+  EdgRawToken *raw = nullptr;
+  size_t count = 0;
+  edg_tidy_lex_file(buf.path.c_str(), is_cpp ? 1 : 0, 0, &raw, &count);
+  std::vector<Tok> code;
+  std::vector<MacroDef> macros;
+  std::vector<IncludeDir> includes;
+  std::vector<RawDefine> defines;
+  partition_tokens(buf, raw, count, code, macros, includes, defines);
+  edg_tidy_free_tokens(raw, count);
+  return code;
+}
+
 void run_tier1_checks(const SourceBuffer &buf,
                       const EdgRawToken *tokens,
                       size_t count,
@@ -6963,7 +7036,14 @@ void run_tier1_checks(const SourceBuffer &buf,
   if (do_dep_hdr) check_deprecated_headers(buf, includes, out_diags);
   if (do_dup_inc) check_duplicate_include(buf, includes, out_diags);
   if (do_braces || do_semi || do_clone || do_else_after_ret) {
-    check_control_flow(buf, code, do_braces, do_semi, do_clone, do_else_after_ret, out_diags);
+    std::unordered_map<std::string, char> shapes;
+    if (do_braces) {
+      Define d;
+      for (size_t at = 0; next_define(buf.text, at, d);) {
+        if (const char shape = macro_statement_shape(d.body)) shapes[d.name] = shape;
+      }
+    }
+    check_control_flow(buf, code, do_braces, do_semi, do_clone, do_else_after_ret, shapes, out_diags);
   }
   if (do_nullptr) check_use_nullptr(buf, code, out_diags);
   if (do_redundant) check_redundant_expression(buf, code, out_diags);
