@@ -121,7 +121,7 @@ static int nfc_resolve(nfc_warp *W, u32 absent) {
   for (u32 l = 0; l < W->n; l++) {
     if (!(ok >> l & 1)) continue;
     nfc_thr *T = W->lane[l];
-    memcpy(W->snap[l], T->pub, sizeof T->pub);
+    memcpy(W->snap[l], T->pub, 4 * (T->x_n < 12 ? T->x_n : 12));   // the words it gives
     T->x_group = ((T->x_mask & alive) | 1u << l) & waiting;
     T->x_nz = nz & T->x_group;
     T->state = NFC_READY;
