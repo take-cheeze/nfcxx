@@ -248,6 +248,16 @@ class Job:
         _, source = vision_ffmpeg.view_of(view[:1], lambda i: min(len(frames), i + 1), frames.__getitem__)
         return source(0)
 
+    def _types(self):
+        """(The type of the picture, whether it is a key frame) of each frame of the first video, which only the decoder knows."""
+        at = self.decode.index("-c:v")
+        got = subprocess.run([self.ffmpeg, "-v", "info", *self.decode[3:at], "-vf", "showinfo=checksum=0", "-fps_mode", "passthrough", "-f", "null", "-"],
+                             capture_output=True, text=True)
+        found = [(m[2], m[1] == "1") for m in re.finditer(r"\] n: *\d+ .*?iskey:(\d) type:(.)", got.stderr)]
+        if got.returncode or not found:
+            raise ValueError(f"the types of the pictures: {got.stderr[-500:]}")
+        return found
+
     def _rate(self, pick, source):
         """(The frame rate as a fraction, (ticks of the time base per frame, ticks per second)), or ValueError if the frames do
         not have one."""
@@ -282,6 +292,10 @@ class Job:
             rows, threads = threads, 1
         size = len(_frame(outputs, dtype)[0]) // len(self.window["after"])  # of one result
         reports = vision_ffmpeg_measure.Reports(self.model)
+        if typed := reports.typed():
+            types = self._types()
+            for r in typed:
+                r.types = types
         sync = self.window["sync"]
         counts = [len(s) for s in self.shapes] if sync else [(len(inputs) - kept - len(self.window["numbered"])) // len(self.window["frames"])]
         start, spent = time.time(), [0.0] * threads

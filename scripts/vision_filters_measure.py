@@ -113,7 +113,13 @@ def _motion(g, planes, a):
     return [_bytes(g, _along(g, _distance(g, made, last))), g.clamp(g.sub(made, g.mul(top, 256))), g.clamp(top)]
 
 
+def _hand(g, planes, a):
+    """The planes as they are, for a Report that does the arithmetic itself."""
+    return list(planes)
+
+
 WRITTEN = {
+    "hand": ((), _hand),
     "rowdiff": (("kind",), _rowdiff),
     "blocks": ((), _blocks),
     "counts": (("level", "below"), _counts),
