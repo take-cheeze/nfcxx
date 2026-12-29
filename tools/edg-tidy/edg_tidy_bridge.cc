@@ -229,6 +229,13 @@ static void push_sem_diag(int check_kind, const char *check_name,
   d->entity_name = entity_name ? strdup(entity_name) : NULL;
 }
 
+/* The name to push a finding of `check` under, when its alias has options of its
+   own: tier2_checks.cc reads the mark. */
+static const char *tidy_split_name(const char *check, a_boolean mine, const char *alias, a_boolean theirs) {
+  if (mine && theirs) return check;
+  return strdup((std::string(check) + (mine ? "!" : "=") + alias).c_str());
+}
+
 /* The headers to report, and the one the current pass over the IL is for
    (NULL: the primary file).  A pass sees its file as "the primary file". */
 static const char *const *g_headers = NULL;
@@ -3939,10 +3946,11 @@ static void tidy_check_routine(a_routine_ptr rout, a_type_ptr owner) {
 
         /* 4. misc-unused-parameters */
         /* Not an override's or a stub's: clang's non-strict default. */
-        const a_boolean stub = rout->is_virtual ||
-                               (is_empty_block_body(fscope->assoc_block) &&
-                                (rout->special_kind != sfk_constructor ||
-                                 fscope->variant.routine.constructor_inits == NULL));
+        const a_boolean strict = edg_tidy_option_bool("misc-unused-parameters", "StrictMode", FALSE);
+        const a_boolean stub =
+            (rout->is_virtual && (!strict || edg_tidy_option_bool("misc-unused-parameters", "IgnoreVirtual", FALSE))) ||
+            (!strict && is_empty_block_body(fscope->assoc_block) &&
+             (rout->special_kind != sfk_constructor || fscope->variant.routine.constructor_inits == NULL));
         if (!stub && pname != NULL && pname[0] != '\0' &&
             !param->source_corresp.maybe_unused &&
             !param->used &&
@@ -4127,6 +4135,15 @@ static void tidy_check_enum(a_type_ptr type) {
   tidy_report(&type->source_corresp.decl_position, "performance-enum-size", msg);
 }
 
+static a_boolean tidy_all_members_public(a_class_type_supplement_ptr supp) {
+  for (an_il_entity_list_entry_ptr e = supp->member_declarations; e != NULL; e = e->next) {
+    if (e->entity.kind != iek_field) continue;
+    const a_field_ptr f = (a_field_ptr)e->entity.ptr;
+    if (f != NULL && !f->compiler_generated && f->source_corresp.access != as_public) return FALSE;
+  }
+  return TRUE;
+}
+
 static void tidy_check_type(a_type_ptr type) {
   for (const SemExtension &e : sem_extensions()) {
     if (e.type != NULL && type != NULL) e.type(type);
@@ -4272,10 +4289,21 @@ static void tidy_check_type(a_type_ptr type) {
             char msg[512];
             snprintf(msg, sizeof(msg), "member variable '%s' has %s visibility", fname ? fname : "<unnamed>",
                      f->source_corresp.access == as_public ? "public" : "protected");
-            push_sem_diag(EDG_SEM_NON_PRIVATE_MEMBER_VARS,
-                          "misc-non-private-member-variables-in-classes",
-                          (uint32_t)fline, (uint32_t)f->source_corresp.decl_position.column,
-                          msg, fname);
+            const char *names[2] = {"misc-non-private-member-variables-in-classes",
+                                    "cppcoreguidelines-non-private-member-variables-in-classes"};
+            a_boolean reports[2];
+            for (int which = 0; which < 2; ++which) {
+              reports[which] =
+                  !(f->source_corresp.access == as_public &&
+                    edg_tidy_option_exact(names[which], "IgnorePublicMemberVariables", FALSE)) &&
+                  !(edg_tidy_option_exact(names[which], "IgnoreClassesWithAllMemberVariablesBeingPublic", which) &&
+                    tidy_all_members_public(supp));
+            }
+            if (reports[0] || reports[1]) {
+              push_sem_diag(EDG_SEM_NON_PRIVATE_MEMBER_VARS,
+                            tidy_split_name(names[0], reports[0], names[1], reports[1]), (uint32_t)fline,
+                            (uint32_t)f->source_corresp.decl_position.column, msg, fname);
+            }
           }
         }
         break;

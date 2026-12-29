@@ -693,6 +693,8 @@ void put_diag(std::string &out, const Diagnostic &d) {
   put(out, d.check);
   put(out, d.message);
   put(out, d.is_error);
+  put(out, std::string(d.not_alias ? d.not_alias : ""));
+  put(out, std::string(d.only_alias ? d.only_alias : ""));
   put(out, d.fixes.size());
   for (const auto &fix : d.fixes) {
     put(out, fix.offset);
@@ -709,6 +711,13 @@ Diagnostic get_diag(Reader &in) {
   d.check = in.str();
   d.message = in.str();
   d.is_error = in.num() != 0;
+  static std::set<std::string> aliases; /* Diagnostic keeps a pointer to the name */
+  auto alias = [&]() -> const char * {
+    const std::string name = in.str();
+    return name.empty() ? nullptr : aliases.insert(name).first->c_str();
+  };
+  d.not_alias = alias();
+  d.only_alias = alias();
   for (size_t m = in.num(), j = 0; j < m; ++j) {
     FixIt fix;
     fix.offset = in.num();

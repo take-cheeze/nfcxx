@@ -3,6 +3,7 @@
 #include "edg_tidy_bridge.h"
 
 #include <regex>
+#include <set>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -498,14 +499,28 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
   const std::string code = code_only(buf.text);
   for (const EdgSemanticDiag *one : sem_diags) {
     const EdgSemanticDiag &sd = *one;
-    if (!sd.check || !filter.is_enabled(sd.check)) continue;
+    if (!sd.check || !filter.is_enabled(std::string(sd.check, strcspn(sd.check, "!=")))) continue;
     Diagnostic d;
     d.file = buf.path;
     d.line = sd.line;
     d.col = sd.col;
     d.check = sd.check;
+    /* `check!alias`: the alias's options leave this one out; `check=alias`: only they report it. */
+    const size_t mark = d.check.find_first_of("!=");
+    if (mark != std::string::npos) {
+      static std::set<std::string> aliases; /* Diagnostic keeps a pointer to the name */
+      const char *name = aliases.insert(d.check.substr(mark + 1)).first->c_str();
+      (d.check[mark] == '!' ? d.not_alias : d.only_alias) = name;
+      d.check.resize(mark);
+    }
     d.message = sd.message ? sd.message : "";
     size_t at = buf.offset_of(sd.line, sd.col);
+    /* A parameter a macro writes is not at its name. */
+    if (d.check == "misc-unused-parameters" && sd.entity_name &&
+        buf.text.compare(at, strlen(sd.entity_name), sd.entity_name) != 0 &&
+        option_bool(d.check, "IgnoreMacroParameters", false)) {
+      continue;
+    }
     if (d.check == "cppcoreguidelines-pro-type-static-cast-downcast" &&
         buf.text.compare(at, 11, "static_cast") != 0) {
       continue;

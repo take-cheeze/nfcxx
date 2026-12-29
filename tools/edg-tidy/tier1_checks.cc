@@ -3355,10 +3355,31 @@ void check_wave4_rules(const SourceBuffer &buf,
             }
             /* Copy assignment only: a by-value parameter is already a copy. */
             bool reference = false;
-            for (size_t k = i + 3; k < rp; ++k) reference = reference || toks[k].kind == EDG_TOK_AMP;
-            if (has_delete_or_free && !has_guard && reference) {
-              out.push_back({buf.path, t.line, t.col, "bugprone-unhandled-self-assignment",
-                             "operator=() does not handle self-assignment properly", {}, false});
+            std::string type; /* the class, as the parameter names it */
+            for (size_t k = i + 3; k < rp; ++k) {
+              if (toks[k].kind == EDG_TOK_AMP && !reference && k > i + 3) type = toks[k - 1].text;
+              reference = reference || toks[k].kind == EDG_TOK_AMP;
+            }
+            /* Copy-and-swap or copy-and-move: the body makes its own copy. */
+            for (size_t k = lb + 1; k + 1 < rb; ++k) {
+              if (toks[k].text == type && (toks[k + 1].kind == EDG_TOK_IDENTIFIER ||
+                                           toks[k + 1].kind == EDG_TOK_LPAREN || toks[k + 1].kind == EDG_TOK_LBRACE)) {
+                has_guard = true;
+              }
+            }
+            if (!has_guard && reference) {
+              auto reports = [&](const char *name, bool def) {
+                return has_delete_or_free || !option_exact(name, "WarnOnlyIfThisHasSuspiciousField", def);
+              };
+              const bool mine = reports("bugprone-unhandled-self-assignment", true);
+              const bool cert = reports("cert-oop54-cpp", false);
+              if (mine || cert) {
+                Diagnostic d{buf.path, t.line, t.col, "bugprone-unhandled-self-assignment",
+                             "operator=() does not handle self-assignment properly", {}, false};
+                if (!cert) d.not_alias = "cert-oop54-cpp";
+                if (!mine) d.only_alias = "cert-oop54-cpp";
+                out.push_back(std::move(d));
+              }
             }
           }
         }
