@@ -143,7 +143,7 @@ def own_assembler?(target, asopt, s_path, out, err)
 
   die("pathb-cc: NFCXX_PATHB_AS=#{as}: qbe-as or gas") unless as.empty? || as == "qbe-as"
   arch = { "amd64_sysv" => "x86_64", "i386" => "i386", "arm64" => "arm64", "rv64" => "riscv64", "amd64_win" => "x86_64",
-           "amd64_apple" => "x86_64", "arm64_apple" => "arm64" }[target]
+           "amd64_apple" => "x86_64", "arm64_apple" => "arm64", "rv32" => "riscv32", "rv32i" => "riscv32", "rv32f" => "riscv32", "rv32d" => "riscv32" }[target]
   return false if arch.nil?
 
   apple = target.end_with?("_apple")
@@ -180,7 +180,7 @@ LTO = { on: false, ir: nil, flags: [], off: nil, slim: false, emit: nil, part: n
 # reads. Units merge only when these are the same (so a unit with --asan merges with the other --asan units only). An option
 # under which the IR is not stored sets LTO[:off] to it: the other targets have no section to carry the IR, and a .cu host
 # unit belongs to its device unit.
-LTO_SAME = ["--target=mingw64", "--target=csky", "--no-pie", "--i386", "--target=linux_i686", "--regparm=3", "--m16", "--pic", "--long-double=trap", "--trap-checks",
+LTO_SAME = ["--target=mingw64", "--target=csky", "--target=rv32", "--target=rv32i", "--target=rv32f", "--target=rv32d", "--no-pie", "--i386", "--target=linux_i686", "--regparm=3", "--m16", "--pic", "--long-double=trap", "--trap-checks",
             "--no-fp", "--no-unwind", "--no-sibling-calls", "--vectorize", "--no-vectorize", "--vectorize-assoc", "--avx2", "--avx512", "--math=lib", "--math=noerrno", "--optsize", "-Os", "-Oz", "--no-null-faults", "-ffunction-sections",
             "-fno-function-sections", "-fdata-sections", "-fno-data-sections", "-nostdinc", "-ffreestanding", "--asan",
             "--safe-pointers", "--profile"].freeze
@@ -259,6 +259,10 @@ def lto_embed(ir_path, out, tmp, extra, vec)
   # (Windows x64: a COFF object, which MinGW's objcopy reads)
   objcopy = LTO[:flags].include?("--target=mingw64") ? "x86_64-w64-mingw32-objcopy" : "objcopy"
   objcopy = "#{ENV["CSKY_PREFIX"].to_s.empty? ? "csky-elf-" : ENV["CSKY_PREFIX"]}objcopy" if LTO[:flags].include?("--target=csky")
+  %w[rv32 rv32i rv32f rv32d].each do |t|
+    next unless LTO[:flags].include?("--target=#{t}")
+    objcopy = "#{PathbRv32.prefix}objcopy"   # (required above: the target's own compile)
+  end
   return "#{objcopy} is not on PATH" if !objcopy.include?("/") && ENV["PATH"].to_s.split(":").none? { |d| File.executable?(File.join(d, objcopy)) }
   payload = lto_payload(ir_path, tmp, extra, "1")
   return "gzip failed" unless payload
@@ -578,7 +582,7 @@ while !args.empty?
   when "--i386", "--target=linux_i686" then i386 = 1
   when "--target=mingw64" then mingw = 1
   when "--target=csky" then csky = 1
-  when /\A--target=(rv32i?)\z/ then rv32 = Regexp.last_match(1)
+  when /\A--target=(rv32[ifd]?)\z/ then rv32 = Regexp.last_match(1)
   when /\A--csky-cpu=(ck803e?f?)\z/ then csky_cpu = Regexp.last_match(1)
   when /\A--csky-float-abi=(soft|softfp)\z/ then csky_fp = Regexp.last_match(1)
   when "--regparm=3" then regparm = 1
@@ -949,7 +953,7 @@ lto_elf = RUBY_PLATFORM.include?("linux") && (qbe_target == "amd64_sysv" || (qbe
 lto_macho = qbe_target == "arm64_apple" && RUBY_PLATFORM.include?("darwin") && mingw == 0 && csky == 0 && i386 == 0
 # --lto --lto-slim: the object is the IR and the unit's symbols, and the compile ends here. Where the IR cannot be stored (the
 # cases of --lto below), or the caller wants the assembly kept, the unit is compiled as usual.
-if LTO[:on] && LTO[:slim] && !LTO[:ir] && !LTO[:off] && keep.empty? && ENV["PATHB_IR"].to_s.empty? && ENV["NFCXX_PATHB_IL"] != "1" &&
+if LTO[:on] && LTO[:slim] && !LTO[:ir] && !LTO[:off] && !rv32 && keep.empty? && ENV["PATHB_IR"].to_s.empty? && ENV["NFCXX_PATHB_IL"] != "1" &&
    i386 == 0 && (lto_macho || lto_elf || ((mingw == 1 || csky == 1) && RUBY_PLATFORM.include?("linux")))
   exit 0 if lto_slim_object(ir, out, tmp, lto_extra(safe_on, asan_on, prof_on, src, ld_trap), vec_obj)
 end
@@ -1164,13 +1168,14 @@ end
 # 17 MB unit, one large function of Lean's generated C, took 390 s), and the budget allows 40 s per MB, so a loaded machine still
 # fits. Only the default limit grows; an explicit --timeout or NFCXX_PATHB_TIMEOUT stands for every stage.
 ssa_timeout = timeout_given || timeout_s == "0" ? timeout_s : [timeout_s.to_i, (File.size(ir) / 25_000.0).ceil].max.to_s
-direct_obj_target = cc32.empty? ? qbe_target : "i386"
+direct_obj_target = rv32 || (cc32.empty? ? qbe_target : "i386")
 direct_obj = emitter == "ssa" && !LTO[:parted] && !il_only &&
-             csky == 0 && !rv32 && mingw == 0 &&
+             csky == 0 && mingw == 0 &&
              ENV["NFCXX_GCC"].to_s.empty? &&
              ENV["NFCXX_QBE"].to_s.empty? &&
              ["", "qbe-as"].include?(ENV["NFCXX_PATHB_AS"].to_s) &&
-             %w[amd64_sysv i386 arm64 rv64].include?(direct_obj_target) &&
+             (!rv32 || ENV["NFCXX_PATHB_AS"].to_s == "qbe-as") &&   # (GNU as also marks calls for the linker to shorten)
+             %w[amd64_sysv i386 arm64 rv64 rv32 rv32i rv32f rv32d].include?(direct_obj_target) &&
              asopt.empty? && keep.empty? && ir_count.nil? &&
              safe_on == 0 && nofp == 0 && fsections == 0 && debug_on == 0 &&
              (ENV["NFCXX_SSA_CHUNK_MB"].to_s.empty? || ENV["NFCXX_SSA_CHUNK_MB"].to_f <= 0)
@@ -1298,7 +1303,9 @@ elsif csky == 1
   end
   run!(csky_assembler(csky_prefix), "-mcpu=#{csky_cpu}", *asopt, "-o", out, s_path)
 elsif rv32
-  run!("#{PathbRv32.prefix}as", "-march=#{PathbRv32.march(rv32)}_zicsr_zifencei", "-mabi=ilp32", *asopt, "-o", out, s_path)
+  unless ENV["NFCXX_PATHB_AS"].to_s == "qbe-as" && own_assembler?(rv32, ["-mabi=#{PathbRv32.abi(rv32)}", *asopt], s_path, out, File.join(tmp, "#{n}.as"))
+    run!("#{PathbRv32.prefix}as", "-march=#{PathbRv32.march(rv32)}_zicsr_zifencei", "-mabi=#{PathbRv32.abi(rv32)}", *asopt, "-o", out, s_path)
+  end
 elsif mingw == 1
   # NFCXX_MINGW_AS: another assembler with GNU as's command line
   other = ENV["NFCXX_MINGW_AS"].to_s
@@ -1331,7 +1338,7 @@ if LTO[:on] && !LTO[:ir] && !lto_stored
   why = LTO[:off] ? "not with #{LTO[:off]}" : nil
   # (ELF: x86-64, arm64, and the 32-bit x86 target's objects, which objcopy and the link step read as well; COFF: Windows x64)
   why ||= "gzip failed" if lto_macho && ENV["PATHB_IR"].to_s.empty?
-  why ||= "x86 and arm64 Linux, arm64 macOS, Windows x64 and C-SKY only" unless lto_macho || lto_elf || (uname_s == "Linux" && (mingw == 1 || csky == 1))
+  why ||= "x86 and arm64 Linux, arm64 macOS, Windows x64, C-SKY and RV32 only" unless lto_macho || lto_elf || rv32 || (uname_s == "Linux" && (mingw == 1 || csky == 1))
   why ||= "the IR was given (PATHB_IR)" unless ENV["PATHB_IR"].to_s.empty?
   if why.nil?
     why = lto_embed(raw == 1 ? "#{ir}.raw" : ir, out, tmp, lto_extra(safe_on, asan_on, prof_on, src, ld_trap), vec_obj)

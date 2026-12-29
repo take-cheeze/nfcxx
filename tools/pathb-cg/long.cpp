@@ -16,7 +16,7 @@ struct Split {
   Split(Module &mod, Fn &fn) : m(mod), f(fn) {}
 
   bool islong(Ref r) const { return r > 0 && (size_t)r < lo.size() && lo[r]; }
-  bool single(uint8_t c) const { return m.opt.mips && c == S; }   // (mips: floats of single precision stay, in the FPU's registers)
+  bool single(uint8_t c) const { return (m.opt.mips && c == S) || (m.opt.flen && c == S) || (m.opt.flen == 64 && c == D); }   // (floats that stay in the FPU's registers)
   Ref half(Ref r, bool high) {
     if (r > 0) {
       if (!islong(r)) throw Error{"a word used as a long"};
@@ -137,7 +137,7 @@ struct Split {
   }
   void args(std::vector<Arg> &v, Arg a) {
     if (a.type >= 0 || a.cls != L) {
-      a.r = low(a.r);
+      if (a.type >= 0 || a.cls != D) a.r = low(a.r);   // (a double's constant is its 8 bytes)
       return v.push_back(a);
     }
     v.push_back({W, -1, half(a.r, false), 0, true});
@@ -178,7 +178,7 @@ struct Split {
       return set(to, l, num(0));
     }
     if (i.op == Cmp && i.acls == L) return compare(i);
-    if (i.op == Store && i.size == 8) {
+    if (i.op == Store && i.size == 8 && !single(i.cls)) {   // (a double of ilp32d is stored whole)
       Ref p = low(i.b);
       put(Store, half(i.a, false), p, 0).size = 4;
       Ref q = next(p);
@@ -186,7 +186,8 @@ struct Split {
       return;
     }
     if (!islong(i.to)) {
-      i.a = low(i.a), i.b = low(i.b);
+      if (i.cls != D && i.acls != D) i.a = low(i.a), i.b = low(i.b);
+      else i.a = islong(i.a) ? lo[i.a] : i.a, i.b = islong(i.b) ? lo[i.b] : i.b;
       if (i.cls == L) i.cls = W;
       if (i.acls == L) i.acls = W;
       out.push_back(i);
@@ -293,7 +294,8 @@ struct Split {
       std::vector<Phi> phi;
       for (Phi &p : b.phi) {
         if (!islong(p.to)) {
-          for (Ref &r : p.arg) r = low(r);
+          if (p.cls != D)
+            for (Ref &r : p.arg) r = low(r);
           phi.push_back(std::move(p));
           continue;
         }
@@ -310,7 +312,7 @@ struct Split {
         put(Rethi, half(b.jarg, true), 0, 0);
         b.jarg = half(b.jarg, false);
       } else
-        b.jarg = b.jarg ? low(b.jarg) : 0;
+        b.jarg = b.jarg ? f.ret == D && b.jt == Jret && f.rettype < 0 ? b.jarg : low(b.jarg) : 0;
       b.ins = out;
     }
     if (f.ret == L) f.ret = W;

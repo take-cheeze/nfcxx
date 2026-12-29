@@ -314,6 +314,9 @@ static int ir_is_aggregate(a_type_ptr t)
 
 /* Windows x64 (pathb-dump --target=mingw64, docs/notes/pathb-windows.md): LLP64. The program's `long` prints as `int` (nf_put_unqualified_type
    in be/nfcxx_be.c), so the `long` this file writes is a 64-bit integer there as on the LP64 targets. */
+static int ir_asm_riscv(void);
+static const char *ir_s64(void);
+static const char *ir_u64(void);
 static int ir_win64(void)
 {
   return targ_sizeof_long == 4 && targ_sizeof_pointer == 8;
@@ -417,11 +420,19 @@ static int ir_is_complex_x87(a_type_ptr t)
          strcmp(s->source_corresp.name, "_Complex_long_double") == 0 && targ_ldbl_mant_dig != 53;
 }
 
+/* Targets whose C convention treats a long double as any 16-byte struct: Windows x64, and RV32, where gcc passes the
+   binary128 value by address and returns it through a hidden pointer. */
+static int ir_ld_is_struct(void)
+{
+  return ir_win64() || ir_asm_riscv();
+}
+
 /* The kind of x87 result of a function returning t: 1 for a long double (st(0)), 2 for a _Complex long double (st(0) and
    st(1)), 0 for any other type. */
 static int ir_x87_kind(a_type_ptr t)
 {
-  if (ir_win64()) return 0; /* Windows x64: a result of 16 or 32 bytes goes through the hidden pointer, like any struct */
+  /* Windows x64 and RV32 (ILP32): a result of 16 or 32 bytes goes through the hidden pointer, like any struct */
+  if (ir_ld_is_struct()) return 0;
   return ir_x87_mem(t) ? 1 : ir_is_complex_x87(t) ? 2 : 0;
 }
 
@@ -467,10 +478,10 @@ static int ir_is_memval(a_type_ptr t)
 }
 
 /* A value that the C calling convention returns as a struct (in registers or through a hidden pointer): an
-   aggregate or a 128-bit integer. Not a long double (its result goes through the x87 thunks), except on Windows x64. */
+   aggregate or a 128-bit integer. Not a long double (its result goes through the x87 thunks), except on Windows x64 and RV32. */
 static int ir_is_cabi_agg(a_type_ptr t)
 {
-  return ir_is_aggregate(t) || ir_is_i128(t) || (ir_win64() && ir_is_x87(t));
+  return ir_is_aggregate(t) || ir_is_i128(t) || (ir_ld_is_struct() && ir_is_x87(t));
 }
 
 static int ir_is_integer(a_type_ptr t)
@@ -3617,10 +3628,10 @@ static ir_val ir_x87_const(a_constant_ptr c, a_type_ptr t)
 {
   unsigned long long lo, hi;
   ir_val tmp = ir_temp(t);
-  ir_val up = ir_subobject(tmp.s, 8, ir_i64_type(1), 0);
+  ir_val up = ir_subobject(tmp.s, 8, targ_sizeof_long == 8 ? ir_i64_type(1) : integer_type(ik_unsigned_long_long), 0);
   ir_x87_bytes(c, &lo, &hi);
-  ir_emit(ir_fmt("(store unsigned_long %s (const unsigned_long %llu))", tmp.s, lo));
-  ir_emit(ir_fmt("(store unsigned_long %s (const unsigned_long %llu))", up.s, hi));
+  ir_emit(ir_fmt("(store %s %s (const %s %llu))", ir_u64(), tmp.s, ir_u64(), lo));
+  ir_emit(ir_fmt("(store %s %s (const %s %llu))", ir_u64(), up.s, ir_u64(), hi));
   return ir_mk_value(tmp.s, t);
 }
 
@@ -5070,7 +5081,7 @@ static ir_val ir_x87_conv(ir_val a, a_type_ptr dst)
       int sg = a.t != NULL && ir_is_signed(a.t);
       char *w = a.s;
       if (a.t == NULL || ir_size_of(a.t) < 8) {
-        w = ir_let(sg ? "long" : "unsigned_long", ir_fmt("(iconv %s %s)", sg ? "long" : "unsigned_long", a.s));
+        w = ir_let(sg ? ir_s64() : ir_u64(), ir_fmt("(iconv %s %s)", sg ? ir_s64() : ir_u64(), a.s));
       }
       ir_fo_call(dst, sg ? "from_s64" : "from_u64", ir_fmt("%s %s", d.s, w));
     } else if (ir_is_f16(a.t)) { /* exact through double */
@@ -5091,7 +5102,7 @@ static ir_val ir_x87_conv(ir_val a, a_type_ptr dst)
   if (ir_is_integer(dst)) {
     int sg = ir_is_signed(dst);
     unsigned long long bits = ir_size_of(dst) * 8;
-    char *r = ir_fo_ret(a.t, sg ? "long" : "unsigned_long", sg ? "to_s" : "to_u", ir_fmt("%s (const int %llu)", a.s, bits));
+    char *r = ir_fo_ret(a.t, sg ? ir_s64() : ir_u64(), sg ? "to_s" : "to_u", ir_fmt("%s (const int %llu)", a.s, bits));
     if (ir_size_of(dst) == 8) return ir_mk_value(r, dst);
     return ir_mk_value(ir_let(ir_valtext(dst), ir_fmt("(iconv %s %s)", ir_valtext(dst), r)), dst);
   }
@@ -8628,8 +8639,8 @@ static void ir_gi_scalar(unsigned long long off, a_constant_ptr c, a_type_ptr t)
     unsigned long long lo, hi;
     ir_x87_bytes(c, &lo, &hi);
     ir_note(3, ck_float, 1);
-    fprintf(nf_out, "\n    (scalar %llu unsigned_long (const unsigned_long %llu))", off, lo);
-    fprintf(nf_out, "\n    (scalar %llu unsigned_long (const unsigned_long %llu))", off + 8, hi);
+    fprintf(nf_out, "\n    (scalar %llu %s (const %s %llu))", off, ir_u64(), ir_u64(), lo);
+    fprintf(nf_out, "\n    (scalar %llu %s (const %s %llu))", off + 8, ir_u64(), ir_u64(), hi);
     return;
   }
   if (c->kind == ck_integer && ir_is_i128(t)) { /* two 64-bit items (docs/notes/pathb-int128.md) */
@@ -11236,7 +11247,7 @@ static void ir_function(a_routine_ptr rout)
     ir_sret = ir_newreg();
     ir_abi_note(ret);
     fprintf(nf_out, " (sret %s ", ir_sret);
-    if (ir_is_i128(ret) || ir_is_sseobj(ret) || (ir_win64() && ir_x87_mem(ret))) fputs(ir_abi_ty(ret), nf_out);
+    if (ir_is_i128(ret) || ir_is_sseobj(ret) || (ir_ld_is_struct() && ir_x87_mem(ret))) fputs(ir_abi_ty(ret), nf_out);
     else nf_put_type(ret);
     fputc(')', nf_out);
   }

@@ -16,7 +16,7 @@ if ARGV[0] == "cmake" || ARGV[0] == "ctest"
   exit
 end
 # --target=csky (bare-metal CK803, docs/notes/pathb-csky.md) has a driver of its own
-rv32 = ARGV.any? { |a| a.match?(/\A--target=rv32i?\z/) }   # and bare-metal 32-bit RISC-V (docs/notes/pathb-cg.md)
+rv32 = ARGV.any? { |a| a.match?(/\A--target=rv32[ifd]?\z/) }   # and bare-metal 32-bit RISC-V (docs/notes/pathb-cg.md)
 driver = File.join(__dir__, "scripts", ARGV.include?("--target=csky") ? "nfcxx-csky.rb" : rv32 ? "nfcxx-rv32.rb" : "nfcxx.rb")
 ruby = ENV["RUBY"]
 exec(ruby, driver, *ARGV) if ruby && !(File.file?(ruby) && File.identical?(ruby, RbConfig.ruby))
