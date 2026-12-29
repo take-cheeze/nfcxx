@@ -125,6 +125,13 @@ structure FunSt where
   /-- Does the callee `n` keep its `i`-th parameter as a `StateT`/`StateM` dictionary it never reads (`emitFun`
   tracks it by its type)? `none` where the callee is not a function of the unit. -/
   paramTracked : Name → Nat → Option Bool := fun _ _ => none
+  /-- FVars holding `Id.instMonad`: erased like the others, and built as a value where one is needed (`idDictSlot`). -/
+  idMonads : Std.HashSet FVarId := {}
+  /-- Does the callee `n` read its `i`-th parameter at run time (`paramRead`), as an `Id` dictionary and as an
+  `Except`/`Option` one (which a callee can track by the type of the parameter)? `none` where the callee is not a
+  function of the unit. -/
+  paramReadId : Name → Nat → Option Bool := fun _ _ => none
+  paramReadExcept : Name → Nat → Option Bool := fun _ _ => none
   nextSlot : Nat := 0
   nextLabel : Nat := 0
   /-- False once anything outside the unboxed subset is seen. -/
@@ -193,8 +200,40 @@ def stateTDictName : Name := `__dict.StateT.instMonad
 def stateTDictBindName : Name := `__dict.StateT.bind
 def stateTDictPureName : Name := `__dict.StateT.pure
 
+/-- The `Monad Id` dictionary as a value (`customWrappers`). -/
+def idDictName : Name := `__dict.Id.instMonad
+
+/-- `Id.instMonad` where it is needed as a value (a projection of it, an argument a callee reads): the ops that build
+it and its slot; `none` when `f` is not that dictionary. Where the monad is known nothing reads it, so it is built at
+each such use and nowhere else. -/
+private def idDictSlot (calls : Name → Option (Nat × Nat)) (f : FVarId) : ExportM (Option (Array String × Nat)) := do
+  if !(← get).idMonads.contains f then return none
+  match calls idDictName with
+  | none => throwError "refused: internal error (missing Id dictionary)"
+  | some (wi, _) =>
+    modify fun t => { t with allNat := false }
+    let d ← freshSlot
+    return some (#[s!"(call {d} {wi} )"], d)
+
+/-- What kind of `Except`/`Option` dictionary `f` is, if it is one: these have no value at run time (their uses are
+lowered directly where the monad is known), and no function of the dump builds one. -/
+private def exceptDictKind (s : FunSt) (f : FVarId) : Option String :=
+  if s.exceptMonads.contains f then some "Monad"
+  else if s.exceptApplicatives.contains f then some "Applicative"
+  else if s.exceptFunctors.contains f then some "Functor"
+  else if s.exceptMaps.contains f then some "Functor.map"
+  else if s.exceptBinds.contains f then some "Bind"
+  else if s.exceptPures.contains f then some "Pure"
+  else if s.exceptMonadExcepts.contains f then some "MonadExcept"
+  else if s.exceptThrows.contains f then some "throw"
+  else none
+
 /--
 The argument `f` of a call or partial application of `callee`, at position `i`.
+
+`Id.instMonad` is built as a value for a callee that reads the parameter (`idDictSlot`). An `Except`/`Option`
+dictionary has no value to give, so such a call is refused here: lowered, the callee would project out of a dummy
+and the program would stop with "projection of a non-constructor".
 
 A `StateT`/`StateM` dictionary (the `Monad` instance, or its `Applicative`, `Functor`, `bind`, `pure`) has no value
 in a function that knows its monad: its uses are lowered directly and the slot is never written. A callee whose
@@ -205,6 +244,13 @@ parameter has the same type does the same, and gets the dummy. A callee that is 
 private def callArg (calls : Name → Option (Nat × Nat)) (callee : Name) (i : Nat) (f : FVarId) (what : String) :
     ExportM (Array String × Int) := do
   let s ← get
+  -- (Is it such a dictionary is asked first: the other question walks the callee.)
+  if s.idMonads.contains f && s.paramReadId callee i == some true then
+    if let some (ops, d) ← idDictSlot calls f then
+      return (ops, d)
+  if let some kind := exceptDictKind s f then
+    if s.paramReadExcept callee i == some true then
+      throwError "refused: the {kind} dictionary of Except/Option is passed to {callee}, which reads it (parameter {i}): it has no value at run time, not lowered yet"
   let isDict := s.stateTMonads.contains f || s.stateTApplicatives.contains f || s.stateTFunctors.contains f ||
     s.stateTBinds.contains f || s.stateTPures.contains f
   if isDict && s.paramTracked callee i == some false then
@@ -295,6 +341,8 @@ private def floatPrimOf : Name → Option (Nat × String)
   | ``Float.decLt => some (2, "leanrt_float_lt")
   | ``Float.decLe => some (2, "leanrt_float_le")
   | ``Float.toString => some (1, "leanrt_float_tostring")
+  -- `UInt64.toFloat` (in `Repr Float`: `n < UInt64.toFloat 0`): a `UInt64` the route has is a literal, the Nat word.
+  | ``UInt64.toFloat => some (1, "leanrt_float_ofnat")
   | n => if n == `Nfcxx.JitTyped.fmod then some (2, "leanrt_float_fmod") else none
 
 /-- Arithmetic instance constants: the Nat op (`add`/`sub`/`mul`/`div`/`mod`), or the Int helper. -/
@@ -407,7 +455,7 @@ private def isMappedPrimitive (n : Name) : Bool :=
   n == ``Nat.beq || n == ``Nat.blt || n == ``Nat.gcd || n == ``Nat.cast || n == ``instPowNat || n == ``instHPow ||
   n == ``instHShiftLeftOfShiftLeft || n == ``instHShiftRightOfShiftRight || n == ``instHAndOfAndOp || n == ``instHOrOfOrOp || n == ``instHXorOfXor ||
   n == ``UInt8.toNat || n == ``UInt16.toNat || n == ``UInt32.toNat ||
-  (uintOfNatHelper n).isSome || (uintCmpKind n).isSome ||
+  (uintOfNatHelper n).isSome || (uintCmpKind n).isSome || n == ``UInt64.ofNat || n == ``UInt64.instOfNat ||
   n == ``instDecidableNot || n == ``instDecidableIff ||
   n == ``Quot.mk || n == ``Quot.lcInv ||
   n == ``Subtype.instDecidableEq || n == ``Option.instDecidableEq || n == ``Option.instBEq || n == ``List.instBEq || n == ``instDecidableEqProd || n == ``instDecidableEqList ||
@@ -643,7 +691,35 @@ private def customWrappers : Array (Name × Nat × String) := #[
     "  (if 10 (then (return 9)) (else))\n" ++
     "  (proj 11 9 0)\n  (proj 6 9 1)\n  (ctag 10 11)\n  (proj 5 11 0)\n" ++
     "  (if 10 (then\n    (proj 12 4 1)\n    (copy 4 12)\n  ) (else\n    (ctor 12 0 5 6)\n    (return 12)))\n" ++
-    ") (step)))")
+    ") (step)))"),
+  -- `Monad Id` as a value (`idDictSlot`), in the shape of `__dict.StateT.instMonad` above. Over `Id` an action is its
+  -- value: `bind x f` is `f x`, `pure x` is `x`, `f <$> x` is `f x`; the second argument of `seq`, `seqLeft` and
+  -- `seqRight` is a thunk, and it is run even where its value is dropped. These are last in the list, so that the
+  -- indices of the wrappers above stay what they were.
+  (idDictName, 0,
+    "(fun __dict.Id.instMonad (params ) (locals 10)\n(pap 0 @SELF+1 4 )\n(pap 1 @SELF+2 4 )\n(ctor 2 0 0 1)\n" ++
+    "(pap 3 @SELF+3 2 )\n(pap 4 @SELF+4 4 )\n(pap 5 @SELF+5 4 )\n(pap 6 @SELF+6 4 )\n(ctor 7 0 2 3 4 5 6)\n" ++
+    "(pap 8 @SELF+7 4 )\n(ctor 9 0 7 8)\n(return 9))"),
+  (`__dict.Id.map, 4,
+    "(fun __dict.Id.map (params 0 1 2 3) (locals 5)\n(apply 4 2 3)\n(return 4))"),
+  (`__dict.Id.mapConst, 4,
+    "(fun __dict.Id.mapConst (params 0 1 2 3) (locals 4)\n(return 2))"),
+  (`__dict.Id.pure, 2,
+    "(fun __dict.Id.pure (params 0 1) (locals 2)\n(return 1))"),
+  (`__dict.Id.seq, 4,
+    "(fun __dict.Id.seq (params 0 1 2 3) (locals 7)\n(const 4 0 unit)\n(apply 5 3 4)\n(apply 6 2 5)\n(return 6))"),
+  (`__dict.Id.seqLeft, 4,
+    "(fun __dict.Id.seqLeft (params 0 1 2 3) (locals 6)\n(const 4 0 unit)\n(apply 5 3 4)\n(return 2))"),
+  (`__dict.Id.seqRight, 4,
+    "(fun __dict.Id.seqRight (params 0 1 2 3) (locals 6)\n(const 4 0 unit)\n(apply 5 3 4)\n(return 5))"),
+  (`__dict.Id.bind, 4,
+    "(fun __dict.Id.bind (params 0 1 2 3) (locals 5)\n(apply 4 3 2)\n(return 4))"),
+  -- `Float.toString` as a value (`instToStringFloat` is it: the `ToString` instance that `repr` and `toString` apply).
+  (``Float.toString, 1,
+    "(fun __wrap_Float.toString (params 0) (locals 2)\n(extern 1 \"leanrt_float_tostring\" 0)\n(return 1))"),
+  -- `Float.neg` as a value (`instNegFloat` is it).
+  (``Float.neg, 1,
+    "(fun __wrap_Float.neg (params 0) (locals 2)\n(extern 1 \"leanrt_float_neg\" 0)\n(return 1))")
 ]
 
 /-- Full value-arity including the trailing world (for pap arity checks). -/
@@ -719,6 +795,10 @@ private partial def emitLet (calls : Name → Option (Nat × Nat)) (fvar : FVarI
   | .proj _ i s =>
     -- Flat field load: our heap layout stores constructor fields in order,
     -- matching LCNF's 0-based field index for the matched constructor.
+    if let some (ops, sd) ← idDictSlot calls s then
+      -- A field of `Id.instMonad`: of the value, so that what is projected is a value too (a structure or a closure).
+      let d ← slotOf fvar
+      return ops.push s!"(proj {d} {sd} {i})"
     if (← get).exceptMonadExcepts.contains s then
       if i == 0 then
         modify fun t => { t with exceptThrows := t.exceptThrows.insert fvar }
@@ -931,14 +1011,21 @@ private partial def emitLet (calls : Name → Option (Nat × Nat)) (fvar : FVarI
       -- Unknown-function application through the runtime apply switch. Every argument position is passed: an
       -- erased one (a type or proof argument) is a placeholder (-1), since a closure's arity counts those too.
       let mut slots : Array Int := #[]
+      let mut pre : Array String := #[]
       for a in args do
         match a with
-        | .fvar x => slots := slots.push (Int.ofNat (← useSlot x "apply argument"))
+        | .fvar x =>
+          -- `Id.instMonad` handed to a closure: nothing says whether it reads it, so it gets the value.
+          if let some (ops, sd) ← idDictSlot calls x then
+            pre := pre ++ ops
+            slots := slots.push (Int.ofNat sd)
+          else
+            slots := slots.push (Int.ofNat (← useSlot x "apply argument"))
         | _ => slots := slots.push (-1)
       let fn ← useSlot f "applied function"
       let d ← slotOf fvar
       notNat
-        return #[s!"(apply {d} {fn} {" ".intercalate (slots.toList.map toString)})"]
+        return pre.push s!"(apply {d} {fn} {" ".intercalate (slots.toList.map toString)})"
 
 /-- Emit a `.const` let value. -/
 private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVarId)
@@ -1018,7 +1105,7 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
     notNat
     return #[s!"(extern {d} \"{helper}\" {" ".intercalate (sl.toList.map toString)})"]
   if let some (arity, helper) := floatPrimOf n then
-    if (n == ``Float.beq || n == ``Float.ofScientific) && fvarArgs.isEmpty then
+    if (n == ``Float.beq || n == ``Float.ofScientific || n == ``Float.toString || n == ``Float.neg) && fvarArgs.isEmpty then
       let d ← slotOf fvar
       notNat
       match calls n with
@@ -1596,6 +1683,20 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
       notNat
       return #[s!"(extern {d} \"{helper}\" {sa} {sb})"]
     | _ => throwError s!"refused: malformed {n} application not lowered yet"
+  else if n == ``UInt64.ofNat || n == ``UInt64.instOfNat then
+    -- A `UInt64` literal (the `0` of `Repr Float`): the Nat word itself. The route has no `UInt64` arithmetic, so
+    -- only a literal that needs no reduction is taken, and only `UInt64.toFloat` reads it.
+    match fvarArgs with
+    | #[a] =>
+      match (← get).natLits[a]? with
+      | some v =>
+        if v >= (1 : Nat) <<< 62 then
+          throwError "refused: UInt64 literal wider than 62 bits not lowered yet"
+        let sa ← useSlot a "UInt64 literal"
+        modify fun t => { t with slots := t.slots.insert fvar sa, natLits := t.natLits.insert fvar v }
+        return #[]
+      | none => throwError s!"refused: {n} of a value that is not a literal not lowered yet"
+    | _ => throwError s!"refused: malformed {n} application not lowered yet"
   else if let some helper := uintOfNatHelper n then
     match fvarArgs with
     | #[a] =>
@@ -2095,6 +2196,7 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
       | none => throwError s!"refused: internal error (missing {n} wrapper)"
     | _ => throwError s!"refused: malformed {n} application not lowered yet"
   else if n == ``Id.instMonad then
+    modify fun s => { s with idMonads := s.idMonads.insert fvar }
     markErased fvar
     return #[]
   else if n == ``StateT.instMonad then
@@ -2436,7 +2538,16 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
           let mut rest : Array Int := #[]
           for i in List.range (args.size - arity) do
             match args[arity + i]? with
-            | some (.fvar f) => rest := rest.push (← argSlot f "call argument")
+            | some (.fvar f) =>
+              -- The rest goes to the closure the call returns, which may read a dictionary: `Id.instMonad` as its
+              -- value, and an `Except`/`Option` one (which has none) is refused.
+              if let some (ops, sd) ← idDictSlot calls f then
+                pre := pre ++ ops
+                rest := rest.push (Int.ofNat sd)
+              else
+                if let some kind := exceptDictKind (← get) f then
+                  throwError "refused: the {kind} dictionary of Except/Option is passed to the closure {n} returns: it has no value at run time, not lowered yet"
+                rest := rest.push (← argSlot f "call argument")
             | _ => rest := rest.push (-1)
           let d ← slotOf fvar
           notNat
@@ -2742,6 +2853,46 @@ private def tracksStateT (t : Expr) : Bool :=
   (t.getAppArgs.any (fun a => a.getAppFn.isConstOf ``StateT || a.getAppFn.isConstOf ``StateM) &&
     (t.getAppFn.isConstOf ``Bind || t.getAppFn.isConstOf ``Pure || t.getAppFn.isConstOf ``Monad))
 
+/-- Is a parameter of this type an `Except`/`Option` dictionary that `emitFun` tracks by its type? -/
+private def tracksExcept (t : Expr) : Bool :=
+  isExceptBindType t || isExceptPureType t || t.getAppFn.isConstOf ``MonadExcept || t.getAppFn.isConstOf ``MonadExceptOf
+
+/--
+Does the function `n` of the unit read its `i`-th parameter at run time? `none` where `n` is not one.
+
+A dictionary that is lowered directly where the monad is known has no value there, and a callee is handed a dummy for
+it. That is sound while the callee does nothing with the parameter, or only hands it on to one that does nothing with
+it, or tracks it by its type (`tracked`) like the caller. It reads it when it projects a field out of it, applies it,
+returns it, or hands it to a closure or a join point. An argument of anything that is not a function of the unit (a
+constant the exporter lowers itself) is not a read: there the parameter is an ordinary variable, and the exporter
+refuses what it cannot do with it. A recursive call hands the parameter to itself, which reads nothing more (`seen`).
+-/
+private partial def paramRead (decls : Name → Option Decl) (tracked : Expr → Bool) (seen : List (Name × Nat))
+    (n : Name) (i : Nat) : Option Bool :=
+  (decls n).map fun d =>
+    match d.params[i]? with
+    | none => true
+    | some p =>
+      if tracked p.type || seen.contains (n, i) then false
+      else go ((n, i) :: seen) p.fvarId d.value
+where
+  go (seen : List (Name × Nat)) (x : FVarId) : Code → Bool
+    | .let decl k =>
+      (match decl.value with
+        | .proj _ _ s => s == x
+        | .fvar f args => f == x || args.any (fun a => a == .fvar x)
+        | .const c _ args =>
+          (List.range args.size).any fun j =>
+            args[j]! == .fvar x && (paramRead decls tracked seen c j).getD false
+        | _ => false) || go seen x k
+    | .fun d k | .jp d k => go seen x d.value || go seen x k
+    | .jmp _ args => args.any (fun a => a == .fvar x)
+    | .cases c => c.discr == x || c.alts.any fun
+      | .alt _ _ k => go seen x k
+      | .default k => go seen x k
+    | .return f => f == x
+    | .unreach _ => false
+
 /--
 Which instance each parameter of a function is, where every call passes the same one (`instParams`).
 
@@ -2835,6 +2986,11 @@ private def provedParamKind (t : Expr) : Proved.PKind :=
       (t.getAppFn.isConstOf ``Bind || t.getAppFn.isConstOf ``Pure || t.getAppFn.isConstOf ``Monad) then .stateT
   else .plain
 
+/-- Is this the type of an IO action: a function that ends in an `EStateM.Result` (it takes the world)? -/
+private partial def resultIsIO : Expr → Bool
+  | .forallE _ _ b _ => resultIsIO b
+  | t => t.getAppFn.isConstOf ``EStateM.Result
+
 /-- Lower one compiled `Decl` to a `(fun ...)` form. `calls` resolves unit
 references (including synthetic IO wrappers) to dump indices and arities. -/
 private def emitFun (calls : Name → Option (Nat × Nat)) (known : Nat → Option Name) (d : Decl) : ExportM String := do
@@ -2879,7 +3035,10 @@ private def emitFun (calls : Name → Option (Nat × Nat)) (known : Nat → Opti
   -- `(params ...)` lists all param slots in order; the C++ side copies args
   -- positionally into slots 0...
   let ps := " ".intercalate ((List.range d.params.size).map toString)
-  let ub := if s.allNat then " (unboxed)" else ""
+  -- An IO action is never `(unboxed)`: the raw twin of such a function runs a call that does not return a small Nat
+  -- (an `EStateM.Result` never is one) and then starts the function again on the boxed path, so what the callee
+  -- wrote would be written twice, and twice again for each level of a recursion.
+  let ub := if s.allNat && !resultIsIO d.type then " (unboxed)" else ""
   -- Full dotted name as linkage (unique; atoms may contain dots).
   return s!"(fun {d.name} (params {ps}) (locals {nslots}){ub}\n{"\n".intercalate ops.toList})"
 
@@ -3317,7 +3476,10 @@ partial def exportLeanPathB (names : Array Name) (out : System.FilePath) (attemp
         let tracked : Name → Nat → Option Bool := fun n i =>
           (unit.decls[n]?).bind fun c => (c.params[i]?).map fun q => tracksStateT q.type
         let known : Nat → Option Name := fun i => (instTable[(d.name, i)]?).join
-        let r ← (emitFun calls known d).run { paramTracked := tracked }
+        let r ← (emitFun calls known d).run {
+          paramTracked := tracked
+          paramReadId := paramRead (unit.decls[·]?) (fun _ => false) []
+          paramReadExcept := paramRead (unit.decls[·]?) tracksExcept [] }
         -- A function of the fragment of the proved lowering is written by it (LeanPathB/Proved.lean).
         forms := forms.push (← Proved.viaProved calls (unit.decls[·]?) known (d.params.map (provedParamKind ·.type)) d r.1)
       catch e =>

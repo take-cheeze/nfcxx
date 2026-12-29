@@ -626,11 +626,19 @@ private partial def reifyCode (env : Environment) (calls : Name → Option (Nat 
   | .fun .. => throw "a local function"
   | .unreach .. => throw "unreachable code"
 
+/-- Is this the type of an IO action: a function that ends in an `EStateM.Result` (it takes the world)? -/
+private partial def resultIsIO : Expr → Bool
+  | .forallE _ _ b _ => resultIsIO b
+  | t => t.getAppFn.isConstOf ``EStateM.Result
+
 /-- A compiled declaration as a function of the fragment, or why it is not one. `known i` is the instance every call
 gives parameter `i`, when there is one such (the exporter's `instParams`); `pkinds` is what the exporter takes each
 parameter for by its type. -/
 def reifyDecl (env : Environment) (calls : Name → Option (Nat × Nat)) (decls : Name → Option Decl)
     (known : Nat → Option Name) (pkinds : Array PKind) (d : Decl) : Except String Src.Fun := do
+  -- The fragment is of pure functions: an IO action that is only calls of others would fit its syntax, but the
+  -- exporter never marks one `(unboxed)` (the raw twin would run its calls twice).
+  if resultIsIO d.type then throw "an IO action"
   let go : ReifyM Src.Code := do
     for h : i in [0:d.params.size] do
       let p := d.params[i]
