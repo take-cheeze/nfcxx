@@ -102,10 +102,12 @@ module HostSys
     (maj.to_i * 10000 + min.to_i * 100 + pat.to_i).to_s
   end
 
-  # What `uname FLAG` prints (-s or -m), once a process. Where the first uname of PATH is a program of the machine's own code
-  # (an ELF file), Linux answers from /proc with no process made (a compile asked six times, 1.3 ms each); a script is run, as a
-  # test's stand-in must be.
+  # What `uname FLAG` prints (-s or -m), once a process. Where the first uname of PATH is the system's program, Linux answers
+  # from /proc with no process made (a compile asked six times, 1.3 ms each); a stand-in is run, as a test's must be. The
+  # program is told from a stand-in by its size: a script that prints a name is a few lines, coreutils' uname is 35 kB (and
+  # the file is not opened: a compiled helper reads a file whole, and a multi-call coreutils is 10 MB).
   # (/proc has the kernel's machine, which `linux32` changes for uname: such a process runs uname too.)
+  UNAME_PROGRAM = 16_384
   def uname(flag)
     $host_sys_uname ||= {}
     $host_sys_uname[flag] ||= uname_proc(flag) || Open3.capture2("uname", flag).first.chomp
@@ -117,7 +119,7 @@ module HostSys
     return nil unless File.read("/proc/self/personality").strip.to_i(16) % 256 == 0
 
     dir = ENV["PATH"].to_s.split(":").find { |d| !d.empty? && File.file?(File.join(d, "uname")) && File.executable?(File.join(d, "uname")) }
-    return nil unless dir && File.open(File.join(dir, "uname"), "rb") { |f| f.read(4) } == "\x7FELF".b
+    return nil unless dir && File.size(File.join(dir, "uname")) >= UNAME_PROGRAM
 
     text = File.read(file).chomp
     text.empty? ? nil : text
