@@ -814,6 +814,8 @@ bool run_tier2_checks(const SourceBuffer &buf,
     args.push_back(std_flag.empty() ? "--c++23" : std_flag);
     args.push_back("--g++");
     args.push_back("-tused");
+    /* clang's template depth: EDG's 64 stops a std::tie of many values. */
+    args.push_back("--pending_instantiations=1024");
   } else {
     args.push_back("--c");
     args.push_back(std_flag.empty() ? "--c23" : std_flag);

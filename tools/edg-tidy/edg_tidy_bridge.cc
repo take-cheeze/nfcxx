@@ -1240,26 +1240,30 @@ static std::string tidy_list_entity(const char *entity) {
   return entity != NULL && strncmp(entity, "list;", 5) == 0 ? entity : "";
 }
 
+/* What was written in a macro's argument is reported there, as clang does (in
+   `in_arg`); the macro's own text stays at the invocation. */
+static a_source_position *tidy_in_argument(a_source_position *pos, a_source_position *in_arg) {
+  if (pos == NULL ||
+      !(pos->orig_seq > pos->seq || (pos->orig_seq == pos->seq && pos->orig_column > pos->column))) return pos;
+  a_line_number from = 0, to = 0;
+  *in_arg = *pos;
+  in_arg->seq = pos->orig_seq;
+  in_arg->column = pos->orig_column;
+  if (tidy_in_primary(pos, &from) && tidy_in_primary(in_arg, &to) &&
+      in_macro_arguments((uint32_t)from, (uint32_t)pos->column, (uint32_t)to, (uint32_t)in_arg->column)) {
+    return in_arg;
+  }
+  return pos;
+}
+
 static void tidy_report(a_source_position *pos, const char *check, const char *msg,
                         const char *entity = NULL) {
   if (g_in_instance > 0 && !tidy_reports_in_instance(check)) return;
   a_line_number line = 0;
-  /* What was written in a macro's argument is reported there, as clang does;
-     the macro's own text stays at the invocation.  clang-tidy does not report
-     implicit-bool-conversion in a macro at all; left at the macro's name,
-     tier2_checks.cc drops it. */
+  /* clang-tidy does not report implicit-bool-conversion in a macro at all;
+     left at the macro's name, tier2_checks.cc drops it. */
   a_source_position in_arg;
-  if (pos != NULL && strcmp(check, "readability-implicit-bool-conversion") != 0 &&
-      (pos->orig_seq > pos->seq || (pos->orig_seq == pos->seq && pos->orig_column > pos->column))) {
-    a_line_number from = 0, to = 0;
-    in_arg = *pos;
-    in_arg.seq = pos->orig_seq;
-    in_arg.column = pos->orig_column;
-    if (tidy_in_primary(pos, &from) && tidy_in_primary(&in_arg, &to) &&
-        in_macro_arguments((uint32_t)from, (uint32_t)pos->column, (uint32_t)to, (uint32_t)in_arg.column)) {
-      pos = &in_arg;
-    }
-  }
+  if (strcmp(check, "readability-implicit-bool-conversion") != 0) pos = tidy_in_argument(pos, &in_arg);
   if (tidy_in_primary(pos, &line)) {
     /* An operand can be reached twice; say it once. */
     const uint32_t col = g_columns.byte_col((uint32_t)line, (uint32_t)pos->column);
