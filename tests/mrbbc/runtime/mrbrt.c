@@ -8621,6 +8621,7 @@ void mrbbc_hash_set_default(const MV *hash, const MV *value) { hash_init(hash, v
 void mrbbc_alloc(MV *dst, const MV *cls) {
   MObj *o;
   if (tag_of(cls) != MRBBC_CLS) mrbbc_no_method(cls, "new");
+#if UINTPTR_MAX > 0xffffffffu
   {
     MClass *c = cls_of(cls);
     /* Fast path for ordinary user classes directly inheriting from Object (avoids 11 builtin_cls checks, 4 superclass
@@ -8635,6 +8636,7 @@ void mrbbc_alloc(MV *dst, const MV *cls) {
       return;
     }
   }
+#endif
   /* an empty Array or Hash, which its initialize (mrbbc_find_init) fills or gives a default */
   if (cls_of(cls) == builtin_cls(BC_ARRAY)) {
     mrbbc_ary_new(dst, 0);
