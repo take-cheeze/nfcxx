@@ -17,13 +17,16 @@ module NfldCodec
     3.times do
       z = Zlib::Deflate.new(level, -15)
       begin
-        out = z.deflate(part, Zlib::SYNC_FLUSH)
-        z.finish # (the last block is dropped; zlib before 1.3 says an unfinished stream is damaged when it is closed)
-        return out
+        return z.deflate(part, Zlib::SYNC_FLUSH)
       rescue Zlib::BufError
         next
       ensure
-        z.close
+        begin
+          # the last block is dropped; zlib before 1.3 says an unfinished stream is damaged when it is closed
+          z.finish
+          z.close
+        rescue Zlib::Error # a stream that raised need not finish
+        end
       end
     end
     nil
