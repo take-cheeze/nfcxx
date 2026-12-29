@@ -789,6 +789,28 @@ static a_boolean tidy_in_std(a_source_correspondence *sc) {
   return FALSE;
 }
 
+/* Set while a type is printed as a template argument of a function's name,
+   where clang writes its namespaces and classes. */
+static a_boolean g_qualify_types = FALSE;
+
+static std::string tidy_scope_prefix(a_source_correspondence *sc) {
+  std::string prefix;
+  for (a_scope_ptr s = sc->parent_scope; s != NULL;) {
+    a_source_correspondence *outer = NULL;
+    if (s->kind == sck_namespace && s->variant.assoc_namespace != NULL) {
+      outer = &s->variant.assoc_namespace->source_corresp;
+    } else if (s->kind == sck_class_struct_union && s->variant.assoc_type != NULL) {
+      outer = &s->variant.assoc_type->source_corresp;
+    } else {
+      break;
+    }
+    const char *n = tidy_name(outer);
+    prefix = std::string(n != NULL ? n : "(anonymous namespace)") + "::" + prefix;
+    s = outer->parent_scope;
+  }
+  return prefix;
+}
+
 /* The pointer, reference or qualified type, or the name, of `t`.  With
    `desugar`, typedef names are replaced by what they stand for.  `sugared` is
    set when a typedef name was met. */
@@ -864,7 +886,11 @@ static std::string tidy_type_str(a_type_ptr t, a_boolean desugar, a_boolean *sug
   } else {
     const char *n = tidy_name(&t->source_corresp);
     s = n != NULL ? n : "?";
-    if (!via_typedef && tidy_in_std(&t->source_corresp)) s = "std::" + s;
+    if (g_qualify_types && n != NULL && !tidy_in_std(&t->source_corresp)) {
+      s = tidy_scope_prefix(&t->source_corresp) + s;
+    } else if (!via_typedef && tidy_in_std(&t->source_corresp)) {
+      s = "std::" + s;
+    }
     if ((t->kind == tk_class || t->kind == tk_struct) && s.find('<') == std::string::npos) {
       a_class_type_supplement_ptr supp = class_type_supp(t);
       std::vector<std::string> args;

@@ -576,7 +576,9 @@ static std::string lib_instance_name(a_routine_ptr r, const char *n) {
   for (a_template_arg_ptr a = r->template_arg_list; a != NULL; a = a->next) {
     std::string one;
     if (a->kind == tak_type && a->variant.type != NULL) {
+      g_qualify_types = TRUE;
       one = tidy_type_str(a->variant.type, TRUE, NULL);
+      g_qualify_types = FALSE;
     } else if (a->kind == tak_nontype && !a->is_array_bound_of_unknown_type && a->variant.constant != NULL &&
                a->variant.constant->kind == ck_integer) {
       a_type_ptr t = skip_typerefs(a->variant.constant->type);
