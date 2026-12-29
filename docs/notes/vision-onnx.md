@@ -149,8 +149,9 @@ not see a file's metadata: a rotation, or a mark that the frames have the full r
 | what goes from frame to frame | `lagfun photosensitivity backgroundkey` |
 | what a measuring filter marks on the picture | `signalstats` with `out=` |
 | frames kept by what is in them | `mpdecimate decimate thumbnail` |
+| measured and printed, the picture going through (below) | `psnr identity msad ssim blackdetect bbox cropdetect scdet freezedetect vmafmotion` |
 
-That is 201 of the 301 video filters of ffmpeg 6.1.1 that run on the CPU (another 67 need a GPU or a device): 67%, on 18 of its pixel
+That is 211 of the 301 video filters of ffmpeg 6.1.1 that run on the CPU (another 67 need a GPU or a device): 70%, on 18 of its pixel
 formats. Some options are refused by name. All but the first row are written in Python after ffmpeg's C and assembly (`vision_filters.py`,
 `vision_ffmpeg_filters.py`; for warps, `geq` and what else is new with them `vision_filters_warp.py`, `vision_filters_geq.py`, `vision_ffmpeg_warp.py`; for noise, wavelets and `dctdnoiz` `vision_filters_denoise.py`, for `v360` `vision_filters_360.py`, their options in `vision_ffmpeg_denoise.py`; for alpha and the others of that batch `vision_filters_key.py`, `vision_ffmpeg_key.py`; for the last six rows `vision_filters_time.py`, `vision_ffmpeg_time.py`, and `vision_filters_content.py` for the choice of frames), in exact integers, or in float32 or double with the same operations in the same order: tested, not proved. The filters that count pixels are in `vision_filters_counts.py` and `vision_ffmpeg_counts.py`; their
 counts come from `ScatterElements` that adds. Refused: `histeq`'s antibanding (it draws numbers one pixel after the other); `histogram`'s
@@ -221,6 +222,15 @@ on subsampled chroma whose columns are not a multiple of 8 (the library's two li
 refused, as are `fieldhint`'s modes `absolute` and `relative` (they end the video where the file of hints does) and its hint `+`, and
 `pullup`, whose choice of fields goes from field to field with what it chose before. `realtime` and `cue` only wait. For planes of 4:4:4
 chroma `fieldmatch` compares what 6.1.1 does, whose rows of differences are shorter than the plane and overlap.
+
+The measuring filters leave the picture as it is, and `vision_run.py` prints ffmpeg's lines of them, which `video.py` compares
+(`vision_ffmpeg_measure.py`, and `vision_filters_measure.py` for their part in the model). The model reads the pixels and writes, for each
+frame, sums of each row, column or 4x4 block into images that go from one frame to the next; Python makes the text of them, in the same
+double and float arithmetic. Nothing of it is in the frames or in a metadata file, so `metadata`, `signature` and options such as
+`stats_file` are refused. Also refused: these filters behind one that takes frames out, adds or waits for them, `-t`, `-to` and
+`-frames:v` (ffmpeg may give the filter more frames than the output has), `scdet=sc_pass=1`, `cropdetect=mode=mvedges` (it needs the
+decoder's motion vectors) and, in a graph of several videos, all of them but `psnr identity msad ssim`. `ssim` of a yuva format is
+refused because ffmpeg leaves the alpha out before the filter.
 
 Refused, because ffmpeg itself does not give one answer: `unsharp` on an image too low for its threads (nothing is written), `il` with an
 odd number of rows, `fillborders` whose source is a border, `colormatrix` on yuv420p with an odd number of rows (it writes behind the
