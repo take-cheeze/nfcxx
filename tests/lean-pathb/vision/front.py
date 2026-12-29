@@ -759,6 +759,24 @@ def code():
         for p in (check.rng.integers(0, 256, (40, 640), dtype=np.uint8), np.where(check.rng.random((40, 640)) < .5, 0, 255).astype(np.uint8)):
             expect(f"{text} in parts", np.array_equal(f(p), by_ort(model, [p])[0]))
 
+    # chromanr's mask rows: sums of 16 bits, cut off from their end in floats
+    model = vision_ffmpeg.to_model("ffmpeg -s 640x40 -pix_fmt yuv420p -i a -vf chromanr -f rawvideo b")
+    expect("chromanr is written in parts", "void m" in vision_host.render(model), "no part of 16 bits")
+    planes = [check.rng.integers(0, 256, s, dtype=np.uint8) for s in ((40, 640), (20, 320), (20, 320))]
+    got = vision_host.load(model, 1, [*vision_host.FLAGS, "-D__EDG__"])(*planes)
+    expect("chromanr in parts", all(np.array_equal(a, b) for a, b in zip(got, by_ort(model, planes))))
+
+    # Picks in asm (__EDG__) and in intrinsics, with AVX2: a block of 16 is taken from two windows of 16 bytes. chromanr reads
+    # its chroma shifted and held at the edges: every second place fits them, every third does not and is a byte at a time
+    if os.uname().machine == "x86_64":
+        for step in (2, 3):
+            model = vision_ffmpeg.to_model(f"ffmpeg -s 640x40 -pix_fmt yuv420p -i a -vf chromanr=sizew=12:sizeh=4:stepw={step} -f rawvideo b")
+            expect(f"stepw={step} picks", "IMAGE_PICK(uint8_t" in vision_host.render(model), "no pick")
+            want = by_ort(model, planes)
+            for edg in ([], ["-D__EDG__"]):
+                got = vision_host.load(model, 1, [*BUILDS["AVX2"], *edg])(*planes)
+                expect(f"stepw={step} picked {edg}", all(np.array_equal(a, b) for a, b in zip(got, want)))
+
     from onnx import helper
     one = helper.make_model(helper.make_graph([helper.make_node("Relu", ["x"], ["y"])], "g", [vision_onnx.image("x", (9, 9))], [vision_onnx.image("y", (9, 9))]))
     refused("an operator that is not known", lambda: vision_host.render(one))

@@ -1780,7 +1780,7 @@ module UopGen
         out.join("\n")
       end
 
-      # A row whose arithmetic is mostly of 16 bits and ends in one of 32 bits, for a compiler that has one lane width in a loop
+      # A row whose arithmetic is mostly of 16 bits and ends in one of 32 bits (integers or floats), for a compiler that has one lane width in a loop
       # (nfcc): a part of the row at a time, first the values of 16 bits from which the wide end is made, then that end. So the
       # first loop has twice as many lanes. nil: no such row, too little to gain, or more values between them than CUTS.
       CUTS = 32
@@ -1788,12 +1788,10 @@ module UopGen
         return unless ats.empty? && exprs.size == 1 && exprs[0].op != :load && b - a >= 64
 
         e = exprs[0]
-        return if [e, *e.leaves(:keep)].any? { |x| HostImage.float?(x) }
-
         wide = {}.compare_by_identity
         short = ->(x) { x.lo >= -32_768 && x.hi <= 32_767 || x.lo >= 0 && x.hi <= 65_535 }
         walk = lambda do |x|
-          wide.fetch(x) { wide[x] = x.args.map { |y| walk.(y) }.any? | !short.(x) }
+          wide.fetch(x) { wide[x] = x.args.map { |y| walk.(y) }.any? | HostImage.float?(x) | !short.(x) }
         end
         keeps = e.leaves(:keep) # those inside of others come first
         return if keeps.any? { |k| walk.(k.args[0]) }
@@ -2297,7 +2295,7 @@ module UopGen
       #elif defined(IMAGE_FIR_ASM) || defined(__AVX2__)
       #define IMAGE_LANES 4
       #define IMAGE_WINDOW 16
-      #define IMAGE_REACH 16
+      #define IMAGE_REACH 32 // (a pick reads two windows: every second byte of 32)
       #endif
       // at: the first byte of the windows, -1: none. which: the bytes in it. k: the weights
       typedef struct { int pairs; int32_t *at; uint8_t *which; int16_t *k; } image_fir;
@@ -2474,12 +2472,21 @@ module UopGen
       // to[b] = the window at s + at[b], permuted by which[b], for the n blocks. n > 0
       static void image_pick_asm(void *to, const void *from, const int32_t *at, const uint8_t *which, long n, long scale) {
         __asm__ volatile(
+      #if IMAGE_FIR_ASM != 512
+          // xmm4: 16 in each byte, xmm3: 112 (0x70)
+          "vpcmpeqb %%xmm3, %%xmm3, %%xmm3\n\t" "vpabsb %%xmm3, %%xmm4\n\t" "vpsllw $4, %%xmm4, %%xmm4\n\t"
+          "vpsllw $3, %%xmm4, %%xmm3\n\t" "vpsubb %%xmm4, %%xmm3, %%xmm3\n\t"
+      #endif
           "1:\n\t" "movslq (%2), %%rax\n\t" "imulq %5, %%rax\n\t"
       #if IMAGE_FIR_ASM == 512
           "vmovdqu64 (%1,%%rax), %%zmm0\n\t" "vmovdqa64 (%3), %%zmm1\n\t" "vpermt2b 64(%1,%%rax), %%zmm1, %%zmm0\n\t"
           "vmovdqu64 %%zmm0, (%0)\n\t" "addq $64, %0\n\t" "addq $64, %3\n\t"
       #else
-          "vmovdqu (%1,%%rax), %%xmm0\n\t" "vpshufb (%3), %%xmm0, %%xmm0\n\t"
+          // the pick from the two windows: pshufb takes 0 for an index with its top bit, which index + 0x70 has from 16 on and
+          // index - 16 has below 16
+          "vmovdqa (%3), %%xmm1\n\t" "vpaddusb %%xmm3, %%xmm1, %%xmm2\n\t" "vpsubb %%xmm4, %%xmm1, %%xmm1\n\t"
+          "vmovdqu (%1,%%rax), %%xmm0\n\t" "vpshufb %%xmm2, %%xmm0, %%xmm0\n\t"
+          "vmovdqu 16(%1,%%rax), %%xmm2\n\t" "vpshufb %%xmm1, %%xmm2, %%xmm2\n\t" "vpor %%xmm2, %%xmm0, %%xmm0\n\t"
           "vmovdqu %%xmm0, (%0)\n\t" "addq $16, %0\n\t" "addq $16, %3\n\t"
       #endif
           "addq $4, %2\n\t" "decq %4\n\t" "jnz 1b\n\t" "vzeroupper"
@@ -2500,7 +2507,13 @@ module UopGen
       #if IMAGE_LANES == 16
       #define IMAGE_MOVE(D, A, I) _mm512_storeu_si512(D, _mm512_permutex2var_epi8(_mm512_loadu_si512(A), _mm512_load_si512(I), _mm512_loadu_si512((const char *)(A) + 64)))
       #else
-      #define IMAGE_MOVE(D, A, I) _mm_storeu_si128((__m128i *)(D), _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(A)), _mm_load_si128((const __m128i *)(I))))
+      static inline void image_move(void *to, const void *from, const uint8_t *which) {
+        const __m128i i = _mm_load_si128((const __m128i *)which);
+        const __m128i lo = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)from), _mm_adds_epu8(i, _mm_set1_epi8(0x70)));
+        const __m128i hi = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)((const char *)from + 16)), _mm_sub_epi8(i, _mm_set1_epi8(16)));
+        _mm_storeu_si128((__m128i *)to, _mm_or_si128(lo, hi));
+      }
+      #define IMAGE_MOVE(D, A, I) image_move(D, A, I)
       #endif
       #define IMAGE_PICK(D, W, X) { \
           const int n = IMAGE_WINDOW / (int)sizeof(D); \
