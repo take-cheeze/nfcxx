@@ -859,7 +859,16 @@ static std::string tidy_type_str(a_type_ptr t, a_boolean desugar, a_boolean *sug
     return cv + tidy_type_str(t, desugar, sugared) + dims;
   }
   std::string s;
-  if (t->kind == tk_void) {
+  a_line_number lambda_line = 0;
+  if (g_qualify_types && (t->kind == tk_class || t->kind == tk_struct) && class_type_supp(t) != NULL &&
+      class_type_supp(t)->is_lambda_closure_class && il_header.primary_source_file != NULL &&
+      tidy_in_primary(&t->source_corresp.decl_position, &lambda_line)) {
+    std::string file = il_header.primary_source_file->file_name;
+    char cwd[4096];
+    if (!file.empty() && file[0] != '/' && getcwd(cwd, sizeof(cwd)) != NULL) file = std::string(cwd) + "/" + file;
+    s = "(lambda at " + file + ":" + std::to_string((unsigned long)lambda_line) + ":" +
+        std::to_string((unsigned)t->source_corresp.decl_position.column) + ")";
+  } else if (t->kind == tk_void) {
     s = "void";
   } else if (t->kind == tk_integer && t->variant.integer.bool_type) {
     s = "bool";
@@ -888,7 +897,7 @@ static std::string tidy_type_str(a_type_ptr t, a_boolean desugar, a_boolean *sug
     s = n != NULL ? n : "?";
     if (g_qualify_types && n != NULL && !tidy_in_std(&t->source_corresp)) {
       s = tidy_scope_prefix(&t->source_corresp) + s;
-    } else if (!via_typedef && tidy_in_std(&t->source_corresp)) {
+    } else if ((g_qualify_types || !via_typedef) && tidy_in_std(&t->source_corresp)) {
       s = "std::" + s;
     }
     if ((t->kind == tk_class || t->kind == tk_struct) && s.find('<') == std::string::npos) {
