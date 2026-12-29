@@ -361,6 +361,16 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
       out_diags.push_back(d);
       continue;
     }
+    /* A `goto` written here has the token check's finding, withdrawn if it is
+       exempt.  clang takes one from a macro for a backward jump. */
+    if (d.check == "cppcoreguidelines-avoid-goto" && sd.entity_name) {
+      if (buf.text.compare(at, 4, "goto") == 0) {
+        if (strcmp(sd.entity_name, "exempt") != 0) continue;
+        d.message = kWithdraw;
+      }
+      out_diags.push_back(d);
+      continue;
+    }
     if (d.check == "bugprone-parent-virtual-call") {
       const size_t paren = buf.text.find('(', at);
       if (paren == std::string::npos || buf.text.substr(at, paren - at).find("::") == std::string::npos) {
@@ -576,7 +586,8 @@ bool any_semantic_check(const CheckFilter &filter) {
     if (ci.tier == 2 && filter.is_enabled(ci.name)) return true;
   }
   /* Token checks whose remaining cases need types. */
-  return filter.is_enabled("readability-implicit-bool-conversion");
+  return filter.is_enabled("readability-implicit-bool-conversion") ||
+         filter.is_enabled("cppcoreguidelines-avoid-goto");
 }
 
 bool run_tier2_checks(const SourceBuffer &buf,

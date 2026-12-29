@@ -348,6 +348,8 @@ struct Walker {
         break;
       case enk_condition:
         if (e->variant.condition != NULL) {
+          statement(e->variant.condition->initialization);
+          tidy_condition_decls(e->variant.condition->initialization, [&](a_dynamic_init_ptr d) { dynamic(d); });
           dynamic(e->variant.condition->dynamic_init);
           expr(e->variant.condition->expr);
         }

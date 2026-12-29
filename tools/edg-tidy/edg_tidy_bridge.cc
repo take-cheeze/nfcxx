@@ -370,6 +370,33 @@ static void tidy_report_int_division(an_expr_node_ptr d, a_line_number line, uin
 
 static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top);
 static void tidy_check_stmt(a_statement_ptr stmt);
+/* Above 0 while a template's instantiation is walked: only the checks that
+   clang-tidy also matches there report, the first message at a place winning. */
+static int g_in_instance = 0;
+static bool tidy_reports_in_instance(const char *check) {
+  static const char *const checks[] = {
+      "bugprone-signed-bitwise", "hicpp-signed-bitwise", "cppcoreguidelines-pro-bounds-avoid-unchecked-container-access",
+      "fuchsia-default-arguments-calls", "llvmlibc-callee-namespace", "readability-identifier-length"};
+  for (const char *c : checks) {
+    if (strcmp(c, check) == 0) return true;
+  }
+  return false;
+}
+static void tidy_check_dynamic_init(a_dynamic_init_ptr d);
+static void tidy_check_bindings(a_variable_ptr container);
+/* The structured binding whose initializer is being walked. */
+static const a_source_position *g_binding_pos = NULL;
+
+/* The dynamic initializations of `if (int x = f(); ...)`: a declaration that
+   is a condition's init-statement has no stmk_init of its own. */
+template <class Fn> static void tidy_condition_decls(a_statement_ptr s, Fn fn) {
+  if (s == NULL || s->kind != stmk_decl) return;
+  for (an_il_entity_list_entry_ptr e = s->variant.decl.entities; e != NULL; e = e->next) {
+    if (e->entity.kind != iek_variable || e->entity.ptr == NULL) continue;
+    a_variable_ptr v = (a_variable_ptr)e->entity.ptr;
+    if (v->init_kind == initk_dynamic && v->initializer.dynamic != NULL) fn(v->initializer.dynamic);
+  }
+}
 static void tidy_check_local_types(a_scope_ptr scope);
 static void tidy_check_loop(a_statement_ptr s);
 static std::unordered_set<const void *> g_range_vars;
@@ -525,6 +552,8 @@ struct TidyMutation {
         return;
       case enk_condition:
         if (e->variant.condition != NULL) {
+          stmt(e->variant.condition->initialization);
+          tidy_condition_decls(e->variant.condition->initialization, [&](a_dynamic_init_ptr d) { dinit(d); });
           dinit(e->variant.condition->dynamic_init);
           expr(e->variant.condition->expr, w);
         }
@@ -788,6 +817,28 @@ static a_boolean tidy_in_std(a_source_correspondence *sc) {
   return FALSE;
 }
 
+/* Set while a type is printed as a template argument of a function's name,
+   where clang writes its namespaces and classes. */
+static a_boolean g_qualify_types = FALSE;
+
+static std::string tidy_scope_prefix(a_source_correspondence *sc) {
+  std::string prefix;
+  for (a_scope_ptr s = sc->parent_scope; s != NULL;) {
+    a_source_correspondence *outer = NULL;
+    if (s->kind == sck_namespace && s->variant.assoc_namespace != NULL) {
+      outer = &s->variant.assoc_namespace->source_corresp;
+    } else if (s->kind == sck_class_struct_union && s->variant.assoc_type != NULL) {
+      outer = &s->variant.assoc_type->source_corresp;
+    } else {
+      break;
+    }
+    const char *n = tidy_name(outer);
+    prefix = std::string(n != NULL ? n : "(anonymous namespace)") + "::" + prefix;
+    s = outer->parent_scope;
+  }
+  return prefix;
+}
+
 /* The pointer, reference or qualified type, or the name, of `t`.  With
    `desugar`, typedef names are replaced by what they stand for.  `sugared` is
    set when a typedef name was met. */
@@ -836,7 +887,16 @@ static std::string tidy_type_str(a_type_ptr t, a_boolean desugar, a_boolean *sug
     return cv + tidy_type_str(t, desugar, sugared) + dims;
   }
   std::string s;
-  if (t->kind == tk_void) {
+  a_line_number lambda_line = 0;
+  if (g_qualify_types && (t->kind == tk_class || t->kind == tk_struct) && class_type_supp(t) != NULL &&
+      class_type_supp(t)->is_lambda_closure_class && il_header.primary_source_file != NULL &&
+      tidy_in_primary(&t->source_corresp.decl_position, &lambda_line)) {
+    std::string file = il_header.primary_source_file->file_name;
+    char cwd[4096];
+    if (!file.empty() && file[0] != '/' && getcwd(cwd, sizeof(cwd)) != NULL) file = std::string(cwd) + "/" + file;
+    s = "(lambda at " + file + ":" + std::to_string((unsigned long)lambda_line) + ":" +
+        std::to_string((unsigned)t->source_corresp.decl_position.column) + ")";
+  } else if (t->kind == tk_void) {
     s = "void";
   } else if (t->kind == tk_integer && t->variant.integer.bool_type) {
     s = "bool";
@@ -863,7 +923,11 @@ static std::string tidy_type_str(a_type_ptr t, a_boolean desugar, a_boolean *sug
   } else {
     const char *n = tidy_name(&t->source_corresp);
     s = n != NULL ? n : "?";
-    if (!via_typedef && tidy_in_std(&t->source_corresp)) s = "std::" + s;
+    if (g_qualify_types && n != NULL && !tidy_in_std(&t->source_corresp)) {
+      s = tidy_scope_prefix(&t->source_corresp) + s;
+    } else if ((g_qualify_types || !via_typedef) && tidy_in_std(&t->source_corresp)) {
+      s = "std::" + s;
+    }
     if ((t->kind == tk_class || t->kind == tk_struct) && s.find('<') == std::string::npos) {
       a_class_type_supplement_ptr supp = class_type_supp(t);
       std::vector<std::string> args;
@@ -912,6 +976,10 @@ static const a_source_position *g_element_pos = NULL;
 /* The run-time parts of a braced initializer. */
 static void tidy_check_constant(a_constant_ptr c) {
   if (c == NULL) return;
+  /* A folded constexpr call keeps what was written as its backing expression. */
+  if (c->expr != NULL && c->expr->kind != enk_constant && c->expr->kind != enk_temp_init) {
+    tidy_check_expr(c->expr, FALSE);
+  }
   if (c->kind == ck_dynamic_init) {
     const a_source_position *outer = g_element_pos;
     g_element_pos = &c->source_corresp.decl_position;
@@ -999,8 +1067,13 @@ static void tidy_check_dynamic_init(a_dynamic_init_ptr d) {
 
 /* ---- Wave 6 ---- */
 
+static a_boolean tidy_is_rangefor(const char *entity) {
+  return entity != NULL && strcmp(entity, "rangefor") == 0;
+}
+
 static void tidy_report(a_source_position *pos, const char *check, const char *msg,
                         const char *entity = NULL) {
+  if (g_in_instance > 0 && !tidy_reports_in_instance(check)) return;
   a_line_number line = 0;
   /* What was written in a macro's argument is reported there, as clang does;
      the macro's own text stays at the invocation.  clang-tidy does not report
@@ -1023,7 +1096,9 @@ static void tidy_report(a_source_position *pos, const char *check, const char *m
     const uint32_t col = g_columns.byte_col((uint32_t)line, (uint32_t)pos->column);
     for (size_t i = 0; i < g_diag_count; ++i) {
       if (g_diags[i].line == (uint32_t)line && g_diags[i].col == col &&
-          strcmp(g_diags[i].check, check) == 0 && strcmp(g_diags[i].message, msg) == 0) return;
+          strcmp(g_diags[i].check, check) == 0 && (g_in_instance > 0 || strcmp(g_diags[i].message, msg) == 0) &&
+          /* A range-based for's own calls move to its `:` later: not the same. */
+          tidy_is_rangefor(g_diags[i].entity_name) == tidy_is_rangefor(entity)) return;
     }
     push_sem_diag(EDG_SEM_PLAIN, check, (uint32_t)line, (uint32_t)pos->column, msg, entity);
   }
@@ -1882,6 +1957,10 @@ static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
     return;
   }
   if (expr->kind == enk_condition && expr->variant.condition != NULL) {
+    /* `if (init; cond)`: EDG's traversal leaves the init-statement out. */
+    tidy_check_stmt(expr->variant.condition->initialization);
+    tidy_condition_decls(expr->variant.condition->initialization,
+                         [](a_dynamic_init_ptr d) { tidy_check_dynamic_init(d); });
     tidy_check_dynamic_init(expr->variant.condition->dynamic_init);
     tidy_check_expr(expr->variant.condition->expr, FALSE);
     return;
@@ -2321,6 +2400,35 @@ static void tidy_check_loop(a_statement_ptr s) {
   tidy_report(&s->position, "bugprone-infinite-loop", msg.c_str());
 }
 
+/* A tuple-like binding's `get<N>` calls initialize the bindings. */
+static void tidy_check_bindings(a_variable_ptr container) {
+  for (an_il_entity_list_entry_ptr b = container->variant.bindings; b != NULL; b = b->next) {
+    a_variable_ptr v = b->entity.kind == iek_variable ? (a_variable_ptr)b->entity.ptr : NULL;
+    if (v == NULL || v->init_kind != initk_dynamic) continue;
+    g_binding_pos = &v->source_corresp.decl_position;
+    tidy_check_dynamic_init(v->initializer.dynamic);
+    g_binding_pos = NULL;
+  }
+}
+
+/* cppcoreguidelines-avoid-goto: the token check has each `goto` written here.
+   This says which of them only jump forward out of a nested loop, and finds
+   the ones a macro wrote; tier2_checks.cc sorts them out. */
+static void tidy_check_goto(a_statement_ptr s) {
+  a_label_ptr l = s->variant.label.ptr;
+  if (l == NULL || l->break_label || l->continue_label || tidy_name(&l->source_corresp) == NULL) return;
+  int loops = 0;
+  for (a_statement_ptr p = s->parent; p != NULL; p = p->parent) {
+    if (p->kind == stmk_for || p->kind == stmk_while || p->kind == stmk_end_test_while ||
+        p->kind == stmk_range_based_for) ++loops;
+  }
+  const a_source_position &to = l->source_corresp.decl_position;
+  const a_boolean forward = to.seq > s->position.seq ||
+                            (to.seq == s->position.seq && to.column > s->position.column);
+  tidy_report(&s->position, "cppcoreguidelines-avoid-goto", "avoid using 'goto' for flow control",
+              forward && loops >= 2 ? "exempt" : "goto");
+}
+
 static void tidy_check_stmt(a_statement_ptr stmt) {
   for (a_statement_ptr s = stmt; s != NULL; s = s->next) {
     for (const SemExtension &e : sem_extensions()) {
@@ -2362,6 +2470,18 @@ static void tidy_check_stmt(a_statement_ptr stmt) {
               g_local_vars->push_back((a_variable_ptr)en->entity.ptr);
             }
           }
+        }
+        for (an_il_entity_list_entry_ptr en = s->variant.decl.entities; en != NULL; en = en->next) {
+          a_variable_ptr v = en->entity.kind == iek_variable ? (a_variable_ptr)en->entity.ptr : NULL;
+          if (v != NULL && v->is_struct_binding_container) tidy_check_bindings(v);
+        }
+        break;
+      case stmk_goto:
+        tidy_check_goto(s);
+        break;
+      case stmk_switch_case:
+        if (s->variant.switch_case.extra_info != NULL) {
+          tidy_check_constant(s->variant.switch_case.extra_info->case_value);
         }
         break;
       case stmk_init: {
@@ -2540,6 +2660,7 @@ static void tidy_check_stmt(a_statement_ptr stmt) {
           if (x->range != NULL && x->range->init_kind == initk_dynamic) {
             tidy_check_dynamic_init(x->range->initializer.dynamic);
           }
+          if (x->iterator != NULL && x->iterator->is_struct_binding_container) tidy_check_bindings(x->iterator);
         }
         tidy_check_stmt(s->variant.range_based_for_loop.statement);
         break;

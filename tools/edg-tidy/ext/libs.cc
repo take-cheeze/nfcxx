@@ -316,7 +316,26 @@ bool post(const SourceBuffer &buf, size_t at, const char *entity, Diagnostic &d)
     }
     return false;
   }
+  if (c == "llvmlibc-callee-namespace" && e == "udl") {
+    /* From the literal to its suffix, where clang has the call. */
+    size_t i = at;
+    const size_t quote = buf.text.find_first_of("\"'", i);
+    if (i < buf.text.size() && !isdigit((unsigned char)buf.text[i]) && quote != std::string::npos) {
+      const char q = buf.text[quote];
+      for (i = quote + 1; i < buf.text.size() && buf.text[i] != q; ++i) {
+        if (buf.text[i] == '\\') ++i;
+      }
+      ++i;
+    } else {
+      while (i < buf.text.size() && buf.text[i] != '_') ++i;
+    }
+    if (i < buf.text.size()) move_to(buf, i, d);
+    return true;
+  }
   if (c == "llvmlibc-callee-namespace" && e == "callee") {
+    /* `errno` and the like: a system macro's own call, which clang leaves. */
+    if (d.message.compare(1, 2, "__") == 0 && d.message.compare(1, 9, "__invoke'") != 0 &&
+        buf.text.compare(at, 2, "__") != 0) return false;
     /* A namespace the file itself names as LIBC_NAMESPACE is fine. */
     /* Cached: this runs once per call in the file. */
     static std::string seen, ns;
