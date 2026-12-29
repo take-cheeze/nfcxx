@@ -16,6 +16,7 @@ rule link
 
 build $builddir/main.o: cxx main.cpp
 build $builddir/ctest.o: cxx ctest.cpp
+build $builddir/presets.o: cxx presets.cpp
 build $builddir/cmds.o: cxx $lib/nfcast_cmake_cmds.cpp
 build $builddir/gen.o: cxx $lib/nfcast_cmake_gen.cpp
 build $builddir/graph.o: cxx $lib/nfcast_cmake_graph.cpp
@@ -24,7 +25,7 @@ build $builddir/proc.o: cxx $lib/nfcast_cmake_proc.cpp
 build $builddir/regex.o: cxx $lib/nfcast_cmake_regex.cpp
 build $builddir/vm.o: cxx $lib/nfcast_cmake_vm.cpp
 build $builddir/nfcpoly.o: cxx $root/lib/poly/nfcpoly.cpp
-build $root/build/nfcmake: link $builddir/main.o $builddir/ctest.o $builddir/cmds.o $builddir/gen.o $builddir/graph.o $builddir/parse.o $builddir/proc.o $builddir/regex.o $builddir/vm.o $builddir/nfcpoly.o
+build $root/build/nfcmake: link $builddir/main.o $builddir/ctest.o $builddir/presets.o $builddir/cmds.o $builddir/gen.o $builddir/graph.o $builddir/parse.o $builddir/proc.o $builddir/regex.o $builddir/vm.o $builddir/nfcpoly.o
 rule link_ctest
   command = ln -sfn nfcmake $out
   description = LN $out

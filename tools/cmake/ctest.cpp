@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "nfcast_cmake.hpp"
+#include "presets.hpp"
 #include "nfcast_cmake_regex.hpp"
 
 namespace fs = std::filesystem;
@@ -53,6 +54,7 @@ struct Test {
   Status status = Status::Pending;
   std::string why;  // the status as the summary names it
   double seconds = 0;
+  std::string output, reason;  // --output-junit: what it printed, and why it did not run
 
   Strings list(const char* key) const {
     auto it = props.find(key);
@@ -76,6 +78,7 @@ struct Options {
   enum { Once, UntilFail, UntilPass, AfterTimeout } mode = Once;
   double timeout = 1500;  // DART_TESTING_TIMEOUT's default
   std::string no_tests;   // error, ignore
+  std::string junit;      // --output-junit
 };
 
 // ---- reading the testfiles --------------------------------------------------------------------------------------------
@@ -308,6 +311,8 @@ std::string judge(Test& t, const Running& r, int status) {
   if ((skip != t.props.end() && code == std::atoi(skip->second.c_str())) || matches(t.list("SKIP_REGULAR_EXPRESSION"), r.output)) {
     t.status = Status::Skipped;
     t.why = "Skipped";
+    t.reason = skip != t.props.end() && code == std::atoi(skip->second.c_str()) ? "SKIP_RETURN_CODE=" + skip->second
+                                                                                : "SKIP_REGULAR_EXPRESSION_MATCHED";
     return "***Skipped ";
   }
   bool ok = code == 0;
@@ -389,6 +394,7 @@ struct Runner {
     Test& t = *r.test;
     t.seconds = std::chrono::duration<double>(r.end - r.begin).count();
     const std::string said = judge(t, r, status);
+    t.output = r.output;
     if (o.verbose && !o.quiet) {
       for (std::size_t from = 0; from < r.output.size();) {
         std::size_t to = r.output.find('\n', from);
@@ -412,6 +418,12 @@ struct Runner {
   void not_run(Test& t, const std::string& why, const std::string& status, const std::string& message = "", Status s = Status::NotRun) {
     t.status = s;
     t.why = why;
+    t.output = s == Status::Disabled ? "Disabled" : message;
+    t.reason = message.rfind("Could not find executable ", 0) == 0   ? "Unable to find executable"
+               : message.rfind("Unable to find required file", 0) == 0 ? "Required Files Missing"
+               : message.rfind("Failed test dependencies", 0) == 0     ? "Fixture dependency failed"
+                                                                        : "";
+    if (t.reason == "Unable to find executable") t.output = "Unable to find executable: " + message.substr(26);
     start_line(t);
     if (!message.empty() && !o.quiet) std::printf("%s\n", message.c_str());
     if (message.rfind("Could not find executable ", 0) == 0 && !o.quiet) std::printf("Unable to find executable: %s\n", message.c_str() + 26);
@@ -556,6 +568,54 @@ struct Runner {
         if (tests[i].status == Status::Pending) not_run(tests[i], "Not Run", "***Not Run ");
   }
 
+  static std::string xml(const std::string& s, bool attribute = true) {
+    std::string out;
+    for (const char c : s) {
+      if (c == '&') out += "&amp;";
+      else if (c == '<') out += "&lt;";
+      else if (c == '>') out += "&gt;";
+      else if (c == '"' && attribute) out += "&quot;";
+      else if (static_cast<unsigned char>(c) >= 0x20 || c == '\n' || c == '\t' || c == '\r') out += c;
+    }
+    return out;
+  }
+
+  // --output-junit: the file ctest writes, for the tests that were selected.
+  void junit(const std::string& path, double seconds, std::time_t started_at) const {
+    int count = 0, failures = 0, disabled = 0, skipped = 0;
+    for (const Test& t : tests) {
+      if (!t.selected) continue;
+      ++count;
+      if (t.status == Status::Failed) ++failures;
+      if (t.status == Status::Disabled) ++disabled;
+      if (t.status == Status::Skipped || t.status == Status::NotRun) ++skipped;
+    }
+    char when[32] = "";
+    std::strftime(when, sizeof when, "%Y-%m-%dT%H:%M:%S", std::localtime(&started_at));
+    std::ofstream f(path);
+    f << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuite name=\"(empty)\"\n\ttests=\"" << count << "\"\n\tfailures=\"" << failures
+      << "\"\n\tdisabled=\"" << disabled << "\"\n\tskipped=\"" << skipped << "\"\n\thostname=\"\"\n\ttime=\"" << static_cast<long>(seconds)
+      << "\"\n\ttimestamp=\"" << when << "\"\n\t>\n";
+    for (const Test& t : tests) {
+      if (!t.selected) continue;
+      const char* status = t.status == Status::Passed ? "run" : t.status == Status::Failed ? "fail"
+                           : t.status == Status::Disabled ? "disabled" : "notrun";
+      f << "\t<testcase name=\"" << xml(t.name) << "\" classname=\"" << xml(t.name) << "\" time=\"" << t.seconds << "\" status=\"" << status << "\">\n";
+      if (t.status == Status::Failed) f << "\t\t<failure message=\"" << xml(t.why) << "\"/>\n";
+      if (t.status == Status::Skipped || t.status == Status::NotRun) f << "\t\t<skipped message=\"" << xml(t.reason) << "\"/>\n";
+      const Strings labels = t.list("LABELS");
+      if (labels.empty()) f << "\t\t<properties/>\n";
+      else {
+        std::string all;
+        for (const std::string& l : labels) all += (all.empty() ? "" : ";") + l;
+        f << "\t\t<properties>\n\t\t\t<property name=\"cmake_labels\" value=\"" << xml(all) << "\"/>\n\t\t</properties>\n";
+      }
+      f << "\t\t<system-out>" << xml(t.output, false) << "</system-out>\n\t</testcase>\n";
+    }
+    f << "</testsuite>\n";
+    if (!f) fail("cannot write " + path);
+  }
+
   int summary(double seconds) {
     int passed = 0, failed = 0, skipped = 0, skipped_runs = 0;
     std::map<std::string, std::pair<double, int>> labels;
@@ -688,6 +748,45 @@ int build_and_test(const Strings& args) {
   return run_in(t.dir, command);
 }
 
+// ctest --preset: a test preset's directory and options, before those of the command line.
+Strings preset_options(const Strings& args) {
+  Strings rest;
+  std::string preset;
+  for (std::size_t i = 0; i < args.size(); ++i) {
+    if (args[i] == "--preset" && i + 1 < args.size()) preset = args[++i];
+    else if (starts(args[i], "--preset=")) preset = args[i].substr(9);
+    else rest.push_back(args[i]);
+  }
+  if (preset.empty()) return args;
+  const nfpresets::Preset p = nfpresets::load(fs::current_path().string(), "test", preset);
+  for (const auto& [name, value] : p.environment) setenv(name.c_str(), value.c_str(), 1);
+  Strings out;
+  auto give = [&](const char* path, const char* option) {
+    if (const std::string v = p.get(path); !v.empty()) out.push_back(option), out.push_back(v);
+  };
+  auto flag = [&](const char* path, const char* option) {
+    if (p.get(path) == "TRUE") out.push_back(option);
+  };
+  give("binaryDir", "--test-dir");
+  give("configuration", "-C");
+  flag("output/outputOnFailure", "--output-on-failure");
+  flag("output/quiet", "-Q");
+  if (const std::string v = p.get("output/verbosity"); v == "verbose" || v == "extra") out.push_back("-V");
+  give("output/outputJUnitFile", "--output-junit");
+  give("execution/jobs", "-j");
+  give("execution/timeout", "--timeout");
+  flag("execution/stopOnFailure", "--stop-on-failure");
+  give("execution/noTestsAction", "--no-tests");
+  give("filter/include/name", "-R");
+  give("filter/include/label", "-L");
+  give("filter/exclude/name", "-E");
+  give("filter/exclude/label", "-LE");
+  for (std::size_t i = 0; i + 1 < out.size(); ++i)
+    if (out[i] == "--no-tests") out[i] += "=" + out[i + 1], out.erase(out.begin() + static_cast<std::ptrdiff_t>(i) + 1);
+  out.insert(out.end(), rest.begin(), rest.end());
+  return out;
+}
+
 Options parse_options(const Strings& args) {
   Options o;
   auto env = [](const char* n) { const char* v = std::getenv(n); return std::string(v ? v : ""); };
@@ -712,6 +811,7 @@ Options parse_options(const Strings& args) {
     else if (a == "-L" || a == "--label-regex") o.include_labels.push_back(value());
     else if (a == "-LE" || a == "--label-exclude") o.exclude_labels.push_back(value());
     else if (a == "--test-dir") o.dir = value();
+    else if (a == "--output-junit") o.junit = value();
     else if (a == "-C" || a == "--build-config") o.config = value();
     else if (a == "--timeout") o.timeout = std::atof(value().c_str());
     else if (a == "-j" || a == "--parallel") o.jobs = number_follows() ? std::atoi(args[++i].c_str()) : processors();
@@ -741,7 +841,14 @@ int ctest_main(const Strings& args) {
     return 0;
   }
   if (std::find(args.begin(), args.end(), "--build-and-test") != args.end()) return build_and_test(args);
-  const Options o = parse_options(args);
+  Options o;
+  try {
+    o = parse_options(preset_options(args));
+  } catch (const nfpresets::Unusable& u) {
+    fail(u.message);
+  } catch (const std::string& why) {
+    fail(why);
+  }
   if (!o.dir.empty()) {
     std::error_code ec;
     fs::current_path(o.dir, ec);
@@ -781,7 +888,10 @@ int ctest_main(const Strings& args) {
   }
   fs::create_directories("Testing/Temporary");
   Runner runner{tests, o, std::ofstream("Testing/Temporary/LastTest.log")};
+  const std::time_t started_at = std::time(nullptr);
   const auto begin = Clock::now();
   runner.run();
-  return runner.summary(std::chrono::duration<double>(Clock::now() - begin).count());
+  const double seconds = std::chrono::duration<double>(Clock::now() - begin).count();
+  if (!o.junit.empty()) runner.junit(o.junit, seconds, started_at);
+  return runner.summary(seconds);
 }
