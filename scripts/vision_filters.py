@@ -430,6 +430,44 @@ def _field(g, planes, a):
     return [g.pick(v, 2, range(int(a["type"] == "bottom"), v.h, 2))]
 
 
+def _pp(g, planes, a):
+    """A deinterlacer of libpostproc (its SSE2 build), down each column: interpolating ones change the rows of one parity.
+
+    The library works in blocks of 8 rows and keeps the rows below the picture in a buffer of its own, where the lines that
+    are not the picture's last row again are, at some heights, left over from the block before: rows 8 above are read then.
+    """
+    v, kind = planes[0], a["kind"]
+    first, ahead = {"li": (5, 5), "md": (5, 5), "fd": (5, 6), "lb": (4, 6), "l5": (4, 6), "ci": (6, 8)}[kind]
+    rows = [b for b in range(v.h) if kind in ("lb", "l5") or b % 2 == (kind != "ci")]
+
+    def at(d):
+        index = []
+        for b in rows:
+            m, y = b + d, 8 * ((b - first) // 8)
+            left = v.h - y < 8 and max(v.h - y, ahead) <= m - y <= 7
+            index.append(max(m, 0) if m < v.h else m - 8 if left else v.h - 1)
+        return g.pick(v, 2, index)
+
+    def avg(x, y):
+        return g.shr(g.add(g.add(x, y), 1), 1)
+    near = avg(at(-1), at(1))
+    if kind == "li":
+        got = near
+    elif kind == "md":
+        x, y, z = at(-1), at(0), at(1)
+        got = g.max(g.min(x, y), g.min(g.max(x, y), z))
+    elif kind == "fd":
+        got = g.clamp(g.shr(g.add(g.sub(g.mul(near, 4), avg(at(-2), at(2))), at(0)), 2))
+    elif kind == "lb":
+        got = avg(near, at(0))
+    elif kind == "l5":
+        got = g.clamp(g.shr(g.sub(g.add(g.mul(at(0), 3), g.mul(near, 2)), avg(at(-2), at(2))), 2))
+    else:
+        got = g.clamp(g.sub(near, g.shr(g.sub(avg(at(-3), at(3)), near), 3)))
+    place = {b: v.h + i for i, b in enumerate(rows)}
+    return [g.pick(g.stack(v, got), 2, [place.get(b, b) for b in range(v.h)])]
+
+
 def _il(g, planes, a):
     v = planes[0]
     if v.h % 2:
@@ -731,6 +769,7 @@ WRITTEN = {
     "fillborders": (("left", "right", "top", "bottom", "mode", "value"), _fillborders),
     "field": (("type",), _field),
     "il": (("mode", "swap"), _il),
+    "pp": (("kind",), _pp),
     "draw": (("table", "rows", "cols", "rows_out", "cols_out"), _draw),
     "hue": (("sin", "cos"), _hue),
     "colormatrix": (("coefficients",), _colormatrix),

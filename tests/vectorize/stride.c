@@ -1,4 +1,4 @@
-// Bytes read or written at every second or third place, as rgb24 and halved chroma planes have them (tools/pathb-cg/vec.cpp:
+// Bytes read or written at every second, third or fourth place, as rgb24, rgba and halved chroma planes have them (tools/pathb-cg/vec.cpp:
 // pshufb), loops over very many arrays, and fmin / fmax of a quotient. Every count of pixels, the arrays against pages that
 // may not be touched, arrays that overlap, and cases that must stay as written. A sum is printed: that of gcc's scalar loops.
 // tests/vectorize/stride.sh.
@@ -45,6 +45,25 @@ NI static void words3(uint8_t *restrict d, const uint8_t *restrict s, const uint
     d[3 * x + 1] = (uint8_t)((s[3 * x + 1] * k[x]) >> 8);
     d[3 * x + 2] = (uint8_t)((s[3 * x + 2] * k[x]) >> 8);
   }
+}
+// rgba: the four apart, together again, some of them
+NI static void split4(float *restrict r, float *restrict g, float *restrict b, const uint8_t *s, int n) {
+  for (int x = 0; x < n; x++) r[x] = (float)(int)s[4 * x], g[x] = (float)(int)s[4 * x + 1], b[x] = (float)(int)(s[4 * x + 2] + s[4 * x + 3]);
+}
+NI static void join4(uint8_t *restrict d, const uint8_t *restrict s, const uint8_t *restrict a, int n) {
+  for (int x = 0; x < n; x++) d[4 * x] = s[4 * x + 2], d[4 * x + 1] = (uint8_t)(a[x] + s[4 * x + 1]), d[4 * x + 2] = s[4 * x], d[4 * x + 3] = s[4 * x + 3];
+}
+NI static void one4(uint8_t *restrict d, const uint8_t *restrict s, int n) {
+  for (int x = 0; x < n; x++) d[x] = s[4 * x];
+}
+NI static void two4(uint8_t *restrict d, const uint8_t *restrict s, int n) {
+  for (int x = 0; x < n; x++) d[x] = (uint8_t)(s[4 * x + 3] - s[4 * x + 1]);
+}
+NI static void over4(uint8_t *d, const uint8_t *s, int n) {
+  for (int x = 0; x < n; x++) d[4 * x] = s[4 * x + 3], d[4 * x + 1] = s[4 * x + 2], d[4 * x + 2] = s[4 * x + 1], d[4 * x + 3] = s[4 * x];
+}
+NI static void holes4(uint8_t *restrict d, const uint8_t *restrict s, int n) {
+  for (int x = 0; x < n; x++) d[4 * x] = s[x], d[4 * x + 1] = s[x], d[4 * x + 3] = s[x];
 }
 // in place, and in arrays that may be one another: the loop has to see it
 NI static void place3(uint8_t *d, int n) {
@@ -123,6 +142,16 @@ int main(void) {
       signed3(w, (const int8_t *)s3, n), sum(w, sizeof w);
       words3(d3, s3, k16, n), sum(out, 2 * page);
       holes3(d3, s1, n), sum(out, 2 * page);
+      {
+        const uint8_t *s4 = at ? in : iend - 4 * n, *e4 = at ? in : iend - (n ? 4 * n - 3 : 0);
+        uint8_t *d4 = at ? out : oend - 4 * n;
+        memset(f, 0, sizeof f);
+        split4(f[0], f[1], f[2], s4, n), sum(f, sizeof f);
+        join4(d4, s4, s1, n), sum(out, 2 * page);
+        one4(d1, e4, n), sum(out, 2 * page);
+        two4(d1, s4, n), sum(out, 2 * page);
+        holes4(d4, s1, n), sum(out, 2 * page);
+      }
     }
     for (int x = 0; x < 3 * N + 512; x++) b[x] = (uint8_t)(x * 7 + 3);
     place3(b, n), between(b, n), sum(b, sizeof b);
@@ -130,6 +159,7 @@ int main(void) {
   for (int shift = -100; shift <= 100; shift += 1) {
     for (int x = 0; x < 3 * N + 512; x++) b[x] = (uint8_t)(x * 11 + 5);
     over3(b + 128 + shift, b + 128, N), sum(b, sizeof b);
+    over4(b + 128 + shift, b + 128, 3 * N / 4), sum(b, sizeof b);
   }
   static float q[1000];
   for (int n = 990; n <= 1000; n++) {
