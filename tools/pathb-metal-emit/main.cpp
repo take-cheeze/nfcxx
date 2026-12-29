@@ -17,7 +17,8 @@
 //   address, shared, private and constant memory are byte offsets into arrays. Where it cannot be found, the pointer is
 //   64 bits, a local one with 4, 5 or 6 in the top four (no address has these), and an access tests them.
 // - Control flow is structured (MSL has no goto). A jump that leaves more than one construct sets a flag and breaks out.
-// - double, and 64-bit atomic operations, are refused: Metal does not have them.
+// - double, and 64-bit atomic operations, are refused: Metal does not have them. But an and, or or xor whose old value is
+//   not read is two 32-bit ones.
 // - Products and sums are not contracted.
 // - The checks of the IR (bounds, null pointers, zero divisors, shift counts) emit nothing, as nvcc has none.
 #include <sys/stat.h>
@@ -208,6 +209,7 @@ struct Fn {
   std::vector<string> reg_order;
   std::set<string> callees;
   std::set<string> data_used;
+  std::set<const Node *> dead_results;   // the calls whose value nothing reads
 
   // Where the statements are: a stretch of a list without labels or cases, so that control goes through all of it or leaves the list.
   struct Stretch { int up, loops; };
@@ -313,6 +315,7 @@ struct Fn {
       }
     }
     for (const Node *s : body) scan(*s);
+    find_dead_results(body);
     for (const Node *s : body) uses(*s);
     std::vector<const Node *> all;
     for (const Node *s : body) {
@@ -375,6 +378,40 @@ struct Fn {
       callees.insert(at(x, 2).text);
     }
     for (const Node &c : x.items) scan(c);
+  }
+  // A register is read when it is used by anything but a let that only passes it on (a copy or an iconv) into a register
+  // that is not read. The results of 64-bit atomics are looked at: only those nobody reads can be lowered.
+  struct Reads {
+    std::set<string> used;
+    std::map<string, std::vector<string>> passed;
+    std::vector<std::pair<string, const Node *>> calls;
+    void visit(const Node &x) {
+      if (is_reg(x)) used.insert(x.text);
+      if (x.kind != Node::List) return;
+      if (head_of(x) == "let") {
+        const Node &v = at(x, 3);
+        const Node &from = head_of(v) == "iconv" ? at(v, 2) : v;
+        if (is_reg(from)) { passed[from.text].push_back(at(x, 1).text); return; }
+        if (head_of(v) == "call") calls.push_back({at(x, 1).text, &v});
+        visit(v);
+        return;
+      }
+      for (const Node &c : x.items) visit(c);
+    }
+    bool read(const string &r) const {
+      if (used.count(r)) return true;
+      auto it = passed.find(r);
+      if (it != passed.end())
+        for (const string &to : it->second)
+          if (to != r && read(to)) return true;
+      return false;
+    }
+  };
+  void find_dead_results(const std::vector<const Node *> &body) {
+    Reads reads;
+    for (const Node *s : body) reads.visit(*s);
+    for (const auto &c : reads.calls)
+      if (!reads.read(c.first)) dead_results.insert(c.second);
   }
   void places(const std::vector<const Node *> &l, int up, int loops, int &order) {
     auto fresh = [&] { stretches.push_back({up, loops}); return static_cast<int>(stretches.size()) - 1; };
@@ -1035,19 +1072,24 @@ struct Fn {
     return Val{e, kU32};
   }
   string helper(const string &n) { sh->helpers.insert(n); return n; }
-  static bool is_sincos(const string &n) { return n.find("__nfcxx_sincosf") != string::npos; }
   Val call(const Node &x, const Ty *ty) {
     if (!is_sym(at(x, 2), '&')) throw Refused("indirect call");
     const string &n = at(x, 2).text;
     if (auto v = special(n)) return *v;
     std::vector<const Node *> a;
     for (size_t i = 3; i < x.items.size(); i++) a.push_back(&x.items[i]);
+    // A 64-bit and, or and xor whose old value nothing reads is two of 32 bits: each bit is still changed atomically
+    if (dead_results.count(&x) && a.size() == 2)
+      for (const char *op : {"And", "Or", "Xor"})
+        if (n.find("atomic_" + string(1, static_cast<char>(std::tolower(op[0]))) + (op + 1) + "_l") != string::npos) {
+          const string v = temp("ulong");
+          line(v + " = ulong(" + val(*a[1], Ty{"int", 8, false, false}) + ");");
+          atomic(*a[0], "uint", 4, [&](const string &l) {
+            return "(atomic" + string(op) + "(" + l + ", uint(" + v + ")), atomic" + op + "(*(&(" + l + ") + 1), uint(" + v + " >> 32)))";
+          });
+          return Val{"0ul", Ty{"int", 8, false, false}};
+        }
     if (auto v = builtin(n, a, ty)) return *v;
-    // sinf and cosf of device code are a function in double (cuda-rewrite's __nfcxx_sincosf): Metal's own instead
-    if (is_sincos(n) && a.size() == 2) {
-      const string x = val(*a[0], kF32), c = val(*a[1], kS32);
-      return Val{"(" + c + " != 0 ? cos(" + x + ") : sin(" + x + "))", kF32};
-    }
     auto it = m.fns.find(n);
     if (it == m.fns.end()) throw Refused("call of " + n + " (not a function of this module)");
     Fn &f = *it->second;
@@ -1954,7 +1996,7 @@ int run(const Input &in) {
     m.data[name] = d;
   }
   for (const string &n : order) {
-    if (!live.count(n) || Fn::is_sincos(n)) continue;
+    if (!live.count(n)) continue;
     auto f = std::make_unique<Fn>(m, *by_name[n]);
     f->kernel = std::find(roots.begin(), roots.end(), n) != roots.end();
     m.fns[n] = std::move(f);

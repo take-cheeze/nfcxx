@@ -24,13 +24,14 @@ How the model of CUDA maps:
 - A device pointer is a buffer's GPU address. Buffers are shared memory, so a copy is a `memmove` after the GPU is done.
 - Each launch is a command buffer of its own, committed at once, on one queue.
 - Products and sums are not contracted.
-- `sinf` and `cosf` are Metal's. In device code they are otherwise a function in `double`, so their last bits can differ from
-  nvcc's.
+- `sinf` and `cosf` are Metal's (`__NFCXX_METAL__` is defined in device code). On other targets they are a function in
+  `double` with nvcc's bits; here the last bits can differ.
 
 ## Limits
 
 - **`double` is refused**: Metal has none. A file with one kernel that uses it does not build.
-- 64-bit atomic operations are refused.
+- 64-bit atomic operations are refused, except an and, or or xor whose old value is not read: those are two 32-bit ones,
+  so another thread can see one half changed before the other.
 - A float atomic add on shared memory is a loop of compare and swap.
 - A threadgroup has at most 1024 threads and 32 KB of shared memory.
 - Not supported: cooperative launches, `printf` in a kernel, function pointers, and inline PTX beyond what the Vulkan target takes.
@@ -45,12 +46,10 @@ How the model of CUDA maps:
 ## InstantGS
 
 Upstream InstantGS (jonggul2/InstantGS at e2a14b9) was compiled file by file, and its kernels' shaders compiled on an M4,
-without running anything. 10 of the 13 device files of the trainer build (the viewer's was not tried). The others:
+without running anything (`tests/cuda/metal/instantgs.sh`, which CI runs). 11 of the 13 device files of the trainer build (the viewer's was not tried). The others:
 
 - `rasterizer/binning.cu`: a lookback over blocks in 64-bit words (`atomicExch`), and `double` in `imageTileSplitPlan`
   (`rasterizer/kernels.h`). Apple's GPUs also promise no forward progress between threadgroups, which a lookback's wait needs.
-- `training/densification/densification_kernels.cu`: `atomicOr` of 1 on a 64-bit flag. With a 32-bit one its 25 kernels
-  compile.
 - `common/radix_sort.cu`: CUB's onesweep agents, refused on every target.
 
 The Vulkan port of InstantGS has a sort without lookback and its own host side (PyTorch on a `PrivateUse1` device); it has not

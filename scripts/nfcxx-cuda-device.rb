@@ -955,7 +955,8 @@ class CudaDevicePlan
   def occupancy = env("NFCXX_CUDA_OCCUPANCY", "1")
   def nsw_opts = nsw == "1" && !one_image? ? ["--nsw"] : []
   # the device pass's macro of -use_fast_math, as nvcc defines it: the prelude's sinf and cosf are then approximate
-  def fast_math_defs = fast_math == "1" ? ["-D__USE_FAST_MATH__"] : []
+  # the device unit's macros of the options and the target (__NFCXX_METAL__: cuda-rewrite's sinf and cosf without double)
+  def fast_math_defs = [("-D__USE_FAST_MATH__" if fast_math == "1"), ("-D__NFCXX_METAL__" if metal?)].compact
   def struct_slots = @struct_slots || env("NFCXX_STRUCT_SLOTS", "1")
 
   # ir_opt_device: the IR passes on the device IR in place; NFCXX_KEEP_DEVICE_IR keeps copies before (.pre) and after (.post).
