@@ -34,5 +34,7 @@ extern "C" void k(int *out, int n) {
   if (i >= n) return;
   int x = i & 15;
   Sum s = sum_to(x);
-  out[i] = fib(x) * 100000 + even(x) * 10000 + s.count * 100 + s.total;
+  // a choice between comparisons: the front end gives it an int and sets bools into it
+  int less = (x & 1) ? (unsigned)(x - 4) < 5u : x - 4 < 5;
+  out[i] = less * 100000000 + fib(x) * 100000 + even(x) * 10000 + s.count * 100 + s.total;
 }

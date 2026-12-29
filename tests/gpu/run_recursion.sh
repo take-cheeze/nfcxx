@@ -38,6 +38,16 @@ if run "$out/recursion.ptx" > "$out/got" && diff -q "$out/want" "$out/got" >/dev
 else
   diff "$out/want" "$out/got" | head; echo "recursion: FAIL"; fail=1
 fi
+# The same after the IR passes: they must not inline one function of a cycle into another (without that, a recursive
+# descent parser's IR grows without bound), so even still calls odd and not itself.
+ruby "$root/scripts/pathb-ir-opt.rb" --inline --sroa --device-module "$out/recursion.ir" > "$out/opt.ir"
+even=$(grep '^(function "even"' "$out/opt.ir")
+"$root/build/pathb-ptx-emit" --emit --kernel=k "$out/opt.ir" > "$out/opt.ptx"
+if grep -q '&"odd"' <<<"$even" && ! grep -q '&"even"' <<<"$even" && run "$out/opt.ptx" | diff -q "$out/want" - >/dev/null; then
+  echo "after the IR passes: ok"
+else
+  echo "after the IR passes: FAIL"; fail=1
+fi
 # a mutant (fib's second call takes x - 1) must be caught
 sed 's/sub\.s32 \(%r[0-9]*\), \(%r[0-9]*\), 2;/sub.s32 \1, \2, 1;/' "$out/recursion.ptx" > "$out/mut.ptx"
 if cmp -s "$out/recursion.ptx" "$out/mut.ptx"; then echo "mutant: FAIL (nothing changed)"; fail=1

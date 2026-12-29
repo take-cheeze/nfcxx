@@ -2024,6 +2024,11 @@ void Fn::stmt(const Node &s) {
     if (g_addr_space && it->second.ty.kind == "ptr" && addr_space(at(s, 1).text) == 'S')
       emit("mov.b32 " + stable_twin(at(s, 1).text) + ", " + shared_twin_of(at(s, 2)) + ";");
     Operand o = operand(at(s, 2));
+    // the front end types `c ? x < y : x > y` as int and sets each comparison into it: 0 or 1
+    if (o.ty.is_bool && it->second.ty.kind == "int" && !it->second.ty.is_bool && reg_class(it->second.ty) == "r") {
+      emit("selp.u32 " + it->second.ptx + ", 1, 0, " + reg_of(o.text, o.ty) + ";");
+      return;
+    }
     expect(it->second.ty, o.ty);
     // a bool register is a predicate: its value is copied as a predicate (operand gives one for a bool)
     if (reg_class(it->second.ty) == "p") {

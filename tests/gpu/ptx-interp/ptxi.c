@@ -108,7 +108,7 @@
  * byte-array parameters (.param .align A .b8 NAME[N], in a function's header, a call's block, or a result
  * "(.param .align A .b8 func_retval0[N])": their bytes live in the thread's frame, ld.param and st.param of
  * [NAME+OFF] move them, and call copies them by value, as nvcc's struct parameters),
- * mov, cvta, add, sub, mul.lo / mul.wide, mad.lo, shl, and, or, setp, bra, ret, predicates
+ * mov, cvta, add, sub, mul.lo / mul.wide, mad.lo, shl, and, or, selp, setp, bra, ret, predicates
  * module-scope ".global .align A .b8 NAME[N]" and .const objects with their initial bytes (each a buffer of its own; mov and cvta take
  * their address),
  * (@%p, @!%p), atom, red, bar.sync, and the special registers %tid, %ntid, %ctaid, %nctaid (x, y, z).
@@ -190,7 +190,7 @@ enum {
 };
 enum {
   OP_LD, OP_ST, OP_MOV, OP_CVTA, OP_ADD, OP_SUB, OP_MUL, OP_MAD,
-  OP_SHL, OP_SHR, OP_AND, OP_OR, OP_SETP, OP_BRA, OP_RET, OP_CALL, OP_CVT,
+  OP_SHL, OP_SHR, OP_AND, OP_OR, OP_SELP, OP_SETP, OP_BRA, OP_RET, OP_CALL, OP_CVT,
   OP_ATOM, OP_RED, OP_BAR
 };
 enum { AOP_NONE, AOP_ADD, AOP_EXCH };
@@ -572,7 +572,7 @@ static void add_inst(char *stmt) {
     return;
   }
   static const char *known[] = {"ld", "st", "mov", "cvta", "add", "sub", "mul", "mad",
-                                "shl", "shr", "and", "or", "setp", "bra", "ret", "cvt", "atom", "red", "bar"};
+                                "shl", "shr", "and", "or", "selp", "setp", "bra", "ret", "cvt", "atom", "red", "bar"};
   int is_known = 0;
   for (int k = 0; k < (int)(sizeof known / sizeof known[0]); k++)
     if (!strcmp(op, known[k])) is_known = 1;
@@ -647,6 +647,9 @@ static void add_inst(char *stmt) {
   } else if (!strcmp(op, "or")) {
     in.op = OP_OR;
     want = 3;
+  } else if (!strcmp(op, "selp")) {
+    in.op = OP_SELP; /* selp.T d, a, b, p: a where the predicate is set, else b */
+    want = 4;
   } else if (!strcmp(op, "setp")) {
     in.op = OP_SETP;
     want = 3;
@@ -1801,6 +1804,9 @@ static void step(Thread *t) {
       break;
     case OP_OR:
       r[in->a[0].idx] = canon(in->ty, a | b);
+      break;
+    case OP_SELP:
+      r[in->a[0].idx] = canon(in->ty, c ? a : b);
       break;
     case OP_SETP: {
       int res = 0;
