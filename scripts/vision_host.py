@@ -23,6 +23,7 @@ FLAGS = ["-O3", "-march=native", "-mprefer-vector-width=512", "-fopenmp"]
 # host_image.rb refuses floats that may be infinite and a division by what may be 0, so there are no NaNs, and the sign of a zero
 # cannot reach a pixel. Said to gcc, fminf and fmaxf are one operation; as branches they keep it from making vectors
 FLOATS = ["-ffp-contract=off", "-fno-math-errno", "-fno-trapping-math", "-fno-signed-zeros", "-ffinite-math-only"]
+EXACT = ["-ffp-contract=off", "-fno-math-errno", "-fno-trapping-math"]
 
 
 # gcc takes no gathers for Intel's processors before Sapphire Rapids, whose microcode against Downfall made them slow. The loops that read computed places
@@ -39,12 +40,18 @@ def gathers(cc):
     return [] if got.returncode or got.stderr else [GATHERS]
 
 
+def _floats(value):
+    return value.type.tensor_type.elem_type == 1  # TensorProto.FLOAT
+
+
 def render(model):
     """The C program for a model of standard operators, or ValueError with what is not supported."""
+    # float frames (scripts/vision_ffmpeg_float.py) have a generator of their own
+    script = "host_float.rb" if any(_floats(v) for v in model.graph.input) else "host_image.rb"
     with tempfile.NamedTemporaryFile(suffix=".onnx") as f:
         f.write(model.SerializeToString())
         f.flush()
-        got = subprocess.run([os.environ.get("RUBY", "ruby"), os.path.join(HERE, "uopgen/targets/host_image.rb"), f.name],
+        got = subprocess.run([os.environ.get("RUBY", "ruby"), os.path.join(HERE, "uopgen/targets", script), f.name],
                              capture_output=True, text=True)
     if got.returncode:
         raise ValueError(got.stderr.strip())
@@ -59,7 +66,9 @@ def build(source, out, flags=None):
     cc = os.environ.get("CC", "cc")
     if "-march=native" in flags:
         flags = [*flags, *gathers(cc)]
-    subprocess.run([cc, "-std=gnu11", *flags, *FLOATS, "-shared", "-fPIC", "-x", "c", "-", "-o", out],
+    # float frames may hold NaNs, infinities and negative zeros, which the others of FLOATS say there are not
+    floats = EXACT if source.startswith("// float image") else FLOATS
+    subprocess.run([cc, "-std=gnu11", *flags, *floats, "-shared", "-fPIC", "-x", "c", "-", "-o", out],
                    input=source, text=True, check=True)
 
 
@@ -80,6 +89,7 @@ class load:  # noqa: N801
             d = tuple(d.dim_value for d in v.type.tensor_type.shape.dim)
             return d[2:] if d[1] == 1 and not (v.name in colours and d[3] in (3, 4)) else d[1:]
         const = {t.name for t in model.graph.initializer}
+        self.dtype = np.float32 if any(_floats(v) for v in model.graph.input) else np.uint8
         self.inputs = [size(v) for v in model.graph.input if v.name not in const]
         self.outputs = [size(v) for v in model.graph.output]
         with tempfile.TemporaryDirectory() as d:
@@ -101,12 +111,12 @@ class load:  # noqa: N801
         return t
 
     def __call__(self, *images, out=None):
-        if [i.shape for i in images] != self.inputs or any(i.dtype != np.uint8 for i in images):
-            raise ValueError(f"the model takes uint8 images of the sizes {self.inputs}")
+        if [i.shape for i in images] != self.inputs or any(i.dtype != self.dtype for i in images):
+            raise ValueError(f"the model takes {self.dtype.__name__} images of the sizes {self.inputs}")
         images = [np.ascontiguousarray(i) for i in images]
-        outs = [np.empty(s, np.uint8) for s in self.outputs] if out is None else out
-        if [(o.shape, o.dtype, o.flags.c_contiguous) for o in outs] != [(s, np.uint8, True) for s in self.outputs]:
-            raise ValueError(f"the results are contiguous uint8 images of the sizes {self.outputs}")
+        outs = [np.empty(s, self.dtype) for s in self.outputs] if out is None else out
+        if [(o.shape, o.dtype, o.flags.c_contiguous) for o in outs] != [(s, self.dtype, True) for s in self.outputs]:
+            raise ValueError(f"the results are contiguous {self.dtype.__name__} images of the sizes {self.outputs}")
         self.lib.image_run(self.plan, (ctypes.c_void_p * len(images))(*(i.ctypes.data for i in images)),
                            (ctypes.c_void_p * len(outs))(*(o.ctypes.data for o in outs)))
         return outs[0] if len(outs) == 1 else tuple(outs)

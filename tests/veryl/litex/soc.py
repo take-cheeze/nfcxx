@@ -79,7 +79,31 @@ else:
     refuses = wishbone.Interface(data_width=32, address_width=32, addressing="word") # LiteX acknowledges where there is nothing
     soc.comb += refuses.err.eq(refuses.cyc & refuses.stb)
     soc.bus.add_slave("refuses", refuses, SoCRegion(origin=0x50000000, size=0x1000, cached=False))
-for name in {"lite": ["cpu_bus1"], "minimal": ["cpu_bus0", "cpu_bus1"]}.get(variant, []):
+harts = int(os.environ.get("HARTS", "1"))
+if harts == 2:
+    # A second VexRiscv of the same variant (without caches, as `minimal`, so that the two see one memory), for harts.cpp: held in
+    # reset until csr harts_run is written, it starts 4 KiB below the end of the 8 MiB of SDRAM. harts_lock is a lock of one
+    # bit: a read takes it and says whether it was held already, a write of 0 gives it back.
+    from litex.gen import LiteXModule
+    from litex.soc.cores.cpu.vexriscv.core import VexRiscv
+    from litex.soc.interconnect.csr import CSR, CSRStorage
+
+    class Harts(LiteXModule):
+        def __init__(self):
+            self.run = CSRStorage(1)
+            self.lock = CSR(1)
+            held = Signal()
+            self.comb += self.lock.w.eq(held)
+            self.sync += If(self.lock.re, held.eq(self.lock.r)).Elif(self.lock.we, held.eq(1))
+
+    soc.harts = Harts()
+    soc.cpu1 = VexRiscv(soc.platform, variant)
+    soc.cpu1.set_reset_address(0x407ff000)
+    soc.comb += soc.cpu1.reset.eq(~soc.harts.run.storage)
+    soc.bus.add_master(name="cpu1_bus0", master=soc.cpu1.ibus)
+    soc.bus.add_master(name="cpu1_bus1", master=soc.cpu1.dbus)
+registered = {"lite": ["cpu_bus1"], "minimal": ["cpu_bus0", "cpu_bus1"]}.get(variant, [])
+for name in registered + (["cpu1_bus0", "cpu1_bus1"] if harts == 2 else []):
     # Without a data cache the bus's answer goes through the CPU to its next fetch in the same cycle, 17 to 19 ns with the bus's grant and
     # decoder before it. Here it is a cycle later, from registers. The minimal CPU has no cache for its instructions either, whose bus is the first.
     cpu, slow = soc.bus.masters[name], wishbone.Interface(data_width=32, address_width=32, addressing="word")

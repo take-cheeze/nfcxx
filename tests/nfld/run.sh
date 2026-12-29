@@ -7,7 +7,7 @@ set -u
 here=$(cd "$(dirname "$0")" && pwd -P); repo=$(cd "$here/../.." && pwd -P)
 case "$(uname -sm)" in "Linux x86_64" | "Linux aarch64") ;; *) echo "nfld: skipped (Linux x86-64 and arm64 only)"; exit 0 ;; esac
 . "$here/lib.sh"
-# the options' tests, those of what GNU ld does and the linker scripts' at the same time (options.sh, gnu.sh, script.sh, riscv.sh, compress.sh, emit.sh)
+# the options' tests, those of what GNU ld does and the linker scripts' at the same time (options.sh, gnu.sh, script.sh, riscv.sh, compress.sh, emit.sh, mold-options.sh)
 bash "$here/options.sh" > options.log 2>&1 & options=$!
 bash "$here/gnu.sh" > gnu.log 2>&1 & gnu=$!
 own=""; if [ "$arch" = aarch64 ]; then bash "$here/aarch64.sh" > own.log 2>&1 & own=$!; fi # (what is AArch64's only)
@@ -15,6 +15,7 @@ bash "$here/script.sh" > script.log 2>&1 & script=$!
 bash "$here/riscv.sh" > riscv.log 2>&1 & riscv=$!
 bash "$here/compress.sh" > compress.log 2>&1 & compress=$!
 bash "$here/emit.sh" > emit.log 2>&1 & emit=$!
+bash "$here/mold-options.sh" > mold.log 2>&1 & mold=$!
 
 compilers=(g++); command -v clang++ > /dev/null && compilers+=(clang++)
 for cxx in "${compilers[@]}"; do
@@ -177,5 +178,7 @@ wait $compress; rc=$?; cat compress.log
 [ $rc = 0 ] || bad "compress.sh"
 wait $emit; rc=$?; cat emit.log
 [ $rc = 0 ] || bad "emit.sh"
+wait $mold; rc=$?; cat mold.log
+[ $rc = 0 ] || bad "mold-options.sh"
 echo "nfld: $pass passed, $fail failed"
 [ "$fail" = 0 ]

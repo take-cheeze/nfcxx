@@ -71,6 +71,13 @@ for r in "${requests[@]}"; do
   IFS=/ read -r -a args <<< "$r"
   "$root/lean/.lake/build/bin/vision_onnx" "${args[@]}"
 done > "$work/want"
+# Lean's build against answers written down (as in tests/lean-pathb/arith/run.sh): a wrong edit of Vision/Text.lean
+# changes Lean's build and nfcxx's alike. After a change that is meant: cp the file this names over cases.want.
+if ! cmp -s "$work/want" "$here/cases.want"; then
+  diff "$here/cases.want" "$work/want" | head -n 12
+  cp "$work/want" "${TMPDIR:-/tmp}/vision-cases.want"
+  echo "FAIL: Lean's build answers differently from cases.want (the answers now: ${TMPDIR:-/tmp}/vision-cases.want)"; fail=1
+fi
 
 export LEANPATHB_SKIP_LAKE=1 LEANPATHB_GMP=0 QBE="$qbe"
 printf 'import Vision\n' > "$work/Entry.lean"

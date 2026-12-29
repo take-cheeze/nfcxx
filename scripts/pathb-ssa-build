@@ -1396,6 +1396,7 @@ Qbe.got_extern = Qbe.darwin || Qbe.aarch64 || Qbe.win64 || rv64
 # Where a plain load is no acquire and a plain store no release
 Qbe.weak_order = arm64_target?(qbe_target) || rv64
 Qbe.xadd = Qbe.cmpxchg = Qbe.jtab = true
+Qbe.memcpy_max = 64 if qbe_target.start_with?("amd64_")
 
 file = args.first
 # A 32-bit module (the front end's --target=linux_i686: its layout has (pointer 4)) goes to QBE's i386 targets: pointers are of class w

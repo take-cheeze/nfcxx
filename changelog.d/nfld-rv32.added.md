@@ -1,0 +1,1 @@
+- nfld links static rv32 (ELF32 RISC-V) programs.

@@ -1,1 +1,2 @@
 - `memcpy` of up to 16 constant bytes is inlined on x86-64 as on csky.
+- On x86-64 the limit is 64 bytes (`tests/cases/memcpy_constant_sizes.cpp`).

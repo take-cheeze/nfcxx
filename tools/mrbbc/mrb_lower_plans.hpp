@@ -3191,8 +3191,8 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
         f[insns[i - 1].args.at(1)] = g_cf_answer.at(sname);
       // (METHOD_MISSING: a receiver that answers no method of the name may give anything, whatever the one method of it returns)
       if (!has_blk && !sname.empty() && (no_mm || (g_flow.on && !flow_mm_reach(*g_flow_sh, recv_k, sname)))) {
-        if (ty_is_inst(recv_k)) {
-          const int cid = (recv_k - kTyObj) / 2;
+        const int cid = ty_is_inst(recv_k) ? (recv_k - kTyObj) / 2 : ty_is_inst_x(recv_k) ? inst_x_id(recv_k) : -1;
+        if (cid >= 0) {
           const auto cr = g_class_ret_fact.find({cid, sname});
           if (cr != g_class_ret_fact.end() && cr->second != kTyNone) f[a] = cr->second;
         }
@@ -4171,6 +4171,8 @@ bool block_returns(const mrb::Irep &body) {
 // - g_const_val_pool: bare constants assigned by OP_SETCONST whose sites all agree on a TyK.
 // - g_ivar_pool: (class_id, ivar) pairs assured by initialize before self escapes and whose SETIVs all agree on a TyK.
 // - g_unique_ret_fact / g_class_ret_fact: return TyK of direct-resolvable program methods.
+int flow_owner(const Shared &sh, int m);
+
 void class_pools_prepare(Shared &sh, const mrb::Irep &root) {
   g_flow_sh = &sh;  // (type_facts_raw asks it of freeze)
   g_ivar_pool.clear();
@@ -4231,7 +4233,6 @@ void class_pools_prepare(Shared &sh, const mrb::Irep &root) {
   }
 
   bool ivar_safe = sh.dyn_writer < 0 && sh.native_names.count("instance_variable_set") == 0 &&
-                   sh.native_names.count("instance_variable_get") == 0 &&
                    sh.native_names.count("remove_instance_variable") == 0;
   std::set<std::string> blacklisted_ivars;
   for (const auto &acc : sh.accessors) {
@@ -4256,7 +4257,7 @@ void class_pools_prepare(Shared &sh, const mrb::Irep &root) {
         if (g_self_fact.count(irep) == 0) blacklisted_ivars.insert(sym_at(*irep, in.args.at(1), in.pc));
       } else if (is_send(in.op) && in.args.at(1) < irep->syms.size()) {
         const std::string sname = sym_at(*irep, in.args.at(1), in.pc);
-        if (sname == "instance_variable_set" || sname == "instance_variable_get" || sname == "remove_instance_variable")
+        if (sname == "instance_variable_set" || sname == "remove_instance_variable")
           ivar_safe = false;
       }
     }
@@ -4309,7 +4310,7 @@ void class_pools_prepare(Shared &sh, const mrb::Irep &root) {
   scratch.static_mixins = sh.static_mixins;
   direct_static_prepare(scratch, root);
 
-  for (int iter = 0; iter < 3; ++iter) {
+  for (int iter = 0; iter < 6; ++iter) {
     // 1. Constant value pools
     std::map<std::string, int> next_consts;
     std::set<std::string> bad_consts;
@@ -4490,6 +4491,40 @@ void class_pools_prepare(Shared &sh, const mrb::Irep &root) {
       }
       return true;
     };
+    auto join_class_ret = [&](std::set<std::pair<int, std::string>> &bad, int cid, const std::string &mname, int ty) {
+      const auto key = std::make_pair(cid, mname);
+      if (bad.count(key) != 0) return;
+      if (ty == kTyNone) {
+        bad.insert(key);
+        next_class_ret.erase(key);
+        return;
+      }
+      const auto cur = next_class_ret.find(key);
+      if (cur == next_class_ret.end()) {
+        next_class_ret[key] = ty;
+      } else {
+        const int j = ty_join(cur->second, ty);
+        if (j == kTyNone) {
+          bad.insert(key);
+          next_class_ret.erase(key);
+        } else {
+          cur->second = j;
+        }
+      }
+    };
+    auto reader_ret_ty = [&](int id, int &out_cid) -> int {
+      const auto acc = sh.accessors.find(id);
+      if (acc == sh.accessors.end() || acc->second.second) return kTyNone;
+      const int cid = flow_owner(sh, id);
+      if (cid < 0 || static_cast<std::size_t>(cid) >= g_fact_classes.size()) return kTyNone;
+      const std::string &scope = g_fact_classes[static_cast<std::size_t>(cid)];
+      if (has_subclass.count(scope) != 0 || g_prepends.count(scope) != 0) return kTyNone;
+      const auto iv = next_ivars.find({cid, acc->second.first});
+      if (iv == next_ivars.end() || iv->second == kTyNone) return kTyNone;
+      out_cid = cid;
+      return iv->second;
+    };
+    std::set<std::pair<int, std::string>> bad_class_ret;
     for (const auto &[name, ids] : sh.methods_named) {
       if (ids.size() == 1 && plain_ret_name(name)) {
         const int id = ids[0];
@@ -4497,6 +4532,18 @@ void class_pools_prepare(Shared &sh, const mrb::Irep &root) {
           const mrb::Irep *b = sh.methods[static_cast<std::size_t>(id - g_method_base)];
           const auto it = body_ret.find(b);
           if (it != body_ret.end()) next_unique_ret[name] = it->second;
+          else {
+            int cid = -1;
+            const int rty = reader_ret_ty(id, cid);
+            if (rty != kTyNone) next_unique_ret[name] = rty;
+          }
+        }
+      }
+      if (!g_subclass_unknown && sh.dm_id < 0 && sh.top.count(name) == 0 && plain_ret_name(name)) {
+        for (const int id : ids) {
+          int cid = -1;
+          const int rty = reader_ret_ty(id, cid);
+          if (rty != kTyNone) join_class_ret(bad_class_ret, cid, name, rty);
         }
       }
     }
@@ -4506,15 +4553,12 @@ void class_pools_prepare(Shared &sh, const mrb::Irep &root) {
         const auto mn = sh.method_names.find(body);
         if (mn == sh.method_names.end()) continue;
         const std::string &mname = mn->second;
-        if (mruby_builtin_name(mname) || sh.native_names.count(mname) != 0 || sh.direct_no_bind.count(mname) != 0 ||
-            sh.dm_id >= 0 || sh.dyn_reader >= 0 || sh.dyn_writer >= 0 || sh.top.count(mname) != 0)
-          continue;
-        const auto it = body_ret.find(body);
-        if (it == body_ret.end()) continue;
+        if (!plain_ret_name(mname) || sh.dm_id >= 0 || sh.top.count(mname) != 0) continue;
         const int cid = (g_self_fact.at(body) - kTyObj) / 2;
         const std::string &scope = g_fact_classes.at(static_cast<std::size_t>(cid));
-        if (has_subclass.count(scope) != 0 || sh.methods_named[mname].size() != 1) continue;
-        next_class_ret[{cid, mname}] = it->second;
+        if (has_subclass.count(scope) != 0 || g_prepends.count(scope) != 0) continue;
+        const auto it = body_ret.find(body);
+        join_class_ret(bad_class_ret, cid, mname, it == body_ret.end() ? static_cast<int>(kTyNone) : it->second);
       }
     }
 

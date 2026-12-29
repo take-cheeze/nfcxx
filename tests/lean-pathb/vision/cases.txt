@@ -1,4 +1,6 @@
 64 48/negate
+64 48/hflip
+33 65/vflip
 64 48
 70 40/hflip/negate/vflip/hflip/negate/transpose/transpose
 70 40/cv.gaussian 3/cv.gaussian 5/cv.blur 2

@@ -71,6 +71,12 @@ it is used as a long is extended with zeros (`find` with a class).
 Two `and`s with constants are one. A value that can have only one bit set (`x & 4`) and is compared with that bit is compared with 0
 instead, which the selection takes as a `test` of the bit and a jump: the tests of tags and flags have this form.
 
+The count of the zero bits below the lowest one that is set arrives as the sum of the bits of `~x & (x - 1)` where the front end has
+no instruction for it (`__builtin_ctz` in C++: 20 instructions and four constants of 64 bits). On x86-64 `bitscans` (`opt.cpp`) makes
+it `bsf` and a `cmov` that gives the width for 0, as the sum does; value numbering drops the `cmov` behind a branch that tested the
+value against 0 (a `select` whose condition a branch decided is its operand). The sum of the bits of any other value stays, and so do
+the parts of the sum that something else reads (`tests/pathb-cg/cases/bit-sum-scan.ssa`).
+
 `%r11` and `%xmm15` are never allocated. A cycle of moves holds one value in one of them; moves between two slots of the same cycle
 go through the other.
 
@@ -124,7 +130,9 @@ alias). Stores to an object that nothing reads go.
 - A load of a part of a wider value that was stored takes its bits (a shift and an extension). When the wide value is a copy of a structure
   one of whose fields was stored last, it takes that field's value. A copy (`blit`) passes on what is known of its source, and one of 1, 2, 4
   or 8 bytes is a load and a store from the start (`copies` in `promote.cpp`; not with 32-bit registers).
-- A copy of 16 to 64 bytes that were stored 8 bytes or less at a time reads them so too, not 16 at once (`Opt::parts`).
+- A copy of 16 to 64 bytes that were stored 8 bytes or less at a time reads them so too, not 16 at once (`Opt::parts`). A store of 16 bytes where
+  the copy reads 16 is no such part: a vector that is passed by value goes to the stack whole, and its callee reads it whole (two stores
+  of 8 under a load of 16 cost scept:re's scanners a fifth of their time).
 - A branch on a condition that a branch before it has decided goes (`Opt::known`).
 
 These matter beyond the instructions they save. A processor cannot forward two stores to one load: the load waits until both are in the
@@ -326,6 +334,16 @@ dependency files with its preprocessor.
   They need the toolchain's `libgcc` for the arch and ABI, and take their own copy of what they call from it: gcc's quad routines
   are wrong with other integer helpers linked ahead of them, as a LiteX firmware links its `compiler-rt` (gcc's own code there still
   wants `-lgcc` first).
+- Several harts: build with the A extension (`-march=rv32imac`, or the rv32f and rv32d defaults). The runtime's lock is then a
+  word that the harts take in turn as well as the interrupt mask, and function-local statics are made once
+  (`be/nfcxx_guard32.c`). Harts that share memory without A define `__nfcxx_atomic_lock` and `__nfcxx_atomic_unlock` themselves.
+  A program's startup gives each hart a stack and a thread-local block (`tp`): `tests/pathb-cg/rv32/smp` does so on qemu's virt
+  machine. Exceptions and the C library's own locks on several harts are not looked at.
+- On the board, `HARTS=2 CHECKS=1 NFCXX=1 CPU_VARIANT=minimal CLOCK=27 tests/veryl/litex/run.sh` adds a second CPU without
+  caches and a one-bit lock to the SoC and runs `harts.cpp`, which has its own lock functions and, with `NFCXX_RV32_GUARDS`,
+  the guards of local statics. A dual-core VexRiscv SMP (coherent caches, the A extension) does not fit the chip: nextpnr
+  finds no placement with the L2 cache off and TLBs of 2 entries, at 83 % of the LUTs and 363 blocks of LUT RAM.
+- Atomic loads that are not relaxed call the runtime, which fences.
 - `CHECKS=1 NFCXX=1 tests/veryl/litex/run.sh` runs `features.cpp` on a Tang Nano 20K: atomics against a timer interrupt, `long
   double` and float arithmetic. With `CPU_TYPE=femtorv CPU_VARIANT=petitbateau` the CPU has an FPU for `float`, which rounds
   toward zero and whose division is not exactly rounded: the test has gcc's answers there.
@@ -343,6 +361,9 @@ the drivers' too when the front end is built. The compiler has to have newlib an
 with xPack's toolchain (`.github/workflows/rv32.yml`).
 
 ## Loops of vectors
+
+(`vval.cpp` is another thing: the C++ front end's GNU vectors, whose plain operations arrive as calls of helpers and become `Vec` instructions on
+values before `promote`; [pathb-vectors.md](pathb-vectors.md), "Plain operations as instructions".)
 
 `-V` (the driver's default) turns `vec.cpp` on: a counted loop that works on elements of arrays gets a loop of 16-byte vectors (SSE2) in
 front of it, and the scalar loop does what is left. The head of the file has the blocks. Different from QBE's `vec.c`:

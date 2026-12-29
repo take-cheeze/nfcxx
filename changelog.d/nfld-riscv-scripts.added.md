@@ -1,0 +1,1 @@
+- nfld takes linker scripts (`-T`) for riscv64 and rv32, reads non-ASCII comments in them, and follows a `PROVIDE` that only another one uses.

@@ -1,6 +1,6 @@
 #!/usr/bin/env ruby
 # nfcxx's ensure_tool (the driver's build of a repo C++ tool on first use, docs/notes/driver-body-port.md): OUT is built by ninja in
-# DIR when it is missing, or older than a source file of DIR (the top-level .c, .cpp, .h, .hpp, .inc and .rb files). The driver runs
+# DIR when it is missing, or older than a source file of DIR (the top-level .c, .cpp, .h, .hpp, .inc, .mm and .rb files). The driver runs
 # in parallel (one process per source file), so the build is serialized by the lock directory OUT.lock: the first run builds, the
 # others wait and find OUT (a wait of 3000 polls of 0.2 s is an error that names the lock). ninja's output goes to standard error;
 # a failed build gives its status. tests/driver-ensure-tool/run.sh checks the port against goldens recorded from the bash function.
@@ -14,7 +14,7 @@ module NfcxxEnsureTool
 
   # find -maxdepth 1 -type f -name '*.c' (and the other extensions), as File.fnmatch? matched them: the name ends with the
   # extension and does not start with a dot (a wildcard does not match a leading dot)
-  EXTENSIONS = %w[.c .cpp .h .hpp .inc .rb].freeze
+  EXTENSIONS = %w[.c .cpp .h .hpp .inc .mm .rb].freeze
   POLLS = 3000
 
   # tool_fresh: OUT is an executable file, and no source of DIR is newer than it

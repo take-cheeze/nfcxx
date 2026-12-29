@@ -566,6 +566,7 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
         ++first;
         --nargs;
       }
+      if (call == "instance_method" || call == "public_instance_method") sh.um_source = true;
       if (in.op == mrb::OP_SENDB && call == "each" && dk == 0 && dn == 0) {
         const std::size_t p = before(insns, i);
         if (p < insns.size() && insns[p].op == mrb::OP_BLOCK && insns[p].args[0] == block_reg(in.args[0], dn, dk)) {
@@ -627,6 +628,8 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
           if (p < insns.size() && insns[p].op == mrb::OP_LAMBDA && insns[p].args[0] == static_cast<unsigned>(in.args[0]) + 2)
             body = &child_at(irep, insns[p].args[1], insns[p].pc);
         }
+        // UM_PLAIN: a body that is a value (no literal lambda) may be an UnboundMethod
+        if (call == "define_method" && nargs == 2 && body == nullptr) sh.dm_value_body = true;
         sh.dm_candidates.emplace_back(&irep, in.pc, body, call);
         std::string mname;
         if (literal_name(irep, insns, i, first, mname)) sh.dm_name_candidates.emplace_back(mname, call);
@@ -662,6 +665,7 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
         }
       }
     }
+    if (g_um_plain && sh.dm_value_body && sh.um_source && !sh.um_plain) sh.um_plain = sh.singleton_alias_dyn = sh.dyn_names = true;
     if (in.op == mrb::OP_TDEF) {
       add_def(in.args[2], in.args[1], in.pc, false);
     } else if (in.op == mrb::OP_SDEF) {
@@ -956,7 +960,8 @@ std::string attr_fn(const Shared &sh, int m) {
 // changed: an f32, an Integer outside the small
 // range, a write to a frozen object, and a value the member does not take as it is.
 constexpr int kPkF32 = 8, kPkF64 = 9, kPkRefPtr = 40;
-constexpr int kGcObj = 5, kObjSlots = 24, kObjSlotBytes = 16, kObjNslot = 16, kClsFam = 68;
+constexpr int kGcObj = 5, kObjIv = 8, kObjSlots = 24, kObjSlotBytes = 16, kObjNslot = 16, kObjHi = 17, kObjOrdered = 18,
+              kClsFam = 68;
 bool ivar_direct_on();
 bool packed_direct(const Shared &sh, int m) {
   const auto it = sh.packed_acc.find(m);
@@ -1297,8 +1302,9 @@ void emit_getiv_direct(Ctx &c, const std::string &ok, const std::string &self, l
   c.line("(label " + done + ")");
 }
 
-// IVAR_DIRECT's SETIV of val into slot j of self, under the guard ok: stored when self is not frozen and the slot is set already (the first set of a
-// variable keeps the object's order, which `call` does).
+// IVAR_DIRECT's SETIV of val into slot j of self, under the guard ok: stored when self is not frozen and either the slot is
+// set already, or (first set in layout order) self is not stack-allocated/tenured, has no overflow IvList, is not ordered,
+// and hi <= j (matching mrbbc_setiv_ic's fast path).
 void emit_setiv_direct(Ctx &c, const std::string &ok, const std::string &self, long j, const std::string &val,
                        const std::string &call) {
   const std::string done = done_label(c), w = wty();
@@ -1313,7 +1319,32 @@ void emit_setiv_direct(Ctx &c, const std::string &ok, const std::string &self, l
   c.line("(if " + frozen + " (then) (else");
   c.line("(let " + old + " " + w + " (load " + w + " " + vp + "))");
   c.line("(let " + un + " bool (eq " + w + " " + old + " " + wconst(12) + "))");
-  c.line("(if " + un + " (then) (else");
+  c.line("(if " + un + " (then");
+  if (j >= 0 && j < 255) {
+    const std::string slm = c.fresh(), slok = c.fresh(), ivp = c.fresh(), iv = c.fresh(), ivok = c.fresh(),
+                      ordp = c.fresh(), ord = c.fresh(), ordok = c.fresh(), hip = c.fresh(), hi = c.fresh(), hiok = c.fresh();
+    // !HDR(o)->stack (bit 5 = 32) && !HDR(o)->listed (bit 6 = 64)
+    c.line("(let " + slm + " unsigned_char (and unsigned_char " + f + " (const unsigned_char 96)))");
+    c.line("(let " + slok + " bool (eq unsigned_char " + slm + " (const unsigned_char 0)))");
+    c.line("(if " + slok + " (then");
+    c.line("(let " + ivp + " (ptr " + w + ") (offset " + o + " " + num(kObjIv) + "))");
+    c.line("(let " + iv + " " + w + " (load " + w + " " + ivp + "))");
+    c.line("(let " + ivok + " bool (eq " + w + " " + iv + " " + wconst(0) + "))");
+    c.line("(if " + ivok + " (then");
+    c.line("(let " + ordp + " (ptr unsigned_char) (offset " + o + " " + num(kObjOrdered) + "))");
+    c.line("(let " + ord + " unsigned_char (load unsigned_char " + ordp + "))");
+    c.line("(let " + ordok + " bool (eq unsigned_char " + ord + " (const unsigned_char 0)))");
+    c.line("(if " + ordok + " (then");
+    c.line("(let " + hip + " (ptr unsigned_char) (offset " + o + " " + num(kObjHi) + "))");
+    c.line("(let " + hi + " unsigned_char (load unsigned_char " + hip + "))");
+    c.line("(let " + hiok + " bool (lt.u unsigned_char " + hi + " (const unsigned_char " + num(j + 1) + ")))");
+    c.line("(if " + hiok + " (then");
+    const std::string vw1 = load_word(c, val);
+    c.line("(store unsigned_char " + hip + " (const unsigned_char " + num(j + 1) + "))");
+    c.line("(store " + w + " " + vp + " " + vw1 + ")");
+    c.line("(goto " + done + ")))))))))");
+  }
+  c.line(") (else");
   const std::string vw = load_word(c, val);
   c.line("(store " + w + " " + vp + " " + vw + ")");
   c.line("(goto " + done + ")))))))");
@@ -5940,10 +5971,26 @@ bool method_bindable(const Shared &sh, int m, long n) {
 // or -1. The name must be the table's alone (no alias, dynamic definition, or native of it), the method a class
 // body's instance method on the scope's chain (the scope itself, or an ancestor: a subclass that overrides the name would add a
 // second method, which refuses this).
+bool pure_mixin_bind_ok(const Shared &sh, const std::string &name) {
+  return sh.direct_pure_mixin_only && sh.module_defined_names.count(name) == 0 &&
+         (!mruby_builtin_name(name) || name == "initialize");
+}
+
+bool method_takes_kw(const Shared &sh, int m, unsigned n, unsigned k) {
+  if (k == 0) return true;
+  if (m < 0 || static_cast<std::size_t>(m) >= sh.methods.size() || sh.accessors.count(m) != 0) return false;
+  const mrb::Irep *body = sh.methods[static_cast<std::size_t>(m)];
+  if (body == nullptr) return false;
+  Params bp;
+  if (!body_params(*body, bp)) return false;
+  const long pos = (bp.kd != 0 || bp.kdict) ? static_cast<long>(n) : static_cast<long>(n) + 1;
+  return arity_takes(*body, pos);
+}
+
 int unique_method_on(const Shared &sh, const std::string &scope, const std::string &name, long n) {
   // A reopened scope defines its methods over time: a call before the reopening body ran must not bind the later def.
   if (g_reopened.count(scope) != 0) return -1;
-  if (sh.direct_disabled || sh.dm_id >= 0 || sh.dyn_reader >= 0 || sh.dyn_writer >= 0) return -1;
+  if ((sh.direct_disabled && !pure_mixin_bind_ok(sh, name)) || sh.dm_id >= 0 || sh.dyn_reader >= 0 || sh.dyn_writer >= 0) return -1;
   if (sh.native_names.count(name) != 0 || sh.direct_no_bind.count(name) != 0) return -1;
   for (const auto &al : sh.aliases) {
     if (al.first == name || al.second == name) return -1;
@@ -5976,7 +6023,7 @@ bool guard_native_free(const Shared &sh, const std::string &cls, const std::stri
 // owner precedes the winning home on scope's chain.
 int chain_method_on(const Shared &sh, const std::string &scope, const std::string &name, long n, bool guard = false,
                     bool allow_native_free = false, bool allow_reopen = false) {
-  if (sh.direct_disabled || sh.dm_id >= 0 || sh.dyn_reader >= 0 || sh.dyn_writer >= 0) return -1;
+  if ((sh.direct_disabled && !pure_mixin_bind_ok(sh, name)) || sh.dm_id >= 0 || sh.dyn_reader >= 0 || sh.dyn_writer >= 0) return -1;
   const bool check_native = !guard && sh.native_names.count(name) != 0;
   if ((check_native && (!allow_native_free || sh.native_owners.empty())) || sh.direct_no_bind.count(name) != 0) return -1;
   for (const auto &al : sh.aliases) {
@@ -6124,12 +6171,13 @@ bool direct_visibility_blocked(const Shared &sh, const std::string &scope, const
   return false;
 }
 
-int recv_direct_target(const Shared &sh, const std::string &scope, const std::string &name, long n) {
+int recv_direct_target(const Shared &sh, const std::string &scope, const std::string &name, long n,
+                       bool allow_reopen = false) {
   if (direct_visibility_blocked(sh, scope, name)) return -1;
   if (name == "new" || name == "method_missing" || name == "respond_to_missing?" || name.rfind("initialize", 0) == 0) return -1;
   const int u = unique_method_on(sh, scope, name, n);
   if (u >= 0) return u;
-  return subclass_uniform_method_on(sh, scope, name, n);
+  return subclass_uniform_method_on(sh, scope, name, n, allow_reopen);
 }
 
 // recv_direct_prepare (--direct-static-sends): the send's binding, for the instruction being lowered (Ctx::recv_pc, new_pc).
@@ -6142,26 +6190,32 @@ void recv_direct_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const Re
   c.new_pc = SIZE_MAX;
   c.new_m = -1;
   c.send_fact = kTyNone;
-  if ((in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0) && !in.args.empty()) {
+  if ((in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0 || in.op == mrb::OP_SENDB) && !in.args.empty()) {
     if (const auto f = facts.find(in.args.at(0)); f != facts.end()) c.send_fact = f->second;
   }
   // A class body (and a block it runs while defining) executes its defs in order: a method defined later in the body
   // does not exist yet at an earlier call there, so no direct bind (rterr/cls_before_def). In the main body the
-  // constant load itself fails first when the class is not yet defined; in a method body the class is complete.
-  if (c.kind == Kind::Class || c.kind == Kind::Block) return;
+  // constant load itself fails first when the class is not yet defined; in a method body (and blocks inside one) the class is complete.
+  if (c.kind == Kind::Class) return;
+  if (c.kind == Kind::Block) {
+    const auto f = sh.frame_owner.find(&c.irep);
+    if (f == sh.frame_owner.end() || sh.method_ids.count(f->second) == 0) return;
+  }
   if (!g_direct_static_sends || g_module_mode || (in.op != mrb::OP_SEND && in.op != mrb::OP_SEND0)) return;
   const bool zero = in.op == mrb::OP_SEND0;
   const unsigned n = zero ? 0 : in.args.at(2) & 0x0f, k = zero ? 0 : in.args.at(2) >> 4;
-  if (n >= 15 || k != 0 || in.args.at(1) >= c.irep.syms.size()) return;
+  if (n >= 15 || k >= 15 || in.args.at(1) >= c.irep.syms.size()) return;
   const auto rf = facts.find(in.args.at(0));
   if (rf == facts.end()) return;
   const std::string name = sym_at(c.irep, in.args.at(1), in.pc);
+  const long arity_n = k == 0 ? static_cast<long>(n) : -1L;
+  const bool allow_reopen = c.kind != Kind::Main;
   if (name == "new" && ty_is_cls(rf->second)) {
     if (!g_new_safe) return;
     const std::string &scope = g_fact_classes.at(static_cast<std::size_t>((rf->second - kTyObj - 1) / 2));
-    int m = unique_method_on(sh, scope, "initialize", n);
-    if (m < 0) m = chain_method_on(sh, scope, "initialize", n);
-    if (m < 0) return;
+    int m = unique_method_on(sh, scope, "initialize", arity_n);
+    if (m < 0) m = chain_method_on(sh, scope, "initialize", arity_n, false, false, allow_reopen);
+    if (m < 0 || !method_takes_kw(sh, m, n, k)) return;
     c.new_pc = in.pc;
     c.new_m = m;
     return;
@@ -6175,16 +6229,16 @@ void recv_direct_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const Re
     if (id < 0 || static_cast<std::size_t>(id) >= g_fact_classes.size()) return;
     const std::string &scope = g_fact_classes[static_cast<std::size_t>(id)];
     if (direct_visibility_blocked(sh, scope, name)) return;
-    const int m = chain_method_on(sh, scope, name, n);
-    if (m < 0) return;
+    const int m = chain_method_on(sh, scope, name, arity_n, false, !sh.native_owners.empty(), allow_reopen);
+    if (m < 0 || !method_takes_kw(sh, m, n, k)) return;
     c.recv_pc = in.pc;
     c.recv_m = m;
     return;
   }
   if (!ty_is_inst(rf->second)) return;
   const std::string &scope = g_fact_classes.at(static_cast<std::size_t>((rf->second - kTyObj) / 2));
-  const int m = recv_direct_target(sh, scope, name, n);
-  if (m < 0) return;
+  const int m = recv_direct_target(sh, scope, name, arity_n, allow_reopen);
+  if (m < 0 || !method_takes_kw(sh, m, n, k)) return;
   c.recv_pc = in.pc;
   c.recv_m = m;
 }
@@ -7126,9 +7180,31 @@ int predicted_self_target(const Shared &sh, const Ctx &c, const std::string &nam
     all.insert(m);
     if (caller != sh.lexical.end() && !caller->second.empty() && method_home_raw(sh, m) == caller->second) own.insert(m);
   }
-  const std::set<int> &pick = all.size() == 1 ? all : own;
+  // ATTR_LINK: in a class the link gives the attribute, with no def of the name of its own, the one method of the name that a
+  // block defines (a class_eval or module_eval block's def: Rails compiles each attribute method once into a shared module and
+  // gives it to every model by define_method of its UnboundMethod, which UM_PLAIN makes an entry of this number)
+  std::set<int> linked;
+  if (own.empty() && sh.um_plain && caller != sh.lexical.end()) {
+    const auto cls = g_attr_link.classes.find(caller->second);
+    const bool writer = !name.empty() && name.back() == '=';
+    const std::string attr = writer ? name.substr(0, name.size() - 1) : name;
+    const std::string &mark = writer ? g_attr_link.writer : g_attr_link.reader;
+    if (cls != g_attr_link.classes.end() && cls->second.count(attr) != 0 && n == (writer ? 1u : 0u)) {
+      for (const int m : named->second) {
+        if (m < 0 || static_cast<std::size_t>(m) >= sh.methods.size() || sh.accessors.count(m) != 0) continue;
+        const mrb::Irep *body = sh.methods[static_cast<std::size_t>(m)];
+        if (body == nullptr || sh.block_defs.count(body) == 0 || sh.singleton_bodies.count(body) != 0 || sh.pruned.count(body) != 0 ||
+            !arity_takes(*body, n))
+          continue;
+        if (!mark.empty() && std::find(body->syms.begin(), body->syms.end(), mark) == body->syms.end()) continue;
+        linked.insert(m);
+      }
+    }
+  }
+  const std::set<int> &pick = linked.size() == 1 ? linked : all.size() == 1 ? all : own;
   if (pick.size() != 1) return -1;
   const int m = *pick.begin();
+  g_attr_link_pick = &pick == &linked;
   Params bp;
   if (!body_params(*sh.methods[static_cast<std::size_t>(m)], bp) || bp.kd != 0 || bp.kdict) return -1;
   if (static_cast<long>(n) < bp.req + bp.post || (bp.rest == 0 && static_cast<long>(n) > bp.len())) return -1;

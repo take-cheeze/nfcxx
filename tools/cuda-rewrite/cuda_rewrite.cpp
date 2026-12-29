@@ -21,6 +21,9 @@
 #include <cstring>
 #include <sstream>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 #include <string>
 #include <vector>
 #include <map>
@@ -54,6 +57,17 @@ char **g_retry_argv = nullptr;
 bool g_host_instances = false;
 std::string g_host_instances_why;
 
+// the file that is running
+std::string self_path() {
+#ifdef __APPLE__
+  char buf[4096];
+  uint32_t n = sizeof buf;
+  return _NSGetExecutablePath(buf, &n) == 0 ? std::string(buf) : std::string();
+#else
+  return "/proc/self/exe";
+#endif
+}
+
 [[noreturn]] void refuse(const std::string &msg) {
   if (g_retry_argv) {
     std::vector<char *> args;
@@ -61,7 +75,7 @@ std::string g_host_instances_why;
     std::string opt = "--host-instances=" + msg;
     args.push_back(opt.data());
     args.push_back(nullptr);
-    execv("/proc/self/exe", args.data());
+    execv(self_path().c_str(), args.data());
   }
   std::fprintf(stderr, "refused: %s\n", msg.c_str());
   std::exit(3);
@@ -8498,7 +8512,11 @@ bool calls_cuda_launch_kernel(const std::string &text) {
 // repository root, so the header is found from the executable's location; the output copies it, so it stands alone.
 std::string hip_shims_text() {
   std::error_code ec;
-  std::filesystem::path self = std::filesystem::read_symlink("/proc/self/exe", ec);
+#ifdef __APPLE__
+  std::filesystem::path self = std::filesystem::canonical(self_path(), ec);
+#else
+  std::filesystem::path self = std::filesystem::read_symlink(self_path(), ec);
+#endif
   if (ec) return "";
   std::filesystem::path h = self.parent_path().parent_path() / "lib" / "hip" / "nfcxx_hip_shims.h";
   std::string text;
