@@ -23470,7 +23470,71 @@ void mrbbc_send_fail_i(const MV *recv, int sym, int pub) {
 #endif
 }
 
+/* DYN_SEND_CACHE: a send of a name known at run time (`send(mode, true, false)`, `send(*DISPATCH[op])`) looked the name up
+ * through its text at every call. The answers are kept by the receiver's class, the Symbol's word and the call (the count,
+ * the keyword flag and send or public_send), each for one method epoch, as a send site's cell keeps them (SendIC's fast
+ * hit): only for an object with no singleton methods and no extended modules, whose class's method of the name is the one
+ * found, needs nothing of def_pending but a cleared alias owner (def_plain) and, for public_send, is public. A hit is what
+ * the lookup would answer: the epoch moves with every change of a method list, include list or superclass. */
+#if MRBBC_VALUE != 16
+#define DYN_SENDS 512
+typedef struct DynSend {
+  const MClass *cls;
+  MRBBC_WORD name;
+  unsigned long epoch;
+  int call, id;
+} DynSend;
+static DynSend dyn_sends[DYN_SENDS];
+static inline DynSend *dyn_send_at(const MClass *cls, MRBBC_WORD name, int call) {
+  return &dyn_sends[(((uintptr_t)cls >> 4) ^ ((uintptr_t)name >> 3) ^ ((uintptr_t)name >> 12) ^ (uintptr_t)call) & (DYN_SENDS - 1)];
+}
+/* the kept answer for the call, or -2 */
+static inline int dyn_send_hit(const MV *recv, const MV *name, long argc, long kw, int pub) {
+  if (tag_of(recv) == MRBBC_OBJ && tag_of(name) == MRBBC_SYM) {
+    const MObj *o = obj_of(recv);
+    const int call = IC_CALL(argc, kw) * 2 + (pub != 0);
+    const DynSend *e = dyn_send_at(o->cls, name->w, call);
+    if (e->cls == o->cls && e->name == name->w && e->epoch == meth_epoch && e->call == call && obj_sdefs(o) == NULL &&
+        obj_ext(o) == NULL) {
+      pending_alias_owner = NULL;
+      return e->id;
+    }
+  }
+  return -2;
+}
+/* keeps the answer id (>= 0) the lookup of key (name's text) just gave for the call, where a hit would give the same */
+static void dyn_send_keep(const MV *recv, const MV *name, const char *key, long argc, long kw, int pub, int id) {
+  if (id >= 0 && tag_of(recv) == MRBBC_OBJ && tag_of(name) == MRBBC_SYM && obj_sdefs(obj_of(recv)) == NULL &&
+      obj_ext(obj_of(recv)) == NULL && !(weakref_made && obj_of(recv)->cls == builtin_cls(BC_WEAKREF))) {
+    MDef buf;
+    MHit h = find_chain_hit(obj_of(recv)->cls, key, NULL);
+    const MDef *d = hit_def(h, &buf);
+    if (d != NULL && d->id == id && def_plain(d) && (!pub || d->visibility == 0)) {
+      const int call = IC_CALL(argc, kw) * 2 + (pub != 0);
+      DynSend *e = dyn_send_at(obj_of(recv)->cls, name->w, call);
+      e->cls = obj_of(recv)->cls;
+      e->name = name->w;
+      e->epoch = meth_epoch;
+      e->call = call;
+      e->id = id;
+    }
+  }
+}
+#else
+static inline int dyn_send_hit(const MV *recv, const MV *name, long argc, long kw, int pub) {
+  (void)recv; (void)name; (void)argc; (void)kw; (void)pub;
+  return -2;
+}
+static inline void dyn_send_keep(const MV *recv, const MV *name, const char *key, long argc, long kw, int pub, int id) {
+  (void)recv; (void)name; (void)key; (void)argc; (void)kw; (void)pub; (void)id;
+}
+#endif
+
 int mrbbc_find_dyn(const MV *recv, const MV *name, long argc, long kw, int pub) {
+  {
+    const int kept = dyn_send_hit(recv, name, argc, kw, pub);
+    if (kept != -2) return kept;
+  }
 #if !MRBBC_NO_SYMTAB
   if (tag_of(name) == MRBBC_SYM && sym_static_p(sym_index(name)) && sym_index(name) >= SYM_STATIC_BASE + symtab_n) {
     find_sym_override = sym_index(name);
@@ -23482,6 +23546,7 @@ int mrbbc_find_dyn(const MV *recv, const MV *name, long argc, long kw, int pub) 
   static_dyn_check(recv, key);
   int id = pub ? mrbbc_find_send(recv, key, argc, kw) : mrbbc_find_any(recv, key, argc, kw);
   if (id < 0 && gem_nlayers != 0 && gem_removed_dyn(recv, key)) no_method(key, recv);
+  dyn_send_keep(recv, name, key, argc, kw, pub, id);
   return id;
 }
 
@@ -26267,11 +26332,15 @@ int mrbbc_send_splat(MV *ret, const MV *recv, const MV *ary, MV *blk, int pub) {
   if (tag_of(ary) != MRBBC_ARY) mrbbc_raise("TypeError", "expected Array");
   a = ary_of(ary);
   if (a->len == 0) mrbbc_raise("ArgumentError", "no method name given");
-  key = name_cstr(&a->items[0], buf, sizeof buf);
   n = a->len - 1;
   /* the flagged Hash of a ruby2_keywords method is the call's keywords (mrbbc_r2k_splat) */
   kw = n > 0 && mrbbc_user_call_kw != NULL && r2k_flagged(&a->items[n]);
-  id = pub ? mrbbc_find_send(recv, key, n - kw, kw) : mrbbc_find_any(recv, key, n - kw, kw);
+  id = dyn_send_hit(recv, &a->items[0], n - kw, kw, pub); /* (DYN_SEND_CACHE) */
+  key = id == -2 ? name_cstr(&a->items[0], buf, sizeof buf) : NULL;
+  if (id == -2) {
+    id = pub ? mrbbc_find_send(recv, key, n - kw, kw) : mrbbc_find_any(recv, key, n - kw, kw);
+    dyn_send_keep(recv, &a->items[0], key, n - kw, kw, pub, id);
+  }
   if (id < 0 && (!pub || mrbbc_find_any(recv, key, n - kw, kw) < 0)) {
     /* a core method, any arguments and a block: its __super__ method (closed_world_prelude.rb) */
     MDef buf;
