@@ -66,6 +66,8 @@ namespace mrbbc {
 
 namespace {
 
+#include "mrb_lower_regfacts.hpp"
+
 // Tags and operator numbers of the runtime (tests/mrbbc/runtime/mrbrt.h; the string, array, symbol and block tags are
 // 4, 5, 6 and 7).
 constexpr int kTagNil = 0, kTagFalse = 1, kTagTrue = 2, kTagInt = 3;
@@ -381,7 +383,7 @@ struct SpecState {
   std::map<int, std::vector<std::vector<int>>> variants;  // a method -> its entries' facts, by k
   std::vector<std::pair<int, int>> pending;               // the entries (method, k) to lower
   const mrb::Irep *seed_irep = nullptr;                   // the body being lowered as an entry, and its parameters' facts
-  std::map<std::uint32_t, int> seed;
+  RegFacts seed;
   std::map<const mrb::Irep *, std::vector<std::pair<std::size_t, std::size_t>>> loops;  // spec_loops' answers
   std::size_t insns = 0;                                  // the instructions of the entries made so far
 };
@@ -1141,9 +1143,9 @@ struct Ctx {
   int send_fact = 0;               // the facts' kind of the current send's explicit receiver (recv_direct_prepare)
   int send_maybe = 0;              // NIL_SPLIT: that kind, when the receiver is nil or a value of it (0: no such fact)
   int send_site = 0;               // ARRAY_ELEMS: 1 when the receiver is an Array the flow follows everywhere, 2 a Hash (type_facts)
-  const std::vector<std::map<std::uint32_t, int>> *site_regs = nullptr;  // type_facts' sites, by instruction
-  const std::map<std::uint32_t, int> *site_facts = nullptr;  // the facts at the current send
-  const std::vector<std::map<std::uint32_t, int>> *maybe_facts = nullptr;  // type_facts' maybe, by instruction
+  const std::vector<RegFacts> *site_regs = nullptr;  // type_facts' sites, by instruction
+  const RegFacts *site_facts = nullptr;  // the facts at the current send
+  const std::vector<RegFacts> *maybe_facts = nullptr;  // type_facts' maybe, by instruction
   bool no_recv_guard = false;      // RECV_GUARD: lowering the fallback of a guarded send
   bool no_verified = false;        // VERIFIED_DIRECT: lowering the fallback of a checked direct call
   // CORE_FIRST: lowering the arm of a core receiver (no program method of the name is looked up), or the other arm
@@ -4027,7 +4029,14 @@ void def_rom_data(Shared &sh, const mrb::Irep &root, bool names_null) {
   std::string out;
   out.reserve(t.size());
   std::size_t from = 0;
-  for (std::size_t m = t.find_first_of("\002\003"); m != std::string::npos; m = t.find_first_of("\002\003", from)) {
+  // (the next marker byte from a place: one pass over the text, where find_first_of asks memchr of every byte)
+  auto marker = [&t](std::size_t at) {
+    const char *const s = t.data();
+    const std::size_t size = t.size();
+    while (at < size && s[at] != '\002' && s[at] != '\003') ++at;
+    return at < size ? at : std::string::npos;
+  };
+  for (std::size_t m = marker(0); m != std::string::npos; m = marker(from)) {
     const std::size_t end = t.find(t[m], m + 1);
     const std::size_t i = std::stoul(t.substr(m + 1, end - m - 1));
     out.append(t, from, m - from);
