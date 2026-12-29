@@ -64,7 +64,7 @@ tests/ast/tier_jit.sh     # nfcast's tier on its pathb-jit route (NFCAST_TIER_JI
 tests/ast/tier_il.sh      # nfcast's tier on its IL route (NFCAST_TIER_JIT=il: the tier writes a hot kernel's IL itself and tools/pathb-jit compiles it in the host, no child process at all); run by tests/ast/run.sh
 tests/nfcast-py/run.sh    # nfcast-py (lib/ast/py): a Python subset on heap frames whose calls a host function can suspend and resume, checked against CPython 3.14 and through its host API (docs/notes/nfcast-py.md)
 tests/nfcast-js/run.sh    # nfcast-js (lib/ast/js): a JavaScript subset on heap frames for rpg-maker-clone's MV / MZ engine, checked against Node.js 22 and through its host API (docs/notes/nfcast-js.md)
-tests/nfcast-cmake/run.sh # nfcast-cmake (lib/ast/cmake): the CMake language with a dependency graph (concurrent processes, inferred from their paths), layered variables and shared properties, checked against CMake 3.28 (docs/notes/nfcast-cmake.md)
+tests/nfcast-cmake/run.sh # nfcast-cmake (lib/ast/cmake) and its command line, nfcxx cmake (tools/cmake): the CMake language with a dependency graph (concurrent processes, inferred from their paths), layered variables and shared properties, checked against CMake 3.28 (docs/notes/nfcast-cmake.md)
 tests/nfcast-nix/run.sh   # nfcast-nix (lib/ast/nix): the Nix language, evaluated lazily, checked through its host API; "nfcxx nix" evaluates with it (docs/notes/nfcast-nix.md)
 scripts/sycl-build.rb --amp --backend=vulkan --cxx=./nfcxx prog.cpp -o prog # C++ AMP (<amp.h>, lib/amp) as SYCL kernels; --cpu for plain loops (docs/notes/amp.md)
 tests/amp/run.sh          # C++ AMP programs on the host path and on a Vulkan device (lavapipe will do)

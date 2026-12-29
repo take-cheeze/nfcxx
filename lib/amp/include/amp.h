@@ -1044,17 +1044,49 @@ inline float atomic_exchange(float *p, float v) { return sycl::atomic_ref<float>
 
 // ------------------------------------------------------------------------------------------------ math
 
+// Vulkan promises only an absolute accuracy for log near 1 and for sinh and tanh near 0 (lavapipe: sinh(1e-30) is -3e-8),
+// and has no expm1 or log1p: those ranges are computed here.
+namespace details {
+// log(1 + t) for -0.5 <= t <= 0.5, as 2 atanh(t / (2 + t))
+inline float lg1p(float t) {
+  const float s = t / (2.0f + t), z = s * s;
+  return s * (2.0f + z * (0.666666667f + z * (0.4f + z * (0.285714286f + z * (0.222222222f + z * (0.181818182f +
+         z * (0.153846154f + z * 0.133333333f)))))));
+}
+inline bool near_one(float x) restrict(amp) { return x >= 0.5f && x <= 2.0f; }
+inline float log_(float x) restrict(amp) { return near_one(x) ? lg1p(x - 1.0f) : sycl::log(x); }
+inline float log2_(float x) restrict(amp) { return near_one(x) ? lg1p(x - 1.0f) * 1.44269504f : sycl::log2(x); }
+inline float log1p_(float x) restrict(amp) { return x >= -0.5f && x <= 1.0f ? lg1p(x) : sycl::log(1.0f + x); }
+inline float expm1_(float x) restrict(amp) {
+  if (!(sycl::fabs(x) < 0.5f)) return sycl::exp(x) - 1.0f;
+  return x * (1.0f + x * (0.5f + x * (0.166666667f + x * (0.0416666667f + x * (0.00833333333f + x * (0.00138888889f +
+         x * (0.000198412698f + x * 0.0000248015873f)))))));
+}
+inline float sinh_(float x) restrict(amp) {
+  if (!(sycl::fabs(x) < 0.5f)) return sycl::sinh(x);
+  const float z = x * x;
+  return x + x * z * (0.166666667f + z * (0.00833333333f + z * (0.000198412698f + z * 0.00000275573192f)));
+}
+inline float tanh_(float x) restrict(amp) {
+  if (!(sycl::fabs(x) < 0.5f)) return sycl::tanh(x);
+  const float e = expm1_(2.0f * x);
+  return e / (e + 2.0f);
+}
+}  // namespace details
+
 // the float functions of <amp_math.h>; both namespaces give the same results here
 #define NFCXX_AMP_MATH1(n) \
   inline float n(float x) restrict(amp) { return sycl::n(x); } inline float n##f(float x) restrict(amp) { return sycl::n(x); }
+#define NFCXX_AMP_MATH_OWN(n) \
+  inline float n(float x) restrict(amp) { return details::n##_(x); } inline float n##f(float x) restrict(amp) { return n(x); }
 #define NFCXX_AMP_MATH2(n) \
   inline float n(float x, float y) restrict(amp) { return sycl::n(x, y); } \
   inline float n##f(float x, float y) restrict(amp) { return sycl::n(x, y); }
 #define NFCXX_AMP_MATH                                                                                       \
   NFCXX_AMP_MATH1(sqrt) NFCXX_AMP_MATH1(rsqrt) NFCXX_AMP_MATH1(exp) NFCXX_AMP_MATH1(exp2)                   \
-  NFCXX_AMP_MATH1(log) NFCXX_AMP_MATH1(log2) NFCXX_AMP_MATH1(sin) NFCXX_AMP_MATH1(cos)                      \
+  NFCXX_AMP_MATH_OWN(log) NFCXX_AMP_MATH_OWN(log2) NFCXX_AMP_MATH1(sin) NFCXX_AMP_MATH1(cos)                      \
   NFCXX_AMP_MATH1(tan) NFCXX_AMP_MATH1(asin) NFCXX_AMP_MATH1(acos) NFCXX_AMP_MATH1(atan)                    \
-  NFCXX_AMP_MATH1(sinh) NFCXX_AMP_MATH1(cosh) NFCXX_AMP_MATH1(tanh) NFCXX_AMP_MATH1(fabs)                   \
+  NFCXX_AMP_MATH_OWN(sinh) NFCXX_AMP_MATH1(cosh) NFCXX_AMP_MATH_OWN(tanh) NFCXX_AMP_MATH1(fabs)                   \
   NFCXX_AMP_MATH1(floor) NFCXX_AMP_MATH1(ceil) NFCXX_AMP_MATH1(round) NFCXX_AMP_MATH1(trunc)                \
   NFCXX_AMP_MATH2(pow) NFCXX_AMP_MATH2(atan2) NFCXX_AMP_MATH2(fmod) NFCXX_AMP_MATH2(fmin)                   \
   NFCXX_AMP_MATH2(fmax)
@@ -1062,6 +1094,7 @@ namespace fast_math { NFCXX_AMP_MATH }
 namespace precise_math { NFCXX_AMP_MATH }
 #undef NFCXX_AMP_MATH
 #undef NFCXX_AMP_MATH1
+#undef NFCXX_AMP_MATH_OWN
 #undef NFCXX_AMP_MATH2
 
 // ------------------------------------------------------------------------------------------------ direct3d intrinsics

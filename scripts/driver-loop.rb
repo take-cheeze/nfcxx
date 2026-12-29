@@ -341,6 +341,9 @@ def pathb_option(state, arg)
     state.pbf << "--vectorize-assoc"
   elsif arg == "-fno-associative-math"
     nil
+  elsif arg.start_with?("-ffp-contract=")
+    # Path B never makes one instruction of a product and a sum, which every setting allows; gcc still gets it
+    gccplain(state, arg)
   elsif %w[-fmath-errno -fno-math-errno -fno-builtin -fbuiltin].include?(arg) || PathbOptions::NO_BUILTIN.include?(arg) || PathbOptions::VEC_REPORT.key?(arg)
     # sqrt, fmin, fmax, and the report on loops (scripts/pathb-options.rb): the last of each group
     state.pbtune << arg
@@ -352,6 +355,7 @@ def pathb_option(state, arg)
     # the vectorizer's 32-byte vectors (tools/pathb-cg -Y). gcc gets the option as well where a unit goes there
     state.pbisa << arg
     state.pbf.delete("--avx2")
+    state.pbf.delete("--avx512")
     state.pbf.concat(PathbOptions.machine_flags(state.pbisa))
     return false unless arg.start_with?("-mprefer") || matches_any?(arg, PATHB_NO_EFFECT)
   elsif PATHB_PBF_FLAGS.include?(arg) || PATHB_TRIVIAL.include?(arg)

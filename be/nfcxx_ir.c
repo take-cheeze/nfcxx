@@ -11172,8 +11172,8 @@ static void ir_function(a_routine_ptr rout)
   struct ir_pending {
     a_variable_ptr var;
     char *reg;
-  } pending[256];
-  int npending = 0;
+  } *pending = NULL; /* every scalar parameter: each is stored into its slot below, however many there are */
+  int npending = 0, capending = 0;
   const char *x87_unsupported = NULL; /* a long double function whose C-convention entry thunk cannot be made */
   int x87_ints = 0;
   unsigned long long x87_stack = 0;
@@ -11284,11 +11284,14 @@ static void ir_function(a_routine_ptr rout)
 #endif
       if (ir_restrict_attr && ir_is_restrict_ro(param->type)) fputs(" (noalias-ro)", nf_out);
       fputc(')', nf_out);
-      if (npending < 256) {
-        pending[npending].var = param;
-        pending[npending].reg = reg;
-        npending++;
+      if (npending == capending) {
+        capending = capending == 0 ? 16 : capending * 2;
+        pending = (struct ir_pending *)realloc(pending, capending * sizeof *pending);
+        if (pending == NULL) abort();
       }
+      pending[npending].var = param;
+      pending[npending].reg = reg;
+      npending++;
     }
   }
   if (ir_a64_on() && x87_unsupported == NULL && ir_a64_rout(rout)) {
@@ -11357,6 +11360,7 @@ static void ir_function(a_routine_ptr rout)
       ir_store(pending[i].var->type, slot.s, pending[i].reg, 0);
     }
   }
+  free(pending);
   {
     int n = 0;
     ir_cu_reset();

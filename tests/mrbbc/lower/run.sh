@@ -537,11 +537,11 @@ fi
 # in name order (@a before @b here), and mrb_irep_0 hands the table over first: the names as one blob, an offset per index,
 # the count, and pack_names' split and its bytes past 64 KiB (the ROM symbols). A class's layout is
 # the indexes of its names (mrbbc_ivl_static_k); with --ivar-slot-hints a method's own ivar names its slot there too
-# (mrbbc_getiv_s: @b is slot 1). MRBBC_LOWER_FLAGS="--no-ic --sym-ids" runs the programs in that form.
+# (mrbbc_getiv_s: @b is slot 1). Where the layout proves the slot, the read is mrbbc_getiv_f of it. MRBBC_LOWER_FLAGS="--no-ic --sym-ids" runs the programs in that form.
 printf 'class C\n  def initialize; @a = :x; @b = 1; end\n  def f; @b + @b + @b; end\nend\nC.new.f\n' > "$work/symids.rb"
 if "$MRBC" -o "$work/symids.rite" "$work/symids.rb" > /dev/null 2>&1 &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids "$work/symids.rite" > "$work/symids.ir"; then
-  if ! grep -q '&"mrbbc_getiv_[if]" %[0-9]* %[0-9]* (const int 1))' "$work/symids.ir" ||
+  if ! grep -q '&"mrbbc_getiv_\(i" %[0-9]* %[0-9]*\|f" %[0-9]* %[0-9]*\) (const int 1))' "$work/symids.ir" ||
     ! grep -q '&"mrbbc_ivl_static_k" %[0-9]* @"mrbbc_ivl0" (const long 2))' "$work/symids.ir" ||
     ! "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids --ivar-slot-hints "$work/symids.rite" |
       grep -q '&"mrbbc_getiv_\(s" %[0-9]* %[0-9]* (const int 1)\|f" %[0-9]* %[0-9]*\) (const int 1))' ||
@@ -1401,6 +1401,18 @@ if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ verified_direct_count == $MRBBC_LOWER_ON
   off=$("$work/lower" --value="$VALUE" --compact --sym-names --no-direct-static-sends "$work/verified_direct_count.rite" 2>&1 > /dev/null | grep -c '^verified_direct')
   if [ "$on" != 8 ] || [ "$off" != 0 ]; then
     echo "FAIL verified_direct_count: $on self calls behind a check (8 expected), $off with --no-direct-static-sends"
+    fail=1
+  fi
+fi
+
+# CONST_FINAL: a closed-world program calls mrbbc_consts_final (lower/const_final.rb runs what it refuses); a --module image and
+# --no-const-final do not.
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ const_final_calls == $MRBBC_LOWER_ONLY ]]; then
+  mrbc -o "$work/const_final_calls.rite" "$dir/const_final.rb" > /dev/null 2>&1
+  calls() { "$work/lower" --value="$VALUE" "$@" "$work/const_final_calls.rite" 2> /dev/null | grep -c '&"mrbbc_consts_final"'; }
+  on=$(calls) off=$(calls --no-const-final) module=$(calls --module=100,100)
+  if [ "$on" != 1 ] || [ "$off" != 0 ] || [ "$module" != 0 ]; then
+    echo "FAIL const_final_calls: $on calls (1 expected), $off with --no-const-final and $module with --module (0 expected)"
     fail=1
   fi
 fi

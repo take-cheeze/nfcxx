@@ -694,8 +694,9 @@ struct X64Sel : Sel {
         return extend(i.to, i.a, i.cls, i.size, i.sign);
       }
       case Fmin: case Fmax: return binary(i, p, i.op == Fmin ? AluFmin : AluFmax, false);
-      case Fsqrt: {
-        MIns o = make(MSqrt, i.cls, i.to);
+      case Fsqrt: case Fround: {
+        MIns o = make(i.op == Fsqrt ? MSqrt : MRound, i.cls, i.to);
+        if (i.op == Fround) o.imm = i.cc;
         o.afp = true;
         o.size = i.cls == D ? 8 : 4;
         if (Ins *l = loaded(i.a, p, i.cls)) o.mem = address(l->a);
@@ -740,7 +741,7 @@ struct X64Sel : Sel {
           o.op = MMov;
           return out(o);
         }
-        if (i.cc < VBcast || i.cc == VMull || i.cc == VPack || i.cc == VShuf2 || i.cc == VPerm2 || i.cc == VCmpf || (i.cc >= VMulh && i.cc <= VMinmax && i.cc != VSqrt)) {
+        if (i.cc < VBcast || i.cc == VMull || i.cc == VPack || i.cc == VShuf2 || i.cc == VPerm2 || i.cc == VCmpf || i.cc == VShufb || (i.cc >= VMulh && i.cc <= VMinmax && i.cc != VSqrt)) {
           o.tied = !f.blk[cb].wide;
           o.comm = i.cc == VAdd || i.cc == VMul || i.cc == VAnd || i.cc == VOr || i.cc == VXor || i.cc == VEq || i.cc == VMulh || i.cc == VMinmax;
           if (Ref x = i.a, y = i.b; !o.tied && y) {   // (VEX: from any address)

@@ -129,6 +129,9 @@ class State {
   // The output of execute_process that no option captures (STREAM 1 or 2), in program order once the command commits;
   // default: written to this process's stdout or stderr.
   std::function<void(int stream, const std::string& data)> on_output;
+  // Runs every command in script order, execute_process too: no dependency graph. For scripts whose processes touch what
+  // their arguments do not name (the graph cannot see that), as the command line must (tools/cmake).
+  bool sequential = false;
   // Each decision of the dependency graph (see GraphEvent); default: none.
   std::function<void(const GraphEvent&)> on_graph;
 

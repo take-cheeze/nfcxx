@@ -73,7 +73,8 @@ one to its wrapper.
 - The texture and math API added last follows MSVC's from memory; check it against Microsoft's reference.
 - Lavapipe before Mesa 26 runs a workgroup-memory access for the lanes outside its branch too and checks no bounds, which
   made `vulkan tiles` segfault now and then. Both SPIR-V emitters clamp the word index for it.
-- The float `log1p` on Vulkan is probably only absolutely accurate near 0 (seen while writing `lgamma`, not fixed).
+- `asin` (4e-4 relative) and `atan` (2e-5) are as loose as the driver on Vulkan. SYCL's own `log`, `sinh` and `tanh` are
+  the driver's too: only the AMP headers compute the fragile ranges themselves.
 
 ## Updating the front end
 
