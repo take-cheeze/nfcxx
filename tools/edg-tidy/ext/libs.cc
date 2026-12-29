@@ -718,6 +718,13 @@ void check_scopes(const TokenPass &pass) {
                     "declaration must be enclosed within the 'LIBC_NAMESPACE_DECL' namespace");
       }
     }
+    if (impl && stack.empty() && t.text == "using" && i + 2 < k.size() && k[i + 1].text == "namespace") {
+      /* At the last name of `a::b`. */
+      size_t name = i + 2;
+      while (name + 1 < k.size() && k[name + 1].kind != EDG_TOK_SEMI) ++name;
+      pass.report(k[name], "llvmlibc-implementation-in-namespace",
+                  "declaration must be enclosed within the 'LIBC_NAMESPACE_DECL' namespace");
+    }
     if (t.text == "namespace" && !(i > 0 && k[i - 1].text == "using")) {
       size_t j = i + 1;
       while (j < k.size() && k[j].text == "[") {

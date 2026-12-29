@@ -1085,3 +1085,11 @@ dflt.cpp:44:22: warning: calling a function that uses a default argument is disa
 dflt.cpp:45:21: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
 dflt.cpp:45:22: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
 EOF
+
+# A file-scope using directive is a declaration outside the namespace too.
+mkdir -p "$TMP/usingdir"
+printf 'using namespace std;\nnamespace n {}\nint v;\n' > "$TMP/usingdir/y.cpp"
+echo "=== using directive outside the libc namespace ==="
+out="$("$BIN" --checks='-*,llvmlibc-implementation-in-namespace' "$TMP/usingdir/y.cpp" -- -std=c++17 |
+  sed -n 's#^.*/y.cpp:\([0-9]*:[0-9]*\): warning: .*#\1#p' | LC_ALL=C sort -t: -k1n -k2n | tr '\n' ' ')"
+assert_eq "libc using directive" "$out" '1:17 2:11 3:5 '
