@@ -130,6 +130,19 @@ static void sum(const void *p, size_t n) {
   for (const uint8_t *q = p; n--; q++) h = (h ^ *q) * 16777619u;
 }
 
+// A long loop whose values come before their uses (tools/pathb-cg/opt.cpp, late_values): the loads are made where their
+// values are used, but not beyond the store to what one of them read
+#define T(k) + s[x + k] * s[x + (k) + 1]
+NI static void late(uint8_t *restrict d, uint16_t *restrict a, const uint8_t *restrict s, int n) {
+  for (int x = 0; x < n; x++) {
+    const uint16_t old = a[x];
+    const uint16_t t = (uint16_t)(0 T(0) T(1) T(2) T(3) T(4) T(5) T(6) T(7) T(8) T(9) T(10) T(11) T(12) T(13) T(14) T(15) T(16) T(17));
+    a[x] = t;
+    d[x] = (uint8_t)(old + (t >> 8));
+  }
+}
+#undef T
+
 int main(void) {
   const size_t page = (size_t)sysconf(_SC_PAGESIZE);
   // two pages that can be touched, with one on each side that cannot
@@ -212,6 +225,12 @@ int main(void) {
     memcpy(o, keep, sizeof keep);
 #undef ARG
 #define ARG(p) , in + 3 * (__COUNTER__ - base)
+  }
+  for (int n = 0; n <= 70; n++) {
+    static uint8_t d[96];
+    static uint16_t a[96];
+    for (int x = 0; x < 96; x++) a[x] = (uint16_t)(x * 2311 + n);
+    memset(d, 0, sizeof d), late(d, a, in, n), sum(d, sizeof d), sum(a, sizeof a);
   }
   printf("%08x\n", h);
   return 0;
