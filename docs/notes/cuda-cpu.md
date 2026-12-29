@@ -199,7 +199,7 @@ its 14 device files give 152 kernels, and none is refused.
   votes, matches and shuffles, 80 operations of the warp for a thread; by hand the 32 pairs of a warp are arrays and a vote is a
   loop, step for step the kernel's (the same bits after 8 steps, where 11,416 pairs change places; a wrong order shows at once).
 - `lib/cuda/cpu/native/cub.c` is not InstantGS's: the integer kernels of `lib/cuda/cub/device.cu` (the sums and scans of
-  `cub::DeviceScan`, `DeviceSelect::Flagged`, the passes of `DeviceRadixSort`) as loops over a tile. `tests/cuda/native/cub.cu`
+  `cub::DeviceScan`, `DeviceSelect::Flagged`, the passes of `DeviceRadixSort` on 4-byte keys, ascending or descending, with or without values) as loops over a tile. `tests/cuda/native/cub.cu`
   runs them compiled and by hand against the host.
 
 - `lib/cuda/cpu/native/instantgs_step.c` is the optimizer's step (`preprocessAndStepCUDA` of `rasterizer/backward_step.cu` with

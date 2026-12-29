@@ -55,6 +55,16 @@ int main() {
     std::stable_sort(idx.begin(), idx.end(), [&](uint32_t p, uint32_t q) { return (a[p] >> 2 & 0x1fffff) < (a[q] >> 2 & 0x1fffff); });
     for (int i = 0; i < n; i++) keys[i] = a[idx[i]];
     bad += !same(dk, keys) + !same(dv, idx);
+    // descending (stable too), and keys alone
+    bad += !run([&](void *p, size_t &b) { return cub::DeviceRadixSort::SortPairsDescending(p, b, da, dk, di, dv, n, 2, 23); });
+    for (int i = 0; i < n; i++) idx[i] = i;
+    std::stable_sort(idx.begin(), idx.end(), [&](uint32_t p, uint32_t q) { return (a[p] >> 2 & 0x1fffff) > (a[q] >> 2 & 0x1fffff); });
+    for (int i = 0; i < n; i++) keys[i] = a[idx[i]];
+    bad += !same(dk, keys) + !same(dv, idx);
+    bad += !run([&](void *p, size_t &b) { return cub::DeviceRadixSort::SortKeys(p, b, da, dk, n); });
+    keys = a;
+    std::sort(keys.begin(), keys.end());
+    bad += !same(dk, keys);
     bad += !run([&](void *p, size_t &b) { return cub::DeviceScan::ExclusiveSum(p, b, da, db, n); }) + !same(db, before);
     bad += !run([&](void *p, size_t &b) { return cub::DeviceScan::InclusiveSum(p, b, da, da, n); }) + !same(da, sum);
     const cub::CountingInputIterator<int64_t> from(0);

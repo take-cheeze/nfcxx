@@ -94,40 +94,41 @@ static int select_flags(const nfc_launch *l, const u32 *block3) {
   return 1;
 }
 
-// cub_radix_count(keys, counts, n, tile, shift, mask): counts[d * blocks + b], the keys of block b with digit d
+// cub_radix_count<unsigned>(keys, counts, n, tile, shift, mask, flip): counts[d * blocks + b], the keys of block b with digit d
+// (a digit is taken from key ^ flip)
 static int radix_count(const nfc_launch *l, const u32 *block3) {
-  if (!tile_block(l, 6)) return 0;
+  if (!tile_block(l, 7)) return 0;
   const u32 *keys = (const u32 *)NFC_LDP(NFC_ARG(l, 0));
   u32 *counts = (u32 *)NFC_LDP(NFC_ARG(l, 1));
   const i32 shift = NFC_LD(i32, NFC_ARG(l, 4));
-  const u32 mask = NFC_LD(u32, NFC_ARG(l, 5));
+  const u32 mask = NFC_LD(u32, NFC_ARG(l, 5)), flip = NFC_LD(u32, NFC_ARG(l, 6));
   if (mask >= DIGITS || shift < 0 || shift > 31) return 0;
   i64 begin;
   const i64 end = tile_of(l, block3[0], 2, &begin);
   u32 hist[DIGITS] = {0};
-  for (i64 i = begin; i < end; i++) hist[(keys[i] >> shift) & mask]++;
+  for (i64 i = begin; i < end; i++) hist[((keys[i] ^ flip) >> shift) & mask]++;
   for (u32 d = 0; d < DIGITS; d++) counts[(i64)d * l->grid[0] + block3[0]] = hist[d];
   return 1;
 }
 
-// cub_radix_scatter(keys, vals, okeys, ovals, places, n, tile, shift, mask): places[d * blocks + b] is where the first key of
-// block b with digit d goes; the keys of a digit keep their order
+// cub_radix_scatter<unsigned>(keys, vals, okeys, ovals, places, n, tile, shift, mask, flip): places[d * blocks + b] is where the
+// first key of block b with digit d goes; the keys of a digit keep their order; vals and ovals are null for a sort of keys alone
 static int radix_scatter(const nfc_launch *l, const u32 *block3) {
-  if (!tile_block(l, 9)) return 0;
+  if (!tile_block(l, 10)) return 0;
   const u32 *keys = (const u32 *)NFC_LDP(NFC_ARG(l, 0)), *vals = (const u32 *)NFC_LDP(NFC_ARG(l, 1));
   u32 *okeys = (u32 *)NFC_LDP(NFC_ARG(l, 2)), *ovals = (u32 *)NFC_LDP(NFC_ARG(l, 3));
   const u32 *places = (const u32 *)NFC_LDP(NFC_ARG(l, 4));
   const i32 shift = NFC_LD(i32, NFC_ARG(l, 7));
-  const u32 mask = NFC_LD(u32, NFC_ARG(l, 8));
+  const u32 mask = NFC_LD(u32, NFC_ARG(l, 8)), flip = NFC_LD(u32, NFC_ARG(l, 9));
   if (mask >= DIGITS || shift < 0 || shift > 31) return 0;
   i64 begin;
   const i64 end = tile_of(l, block3[0], 5, &begin);
   u32 place[DIGITS];
   for (u32 d = 0; d < DIGITS; d++) place[d] = places[(i64)d * l->grid[0] + block3[0]];
   for (i64 i = begin; i < end; i++) {
-    const u32 key = keys[i], at = place[(key >> shift) & mask]++;
+    const u32 key = keys[i], at = place[((key ^ flip) >> shift) & mask]++;
     okeys[at] = key;
-    ovals[at] = vals[i];
+    if (vals) ovals[at] = vals[i];
   }
   return 1;
 }
@@ -135,4 +136,4 @@ static int radix_scatter(const nfc_launch *l, const u32 *block3) {
 NFC_NATIVES({"__nfcxx_k_cub_tile_sum_unsigned_unsigned", sum_u32}, {"__nfcxx_k_cub_tile_sum_long_long_unsigned_char", sum_flags},
             {"__nfcxx_k_cub_totals_scan_unsigned", totals_u32}, {"__nfcxx_k_cub_totals_scan_long_long", totals_i64},
             {"__nfcxx_k_cub_tile_scan_unsigned", scan_u32}, {"_Z15cub_tile_selectPKhxPxPKxxx", select_flags},
-            {"_Z15cub_radix_countPKjPjxxij", radix_count}, {"_Z17cub_radix_scatterPKjS0_PjS1_S0_xxij", radix_scatter});
+            {"__nfcxx_k_cub_radix_count_unsigned", radix_count}, {"__nfcxx_k_cub_radix_scatter_unsigned", radix_scatter});

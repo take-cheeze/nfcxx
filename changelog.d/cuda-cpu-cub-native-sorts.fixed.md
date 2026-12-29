@@ -1,0 +1,1 @@
+- CUDA on a processor and on a Hexagon DSP: the hand-written kernels of the CUB radix sort (`lib/cuda/cpu/native/cub.c`) follow the sort's kernels again, which had become templates with a descending form and a form for keys alone; they had been left out and the compiled ones ran.
