@@ -841,6 +841,21 @@ def _signalstats(f, o):
     return f
 
 
+def _backgroundkey(f, o):
+    threshold, similarity, blend = (float(f32(_float(o, k, d, 0, 1))) for k, d in (("threshold", .08), ("similarity", .1), ("blend", 0)))
+    sw, sh = f.sub[1]
+    h, w = f.size(0)
+    # vf_backgroundkey.c: int64 * float
+    most = (w * h + 2 * (w >> sw) * (h >> sh)) * 255
+    states = [f.state(f.size(p)) for p in range(3)] + [f.state((1, 1))]
+    f.flush()
+    out = f._name()
+    f._node("backgroundkey", [*f.names[:3], *(a for a, _ in states)], [out, *(b for _, b in states)], shift=[sw, sh],
+            least=int(f32(765) * f32(similarity)), blend=blend, limit=float(f32(most) * f32(threshold)))
+    f.names = [*f.names[:3], out]
+    return f
+
+
 def _remap_fill(f, rgba):
     """vf_remap.c: the colour of the pixels that are not mapped, for each component."""
     r, g, b, a = rgba
@@ -973,6 +988,7 @@ FILTERS = {
     "decimate": (("gray", *P4, "yuva420p", "yuva422p", "yuva444p"), ["cycle", "dupthresh", "scthresh", "blockx", "blocky", "ppsrc", "chroma", "mixed"], one(_decimate)),
     "thumbnail": ((*(f for f in ALL if f != "gray"), *base.RGBA, "yuva420p", "yuva422p", "yuva444p"), ["n"], one(_thumbnail)),
     "lagfun": (PLANAR, ["decay", "planes"], one(_lagfun)),
+    "backgroundkey": (("yuva420p", "yuva422p", "yuva444p", "gbrap"), ["threshold", "similarity", "blend"], one(_backgroundkey)),
     "photosensitivity": (("rgb24", "bgr24"), ["frames/f", "threshold/t", "skip", "bypass"], one(_photosensitivity)),
     "signalstats": (("yuv420p", "yuv422p", "yuv444p", "yuv440p"), ["stat", "out", "c/color"], one(_signalstats)),
     "remap": ((*base.RGBA, "rgb24", "bgr24", "gbrp", "gbrap", "gray", "yuv444p", "yuva444p", "gray16le"), ["format", "fill"], _remap),

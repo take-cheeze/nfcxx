@@ -629,6 +629,41 @@ def _remap(g, planes, a):
     return out
 
 
+def _backgroundkey(g, planes, a):
+    """Y, U and V (or G, B and R), of which the last two are smaller by the two shifts; the three of the background, and whether
+    there is one. vf_backgroundkey.c: the alpha of a pixel is by how much it and its chroma differ from the background's: all or
+    nothing around `least`, or with a blend what (least - difference) / blend leaves of 255, in float32. Where the sum of the
+    differences is above `limit`, this frame is the background of the next one. Answered: the alpha, then the states."""
+    new, old, seen = planes[:3], planes[3:6], planes[6]
+    sw, sh = a["shift"]
+    h, w = new[0].size
+    have = _spread(g, seen, (h, w))
+    background = [g.where("Greater", g.pick(g.pick(have, 2, range(v.h)), 3, range(v.w)), 0, b, v) for v, b in zip(new, old)]
+    difference = None
+    for p, (v, b) in enumerate(zip(new, background)):
+        d = g.sub(v, b)
+        d = g.max(d, g.mul(d, -1))
+        if p:
+            d = g.pick(g.pick(d, 2, [r >> sh for r in range(h)]), 3, [c >> sw for c in range(w)])
+        difference = d if difference is None else g.add(difference, d)
+    difference = g.clamp(difference, 0, 3 * 255)
+    least, blend = a["least"], np.float32(a["blend"])
+    if blend > 0:
+        part = (g.real(g.add(g.mul(difference, -1), least)) / float(blend)).max(np.float32(0)).min(np.float32(255))
+        alpha = (part * np.float32(-1) + np.float32(255)).int()
+    else:
+        alpha = g.where("Greater", difference, least, 255, 0)
+    total = g.pick(g.pick(g.cumsum(g.cumsum(difference, 3), 2), 2, [h - 1]), 3, [w - 1])
+    changed = g.above(g.real(total), np.float32(a["limit"]), g.flat(1, 1, 1), g.flat(1, 1, 0))
+    kept = [g.where("Greater", _spread(g, changed, v.size), 0, v, b) for v, b in zip(new, background)]
+    return [g.clamp(alpha), *kept, g.flat(1, 1, 1)]
+
+
+def _spread(g, v, size):
+    """An image of one pixel as one of this size."""
+    return g.pick(g.pick(v, 2, [0] * size[0]), 3, [0] * size[1])
+
+
 _ROWS = ("made", "second")
 WRITTEN = {
     "mean": ((), _mean),
@@ -650,5 +685,6 @@ WRITTEN = {
     "photosensitivity": (("frames", "threshold", "skip", "bypass"), _photosensitivity),
     "signalstats": (("check", "shift", "colour"), _signalstats),
     "remap": (("fill",), _remap),
+    "backgroundkey": (("shift", "least", "blend", "limit"), _backgroundkey),
     "super2xsai": ((), _super2xsai),
 }
