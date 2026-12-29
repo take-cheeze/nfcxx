@@ -185,8 +185,9 @@ echo 'SECTIONS { .mine : { *(.mine) } } INSERT AFTER .data;' > ins.ld; : > log
 gcc "${or[@]}" -flto -O2 -no-pie -Wl,-T,ins.ld -o new tuse.o tval.o trel.o && says "nfld-or-ld -flto -T" "42" ./new || bad "nfld-or-ld -flto -T: the link"
 says "nfld-or-ld -flto -T: the reason" "nfld: -T with link-time optimization" cat log
 gcc -c tval.c tuse.c; : > log
-gcc "${or[@]}" -no-pie -Wl,--emit-relocs -o new tuse.o tval.o trel.o && says "nfld-or-ld --emit-relocs" "42" ./new || bad "nfld-or-ld --emit-relocs: the link"
-says "nfld-or-ld --emit-relocs: the reason" "nfld: --emit-relocs: not supported yet" cat log
+other=--accept-unknown-input-arch
+gcc "${or[@]}" -no-pie -Wl,$other -o new tuse.o tval.o trel.o && says "nfld-or-ld $other" "42" ./new || bad "nfld-or-ld $other: the link"
+says "nfld-or-ld $other: the reason" "nfld: unknown option $other" cat log
 says "nfld-or-ld --version" "1" sh -c "'$repo/scripts/nfld-or-ld/ld' --version | grep -c '^GNU ld'"
 PATH=$repo/scripts/nfld-or-ld:$PATH "$repo/scripts/nfld-or-ld/ld" --version > out 2>&1 && ok || bad "nfld-or-ld first in PATH: $(head -1 out)"
 unset NFLD_FALLBACK_LOG

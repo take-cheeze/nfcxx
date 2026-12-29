@@ -6976,7 +6976,11 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     const mrb::Insn &in = insns[idx];
     if (g_compact || in.op != mrb::OP_ARRAY || in.args.at(1) != 1 || idx + 3 >= insns.size() || in.pc == pend_leave) return 0;
     const unsigned a = in.args.at(0);
-    if (a < 3 || a - 3 < irep.nlocals || !unboxed.empty() || !flt_local.empty() || idx + 3 < def_run_end || idx + 3 < lit_run_end) return 0;
+    if (a < 3 || a - 3 < irep.nlocals || idx + 3 < def_run_end || idx + 3 < lit_run_end) return 0;
+    // (the runtime reads R[a - 3] to R[a] from the frame: none of them may be held unboxed. Unboxed Floats elsewhere do not matter)
+    for (unsigned r = a - 3; r <= a; ++r) {
+      if (unboxed.count(r) != 0 || flt_local.count(r) != 0) return 0;
+    }
     for (std::size_t j = idx + 1; j <= idx + 3; ++j) {
       if (!straight(idx, j) || vsites.calls.count(j) != 0 || fret_site(j) != 0) return 0;
     }

@@ -61,6 +61,12 @@ rustc (programs and cdylibs), Go's external linking with cgo, gcc's and clang's 
 - `--hash-style=sysv`, `gnu` and `both`; `-Map`; `-z stack-size`; `--sysroot`.
 - `--dependency-file`: a rule of `make` for the output with every file that was read, as GNU ld writes it.
 - TLS descriptors (`-mtls-dialect=gnu2`): direct in a program, kept in a shared library.
+- `--require-defined`, `--init`, `--fini`, `-y`, `--retain-symbols-file` (for `.symtab`), `--package-metadata`.
+- `-f`, `-F`, `--audit`, `-P`, `--spare-dynamic-tags`, `--dynamic-list-data`, `--Bsymbolic-non-weak`,
+  `--Bsymbolic-non-weak-functions`, `--Bno-symbolic`, `--no-icf`, `-z nodump`.
+- `--start-lib`/`--end-lib`, `--undefined-glob`, `--unique`, `--reverse-sections`, `--shuffle-sections`, `-z nocopyreloc`.
+  `-C` is not taken: the native build cannot change directory.
+- Options about warnings, statistics and how the process ends (`-w`, `--stats`, `--perf`, `--quick-exit`, ...) are accepted.
 
 ## One object of several: `-r`
 
@@ -211,10 +217,35 @@ is an error.
 `GLIBC_ABI_DT_RELR` needed of `libc.so`); a `libc.so` that does not define that version keeps them in `.rela.dyn`. The
 encoding is per output section, so it needs no second layout. `--pack-dyn-relocs=relr` and `none` say the same.
 
+## Relocations kept, unpaged and flat outputs
+
+`scripts/nfld-emit.rb`. `--emit-relocs` and `-n`/`-N` are x86-64 only; none of the three goes with `-r`.
+
+- `-q`, `--emit-relocs`: a `.rela` section for each output section with relocations, against the output's symbol table, which
+  gets a symbol for each section. As GNU ld: a symbol the table does not have is its section's with the place in the addend,
+  a relocation of a dropped function (debug information) is `R_X86_64_NONE`, thread-local ones keep their type, and a load
+  through the GOT that was made direct is `R_X86_64_PC32`. Which instruction nfld makes of such a load differs from GNU ld
+  in a program that does not move (GNU ld: `mov $foo`, `R_X86_64_32S`; nfld: `lea`). Not with `--strip-all`.
+- `-n`, `--nmagic`, `-N`, `--omagic`: static links with one `PT_LOAD` that has every section, packed by their alignments, and
+  neither the ELF header nor the program headers (so `__ehdr_start` is undefined, and a glibc program does not link, as with
+  GNU ld). `-N` marks the code writable too. `-Ttext`, `-Tdata` and `--section-start` may put a section before the ones it
+  follows; it gets a segment of its own. With a linker script the script's segments stay and only the headers are left out.
+  Refused with `-shared` and `-pie`.
+- `--oformat=binary`: what `objcopy -O binary` makes of the output, gaps zero, by load address. With a linker script that is
+  what GNU ld writes; without one, GNU ld's image starts with other sections than nfld's.
+
+## Separate debug files
+
+`--separate-debug-file[=FILE]` (`scripts/nfld-debugfile.rb`; `OUTPUT.dbg` by default) splits the output after it is written, as mold
+lays it out: the program loses the debug sections and `.symtab`, and `.gnu_debuglink` names the debug file (its base name and its
+CRC), which gdb looks for beside the program. The debug file has all the sections, the program's as `NOBITS` but for the notes, so
+both have the build ID. It is not done with `-r`, `--oformat=binary` or `--emit-relocs`, and nothing runs in the background
+(`--detach` changes nothing).
+
 ## What it does not do
 
 An error with exit status 3: some commands of linker scripts (above), other machines, clang's LTO objects, a `-r` output of more than 65279
-sections, `--emit-relocs`, `-N`, `-n`, a section's address before the ones that precede it, options nfld does not know.
+sections, a section's address before the ones that precede it (but with `-n` or `-N`), options nfld does not know.
 
 Accepted and ignored: `-O1` and up, and
 `-z cet-report=error` (nfld does not look at the objects' CET marks).
@@ -263,6 +294,10 @@ docs/notes/mrbbc-pathb.md), and the output is written by several processes.
 pages where they are given on request (`transparent_hugepage` `madvise`). The 134 MB link took 144 ms rather than 155 ms
 (31 alternating runs) with 18,000 page faults rather than 44,000, and 6 MB more memory at most. Running the executable
 itself does not set it.
+
+It also sets `UV_USE_IO_URING=0`. libuv 1.48 starts an io_uring for each process of a link, with a kernel thread that polls
+it on a processor the other processes want. Without it the same link took 134 ms rather than 141 ms, with zstd 259 ms
+rather than 268 ms (medians of 61 alternating runs, 4 processors).
 
 ## Several processes
 
