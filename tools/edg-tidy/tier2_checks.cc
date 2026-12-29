@@ -236,11 +236,21 @@ bool place_at_repeated_return_type(const SourceBuffer &buf, size_t at, Diagnosti
   while (s < buf.text.size() && isspace((unsigned char)buf.text[s])) ++s;
   size_t e = s;
   while (e < buf.text.size() && is_name(buf.text[e])) ++e;
-  if (e == s || e >= buf.text.size() || buf.text[e] != '(') return false;
+  /* Template arguments belong to the type's name. */
+  auto past_arguments = [&](size_t q) {
+    if (q >= buf.text.size() || buf.text[q] != '<') return q;
+    for (int depth = 0; q < buf.text.size() && buf.text[q] != ';'; ++q) {
+      if (buf.text[q] == '<') ++depth;
+      else if (buf.text[q] == '>' && --depth == 0) return q + 1;
+    }
+    return q;
+  };
   const std::string name = buf.text.substr(s, e - s);
+  e = past_arguments(e);
+  if (name.empty() || e >= buf.text.size() || buf.text[e] != '(') return false;
   for (size_t p = buf.text.rfind(name, at - 1); p != std::string::npos && p > 0;
        p = buf.text.rfind(name, p - 1)) {
-    size_t q = p + name.size();
+    size_t q = past_arguments(p + name.size());
     if (is_name(buf.text[p - 1]) || q >= buf.text.size() || !isspace((unsigned char)buf.text[q])) {
       continue;
     }

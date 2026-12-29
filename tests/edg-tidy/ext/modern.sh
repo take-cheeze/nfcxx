@@ -791,3 +791,34 @@ echo "=== internal linkage past extern C in text ==="
 out="$("$BIN" --checks='-*,misc-use-internal-linkage' "$TMP/externc/e.cpp" -- -std=c++17 |
   sed -n 's#^.*/e.cpp:\([0-9]*:[0-9]*\): warning: .*#\1#p' | LC_ALL=C sort -t: -k1n -k2n | tr '\n' ' ')"
 assert_eq "internal linkage past extern C in text" "$out" '3:5 7:5 '
+
+# Value-initialized returns, and defaults of lambdas and delegating constructors.
+mkdir -p "$TMP/retdef"
+cat > "$TMP/retdef/t.cpp" <<'EOF'
+#include <string>
+#include <vector>
+struct Result { Result(); Result(int); int v; };
+struct R {
+  explicit R(bool a, bool b = false, bool c = false) {}
+  R(int a, const char *m = nullptr) : R(a != 0) {}
+};
+void f() {
+  auto def = [&](int o, void *data = nullptr) {};
+  auto bin = [](bool neg2 = false, int x = 1) {};
+}
+Result r1() { return Result(); }
+std::string r2() { return std::string(); }
+std::vector<int> r3(int x) { if (x) return std::vector<int>(); return std::vector<int>(x); }
+Result r4() { return Result{}; }
+Result r5(int x) { return Result(x); }
+struct A { int a, b; };
+A r6() { return A(); }
+int r7() { return int(); }
+EOF
+echo "=== value-initialized returns and lambda defaults ==="
+out="$("$BIN" --checks='-*,fuchsia-default-arguments-declarations' "$TMP/retdef/t.cpp" -- -std=c++17 |
+  sed -n 's#^.*/t.cpp:\([0-9]*:[0-9]*\): warning: .*#\1#p' | LC_ALL=C sort -u -t: -k1n -k2n | tr '\n' ' ')"
+assert_eq "fuchsia-default-arguments-declarations" "$out" '5:22 5:38 6:12 9:25 10:17 10:36 '
+out="$("$BIN" --checks='-*,modernize-return-braced-init-list' "$TMP/retdef/t.cpp" -- -std=c++17 |
+  sed -n 's#^.*/t.cpp:\([0-9]*:[0-9]*\): warning: .*#\1#p' | LC_ALL=C sort -u -t: -k1n -k2n | tr '\n' ' ')"
+assert_eq "modernize-return-braced-init-list" "$out" '12:22 13:27 14:44 16:27 18:17 '

@@ -2540,6 +2540,25 @@ static void tidy_check_stmt(a_statement_ptr stmt) {
             }
           }
         }
+        /* `return Type();` value-initializes: no arguments to see. */
+        if (s->variant.return_dynamic_init != NULL && g_curr_routine != NULL) {
+          a_dynamic_init_ptr di = s->variant.return_dynamic_init;
+          a_type_ptr rft = skip_typerefs(g_curr_routine->type);
+          a_type_ptr rret = rft != NULL && rft->kind == tk_routine
+                                ? skip_typerefs(rft->variant.routine.return_type) : NULL;
+          const a_boolean empty_ctor = di->kind == dik_constructor && di->variant.constructor.args == NULL &&
+                                       di->variant.constructor.ptr != NULL &&
+                                       !di->variant.constructor.ptr->is_explicit_constructor;
+          a_line_number rline = 0;
+          if (rret != NULL && (rret->kind == tk_class || rret->kind == tk_struct || rret->kind == tk_union) &&
+              (empty_ctor || di->kind == dik_zero) && tidy_in_primary(&s->position, &rline)) {
+            /* tier2_checks.cc keeps the `return Type(` of the declared type. */
+            push_sem_diag(EDG_SEM_RETURN_BRACED_INIT, "modernize-return-braced-init-list",
+                          (uint32_t)rline, (uint32_t)s->position.column,
+                          "avoid repeating the return type from the declaration; use a braced initializer list instead",
+                          NULL);
+          }
+        }
         /* modernize-return-braced-init-list: `return Type(args...);` */
         if (s->variant.return_dynamic_init != NULL &&
             s->variant.return_dynamic_init->kind == dik_constructor &&

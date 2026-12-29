@@ -6162,11 +6162,13 @@ void check_wave8_rules(const SourceBuffer &buf, const std::vector<Tok> &toks, bo
       }
     }
 
-    if (do_defaults && t.kind == EDG_TOK_LPAREN && i > 0 && kind(i - 1) == EDG_TOK_IDENTIFIER &&
+    if (do_defaults && t.kind == EDG_TOK_LPAREN && i > 0 &&
+        (kind(i - 1) == EDG_TOK_IDENTIFIER || kind(i - 1) == EDG_TOK_RBRACKET) &&
         !id(i - 1, "for") && !id(i - 1, "if") && !id(i - 1, "while") && !id(i - 1, "switch")) {
       const size_t close = find_matching(toks, i);
       if (close == npos || !(kind(close + 1) == EDG_TOK_SEMI || kind(close + 1) == EDG_TOK_LBRACE ||
-                             id(close + 1, "const"))) {
+                             id(close + 1, "const") || id(close + 1, ":") || id(close + 1, "->") ||
+                             id(close + 1, "noexcept") || id(close + 1, "mutable"))) {
         continue;
       }
       int depth = 0;
