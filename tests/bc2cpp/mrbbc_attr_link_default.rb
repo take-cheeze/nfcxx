@@ -52,6 +52,12 @@ Dir.mktmpdir('mrbbc-attr-link') do |dir|
   empty = File.join(dir, 'empty.link')
   File.write(empty, "reader _read_attribute\nwriter _write_attribute\n")
   check.call('BC2CPP_MRBBC_ATTR_LINK of no class', predicted(sources, dir, 'BC2CPP_MRBBC_ATTR_LINK' => empty), nil)
+  # mrbc_rb's parts of a file (FILE#D, FILE#L<first>-<last>) are model files too
+  list = File.join(dir, 'parts.txt')
+  File.write(list, "#{File.join(app, 'app/models/post.rb')}#D\n#{File.join(app, 'app/models/draft.rb')}#L1-5\n")
+  parts = File.join(dir, 'parts.link')
+  system(RbConfig.ruby, File.join(root, 'scripts/mrbbc-attr-link.rb'), "--sources=#{list}", '-o', parts, exception: true)
+  check.call('parts of files', File.readlines(parts, chomp: true).grep(/\Aclass /), ['class Draft id title rank', 'class Post id title body rank'])
   # the same program with no schema above its models
   bare = File.join(dir, 'bare')
   copies = names.map do |name|

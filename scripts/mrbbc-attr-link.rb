@@ -99,11 +99,13 @@ module MrbbcAttrLink
 
   # The schema of each model file among a program's sources: { schema => [[models directory, file]] }. A model file is one
   # under an app/models directory; its schema is the db/structure.sql, else db/schema.rb, of the nearest directory above that
-  # has one (a plugin's models use the application's). Files with no schema above them are left out.
+  # has one (a plugin's models use the application's). Files with no schema above them are left out. A source may be one of
+  # mrbc_rb's parts of a file (FILE#D, FILE#L<first>-<last>).
   def self.detect(sources)
     found = {}
     schemas = {}
     sources.each do |source|
+      source = source.sub(/#(?:D|L\d+-\d+)\z/, '') # (mrbc_rb's FILE#D and FILE#L<first>-<last> inputs)
       at = source.rindex('/app/models/')
       next unless at && source.end_with?('.rb')
 
