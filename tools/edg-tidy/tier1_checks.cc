@@ -1219,7 +1219,11 @@ void check_use_nullptr(const SourceBuffer &buf,
     if (toks[i].kind == EDG_TOK_NUMBER && toks[i].text == "0") {
       bool is_ptr_zero = false;
       /* Pattern 1: `T *p = 0` or `p = 0` where p is a known pointer var */
-      if (i >= 2 && toks[i - 1].kind == EDG_TOK_ASSIGN &&
+      /* `*p = 0;` stores through the pointer. */
+      const bool stored_through = i >= 4 && toks[i - 3].kind == EDG_TOK_STAR &&
+                                  (toks[i - 4].kind == EDG_TOK_SEMI || toks[i - 4].kind == EDG_TOK_LBRACE ||
+                                   toks[i - 4].kind == EDG_TOK_RBRACE || toks[i - 4].kind == EDG_TOK_RPAREN);
+      if (!stored_through && i >= 2 && toks[i - 1].kind == EDG_TOK_ASSIGN &&
           toks[i - 2].kind == EDG_TOK_IDENTIFIER) {
         if (pointer(i - 2)) {
           /* Make sure `0` is the whole initializer (followed by `;`, `,`, `)`) */
@@ -1379,6 +1383,18 @@ void check_redundant_expression(const SourceBuffer &buf,
     }
     if (k == EDG_TOK_LT && rhs_end + 1 < n && toks[rhs_end + 1].kind == EDG_TOK_LT) same = false;
     if (!same || effect) continue;
+    /* `x != x` asks whether a floating number is one. */
+    if (len == 1 && toks[lhs_start].kind == EDG_TOK_IDENTIFIER && (k == EDG_TOK_EQ_EQ || k == EDG_TOK_EXCLAIM_EQ)) {
+      size_t d = lhs_start;
+      while (d-- > 1) {
+        if (toks[d].text != toks[lhs_start].text) continue;
+        size_t w = d - 1;
+        while (w > 0 && (toks[w].kind == EDG_TOK_AMP || toks[w].is_id("const"))) --w;
+        /* a declaration, not a use */
+        if (toks[w].is_id("double") || toks[w].is_id("float")) break;
+      }
+      if (d > 0 && d < lhs_start) continue;
+    }
     out.push_back({buf.path, toks[i].line, toks[i].col, "misc-redundant-expression",
                    ternary ? "'true' and 'false' expressions are equivalent" : "both sides of operator are equivalent",
                    {}, false});

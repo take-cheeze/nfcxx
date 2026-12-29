@@ -1313,9 +1313,16 @@ void simplify_boolean(const TokenPass &pass) {
     if (close == std::string::npos || close + 1 >= n) continue;
     const Branch then = branch(close + 1);
     if (!then.at) continue;
+    /* The fall-through return pairs only with an `if` that is a statement of a
+       block, and not with the last of a chain of them. */
+    const int before = t[i - 1].kind;
+    const bool in_block = before == EDG_TOK_SEMI || before == EDG_TOK_LBRACE || before == EDG_TOK_RBRACE ||
+                          before == EDG_TOK_COLON;
+    const bool chained = before == EDG_TOK_SEMI && i >= 4 && literal(i - 2) && t[i - 3].is_id("return") &&
+                         t[i - 4].kind == EDG_TOK_RPAREN;
     Branch other;
     if (then.end + 1 < n && t[then.end + 1].is_id("else")) other = branch(then.end + 2);
-    else if (then.target == "return") other = branch(then.end + 1); /* `if (x) return true; return false;` */
+    else if (then.target == "return" && in_block && !chained) other = branch(then.end + 1); /* `if (x) return true; return false;` */
     if (!other.at || other.target != then.target || t[other.at].text == t[then.at].text) continue;
     report(then.at, then.target == "return" ? "in conditional return statement" : "in conditional assignment");
   }

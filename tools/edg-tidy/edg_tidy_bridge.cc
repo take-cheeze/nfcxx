@@ -1771,11 +1771,10 @@ static void tidy_check_unused_raii(a_statement_ptr s) {
   if (s->next == NULL || s->compiler_generated || (s->next->kind == stmk_return && s->next->compiler_generated)) return;
   an_expr_node_ptr e = s->expr;
   if (e != NULL && e->kind == enk_object_lifetime) e = e->variant.object_lifetime.expr;
-  if (e != NULL && e->kind == enk_operation && e->variant.operation.operands != NULL &&
-      e->variant.operation.kind == eok_cast) {
-    e = e->variant.operation.operands;
-  }
   if (e == NULL || e->kind != enk_temp_init || e->variant.init.dynamic_init == NULL) return;
+  /* Only a construction written here: not a call's result, nor a cast. */
+  const a_dynamic_init_kind made = e->variant.init.dynamic_init->kind;
+  if (made != dik_constructor && made != dik_zero) return;
   a_type_ptr t = e->type ? skip_typerefs(e->type) : NULL;
   if (t == NULL || (t->kind != tk_class && t->kind != tk_struct)) return;
   a_class_type_supplement_ptr supp = class_type_supp(t);
@@ -2999,7 +2998,7 @@ static void tidy_check_local_var_list(const std::vector<a_variable_ptr> &locals)
     }
 
     /* cppcoreguidelines-init-variables: uninitialized scalar/pointer local */
-    if (lv->init_kind == initk_none &&
+    if (lv->init_kind == initk_none && lv->source_corresp.decl_position.macro_context == 0 &&
         (lvt->kind == tk_integer || lvt->kind == tk_float ||
          (lvt->kind == tk_pointer && !lvt->variant.pointer.is_reference))) {
       char msg[512];
@@ -4408,7 +4407,10 @@ static void tidy_check_scope(a_scope_ptr scope) {
     for (a_variable_ptr gv = scope->variables; gv != NULL; gv = gv->next) {
       if (gv->compiler_generated || gv->storage_class == sc_extern) continue;
       if (gv->type == NULL) continue;
-      a_type_qualifier_set gq = f_get_type_qualifiers(gv->type, /*top_level=*/TRUE);
+      /* An array is as const as its elements. */
+      a_type_ptr gt = gv->type;
+      while (skip_typerefs(gt)->kind == tk_array) gt = skip_typerefs(gt)->variant.array.element_type;
+      a_type_qualifier_set gq = f_get_type_qualifiers(gt, /*top_level=*/TRUE);
       if ((gq & TQ_CONST) != 0) continue;
       a_line_number gline = 0;
       if (!tidy_in_primary(&gv->source_corresp.decl_position, &gline)) continue;
