@@ -775,3 +775,19 @@ echo "=== trailing return type on redeclarations ==="
 out="$("$BIN" --checks='-*,modernize-use-trailing-return-type' "$TMP/redecl/r.cpp" -- -std=c++17 |
   sed -n 's#^.*/r.cpp:\([0-9]*:[0-9]*\): warning: .*#\1#p' | LC_ALL=C sort -t: -k1n -k2n | tr '\n' ' ')"
 assert_eq "trailing return redeclarations" "$out" '4:4 5:4 6:13 8:14 12:7 13:7 14:20 16:8 17:13 '
+
+# `extern "C" {` in a comment or a literal opens no block.
+mkdir -p "$TMP/externc"
+cat > "$TMP/externc/e.cpp" <<'END'
+// The braces of an `extern "C" {` piece are skipped.
+const char *const kOpen = "extern \"C\" {";
+int usage() { return 2; }
+extern "C" {
+int c_name() { return 0; }
+}
+int after() { return 1; }
+END
+echo "=== internal linkage past extern C in text ==="
+out="$("$BIN" --checks='-*,misc-use-internal-linkage' "$TMP/externc/e.cpp" -- -std=c++17 |
+  sed -n 's#^.*/e.cpp:\([0-9]*:[0-9]*\): warning: .*#\1#p' | LC_ALL=C sort -t: -k1n -k2n | tr '\n' ' ')"
+assert_eq "internal linkage past extern C in text" "$out" '3:5 7:5 '

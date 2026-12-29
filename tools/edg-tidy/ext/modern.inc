@@ -618,7 +618,30 @@ static bool declared_extern_c(a_source_position *pos) {
   const std::string &t = source_text();
   if (!scanned) {
     scanned = true;
-    for (size_t p = t.find("extern \"C\""); p != std::string::npos; p = t.find("extern \"C\"", p + 10)) {
+    /* The same words in a comment or a literal open no block. */
+    for (size_t p = 0; p < t.size(); ++p) {
+      if (t.compare(p, 2, "//") == 0) {
+        p = std::min(t.find('\n', p), t.size());
+        continue;
+      }
+      if (t.compare(p, 2, "/*") == 0) {
+        p = std::min(t.find("*/", p + 2), t.size()) + 1;
+        continue;
+      }
+      if (t[p] == 'R' && p + 1 < t.size() && t[p + 1] == '"') {
+        const size_t open = t.find('(', p + 2);
+        if (open == std::string::npos) break;
+        p = std::min(t.find(")" + t.substr(p + 2, open - p - 2) + "\"", open), t.size());
+        continue;
+      }
+      if (t[p] == '"' || (t[p] == '\'' && (p == 0 || !word_char(t[p - 1])))) {
+        const char quote = t[p];
+        for (++p; p < t.size() && t[p] != quote && t[p] != '\n'; ++p) {
+          if (t[p] == '\\') ++p;
+        }
+        continue;
+      }
+      if (t.compare(p, 10, "extern \"C\"") != 0) continue;
       size_t q = p + 10;
       while (q < t.size() && isspace((unsigned char)t[q])) ++q;
       if (q >= t.size() || t[q] != '{') continue;
