@@ -40,7 +40,7 @@
 # NAME.want next to a program (lower/NAME.rb or lower/rterr/NAME.rb) is its expected output (for a value program, its stdout;
 # for an uncaught error, its last stderr line after the "file:line: " prefix) instead of the pinned mruby's run: for a program
 # that mruby cannot run or answers differently. WANT.md, next to this script, says why each one has it.
-# NAME.flags next to a program holds more mrbbc_lower options for it (prune_uncalled*: --prune-uncalled);
+# NAME.flags next to a program holds more mrbbc_lower options for it (prune_uncalled*: --prune-uncalled; @dir@ is its directory);
 # MRBBC_LOWER_FLAGS=--prune-uncalled checks that pruning changes no program's result.
 # Exit 77 (skip) when mrbc, the mruby interpreter or QBE is missing.
 set -u
@@ -229,7 +229,8 @@ build() {
   # precompiled (mrbc_rb_batch), or compiled here: a program the batch did not compile gets mrbc_rb's own run and message
   [ -s "$work/$base.rite" ] || mrbc -o "$work/$base.rite" "$rb" > /dev/null 2>&1 || { echo "mrbc refused the program"; return 1; }
   local flags=$LOWER_FLAGS
-  [ -f "${rb%.rb}.flags" ] && flags="$flags $(cat "${rb%.rb}.flags")"
+  # (@dir@ in a .flags file: the program's directory, for an option that names a file next to it)
+  [ -f "${rb%.rb}.flags" ] && flags="$flags $(sed "s|@dir@|$(dirname "$rb")|g" "${rb%.rb}.flags")"
   # a moving collector (MRBBC_GC_MMTK) keeps no global that holds an object: the constant slots and closed constants are left out
   case "$RT_CFLAGS" in *MRBBC_GC_MMTK=1*) flags="$(printf '%s\n' "$flags" | sed -E 's/--(static-const|closed-consts)( |$)//g; s/--(static-const-only|closed-native|closed-host)=[^ ]*//g') --no-closed-consts --no-static-const" ;; esac
   # shellcheck disable=SC2086
@@ -1530,6 +1531,38 @@ if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ verified_direct_count == $MRBBC_LOWER_ON
   if [ "$on" != 8 ] || [ "$off" != 0 ]; then
     echo "FAIL verified_direct_count: $on self calls behind a check (8 expected), $off with --no-direct-static-sends"
     fail=1
+  fi
+fi
+
+# UM_PLAIN and ATTR_LINK (lower/attr_link.rb, which runs each way a prediction is wrong): the program calls mrbbc_um_plain,
+# and with the link its self calls of the linked attributes are predicted (stderr's count); --no-um-plain and a --module image
+# have neither, and no link predicts nothing. When the program runs, predicted calls both find their method and miss.
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ attr_link_count == $MRBBC_LOWER_ONLY ]]; then
+  mrbc -o "$work/attr_link_count.rite" "$dir/attr_link.rb" > /dev/null 2>&1
+  al() { "$work/lower" --value="$VALUE" --compact "$@" "$work/attr_link_count.rite" 2> "$work/attr_link_count.err" | grep -c '&"mrbbc_um_plain"'; }
+  al_sites() { sed -n 's/^attr_link: \([0-9]*\) of them.*/\1/p' "$work/attr_link_count.err"; }
+  link=--attr-link=$dir/attr_link.link
+  on=$(al "$link") sites=$(al_sites)
+  plain=$(al) none=$(al_sites)
+  off=$(al "$link" --no-um-plain) off_sites=$(al_sites)
+  module=$(al "$link" --module=100,100) module_sites=$(al_sites)
+  if [ "$on" != 1 ] || [ "$sites" != 16 ] || [ "$plain" != 1 ] || [ -n "$none" ] || [ "$off" != 0 ] || [ -n "$off_sites" ] ||
+     [ "$module" != 0 ] || [ -n "$module_sites" ]; then
+    echo "FAIL attr_link_count: $on calls of mrbbc_um_plain and $sites predicted calls with the link (1 and 16 expected), $plain and [$none] without it (1 and none expected), $off and [$off_sites] with --no-um-plain, $module and [$module_sites] with --module (0 and none expected)"
+    fail=1
+  fi
+  # (--no-ic has no VERIFIED_DIRECT, so nothing is predicted)
+  if [ "$BACKEND" != nfcast-rb ] && [[ " $LOWER_FLAGS " != *" --no-ic "* ]]; then
+    if msg=$(build "$dir/attr_link.rb" attr_link_count); then
+      stats=$(MRBBC_ATTR_LINK_STATS=1 $RUN "$work/attr_link_count" 2>&1 > /dev/null | sed -n 's/^attr_link: \([0-9]*\) predicted calls found their method, \([0-9]*\) did not$/\1 \2/p')
+      if [ "$stats" != "17 6" ]; then
+        echo "FAIL attr_link_count: [$stats] predicted calls that found their method and that did not (17 6 expected)"
+        fail=1
+      fi
+    else
+      echo "FAIL attr_link_count: $msg"
+      fail=1
+    fi
   fi
 fi
 
