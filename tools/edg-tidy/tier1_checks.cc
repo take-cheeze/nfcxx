@@ -2582,6 +2582,42 @@ void check_wave3_rules(const SourceBuffer &buf,
   }
 }
 
+/* google-runtime-int leaves a type written in the arguments of a function with
+   a format attribute: the C library's. */
+static bool in_format_call(const std::vector<Tok> &toks, size_t i) {
+  static const std::unordered_set<std::string> format = {
+      "printf", "fprintf", "sprintf", "snprintf", "asprintf", "dprintf", "vprintf", "vfprintf",
+      "vsnprintf", "scanf", "fscanf", "sscanf", "syslog", "strftime"};
+  int depth = 0;
+  for (size_t k = i; k > 0; --k) {
+    const Tok &t = toks[k - 1];
+    if (t.kind == EDG_TOK_SEMI || t.kind == EDG_TOK_LBRACE || t.kind == EDG_TOK_RBRACE) break;
+    if (t.kind == EDG_TOK_RPAREN) {
+      ++depth;
+    } else if (t.kind == EDG_TOK_LPAREN) {
+      if (depth == 0) {
+        if (k > 1 && format.count(toks[k - 2].text) != 0) return true;
+      } else {
+        --depth;
+      }
+    }
+  }
+  return false;
+}
+
+/* ... and the type of a range-based for statement's variable. */
+static bool is_range_for_type(const std::vector<Tok> &toks, size_t i) {
+  size_t b = i;
+  while (b > 0 && (toks[b - 1].is_id("unsigned") || toks[b - 1].is_id("signed") || toks[b - 1].is_id("const"))) --b;
+  if (b < 2 || toks[b - 1].kind != EDG_TOK_LPAREN || !toks[b - 2].is_id("for")) return false;
+  size_t e = i + 1;
+  while (e < toks.size() && (toks[e].is_id("long") || toks[e].is_id("int") || toks[e].is_id("const") ||
+                             toks[e].text == "&" || toks[e].text == "&&" || toks[e].text == "*")) {
+    ++e;
+  }
+  return e + 1 < toks.size() && toks[e + 1].text == ":";
+}
+
 void check_wave4_rules(const SourceBuffer &buf,
                        const std::vector<Tok> &toks,
                        const std::vector<RawDefine> &defines,
@@ -2953,7 +2989,7 @@ void check_wave4_rules(const SourceBuffer &buf,
     if (do_rt_int && i > literal_params_end && (t.is_id("short") || t.is_id("long"))) {
       const bool prev_long = i > 0 && toks[i - 1].is_id("long");
       const bool long_double = i + 1 < n && toks[i + 1].is_id("double");
-      if (!prev_long && !long_double) {
+      if (!prev_long && !long_double && !in_format_call(toks, i) && !is_range_for_type(toks, i)) {
         /* Reported where the type's specifiers start. */
         size_t b = i;
         while (b > 0 && (toks[b - 1].is_id("unsigned") || toks[b - 1].is_id("signed"))) --b;

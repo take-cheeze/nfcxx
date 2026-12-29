@@ -598,3 +598,36 @@ EXPR_EOF
 expr_case misc-const-correctness "$TMP/const-forward.cpp" \
   "5:38 10:12 11:12 12:12 13:19 14:27"
 
+# google-runtime-int leaves format arguments and range-for variables.
+cat > "$TMP/runtime-int.cpp" <<'EXPR_EOF'
+#include <cstdio>
+#include <vector>
+void a(long long v, unsigned long long h) {
+  char b[64];
+  std::snprintf(b, 64, "%lld", static_cast<long long>(v));
+  std::snprintf(b, 64, "%llu", (unsigned long long)h);
+  printf("%lld", static_cast<long long>(v));
+}
+void c(long q) {
+  for (long o : {q, q}) (void)o;
+  std::vector<long> s;
+  for (long o2 : s) (void)o2;
+  auto x = static_cast<long long>(q);
+}
+EXPR_EOF
+expr_case google-runtime-int "$TMP/runtime-int.cpp" \
+  "3:8 3:21 9:8 11:15 13:24"
+
+# An enumerator from a header is no system macro, however it is spelled.
+cat > "$TMP/flags.h" <<'EXPR_EOF'
+#include <cstdint>
+enum : std::uint8_t { P_WRITABLE = 1, P_ENUM = 2 };
+EXPR_EOF
+cat > "$TMP/flags.cpp" <<'EXPR_EOF'
+#include "flags.h"
+bool a(std::uint8_t flags) {
+  return (flags & (P_WRITABLE | P_ENUM)) != 0;
+}
+EXPR_EOF
+expr_case bugprone-signed-bitwise "$TMP/flags.cpp" \
+  "3:19"
