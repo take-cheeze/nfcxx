@@ -9514,6 +9514,13 @@ void mrbbc_setiv_ic(const MV *self, const char *name, const MV *val, void *cell)
   if ((v = ivar_ic_kslot(ic, self)) != NULL && !HDR(ptr_of(self))->frozen) {
     MObj *o = obj_of(self);
     const long j = (long)((IvSlot *)(void *)v - o->slot);
+    if (!HDR(o)->stack && !o->ordered && o->hi <= j && o->iv == NULL) {
+      o->hi = (unsigned char)(j + 1);
+      GC_REMEMBER(o);
+      o->slot[j].val = nil_value();
+      rc_push_item(&o->slot[j].val, *val);
+      return;
+    }
     v = obj_ivar_add_at(self, ivl_sym(o->cls, j), j);
     rc_push_item(v, *val);
     return;
@@ -9664,6 +9671,13 @@ void mrbbc_setiv_ic_i(const MV *self, int sym, const MV *val, void *cell) {
   if ((v = ivar_ic_kslot(ic, self)) != NULL && !HDR(ptr_of(self))->frozen) {
     MObj *o = obj_of(self);
     const long j = (long)((IvSlot *)(void *)v - o->slot);
+    if (!HDR(o)->stack && !o->ordered && o->hi <= j && o->iv == NULL) {
+      o->hi = (unsigned char)(j + 1);
+      GC_REMEMBER(o);
+      o->slot[j].val = nil_value();
+      rc_push_item(&o->slot[j].val, *val);
+      return;
+    }
     v = obj_ivar_add_at(self, ivl_sym(o->cls, j), j);
     rc_push_item(v, *val);
     return;
@@ -13340,6 +13354,16 @@ long mrbbc_bind(MV *r1, const MV *argv, long argc, long kw, long shape) {
     mv_fstore(&r1[m1], argv[1 + m1]);
     return 0;
   }
+  /* common optional/options-hash call without rest/post/keyword-params (def foo(a, opts = {}) called with foo(x, k: v) or foo(x)) */
+  if (kd == 0 && (r | m2) == 0 && (strict || (m1 + o) < 2 || argc != 1 || tag_of(&argv[1]) != MRBBC_ARY)) {
+    const long n = argc + kw;
+    if (n >= m1 && n <= m1 + o) {
+      long k;
+      for (k = 0; k < n; k++) mv_fstore(&r1[k], argv[1 + k]);
+      for (k = n; k < m1 + o; k++) mv_fstore(&r1[k], nil_value());
+      return n - m1;
+    }
+  }
   return bind_full(r1, argv, argc, kw, m1, o, r, m2, kd, strict);
 }
 
@@ -14173,6 +14197,39 @@ void mrbbc_hash_new(MV *dst, long cap) {
 void mrbbc_hash_lit(MV *dst, MV *tmp, const MV *pairs, long n) {
   long i;
   mrbbc_hash_new(tmp, n);
+#if MRBBC_VALUE != 16
+  if (n > 0 && n <= 8) {
+    int all_sym = 1;
+    for (i = 0; i < n; i++) {
+      if ((pairs[2 * i].w & 3) != 2) { all_sym = 0; break; }
+    }
+    if (all_sym) {
+      MHash *h = hash_of(tmp);
+      MV *keys = h->keys, *vals = h->vals;
+      long len = 0;
+      for (i = 0; i < n; i++) {
+        MV k = pairs[2 * i], v = pairs[2 * i + 1];
+        long j;
+        for (j = 0; j < len; j++) {
+          if (keys[j].w == k.w) {
+            rc_set_item(&vals[j], v);
+            goto next_pair;
+          }
+        }
+        keys[len] = nil_value();
+        vals[len] = nil_value();
+        rc_push_item(&keys[len], k);
+        rc_push_item(&vals[len], v);
+        len++;
+      next_pair:;
+      }
+      h->len = len;
+      GC_REMEMBER(h);
+      rc_fput(dst, *tmp);
+      return;
+    }
+  }
+#endif
   for (i = 0; i < n; i++) mrbbc_hash_set(tmp, &pairs[2 * i], &pairs[2 * i + 1]);
   rc_fput(dst, *tmp);
 }
@@ -21601,8 +21658,9 @@ void mrbbc_instance_exec(MV *dst, MV *argv, long argc, const MV *blk) {
  * (mrbbc_user_call_kw); -1 when the block has run. */
 static const char *shape_line(const char *shapes, long id);
 static void method_def(const Clo *c, MDef *d);
+static struct { const char *bshapes; int id; unsigned char kind; } kw_shape_cache[256];
+
 static int kw_block_run(MV *dst, MV *argv, long argc, const MV *blk, long kw, const char *bshapes, int rebind) {
-  const char *line;
   int keywords = 0;
   if (tag_of(blk) == MRBBC_BLK && clo_of(blk)->meth) {
     const Clo *c = clo_of(blk);
@@ -21613,13 +21671,36 @@ static int kw_block_run(MV *dst, MV *argv, long argc, const MV *blk, long kw, co
     return check_arity(&d, argc, kw);
   }
   if (tag_of(blk) == MRBBC_BLK && !clo_of(blk)->collect && !clo_of(blk)->spread) {
-    line = shape_line(bshapes, clo_of(blk)->id);
-    if (line == NULL || line[0] == 'U') mrbbc_raise("NotImplementedError", "a call with keyword arguments of this block is not lowered yet");
-    {
-      const char *k = strstr(line, " key"), *eol = strchr(line, '\n');
-      if (k == NULL || (eol != NULL && k > eol)) k = strstr(line, " nokey");
-      keywords = k != NULL && (eol == NULL || k < eol);
+    const int bid = clo_of(blk)->id;
+    const unsigned slot = (unsigned)bid & 255u;
+    unsigned char kind;
+    if (kw_shape_cache[slot].bshapes == bshapes && kw_shape_cache[slot].id == bid && kw_shape_cache[slot].kind != 0) {
+      kind = kw_shape_cache[slot].kind;
+    } else {
+      const char *line = shape_line(bshapes, bid);
+      if (line == NULL || line[0] == 'U') {
+        kind = 1;
+      } else {
+        const char *eol = strchr(line, '\n');
+        const size_t llen = eol != NULL ? (size_t)(eol - line) : strlen(line);
+        const char *p = line, *end = line + llen;
+        int has_kw = 0;
+        while (p < end) {
+          if (*p == ' ' && ((end - p >= 4 && memcmp(p, " key", 4) == 0) ||
+                            (end - p >= 6 && memcmp(p, " nokey", 6) == 0))) {
+            has_kw = 1;
+            break;
+          }
+          p++;
+        }
+        kind = has_kw ? 3 : 2;
+      }
+      kw_shape_cache[slot].bshapes = bshapes;
+      kw_shape_cache[slot].id = bid;
+      kw_shape_cache[slot].kind = kind;
     }
+    if (kind == 1) mrbbc_raise("NotImplementedError", "a call with keyword arguments of this block is not lowered yet");
+    keywords = (kind == 3);
   }
   if (keywords) dm_entry_kw = kw;
   else if (kw == 1) {
@@ -40682,36 +40763,37 @@ static inline __attribute__((always_inline)) long method_enter_bind(MrbbcGCFrame
                                                                     long desc) {
   unsigned long ud = (unsigned long)desc;
   long n = (long)(ud >> 22);
-  /* the common case (mrbbc_bind's): only required parameters, as many as the call gave, and no keywords. Self and the
-   * arguments are written once, the other registers made nil, and the frame registered as mrbbc_method_enter does. */
-  if (((ud >> 6) & 0x3fffUL) == 0 && kw == 0 && argc == (long)(ud & 0x3fUL) && argc < n) {
-    long k;
-    rc_fput(&frame[0], argv[0]);
-    for (k = 1; k <= argc; k++) rc_fput(&frame[k], argv[k]);
-    /* (k is opaque to the compiler, which would make the loop a call of memset: more than the few stores a frame needs) */
-    for (; k + 1 < n; k += 2) {
-      __asm__("" : "+r"(k));
-      frame[k] = nil_value();
-      frame[k + 1] = nil_value();
+  /* the common case (mrbbc_bind's): required/optional parameters (no post, rest or keyword parameters, bits 12..19), with
+   * optional options-hash (kw <= 1). Self and the arguments are written once, the other registers made nil, and the frame
+   * registered as mrbbc_method_enter does. */
+  if (((ud >> 12) & 0xffUL) == 0 && (unsigned long)kw <= 1UL) {
+    const long m1 = (long)(ud & 0x3fUL), o = (long)((ud >> 6) & 0x3fUL);
+    const long given = argc + kw;
+    if (given >= m1 && given <= m1 + o && given < n) {
+      long k;
+      rc_fput(&frame[0], argv[0]);
+      for (k = 1; k <= given; k++) rc_fput(&frame[k], argv[k]);
+      /* (k is opaque to the compiler, which would make the loop a call of memset: more than the few stores a frame needs) */
+      for (; k + 1 < n; k += 2) {
+        __asm__("" : "+r"(k));
+        frame[k] = nil_value();
+        frame[k + 1] = nil_value();
+      }
+      if (k < n) frame[k] = nil_value();
+      f->prev = gc_top;
+      f->base = frame;
+      f->n = n;
+      f->pin = NULL;
+      f->alias_owner = pending_alias_owner;
+      pending_alias_owner = NULL;
+      gcf_tail_reset(f);
+#if MRBBC_SOURCE_POSITIONS
+      f->pos_file = NULL;
+      f->pos_line = NULL;
+#endif
+      gc_top = f;
+      return given - m1;
     }
-    if (k < n) frame[k] = nil_value();
-    f->prev = gc_top;
-    f->base = frame;
-    f->n = n;
-    f->pin = NULL;
-    f->alias_owner = pending_alias_owner;
-    pending_alias_owner = NULL;
-    gcf_tail_reset(f);
-#if MRBBC_SOURCE_POSITIONS
-    f->pos_file = NULL;
-    f->pos_line = NULL;
-#endif
-#if MRBBC_SOURCE_POSITIONS
-  f->pos_file = NULL;
-  f->pos_line = NULL;
-#endif
-    gc_top = f;
-    return 0;
   }
   return method_enter_bind_full(f, frame, argv, argc, kw, desc);
 }
