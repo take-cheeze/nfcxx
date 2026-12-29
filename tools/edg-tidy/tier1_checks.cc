@@ -1786,6 +1786,7 @@ void check_extra_token_rules(const SourceBuffer &buf,
   std::vector<std::string> last_access_at_depth(32);
 
 
+  size_t c_linkage_end = 0; /* the last token under `extern "C"` */
   for (size_t i = 0; i < n; ++i) {
     const Tok &t = toks[i];
 
@@ -1815,7 +1816,14 @@ void check_extra_token_rules(const SourceBuffer &buf,
     }
 
     /* 3. modernize-use-using */
-    if (do_using && t.is_id("typedef")) {
+    /* IgnoreExternC: a `typedef` that C must read too stays. */
+    if (do_using && t.is_id("extern") && i + 2 < n && toks[i + 1].text == "\"C\"" &&
+        option_bool("modernize-use-using", "IgnoreExternC", true)) {
+      size_t end = toks[i + 2].kind == EDG_TOK_LBRACE ? find_matching(toks, i + 2) : i + 2;
+      while (end < n && toks[i + 2].kind != EDG_TOK_LBRACE && toks[end].kind != EDG_TOK_SEMI) ++end;
+      c_linkage_end = end == std::string::npos ? n : end;
+    }
+    if (do_using && t.is_id("typedef") && (c_linkage_end == 0 || i > c_linkage_end)) {
       Diagnostic d{buf.path, t.line, t.col, "modernize-use-using",
                    "use 'using' instead of 'typedef'", {}, false};
       out.push_back(std::move(d));
@@ -3204,8 +3212,10 @@ void check_wave4_rules(const SourceBuffer &buf,
         for (size_t k = b; k <= i; ++k) written += (k > b ? " " : "") + toks[k].text;
         if (i + 1 < n && toks[i + 1].is_id("long")) written += " long";
         out.push_back({buf.path, toks[b].line, toks[b].col, "google-runtime-int",
-                       "consider replacing '" + written + "' with '" + (is_unsigned ? "uint" : "int") +
-                           (t.is_id("short") ? "16'" : "64'"),
+                       "consider replacing '" + written + "' with '" +
+                           option_string("google-runtime-int", is_unsigned ? "UnsignedTypePrefix" : "SignedTypePrefix",
+                                         is_unsigned ? "uint" : "int") +
+                           (t.is_id("short") ? "16" : "64") + option_string("google-runtime-int", "TypeSuffix", "") + "'",
                        {}, false});
       }
     }
@@ -6804,7 +6814,9 @@ void check_wave8_rules(const SourceBuffer &buf, const std::vector<Tok> &toks, bo
   }
 
   const long long limit = option_int("readability-function-cognitive-complexity", "Threshold", 25);
-  const Macros macros = do_complex ? defined_macros(buf.text) : Macros();
+  const Macros macros = do_complex && !option_bool("readability-function-cognitive-complexity", "IgnoreMacros", false)
+                            ? defined_macros(buf.text)
+                            : Macros();
   const auto complexity = [&](const Tok &at, const std::string &what, size_t head, size_t body, size_t end) {
     const int score = cognitive_complexity(toks, head, body, end, macros);
     if (score > limit) {
@@ -6889,8 +6901,14 @@ void check_wave8_rules(const SourceBuffer &buf, const std::vector<Tok> &toks, bo
         const size_t close = find_matching(toks, j + 1);
         const std::vector<std::string> theirs = parameter_names(toks, j + 1, close);
         bool differ = false;
+        const bool strict = option_bool("readability-inconsistent-declaration-parameter-name", "Strict", false);
+        /* Not Strict: a name may be another one's beginning or end. */
+        auto ends = [](const std::string &a, const std::string &b) {
+          return a.rfind(b, 0) == 0 || (a.size() >= b.size() && a.compare(a.size() - b.size(), b.size(), b) == 0);
+        };
         for (size_t p = 0; theirs.size() == mine.size() && p < mine.size(); ++p) {
-          differ |= !mine[p].empty() && !theirs[p].empty() && mine[p] != theirs[p];
+          differ |= !mine[p].empty() && !theirs[p].empty() && mine[p] != theirs[p] &&
+                    (strict || !(ends(mine[p], theirs[p]) || ends(theirs[p], mine[p])));
         }
         if (differ) {
           report(toks[j], "readability-inconsistent-declaration-parameter-name",

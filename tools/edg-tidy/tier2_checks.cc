@@ -541,6 +541,7 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
     /* A `goto` written here has the token check's finding, withdrawn if it is
        exempt.  clang takes one from a macro for a backward jump. */
     if (d.check == "cppcoreguidelines-avoid-goto" && sd.entity_name) {
+      if (buf.text.compare(at, 4, "goto") != 0 && option_bool(d.check, "IgnoreMacros", false)) continue;
       if (buf.text.compare(at, 4, "goto") == 0) {
         if (strcmp(sd.entity_name, "exempt") != 0) continue;
         d.message = kWithdraw;

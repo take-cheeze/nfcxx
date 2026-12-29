@@ -555,7 +555,23 @@ void finish_diags(const SourceBuffer &buf, std::vector<Diagnostic> &diags, const
     f.d = std::move(d);
     res.findings.push_back(std::move(f));
   };
+  std::vector<std::regex> allowed_names;
+  for (const std::string &pattern : option_list("bugprone-reserved-identifier", "AllowedIdentifiers", "")) {
+    try {
+      allowed_names.emplace_back(pattern);
+    } catch (const std::regex_error &) {
+    }
+  }
+  auto allowed = [&](const Diagnostic &d) {
+    if (allowed_names.empty() || d.check != "bugprone-reserved-identifier") return false;
+    const size_t from = d.message.find('\''), to = d.message.find('\'', from + 1);
+    if (from == std::string::npos || to == std::string::npos) return false;
+    const std::string name = d.message.substr(from + 1, to - from - 1);
+    return std::any_of(allowed_names.begin(), allowed_names.end(),
+                       [&](const std::regex &r) { return std::regex_match(name, r); });
+  };
   for (auto &d : diags) {
+    if (allowed(d)) continue;
     std::vector<std::string> names = check_filter.reported_names(d.check);
     if (d.check == "bugprone-signed-char-misuse" && d.message.find("comparison between") != std::string::npos) {
       d.not_alias = "cert-str34-c"; /* it does not look at comparisons */

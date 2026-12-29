@@ -1142,7 +1142,7 @@ struct BodyChecks : Visitor {
     }
     const int var_bits = magnitude(var->type);
     /* clang's MagnitudeBitsUpperLimit: wider loop variables are left alone. */
-    if (var_bits > 16) return;
+    if (var_bits > (int)edg_tidy_option_int("bugprone-too-small-loop-variable", "MagnitudeBitsUpperLimit", 16)) return;
     an_expr_node_ptr b = strip(bound);
     /* The variable is the lesser side: `i < n` or `n > i`. */
     if ((is_op(c, eok_gt) || is_op(c, eok_ge)) ? use != r : ((is_op(c, eok_lt) || is_op(c, eok_le)) && use != l)) return;
