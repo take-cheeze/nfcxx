@@ -129,11 +129,15 @@ its 14 device files give 152 kernels, and none is refused.
 |---|---|---|---|---|
 | RTX 5050, CUDA (nfcxx) | 999 | 0.9129 | 30.80 | 2.0 s |
 | this processor, 16 threads of a machine that was busy | 999 | 0.9128 | 30.73 | 88 min |
-| this processor, 4 threads, images an eighth as wide | 30 | 0.5639 | 15.51 | 23 s |
-| V68 cDSP of a Radxa Dragon Q8B, the same | 30 | 0.5638 | 15.51 | 133 s |
+| this processor, 4 threads, images an eighth as wide | 30 | 0.5639 | 15.51 | 4.7 s |
+| V68 cDSP of a Radxa Dragon Q8B, the same | 30 | 0.5639 | 15.51 | 85 s |
+| the same, with the two render kernels written by hand | 30 | 0.5639 | 15.51 | 40 s |
 
-- The two render kernels are 85 % of the time on a processor. A profile of them is flat: the fibers' scheduler is 5 %, the rest is
-  the lanes' own arithmetic, one lane after another.
+- With halves as bits only, the two render kernels were 85 % of the time on a processor, and 72 % of the backward one was the
+  conversion of halves in software (36 % each way); the fibers' scheduler was 10 % beside it, the tensor-core products 5 %. With
+  the floats kept (above), the 30 steps went from 9.7 s to 4.7 s on this processor (F16C) and from 133 s to 85 s on the DSP, and
+  the Gaussians after 8 steps on one thread are the same bit for bit, with the conversion in software and with the processor's.
+  The Hexagon compiler needs more for the larger C: the largest kernel took it 318 s and 5 GB, and 232 s and 3.4 GB before.
 - `lib/cuda/cpu/native/instantgs_forward.c` is the forward render kernel (`renderCUDA<Variant>` of `rasterizer/forward.cu`) written
   by hand with `lanes.h`: a tile's 128 pixels are the lanes, and a splat is blended for all of them at a time, in the kernel's order
   and with its stops, checkpoints and counts. Tiles that are split among blocks stay with the compiled kernel. With one thread the
@@ -153,19 +157,19 @@ its 14 device files give 152 kernels, and none is refused.
   With more threads the buckets go to the threads as they come, compiled or by hand, and the sums of floats differ in their last
   bits.
 
-| V68 cDSP, the 30 steps above, 4 threads | compiled | forward render by hand | both renders by hand |
+| V68 cDSP, the 30 steps above, 4 threads | compiled, halves as bits | compiled | both renders by hand |
 |---|---|---|---|
-| forward render of the training steps (29 launches) | 17.3 s | 3.1 s | 3.0 s |
-| forward render of the test images (29 launches) | 5.7 s | 0.3 s | 0.3 s |
-| backward render (29 launches) | 74.9 s | 73.8 s | 0.75 s |
-| all kernels | 144.3 s | 121.7 s | 48.5 s |
-| the 30 training steps | 133 s | 116 s | 44 s |
-| SSIM, PSNR | 0.5638, 15.51 | 0.5639, 15.51 | 0.5638, 15.51 |
+| forward render of the training steps (29 launches) | 17.3 s | 9.7 s | 2.1 s |
+| forward render of the test images (29 launches) | 5.7 s | 3.5 s | 0.27 s |
+| backward render (29 launches) | 74.9 s | 37.5 s | 0.75 s |
+| all kernels | 144.3 s | 91.4 s | 44.0 s |
+| the 30 training steps | 133 s | 85 s | 40 s |
+| SSIM, PSNR | 0.5638, 15.51 | 0.5639, 15.51 | 0.5639, 15.51 |
 
-- The backward render is a hundred times faster by hand: the compiled kernel pays for every half in software and for eight waits of
-  its 32 fibers a splat, and the vector unit does 128 pixels an instruction. What is left of the forward render is mostly the split
-  tiles, which are the deep ones. The DSP's time is now the kernels that are not renders: the optimizer's step
-  (`preprocessAndStepCUDA`, 28 %), the radix sort's scatter (13 %) and the projection (`preprocessCUDA`, 9 %).
+- The backward render is fifty times faster by hand than compiled: the compiled kernel rounds every half in scalar code and waits
+  eight times a splat with its 32 fibers, and the vector unit does 128 pixels an instruction. What is left of the forward render is
+  mostly the split tiles, which are the deep ones. The DSP's time is now the kernels that are not renders: the optimizer's step
+  (`preprocessAndStepCUDA`, 34 %), the radix sort's scatter (12 %) and the projection (`preprocessCUDA`, 9 %).
 - On the DSP the program is one shared object of all modules; device memory is its heap, so a scene has to fit beside it in the
   DSP's 32 bits of addresses. The run above keeps 200,000 Gaussians at most.
 
