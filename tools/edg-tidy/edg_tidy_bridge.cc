@@ -342,6 +342,18 @@ static a_routine_ptr g_curr_routine = NULL;
 static std::vector<a_variable_ptr> *g_local_vars = NULL;
 static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top);
 static void tidy_check_stmt(a_statement_ptr stmt);
+/* Above 0 while a template's instantiation is walked: only the checks that
+   clang-tidy also matches there report, the first message at a place winning. */
+static int g_in_instance = 0;
+static bool tidy_reports_in_instance(const char *check) {
+  static const char *const checks[] = {
+      "bugprone-signed-bitwise", "hicpp-signed-bitwise", "cppcoreguidelines-pro-bounds-avoid-unchecked-container-access",
+      "fuchsia-default-arguments-calls", "llvmlibc-callee-namespace", "readability-identifier-length"};
+  for (const char *c : checks) {
+    if (strcmp(c, check) == 0) return true;
+  }
+  return false;
+}
 static void tidy_check_dynamic_init(a_dynamic_init_ptr d);
 static void tidy_check_bindings(a_variable_ptr container);
 /* The structured binding whose initializer is being walked. */
@@ -998,6 +1010,7 @@ static a_boolean tidy_is_rangefor(const char *entity) {
 
 static void tidy_report(a_source_position *pos, const char *check, const char *msg,
                         const char *entity = NULL) {
+  if (g_in_instance > 0 && !tidy_reports_in_instance(check)) return;
   a_line_number line = 0;
   /* What was written in a macro's argument is reported there, as clang does;
      the macro's own text stays at the invocation.  clang-tidy does not report
@@ -1020,7 +1033,7 @@ static void tidy_report(a_source_position *pos, const char *check, const char *m
     const uint32_t col = g_columns.byte_col((uint32_t)line, (uint32_t)pos->column);
     for (size_t i = 0; i < g_diag_count; ++i) {
       if (g_diags[i].line == (uint32_t)line && g_diags[i].col == col &&
-          strcmp(g_diags[i].check, check) == 0 && strcmp(g_diags[i].message, msg) == 0 &&
+          strcmp(g_diags[i].check, check) == 0 && (g_in_instance > 0 || strcmp(g_diags[i].message, msg) == 0) &&
           /* A range-based for's own calls move to its `:` later: not the same. */
           tidy_is_rangefor(g_diags[i].entity_name) == tidy_is_rangefor(entity)) return;
     }

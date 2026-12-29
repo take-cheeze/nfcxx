@@ -600,8 +600,8 @@ static std::string lib_instance_name(a_routine_ptr r, const char *n) {
 }
 
 static void lib_instantiation(a_routine_ptr r);
-/* Above 0 while a template's instantiation is walked, and the parts of its
-   range-based for loops, which are reported at the `:`. */
+/* The instantiation being walked, or NULL, and the parts of its range-based
+   for loops, which are reported at the `:`. */
 static a_routine_ptr lib_instance_routine = NULL;
 static std::unordered_set<an_expr_node_ptr> lib_instance_skip;
 static void lib_expr(an_expr_node_ptr expr);
@@ -1112,35 +1112,43 @@ static void lib_instantiation(a_routine_ptr r) {
   if (r == NULL || !r->is_template_function || r->is_specialized || r->is_prototype_instantiation) return;
   a_line_number line = 0;
   if (!tidy_in_primary(&r->source_corresp.decl_position, &line) || !done.insert(r).second) return;
-  tidymod::Visit v;
-  v.expr = [](an_expr_node_ptr e) {
-    if (lib_instance_skip.count(e)) return;
-    lib_expr(e);
-    if (e->kind == enk_operation) core_check_call(e);
-    /* A folded constexpr call, which the traversal does not enter. */
-    if (e->kind == enk_constant && e->variant.constant.ptr != NULL && e->variant.constant.ptr->expr != NULL &&
-        e->variant.constant.ptr->expr->kind != enk_constant) {
-      lib_mentions(e->variant.constant.ptr->expr, [](an_expr_node_ptr n) {
-        lib_expr(n);
-        return (a_boolean)FALSE;
-      });
-    }
-  };
-  v.stmt = [](a_statement_ptr s) {
-    lib_statement(s);
-    a_range_based_for_loop_ptr x = s->kind == stmk_range_based_for ? s->variant.range_based_for_loop.extra_info : NULL;
-    if (x == NULL) return;
-    for (an_expr_node_ptr part : {x->ne_call_expr, x->incr_call_expr}) {
-      lib_mentions(part, [](an_expr_node_ptr n) {
-        lib_instance_skip.insert(n);
-        return (a_boolean)FALSE;
-      });
-    }
-  };
-  const a_routine_ptr outer = lib_instance_routine;
-  lib_instance_routine = r;
-  tidymod::walk_body(r, v);
-  lib_instance_routine = outer;
+  a_scope_ptr scope = r->function_def_number == NULL_function_def_number ? NULL : scope_for_routine_or_null(r);
+  if (scope != NULL && scope->assoc_block != NULL) {
+    const a_routine_ptr cur = g_curr_routine, outer = lib_instance_routine;
+    g_curr_routine = lib_instance_routine = r;
+    ++g_in_instance;
+    tidy_check_stmt(scope->assoc_block);
+    /* Lambdas, constructor initializers and folded calls, for this family. */
+    tidymod::Visit v;
+    v.expr = [](an_expr_node_ptr e) {
+      if (lib_instance_skip.count(e)) return;
+      lib_expr(e);
+      if (e->kind == enk_operation) core_check_call(e);
+      /* A folded constexpr call, which the traversal does not enter. */
+      if (e->kind == enk_constant && e->variant.constant.ptr != NULL && e->variant.constant.ptr->expr != NULL &&
+          e->variant.constant.ptr->expr->kind != enk_constant) {
+        lib_mentions(e->variant.constant.ptr->expr, [](an_expr_node_ptr n) {
+          lib_expr(n);
+          return (a_boolean)FALSE;
+        });
+      }
+    };
+    v.stmt = [](a_statement_ptr s) {
+      lib_statement(s);
+      a_range_based_for_loop_ptr x = s->kind == stmk_range_based_for ? s->variant.range_based_for_loop.extra_info : NULL;
+      if (x == NULL) return;
+      for (an_expr_node_ptr part : {x->ne_call_expr, x->incr_call_expr}) {
+        lib_mentions(part, [](an_expr_node_ptr n) {
+          lib_instance_skip.insert(n);
+          return (a_boolean)FALSE;
+        });
+      }
+    };
+    tidymod::walk_body(r, v);
+    --g_in_instance;
+    g_curr_routine = cur;
+    lib_instance_routine = outer;
+  }
 }
 
 static void lib_routine(a_routine_ptr r, a_type_ptr owner) {
