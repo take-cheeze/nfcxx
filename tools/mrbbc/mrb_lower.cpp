@@ -530,11 +530,11 @@ struct Shared {
   std::map<const mrb::Irep *, std::string> method_names;  // a method body -> the name its TDEF gives (SUPER has no name operand)
   // A body's lexical class scope (cref), as "Outer::Inner" ("" at the top level): a class body's own name, and the scope
   // its methods and blocks are defined in. An unqualified constant reads the scopes innermost first (mrbbc_getconst_lex).
-  std::map<const mrb::Irep *, std::string> lexical;
+  std::unordered_map<const mrb::Irep *, std::string> lexical;
   // SCOPE_BODY: in a program that names remove_const a class of a scope's name may not be the one the code's body opened. The
   // chain of an irep is its enclosing class bodies' numbers, innermost first ("^" before one: its singleton class), or empty.
   bool scope_bodies = false;
-  std::map<const mrb::Irep *, std::string> scope_chain;
+  std::unordered_map<const mrb::Irep *, std::string> scope_chain;
   std::vector<std::pair<std::string, std::string>> aliases;  // alias name -> original name (ALIAS)
   std::set<std::string> block_given_names;  // the names an alias of Kernel#block_given? has (OpenStruct's block_given!)
   std::map<std::string, std::vector<int>> methods_named;  // a name -> the numbers of the method bodies its TDEFs give
@@ -583,7 +583,7 @@ struct Shared {
   // the literal blocks of instance_eval and instance_exec calls (a receiver's or self's), by the call's name: a def in one
   // is a singleton method of self, the receiver (CRuby's cref there is the receiver's singleton class), when the program
   // defines no method of the call's name
-  std::map<const mrb::Irep *, std::string> instance_blocks;
+  std::unordered_map<const mrb::Irep *, std::string> instance_blocks;
   // to_enum(:m, args).each { ... } and enum_for (enum_each_site): the each call, by its site -> the argument vector of the
   // to_enum call (a slot of the function, set at the to_enum) and its count
   std::map<std::pair<const mrb::Irep *, std::size_t>, std::pair<std::string, std::string>> enum_each;
@@ -689,7 +689,7 @@ struct Shared {
   // the literal blocks of a call (the BLOCK just before it fills the call's block register): `lambda { }`, and the
   // `define_method(name) { }` and `define_singleton_method(name) { }` calls (the block is the method's body); by the name called,
   // which the program must not define for the block to be that (checked where it is used)
-  std::map<const mrb::Irep *, std::string> literal_block_of;
+  std::unordered_map<const mrb::Irep *, std::string> literal_block_of;
   std::set<const mrb::Irep *> sclass_bodies;     // the class bodies that a `class << obj` runs: their defs are singleton methods of self
   // the `class << self` bodies of a class (or module) body (SCLASS of a LOADSELF there): their lexical scope is the class's
   // name and "::<<", where their constants live (mrbbc_setconst_singleton; read by mrbbc_getconst_lex)
@@ -705,9 +705,9 @@ struct Shared {
   bool weakref = false;                        // the program names WeakRef: a WeakRef's call of a name is the runtime's (runtime_id)
   std::map<const mrb::Irep *, const mrb::Irep *> block_method;  // a block body -> the method body it is made in (at any depth)
   std::set<const mrb::Irep *> method_blocks;     // the block bodies a method makes directly (their creator is the method)
-  std::map<const mrb::Irep *, int> depth;        // a block body -> the number of blocks it is in (1: made by a non-block)
+  std::unordered_map<const mrb::Irep *, int> depth;        // a block body -> the number of blocks it is in (1: made by a non-block)
   std::map<const mrb::Irep *, const mrb::Irep *> creator;  // a block body -> the body whose BLOCK made it (its level-0 frame)
-  std::map<const mrb::Irep *, const mrb::Irep *> frame_owner;  // a block body -> the body whose frame is its %4 (the home: the
+  std::unordered_map<const mrb::Irep *, const mrb::Irep *> frame_owner;  // a block body -> the body whose frame is its %4 (the home: the
                                                  // method, main program or class body its chain of blocks starts in)
   std::set<std::string> defined;                 // the names a TDEF of the program defines
   // `freeze` defined by a class body (def_rom_inert: a literal's freeze is the core's unless one of these is Array, Hash or String's)
@@ -7389,7 +7389,8 @@ void static_names_table(Shared &sh) {
   text.insert(body, "  (eval (call void &\"mrbbc_static_names_init\" @\"mrbbc_static_names\" (const long " + std::to_string(n) + ")))\n");
 }
 
-// A closed-world program says its constants are final, first thing (mrbbc_consts_final in mrbrt.c; --no-const-final leaves it out)
+// A closed-world program says its constants are final, first thing (mrbbc_consts_final in mrbrt.c; --no-const-final leaves it
+// out). One that calls Object.__end_boot says when it has booted, and the rule starts there.
 void consts_final_call(Shared &sh) {
   std::string &text = sh.functions;
   std::size_t body = text.find("(function \"mrb_irep_0\" ");
@@ -8475,7 +8476,8 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   // only mrbbc_find_dyn reads mrbbc_static_names (static_dyn_check in mrbrt.c)
   if (g_static_dyn_sends && !g_no_sym_names && sh.functions.find("&\"mrbbc_find_dyn\"") != std::string::npos)
     static_names_table(sh);
-  if (!options.module_mode && !options.no_const_final) consts_final_call(sh);
+  if (!options.module_mode && !options.no_const_final && sh.functions.find("&\"mrbbc_end_boot\"") == std::string::npos)
+    consts_final_call(sh);
   if (sh.static_mixins) forbid_dynamic_mixins(sh);
   definition_hooks(sh);
   if (!g_core_first_natives.empty()) check_core_natives(sh);

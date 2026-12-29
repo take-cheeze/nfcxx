@@ -1522,6 +1522,7 @@ void mrbbc_autoload_note(MV *dst, const MV *recv, const MV *name, const MV *path
 void mrbbc_autoload_path(MV *dst, const MV *recv, const MV *name);
 void mrbbc_consts_final(void);
 void mrbbc_freeze_constants(MV *dst, const MV *recv);
+void mrbbc_end_boot(MV *dst, const MV *recv);
 /* Float#finite? (which 0), nan? (1) and infinite? (2) */
 void mrbbc_flt_pred(MV *dst, const MV *recv, int which);
 /* Integer#times with a block: the block gets each integer below the receiver */

@@ -190,6 +190,18 @@ placeholders, and each device module is registered with the runtime.
   (`intrinsics/inline_device.cu`). On its own it did not speed up llama.cpp's kernels (the local-memory traffic stayed);
   promotion is what makes the difference. Inlined kernels of llama.cpp's flash attention need `NFCXX_CUDA_MAX_PTX_LINES`
   above the 60000 default.
+- **Kernels too big for ptxas.** Each inlining level multiplies the copies, and ptxas needs memory and time that grow
+  faster than the module: on one kernel of gpucc (a C++ compiler written as CUDA kernels) ptxas took 2 GB for 213k
+  lines, 7 GB for 410k, and ran out of 12 GB at 1.3M. Both layers have to be turned down, since the emitter inlines what
+  the IR passes leave: `--ir-opt=sroa` (no inlining there) with `NFCXX_INLINE_DEPTH=1` or `0` (the emitter's depth,
+  default 4), or `NFCXX_INLINE_DEVICE=0`.
+- **gpucc.** It builds unmodified with `--ir-opt=sroa NFCXX_INLINE_DEPTH=0 NFCXX_CUDA_MAX_PTX_LINES=4000000` (7 minutes
+  for the slowest of its four units, built side by side; nvcc's build takes 17) and passes its C99, kernel-features
+  and inline-asm suites on an RTX 5050. Its objects differ from the nvcc build's in three ways: floating-point literals
+  (it scales them with device `pow`, which here is correctly rounded for whole powers and in nvcc's libdevice is not:
+  `9.0e18` comes out as gcc has it here, one unit up there), two sign extensions of an `int` argument (`movslq` here,
+  `mov` there), and the undefined symbols of unused `scanf` declarations, which only the nvcc build lists. The last two
+  are not understood yet.
 - **Float contraction and fast math.** The driver passes `--fmad=on`: f32 and f64 `add`, `sub` and `mul` have no
   rounding modifier, so ptxas may fuse a multiply and an add into an `fma`, as nvcc does by default (`-fmad=true`).
   `NFCXX_CUDA_FMAD=0` keeps each operation rounded (`.rn`). `NFCXX_CUDA_FAST_MATH=1` is nvcc's `-use_fast_math`
@@ -617,7 +629,11 @@ defines a stub at the end of the file, so the embedded table finds it by name. T
 with the explicit arguments substituted. Launches whose arguments depend on an enclosing template parameter fail to
 compile (the stub refers to the parameter).
 
-The CPU interpreter (`tests/gpu/ptx-interp`) runs `.func` and `call` (no recursion), so `helper_kernel` runs in
+Recursion (self and mutual) is lowered: a function in a call cycle is never inlined by `--inline=device`, and has a
+`.func` declaration ahead of the module's functions. ptxas cannot bound such a kernel's stack, so a deep recursion needs
+`cudaLimitStackSize`. The Vulkan emitter refuses recursion (GLSL has none). `tests/gpu/run_recursion.sh`.
+
+The CPU interpreter (`tests/gpu/ptx-interp`) runs `.func` and `call`, so `helper_kernel` runs in
 `tests/gpu/run_interp.sh` with the same check as the GPU run. A struct passed by value follows nvcc's PTX convention
 (`.param .align A .b8 NAME_param_k[S]`), so the interpreter's byte-array parameters carry it; `tests/gpu/device/run_struct_abi.sh`
 checks it against an nvcc build on the GPU.

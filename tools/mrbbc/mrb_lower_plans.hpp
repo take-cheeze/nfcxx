@@ -2774,7 +2774,17 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
     if (g_arrs.stats) g_arrs.op = "facts, rule " + std::to_string(rule);
     arrs_lose(k);
   };
-  const bool arrs = g_arrs.on && !g_arrs.frozen;
+  bool arrs = g_arrs.on && !g_arrs.frozen && g_report == nullptr;
+  if (arrs) {
+    bool has_container = false;
+    for (const mrb::Insn &in : insns) {
+      if (in.op == mrb::OP_ARRAY || in.op == mrb::OP_ARRAY2 || in.op == mrb::OP_HASH) {
+        has_container = true;
+        break;
+      }
+    }
+    if (!has_container) arrs = false;
+  }
   const std::vector<std::vector<bool>> *alive = arrs ? &arrs_liveness(irep, insns) : nullptr;
   auto arrs_live = [&](std::size_t j, std::uint32_t r) {
     return alive == nullptr || r >= (*alive)[j].size() || (*alive)[j][r];

@@ -102,12 +102,13 @@
  * refused.
  *
  * Accepted: .version, .target, .address_size (ignored), .visible .entry and .func with .param, call (of a
- * .func of the module, no recursion), st.param (call arguments), .reg (ignored:
+ * .func of the module; a recursive one gets a frame and a copy of the registers per call, to a depth of MAXDEPTH),
+ * a .func declaration (the header and ';'), st.param (call arguments), .reg (ignored:
  * registers are created on first use), .local, labels, ld (param, generic, global, local, const), st,
  * byte-array parameters (.param .align A .b8 NAME[N], in a function's header, a call's block, or a result
  * "(.param .align A .b8 func_retval0[N])": their bytes live in the thread's frame, ld.param and st.param of
  * [NAME+OFF] move them, and call copies them by value, as nvcc's struct parameters),
- * mov, cvta, add, sub, mul.lo / mul.wide, mad.lo, shl, and, or, setp, bra, ret, predicates
+ * mov, cvta, add, sub, mul.lo / mul.wide, mad.lo, shl, and, or, selp, setp, bra, ret, predicates
  * module-scope ".global .align A .b8 NAME[N]" and .const objects with their initial bytes (each a buffer of its own; mov and cvta take
  * their address),
  * (@%p, @!%p), atom, red, bar.sync, and the special registers %tid, %ntid, %ctaid, %nctaid (x, y, z).
@@ -139,6 +140,7 @@
 #define MAXTEXT 96
 #define MAXFUNC 32
 #define MAXFPARAM 8
+#define MAXDEPTH 64 /* calls in progress per thread */
 
 static void fail(int code, const char *fmt, ...) {
   va_list ap;
@@ -188,7 +190,7 @@ enum {
 };
 enum {
   OP_LD, OP_ST, OP_MOV, OP_CVTA, OP_ADD, OP_SUB, OP_MUL, OP_MAD,
-  OP_SHL, OP_SHR, OP_AND, OP_OR, OP_SETP, OP_BRA, OP_RET, OP_CALL, OP_CVT,
+  OP_SHL, OP_SHR, OP_AND, OP_OR, OP_SELP, OP_SETP, OP_BRA, OP_RET, OP_CALL, OP_CVT,
   OP_ATOM, OP_RED, OP_BAR
 };
 enum { AOP_NONE, AOP_ADD, AOP_EXCH };
@@ -570,7 +572,7 @@ static void add_inst(char *stmt) {
     return;
   }
   static const char *known[] = {"ld", "st", "mov", "cvta", "add", "sub", "mul", "mad",
-                                "shl", "shr", "and", "or", "setp", "bra", "ret", "cvt", "atom", "red", "bar"};
+                                "shl", "shr", "and", "or", "selp", "setp", "bra", "ret", "cvt", "atom", "red", "bar"};
   int is_known = 0;
   for (int k = 0; k < (int)(sizeof known / sizeof known[0]); k++)
     if (!strcmp(op, known[k])) is_known = 1;
@@ -645,6 +647,9 @@ static void add_inst(char *stmt) {
   } else if (!strcmp(op, "or")) {
     in.op = OP_OR;
     want = 3;
+  } else if (!strcmp(op, "selp")) {
+    in.op = OP_SELP; /* selp.T d, a, b, p: a where the predicate is set, else b */
+    want = 4;
   } else if (!strcmp(op, "setp")) {
     in.op = OP_SETP;
     want = 3;
@@ -879,6 +884,12 @@ static int find_def(const char *text, const char *name, Def *d) {
       continue;
     }
     const char *cl = match_close(ne, '(', ')');
+    const char *after = cl + 1;
+    while (isspace((unsigned char)*after)) after++;
+    if (*after == ';') { /* a declaration ahead of the body */
+      p = after;
+      continue;
+    }
     const char *brace = strchr(cl, '{');
     if (!brace) fail(EXIT_BAD, "no body for '%s'", dn);
     const char *be = match_close(brace, '{', '}');
@@ -971,14 +982,15 @@ static void resolve_calls(const char *text) {
 }
 
 static int visit[MAXFUNC]; /* 0 new, 1 on the call path, 2 done */
+static int recursion;      /* the kernel reaches a call cycle: every call gets its own frame and registers */
 
-/* Refuses a call cycle: the interpreter runs calls as nested runs, which need a finite call depth. */
+/* Finds a call cycle. */
 static void check_calls(int f) {
   visit[f] = 1;
   for (int i = funcs[f].start; i < funcs[f].end; i++) {
     if (insts[i].op != OP_CALL) continue;
     int g = insts[i].callee;
-    if (visit[g] == 1) fail(EXIT_UNSUPPORTED, "recursive call of '%s'", funcs[g].name);
+    if (visit[g] == 1) recursion = 1;
     if (!visit[g]) check_calls(g);
   }
   visit[f] = 2;
@@ -1027,6 +1039,7 @@ typedef struct {
   int ret_pc;
   int caller_fn;
   int call;
+  uint64_t *saved; /* recursion: the caller's registers and parameters, else NULL */
 } Frame;
 
 /* One thread: its registers and parameters, its position, and its call stack. Nothing about it lives on the C stack,
@@ -1035,14 +1048,15 @@ typedef struct {
   uint64_t *r;
   uint64_t *pv;
   uint64_t tid[3], ctaid[3];
-  uint64_t local_base, frame;
+  uint64_t local_base, frame; /* the current call's frame: with recursion it moves up one frame per call */
+  uint64_t stack_base, stack;  /* all of the thread's frames */
   int block;   /* linear block index */
   int pc, fn;  /* next instruction, and the function it is in */
   int state;
   int bar;     /* while T_BLOCKED: the barrier ID it waits at */
   int depth;
   double epj; /* energy of this thread's active steps (--epj, --timing only), in pJ */
-  Frame stack[MAXFUNC];
+  Frame calls[MAXDEPTH];
 } Thread;
 
 typedef struct {
@@ -1514,7 +1528,7 @@ static uint64_t align16(uint64_t v) { return (v + 15) / 16 * 16; }
 static uint64_t tval(const Thread *t, Operand o) { return value(&L, t->r, t->tid, t->ctaid, t->local_base, o); }
 
 static uint8_t *tmem(const Thread *t, uint64_t addr, uint64_t n, const Inst *in) {
-  return mem_at(&L, t->local_base, t->frame, addr, n, in);
+  return mem_at(&L, t->stack_base, t->stack, addr, n, in);
 }
 
 /* The scheduler's choice among n poised threads. Sequential: always the first. Random: xorshift. Exploration:
@@ -1573,19 +1587,28 @@ static void do_return(Thread *t) {
     exit_thread(t);
     return;
   }
-  Frame *f = &t->stack[--t->depth];
+  Frame *f = &t->calls[--t->depth];
   const Inst *call = &insts[f->call];
   const Func *callee = &funcs[t->fn];
+  uint64_t result = 0;
   if (call->ret >= 0) {
     if (callee->rv < 0) fail(EXIT_UNSUPPORTED, "'%s' returns no value", callee->name);
-    t->r[call->ret] = t->r[callee->rv];
+    result = t->r[callee->rv];
   }
+  const uint64_t inner = t->local_base; /* the callee's frame */
+  if (f->saved) {
+    memcpy(t->r, f->saved, (size_t)nregs_alloc * sizeof *t->r);
+    memcpy(t->pv, f->saved + nregs_alloc, MAXPARAM * sizeof *t->pv);
+    free(f->saved);
+    f->saved = NULL;
+    t->local_base -= t->frame;
+  }
+  if (call->ret >= 0) t->r[call->ret] = result;
   if (call->ret_param >= 0) {
     if (callee->rv_param < 0) fail(EXIT_UNSUPPORTED, "'%s' returns no array", callee->name);
     const Param *dst = &params[call->ret_param], *src = &params[callee->rv_param];
     if (dst->size != src->size) fail(EXIT_BAD, "result of '%s' does not match its call", callee->name);
-    memmove(tmem(t, t->local_base + dst->off, dst->size, call), tmem(t, t->local_base + src->off, src->size, call),
-            dst->size);
+    memmove(tmem(t, t->local_base + dst->off, dst->size, call), tmem(t, inner + src->off, src->size, call), dst->size);
   }
   t->pc = f->ret_pc;
   t->fn = f->caller_fn;
@@ -1654,20 +1677,30 @@ static void step(Thread *t) {
       const Func *callee = &funcs[in->callee];
       uint64_t args[4];
       for (int k = 0; k < in->nargs; k++) args[k] = t->pv[in->argp[k]];
+      if (t->depth == MAXDEPTH || (recursion && t->depth + 1 == MAXDEPTH)) fail(EXIT_FAULT, "call depth too large");
+      uint64_t *saved = NULL;
+      const uint64_t caller = t->local_base;
+      if (recursion) {
+        saved = malloc(((size_t)nregs_alloc + MAXPARAM) * sizeof *saved);
+        if (!saved) fail(EXIT_FAULT, "out of memory");
+        memcpy(saved, t->r, (size_t)nregs_alloc * sizeof *saved);
+        memcpy(saved + nregs_alloc, t->pv, MAXPARAM * sizeof *saved);
+        t->local_base += t->frame;
+      }
       for (int k = 0; k < in->nargs; k++) {
         const Param *formal = &params[callee->param[k]];
         if (formal->is_array) {
           /* a byte array argument is copied by value into the callee's array */
           const Param *actual = &params[in->argp[k]];
           if (!actual->is_array || actual->size != formal->size) fail(EXIT_BAD, "array argument of '%s' does not match", callee->name);
-          memmove(tmem(t, t->local_base + formal->off, formal->size, in), tmem(t, t->local_base + actual->off, actual->size, in),
+          memmove(tmem(t, t->local_base + formal->off, formal->size, in), tmem(t, caller + actual->off, actual->size, in),
                   formal->size);
         } else {
           t->pv[callee->param[k]] = args[k];
         }
       }
-      if (t->depth == MAXFUNC) fail(EXIT_UNSUPPORTED, "call depth too large");
-      Frame *f = &t->stack[t->depth++];
+      Frame *f = &t->calls[t->depth++];
+      f->saved = saved;
       f->ret_pc = next;
       f->caller_fn = t->fn;
       f->call = t->pc;
@@ -1772,6 +1805,9 @@ static void step(Thread *t) {
     case OP_OR:
       r[in->a[0].idx] = canon(in->ty, a | b);
       break;
+    case OP_SELP:
+      r[in->a[0].idx] = canon(in->ty, c ? a : b);
+      break;
     case OP_SETP: {
       int res = 0;
       if (in->ty.sign) {
@@ -1869,8 +1905,10 @@ static void setup_threads(const uint64_t grid[3], const uint64_t block[3], uint6
               t->ctaid[0] = cx;
               t->ctaid[1] = cy;
               t->ctaid[2] = cz;
-              t->local_base = ARENA_BASE + local_start + (uint64_t)g * frame;
               t->frame = frame;
+              t->stack = frame * (recursion ? MAXDEPTH : 1);
+              t->stack_base = ARENA_BASE + local_start + (uint64_t)g * t->stack;
+              t->local_base = t->stack_base;
               t->block = bidx;
             }
 }
@@ -1889,6 +1927,8 @@ static void init_arena(void) {
 static void reset_threads(void) {
   for (int g = 0; g < nthreads; g++) {
     Thread *t = &threads[g];
+    for (int i = 0; i < t->depth; i++) free(t->calls[i].saved);
+    t->local_base = t->stack_base;
     memset(t->r, 0, (size_t)nregs_alloc * sizeof *t->r);
     memset(t->pv, 0, MAXPARAM * sizeof *t->pv);
     memcpy(t->pv, L.params, sizeof(uint64_t) * (size_t)A.nargs);
@@ -2242,7 +2282,7 @@ int main(int argc, char **argv) {
   uint64_t frame = align16(frame_bytes);
   uint64_t total = grid[0] * grid[1] * grid[2] * block[0] * block[1] * block[2];
   if (total > MAXTHREADS) fail(EXIT_UNSUPPORTED, "too many threads: %llu", (unsigned long long)total);
-  L.arena_size = local_start + frame * total;
+  L.arena_size = local_start + frame * total * (recursion ? MAXDEPTH : 1);
   L.arena = calloc(1, L.arena_size ? L.arena_size : 1);
   if (!L.arena) fail(EXIT_FAULT, "out of memory for %llu bytes", (unsigned long long)L.arena_size);
   for (int i = 0; i < 3; i++) {

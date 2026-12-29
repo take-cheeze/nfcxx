@@ -1,0 +1,1 @@
+- CUDA: a kernel launched with some of its default arguments left out did not compile (`wrong number of arguments`).

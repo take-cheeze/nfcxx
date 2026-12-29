@@ -305,7 +305,8 @@ bool reads_only(const std::vector<const Node *> &body, const std::string &reg) {
 }
 
 // The inlined bodies nested in one another (--inline=device): a call past this depth stays a call.
-constexpr int kMaxInlineDepth = 4;
+// (--inline-depth=N, g_inline_depth: each level multiplies the copies, and ptxas needs memory and time that grow faster
+// than the module does)
 
 // The half-precision helpers (the __nfcxx_half and __nfcxx_half2 functions: constructors, conversions, operators) are
 // inlined at any depth: they sit under the flash kernel's call chain, past the depth limit, and their calls cost more than
@@ -1709,7 +1710,7 @@ void Fn::emit_return() {
   emit("ret;");
 }
 
-std::string Fn::text() const {
+std::vector<std::string> Fn::header() const {
   std::vector<std::string> out;
   if (kernel) {
     out.push_back(".visible .entry " + name_ + "(");
@@ -1739,6 +1740,18 @@ std::string Fn::text() const {
   for (size_t i = 0; i < decls.size(); i++)
     out.push_back("  " + decls[i] + (i + 1 < decls.size() ? "," : ""));
   out.push_back(")");
+  return out;
+}
+
+std::string Fn::prototype() const {
+  std::string text;
+  for (const std::string &s : header()) text += s + "\n";
+  text.insert(text.size() - 1, ";");
+  return text;
+}
+
+std::string Fn::text() const {
+  std::vector<std::string> out = header();
   if (kernel && maxntid_ > 0) {
     out.push_back(".maxntid " + std::to_string(maxntid_));  // one number, as nvcc writes it: the block's thread count
     if (minctas_ > 0) out.push_back(".minnctapersm " + std::to_string(minctas_));
@@ -2012,6 +2025,11 @@ void Fn::stmt(const Node &s) {
     if (g_addr_space && it->second.ty.kind == "ptr" && addr_space(at(s, 1).text) == 'S')
       emit("mov.b32 " + stable_twin(at(s, 1).text) + ", " + shared_twin_of(at(s, 2)) + ";");
     Operand o = operand(at(s, 2));
+    // the front end types `c ? x < y : x > y` as int and sets each comparison into it: 0 or 1
+    if (o.ty.is_bool && it->second.ty.kind == "int" && !it->second.ty.is_bool && reg_class(it->second.ty) == "r") {
+      emit("selp.u32 " + it->second.ptx + ", 1, 0, " + reg_of(o.text, o.ty) + ";");
+      return;
+    }
     expect(it->second.ty, o.ty);
     // a bool register is a predicate: its value is copied as a predicate (operand gives one for a bool)
     if (reg_class(it->second.ty) == "p") {
@@ -2826,6 +2844,14 @@ void Fn::call_site(const Node &x, const std::string &dest, const Ty *ty) {
     emit(cname == "__nfcxx_pdl_wait" ? "griddepcontrol.wait;" : "griddepcontrol.launch_dependents;");
     return;
   }
+  if (cname == "__nfcxx_clock64") {
+    // clock64(): the SM's 64-bit cycle counter
+    if (n != 3) throw Refused("__nfcxx_clock64 takes no arguments");
+    if (dest.empty()) return;
+    if (!(ty && ty->kind == "int" && type_size(*ty) == 8)) throw Refused("__nfcxx_clock64 returns a 64-bit integer");
+    emit("mov.u64 " + dest + ", %clock64;");
+    return;
+  }
   if (cname == "__nfcxx_nanosleep") {
     // nanosleep.u32: suspend the thread for about the given number of nanoseconds (a hint)
     if (n != 4) throw Refused("__nfcxx_nanosleep takes (ns)");
@@ -2922,7 +2948,7 @@ void Fn::call_site(const Node &x, const std::string &dest, const Ty *ty) {
     expect(*ty, *callee->ret);
   }
   if (callee->sret && head_of(args[0]) != "sret") throw BadIR("call of " + cname + " without its sret argument");
-  if (g_inline_device && (inline_depth_ < kMaxInlineDepth || always_inline(cname)) && inline_ok(callee) &&
+  if (g_inline_device && (inline_depth_ < g_inline_depth || always_inline(cname)) && inline_ok(callee) &&
       !keep_big_call(callee)) {
     inline_call(callee, x, dest);
     return;
@@ -3072,7 +3098,7 @@ bool Fn::keep_big_call(const Fn *callee) const {
 }
 
 bool Fn::inline_ok(const Fn *callee) const {
-  if (callee->kernel) return false;
+  if (callee->kernel || callee->recursive) return false;
   for (size_t k = 0; k < callee->params.size(); k++)
     if (callee->params[k].kind == "int" && callee->params[k].is_bool) return false;
   const Node *form = callee->form_.get();
@@ -3128,7 +3154,7 @@ void Fn::inline_call(Fn *callee, const Node &x, const std::string &dest) {
   std::vector<const Node *> body;
   for (size_t i = 2; i < form->items.size(); i++) {
     std::string h = head_of(form->items[i]);
-    if (h != "ret" && h != "params" && h != "static" && h != "weak" && h != "slot") body.push_back(&form->items[i]);
+    if (h != "ret" && h != "params" && h != "static" && h != "weak" && h != "always-inline" && h != "slot") body.push_back(&form->items[i]);
   }
   // The callee's frame is part of this one: its slots are rebased to the frame made here for the call.
   // One frame region per callee in this function: inlined bodies never overlap in time (no recursion, and a body's locals
@@ -4385,7 +4411,7 @@ std::vector<const Node *> Fn::body_forms(const Fn *f, std::unique_ptr<Node> &hol
   std::vector<const Node *> body;
   for (size_t i = 2; i < form->items.size(); i++) {
     std::string h = head_of(form->items[i]);
-    if (h != "ret" && h != "params" && h != "static" && h != "weak" && h != "slot") body.push_back(&form->items[i]);
+    if (h != "ret" && h != "params" && h != "static" && h != "weak" && h != "always-inline" && h != "slot") body.push_back(&form->items[i]);
   }
   return body;
 }
@@ -4574,7 +4600,8 @@ void Fn::scan_aliases(const std::vector<const Node *> &body, const std::set<std:
     }
     if (aliased.empty()) return;
     const Node &sym = at(c, 2);
-    if (!module_fns || (depth >= kMaxInlineDepth && !always_inline(sym.text)) || !(sym.kind == Node::Sym && sym.sig == '&')) {
+    // (a struct in registers needs its callee inlined: with --inline=off it stays in memory)
+    if (!module_fns || !g_inline_device || (depth >= g_inline_depth && !always_inline(sym.text)) || !(sym.kind == Node::Sym && sym.sig == '&')) {
       sra_fail(out, __LINE__);
       return;
     }

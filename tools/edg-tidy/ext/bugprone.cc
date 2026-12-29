@@ -95,7 +95,11 @@ long list_length(const std::string &s, size_t open) {
 /* `at` is a variable's name; `entity` is "array bound:enum name". */
 bool enum_initializer(const SourceBuffer &buf, size_t at, const char *entity, Diagnostic &d) {
   if (entity == nullptr) return false;
-  const std::string e = entity;
+  std::string e = entity;
+  /* A member's initializer may also be `name()` or `name{}`. */
+  const bool member = !e.empty() && (e[0] == 'm' || e[0] == 'n');
+  const bool parens = member && e[0] == 'm'; /* a struct needs braces */
+  if (member) e.erase(0, 1);
   const size_t colon = e.find(':');
   const std::string bound = e.substr(0, colon), type = e.substr(colon + 1);
   const std::string &s = buf.text;
@@ -110,15 +114,21 @@ bool enum_initializer(const SourceBuffer &buf, size_t at, const char *entity, Di
   const bool assigned = p < s.size() && s[p] == '=';
   if (assigned) p = skip_space(s, p + 1);
   if (p >= s.size()) return false;
-  if (s[p] == '{') {
+  if (member && ((s[p] == '(' && parens) || (s[p] == '{' && !assigned))) {
+    /* `name(Enum())` and `name{Enum{}}` are reported at the inner value. */
+    const size_t q = skip_space(s, p + 1);
+    if (s.compare(q, type.size(), type) == 0) p = q;
+  }
+  if (s[p] == '{' || (parens && s[p] == '(')) {
     const long n = list_length(s, p);
     if (n < 0 || (bound.empty() ? n != 0 : n >= atol(bound.c_str()))) return false;
-  } else if (assigned && s.compare(p, type.size(), type) == 0) {
+  } else if ((assigned || member) && s.compare(p, type.size(), type) == 0) {
     const size_t q = skip_space(s, p + type.size());
     const size_t r = q < s.size() ? skip_space(s, q + 1) : q;
     if (r >= s.size() || !((s[q] == '(' && s[r] == ')') || (s[q] == '{' && s[r] == '}'))) {
       return false;
     }
+    if (s[q] == '{') p = q; /* `Enum{}` is at its brace */
   } else {
     return false;
   }
@@ -295,8 +305,17 @@ void moves_of(const TokenPass &pass, size_t open, size_t close, const std::strin
       }
       continue;
     }
-    if (is(t, i, "std") && is(t, i + 1, "::") && is(t, i + 2, "move") && is(t, i + 3, "(") &&
-        i + 5 < t.size() && t[i + 4].text == name && is(t, i + 5, ")")) {
+    /* `move(x)` after `using std::move;` or `using namespace std;` too. */
+    bool bare = false;
+    if (is(t, i, "move") && is(t, i + 1, "(") && i > 0 && !is(t, i - 1, "::") && !is(t, i - 1, ".") &&
+        !is(t, i - 1, "->") && i + 3 < t.size() && t[i + 2].text == name && is(t, i + 3, ")")) {
+      for (size_t u = 0; u + 3 < i && !bare; ++u) {
+        bare = is(t, u, "using") && ((is(t, u + 1, "std") && is(t, u + 2, "::") && is(t, u + 3, "move")) ||
+                                     (is(t, u + 1, "namespace") && is(t, u + 2, "std")));
+      }
+    }
+    if (bare || (is(t, i, "std") && is(t, i + 1, "::") && is(t, i + 2, "move") && is(t, i + 3, "(") &&
+                 i + 5 < t.size() && t[i + 4].text == name && is(t, i + 5, ")"))) {
       pass.report(t[i], "bugprone-move-forwarding-reference",
                   "forwarding reference passed to std::move(), which may unexpectedly cause "
                   "lvalues to be moved; use std::forward() instead");
@@ -449,15 +468,18 @@ void forward_declarations(const TokenPass &pass) {
       referenced = referenced || u == d.ns || declared_in.count(u) == 0;
     }
     if (referenced) continue;
-    const Record *o = def != nullptr ? def : twin;
-    const std::string other_ns = o->ns.empty() ? "(global)" : o->ns;
-    pass.report(t[d.tok], "bugprone-forward-declaration-namespace",
-                def != nullptr
-                    ? "no definition found for '" + name + "', but a definition with the same name '" +
-                          name + "' found in another namespace '" + other_ns + "'"
-                    : "declaration '" + name +
-                          "' is never referenced, but a declaration with the same name found in "
-                          "another namespace '" + other_ns + "'");
+    const auto say = [&](const Record *o, bool definition) {
+      const std::string other_ns = o->ns.empty() ? "(global)" : o->ns;
+      pass.report(t[d.tok], "bugprone-forward-declaration-namespace",
+                  definition ? "no definition found for '" + name + "', but a definition with the same name '" +
+                                   name + "' found in another namespace '" + other_ns + "'"
+                             : "declaration '" + name +
+                                   "' is never referenced, but a declaration with the same name found in "
+                                   "another namespace '" + other_ns + "'");
+    };
+    /* A namespace that declares and defines the name gets both messages. */
+    if (twin != nullptr && (def == nullptr || def->ns == twin->ns)) say(twin, false);
+    if (def != nullptr) say(def, true);
   }
 }
 

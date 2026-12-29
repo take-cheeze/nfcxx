@@ -212,7 +212,7 @@ module ScriptWorldMrbbcBuild
         abort "build command failed: #{e.message}"
       end
       # (extra_c may include the runtime's header, and open libraries itself)
-      capture(cc, *cflags, *(extra_c.empty? ? [] : ["-I#{runtime}"]), asm, *objects, *extra_c, File.join(runtime, 'uv_driver.c'),
+      capture(cc, *cflags, *MrbbcRuntimeCache.pgo_link_flags, *(extra_c.empty? ? [] : ["-I#{runtime}"]), asm, *objects, *extra_c, File.join(runtime, 'uv_driver.c'),
               onig_lib, *uv, '-lm', *(extra_c.empty? ? [] : ['-ldl']),
               *(json ? ['-lstdc++'] : []), '-o', exe)
       if inputs

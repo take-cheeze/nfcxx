@@ -1,10 +1,12 @@
 // The integer device-wide CUB algorithms of lib/cuda/cub/device.cu: DeviceScan of 4- and 8-byte integers (in place too),
-// DeviceSelect::Flagged and ::If over a CountingInputIterator, and DeviceRadixSort::SortPairs of unsigned keys on a bit
-// range, against the host.
+// DeviceReduce::Sum of integers, DeviceSelect::Flagged and ::If over a CountingInputIterator, and DeviceRadixSort's
+// SortPairs and SortKeys, ascending and descending, of 4- and 8-byte unsigned keys, against the host.
 #include <cuda_runtime.h>
 #include <cub/device/device_scan.cuh>
 #include <cub/device/device_select.cuh>
 #include <cub/device/device_radix_sort.cuh>
+#include <cub/device/device_reduce.cuh>
+#include <functional>
 #include <cub/iterator/counting_input_iterator.cuh>
 #include <algorithm>
 #include <stdint.h>
@@ -66,6 +68,27 @@ int main() {
     bad += !same(dn, kept) + !same(dc, std::vector<int64_t>{(int64_t)kept.size()});
     bad += !run([&](void *p, size_t &b) { return cub::DeviceSelect::Flagged(p, b, from, dd, dn, dc, n); });
     bad += !same(dn, dropped) + !same(dc, std::vector<int64_t>{(int64_t)dropped.size()});
+    // the sum, keys alone, and descending order: 4- and 8-byte keys with many duplicates
+    std::vector<uint32_t> d32(n), d32v(n), total(1, s ? 0 : 0);
+    for (int i = 0; i < n; i++) total[0] += a[i];
+    uint32_t *din = upload(a.data(), n), *dsum = upload(idx.data(), 1), *dout = upload(a.data(), n),
+             *dvo = upload(a.data(), n), *dvi = upload(a.data(), n);
+    bad += !run([&](void *p, size_t &b) { return cub::DeviceReduce::Sum(p, b, din, dsum, n); }) + !same(dsum, total);
+    d32 = a;
+    std::sort(d32.begin(), d32.end());
+    bad += !run([&](void *p, size_t &b) { return cub::DeviceRadixSort::SortKeys(p, b, din, dout, n); }) + !same(dout, d32);
+    std::sort(d32.begin(), d32.end(), std::greater<uint32_t>());
+    bad += !run([&](void *p, size_t &b) { return cub::DeviceRadixSort::SortKeysDescending(p, b, din, dout, n); });
+    bad += !same(dout, d32);
+    std::vector<uint64_t> w(n), wk(n);
+    for (int i = 0; i < n; i++) w[i] = (uint64_t)(a[i] % 7) << 40 | a[i] % 5;
+    for (int i = 0; i < n; i++) d32v[i] = i;
+    cudaMemcpy(dvi, d32v.data(), n * sizeof(uint32_t), cudaMemcpyHostToDevice);
+    uint64_t *win = upload(w.data(), n), *wout = upload(w.data(), n);
+    std::stable_sort(d32v.begin(), d32v.end(), [&](uint32_t p, uint32_t q) { return w[p] > w[q]; });
+    for (int i = 0; i < n; i++) wk[i] = w[d32v[i]];
+    bad += !run([&](void *p, size_t &b) { return cub::DeviceRadixSort::SortPairsDescending(p, b, win, wout, dvi, dvo, n); });
+    bad += !same(wout, wk) + !same(dvo, d32v);
     delete[] drop;
   }
   printf("cub device int: %s, %d mismatches\n", cudaGetErrorString(cudaGetLastError()), bad);
