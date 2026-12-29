@@ -175,6 +175,8 @@ class PathbFpatch
   FILE_LINE = /^\.file (\d+) ("(?:[^"\\\n]|\\.)*")\n/
 
   # A block: [kind, names, text]; kind :function or :data. The tail is what follows the last definition.
+  # (arm64: a function with a hidden result is NAME.nfcxxhid, entered through a thunk NAME in the tail; its block is NAME's)
+  HIDDEN = ".nfcxxhid"
   def read_asm(path)
     text = File.binread(path)
     files = text.scan(FILE_LINE).to_h { |n, name| [name, n.to_i] }
@@ -184,7 +186,7 @@ class PathbFpatch
     blocks = parts[0..last].map do |text|
       names = text.scan(/^"?([^\s":]+)"?:$/).flatten
       if text.match?(%r{/\* end function \S+ \*/\z})
-        [:function, [names.first], text]
+        [:function, [names.first.delete_suffix(HIDDEN)], text]
       elsif text.end_with?("/* end data */")
         [:data, names, text]
       else
@@ -358,6 +360,7 @@ class PathbFpatch
 
     want = names.to_h { |n| [sym(n), true] }
     text = {}
+    hidden = {}
     data = []
     helpers = []
     patch.blocks.each do |kind, labels, block|
@@ -372,6 +375,7 @@ class PathbFpatch
         refuse("#{labels.first}: strings in its assembly") if block.match?(/\.(?:ascii|asciz|string)\b/)
         refuse("#{labels.first}: a section of its own") unless block.start_with?(".text\n")
         text[labels.first] = fix.call(block)
+        hidden[labels.first] = hidden_entry?(labels.first, block)
       elsif labels.any? { |l| rename[l] }
         data << fix.call(block)
       elsif labels.any? { |l| needed[l] } && labels.none? { |l| defined[l] }
@@ -382,12 +386,18 @@ class PathbFpatch
     refuse("not emitted: #{missing.first}") unless missing.empty?
 
     blocks = base.blocks.map do |kind, labels, block|
-      kind == :function && text.key?(labels.first) ? text.delete(labels.first) : block
+      next block unless kind == :function && text.key?(labels.first)
+
+      # (the thunk is in the kept tail: it would be left over, or be missing)
+      refuse("#{labels.first}: its hidden result changed") unless hidden_entry?(labels.first, block) == hidden[labels.first]
+      text.delete(labels.first)
     end
     blocks.concat(data).concat(helpers).concat(text.values)
     body = blocks.join("\n\n")
     text_of(files, blocks, merge_tail(body, base.tail, fix.call(patch.tail)))
   end
+
+  def hidden_entry?(name, block) = block.match?(/^"?#{Regexp.escape(name + HIDDEN)}"?:$/)
 
   # The tail of the kept assembly, with what only the patch's tail has: constants, weak marks, DW.ref cells.
   def merge_tail(body, base, patch)

@@ -60,6 +60,8 @@ step chain-1 patch 's/return mul(add(2));/return mul(add(3));/'
 step chain-2 patch 's/return mul(add(3));/return mul(add(4)) + rarely(0);/'
 # (plain char is signed on x86-64 and unsigned on arm64)
 step char-sign patch 's/return -e \* 2;/volatile char c = (char)200; return -e * 2 + (c < 0);/'
+# (arm64 enters a function with a hidden result through a thunk; the same name, a plain result, must not keep it)
+step hidden-result patch 's/std::string s = "a longer literal that is new"; s += "!";/std::string s = "another"; s += "?";/'
 # (static and inline change the object's linkage, which the kept assembly's marks would not follow)
 step linkage full 's/^double real() {/inline double real() {/'
 
