@@ -514,6 +514,7 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
       d.check.resize(mark);
     }
     d.message = sd.message ? sd.message : "";
+    if (d.check == "modernize-use-trailing-return-type" && sd.entity_name) d.hint = sd.entity_name;
     size_t at = buf.offset_of(sd.line, sd.col);
     /* A parameter a macro writes is not at its name. */
     if (d.check == "misc-unused-parameters" && sd.entity_name &&
@@ -793,7 +794,8 @@ bool any_semantic_check(const CheckFilter &filter) {
     if (ci.tier == 2 && filter.is_enabled(ci.name)) return true;
   }
   /* Token checks whose remaining cases need types. */
-  return filter.is_enabled("readability-implicit-bool-conversion") || filter.is_enabled("modernize-use-auto") ||
+  return filter.is_enabled("google-readability-casting") ||
+         filter.is_enabled("readability-implicit-bool-conversion") || filter.is_enabled("modernize-use-auto") ||
          filter.is_enabled("modernize-replace-auto-ptr") ||
          filter.is_enabled("cppcoreguidelines-avoid-goto") || filter.is_enabled("cert-flp30-c");
 }

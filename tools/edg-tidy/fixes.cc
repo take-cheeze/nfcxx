@@ -601,16 +601,18 @@ bool declarator_here(const Source &s, size_t i) {
 
 void google_casting(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
   if (declarator_here(s, i)) return;
-  if (ends(d.message, "use static_cast")) {
+  const size_t use = d.message.find("; use ");
+  const std::string named = use == npos ? "" : d.message.substr(use + 6);
+  if (named == "static_cast" || named == "reinterpret_cast" || named == "const_cast") {
     if (s.is(i, "(")) {
       const size_t c = s.close(i);
       if (c == npos) return;
       const size_t e = s.unary_end(c + 1);
       if (e == npos) return;
       const std::string type = s.slice(i + 1, c - 1);
-      /* Nearly always from a pointer, which takes reinterpret_cast: left alone. */
-      if (ends(type, "intptr_t")) return;
-      const std::string cast = "static_cast<" + type + ">";
+      /* Without the types: nearly always from a pointer, which takes reinterpret_cast. */
+      if (named == "static_cast" && !d.typed && ends(type, "intptr_t")) return;
+      const std::string cast = named + "<" + type + ">";
       if (s.is(c + 1, "(") && s.close(c + 1) == e) {
         out.push_back({s.begin(i), s.begin(c + 1) - s.begin(i), cast});
       } else {
@@ -620,7 +622,7 @@ void google_casting(const Source &s, size_t i, const Diagnostic &d, Fixes &out) 
     } else {
       size_t open = i;
       while (open < s.n && open < i + 6 && !s.is(open, "(")) ++open;
-      if (s.is(open, "(")) out.push_back({s.begin(i), s.begin(open) - s.begin(i), "static_cast<" + s.slice(i, open - 1) + ">"});
+      if (s.is(open, "(")) out.push_back({s.begin(i), s.begin(open) - s.begin(i), named + "<" + s.slice(i, open - 1) + ">"});
     }
   } else if (d.message.find("redundant cast to the same type") != npos && s.is(i, "(")) {
     const size_t c = s.close(i);
@@ -859,8 +861,73 @@ void use_auto(const Source &s, size_t i, const Diagnostic &, Fixes &out) {
   if (e < s.n && angles == 0) out.push_back({s.begin(i), s.end(e) - s.begin(i), "auto"});
 }
 
-void trailing_return(const Source &s, size_t i, const Diagnostic &, Fixes &out) {
-  if (s.is(i, "[")) return; /* a lambda's type is not written */
+/* The names of a type with the qualifiers the body from `open` writes them
+   with: clang prints the type as the code spells it. */
+std::string qualified_as_body(const Source &s, size_t open, std::string type) {
+  const size_t body = s.close(open);
+  if (body == npos) return type;
+  auto part = [](char c) { return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_'; };
+  for (size_t at = 0; at < type.size();) {
+    if (!part(type[at])) {
+      ++at;
+      continue;
+    }
+    size_t end = at;
+    while (end < type.size() && part(type[end])) ++end;
+    const std::string name = type.substr(at, end - at);
+    std::string qualifiers;
+    if (at < 2 || type.compare(at - 2, 2, "::") != 0) {
+      for (size_t k = open + 2; k < body && qualifiers.empty(); ++k) {
+        if (!s.is(k, name.c_str()) || !s.is(k - 1, "::")) continue;
+        for (size_t q = k; q >= 2 && s.is(q - 1, "::") && s.word(q - 2); q -= 2) {
+          qualifiers = s.text(q - 2) + "::" + qualifiers;
+        }
+      }
+    }
+    type.insert(at, qualifiers);
+    at = end + qualifiers.size();
+  }
+  return type;
+}
+
+/* `[c](p) mutable noexcept -> T`: after the last thing before the body. */
+void lambda_return(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
+  if (d.hint.empty()) return;
+  size_t last = s.close(i);
+  if (last == npos) return;
+  size_t j = last + 1;
+  if (s.is(j, "<")) {
+    int depth = 0;
+    for (; j < s.n; ++j) {
+      depth += s.is(j, "<") ? 1 : s.is(j, ">") ? -1 : s.is(j, ">>") ? -2 : 0;
+      if (depth <= 0) break;
+    }
+    last = j++;
+  }
+  if (s.is(j, "(")) {
+    last = s.close(j);
+    if (last == npos) return;
+    j = last + 1;
+  }
+  while (s.is(j, "mutable") || s.is(j, "constexpr") || s.is(j, "consteval") || s.is(j, "static") ||
+         s.is(j, "noexcept")) {
+    last = j++;
+    if (s.is(last, "noexcept") && s.is(j, "(")) {
+      last = s.close(j);
+      if (last == npos) return;
+      j = last + 1;
+    }
+  }
+  if (!s.is(j, "{")) return; /* a return type, attribute or constraint is written */
+  const std::string type = qualified_as_body(s, j, d.hint);
+  out.push_back({s.end(last), 0, " -> " + type});
+}
+
+void trailing_return(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
+  if (s.is(i, "[")) {
+    lambda_return(s, i, d, out);
+    return;
+  }
   const size_t open = s.parameters(i);
   const size_t c = open == npos ? npos : s.close(open);
   if (c == npos) return;

@@ -638,3 +638,38 @@ assert_eq "tokfix modernize-use-designated-initializers di.cc" "$(tokfix_run mod
 21:46 use designated initializer list to initialize 'S'
 EOF
 )"
+
+# --fix needs the types: which cast a C-style cast becomes, and what a lambda returns.
+cat > "$TMP/tokfix_cast.cc" <<'SRC'
+#include <cstdint>
+#include <string>
+struct B {}; struct D : B {};
+void f(unsigned char *p, void *v, const char *cs, D *d, B *b, int i) {
+  uint64_t a = (uint64_t)p;
+  int *q = (int *)p;
+  int *r = (int *)v;
+  D *e = (D *)b;
+  char *c = (char *)cs;
+  int *w = (int *)&i;
+  float g = (float)i;
+  int64_t n = (int64_t)(p + 4);
+}
+int h(const std::string &s) { return (unsigned char)s[0]; }
+auto l1 = [](const std::string &s) { return s; };
+auto l2 = [](int x) mutable noexcept { return static_cast<std::uint64_t>(x); };
+SRC
+cp "$TMP/tokfix_cast.cc" "$TMP/tokfix_cast_fixed.cc"
+"$BIN" --semantic --fix --checks='-*,google-readability-casting,modernize-use-trailing-return-type' \
+  "$TMP/tokfix_cast_fixed.cc" -- -std=c++17 >/dev/null 2>&1 || true
+assert_eq "casts and lambda returns are written from the types" "$(cat <<'SRC'
+  int *q = reinterpret_cast<int *>(p);
+  int *r = static_cast<int *>(v);
+  D *e = static_cast<D *>(b);
+  char *c = const_cast<char *>(cs);
+  int *w = &i;
+  float g = static_cast<float>(i);
+auto h(const std::string &s) -> int { return static_cast<unsigned char>(s[0]); }
+auto l1 = [](const std::string &s) -> std::string { return s; };
+auto l2 = [](int x) mutable noexcept -> std::uint64_t { return static_cast<std::uint64_t>(x); };
+SRC
+)" "$(diff "$TMP/tokfix_cast.cc" "$TMP/tokfix_cast_fixed.cc" | sed -n 's/^> //p' | sed 's/^auto f(/void f(/')"

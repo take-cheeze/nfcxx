@@ -715,6 +715,7 @@ void put_diag(std::string &out, const Diagnostic &d) {
   put(out, d.check);
   put(out, d.message);
   put(out, d.is_error);
+  put(out, d.hint);
   put(out, std::string(d.not_alias ? d.not_alias : ""));
   put(out, std::string(d.only_alias ? d.only_alias : ""));
   put(out, d.fixes.size());
@@ -733,6 +734,7 @@ Diagnostic get_diag(Reader &in) {
   d.check = in.str();
   d.message = in.str();
   d.is_error = in.num() != 0;
+  d.hint = in.str();
   static std::set<std::string> aliases; /* Diagnostic keeps a pointer to the name */
   auto alias = [&]() -> const char * {
     const std::string name = in.str();
@@ -950,7 +952,22 @@ FileResult process_single_file(const std::string &file_path,
       for (size_t i = 0; i < header_paths.size(); ++i) {
         if (d.file == header_paths[i]) to = &header_diags[i];
       }
-      if (d.message == kWithdraw) {
+      if (d.check == "google-readability-casting") {
+        /* The types decide which cast is named; the finding is the token check's. */
+        for (Diagnostic &o : *to) {
+          if (o.check == d.check && o.line == d.line && o.col == d.col) {
+            o.message = d.message;
+            o.typed = true;
+          }
+        }
+      } else if (!d.hint.empty() && std::any_of(to->begin(), to->end(), [&](const Diagnostic &o) {
+                   return o.check == d.check && o.line == d.line && o.col == d.col;
+                 })) {
+        /* The token check found it too: it takes what the types say. */
+        for (Diagnostic &o : *to) {
+          if (o.check == d.check && o.line == d.line && o.col == d.col) o.hint = d.hint;
+        }
+      } else if (d.message == kWithdraw) {
         to->erase(std::remove_if(to->begin(), to->end(),
                                  [&](const Diagnostic &o) {
                                    /* use-auto's finding is at the type before the name, and only
