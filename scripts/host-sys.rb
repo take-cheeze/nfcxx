@@ -102,10 +102,33 @@ module HostSys
     (maj.to_i * 10000 + min.to_i * 100 + pat.to_i).to_s
   end
 
+  # What `uname FLAG` prints (-s or -m), once a process. Where the first uname of PATH is a program of the machine's own code
+  # (an ELF file), Linux answers from /proc with no process made (a compile asked six times, 1.3 ms each); a script is run, as a
+  # test's stand-in must be.
+  # (/proc has the kernel's machine, which `linux32` changes for uname: such a process runs uname too.)
+  def uname(flag)
+    $host_sys_uname ||= {}
+    $host_sys_uname[flag] ||= uname_proc(flag) || Open3.capture2("uname", flag).first.chomp
+  end
+
+  def uname_proc(flag)
+    file = { "-s" => "/proc/sys/kernel/ostype", "-m" => "/proc/sys/kernel/arch" }[flag]
+    return nil unless file && File.file?(file) && File.file?("/proc/self/personality")
+    return nil unless File.read("/proc/self/personality").strip.to_i(16) % 256 == 0
+
+    dir = ENV["PATH"].to_s.split(":").find { |d| !d.empty? && File.file?(File.join(d, "uname")) && File.executable?(File.join(d, "uname")) }
+    return nil unless dir && File.open(File.join(dir, "uname"), "rb") { |f| f.read(4) } == "\x7FELF".b
+
+    text = File.read(file).chomp
+    text.empty? ? nil : text
+  rescue SystemCallError
+    nil
+  end
+
   # host_qbe_target: QBE's default target for this host (arm64_apple, arm64, amd64_apple or amd64_sysv)
   def qbe_target
-    m = Open3.capture2("uname", "-m").first.chomp
-    s = Open3.capture2("uname", "-s").first.chomp
+    m = uname("-m")
+    s = uname("-s")
     case m
     when "arm64", "aarch64" then s == "Darwin" ? "arm64_apple" : "arm64"
     when "riscv64" then "rv64"
@@ -120,6 +143,11 @@ module HostSys
     end
 
     cmd = lang == "c" ? (ENV["NFCXX_CC"].to_s.empty? ? $host_sys_cc : ENV["NFCXX_CC"]) : cxx
+    # (asked twice a compile, for the same compiler and options: the second answer is the first)
+    $host_sys_dirs ||= {}
+    key = [cmd, *$host_sys_flags, lang].join("\0")
+    return $host_sys_dirs[key].dup if $host_sys_dirs[key]
+
     _out, err, _st = Open3.capture3(cmd, *$host_sys_flags, "-E", "-x", lang, "-v", "-", stdin_data: "")
     dirs = []
     on = false
@@ -130,6 +158,7 @@ module HostSys
         dirs << (l.start_with?(" ") ? l.sub(/\A +/, "").chomp : l.chomp)
       end
     end
+    $host_sys_dirs[key] = dirs.dup
     dirs
   rescue SystemCallError
     []

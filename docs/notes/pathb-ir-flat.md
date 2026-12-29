@@ -73,6 +73,11 @@ as before, with no `PATH.count`. Seconds, for the default 8 parts on 4 processor
 
 (The whole compiles also have the parts' `pathb-cc` as its compiled helper: 5 ms to start for each part instead of 70.)
 
+With `--jobs=N` too, N processes write the parts: each is a copy of the one that ran the passes (`fork`), so nothing is sent
+between them, and the files are the same. `pathb-cc.rb` gives it the number of processors (`NFCXX_LTO_JOBS`). On `sqlite3.c`
+with 32 processors the text of the 8 parts took 0.47 s of the passes' 1.5 s, and takes 0.27 s; what is left of it is one
+process's work, the sizes of the functions and the names each part uses.
+
 ## What it does not take
 
 Exit status 3, with nothing written: dynamic exception specifications (`eh-spec`, C++14), device modules, `--inline-policy`,

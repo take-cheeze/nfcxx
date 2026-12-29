@@ -289,6 +289,11 @@ def mrbbc_max(var, default)
   ENV[var].to_s.empty? ? default : ENV[var].to_i
 end
 
+# How many processes work on a large unit at once: NFCXX_LTO_JOBS, else the processors.
+def unit_jobs
+  ENV["NFCXX_LTO_JOBS"].to_s.empty? ? processors : [ENV["NFCXX_LTO_JOBS"].to_i, 1].max
+end
+
 # How many parts the code of a large unit is generated in, side by side (scripts/pathb-lto.rb --parts), or 0 on one processor. A
 # build runs several compiles at once: fewer parts than a link's module gets.
 def unit_parts
@@ -995,8 +1000,8 @@ if LTO[:on] && LTO[:slim] && !LTO[:ir] && !LTO[:off] && !rv32 && keep.empty? && 
 end
 
 # the host's uname -s and -m, read once
-uname_s = Open3.capture2("uname", "-s")[0].chomp
-uname_m = Open3.capture2("uname", "-m")[0].chomp
+uname_s = HostSys.uname("-s")
+uname_m = HostSys.uname("-m")
 # Whether the code of a large unit is generated in parts, and the least function text of such a unit (see "A large unit" below)
 parts_min = mrbbc_max("NFCXX_PARTS_MIN_IR", 1024 * 1024)
 in_parts = parts_min > 0 && emitter == "ssa" && (!LTO[:ir] || File.exist?("#{LTO[:ir]}.imported")) && !LTO[:part] && csky == 0 && !rv32 && mingw == 0 && i386 == 0 &&
@@ -1077,6 +1082,8 @@ elsif !passes.empty? && passes != "none" && passes != "off" && (ENV["PATHB_IR"].
       FileUtils.mkdir_p(File.join(tmp, "parts"))
       cutter = ["--parts=#{parts}", "--min-total=#{parts_min}", "--prefix=#{File.join(tmp, "parts", "u.p")}"]
       cutter << "--min=#{ENV["NFCXX_LTO_PART_MIN"]}" unless ENV["NFCXX_LTO_PART_MIN"].to_s.empty?
+      # (the parts' text is written by as many processes as the parts are compiled by)
+      cutter << "--jobs=#{unit_jobs}"
     end
     st = flat ? status_of(*flat, *merge, *irpasses, *cutter, ir, out: opt_ir, err: opt_err) : 3
     counted = File.join(tmp, "parts", "u.p.count")

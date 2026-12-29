@@ -28937,11 +28937,24 @@ static int enumerable_name(const char *key) {
   return in_name_list(list, key);
 }
 
+/* The module Enumerable when the program has it, else NULL. A program that never names it asks at each send of one of
+ * enumerable_name's names to an object, and a miss is a walk over Object's constants (find_renamed): the miss is kept while the
+ * epoch holds, which a class made or a constant set moves (as scope_find's memo). */
+static MClass *enumerable_seen(void) {
+  static unsigned long missed;
+  MClass *m;
+  if (enumerable_mod != NULL) return enumerable_mod;
+  if (missed == meth_epoch) return NULL;
+  m = find_class("Enumerable");
+  if (m == NULL) missed = meth_epoch;
+  return m;
+}
+
 static int enum_mixin_value(const MV *v) {
   MClass *m;
   if (!ENUM_MIXIN || tag_of(v) != MRBBC_OBJ || enumobj_value(v) || is_set(v) || lazy_value(v)) return 0;
   if (obj_of(v)->cls->is_struct) return 1;
-  m = enumerable_mod != NULL ? enumerable_mod : find_class("Enumerable");
+  m = enumerable_seen();
   return m != NULL && (has_ancestor(obj_of(v)->cls, m) || extends_module(v, m));
 }
 
