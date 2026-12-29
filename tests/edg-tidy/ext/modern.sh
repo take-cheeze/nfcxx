@@ -748,3 +748,30 @@ modern_c.c:1:5: warning: variable 'g' can be made static to enforce internal lin
 modern_c.c:2:5: warning: function 'f' can be made static to enforce internal linkage [misc-use-internal-linkage]
 modern_c.c:2:12: warning: pointer parameter 'p' can be pointer to const [readability-non-const-parameter]
 EOF
+
+# Every declaration of a function, not only its definition.
+mkdir -p "$TMP/redecl"
+cat > "$TMP/redecl/r.cpp" <<'EOF'
+#include <vector>
+#define FN(name) static int name(int a)
+namespace n {
+FN(map_set);
+FN(set_add) { return a; }
+static bool shadow_wrap(int v);
+void f() {
+  extern int binop_builtin(int op);
+  binop_builtin(1);
+}
+struct R {
+  int run(int);
+  int dim(const int* n) const;
+  std::vector<int> dims(const int* n) const;
+};
+int R::run(int x) { return x; }
+static bool shadow_wrap(int v) { return v; }
+}
+EOF
+echo "=== trailing return type on redeclarations ==="
+out="$("$BIN" --checks='-*,modernize-use-trailing-return-type' "$TMP/redecl/r.cpp" -- -std=c++17 |
+  sed -n 's#^.*/r.cpp:\([0-9]*:[0-9]*\): warning: .*#\1#p' | LC_ALL=C sort -t: -k1n -k2n | tr '\n' ' ')"
+assert_eq "trailing return redeclarations" "$out" '4:4 5:4 6:13 8:14 12:7 13:7 14:20 16:8 17:13 '

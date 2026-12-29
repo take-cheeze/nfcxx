@@ -2661,3 +2661,30 @@ static RegisterSem reg([] {
 }());
 
 }  // namespace tidymod
+
+/* ---- modernize-use-trailing-return-type: redeclarations ----------------- */
+
+/* The routine's own position is one declaration; clang reports each. */
+static void trailing_redeclarations(a_source_sequence_entry_ptr e) {
+  for (; e != NULL; e = e->next) {
+    if (e->entity.kind != iek_src_seq_secondary_decl) continue;
+    a_src_seq_secondary_decl_ptr sec = (a_src_seq_secondary_decl_ptr)e->entity.ptr;
+    if (sec->entity.kind != iek_routine) continue;
+    a_routine_ptr r = (a_routine_ptr)sec->entity.ptr;
+    if (r == NULL || r->compiler_generated || (r->special_kind != sfk_none && r->special_kind != sfk_operator)) continue;
+    if (r->is_template_function && !r->is_prototype_instantiation && !r->is_specialized) continue;
+    a_type_ptr t = skip_typerefs(r->type);
+    if (t == NULL || t->kind != tk_routine || t->variant.routine.return_type == NULL ||
+        skip_typerefs(t->variant.routine.return_type)->kind == tk_void) {
+      continue;
+    }
+    a_source_position pos = sec->decl_position;
+    tidy_report(&pos, "modernize-use-trailing-return-type", "use a trailing return type for this function");
+  }
+}
+
+static RegisterSem trailing_reg([] {
+  SemExtension e;
+  e.scope = [](a_scope_ptr s) { trailing_redeclarations(s->source_sequence_list); };
+  return e;
+}());
