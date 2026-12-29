@@ -85,6 +85,20 @@ On `opt.cpp`, cpfe takes 1.25 s for the IR: 0.17 s preprocessing alone, 0.83 s w
 header's staleness by its time stamp, which would need a guard of its own. Not used; a `.h.gch` beside an `-include`
 header is still picked up as in any build.
 
+## A CMake Debug build
+
+`tools/pathb-cg` with `tools/qbe-as` (33 C++ files) as a CMake project, `nfcxx` as the compiler, `NFCXX_PATCH_STATE`
+set, Ninja on 4 cores; no unit fell back to a full build:
+
+| after | normal | with the state |
+|---|---|---|
+| clean build | 27.2 s | 28.8 s |
+| one function body edited | 6.0 s | 2.4 s |
+| lines added in one file | 6.2 s | 2.5 s |
+| a line added at the top of a header all files include | 19.3 s | 7.2 s |
+
+The linked program gave the same output as a normally built one on the three inputs tried.
+
 ## What is refused or handled
 
 | case | what happens |
