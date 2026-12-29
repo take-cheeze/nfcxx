@@ -123,4 +123,10 @@ and 1024 the same as 32.
 
 `tests/cuda/metal/instantgs/viewer.sh` builds the viewer's kernel file and its loader beside that build, without its window
 (`viewer_headless.cpp`): each test view it draws is, byte for byte, render.py's image of it, and a frame of playroom
-(1264x832, 680,000 Gaussians) takes 3 ms. The viewer's window is Vulkan with CUDA's external memory, which is not done.
+(1264x832, 680,000 Gaussians) takes 3 ms.
+The viewer's own window is Vulkan with CUDA's external memory, which Metal has not.
+`tests/cuda/metal/instantgs/viewer_window.mm` is a window in its place: GLFW with a `CAMetalLayer`, the renderer drawing
+into an `MTLBuffer` that `nfcxxMetalImportBuffer` gives it, and upstream's cameras and key and mouse bindings
+(`viewer_window -m MODEL`). `viewer_window.sh` builds it and compares what it presents for a test view with render.py's
+image (the same bytes); playroom at 1264x832 is 115 frames a second. It has no panel (ImGui), draws splats only and waits
+for each frame; its input, resizing and a display of scale 2 have not been tried.
