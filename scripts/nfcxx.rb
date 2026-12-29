@@ -101,8 +101,9 @@
 #   -ffile-prefix-map=OLD=NEW, -fmacro-prefix-map=, -fdebug-prefix-map=: the file names in the program and its debug information;
 #                  SOURCE_DATE_EPOCH: __DATE__ and __TIME__ (docs/notes/reproducible.md).
 #   -fborrowck: the local borrow checker beside each Path B compile (docs/notes/pathb-borrowck.md, "Driver"): a lifetime
-#                  error fails the build with its diagnostic; a construct the checker refuses is a note. -fno-borrowck is the
-#                  default. -fborrowck-init also reports a local that some path to a read leaves uninitialized
+#                  error fails the build with its diagnostic; a construct the checker refuses is a note. A command that names a
+#                  C++ source and says nothing about it gets -fborrowck=warn; -fno-borrowck or NFCXX_BORROWCK=0 turn it off.
+#                  -fborrowck-init also reports a local that some path to a read leaves uninitialized
 #                  (-fborrowck: only one that every path does). -fborrowck=warn prints the errors as warnings and
 #                  builds, without the notes. With --cache a unit is checked when it is compiled, not
 #                  again when its object is taken back. A function marked
@@ -136,8 +137,10 @@ borrowck_flags = %w[-fborrowck -fborrowck=warn -fborrowck-init -fno-borrowck]
 borrowck = ARGV.reverse.find { |a| borrowck_flags.include?(a) }
 ARGV.reject! { |a| borrowck_flags.include?(a) }
 if borrowck
-  ENV["NFCXX_BORROWCK"] = { "-fno-borrowck" => nil, "-fborrowck=warn" => "warn" }.fetch(borrowck, "1")
+  ENV["NFCXX_BORROWCK"] = { "-fno-borrowck" => "0", "-fborrowck=warn" => "warn" }.fetch(borrowck, "1")
   ENV["NFCXX_BORROWCK_INIT"] = borrowck == "-fborrowck-init" ? "1" : nil
+elsif ENV["NFCXX_BORROWCK"].to_s.empty? && ARGV.any? { |a| a.end_with?(".cpp", ".cc", ".cxx", ".C") }
+  ENV["NFCXX_BORROWCK"] = "warn"   # C++ sources are checked unless the command says otherwise; C is not
 end
 # The checker keeps its results beside the compile cache's objects (scripts/pathb-cc.rb, borrowck_cache): --cache=DIR is told here.
 if %w[1 warn].include?(ENV["NFCXX_BORROWCK"]) && ENV["NFCXX_BORROWCK_CACHE"].to_s.empty?
