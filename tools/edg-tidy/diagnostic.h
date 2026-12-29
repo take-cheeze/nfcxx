@@ -29,6 +29,7 @@ struct Diagnostic {
   std::vector<FixIt> fixes;
   bool is_error = false;
   const char *not_alias = nullptr; /* an alias whose own options would not report this one */
+  const char *only_alias = nullptr; /* an alias that reports this one when the check itself does not */
 };
 
 inline bool glob_match(std::string_view pat, std::string_view str) {

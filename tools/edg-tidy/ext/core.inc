@@ -534,6 +534,20 @@ static void core_global_initializers(a_scope_ptr s) {
 /* ---- readability-implicit-bool-conversion ---- */
 
 static std::unordered_set<an_expr_node_ptr> core_bool_skip; /* casts clang-tidy lets pass */
+/* Conditions of statements and of `?:`, and what `!`, `&&` and `||` among them take:
+   AllowIntegerConditions and AllowPointerConditions are about these. */
+static std::unordered_set<an_expr_node_ptr> core_conditions;
+
+static void core_condition(an_expr_node_ptr e) {
+  while (e != NULL && e->kind == enk_object_lifetime) e = e->variant.object_lifetime.expr;
+  if (e != NULL && e->kind == enk_condition && e->variant.condition != NULL) e = e->variant.condition->expr;
+  while (e != NULL) {
+    if (e->kind == enk_object_lifetime) e = e->variant.object_lifetime.expr;
+    else if (e->kind == enk_operation && e->variant.operation.kind == eok_parens) e = e->variant.operation.operands;
+    else break;
+  }
+  if (e != NULL) core_conditions.insert(e);
+}
 
 static a_boolean core_is_bool(a_type_ptr t) {
   t = t != NULL ? skip_typerefs(t) : NULL;
@@ -593,6 +607,10 @@ static void core_implicit_bool(an_expr_node_ptr e) {
       }
     }
   }
+  if (op == eok_question) core_condition(a);
+  if ((op == eok_not || op == eok_land || op == eok_lor) && core_conditions.count(e)) {
+    for (an_expr_node_ptr side = a; side != NULL; side = side->next) core_condition(side);
+  }
   if ((op == eok_or_assign || op == eok_and_assign || op == eok_xor_assign) && core_is_bool(a->type) &&
       a->next != NULL) {
     core_bool_skip.insert(a->next);
@@ -609,6 +627,13 @@ static void core_implicit_bool(an_expr_node_ptr e) {
   if (g_curr_routine != NULL && g_curr_routine->source_corresp.is_class_member) {
     a_class_type_supplement_ptr owner = class_type_supp(parent_class_of(g_curr_routine));
     if (owner != NULL && owner->is_lambda_closure_class) return;
+  }
+  if (to_bool && core_conditions.count(e) &&
+      ((from->kind == tk_integer &&
+        edg_tidy_option_bool("readability-implicit-bool-conversion", "AllowIntegerConditions", FALSE)) ||
+       (from->kind == tk_pointer &&
+        edg_tidy_option_bool("readability-implicit-bool-conversion", "AllowPointerConditions", FALSE)))) {
+    return;
   }
   a_source_position pos = e->expr_range.start;
   /* A returned reference is dereferenced by a node with no position. */
@@ -919,18 +944,38 @@ static void core_dropped_value(an_expr_node_ptr e) {
   if (ret->kind == tk_void) return;
   const std::string name = core_listed_name(r);
   const char *msg = "the value returned by this function should not be disregarded; neglecting it may lead to errors";
+  const char *check = "bugprone-unused-return-value";
   a_boolean unused = kUnused.count(name) != 0;
-  if (!unused && (ret->kind == tk_class || ret->kind == tk_struct || ret->kind == tk_integer)) {
+  if (edg_tidy_option(check, "CheckedFunctions") != NULL) {
+    unused = tidy_matches_any(tidy_option_items(check, "CheckedFunctions", ""), tidy_qualified_name(&r->source_corresp));
+  }
+  if (edg_tidy_option(check, "CheckedReturnTypes") != NULL) {
+    if (!unused && (ret->kind == tk_class || ret->kind == tk_struct || ret->kind == tk_integer)) {
+      unused = tidy_matches_any(tidy_option_items(check, "CheckedReturnTypes", ""),
+                                tidy_qualified_name(&ret->source_corresp));
+    }
+  } else if (!unused && (ret->kind == tk_class || ret->kind == tk_struct || ret->kind == tk_integer)) {
     const char *tn = tidy_name(&ret->source_corresp);
     unused = tn != NULL && (strcmp(tn, "error_code") == 0 || strcmp(tn, "error_condition") == 0 ||
                             strcmp(tn, "errc") == 0 || strcmp(tn, "expected") == 0);
   }
   a_source_position *pos = e->expr_range.start.seq != 0 ? &e->expr_range.start : &e->position;
+  if (unused && voided && edg_tidy_option_bool(check, "AllowCastToVoid", FALSE)) unused = FALSE;
   if (unused) tidy_report(pos, "bugprone-unused-return-value", msg);
-  if (!voided && kErr33.count(name) != 0) tidy_report(pos, "cert-err33-c", msg);
+  a_boolean err33 = kErr33.count(name) != 0;
+  if (edg_tidy_option("cert-err33-c", "CheckedFunctions") != NULL) {
+    err33 = tidy_matches_any(tidy_option_items("cert-err33-c", "CheckedFunctions", ""),
+                             tidy_qualified_name(&r->source_corresp));
+  }
+  if (err33 && (!voided || !edg_tidy_option_bool("cert-err33-c", "AllowCastToVoid", TRUE))) {
+    tidy_report(pos, "cert-err33-c", msg);
+  }
 }
 
 static void core_statement(a_statement_ptr s) {
+  if (s->kind == stmk_if || s->kind == stmk_while || s->kind == stmk_end_test_while || s->kind == stmk_for) {
+    core_condition(s->expr);
+  }
   if (s->kind == stmk_expr && !s->compiler_generated) core_dropped_value(s->expr);
   if (s->kind == stmk_for && s->variant.for_loop.extra_info != NULL) {
     core_dropped_value(s->variant.for_loop.extra_info->increment);

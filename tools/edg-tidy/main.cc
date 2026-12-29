@@ -542,7 +542,8 @@ void finish_diags(const SourceBuffer &buf, std::vector<Diagnostic> &diags, const
                   const CheckFilter &check_filter, const CheckFilter &werror_filter, FileResult &res) {
   const std::string path = absolute_path(buf.path);
   auto keep = [&](Diagnostic &d, bool werror) {
-    if (!line_passes(opts.line_filter, path, d.line)) {
+    /* --line-filter does not hide a broken NOLINT block. */
+    if (d.check != "clang-tidy-nolint" && !line_passes(opts.line_filter, path, d.line)) {
       ++res.line_filtered;
       return;
     }
@@ -555,13 +556,33 @@ void finish_diags(const SourceBuffer &buf, std::vector<Diagnostic> &diags, const
     f.d = std::move(d);
     res.findings.push_back(std::move(f));
   };
+  std::vector<std::regex> allowed_names;
+  for (const std::string &pattern : option_list("bugprone-reserved-identifier", "AllowedIdentifiers", "")) {
+    try {
+      allowed_names.emplace_back(pattern);
+    } catch (const std::regex_error &) {
+    }
+  }
+  auto allowed = [&](const Diagnostic &d) {
+    if (allowed_names.empty() || d.check != "bugprone-reserved-identifier") return false;
+    const size_t from = d.message.find('\''), to = d.message.find('\'', from + 1);
+    if (from == std::string::npos || to == std::string::npos) return false;
+    const std::string name = d.message.substr(from + 1, to - from - 1);
+    return std::any_of(allowed_names.begin(), allowed_names.end(),
+                       [&](const std::regex &r) { return std::regex_match(name, r); });
+  };
   for (auto &d : diags) {
+    if (allowed(d)) continue;
     std::vector<std::string> names = check_filter.reported_names(d.check);
     if (d.check == "bugprone-signed-char-misuse" && d.message.find("comparison between") != std::string::npos) {
       d.not_alias = "cert-str34-c"; /* it does not look at comparisons */
     }
     if (d.not_alias != nullptr) {
       names.erase(std::remove(names.begin(), names.end(), d.not_alias), names.end());
+    }
+    if (d.only_alias != nullptr) {
+      const bool named = std::find(names.begin(), names.end(), d.only_alias) != names.end();
+      names.assign(named ? 1 : 0, d.only_alias);
     }
     if (names.empty()) continue;
     /* NOLINT takes out the names it lists; the diagnostic goes when none is left. */
@@ -689,6 +710,8 @@ void put_diag(std::string &out, const Diagnostic &d) {
   put(out, d.check);
   put(out, d.message);
   put(out, d.is_error);
+  put(out, std::string(d.not_alias ? d.not_alias : ""));
+  put(out, std::string(d.only_alias ? d.only_alias : ""));
   put(out, d.fixes.size());
   for (const auto &fix : d.fixes) {
     put(out, fix.offset);
@@ -705,6 +728,13 @@ Diagnostic get_diag(Reader &in) {
   d.check = in.str();
   d.message = in.str();
   d.is_error = in.num() != 0;
+  static std::set<std::string> aliases; /* Diagnostic keeps a pointer to the name */
+  auto alias = [&]() -> const char * {
+    const std::string name = in.str();
+    return name.empty() ? nullptr : aliases.insert(name).first->c_str();
+  };
+  d.not_alias = alias();
+  d.only_alias = alias();
   for (size_t m = in.num(), j = 0; j < m; ++j) {
     FixIt fix;
     fix.offset = in.num();

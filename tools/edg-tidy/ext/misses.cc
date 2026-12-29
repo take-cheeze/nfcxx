@@ -150,8 +150,14 @@ void c_arrays(const TokenPass &pass) {
                 vector_too ? "do not declare C-style arrays, use 'std::array' or 'std::vector' instead"
                            : "do not declare C-style arrays, use 'std::array' instead");
   };
+  const bool strings = option_bool("modernize-avoid-c-arrays", "AllowStringArrays", false);
   for (size_t i = 2; i + 1 < n; ++i) {
     if (toks[i].kind != EDG_TOK_LBRACKET || !is_word(toks[i - 1])) continue;
+    /* `char s[] = "...";`: the literal sizes it. */
+    if (strings && i + 3 < n && toks[i + 1].kind == EDG_TOK_RBRACKET && toks[i + 2].kind == EDG_TOK_ASSIGN &&
+        toks[i + 3].kind == EDG_TOK_STRING) {
+      continue;
+    }
     if (toks[i - 2].is_id("new") || toks[i - 1].is_id("operator") || toks[i - 1].is_id("delete") ||
         toks[i - 1].is_id("return") || toks[i + 1].kind == EDG_TOK_LBRACKET) {
       continue;
@@ -306,8 +312,8 @@ void macro_uses(const TokenPass &pass) {
   for (size_t i = 0; i < toks.size(); ++i) {
     const auto m = macros.find(toks[i].text);
     if (m == macros.end()) continue;
-    if (do_do && m->second.do_loop) pass.report(toks[i], "cppcoreguidelines-avoid-do-while", "avoid do-while loops");
-    if (!do_not || m->second.negated < 0 || i + 1 >= toks.size() || toks[i + 1].kind != EDG_TOK_LPAREN) continue;
+    if (do_do && m->second.do_loop && !option_bool("cppcoreguidelines-avoid-do-while", "IgnoreMacros", false)) pass.report(toks[i], "cppcoreguidelines-avoid-do-while", "avoid do-while loops");
+    if (!do_not || !option_bool("readability-simplify-boolean-expr", "SimplifyDeMorgan", true) || m->second.negated < 0 || i + 1 >= toks.size() || toks[i + 1].kind != EDG_TOK_LPAREN) continue;
     const size_t close = find_matching(toks, i + 1);
     if (close == std::string::npos) continue;
     int param = 0, depth = 0;
@@ -331,7 +337,10 @@ void macro_uses(const TokenPass &pass) {
 }
 
 void de_morgan(const TokenPass &pass) {
-  if (!pass.filter.is_enabled("readability-simplify-boolean-expr")) return;
+  if (!pass.filter.is_enabled("readability-simplify-boolean-expr") ||
+      !option_bool("readability-simplify-boolean-expr", "SimplifyDeMorgan", true)) {
+    return;
+  }
   const std::vector<Tok> &toks = pass.toks;
   for (size_t i = 0; i + 1 < toks.size(); ++i) {
     if (toks[i].kind != EDG_TOK_EXCLAIM || toks[i + 1].kind != EDG_TOK_LPAREN) continue;
