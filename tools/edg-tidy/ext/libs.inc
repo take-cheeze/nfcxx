@@ -557,7 +557,13 @@ static a_boolean lib_written_leaf(an_expr_node_ptr e, a_source_position *pos, in
     return FALSE;
   }
   if (e->kind == enk_operation) {
-    return lib_written_leaf(e->variant.operation.operands, pos, lists, depth + 1);
+    if (lib_written_leaf(e->variant.operation.operands, pos, lists, depth + 1)) return TRUE;
+    /* A member named without `this->`: only the access has a position. */
+    if (e->variant.operation.kind == eok_points_to_field && e->position.seq != 0) {
+      *pos = e->position;
+      return TRUE;
+    }
+    return FALSE;
   }
   if (e->kind == enk_constant) return lib_written_leaf(e->variant.constant.ptr, pos, lists, depth + 1);
   return FALSE;
