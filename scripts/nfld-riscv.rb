@@ -217,6 +217,9 @@ module Nfld
 
     # What the program needs for a relocation; dyn: the name may be another's when the program runs
     def riscv_scan(obj, s, at, type, sym, addend, dyn)
+      if @rv32 && (dyn || sym.type == STT_IFUNC || type == 22)
+        raise Unsupported, "rv32: #{type == 22 ? "general-dynamic TLS (compile without -fPIC, or with -ftls-model=local-exec)" : "IFUNC and shared libraries"}: not supported"
+      end
       case type
       when 2 then scan_word(obj, s, at, sym, addend, dyn)
       when 16, 17, 18, 19, 44, 45 then need_plt(sym, :addr) if dyn # (branches, jumps and calls)

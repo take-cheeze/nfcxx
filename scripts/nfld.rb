@@ -205,7 +205,7 @@ module Nfld
   class ObjectFile
     attr_reader :name, :data, :base, :machine, :sections, :symtab, :nsyms, :symbols, :first_global, :addresses, :groups
     attr_accessor :exec_stack, :archive, :features, :from_path # (a thin archive's member's file)
-    attr_reader :elf_flags
+    attr_reader :elf_flags, :rv32
 
     def initialize(name, data, base, size)
       @name = name
@@ -218,6 +218,13 @@ module Nfld
       @tree_symbols = nil
       @groups = []   # its COMDAT groups: [the number of the symbol that names it, its sections]
       @addresses = [] # (of its symbols by number, as relocations ask for them)
+      @rv32 = Elf32.object?(data, base, size)
+      if @rv32
+        @data = Elf32.widen(name, data, base, size)
+        @base = base = 0
+        @size = size = @data.bytesize
+        data = @data
+      end
       raise Error, "#{name}: not an ELF file" unless size >= 64 && data.byteslice(base, 4) == "\x7fELF".b
       @machine = data.getbyte(base + 4) == 2 && data.getbyte(base + 5) == 1 ? u16(18) : 0 # (0: of 32 bits, or big-endian)
       @elf_flags = u16(48) # (RISC-V: compressed instructions 1, the float ABI 6, RVE 8, TSO 16)
@@ -600,7 +607,7 @@ module Nfld
                   :dynamic_lists, :list_binds, :excluded, :unresolved, :muldefs, :relocatable, :stack_size, :sysroot, :keep_boundaries,
                   :now, :textrel, :page, :image_base, :starts, :check_shlibs, :link_paths, :machine, :dependency_file, :option_files, :icf, :print_icf, :fix_843419, :fix_835769, :pack_relative,
                   :scripts, :entry_given, :check_sections
-    attr_accessor :discard_all, :error_rwx, :spare_headers, :section_align, :start_stop_visibility
+    attr_accessor :elf32, :discard_all, :error_rwx, :spare_headers, :section_align, :start_stop_visibility
 
     def initialize
       @out = "a.out"
@@ -762,8 +769,10 @@ module Nfld
       when "-mmap-output-file" then nil
       when "-m", /\A-m(.+)/
         m = $1 || value.(a)
-        o.machine = { "elf_x86_64" => X86_64, "aarch64linux" => AARCH64, "elf64lriscv" => RISCV }[m]
-        raise Unsupported, "-m #{m}: only elf_x86_64, aarch64linux and elf64lriscv" if o.machine.nil?
+        m = "elf32lriscv" if m.start_with?("elf32lriscv_") # (_ilp32 and _ilp32f: the objects' flags say the float ABI)
+        o.machine = { "elf_x86_64" => X86_64, "aarch64linux" => AARCH64, "elf64lriscv" => RISCV, "elf32lriscv" => RISCV }[m]
+        o.elf32 = m == "elf32lriscv"
+        raise Unsupported, "-m #{m}: only elf_x86_64, aarch64linux, elf64lriscv and elf32lriscv" if o.machine.nil?
       when "-EL" then nil
       when /\A-fix-cortex-a53-843419(=(adr|adrp|full))?\z/ then o.fix_843419 = true
       when "-no-fix-cortex-a53-843419" then o.fix_843419 = false
@@ -1382,9 +1391,12 @@ module Nfld
   end
 
   class Linker
+    attr_reader :rv32
+
     def initialize(options)
       @o = options
       @riscv = false
+      @rv32 = false
       @elf_flags = 0
       @riscv_paired = nil
       @objects = []
@@ -1796,12 +1808,29 @@ module Nfld
         @riscv = obj.machine == RISCV
         @machine = obj.machine
         @elf_flags = obj.elf_flags
+        @rv32 = obj.rv32
+        @o.elf32 = @rv32 if @o.elf32.nil?
+        raise Error, "#{obj.name}: an object of #{@rv32 ? 32 : 64} bits for a link of #{@rv32 ? 64 : 32}" if @riscv && @o.elf32 != @rv32
+        check_rv32 if @rv32
         return
       end
       raise Error, "#{obj.name}: an object for another machine than #{@objects[0].name}" if (obj.machine == 243) != @riscv
       return unless @riscv
+      raise Error, "#{obj.name}: an object of #{obj.rv32 ? 32 : 64} bits, unlike #{@objects[0].name}" if obj.rv32 != @rv32
       raise Error, "#{obj.name}: its float ABI is not that of #{@objects[0].name}" if obj.elf_flags & 14 != @elf_flags & 14
       @elf_flags |= obj.elf_flags
+    end
+
+    # What rv32 is not linked for (nfld-elf32.rb)
+    def check_rv32
+      what = if @o.shared || @o.pie then "shared libraries and position-independent programs"
+             elsif @o.relocatable then "-r"
+             elsif @o.emit_relocs then "--emit-relocs"
+             elsif @o.gdb_index then "--gdb-index"
+             elsif @o.compress_debug then "--compress-debug-sections"
+             elsif @o.debug_file then "--separate-debug-file"
+             end
+      raise Unsupported, "rv32: #{what}: not supported" unless what.nil?
     end
 
     def add_object(obj)
@@ -3219,7 +3248,11 @@ module Nfld
         end
       end
       @file_end = pos
-      raise Unsupported, "the program is larger than 2 GiB" if @end >= 0x7fffffff
+      if @rv32 # (its addresses are all 32 bits reach, and wrap)
+        raise Unsupported, "rv32: the program ends above 4 GiB" if @end > 0xffffffff
+      elsif @end >= 0x7fffffff
+        raise Unsupported, "the program is larger than 2 GiB"
+      end
     end
 
     def define_linker_symbols
@@ -3610,6 +3643,7 @@ module Nfld
 
     def fits(v, low, high, obj, s, sym, type)
       return if v >= low && v <= high
+      return if @rv32 && high >= 0x7ffff000 # (rv32's addresses wrap: a lui or auipc and its addi reach them all)
       error("#{obj.name}(#{s.name}): relocation #{type} against #{sym.name || "a local symbol"} does not fit (0x#{v.to_s(16)})")
     end
 
@@ -4411,6 +4445,7 @@ module Nfld
     options.inputs.each do |kind, path|
       next if kind != :file || !File.file?(path)
       head = File.binread(path)  # (the native build has no binread of a part, and maps the file)
+      return RISCV if Elf32.object?(head, 0, head.bytesize)
       next if head.bytesize < 20 || !head.start_with?("\x7fELF\x02\x01".b)
       machine = head.byteslice(18, 2).unpack1("v")
       return machine if MACHINES.key?(machine)
@@ -4444,9 +4479,11 @@ module Nfld
       raise Unsupported, "--emit-relocs, -n and -N: x86-64 and riscv64 only"
     end
     check_debug_file(options)
-    linker_for(options).link
+    linker = linker_for(options)
+    linker.link
     add_gdb_index(options)
     split_debug(options)
+    Elf32.narrow(options.out) if options.elf32 && linker.rv32
     0
   rescue Unsupported => e
     $stderr.puts "nfld: #{e.message}"
@@ -4469,5 +4506,6 @@ require_relative "nfld-zstd-out"
 require_relative "nfld-emit"
 require_relative "nfld-debugfile"
 require_relative "nfld-gdb-index"
+require_relative "nfld-elf32"
 
 exit Nfld.main(ARGV) if $PROGRAM_NAME == __FILE__

@@ -220,6 +220,12 @@ is an error.
   with no-operations. `--emit-relocs` keeps the `.L` labels that `%pcrel_lo` names.
 - `-static-pie` is untested: the cross C library has no `rcrt1.o`.
 
+**rv32** (`-m elf32lriscv`, `scripts/nfld-elf32.rb`): static programs at fixed addresses. An object is widened to ELF64 as it is
+read and the output narrowed at the end, so the linking is riscv64's; a GOT slot stays 8 bytes, of which `lw` reads the low
+word. Left to another linker: shared libraries and PIE, general-dynamic TLS (`-fPIC` objects with thread-local variables),
+IFUNC, `-r`, `--emit-relocs`, `--gdb-index`, compressed or separate debug sections, and linker scripts (`-T`, which bare-metal
+projects often need).
+
 `-z pack-relative-relocs` puts the relative relocations at even addresses in `.relr.dyn` (with the version
 `GLIBC_ABI_DT_RELR` needed of `libc.so`); a `libc.so` that does not define that version keeps them in `.rela.dyn`. The
 encoding is per output section, so it needs no second layout. `--pack-dyn-relocs=relr` and `none` say the same.

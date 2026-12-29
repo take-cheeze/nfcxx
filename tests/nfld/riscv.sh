@@ -225,5 +225,103 @@ says "relaxed calls" "jal" sh -c "$cross-objdump -d relaxed | sed -n '/<main>:/,
 says "--no-relax" "jalr" sh -c "$cross-objdump -d long | sed -n '/<main>:/,/^$/p' | grep -o 'jalr\?\b' | sort -u"
 printf '.text\n.globl _start\n_start: call far\n li a7, 93\n ecall\n.zero 0x200000\nfar: li a0, 7\n ret\n' > far.s
 $cross-gcc -nostdlib -static "${nfld[@]}" -o far far.s && { qemu-riscv64 ./far; [ $? = 7 ]; } && ok || bad "riscv: a far call"
+# rv32: static programs, with a C library's part of our own (there is no rv32 Linux one in the cross toolchain)
+cat > start32.c <<'END'
+// a C library's part, for Linux on rv32: _start, thread-local storage, constructors, write and exit
+extern int main(void);
+extern void (*__init_array_start[])(void), (*__init_array_end[])(void);
+extern char __tdata_start[] __attribute__((weak));
+static long call(long n, long a, long b, long c) {
+  register long a7 __asm__("a7") = n, a0 __asm__("a0") = a, a1 __asm__("a1") = b, a2 __asm__("a2") = c;
+  __asm__ volatile("ecall" : "+r"(a0) : "r"(a7), "r"(a1), "r"(a2) : "memory");
+  return a0;
+}
+void print(int v) { char b[16]; int n = 15; unsigned u = v; b[n] = '\n'; do b[--n] = '0' + u % 10; while ((u /= 10) != 0); call(64, 1, (long)(b + n), 16 - n); }
+struct phdr { unsigned type, offset, vaddr, paddr, filesz, memsz, flags, align; };
+void __tls(unsigned long *stack) {
+  unsigned long *p = stack + 1 + stack[0] + 1;
+  while (*p++) ;
+  struct phdr *ph = 0; unsigned n = 0;
+  for (; p[0]; p += 2) { if (p[0] == 3) ph = (void *)p[1]; if (p[0] == 5) n = p[1]; }
+  static char block[1 << 16] __attribute__((aligned(64)));
+  for (unsigned i = 0; i < n; i++)
+    if (ph[i].type == 7) for (unsigned k = 0; k < ph[i].filesz; k++) block[k] = ((char *)ph[i].vaddr)[k];
+  __asm__ volatile("mv tp, %0" :: "r"(block));
+}
+void __go(unsigned long *stack) {
+  __tls(stack);
+  for (void (**f)(void) = __init_array_start; f < __init_array_end; f++) (*f)();
+  call(93, main(), 0, 0);
+}
+__asm__(".globl _start\n_start:\n .option push\n .option norelax\n la gp, __global_pointer$\n .option pop\n mv a0, sp\n call __go\n");
+void *memcpy(void *d, const void *s, unsigned long n) { char *x = d; const char *y = s; while (n--) *x++ = *y++; return d; }
+void *memset(void *d, int c, unsigned long n) { char *x = d; while (n--) *x++ = c; return d; }
+END
+cat > main32.cpp <<'END'
+extern "C" void print(int);
+thread_local int tl = 5; thread_local char wide[5000]; extern thread_local int other_tl;
+template <class T> struct Sum { static int count; static T of(const T *p, int n) { T t{}; while (n--) t += *p++; count++; return t; } };
+template <class T> int Sum<T>::count;
+struct Shape { virtual int sides() const = 0; };
+struct Tri : Shape { int sides() const override { return 3; } };
+struct Quad : Shape { int sides() const override { return 4; } };
+Tri tri; Quad quad; Shape *shapes[] = {&tri, &quad};
+struct Early { int v; Early() : v(41) { v++; } } early;
+int weak_thing() __attribute__((weak));
+int helper(int);
+int table_of(int);
+const char *words[] = {"alpha", "beta", "gamma"};
+extern "C" int main() {
+  int a[] = {1, 2, 3, 4};
+  print(Sum<int>::of(a, 4)); print(helper(2)); print(Sum<int>::count);
+  for (auto s : shapes) print(s->sides());
+  print(early.v); tl += 2; wide[4999] = 9; print(tl + wide[4999] + other_tl);
+  print(weak_thing ? 1 : 0); print(words[helper(0) % 3][0]);
+  for (int i = 0; i < 8; i++) print(table_of(i));
+  return 0;
+}
+END
+cat > other32.cpp <<'END'
+thread_local int other_tl = 100;
+template <class T> struct Sum { static int count; static T of(const T *p, int n) { T t{}; while (n--) t += *p++; count++; return t; } };
+template <class T> int Sum<T>::count;
+int helper(int x) { int a[] = {x, x, x}; return Sum<int>::of(a, 3); }
+int table_of(int i) { switch (i) { case 0: return 7; case 1: return 11; case 2: return 13; case 3: return 17; case 4: return 19; case 5: return 23; default: return 1; } }
+END
+rv32="-ffreestanding -fno-pic -nostdlib -static"
+cxx32="-fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-use-cxa-atexit"
+for flags in "-march=rv32gc -mabi=ilp32d -O0 -g" "-march=rv32gc -mabi=ilp32d -O2 -ffunction-sections -Wl,--gc-sections" \
+             "-march=rv32imac -mabi=ilp32 -Os -mcmodel=medany -Wl,--build-id" "-march=rv32gc -mabi=ilp32d -O2 -g -mno-relax"; do
+  name="rv32 $flags"
+  # shellcheck disable=SC2086
+  $cross-gcc $flags $rv32 -c start32.c && $cross-g++ $flags $rv32 $cxx32 -c main32.cpp other32.cpp &&
+    $cross-gcc $flags $rv32 start32.o main32.o other32.o -o ref || { bad "$name: GNU ld"; continue; }
+  # shellcheck disable=SC2086
+  $cross-gcc $flags $rv32 "${nfld[@]}" start32.o main32.o other32.o -o new || { bad "$name: nfld"; continue; }
+  timeout 60 qemu-riscv32 ./ref > ref.out; want=$?
+  timeout 60 qemu-riscv32 ./new > new.out; got=$?
+  if [ "$want" = "$got" ] && [ -s ref.out ] && cmp -s ref.out new.out; then ok; else bad "$name: exit $got, expected $want"; diff ref.out new.out | head -5; fi
+  says "$name: readelf's warnings" "" sh -c "$cross-readelf -aW new 2>&1 > /dev/null"
+  says "$name: ELF32" "ELF32" sh -c "$cross-readelf -h new | grep -o ELF32"
+  if [ -n "$native" ]; then
+    # shellcheck disable=SC2086
+    NFCXX_NFLD_BACKEND=mrbbc $cross-gcc $flags $rv32 "${nfld[@]}" start32.o main32.o other32.o -o native
+    if cmp -s new native; then ok; else bad "$name: the native build writes other bytes"; fi
+  fi
+done
+flags="-march=rv32gc -mabi=ilp32d"
+# shellcheck disable=SC2086
+$cross-gcc $flags $rv32 "${nfld[@]}" start32.o main32.o other32.o -o high -Wl,--image-base=0x80000000 && qemu-riscv32 ./high > high.out &&
+  cmp -s ref.out high.out && ok || bad "rv32: a program above 2 GiB"
+echo '__thread int t; int *at(void) { return &t; } void *__tls_get_addr(void *p) { return p; } void _start(void) {}' > gd.c
+# shellcheck disable=SC2086
+$cross-gcc $flags -O2 -fPIC -c gd.c -o gd32.o
+leaves "rv32: general-dynamic TLS" -m elf32lriscv -static gd32.o
+# shellcheck disable=SC2086
+$cross-gcc $flags -O2 -fno-pic -c other32.cpp -o o32.o
+leaves "rv32: -r: not supported" -r o32.o
+leaves "rv32: shared libraries and position-independent programs: not supported" -shared o32.o
+refuses "an object of 64 bits, unlike" o32.o c.o
+
 echo "nfld riscv: $pass passed, $fail failed"
 [ "$fail" = 0 ]
