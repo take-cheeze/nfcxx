@@ -3775,7 +3775,7 @@ static bool bitscans(Fn &f) {
     zero.op = Cmp, zero.cc = CcNE, zero.cls = W, zero.acls = at.cls, zero.a = found[n].x, zero.b = f.number(0), zero.to = f.newtmp(W), zero.loc = at.loc;
     Ins &sel = v[found[n].k];
     sel.op = Select, sel.acls = at.cls, sel.a = scan.to, sel.b = f.number(at.cls == W ? 32 : 64), sel.aux = zero.to;
-    v.insert(v.begin() + (ptrdiff_t)found[n].k, {scan, zero});
+    v.insert(v.begin() + (long)found[n].k, {scan, zero});
   }
   return !found.empty();
 }
