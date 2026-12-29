@@ -180,14 +180,21 @@ class PcIndex {
   static constexpr std::size_t npos = static_cast<std::size_t>(-1);
   explicit PcIndex(const std::vector<mrb::Insn> &insns) {
     std::size_t top = 0;
-    for (const mrb::Insn &in : insns) top = std::max<std::size_t>(top, in.pc);
-    if (!insns.empty()) at_.assign(top + 1, kNone);
-    for (std::size_t i = 0; i < insns.size(); ++i) at_[insns[i].pc] = static_cast<std::uint32_t>(i);
+    if (!insns.empty()) base_ = insns[0].pc;
+    for (const mrb::Insn &in : insns) {
+      top = std::max<std::size_t>(top, in.pc);
+      base_ = std::min<std::size_t>(base_, in.pc);
+    }
+    if (!insns.empty()) at_.assign(top - base_ + 1, kNone);
+    for (std::size_t i = 0; i < insns.size(); ++i) at_[insns[i].pc - base_] = static_cast<std::uint32_t>(i);
   }
   // the index, or npos when no instruction starts at pc
-  std::size_t find(std::size_t pc) const { return pc < at_.size() && at_[pc] != kNone ? at_[pc] : npos; }
+  std::size_t find(std::size_t pc) const {
+    return pc >= base_ && pc - base_ < at_.size() && at_[pc - base_] != kNone ? at_[pc - base_] : npos;
+  }
 
  private:
   static constexpr std::uint32_t kNone = 0xffffffffu;
+  std::size_t base_ = 0;  // the lowest pc (a part of a body starts above 0)
   std::vector<std::uint32_t> at_;
 };

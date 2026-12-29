@@ -2863,7 +2863,8 @@ const std::vector<std::vector<bool>> &arrs_liveness(const mrb::Irep &irep, const
 
 // from: the facts of the instructions from that index on alone, for a tail of insns that only ver's seeds enter (a copy
 // ver_version appended: no instruction before it jumps or falls into it). The instructions of the tail are taken in the
-// order the whole body's pass takes them, so their facts are the same; the others have none.
+// order the whole body's pass takes them, so their facts are the same; the others have none. insns may then be that tail
+// after one instruction that stands for the others: a jump out of it has no target here, and an edge to none is dropped.
 TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, bool no_complex, const VerFacts *ver,
                          const RegFacts *seed, std::vector<bool> *reached_out, std::size_t from = 0) {
   using Facts = RegFacts;
@@ -5596,30 +5597,55 @@ int ver_version(VerPlan &vp, std::vector<mrb::Insn> &insns, VerLoops &out, std::
       }
     }
   }
-  std::vector<mrb::Insn> trial = insns;
-  trial.insert(trial.end(), copy.begin(), copy.end());
   VerFacts vf = out.facts;
   for (std::size_t k = p; k <= e; ++k) {
     if (ver_math(insns[k].op)) vf.exits.insert(cidx(k));
   }
   // The trials read the facts of the copy alone, and only its seed enters it: nothing before it jumps there, and the
   // instruction before it is a jump or an end. So each trial computes the copy's facts and no others (type_facts_raw's
-  // from), unless the facts' pass still changes what it reads (ARRAY_ELEMS before its sites are final).
+  // from), unless the facts' pass still changes what it reads (ARRAY_ELEMS before its sites are final): then, and in a
+  // body of so many registers that the pass's rules depend on its length, the trial is the whole body with the copy.
+  // Otherwise it is `part`: the copy after a NOP in the gap before it (which stands for the instruction before the copy:
+  // a first instruction would be an entry of the pass), with the copy's exits and seed at its indices (part_vf).
   const mrb::Insn &before_copy = insns.back();
-  const bool copy_alone = !(g_arrs.on && !g_arrs.frozen) &&
+  const bool copy_alone = !(g_arrs.on && !g_arrs.frozen) && irep.nregs <= 256 &&
                           (before_copy.op == mrb::OP_JMP || before_copy.op == mrb::OP_JMPUW || ends_op(before_copy.op));
-  const std::size_t facts_from = copy_alone ? c0 : 0;
+  std::vector<mrb::Insn> trial, part;
+  VerFacts part_vf;
+  if (copy_alone) {
+    part.reserve(copy.size() + 1);
+    mrb::Insn gap;
+    gap.op = mrb::OP_NOP;
+    gap.name = "NOP";
+    gap.len = 1;
+    gap.pc = copy.front().pc - 1;
+    part.push_back(gap);
+    part.insert(part.end(), copy.begin(), copy.end());
+    for (std::size_t k = p; k <= e; ++k) {
+      if (ver_math(insns[k].op)) part_vf.exits.insert(1 + (k - p));
+    }
+  } else {
+    trial = insns;
+    trial.insert(trial.end(), copy.begin(), copy.end());
+  }
+  // the index of the copy of insns[k] in a trial's facts
+  auto fidx = [&](std::size_t k) { return copy_alone ? 1 + (k - p) : cidx(k); };
   TypeFacts tf, tf_raw;
   auto gain_of = [&](const RegFacts &cand) {
     RegFacts seed = gen[p];
     for (const auto &g : cand) seed[g.first] = g.second;
     if (p < vp.gen_raw.size()) seed_extras(seed, vp.gen_raw[p]);
     vf.seeds[c0] = seed;
-    tf = type_facts(irep, trial, vp.no_complex, &vf, vp.pseed, nullptr, nullptr, &tf_raw, facts_from);
+    if (copy_alone) {
+      part_vf.seeds[1] = seed;
+      tf = type_facts(irep, part, vp.no_complex, &part_vf, vp.pseed, nullptr, nullptr, &tf_raw, 1);
+    } else {
+      tf = type_facts(irep, trial, vp.no_complex, &vf, vp.pseed, nullptr, nullptr, &tf_raw);
+    }
     int gain = 0;
     for (std::size_t k = p; k <= e; ++k) {
       for (std::uint32_t r : ver_operands(insns[k])) {
-        const int g = fact(gen[k], r), v = fact(tf[cidx(k)], r);
+        const int g = fact(gen[k], r), v = fact(tf[fidx(k)], r);
         if ((v == kTySmall || v == kTyFlt) && v != g) ++gain;
       }
     }
@@ -5678,7 +5704,7 @@ int ver_version(VerPlan &vp, std::vector<mrb::Insn> &insns, VerLoops &out, std::
       const bool mul = in.op == mrb::OP_MUL || in.op == mrb::OP_DIV;
       if (ops.size() == 2 && !mul) {
         for (int s = 0; s < 2; ++s) {
-          const int other = fact(tf[cidx(k)], ops[s]);
+          const int other = fact(tf[fidx(k)], ops[s]);
           for (std::uint32_t r : from[ops[1 - s]]) {
             if (other == kTyFlt && flt_inline()) {
               if (cand[r] != kTyFlt) changed = true;
@@ -5694,7 +5720,7 @@ int ver_version(VerPlan &vp, std::vector<mrb::Insn> &insns, VerLoops &out, std::
       std::set<std::uint32_t> got;
       for (std::uint32_t r : ops) got.insert(from[r].begin(), from[r].end());
       if (in.op == mrb::OP_MOVE) got = from[in.args.at(1)];
-      if (ops.size() == 2 && mul && (fact(tf[cidx(k)], ops[0]) == kTyFlt || fact(tf[cidx(k)], ops[1]) == kTyFlt)) got.clear();
+      if (ops.size() == 2 && mul && (fact(tf[fidx(k)], ops[0]) == kTyFlt || fact(tf[fidx(k)], ops[1]) == kTyFlt)) got.clear();
       const RegUse u = reg_use(in);
       for (unsigned r : u.def) {
         from[r] = (ops.empty() && in.op != mrb::OP_MOVE) ? std::set<std::uint32_t>() : got;
@@ -5718,7 +5744,7 @@ int ver_version(VerPlan &vp, std::vector<mrb::Insn> &insns, VerLoops &out, std::
     changed = false;
     gain_of(cand);
     for (auto it = cand.begin(); it != cand.end();) {
-      if (fact(tf[c0], it->first) != it->second) {
+      if (fact(tf[fidx(p)], it->first) != it->second) {
         it = cand.erase(it);
         changed = true;
       } else {
@@ -5729,7 +5755,7 @@ int ver_version(VerPlan &vp, std::vector<mrb::Insn> &insns, VerLoops &out, std::
   if (cand.empty()) return 0;
   auto stable = [&](const RegFacts &m) {
     for (const auto &g : m) {
-      if (fact(tf[c0], g.first) != g.second) return false;
+      if (fact(tf[fidx(p)], g.first) != g.second) return false;
     }
     return true;
   };
@@ -5757,7 +5783,7 @@ int ver_version(VerPlan &vp, std::vector<mrb::Insn> &insns, VerLoops &out, std::
     const mrb::Insn &in = insns[k];
     for (std::uint32_t r : ver_reads(in)) {
       if (cond_jump(in.op) && k > p && comparison_op(insns[k - 1].op) && insns[k - 1].args.at(0) == r) continue;
-      if (ty_num(fact(tf[cidx(k)], r))) continue;
+      if (ty_num(fact(tf[fidx(k)], r))) continue;
       if (loop || k <= p + 1) return 0;
       e = k - 1;
       return -1;
@@ -5772,12 +5798,12 @@ int ver_version(VerPlan &vp, std::vector<mrb::Insn> &insns, VerLoops &out, std::
   for (std::size_t k = p; k <= e; ++k) {
     if (!ver_math(insns[k].op)) continue;
     bool both = true;
-    for (std::uint32_t r : ver_operands(insns[k])) both = both && fact(tf[cidx(k)], r) == kTySmall;
+    for (std::uint32_t r : ver_operands(insns[k])) both = both && fact(tf[fidx(k)], r) == kTySmall;
     if (both) {
       out.exit_to[cidx(k)] = slow[k + 1 - p].pc;
       out.exit_pcs.insert(slow[k + 1 - p].pc);
-      RegFacts fs = tf[cidx(k)];
-      seed_extras(fs, tf_raw[cidx(k)]);
+      RegFacts fs = tf[fidx(k)];
+      seed_extras(fs, tf_raw[fidx(k)]);
       fs[insns[k].args.at(0)] = kTyInt;
       if (insns[k].op == mrb::OP_ADDILV || insns[k].op == mrb::OP_SUBILV) fs.erase(insns[k].args.at(1));
       vf.seeds[s0 + (k + 1 - p)] = std::move(fs);
@@ -5790,7 +5816,8 @@ int ver_version(VerPlan &vp, std::vector<mrb::Insn> &insns, VerLoops &out, std::
   VerLoop l{p, c0, std::vector<std::pair<std::uint32_t, int>>(cand.begin(), cand.end())};
   l.region = !loop;
   out.loops.push_back(l);
-  insns = std::move(trial);
+  if (copy_alone) insns.insert(insns.end(), copy.begin(), copy.end());
+  else insns = std::move(trial);
   insns.insert(insns.end(), slow.begin(), slow.end());
   vp.copied += copy.size() + slow.size();
   return 1;
