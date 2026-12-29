@@ -4271,9 +4271,11 @@ void check_declared_type_rules(const SourceBuffer &buf, const std::vector<Tok> &
       /* `const T x = ...;`: what follows the name is a constant's value. */
       if (i > const_until && (t.kind == EDG_TOK_ASSIGN || t.kind == EDG_TOK_LBRACE ||
                               t.kind == EDG_TOK_LPAREN) &&
-          i > 1 && (ident(i - 1) || kind(i - 1) == EDG_TOK_RBRACKET)) {
+          i > 1 && (ident(i - 1) || kind(i - 1) == EDG_TOK_RBRACKET) &&
+          /* `f() const override {` opens a body, not an initializer. */
+          !is(i - 1, "override") && !is(i - 1, "final") && !is(i - 1, "noexcept")) {
         size_t j = i - 1;
-        int depth = 0;
+        int depth = kind(j) == EDG_TOK_RBRACKET ? 1 : 0;
         bool is_const = false, pointer = false, reference = false, typed = false;
         while (j > 0) {
           const int k = kind(j - 1);
@@ -4292,6 +4294,12 @@ void check_declared_type_rules(const SourceBuffer &buf, const std::vector<Tok> &
           else if (is(j, "&")) reference = true;
         }
         if (is_const && typed && !reference) {
+          /* The bounds in `const T x[16] = ...` are part of the constant too. */
+          while (!out.empty() && out.back().check == "readability-magic-numbers" &&
+                 (out.back().line > toks[j].line ||
+                  (out.back().line == toks[j].line && out.back().col >= toks[j].col))) {
+            out.pop_back();
+          }
           int nest = 0;
           size_t k = i;
           for (; k < n; ++k) {
