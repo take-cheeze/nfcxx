@@ -223,8 +223,11 @@ is an error.
 **rv32** (`-m elf32lriscv`, `scripts/nfld-elf32.rb`): static programs at fixed addresses. An object is widened to ELF64 as it is
 read and the output narrowed at the end, so the linking is riscv64's; a GOT slot stays 8 bytes, of which `lw` reads the low
 word. Left to another linker: shared libraries and PIE, general-dynamic TLS (`-fPIC` objects with thread-local variables),
-IFUNC, `-r`, `--emit-relocs`, `--gdb-index`, compressed or separate debug sections, and linker scripts (`-T`, which bare-metal
-projects often need).
+IFUNC, `-r`, `--emit-relocs`, `--gdb-index`, and compressed or separate debug sections.
+
+**Linker scripts** (`-T`) work for riscv64 and rv32, picolibc's `picolibc.ld` among them. Relaxation runs after the script's
+layout and lays it out again; with a script only calls within one output section are relaxed, as a section held at its address
+could otherwise move out of a `jal`'s reach. GNU ld also relaxes to `gp` and to compressed jumps, so its code is smaller.
 
 `-z pack-relative-relocs` puts the relative relocations at even addresses in `.relr.dyn` (with the version
 `GLIBC_ABI_DT_RELR` needed of `libc.so`); a `libc.so` that does not define that version keeps them in `.rela.dyn`. The

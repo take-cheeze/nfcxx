@@ -217,7 +217,6 @@ echo 'int near = 1; int get(void) { return near; }' > np.c; $cross-gcc -O2 -fno-
 refuses "needs an object compiled with -fPIC" -shared np.o
 gcc -c -o x86.o probe.c
 refuses "an object for another machine" c.o x86.o
-echo "SECTIONS { .text : { *(.text*) } }" > t.ld; leaves "-T: not supported for riscv64" -T t.ld c.o
 # a call that reaches its target is one jal; a far one stays two instructions
 printf 'int f(int);\nint main(void) { return f(1) - 2; }\n' > near.c; printf 'int f(int x) { return x + 1; }\n' > f.c
 $cross-gcc -O2 -static "${nfld[@]}" -o relaxed near.c f.c && $cross-gcc -O2 -static "${nfld[@]}" -Wl,--no-relax -o long near.c f.c || bad "riscv: relax: link"
@@ -322,6 +321,34 @@ $cross-gcc $flags -O2 -fno-pic -c other32.cpp -o o32.o
 leaves "rv32: -r: not supported" -r o32.o
 leaves "rv32: shared libraries and position-independent programs: not supported" -shared o32.o
 refuses "an object of 64 bits, unlike" o32.o c.o
+
+# linker scripts (-T): GNU ld's own, then one with sections at places of their own, a PROVIDE that only another uses and a
+# comment that is not ASCII (as picolibc's has)
+default_script() { $cross-ld "$@" --verbose | sed -n '/^=====/,/^=====/p' | sed '1d;$d'; }
+default_script > def64.ld
+default_script -melf32lriscv > def32.ld
+same_riscv "-T GNU ld's script" g++ -O2 main.cpp other.cpp align.s -pthread -Wl,-T,def64.ld
+printf '/* \302\251 */\nSECTIONS {\n  . = 0x10000 + SIZEOF_HEADERS;\n  .text : { KEEP(*(.text.first)) *(.text .text.startup* .text.unlikely*) }\n  .far 0x400000 : { *(.text.*) }\n  .rodata 0x410000 : { *(.rodata* .srodata*) }\n  . = 0x420000;\n  .init_array : { PROVIDE(__init_array_start = .); KEEP(*(.init_array*)) PROVIDE(__init_array_end = .); }\n  .data : { *(.data*) __global_pointer$ = . + 0x800; *(.sdata*) }\n  .tdata : { PROVIDE(__data_end = .); *(.tdata*) }\n  .tbss : { *(.tbss*) }\n  .bss : { *(.sbss*) *(.bss*) *(COMMON) }\n  PROVIDE(__data_size = __data_end - __init_array_start);\n  ASSERT(__data_size >= 0, "size")\n}\n' > own.ld
+for flags in "-march=rv32gc -mabi=ilp32d" "-march=rv64gc -mabi=lp64d -mcmodel=medany"; do
+  # shellcheck disable=SC2086
+  $cross-gcc $flags $rv32 -O2 -ffunction-sections -c start32.c && $cross-g++ $flags $rv32 $cxx32 -O2 -ffunction-sections -c main32.cpp other32.cpp ||
+    { bad "riscv -T $flags: compile"; continue; }
+  # (rv64's ELF has other program headers than the ones start32.c reads: only the link is tried there)
+  for script in own.ld def32.ld; do
+    case "$flags" in
+      *rv32*)
+        # shellcheck disable=SC2086
+        $cross-gcc $flags $rv32 start32.o main32.o other32.o -o gnu -Wl,-T,$script && qemu-riscv32 ./gnu > gnu.out && [ -s gnu.out ] &&
+          $cross-gcc $flags $rv32 "${nfld[@]}" start32.o main32.o other32.o -o scripted -Wl,-T,$script && qemu-riscv32 ./scripted > scripted.out &&
+          cmp -s gnu.out scripted.out && ok || bad "rv32: -T $script" ;;
+      *)
+        [ $script = def32.ld ] && continue
+        # shellcheck disable=SC2086
+        $cross-gcc $flags $rv32 "${nfld[@]}" start32.o main32.o other32.o -o scripted -Wl,-T,$script &&
+          $cross-readelf -SW scripted | grep -q ' \.far ' && ok || bad "rv64: -T $script" ;;
+    esac
+  done
+done
 
 echo "nfld riscv: $pass passed, $fail failed"
 [ "$fail" = 0 ]

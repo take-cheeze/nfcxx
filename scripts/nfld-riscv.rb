@@ -188,7 +188,8 @@ module Nfld
             type = rels[k + 1] & 0xffffffff
             if (type == 18 || type == 19) && rels[k + 4] & 0xffffffff == 51 && rels[k + 3] == rels[k]
               sym = obj.symbol(rels[k + 1] >> 32)
-              unless sym.kind < WEAK && sym.plt < 0
+              # (a script may hold a section at its address: a call into another one can then get longer as code goes)
+              unless (sym.kind < WEAK && sym.plt < 0) || (!@o.scripts.empty? && sym.section&.out != s.out)
                 v = target(sym) + rels[k + 2] - (s.addr + rels[k])
                 (calls[i] ||= {})[k] = true if v > -0xfe000 && v < 0xfe000
               end
