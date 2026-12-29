@@ -304,6 +304,10 @@ static void walk_lambda(a_lambda_ptr lm, Visit &v);
 static void walk_cb_expr(an_expr_node_ptr e, an_expr_or_stmt_traversal_block_ptr tb) {
   Visit &v = *g_visit;
   if (v.expr) v.expr(e);
+  if (e->kind == enk_condition && e->variant.condition != NULL &&
+      e->variant.condition->initialization != NULL) {
+    walk_stmt(e->variant.condition->initialization, v);
+  }
   if (e->kind == enk_lambda && e->variant.init.source.lambda != NULL) {
     walk_lambda(e->variant.init.source.lambda, v);
   }
