@@ -8621,6 +8621,20 @@ void mrbbc_hash_set_default(const MV *hash, const MV *value) { hash_init(hash, v
 void mrbbc_alloc(MV *dst, const MV *cls) {
   MObj *o;
   if (tag_of(cls) != MRBBC_CLS) mrbbc_no_method(cls, "new");
+  {
+    MClass *c = cls_of(cls);
+    /* Fast path for ordinary user classes directly inheriting from Object (avoids 11 builtin_cls checks, 4 superclass
+     * chain walks, and 3 strcmp calls on every Foo.new). */
+    if (c->super == object_cls() && !c->is_module && !c->is_struct && !c->is_data &&
+        c != bcls[BC_SET] && c->ivl_fam != 0 &&
+        (c->name[0] != 'I' || strcmp(c->name, "IO") != 0) &&
+        (c->name[0] != 'F' || strcmp(c->name, "File") != 0) &&
+        (c->name[0] != 'D' || strcmp(c->name, "Dir") != 0)) {
+      o = obj_new(c);
+      set_obj(dst, MRBBC_OBJ, o);
+      return;
+    }
+  }
   /* an empty Array or Hash, which its initialize (mrbbc_find_init) fills or gives a default */
   if (cls_of(cls) == builtin_cls(BC_ARRAY)) {
     mrbbc_ary_new(dst, 0);
