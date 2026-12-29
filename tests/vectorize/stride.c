@@ -103,10 +103,45 @@ NI static void sum64(uint8_t *d, int n L64(PARAM)) {
   for (int x = 0; x < n; x++) d[x] = (uint8_t)((0 L64(ADD)) >> 3);
 }
 
+// read from the last to the first, in lanes of 1 and 2 bytes (vec.cpp: turn)
+NI static void back1(uint8_t *d, const uint8_t *s, int n) {
+  for (int x = 0; x < n; x++) d[x] = s[n - 1 - x];
+}
+NI static void back2(uint16_t *d, const uint16_t *s, int n) {
+  for (int x = 0; x < n; x++) d[x] = (uint16_t)(s[n - 1 - x] + 259);
+}
+NI static void backmix(uint16_t *restrict d, const uint8_t *restrict s, const uint8_t *restrict t, int n) {
+  for (int x = 0; x < n; x++) d[x] = (uint16_t)(s[n - 1 - x] * 3 + t[x]);
+}
+NI static void back3(uint8_t *restrict d, const uint8_t *restrict a, const uint8_t *restrict b, const uint8_t *restrict c, int n) {
+  for (int x = 0; x < n; x++) d[3 * x] = a[n - 1 - x], d[3 * x + 1] = b[n - 1 - x], d[3 * x + 2] = c[n - 1 - x];
+}
+
+// too few for 32 bytes, so vectors of 16
+NI static void back31(uint8_t *restrict d, const uint8_t *restrict s) {
+  for (int x = 0; x < 31; x++) d[x] = s[30 - x];
+}
+NI static void back15(uint16_t *restrict d, const uint16_t *restrict s) {
+  for (int x = 0; x < 15; x++) d[x] = s[14 - x];
+}
+
 static uint32_t h = 2166136261u;
 static void sum(const void *p, size_t n) {
   for (const uint8_t *q = p; n--; q++) h = (h ^ *q) * 16777619u;
 }
+
+// A long loop whose values come before their uses (tools/pathb-cg/opt.cpp, late_values): the loads are made where their
+// values are used, but not beyond the store to what one of them read
+#define T(k) + s[x + k] * s[x + (k) + 1]
+NI static void late(uint8_t *restrict d, uint16_t *restrict a, const uint8_t *restrict s, int n) {
+  for (int x = 0; x < n; x++) {
+    const uint16_t old = a[x];
+    const uint16_t t = (uint16_t)(0 T(0) T(1) T(2) T(3) T(4) T(5) T(6) T(7) T(8) T(9) T(10) T(11) T(12) T(13) T(14) T(15) T(16) T(17));
+    a[x] = t;
+    d[x] = (uint8_t)(old + (t >> 8));
+  }
+}
+#undef T
 
 int main(void) {
   const size_t page = (size_t)sysconf(_SC_PAGESIZE);
@@ -142,6 +177,12 @@ int main(void) {
       signed3(w, (const int8_t *)s3, n), sum(w, sizeof w);
       words3(d3, s3, k16, n), sum(out, 2 * page);
       holes3(d3, s1, n), sum(out, 2 * page);
+      back1(d1, s1, n), sum(out, 2 * page);
+      back2((uint16_t *)d2, (const uint16_t *)s2, n), sum(out, 2 * page);
+      backmix((uint16_t *)d2, s1, s1, n), sum(out, 2 * page);
+      back3(d3, s1, s1, s1, n), sum(out, 2 * page);
+      back31(at ? out : oend - 31, at ? in : iend - 31), sum(out, 2 * page);
+      back15((uint16_t *)(at ? out : oend - 30), (const uint16_t *)(at ? in : iend - 30)), sum(out, 2 * page);
       {
         const uint8_t *s4 = at ? in : iend - 4 * n, *e4 = at ? in : iend - (n ? 4 * n - 3 : 0);
         uint8_t *d4 = at ? out : oend - 4 * n;
@@ -160,6 +201,9 @@ int main(void) {
     for (int x = 0; x < 3 * N + 512; x++) b[x] = (uint8_t)(x * 11 + 5);
     over3(b + 128 + shift, b + 128, N), sum(b, sizeof b);
     over4(b + 128 + shift, b + 128, 3 * N / 4), sum(b, sizeof b);
+    // written where it is read, from the other end: the steps of a vector would see what they wrote
+    back1(b + 128 + shift, b + 128, N), sum(b, sizeof b);
+    back2((uint16_t *)(b + 128) + shift / 2, (const uint16_t *)(b + 128), N / 2), sum(b, sizeof b);
   }
   static float q[1000];
   for (int n = 990; n <= 1000; n++) {
@@ -181,6 +225,12 @@ int main(void) {
     memcpy(o, keep, sizeof keep);
 #undef ARG
 #define ARG(p) , in + 3 * (__COUNTER__ - base)
+  }
+  for (int n = 0; n <= 70; n++) {
+    static uint8_t d[96];
+    static uint16_t a[96];
+    for (int x = 0; x < 96; x++) a[x] = (uint16_t)(x * 2311 + n);
+    memset(d, 0, sizeof d), late(d, a, in, n), sum(d, sizeof d), sum(a, sizeof a);
   }
   printf("%08x\n", h);
   return 0;

@@ -1,5 +1,6 @@
 // The gathers that host_image.rb writes for reads of bytes at computed places (image_take): the values, and no read
-// outside the pages of the bytes. The planes begin and end at pages that may not be read, at every alignment.
+// outside the pages of the bytes. The planes begin and end at pages that may not be read, at every alignment. Also the
+// reads without gathers (image_pick).
 #include "take.h"
 #include <stdio.h>
 #include <sys/mman.h>
@@ -31,6 +32,10 @@ int main(void) {
       image_take(u, from, o, n);
       for (int k = 0; k < n; k++) bad += u[k] != from[o[k]];
       for (int k = n; k < 288; k++) bad += u[k] != 0xa5; // nothing is written past the n
+      for (int k = 0; k < 288; k++) u[k] = 0xa5;
+      image_pick(u, from, o, n);
+      for (int k = 0; k < n; k++) bad += u[k] != from[o[k]];
+      for (int k = n; k < 288; k++) bad += u[k] != 0xa5;
     }
   printf("%s\n", bad ? "wrong" : "ok");
   return bad != 0;

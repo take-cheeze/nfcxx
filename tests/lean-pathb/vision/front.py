@@ -107,6 +107,27 @@ def standard(model):
 
 # --- ffmpeg
 
+# The filters of scripts/vision_ffmpeg_float.py, on float planar RGB
+FLOAT = ["exposure=1.5:black=0.1", "exposure=-3:black=-1", "colorchannelmixer=.393:.769:.189:0:.349:.686:.168:0:.272:.534:.131", "colorchannelmixer=rr=-1.3:bg=2",
+         "colorlevels=rimin=0.1:gimax=0.7:bomin=0.2:romax=0.5", "colorlevels=rimin=0.9:rimax=0.2:gomin=0.8:gomax=0.1",
+         "tonemap", "tonemap=clip:param=0.7,tonemap=reinhard:param=0.3", "tonemap=hable:peak=100", "tonemap=mobius:param=0.8:peak=2", "tonemap=linear:param=2.5:peak=4,exposure",
+         "split[a][b];[b]exposure=1[c];[a][c]multiply=scale=1.5:offset=-0.25:planes=5"]
+
+
+def floats(rng, h, w):
+    """G, B, R: numbers about 0..1, and in some pixels one that is no number, infinite or large. Only one: of two NaNs, the one
+    that comes out of a sum or a product is not the same in all the compilers' code."""
+    x = (rng.random((3, h, w)) * 3 - 1).astype(np.float32)
+    plain = np.array([0.0, -0.0, 1.0, 1e-6, 1e-7, 10.0, 0.3, 1e-45], np.float32)
+    odd = np.array([np.nan, np.inf, -np.inf, 1e30, -1e30], np.float32)
+    x = np.where(rng.random((3, h, w)) < .3, rng.choice(plain, (3, h, w)), x)
+    y, c = np.nonzero(rng.random((h, w)) < .3)
+    x[rng.integers(0, 3, y.size), y, c] = rng.choice(odd, y.size)
+    for i, v in enumerate(plain[:w]):
+        x[:, 0, i] = v
+    return list(x)
+
+
 G3, G5 = "1 2 1 2 4 2 1 2 1", check.outer([1, 2, 3, 2, 1])
 COMMANDS = [("gray", c) for c in (
     "negate", "hflip,vflip", "lut=val*0.8+7", "lut=c0='if(gt(val,100),val-20,2^3^2+val)'", r"lut=c0=clip(val*1.2\,16\,235)",
@@ -115,7 +136,7 @@ COMMANDS = [("gray", c) for c in (
     f"convolution=0m='{G3}'", f"convolution='{G5}':0bias=3", f"convolution=0m={G3.replace(' ', '|')}:0rdiv=1/20",
     "convolution=0m='0 -1 0 -1 5 -1 0 -1 0'", "transpose", "transpose=1", "transpose=dir=cclock", "transpose=clock_flip",
     "crop=20:30", "crop=iw/2:ih/3:5:7", "crop=w=in_w-11:h=ow/2:x=iw-ow:y=(ih-oh)/4", "crop=out_w=oh:out_h=21", "crop=20:30:1000:-5",
-    "null,copy", "hflip@first,transpose=clock,erosion,lut=val/2,negate", "hflip , vflip , negate")]
+    "null,copy,pixdesctest", "realtime=speed=50,cue", "hflip@first,transpose=clock,erosion,lut=val/2,negate", "hflip , vflip , negate")]
 COMMANDS += [(f, c) for f in ("yuv420p", "yuv444p", "gbrp") for c in (
     "hflip,negate", "lut=val+9", "lut=c0=255-val:c2=maxval+minval-val", "crop=31:27:3:5", "crop=31:27:3:5:exact=1", "transpose=1,vflip",
     f"convolution=0m='{G3}':1m='{G5}':2bias=4", "erosion=threshold1=0,dilation", "limiter=30:90:planes=5")]
@@ -219,6 +240,7 @@ WARPED += [(f, c) for fs, cs in (
     (("gray", "yuv422p", "yuva420p", "gbrap"), ("vaguedenoiser", "vaguedenoiser=9:hard:3:60", "vaguedenoiser=threshold=30:method=soft:percent=100:planes=5", "vaguedenoiser=4:nsteps=1:planes=1")),
     (("yuv420p", "yuv422p", "yuva444p"), ("owdenoise", "owdenoise=ls=20:cs=3", "owdenoise=ls=0", "owdenoise=16:.5:300")),
     (("yuv444p",), ("owdenoise=ls=20:cs=0",)),
+    (("gbrp",), ("dctdnoiz=s=4.5",)),  # one case: its C takes most of a minute to compile
     (("gray",), tuple(f"v360={k}:e:w=60:h=40:yaw={i * 31 - 170}:pitch={i * 9 - 40}" for i, k in enumerate(KINDS)) + tuple(f"v360=e:{k}:interp={i}:w=60:h=44:roll=40" for k in KINDS for i in ("near", "cubic"))),
     (("yuv420p", "yuv422p", "yuva444p", "gbrp"), ("v360", "v360=e:flat:lagrange9", "v360=c3x2:c6x1:sp16:in_forder=dlrbfu:in_frot=012301:out_forder=bfdulr:out_frot=321000:in_pad=.05:fout_pad=2", "v360=e:flat:in_stereo=sbs:h_fov=100:v_fov=70:ih_flip=1",
                                                   "v360=dfisheye:e:in_stereo=tb:d_flip=1:h_offset=.2:id_fov=200", "v360=e:sg:in_trans=1:out_trans=1:h_flip=1:v_flip=1:d_fov=230", "v360=flat:fisheye:iv_flip=1:v_offset=-.3:rorder=ryp:yaw=20:roll=9"))) for f in fs for c in cs]
@@ -480,6 +502,7 @@ def commands():
         ("gray", (33, 16)), ("gray", (24, 22)), ("yuv420p", (48, 30)), ("yuv422p", (48, 23)), ("yuv440p", (19, 38)), ("gbrp", (27, 31)), ("yuv444p", (48, 68)))]
     cases += [("yuv420p", c, "-vf", "", (48, 46)) for c in ("pp=subfilters=linblenddeint|y", "pp=fd|n", "pp=li|nochrom/-li/md|c", "pp=-ci")]
     cases += [("yuv420p", f"removelogo={path}", "-vf", "", size) for size, path in logo_masks(tempfile.mkdtemp())]
+    cases += [("gbrpf32le", c, "-vf", "", (53, 67)) for c in FLOAT]
     cases += [(f, c, "-vf", "", SIZE) for f, c in WRITTEN + WARPED] + [(f, c, "-filter_complex", "", SIZE) for f, c in BRANCHES]
     cases += [(f, c, "-filter_complex", "", (256, 256)) for f, c in PAIRS] + [(f, c, "-vf", "", (200, 150)) for f, c in FEW]
     maybe = list(random_scales(random.Random(int(os.environ.get("SEED", "4")))))
@@ -507,6 +530,13 @@ def commands():
         except ValueError as e:
             return None if case in maybe else str(e)
         rng = np.random.default_rng(w * h)
+        if fmt == "gbrpf32le":  # the bits, which a comparison of numbers would not see in NaNs and zeros
+            x = floats(rng, h, w)
+            run = subprocess.run([FFMPEG, *cmd[1:]], input=b"".join(p.tobytes() for p in x), capture_output=True)
+            got = [by_ort(model, x), by_code(model, x), by_ort(custom, x)]
+            if run.returncode or not standard(model) or any(b"".join(p.tobytes() for p in g) != run.stdout for g in got):
+                return f"ffmpeg, ONNX Runtime and the code differ: {run.stderr[-200:]}"
+            return ""
         x = [rng.integers(0, 256, s, dtype=np.uint8) for s in vision_ffmpeg.Frame(fmt, w, h).shape()]
         if (h, w) == (256, 256):
             x = [np.tile(np.arange(256, dtype=np.uint8), (256, 1))] * len(x)
@@ -546,8 +576,11 @@ def commands():
                  "geq", "geq=r=1", "geq=T", "geq=lum=9:r=9", "geq='sin(p(X,Y)*X)'", "geq='p(X,Y)/(p(X+1,Y)-9)'", "geq='sqrt(p(X,Y)-p(X+1,Y))'", "geq='lumsum(X,Y)'", "geq='pow(p(X,Y),X)'", "geq='p(0/0,Y)'", "geq=9:i=cubic",
                  "format=rgb24,geq=r=1", "format=rgb24,split[a][b];[a][b]haldclut", "scale2ref", "deblock",
                  "bitplanenoise", "bitplanenoise=1:1,crop=1:1,bitplanenoise=1:1", "pp7", "crop=7:9,pp7=5", "crop=9:9,nlmeans=r=19", "nlmeans=r=19", "vaguedenoiser=type=bayes", "vaguedenoiser=0", "crop=4:4,vaguedenoiser",
-                 "owdenoise", "format=yuv420p,owdenoise=cs=0", "split[a][b];[a][b]morpho", "crop=1:9,split[a][b];[a][b]varblur", "split[a][b];[b]crop=3:3[c];[a][c]morpho=structure=first", "split[a][b];[b]crop=12:11[c];[a][c]morpho", "v360=e:eac", "v360=tetrahedron:e", "v360=out_stereo=sbs", "v360=alpha_mask=1", "v360=interp=lanczos", "v360=w=20", "v360=in_forder=rrudfb"):
+                 "owdenoise", "format=yuv420p,owdenoise=cs=0", "format=rgb24,dctdnoiz=overlap=3", "format=rgb24,dctdnoiz=n=4", "format=rgb24,dctdnoiz=e=1", "dctdnoiz", "split[a][b];[a][b]morpho", "crop=1:9,split[a][b];[a][b]varblur", "split[a][b];[b]crop=3:3[c];[a][c]morpho=structure=first", "split[a][b];[b]crop=12:11[c];[a][c]morpho", "v360=e:eac", "v360=tetrahedron:e", "v360=out_stereo=sbs", "v360=alpha_mask=1", "v360=interp=lanczos", "v360=w=20", "v360=in_forder=rrudfb"):
         refused(f"the filters {text}", lambda t=text: vision_ffmpeg.to_model(command("gray", 53, 67, t)))
+    for fmt, text in (("gray", "exposure"), ("gbrp", "split[a][b];[a][b]multiply"), ("gbrp", "tonemap"), ("gbrpf32le", "negate"), ("gbrpf32le", "hflip"), ("gbrpf32le", "format=gbrp"), ("gbrp", "format=gbrpf32le"),
+                      ("gbrpf32le", "scale=20:20"), ("gbrpf32le", "tonemap=gamma"), ("gbrpf32le", "setparams=colorspace=bt709,tonemap"), ("gbrpf32le", "colorchannelmixer=pc=lum")):
+        refused(f"{fmt}: {text}", lambda f=fmt, t=text: vision_ffmpeg.to_model(command(f, 53, 67, t)))
     refused("transpose of 4:2:2", lambda: vision_ffmpeg.to_model(command("yuv422p", 53, 67, "transpose")))
     for text in ("ffmpeg -i a.mp4 -vf format=gray,negate b.mp4", "ffmpeg -s 9x9 -i a -vf negate b", "ffmpeg -s 9x9 -pix_fmt gray -i a -s 0x3 b",
                  "ffmpeg -s 9x9 -pix_fmt gray -i a -vf negate -pix_fmt nv12 b", "ffmpeg -s 9x9 -color_range pc -pix_fmt yuv420p -i a -s 3x3 b",

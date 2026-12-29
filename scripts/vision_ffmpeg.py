@@ -39,6 +39,7 @@ import numpy as np
 from onnx import TensorProto, helper
 
 import vision_ffmpeg_filters
+import vision_ffmpeg_float
 import vision_ffmpeg_counts
 import vision_ffmpeg_key
 import vision_ffmpeg_time
@@ -60,8 +61,10 @@ FORMATS = {"gray": ([(0, 0)], "c", False), "gbrp": ([(0, 0)] * 3, "gbr", False),
 # With alpha (a), or a byte that says nothing (x)
 FORMATS |= {name: ([(0, 0)] * 4, comps, False) for name, comps in vision_ffmpeg_filters.RGBA.items()}
 FORMATS |= {f"yuva{n}p": ([*FORMATS[f"yuv{n}p"][0], (0, 0)], "yuva", True) for n in (420, 422, 444)}
+# Planes of float32, G B R: only scripts/vision_ffmpeg_float.py reads them
+FORMATS["gbrpf32le"] = ([(0, 0)] * 3, "gbr", False)
 RGB = tuple(f for f in FORMATS if "r" in FORMATS[f][1])
-PACKED = tuple(f for f in RGB if f not in ("gbrp", "gbrap"))
+PACKED = tuple(f for f in RGB if f not in ("gbrp", "gbrap", *vision_ffmpeg_float.FORMATS))
 # The maps of remap: its one plane here has the two bytes of each pixel, the low one first, so it is twice as wide
 FORMATS["gray16le"] = ([(0, 0)], "w", False)
 FORMATS["gray8"] = FORMATS["gray"]
@@ -234,6 +237,8 @@ class Frame:
         o = {"in_range": None, "out_range": None, "in_matrix": "auto", "out_matrix": None, "params": [math.nan] * 2} | more
         if (fmt, w, h) == (self.fmt, self.w, self.h) and o["out_matrix"] is None and o["in_range"] == o["out_range"]:
             return
+        if {self.fmt, fmt} & set(vision_ffmpeg_float.FORMATS):
+            raise ValueError("scale: to and from float frames ffmpeg converts through YUV, which is not modelled")
         if "gray16le" in (self.fmt, fmt):
             raise ValueError("scale: gray16le frames are only the maps of remap, in that format from the start")
         self.flush()
@@ -389,6 +394,13 @@ def _plain(*lines):
     return add
 
 
+def _waits(name, order):
+    """realtime and cue: they hold frames back and hand them on as they are."""
+    def add(f, args, _):
+        options(name, args, order)
+    return add
+
+
 def _transpose(f, args, _):
     names = {"cclock_flip": 0, "clock": 1, "cclock": 2, "clock_flip": 3}
     o = options("transpose", args, ["dir", "passthrough"], names)
@@ -527,7 +539,8 @@ def _scale(f, args, flags, fmt, ref=None):
 
 FILTERS = {"negate": _negate, "lut": _lut, "lutyuv": _lut, "lutrgb": _lut, "limiter": _limiter, "hflip": _plain("hflip"),
            "vflip": _plain("vflip"), "transpose": _transpose, "crop": _crop, "convolution": _convolution,
-           "null": _plain(), "copy": _plain()}
+           "null": _plain(), "copy": _plain(), "pixdesctest": _plain(),
+           "realtime": _waits("realtime", ["limit", "speed"]), "cue": _waits("cue", ["cue", "preroll", "buffer"])}
 
 
 def _format(name, args, now):
@@ -544,7 +557,7 @@ def _format(name, args, now):
     return fmt
 
 
-KNOWN = [*FILTERS, *vision_ffmpeg_filters.FILTERS, "format", "noformat", "scale", "scale2ref"]
+KNOWN = {*FILTERS, *vision_ffmpeg_filters.FILTERS, *vision_ffmpeg_float.FILTERS, "format", "noformat", "scale", "scale2ref"}
 
 
 def _wanted(steps, link, now):
@@ -570,7 +583,7 @@ PREFIX = "uvw"
 # Filters of several videos, and which frames go together (framesync.c): as many as the longest has, the last of each
 # again; up to the end of the shortest; or as many as the first has. main: as longest, but the first must not end first
 SYNC = dict.fromkeys("""overlay blend hstack vstack xstack xmedian mix lut2 maskedmin maskedmax maskedmerge maskedclamp maskedthreshold limitdiff
-alphamerge midequalizer haldclut morpho varblur""".split(), "longest") | {"mergeplanes": "shortest", "threshold": "shortest", "displace": "first",
+alphamerge midequalizer haldclut morpho varblur multiply""".split(), "longest") | {"mergeplanes": "shortest", "threshold": "shortest", "displace": "first",
                                                           "premultiply": "main", "unpremultiply": "main", "remap": "first",
                                                           "streamselect": "shortest"}
 # These say it themselves (vision_ffmpeg_time), and scale2ref puts no frames together: each of its results is of one video
@@ -685,7 +698,17 @@ def _one(name, args, mine, steps, outs, like, flags):
     if name != "remap" and any(g.fmt == "gray16le" for g in mine):
         raise ValueError(f"{name} of gray16le frames: they are only the maps of remap")
     try:
-        if name in ("format", "noformat"):
+        if name == "split" and f.fmt in vision_ffmpeg_float.FORMATS:
+            f = [f.fork() for _ in outs]
+        elif any(g.fmt in vision_ffmpeg_float.FORMATS for g in mine) and name not in ("format", "noformat", "scale", "null", "copy"):
+            if name not in vision_ffmpeg_float.FILTERS:
+                raise ValueError(f"{name} of float frames is not supported (there are {', '.join(sorted(vision_ffmpeg_float.FILTERS))})")
+            if name == "multiply" and any(g.fmt != f.fmt for g in mine):
+                raise ValueError("multiply: two float videos")
+            vision_ffmpeg_float.FILTERS[name](f, args, *mine[1:])
+        elif name in vision_ffmpeg_float.FILTERS and name not in FILTERS and name not in vision_ffmpeg_filters.FILTERS:
+            raise ValueError(f"{name} would convert {f.fmt}")
+        elif name in ("format", "noformat"):
             f.scale(_format(name, args, f.fmt), f.w, f.h, flags)
         elif name == "scale":
             _scale(f, args, flags, _wanted(steps, outs[0], f.fmt))
@@ -828,6 +851,8 @@ def frame_model(frames, custom=False):
     def ends(f, v, times):
         if f.fmt in PACKED:
             return [helper.make_tensor_value_info(_later(v, k), TensorProto.UINT8, [1, f.h, f.w, len(f.sub)]) for k in times]
+        if f.fmt in vision_ffmpeg_float.FORMATS:
+            return [helper.make_tensor_value_info(_later(n, k), TensorProto.FLOAT, [1, 1, *f.size(p)]) for k in times for p, n in enumerate(_names(v, len(f.sub)))]
         return [vision_onnx.image(_later(n, k), f.size(p)) for k in times for p, n in enumerate(_names(v, len(f.sub)))]
     names, nodes = [n for f in frames for n in f.names], list(frame.nodes)
     outs = [_later(n, k) for k in range(len(frames)) for n in _names("y", len(frame.sub))]

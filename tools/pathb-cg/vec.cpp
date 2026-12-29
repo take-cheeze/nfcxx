@@ -1079,7 +1079,7 @@ struct Vectorizer {
     }
     dir = forward ? 1 : -1;
     for (const Acc &a : acc)
-      if (nb < 4 && a.coef * dir < 0) return false;
+      if (nb < 4 && a.coef * dir < 0 && (vs != 32 || opt.rvv)) return false;   // (turn: vpshufb, in blocks with VEX instructions)
     if (nb < 4)
       for (const Acc &a : acc)
         if (strided(a)) return false;
@@ -1278,8 +1278,27 @@ struct Vectorizer {
     v = halves(VPack, vs == 32 ? 1 : 0, v);
     return to == 1 ? vecx(X, VPack, W, v, v, 2) : v;
   }
+  Ref shuffle(Ref v, const uint8_t *m) {   // the bytes of an X at the places M (0x80: 0)
+    uint64_t q[2];
+    for (int h = 0; h < 2; h++) {
+      q[h] = 0;
+      for (int k = 7; k >= 0; k--) q[h] = q[h] << 8 | m[8 * h + k];
+    }
+    return vecx(X, VShufb, W, v, vconst(X, q[0], q[1]));
+  }
   Ref turn(Ref v, int w) {   // the lanes the other way round
     if (opt.rvv) return vecx(X, VTurn, w == 1 ? LaneB : w == 2 ? LaneH : w == 4 ? (uint8_t)W : (uint8_t)L, v);
+    if (w < 4) {   // (bytes and halves: by pshufb; of 32 bytes, in each half, which are then exchanged)
+      const int n = holds(w) == Y ? 16 : vf * w;
+      uint8_t m[16];
+      for (int i = 0; i < 16; i++) m[i] = i < n ? (uint8_t)(n - w - (i / w) * w + i % w) : 0x80;
+      if (holds(w) == X) return shuffle(v, m);
+      uint64_t q[2] = {0, 0};
+      for (int k = 15; k >= 0; k--) q[k / 8] = q[k / 8] << 8 | m[k];
+      const Ref half = vconst(X, q[0], q[1]);
+      v = vecx(Y, VShufb, W, v, vecx(Y, VPair, L, half, half));
+      return vecx(Y, VPermq, L, v, 0, 0x4e);
+    }
     if (holds(w) == X) return vf * w == 8 ? vecx(X, VShuf, W, v, 0, 0xe1) : vecx(X, VShuf, W, v, 0, w == 4 ? 0x1b : 0x4e);
     if (w == 4) v = vecx(Y, VShuf, W, v, 0, 0x1b);
     return vecx(Y, VPermq, L, v, 0, w == 4 ? 0x4e : 0x1b);
@@ -1417,14 +1436,6 @@ struct Vectorizer {
   };
   std::vector<Two> twos;
   std::vector<Ref> wait;   // of a store that is made with a later one: its value
-  Ref shuffle(Ref v, const uint8_t *m) {   // the bytes of an X at the places M (0x80: 0)
-    uint64_t q[2];
-    for (int h = 0; h < 2; h++) {
-      q[h] = 0;
-      for (int k = 7; k >= 0; k--) q[h] = q[h] << 8 | m[8 * h + k];
-    }
-    return vecx(X, VShufb, W, v, vconst(X, q[0], q[1]));
-  }
   // The bytes of a group of loads: for each distance from its lowest access, vf of them, coef apart. With 32 lanes, 16 at a time.
   // What is read lies between the first and the last byte that the steps of this turn read.
   void deinterleave(Group &g) {

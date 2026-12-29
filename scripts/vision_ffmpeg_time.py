@@ -437,6 +437,51 @@ def _fps(f, o):
     return f
 
 
+_PER_FRAME = {"in", "on", "duration", "pduration", "in_time", "it", "out_time", "time", "ot", "frame", "pzoom", "px", "py"}
+
+
+def _zoompan(f, o):
+    """vf_zoompan.c with d=1 and expressions that are the same for every frame: a part of the frame, resized by swscale's bicubic."""
+    if not f.timing or f.view or f.several:
+        raise ValueError("zoompan: the times of the frames are not known here")
+    source = fractions.Fraction(f.timing[1], f.timing[0])
+    if _rate(o.get("fps", "25"), source) != source:
+        raise ValueError("zoompan: fps other than the video's, which would give the frames other times")
+    size = o.get("s", "hd720")
+    named = {"qcif": (176, 144), "cif": (352, 288), "vga": (640, 480), "svga": (800, 600), "hd480": (852, 480), "hd720": (1280, 720),
+             "hd1080": (1920, 1080)}
+    got = named.get(size) or tuple(int(t) for t in size.split("x") if re.fullmatch(r"\d+", t))
+    if len(got) != 2 or len(size.split("x")) != 2 and size not in named:
+        raise ValueError(f"zoompan: the size {size}")
+    w, h = got
+    if not (0 < w <= 4096 and 0 < h <= 4096):
+        raise ValueError(f"zoompan: the size {w}x{h}")
+    sw, sh = max(s[0] for s in f.sub), max(s[1] for s in f.sub)
+    # before a frame's first picture: zoom is 1, x and y are 0; sar is that of the input, which is not known here
+    env = dict.fromkeys(_PER_FRAME, math.nan) | dict.fromkeys(("sar", "dar"), math.nan)
+    env |= {"in_w": f.w, "iw": f.w, "in_h": f.h, "ih": f.h, "out_w": w, "ow": w, "out_h": h, "oh": h, "a": f.w / f.h,
+            "hsub": 1 << sw, "vsub": 1 << sh, "zoom": 1.0, "x": 0.0, "y": 0.0}
+    e = {k: Expression(o.get(k, o.get(long, d)), env) for k, long, d in (("z", "zoom", "1"), ("x", "x", "0"), ("y", "y", "0"), ("d", "d", "90"))}
+    used = set().union(*(x.used for x in e.values()))
+    if used & (_PER_FRAME | {"sar", "dar"}):
+        raise ValueError(f"zoompan: {', '.join(sorted(used & (_PER_FRAME | {'sar', 'dar'})))}, which is not the same for every frame")
+    if not 1 <= e["d"](env) < 2:
+        raise ValueError("zoompan: d other than 1")
+    zoom = min(max(e["z"](env), 1.0), 10.0)
+    env["zoom"] = zoom
+    cw, ch = int(f.w * (1.0 / zoom)), int(f.h * (1.0 / zoom))
+    dx = min(max(e["x"](env), 0.0), float(max(f.w - cw, 0)))
+    env["x"] = dx
+    dy = min(max(e["y"](env), 0.0), float(max(f.h - ch, 0)))
+    if e["x"].used & {"y"} or e["z"].used & {"x", "y"}:
+        raise ValueError("zoompan: an expression of a value that is not set yet")
+    x, y = int(dx) & ~((1 << sw) - 1), int(dy) & ~((1 << sh) - 1)
+    for own, (a, b) in zip(f.lines, f.sub):
+        own.append(f"crop {y >> b} {x >> a} {-(-ch >> b)} {-(-cw >> a)}")
+    f.w, f.h = cw, ch
+    f.scale(f.fmt, w, h, "bicubic")
+
+
 def _rate(text, source):
     number = r"\d+(\.\d{1,6})?"
     if text == "source_fps":
@@ -499,6 +544,134 @@ def _framerate(f, o):
             got.names[p] = name
         out.append(got)
     return out if len(out) > 1 else out[0]
+
+def _minterpolate(f, o):
+    """vf_minterpolate.c with mi_mode=dup or blend: output frame i is at i * s / r frames of the input, made of the frame before
+    that and the one behind in 1024ths, which the times in ticks give. Its last frame is at the last but one of the input."""
+    if not f.timing or f.view:
+        raise ValueError("the times of the frames are not known here")
+    step, per_second = f.timing
+    source = per_second / step
+    mode = _choice(o, "mi_mode", "mci", {"dup": "dup", "0": "dup", "blend": "blend", "1": "blend"})
+    ratio = _rate(o.get("fps", "60"), source) / source
+    r, s = ratio.numerator, ratio.denominator
+    if r > 64 or s > 64:
+        raise ValueError(f"from the rate {source} to {source * ratio}: the frames would repeat only after {s}")
+    scd = _choice(o, "scd", "fdiff", {"fdiff": True, "1": True, "none": False, "0": False}) and mode == "blend"
+    threshold = _float(o, "scd_threshold", 10, 0, 100)
+    if scd and f.w < 32:  # its x86 sum of differences then takes bytes behind the row
+        raise ValueError("a width below 32 with the detection of changes of scene")
+    out = Results()
+    for i in range(r):
+        k, m = divmod(i * s, r)
+        ticks = (2 * i * 1024 * step * s + r) // (2 * r)  # av_rescale: to the nearest, halves up
+        alpha = (ticks - k * 1024 * step) // step if m else 0
+        after = k + 1 + (m > 0)
+        if alpha in (0, 1024) or mode == "dup":
+            out.append(f.times([k + (alpha > 512)], step=s, after=after, least=3)[0])
+            continue
+        fs = f.times([k, k + 1, k - 1] if scd else [k, k + 1], step=s, after=after, least=3)
+        for g in fs:
+            g.flush()
+        got = fs[0].fork()
+        for p in range(len(got.sub)):
+            name = got._name()
+            inp = [fs[0].names[p], fs[1].names[p]] + ([fs[2].names[0], fs[0].names[0], fs[1].names[0]] if scd else [])
+            got._node("minterpolate", inp, [name], alpha=alpha, threshold=float(threshold))
+            got.names[p] = name
+        out.append(got)
+    return out if len(out) > 1 else out[0]
+
+
+def _hints(path):
+    """The lines of the file of fieldhint: (the frame of the top field, of the bottom one, the two letters behind)."""
+    try:
+        with open(path) as file:
+            lines = file.read().split("\n")
+    except OSError as e:
+        raise ValueError(f"the file {path}: {e.strerror}") from None
+    got = []
+    for line in lines[:-1] if lines[-1] == "" else lines:
+        if line.startswith(("#", ";")):
+            continue
+        m = re.fullmatch(r"\s*(-?[01]),\s*(-?[01])(?:\s+([-+=bt])(?:\s+([=bt]))?)?\s*", line)
+        if not m or len(line) > 1000:
+            raise ValueError(f"the file {path}: the line '{line[:40]}' (frames -1, 0 or 1, a hint -=+bt and a field =bt)")
+        got.append((int(m[1]), int(m[2]), m[3] or "=", m[4] or "="))
+    return got
+
+
+def _fieldhint(f, o):
+    """vf_fieldhint.c, mode=pattern: frame n takes its top field from frame n+tf and the bottom one from n+bf, after line n of
+    the file, which starts over at its end. Before the first frame and behind the last one it takes that one again."""
+    if _choice(o, "mode", "absolute", {"absolute": 0, "0": 0, "relative": 1, "1": 1, "pattern": 2, "2": 2}) != 2:
+        raise ValueError("mode=absolute and relative end the video where the file does: only mode=pattern")
+    if "hint" not in o:
+        raise ValueError("no hint file")
+    hints = _hints(o["hint"])
+    if not 1 <= len(hints) <= 32:
+        raise ValueError(f"{len(hints)} lines of hints, not from 1 to 32")
+    heights = [f.size(p)[0] for p in range(len(f.sub))]
+    if any(h % 2 for h in heights) or any(f.h & ((1 << sh) - 1) for _, sh in f.sub):
+        raise ValueError("an odd height of a plane, where ffmpeg reads behind the picture")
+    if any(h[2] == "+" for h in hints):
+        raise ValueError("the hint +, which marks the frame as interlaced in the field order of the input")
+    out = Results()
+    for j, (top, bottom, hint, field) in enumerate(hints):
+        frames, rows = [j + top, j + bottom], [0, 1]  # of the frame of each field, the row that it starts at
+        for c in (field, hint):
+            if c == "b":
+                frames[0], rows[0] = frames[1], 1
+            elif c == "t":
+                frames[1], rows[1] = frames[0], 0
+        same = frames[0] == frames[1]
+        fs = f.times(frames[:1] if same else frames, step=len(hints), after=j)
+        for p, n in enumerate(heights):
+            y = np.arange(n)
+            take = y - y % 2 + np.where(y % 2 == 0, rows[0], rows[1])
+            if not same:
+                take = np.where(y % 2 == 0, take, take + n)
+            if not same or (take != y).any():
+                pick(fs, p, take)
+        out.append(_marked(fs[0], None) if hint == "-" else fs[0])
+    return out if len(out) > 1 else out[0]
+
+
+def _fieldmatch(f, o):
+    """vf_fieldmatch.c with combmatch=none: each frame is as it is, or has one of its fields from the frame before (or behind),
+    as the comparison of the fields says."""
+    if _choice(o, "combmatch", "sc", {"none": 0, "0": 0, "sc": 1, "1": 1, "full": 2, "2": 2}):
+        raise ValueError("combmatch looks for combs in what it made: only combmatch=none")
+    _choice(o, "mode", "pc_n", {m: 0 for m in ("pc", "0", "pc_n", "1", "pc_u", "2", "pc_n_ub", "3")})  # they differ with combmatch
+    for k in ("ppsrc",):
+        if switch(o.get(k, "0")):
+            raise ValueError(f"{k} is not supported")
+    if _choice(o, "combdbg", "none", {"none": 0, "0": 0, "pcn": 1, "1": 1, "pcnub": 2, "2": 2}):
+        raise ValueError("combdbg is not supported")
+    orders = {"auto": -1, "-1": -1, "bff": 0, "0": 0, "tff": 1, "1": 1}
+    order = _choice(o, "order", "auto", orders)
+    if order < 0:
+        order = {"bff": 0, "tff": 1, None: 1}[f.interlaced()]
+    field = _choice(o, "field", "auto", {"auto": -1, "-1": -1, "bottom": 0, "0": 0, "top": 1, "1": 1})
+    field = order if field < 0 else field
+    y0, y1 = _int(o, "y0", 0, 0, 2 ** 31 - 1), _int(o, "y1", 0, 0, 2 ** 31 - 1)
+    chroma = switch(o.get("mchroma", "1"))
+    if f.w < 17 or any(f.size(p)[0] % 2 or f.size(p)[0] < 8 for p in range(len(f.sub))):
+        raise ValueError(f"{f.w}x{f.h}: a plane of an odd height (its comparison reads a row that it did not write), or a small frame")
+    if any(f.h & ((1 << sh) - 1) for _, sh in f.sub):
+        raise ValueError(f"the height {f.h} of {f.fmt}")
+    fs = f.times([-1, 0, 1])
+    for g in fs:
+        g.flush()
+    out = fs[1].fork()
+    names = [out._name() for _ in out.sub]
+    planes = 3 if chroma else 1
+    subs = [out.sub[p] for p in range(3)]
+    out._node("fieldmatch", [g.names[p] for g in fs for p in range(3)], names, field=field, other=int(field != order),
+              y0=y0, y1=y1, planes=planes, shifts=[s for pair in subs for s in pair], width=f.w)
+    out.names = names
+    return _marked(out, None)
+
 
 def _framestep(f, o):
     step = _int(o, "step", 1, 1, 2 ** 31 - 1)
@@ -969,6 +1142,10 @@ FILTERS = {
     "framestep": (ALL, ["step"], one(_framestep)),
     "setpts": (ALL, ["expr"], one(_setpts)),
     "fps": (ALL, ["fps", "start_time", "round", "eof_action"], one(_fps)),
+    "minterpolate": (("gray", *P4, "yuva420p", "yuva422p", "yuva444p"), ["fps", "mi_mode", "scd", "scd_threshold"], one(_minterpolate)),
+    "fieldhint": (("gray", *P4, "rgb24", "bgr24", "gbrp", "gbrap", "yuva420p", "yuva422p", "yuva444p"), ["hint", "mode"], one(_fieldhint)),
+    "fieldmatch": (("yuv420p", "yuv422p", "yuv444p"), ["order", "mode", "ppsrc", "field", "mchroma", "y0", "y1", "combmatch", "combdbg"], one(_fieldmatch)),
+    "zoompan": (("gray", *P4, "gbrp"), ["zoom/z", "x", "y", "d", "s", "fps"], one(_zoompan)),
     "fade": (_FADED, ["type/t", "start_frame/s", "nb_frames/n", "alpha", "start_time/st", "duration/d", "color/c"], one(_fade)),
     "shuffleframes": (ALL, ["mapping"], one(_shuffleframes)),
     "tile": (ALL, ["layout", "nb_frames", "margin", "padding", "color", "overlap", "init_padding"], one(_tile)),
