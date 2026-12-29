@@ -1109,6 +1109,16 @@ bool post(const SourceBuffer &buf, size_t at, const char *entity, Diagnostic &d)
       d.col = col;
     }
   } else if (d.check == "llvm-prefer-static-over-anonymous-namespace") {
+    /* A function whose `static` a macro wrote is not reported at all. */
+    const std::string before = head();
+    const std::regex word("[A-Za-z_]\\w*");
+    for (std::sregex_iterator it(before.begin(), before.end(), word), end; it != end; ++it) {
+      const std::string name = it->str();
+      if (name != "static" && t.find(name) != std::string::npos &&
+          std::regex_search(t, std::regex("#[ \\t]*define[ \\t]+" + name + "\\b[^\\n]*\\bstatic\\b"))) {
+        return false;
+      }
+    }
     if (std::regex_search(head(), std::regex("\\bstatic\\b")) && entity != nullptr) {
       d.message = std::string("place static function '") + entity +
                   "' outside of an anonymous namespace";

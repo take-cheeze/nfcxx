@@ -953,3 +953,11 @@ echo "=== members inside anonymous namespaces ==="
 out="$("$BIN" --checks='-*,llvm-prefer-static-over-anonymous-namespace' "$TMP/anonmem/p.cpp" -- -std=c++17 |
   sed -n 's#^.*/p.cpp:\([0-9]*:[0-9]*\): warning: .*#\1#p' | LC_ALL=C sort -t: -k1n -k2n | tr '\n' ' ')"
 assert_eq "members inside anonymous namespaces" "$out" '12:4 13:4 14:8 15:7 16:4 17:9 18:28 20:12 22:31 23:5 '
+
+# A `static` that a macro wrote exempts the function.
+cp /dev/null "$TMP/anonmem/q.cpp"
+printf '#define FN(n) static int n()\n#define ST static\nnamespace {\nstatic int a() { return 0; }\nFN(b) { return 0; }\nST int c() { return 0; }\nint d() { return 0; }\nstatic void e();\n}\n' > "$TMP/anonmem/q.cpp"
+echo "=== macro static inside anonymous namespaces ==="
+out="$("$BIN" --checks='-*,llvm-prefer-static-over-anonymous-namespace' "$TMP/anonmem/q.cpp" -- -std=c++17 |
+  sed -n 's#^.*/q.cpp:\([0-9]*:[0-9]*\): warning: .*#\1#p' | LC_ALL=C sort -t: -k1n -k2n | tr '\n' ' ')"
+assert_eq "macro static inside anonymous namespaces" "$out" '4:12 7:5 '
