@@ -531,8 +531,9 @@ What the drivers make of GCC's options, `nfcc` and `nfcxx` alike (`scripts/pathb
 | option | `tools/pathb-cg` |
 |---|---|
 | `-ftree-vectorize`, `-fno-tree-vectorize` | `-V` (the default), without |
-| `-mavx2`, `-mavx512*`, a `-march=` with AVX2 (`haswell`, `x86-64-v3`, `znver3`, ..., and `native` where this processor has it) | `-Y`. There are no 64-byte vectors |
+| `-mavx2`, `-mavx512*`, a `-march=` with AVX2 (`haswell`, `x86-64-v3`, `znver3`, ..., and `native` where this processor has it) | `-Y` |
 | with AVX2, `-mavx512dq -mavx512vl`, or a `-march=` with them (`x86-64-v4`, `icelake-server`, `znver4`, ..., and `native`); `-mno-avx512f`, `-dq` or `-vl` against it | `-Yq` |
+| the same, with `-mprefer-vector-width=512` | `-Yz`: a loop whose largest values have 8 bytes has 8 lanes, those of 8 bytes in zmm registers (`tests/vectorize/zmm.sh`) |
 | `-mno-avx2`, `-mno-avx`, `-mprefer-vector-width=128` | without `-Y`; the first two also against a later `-march=` |
 | `-fassociative-math` | `-F` |
 | `-ffast-math`, `-funsafe-math-optimizations` | `nfcxx`: `-F`, and the first `-Me`. `nfcc` gives such a unit to gcc |
