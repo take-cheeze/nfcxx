@@ -220,7 +220,7 @@ class SourceBuffer {
 
 inline size_t apply_fixes(std::string &text, std::vector<FixIt> fixes) {
   if (fixes.empty()) return 0;
-  std::sort(fixes.begin(), fixes.end(), [](const FixIt &a, const FixIt &b) {
+  std::stable_sort(fixes.begin(), fixes.end(), [](const FixIt &a, const FixIt &b) {
     if (a.offset != b.offset) return a.offset < b.offset;
     return a.length < b.length;
   });
@@ -230,10 +230,6 @@ inline size_t apply_fixes(std::string &text, std::vector<FixIt> fixes) {
   for (const auto &f : fixes) {
     if (f.offset > text.size() || f.offset + f.length > text.size()) continue;
     if (have_prev && f.offset < last_end) continue;
-    if (have_prev && f.offset == last_end && f.length == 0 && non_overlapping.back().length == 0 &&
-        f.replacement == non_overlapping.back().replacement) {
-      continue;
-    }
     non_overlapping.push_back(f);
     last_end = f.offset + f.length;
     have_prev = true;

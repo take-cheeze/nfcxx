@@ -1,5 +1,6 @@
 #include "config.h"
 #include "diagnostic.h"
+#include "fixes.h"
 #include "include_cleaner.h"
 #include "include_cycle.h"
 #include "edg_tidy_bridge.h"
@@ -540,6 +541,10 @@ bool line_passes(const std::vector<LineFilterEntry> &filter, const std::string &
 /* Applies NOLINT, renaming, WarningsAsErrors and --line-filter to one file's diagnostics. */
 void finish_diags(const SourceBuffer &buf, std::vector<Diagnostic> &diags, const CliOptions &opts,
                   const CheckFilter &check_filter, const CheckFilter &werror_filter, FileResult &res) {
+  if ((opts.fix || !opts.export_fixes.empty()) &&
+      std::any_of(diags.begin(), diags.end(), [](const Diagnostic &d) { return wants_synthesized_fix(d.check); })) {
+    synthesize_fixes(buf, code_tokens(buf, true), diags);
+  }
   const std::string path = absolute_path(buf.path);
   auto keep = [&](Diagnostic &d, bool werror) {
     /* --line-filter does not hide a broken NOLINT block. */
@@ -1178,15 +1183,29 @@ void print_finding(const Finding &f, bool color) {
 /* Writes the fixes of `findings` to their files, formatting the changed text. */
 void apply_all_fixes(const std::vector<Finding> &findings, const std::string &style) {
   std::map<std::string, std::vector<FixIt>> per_file;
-  std::set<std::tuple<std::string, size_t, size_t, std::string>> seen;
+  /* The edits of one diagnostic are applied together or not at all: half of a
+     pair of braces does not compile. */
+  std::map<std::string, std::map<size_t, size_t>> taken; /* replaced ranges, begin to end */
+  std::set<std::pair<std::string, std::string>> includes;
   size_t total = 0, applied = 0;
   for (const auto &f : findings) {
+    auto &ranges = taken[f.path];
+    const bool clash = std::any_of(f.d.fixes.begin(), f.d.fixes.end(), [&](const FixIt &fix) {
+      auto it = ranges.lower_bound(fix.offset + std::max<size_t>(fix.length, 1));
+      if (fix.length == 0) it = ranges.lower_bound(fix.offset);
+      return it != ranges.begin() && std::prev(it)->second > fix.offset;
+    });
+    if (clash) continue;
     bool any = false;
     for (const auto &fix : f.d.fixes) {
-      if (seen.insert({f.path, fix.offset, fix.length, fix.replacement}).second) {
-        per_file[f.path].push_back(fix);
-        any = true;
+      /* One `#include` serves every diagnostic that asks for it. */
+      if (fix.length == 0 && fix.replacement.compare(0, 8, "#include") == 0 &&
+          !includes.insert({f.path, fix.replacement}).second) {
+        continue;
       }
+      if (fix.length > 0) ranges[fix.offset] = fix.offset + fix.length;
+      per_file[f.path].push_back(fix);
+      any = true;
     }
     total += any;
   }
@@ -1194,7 +1213,7 @@ void apply_all_fixes(const std::vector<Finding> &findings, const std::string &st
     SourceBuffer buf;
     if (!buf.load(entry.first)) continue;
     std::vector<FixIt> fixes = entry.second;
-    std::sort(fixes.begin(), fixes.end(), [](const FixIt &a, const FixIt &b) { return a.offset < b.offset; });
+    std::stable_sort(fixes.begin(), fixes.end(), [](const FixIt &a, const FixIt &b) { return a.offset < b.offset; });
     std::string fixed = buf.text;
     const size_t n = apply_fixes(fixed, fixes);
     if (n == 0) continue;
