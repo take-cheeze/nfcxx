@@ -5693,13 +5693,16 @@ void check_unvisited_declarations(const SourceBuffer &buf, const std::vector<Tok
       continue;
     }
     const char scope = braces.empty() ? 'n' : braces.back();
-    const bool declaring = !in_function[i] && (scope == 'n' || scope == 'c');
+    /* A block's `extern` declaration names its parameters too. */
+    const bool declaring = (!in_function[i] && (scope == 'n' || scope == 'c')) ||
+                           (is(head, "extern") && kind(head + 1) != EDG_TOK_STRING);
 
-    /* A lambda */
+    /* A lambda (but not `auto &[a, b]`) */
     if (is_cpp && t.kind == EDG_TOK_LBRACKET && kind(i + 1) != EDG_TOK_LBRACKET &&
         !(i > 0 && (kind(i - 1) == EDG_TOK_LBRACKET || kind(i - 1) == EDG_TOK_RPAREN ||
                     kind(i - 1) == EDG_TOK_RBRACKET ||
-                    (ident(i - 1) && !is(i - 1, "return") && !is(i - 1, "co_return"))))) {
+                    (ident(i - 1) && !is(i - 1, "return") && !is(i - 1, "co_return")) ||
+                    (i > 1 && (is(i - 1, "&") || is(i - 1, "&&")) && is(i - 2, "auto"))))) {
       const size_t intro = find_matching(toks, i);
       if (intro == npos) continue;
       size_t j = intro + 1;
