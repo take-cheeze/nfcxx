@@ -1116,6 +1116,7 @@ static void lib_instantiation(a_routine_ptr r) {
   v.expr = [](an_expr_node_ptr e) {
     if (lib_instance_skip.count(e)) return;
     lib_expr(e);
+    if (e->kind == enk_operation) core_check_call(e);
     /* A folded constexpr call, which the traversal does not enter. */
     if (e->kind == enk_constant && e->variant.constant.ptr != NULL && e->variant.constant.ptr->expr != NULL &&
         e->variant.constant.ptr->expr->kind != enk_constant) {
