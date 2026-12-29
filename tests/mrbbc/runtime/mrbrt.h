@@ -1225,6 +1225,12 @@ void mrbbc_def_hooks(void);
 void mrbbc_const_hooks(void);
 /* a super in an aliased method starts from the class that defines the method, as in CRuby, and not from the alias's, as in mruby */
 void mrbbc_alias_supers(void);
+/* UM_PLAIN: define_method of an UnboundMethod of a plain def makes an entry of the def's own number (the lowering calls whatever
+ * number a lookup gives: mrb_lower.cpp um_plain) */
+void mrbbc_um_plain(void);
+/* mrbbc_lower --attr-link-count: a call ATTR_LINK predicted, and whether the lookup found the predicted method. With
+ * MRBBC_ATTR_LINK_STATS set the totals are written to stderr when the program exits. */
+void mrbbc_attr_link_count(int hit);
 void mrbbc_const_added(void);
 void mrbbc_inherit_hooks(void);
 void mrbbc_inherited(const MV *cls);

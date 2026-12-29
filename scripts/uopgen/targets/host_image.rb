@@ -1469,7 +1469,7 @@ module UopGen
         body = []
         @c << "// #{s.h} x #{s.w} #{s.type}#{s.full ? "" : ", #{s.ring} rows kept"}"
         fir(s, id) if s.fir
-        table = s.expr&.op == :table && s.expr.arg.size <= 256 && s.type == "uint8_t" && s.expr.args[0].op == :load && loads[0].arg.stage.type == "uint8_t"
+        table = s.expr&.op == :table && s.expr.arg.size <= 256 && %w[uint8_t int8_t].include?(s.type) && s.expr.args[0].op == :load && loads[0].arg.stage.type == "uint8_t"
         plain = ->(e) { e.op == :load || (e.op == :const && !s.pack) }
         params = loads.each_with_index.map { |l, i| "#{l.arg.stage.type} v#{i}" } + coefs.each_with_index.map { |k, i| "#{number(k)} k#{i}" } + ats.map { |p| "const #{p.type} *restrict a#{p.id}" }
         exprs.each_with_index do |e, i|
@@ -1503,12 +1503,12 @@ module UopGen
         if s.fir
           body << "  fir#{id}_row(c->fir#{id}, d, p0);"
         elsif table
-          t = s.expr.arg + [0] * (256 - s.expr.arg.size)
+          t = (s.expr.arg + [0] * (256 - s.expr.arg.size)).map { |v| v & 255 } # (the bytes of the result, as they are)
           if (s.expr.args[0].lo..s.expr.args[0].hi).all? { |v| t[v] == v } # (the pixels as they are)
             body << "  memcpy(d, p0 + #{cols[0][0]}, #{s.w});"
           else
             body << "  static const uint8_t t[256] __attribute__((aligned(64))) = {#{t.join(",").gsub(/(.{100,}?),/, "\\1,\n    ")}};"
-            body << "  image_table(d, p0 + #{cols[0][0]}, t, #{s.w});"
+            body << "  image_table(#{"(uint8_t *)" unless s.type == "uint8_t"}d, p0 + #{cols[0][0]}, t, #{s.w});"
           end
         elsif !s.pack && loads.empty? && ats.empty? && coefs.none? { |k| k.axis == 3 } && s.type == "uint8_t"
           body << "  (void)c; (void)y;"
@@ -1602,6 +1602,7 @@ module UopGen
         return if gathers.all? { |_, _, reads| reads.empty? }
 
         places, got, values, names, kept = [], {}, [], [], []
+        asks = [] # of each place: the place, and the code that computes it
         @words = true # (the loops made here are to be vector loops)
         gathers.each do |e, i, reads|
           @kept, keeps, mine = {}.compare_by_identity, [], {}.compare_by_identity
@@ -1620,7 +1621,9 @@ module UopGen
             @got = nil
             @wide = true # (the places are of 32 bits)
             early = keeps.reject { |late, *| late }.map { |_, t, name, k| "  const #{lane(t)} #{name} = (#{lane(t)})#{code(k.args[0], loads, coefs)};\n" }.join
-            (@helpers ||= []) << "static inline __attribute__((always_inline)) int32_t j#{id}_#{n}(#{params.join(", ")}) {#{"\n" + early + " " unless early.empty?} return #{code(r.args[0], loads, coefs)}; }"
+            body = "{#{"\n" + early + " " unless early.empty?} return #{code(r.args[0], loads, coefs)}; }"
+            (@helpers ||= []) << "static inline __attribute__((always_inline)) int32_t j#{id}_#{n}(#{params.join(", ")}) #{body}"
+            asks[n] = [r.args[0], body]
             @wide = false
             places << n
             @got = mine
@@ -1644,16 +1647,21 @@ module UopGen
             carry.each { |x, n| mine[x] = "c#{n}" }
             @got = mine
           end
-          @wide = [e, *e.leaves(:keep)].any? { |x| lanes32?(x) }
+          # a table of 32-bit numbers around the rest (the loop would not be a vector loop with it): the places of the
+          # table first, then what it holds there
+          table = e.op == :table
+          @wide = table || [e, *e.leaves(:keep)].any? { |x| lanes32?(x) }
           all = keeps.filter_map { |_, t, name, k| "  const #{lane(t)} #{name} = (#{lane(t)})#{code(k.args[0], loads, coefs)};\n" unless mine.key?(k) }.join
           own = reads.map { |r| got[[i, r.object_id]] }
           value = own.map { |n| "#{names[n].type} g#{n}" }
-          result = e.op == :load ? "v#{loads.index { |l| key(l) == key(e) }}" : "(#{s.type})#{code(e, loads, coefs)}"
+          result = if table then code(e.args[0], loads, coefs)
+                   else e.op == :load ? "v#{loads.index { |l| key(l) == key(e) }}" : "(#{s.type})#{code(e, loads, coefs)}"
+                   end
           used = carry.map(&:last).uniq
           value += used.map { |n| "#{kept[n][0]} c#{n}" }
           own = [own, used]
-          (@helpers ||= []) << "static inline __attribute__((always_inline)) #{s.type} h#{id}_#{i}(#{(params + value).join(", ")}) {#{"\n" + all + " " unless all.empty?} return #{result}; }"
-          values << [i, own]
+          (@helpers ||= []) << "static inline __attribute__((always_inline)) #{table ? "int32_t" : s.type} h#{id}_#{i}(#{(params + value).join(", ")}) {#{"\n" + all + " " unless all.empty?} return #{result}; }"
+          values << [i, own, table && [@luts[e.arg], HostImage.float?(e) ? "float" : "int32_t"]]
           @got = nil
           @wide = false
         end
@@ -1664,24 +1672,59 @@ module UopGen
         # each column's numbers are loaded once an iteration, so that what is made of them is made once
         args = args.map { |x| x.sub(/\Ax(\d+)\[k\]\z/, 'y\1') }
         lets = coefs.each_with_index.filter_map { |c, i| "const #{number(c)} y#{i} = x#{i}[k]; " unless c.axis == 2 }.join
-        names.each_with_index { |g, n| out << "    int32_t o#{n}[256];\n    #{g.type} u#{n}[256];" }
+        # places that are a row as it is, or those of another read, are not copied
+        ready = asks.map.with_index do |(x, body), n|
+          row = passed(x, loads, args)
+          next row if row
+
+          m = asks.index { |_, other| other == body }
+          "o#{m}" if m < n
+        end
+        names.each_with_index { |g, n| out << "#{"    int32_t o#{n}[256];\n" unless ready[n]}    #{g.type} u#{n}[256];" }
         kept.each_with_index { |(t, _), n| out << "    #{t} c#{n}[256];" }
         # in one loop, unless it would ask for more tests of overlapping arrays than the vectorizer makes (vec.cpp: 8)
         together = loads.count { |l| l.arg.stage.kind != :given } * places.size <= 8 ? [places] : places.map { |n| [n] }
         together.each_with_index do |some, g|
-          sets = some.map { |n| "o#{n}[k] = j#{id}_#{n}(#{args.join(", ")});" }
+          sets = some.reject { |n| ready[n] }.map { |n| "o#{n}[k] = j#{id}_#{n}(#{args.join(", ")});" }
           sets += kept.each_index.map { |n| "c#{n}[k] = q#{id}_#{n}(#{args.join(", ")});" } if g == together.size - 1
-          out << "    #pragma GCC ivdep\n    for (int k = 0; k < n; k++) { #{lets}#{sets.join(" ")} }"
+          out << "    #pragma GCC ivdep\n    for (int k = 0; k < n; k++) { #{lets}#{sets.join(" ")} }" unless sets.empty?
         end
+        ready.each_with_index { |from, n| out << "    const int32_t *o#{n} = #{from};" if from }
         reads = "    for (int k = 0; k < n; k++) { #{names.each_with_index.map { |g, n| "u#{n}[k] = a#{g.id}[o#{n}[k]];" }.join(" ")} }"
+        # not where the places take a division: the divider is what such a row waits for, and gathers, in a loop of their own, only
+        # add to that (perspective, 1080p: 8.7 ms with them, 5.2 with the reads one at a time)
+        divided = gathers.any? { |_, _, reads| reads.any? { |r| [r.args[0], *r.args[0].leaves(:keep)].any? { |x| !x.leaves(:fdiv).empty? } } }
         if names.all? { |g| g.type == "uint8_t" }
-          takes = names.each_with_index.map { |g, n| "image_take(u#{n}, a#{g.id}, o#{n}, n);" }
+          takes = names.each_with_index.map { |g, n| "#{divided ? "image_pick" : "image_take"}(u#{n}, a#{g.id}, o#{n}, n);" }
           reads = "#ifdef IMAGE_TAKE\n    #{takes.join(" ")}\n#else\n#{reads}\n#endif"
         end
         out << reads
-        each = values.map { |i, (own, carry)| "d[#{s.pack ? "#{place} + #{i}" : place}] = h#{id}_#{i}(#{(args + own.map { |n| "u#{n}[k]" } + carry.map { |n| "c#{n}[k]" }).join(", ")});" }
-        out << "    #pragma GCC ivdep\n    for (int k = 0; k < n; k++) { #{lets}#{each.join(" ")} }" << "  }"
+        at = ->(i) { "d[#{s.pack ? "#{place} + #{i}" : place}]" }
+        call = ->(i, own, carry) { "h#{id}_#{i}(#{(args + own.map { |n| "u#{n}[k]" } + carry.map { |n| "c#{n}[k]" }).join(", ")})" }
+        each = values.map { |i, (own, carry), table| "#{table ? "p#{i}_[k]" : at.(i)} = #{call.(i, own, carry)};" }
+        values.each { |i, _, table| out << "    int32_t p#{i}_[256];\n    #{table[1]} r#{i}_[256];" if table }
+        out << "    #pragma GCC ivdep\n    for (int k = 0; k < n; k++) { #{lets}#{each.join(" ")} }"
+        stored = values.filter_map do |i, _, table|
+          next unless table
+
+          out << "    image_words(r#{i}_, #{table[0]}, p#{i}_, n);"
+          "#{at.(i)} = (#{s.type})r#{i}_[k];"
+        end
+        out << "    #pragma GCC ivdep\n    for (int k = 0; k < n; k++) { #{stored.join(" ")} }" unless stored.empty?
+        out << "  }"
         out.join("\n")
+      end
+
+      # Where the places x of a part of a row are those that another row holds as they are: that part of it. args: how the
+      # loads of the row are written, at the place k of the part that starts at `at`.
+      def passed(x, loads, args)
+        return unless x.op == :load
+
+        i = loads.index { |l| key(l) == key(x) }
+        return unless i && %w[int32_t uint32_t].include?(loads[i].arg.stage.type)
+
+        m = args[i].match(/\A(\w+)\[\(at \+ k\)( [-+] \d+)?\]\z/)
+        m && "(const int32_t *)#{m[1]} + at#{m[2]}"
       end
 
       # A row that reads tables of 32-bit numbers at places that it computes, for a compiler without gathers (nfcc): a part of
@@ -1721,7 +1764,10 @@ module UopGen
         outer = exprs.map { |e| need.(e) }
         outer.each { |tables, keeps| (tables + keeps.flat_map { |k| need.(k.args[0])[0] }).each { |t| visit.(t) } }
         return if order.empty? || order.size > 16 || order.any? { |t| t.wide && HostImage.float?(t) }
-        return if work.size < 2 * order.size
+        # (a row that is what a table holds is read straight into the row, with nothing kept on the way: nlmeans, 1080p: 38 ms
+        # with its such rows read one at a time, 31 with gathers)
+        whole = !s.pack && exprs.size == 1 && exprs[0].op == :table && s.type == (HostImage.float?(exprs[0]) ? "float" : "int32_t")
+        return if !whole && work.size < 2 * order.size
 
         names = {}.compare_by_identity
         order.each_with_index { |t, n| names[t] = "t#{n}" }
@@ -1768,13 +1814,22 @@ module UopGen
         call = ->(name, used) { "#{name}(#{(args + used.map { |n| "t#{n}[k]" }).join(", ")})" }
         out = ["  for (int at = #{a}; at < #{b}; at += 256) {", "    const int n = #{b} - at < 256 ? #{b} - at : 256;"]
         coefs.each_with_index { |c, i| out << "    const #{number(c)} *restrict x#{i} = w#{i} + at;" unless c.axis == 2 }
-        order.each_index { |n| out << "    int32_t o#{n}[256];\n    #{type[n]} t#{n}[256];" }
+        ready = order.map { |t| passed(t.args[0], loads, args) }
+        # a row that is what a table holds at the places is read into it
+        direct = !s.pack && exprs.size == 1 && place == "(at + k)" && order.index { |t| t.equal?(exprs[0]) }
+        direct = nil unless direct && s.type == type[direct] && places.none? { |used| used.include?(direct) }
+        order.each_index { |n| out << "#{"    int32_t o#{n}[256];\n" unless ready[n]}#{"    #{type[n]} t#{n}[256];" unless n == direct}".chomp }
         order.each_index.group_by { |n| depth[order[n]] }.sort.each do |_, level|
-          level.each_slice(4) do |some|
+          level.reject { |n| ready[n] }.each_slice(4) do |some|
             out << "    #pragma GCC ivdep\n    for (int k = 0; k < n; k++) { #{lets}#{some.map { |n| "o#{n}[k] = #{call.("i#{id}_#{n}", places[n])};" }.join(" ")} }"
           end
-          level.each { |n| out << "    image_words(t#{n}, #{@luts[order[n].arg]}, o#{n}, n);" }
+          level.each do |n|
+            out << "    const int32_t *o#{n} = #{ready[n]};" if ready[n]
+            out << "    image_words(#{n == direct ? "d + at" : "t#{n}"}, #{@luts[order[n].arg]}, o#{n}, n);"
+          end
         end
+        return (out << "  }").join("\n") if direct
+
         each = values.each_with_index.map { |used, i| "d[#{s.pack ? "#{place} + #{i}" : place}] = #{call.("h#{id}_#{i}", used)};" }
         out << "    #pragma GCC ivdep\n    for (int k = 0; k < n; k++) { #{lets}#{each.join(" ")} }" << "  }"
         out.join("\n")
@@ -2146,6 +2201,10 @@ module UopGen
                            : "memory", "cc", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9");
         }
         for (int j = k; j < n; j++) u[j] = a[o[j]];
+      }
+      // the same without gathers, for places that take a division. One table to a loop, which nfcc unrolls
+      static void image_pick(uint8_t *u, const uint8_t *a, const int32_t *o, int n) {
+        for (int j = 0; j < n; j++) u[j] = a[o[j]];
       }
       #endif
 

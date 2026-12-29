@@ -377,7 +377,7 @@ bool native_owners_core_free(const Shared &sh, bool exact) {
   return true;
 }
 bool core_program_free(const Shared &sh, const std::string &name, bool native, bool exact = false, const char *site = nullptr,
-                       bool native_free = false);
+                       bool native_free = false, bool skip_mixins = false);
 bool core_first_send(const Shared &sh, const std::string &name, unsigned n, unsigned k, bool has_blk) {
   if (!g_core_first || !g_direct_static_sends || g_module_mode || !word_layout() || g_value_bytes != g_pointer_bytes) return false;
   if (k != 0 || n == 15 || has_blk) return false;
@@ -392,7 +392,8 @@ bool core_first_send(const Shared &sh, const std::string &name, unsigned n, unsi
 // of the program is never above; else also on an instance of a subclass, which has the core class's kind byte.
 // site ("Array" or "Hash"): on one the flow follows (ARRAY_ELEMS), which no `def value.name` was given: the receiver of one is
 // lost.
-bool core_program_free(const Shared &sh, const std::string &name, bool native, bool exact, const char *site, bool native_free) {
+bool core_program_free(const Shared &sh, const std::string &name, bool native, bool exact, const char *site, bool native_free,
+                       bool skip_mixins) {
   if (sh.direct_disabled || sh.dm_id >= 0 || sh.dyn_reader >= 0 || sh.dyn_writer >= 0 || g_chain_unknown_global) return false;
   // site: what is above the class, and so may give its value a method: Object, Kernel, BasicObject and the modules any of
   // them includes or prepends
@@ -451,7 +452,7 @@ bool core_program_free(const Shared &sh, const std::string &name, bool native, b
     }
     // (the runtime's Enumerable is for the program's objects: an Array, a Hash or a Range takes its builtin, also when the
     // program has a module Enumerable with the name. An Array has no Comparable.)
-    if (site && (home == "Enumerable" || home == "Comparable")) continue;
+    if ((site || skip_mixins) && (home == "Enumerable" || home == "Comparable")) continue;
     if (home.empty() || home == "?" || kCoreSuper.count(home) != 0 || home == "Kernel" || home == "Comparable" ||
         home == "Enumerable")
       return false;
@@ -565,13 +566,31 @@ void call_facts_send_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, cons
 // program or a native defines too (else the send is the builtin's as it is), on no core class
 // site: 1 for an Array, 2 for a Hash every use of which the flow follows (ARRAY_ELEMS): no method was defined on the value
 // itself, and only what is above its class can answer.
+bool exact_core_blk_builtin(const std::string &name, unsigned n) {
+  if (const SendRow *row = send_row(name, n, true); row != nullptr) {
+    const std::string_view fn(row->call.fn);
+    if (fn == "mrbbc_iter" || fn == "mrbbc_iter2" || fn == "mrbbc_reverse_each" || fn == "mrbbc_find_index_blk")
+      return true;
+  }
+  if (n == 0 && (name == "each_with_index" || name == "count" || name == "none?" || name == "delete_if" ||
+                 name == "sort" || name == "sort!" || name == "uniq" || name == "uniq!" || name == "partition" ||
+                 name == "sort_by!" || name == "each_pair" || name == "sum" || name == "bsearch" ||
+                 name == "bsearch_index" || name == "each_line"))
+    return true;
+  if (n <= 1 && (name == "inject" || name == "reduce" || name == "max_by" || name == "min_by" ||
+                 name == "each_cons" || name == "each_slice"))
+    return true;
+  return false;
+}
 bool exact_core_send(const Shared &sh, const std::string &name, unsigned n, unsigned k, bool has_blk, int site = 0) {
-  if (!g_core_first || !g_direct_static_sends || g_module_mode || k != 0 || n == 15 || has_blk) return false;
+  if (!g_core_first || !g_direct_static_sends || g_module_mode || k != 0 || n == 15) return false;
+  if (has_blk && !exact_core_blk_builtin(name, n)) return false;
   if (!mruby_builtin_name(name) || sh.top.count(name) != 0) return false;
   const bool native = sh.native_names.count(name) != 0;
   const bool native_free = native && native_owners_core_free(sh, true);
   if (native ? (!native_free && (!g_no_core_natives || g_no_sym_names)) : sh.defined.count(name) == 0) return false;
-  return core_program_free(sh, name, native && !native_free, true, site == 1 ? "Array" : site == 2 ? "Hash" : nullptr, native_free);
+  return core_program_free(sh, name, native && !native_free, true, site == 1 ? "Array" : site == 2 ? "Hash" : nullptr, native_free,
+                           has_blk);
 }
 void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name, unsigned a, unsigned n, unsigned k,
                 bool has_blk, SendMode mode = SendMode::kDirect, const std::string &sfx = "", bool closed_blk = false) {
@@ -659,6 +678,11 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
                          !stk_has_site(c) && !esc_has_site(c) && c.typed_pc != in.pc && c.recv_pc != in.pc &&
                          c.new_pc != in.pc && c.exact_arr_pc != in.pc &&
                          (c.spec_name != name || std::count(c.spec_tys.begin(), c.spec_tys.end(), kTyFlt) == 0);
+  const bool core_blk_send = mode == SendMode::kDirect && has_blk && k == 0 && n != 15 && !g_module_mode &&
+                             in.op == mrb::OP_SENDB && in.args.at(0) == a && c.vcall == nullptr &&
+                             !stk_has_site(c) && !esc_has_site(c) && c.typed_pc != in.pc && c.recv_pc != in.pc &&
+                             c.new_pc != in.pc && c.exact_arr_pc != in.pc &&
+                             (c.spec_name != name || std::count(c.spec_tys.begin(), c.spec_tys.end(), kTyFlt) == 0);
   const bool plain_send = core_send && !c.fret_meth && !c.fret_acc;
   // the builtin of a name neither the program nor a native defines, in place: nil? of any value, ~ of a small integer
   // (the word of ~v is minus the word of v)
@@ -684,7 +708,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // EXACT_CORE_SEND: the facts prove the receiver a value of a core class itself (an Array literal's, a String's, an
   // Integer), which no method of the program answers: the builtin, with no lookup. (A form the builtin's lowering refuses
   // stays the send it was.)
-  if (core_send && !c.core_first && !c.core_first_rest && ty_exact_core(c.send_fact) &&
+  if ((core_send || core_blk_send) && !c.core_first && !c.core_first_rest && ty_exact_core(c.send_fact) &&
       exact_core_send(sh, name, n, k, has_blk, c.send_site)) {
     const std::streamoff mark = static_cast<std::streamoff>(c.body.tellp());
     const bool guard = c.no_recv_guard;
@@ -1779,21 +1803,25 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       !has_blk && k == 0 && n != 15 && c.vcall == nullptr && !esc_has_site(c) && !stk_has_site(c) &&
       !c.fret_meth && !c.fret_acc && c.spec_name != name) {
     if (const int m = predicted_self_target(sh, c, name, n); m >= 0) {
+      const bool linked = g_attr_link_pick;
       const std::string done = done_label(c), found = c.fresh(), hit = c.fresh();
       emit_find_ic(c, found, c.reg(a), sym_ns_arg(sh, name), "(const long " + num(n) + ")", "(const long 0)", send_ic(sh));
       c.line("(let " + hit + " bool (eq int " + found + " (const int " + num(m) + ")))");
       c.line("(if " + hit + " (then");
+      if (linked && g_attr_link_count) c.line("(eval (call void &\"mrbbc_attr_link_count\" (const int 1)))");
       const CallArgs ca = emit_call_args(c, "vargv" + pc, c.reg(a), a, n, 0, true);
       const std::string blk = nil_block(c, "vnil" + pc);
       c.line(sret_ask(c, m, name) + method_call(sh, m, ca.argv, c.reg(a) + " " + ca.argv + " " + blk + " " + ca.argc + " " + ca.kw));
       if (!method_cannot_unwind(sh, m)) emit_unwind_check(c);
       c.line("(goto " + done + ")");
       c.line("))");
+      if (linked && g_attr_link_count) c.line("(eval (call void &\"mrbbc_attr_link_count\" (const int 0)))");
       c.no_verified = true;
       lower_send(c, sh, in, name, a, n, k, has_blk, mode, sfx + "v", closed_blk);
       c.no_verified = false;
       c.line("(label " + done + ")");
       g_verified_sites.insert({&c.irep, in.pc});
+      if (linked) g_attr_link_sites.insert({&c.irep, in.pc});
       return;
     }
   }

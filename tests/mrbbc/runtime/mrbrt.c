@@ -1459,6 +1459,10 @@ typedef char mrbbc_str_fields[offsetof(MStr, len) == 0 && offsetof(MStr, p) == 2
 /* and String#setbyte (emit_str_setbyte) reads cap, clears ascii_len and tests frozen and stack (0x22 of the flags) */
 typedef char mrbbc_str_set_fields[offsetof(MStr, cap) == sizeof(long) && offsetof(MStr, ascii_len) == 4 * sizeof(long) ? 1 : -1];
 typedef char mrbbc_str_bytes[offsetof(MStr, enc) == 3 * sizeof(long) && offsetof(MStr, sub) == 3 * sizeof(long) + 1 ? 1 : -1];
+/* WORD_LOAD: the lowered code reads a little-endian word of a String in one load, unless it was lowered with --big-endian */
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__ && !defined(MRBBC_BIG_ENDIAN)
+#error "a big-endian target: lower the program with --big-endian and define MRBBC_BIG_ENDIAN"
+#endif
 /* and the doubles of its unboxed Float items (MAry.fd, "Float items of Arrays") right after items */
 typedef char mrbbc_ary_fd_field[offsetof(MAry, fd) == 2 * sizeof(long) + sizeof(MV *) ? 1 : -1];
 void mrbbc_flt_box(MV *dst, double d) { rc_fput(dst, flt_value(d)); }
@@ -5658,13 +5662,51 @@ static int super_lookup(const MV *self, MClass *owner, int kind, const char *nam
 static int alias_supers_on;
 void mrbbc_alias_supers(void) { alias_supers_on = 1; }
 
+/* UM_PLAIN (mrbbc_define_method): the entry that define_method made of an UnboundMethod of a plain def has the def's number and,
+ * as an alias's, the class it was defined on (alias_owner); DM_UM_PLAIN in its dm_kind tells it from an alias. Whether the class
+ * has such an entry of the method: a super in it goes on after that class (CRuby's: the method is that class's own), and it is
+ * the owner a Method of it names. */
+static int um_plain_on;
+void mrbbc_um_plain(void) { um_plain_on = 1; }
+static long attr_link_counts[2];
+static void attr_link_report(void) {
+  fprintf(stderr, "attr_link: %ld predicted calls found their method, %ld did not\n", attr_link_counts[1], attr_link_counts[0]);
+}
+void mrbbc_attr_link_count(int hit) {
+  static int asked;
+  if (!asked) {
+    asked = 1;
+    if (getenv("MRBBC_ATTR_LINK_STATS") != NULL) atexit(attr_link_report);
+  }
+  attr_link_counts[hit != 0]++;
+}
+static int um_plain_entry(const MDef *d) { return d->alias_owner != NULL && !d->has_proc && d->dm_kind == DM_UM_PLAIN; }
+static int um_plain_in(MClass *c, int method, const char *name) {
+  const MDef *at = c->defs, *d;
+  MDef buf;
+  int done = 0, kind;
+  const MClass *home = owner_of(method, &kind);
+  /* (such an entry is of a module's def, on another class) */
+  if (home == NULL || home == c || !home->is_module || kind != OWNER_INSTANCE) return 0;
+  /* under the def's own name, most often; else under any */
+  d = name != NULL ? find_def(c->defs, name, &buf) : NULL;
+  if (d != NULL && d->id == method && um_plain_entry(d)) return 1;
+  while ((d = def_step(&at, &done, &buf)) != NULL) {
+    if (d->id == method && um_plain_entry(d)) return 1;
+  }
+  return 0;
+}
+
 int mrbbc_find_super(const MV *self, int method, const char *name, long argc, long kw, const MV *home) {
   int kind;
   MClass *owner = owner_of(method, &kind);
   MrbbcGCFrame *frame;
   for (frame = gc_top; frame != NULL; frame = frame->prev) {
     if (frame->base == home) {
-      if (frame->alias_owner != NULL && !(alias_supers_on && owner != NULL)) { owner = frame->alias_owner; kind = OWNER_INSTANCE; }
+      if (frame->alias_owner != NULL && (!(alias_supers_on && owner != NULL) || um_plain_in(frame->alias_owner, method, name))) {
+        owner = frame->alias_owner;
+        kind = OWNER_INSTANCE;
+      }
       break;
     }
   }
@@ -8777,7 +8819,8 @@ static int ivl_static_keys; /* (it was mrbbc_ivl_static_k's) */
  * ivar_direct_guard): a runtime laid out otherwise gives no class a family, so every guard fails. */
 #if UINTPTR_MAX > 0xffffffffu
 #define IVL_DIRECT_OK                                                                                                    \
-  (sizeof(void *) == 8 && sizeof(MV) == 8 && offsetof(MObj, cls) == 0 && offsetof(MObj, nslot) == 16 &&                 \
+  (sizeof(void *) == 8 && sizeof(MV) == 8 && offsetof(MObj, cls) == 0 && offsetof(MObj, iv) == 8 &&                     \
+   offsetof(MObj, nslot) == 16 && offsetof(MObj, hi) == 17 && offsetof(MObj, ordered) == 18 &&                          \
    offsetof(MObj, slot) == 24 && sizeof(IvSlot) == 16 && offsetof(IvSlot, val) == 0 && offsetof(MClass, ivl_fam) == 68 && \
    GC_OBJ == 5)
 #endif
@@ -9554,16 +9597,16 @@ void mrbbc_setiv_ic(const MV *self, const char *name, const MV *val, void *cell)
     return;
   }
   /* (kslot's self is an object, which has a header) */
-  if ((v = ivar_ic_slot(ic, self)) != NULL && !HDR(ptr_of(self))->frozen) {
-    ivar_ic_fill(ic, self, v);
-    rc_set_item(v, *val);
-    return;
-  }
-  /* a first set (an initialize's): the slot the cell's class names is self's too (ivar_ic_kslot) and not set yet, so the
-   * variable is added there by the layout's symbol, with no lookup of the name */
   if ((v = ivar_ic_kslot(ic, self)) != NULL && !HDR(ptr_of(self))->frozen) {
     MObj *o = obj_of(self);
     const long j = (long)((IvSlot *)(void *)v - o->slot);
+    if (!iv_unset(v)) {
+      ivar_ic_fill(ic, self, v);
+      rc_set_item(v, *val);
+      return;
+    }
+    /* a first set (an initialize's): the slot the cell's class names is self's too and not set yet, so the variable is added
+     * there, with no lookup of the name (obj_ivar_add_at asks for the symbol only of a variable without a slot) */
     if (!HDR(o)->stack && !o->ordered && o->hi <= j && o->iv == NULL) {
       o->hi = (unsigned char)(j + 1);
       GC_REMEMBER(o);
@@ -9571,7 +9614,7 @@ void mrbbc_setiv_ic(const MV *self, const char *name, const MV *val, void *cell)
       rc_push_item(&o->slot[j].val, *val);
       return;
     }
-    v = obj_ivar_add_at(self, ivl_sym(o->cls, j), j);
+    v = obj_ivar_add_at(self, -1, j);
     rc_push_item(v, *val);
     return;
   }
@@ -9711,16 +9754,16 @@ void mrbbc_setiv_ic_i(const MV *self, int sym, const MV *val, void *cell) {
     return;
   }
   /* (kslot's self is an object, which has a header) */
-  if ((v = ivar_ic_slot(ic, self)) != NULL && !HDR(ptr_of(self))->frozen) {
-    ivar_ic_fill(ic, self, v);
-    rc_set_item(v, *val);
-    return;
-  }
-  /* a first set (an initialize's): the slot the cell's class names is self's too (ivar_ic_kslot) and not set yet, so the
-   * variable is added there by the layout's symbol, with no lookup of the name */
   if ((v = ivar_ic_kslot(ic, self)) != NULL && !HDR(ptr_of(self))->frozen) {
     MObj *o = obj_of(self);
     const long j = (long)((IvSlot *)(void *)v - o->slot);
+    if (!iv_unset(v)) {
+      ivar_ic_fill(ic, self, v);
+      rc_set_item(v, *val);
+      return;
+    }
+    /* a first set (an initialize's): the slot the cell's class names is self's too and not set yet, so the variable is added
+     * there, with no lookup of the name (obj_ivar_add_at asks for the symbol only of a variable without a slot) */
     if (!HDR(o)->stack && !o->ordered && o->hi <= j && o->iv == NULL) {
       o->hi = (unsigned char)(j + 1);
       GC_REMEMBER(o);
@@ -9728,7 +9771,7 @@ void mrbbc_setiv_ic_i(const MV *self, int sym, const MV *val, void *cell) {
       rc_push_item(&o->slot[j].val, *val);
       return;
     }
-    v = obj_ivar_add_at(self, ivl_sym(o->cls, j), j);
+    v = obj_ivar_add_at(self, -1, j);
     rc_push_item(v, *val);
     return;
   }
@@ -14384,6 +14427,31 @@ void mrbbc_hash_set(MV *hash, const MV *key, const MV *value) {
   long k;
   MV roots[4];
   MrbbcGCFrame frame;
+#if MRBBC_VALUE != 16
+  /* Fast path for small non-frozen Hash with Symbol key and room to store without growing or building an index. */
+  if (tag_of(hash) == MRBBC_HASH && (key->w & 3) == 2) {
+    MHash *sh = hash_of(hash);
+    if (sh != env_hash && !HDR(sh)->frozen && sh->idx == NULL && sh->len < HASH_INDEX_MIN) {
+      MV *keys = sh->keys;
+      long n = sh->len;
+      for (k = 0; k < n; k++) {
+        if (keys[k].w == key->w) {
+          rc_set_item(&sh->vals[k], *value);
+          return;
+        }
+      }
+      if (n < sh->cap) {
+        sh->keys[n] = nil_value();
+        sh->vals[n] = nil_value();
+        rc_push_item(&sh->keys[n], *key);
+        rc_push_item(&sh->vals[n], *value);
+        sh->len = n + 1;
+        GC_REMEMBER(sh);
+        return;
+      }
+    }
+  }
+#endif
   hash_check(hash);
   if (hash_of(hash) == env_hash && !env_storing) {
     env_hash_set(hash, key, value);
@@ -16221,7 +16289,12 @@ void mrbbc_binop(int op, MV *dst, const MV *a, const MV *b) {
     /* String#== and #!= of two Strings (binop_rest's test, ahead of the others): a tokenizer's `c == "("` */
     const MStr *sa = str_of(a), *sb = str_of(b);
     long n = sa->len;
-    int eq = n == sb->len && (n == 0 || (sa->p[0] == sb->p[0] && (n == 1 || memcmp(sa->p, sb->p, (size_t)n) == 0)));
+    int eq = sa == sb || (n == sb->len && (n == 0 || (sa->p[0] == sb->p[0] && (n == 1 || memcmp(sa->p, sb->p, (size_t)n) == 0))));
+    mv_fstore(dst, bool_value(op == MRBBC_OP_EQ ? eq : !eq));
+    return;
+  }
+  if ((op == MRBBC_OP_EQ || op == MRBBC_OP_NEQ) && tag_of(a) == MRBBC_SYM && tag_of(b) == MRBBC_SYM) {
+    int eq = sym_of(a) == sym_of(b);
     mv_fstore(dst, bool_value(op == MRBBC_OP_EQ ? eq : !eq));
     return;
   }
@@ -26776,6 +26849,29 @@ void mrbbc_mod_op(MV *dst, const MV *recv, MV *argv, long argc, int op, int rid,
  * names the lowering calls as builtins without a lookup (see mrbbc_attr_dyn): a method of one of those is refused, since
  * those calls would not reach it (NULL when every name the program defines this way is known to the lowering). The value is
  * the name's Symbol. */
+/* UM_PLAIN: whether define_method on the class c of the UnboundMethod um makes a plain entry (mrbbc_um_plain: the lowering calls
+ * whatever number a lookup gives). The method is a def of the program in a module's own table (so it binds to any object, as
+ * CRuby's does; a class's is checked against the receiver at each call, mrbbc_dm_call), no alias, accessor made at run time,
+ * define_method body or native, and its module is not an ancestor of c (there CRuby's entry and an alias's differ only in
+ * where a super goes on, which the entry's mark settles; kept apart all the same). */
+static int um_plain_body(const Clo *um, MClass *c) {
+  MDef buf;
+  const MDef *d;
+  if (!um_plain_on || !um->meth || !um->munbound || um->mid < 0 || um->mid >= MRBBC_NATIVE_ID_BASE || um->mhas_proc ||
+      um->mbuiltin >= 0 || um->mowner == NULL || um->mowner_kind != OWNER_INSTANCE || !um->mowner->is_module ||
+      um->mowner == c || has_ancestor(c, um->mowner) || core_super_id(um->mid))
+    return 0;
+  d = find_def(um->mowner->defs, um->mname, &buf);
+  if (d == NULL || d->id != um->mid || d->ivar != NULL || d->has_proc) return 0;
+  if (um->malias == NULL) return d->alias_owner == NULL;
+  /* (the UnboundMethod of such an entry, given on to another class: the def again, when its module is no ancestor either) */
+  {
+    int kind;
+    MClass *home = owner_of(um->mid, &kind);
+    return um->malias == um->mowner && um_plain_entry(d) && home != NULL && home != c && !has_ancestor(c, home);
+  }
+}
+
 void mrbbc_define_method(MV *dst, const MV *self, const MV *name, const MV *body, int id, long min, long max, int flags,
                          const MV *mode, const char *shadow) {
   int singleton = flags & 1;
@@ -26829,6 +26925,19 @@ void mrbbc_define_method(MV *dst, const MV *self, const MV *name, const MV *body
   if (tag_of(&roots[0]) == MRBBC_CLS) list = singleton ? &cls_of(&roots[0])->sdefs : &cls_of(&roots[0])->defs;
   else if (singleton) list = &obj_x(obj_of(&roots[0]))->sdefs;
   else list = &object_cls()->defs;
+  if (!singleton && tag_of(&roots[0]) == MRBBC_CLS && um_plain_body(clo_of(&roots[1]), cls_of(&roots[0]))) {
+    /* UM_PLAIN: the def's own number under the new name, as an alias of it has, so a lookup of the name gives the def (the
+     * lowering calls it direct, VERIFIED_DIRECT) with no define_method body and no Method bound at each call */
+    const Clo *um = clo_of(&roots[1]);
+    d = add_def(list, s, um->mid, um->mmin, um->mmax, um->mkd | (um->mfast ? 2 : 0));
+    d->alias_owner = cls_of(&roots[0]);
+    d->dm_kind = DM_UM_PLAIN;
+    if (mode != NULL) set_def_mode(d, mode);
+    def_note(&roots[0], sym_value(intern(s)), 0);
+    rc_fput(dst, sym_value(intern(s)));
+    mrbbc_gc_leave(&frame);
+    return;
+  }
   d = add_def(list, s, id, min, max, clo_of(&roots[1])->meth ? clo_of(&roots[1])->mkd : (flags & 2) || clo_of(&roots[1])->lambda == LAMBDA_KD ? 1 : 0);
   d->has_proc = 1;
   rc_set_item(&d->proc, roots[1]);
@@ -30350,6 +30459,10 @@ void mrbbc_method_new(MV *dst, const MV *recv, const MV *name) {
       int kind;
       c->mowner = d->id >= MRBBC_ALIAS_ID_BASE && d->alias_owner == NULL ? where : owner_of(d->id, &kind);
       c->mowner_kind = d->id >= MRBBC_ALIAS_ID_BASE ? OWNER_INSTANCE : kind;
+      if (um_plain_entry(d)) { /* (UM_PLAIN: the class define_method put it on) */
+        c->mowner = d->alias_owner;
+        c->mowner_kind = OWNER_INSTANCE;
+      }
     }
     if (d->has_proc) {
       /* a define_method entry: its body is the block, and its owner the class the lookup found it in (an instance method),
@@ -30448,6 +30561,10 @@ static void unbound_method(MV *dst, const MV *from, const char *key, const MDef 
     int kind;
     c->mowner = owner_of(d->id, &kind);
     c->mowner_kind = kind;
+    if (um_plain_entry(d)) { /* (UM_PLAIN: the class define_method put it on) */
+      c->mowner = d->alias_owner;
+      c->mowner_kind = OWNER_INSTANCE;
+    }
   }
   if (c->mowner == NULL && where != NULL) { /* (a builtin by its name) */
     c->mowner = where;
@@ -31359,6 +31476,37 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
   MrbbcGCFrame frame;
   long i, original_len;
   iter_find_found = 0;
+  /* Fast path for Array#each with a plain lowered closure block: skips ~25 type/method dispatches and mrbbc_yield's
+   * inner GC frame. */
+  if (method == MRBBC_I_EACH && tag_of(recv) == MRBBC_ARY && tag_of(blk) == MRBBC_BLK && !HDR(ptr_of(recv))->multi) {
+    const Clo *c = clo_of(blk);
+    if (!c->collect && !c->spread && c->cfun == NULL && !c->meth && !c->lambda && !c->returns_here && !yield_given_on) {
+      MV r[5];
+      MrbbcGCFrame ef;
+      mrbbc_gc_enter(&ef, r, 5);
+      rc_fput(&r[0], *recv);
+      rc_fput(&r[1], *blk);
+      for (i = 0; i < ary_of(&r[0])->len; i++) {
+        core_call_name = NULL;
+        rc_fput(&r[3], clo_of(&r[1])->self);
+        rc_fput(&r[4], ary_of(&r[0])->items[i]);
+        block_param_next = nil_value();
+        mrbbc_user_yield(&r[2], &r[1], &r[3], 1);
+        if (unwind_pending) {
+          if (!frame_live(unwind_home)) {
+            int was_break = unwind_break;
+            unwind_pending = 0;
+            unwind_break = 0;
+            mrbbc_raise("LocalJumpError", was_break ? "break from proc-closure" : "unexpected return");
+          }
+          break;
+        }
+      }
+      rc_fput(dst, r[0]);
+      mrbbc_gc_leave(&ef);
+      return;
+    }
+  }
   if (lazy_value(recv)) {
     /* Enumerator::Lazy: map, select (filter), reject, filter_map and take_while add a stage; each and find (detect)
      * run it */
@@ -33264,7 +33412,17 @@ void mrbbc_array_new(MV *dst, long argc, const MV *size, const MV *val) {
   if (argc == 1 && tag_of(size) == MRBBC_ARY) {
     n = ary_of(size)->len;
     out = new_ary_value(n);
-    for (i = 0; i < n; i++) rc_push_item(&ary_of(&out)->items[ary_of(&out)->len++], ary_of(size)->items[i]);
+    {
+      MAry *da = ary_of(&out);
+      MV *items = da->items;
+      const MV *src = ary_of(size)->items;
+#if RC_COUNT_ON
+      for (i = 0; i < n; i++) rc_push_item(&items[i], src[i]);
+#else
+      if (n > 0) memcpy(items, src, (size_t)n * sizeof(MV));
+#endif
+      da->len = n;
+    }
     rc_fput(dst, out);
     return;
   }
@@ -33277,7 +33435,16 @@ void mrbbc_array_new(MV *dst, long argc, const MV *size, const MV *val) {
     out = new_ary_value(n);
     gc_unprotect(mark);
   }
-  for (i = 0; i < n; i++) rc_push_item(&ary_of(&out)->items[ary_of(&out)->len++], v);
+  {
+    MAry *da = ary_of(&out);
+    MV *items = da->items;
+#if RC_COUNT_ON
+    for (i = 0; i < n; i++) rc_push_item(&items[i], v);
+#else
+    for (i = 0; i < n; i++) items[i] = v;
+#endif
+    da->len = n;
+  }
 #if MRBBC_VALUE != 16
   /* Array.new(n, 0.0) hands its Array straight to the lowered code (its only caller), as mrbbc_ary_lit does: the lowered
    * code may store Float items of it unboxed until the runtime reads it ("Float items of Arrays", ary_flt_seen) */
@@ -42644,12 +42811,12 @@ static inline void free_owned(GCHdr *h) {
       break;
 #endif
     case GC_ARY:
-      if (!ary_inline(p)) free(((MAry *)p)->items);
-      free(((MAry *)p)->fd);
+      if (((MAry *)p)->items != NULL && !ary_inline(p)) free(((MAry *)p)->items);
+      if (((MAry *)p)->fd != NULL) free(((MAry *)p)->fd);
       break;
     case GC_HASH:
-      if (!hash_inline(p)) free(((MHash *)p)->keys); /* (and vals) */
-      free(((MHash *)p)->idx);
+      if (((MHash *)p)->keys != NULL && !hash_inline(p)) free(((MHash *)p)->keys); /* (and vals) */
+      if (((MHash *)p)->idx != NULL) free(((MHash *)p)->idx);
       break;
     case GC_BIG: free(((MBig *)p)->d); break;
     case GC_CLS:

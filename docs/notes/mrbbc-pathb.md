@@ -1970,7 +1970,9 @@ class reads `self`'s slots itself. Each class with a layout has a family number,
 below it; a body checks once at its entry that `self` is an object whose class has a number in its class's family and has
 the slots the body uses, and each site then loads or stores the slot, for the names every layout of the family has where
 the class's has them (a subclass that sets a variable of its own before `super` orders its layout otherwise). An unset
-slot reads `nil`; an unboxed Float, the first set of a variable and a frozen object take the cell's call. The runtime
+slot reads `nil`; an unboxed Float, the first set of a variable and a frozen object take the cell's call (a first set
+there is one look at the cell's slot, with no look-up of the layout's symbol: `obj_ivar_add_at` needs it only for a
+variable without a slot). The runtime
 gives a class its number only where it is laid out as the lowered code assumes and its sites find the layout's symbols
 (`mrbbc_ivl_family`), so a guard holds whatever `self` the body is run with. `ivar_direct.rb` has each case.
 An accessor in the arm of a receiver guard (`RECV_GUARD`) does the same with the receiver, whose class the guard has found:
@@ -2279,6 +2281,18 @@ inside, with a length equal to the format's size and an Integer that is no Bignu
 which are lowered as anywhere, so an error is the calls' own. The rule holds when `pack` and `bytesplice` are the core's
 (`ary_operand_core`: no method of these names on a core class, no alias, `define_method` or name made at run time that could be one;
 never in module mode); another class may have its own `bytesplice`, as only a String is stored into. Not in size builds.
+
+**A packed Integer read in place** (WORD_LOAD, `word_load`, `emit_str_word`). In `s.byteslice(at, 4).unpack1("V")` the `byteslice`, the STRING
+and the `unpack1` are three instructions in a row whose temporaries nothing else sees. Before the `byteslice`, the code reads the
+little-endian word (`v`: 2 bytes; `V`, `L<`, `l<`: 4; `Q<`, `q<`: 8) where it is and goes past the `unpack1`: neither the piece nor the
+format is made. It reads only from a String of no program class (`MStr.sub`: a subclass may have its own `byteslice`), with an
+Integer place that is wholly inside and not negative, and a length equal to the format's size; a 64-bit word that the layout does
+not hold inline (past the small range in a word layout, an unsigned one past 2^63) is left too. Anything else is left to the three
+instructions, which are lowered as anywhere, so nil for a short piece and every error are the calls' own. The rule holds when
+`byteslice` and `unpack1` are the core's (`ary_operand_core`, as for WORD_STORE; never in module mode). Not in size builds, nor
+where a word is 4 bytes. A word of 4 or 8 bytes is one load, for a little-endian target; `--big-endian` reads byte by byte, and
+`mrbrt.c` refuses to compile for a big-endian target without `MRBBC_BIG_ENDIAN`. nfld reads a relocation's three words so: its
+writers made an Array of each piece of a table before (a tenth of their time).
 
 A large file read whole can be mapped rather than read (`-DMRBBC_MAP_READS=1`, `map_reads: true` of a helper in
 scripts/nfcxx-mrbbc.rb): the String borrows the mapping, which stays until the end. Only for a program whose inputs do not change
@@ -4634,6 +4648,37 @@ removal, an alias, a `define_method`, `method_missing`) takes the ordinary send.
 the closed world's assumptions do not matter to it, and the count is apart from `direct_static_sends` (stderr:
 `verified_direct`). It saves the dispatcher's switch on a hit, not the lookup. On the Discourse world it covers 61,826
 self calls, against 2,380 sends bound direct.
+
+UM_PLAIN (`--no-um-plain` turns it off; not with `--module`): `owner.define_method(as, mod.instance_method(name))` is how
+ActiveSupport's `CodeGenerator` gives each model its attribute methods: the method is compiled once into a shared module
+and every model gets it by its UnboundMethod. The runtime used to make that a `define_method` entry (the one
+`define_method` number, a Method bound to the receiver at each call), so no lookup of the name ever gave the def's own
+number. Now, when the body is the UnboundMethod of a plain `def` that sits in a module's own table, the entry keeps the
+def's number, as an alias's does, with the owner as `alias_owner` and `DM_UM_PLAIN` in `dm_kind`
+(`mrbbc_define_method`, `um_plain_body`). What Ruby shows is the new owner's method: `Method#owner` and `name`, the
+arity, the default visibility, `method_added`, and a `super` in the body goes on after the owner (`mrbbc_find_super`
+asks `um_plain_in`). The cases kept on the old path: a class's method (it binds to its own instances only, checked at
+each call), a module that is already an ancestor of the owner, an alias, a `define_method` body, an accessor made at run
+time, a native or builtin method, a singleton target. The entry makes any method number a name's, which is what an
+`alias_method` of computed names does, so the lowering sets `singleton_alias_dyn` (every call runs whatever number its
+lookup gives, `mrbbc_user_call_kw`) and tells the runtime with `mrbbc_um_plain` at the program's start; without that
+call the runtime keeps the old path. The lowering turns it on only for a program that gives `define_method` a value as
+the body (two arguments, no literal lambda) and calls `instance_method`: a body the scan misses (a computed send) finds
+the flag unset or set by another site, and both are sound, since the flag says what the whole program's calls do.
+
+ATTR_LINK (`--attr-link=FILE`; off without the file, with `--no-um-plain` and with `--module`): VERIFIED_DIRECT's
+prediction for those shared methods. The file (`scripts/mrbbc-attr-link.rb` writes it from a `structure.sql` and the
+model directories) lists each model class with its table's columns, and the names a shared reader's and writer's body
+calls (`_read_attribute`, `_write_attribute`), which tell the shared def from another block's def of the same name. In
+a method (or its block) of a listed class that has no def of the name itself, a self call of a column (no argument) or
+of its writer (one) is predicted to be the one such def a block defines (`block_defs`: a `class_eval` or `module_eval`
+block's, which is how the recorded eval units compile the shared module). It is only a prediction: the site still asks
+the lookup and calls the def directly when the lookup gives its number, so the model's own def, a prepended or included
+module's, a redefinition, a removal or a class that never got the method take the ordinary send
+(`tests/mrbbc/lower/attr_link.rb` runs each). A wrong line costs a second lookup at that site. `--attr-link-count` makes
+each predicted call report to the runtime, which prints the hits and misses at exit under `MRBBC_ATTR_LINK_STATS`.
+Like VERIFIED_DIRECT, the sites exist only where a self call is lowered as a lookup (a program with `method_missing`,
+`--compact`, no `--no-ic`).
 
 TOP_DIRECT (`--no-top-direct` turns it off): a self call of a top-level def binds direct, as a class's own methods do
 under `direct_static_prepare`. A top-level def is Object's, so a lookup from any self finds whatever precedes Object on

@@ -1,0 +1,1 @@
+- nfld links riscv64 with `-r`, `--emit-relocs`, `-n`/`-N` and TLS descriptors (in programs).

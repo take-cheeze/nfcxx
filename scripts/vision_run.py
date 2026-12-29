@@ -266,6 +266,7 @@ class Job:
         kernels = {(): vision_host.load(self.model, 1)}
         kernels |= {(e,): vision_host.load(self.edge((e,)), 1) for e in self.window["edges"]}
         inputs, outputs, making = kernels[()].inputs, kernels[()].outputs, threading.Lock()
+        dtype = kernels[()].dtype  # float frames (gbrpf32le) stay float32 all the way
         # what goes from each frame to the next one: the last inputs and outputs. The frames are then filtered one by one
         kept = self.window["state"][0]
         state = [[np.zeros(s, np.uint8) for s in inputs[len(inputs) - kept:]], [np.empty(s, np.uint8) for s in inputs[len(inputs) - kept:]]]
@@ -273,7 +274,7 @@ class Job:
         if kept:
             kernels = {k: v.twin(threads) for k, v in kernels.items()}  # the rows of one frame at the same time
             rows, threads = threads, 1
-        size = len(_frame(outputs)[0]) // len(self.window["after"])  # of one result
+        size = len(_frame(outputs, dtype)[0]) // len(self.window["after"])  # of one result
         sync = self.window["sync"]
         counts = [len(s) for s in self.shapes] if sync else [(len(inputs) - kept - len(self.window["numbered"])) // len(self.window["frames"])]
         start, spent = time.time(), [0.0] * threads
@@ -285,10 +286,10 @@ class Job:
         room = threading.Semaphore(threads + 1)  # for what is in `ready`: the decoder is not to run ahead
         done, news = {}, threading.Condition()  # number -> result, until it is its turn
         for _ in range(threads + 2):
-            free.put(_frame(outputs))
+            free.put(_frame(outputs, dtype))
         stores, at = [], 0
         for c in counts:
-            stores.append(_Store(inputs[at:at + c]))
+            stores.append(_Store(inputs[at:at + c], dtype))
             at += c
         store = _Stores(stores) if sync else stores[0]
 
@@ -393,7 +394,7 @@ class Job:
                 d.kill()
             room.release()
             for _ in range(threads):
-                free.put(_frame(outputs))
+                free.put(_frame(outputs, dtype))
         try:
             enc.stdin.close()
         except BrokenPipeError:
@@ -416,12 +417,13 @@ class Job:
 class _Store:
     """The frames of the video that are still needed, by their numbers. The memory of the others is used again."""
 
-    def __init__(self, shapes):
+    def __init__(self, shapes, dtype=np.uint8):
+        self.dtype = dtype
         self.shapes, self.frames, self.users, self.spare, self.kept, self.lock = shapes, {}, {}, [], 0, threading.Lock()
 
     def new(self, n):
         with self.lock:
-            self.frames[n] = f = self.spare.pop() if self.spare else _frame(self.shapes)
+            self.frames[n] = f = self.spare.pop() if self.spare else _frame(self.shapes, self.dtype)
             self.users[n] = 0
         return f
 
@@ -482,13 +484,14 @@ def _without(args, names):
     return out
 
 
-def _frame(shapes):
+def _frame(shapes, dtype=np.uint8):
     """(memory for a frame as rawvideo has it, its planes)"""
-    data = np.zeros(sum(int(np.prod(s)) for s in shapes), dtype=np.uint8)
+    size = np.dtype(dtype).itemsize
+    data = np.zeros(sum(int(np.prod(s)) for s in shapes) * size, dtype=np.uint8)
     planes, at = [], 0
     for s in shapes:
-        n = int(np.prod(s))
-        planes.append(data[at:at + n].reshape(s))
+        n = int(np.prod(s)) * size
+        planes.append(data[at:at + n].view(dtype).reshape(s))
         at += n
     return memoryview(data), planes
 

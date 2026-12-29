@@ -131,6 +131,20 @@ def _owdenoise(f, o):
             f.on([p], "owdenoise", depth=min(depth, int(math.log2(min(f.size(p))))), strength=repr(strength[p > 0]))
 
 
+def _dctdnoiz(f, o):
+    """Only with a block at every place: with steps between them ffmpeg's threads start their blocks at different rows."""
+    sigma, overlap = _float(o, "sigma", 0, 0, 999), _int(o, "overlap", -1, -1, 15)
+    if _int(o, "n", 3, 3, 4) != 3:
+        raise ValueError("dctdnoiz: only blocks of 8 (n=3)")
+    if overlap not in (-1, 7):
+        raise ValueError("dctdnoiz: an overlap below 7, where what ffmpeg makes depends on the number of its threads")
+    if o.get("expr"):
+        raise ValueError("dctdnoiz: expr is not supported")
+    if f.w < 8 or f.h < 14:
+        raise ValueError("dctdnoiz needs 8 columns and 14 rows")
+    f.on([f.comps.index(c) for c in "rgb"], "dctdnoiz", sigma=repr(sigma))
+
+
 # --- v360
 
 _NAMES = {"e": "e", "equirect": "e", "c3x2": "c3x2", "c6x1": "c6x1", "c1x6": "c1x6", "flat": "flat", "rectilinear": "flat", "gnomonic": "flat", "dfisheye": "dfisheye",
@@ -258,6 +272,7 @@ FILTERS = {
     "removelogo": (("yuv420p",), ["filename/f"], one(_removelogo)),
     "nlmeans": (PLANAR, ["s", "p", "pc", "r", "rc"], one(_nlmeans)),
     "vaguedenoiser": ((*PLANAR, *YUVA, "gbrap"), ["threshold", "method", "nsteps", "percent", "planes", "type"], one(_vaguedenoiser)),
+    "dctdnoiz": (("rgb24", "bgr24", "gbrp"), ["sigma/s", "overlap", "expr/e", "n"], one(_dctdnoiz)),
     "owdenoise": ((*P4, *YUVA), ["depth", "luma_strength/ls", "chroma_strength/cs"], one(_owdenoise)),
     "v360": ((*PLANAR, *YUVA, "gbrap"), ["input", "output", "interp", "w", "h", "in_stereo", "out_stereo", "in_forder", "out_forder", "in_frot", "out_frot", "in_pad", "out_pad", "fin_pad", "fout_pad",
                                        "yaw", "pitch", "roll", "rorder", "h_fov", "v_fov", "d_fov", "h_flip", "v_flip", "d_flip", "ih_flip", "iv_flip", "in_trans", "out_trans",
