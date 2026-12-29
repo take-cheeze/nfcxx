@@ -16,6 +16,8 @@
 
 namespace edgtidy {
 
+static bool builtin_type_word(const std::string &w);
+
 static bool matches_any(const std::vector<std::string> &patterns, const std::string &text) {
   for (const std::string &p : patterns) {
     if (edg_tidy_regex_found(p.c_str(), text.c_str())) return true;
@@ -1946,6 +1948,10 @@ void check_extra_token_rules(const SourceBuffer &buf,
   const bool do_upper_lit = filter.is_enabled("readability-uppercase-literal-suffix");
   const bool do_mislead = filter.is_enabled("readability-misleading-indentation");
   const bool do_empty_catch = is_cpp && filter.is_enabled("bugprone-empty-catch");
+  const std::vector<std::string> catch_keywords =
+      option_list("bugprone-empty-catch", "IgnoreCatchWithKeywords", "@TODO;@FIXME");
+  const std::vector<std::string> catch_types =
+      option_list("bugprone-empty-catch", "AllowEmptyCatchForExceptions", "");
   const bool do_assign_if = by_token(filter, "bugprone-assignment-in-if-condition");
   const bool do_miss_comma = filter.is_enabled("bugprone-suspicious-missing-comma");
   const bool do_using_ns = is_cpp && filter.is_enabled("google-build-using-namespace");
@@ -2128,7 +2134,25 @@ void check_extra_token_rules(const SourceBuffer &buf,
     /* 13. bugprone-empty-catch: `catch (...) {}` */
     if (do_empty_catch && t.is_id("catch") && i + 1 < n && toks[i + 1].kind == EDG_TOK_LPAREN) {
       size_t rp = find_matching(toks, i + 1);
+      bool excused = false;
       if (rp != std::string::npos && rp + 2 < n &&
+          toks[rp + 1].kind == EDG_TOK_LBRACE && toks[rp + 2].kind == EDG_TOK_RBRACE) {
+        const size_t from = toks[rp + 1].offset, to = toks[rp + 2].offset;
+        const std::string body = buf.text.substr(from, to - from);
+        for (const std::string &word : catch_keywords) excused |= body.find(word) != std::string::npos;
+        /* The type the handler names, without its declarator. */
+        std::string type;
+        for (size_t k = i + 2; k < rp; ++k) {
+          if (toks[k].is_id("const") || toks[k].kind == EDG_TOK_AMP || toks[k].kind == EDG_TOK_STAR) continue;
+          if (!type.empty() && toks[k].kind == EDG_TOK_IDENTIFIER && toks[k - 1].kind != EDG_TOK_COLON_COLON) break;
+          type += toks[k].text;
+        }
+        /* Only a named type is matched, not a built-in one. */
+        for (const std::string &p : catch_types) {
+          excused |= !builtin_type_word(type) && edg_tidy_regex_found(p.c_str(), type.c_str());
+        }
+      }
+      if (!excused && rp != std::string::npos && rp + 2 < n &&
           toks[rp + 1].kind == EDG_TOK_LBRACE && toks[rp + 2].kind == EDG_TOK_RBRACE) {
         Diagnostic d{buf.path, t.line, t.col, "bugprone-empty-catch",
                      "empty catch statements hide issues; to handle exceptions appropriately, consider re-throwing, handling, or avoiding catch altogether",
@@ -2226,6 +2250,43 @@ void check_wave2_token_rules(const SourceBuffer &buf,
   const bool do_hdr_global = is_cpp && is_header_path(buf.path) && filter.is_enabled("google-global-names-in-headers");
   const bool do_str_concat = is_cpp && by_token(filter, "performance-inefficient-string-concatenation");
   const bool do_const_cast = is_cpp && filter.is_enabled("cppcoreguidelines-pro-type-const-cast");
+  const bool const_cast_strict = option_bool("cppcoreguidelines-pro-type-const-cast", "StrictMode", false);
+  const std::vector<std::string> assert_macros =
+      option_list("bugprone-assert-side-effect", "AssertMacros", "assert,NSAssert,NSCAssert");
+  const std::vector<std::string> assert_ignored =
+      option_list("bugprone-assert-side-effect", "IgnoredFunctions", "__builtin_expect");
+  const bool assert_calls = option_bool("bugprone-assert-side-effect", "CheckFunctionCalls", false);
+  /* `#define mine(x) assert(x)`: a use is reported as the assert it expands to. */
+  std::unordered_map<std::string, std::string> assert_wrappers;
+  if (do_assert_se) {
+    const std::string &text = buf.text;
+    for (size_t at = 0; (at = text.find("define ", at)) != std::string::npos; ++at) {
+      const size_t open = text.find_first_of("(\n", at + 7);
+      const size_t close = open == std::string::npos ? open : text.find(')', open);
+      if (close == std::string::npos || text[open] != '(') continue;
+      const std::string name = text.substr(at + 7, open - at - 7);
+      const size_t from = text.find_first_not_of(" \t\\\n", close + 1);
+      const size_t to = from == std::string::npos ? from : text.find_first_of("( \t\n", from);
+      if (to != std::string::npos && name.find(' ') == std::string::npos &&
+          names_any(assert_macros, text.substr(from, to - from))) {
+        assert_wrappers[name] = text.substr(from, to - from);
+      }
+    }
+  }
+  std::unordered_set<std::string> const_members;
+  if (do_assert_se && assert_calls) {
+    /* `name(...) const` */
+    for (size_t i = 0; i + 2 < toks.size(); ++i) {
+      if (toks[i].kind != EDG_TOK_IDENTIFIER || toks[i + 1].kind != EDG_TOK_LPAREN) continue;
+      int depth = 0;
+      size_t j = i + 1;
+      for (; j < toks.size() && toks[j].kind != EDG_TOK_SEMI && toks[j].kind != EDG_TOK_LBRACE; ++j) {
+        if (toks[j].kind == EDG_TOK_LPAREN) ++depth;
+        else if (toks[j].kind == EDG_TOK_RPAREN && --depth == 0) break;
+      }
+      if (j + 1 < toks.size() && depth == 0 && toks[j + 1].is_id("const")) const_members.insert(toks[i].text);
+    }
+  }
   const bool do_reinterp = is_cpp && filter.is_enabled("cppcoreguidelines-pro-type-reinterpret-cast");
   const bool do_no_malloc = is_cpp && filter.is_enabled("cppcoreguidelines-no-malloc");
   std::vector<std::string> allocations, reallocations, deallocations;
@@ -2313,9 +2374,16 @@ void check_wave2_token_rules(const SourceBuffer &buf,
     }
 
     /* 1. cppcoreguidelines-pro-type-const-cast */
-    if (do_const_cast && t.is_id("const_cast")) {
+    /* Without StrictMode, only a cast away from const: one whose target says
+       `const` adds it. */
+    bool adds_const = false;
+    if (do_const_cast && !const_cast_strict && t.is_id("const_cast")) {
+      for (size_t k = i + 1; k < n && toks[k].kind != EDG_TOK_LPAREN; ++k) adds_const |= toks[k].is_id("const");
+    }
+    if (do_const_cast && t.is_id("const_cast") && !adds_const) {
       out.push_back({buf.path, t.line, t.col, "cppcoreguidelines-pro-type-const-cast",
-                     "do not use const_cast", {}, false});
+                     const_cast_strict ? "do not use const_cast" : "do not use const_cast to remove const qualifier",
+                     {}, false});
     }
 
     /* 2. cppcoreguidelines-pro-type-reinterpret-cast */
@@ -2349,15 +2417,27 @@ void check_wave2_token_rules(const SourceBuffer &buf,
       }
     }
 
-    /* 5. bugprone-assert-side-effect: `assert(expr)` containing `++`, `--`, or `=` */
-    if (do_assert_se && t.is_id("assert") && i + 1 < n && toks[i + 1].kind == EDG_TOK_LPAREN) {
+    /* 5. bugprone-assert-side-effect: an assert whose condition writes, or
+       calls what may with CheckFunctionCalls. */
+    if (do_assert_se && t.kind == EDG_TOK_IDENTIFIER && i + 1 < n && toks[i + 1].kind == EDG_TOK_LPAREN &&
+        (names_any(assert_macros, t.text) || assert_wrappers.count(t.text)) && !(i > 0 && toks[i - 1].is_id("define"))) {
       size_t rp = find_matching(toks, i + 1);
       if (rp != std::string::npos) {
         for (size_t k = i + 2; k < rp; ++k) {
-          if (toks[k].kind == EDG_TOK_PLUS_PLUS || toks[k].kind == EDG_TOK_MINUS_MINUS ||
-              toks[k].kind == EDG_TOK_ASSIGN || toks[k].kind == EDG_TOK_ASSIGN_OP) {
+          bool effect = toks[k].kind == EDG_TOK_PLUS_PLUS || toks[k].kind == EDG_TOK_MINUS_MINUS ||
+                        toks[k].kind == EDG_TOK_ASSIGN || toks[k].kind == EDG_TOK_ASSIGN_OP ||
+                        toks[k].is_id("new") || toks[k].is_id("delete") || toks[k].is_id("throw");
+          if (!effect && assert_calls && toks[k].kind == EDG_TOK_IDENTIFIER && k + 1 < rp &&
+              toks[k + 1].kind == EDG_TOK_LPAREN && !toks[k].is_id("sizeof") &&
+              !names_any(assert_ignored, toks[k].text)) {
+            /* A member function declared `const` changes nothing. */
+            const bool member = toks[k - 1].kind == EDG_TOK_DOT || toks[k - 1].kind == EDG_TOK_ARROW;
+            effect = !member || !const_members.count(toks[k].text);
+          }
+          if (effect) {
             out.push_back({buf.path, t.line, t.col, "bugprone-assert-side-effect",
-                           "found assert() with side effect", {}, false});
+                           "side effect in " + (assert_wrappers.count(t.text) ? assert_wrappers[t.text] : t.text) +
+                               "() condition discarded in release builds", {}, false});
             break;
           }
         }
@@ -2626,6 +2706,10 @@ void check_wave3_rules(const SourceBuffer &buf,
   const bool do_reserved = filter.is_enabled("bugprone-reserved-identifier");
   const bool do_stand_empty = is_cpp && by_token(filter, "bugprone-standalone-empty");
   const bool do_susp_strcmp = filter.is_enabled("bugprone-suspicious-string-compare");
+  const bool compare_implicit = option_bool("bugprone-suspicious-string-compare", "WarnOnImplicitComparison", true);
+  const bool compare_not = option_bool("bugprone-suspicious-string-compare", "WarnOnLogicalNotComparison", false);
+  const std::vector<std::string> compare_like =
+      option_list("bugprone-suspicious-string-compare", "StringCompareLikeFunctions", "");
   const bool do_term_cont = filter.is_enabled("bugprone-terminating-continue");
   const bool do_throw_miss = is_cpp && by_token(filter, "bugprone-throw-keyword-missing");
   const bool do_avoid_bind = is_cpp && filter.is_enabled("modernize-avoid-bind");
@@ -2825,15 +2909,42 @@ void check_wave3_rules(const SourceBuffer &buf,
                      "ignoring the result of 'empty()', did you mean 'clear()'?", {}, false});
     }
 
-    /* 14. bugprone-suspicious-string-compare: `if (strcmp(a, b))` without `== 0` / `!= 0` */
-    if (do_susp_strcmp && (t.is_id("strcmp") || t.is_id("strncmp") || t.is_id("strcasecmp")) &&
-        i >= 2 && toks[i - 1].kind == EDG_TOK_LPAREN && toks[i - 2].is_id("if") &&
-        i + 1 < n && toks[i + 1].kind == EDG_TOK_LPAREN) {
-      size_t rp = find_matching(toks, i + 1);
-      if (rp != std::string::npos && rp + 1 < n && toks[rp + 1].kind == EDG_TOK_RPAREN) {
-        out.push_back({buf.path, t.line, t.col, "bugprone-suspicious-string-compare",
-                       "function '" + t.text + "' is called without explicitly comparing result",
-                       {}, false});
+    /* 14. bugprone-suspicious-string-compare: a comparison function's result
+       tested as a truth value, or compared to what it need not return. */
+    if (do_susp_strcmp && t.kind == EDG_TOK_IDENTIFIER && i > 0 && i + 1 < n && toks[i + 1].kind == EDG_TOK_LPAREN &&
+        (t.text == "strcmp" || t.text == "strncmp" || t.text == "strcasecmp" || t.text == "strncasecmp" ||
+         t.text == "memcmp" || t.text == "wcscmp" || names_any(compare_like, t.text))) {
+      const size_t rp = find_matching(toks, i + 1);
+      size_t s = i;
+      if (s > 1 && toks[s - 1].kind == EDG_TOK_COLON_COLON) s -= toks[s - 2].is_id("std") ? 2 : 1;
+      if (rp != std::string::npos && rp + 2 < n && s > 1) {
+        const auto say = [&](const Tok &at, const char *how) {
+          out.push_back({buf.path, at.line, at.col, "bugprone-suspicious-string-compare",
+                         "function '" + t.text + "' " + how, {}, false});
+        };
+        const auto nonzero = [&](size_t k) {
+          if (toks[k].text == "-") ++k;
+          const std::string &v = toks[k].text;
+          return !v.empty() && isdigit(static_cast<unsigned char>(v[0])) && v.find_first_of("123456789") != std::string::npos;
+        };
+        const auto comparison = [&](size_t k) {
+          const std::string &v = toks[k].text;
+          return v == "==" || v == "!=" || v == "<" || v == ">" || v == "<=" || v == ">=";
+        };
+        const auto joins = [&](size_t k) {
+          return toks[k].text == "&&" || toks[k].text == "||" || toks[k].text == "?";
+        };
+        const Tok &before = toks[s - 1];
+        const bool negated = before.text == "!";
+        if (comparison(rp + 1) && nonzero(rp + 2)) {
+          say(toks[s], "is compared to a suspicious constant");
+        } else if (negated) {
+          if (compare_not) say(toks[s], "is compared using logical not operator");
+        } else if (compare_implicit && (toks[rp + 1].kind == EDG_TOK_RPAREN || joins(rp + 1)) &&
+                   (joins(s - 1) || (before.kind == EDG_TOK_LPAREN &&
+                                     (toks[s - 2].is_id("if") || toks[s - 2].is_id("while"))))) {
+          say(toks[s], "is called without explicitly comparing result");
+        }
       }
     }
 
@@ -3997,6 +4108,8 @@ void check_wave5_rules(const SourceBuffer &buf,
   const bool do_setjmp = is_cpp && filter.is_enabled("cert-err52-cpp");
   const bool do_std_ns = is_cpp && filter.is_enabled("cert-dcl58-cpp");
   const bool do_coro = is_cpp && filter.is_enabled("cppcoreguidelines-avoid-capturing-lambda-coroutines");
+  const bool explicit_object_ok =
+      option_bool("cppcoreguidelines-avoid-capturing-lambda-coroutines", "AllowExplicitObjectParameters", false);
   const bool do_ns_comment = is_cpp && filter.is_enabled("google-readability-namespace-comments");
   const bool do_gtest = is_cpp && filter.is_enabled("google-readability-avoid-underscore-in-googletest-name");
 
@@ -4554,6 +4667,12 @@ void check_wave5_rules(const SourceBuffer &buf,
 
     if (do_coro && is_lambda_intro(i) && kind(i + 1) != EDG_TOK_RBRACKET) {
       size_t body = lambda_body(i);
+      /* `(this auto self, ...)` keeps the closure alive. */
+      if (explicit_object_ok) {
+        for (size_t j = i + 1; body != std::string::npos && j < body; ++j) {
+          if (id(j, "this") && kind(j - 1) == EDG_TOK_LPAREN) body = std::string::npos;
+        }
+      }
       size_t end = body == std::string::npos ? body : find_matching(toks, body);
       for (size_t j = body + 1; end != std::string::npos && j < end; ++j) {
         if (is_lambda_intro(j)) {

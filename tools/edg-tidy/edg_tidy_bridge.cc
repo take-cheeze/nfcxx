@@ -1424,7 +1424,9 @@ static void tidy_check_wave6_operation(an_expr_node_ptr expr) {
       op == eok_psubtract_assign) {
     tidy_report(&expr->position, "cppcoreguidelines-pro-bounds-pointer-arithmetic", arith);
   } else if (on_pointer && (op == eok_pre_incr || op == eok_post_incr ||
-                            op == eok_pre_decr || op == eok_post_decr)) {
+                            op == eok_pre_decr || op == eok_post_decr) &&
+             !edg_tidy_option_bool("cppcoreguidelines-pro-bounds-pointer-arithmetic",
+                                   "AllowIncrementDecrementOperators", FALSE)) {
     tidy_report(&expr->position, "cppcoreguidelines-pro-bounds-pointer-arithmetic", arith);
   } else if (op == eok_subscript) {
     an_expr_node_ptr base = tidy_as_written(ops);
@@ -1471,10 +1473,19 @@ static void tidy_check_wave6_operation(an_expr_node_ptr expr) {
                 "static member accessed through instance");
   }
 
-  if (op == eok_derived_class_cast) {
+  if (op == eok_derived_class_cast && ops != NULL && ops->type != NULL && expr->type != NULL) {
     /* tier2_checks.cc keeps this only where the source says static_cast. */
-    tidy_report(&expr->expr_range.start, "cppcoreguidelines-pro-type-static-cast-downcast",
-                "do not use static_cast to downcast from a base to a derived class; use dynamic_cast instead");
+    a_type_ptr source = skip_typerefs(ops->type);
+    if (source->kind == tk_pointer) source = skip_typerefs(source->variant.pointer.type);
+    const a_boolean polymorphic = is_class_struct_union_type(source) &&
+        source->variant.class_struct_union.any_virtual_functions_including_in_base_classes;
+    if (polymorphic) {
+      tidy_report(&expr->expr_range.start, "cppcoreguidelines-pro-type-static-cast-downcast",
+                  "do not use static_cast to downcast from a base to a derived class; use dynamic_cast instead");
+    } else if (edg_tidy_option_bool("cppcoreguidelines-pro-type-static-cast-downcast", "StrictMode", TRUE)) {
+      tidy_report(&expr->expr_range.start, "cppcoreguidelines-pro-type-static-cast-downcast",
+                  "do not use static_cast to downcast from a base to a derived class");
+    }
   }
 }
 

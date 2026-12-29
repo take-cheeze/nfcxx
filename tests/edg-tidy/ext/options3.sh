@@ -1465,3 +1465,600 @@ options3_case "qauto.cpp 2" readability-qualified-auto qauto.cpp "-std=c++17" '{
 21:8: 'auto p' can be declared as 'const auto *p' [readability-qualified-auto]
 9:3: 'auto a' can be declared as 'auto *a' [readability-qualified-auto]
 XEOF
+cat > "$TMP/options3/dataptr.cpp" <<'XEOF'
+
+
+
+#include <string>
+#include <vector>
+namespace my { struct C { char* data(); char& operator[](int); }; }
+void f(std::string s, std::vector<int> v, my::C c) {
+  auto a = &s[0];
+  auto b = &v[0];
+  auto d = &c[0];
+}
+XEOF
+options3_case "dataptr.cpp 0" readability-container-data-pointer dataptr.cpp "-std=c++17" '{CheckOptions: {}}' <<'XEOF'
+10:12: 'data' should be used for accessing the data pointer instead of taking the address of the 0-th element [readability-container-data-pointer]
+8:12: 'data' should be used for accessing the data pointer instead of taking the address of the 0-th element [readability-container-data-pointer]
+9:12: 'data' should be used for accessing the data pointer instead of taking the address of the 0-th element [readability-container-data-pointer]
+XEOF
+options3_case "dataptr.cpp 1" readability-container-data-pointer dataptr.cpp "-std=c++17" '{CheckOptions: {readability-container-data-pointer.IgnoredContainers: '"'"'::std::vector'"'"'}}' <<'XEOF'
+10:12: 'data' should be used for accessing the data pointer instead of taking the address of the 0-th element [readability-container-data-pointer]
+8:12: 'data' should be used for accessing the data pointer instead of taking the address of the 0-th element [readability-container-data-pointer]
+XEOF
+options3_case "dataptr.cpp 2" readability-container-data-pointer dataptr.cpp "-std=c++17" '{CheckOptions: {readability-container-data-pointer.IgnoredContainers: '"'"'::my::.*;^::std::basic_string$'"'"'}}' <<'XEOF'
+9:12: 'data' should be used for accessing the data pointer instead of taking the address of the 0-th element [readability-container-data-pointer]
+XEOF
+cat > "$TMP/options3/globals2.cpp" <<'XEOF'
+
+
+static int a;
+namespace { int b; namespace { int c; } }
+int d;
+struct S { static int f; };
+thread_local static int h;
+XEOF
+options3_case "globals2.cpp 0" cppcoreguidelines-avoid-non-const-global-variables globals2.cpp "-std=c++17" '{CheckOptions: {}}' <<'XEOF'
+3:12: variable 'a' is non-const and globally accessible, consider making it const [cppcoreguidelines-avoid-non-const-global-variables]
+4:17: variable 'b' is non-const and globally accessible, consider making it const [cppcoreguidelines-avoid-non-const-global-variables]
+4:36: variable 'c' is non-const and globally accessible, consider making it const [cppcoreguidelines-avoid-non-const-global-variables]
+5:5: variable 'd' is non-const and globally accessible, consider making it const [cppcoreguidelines-avoid-non-const-global-variables]
+7:25: variable 'h' is non-const and globally accessible, consider making it const [cppcoreguidelines-avoid-non-const-global-variables]
+XEOF
+options3_case "globals2.cpp 1" cppcoreguidelines-avoid-non-const-global-variables globals2.cpp "-std=c++17" '{CheckOptions: {cppcoreguidelines-avoid-non-const-global-variables.AllowInternalLinkage: '"'"'true'"'"'}}' <<'XEOF'
+5:5: variable 'd' is non-const and globally accessible, consider making it const [cppcoreguidelines-avoid-non-const-global-variables]
+XEOF
+cat > "$TMP/options3/idlen.cpp" <<'XEOF'
+
+
+
+
+struct P { int a, b; };
+void f(P p) {
+  auto [q, w] = p;
+  auto [_, zz] = p;
+  int x = q + w;
+}
+void g(int n) { int y = n; }
+XEOF
+options3_case "idlen.cpp 0" readability-identifier-length idlen.cpp "-std=c++17" '{CheckOptions: {}}' <<'XEOF'
+11:21: variable name 'y' is too short, expected at least 3 characters [readability-identifier-length]
+6:10: parameter name 'p' is too short, expected at least 3 characters [readability-identifier-length]
+7:12: binding variable name 'w' is too short, expected at least 2 characters [readability-identifier-length]
+7:9: binding variable name 'q' is too short, expected at least 2 characters [readability-identifier-length]
+9:7: variable name 'x' is too short, expected at least 3 characters [readability-identifier-length]
+XEOF
+options3_case "idlen.cpp 1" readability-identifier-length idlen.cpp "-std=c++17" '{CheckOptions: {readability-identifier-length.MinimumBindingNameLength: '"'"'3'"'"'}}' <<'XEOF'
+11:21: variable name 'y' is too short, expected at least 3 characters [readability-identifier-length]
+6:10: parameter name 'p' is too short, expected at least 3 characters [readability-identifier-length]
+7:12: binding variable name 'w' is too short, expected at least 3 characters [readability-identifier-length]
+7:9: binding variable name 'q' is too short, expected at least 3 characters [readability-identifier-length]
+8:12: binding variable name 'zz' is too short, expected at least 3 characters [readability-identifier-length]
+9:7: variable name 'x' is too short, expected at least 3 characters [readability-identifier-length]
+XEOF
+options3_case "idlen.cpp 2" readability-identifier-length idlen.cpp "-std=c++17" '{CheckOptions: {readability-identifier-length.IgnoredBindingNames: '"'"'^q$'"'"'}}' <<'XEOF'
+11:21: variable name 'y' is too short, expected at least 3 characters [readability-identifier-length]
+6:10: parameter name 'p' is too short, expected at least 3 characters [readability-identifier-length]
+7:12: binding variable name 'w' is too short, expected at least 2 characters [readability-identifier-length]
+8:9: binding variable name '_' is too short, expected at least 2 characters [readability-identifier-length]
+9:7: variable name 'x' is too short, expected at least 3 characters [readability-identifier-length]
+XEOF
+cat > "$TMP/options3/mt.cpp" <<'XEOF'
+
+
+extern "C" { int rand(); char* getenv(const char*); void exit(int); int sigprocmask(int, const void*, void*); char* asctime(const void*); void* fopen(const char*, const char*); int argp_help(); int* localtime(const long*); char* basename(char*); void endutxent(); int getc_unlocked(void*); }
+void f() { rand(); getenv("x"); exit(1); sigprocmask(0,0,0); asctime(0); fopen("a","r"); argp_help(); localtime(0); basename(0); endutxent(); getc_unlocked(0); }
+XEOF
+options3_case "mt.cpp 0" concurrency-mt-unsafe mt.cpp "-std=c++17" '{CheckOptions: {}}' <<'XEOF'
+4:103: function is not thread safe [concurrency-mt-unsafe]
+4:117: function is not thread safe [concurrency-mt-unsafe]
+4:12: function is not thread safe [concurrency-mt-unsafe]
+4:130: function is not thread safe [concurrency-mt-unsafe]
+4:143: function is not thread safe [concurrency-mt-unsafe]
+4:20: function is not thread safe [concurrency-mt-unsafe]
+4:33: function is not thread safe [concurrency-mt-unsafe]
+4:42: function is not thread safe [concurrency-mt-unsafe]
+4:62: function is not thread safe [concurrency-mt-unsafe]
+4:90: function is not thread safe [concurrency-mt-unsafe]
+XEOF
+options3_case "mt.cpp 1" concurrency-mt-unsafe mt.cpp "-std=c++17" '{CheckOptions: {concurrency-mt-unsafe.FunctionSet: '"'"'posix'"'"'}}' <<'XEOF'
+4:103: function is not thread safe [concurrency-mt-unsafe]
+4:117: function is not thread safe [concurrency-mt-unsafe]
+4:12: function is not thread safe [concurrency-mt-unsafe]
+4:130: function is not thread safe [concurrency-mt-unsafe]
+4:143: function is not thread safe [concurrency-mt-unsafe]
+4:20: function is not thread safe [concurrency-mt-unsafe]
+4:62: function is not thread safe [concurrency-mt-unsafe]
+XEOF
+options3_case "mt.cpp 2" concurrency-mt-unsafe mt.cpp "-std=c++17" '{CheckOptions: {concurrency-mt-unsafe.FunctionSet: '"'"'glibc'"'"'}}' <<'XEOF'
+4:103: function is not thread safe [concurrency-mt-unsafe]
+4:130: function is not thread safe [concurrency-mt-unsafe]
+4:33: function is not thread safe [concurrency-mt-unsafe]
+4:42: function is not thread safe [concurrency-mt-unsafe]
+4:62: function is not thread safe [concurrency-mt-unsafe]
+4:90: function is not thread safe [concurrency-mt-unsafe]
+XEOF
+cat > "$TMP/options3/rawstr.cpp" <<'XEOF'
+
+
+const char* a = "a\"b";
+const char* b = "\\\\\\";
+const char* c = "\\d+\\.\\d+";
+const char* d = "say \"hi\" and \"bye\" and \"x\"";
+const char* e = "\"";
+XEOF
+options3_case "rawstr.cpp 0" modernize-raw-string-literal rawstr.cpp "-std=c++17" '{CheckOptions: {}}' <<'XEOF'
+4:17: escaped string literal can be written as a raw string literal [modernize-raw-string-literal]
+5:17: escaped string literal can be written as a raw string literal [modernize-raw-string-literal]
+6:17: escaped string literal can be written as a raw string literal [modernize-raw-string-literal]
+XEOF
+options3_case "rawstr.cpp 1" modernize-raw-string-literal rawstr.cpp "-std=c++17" '{CheckOptions: {modernize-raw-string-literal.ReplaceShorterLiterals: '"'"'true'"'"'}}' <<'XEOF'
+3:17: escaped string literal can be written as a raw string literal [modernize-raw-string-literal]
+4:17: escaped string literal can be written as a raw string literal [modernize-raw-string-literal]
+5:17: escaped string literal can be written as a raw string literal [modernize-raw-string-literal]
+6:17: escaped string literal can be written as a raw string literal [modernize-raw-string-literal]
+7:17: escaped string literal can be written as a raw string literal [modernize-raw-string-literal]
+XEOF
+cat > "$TMP/options3/reset.cpp" <<'XEOF'
+
+
+
+#include <memory>
+struct R { void reset(); };
+namespace my { template <class T> struct Ptr { void reset(T* p = nullptr); T* operator->() const; T& operator*() const; }; }
+void f(std::unique_ptr<R> a, std::shared_ptr<R> b, my::Ptr<R> c) {
+  a.reset();
+  b.reset();
+  c.reset();
+  a->reset();
+  c->reset();
+}
+XEOF
+options3_case "reset.cpp 0" readability-ambiguous-smartptr-reset-call reset.cpp "-std=c++17" '{CheckOptions: {}}' <<'XEOF'
+11:3: ambiguous call to 'reset()' on a pointee of a smart pointer, prefer more explicit approach [readability-ambiguous-smartptr-reset-call]
+8:3: ambiguous call to 'reset()' on a smart pointer with pointee that also has a 'reset()' method, prefer more explicit approach [readability-ambiguous-smartptr-reset-call]
+9:3: ambiguous call to 'reset()' on a smart pointer with pointee that also has a 'reset()' method, prefer more explicit approach [readability-ambiguous-smartptr-reset-call]
+XEOF
+options3_case "reset.cpp 1" readability-ambiguous-smartptr-reset-call reset.cpp "-std=c++17" '{CheckOptions: {readability-ambiguous-smartptr-reset-call.SmartPointers: '"'"'::my::Ptr'"'"'}}' <<'XEOF'
+10:3: ambiguous call to 'reset()' on a smart pointer with pointee that also has a 'reset()' method, prefer more explicit approach [readability-ambiguous-smartptr-reset-call]
+12:3: ambiguous call to 'reset()' on a pointee of a smart pointer, prefer more explicit approach [readability-ambiguous-smartptr-reset-call]
+XEOF
+options3_case "reset.cpp 2" readability-ambiguous-smartptr-reset-call reset.cpp "-std=c++17" '{CheckOptions: {readability-ambiguous-smartptr-reset-call.SmartPointers: '"'"'::std::unique_ptr'"'"'}}' <<'XEOF'
+11:3: ambiguous call to 'reset()' on a pointee of a smart pointer, prefer more explicit approach [readability-ambiguous-smartptr-reset-call]
+8:3: ambiguous call to 'reset()' on a smart pointer with pointee that also has a 'reset()' method, prefer more explicit approach [readability-ambiguous-smartptr-reset-call]
+XEOF
+cat > "$TMP/options3/sizeempty.cpp" <<'XEOF'
+
+
+
+#include <array>
+#include <vector>
+namespace my { struct C { int size() const; bool empty() const; bool operator==(const C&) const; C(); }; }
+void f(std::vector<int> v, my::C c, std::array<int, 3> a) {
+  if (v == std::vector<int>()) {}
+
+
+  if (c.size() == 0) {}
+  if (a.size() == 0) {}
+  if (a == std::array<int, 3>()) {}
+}
+XEOF
+options3_case "sizeempty.cpp 0" readability-container-size-empty sizeempty.cpp "-std=c++17" '{CheckOptions: {}}' <<'XEOF'
+11:7: the 'empty' method should be used to check for emptiness instead of 'size' [readability-container-size-empty]
+12:7: the 'empty' method should be used to check for emptiness instead of 'size' [readability-container-size-empty]
+8:7: the 'empty' method should be used to check for emptiness instead of comparing to an empty object [readability-container-size-empty]
+XEOF
+options3_case "sizeempty.cpp 1" readability-container-size-empty sizeempty.cpp "-std=c++17" '{CheckOptions: {readability-container-size-empty.ExcludedComparisonTypes: '"'"'::my::C'"'"'}}' <<'XEOF'
+11:7: the 'empty' method should be used to check for emptiness instead of 'size' [readability-container-size-empty]
+12:7: the 'empty' method should be used to check for emptiness instead of 'size' [readability-container-size-empty]
+13:7: the 'empty' method should be used to check for emptiness instead of comparing to an empty object [readability-container-size-empty]
+8:7: the 'empty' method should be used to check for emptiness instead of comparing to an empty object [readability-container-size-empty]
+XEOF
+options3_case "sizeempty.cpp 2" readability-container-size-empty sizeempty.cpp "-std=c++17" '{CheckOptions: {readability-container-size-empty.ExcludedComparisonTypes: '"'"''"'"'}}' <<'XEOF'
+11:7: the 'empty' method should be used to check for emptiness instead of 'size' [readability-container-size-empty]
+12:7: the 'empty' method should be used to check for emptiness instead of 'size' [readability-container-size-empty]
+13:7: the 'empty' method should be used to check for emptiness instead of comparing to an empty object [readability-container-size-empty]
+8:7: the 'empty' method should be used to check for emptiness instead of comparing to an empty object [readability-container-size-empty]
+XEOF
+cat > "$TMP/options3/staticacc.cpp" <<'XEOF'
+
+
+namespace a { namespace b { struct S { static int x; struct T { static void f(); }; }; } }
+struct G { static int y; };
+void g(a::b::S s, a::b::S::T t, G h) {
+  s.x = 1;
+  t.f();
+  h.y = 2;
+}
+XEOF
+options3_case "staticacc.cpp 0" readability-static-accessed-through-instance staticacc.cpp "-std=c++17" '{CheckOptions: {}}' <<'XEOF'
+6:3: static member accessed through instance [readability-static-accessed-through-instance]
+7:3: static member accessed through instance [readability-static-accessed-through-instance]
+8:3: static member accessed through instance [readability-static-accessed-through-instance]
+XEOF
+options3_case "staticacc.cpp 1" readability-static-accessed-through-instance staticacc.cpp "-std=c++17" '{CheckOptions: {readability-static-accessed-through-instance.NameSpecifierNestingThreshold: '"'"'0'"'"'}}' <<'XEOF'
+6:3: static member accessed through instance [readability-static-accessed-through-instance]
+7:3: static member accessed through instance [readability-static-accessed-through-instance]
+8:3: static member accessed through instance [readability-static-accessed-through-instance]
+XEOF
+options3_case "staticacc.cpp 2" readability-static-accessed-through-instance staticacc.cpp "-std=c++17" '{CheckOptions: {readability-static-accessed-through-instance.NameSpecifierNestingThreshold: '"'"'1'"'"'}}' <<'XEOF'
+6:3: static member accessed through instance [readability-static-accessed-through-instance]
+7:3: static member accessed through instance [readability-static-accessed-through-instance]
+8:3: static member accessed through instance [readability-static-accessed-through-instance]
+XEOF
+cat > "$TMP/options3/strinit.cpp" <<'XEOF'
+
+
+
+#include <string>
+#include <string_view>
+namespace my { struct Str { Str(); Str(const char*); }; }
+void f() {
+  std::string a = "";
+
+
+  my::Str c = "";
+  std::string d("");
+  my::Str e("");
+}
+XEOF
+options3_case "strinit.cpp 0" readability-redundant-string-init strinit.cpp "-std=c++17" '{CheckOptions: {}}' <<'XEOF'
+12:15: redundant string initialization [readability-redundant-string-init]
+8:15: redundant string initialization [readability-redundant-string-init]
+XEOF
+options3_case "strinit.cpp 1" readability-redundant-string-init strinit.cpp "-std=c++17" '{CheckOptions: {readability-redundant-string-init.StringNames: '"'"'::my::Str'"'"'}}' <<'XEOF'
+11:11: redundant string initialization [readability-redundant-string-init]
+13:11: redundant string initialization [readability-redundant-string-init]
+XEOF
+options3_case "strinit.cpp 2" readability-redundant-string-init strinit.cpp "-std=c++17" '{CheckOptions: {readability-redundant-string-init.StringNames: '"'"'::std::basic_string'"'"'}}' <<'XEOF'
+12:15: redundant string initialization [readability-redundant-string-init]
+8:15: redundant string initialization [readability-redundant-string-init]
+XEOF
+cat > "$TMP/options3/subscript.cpp" <<'XEOF'
+
+
+
+#include <string>
+#include <vector>
+namespace my { struct Buf { char* data(); char& operator[](int); }; }
+void f(std::string s, std::vector<int> v, my::Buf b) {
+  s.data()[0] = 'a';
+  v.data()[0] = 1;
+  b.data()[0] = 'a';
+}
+XEOF
+options3_case "subscript.cpp 0" readability-simplify-subscript-expr subscript.cpp "-std=c++17" '{CheckOptions: {}}' <<'XEOF'
+8:5: accessing an element of the container does not require a call to 'data()'; did you mean to use 'operator[]'? [readability-simplify-subscript-expr]
+9:5: accessing an element of the container does not require a call to 'data()'; did you mean to use 'operator[]'? [readability-simplify-subscript-expr]
+XEOF
+options3_case "subscript.cpp 1" readability-simplify-subscript-expr subscript.cpp "-std=c++17" '{CheckOptions: {readability-simplify-subscript-expr.Types: '"'"'::my::Buf'"'"'}}' <<'XEOF'
+10:5: accessing an element of the container does not require a call to 'data()'; did you mean to use 'operator[]'? [readability-simplify-subscript-expr]
+XEOF
+options3_case "subscript.cpp 2" readability-simplify-subscript-expr subscript.cpp "-std=c++17" '{CheckOptions: {readability-simplify-subscript-expr.Types: '"'"'::std::vector'"'"'}}' <<'XEOF'
+9:5: accessing an element of the container does not require a call to 'data()'; did you mean to use 'operator[]'? [readability-simplify-subscript-expr]
+XEOF
+cat > "$TMP/options3/todo.cpp" <<'XEOF'
+
+
+// TODO: x
+// TODO(bob): y
+// TODO - z
+// TODO: b/12345 - w
+// todo: q
+// TODO : sp
+// FIXME: f
+int a;
+XEOF
+options3_case "todo.cpp 0" google-readability-todo todo.cpp "-std=c++17" '{CheckOptions: {}}' <<'XEOF'
+3:1: missing username/bug in TODO [google-readability-todo]
+5:1: missing username/bug in TODO [google-readability-todo]
+8:1: missing username/bug in TODO [google-readability-todo]
+XEOF
+options3_case "todo.cpp 1" google-readability-todo todo.cpp "-std=c++17" '{CheckOptions: {google-readability-todo.Style: '"'"'Parentheses'"'"'}}' <<'XEOF'
+3:1: missing username/bug in TODO [google-readability-todo]
+5:1: missing username/bug in TODO [google-readability-todo]
+8:1: missing username/bug in TODO [google-readability-todo]
+XEOF
+cat > "$TMP/options3/argc.cpp" <<'XEOF'
+
+
+struct T { T(); int a; };
+void f(bool flag, T value);
+void g() {
+  f(true, T(/*x*/));
+
+  f(/*flag=*/true, T());
+}
+XEOF
+options3_case "argc.cpp 0" bugprone-argument-comment argc.cpp "-std=c++17" '{CheckOptions: {}}' <<'XEOF'
+XEOF
+options3_case "argc.cpp 1" bugprone-argument-comment argc.cpp "-std=c++17" '{CheckOptions: {bugprone-argument-comment.CommentBoolLiterals: '"'"'true'"'"'}}' <<'XEOF'
+6:5: argument comment missing for literal argument 'flag' [bugprone-argument-comment]
+XEOF
+cat > "$TMP/options3/assert.cpp" <<'XEOF'
+
+
+
+
+#include <cassert>
+#define my_assert(x) assert(x)
+int bump(); struct S { int m(); int c() const; };
+void f(int i, S s) {
+  assert(i++);
+  my_assert(i = 2);
+  assert(bump());
+  assert(s.m());
+  assert(s.c());
+}
+XEOF
+options3_case "assert.cpp 0" bugprone-assert-side-effect assert.cpp "-std=c++17" '{CheckOptions: {}}' <<'XEOF'
+10:3: side effect in assert() condition discarded in release builds [bugprone-assert-side-effect]
+9:3: side effect in assert() condition discarded in release builds [bugprone-assert-side-effect]
+XEOF
+options3_case "assert.cpp 1" bugprone-assert-side-effect assert.cpp "-std=c++17" '{CheckOptions: {bugprone-assert-side-effect.AssertMacros: '"'"'my_assert,assert'"'"'}}' <<'XEOF'
+10:3: side effect in assert() condition discarded in release builds [bugprone-assert-side-effect]
+9:3: side effect in assert() condition discarded in release builds [bugprone-assert-side-effect]
+XEOF
+options3_case "assert.cpp 2" bugprone-assert-side-effect assert.cpp "-std=c++17" '{CheckOptions: {bugprone-assert-side-effect.CheckFunctionCalls: '"'"'true'"'"'}}' <<'XEOF'
+10:3: side effect in assert() condition discarded in release builds [bugprone-assert-side-effect]
+11:3: side effect in assert() condition discarded in release builds [bugprone-assert-side-effect]
+12:3: side effect in assert() condition discarded in release builds [bugprone-assert-side-effect]
+9:3: side effect in assert() condition discarded in release builds [bugprone-assert-side-effect]
+XEOF
+options3_case "assert.cpp 3" bugprone-assert-side-effect assert.cpp "-std=c++17" '{CheckOptions: {bugprone-assert-side-effect.IgnoredFunctions: '"'"'bump'"'"'}}' <<'XEOF'
+10:3: side effect in assert() condition discarded in release builds [bugprone-assert-side-effect]
+9:3: side effect in assert() condition discarded in release builds [bugprone-assert-side-effect]
+XEOF
+cat > "$TMP/options3/constcast.cpp" <<'XEOF'
+
+
+
+
+struct B { virtual ~B(); }; struct D : B {}; struct B2 {}; struct D2 : B2 {};
+void f(const int* p, int* q, B* b, B2* b2) {
+  int* a = const_cast<int*>(p);
+  const int* c = const_cast<const int*>(q);
+  D* d = static_cast<D*>(b);
+  D2* e = static_cast<D2*>(b2);
+}
+XEOF
+options3_case "constcast.cpp 0" cppcoreguidelines-pro-type-const-cast,cppcoreguidelines-pro-type-static-cast-downcast constcast.cpp "-std=c++17" '{CheckOptions: {}}' <<'XEOF'
+10:11: do not use static_cast to downcast from a base to a derived class [cppcoreguidelines-pro-type-static-cast-downcast]
+7:12: do not use const_cast to remove const qualifier [cppcoreguidelines-pro-type-const-cast]
+9:10: do not use static_cast to downcast from a base to a derived class; use dynamic_cast instead [cppcoreguidelines-pro-type-static-cast-downcast]
+XEOF
+options3_case "constcast.cpp 1" cppcoreguidelines-pro-type-const-cast,cppcoreguidelines-pro-type-static-cast-downcast constcast.cpp "-std=c++17" '{CheckOptions: {cppcoreguidelines-pro-type-const-cast.StrictMode: '"'"'true'"'"'}}' <<'XEOF'
+10:11: do not use static_cast to downcast from a base to a derived class [cppcoreguidelines-pro-type-static-cast-downcast]
+7:12: do not use const_cast [cppcoreguidelines-pro-type-const-cast]
+8:18: do not use const_cast [cppcoreguidelines-pro-type-const-cast]
+9:10: do not use static_cast to downcast from a base to a derived class; use dynamic_cast instead [cppcoreguidelines-pro-type-static-cast-downcast]
+XEOF
+options3_case "constcast.cpp 2" cppcoreguidelines-pro-type-const-cast,cppcoreguidelines-pro-type-static-cast-downcast constcast.cpp "-std=c++17" '{CheckOptions: {cppcoreguidelines-pro-type-static-cast-downcast.StrictMode: '"'"'false'"'"'}}' <<'XEOF'
+7:12: do not use const_cast to remove const qualifier [cppcoreguidelines-pro-type-const-cast]
+9:10: do not use static_cast to downcast from a base to a derived class; use dynamic_cast instead [cppcoreguidelines-pro-type-static-cast-downcast]
+XEOF
+cat > "$TMP/options3/emptyc.cpp" <<'XEOF'
+
+
+
+namespace ns { struct E {}; } struct MyErr {}; struct Other {};
+void g();
+void f() {
+  try { g(); } catch (const ns::E&) {}
+  try { g(); } catch (MyErr) {}
+  try { g(); } catch (Other) {
+    // TODO later
+  }
+  try { g(); } catch (Other) {
+    // @SKIP
+  }
+}
+XEOF
+options3_case "emptyc.cpp 0" bugprone-empty-catch emptyc.cpp "-std=c++17" '{CheckOptions: {}}' <<'XEOF'
+12:16: empty catch statements hide issues; to handle exceptions appropriately, consider re-throwing, handling, or avoiding catch altogether [bugprone-empty-catch]
+7:16: empty catch statements hide issues; to handle exceptions appropriately, consider re-throwing, handling, or avoiding catch altogether [bugprone-empty-catch]
+8:16: empty catch statements hide issues; to handle exceptions appropriately, consider re-throwing, handling, or avoiding catch altogether [bugprone-empty-catch]
+9:16: empty catch statements hide issues; to handle exceptions appropriately, consider re-throwing, handling, or avoiding catch altogether [bugprone-empty-catch]
+XEOF
+options3_case "emptyc.cpp 1" bugprone-empty-catch emptyc.cpp "-std=c++17" '{CheckOptions: {bugprone-empty-catch.IgnoreCatchWithKeywords: '"'"'@SKIP'"'"'}}' <<'XEOF'
+7:16: empty catch statements hide issues; to handle exceptions appropriately, consider re-throwing, handling, or avoiding catch altogether [bugprone-empty-catch]
+8:16: empty catch statements hide issues; to handle exceptions appropriately, consider re-throwing, handling, or avoiding catch altogether [bugprone-empty-catch]
+9:16: empty catch statements hide issues; to handle exceptions appropriately, consider re-throwing, handling, or avoiding catch altogether [bugprone-empty-catch]
+XEOF
+options3_case "emptyc.cpp 2" bugprone-empty-catch emptyc.cpp "-std=c++17" '{CheckOptions: {bugprone-empty-catch.AllowEmptyCatchForExceptions: '"'"'ns::E;^My'"'"'}}' <<'XEOF'
+12:16: empty catch statements hide issues; to handle exceptions appropriately, consider re-throwing, handling, or avoiding catch altogether [bugprone-empty-catch]
+9:16: empty catch statements hide issues; to handle exceptions appropriately, consider re-throwing, handling, or avoiding catch altogether [bugprone-empty-catch]
+XEOF
+cat > "$TMP/options3/forward.cpp" <<'XEOF'
+
+
+#include <utility>
+namespace my { template <class T> T&& fwd(T& t); }
+template <class T> void sink(T&&);
+template <class T> void f(T&& t) { sink(my::fwd<T>(t)); }
+template <class T> void g(T&& t) { sink(std::forward<T>(t)); }
+template <class T> void h(T&& t) {}
+XEOF
+options3_case "forward.cpp 0" cppcoreguidelines-missing-std-forward forward.cpp "-std=c++17" '{CheckOptions: {}}' <<'XEOF'
+6:31: forwarding reference parameter 't' is never forwarded inside the function body [cppcoreguidelines-missing-std-forward]
+8:31: forwarding reference parameter 't' is never forwarded inside the function body [cppcoreguidelines-missing-std-forward]
+XEOF
+options3_case "forward.cpp 1" cppcoreguidelines-missing-std-forward forward.cpp "-std=c++17" '{CheckOptions: {cppcoreguidelines-missing-std-forward.ForwardFunction: '"'"'::my::fwd'"'"'}}' <<'XEOF'
+7:31: forwarding reference parameter 't' is never forwarded inside the function body [cppcoreguidelines-missing-std-forward]
+8:31: forwarding reference parameter 't' is never forwarded inside the function body [cppcoreguidelines-missing-std-forward]
+XEOF
+cat > "$TMP/options3/implbool.cpp" <<'XEOF'
+
+
+
+void take(bool); void takei(int);
+void f(int a, bool b) {
+  if (a && b) {}
+  bool c = a || b;
+  take(!a);
+  takei(b && b);
+  int d = b;
+  take(a);
+  unsigned u = false;
+}
+XEOF
+options3_case "implbool.cpp 0" readability-implicit-bool-conversion implbool.cpp "-std=c++17" '{CheckOptions: {}}' <<'XEOF'
+10:11: implicit conversion 'bool' -> 'int' [readability-implicit-bool-conversion]
+11:8: implicit conversion 'int' -> 'bool' [readability-implicit-bool-conversion]
+12:16: implicit conversion 'bool' -> 'unsigned int' [readability-implicit-bool-conversion]
+6:7: implicit conversion 'int' -> 'bool' [readability-implicit-bool-conversion]
+7:12: implicit conversion 'int' -> 'bool' [readability-implicit-bool-conversion]
+8:9: implicit conversion 'int' -> 'bool' [readability-implicit-bool-conversion]
+9:9: implicit conversion 'bool' -> 'int' [readability-implicit-bool-conversion]
+XEOF
+options3_case "implbool.cpp 1" readability-implicit-bool-conversion implbool.cpp "-std=c++17" '{CheckOptions: {readability-implicit-bool-conversion.AllowLogicalOperatorConversion: '"'"'true'"'"'}}' <<'XEOF'
+10:11: implicit conversion 'bool' -> 'int' [readability-implicit-bool-conversion]
+11:8: implicit conversion 'int' -> 'bool' [readability-implicit-bool-conversion]
+12:16: implicit conversion 'bool' -> 'unsigned int' [readability-implicit-bool-conversion]
+6:7: implicit conversion 'int' -> 'bool' [readability-implicit-bool-conversion]
+7:12: implicit conversion 'int' -> 'bool' [readability-implicit-bool-conversion]
+8:9: implicit conversion 'int' -> 'bool' [readability-implicit-bool-conversion]
+9:9: implicit conversion 'bool' -> 'int' [readability-implicit-bool-conversion]
+XEOF
+options3_case "implbool.cpp 2" readability-implicit-bool-conversion implbool.cpp "-std=c++17" '{CheckOptions: {readability-implicit-bool-conversion.UseUpperCaseLiteralSuffix: '"'"'true'"'"'}}' <<'XEOF'
+10:11: implicit conversion 'bool' -> 'int' [readability-implicit-bool-conversion]
+11:8: implicit conversion 'int' -> 'bool' [readability-implicit-bool-conversion]
+12:16: implicit conversion 'bool' -> 'unsigned int' [readability-implicit-bool-conversion]
+6:7: implicit conversion 'int' -> 'bool' [readability-implicit-bool-conversion]
+7:12: implicit conversion 'int' -> 'bool' [readability-implicit-bool-conversion]
+8:9: implicit conversion 'int' -> 'bool' [readability-implicit-bool-conversion]
+9:9: implicit conversion 'bool' -> 'int' [readability-implicit-bool-conversion]
+XEOF
+cat > "$TMP/options3/lam.cpp" <<'XEOF'
+
+
+
+#include <coroutine>
+struct Task { struct promise_type { Task get_return_object(); std::suspend_never initial_suspend(); std::suspend_never final_suspend() noexcept; void return_void(); void unhandled_exception(); }; };
+void f(int x) {
+  auto a = [x]() -> Task { co_return; };
+  auto b = [x](this auto) -> Task { co_return; };
+}
+XEOF
+options3_case "lam.cpp 0" cppcoreguidelines-avoid-capturing-lambda-coroutines lam.cpp "-std=c++23" '{CheckOptions: {}}' <<'XEOF'
+7:12: coroutine lambda may cause use-after-free, avoid captures or ensure lambda closure object has guaranteed lifetime [cppcoreguidelines-avoid-capturing-lambda-coroutines]
+8:12: coroutine lambda may cause use-after-free, avoid captures or ensure lambda closure object has guaranteed lifetime [cppcoreguidelines-avoid-capturing-lambda-coroutines]
+XEOF
+options3_case "lam.cpp 1" cppcoreguidelines-avoid-capturing-lambda-coroutines lam.cpp "-std=c++23" '{CheckOptions: {cppcoreguidelines-avoid-capturing-lambda-coroutines.AllowExplicitObjectParameters: '"'"'true'"'"'}}' <<'XEOF'
+7:12: coroutine lambda may cause use-after-free, avoid captures or ensure lambda closure object has guaranteed lifetime [cppcoreguidelines-avoid-capturing-lambda-coroutines]
+XEOF
+cat > "$TMP/options3/ptrarith.cpp" <<'XEOF'
+
+
+void f(int* p) {
+  p++; --p; p += 1; int x = p[2]; int* q = p + 1;
+}
+XEOF
+options3_case "ptrarith.cpp 0" cppcoreguidelines-pro-bounds-pointer-arithmetic ptrarith.cpp "-std=c++17" '{CheckOptions: {}}' <<'XEOF'
+4:15: do not use pointer arithmetic [cppcoreguidelines-pro-bounds-pointer-arithmetic]
+4:29: do not use pointer arithmetic [cppcoreguidelines-pro-bounds-pointer-arithmetic]
+4:46: do not use pointer arithmetic [cppcoreguidelines-pro-bounds-pointer-arithmetic]
+4:4: do not use pointer arithmetic [cppcoreguidelines-pro-bounds-pointer-arithmetic]
+4:8: do not use pointer arithmetic [cppcoreguidelines-pro-bounds-pointer-arithmetic]
+XEOF
+options3_case "ptrarith.cpp 1" cppcoreguidelines-pro-bounds-pointer-arithmetic ptrarith.cpp "-std=c++17" '{CheckOptions: {cppcoreguidelines-pro-bounds-pointer-arithmetic.AllowIncrementDecrementOperators: '"'"'true'"'"'}}' <<'XEOF'
+4:15: do not use pointer arithmetic [cppcoreguidelines-pro-bounds-pointer-arithmetic]
+4:29: do not use pointer arithmetic [cppcoreguidelines-pro-bounds-pointer-arithmetic]
+4:46: do not use pointer arithmetic [cppcoreguidelines-pro-bounds-pointer-arithmetic]
+XEOF
+cat > "$TMP/options3/rvref.cpp" <<'XEOF'
+
+
+
+
+
+
+#include <utility>
+#include <string>
+namespace my { template <class T> T&& yield(T& t); }
+struct P { std::string a, b; };
+void take(std::string);
+void f(P&& p) { take(std::move(p.a)); }
+void g(std::string&&) {}
+template <class T> struct V { void h(T&& t) {} void i(std::string&& s) {} };
+void j(std::string&& s) { take(my::yield(s)); }
+void k(std::string&& s) { take(std::move(s)); }
+std::string l(std::string&& s) { return s; }
+XEOF
+options3_case "rvref.cpp 0" cppcoreguidelines-rvalue-reference-param-not-moved rvref.cpp "-std=c++17" '{CheckOptions: {}}' <<'XEOF'
+12:12: rvalue reference parameter 'p' is never moved from inside the function body [cppcoreguidelines-rvalue-reference-param-not-moved]
+13:21: rvalue reference parameter '' is never moved from inside the function body [cppcoreguidelines-rvalue-reference-param-not-moved]
+14:42: rvalue reference parameter 't' is never moved from inside the function body [cppcoreguidelines-rvalue-reference-param-not-moved]
+14:69: rvalue reference parameter 's' is never moved from inside the function body [cppcoreguidelines-rvalue-reference-param-not-moved]
+15:22: rvalue reference parameter 's' is never moved from inside the function body [cppcoreguidelines-rvalue-reference-param-not-moved]
+17:29: rvalue reference parameter 's' is never moved from inside the function body [cppcoreguidelines-rvalue-reference-param-not-moved]
+XEOF
+options3_case "rvref.cpp 1" cppcoreguidelines-rvalue-reference-param-not-moved rvref.cpp "-std=c++17" '{CheckOptions: {cppcoreguidelines-rvalue-reference-param-not-moved.AllowPartialMove: '"'"'true'"'"'}}' <<'XEOF'
+13:21: rvalue reference parameter '' is never moved from inside the function body [cppcoreguidelines-rvalue-reference-param-not-moved]
+14:42: rvalue reference parameter 't' is never moved from inside the function body [cppcoreguidelines-rvalue-reference-param-not-moved]
+14:69: rvalue reference parameter 's' is never moved from inside the function body [cppcoreguidelines-rvalue-reference-param-not-moved]
+15:22: rvalue reference parameter 's' is never moved from inside the function body [cppcoreguidelines-rvalue-reference-param-not-moved]
+17:29: rvalue reference parameter 's' is never moved from inside the function body [cppcoreguidelines-rvalue-reference-param-not-moved]
+XEOF
+options3_case "rvref.cpp 2" cppcoreguidelines-rvalue-reference-param-not-moved rvref.cpp "-std=c++17" '{CheckOptions: {cppcoreguidelines-rvalue-reference-param-not-moved.IgnoreUnnamedParams: '"'"'true'"'"'}}' <<'XEOF'
+12:12: rvalue reference parameter 'p' is never moved from inside the function body [cppcoreguidelines-rvalue-reference-param-not-moved]
+14:42: rvalue reference parameter 't' is never moved from inside the function body [cppcoreguidelines-rvalue-reference-param-not-moved]
+14:69: rvalue reference parameter 's' is never moved from inside the function body [cppcoreguidelines-rvalue-reference-param-not-moved]
+15:22: rvalue reference parameter 's' is never moved from inside the function body [cppcoreguidelines-rvalue-reference-param-not-moved]
+17:29: rvalue reference parameter 's' is never moved from inside the function body [cppcoreguidelines-rvalue-reference-param-not-moved]
+XEOF
+options3_case "rvref.cpp 3" cppcoreguidelines-rvalue-reference-param-not-moved rvref.cpp "-std=c++17" '{CheckOptions: {cppcoreguidelines-rvalue-reference-param-not-moved.IgnoreNonDeducedTemplateTypes: '"'"'true'"'"'}}' <<'XEOF'
+12:12: rvalue reference parameter 'p' is never moved from inside the function body [cppcoreguidelines-rvalue-reference-param-not-moved]
+13:21: rvalue reference parameter '' is never moved from inside the function body [cppcoreguidelines-rvalue-reference-param-not-moved]
+14:69: rvalue reference parameter 's' is never moved from inside the function body [cppcoreguidelines-rvalue-reference-param-not-moved]
+15:22: rvalue reference parameter 's' is never moved from inside the function body [cppcoreguidelines-rvalue-reference-param-not-moved]
+17:29: rvalue reference parameter 's' is never moved from inside the function body [cppcoreguidelines-rvalue-reference-param-not-moved]
+XEOF
+options3_case "rvref.cpp 4" cppcoreguidelines-rvalue-reference-param-not-moved rvref.cpp "-std=c++17" '{CheckOptions: {cppcoreguidelines-rvalue-reference-param-not-moved.MoveFunction: '"'"'::my::yield'"'"'}}' <<'XEOF'
+12:12: rvalue reference parameter 'p' is never moved from inside the function body [cppcoreguidelines-rvalue-reference-param-not-moved]
+13:21: rvalue reference parameter '' is never moved from inside the function body [cppcoreguidelines-rvalue-reference-param-not-moved]
+14:42: rvalue reference parameter 't' is never moved from inside the function body [cppcoreguidelines-rvalue-reference-param-not-moved]
+14:69: rvalue reference parameter 's' is never moved from inside the function body [cppcoreguidelines-rvalue-reference-param-not-moved]
+16:22: rvalue reference parameter 's' is never moved from inside the function body [cppcoreguidelines-rvalue-reference-param-not-moved]
+17:29: rvalue reference parameter 's' is never moved from inside the function body [cppcoreguidelines-rvalue-reference-param-not-moved]
+XEOF
+options3_case "rvref.cpp 5" cppcoreguidelines-rvalue-reference-param-not-moved rvref.cpp "-std=c++17" '{CheckOptions: {cppcoreguidelines-rvalue-reference-param-not-moved.AllowImplicitMove: '"'"'true'"'"'}}' <<'XEOF'
+12:12: rvalue reference parameter 'p' is never moved from inside the function body [cppcoreguidelines-rvalue-reference-param-not-moved]
+13:21: rvalue reference parameter '' is never moved from inside the function body [cppcoreguidelines-rvalue-reference-param-not-moved]
+14:42: rvalue reference parameter 't' is never moved from inside the function body [cppcoreguidelines-rvalue-reference-param-not-moved]
+14:69: rvalue reference parameter 's' is never moved from inside the function body [cppcoreguidelines-rvalue-reference-param-not-moved]
+15:22: rvalue reference parameter 's' is never moved from inside the function body [cppcoreguidelines-rvalue-reference-param-not-moved]
+XEOF
+cat > "$TMP/options3/strcmpx.cpp" <<'XEOF'
+
+
+
+
+#include <cstring>
+int my_cmp(const char*, const char*);
+void f(const char* a) {
+  if (strcmp(a, "x")) {}
+  if (!strcmp(a, "x")) {}
+  if (strcmp(a, "x") == 1) {}
+  if (my_cmp(a, "x")) {}
+  if (strcmp(a, "x") != 0) {}
+}
+XEOF
+options3_case "strcmpx.cpp 0" bugprone-suspicious-string-compare strcmpx.cpp "-std=c++17" '{CheckOptions: {}}' <<'XEOF'
+10:7: function 'strcmp' is compared to a suspicious constant [bugprone-suspicious-string-compare]
+8:7: function 'strcmp' is called without explicitly comparing result [bugprone-suspicious-string-compare]
+XEOF
+options3_case "strcmpx.cpp 1" bugprone-suspicious-string-compare strcmpx.cpp "-std=c++17" '{CheckOptions: {bugprone-suspicious-string-compare.WarnOnImplicitComparison: '"'"'false'"'"'}}' <<'XEOF'
+10:7: function 'strcmp' is compared to a suspicious constant [bugprone-suspicious-string-compare]
+XEOF
+options3_case "strcmpx.cpp 2" bugprone-suspicious-string-compare strcmpx.cpp "-std=c++17" '{CheckOptions: {bugprone-suspicious-string-compare.WarnOnLogicalNotComparison: '"'"'true'"'"'}}' <<'XEOF'
+10:7: function 'strcmp' is compared to a suspicious constant [bugprone-suspicious-string-compare]
+8:7: function 'strcmp' is called without explicitly comparing result [bugprone-suspicious-string-compare]
+9:8: function 'strcmp' is compared using logical not operator [bugprone-suspicious-string-compare]
+XEOF
+options3_case "strcmpx.cpp 3" bugprone-suspicious-string-compare strcmpx.cpp "-std=c++17" '{CheckOptions: {bugprone-suspicious-string-compare.StringCompareLikeFunctions: '"'"'my_cmp'"'"'}}' <<'XEOF'
+10:7: function 'strcmp' is compared to a suspicious constant [bugprone-suspicious-string-compare]
+11:7: function 'my_cmp' is called without explicitly comparing result [bugprone-suspicious-string-compare]
+8:7: function 'strcmp' is called without explicitly comparing result [bugprone-suspicious-string-compare]
+XEOF
