@@ -10,6 +10,9 @@
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <sys/random.h>
+#endif
 #endif
 #if !(defined(__unix__) || defined(__APPLE__)) && defined(__has_include)
 #if __has_include(<unistd.h>) /* isatty, for the host's files: a newlib that is no __unix__ (a bare board, the PSP) has it there */
@@ -1784,7 +1787,8 @@ static long sym_static_find(const char *name) {
   if (name == sel_name && name != NULL) return sel_idx;
   if (symtab_sorted == NULL) return -1;
 #ifndef MRBBC_NO_SYM_CACHE
-  SymStaticCache *e = &sym_static_cache[((uintptr_t)name >> 3) & (SYM_STATIC_CACHE_SIZE - 1)];
+  /* the names of a program's table are packed, so neighbours share all but the low address bits */
+  SymStaticCache *e = &sym_static_cache[((uintptr_t)name ^ (uintptr_t)name >> 12) & (SYM_STATIC_CACHE_SIZE - 1)];
   if (e->name == name && e->idx >= 0 && e->idx < symtab_n) {
     const char *at = sym_at_hot(e->idx);
     if (at[0] == name[0] && strcmp(at, name) == 0) return e->idx;
@@ -1793,8 +1797,16 @@ static long sym_static_find(const char *name) {
 #if SYM_TEXT_CACHE
   while (name[n] != '\0' && n < sizeof sym_text_cache[0].key) h = h * 33 + (unsigned char)name[n++];
   h = (h ^ h >> 12) & 4095;
-  if (n < sizeof sym_text_cache[0].key && sym_text_cache[h].at != 0 && memcmp(sym_text_cache[h].key, name, n + 1) == 0)
-    return (long)sym_text_cache[h].at - 2;
+  if (n < sizeof sym_text_cache[0].key && sym_text_cache[h].at != 0 && memcmp(sym_text_cache[h].key, name, n + 1) == 0) {
+    const long at = (long)sym_text_cache[h].at - 2;
+#ifndef MRBBC_NO_SYM_CACHE
+    if (at >= 0) { /* back into the address cache, which another name may have taken */
+      e->name = name;
+      e->idx = at;
+    }
+#endif
+    return at;
+  }
 #endif
   head = symtab_runs && symtab_n > MRBBC_SYMTAB_HEAD ? MRBBC_SYMTAB_HEAD : symtab_n;
   k = sym_run_find(name, 0, head);
@@ -37997,11 +38009,22 @@ static MV b64_decode(const char *p, long len, int mode) {
 
 static void sr_fill_bytes(unsigned char *buf, size_t n) {
   size_t got = 0;
+#if defined(__linux__)
+  /* one system call, where a stdio read of /dev/urandom opens the file and fills a buffer of 4 KiB each time */
+  while (got < n) {
+    const ssize_t r = getrandom(buf + got, n - got, 0);
+    if (r > 0) got += (size_t)r;
+    else if (r == 0 || errno != EINTR) break;
+  }
+#endif
 #if defined(__unix__) || defined(__APPLE__)
-  FILE *f = fopen("/dev/urandom", "rb");
-  if (f != NULL) {
-    got = fread(buf, 1, n, f);
-    fclose(f);
+  if (got < n) {
+    FILE *f = fopen("/dev/urandom", "rb");
+    if (f != NULL) {
+      setvbuf(f, NULL, _IONBF, 0);
+      got += fread(buf + got, 1, n - got, f);
+      fclose(f);
+    }
   }
 #endif
   while (got < n) {
