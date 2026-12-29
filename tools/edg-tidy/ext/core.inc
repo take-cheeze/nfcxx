@@ -944,15 +944,32 @@ static void core_dropped_value(an_expr_node_ptr e) {
   if (ret->kind == tk_void) return;
   const std::string name = core_listed_name(r);
   const char *msg = "the value returned by this function should not be disregarded; neglecting it may lead to errors";
+  const char *check = "bugprone-unused-return-value";
   a_boolean unused = kUnused.count(name) != 0;
-  if (!unused && (ret->kind == tk_class || ret->kind == tk_struct || ret->kind == tk_integer)) {
+  if (edg_tidy_option(check, "CheckedFunctions") != NULL) {
+    unused = tidy_matches_any(tidy_option_items(check, "CheckedFunctions", ""), tidy_qualified_name(&r->source_corresp));
+  }
+  if (edg_tidy_option(check, "CheckedReturnTypes") != NULL) {
+    if (!unused && (ret->kind == tk_class || ret->kind == tk_struct || ret->kind == tk_integer)) {
+      unused = tidy_matches_any(tidy_option_items(check, "CheckedReturnTypes", ""),
+                                tidy_qualified_name(&ret->source_corresp));
+    }
+  } else if (!unused && (ret->kind == tk_class || ret->kind == tk_struct || ret->kind == tk_integer)) {
     const char *tn = tidy_name(&ret->source_corresp);
     unused = tn != NULL && (strcmp(tn, "error_code") == 0 || strcmp(tn, "error_condition") == 0 ||
                             strcmp(tn, "errc") == 0 || strcmp(tn, "expected") == 0);
   }
   a_source_position *pos = e->expr_range.start.seq != 0 ? &e->expr_range.start : &e->position;
+  if (unused && voided && edg_tidy_option_bool(check, "AllowCastToVoid", FALSE)) unused = FALSE;
   if (unused) tidy_report(pos, "bugprone-unused-return-value", msg);
-  if (!voided && kErr33.count(name) != 0) tidy_report(pos, "cert-err33-c", msg);
+  a_boolean err33 = kErr33.count(name) != 0;
+  if (edg_tidy_option("cert-err33-c", "CheckedFunctions") != NULL) {
+    err33 = tidy_matches_any(tidy_option_items("cert-err33-c", "CheckedFunctions", ""),
+                             tidy_qualified_name(&r->source_corresp));
+  }
+  if (err33 && (!voided || !edg_tidy_option_bool("cert-err33-c", "AllowCastToVoid", TRUE))) {
+    tidy_report(pos, "cert-err33-c", msg);
+  }
 }
 
 static void core_statement(a_statement_ptr s) {

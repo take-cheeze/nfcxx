@@ -679,6 +679,15 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
          d.check == "modernize-use-override") && at >= 2 && code.compare(at - 2, 2, "::") == 0) {
       continue;
     }
+    /* A written `virtual` gives way to the specifier. */
+    if (d.check == "modernize-use-override") {
+      const size_t s = start_of_declaration(code, at, false);
+      static const std::regex word("\\bvirtual\\b");
+      const size_t said = d.message.find("annotate this function with ");
+      if (said != std::string::npos && at > s && std::regex_search(code.substr(s, at - s), word)) {
+        d.message = "prefer using " + d.message.substr(said + 28) + " instead of 'virtual'";
+      }
+    }
     if (d.check == "misc-const-correctness") {
       /* One a macro declares is placed at the macro's name, which is where
          clang-tidy reports it: what precedes it may be another invocation. */

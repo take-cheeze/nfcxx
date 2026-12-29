@@ -229,6 +229,30 @@ static void push_sem_diag(int check_kind, const char *check_name,
   d->entity_name = entity_name ? strdup(entity_name) : NULL;
 }
 
+/* The `;`-separated items of an option, or of `def` when it is not set. */
+static std::vector<std::string> tidy_option_items(const char *check, const char *name, const char *def) {
+  const char *set = edg_tidy_option(check, name);
+  const std::string list = set != NULL ? set : def;
+  std::vector<std::string> out;
+  for (size_t at = 0; at <= list.size();) {
+    size_t end = list.find(';', at);
+    if (end == std::string::npos) end = list.size();
+    size_t a = at, b = end;
+    while (a < b && isspace((unsigned char)list[a])) ++a;
+    while (b > a && isspace((unsigned char)list[b - 1])) --b;
+    if (b > a) out.push_back(list.substr(a, b - a));
+    at = end + 1;
+  }
+  return out;
+}
+
+static a_boolean tidy_matches_any(const std::vector<std::string> &patterns, const std::string &text) {
+  for (const std::string &p : patterns) {
+    if (edg_tidy_regex_found(p.c_str(), text.c_str())) return TRUE;
+  }
+  return FALSE;
+}
+
 /* The name to push a finding of `check` under, when its alias has options of its
    own: tier2_checks.cc reads the mark. */
 static const char *tidy_split_name(const char *check, a_boolean mine, const char *alias, a_boolean theirs) {
@@ -1912,6 +1936,25 @@ static void tidy_ctor_hooks(a_dynamic_init_ptr d) {
   }
 }
 
+/* `::outer::inner::name`, as the options' regexes are written. */
+static std::string tidy_qualified_name(const a_source_correspondence *s) {
+  const char *n = tidy_name(const_cast<a_source_correspondence *>(s));
+  std::string name = std::string("::") + (n != NULL ? n : "");
+  a_scope_ptr p = s->parent_scope;
+  for (; p != NULL && p->kind == sck_class_struct_union; p = p->variant.assoc_type->source_corresp.parent_scope) {
+    const char *c = tidy_name(&p->variant.assoc_type->source_corresp);
+    if (c != NULL) name = std::string("::") + c + name;
+  }
+  for (; p != NULL && p->kind == sck_namespace;) {
+    a_namespace_ptr ns = p->variant.assoc_namespace;
+    if (ns == NULL) break;
+    const char *c = tidy_name(&ns->source_corresp);
+    if (c != NULL && !ns->is_inline) name = std::string("::") + c + name;
+    p = ns->source_corresp.parent_scope;
+  }
+  return name;
+}
+
 #include "ext/bugprone.inc"
 #include "ext/modern.inc"
 #include "ext/core.inc"
@@ -2020,6 +2063,20 @@ static void tidy_report_narrowing(a_type_ptr dst, a_type_ptr src, a_type_ptr dst
     narrows = src->kind == tk_float;
   }
   if (!narrows) return;
+  const char *check = "bugprone-narrowing-conversions";
+  if (dst_int && src_int && !edg_tidy_option_bool(check, "WarnOnIntegerNarrowingConversion", TRUE)) return;
+  if (src_int && src->size == dst->size && !edg_tidy_option_bool(check, "WarnOnEquivalentBitWidth", TRUE)) return;
+  if (dst->kind == tk_float && src_int &&
+      !edg_tidy_option_bool(check, "WarnOnIntegerToFloatingPointNarrowingConversion", TRUE)) {
+    return;
+  }
+  if (dst->kind == tk_float && src->kind == tk_float &&
+      !edg_tidy_option_bool(check, "WarnOnFloatingPointNarrowingConversion", TRUE)) {
+    return;
+  }
+  for (const std::string &t : tidy_option_items(check, "IgnoreConversionFromTypes", "")) {
+    if (tidy_type_str(src_written, FALSE, NULL) == t) return;
+  }
   std::string msg = std::string("narrowing conversion from ") + (constant ? "constant " : "") +
                     tidy_quoted_type(src_written) + " to ";
   if (to_signed) {
@@ -2399,7 +2456,10 @@ static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
               const std::string trivial_msg = "std::move of the " + what + " of the trivially-copyable type " +
                                               tidy_quoted_type(moved ? moved->type : at) +
                                               " has no effect; remove std::move()";
-              if ((aq & TQ_CONST) != 0) {
+              if (!edg_tidy_option_bool("performance-move-const-arg", "CheckTriviallyCopyableMove", TRUE) &&
+                  (aq & TQ_CONST) == 0) {
+                /* only the const form */
+              } else if ((aq & TQ_CONST) != 0) {
                 push_sem_diag(EDG_SEM_MOVE_CONST_ARG, "performance-move-const-arg",
                               (uint32_t)eline, ecol,
                               const_msg.c_str(),
@@ -3159,23 +3219,25 @@ static a_boolean tidy_arithmetic(a_type_ptr t) {
 
 static bool tidy_swap_ignored(a_variable_ptr p) {
   const char *n = tidy_name(&p->source_corresp);
-  if (n == NULL || !n[0]) return true;
-  static const char *const names[] = {"iterator", "Iterator", "begin", "Begin", "end", "End",
-                                      "first", "First", "last", "Last", "lhs", "LHS", "rhs", "RHS"};
-  for (const char *x : names) {
-    if (strcmp(n, x) == 0) return true;
+  const char *check = "bugprone-easily-swappable-parameters";
+  if (n == NULL || !n[0]) {
+    /* `""` in the list is an unnamed one. */
+    const char *set = edg_tidy_option(check, "IgnoredParameterNames");
+    return set == NULL || strstr(set, "\"\"") != NULL;
+  }
+  for (const std::string &x : tidy_option_items(
+           check, "IgnoredParameterNames",
+           "iterator;Iterator;begin;Begin;end;End;first;First;last;Last;lhs;LHS;rhs;RHS")) {
+    if (x == n) return true;
   }
   const std::string t = tidy_type_str(p->type, FALSE, NULL);
-  static const char *const suffixes[] = {"bool", "Bool", "_Bool", "it", "It", "iterator", "Iterator",
-                                         "inputit", "InputIt", "forwardit", "ForwardIt", "bidirit",
-                                         "BidirIt", "constiterator", "const_iterator", "Const_Iterator",
-                                         "Constiterator", "ConstIterator", "RandomIt", "randomit",
-                                         "random_access_iterator", "ReverseIt", "reverse_iterator",
-                                         "reverse_const_iterator", "ConstReverseIterator", "Const_Reverse_Iterator",
-                                         "const_reverse_iterator", "Constreverseiterator", "constreverseiterator"};
-  for (const char *x : suffixes) {
-    const size_t l = strlen(x);
-    if (t.size() >= l && t.compare(t.size() - l, l, x) == 0) return true;
+  for (const std::string &x : tidy_option_items(
+           check, "IgnoredParameterTypeSuffixes",
+           "bool;Bool;_Bool;it;It;iterator;Iterator;inputit;InputIt;forwardit;ForwardIt;bidirit;BidirIt;"
+           "constiterator;const_iterator;Const_Iterator;Constiterator;ConstIterator;RandomIt;randomit;"
+           "random_access_iterator;ReverseIt;reverse_iterator;reverse_const_iterator;ConstReverseIterator;"
+           "Const_Reverse_Iterator;const_reverse_iterator;Constreverseiterator;constreverseiterator")) {
+    if (t.size() >= x.size() && t.compare(t.size() - x.size(), x.size(), x) == 0) return true;
   }
   return false;
 }
@@ -3206,12 +3268,15 @@ static int tidy_mix(a_type_ptr a, a_type_ptr b) {
 
 /* One character of difference at the start or the end: `width1`, `width2`. */
 static bool tidy_alike_names(const char *a, const char *b) {
+  if (a == NULL || b == NULL) return false; /* an unnamed parameter */
   const size_t la = strlen(a), lb = strlen(b), big = la > lb ? la : lb;
-  if (big <= 1) return false;
+  const long long apart = edg_tidy_option_int("bugprone-easily-swappable-parameters",
+                                              "NamePrefixSuffixSilenceDissimilarityThreshold", 1);
+  if (big <= (size_t)apart || apart <= 0) return false;
   size_t pre = 0, suf = 0;
   while (a[pre] && a[pre] == b[pre]) ++pre;
   while (suf < la && suf < lb && a[la - 1 - suf] == b[lb - 1 - suf]) ++suf;
-  return big - pre <= 1 || big - suf <= 1;
+  return big - pre <= (size_t)apart || big - suf <= (size_t)apart;
 }
 
 static void tidy_check_swappable(a_routine_ptr rout, a_scope_ptr fscope) {
@@ -3220,6 +3285,9 @@ static void tidy_check_swappable(a_routine_ptr rout, a_scope_ptr fscope) {
     if (!p->is_this_parameter && !p->compiler_generated) ps.push_back(p);
   }
   if (ps.size() < 2) return;
+  const char *check = "bugprone-easily-swappable-parameters";
+  const a_boolean conversions = edg_tidy_option_bool(check, "ModelImplicitConversions", TRUE);
+  const a_boolean together = edg_tidy_option_bool(check, "SuppressParametersUsedTogether", TRUE);
   TidyParamUse use;
   if (fscope->assoc_block != NULL) use.stmt(fscope->assoc_block);
   for (size_t i = 0; i < ps.size();) {
@@ -3230,8 +3298,9 @@ static void tidy_check_swappable(a_routine_ptr rout, a_scope_ptr fscope) {
       int found = 0;
       for (size_t k = i; k < j; ++k) {
         const int m = tidy_mix(ps[k]->type, ps[j]->type);
-        if (m != 0 && !tidy_alike_names(tidy_name(&ps[k]->source_corresp), tidy_name(&ps[j]->source_corresp)) &&
-            !use.used_together(ps[k], ps[j])) {
+        if (m != 0 && (m != 3 || conversions) &&
+            !tidy_alike_names(tidy_name(&ps[k]->source_corresp), tidy_name(&ps[j]->source_corresp)) &&
+            !(together && use.used_together(ps[k], ps[j]))) {
           if (m > found) found = m;
         }
       }
@@ -3766,10 +3835,16 @@ static void tidy_check_routine(a_routine_ptr rout, a_type_ptr owner) {
 
   /* 1. modernize-use-override */
   if (rout->is_virtual && rout->overrides_base_member &&
-      !rout->override && !rout->final) {
+      !rout->override && !rout->final &&
+      !(rout->special_kind == sfk_destructor &&
+        edg_tidy_option_bool("modernize-use-override", "IgnoreDestructors", FALSE))) {
+    const char *over = edg_tidy_option("modernize-use-override", "OverrideSpelling");
+    const char *fin = edg_tidy_option("modernize-use-override", "FinalSpelling");
+    const std::string said = std::string("annotate this function with '") + (over ? over : "override") +
+                             "' or (rarely) '" + (fin ? fin : "final") + "'";
     push_sem_diag(EDG_SEM_USE_OVERRIDE, "modernize-use-override",
                   (uint32_t)line, col,
-                  "annotate this function with 'override' or (rarely) 'final'",
+                  said.c_str(),
                   rname);
   }
 
@@ -4132,6 +4207,10 @@ static void tidy_check_enum(a_type_ptr type) {
   snprintf(msg, sizeof(msg),
            "enum '%s' uses a larger base type ('%s', size: %lu bytes) than necessary for its value set, consider using 'std::%s' (%u byte%s) as the base type to reduce its size",
            shown.c_str(), base, (unsigned long)type->size, small, needed, needed == 1 ? "" : "s");
+  const std::vector<std::string> ignored = tidy_option_items("performance-enum-size", "EnumIgnoreList", "");
+  if (!ignored.empty()) {
+    if (tidy_matches_any(ignored, tidy_qualified_name(&type->source_corresp))) return;
+  }
   tidy_report(&type->source_corresp.decl_position, "performance-enum-size", msg);
 }
 
