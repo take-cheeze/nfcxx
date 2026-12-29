@@ -14,6 +14,7 @@
 # CHECKS=1 with TTY=: features.cpp instead, without kernels: std::atomic, long double and float arithmetic on the board's CPU.
 # CPU_TYPE is LiteX's CPU for the board then, vexriscv; CPU_TYPE=femtorv CPU_VARIANT=petitbateau has an FPU for float (NFCXX=1
 # compiles for rv32f then; LiteX downloads the CPU's Verilog into the working directory, where this leaves it).
+# HARTS=2 with CHECKS=1 and CPU_VARIANT=minimal: a second such CPU and a lock in the SoC, and harts.cpp on both.
 # MNIST=DIR with the data set, with CPU=1 or TTY=: the digit classifier of tests/veryl/onnx/mnist_model.py instead of those
 # kernels, with 8 products a cycle (LANES=4: 4), on the first IMAGES (1000 simulated, 100 on the board) of the test set. Needs
 # an $ONNX_PYTHON (default $PYTHON) with onnx, onnxruntime and numpy.
@@ -139,7 +140,9 @@ $(for size in "${sizes[@]}"; do echo "#define ${size/=/ }"; done)
 #include \"$here/cnn.cpp\""
   fi
 fi
-if [ -n "${CHECKS:-}" ]; then run_firmware="#include \"$here/features.cpp\""; fi
+if [ -n "${CHECKS:-}" ]; then
+  run_firmware="#include \"$here/$([ "${HARTS:-1}" = 2 ] && echo harts || echo features).cpp\""
+fi
 for k in matmul:64 pipe:64 dot:32; do # 32 elements are too few for dot
   if [ -n "${MNIST:-}${CONV:-}${CHECKS:-}" ]; then break; fi
   name=${k%:*}

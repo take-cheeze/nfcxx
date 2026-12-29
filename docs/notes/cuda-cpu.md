@@ -27,11 +27,39 @@ How the model of CUDA maps:
   waits runs its threads as plain calls. One that does gets a fiber for each thread of the block: a thread runs until a barrier
   (`__syncthreads`) or an operation of its warp (a shuffle, a vote, a reduction, a tensor-core product), gives its words to the scheduler
   and waits; when all lanes that the operation names are there, each takes what it needs from the others' words and goes on.
+- **An operation of a warp is one fiber switch for each lane.** A thread that stops hands on to the next lane of its warp that can
+  run, and the scheduler comes back only when none can; the warp keeps its lanes as masks (ready, waiting, ended), so nothing
+  scans them. A reduction (`__reduce_max_sync` and the like) is the same value for every lane of its group: the first lane to go
+  on works it out and the others take it (each lane looking at all 32 was half of the time of InstantGS's optimizer step). What a
+  switch touches is one line of the cache for the thread and one for the warp's first words; the fibers' stacks start at spread
+  places of a page and an odd count of pages apart, because stacks that are a round distance apart share the sets of a cache
+  (512 KB apart, a kernel took twice the time of 508 KB on the DSP). On the V68 an operation of a warp costs about 50 ns of a
+  thread, and code that is mostly loads and stores gains a factor of two from four threads, not four.
 - **Pointers have 8 bytes in memory** on a 32-bit DSP too, so the layouts are the host's. The high word is zero there.
-- **Halves** are their bits, computed in floats (a DSP's doubles are slow). A half is a float exactly, and so is a product of two; a
-  sum is too unless the exponents are far apart, and then the float's rounding does not change which half is nearest. So each is rounded once.
+- **Device code's addresses are aligned on a DSP.** The emitted C loads any type at any address; where a load must be aligned
+  (Hexagon) the compiler reads such a value a byte at a time, four loads for a float. A GPU faults on a misaligned address, so
+  device code has none, and on Hexagon the loads say so (`NFC_MEM_ALIGNED` of `nfcxx_kernel.h`; `-DNFC_MEM_ALIGNED=0` has the
+  bytes). A slot has the alignment of what it holds.
+- **Halves** are their bits in the IR, computed in floats (a DSP's doubles are slow). A half is a float exactly, and so is a product
+  of two; a sum is too unless the exponents are far apart, and then the float's rounding does not change which half is nearest. So
+  each is rounded once.
+- **A half keeps its float beside its bits.** Bits alone make every operation float → half → float in software between two of them:
+  that was 72 % of InstantGS's backward render kernel. So a value that an operation on halves made is two C variables, the bits and
+  the float of each half; the next operation takes the floats, and the bits are made of the floats only where something reads them
+  (a store to memory, a shuffle, a mask), which the C compiler finds out. The IR sends values through slots, so a 4-byte cell of a
+  slot keeps the floats too when it is the function's own: every use of the slot's address is a load, a store, a copy or a
+  zero-fill of whole cells at constant offsets. A masked value (`bits & mask`) keeps its float where the mask is all ones. The
+  rounding to a half is a few integer operations on the float's bits (`nfc_hr`, `nfc_hpk` of `nfcxx_kernel.h`; zeros and the halves
+  below 2^-14 by a sum with 0.5), and the results are the bits-only ones for every float. `NFCXX_CPU_HALF_FLOATS=0` gives bits only
+  (`pathb-c-emit --half-bits`).
+- **Where the processor converts halves, it does**: x86 with F16C (`-mf16c`, when the processor that builds has it) and AArch64.
+  `NFCXX_CPU_NATIVE_HALF=0` keeps the conversion in software, `1` asks for F16C. A module built with F16C says so and ends the
+  program where a processor without it loads it. The processor's conversion makes a signaling NaN quiet; nothing else differs.
 - **A tensor-core product** (`mma.sync` m16n8k8 and m16n8k16 of halves) sums the products of pairs of halves in floats, in the order of
-  the Vulkan target's shader.
+  the Vulkan target's shader. A lane gives its halves to the others as floats, so each is converted once and not by every lane that
+  reads it.
+- **The sign of a NaN is not fixed.** Of two NaN operands an operation gives one, and which one is the C compiler's choice of
+  instruction (the forms of x86's fused product and sum differ), so two builds may differ in a NaN's sign and nothing else.
 - **A product and a sum may be fused**, as nvcc does it; `NFCXX_CUDA_FMAD=0` rounds each (`-ffp-contract=off`). `-fno-math-errno` makes
   `fmaf` the processor's instruction: on Hexagon it was a call of the library, and a tenth of a kernel's time.
 - **A module is compiled a kernel a file** (`pathb-c-emit --parts`), `NFCXX_CPU_CC_JOBS` at a time (default 8): one file of a module
@@ -95,8 +123,11 @@ round as the compiled kernel's do: a product of halves is exact as a float, a su
 that is what HVX gives (`Wsf = vmpy(Vhf, Vhf)`, `Vsf = vadd(Vsf, Vsf)`, `Vhf = vcvt(Vsf, Vsf)`, `Vhf = vsub(Vhf, Vhf)` and the
 comparisons: no difference from `nfcxx_kernel.h` in 65,536 cases each), so a kernel written with them gives the compiled kernel's
 bits. `2^x` of a half (`ex2.approx.f16x2`) is a table of the 18,433 halves from 0 down to -8, made with the compiled kernel's own
-function and gathered from VTCM; other arguments are done one by one. `tests/cuda/native/lanes.cu` checks every operation on the
-device against the host.
+function and gathered from VTCM; other arguments are done one by one. `1 / x` of a half (`h2rcp`: a float's division, then the
+nearest half) is a second table, of the 9,217 halves from 2^-9 to 1, which is where 1 - a is for an opacity a; both tables and the
+threads' places for their gathers fit in 64 KB of VTCM. A quarter of the lanes as 32 floats (`qv`: sums, products, rotations, the
+nearest half) is for sums across the lanes, such as the ones a warp makes with shuffles and tensor-core products.
+`tests/cuda/native/lanes.cu` checks every operation on the device against the host.
 
 Costs on the V68, for 128 lanes: a fused product and sum of halves 9 ns, a product 6 ns, a difference or a comparison 3 ns, a select
 1.5 ns, `2^x` 190 ns (two gathers).
@@ -110,29 +141,77 @@ its 14 device files give 152 kernels, and none is refused.
 |---|---|---|---|---|
 | RTX 5050, CUDA (nfcxx) | 999 | 0.9129 | 30.80 | 2.0 s |
 | this processor, 16 threads of a machine that was busy | 999 | 0.9128 | 30.73 | 88 min |
-| this processor, 4 threads, images an eighth as wide | 30 | 0.5639 | 15.51 | 23 s |
-| V68 cDSP of a Radxa Dragon Q8B, the same | 30 | 0.5638 | 15.51 | 133 s |
+| this processor, 4 threads, images an eighth as wide | 30 | 0.5639 | 15.51 | 4.7 s |
+| V68 cDSP of a Radxa Dragon Q8B, the same | 30 | 0.5639 | 15.51 | 85 s |
+| the same, with the two render kernels written by hand | 30 | 0.5639 | 15.51 | 40 s |
+| the same, with the scheduler and the loads as they are now, and the sorts, sums and tile ranges by hand as well | 30 | 0.5639 | 15.51 | 19.4 s |
 
-- The two render kernels are 85 % of the time on a processor. A profile of them is flat: the fibers' scheduler is 5 %, the rest is
-  the lanes' own arithmetic, one lane after another.
+- With halves as bits only, the two render kernels were 85 % of the time on a processor, and 72 % of the backward one was the
+  conversion of halves in software (36 % each way); the fibers' scheduler was 10 % beside it, the tensor-core products 5 %. With
+  the floats kept (above), the 30 steps went from 9.7 s to 4.7 s on this processor (F16C) and from 133 s to 85 s on the DSP, and
+  the Gaussians after 8 steps on one thread are the same bit for bit, with the conversion in software and with the processor's.
+  The Hexagon compiler needs more for the larger C: the largest kernel took it 318 s and 5 GB, and 232 s and 3.4 GB before.
 - `lib/cuda/cpu/native/instantgs_forward.c` is the forward render kernel (`renderCUDA<Variant>` of `rasterizer/forward.cu`) written
   by hand with `lanes.h`: a tile's 128 pixels are the lanes, and a splat is blended for all of them at a time, in the kernel's order
   and with its stops, checkpoints and counts. Tiles that are split among blocks stay with the compiled kernel. With one thread the
   Gaussians after the training steps are the compiled kernel's bit for bit, on this processor (8 steps, and the test renders'
   SSIM and PSNR to every digit) and on the DSP (3 steps).
 
-| V68 cDSP, the 30 steps above, 4 threads | compiled | forward render by hand |
-|---|---|---|
-| forward render of the training steps (29 launches) | 17.3 s | 3.1 s |
-| forward render of the test images (29 launches) | 5.7 s | 0.3 s |
-| backward render (29 launches) | 74.9 s | 73.8 s |
-| all kernels | 144.3 s | 121.7 s |
-| the 30 training steps | 133 s | 116 s |
-| SSIM, PSNR | 0.5638, 15.51 | 0.5639, 15.51 |
+- `lib/cuda/cpu/native/instantgs_backward.c` is the backward render kernel (`renderCUDA<RenderVariant::kPlain>` of
+  `rasterizer/backward.cu`). That kernel is built around a warp: each half of it takes buckets of up to 64 splats of a tile from a
+  queue, a lane has a column of the tile's pixels in pairs, and for every splat the warp sums the pixels' parts of the splat's
+  gradients with three tensor-core products and two shuffles and adds nine sums to global memory. By hand the 128 pixels of a
+  half-warp's tile are the lanes, the two halves go on in step as in the warp (the order in which they take buckets and add their
+  sums is the kernel's, and so is the end, where a half without work takes four rows of the other's bucket), and a tensor-core
+  product is what it is here: sums over the columns of a group of four with weights 1, s and s * s, in the order of the lanes. The
+  exponents of a column's pixels need fused products of floats, which the vector unit does not have; they are scalar code. With
+  one thread the Gaussians are the compiled kernel's bit for bit: on this processor after 8 steps and after 27 (which has the
+  kernel without a batch of cameras and the steps where the last bucket's lower rows have pixels), on the DSP after 22 steps.
+  With more threads the buckets go to the threads as they come, compiled or by hand, and the sums of floats differ in their last
+  bits.
 
-- What is left of the forward render is mostly the split tiles, which are the deep ones. The backward render kernel is 60 % of the
-  DSP's time now. It is built around a warp (a warp is a bucket of splats, its lanes are pixel pairs of a column, and its sums go
-  through shuffles), so its hand-written form is not this one's.
+| V68 cDSP, the 30 steps above, 4 threads | compiled, halves as bits | compiled | both renders by hand |
+|---|---|---|---|
+| forward render of the training steps (29 launches) | 17.3 s | 9.7 s | 2.1 s |
+| forward render of the test images (29 launches) | 5.7 s | 3.5 s | 0.27 s |
+| backward render (29 launches) | 74.9 s | 37.5 s | 0.75 s |
+| all kernels | 144.3 s | 91.4 s | 44.0 s |
+| the 30 training steps | 133 s | 85 s | 40 s |
+| SSIM, PSNR | 0.5638, 15.51 | 0.5639, 15.51 | 0.5639, 15.51 |
+
+- The backward render is fifty times faster by hand than compiled: the compiled kernel rounds every half in scalar code and waits
+  eight times a splat with its 32 fibers, and the vector unit does 128 pixels an instruction. What is left of the forward render is
+  mostly the split tiles, which are the deep ones. The DSP's time is now the kernels that are not renders: the optimizer's step
+  (`preprocessAndStepCUDA`, 34 %), the radix sort's scatter (12 %) and the projection (`preprocessCUDA`, 9 %).
+- `lib/cuda/cpu/native/instantgs_sort.c` is the count and the scatter of the key sort (`common/radix_sort.cu`). The compiled
+  scatter finds a key's place among the keys of its digit with ten votes of the warp for each key; by hand a tile of 4096 keys
+  is a counting sort, a key after the other, with the same result (integers: the Gaussians after 8 steps are the same bits).
+
+- `lib/cuda/cpu/native/instantgs_binning.c` is `identifyTileRangesAndRankTies` (`rasterizer/binning.cu`): where a tile's pairs
+  begin and end, and the pairs with equal sorted bits in the order of their depth bits and splats. The kernel ranks them with
+  votes, matches and shuffles, 80 operations of the warp for a thread; by hand the 32 pairs of a warp are arrays and a vote is a
+  loop, step for step the kernel's (the same bits after 8 steps, where 11,416 pairs change places; a wrong order shows at once).
+- `lib/cuda/cpu/native/cub.c` is not InstantGS's: the integer kernels of `lib/cuda/cub/device.cu` (the sums and scans of
+  `cub::DeviceScan`, `DeviceSelect::Flagged`, the passes of `DeviceRadixSort`) as loops over a tile. `tests/cuda/native/cub.cu`
+  runs them compiled and by hand against the host.
+
+What the DSP's time was after the renders, and what became of it (the 30 steps, 4 threads, kernels by hand as named):
+
+| V68 cDSP | both renders by hand | + a reduction once for a group | + aligned loads | + lanes hand on, stacks spread | + the key sort by hand | + a thread's words together |
+|---|---|---|---|---|---|---|
+| optimizer step (`preprocessAndStepCUDA`, 29 launches) | 14.9 s | 9.1 s | 9.0 s | 7.3 s | 7.3 s | 6.6 s |
+| key sort, scatter (198 launches) | 5.2 s | 5.3 s | 5.2 s | 3.3 s | 0.36 s | 0.35 s |
+| projection (`preprocessCUDA`, 54 launches) | 6.2 s | 6.2 s | 5.8 s | 3.2 s | 3.2 s | 3.0 s |
+| SSIM loss (`fusedssimCUDA`, 29 launches) | 2.2 s | 2.2 s | 2.2 s | 1.4 s | 1.4 s | 1.1 s |
+| all kernels | 44.0 s | 38.6 s | 35.8 s | 25.0 s | 22.1 s | 20.2 s |
+| the 30 training steps | 40.3 s | 35.0 s | 32.4 s | 24.7 s | 22.3 s | 20.7 s |
+
+- With the tile ranges and CUB's integer kernels by hand as well (1.5 s of kernels that were mostly operations of a warp): 18.2 s
+  in kernels and 19.4 s for the 30 steps.
+- The run had 210 million operations of a warp (72 for each thread of the optimizer's step, 700 for each of the SSIM loss's).
+  Those that are left are still about a quarter of the DSP's time; the rest of the optimizer's step is its own code, a thread after the other.
+  On this processor, one thread, compiled kernels only: 19.0 s in kernels became 13.0 s, and the Gaussians after 8 steps are the
+  same bits as before, with and without the three files of kernels by hand.
 - On the DSP the program is one shared object of all modules; device memory is its heap, so a scene has to fit beside it in the
   DSP's 32 bits of addresses. The run above keeps 200,000 Gaussians at most.
 
@@ -148,4 +227,10 @@ its 14 device files give 152 kernels, and none is refused.
 
 `tests/cuda/cpu/run.sh` and `tests/cuda/hexagon/run.sh` build the programs of `tests/cuda/vulkan` for the two targets and run them; the
 second one needs the Hexagon SDK to build and a worker to run. Both also run `tests/cuda/native`: a kernel that is replaced by one
-written by hand for half of its blocks, and the vector operations of `lanes.h` against the host's.
+written by hand for half of its blocks, the vector operations of `lanes.h` against the host's, and the integer kernels of device-wide
+CUB compiled and by hand (`cub.cu`). `tests/cuda/cpu/halves.cu` runs
+the operations on halves over values of every kind, built with the floats kept, with bits only and (on a host) with the conversion
+in software: the three print the same hash. `tests/cuda/cpu/warp.cu` checks the operations of a warp against the host's values for
+every thread: reductions over the warp, the same one again with other values, two groups of lanes at once, votes, lanes that
+leave while the rest go on, and a last warp of 16 lanes, on one thread and on four. `tests/cuda/cpu/half_round.c` checks `nfc_hr` and `nfc_hpk` against the conversions
+(every 251st float in the suite; `half_round 1` does all 2^32).

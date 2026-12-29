@@ -8777,7 +8777,8 @@ static int ivl_static_keys; /* (it was mrbbc_ivl_static_k's) */
  * ivar_direct_guard): a runtime laid out otherwise gives no class a family, so every guard fails. */
 #if UINTPTR_MAX > 0xffffffffu
 #define IVL_DIRECT_OK                                                                                                    \
-  (sizeof(void *) == 8 && sizeof(MV) == 8 && offsetof(MObj, cls) == 0 && offsetof(MObj, nslot) == 16 &&                 \
+  (sizeof(void *) == 8 && sizeof(MV) == 8 && offsetof(MObj, cls) == 0 && offsetof(MObj, iv) == 8 &&                     \
+   offsetof(MObj, nslot) == 16 && offsetof(MObj, hi) == 17 && offsetof(MObj, ordered) == 18 &&                          \
    offsetof(MObj, slot) == 24 && sizeof(IvSlot) == 16 && offsetof(IvSlot, val) == 0 && offsetof(MClass, ivl_fam) == 68 && \
    GC_OBJ == 5)
 #endif
@@ -14384,6 +14385,31 @@ void mrbbc_hash_set(MV *hash, const MV *key, const MV *value) {
   long k;
   MV roots[4];
   MrbbcGCFrame frame;
+#if MRBBC_VALUE != 16
+  /* Fast path for small non-frozen Hash with Symbol key and room to store without growing or building an index. */
+  if (tag_of(hash) == MRBBC_HASH && (key->w & 3) == 2) {
+    MHash *sh = hash_of(hash);
+    if (sh != env_hash && !HDR(sh)->frozen && sh->idx == NULL && sh->len < HASH_INDEX_MIN) {
+      MV *keys = sh->keys;
+      long n = sh->len;
+      for (k = 0; k < n; k++) {
+        if (keys[k].w == key->w) {
+          rc_set_item(&sh->vals[k], *value);
+          return;
+        }
+      }
+      if (n < sh->cap) {
+        sh->keys[n] = nil_value();
+        sh->vals[n] = nil_value();
+        rc_push_item(&sh->keys[n], *key);
+        rc_push_item(&sh->vals[n], *value);
+        sh->len = n + 1;
+        GC_REMEMBER(sh);
+        return;
+      }
+    }
+  }
+#endif
   hash_check(hash);
   if (hash_of(hash) == env_hash && !env_storing) {
     env_hash_set(hash, key, value);
@@ -16221,7 +16247,12 @@ void mrbbc_binop(int op, MV *dst, const MV *a, const MV *b) {
     /* String#== and #!= of two Strings (binop_rest's test, ahead of the others): a tokenizer's `c == "("` */
     const MStr *sa = str_of(a), *sb = str_of(b);
     long n = sa->len;
-    int eq = n == sb->len && (n == 0 || (sa->p[0] == sb->p[0] && (n == 1 || memcmp(sa->p, sb->p, (size_t)n) == 0)));
+    int eq = sa == sb || (n == sb->len && (n == 0 || (sa->p[0] == sb->p[0] && (n == 1 || memcmp(sa->p, sb->p, (size_t)n) == 0))));
+    mv_fstore(dst, bool_value(op == MRBBC_OP_EQ ? eq : !eq));
+    return;
+  }
+  if ((op == MRBBC_OP_EQ || op == MRBBC_OP_NEQ) && tag_of(a) == MRBBC_SYM && tag_of(b) == MRBBC_SYM) {
+    int eq = sym_of(a) == sym_of(b);
     mv_fstore(dst, bool_value(op == MRBBC_OP_EQ ? eq : !eq));
     return;
   }
@@ -31359,6 +31390,37 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
   MrbbcGCFrame frame;
   long i, original_len;
   iter_find_found = 0;
+  /* Fast path for Array#each with a plain lowered closure block: skips ~25 type/method dispatches and mrbbc_yield's
+   * inner GC frame. */
+  if (method == MRBBC_I_EACH && tag_of(recv) == MRBBC_ARY && tag_of(blk) == MRBBC_BLK && !HDR(ptr_of(recv))->multi) {
+    const Clo *c = clo_of(blk);
+    if (!c->collect && !c->spread && c->cfun == NULL && !c->meth && !c->lambda && !c->returns_here && !yield_given_on) {
+      MV r[5];
+      MrbbcGCFrame ef;
+      mrbbc_gc_enter(&ef, r, 5);
+      rc_fput(&r[0], *recv);
+      rc_fput(&r[1], *blk);
+      for (i = 0; i < ary_of(&r[0])->len; i++) {
+        core_call_name = NULL;
+        rc_fput(&r[3], clo_of(&r[1])->self);
+        rc_fput(&r[4], ary_of(&r[0])->items[i]);
+        block_param_next = nil_value();
+        mrbbc_user_yield(&r[2], &r[1], &r[3], 1);
+        if (unwind_pending) {
+          if (!frame_live(unwind_home)) {
+            int was_break = unwind_break;
+            unwind_pending = 0;
+            unwind_break = 0;
+            mrbbc_raise("LocalJumpError", was_break ? "break from proc-closure" : "unexpected return");
+          }
+          break;
+        }
+      }
+      rc_fput(dst, r[0]);
+      mrbbc_gc_leave(&ef);
+      return;
+    }
+  }
   if (lazy_value(recv)) {
     /* Enumerator::Lazy: map, select (filter), reject, filter_map and take_while add a stage; each and find (detect)
      * run it */
@@ -33264,7 +33326,17 @@ void mrbbc_array_new(MV *dst, long argc, const MV *size, const MV *val) {
   if (argc == 1 && tag_of(size) == MRBBC_ARY) {
     n = ary_of(size)->len;
     out = new_ary_value(n);
-    for (i = 0; i < n; i++) rc_push_item(&ary_of(&out)->items[ary_of(&out)->len++], ary_of(size)->items[i]);
+    {
+      MAry *da = ary_of(&out);
+      MV *items = da->items;
+      const MV *src = ary_of(size)->items;
+#if RC_COUNT_ON
+      for (i = 0; i < n; i++) rc_push_item(&items[i], src[i]);
+#else
+      if (n > 0) memcpy(items, src, (size_t)n * sizeof(MV));
+#endif
+      da->len = n;
+    }
     rc_fput(dst, out);
     return;
   }
@@ -33277,7 +33349,16 @@ void mrbbc_array_new(MV *dst, long argc, const MV *size, const MV *val) {
     out = new_ary_value(n);
     gc_unprotect(mark);
   }
-  for (i = 0; i < n; i++) rc_push_item(&ary_of(&out)->items[ary_of(&out)->len++], v);
+  {
+    MAry *da = ary_of(&out);
+    MV *items = da->items;
+#if RC_COUNT_ON
+    for (i = 0; i < n; i++) rc_push_item(&items[i], v);
+#else
+    for (i = 0; i < n; i++) items[i] = v;
+#endif
+    da->len = n;
+  }
 #if MRBBC_VALUE != 16
   /* Array.new(n, 0.0) hands its Array straight to the lowered code (its only caller), as mrbbc_ary_lit does: the lowered
    * code may store Float items of it unboxed until the runtime reads it ("Float items of Arrays", ary_flt_seen) */
@@ -42644,12 +42725,12 @@ static inline void free_owned(GCHdr *h) {
       break;
 #endif
     case GC_ARY:
-      if (!ary_inline(p)) free(((MAry *)p)->items);
-      free(((MAry *)p)->fd);
+      if (((MAry *)p)->items != NULL && !ary_inline(p)) free(((MAry *)p)->items);
+      if (((MAry *)p)->fd != NULL) free(((MAry *)p)->fd);
       break;
     case GC_HASH:
-      if (!hash_inline(p)) free(((MHash *)p)->keys); /* (and vals) */
-      free(((MHash *)p)->idx);
+      if (((MHash *)p)->keys != NULL && !hash_inline(p)) free(((MHash *)p)->keys); /* (and vals) */
+      if (((MHash *)p)->idx != NULL) free(((MHash *)p)->idx);
       break;
     case GC_BIG: free(((MBig *)p)->d); break;
     case GC_CLS:

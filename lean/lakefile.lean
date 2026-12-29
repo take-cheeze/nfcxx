@@ -41,3 +41,7 @@ lean_exe proved_arith where
 
 lean_exe vision_onnx where
   root := `VisionMain
+
+-- The emitted ONNX nodes against the proved gradient, by running both (AutogradCheck.lean; a test, not in any answer).
+lean_exe onnx_autograd_check where
+  root := `AutogradCheck

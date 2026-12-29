@@ -29,12 +29,13 @@ def seal_libgcc(cc, target, obj)
   system("#{PathbRv32.prefix}objcopy", "--keep-global-symbols=#{obj}.syms", whole, obj)
 end
 
-# The archive that every link gets: the helpers of long double (be/nfcxx_ldrt.c) and of the atomic calls (be/nfcxx_atomic32.c),
+# The archive that every link gets: the helpers of long double (be/nfcxx_ldrt.c), of the atomic calls (be/nfcxx_atomic32.c) and
+# of local statics on several harts (be/nfcxx_guard32.c),
 # compiled by the toolchain. A link takes only what it calls. A source that the toolchain cannot compile (no C library headers)
 # is left out, with a message.
 def runtime(target, tmp)
   cc = "#{PathbRv32.prefix}gcc"
-  objs = %w[nfcxx_ldrt nfcxx_atomic32].filter_map do |name|
+  objs = %w[nfcxx_ldrt nfcxx_atomic32 nfcxx_guard32].filter_map do |name|
     obj = File.join(tmp, "#{name}.o")
     ok = system(cc, "-march=#{PathbRv32.march(target)}_zicsr", "-mabi=#{PathbRv32.abi(target)}", "-O2", "-fno-strict-aliasing", "-ffunction-sections", "-fdata-sections",
                 "-c", File.join(__dir__, "..", "be", "#{name}.c"), "-o", obj)

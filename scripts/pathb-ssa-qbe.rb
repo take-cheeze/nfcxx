@@ -3913,6 +3913,7 @@ end
       return false if Qbe.safe || !f.is_a?(Ref) || f.sigil != "&"
       return false unless ATOMIC_LOAD.include?(f.raw.delete('"')) && c.length == 5
       return false if Qbe.weak_order && !Qbe.xadd && !atomic_relaxed?(c[4])
+      return false if Qbe.rv32 && !atomic_relaxed?(c[4]) # RISC-V reorders: the call fences (be/nfcxx_atomic32.c)
 
       # A load is plain for every order (x86 loads are acquire), so a non-constant order (a std::atomic member function
       # emitted out of line, whose order is a parameter) is a plain load too, unless the order holds a call: the order is not

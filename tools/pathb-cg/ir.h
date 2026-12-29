@@ -76,7 +76,7 @@ enum VOp : uint8_t {
   VTurn,                 // the lanes of a the other way round
   VSlide,                // the lanes of a from the one of number aux on
   VRound,                // as Fround (aux: the mode)
-  VShufb,                // AVX: the bytes of a at the places that b says, 0 where the top bit of b's is set (pshufb, on an X)
+  VShufb,                // AVX: the bytes of a at the places that b says, 0 where the top bit of b's is set (pshufb, on an X; or on each half of a Y)
   VBits,                 // x86-64: the top bits of the 16 bytes of a, as a w (pmovmskb)
 };
 enum : uint8_t { LaneB = None + 1, LaneH };   // lanes of one or two bytes (Ins::acls of a Vec)

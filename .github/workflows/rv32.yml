@@ -44,7 +44,7 @@ jobs:
 
       - uses: ./.github/actions/toolchain
         with:
-          packages: python3 ruby qemu-user
+          packages: python3 ruby qemu-user qemu-system-misc
 
       - name: Restore the RISC-V toolchain
         id: xpack
@@ -84,3 +84,9 @@ jobs:
             tests/pathb-cg/cross.sh $arch || fail=1
           done
           exit $fail
+
+      # four harts of qemu's virt machine: the multicore lock, fences and local statics
+      - name: Run the RV32 multicore test
+        env:
+          PATHB_CG_REQUIRE: "1"
+        run: tests/pathb-cg/rv32/smp/run.sh
