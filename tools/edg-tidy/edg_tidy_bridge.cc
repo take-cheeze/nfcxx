@@ -592,6 +592,33 @@ struct TidyMutation {
     a_param_type_ptr pt = ft != NULL && ft->kind == tk_routine ? ft->variant.routine.extra_info->param_type_list : NULL;
     for (int i = 0; a != NULL; a = a->next, ++i, pt = pt != NULL ? pt->next : NULL) {
       if (!forwarded(r, pt, i, a)) expr(a, TRUE);
+      if (pt != NULL) converted_to_rvalue(pt->type, a);
+    }
+  }
+
+  /* clang-tidy takes `T &&` bound to a number made of `v` to bind `v`. */
+  void converted_to_rvalue(a_type_ptr param, an_expr_node_ptr a) {
+    a_type_ptr t = skip_typerefs(param);
+    if (t->kind != tk_pointer || !t->variant.pointer.is_rvalue_reference) return;
+    a_type_ptr u = skip_typerefs(t->variant.pointer.type);
+    if (u->kind != tk_integer && u->kind != tk_float && u->kind != tk_pointer) return;
+    bool cast = false;
+    for (int guard = 0; a != NULL && guard < 16; ++guard) {
+      if (a->kind == enk_temp_init && a->variant.init.dynamic_init != NULL &&
+          a->variant.init.dynamic_init->kind == dik_expression) {
+        a = a->variant.init.dynamic_init->variant.expression;
+      } else if (a->kind == enk_object_lifetime) {
+        a = a->variant.object_lifetime.expr;
+      } else if (a->kind == enk_operation && a->variant.operation.operands != NULL &&
+                 (tidy_is_conversion(a->variant.operation.kind) || a->variant.operation.kind == eok_reference_to)) {
+        cast |= tidy_is_conversion(a->variant.operation.kind);
+        a = a->variant.operation.operands;
+      } else {
+        break;
+      }
+    }
+    if (cast && a != NULL && a->kind == enk_variable && a->variant.variable.ptr != NULL) {
+      mutated.insert(a->variant.variable.ptr);
     }
   }
 
@@ -803,6 +830,8 @@ struct TidyMutation {
             ops->variant.operation.kind == eok_address_of) {
           cw = TRUE;
         }
+        /* So does one to a pointer that can write. */
+        if (e->is_static_cast && ptr_result && !e->is_lvalue && !const_target(e->type)) cw = TRUE;
         /* A written cast to a non-const reference counts as a write. */
         if (e->is_static_cast && (e->is_lvalue || e->is_xvalue) &&
             (f_get_type_qualifiers(e->type, FALSE) & TQ_CONST) == 0) cw = TRUE;
