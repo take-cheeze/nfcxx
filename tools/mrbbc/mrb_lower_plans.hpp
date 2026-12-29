@@ -2861,8 +2861,11 @@ ArrUse arrs_use(const Shared &sh, const std::string &name, unsigned n, unsigned 
 }
 const std::vector<std::vector<bool>> &arrs_liveness(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns);
 
+// from: the facts of the instructions from that index on alone, for a tail of insns that only ver's seeds enter (a copy
+// ver_version appended: no instruction before it jumps or falls into it). The instructions of the tail are taken in the
+// order the whole body's pass takes them, so their facts are the same; the others have none.
 TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, bool no_complex, const VerFacts *ver,
-                         const RegFacts *seed, std::vector<bool> *reached_out) {
+                         const RegFacts *seed, std::vector<bool> *reached_out, std::size_t from = 0) {
   using Facts = RegFacts;
   const std::size_t n = insns.size();
   if (n == 0) return {};
@@ -2955,12 +2958,15 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
   std::vector<Facts> in_facts(n);
   // the entries: the first instruction and every pc that starts with nothing proved (a handler, an entry ENTER picks),
   // so that what follows them is joined in even where no modeled edge reaches them
-  std::vector<std::size_t> work = {0};
-  reached[0] = true;
-  in_facts[0] = entry0;
+  std::vector<std::size_t> work;
+  if (from == 0) {
+    work.push_back(0);
+    reached[0] = true;
+    in_facts[0] = entry0;
+  }
   for (std::size_t i = 0; i < n; ++i) {
     forced[i] = top.count(insns[i].pc) != 0;
-    if (forced[i] && !reached[i]) {
+    if (forced[i] && !reached[i] && i >= from) {
       reached[i] = true;
       in_facts[i] = entry0;
       work.push_back(i);
@@ -2968,7 +2974,7 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
   }
   if (ver != nullptr) {
     for (const auto &e : ver->seeds) {
-      if (e.first >= n || reached[e.first]) continue;
+      if (e.first >= n || e.first < from || reached[e.first]) continue;
       reached[e.first] = true;
       in_facts[e.first] = e.second;
       work.push_back(e.first);
@@ -2982,7 +2988,7 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
   const bool has_ensure = std::any_of(irep.catches.begin(), irep.catches.end(), [](const mrb::Catch &h) { return h.type != 0; });
   auto merge = [&](std::size_t from_pc, std::size_t to_pc, const Facts &f) {
     const std::size_t j = index.find(to_pc);
-    if (j == PcIndex::npos) return;
+    if (j == PcIndex::npos || j < from) return;
     const bool force = forced[j] || (has_ensure && ranges(from_pc) != ranges(to_pc));
     if (arrs) {
       // (what the join below does not see: a kind of f the target drops, or never had)
@@ -3398,8 +3404,8 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
 // sites: the registers that hold (or nil) an Array (1) or a Hash (2) of a site none of whose values left the flow's view
 TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, bool no_complex,
                      const VerFacts *ver = nullptr, const RegFacts *seed = nullptr,
-                     TypeFacts *maybe = nullptr, TypeFacts *sites = nullptr, TypeFacts *raw = nullptr) {
-  TypeFacts out = type_facts_raw(irep, insns, no_complex, ver, seed, nullptr);
+                     TypeFacts *maybe = nullptr, TypeFacts *sites = nullptr, TypeFacts *raw = nullptr, std::size_t from = 0) {
+  TypeFacts out = type_facts_raw(irep, insns, no_complex, ver, seed, nullptr, from);
   if (raw != nullptr) *raw = out;  // (as type_facts_raw has them: seed_extras)
   if (maybe != nullptr) maybe->assign(out.size(), {});
   if (sites != nullptr) {
@@ -5596,13 +5602,20 @@ int ver_version(VerPlan &vp, std::vector<mrb::Insn> &insns, VerLoops &out, std::
   for (std::size_t k = p; k <= e; ++k) {
     if (ver_math(insns[k].op)) vf.exits.insert(cidx(k));
   }
+  // The trials read the facts of the copy alone, and only its seed enters it: nothing before it jumps there, and the
+  // instruction before it is a jump or an end. So each trial computes the copy's facts and no others (type_facts_raw's
+  // from), unless the facts' pass still changes what it reads (ARRAY_ELEMS before its sites are final).
+  const mrb::Insn &before_copy = insns.back();
+  const bool copy_alone = !(g_arrs.on && !g_arrs.frozen) &&
+                          (before_copy.op == mrb::OP_JMP || before_copy.op == mrb::OP_JMPUW || ends_op(before_copy.op));
+  const std::size_t facts_from = copy_alone ? c0 : 0;
   TypeFacts tf, tf_raw;
   auto gain_of = [&](const RegFacts &cand) {
     RegFacts seed = gen[p];
     for (const auto &g : cand) seed[g.first] = g.second;
     if (p < vp.gen_raw.size()) seed_extras(seed, vp.gen_raw[p]);
     vf.seeds[c0] = seed;
-    tf = type_facts(irep, trial, vp.no_complex, &vf, vp.pseed, nullptr, nullptr, &tf_raw);
+    tf = type_facts(irep, trial, vp.no_complex, &vf, vp.pseed, nullptr, nullptr, &tf_raw, facts_from);
     int gain = 0;
     for (std::size_t k = p; k <= e; ++k) {
       for (std::uint32_t r : ver_operands(insns[k])) {
