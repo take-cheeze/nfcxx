@@ -1,5 +1,9 @@
 /* bugprone: semantic checks, included into edg_tidy_bridge.cc. */
 
+namespace tidymod {
+static std::string type_text(a_type_ptr t);
+}
+
 namespace bp {
 
 /* ---- types ---- */

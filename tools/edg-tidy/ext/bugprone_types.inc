@@ -24,11 +24,15 @@ static bool has_shared_from_this(a_type_ptr t, int depth) {
 }
 
 static void check_shared_from_this(a_type_ptr t) {
+  /* The finding, and the name in it, come from the specializations. */
+  if (t->variant.class_struct_union.is_prototype_instantiation) return;
   for (a_base_class_ptr b = direct_bases(t); b != NULL; b = b->next) {
     if (!b->direct || b->derivation == NULL || b->derivation->access == as_public) continue;
     a_type_ptr base = skip(b->type);
     if (!has_shared_from_this(base, 0)) continue;
-    std::string msg = "'" + std::string(name_of(&t->source_corresp)) +
+    const std::string self = t->variant.class_struct_union.is_template_class
+                                 ? tidymod::type_text(t) : std::string(name_of(&t->source_corresp));
+    std::string msg = "'" + self +
                       "' is not publicly inheriting from ";
     if (std_class(base, "enable_shared_from_this")) {
       msg += "'std::enable_shared_from_this'";

@@ -1160,11 +1160,17 @@ static void tidy_check_parent_call(an_expr_node_ptr expr, a_routine_ptr callee, 
       const char *rn = r ? tidy_name(&r->source_corresp) : NULL;
       if (rn != NULL && strcmp(rn, fname) == 0) {
         const char *tn = tidy_name(&target->source_corresp);
-        const char *mn = tidy_name(&mid->source_corresp);
+        std::string mn = tidy_name(&mid->source_corresp) ? tidy_name(&mid->source_corresp) : "?";
+        for (a_scope_ptr p = mid->source_corresp.parent_scope;
+             p != NULL && p->kind == sck_namespace && p->variant.assoc_namespace != NULL;
+             p = p->variant.assoc_namespace->source_corresp.parent_scope) {
+          const char *ns = tidy_name(&p->variant.assoc_namespace->source_corresp);
+          if (ns != NULL) mn = std::string(ns) + "::" + mn;
+        }
         char msg[512];
         snprintf(msg, sizeof(msg),
                  "qualified name '%s::%s' refers to a member overridden in subclass; did you mean '%s'?",
-                 tn ? tn : "?", fname, mn ? mn : "?");
+                 tn ? tn : "?", fname, mn.c_str());
         tidy_report(&expr->expr_range.start, "bugprone-parent-virtual-call", msg, fname);
         return;
       }

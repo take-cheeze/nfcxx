@@ -194,6 +194,11 @@ static void check_poly_arithmetic(an_expr_node_ptr e) {
 
 static a_routine_ptr pmf_constant(an_expr_node_ptr e) {
   e = strip(e);
+  while (e != NULL && e->kind == enk_operation &&
+         (e->variant.operation.kind == eok_pm_derived_class_cast ||
+          e->variant.operation.kind == eok_pm_base_class_cast)) {
+    e = strip(e->variant.operation.operands);
+  }
   if (e == NULL || e->kind != enk_constant) return NULL;
   a_constant_ptr c = e->variant.constant.ptr;
   if (c == NULL || c->kind != ck_ptr_to_member || !c->variant.ptr_to_member.is_function_ptr) {
@@ -892,6 +897,10 @@ struct BodyChecks : Visitor {
       } else if (oper && (r->variant.opname_kind == onk_eq || r->variant.opname_kind == onk_ne)) {
         view_context(p, "comparing basic_string_view to null is undefined; replace with the "
                         "emptiness query", e);
+      } else if (oper && (r->variant.opname_kind == onk_lt || r->variant.opname_kind == onk_gt ||
+                          r->variant.opname_kind == onk_le || r->variant.opname_kind == onk_ge)) {
+        view_context(p, "comparing basic_string_view to null is undefined; replace with the empty "
+                        "string", e);
       } else {
         view_context(p, "passing null as basic_string_view is undefined; replace with the empty "
                         "string");
@@ -924,12 +933,17 @@ struct BodyChecks : Visitor {
         check_multilevel(r);
         check_widening(r);
         break;
-      case eok_eq:
-      case eok_ne:
       case eok_lt:
       case eok_gt:
       case eok_le:
       case eok_ge:
+        view_context(l, "comparing basic_string_view to null is undefined; replace with the empty string", e);
+        view_context(r, "comparing basic_string_view to null is undefined; replace with the empty string", e);
+        check_widening(l);
+        check_widening(r);
+        break;
+      case eok_eq:
+      case eok_ne:
         check_widening(l);
         check_widening(r);
         break;

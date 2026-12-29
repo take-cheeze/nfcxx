@@ -366,6 +366,37 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
       if (paren == std::string::npos || buf.text.substr(at, paren - at).find("::") == std::string::npos) {
         continue;
       }
+      /* The message quotes the callee as written; the finding is at its
+         qualifier, past any `this->`. */
+      std::string written = buf.text.substr(at, paren - at);
+      while (!written.empty() && isspace((unsigned char)written.back())) written.pop_back();
+      const size_t q = d.message.find('\'');
+      const size_t e = q == std::string::npos ? q : d.message.find('\'', q + 1);
+      if (e != std::string::npos) d.message.replace(q + 1, e - q - 1, written);
+      const size_t arrow = written.find("->"), dot = written.find('.');
+      size_t skip = arrow != std::string::npos ? arrow + 2 : dot != std::string::npos ? dot + 1 : 0;
+      while (skip < written.size() && written[skip] == ' ') ++skip;
+      d.col += static_cast<uint32_t>(skip);
+    }
+    if (d.check == "bugprone-stringview-nullptr") {
+      size_t p = at;
+      while (p > 0 && buf.text[p - 1] == ' ') --p;
+      const size_t line = buf.text.rfind('\n', at);
+      const std::string before = buf.text.substr(line == std::string::npos ? 0 : line + 1,
+                                                 p - (line == std::string::npos ? 0 : line + 1));
+      const size_t cast = before.rfind("static_cast<");
+      if (d.message.compare(0, 12, "constructing") == 0 && cast != std::string::npos &&
+          before.size() >= 2 && before.compare(before.size() - 2, 2, ">(") == 0) {
+        d.message = "casting to basic_string_view from null is undefined; replace with the empty string";
+      } else if (p > 1 && buf.text[p - 1] == '{') {
+        /* A braced argument or returned value starts at its brace. */
+        size_t q = p - 1;
+        while (q > 0 && buf.text[q - 1] == ' ') --q;
+        if ((q > 0 && (buf.text[q - 1] == '(' || buf.text[q - 1] == ',')) ||
+            (q >= 6 && buf.text.compare(q - 6, 6, "return") == 0)) {
+          d.col -= static_cast<uint32_t>(at - (p - 1));
+        }
+      }
     }
     /* Reported at the variable's name: move to where its declaration starts. */
     if (sd.entity_name && d.check == "cppcoreguidelines-pro-type-member-init" &&

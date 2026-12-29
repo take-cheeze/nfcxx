@@ -86,9 +86,9 @@ int test_tier1(int x, int y) {
 
   if (x == 5);
   for (int i = 0; i < 3; ++i);
-  while (x < 0);
+    while (x < 0);
 
-  do {
+      do {
     x++;
   } while (0);
 

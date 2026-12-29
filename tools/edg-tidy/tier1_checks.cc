@@ -503,7 +503,18 @@ void check_control_flow(const SourceBuffer &buf,
 
     /* 1. bugprone-suspicious-semicolon */
     if ((is_if || is_for || is_while) && toks[body_start].kind == EDG_TOK_SEMI) {
-      if (do_semi) {
+      /* Meant only when nothing suggests otherwise: not before an `else` or in
+         `if constexpr`, and what follows is a block, shares the line or is
+         indented as a body would be. */
+      const bool constant = is_if && i + 1 < n && toks[i + 1].is_id("constexpr");
+      bool meant = constant;
+      const bool loop = is_for || is_while;
+      if (body_start + 1 < n) {
+        const auto &next = toks[body_start + 1];
+        meant = meant || (is_if && next.is_id("else")) ||
+                (loop && next.kind != EDG_TOK_LBRACE && next.line != toks[body_start].line && next.col <= toks[i].col);
+      }
+      if (do_semi && !meant) {
         Diagnostic d;
         d.file = buf.path;
         d.line = toks[body_start].line;
@@ -2072,9 +2083,27 @@ void check_wave3_rules(const SourceBuffer &buf,
       size_t rb = find_matching(toks, i + 1);
       if (rb != std::string::npos && rb + 4 < n && toks[rb + 1].is_id("while") &&
           toks[rb + 2].kind == EDG_TOK_LPAREN &&
-          (toks[rb + 3].text == "0" || toks[rb + 3].is_id("false")) &&
+          (toks[rb + 3].text == "0" || toks[rb + 3].is_id("false") || toks[rb + 3].is_id("nullptr")) &&
           toks[rb + 4].kind == EDG_TOK_RPAREN) {
         for (size_t k = i + 2; k < rb; ++k) {
+          /* A `continue` in a nested loop or switch leaves that one. */
+          if (toks[k].is_id("for") || toks[k].is_id("while") || toks[k].is_id("switch") || toks[k].is_id("do")) {
+            size_t b = k + 1;
+            if (b < rb && toks[b].kind == EDG_TOK_LPAREN) {
+              b = find_matching(toks, b);
+              if (b == std::string::npos) break;
+              ++b;
+            }
+            if (b >= rb) break;
+            if (toks[b].kind == EDG_TOK_LBRACE) {
+              b = find_matching(toks, b);
+            } else {
+              while (b < rb && toks[b].kind != EDG_TOK_SEMI) ++b;
+            }
+            if (b == std::string::npos) break;
+            k = b;
+            continue;
+          }
           if (toks[k].is_id("continue")) {
             out.push_back({buf.path, toks[k].line, toks[k].col, "bugprone-terminating-continue",
                            "'continue' in loop with false condition is equivalent to 'break'",
@@ -2960,6 +2989,28 @@ void check_wave5_rules(const SourceBuffer &buf,
     }
   }
 
+  const bool libc_alloca = buf.text.find("<alloca.h>") != std::string::npos ||
+                           buf.text.find("<stdlib.h>") != std::string::npos ||
+                           buf.text.find("<cstdlib>") != std::string::npos;
+  /* `open` `new T[...]` `close`, with no deleter after it. */
+  std::unordered_set<std::string> scalar_uptrs, scalar_sptrs;
+  const auto array_new = [&](size_t open, bool unique) {
+    if (!(unique ? do_uptr_arr : do_sptr_arr) || !id(open + 1, "new")) return;
+    const size_t close = find_matching(toks, open);
+    size_t k = open + 2;
+    while (kind(k) == EDG_TOK_IDENTIFIER || kind(k) == EDG_TOK_COLON_COLON) ++k;
+    if (close == std::string::npos || kind(k) != EDG_TOK_LBRACKET) return;
+    for (size_t c = open + 1; c < close; ++c) {
+      if (is_open(kind(c))) {
+        c = find_matching(toks, c);
+        if (c == std::string::npos) return;
+      } else if (kind(c) == EDG_TOK_COMMA) {
+        return;
+      }
+    }
+    report(toks[open + 1], unique ? "bugprone-unique-ptr-array-mismatch" : "bugprone-shared-ptr-array-mismatch",
+           std::string(unique ? "unique" : "shared") + " pointer to non-array is initialized with array");
+  };
   std::unordered_set<size_t> nested_reported;
   for (size_t i = 0; i < n; ++i) {
     const Tok &t = toks[i];
@@ -3173,23 +3224,31 @@ void check_wave5_rules(const SourceBuffer &buf,
         if (depth <= 0) break;
       }
       ++j;
-      if (kind(j) == EDG_TOK_IDENTIFIER) ++j;
-      if (!array && (kind(j) == EDG_TOK_LPAREN || kind(j) == EDG_TOK_LBRACE) && id(j + 1, "new")) {
-        for (size_t k = j + 2; k < n; ++k) {
-          if (kind(k) == EDG_TOK_LBRACKET) {
-            report(toks[j + 1],
-                   is_uptr ? "bugprone-unique-ptr-array-mismatch" : "bugprone-shared-ptr-array-mismatch",
-                   std::string(is_uptr ? "unique" : "shared") +
-                       " pointer to non-array is initialized with array");
-            break;
-          }
-          if (kind(k) != EDG_TOK_IDENTIFIER && kind(k) != EDG_TOK_COLON_COLON) break;
+      const bool member = kind(j) == EDG_TOK_IDENTIFIER && kind(j + 1) == EDG_TOK_SEMI;
+      if (member && !array) (is_uptr ? scalar_uptrs : scalar_sptrs).insert(toks[j].text);
+      while (!array) {
+        if (kind(j) == EDG_TOK_IDENTIFIER) ++j;
+        if (kind(j) == EDG_TOK_LPAREN || kind(j) == EDG_TOK_LBRACE) {
+          array_new(j, is_uptr);
+          j = find_matching(toks, j);
+          if (j == std::string::npos) break;
+          ++j;
         }
+        if (kind(j) != EDG_TOK_COMMA || kind(j + 1) != EDG_TOK_IDENTIFIER) break;
+        ++j;
       }
     }
+    /* A constructor's initializer for such a member. */
+    if (t.kind == EDG_TOK_IDENTIFIER && i > 0 && (toks[i - 1].text == ":" || kind(i - 1) == EDG_TOK_COMMA) &&
+        kind(i + 1) == EDG_TOK_LPAREN) {
+      if (scalar_uptrs.count(t.text)) array_new(i + 1, true);
+      if (scalar_sptrs.count(t.text)) array_new(i + 1, false);
+    }
 
+    /* glibc's <stdlib.h> makes `alloca` a macro for a builtin, which neither
+       check names. */
     const bool is_alloc_call =
-        (t.is_id("malloc") || t.is_id("calloc") || t.is_id("alloca") || t.is_id("realloc")) &&
+        (t.is_id("malloc") || t.is_id("calloc") || (t.is_id("alloca") && !libc_alloca) || t.is_id("realloc")) &&
         kind(i + 1) == EDG_TOK_LPAREN;
     if (do_strlen && (is_alloc_call || t.is_id("new"))) {
       size_t open = i + 1;
@@ -3201,10 +3260,23 @@ void check_wave5_rules(const SourceBuffer &buf,
       for (size_t j = open + 1; close != std::string::npos && j < close; ++j) {
         if (!(id(j, "strlen") || id(j, "wcslen") || id(j, "strnlen")) || kind(j + 1) != EDG_TOK_LPAREN) continue;
         size_t rp = find_matching(toks, j + 1);
-        if (rp != std::string::npos && rp >= j + 4 && kind(rp - 2) == EDG_TOK_PLUS &&
-            kind(rp - 1) == EDG_TOK_NUMBER && toks[rp - 1].text == "1") {
+        /* strnlen's string is the first of two arguments. */
+        size_t last = rp;
+        if (rp != std::string::npos && id(j, "strnlen")) {
+          for (size_t c = j + 2; c < rp; ++c) {
+            if (is_open(kind(c))) {
+              c = find_matching(toks, c);
+              if (c == std::string::npos) break;
+            } else if (kind(c) == EDG_TOK_COMMA) {
+              last = c;
+              break;
+            }
+          }
+        }
+        if (rp != std::string::npos && last >= j + 4 && kind(last - 2) == EDG_TOK_PLUS &&
+            kind(last - 1) == EDG_TOK_NUMBER && toks[last - 1].text == "1") {
           report(t, "bugprone-misplaced-operator-in-strlen-in-alloc",
-                 "addition operator is applied to the argument of strlen instead of its result");
+                 "addition operator is applied to the argument of " + toks[j].text + " instead of its result");
         }
       }
     }
