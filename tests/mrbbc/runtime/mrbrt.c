@@ -16102,7 +16102,12 @@ void mrbbc_binop(int op, MV *dst, const MV *a, const MV *b) {
     /* String#== and #!= of two Strings (binop_rest's test, ahead of the others): a tokenizer's `c == "("` */
     const MStr *sa = str_of(a), *sb = str_of(b);
     long n = sa->len;
-    int eq = n == sb->len && (n == 0 || (sa->p[0] == sb->p[0] && (n == 1 || memcmp(sa->p, sb->p, (size_t)n) == 0)));
+    int eq = sa == sb || (n == sb->len && (n == 0 || (sa->p[0] == sb->p[0] && (n == 1 || memcmp(sa->p, sb->p, (size_t)n) == 0))));
+    mv_fstore(dst, bool_value(op == MRBBC_OP_EQ ? eq : !eq));
+    return;
+  }
+  if ((op == MRBBC_OP_EQ || op == MRBBC_OP_NEQ) && tag_of(a) == MRBBC_SYM && tag_of(b) == MRBBC_SYM) {
+    int eq = sym_of(a) == sym_of(b);
     mv_fstore(dst, bool_value(op == MRBBC_OP_EQ ? eq : !eq));
     return;
   }
@@ -31177,6 +31182,37 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
   MrbbcGCFrame frame;
   long i, original_len;
   iter_find_found = 0;
+  /* Fast path for Array#each with a plain lowered closure block: skips ~25 type/method dispatches and mrbbc_yield's
+   * inner GC frame. */
+  if (method == MRBBC_I_EACH && tag_of(recv) == MRBBC_ARY && tag_of(blk) == MRBBC_BLK && !HDR(ptr_of(recv))->multi) {
+    const Clo *c = clo_of(blk);
+    if (!c->collect && !c->spread && c->cfun == NULL && !c->meth && !c->lambda && !c->returns_here && !yield_given_on) {
+      MV r[5];
+      MrbbcGCFrame ef;
+      mrbbc_gc_enter(&ef, r, 5);
+      rc_fput(&r[0], *recv);
+      rc_fput(&r[1], *blk);
+      for (i = 0; i < ary_of(&r[0])->len; i++) {
+        core_call_name = NULL;
+        rc_fput(&r[3], clo_of(&r[1])->self);
+        rc_fput(&r[4], ary_of(&r[0])->items[i]);
+        block_param_next = nil_value();
+        mrbbc_user_yield(&r[2], &r[1], &r[3], 1);
+        if (unwind_pending) {
+          if (!frame_live(unwind_home)) {
+            int was_break = unwind_break;
+            unwind_pending = 0;
+            unwind_break = 0;
+            mrbbc_raise("LocalJumpError", was_break ? "break from proc-closure" : "unexpected return");
+          }
+          break;
+        }
+      }
+      rc_fput(dst, r[0]);
+      mrbbc_gc_leave(&ef);
+      return;
+    }
+  }
   if (lazy_value(recv)) {
     /* Enumerator::Lazy: map, select (filter), reject, filter_map and take_while add a stage; each and find (detect)
      * run it */
