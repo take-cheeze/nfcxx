@@ -957,6 +957,7 @@ std::string attr_fn(const Shared &sh, int m) {
 // range, a write to a frozen object, and a value the member does not take as it is.
 constexpr int kPkF32 = 8, kPkF64 = 9, kPkRefPtr = 40;
 constexpr int kGcObj = 5, kObjSlots = 24, kObjSlotBytes = 16, kObjNslot = 16, kClsFam = 68;
+constexpr long kIvPoisonSlots = 255;  // the slots of mrbbc_rt_iv_poison (mrbrt.c)
 bool ivar_direct_on();
 bool packed_direct(const Shared &sh, int m) {
   const auto it = sh.packed_acc.find(m);
@@ -1229,8 +1230,17 @@ bool fret_reader(Shared &sh, int m) {
 // in f's and that has `need` slots or more: slot j of self is then the variable the family's layouts name there, set or
 // not (a class's layout only grows, and a variable with a slot is never on the object's list). The offsets are those
 // mrbrt.c's IVL_DIRECT_OK checks before it gives any class a number. self does not change while the body runs.
-std::string ivar_direct_guard(Ctx &c, const IvarFam &f, long need) {
+// obj (RT_DIRECT): the object where the guard holds, else the runtime's mrbbc_rt_iv_poison, an object that is frozen and
+// whose slots all read 12, so a site that reads or writes a slot of obj needs no test of the guard: its own tests of the
+// slot's word and of the frozen flag send it to the runtime's call, which takes self.
+std::string ivar_direct_guard(Ctx &c, const IvarFam &f, long need, std::string *obj = nullptr) {
   const std::string ok = c.fresh(), sw = load_word(c, c.reg(0)), w = wty();
+  if (obj != nullptr) {
+    *obj = c.fresh();
+    const std::string none = c.fresh();
+    c.line("(let " + none + " long (const long 0))");
+    c.line("(let " + *obj + " (ptr unsigned_char) (i2p (ptr unsigned_char) " + none + "))");
+  }
   const std::string m = c.fresh(), al = c.fresh(), nz = c.fresh(), pp = c.fresh(), o = c.fresh(), kp = c.fresh(), k = c.fresh(),
                     isobj = c.fresh(), cp = c.fresh(), cl = c.fresh(), fp = c.fresh(), fam = c.fresh(), lo = c.fresh(),
                     hi = c.fresh(), np = c.fresh(), ns = c.fresh(), few = c.fresh();
@@ -1259,8 +1269,14 @@ std::string ivar_direct_guard(Ctx &c, const IvarFam &f, long need) {
   c.line("(let " + np + " (ptr unsigned_char) (offset " + o + " " + num(kObjNslot) + "))");
   c.line("(let " + ns + " unsigned_char (load unsigned_char " + np + "))");
   c.line("(let " + few + " bool (lt.u unsigned_char " + ns + " (const unsigned_char " + num(need) + ")))");
-  c.line("(if " + lo + " (then) (else (if " + few + " (then) (else (set " + ok + " (const bool 1))))))");
+  c.line("(if " + lo + " (then) (else (if " + few + " (then) (else (set " + ok + " (const bool 1))" +
+         (obj != nullptr ? " (set " + *obj + " " + o + ")" : std::string()) + "))))");
   c.line("))))))");
+  if (obj != nullptr) {
+    const std::string ps = c.fresh();
+    c.line("(if " + ok + " (then) (else (unlikely) (let " + ps + " (ptr unsigned_char) (load (ptr unsigned_char) " +
+           rt_sym("mrbbc_rt_iv_poison") + ")) (set " + *obj + " " + ps + ")))");
+  }
   return ok;
 }
 
@@ -1313,8 +1329,14 @@ void fe_place_done(Ctx &c) {
 std::string fe_wrap(Ctx &c, int m, const std::string &ret, const std::string &argv, const std::string &argc, const std::string &kw,
                     const std::string &call);  // (FAST_ENTRY, mrb_lower_plans.hpp)
 // IVAR_DIRECT: a pointer to slot j of the object at self, under a guard.
-std::string ivar_direct_slot(Ctx &c, long j, const std::string &self, std::string &o) {
+// (base: the object the body's guard found, ivar_direct_guard's Ctx::ivar_obj, in place of the one read from self)
+std::string ivar_direct_slot(Ctx &c, long j, const std::string &self, std::string &o, const std::string &base = std::string()) {
   const std::string pp = c.fresh(), vp = c.fresh();
+  if (!base.empty()) {
+    o = base;
+    c.line("(let " + vp + " (ptr " + wty() + ") (offset " + o + " " + num(kObjSlots + kObjSlotBytes * j) + "))");
+    return vp;
+  }
   o = c.fresh();
   c.line("(let " + pp + " (ptr (ptr unsigned_char)) (offset " + self + " 0))");
   c.line("(let " + o + " (ptr unsigned_char) (load (ptr unsigned_char) " + pp + "))");
@@ -1325,18 +1347,22 @@ std::string ivar_direct_slot(Ctx &c, long j, const std::string &self, std::strin
 // IVAR_DIRECT's GETIV of slot j of self into dst, under the guard ok: the slot's word, nil for an unset one; an unboxed Float
 // is given to a Float reader (give), else left to `call`, which boxes it.
 // (getiv_direct_open: the slot's read alone; the caller puts the slow read and the label it returns after it)
+// (local: the site's own pair for the Float, which the read sets itself: the runtime's state is for calls)
 std::string getiv_direct_open(Ctx &c, const std::string &ok, const std::string &self, long j, const std::string &dst,
-                              bool give) {
+                              bool give, const Unboxed *local = nullptr, const std::string &base = std::string()) {
   const std::string done = done_label(c), w = wty();
   std::string o;
-  c.line("(if " + ok + " (then");
-  const std::string vp = ivar_direct_slot(c, j, self, o), v = c.fresh(), isf = c.fresh(), un = c.fresh(), dp = c.fresh();
+  // (base: the guard's object, which is one whose slots all read 12 where the guard failed, so the slot's test is the guard's)
+  if (base.empty()) c.line("(if " + ok + " (then");
+  const std::string vp = ivar_direct_slot(c, j, self, o, base), v = c.fresh(), isf = c.fresh(), un = c.fresh(), dp = c.fresh();
   c.line("(let " + v + " " + w + " (load " + w + " " + vp + "))");
   if (give) {
     c.line("(let " + isf + " bool (eq " + w + " " + v + " " + wconst(8) + "))");
     const std::string fp = c.fresh(), fd = c.fresh();
     c.line("(if " + isf + " (then (let " + fp + " (ptr double) (offset " + o + " " + num(kObjSlots + kObjSlotBytes * j + 8) +
-           ")) (let " + fd + " double (load double " + fp + ")) " + fret_give_ir(fd) + " (goto " + done + ")))");
+           ")) (let " + fd + " double (load double " + fp + ")) " +
+           (local != nullptr ? "(set " + local->d + " " + fd + ") (set " + local->flag + " (const bool 1))" : fret_give_ir(fd)) +
+           " (goto " + done + ")))");
   }
   // (the words 8, an unboxed Float, and 12, unset, are one test: both go to the slow read, which gives nil for an unset one)
   const std::string v4 = c.fresh();
@@ -1345,24 +1371,39 @@ std::string getiv_direct_open(Ctx &c, const std::string &ok, const std::string &
   c.line("(if " + un + " (then) (else");
   c.line("(let " + dp + " (ptr " + w + ") (offset " + dst + " 0))");
   c.line("(store " + w + " " + dp + " " + v + ")");
-  c.line("(goto " + done + ")))))");
+  c.line("(goto " + done + ")))" + (base.empty() ? "))" : ""));
   c.line("(unlikely)");
   return done;
 }
+// (local: `call` may give its Float through the runtime's state, which is taken into the pair right behind it, so the
+// ways that called nothing read no state: emit_fret_got's steps)
 void emit_getiv_direct(Ctx &c, const std::string &ok, const std::string &self, long j, const std::string &dst,
-                       const std::string &call, bool give) {
-  const std::string done = getiv_direct_open(c, ok, self, j, dst, give);
+                       const std::string &call, bool give, const Unboxed *local = nullptr,
+                       const std::string &base = std::string()) {
+  const std::string done = getiv_direct_open(c, ok, self, j, dst, give, local, base);
   c.line(call);
+  if (local != nullptr) {
+    const std::string g = c.fresh(), gv = rt_sym("mrbbc_rt_fret_given"), dp = rt_sym("mrbbc_rt_fret_d");
+    c.line("(let " + g + " long (load long " + gv + "))");
+    c.line("(store long " + gv + " (const long 0))");
+    const std::string gb = c.fresh(), gd = c.fresh();
+    c.line("(let " + gb + " bool (ne long " + g + " (const long 0)))");
+    c.line("(let " + gd + " double (load double " + dp + "))");
+    c.line("(set " + local->flag + " " + gb + ")");
+    c.line("(set " + local->d + " " + gd + ")");
+  }
   c.line("(label " + done + ")");
 }
 
 // IVAR_DIRECT's SETIV of val into slot j of self, under the guard ok: stored when self is not frozen and the slot is set already (the first set of a
 // variable keeps the object's order, which `call` does).
-std::string setiv_direct_open(Ctx &c, const std::string &ok, const std::string &self, long j, const std::string &val) {
+// (base: the guard's object; the one of a failed guard is frozen, so the test of that is the guard's)
+std::string setiv_direct_open(Ctx &c, const std::string &ok, const std::string &self, long j, const std::string &val,
+                              const std::string &base = std::string()) {
   const std::string done = done_label(c), w = wty();
   std::string o;
-  c.line("(if " + ok + " (then");
-  const std::string vp = ivar_direct_slot(c, j, self, o), fp = c.fresh(), f = c.fresh(), fm = c.fresh(), frozen = c.fresh(),
+  if (base.empty()) c.line("(if " + ok + " (then");
+  const std::string vp = ivar_direct_slot(c, j, self, o, base), fp = c.fresh(), f = c.fresh(), fm = c.fresh(), frozen = c.fresh(),
                     old = c.fresh(), un = c.fresh();
   c.line("(let " + fp + " (ptr unsigned_char) (offset " + o + " -" + std::to_string(kFlagsBeforeObject) + "))");
   c.line("(let " + f + " unsigned_char (load unsigned_char " + fp + "))");
@@ -1374,13 +1415,13 @@ std::string setiv_direct_open(Ctx &c, const std::string &ok, const std::string &
   c.line("(if " + un + " (then) (else");
   const std::string vw = load_word(c, val);
   c.line("(store " + w + " " + vp + " " + vw + ")");
-  c.line("(goto " + done + ")))))))");
+  c.line("(goto " + done + ")))))" + (base.empty() ? "))" : ""));
   c.line("(unlikely)");
   return done;
 }
 void emit_setiv_direct(Ctx &c, const std::string &ok, const std::string &self, long j, const std::string &val,
-                       const std::string &call) {
-  const std::string done = setiv_direct_open(c, ok, self, j, val);
+                       const std::string &call, const std::string &base = std::string()) {
+  const std::string done = setiv_direct_open(c, ok, self, j, val, base);
   c.line(call);
   c.line("(label " + done + ")");
 }
@@ -7007,7 +7048,7 @@ bool emit_inline_call(Ctx &c, Shared &sh, int m, const std::string &name, unsign
           const std::string ic = ivar_ic(sh);
           // IVAR_DIRECT in an inlined body whose self is the caller's: the caller's guard is about that object
           const long dj = map[0] == 0 && !c.ivar_ok.empty() ? ivar_family_slot(c.ivar_cref, raw) : -1;
-          const std::string direct = dj >= 0 && dj < c.ivar_need ? getiv_direct_open(c, c.ivar_ok, c.reg(0), dj, c.reg(x[0]), false) : "";
+          const std::string direct = dj >= 0 && dj < c.ivar_need ? getiv_direct_open(c, c.ivar_ok, c.reg(0), dj, c.reg(x[0]), false, nullptr, c.ivar_obj) : "";
           emit_getiv(c, ic, c.reg(x[0]), c.reg(0), sym);
           if (!direct.empty()) c.line("(label " + direct + ")");
         }
@@ -7033,7 +7074,7 @@ bool emit_inline_call(Ctx &c, Shared &sh, int m, const std::string &name, unsign
           const std::string raw = sym_at(body, x[1], q.pc);
           const std::string sym = sym_ns_arg(sh, raw);
           const long dj = map[0] == 0 && !c.ivar_ok.empty() ? ivar_family_slot(c.ivar_cref, raw) : -1;
-          const std::string direct = dj >= 0 && dj < c.ivar_need ? setiv_direct_open(c, c.ivar_ok, c.reg(0), dj, c.reg(x[0])) : "";
+          const std::string direct = dj >= 0 && dj < c.ivar_need ? setiv_direct_open(c, c.ivar_ok, c.reg(0), dj, c.reg(x[0]), c.ivar_obj) : "";
           emit_setiv(c, ivar_ic(sh), c.reg(0), sym, c.reg(x[0]));
           if (!direct.empty()) c.line("(label " + direct + ")");
         }

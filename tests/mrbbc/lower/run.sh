@@ -1401,6 +1401,22 @@ if [ "$VALUE" = 8 ] && [ "$TARGET" = host ] && { [ -z "${MRBBC_LOWER_ONLY:-}" ] 
     fail=1
   fi
 fi
+# IVAR_DIRECT's guard object: ivar_guard_object.rb's bodies take the object their sites read from the guard (the runtime's
+# poison object where it fails) and test no flag at a site; --no-rt-direct and --no-ivar-direct have no such object. A
+# variable a Float operator reads sets a pair of the site's own (no read of mrbbc_rt_fret_given behind a slot's read),
+# and a write of a register that may hold a double stores an Integer in the slot (the Float's call, then the slot's test).
+if [ "$VALUE" = 8 ] && [ "$TARGET" = host ] && { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ ivar_guard_object == $MRBBC_LOWER_ONLY ]]; }; then
+  mrbc -o "$work/igo.rite" "$dir/ivar_guard_object.rb" > /dev/null 2>&1
+  igo() { "$work/lower" --value="$VALUE" --sym-names ${2:-} "$work/igo.rite" 2> /dev/null | grep -c "$1"; }
+  poison=$(igo 'load (ptr unsigned_char) @"mrbbc_rt_iv_poison"')
+  nort=$(igo 'mrbbc_rt_iv_poison' --no-rt-direct)
+  noiv=$(igo 'mrbbc_rt_iv_poison' --no-ivar-direct)
+  fltset=$("$work/lower" --value="$VALUE" --sym-names "$work/igo.rite" 2> /dev/null | grep -A1 'call void &"mrbbc_setiv_flt"' | grep -c '^  (let %[0-9]* (ptr long) (offset %[0-9]* [0-9]*))$')
+  if [ "$poison" -lt 5 ] || [ "$nort" != 0 ] || [ "$noiv" != 0 ] || [ "$fltset" -lt 1 ]; then
+    echo "FAIL ivar guard object: $poison bodies with the poison object (5 or more expected), $nort lines of it with --no-rt-direct and $noiv with --no-ivar-direct (0 expected), $fltset writes of a possible double with the slot's store (1 or more expected)"
+    fail=1
+  fi
+fi
 if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ prune_uncalled == $MRBBC_LOWER_ONLY ]]; then
   kept=$(prune_fns all "$dir/prune_uncalled.rb" "") pruned=$(prune_fns some "$dir/prune_uncalled.rb" --prune-uncalled)
   strict=$(prune_fns strict "$dir/rterr/prune_uncalled_computed.rb" --prune-uncalled=strict)

@@ -8749,6 +8749,18 @@ static int ivl_static_keys; /* (it was mrbbc_ivl_static_k's) */
    offsetof(MObj, slot) == 24 && sizeof(IvSlot) == 16 && offsetof(IvSlot, val) == 0 && offsetof(MClass, ivl_fam) == 68 && \
    GC_OBJ == 5)
 #endif
+/* The object a body's guard takes for self where the guard failed (mrb_lower.cpp's ivar_direct_guard, RT_DIRECT): the byte
+ * of its flags (3 before it, with the rest of the header word) says frozen, and every word from it on is 12, the word of an
+ * unset slot, so each read and write the lowered code makes of a slot of it goes to the runtime's call instead, which takes
+ * the real self. It has the 255 slots a guard may count (24 + 16 * 254 is its last slot's offset). Nothing writes it. */
+#define IV_POISON8 12ul, 12ul, 12ul, 12ul, 12ul, 12ul, 12ul, 12ul
+#define IV_POISON64 IV_POISON8, IV_POISON8, IV_POISON8, IV_POISON8, IV_POISON8, IV_POISON8, IV_POISON8, IV_POISON8
+#define IV_POISON512 IV_POISON64, IV_POISON64, IV_POISON64, IV_POISON64, IV_POISON64, IV_POISON64, IV_POISON64, IV_POISON64
+static const struct {
+  unsigned long head;
+  unsigned long w[512];
+} iv_poison = {~0ul, {IV_POISON512}};
+unsigned char *mrbbc_rt_iv_poison = (unsigned char *)iv_poison.w;
 static void ivl_family(const MV *cls, int fam, int by_id) {
 #ifdef IVL_DIRECT_OK
   if (IVL_DIRECT_OK && tag_of(cls) == MRBBC_CLS && cls_of(cls) == ivl_static_last) {
@@ -23289,6 +23301,11 @@ int mrbbc_find_ic_self(const MV *self, const MV *recv, const char *name, long ar
     pending_alias_owner = NULL;
     return ic->fid;
   }
+  /* a kept hit that is never fast (a run-time accessor, an alias, a define_method body), for the receiver and the call the
+   * cell has checked: ic_hit's answer for a public method, without the two calls */
+  if (ic->epoch == meth_epoch && ic->def != NULL && ic->row < 0 && ic->checked == IC_CALL(argc, kw) && same_value(&ic->recv, recv) &&
+      ic->def->visibility == 0 && ic->def->id >= 0)
+    return def_pending(ic->def);
   if (ic_kept_miss(ic, recv)) return -1;
   return find_ic_from(1, self, recv, name, argc, kw, cell);
 }

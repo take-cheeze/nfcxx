@@ -3376,7 +3376,7 @@ struct RegUse {
 };
 
 RegUse reg_use(const mrb::Insn &in);  // (below)
-constexpr long long kFeBudget = 256, kFeLeave = 1;  // (fast_body's budget)
+constexpr long long kFeBudget = 256, kFeLeave = 2, kFeRetry = 8192, kFeAgain = 192;  // (fast_body's budget)
 constexpr int kFeLog = 16;  // the writes one call of fast code may make (its undo log's entries)
 int g_fe_budgets = 0;  // (the fast codes' budget cells, mrbbc_febN)
 std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::string &bail_out, const std::string &logp, bool &writes) {
@@ -3560,14 +3560,15 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
     need = std::max(need, j + 1);
   }
   // The budget: fast code that leaves costs what it ran, and a body may leave every time (a test that its values never pass,
-  // an instruction the fast code has not). Each leave adds one to the body's cell and each return takes one off; past
-  // kFeBudget the fast code is not tried again, so a body that leaves more often than it returns soon runs its own code
-  // alone. A return saves more than a leave costs (the frame and its record against, at most, the same tests run twice), so
-  // the credit of the returns is never outspent.
+  // an instruction the fast code has not). The body's cell is 0 while it does not leave, which is all a call that returns
+  // tests. A leave adds kFeLeave; a call that finds the cell above 0 takes one off first (label "a", rarely run), so a body
+  // that leaves no more than every other time comes back to 0. Past kFeBudget the fast code is not tried: the calls count
+  // on from there, and after kFeRetry of them the cell is set back below the budget for another kFeBudget - kFeAgain
+  // leaves, so a body that left for a while (a mode of the program) gets its fast code back.
   const std::string budget = "@\"mrbbc_feb" + std::to_string(g_fe_budgets++) + "\"";
   const std::string spent = let("long", "(load long " + budget + ")");
-  const std::string over = let("bool", "(lt.s long (const long " + num(kFeBudget) + ") " + spent + ")");
-  o << "  (if " << over << " (then (goto \"fe" << bail_tag << "o\")))\n";
+  const std::string clean = let("bool", "(eq long " + spent + " (const long 0))");
+  o << "  (if " << clean << " (then) (else (goto \"fe" << bail_tag << "a\")))\n  (label \"fe" << bail_tag << "g\")\n";
   if (!standalone && !g_fe_counted && inl == nullptr) to_bail(let("bool", "(eq long %5 (const long " + num(static_cast<long long>(req << 2)) + "))"));
   for (std::uint32_t r = 0; r < irep.nregs; ++r) {
     if (r > req) {
@@ -3617,8 +3618,6 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
     }
   }
   auto leave = [&](const std::string &value) {
-    const std::string less = let("long", "(wsub long " + spent + " (const long 1))");
-    o << "  (store long " << budget << " " << less << ")\n";
     if (standalone) {
       o << "  (return " << value << ")\n";
       return;
@@ -4225,6 +4224,15 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
     if (!reached) return {};
   }
   {
+    // (what comes here from above leaves, as before the cell's own code stood here)
+    o << "  (goto \"fe" << bail_tag << "x\")\n  (label \"fe" << bail_tag << "a\")\n  (unlikely)\n";
+    const std::string over = let("bool", "(lt.s long (const long " + num(kFeBudget) + ") " + spent + ")");
+    const std::string on = let("long", "(wadd long " + spent + " (const long 1))");
+    const std::string again = let("bool", "(lt.s long (const long " + num(kFeBudget + kFeRetry) + ") " + on + ")");
+    o << "  (if " << over << " (then (if " << again << " (then (store long " << budget << " (const long " << num(kFeAgain)
+      << "))) (else (store long " << budget << " " << on << "))) (goto \"fe" << bail_tag << "o\")))\n";
+    const std::string less = let("long", "(wsub long " + spent + " (const long 1))");
+    o << "  (store long " << budget << " " << less << ")\n  (goto \"fe" << bail_tag << "g\")\n";
     o << "  (label \"fe" << bail_tag << "x\")\n";
     const std::string now = let("long", "(load long " + budget + ")");
     const std::string more = let("long", "(wadd long " + now + " (const long " + num(kFeLeave) + "))");

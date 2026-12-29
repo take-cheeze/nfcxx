@@ -640,6 +640,8 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
     const bool getiv_here = idx >= def_run_end && getiv_site(idx);
     const int fret_kind = getiv_here ? 0 : fret_site(idx);
     const bool fret_here = getiv_here || fret_kind != 0;  // (flt_ret, Floats across calls)
+    Unboxed getiv_pair;         // (a GETIV that set its own pair: no state of the runtime to take behind it)
+    bool getiv_paired = false;
     c.fret_name = fret_kind != 0 ? sym_at(irep, x[1], in.pc) : std::string();
     c.fret_meth = (fret_kind & kFretMeth) != 0;
     c.fret_acc = (fret_kind & kFretAcc) != 0;
@@ -4148,22 +4150,41 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
           const long dj = c.ivar_ok.empty() ? -1 : ivar_family_slot(c.ivar_cref, raw);
           const bool reader = c.kind == Kind::Method && !c.fret.empty() && fret_reader_body(c.irep);
           if (dj >= 0 && in.op == mrb::OP_GETIV && !reader) {
+            // (the site's pair is made here and set by the read: no way but the runtime's read goes through its state)
+            const bool own_pair = getiv_here && flt_inline() && g_rt_direct;
+            if (own_pair) {
+              getiv_pair = unboxed_pair(c);
+              getiv_paired = true;
+            }
             emit_getiv_direct(c, c.ivar_ok, c.reg(0), dj, c.reg(x[0]),
                               "(eval (call void &\"" +
                                   sym_ns_fn(getiv_here && flt_inline() ? "mrbbc_getiv_ic_give" : "mrbbc_getiv_ic") + "\" " +
                                   c.reg(x[0]) + " " + c.reg(0) + " " + sym + " " + ic + "))",
-                              getiv_here && flt_inline());
+                              getiv_here && flt_inline(), own_pair ? &getiv_pair : nullptr, c.ivar_obj);
           } else if (dj >= 0 && in.op == mrb::OP_SETIV && unboxed.find(x[0]) == unboxed.end()) {
             emit_setiv_direct(c, c.ivar_ok, c.reg(0), dj, c.reg(x[0]),
                               "(eval (call void &\"" + sym_ns_fn("mrbbc_setiv_ic") + "\" " + c.reg(0) + " " + sym + " " +
-                                  c.reg(x[0]) + " " + ic + "))");
+                                  c.reg(x[0]) + " " + ic + "))",
+                              c.ivar_obj);
           } else if (in.op == mrb::OP_GETIV) {
             if (!emit_reader_getiv(c, ic, c.reg(x[0]), sym)) emit_getiv(c, ic, c.reg(x[0]), c.reg(0), sym, getiv_here);
           } else if (const auto u = unboxed.find(x[0]); u != unboxed.end()) {
             // an operator's unboxed result: the node keeps the double (Floats across calls)
-            c.line("(if " + u->second.flag + " (then (eval (call void &\"" + sym_ns_fn("mrbbc_setiv_flt") + "\" " + c.reg(0) +
-                   " " + sym + " " + u->second.d + " " + ic + "))) (else (eval (call void &\"" + sym_ns_fn("mrbbc_setiv_ic") +
-                   "\" " + c.reg(0) + " " + sym + " " + c.reg(x[0]) + " " + ic + "))))");
+            if (dj >= 0) {
+              // (a register that holds no double is stored as any other: IVAR_DIRECT's slot, where the guard holds)
+              const std::string stored = done_label(c);
+              c.line("(if " + u->second.flag + " (then (eval (call void &\"" + sym_ns_fn("mrbbc_setiv_flt") + "\" " + c.reg(0) +
+                     " " + sym + " " + u->second.d + " " + ic + ")) (goto " + stored + ")))");
+              emit_setiv_direct(c, c.ivar_ok, c.reg(0), dj, c.reg(x[0]),
+                                "(eval (call void &\"" + sym_ns_fn("mrbbc_setiv_ic") + "\" " + c.reg(0) + " " + sym + " " +
+                                    c.reg(x[0]) + " " + ic + "))",
+                                c.ivar_obj);
+              c.line("(label " + stored + ")");
+            } else {
+              c.line("(if " + u->second.flag + " (then (eval (call void &\"" + sym_ns_fn("mrbbc_setiv_flt") + "\" " + c.reg(0) +
+                     " " + sym + " " + u->second.d + " " + ic + "))) (else (eval (call void &\"" + sym_ns_fn("mrbbc_setiv_ic") +
+                     "\" " + c.reg(0) + " " + sym + " " + c.reg(x[0]) + " " + ic + "))))");
+            }
             unboxed.erase(u);
           } else {
             emit_setiv(c, ic, c.reg(0), sym, c.reg(x[0]));
@@ -4829,7 +4850,7 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
     }
     if (fret_here) {
       c.fret_name.clear();
-      unboxed[x[0]] = emit_fret_got(c);
+      unboxed[x[0]] = getiv_paired ? getiv_pair : emit_fret_got(c);
     }
     fret_fold_emit(c, fret_fold.fall(idx + 1, oc.esc));  // the RETURN this falls into (flt_ret_wide)
     if (idx == pvf_held_until) {  // (Float upvars)
@@ -5244,7 +5265,8 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       if (need > 0) {
         c.ivar_need = need;
         c.ivar_cref = self_cls->second;
-        c.ivar_ok = ivar_direct_guard(c, g_ivar_fam.at(self_cls->second), need);
+        c.ivar_ok = ivar_direct_guard(c, g_ivar_fam.at(self_cls->second), need,
+                                      g_rt_direct && need <= kIvPoisonSlots ? &c.ivar_obj : nullptr);
       }
     }
   }

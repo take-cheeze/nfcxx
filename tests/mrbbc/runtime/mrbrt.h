@@ -306,6 +306,8 @@ extern struct MClass *mrbbc_rt_alias_owner;
 extern struct MClass *mrbbc_rt_pkarr;
 extern int mrbbc_rt_unwind_pending;
 extern unsigned long mrbbc_rt_ivar_epoch, mrbbc_rt_meth_epoch;
+/* IVAR_DIRECT: the object of a failed guard, frozen and with every slot unset (mrbrt.c) */
+extern unsigned char *mrbbc_rt_iv_poison;
 /* CASE_GUARD: 0 while the == and the === of a Symbol, String, Integer, nil, true and false are the core's, 1 when a method table
  * changed since that was last looked up, 2 when the program has one of its own. Lowered code tests a literal in place only at 0. */
 extern int mrbbc_rt_case_eq;

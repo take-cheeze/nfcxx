@@ -1078,6 +1078,7 @@ struct Ctx {
   bool packed_tested = false;  // PACKED_DIRECT: this send's code has tried the packed member's bytes already
   // IVAR_DIRECT: the bool the body's guard set (ivar_direct_guard), and the class its family is of; empty for no guard
   std::string ivar_ok, ivar_cref;
+  std::string ivar_obj;  // the guard's object, or the runtime's poison object (ivar_direct_guard); empty: sites test ivar_ok
   int fe_inlines = 0;  // the call sites that have a method's fast code as their own (fe_inline)
   long ivar_need = 0;  // the slots the guard ivar_ok found self to have
   // FAST_ENTRY at a call (fe_wrap, fe_inline): the labels the fast code's results go to, which the call's site places behind

@@ -6409,15 +6409,58 @@ those of the high half are not, that none is there twice, and that there are eig
 four times their count; any other run stays comparisons. A call through `mrbbc_user_call_kw` is 17 instructions where it
 was about 45, and a frame 48.5 million.
 
-What is left, by the last profile (millions of instructions a frame, pathb-cg less C): the PPU's scanline block 0.7,
-the CPU's loop 0.3 (gcc inlines small functions and threads the test of a method number it has
-just compared), and under 0.2 each in the APU's samplers and the CPU's handlers. Wall time is closer than the counts:
-interleaved on a quiet machine, 600 frames, medians of five runs, pathb-cg gives 254 fps and the C backend 252 (203 and 248
-before these steps), with Ruby 4.1 `--yjit` at 182, `--zjit` at 209 and TruffleRuby 34 at 209 in the same rounds.
+Wall time was closer than the counts: interleaved on a quiet machine, 600 frames, medians of five runs, pathb-cg gave
+254 fps and the C backend 252 (203 and 248 before these steps), with Ruby 4.1 `--yjit` at 182, `--zjit` at 209 and
+TruffleRuby 34 at 209 in the same rounds.
+
+A second round, again from the profiles, is in the lowering and the runtime, so both backends gain: 44.1 million
+instructions a frame with pathb-cg and 42.3 million with the C backend.
+
+- **A variable a Float operator reads sets a pair of the site's own** (`getiv_direct_open` with an `Unboxed`): the double
+  and its flag are registers of the function, where the slot's read stored `mrbbc_rt_fret_d` and `mrbbc_rt_fret_given`
+  and the operator read them back. Only the runtime's read, on the slow way, goes through the two globals.
+- **`IVAR_DIRECT`'s guard gives the object its sites read** (`ivar_direct_guard`'s `obj`, `Ctx::ivar_obj`). Where the
+  guard holds it is self's object. Where it fails it is the runtime's poison object (`mrbbc_rt_iv_poison`, `mrbrt.c`):
+  frozen, with every slot unset, so a read finds an unset slot and a write a frozen object, and each goes to the
+  runtime's call with the real self, as a failed guard's site did. The sites test no flag any more, and need no register
+  for it. The object has 512 slots and the lowering uses it for a layout of up to 255 (`kIvPoisonSlots`); a body with a
+  longer layout, a RAW_SLOT site (which reads a slot's truth without the test for unset) and `--no-rt-direct` keep the
+  flag. The closed world is not assumed further than before: the guard still decides by the receiver's class number, and
+  a singleton, a class made at run time, a subclass with another order and a frozen self all take the runtime's call.
+- **A write of a register that may hold a double** (`@level = @level - @rate`) calls `mrbbc_setiv_flt` for the double and
+  otherwise stores in the slot as any other write of `IVAR_DIRECT`; it called `mrbbc_setiv_ic` for every Integer.
+- **`FAST_ENTRY`'s budget costs a load and a test where fast code returns.** The cell (`mrbbc_febN`) is 0 until fast code
+  leaves; the entry tests it for 0 and nothing is stored on the way that returns. Only an entry that finds the cell
+  set, on a rare block, counts it down by one, and a leave adds `kFeLeave` (2): a body that leaves every other time
+  stays in fast code, one that leaves more often passes `kFeBudget` (256) and takes its own code, and after `kFeRetry`
+  (8192) more entries it tries the fast code again from `kFeAgain` (192).
+- **A kept hit that is never fast is answered at the cell's entry** (`mrbbc_find_ic_self`): a run-time accessor, an alias
+  or a `define_method` body, for the receiver and the count the cell has checked, took two more calls (`find_ic_from`,
+  `ic_hit`) at every send. optcarrot's `@conf.loglevel`, once an instruction of the CPU, is 40 instructions where it was
+  134.
+
+What is left, by the last profile (millions of instructions a frame):
+
+- Between the backends, 1.8: the call through `mrbbc_user_call` to `mrbbc_user_call_kw` 0.34 (gcc makes one function of
+  the two; pathb-cg has no inlining and no tail call), the CPU's loop 0.26, the APU's three samplers 0.55 together, the
+  PPU's scanline blocks 0.33, and 0.1 or less in each of the CPU's handlers. pathb-cg keeps a register or two fewer
+  across the calls there, has no instruction that changes memory in place, and sets a flag and tests it where gcc
+  branches on the comparison.
+- In both, in the PPU's scanline block (17 of the 44 million; about 2,000 instructions for 8 pixels): about 240 stores
+  to registers of the frame for a tile, most of them read only by a slow way's call (the arguments of a call that fast
+  code left for, the undo log); the tests of a slot for unset and for an unboxed Float, which a known type of the
+  variable would spare; the general Integer addition's overflow test of two exclusive-ors; and the guard's flag at the
+  call sites with fast code in place (RAW_SLOT).
+- In the runtime (10 million): `send(*DISPATCH[@opcode])` is about 260 instructions an instruction of the CPU
+  (`mrbbc_ary_cat_arg`, `mrbbc_send_splat` and its kept answer, the dispatcher) and `send(instr, ...)` 67 more
+  (`mrbbc_find_dyn`); `load_tiles`'s `rotate!` and slice assignment about 330 a tile (`mrbbc_send_more`,
+  `mrbbc_ary_splice`); a step of a builtin iterator (`mrbbc_it_next`) 76.
 
 Tests: `tests/mrbbc/lower/fast_entry_edges.rb` and the counts of `run.sh`'s `fast_entry` check;
 `tests/pathb-cg/run.sh` ("partial loads and rare blocks"); `tests/mruby/pathb-edge/dispatch_table.ir`, which `run.sh`'s
-"dispatch table" check builds and runs.
+"dispatch table" check builds and runs; `tests/mrbbc/lower/ivar_guard_object.rb` (the guard's object where the guard
+fails, a frozen self, an unset variable, a Float where an Integer was, and bodies that leave their fast code for a
+while, every other time, and always) with `run.sh`'s "ivar guard object" counts; `tests/mrbbc/lower/send_kept_hit.rb`.
 
 ### Where the compiled code is behind gcc's C++ (the battle simulator)
 
