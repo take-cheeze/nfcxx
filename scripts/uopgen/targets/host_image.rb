@@ -2238,9 +2238,28 @@ module UopGen
         HI = IMAGE_OP(add_epi32)(HI, IMAGE_OP(madd_epi16)(IMAGE_OP(unpackhi_epi16)(a_, b_), k_)); }
       #endif
 
+      #if defined(IMAGE_FIR_ASM) && IMAGE_FIR_ASM == 512
+      // the loop below for nfcc, 64 bytes a step: a permutation of the lower half of the table and one of the upper, and by each
+      // byte's top bit one of the two
+      static inline void image_table_asm(uint8_t *d, const uint8_t *s, const uint8_t *t, long n) {
+        __asm__ volatile("vmovdqu64 (%3), %%zmm1\\n\\t" "vmovdqu64 64(%3), %%zmm2\\n\\t" "vmovdqu64 128(%3), %%zmm3\\n\\t"
+          "vmovdqu64 192(%3), %%zmm4\\n\\t"
+          "1:\\n\\t"
+          "vmovdqu64 (%1), %%zmm0\\n\\t" "vmovdqa64 %%zmm0, %%zmm5\\n\\t" "vpermi2b %%zmm2, %%zmm1, %%zmm5\\n\\t"
+          "vpmovb2m %%zmm0, %%k1\\n\\t" "vpmovm2b %%k1, %%zmm6\\n\\t" "vpermi2b %%zmm4, %%zmm3, %%zmm0\\n\\t"
+          "vpternlogd $0xca, %%zmm5, %%zmm0, %%zmm6\\n\\t"
+          "vmovdqu64 %%zmm6, (%0)\\n\\t" "addq $64, %0\\n\\t" "addq $64, %1\\n\\t" "subq $64, %2\\n\\t" "jnz 1b\\n\\t" "vzeroupper"
+          : "+r"(d), "+r"(s), "+r"(n) : "r"(t) : "memory", "cc", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7",
+            "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15");
+      }
+      #endif
       static inline void image_table(uint8_t *restrict d, const uint8_t *restrict s, const uint8_t *t, int n) {
         int x = 0;
-      #if defined(__AVX512VBMI__) && defined(__AVX512BW__)
+      #if defined(IMAGE_FIR_ASM) && IMAGE_FIR_ASM == 512
+        x = n & ~63;
+        if (x) image_table_asm(d, s, t, x);
+        for (; x < n; x++) d[x] = t[s[x]];
+      #elif defined(__AVX512VBMI__) && defined(__AVX512BW__)
         const __m512i a = _mm512_load_si512(t), b = _mm512_load_si512(t + 64), e = _mm512_load_si512(t + 128), f = _mm512_load_si512(t + 192);
         for (; x < n; x += 64) {
           const __mmask64 m = n - x >= 64 ? ~0ull : ~0ull >> (64 - (n - x));
@@ -2263,6 +2282,48 @@ module UopGen
         for (; x < n; x++) d[x] = t[s[x]];
       }
 
+      #ifdef IMAGE_FIR_ASM
+      // the 16x16 block of the loop below: row k of d is byte k of 16 rows of s
+      static inline void image_transpose_block(uint8_t *d, int64_t dp, const uint8_t *s, int64_t sp) {
+        __asm__ volatile(
+        "vmovdqu (%0), %%xmm0\\n\\t" "vmovdqu (%0,%2), %%xmm1\\n\\t"
+        "vmovdqu (%0,%2,2), %%xmm2\\n\\t" "vmovdqu (%0,%3), %%xmm3\\n\\t"
+        "leaq (%0,%2,4), %0\\n\\t" "vmovdqu (%0), %%xmm4\\n\\t"
+        "vmovdqu (%0,%2), %%xmm5\\n\\t" "vmovdqu (%0,%2,2), %%xmm6\\n\\t"
+        "vmovdqu (%0,%3), %%xmm7\\n\\t" "leaq (%0,%2,4), %0\\n\\t"
+        "vinserti128 $1, (%0), %%ymm0, %%ymm0\\n\\t" "vinserti128 $1, (%0,%2), %%ymm1, %%ymm1\\n\\t"
+        "vinserti128 $1, (%0,%2,2), %%ymm2, %%ymm2\\n\\t" "vinserti128 $1, (%0,%3), %%ymm3, %%ymm3\\n\\t"
+        "leaq (%0,%2,4), %0\\n\\t" "vinserti128 $1, (%0), %%ymm4, %%ymm4\\n\\t"
+        "vinserti128 $1, (%0,%2), %%ymm5, %%ymm5\\n\\t" "vinserti128 $1, (%0,%2,2), %%ymm6, %%ymm6\\n\\t"
+        "vinserti128 $1, (%0,%3), %%ymm7, %%ymm7\\n\\t" "vpunpcklbw %%ymm1, %%ymm0, %%ymm8\\n\\t"
+        "vpunpckhbw %%ymm1, %%ymm0, %%ymm12\\n\\t" "vpunpcklbw %%ymm3, %%ymm2, %%ymm9\\n\\t"
+        "vpunpckhbw %%ymm3, %%ymm2, %%ymm13\\n\\t" "vpunpcklbw %%ymm5, %%ymm4, %%ymm10\\n\\t"
+        "vpunpckhbw %%ymm5, %%ymm4, %%ymm14\\n\\t" "vpunpcklbw %%ymm7, %%ymm6, %%ymm11\\n\\t"
+        "vpunpckhbw %%ymm7, %%ymm6, %%ymm15\\n\\t" "vpunpcklwd %%ymm9, %%ymm8, %%ymm0\\n\\t"
+        "vpunpckhwd %%ymm9, %%ymm8, %%ymm1\\n\\t" "vpunpcklwd %%ymm11, %%ymm10, %%ymm2\\n\\t"
+        "vpunpckhwd %%ymm11, %%ymm10, %%ymm3\\n\\t" "vpunpcklwd %%ymm13, %%ymm12, %%ymm4\\n\\t"
+        "vpunpckhwd %%ymm13, %%ymm12, %%ymm5\\n\\t" "vpunpcklwd %%ymm15, %%ymm14, %%ymm6\\n\\t"
+        "vpunpckhwd %%ymm15, %%ymm14, %%ymm7\\n\\t" "vpunpckldq %%ymm2, %%ymm0, %%ymm8\\n\\t"
+        "vpunpckhdq %%ymm2, %%ymm0, %%ymm9\\n\\t" "vpunpckldq %%ymm3, %%ymm1, %%ymm10\\n\\t"
+        "vpunpckhdq %%ymm3, %%ymm1, %%ymm11\\n\\t" "vpunpckldq %%ymm6, %%ymm4, %%ymm12\\n\\t"
+        "vpunpckhdq %%ymm6, %%ymm4, %%ymm13\\n\\t" "vpunpckldq %%ymm7, %%ymm5, %%ymm14\\n\\t"
+        "vpunpckhdq %%ymm7, %%ymm5, %%ymm15\\n\\t" "vpermq $0xd8, %%ymm8, %%ymm8\\n\\t"
+        "vmovdqu %%xmm8, (%1)\\n\\t" "vextracti128 $1, %%ymm8, (%1,%4)\\n\\t" "vpermq $0xd8, %%ymm9, %%ymm9\\n\\t"
+        "vmovdqu %%xmm9, (%1,%4,2)\\n\\t" "vextracti128 $1, %%ymm9, (%1,%5)\\n\\t" "leaq (%1,%4,4), %1\\n\\t"
+        "vpermq $0xd8, %%ymm10, %%ymm10\\n\\t" "vmovdqu %%xmm10, (%1)\\n\\t" "vextracti128 $1, %%ymm10, (%1,%4)\\n\\t"
+        "vpermq $0xd8, %%ymm11, %%ymm11\\n\\t" "vmovdqu %%xmm11, (%1,%4,2)\\n\\t" "vextracti128 $1, %%ymm11, (%1,%5)\\n\\t"
+        "leaq (%1,%4,4), %1\\n\\t" "vpermq $0xd8, %%ymm12, %%ymm12\\n\\t"
+        "vmovdqu %%xmm12, (%1)\\n\\t" "vextracti128 $1, %%ymm12, (%1,%4)\\n\\t" "vpermq $0xd8, %%ymm13, %%ymm13\\n\\t"
+        "vmovdqu %%xmm13, (%1,%4,2)\\n\\t" "vextracti128 $1, %%ymm13, (%1,%5)\\n\\t" "leaq (%1,%4,4), %1\\n\\t"
+        "vpermq $0xd8, %%ymm14, %%ymm14\\n\\t" "vmovdqu %%xmm14, (%1)\\n\\t" "vextracti128 $1, %%ymm14, (%1,%4)\\n\\t"
+        "vpermq $0xd8, %%ymm15, %%ymm15\\n\\t" "vmovdqu %%xmm15, (%1,%4,2)\\n\\t" "vextracti128 $1, %%ymm15, (%1,%5)\\n\\t"
+        "leaq (%1,%4,4), %1\\n\\t"
+        "vzeroupper"
+        : "+r"(s), "+r"(d) : "r"(sp), "r"(3 * sp), "r"(dp), "r"(3 * dp) : "memory", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4",
+          "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15");
+      }
+      #endif
+
       // rows from..to of d, w pixels each, are columns of s
       static inline void image_transpose(uint8_t *restrict d, int dp, const uint8_t *restrict s, int sp, int from, int to, int w) {
         for (int y = from; y < to; y += 16) {
@@ -2277,6 +2338,8 @@ module UopGen
             }
             for (int k = 0; k < 16; k++) _mm_storeu_si128((__m128i *)(d + (int64_t)(y + k) * dp + x), a[k]);
           }
+      #elif defined(IMAGE_FIR_ASM)
+          for (; y + 16 <= to && x + 16 <= w; x += 16) image_transpose_block(d + (int64_t)y * dp + x, dp, s + (int64_t)x * sp + y, sp);
       #endif
           for (int v = y; v < to && v < y + 16; v++)
             for (int u = x; u < w; u++) d[(int64_t)v * dp + u] = s[(int64_t)u * sp + v];
