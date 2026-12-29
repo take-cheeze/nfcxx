@@ -3409,10 +3409,13 @@ class LocalLifetime
     f.each { |x| mentions.call(x) }
     ops = []
     jumps = false
+    located = false
     scan = lambda do |x|
       @symbols[x.name] = true if x.is_a?(IRSym) && x.sig == '$'
       return unless x.is_a?(Array)
       case bh(x)
+      when 'loc'
+        located = true
       when 'param', 'let', 'set'
         if x.length == 4 && x[1].is_a?(String)
           ty = bh(x) == 'param' ? x[3] : x[2]
@@ -3443,7 +3446,7 @@ class LocalLifetime
       @locs[x.object_id] = cur if cur
       x.each { |y| where.call(y) }
     end
-    where.call(f)
+    where.call(f) if located
     @label_scopes = {}
     label_scopes(f.drop(4)) if jumps && !f.any? { |x| bh(x) == 'infer-intact' }
     LAST_FACTS[0] = f
@@ -11367,6 +11370,7 @@ class SummaryInference
     @tries = @assume_calls && SYSTEM_FUNCTIONS.key?(name) ? MAX_TRIES : nil
     @runs = []
     @failed = {} # the text of a candidate => its FailedRun
+    @clean_runs = {} # the text of a candidate => [its checker, 'open' or 'closed'], of a run with no error
     @passed_on = {}
     @unset = {}
     @stuck = false
@@ -12665,8 +12669,14 @@ class SummaryInference
       checker = nil
       key = form_text([returns, form[5], args])
       failed = @failed[key]
+      # (the passes of a search come to the same candidate again, and a run of it that found nothing would find nothing again)
+      clean = failed ? nil : @clean_runs[key]
       begin
-        if failed
+        if clean
+          checker = clean[0]
+          form[5] = [clean[1]]
+          open = clean[1] == 'open'
+        elsif failed
           checker = failed
           raise failed.refusal if failed.refusal
           form[5] = [failed.closed]
@@ -12687,6 +12697,7 @@ class SummaryInference
             candidate.log = log
           end
           note_clean(checker, candidate)
+          @clean_runs[key] = [checker, form[5][0]] if checker.errors.empty?
           @failed[key] = FailedRun.new(checker, form[5][0]) unless checker.errors.empty? || checker.errors.any? { |e| e.split(': ', 3)[1] == 'loan-conflict' } || verified?(checker)
         end
       rescue BorrowRefused, BadIR => e
