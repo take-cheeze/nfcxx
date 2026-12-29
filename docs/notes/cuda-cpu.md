@@ -111,8 +111,11 @@ round as the compiled kernel's do: a product of halves is exact as a float, a su
 that is what HVX gives (`Wsf = vmpy(Vhf, Vhf)`, `Vsf = vadd(Vsf, Vsf)`, `Vhf = vcvt(Vsf, Vsf)`, `Vhf = vsub(Vhf, Vhf)` and the
 comparisons: no difference from `nfcxx_kernel.h` in 65,536 cases each), so a kernel written with them gives the compiled kernel's
 bits. `2^x` of a half (`ex2.approx.f16x2`) is a table of the 18,433 halves from 0 down to -8, made with the compiled kernel's own
-function and gathered from VTCM; other arguments are done one by one. `tests/cuda/native/lanes.cu` checks every operation on the
-device against the host.
+function and gathered from VTCM; other arguments are done one by one. `1 / x` of a half (`h2rcp`: a float's division, then the
+nearest half) is a second table, of the 9,217 halves from 2^-9 to 1, which is where 1 - a is for an opacity a; both tables and the
+threads' places for their gathers fit in 64 KB of VTCM. A quarter of the lanes as 32 floats (`qv`: sums, products, rotations, the
+nearest half) is for sums across the lanes, such as the ones a warp makes with shuffles and tensor-core products.
+`tests/cuda/native/lanes.cu` checks every operation on the device against the host.
 
 Costs on the V68, for 128 lanes: a fused product and sum of halves 9 ns, a product 6 ns, a difference or a comparison 3 ns, a select
 1.5 ns, `2^x` 190 ns (two gathers).
@@ -137,18 +140,32 @@ its 14 device files give 152 kernels, and none is refused.
   Gaussians after the training steps are the compiled kernel's bit for bit, on this processor (8 steps, and the test renders'
   SSIM and PSNR to every digit) and on the DSP (3 steps).
 
-| V68 cDSP, the 30 steps above, 4 threads | compiled | forward render by hand |
-|---|---|---|
-| forward render of the training steps (29 launches) | 17.3 s | 3.1 s |
-| forward render of the test images (29 launches) | 5.7 s | 0.3 s |
-| backward render (29 launches) | 74.9 s | 73.8 s |
-| all kernels | 144.3 s | 121.7 s |
-| the 30 training steps | 133 s | 116 s |
-| SSIM, PSNR | 0.5638, 15.51 | 0.5639, 15.51 |
+- `lib/cuda/cpu/native/instantgs_backward.c` is the backward render kernel (`renderCUDA<RenderVariant::kPlain>` of
+  `rasterizer/backward.cu`). That kernel is built around a warp: each half of it takes buckets of up to 64 splats of a tile from a
+  queue, a lane has a column of the tile's pixels in pairs, and for every splat the warp sums the pixels' parts of the splat's
+  gradients with three tensor-core products and two shuffles and adds nine sums to global memory. By hand the 128 pixels of a
+  half-warp's tile are the lanes, the two halves go on in step as in the warp (the order in which they take buckets and add their
+  sums is the kernel's, and so is the end, where a half without work takes four rows of the other's bucket), and a tensor-core
+  product is what it is here: sums over the columns of a group of four with weights 1, s and s * s, in the order of the lanes. The
+  exponents of a column's pixels need fused products of floats, which the vector unit does not have; they are scalar code. With
+  one thread the Gaussians are the compiled kernel's bit for bit: on this processor after 8 steps and after 27 (which has the
+  kernel without a batch of cameras and the steps where the last bucket's lower rows have pixels), on the DSP after 22 steps.
+  With more threads the buckets go to the threads as they come, compiled or by hand, and the sums of floats differ in their last
+  bits.
 
-- What is left of the forward render is mostly the split tiles, which are the deep ones. The backward render kernel is 60 % of the
-  DSP's time now. It is built around a warp (a warp is a bucket of splats, its lanes are pixel pairs of a column, and its sums go
-  through shuffles), so its hand-written form is not this one's.
+| V68 cDSP, the 30 steps above, 4 threads | compiled | forward render by hand | both renders by hand |
+|---|---|---|---|
+| forward render of the training steps (29 launches) | 17.3 s | 3.1 s | 3.0 s |
+| forward render of the test images (29 launches) | 5.7 s | 0.3 s | 0.3 s |
+| backward render (29 launches) | 74.9 s | 73.8 s | 0.75 s |
+| all kernels | 144.3 s | 121.7 s | 48.5 s |
+| the 30 training steps | 133 s | 116 s | 44 s |
+| SSIM, PSNR | 0.5638, 15.51 | 0.5639, 15.51 | 0.5638, 15.51 |
+
+- The backward render is a hundred times faster by hand: the compiled kernel pays for every half in software and for eight waits of
+  its 32 fibers a splat, and the vector unit does 128 pixels an instruction. What is left of the forward render is mostly the split
+  tiles, which are the deep ones. The DSP's time is now the kernels that are not renders: the optimizer's step
+  (`preprocessAndStepCUDA`, 28 %), the radix sort's scatter (13 %) and the projection (`preprocessCUDA`, 9 %).
 - On the DSP the program is one shared object of all modules; device memory is its heap, so a scene has to fit beside it in the
   DSP's 32 bits of addresses. The run above keeps 200,000 Gaussians at most.
 
