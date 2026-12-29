@@ -31,8 +31,12 @@ for opt in --mmap-output-file --no-mmap-output-file --ignore-data-address-equali
 done
 printf 'void _start(void) { for (;;); }\n' > s.c
 gcc -c -ffreestanding s.c -o s.o
-check "-N links" 'gcc -B "$nfld" -nostdlib -static s.o -o s -Wl,-N'
-check "--error-rwx-segments with -N" '! gcc -B "$nfld" -nostdlib -static s.o -o s -Wl,-N,--error-rwx-segments 2> err && grep -q "writable and executable" err'
+if [ "$(uname -m)" = x86_64 ]; then
+  check "-N links" 'gcc -B "$nfld" -nostdlib -static s.o -o s -Wl,-N'
+  check "--error-rwx-segments with -N" '! gcc -B "$nfld" -nostdlib -static s.o -o s -Wl,-N,--error-rwx-segments 2> err && grep -q "writable and executable" err'
+else # (AArch64: -N is left to another linker)
+  check "-N is refused" '! gcc -B "$nfld" -nostdlib -static s.o -o s -Wl,-N 2> err && grep -q "x86-64 and riscv64 only" err'
+fi
 printf 'int f(void); int main(void) { return 0; } int (*p)(void) = f;\n' > u.c
 gcc -c u.c -o u.o
 check "--noinhibit-exec writes the output despite an undefined name" 'gcc -B "$nfld" u.o -o u -Wl,--noinhibit-exec && ./u'
