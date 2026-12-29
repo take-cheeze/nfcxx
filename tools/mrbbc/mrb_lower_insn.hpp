@@ -2486,7 +2486,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
             while (sh.creator.count(top) != 0 && sh.block_ids.count(sh.creator.at(top)) != 0) top = sh.creator.at(top);
             auto own = sh.creator.find(top);
             if (own != sh.creator.end() && sh.class_ids.count(own->second) != 0) {
-              const std::vector<mrb::Insn> body = decode_lowered(*own->second);
+              const std::vector<mrb::Insn> &body = decode_lowered(*own->second);
               std::size_t made = SIZE_MAX;
               bool jumps = false;
               for (const mrb::Insn &b : body) {

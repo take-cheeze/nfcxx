@@ -4800,7 +4800,7 @@ struct Params {
 };
 
 bool body_params(const mrb::Irep &body, Params &p) {
-  std::vector<mrb::Insn> insns = decode_lowered(body);
+  const std::vector<mrb::Insn> &insns = decode_lowered(body);
   if (insns.empty() || insns[0].pc != 0 || insns[0].op != mrb::OP_ENTER || insns[0].ext != 0) return false;
   const std::uint32_t aspec = insns[0].args[0];
   p.req = static_cast<long>((aspec >> 18) & 0x1f);
@@ -4891,7 +4891,7 @@ using BlockFlow = std::map<std::size_t, BlockRegisters>;
 
 // Forwarding may substitute %2 only when every incoming path carries the original block.
 BlockFlow block_flow(const mrb::Irep &body, const Params &p) {
-  const auto insns = decode_lowered(body);
+  const auto &insns = decode_lowered(body);
   BlockFlow flow;
   if (!p.blk || insns.empty()) return flow;
   std::map<std::size_t, std::size_t> index;
@@ -5002,7 +5002,7 @@ bool literal_name(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, st
                   std::string &name);  // (below)
 bool block_param_unread(const mrb::Irep &body, const Params &p, bool call_ok) {
   if (!p.blk || call_ok) return true;
-  const std::vector<mrb::Insn> insns = decode_lowered(body);
+  const std::vector<mrb::Insn> &insns = decode_lowered(body);
   const BlockFlow flow = block_flow(body, p);
   for (const mrb::Insn &in : insns) {
     const auto &state = block_registers(flow, in.pc);
@@ -6269,7 +6269,7 @@ const mrb::Irep *static_dm_body(const Shared &sh, const mrb::Irep &irep, const s
 void hint_const_attr_names(Shared &sh) {
   for (const auto &site : sh.dyn_attr_calls) {
     const mrb::Irep &irep = *site.first;
-    const std::vector<mrb::Insn> insns = decode_lowered(irep);
+    const std::vector<mrb::Insn> &insns = decode_lowered(irep);
     const std::size_t i = site.second;
     const std::string call = sym_at(irep, insns[i].args[1], insns[i].pc);
     // the argument-setting instructions before the call: the splatted constant is read there
@@ -6420,21 +6420,21 @@ struct Scan {
     const auto up = exec_of.find(&irep);
     if (up == exec_of.end()) return false;
     const mrb::Irep &parent = *up->second.first;
-    const std::vector<mrb::Insn> pins = decode_lowered(parent);
+    const std::vector<mrb::Insn> &pins = decode_lowered(parent);
     const std::size_t e = up->second.second;
     return dead_after(parent, pins, e + 1, pins[e].args.at(0), depth + 1);
   }
 
   void walk(const mrb::Irep &irep) {
     for (const mrb::Irep &child : irep.reps) walk(child);
-    const std::vector<mrb::Insn> insns = decode_lowered(irep);
+    const std::vector<mrb::Insn> &insns = decode_lowered(irep);
     for (std::size_t i = 0; i < insns.size(); ++i)
       if (insns[i].op == mrb::OP_EXEC) exec_of[&child_at(irep, insns[i].args.at(1), insns[i].pc)] = {&irep, i};
   }
 
   void scan(const mrb::Irep &irep) {
     Body &b = bodies[&irep];
-    const std::vector<mrb::Insn> insns = decode_lowered(irep);
+    const std::vector<mrb::Insn> &insns = decode_lowered(irep);
     std::vector<bool> def_child(irep.reps.size(), false);
     std::vector<bool> sym_used(irep.syms.size(), false);
     auto ref_sym = [&](std::uint32_t s, std::size_t pc) {
@@ -7035,7 +7035,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   };
   std::vector<std::string> out;
   std::function<void(const mrb::Irep &, const std::string &)> walk = [&](const mrb::Irep &irep, const std::string &label) {
-    const std::vector<mrb::Insn> insns = decode_lowered(irep);
+    const std::vector<mrb::Insn> &insns = decode_lowered(irep);
     const TypeFacts tf = type_facts(irep, insns, no_complex, nullptr, nullptr);
     for (std::size_t i = 0; i < insns.size(); ++i) {
       const mrb::Insn &in = insns[i];
@@ -7182,7 +7182,7 @@ bool testing_aliases(const mrb::Irep &irep, std::set<std::string> &testing) {
   for (const std::string &sym : irep.syms) named = named || kTesting.count(sym) != 0;
   for (const mrb::Pool &p : irep.pool) named = named || (p.kind == mrb::Pool::Kind::Str && kTesting.count(p.s) != 0);
   if (named) {
-    const std::vector<mrb::Insn> insns = decode_lowered(irep);
+    const std::vector<mrb::Insn> &insns = decode_lowered(irep);
     for (std::size_t i = 0; i < insns.size(); ++i) {
       const mrb::Insn &in = insns[i];
       std::string name, old;
@@ -7213,7 +7213,7 @@ bool looks_up_computed_name(const mrb::Irep &irep, const std::set<std::string> &
   for (const mrb::Pool &p : irep.pool)
     named = named || (p.kind == mrb::Pool::Kind::Str && (testing.count(p.s) != 0 || kChanging.count(p.s) != 0));
   if (named) {
-    const std::vector<mrb::Insn> insns = decode_lowered(irep);
+    const std::vector<mrb::Insn> &insns = decode_lowered(irep);
     for (std::size_t i = 0; i < insns.size(); ++i) {
       const mrb::Insn &in = insns[i];
       if (!is_send(in.op)) continue;
@@ -7296,7 +7296,7 @@ bool looks_up_any_ivar(const mrb::Irep &irep, std::set<std::string> &literals) {
   for (const mrb::Pool &p : irep.pool)
     if (p.kind == mrb::Pool::Kind::Str) note(p.s);
   if (named) {
-    const std::vector<mrb::Insn> insns = decode_lowered(irep);
+    const std::vector<mrb::Insn> &insns = decode_lowered(irep);
     std::size_t values = 0, sent = 0;  // the names as values, and the literal sends that take one
     for (std::size_t i = 0; i < insns.size(); ++i) {
       const mrb::Insn &in = insns[i];
@@ -8653,7 +8653,7 @@ void kernel_scan(const mrb::Irep &irep, std::set<std::string> &defined, bool &ke
 
 std::size_t kernel_rewrite(mrb::Irep &irep, const std::set<std::string> &defined) {
   std::size_t count = 0;
-  const std::vector<mrb::Insn> insns = decode_lowered(irep);
+  const std::vector<mrb::Insn> &insns = decode_lowered(irep);
   for (std::size_t idx = 0; idx < insns.size(); ++idx) {
     const mrb::Insn &in = insns[idx];
     int self_op;
@@ -8720,7 +8720,7 @@ void rename_constants(mrb::Irep &irep, const std::map<std::string, std::string> 
 // constants the body sets are its singleton class's, which only it and its defs and blocks see. An object's singleton class
 // keeps no constants at run time, so each is renamed to a name of the site's own, a constant of Object.
 void scope_singleton_constants(mrb::Irep &irep, unsigned &site) {
-  const std::vector<mrb::Insn> insns = decode_lowered(irep);
+  const std::vector<mrb::Insn> &insns = decode_lowered(irep);
   std::set<std::string> made;  // the constants this body set before
   for (std::size_t i = 0; i < insns.size(); ++i) {
     const mrb::Insn &in = insns[i];
@@ -8766,7 +8766,7 @@ unsigned register_operands(int op) {
 // `def f = expr` (no parentheses) declares no local for the method's block, though super and the blocks below read R(1) for it:
 // its temporaries move up by one, which is the bytecode of `def f() = expr`.
 void reserve_block_register(mrb::Irep &irep) {
-  const std::vector<mrb::Insn> insns = decode_lowered(irep);
+  const std::vector<mrb::Insn> &insns = decode_lowered(irep);
   if (irep.nlocals == 1 && !insns.empty() && insns[0].op == mrb::OP_ENTER && insns[0].args[0] == 0) {
     for (std::size_t i = 0; i < insns.size(); ++i) {
       const mrb::Insn &in = insns[i];
@@ -8797,7 +8797,7 @@ void reserve_block_register(mrb::Irep &irep) {
 
 // A zsuper of a method with keywords: codegen.c clears the block that ARGARY puts in R[a+2] (a LOADNIL right after it).
 void keep_zsuper_blocks(mrb::Irep &irep) {
-  const std::vector<mrb::Insn> insns = decode_lowered(irep);
+  const std::vector<mrb::Insn> &insns = decode_lowered(irep);
   for (std::size_t i = 0; i + 1 < insns.size(); ++i) {
     if (insns[i].op != mrb::OP_ARGARY || ((insns[i].args[1] >> 4) & 1) == 0) continue;
     std::size_t j = i + 1;
