@@ -27,7 +27,7 @@ trap 'rm -rf "$work"' EXIT
 fail=0
 lib="$root/lean/.lake/build/lib"
 fns="Fx.entry Fx.sumList Fx.upTo Fx.getOr Fx.firstBig Fx.norm1 Fx.swap Fx.mkPt Fx.pick Fx.sumTo Fx.band Fx.eqn Fx.isSmall
-  Fx.clampAdd Fx.fact Fx.poly Fx.atMost Fx.greet"
+  Fx.clampAdd Fx.fact Fx.poly Fx.atMost Fx.greet Fx.twoIfs"
 
 # 1. The theorems.
 if ! LD_LIBRARY_PATH="$lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" LEAN_PATH="$lib" \
@@ -36,9 +36,9 @@ if ! LD_LIBRARY_PATH="$lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" LEAN_PATH="$lib
   cat "$work/check"; echo "FAIL: Proved.lean does not check"; fail=1
 fi
 naxioms=$(grep -c 'depends on axioms' "$work/check")
-if [ "$naxioms" -ne 19 ] ||
+if [ "$naxioms" -ne 20 ] ||
    grep 'depends on axioms' "$work/check" | grep -v 'depends on axioms: \[propext, Classical.choice, Quot.sound\]$'; then
-  echo "FAIL: want 19 theorems on Lean's own axioms only, got $naxioms"; fail=1
+  echo "FAIL: want 20 theorems on Lean's own axioms only, got $naxioms"; fail=1
 fi
 want=$(sed -n 's/^entry //p' "$work/check")
 
@@ -78,7 +78,7 @@ if ! ruby -e '
   fail=1
 fi
 nsame=$(wc -l < "$work/same" | tr -d ' ')
-[ "$nsame" -eq 19 ] || { echo "FAIL: want 19 functions compared, got $nsame"; fail=1; }
+[ "$nsame" -eq 20 ] || { echo "FAIL: want 20 functions compared, got $nsame"; fail=1; }
 
 # 4. Off: the same bytes.
 if ! LEANPATHB_PROVED=off LEANPATHB_WORK="$work/off" bash "$root/scripts/lean-pathb-run.sh" "$work/Defs.lean" Fx.entry \
@@ -96,4 +96,4 @@ if [ "$fail" -ne 0 ]; then
   echo "lean-pathb/proved: FAILED"
   exit 1
 fi
-echo "lean-pathb/proved: 19 theorems on Lean's own axioms, $nsame functions of the dump are the text of the proved module, program output $want"
+echo "lean-pathb/proved: 20 theorems on Lean's own axioms, $nsame functions of the dump are the text of the proved module, program output $want"

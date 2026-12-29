@@ -62,6 +62,10 @@ inductive Code where
   /-- The default arm. -/
   | altDefault (k : Code)
   | ret (x : Nat)
+  /-- A join point `j` with the parameters `ps` and the body `body`, in scope in `k`. -/
+  | jp (j : Nat) (ps : List Nat) (body : Code) (k : Code)
+  /-- A jump to the join point `j` with the arguments `args`. -/
+  | jmp (j : Nat) (args : List Nat)
   deriving Repr, Inhabited
 
 structure Fun where
@@ -150,49 +154,67 @@ def LetVal.eval (ext : Nat → List (Option Val) → Option Val) (prim : Prim) (
       | none => none
     | none => none
 
+/-- Bind `ps` to `vs`, one after the other. -/
+def Env.bindAll (e : Env) : List Nat → List Val → Env
+  | p :: ps, v :: vs => Env.bindAll (e.set p (some v)) ps vs
+  | _, _ => e
+
+/-- The join points in scope: what each computes from its arguments. -/
+abbrev Jps := Nat → Option (List Val → Option Val)
+
+def Jps.set (js : Jps) (j : Nat) (f : List Val → Option Val) : Jps := fun i => if i = j then some f else js i
+
 /-- What a body evaluates to. `scrut` is `none` for a body, and for the arms of a `cases` the index and the value
 that is taken apart. -/
-def Code.eval (ext : Nat → List (Option Val) → Option Val) (prim : Prim) : Code → Option (Nat × Val) → Env → Option Val
-  | .let_ x v k, none, e =>
+def Code.eval (ext : Nat → List (Option Val) → Option Val) (prim : Prim) :
+    Code → Option (Nat × Val) → Jps → Env → Option Val
+  | .let_ x v k, none, J, e =>
     match v.eval ext prim e with
-    | some r => k.eval ext prim none (e.set x r)
+    | some r => k.eval ext prim none J (e.set x r)
     | none => none
-  | .let_ _ _ _, some _, _ => none
-  | .casesBool x f t, none, e =>
+  | .let_ _ _ _, some _, _, _ => none
+  | .casesBool x f t, none, J, e =>
     match e x with
-    | some (.nat 0) => f.eval ext prim none e
-    | some (.nat 1) => t.eval ext prim none e
+    | some (.nat 0) => f.eval ext prim none J e
+    | some (.nat 1) => t.eval ext prim none J e
     | _ => none
-  | .casesBool _ _ _, some _, _ => none
-  | .casesNat x z p s, none, e =>
+  | .casesBool _ _ _, some _, _, _ => none
+  | .casesNat x z p s, none, J, e =>
     match e x with
-    | some (.nat 0) => z.eval ext prim none e
-    | some (.nat (n + 1)) => s.eval ext prim none (e.set p (some (.nat n)))
+    | some (.nat 0) => z.eval ext prim none J e
+    | some (.nat (n + 1)) => s.eval ext prim none J (e.set p (some (.nat n)))
     | _ => none
-  | .casesNat _ _ _ _, some _, _ => none
-  | .cases x tagged alts, none, e =>
+  | .casesNat _ _ _ _, some _, _, _ => none
+  | .cases x tagged alts, none, J, e =>
     match e x with
     | some v =>
       match (if tagged then v.tag else v.asNat) with
-      | some t => alts.eval ext prim (some (t, v)) e
+      | some t => alts.eval ext prim (some (t, v)) J e
       | none => none
     | none => none
-  | .cases _ _ _, some _, _ => none
-  | .alt tag ps body rest, some (t, v), e =>
+  | .cases _ _ _, some _, _, _ => none
+  | .alt tag ps body rest, some (t, v), J, e =>
     if t = tag then
       match e.bindFields v ps 0 with
-      | some e' => body.eval ext prim none e'
+      | some e' => body.eval ext prim none J e'
       | none => none
-    else rest.eval ext prim (some (t, v)) e
-  | .alt _ _ _ _, none, _ => none
-  | .altEnd, _, _ => none
-  | .altDefault k, some _, e => k.eval ext prim none e
-  | .altDefault _, none, _ => none
-  | .ret x, none, e => e x
-  | .ret _, some _, _ => none
+    else rest.eval ext prim (some (t, v)) J e
+  | .alt _ _ _ _, none, _, _ => none
+  | .altEnd, _, _, _ => none
+  | .altDefault k, some _, J, e => k.eval ext prim none J e
+  | .altDefault _, none, _, _ => none
+  | .ret x, none, _, e => e x
+  | .ret _, some _, _, _ => none
+  | .jp j ps body k, none, J, e => k.eval ext prim none (J.set j (fun vs => body.eval ext prim none J (e.bindAll ps vs))) e
+  | .jp _ _ _ _, some _, _, _ => none
+  | .jmp j args, none, J, e =>
+    match e.read args, J j with
+    | some vs, some f => f vs
+    | _, _ => none
+  | .jmp _ _, some _, _, _ => none
 
 def Fun.run (ext : Nat → List (Option Val) → Option Val) (prim : Prim) (f : Fun) (args : List (Option Val)) : Option Val :=
-  if args.length = f.nparams then f.body.eval ext prim none (Env.init args) else none
+  if args.length = f.nparams then f.body.eval ext prim none (fun _ => none) (Env.init args) else none
 
 abbrev Prog := Nat → Option Fun
 

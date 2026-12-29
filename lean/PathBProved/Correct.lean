@@ -110,22 +110,22 @@ theorem compileVal_correct (ext : Ext) (prim : Prim) {m m1 : Slots} {next x n1 :
     {ops : List Op} {e : Src.Env} {r : Regs}
     (h : compileVal m next x v = some (ops, m1, n1)) (inv : Inv m next e r) :
     match v.eval ext prim e with
-    | some val => ∃ r', Inv m1 n1 (e.set x val) r' ∧ ∀ k, (Ops.prepend ops k).exec ext prim r = k.exec ext prim r'
-    | none => ∀ k, (Ops.prepend ops k).exec ext prim r = none := by
+    | some val => ∃ r', Inv m1 n1 (e.set x val) r' ∧ (∀ s, s < next → r' s = r s) ∧ ∀ k L, (Ops.prepend ops k).exec ext prim L r = k.exec ext prim L r'
+    | none => ∀ k L, (Ops.prepend ops k).exec ext prim L r = none := by
   have fresh : ∀ (val : Val), Inv ((x, next) :: m) (next + 1) (e.set x (some val)) (r.set next (some val)) :=
     fun val => inv.bind (Nat.le_refl _) (Nat.lt_succ_self _) (fun s hs => set_below hs) set_self
   cases v with
   | lit n =>
     simp only [compileVal, Option.some.injEq, Prod.mk.injEq] at h
     obtain ⟨rfl, rfl, rfl⟩ := h
-    exact ⟨_, fresh _, fun k => by simp [Ops.prepend, Ops.exec]⟩
+    exact ⟨_, fresh _, fun s hs => set_below hs, fun k L => by simp [Ops.prepend, Ops.exec]⟩
   | alias y =>
     simp only [compileVal] at h
     split at h
     · rename_i s hs
       simp only [Option.some.injEq, Prod.mk.injEq] at h
       obtain ⟨rfl, rfl, rfl⟩ := h
-      exact ⟨r, inv.alias hs, fun k => rfl⟩
+      exact ⟨r, inv.alias hs, fun _ _ => rfl, fun k L => rfl⟩
     · cases h
   | bin op a b =>
     simp only [compileVal] at h
@@ -137,16 +137,16 @@ theorem compileVal_correct (ext : Ext) (prim : Prim) {m m1 : Slots} {next x n1 :
       have rb := (inv b sb hb).2
       simp only [Src.LetVal.eval]
       cases hx : e a with
-      | none => intro k; simp [Ops.prepend, Ops.exec, ra, hx]
+      | none => intro k L; simp [Ops.prepend, Ops.exec, ra, hx]
       | some vx =>
         cases hy : e b with
-        | none => intro k; simp [Ops.prepend, Ops.exec, ra, rb, hx, hy]
+        | none => intro k L; simp [Ops.prepend, Ops.exec, ra, rb, hx, hy]
         | some vy =>
           cases hv : op.eval vx vy with
-          | none => simp only [hv]; intro k; simp [Ops.prepend, Ops.exec, ra, rb, hx, hy, hv]
+          | none => simp only [hv]; intro k L; simp [Ops.prepend, Ops.exec, ra, rb, hx, hy, hv]
           | some val =>
             simp only [hv]
-            exact ⟨_, fresh val, fun k => by simp [Ops.prepend, Ops.exec, ra, rb, hx, hy, hv]⟩
+            exact ⟨_, fresh val, fun s hs => set_below hs, fun k L => by simp [Ops.prepend, Ops.exec, ra, rb, hx, hy, hv]⟩
     · cases h
   | succ a =>
     simp only [compileVal] at h
@@ -157,17 +157,18 @@ theorem compileVal_correct (ext : Ext) (prim : Prim) {m m1 : Slots} {next x n1 :
       have ⟨la, ra⟩ := inv a sa ha
       simp only [Src.LetVal.eval]
       cases hx : e a with
-      | none => intro k; simp [Ops.prepend, Ops.exec, set_below la, ra, hx]
+      | none => intro k L; simp [Ops.prepend, Ops.exec, set_below la, ra, hx]
       | some vx =>
         cases vx with
         | nat n =>
           refine ⟨(r.set next (some (.nat 1))).set (next + 1) (some (.nat (n + 1))),
             inv.bind (Nat.le_succ _) (Nat.lt_succ_self _)
-              (fun s hs => by rw [set_below (Nat.lt_succ_of_lt hs), set_below hs]) set_self, fun k => ?_⟩
+              (fun s hs => by rw [set_below (Nat.lt_succ_of_lt hs), set_below hs]) set_self,
+            fun s hs => by rw [set_below (Nat.lt_succ_of_lt hs), set_below hs], fun k L => ?_⟩
           simp [Ops.prepend, Ops.exec, set_below la, set_self, ra, hx, BinOp.eval, BinOp.evalNat]
-        | ctor t fs => intro k; simp [Ops.prepend, Ops.exec, set_below la, set_self, ra, hx, BinOp.eval]
-        | str t => intro k; simp [Ops.prepend, Ops.exec, set_below la, set_self, ra, hx, BinOp.eval]
-        | clo f ar cs => intro k; simp [Ops.prepend, Ops.exec, set_below la, set_self, ra, hx, BinOp.eval]
+        | ctor t fs => intro k L; simp [Ops.prepend, Ops.exec, set_below la, set_self, ra, hx, BinOp.eval]
+        | str t => intro k L; simp [Ops.prepend, Ops.exec, set_below la, set_self, ra, hx, BinOp.eval]
+        | clo f ar cs => intro k L; simp [Ops.prepend, Ops.exec, set_below la, set_self, ra, hx, BinOp.eval]
     · cases h
   | call f args =>
     simp only [compileVal] at h
@@ -178,18 +179,18 @@ theorem compileVal_correct (ext : Ext) (prim : Prim) {m m1 : Slots} {next x n1 :
       have rd := inv.readArgs args ss hss
       simp only [Src.LetVal.eval]
       cases hvs : e.readArgs args with
-      | none => intro k; simp [Ops.prepend, Ops.exec, rd, hvs]
+      | none => intro k L; simp [Ops.prepend, Ops.exec, rd, hvs]
       | some vs =>
         cases hv : ext f vs with
-        | none => simp only [hv]; intro k; simp [Ops.prepend, Ops.exec, rd, hvs, hv]
+        | none => simp only [hv]; intro k L; simp [Ops.prepend, Ops.exec, rd, hvs, hv]
         | some v =>
           simp only [hv]
-          exact ⟨_, fresh v, fun k => by simp [Ops.prepend, Ops.exec, rd, hvs, hv]⟩
+          exact ⟨_, fresh v, fun s hs => set_below hs, fun k L => by simp [Ops.prepend, Ops.exec, rd, hvs, hv]⟩
     · cases h
   | closure f arity =>
     simp only [compileVal, Option.some.injEq, Prod.mk.injEq] at h
     obtain ⟨rfl, rfl, rfl⟩ := h
-    exact ⟨_, fresh _, fun k => by simp [Ops.prepend, Ops.exec]⟩
+    exact ⟨_, fresh _, fun s hs => set_below hs, fun k L => by simp [Ops.prepend, Ops.exec]⟩
   | pap f arity caps =>
     simp only [compileVal] at h
     split at h
@@ -199,8 +200,8 @@ theorem compileVal_correct (ext : Ext) (prim : Prim) {m m1 : Slots} {next x n1 :
       have rd := inv.readArgs caps ss hss
       simp only [Src.LetVal.eval]
       cases hvs : e.readArgs caps with
-      | none => intro k; simp [Ops.prepend, Ops.exec, rd, hvs]
-      | some vs => exact ⟨_, fresh _, fun k => by simp [Ops.prepend, Ops.exec, rd, hvs]⟩
+      | none => intro k L; simp [Ops.prepend, Ops.exec, rd, hvs]
+      | some vs => exact ⟨_, fresh _, fun s hs => set_below hs, fun k L => by simp [Ops.prepend, Ops.exec, rd, hvs]⟩
     · cases h
   | ctor tag args =>
     simp only [compileVal] at h
@@ -211,8 +212,8 @@ theorem compileVal_correct (ext : Ext) (prim : Prim) {m m1 : Slots} {next x n1 :
       have rd := inv.read args ss hss
       simp only [Src.LetVal.eval]
       cases hvs : e.read args with
-      | none => intro k; simp [Ops.prepend, Ops.exec, rd, hvs]
-      | some vs => exact ⟨_, fresh _, fun k => by simp [Ops.prepend, Ops.exec, rd, hvs]⟩
+      | none => intro k L; simp [Ops.prepend, Ops.exec, rd, hvs]
+      | some vs => exact ⟨_, fresh _, fun s hs => set_below hs, fun k L => by simp [Ops.prepend, Ops.exec, rd, hvs]⟩
     · cases h
   | proj i y =>
     simp only [compileVal] at h
@@ -223,18 +224,18 @@ theorem compileVal_correct (ext : Ext) (prim : Prim) {m m1 : Slots} {next x n1 :
       have ry := (inv y s hs).2
       simp only [Src.LetVal.eval]
       cases hy : e y with
-      | none => intro k; simp [Ops.prepend, Ops.exec, ry, hy]
+      | none => intro k L; simp [Ops.prepend, Ops.exec, ry, hy]
       | some vy =>
         cases hf : vy.field i with
-        | none => simp only [hf]; intro k; simp [Ops.prepend, Ops.exec, ry, hy, hf]
+        | none => simp only [hf]; intro k L; simp [Ops.prepend, Ops.exec, ry, hy, hf]
         | some fv =>
           simp only [hf]
-          exact ⟨_, fresh fv, fun k => by simp [Ops.prepend, Ops.exec, ry, hy, hf]⟩
+          exact ⟨_, fresh fv, fun s hs => set_below hs, fun k L => by simp [Ops.prepend, Ops.exec, ry, hy, hf]⟩
     · cases h
   | str str =>
     simp only [compileVal, Option.some.injEq, Prod.mk.injEq] at h
     obtain ⟨rfl, rfl, rfl⟩ := h
-    exact ⟨_, fresh _, fun k => by simp [Ops.prepend, Ops.exec]⟩
+    exact ⟨_, fresh _, fun s hs => set_below hs, fun k L => by simp [Ops.prepend, Ops.exec]⟩
   | extern name args =>
     simp only [compileVal] at h
     split at h
@@ -244,13 +245,13 @@ theorem compileVal_correct (ext : Ext) (prim : Prim) {m m1 : Slots} {next x n1 :
       have rd := inv.read args ss hss
       simp only [Src.LetVal.eval]
       cases hvs : e.read args with
-      | none => intro k; simp [Ops.prepend, Ops.exec, rd, hvs]
+      | none => intro k L; simp [Ops.prepend, Ops.exec, rd, hvs]
       | some vs =>
         cases hv : prim name vs with
-        | none => simp only [hv]; intro k; simp [Ops.prepend, Ops.exec, rd, hvs, hv]
+        | none => simp only [hv]; intro k L; simp [Ops.prepend, Ops.exec, rd, hvs, hv]
         | some v =>
           simp only [hv]
-          exact ⟨_, fresh v, fun k => by simp [Ops.prepend, Ops.exec, rd, hvs, hv]⟩
+          exact ⟨_, fresh v, fun s hs => set_below hs, fun k L => by simp [Ops.prepend, Ops.exec, rd, hvs, hv]⟩
     · cases h
 
 theorem bindFields_next (d : Nat) : ∀ (ps : List Nat) (j : Nat) (m : Slots) (next : Nat) (ops : List Op)
@@ -277,15 +278,15 @@ theorem bindFields_correct (ext : Ext) (prim : Prim) (d : Nat) (v : Val) :
       (n' : Nat), bindFields d ps j m next = (ops, m', n') → Inv m next e r → d < next → r d = some v →
       match e.bindFields v ps j with
       | some e' => ∃ r', Inv m' n' e' r' ∧ (∀ s, s < next → r' s = r s) ∧
-          ∀ k, (Ops.prepend ops k).exec ext prim r = k.exec ext prim r'
-      | none => ∀ k, (Ops.prepend ops k).exec ext prim r = none := by
+          ∀ k L, (Ops.prepend ops k).exec ext prim L r = k.exec ext prim L r'
+      | none => ∀ k L, (Ops.prepend ops k).exec ext prim L r = none := by
   intro ps
   induction ps with
   | nil =>
     intro j m next e r ops m' n' h inv _ _
     simp only [bindFields, Prod.mk.injEq] at h
     obtain ⟨rfl, rfl, rfl⟩ := h
-    exact ⟨r, inv, fun _ _ => rfl, fun _ => rfl⟩
+    exact ⟨r, inv, fun _ _ => rfl, fun _ _ => rfl⟩
   | cons p ps ih =>
     intro j m next e r ops m' n' h inv hd hv
     simp only [bindFields] at h
@@ -298,7 +299,7 @@ theorem bindFields_correct (ext : Ext) (prim : Prim) (d : Nat) (v : Val) :
         obtain ⟨rfl, rfl, rfl⟩ := h
         simp only [Src.Env.bindFields]
         cases hf : v.field j with
-        | none => simp only; exact fun k => by simp [Ops.prepend, Ops.exec, hv, hf]
+        | none => simp only; exact fun k L => by simp [Ops.prepend, Ops.exec, hv, hf]
         | some fv =>
           have inv1 : Inv ((p, next) :: m) (next + 1) (e.set p (some fv)) (r.set next (some fv)) :=
             inv.bind (Nat.le_refl _) (Nat.lt_succ_self _) (fun s hs => set_below hs) set_self
@@ -307,23 +308,23 @@ theorem bindFields_correct (ext : Ext) (prim : Prim) (d : Nat) (v : Val) :
           | none =>
             rw [hb] at hrest
             simp only [hb]
-            intro k
+            intro k L
             simp only [Ops.prepend, Ops.exec, hv, hf]
-            exact hrest k
+            exact hrest k L
           | some e' =>
             rw [hb] at hrest
             simp only [hb]
             obtain ⟨r', inv', hr', hk⟩ := hrest
-            refine ⟨r', inv', fun s hs => by rw [hr' s (Nat.lt_succ_of_lt hs), set_below hs], fun k => ?_⟩
+            refine ⟨r', inv', fun s hs => by rw [hr' s (Nat.lt_succ_of_lt hs), set_below hs], fun k L => ?_⟩
             simp only [Ops.prepend, Ops.exec, hv, hf]
-            exact hk k
+            exact hk k L
 
-theorem compileCode_next : ∀ (c : Src.Code) (scrut : Option Nat) (m : Slots) (next : Nat) (out : Out) (n : Nat),
-    compileCode c scrut m next = some (out, n) → next ≤ n := by
+theorem compileCode_next : ∀ (c : Src.Code) (scrut : Option Nat) (jm : JSlots) (m : Slots) (next : Nat)
+    (out : Out) (n : Nat), compileCode c scrut jm m next = some (out, n) → next ≤ n := by
   intro c
   induction c with
   | let_ x v k ih =>
-    intro scrut m next out n h
+    intro scrut jm m next out n h
     cases scrut with
     | some d => simp [compileCode] at h
     | none =>
@@ -334,12 +335,12 @@ theorem compileCode_next : ∀ (c : Src.Code) (scrut : Option Nat) (m : Slots) (
         · rename_i kops n2 hk
           simp only [Option.some.injEq, Prod.mk.injEq] at h
           have := compileVal_next hv
-          have := ih _ _ _ _ _ hk
+          have := ih _ _ _ _ _ _ hk
           omega
         · cases h
       · cases h
   | casesBool x f t ihf iht =>
-    intro scrut m next out n h
+    intro scrut jm m next out n h
     cases scrut with
     | some d => simp [compileCode] at h
     | none =>
@@ -350,14 +351,14 @@ theorem compileCode_next : ∀ (c : Src.Code) (scrut : Option Nat) (m : Slots) (
           split at h
           · rename_i to n2 ht
             simp only [Option.some.injEq, Prod.mk.injEq] at h
-            have := ihf _ _ _ _ _ hf
-            have := iht _ _ _ _ _ ht
+            have := ihf _ _ _ _ _ _ hf
+            have := iht _ _ _ _ _ _ ht
             omega
           · cases h
         · cases h
       · cases h
   | casesNat x z p s ihz ihs =>
-    intro scrut m next out n h
+    intro scrut jm m next out n h
     cases scrut with
     | some d => simp [compileCode] at h
     | none =>
@@ -368,14 +369,14 @@ theorem compileCode_next : ∀ (c : Src.Code) (scrut : Option Nat) (m : Slots) (
           split at h
           · rename_i so n2 hs
             simp only [Option.some.injEq, Prod.mk.injEq] at h
-            have := ihz _ _ _ _ _ hz
-            have := ihs _ _ _ _ _ hs
+            have := ihz _ _ _ _ _ _ hz
+            have := ihs _ _ _ _ _ _ hs
             omega
           · cases h
         · cases h
       · cases h
   | cases x tagged alts ih =>
-    intro scrut m next out n h
+    intro scrut jm m next out n h
     cases scrut with
     | some d => simp [compileCode] at h
     | none =>
@@ -383,15 +384,15 @@ theorem compileCode_next : ∀ (c : Src.Code) (scrut : Option Nat) (m : Slots) (
       split at h
       · split at h
         · rename_i arms n0 ha
-          have := ih _ _ _ _ _ ha
+          have := ih _ _ _ _ _ _ ha
           cases tagged <;> simp at h <;> omega
         · rename_i arms dops n0 ha
-          have := ih _ _ _ _ _ ha
+          have := ih _ _ _ _ _ _ ha
           cases tagged <;> simp at h <;> omega
         · cases h
       · cases h
   | alt tag ps body rest ihb ihr =>
-    intro scrut m next out n h
+    intro scrut jm m next out n h
     cases scrut with
     | none => simp [compileCode] at h
     | some d =>
@@ -407,19 +408,19 @@ theorem compileCode_next : ∀ (c : Src.Code) (scrut : Option Nat) (m : Slots) (
             split at h
             · rename_i arms dflt n3 hr
               simp only [Option.some.injEq, Prod.mk.injEq] at h
-              have := ihb _ _ _ _ _ hb
-              have := ihr _ _ _ _ _ hr
+              have := ihb _ _ _ _ _ _ hb
+              have := ihr _ _ _ _ _ _ hr
               have := bindFields_next _ _ _ _ _ _ _ _ hbf
               omega
             · cases h
           · cases h
   | altEnd =>
-    intro scrut m next out n h
+    intro scrut jm m next out n h
     cases scrut with
     | none => simp [compileCode] at h
     | some d => simp only [compileCode, Option.some.injEq, Prod.mk.injEq] at h; omega
   | altDefault k ih =>
-    intro scrut m next out n h
+    intro scrut jm m next out n h
     cases scrut with
     | none => simp [compileCode] at h
     | some d =>
@@ -427,11 +428,11 @@ theorem compileCode_next : ∀ (c : Src.Code) (scrut : Option Nat) (m : Slots) (
       split at h
       · rename_i ops n0 hk
         simp only [Option.some.injEq, Prod.mk.injEq] at h
-        have := ih _ _ _ _ _ hk
+        have := ih _ _ _ _ _ _ hk
         omega
       · cases h
   | ret x =>
-    intro scrut m next out n h
+    intro scrut jm m next out n h
     cases scrut with
     | some d => simp [compileCode] at h
     | none =>
@@ -440,24 +441,177 @@ theorem compileCode_next : ∀ (c : Src.Code) (scrut : Option Nat) (m : Slots) (
       · simp only [Option.some.injEq, Prod.mk.injEq] at h
         omega
       · cases h
+  | jp j ps body k ihb ihk =>
+    intro scrut jm m next out n h
+    cases scrut with
+    | some d => simp [compileCode] at h
+    | none =>
+      simp only [compileCode] at h
+      cases hbp : bindParams ps m next with
+      | mk m1 sl =>
+        rw [hbp] at h
+        simp only at h
+        split at h
+        · rename_i kops n1 hk
+          split at h
+          · rename_i bops n2 hb
+            simp only [Option.some.injEq, Prod.mk.injEq] at h
+            have := ihk _ _ _ _ _ _ hk
+            have := ihb _ _ _ _ _ _ hb
+            omega
+          · cases h
+        · cases h
+  | jmp j args =>
+    intro scrut jm m next out n h
+    cases scrut with
+    | some d => simp [compileCode] at h
+    | none =>
+      simp only [compileCode] at h
+      split at h
+      · split at h
+        · simp only [Option.some.injEq, Prod.mk.injEq] at h
+          omega
+        · cases h
+      · cases h
+
+/-! ## Join points -/
+
+/-- The join points in scope: a `goto` to the label of one, from slots that are as they were below `nJ` where it
+was met and hold the arguments in its parameter slots, goes on as the join point does on those arguments. -/
+def JInv (jm : JSlots) (next : Nat) (r : Regs) (J : Src.Jps) (L : IR.Labels) : Prop :=
+  ∀ j ps, jm.find j = some ps → ∃ f g nJ, J j = some f ∧ L j = some g ∧ nJ ≤ next ∧
+    (∀ s, s < nJ → notIn s ps = true) ∧
+    ∀ (r' : Regs) (vs : List Val), (∀ s, s < nJ → r' s = r s) → r'.read ps = some vs → g r' = f vs
+
+theorem JInv.mono {jm : JSlots} {next n' : Nat} {r r' : Regs} {J : Src.Jps} {L : IR.Labels}
+    (h : JInv jm next r J L) (hn : next ≤ n') (hr : ∀ s, s < next → r' s = r s) : JInv jm n' r' J L := by
+  intro j ps hj
+  obtain ⟨f, g, nJ, hf, hg, hle, hps, hrel⟩ := h j ps hj
+  exact ⟨f, g, nJ, hf, hg, Nat.le_trans hle hn, hps, fun r2 vs h2 hread =>
+    hrel r2 vs (fun s hs => by rw [h2 s hs, hr s (Nat.lt_of_lt_of_le hs hle)]) hread⟩
+
+theorem notIn_cons {x a : Nat} {l : List Nat} (h : notIn x (a :: l) = true) : x ≠ a ∧ notIn x l = true := by
+  simpa [notIn] using h
+
+theorem bindParams_ge : ∀ (ps : List Nat) (m : Slots) (next : Nat) (m' : Slots) (sl : List Nat),
+    bindParams ps m next = (m', sl) → ∀ s, s < next → notIn s sl = true := by
+  intro ps
+  induction ps with
+  | nil => intro m next m' sl h s _; simp only [bindParams, Prod.mk.injEq] at h; rw [← h.2]; rfl
+  | cons p ps ih =>
+    intro m next m' sl h s hs
+    simp only [bindParams] at h
+    cases hrec : bindParams ps ((p, next) :: m) (next + 1) with
+    | mk m0 sl0 =>
+      rw [hrec] at h
+      simp only [Prod.mk.injEq] at h
+      rw [← h.2]
+      have := ih _ _ _ _ hrec s (by omega)
+      simp [notIn, this, Nat.ne_of_lt hs]
+
+/-- The parameters of a join point: when their slots hold `vs`, the slots hold the variables with the parameters
+bound to `vs`. -/
+theorem bindParams_inv : ∀ (ps : List Nat) (m : Slots) (next : Nat) (e : Src.Env) (r : Regs) (vs : List Val)
+    (m' : Slots) (sl : List Nat), bindParams ps m next = (m', sl) → Inv m next e r → r.read sl = some vs →
+    Inv m' (next + ps.length) (e.bindAll ps vs) r := by
+  intro ps
+  induction ps with
+  | nil =>
+    intro m next e r vs m' sl h inv _
+    simp only [bindParams, Prod.mk.injEq] at h
+    rw [← h.1]
+    exact inv
+  | cons p ps ih =>
+    intro m next e r vs m' sl h inv hread
+    simp only [bindParams] at h
+    cases hrec : bindParams ps ((p, next) :: m) (next + 1) with
+    | mk m0 sl0 =>
+      rw [hrec] at h
+      simp only [Prod.mk.injEq] at h
+      obtain ⟨rfl, rfl⟩ := h
+      simp only [Regs.read] at hread
+      split at hread
+      · rename_i v vs' hv hvs
+        simp only [Option.some.injEq] at hread
+        subst hread
+        have := ih _ _ (e.set p (some v)) r vs' _ _ hrec
+          (inv.bind (Nat.le_refl _) (Nat.lt_succ_self _) (fun _ _ => rfl) hv) hvs
+        simp only [Src.Env.bindAll, List.length_cons]
+        have e1 : next + (ps.length + 1) = next + 1 + ps.length := by omega
+        rw [e1]
+        exact this
+      · cases hread
+
+theorem copies_notIn : ∀ (ps ss : List Nat) (r : Regs) (x : Nat), notIn x ps = true →
+    Regs.copies (ps.zip ss) r x = r x := by
+  intro ps
+  induction ps with
+  | nil => intro ss r x _; rfl
+  | cons p ps ih =>
+    intro ss r x h
+    cases ss with
+    | nil => rfl
+    | cons s ss =>
+      have ⟨h1, h2⟩ := notIn_cons h
+      show Regs.copies (ps.zip ss) (r.set p (r s)) x = r x
+      rw [ih ss _ x h2]
+      simp [Regs.set, h1]
+
+theorem read_set_notIn : ∀ (ss : List Nat) (r : Regs) (p : Nat) (v : Option Val), notIn p ss = true →
+    (r.set p v).read ss = r.read ss := by
+  intro ss
+  induction ss with
+  | nil => intro r p v _; rfl
+  | cons a l ih =>
+    intro r p v h
+    have ⟨h1, h2⟩ := notIn_cons h
+    have h3 : a ≠ p := fun h => h1 h.symm
+    simp only [Regs.read, ih r p v h2]
+    simp [Regs.set, h3]
+
+/-- The copies of a jump, one after the other, leave the parameter slots holding what the argument slots held. -/
+theorem copies_read : ∀ (ps ss : List Nat) (r : Regs), okCopies ps ss = true →
+    (Regs.copies (ps.zip ss) r).read ps = r.read ss ∧ (ps.zip ss).map (·.2) = ss := by
+  intro ps
+  induction ps with
+  | nil =>
+    intro ss r h
+    cases ss with
+    | nil => exact ⟨rfl, rfl⟩
+    | cons s ss => simp [okCopies] at h
+  | cons p ps ih =>
+    intro ss r h
+    cases ss with
+    | nil => simp [okCopies] at h
+    | cons s ss =>
+      simp only [okCopies, Bool.and_eq_true] at h
+      obtain ⟨⟨⟨_, h2⟩, h3⟩, h4⟩ := h
+      have ⟨i1, i2⟩ := ih ss (r.set p (r s)) h4
+      refine ⟨?_, by show s :: (ps.zip ss).map (·.2) = s :: ss; rw [i2]⟩
+      show (Regs.copies (ps.zip ss) (r.set p (r s))).read (p :: ps) = r.read (s :: ss)
+      simp only [Regs.read, i1, copies_notIn ps ss _ p h2, read_set_notIn ss r p _ h3]
+      simp [Regs.set]
 
 /-- What `compileCode` gives means what the source means. For a body: its operations, run on slots that hold its
 variables, give what the body evaluates to (the same value, or both nothing). For the arms of a `cases` on the value
 `v` in slot `d`: running the arm of index `t`, or the default, gives what the arms evaluate to for `t` and `v`. -/
-def OutOK (ext : Ext) (prim : Prim) (c : Src.Code) (scrut : Option Nat) (next : Nat) (e : Src.Env) (r : Regs) (out : Out) : Prop :=
+def OutOK (ext : Ext) (prim : Prim) (c : Src.Code) (scrut : Option Nat) (next : Nat) (e : Src.Env) (r : Regs)
+    (J : Src.Jps) (L : IR.Labels) (out : Out) : Prop :=
   match scrut, out with
-  | none, .code ops => ops.exec ext prim r = c.eval ext prim none e
+  | none, .code ops => ops.exec ext prim L r = c.eval ext prim none J e
   | some d, .alts arms dflt => d < next → ∀ (t : Nat) (v : Val), r d = some v →
-      arms.exec ext prim t (match dflt with | none => none | some dops => dops.exec ext prim r) r = c.eval ext prim (some (t, v)) e
+      arms.exec ext prim L t (match dflt with | none => none | some dops => dops.exec ext prim L r) r = c.eval ext prim (some (t, v)) J e
   | _, _ => False
 
 theorem compileCode_ok (ext : Ext) (prim : Prim) :
-    ∀ (c : Src.Code) (scrut : Option Nat) (m : Slots) (next : Nat) (e : Src.Env) (r : Regs) (out : Out) (n : Nat),
-      compileCode c scrut m next = some (out, n) → Inv m next e r → OutOK ext prim c scrut next e r out := by
+    ∀ (c : Src.Code) (scrut : Option Nat) (jm : JSlots) (m : Slots) (next : Nat) (e : Src.Env) (r : Regs)
+      (J : Src.Jps) (L : IR.Labels) (out : Out) (n : Nat),
+      compileCode c scrut jm m next = some (out, n) → Inv m next e r → JInv jm next r J L →
+      OutOK ext prim c scrut next e r J L out := by
   intro c
   induction c with
   | let_ x v k ih =>
-    intro scrut m next e r out n h inv
+    intro scrut jm m next e r J L out n h inv jinv
     cases scrut with
     | some d => simp [compileCode] at h
     | none =>
@@ -471,17 +625,17 @@ theorem compileCode_ok (ext : Ext) (prim : Prim) :
           have hc := compileVal_correct ext prim hv inv
           simp only [OutOK, Src.Code.eval]
           cases hval : v.eval ext prim e with
-          | none => rw [hval] at hc; exact hc kops
+          | none => rw [hval] at hc; exact hc kops L
           | some val =>
             rw [hval] at hc
-            obtain ⟨r', inv', hr'⟩ := hc
-            rw [hr' kops]
-            have := ih _ _ _ _ _ _ _ hk inv'
+            obtain ⟨r', inv', hfr, hr'⟩ := hc
+            rw [hr' kops L]
+            have := ih _ _ _ _ _ _ _ _ _ _ hk inv' (jinv.mono (compileVal_next hv) hfr)
             simpa only [OutOK] using this
         · cases h
       · cases h
   | casesBool x f t ihf iht =>
-    intro scrut m next e r out n h inv
+    intro scrut jm m next e r J L out n h inv jinv
     cases scrut with
     | some d => simp [compileCode] at h
     | none =>
@@ -495,8 +649,9 @@ theorem compileCode_ok (ext : Ext) (prim : Prim) :
             simp only [Option.some.injEq, Prod.mk.injEq] at h
             obtain ⟨rfl, rfl⟩ := h
             have rd := (inv x d hd).2
-            have h0 := ihf _ _ _ _ _ _ _ hf inv
-            have h1 := iht _ _ _ _ _ _ _ ht (inv.mono (compileCode_next _ _ _ _ _ _ hf) (fun _ _ => rfl))
+            have h0 := ihf _ _ _ _ _ _ _ _ _ _ hf inv jinv
+            have h1 := iht _ _ _ _ _ _ _ _ _ _ ht (inv.mono (compileCode_next _ _ _ _ _ _ _ hf) (fun _ _ => rfl))
+              (jinv.mono (compileCode_next _ _ _ _ _ _ _ hf) (fun _ _ => rfl))
             simp only [OutOK] at h0 h1 ⊢
             simp only [Ops.exec, Src.Code.eval, rd]
             cases hx : e x with
@@ -515,7 +670,7 @@ theorem compileCode_ok (ext : Ext) (prim : Prim) :
         · cases h
       · cases h
   | casesNat x z p s ihz ihs =>
-    intro scrut m next e r out n h inv
+    intro scrut jm m next e r J L out n h inv jinv
     cases scrut with
     | some d => simp [compileCode] at h
     | none =>
@@ -529,9 +684,9 @@ theorem compileCode_ok (ext : Ext) (prim : Prim) :
             simp only [Option.some.injEq, Prod.mk.injEq] at h
             obtain ⟨rfl, rfl⟩ := h
             have ⟨ld, rd⟩ := inv x d hd
-            have l1 := compileCode_next _ _ _ _ _ _ hz
-            have l2 := compileCode_next _ _ _ _ _ _ hs
-            have h0 := ihz _ _ _ _ _ _ _ hz inv
+            have l1 := compileCode_next _ _ _ _ _ _ _ hz
+            have l2 := compileCode_next _ _ _ _ _ _ _ hs
+            have h0 := ihz _ _ _ _ _ _ _ _ _ _ hz inv jinv
             simp only [OutOK] at h0 ⊢
             simp only [Ops.exec, Src.Code.eval, rd]
             cases hx : e x with
@@ -545,12 +700,16 @@ theorem compileCode_ok (ext : Ext) (prim : Prim) :
                   have hd2 : d < n2 := by omega
                   simp only [Arms.exec, Nat.succ_ne_zero, if_false, set_self, set_below hd2, rd, hx, BinOp.eval,
                     BinOp.evalNat, Nat.add_sub_cancel]
-                  have h1 := ihs _ _ _ (e.set p (some (.nat k)))
-                    (((r.set n2 (some (.nat 1))).set n1 (some (.nat k)))) _ _ hs
+                  have h1 := ihs _ _ _ _ (e.set p (some (.nat k)))
+                    (((r.set n2 (some (.nat 1))).set n1 (some (.nat k)))) _ _ _ _ hs
                     (inv.bind l1 (Nat.lt_succ_self _) (fun t ht => by
                       have : t < n2 := by omega
                       have htn : t ≠ n1 := by omega
                       simp [Regs.set, htn, Nat.ne_of_lt this]) set_self)
+                    (jinv.mono (by omega) (fun t ht => by
+                      have : t < n2 := by omega
+                      have htn : t ≠ n1 := by omega
+                      simp [Regs.set, htn, Nat.ne_of_lt this]))
                   simpa only [OutOK] using h1
               | ctor t fs => rfl
               | str t => rfl
@@ -559,7 +718,7 @@ theorem compileCode_ok (ext : Ext) (prim : Prim) :
         · cases h
       · cases h
   | cases x tagged alts ih =>
-    intro scrut m next e r out n h inv
+    intro scrut jm m next e r J L out n h inv jinv
     cases scrut with
     | some d => simp [compileCode] at h
     | none =>
@@ -569,12 +728,12 @@ theorem compileCode_ok (ext : Ext) (prim : Prim) :
         have ⟨ld, rd⟩ := inv x d hd
         split at h
         · rename_i arms n0 ha
-          have ln := compileCode_next _ _ _ _ _ _ ha
+          have ln := compileCode_next _ _ _ _ _ _ _ ha
           cases tagged with
           | false =>
             simp only [Bool.false_eq_true, if_false, Option.some.injEq, Prod.mk.injEq] at h
             obtain ⟨rfl, rfl⟩ := h
-            have hA := ih _ _ _ _ _ _ _ ha inv
+            have hA := ih _ _ _ _ _ _ _ _ _ _ ha inv jinv
             simp only [OutOK] at hA ⊢
             simp only [Ops.exec, Src.Code.eval, rd, Bool.false_eq_true, if_false]
             cases hx : e x with
@@ -597,18 +756,19 @@ theorem compileCode_ok (ext : Ext) (prim : Prim) :
               | none => rfl
               | some t =>
                 dsimp only
-                have hA := ih _ _ _ e (r.set n0 (some (.nat t))) _ _ ha
+                have hA := ih _ _ _ _ e (r.set n0 (some (.nat t))) _ _ _ _ ha
                   (inv.mono (Nat.le_refl _) (fun s hs => set_below (by omega)))
+                  (jinv.mono (Nat.le_refl _) (fun s hs => set_below (by omega)))
                 simp only [OutOK] at hA
                 simp only [set_self]
                 exact hA ld t v (by rw [set_below (by omega), rd, hx])
         · rename_i arms dops n0 ha
-          have ln := compileCode_next _ _ _ _ _ _ ha
+          have ln := compileCode_next _ _ _ _ _ _ _ ha
           cases tagged with
           | false =>
             simp only [Bool.false_eq_true, if_false, Option.some.injEq, Prod.mk.injEq] at h
             obtain ⟨rfl, rfl⟩ := h
-            have hA := ih _ _ _ _ _ _ _ ha inv
+            have hA := ih _ _ _ _ _ _ _ _ _ _ ha inv jinv
             simp only [OutOK] at hA ⊢
             simp only [Ops.exec, Src.Code.eval, rd, Bool.false_eq_true, if_false]
             cases hx : e x with
@@ -631,15 +791,16 @@ theorem compileCode_ok (ext : Ext) (prim : Prim) :
               | none => rfl
               | some t =>
                 dsimp only
-                have hA := ih _ _ _ e (r.set n0 (some (.nat t))) _ _ ha
+                have hA := ih _ _ _ _ e (r.set n0 (some (.nat t))) _ _ _ _ ha
                   (inv.mono (Nat.le_refl _) (fun s hs => set_below (by omega)))
+                  (jinv.mono (Nat.le_refl _) (fun s hs => set_below (by omega)))
                 simp only [OutOK] at hA
                 simp only [set_self]
                 exact hA ld t v (by rw [set_below (by omega), rd, hx])
         · cases h
       · cases h
   | alt tag ps body rest ihb ihr =>
-    intro scrut m next e r out n h inv
+    intro scrut jm m next e r J L out n h inv jinv
     cases scrut with
     | none => simp [compileCode] at h
     | some d =>
@@ -657,7 +818,7 @@ theorem compileCode_ok (ext : Ext) (prim : Prim) :
               simp only [Option.some.injEq, Prod.mk.injEq] at h
               obtain ⟨rfl, rfl⟩ := h
               have l1 := bindFields_next _ _ _ _ _ _ _ _ hbf
-              have l2 := compileCode_next _ _ _ _ _ _ hb
+              have l2 := compileCode_next _ _ _ _ _ _ _ hb
               simp only [OutOK]
               intro hd t v hv
               simp only [Arms.exec, Src.Code.eval]
@@ -665,21 +826,22 @@ theorem compileCode_ok (ext : Ext) (prim : Prim) :
               · simp only [htt, if_true]
                 have hf := bindFields_correct ext prim d v ps 0 m next e r pops m1 n1 hbf inv hd hv
                 cases hbe : Src.Env.bindFields e v ps 0 with
-                | none => rw [hbe] at hf; exact hf bops
+                | none => rw [hbe] at hf; exact hf bops L
                 | some e' =>
                   rw [hbe] at hf
-                  obtain ⟨r', inv', _, hk⟩ := hf
-                  rw [hk bops]
-                  have := ihb _ _ _ _ _ _ _ hb inv'
+                  obtain ⟨r', inv', hfr, hk⟩ := hf
+                  rw [hk bops L]
+                  have := ihb _ _ _ _ _ _ _ _ _ _ hb inv' (jinv.mono l1 hfr)
                   simpa only [OutOK] using this
               · simp only [htt, if_false]
-                have := ihr _ _ _ _ _ _ _ hr (inv.mono (by omega : next ≤ n2) (fun _ _ => rfl))
+                have := ihr _ _ _ _ _ _ _ _ _ _ hr (inv.mono (by omega : next ≤ n2) (fun _ _ => rfl))
+                  (jinv.mono (by omega : next ≤ n2) (fun _ _ => rfl))
                 simp only [OutOK] at this
                 exact this (by omega) t v hv
             · cases h
           · cases h
   | altEnd =>
-    intro scrut m next e r out n h inv
+    intro scrut jm m next e r J L out n h inv jinv
     cases scrut with
     | none => simp [compileCode] at h
     | some d =>
@@ -689,7 +851,7 @@ theorem compileCode_ok (ext : Ext) (prim : Prim) :
       intro _ t v _
       rfl
   | altDefault k ih =>
-    intro scrut m next e r out n h inv
+    intro scrut jm m next e r J L out n h inv jinv
     cases scrut with
     | none => simp [compileCode] at h
     | some d =>
@@ -698,14 +860,14 @@ theorem compileCode_ok (ext : Ext) (prim : Prim) :
       · rename_i ops n0 hk
         simp only [Option.some.injEq, Prod.mk.injEq] at h
         obtain ⟨rfl, rfl⟩ := h
-        have := ih _ _ _ _ _ _ _ hk inv
+        have := ih _ _ _ _ _ _ _ _ _ _ hk inv jinv
         simp only [OutOK] at this ⊢
         intro _ t v _
         simp only [Arms.exec, Src.Code.eval]
         exact this
       · cases h
   | ret x =>
-    intro scrut m next e r out n h inv
+    intro scrut jm m next e r J L out n h inv jinv
     cases scrut with
     | some d => simp [compileCode] at h
     | none =>
@@ -717,12 +879,77 @@ theorem compileCode_ok (ext : Ext) (prim : Prim) :
         simp only [OutOK, Ops.exec, Src.Code.eval, (inv x s hs).2]
       · cases h
 
+  | jp j ps body k ihb ihk =>
+    intro scrut jm m next e r J L out n h inv jinv
+    cases scrut with
+    | some d => simp [compileCode] at h
+    | none =>
+      simp only [compileCode] at h
+      cases hbp : bindParams ps m next with
+      | mk m1 sl =>
+        rw [hbp] at h
+        simp only at h
+        split at h
+        · rename_i kops n1 hk
+          split at h
+          · rename_i bops n2 hb
+            simp only [Option.some.injEq, Prod.mk.injEq] at h
+            obtain ⟨rfl, rfl⟩ := h
+            have l1 := compileCode_next _ _ _ _ _ _ _ hk
+            simp only [OutOK, Ops.exec, Src.Code.eval]
+            have hk' := ihk _ _ _ _ e r (J.set j (fun vs => body.eval ext prim none J (e.bindAll ps vs)))
+              (L.set j (fun r' => bops.exec ext prim L r')) _ _ hk
+              (inv.mono (Nat.le_add_right _ _) (fun _ _ => rfl)) ?_
+            · simpa only [OutOK] using hk'
+            · intro j' ps' hj'
+              simp only [JSlots.find] at hj'
+              by_cases hjj : j' = j
+              · simp only [hjj, if_true, Option.some.injEq] at hj'
+                subst hj'
+                refine ⟨fun vs => body.eval ext prim none J (e.bindAll ps vs), fun r' => bops.exec ext prim L r', next,
+                  by simp [Src.Jps.set, hjj], by simp [IR.Labels.set, hjj], Nat.le_add_right _ _,
+                  bindParams_ge _ _ _ _ _ hbp, ?_⟩
+                intro r' vs hfr hread
+                have inv1 := bindParams_inv _ _ _ _ _ _ _ _ hbp (inv.mono (Nat.le_refl _) hfr) hread
+                have hb' := ihb _ _ _ _ _ r' J L _ _ hb (inv1.mono l1 (fun _ _ => rfl))
+                  (jinv.mono (by omega) hfr)
+                simpa only [OutOK] using hb'
+              · simp only [hjj, if_false] at hj'
+                obtain ⟨f, g, nJ, hf, hg, hle, hps, hrel⟩ := jinv j' ps' hj'
+                exact ⟨f, g, nJ, by simp [Src.Jps.set, hjj, hf], by simp [IR.Labels.set, hjj, hg], by omega, hps,
+                  hrel⟩
+          · cases h
+        · cases h
+  | jmp j args =>
+    intro scrut jm m next e r J L out n h inv jinv
+    cases scrut with
+    | some d => simp [compileCode] at h
+    | none =>
+      simp only [compileCode] at h
+      split at h
+      · rename_i ps ss hj hss
+        split at h
+        · rename_i hok
+          simp only [Option.some.injEq, Prod.mk.injEq] at h
+          obtain ⟨rfl, rfl⟩ := h
+          obtain ⟨f, g, nJ, hf, hg, hle, hps, hrel⟩ := jinv j ps hj
+          have rd := inv.read args ss hss
+          have ⟨c1, c2⟩ := copies_read ps ss r hok
+          simp only [OutOK, Ops.exec, Src.Code.eval, c2, rd, hf, hg]
+          cases hvs : e.read args with
+          | none => rfl
+          | some vs =>
+            exact hrel _ vs (fun s hs => copies_notIn ps ss r s (hps s hs)) (by rw [c1, rd, hvs])
+        · cases h
+      · cases h
+
 /-- The operations of a body, run on slots that hold its variables, give what the body evaluates to: the same
 value, or both nothing. -/
-theorem compileCode_correct (ext : Ext) (prim : Prim) (c : Src.Code) (m : Slots) (next : Nat) (e : Src.Env) (r : Regs)
-    (ops : Ops) (n : Nat) (h : compileCode c none m next = some (.code ops, n)) (inv : Inv m next e r) :
-    ops.exec ext prim r = c.eval ext prim none e := by
-  have := compileCode_ok ext prim c none m next e r _ n h inv
+theorem compileCode_correct (ext : Ext) (prim : Prim) (c : Src.Code) (jm : JSlots) (m : Slots) (next : Nat)
+    (e : Src.Env) (r : Regs) (J : Src.Jps) (L : IR.Labels) (ops : Ops) (n : Nat)
+    (h : compileCode c none jm m next = some (.code ops, n)) (inv : Inv m next e r) (jinv : JInv jm next r J L) :
+    ops.exec ext prim L r = c.eval ext prim none J e := by
+  have := compileCode_ok ext prim c none jm m next e r J L _ n h inv jinv
   simpa only [OutOK] using this
 
 theorem paramSlots_find : ∀ (p x s : Nat), (paramSlots p).find x = some s → s = x ∧ x < p := by
@@ -749,11 +976,13 @@ theorem compileFun_correct (ext : Ext) (prim : Prim) {f : Src.Fun} {g : IR.Fun}
     subst h
     simp only [IR.Fun.run, Src.Fun.run]
     split
-    · refine compileCode_correct ext prim _ _ _ _ _ _ _ hc ?_
-      intro x s hs
-      have ⟨h1, h2⟩ := paramSlots_find _ _ _ hs
-      subst h1
-      exact ⟨h2, rfl⟩
+    · refine compileCode_correct ext prim _ _ _ _ _ _ _ _ _ _ hc ?_ ?_
+      · intro x s hs
+        have ⟨h1, h2⟩ := paramSlots_find _ _ _ hs
+        subst h1
+        exact ⟨h2, rfl⟩
+      · intro j ps hj
+        simp [JSlots.find] at hj
     · rfl
   · cases h
 

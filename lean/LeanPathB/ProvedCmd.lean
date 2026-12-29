@@ -44,6 +44,8 @@ private def codeExpr : Src.Code → Expr
   | .altEnd => mkConst ``Src.Code.altEnd
   | .altDefault k => mkApp (mkConst ``Src.Code.altDefault) (codeExpr k)
   | .ret x => mkApp (mkConst ``Src.Code.ret) (toExpr x)
+  | .jp j ps body k => mkApp4 (mkConst ``Src.Code.jp) (toExpr j) (toExpr ps) (codeExpr body) (codeExpr k)
+  | .jmp j args => mkApp2 (mkConst ``Src.Code.jmp) (toExpr j) (toExpr args)
 
 private def funExpr (f : Src.Fun) : Expr :=
   mkApp4 (mkConst ``Src.Fun.mk) (toExpr f.name) (toExpr f.nparams) (toExpr f.unboxed) (codeExpr f.body)

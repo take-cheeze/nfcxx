@@ -84,6 +84,31 @@ def bindFields (d : Nat) : List Nat → Nat → Slots → Nat → List Op × Slo
     match bindFields d ps (j + 1) ((p, next) :: m) (next + 1) with
     | (ops, m', n') => (.proj next d j :: ops, m', n')
 
+/-- The parameters of a join point into fresh slots: the bindings and the slots. -/
+def bindParams : List Nat → Slots → Nat → Slots × List Nat
+  | [], m, _ => (m, [])
+  | p :: ps, m, next =>
+    match bindParams ps ((p, next) :: m) (next + 1) with
+    | (m', sl) => (m', next :: sl)
+
+/-- The join points in scope, innermost first: the slots of the parameters of each. -/
+abbrev JSlots := List (Nat × List Nat)
+
+def JSlots.find : JSlots → Nat → Option (List Nat)
+  | [], _ => none
+  | (j, ps) :: l, x => if x = j then some ps else JSlots.find l x
+
+def notIn : Nat → List Nat → Bool
+  | _, [] => true
+  | x, a :: l => x != a && notIn x l
+
+/-- Whether copying the slots `ss` into the slots `ps` one after the other is copying them all at once: no slot
+that is written is read later or written twice, and none is copied to itself (the exporter writes no copy then). -/
+def okCopies : List Nat → List Nat → Bool
+  | [], [] => true
+  | p :: ps, s :: ss => p != s && notIn p ps && notIn p ss && okCopies ps ss
+  | _, _ => false
+
 /-- What `compileCode` gives: the operations of a body, or the arms and the default of a `cases`. -/
 inductive Out where
   | code (ops : Ops)
@@ -91,43 +116,43 @@ inductive Out where
 
 /-- A body (`scrut` is `none`), or the arms of a `cases` on the value in slot `d` (`scrut` is `some d`): what it
 lowers to and the first free slot after it. -/
-def compileCode : Src.Code → Option Nat → Slots → Nat → Option (Out × Nat)
-  | .let_ x v k, none, m, next =>
+def compileCode : Src.Code → Option Nat → JSlots → Slots → Nat → Option (Out × Nat)
+  | .let_ x v k, none, jm, m, next =>
     match compileVal m next x v with
     | some (ops, m1, n1) =>
-      match compileCode k none m1 n1 with
+      match compileCode k none jm m1 n1 with
       | some (.code kops, n2) => some (.code (Ops.prepend ops kops), n2)
       | _ => none
     | none => none
-  | .let_ _ _ _, some _, _, _ => none
-  | .casesBool x f t, none, m, next =>
+  | .let_ _ _ _, some _, _, _, _ => none
+  | .casesBool x f t, none, jm, m, next =>
     match m.find x with
     | some d =>
-      match compileCode f none m next with
+      match compileCode f none jm m next with
       | some (.code fo, n1) =>
-        match compileCode t none m n1 with
+        match compileCode t none jm m n1 with
         | some (.code to, n2) => some (.code (.cons (.switchX d (.cons 0 fo (.cons 1 to .nil))) .nil), n2)
         | _ => none
       | _ => none
     | none => none
-  | .casesBool _ _ _, some _, _, _ => none
-  | .casesNat x z p s, none, m, next =>
+  | .casesBool _ _ _, some _, _, _, _ => none
+  | .casesNat x z p s, none, jm, m, next =>
     match m.find x with
     | some d =>
-      match compileCode z none m next with
+      match compileCode z none jm m next with
       | some (.code zo, n1) =>
-        match compileCode s none ((p, n1) :: m) (n1 + 1) with
+        match compileCode s none jm ((p, n1) :: m) (n1 + 1) with
         | some (.code so, n2) =>
           some (.code (.cons (.switch d (.cons 0 zo .nil) (.cons (.const n2 1) (.cons (.bin .sub n1 d n2) so))) .nil),
             n2 + 1)
         | _ => none
       | _ => none
     | none => none
-  | .casesNat _ _ _ _, some _, _, _ => none
-  | .cases x tagged alts, none, m, next =>
+  | .casesNat _ _ _ _, some _, _, _, _ => none
+  | .cases x tagged alts, none, jm, m, next =>
     match m.find x with
     | some d =>
-      match compileCode alts (some d) m next with
+      match compileCode alts (some d) jm m next with
       | some (.alts arms none, n) =>
         if tagged then some (.code (.cons (.ctag n d) (.cons (.switchCX n arms) .nil)), n + 1)
         else some (.code (.cons (.switchCX d arms) .nil), n)
@@ -136,29 +161,44 @@ def compileCode : Src.Code → Option Nat → Slots → Nat → Option (Out × N
         else some (.code (.cons (.switchC d arms dops) .nil), n)
       | _ => none
     | none => none
-  | .cases _ _ _, some _, _, _ => none
-  | .alt tag ps body rest, some d, m, next =>
+  | .cases _ _ _, some _, _, _, _ => none
+  | .alt tag ps body rest, some d, jm, m, next =>
     match bindFields d ps 0 m next with
     | (pops, m1, n1) =>
-      match compileCode body none m1 n1 with
+      match compileCode body none jm m1 n1 with
       | some (.code bops, n2) =>
-        match compileCode rest (some d) m n2 with
+        match compileCode rest (some d) jm m n2 with
         | some (.alts arms dflt, n3) => some (.alts (.cons tag (Ops.prepend pops bops) arms) dflt, n3)
         | _ => none
       | _ => none
-  | .alt _ _ _ _, none, _, _ => none
-  | .altEnd, some _, _, next => some (.alts .nil none, next)
-  | .altEnd, none, _, _ => none
-  | .altDefault k, some _, m, next =>
-    match compileCode k none m next with
+  | .alt _ _ _ _, none, _, _, _ => none
+  | .altEnd, some _, _, _, next => some (.alts .nil none, next)
+  | .altEnd, none, _, _, _ => none
+  | .altDefault k, some _, jm, m, next =>
+    match compileCode k none jm m next with
     | some (.code ops, n) => some (.alts .nil (some ops), n)
     | _ => none
-  | .altDefault _, none, _, _ => none
-  | .ret x, none, m, next =>
+  | .altDefault _, none, _, _, _ => none
+  | .ret x, none, _, m, next =>
     match m.find x with
     | some s => some (.code (.cons (.ret s) .nil), next)
     | none => none
-  | .ret _, some _, _, _ => none
+  | .ret _, some _, _, _, _ => none
+  | .jp j ps body k, none, jm, m, next =>
+    match bindParams ps m next with
+    | (m1, sl) =>
+      match compileCode k none ((j, sl) :: jm) m (next + ps.length) with
+      | some (.code kops, n1) =>
+        match compileCode body none jm m1 n1 with
+        | some (.code bops, n2) => some (.code (.cons (.jp j kops bops) .nil), n2)
+        | _ => none
+      | _ => none
+  | .jp _ _ _ _, some _, _, _, _ => none
+  | .jmp j args, none, jm, m, next =>
+    match jm.find j, m.findAll args with
+    | some ps, some ss => if okCopies ps ss then some (.code (.cons (.jmp j (ps.zip ss)) .nil), next) else none
+    | _, _ => none
+  | .jmp _ _, some _, _, _, _ => none
 
 /-- Parameter `i` is variable `i` in slot `i`. -/
 def paramSlots : Nat → Slots
@@ -166,7 +206,7 @@ def paramSlots : Nat → Slots
   | n + 1 => (n, n) :: paramSlots n
 
 def compileFun (f : Src.Fun) : Option IR.Fun :=
-  match compileCode f.body none (paramSlots f.nparams) f.nparams with
+  match compileCode f.body none [] (paramSlots f.nparams) f.nparams with
   | some (.code ops, n) =>
     some { name := f.name, nparams := f.nparams, nlocals := n, unboxed := f.unboxed, body := ops }
   | _ => none

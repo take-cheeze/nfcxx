@@ -111,6 +111,11 @@ inductive Op where
   | switchCX (d : Nat) (arms : Arms)
   /-- `(return S)` -/
   | ret (s : Nat)
+  /-- A join point: the operations `k`, then `(label L)` and the operations `body` that a `goto L` in `k` goes
+  on with. -/
+  | jp (lab : Nat) (k body : Ops)
+  /-- `(copy P S)` for each pair, in order, then `(goto L)`. -/
+  | jmp (lab : Nat) (copies : List (Nat × Nat))
 /-- A list of operations. -/
 inductive Ops where
   | nil
@@ -179,6 +184,9 @@ def Ops.lines : Ops → List String
   | .cons (.switchCX d arms) k =>
     s!"(switch {d} (body" :: (arms.linesC ++ ("(default (unreachable))" :: "))" :: k.lines))
   | .cons (.ret s) k => s!"(return {s})" :: k.lines
+  | .cons (.jp lab k body) rest => k.lines ++ (s!"(label {lab})" :: body.lines) ++ rest.lines
+  | .cons (.jmp lab copies) rest =>
+    copies.map (fun c => s!"(copy {c.1} {c.2})") ++ (s!"(goto {lab})" :: rest.lines)
 /-- The arms, the first one after `head` on its line and each later one after the `)` that closes the one before. -/
 def Arms.lines : Arms → String → List String
   | .nil, _ => []
@@ -223,83 +231,99 @@ def Regs.readArgs (r : Regs) : List (Option Nat) → Option (List (Option Val))
 anywhere else. -/
 def Regs.init (args : List (Option Val)) : Regs := fun i => (args[i]?).join
 
+/-- The slots after `(copy P S)` for each pair, in order. -/
+def Regs.copies : List (Nat × Nat) → Regs → Regs
+  | [], r => r
+  | c :: l, r => Regs.copies l (r.set c.1 (r c.2))
+
+/-- What a `goto` goes on with, by label: the rest of the function from the label, as a function of the slots. -/
+abbrev Labels := Nat → Option (Regs → Option Val)
+
+def Labels.set (l : Labels) (lab : Nat) (g : Regs → Option Val) : Labels := fun i => if i = lab then some g else l i
+
 mutual
 /-- Run a list of operations to its `return`. -/
-def Ops.exec (ext : Nat → List (Option Val) → Option Val) (prim : Prim) : Ops → Regs → Option Val
-  | .nil, _ => none
-  | .cons (.const d n) k, r => k.exec ext prim (r.set d (some (.nat n)))
-  | .cons (.bin op d a b) k, r =>
+def Ops.exec (ext : Nat → List (Option Val) → Option Val) (prim : Prim) : Ops → Labels → Regs → Option Val
+  | .nil, _, _ => none
+  | .cons (.const d n) k, L, r => k.exec ext prim L (r.set d (some (.nat n)))
+  | .cons (.bin op d a b) k, L, r =>
     match r a, r b with
     | some x, some y =>
       match op.eval x y with
-      | some v => k.exec ext prim (r.set d (some v))
+      | some v => k.exec ext prim L (r.set d (some v))
       | none => none
     | _, _ => none
-  | .cons (.call d f args) k, r =>
+  | .cons (.call d f args) k, L, r =>
     match r.readArgs args with
     | some vs =>
       match ext f vs with
-      | some v => k.exec ext prim (r.set d (some v))
+      | some v => k.exec ext prim L (r.set d (some v))
       | none => none
     | none => none
-  | .cons (.pap d f arity) k, r => k.exec ext prim (r.set d (some (.clo f arity [])))
-  | .cons (.papc d f arity caps) k, r =>
+  | .cons (.pap d f arity) k, L, r => k.exec ext prim L (r.set d (some (.clo f arity [])))
+  | .cons (.papc d f arity caps) k, L, r =>
     match r.readArgs caps with
-    | some vs => k.exec ext prim (r.set d (some (.clo f arity vs)))
+    | some vs => k.exec ext prim L (r.set d (some (.clo f arity vs)))
     | none => none
-  | .cons (.ctor d tag args) k, r =>
+  | .cons (.ctor d tag args) k, L, r =>
     match r.read args with
-    | some vs => k.exec ext prim (r.set d (some (.ctor tag vs)))
+    | some vs => k.exec ext prim L (r.set d (some (.ctor tag vs)))
     | none => none
-  | .cons (.proj d s i) k, r =>
+  | .cons (.proj d s i) k, L, r =>
     match r s with
     | some v =>
       match v.field i with
-      | some fv => k.exec ext prim (r.set d (some fv))
+      | some fv => k.exec ext prim L (r.set d (some fv))
       | none => none
     | none => none
-  | .cons (.str d str) k, r => k.exec ext prim (r.set d (some (.str str)))
-  | .cons (.extern d name args) k, r =>
+  | .cons (.str d str) k, L, r => k.exec ext prim L (r.set d (some (.str str)))
+  | .cons (.extern d name args) k, L, r =>
     match r.read args with
     | some vs =>
       match prim name vs with
-      | some v => k.exec ext prim (r.set d (some v))
+      | some v => k.exec ext prim L (r.set d (some v))
       | none => none
     | none => none
-  | .cons (.ctag d s) k, r =>
+  | .cons (.ctag d s) k, L, r =>
     match r s with
     | some v =>
       match v.tag with
-      | some t => k.exec ext prim (r.set d (some (.nat t)))
+      | some t => k.exec ext prim L (r.set d (some (.nat t)))
       | none => none
     | none => none
-  | .cons (.switch d arms dflt) _, r =>
+  | .cons (.switch d arms dflt) _, L, r =>
     match r d with
-    | some (.nat v) => arms.exec ext prim v (dflt.exec ext prim r) r
+    | some (.nat v) => arms.exec ext prim L v (dflt.exec ext prim L r) r
     | _ => none
-  | .cons (.switchX d arms) _, r =>
+  | .cons (.switchX d arms) _, L, r =>
     match r d with
-    | some (.nat v) => arms.exec ext prim v none r
+    | some (.nat v) => arms.exec ext prim L v none r
     | _ => none
-  | .cons (.switchC d arms dflt) _, r =>
+  | .cons (.switchC d arms dflt) _, L, r =>
     match r d with
-    | some (.nat v) => arms.exec ext prim v (dflt.exec ext prim r) r
+    | some (.nat v) => arms.exec ext prim L v (dflt.exec ext prim L r) r
     | _ => none
-  | .cons (.switchCX d arms) _, r =>
+  | .cons (.switchCX d arms) _, L, r =>
     match r d with
-    | some (.nat v) => arms.exec ext prim v none r
+    | some (.nat v) => arms.exec ext prim L v none r
     | _ => none
-  | .cons (.ret s) _, r => r s
+  | .cons (.ret s) _, _, r => r s
+  | .cons (.jp lab k body) _, L, r => k.exec ext prim (L.set lab (fun r' => body.exec ext prim L r')) r
+  | .cons (.jmp lab copies) _, L, r =>
+    match r.read (copies.map (·.2)), L lab with
+    | some _, some g => g (Regs.copies copies r)
+    | _, _ => none
 /-- Run the arm for `v`, or give `other` when there is none. An arm does not fall into the next one or out of the
 switch: one that does not return is stuck. -/
-def Arms.exec (ext : Nat → List (Option Val) → Option Val) (prim : Prim) : Arms → Nat → Option Val → Regs → Option Val
-  | .nil, _, other, _ => other
-  | .cons key body rest, v, other, r => if v = key then body.exec ext prim r else rest.exec ext prim v other r
+def Arms.exec (ext : Nat → List (Option Val) → Option Val) (prim : Prim) :
+    Arms → Labels → Nat → Option Val → Regs → Option Val
+  | .nil, _, _, other, _ => other
+  | .cons key body rest, L, v, other, r => if v = key then body.exec ext prim L r else rest.exec ext prim L v other r
 end
 
 /-- Call a function: its body on fresh slots holding the arguments. -/
 def Fun.run (ext : Nat → List (Option Val) → Option Val) (prim : Prim) (f : Fun) (args : List (Option Val)) : Option Val :=
-  if args.length = f.nparams then f.body.exec ext prim (Regs.init args) else none
+  if args.length = f.nparams then f.body.exec ext prim (fun _ => none) (Regs.init args) else none
 
 /-- The functions of a module that are in the fragment, by their index in the dump. -/
 abbrev Prog := Nat → Option Fun

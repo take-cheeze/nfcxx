@@ -32,6 +32,9 @@ structure ReifySt where
   /-- Whether the exporter still marks the function `(unboxed)`: until it meets a constructor with fields, a
   projection, a partial application, a `cases` that reads the constructor index, or a call of an `Except` wrapper. -/
   allNat : Bool := true
+  /-- The join points met so far: the number of each (the label the exporter gives it: they are numbered in the
+  order they are met) and how many parameters it has. -/
+  jps : Std.HashMap FVarId (Nat × Nat) := {}
   next : Nat := 0
 
 abbrev ReifyM := StateT ReifySt (Except String)
@@ -80,7 +83,7 @@ private def isNatInst (n : Name) : Bool :=
 /-- Other instances that are no value: the operation they stand for is picked where they are applied. -/
 private def isOpInst (n : Name) : Bool :=
   n == ``String.instAppend || n == ``List.instAppend || n == ``Int.instAdd || n == ``Int.instSub ||
-    n == ``Int.instMul || n == ``Int.instDiv || n == ``Int.instMod
+    n == ``Int.instMul || n == ``Int.instDiv || n == ``Int.instMod || n == ``instDecidableEqChar
 
 /-- `instHAdd _ inst a b` and the like at an `Int` instance: the helper of the runtime. -/
 private def intInstHelper : Name → Name → Option String
@@ -207,7 +210,8 @@ private def reifyLet (env : Environment) (calls : Name → Option (Nat × Nat)) 
           notNat
           let helper := if iname == ``String.instAppend then "leanrt_string_append" else "leanrt_list_append"
           return some (.extern helper [← use fv[1]!, ← use fv[2]!])
-        if n == ``instBEqOfDecidableEq && iname == ``instDecidableEqNat then
+        -- A `Char` is its code point, a number.
+        if n == ``instBEqOfDecidableEq && (iname == ``instDecidableEqNat || iname == ``instDecidableEqChar) then
           return some (.bin .eq (← use fv[1]!) (← use fv[2]!))
     if args.size == 2 && allFVars then
       if let some op := natFnOp n then
@@ -305,7 +309,21 @@ private partial def reifyCode (env : Environment) (calls : Name → Option (Nat 
         pure Src.Code.altEnd
     return .cases x tagged (arms.foldr (fun (tag, ps, body) rest => .alt tag ps body rest) last)
   | .return f => return .ret (← use f)
-  | .jp .. | .jmp .. => throw "a join point"
+  | .jp d k => do
+    -- As the exporter: the label, the parameters, the code the join point is in scope of, then its body.
+    let j := (← get).jps.size
+    let mut ps := #[]
+    for p in d.params do
+      ps := ps.push (← bind p.fvarId)
+    modify fun s => { s with jps := s.jps.insert d.fvarId (j, ps.size) }
+    let kc ← reifyCode env calls decls k
+    let body ← reifyCode env calls decls d.value
+    return .jp j ps.toList body kc
+  | .jmp f args => do
+    let some (j, n) := (← get).jps[f]? | throw "a jump to an unknown join point"
+    let fv := args.filterMap fun | .fvar f => some f | _ => none
+    if fv.size != n then throw "a jump with erased arguments"
+    return .jmp j (← fv.toList.mapM use)
   | .fun .. => throw "a local function"
   | .unreach .. => throw "unreachable code"
 
