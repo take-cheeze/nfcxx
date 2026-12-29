@@ -813,7 +813,8 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
       std::string code;
       std::size_t j = idx;
       std::size_t ops = 0;
-      const std::size_t names_before = sh.lit_names.size(), crom_before = sh.const_rom_sites.size();
+      const std::size_t names_before = sh.lit_names.size(), crom_before = sh.const_rom_sites.size(),
+                        objs_before = sh.rom_objs.size();
       lit_words.clear();
       make_run_stops();
       // (with unboxed Float locals, only loads into other registers: what boxes them or moves their pairs is per
@@ -851,6 +852,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         for (std::size_t k = names_before; k < sh.lit_names.size(); ++k) sh.lit_index.erase(sh.lit_names[k]);
         sh.lit_names.resize(names_before);
         sh.const_rom_sites.resize(crom_before);
+        sh.rom_objs.resize(objs_before);  // (the objects of those nodes: only they point at them)
       }
     }
     if (!lit_skip && !sh.reflect_sites.empty()) emit_reflect_site(c, sh, irep, in);
