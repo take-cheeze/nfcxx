@@ -449,15 +449,18 @@ void forward_declarations(const TokenPass &pass) {
       referenced = referenced || u == d.ns || declared_in.count(u) == 0;
     }
     if (referenced) continue;
-    const Record *o = def != nullptr ? def : twin;
-    const std::string other_ns = o->ns.empty() ? "(global)" : o->ns;
-    pass.report(t[d.tok], "bugprone-forward-declaration-namespace",
-                def != nullptr
-                    ? "no definition found for '" + name + "', but a definition with the same name '" +
-                          name + "' found in another namespace '" + other_ns + "'"
-                    : "declaration '" + name +
-                          "' is never referenced, but a declaration with the same name found in "
-                          "another namespace '" + other_ns + "'");
+    const auto say = [&](const Record *o, bool definition) {
+      const std::string other_ns = o->ns.empty() ? "(global)" : o->ns;
+      pass.report(t[d.tok], "bugprone-forward-declaration-namespace",
+                  definition ? "no definition found for '" + name + "', but a definition with the same name '" +
+                                   name + "' found in another namespace '" + other_ns + "'"
+                             : "declaration '" + name +
+                                   "' is never referenced, but a declaration with the same name found in "
+                                   "another namespace '" + other_ns + "'");
+    };
+    /* A namespace that declares and defines the name gets both messages. */
+    if (twin != nullptr && (def == nullptr || def->ns == twin->ns)) say(twin, false);
+    if (def != nullptr) say(def, true);
   }
 }
 

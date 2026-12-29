@@ -1885,7 +1885,7 @@ void check_wave3_rules(const SourceBuffer &buf,
                        std::vector<Diagnostic> &out) {
 
   const bool do_cast_void = is_cpp && by_token(filter, "bugprone-casting-through-void");
-  const bool do_chained = filter.is_enabled("bugprone-chained-comparison");
+  const bool do_chained = by_token(filter, "bugprone-chained-comparison");
   const bool do_dyn_stat = is_header_path(buf.path) && by_token(filter, "bugprone-dynamic-static-initializers");
   const bool do_inacc_erase = is_cpp && by_token(filter, "bugprone-inaccurate-erase");
   const bool do_inc_round = by_token(filter, "bugprone-incorrect-roundings");
@@ -2349,6 +2349,25 @@ void check_wave4_rules(const SourceBuffer &buf,
 
   size_t literal_params_end = 0;
   std::vector<bool> scopes; /* per open brace: is it a namespace */
+  std::unordered_set<std::string> floating, floating_types = {"float", "double"};
+  /* The floating variables, before any use of them is looked at. */
+  for (size_t i = 0; do_flp30 && i + 1 < n; ++i) {
+    if (!floating_types.count(toks[i].text)) continue;
+      /* `float a, b` or `typedef float F` */
+      const bool alias = i > 0 && toks[i - 1].is_id("typedef");
+      for (size_t j = i + 1; j < n && toks[j].kind == EDG_TOK_IDENTIFIER; ++j) {
+        (alias ? floating_types : floating).insert(toks[j].text);
+        for (int depth = 0; j + 1 < n; ++j) {
+          const int k = toks[j + 1].kind;
+          if (k == EDG_TOK_LPAREN || k == EDG_TOK_LBRACE || k == EDG_TOK_LBRACKET) ++depth;
+          else if (k == EDG_TOK_RPAREN || k == EDG_TOK_RBRACE || k == EDG_TOK_RBRACKET) --depth;
+          if (depth < 0 || (depth == 0 && (k == EDG_TOK_COMMA || k == EDG_TOK_SEMI))) break;
+        }
+        if (j + 1 >= n || toks[j + 1].kind != EDG_TOK_COMMA) break;
+        ++j;
+      }
+  }
+
   for (size_t i = 0; i < n; ++i) {
     const Tok &t = toks[i];
 
@@ -2825,15 +2844,23 @@ void check_wave4_rules(const SourceBuffer &buf,
                      {}, false});
     }
 
-    /* 37. cert-flp30-c: a floating-point induction variable */
-    if (do_flp30 && t.is_id("for") && i + 3 < n && toks[i + 1].kind == EDG_TOK_LPAREN &&
-        (toks[i + 2].text == "float" || toks[i + 2].text == "double")) {
-      /* Reported where the increment starts. */
+    /* 37. cert-flp30-c: a floating-point induction variable, in a `for` whose
+       increment names a variable declared with a floating type. */
+    if (do_flp30 && t.is_id("for") && i + 1 < n && toks[i + 1].kind == EDG_TOK_LPAREN) {
+      const size_t close = find_matching(toks, i + 1);
       int semis = 0;
-      for (size_t j = i + 2; j + 1 < n && toks[j].kind != EDG_TOK_LBRACE; ++j) {
-        if (toks[j].kind == EDG_TOK_SEMI && ++semis == 2) {
-          out.push_back({buf.path, toks[j + 1].line, toks[j + 1].col, "cert-flp30-c",
-                         "loop induction expression should not have floating-point type", {}, false});
+      for (size_t j = i + 2; close != std::string::npos && j < close; ++j) {
+        if (toks[j].kind == EDG_TOK_LPAREN) {
+          j = find_matching(toks, j);
+          if (j == std::string::npos) break;
+        } else if (toks[j].kind == EDG_TOK_SEMI && ++semis == 2) {
+          for (size_t k = j + 1; k < close; ++k) {
+            if (toks[k].kind != EDG_TOK_IDENTIFIER || !floating.count(toks[k].text)) continue;
+            /* Reported where the increment starts. */
+            out.push_back({buf.path, toks[j + 1].line, toks[j + 1].col, "cert-flp30-c",
+                           "loop induction expression should not have floating-point type", {}, false});
+            break;
+          }
           break;
         }
       }
@@ -5883,7 +5910,7 @@ void check_unvisited_declarations(const SourceBuffer &buf, const std::vector<Tok
 
 bool token_fallback(const CheckFilter &filter) {
   if (edg_tidy_semantic_run) return false;
-  for (const char *check : {"bugprone-casting-through-void", "bugprone-incorrect-roundings", "bugprone-posix-return",
+  for (const char *check : {"bugprone-casting-through-void", "bugprone-chained-comparison", "bugprone-incorrect-roundings", "bugprone-posix-return",
                             "bugprone-throw-keyword-missing", "bugprone-standalone-empty", "bugprone-inaccurate-erase",
                             "bugprone-inc-dec-in-conditions", "bugprone-dangling-handle", "bugprone-string-constructor",
                             "bugprone-dynamic-static-initializers", "bugprone-signal-handler", "bugprone-assignment-in-if-condition",

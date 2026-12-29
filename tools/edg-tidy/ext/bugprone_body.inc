@@ -305,7 +305,7 @@ static void check_fold(an_expr_node_ptr call) {
   an_expr_node_ptr a = args_of(call);
   int count = 0;
   for (an_expr_node_ptr p = a; p != NULL; p = p->next) ++count;
-  if (n == "accumulate" && count >= 3) {
+  if (n == "accumulate" && count == 3) {
     it_index = 0;
     init_index = 2;
   } else if (n == "reduce" && count >= 3) {
@@ -681,7 +681,8 @@ static void argument_candidates(a_routine_ptr r, an_expr_node_ptr a) {
   if (r == NULL || r->compiler_generated) return;
   a_param_type_ptr p = param_types(r);
   for (; p != NULL && a != NULL; p = p->next, a = a->next) {
-    if (p->name == NULL) continue;
+    /* A comment does not name one element of a pack. */
+    if (p->name == NULL || p->is_parameter_pack || p->is_pack_element) continue;
     an_expr_node_ptr e = strip(a);
     if (e == NULL) continue;
     a_line_number line = 0;

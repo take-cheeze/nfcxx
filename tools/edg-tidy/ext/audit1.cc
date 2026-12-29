@@ -385,7 +385,9 @@ void command_processor(const TokenPass &pass) {
     /* `system(NULL)` only asks whether there is a command processor */
     const std::string &a = toks[i + 2].text;
     if (i + 3 < toks.size() && toks[i + 3].text == ")" && (a == "0" || a == "NULL" || a == "nullptr")) continue;
-    pass.report(toks[i], "cert-env33-c", "calling '" + toks[i].text + "' uses a command processor");
+    size_t from = i;
+    if (from > 0 && toks[from - 1].text == "::") from -= from > 1 && toks[from - 2].is_id("std") ? 2 : 1;
+    pass.report(toks[from], "cert-env33-c", "calling '" + toks[i].text + "' uses a command processor");
   }
 }
 

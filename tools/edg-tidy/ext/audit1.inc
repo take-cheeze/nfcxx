@@ -318,6 +318,51 @@ static void inaccurate_erase(an_expr_node_ptr e) {
          "this call will remove at most one item even when multiple items should be removed");
 }
 
+/* ---- chained comparisons ---- */
+
+static const char *comparison_spelling(an_expr_node_ptr e) {
+  if (e == NULL || e->kind != enk_operation) return NULL;
+  switch (e->variant.operation.kind) {
+    case eok_eq: return "==";
+    case eok_ne: return "!=";
+    case eok_lt: return "<";
+    case eok_gt: return ">";
+    case eok_le: return "<=";
+    case eok_ge: return ">=";
+    default: return NULL;
+  }
+}
+
+/* The operators of `e`, left to right, through unparenthesized comparisons. */
+static void comparison_chain(an_expr_node_ptr e, std::vector<const char *> &ops,
+                             std::unordered_set<const void *> &inner, int depth = 0) {
+  e = unwrap(e);
+  while (e != NULL && implicit_conversion(e)) e = unwrap(operands(e));
+  const char *op = comparison_spelling(e);
+  if (op == NULL || depth > 16) return;
+  if (depth > 0) inner.insert(e);
+  comparison_chain(operands(e), ops, inner, depth + 1);
+  ops.push_back(op);
+  comparison_chain(operands(e)->next, ops, inner, depth + 1);
+}
+
+static void chained_comparison(an_expr_node_ptr e) {
+  static std::unordered_set<const void *> inner;
+  if (comparison_spelling(e) == NULL || e->compiler_generated || inner.count(e) != 0 ||
+      !here(&e->expr_range.start)) {
+    return;
+  }
+  std::vector<const char *> ops;
+  comparison_chain(e, ops, inner);
+  if (ops.size() < 2) return;
+  std::string shape = "v0";
+  for (size_t i = 0; i < ops.size(); ++i) shape += " " + std::string(ops[i]) + " v" + std::to_string(i + 1);
+  report(&e->expr_range.start, "bugprone-chained-comparison",
+         "chained comparison '" + shape +
+             "' may generate unintended results, use parentheses to specify order of evaluation or a logical "
+             "operator to separate comparison expressions");
+}
+
 /* ---- increments inside conditions ---- */
 
 static std::string shape(an_expr_node_ptr e, int depth = 0) {
@@ -982,7 +1027,12 @@ static an_expr_node_ptr condition_of(an_expr_node_ptr e) {
 static void selection(an_expr_node_ptr e, const char *where, bool parens = false) {
   e = condition_of(e);
   if (parens && e != NULL && is_op(e, eok_parens)) e = condition_of(operands(e));
-  if (!is_assignment(e) || !here(&e->position)) return;
+  /* `+=` and the like do not look like a mistyped `==`. */
+  if (!is_assignment(e) || !here(&e->position) ||
+      (e->kind == enk_operation && e->variant.operation.kind != eok_call && !is_op(e, eok_assign) &&
+       !is_op(e, eok_dot_member_call) && !is_op(e, eok_points_to_member_call))) {
+    return;
+  }
   report(&e->position, "bugprone-assignment-in-selection-statement",
          std::string("assignment within ") + where + " may indicate programmer error");
 }
@@ -1305,6 +1355,7 @@ struct Checks : bp::Visitor {
   void expr(an_expr_node_ptr e) override {
     through_void(e);
     rounding(e);
+    chained_comparison(e);
     posix_return(e);
     inaccurate_erase(e);
     cloexec(e);
@@ -1320,6 +1371,7 @@ struct Checks : bp::Visitor {
       selection(operands(e), "condition of a ternary operator", true);
     }
     if (is_op(e, eok_land) || is_op(e, eok_lor)) {
+      inc_dec_condition(e);
       selection(operands(e), "operand of a logical operator", true);
       selection(operands(e)->next, "operand of a logical operator", true);
     }

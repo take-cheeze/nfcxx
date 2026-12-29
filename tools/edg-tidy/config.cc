@@ -85,7 +85,7 @@ static const std::vector<CheckInfo> &builtin_checks() {
       /* Wave 3 Tier 1 checks (+28 -> 85 total) */
       {"bugprone-bad-signal-to-kill-thread", 1, false, nullptr},
       {"bugprone-casting-through-void", 2, false, nullptr},
-      {"bugprone-chained-comparison", 1, false, nullptr},
+      {"bugprone-chained-comparison", 2, false, nullptr},
       {"bugprone-dynamic-static-initializers", 2, false, nullptr},
       {"bugprone-inaccurate-erase", 2, false, nullptr},
       {"bugprone-incorrect-roundings", 2, false, nullptr},

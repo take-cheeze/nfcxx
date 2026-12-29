@@ -1429,7 +1429,16 @@ static void tidy_check_wave7_class(a_type_ptr type) {
     if (over == NULL) continue;
     const char *bn = tidy_name(&base->source_corresp);
     char msg[512];
+    bool hidden = false;
+    for (a_base_class_ptr bc = supp->base_classes; bc != NULL; bc = bc->next) {
+      hidden = hidden || (bc->direct && skip_typerefs(bc->type) == base && bc->derivation != NULL &&
+                          bc->derivation->access != as_public);
+    }
+    const bool same_qualifiers =
+        skip_typerefs(r->type)->variant.routine.extra_info->qualifiers ==
+        skip_typerefs(over->type)->variant.routine.extra_info->qualifiers;
     if (!r->is_virtual && !over->is_virtual) {
+      if (hidden || !same_qualifiers) continue;
       snprintf(msg, sizeof(msg), "'%s::%s' shadows method with the same name in class '%s'", cname, rn,
                bn ? bn : "?");
       tidy_report(&r->source_corresp.decl_position, "bugprone-derived-method-shadowing-base-method", msg);
