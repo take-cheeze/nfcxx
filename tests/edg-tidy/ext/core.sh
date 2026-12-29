@@ -914,6 +914,6 @@ int g(U u, U *p, S *s, Anon *a) { return u.i + p->i + (*p).i + s->a + s->k + a->
 UEOF
 out=$("$BIN" --semantic --checks='-*,cppcoreguidelines-pro-type-union-access' "$TMP/union_access.cpp" -- -std=c++17)
 for at in 3:74 3:84 4:44 4:60 4:67 4:81; do
-  assert_contains "union access $at" "union_access.cpp:$at:" "$out"
+  assert_contains "union access $at" "$out" "union_access.cpp:$at:"
 done
 assert_eq "union access count" "6" "$(grep -c 'union-access' <<<"$out")"

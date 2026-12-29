@@ -1546,7 +1546,7 @@ void check_wave2_token_rules(const SourceBuffer &buf,
   const bool do_red_inline = is_cpp && filter.is_enabled("readability-redundant-inline-specifier");
   const bool do_hdr_def = is_header_path(buf.path) && filter.is_enabled("misc-definitions-in-headers");
   const bool do_hdr_global = is_cpp && is_header_path(buf.path) && filter.is_enabled("google-global-names-in-headers");
-  const bool do_str_concat = is_cpp && filter.is_enabled("performance-inefficient-string-concatenation");
+  const bool do_str_concat = is_cpp && by_token(filter, "performance-inefficient-string-concatenation");
   const bool do_const_cast = is_cpp && filter.is_enabled("cppcoreguidelines-pro-type-const-cast");
   const bool do_reinterp = is_cpp && filter.is_enabled("cppcoreguidelines-pro-type-reinterpret-cast");
   const bool do_no_malloc = is_cpp && filter.is_enabled("cppcoreguidelines-no-malloc");
@@ -1874,7 +1874,7 @@ void check_wave3_rules(const SourceBuffer &buf,
                        std::vector<Diagnostic> &out) {
 
   const bool do_cast_void = is_cpp && by_token(filter, "bugprone-casting-through-void");
-  const bool do_chained = filter.is_enabled("bugprone-chained-comparison");
+  const bool do_chained = by_token(filter, "bugprone-chained-comparison");
   const bool do_dyn_stat = is_header_path(buf.path) && by_token(filter, "bugprone-dynamic-static-initializers");
   const bool do_inacc_erase = is_cpp && by_token(filter, "bugprone-inaccurate-erase");
   const bool do_inc_round = by_token(filter, "bugprone-incorrect-roundings");

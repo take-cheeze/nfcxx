@@ -1615,6 +1615,7 @@ static void tidy_ctor_hooks(a_dynamic_init_ptr d) {
 #include "ext/remaining.inc"
 #include "ext/flow.inc"
 #include "ext/audit1.inc"
+#include "ext/expr.inc"
 
 /* Whether the floating constant is a whole number `dst` holds. */
 static a_boolean tidy_fits_integer(a_constant_ptr c, a_type_ptr src, a_type_ptr dst) {
