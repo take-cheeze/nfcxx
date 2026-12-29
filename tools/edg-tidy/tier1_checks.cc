@@ -1272,6 +1272,24 @@ static int shuffle_args(const std::vector<Tok> &toks, size_t open) {
   return commas + 1;
 }
 
+/* The number of elements of the braced list around `i`. */
+static size_t list_elements(const std::vector<Tok> &toks, size_t i) {
+  size_t open = i;
+  for (int depth = 0; open > 0; --open) {
+    const int k = toks[open - 1].kind;
+    if (k == EDG_TOK_RBRACE) ++depth;
+    else if (k == EDG_TOK_LBRACE && depth-- == 0) break;
+  }
+  size_t elements = 1;
+  for (int depth = 0; open < toks.size(); ++open) {
+    const int k = toks[open].kind;
+    if (k == EDG_TOK_LBRACE || k == EDG_TOK_LPAREN) ++depth;
+    else if ((k == EDG_TOK_RBRACE || k == EDG_TOK_RPAREN) && depth-- == 0) break;
+    else if (k == EDG_TOK_COMMA && depth == 0) ++elements;
+  }
+  return elements;
+}
+
 static size_t statement_start(const std::vector<Tok> &toks, size_t i) {
   while (i > 0 && toks[i - 1].kind != EDG_TOK_SEMI && toks[i - 1].kind != EDG_TOK_LBRACE &&
          toks[i - 1].kind != EDG_TOK_RBRACE) {
@@ -1526,7 +1544,8 @@ void check_extra_token_rules(const SourceBuffer &buf,
          (i + 2 < n && (toks[i + 2].kind == EDG_TOK_COMMA || toks[i + 2].kind == EDG_TOK_RBRACE)))) {
       /* Only flag when on different lines or inside a comma-separated list */
       if (i + 2 < n && (toks[i + 2].kind == EDG_TOK_COMMA || toks[i + 2].kind == EDG_TOK_RBRACE) &&
-          i > 0 && (toks[i - 1].kind == EDG_TOK_COMMA || toks[i - 1].kind == EDG_TOK_LBRACE)) {
+          i > 0 && (toks[i - 1].kind == EDG_TOK_COMMA || toks[i - 1].kind == EDG_TOK_LBRACE) &&
+          list_elements(toks, i) >= 5) {
         Diagnostic d{buf.path, toks[i].line, toks[i].col,
                      "bugprone-suspicious-missing-comma",
                      "suspicious string literal, probably missing a comma", {}, false};
@@ -1611,6 +1630,14 @@ void check_wave2_token_rules(const SourceBuffer &buf,
   }
   int pending_brace_kind = 0;
   int paren_depth_w2 = 0;
+  /* `#define K 42` */
+  std::unordered_set<std::string> integer_macros;
+  for (size_t p = buf.text.find("#define "); do_sizeof && p != std::string::npos; p = buf.text.find("#define ", p + 1)) {
+    std::istringstream line(buf.text.substr(p + 8, buf.text.find('\n', p) - p - 8));
+    std::string name, value, rest;
+    line >> name >> value >> rest;
+    if (!value.empty() && rest.empty() && isdigit((unsigned char)value[0])) integer_macros.insert(name);
+  }
   for (size_t i = 0; i < n; ++i) {
     const Tok &t = toks[i];
 
@@ -1696,23 +1723,45 @@ void check_wave2_token_rules(const SourceBuffer &buf,
           else if (toks[k].kind == EDG_TOK_RPAREN && pd > 0) --pd;
           else if (pd == 0 && toks[k].kind == EDG_TOK_COMMA) commas.push_back(k);
         }
-        if (commas.size() == 2 && commas[1] + 2 == rp &&
+        const bool zero_fill = commas.size() == 2 && commas[0] + 2 == commas[1] && toks[commas[0] + 1].text == "0";
+        if (commas.size() == 2 && commas[1] + 2 == rp && !zero_fill &&
             toks[commas[1] + 1].kind == EDG_TOK_NUMBER && toks[commas[1] + 1].text == "0") {
           out.push_back({buf.path, t.line, t.col, "bugprone-suspicious-memset-usage",
-                         "memset of size zero; did you swap the second and third arguments?",
-                         {}, false});
+                         "memset of size zero, potentially swapped arguments", {}, false});
+        }
+        if (commas.size() == 2 && commas[0] + 2 == commas[1] && toks[commas[0] + 1].kind == EDG_TOK_NUMBER &&
+            strtoull(toks[commas[0] + 1].text.c_str(), nullptr, 0) > 255) {
+          const Tok &fill = toks[commas[0] + 1];
+          out.push_back({buf.path, fill.line, fill.col, "bugprone-suspicious-memset-usage",
+                         "memset fill value is out of unsigned character range, gets truncated", {}, false});
         }
       }
     }
 
-    /* 7. bugprone-sizeof-expression: `sizeof(sizeof(...))` or `sizeof(this)` or `sizeof(123)` */
-    if (do_sizeof && t.is_id("sizeof") && i + 1 < n && toks[i + 1].kind == EDG_TOK_LPAREN) {
-      size_t rp = find_matching(toks, i + 1);
-      if (rp != std::string::npos && rp > i + 2) {
-        if (toks[i + 2].is_id("sizeof") ||
-            (rp == i + 3 && (toks[i + 2].is_id("this") || toks[i + 2].kind == EDG_TOK_NUMBER))) {
-          out.push_back({buf.path, t.line, t.col, "bugprone-sizeof-expression",
-                         "suspicious usage of 'sizeof(...)'", {}, false});
+    /* 7. bugprone-sizeof-expression: `sizeof` of a constant, of `this`, of
+       another `sizeof` or of an address, and two multiplied. */
+    if (do_sizeof && t.is_id("sizeof") && i + 1 < n) {
+      const bool paren = toks[i + 1].kind == EDG_TOK_LPAREN;
+      const size_t rp = paren ? find_matching(toks, i + 1) : i + 2;
+      const size_t first = paren ? i + 2 : i + 1;
+      if (rp != std::string::npos && first < n) {
+        const bool alone = paren ? rp == first + 1 : true;
+        std::string message;
+        if (toks[first].is_id("sizeof")) {
+          message = "suspicious usage of 'sizeof(sizeof(...))'";
+        } else if (alone && toks[first].is_id("this")) {
+          message = "suspicious usage of 'sizeof(this)'; did you mean 'sizeof(*this)'";
+        } else if (alone && (toks[first].kind == EDG_TOK_NUMBER || integer_macros.count(toks[first].text))) {
+          message = "suspicious usage of 'sizeof(K)'; did you mean 'K'?";
+        } else if (paren && toks[first].kind == EDG_TOK_AMP) {
+          message = "suspicious usage of 'sizeof()' on an expression of pointer type";
+        }
+        if (!message.empty()) {
+          out.push_back({buf.path, t.line, t.col, "bugprone-sizeof-expression", message, {}, false});
+        }
+        if (paren && rp + 2 < n && toks[rp + 1].kind == EDG_TOK_STAR && toks[rp + 2].is_id("sizeof")) {
+          out.push_back({buf.path, toks[rp + 1].line, toks[rp + 1].col, "bugprone-sizeof-expression",
+                         "suspicious 'sizeof' by 'sizeof' multiplication", {}, false});
         }
       }
     }
@@ -2326,7 +2375,6 @@ void check_wave4_rules(const SourceBuffer &buf,
   bool do_imp_bool = is_cpp && filter.is_enabled("readability-implicit-bool-conversion");
   bool do_red_br = by_token(filter, "bugprone-redundant-branch-condition");
   bool do_sig_hdl = (!is_cpp || !edg_tidy_semantic_run) && filter.is_enabled("bugprone-signal-handler");
-  bool do_memcmp = filter.is_enabled("bugprone-suspicious-memory-comparison");
   bool do_sw_def = filter.is_enabled("bugprone-switch-missing-default-case") || filter.is_enabled("bugprone-sizeof-expression");
   bool do_self_asgn = is_cpp && filter.is_enabled("bugprone-unhandled-self-assignment");
   bool do_do_while = filter.is_enabled("cppcoreguidelines-avoid-do-while");
@@ -2867,8 +2915,9 @@ void check_wave4_rules(const SourceBuffer &buf,
       }
     }
 
-    /* 28. bugprone-suspicious-memory-comparison: memcmp(&a, &b, sizeof(...)) */
-    if (do_memcmp && t.is_id("memcmp") && i + 4 < n &&
+    /* 28. bugprone-suspicious-memory-comparison, for a file that does not
+       compile: the types are not known, so any `memcmp(&a, ...)`. */
+    if (by_token(filter, "bugprone-suspicious-memory-comparison") && t.is_id("memcmp") && i + 4 < n &&
         toks[i + 1].kind == EDG_TOK_LPAREN && toks[i + 2].kind == EDG_TOK_AMP) {
       out.push_back({buf.path, t.line, t.col, "bugprone-suspicious-memory-comparison",
                      "comparing object representation of struct/object with memcmp may compare uninitialized padding bytes",
@@ -2919,13 +2968,16 @@ void check_wave4_rules(const SourceBuffer &buf,
                   toks[k].is_id("swap")) {
                 has_guard = true;
               }
-              if (toks[k].is_id("delete") || toks[k].is_id("free")) {
+              if (toks[k].is_id("delete") || toks[k].is_id("free") || toks[k].is_id("new")) {
                 has_delete_or_free = true;
               }
             }
-            if (has_delete_or_free && !has_guard) {
+            /* Copy assignment only: a by-value parameter is already a copy. */
+            bool reference = false;
+            for (size_t k = i + 3; k < rp; ++k) reference = reference || toks[k].kind == EDG_TOK_AMP;
+            if (has_delete_or_free && !has_guard && reference) {
               out.push_back({buf.path, t.line, t.col, "bugprone-unhandled-self-assignment",
-                             "'operator=' does not handle self-assignment properly", {}, false});
+                             "operator=() does not handle self-assignment properly", {}, false});
             }
           }
         }
@@ -6098,7 +6150,8 @@ void check_unvisited_declarations(const SourceBuffer &buf, const std::vector<Tok
 
 bool token_fallback(const CheckFilter &filter) {
   if (edg_tidy_semantic_run) return false;
-  for (const char *check : {"bugprone-casting-through-void", "bugprone-chained-comparison", "performance-type-promotion-in-math-fn", "bugprone-incorrect-roundings", "bugprone-posix-return",
+  for (const char *check : {"bugprone-casting-through-void", "bugprone-chained-comparison", "performance-type-promotion-in-math-fn",
+                            "bugprone-suspicious-memory-comparison", "bugprone-incorrect-roundings", "bugprone-posix-return",
                             "bugprone-throw-keyword-missing", "bugprone-standalone-empty", "bugprone-inaccurate-erase",
                             "bugprone-inc-dec-in-conditions", "bugprone-dangling-handle", "bugprone-string-constructor",
                             "bugprone-dynamic-static-initializers", "bugprone-signal-handler", "bugprone-assignment-in-if-condition",

@@ -386,7 +386,7 @@ int foo(void) {
   if (c = 5) {
     arr[0] = c;
   }
-  const char *s[] = { "a" "b", "c" };
+  const char *s[] = { "a" "b", "c", "d", "e", "f" };
   try {
     (void)s;
     (void)v;

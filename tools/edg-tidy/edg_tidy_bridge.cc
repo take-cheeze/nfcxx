@@ -2751,7 +2751,8 @@ static void tidy_check_local_var_list(const std::vector<a_variable_ptr> &locals)
         !lv->used && !lv->address_taken &&
         lvname && lvname[0] && tidy_unused_local_type(lvt)) {
       char msg[512];
-      snprintf(msg, sizeof(msg), "unused local non-trivial variable '%s'", lvname);
+      snprintf(msg, sizeof(msg), "unused local variable '%s' of type %s", lvname,
+               tidy_quoted_type(lv->type).c_str());
       push_sem_diag(EDG_SEM_UNUSED_LOCAL_NON_TRIVIAL,
                     "bugprone-unused-local-non-trivial-variable",
                     (uint32_t)lvline, lvcol, msg, lvname);

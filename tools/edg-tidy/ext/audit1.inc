@@ -391,6 +391,55 @@ static void const_ref_move(an_expr_node_ptr e) {
   }
 }
 
+/* ---- memcmp over bytes that are not all value ---- */
+
+/* The bytes the members of `t` account for, or 0 when some have no unique
+   representation. */
+static unsigned long long unique_bytes(a_type_ptr t, int depth = 0) {
+  t = skip(t);
+  if (t == NULL || depth > 8) return 0;
+  if (t->kind == tk_integer || (t->kind == tk_pointer && !t->variant.pointer.is_reference)) return t->size;
+  if (t->kind == tk_array) {
+    const unsigned long long one = unique_bytes(t->variant.array.element_type, depth + 1);
+    return one * t->variant.array.variant.number_of_elements;
+  }
+  if (!bp::is_class(t) || t->kind == tk_union) return t->kind == tk_union ? t->size : 0;
+  a_class_type_supplement_ptr supp = class_type_supp(t);
+  if (supp == NULL || supp->base_classes != NULL) return t->size;
+  unsigned long long sum = 0;
+  for (a_field_ptr f = t->variant.class_struct_union.field_list; f != NULL; f = f->next) {
+    if (f->is_bit_field) return t->size;
+    const unsigned long long n = unique_bytes(f->type, depth + 1);
+    if (n == 0) return 0;
+    sum += n;
+  }
+  return sum;
+}
+
+static void memory_comparison(an_expr_node_ptr e) {
+  if (!is_call(e)) return;
+  a_routine_ptr f = callee_of(e);
+  if (plain_name(f) != "memcmp") return;
+  const std::vector<an_expr_node_ptr> a = call_args(e);
+  long long size = 0;
+  if (a.size() != 3 || !bp::const_int(a[2], &size)) return;
+  for (int k = 0; k < 2; ++k) {
+    an_expr_node_ptr p = bp::unfold(unwrap(a[k]));
+    while (p != NULL && implicit_conversion(p)) p = bp::unfold(operands(p));
+    a_type_ptr t = p != NULL ? bp::pointee(p->type) : NULL;
+    t = t != NULL ? skip(t) : NULL;
+    if (t == NULL || (t->kind != tk_struct && t->kind != tk_class) || (unsigned long long)size < t->size) continue;
+    if (unique_bytes(t) == t->size) continue;
+    for (const char *check : {"bugprone-suspicious-memory-comparison", "cert-exp42-c", "cert-flp37-c"}) {
+      report(&e->expr_range.start, check,
+             "comparing object representation of type '" + std::string(name_of(&t->source_corresp)) +
+                 "' which does not have a unique object representation; consider comparing the members of the "
+                 "object manually");
+    }
+    return;
+  }
+}
+
 /* ---- chained comparisons ---- */
 
 static const char *comparison_spelling(an_expr_node_ptr e) {
@@ -1431,6 +1480,7 @@ struct Checks : bp::Visitor {
     chained_comparison(e);
     math_promotion(e);
     const_ref_move(e);
+    memory_comparison(e);
     posix_return(e);
     inaccurate_erase(e);
     cloexec(e);

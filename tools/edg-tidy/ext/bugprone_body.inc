@@ -1038,6 +1038,8 @@ struct BodyChecks : Visitor {
     /* clang's MagnitudeBitsUpperLimit: wider loop variables are left alone. */
     if (var_bits > 16) return;
     an_expr_node_ptr b = strip(bound);
+    /* The variable is the lesser side: `i < n` or `n > i`. */
+    if ((is_op(c, eok_gt) || is_op(c, eok_ge)) ? use != r : ((is_op(c, eok_lt) || is_op(c, eok_le)) && use != l)) return;
     if (b == NULL || named_variable(b) == var) return;
     if (bound_bits(b, 0) <= var_bits) return;
     report(strip(use), "bugprone-too-small-loop-variable",
