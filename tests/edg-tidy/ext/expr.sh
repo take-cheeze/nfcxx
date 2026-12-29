@@ -631,3 +631,34 @@ bool a(std::uint8_t flags) {
 EXPR_EOF
 expr_case bugprone-signed-bitwise "$TMP/flags.cpp" \
   "3:19"
+
+# readability-make-member-function-const follows what the body writes.
+cat > "$TMP/member-const.cpp" <<'EXPR_EOF'
+struct Obj { int k; int get() const; void set(); };
+struct Dict : Obj { int n; };
+struct Impl { Dict *globals; int r[4]; int sp; Obj *get(Obj *o); };
+Obj *vobj(Obj *o);
+struct S {
+  Impl *f; Obj &ref; Obj o; Obj *p; mutable int cache;
+  Obj *a() { return vobj(f->globals); }
+  int b() { return f->sp; }
+  void c() { f->sp = 1; }
+  int d() { return f->r[--f->sp]; }
+  Obj *e() { return f->get(f->globals); }
+  int &g() { return f->r[0]; }
+  Obj *g1() { return p; }
+  Obj &g2() { return *p; }
+  Obj *g3() { return &o; }
+  Obj &g4() { return o; }
+  Obj *&g10() { return p; }
+  Obj &g11() { return ref; }
+  int m1() { return o.get(); }
+  void m2() { o.set(); }
+  void m3() { ref.set(); }
+  int m4() { cache = o.k; return cache; }
+  int m5(int x) { while (x) x--; return o.k; }
+  void m6() { p->set(); }
+};
+EXPR_EOF
+expr_case readability-make-member-function-const "$TMP/member-const.cpp" \
+  "7:8 8:7 9:8 10:7 11:8 12:8 13:8 14:8 19:7 23:7 24:8"

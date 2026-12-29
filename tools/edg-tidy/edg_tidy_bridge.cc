@@ -671,6 +671,10 @@ struct TidyMutation {
         }
         if (cls != NULL && strcmp(cls, "unique_ptr") == 0 && o != NULL && o->kind == enk_variable) {
           mutated.insert(o->variant.variable.ptr);
+        } else if (cls != NULL && strcmp(cls, "unique_ptr") == 0 && o != NULL && o->kind == enk_operation &&
+                   o->variant.operation.kind == eok_points_to_field && o->variant.operation.operands != NULL) {
+          a_variable_ptr self = tidy_variable_of(o->variant.operation.operands);
+          if (self != NULL && self->is_this_parameter) pointee.insert(self);
         }
       }
     }
@@ -769,7 +773,16 @@ struct TidyMutation {
         }
         return;
       case eok_dot_field:
-      case eok_points_to_field:
+      case eok_points_to_field: {
+        a_field_ptr f = ops->next != NULL && ops->next->kind == enk_field ? ops->next->variant.field.ptr : NULL;
+        a_type_ptr ft = f != NULL ? skip_typerefs(f->type) : NULL;
+        /* clang-tidy takes writing through a reference member to write the
+           object (and writing a `mutable` one, too). */
+        const a_boolean is_ref = ft != NULL && ft->kind == tk_pointer &&
+                                 (ft->variant.pointer.is_reference || ft->variant.pointer.is_rvalue_reference);
+        expr(ops, is_ref ? w : through);
+        return;
+      }
       case eok_indirect:
       case eok_ref_indirect:
       case eok_pm_field:
@@ -893,6 +906,21 @@ struct TidyMutation {
           initialized.insert(it);
         }
         if (range == NULL || range->init_kind != initk_dynamic || range->initializer.dynamic == NULL) break;
+        /* clang-tidy takes iterating a member to call its non-const begin(). */
+        an_expr_node_ptr member = range->initializer.dynamic->kind == dik_expression
+                                      ? range->initializer.dynamic->variant.expression : NULL;
+        while (member != NULL && member->kind == enk_operation && member->variant.operation.operands != NULL &&
+               (tidy_is_conversion(member->variant.operation.kind) ||
+                member->variant.operation.kind == eok_points_to_field ||
+                member->variant.operation.kind == eok_dot_field)) {
+          a_type_ptr mt = member->type;
+          if ((member->is_lvalue || member->is_xvalue) && (f_get_type_qualifiers(mt, FALSE) & TQ_CONST) != 0) break;
+          member = member->variant.operation.operands;
+        }
+        if (member != NULL && member->kind == enk_variable && member->variant.variable.ptr != NULL &&
+            member->variant.variable.ptr->is_this_parameter) {
+          g_body_mutates_this = TRUE;
+        }
         a_type_ptr t = it ? skip_typerefs(it->type) : NULL;
         const a_boolean by_ref = t != NULL && t->kind == tk_pointer && !const_target(it->type) &&
                                  (t->variant.pointer.is_reference || t->variant.pointer.is_rvalue_reference);
@@ -2214,16 +2242,6 @@ static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
       }
     }
 
-    /* Track mutations through `this` and local variables for const-correctness */
-    if (op == eok_assign || op == eok_add_assign || op == eok_subtract_assign ||
-        op == eok_multiply_assign || op == eok_divide_assign || op == eok_remainder_assign ||
-        op == eok_shiftl_assign || op == eok_shiftr_assign || op == eok_and_assign ||
-        op == eok_or_assign ||
-        op == eok_pre_incr || op == eok_post_incr ||
-        op == eok_pre_decr || op == eok_post_decr) {
-      g_body_mutates_this = TRUE;
-    }
-
     /* performance-no-int-to-ptr: casting integer to pointer */
     if (op == eok_cast && ops != NULL && in_prim) {
       a_type_ptr dst = skip_typerefs(expr->type);
@@ -2327,14 +2345,6 @@ static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
       if (c_in_prim && callee != NULL) {
         eline = cline;
         ecol = ccol;
-        /* If calling a non-const member function, treat as potentially mutating `this` and receiver */
-        if (callee->source_corresp.is_class_member && !tidy_is_static_member(callee)) {
-          a_type_ptr crt_m = skip_typerefs(callee->type);
-          if (crt_m && crt_m->kind == tk_routine && crt_m->variant.routine.extra_info &&
-              (crt_m->variant.routine.extra_info->qualifiers & TQ_CONST) == 0) {
-            g_body_mutates_this = TRUE;
-          }
-        }
         /* readability-static-accessed-through-instance: obj.static_fn() */
         if (ops->kind == enk_operation &&
             (ops->variant.operation.kind == eok_dot_static ||
@@ -3498,6 +3508,9 @@ static void tidy_check_body(a_routine_ptr rout, a_type_ptr owner, a_scope_ptr fs
     m.dinit(ci->initializer);
   }
   m.settle();
+  for (const void *v : m.pointee) {
+    if (static_cast<const a_variable *>(v)->is_this_parameter) g_body_mutates_this = TRUE;
+  }
   if (g_graph != NULL && !rout->is_template_function) {
     if (g_graph->find(rout) == g_graph->end()) g_graph_order->push_back(rout);
     (*g_graph)[rout] = m.callees;
@@ -3949,7 +3962,6 @@ static void tidy_check_routine(a_routine_ptr rout, a_type_ptr owner) {
                       "readability-convert-member-functions-to-static",
                       (uint32_t)line, col, msg, rname);
       } else if (is_nonstatic_member && g_body_uses_this && !g_body_mutates_this &&
-                 !TidyMutation::mutable_indirection(fn_type->variant.routine.return_type) &&
                  !rout->is_virtual &&
                  rout->special_kind == sfk_none && rname && rname[0] &&
                  (extra->qualifiers & TQ_CONST) == 0 &&
