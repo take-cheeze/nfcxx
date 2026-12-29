@@ -4534,14 +4534,15 @@ microcontroller), linked into the class's lists in place instead of being built 
     Strings that the runtime makes in place (`mrbbc_binop`, `mrbbc_eq_strlit`, `mrbbc_case_str`, `mrbbc_strs_include`,
     `value_eq`: `include?`, `index`, `delete`, `count`, `assoc`, `Array#==`, `Hash#==`, a `when` of a literal) call the
     program's method, as the pinned mruby does (its VM sends `==`, `!=` and `<` of two Strings; `+` it adds itself, so
-    a program's `String#+` is still not called for two Strings). The test is one word per comparison, kept for the
-    method epoch (`str_own`). Such a def is a core method's name in a value class, so `core_methods_changed` keeps
+    a program's `String#+` is still not called for two Strings). The test is one word per comparison
+    (`str_own_state`, looked up again after a change of a method table that may give String such a method), which a
+    loop of nothing but String comparisons pays as 6.5% more instructions (callgrind, 299.7M to 319.3M). Such a def is a core method's name in a value class, so `core_methods_changed` keeps
     every constant on the heap (`const_rom_strings_core_string_eq.rb`; `string_own_ops.rb` is the dispatch, and the
     builtin's comparisons before the def runs).
   - `SET_SMALL`: `Array#-`, `#&`, `#|`, `difference`, `union`, `intersection`, `intersect?` and `uniq` of Arrays that
     hold an instance of a program class with an `==` of its own ask that `==` (`#|` asks `eql?`) element by element up
     to 32 elements, as the pinned mruby does; past that, and for an instance without one, the comparison is by `hash`
-    and `eql?` as before. The comparison methods of the program were already readers that may change their argument
+    and `eql?` as before. A String is asked the program's `String#==` the same way. The comparison methods of the program were already readers that may change their argument
     (`const_rom_strings_set_eq.rb` runs the write; `ary_set_ops_own.rb` is the order of the calls).
   - `SPLAT_COUNTS` and `NAMED_MORE` add no call of the program: a builtin called with a splat (`K.first(*n)`) is lowered
     as the call of each count the splat may have, each classified as the call written with its arguments

@@ -27,6 +27,7 @@ out << t(:case) { case s when "a" then 1 else 2 end } << t(:case2) { case s when
 out << t(:hash_key) { { "a" => 1 }["a"] } << t(:eql) { s.eql?("a") } << t(:equal) { s.equal?(s) } << t(:cmp) { s <=> s2 }
 out << t(:sort) { %w[b a].sort } << t(:max) { %w[b a].max } << t(:start) { s.start_with?("a") } << t(:sym) { :a == :a }
 out << t(:int_str) { 1 == "a" } << t(:nil_str) { nil == "a" } << t(:in_lit) { %w[a b].include?(s) } << t(:rindex) { w.rindex("c") }
+out << t(:minus) { w - ["b"] } << t(:and) { w & ["b"] } << t(:uniq) { %w[a a].uniq } << t(:intersect) { w.intersect?(["c"]) }
 out << t(:find_index) { w.find_index("c") } << t(:member) { w.member?("c") } << t(:chr) { "abc"[1] == "b" } << t(:other) { s == 1 }
 # a subclass's own operator comes first, and super reaches String's
 class Name < String

@@ -2695,16 +2695,15 @@ void mrbbc_fstr_lit(MV *dst, MV *cell, const char *p, long n) {
  * operator. String#== and #!= of a String compare the bytes and keep neither operand, so the literal's frozen String (one
  * per literal, mrbbc_str_new_frozen) stands for the new String nothing could tell from it; any other left operand gets a
  * new String, as its == may keep or change it. */
-/* STR_OWN_OP: the operators (bit MRBBC_OP_*) that the program defines on String itself (`class String; def ==(o)`), as of the
- * method epoch str_own_epoch. The comparisons of two Strings that the runtime makes in place (mrbbc_binop, mrbbc_eq_strlit,
- * value_eq) are made only while the operator's bit is clear; else the program's method is called, as mruby and CRuby do. */
-static unsigned long str_own_epoch = 0;
-static unsigned str_own_mask = 0;
-static void str_own_settle(void);
-static inline int str_own(int op) {
-  if (__builtin_expect(str_own_epoch != meth_epoch, 0)) str_own_settle();
-  return (int)(str_own_mask >> op & 1u);
-}
+/* STR_OWN_OP: the operators (bit MRBBC_OP_*) that the program defines on String itself (`class String; def ==(o)`). The
+ * comparisons of two Strings that the runtime makes in place (mrbbc_binop, mrbbc_eq_strlit, value_eq) are made only while
+ * the operator's bit is clear; else the program's method is called, as mruby does. str_own_state is 0 while String has
+ * none (the one test of a comparison), and STR_OWN_UNSETTLED after a change of a method table that may give it one (the
+ * changes that reset mrbbc_rt_case_eq, and a method named with a first byte of = ! < >): the next comparison looks. */
+#define STR_OWN_UNSETTLED (1u << 31)
+static unsigned str_own_state = STR_OWN_UNSETTLED;
+static int str_own_slow(int op) __attribute__((noinline));
+static inline int str_own(int op) { return __builtin_expect(str_own_state != 0, 0) && str_own_slow(op); }
 /* the left operand of mrbbc_eq_strlit and mrbbc_eq_fstrlit that is not a String: its == of the literal's String, made here
  * (new, or the frozen literal's), out of line so that the comparison of two Strings needs no frame */
 static void eq_lit_other(MV *a, MV *rhs, const char *p, long n, int frozen) __attribute__((noinline));
@@ -2902,8 +2901,8 @@ unsigned long ivar_epoch = 1, meth_epoch = 1; /* (mrbbc_rt_ivar_epoch and mrbbc_
  * that may give any name another answer, and name_epochs with a method defined, or a module of it included, under a name of that start. Both only grow,
  * so their sum is a number that no earlier state of the two had. */
 #if MRBBC_SMALL_SYMBOLS
-#define METH_TABLES_CHANGED() ((void)(meth_epoch++, mrbbc_rt_case_eq = 1))
-#define METH_NAME_CHANGED(name) ((void)(meth_epoch++, mrbbc_rt_case_eq = 1))
+#define METH_TABLES_CHANGED() ((void)(meth_epoch++, str_own_state = STR_OWN_UNSETTLED, mrbbc_rt_case_eq = 1))
+#define METH_NAME_CHANGED(name) ((void)(meth_epoch++, str_own_state = STR_OWN_UNSETTLED, mrbbc_rt_case_eq = 1))
 #define METH_CACHE_EPOCH(name) meth_epoch
 #else
 static unsigned long tables_epoch = 1, name_epochs[8192];
@@ -2916,9 +2915,11 @@ static inline unsigned name_start(const char *name) {
   return h ^ h >> 13;
 }
 static inline unsigned long *name_epoch(const char *name) { return &name_epochs[name_start(name) & 8191]; }
-#define METH_TABLES_CHANGED() ((void)(meth_epoch++, tables_epoch++, mrbbc_rt_case_eq = 1))
+#define METH_TABLES_CHANGED() ((void)(meth_epoch++, tables_epoch++, str_own_state = STR_OWN_UNSETTLED, mrbbc_rt_case_eq = 1))
 #define METH_NAME_CHANGED(name) ((void)(meth_epoch++, ++*name_epoch(name), CASE_EQ_NAMED(name)))
-#define CASE_EQ_NAMED(name) ((name)[0] == '=' ? mrbbc_rt_case_eq = 1 : 0)
+#define CASE_EQ_NAMED(name) \
+  ((name)[0] == '=' ? (str_own_state = STR_OWN_UNSETTLED, mrbbc_rt_case_eq = 1) \
+                    : (name)[0] == '!' || (name)[0] == '<' || (name)[0] == '>' ? (int)(str_own_state = STR_OWN_UNSETTLED) : 0)
 #define METH_CACHE_EPOCH(name) (tables_epoch + *name_epoch(name))
 #endif
 typedef struct IvarCache { const void *owner; const char *name; struct MIvar *node; unsigned long epoch; } IvarCache;
@@ -3323,6 +3324,7 @@ static void names_changed(const MDef *d, int from) {
 #if MRBBC_SMALL_SYMBOLS
   (void)d;
   (void)from;
+  str_own_state = STR_OWN_UNSETTLED;
   mrbbc_rt_case_eq = 1;
 #else
   int i;
@@ -5026,6 +5028,7 @@ static void prepend_native(MClass *target, MClass *m) {
     mrbbc_raise("NotImplementedError", msg);
   }
   cls_list_add(&cls_x(target)->pres, &cls_x(target)->npre, m);
+  str_own_state = STR_OWN_UNSETTLED;
   mrbbc_rt_case_eq = 1;
 }
 static const MDef *class_hook(const MV *cls, const char *name, MDef *buf);
@@ -15710,7 +15713,8 @@ static void str_op(int op, MV *dst, const MV *a, const MV *b) {
 }
 
 /* Array on the left: + (concatenation). The other operators of Array are not in this runtime. */
-/* SET_SMALL: the set operations of Arrays that hold an instance of a program class (Array#-, #&, #|, difference, union,
+/* SET_SMALL: the set operations of Arrays that hold an instance of a program class, or a String when the program has a
+ * String#== (Array#-, #&, #|, difference, union,
  * intersection, intersect? and uniq without a block). The pinned mruby compares by hash and eql? only past
  * SET_SMALL_MAX elements; up to that it searches in order and asks the element `==` (#| asks `eql?`, and no hash), so a
  * class that defines == alone is found. An instance whose class has no == of the program is compared as before, by its
@@ -15721,7 +15725,7 @@ static int set_has_obj(const MV *ary) {
   const MAry *a = ary_of(ary);
   long i;
   for (i = 0; i < a->len; i++)
-    if (tag_of(&a->items[i]) == MRBBC_OBJ) return 1;
+    if (tag_of(&a->items[i]) == MRBBC_OBJ || (tag_of(&a->items[i]) == MRBBC_STR && str_own(MRBBC_OP_EQ))) return 1;
   return 0;
 }
 /* mruby's mrb_equal (eql 0) or mrb_eql (eql 1) of p and q: the program's == or eql? of an instance that has it, key_eql
@@ -15729,6 +15733,7 @@ static int set_has_obj(const MV *ary) {
 static int set_same(const MV *p, const MV *q, int eql) {
   int id;
   MV r = nil_value();
+  if (tag_of(p) == MRBBC_STR && !eql && str_own(MRBBC_OP_EQ)) return value_eq(p, q);  /* (the program's String#==) */
   if (tag_of(p) != MRBBC_OBJ) return key_eql(p, q);
   if (!eql) return user_method(p, "==", 1) >= 0 ? value_eq(p, q) : key_eql(p, q);
   if (same_value(p, q)) return 1;
@@ -16283,20 +16288,22 @@ static int core_own_op(int op, MV *dst, const MV *a, const MV *b) {
   return 1;
 }
 
-/* STR_OWN_OP: the operators String has of the program's own, for this method epoch */
-static void str_own_settle(void) {
-  static const int ops[] = {MRBBC_OP_EQ, MRBBC_OP_NEQ, MRBBC_OP_LT, MRBBC_OP_LE, MRBBC_OP_GT, MRBBC_OP_GE};
-  const MClass *str = builtin_cls(BC_STRING);
-  unsigned mask = 0;
-  size_t i;
-  for (i = 0; str != NULL && str->defs != NULL && i < sizeof ops / sizeof ops[0]; i++) {
-    long sym = -2;
-    if (find_hit(str->defs, op_method(ops[i]), &sym).node != NULL) mask |= 1u << ops[i];
+/* STR_OWN_OP: the operators String has of the program's own, looked up after a change (str_own_state) */
+static int str_own_slow(int op) {
+  if (str_own_state & STR_OWN_UNSETTLED) {
+    static const int ops[] = {MRBBC_OP_EQ, MRBBC_OP_NEQ, MRBBC_OP_LT, MRBBC_OP_LE, MRBBC_OP_GT, MRBBC_OP_GE};
+    const MClass *str = builtin_cls(BC_STRING);
+    unsigned mask = 0;
+    size_t i;
+    for (i = 0; str != NULL && str->defs != NULL && i < sizeof ops / sizeof ops[0]; i++) {
+      long sym = -2;
+      if (find_hit(str->defs, op_method(ops[i]), &sym).node != NULL) mask |= 1u << ops[i];
+    }
+    /* (String#!= is `!(a == b)` by the program's ==) */
+    if (mask >> MRBBC_OP_EQ & 1u) mask |= 1u << MRBBC_OP_NEQ;
+    str_own_state = mask;
   }
-  /* (String#!= is `!(a == b)` by the program's ==) */
-  if (mask >> MRBBC_OP_EQ & 1u) mask |= 1u << MRBBC_OP_NEQ;
-  str_own_mask = mask;
-  str_own_epoch = meth_epoch;
+  return (int)(str_own_state >> op & 1u);
 }
 
 __attribute__((noinline)) static void binop_rest(int op, MV *dst, const MV *a, const MV *b) {
