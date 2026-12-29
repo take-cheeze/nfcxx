@@ -4098,7 +4098,8 @@ void class_pools_prepare(Shared &sh, const mrb::Irep &root) {
     std::set<std::string> bad_consts;
     for (const mrb::Irep *irep : all) {
       if (sh.pruned.count(irep) != 0) continue;
-      const std::vector<mrb::Insn> insns = decode_lowered(*irep);
+      if (!body_notes(*irep).has(mrb::OP_SETCONST)) continue;  // (BODY_NOTES: its facts are asked at a SETCONST only)
+      const std::vector<mrb::Insn> &insns = decode_lowered(*irep);
       const TypeFacts tf = type_facts(*irep, insns, no_complex, nullptr, nullptr);
       for (std::size_t i = 0; i < insns.size(); ++i) {
         const mrb::Insn &in = insns[i];
@@ -4138,7 +4139,8 @@ void class_pools_prepare(Shared &sh, const mrb::Irep &root) {
         if (sh.pruned.count(irep) != 0 || g_self_fact.count(irep) == 0) continue;
         const int cid = (g_self_fact.at(irep) - kTyObj) / 2;
         const std::string &scope = g_fact_classes.at(static_cast<std::size_t>(cid));
-        const std::vector<mrb::Insn> insns = decode_lowered(*irep);
+        if (!body_notes(*irep).has(mrb::OP_SETIV)) continue;  // (BODY_NOTES: its facts are asked at a SETIV only)
+        const std::vector<mrb::Insn> &insns = decode_lowered(*irep);
         const TypeFacts tf = type_facts(*irep, insns, no_complex, nullptr, nullptr);
         for (std::size_t i = 0; i < insns.size(); ++i) {
           const mrb::Insn &in = insns[i];
@@ -4199,7 +4201,11 @@ void class_pools_prepare(Shared &sh, const mrb::Irep &root) {
     std::map<const mrb::Irep *, int> body_ret;
     for (const mrb::Irep *body : sh.methods) {
       if (body == nullptr || sh.pruned.count(body) != 0 || !body->catches.empty() || block_returns(*body)) continue;
-      const std::vector<mrb::Insn> insns = decode_lowered(*body);
+      // (BODY_NOTES: a RETNIL leaves the body without a fact whatever its other returns give, and so does no return at all)
+      const BodyNotes &notes = body_notes(*body);
+      if (notes.has(mrb::OP_RETNIL) || !(notes.has(mrb::OP_RETURN) || notes.has(mrb::OP_RETSELF) || notes.has(mrb::OP_RETTRUE) || notes.has(mrb::OP_RETFALSE)))
+        continue;
+      const std::vector<mrb::Insn> &insns = decode_lowered(*body);
       const TypeFacts tf = type_facts(*body, insns, no_complex, nullptr, nullptr);
       int rty = kTyNone;
       bool any = false, ok = true;
@@ -8035,9 +8041,16 @@ void stk_prepare(Shared &sh, const mrb::Irep &root) {
   stk_deep_sealed(sh, bodies);  // (the sealed positions, to a fixpoint over the calls that pass parameters on)
   sret_more(sh, bodies, root);  // (news used before their return, and calls that pass the slot on)
   const std::set<const mrb::Irep *> all = stk_blocks(sh, bodies, root);  // (and the blocks' news: stk_blocks)
+  // BODY_NOTES: a site below is a `new` or a call of a name that sret_site takes, so a body whose sends name neither has
+  // none and its flow is not made
+  std::uint64_t site_names = name_note("new");
+  for (const auto &named : sh.methods_named) {
+    if (std::any_of(named.second.begin(), named.second.end(), [&](int m) { return sret_target(sh, m); })) site_names |= name_note(named.first);
+  }
   for (const mrb::Irep *b : all) {
     const auto e = sh.esc.find(b);
     if ((e == sh.esc.end() || !e->second.ok) && sh.stk_blocks.count(b) == 0) continue;
+    if ((body_notes(*b).sends & site_names) == 0) continue;
     const EscFlow f = esc_flow(sh, *b, esc_param_bits(*b));
     if (!f.ok) continue;
     std::vector<std::pair<std::size_t, std::size_t>> loops;  // the instructions from a back edge's target to its source

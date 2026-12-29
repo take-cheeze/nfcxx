@@ -1367,6 +1367,38 @@ if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ direct_static_optout == $MRBBC_LOWER_ONL
   fi
 fi
 
+# BODY_NOTES: a body's notes only leave it out of a pass that asks one thing of every body, so the IR is the same when every
+# body is noted as holding everything (MRBBC_NO_BODY_NOTES), with the static paths on, off, and as a module. In
+# lower/body_notes.rb one frozen Array's Strings are changed nowhere, so it is a static object, and one instance is kept by
+# no callee, so it is made on the stack; the Arrays whose Strings a far body changes and the kept instance are the heap's,
+# and with a const_get (body_notes_dyn.rb) no Array is static.
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ body_notes == $MRBBC_LOWER_ONLY ]]; then
+  for t in body_notes body_notes_dyn; do
+    mrbc -o "$work/bn_$t.rite" "$dir/$t.rb" > /dev/null 2>&1
+    for opts in "" --no-direct-static-sends --no-const-rom --no-recv-guards "--module=100,100"; do
+      # shellcheck disable=SC2086
+      "$work/lower" --value="$VALUE" $opts "$work/bn_$t.rite" > "$work/bn_$t.ir" 2> /dev/null
+      # shellcheck disable=SC2086
+      MRBBC_NO_BODY_NOTES=1 "$work/lower" --value="$VALUE" $opts "$work/bn_$t.rite" > "$work/bn_$t.all.ir" 2> /dev/null
+      if [ ! -s "$work/bn_$t.ir" ] || ! cmp -s "$work/bn_$t.ir" "$work/bn_$t.all.ir"; then
+        echo "FAIL body_notes: the IR of $t.rb $opts is not the one with every body noted (MRBBC_NO_BODY_NOTES=1)"
+        fail=1
+      fi
+    done
+  done
+  if [ "$VALUE" = 8 ] && [ "$TARGET" = host ]; then
+    "$work/lower" --value="$VALUE" "$work/bn_body_notes.rite" > "$work/bn_body_notes.ir" 2> /dev/null
+    "$work/lower" --value="$VALUE" "$work/bn_body_notes_dyn.rite" > "$work/bn_body_notes_dyn.ir" 2> /dev/null
+    static=$(grep -c '^(global "mrbbc_cobj[0-9]*" ' "$work/bn_body_notes.ir")
+    dyn=$(grep -c '^(global "mrbbc_cobj[0-9]*" ' "$work/bn_body_notes_dyn.ir")
+    stack=$(grep -c 'mrbbc_new_stack' "$work/bn_body_notes.ir")
+    if [ "$static" != 1 ] || [ "$dyn" != 0 ] || [ "$stack" != 1 ]; then
+      echo "FAIL body_notes: $static static Arrays (1 expected: KEPT), $dyn with a const_get (0 expected), $stack instances on the stack (1 expected: Pen#near's)"
+      fail=1
+    fi
+  fi
+fi
+
 # MIXIN_ONLY: prepend, extend and a block class_eval leave the self calls of a name with one def bound direct (kept and near of
 # lower/direct_mixin_sole.rb, which runs the breaking cases too); a computed send with an argument under --no-static-mixins
 # may remove or alias, so then nothing binds.

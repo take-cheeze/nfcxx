@@ -1636,12 +1636,7 @@ bool const_rom_strings_kept(Shared &sh, const std::string &cname) {
   std::map<const mrb::Irep *, State> entry, any;  // a body's entry taint; the union of its points
   std::set<const mrb::Irep *> queue_set;
   std::vector<const mrb::Irep *> queue;
-  std::map<const mrb::Irep *, std::vector<mrb::Insn>> decoded;
-  auto insns_of = [&](const mrb::Irep *b) -> const std::vector<mrb::Insn> & {
-    auto it = decoded.find(b);
-    if (it == decoded.end()) it = decoded.emplace(b, decode_lowered(*b)).first;
-    return it->second;
-  };
+  auto insns_of = [&](const mrb::Irep *b) -> const std::vector<mrb::Insn> & { return decode_lowered(*b); };
   auto touch = [&](const mrb::Irep *b) {
     if (queue_set.insert(b).second) queue.push_back(b);
   };
@@ -1669,8 +1664,13 @@ bool const_rom_strings_kept(Shared &sh, const std::string &cname) {
     for (const mrb::Irep &c : b.reps) walk(c);
   };
   if (ok) walk(*sh.root);
+  // (BODY_NOTES: this runs once for each constant, so a body that reads no constant of a name with the bit and sends no
+  // const_get is not read again; neither line below does anything in one)
+  const std::uint64_t cname_note = name_note(cname), const_get_note = name_note("const_get");
   for (const mrb::Irep *b : all) {
     if (sh.pruned.count(b) != 0) continue;
+    const BodyNotes &notes = body_notes(*b);
+    if ((notes.consts & cname_note) == 0 && (notes.sends & const_get_note) == 0) continue;
     const std::vector<mrb::Insn> &ins = insns_of(b);
     for (std::size_t i = 0; i < ins.size(); ++i) {
       const mrb::Insn &in = ins[i];
@@ -1699,12 +1699,24 @@ bool const_rom_strings_kept(Shared &sh, const std::string &cname) {
   std::map<const mrb::Irep *, int> block_ret;
   std::map<const mrb::Irep *, const mrb::Irep *> block_creator;
   std::map<std::string, int> method_ret;
-  std::map<std::string, std::set<const mrb::Irep *>> senders;  // a name -> the bodies that send it
-  for (const mrb::Irep *b : all) {
-    for (const mrb::Insn &in : insns_of(b))
-      if (is_send(in.op))
-        senders[sym_at(*b, in.args[1], in.pc)].insert(b);
-  }
+  // a name -> the bodies that send it, found when a method of the name first returns a tainted value (BODY_NOTES: among
+  // the bodies whose sends have the name's bit)
+  std::map<std::string, std::set<const mrb::Irep *>> senders;
+  auto senders_of = [&](const std::string &name) -> const std::set<const mrb::Irep *> & {
+    const auto known = senders.find(name);
+    if (known != senders.end()) return known->second;
+    std::set<const mrb::Irep *> &found = senders[name];
+    const std::uint64_t note = name_note(name);
+    for (const mrb::Irep *b : all) {
+      if ((body_notes(*b).sends & note) == 0) continue;
+      for (const mrb::Insn &in : insns_of(b)) {
+        if (!is_send(in.op) || sym_at(*b, in.args[1], in.pc) != name) continue;
+        found.insert(b);
+        break;
+      }
+    }
+    return found;
+  };
   auto taint_params = [&](const mrb::Irep *body, int bits) {
     Params bp;
     if (!body_params(*body, bp) || bp.rest != 0 || bp.kd != 0) return false;
@@ -1805,7 +1817,7 @@ bool const_rom_strings_kept(Shared &sh, const std::string &cname) {
                   int &r = method_ret[mn->second];
                   if ((r | t(a)) != r) {
                     r |= t(a);
-                    for (const mrb::Irep *s2 : senders[mn->second]) touch(s2);
+                    for (const mrb::Irep *s2 : senders_of(mn->second)) touch(s2);
                   }
                 } else if (!returns) {
                   // (the send the block was given to takes it: see the SEND case)
