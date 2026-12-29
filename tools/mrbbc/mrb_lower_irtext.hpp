@@ -45,6 +45,20 @@ class IrText {
   }
 
   std::string str() const { return s_; }
+  // the text, not copied: as str() until the next write
+  const std::string &text() const { return s_; }
+  std::size_t size() const { return s_.size(); }
+  // room for n bytes of text (a body's, whose length is about known when it starts)
+  void reserve(std::size_t n) { s_.reserve(n); }
+  // The text from `from` on is taken off and returned (keep false: dropped, and "" returned), and the put position is the
+  // new end: what `all = str(); str(all.substr(0, from)); seekp(0, end)` did with `all.substr(from)`, without the copies.
+  std::string cut(std::size_t from, bool keep = true) {
+    if (from > s_.size()) throw std::out_of_range("IrText::cut past the text");
+    std::string tail = keep ? s_.substr(from) : std::string();
+    s_.resize(from);
+    pos_ = s_.size();
+    return tail;
+  }
   // the text, moved out: the IrText is empty afterwards
   std::string take() {
     std::string out = std::move(s_);

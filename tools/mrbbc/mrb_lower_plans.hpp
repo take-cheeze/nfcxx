@@ -981,6 +981,7 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
     off += s.second;
   }
   IrText out;
+  out.reserve(body.size() + body.size() / 8 + 1024);  // (the body with its slots' addresses, and the entry and exit code)
   // a multi_ret method takes the caller's request first, before anything can raise or call (and clears it)
   if (c.kind == Kind::Method && !c.mret.empty() && region_data.empty()) {
     out << "  (let " << c.mret << " long (call long &\"mrbbc_mret_take\"))\n";

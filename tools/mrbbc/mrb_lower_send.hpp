@@ -697,9 +697,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.core_first = false;
     c.no_recv_guard = guard;
     if (ok) return;
-    const std::string all = c.body.str();
-    c.body.str(all.substr(0, static_cast<std::size_t>(mark)));
-    c.body.seekp(0, std::ios::end);
+    c.body.cut(static_cast<std::size_t>(mark), false);
   }
   // (not at a send whose arguments another rule keeps out of their registers: a literal Array argument left virtual for
   // the callee, a stack site with arguments, a specialized site that may hold a Float unboxed. A site that asks a program
