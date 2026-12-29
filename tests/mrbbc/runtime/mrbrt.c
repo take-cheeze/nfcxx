@@ -454,7 +454,12 @@ static MClass *class_registry = NULL;
 static MClass **class_index; /* open addressing, cix_size entries (a power of two); NULL until it is built */
 static size_t cix_size, cix_used, nclasses;
 static void class_index_add(MClass *c);
+#ifndef MRBBC_NO_WORLD_IMAGE
+#define MRBBC_NO_WORLD_IMAGE MRBBC_SMALL_SYMBOLS
+#endif
+#if !MRBBC_NO_WORLD_IMAGE
 static void subclass_forget(void);
+#endif
 /* The class joins the registry, which it never leaves: registered says so without a walk (program_class). */
 static void register_class(MClass *c) {
   c->next = class_registry;
@@ -23544,7 +23549,9 @@ static int gem_removed_dyn(const MV *recv, const char *name) {
 #endif
 static const char *world_path, *world_at;
 static const char *world_image_path; /* the world image's file (mrbbc_world_image_setup), written when the entry starts */
+#if !MRBBC_NO_WORLD_IMAGE
 static int world_image_write(const char *path, int id, const MV *argv, const MV *blk, long argc, long kw);
+#endif
 static int world_entry_id = -2;  /* the entry's method number once it is defined, -2 before (-1: no entry, dump at exit) */
 static int world_done;
 static unsigned char *world_entered;  /* by method number: entered before the entry (mrbbc_world_enter) */
@@ -24045,7 +24052,14 @@ void mrbbc_world_enter_call(int id, const MV *argv, const MV *blk, long argc, lo
         fprintf(stderr, "mrbbc: cannot write the world dump %s\n", world_path);
         exit(1);
       }
+#if !MRBBC_NO_WORLD_IMAGE
       if (world_image_path != NULL) exit(world_image_write(world_image_path, id, argv, blk, argc, kw) ? 0 : 3);
+#else
+      (void)argv;
+      (void)blk;
+      (void)argc;
+      (void)kw;
+#endif
       if (world_file == NULL) exit(0);
       return; /* MRBBC_WORLD_DUMP_UNTIL=exit: the program runs on, its reflective sites traced */
     }
@@ -24072,6 +24086,7 @@ void mrbbc_world_enter_call(int id, const MV *argv, const MV *blk, long argc, lo
   world_order[world_norder++] = id;
 }
 
+#if !MRBBC_NO_WORLD_IMAGE
 /* ---- the world image (docs/notes/mrbbc-world-image.md) ----
  * The world dump describes the world the boot made; the image is that world itself, to be restored. When the entry starts
  * (the dump's MRBBC_WORLD_DUMP_AT), world_image_write writes the object model and the heap reachable from it: the classes and
@@ -25584,6 +25599,21 @@ int mrbbc_world_start(MV *ret) {
 #endif
   return 0;
 }
+#else
+void mrbbc_world_image_setup(const char *path) { (void)path; }
+void mrbbc_world_restore(const unsigned char *image, size_t len, const char *name, MV *ret) {
+  (void)image;
+  (void)len;
+  (void)name;
+  (void)ret;
+  fprintf(stderr, "mrbbc: world image support is disabled (MRBBC_NO_WORLD_IMAGE)\n");
+  exit(1);
+}
+int mrbbc_world_start(MV *ret) {
+  (void)ret;
+  return 0;
+}
+#endif
 
 /* Whether the value has no method of the name in CRuby either, for a name the runtime does not run by name: one that the
  * lists of the value's core class (mrbbc_core_methods) and Object lack, or, for a class without a list, no builtin's name. A class is left out
@@ -29658,6 +29688,7 @@ static SubclassList *subclass_slot(SubclassList *t, size_t cap, const MClass *c)
   while (t[i].super != NULL && t[i].super != c) i = (i + 1) & (cap - 1);
   return &t[i];
 }
+#if !MRBBC_NO_WORLD_IMAGE
 static void subclass_forget(void) { /* the registry was put in another order (a world image's) */
   size_t i;
   for (i = 0; i < subclass_cap; i++) free(subclass_tbl[i].v);
@@ -29666,6 +29697,7 @@ static void subclass_forget(void) { /* the registry was put in another order (a 
   subclass_cap = subclass_used = 0;
   subclass_seen = NULL;
 }
+#endif
 static void subclass_add(MClass *c) {
   SubclassList *e;
   if (c->is_module || c->super == NULL) return;
@@ -42199,7 +42231,9 @@ static void mark_root_set(void) {
   for (i = 0; i < tenure_rem_n; i++) mark_obj(tenure_rem[i]);
 #endif
   /* the objects of a world image being restored (and the frame of the values it is setting) */
+#if !MRBBC_NO_WORLD_IMAGE
   for (i = 0; world_tab != NULL && i <= (size_t)world_tab_n; i++) mark_obj(world_tab[i]);
+#endif
   mark_error_roots(gc_top);
   cc_mark();
 #if MRBBC_GC_CONSERVATIVE
@@ -44438,7 +44472,9 @@ typedef struct Fiber {
 static ExecCtx root_ctx;
 static ExecCtx *cur_ctx = &root_ctx;
 /* the world image refuses an entry called in a fiber */
+#if !MRBBC_NO_WORLD_IMAGE
 static int world_in_fiber(void) { return cur_ctx != &root_ctx; }
+#endif
 
 /* Whether home is the frame of a function that is running: on this stack's frame chain, or on the chain of a context that
  * resumed this fiber (and waits for it). */
@@ -55717,7 +55753,9 @@ __attribute__((weak)) void mrbbc_random(MV *dst, const MV *recv, const MV *args,
   gem_absent("mruby-random");
 }
 RT_ABSENT void random_init(const MV *obj, long argc, long kw) { (void)obj, (void)argc, (void)kw; gem_absent("mruby-random"); }
+#if !MRBBC_NO_WORLD_IMAGE
 RT_ABSENT int random_default_used(void) { return 0; }
+#endif
 RT_ABSENT int lazy_value(const MV *v) { (void)v; return 0; }
 RT_ABSENT void lazy_force(MV *dst, const MV *lz, long limit, const MV *each_blk, int one) {
   (void)dst, (void)lz, (void)limit, (void)each_blk, (void)one;
