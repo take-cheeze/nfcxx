@@ -598,6 +598,7 @@ struct Maker {
       cg::build_cfg(x.f);
       cg::make_ssa(x.f);
       thread_locals(m, x.f);
+      cg::vector_values(m, x.f);
       cg::promote(x.f, cg::L);
     });
     each([&](One &x) { cg::optimize(m, x.f); });

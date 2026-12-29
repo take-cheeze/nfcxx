@@ -199,12 +199,14 @@ and exit 0. A Path B build that fell back to the gcc backend fails the script. I
 - **Warnings**: the front end prints "dynamic initialization in unreachable code" for the `slots` array after an
   `if constexpr` chain that returned, once for each pattern, and "support for trigraphs is disabled" for a `??)`
   inside a raw string literal. Both are noise; neither is fixed.
-- **Speed** (measured 2026-12-29, one run each, the project's `benchmarks/bench.cpp` without CTRE, `-O2`, 30 patterns
-  on 5460 bytes): clang 18 14 us an iteration, the gcc backend 25 us, Path B 318 us. callgrind puts 80 % of Path B's
-  instructions in the prefilter scanners (`find_lit_simd`, `find_triples_simd`, `find_byte_simd`) and the
-  `__nfcxx_vh_*` helpers they call: on Path B each GNU vector operation is a call of a helper that works through
-  memory (`pathb-vectors.md`), where GCC and clang emit one SSE2 instruction. Lowering the common 16-byte operations
-  inline is the open item.
+- **Speed** (measured 2026-12-29, the project's `benchmarks/bench.cpp` without CTRE, `-O2`, 30 patterns on 5460
+  bytes, three runs in turn): clang 18 12.5 us an iteration, the gcc backend 25 us, Path B 20.5 us. Path B took 318 us
+  before: callgrind put 80 % of its instructions in the prefilter scanners (`find_lit_simd`, `find_triples_simd`,
+  `find_byte_simd`) and the `__nfcxx_vh_*` helpers they called, one call through memory for each GNU vector operation.
+  `tools/pathb-cg` now makes the plain operations SSE2 instructions on vectors in registers (`pathb-vectors.md`,
+  "Plain operations as instructions"): 1.85 billion instructions for the run became 0.49 billion. What is left against
+  clang: `simd_splat` is not inlined into `find_lit_simd`, the masks that go to its lambda by value are stored, and
+  `__builtin_ctzll` is a population count.
 
 ## C inputs and Lua 5.4
 

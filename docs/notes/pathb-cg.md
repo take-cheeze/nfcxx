@@ -344,6 +344,9 @@ with xPack's toolchain (`.github/workflows/rv32.yml`).
 
 ## Loops of vectors
 
+(`vval.cpp` is another thing: the C++ front end's GNU vectors, whose plain operations arrive as calls of helpers and become `Vec` instructions on
+values before `promote`; [pathb-vectors.md](pathb-vectors.md), "Plain operations as instructions".)
+
 `-V` (the driver's default) turns `vec.cpp` on: a counted loop that works on elements of arrays gets a loop of 16-byte vectors (SSE2) in
 front of it, and the scalar loop does what is left. The head of the file has the blocks. Different from QBE's `vec.c`:
 

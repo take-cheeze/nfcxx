@@ -325,6 +325,11 @@ void optimize(Module &m, Fn &f);
 // promote.cpp
 void promote(Fn &f, uint8_t ptr);       // slots as values
 
+// vval.cpp
+bool vector_helper(std::string_view name);     // a helper of an operation on vectors that vector_values knows
+bool vector_values(const Module &m, Fn &f);   // x86-64: vectors of 16 bytes in memory as values, before promote
+void vector_zeros(Fn &f);
+
 // frame.cpp
 void frame(Module &m, Fn &f);         // the allocs that are left: dead stores, and places in the frame
 bool returnstwice(const Module &m, const Fn &f, Ref r);
