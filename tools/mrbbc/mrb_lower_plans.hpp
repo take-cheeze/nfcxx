@@ -825,7 +825,19 @@ std::string fuse_symbol_operands(const Ctx &c, const std::string &body) {
     const std::size_t eol = line_end(text, bol);
     next = eol < text.size() ? eol + 1 : eol;
     const std::string_view line = text.substr(bol, eol - bol);
-    if (line.find_first_not_of(' ') == std::string_view::npos) continue;  // (between two instructions)
+    std::size_t ink = 0;  // the first character that is no space
+    while (ink < line.size() && line[ink] == ' ') ++ink;
+    if (ink == line.size()) continue;  // (between two instructions)
+    if (!held) {  // (most lines: with no load held, a line is kept unless it is a load)
+      if (line.size() > 3 && line[3] == load[3] && starts(line, load)) {
+        held = true;
+        held_bol = bol;
+        held_eol = eol;
+      } else {
+        run.keep(bol, eol);
+      }
+      continue;
+    }
     // the label of an instruction that no jump lands on is no way past the load
     if (held && starts(line, label) &&
         body.find("(goto " + std::string(line.substr(label.size(), line.size() - label.size() - 1)) + ")") == std::string::npos)

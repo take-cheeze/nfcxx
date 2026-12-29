@@ -1059,6 +1059,15 @@ struct ClassTest {
   bool found() const { return pc != SIZE_MAX; }
 };
 
+// A register's name, "%" and its number (what "%" + std::to_string(n) gives), made in place: the lowering names one for
+// nearly every line it writes.
+std::string percent_name(int n) {
+  char text[16];
+  text[0] = '%';
+  const auto end = std::to_chars(text + 1, text + sizeof text, n);
+  return std::string(text, static_cast<std::size_t>(end.ptr - text));
+}
+
 struct Ctx {
   std::function<std::string(std::size_t)> target;  // the label a jump to a pc uses at the current instruction (its region exits)
   Shared &sh;
@@ -1202,7 +1211,7 @@ struct Ctx {
   }
 
   void add_slot(const std::string &name, std::size_t bytes) { slots.emplace_back(name, bytes); }
-  std::string fresh() { return "%" + std::to_string(number()); }
+  std::string fresh() { return percent_name(number()); }
   int number() {
     if (next == kErrRegs) next = kLateRegs;
     return next++;
@@ -1218,12 +1227,12 @@ struct Ctx {
   // registers by number only), checked against the irep's register count. With a register map (inlining), R(i) is the
   // frame's slot regmap[i], unchecked: a callee may name more registers than the caller.
   std::string reg(unsigned i) const {
-    if (regmap != nullptr) { i = (*regmap)[i]; return "%" + std::to_string(kFirstReg + static_cast<int>(i)); }
+    if (regmap != nullptr) { i = (*regmap)[i]; return percent_name(kFirstReg + static_cast<int>(i)); }
     if (i >= nregs) {
       throw std::runtime_error("malformed: register R(" + std::to_string(i) + ") at pc " + std::to_string(pc) +
                                " is past the frame's " + std::to_string(nregs) + " registers");
     }
-    return "%" + std::to_string(kFirstReg + static_cast<int>(i));
+    return percent_name(kFirstReg + static_cast<int>(i));
   }
   // i when name is reg(i), else -1. (With a register map, i is a callee's register: only those the map has are asked,
   // where a caller with more registers than the callee read past the map's end for a name that is no register.)
