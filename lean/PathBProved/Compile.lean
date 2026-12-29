@@ -71,6 +71,11 @@ def compileVal (m : Slots) (next x : Nat) : Src.LetVal → Option (List Op × Sl
     match m.find y with
     | some s => some ([.proj next s i], (x, next) :: m, next + 1)
     | none => none
+  | .str str => some ([.str next str], (x, next) :: m, next + 1)
+  | .extern name args =>
+    match m.findAll args with
+    | some ss => some ([.extern next name ss], (x, next) :: m, next + 1)
+    | none => none
 
 /-- The fields `j`, `j + 1`, ... of the value in slot `d`, into fresh slots bound to `ps`. -/
 def bindFields (d : Nat) : List Nat → Nat → Slots → Nat → List Op × Slots × Nat

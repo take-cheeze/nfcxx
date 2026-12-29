@@ -77,6 +77,46 @@ private def natFnOp : Name → Option BinOp
 private def isNatInst (n : Name) : Bool :=
   n == ``instAddNat || n == ``instSubNat || n == ``instMulNat || n == ``Nat.instDiv || n == ``Nat.instMod
 
+/-- Other instances that are no value: the operation they stand for is picked where they are applied. -/
+private def isOpInst (n : Name) : Bool :=
+  n == ``String.instAppend || n == ``List.instAppend || n == ``Int.instAdd || n == ``Int.instSub ||
+    n == ``Int.instMul || n == ``Int.instDiv || n == ``Int.instMod
+
+/-- `instHAdd _ inst a b` and the like at an `Int` instance: the helper of the runtime. -/
+private def intInstHelper : Name → Name → Option String
+  | ``instHAdd, ``Int.instAdd => some "leanrt_int_add"
+  | ``instHSub, ``Int.instSub => some "leanrt_int_sub"
+  | ``instHMul, ``Int.instMul => some "leanrt_int_mul"
+  | ``instHDiv, ``Int.instDiv => some "leanrt_int_ediv"
+  | ``instHMod, ``Int.instMod => some "leanrt_int_emod"
+  | _, _ => none
+
+/-- Functions that are one helper of the runtime on all their arguments: the number of arguments, the helper, and
+whether the exporter then stops marking the function `(unboxed)`. Each helper is a function of the values it is
+given (numbers, strings, lists): none of them updates an argument that can still be read. -/
+private def helperOf : Name → Option (Nat × String × Bool)
+  | ``Int.add => some (2, "leanrt_int_add", true)
+  | ``Int.sub => some (2, "leanrt_int_sub", true)
+  | ``Int.mul => some (2, "leanrt_int_mul", true)
+  | ``Int.neg => some (1, "leanrt_int_neg", true)
+  | ``Int.toNat => some (1, "leanrt_int_tonat", true)
+  | ``Int.natAbs => some (1, "leanrt_int_natabs", true)
+  | ``Int.instNegInt => some (1, "leanrt_int_neg", true)
+  | ``Int.decLt => some (2, "leanrt_int_lt", true)
+  | ``Int.decLe => some (2, "leanrt_int_le", true)
+  | ``Int.decEq => some (2, "leanrt_int_eq", true)
+  | ``Int.instDecidableEq => some (2, "leanrt_int_eq", true)
+  | ``Nat.decLe => some (2, "leanrt_nat_decle", false)
+  | ``Nat.decEq => some (2, "leanrt_nat_deceq", false)
+  | ``Nat.beq => some (2, "leanrt_nat_deceq", false)
+  | ``Nat.blt => some (2, "leanrt_nat_declt", false)
+  | ``instDecidableEqNat => some (2, "leanrt_nat_deceq", false)
+  | ``String.decEq => some (2, "leanrt_string_eq", true)
+  | ``String.decLt => some (2, "leanrt_string_lt", true)
+  | ``instToStringNat => some (1, "leanrt_usize_repr", true)
+  | ``instToStringInt => some (1, "leanrt_int_tostring", true)
+  | _ => none
+
 /-- A constructor: its index, the number of its fields, the number of constructors of its type and whether one of
 them has fields. -/
 private def ctorOf (env : Environment) (n : Name) : Option (Nat × Nat × Nat × Bool) :=
@@ -100,7 +140,9 @@ private def reifyLet (env : Environment) (calls : Name → Option (Nat × Nat)) 
     (fvar : FVarId) : LetValue → ReifyM (Option Src.LetVal)
   | .value (.natVal n) =>
     if n > (1 : Nat) <<< 62 then throw "a literal wider than 62 bits" else return some (.lit n)
-  | .value (.strVal _) => throw "a string"
+  | .value (.strVal str) => do
+    notNat
+    return some (.str str)
   | .erased => do
     modify fun s => { s with erased := s.erased.insert fvar }
     return none
@@ -132,11 +174,21 @@ private def reifyLet (env : Environment) (calls : Name → Option (Nat × Nat)) 
         match calls n with
         | some (wi, wa) => return some (.closure wi wa)
         | none => throw "no wrapper for instDecidableEqNat"
+    if isOpInst n && fv.isEmpty then
+      modify fun s => { s with consts := s.consts.insert fvar n, erased := s.erased.insert fvar }
+      return none
     if n == ``Nat.succ && allFVars then
       if let #[a] := fv then return some (.succ (← use a))
     if (n == ``instOfNatNat && allFVars) || (n == ``Decidable.decide && args.size == 2) then
       if let #[a] := fv then return some (.alias (← use a))
+    -- An `Int` that is not negative is the number: `Int.ofNat a` and the literal `instOfNat a` are `a`.
+    if (n == ``Int.ofNat || n == ``instOfNat) && fv.size == 1 then
+      return some (.alias (← use fv[0]!))
     if specialCtor n then throw s!"{n}"
+    if let some (arity, helper, boxed) := helperOf n then
+      if fv.size == arity && allFVars then
+        if boxed then notNat
+        return some (.extern helper (← fv.toList.mapM use))
     if let some (cidx, nfields, _, _) := ctorOf env n then
       -- As the exporter: with no value among the arguments it is the index; otherwise every field must be a value.
       if fv.isEmpty then return some (.lit cidx)
@@ -148,6 +200,13 @@ private def reifyLet (env : Environment) (calls : Name → Option (Nat × Nat)) 
       if let some iname := (← get).consts[fv[0]!]? then
         if let some op := natInstOp n iname then
           return some (.bin op (← use fv[1]!) (← use fv[2]!))
+        if let some helper := intInstHelper n iname then
+          notNat
+          return some (.extern helper [← use fv[1]!, ← use fv[2]!])
+        if n == ``instHAppendOfAppend && (iname == ``String.instAppend || iname == ``List.instAppend) then
+          notNat
+          let helper := if iname == ``String.instAppend then "leanrt_string_append" else "leanrt_list_append"
+          return some (.extern helper [← use fv[1]!, ← use fv[2]!])
         if n == ``instBEqOfDecidableEq && iname == ``instDecidableEqNat then
           return some (.bin .eq (← use fv[1]!) (← use fv[2]!))
     if args.size == 2 && allFVars then

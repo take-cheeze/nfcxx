@@ -106,12 +106,12 @@ theorem compileVal_next {m m1 : Slots} {next x n1 : Nat} {v : Src.LetVal} {ops :
 
 /-- A `let`: when its value can be computed, its operations leave the slots holding the variables with the new one
 bound; when it cannot, they are stuck. -/
-theorem compileVal_correct (ext : Ext) {m m1 : Slots} {next x n1 : Nat} {v : Src.LetVal}
+theorem compileVal_correct (ext : Ext) (prim : Prim) {m m1 : Slots} {next x n1 : Nat} {v : Src.LetVal}
     {ops : List Op} {e : Src.Env} {r : Regs}
     (h : compileVal m next x v = some (ops, m1, n1)) (inv : Inv m next e r) :
-    match v.eval ext e with
-    | some val => ∃ r', Inv m1 n1 (e.set x val) r' ∧ ∀ k, (Ops.prepend ops k).exec ext r = k.exec ext r'
-    | none => ∀ k, (Ops.prepend ops k).exec ext r = none := by
+    match v.eval ext prim e with
+    | some val => ∃ r', Inv m1 n1 (e.set x val) r' ∧ ∀ k, (Ops.prepend ops k).exec ext prim r = k.exec ext prim r'
+    | none => ∀ k, (Ops.prepend ops k).exec ext prim r = none := by
   have fresh : ∀ (val : Val), Inv ((x, next) :: m) (next + 1) (e.set x (some val)) (r.set next (some val)) :=
     fun val => inv.bind (Nat.le_refl _) (Nat.lt_succ_self _) (fun s hs => set_below hs) set_self
   cases v with
@@ -166,6 +166,7 @@ theorem compileVal_correct (ext : Ext) {m m1 : Slots} {next x n1 : Nat} {v : Src
               (fun s hs => by rw [set_below (Nat.lt_succ_of_lt hs), set_below hs]) set_self, fun k => ?_⟩
           simp [Ops.prepend, Ops.exec, set_below la, set_self, ra, hx, BinOp.eval, BinOp.evalNat]
         | ctor t fs => intro k; simp [Ops.prepend, Ops.exec, set_below la, set_self, ra, hx, BinOp.eval]
+        | str t => intro k; simp [Ops.prepend, Ops.exec, set_below la, set_self, ra, hx, BinOp.eval]
         | clo f ar cs => intro k; simp [Ops.prepend, Ops.exec, set_below la, set_self, ra, hx, BinOp.eval]
     · cases h
   | call f args =>
@@ -230,6 +231,27 @@ theorem compileVal_correct (ext : Ext) {m m1 : Slots} {next x n1 : Nat} {v : Src
           simp only [hf]
           exact ⟨_, fresh fv, fun k => by simp [Ops.prepend, Ops.exec, ry, hy, hf]⟩
     · cases h
+  | str str =>
+    simp only [compileVal, Option.some.injEq, Prod.mk.injEq] at h
+    obtain ⟨rfl, rfl, rfl⟩ := h
+    exact ⟨_, fresh _, fun k => by simp [Ops.prepend, Ops.exec]⟩
+  | extern name args =>
+    simp only [compileVal] at h
+    split at h
+    · rename_i ss hss
+      simp only [Option.some.injEq, Prod.mk.injEq] at h
+      obtain ⟨rfl, rfl, rfl⟩ := h
+      have rd := inv.read args ss hss
+      simp only [Src.LetVal.eval]
+      cases hvs : e.read args with
+      | none => intro k; simp [Ops.prepend, Ops.exec, rd, hvs]
+      | some vs =>
+        cases hv : prim name vs with
+        | none => simp only [hv]; intro k; simp [Ops.prepend, Ops.exec, rd, hvs, hv]
+        | some v =>
+          simp only [hv]
+          exact ⟨_, fresh v, fun k => by simp [Ops.prepend, Ops.exec, rd, hvs, hv]⟩
+    · cases h
 
 theorem bindFields_next (d : Nat) : ∀ (ps : List Nat) (j : Nat) (m : Slots) (next : Nat) (ops : List Op)
     (m' : Slots) (n' : Nat), bindFields d ps j m next = (ops, m', n') → next ≤ n' := by
@@ -250,13 +272,13 @@ theorem bindFields_next (d : Nat) : ∀ (ps : List Nat) (j : Nat) (m : Slots) (n
 
 /-- The fields of a constructor into fresh slots: when the value has them, the slots hold the variables with the
 fields bound; when it has not, the operations are stuck. -/
-theorem bindFields_correct (ext : Ext) (d : Nat) (v : Val) :
+theorem bindFields_correct (ext : Ext) (prim : Prim) (d : Nat) (v : Val) :
     ∀ (ps : List Nat) (j : Nat) (m : Slots) (next : Nat) (e : Src.Env) (r : Regs) (ops : List Op) (m' : Slots)
       (n' : Nat), bindFields d ps j m next = (ops, m', n') → Inv m next e r → d < next → r d = some v →
       match e.bindFields v ps j with
       | some e' => ∃ r', Inv m' n' e' r' ∧ (∀ s, s < next → r' s = r s) ∧
-          ∀ k, (Ops.prepend ops k).exec ext r = k.exec ext r'
-      | none => ∀ k, (Ops.prepend ops k).exec ext r = none := by
+          ∀ k, (Ops.prepend ops k).exec ext prim r = k.exec ext prim r'
+      | none => ∀ k, (Ops.prepend ops k).exec ext prim r = none := by
   intro ps
   induction ps with
   | nil =>
@@ -422,16 +444,16 @@ theorem compileCode_next : ∀ (c : Src.Code) (scrut : Option Nat) (m : Slots) (
 /-- What `compileCode` gives means what the source means. For a body: its operations, run on slots that hold its
 variables, give what the body evaluates to (the same value, or both nothing). For the arms of a `cases` on the value
 `v` in slot `d`: running the arm of index `t`, or the default, gives what the arms evaluate to for `t` and `v`. -/
-def OutOK (ext : Ext) (c : Src.Code) (scrut : Option Nat) (next : Nat) (e : Src.Env) (r : Regs) (out : Out) : Prop :=
+def OutOK (ext : Ext) (prim : Prim) (c : Src.Code) (scrut : Option Nat) (next : Nat) (e : Src.Env) (r : Regs) (out : Out) : Prop :=
   match scrut, out with
-  | none, .code ops => ops.exec ext r = c.eval ext none e
+  | none, .code ops => ops.exec ext prim r = c.eval ext prim none e
   | some d, .alts arms dflt => d < next → ∀ (t : Nat) (v : Val), r d = some v →
-      arms.exec ext t (match dflt with | none => none | some dops => dops.exec ext r) r = c.eval ext (some (t, v)) e
+      arms.exec ext prim t (match dflt with | none => none | some dops => dops.exec ext prim r) r = c.eval ext prim (some (t, v)) e
   | _, _ => False
 
-theorem compileCode_ok (ext : Ext) :
+theorem compileCode_ok (ext : Ext) (prim : Prim) :
     ∀ (c : Src.Code) (scrut : Option Nat) (m : Slots) (next : Nat) (e : Src.Env) (r : Regs) (out : Out) (n : Nat),
-      compileCode c scrut m next = some (out, n) → Inv m next e r → OutOK ext c scrut next e r out := by
+      compileCode c scrut m next = some (out, n) → Inv m next e r → OutOK ext prim c scrut next e r out := by
   intro c
   induction c with
   | let_ x v k ih =>
@@ -446,9 +468,9 @@ theorem compileCode_ok (ext : Ext) :
         · rename_i kops n2 hk
           simp only [Option.some.injEq, Prod.mk.injEq] at h
           obtain ⟨rfl, rfl⟩ := h
-          have hc := compileVal_correct ext hv inv
+          have hc := compileVal_correct ext prim hv inv
           simp only [OutOK, Src.Code.eval]
-          cases hval : v.eval ext e with
+          cases hval : v.eval ext prim e with
           | none => rw [hval] at hc; exact hc kops
           | some val =>
             rw [hval] at hc
@@ -487,6 +509,7 @@ theorem compileCode_ok (ext : Ext) :
                 | 1 => simp only [Arms.exec, if_true, Nat.succ_ne_zero, if_false]; exact h1
                 | n + 2 => simp [Arms.exec]
               | ctor t fs => rfl
+              | str t => rfl
               | clo f ar cs => rfl
           · cases h
         · cases h
@@ -530,6 +553,7 @@ theorem compileCode_ok (ext : Ext) :
                       simp [Regs.set, htn, Nat.ne_of_lt this]) set_self)
                   simpa only [OutOK] using h1
               | ctor t fs => rfl
+              | str t => rfl
               | clo f ar cs => rfl
           · cases h
         · cases h
@@ -559,6 +583,7 @@ theorem compileCode_ok (ext : Ext) :
               cases v with
               | nat t => simp only [Val.asNat]; exact hA ld t _ (by rw [rd, hx])
               | ctor t fs => rfl
+              | str t => rfl
               | clo f ar cs => rfl
           | true =>
             simp only [if_true, Option.some.injEq, Prod.mk.injEq] at h
@@ -592,6 +617,7 @@ theorem compileCode_ok (ext : Ext) :
               cases v with
               | nat t => simp only [Val.asNat]; exact hA ld t _ (by rw [rd, hx])
               | ctor t fs => rfl
+              | str t => rfl
               | clo f ar cs => rfl
           | true =>
             simp only [if_true, Option.some.injEq, Prod.mk.injEq] at h
@@ -637,7 +663,7 @@ theorem compileCode_ok (ext : Ext) :
               simp only [Arms.exec, Src.Code.eval]
               by_cases htt : t = tag
               · simp only [htt, if_true]
-                have hf := bindFields_correct ext d v ps 0 m next e r pops m1 n1 hbf inv hd hv
+                have hf := bindFields_correct ext prim d v ps 0 m next e r pops m1 n1 hbf inv hd hv
                 cases hbe : Src.Env.bindFields e v ps 0 with
                 | none => rw [hbe] at hf; exact hf bops
                 | some e' =>
@@ -693,10 +719,10 @@ theorem compileCode_ok (ext : Ext) :
 
 /-- The operations of a body, run on slots that hold its variables, give what the body evaluates to: the same
 value, or both nothing. -/
-theorem compileCode_correct (ext : Ext) (c : Src.Code) (m : Slots) (next : Nat) (e : Src.Env) (r : Regs)
+theorem compileCode_correct (ext : Ext) (prim : Prim) (c : Src.Code) (m : Slots) (next : Nat) (e : Src.Env) (r : Regs)
     (ops : Ops) (n : Nat) (h : compileCode c none m next = some (.code ops, n)) (inv : Inv m next e r) :
-    ops.exec ext r = c.eval ext none e := by
-  have := compileCode_ok ext c none m next e r _ n h inv
+    ops.exec ext prim r = c.eval ext prim none e := by
+  have := compileCode_ok ext prim c none m next e r _ n h inv
   simpa only [OutOK] using this
 
 theorem paramSlots_find : ∀ (p x s : Nat), (paramSlots p).find x = some s → s = x ∧ x < p := by
@@ -714,8 +740,8 @@ theorem paramSlots_find : ∀ (p x s : Nat), (paramSlots p).find x = some s → 
       omega
 
 /-- A function: the lowered one returns what the source one does on every argument list. -/
-theorem compileFun_correct (ext : Ext) {f : Src.Fun} {g : IR.Fun}
-    (h : compileFun f = some g) (args : List (Option Val)) : g.run ext args = f.run ext args := by
+theorem compileFun_correct (ext : Ext) (prim : Prim) {f : Src.Fun} {g : IR.Fun}
+    (h : compileFun f = some g) (args : List (Option Val)) : g.run ext prim args = f.run ext prim args := by
   simp only [compileFun] at h
   split at h
   · rename_i ops n hc
@@ -723,7 +749,7 @@ theorem compileFun_correct (ext : Ext) {f : Src.Fun} {g : IR.Fun}
     subst h
     simp only [IR.Fun.run, Src.Fun.run]
     split
-    · refine compileCode_correct ext _ _ _ _ _ _ _ hc ?_
+    · refine compileCode_correct ext prim _ _ _ _ _ _ _ hc ?_
       intro x s hs
       have ⟨h1, h2⟩ := paramSlots_find _ _ _ hs
       subst h1
@@ -739,9 +765,9 @@ def Compiled (sp : Src.Prog) (ip : IR.Prog) : Prop :=
 
 /-- A module: with calls nested at most `fuel` deep, every function of the lowered module returns what the source
 function returns, on every argument list, whatever the functions outside the fragment (`ext`) do. -/
-theorem compileProg_correct (ext : Ext) {sp : Src.Prog} {ip : IR.Prog}
+theorem compileProg_correct (ext : Ext) (prim : Prim) {sp : Src.Prog} {ip : IR.Prog}
     (h : Compiled sp ip) : ∀ (fuel i : Nat) (args : List (Option Val)),
-      IR.Prog.run ext ip fuel i args = Src.Prog.run ext sp fuel i args := by
+      IR.Prog.run ext prim ip fuel i args = Src.Prog.run ext prim sp fuel i args := by
   intro fuel
   induction fuel with
   | zero => intro i args; rfl
@@ -755,9 +781,9 @@ theorem compileProg_correct (ext : Ext) {sp : Src.Prog} {ip : IR.Prog}
       rw [hs] at hi
       obtain ⟨g, hg, hip⟩ := hi
       simp only [hip]
-      have : IR.Prog.run ext ip n = Src.Prog.run ext sp n := funext fun j => funext fun a => ih j a
+      have : IR.Prog.run ext prim ip n = Src.Prog.run ext prim sp n := funext fun j => funext fun a => ih j a
       rw [this]
-      exact compileFun_correct _ hg args
+      exact compileFun_correct _ prim hg args
 
 theorem compiled_ofList (l : List (Nat × Src.Fun)) (h : l.all (fun p => (compileFun p.2).isSome) = true) :
     Compiled (Src.Prog.ofList l) (compileProg l) := by
@@ -783,9 +809,9 @@ theorem compiled_ofList (l : List (Nat × Src.Fun)) (h : l.all (fun p => (compil
     | some g => exact ⟨g, hg, by simp only [compileProg, hs, hg]⟩
 
 /-- The module `compileProg l`, when every function of `l` is lowered: it runs as `l` does. -/
-theorem compileProg_ofList_correct (ext : Ext) (l : List (Nat × Src.Fun))
+theorem compileProg_ofList_correct (ext : Ext) (prim : Prim) (l : List (Nat × Src.Fun))
     (h : l.all (fun p => (compileFun p.2).isSome) = true) (fuel i : Nat) (args : List (Option Val)) :
-    IR.Prog.run ext (compileProg l) fuel i args = Src.Prog.run ext (Src.Prog.ofList l) fuel i args :=
-  compileProg_correct ext (compiled_ofList l h) fuel i args
+    IR.Prog.run ext prim (compileProg l) fuel i args = Src.Prog.run ext prim (Src.Prog.ofList l) fuel i args :=
+  compileProg_correct ext prim (compiled_ofList l h) fuel i args
 
 end PathBProved

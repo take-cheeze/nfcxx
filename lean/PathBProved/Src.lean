@@ -37,6 +37,11 @@ inductive LetVal where
   | ctor (tag : Nat) (args : List Nat)
   /-- Field `i` of `x`. -/
   | proj (i x : Nat)
+  /-- A string literal. -/
+  | str (s : String)
+  /-- A helper of the runtime on values: `a ++ b` on strings and lists, `a = b` on strings, `a ≤ b` on numbers and
+  the like. What it computes is the parameter `prim`. -/
+  | extern (name : String) (args : List Nat)
   deriving Repr, Inhabited
 
 /-- A function body. The arms of a `cases` on an inductive type are a chain of `alt`s that ends in `altEnd` or
@@ -99,7 +104,7 @@ def Env.bindFields (e : Env) (v : Val) : List Nat → Nat → Option Env
 
 /-- The value bound by a `let`: `none` when it cannot be computed, `some none` when it binds nothing (an alias of a
 variable that holds nothing). -/
-def LetVal.eval (ext : Nat → List (Option Val) → Option Val) (e : Env) : LetVal → Option (Option Val)
+def LetVal.eval (ext : Nat → List (Option Val) → Option Val) (prim : Prim) (e : Env) : LetVal → Option (Option Val)
   | .lit n => some (some (.nat n))
   | .alias x => some (e x)
   | .bin op a b =>
@@ -136,67 +141,75 @@ def LetVal.eval (ext : Nat → List (Option Val) → Option Val) (e : Env) : Let
       | some fv => some (some fv)
       | none => none
     | none => none
+  | .str txt => some (some (.str txt))
+  | .extern name args =>
+    match e.read args with
+    | some vs =>
+      match prim name vs with
+      | some v => some (some v)
+      | none => none
+    | none => none
 
 /-- What a body evaluates to. `scrut` is `none` for a body, and for the arms of a `cases` the index and the value
 that is taken apart. -/
-def Code.eval (ext : Nat → List (Option Val) → Option Val) : Code → Option (Nat × Val) → Env → Option Val
+def Code.eval (ext : Nat → List (Option Val) → Option Val) (prim : Prim) : Code → Option (Nat × Val) → Env → Option Val
   | .let_ x v k, none, e =>
-    match v.eval ext e with
-    | some r => k.eval ext none (e.set x r)
+    match v.eval ext prim e with
+    | some r => k.eval ext prim none (e.set x r)
     | none => none
   | .let_ _ _ _, some _, _ => none
   | .casesBool x f t, none, e =>
     match e x with
-    | some (.nat 0) => f.eval ext none e
-    | some (.nat 1) => t.eval ext none e
+    | some (.nat 0) => f.eval ext prim none e
+    | some (.nat 1) => t.eval ext prim none e
     | _ => none
   | .casesBool _ _ _, some _, _ => none
   | .casesNat x z p s, none, e =>
     match e x with
-    | some (.nat 0) => z.eval ext none e
-    | some (.nat (n + 1)) => s.eval ext none (e.set p (some (.nat n)))
+    | some (.nat 0) => z.eval ext prim none e
+    | some (.nat (n + 1)) => s.eval ext prim none (e.set p (some (.nat n)))
     | _ => none
   | .casesNat _ _ _ _, some _, _ => none
   | .cases x tagged alts, none, e =>
     match e x with
     | some v =>
       match (if tagged then v.tag else v.asNat) with
-      | some t => alts.eval ext (some (t, v)) e
+      | some t => alts.eval ext prim (some (t, v)) e
       | none => none
     | none => none
   | .cases _ _ _, some _, _ => none
   | .alt tag ps body rest, some (t, v), e =>
     if t = tag then
       match e.bindFields v ps 0 with
-      | some e' => body.eval ext none e'
+      | some e' => body.eval ext prim none e'
       | none => none
-    else rest.eval ext (some (t, v)) e
+    else rest.eval ext prim (some (t, v)) e
   | .alt _ _ _ _, none, _ => none
   | .altEnd, _, _ => none
-  | .altDefault k, some _, e => k.eval ext none e
+  | .altDefault k, some _, e => k.eval ext prim none e
   | .altDefault _, none, _ => none
   | .ret x, none, e => e x
   | .ret _, some _, _ => none
 
-def Fun.run (ext : Nat → List (Option Val) → Option Val) (f : Fun) (args : List (Option Val)) : Option Val :=
-  if args.length = f.nparams then f.body.eval ext none (Env.init args) else none
+def Fun.run (ext : Nat → List (Option Val) → Option Val) (prim : Prim) (f : Fun) (args : List (Option Val)) : Option Val :=
+  if args.length = f.nparams then f.body.eval ext prim none (Env.init args) else none
 
 abbrev Prog := Nat → Option Fun
 
 /-- Function `i` on `args`, with calls nested at most `fuel` deep; a function that is not in `p` is `ext`. -/
-def Prog.run (ext : Nat → List (Option Val) → Option Val) (p : Prog) :
+def Prog.run (ext : Nat → List (Option Val) → Option Val) (prim : Prim) (p : Prog) :
     Nat → Nat → List (Option Val) → Option Val
   | 0, _, _ => none
   | fuel + 1, i, args =>
     match p i with
-    | some f => f.run (Prog.run ext p fuel) args
+    | some f => f.run (Prog.run ext prim p fuel) prim args
     | none => ext i args
 
-theorem Prog.run_succ (ext : Nat → List (Option Val) → Option Val) (p : Prog) (fuel i : Nat)
+theorem Prog.run_succ (ext : Nat → List (Option Val) → Option Val) (prim : Prim) (p : Prog) (fuel i : Nat)
     (args : List (Option Val)) :
-    Prog.run ext p (fuel + 1) i args =
+    Prog.run ext prim p (fuel + 1) i args =
       match p i with
-      | some f => f.run (Prog.run ext p fuel) args
+      | some f => f.run (Prog.run ext prim p fuel) prim args
       | none => ext i args := rfl
 
 end Src

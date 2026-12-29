@@ -32,6 +32,8 @@ private def valExpr : Src.LetVal → Expr
   | .pap f arity caps => mkApp3 (mkConst ``Src.LetVal.pap) (toExpr f) (toExpr arity) (optNatsExpr caps)
   | .ctor tag args => mkApp2 (mkConst ``Src.LetVal.ctor) (toExpr tag) (toExpr args)
   | .proj i x => mkApp2 (mkConst ``Src.LetVal.proj) (toExpr i) (toExpr x)
+  | .str txt => mkApp (mkConst ``Src.LetVal.str) (toExpr txt)
+  | .extern name args => mkApp2 (mkConst ``Src.LetVal.extern) (toExpr name) (toExpr args)
 
 private def codeExpr : Src.Code → Expr
   | .let_ x v k => mkApp3 (mkConst ``Src.Code.let_) (toExpr x) (valExpr v) (codeExpr k)

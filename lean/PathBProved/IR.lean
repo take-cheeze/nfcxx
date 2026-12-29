@@ -27,14 +27,20 @@ inductive Val where
   | ctor (tag : Nat) (fields : List Val)
   /-- A closure of function `f`, which takes `arity` arguments, over the first of them; `none` is an erased one. -/
   | clo (f arity : Nat) (caps : List (Option Val))
+  /-- A string. -/
+  | str (s : String)
 
 instance : Inhabited Val := ⟨.nat 0⟩
+
+/-- What the runtime helpers compute (`(extern D "name" args)`): not modelled, a parameter of everything below. -/
+abbrev Prim := String → List Val → Option Val
 
 /-- The constructor index, as `(ctag D S)` gives it (`leanrt_ctag`). -/
 def Val.tag : Val → Option Nat
   | .nat n => some n
   | .ctor t _ => some t
   | .clo .. => none
+  | .str _ => none
 
 /-- Field `i`, as `(proj D S I)` gives it. -/
 def Val.field : Val → Nat → Option Val
@@ -91,6 +97,10 @@ inductive Op where
   | proj (d s i : Nat)
   /-- `(ctag D S)` -/
   | ctag (d s : Nat)
+  /-- `(str D "BYTES")`: a string literal. -/
+  | str (d : Nat) (s : String)
+  /-- `(extern D "NAME" ARGS...)`: a helper of the runtime on the slots `ARGS`. -/
+  | extern (d : Nat) (name : String) (args : List Nat)
   /-- `(switch D (body (case K OPS...)... (default OPS...)))` -/
   | switch (d : Nat) (arms : Arms) (dflt : Ops)
   /-- `(switch D (body (case K OPS...)... (default (unreachable))))` -/
@@ -131,6 +141,19 @@ Line for line what `Export.lean` writes for the same operations (`emitLet`, `emi
 
 def joinNats (l : List Nat) : String := " ".intercalate (l.map toString)
 
+/-- The bytes of a string literal as the dump writes them (`escapeStr` of `Export.lean`): printable ASCII as it is,
+`"` and `\` after a `\`, every other byte as `\` and three octal digits. -/
+def escapeStr (s : String) : String :=
+  "".intercalate (s.toUTF8.toList.map fun b =>
+    let c := b.toNat
+    if c == '"'.toNat then "\\\""
+    else if c == '\\'.toNat then "\\\\"
+    else if 0x20 <= c && c < 0x7f then (Char.ofNat c).toString
+    else
+      let d := Nat.toDigits 8 c
+      let pad := List.replicate (3 - d.length) '0'
+      s!"\\{(pad ++ d).asString}")
+
 /-- Argument slots, an erased one as `-1`. -/
 def joinArgs (l : List (Option Nat)) : String :=
   " ".intercalate (l.map fun | some s => toString s | none => "-1")
@@ -146,6 +169,8 @@ def Ops.lines : Ops → List String
   | .cons (.ctor d tag args) k => s!"(ctor {d} {tag} {joinNats args})" :: k.lines
   | .cons (.proj d s i) k => s!"(proj {d} {s} {i})" :: k.lines
   | .cons (.ctag d s) k => s!"(ctag {d} {s})" :: k.lines
+  | .cons (.str d str) k => s!"(str {d} \"{escapeStr str}\")" :: k.lines
+  | .cons (.extern d name args) k => s!"(extern {d} \"{name}\" {joinNats args})" :: k.lines
   | .cons (.switch d arms dflt) k =>
     arms.lines s!"(switch {d} (body" ++ (") (default" :: dflt.lines) ++ (")))" :: k.lines)
   | .cons (.switchX d arms) k => arms.lines s!"(switch {d} (body" ++ (") (default (unreachable))))" :: k.lines)
@@ -200,85 +225,93 @@ def Regs.init (args : List (Option Val)) : Regs := fun i => (args[i]?).join
 
 mutual
 /-- Run a list of operations to its `return`. -/
-def Ops.exec (ext : Nat → List (Option Val) → Option Val) : Ops → Regs → Option Val
+def Ops.exec (ext : Nat → List (Option Val) → Option Val) (prim : Prim) : Ops → Regs → Option Val
   | .nil, _ => none
-  | .cons (.const d n) k, r => k.exec ext (r.set d (some (.nat n)))
+  | .cons (.const d n) k, r => k.exec ext prim (r.set d (some (.nat n)))
   | .cons (.bin op d a b) k, r =>
     match r a, r b with
     | some x, some y =>
       match op.eval x y with
-      | some v => k.exec ext (r.set d (some v))
+      | some v => k.exec ext prim (r.set d (some v))
       | none => none
     | _, _ => none
   | .cons (.call d f args) k, r =>
     match r.readArgs args with
     | some vs =>
       match ext f vs with
-      | some v => k.exec ext (r.set d (some v))
+      | some v => k.exec ext prim (r.set d (some v))
       | none => none
     | none => none
-  | .cons (.pap d f arity) k, r => k.exec ext (r.set d (some (.clo f arity [])))
+  | .cons (.pap d f arity) k, r => k.exec ext prim (r.set d (some (.clo f arity [])))
   | .cons (.papc d f arity caps) k, r =>
     match r.readArgs caps with
-    | some vs => k.exec ext (r.set d (some (.clo f arity vs)))
+    | some vs => k.exec ext prim (r.set d (some (.clo f arity vs)))
     | none => none
   | .cons (.ctor d tag args) k, r =>
     match r.read args with
-    | some vs => k.exec ext (r.set d (some (.ctor tag vs)))
+    | some vs => k.exec ext prim (r.set d (some (.ctor tag vs)))
     | none => none
   | .cons (.proj d s i) k, r =>
     match r s with
     | some v =>
       match v.field i with
-      | some fv => k.exec ext (r.set d (some fv))
+      | some fv => k.exec ext prim (r.set d (some fv))
+      | none => none
+    | none => none
+  | .cons (.str d str) k, r => k.exec ext prim (r.set d (some (.str str)))
+  | .cons (.extern d name args) k, r =>
+    match r.read args with
+    | some vs =>
+      match prim name vs with
+      | some v => k.exec ext prim (r.set d (some v))
       | none => none
     | none => none
   | .cons (.ctag d s) k, r =>
     match r s with
     | some v =>
       match v.tag with
-      | some t => k.exec ext (r.set d (some (.nat t)))
+      | some t => k.exec ext prim (r.set d (some (.nat t)))
       | none => none
     | none => none
   | .cons (.switch d arms dflt) _, r =>
     match r d with
-    | some (.nat v) => arms.exec ext v (dflt.exec ext r) r
+    | some (.nat v) => arms.exec ext prim v (dflt.exec ext prim r) r
     | _ => none
   | .cons (.switchX d arms) _, r =>
     match r d with
-    | some (.nat v) => arms.exec ext v none r
+    | some (.nat v) => arms.exec ext prim v none r
     | _ => none
   | .cons (.switchC d arms dflt) _, r =>
     match r d with
-    | some (.nat v) => arms.exec ext v (dflt.exec ext r) r
+    | some (.nat v) => arms.exec ext prim v (dflt.exec ext prim r) r
     | _ => none
   | .cons (.switchCX d arms) _, r =>
     match r d with
-    | some (.nat v) => arms.exec ext v none r
+    | some (.nat v) => arms.exec ext prim v none r
     | _ => none
   | .cons (.ret s) _, r => r s
 /-- Run the arm for `v`, or give `other` when there is none. An arm does not fall into the next one or out of the
 switch: one that does not return is stuck. -/
-def Arms.exec (ext : Nat → List (Option Val) → Option Val) : Arms → Nat → Option Val → Regs → Option Val
+def Arms.exec (ext : Nat → List (Option Val) → Option Val) (prim : Prim) : Arms → Nat → Option Val → Regs → Option Val
   | .nil, _, other, _ => other
-  | .cons key body rest, v, other, r => if v = key then body.exec ext r else rest.exec ext v other r
+  | .cons key body rest, v, other, r => if v = key then body.exec ext prim r else rest.exec ext prim v other r
 end
 
 /-- Call a function: its body on fresh slots holding the arguments. -/
-def Fun.run (ext : Nat → List (Option Val) → Option Val) (f : Fun) (args : List (Option Val)) : Option Val :=
-  if args.length = f.nparams then f.body.exec ext (Regs.init args) else none
+def Fun.run (ext : Nat → List (Option Val) → Option Val) (prim : Prim) (f : Fun) (args : List (Option Val)) : Option Val :=
+  if args.length = f.nparams then f.body.exec ext prim (Regs.init args) else none
 
 /-- The functions of a module that are in the fragment, by their index in the dump. -/
 abbrev Prog := Nat → Option Fun
 
 /-- Function `i` of the module on `args`, with calls nested at most `fuel` deep. A function that is not in `p` is
 `ext`. -/
-def Prog.run (ext : Nat → List (Option Val) → Option Val) (p : Prog) :
+def Prog.run (ext : Nat → List (Option Val) → Option Val) (prim : Prim) (p : Prog) :
     Nat → Nat → List (Option Val) → Option Val
   | 0, _, _ => none
   | fuel + 1, i, args =>
     match p i with
-    | some f => f.run (Prog.run ext p fuel) args
+    | some f => f.run (Prog.run ext prim p fuel) prim args
     | none => ext i args
 
 end IR
