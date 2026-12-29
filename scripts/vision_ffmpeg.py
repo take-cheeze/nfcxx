@@ -572,7 +572,7 @@ PREFIX = "uvw"
 SYNC = dict.fromkeys("""overlay blend hstack vstack xstack xmedian mix lut2 maskedmin maskedmax maskedmerge maskedclamp maskedthreshold limitdiff
 alphamerge midequalizer haldclut morpho varblur""".split(), "longest") | {"mergeplanes": "shortest", "threshold": "shortest", "displace": "first",
                                                           "premultiply": "main", "unpremultiply": "main", "remap": "first",
-                                                          "framepack": "shortest", "streamselect": "shortest"}
+                                                          "streamselect": "shortest"}
 # These say it themselves (vision_ffmpeg_time), and scale2ref puts no frames together: each of its results is of one video
 OWN_SYNC = ("xfade", "concat", "freezeframes", "scale2ref")
 

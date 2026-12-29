@@ -371,12 +371,13 @@ model has the planes of each as its own inputs (`x0`..., `u0`...), and its prope
 `vision_ffmpeg.synced`): what `framesync.c` makes of `overlay`, `blend`, the stacks, `lut2`, the `masked...` filters, `mix`
 and the others of that kind (as long as the longest video with the last frame of each again, or with `shortest=1` as long as the
 shortest; `mergeplanes` and `threshold` end with the first that does, `displace` with the first video, and `premultiply` is refused if
-that ends first), `framepack` and `streamselect` up to the end of the shortest, `remap` as long as its first input (its maps are
+that ends first), `streamselect` up to the end of the shortest, `remap` as long as its first input (its maps are
 videos in gray16le, of which the model reads the bytes; its source must be the first input), the frames that `xfade` takes while it
 goes from one video to the other (57 of its 58 named transitions; refused: `custom`, an expression, and `slideleft`, `slideup`, `revealleft` and `revealup` when the offset is a whole number
 of frames, for their first frame then reads memory beside the picture), the two halves of `concat` (two videos, no sound), and the
 `replace` of `freezeframes`. All videos must be at equal times of one rate and time base, or be a single picture. Refused too: a
-filter over time or one that counts the frames anywhere in such a graph, `eof_action=pass`, `repeatlast=0`, two ways of
+`framepack` of two videos (6.1.1 ends
+while it still holds the last frame of the video that ends first, or not, as its frames happen to arrive), a filter over time or one that counts the frames anywhere in such a graph, `eof_action=pass`, `repeatlast=0`, two ways of
 putting frames together in one graph. `scale2ref` of two videos puts no frames
 together: each of its two results is of one of them.
 
