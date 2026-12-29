@@ -163,4 +163,27 @@ def _tonemap(f, args):
     f.names = [g.op("Mul", n, ratio) for n in f.names]
 
 
-FILTERS = {"exposure": _exposure, "colorchannelmixer": _colorchannelmixer, "colorlevels": _colorlevels, "tonemap": _tonemap}
+def _multiply(f, args, factor):
+    """src * ((factor + offset) * scale); a plane that is not asked for is the factor's (not the source's)."""
+    o = options("multiply", args, ["scale", "offset", "planes"])
+    scale, offset = F(_float(o, "scale", 1, 0, 9)), F(_float(o, "offset", 0.5, -1, 1))
+    named = {"0xF": 15, "0xf": 15}.get(o.get("planes", "0xF"), o.get("planes", "0xF"))
+    planes = int(named) if str(named).isdigit() else -1
+    if not 0 <= planes <= 15:
+        raise ValueError(f"planes is {o['planes']}")
+    if (factor.fmt, factor.w, factor.h) != (f.fmt, f.w, f.h):
+        raise ValueError("multiply: two videos of one size")
+    f.flush()
+    factor.flush()
+    g, names = _Graph(f), list(f.names)
+    for p, c in enumerate("gbr"):  # ffmpeg's plane p
+        k = f.comps.index(c)
+        ref = factor.names[factor.comps.index(c)]
+        if planes >> p & 1:
+            names[k] = g.op("Mul", names[k], g.op("Mul", g.op("Add", ref, g.const(offset)), g.const(scale)))
+        else:
+            names[k] = ref
+    f.names = names
+
+
+FILTERS = {"multiply": _multiply, "exposure": _exposure, "colorchannelmixer": _colorchannelmixer, "colorlevels": _colorlevels, "tonemap": _tonemap}

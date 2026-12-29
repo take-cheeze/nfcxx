@@ -575,7 +575,7 @@ PREFIX = "uvw"
 # Filters of several videos, and which frames go together (framesync.c): as many as the longest has, the last of each
 # again; up to the end of the shortest; or as many as the first has. main: as longest, but the first must not end first
 SYNC = dict.fromkeys("""overlay blend hstack vstack xstack xmedian mix lut2 maskedmin maskedmax maskedmerge maskedclamp maskedthreshold limitdiff
-alphamerge midequalizer haldclut morpho varblur""".split(), "longest") | {"mergeplanes": "shortest", "threshold": "shortest", "displace": "first",
+alphamerge midequalizer haldclut morpho varblur multiply""".split(), "longest") | {"mergeplanes": "shortest", "threshold": "shortest", "displace": "first",
                                                           "premultiply": "main", "unpremultiply": "main", "remap": "first",
                                                           "streamselect": "shortest"}
 # These say it themselves (vision_ffmpeg_time), and scale2ref puts no frames together: each of its results is of one video
@@ -690,10 +690,14 @@ def _one(name, args, mine, steps, outs, like, flags):
     if name != "remap" and any(g.fmt == "gray16le" for g in mine):
         raise ValueError(f"{name} of gray16le frames: they are only the maps of remap")
     try:
-        if any(g.fmt in vision_ffmpeg_float.FORMATS for g in mine) and name not in ("format", "noformat", "scale", "null", "copy"):
+        if name == "split" and f.fmt in vision_ffmpeg_float.FORMATS:
+            f = [f.fork() for _ in outs]
+        elif any(g.fmt in vision_ffmpeg_float.FORMATS for g in mine) and name not in ("format", "noformat", "scale", "null", "copy"):
             if name not in vision_ffmpeg_float.FILTERS:
                 raise ValueError(f"{name} of float frames is not supported (there are {', '.join(sorted(vision_ffmpeg_float.FILTERS))})")
-            vision_ffmpeg_float.FILTERS[name](f, args)
+            if name == "multiply" and any(g.fmt != f.fmt for g in mine):
+                raise ValueError("multiply: two float videos")
+            vision_ffmpeg_float.FILTERS[name](f, args, *mine[1:])
         elif name in vision_ffmpeg_float.FILTERS and name not in FILTERS and name not in vision_ffmpeg_filters.FILTERS:
             raise ValueError(f"{name} would convert {f.fmt}")
         elif name in ("format", "noformat"):

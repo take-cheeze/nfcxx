@@ -125,7 +125,7 @@ not see a file's metadata: a rotation, or a mark that the frames have the full r
 | windows | `boxblur avgblur unsharp cas median removegrain inflate deflate pixelize chromanr yaepblur deband gradfun guided noise bitplanenoise pp7 nlmeans smartblur sab`, and `erosion` and `dilation` with thresholds |
 | edges | `sobel prewitt roberts scharr kirsch edgedetect` |
 | colour | `eq hue curves colorlevels colormatrix colorchannelmixer colorbalance colorcontrast colorcorrect vibrance colortemperature colorize huesaturation selectivecolor chromahold lut1d lut3d haldclut colorspace pseudocolor monochrome vignette` |
-| float planar RGB (below) | `exposure tonemap` (and `colorchannelmixer colorlevels` again) |
+| float planar RGB (below) | `exposure tonemap multiply` (and `colorchannelmixer colorlevels` again) |
 | alpha, and what is keyed | `alphaextract alphamerge colorkey colorhold chromakey lumakey hsvkey hsvhold despill` |
 | warps | `rotate shear perspective lenscorrection displace` |
 | wavelets | `vaguedenoiser owdenoise` |
@@ -149,7 +149,7 @@ not see a file's metadata: a rotation, or a mark that the frames have the full r
 | what a measuring filter marks on the picture | `signalstats` with `out=` |
 | frames kept by what is in them | `mpdecimate decimate thumbnail` |
 
-That is 195 of the 301 video filters of ffmpeg 6.1.1 that run on the CPU (another 67 need a GPU or a device): 64%, on 18 of its pixel
+That is 196 of the 301 video filters of ffmpeg 6.1.1 that run on the CPU (another 67 need a GPU or a device): 65%, on 18 of its pixel
 formats. Some options are refused by name. All but the first row are written in Python after ffmpeg's C and assembly (`vision_filters.py`,
 `vision_ffmpeg_filters.py`; for warps, `geq` and what else is new with them `vision_filters_warp.py`, `vision_filters_geq.py`, `vision_ffmpeg_warp.py`; for noise, wavelets and `dctdnoiz` `vision_filters_denoise.py`, for `v360` `vision_filters_360.py`, their options in `vision_ffmpeg_denoise.py`; for alpha and the others of that batch `vision_filters_key.py`, `vision_ffmpeg_key.py`; for the last six rows `vision_filters_time.py`, `vision_ffmpeg_time.py`, and `vision_filters_content.py` for the choice of frames), in exact integers, or in float32 or double with the same operations in the same order: tested, not proved. The filters that count pixels are in `vision_filters_counts.py` and `vision_ffmpeg_counts.py`; their
 counts come from `ScatterElements` that adds. Refused: `histeq`'s antibanding (it draws numbers one pixel after the other); `histogram`'s
@@ -203,7 +203,7 @@ Frames of float planar RGB (gbrpf32le) are three float32 inputs, and the models 
 pixel each (`vision_ffmpeg_float.py`), which `uopgen/targets/host_float.rb` makes C of; no product and sum are fused, and NaNs,
 infinities and negative zeros come out as ffmpeg's (where two NaNs meet in one sum or product, which one's sign stays is not
 promised). The frames must be read in this format: ffmpeg converts to and from it through YUV, which is not modelled, so `format`
-and `scale` to or from it are refused, as are all other filters of such frames. `tonemap=gamma` (the maths library's `pow`),
+and `scale` to or from it are refused, as are all other filters of such frames but `split`. `tonemap=gamma` (the maths library's `pow`),
 `desat` on frames that have a matrix, `pc` of `colorchannelmixer`, `preserve` of `colorlevels` and levels measured from the frame are
 refused; `lut3d` of float frames too (its x86 code fuses products and sums).
 

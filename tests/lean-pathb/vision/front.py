@@ -110,7 +110,8 @@ def standard(model):
 # The filters of scripts/vision_ffmpeg_float.py, on float planar RGB
 FLOAT = ["exposure=1.5:black=0.1", "exposure=-3:black=-1", "colorchannelmixer=.393:.769:.189:0:.349:.686:.168:0:.272:.534:.131", "colorchannelmixer=rr=-1.3:bg=2",
          "colorlevels=rimin=0.1:gimax=0.7:bomin=0.2:romax=0.5", "colorlevels=rimin=0.9:rimax=0.2:gomin=0.8:gomax=0.1",
-         "tonemap", "tonemap=clip:param=0.7,tonemap=reinhard:param=0.3", "tonemap=hable:peak=100", "tonemap=mobius:param=0.8:peak=2", "tonemap=linear:param=2.5:peak=4,exposure"]
+         "tonemap", "tonemap=clip:param=0.7,tonemap=reinhard:param=0.3", "tonemap=hable:peak=100", "tonemap=mobius:param=0.8:peak=2", "tonemap=linear:param=2.5:peak=4,exposure",
+         "split[a][b];[b]exposure=1[c];[a][c]multiply=scale=1.5:offset=-0.25:planes=5"]
 
 
 def floats(rng, h, w):
@@ -577,7 +578,7 @@ def commands():
                  "bitplanenoise", "bitplanenoise=1:1,crop=1:1,bitplanenoise=1:1", "pp7", "crop=7:9,pp7=5", "crop=9:9,nlmeans=r=19", "nlmeans=r=19", "vaguedenoiser=type=bayes", "vaguedenoiser=0", "crop=4:4,vaguedenoiser",
                  "owdenoise", "format=yuv420p,owdenoise=cs=0", "format=rgb24,dctdnoiz=overlap=3", "format=rgb24,dctdnoiz=n=4", "format=rgb24,dctdnoiz=e=1", "dctdnoiz", "split[a][b];[a][b]morpho", "crop=1:9,split[a][b];[a][b]varblur", "split[a][b];[b]crop=3:3[c];[a][c]morpho=structure=first", "split[a][b];[b]crop=12:11[c];[a][c]morpho", "v360=e:eac", "v360=tetrahedron:e", "v360=out_stereo=sbs", "v360=alpha_mask=1", "v360=interp=lanczos", "v360=w=20", "v360=in_forder=rrudfb"):
         refused(f"the filters {text}", lambda t=text: vision_ffmpeg.to_model(command("gray", 53, 67, t)))
-    for fmt, text in (("gray", "exposure"), ("gbrp", "tonemap"), ("gbrpf32le", "negate"), ("gbrpf32le", "hflip"), ("gbrpf32le", "format=gbrp"), ("gbrp", "format=gbrpf32le"),
+    for fmt, text in (("gray", "exposure"), ("gbrp", "split[a][b];[a][b]multiply"), ("gbrp", "tonemap"), ("gbrpf32le", "negate"), ("gbrpf32le", "hflip"), ("gbrpf32le", "format=gbrp"), ("gbrp", "format=gbrpf32le"),
                       ("gbrpf32le", "scale=20:20"), ("gbrpf32le", "tonemap=gamma"), ("gbrpf32le", "setparams=colorspace=bt709,tonemap"), ("gbrpf32le", "colorchannelmixer=pc=lum")):
         refused(f"{fmt}: {text}", lambda f=fmt, t=text: vision_ffmpeg.to_model(command(f, 53, 67, t)))
     refused("transpose of 4:2:2", lambda: vision_ffmpeg.to_model(command("yuv422p", 53, 67, "transpose")))
