@@ -9,6 +9,7 @@
 #   generate/*/ projects: the driver writes build.ninja, ninja builds it, and the program and the generated file must
 #     print what expected.txt says; with install-expected.txt, the install targets must install the files CMake did
 #     (skipped without ninja)
+#   cli.sh: the command line (tools/cmake), built from the same objects (skipped without ninja)
 #   NFCAST_CMAKE_SANITIZE=1   builds with -fsanitize=address,undefined
 #   NFCAST_CMAKE_FLAGS="..."  extra compiler flags, e.g. -m32
 cd "$(dirname "$0")/../.."
@@ -19,14 +20,15 @@ read -ra extra <<< "${NFCAST_CMAKE_FLAGS:-}"; flags+=("${extra[@]}")
 fail=0; tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 norm() { sed -E 's#\[/([^]]*/)?([^]/]*)\]#[\2]#g' "$1"; }
 objs=(); pids=()
-for f in lib/ast/cmake/*.cpp lib/poly/nfcpoly.cpp tests/nfcast-cmake/driver.cpp tests/nfcast-cmake/host.cpp; do
+for f in lib/ast/cmake/*.cpp lib/poly/nfcpoly.cpp tests/nfcast-cmake/driver.cpp tests/nfcast-cmake/host.cpp tools/cmake/main.cpp tools/cmake/ctest.cpp; do
   o=$tmp/$(basename "$f" .cpp).o; objs+=("$o")
   ("$CXX" "${flags[@]}" -c "$f" -o "$o" > "$o.log" 2>&1 || touch "$o.failed") & pids+=($!)
 done
 wait
 if ls "$tmp"/*.failed > /dev/null 2>&1; then echo "FAIL nfcast-cmake (build)"; cat "$tmp"/*.log | head -40; exit 1; fi
-engine=(); for o in "${objs[@]}"; do case $(basename "$o") in driver.o|host.o) ;; *) engine+=("$o") ;; esac; done
-"$CXX" "${flags[@]}" "${engine[@]}" "$tmp/driver.o" -o "$tmp/driver" && "$CXX" "${flags[@]}" "${engine[@]}" "$tmp/host.o" -o "$tmp/host" ||
+engine=(); for o in "${objs[@]}"; do case $(basename "$o") in driver.o|host.o|main.o|ctest.o) ;; *) engine+=("$o") ;; esac; done
+"$CXX" "${flags[@]}" "${engine[@]}" "$tmp/driver.o" -o "$tmp/driver" && "$CXX" "${flags[@]}" "${engine[@]}" "$tmp/host.o" -o "$tmp/host" &&
+  "$CXX" "${flags[@]}" "${engine[@]}" "$tmp/main.o" "$tmp/ctest.o" -pthread -o "$tmp/nfcmake" && ln -s nfcmake "$tmp/nfctest" ||
   { echo "FAIL nfcast-cmake (link)"; exit 1; }
 n=0
 for d in tests/nfcast-cmake/cases/*/; do
@@ -75,6 +77,7 @@ if command -v ninja > /dev/null 2>&1; then
     g=$((g + 1))
   done
   [ $fail = 0 ] && echo "ok   nfcast-cmake generate: $g projects build with ninja and run as expected, install included"
+  bash tests/nfcast-cmake/cli.sh "$tmp/nfcmake" || fail=1
 else
   echo "skip nfcast-cmake generate: ninja is not installed"
 fi

@@ -454,7 +454,12 @@ static MClass *class_registry = NULL;
 static MClass **class_index; /* open addressing, cix_size entries (a power of two); NULL until it is built */
 static size_t cix_size, cix_used, nclasses;
 static void class_index_add(MClass *c);
+#ifndef MRBBC_NO_WORLD_IMAGE
+#define MRBBC_NO_WORLD_IMAGE MRBBC_SMALL_SYMBOLS
+#endif
+#if !MRBBC_NO_WORLD_IMAGE
 static void subclass_forget(void);
+#endif
 /* The class joins the registry, which it never leaves: registered says so without a walk (program_class). */
 static void register_class(MClass *c) {
   c->next = class_registry;
@@ -4400,6 +4405,16 @@ static int const_rom_link(MClass *c, MV *val, long k);
  * constants. */
 static int consts_frozen;
 static int consts_of_runtime;
+/* consts_final (mrbbc_consts_final, called first by a closed-world program unless --no-const-final): a constant that exists is not
+ * reassigned or removed. A new one, and a class or module reopened, are as ever. */
+static int consts_final;
+void mrbbc_consts_final(void) { consts_final = 1; }
+static void const_final_raise(const MClass *c, const char *name) {
+  char msg[400];
+  snprintf(msg, sizeof msg, "can't redefine constant %.200s::%.60s: constants are final",
+           c->name != NULL && !c->anon ? c->name : "#<anonymous>", name);
+  mrbbc_raise("FrozenError", msg);
+}
 static void const_frozen_check(const MClass *c, const char *name) {
   char msg[400];
   if (!consts_frozen || consts_of_runtime != 0) return;
@@ -6670,6 +6685,7 @@ static MClass *find_joined(const char *a, size_t an, const char *b, size_t bn) {
 
 /* a class or module by its full name (A::B for a nested one) */
 static MClass *find_full(const char *name) { return find_joined(name, strlen(name), NULL, 0); }
+static int const_is_set(MClass *c, const char *name);
 /* the class or module name in outer (a removed class has its own as entries of its constants: class_remove) */
 static MClass *find_nested(const MClass *outer, const char *name) {
   return outer->gone ? NULL : find_joined(outer->name, strlen(outer->name), name, strlen(name));
@@ -6872,6 +6888,7 @@ static int const_rom_link(MClass *c, MV *val, long k) {
   if (!e->rom || (obj && !const_rom_same(val, &e->val)) || (long)e->sym >= symtab_total) return 0;
   sym = SYM_STATIC_BASE + (long)e->sym;
   if (sym_static_id((long)e->sym) != sym) return 0;
+  if (consts_final && consts_of_runtime == 0 && const_is_set(c, sym_name(sym))) return 0;  /* (the setconst raises) */
   if (cls_xr(c)->autoloads != NULL && autoload_private(c, sym_name(sym))) return 0;
   const_note(c, sym_name(sym));
   for (; *at != NULL && !(*at)->rom; at = &(*at)->next)
@@ -6895,6 +6912,7 @@ static void class_remove(MClass *k, int gone);
 static int named_in(const MClass *k, const MClass *c, const char *name);
 static int builtin_class_p(const MClass *c);
 static MConst *const_find(const MClass *c, const char *name) { return const_find_in(c->consts, name); }
+/* whether c holds the constant name already: an entry, or a class or module of that name in it */
 
 /* The names of the classes and modules of mruby's core: the program does not reopen or read them (not lowered). */
 static int core_name(const char *name) {
@@ -6911,6 +6929,13 @@ static int core_name(const char *name) {
     if (strcmp(names[i], name) == 0) return 1;
   }
   return 0;
+}
+
+/* (a core class is a constant of Object that has no entry until something writes one) */
+static int const_is_set(MClass *c, const char *name) {
+  if (const_find(c, name) != NULL) return 1;
+  if (c != object_cls()) return find_nested(c, name) != NULL;
+  return find_full(name) != NULL || (core_name(name) && !gem_const_hidden(name));
 }
 
 /* whether full is outer::name */
@@ -7067,7 +7092,9 @@ static void define_type(MV *dst, const MV *cbase, const MV *super, const char *n
     }
     if (autoload_private(outer, name)) {
       MV v = ptr_value(MRBBC_CLS, c);
+      consts_of_runtime++; /* the new class's own entry, which holds that it is private */
       mrbbc_setconst(&outer_value, persist_name(name), &v);
+      consts_of_runtime--;
     }
     const_note(outer, name);
   } else if (sup != NULL && c->super != sup && !(c == object_cls() && strcmp(sup->name, "BasicObject") == 0)) {
@@ -7527,11 +7554,16 @@ static void const_put(MClass *c, long sym, MConst *e, int priv, const MV *val) {
   rc_set_item(&e->val, *val);
 }
 
+static void const_final_check(MClass *c, const char *name) {
+  if (consts_final && consts_of_runtime == 0 && const_is_set(c, name)) const_final_raise(c, name);
+}
+
 void mrbbc_setconst(const MV *target, const char *name, const MV *val) {
   MClass *c = tag_of(target) == MRBBC_CLS ? cls_of(target) : object_cls();
   MV owner = ptr_value(MRBBC_CLS, c);
   check_mutable(&owner);
   const_frozen_check(c, name);
+  const_final_check(c, name);
   MConst *e = const_find(c, name);
   const_put(c, e != NULL ? 0 : intern(name), e, e == NULL && autoload_private(c, name), val);
   const_note(c, name);
@@ -7574,6 +7606,7 @@ void mrbbc_setconst_singleton(const MV *target, const char *name, const MV *val)
   check_mutable(target);
   const_frozen_check(c, name);
   e = const_find_in(cls_xr(c)->sconsts, name);
+  if (e != NULL && consts_final && consts_of_runtime == 0) const_final_raise(c, name);
   meth_epoch++; /* the constant cache */
   if (e == NULL) {
     e = const_alloc();
@@ -7808,7 +7841,9 @@ void mrbbc_private_constant(MV *dst, const MV *recv, const MV *argv, long argc) 
         MV v;
         set_obj(&v, MRBBC_CLS, nested);
         const_frozen_check(c, name);
+        consts_of_runtime++; /* the entry of a class that is there already: no new value */
         mrbbc_setconst(recv, persist_name(name), &v);
+        consts_of_runtime--;
       }
       e = const_find(c, name);
     }
@@ -7839,6 +7874,7 @@ static void const_rom_set(MClass *c, long k, const MV *val) {
   if (crom != NULL && k >= 0 && k < crom_n) {
     const_frozen_check(c, "(literal)");
     const long sym = sym_static_id((long)((const MConst *)(const void *)(crom + (size_t)k * (size_t)crom_stride))->sym);
+    if (consts_final && consts_of_runtime == 0 && const_find_sym(c->consts, sym) != NULL) const_final_raise(c, "(literal)");
     const_put(c, sym, const_find_sym(c->consts, sym), 0, val);
     return;
   }
@@ -23513,7 +23549,9 @@ static int gem_removed_dyn(const MV *recv, const char *name) {
 #endif
 static const char *world_path, *world_at;
 static const char *world_image_path; /* the world image's file (mrbbc_world_image_setup), written when the entry starts */
+#if !MRBBC_NO_WORLD_IMAGE
 static int world_image_write(const char *path, int id, const MV *argv, const MV *blk, long argc, long kw);
+#endif
 static int world_entry_id = -2;  /* the entry's method number once it is defined, -2 before (-1: no entry, dump at exit) */
 static int world_done;
 static unsigned char *world_entered;  /* by method number: entered before the entry (mrbbc_world_enter) */
@@ -24014,7 +24052,14 @@ void mrbbc_world_enter_call(int id, const MV *argv, const MV *blk, long argc, lo
         fprintf(stderr, "mrbbc: cannot write the world dump %s\n", world_path);
         exit(1);
       }
+#if !MRBBC_NO_WORLD_IMAGE
       if (world_image_path != NULL) exit(world_image_write(world_image_path, id, argv, blk, argc, kw) ? 0 : 3);
+#else
+      (void)argv;
+      (void)blk;
+      (void)argc;
+      (void)kw;
+#endif
       if (world_file == NULL) exit(0);
       return; /* MRBBC_WORLD_DUMP_UNTIL=exit: the program runs on, its reflective sites traced */
     }
@@ -24041,6 +24086,7 @@ void mrbbc_world_enter_call(int id, const MV *argv, const MV *blk, long argc, lo
   world_order[world_norder++] = id;
 }
 
+#if !MRBBC_NO_WORLD_IMAGE
 /* ---- the world image (docs/notes/mrbbc-world-image.md) ----
  * The world dump describes the world the boot made; the image is that world itself, to be restored. When the entry starts
  * (the dump's MRBBC_WORLD_DUMP_AT), world_image_write writes the object model and the heap reachable from it: the classes and
@@ -25553,6 +25599,21 @@ int mrbbc_world_start(MV *ret) {
 #endif
   return 0;
 }
+#else
+void mrbbc_world_image_setup(const char *path) { (void)path; }
+void mrbbc_world_restore(const unsigned char *image, size_t len, const char *name, MV *ret) {
+  (void)image;
+  (void)len;
+  (void)name;
+  (void)ret;
+  fprintf(stderr, "mrbbc: world image support is disabled (MRBBC_NO_WORLD_IMAGE)\n");
+  exit(1);
+}
+int mrbbc_world_start(MV *ret) {
+  (void)ret;
+  return 0;
+}
+#endif
 
 /* Whether the value has no method of the name in CRuby either, for a name the runtime does not run by name: one that the
  * lists of the value's core class (mrbbc_core_methods) and Object lack, or, for a class without a list, no builtin's name. A class is left out
@@ -29627,6 +29688,7 @@ static SubclassList *subclass_slot(SubclassList *t, size_t cap, const MClass *c)
   while (t[i].super != NULL && t[i].super != c) i = (i + 1) & (cap - 1);
   return &t[i];
 }
+#if !MRBBC_NO_WORLD_IMAGE
 static void subclass_forget(void) { /* the registry was put in another order (a world image's) */
   size_t i;
   for (i = 0; i < subclass_cap; i++) free(subclass_tbl[i].v);
@@ -29635,6 +29697,7 @@ static void subclass_forget(void) { /* the registry was put in another order (a 
   subclass_cap = subclass_used = 0;
   subclass_seen = NULL;
 }
+#endif
 static void subclass_add(MClass *c) {
   SubclassList *e;
   if (c->is_module || c->super == NULL) return;
@@ -42168,7 +42231,9 @@ static void mark_root_set(void) {
   for (i = 0; i < tenure_rem_n; i++) mark_obj(tenure_rem[i]);
 #endif
   /* the objects of a world image being restored (and the frame of the values it is setting) */
+#if !MRBBC_NO_WORLD_IMAGE
   for (i = 0; world_tab != NULL && i <= (size_t)world_tab_n; i++) mark_obj(world_tab[i]);
+#endif
   mark_error_roots(gc_top);
   cc_mark();
 #if MRBBC_GC_CONSERVATIVE
@@ -44407,7 +44472,9 @@ typedef struct Fiber {
 static ExecCtx root_ctx;
 static ExecCtx *cur_ctx = &root_ctx;
 /* the world image refuses an entry called in a fiber */
+#if !MRBBC_NO_WORLD_IMAGE
 static int world_in_fiber(void) { return cur_ctx != &root_ctx; }
+#endif
 
 /* Whether home is the frame of a function that is running: on this stack's frame chain, or on the chain of a context that
  * resumed this fiber (and waits for it). */
@@ -45521,14 +45588,20 @@ void mrbbc_cls_word_init(long *cell, const char *name) {
   }
   *cell = (long)(uintptr_t)cur;
 }
+long mrbbc_guard_off(const char *offs, long idx) {
+  const unsigned char *o = (const unsigned char *)offs + idx * 2;
+  return (long)(o[0] | o[1] << 8);
+}
 int mrbbc_guard_run(const char *rows, const void *names, const char *loaded, MV *recv) {
   const unsigned char *row = (const unsigned char *)rows;
-  const unsigned char *arm = row + 7;
+  const unsigned esc = row[0] == 0xff;
+  const unsigned count = esc ? row[7] : (row[0] >> 5) + 1;
+  const unsigned char *arm = row + (esc ? 8 : 3);
   const char *cname;
   unsigned i, id;
   if (tag_of(recv) != MRBBC_OBJ) return -1;
   cname = obj_of(recv)->cls->name;
-  for (i = 0; i < row[6]; i++, arm += id & 0x8000 ? 6 : 4) {
+  for (i = 0; i < count; i++, arm += id & 0x8000 ? 6 : 4) {
     id = arm[2] | arm[3] << 8;
     const unsigned cls = arm[0] | arm[1] << 8;
     if (((const char *const *)names)[cls & 0x7fff] != cname || ((cls & 0x8000) && !*loaded)) continue;
@@ -45550,17 +45623,18 @@ int mrbbc_guard_run(const char *rows, const void *names, const char *loaded, MV 
   }
   return -1;
 }
-long mrbbc_guard_meta(const char *rows) {
+long mrbbc_guard_meta(const char *rows, const char *metas) {
   const unsigned char *row = (const unsigned char *)rows;
-  return (long)((uint32_t)row[0] | (uint32_t)row[1] << 8 | (uint32_t)row[2] << 16 | (uint32_t)row[3] << 24);
+  const unsigned char *m = row[0] == 0xff ? row + 1 : (const unsigned char *)metas + (row[0] & 0x1f) * 4;
+  return (long)((uint32_t)m[0] | (uint32_t)m[1] << 8 | (uint32_t)m[2] << 16 | (uint32_t)m[3] << 24);
 }
 int mrbbc_guard_selector(const char *rows) {
   const unsigned char *row = (const unsigned char *)rows;
-  return row[4] | row[5] << 8;
+  const unsigned char *s = row + (row[0] == 0xff ? 5 : 1);
+  return s[0] | s[1] << 8;
 }
 const char *mrbbc_guard_selector_str(const char *rows, const void *names) {
-  const unsigned char *row = (const unsigned char *)rows;
-  return ((const char *const *)names)[row[4] | row[5] << 8];
+  return ((const char *const *)names)[mrbbc_guard_selector(rows)];
 }
 const char *mrbbc_class_name(const MV *cls) { return cls_of(cls)->name; }
 const char *mrbbc_type_name(const MV *v) { return type_text(v); }
@@ -50291,6 +50365,7 @@ void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, lo
           MConst *e;
           check_mutable(recv);
           const_frozen_check(cls_of(recv), key);
+          if (consts_final) const_final_raise(cls_of(recv), key);
           /* a static node's predecessors are static too: unlinking it needs the run up to it on the heap */
           e = const_own(&cls_of(recv)->consts, *pp);
           for (pp = &cls_of(recv)->consts; *pp != e; pp = &(*pp)->next) {
@@ -50306,6 +50381,7 @@ void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, lo
         MV v;
         if (nested_class_value(&v, cls_of(recv), key)) {
           check_mutable(recv);
+          if (consts_final) const_final_raise(cls_of(recv), key);
           class_remove(cls_of(&v), 1);
           METH_TABLES_CHANGED();
           rc_push_item(dst, v);
@@ -55677,7 +55753,9 @@ __attribute__((weak)) void mrbbc_random(MV *dst, const MV *recv, const MV *args,
   gem_absent("mruby-random");
 }
 RT_ABSENT void random_init(const MV *obj, long argc, long kw) { (void)obj, (void)argc, (void)kw; gem_absent("mruby-random"); }
+#if !MRBBC_NO_WORLD_IMAGE
 RT_ABSENT int random_default_used(void) { return 0; }
+#endif
 RT_ABSENT int lazy_value(const MV *v) { (void)v; return 0; }
 RT_ABSENT void lazy_force(MV *dst, const MV *lz, long limit, const MV *each_blk, int one) {
   (void)dst, (void)lz, (void)limit, (void)each_blk, (void)one;

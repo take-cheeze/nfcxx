@@ -170,4 +170,7 @@ int edg_tidy_regex_found(const char *pattern, const char *text);
 }
 #endif
 
+/* False under -fno-threadsafe-statics. */
+extern bool edg_tidy_threadsafe_statics;
+
 #endif /* EDG_TIDY_BRIDGE_H */

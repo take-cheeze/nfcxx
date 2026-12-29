@@ -17,6 +17,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
@@ -82,8 +83,16 @@ def by_code(model, images, threads=None):
     """Compiled for one of BUILDS and run on 2 to 5 threads, which the size chooses."""
     threads = threads or sum(i.size for i in images) // 7 % 4 + 2
     how = list(BUILDS)[sum(i.size for i in images) % len(BUILDS)] if os.uname().machine == "x86_64" else "this machine"
-    got = vision_host.load(model, threads, BUILDS[how])(*images)
-    return list(got) if isinstance(got, tuple) else [got]
+    f = vision_host.load(model, threads, BUILDS[how])
+    got = f(*images)
+    got = list(got) if isinstance(got, tuple) else [got]
+    # the rows that are written another way for nfcc, and the resampling loops in asm (which need AVX2), by the same compiler
+    if "#ifdef __EDG__\n  for (" in f.source or "\n  IMAGE_FIR(" in f.source or "\n  IMAGE_PICK(" in f.source:
+        edg = vision_host.load(model, threads, [*(BUILDS.get(how) or vision_host.FLAGS), "-D__EDG__"])(*images)
+        for i, e in enumerate(edg if isinstance(edg, tuple) else [edg]):
+            if not np.array_equal(e, got[i]):
+                got[i] = e  # which then differs from what is wanted
+    return got
 
 
 def same(got, want):
@@ -237,6 +246,12 @@ PAIRS += [("gray", "split[a][b];[b]transpose[c];[a][c]" + c) for c in ("premulti
 PAIRS += [("yuv444p", "split[a][b];[b]transpose[c];[a][c]" + c) for c in ("premultiply", "unpremultiply")]
 BRANCHES += [("yuv420p", "split=4[a][b][c][d];[b]vflip[e];[c]lut=val/2[f];[d]negate[g];[a][e][f][g]" + c) for c in ("threshold", "xstack=inputs=4:grid=2x2")]
 BRANCHES += [(f"yuv{n}p", f"split[a][b];[b]crop=24:20,negate[c];[a][c]overlay={c}:format=yuv{n}") for n in (420, 422, 444) for c in ("5:7", "x=W-w-3:y=(H-h)/2", "-10:-3", "W-9:H-7", "500:0")]
+# overlay with alpha: the alpha is the luma, turned over, and the main image a corner of the frame
+BRANCHES += [(f, f"split=3[a][b][c];[a]crop={size}:exact=1[u];[b]format={'gbrap' if f == 'gbrp' else 'yuva' + f[3:]}[v];[c]vflip,extractplanes={'g' if f == 'gbrp' else 'y'}[m];"
+              f"[v][m]alphamerge[o];[u][o]overlay={at}:format={'gbrp' if f == 'gbrp' else f[:6]}{pm}")
+             for f in ("yuv420p", "yuv422p", "yuv444p", "gbrp") for size in ("iw:ih", "27:21") for at in ("5:7", "-11:-6", "500:0") for pm in ("", ":alpha=premultiplied")]
+BRANCHES += [(f, f"split=3[a][b][c];[a]crop={size}:exact=1[u];[b]format={over}[v];[c]vflip,extractplanes=g,format=gray[m];[v][m]alphamerge[o];[u][o]overlay={at}:format=rgb{pm}")
+             for f, over in (("rgb24", "rgba"), ("rgb24", "abgr"), ("bgr24", "bgra"), ("bgr24", "argb")) for size, at in (("iw:ih", "3:5"), ("27:21", "-11:-6")) for pm in ("", ":alpha=premultiplied")]
 BRANCHES += [("yuv420p", c) for c in (
     "extractplanes=y", "extractplanes=u+v[a][b];[a][b]hstack", "extractplanes=y+u+v[y][u][v];[v]negate[w];[y][u][w]mergeplanes=0x001020:yuv420p", "split[a][b];[b]swapuv[c];[a][c]mergeplanes=0x000112:yuv420p",
     "split[a][b];[b]scale=iw/2:ih/2,hflip[c];[a][c]overlay=W-w:H-h", "split[a],hflip[b];[b][a]vstack", "format=gbrp,extractplanes=r+g+b[r][g][b];[r][g][b]mergeplanes=0x102000:format=gbrp,format=yuv444p",
@@ -261,6 +276,58 @@ BRANCHES += [("gray", "split[a][b];[b]crop=3:3,lut=" + c + "[d];[a][d]morpho=bla
 # varblur: the radius of every pixel from the second input, noise or a picture, with the radii between whole ones
 BRANCHES += [(f, "split[a][b];[b]" + second + "[c];[a][c]varblur" + c) for f in ("gray", "yuv420p", "gbrp") for second in ("negate", "hflip", "lut=val/16")
              for c in ("", "=max_r=3", "=min_r=2:max_r=20", "=min_r=7:max_r=2:planes=1", "=max_r=255")]
+
+
+# The filters that count pixels
+BRANCHES += [(f, "histeq" + o) for f in ("rgb24", "bgr24", "argb", "rgba", "abgr", "bgra")
+             for o in ("", "=strength=1:intensity=1", "=.6:.02", "=strength=0:intensity=.5", "=.9:.9")]
+BRANCHES += [(f, "split[a][b];[b]" + second + "[c];[a][c]midequalizer" + o) for f in ("gray", "yuv420p", "yuv444p", "gbrp")
+             for second in ("negate", "lut=val/3", "hflip") for o in ("", "=planes=1")]
+BRANCHES += [(f, "histogram" + o) for f in ("gray", "yuv420p", "yuv422p", "yuv444p", "gbrp")
+             for o in ("", "=level_height=50:scale_height=3", "=display_mode=overlay", "=display_mode=parade:components=5", "=colors_mode=blackonwhite",
+                       "=colors_mode=coloronwhite", "=colors_mode=blackoncolor:d=parade", "=colors_mode=grayoncolor", "=300:20:stack:linear:7")
+             if f != "gray" or "components" not in o]
+BRANCHES += [(f, "waveform" + o) for f in ("gray", "yuv420p", "yuv422p", "yuv444p", "gbrp")
+             for o in ("", "=mode=row", "=mirror=0:intensity=.5", "=display=overlay", "=display=parade:mode=row:mirror=0", "=intensity=1",
+                       *(("=components=7", "=components=7:display=parade", "=components=7:mode=row", "=components=5:display=overlay", "=column:.1:1:stack:6")
+                         if f != "gray" else ()))]
+BRANCHES += [(f, "vectorscope" + o) for f in ("yuv420p", "yuv422p", "yuv444p", "gbrp")
+             for o in ("", "=intensity=.1", "=color", "=color2", "=mode=color3:intensity=.02", "=color5", "=x=2:y=1",
+                       *(("=color:x=0:y=2", "=color5:x=1:y=0") if f in ("yuv444p", "gbrp") else ()))]
+BRANCHES += [(f, v + ",format=rgb24") for f in ("yuv420p", "gray") for v in ("waveform", "histogram=level_height=60", "vectorscope=color")
+             if f != "gray" or v != "vectorscope=color"]
+
+
+# datascope: the numbers of the pixels, in every mode and pixel format, with the axes and part of a picture
+BRANCHES += [(f, "datascope=s=" + o) for f in ("gray", "gbrp", "yuv420p", "yuv422p", "yuv444p", "yuv440p", "rgb24", "bgr24", "rgba", "bgra", "argb",
+                                             "abgr", "bgr0", "gbrap", "yuva420p", "yuva422p", "yuva444p")
+             for o in ("96x61", "101x72:mode=color:axis=1", "99x70:mode=color2:format=dec", "120x80:x=3:y=2:mode=color2:axis=1:opacity=.3",
+                       "64x48:components=10:format=dec:mode=color")]
+BRANCHES += [("yuv420p", "datascope=s=11x134:mode=color2"), ("rgba", "datascope=s=24x30:mode=color:axis=1"),
+             ("yuv444p", "datascope=s=640x360:x=50:y=60"), ("rgb24", "datascope=s=200x100:components=4:opacity=1")]
+
+# The blurs that go by a second picture of the frame, which swscale makes, and what is the mean around a logo
+BRANCHES += [(f, "smartblur" + o) for f in ("gray", "yuv420p", "yuv422p", "yuv444p", "yuv440p")
+             for o in ("", "=2:.8", "=1.5:-.7", "=5:-1:0", "=.1:1", "=1:1:10", "=3:.5:-8", "=2:1:30:1:-1:-30", "=lr=4:ls=1:cr=.5:cs=.3:ct=3")]
+BRANCHES += [(f, "sab" + o) for f in ("yuv420p", "yuv422p", "yuv444p")
+             for o in ("", "=2", "=4:2:100", "=.1:.1:.1", "=1.3:.7:5", "=lr=3:lpfr=2:ls=20:cr=1:cpfr=.3:cs=2")]
+
+
+def logo_masks(folder):
+    """(size, path) of masks for removelogo: boxes, specks, one that is all logo and one that has none."""
+    for i, (w, h) in enumerate(((64, 48), (30, 22), (54, 38), (20, 16), (40, 30), (24, 26))):
+        rng = np.random.default_rng(i)
+        mask = np.zeros((h, w), np.uint8)
+        for y, x in ((0, 0), (h // 2, w // 3), (h // 4, w - 7)):
+            mask[y:y + h // 3 + i, x:x + w // 4 + i] = 17 + 40 * i
+        if i == 1:
+            mask[rng.random((h, w)) < .05] = 200
+        if i in (3, 5):
+            mask[:] = 255 if i == 3 else 16
+        path = os.path.join(folder, f"logo{i}.pgm")
+        with open(path, "wb") as f:
+            f.write(b"P5\n%d %d\n255\n" % (w, h) + mask.tobytes())
+        yield (w, h), path
 
 
 # Conversions and scaling, with what follows the filters on the command line
@@ -401,6 +468,7 @@ def commands():
     # a table of a float between 0 and 1
     cases.append(("rgb24", "colorchannelmixer=rr=1.836:rb=1.284:gr=1.662:gb=-0.688:br=-0.968:bb=1.192,colorbalance=bs=0.749:rm=-0.182:rh=-0.085,"
                   "colorlevels=bimin=0.261:romin=0.338:gimax=0.774", "-vf", "", (39, 45)))
+    cases += [("yuv420p", f"removelogo={path}", "-vf", "", size) for size, path in logo_masks(tempfile.mkdtemp())]
     cases += [(f, c, "-vf", "", SIZE) for f, c in WRITTEN + WARPED] + [(f, c, "-filter_complex", "", SIZE) for f, c in BRANCHES]
     cases += [(f, c, "-filter_complex", "", (256, 256)) for f, c in PAIRS] + [(f, c, "-vf", "", (200, 150)) for f, c in FEW]
     maybe = list(random_scales(random.Random(int(os.environ.get("SEED", "4")))))
@@ -457,7 +525,7 @@ def commands():
                  "format=rgb24,limiter=9", "format=nv12", "noformat=gray|yuv420p", "scale=out_color_matrix=bt709,format=yuv444p", "format=yuv420p,scale=in_color_matrix=bt601:out_color_matrix=bt709", "negate=enable='gt(t,3)'",
                  "transpose=1:passthrough=portrait", "split[a][b];[a][b]blend=all_mode=interpolate", "sobel=delta=-1", "eq=contrast=t", "median=2", "drawbox=w=t*10", "split[a][b];[b]transpose[c];[a][c]hstack", "format=yuv420p,format=yuva420p,split[a][b];[a][b]hstack", "format=yuv420p,format=yuva420p,split[a][b];[a][b]vstack", "boxblur=99", "shufflepixels", "shufflepixels=2:s=1", "shufflepixels=1:h=5:s=1", "pseudocolor=preset=viridis", "pseudocolor=i=1", "lut1d=none.cube", "format=yuv420p,setfield=tff,fieldorder=bff", "curves=vintage", "split[a][b];[a][b]blend=all_expr=X", "scroll=h=0.1", "swaprect=30:30:0:0:9:9", "swaprect=x1=n",
                  "huesaturation", "split[a][b];[a][b]mix=weights=1 -1", "split[a][b];[a][b]framepack=frameseq", "split=3[a][b][c];[a][b][c]maskedclamp=300", "format=yuv422p,split[a][b];[a][b]premultiply", "removegrain=25", "format=rgb24,selectivecolor=reds=2",
-                 "pad=20:20", "split[a][b];[a][b]overlay=format=rgb", "split[a][b];[a]hflip", "[a]negate[a]", "overlay", "lut=c0=random(0)", "lut=c0=2k", "lut=c0=val+", "hflip=1", "crop=c=3",
+                 "datascope=s=5000x20", "datascope=s=12x8:axis=1", "datascope=s=0x20", "datascope=mode=3", "pad=20:20", "split[a][b];[a][b]overlay=format=rgb", "split[a][b];[a]hflip", "[a]negate[a]", "overlay", "lut=c0=random(0)", "lut=c0=2k", "lut=c0=val+", "hflip=1", "crop=c=3",
                  "convolution=0m='1 2 1':0mode=row", "convolution=0m='-1 0 0 0 0 0 0 0 0'", "lutyuv=y=val", "lut=c0=st(0\\,1)",
                  "format=rgb24,colorkey", "alphaextract", "alphamerge", "split[a][b];[a][b]alphamerge", "format=bgra,format=yuva420p", "format=bgra,scale=20:20", "format=bgra,format=gbrap", "hqx=5",
                  "format=bgra,hqx=5", "delogo", "delogo=0:5:9:9", "delogo=9:9:44:9", "delogo=t:5:9:9", "setsar=2,delogo=9:9:9:9", "edgedetect=low=.5:high=.4", "stereo3d", "format=rgb24,stereo3d", "format=yuv444p,stereo3d=sbsl:abl",
@@ -669,6 +737,16 @@ def code():
     for text in ("pp7=5", "pp7=40:hard"):
         model = vision_ffmpeg.to_model(f"ffmpeg -s 640x40 -pix_fmt gray -i a -vf {text} b")
         expect(f"{text} is written in parts", "void m" in vision_host.render(model), "no part of 16 bits")
+        f = vision_host.load(model, 1, [*vision_host.FLAGS, "-D__EDG__"])
+        for p in (check.rng.integers(0, 256, (40, 640), dtype=np.uint8), np.where(check.rng.random((40, 640)) < .5, 0, 255).astype(np.uint8)):
+            expect(f"{text} in parts", np.array_equal(f(p), by_ort(model, [p])[0]))
+
+    # Rows that read computed places, whose loops of 32-bit lanes are written without the narrow casts: rotate's blend
+    # in 32-bit words, shear's in floats, deband's places
+    for text in ("rotate=.1", "shear=shx=0.1:shy=0.05", "deband"):
+        model = vision_ffmpeg.to_model(f"ffmpeg -s 640x40 -pix_fmt gray -i a -vf {text} b")
+        c = vision_host.render(model)
+        expect(f"{text} is written in parts", "int32_t j" in c, "no computed places")
         f = vision_host.load(model, 1, [*vision_host.FLAGS, "-D__EDG__"])
         for p in (check.rng.integers(0, 256, (40, 640), dtype=np.uint8), np.where(check.rng.random((40, 640)) < .5, 0, 255).astype(np.uint8)):
             expect(f"{text} in parts", np.array_equal(f(p), by_ort(model, [p])[0]))

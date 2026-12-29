@@ -31,6 +31,7 @@ struct Arg {
 struct Cmd {
   std::string name;  // lower case
   std::string orig;  // as written
+  std::string shown;  // the name messages give, if not orig (a command of a script a builtin wrote)
   std::vector<Arg> args;
   int line = 0;
   // Flow control, resolved by the parser: if/elseif/else -> the next branch of the chain; foreach/while/function/macro/
@@ -155,6 +156,7 @@ struct Dir {
   std::vector<Target*> targets;
   std::map<std::string, Props> sources;  // absolute path -> properties
   std::map<std::string, Props> tests;
+  std::vector<std::string> test_order;  // the names, as add_test() added them
   std::vector<CustomCmd> custom;  // add_custom_command(OUTPUT ...)
   std::vector<InstallRule> install;  // install()
   ScopeP scope;  // the directory's variable layer
@@ -169,6 +171,33 @@ struct Target {
   std::string alias_of;
   std::vector<CustomCmd> custom;  // add_custom_target(), and add_custom_command(TARGET ...)
 };
+
+// The file of an imported target for a build of CONFIG (CMAKE_BUILD_TYPE, may be empty), as CMake picks it: the
+// configurations MAP_IMPORTED_CONFIG_<CONFIG> names, else CONFIG's own, else the unsuffixed property, else any of
+// IMPORTED_CONFIGURATIONS (a package installed by CMake sets only the suffixed ones).
+inline std::string imported_location(const Target& tg, std::string config) {
+  auto upper_of = [](std::string s) {
+    for (char& c : s)
+      if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+    return s;
+  };
+  auto prop = [&](const std::string& name) {
+    auto it = tg.props.find(name);
+    return it == tg.props.end() ? std::string() : it->second;
+  };
+  auto of = [&](const std::string& c) { return prop("IMPORTED_LOCATION_" + (c.empty() ? std::string("NOCONFIG") : upper_of(c))); };
+  config = upper_of(config);
+  if (const std::string mapped = prop("MAP_IMPORTED_CONFIG_" + config); !mapped.empty()) {
+    for (const std::string& c : State::split_list(mapped, true))
+      if (const std::string at = c.empty() ? prop("IMPORTED_LOCATION") : of(c); !at.empty()) return at;
+    return std::string();
+  }
+  if (const std::string at = of(config); !at.empty()) return at;
+  if (const std::string at = prop("IMPORTED_LOCATION"); !at.empty()) return at;
+  for (const std::string& c : State::split_list(prop("IMPORTED_CONFIGURATIONS")))
+    if (const std::string at = of(c); !at.empty()) return at;
+  return std::string();
+}
 
 struct CacheEntry {
   std::string value, type, doc;
@@ -300,6 +329,11 @@ struct Impl {
   std::unordered_map<std::string, Builtin> builtins;
   std::unordered_map<std::string, Command> host_cmds;
   std::map<std::string, std::string> policies;
+  struct PolicyScope {  // what cmake_policy(PUSH) keeps
+    std::map<std::string, std::string> set;
+    std::optional<std::string> version, cmp0128;
+  };
+  std::vector<PolicyScope> policy_stack;
   // export(TARGETS ... NAMESPACE ns FILE f): the build-tree export file, written at generation
   struct BuildExport {
     std::string file, ns;

@@ -9,6 +9,7 @@
 #   f FLAG         --cpp=FLAG                   (the cflags)
 #   p FILE         --cpp=-include --cpp=FILE    (a forced include)
 #   d DIR          --cpp=-isystemDIR            (a system directory)
+#   x WORD         --fe=WORD                    (a word of the front end's preprocessing command)
 #
 #   ruby scripts/nfcxx-cache-plan.rb < records
 # NfcxxCachePlan.plan(records) is the same planner for scripts/nfcxx-cache-check.rb (--records).
@@ -36,6 +37,7 @@ module NfcxxCachePlan
       when "f" then out << "--cpp=#{value}"
       when "p" then out << "--cpp=-include" << "--cpp=#{value}"
       when "d" then out << "--cpp=-isystem#{value}"
+      when "x" then out << "--fe=#{value}"
       else
         warn "nfcxx-cache-plan: no record kind #{kind.inspect}"
         return nil

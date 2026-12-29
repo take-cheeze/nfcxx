@@ -466,7 +466,16 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
       continue;
     }
     if (d.check == "misc-const-correctness") {
-      const size_t s = start_of_declaration(code, at, false);
+      const size_t s = start_of_declaration(code, at, true);
+      if (d.message.compare(0, 8, "pointee ") == 0) {
+        /* Not for `T p[]`, nor for `auto p`, which spells no pointer. */
+        const size_t after = code.find_first_not_of(" \t\r\n", at + strlen(sd.entity_name));
+        const std::string head = code.substr(s, at - s);
+        if ((after != std::string::npos && code[after] == '[') ||
+            (head.find('*') == std::string::npos && std::regex_search(head, std::regex("\\bauto\\b")))) {
+          continue;
+        }
+      }
       qualify_as_written(buf.text.substr(s, at - s), d);
       move_to(buf.text, s, d);
       /* One per declaration. */

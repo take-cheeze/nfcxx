@@ -1068,6 +1068,8 @@ void token_checks(const TokenPass &pass) {
 /* ---- semantic diagnostics (ext/core.inc) ---- */
 
 bool post(const SourceBuffer &buf, size_t at, const char *entity, Diagnostic &d) {
+  /* `static_cast<T>(x)` and `T(x)` start with a name. */
+  if (d.check == "cppcoreguidelines-pro-type-cstyle-cast") return at < buf.text.size() && buf.text[at] == '(';
   const std::string &t = buf.text;
   auto is_word = [](char c) { return isalnum(static_cast<unsigned char>(c)) || c == '_'; };
   auto move_to = [&](size_t to) {
@@ -1185,7 +1187,9 @@ RegisterExtension reg({
      {"cppcoreguidelines-pro-bounds-avoid-unchecked-container-access", 2, false, nullptr},
      {"cppcoreguidelines-misleading-capture-default-by-value", 2, false, nullptr},
      {"cppcoreguidelines-interfaces-global-init", 2, false, nullptr},
-     {"cppcoreguidelines-prefer-member-initializer", 2, false, nullptr}},
+     {"cppcoreguidelines-prefer-member-initializer", 2, false, nullptr},
+     {"cppcoreguidelines-pro-type-cstyle-cast", 2, false, nullptr},
+     {"cert-err33-c", 2, false, nullptr}},
     {"llvm-header-guard", "llvm-include-order", "llvm-prefer-static-over-anonymous-namespace",
      "cppcoreguidelines-pro-bounds-avoid-unchecked-container-access"},
     {},

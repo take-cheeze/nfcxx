@@ -92,13 +92,14 @@ module ScriptWorldMrbbcBuild
   # CLOSED_NATIVE: the file of the core constants the program reads once at its start, or nil.
   # Aborts (SystemExit) when the lowering fails or refuses the program.
   def self.lower_ir(sources:, dir:, value: ENV.fetch('MRBBC_VALUE', '8'), lower: ensure_lower, record: [], record_env: {}, flags: [],
-                    closed_native: nil, module_natives: nil)
+                    closed_native: nil, module_natives: nil, const_final: true)
     env = ENV.keys.grep(/\A(?:BC2CPP_|OUT_DIR\z|OUT_SYMBOL\z|ONLY_OWNERS\z|OTHER_OWNERS\z|NATIVE_SRCS\z|FOREIGN_RUBY_SRCS\z)/)
              .to_h { |key| [key, nil] }
     env.merge!('BC2CPP_NO_MRBC' => '1', 'BC2CPP_WORLD_ROOT' => dir, 'OUT_DIR' => dir,
                'OUT_SYMBOL' => 'program', 'BC2CPP_MRBBC_LOWER' => lower)
     # the build's gems reach the lowering, as they choose the runtime's gem parts the build links (gem_args)
-    env.merge!(ENV.slice('BC2CPP_MRBBC_GEMS', 'BC2CPP_MRBBC_WITHOUT_GEMS', 'BC2CPP_MRBBC_UNUSED_GEMS'))
+    env.merge!(ENV.slice('BC2CPP_MRBBC_GEMS', 'BC2CPP_MRBBC_WITHOUT_GEMS', 'BC2CPP_MRBBC_UNUSED_GEMS', 'BC2CPP_MRBBC_NO_CONST_FINAL'))
+    env['BC2CPP_MRBBC_NO_CONST_FINAL'] = '1' unless const_final
     env['BC2CPP_MRBBC_CLOSED_NATIVE'] = closed_native if closed_native
     env['BC2CPP_MRBBC_MODULE_NATIVES'] = module_natives if module_natives
     # several sources are a closed list (every file a `require` names is among them): a require loads nothing the program lacks
@@ -145,7 +146,7 @@ module ScriptWorldMrbbcBuild
 
   def self.build(sources:, output:, return_status: false, value: ENV.fetch('MRBBC_VALUE', '8'), inputs: nil, ir_output: nil,
                  ir: nil, extra_c: [], rt_cflags: ENV.fetch('RT_CFLAGS', ''), closed_native: nil, emitter: nil,
-                 module_natives: nil)
+                 module_natives: nil, const_final: true)
     root = ROOT
     output = File.expand_path(output)
     target = File.basename(output)
@@ -166,7 +167,8 @@ module ScriptWorldMrbbcBuild
       ir = File.join(dir, 'program.ir')
       File.binwrite(ir, lowered ? File.binread(lowered) :
                           lower_ir(sources: sources, dir: dir, value: value, lower: lower, record: record, record_env: record_env,
-                                   closed_native: closed_native, module_natives: module_natives))
+                                   closed_native: closed_native, module_natives: module_natives,
+                                   const_final: const_final))
       ssa = File.join(dir, 'program.ssa')
       ruby_env, ruby = self.ruby
       native = emitter

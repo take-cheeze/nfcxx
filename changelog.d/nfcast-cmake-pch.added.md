@@ -1,0 +1,1 @@
+- nfcast-cmake: `target_precompile_headers` builds a precompiled header per target and language (GCC), with `REUSE_FROM`.

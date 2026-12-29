@@ -852,11 +852,21 @@ struct Shared {
   std::map<std::string, std::string> iter_site_names, iter_site_fns;  // iter_site_call: by the calls of the other path, by name
   mutable bool find_and_call_guard = false;
   bool loaded_used = false;                          // the load's end writes mrbbc_loaded (emit_reopened_words)
-  std::string guard_rows;                            // mrbbc_garms' bytes (guard_call)
+  struct GuardRow {
+    std::uint32_t meta = 0;
+    std::size_t sel_gname = 0;
+    std::size_t sel_sym_id = 0;
+    bool sel_is_id = false;
+    unsigned count = 0;
+    std::string arms;
+    std::vector<std::pair<std::size_t, std::size_t>> syms;  // (byte offset in arms, a symbol's first-use number)
+    std::size_t uses = 0;
+  };
+  std::string guard_rows;                            // mrbbc_garms' bytes (guard_rows_data)
+  std::vector<GuardRow> guard_row_list;              // rows collected by guard_call, sorted hot-first in guard_rows_data
   std::vector<std::string> guard_names;              // mrbbc_gnames: the data items of the rows' names
   std::map<std::string, std::size_t> guard_name_ids;
-  std::map<std::string, std::size_t> guard_row_at;   // a row's key -> its place in guard_rows
-  std::vector<std::pair<std::size_t, std::size_t>> guard_syms;  // (place in guard_rows, a symbol's first-use number)
+  std::map<std::string, std::size_t> guard_row_id;   // a row's key -> its index in guard_row_list
   std::vector<std::size_t> sym_final;                // --sym-ids: a first-use number's index (number_sym_ids)
   bool shared_init = false;
   bool new_site = false;     // a new calls mrbbc_new_site
@@ -1494,11 +1504,13 @@ std::map<std::pair<const mrb::Irep *, std::size_t>, int> g_const_fact;
 // Cross-method pools (CLASS_POOLS: bc2cpp's codegen_class_pools.rb):
 // - g_ivar_pool: (class_fact_id, ivar_name) -> joined TyK when all SETIVs agree and initialize assures it before escape.
 // - g_const_val_pool: bare constant name -> joined TyK when all SETCONSTs agree.
+// - g_global_val_pool: global variable name -> joined TyK when all SETGVs agree and root sets it unconditionally.
 // - g_unique_ret_fact: uniquely defined method name -> joined return TyK.
 // - g_class_ret_fact: (class_fact_id, method_name) -> joined return TyK.
 std::map<std::pair<int, std::string>, int> g_ivar_pool;
 std::set<const mrb::Irep *> g_init_ireps;
 std::map<std::string, int> g_const_val_pool;
+std::map<std::string, int> g_global_val_pool;
 std::map<std::string, int> g_unique_ret_fact;
 std::map<std::pair<int, std::string>, int> g_class_ret_fact;
 // TYPE_FLOW (type_flow_prepare, mrb_lower_type_flow.hpp): the kinds of parameters, instance variables and results over the
@@ -7363,6 +7375,19 @@ void static_names_table(Shared &sh) {
   text.insert(body, "  (eval (call void &\"mrbbc_static_names_init\" @\"mrbbc_static_names\" (const long " + std::to_string(n) + ")))\n");
 }
 
+// A closed-world program says its constants are final, first thing (mrbbc_consts_final in mrbrt.c; --no-const-final leaves it out)
+void consts_final_call(Shared &sh) {
+  std::string &text = sh.functions;
+  std::size_t body = text.find("(function \"mrb_irep_0\" ");
+  if (body == std::string::npos) return;
+  body = text.find('\n', body) + 1;
+  while (text.compare(body, 8, "  (slot ") == 0) body = text.find('\n', body) + 1;
+  // mrbbc_symtab_init stays the first call of mrb_irep_0 (--sym-ids, sym_arg).
+  const std::string symtab_init = "  (eval (call void &\"mrbbc_symtab_init";
+  if (text.compare(body, symtab_init.size(), symtab_init) == 0) body = text.find('\n', body) + 1;
+  text.insert(body, "  (eval (call void &\"mrbbc_consts_final\"))\n");
+}
+
 // The name table as one string blob, a name that ends another stored as its tail, and a little-endian 16-bit offset per
 // index (mrbrt.c's sym_at). Offsets past 64 KiB: an index at or past `split` whose 16 bits are below `high` adds 0x10000.
 // That holds because the blob starts with `high` bytes of groups whose indexes are all below `split` and ends with `high`
@@ -8313,11 +8338,14 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
        << "  (slot \"nilb\" (struct \"MV\") " << kV() << " " << kV() << ")\n"
        << (word_layout() ? "  (store " + wty() + " $\"nilb\" " + wconst(word_of_tag(kTagNil)) + ")\n"
                          : "  (store unsigned_char $\"nilb\" (const unsigned_char " + num(kTagNil) + "))\n")
-       << "  (let %3 (ptr (const char)) (offset @\"mrbbc_garms\" %0))\n"
+       << "  (let %21 (ptr (const char)) (offset @\"mrbbc_goffs\" 0))\n"
+       << "  (let %22 long (call long &\"mrbbc_guard_off\" %21 %0))\n"
+       << "  (let %3 (ptr (const char)) (offset @\"mrbbc_garms\" %22))\n"
+       << "  (let %23 (ptr (const char)) (offset @\"mrbbc_gmetas\" 0))\n"
        << "  (let %17 (ptr (ptr char)) (offset @\"mrbbc_gnames\" 0))\n"
        << "  (let %4 (ptr char) (offset @\"mrbbc_loaded\" 0))\n"
        << "  (let %5 int (call int &\"mrbbc_guard_run\" %3 %17 %4 %2))\n"
-       << "  (let %7 long (call long &\"mrbbc_guard_meta\" %3))\n"
+       << "  (let %7 long (call long &\"mrbbc_guard_meta\" %3 %23))\n"
        << "  (let %6 bool (eq int %5 (const int -1)))\n"
        << "  (if %6 (then\n"
        << (fc_sym_ty == "int" ? "    (let %18 int (call int &\"mrbbc_guard_selector\" %3))\n"
@@ -8433,6 +8461,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   // only mrbbc_find_dyn reads mrbbc_static_names (static_dyn_check in mrbrt.c)
   if (g_static_dyn_sends && !g_no_sym_names && sh.functions.find("&\"mrbbc_find_dyn\"") != std::string::npos)
     static_names_table(sh);
+  if (!options.module_mode && !options.no_const_final) consts_final_call(sh);
   if (sh.static_mixins) forbid_dynamic_mixins(sh);
   definition_hooks(sh);
   if (!g_core_first_natives.empty()) check_core_natives(sh);

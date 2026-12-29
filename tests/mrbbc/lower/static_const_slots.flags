@@ -1,1 +1,1 @@
---static-const --no-closed-consts
+--static-const --no-closed-consts --no-const-final

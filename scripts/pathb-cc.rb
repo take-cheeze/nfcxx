@@ -11,7 +11,7 @@
 #   --keep=DIR, --timeout=SEC (NFCXX_PATHB_TIMEOUT, default 300; 0: no limit; a stage over it is stopped with status 124),
 #   --safe-pointers, --asan, --sanitize=LIST, --ir-opt=LIST, --ir-opt-max=BYTES, --emitter=ssa|mruby, --i386, --regparm=3,
 #   --lto (NFCXX_LTO=1), --lto-slim (NFCXX_LTO_SLIM=1), --lto-ir=FILE (link-time optimization, docs/notes/pathb-lto.md),
-#   --m16, --target=mingw64 (Windows x64), --pic, --no-pie, --long-double=trap, --trap-checks, --no-fp, --as-opt=OPT, --vectorize-assoc, --no-unwind, --no-sibling-calls, --vectorize (default on amd64 Linux with the SSA emitter), --no-vectorize, --avx2, --no-null-faults.
+#   --m16, --target=mingw64 (Windows x64), --pic, --no-pie, --long-double=trap, --trap-checks, --no-fp, --as-opt=OPT, --vectorize-assoc, --no-unwind, --no-sibling-calls, --vectorize (default on amd64 Linux with the SSA emitter), --no-vectorize, --avx2, --avx512, --no-null-faults.
 # Exit status: 0 done; 3 the IR has a node, type or marker the emitter refuses (reason on stderr); 98 nothing here compiles the IL (no
 # code generator, or IL that tools/pathb-cg does not take): the drivers end the build then, not with gcc; anything else failed.
 # x86-64, i386 and arm64 Linux objects are assembled by tools/qbe-as (docs/notes/pathb-qbe-as.md); NFCXX_PATHB_AS=gas: by GNU as.
@@ -181,7 +181,7 @@ LTO = { on: false, ir: nil, flags: [], off: nil, slim: false, emit: nil, part: n
 # under which the IR is not stored sets LTO[:off] to it: the other targets have no section to carry the IR, and a .cu host
 # unit belongs to its device unit.
 LTO_SAME = ["--target=mingw64", "--target=csky", "--no-pie", "--i386", "--target=linux_i686", "--regparm=3", "--m16", "--pic", "--long-double=trap", "--trap-checks",
-            "--no-fp", "--no-unwind", "--no-sibling-calls", "--vectorize", "--no-vectorize", "--vectorize-assoc", "--avx2", "--math=lib", "--math=noerrno", "--optsize", "-Os", "-Oz", "--no-null-faults", "-ffunction-sections",
+            "--no-fp", "--no-unwind", "--no-sibling-calls", "--vectorize", "--no-vectorize", "--vectorize-assoc", "--avx2", "--avx512", "--math=lib", "--math=noerrno", "--optsize", "-Os", "-Oz", "--no-null-faults", "-ffunction-sections",
             "-fno-function-sections", "-fdata-sections", "-fno-data-sections", "-nostdinc", "-ffreestanding", "--asan",
             "--safe-pointers", "--profile"].freeze
 LTO_SAME_PREFIX = ["--sanitize=", "--csky-cpu=", "--csky-float-abi=", "--stack-protector=", "--ir-opt=", "--ir-opt-max=", "--emitter=", "--as-opt=", "--timeout=", "--profile-ir"].freeze
@@ -520,12 +520,14 @@ dsections = 0
 nullfaults = ENV["NFCXX_NULL_FAULTS"] == "0" ? 0 : nil   # --no-null-faults: every null check is a test
 assoc = 0   # --vectorize-assoc: float reductions are vectorized (reassociated), qbe -F
 avx2 = 0
+avx512 = 0
 math = nil
 vec_report = nil
 trapchk = 0
 trapimp = 0
 uchar = 0
 openmp = 0        # --openmp: OpenMP (docs/notes/pathb-openmp.md), hosted x86-64 and arm64 Linux
+fe_preprocess = 0
 borrow_gate = 0   # --borrow-gate
 borrow_in = ""    # --borrow-in=FILE, --borrow-out=FILE: see check_beside
 borrow_out = ""
@@ -563,6 +565,7 @@ while !args.empty?
   when "--proof-lean-kernel" then proof_opts << "--lean-kernel"
   when /\A--proof-spec=/ then proof_opts << "--spec=#{x.delete_prefix("--proof-spec=")}"
   when "--openmp" then openmp = 1
+  when "--fe-preprocess" then fe_preprocess = 1   # the compile cache: the front end's -E output on stdout, nothing else
   when "--safe-pointers" then safe_on = 1
   when "--asan" then asan_on = 1
   when "--profile-ir" then ir_count = "clone"
@@ -607,6 +610,7 @@ while !args.empty?
   when "--null-faults" then nullfaults = nil   # the default where the target has them
   when "--no-null-faults" then nullfaults = 0
   when "--avx2" then avx2 = 1
+  when "--avx512" then avx512 = 1
   when "--math=lib", "--math=noerrno" then math = x   # sqrt, fmin, fmax: calls; instructions that set no errno (without one: where no errno is due)
   when /\A--vec-report=(optimized|missed|all)\z/ then vec_report = x
   when "-ffunction-sections" then fsections = 1   # a section per function, per object: the last of the two forms wins
@@ -720,6 +724,11 @@ end
 # (scripts/pathb-dump.rb's message, before tools/pathb-cg is built for nothing)
 if ENV["PATHB_IR"].to_s.empty? && !LTO[:ir] && !File.executable?(ENV["PATHB_CPFE"].to_s.empty? ? File.join(ROOT, "build", "pathb", "cmake", "bin", "cpfe") : ENV["PATHB_CPFE"])
   die("pathb-dump: harness not built; run scripts/setup-pathb.sh")
+end
+
+if fe_preprocess == 1
+  omp_opt = openmp == 1 ? ["--openmp"] : []
+  exit tmo_status(timeout_s, *dump_cmd, "--preprocess", *omp_opt, *dump_opts, *opts, src)
 end
 
 # --create-pch=FILE (or NFCXX_PATHB_CREATE_PCH from scripts/nfcxx-pch.rb): front-end only, no IR lowering, borrowck, or codegen.
@@ -964,13 +973,17 @@ irpasses = nil
 raw = 0
 # -flto=thin: the unit has copies of other units' functions for the inliner (scripts/pathb-lto-thin.rb), which go after it
 thin_drop = LTO[:ir] && File.size?("#{LTO[:ir]}.imported") ? "--drop-imported=#{LTO[:ir]}.imported" : nil
+# PATHB_DROP_LIST=FILE: functions another unit defines, one name a line: inlined here as usual, then dropped, as thin LTO's copies are
+# (scripts/shared-instantiation.rb, the cost of a cross-file claim table)
+thin_drop ||= "--drop-imported=#{ENV["PATHB_DROP_LIST"]}" if File.size?(ENV["PATHB_DROP_LIST"].to_s)
 if thin_drop && (passes.empty? || passes == "none" || passes == "off")
   # no passes: the copies go all the same
   plain_ir = File.join(tmp, "#{n}.plain.ir")
   if status_of(RUBY, File.join(ROOT, "scripts", "pathb-ir-opt.rb"), thin_drop, ir, out: plain_ir, err: File::NULL).zero?
     FileUtils.mv(plain_ir, ir)
   end
-elsif !passes.empty? && passes != "none" && passes != "off" && ENV["PATHB_IR"].to_s.empty?
+elsif !passes.empty? && passes != "none" && passes != "off" && (ENV["PATHB_IR"].to_s.empty? || ENV["PATHB_IR_PASSES"] == "1")
+  # (PATHB_IR_PASSES=1: a given IR file goes through the passes too, so that scripts/shared-instantiation.rb times the same back end)
   size = File.size(ir)
   if size > ir_opt_max.to_i
     warn("pathb-cc: #{src}: IR is #{size} bytes, over --ir-opt-max: not optimized")
@@ -1076,6 +1089,7 @@ if guard
   ldopt << "--stack-protector=#{guard}"
 end
 ldopt << "--avx2" if avx2 != 0 && vectorize != 0
+ldopt << "--avx512" if avx512 != 0 && vectorize != 0
 math = "--math=lib" if opts.include?("-ffreestanding")
 ldopt << math if math && emitter == "ssa"
 ldopt << vec_report if vec_report && vectorize != 0
@@ -1118,6 +1132,7 @@ if il_only
   ldopt.delete("--vectorize")   # QBE's own pass: nothing in the IL
   ldopt.delete("--vectorize-assoc")
   ldopt.delete("--avx2")
+  ldopt.delete("--avx512")
   ldopt.delete(math)
   ldopt.delete(vec_report)
   ldopt.delete("--null-faults")

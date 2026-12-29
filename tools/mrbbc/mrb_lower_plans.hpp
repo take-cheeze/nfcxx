@@ -2938,13 +2938,19 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
       else f.erase(a);
     } else if (in.op == mrb::OP_LOADNIL) {
       f[a] = kTyNil;
-    } else if (in.op == mrb::OP_LOADSYM || in.op == mrb::OP_GETUPVAR || in.op == mrb::OP_GETGV || in.op == mrb::OP_AREF ||
+    } else if (in.op == mrb::OP_LOADSYM || in.op == mrb::OP_GETUPVAR || in.op == mrb::OP_AREF ||
                in.op == mrb::OP_BLOCK || in.op == mrb::OP_LAMBDA) {
       f.erase(a);  // runs no program code: only the written register changes
       // BLOCK_UPVARS: a register of the body this block is in, as it is while the builtin the block was given to runs it
       if (in.op == mrb::OP_GETUPVAR && g_arrs.on && in.args.at(2) == 0) {
         const auto up = g_arrs.upval.find({&irep, in.args.at(1)});
         if (up != g_arrs.upval.end() && up->second != kTyNone) f[a] = up->second;
+      }
+    } else if (in.op == mrb::OP_GETGV) {
+      f.erase(a);
+      if (in.args.at(1) < irep.syms.size()) {
+        const auto gv = g_global_val_pool.find(sym_at(irep, in.args.at(1), in.pc));
+        if (gv != g_global_val_pool.end() && gv->second != kTyNone) f[a] = gv->second;
       }
     } else if (in.op == mrb::OP_GETIV) {
       f.erase(a);
@@ -4005,9 +4011,54 @@ void class_pools_prepare(Shared &sh, const mrb::Irep &root) {
   g_ivar_pool.clear();
   g_init_ireps.clear();
   g_const_val_pool.clear();
+  g_global_val_pool.clear();
   g_unique_ret_fact.clear();
   g_class_ret_fact.clear();
   if (g_module_mode || sh.direct_disabled || g_self_fact.empty()) return;
+
+  // Global variables set unconditionally at top level (root) before any send could read them, with no conflicting SETGV.
+  // A global read before its top-level assignment (or after any send in root that could call a reader) is excluded.
+  std::set<std::string> root_setgv;
+  {
+    const std::vector<mrb::Insn> rinsns = decode_lowered(root);
+    std::vector<std::pair<std::size_t, std::size_t>> skips;
+    for (const mrb::Insn &in : rinsns) {
+      if (!is_jump_op(in.op)) continue;
+      const std::uint32_t off = (in.op == mrb::OP_JMP || in.op == mrb::OP_JMPUW) ? in.args.at(0) : in.args.at(1);
+      const std::size_t to = jump_target(in, s16(off));
+      if (to > in.pc) skips.push_back({in.pc, to});
+    }
+    for (const mrb::Catch &h : root.catches) {
+      if (h.target > h.begin) skips.push_back({h.begin, h.target});
+    }
+    std::set<std::string> read_before;
+    std::size_t send_count = 0;
+    for (std::size_t i = 0; i < rinsns.size(); ++i) {
+      const mrb::Insn &in = rinsns[i];
+      if (in.op == mrb::OP_GETGV && in.args.at(1) < root.syms.size()) {
+        read_before.insert(sym_at(root, in.args.at(1), in.pc));
+      } else if (is_send(in.op)) {
+        ++send_count;
+      } else if (in.op == mrb::OP_SETGV && in.args.at(1) < root.syms.size()) {
+        const bool only_own_new = send_count == 0 ||
+            (send_count == 1 && i > 0 && (rinsns[i - 1].op == mrb::OP_SEND0 || rinsns[i - 1].op == mrb::OP_SEND) &&
+             rinsns[i - 1].args.at(0) == in.args.at(0) && rinsns[i - 1].args.at(1) < root.syms.size() &&
+             sym_at(root, rinsns[i - 1].args.at(1), rinsns[i - 1].pc) == "new");
+        if (!only_own_new) continue;
+        bool skipped = false;
+        for (const auto &s : skips) {
+          if (s.first < in.pc && in.pc < s.second) { skipped = true; break; }
+        }
+        const std::string gname = sym_at(root, in.args.at(1), in.pc);
+        if (!skipped && read_before.count(gname) == 0) root_setgv.insert(gname);
+      }
+    }
+  }
+  auto special_gvar = [](const std::string &g) {
+    if (g.size() < 2 || g[0] != '$') return true;
+    const unsigned char ch = static_cast<unsigned char>(g[1]);
+    return !((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch == '_');
+  };
 
   bool no_complex = false;
   if (sh.gems != nullptr) {
@@ -4097,6 +4148,8 @@ void class_pools_prepare(Shared &sh, const mrb::Irep &root) {
     // 1. Constant value pools
     std::map<std::string, int> next_consts;
     std::set<std::string> bad_consts;
+    std::map<std::string, int> next_globals;
+    std::set<std::string> bad_globals;
     for (const mrb::Irep *irep : all) {
       if (sh.pruned.count(irep) != 0) continue;
       if (!body_notes(*irep).has(mrb::OP_SETCONST)) continue;  // (BODY_NOTES: its facts are asked at a SETCONST only)
@@ -4104,6 +4157,30 @@ void class_pools_prepare(Shared &sh, const mrb::Irep &root) {
       const TypeFacts tf = type_facts(*irep, insns, no_complex, nullptr, nullptr);
       for (std::size_t i = 0; i < insns.size(); ++i) {
         const mrb::Insn &in = insns[i];
+        if (in.op == mrb::OP_SETGV && in.args.at(1) < irep->syms.size()) {
+          const std::string gname = sym_at(*irep, in.args.at(1), in.pc);
+          if (special_gvar(gname) || root_setgv.count(gname) == 0 || bad_globals.count(gname) != 0) continue;
+          const auto rf = tf[i].find(in.args.at(0));
+          const int vk = rf == tf[i].end() ? static_cast<int>(kTyNone) : rf->second;
+          if (vk == kTyNone || vk == kTyNil || ty_has_nil(vk)) {
+            bad_globals.insert(gname);
+            next_globals.erase(gname);
+            continue;
+          }
+          const auto cur = next_globals.find(gname);
+          if (cur == next_globals.end()) {
+            next_globals[gname] = vk;
+          } else {
+            const int j = ty_join(cur->second, vk);
+            if (j == kTyNone || ty_has_nil(j)) {
+              bad_globals.insert(gname);
+              next_globals.erase(gname);
+            } else {
+              cur->second = j;
+            }
+          }
+          continue;
+        }
         if (in.op != mrb::OP_SETCONST || in.args.at(1) >= irep->syms.size()) continue;
         const std::string cname = sym_at(*irep, in.args.at(1), in.pc);
         if (non_val_consts.count(cname) != 0 || mruby_builtin_name(cname) || bad_consts.count(cname) != 0) continue;
@@ -4276,10 +4353,11 @@ void class_pools_prepare(Shared &sh, const mrb::Irep &root) {
       }
     }
 
-    if (next_consts == g_const_val_pool && next_ivars == g_ivar_pool && next_unique_ret == g_unique_ret_fact &&
-        next_class_ret == g_class_ret_fact)
+    if (next_consts == g_const_val_pool && next_globals == g_global_val_pool && next_ivars == g_ivar_pool &&
+        next_unique_ret == g_unique_ret_fact && next_class_ret == g_class_ret_fact)
       break;
     g_const_val_pool = std::move(next_consts);
+    g_global_val_pool = std::move(next_globals);
     g_ivar_pool = std::move(next_ivars);
     g_unique_ret_fact = std::move(next_unique_ret);
     g_class_ret_fact = std::move(next_class_ret);

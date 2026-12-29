@@ -205,6 +205,7 @@ struct LowerOptions {
   std::string static_const_list;  // --static-const-list=FILE
   std::string sym_map;            // --sym-map=FILE: write "<index>\t<name>" for every entry of mrbbc_symtab (for offline tools under --strip-symtab)
   bool static_const_report = false;  // --static-const-report: the GETCONST sites by how statically they resolve, to stderr
+  bool no_const_final = false;     // --no-const-final: a closed-world program may reassign and remove constants (mrbbc_consts_final)
   bool no_const_rom = false;       // CONST_ROM off: a constant's entry is made on the heap (mrbbc_setconst)
   // --no-inline-calls: a direct-bound call of a straight-line method (CALL_INLINE) is lowered as a call, not inlined into the
   // caller's frame
@@ -220,7 +221,7 @@ struct LowerOptions {
   // --ivar-slot-hints (with --no-ic --sym-ids): an ivar site in a method of a class passes the name's slot in the class's
   // layout (mrbbc_getiv_s): no scan of the layout, for one more argument at each site (flash). Attribute accessors of a class
   // (attr_reader, attr_writer) pass theirs the same way (accessor_slot).
-  bool ivar_slot_hints = false;
+  bool ivar_slot_hints = true;
   // --no-ivar-direct: no IVAR_DIRECT (a body's instance variable sites read the slots of self once a guard at its entry has
   // found self's class in the family of the body's class): every site takes its inline cache
   bool no_ivar_direct = false;

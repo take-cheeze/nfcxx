@@ -7,6 +7,7 @@ import math
 import numpy as np
 
 from vision_filters_key import libm
+from vision_swscale import blurred
 
 f32, f64 = np.float32, np.float64
 _BAYER = np.array([[0, 48, 12, 60, 3, 51, 15, 63], [32, 16, 44, 28, 35, 19, 47, 31], [8, 56, 4, 52, 11, 59, 7, 55], [40, 24, 36, 20, 43, 27, 39, 23],
@@ -64,6 +65,110 @@ def _pp7(g, planes, a):
         total = c if total is None else g.add(total, c)
     dither = g.plane(_BAYER[np.arange(v.h)[:, None] % 8, np.arange(v.w) % 8])
     return [g.clamp(g.shr(g.add(g.shr(g.add(total, 1 << 11), 12), dither), 6))]
+
+
+def gaussian(radius, quality):
+    """sws_getGaussianVec: a normalized Gauss curve of standard deviation radius."""
+    n = int(radius * quality + 0.5) | 1
+    middle = (n - 1) * 0.5
+    c = [libm("exp")(-(i - middle) * (i - middle) / (2 * radius * radius)) / math.sqrt(2 * radius * math.pi) for i in range(n)]
+    total = 0.0
+    for v in c:
+        total += v
+    return [v * (1.0 / total) for v in c]
+
+
+def _room(v, n, name):
+    if min(v.size) < n:
+        raise ValueError(f"{name}: a plane of {v.w}x{v.h} for a filter of {n} weights")
+
+
+def _smartblur(g, planes, a):
+    """vf_smartblur.c: a Gauss blur by swscale, and where it changes a pixel by more than the threshold, less of that."""
+    v, strength, t = planes[0], float(f32(a["strength"])), a["threshold"]
+    vec = [c * strength for c in gaussian(float(f32(a["radius"])), 3.0)]
+    vec[len(vec) // 2] += 1.0 - strength
+    _room(v, len(vec), "smartblur")
+    out = blurred(g, v, vec)
+    if not t:
+        return [out]
+    diff = g.sub(v, out)
+    if t > 0:
+        up = g.where("Greater", diff, 2 * t, v, g.where("Greater", diff, t, g.add(v, -t), out))
+        down = g.where("Greater", diff, -2 * t - 1, g.where("Greater", diff, -t - 1, out, g.add(v, t)), v)
+    else:  # t < 0: the first test of each branch is what decides most
+        up = g.where("Greater", diff, -t, g.where("Greater", diff, -2 * t, out, g.add(out, -t)), v)
+        down = g.where("Greater", diff, t - 1, v, g.where("Greater", diff, 2 * t - 1, g.add(out, t), out))
+    return [g.clamp(g.where("Greater", diff, 0, up, down))]
+
+
+def _sab(g, planes, a):
+    """vf_sab.c: the mean of a square around each pixel, weighted by the distance and by how alike a blurred picture is there."""
+    v = planes[0]
+    radius, pre, strength = (float(f32(a[k])) for k in ("radius", "pre", "strength"))
+    n = int(radius * 3.0 + 0.5) | 1
+    ahead = gaussian(pre, 3.0)
+    _room(v, max(n, len(ahead)), "sab")
+    blur = blurred(g, v, ahead)
+    colour = gaussian(strength, 5.0)
+    table = []
+    for i in range(512):
+        k = i - 256 + len(colour) // 2
+        d = colour[k] if 0 <= k < len(colour) else 0.0
+        table.append(int(d / colour[len(colour) // 2] * (1 << 12) + 0.5))
+    near = gaussian(radius, 3.0)
+
+    def around(size, o):
+        at = np.abs(np.arange(size) + o - n // 2)
+        return np.where(at > size - 1, 2 * (size - 1) - at, at)
+    rows = [(g.pick(v, 2, around(v.h, j)), g.pick(blur, 2, around(v.h, j))) for j in range(n)]
+    total, div = None, None
+    for j in range(n):
+        for i in range(n):
+            weight = int(near[i] * near[j] * (1 << 10) + 0.5)
+            if not weight:
+                continue
+            q, alike = (g.pick(p, 3, around(v.w, i)) for p in rows[j])
+            factor = g.mul(g.table(table, g.add(g.sub(blur, alike), 256)), weight)
+            term = g.mul(q, factor)
+            total = term if total is None else g.add(total, term)
+            div = factor if div is None else g.add(div, factor)
+    div = g.clamp(div, 1, div.hi)
+    return [g.over(g.add(total, g.shr(div, 1)), div, 255)]
+
+
+def _removelogo(g, planes, a):
+    """vf_removelogo.c: each pixel of the logo is the mean of the pixels outside of it in a circle around it."""
+    v = planes[0]
+    depth = np.asarray(a["depth"], np.int64).reshape(v.h, v.w)
+    ys, xs = np.nonzero(depth)
+    if not len(ys):
+        return [v]
+    r = depth[ys, xs]
+    most = int(r.max())
+    k = (2 * most + 1) ** 2
+    if len(ys) * k > 3 << 22:
+        raise ValueError(f"removelogo: {len(ys)} pixels of the logo, up to {most} from its edge")
+    at, used = np.zeros((len(ys), k), np.int64), np.zeros((len(ys), k), np.int64)
+    for n, (y, x, m) in enumerate(zip(ys, xs, r)):
+        x0, y0, x1, y1 = max(0, x - m), max(0, y - m), min(v.w - 1, x + m), min(v.h - 1, y + m)
+        j, i = np.mgrid[y0:y1 + 1, x0:x1 + 1]
+        # the circle is placed where the square begins, not at the pixel
+        keep = ((i - x0 - m) ** 2 + (j - y0 - m) ** 2 <= m * m) & (depth[j, i] == 0)
+        got = (j * v.w + i)[keep]
+        at[n, :len(got)] = got
+        used[n, :len(got)] = 1
+    wide = max(1, int(used.sum(1).max()))
+    at, used = at[:, :wide], used[:, :wide]
+    ones = (np.arange(wide)[None], np.ones((1, wide), int))
+    total = g.fir(g.mul(g.taken(v, g.plane(at)), g.plane(used)), 3, *ones)
+    count = used.sum(1)
+    count_of = g.rows(np.maximum(count, 1), 1)
+    means = g.over(g.add(total, g.rows(count // 2, 1)), count_of, 255)
+    means = g.where("Greater", g.rows(count, 1), 0, means, 255)
+    rank = np.zeros((v.h, v.w), int)
+    rank[ys, xs] = np.arange(len(ys))
+    return [g.where("Greater", g.plane(depth), 0, g.taken(means, g.plane(rank)), v)]
 
 
 def _nlmeans(g, planes, a):
@@ -271,6 +376,9 @@ def _owdenoise(g, planes, a):
 WRITTEN = {
     "bitplanenoise": (("bit",), _bitplanenoise),
     "pp7": (("qp", "mode"), _pp7),
+    "smartblur": (("radius", "strength", "threshold"), _smartblur),
+    "sab": (("radius", "pre", "strength"), _sab),
+    "removelogo": (("depth",), _removelogo),
     "nlmeans": (("h", "patch", "reach"), _nlmeans),
     "vaguedenoiser": (("threshold", "method", "steps", "percent"), _vaguedenoiser),
     "owdenoise": (("depth", "strength"), _owdenoise),
