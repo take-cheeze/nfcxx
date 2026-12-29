@@ -1506,6 +1506,19 @@ if { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ const_rom_strings_core == $MRBBC_LOWER
   fi
 fi
 
+# SPLAT_COUNTS under const_rom_strings_kept: a builtin called with a splat (`K.first(*n)`) gives the constant's Strings out as
+# the call written with its arguments does. In lower/const_rom_strings_splat_first.rb one constant is static (KEPT, only read
+# through such calls); K and L, whose Strings are changed through one, are not (the test's output shows the changes).
+if { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ const_rom_strings_splat_first == $MRBBC_LOWER_ONLY ]]; } && [ "$VALUE" = 8 ] && [ "$TARGET" = host ]; then
+  mrbc -o "$work/crsf.rite" "$dir/const_rom_strings_splat_first.rb" > /dev/null 2>&1
+  "$work/lower" --value="$VALUE" "$work/crsf.rite" > "$work/crsf.ir" 2> /dev/null
+  kept=$(crs_static "$work/crsf.ir")
+  if [ "$kept" != 1 ] || [ ! -s "$work/crsf.ir" ]; then
+    echo "FAIL const_rom_strings_splat_first: $kept constants are static objects (1 expected: KEPT)"
+    fail=1
+  fi
+fi
+
 # MIXIN_ONLY: prepend, extend and a block class_eval leave the self calls of a name with one def bound direct (kept and near of
 # lower/direct_mixin_sole.rb, which runs the breaking cases too); a computed send with an argument under --no-static-mixins
 # may remove or alias, so then nothing binds.

@@ -756,6 +756,61 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     throw Refused("refused: " + std::string(in.name) + " of method '" + name + "' " + why + " (pc " +
                   std::to_string(in.pc) + ")");
   };
+  // SPLAT_COUNTS: a builtin's call with a splat that no form below takes (`a.first(*n)`, `s.center(*args)`): the call of each
+  // count from none to four, chosen by the Array's length at run time. mrbbc_splat_spread puts the elements in R[a+1] and
+  // the registers after it, which are the call's own (the frame keeps kRegSlack past the irep's); a count whose form is
+  // refused, or one past four, is mrbbc_send_fail's NotImplementedError when it runs. False (the refusal stands) when no
+  // count has a form or the registers do not reach.
+  auto splat_counts = [&]() {
+    static int depth = 0;
+    const unsigned regs = c.regmap != nullptr ? static_cast<unsigned>(c.regmap->size()) : c.nregs;
+    if (depth != 0 || n != 15 || k != 0 || has_blk || g_module_mode || sh.defined.count(name) != 0 || !core_method_name(name) ||
+        a + 3 >= regs)
+      return false;
+    const std::string fail = "(eval (call void &\"mrbbc_send_fail\" " + c.reg(a) + " " + sym_cstr(sh, name) + " (const int 0)))";
+    if (c.vrest_x != 0 && a + 1 == c.vrest_x) {
+      // a rest parameter that is not made: R[a+1] is its count. This text does not take it through vrest_call_args, so
+      // the call is lowered again with the Array made (vrest_send_ok), and this is dropped
+      c.line(fail);
+      return true;
+    }
+    const unsigned most = std::min(4u, regs - (a + 3));
+    std::vector<std::string> forms(most + 1);
+    std::vector<bool> has(most + 1, false);
+    bool any = false;
+    IrText saved;
+    std::swap(c.body, saved);
+    ++depth;
+    for (unsigned i = 0; i <= most; ++i) {
+      c.body.take();
+      try {
+        lower_send(c, sh, in, name, a, i, 0, false, mode, sfx + "s" + std::to_string(i), false);
+        forms[i] = c.body.take();
+        // (a count outside the builtin's arity is its ArgumentError, which is a form, but alone it shows no builtin)
+        has[i] = true;
+        any = any || forms[i].find("mrbbc_arity_fail") == std::string::npos;
+      } catch (const Refused &) {
+        has[i] = false;
+      }
+    }
+    --depth;
+    std::swap(c.body, saved);
+    if (!any) return false;
+    const std::string cnt = c.fresh();
+    c.line("(let " + cnt + " long (call long &\"mrbbc_splat_spread\" " + c.reg(a + 1) + " (const long " + num(most) + ")))");
+    for (unsigned i = 0; i <= most; ++i) {
+      const std::string is = c.fresh();
+      c.line("(let " + is + " bool (eq long " + cnt + " (const long " + num(i) + ")))");
+      c.line("(if " + is + " (then");
+      if (has[i]) c.body << forms[i];
+      else c.line(fail);
+      c.line(") (else");
+    }
+    c.line(fail);
+    for (unsigned i = 0; i <= most; ++i) c.line("))");
+    emit_unwind_check(c);
+    return true;
+  };
   if (c.typed_pc == in.pc && mode == SendMode::kDirect && !has_blk) {
     if (c.typed_guard.empty()) {
       emit_typed_direct(c, in, a);
@@ -1716,8 +1771,10 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
              std::getenv("MRBBC_LOWER_UNKNOWN_SENDS") == nullptr &&
              // a __core__ call of a form no builtin entry has (min(n) { }): the runtime's by name, or its NoMethodError
              // (nor of a core method that only the prelude has: its __super__ method, found at run time)
-             !g_in_core_call && name.rfind("__super__", 0) != 0 && core_super_name(sh, name).empty())
+             !g_in_core_call && name.rfind("__super__", 0) != 0 && core_super_name(sh, name).empty()) {
+      if (splat_counts()) return;
       refuse(has_blk ? "with a block is not lowered yet" : "is not lowered yet");
+    }
     dispatch = true;
   }
   // a builtin call of a name the program does not define never looks at the program's methods: no run-time accessor may
@@ -1730,8 +1787,10 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // (the child process calls take a splat's elements as their arguments, its keyword hash as their options)
   if (!dispatch && n == 15 && row == nullptr && send_more != kXUnshiftSplat && !splat_more && !is_new && !include_call && !proc_send &&
       core_more < 0 && !bind_call_n && !(core_extra == kCxRegexpUnion && n == 15) &&
-      !(mode == SendMode::kSelf && (name == "puts" || name == "print" || name == "warn")))
+      !(mode == SendMode::kSelf && (name == "puts" || name == "print" || name == "warn"))) {
+    if (splat_counts()) return;
     refuse("with a splat of arguments is not lowered yet");
+  }
   if (!dispatch && !is_new && n == 15 && k != 0 && !proc_send && !bind_call_n && !core_kw && core_more != kCmException) refuse("with a splat and keyword arguments is not lowered yet");
 
   const std::string pc = std::to_string(in.pc) + sfx;
