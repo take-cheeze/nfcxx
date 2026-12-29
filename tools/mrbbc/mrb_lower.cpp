@@ -40,6 +40,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <chrono>
 #include <climits>
 #include <cctype>
@@ -67,6 +68,7 @@ namespace mrbbc {
 
 namespace {
 
+#include "mrb_lower_irtext.hpp"
 #include "mrb_lower_regfacts.hpp"
 
 // Tags and operator numbers of the runtime (tests/mrbbc/runtime/mrbrt.h; the string, array, symbol and block tags are
@@ -515,7 +517,7 @@ struct Shared {
   std::vector<RomObj> rom_objs;
   int rom_consts_ok = -1;  // ROM_LIT: whether no constant changes but by its definition (rom_consts_stable), -1 not known yet
   std::map<std::string, std::pair<const mrb::Irep *, std::size_t>> rom_def_at;  // ROM_LIT: a constant's one SETCONST
-  std::ostringstream data;                       // (data ...) items, written before the functions
+  IrText data;                       // (data ...) items, written before the functions
   std::map<std::string, std::string> symbols;    // symbol name -> the data item holding its name
   std::map<std::string, int> sym_ids;            // LowerOptions::sym_ids: a name -> its number of first use (sym_arg)
   std::vector<std::string> sym_id_items;          // the data items by number of first use
@@ -1182,7 +1184,7 @@ struct Ctx {
   bool spec_fargs_taken = false;
   std::map<unsigned, std::string> spec_leave;
   std::set<unsigned> spec_boxed;
-  std::ostringstream body;
+  IrText body;
   std::vector<std::pair<std::string, std::size_t>> slots;
   // slots of the function that the collector does not read, by name and size (iter_inline's disp, pblk's block records)
   std::vector<std::pair<std::string, std::size_t>> raw_slots;
@@ -3386,7 +3388,7 @@ std::string def_rom_chain(const Shared &sh, const mrb::Irep &irep, int how) {
   const auto lx = sh.lexical.find(&irep);
   const std::string scope = lx == sh.lexical.end() ? std::string() : lx->second;
   if (how == 3 || scope.empty()) {
-    std::ostringstream k;
+    std::ostringstream k;  // (a key only: an address has no IrText form)
     k << "#" << static_cast<const void *>(&irep);
     return k.str();
   }
@@ -3655,13 +3657,13 @@ std::vector<long> const_rom_objects(Shared &sh) {
     return V == 4 ? static_cast<long long>(static_cast<std::int32_t>(static_cast<std::uint32_t>(w))) : static_cast<long long>(w);
   };
   // a record: the header's tail (size, kind, flags marked (1), frozen (2) and stack (0x20), a stuck count), then the items
-  auto record = [&](std::ostringstream &g, const std::string &name, long size, long payload, int kind, bool frozen) {
+  auto record = [&](IrText &g, const std::string &name, long size, long payload, int kind, bool frozen) {
     g << "(global \"" << name << "\" (const (array " << size << " char)) " << size << " 8 (static) (init"
       << " (scalar 0 int (const int " << payload << ")) (scalar 4 unsigned_char (const unsigned_char " << kind << "))"
       << " (scalar 5 unsigned_char (const unsigned_char " << (frozen ? 35 : 33) << ")) (scalar 6 short (const short -512))";
   };
   auto str_record = [&](const std::string &name, const std::string &bytes, bool frozen) {
-    std::ostringstream g;
+    IrText g;
     const long n = static_cast<long>(bytes.size());
     bool ascii = true;
     for (unsigned char ch : bytes) ascii = ascii && ch < 0x80;
@@ -3691,7 +3693,7 @@ std::vector<long> const_rom_objects(Shared &sh) {
       continue;
     }
     const long head = obj.kind == 0 ? a_size : h_size, body = static_cast<long>(obj.items.size()) * V;
-    std::ostringstream g;
+    IrText g;
     auto scalar = [&](long off, const std::string &ty, long long v) {
       g << " (scalar " << 8 + off << " " << ty << " (const " << ty << " " << v << "))";
     };
@@ -3760,7 +3762,7 @@ void const_rom_data(Shared &sh, const mrb::Irep &root) {
     next[i] = ch->second.first < 0 ? -1 : ch->second.first;
     ch->second.first = static_cast<long>(i);
   }
-  std::ostringstream g;
+  IrText g;
   g << "(global \"mrbbc_crom\" (const (array " << n * stride << " char)) " << n * stride << " " << std::max(L, V)
     << " (static) (init";
   const std::string lty = "long", vty = V == 4 ? "int" : "long_long";
@@ -3784,7 +3786,7 @@ void const_rom_data(Shared &sh, const mrb::Irep &root) {
   g << "))\n";
   const std::vector<long> layout = const_rom_objects(sh);
   sh.data << g.str();
-  std::ostringstream lt;
+  IrText lt;
   lt << "(global \"mrbbc_cobj_layout\" (const (array " << layout.size() * L << " char)) " << layout.size() * L << " " << L
      << " (static) (init";
   for (std::size_t i = 0; i < layout.size(); ++i) lt << " (scalar " << i * L << " long (const long " << layout[i] << "))";
@@ -4066,7 +4068,7 @@ void def_rom_data(Shared &sh, const mrb::Irep &root, bool names_null) {
     std::size_t split = 0;
     while (split < g.vis.size() && g.vis[split] == g.vis[0]) ++split;
     if (split == g.vis.size()) split = 0;
-    std::ostringstream o;
+    IrText o;
     o << "(global \"" << node << "\" (const (array " << size << " char)) " << size << " 8 (static) (init"
       << " (scalar 0 int (const int " << 3 * P + 8 << ")) (scalar 4 unsigned_char (const unsigned_char 19))"
       << " (scalar 5 unsigned_char (const unsigned_char 33)) (scalar 6 short (const short -512))";
@@ -4119,7 +4121,7 @@ std::string gem_name_table(Shared &sh, const std::string &prefix, const std::vec
   if (names.empty()) return "";
   const std::string item = prefix + std::to_string(sh.serial++);
   const std::size_t pb = static_cast<std::size_t>(g_pointer_bytes);
-  std::ostringstream t;
+  IrText t;
   t << "(global \"" << item << "\" (const (array " << names.size() << " (ptr char))) " << names.size() * pb << " " << pb
     << " (static) (init";
   for (std::size_t i = 0; i < names.size(); ++i) t << " (addr " << i * pb << " (ptr char) @\"" << symbol_data(sh, names[i]) << "\" 0)";
@@ -8181,7 +8183,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   // mrbbc_user_call(id, ret, argv, blk, argc): the runtime calls the program's method number id (an operator, to_s or inspect
   // of an instance of a program class, found on the receiver's class by mrbbc_find_send's rule). One branch per method.
   {
-    std::ostringstream uc;
+    IrText uc;
     uc << "(function \"mrbbc_user_call\" (ret void) (params (param %0 \"id\" int)"
        << " (param %1 \"ret\" (ptr (struct \"MV\"))) (param %2 \"argv\" (ptr (struct \"MV\")))"
        << " (param %3 \"blk\" (ptr (struct \"MV\"))) (param %4 \"argc\" long))\n";
@@ -8228,7 +8230,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
 
   // One block dispatch entry for runtime iterators and OP_BLKCALL. The runtime roots the block and argument vector.
   {
-    std::ostringstream bc;
+    IrText bc;
     bc << "(function \"mrbbc_user_yield\" (ret void) (params (param %0 \"ret\" (ptr (struct \"MV\")))"
        << " (param %1 \"blk\" (ptr (const (struct \"MV\")))) (param %2 \"argv\" (ptr (struct \"MV\")))"
        << " (param %3 \"argc\" long))\n"
@@ -8271,7 +8273,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   // methods with keyword arguments (the World passes those here).
   if (g_module_mode) sh.user_call_kw = true;
   if (sh.user_call_kw) {
-    std::ostringstream uc;
+    IrText uc;
     uc << "(function \"mrbbc_user_call_kw\" (ret void) (params (param %0 \"id\" int)"
        << " (param %1 \"ret\" (ptr (struct \"MV\"))) (param %2 \"argv\" (ptr (struct \"MV\")))"
        << " (param %3 \"blk\" (ptr (struct \"MV\"))) (param %4 \"argc\" long) (param %5 \"kw\" long))\n";
@@ -8303,7 +8305,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
     sh.functions += uc.str();
   }
   if (sh.shared_init) {
-    std::ostringstream out;
+    IrText out;
     out << "(function \"mrbbc_shared_init\" (ret int)"
         << " (params (param %0 \"ret\" (ptr (struct \"MV\"))) (param %1 \"argv\" (ptr (struct \"MV\")))"
         << " (param %2 \"argc\" long) (param %3 \"kw\" long))\n"
@@ -8332,7 +8334,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   const std::string fc_sym_ty = sym_send_fn("") == "_i" ? "int" : "(ptr (const char))";
   if (sh.find_and_call || sh.find_and_call_nb) {
     // what the finder word asks for when no method is found: nothing, or one of the raises
-    std::ostringstream fc;
+    IrText fc;
     fc << "(function \"mrbbc_find_fail\" (ret void) (params (param %0 \"finder\" long)"
        << " (param %1 \"dst\" (ptr (struct \"MV\"))) (param %2 \"sym\" " << fc_sym_ty << "))\n"
        << "  (let %14 long (and long %0 (const long 6)))\n"
@@ -8346,7 +8348,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
     sh.functions += fc.str();
   }
   if (sh.find_and_call) {
-    std::ostringstream fc;
+    IrText fc;
     fc << "(function \"mrbbc_find_and_call\" (ret int) (params (param %0 \"finder\" long)"
        << " (param %1 \"self\" (ptr (struct \"MV\"))) (param %2 \"dst\" (ptr (struct \"MV\")))"
        << " (param %3 \"argv\" (ptr (struct \"MV\"))) (param %4 \"blk\" (ptr (struct \"MV\")))"
@@ -8366,7 +8368,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   if (sh.find_and_call_guard || sh.loaded_used) sh.data << "(global \"mrbbc_loaded\" (array 1 char) 1 1 (static) (init (zero 0 1)))\n";
   if (sh.find_and_call_guard) {
     // the guarded sends' one body (guard_call): the row's method, or the shared find-and-call
-    std::ostringstream fc;
+    IrText fc;
     const std::size_t pb = static_cast<std::size_t>(g_pointer_bytes);
     fc << "(function \"mrbbc_find_and_call_guard\" (ret int) (params (param %0 \"at\" long)"
        << " (param %1 \"self\" (ptr (struct \"MV\"))) (param %2 \"dst\" (ptr (struct \"MV\"))))\n"
@@ -8407,7 +8409,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
     sh.data << "))\n";
   }
   if (sh.find_and_call_nb) {
-    std::ostringstream fc;
+    IrText fc;
     fc << "(function \"mrbbc_find_and_call_nb\" (ret int) (params (param %0 \"meta\" long)"
        << " (param %1 \"self\" (ptr (struct \"MV\"))) (param %2 \"dst\" (ptr (struct \"MV\")))"
        << " (param %3 \"argv\" (ptr (struct \"MV\"))) (param %4 \"sym\" " << fc_sym_ty << "))\n"
@@ -8454,7 +8456,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
     sh.functions += fc.str();
   }
   if (sh.find_and_call_nb4) {
-    std::ostringstream fc;
+    IrText fc;
     fc << "(function \"mrbbc_find_and_call_nb4\" (ret int) (params (param %0 \"meta\" long)"
        << " (param %1 \"self\" (ptr (struct \"MV\"))) (param %2 \"dst\" (ptr (struct \"MV\")))"
        << " (param %3 \"sym\" " << fc_sym_ty << "))\n"
@@ -8464,7 +8466,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   }
   for (const auto &fn : sh.iter_site_fns) sh.functions += fn.second;
   if (sh.find_and_call_blk) {
-    std::ostringstream fc;
+    IrText fc;
     fc << "(function \"mrbbc_find_and_call_blk\" (ret int) (params (param %0 \"meta\" long)"
        << " (param %1 \"self\" (ptr (struct \"MV\"))) (param %2 \"dst\" (ptr (struct \"MV\")))"
        << " (param %3 \"argv\" (ptr (struct \"MV\"))) (param %4 \"blk\" (ptr (struct \"MV\")))"
@@ -8608,7 +8610,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
     }
   }
   if (std::getenv("MRBBC_FLOW_STATS") != nullptr) std::fprintf(stderr, "call_inline: %ld calls inlined\n", g_inline_sites);
-  std::ostringstream out;
+  IrText out;
   out << "(ir-module \"" << source_name
       << "\" (layout (short 2) (int 4) (long " << g_pointer_bytes << ") (long_long 8) (pointer " << g_pointer_bytes
       << ") (float 4) (double 8) (long_double " << (g_pointer_bytes == 8 ? 16 : 8) << ")))\n";

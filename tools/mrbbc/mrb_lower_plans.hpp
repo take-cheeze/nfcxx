@@ -633,7 +633,7 @@ std::string token_at(const std::string &s, std::size_t at) {
 std::string rc_overwrites(Ctx &c, const std::string &text) {
   if (!g_rc_counts || g_value_bytes == 16) return text;
   std::istringstream in(text);
-  std::ostringstream out;
+  IrText out;
   std::string line, base;
   long regbytes = 0;
   bool on = false;
@@ -761,7 +761,7 @@ std::size_t slot_values(const Ctx &c) {
 // which it takes), own, clo, error and saved_error; gc_top becomes the record.
 // take_alias false is mrbbc_gc_enter's record (a block's frame): no alias owner, and the pending one left as it is.
 std::string frame_link_ir(Ctx &c, unsigned long n, bool take_alias = true) {
-  std::ostringstream o;
+  IrText o;
   const long P = g_pointer_bytes;
   auto field = [&](int k) {
     const std::string f = c.fresh();
@@ -962,7 +962,7 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
     where["$\"" + s.first + "\""] = off;
     off += s.second;
   }
-  std::ostringstream out;
+  IrText out;
   // a multi_ret method takes the caller's request first, before anything can raise or call (and clears it)
   if (c.kind == Kind::Method && !c.mret.empty() && region_data.empty()) {
     out << "  (let " << c.mret << " long (call long &\"mrbbc_mret_take\"))\n";
@@ -2172,7 +2172,7 @@ void emit_iter_inline(Ctx &c, Shared &sh, const IterSite &s, unsigned a, std::si
     const bool drops = pvf_ret(sh, *s.body) && pvf_drops(s.kind);
     const int desc = s.kind | (s.pairs2 ? kItPairs2 : 0) | (s.nargs != 0 ? kItArgs : 0) | (drops ? kItDrops : 0);
     const int block = number_of(sh.block_ids, *s.body, "block");
-    std::ostringstream outer;
+    IrText outer;
     std::swap(c.body, outer);
     slow();
     std::swap(c.body, outer);
@@ -3437,7 +3437,7 @@ std::string fe_function(Shared &sh, int m, unsigned n) {
     const std::string text = fast_body(fc, n, true, "(return (const long 8))", "%" + std::to_string(n + 1), writes);
     if (!text.empty()) {
       name = "mrb_m" + std::to_string(m) + "_fe";
-      std::ostringstream f;
+      IrText f;
       f << "(function \"" << name << "\" (ret long) (params";
       for (unsigned i = 0; i <= n; ++i) f << " (param %" << i << " \"a" << i << "\" long)";
       if (writes) {
@@ -3470,7 +3470,7 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
   if (const auto mn = sh.method_names.find(&irep); mn != sh.method_names.end() && mn->second == "initialize") return {};
   // required parameters only: a block parameter (&b) is a register that ENTER fills
   if (insns[0].args.at(0) != static_cast<std::uint32_t>(req << 18)) return {};
-  std::ostringstream o;
+  IrText o;
   auto fresh = [&] { return c.fresh(); };
   std::vector<std::string> names;  // the registers: a temporary each
   for (std::uint32_t r = 0; r < irep.nregs; ++r) names.push_back(fresh());
@@ -4046,7 +4046,7 @@ std::string fast_entry_ir(Ctx &c, unsigned long req, const std::string &bail, bo
   const std::string text = fast_body(c, req, false, "(goto " + undo + ")", logp, writes);
   g_fe_counted = false;
   if (text.empty()) return {};
-  std::ostringstream o;
+  IrText o;
   if (writes) {
     c.raw_slots.emplace_back("felog", 8 + 16 * kFeLog);
     o << "  (let " << logp << " " << P << " (offset $\"felog\" 0))\n";

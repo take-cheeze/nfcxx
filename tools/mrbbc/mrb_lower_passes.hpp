@@ -1975,7 +1975,7 @@ void emit_block_site(Ctx &c, const std::string &dst, std::size_t next_pc, const 
   // mrbbc_block_site (or call, which ends with it): 1 for the break it took, -2 for another pending exit, which the unwind
   // exit takes
   const std::string s = c.fresh(), b = c.fresh(), p = c.fresh();
-  std::ostringstream outer;
+  IrText outer;
   std::swap(c.body, outer);
   c.line("(let " + s + " int " + (call.empty() ? "(call int &\"mrbbc_block_site\" " + dst + " $\"frame\")" : call) + ")");
   c.line("(let " + b + " bool (eq int " + s + " (const int 1)))");

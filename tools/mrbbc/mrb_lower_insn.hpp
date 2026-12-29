@@ -7494,7 +7494,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       for (std::size_t at = body.find(from); at != std::string::npos; at = body.find(from, at + to.size())) body.replace(at, from.size(), to);
     }
   }
-  std::ostringstream fn;
+  IrText fn;
   fn << "(function \"" << fname << "\" (ret " << (kind == Kind::Method ? "int" : "void") << ") (params (param %0 \"ret\" (ptr (struct \"MV\")))";
   if (kind == Kind::Method) {
     fn << kMethodParams;
@@ -7537,7 +7537,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     // The region's function: the record's words (the frame pointer at 16, ret at 24, argv at 32, blk at 40, argc at 48,
     // kw at 56) become %0..%4 and the frame's registers, then the region's code runs with its own GC record and slots.
     Ctx &rc = *r->ctx;
-    std::ostringstream pre;
+    IrText pre;
     const std::string fpv = rc.fresh();  // this region function's register frame, named in its own context
     const std::string fpp = rc.fresh();
     pre << "  (let " << fpp << " (ptr (ptr unsigned_char)) (offset " << kData << " 16))\n";
@@ -7572,7 +7572,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           << "))\n";
     }
     const std::size_t region_values = slot_values(rc);
-    std::ostringstream rfn;
+    IrText rfn;
     rfn << "(function \"" << r->fn << "\" (ret void) (params (param " << kData << " \"data\" (ptr unsigned_char)))\n";
     rfn << "  (slot \"frame\" (struct \"MV\") " << kV() * std::max<std::size_t>(region_values, 1) << " " << kAlign() << ")\n";
     rfn << "  (slot \"gcf\" (struct \"MV\") @@GCF@@ " << g_pointer_bytes << ")\n";
@@ -7646,7 +7646,7 @@ void lower_accessor(Shared &sh, int id) {
   long slot = accessor_slot(sh, id);  // (--ivar-slot-hints: mrbbc_getiv_s and mrbbc_setiv_s check the receiver's layout)
   if (slot < 0 && g_no_ic && g_accessor_slot_hints) slot = module_slot_hint(sh, module_of_accessor(sh, id), acc.first);  // IVAR_MODULE
   const std::string hint = slot >= 0 ? " (const int " + std::to_string(slot) + ")" : std::string();
-  std::ostringstream fn;
+  IrText fn;
   fn << "(function \"mrb_m" << id << "\" (ret int) (params (param %0 \"ret\" (ptr (struct \"MV\")))"
      << kMethodParams << ")\n";
   const std::string whole = attr_fn(sh, id);
@@ -7678,7 +7678,7 @@ void lower_accessor(Shared &sh, int id) {
 // The function of the run-time reader or writer (Shared::dyn_reader, dyn_writer), with a method's parameters: the lookup that
 // chose it gave the runtime the accessor's instance variable, which mrbbc_dyn_attr_call reads or sets (see lower_accessor).
 void lower_dyn_accessor(Shared &sh, int id, bool writer) {
-  std::ostringstream fn;
+  IrText fn;
   fn << "(function \"mrb_m" << id << "\" (ret int) (params (param %0 \"ret\" (ptr (struct \"MV\")))"
      << kMethodParams << ")\n";
   fn << "  (eval (call void &\"mrbbc_method_frame\" (const long 0)))\n";
@@ -7690,7 +7690,7 @@ void lower_dyn_accessor(Shared &sh, int id, bool writer) {
 // The function of the define_method body (Shared::dm_id), with a method's parameters: the lookup that chose it gave the runtime
 // the block of the method, which mrbbc_dm_call runs with the receiver as self (see mrbbc_define_method).
 void lower_dm_body(Shared &sh, int id) {
-  std::ostringstream fn;
+  IrText fn;
   fn << "(function \"mrb_m" << id << "\" (ret int) (params (param %0 \"ret\" (ptr (struct \"MV\")))"
      << kMethodParams << ")\n";
   fn << "  (eval (call void &\"mrbbc_method_frame\" (const long 0)))\n";
@@ -7729,7 +7729,7 @@ void emit_entry_points(Shared &sh, const LowerOptions &options) {
     if (slash != std::string::npos && entry.substr(slash + 1) != std::to_string(params.req))
       throw Refused("refused: entry point '" + entry + "' has " + std::to_string(params.req) + " arguments");
     const std::string argc = "(const long " + std::to_string(params.req) + ")";
-    std::ostringstream out;
+    IrText out;
     out << "(function \"" << symbol << "\" (ret void)"
         << " (params (param %0 \"ret\" (ptr (struct \"MV\"))) (param %1 \"argv\" (ptr (struct \"MV\")))"
         << " (param %2 \"blk\" (ptr (struct \"MV\"))))\n"
@@ -7757,7 +7757,7 @@ void emit_i64_exports(Shared &sh, const LowerOptions &options) {
       if (!fast_params(p) || p.req != arity)
         throw Refused("refused: i64 export '" + name + "' needs a fixed required-argument signature");
     }
-    std::ostringstream out;
+    IrText out;
     out << "(function \"mrbbc_i64_" << name << "\" (ret long_long) (params";
     for (long i = 0; i < arity; i++) out << " (param %" << i << " \"a" << i << "\" long_long)";
     out << ")\n  (slot \"boxed\" (struct \"MV\") " << (arity + 3) * kV() << " " << kAlign() << ")\n"
