@@ -170,6 +170,29 @@ module Bc2cppNative
     0
   end
 
+  # ATTR_LINK, as backend.rb's attr_link_args
+  def self.attr_link_args(root, sources)
+    return [] if ENV['BC2CPP_MRBBC_NO_ATTR_LINK'] == '1'
+
+    given = ENV['BC2CPP_MRBBC_ATTR_LINK'].to_s
+    return ["--attr-link=#{given}"] unless given.empty?
+    return [] unless sources.any? { |path| path.include?('/app/models/') }
+
+    dir = ENV['OUT_DIR']
+    dir = File.dirname(sources.first) if dir.nil? || dir.empty?
+    FileUtils.mkdir_p(dir)
+    list = File.join(dir, 'attr-link.sources')
+    link = File.join(dir, 'attr.link')
+    File.write(list, sources.map { |path| "#{File.expand_path(path)}\n" }.join)
+    File.delete(link) if File.file?(link)
+    ruby_cmd = ENV['RUBY']
+    ruby_cmd = 'ruby' if ruby_cmd.nil? || ruby_cmd.empty?
+    _out, errors, status = Open3.capture3(ruby_cmd, File.join(root, 'scripts/mrbbc-attr-link.rb'), "--sources=#{list}", '-o', link)
+    raise "scripts/mrbbc-attr-link.rb: #{errors}" unless status.success?
+
+    File.file?(link) ? ["--attr-link=#{link}"] : []
+  end
+
   def self.run_mrbbc(root, input, sources, emit, options, exports, cli_natives)
     unsupported = CPP_INPUTS.reject { |key| ENV[key].to_s.empty? }
     unsupported << 'BC2CPP_TYPE_CHECK_ONLY' if ENV['BC2CPP_TYPE_CHECK_ONLY'] == '1'
@@ -202,6 +225,7 @@ module Bc2cppNative
     lower_args << '--no-const-final' if ENV['BC2CPP_MRBBC_NO_CONST_FINAL'] == '1'
     core = ENV['BC2CPP_MRBBC_CLOSED_NATIVE'].to_s
     lower_args << "--closed-native=#{core}" unless core.empty?
+    attr_link_args(root, input == 'ruby' ? sources : []).each { |arg| lower_args << arg }
     lower_and_emit(root, lower, lower_args + [bytecode], emit)
   end
 

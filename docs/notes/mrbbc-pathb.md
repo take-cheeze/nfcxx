@@ -4680,6 +4680,15 @@ each predicted call report to the runtime, which prints the hits and misses at e
 Like VERIFIED_DIRECT, the sites exist only where a self call is lowered as a lookup (a program with `method_missing`,
 `--compact`, no `--no-ic`).
 
+A bc2cpp build of Ruby sources passes the link by itself (`backend.rb` and `native_main.rb`, `attr_link_args`): when a
+source is under an `app/models` directory, `scripts/mrbbc-attr-link.rb --sources` links the model files among the
+sources against the `db/structure.sql`, else `db/schema.rb`, of the nearest directory above each (a plugin's models
+use the application's), and the build gives the lowerer the file it wrote (`OUT_DIR/attr.link`). A program with no
+such file, or no schema above it, is lowered as before, and the script is not run. `BC2CPP_MRBBC_ATTR_LINK=FILE` names
+a link in place of the detected one, and `BC2CPP_MRBBC_NO_ATTR_LINK=1` turns both off
+(`tests/bc2cpp/mrbbc_attr_link_default.rb`). The schema is read at build time only: a column added later is an
+ordinary send, and one removed is a prediction the lookup refuses.
+
 TOP_DIRECT (`--no-top-direct` turns it off): a self call of a top-level def binds direct, as a class's own methods do
 under `direct_static_prepare`. A top-level def is Object's, so a lookup from any self finds whatever precedes Object on
 that self's chain first, and the rule holds when nothing can: the name has that one definition in the whole program (no
