@@ -959,7 +959,11 @@ assert_contains "google-readability-todo" "$out_w4t1" "[google-readability-todo]
 assert_contains "misc-uniqueptr-reset-release" "$out_w4t1" "[misc-uniqueptr-reset-release]"
 assert_contains "misc-new-delete-overloads" "$out_w4t1" "[misc-new-delete-overloads]"
 assert_contains "misc-use-anonymous-namespace" "$out_w4t1" "[misc-use-anonymous-namespace]"
-assert_contains "readability-function-size" "$out_w4t1" "[readability-function-size]"
+# Parameters have no limit by default, as in clang-tidy.
+assert_not_contains "readability-function-size default" "$out_w4t1" "[readability-function-size]"
+assert_contains "readability-function-size" \
+  "$("$BIN" --fast --config="{Checks: '-*,readability-function-size', CheckOptions: {readability-function-size.ParameterThreshold: 6}}" "$TMP/wave4_t1.cpp")" \
+  "function 'too_many_params' exceeds recommended size/complexity thresholds"
 assert_contains "readability-redundant-casting" "$out_w4t1" "[readability-redundant-casting]"
 assert_contains "readability-redundant-preprocessor" "$out_w4t1" "[readability-redundant-preprocessor]"
 assert_contains "readability-qualified-auto" "$out_w4t1" "[readability-qualified-auto]"

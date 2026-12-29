@@ -3085,17 +3085,14 @@ void check_wave4_rules(const SourceBuffer &buf,
               if (toks[k].kind == EDG_TOK_SEMI) ++stmts;
             }
             const char *fs = "readability-function-size";
-            bool too_big = commas >= 6 || stmts > 800;
-            if (find_option(fs, "ParameterThreshold") || find_option(fs, "StatementThreshold") ||
-                find_option(fs, "LineThreshold")) {
-              const long long params = rp == i + 1 || (rp == i + 2 && toks[i + 1].is_id("void")) ? 0 : commas + 1;
-              auto over = [&](const char *option, long long def, long long value) {
-                const long long limit = option_int(fs, option, def);
-                return limit >= 0 && value > limit;
-              };
-              too_big = over("ParameterThreshold", -1, params) || over("StatementThreshold", 800, stmts) ||
-                        over("LineThreshold", -1, toks[rb].line - toks[lb].line);
-            }
+            /* As clang-tidy: parameters and lines have no limit unless an option sets one. */
+            const long long params = rp == i + 1 || (rp == i + 2 && toks[i + 1].is_id("void")) ? 0 : commas + 1;
+            auto over = [&](const char *option, long long def, long long value) {
+              const long long limit = option_int(fs, option, def);
+              return limit >= 0 && value > limit;
+            };
+            const bool too_big = over("ParameterThreshold", -1, params) || over("StatementThreshold", 800, stmts) ||
+                                 over("LineThreshold", -1, toks[rb].line - toks[lb].line);
             if (too_big) {
               out.push_back({buf.path, toks[i - 1].line, toks[i - 1].col,
                              "readability-function-size",
