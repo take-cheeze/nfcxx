@@ -542,6 +542,8 @@ struct Shared {
   bool static_mixins = false;                    // LowerOptions::static_mixins
   bool direct_disabled = false;                 // a refinement, prepend, extend, eval, or a removal of a method by name
   bool direct_mixin_only = false;               // direct_disabled by prepend, extend or a block eval alone (sole_self_target)
+  bool direct_pure_mixin_only = false;          // direct_disabled by prepend or extend alone (no eval or singleton_class)
+  std::set<std::string> module_defined_names;   // instance method names defined in any module body, class_block, or non-class scope
   bool visibility_all = false;                  // bare private/protected at top level or dynamic visibility call
   std::set<std::string> visibility_scopes;      // class/module scopes that call bare private/protected/module_function
   std::set<std::string> visibility_names;       // method names passed as symbols to private/protected/etc.
@@ -5653,15 +5655,27 @@ bool sclass_self_op(int op) {
   }
 }
 
-// class_eval or module_eval with no block in an ordinary block of a `class << obj` body (Faraday's request methods): the
-// block's self is the body's, so the call is on the singleton class of R0, as sclass_singleton_call's are
+// A self call in an ordinary block of a `class << obj` body (not inside an instance_eval/class_eval/Class.new/define_method
+// block): the block's self is the body's, so the call is on the singleton class of R0, as sclass_singleton_call's are
 const mrb::Irep *sclass_home(const Shared &sh, const mrb::Irep &irep, Kind kind);
 bool sclass_block_eval(const Shared &sh, const mrb::Irep &irep, Kind kind, const mrb::Insn &in) {
-  if (kind != Kind::Block || in.op != mrb::OP_SSEND || sh.instance_blocks.count(&irep) != 0 ||
-      sh.class_blocks.count(&irep) != 0 || sclass_home(sh, irep, kind) == nullptr)
-    return false;
+  if (kind != Kind::Block || sclass_home(sh, irep, kind) == nullptr) return false;
+  if (in.op != mrb::OP_SSEND && in.op != mrb::OP_SSEND0 && in.op != mrb::OP_SSENDB) return false;
+  for (const mrb::Irep *b = &irep; sh.block_ids.count(b) != 0;) {
+    if (sh.instance_blocks.count(b) != 0 || sh.class_blocks.count(b) != 0) return false;
+    auto it = sh.creator.find(b);
+    if (it == sh.creator.end()) return false;
+    b = it->second;
+  }
   const std::string &name = sym_at(irep, in.args[1], in.pc);
-  return name == "class_eval" || name == "module_eval";
+  if (name == "attr_reader" || name == "attr_writer" || name == "attr_accessor" || name == "attr") return false;
+  if (name == "define_method" && (in.args[2] >> 4) == 0 &&
+      ((in.op == mrb::OP_SSENDB && (in.args[2] & 0x0fu) == 1) || (in.op == mrb::OP_SSEND && (in.args[2] & 0x0fu) == 2)))
+    return false;
+  if (sh.defined.count(name) == 0 &&
+      (name == "require" || name == "require_relative" || name == "raise" || name == "fail" || name == "define_singleton_method"))
+    return false;
+  return true;
 }
 
 // Whether the SETCONST insns[i] names an Array literal made just before it, of a constant with singleton methods (sdef_consts)

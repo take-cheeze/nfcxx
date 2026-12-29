@@ -34823,9 +34823,15 @@ void mrbbc_any(MV *dst, const MV *recv) {
 /* Kernel#Array(value): nil is [], an Array is itself, a Hash its [key, value] pairs, an Integer Range its Integers (to_a),
  * and any other value a one-element Array; an object of the program with to_ary or to_a would convert itself (not lowered) */
 void mrbbc_kernel_array(MV *dst, MV *argv, long argc) {
-  const MV *v = &argv[1];
+  const MV *v;
   MV out;
-  (void)argc;
+  if (argc != 1) {
+    char msg[96];
+    snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 1)", argc);
+    mrbbc_raise("ArgumentError", msg);
+    return;
+  }
+  v = &argv[1];
   switch (tag_of(v)) {
     case MRBBC_NIL: rc_fput(dst, new_ary_value(0)); return;
     case MRBBC_ARY: rc_fput(dst, *v); return;
