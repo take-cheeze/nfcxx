@@ -28,6 +28,7 @@ import copy
 import functools
 import hashlib
 import itertools
+import json
 import math
 import re
 import shlex
@@ -42,6 +43,7 @@ import vision_ffmpeg_filters
 import vision_ffmpeg_float
 import vision_ffmpeg_counts
 import vision_ffmpeg_key
+import vision_ffmpeg_measure
 import vision_ffmpeg_time
 import vision_ffmpeg_denoise
 import vision_ffmpeg_warp
@@ -51,7 +53,8 @@ import vision_swscale
 from vision_ffmpeg_filters import Results
 from vision_ffmpeg_text import Expression, link, number, options, switch
 
-vision_ffmpeg_filters.FILTERS.update(vision_ffmpeg_time.FILTERS | vision_ffmpeg_key.FILTERS | vision_ffmpeg_warp.FILTERS | vision_ffmpeg_denoise.FILTERS | vision_ffmpeg_counts.FILTERS)
+vision_ffmpeg_filters.FILTERS.update(vision_ffmpeg_time.FILTERS | vision_ffmpeg_key.FILTERS | vision_ffmpeg_warp.FILTERS | vision_ffmpeg_denoise.FILTERS | vision_ffmpeg_counts.FILTERS
+                                   | vision_ffmpeg_measure.FILTERS)
 
 # name: (the planes' log2 shrink of width and height, component of each plane in `lut`, limited range)
 FORMATS = {"gray": ([(0, 0)], "c", False), "gbrp": ([(0, 0)] * 3, "gbr", False),
@@ -90,6 +93,7 @@ class Frame:
         self.timed = False  # made by a filter over time
         self.field, self.edge, self.edges, self.square = field, frozenset(edge), set(), True
         self.states = []  # their sizes; one list for all frames of a graph, like nodes
+        self.reports = []  # what the measuring filters print of them (vision_ffmpeg_measure), one list too
         # the inputs it is made of, by number; how the frames of several go together, and the (prefix, format and size) of each
         self.sources, self.syncs, self.inputs = frozenset({0}), [], [("x", self.first)]
         self.timing = None  # (ticks of the time base per frame, ticks per second), if the times of the frames are known
@@ -583,7 +587,7 @@ PREFIX = "uvw"
 # Filters of several videos, and which frames go together (framesync.c): as many as the longest has, the last of each
 # again; up to the end of the shortest; or as many as the first has. main: as longest, but the first must not end first
 SYNC = dict.fromkeys("""overlay blend hstack vstack xstack xmedian mix lut2 maskedmin maskedmax maskedmerge maskedclamp maskedthreshold limitdiff
-alphamerge midequalizer haldclut morpho varblur multiply""".split(), "longest") | {"mergeplanes": "shortest", "threshold": "shortest", "displace": "first",
+alphamerge midequalizer haldclut morpho varblur multiply psnr identity msad ssim""".split(), "longest") | {"mergeplanes": "shortest", "threshold": "shortest", "displace": "first",
                                                           "premultiply": "main", "unpremultiply": "main", "remap": "first",
                                                           "streamselect": "shortest"}
 # These say it themselves (vision_ffmpeg_time), and scale2ref puts no frames together: each of its results is of one video
@@ -673,6 +677,7 @@ def _inputs(steps, others, fmt, w, h, full, matrix, like, field, edge, timing):
         o = others[k - 1]
         f = _frame(o["fmt"], o["w"], o["h"], o["full"], o["matrix"], like, o["field"], edge, timing=timing)
         f.nodes, f.count, f.states, f.edges, f.syncs, f.inputs = first.nodes, first.count, first.states, first.edges, first.syncs, first.inputs
+        f.reports = first.reports
         f.names, f.sources = _names(PREFIX[k - 1], len(f.sub)), frozenset({k})
         first.inputs.append((PREFIX[k - 1], f.first))
         extra[name] = Results([f])
@@ -683,7 +688,7 @@ def _together(got):
     """What a graph of several videos may not have: a frame must be that of one number, or of the two that the sync says."""
     f = got[0]
     rules = set(f.syncs)
-    if len(got) > 1 or f.window != Window() or f.view or f.states or f.edges or f.several or f.timed:
+    if len(got) > 1 or f.window != Window() or f.view or len(f.states) != sum(r["n"] for r in f.reports if r["kind"] in vision_ffmpeg_measure.PAIRS) or f.edges or f.several or f.timed:
         raise ValueError("a filter over time, and several videos")
     if len(rules) != 1 or f.syncs[0][0] not in ("longest", "shortest", "first", "main") and len(f.syncs) != 1:
         raise ValueError("the videos are put together in two ways: " + ", ".join(sorted(":".join(map(str, r)) for r in f.syncs)))
@@ -911,6 +916,8 @@ def frame_model(frames, custom=False):
         if len(videos) > 1:
             props["window"] += f" sync={':'.join(map(str, frame.syncs[0]))}"
     helper.set_model_props(model, props)
+    if frame.reports:
+        helper.set_model_props(model, {p.key: p.value for p in model.metadata_props} | {"report": json.dumps(frame.reports)})
     return model
 
 

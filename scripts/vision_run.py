@@ -33,6 +33,7 @@ import numpy as np
 
 import vision_ffmpeg
 import vision_ffmpeg_filters
+import vision_ffmpeg_measure
 import vision_ffmpeg_text
 import vision_filters_content
 import vision_host
@@ -198,6 +199,9 @@ class Job:
         self.model = vision_ffmpeg.frame_model(frames)
         self.edge = lambda edge: vision_ffmpeg.frame_model(make(edge=edge))  # the model for the first or the last frames
         self.window = w = vision_ffmpeg.window(self.model)
+        cut = next((a for a in self.options if a in ("-t", "-to", "-frames", "-frames:v", "-vframes", "-fs")), None)
+        if cut and vision_ffmpeg_measure.Reports(self.model):
+            raise ValueError(f"{cut}: what a measuring filter prints is of the frames that ffmpeg gives it, which may be more than the output has")
         given = next((fractions.Fraction(int(v[5]), int(v[6])) for v in (op.split(":") for op in w["view"]) if v[0] == "fps"), fractions.Fraction(self.rate))
         cycle = next((int(v.split(":")[1]) for v in w["view"] if v.startswith("decimate:")), None)
         if cycle:
@@ -275,6 +279,7 @@ class Job:
             kernels = {k: v.twin(threads) for k, v in kernels.items()}  # the rows of one frame at the same time
             rows, threads = threads, 1
         size = len(_frame(outputs, dtype)[0]) // len(self.window["after"])  # of one result
+        reports = vision_ffmpeg_measure.Reports(self.model)
         sync = self.window["sync"]
         counts = [len(s) for s in self.shapes] if sync else [(len(inputs) - kept - len(self.window["numbered"])) // len(self.window["frames"])]
         start, spent = time.time(), [0.0] * threads
@@ -352,6 +357,7 @@ class Job:
                     t = time.time()
                     own[edges](*(p for f in planes for p in f), *counted, *state[0], out=[*g[1], *state[1]] if kept else g[1])
                     state.reverse()
+                    reports.frame(state[0])  # there are states, so the frames come one after the other
                     spent[i] += time.time() - t
                     store.done(numbers)
                 with news:
@@ -411,6 +417,7 @@ class Job:
             raise errors[0]
         if code or not early and any(c and (whole or not sync) for c, whole in zip(codes, finished)):
             raise ValueError(f"ffmpeg failed: decoder {codes}, encoder {code}")
+        self.said = reports.end()  # what ffmpeg prints of the measuring filters
         return frames, time.time() - start, sum(spent)
 
 
@@ -537,6 +544,8 @@ def main():
             decode = " |\n".join(shlex.join(d) for d in job.decodes)
             return print(f"{decode} |\n  the model |\n  {shlex.join(job.encode)}")
         frames, seconds, model = job.run(a.threads)
+        for line in job.said:
+            print(line, file=sys.stderr)
     except (ValueError, FileNotFoundError) as e:
         sys.exit("vision_run: %s" % e)
     if a.v:
