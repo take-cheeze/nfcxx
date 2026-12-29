@@ -1,3 +1,4 @@
+# frozen_string_literal: true
 # Local lifetime analysis for annotated Path B IR. Run with scripts/mrb.
 # --infer-loan-ends enables conservative last-use inference; default uses explicit ends.
 # --effects FILE adds trusted call-effects forms for functions the module does not describe.
@@ -242,7 +243,9 @@ def without_slots(x, large)
   return large.key?(x.name) && x.sig == '$' ? IRSym.new('@', x.name) : x if x.is_a?(IRSym)
   return x unless x.is_a?(Array)
   out = nil # (a form without such a local is X itself)
-  x.each_with_index do |y, i|
+  i = -1
+  while (i += 1) < x.length
+    y = x[i]
     z = slot_statement?(y, large) ? nil : without_slots(y, large)
     out ||= x.take(i) unless z.equal?(y)
     out << z if out && z
@@ -319,10 +322,13 @@ class BorrowLayouts
     x.is_a?(Array) ? x[0] : nil
   end
 
+  STRUCT_KEYS = {}
+
   def key(ty)
     return nil unless head(ty) == 'struct'
     raise @bad, 'semantic layout type form' unless ty.length == 2 && ty[1].is_a?(IRStr) && !ty[1].to_s.empty?
-    ['struct', ty[1].to_s]
+    name = ty[1].to_s
+    STRUCT_KEYS[name] ||= ['struct', name.freeze].freeze
   end
 
   def number(x)
@@ -624,16 +630,25 @@ class BorrowLayouts
     end.uniq
   end
 
+  # The layout of a scalar of N bytes and that of a pointer, frozen: nothing changes a layout once it is made.
+  SCALAR_LAYOUTS = []
+  NONE = [].freeze
+  POINTER_LAYOUT = {size: 8, align: 8, used: (0...8).to_a.freeze, objects: NONE, pointers: [0].freeze, unions: NONE}.freeze
+
+  def scalar_layout(n)
+    SCALAR_LAYOUTS[n] ||= {size: n, align: n, used: (0...n).to_a.freeze, objects: NONE, pointers: NONE, unions: NONE}.freeze
+  end
+
   def field_type(ty, visiting)
     # A const-qualified element or member (the `const char` of a string literal's `const char [4]`) has the layout of its type.
     return field_type(ty[1], visiting) if head(ty) == 'const' && ty.length == 2
     if ty.is_a?(String) && PRIMITIVES.key?(ty)
       n = PRIMITIVES[ty]
-      return {size: n, align: n, used: (0...n).to_a, objects: [], pointers: [], unions: []}
+      return scalar_layout(n)
     end
     if head(ty) == 'ptr'
       raise @bad, 'semantic pointer field type' unless ty.length == 2
-      return {size: 8, align: 8, used: (0...8).to_a, objects: [], pointers: [0], unions: []}
+      return POINTER_LAYOUT
     end
     if head(ty) == 'array'
       raise @bad, 'semantic array field type' unless ty.length == 3
@@ -2503,6 +2518,8 @@ class BorrowKeys
     @fresh = []   # [bucket, value] of those not yet asked for (LocalLifetime#buckets_holding)
   end
 
+  CHUNK_NAMES = {}
+
   def add(key)
     known = @split[key]
     return @ids[key] = @names[known[0]] || bucket(known[0], known[1]) if known
@@ -2523,7 +2540,8 @@ class BorrowKeys
     else
       n = @chunks[kind] || 0
       @chunks[kind] = n + (SINGLE_KINDS.include?(kind) ? CHUNK : 1)
-      name = kind + '/' + (n / CHUNK).to_s
+      number = n / CHUNK
+      name = (CHUNK_NAMES[kind] ||= [])[number] ||= (kind + '/' + number.to_s).freeze
     end
     @ids[key] = bucket(name, kind)
   end
@@ -2691,9 +2709,11 @@ class BorrowState
     b.each(&block) if b
   end
 
+  NO_KEYS = [].freeze
+
   def keys_in(prefix)
     b = bucket(@keys.bucket(prefix))
-    b ? b.keys : []
+    b ? b.keys : NO_KEYS
   end
 
   # Those of a kind: "pointer", "value".
@@ -2803,9 +2823,19 @@ class SlotKeys
   # a key => [the name of its bucket, its kind] (BorrowKeys#add)
   attr_reader :names
 
+  # The strings of the byte and pointer keys and of the pointer prefixes, by slot: they depend on nothing but the numbers in them,
+  # so every function's table shares one set.
+  BYTES = []
+  POINTERS = []
+  PREFIXES = []
+
+  def pointer_prefix(slot)
+    PREFIXES[slot] ||= "pointer:#{slot}:".freeze
+  end
+
   def initialize
-    @bytes = []
-    @pointers = []
+    @bytes = BYTES
+    @pointers = POINTERS
     @initialized = []
     @uninitialized = []
     @dead = []
@@ -3297,6 +3327,11 @@ class LocalLifetime
     true
   end
 
+  # (lists that the walks over every form test against, built once)
+  W_REGISTER_DEFS = %w[param let set].freeze
+  W_SLOT_WRITES = %w[store copy move zero-fill].freeze
+  W_STORAGE_FACTS = %w[decl scope-end].freeze
+
   # The facts that the text of the function gives, whatever its summary and its callees'. The search for a summary tries many
   # candidates on one function, so those of the last function are kept (LAST_FACTS); nothing changes them later.
   def text_facts
@@ -3310,11 +3345,11 @@ class LocalLifetime
     @slot_stores = {}
     defs = lambda do |x|
       next unless x.is_a?(Array)
-      if %w[param let set].include?(bh(x)) && x.length >= 3 && x[1].is_a?(String)
+      if W_REGISTER_DEFS.include?(bh(x)) && x.length >= 3 && x[1].is_a?(String)
         (@register_defs[x[1]] ||= []) << x
       end
       # The values stored into each slot (ref_place); any other write of the slot counts as an unknown store.
-      if %w[store copy move zero-fill].include?(bh(x)) && x.length >= 4
+      if W_SLOT_WRITES.include?(bh(x)) && x.length >= 4
         dest = x[2]
         dest = dest[1] while bh(dest) == 'offset' && dest.length == 3
         if dest.is_a?(IRSym) && dest.sig == '$'
@@ -3374,10 +3409,13 @@ class LocalLifetime
     f.each { |x| mentions.call(x) }
     ops = []
     jumps = false
+    located = false
     scan = lambda do |x|
       @symbols[x.name] = true if x.is_a?(IRSym) && x.sig == '$'
       return unless x.is_a?(Array)
       case bh(x)
+      when 'loc'
+        located = true
       when 'param', 'let', 'set'
         if x.length == 4 && x[1].is_a?(String)
           ty = bh(x) == 'param' ? x[3] : x[2]
@@ -3408,7 +3446,7 @@ class LocalLifetime
       @locs[x.object_id] = cur if cur
       x.each { |y| where.call(y) }
     end
-    where.call(f)
+    where.call(f) if located
     @label_scopes = {}
     label_scopes(f.drop(4)) if jumps && !f.any? { |x| bh(x) == 'infer-intact' }
     LAST_FACTS[0] = f
@@ -4153,7 +4191,12 @@ class LocalLifetime
   def constant_offset(x)
     raise BadIR, 'constant byte offset required' unless x.is_a?(String)
     chars = x.start_with?('-') ? x[1..-1] : x
-    raise BadIR, 'constant byte offset required' if chars.empty? || chars.bytes.any? { |c| c < 48 || c > 57 }
+    raise BadIR, 'constant byte offset required' if chars.empty?
+    i = chars.bytesize
+    while (i -= 1) >= 0
+      c = chars.getbyte(i)
+      raise BadIR, 'constant byte offset required' if c < 48 || c > 57
+    end
     x.to_i
   end
 
@@ -4358,7 +4401,7 @@ class LocalLifetime
       # A ranged view of a loan has no one offset (a loan's range, or a span or loaded argument's region).
       return nil if delta.nil? && origin.start_with?('loan:')
     end
-    return [origin[6..-1], delta, nil] if origin.start_with?('local:')
+    return [ORIGIN_LOCALS[origin] ||= origin[6..-1].freeze, delta, nil] if origin.start_with?('local:')
     if origin.start_with?('loan:')
       id = origin[5..-1]
       return [@loans[id][0], @loans[id][3] + delta, id]
@@ -4841,8 +4884,7 @@ class LocalLifetime
     drop_all_str_windows(root, state)
     forget_sym(root, 0, @slot_info[root][1], state) if @track_syms
     set_storage(root, status, state)
-    prefix = 'pointer:' + @slot_info[root][0].to_s + ':'
-    state.keys_in(prefix).each { |key| state[key] = ['unknown'] } if clear_pointers
+    state.keys_in(@slot_keys.pointer_prefix(@slot_info[root][0])).each { |key| state[key] = ['unknown'] } if clear_pointers
   end
 
   def same_type?(a, b)
@@ -5177,7 +5219,7 @@ class LocalLifetime
       return unless x.is_a?(Array)
       ok = (bh(x) == 'store' && x.length == 4 && x[2].is_a?(IRSym)) ? x[2] : nil
       ok ||= (bh(x) == 'load' && x.length == 3 && %w[int bool].include?(x[1]) && x[2].is_a?(IRSym)) ? x[2] : nil
-      ok ||= (%w[decl scope-end].include?(bh(x)) && x[1].is_a?(IRSym)) ? x[1] : nil # its storage facts
+      ok ||= (W_STORAGE_FACTS.include?(bh(x)) && x[1].is_a?(IRSym)) ? x[1] : nil # its storage facts
       x.each do |y|
         if y.is_a?(IRSym) && y.sig == '$' && !y.equal?(ok)
           uses[y.name] += 1
@@ -8780,13 +8822,24 @@ class LocalLifetime
     end
   end
 
+  # "value:REG", the key of what a register holds, one frozen string for each register name.
+  VALUE_KEYS = {}
+
+  # "local:NAME", the origin that is a local's address, and the name in one.
+  LOCAL_ORIGINS = {}
+  ORIGIN_LOCALS = {}
+
+  def value_key(reg)
+    VALUE_KEYS[reg] ||= ('value:' + reg).freeze
+  end
+
   def value(x, state)
     if x.is_a?(IRSym)
-      return ['local:' + x.name] if x.sig == '$'
+      return [LOCAL_ORIGINS[x.name] ||= ('local:' + x.name).freeze] if x.sig == '$'
       return ['external']
     end
     if x.is_a?(String)
-      return record_loan_values(state['value:' + x] || ['unknown']) if x.start_with?('%')
+      return record_loan_values(state[value_key(x)] || ['unknown']) if x.start_with?('%')
       return []
     end
     raise BadIR, 'operand form' unless x.is_a?(Array)
@@ -9045,7 +9098,7 @@ class LocalLifetime
     if x.is_a?(IRSym)
       out << ('local:' + x.name) if x.sig == '$' && @slot_info[x.name]
     elsif x.is_a?(String) && !x.is_a?(IRStr)
-      out.concat(state['value:' + x] || []) if x.start_with?('%')
+      out.concat(state[value_key(x)] || []) if x.start_with?('%')
     elsif x.is_a?(Array)
       x.each { |y| named_values(y, state, out) }
     end
@@ -9126,7 +9179,7 @@ class LocalLifetime
     when 'let', 'set'
       pointer = x.length == 4 ? bh(x[2]) == 'ptr' : (@register_types[x[1]] || []).any? { |t| bh(t) == 'ptr' }
       # (the result of a call that can reach no local points to none)
-      state['value:' + x[1]] = pointer ? (apart ? ['external'] : UNKNOWN_VAL) : []
+      state[value_key(x[1])] = pointer ? (apart ? ['external'] : UNKNOWN_VAL) : []
       state.delete('sym:' + x[1]) if @track_syms
       leak_contents(x[-1], state) if pointer && !call
     end
@@ -9239,7 +9292,7 @@ class LocalLifetime
       @success_pending = nil
       v = value(x[-1], state)
       raise BadIR, 'register destination' unless x[1].is_a?(String) && x[1].start_with?('%')
-      state['value:' + x[1]] = v
+      state[value_key(x[1])] = v
       leak_contents(x[-1], state) if @assume && v.include?('unknown')
       if @track_syms
         sym = sym_value(x[-1], state)
@@ -9724,7 +9777,7 @@ class LocalLifetime
   # returns, which the final pass reports in).
   def flow_orders
     return @orders[:flow] if @orders[:flow]
-    succs = lambda { |id| @nodes[id][1] + (@exc[id] || []).map(&:first) }
+    succs = lambda { |id| @exc[id] ? @nodes[id][1] + @exc[id].map(&:first) : @nodes[id][1] }
     post = []
     seen = { @entry => true }
     stack = [[@entry, succs.call(@entry), 0]]
@@ -10216,6 +10269,7 @@ class LocalLifetime
 
   def needed_closure(loans)
     # A child can remain usable only while its ancestor chain remains live.
+    return loans if loans.empty? || (loans.length == 1 && @ancestors[loans[0]].empty? && !@kept_loans[loans[0]])
     before = loans.flat_map { |loan| [loan] + @ancestors[loan] }.uniq
     before = before.flat_map { |loan| [loan] + (@kept_loans[loan] || []) }.uniq.sort
     before == loans ? loans : before
@@ -11316,6 +11370,7 @@ class SummaryInference
     @tries = @assume_calls && SYSTEM_FUNCTIONS.key?(name) ? MAX_TRIES : nil
     @runs = []
     @failed = {} # the text of a candidate => its FailedRun
+    @clean_runs = {} # the text of a candidate => [its checker, 'open' or 'closed'], of a run with no error
     @passed_on = {}
     @unset = {}
     @stuck = false
@@ -12614,8 +12669,14 @@ class SummaryInference
       checker = nil
       key = form_text([returns, form[5], args])
       failed = @failed[key]
+      # (the passes of a search come to the same candidate again, and a run of it that found nothing would find nothing again)
+      clean = failed ? nil : @clean_runs[key]
       begin
-        if failed
+        if clean
+          checker = clean[0]
+          form[5] = [clean[1]]
+          open = clean[1] == 'open'
+        elsif failed
           checker = failed
           raise failed.refusal if failed.refusal
           form[5] = [failed.closed]
@@ -12636,6 +12697,7 @@ class SummaryInference
             candidate.log = log
           end
           note_clean(checker, candidate)
+          @clean_runs[key] = [checker, form[5][0]] if checker.errors.empty?
           @failed[key] = FailedRun.new(checker, form[5][0]) unless checker.errors.empty? || checker.errors.any? { |e| e.split(': ', 3)[1] == 'loan-conflict' } || verified?(checker)
         end
       rescue BorrowRefused, BadIR => e
@@ -13462,7 +13524,13 @@ class Devirtualizer
   end
 
   def digits?(x)
-    x.is_a?(String) && !x.empty? && x.bytes.all? { |c| c >= 48 && c <= 57 }
+    return false unless x.is_a?(String) && !x.empty?
+    i = x.bytesize
+    while (i -= 1) >= 0
+      c = x.getbyte(i)
+      return false if c < 48 || c > 57
+    end
+    true
   end
 
   # The function symbols of a vtable, by byte offset. Another entry (a null, a type_info pointer) is no function.
@@ -13614,7 +13682,9 @@ class Devirtualizer
       elsif bh(x) == 'slot' && x[1].is_a?(IRStr)
         slots[x[1].to_s] = x[2]
       end
-      x.each_with_index do |y, i|
+      i = -1
+      while (i += 1) < x.length
+        y = x[i]
         # (let R T (bitcast T $"d")) and (let R T (offset $"d" N)), N >= 8: R is an alias of the object that may only be stored
         # into a pointer variable (a cast) or be the address of a load or store (a field at an offset past the vptr).
         if i == 3 && bh(x) == 'let' && x.length == 4 && (bh(y) == 'bitcast' || bh(y) == 'offset') && y.length >= 3
@@ -13673,7 +13743,9 @@ class Devirtualizer
       next x unless x.is_a?(Array)
       callee = resolve(x[2], regs, slots, uses, stores) if bh(x) == 'call' && x.length >= 3 && x[2].is_a?(String) && x[2].start_with?('%')
       out = nil
-      x.each_with_index do |y, i|
+      i = -1
+      while (i += 1) < x.length
+        y = x[i]
         z = callee && i == 2 ? callee : walk.call(y)
         next if z.equal?(y)
         out ||= x.dup
@@ -14363,13 +14435,16 @@ class HeapWalk
     x.each { |y| assigned(y) }
   end
 
+  # The forms whose slot names are no use of the slot's value.
+  W_NOT_MENTIONS = %w[slot decl scope-end].freeze
+
   # Counts what @stores tells of each local.
   def mentions(x)
     if x.is_a?(IRSym)
       @stores[x.name] = (@stores[x.name] || 0) + 1 if x.sig == '$'
       return
     end
-    return unless x.is_a?(Array) && !%w[slot decl scope-end].include?(bh(x))
+    return unless x.is_a?(Array) && !W_NOT_MENTIONS.include?(bh(x))
     return if bh(x) == 'let' && bh(x[3]) == 'load' && x[3][2].is_a?(IRSym)
     if bh(x) == 'store' && x.length == 4 && x[2].is_a?(IRSym) && x[2].sig == '$'
       @stores[x[2].name] = (@stores[x[2].name] || 0) + 1

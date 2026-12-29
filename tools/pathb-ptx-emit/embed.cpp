@@ -286,11 +286,17 @@ int run_embed(int argc, char **argv) {
     if (ec) fail("cannot read " + m.path);
     const std::string size = std::to_string(file_size + (m.nul ? 1 : 0));
     const std::string sym = "__nfcxx_image" + sfx;
+#ifdef __APPLE__   // Mach-O: a label without .globl is local to the object, and a C name has an underscore in front
+    std::vector<std::string> asm_lines = {".section __TEXT,__const", ".p2align 4", "_" + sym + ":", ".incbin \"" + asm_escape(m.path) + "\""};
+    if (m.nul) asm_lines.push_back(".byte 0");
+    asm_lines.push_back(".text");
+#else
     std::vector<std::string> asm_lines = {".pushsection .rodata", ".balign 16", ".local " + sym, ".type " + sym + ", @object",
                                           sym + ":", ".incbin \"" + asm_escape(m.path) + "\""};
     if (m.nul) asm_lines.push_back(".byte 0");
     asm_lines.push_back(".size " + sym + ", " + size);
     asm_lines.push_back(".popsection");
+#endif
     out += "__asm__(\n";
     for (const std::string &l : asm_lines) out += "  \"" + asm_escape(l) + "\\n\"\n";
     out += ");\n";

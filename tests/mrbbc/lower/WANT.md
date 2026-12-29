@@ -169,3 +169,4 @@ the errors of rterr/packed_struct_view_set, rterr/packed_struct_view_unfrozen an
 string_bytesplice, word_store, word_store_redefined, word_store_own_splice, word_store_other_class and pack_bignum are CRuby's: mruby's
 bytesplice counts characters in its errors, and its pack refuses an Integer past 64 bits.
 sort_large and sym_block_kept are CRuby's: mruby has no tally or each_cons in this build, and its sort is not stable.
+attr_link is CRuby's run (the pinned mruby has no `instance_method`).

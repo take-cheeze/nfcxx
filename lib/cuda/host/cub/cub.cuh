@@ -84,16 +84,16 @@ extern "C" cudaError_t __nfcxx_cub_reduce_sum_u64(void *, size_t *, const unsign
 // Unsigned keys of 4 or 8 bytes: the integer radix sorts take these.
 template <typename K> inline constexpr bool __nfcxx_unsigned_key = K(0) < K(-1) && K(1) / K(2) == K(0) && (sizeof(K) == 4 || sizeof(K) == 8);
 
-// vin and vout are null for keys alone.
+// order: 1 for descending, and 2 for pairs (a call that asks for the size may name no arrays).
 template <typename K>
 inline cudaError_t __nfcxx_radix_sort(void *tmp, size_t &bytes, const K *kin, K *kout, const void *vin, void *vout,
-                                      long long n, int begin_bit, int end_bit, int descending, cudaStream_t stream) {
+                                      long long n, int begin_bit, int end_bit, int order, cudaStream_t stream) {
   if constexpr (sizeof(K) == 4)
     return __nfcxx_cub_radix_sort_u32(tmp, &bytes, (const unsigned *)kin, (unsigned *)kout, (const unsigned *)vin,
-                                      (unsigned *)vout, n, begin_bit, end_bit, descending, stream);
+                                      (unsigned *)vout, n, begin_bit, end_bit, order, stream);
   else
     return __nfcxx_cub_radix_sort_u64(tmp, &bytes, (const unsigned long long *)kin, (unsigned long long *)kout,
-                                      (const unsigned *)vin, (unsigned *)vout, n, begin_bit, end_bit, descending, stream);
+                                      (const unsigned *)vin, (unsigned *)vout, n, begin_bit, end_bit, order, stream);
 }
 
 // The sum of a 4- or 8-byte integer type wraps the same signed or not. Another type fails to compile.
@@ -163,13 +163,13 @@ struct DeviceRadixSort {
   template <typename K, typename V, std::enable_if_t<__nfcxx_unsigned_key<K> && sizeof(V) == 4, int> = 0>
   static cudaError_t SortPairs(void *tmp, size_t &bytes, const K *kin, K *kout, const V *vin, V *vout, long long n,
                                int begin_bit = 0, int end_bit = sizeof(K) * 8, cudaStream_t stream = 0) {
-    return __nfcxx_radix_sort(tmp, bytes, kin, kout, vin, vout, n, begin_bit, end_bit, 0, stream);
+    return __nfcxx_radix_sort(tmp, bytes, kin, kout, vin, vout, n, begin_bit, end_bit, 2, stream);
   }
   template <typename K, typename V, std::enable_if_t<__nfcxx_unsigned_key<K> && sizeof(V) == 4, int> = 0>
   static cudaError_t SortPairsDescending(void *tmp, size_t &bytes, const K *kin, K *kout, const V *vin, V *vout,
                                          long long n, int begin_bit = 0, int end_bit = sizeof(K) * 8,
                                          cudaStream_t stream = 0) {
-    return __nfcxx_radix_sort(tmp, bytes, kin, kout, vin, vout, n, begin_bit, end_bit, 1, stream);
+    return __nfcxx_radix_sort(tmp, bytes, kin, kout, vin, vout, n, begin_bit, end_bit, 3, stream);
   }
   template <typename K, std::enable_if_t<__nfcxx_unsigned_key<K>, int> = 0>
   static cudaError_t SortKeys(void *tmp, size_t &bytes, const K *kin, K *kout, long long n, int begin_bit = 0,
