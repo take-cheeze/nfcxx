@@ -384,6 +384,7 @@ static bool tidy_reports_in_instance(const char *check) {
 }
 static void tidy_check_dynamic_init(a_dynamic_init_ptr d);
 static void tidy_check_bindings(a_variable_ptr container);
+static void tidy_check_length(a_source_correspondence *sc, const char *what);
 /* The structured binding whose initializer is being walked. */
 static const a_source_position *g_binding_pos = NULL;
 
@@ -2405,6 +2406,9 @@ static void tidy_check_bindings(a_variable_ptr container) {
   for (an_il_entity_list_entry_ptr b = container->variant.bindings; b != NULL; b = b->next) {
     a_variable_ptr v = b->entity.kind == iek_variable ? (a_variable_ptr)b->entity.ptr : NULL;
     if (v == NULL || v->init_kind != initk_dynamic) continue;
+    /* A tuple-like binding holds a variable of its own, which clang-tidy
+       takes for one. */
+    tidy_check_length(&v->source_corresp, "variable");
     g_binding_pos = &v->source_corresp.decl_position;
     tidy_check_dynamic_init(v->initializer.dynamic);
     g_binding_pos = NULL;
@@ -3914,6 +3918,16 @@ static void tidy_check_type(a_type_ptr type) {
   a_boolean user_dtor = FALSE, user_copy_ctor = FALSE, user_copy_assign = FALSE;
   a_boolean user_move_ctor = FALSE, user_move_assign = FALSE;
   a_boolean dtor_is_defaulted = FALSE, copy_is_deleted = TRUE;
+
+  /* A member template's body is only in its prototype, which is not listed
+     with the members. */
+  for (a_template_ptr tp = supp->assoc_scope != NULL ? supp->assoc_scope->templates : NULL; tp != NULL;
+       tp = tp->next) {
+    if (tp->kind == templk_function || tp->kind == templk_member_function) {
+      a_routine_ptr r = tp->prototype_instantiation.routine;
+      if (r != NULL && r->defined) tidy_check_routine(r, type);
+    }
+  }
 
   a_boolean has_method = FALSE;
   for (an_il_entity_list_entry_ptr e = supp->member_declarations; e != NULL; e = e->next) {

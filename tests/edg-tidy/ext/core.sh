@@ -968,3 +968,28 @@ echo "=== macros starting declarations inside anonymous namespaces ==="
 out="$("$BIN" --checks='-*,llvm-prefer-static-over-anonymous-namespace' "$TMP/anonmem/r.cpp" -- -std=c++17 |
   sed -n 's#^.*/r.cpp:\([0-9]*:[0-9]*\): warning: .*#\1#p' | tr '\n' ' ')"
 assert_eq "macro-started declarations" "$out" '7:9 '
+
+# Tuple-like bindings, later declarators and member templates.
+mkdir -p "$TMP/idlen"
+cat > "$TMP/idlen/s.cpp" <<'EOF'
+#include <map>
+#include <string>
+#include <utility>
+struct P { int first_; int second_; };
+void f(std::map<int, int> m, P p) {
+  const auto [base, k0] = p;
+  for (const auto& [e, st] : m) {}
+  for (auto [hs, le] : m) {}
+  auto [it, first] = m.emplace(1, 2);
+}
+namespace n { constexpr int AT = 2, A2 = 7, ENV = 16; }
+struct S {
+  template <class F> void edge(int s, F fit) { int v = s; }
+  static int eval(const int &in, const int &get) { return in; }
+};
+template <class T> void g(T t) { T v; auto it = t; }
+EOF
+echo "=== identifier length of bindings and later declarators ==="
+out="$("$BIN" --checks='-*,readability-identifier-length' "$TMP/idlen/s.cpp" -- -std=c++17 |
+  sed -n 's#^.*/s.cpp:\([0-9]*:[0-9]*\): warning: .*#\1#p' | LC_ALL=C sort -u -t: -k1n -k2n | tr '\n' ' ')"
+assert_eq "identifier length" "$out" '5:27 5:32 7:21 7:24 8:14 8:18 9:9 11:29 11:37 13:36 13:52 14:30 16:29 16:36 16:44 '
