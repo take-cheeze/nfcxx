@@ -60,6 +60,30 @@ struct DbgFile {
 };
 
 
+struct Irep;
+
+// The child ireps of an irep: a run of Module::ireps, which owns them (the reader lays it out). It has the read-only
+// part of a std::vector's interface; copying it copies the view, not the ireps.
+class IrepList {
+ public:
+  IrepList() = default;
+  IrepList(Irep *first, std::size_t count) : first_(first), count_(count) {}
+  std::size_t size() const { return count_; }
+  bool empty() const { return count_ == 0; }
+  inline Irep *begin();
+  inline Irep *end();
+  inline const Irep *begin() const;
+  inline const Irep *end() const;
+  inline Irep &operator[](std::size_t i);
+  inline const Irep &operator[](std::size_t i) const;
+  inline Irep &at(std::size_t i);  // (throws std::out_of_range, as a vector's)
+  inline const Irep &at(std::size_t i) const;
+
+ private:
+  Irep *first_ = nullptr;
+  std::size_t count_ = 0;
+};
+
 struct Irep {
   std::uint16_t nlocals = 0, nregs = 0;
   std::vector<std::uint8_t> iseq;  // ilen bytes
@@ -71,15 +95,49 @@ struct Irep {
   bool has_lv = false;
   bool has_dbg = false;
   std::vector<DbgFile> dbg_files;
-  std::vector<Irep> reps;
+  IrepList reps;
+  // (an irep is one element of its module's array: a copy would be outside it, with the same children)
+  Irep() = default;
+  Irep(Irep &&) = default;
+  Irep &operator=(Irep &&) = default;
+  Irep(const Irep &) = delete;
+  Irep &operator=(const Irep &) = delete;
 };
 
+inline Irep *IrepList::begin() { return first_; }
+inline Irep *IrepList::end() { return first_ + count_; }
+inline const Irep *IrepList::begin() const { return first_; }
+inline const Irep *IrepList::end() const { return first_ + count_; }
+inline Irep &IrepList::operator[](std::size_t i) { return first_[i]; }
+inline const Irep &IrepList::operator[](std::size_t i) const { return first_[i]; }
+inline Irep &IrepList::at(std::size_t i) {
+  if (i >= count_) throw std::out_of_range("irep child " + std::to_string(i) + " of " + std::to_string(count_));
+  return first_[i];
+}
+inline const Irep &IrepList::at(std::size_t i) const {
+  if (i >= count_) throw std::out_of_range("irep child " + std::to_string(i) + " of " + std::to_string(count_));
+  return first_[i];
+}
+
+// A RITE file. Every irep of it is an element of `ireps`, one array, in the order of the file's records (the irep tree
+// in preorder: the root, then each irep's children as one run before the runs of the ireps below them). So the address
+// order of two ireps is a property of the program, not of the allocator: the containers the lowering keys by an irep's
+// address (std::map<const Irep *, ...>, of which it has many) iterate in the same order in every build and run, and
+// what they feed into the output is the same. The array is not resized after reading (the ireps' `reps` point into
+// it), so a Module moves but does not copy.
 struct Module {
   std::uint32_t binary_size = 0;
   std::string compiler;          // "MATZ"
   std::string compiler_version;  // "0000"
   std::vector<std::string> dbg_filenames;
-  Irep root;                     // the top-level irep (the main program is irep 0)
+  std::vector<Irep> ireps;       // every irep; the top-level one (the main program, irep 0) first
+  Irep &root() { return ireps.front(); }
+  const Irep &root() const { return ireps.front(); }
+  Module() = default;
+  Module(Module &&) = default;
+  Module &operator=(Module &&) = default;
+  Module(const Module &) = delete;
+  Module &operator=(const Module &) = delete;
 };
 
 // The line of the instruction at pc (debug.c's debug_get_line of the file the pc is in), and that file's index in the

@@ -7005,13 +7005,17 @@ std::vector<std::pair<int, std::string>> owner_call_arms(const Shared &sh, const
       if (ij && ji) return {};
     }
   }
-  std::sort(arms.begin(), arms.end(), [&](const auto &a, const auto &b) {
-    const bool ab = may_inherit(sh, a.second, b.second);
-    const bool ba = may_inherit(sh, b.second, a.second);
-    if (ab != ba) return ab;
-    return a.first < b.first;
-  });
-  return arms;
+  // Subclasses before superclasses, otherwise by method number: each arm (they are in number order) goes before the first
+  // arm placed that its class may inherit from, or last. Not a std::sort by "inherits, else the number": that is no
+  // ordering (C < A by inheritance, A < B and B < C by number), so what a sort makes of it is the library's choice, and
+  // an arm of a superclass before its subclass's would take the subclass's instances.
+  std::vector<std::pair<int, std::string>> sorted;
+  for (const auto &arm : arms) {
+    auto at = sorted.begin();
+    while (at != sorted.end() && !may_inherit(sh, arm.second, at->second)) ++at;
+    sorted.insert(at, arm);
+  }
+  return sorted;
 }
 
 // MIXIN_ONLY: the target of a self call under a program that prepends, extends or evals a block, or -1. The name has one

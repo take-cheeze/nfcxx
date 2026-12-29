@@ -235,6 +235,13 @@ build() {
   # shellcheck disable=SC2086
   "$work/lower" --value="$VALUE" --pointer="$POINTER" $flags "$work/$base.rite" > "$work/$base.ir" 2> "$work/$base.err" \
     || { echo "lowering: $(cat "$work/$base.err")"; return 1; }
+  # ALLOC_ORDER: the IR is the same under a malloc whose addresses go the other way (alloc_so, below)
+  if [ -n "$alloc_so" ]; then
+    # shellcheck disable=SC2086
+    LD_PRELOAD=$alloc_so "$work/lower" --value="$VALUE" --pointer="$POINTER" $flags "$work/$base.rite" > "$work/$base.ir2" 2> /dev/null
+    cmp -s "$work/$base.ir" "$work/$base.ir2" || { echo "lowering: the IR depends on the allocator (another under alloc_reverse.c)"; return 1; }
+    rm -f "$work/$base.ir2"
+  fi
   # a line begins with "(" only where a top-level form does: the emitters' --stream splits the IR there
   if grep -nvE '^([^(]|$|\((ir-module|producer|abi-type|global|data|function)[ )])' "$work/$base.ir" > "$work/$base.err"; then
     echo "a form inside a function begins a line: $(head -n 1 "$work/$base.err" | cut -c1-200)"; return 1
@@ -464,6 +471,16 @@ if [ -n "$mrbc_batch" ]; then
   wait "${batch_pids[@]}"
 fi
 wait "$lower_pid" || exit 1
+# ALLOC_ORDER: the lowering's output is a function of the program: not of where the allocator puts things (the ireps are one
+# array in the file's order, mrb_rite.hpp's Module, so the many containers keyed by an irep's address iterate in program
+# order). Each program is lowered a second time under alloc_reverse.c, a malloc that hands out addresses in the opposite
+# order (LD_PRELOAD), and the two IRs are compared (build); lower/alloc_order.rb is a program whose instance variable
+# layout differed that way. Not checked where the library cannot be built or loaded (alloc_so stays empty).
+alloc_so=
+if cc -O1 -shared -fPIC -o "$work/alloc_reverse.so" "$dir/alloc_reverse.c" 2> /dev/null &&
+   LD_PRELOAD=$work/alloc_reverse.so ALLOC_REVERSE_SAY=1 "$work/lower" 2>&1 | grep -q '^alloc_reverse: in use$'; then
+  alloc_so=$work/alloc_reverse.so
+fi
 [ -z "$nfcast_pid" ] || wait "$nfcast_pid" || exit 1
 
 fail=0

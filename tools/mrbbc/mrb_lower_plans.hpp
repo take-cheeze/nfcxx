@@ -3756,7 +3756,7 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
       if (in.op == mrb::OP_LOADI8) v = x.at(1);
       else if (in.op == mrb::OP_LOADINEG) v = -static_cast<long long>(x.at(1));
       else if (in.op == mrb::OP_LOADI16) v = s16(x.at(1));
-      o << "  (set " << reg(a) << " (const long " << ((v << 1) | 1) << "))\n";
+      o << "  (set " << reg(a) << " (const long " << small_word(v) << "))\n";
       continue;
     }
     switch (in.op) {
@@ -3771,7 +3771,7 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
         std::int64_t value = k.kind == mrb::Pool::Kind::Int ? k.i : 0;  // (or a BigInt that fits: mrbc's form of 0xffffffff)
         if (k.kind != mrb::Pool::Kind::Int && !(k.kind == mrb::Pool::Kind::BigInt && bigint_value(k, value))) return {};
         if (value < small_min() || value > small_max()) return {};
-        o << "  (set " << reg(a) << " (const long " << ((value << 1) | 1) << "))\n";
+        o << "  (set " << reg(a) << " (const long " << small_word(value) << "))\n";
         break;
       }
       case mrb::OP_LOADNIL: o << "  (set " << reg(a) << " (const long 4))\n"; break;
@@ -3787,7 +3787,7 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
           break;
         }
         if (cr.kind != 1 || cr.imm_kind == 4 || (cr.imm_kind == 0 && (cr.word < small_min() || cr.word > small_max()))) return {};
-        o << "  (set " << reg(a) << " (const long " << (cr.imm_kind == 0 ? (cr.word << 1) | 1 : cr.imm_kind == 1 ? 4 : cr.imm_kind == 2 ? 20 : 0)
+        o << "  (set " << reg(a) << " (const long " << (cr.imm_kind == 0 ? small_word(cr.word) : cr.imm_kind == 1 ? 4 : cr.imm_kind == 2 ? 20 : 0)
           << "))\n";
         break;
       }
