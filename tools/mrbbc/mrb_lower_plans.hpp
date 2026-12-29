@@ -1127,24 +1127,37 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
   std::string code = g_sym_ids && !g_rc_counts ? fuse_symbol_operands(c, body) : body;
   if (g_source_positions && word_layout() && !g_rc_counts) code = drop_same_lines(code, c.reg(c.nregs - 1));
   const std::string ret = "(return)", leave = "(goto \"gc_leave\")", bind_mark = std::string("  ") + kBlockBindMark;
-  // Only a line that names a slot (or the frame), returns, or is the block's bind mark changes: the others between two of
-  // those are written as one piece.
+  // Only a line that names a slot (or the frame), returns, or is the block's bind mark changes: the text between two of
+  // those is written as one piece, and they are found by a search of the text, not line by line.
   const std::string_view text(code);
-  std::size_t kept = 0, next = 0;  // kept: the text from there to the line read is not written yet
-  for (std::size_t bol = 0; bol < text.size(); bol = next) {
-    const std::size_t eol = line_end(text, bol);
-    next = eol < text.size() ? eol + 1 : eol;
-    const std::string_view as_is = text.substr(bol, eol - bol);
-    if (as_is.find("$\"") == std::string_view::npos && as_is.find(ret) == std::string_view::npos && !(block_bind && as_is == bind_mark)) {
-      if (eol == text.size()) {  // (the last line, with no newline)
-        out.write(text.data() + kept, static_cast<std::streamsize>(eol - kept));
-        out << "\n";
-        kept = eol;
-      }
-      continue;
+  constexpr std::size_t none = std::string_view::npos;
+  const std::boyer_moore_horspool_searcher<const char *> find_ret(ret.data(), ret.data() + ret.size()),
+      find_mark(bind_mark.data(), bind_mark.data() + bind_mark.size());
+  auto found = [&](const char *hit) { return hit == text.data() + text.size() ? none : static_cast<std::size_t>(hit - text.data()); };
+  // the first of each at or after a place
+  auto slot_from = [&](std::size_t from) { return text.find("$\"", from); };
+  auto ret_from = [&](std::size_t from) { return found(std::search(text.data() + from, text.data() + text.size(), find_ret)); };
+  auto mark_from = [&](std::size_t from) {  // (a whole line)
+    if (!block_bind) return none;
+    for (std::size_t at = from; (at = found(std::search(text.data() + at, text.data() + text.size(), find_mark))) != none; ++at) {
+      const std::size_t end = at + bind_mark.size();
+      if ((at == 0 || text[at - 1] == '\n') && (end == text.size() || text[end] == '\n')) return at;
     }
+    return none;
+  };
+  std::size_t next_slot = slot_from(0), next_ret = ret_from(0), next_mark = mark_from(0);
+  std::size_t kept = 0;  // the text from there to the line read is not written yet
+  for (;;) {
+    const std::size_t hit = std::min({next_slot, next_ret, next_mark});
+    if (hit == none) break;
+    const std::size_t bol = text.rfind('\n', hit) + 1, eol = line_end(text, hit);  // (npos + 1 is 0)
+    const std::size_t next = eol < text.size() ? eol + 1 : eol;
+    if (next_slot < next) next_slot = slot_from(next);
+    if (next_ret < next) next_ret = ret_from(next);
+    if (next_mark < next) next_mark = mark_from(next);
     out.write(text.data() + kept, static_cast<std::streamsize>(bol - kept));
     kept = next;
+    const std::string_view as_is = text.substr(bol, eol - bol);
     std::string line(as_is);
     if (block_bind && line == bind_mark) {
       if (c.frame_in_gcf) continue;  // (bound at the entry)
@@ -1173,7 +1186,10 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
     }
     out << line << "\n";
   }
-  out.write(text.data() + kept, static_cast<std::streamsize>(text.size() - kept));
+  if (kept < text.size()) {
+    out.write(text.data() + kept, static_cast<std::streamsize>(text.size() - kept));
+    if (text.back() != '\n') out << "\n";  // (the last line, with no newline)
+  }
   out << "  (label \"gc_leave\")\n";
   if (region_data.empty()) {
     std::string leave_fargs = spec_farg_leave(c);  // (Float arguments passed unboxed)
