@@ -169,3 +169,11 @@ bool f(long a, C &ctx, int *rel, long *v) {
 }
 EOF
 assert_eq "use-nullptr: a product, a dereferenced member" "$("$BIN" --fast --checks='-*,modernize-use-nullptr' "$TMP/fixnp2.cc" -- -std=c++17 2>/dev/null)" ""
+
+# A pointer plus a size is arithmetic, not a concatenation.
+cat > "$TMP/cstrptr.cc" <<'SRC'
+#include <string>
+const char *end_of(const std::string &head) { return head.data() + head.size(); }
+std::string join(const std::string &a, const std::string &b) { return a.c_str() + b; }
+SRC
+assert_eq "string-cstr leaves pointer arithmetic alone" "$("$BIN" --fast --checks='-*,readability-redundant-string-cstr' "$TMP/cstrptr.cc" -- -std=c++17 2>/dev/null | sed 's/^[^:]*:\([0-9]*:[0-9]*\):.*/\1/')" "3:71"

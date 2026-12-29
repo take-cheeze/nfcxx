@@ -783,7 +783,9 @@ void string_cstr(const TokenPass &pass, const Decls &decls) {
     } else if (is_equality(b) || b.kind == EDG_TOK_PLUS || b.kind == EDG_TOK_LT) {
       hit = from >= 2 && stringy(t[from - 2].text, 0);
     } else if (is_equality(t[to + 1]) || next == EDG_TOK_PLUS) {
-      hit = to + 2 < n && stringy(t[to + 2].text, 0);
+      /* `s.data() + s.size()` adds to a pointer: the string is not the operand. */
+      const int after = to + 3 < n ? t[to + 3].kind : EDG_TOK_SEMI;
+      hit = to + 2 < n && stringy(t[to + 2].text, 0) && after != EDG_TOK_DOT && after != EDG_TOK_LBRACKET;
     } else if (b.kind == EDG_TOK_LPAREN || b.kind == EDG_TOK_COMMA) {
       size_t p = from - 1, arg = 0;
       int depth = 0;
