@@ -1366,6 +1366,11 @@ static void tidy_check_wave6_operation(an_expr_node_ptr expr) {
       if (cls->kind == tk_union) through_union = TRUE;
       cls = skip_typerefs(parent_class_of(cls));
     }
+    /* Nor through a typedef's name, which clang's matcher stops at. */
+    for (a_type_ptr t = ops->type; through_union && t != NULL && t->kind == tk_typeref;
+         t = t->variant.typeref.type) {
+      if (t->source_corresp.name != NULL) through_union = FALSE;
+    }
     if (through_union) {
       tidy_report(&ops->next->expr_range.start, "cppcoreguidelines-pro-type-union-access",
                   "do not access members of unions; consider using (boost::)variant instead");
@@ -1391,7 +1396,13 @@ static void tidy_check_wave6_operation(an_expr_node_ptr expr) {
       an_expr_node_ptr decayed = base->variant.operation.operands;
       a_type_ptr at = decayed != NULL && decayed->type != NULL ? skip_typerefs(decayed->type) : NULL;
       const a_boolean vla = at != NULL && at->kind == tk_array && at->variant.array.is_vla;
-      if (index != NULL && index->kind != enk_constant && !vla) {
+      /* A reference to an array is not an array to the check. */
+      const a_boolean through_reference =
+          decayed != NULL && decayed->kind == enk_operation && decayed->variant.operation.kind == eok_ref_indirect;
+      /* The check passes over implicit code, which a lambda's body is in. */
+      const a_boolean in_lambda = g_curr_routine != NULL && g_curr_routine->source_corresp.is_class_member &&
+                                  tidy_is_lambda_class((a_type_ptr)parent_class_of(g_curr_routine));
+      if (index != NULL && index->kind != enk_constant && !vla && !in_lambda && !through_reference) {
         tidy_report(&expr->expr_range.start, "cppcoreguidelines-pro-bounds-constant-array-index",
                     "do not use array subscript when the index is not an integer constant expression");
       }

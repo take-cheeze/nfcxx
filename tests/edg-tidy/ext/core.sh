@@ -993,3 +993,28 @@ echo "=== identifier length of bindings and later declarators ==="
 out="$("$BIN" --checks='-*,readability-identifier-length' "$TMP/idlen/s.cpp" -- -std=c++17 |
   sed -n 's#^.*/s.cpp:\([0-9]*:[0-9]*\): warning: .*#\1#p' | LC_ALL=C sort -u -t: -k1n -k2n | tr '\n' ' ')"
 assert_eq "identifier length" "$out" '5:27 5:32 7:21 7:24 8:14 8:18 9:9 11:29 11:37 13:36 13:52 14:30 16:29 16:36 16:44 '
+
+# Neither check of clang-tidy 23 sees an array through a reference, the index in
+# a lambda, or a union through a typedef's name.
+{
+  cat >"$TMP/bounds.cpp" <<'X'
+typedef union W { long i; double d; } W;
+union U { int a; float f; };
+struct S { int (&m)[3]; int o[3]; };
+int g[3];
+int (&gr)[3] = g;
+void f(int (&r)[3], int i, S &s, W w, U u) {
+  r[i] = 0;
+  s.m[i] = 0;
+  s.o[i] = 0;
+  gr[i] = 0;
+  g[i] = 0;
+  w.i = 1;
+  u.a = 1;
+  [&] { g[i] = 0; };
+}
+X
+  out=$("$BIN" --semantic --checks='-*,cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-type-union-access' \
+    "$TMP/bounds.cpp" -- -std=c++17 2>&1 | grep -o '[0-9]*:[0-9]*: warning:' | sed 's/: warning://' | tr '\n' ' ')
+  assert_eq "array through a reference or in a lambda, union through a typedef" "$out" "9:3 11:3 13:5 "
+}
