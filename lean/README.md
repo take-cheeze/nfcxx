@@ -45,6 +45,12 @@ run is fuel-bounded, and so is the nesting of calls.
 The checker also builds with nfcxx itself (LeanPathB -> Path B -> QBE) and must agree with the lake build on every
 golden and command: `tests/lean-pathb/selfhost/run.sh` (docs/notes/lean-pathb.md, "Self-hosting the IR checker").
 
+## Locked statements (`Spec/`)
+
+The statements of the theorems cited below, and the axioms under their proofs, are kept in `Spec/statements.txt` and
+compared with what Lean has on every run of `tests/lean/statements/run.sh`: a statement cannot be weakened to get a
+proof through without that file changing (`Spec/README.md`).
+
 ## The integer operators against the C++ draft (`NfcxxIR/CxxInt.lean`)
 
 The semantics above is nfcxx's own reading of what the IR's integer operators mean. `CxxInt.lean` states what the C++

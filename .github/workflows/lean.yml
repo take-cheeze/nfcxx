@@ -60,6 +60,9 @@ jobs:
       - name: The IR checker on the goldens
         run: bash tests/lean/run.sh
 
+      - name: The locked theorem statements and their axioms
+        run: bash tests/lean/statements/run.sh
+
       - name: Hand-written dumps through the lowering
         run: bash tests/lean-pathb/lower/run.sh
 

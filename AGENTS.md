@@ -18,3 +18,15 @@ that assumption sound.
   (see `tests/mrbbc/lower/typed/` and `tests/mrbbc/lower/ivar_static.rb`).
 - The design notes are `docs/notes/mrbbc-pathb.md` and `docs/notes/mrbbc-unported-bc2cpp-rules.md`.
 
+
+## Locked theorem statements (lean/Spec)
+
+`lean/Spec/statements.txt` holds the statements of the theorems the proved code is trusted for, as Lean prints them,
+with the axioms under each proof; `tests/lean/statements/run.sh` fails when one differs (`lean/Spec/README.md`).
+
+- A proof may change freely. A statement may not change to make a proof go through: no added hypothesis, no weaker
+  conclusion, no `axiom`, no `sorry`. When a statement cannot be proved as it stands, say so, with a counterexample
+  if there is one, and ask.
+- `tests/lean/statements/run.sh --update` rewrites the file. Run it only for a change of statement that was asked
+  for or agreed to, and name each changed statement in the commit message.
+- A new theorem that code is trusted for is added to `lean/Spec/theorems.txt` with its statement.
