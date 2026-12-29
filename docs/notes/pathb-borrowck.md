@@ -4466,8 +4466,11 @@ A function of more than 20000 statements that has an opaque one is refused (`ASS
 
 #### Kept results
 
-With a compile cache (`--cache=DIR`, `NFCXX_CACHE`) or `NFCXX_BORROWCK_CACHE=DIR` (`0`: none) the checker keeps what it found of each
-function in `borrowck/VERSION` there (its own `--cache DIR`; VERSION is a digest of the checker). An object that the compile cache
+The checker keeps what it found of each function (its own `--cache DIR`), in a directory named VERSION, a digest of the checker:
+under `NFCXX_BORROWCK_CACHE=DIR` (`0`: keep nothing), else under `borrowck/` of a compile cache (`--cache=DIR`, `NFCXX_CACHE`),
+else under `nfcxx/borrowck/` of the user's cache directory (`XDG_CACHE_HOME`, else `~/.cache`). From that last one, a version that
+no compile used for 14 days is removed; a directory that was named is left as it is. Its size: 14 MB of entries for a 26 MB IR dump,
+56 MB for an 89 MB one. An object that the compile cache
 gives back needs no check at all; this is for a file that was edited, whose other functions are as they were.
 
 The key of a function (`BorrowCache`) is a digest of all that its search and check read: its text, what the module says of each name

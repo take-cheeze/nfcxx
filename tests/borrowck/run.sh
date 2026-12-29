@@ -7,6 +7,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 nfcxx=./nfcxx
 tmp=$(mktemp -d)
+export XDG_CACHE_HOME="$tmp/xdg" # no result kept by an earlier run of the suite, or by the user's builds, answers a check here
 trap 'rm -rf "$tmp"' EXIT
 cases=tests/borrowck/cases
 fail=0
@@ -323,6 +324,18 @@ mkdir "$tmp/keep"; echo old > "$tmp/keep/x.o"
 $nfcxx -fborrowck -c "$cases/dangle.cpp" -o "$tmp/keep/x.o" 2>/dev/null && bad "dangle.cpp was built"
 if [ "$(cat "$tmp/keep/x.o")" = old ] && [ "$(ls "$tmp/keep")" = x.o ]; then ok "a failed check leaves the output as it was"
 else bad "a failed check changed the output"; ls -l "$tmp/keep"; fi
+
+# Where they are kept when no directory is named: the user's cache directory, from which old versions of the checker go.
+printf 'int global;\nint *pick(int *p) { return *p ? &global : nullptr; }\n' > "$tmp/own.cpp"
+own="$tmp/own-cache/nfcxx/borrowck"
+mkdir -p "$own/0123456789abcdef" "$own/fedcba9876543210" "$own/not-a-version"
+touch -d '30 days ago' "$own/0123456789abcdef" "$own/not-a-version"
+XDG_CACHE_HOME="$tmp/own-cache" NFCXX_BORROWCK_CACHE= NFCXX_CACHE= $nfcxx -fborrowck -c "$tmp/own.cpp" -o "$tmp/own.o" 2>"$tmp/err" || { bad "cache: default directory"; cat "$tmp/err"; }
+if [ "$(find "$own" -type f | wc -l)" -gt 0 ]; then ok "cache: kept in the user's cache directory by default"; else bad "cache: nothing kept by default"; fi
+if [ ! -e "$own/0123456789abcdef" ] && [ -d "$own/fedcba9876543210" ] && [ -d "$own/not-a-version" ]; then ok "cache: only old versions are removed"
+else bad "cache: the wrong directories were removed"; ls "$own"; fi
+XDG_CACHE_HOME="$tmp/no-cache" NFCXX_BORROWCK_CACHE=0 $nfcxx -fborrowck -c "$tmp/own.cpp" -o "$tmp/own.o" 2>"$tmp/err"
+[ ! -e "$tmp/no-cache" ] && ok "cache: NFCXX_BORROWCK_CACHE=0 keeps nothing" || bad "cache: NFCXX_BORROWCK_CACHE=0 wrote results"
 
 # Kept results (--cache=DIR, NFCXX_BORROWCK_CACHE): the caller's text is the same in both programs, what its callee returns is not, so
 # neither may be judged by what was kept of the other. Lines before a function change nothing.

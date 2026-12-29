@@ -332,19 +332,43 @@ def borrowck_jobs(size)
 end
 
 # Where the borrow checker keeps what it found of each function (its --cache), or nil: NFCXX_BORROWCK_CACHE=DIR (0: nowhere), else
-# in the compile cache's directory when there is one. A directory for each version of the checker.
+# in the compile cache's directory when there is one, else in the user's cache directory. A directory for each version of the checker.
+BORROWCK_CACHE_DAYS = 14 # a version unused this long is removed from the user's cache directory (not from a directory that was named)
+
 def borrowck_cache(checker)
   dir = ENV["NFCXX_BORROWCK_CACHE"].to_s
   return nil if dir == "0"
 
   dir = File.join(ENV["NFCXX_CACHE"], "borrowck") if dir.empty? && !ENV["NFCXX_CACHE"].to_s.empty?
-  return nil if dir.empty?
+  own = dir.empty?
+  if own
+    # (a relative XDG_CACHE_HOME or HOME would put the cache in whatever directory the compile runs in)
+    base = ENV["XDG_CACHE_HOME"].to_s
+    base = File.join(ENV["HOME"].to_s, ".cache") unless base.start_with?("/")
+    return nil if base == "/.cache" || !base.start_with?("/")
 
-  dir = File.join(dir, Digest::SHA256.hexdigest(File.binread(checker))[0, 16])
-  FileUtils.mkdir_p(dir)
-  dir
+    dir = File.join(base, "nfcxx", "borrowck")
+  end
+  version = File.join(dir, Digest::SHA256.hexdigest(File.binread(checker))[0, 16])
+  FileUtils.mkdir_p(version)
+  drop_old_borrowck_caches(dir, version) if own
+  version
 rescue SystemCallError
   nil
+end
+
+# Marks the version VERSION of DIR used, and removes the others that were not used for BORROWCK_CACHE_DAYS days.
+def drop_old_borrowck_caches(dir, version)
+  now = Time.now
+  File.utime(now, now, version)
+  Dir.children(dir).each do |name|
+    other = File.join(dir, name)
+    next unless name.match?(/\A[0-9a-f]{16}\z/) && other != version
+    at = File.lstat(other)
+    FileUtils.rm_rf(other) if at.directory? && now - at.mtime > BORROWCK_CACHE_DAYS * 86_400
+  end
+rescue SystemCallError
+  nil # (another compile removed it first)
 end
 
 # The command of the IR passes on flat arrays (scripts/pathb-ir-flat.rb, docs/notes/pathb-ir-flat.md) for an IR of SIZE bytes: the
