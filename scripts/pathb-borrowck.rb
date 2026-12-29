@@ -11300,7 +11300,10 @@ class SummaryInference
           if cty.is_a?(Array) && cty[0] == 'struct' && cty[1].is_a?(IRStr) && CLOSURE_OPS.key?(cty[1].to_s)
             CLOSURE_OPS[cty[1].to_s].each { |c| @callees[name] << c if @functions.key?(c) && !@callees[name].include?(c) }
           end
-          x.each { |y| collect.call(y) }
+          i = -1
+          while (i += 1) < x.length
+            collect.call(x[i]) unless String === x[i] # (a name by itself is no reference)
+          end
         elsif x.is_a?(IRStr) && CLOSURE_OPS.key?(x.to_s)
           @closures[name].concat(CLOSURE_OPS[x.to_s])
         end
@@ -13660,7 +13663,19 @@ class Devirtualizer
   end
 
   # F with the virtual calls it makes resolved, or F itself.
+  # Whether X has a call through a register, the only statement that rewrite changes.
+  def indirect_call?(x)
+    return false unless x.is_a?(Array)
+    return true if x[0] == 'call' && x.length >= 3 && x[2].is_a?(String) && x[2].start_with?('%')
+    i = -1
+    while (i += 1) < x.length
+      return true if x[i].is_a?(Array) && indirect_call?(x[i])
+    end
+    false
+  end
+
   def rewrite(f)
+    return f unless indirect_call?(f) # (most functions: what follows finds out what each register and local is)
     regs = {}
     slots = {}
     uses = {}
@@ -13673,10 +13688,8 @@ class Devirtualizer
       next unless bh(x) == 'params'
       x.drop(1).each { |p| regs[p[1]] = [p[3], nil] if bh(p) == 'param' && p[1].is_a?(String) }
     end
-    indirect = false
     scan = lambda do |x|
       next unless x.is_a?(Array)
-      indirect = true if bh(x) == 'call' && x.length >= 3 && x[2].is_a?(String) && x[2].start_with?('%')
       if bh(x) == 'let' && x.length == 4 && x[1].is_a?(String)
         regs[x[1]] = [x[2], x[3]]
       elsif bh(x) == 'slot' && x[1].is_a?(IRStr)
@@ -13737,7 +13750,6 @@ class Devirtualizer
       end
     end
     scan.call(f)
-    return f unless indirect
     # (a form with no such call in it is itself in the result)
     walk = lambda do |x|
       next x unless x.is_a?(Array)
@@ -13837,7 +13849,10 @@ def emitted_functions(forms, trusted = {})
     if x.is_a?(IRSym)
       out << x.name if x.sig == '@' || x.sig == '&'
     elsif x.is_a?(Array)
-      x.each { |y| refs.call(y, out) }
+      i = -1
+      while (i += 1) < x.length
+        refs.call(x[i], out) unless String === x[i]
+      end
     end
   end
   until work.empty?
@@ -14431,8 +14446,11 @@ class HeapWalk
 
   def assigned(x)
     return unless x.is_a?(Array)
-    @set[x[1]] = (@set[x[1]] || 0) + 1 if bh(x) == 'set'
-    x.each { |y| assigned(y) }
+    @set[x[1]] = (@set[x[1]] || 0) + 1 if x[0] == 'set'
+    i = -1
+    while (i += 1) < x.length
+      assigned(x[i]) if x[i].is_a?(Array) # (most of a form is names)
+    end
   end
 
   # The forms whose slot names are no use of the slot's value.
@@ -14450,7 +14468,10 @@ class HeapWalk
       @stores[x[2].name] = (@stores[x[2].name] || 0) + 1
       return mentions(x[3])
     end
-    x.each { |y| mentions(y) }
+    i = -1
+    while (i += 1) < x.length
+      mentions(x[i]) unless String === x[i] # (most of a form is names, which mention no local)
+    end
   end
 
   # The locals whose address goes somewhere that this walk does not follow, and how many jumps go to each label.
