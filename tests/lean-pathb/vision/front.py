@@ -239,6 +239,7 @@ WARPED += [(f, c) for fs, cs in (
     (("gray", "yuv422p", "yuva420p", "gbrap"), ("vaguedenoiser", "vaguedenoiser=9:hard:3:60", "vaguedenoiser=threshold=30:method=soft:percent=100:planes=5", "vaguedenoiser=4:nsteps=1:planes=1")),
     (("yuv420p", "yuv422p", "yuva444p"), ("owdenoise", "owdenoise=ls=20:cs=3", "owdenoise=ls=0", "owdenoise=16:.5:300")),
     (("yuv444p",), ("owdenoise=ls=20:cs=0",)),
+    (("gbrp",), ("dctdnoiz=s=4.5",)),  # one case: its C takes most of a minute to compile
     (("gray",), tuple(f"v360={k}:e:w=60:h=40:yaw={i * 31 - 170}:pitch={i * 9 - 40}" for i, k in enumerate(KINDS)) + tuple(f"v360=e:{k}:interp={i}:w=60:h=44:roll=40" for k in KINDS for i in ("near", "cubic"))),
     (("yuv420p", "yuv422p", "yuva444p", "gbrp"), ("v360", "v360=e:flat:lagrange9", "v360=c3x2:c6x1:sp16:in_forder=dlrbfu:in_frot=012301:out_forder=bfdulr:out_frot=321000:in_pad=.05:fout_pad=2", "v360=e:flat:in_stereo=sbs:h_fov=100:v_fov=70:ih_flip=1",
                                                   "v360=dfisheye:e:in_stereo=tb:d_flip=1:h_offset=.2:id_fov=200", "v360=e:sg:in_trans=1:out_trans=1:h_flip=1:v_flip=1:d_fov=230", "v360=flat:fisheye:iv_flip=1:v_offset=-.3:rorder=ryp:yaw=20:roll=9"))) for f in fs for c in cs]
@@ -574,7 +575,7 @@ def commands():
                  "geq", "geq=r=1", "geq=T", "geq=lum=9:r=9", "geq='sin(p(X,Y)*X)'", "geq='p(X,Y)/(p(X+1,Y)-9)'", "geq='sqrt(p(X,Y)-p(X+1,Y))'", "geq='lumsum(X,Y)'", "geq='pow(p(X,Y),X)'", "geq='p(0/0,Y)'", "geq=9:i=cubic",
                  "format=rgb24,geq=r=1", "format=rgb24,split[a][b];[a][b]haldclut", "scale2ref", "deblock",
                  "bitplanenoise", "bitplanenoise=1:1,crop=1:1,bitplanenoise=1:1", "pp7", "crop=7:9,pp7=5", "crop=9:9,nlmeans=r=19", "nlmeans=r=19", "vaguedenoiser=type=bayes", "vaguedenoiser=0", "crop=4:4,vaguedenoiser",
-                 "owdenoise", "format=yuv420p,owdenoise=cs=0", "split[a][b];[a][b]morpho", "crop=1:9,split[a][b];[a][b]varblur", "split[a][b];[b]crop=3:3[c];[a][c]morpho=structure=first", "split[a][b];[b]crop=12:11[c];[a][c]morpho", "v360=e:eac", "v360=tetrahedron:e", "v360=out_stereo=sbs", "v360=alpha_mask=1", "v360=interp=lanczos", "v360=w=20", "v360=in_forder=rrudfb"):
+                 "owdenoise", "format=yuv420p,owdenoise=cs=0", "format=rgb24,dctdnoiz=overlap=3", "format=rgb24,dctdnoiz=n=4", "format=rgb24,dctdnoiz=e=1", "dctdnoiz", "split[a][b];[a][b]morpho", "crop=1:9,split[a][b];[a][b]varblur", "split[a][b];[b]crop=3:3[c];[a][c]morpho=structure=first", "split[a][b];[b]crop=12:11[c];[a][c]morpho", "v360=e:eac", "v360=tetrahedron:e", "v360=out_stereo=sbs", "v360=alpha_mask=1", "v360=interp=lanczos", "v360=w=20", "v360=in_forder=rrudfb"):
         refused(f"the filters {text}", lambda t=text: vision_ffmpeg.to_model(command("gray", 53, 67, t)))
     for fmt, text in (("gray", "exposure"), ("gbrp", "tonemap"), ("gbrpf32le", "negate"), ("gbrpf32le", "hflip"), ("gbrpf32le", "format=gbrp"), ("gbrp", "format=gbrpf32le"),
                       ("gbrpf32le", "scale=20:20"), ("gbrpf32le", "tonemap=gamma"), ("gbrpf32le", "setparams=colorspace=bt709,tonemap"), ("gbrpf32le", "colorchannelmixer=pc=lum")):

@@ -129,6 +129,7 @@ not see a file's metadata: a rotation, or a mark that the frames have the full r
 | alpha, and what is keyed | `alphaextract alphamerge colorkey colorhold chromakey lumakey hsvkey hsvhold despill` |
 | warps | `rotate shear perspective lenscorrection displace` |
 | wavelets | `vaguedenoiser owdenoise` |
+| a transform of blocks | `dctdnoiz` |
 | pictures of a sphere | `v360` |
 | an expression for each pixel | `geq` |
 | planes, fields, drawing | `extractplanes mergeplanes shuffleplanes swapuv chromashift rgbashift field il fieldorder drawbox drawgrid delogo removelogo stereo3d` |
@@ -148,9 +149,9 @@ not see a file's metadata: a rotation, or a mark that the frames have the full r
 | what a measuring filter marks on the picture | `signalstats` with `out=` |
 | frames kept by what is in them | `mpdecimate decimate thumbnail` |
 
-That is 194 of the 301 video filters of ffmpeg 6.1.1 that run on the CPU (another 67 need a GPU or a device): 64%, on 18 of its pixel
+That is 195 of the 301 video filters of ffmpeg 6.1.1 that run on the CPU (another 67 need a GPU or a device): 64%, on 18 of its pixel
 formats. Some options are refused by name. All but the first row are written in Python after ffmpeg's C and assembly (`vision_filters.py`,
-`vision_ffmpeg_filters.py`; for warps, `geq` and what else is new with them `vision_filters_warp.py`, `vision_filters_geq.py`, `vision_ffmpeg_warp.py`; for noise and wavelets `vision_filters_denoise.py`, for `v360` `vision_filters_360.py`, their options in `vision_ffmpeg_denoise.py`; for alpha and the others of that batch `vision_filters_key.py`, `vision_ffmpeg_key.py`; for the last six rows `vision_filters_time.py`, `vision_ffmpeg_time.py`, and `vision_filters_content.py` for the choice of frames), in exact integers, or in float32 or double with the same operations in the same order: tested, not proved. The filters that count pixels are in `vision_filters_counts.py` and `vision_ffmpeg_counts.py`; their
+`vision_ffmpeg_filters.py`; for warps, `geq` and what else is new with them `vision_filters_warp.py`, `vision_filters_geq.py`, `vision_ffmpeg_warp.py`; for noise, wavelets and `dctdnoiz` `vision_filters_denoise.py`, for `v360` `vision_filters_360.py`, their options in `vision_ffmpeg_denoise.py`; for alpha and the others of that batch `vision_filters_key.py`, `vision_ffmpeg_key.py`; for the last six rows `vision_filters_time.py`, `vision_ffmpeg_time.py`, and `vision_filters_content.py` for the choice of frames), in exact integers, or in float32 or double with the same operations in the same order: tested, not proved. The filters that count pixels are in `vision_filters_counts.py` and `vision_ffmpeg_counts.py`; their
 counts come from `ScatterElements` that adds. Refused: `histeq`'s antibanding (it draws numbers one pixel after the other); `histogram`'s
 logarithmic levels; `waveform`'s other filters than lowpass, its envelope, graticule and tints; `vectorscope`'s mode `color4`, envelope,
 graticule, thresholds, tints and gray frames; `midequalizer` over 2^24 pixels. `datascope` (every mode, both formats of numbers, the axes) is in `vision_filters_scope.py`: each number has a fixed
@@ -205,6 +206,11 @@ promised). The frames must be read in this format: ffmpeg converts to and from i
 and `scale` to or from it are refused, as are all other filters of such frames. `tonemap=gamma` (the maths library's `pow`),
 `desat` on frames that have a matrix, `pc` of `colorchannelmixer`, `preserve` of `colorlevels` and levels measured from the frame are
 refused; `lut3d` of float frames too (its x86 code fuses products and sums).
+
+`dctdnoiz` is its C in float32 operators, operation for operation: the DCT of the blocks of 8 at every place, then the terms
+that each block adds to a pixel, in the order in which one thread adds them. Only that: with steps between the blocks
+(`overlap` below 7) ffmpeg's threads start them at different rows, so its output depends on their number, and `n=4` and `expr`
+are refused too. A frame makes a model of some 6000 nodes, whose C takes gcc most of a minute.
 
 `pp` is libpostproc as built for SSE2, whose averages round up: `li ci md fd l5 lb`, each alone, also with `|y` (not on the chroma) or `|n`
 (not on the luma). The deblocking and denoising subfilters (and so the default, `de`) are refused, as are frames of fewer than 16 rows and `l5`
