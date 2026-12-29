@@ -23,6 +23,13 @@ if ! NFCXX_BACKEND=gcc "$root/nfcxx" "${flags[@]}" -I"$root/lib/cuda/host" "$roo
   echo "FAIL vec.cu does not build"; tail -n 30 "$out/log"; exit 1
 fi
 echo "ok   vec.cu builds"
+# the host side of a .cu in a shared library: its function-local statics (a launch's kernel table is two of them)
+guard=$root/tests/cuda/metal/guard
+if ! NFCXX_BACKEND=gcc "$root/nfcxx" -std=c++17 -shared -fPIC "$guard.cpp" -o "$out/libguard.dylib" > "$out/log" 2>&1 ||
+   ! "${CXX:-c++}" -std=c++17 "${guard}_main.cpp" "$out/libguard.dylib" -Wl,-rpath,"$out" -o "$out/guard" >> "$out/log" 2>&1; then
+  echo "FAIL guard.cpp does not build"; tail -n 30 "$out/log"; exit 1
+fi
+"$out/guard" || exit 1
 rc=0
 for t in target fmad vec; do
   "$out/$t" > "$out/run" 2>&1; s=$?

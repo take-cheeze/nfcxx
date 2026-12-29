@@ -39,6 +39,13 @@ How the model of CUDA maps:
 - One launch per command buffer is simple and not fast; nothing has been measured.
 - InstantGS does not work yet (below).
 
+## Memory of another API
+
+`nfcxxMetalImportBuffer` (`lib/metal/nfcxx_metal.h`) makes an `MTLBuffer` one that kernels may use, so a kernel works on a
+PyTorch MPS tensor where it is (`tests/cuda/metal/torch/run.sh`, with `PYTHON` set to the full path of a Python that has
+torch; CI does not run it). From Python, the buffer is `t.untyped_storage().data_ptr()` and the tensor starts
+`t.storage_offset()` elements into it.
+
 ## Tests
 
 `tests/cuda/metal/run.sh` builds `tests/cuda/vulkan`'s programs with `-DNFCXX_NO_DOUBLE` and `vec.cu`, and runs them.
@@ -58,4 +65,5 @@ What the port changes:
 - `ImageTileSplitRule::depth_factor` is a `float`.
 
 The sort and the bucket offsets are run and checked against the CPU; nothing else of InstantGS has been run. Their speed has
-not been measured. Training needs InstantGS's host side on PyTorch's MPS device, which is not done.
+not been measured. Training needs InstantGS's host side on PyTorch's MPS device, which is not done: it uses the CUDA
+driver's virtual memory for its growing buffers, PyTorch's CUDA allocator and streams, and CUDA tensors throughout.

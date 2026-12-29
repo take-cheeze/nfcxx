@@ -87,7 +87,8 @@ struct Ctx {
     --it;
     const uint64_t off = at - it->first;
     if (off > it->second.size || n > it->second.size - off) return nullptr;
-    return static_cast<char *>(it->second.buffer.contents) + off;
+    char *const base = static_cast<char *>(it->second.buffer.contents);   // null for an imported private buffer
+    return base ? base + off : nullptr;
   }
 };
 
@@ -276,6 +277,23 @@ cudaError_t cudaMalloc(void **p, size_t n) {
   if (!a) return fail(cudaErrorMemoryAllocation);
   *p = reinterpret_cast<void *>(a);
   return cudaSuccess;
+}
+// lib/metal/nfcxx_metal.h: a buffer of the program's own (a PyTorch MPS tensor's) is made one that kernels may use. It is
+// held until cudaFree of the address.
+extern "C" void *nfcxxMetalImportBuffer(void *mtl_buffer) {
+  Lock guard(g_lock);
+  Ctx *c = context();
+  if (!c) {
+    fail(cudaErrorNoDevice);
+    return nullptr;
+  }
+  id<MTLBuffer> b = (__bridge id<MTLBuffer>)mtl_buffer;
+  if (!b || b.device != c->device) {
+    fail(cudaErrorInvalidValue);
+    return nullptr;
+  }
+  c->buffers[b.gpuAddress] = Buffer{b, b.length, false};
+  return reinterpret_cast<void *>(b.gpuAddress);
 }
 cudaError_t cudaFree(void *p) {
   CTX(c);
