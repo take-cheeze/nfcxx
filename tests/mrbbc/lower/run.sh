@@ -1393,7 +1393,7 @@ if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ body_notes == $MRBBC_LOWER_ONLY ]]; then
     dyn=$(grep -c '^(global "mrbbc_cobj[0-9]*" ' "$work/bn_body_notes_dyn.ir")
     stack=$(grep -c 'mrbbc_new_stack' "$work/bn_body_notes.ir")
     if [ "$static" != 1 ] || [ "$dyn" != 0 ] || [ "$stack" != 1 ]; then
-      echo "FAIL body_notes: $static static Arrays (1 expected: KEPT), $dyn with a const_get (0 expected), $stack instances on the stack (1 expected: Pen#near's)"
+      echo "FAIL body_notes: $static static Arrays (1 expected: KEPT), $dyn with a const_get (0 expected), $stack instances on the stack (1 expected: NotePen#near's)"
       fail=1
     fi
   fi
