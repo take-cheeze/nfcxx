@@ -1411,6 +1411,16 @@ static void tidy_check_wave6_operation(an_expr_node_ptr expr) {
     }
   }
 
+  /* `obj.static_member`, data or function.  In a template the member may be
+     anything yet. */
+  if ((op == eok_dot_static || op == eok_points_to_static) && ops != NULL && ops->next != NULL &&
+      (ops->next->kind == enk_variable ||
+       (ops->next->kind == enk_routine && ops->next->variant.routine.ptr != NULL)) &&
+      ops->type != NULL && skip_typerefs(ops->type)->kind != tk_template_param) {
+    tidy_report(&expr->expr_range.start, "readability-static-accessed-through-instance",
+                "static member accessed through instance");
+  }
+
   if (op == eok_derived_class_cast) {
     /* tier2_checks.cc keeps this only where the source says static_cast. */
     tidy_report(&expr->expr_range.start, "cppcoreguidelines-pro-type-static-cast-downcast",
@@ -2339,14 +2349,6 @@ static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
     /* Call-site checks: bugprone-unused-return-value, performance-move-const-arg, slicing, static-through-instance, string-integer-assignment */
     if ((op == eok_call || op == eok_dot_member_call || op == eok_points_to_member_call) &&
         ops != NULL) {
-      if (in_prim && ops->kind == enk_operation &&
-          (ops->variant.operation.kind == eok_dot_static ||
-           ops->variant.operation.kind == eok_points_to_static)) {
-        push_sem_diag(EDG_SEM_STATIC_THROUGH_INSTANCE,
-                      "readability-static-accessed-through-instance",
-                      (uint32_t)eline, ecol,
-                      "static member accessed through instance", NULL);
-      }
       an_expr_node_ptr fn_expr = ops;
       while (fn_expr && fn_expr->kind == enk_operation &&
              (fn_expr->variant.operation.kind == eok_parens ||
@@ -2370,15 +2372,6 @@ static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
       if (c_in_prim && callee != NULL) {
         eline = cline;
         ecol = ccol;
-        /* readability-static-accessed-through-instance: obj.static_fn() */
-        if (ops->kind == enk_operation &&
-            (ops->variant.operation.kind == eok_dot_static ||
-             ops->variant.operation.kind == eok_points_to_static)) {
-          push_sem_diag(EDG_SEM_STATIC_THROUGH_INSTANCE,
-                        "readability-static-accessed-through-instance",
-                        (uint32_t)eline, ecol,
-                        "static member accessed through instance; use class name instead", NULL);
-        }
         const char *cname = tidy_name(&callee->source_corresp);
         /* performance-move-const-arg: std::move(const_or_trivial) */
         if (cname && strcmp(cname, "move") == 0 && ops->next != NULL) {

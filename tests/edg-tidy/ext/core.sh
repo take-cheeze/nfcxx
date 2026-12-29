@@ -1018,3 +1018,22 @@ X
     "$TMP/bounds.cpp" -- -std=c++17 2>&1 | grep -o '[0-9]*:[0-9]*: warning:' | sed 's/: warning://' | tr '\n' ' ')
   assert_eq "array through a reference or in a lambda, union through a typedef" "$out" "9:3 11:3 13:5 "
 }
+
+# A static member through an object, data too; not what a template may mean.
+{
+  cat >"$TMP/static.cpp" <<'X'
+struct S { static int v; static void f(); int m; };
+void g(S s, S *p) {
+  s.v = 1;
+  s.f();
+  p->f();
+  (void)p->v;
+  s.m = 1;
+  (void)S::v;
+}
+template <class T> struct W : S { void a(T *q) { q->next->step(1); q->e.T::eval(); } };
+X
+  out=$("$BIN" --semantic --checks='-*,readability-static-accessed-through-instance' "$TMP/static.cpp" -- -std=c++17 2>&1 |
+    grep -o '[0-9]*:[0-9]*: warning:' | sed 's/: warning://' | tr '\n' ' ')
+  assert_eq "static members through an instance" "$out" "3:3 4:3 5:3 6:9 "
+}
