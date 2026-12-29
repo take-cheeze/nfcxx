@@ -835,3 +835,35 @@ X
     grep -o '[0-9]*:[0-9]*: warning:' | sed 's/: warning://' | tr '\n' ' ')
   assert_eq "flp30 and assembler labels" "$out" "2:28 4:18 7:17 10:19 11:8 12:12 "
 }
+
+# Each declaration directly in namespace std or posix, as clang-tidy 23 places it.
+{
+  cat >"$TMP/stdns.cpp" <<'X'
+namespace std {
+void a() {}
+void b(int);
+inline void c() {}
+int v;
+extern int w;
+struct S {};
+struct D;
+template <class T> struct hash;
+template <class T> void g(T) {}
+using U = int;
+typedef int V;
+enum E { X };
+namespace y { int q; }
+static_assert(true);
+using ::printf;
+}
+struct M {};
+namespace std { template <> struct hash<M> {}; void swap(M &, M &); }
+namespace std __attribute__((visibility("default"))) { int vv; }
+int std_like;
+namespace posix { int p; }
+namespace std::inner { int r; }
+X
+  out=$("$BIN" --semantic --checks='-*,cert-dcl58-cpp' "$TMP/stdns.cpp" -- -std=c++17 2>&1 |
+    grep -o '[0-9]*:[0-9]*: warning:' | sed 's/: warning://' | tr '\n' ' ')
+  assert_eq "std namespace modifications" "$out" "2:6 3:6 4:13 5:5 6:12 7:8 8:8 9:27 10:25 11:7 12:13 13:6 14:11 15:1 16:9 19:53 20:60 22:23 23:16 "
+}

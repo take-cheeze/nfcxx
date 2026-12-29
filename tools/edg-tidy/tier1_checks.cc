@@ -3962,26 +3962,55 @@ void check_wave5_rules(const SourceBuffer &buf,
       }
     }
 
-    /* Anything but an explicit specialization added to namespace std. */
-    if (do_std_ns && t.is_id("namespace") && id(i + 1, "std") && kind(i + 2) == EDG_TOK_LBRACE) {
-      size_t end = find_matching(toks, i + 2);
-      for (size_t s = i + 3; end != std::string::npos && s < end;) {
-        const bool specialization = id(s, "template") && kind(s + 1) == EDG_TOK_LT && kind(s + 2) == EDG_TOK_GT;
-        size_t e = s, name = s;
-        for (; e < end && kind(e) != EDG_TOK_SEMI && kind(e) != EDG_TOK_LBRACE &&
-               kind(e) != EDG_TOK_LPAREN && kind(e) != EDG_TOK_ASSIGN; ++e) {
-          if (kind(e) == EDG_TOK_IDENTIFIER) name = e;
+    /* Anything but an explicit specialization declared in namespace std or
+       posix: each declaration directly in it, at its name. */
+    if (do_std_ns && t.is_id("namespace") && (id(i + 1, "std") || id(i + 1, "posix"))) {
+      size_t open = i + 2;
+      if (kind(open) == EDG_TOK_COLON_COLON) {
+        /* `namespace std::x` declares x in std. */
+        report(toks[open + 1], "cert-dcl58-cpp", "modification of 'std' namespace can result in undefined behavior");
+        continue;
+      }
+      while (open < n && (id(open, "__attribute__") || kind(open) == EDG_TOK_LBRACKET)) {
+        const size_t group = kind(open) == EDG_TOK_LBRACKET ? open : open + 1;
+        const size_t close = find_matching(toks, group);
+        open = close == std::string::npos ? n : close + 1;
+      }
+      const size_t end = kind(open) == EDG_TOK_LBRACE ? find_matching(toks, open) : std::string::npos;
+      for (size_t s = open + 1; end != std::string::npos && s < end;) {
+        bool specialization = false;
+        size_t e = s;
+        while (id(e, "template") && kind(e + 1) == EDG_TOK_LT) {
+          specialization = specialization || kind(e + 2) == EDG_TOK_GT;
+          int depth = 0;
+          for (++e; e < end; ++e) {
+            if (kind(e) == EDG_TOK_LT) ++depth;
+            else if (kind(e) == EDG_TOK_GT) --depth;
+            else if (kind(e) == EDG_TOK_LPAREN) e = std::min(end, find_matching(toks, e));
+            if (depth == 0) break;
+          }
+          ++e;
         }
-        if (!specialization && e > s) {
-          report(toks[name], "cert-dcl58-cpp",
-                 "modification of 'std' namespace can result in undefined behavior");
-          break;
+        size_t name = std::string::npos, last = e;
+        for (; e < end && kind(e) != EDG_TOK_SEMI && kind(e) != EDG_TOK_LBRACE; ++e) {
+          if (kind(e) == EDG_TOK_IDENTIFIER && !id(e, "final")) last = e;
+          const bool stops = kind(e) == EDG_TOK_LPAREN || kind(e) == EDG_TOK_ASSIGN ||
+                             kind(e) == EDG_TOK_LBRACKET || kind(e) == EDG_TOK_COLON;
+          if (stops && name == std::string::npos && !id(e - 1, "__attribute__")) name = last;
+          if (kind(e) == EDG_TOK_LPAREN || kind(e) == EDG_TOK_LBRACKET) {
+            const size_t close = find_matching(toks, e);
+            if (close == std::string::npos) break;
+            e = close;
+          }
         }
-        for (; e < end && kind(e) != EDG_TOK_SEMI && kind(e) != EDG_TOK_LBRACE; ++e) {}
+        if (name == std::string::npos) name = id(s, "static_assert") ? s : last;
+        if (!specialization && e > s && name < end) {
+          report(toks[name], "cert-dcl58-cpp", "modification of 'std' namespace can result in undefined behavior");
+        }
         if (kind(e) == EDG_TOK_LBRACE) e = find_matching(toks, e);
         if (e == std::string::npos) break;
         s = e + 1;
-        if (kind(s) == EDG_TOK_SEMI) ++s;
+        while (s < end && kind(s) == EDG_TOK_SEMI) ++s;
       }
     }
 
