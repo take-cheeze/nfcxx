@@ -1398,6 +1398,34 @@ if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ body_notes == $MRBBC_LOWER_ONLY ]]; then
     fi
   fi
 fi
+# CONST_ROM's Strings (const_rom_strings_kept): in lower/const_rom_strings.rb three frozen literals hold Strings the program
+# only reads, so their constants' nodes (mrbbc_crom) point at static objects (mrbbc_cobjN), and three hold Strings it
+# changes, so they are the heap's. With one more line that changes a String of EXTS, two are static; with --no-const-rom or
+# as a module, none is (a count of 0 by default would mean the test no longer reaches the static path). --no-def-rom leaves
+# the constants static and takes the static method tables (mrbbc_dromN) away.
+if { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ const_rom_strings == $MRBBC_LOWER_ONLY ]]; } && [ "$VALUE" = 8 ] && [ "$TARGET" = host ]; then
+  crs_static() { grep '^(global "mrbbc_crom" ' "$1" | grep -o '@"mrbbc_cobj[0-9]*"' | sort -u | wc -l | tr -d ' '; }
+  { sed '$d' "$dir/const_rom_strings.rb"; echo 'Audio.grow(Audio::EXTS[0])'; tail -n 1 "$dir/const_rom_strings.rb"; } > "$work/crs_changed.rb"
+  mrbc -o "$work/crs.rite" "$dir/const_rom_strings.rb" > /dev/null 2>&1
+  mrbc -o "$work/crs_changed.rite" "$work/crs_changed.rb" > /dev/null 2>&1
+  "$work/lower" --value="$VALUE" "$work/crs.rite" > "$work/crs.ir" 2> /dev/null
+  "$work/lower" --value="$VALUE" "$work/crs_changed.rite" > "$work/crs_changed.ir" 2> /dev/null
+  "$work/lower" --value="$VALUE" --no-const-rom "$work/crs.rite" > "$work/crs_off.ir" 2> /dev/null
+  "$work/lower" --value="$VALUE" --module=100,100 "$work/crs.rite" > "$work/crs_mod.ir" 2> /dev/null
+  "$work/lower" --value="$VALUE" --no-def-rom "$work/crs.rite" > "$work/crs_nodef.ir" 2> /dev/null
+  kept=$(crs_static "$work/crs.ir")
+  nodef=$(crs_static "$work/crs_nodef.ir")
+  drom=$(grep -c 'mrbbc_drom' "$work/crs.ir")
+  drom_off=$(grep -c 'mrbbc_drom' "$work/crs_nodef.ir")
+  changed=$(crs_static "$work/crs_changed.ir")
+  off=$(grep -c 'mrbbc_cobj\|mrbbc_crom' "$work/crs_off.ir")
+  mod=$(grep -c 'mrbbc_cobj\|mrbbc_crom' "$work/crs_mod.ir")
+  if [ "$kept" != 3 ] || [ "$changed" != 2 ] || [ "$off" != 0 ] || [ "$mod" != 0 ] || [ ! -s "$work/crs_off.ir" ] || [ ! -s "$work/crs_mod.ir" ] ||
+     [ "$nodef" != 3 ] || [ "$drom" = 0 ] || [ "$drom_off" != 0 ]; then
+    echo "FAIL const_rom_strings: $kept constants are static objects (3 expected: DIRS, EXTS, NAMES), $changed with a String of EXTS changed (2 expected), $off lines of static constants with --no-const-rom and $mod as a module (0 expected); $drom lines of static method tables (more than 0 expected), $drom_off with --no-def-rom (0 expected, and $nodef static constants, 3 expected)"
+    fail=1
+  fi
+fi
 
 # MIXIN_ONLY: prepend, extend and a block class_eval leave the self calls of a name with one def bound direct (kept and near of
 # lower/direct_mixin_sole.rb, which runs the breaking cases too); a computed send with an argument under --no-static-mixins
