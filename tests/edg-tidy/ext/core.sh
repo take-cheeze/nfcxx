@@ -1057,3 +1057,19 @@ X
     grep -o '[0-9]*:[0-9]*: warning:' | sed 's/: warning://' | tr '\n' ' ')
   assert_eq "static calls through an instance are placed at the object" "$out" "4:3 5:10 6:3 7:3 8:3 9:3 10:11 10:20 "
 }
+
+# A reference, or a member named without this->, is still placed at the object.
+{
+  cat >"$TMP/statref.cpp" <<'X'
+struct L { void fail(int); static void fail(int, int); };
+struct P { L lx; L &r;
+ void g(int i) {
+  lx.fail(i, i);
+  r.fail(i, i);
+  this->lx.fail(1, 2);
+ } };
+X
+  out=$("$BIN" --semantic --checks='-*,readability-static-accessed-through-instance' "$TMP/statref.cpp" -- -std=c++17 2>&1 |
+    grep -o '[0-9]*:[0-9]*: warning:' | sed 's/: warning://' | tr '\n' ' ')
+  assert_eq "static calls through a reference or an implicit member" "$out" "4:3 5:3 6:3 "
+}

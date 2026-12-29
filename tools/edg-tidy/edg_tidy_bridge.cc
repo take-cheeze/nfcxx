@@ -1418,7 +1418,15 @@ static void tidy_check_wave6_operation(an_expr_node_ptr expr) {
        (ops->next->kind == enk_routine && ops->next->variant.routine.ptr != NULL)) &&
       ops->type != NULL && skip_typerefs(ops->type)->kind != tk_template_param) {
     /* At the object; a call's expression starts at the member name. */
-    tidy_report(ops->expr_range.start.seq != 0 ? &ops->expr_range.start : &expr->expr_range.start,
+    /* The indirection through a reference has no position of its own, and
+       `this->m` written `m` has it on the member. */
+    an_expr_node_ptr object = ops;
+    while (object->expr_range.start.seq == 0 && object->kind == enk_operation &&
+           object->variant.operation.operands != NULL) {
+      an_expr_node_ptr inner = object->variant.operation.operands;
+      object = inner->next != NULL && inner->next->expr_range.start.seq != 0 ? inner->next : inner;
+    }
+    tidy_report(object->expr_range.start.seq != 0 ? &object->expr_range.start : &expr->expr_range.start,
                 "readability-static-accessed-through-instance",
                 "static member accessed through instance");
   }
