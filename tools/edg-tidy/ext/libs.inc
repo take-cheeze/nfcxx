@@ -509,7 +509,11 @@ static a_boolean lib_written_leaf(a_constant_ptr c, a_source_position *pos, int 
       return lib_written_leaf(d->variant.expression, pos, lists, depth + 1);
     }
     if (d->kind == dik_constructor) {
-      return lib_written_leaf(d->variant.constructor.args, pos, lists, depth + 1);
+      const int before = *lists;
+      if (d->is_braced_initializer) ++*lists; /* `{"x", y}` for an element */
+      if (lib_written_leaf(d->variant.constructor.args, pos, lists, depth + 1)) return TRUE;
+      *lists = before;
+      return FALSE;
     }
     if (d->kind == dik_nonconstant_aggregate || d->kind == dik_constant) {
       /* An aggregate element, with braces of its own. */
