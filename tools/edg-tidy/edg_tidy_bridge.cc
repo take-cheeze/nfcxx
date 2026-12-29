@@ -1099,7 +1099,8 @@ static void tidy_report(a_source_position *pos, const char *check, const char *m
     /* An operand can be reached twice; say it once. */
     const uint32_t col = g_columns.byte_col((uint32_t)line, (uint32_t)pos->column);
     for (size_t i = 0; i < g_diag_count; ++i) {
-      if (g_diags[i].line == (uint32_t)line && g_diags[i].col == col &&
+      /* Not the findings of the headers' passes, which come first. */
+      if (g_diags[i].header < 0 && g_diags[i].line == (uint32_t)line && g_diags[i].col == col &&
           strcmp(g_diags[i].check, check) == 0 && (g_in_instance > 0 || strcmp(g_diags[i].message, msg) == 0) &&
           /* A construction found by its argument moves back from it later. */
           tidy_list_entity(g_diags[i].entity_name) == tidy_list_entity(entity) &&
