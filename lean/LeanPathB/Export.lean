@@ -2823,6 +2823,11 @@ private def instParams (decls : Array Decl) (roots : Array Name) : Std.HashMap (
   if changed then return {}
   return table
 
+/-- Is this the type of an IO action: a function that ends in an `EStateM.Result` (it takes the world)? -/
+private partial def resultIsIO : Expr → Bool
+  | .forallE _ _ b _ => resultIsIO b
+  | t => t.getAppFn.isConstOf ``EStateM.Result
+
 /-- Lower one compiled `Decl` to a `(fun ...)` form. `calls` resolves unit
 references (including synthetic IO wrappers) to dump indices and arities. -/
 private def emitFun (calls : Name → Option (Nat × Nat)) (known : Nat → Option Name) (d : Decl) : ExportM String := do
@@ -2867,7 +2872,10 @@ private def emitFun (calls : Name → Option (Nat × Nat)) (known : Nat → Opti
   -- `(params ...)` lists all param slots in order; the C++ side copies args
   -- positionally into slots 0...
   let ps := " ".intercalate ((List.range d.params.size).map toString)
-  let ub := if s.allNat then " (unboxed)" else ""
+  -- An IO action is never `(unboxed)`: the raw twin of such a function runs a call that does not return a small Nat
+  -- (an `EStateM.Result` never is one) and then starts the function again on the boxed path, so what the callee
+  -- wrote would be written twice, and twice again for each level of a recursion.
+  let ub := if s.allNat && !resultIsIO d.type then " (unboxed)" else ""
   -- Full dotted name as linkage (unique; atoms may contain dots).
   return s!"(fun {d.name} (params {ps}) (locals {nslots}){ub}\n{"\n".intercalate ops.toList})"
 

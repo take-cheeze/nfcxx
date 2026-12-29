@@ -333,9 +333,17 @@ private def isDictType (t : Expr) : Bool :=
   h.isConstOf ``MonadExcept || h.isConstOf ``MonadExceptOf || h.isConstOf ``MonadState || h.isConstOf ``MonadStateOf ||
     h.isConstOf ``Monad || h.isConstOf ``Applicative || h.isConstOf ``Functor
 
+/-- Is this the type of an IO action: a function that ends in an `EStateM.Result` (it takes the world)? -/
+private partial def resultIsIO : Expr → Bool
+  | .forallE _ _ b _ => resultIsIO b
+  | t => t.getAppFn.isConstOf ``EStateM.Result
+
 /-- A compiled declaration as a function of the fragment, or why it is not one. -/
 def reifyDecl (env : Environment) (calls : Name → Option (Nat × Nat)) (decls : Name → Option Decl) (d : Decl) :
     Except String Src.Fun := do
+  -- The fragment is of pure functions: an IO action that is only calls of others would fit its syntax, but the
+  -- exporter never marks one `(unboxed)` (the raw twin would run its calls twice).
+  if resultIsIO d.type then throw "an IO action"
   let go : ReifyM Src.Code := do
     for p in d.params do
       let _ ← bind p.fvarId
