@@ -2219,6 +2219,12 @@ void check_wave2_token_rules(const SourceBuffer &buf,
   const bool do_const_cast = is_cpp && filter.is_enabled("cppcoreguidelines-pro-type-const-cast");
   const bool do_reinterp = is_cpp && filter.is_enabled("cppcoreguidelines-pro-type-reinterpret-cast");
   const bool do_no_malloc = is_cpp && filter.is_enabled("cppcoreguidelines-no-malloc");
+  std::vector<std::string> allocations, reallocations, deallocations;
+  if (do_no_malloc) {
+    allocations = option_list("cppcoreguidelines-no-malloc", "Allocations", "::malloc;::calloc");
+    reallocations = option_list("cppcoreguidelines-no-malloc", "Reallocations", "::realloc");
+    deallocations = option_list("cppcoreguidelines-no-malloc", "Deallocations", "::free");
+  }
 
   const size_t n = toks.size();
   int brace_depth = 0;
@@ -2309,18 +2315,29 @@ void check_wave2_token_rules(const SourceBuffer &buf,
                      "do not use reinterpret_cast", {}, false});
     }
 
-    /* 4. cppcoreguidelines-no-malloc */
-    if (do_no_malloc && (t.is_id("malloc") || t.is_id("calloc") || t.is_id("realloc") || t.is_id("free")) &&
-        i + 1 < n && toks[i + 1].kind == EDG_TOK_LPAREN &&
-        (i == 0 || (toks[i - 1].kind != EDG_TOK_DOT && toks[i - 1].kind != EDG_TOK_ARROW))) {
-      /* The call starts at its qualifier: `std::free`. */
+    /* 4. cppcoreguidelines-no-malloc: a call, not a declaration. */
+    if (do_no_malloc && t.kind == EDG_TOK_IDENTIFIER && i + 1 < n && toks[i + 1].kind == EDG_TOK_LPAREN) {
       size_t start = i;
-      if (start >= 1 && toks[start - 1].kind == EDG_TOK_COLON_COLON) {
-        start -= start >= 2 && toks[start - 2].is_id("std") ? 2 : 1;
+      std::string qualified = t.text;
+      while (start >= 2 && toks[start - 1].kind == EDG_TOK_COLON_COLON &&
+             toks[start - 2].kind == EDG_TOK_IDENTIFIER) {
+        start -= 2;
+        qualified = toks[start].text + "::" + qualified;
       }
-      out.push_back({buf.path, toks[start].line, toks[start].col, "cppcoreguidelines-no-malloc",
-                     "do not manage memory manually; consider a container or a smart pointer",
-                     {}, false});
+      if (start >= 1 && toks[start - 1].kind == EDG_TOK_COLON_COLON) --start;
+      /* `std::free` is a using-declaration of `::free`. */
+      if (qualified.compare(0, 5, "std::") == 0) qualified.erase(0, 5);
+      const int before = start > 0 ? toks[start - 1].kind : static_cast<int>(EDG_TOK_SEMI);
+      if (before != EDG_TOK_DOT && before != EDG_TOK_ARROW && before != EDG_TOK_STAR && before != EDG_TOK_AMP &&
+          (before != EDG_TOK_IDENTIFIER || toks[start - 1].is_id("return"))) {
+        const char *advice = names_any(allocations, qualified) ? "consider a container or a smart pointer"
+                             : names_any(reallocations, qualified) ? "consider std::vector or std::string"
+                             : names_any(deallocations, qualified) ? "use RAII" : nullptr;
+        if (advice != nullptr) {
+          out.push_back({buf.path, toks[start].line, toks[start].col, "cppcoreguidelines-no-malloc",
+                         std::string("do not manage memory manually; ") + advice, {}, false});
+        }
+      }
     }
 
     /* 5. bugprone-assert-side-effect: `assert(expr)` containing `++`, `--`, or `=` */
@@ -3907,6 +3924,12 @@ void check_wave5_rules(const SourceBuffer &buf,
   const bool do_anon_static = is_cpp && filter.is_enabled("readability-static-definition-in-anonymous-namespace");
 
   const size_t n = toks.size();
+  const bool default_unsafe = !do_unsafe || option_bool("bugprone-unsafe-functions", "ReportDefaultFunctions", true);
+  const bool more_unsafe = !do_unsafe || option_bool("bugprone-unsafe-functions", "ReportMoreUnsafeFunctions", true);
+  std::vector<std::vector<std::string>> custom_unsafe;
+  if (do_unsafe) {
+    custom_unsafe = option_records("bugprone-unsafe-functions", "CustomFunctions");
+  }
   const auto kind = [&](size_t i) { return i < n ? toks[i].kind : (int)EDG_TOK_EOF; };
   const auto id = [&](size_t i, const char *s) { return i < n && toks[i].is_id(s); };
   const auto report = [&](const Tok &t, const char *check, std::string msg) {
@@ -4337,35 +4360,56 @@ void check_wave5_rules(const SourceBuffer &buf,
       }
     }
 
-    /* A call of a free function (not a member and not a declaration of one). */
-    if ((do_unsafe || do_setjmp) && t.kind == EDG_TOK_IDENTIFIER && kind(i + 1) == EDG_TOK_LPAREN) {
+    /* A call of a free function (not a member and not a declaration of one),
+       or its address. */
+    if ((do_unsafe || do_setjmp) && t.kind == EDG_TOK_IDENTIFIER) {
       size_t p = i;
-      if (p >= 1 && kind(p - 1) == EDG_TOK_COLON_COLON) p -= (p >= 2 && id(p - 2, "std")) ? 2 : 1;
-      const bool free_call =
-          p == 0 || (kind(p - 1) != EDG_TOK_DOT && kind(p - 1) != EDG_TOK_ARROW &&
-                     kind(p - 1) != EDG_TOK_STAR && kind(p - 1) != EDG_TOK_AMP &&
-                     (kind(p - 1) != EDG_TOK_IDENTIFIER || id(p - 1, "return")));
-      if (free_call && do_unsafe) {
-        static const struct { const char *name, *why, *instead; } kUnsafe[] = {
-            {"gets", "is insecure, was deprecated and removed in C11 and C++14", "fgets"},
-            {"asctime", "is not bounds-checking and non-reentrant", "strftime"},
-            {"asctime_r", "is not bounds-checking and non-reentrant", "strftime"},
-            {"rewind", "has no error detection", "fseek"},
-            {"setbuf", "has no error detection", "setvbuf"},
-            {"bcmp", "is deprecated", "memcmp"},
-            {"bcopy", "is deprecated", "memmove"},
-            {"bzero", "is deprecated", "memset"},
-            {"getpw", "is dangerous as it may overflow the provided buffer", "getpwuid"},
-            {"vfork", "is insecure as it can lead to denial of service situations in the parent process", "posix_spawn"},
+      std::string qualified = t.text;
+      while (p >= 2 && kind(p - 1) == EDG_TOK_COLON_COLON && kind(p - 2) == EDG_TOK_IDENTIFIER) {
+        p -= 2;
+        qualified = toks[p].text + "::" + qualified;
+      }
+      if (p >= 1 && kind(p - 1) == EDG_TOK_COLON_COLON) --p;
+      const bool called = kind(i + 1) == EDG_TOK_LPAREN &&
+          (p == 0 || (kind(p - 1) != EDG_TOK_DOT && kind(p - 1) != EDG_TOK_ARROW &&
+                      kind(p - 1) != EDG_TOK_STAR && kind(p - 1) != EDG_TOK_AMP &&
+                      (kind(p - 1) != EDG_TOK_IDENTIFIER || id(p - 1, "return"))));
+      const bool taken = p >= 1 && (kind(p - 1) == EDG_TOK_ASSIGN || kind(p - 1) == EDG_TOK_AMP) &&
+                         (kind(i + 1) == EDG_TOK_SEMI || kind(i + 1) == EDG_TOK_COMMA ||
+                          kind(i + 1) == EDG_TOK_RPAREN);
+      if (do_unsafe && (called || taken)) {
+        const bool in_std = qualified == t.text || qualified == "std::" + t.text;
+        static const struct { const char *name, *why, *instead; bool more; } kUnsafe[] = {
+            {"gets", "is insecure, was deprecated and removed in C11 and C++14", "fgets", false},
+            {"asctime", "is not bounds-checking and non-reentrant", "strftime", false},
+            {"asctime_r", "is not bounds-checking and non-reentrant", "strftime", false},
+            {"rewind", "has no error detection", "fseek", false},
+            {"setbuf", "has no error detection", "setvbuf", false},
+            {"bcmp", "is deprecated", "memcmp", true},
+            {"bcopy", "is deprecated", "memmove", true},
+            {"bzero", "is deprecated", "memset", true},
+            {"getpw", "is dangerous as it may overflow the provided buffer", "getpwuid", true},
+            {"vfork", "is insecure as it can lead to denial of service situations in the parent process", "posix_spawn", true},
         };
         for (const auto &u : kUnsafe) {
-          if (t.text == u.name) {
-            report(t, "bugprone-unsafe-functions",
+          if (in_std && t.text == u.name && default_unsafe && (more_unsafe || !u.more)) {
+            report(toks[p], "bugprone-unsafe-functions",
                    "function '" + t.text + "' " + u.why + "; '" + u.instead + "' should be used instead");
           }
         }
+        /* CustomFunctions: `name[,replacement[,reason]]`, the name a regex. */
+        for (const std::vector<std::string> &c : custom_unsafe) {
+          const bool whole = c[0].find(':') != std::string::npos;
+          if (!edg_tidy_regex_found(c[0].c_str(), (!whole ? t.text : c[0].compare(0, 2, "::") == 0 ? "::" + qualified : qualified).c_str())) continue;
+          const std::string why = c.size() > 2 && !c[2].empty() ? c[2] : "is marked as unsafe";
+          report(toks[p], "bugprone-unsafe-functions",
+                 "function '" + t.text + "' " + why + "; " +
+                     (c.size() > 1 && !c[1].empty() ? "'" + c[1] + "' should be used instead"
+                                                    : "it should not be used"));
+          break;
+        }
       }
-      if (free_call && do_setjmp && (t.text == "setjmp" || t.text == "longjmp")) {
+      if (called && do_setjmp && (t.text == "setjmp" || t.text == "longjmp")) {
         report(t, "cert-err52-cpp",
                "do not call '" + t.text + "'; consider using exception handling instead");
       }
@@ -5572,6 +5616,8 @@ void check_declared_type_rules(const SourceBuffer &buf, const std::vector<Tok> &
   const bool do_emplace = is_cpp && by_token(filter, "modernize-use-emplace");
   const bool do_vector = is_cpp && filter.is_enabled("performance-inefficient-vector-operation");
   const bool do_find = is_cpp && filter.is_enabled("performance-faster-string-find");
+  const std::vector<std::string> string_classes =
+      do_find ? option_list("performance-faster-string-find", "StringLikeClasses", "") : std::vector<std::string>();
   const bool do_loop = is_cpp && filter.is_enabled("modernize-loop-convert");
   if (!(do_magic || do_float || do_cast || do_emplace || do_vector || do_find || do_loop)) return;
 
@@ -6022,8 +6068,7 @@ void check_declared_type_rules(const SourceBuffer &buf, const std::vector<Tok> &
       if ((t.is_id("find") || t.is_id("rfind") || t.is_id("find_first_of") || t.is_id("find_last_of") ||
            t.is_id("find_first_not_of") || t.is_id("find_last_not_of") || t.is_id("starts_with") ||
            t.is_id("ends_with") || t.is_id("contains")) &&
-          i > 0 && (kind(i - 1) == EDG_TOK_DOT || kind(i - 1) == EDG_TOK_ARROW) &&
-          kind(i + 1) == EDG_TOK_LPAREN && kind(i + 2) == EDG_TOK_STRING) {
+          i > 0 && kind(i - 1) == EDG_TOK_DOT && kind(i + 1) == EDG_TOK_LPAREN && kind(i + 2) == EDG_TOK_STRING) {
         /* the overload with a count takes no character */
         const size_t close = find_matching(toks, i + 1);
         int commas = 0;
@@ -6035,6 +6080,9 @@ void check_declared_type_rules(const SourceBuffer &buf, const std::vector<Tok> &
         for (size_t c = 0; !receiver_type.empty() && !other_class && c + 2 < n; ++c) {
           other_class = (is(c, "struct") || is(c, "class")) && is(c + 1, receiver_type.c_str()) &&
                         (kind(c + 2) == EDG_TOK_LBRACE || is(c + 2, ":"));
+        }
+        if (!string_classes.empty()) { /* StringLikeClasses: those and no others */
+          other_class = !receiver_type.empty() && !names_class(string_classes, receiver_type);
         }
         if (!other_class && close != npos && commas < 2 && (is(i + 3, ",") || is(i + 3, ")"))) {
           literal = i + 2;

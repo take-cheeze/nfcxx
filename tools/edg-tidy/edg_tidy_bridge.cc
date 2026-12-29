@@ -1925,6 +1925,7 @@ static a_boolean tidy_initializer_may_throw(an_expr_node_ptr e, int depth) {
 }
 
 static void tidy_report_static_throw(a_variable_ptr v) {
+  if (tidy_type_allowed("bugprone-throwing-static-initialization", v->type)) return;
   const char *name = tidy_name(&v->source_corresp);
   char msg[256];
   snprintf(msg, sizeof(msg),
@@ -2805,7 +2806,7 @@ static void tidy_check_stmt(a_statement_ptr stmt) {
                                     ? skip_typerefs(g_curr_routine->type)->variant.routine.return_type : NULL;
             if ((lq & TQ_CONST) != 0 && lbase != NULL && (lv->is_parameter || result == NULL || skip_typerefs(result) != lbase) &&
                 (lbase->kind == tk_class || lbase->kind == tk_struct) &&
-                !tidy_trivially_copyable(lbase)) {
+                !tidy_trivially_copyable(lbase) && !tidy_type_allowed("performance-no-automatic-move", lv->type)) {
               a_line_number rline = 0;
               if (tidy_in_primary(&s->position, &rline)) {
                 const char *vname = tidy_name(&lv->source_corresp);
@@ -3629,6 +3630,10 @@ static void tidy_check_const_value(a_variable_ptr v, const TidyMutation &m) {
   }
   if (u->kind == tk_template_param || u->kind == tk_unknown || u->kind == tk_error) return;
   if (v->is_parameter && u->kind == tk_array) return; /* spelled `T (&)[n]` */
+  if (tidy_type_allowed("misc-const-correctness", u) ||
+      (tidy_is_lambda_class(u) && !edg_tidy_option_bool("misc-const-correctness", "AnalyzeLambdas", TRUE))) {
+    return;
+  }
   if (!edg_tidy_option_bool("misc-const-correctness",
                             t->kind == tk_pointer && !pointer_value ? "AnalyzeReferences" : "AnalyzeValues", TRUE) ||
       (v->declared_with_auto_type_specifier &&
@@ -3652,6 +3657,7 @@ static void tidy_check_const_pointee(a_variable_ptr v, const TidyMutation &m) {
   }
   a_type_ptr u = skip_typerefs(t->variant.pointer.type);
   if (u->kind == tk_routine || u->kind == tk_template_param || u->kind == tk_unknown || u->kind == tk_error) return;
+  if (tidy_type_allowed("misc-const-correctness", u)) return;
   const char *name = tidy_name(&v->source_corresp);
   std::string type_text = tidy_quoted_type(v->type);
   if ((f_get_type_qualifiers(v->type, TRUE) & TQ_RESTRICT) != 0 && type_text.find("__restrict") == std::string::npos) {

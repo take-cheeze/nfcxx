@@ -379,12 +379,19 @@ static void check_char_ostream(an_expr_node_ptr call) {
     return;
   }
   const bool plain = t->kind != tk_typeref || t->source_corresp.name == NULL;
-  if (plain && (v->kind == enk_variable || is_op(v, eok_cast))) return;
+  /* AllowedTypes: the types, as written, that are meant to print characters. */
+  const std::vector<std::string> allowed = tidy_option_items(
+      "bugprone-unintended-char-ostream-output", "AllowedTypes", "unsigned char;signed char");
+  const std::string written = !plain ? std::string(t->source_corresp.name)
+                              : c->variant.integer.int_kind == ik_signed_char ? "signed char" : "unsigned char";
+  const bool listed = std::find(allowed.begin(), allowed.end(), written) != allowed.end();
+  if (!plain && listed) return;
+  if (plain && listed && (v->kind == enk_variable || is_op(v, eok_cast))) return;
   an_expr_node_ptr raw = rhs;
   while (raw != NULL && (raw->kind == enk_object_lifetime || is_implicit_cast(raw))) {
     raw = raw->kind == enk_object_lifetime ? raw->variant.object_lifetime.expr : operands(raw);
   }
-  if (plain && raw != NULL && raw->kind == enk_constant && raw->variant.constant.ptr->expr != NULL &&
+  if (plain && listed && raw != NULL && raw->kind == enk_constant && raw->variant.constant.ptr->expr != NULL &&
       raw->variant.constant.ptr->expr->kind == enk_variable) {
     return;
   }
