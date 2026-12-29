@@ -1,0 +1,1 @@
+- nfld: compressing a debug section no longer fails the link when Ruby's zlib raises `Zlib::BufError`.
