@@ -41,9 +41,17 @@ build_halves() {   # TAG FLAGS...
     echo "FAIL halves.cu ($n) does not build"; tail -n 20 "$out/log.halves-$n"; return 1
   fi
 }
-build target & build fmad NFCXX_CUDA_FMAD=0 & build_native native & build_native lanes "$out/lanes_expect.o" &
+# Operations of a warp (tests/cuda/cpu/warp.cu): reductions, votes, groups of lanes, lanes that leave.
+build_warp() {
+  if ! NFCXX_BACKEND=gcc "$root/nfcxx" -std=c++17 -I"$root/lib/vulkan" -I"$root/lib/cuda/host" "$root/tests/cuda/cpu/warp.cu" \
+      -L"$root/build" -lnfcxx_cudart_cpu -Wl,-rpath,"$root/build" -o "$out/warp" > "$out/log.warp" 2>&1; then
+    echo "FAIL warp.cu does not build"; tail -n 20 "$out/log.warp"; return 1
+  fi
+  echo "ok   warp.cu builds"
+}
+build target & build_warp & build fmad NFCXX_CUDA_FMAD=0 & build_native native & build_native lanes "$out/lanes_expect.o" &
 build_halves floats NFCXX_UNUSED=1 & build_halves bits NFCXX_CPU_HALF_FLOATS=0 & wait
-[ -x "$out/target" ] && [ -x "$out/fmad" ] && [ -x "$out/native" ] && [ -x "$out/lanes" ] && [ -x "$out/halves-floats" ] && [ -x "$out/halves-bits" ] || exit 1
+[ -x "$out/target" ] && [ -x "$out/fmad" ] && [ -x "$out/native" ] && [ -x "$out/lanes" ] && [ -x "$out/halves-floats" ] && [ -x "$out/halves-bits" ] && [ -x "$out/warp" ] || exit 1
 [ -n "${NFCXX_HEXAGON_WORKER:-}" ] || { echo "SKIP: cuda hexagon: no NFCXX_HEXAGON_WORKER for the runs"; exit 0; }
 rc=0
 for t in target fmad; do
@@ -61,6 +69,7 @@ for threads in 1 4; do
   got=$(NFCXX_HEXAGON_THREADS=$threads timeout 120 "$out/halves-floats" 2>&1)
   [ "$got" = "$want" ] && echo "ok   halves.cu on $threads threads of the DSP gives what the bits alone give" || { echo "FAIL halves.cu on $threads threads of the DSP: $got, not $want"; rc=1; }
 done
+for threads in 1 4; do run "warp.cu: every thread's values are the host's on $threads threads of the DSP" env NFCXX_HEXAGON_THREADS=$threads "$out/warp"; done
 run "native.cu runs as compiled on the DSP" "$out/native"
 for threads in 1 4; do
   run "native.cu runs with its kernel written by hand on $threads threads of the DSP" env NFCXX_HEXAGON_THREADS=$threads NFCXX_CUDA_NATIVE="$out/kernels.o" "$out/native" native

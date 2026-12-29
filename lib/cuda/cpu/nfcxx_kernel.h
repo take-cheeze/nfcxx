@@ -20,8 +20,21 @@ typedef int32_t i32;
 typedef int64_t i64;
 typedef float f32;
 typedef double f64;
-// memory as device code sees it: any type at any address
+// Memory as device code sees it: any type at any address. Where a load of an address that is not the type's multiple is an error
+// and the compiler would read byte by byte instead (a DSP), device code's addresses are taken for aligned, which a GPU demands
+// of them as well; -DNFC_MEM_ALIGNED=0 has the bytes.
+#ifndef NFC_MEM_ALIGNED
+#ifdef __hexagon__
+#define NFC_MEM_ALIGNED 1
+#else
+#define NFC_MEM_ALIGNED 0
+#endif
+#endif
+#if NFC_MEM_ALIGNED
+#define NFC_MEM(T) typedef T __attribute__((may_alias)) T##_m
+#else
 #define NFC_MEM(T) typedef T __attribute__((may_alias, aligned(1))) T##_m
+#endif
 NFC_MEM(u8); NFC_MEM(u16); NFC_MEM(u32); NFC_MEM(u64); NFC_MEM(i8); NFC_MEM(i16); NFC_MEM(i32); NFC_MEM(i64); NFC_MEM(f32); NFC_MEM(f64);
 #define NFC_LD(T, p) (*(const T##_m *)(p))
 #define NFC_ST(T, p, v) (*(T##_m *)(p) = (v))
@@ -51,6 +64,9 @@ typedef struct nfc_warp {
   u32 snap[32][12];          // the words of the lanes at the operation that was last resolved
   nfc_thr *lane[32];
   u32 n;
+  u32 red_group, red_op, red_val;   // a reduction of the last operation: its lanes, which one, and its value (no lanes: none yet)
+  u32 ready, alive, waiting, nz;    // the scheduler's: lanes that can run, that have not ended, that wait at an operation, and
+                                    // of those the ones whose first word is not zero
 } nfc_warp;
 
 // kernel_rt.c
@@ -174,18 +190,22 @@ NFC_INLINE u32 nfc_match_any_sync(nfc_thr *T, u32 mask, u32 v) {
   for (u32 l = 0; l < 32; l++) if ((T->x_group >> l & 1) && NFC_SNAP(T, l)[0] == v) r |= 1u << l;
   return r & mask;
 }
-#define NFC_REDUCE(name, TY, get, op) \
+// A reduction is the same value for every lane of its group: the first lane to go on works it out, the others take it.
+#define NFC_REDUCE(name, id, TY, get, op) \
   NFC_INLINE TY nfc_reduce_##name(nfc_thr *T, u32 mask, TY v) { \
     T->pub[0] = (u32)v; \
     nfc_x(T, mask, 1); \
+    nfc_warp *const W = T->warp; \
+    if (W->red_group == T->x_group && W->red_op == id) return (TY)W->red_val; \
     TY r = v; \
-    for (u32 l = 0; l < 32; l++) if ((T->x_group >> l & 1) && l != T->lane) { const TY o = get(NFC_SNAP(T, l)[0]); r = op; } \
+    for (u32 g = T->x_group & ~(1u << T->lane); g; g &= g - 1) { const TY o = get(W->snap[__builtin_ctz(g)][0]); r = op; } \
+    W->red_group = T->x_group; W->red_op = id; W->red_val = (u32)r; \
     return r; \
   }
-NFC_REDUCE(add_u, u32, (u32), r + o) NFC_REDUCE(add_i, i32, (i32), (i32)((u32)r + (u32)o))
-NFC_REDUCE(max_u, u32, (u32), o > r ? o : r) NFC_REDUCE(max_i, i32, (i32), o > r ? o : r)
-NFC_REDUCE(min_u, u32, (u32), o < r ? o : r) NFC_REDUCE(min_i, i32, (i32), o < r ? o : r)
-NFC_REDUCE(and_u, u32, (u32), r & o) NFC_REDUCE(or_u, u32, (u32), r | o) NFC_REDUCE(xor_u, u32, (u32), r ^ o)
+NFC_REDUCE(add_u, 1, u32, (u32), r + o) NFC_REDUCE(add_i, 1, i32, (i32), (i32)((u32)r + (u32)o))
+NFC_REDUCE(max_u, 2, u32, (u32), o > r ? o : r) NFC_REDUCE(max_i, 3, i32, (i32), o > r ? o : r)
+NFC_REDUCE(min_u, 4, u32, (u32), o < r ? o : r) NFC_REDUCE(min_i, 5, i32, (i32), o < r ? o : r)
+NFC_REDUCE(and_u, 6, u32, (u32), r & o) NFC_REDUCE(or_u, 7, u32, (u32), r | o) NFC_REDUCE(xor_u, 8, u32, (u32), r ^ o)
 
 // ---- integers
 NFC_INLINE u32 nfc_umulhi(nfc_thr *T, u32 a, u32 b) { (void)T; return (u32)(((u64)a * b) >> 32); }
@@ -229,12 +249,15 @@ NFC_INLINE i64 nfc_f2i64(f64 x) { return !(x > -9223372036854775808.0) ? (i64)0x
 NFC_INLINE u64 nfc_f2u64(f64 x) { return x != x ? 0x8000000000000000ull : x <= 0.0 ? 0ull : x >= 18446744073709551616.0 ? ~0ull : (u64)x; }
 
 // ---- floats. The unit is compiled without contraction, so a sum or a product is rounded once.
+// 2^a. Below 2^-150 it is zero, which a library gets to slowly (an underflow); a half is zero from 2^-25 down.
+NFC_INLINE f32 nfc_exp2f(f32 a) { return a < -150.0f ? 0.0f : __builtin_exp2f(a); }
+NFC_INLINE f32 nfc_exp2f_half(f32 a) { return a <= -25.0f ? 0.0f : __builtin_exp2f(a); }
 #define NFC_F1(name, expr) NFC_INLINE f32 nfc_##name(nfc_thr *T, f32 a) { (void)T; return expr; }
 #define NFC_F2(name, expr) NFC_INLINE f32 nfc_##name(nfc_thr *T, f32 a, f32 b) { (void)T; return expr; }
 NFC_F1(fabsf, __builtin_fabsf(a)) NFC_F1(floorf, __builtin_floorf(a)) NFC_F1(ceilf, __builtin_ceilf(a)) NFC_F1(truncf, __builtin_truncf(a))
 NFC_F1(rintf, __builtin_rintf(a)) NFC_F1(sqrtf, __builtin_sqrtf(a)) NFC_F1(fsqrt_rn, __builtin_sqrtf(a)) NFC_F1(rsqrtf, 1.0f / __builtin_sqrtf(a))
 NFC_F1(frcp_rn, 1.0f / a) NFC_F1(log2f, __builtin_log2f(a)) NFC_F1(logf, __builtin_logf(a)) NFC_F1(expf, __builtin_expf(a))
-NFC_F1(exp2_approx, __builtin_exp2f(a)) NFC_F1(sin_approx, __builtin_sinf(a)) NFC_F1(cos_approx, __builtin_cosf(a)) NFC_F1(tanh_approx, __builtin_tanhf(a))
+NFC_F1(exp2_approx, nfc_exp2f(a)) NFC_F1(sin_approx, __builtin_sinf(a)) NFC_F1(cos_approx, __builtin_cosf(a)) NFC_F1(tanh_approx, __builtin_tanhf(a))
 NFC_F1(saturatef, a != a ? 0.0f : a < 0.0f ? 0.0f : a > 1.0f ? 1.0f : a)
 NFC_F2(fmaxf, __builtin_fmaxf(a, b)) NFC_F2(fminf, __builtin_fminf(a, b)) NFC_F2(fdividef, a / b)
 NFC_F2(fadd_rn, a + b) NFC_F2(fsub_rn, a - b) NFC_F2(fmul_rn, a * b) NFC_F2(fdiv_rn, a / b)
@@ -362,7 +385,7 @@ NFC_INLINE bool nfc_hmax_a(f32 a, f32 b) { return a >= b || b != b; }
 NFC_INLINE bool nfc_hmin_a(f32 a, f32 b) { return a <= b || b != b; }
 NFC_INLINE f32 nfc_hneg_f(f32 a) { return nfc_f32_of(nfc_u32_of(a) ^ 0x80000000u); }
 NFC_INLINE f32 nfc_habs_f(f32 a) { return nfc_f32_of(nfc_u32_of(a) & 0x7fffffffu); }
-NFC_INLINE f32 nfc_hex2_f(f32 a) { return nfc_hr(__builtin_exp2f(a)); }
+NFC_INLINE f32 nfc_hex2_f(f32 a) { return nfc_hr(nfc_exp2f_half(a)); }
 // a half of bits h and float a under mask m: the float of h & m
 NFC_INLINE f32 nfc_hand_f(f32 a, u16 h, u16 m) { return m == 0xffffu ? a : !(h & m) ? 0.0f : nfc_h2f(0, (u16)(h & m)); }
 // two halves in a word
@@ -379,7 +402,7 @@ NFC_INLINE u32 nfc_h2fma_rn(nfc_thr *T, u32 a, u32 b, u32 c) {
 }
 #define NFC_HM(name, f) NFC_INLINE u32 nfc_##name(nfc_thr *T, u32 a, u32 b) { return (f(T, (u16)a, (u16)b) ? 0xffffu : 0u) | (f(T, (u16)(a >> 16), (u16)(b >> 16)) ? 0xffff0000u : 0u); }
 NFC_HM(hgt2_mask, nfc_hgt) NFC_HM(hlt2_mask, nfc_hlt) NFC_HM(hge2_mask, nfc_hge) NFC_HM(hle2_mask, nfc_hle) NFC_HM(heq2_mask, nfc_heq)
-NFC_INLINE u32 nfc_ex2_h2(u32 a) { return (u32)nfc_f2h_rn(0, __builtin_exp2f(NFC_HF(a))) | (u32)nfc_f2h_rn(0, __builtin_exp2f(NFC_HF(a >> 16))) << 16; }
+NFC_INLINE u32 nfc_ex2_h2(u32 a) { return (u32)nfc_f2h_rn(0, nfc_exp2f_half(NFC_HF(a))) | (u32)nfc_f2h_rn(0, nfc_exp2f_half(NFC_HF(a >> 16))) << 16; }
 
 // ---- atomics: the old value
 #define NFC_ATOMIC(sfx, TY, UT) \

@@ -29,7 +29,7 @@ typedef struct nfc_sched {
   nfc_warp *warps;
   u8 *shared, *stacks;
   size_t stack;
-  u32 n, nwarps;
+  u32 n, nwarps, live;
   void *sp;          // the scheduler's own stack pointer while a fiber runs
   jmp_buf trap;      // where a trap of a kernel without fibers goes
   int fibers, trapped;
@@ -98,10 +98,27 @@ static void *nfc_fiber_init(u8 *top, void (*fn)(nfc_thr *), nfc_thr *T) {
 #error "kernel_rt.c: no fiber switch for this processor"
 #endif
 
+// The thread stops in `state`. The warp keeps its lanes as masks (ready, alive, waiting, nz: waiting with a first word that is not
+// zero). The next lane of the warp that can run goes on straight from here; the scheduler only when there is none.
 static void nfc_wait(nfc_thr *T, u32 state) {
   nfc_sched *S = (nfc_sched *)T->rt;
+  nfc_warp *W = T->warp;
+  const u32 bit = 1u << T->lane;
   T->state = state;
-  nfc_switch(&T->sp, S->sp);
+  if (state == NFC_XWAIT) {
+    W->waiting |= bit;
+    if (T->x_n && T->pub[0]) W->nz |= bit;
+  } else if (state == NFC_DONE && (W->alive & bit)) {
+    W->alive &= ~bit;
+    S->live--;
+  }
+  if (W->ready) {
+    const u32 l = (u32)__builtin_ctz(W->ready);
+    W->ready &= W->ready - 1;
+    nfc_switch(&T->sp, W->lane[l]->sp);
+  } else {
+    nfc_switch(&T->sp, S->sp);
+  }
 }
 void nfc_rt_barrier(nfc_thr *T) { nfc_wait(T, NFC_BARRIER); }
 void nfc_rt_exchange(nfc_thr *T) { nfc_wait(T, NFC_XWAIT); }
@@ -120,28 +137,38 @@ static void nfc_fiber_main(nfc_thr *T) {
 // The lanes of a warp that wait at an operation whose other lanes are all there: their words become the warp's, and they go on.
 // absent: lanes that are not waited for.
 static int nfc_resolve(nfc_warp *W, u32 absent) {
-  u32 waiting = 0, alive = 0, nz = 0, ok = 0;
-  for (u32 l = 0; l < W->n; l++) {
-    const nfc_thr *T = W->lane[l];
-    if (T->state != NFC_DONE) alive |= 1u << l;
-    if (T->state == NFC_XWAIT) { waiting |= 1u << l; if (T->x_n && T->pub[0]) nz |= 1u << l; }
-  }
-  alive &= ~absent;
+  const u32 waiting = W->waiting, alive = W->alive & ~absent, nz = W->nz;
   if (!waiting) return 0;
-  for (u32 l = 0; l < W->n; l++)
-    if ((waiting >> l & 1) && ((W->lane[l]->x_mask & alive) & ~waiting) == 0) ok |= 1u << l;
-  for (u32 l = 0; l < W->n; l++) {
-    if (!(ok >> l & 1)) continue;
+  u32 ok = waiting;
+  if (waiting != alive) {   // not every lane is there: the ones whose own lanes are
+    ok = 0;
+    for (u32 g = waiting; g; g &= g - 1) {
+      const u32 l = (u32)__builtin_ctz(g);
+      if (((W->lane[l]->x_mask & alive) & ~waiting) == 0) ok |= 1u << l;
+    }
+    if (!ok) return 0;
+  }
+  W->red_group = 0;   // the words change: a reduction of the operation before is gone
+  for (u32 g = ok; g; g &= g - 1) {
+    const u32 l = (u32)__builtin_ctz(g);
     nfc_thr *T = W->lane[l];
-    memcpy(W->snap[l], T->pub, 4 * (T->x_n < 12 ? T->x_n : 12));   // the words it gives
+    if (T->x_n == 1) W->snap[l][0] = T->pub[0];   // the words it gives
+    else memcpy(W->snap[l], T->pub, 4 * (T->x_n < 12 ? T->x_n : 12));
     T->x_group = ((T->x_mask & alive) | 1u << l) & waiting;
     T->x_nz = nz & T->x_group;
     T->state = NFC_READY;
   }
-  return ok != 0;
+  W->waiting &= ~ok;
+  W->nz &= ~ok;
+  W->ready |= ok;
+  return 1;
 }
 
-static size_t nfc_stack_size(const nfc_kernel *k) { return (((size_t)k->stack + 12288) + 4095) & ~(size_t)4095; }
+// A fiber's stack: what the kernel needs and 12 KB, and a page for where it starts. Stacks that start a multiple of a page apart
+// have the part that is in use in the same sets of a cache, which then holds a few of them only: nfc_stack_shift spreads the
+// starts over a page, and the stacks are an odd count of pages apart (512 KB apart, a DSP took twice the time of 508 KB).
+static size_t nfc_stack_size(const nfc_kernel *k) { return ((((size_t)k->stack + 12288) + 4095 + 4096) & ~(size_t)4095) | 4096; }
+static size_t nfc_stack_shift(u32 i) { return (size_t)((i * 37u) & 63u) * 64u; }
 static size_t nfc_threads(const nfc_launch *l) { return (size_t)l->block[0] * l->block[1] * l->block[2]; }
 static size_t nfc_shared_size(const nfc_launch *l) { return ((size_t)l->k->shared_size + l->dyn_shared + 127) & ~(size_t)63; }
 size_t nfc_work_size(const nfc_launch *l) {
@@ -165,37 +192,41 @@ static void nfc_place(nfc_thr *T, nfc_sched *S, u32 i, const u32 *block3) {
   T->rt = S;
 }
 
+static void nfc_release(nfc_thr *T, u32 count) { T->x_nz = count; T->state = NFC_READY; T->warp->ready |= 1u << T->lane; }
+
 static void nfc_block_fibers(nfc_sched *S, const u32 *block3) {
   const u32 n = S->n;
   for (u32 i = 0; i < n; i++) {
     nfc_thr *T = &S->thr[i];
+    nfc_warp *W = &S->warps[i / 32];
     nfc_place(T, S, i, block3);
-    T->warp = &S->warps[i / 32];
-    T->warp->lane[i & 31u] = T;
-    T->warp->n = (i & 31u) + 1;
+    T->warp = W;
+    W->lane[i & 31u] = T;
+    W->n = (i & 31u) + 1;
+    W->red_group = W->waiting = W->nz = 0;
+    W->ready = W->alive = 0xffffffffu >> (31u - (i & 31u));
     T->state = NFC_READY;
-    T->sp = nfc_fiber_init(S->stacks + (size_t)(i + 1) * S->stack, nfc_fiber_main, T);
+    T->sp = nfc_fiber_init(S->stacks + (size_t)(i + 1) * S->stack - nfc_stack_shift(i), nfc_fiber_main, T);
   }
-  u32 live = n;
-  while (live) {
+  S->live = n;
+  while (S->live) {
     int ran = 0;
     for (u32 w = 0; w < S->nwarps; w++) {
       nfc_warp *W = &S->warps[w];
-      for (;;) {   // this warp, as far as it gets on its own
+      for (;;) {   // this warp, as far as it gets on its own: its lanes in turn, each handing on to the next
         int any = 0;
-        for (u32 l = 0; l < W->n; l++) {
-          nfc_thr *T = W->lane[l];
-          if (T->state != NFC_READY) continue;
-          nfc_switch(&S->sp, T->sp);
+        if (W->ready) {
+          const u32 l = (u32)__builtin_ctz(W->ready);
+          W->ready &= W->ready - 1;
+          nfc_switch(&S->sp, W->lane[l]->sp);
           any = 1;
-          if (T->state == NFC_DONE) live--;
         }
         if (nfc_resolve(W, 0)) any = 1;
         if (!any) break;
         ran = 1;
       }
     }
-    if (!live) break;
+    if (!S->live) break;
     u32 at = 0, count = 0, done = 0;
     for (u32 i = 0; i < n; i++) {
       const u32 s = S->thr[i].state;
@@ -205,21 +236,17 @@ static void nfc_block_fibers(nfc_sched *S, const u32 *block3) {
     }
     if (at && at + done == n) {
       for (u32 i = 0; i < n; i++)
-        if (S->thr[i].state == NFC_BARRIER) { S->thr[i].x_nz = count; S->thr[i].state = NFC_READY; }
+        if (S->thr[i].state == NFC_BARRIER) nfc_release(&S->thr[i], count);
       continue;
     }
     if (ran) continue;
     // Nothing can go on: threads wait for others that are at a barrier, or that wait for them. A GPU would hang. The lanes at a
     // barrier are taken for absent, then the barrier is opened.
     int freed = 0;
-    for (u32 w = 0; w < S->nwarps; w++) {
-      u32 absent = 0;
-      for (u32 l = 0; l < S->warps[w].n; l++) if (S->warps[w].lane[l]->state != NFC_XWAIT) absent |= 1u << l;
-      freed |= nfc_resolve(&S->warps[w], absent);
-    }
+    for (u32 w = 0; w < S->nwarps; w++) freed |= nfc_resolve(&S->warps[w], ~S->warps[w].waiting);
     if (!freed) {
       for (u32 i = 0; i < n; i++)
-        if (S->thr[i].state == NFC_BARRIER) { S->thr[i].x_nz = count; S->thr[i].state = NFC_READY; freed = 1; }
+        if (S->thr[i].state == NFC_BARRIER) { nfc_release(&S->thr[i], count); freed = 1; }
     }
     if (!freed) { S->trapped = 1; break; }
   }

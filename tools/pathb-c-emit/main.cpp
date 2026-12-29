@@ -1112,7 +1112,7 @@ struct Fn {
     nid = 0;
     for (const string &n : slot_order) {
       const Slot &s = slots[n];
-      decls.push_back("_Alignas(" + num(std::min(64LL, std::max(1LL, s.align))) + ") u8 " + s.var + "[" + num(std::max(1LL, s.size)) + "];");
+      decls.push_back("_Alignas(" + num(std::min(64LL, std::max(s.size >= 8 ? 8LL : s.size >= 4 ? 4LL : s.size >= 2 ? 2LL : 1LL, s.align))) + ") u8 " + s.var + "[" + num(std::max(1LL, s.size)) + "];");
       for (size_t i = 0; i < s.half.size(); i++)
         if (s.half[i]) decls.push_back("f32 " + s.var + "_" + num(static_cast<ll>(i)) + "l = 0" + (s.cell == 4 ? ", " + s.var + "_" + num(static_cast<ll>(i)) + "h = 0;" : ";"));
     }

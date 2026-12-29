@@ -43,7 +43,15 @@ build_halves() {   # TAG FLAGS...
 flags=(-O2 -fno-strict-aliasing -I"$root/lib/cuda/cpu")
 grep -qE '^flags\s*:.*\bf16c\b' /proc/cpuinfo 2>/dev/null && flags+=(-mf16c)
 "${CC:-cc}" "${flags[@]}" "$root/tests/cuda/cpu/half_round.c" -o "$out/half_round" -lpthread -lm || { echo "FAIL half_round.c"; exit 1; }
-build target & build fmad NFCXX_CUDA_FMAD=0 & build_native native & build_native lanes "$out/lanes_expect.o" &
+# Operations of a warp (tests/cuda/cpu/warp.cu): reductions, votes, groups of lanes, lanes that leave.
+build_warp() {
+  if ! NFCXX_BACKEND=gcc "$root/nfcxx" -std=c++17 -I"$root/lib/vulkan" -I"$root/lib/cuda/host" "$root/tests/cuda/cpu/warp.cu" \
+      -L"$root/build" -lnfcxx_cudart_cpu -Wl,-rpath,"$root/build" -o "$out/warp" > "$out/log.warp" 2>&1; then
+    echo "FAIL warp.cu does not build"; tail -n 20 "$out/log.warp"; return 1
+  fi
+  echo "ok   warp.cu builds"
+}
+build target & build_warp & build fmad NFCXX_CUDA_FMAD=0 & build_native native & build_native lanes "$out/lanes_expect.o" &
 build_halves floats NFCXX_UNUSED=1 & build_halves soft NFCXX_CPU_NATIVE_HALF=0 & build_halves bits NFCXX_CPU_HALF_FLOATS=0 NFCXX_CPU_NATIVE_HALF=0 & wait
 for t in target fmad; do
   [ -x "$out/$t" ] || { rc=1; continue; }
@@ -66,6 +74,11 @@ if [ -x "$out/halves-floats" ] && [ -x "$out/halves-soft" ] && [ -x "$out/halves
     got=$(NFCXX_CPU_THREADS=$2 timeout 120 "$out/halves-$1" 2>&1)
     [ "$got" = "$want" ] && echo "ok   halves.cu ($1, $2 threads) gives what the bits alone give" || { echo "FAIL halves.cu ($1, $2 threads): $got, not $want"; rc=1; }
   done
+else
+  rc=1
+fi
+if [ -x "$out/warp" ]; then
+  for threads in 1 4; do run "warp.cu: every thread's values are the host's on $threads threads" env NFCXX_CPU_THREADS=$threads "$out/warp"; done
 else
   rc=1
 fi
