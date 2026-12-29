@@ -6322,10 +6322,10 @@ Array subclass its own `[]`), and the counts in `run.sh`.
 ### Fast code at the call, and what else optcarrot's frame needed
 
 optcarrot's native build (see "Lookup speed") ran 109 million instructions a frame in the steady state (callgrind, a 60-frame
-run less a 20-frame one), about 110 fps on the hot-path figure. The steps below bring it to 56 million with QBE and about
-48 million with the C backend. Measured interleaved on one machine, 600 frames of `Lan_Master.nes`, median of seven runs:
-native QBE 197 fps, native C backend 229, Ruby 4.1 `--yjit` 175, `--zjit` 204 (the interpreter 46; TruffleRuby 34 reaches 125
-in 600 frames and 240 once warm, at 3000). Each step was taken from a profile of the one before; none uses a fact of the
+run less a 20-frame one), about 110 fps on the hot-path figure. The steps below bring it to 55 million with QBE and
+48 million with the C backend. Measured interleaved on one machine, 600 frames of `Lan_Master.nes`, median of five runs:
+native QBE 206 fps, native C backend 251, Ruby 4.1 `--yjit` 175, `--zjit` 210, the interpreter 47, TruffleRuby 34 167 (it
+reaches 207 to 232 once warm, at 3000 frames, where the native builds give 197 and 241). Each step was taken from a profile of the one before; none uses a fact of the
 program that `FAST_ENTRY` and `IVAR_DIRECT` did not already use, and each has a program that breaks its assumption.
 
 - **A body with an instruction the fast code has not** keeps its fast code: that instruction leaves, as a failed test does,
