@@ -256,6 +256,53 @@ size_t find_matching(const std::vector<Tok> &toks, size_t open_idx) {
   return std::string::npos;
 }
 
+/* Where clang-tidy reports the assembler at `toks[i]` (`asm` and its
+   spellings): the statement itself, the name of the variable it labels, or
+   nowhere for the label of a function (returns npos). */
+static size_t asm_site(const std::vector<Tok> &toks, size_t i) {
+  const size_t npos = std::string::npos;
+  if (i == 0 || (i + 1 < toks.size() && toks[i + 1].kind != EDG_TOK_LPAREN)) return i;
+  /* The `(` of the group that ends at `close`. */
+  auto opener = [&](size_t close, int open_kind, int close_kind) {
+    for (int depth = 0;; --close) {
+      if (toks[close].kind == close_kind) ++depth;
+      else if (toks[close].kind == open_kind && --depth == 0) return close;
+      if (close == 0) return npos;
+    }
+  };
+  size_t k = i - 1;
+  while (k > 0) {
+    if (toks[k].kind == EDG_TOK_RPAREN) {
+      const size_t open = opener(k, EDG_TOK_LPAREN, EDG_TOK_RPAREN);
+      if (open == npos || open == 0) return i;
+      const std::string &before = toks[open - 1].text;
+      if (before == "if" || before == "for" || before == "while" || before == "switch") return i;
+      if (before == "__attribute__" || before == "__attribute") {
+        k = open >= 2 ? open - 2 : 0;
+        continue;
+      }
+      /* `(*name)(args)` declares a pointer to a function: a variable. */
+      if (toks[open - 1].kind == EDG_TOK_RPAREN && open >= 2) {
+        const size_t inner = opener(open - 1, EDG_TOK_LPAREN, EDG_TOK_RPAREN);
+        if (inner != npos && inner + 2 < open && toks[inner + 1].text == "*") return inner + 2;
+      }
+      return npos;
+    }
+    if (toks[k].kind == EDG_TOK_RBRACKET) {
+      const size_t open = opener(k, EDG_TOK_LBRACKET, EDG_TOK_RBRACKET);
+      if (open == npos || open == 0) return i;
+      k = open - 1;
+      continue;
+    }
+    const std::string &s = toks[k].text;
+    if (s == "const" || s == "noexcept" || s == "volatile" || s == "override" || s == "final") return npos;
+    if (s == "else" || s == "do") return i;
+    return toks[k].kind == EDG_TOK_IDENTIFIER ? k : i;
+  }
+  return i;
+}
+
+
 namespace {
 
 /* Find the end index (inclusive) of a single statement starting at `start`. */
@@ -2655,10 +2702,11 @@ void check_wave4_rules(const SourceBuffer &buf,
   bool do_self_asgn = is_cpp && filter.is_enabled("bugprone-unhandled-self-assignment");
   bool do_do_while = filter.is_enabled("cppcoreguidelines-avoid-do-while");
   bool do_no_asm = filter.is_enabled("hicpp-no-assembler");
+  /* A front-end run tells the variables apart: these tokens are for --fast. */
+  bool do_flp30 = !edg_tidy_semantic_run && filter.is_enabled("cert-flp30-c");
   bool do_msc50 = is_cpp && filter.is_enabled("cert-msc50-cpp");
   bool do_msc51 = is_cpp && by_token(filter, "cert-msc51-cpp");
   bool do_err34 = filter.is_enabled("cert-err34-c");
-  bool do_flp30 = filter.is_enabled("cert-flp30-c");
 
   const size_t n = toks.size();
   bool is_header = is_header_path(buf.path);
@@ -3271,8 +3319,11 @@ void check_wave4_rules(const SourceBuffer &buf,
 
     /* 32. hicpp-no-assembler */
     if (do_no_asm && (t.is_id("asm") || t.is_id("__asm__") || t.is_id("__asm"))) {
-      out.push_back({buf.path, t.line, t.col, "hicpp-no-assembler",
-                     "do not use inline assembler in safety-critical code", {}, false});
+      const size_t at = asm_site(toks, i);
+      if (at != std::string::npos) {
+        out.push_back({buf.path, toks[at].line, toks[at].col, "hicpp-no-assembler",
+                       "do not use inline assembler in safety-critical code", {}, false});
+      }
     }
 
     /* 33. cert-msc50-cpp: std::rand() / rand() */
@@ -4152,7 +4203,10 @@ void check_wave7_rules(const SourceBuffer &buf, const std::vector<Tok> &toks, bo
     }
 
     if (do_asm && (t.text == "asm" || t.text == "__asm__" || t.text == "__asm")) {
-      report(t, "portability-no-assembler", "do not use inline assembler in safety-critical code");
+      const size_t at = asm_site(toks, i);
+      if (at != npos) {
+        report(toks[at], "portability-no-assembler", "do not use inline assembler in safety-critical code");
+      }
     }
 
 

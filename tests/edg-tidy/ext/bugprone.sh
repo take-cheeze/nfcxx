@@ -813,3 +813,25 @@ EOF
 
 out_bp=$("$BIN" '--checks=-*,cert-ctr56-cpp' "$TMP/bp_g.cpp" -- -std=c++17 2>&1 || true)
 assert_contains "cert-ctr56-cpp" "$out_bp" "pointer arithmetic on polymorphic object of type 'Base'"
+
+# cert-flp30-c: the variable the condition tests and the increment sets is a
+# floating one; an assembler label is reported at a variable's name only.
+{
+  cat >"$TMP/flp.cpp" <<'X'
+void f(double fp, float a, int n) {
+  for (float x = 0; x < 1; x += 0.1f) {}
+  for (int i = 0; i < 52 && fp > 0; i++) {}
+  for (; fp < 1; fp = fp + 1) {}
+  for (; n < 3; a++) {}
+  for (; a < 3; n++) {}
+  for (; a < 3; a++, n++) {}
+}
+void g() __asm__("g_sym");
+extern const char c __asm__("c_sym");
+void (*p)(int) __asm__("p_sym");
+void h() { __asm__ volatile("nop"); }
+X
+  out=$("$BIN" --semantic --checks='-*,cert-flp30-c,portability-no-assembler' "$TMP/flp.cpp" -- -std=c++17 2>&1 |
+    grep -o '[0-9]*:[0-9]*: warning:' | sed 's/: warning://' | tr '\n' ' ')
+  assert_eq "flp30 and assembler labels" "$out" "2:28 4:18 7:17 10:19 11:8 12:12 "
+}
