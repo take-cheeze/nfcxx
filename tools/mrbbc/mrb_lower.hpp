@@ -127,7 +127,7 @@ struct LowerOptions {
   // ver_regions). --no-ver-regions keeps one copy.
   bool ver_regions = true;
   // Route multi-target sends through mrbbc_user_call_kw instead of inlining a dispatch tree at every call site.
-  bool shared_dispatch = false;
+  bool shared_dispatch = true;
   // Direct static sends (on by default; --no-direct-static-sends turns it off): a self call of a name the program defines
   // once, in its class or an ancestor, binds to that method with no lookup (direct_static_target's proof in mrb_lower.cpp), and
   // so does an explicit receiver the type facts prove an instance of its class (recv_direct_prepare). The count of such sends

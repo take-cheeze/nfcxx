@@ -1,0 +1,1 @@
+- mrbbc: enable `--shared-dispatch` by default and add `--no-shared-dispatch` to opt out.
