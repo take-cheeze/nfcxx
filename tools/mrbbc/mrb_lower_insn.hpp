@@ -4550,6 +4550,11 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
           emit_return(c, in.pc, c.reg(x[0]));
           break;
         }
+        if (kind == Kind::Main) {
+          emit_reopened_words(c);
+          emit_return(c, in.pc, c.reg(x[0]));
+          break;
+        }
         // a lambda's return leaves the lambda (a strict proc: vm.c's RETURN_BLK is a normal return there)
         if (kind == Kind::Block && sh.lambda_bodies.count(&irep) != 0) {
           emit_pops(c, pops(in.pc, SIZE_MAX));
