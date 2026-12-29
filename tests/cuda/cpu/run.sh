@@ -44,15 +44,17 @@ build_halves() {   # TAG FLAGS...
 flags=(-O2 -fno-strict-aliasing -I"$root/lib/cuda/cpu")
 grep -qE '^flags\s*:.*\bf16c\b' /proc/cpuinfo 2>/dev/null && flags+=(-mf16c)
 "${CC:-cc}" "${flags[@]}" "$root/tests/cuda/cpu/half_round.c" -o "$out/half_round" -lpthread -lm || { echo "FAIL half_round.c"; exit 1; }
-# Operations of a warp (tests/cuda/cpu/warp.cu): reductions, votes, groups of lanes, lanes that leave.
-build_warp() {
-  if ! NFCXX_BACKEND=gcc "$root/nfcxx" -std=c++17 -I"$root/lib/vulkan" -I"$root/lib/cuda/host" "$root/tests/cuda/cpu/warp.cu" \
-      -L"$root/build" -lnfcxx_cudart_cpu -Wl,-rpath,"$root/build" -o "$out/warp" > "$out/log.warp" 2>&1; then
-    echo "FAIL warp.cu does not build"; tail -n 20 "$out/log.warp"; return 1
+# Operations of a warp (tests/cuda/cpu/warp.cu): reductions, votes, groups of lanes, lanes that leave. Rounding (rounding.cu):
+# floorf and its kin, a fused product and sum rounded down, e4m3 pairs as halves; rounding.c has the first for a sample of floats.
+build_own() {   # NAME
+  if ! NFCXX_BACKEND=gcc "$root/nfcxx" -std=c++17 -I"$root/lib/vulkan" -I"$root/lib/cuda/host" "$root/tests/cuda/cpu/$1.cu" \
+      -L"$root/build" -lnfcxx_cudart_cpu -Wl,-rpath,"$root/build" -o "$out/$1" > "$out/log.$1" 2>&1; then
+    echo "FAIL $1.cu does not build"; tail -n 20 "$out/log.$1"; return 1
   fi
-  echo "ok   warp.cu builds"
+  echo "ok   $1.cu builds"
 }
-build target & build_warp & build_native cub "$root/lib/cuda/cub/device.cu" & build fmad NFCXX_CUDA_FMAD=0 & build_native native & build_native lanes "$out/lanes_expect.o" &
+"${CC:-cc}" -O2 -fno-math-errno -I"$root/lib/cuda/cpu" "$root/tests/cuda/cpu/rounding.c" -o "$out/rounding_c" -lm || { echo "FAIL rounding.c"; exit 1; }
+build target & build_own warp & build_own rounding & build_native cub "$root/lib/cuda/cub/device.cu" & build fmad NFCXX_CUDA_FMAD=0 & build_native native & build_native lanes "$out/lanes_expect.o" &
 build_halves floats NFCXX_UNUSED=1 & build_halves soft NFCXX_CPU_NATIVE_HALF=0 & build_halves bits NFCXX_CPU_HALF_FLOATS=0 NFCXX_CPU_NATIVE_HALF=0 & wait
 for t in target fmad; do
   [ -x "$out/$t" ] || { rc=1; continue; }
@@ -80,6 +82,12 @@ else
 fi
 if [ -x "$out/warp" ]; then
   for threads in 1 4; do run "warp.cu: every thread's values are the host's on $threads threads" env NFCXX_CPU_THREADS=$threads "$out/warp"; done
+else
+  rc=1
+fi
+run "rounding.c: floor, ceil, trunc and rint without the library are the library's" "$out/rounding_c"
+if [ -x "$out/rounding" ]; then
+  run "rounding.cu: floors, a sum rounded down and e4m3 are the host's" "$out/rounding"
 else
   rc=1
 fi
