@@ -6400,15 +6400,24 @@ read at the ends of the others (`Opt::forward`, `PartHeld`). The last one is wha
 slow way of each site ends in a call, which may have written any register, so every read behind the site was a read of
 memory on the fast way too.
 
+**The dispatchers are jump tables.** `mrbbc_user_call_kw` and `mrbbc_user_yield` test the number of a method or a block in
+halves down to runs of `eq` tests, which the C emitter makes a table of functions. `pathb-qbe-emit.rb` reads the same
+statements (`Fn#dispatch_run`; any dispatch of that form, not those two by name) and writes the IL's `jtab`: the number less
+the lowest one indexes a table of the arms, and each arm jumps to its function. It asks that each test's register is read
+by its `if` alone, that each arm leaves the function, that the numbers of the low half are below the half's bound and
+those of the high half are not, that none is there twice, and that there are eight arms or more over a span of at most
+four times their count; any other run stays comparisons. A call through `mrbbc_user_call_kw` is 17 instructions where it
+was about 45, and a frame 48.5 million.
+
 What is left, by the last profile (millions of instructions a frame, pathb-cg less C): the PPU's scanline block 0.7,
-`mrbbc_user_call_kw` 0.6 (the C emitter makes it a table of functions; the IL has no jump table and the dispatcher is a
-tree of comparisons), the CPU's loop 0.3 (gcc inlines small functions and threads the test of a method number it has
+the CPU's loop 0.3 (gcc inlines small functions and threads the test of a method number it has
 just compared), and under 0.2 each in the APU's samplers and the CPU's handlers. Wall time is closer than the counts:
 interleaved on a quiet machine, 600 frames, medians of five runs, pathb-cg gives 254 fps and the C backend 252 (203 and 248
 before these steps), with Ruby 4.1 `--yjit` at 182, `--zjit` at 209 and TruffleRuby 34 at 209 in the same rounds.
 
 Tests: `tests/mrbbc/lower/fast_entry_edges.rb` and the counts of `run.sh`'s `fast_entry` check;
-`tests/pathb-cg/run.sh` ("partial loads and rare blocks").
+`tests/pathb-cg/run.sh` ("partial loads and rare blocks"); `tests/mruby/pathb-edge/dispatch_table.ir`, which `run.sh`'s
+"dispatch table" check builds and runs.
 
 ### Where the compiled code is behind gcc's C++ (the battle simulator)
 

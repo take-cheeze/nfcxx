@@ -1336,6 +1336,32 @@ prune_fns() {
   mrbc -o "$work/prune_$1.rite" "$2" > /dev/null 2>&1 &&
     "$work/lower" --value="$VALUE" $3 "$work/prune_$1.rite" 2> "$work/prune_$1.err" | grep '^(function "mrb_[mb][0-9]' | grep -vc '^(function "mrb_m[0-9]*_fe"'  # (not FAST_ENTRY's functions)
 }
+# The dispatchers by a number are jump tables with the default backend (scripts/pathb-qbe-emit.rb, Fn#dispatch_run: the IL's
+# jtab). tests/mruby/pathb-edge/dispatch_table.ir has three dispatches that are tables (a tree of halves, 64-bit numbers
+# with a hole and a negative start, arms that store) and four that must stay comparisons (a test that is read again, numbers
+# far apart, a number its half of the tree never reaches, under eight arms); its main returns 0 where each gives what the
+# comparisons give. And a program of eight methods or more has a table in mrbbc_user_call_kw.
+if [ "$BACKEND" = qbe ] && [ "$VALUE" = 8 ] && [ "$TARGET" = host ] && { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ dispatch_table == $MRBBC_LOWER_ONLY ]]; }; then
+  dt=$root/tests/mruby/pathb-edge/dispatch_table.ir
+  if qbe_emit "$dt" > "$work/dispatch_table.ssa" 2> "$work/dispatch_table.err" &&
+    [ "$(grep -c '^	jtab ' "$work/dispatch_table.ssa")" = 3 ] &&
+    "$CODEGEN" "$work/dispatch_table.ssa" > "$work/dispatch_table.s" 2>> "$work/dispatch_table.err" &&
+    cc -o "$work/dispatch_table" "$work/dispatch_table.s" && "$work/dispatch_table"; then
+    :
+  else
+    echo "FAIL dispatch table: expected three jump tables in dispatch_table.ir and its main to return 0 ($(head -c 200 "$work/dispatch_table.err"))"
+    fail=1
+  fi
+  if mrbc -o "$work/dt_fe.rite" "$dir/fast_entry.rb" > /dev/null 2>&1 &&
+    "$work/lower" --value="$VALUE" "$work/dt_fe.rite" 2> /dev/null > "$work/dt_fe.ir" &&
+    qbe_emit "$work/dt_fe.ir" 2> /dev/null | awk '/^(export )?function .*\$mrbbc_user_call_kw\(/ { f = 1 } f && /^\tjtab / { n++ } /^}/ { f = 0 } END { exit n != 1 }'; then
+    :
+  else
+    echo "FAIL dispatch table: expected a jump table in fast_entry.rb's mrbbc_user_call_kw"
+    fail=1
+  fi
+fi
+
 # FAST_ENTRY: fast_entry.rb's small methods start with the fast code (a label "feN" each); --no-fast-entry has none.
 # fast_entry_open_ops.rb, which defines & and |, has it for the methods without them only; fast_entry_calls.rb has functions of
 # fast code that other fast code calls (mrb_mN_fe); fast_entry_writes.rb's methods that write have an undo log; and in
