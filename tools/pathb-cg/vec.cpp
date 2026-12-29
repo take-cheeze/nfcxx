@@ -99,7 +99,7 @@ struct Vectorizer {
     int64_t zero = 0;      // OFF of ROOT, which is the address of the first access with this sum
     int with = -1;         // the access of the other elements, of two in turn
     bool first = false;    // (it is the one behind it)
-    int group = -1;        // of bytes that are each second or third one: groups
+    int group = -1;        // of bytes that are each second, third or fourth one: groups
   };
   // Accesses of one kind (packed) that are a step apart at most: they are made together, with pshufb
   struct Group {
@@ -182,7 +182,7 @@ struct Vectorizer {
     if (at <= 0 || f.tmp[at].cls != L || info[at].k != Lin) return no("an address that does not go on by a constant (an index out of memory)", t.i.loc);
     int64_t c = info[at].coef;
     if (!c) return no(store ? "a store to one place" : "a load from one place, which the loop may write", t.i.loc);
-    const bool bytes = size == 1 && (c == 2 || c == 3) && opt.avx && !opt.rvv;   // each second or third byte
+    const bool bytes = size == 1 && c >= 2 && c <= 4 && opt.avx && !opt.rvv;   // each second, third or fourth byte
     if (!bytes && c != size && c != -size && (c != 2 * size || size != width(cls))) return no("an address that goes on by more than an element", t.i.loc);
     Acc a{at, at, 0, c, size, store, t.g};
     split(a, at, 1, 0);
@@ -977,7 +977,7 @@ struct Vectorizer {
   }
 
   bool strided(const Acc &a) const { return a.size > 1 && a.coef == 2 * a.size; }
-  bool packed(const Acc &a) const { return a.size == 1 && (a.coef == 2 || a.coef == 3); }
+  bool packed(const Acc &a) const { return a.size == 1 && a.coef >= 2 && a.coef <= 4; }
   // The groups of the packed accesses. Loads are made at the first of a group, so no store comes between its loads; stores at the
   // last, so none of the group's memory does, and all of the bytes of a step are written: what is between is not to be.
   bool group() {
@@ -985,7 +985,7 @@ struct Vectorizer {
     for (size_t x = 0; x < acc.size(); x++) {
       if (!packed(acc[x])) continue;
       if (vs != 32) return false;   // (why of the 32-byte attempt stays)
-      if (vf < 8) return no("each second or third byte next to a type of 8 bytes");
+      if (vf < 8) return no("each second, third or fourth byte next to a type of 8 bytes");
       while (acc[x].group < 0) {
         const Acc a = acc[x];
         std::vector<int> may;
@@ -1008,9 +1008,9 @@ struct Vectorizer {
             if (have & bit) return no("two stores to one byte");
             have |= bit;
           }
-          if (have != (1u << a.coef) - 1) return no("a store to each second or third byte");
+          if (have != (1u << a.coef) - 1) return no("a store to each second, third or fourth byte");
           for (int z = g.of.front() + 1; z < g.of.back(); z++)
-            if (acc[(size_t)z].root == a.root && acc[(size_t)z].group != (int)groups.size()) return no("stores of each second or third byte with an access of the memory between them");
+            if (acc[(size_t)z].root == a.root && acc[(size_t)z].group != (int)groups.size()) return no("stores of each second, third or fourth byte with an access of the memory between them");
         }
         groups.push_back(std::move(g));
       }
