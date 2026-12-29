@@ -251,6 +251,7 @@ static void qualified_auto(a_variable_ptr v) {
   if (t->kind != tk_pointer || t->variant.pointer.is_reference != (reference ? 1 : 0)) return;
   a_type_ptr to = t->variant.pointer.type;
   pointee_const = (f_get_type_qualifiers(to, FALSE) & TQ_CONST) != 0;
+  if (tidy_type_allowed("readability-qualified-auto", to)) return;
   std::string was, now;
   const std::string written = a1::word_at(&v->source_corresp.decl_position);
   if (reference) {

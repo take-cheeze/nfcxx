@@ -967,6 +967,12 @@ const std::vector<KnownOption> &known_options() {
       {"readability-operators-representation", "BinaryOperators", ""},
       {"readability-operators-representation", "OverloadedOperators", ""},
       {"readability-simplify-boolean-expr", "SimplifyDeMorgan", "true"},
+      {"llvm-qualified-auto", "AllowedTypes", ""},
+      {"performance-for-range-copy", "AllowedTypes", ""},
+      {"performance-for-range-copy", "WarnOnAllAutoCopies", "false"},
+      {"performance-unnecessary-copy-initialization", "AllowedTypes", ""},
+      {"performance-unnecessary-value-param", "AllowedTypes", ""},
+      {"readability-qualified-auto", "AllowedTypes", ""},
   });
   return kOptions;
 }

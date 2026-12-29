@@ -1012,3 +1012,52 @@ options_case "128" misc-throw-by-value-catch-by-reference tb.cc '{CheckOptions: 
 XEOF
 options_case "129" misc-throw-by-value-catch-by-reference tb.cc '{CheckOptions: {misc-throw-by-value-catch-by-reference.CheckThrowTemporaries: false}}' <<'XEOF'
 XEOF
+cat > "$TMP/options/at.cc" <<'XEOF'
+struct Heavy { Heavy(); Heavy(const Heavy &); ~Heavy(); int x; };
+struct Ptr { Ptr(); Ptr(const Ptr &); ~Ptr(); };
+namespace ns { struct Ref { Ref(); Ref(const Ref &); ~Ref(); }; }
+Heavy arr[3]; Ptr ps[3]; ns::Ref rs[2];
+const Heavy &get(); const Ptr &gp();
+void f(Heavy h, Ptr p, ns::Ref r) {
+  for (const Heavy a : arr) { (void)a; }
+  for (auto b : ps) { (void)b; }
+  for (const ns::Ref c : rs) { (void)c; }
+  const Heavy d = get(); const Ptr e = gp(); (void)d; (void)e;
+}
+int *gip(); const int *gcp();
+void q() { auto a = gip(); auto b = gcp(); const auto c = gcp(); }
+XEOF
+
+options_case "130" performance-for-range-copy at.cc '{CheckOptions: {}}' <<'XEOF'
+7:20: the loop variable's type is not a reference type; this creates a copy in each iteration; consider making this a reference [performance-for-range-copy]
+8:13: loop variable is copied but only used as const reference; consider making it a const reference [performance-for-range-copy]
+9:22: the loop variable's type is not a reference type; this creates a copy in each iteration; consider making this a reference [performance-for-range-copy]
+XEOF
+options_case "131" performance-for-range-copy at.cc '{CheckOptions: {performance-for-range-copy.AllowedTypes: '"'"'Ptr$;::ns::.*'"'"'}}' <<'XEOF'
+7:20: the loop variable's type is not a reference type; this creates a copy in each iteration; consider making this a reference [performance-for-range-copy]
+XEOF
+options_case "132" performance-unnecessary-value-param at.cc '{CheckOptions: {performance-unnecessary-value-param.AllowedTypes: '"'"'Ptr$;::ns::.*'"'"'}}' <<'XEOF'
+6:14: the parameter 'h' of type 'Heavy' is copied for each invocation but only used as a const reference; consider making it a const reference [performance-unnecessary-value-param]
+XEOF
+options_case "133" performance-unnecessary-copy-initialization at.cc '{CheckOptions: {}}' <<'XEOF'
+10:15: the const qualified variable 'd' of type 'const Heavy' is copy-constructed from a const reference; consider making it a const reference [performance-unnecessary-copy-initialization]
+10:36: the const qualified variable 'e' of type 'const Ptr' is copy-constructed from a const reference; consider making it a const reference [performance-unnecessary-copy-initialization]
+XEOF
+options_case "134" performance-unnecessary-copy-initialization at.cc '{CheckOptions: {performance-unnecessary-copy-initialization.AllowedTypes: '"'"'Ptr$;::ns::.*'"'"'}}' <<'XEOF'
+10:15: the const qualified variable 'd' of type 'const Heavy' is copy-constructed from a const reference; consider making it a const reference [performance-unnecessary-copy-initialization]
+XEOF
+options_case "135" performance-for-range-copy at.cc '{CheckOptions: {performance-for-range-copy.WarnOnAllAutoCopies: true}}' <<'XEOF'
+8:13: the loop variable's type is not a reference type; this creates a copy in each iteration; consider making this a reference [performance-for-range-copy]
+XEOF
+options_case "136" readability-qualified-auto at.cc '{}' <<'XEOF'
+13:12: 'auto a' can be declared as 'auto *a' [readability-qualified-auto]
+13:28: 'auto b' can be declared as 'const auto *b' [readability-qualified-auto]
+13:44: 'const auto c' can be declared as 'const auto *const c' [readability-qualified-auto]
+XEOF
+options_case "137" readability-qualified-auto at.cc '{CheckOptions: {readability-qualified-auto.AddConstToQualified: false}}' <<'XEOF'
+13:12: 'auto a' can be declared as 'auto *a' [readability-qualified-auto]
+13:28: 'auto b' can be declared as 'const auto *b' [readability-qualified-auto]
+13:44: 'const auto c' can be declared as 'const auto *const c' [readability-qualified-auto]
+XEOF
+options_case "138" readability-qualified-auto at.cc '{CheckOptions: {readability-qualified-auto.AllowedTypes: '"'"'int'"'"'}}' <<'XEOF'
+XEOF

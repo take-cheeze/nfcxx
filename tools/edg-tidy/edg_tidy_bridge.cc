@@ -253,6 +253,8 @@ static a_boolean tidy_matches_any(const std::vector<std::string> &patterns, cons
   return FALSE;
 }
 
+static a_boolean tidy_type_allowed(const char *check, a_type_ptr t);
+
 /* The name to push a finding of `check` under, when its alias has options of its
    own: tier2_checks.cc reads the mark. */
 static const char *tidy_split_name(const char *check, a_boolean mine, const char *alias, a_boolean theirs) {
@@ -1963,6 +1965,29 @@ static std::string tidy_qualified_name(const a_source_correspondence *s) {
   return name;
 }
 
+static const char *tidy_int_kind_name(an_integer_kind k);
+
+/* Whether AllowedTypes of `check` names `t`: an entry with a ':' is matched
+   against the qualified name. */
+static a_boolean tidy_type_allowed(const char *check, a_type_ptr t) {
+  if (t == NULL) return FALSE;
+  const std::vector<std::string> patterns = tidy_option_items(check, "AllowedTypes", "");
+  if (patterns.empty()) return FALSE;
+  a_type_ptr u = t->kind == tk_typeref && t->source_corresp.name != NULL ? t : skip_typerefs(t);
+  std::string plain, qualified;
+  if (u->source_corresp.name != NULL) {
+    plain = tidy_name(&u->source_corresp);
+    qualified = tidy_qualified_name(&u->source_corresp);
+  } else if (u->kind == tk_integer) {
+    plain = qualified = tidy_int_kind_name(u->variant.integer.int_kind);
+  }
+  for (const std::string &p : patterns) {
+    if (edg_tidy_regex_found(p.c_str(), (p.find(':') == std::string::npos ? plain : qualified).c_str())) return TRUE;
+  }
+  return FALSE;
+}
+
+
 #include "ext/bugprone.inc"
 #include "ext/modern.inc"
 #include "ext/core.inc"
@@ -2893,12 +2918,16 @@ static void tidy_check_stmt(a_statement_ptr stmt) {
             a_type_ptr it = skip_typerefs(iv->type);
             TidyMutation body;
             body.stmt(s->variant.range_based_for_loop.statement);
+            const a_boolean all_autos = edg_tidy_option_bool("performance-for-range-copy", "WarnOnAllAutoCopies", FALSE);
+            const a_boolean const_var = (f_get_type_qualifiers(iv->type, TRUE) & TQ_CONST) != 0;
+            const a_boolean as_const = all_autos ? iv->declared_with_auto_type_specifier : const_var;
             if (it != NULL && (it->kind == tk_class || it->kind == tk_struct) &&
-                !is_trivially_copyable_type(it) && !body.mutated.count(iv)) {
+                !is_trivially_copyable_type(it) && !tidy_type_allowed("performance-for-range-copy", iv->type) &&
+                (as_const || (!const_var && !body.mutated.count(iv)))) {
               a_line_number fline = 0;
               if (tidy_in_primary(&iv->source_corresp.decl_position, &fline)) {
                 const char *iname = tidy_name(&iv->source_corresp);
-                const a_boolean is_const = (f_get_type_qualifiers(iv->type, TRUE) & TQ_CONST) != 0;
+                const a_boolean is_const = as_const;
                 push_sem_diag(EDG_SEM_FOR_RANGE_COPY, "performance-for-range-copy",
                               (uint32_t)fline, (uint32_t)iv->source_corresp.decl_position.column,
                               is_const
@@ -3366,7 +3395,10 @@ static void tidy_check_value_params(a_routine_ptr rout, a_type_ptr owner, a_scop
           uses->second == 1 && !is_trivially_copyable_type(t) && tidy_class_has_move_ctor(t)) {
         tidy_check_copied_parameter(p, t, fscope);
       }
-      if (is_trivially_copyable_type(t) || m.mutated.count(p) || rout->is_virtual) continue;
+      if (is_trivially_copyable_type(t) || m.mutated.count(p) || rout->is_virtual ||
+          tidy_type_allowed("performance-unnecessary-value-param", p->type)) {
+        continue;
+      }
       /* A type that can only be moved has to be passed by value. */
       a_boolean copyable = TRUE;
       a_class_type_supplement_ptr supp = class_type_supp(t);
@@ -3456,6 +3488,7 @@ static void tidy_check_copies(const TidyMutation &m) {
       msg = std::string("the variable '") + name + "' of type " + tidy_quoted_type(v->type) +
             " is copy-constructed from a const reference but is only used as const reference; consider making it a const reference";
     }
+    if (tidy_type_allowed("performance-unnecessary-copy-initialization", v->type)) continue;
     tidy_report(&v->source_corresp.decl_position, "performance-unnecessary-copy-initialization", msg.c_str(), name);
   }
 }
