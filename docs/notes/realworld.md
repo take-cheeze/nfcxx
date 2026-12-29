@@ -176,6 +176,36 @@ backend would have the same result. A faithful `long double` and a 128-bit integ
 
 Not seen with either library: anything in `scripts/weak-symbols.rb` or the driver.
 
+## scept:re: fifth check (C++23 consteval)
+
+[scept:re](https://github.com/joedzado/sceptre) (MIT, one header, C++23) compiles a regular expression given as a
+class-type template argument (`sceptre::match<R"(\d{4}-\d{2})">(s)`) in one `consteval` pass: a parser, a Thompson
+program, a byte-class DFA and prefilter tables end up as `static constexpr` data, and one shared engine runs them,
+with 16-byte GNU vectors (`vector_size(16)`) for the prefilters. Pinned to commit `0307f236` (main of 2026-12-28; the
+project has no tags yet). `tests/realworld/run_sceptre.sh` fetches it into `build/realworld/sceptre`, builds the
+project's own `tests/test.cpp` with `-std=c++23` on the gcc backend and on Path B, and wants its one line of output
+and exit 0. A Path B build that fell back to the gcc backend fails the script. It takes about 7 seconds.
+
+- **Result**: ok on both backends. The front end's constant evaluation needed nothing: every table was right, and the
+  five `static_assert`s on the compiled metadata hold.
+- **The one fix** was in the lowering (`3rd/edg`, `lower_il.c`, `prelower_class_in_aggregate`). The value of a
+  class-type template argument is shared by the argument lists of the templates instantiated with it. With
+  `Compiled<Pat>` and `match<Pat>`, whose return type is `MatchResult<Compiled<Pat>::kCaps>`, the aggregate under the
+  argument was met twice, and the second visit failed an assertion ("internal error: assertion failed at lower_il.c").
+  A constant that is already pre-lowered is now left alone. `tests/cases/class_nttp_shared_constant.cpp` is the
+  reduced case.
+- **No host reference**: `g++` 13 refuses the header (`'this' is not a constant expression` in a lambda of
+  `Compiler::parse_class`), so the script compares nothing with the host compiler. clang 18 builds it.
+- **Warnings**: the front end prints "dynamic initialization in unreachable code" for the `slots` array after an
+  `if constexpr` chain that returned, once for each pattern, and "support for trigraphs is disabled" for a `??)`
+  inside a raw string literal. Both are noise; neither is fixed.
+- **Speed** (measured 2026-12-29, one run each, the project's `benchmarks/bench.cpp` without CTRE, `-O2`, 30 patterns
+  on 5460 bytes): clang 18 14 us an iteration, the gcc backend 25 us, Path B 318 us. callgrind puts 80 % of Path B's
+  instructions in the prefilter scanners (`find_lit_simd`, `find_triples_simd`, `find_byte_simd`) and the
+  `__nfcxx_vh_*` helpers they call: on Path B each GNU vector operation is a call of a helper that works through
+  memory (`pathb-vectors.md`), where GCC and clang emit one SSE2 instruction. Lowering the common 16-byte operations
+  inline is the open item.
+
 ## C inputs and Lua 5.4
 
 `nfcxx` now takes `.c` inputs (alone or mixed with `.cpp`). A `.c` file skips EDG: with the QBE backend it
