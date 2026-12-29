@@ -40,6 +40,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <chrono>
 #include <climits>
 #include <cctype>
@@ -57,6 +58,7 @@
 #include <tuple>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -66,6 +68,7 @@ namespace mrbbc {
 
 namespace {
 
+#include "mrb_lower_irtext.hpp"
 #include "mrb_lower_regfacts.hpp"
 
 // Tags and operator numbers of the runtime (tests/mrbbc/runtime/mrbrt.h; the string, array, symbol and block tags are
@@ -504,7 +507,9 @@ struct Shared {
     long sub = -1;  // an Array or a Hash: the item is the object subs[sub] of its parent (ROM_LIT), then rom_objs[sub]
   };
   const mrb::Irep *root = nullptr;                // the program (CONST_ROM's const_rom_strings_kept walks it)
-  std::map<std::string, bool> strings_kept;       // const_rom_strings_kept's answers by constant name
+  std::map<std::string, bool> strings_kept;       // const_rom_strings_kept's answers by constant name and kind
+  int core_changed = -1;                          // core_methods_changed's answer (-1: not asked yet)
+  std::set<std::string> core_def_names;           // the methods defined outside the program's own classes (the same pass)
   struct RomObj {
     int kind;  // 0 Array, 1 Hash (keys and values alternate in items), 2 String
     std::vector<RomItem> items;
@@ -514,7 +519,7 @@ struct Shared {
   std::vector<RomObj> rom_objs;
   int rom_consts_ok = -1;  // ROM_LIT: whether no constant changes but by its definition (rom_consts_stable), -1 not known yet
   std::map<std::string, std::pair<const mrb::Irep *, std::size_t>> rom_def_at;  // ROM_LIT: a constant's one SETCONST
-  std::ostringstream data;                       // (data ...) items, written before the functions
+  IrText data;                       // (data ...) items, written before the functions
   std::map<std::string, std::string> symbols;    // symbol name -> the data item holding its name
   std::map<std::string, int> sym_ids;            // LowerOptions::sym_ids: a name -> its number of first use (sym_arg)
   std::vector<std::string> sym_id_items;          // the data items by number of first use
@@ -1058,6 +1063,21 @@ struct ClassTest {
   bool found() const { return pc != SIZE_MAX; }
 };
 
+// A register's name, "%" and its number (what "%" + std::to_string(n) gives), made in place: the lowering names one for
+// nearly every line it writes.
+std::string percent_name(int n) {
+  char text[16];
+  char *const end = text + sizeof text, *at = end;
+  unsigned rest = n < 0 ? 0u - static_cast<unsigned>(n) : static_cast<unsigned>(n);
+  do {
+    *--at = static_cast<char>('0' + rest % 10);
+    rest /= 10;
+  } while (rest != 0);
+  if (n < 0) *--at = '-';
+  *--at = '%';
+  return std::string(at, static_cast<std::size_t>(end - at));
+}
+
 struct Ctx {
   std::function<std::string(std::size_t)> target;  // the label a jump to a pc uses at the current instruction (its region exits)
   Shared &sh;
@@ -1183,7 +1203,7 @@ struct Ctx {
   bool spec_fargs_taken = false;
   std::map<unsigned, std::string> spec_leave;
   std::set<unsigned> spec_boxed;
-  std::ostringstream body;
+  IrText body;
   std::vector<std::pair<std::string, std::size_t>> slots;
   // slots of the function that the collector does not read, by name and size (iter_inline's disp, pblk's block records)
   std::vector<std::pair<std::string, std::size_t>> raw_slots;
@@ -1201,7 +1221,7 @@ struct Ctx {
   }
 
   void add_slot(const std::string &name, std::size_t bytes) { slots.emplace_back(name, bytes); }
-  std::string fresh() { return "%" + std::to_string(number()); }
+  std::string fresh() { return percent_name(number()); }
   int number() {
     if (next == kErrRegs) next = kLateRegs;
     return next++;
@@ -1209,7 +1229,7 @@ struct Ctx {
   // a name unique in the function, for the slots of a call that is lowered more than once (the candidates of a dynamic name)
   std::string uniq() { return "u" + std::to_string(number()); }
   void line(const std::string &s) {
-    if (g_report == nullptr) body << "  " << s << "\n";
+    if (g_report == nullptr) body.line(s);
   }
   std::string last_site;  // the text of the last emit_block_site
 
@@ -1217,12 +1237,12 @@ struct Ctx {
   // registers by number only), checked against the irep's register count. With a register map (inlining), R(i) is the
   // frame's slot regmap[i], unchecked: a callee may name more registers than the caller.
   std::string reg(unsigned i) const {
-    if (regmap != nullptr) { i = (*regmap)[i]; return "%" + std::to_string(kFirstReg + static_cast<int>(i)); }
+    if (regmap != nullptr) { i = (*regmap)[i]; return percent_name(kFirstReg + static_cast<int>(i)); }
     if (i >= nregs) {
       throw std::runtime_error("malformed: register R(" + std::to_string(i) + ") at pc " + std::to_string(pc) +
                                " is past the frame's " + std::to_string(nregs) + " registers");
     }
-    return "%" + std::to_string(kFirstReg + static_cast<int>(i));
+    return percent_name(kFirstReg + static_cast<int>(i));
   }
   // i when name is reg(i), else -1. (With a register map, i is a callee's register: only those the map has are asked,
   // where a caller with more registers than the callee read past the map's end for a name that is no register.)
@@ -3387,7 +3407,7 @@ std::string def_rom_chain(const Shared &sh, const mrb::Irep &irep, int how) {
   const auto lx = sh.lexical.find(&irep);
   const std::string scope = lx == sh.lexical.end() ? std::string() : lx->second;
   if (how == 3 || scope.empty()) {
-    std::ostringstream k;
+    std::ostringstream k;  // (a key only: an address has no IrText form)
     k << "#" << static_cast<const void *>(&irep);
     return k.str();
   }
@@ -3487,7 +3507,7 @@ std::size_t const_rom_site(Shared &sh, const mrb::Irep &irep, Kind kind, std::si
   return sh.const_rom_sites.size() - 1;
 }
 
-bool const_rom_strings_kept(Shared &sh, const std::string &cname);  // (below)
+bool const_rom_strings_kept(Shared &sh, const std::string &cname, bool hash);  // (below)
 
 // o and the objects its items are, the items' first (a record points only at ones before it); o's index
 long rom_obj_push(Shared &sh, Shared::RomObj &o) {
@@ -3565,7 +3585,7 @@ bool const_rom_object_simple(Shared &sh, const mrb::Irep &irep, const std::vecto
         it.str = true;
         it.str_frozen = w.op == mrb::OP_FSTRING;
         it.bytes = irep.pool[w.args[1]].s;
-        return it.str_frozen || const_rom_strings_kept(sh, cname);
+        return it.str_frozen || const_rom_strings_kept(sh, cname, out.kind == 1);
       }
       if (w.op == mrb::OP_SETCONST || w.op == mrb::OP_SETGV || w.op == mrb::OP_SETIV || w.op == mrb::OP_SETCV) continue;
       return false;
@@ -3656,13 +3676,13 @@ std::vector<long> const_rom_objects(Shared &sh) {
     return V == 4 ? static_cast<long long>(static_cast<std::int32_t>(static_cast<std::uint32_t>(w))) : static_cast<long long>(w);
   };
   // a record: the header's tail (size, kind, flags marked (1), frozen (2) and stack (0x20), a stuck count), then the items
-  auto record = [&](std::ostringstream &g, const std::string &name, long size, long payload, int kind, bool frozen) {
+  auto record = [&](IrText &g, const std::string &name, long size, long payload, int kind, bool frozen) {
     g << "(global \"" << name << "\" (const (array " << size << " char)) " << size << " 8 (static) (init"
       << " (scalar 0 int (const int " << payload << ")) (scalar 4 unsigned_char (const unsigned_char " << kind << "))"
       << " (scalar 5 unsigned_char (const unsigned_char " << (frozen ? 35 : 33) << ")) (scalar 6 short (const short -512))";
   };
   auto str_record = [&](const std::string &name, const std::string &bytes, bool frozen) {
-    std::ostringstream g;
+    IrText g;
     const long n = static_cast<long>(bytes.size());
     bool ascii = true;
     for (unsigned char ch : bytes) ascii = ascii && ch < 0x80;
@@ -3692,7 +3712,7 @@ std::vector<long> const_rom_objects(Shared &sh) {
       continue;
     }
     const long head = obj.kind == 0 ? a_size : h_size, body = static_cast<long>(obj.items.size()) * V;
-    std::ostringstream g;
+    IrText g;
     auto scalar = [&](long off, const std::string &ty, long long v) {
       g << " (scalar " << 8 + off << " " << ty << " (const " << ty << " " << v << "))";
     };
@@ -3761,7 +3781,7 @@ void const_rom_data(Shared &sh, const mrb::Irep &root) {
     next[i] = ch->second.first < 0 ? -1 : ch->second.first;
     ch->second.first = static_cast<long>(i);
   }
-  std::ostringstream g;
+  IrText g;
   g << "(global \"mrbbc_crom\" (const (array " << n * stride << " char)) " << n * stride << " " << std::max(L, V)
     << " (static) (init";
   const std::string lty = "long", vty = V == 4 ? "int" : "long_long";
@@ -3785,7 +3805,7 @@ void const_rom_data(Shared &sh, const mrb::Irep &root) {
   g << "))\n";
   const std::vector<long> layout = const_rom_objects(sh);
   sh.data << g.str();
-  std::ostringstream lt;
+  IrText lt;
   lt << "(global \"mrbbc_cobj_layout\" (const (array " << layout.size() * L << " char)) " << layout.size() * L << " " << L
      << " (static) (init";
   for (std::size_t i = 0; i < layout.size(); ++i) lt << " (scalar " << i * L << " long (const long " << layout[i] << "))";
@@ -4067,7 +4087,7 @@ void def_rom_data(Shared &sh, const mrb::Irep &root, bool names_null) {
     std::size_t split = 0;
     while (split < g.vis.size() && g.vis[split] == g.vis[0]) ++split;
     if (split == g.vis.size()) split = 0;
-    std::ostringstream o;
+    IrText o;
     o << "(global \"" << node << "\" (const (array " << size << " char)) " << size << " 8 (static) (init"
       << " (scalar 0 int (const int " << 3 * P + 8 << ")) (scalar 4 unsigned_char (const unsigned_char 19))"
       << " (scalar 5 unsigned_char (const unsigned_char 33)) (scalar 6 short (const short -512))";
@@ -4120,7 +4140,7 @@ std::string gem_name_table(Shared &sh, const std::string &prefix, const std::vec
   if (names.empty()) return "";
   const std::string item = prefix + std::to_string(sh.serial++);
   const std::size_t pb = static_cast<std::size_t>(g_pointer_bytes);
-  std::ostringstream t;
+  IrText t;
   t << "(global \"" << item << "\" (const (array " << names.size() << " (ptr char))) " << names.size() * pb << " " << pb
     << " (static) (init";
   for (std::size_t i = 0; i < names.size(); ++i) t << " (addr " << i * pb << " (ptr char) @\"" << symbol_data(sh, names[i]) << "\" 0)";
@@ -4799,7 +4819,7 @@ struct Params {
 };
 
 bool body_params(const mrb::Irep &body, Params &p) {
-  std::vector<mrb::Insn> insns = decode_lowered(body);
+  const std::vector<mrb::Insn> &insns = decode_lowered(body);
   if (insns.empty() || insns[0].pc != 0 || insns[0].op != mrb::OP_ENTER || insns[0].ext != 0) return false;
   const std::uint32_t aspec = insns[0].args[0];
   p.req = static_cast<long>((aspec >> 18) & 0x1f);
@@ -4890,7 +4910,7 @@ using BlockFlow = std::map<std::size_t, BlockRegisters>;
 
 // Forwarding may substitute %2 only when every incoming path carries the original block.
 BlockFlow block_flow(const mrb::Irep &body, const Params &p) {
-  const auto insns = decode_lowered(body);
+  const auto &insns = decode_lowered(body);
   BlockFlow flow;
   if (!p.blk || insns.empty()) return flow;
   std::map<std::size_t, std::size_t> index;
@@ -5001,7 +5021,7 @@ bool literal_name(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, st
                   std::string &name);  // (below)
 bool block_param_unread(const mrb::Irep &body, const Params &p, bool call_ok) {
   if (!p.blk || call_ok) return true;
-  const std::vector<mrb::Insn> insns = decode_lowered(body);
+  const std::vector<mrb::Insn> &insns = decode_lowered(body);
   const BlockFlow flow = block_flow(body, p);
   for (const mrb::Insn &in : insns) {
     const auto &state = block_registers(flow, in.pc);
@@ -6280,7 +6300,7 @@ const mrb::Irep *static_dm_body(const Shared &sh, const mrb::Irep &irep, const s
 void hint_const_attr_names(Shared &sh) {
   for (const auto &site : sh.dyn_attr_calls) {
     const mrb::Irep &irep = *site.first;
-    const std::vector<mrb::Insn> insns = decode_lowered(irep);
+    const std::vector<mrb::Insn> &insns = decode_lowered(irep);
     const std::size_t i = site.second;
     const std::string call = sym_at(irep, insns[i].args[1], insns[i].pc);
     // the argument-setting instructions before the call: the splatted constant is read there
@@ -6431,21 +6451,21 @@ struct Scan {
     const auto up = exec_of.find(&irep);
     if (up == exec_of.end()) return false;
     const mrb::Irep &parent = *up->second.first;
-    const std::vector<mrb::Insn> pins = decode_lowered(parent);
+    const std::vector<mrb::Insn> &pins = decode_lowered(parent);
     const std::size_t e = up->second.second;
     return dead_after(parent, pins, e + 1, pins[e].args.at(0), depth + 1);
   }
 
   void walk(const mrb::Irep &irep) {
     for (const mrb::Irep &child : irep.reps) walk(child);
-    const std::vector<mrb::Insn> insns = decode_lowered(irep);
+    const std::vector<mrb::Insn> &insns = decode_lowered(irep);
     for (std::size_t i = 0; i < insns.size(); ++i)
       if (insns[i].op == mrb::OP_EXEC) exec_of[&child_at(irep, insns[i].args.at(1), insns[i].pc)] = {&irep, i};
   }
 
   void scan(const mrb::Irep &irep) {
     Body &b = bodies[&irep];
-    const std::vector<mrb::Insn> insns = decode_lowered(irep);
+    const std::vector<mrb::Insn> &insns = decode_lowered(irep);
     std::vector<bool> def_child(irep.reps.size(), false);
     std::vector<bool> sym_used(irep.syms.size(), false);
     auto ref_sym = [&](std::uint32_t s, std::size_t pc) {
@@ -6987,6 +7007,8 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   g_ivar_direct = !options.no_ivar_direct;
   g_accessor_slot_hints = !options.no_accessor_slot_hints;
   g_def_rows3 = options.def_rows3;
+  g_def_rom = !options.no_def_rom;
+  g_const_rom = !options.no_const_rom;
   set_module_options(options);
   DecodeCacheGuard decode_cache_guard;
   Shared sh;
@@ -7046,7 +7068,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   };
   std::vector<std::string> out;
   std::function<void(const mrb::Irep &, const std::string &)> walk = [&](const mrb::Irep &irep, const std::string &label) {
-    const std::vector<mrb::Insn> insns = decode_lowered(irep);
+    const std::vector<mrb::Insn> &insns = decode_lowered(irep);
     const TypeFacts tf = type_facts(irep, insns, no_complex, nullptr, nullptr);
     for (std::size_t i = 0; i < insns.size(); ++i) {
       const mrb::Insn &in = insns[i];
@@ -7193,7 +7215,7 @@ bool testing_aliases(const mrb::Irep &irep, std::set<std::string> &testing) {
   for (const std::string &sym : irep.syms) named = named || kTesting.count(sym) != 0;
   for (const mrb::Pool &p : irep.pool) named = named || (p.kind == mrb::Pool::Kind::Str && kTesting.count(p.s) != 0);
   if (named) {
-    const std::vector<mrb::Insn> insns = decode_lowered(irep);
+    const std::vector<mrb::Insn> &insns = decode_lowered(irep);
     for (std::size_t i = 0; i < insns.size(); ++i) {
       const mrb::Insn &in = insns[i];
       std::string name, old;
@@ -7224,7 +7246,7 @@ bool looks_up_computed_name(const mrb::Irep &irep, const std::set<std::string> &
   for (const mrb::Pool &p : irep.pool)
     named = named || (p.kind == mrb::Pool::Kind::Str && (testing.count(p.s) != 0 || kChanging.count(p.s) != 0));
   if (named) {
-    const std::vector<mrb::Insn> insns = decode_lowered(irep);
+    const std::vector<mrb::Insn> &insns = decode_lowered(irep);
     for (std::size_t i = 0; i < insns.size(); ++i) {
       const mrb::Insn &in = insns[i];
       if (!is_send(in.op)) continue;
@@ -7307,7 +7329,7 @@ bool looks_up_any_ivar(const mrb::Irep &irep, std::set<std::string> &literals) {
   for (const mrb::Pool &p : irep.pool)
     if (p.kind == mrb::Pool::Kind::Str) note(p.s);
   if (named) {
-    const std::vector<mrb::Insn> insns = decode_lowered(irep);
+    const std::vector<mrb::Insn> &insns = decode_lowered(irep);
     std::size_t values = 0, sent = 0;  // the names as values, and the literal sends that take one
     for (std::size_t i = 0; i < insns.size(); ++i) {
       const mrb::Insn &in = insns[i];
@@ -7887,10 +7909,19 @@ static std::string pack_method_calls(const std::string &text) {
   };
   long reg = 95000;
   std::string out;
-  out.reserve(text.size());
-  std::istringstream in(text);
-  std::string line;
-  while (std::getline(in, line)) {
+  out.reserve(text.size() + text.size() / 16);
+  // Only the lines with such a call are read: the text between two of them is written as one piece.
+  const std::string_view tv(text);
+  const std::boyer_moore_horspool_searcher<const char *> find_head(head.data(), head.data() + head.size());
+  std::size_t done = 0;  // the text before it is written
+  for (std::size_t at = 0; at < tv.size();) {
+    const char *const hit = std::search(tv.data() + at, tv.data() + tv.size(), find_head);
+    if (hit == tv.data() + tv.size()) break;
+    const std::size_t h = static_cast<std::size_t>(hit - tv.data());
+    const std::size_t bol = tv.rfind('\n', h) + 1, eol = line_end(tv, h);  // (npos + 1 is 0)
+    out.append(tv.substr(done, bol - done));
+    done = at = eol < tv.size() ? eol + 1 : eol;
+    std::string line(tv.substr(bol, eol - bol));
     std::string pre;
     for (std::size_t at = line.find(head); at != std::string::npos; at = line.find(head, at + 1)) {
       const std::size_t name_at = at + head.size() - 5, name_end = line.find('"', name_at);
@@ -7932,11 +7963,12 @@ static std::string pack_method_calls(const std::string &text) {
     out += line;
     out += '\n';
   }
+  append_rest(out, tv, done);
   return out;
 }
 
 // Whether an IR line is `  (let NAME TYPE VALUE`, VALUE its end.
-static bool lets_value(const std::string &l, const std::string &value) {
+static bool lets_value(std::string_view l, const std::string &value) {
   return l.compare(0, 7, "  (let ") == 0 && l.size() > value.size() && l.compare(l.size() - value.size(), value.size(), value) == 0;
 }
 
@@ -7946,25 +7978,40 @@ static bool lets_value(const std::string &l, const std::string &value) {
 static std::string fold_direct_unwind(const std::string &text) {
   static const std::string call = "(eval (call void &\"mrb_m", check = "(call bool &\"mrbbc_unwinding\"))";
   long reg = 96000;
-  std::vector<std::string> lines;
-  {
-    std::istringstream in(text);
-    std::string l;
-    while (std::getline(in, l)) lines.push_back(l);
-  }
   std::string out;
-  out.reserve(text.size());
-  for (std::size_t i = 0; i < lines.size(); ++i) {
-    const std::string l = std::move(lines[i]);  // (no reference into lines: a fold writes the next one)
-    const std::size_t at = l.find(call);
-    const bool next_checks = i + 1 < lines.size() && lets_value(lines[i + 1], check);
-    if (at == std::string::npos || !next_checks || l.find(call, at + 1) != std::string::npos) {
-      out += l;
-      out += '\n';
+  out.reserve(text.size() + text.size() / 16);
+  // Only the lines with such a call are read (and the line a fold wrote, which stands for the text's line after the call's):
+  // the text between two of them is written as one piece.
+  const std::string_view tv(text);
+  const std::boyer_moore_horspool_searcher<const char *> find_call(call.data(), call.data() + call.size());
+  std::size_t done = 0;  // the text before it is written
+  std::string folded;    // the line a fold wrote in place of the text's line at `at`
+  bool has_folded = false;
+  for (std::size_t at = 0; at < tv.size();) {
+    std::size_t bol = at;
+    if (!has_folded) {
+      const char *const hit = std::search(tv.data() + at, tv.data() + tv.size(), find_call);
+      if (hit == tv.data() + tv.size()) break;
+      bol = tv.rfind('\n', static_cast<std::size_t>(hit - tv.data())) + 1;  // (npos + 1 is 0)
+    }
+    const std::size_t eol = line_end(tv, bol), next = eol < tv.size() ? eol + 1 : eol;
+    const bool own = has_folded;  // l is not the text's line, which is passed over
+    const std::string l = own ? std::move(folded) : std::string(tv.substr(bol, eol - bol));
+    has_folded = false;
+    at = next;
+    if (own) done = next;
+    const std::size_t at_call = l.find(call);
+    const std::string_view after = next < tv.size() ? tv.substr(next, line_end(tv, next) - next) : std::string_view();
+    const bool next_checks = next < tv.size() && lets_value(after, check);
+    if (at_call == std::string::npos || !next_checks || l.find(call, at_call + 1) != std::string::npos) {
+      if (own) {
+        out += l;
+        out += '\n';
+      }
       continue;
     }
     // the name: mrb_m<digits>, _y or _t<digits> (not a region's _r)
-    const std::size_t name_at = at + call.size(), name_end = l.find('"', name_at);
+    const std::size_t name_at = at_call + call.size(), name_end = l.find('"', name_at);
     std::size_t d = name_at;
     while (d < name_end && std::isdigit(static_cast<unsigned char>(l[d]))) ++d;
     const std::string sfx = l.substr(d, name_end - d);
@@ -7972,34 +8019,43 @@ static std::string fold_direct_unwind(const std::string &text) {
                                                          sfx.find_first_not_of("0123456789", 2) == std::string::npos);
     // the eval's end: its parentheses balanced from at
     int depth = 0;
-    std::size_t end = at;
+    std::size_t end = at_call;
     for (; end < l.size(); ++end) {
       if (l[end] == '(') ++depth;
       else if (l[end] == ')' && --depth == 0) break;
     }
-    const bool alone = at == 2 && end + 1 == l.size();
+    const bool alone = at_call == 2 && end + 1 == l.size();
     const bool in_then = l.compare(0, 6, "  (if ") == 0 && l.find(" (then ") != std::string::npos &&
                          l.compare(end + 1, std::string::npos, "))") == 0 && l.find("(else") == std::string::npos;
     if (d == name_at || !tail_ok || end >= l.size() || (!alone && !in_then)) {
-      out += l;
-      out += '\n';
+      if (own) {
+        out += l;
+        out += '\n';
+      }
       continue;
     }
-    const std::string inner = l.substr(at + 6, end - at - 6);  // (call void &"mrb_m..." ...)
+    if (!own) {  // (the text up to this line, which the fold writes anew)
+      out.append(tv.substr(done, bol - done));
+      done = next;
+    }
+    const std::string inner = l.substr(at_call + 6, end - at_call - 6);  // (call void &"mrb_m..." ...)
     const std::string called = "(call int " + inner.substr(11);
-    const std::size_t p_end = lines[i + 1].find(" bool ");
-    const std::string p = lines[i + 1].substr(7, p_end - 7);
+    const std::string checked(after);
+    const std::size_t p_end = checked.find(" bool ");
+    const std::string p = checked.substr(7, p_end - 7);
     const std::string t = "%" + std::to_string(reg_after(reg, 100000, 4000000));
     if (alone) {
       out += "  (let " + t + " int " + called + ")\n";
-      lines[i + 1] = "  (let " + p + " bool (ne int " + t + " (const int 0)))";
+      folded = "  (let " + p + " bool (ne int " + t + " (const int 0)))";
     } else {
       const std::string r = "%" + std::to_string(reg_after(reg, 100000, 4000000));
       out += "  (let " + r + " int (const int 0))\n";
-      out += l.substr(0, at) + "(let " + t + " int " + called + ") (set " + r + " " + t + ")" + l.substr(end + 1) + "\n";
-      lines[i + 1] = "  (let " + p + " bool (ne int " + r + " (const int 0)))";
+      out += l.substr(0, at_call) + "(let " + t + " int " + called + ") (set " + r + " " + t + ")" + l.substr(end + 1) + "\n";
+      folded = "  (let " + p + " bool (ne int " + r + " (const int 0)))";
     }
+    has_folded = true;
   }
+  append_rest(out, tv, done);
   return out;
 }
 
@@ -8084,6 +8140,8 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_ivar_direct = !options.no_ivar_direct;
   g_accessor_slot_hints = !options.no_accessor_slot_hints;
   g_def_rows3 = options.def_rows3;
+  g_def_rom = !options.no_def_rom;
+  g_const_rom = !options.no_const_rom;
   set_module_options(options);
   DecodeCacheGuard decode_cache_guard;
   const mrb::Irep &root = module.root;
@@ -8161,7 +8219,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   // mrbbc_user_call(id, ret, argv, blk, argc): the runtime calls the program's method number id (an operator, to_s or inspect
   // of an instance of a program class, found on the receiver's class by mrbbc_find_send's rule). One branch per method.
   {
-    std::ostringstream uc;
+    IrText uc;
     uc << "(function \"mrbbc_user_call\" (ret void) (params (param %0 \"id\" int)"
        << " (param %1 \"ret\" (ptr (struct \"MV\"))) (param %2 \"argv\" (ptr (struct \"MV\")))"
        << " (param %3 \"blk\" (ptr (struct \"MV\"))) (param %4 \"argc\" long))\n";
@@ -8208,7 +8266,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
 
   // One block dispatch entry for runtime iterators and OP_BLKCALL. The runtime roots the block and argument vector.
   {
-    std::ostringstream bc;
+    IrText bc;
     bc << "(function \"mrbbc_user_yield\" (ret void) (params (param %0 \"ret\" (ptr (struct \"MV\")))"
        << " (param %1 \"blk\" (ptr (const (struct \"MV\")))) (param %2 \"argv\" (ptr (struct \"MV\")))"
        << " (param %3 \"argc\" long))\n"
@@ -8251,7 +8309,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   // methods with keyword arguments (the World passes those here).
   if (g_module_mode) sh.user_call_kw = true;
   if (sh.user_call_kw) {
-    std::ostringstream uc;
+    IrText uc;
     uc << "(function \"mrbbc_user_call_kw\" (ret void) (params (param %0 \"id\" int)"
        << " (param %1 \"ret\" (ptr (struct \"MV\"))) (param %2 \"argv\" (ptr (struct \"MV\")))"
        << " (param %3 \"blk\" (ptr (struct \"MV\"))) (param %4 \"argc\" long) (param %5 \"kw\" long))\n";
@@ -8283,7 +8341,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
     sh.functions += uc.str();
   }
   if (sh.shared_init) {
-    std::ostringstream out;
+    IrText out;
     out << "(function \"mrbbc_shared_init\" (ret int)"
         << " (params (param %0 \"ret\" (ptr (struct \"MV\"))) (param %1 \"argv\" (ptr (struct \"MV\")))"
         << " (param %2 \"argc\" long) (param %3 \"kw\" long))\n"
@@ -8312,7 +8370,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   const std::string fc_sym_ty = sym_send_fn("") == "_i" ? "int" : "(ptr (const char))";
   if (sh.find_and_call || sh.find_and_call_nb) {
     // what the finder word asks for when no method is found: nothing, or one of the raises
-    std::ostringstream fc;
+    IrText fc;
     fc << "(function \"mrbbc_find_fail\" (ret void) (params (param %0 \"finder\" long)"
        << " (param %1 \"dst\" (ptr (struct \"MV\"))) (param %2 \"sym\" " << fc_sym_ty << "))\n"
        << "  (let %14 long (and long %0 (const long 6)))\n"
@@ -8326,7 +8384,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
     sh.functions += fc.str();
   }
   if (sh.find_and_call) {
-    std::ostringstream fc;
+    IrText fc;
     fc << "(function \"mrbbc_find_and_call\" (ret int) (params (param %0 \"finder\" long)"
        << " (param %1 \"self\" (ptr (struct \"MV\"))) (param %2 \"dst\" (ptr (struct \"MV\")))"
        << " (param %3 \"argv\" (ptr (struct \"MV\"))) (param %4 \"blk\" (ptr (struct \"MV\")))"
@@ -8346,7 +8404,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   if (sh.find_and_call_guard || sh.loaded_used) sh.data << "(global \"mrbbc_loaded\" (array 1 char) 1 1 (static) (init (zero 0 1)))\n";
   if (sh.find_and_call_guard) {
     // the guarded sends' one body (guard_call): the row's method, or the shared find-and-call
-    std::ostringstream fc;
+    IrText fc;
     const std::size_t pb = static_cast<std::size_t>(g_pointer_bytes);
     fc << "(function \"mrbbc_find_and_call_guard\" (ret int) (params (param %0 \"at\" long)"
        << " (param %1 \"self\" (ptr (struct \"MV\"))) (param %2 \"dst\" (ptr (struct \"MV\"))))\n"
@@ -8387,7 +8445,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
     sh.data << "))\n";
   }
   if (sh.find_and_call_nb) {
-    std::ostringstream fc;
+    IrText fc;
     fc << "(function \"mrbbc_find_and_call_nb\" (ret int) (params (param %0 \"meta\" long)"
        << " (param %1 \"self\" (ptr (struct \"MV\"))) (param %2 \"dst\" (ptr (struct \"MV\")))"
        << " (param %3 \"argv\" (ptr (struct \"MV\"))) (param %4 \"sym\" " << fc_sym_ty << "))\n"
@@ -8434,7 +8492,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
     sh.functions += fc.str();
   }
   if (sh.find_and_call_nb4) {
-    std::ostringstream fc;
+    IrText fc;
     fc << "(function \"mrbbc_find_and_call_nb4\" (ret int) (params (param %0 \"meta\" long)"
        << " (param %1 \"self\" (ptr (struct \"MV\"))) (param %2 \"dst\" (ptr (struct \"MV\")))"
        << " (param %3 \"sym\" " << fc_sym_ty << "))\n"
@@ -8444,7 +8502,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   }
   for (const auto &fn : sh.iter_site_fns) sh.functions += fn.second;
   if (sh.find_and_call_blk) {
-    std::ostringstream fc;
+    IrText fc;
     fc << "(function \"mrbbc_find_and_call_blk\" (ret int) (params (param %0 \"meta\" long)"
        << " (param %1 \"self\" (ptr (struct \"MV\"))) (param %2 \"dst\" (ptr (struct \"MV\")))"
        << " (param %3 \"argv\" (ptr (struct \"MV\"))) (param %4 \"blk\" (ptr (struct \"MV\")))"
@@ -8589,7 +8647,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
     }
   }
   if (std::getenv("MRBBC_FLOW_STATS") != nullptr) std::fprintf(stderr, "call_inline: %ld calls inlined\n", g_inline_sites);
-  std::ostringstream out;
+  IrText out;
   out << "(ir-module \"" << source_name
       << "\" (layout (short 2) (int 4) (long " << g_pointer_bytes << ") (long_long 8) (pointer " << g_pointer_bytes
       << ") (float 4) (double 8) (long_double " << (g_pointer_bytes == 8 ? 16 : 8) << ")))\n";
@@ -8632,7 +8690,7 @@ void kernel_scan(const mrb::Irep &irep, std::set<std::string> &defined, bool &ke
 
 std::size_t kernel_rewrite(mrb::Irep &irep, const std::set<std::string> &defined) {
   std::size_t count = 0;
-  const std::vector<mrb::Insn> insns = decode_lowered(irep);
+  const std::vector<mrb::Insn> &insns = decode_lowered(irep);
   for (std::size_t idx = 0; idx < insns.size(); ++idx) {
     const mrb::Insn &in = insns[idx];
     int self_op;
@@ -8699,7 +8757,7 @@ void rename_constants(mrb::Irep &irep, const std::map<std::string, std::string> 
 // constants the body sets are its singleton class's, which only it and its defs and blocks see. An object's singleton class
 // keeps no constants at run time, so each is renamed to a name of the site's own, a constant of Object.
 void scope_singleton_constants(mrb::Irep &irep, unsigned &site) {
-  const std::vector<mrb::Insn> insns = decode_lowered(irep);
+  const std::vector<mrb::Insn> &insns = decode_lowered(irep);
   std::set<std::string> made;  // the constants this body set before
   for (std::size_t i = 0; i < insns.size(); ++i) {
     const mrb::Insn &in = insns[i];
@@ -8745,7 +8803,7 @@ unsigned register_operands(int op) {
 // `def f = expr` (no parentheses) declares no local for the method's block, though super and the blocks below read R(1) for it:
 // its temporaries move up by one, which is the bytecode of `def f() = expr`.
 void reserve_block_register(mrb::Irep &irep) {
-  const std::vector<mrb::Insn> insns = decode_lowered(irep);
+  const std::vector<mrb::Insn> &insns = decode_lowered(irep);
   if (irep.nlocals == 1 && !insns.empty() && insns[0].op == mrb::OP_ENTER && insns[0].args[0] == 0) {
     for (std::size_t i = 0; i < insns.size(); ++i) {
       const mrb::Insn &in = insns[i];
@@ -8776,7 +8834,7 @@ void reserve_block_register(mrb::Irep &irep) {
 
 // A zsuper of a method with keywords: codegen.c clears the block that ARGARY puts in R[a+2] (a LOADNIL right after it).
 void keep_zsuper_blocks(mrb::Irep &irep) {
-  const std::vector<mrb::Insn> insns = decode_lowered(irep);
+  const std::vector<mrb::Insn> &insns = decode_lowered(irep);
   for (std::size_t i = 0; i + 1 < insns.size(); ++i) {
     if (insns[i].op != mrb::OP_ARGARY || ((insns[i].args[1] >> 4) & 1) == 0) continue;
     std::size_t j = i + 1;

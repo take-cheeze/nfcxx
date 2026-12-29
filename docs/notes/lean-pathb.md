@@ -852,3 +852,332 @@ differentiate, as before.
 - `f` as a bare function value is not lowered for a primitive such as `Int.toNat`: write `fun j => j.toNat`.
 
 Test: `tests/lean-pathb/arith/run.sh`.
+
+## A proved lowering (2026-12-29)
+
+The proofs under `lean/` are about Lean definitions; what runs is what the exporter, `lean_lower`, the code generator
+and the runtime make of them. `lean/ProvedCode` tried the far end (theorems about the emitted instructions) and found
+it too costly beyond leaf functions. This is the near end: the step from Lean's compiled code (LCNF) to the dump, where
+the `ToString` instance of `IO.println` was lost. It covers a fragment of LCNF, grown in four steps, and nothing else.
+
+**The fragment.** A function, with parameters and a result of any type, whose LCNF uses only:
+
+- numbers: `Nat` literals up to 2^62, `Nat.zero`, `Nat.succ`, `+`, truncated `-`, `*`, `/`, `%` on `Nat` (through
+  `instHAdd _ instAddNat` and the like, or `Nat.add` and the like), `Nat.decLt`, `==` on `Nat`, `Bool` and `Char`,
+  `decide`;
+- constructors: a constructor on all its fields, one without fields (its index), a projection, `Except.pure` and
+  `Except.error` (the constructors `ok` and `error`), `Int.ofNat` and a literal of an `Int` (the number);
+- `cases` on `Bool` (both arms), on `Nat` (`zero` and `succ`), and on an inductive type with its fields bound, with
+  or without a default arm;
+- join points and jumps to them;
+- calls of functions of the module, on all their arguments (a call), on the first of them (a closure with the
+  captured values), with erased arguments; `Except.bind` on both arguments (a call of the exporter's wrapper);
+- string literals;
+- helpers of the runtime that are functions of values: `++` on strings and on lists, `String.decEq`,
+  `String.decLt`, `Nat.decLe`, `Nat.decEq`, `Nat.beq`, `Nat.blt`, `instDecidableEqNat a b`, the `Int` operations
+  (`+`, `-`, `*`, `/`, `%`, `Int.neg`, `Int.toNat`, `Int.natAbs`, `<`, `≤`, `=`), `toString` of a `Nat` and of an
+  `Int`.
+
+A callee need not be in the fragment. Not in it, and written by the exporter as before: a variable that is applied
+(a closure that is called), the monad dictionaries (`Except.instMonad`, a projection of one), `==` through a
+`DecidableEq` instance other than those above, arrays, the other string functions, `Int.negSucc` and `cases` on `Int`,
+a constructor with erased fields, a `cases` whose default is dead, a literal past 2^62, `unreachable`.
+
+**What is in `lean/PathBProved`** (a library of its own, no meta code, core Lean only):
+
+- `IR.lean`: the dump for the fragment as data (`IR.Op`: `const`, the two-operand operations, `call`, `pap`, `ctor`,
+  `proj`, `ctag`, `str`, `extern`, the `switch` forms, `return`, a join point, a jump), the text it is written as
+  (`IR.Fun.text`, line for line what `Export.lean` writes), and what it means (`IR.Ops.exec`, `IR.Prog.run`). A value
+  (`Val`) is a tree: a natural number of any size, a constructor with its fields, a closure, a string. A slot holds
+  a value or nothing; reading nothing is stuck, an arm that does not return is stuck, a field a value does not have
+  is stuck. This meaning is a definition. It says what everything after the dump is trusted to do.
+- `Src.lean`: LCNF for the fragment as data (`Src.LetVal`, `Src.Code`) and what it means (`Src.Code.eval`,
+  `Src.Prog.run`).
+- `Compile.lean`: `compileCode`, `compileFun`, `compileProg`. A plain function, with the exporter's slot numbering.
+- `Correct.lean`: the proofs.
+
+**The theorems.** Two things are parameters, and everything holds for every one of them: `ext`, what the functions
+outside the fragment return, and `prim`, what a helper of the runtime computes from the values it is given.
+
+```lean
+theorem compileFun_correct (ext : Ext) (prim : Prim) {f : Src.Fun} {g : IR.Fun}
+    (h : compileFun f = some g) (args : List (Option Val)) : g.run ext prim args = f.run ext prim args
+
+theorem compileProg_correct (ext : Ext) (prim : Prim) {sp : Src.Prog} {ip : IR.Prog}
+    (h : Compiled sp ip) : ∀ (fuel i : Nat) (args : List (Option Val)),
+      IR.Prog.run ext prim ip fuel i args = Src.Prog.run ext prim sp fuel i args
+```
+
+`Ext` is `Nat → List (Option Val) → Option Val` and `Prim` is `String → List Val → Option Val`; an argument that is
+`none` is an erased one. `Compiled sp ip` says `ip` holds `compileFun` of each function of `sp` at its index; `fuel`
+bounds how deep calls nest. Equality is of `Option Val`: the same value, or both stuck.
+`#print axioms compileProg_correct`: `propext`, `Classical.choice`, `Quot.sound`. No `sorry`.
+
+Under them is `compileCode_ok`, by one induction over the code: for a body, its operations run to what the body
+evaluates to when the slots hold the variables in scope (`Inv`) and the labels in scope go on as the join points do
+(`JInv`); for the arms of a `cases`, the arm of the constructor index, or the default, gives what the arms evaluate
+to. What the proof is about is small and is where this lowering can go wrong: which slot a variable gets, that a
+later slot never overwrites a live one, aliases (`instOfNatNat x` and `decide` share the slot of `x`), the extra
+slots of `Nat.succ` and of the `succ` arm, the slots of the fields of an arm and the slot of the constructor index
+after all the arms, which arm of a `switch` runs, the argument slots of a call, and at a jump that the copies into
+the parameter slots, done one after the other, are the same as done at once (`okCopies`: the proved function gives
+the function up when it cannot see that, and the exporter's text is then written).
+
+**What the meaning leaves out, on purpose.** The dump has no reference counts; `lean_lower` adds them, and the
+runtime updates a string or an array in place when the count is one. `IR.Ops.exec` knows no counts and no places: a
+helper is a function of values (`prim`). So that an update in place is never seen by another holder of the value is
+not proved here; it is part of what `lean_lower` and the runtime are trusted for. For that reason the helpers
+admitted are the ones on numbers, strings and lists listed above; the array helpers, where the update in place is
+the point, stay outside. Nothing here models `reset`/`reuse`: the route does not emit them.
+
+**How the exporter uses it** (`lean/LeanPathB/Proved.lean`, not proved). For every function it writes,
+`exportLeanPathB` calls `Proved.viaProved`: `reifyDecl` reads the LCNF declaration into a `Src.Fun` or says why it is
+outside the fragment. Inside, the text written to the dump is `(compileFun src).text`, and the exporter's own text for
+the function must be the same string; if not, the export fails with both texts (two lowerings disagree, one is wrong).
+Outside, the exporter's text is written as before. So the dump of an existing program does not change, and
+`LEANPATHB_PROVED=off` gives the same bytes. `LEANPATHB_PROVED_REPORT=FILE` lists, a function a line, `proved` or `own`
+and why.
+
+No disagreement was found, in the four exports below or in the test suites: every function the proved lowering takes
+gets the text the exporter wrote for it.
+
+Functions written by the proved lowering, of all the functions of the export:
+
+| export | Nat/Bool only | + constructors, `cases` | + strings, helpers | + join points |
+| --- | --- | --- | --- | --- |
+| the checker (`lean/Main.lean`, `main`) | 7 / 580 | 271 / 580 | 324 / 580 | 333 / 580 |
+| `lean/Arith` (`Nfcxx.Arith.run`) | 3 / 300 | 112 / 300 | 215 / 300 | 244 / 300 |
+| `lean/Autograd` (`differentiateText`) | 6 / 671 | 216 / 671 | 353 / 671 | 391 / 671 |
+| `lean/Vision` (`Nfcxx.Vision.answer`) | 11 / 194 | 82 / 194 | 125 / 194 | 135 / 194 |
+
+Why the rest are refused (the first reason met in each function, the four exports together, 642 functions): `==`
+through an instance (`instBEqOfDecidableEq`, 100), a variable that is applied (87), `Except.instMonad` (70), a
+projection of a monad dictionary (55), `instToStringString` (25), `instNatCastInt` (25), the array functions
+(`Array.mkEmpty` 23, `Array.getD` 23, `Array.size` 15, `Array.push` 12, `Array.toList` 11), `String.toNat?` (20),
+`List.foldl` (13), `String.startsWith` (12), and a tail of string and `Int` functions. Before the steps were chosen
+the dumps were counted by the operations each function uses: constructors alone opened about a third of the
+functions, the helpers and strings most of the rest, join points little by themselves but a tenth once the others
+were in.
+
+**From the Lean definition to the dump, for a function** (`tests/lean-pathb/proved/Proved.lean`).
+`pathb_proved_prog ENTRY as NAME` (`LeanPathB/ProvedCmd.lean`) runs the export and defines `NAME` as the list of the
+`Src.Fun`s that were written by the proved lowering, with their indices. The fixture then proves, for nineteen
+functions (numbers and Booleans, a structure, `Option`, `List`, two recursions over a list, a join point, a string),
+first that `NAME` evaluates to the Lean definition and then, by `compileProg_correct`, that the lowered module does:
+
+```lean
+theorem fact_emitted (n fuel : Nat) (h : n < fuel) :
+    IR.Prog.run ext prim (compileProg prog) fuel 18 [some (.nat n)] = some (.nat (fact n))
+theorem sumList_emitted (l : List Nat) (fuel : Nat) (h : l.length < fuel) :
+    IR.Prog.run ext prim (compileProg prog) fuel 6 [some (encList l)] = some (.nat (sumList l))
+theorem greet_emitted (hp : Helpers prim) (s : String) (fuel : Nat) (h : 0 < fuel) :
+    IR.Prog.run ext prim (compileProg prog) fuel 4 [some (.str s)] = some (.str (greet s))
+theorem entry_emitted (hp : Helpers prim) (fuel : Nat) (h : 11 < fuel) :
+    IR.Prog.run ext prim (compileProg prog) fuel 0 [] = some (.nat entry)
+```
+
+Same three axioms. `encList`, `encOpt` and `encPt` say how a Lean value is a value of the dump (a structure is
+constructor 0 with its fields, `[]` and `none` are 0, `x :: xs` and `some v` are constructor 1); they are definitions
+of the fixture. `Helpers prim` states what three helpers compute (`≤` on numbers, `++` and `=` on strings) and is a
+hypothesis: the runtime is trusted to meet it. These are statements about the Lean definition (the kernel's `fact`),
+so for these functions neither Lean's compilation to LCNF nor `reifyDecl` is trusted: a wrong reading would make the
+first half unprovable. The proofs are by hand (`simp` with the evaluators, a case split where the definition has
+one, an induction for a recursive function); nothing generates them, and no attempt was made to: a statement needs
+the encoding of each argument and result type and, for a function that calls others, their theorems first.
+`tests/lean-pathb/proved/run.sh` checks the rest: the dump `scripts/lean-pathb-run.sh` writes holds, at each index,
+exactly `(compileFun f).text`; the exporter reports each function as `proved`; the program prints what Lean evaluates
+the entry to; `off` gives the same dump; and a function outside the fragment is still written and called.
+
+One thing that check found: what `Lean.Compiler.LCNF.compile` gives for a definition depends on what was compiled
+before in the same process. A second export of the same entry in one file inlines a callee the first one called. So a
+theorem is about one dump, and the comparison of texts is what ties it to the dump that is built.
+
+**What is still trusted.**
+
+- For a function without such a theorem (every one outside the fixture): that the LCNF of Lean's compiler means what
+  the kernel term means, and that `reifyDecl` reads it right: that `instHAdd _ instAddNat a b` is `a + b`, that a
+  `Bool` and a `Decidable` are 0 or 1, that `decide` and `instOfNatNat` are the identity, which helper a function
+  is, that an erased argument is never read. About 330 lines. The comparison with the exporter's text checks that
+  the two read a declaration the same way, not that either reads it right.
+- `IR.Fun.text`, and that `lean_lower.cpp` reads that text as the `IR.Op`s it was printed from. There is no proved
+  parser.
+- That `lean_lower.cpp`, `scripts/pathb-qbe-emit.rb` or the C emitter, the code generator or C compiler, and
+  `leanrt.c` implement `IR.Ops.exec`: among them that `add`, `sub`, `mul`, `div`, `mod` are Lean's `Nat` operations
+  at every size (the unboxed entry, its bail-out to the boxed one on overflow, the runtime's and GMP's big numbers),
+  that a constructor without fields is its index and `ctag` reads either, that a call passes its arguments to slots
+  0, 1, ... of the callee, the reference counts `lean_lower` adds and the updates in place they allow, and the tier.
+- `prim`: what each helper computes. A theorem about a function that uses one has it as a hypothesis.
+- The `(unboxed)` mark has no meaning in `IR.lean`; `reifyDecl` computes it as the exporter does, and that it is a
+  safe hint is `lean_lower.cpp`'s business.
+- `ext`: a callee outside the fragment is taken to be a function of its arguments.
+- Termination and resources. `IR.Prog.run` with enough `fuel` is the claim; that the machine's stack is deep enough
+  is not.
+
+**Next.** By the count above: `==` through an instance and the closures that are called (`apply`: the meaning needs
+what a closure does when it gets its last argument, which is a call into the module, so `fuel` again), then the monad
+dictionaries, which are those two together. The array helpers need a meaning with places, or a proof on the
+`lean_lower` side that an update in place is not seen. Generating the per-function proof from the definition is
+separate work, and so is a proved reader of the dump on the C++ side.
+
+## Where a call into the libraries spends its instructions (2026-12-29)
+
+The exporter had been found to emit `String.Pos` arithmetic as a closure built and applied per character (fixed for
+`instHSubPos` and `instHAddPosChar`, 35-38% of a call into `lean/Arith`). The dumps of the other two libraries were
+then scanned for the same shape, a `pap` whose only use is an `apply` in the same function, and real requests were
+profiled (`valgrind --tool=callgrind`: the cases of `tests/lean-pathb/autograd/cases` and the requests of
+`tests/lean-pathb/vision/cases.txt`, each 20 times through `leanrt_call_string_here`).
+
+- **No more of that shape.** The autograd dump has none; the vision dump has two (`instHAddPos` in `Substring.next`
+  and `Substring.take`), which the requests hardly run. `leanrt_apply_own` is 1.8% of the autograd run and 0.8% of
+  the vision run, most of it functions that are passed on (`List.map`, `foldl`). The exporter was left as it was.
+- **Vision: `Int` arithmetic.** 65% of the run was `int_binop`, `small_int`, `set_int` and `int_cmp`: the check of
+  a quantized kernel (`Arith.Requant.ulp`, `rnd`) does a few hundred million operations on small non-negative
+  `Int`s, and each went through the general path (about 60 instructions for a sum). `leanrt_int_add`, `sub`, `mul`,
+  `lt`, `le`, `eq`, `ediv` and `emod` now start with the case of two scalar words. A scalar is a value from 0 to
+  2^63-1 (a negative `Int` is always a bignum), so the result is taken directly when it is such a value again, and
+  is the word the general path gives; everything else goes there as before. `leanrt_nat_pow` does its squarings in
+  64 bits instead of 128 (the bound tests are the same; `__divti3` was 2% of the run). 29.35 to 11.47 billion
+  instructions (-61%), with the same answers.
+- **Text.** `leanrt_string_get` and `leanrt_string_next` take an ASCII byte without `utf8_len_at` (it is its own
+  character and always a boundary). With the `Int` paths: autograd 2.575 to 2.548 billion (-1%), 100,000 varied
+  calls into `lean/Arith` 8.08 to 7.45 billion (-8%), 100,000 repeated ones 5.06 to 4.68 billion (-7%).
+- **Autograd: the name tables**, about 60% of a call on the test cases. See the next section.
+
+Fixture: `runIntEdges` in `tests/lean-pathb/proofs` (every pair of values at and beside 2^63, of both signs, through
+the eight `Int` operations; powers that just fit a word and just do not; `String.get`/`next` over characters of 1 to
+4 bytes), with the value Lean's `#eval` gives.
+
+### Tables of 4096 buckets (2026-12-29)
+
+`lean/Autograd` keeps its names in arrays of `nameBuckets` = 4096 lists. On the test cases (slices of one node, as
+onnxsim sends them) a request spent about 60% of its instructions making, copying and freeing such arrays. Three
+causes in the route, one in the source; 20 rounds over the 57 cases, same answers at every step, peak memory 71 MB
+throughout:
+
+| step | instructions | copies of a table (57 cases) |
+| --- | --- | --- |
+| before | 2.548 billion | 429 |
+| `mkArray` in one allocation | 1.605 billion | 429 |
+| projections brought together | 1.436 billion | 286 |
+| a set per function (`lean/Autograd/Onnx.lean`) | 1.274 billion | 148 |
+| `List.foldl` hands its accumulator over | 1.160 billion | 60 |
+
+- **`mkArray n v`** was not lowered, so the library built an empty table by 4096 pushes (`emptyIndex`, `emptyTens`,
+  `emptyNames`). It is `leanrt_array_mk` now: one allocation, the slots share `v`. A table made once per process
+  would not help: the first write to a shared array copies it, and a copy costs what making one does.
+- **Projections are brought together** (`hoistProjs` in Export.lean, on every declaration; `LEAN_PATHB_NOHOIST=1`
+  turns it off). The LCNF passes leave each projection where its value is first needed, so
+  `{ p with ox := { p.ox with tens := p.ox.tens.set! h v } }` read `p.ox` and `tens`, updated the array, and only
+  then read the other fields of `p.ox` and `p`: both were alive at the update and held the array, which was copied
+  on every `tensor` line however exclusive `p` was. Lean's own code generator does not have this (its
+  `struct_cases_on` pass takes the structure apart first). With all projections of a structure at the first one, the
+  structure is dead after them and gives its fields up when exclusive (the deferred projection counts), and the
+  update is in place.
+- **`List.foldl` with a function value** (`__wrap_List.foldl`) was a `loop` in the dump. A body with a loop is
+  released the old way, without liveness, so the accumulator was passed to the closure with a count of its own and
+  released after the call: a function that updates an array it is folded over copied it at every step. The wrapper
+  is now a call of itself in tail position, in a `switch` whose arms all end, which the lowering turns into a jump
+  with liveness; the accumulator moves into the `apply`. The wrappers that are still loops
+  (`__wrap_List.forIn_Except`, the `mapM` and `forIn` ones) pass their state the same old way.
+- **In the source:** `translateAll` wrote `mkArray nameBuckets []` for three sets, the compiler made them one value,
+  and each use began with a copy; one of the sets answered a single question. Two sets are now each made in a
+  function of its own that is not inlined (`madeNames`, `inputNames`), and the question is asked of the two lists.
+  This is the glue (no theorem is about it); `#print axioms` of `backward_correct`, `backward_correct_sym` and
+  `bwd_eq_bwdTR` is unchanged.
+- **Left:** about one copy a request, all where the source holds two states that share a table: `translateOpen`
+  runs the slice's state `p` and the program's state `q` side by side, starts them as the same value
+  (`translateOpen known p p`), and gives `q` the tables of `p` at each node (`{ q with ox := p1.ox, .. }`), so
+  `setTens` (in `learnShapes`) and `indexName` (in `addInputs`) write to arrays that the other state still holds.
+  That is a copy of a shared value on its first write. What remains of the tables is 15% of a call (`free_obj` of
+  them 8%, `arr_unshare` 4%, `leanrt_array_mk` 3%): a request still makes three tables of 4096 for a slice of a
+  few names.
+
+On the other libraries the grouping of projections changes little: the vision requests 11.473 to 11.505 billion
+(+0.3%), the arithmetic the same to four digits.
+
+Fixture: `runTables` in `tests/lean-pathb/proofs`.
+
+`scripts/lean-pathb-run.sh` keeps `lean_lower` and the runtime's objects between runs. They were keyed by
+modification time, in a directory all checkouts share, so a run could link the runtime of another worktree if that
+object was the newer file. The names now carry a hash of the sources, their headers, the flags and the compiler.
+
+### Lambdas of the first export (2026-12-29)
+
+`++` and `+` inside the lambdas of a `do` block, or of any function that also calls a generic definition of its own
+module, were refused ("non-String/List HAppend", "an instance that is not a known constant"). The instance was not
+the cause. A generic definition makes the exporter run twice (`attempt` 1: once the definition has been compiled, the
+compiler specializes its callers). The second run compiles the entry again and gets new lifted lambdas; the cache
+then hands back those of the first run with their parent, since the compiler sometimes reuses a lambda without
+returning it again. Nothing refers to the old ones any more, so no call site names the instances they take as
+parameters (`instParams` had nothing to ask), and they were refused: code that never runs. A lifted lambda that
+nothing refers to is now left out before emission. Other declarations are kept whether referred to or not, because
+the emission looks some of them up by name.
+
+`instParams` itself is now a fixed point with three states for a parameter (nothing known yet, one constant, not a
+constant) instead of six rounds over two. A parameter that some reference gives a run-time value, or leaves open in a
+partial application, is not a constant even if every other reference passes the same instance (before, such a
+reference was not counted); one that stops being a constant takes those it is passed on to with it; and the
+parameters of the entries are unknown. The dumps of `lean/Arith`, `lean/Autograd` and `lean/Vision` are the same
+under the new rule, byte for byte (before the dead lambdas are dropped, which removes two from the arithmetic).
+
+Fixtures: `runLamAppend` in `tests/lean-pathb/proofs`; `tests/lean-pathb/diff/Show.lean` builds its strings in the
+`do` block of `main` too.
+
+`repr` was still refused at this point; the next section lowers it.
+
+## `repr`: Lean's own `Std.Format` (2026-12-29)
+
+`repr x` is lowered: the exporter takes Lean's `Repr` instances, `Std.Format` and its pretty printer
+(`Std.Format.pretty`, `prettyM`, `be`, `spaceUptoLine`) like any other code of the library. Nothing of it is
+written again in C, so the text, the escapes of `Char` and `String`, and the places where a line is broken (width
+120, or the width given to `Format.pretty`) are Lean's. Six things stood in the way, none of them about `Format`:
+
+- **`modify f` applied to the state at once.** `pushOutput s := modify fun ⟨out, col⟩ => ..` is lifted to a function
+  that takes the state as its last parameter, so `modify` has three arguments there (instance, function, state)
+  where the exporter knew two (the action as a value). With the state it is a call of the same wrapper
+  (`__wrap_StateT.modify`) instead of a closure of it. This was the "malformed modify application".
+- **A `Monad` dictionary read by a callee.** `Std.Format.be` is generic (`[Monad m] [MonadPrettyFormat m]`) and
+  the compiler does not specialize it for `pretty`: it gets both dictionaries as values and projects `bind` and
+  `pure` out of the first. The exporter keeps no value for `StateT.instMonad`: where the monad is known, binds are
+  lowered directly, and the slot of the instance is never written. So the callee projected out of a dummy, and the
+  program stopped with "projection of a non-constructor". Now `callArg` looks at the callee's parameter: if its
+  type names `StateT`/`StateM`, the callee tracks it the same way and gets the dummy as before; if it does not (a
+  monad variable), the dictionary is built by `__dict.StateT.instMonad`, a function of the dump that returns the
+  structure in the shape the compiler gives it (`Monad` = (toApplicative, toBind), `Applicative` = (toFunctor,
+  toPure, toSeq, toSeqLeft, toSeqRight), `Functor` = (map, mapConst); a class with one method is that method).
+  Its seven functions are `StateT.map`, `StateT.pure`, `StateT.bind` over `Id` and the defaults of `Applicative`,
+  written in the dump like the wrappers `__wrap_StateT.bind` and `__wrap_StateT.pure` that were there. The
+  `Applicative`, `Functor`, `bind` or `pure` of such a monad, passed on to a generic callee, are fields of the same
+  structure. The `MonadPrettyFormat` dictionary needed nothing: it is an ordinary structure of closures.
+  Functions that know their monad are emitted as before: the dumps of `lean/Arith`, `lean/Autograd` and
+  `lean/Vision` differ only in the indices of the wrappers that follow the eight new functions.
+- **`++` at an instance that is a value.** `Append` has one method, so an instance is its `append` function:
+  `a ++ b` at `Std.Format.instAppend`, at an instance of the program or at an instance parameter is an `apply` of
+  that value, and `++` as a function is the value itself. String and List keep their helpers.
+- **`==` and `!=` on `String.Pos`** (`p != s.endPos` in `spaceUptoLine`): `instDecidableEqPos` is the Nat equality
+  of the byte indices.
+- **A callee with a unit constant inlined into an `(unboxed)` function** (`lean_lower`): the raw twin of an
+  unboxed function has no form for a constant that is not a Nat and refuses the dump, and the small-call inliner
+  copied `pure ()` into one. Such a callee stays a call there (the twin runs it boxed). A dump that itself has
+  such a constant in an unboxed function is still refused (`lower/err/ub_bool`).
+- **Lifted lambdas of a generic imported definition.** `instReprTupleOfRepr` is compiled with its instances as
+  parameters (`compileKeepInst`), in both exports; the second time the compiler reuses the lambdas it lifted the
+  first time and does not return them, and what `compileKeepInst` had returned was not remembered. It is put in
+  the lambda cache now, and lambdas of the `_redArg` form are taken from it too.
+
+What is not covered: `repr` of a `Float` (refused at export, `UInt64.toFloat`); `Id.instMonad` handed to a generic
+callee still has no value (no program here does it; it would stop at run time with the same projection message,
+not at export); and a `Format` with tags or `fill` groups is lowered like the rest but no fixture prints one.
+
+Fixtures: `tests/lean-pathb/diff/Show.lean` prints `repr` of Nat (also a bignum), Int (negative too), Bool, Unit,
+Char and String with escapes and non-ASCII, Option, pairs and triples, lists (short, nested, and long enough to be
+broken), an Array, an enumeration, nested structures and inductive types with `deriving Repr`, `reprPrec`,
+`reprArg`, and `Format.pretty` at widths 40 and 30, and is compared with `lean --run` on three arguments; in
+`tests/lean-pathb/proofs`, `runGenericMonad` (a generic monadic function run in `StateM`, using `bind`, `pure`,
+`<$>`, `<*>`, `<*`, `*>` of the dictionary, and a `modify` applied to its state), `runAppendInst` (`++` at an
+instance of the program, applied and folded, and `==`/`!=` on positions) and `runRepr` (a hash of `repr` texts);
+`tests/lean-pathb/lower/unit_callee_in_unboxed.lcnf` for the inliner.
+
+Instructions (callgrind, same drivers and answers as above), before and after: autograd 1,160,173,358 and
+1,160,173,412; vision 11,504,595,746 and 11,504,598,513; arithmetic 7,451,351,874 and 7,451,349,852 (varied),
+4,681,873,539 and 4,681,871,512 (repeated).

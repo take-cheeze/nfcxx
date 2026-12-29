@@ -53,6 +53,7 @@ import Lean.Compiler.LCNF.Main
 import Lean.Compiler.CSimpAttr
 import Lean.CoreM
 import Lean.Elab.Command
+import LeanPathB.Proved
 
 namespace LeanPathB
 
@@ -121,6 +122,9 @@ structure FunSt where
   stateTPures : Std.HashSet FVarId := {}
   stateTMaps : Std.HashSet FVarId := {}
   stateTMonadStates : Std.HashSet FVarId := {}
+  /-- Does the callee `n` keep its `i`-th parameter as a `StateT`/`StateM` dictionary it never reads (`emitFun`
+  tracks it by its type)? `none` where the callee is not a function of the unit. -/
+  paramTracked : Name → Nat → Option Bool := fun _ _ => none
   nextSlot : Nat := 0
   nextLabel : Nat := 0
   /-- False once anything outside the unboxed subset is seen. -/
@@ -182,6 +186,52 @@ private def argSlot (f : FVarId) (what : String) : ExportM Int := do
     return -1
   match s.slots[f]? with
   | some n => return n
+  | none => throwError "refused: use of an unbound variable ({f.name}, {what})"
+
+/-- The `Monad (StateT σ Id)` dictionary as a value, and the functions it holds. -/
+def stateTDictName : Name := `__dict.StateT.instMonad
+def stateTDictBindName : Name := `__dict.StateT.bind
+def stateTDictPureName : Name := `__dict.StateT.pure
+
+/--
+The argument `f` of a call or partial application of `callee`, at position `i`.
+
+A `StateT`/`StateM` dictionary (the `Monad` instance, or its `Applicative`, `Functor`, `bind`, `pure`) has no value
+in a function that knows its monad: its uses are lowered directly and the slot is never written. A callee whose
+parameter has the same type does the same, and gets the dummy. A callee that is generic in its monad
+(`Std.Format.be`: `[Monad m] [MonadPrettyFormat m]`) reads the dictionary, so it is built here: the structure
+`__dict.StateT.instMonad` returns, or the field of it that `f` is.
+-/
+private def callArg (calls : Name → Option (Nat × Nat)) (callee : Name) (i : Nat) (f : FVarId) (what : String) :
+    ExportM (Array String × Int) := do
+  let s ← get
+  let isDict := s.stateTMonads.contains f || s.stateTApplicatives.contains f || s.stateTFunctors.contains f ||
+    s.stateTBinds.contains f || s.stateTPures.contains f
+  if isDict && s.paramTracked callee i == some false then
+    modify fun t => { t with allNat := false }
+    let d ← freshSlot
+    if s.stateTBinds.contains f then
+      match calls stateTDictBindName with
+      | some (wi, wa) => return (#[s!"(pap {d} {wi} {wa} )"], d)
+      | none => throwError "refused: internal error (missing StateT dictionary bind)"
+    if s.stateTPures.contains f then
+      match calls stateTDictPureName with
+      | some (wi, wa) => return (#[s!"(pap {d} {wi} {wa} )"], d)
+      | none => throwError "refused: internal error (missing StateT dictionary pure)"
+    match calls stateTDictName with
+    | none => throwError "refused: internal error (missing StateT dictionary)"
+    | some (wi, _) =>
+      if s.stateTMonads.contains f then
+        return (#[s!"(call {d} {wi} )"], d)
+      let a ← freshSlot
+      if s.stateTApplicatives.contains f then
+        return (#[s!"(call {d} {wi} )", s!"(proj {a} {d} 0)"], a)
+      let b ← freshSlot
+      return (#[s!"(call {d} {wi} )", s!"(proj {a} {d} 0)", s!"(proj {b} {a} 0)"], b)
+  if s.erased.contains f then
+    return (#[], -1)
+  match s.slots[f]? with
+  | some n => return (#[], n)
   | none => throwError "refused: use of an unbound variable ({f.name}, {what})"
 
 /-- Value args only: drops `.erased` and `.type` (compile-time) arguments. -/
@@ -350,7 +400,7 @@ private def isMappedPrimitive (n : Name) : Bool :=
   n == ``String.append || n == ``String.push || n == ``String.data || n == ``String.toList || n == ``String.drop || n == ``String.toNat? || n == ``String.toInt? || n == ``panicCore || n == ``String.startsWith || n == ``String.length || n == ``String.utf8ByteSize || n == ``USize.repr || n == ``String.extract || n == ``String.atEnd || n == ``USize.ofNatCore || n == ``UInt8.ofNatCore || n == ``UInt16.ofNatCore || n == ``UInt32.ofNatCore || n == ``String.get || n == ``String.next || n == ``String.prev || n == ``Char.ofNatAux || n == ``Char.ofNat || n == ``Char.toNat || n == ``instHAppendOfAppend || n == ``liftM ||
   n == ``instToStringString || n == ``instToStringNat || n == ``instToStringInt || n == ``instToStringChar || n == ``instMonadLiftTOfMonadLift ||
   n == ``Decidable.decide || n == ``instDecidableNot || n == ``String.decEq || n == ``String.decLt || n == ``Char.instDecidableLt ||
-  n == ``Array.mkEmpty || n == ``Array.push || n == ``Array.size || n == ``Array.get || n == ``Array.toList ||
+  n == ``Array.mkEmpty || n == ``mkArray || n == ``Array.push || n == ``Array.size || n == ``Array.get || n == ``Array.toList ||
   n == ``Array.getD || n == ``Array.set || n == ``Array.set! || n == ``Array.get! || n == ``Array.pop || n == ``Array.swap || n == ``instGetElem?OfGetElemOfDecidable ||
   n == ``Decidable.decide || n == ``instDecidableEqNat || n == ``Fin.instOfNat || n == ``Fin.instAdd || n == ``Fin.instMul || n == ``Fin.instSub || n == ``Fin.instDiv || n == ``Fin.instMod || n == ``decEq || n == ``Nat.decLt || n == ``Nat.decLe || n == ``Nat.decEq ||
   n == ``Nat.add || n == ``Nat.sub || n == ``Nat.mul || n == ``Nat.div || n == ``Nat.mod ||
@@ -417,6 +467,33 @@ private def customWrappers : Array (Name × Nat × String) := #[
     "(fun __wrap_StateT.bind (params 0 1 2) (locals 7)\n(apply 3 0 2)\n(proj 4 3 0)\n(proj 5 3 1)\n(apply 6 1 4 5)\n(return 6))"),
   (``StateT.pure, 2,
     "(fun __wrap_StateT.pure (params 0 1) (locals 3)\n(ctor 2 0 0 1)\n(return 2))"),
+  -- `Monad (StateT σ Id)` as a value, for a callee that is generic in its monad (`callArg`). The structure has the
+  -- shape the compiler gives it: `Monad` is (toApplicative, toBind), `Applicative` is (toFunctor, toPure, toSeq,
+  -- toSeqLeft, toSeqRight), `Functor` is (map, mapConst), and `Pure`, `Bind`, `Seq`, `SeqLeft`, `SeqRight` are
+  -- their one function. Each function takes its erased type arguments first, then what `StateT.map`, `StateT.pure`
+  -- and `StateT.bind` take over `Id`, the state last; `seq`, `seqLeft` and `seqRight` are the defaults of
+  -- `Applicative` (`f <*> x` is `bind f fun y => y <$> x ()`), and their second argument is a thunk.
+  (stateTDictName, 0,
+    "(fun __dict.StateT.instMonad (params ) (locals 10)\n(pap 0 @SELF+1 5 )\n(pap 1 @SELF+2 5 )\n(ctor 2 0 0 1)\n" ++
+    "(pap 3 @SELF+3 3 )\n(pap 4 @SELF+4 5 )\n(pap 5 @SELF+5 5 )\n(pap 6 @SELF+6 5 )\n(ctor 7 0 2 3 4 5 6)\n" ++
+    "(pap 8 @SELF+7 5 )\n(ctor 9 0 7 8)\n(return 9))"),
+  (`__dict.StateT.map, 5,
+    "(fun __dict.StateT.map (params 0 1 2 3 4) (locals 10)\n(apply 5 3 4)\n(proj 6 5 0)\n(proj 7 5 1)\n(apply 8 2 6)\n(ctor 9 0 8 7)\n(return 9))"),
+  (`__dict.StateT.mapConst, 5,
+    "(fun __dict.StateT.mapConst (params 0 1 2 3 4) (locals 8)\n(apply 5 3 4)\n(proj 6 5 1)\n(ctor 7 0 2 6)\n(return 7))"),
+  (stateTDictPureName, 3,
+    "(fun __dict.StateT.pure (params 0 1 2) (locals 4)\n(ctor 3 0 1 2)\n(return 3))"),
+  (`__dict.StateT.seq, 5,
+    "(fun __dict.StateT.seq (params 0 1 2 3 4) (locals 15)\n(apply 5 2 4)\n(proj 6 5 0)\n(proj 7 5 1)\n(const 8 0 unit)\n" ++
+    "(apply 9 3 8)\n(apply 10 9 7)\n(proj 11 10 0)\n(proj 12 10 1)\n(apply 13 6 11)\n(ctor 14 0 13 12)\n(return 14))"),
+  (`__dict.StateT.seqLeft, 5,
+    "(fun __dict.StateT.seqLeft (params 0 1 2 3 4) (locals 13)\n(apply 5 2 4)\n(proj 6 5 0)\n(proj 7 5 1)\n(const 8 0 unit)\n" ++
+    "(apply 9 3 8)\n(apply 10 9 7)\n(proj 11 10 1)\n(ctor 12 0 6 11)\n(return 12))"),
+  (`__dict.StateT.seqRight, 5,
+    "(fun __dict.StateT.seqRight (params 0 1 2 3 4) (locals 11)\n(apply 5 2 4)\n(proj 6 5 1)\n(const 7 0 unit)\n" ++
+    "(apply 8 3 7)\n(apply 9 8 6)\n(return 9))"),
+  (stateTDictBindName, 5,
+    "(fun __dict.StateT.bind (params 0 1 2 3 4) (locals 9)\n(apply 5 2 4)\n(proj 6 5 0)\n(proj 7 5 1)\n(apply 8 3 6 7)\n(return 8))"),
   (``StateT.map, 3,
     "(fun __wrap_StateT.map (params 0 1 2) (locals 8)\n(apply 3 1 2)\n(proj 4 3 0)\n(proj 5 3 1)\n(apply 6 0 4)\n(ctor 7 0 6 5)\n(return 7))"),
   (``modify, 2,
@@ -523,14 +600,16 @@ private def customWrappers : Array (Name × Nat × String) := #[
     "  (proj 10 2 1)\n  (copy 2 10)\n" ++
     ") (step)))"),
   (``List.foldl, 3,
-    "(fun __wrap_List.foldl (params 0 1 2) (locals 9)\n" ++
-    "(copy 3 1)\n(copy 4 2)\n" ++
-    "(loop (body\n" ++
-    "  (ctag 5 4)\n" ++
-    "  (if 5 (then) (else (return 3)))\n" ++
-    "  (proj 6 4 0)\n  (apply 7 0 3 6)\n" ++
-    "  (copy 3 7)\n  (proj 8 4 1)\n  (copy 4 8)\n" ++
-    ") (step)))"),
+    -- A call of itself in tail position (`@SELF` is its own index, filled in when the dump is written), not a
+    -- `loop`, and a `switch` whose arms all end, not an `if` with code after it: the lowering turns the call into a
+    -- jump and, in a body of that shape only, releases by liveness, so it sees that the accumulator dies at the
+    -- `apply` and hands it to the closure without a second reference. The closure may then update an Array or a
+    -- String in place. As a loop, every step of a fold over an array copied the array.
+    "(fun __wrap_List.foldl (params 0 1 2) (locals 8)\n" ++
+    "(ctag 3 2)\n" ++
+    "(switch 3 (body\n(case (const long 0)\n(return 1)\n)\n(case (const long 1)\n" ++
+    "(proj 4 2 0)\n(proj 5 2 1)\n(apply 6 0 1 4)\n" ++
+    "(call 7 @SELF 0 6 5)\n(return 7)\n)\n(default (unreachable))\n)))"),
   (``instForInOfForIn', 3,
     "(fun __wrap_List.forIn_Except (params 0 1 2) (locals 11)\n" ++
     "(copy 3 0)\n(copy 4 1)\n" ++
@@ -1062,7 +1141,8 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
     | #[inst] =>
       if let some kind := (← get).constNames[inst]? then
         modify fun t => { t with beqInsts := t.beqInsts.insert fvar kind }
-        if kind == ``instDecidableEqNat || kind == ``instDecidableEqBool || kind == ``instDecidableEqChar then
+        if kind == ``instDecidableEqNat || kind == ``instDecidableEqBool || kind == ``instDecidableEqChar ||
+            kind == ``instDecidableEqPos then
           let d ← slotOf fvar
           notNat
           match calls ``instDecidableEqNat with
@@ -1098,6 +1178,9 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
       else if kind == some ``Int.instDecidableEq then
         notNat
         return #[s!"(extern {d} \"leanrt_int_eq\" {sa} {sb})"]
+      else if kind == some ``instDecidableEqPos then
+        -- A `String.Pos` is its `byteIdx`, a Nat.
+        return #[s!"(extern {d} \"leanrt_nat_deceq\" {sa} {sb})"]
       else if kind == some ``instDecidableEqNat || kind == some ``instDecidableEqBool || kind == some ``instDecidableEqChar then
         return #[s!"(eq {d} {sa} {sb})"]
       else
@@ -1118,6 +1201,8 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
         | some ``Int.instDecidableEq =>
           notNat
           pure #[s!"(extern {t} \"leanrt_int_eq\" {sa} {sb})"]
+        | some ``instDecidableEqPos =>
+          pure #[s!"(extern {t} \"leanrt_nat_deceq\" {sa} {sb})"]
         | some ``instDecidableEqNat | some ``instDecidableEqBool | some ``instDecidableEqChar =>
           pure #[s!"(eq {t} {sa} {sb})"]
         | _ =>
@@ -1693,10 +1778,22 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
       notNat
       if t.strAppends.contains inst then return #[s!"(extern {d} \"leanrt_string_append\" {sa} {sb})"]
       if t.listAppends.contains inst then return #[s!"(extern {d} \"leanrt_list_append\" {sa} {sb})"]
+      -- Any other instance that is a value here (`Std.Format.instAppend`, an instance of the program, an instance
+      -- parameter): `Append` has one field, so the instance is its `append` function, and `a ++ b` applies it.
+      if !t.erased.contains inst then
+        if let some si := t.slots[inst]? then
+          return #[s!"(apply {d} {si} {sa} {sb})"]
       throwError "refused: non-String/List HAppend (++) not lowered yet"
     -- `++` on Strings as a function value (`instToStringOption` hands it to its lifted body): a closure of the wrapper.
     | [.erased, .fvar inst] => do
       unless (← get).strAppends.contains inst do
+        -- The `append` function of an instance that is a value: `++` as a function is that function.
+        let t ← get
+        if !t.erased.contains inst then
+          if let some si := t.slots[inst]? then
+            let d ← slotOf fvar
+            notNat
+            return #[s!"(copy {d} {si})"]
         throwError "refused: non-String HAppend (++) as a function value not lowered yet"
       let d ← slotOf fvar
       notNat
@@ -1824,6 +1921,16 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
       notNat
       return #[s!"(extern {d} \"leanrt_array_mk_empty\" {sc})"]
     | _ => throwError "refused: malformed Array.mkEmpty application not lowered yet"
+  -- `mkArray n v`: one allocation of n slots holding v (the runtime shares v among them).
+  else if n == ``mkArray then
+    match fvarArgs with
+    | #[c, v] =>
+      let sc ← useSlot c "mkArray size"
+      let sv ← useSlot v "mkArray element"
+      let d ← slotOf fvar
+      notNat
+      return #[s!"(extern {d} \"leanrt_array_mk\" {sc} {sv})"]
+    | _ => throwError "refused: malformed mkArray application not lowered yet"
   else if n == ``Array.push then
     match fvarArgs with
     | #[a, x] =>
@@ -2006,6 +2113,16 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
       notNat
       match calls ``modify with
       | some (wi, wa) => return #[s!"(pap {d} {wi} {wa} {sfn})"]
+      | none => throwError "refused: internal error (missing StateT.modify wrapper)"
+    -- Applied to the state as well (the action run at once, in a function that takes the state as its last
+    -- parameter): the wrapper called with both.
+    | #[_inst, fn, st] =>
+      let sfn ← useSlot fn "modify fn"
+      let sst ← useSlot st "modify state"
+      let d ← slotOf fvar
+      notNat
+      match calls ``modify with
+      | some (wi, _) => return #[s!"(call {d} {wi} {sfn} {sst})"]
       | none => throwError "refused: internal error (missing StateT.modify wrapper)"
     | _ => throwError "refused: malformed modify application not lowered yet"
   else if n == ``get then
@@ -2292,21 +2409,29 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
         if args.size < arity then
           -- Partial application: capture positionally (with -1 for erased spots).
           let mut slots : Array Int := #[]
-          for a in args do
-            match a with
-            | .fvar f => slots := slots.push (← argSlot f "call argument")
+          let mut pre : Array String := #[]
+          for h : i in [0:args.size] do
+            match args[i] with
+            | .fvar f =>
+              let (ops, sl) ← callArg calls n i f "call argument"
+              pre := pre ++ ops
+              slots := slots.push sl
             | _ => slots := slots.push (-1)
           let d ← slotOf fvar
           notNat
-          return #[s!"(pap {d} {idx} {arity} {" ".intercalate (slots.toList.map toString)})"]
+          return pre.push s!"(pap {d} {idx} {arity} {" ".intercalate (slots.toList.map toString)})"
         else
           -- Over-application (`((f a b) c d)` flattened): pap the first `arity`
           -- args into a temp closure, then apply the rest into dst. Positional
           -- split keeps erased alignment.
           let mut caps : Array Int := #[]
+          let mut pre : Array String := #[]
           for i in List.range arity do
             match args[i]? with
-            | some (.fvar f) => caps := caps.push (← argSlot f "call argument")
+            | some (.fvar f) =>
+              let (ops, sl) ← callArg calls n i f "call argument"
+              pre := pre ++ ops
+              caps := caps.push sl
             | _ => caps := caps.push (-1)
           let mut rest : Array Int := #[]
           for i in List.range (args.size - arity) do
@@ -2316,17 +2441,21 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
           let d ← slotOf fvar
           notNat
           let tmp ← freshSlot
-          return #[s!"(pap {tmp} {idx} {arity} {" ".intercalate (caps.toList.map toString)})",
+          return pre ++ #[s!"(pap {tmp} {idx} {arity} {" ".intercalate (caps.toList.map toString)})",
             s!"(apply {d} {tmp} {" ".intercalate (rest.toList.map toString)})"]
       let mut slots : Array Int := #[]
-      for a in args do
-        match a with
-        | .fvar f => slots := slots.push (← argSlot f "call argument")
+      let mut pre : Array String := #[]
+      for h : i in [0:args.size] do
+        match args[i] with
+        | .fvar f =>
+          let (ops, sl) ← callArg calls n i f "call argument"
+          pre := pre ++ ops
+          slots := slots.push sl
         | _ => slots := slots.push (-1)  -- erased position: skipped at copy time
       let d ← slotOf fvar
       -- Calls do NOT block (unboxed): the ub twin runs them via the boxed path
       -- with unbox-or-bail, so usage-based inference stays sound.
-      return #[s!"(call {d} {idx} {" ".intercalate (slots.toList.map toString)})"]
+      return pre.push s!"(call {d} {idx} {" ".intercalate (slots.toList.map toString)})"
     | none =>
       if isIOAction n then
         throwError s!"refused: IO action ({n}) needs World threading and bind (EStateM) not lowered yet"
@@ -2607,15 +2736,27 @@ private def isExceptPureType : Expr → Bool
   | .forallE _ (.const ``lcErased _) (.forallE _ (.const ``lcErased _) ret _) _ => ret.getAppFn.isConstOf ``Except
   | _ => false
 
+/-- Is a parameter of this type a `StateT`/`StateM` dictionary that `emitFun` tracks, and so never reads? -/
+private def tracksStateT (t : Expr) : Bool :=
+  isStateMBindType t || isStateMPureType t ||
+  (t.getAppArgs.any (fun a => a.getAppFn.isConstOf ``StateT || a.getAppFn.isConstOf ``StateM) &&
+    (t.getAppFn.isConstOf ``Bind || t.getAppFn.isConstOf ``Pure || t.getAppFn.isConstOf ``Monad))
+
 /--
 Which instance each parameter of a function is, where every call passes the same one (`instParams`).
 
 An instance bound outside a lambda is hoisted, and when the lambda is lifted it reaches it as a parameter. In the
 caller it was a constant (`instMulNat`), which is never a value at run time: an operation on it is lowered directly.
 In the lifted function nothing says which constant it was, so its call sites are asked.
+
+`instArgs` lists what each reference to a function of the unit says about its parameters: `some c` where the argument
+is the constant `c` (bound in the caller, or a parameter of the caller that is known to be `c`), `none` where it is
+anything else that exists at run time (a value computed in the caller, or a parameter the reference leaves for a later
+application). An argument that is a parameter of the caller nothing is known about yet (`pending`) says nothing in
+this round, and neither does an erased one.
 -/
-private partial def instArgs (env : Std.HashMap FVarId Name) (out : Array (Name × Nat × Name)) :
-    Code → Array (Name × Nat × Name)
+private partial def instArgs (arity : Name → Option Nat) (pending : Std.HashSet FVarId) (env : Std.HashMap FVarId Name)
+    (out : Array (Name × Nat × Option Name)) : Code → Array (Name × Nat × Option Name)
   | .let decl k =>
     match decl.value with
     | .const n _ args =>
@@ -2623,35 +2764,63 @@ private partial def instArgs (env : Std.HashMap FVarId Name) (out : Array (Name 
         let mut o := out
         for h : i in [0:args.size] do
           if let .fvar f := args[i] then
-            if let some c := env[f]? then o := o.push (n, i, c)
+            if let some c := env[f]? then o := o.push (n, i, some c)
+            else if !pending.contains f then o := o.push (n, i, none)
+        -- A partial application: the parameters it leaves open are given by whoever applies the closure.
+        if let some a := arity n then
+          for i in [args.size:a] do
+            o := o.push (n, i, none)
         return o
       -- Any constant without arguments: an instance is one, and what else is one is only ever looked up where an
       -- instance is expected. The decision procedures are named as the instances they are.
       let n' := if n == ``Nat.decEq then ``instDecidableEqNat else if n == ``String.decEq then ``instDecidableEqString else n
       let env := if args.isEmpty then env.insert decl.fvarId n' else env
-      instArgs env out k
-    | _ => instArgs env out k
-  | .fun d k | .jp d k => instArgs env (instArgs env out d.value) k
+      instArgs arity pending env out k
+    | _ => instArgs arity pending env out k
+  | .fun d k | .jp d k => instArgs arity pending env (instArgs arity pending env out d.value) k
   | .cases c => c.alts.foldl (fun o alt =>
       match alt with
-      | .alt _ _ k => instArgs env o k
-      | .default k => instArgs env o k) out
+      | .alt _ _ k => instArgs arity pending env o k
+      | .default k => instArgs arity pending env o k) out
   | _ => out
 
-/-- A few rounds are a fixpoint here: an instance goes down one lifted lambda a round. A parameter that different
-calls give different instances is left unknown. -/
-private def instParams (decls : Array Decl) : Std.HashMap (Name × Nat) (Option Name) := Id.run do
+/-- The table of `instArgs`' answers, joined over all references: no entry while nothing is known, `some c` while
+every reference seen gives `c`, `none` once two differ or one gives a run-time value. An entry only ever moves in that
+direction, and a parameter's entry feeds those of the functions it is passed on to, so the rounds are repeated until
+one changes nothing: an instance goes down one lifted lambda a round at worst, and a long `do` block nests its lambdas
+as deep as it has statements. A parameter that was `some c` and becomes `none` takes the parameters it was passed on
+to with it in the next round (its argument is then no longer `pending` and not in `env`). The roots are called from
+outside the unit, so nothing is known of their parameters. -/
+private def instParams (decls : Array Decl) (roots : Array Name) : Std.HashMap (Name × Nat) (Option Name) := Id.run do
   let mut table : Std.HashMap (Name × Nat) (Option Name) := {}
-  for _ in [0:6] do
+  let mut arities : Std.HashMap Name Nat := {}
+  for d in decls do
+    arities := arities.insert d.name d.params.size
+  for d in decls do
+    if roots.contains d.name then
+      for i in [0:d.params.size] do
+        table := table.insert (d.name, i) none
+  let mut changed := true
+  let mut fuel := 2 * decls.foldl (fun n d => n + d.params.size) 0 + 4
+  while changed && fuel > 0 do
+    changed := false
+    fuel := fuel - 1
     for d in decls do
       let mut env : Std.HashMap FVarId Name := {}
+      let mut pending : Std.HashSet FVarId := {}
       for h : i in [0:d.params.size] do
-        if let some (some c) := table[(d.name, i)]? then env := env.insert d.params[i].fvarId c
-      for (callee, i, c) in instArgs env #[] d.value do
-        match table[(callee, i)]? with
-        | none => table := table.insert (callee, i) (some c)
-        | some (some c') => if c' != c then table := table.insert (callee, i) none
+        match table[(d.name, i)]? with
+        | some (some c) => env := env.insert d.params[i].fvarId c
         | some none => pure ()
+        | none => pending := pending.insert d.params[i].fvarId
+      for (callee, i, c) in instArgs (arities[·]?) pending env #[] d.value do
+        match table[(callee, i)]?, c with
+        | none, _ => table := table.insert (callee, i) c; changed := true
+        | some (some c'), some c => if c' != c then table := table.insert (callee, i) none; changed := true
+        | some (some _), none => table := table.insert (callee, i) none; changed := true
+        | some none, _ => pure ()
+  -- Not settled (cannot happen: each entry changes at most twice): claim nothing.
+  if changed then return {}
   return table
 
 /-- Lower one compiled `Decl` to a `(fun ...)` form. `calls` resolves unit
@@ -2841,6 +3010,36 @@ private def specializeBatch (keep : Array Name) (decls : Array Decl) : Array Dec
       if next.size == cur.size && all.size == cur.size then next else loop fuel next byKey'
   loop 8 decls {}
 
+/-- The projections of a structure, brought together at the first of them (what `struct_cases_on` does in Lean's own
+code generator; the LCNF passes leave each projection where its value is first needed). `{ p with ox := { p.ox with
+tens := p.ox.tens.set! i v } }` reads `p.ox`, then `tens`, updates the array, and only then reads the other fields of
+`p.ox` and of `p`: at the update `p` and `p.ox` are still alive and hold the array, so it is copied, however
+exclusive `p` was. With the projections together, `p` is dead after them and gives its fields up when it is
+exclusive (the lowering's deferred projection counts), then `p.ox` likewise, and the array is updated in place.
+A projection has no effect and its structure is bound before the first one, so moving it up changes no value. -/
+private partial def hoistProjs : Code → Code
+  | .let d k =>
+    match d.value with
+    | .proj _ _ x =>
+      let (same, rest) := pull x k
+      .let d (same.foldr (fun ld acc => .let ld acc) (hoistProjs rest))
+    | _ => .let d (hoistProjs k)
+  | .fun d k => .fun { d with value := hoistProjs d.value } (hoistProjs k)
+  | .jp d k => .jp { d with value := hoistProjs d.value } (hoistProjs k)
+  | .cases c => .cases { c with alts := c.alts.map fun
+      | .alt ctor ps k => .alt ctor ps (hoistProjs k)
+      | .default k => .default (hoistProjs k) }
+  | c => c
+where
+  /-- The later projections of `x` in the run of `let`s at the head of the code, and the code without them. -/
+  pull (x : FVarId) : Code → Array LetDecl × Code
+    | .let d k =>
+      let (same, rest) := pull x k
+      match d.value with
+      | .proj _ _ y => if y == x then (#[d] ++ same, rest) else (same, .let d rest)
+      | _ => (same, .let d rest)
+    | c => (#[], c)
+
 /-- Calls of a constant with a `@[csimp]` replacement go to the replacement (`List.map` to `List.mapTR`), as Lean's
 own code generator has them. The LCNF pipeline of this toolchain does not apply the attribute, so without this the
 structurally recursive originals are compiled, one stack frame per list element: a list of 10^5 elements then needs
@@ -2862,9 +3061,12 @@ private partial def csimpCode (m : Name → Option Name) : Code → Code
   | c => c
 
 private def csimpDecls (decls : Array Decl) : CoreM (Array Decl) := do
-  if (← IO.getEnv "LEAN_PATHB_NOCSIMP").isSome then return decls
   let map := (Lean.Compiler.CSimp.ext.getState (← getEnv)).map
-  return decls.map fun d => { d with value := csimpCode (fun n => map.find? n) d.value }
+  let decls := if (← IO.getEnv "LEAN_PATHB_NOCSIMP").isSome then decls
+    else decls.map fun d => { d with value := csimpCode (fun n => map.find? n) d.value }
+  -- Every declaration of the unit comes through here, so this is also where its projections are grouped.
+  if (← IO.getEnv "LEAN_PATHB_NOHOIST").isSome then return decls
+  return decls.map fun d => { d with value := hoistProjs d.value }
 
 /-- Compile declarations that take instance arguments, keeping those as ordinary parameters.
 
@@ -2955,12 +3157,17 @@ partial def exportLeanPathB (names : Array Name) (out : System.FilePath) (attemp
         -- this module gets the second export first, and this only if that still leaves it generic.
         if generic && (attempt != 0 || ((← getEnv).getModuleIdxFor? n).isSome) then
           let kept ← try csimpDecls (← compileKeepInst #[n]) catch _ => pure #[]
+          -- What it returns is remembered like the batch's own: the second export compiles `n` this way again,
+          -- and the compiler then reuses its lifted lambdas without returning them (`instReprTupleOfRepr`).
+          for d in kept do
+            cache := cache.insert d.name d
           if kept.any (·.name == n) then
             -- Its lifted lambdas may have been compiled, and returned, by an earlier attempt only (the compiler
             -- then reuses them without returning them again): take those from the cache.
             let have_ := (decls ++ kept).map (·.name)
             let lifted := cache.fold (fun (acc : Array Decl) k d =>
-              if isLiftedName k && liftedParent k == n && !have_.contains k then acc.push d else acc) #[]
+              if isLiftedName k && (liftedParent k == n || kept.any (·.name == liftedParent k)) &&
+                  !have_.contains k then acc.push d else acc) #[]
             decls := decls ++ kept ++ lifted
             continue
         if generic && attempt == 0 then
@@ -2997,6 +3204,28 @@ partial def exportLeanPathB (names : Array Name) (out : System.FilePath) (attemp
             if !isMappedPrimitive p && !isErasedInstance p && !natOpNames.contains p && !unit.decls.contains p
                 && !seen.contains p && !todo.contains p then
               todo := p :: todo
+  -- A lifted lambda nothing refers to is left out. The second export (`attempt` 1) compiles the entry again, now
+  -- with its generic callees specialized, and gets new lambdas for it; those of the first attempt come back from the
+  -- cache with their parent (`extra` above) although nothing calls them any more. They are the unspecialized
+  -- bodies: an instance reaches them as a parameter no call site names, so `++` or `+` in one was refused, in code
+  -- that never runs. Every other declaration is kept, referred to or not (the emission looks some up by name).
+  let mut live : Std.HashSet Name := {}
+  let mut work : List Name := []
+  for n in unit.order do
+    if !isLiftedName n || names.contains n then
+      live := live.insert n
+      work := n :: work
+  while !work.isEmpty do
+    match work with
+    | [] => break
+    | n :: rest =>
+      work := rest
+      if let some d := unit.decls[n]? then
+        for r in codeRefs d.value do
+          if !live.contains r && unit.decls.contains r then
+            live := live.insert r
+            work := r :: work
+  unit := { unit with order := unit.order.filter live.contains }
   -- Emit in discovery order. Synthetic IO wrappers are appended after all real
   -- funs (indices wrapBase+i, arity 2: [payload, world]); always emitted so pap
   -- targets resolve without a pre-scan (three tiny dead functions when unused).
@@ -3052,7 +3281,7 @@ partial def exportLeanPathB (names : Array Name) (out : System.FilePath) (attemp
     callsMap := callsMap.insert wn (wrapBase + allWrappers.size + ci, wa)
     ci := ci + 1
   let calls (n : Name) : Option (Nat × Nat) := callsMap[n]?
-  let instTable := instParams (order.filterMap (unit.decls[·]?))
+  let instTable := instParams (order.filterMap (unit.decls[·]?)) names
   let mut forms := #[s!"(lcnf {leanPathBToolchain})"]
   for m in order do
     if m == `__entry_io then
@@ -3073,15 +3302,22 @@ partial def exportLeanPathB (names : Array Name) (out : System.FilePath) (attemp
     | none => throwError s!"refused: internal error (missing {m})"
     | some d =>
       try
-        let r ← (emitFun calls (fun i => (instTable[(d.name, i)]?).join) d).run {}
-        forms := forms.push r.1
+        let tracked : Name → Nat → Option Bool := fun n i =>
+          (unit.decls[n]?).bind fun c => (c.params[i]?).map fun q => tracksStateT q.type
+        let r ← (emitFun calls (fun i => (instTable[(d.name, i)]?).join) d).run { paramTracked := tracked }
+        -- A function of the fragment of the proved lowering is written by it (LeanPathB/Proved.lean).
+        forms := forms.push (← Proved.viaProved calls (unit.decls[·]?) d r.1)
       catch e =>
         throwError "in {m}: {e.toMessageData}"
   -- Synthetic wrappers: (fun __io_X (params 0 1) (locals 3) (extern 2 "helper" 0 1) (return 2)).
   for w in allWrappers do
     forms := forms.push s!"(fun {w.1} (params 0 1) (locals 3)\n(extern 2 \"{w.2}\" 0 1)\n(return 2))"
+  let mut si := wrapBase + allWrappers.size
   for (_, _, body) in customWrappers do
-    forms := forms.push body
+    -- `@SELF` is the wrapper's own index, `@SELF+k` the k-th wrapper after it.
+    let body := (List.range 8).foldl (fun b k => b.replace s!"@SELF+{k + 1}" (toString (si + k + 1))) body
+    forms := forms.push (body.replace "@SELF" (toString si))
+    si := si + 1
   IO.FS.writeFile out ("\n".intercalate forms.toList ++ "\n")
 
 end Export

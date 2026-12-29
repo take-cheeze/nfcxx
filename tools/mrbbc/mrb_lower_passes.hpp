@@ -23,7 +23,7 @@ std::vector<std::string> class_base_chain(const mrb::Irep &irep, const std::vect
 // Shared::type_paths: the constants that the class and module bodies and the top level of the program make, by full name (a base is
 // taken as a constant of the scope the class is written in).
 void collect_type_paths(Shared &sh, const mrb::Irep &irep, const std::string &scope) {
-  const std::vector<mrb::Insn> insns = decode_lowered(irep);
+  const std::vector<mrb::Insn> &insns = decode_lowered(irep);
   std::map<std::uint32_t, std::string> pending;
   for (std::size_t i = 0; i < insns.size(); ++i) {
     const mrb::Insn &in = insns[i];
@@ -57,7 +57,7 @@ void collect_type_paths(Shared &sh, const mrb::Irep &irep, const std::string &sc
 
 // g_struct_factory_sites: each constant read whose lexical scopes find, innermost first, a class of Struct with no members
 void mark_struct_factories(const Shared &sh, const mrb::Irep &irep, const std::string &scope) {
-  const std::vector<mrb::Insn> insns = decode_lowered(irep);
+  const std::vector<mrb::Insn> &insns = decode_lowered(irep);
   std::map<std::uint32_t, std::string> pending;
   std::map<std::size_t, std::string> inner;  // child -> the scope its class body opens
   std::map<std::size_t, std::string> path_at;  // a constant read -> the full name of what it reads (A, then A::B of the GETMCNST after it)
@@ -158,7 +158,7 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
   std::vector<bool> child_prog(irep.reps.size(), false);
   const mrb::Irep *own = kind == Kind::Method ? &irep : method;  // the method the blocks of this irep are made in
   std::vector<std::pair<Kind, bool>> child_kind(irep.reps.size(), std::make_pair(Kind::Method, false));
-  const std::vector<mrb::Insn> insns = decode_lowered(irep);
+  const std::vector<mrb::Insn> &insns = decode_lowered(irep);
   fitem_scan(sh, insns);
   fitem_map_scan(sh, irep, insns);  // (Float block results)
   // singleton: a def obj.name (SDEF), a method of the receiver's singleton class, dispatched like a name of a class body
@@ -1211,7 +1211,7 @@ bool flt_ret(Shared &sh, const mrb::Irep &body);
 // the only box of that Float.
 bool fret_reader_body(const mrb::Irep &body) {
   if (!body.catches.empty() || !flt_inline() || g_no_ic) return false;
-  const std::vector<mrb::Insn> insns = decode_lowered(body);
+  const std::vector<mrb::Insn> &insns = decode_lowered(body);
   std::size_t i = 0;
   if (i < insns.size() && insns[i].op == mrb::OP_ENTER) {
     if (insns[i].args.at(0) != 0) return false;
@@ -1579,65 +1579,315 @@ bool own_block_value(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
   }
 }
 
+// The last name of a lexical scope ("A::String" -> "String"; "" at the top level).
+std::string core_scope_last(const std::string &scope) {
+  const std::size_t at = scope.rfind("::");
+  return at == std::string::npos ? scope : scope.substr(at + 2);
+}
+
+// The classes whose values const_rom_strings_kept follows (a String, its containers, what a builtin makes of them) and the
+// ones every value has the methods of.
+bool core_value_class(const std::string &name) {
+  static const std::set<std::string> names = {"String",  "Array",    "Hash",    "Symbol",    "Comparable", "Enumerable",
+                                              "Enumerator", "Set",   "Struct",  "Range",     "Proc",       "MatchData",
+                                              "Regexp",  "Integer",  "Float",   "Numeric",   "NilClass",   "TrueClass",
+                                              "FalseClass"};
+  return names.count(name) != 0;
+}
+bool core_root_class(const std::string &name) {
+  static const std::set<std::string> names = {"Object", "Kernel", "BasicObject", "Module", "Class"};
+  return names.count(name) != 0;
+}
+
+// CONST_ROM: whether the program may change the methods of a core class (String, Array, Hash, Symbol, Kernel, Object,
+// Comparable, Enumerable and the others above) in a way const_rom_strings_kept does not read. That rule knows a plain
+// `def` in a class body of a core name or at the top level (it refuses a send of such a name to a tainted value); it takes
+// every other method of those classes for the builtin. So this answers yes, and no constant's Strings are static, for:
+//   - a mixin, an alias, a removal, an accessor, a define_method or a block eval that may reach a core class: `prepend`,
+//     `include`, `alias_method`, `remove_method`, `undef_method`, `attr*`, `define_method`, `class_eval`, `module_eval`,
+//     `class_exec`, `module_exec` sent to a core class's constant, to a value that is no constant, or to self anywhere but
+//     in the scope of a class of the program (the top level is Object's); `alias` and `undef` there; a send by name of one
+//     of those, or any send by name to a core class's constant; `refine` and `using` anywhere;
+//   - a core class under another name (`S = String`);
+//   - a method of a builtin's name defined in a value class (String#upcase, Array#each: a builtin may call it on its own),
+//     and one of a name builtins send to any object (to_s, ==, hash, each, to_ary, coerce and the like) defined on Object,
+//     Kernel or at the top level.
+// A String's `prepend("text")` is told from a module's by its argument (a constant that names a class or module body).
+// Not seen: a send whose name is computed (the rule answers no for those by itself) and a prepend whose class and module
+// both come from variables.
+bool core_methods_changed(Shared &sh, const std::vector<const mrb::Irep *> &all) {
+  if (sh.core_changed >= 0) return sh.core_changed != 0;
+  static const std::set<std::string> mutators = {"prepend", "include", "class_eval", "module_eval", "class_exec",
+                                                 "module_exec", "define_method", "alias_method", "remove_method",
+                                                 "undef_method", "attr", "attr_reader", "attr_writer", "attr_accessor",
+                                                 "append_features", "prepend_features"};
+  static const std::set<std::string> by_name = {"send", "__send__", "public_send"};
+  static const std::set<std::string> evals = {"instance_eval", "instance_exec"};
+  // the names builtins send on their own to a value they are given
+  static const std::set<std::string> implicit = {
+      "to_ary", "to_a", "to_str", "to_s", "to_proc", "to_hash", "to_h", "to_sym", "to_int", "to_i", "to_f", "coerce", "each",
+      "hash", "eql?", "==", "!=", "equal?", "<=>", "===", "=~", "inspect", "respond_to?", "respond_to_missing?", "nil?", "!",
+      "dup", "clone", "initialize_copy", "is_a?", "kind_of?", "instance_of?", "frozen?", "freeze", "call", "succ", "size",
+      "length", "class", "itself", "then", "object_id"};
+  std::uint64_t send_mask = name_note("refine") | name_note("using");
+  for (const auto *names : {&mutators, &by_name, &evals})
+    for (const std::string &n : *names) send_mask |= name_note(n);
+  bool changed = false;
+  // the class and module bodies by the name that opens them, and the names of all of them
+  std::map<const mrb::Irep *, int> class_body;  // -> 0, or opened under a core name: 1 a value class's, 2 a root class's
+  std::set<std::string> body_names = {"Comparable", "Enumerable", "Kernel"};
+  for (const mrb::Irep *b : all) {
+    const std::vector<mrb::Insn> &ins = decode_lowered(*b);
+    for (std::size_t i = 0; i < ins.size(); ++i) {
+      const mrb::Insn &in = ins[i];
+      if ((in.op != mrb::OP_CLASS && in.op != mrb::OP_MODULE) || in.args.size() < 2) continue;
+      const std::string name = sym_at(*b, in.args[1], in.pc);
+      body_names.insert(name);
+      for (std::size_t j = i + 1; j < ins.size() && j - i <= 4; ++j) {
+        if (ins[j].op != mrb::OP_EXEC || ins[j].args.size() < 2 || ins[j].args[0] != in.args[0]) continue;
+        int &core = class_body[&child_at(*b, ins[j].args[1], ins[j].pc)];
+        core = std::max(core, core_value_class(name) ? 1 : core_root_class(name) ? 2 : 0);
+        break;
+      }
+    }
+  }
+  // a method the rule cannot leave to the builtin
+  for (const auto &[body, mname] : sh.method_names) {
+    const auto lx = sh.lexical.find(body);
+    const std::string scope = lx == sh.lexical.end() ? std::string() : core_scope_last(lx->second);
+    if (core_value_class(scope) && core_method_name(mname)) changed = true;
+    if ((scope.empty() || core_root_class(scope)) && implicit.count(mname) != 0) changed = true;
+  }
+  for (const mrb::Irep *b : all) {
+    if (changed) break;
+    const std::vector<mrb::Insn> &ins = decode_lowered(*b);
+    // whether self here is a class of the program: its body, or a method or block in its scope
+    const auto kind = class_body.find(b);
+    const auto lx = sh.lexical.find(b);
+    const std::string scope = lx == sh.lexical.end() ? std::string() : core_scope_last(lx->second);
+    const bool own_class = kind != class_body.end() ? kind->second == 0
+                                                    : !scope.empty() && !core_value_class(scope) && !core_root_class(scope);
+    // (a method defined here is a value class's: in its body, or in a method or block of its scope)
+    const bool value_scope = kind != class_body.end() ? kind->second == 1 : core_value_class(scope);
+    const bool sends = (body_notes(*b).sends & send_mask) != 0;
+    std::set<std::size_t> landings;
+    bool landings_known = false;
+    // the instruction that wrote register reg before instruction at, when no jump lands between; else ins.size()
+    auto writer = [&](std::size_t at, std::uint32_t reg) {
+      if (!landings_known) landings = landing_pcs(*b, ins), landings_known = true;
+      for (std::size_t j = at; j-- > 0 && at - j <= 32;) {
+        if (landings.count(ins[j + 1].pc) != 0) return ins.size();
+        if (!ins[j].args.empty() && ins[j].args[0] == reg) return j;
+      }
+      return ins.size();
+    };
+    // 0: not a constant; 1: a core class's; 2: another constant
+    auto constant_of = [&](std::size_t at, std::uint32_t reg, std::string &name) {
+      const std::size_t w = writer(at, reg);
+      if (w == ins.size() || (ins[w].op != mrb::OP_GETCONST && ins[w].op != mrb::OP_GETMCNST)) return 0;
+      name = sym_at(*b, ins[w].args[1], ins[w].pc);
+      return core_value_class(name) || core_root_class(name) ? 1 : 2;
+    };
+    for (std::size_t i = 0; i < ins.size() && !changed; ++i) {
+      const mrb::Insn &in = ins[i];
+      if ((in.op == mrb::OP_TDEF || in.op == mrb::OP_DEF) && in.args.size() >= 2) {
+        // a plain def outside the program's own classes: the rule refuses a send of the name to a tainted value, and a
+        // builtin must not call it on its own
+        if (own_class) continue;
+        const std::string name = sym_at(*b, in.args[1], in.pc);
+        sh.core_def_names.insert(name);
+        if (value_scope ? core_method_name(name) : implicit.count(name) != 0) changed = true;
+      } else if (in.op == mrb::OP_ALIAS || in.op == mrb::OP_UNDEF) {
+        if (!own_class) changed = true;
+      } else if (in.op == mrb::OP_SETCONST || in.op == mrb::OP_SETMCNST) {
+        std::string name;
+        if (!in.args.empty() && constant_of(i, in.args[0], name) == 1) changed = true;
+      } else if (sends && is_send(in.op) && in.args.size() >= 2) {
+        const std::string name = sym_at(*b, in.args[1], in.pc);
+        if (name == "refine" || name == "using") {
+          changed = true;
+          continue;
+        }
+        const bool mut = mutators.count(name) != 0, named = by_name.count(name) != 0, eval = evals.count(name) != 0;
+        if (!mut && !named && !eval) continue;
+        const std::uint32_t a = in.args[0];
+        const unsigned n = in.op == mrb::OP_SEND0 || in.op == mrb::OP_SSEND0 ? 0 : in.args[2] & 15;
+        bool self_send = in.op == mrb::OP_SSEND || in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB;
+        int recv = 0;  // (as constant_of)
+        if (!self_send) {
+          const std::size_t w = writer(i, a);
+          std::string cls;
+          if (w != ins.size() && ins[w].op == mrb::OP_LOADSELF) self_send = true;
+          else recv = constant_of(i, a, cls);
+        }
+        // the first argument: a Symbol literal's name, or a constant's
+        std::string arg_sym, arg_const;
+        bool arg_is_const = false;
+        if (n >= 1 && n != 15) {
+          const std::size_t w = writer(i, a + 1);
+          if (w != ins.size() && ins[w].op == mrb::OP_LOADSYM) arg_sym = sym_at(*b, ins[w].args[1], ins[w].pc);
+          if (w != ins.size() && (ins[w].op == mrb::OP_GETCONST || ins[w].op == mrb::OP_GETMCNST)) {
+            arg_is_const = true;
+            arg_const = sym_at(*b, ins[w].args[1], ins[w].pc);
+          }
+        }
+        if (named) {
+          // a send by name: to a core class any; else one of the mutators, at a place where they would count
+          if (recv == 1) changed = true;
+          else if (mutators.count(arg_sym) != 0 && !(recv == 2 || (self_send && own_class))) changed = true;
+        } else if (eval) {
+          if (recv == 1) changed = true;  // (on another value it defines singleton methods: a tainted one refuses it)
+        } else if (self_send) {
+          if (!own_class) changed = true;
+        } else if (recv == 1) {
+          changed = true;
+        } else if (recv == 0) {
+          // a value that is no constant: a String's prepend takes no module (`include` is a Module's only)
+          if (name == "prepend") changed = n == 15 || (arg_is_const && body_names.count(arg_const) != 0);
+          else changed = true;
+        }
+      }
+    }
+  }
+  sh.core_changed = changed ? 1 : 0;
+  return changed;
+}
+
 // CONST_ROM: whether the program leaves the Strings of the constant name as they are, so a frozen Array or Hash literal of
 // it may hold static Strings that are not frozen (a write would fault). A taint over the closed world, by register and
-// regardless of order: the constant's reads (GETCONST, GETMCNST of the name) are its container (C); the elements it gives
-// (an index, a first, an iteration's block parameters) are its Strings (E). A container may go to its own builtins and be
-// copied, an element to the String builtins that make a new value (or give itself, which stays E), and either may be an
-// argument a program method takes (its parameter is followed); anything else a tainted value reaches (a store, a return
-// from a method, a mutating or unknown send, a yield, a native method) answers no.
-bool const_rom_strings_kept(Shared &sh, const std::string &cname) {
-  const auto memo = sh.strings_kept.find(cname);
+// regardless of order. A value's taint is a set of kinds (the bits are described at item_of below): a flat container (the
+// constant's reads, GETCONST and GETMCNST of the name; an Array of its Strings), an element (one of the Strings: what an
+// index, a `first`, an iteration's block parameter give of a flat Array), a deep container (its items may be containers of
+// the Strings: a partition, a zip, a slice, an Array literal that holds the constant, a Hash made from tainted values) and
+// a holder (what a builtin made from a tainted argument). A value of several kinds must be allowed as each of them. A
+// container may go to the builtins c_class lists, whose result and block parameters are classified there (an item of a
+// deep container is anything again, so a value read out of a nested one is still followed); an element to the String
+// builtins that make a new value (or give itself, which stays an element); either may be an argument a program method
+// takes (its parameter is followed) or the value of a method (the sends of its name get it) or of a block (the send that
+// took the block gets it). Anything else a tainted value reaches (a store, a mutating or unknown send, a yield, a lambda's
+// value, a native method, an instruction not known here) answers no.
+// A flat Array for certain (the kind asked about is an Array and the value has that bit alone) gives elements only: its
+// `first`, `min`, `find` with no argument, its block parameters. A Hash's give pairs too, and so does every other value.
+// The answer is kept by name and kind: a Hash and an Array of one name are asked apart.
+bool const_rom_strings_kept(Shared &sh, const std::string &cname, bool hash) {
+  const std::string memo_key = hash ? cname + "\001hash" : cname;
+  const auto memo = sh.strings_kept.find(memo_key);
   if (memo != sh.strings_kept.end()) return memo->second;
   bool ok = sh.root != nullptr;
+  // an element's methods that make a new value (with a block some give the receiver back: each_char, scan)
   static const std::set<std::string> e_new = {
       "+", "*", "%", "==", "!=", "===", "eql?", "equal?", "hash", "<=>", "=~", "match", "match?", "size", "length",
       "bytesize", "empty?", "start_with?", "end_with?", "include?", "index", "rindex", "upcase", "downcase", "capitalize",
       "swapcase", "to_sym", "intern", "to_i", "to_f", "split", "sub", "gsub", "tr", "strip", "lstrip", "rstrip", "chomp",
       "chop", "[]", "slice", "byteslice", "ord", "bytes", "chars", "lines", "each_char", "each_byte", "encoding",
-      "valid_encoding?", "inspect", "dump", "unpack", "unpack1", "casecmp", "casecmp?", "dup", "+@", "-@", "nil?",
+      "valid_encoding?", "inspect", "dump", "unpack", "unpack1", "casecmp", "casecmp?", "dup", "-@", "nil?",
       "is_a?", "kind_of?", "instance_of?", "class", "frozen?", "center", "ljust", "rjust", "count", "delete", "squeeze",
       "succ", "next", "reverse", "ascii_only?", "b", "getbyte", "scan", "partition", "rpartition", "each_line", "sum",
       "hex", "oct", "crypt", "to_r", "to_c", "!"};
-  static const std::set<std::string> e_self = {"to_s", "to_str", "itself", "then"};
-  static const std::set<std::string> c_elem = {"[]", "first", "last", "fetch", "at", "dig", "sample", "min", "max", "find",
-                                               "detect", "find_index"};
-  static const std::set<std::string> c_iter = {"each", "each_with_index", "each_with_object", "map", "collect", "flat_map",
-                                               "select", "filter", "reject", "find", "detect", "any?", "all?", "none?",
-                                               "count", "each_index", "sort_by", "min_by", "max_by", "group_by", "partition",
-                                               "each_pair", "each_value", "each_key", "find_index", "sum", "filter_map",
-                                               "index", "take_while", "drop_while", "inject", "reduce"};
-  static const std::set<std::string> c_new = {"dup", "to_a", "select", "filter", "reject", "map", "collect", "flat_map",
-                                              "sort", "sort_by", "uniq", "compact", "reverse", "take", "drop", "+", "-",
-                                              "&", "|", "values", "keys", "to_h", "invert", "zip", "rotate", "each",
-                                              "each_with_index", "each_pair", "group_by", "partition", "filter_map",
-                                              "take_while", "drop_while", "each_slice", "each_cons", "product", "flatten",
-                                              "first", "last", "min_by", "max_by", "slice", "values_at", "itself", "then",
-                                              "merge", "transform_values", "inject", "reduce", "each_with_object"};
-  static const std::set<std::string> c_plain = {"size", "length", "empty?", "include?", "member?", "key?", "has_key?",
-                                                "value?", "has_value?", "index", "count", "join", "frozen?", "==", "!=",
-                                                "hash", "inspect", "to_s", "nil?", "is_a?", "kind_of?", "class", "any?",
-                                                "all?", "none?", "key", "eql?", "sum", "!"};
+  // the ones that give the element itself (+@ of a String that is not frozen)
+  static const std::set<std::string> e_self = {"to_s", "to_str", "itself", "then", "+@"};
+  // the ones of e_new that no Array, Hash or Enumerator has: sent to a value that may be a container, they raise
+  static const std::set<std::string> e_only = {
+      "%", "=~", "match", "match?", "bytesize", "start_with?", "end_with?", "upcase", "downcase", "capitalize", "swapcase",
+      "to_sym", "intern", "to_i", "to_f", "split", "sub", "gsub", "tr", "strip", "lstrip", "rstrip", "chomp", "chop",
+      "byteslice", "ord", "bytes", "chars", "lines", "each_char", "each_byte", "encoding", "valid_encoding?", "dump",
+      "unpack", "unpack1", "casecmp", "casecmp?", "-@", "center", "ljust", "rjust", "squeeze", "succ", "ascii_only?", "b",
+      "getbyte", "scan", "rpartition", "each_line", "hex", "oct", "crypt", "to_r", "to_c"};
+  // A container's methods by what they give (c: the receiver's container bits; item: what an item of it may be):
+  //   kP          nothing of the container (a count, a bool, a new String)
+  //   kItem       an item (`[]` of a Range or of two arguments, and `slice`: a part of the container too)
+  //   kEnumItem   an item, or for a Hash a pair; with an argument a part of the container (first(n), min(n))
+  //   kSame       a container of the same items, no deeper (a copy, a selection, the receiver)
+  //   kEnumSame   the same, but of a Hash an Array of pairs
+  //   kNest       a container of containers of the items
+  //   kAny        an item, a container of them or the block's value (inject, sum)
+  //   kMap        a new Array of the block's values
+  //   kHashMap    a Hash of the block's values (to_h without a block: of the receiver's pairs)
+  //   kThen       the block's value
+  enum { kP, kItem, kEnumItem, kSame, kEnumSame, kNest, kAny, kMap, kHashMap, kThen };
+  static const std::map<std::string, int> c_class = {
+      {"size", kP}, {"length", kP}, {"empty?", kP}, {"include?", kP}, {"member?", kP}, {"key?", kP}, {"has_key?", kP},
+      {"value?", kP}, {"has_value?", kP}, {"index", kP}, {"rindex", kP}, {"find_index", kP}, {"count", kP}, {"join", kP},
+      {"frozen?", kP}, {"==", kP}, {"!=", kP}, {"===", kP}, {"eql?", kP}, {"equal?", kP}, {"<=>", kP}, {"hash", kP},
+      {"inspect", kP}, {"to_s", kP}, {"nil?", kP}, {"is_a?", kP}, {"kind_of?", kP}, {"instance_of?", kP}, {"class", kP},
+      {"any?", kP}, {"all?", kP}, {"none?", kP}, {"!", kP}, {"each_with_object", kP},
+      {"[]", kItem}, {"slice", kItem}, {"fetch", kItem}, {"at", kItem}, {"dig", kItem}, {"key", kItem},
+      {"first", kEnumItem}, {"last", kEnumItem}, {"min", kEnumItem}, {"max", kEnumItem}, {"sample", kEnumItem},
+      {"find", kEnumItem}, {"detect", kEnumItem}, {"min_by", kEnumItem}, {"max_by", kEnumItem},
+      {"dup", kSame}, {"itself", kSame}, {"each", kSame}, {"each_index", kSame}, {"each_with_index", kSame}, {"each_pair", kSame},
+      {"each_key", kSame}, {"each_value", kSame}, {"select", kSame}, {"filter", kSame}, {"reject", kSame},
+      {"compact", kSame}, {"reverse", kSame}, {"rotate", kSame}, {"+", kSame}, {"-", kSame}, {"&", kSame}, {"|", kSame},
+      {"values", kSame}, {"keys", kSame}, {"values_at", kSame}, {"invert", kSame}, {"merge", kSame}, {"flatten", kSame},
+      {"to_a", kEnumSame}, {"sort", kEnumSame}, {"sort_by", kEnumSame}, {"take", kEnumSame}, {"drop", kEnumSame},
+      {"take_while", kEnumSame}, {"drop_while", kEnumSame}, {"uniq", kEnumSame},
+      {"partition", kNest}, {"zip", kNest}, {"each_slice", kNest}, {"each_cons", kNest}, {"group_by", kNest},
+      {"product", kNest},
+      {"sum", kAny}, {"inject", kAny}, {"reduce", kAny},
+      {"map", kMap}, {"collect", kMap}, {"flat_map", kMap}, {"filter_map", kMap},
+      {"transform_values", kHashMap}, {"to_h", kHashMap},
+      {"then", kThen}};
+  // the ones that give an Enumerator without a block: what it yields may be pairs, so it counts as kNest
+  static const std::set<std::string> enum_blockless = {
+      "each", "each_with_index", "each_pair", "each_key", "each_value", "each_index", "select", "filter", "reject", "map",
+      "collect", "flat_map", "filter_map", "each_with_object", "sort_by", "min_by", "max_by", "group_by", "partition",
+      "take_while", "drop_while", "find", "detect", "each_slice", "each_cons", "transform_values", "then"};
+  // a tainted argument refuses these: they keep it in the receiver, send it on, call a Proc with it or raise it
   static const std::set<std::string> arg_unsafe = {"<<", "push", "append", "unshift", "prepend", "insert", "concat", "replace",
-                                                   "[]=", "store", "add", "merge!", "update", "fill", "send", "__send__",
+                                                   "[]=", "store", "add", "add?", "merge!", "update", "fill", "send", "__send__",
                                                    "public_send", "instance_variable_set", "define_method", "instance_exec",
                                                    "instance_eval", "class_eval", "module_eval", "const_set", "freeze",
                                                    "method_missing", "extend", "tap", "then", "yield_self", "call", "yield",
-                                                   "to_proc", "curry", "instance_variable_get", "define_singleton_method"};
+                                                   "to_proc", "curry", "instance_variable_get", "define_singleton_method",
+                                                   "method", "instance_method", "public_method", "proc", "lambda", "raise",
+                                                   "fail", "throw", "resume", "enq", "bind_call", "class_exec",
+                                                   "module_exec", "class_variable_set", "local_variable_set",
+                                                   "make_shareable", "define_finalizer"};
+  // a read into a buffer writes its String argument (the one after the length)
+  static const std::set<std::string> buffer_reads = {"read", "readpartial", "sysread", "read_nonblock", "pread", "recv",
+                                                     "recvfrom", "gets", "readline"};
+  // the builtins that look nothing up in a Hash by their argument: a default block does not take it
+  static const std::set<std::string> no_lookup = {
+      "start_with?", "end_with?", "include?", "member?", "key?", "has_key?", "value?", "has_value?", "==", "!=", "===",
+      "eql?", "equal?", "<=>", "+", "-", "*", "%", "<", ">", "<=", ">=", "=~", "match", "match?", "index", "rindex",
+      "find_index", "count", "fetch", "join", "puts", "print", "p", "pp", "warn", "format", "sprintf", "printf", "split",
+      "sub", "gsub", "tr", "delete", "squeeze", "casecmp", "casecmp?", "partition", "rpartition", "scan", "center",
+      "ljust", "rjust", "chomp", "delete_prefix", "delete_suffix", "expand_path", "basename", "dirname", "extname",
+      "exist?", "file?", "directory?", "read", "binread", "readlines", "zip", "product", "is_a?", "kind_of?",
+      "instance_of?", "respond_to?", "Integer", "Float", "String", "Array", "new", "&", "|", "abort", "system",
+      "require", "require_relative", "mtime", "size", "glob", "mkdir_p", "rm_f", "rm_rf", "write", "binwrite", "unlink",
+      "delete_at", "each_with_object", "encode", "unpack", "unpack1", "pack", "to_i", "to_s", "round", "key", "rename"};
+  // the builtins that compare their argument with nothing but a String or themselves (the others may send ==, eql?, <=>
+  // or === to a program's object with it)
+  static const std::set<std::string> no_compare = {
+      "start_with?", "end_with?", "+", "*", "%", "=~", "match", "match?", "join", "puts", "print", "p", "pp", "warn",
+      "format", "sprintf", "printf", "split", "sub", "gsub", "tr", "squeeze", "casecmp", "casecmp?", "partition",
+      "rpartition", "scan", "center", "ljust", "rjust", "chomp", "delete_prefix", "delete_suffix", "expand_path",
+      "basename", "dirname", "extname", "exist?", "file?", "directory?", "read", "binread", "readlines", "zip", "product",
+      "is_a?", "kind_of?", "instance_of?", "respond_to?", "Integer", "Float", "String", "Array", "new", "abort", "system",
+      "require", "require_relative", "mtime", "size", "glob", "mkdir_p", "rm_f", "rm_rf", "write", "binwrite", "unlink",
+      "each_with_object", "encode", "unpack", "unpack1", "to_i", "to_s", "round", "rename"};
+  // a container's builtins that compare its items with each other or with an argument
+  static const std::set<std::string> container_compares = {"include?", "member?", "index", "rindex", "find_index", "count",
+                                                           "==", "!=", "eql?", "<=>", "-", "&", "|", "sort", "min", "max",
+                                                           "uniq", "key", "value?", "has_value?", "===", "any?", "all?",
+                                                           "none?", "sum", "inject", "reduce", "hash"};
+  // the methods an instruction that is no send calls: a program's one that returns a tainted value is not followed
+  static const std::set<std::string> op_names = {"+", "-", "*", "/", "==", "<", "<=", ">", ">=", "[]", "[]="};
   // the names the program defines on a core class or module (a builtin of the name may be the program's then)
   std::set<std::string> core_defs;
   for (const auto &[body, mname] : sh.method_names) {
     const auto lx = sh.lexical.find(body);
-    static const std::set<std::string> core = {"Array", "Hash", "String", "Object", "Kernel", "Enumerable", "Comparable",
-                                               "BasicObject", "Symbol"};
-    if (lx != sh.lexical.end() && core.count(lx->second) != 0) core_defs.insert(mname);
+    // (a method at the top level is Object's)
+    const std::string scope = lx == sh.lexical.end() ? std::string() : core_scope_last(lx->second);
+    if (scope.empty() || core_value_class(scope) || core_root_class(scope)) core_defs.insert(mname);
   }
   if (sh.dm_dynamic || sh.defined.count("method_missing") != 0) ok = false;  // (a send may reach a body the taint does not see)
   // The taint is per body and per point, by a forward pass over each body until nothing changes: a body's entry has its
   // parameters' taint (a program method's caller, a builtin's yield); a jump target the union of its sources; a rescue's
   // target the union of the whole body. An upvar is read and written as the union over its body's points.
-  using State = std::map<std::uint32_t, int>;  // register -> bits: 1 the container, 2 an element
+  using State = std::map<std::uint32_t, int>;  // register -> bits (1 kFlat, 2 an element, 4 kDeep, 8 kHolder; below)
   std::map<const mrb::Irep *, State> entry, any;  // a body's entry taint; the union of its points
+  std::map<const mrb::Irep *, State> upvar_set;   // what a body's blocks wrote to its locals: read at every point of it
   std::set<const mrb::Irep *> queue_set;
   std::vector<const mrb::Irep *> queue;
   auto insns_of = [&](const mrb::Irep *b) -> const std::vector<mrb::Insn> & { return decode_lowered(*b); };
@@ -1668,6 +1918,8 @@ bool const_rom_strings_kept(Shared &sh, const std::string &cname) {
     for (const mrb::Irep &c : b.reps) walk(c);
   };
   if (ok) walk(*sh.root);
+  if (ok && core_methods_changed(sh, all)) ok = false;
+  core_defs.insert(sh.core_def_names.begin(), sh.core_def_names.end());
   // (BODY_NOTES: this runs once for each constant, so a body that reads no constant of a name with the bit and sends no
   // const_get is not read again; neither line below does anything in one)
   const std::uint64_t cname_note = name_note(cname), const_get_note = name_note("const_get");
@@ -1697,29 +1949,138 @@ bool const_rom_strings_kept(Shared &sh, const std::string &cname) {
     }
     return nullptr;
   };
-  std::set<const mrb::Irep *> yielded;  // the blocks a container's builtin runs: their value goes back to it
-  // a block's value goes to the send it was given to: a builtin's result gets its taint (another one is refused); a method's
-  // return value goes to the result of every send of its name
-  std::map<const mrb::Irep *, int> block_ret;
+  // The bits of a value. 1: a flat container, whose items are the Strings and no container of them (the constant; an Array
+  // of elements). 2: an element, one of the Strings. 4: a container whose items may be containers of the Strings too (a
+  // partition, a zip, a Hash made from them, an Enumerator). 8: an object a builtin made from a tainted argument, which
+  // may hold it (a Set, a Struct): as 4, and no method is taken for a String's on it. A value with several bits may be any
+  // of them, so a method must be allowed for each. An item of a container: of a flat one an element, of the others anything.
+  auto item_of = [](int c) { return (c & 8 ? 15 : 0) | (c & 4 ? 7 : 0) | (c & 1 ? 2 : 0); };
+  // a new container that holds a value of bits x
+  auto wrap = [](int x) { return x & 8 ? 8 : x & 5 ? 4 : x & 2 ? 1 : 0; };
+  // a block's value goes to the send it was given to (block_ret; a break's is the send's own, block_brk): a builtin's result
+  // gets what its class says (another method is refused); a method's return value goes to the result of every send of its
+  // name, of its aliases, of a send by name and of a `&:name` block
+  std::map<const mrb::Irep *, int> block_ret, block_brk;
+  std::set<const mrb::Irep *> lambdas;  // the bodies a LAMBDA makes: their value goes to a call the taint does not see
+  int any_ret = 0;                      // the union of method_ret
+  int method_objects = -1, set_used = -1;  // (found when asked: the program names method objects; Set)
   std::map<const mrb::Irep *, const mrb::Irep *> block_creator;
   std::map<std::string, int> method_ret;
-  // a name -> the bodies that send it, found when a method of the name first returns a tainted value (BODY_NOTES: among
-  // the bodies whose sends have the name's bit)
+  // a name -> the bodies that send it or load its Symbol (a `&:name` block, a send by name), found when a method of the
+  // name first returns a tainted value
   std::map<std::string, std::set<const mrb::Irep *>> senders;
   auto senders_of = [&](const std::string &name) -> const std::set<const mrb::Irep *> & {
     const auto known = senders.find(name);
     if (known != senders.end()) return known->second;
     std::set<const mrb::Irep *> &found = senders[name];
-    const std::uint64_t note = name_note(name);
     for (const mrb::Irep *b : all) {
-      if ((body_notes(*b).sends & note) == 0) continue;
+      if (std::find(b->syms.begin(), b->syms.end(), name) == b->syms.end()) continue;
       for (const mrb::Insn &in : insns_of(b)) {
-        if (!is_send(in.op) || sym_at(*b, in.args[1], in.pc) != name) continue;
+        if (!(is_send(in.op) || in.op == mrb::OP_LOADSYM) || in.args.size() < 2 || sym_at(*b, in.args[1], in.pc) != name) continue;
         found.insert(b);
         break;
       }
     }
     return found;
+  };
+  auto names_symbol = [&](std::initializer_list<const char *> names) {
+    for (const mrb::Irep *b : all)
+      for (const char *n : names)
+        if (std::find(b->syms.begin(), b->syms.end(), n) != b->syms.end()) return true;
+    return false;
+  };
+  // A Hash's default block (`Hash.new { |h, k| ... }`) takes the key of any lookup: once a tainted value is an argument of
+  // a builtin (arg_escaped), the block of every `new` has tainted parameters.
+  bool arg_escaped = false;
+  auto escapes = [&] {
+    if (arg_escaped) return;
+    arg_escaped = true;
+    if (names_symbol({"default_proc=", "default_proc"})) ok = false;
+    for (const mrb::Irep *s2 : senders_of("new")) touch(s2);
+  };
+  // A builtin that compares its argument with other values (include?, a Hash lookup, sort) sends ==, eql?, <=> and the
+  // like to them with it: once a tainted value is such an argument (or an item of a container compared with others, when
+  // the program defines to_str), the first parameter of each program method of those names is tainted.
+  bool arg_compared = false;
+  auto compared = [&] {
+    if (arg_compared) return;
+    arg_compared = true;
+    for (const char *cmp : {"==", "!=", "eql?", "equal?", "<=>", "===", "=~", "coerce", "<", "<=", ">", ">="}) {
+      const auto defs = sh.methods_named.find(cmp);
+      if (defs == sh.methods_named.end()) continue;
+      for (int id : defs->second) {
+        const mrb::Irep *body = sh.methods.at(static_cast<std::size_t>(id));
+        Params bp;
+        if (body == nullptr || !body_params(*body, bp) || bp.rest != 0 || bp.post != 0 || bp.len() < 1) ok = false;
+        else add_entry(body, 1, 15);
+      }
+    }
+  };
+  int to_str_defined = -1;
+  auto has_to_str = [&] {
+    if (to_str_defined < 0) to_str_defined = sh.methods_named.count("to_str") != 0 || sh.defined.count("to_str") != 0;
+    return to_str_defined != 0;
+  };
+  // whether the program may hold a Proc or a Method in a value (a lambda, a `&blk` parameter, the methods that make one):
+  // `value[x]` calls it then
+  int procs = -1;
+  auto procs_possible = [&] {
+    if (procs >= 0) return procs != 0;
+    procs = names_symbol({"proc", "lambda", "Proc", "to_proc", "method", "instance_method", "public_method", "curry",
+                          "default_proc", "Method", "UnboundMethod"}) ? 1 : 0;
+    for (const mrb::Irep *b : all) {
+      if (procs != 0) break;
+      for (const mrb::Insn &in : insns_of(b))
+        if (in.op == mrb::OP_LAMBDA || (in.op == mrb::OP_ENTER && !in.args.empty() && (in.args[0] & 1) != 0)) procs = 1;
+    }
+    return procs != 0;
+  };
+  // the bodies with a `super`: its value is the value of a method of the body's name
+  std::set<const mrb::Irep *> super_bodies;
+  bool super_known = false;  // (found when a method first returns a tainted value)
+  auto method_of = [&](const mrb::Irep *m) -> const mrb::Irep * {
+    auto is_method = [&](const mrb::Irep *x) { return std::find(sh.methods.begin(), sh.methods.end(), x) != sh.methods.end(); };
+    for (int up = 0; m != nullptr && !is_method(m) && up < 64; ++up) {
+      const auto cr = sh.creator.find(m);
+      m = cr == sh.creator.end() ? nullptr : cr->second;
+    }
+    return m != nullptr && is_method(m) ? m : nullptr;
+  };
+  // the method body m, named mname, returns a value of these bits
+  auto returns_tainted = [&](const mrb::Irep *m, const std::string &mname, int bits) {
+    std::vector<std::string> names{mname};
+    const auto id = sh.method_ids.find(m);
+    if (id != sh.method_ids.end()) {
+      for (const auto &[alias, ids] : sh.methods_named)
+        if (alias != mname && std::find(ids.begin(), ids.end(), id->second) != ids.end()) names.push_back(alias);
+    }
+    bool grew = false;
+    for (const std::string &name : names) {
+      // (a builtin sends these on its own: a conversion, an iteration)
+      static const std::set<std::string> implicit = {"to_ary", "to_a", "to_hash", "to_h", "to_proc", "to_str", "coerce", "call",
+                                                     "each"};
+      if (op_names.count(name) != 0 || implicit.count(name) != 0) ok = false;
+      if ((name == "to_s" || name == "to_str") && !senders_of("String").empty()) ok = false;  // (String(x) gives it)
+      int &r = method_ret[name];
+      if ((r | bits) == r) continue;
+      r |= bits;
+      grew = true;
+      for (const mrb::Irep *s2 : senders_of(name)) touch(s2);
+    }
+    if (!grew) return;
+    any_ret |= bits;
+    if (!super_known) {
+      super_known = true;
+      for (const mrb::Irep *sb : all)
+        for (const mrb::Insn &in : insns_of(sb))
+          if (in.op == mrb::OP_SUPER) super_bodies.insert(sb);
+    }
+    for (const mrb::Irep *s2 : super_bodies) touch(s2);
+    for (const char *by_name : {"send", "__send__", "public_send"})
+      for (const mrb::Irep *s2 : senders_of(by_name)) touch(s2);
+    // (a Method object's call is not followed)
+    if (method_objects < 0) method_objects = names_symbol({"method", "instance_method", "public_method", "to_proc"}) ? 1 : 0;
+    if (method_objects != 0) ok = false;
   };
   auto taint_params = [&](const mrb::Irep *body, int bits) {
     Params bp;
@@ -1737,6 +2098,29 @@ bool const_rom_strings_kept(Shared &sh, const std::string &cname) {
     for (std::size_t i = 0; i < ins.size(); ++i) at_pc[ins[i].pc] = i;
     std::set<std::size_t> handlers;
     for (const mrb::Catch &h : b->catches) handlers.insert(h.target);
+    std::set<std::size_t> landings;  // the jump targets (found when an index asks)
+    bool landings_known = false;
+    // whether the register reg holds an Integer, a Symbol or a String literal before instruction at: no Range, so an index
+    // by it gives an item and no part of the container
+    auto scalar_index = [&](std::size_t at, std::uint32_t reg) {
+      if (!landings_known) landings = landing_pcs(*b, ins), landings_known = true;
+      for (std::size_t j = at; j-- > 0 && at - j <= 8;) {
+        if (landings.count(ins[j + 1].pc) != 0 || handlers.count(ins[j + 1].pc) != 0) return false;
+        const mrb::Insn &w = ins[j];
+        if (w.args.empty() || w.args[0] != reg) continue;
+        switch (w.op) {
+          case mrb::OP_LOADI8: case mrb::OP_LOADINEG: case mrb::OP_LOADI__1: case mrb::OP_LOADI_0: case mrb::OP_LOADI_1:
+          case mrb::OP_LOADI_2: case mrb::OP_LOADI_3: case mrb::OP_LOADI_4: case mrb::OP_LOADI_5: case mrb::OP_LOADI_6:
+          case mrb::OP_LOADI_7: case mrb::OP_LOADI16: case mrb::OP_LOADI32: case mrb::OP_LOADSYM: case mrb::OP_STRING:
+          case mrb::OP_FSTRING: case mrb::OP_ADDI: case mrb::OP_SUBI:
+            return true;
+          default:
+            return false;
+        }
+      }
+      return false;
+    };
+    const State by_block = upvar_set[b];  // the taint this body's blocks gave its locals (a growth runs the body again)
     std::vector<State> in_state(ins.size() + 1);
     if (!ins.empty()) in_state[0] = entry[b];
     State everything = entry[b];
@@ -1749,7 +2133,8 @@ bool const_rom_strings_kept(Shared &sh, const std::string &cname) {
         State st = in_state[i];
         auto t = [&](std::uint32_t r) {
           const auto it = st.find(r);
-          return it == st.end() ? 0 : it->second;
+          const auto up = by_block.find(r);  // (a block may have written the local at any point)
+          return (it == st.end() ? 0 : it->second) | (up == by_block.end() ? 0 : up->second);
         };
         bool falls = true;
         auto jump = [&](std::size_t pc) {
@@ -1760,7 +2145,7 @@ bool const_rom_strings_kept(Shared &sh, const std::string &cname) {
           }
           changed = merge(in_state[j->second], st) || changed;
         };
-        if (in.ext != 0 || in.args.empty()) {
+        if (in.args.empty()) {  // (an instruction an EXT widens has its operands in the same order)
           if (in.op == mrb::OP_RETURN || in.op == mrb::OP_RETNIL || in.op == mrb::OP_RETSELF || in.op == mrb::OP_RETTRUE ||
               in.op == mrb::OP_RETFALSE || in.op == mrb::OP_STOP)
             falls = false;
@@ -1769,6 +2154,23 @@ bool const_rom_strings_kept(Shared &sh, const std::string &cname) {
           auto set = [&](std::uint32_t r, int bits) {
             if (bits) st[r] = bits;
             else st.erase(r);
+          };
+          // the program's methods of the name take R[a+1] .. R[a+n] as their parameters
+          auto pass_args = [&](const std::string &name, std::uint32_t a0, unsigned n) {
+            const auto defs = sh.methods_named.find(name == "new" ? "initialize" : name);
+            if (defs == sh.methods_named.end()) return;
+            for (int id : defs->second) {
+              const mrb::Irep *body = sh.methods.at(static_cast<std::size_t>(id));
+              Params bp;
+              // (with a rest or a required parameter after the optional ones the arguments are not the first registers)
+              if (body == nullptr || !body_params(*body, bp) || bp.rest != 0 || bp.post != 0 || bp.kd != 0 || bp.kdict ||
+                  bp.len() < static_cast<long>(n)) {
+                ok = false;
+                return;
+              }
+              for (std::uint32_t r = a0 + 1; r <= a0 + n; ++r)
+                if (t(r)) add_entry(body, r - a0, t(r) | 1);
+            }
           };
           switch (in.op) {
             case mrb::OP_NOP: case mrb::OP_DEBUG: case mrb::OP_ENTER:
@@ -1781,12 +2183,47 @@ bool const_rom_strings_kept(Shared &sh, const std::string &cname) {
             case mrb::OP_LOADI_6: case mrb::OP_LOADI_7: case mrb::OP_LOADI16: case mrb::OP_LOADI32: case mrb::OP_LOADSYM:
             case mrb::OP_LOADNIL: case mrb::OP_LOADSELF: case mrb::OP_LOADTRUE: case mrb::OP_LOADFALSE: case mrb::OP_GETGV:
             case mrb::OP_GETSV: case mrb::OP_GETIV: case mrb::OP_GETCV: case mrb::OP_STRING: case mrb::OP_FSTRING:
-            case mrb::OP_LAMBDA: case mrb::OP_BLOCK: case mrb::OP_METHOD: case mrb::OP_EXCEPT: case mrb::OP_OCLASS:
+            case mrb::OP_METHOD: case mrb::OP_EXCEPT: case mrb::OP_OCLASS:
             case mrb::OP_TCLASS: case mrb::OP_INTERN: case mrb::OP_SYMBOL: case mrb::OP_KEY_P: case mrb::OP_KARG:
-            case mrb::OP_BLKPUSH: case mrb::OP_EQ: case mrb::OP_LT: case mrb::OP_LE: case mrb::OP_GT: case mrb::OP_GE:
-            case mrb::OP_ADDI: case mrb::OP_SUBI: case mrb::OP_DIV: case mrb::OP_RANGE_INC: case mrb::OP_RANGE_EXC:
+            case mrb::OP_BLKPUSH: case mrb::OP_ADDI: case mrb::OP_SUBI:
               set(a, 0);
               break;
+            case mrb::OP_EQ: case mrb::OP_LT: case mrb::OP_LE: case mrb::OP_GT: case mrb::OP_GE: case mrb::OP_DIV: {
+              const char *op = in.op == mrb::OP_EQ ? "==" : in.op == mrb::OP_LT ? "<" : in.op == mrb::OP_LE ? "<="
+                               : in.op == mrb::OP_GT ? ">" : in.op == mrb::OP_GE ? ">=" : "/";
+              if ((t(a) | t(a + 1)) != 0 && core_defs.count(op) != 0) ok = false;
+              if (t(a + 1)) pass_args(op, a, 1);  // (a program's operator takes the operand)
+              if ((t(a) | t(a + 1)) != 0 && has_to_str()) compared();
+              set(a, 0);
+              break;
+            }
+            case mrb::OP_RANGE_INC: case mrb::OP_RANGE_EXC:  // (a Range would hold them)
+              if (t(a) | t(a + 1)) ok = false;
+              set(a, 0);
+              break;
+            case mrb::OP_ARGARY:  // (a zsuper passes the parameters on)
+              for (const auto &[r, bits] : st) ok = ok && bits == 0;
+              set(a, 0);
+              break;
+            case mrb::OP_LAMBDA: case mrb::OP_BLOCK: {
+              const mrb::Irep *child = &child_at(*b, in.args[1], in.pc);
+              const int given = block_ret[child] | block_brk[child];
+              if (in.op == mrb::OP_LAMBDA) {
+                lambdas.insert(child);
+                if (given) ok = false;
+              } else if (given) {
+                // the send that takes the block looks at its value: one must follow
+                bool taken = false;
+                for (std::size_t j = i + 1; j < ins.size() && j - i <= 64 && !taken; ++j) {
+                  const mrb::Insn &sd = ins[j];
+                  taken = (sd.op == mrb::OP_SENDB || sd.op == mrb::OP_SSENDB) && sd.args.size() > 2 &&
+                          block_reg(sd.args[0], sd.args[2] & 15, sd.args[2] >> 4) == a;
+                }
+                if (!taken) ok = false;
+              }
+              set(a, 0);
+              break;
+            }
             case mrb::OP_GETCONST: case mrb::OP_GETMCNST:
               set(a, sym_at(*b, in.args[1], in.pc) == cname ? 1 : 0);
               break;
@@ -1802,7 +2239,12 @@ bool const_rom_strings_kept(Shared &sh, const std::string &cname) {
                 int &u = any[outer][in.args[1]];
                 if ((u | t(a)) != u) {
                   u |= t(a);
+                  upvar_set[outer][in.args[1]] |= t(a);
                   add_entry(outer, in.args[1], t(a));  // (an outer body's local: tainted from its entry on)
+                }
+                if ((upvar_set[outer][in.args[1]] | t(a)) != upvar_set[outer][in.args[1]]) {
+                  upvar_set[outer][in.args[1]] |= t(a);
+                  touch(outer);
                 }
               }
               break;
@@ -1814,58 +2256,100 @@ bool const_rom_strings_kept(Shared &sh, const std::string &cname) {
               jump(jump_target(in, s16(in.args.at(1))));
               break;
             case mrb::OP_RETURN: case mrb::OP_RETURN_BLK: case mrb::OP_BREAK:
-              if (t(a) && yielded.count(b) == 0) {
-                const auto mn = sh.method_names.find(b);
-                const bool returns = method_body || in.op == mrb::OP_RETURN_BLK;  // (a block's `return` leaves its method)
-                if (returns && method_body && mn != sh.method_names.end()) {
-                  int &r = method_ret[mn->second];
+              if (t(a)) {
+                if (method_body || in.op == mrb::OP_RETURN_BLK) {
+                  // the method the value leaves: this body, or for a block's `return` the one that made the block
+                  const mrb::Irep *m = method_of(b);
+                  const auto mn = m == nullptr ? sh.method_names.end() : sh.method_names.find(m);
+                  if (mn == sh.method_names.end()) ok = false;
+                  else returns_tainted(m, mn->second, t(a));
+                } else {
+                  // a block's value (the send it was given to takes it: see the SEND case), or the program's own
+                  const auto cr = sh.creator.find(b);
+                  if (cr == sh.creator.end() && b != sh.root) ok = false;  // (a class body's value, a body nothing is known of)
+                  int &r = in.op == mrb::OP_BREAK ? block_brk[b] : block_ret[b];
                   if ((r | t(a)) != r) {
                     r |= t(a);
-                    for (const mrb::Irep *s2 : senders_of(mn->second)) touch(s2);
-                  }
-                } else if (!returns) {
-                  // (the send the block was given to takes it: see the SEND case)
-                  int &r = block_ret[b];
-                  if ((r | t(a)) != r) {
-                    r |= t(a);
+                    if (lambdas.count(b) != 0) ok = false;
+                    if (cr != sh.creator.end()) touch(cr->second);
                     if (block_creator.count(b) != 0) touch(block_creator[b]);
                   }
-                } else {
-                  ok = false;
                 }
               }
               falls = false;
               break;
-            case mrb::OP_ADD: case mrb::OP_SUB: case mrb::OP_MUL:
-              set(a, (t(a) | t(a + 1)) & 1 ? 1 : 0);
+            case mrb::OP_ADD: case mrb::OP_SUB: case mrb::OP_MUL: {
+              const char *op = in.op == mrb::OP_ADD ? "+" : in.op == mrb::OP_SUB ? "-" : "*";
+              if ((t(a) | t(a + 1)) != 0 && core_defs.count(op) != 0) ok = false;
+              if (t(a + 1)) pass_args(op, a, 1);
+              if (in.op == mrb::OP_SUB && (t(a) | t(a + 1)) != 0) compared();  // (a difference compares the items)
+              set(a, (t(a) | t(a + 1)) & 13);  // (of two containers: one of the items of both)
               break;
+            }
             case mrb::OP_STRCAT:
               if (t(a) & 2) ok = false;
               set(a, 0);
               break;
-            case mrb::OP_GETIDX: case mrb::OP_GETIDX0:
-              set(a, t(a) & 1 ? 2 : 0);
+            case mrb::OP_GETIDX: case mrb::OP_GETIDX0: {
+              // (GETIDX0 a b: R[a] = R[b][0])
+              const int recv = in.op == mrb::OP_GETIDX0 ? t(in.args[1]) : t(a), idx = in.op == mrb::OP_GETIDX0 ? 0 : t(a + 1);
+              if ((recv | idx) != 0 && core_defs.count("[]") != 0) ok = false;
+              const int c = recv & 13;
+              if (idx != 0) {
+                // (a Proc's [] calls it with the index; a program's [] takes it; a Hash's default block too)
+                if (c == 0 && procs_possible()) ok = false;
+                pass_args("[]", a, 1);
+                if (c == 0 || (c & 8) != 0) escapes();  // (a container made here from tainted values has no default block)
+                compared();  // (a Hash's keys are compared with the index)
+              }
+              // an item; a Range gives a part of the container (an element's index is a new String)
+              int r = 0;
+              if (c != 0) r = in.op == mrb::OP_GETIDX0 || scalar_index(i, a + 1) ? item_of(c) : (item_of(c) | c);
+              if (idx != 0) r |= idx | 8;  // (a default block may give the key back)
+              set(a, r);
               break;
+            }
             case mrb::OP_SETIDX:  // (a key is kept as much as a value)
               if (t(a) & 2 || t(a + 1) || t(a + 2)) ok = false;
               break;
-            case mrb::OP_ARRAY: case mrb::OP_ARRAY2: case mrb::OP_HASH: case mrb::OP_ARYPUSH: case mrb::OP_ARYCAT:
-            case mrb::OP_HASHADD: case mrb::OP_HASHCAT: {
-              std::uint32_t lo = a, hi = a + 1;
-              if (in.op == mrb::OP_ARRAY) hi = a + in.args[1];
-              else if (in.op == mrb::OP_ARRAY2) lo = in.args[1], hi = in.args[1] + in.args[2];
-              else if (in.op == mrb::OP_HASH || in.op == mrb::OP_HASHADD) hi = a + 2 * in.args[1] + 1;
-              else if (in.op == mrb::OP_ARYPUSH) hi = a + in.args[1] + 1;
-              else hi = a + 2;
-              bool any_t = false;
-              for (std::uint32_t r = lo; r < hi; ++r) any_t = any_t || t(r) != 0;
-              set(a, any_t ? 1 : 0);
+            case mrb::OP_ARRAY: case mrb::OP_ARRAY2: case mrb::OP_ARYPUSH: {
+              // a literal Array: flat when what it is given are elements, deep when one of them is a container
+              std::uint32_t lo = a, n = in.args[1];
+              int bits = 0;
+              if (in.op == mrb::OP_ARRAY2) lo = in.args[1], n = in.args[2];
+              else if (in.op == mrb::OP_ARYPUSH) lo = a + 1, bits = t(a) & 13;
+              for (std::uint32_t r = lo; r < lo + n; ++r) bits |= wrap(t(r));
+              set(a, bits);
+              break;
+            }
+            case mrb::OP_ARYCAT: {  // (a splat: the items of R[a+1], an Array of pairs when it is a Hash)
+              const int x = t(a + 1);
+              set(a, (t(a) & 13) | (x & 13) | (x & 2 ? 1 : 0) | (hash && (x & 1) ? 4 : 0));
+              break;
+            }
+            case mrb::OP_HASH: case mrb::OP_HASHADD: case mrb::OP_HASHCAT: {
+              // a Hash that holds a tainted value is never the flat kind: its `first` and its iterations give pairs
+              int bits = in.op == mrb::OP_HASH ? 0 : t(a) & 13;
+              if (in.op == mrb::OP_HASHCAT) {
+                bits |= t(a + 1) & 13;
+              } else {
+                const std::uint32_t lo = in.op == mrb::OP_HASH ? a : a + 1;
+                for (std::uint32_t r = lo; r < lo + 2 * in.args[1]; ++r) bits |= wrap(t(r));
+              }
+              set(a, bits != 0 ? (bits | 4) & ~1 : 0);
               break;
             }
             case mrb::OP_BLKCALL: case mrb::OP_SUPER: {
               const std::uint32_t n = in.op == mrb::OP_BLKCALL ? in.args[1] : (in.args[1] & 15) + 2 * (in.args[1] >> 4) + 1;
               for (std::uint32_t r = a; r <= a + n; ++r) ok = ok && t(r) == 0;
-              set(a, 0);
+              int result = 0;
+              if (in.op == mrb::OP_SUPER) {
+                const mrb::Irep *m = method_of(b);
+                const auto mn = m == nullptr ? sh.method_names.end() : sh.method_names.find(m);
+                if (mn != sh.method_names.end() && method_ret.count(mn->second) != 0) result = method_ret[mn->second];
+                else if (mn == sh.method_names.end() && any_ret != 0) ok = false;
+              }
+              set(a, result);
               break;
             }
             case mrb::OP_SEND: case mrb::OP_SEND0: case mrb::OP_SENDB: case mrb::OP_SSEND: case mrb::OP_SSEND0:
@@ -1876,54 +2360,154 @@ bool const_rom_strings_kept(Shared &sh, const std::string &cname) {
               const unsigned n = nk & 15, k = nk >> 4;
               const std::string name = sym_at(*b, in.args[1], in.pc);
               const int recv = self_send ? 0 : t(a);
-              bool args = false;
+              int argbits = 0;
               const std::uint32_t last = (n == 15 ? a + 1 : a + n) + (k == 15 ? 1 : 2 * k);
-              for (std::uint32_t r = a + 1; r <= last; ++r) args = args || t(r) != 0;
+              for (std::uint32_t r = a + 1; r <= last; ++r) argbits |= t(r);
               const std::uint32_t br = block_reg(a, n, k);
               int result = method_ret.count(name) != 0 ? method_ret[name] : 0;
-              if (has_blk) {
-                if (const mrb::Irep *blk = block_body(b, i, br)) {
-                  block_creator[blk] = b;
-                  // a builtin's block for certain: the receiver is the constant's container or a literal Array or Hash
-                  bool literal = recv & 1;
-                  for (std::size_t j = i; !literal && j-- > 0 && i - j <= 16;) {
-                    if (ins[j].args.empty() || ins[j].args[0] != a) continue;
-                    literal = ins[j].op == mrb::OP_ARRAY || ins[j].op == mrb::OP_ARRAY2 || ins[j].op == mrb::OP_HASH;
-                    break;
-                  }
-                  const bool builtin =
-                      !self_send && (literal || (sh.methods_named.count(name) == 0 && sh.native_names.count(name) == 0));
-                  if (block_ret[blk] && !builtin && yielded.count(blk) == 0) ok = false;
-                  result |= block_ret[blk];
+              if (name == "send" || name == "__send__" || name == "public_send") result |= any_ret;  // (any method by name)
+              const bool program_named =
+                  sh.methods_named.count(name) != 0 || sh.native_names.count(name) != 0 || sh.defined.count(name) != 0;
+              const int c = recv & 13;
+              // the block: a literal one's body, or the name of a `&:name` one
+              const mrb::Irep *blk = has_blk ? block_body(b, i, br) : nullptr;
+              std::string blk_sym;
+              if (has_blk && blk == nullptr && i > 0 && ins[i - 1].op == mrb::OP_LOADSYM && ins[i - 1].args[0] == br)
+                blk_sym = sym_at(*b, ins[i - 1].args[1], ins[i - 1].pc);
+              const bool sym_new = e_new.count(blk_sym) != 0 || e_self.count(blk_sym) != 0;  // (a String's method for an element)
+              int ret = 0;  // what the block gives the method
+              if (blk != nullptr) {
+                block_creator[blk] = b;
+                ret = block_ret[blk];
+                result |= block_brk[blk];  // (a break's value is the send's)
+                // a builtin's block for certain: the receiver is a tainted container or a literal Array or Hash
+                bool literal = c != 0;
+                for (std::size_t j = i; !literal && j-- > 0 && i - j <= 16;) {
+                  if (ins[j].args.empty() || ins[j].args[0] != a) continue;
+                  literal = ins[j].op == mrb::OP_ARRAY || ins[j].op == mrb::OP_ARRAY2 || ins[j].op == mrb::OP_HASH;
+                  break;
                 }
+                const bool builtin = !self_send && (literal || !program_named);
+                if (ret != 0 && !builtin) ok = false;
+                // (a builtin that changes its receiver keeps the value there)
+                if (ret != 0 && !name.empty() && (name.back() == '!' || name == "fill" || name == "update")) ok = false;
+              } else if (!blk_sym.empty() && method_ret.count(blk_sym) != 0) {
+                ret = method_ret[blk_sym];  // (the program's method of the name, sent to what the builtin yields)
+                if (ret != 0 && (self_send || program_named)) ok = false;
               }
-              if (recv && core_defs.count(name) != 0) ok = false;
+              if (recv != 0 && core_defs.count(name) != 0) ok = false;
               if (recv & 2) {
-                if (e_self.count(name) != 0) result |= 2;
-                else if (e_new.count(name) == 0) ok = false;
-              }
-              if (recv & 1) {
-                if (c_elem.count(name) != 0) result |= 2;
-                if (c_new.count(name) != 0) result |= 1;
-                if (c_iter.count(name) != 0 && has_blk) {
-                  const mrb::Irep *blk = block_body(b, i, br);
-                  const bool sym_blk = blk == nullptr && i > 0 && ins[i - 1].op == mrb::OP_LOADSYM && ins[i - 1].args[0] == br &&
-                                       (e_new.count(sym_at(*b, ins[i - 1].args[1], ins[i - 1].pc)) != 0 ||
-                                        e_self.count(sym_at(*b, ins[i - 1].args[1], ins[i - 1].pc)) != 0);
-                  if (blk != nullptr) {
-                    yielded.insert(blk);
-                    ok = ok && taint_params(blk, 3);
-                  } else if (!sym_blk) {
-                    ok = false;
-                  }
-                  result |= 3;
-                } else if (c_elem.count(name) == 0 && c_new.count(name) == 0 && c_plain.count(name) == 0) {
+                if (e_self.count(name) != 0) {
+                  result |= 2;
+                  if (blk != nullptr) ok = ok && taint_params(blk, recv);  // (then: the block takes the receiver)
+                  else if (has_blk && !sym_new) ok = false;
+                } else if (e_new.count(name) != 0) {
+                  if (has_blk) result |= 2;  // (each_char, scan and the like give the receiver back)
+                } else if ((recv & 13) != 0 && c_class.count(name) != 0 && !program_named) {
+                  // (a container's method that no String has: a value that is an element after all raises)
+                } else {
                   ok = false;
                 }
               }
-              if (args) {
-                if (n == 15 || k != 0 || arg_unsafe.count(name) != 0 || (!name.empty() && name.back() == '=') ||
-                    sh.native_names.count(name) != 0) {
+              if (c != 0 && container_compares.count(name) != 0) {
+                // The items are compared with each other or with the argument: the constant's own are Strings (and
+                // immediates), but another container may hold an object of the program too, and an argument may be one
+                // (`[obj, CONST[0]].sort`, `CONST.any?(obj)`): its ==, <=> or === takes an element then.
+                // So only the constant itself, read right before the send, with no argument or a literal one, is left alone.
+                std::size_t j = i;
+                bool own = !hash && recv == 1 && n <= 1;
+                if (own && n == 1) {
+                  own = j > 0 && ins[j - 1].args.size() >= 1 && ins[j - 1].args[0] == a + 1 &&
+                        (ins[j - 1].op == mrb::OP_STRING || ins[j - 1].op == mrb::OP_LOADSYM || ins[j - 1].op == mrb::OP_LOADNIL);
+                  --j;
+                }
+                own = own && j > 0 && ins[j - 1].args.size() >= 2 && ins[j - 1].args[0] == a &&
+                      (ins[j - 1].op == mrb::OP_GETCONST || ins[j - 1].op == mrb::OP_GETMCNST) &&
+                      sym_at(*b, ins[j - 1].args[1], ins[j - 1].pc) == cname;
+                if (own) {
+                  if (!landings_known) landings = landing_pcs(*b, ins), landings_known = true;
+                  for (std::size_t k = j; k <= i && own; ++k)
+                    own = landings.count(ins[k].pc) == 0 && handlers.count(ins[k].pc) == 0;
+                }
+                if (!own || has_to_str()) compared();
+              }
+              if (c != 0) {
+                const auto known = c_class.find(name);
+                if (known == c_class.end()) {
+                  // (a String's method that no container has raises on one; a holder may be anything)
+                  if ((recv & 8) != 0 || e_only.count(name) == 0 || program_named) ok = false;
+                } else {
+                  const int cls = known->second;
+                  const bool arrayish = !hash && c == 1;  // a flat Array for certain: an item is an element, never a pair
+                  const int item = item_of(c);
+                  if (has_blk) {
+                    if (blk != nullptr) {
+                      // the block's parameters: an item; a pair or a part of the container where it may be one
+                      int pb = !arrayish ? (item | c | 1) : cls == kNest ? 3 : cls == kThen ? 1 : 2;
+                      if (cls == kAny) pb |= ret;  // (inject's accumulator)
+                      ok = ok && taint_params(blk, pb);
+                    } else if (!sym_new || core_defs.count(blk_sym) != 0) {
+                      ok = false;
+                    } else {
+                      // what the method of the name gives for an item
+                      const bool raises = e_only.count(blk_sym) != 0 && sh.methods_named.count(blk_sym) == 0 &&
+                                          sh.native_names.count(blk_sym) == 0 && sh.defined.count(blk_sym) == 0;
+                      ret |= e_self.count(blk_sym) != 0 ? item : raises || arrayish ? 0 : 15;
+                    }
+                  }
+                  if (!has_blk && (enum_blockless.count(name) != 0 || ((name == "index" || name == "find_index") && n == 0))) {
+                    result |= c | 4;  // (an Enumerator)
+                  } else {
+                    switch (cls) {
+                      case kP:
+                        break;
+                      case kItem:
+                        if (name == "[]") result |= n == 1 && scalar_index(i, a + 1) ? item : n == 1 || n == 15 ? (item | c) : c;
+                        else if (name == "slice") result |= n == 1 || n == 15 ? (item | c) : c;
+                        else result |= item | ret;  // (fetch's block gives the value for a missing key)
+                        break;
+                      case kEnumItem:
+                        result |= arrayish ? (n == 0 ? 2 : 3) : (item | c | 1 | (n != 0 ? 4 : 0));
+                        break;
+                      case kSame:
+                        result |= c;
+                        if (name == "merge" && ret != 0) result |= (wrap(ret) | 4) & ~1;  // (the block's value for a key of both)
+                        break;
+                      case kEnumSame:
+                        result |= arrayish ? c : (c | 4);
+                        break;
+                      case kNest:
+                        result |= c | 4 | (wrap(ret) & 8);
+                        break;
+                      case kAny:
+                        result |= name == "sum" && arrayish ? (ret & 13) : (item | c | ret);
+                        break;
+                      case kMap:
+                        result |= wrap(ret);
+                        break;
+                      case kHashMap:
+                        if (has_blk) result |= ret != 0 ? (wrap(ret) | 4) & ~1 : 0;
+                        else result |= c | (hash ? 0 : 4);
+                        break;
+                      case kThen:
+                        result |= ret;
+                        break;
+                    }
+                  }
+                }
+              } else if ((recv & 2) != 0 && e_self.count(name) != 0) {
+                result |= ret;  // (then's block on an element)
+              } else if (recv == 0 && ret != 0) {
+                result |= ret | 4 | (wrap(ret) & 8);  // (a builtin of another receiver: the block's value, or what holds it)
+              }
+              if (argbits != 0) {
+                static const std::set<std::string> compares = {"==", "!=", "===", "<=", ">="};
+                const bool writes = !name.empty() && (name.back() == '!' || (name.back() == '=' && compares.count(name) == 0));
+                if (name == "merge" && recv == 0 && set_used < 0) set_used = names_symbol({"Set", "to_set"}) ? 1 : 0;
+                if (buffer_reads.count(name) != 0)
+                  for (std::uint32_t r = a + 2; r <= last; ++r) ok = ok && t(r) == 0;
+                if (n == 15 || k != 0 || writes || arg_unsafe.count(name) != 0 || sh.native_names.count(name) != 0 ||
+                    (name == "[]" && c == 0 && procs_possible()) || (name == "merge" && recv == 0 && set_used != 0)) {
                   ok = false;
                 } else if (name == "===" && !(i > 0 && !ins[i - 1].args.empty() && ins[i - 1].args[0] == a &&
                                                 (ins[i - 1].op == mrb::OP_STRING || ins[i - 1].op == mrb::OP_FSTRING ||
@@ -1931,20 +2515,23 @@ bool const_rom_strings_kept(Shared &sh, const std::string &cname) {
                                                  ins[i - 1].op == mrb::OP_RANGE_EXC))) {
                   ok = false;  // (a Proc's === runs it)
                 } else if (sh.methods_named.count(name == "new" ? "initialize" : name) != 0) {
-                  for (int id : sh.methods_named.at(name == "new" ? "initialize" : name)) {
-                    const mrb::Irep *body = sh.methods.at(static_cast<std::size_t>(id));
-                    Params bp;
-                    if (body == nullptr || !body_params(*body, bp) || bp.rest != 0 || bp.kd != 0 || bp.len() < static_cast<long>(n)) {
-                      ok = false;
-                      break;
-                    }
-                    for (std::uint32_t r = a + 1; r <= a + n; ++r)
-                      if (t(r)) add_entry(body, r - a, t(r) | 1);
-                  }
+                  pass_args(name, a, n);
+                } else if (name != "new" && sh.defined.count(name) != 0) {
+                  ok = false;  // (a method the program defines in a way that gives no body here)
                 }
-                result |= 3;  // (a builtin may give an argument back)
+                if (name == "!=") pass_args("==", a, n);
+                if (no_lookup.count(name) == 0) escapes();
+                if (no_compare.count(name) == 0) compared();
+                // a builtin may yield an argument to its block
+                if (blk != nullptr) ok = ok && taint_params(blk, 15);
+                else if (has_blk && !sym_new) ok = false;
+                result |= argbits | 8;  // (a builtin may give an argument back, or an object that holds it)
               }
               if (has_blk && t(br)) ok = false;
+              if (has_blk && name == "new" && arg_escaped) {  // (a Hash's default block)
+                if (blk != nullptr) ok = ok && taint_params(blk, 15);
+                else ok = false;
+              }
               set(a, result);
               break;
             }
@@ -1968,8 +2555,9 @@ bool const_rom_strings_kept(Shared &sh, const std::string &cname) {
         if (falls && i + 1 < ins.size()) changed = merge(in_state[i + 1], st) || changed;
       }
     }
+    if (changed) ok = false;  // (the passes did not settle)
   }
-  sh.strings_kept[cname] = ok;
+  sh.strings_kept[memo_key] = ok;
   return ok;
 }
 
@@ -1979,7 +2567,7 @@ void emit_block_site(Ctx &c, const std::string &dst, std::size_t next_pc, const 
   // mrbbc_block_site (or call, which ends with it): 1 for the break it took, -2 for another pending exit, which the unwind
   // exit takes
   const std::string s = c.fresh(), b = c.fresh(), p = c.fresh();
-  std::ostringstream outer;
+  IrText outer;
   std::swap(c.body, outer);
   c.line("(let " + s + " int " + (call.empty() ? "(call int &\"mrbbc_block_site\" " + dst + " $\"frame\")" : call) + ")");
   c.line("(let " + b + " bool (eq int " + s + " (const int 1)))");
@@ -2336,7 +2924,7 @@ void const_scope_prepare(Shared &sh, const mrb::Irep &root) {
     return sym_at(irep, insns[w].args.at(1), insns[w].pc);
   };
   std::function<void(const mrb::Irep &)> walk = [&](const mrb::Irep &irep) {
-    const std::vector<mrb::Insn> insns = decode_lowered(irep);
+    const std::vector<mrb::Insn> &insns = decode_lowered(irep);
     const std::string scope = full_scope(irep);
     const bool sclass = scope.find("<<") != std::string::npos;
     for (std::size_t i = 0; i < insns.size(); ++i) {
@@ -2721,7 +3309,7 @@ void static_const_prepare(Shared &sh, const mrb::Irep &root) {
     const mrb::Irep *irep = todo.back();
     todo.pop_back();
     if (sh.pruned.count(irep) != 0) continue;
-    const std::vector<mrb::Insn> insns = decode_lowered(*irep);
+    const std::vector<mrb::Insn> &insns = decode_lowered(*irep);
     std::set<std::size_t> landing;
     bool have_landing = false;
     for (std::size_t i = 0; i < insns.size(); ++i) {
@@ -3093,7 +3681,7 @@ void closed_const_prepare(Shared &sh, const mrb::Irep &root) {
   std::vector<const mrb::Irep *> todo{&root};
   for (std::size_t q = 0; q < todo.size(); ++q) {
     const mrb::Irep *irep = todo[q];
-    const std::vector<mrb::Insn> insns = decode_lowered(*irep);
+    const std::vector<mrb::Insn> &insns = decode_lowered(*irep);
     for (std::size_t i = 0; i < insns.size(); ++i) {
       const mrb::Insn &in = insns[i];
       if (const std::string call = const_rebind(*irep, insns, i); !call.empty()) {
@@ -3166,7 +3754,7 @@ void closed_const_prepare(Shared &sh, const mrb::Irep &root) {
   std::map<std::string, Site> sites;
   std::size_t counter = 0;
   std::function<void(const mrb::Irep &, bool)> walk = [&](const mrb::Irep &irep, bool ctx) {
-    const std::vector<mrb::Insn> insns = decode_lowered(irep);
+    const std::vector<mrb::Insn> &insns = decode_lowered(irep);
     const std::set<std::size_t> landing = landing_pcs(irep, insns);
     struct Span {
       std::size_t lo, hi;
@@ -3256,7 +3844,7 @@ void closed_const_prepare(Shared &sh, const mrb::Irep &root) {
     const mrb::Irep *irep = todo.back();
     todo.pop_back();
     if (sh.pruned.count(irep) != 0) continue;
-    const std::vector<mrb::Insn> insns = decode_lowered(*irep);
+    const std::vector<mrb::Insn> &insns = decode_lowered(*irep);
     const std::set<std::size_t> landing = landing_pcs(*irep, insns);
     for (std::size_t i = 0; i < insns.size(); ++i) {
       if (insns[i].op == mrb::OP_GETCONST) closed_const(sh, *irep, insns[i].pc, sym_at(*irep, insns[i].args.at(1), insns[i].pc));
@@ -3865,7 +4453,7 @@ void lower_define_method(Ctx &c, Shared &sh, const mrb::Insn &in, const std::str
   auto site = sh.dm_sites.find({&c.irep, in.pc});
   if (site != sh.dm_sites.end()) {
     Params lp;
-    const std::vector<mrb::Insn> b = decode_lowered(*site->second);
+    const std::vector<mrb::Insn> &b = decode_lowered(*site->second);
     const bool enter = !b.empty() && b[0].op == mrb::OP_ENTER;
     if (enter && !body_params(*site->second, lp)) refuse("with a block whose parameters are not read is not lowered yet");
     if (lp.noblock) refuse("with a block of a &nil parameter is not lowered yet");
@@ -3909,7 +4497,7 @@ std::string last_name_segment(const std::string &scope) {
 void direct_static_prepare(Shared &sh, const mrb::Irep &root) {
   sh.root_irep = &root;
   {
-    const std::vector<mrb::Insn> rinsns = decode_lowered(root);
+    const std::vector<mrb::Insn> &rinsns = decode_lowered(root);
     std::vector<std::pair<std::size_t, std::size_t>> skips;
     for (const mrb::Insn &in : rinsns) {
       if (!is_jump_op(in.op)) continue;
@@ -3960,7 +4548,7 @@ void direct_static_prepare(Shared &sh, const mrb::Irep &root) {
   bool mixes = false, other_mixes = false;
   bool class_const = false, new_with_arg = false, alias_method_def = false, alias_method_call = false;
   for (const mrb::Irep *irep : irep_tree(root)) {
-    const std::vector<mrb::Insn> insns = decode_lowered(*irep);
+    const std::vector<mrb::Insn> &insns = decode_lowered(*irep);
     const auto lexical_scope = sh.lexical.find(irep);
     std::string vis_scope = lexical_scope == sh.lexical.end() ? std::string() : lexical_scope->second;
     for (char &ch : vis_scope) {
@@ -4172,7 +4760,7 @@ void block_self_prepare(Shared &sh, const mrb::Irep &root) {
     stack.pop_back();
     const mrb::Irep &irep = *top.first;
     const bool parent_unsafe = top.second;
-    const std::vector<mrb::Insn> insns = decode_lowered(irep);
+    const std::vector<mrb::Insn> &insns = decode_lowered(irep);
     std::set<std::size_t> unsafe_children; // the irep-children a rebinding call takes a block of
     bool rebind_without_literal = false;   // a rebinding call with no literal block in this body
     for (std::size_t i = 0; i < insns.size(); ++i) {
@@ -4703,7 +5291,7 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
     std::set<std::string> visited_bodies;
     std::function<void(const mrb::Irep *, const std::string &, bool)> scan_reopen_order =
         [&](const mrb::Irep *irep, const std::string &scope, bool in_loop) {
-          const std::vector<mrb::Insn> insns = decode_lowered(*irep);
+          const std::vector<mrb::Insn> &insns = decode_lowered(*irep);
           bool has_backedge = false;
           for (const mrb::Insn &w : insns) {
             if ((w.op == mrb::OP_JMP || w.op == mrb::OP_JMPUW) && !w.args.empty() && s16(w.args[0]) < 0) {
@@ -4904,7 +5492,7 @@ void ivar_layout_prepare(Shared &sh, const mrb::Irep &root) {
   std::set<const mrb::Irep *> module_bodies;
   for (std::size_t q = 0; q < scan.size(); ++q) {
     const mrb::Irep *irep = scan[q];
-    const std::vector<mrb::Insn> insns = decode_lowered(*irep);
+    const std::vector<mrb::Insn> &insns = decode_lowered(*irep);
     std::map<std::uint32_t, std::pair<int, std::string>> pending;  // a register -> its CLASS/MODULE and stated superclass
     for (std::size_t i = 0; i < insns.size(); ++i) {
       const mrb::Insn &in = insns[i];
@@ -4966,7 +5554,7 @@ void ivar_layout_prepare(Shared &sh, const mrb::Irep &root) {
         if (classes.count(r) != 0 && r != cref) super_of[cref] = r;
       }
     }
-    const std::vector<mrb::Insn> insns = decode_lowered(*body);
+    const std::vector<mrb::Insn> &insns = decode_lowered(*body);
     for (std::size_t i = 0; i < insns.size(); ++i) {
       const mrb::Insn &in = insns[i];
       if (in.op != mrb::OP_SSEND || in.args.size() < 3 || sym_at(*body, in.args[1], in.pc) != "include") continue;
@@ -7067,7 +7655,7 @@ void recv_guards_prepare(Shared &sh, const std::set<std::string> &names) {
 }
 
 void singleton_walk(const mrb::Irep &irep, const std::string &scope, bool body) {
-  const std::vector<mrb::Insn> insns = decode_lowered(irep);
+  const std::vector<mrb::Insn> &insns = decode_lowered(irep);
   std::map<std::uint32_t, std::string> made;
   std::set<std::size_t> walked;
   std::set<std::uint32_t> sclass;  // registers an SCLASS left for the EXEC of its body
@@ -7093,7 +7681,7 @@ void singleton_walk(const mrb::Irep &irep, const std::string &scope, bool body) 
         // a `class << obj` body's defs and accessors are singleton methods this table does not list. `class << self` in a
         // class's or a module's own body: its defs are that class's or module's, as `def self.name` is, when the body
         // changes no visibility (the lookup would refuse a private one)
-        const std::vector<mrb::Insn> defs = decode_lowered(irep.reps.at(r));
+        const std::vector<mrb::Insn> &defs = decode_lowered(irep.reps.at(r));
         bool own = sclass_self.count(in.args.at(0)) != 0 && body && scope != "?";
         // (a bare `private` or `protected` hides the defs after it, up to a bare `public`; one with arguments, any of them)
         auto bare = [&](const mrb::Insn &d) {
