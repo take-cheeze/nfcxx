@@ -131,7 +131,7 @@ data is built in full. The lowering itself must still run on the whole program e
   seen in the IR of the units tried.
 - Tested with the small unit of `tests/pathb-fpatch` (run results compared with g++), and on `opt.cpp` by comparing the
   symbol table of a patched object with a full build's. The patched `opt.o` was not run.
-- arm64 is not handled.
+- arm64 Linux: the code is in place (the host's flags and assembler, plain `char` renamed `unsigned_char`), not yet run there.
 
 ## The patched object linked and run
 

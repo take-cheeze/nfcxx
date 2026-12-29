@@ -17,7 +17,8 @@ class PathbFpatch
   class Refuse < StandardError; end
 
   ROOT = File.expand_path("..", __dir__)
-  SSA_FLAGS = %w[--vectorize --null-faults].freeze   # pathb-cc's for amd64 Linux
+  A64 = RUBY_PLATFORM.match?(/\A(?:aarch64|arm64).*linux/)
+  SSA_FLAGS = (A64 ? [] : %w[--vectorize --null-faults]).freeze   # pathb-cc's for this host
   GEN = %w[scripts/pathb-fpatch.rb scripts/pathb-ssa-build scripts/pathb-ssa.rb scripts/pathb-ssa-qbe.rb
            scripts/pathb-egraph.rb scripts/pathb-nothrow.rb build/pathb-cg/pathb-cg].freeze
 
@@ -87,6 +88,11 @@ class PathbFpatch
     system({ "NFCXX_IR_VEC_HELPERS" => vec }, File.join(ROOT, "scripts", "pathb-dump.rb"), "--ir", "--ir-noinline",
            "--ir-fresh", *(@debug ? ["--ir-loc"] : []), *@opts, @src, out: ir) or exit(1)
     die("GNU vector helpers are not supported") if File.size?(vec)
+    # arm64 Linux: plain char is unsigned by the ABI, unless -fsigned-char (as pathb-cc.rb renames it)
+    if A64 && !@opts.include?("-fsigned-char")
+      text = File.binread(ir)
+      File.binwrite(ir, text.gsub(/"(?:[^"\\]|\\.)*"|(?<![\w:.$&%@])char(?!\w)/) { |m| m == "char" ? "unsigned_char" : m })
+    end
     name_constants(ir)
     ir
   end
@@ -118,7 +124,7 @@ class PathbFpatch
 
   def assemble(asm, obj)
     own = File.join(ROOT, "build", "qbe-as", "qbe-as")
-    return if File.executable?(own) && system(own, "--arch=x86_64", "--format=elf", "-o", obj, asm)
+    return if File.executable?(own) && system(own, "--arch=#{A64 ? "arm64" : "x86_64"}", "--format=elf", "-o", obj, asm)
 
     run("cc", "-c", "-x", "assembler", "-o", obj, asm)
   end
@@ -427,8 +433,8 @@ if $PROGRAM_NAME == __FILE__
     end
   end
   abort("usage: pathb-fpatch.rb --state=DIR [-std= -I -D -U] file.cpp -o out.o [--full]") unless state && src && out
-  unless RUBY_PLATFORM.match?(/x86_64.*linux/)
-    warn "pathb-fpatch: x86-64 Linux only"
+  unless RUBY_PLATFORM.match?(/x86_64.*linux/) || PathbFpatch::A64
+    warn "pathb-fpatch: x86-64 and arm64 Linux only"
     exit 3
   end
   begin
