@@ -58,6 +58,13 @@ int main() {
     int64_t *dl = upload(l.data(), n), *dn = upload(l.data(), n), *dc = upload(l.data(), 1);
     bool *dd = upload(drop, n);
     bad += !run([&](void *p, size_t &b) { return cub::DeviceRadixSort::SortPairs(p, b, da, dk, di, dv, n, 2, 23); });
+    {  // a program may ask for the size without naming its arrays
+      size_t named = 0, unnamed = 0;
+      uint32_t *const none = nullptr;
+      cub::DeviceRadixSort::SortPairs(nullptr, named, da, dk, di, dv, n, 2, 23);
+      cub::DeviceRadixSort::SortPairs(nullptr, unnamed, none, none, none, none, n, 2, 23);
+      bad += named != unnamed;
+    }
     std::stable_sort(idx.begin(), idx.end(), [&](uint32_t p, uint32_t q) { return (a[p] >> 2 & 0x1fffff) < (a[q] >> 2 & 0x1fffff); });
     for (int i = 0; i < n; i++) keys[i] = a[idx[i]];
     bad += !same(dk, keys) + !same(dv, idx);

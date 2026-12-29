@@ -377,14 +377,14 @@ extern "C" cudaError_t __nfcxx_cub_select_index(void *tmp, size_t *bytes, long l
   return cudaGetLastError();
 }
 
-// Bits [begin_bit, end_bit) of the keys order the items; items that are equal there keep their order. vin and vout are
-// null for keys alone, else 4-byte values. The inputs are not written, and do not overlap the outputs. n is below 2^32
+// Bits [begin_bit, end_bit) of the keys order the items; items that are equal there keep their order. order is 1 for
+// descending, and 2 for pairs: vin and vout are 4-byte values then (a call that asks for the size may name no arrays). The inputs are not written, and do not overlap the outputs. n is below 2^32
 // (the places are 32 bits).
 template <typename K>
 static cudaError_t radix_sort(void *tmp, size_t *bytes, const K *kin, K *kout, const unsigned *vin, unsigned *vout,
-                              long long n, int begin_bit, int end_bit, int descending, cudaStream_t stream) {
+                              long long n, int begin_bit, int end_bit, int order, cudaStream_t stream) {
   if (begin_bit < 0 || end_bit > (int)sizeof(K) * 8 || begin_bit > end_bit || n >= (1ll << 32)) return cudaErrorInvalidValue;
-  const bool pairs = vin != nullptr;
+  const bool pairs = (order & 2) != 0, descending = (order & 1) != 0;
   const Tiles t = tiles_for(n);
   const size_t items = (size_t)(n > 0 ? n : 1), counts_n = (size_t)t.blocks * kDigits;
   // the keys first (the widest alignment), then the values, the counts and their totals
@@ -426,15 +426,15 @@ static cudaError_t radix_sort(void *tmp, size_t *bytes, const K *kin, K *kout, c
 
 extern "C" cudaError_t __nfcxx_cub_radix_sort_u32(void *tmp, size_t *bytes, const unsigned *kin, unsigned *kout,
                                                   const unsigned *vin, unsigned *vout, long long n, int begin_bit,
-                                                  int end_bit, int descending, cudaStream_t stream) {
-  return radix_sort<unsigned>(tmp, bytes, kin, kout, vin, vout, n, begin_bit, end_bit, descending, stream);
+                                                  int end_bit, int order, cudaStream_t stream) {
+  return radix_sort<unsigned>(tmp, bytes, kin, kout, vin, vout, n, begin_bit, end_bit, order, stream);
 }
 
 extern "C" cudaError_t __nfcxx_cub_radix_sort_u64(void *tmp, size_t *bytes, const unsigned long long *kin,
                                                   unsigned long long *kout, const unsigned *vin, unsigned *vout,
-                                                  long long n, int begin_bit, int end_bit, int descending,
+                                                  long long n, int begin_bit, int end_bit, int order,
                                                   cudaStream_t stream) {
-  return radix_sort<unsigned long long>(tmp, bytes, kin, kout, vin, vout, n, begin_bit, end_bit, descending, stream);
+  return radix_sort<unsigned long long>(tmp, bytes, kin, kout, vin, vout, n, begin_bit, end_bit, order, stream);
 }
 
 // The sum of 4- or 8-byte integers: a total per block, then their sum.

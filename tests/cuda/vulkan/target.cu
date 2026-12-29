@@ -60,10 +60,13 @@ __global__ void look_up_changed(Table t, int n) {
 }
 
 // A Float64 square root, to the nearest value at both ends of the range too (Vulkan promises a float's precision).
+// NFCXX_NO_DOUBLE: for a device without double (tests/cuda/metal).
+#ifndef NFCXX_NO_DOUBLE
 __global__ void roots(const double *in, double *out) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   out[i] = sqrt(in[i]);
 }
+#endif
 
 // Work for some milliseconds, and a word for the host to watch.
 __global__ void churn(unsigned *p, int rounds) {
@@ -188,6 +191,7 @@ int main() {
       check(changed ? "a long argument that is changed" : "a long argument", wrong);
     }
   }
+#ifndef NFCXX_NO_DOUBLE
   {
     std::vector<double> in(N);
     unsigned long long s = 1;
@@ -204,6 +208,7 @@ int main() {
     for (unsigned i = 0; i < N; i++) wrong += !(r[i] == std::sqrt(in[i]) || (r[i] != r[i] && !(in[i] >= 0.0)));
     check("Float64 square roots", wrong);
   }
+#endif
   {
     int *p = up(std::vector<int>(64));
     const cudaError_t e = from_host((const void *)put, p, 7), none = from_host((const void *)main, p, 1);
