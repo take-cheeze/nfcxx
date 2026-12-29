@@ -340,6 +340,34 @@ static a_boolean g_body_mutates_this = FALSE;
 static a_type_ptr g_curr_owner_class = NULL;
 static a_routine_ptr g_curr_routine = NULL;
 static std::vector<a_variable_ptr> *g_local_vars = NULL;
+static an_expr_node_ptr tidy_as_written(an_expr_node_ptr e);
+
+/* An integer quotient that flows into `e` through parentheses and arithmetic. */
+static an_expr_node_ptr tidy_int_division(an_expr_node_ptr e, int depth) {
+  e = tidy_as_written(e);
+  if (e == NULL || e->kind != enk_operation || depth > 8) return NULL;
+  const an_expr_operator_kind k = e->variant.operation.kind;
+  an_expr_node_ptr o = e->variant.operation.operands;
+  if (k == eok_divide) return e;
+  if (k != eok_parens && k != eok_multiply && k != eok_add && k != eok_subtract && k != eok_negate) return NULL;
+  for (; o != NULL; o = o->next) {
+    if (an_expr_node_ptr d = tidy_int_division(o, depth + 1)) return d;
+  }
+  return NULL;
+}
+
+/* At the start of the quotient, or where its conversion was when that is in
+   another file. */
+static void tidy_report_int_division(an_expr_node_ptr d, a_line_number line, uint32_t col) {
+  a_line_number dline = 0;
+  if (d->expr_range.start.seq != 0 && tidy_in_primary(&d->expr_range.start, &dline)) {
+    line = dline;
+    col = (uint32_t)d->expr_range.start.column;
+  }
+  push_sem_diag(EDG_SEM_INTEGER_DIVISION, "bugprone-integer-division", (uint32_t)line, col,
+                "result of integer division used in a floating point context; possible loss of precision", NULL);
+}
+
 static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top);
 static void tidy_check_stmt(a_statement_ptr stmt);
 static void tidy_check_local_types(a_scope_ptr scope);
@@ -1891,6 +1919,12 @@ static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
         n_in_prim = TRUE;
         ncol = (uint32_t)ops->expr_range.start.column;
       }
+      /* A written cast to a floating type does not bring the fraction back. */
+      if (!is_implicit && op == eok_cast && expr->type != NULL && ops->type != NULL &&
+          skip_typerefs(expr->type)->kind == tk_float && skip_typerefs(ops->type)->kind == tk_integer &&
+          n_in_prim && tidy_int_division(ops, 0) != NULL) {
+        tidy_report_int_division(tidy_int_division(ops, 0), nline, ncol);
+      }
       if (is_implicit && n_in_prim) {
         a_type_ptr dst = skip_typerefs(expr->type);
         a_type_ptr src = skip_typerefs(ops->type);
@@ -1919,12 +1953,8 @@ static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
             }
           }
           /* bugprone-integer-division: int / int implicitly converted to float/double */
-          if (dst->kind == tk_float && src->kind == tk_integer &&
-              ops->kind == enk_operation && ops->variant.operation.kind == eok_divide) {
-            push_sem_diag(EDG_SEM_INTEGER_DIVISION, "bugprone-integer-division",
-                          (uint32_t)nline, ncol,
-                          "result of integer division used in a floating point context; possible loss of precision",
-                          NULL);
+          if (dst->kind == tk_float && src->kind == tk_integer && tidy_int_division(ops, 0) != NULL) {
+            tidy_report_int_division(tidy_int_division(ops, 0), nline, ncol);
           }
           /* bugprone-implicit-widening-of-multiplication-result */
           if (dst->kind == tk_integer && !dst->variant.integer.bool_type &&
@@ -2251,6 +2281,7 @@ static void tidy_check_loop(a_statement_ptr s) {
   tidy_named_variables(s->expr, vars);
   if (vars.empty()) return;
   for (a_variable_ptr v : vars) {
+    if ((f_get_type_qualifiers(v->type, TRUE) & TQ_VOLATILE) != 0) return;
     a_type_ptr t = skip_typerefs(v->type);
     if (t->kind == tk_pointer && t->variant.pointer.is_reference) return;
     /* A global may be changed by anything that is called. */

@@ -2006,21 +2006,43 @@ void check_wave3_rules(const SourceBuffer &buf,
       }
     }
 
-    /* 10. bugprone-not-null-terminated-result: `memcpy(dst, src, strlen(src))` */
-    if (do_not_null && (t.is_id("memcpy") || t.is_id("strncpy")) && i + 1 < n &&
-        toks[i + 1].kind == EDG_TOK_LPAREN) {
+    /* 10. bugprone-not-null-terminated-result: `memcpy(dst, src, strlen(src))`,
+       and the lengths of `memchr` and `strncmp` off by the terminator. */
+    if (do_not_null && (t.is_id("memcpy") || t.is_id("memmove") || t.is_id("memchr") || t.is_id("strncmp")) &&
+        i + 1 < n && toks[i + 1].kind == EDG_TOK_LPAREN) {
       size_t rp = find_matching(toks, i + 1);
-      if (rp != std::string::npos) {
-        for (size_t k = i + 2; k + 2 < rp; ++k) {
-          if (toks[k].is_id("strlen") && toks[k + 1].kind == EDG_TOK_LPAREN) {
-            size_t srp = find_matching(toks, k + 1);
-            if (srp != std::string::npos && srp + 1 == rp) {
-              out.push_back({buf.path, t.line, t.col, "bugprone-not-null-terminated-result",
-                             "the result from calling '" + t.text + "' is not null-terminated",
-                             {}, false});
-            }
-            break;
-          }
+      /* The third argument. */
+      size_t third = 0;
+      for (size_t k = i + 2, commas = 0; rp != std::string::npos && k < rp; ++k) {
+        if (toks[k].kind == EDG_TOK_LPAREN) {
+          k = find_matching(toks, k);
+          if (k == std::string::npos) break;
+        } else if (toks[k].kind == EDG_TOK_COMMA && ++commas == 2) {
+          third = k + 1;
+          break;
+        }
+      }
+      if (third != 0 && third + 1 < rp && toks[third].is_id("strlen") && toks[third + 1].kind == EDG_TOK_LPAREN) {
+        const size_t srp = find_matching(toks, third + 1);
+        const bool whole = srp != std::string::npos && srp + 1 == rp;
+        const bool plus_one = srp != std::string::npos && srp + 3 == rp && toks[srp + 1].kind == EDG_TOK_PLUS &&
+                              toks[srp + 2].text == "1";
+        const bool minus_one = srp != std::string::npos && srp + 3 == rp && toks[srp + 1].text == "-" &&
+                               toks[srp + 2].text == "1";
+        const Tok *at = nullptr;
+        std::string message;
+        if ((t.is_id("memcpy") || t.is_id("memmove")) && (whole || minus_one)) {
+          at = &t;
+          message = "the result from calling '" + t.text + "' is not null-terminated";
+        } else if (t.is_id("memchr") && whole) {
+          at = &toks[third];
+          message = "the length is too short to include the null terminator";
+        } else if (t.is_id("strncmp") && plus_one) {
+          at = &toks[third];
+          message = "comparison length is too long and might lead to a buffer overflow";
+        }
+        if (at != nullptr) {
+          out.push_back({buf.path, at->line, at->col, "bugprone-not-null-terminated-result", message, {}, false});
         }
       }
     }

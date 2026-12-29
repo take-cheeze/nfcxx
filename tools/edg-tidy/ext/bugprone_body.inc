@@ -101,6 +101,8 @@ static void check_widening(an_expr_node_ptr e) {
   if (int_width(w->type) <= int_width(in->type)) return;
   if (!(is_op(in, eok_add) || is_op(in, eok_multiply) || is_op(in, eok_shiftl))) return;
   if (calc_width(in, 0) <= int_width(in->type)) return;
+  /* Converted straight back, the cast is not what the value is widened by. */
+  if (e->type != NULL && is_plain_int(e->type) && int_width(e->type) <= int_width(in->type)) return;
   report(w, "bugprone-misplaced-widening-cast",
          "either cast from " + quoted(in->type) + " to " + quoted(w->type) +
              " is ineffective, or there is loss of precision before the conversion");
@@ -517,6 +519,13 @@ static void check_optional_init(a_dynamic_init_ptr d) {
       e = operands(e);
     } else {
       break;
+    }
+  }
+  if (callee_of(strip(e)) != NULL && in_std(&callee_of(strip(e))->source_corresp) &&
+      strcmp(name_of(&callee_of(strip(e))->source_corresp), "move") == 0) {
+    e = args_of(strip(e));
+    for (int guard = 0; e != NULL && guard < 4 && (is_op(e, eok_reference_to) || is_op(e, eok_lvalue_adjust)); ++guard) {
+      e = operands(e);
     }
   }
   a_type_ptr from = optional_unwrap(e);

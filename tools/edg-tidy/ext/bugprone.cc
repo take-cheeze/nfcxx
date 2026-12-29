@@ -295,8 +295,17 @@ void moves_of(const TokenPass &pass, size_t open, size_t close, const std::strin
       }
       continue;
     }
-    if (is(t, i, "std") && is(t, i + 1, "::") && is(t, i + 2, "move") && is(t, i + 3, "(") &&
-        i + 5 < t.size() && t[i + 4].text == name && is(t, i + 5, ")")) {
+    /* `move(x)` after `using std::move;` or `using namespace std;` too. */
+    bool bare = false;
+    if (is(t, i, "move") && is(t, i + 1, "(") && i > 0 && !is(t, i - 1, "::") && !is(t, i - 1, ".") &&
+        !is(t, i - 1, "->") && i + 3 < t.size() && t[i + 2].text == name && is(t, i + 3, ")")) {
+      for (size_t u = 0; u + 3 < i && !bare; ++u) {
+        bare = is(t, u, "using") && ((is(t, u + 1, "std") && is(t, u + 2, "::") && is(t, u + 3, "move")) ||
+                                     (is(t, u + 1, "namespace") && is(t, u + 2, "std")));
+      }
+    }
+    if (bare || (is(t, i, "std") && is(t, i + 1, "::") && is(t, i + 2, "move") && is(t, i + 3, "(") &&
+                 i + 5 < t.size() && t[i + 4].text == name && is(t, i + 5, ")"))) {
       pass.report(t[i], "bugprone-move-forwarding-reference",
                   "forwarding reference passed to std::move(), which may unexpectedly cause "
                   "lvalues to be moved; use std::forward() instead");
