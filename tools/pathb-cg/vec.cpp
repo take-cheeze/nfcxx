@@ -153,6 +153,7 @@ struct Vectorizer {
   int64_t step = 1;
   int nb = 4;              // the bytes of a w lane
   int vs = 16, vf = 4;     // the bytes of a vector, its lanes
+  bool zmm = false;        // those of 8 bytes are of 64 (and vf twice as many)
   int dir = 1;             // -1: the last iteration of a vector is in its first lane
   Ref first = 0;           // the induction that the loop's test is of
   Ref from = 0, bound = 0;
@@ -1174,6 +1175,7 @@ struct Vectorizer {
   // Can it be done with vectors of SIZE bytes?
   bool plan(int size) {
     vs = std::min(size, 32);
+    zmm = size == 64;
     pairs.clear();
     int most = nb;
     bool forward = false, fp = false;
@@ -1933,7 +1935,7 @@ struct Vectorizer {
     for (const Ins &i : f.blk[H].ins) l = l ? l : i.loc;
     auto line = [&](int32_t x) { return "line " + std::to_string(f.locs[(size_t)x].first); };
     s = "pathb-cg: " + f.name + ": " + (l ? line(l) + ": " : "");
-    if (ok) s += "loop vectorized: " + std::to_string(vf) + " elements in " + std::to_string(holds(8) == Z ? 64 : vs) + " bytes\n";
+    if (ok) s += "loop vectorized: " + std::to_string(vf) + " elements in " + std::to_string(zmm ? 64 : vs) + " bytes\n";
     else s += std::string("loop not vectorized: ") + (why ? why : "a loop of a form that is not looked at") + (whyloc && whyloc != l ? " (" + line(whyloc) + ")" : "") + "\n";
     fputs(s.c_str(), stderr);
   }
