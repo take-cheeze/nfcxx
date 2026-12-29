@@ -406,7 +406,8 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
       while (s < at && isspace((unsigned char)buf.text[s])) ++s;
       d.col -= static_cast<uint32_t>(at - s);
     }
-    if (d.check == "readability-implicit-bool-conversion" && sd.entity_name && sd.entity_name[0] == '(') {
+    if (d.check == "readability-implicit-bool-conversion" && sd.entity_name && sd.entity_name[0] == '(' &&
+        buf.text[at] != '(') {
       size_t p = at;
       while (p > 0 && isspace((unsigned char)buf.text[p - 1])) --p;
       if (p > 0 && buf.text[p - 1] == '(') {
@@ -423,11 +424,6 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
           (!word.empty() && std::regex_search(buf.text, std::regex("#[ \\t]*define[ \\t]+" + word + "\\b")))) {
         continue;
       }
-    }
-    if (d.check == "readability-math-missing-parentheses") {
-      size_t p = at;
-      while (p > 0 && isspace((unsigned char)buf.text[p - 1])) --p;
-      if (p > 0 && buf.text[p - 1] == '(') continue;
     }
     if (d.check == "modernize-use-trailing-return-type" && buf.text[at] == '[') {
       const size_t body = code.find('{', at);
@@ -486,7 +482,7 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
       continue;
     }
     /* What a system macro such as WIFEXITED expands to is not reported. */
-    if (d.check == "hicpp-signed-bitwise" &&
+    if ((d.check == "hicpp-signed-bitwise" || d.check == "bugprone-signed-bitwise") &&
         std::regex_search(code.substr(at, 40), std::regex("^[A-Z][A-Z_0-9]{2,}\\s*\\("))) {
       continue;
     }

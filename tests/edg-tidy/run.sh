@@ -572,7 +572,7 @@ void wave2_fn(int *p, std::unique_ptr<int> up, std::vector<std::string> &vec, st
   (void)cmp;
   int *np = new int(3);
   int sc = static_cast<int>(3.5);
-  (void)np; (void)sc;
+  (void)np; (void)sc; long long wide = static_cast<long long>(sc); (void)wide;
   auto u1 = std::unique_ptr<int>(new int(1));
   auto s1 = std::shared_ptr<int>(new int(2));
   (void)u1; (void)s1;

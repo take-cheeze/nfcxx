@@ -563,14 +563,26 @@ static void core_implicit_bool(an_expr_node_ptr e) {
     if (owner != NULL && owner->is_lambda_closure_class) return;
   }
   a_source_position pos = e->expr_range.start;
-  if (pos.seq == 0) pos = a->expr_range.start;
+  /* A returned reference is dereferenced by a node with no position. */
+  for (an_expr_node_ptr in = a; pos.seq == 0 && in != NULL;) {
+    pos = in->expr_range.start;
+    if (in->kind != enk_operation) break;
+    const an_expr_operator_kind k = in->variant.operation.kind;
+    an_expr_node_ptr first = in->variant.operation.operands;
+    /* A call is spelled from its object, an implicit `this->m` from the member. */
+    in = first != NULL && (k == eok_call || k == eok_dot_member_call || k == eok_points_to_member_call ||
+                           (k == eok_points_to_field && first->expr_range.start.seq == 0))
+             ? first->next
+             : first;
+  }
   if (pos.seq == 0) return;
 #if RECORD_MACRO_INVOCATIONS
   if (pos.macro_context != 0) return; /* clang-tidy leaves what a macro wrote or was given */
 #endif
-  /* A parenthesized operand begins at its `(`, as clang has it. */
+  /* A parenthesized conversion begins at its `(`, as clang has it; tier2
+     does the same for a parenthesized operand. */
   a_line_number line = 0;
-  if ((a->is_parenthesized || e->is_parenthesized) && tidy_in_primary(&pos, &line) &&
+  if (!a->is_parenthesized && e->is_parenthesized && tidy_in_primary(&pos, &line) &&
       (size_t)line <= g_line_starts.size() && line > 0) {
     const size_t start = g_line_starts[line - 1];
     size_t i = start + g_columns.byte_col((uint32_t)line, (uint32_t)pos.column) - 1;
@@ -580,7 +592,6 @@ static void core_implicit_bool(an_expr_node_ptr e) {
   }
   std::string msg = "implicit conversion ";
   msg += to_bool ? tidy_quoted_type(a->type) + " -> 'bool'" : "'bool' -> " + tidy_quoted_type(e->type);
-  /* tier2 moves a parenthesized operand's report to its `(`. */
   tidy_report(&pos, "readability-implicit-bool-conversion", msg.c_str(),
               a->is_parenthesized ? "(" : NULL);
 }

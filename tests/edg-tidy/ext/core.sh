@@ -904,3 +904,16 @@ printf '#ifndef LLVM_ADT_GOOD_H\n#define LLVM_ADT_GOOD_H\n#endif // LLVM_ADT_GOO
 core_case llvm-header-guard "$TMP/core/llvm/include/llvm/ADT/no.h" "" "1:1"
 core_case llvm-header-guard "$TMP/core/llvm/include/llvm/ADT/wrong.h" "" "1:9 3:2"
 core_case llvm-header-guard "$TMP/core/llvm/include/llvm/ADT/good.h" "" ""
+
+# Union members: anonymous aggregates count through `->` too, named unions only through `.`.
+cat > "$TMP/union_access.cpp" <<'UEOF'
+union U { int i; float f; };
+struct S { union { int a; float b; }; int k; };
+struct Anon { union { int q; struct { int lo, hi; }; }; int f() { return q + this->hi; } };
+int g(U u, U *p, S *s, Anon *a) { return u.i + p->i + (*p).i + s->a + s->k + a->lo; }
+UEOF
+out=$("$BIN" --semantic --checks='-*,cppcoreguidelines-pro-type-union-access' "$TMP/union_access.cpp" -- -std=c++17)
+for at in 3:74 3:84 4:44 4:60 4:67 4:81; do
+  assert_contains "union access $at" "$out" "union_access.cpp:$at:"
+done
+assert_eq "union access count" "6" "$(grep -c 'union-access' <<<"$out")"

@@ -1045,14 +1045,6 @@ static an_expr_node_ptr tidy_as_written(an_expr_node_ptr e) {
   return e;
 }
 
-static a_boolean tidy_is_signed_int(a_type_ptr t) {
-  if (t == NULL) return FALSE;
-  t = skip_typerefs(t);
-  return t->kind == tk_integer && !t->variant.integer.bool_type &&
-         !t->variant.integer.enum_type &&
-         int_kind_is_signed[(int)t->variant.integer.int_kind];
-}
-
 static a_boolean tidy_is_std_exception(a_type_ptr t) {
   if (t == NULL) return FALSE;
   t = skip_typerefs(t);
@@ -1110,12 +1102,20 @@ static void tidy_check_wave6_operation(an_expr_node_ptr expr) {
     }
   }
 
-  if (op == eok_dot_field || op == eok_points_to_field) {
-    a_type_ptr obj = first;
-    if (op == eok_points_to_field && obj && obj->kind == tk_pointer) {
-      obj = skip_typerefs(obj->variant.pointer.type);
+  if ((op == eok_dot_field || op == eok_points_to_field) && ops->next != NULL &&
+      ops->next->kind == enk_field && ops->next->position.seq != 0) {
+    /* clang spells a member of an anonymous union as two accesses, the second
+       on an object of union type however the first was written. A named union
+       counts only through `.`: through `->` the object is a pointer. */
+    a_type_ptr cls = skip_typerefs(parent_class_of(ops->next->variant.field.ptr));
+    a_boolean through_union = op == eok_dot_field && cls->kind == tk_union;
+    while (cls->source_corresp.is_class_member &&
+           (class_type_supp(cls)->anonymous_union_kind == auk_field ||
+            cls->variant.class_struct_union.is_nonstd_anonymous_union_type)) {
+      if (cls->kind == tk_union) through_union = TRUE;
+      cls = skip_typerefs(parent_class_of(cls));
     }
-    if (obj && obj->kind == tk_union && ops->next != NULL) {
+    if (through_union) {
       tidy_report(&ops->next->expr_range.start, "cppcoreguidelines-pro-type-union-access",
                   "do not access members of unions; consider using (boost::)variant instead");
     }
@@ -1146,22 +1146,6 @@ static void tidy_check_wave6_operation(an_expr_node_ptr expr) {
       }
     } else {
       tidy_report(&expr->expr_range.start, "cppcoreguidelines-pro-bounds-pointer-arithmetic", arith);
-    }
-  }
-
-  const a_boolean unary_bit = op == eok_complement;
-  if (unary_bit || op == eok_and || op == eok_or || op == eok_xor || op == eok_shiftl ||
-      op == eok_shiftr || op == eok_and_assign || op == eok_or_assign ||
-      op == eok_xor_assign || op == eok_shiftl_assign || op == eok_shiftr_assign) {
-    for (an_expr_node_ptr o = ops; o != NULL; o = o->next) {
-      an_expr_node_ptr w = tidy_as_written(o);
-      if (w != NULL && tidy_is_signed_int(w->type)) {
-        a_source_position at = o->expr_range.start;
-        tidy_report(&at, "hicpp-signed-bitwise",
-                    unary_bit ? "use of a signed integer operand with a unary bitwise operator"
-                              : "use of a signed integer operand with a binary bitwise operator");
-        break;
-      }
     }
   }
 
@@ -1356,44 +1340,10 @@ static void tidy_check_wave6_ctor(a_routine_ptr rout, a_type_ptr owner, a_scope_
 
 /* ---- Wave 7 ---- */
 
-static int tidy_precedence(an_expr_operator_kind op) {
-  switch (op) {
-    case eok_multiply: case eok_divide: case eok_remainder: return 10;
-    case eok_add: case eok_subtract: case eok_padd: case eok_psubtract: return 9;
-    case eok_shiftl: case eok_shiftr: return 8;
-    case eok_and: return 5;
-    case eok_xor: return 4;
-    case eok_or: return 3;
-    default: return 0;
-  }
-}
-
 static void tidy_check_wave7_operation(an_expr_node_ptr expr) {
   const an_expr_operator_kind op = expr->variant.operation.kind;
   an_expr_node_ptr ops = expr->variant.operation.operands;
   if (ops == NULL) return;
-  const int prec = tidy_precedence(op);
-  for (an_expr_node_ptr o = ops; prec != 0 && o != NULL; o = o->next) {
-    an_expr_node_ptr w = tidy_as_written(o);
-    if (w == NULL || w->kind != enk_operation) continue;
-    if (tidy_precedence(w->variant.operation.kind) <= prec) continue;
-    const an_expr_operator_kind inner = w->variant.operation.kind;
-    const char *mine = op == eok_multiply ? "*" : op == eok_add || op == eok_padd ? "+"
-                       : op == eok_subtract || op == eok_psubtract ? "-" : op == eok_shiftl ? "<<"
-                       : op == eok_shiftr ? ">>" : op == eok_and ? "&" : op == eok_xor ? "^" : "|";
-    const char *theirs = inner == eok_multiply ? "*" : inner == eok_divide ? "/"
-                         : inner == eok_remainder ? "%" : inner == eok_add || inner == eok_padd ? "+"
-                         : inner == eok_subtract || inner == eok_psubtract ? "-"
-                         : inner == eok_shiftl ? "<<" : inner == eok_shiftr ? ">>"
-                         : inner == eok_and ? "&" : "^";
-    char msg[160];
-    snprintf(msg, sizeof(msg),
-             "'%s' has higher precedence than '%s'; add parentheses to explicitly specify the order of operations",
-             theirs, mine);
-    /* tier2_checks.cc drops it where the source has the parentheses. */
-    tidy_report(&w->expr_range.start, "readability-math-missing-parentheses", msg);
-  }
-
   if ((op == eok_lt || op == eok_gt || op == eok_le || op == eok_ge || op == eok_eq || op == eok_ne) &&
       ops->next != NULL) {
     int sides = 0;
@@ -1716,6 +1666,7 @@ static void tidy_ctor_hooks(a_dynamic_init_ptr d) {
 #include "ext/remaining.inc"
 #include "ext/flow.inc"
 #include "ext/audit1.inc"
+#include "ext/expr.inc"
 
 /* Whether the floating constant is a whole number `dst` holds. */
 static a_boolean tidy_fits_integer(a_constant_ptr c, a_type_ptr src, a_type_ptr dst) {

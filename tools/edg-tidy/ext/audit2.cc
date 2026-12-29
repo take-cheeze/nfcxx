@@ -927,7 +927,7 @@ void redundant_casting(const TokenPass &pass, const Decls &decls) {
 
 /* ---- readability-qualified-auto ---- */
 void qualified_auto(const TokenPass &pass, const Decls &decls) {
-  if (!pass.is_cpp) return;
+  if (!pass.is_cpp || edg_tidy_semantic_run) return; /* ext/expr.inc has the types */
   const char *check = pass.filter.is_enabled("readability-qualified-auto") ? "readability-qualified-auto" : nullptr;
   if (!check && pass.filter.is_enabled("llvm-qualified-auto")) check = "readability-qualified-auto";
   if (!check) return;
