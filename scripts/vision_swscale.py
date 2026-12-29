@@ -93,8 +93,8 @@ def _coefficient(kind, d, inc, fone, p0, p1):
     return int(_spline(1.0, 0.0, p, -p - 1.0, f) * fone)
 
 
-def init_filter(inc, src, dst, align, one, kind, params, src_pos, dst_pos, bitexact):
-    """(first pixel, weights) for each pixel of the result."""
+def init_filter(inc, src, dst, align, one, kind, params, src_pos, dst_pos, bitexact, vec=None):
+    """(first pixel, weights) for each pixel of the result. vec: a filter of the source (SwsFilter), which the weights are convolved with."""
     fone = 1 << (54 - min((src // dst).bit_length() - 1 if src // dst else 0, 8))
     p0, p1 = params
     if abs(inc - 0x10000) < 10 and src_pos == dst_pos:
@@ -127,6 +127,17 @@ def init_filter(inc, src, dst, align, one, kind, params, src_pos, dst_pos, bitex
                 row.append(known[d])
             rows.append(row)
             x += 2 * inc
+    if vec is not None:
+        size = len(rows[0])
+        at = [p + (size - 1) // 2 - (size + len(vec) - 2) // 2 for p in at]
+        wide = []
+        for row in rows:
+            got = [0] * (size + len(vec) - 1)
+            for k, c in enumerate(vec):
+                for j, f in enumerate(row):
+                    got[k + j] = int(float(got[k + j]) + c * float(f))  # int64_t += double
+            wide.append(got)
+        rows = wide
     size, least = len(rows[0]), 0
     for i in range(dst - 1, -1, -1):  # near zeros go
         row, cut, few = rows[i], 0, size
@@ -176,6 +187,25 @@ def init_filter(inc, src, dst, align, one, kind, params, src_pos, dst_pos, bitex
             error = v - q * total
         out.append(whole)
     return at, out
+
+
+def blurred(g, v, vec):
+    """A gray plane scaled to its own size with the source filter `vec` in both directions, with flags=bicubic or point: rows in 15
+    bits, then columns as scale() does them (the last two rows in C)."""
+    at, k = init_filter(1 << 16, v.w, v.w, 4, 1 << 14, "bicubic", (None, None), 128, 128, False, vec)
+    across = g.clamp(g.shr(g.fir(v, 3, [[p + j for j in range(len(k[0]))] for p in at], k), 7), -2 ** 31, 32767)
+    at, k = init_filter(1 << 16, v.h, v.h, 2, 1 << 12, "bicubic", (None, None), 128, 128, False, vec)
+    at = [[p + j for j in range(len(k[0]))] for p in at]
+    n = len(k[0])
+    if n == 1:
+        return g.clamp(g.shr(g.add(g.pick(across, 2, [min(p[0], across.h - 1) for p in at]), 64), 7))
+    cut = max(v.h - 2, 0)
+    parts = []
+    if cut:
+        parts.append(g.clamp(g.shr(g.fir(across, 2, at[:cut], k[:cut], (64 + 8 * (n - 1)) >> 4, each=16), 3)))
+    if cut < v.h:
+        parts.append(g.clamp(g.shr(g.fir(across, 2, at[cut:], k[cut:], 64 << 12), 19)))
+    return parts[0] if len(parts) == 1 else g.stack(*parts)
 
 
 # --- One conversion
