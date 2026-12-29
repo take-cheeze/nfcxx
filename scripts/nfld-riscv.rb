@@ -228,6 +228,12 @@ module Nfld
         elsif @pic && type != 23 && moves?(sym) then not_pic(obj, s, sym, type)
         end
       when 29 then not_pic(obj, s, sym, type) if @shared || dyn # (local exec)
+      when 62 # TLSDESC_HI20: local exec here, or initial exec for a library's variable
+        if @shared
+          raise Unsupported, "riscv64: TLS descriptors in a shared library are not supported (compile without -mtls-dialect=desc)"
+        end
+        need_gottp(sym) if dyn
+      when 63, 64, 65 then nil # (they follow the TLSDESC_HI20 that they name)
       when 24, 25, 27, 28, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 43, 51, 52, 53, 54, 55, 56, 57, 60, 61 then nil
       else raise Unsupported, "RISC-V relocation type #{type} against #{sym.name || "a local symbol"} is not supported"
       end
@@ -274,7 +280,7 @@ module Nfld
       i = 0
       while i < rels.size
         type = rels[i + 1] & 0xffffffff
-        pairs[rels[i]] = i if type == 20 || type == 21 || type == 22 || type == 23 || type == 60
+        pairs[rels[i]] = i if type == 20 || type == 21 || type == 22 || type == 23 || type == 60 || type == 62
         i += 3
       end
       @riscv_paired = s
@@ -333,6 +339,7 @@ module Nfld
         v = riscv_reach(sym, addend, place, 0x800, s, type)
         riscv_half(out, at, 0xe003, (v >> 11 & 1) << 12 | (v >> 4 & 1) << 11 | (v >> 8 & 3) << 9 | (v >> 10 & 1) << 8 |
                                     (v >> 6 & 1) << 7 | (v >> 7 & 1) << 6 | (v >> 1 & 7) << 3 | (v >> 5 & 1) << 2)
+      when 62, 63, 64, 65 then riscv_tlsdesc(out, at, type, sym, addend, place, s)
       when 52, 53 # SUB6, SET6: the low six bits of a byte
         old = out.getbyte(at)
         v = address(sym) + addend
@@ -349,6 +356,37 @@ module Nfld
         riscv_uleb(out, at, address(obj.symbol(@riscv_rels[k + 1] >> 32)) + @riscv_rels[k + 2] - address(sym) - addend)
       else
         raise Unsupported, "#{obj.name}(#{s.name}): RISC-V relocation type #{type} is not supported"
+      end
+    end
+
+    # A TLS descriptor's sequence in a program: auipc (HI20), a load (LOAD_LO12), an addi (ADD_LO12) and the call (CALL),
+    # the last three naming the auipc's label. It leaves in a0 the variable's place from the thread pointer:
+    # local exec     nop, nop, lui a0, %tprel_hi,  addi a0, a0, %tprel_lo
+    # initial exec   auipc, ld of the GOT slot, nop,  addi a0, (the call's register), 0
+    def riscv_tlsdesc(out, at, type, sym, addend, place, s)
+      if type == 62
+        if sym.gottp < 0 then riscv_put(out, at, 4, 0x13)
+        else riscv_u(out, at, got_slot(sym.gottp) + addend - place)
+        end
+        return
+      end
+      k = sym.section.equal?(s) ? riscv_pairs(s)[sym.value] : nil
+      raise Error, "#{s.obj.name}(#{s.name}): a TLS descriptor's sequence without its %tlsdesc_hi" if k.nil?
+      hi = s.obj.symbol(@riscv_rels[k + 1] >> 32)
+      a = @riscv_rels[k + 2]
+      if hi.gottp < 0
+        v = tpoff(hi) + a
+        case type
+        when 63 then riscv_put(out, at, 4, 0x13)
+        when 64 then riscv_put(out, at, 4, 0x537 | (v + 0x800 >> 12 & 0xfffff) << 12) # lui a0
+        else riscv_put(out, at, 4, 0x50513 | (v & 0xfff) << 20) # addi a0, a0
+        end
+      else
+        case type
+        when 63 then riscv_i(out, at, got_slot(hi.gottp) + a - (s.addr + sym.value))
+        when 64 then riscv_put(out, at, 4, 0x13)
+        else riscv_put(out, at, 4, 0x513 | (riscv_get(out, at, 4) >> 15 & 31) << 15) # addi a0, rs1 of the jalr, 0
+        end
       end
     end
 

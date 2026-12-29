@@ -214,7 +214,11 @@ is an error.
 - An IFUNC gets a PLT entry and `R_RISCV_IRELATIVE`. `.riscv.attributes` is dropped.
 - Every PLT slot is filled when the program is loaded (no lazy binding, as with `-z now`, so no PLT header).
 - In a program that moves, the `auipc` for a weak name that nothing defines becomes a `lui` of 0, as GNU ld does.
-- `-r`, TLS descriptors and `-static-pie` (untested: the cross C library has no `rcrt1.o`) are not done.
+- TLS descriptors (`-mtls-dialect=desc`, clang) become local-exec in a program, initial-exec for a library's variable, without
+  cutting the instructions that are then no-operations. A shared library with them is left to another linker.
+- `-r` keeps the relocations, `R_RISCV_ALIGN` and `R_RISCV_RELAX` among them, for the last link, and fills the gaps in code
+  with no-operations. `--emit-relocs` keeps the `.L` labels that `%pcrel_lo` names.
+- `-static-pie` is untested: the cross C library has no `rcrt1.o`.
 
 `-z pack-relative-relocs` puts the relative relocations at even addresses in `.relr.dyn` (with the version
 `GLIBC_ABI_DT_RELR` needed of `libc.so`); a `libc.so` that does not define that version keeps them in `.rela.dyn`. The
@@ -222,7 +226,7 @@ encoding is per output section, so it needs no second layout. `--pack-dyn-relocs
 
 ## Relocations kept, unpaged and flat outputs
 
-`scripts/nfld-emit.rb`. `--emit-relocs` and `-n`/`-N` are x86-64 only; none of the three goes with `-r`.
+`scripts/nfld-emit.rb`. `--emit-relocs` and `-n`/`-N` are for x86-64 and riscv64; none of the three goes with `-r`.
 
 - `-q`, `--emit-relocs`: a `.rela` section for each output section with relocations, against the output's symbol table, which
   gets a symbol for each section. As GNU ld: a symbol the table does not have is its section's with the place in the addend,

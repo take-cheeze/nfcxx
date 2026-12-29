@@ -1796,7 +1796,6 @@ module Nfld
         @riscv = obj.machine == RISCV
         @machine = obj.machine
         @elf_flags = obj.elf_flags
-        raise Unsupported, "riscv64: -r is not supported" if @riscv && @o.relocatable
         return
       end
       raise Error, "#{obj.name}: an object for another machine than #{@objects[0].name}" if (obj.machine == 243) != @riscv
@@ -4113,7 +4112,8 @@ module Nfld
             sym = obj.symbol(i)
             if type == STT_FILE || (sym.kind >= WEAK && (sym.section.nil? || !sym.section.out.nil?))
               name = obj.symbol_name(i)
-              unless name.empty? || name.start_with?(".L") || dropped_name?(name)
+              # (RISC-V's %pcrel_lo names the label of its auipc: a relocation that is kept needs it)
+              unless name.empty? || (name.start_with?(".L") && !(@riscv && @o.emit_relocs)) || dropped_name?(name)
                 emit_symbol(sym, words.size / 6) if @o.emit_relocs
                 add_symbol(words, strtab, name, sym, w >> 32 & 255, 0)
               end
@@ -4365,7 +4365,7 @@ module Nfld
       place = Nfld.align(@at + @names.bytesize, 8)
       File.binwrite(@o.out, @heads, place)
       head = "\x7fELF\x02\x01\x01".b + (@gnu_abi ? "\x03".b : "\0".b) + "\0".b * 8 +
-             [1, @machine, 1, 0, 0, place, 0, 64, 0, 0, 64, count, count - 1].pack("vvVQ<Q<Q<Vvvvvvv")
+             [1, @machine, 1, 0, 0, place, @riscv ? @elf_flags : 0, 64, 0, 0, 64, count, count - 1].pack("vvVQ<Q<Q<Vvvvvvv")
       File.binwrite(@o.out, head, 0)
     end
 
@@ -4381,7 +4381,7 @@ module Nfld
     def contents(out)
       text = "".b
       out.inputs.each do |s|
-        text << "\0".b * (s.addr - text.bytesize) if s.addr > text.bytesize
+        text << gap(out, s.addr - text.bytesize) if s.addr > text.bytesize
         if s.records.nil?
           text << (s.obj.nil? ? s.data : s.obj.bytes(s))
         else
@@ -4389,6 +4389,13 @@ module Nfld
         end
       end
       text
+    end
+
+    # What is between two inputs: zeros, but no-operations in RISC-V's code, which is run into (a function's last instructions
+    # are not all jumps, and the next link's relaxation counts on instructions)
+    def gap(out, size)
+      return "\0".b * size unless @riscv && out.flags & SHF_EXEC != 0
+      (size % 4 == 2 ? "\x01\0".b : "".b) + "\x13\0\0\0".b * (size / 4)
     end
 
     # A record of .eh_frame, which says how far before it its CIE is
@@ -4433,8 +4440,8 @@ module Nfld
     options = parse(argv)
     raise Error, "no input files" if options.inputs.none? { |kind, _| kind == :file || kind == :lib }
     options.machine ||= machine_of(options)
-    if options.machine != X86_64 && (options.emit_relocs || options.magic)
-      raise Unsupported, "--emit-relocs, -n and -N: x86-64 only"
+    if options.machine == AARCH64 && (options.emit_relocs || options.magic)
+      raise Unsupported, "--emit-relocs, -n and -N: x86-64 and riscv64 only"
     end
     check_debug_file(options)
     linker_for(options).link

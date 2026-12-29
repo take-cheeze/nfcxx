@@ -177,9 +177,42 @@ for opt in -O0 -O2; do
   done
 done
 
+# -r: one object of several, which either linker then links; --emit-relocs; -N
+printf 'int helper(int);\nint big(int x) { return helper(x) + 1; }\n' > r1.c
+printf '#include <stdio.h>\nint big(int);\n__thread int t = 2;\nint helper(int x) { return x * t; }\nint main(void) { printf("%%d\\n", big(3)); return 0; }\n' > r2.c
+for opt in -O0 -O2; do
+  $cross-gcc $opt -g -ffunction-sections -c r1.c r2.c || bad "riscv: -r: compile"
+  $cross-gcc "${nfld[@]}" -nostdlib -static -r r1.o r2.o -o rr.o || bad "riscv $opt: -r"
+  same_riscv "of a -r object $opt" gcc rr.o
+  same_riscv "--emit-relocs $opt" gcc r1.o r2.o -Wl,-q
+done
+$cross-gcc "${nfld[@]}" -static -o q r1.o r2.o -Wl,-q && $cross-readelf -rW q > rels && grep -q "R_RISCV_PCREL_LO12_I .* \.L" rels && ok ||
+  bad "riscv: --emit-relocs: %pcrel_lo names its auipc's label"
+printf 'static int d = 3;\nvoid _start(void) { register long a7 __asm__("a7") = 93; register long a0 __asm__("a0") = d - 3;\n  __asm__ volatile("ecall" :: "r"(a7), "r"(a0)); for (;;); }\n' > fs.c
+$cross-gcc -O1 -ffreestanding -c fs.c
+for how in -n -N; do
+  $cross-gcc "${nfld[@]}" -nostdlib -static fs.o -o fs -Wl,$how && qemu-riscv64 ./fs && ok || bad "riscv: $how"
+done
+
+# TLS descriptors, which clang writes (gcc 13 does not): local exec in a program, initial exec for a library's variable
+tlsdesc="clang --target=$cross -mtls-dialect=desc -fPIC"
+printf '__thread int t; int f(void) { return t; }\n' > probe_tls.c
+if command -v clang > /dev/null && $tlsdesc -c probe_tls.c -o probe_tls.o 2> /dev/null; then
+  printf '#include <stdio.h>\n__thread int here = 7;\n__thread char wide[5000];\nstatic __thread long mine = 100;\nextern __thread int there;\nint bump(void);\nint main(void) { wide[4999] = 3; there += 1; mine += here; printf("%%d %%ld %%d %%d %%d\\n", here, mine, wide[4999], there, bump()); return 0; }\n' > ta.c
+  printf '__thread int there = 40;\nint bump(void) { return ++there; }\n' > tb.c
+  $cross-gcc -O2 -fPIC -c tb.c -o tbg.o && $cross-gcc -shared tbg.o -o libtb.so
+  echo "7 107 3 41 42" > want
+  for opt in -O0 -O2; do
+    $tlsdesc $opt -c ta.c -o ta.o && $tlsdesc $opt -c tb.c -o tb.o || bad "riscv: TLS descriptors: compile"
+    $cross-gcc "${nfld[@]}" -static ta.o tb.o -o s && qemu-riscv64 ./s > got && cmp -s want got && ok || bad "riscv $opt: TLS descriptors, local exec"
+    $cross-gcc "${nfld[@]}" ta.o libtb.so -o d -Wl,-rpath,'$ORIGIN' && run ./d > got && cmp -s want got && ok ||
+      bad "riscv $opt: TLS descriptors, initial exec"
+  done
+  leaves "TLS descriptors in a shared library are not supported" -shared tb.o
+fi
+
 # what it does not take is left to another linker
 $cross-gcc -c c.c -o c.o
-leaves "riscv64: -r is not supported" -r c.o
 echo 'int near = 1; int get(void) { return near; }' > np.c; $cross-gcc -O2 -fno-pic -c np.c
 refuses "needs an object compiled with -fPIC" -shared np.o
 gcc -c -o x86.o probe.c
