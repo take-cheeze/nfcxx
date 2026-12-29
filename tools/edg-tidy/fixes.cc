@@ -264,7 +264,156 @@ void unused_parameter(const Source &s, size_t i, const Diagnostic &d, Fixes &out
       if (j > 0 && s.is(j - 1, "namespace")) return;
     }
   }
+  /* A name the body still spells, unevaluated, has to stay. */
+  const size_t c = s.close(open);
+  const size_t body = c == npos ? npos : s.after_qualifiers(c);
+  const size_t end = s.is(body, "{") ? s.close(body) : npos;
+  for (size_t j = body; end != npos && j < end; ++j) {
+    if (s.is(j, q[0].c_str()) && !s.is(j - 1, ".") && !s.is(j - 1, "->") && !s.is(j - 1, "::")) return;
+  }
   out.push_back({s.begin(i), s.t[i].len, " /*" + q[0] + "*/"});
+}
+
+void return_void(const Source &s, size_t i, const Diagnostic &, Fixes &out) {
+  if (!s.is(i, "return") || i == 0) return;
+  size_t e = i + 1;
+  while (e < s.n && !s.is(e, ";")) {
+    e = s.is(e, "(") || s.is(e, "{") || s.is(e, "[") ? s.close(e) : e + 1;
+    if (e == npos) return;
+  }
+  if (e >= s.n || e == i + 1) return;
+  const size_t gap = s.begin(i + 1) - s.begin(i);
+  const bool in_block = s.is(i - 1, "{") || s.is(i - 1, ";") || s.is(i - 1, "}") || s.is(i - 1, ":");
+  if (!in_block) {
+    out.push_back({s.begin(i), 6, " {"});
+    out.push_back({s.end(e), 0, " return;\n}"});
+    return;
+  }
+  out.push_back({s.begin(i), gap, ""});
+  /* The last statement of the function needs no `return;`. */
+  size_t open = npos;
+  int depth = 0;
+  for (size_t j = i; j-- > 0 && open == npos;) {
+    if (s.is(j, "}")) ++depth;
+    else if (s.is(j, "{") && depth-- == 0) open = j;
+  }
+  const bool function = open != npos && open > 0 &&
+                        (s.is(open - 1, ")") || s.is(open - 1, "const") || s.is(open - 1, "noexcept") ||
+                         s.is(open - 1, "override") || s.is(open - 1, "void"));
+  size_t head = npos;
+  if (function && s.is(open - 1, ")")) {
+    int parens = 0;
+    for (size_t j = open; j-- > 0;) {
+      if (s.is(j, ")")) ++parens;
+      else if (s.is(j, "(") && --parens == 0) {
+        head = j;
+        break;
+      }
+    }
+  }
+  const bool statement = head != npos && head > 0 &&
+                         (s.is(head - 1, "if") || s.is(head - 1, "for") || s.is(head - 1, "while") ||
+                          s.is(head - 1, "switch") || s.is(head - 1, "constexpr"));
+  if (!(function && !statement && s.is(e + 1, "}"))) out.push_back({s.end(e), 0, " return;"});
+}
+
+void inconsistent_braces(const Source &s, size_t, const Diagnostic &d, Fixes &out) {
+  /* The position is just past the `)` or `else` that the body follows. */
+  const size_t at = s.buf.offset_of(d.line, d.col);
+  auto it = std::lower_bound(s.t.begin(), s.t.end(), at, [](const Tok &a, size_t o) { return a.offset < o; });
+  const size_t body = static_cast<size_t>(it - s.t.begin());
+  const size_t e = find_statement_end(s.t, body);
+  if (e == npos) return;
+  out.push_back({at, 0, " {"});
+  if (s.is(e + 1, "else")) {
+    out.push_back({s.begin(e + 1), 0, "} "});
+  } else {
+    out.push_back({closing_brace_position(s.buf.text, s.end(e), s.is(e, ";") || s.is(e, "}")), 0, "\n}"});
+  }
+}
+
+void trailing_comma(const Source &s, size_t, const Diagnostic &d, Fixes &out) {
+  if (d.message.find("should have") != npos) out.push_back({s.buf.offset_of(d.line, d.col), 0, ","});
+}
+
+void default_argument(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
+  if (!starts(d.message, "declaring ")) return;
+  size_t eq = npos;
+  for (size_t j = i; j < s.n && eq == npos; ++j) {
+    if (s.is(j, "=")) eq = j;
+    else if (s.is(j, "<") && s.angle(j) != npos) j = s.angle(j);
+    else if (s.is(j, ",") || s.is(j, ")") || s.is(j, ";")) return;
+  }
+  if (eq == npos || eq == 0) return;
+  for (size_t j = eq, depth = 0; j-- > 0 && !s.is(j, ";");) { /* a lambda's init-capture */
+    if (s.is(j, "]")) ++depth;
+    else if (s.is(j, "[") && depth-- == 0) return;
+  }
+  size_t e = eq + 1;
+  for (; e < s.n && !s.is(e, ",") && !s.is(e, ")") && !s.is(e, ";"); ++e) {
+    if (s.is(e, "(") || s.is(e, "{") || s.is(e, "[")) e = s.close(e);
+    else if (s.is(e, "<") && s.angle(e) != npos) e = s.angle(e);
+    if (e == npos) return;
+  }
+  if (e >= s.n || e == eq + 1) return;
+  out.push_back({s.end(eq - 1), s.end(e - 1) - s.end(eq - 1), ""});
+}
+
+/* `x.size() > 0`, `!x.length()`, `0 == x.size()`, `x == ""` -> `[!]x.empty()` */
+void size_empty(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
+  if (d.message.find("check for emptiness") == npos) return;
+  /* Reported at the container: a `!` or `0 !=` before it is part of the edit. */
+  if (i >= 2 && (s.is(i - 1, "==") || s.is(i - 1, "!=") || s.is(i - 1, "<") || s.is(i - 1, ">")) &&
+      s.t[i - 2].kind == EDG_TOK_NUMBER) {
+    i -= 2;
+  } else if (i > 0 && s.is(i - 1, "!")) {
+    --i;
+  }
+  const bool negated = s.is(i, "!");
+  if (negated) ++i;
+  const size_t left = s.unary_end(i);
+  if (left == npos) return;
+  size_t from = i, to = left, end = left;
+  std::string op, other;
+  if (!negated && (s.is(left + 1, "==") || s.is(left + 1, "!=") || s.is(left + 1, ">") || s.is(left + 1, "<") ||
+                   s.is(left + 1, ">=") || s.is(left + 1, "<="))) {
+    const size_t right = s.unary_end(left + 2);
+    if (right == npos) return;
+    op = s.text(left + 1);
+    end = right;
+    auto measured = [&](size_t e) { return e >= 3 && s.is(e, ")") && s.is(e - 1, "(") &&
+                                           (s.is(e - 2, "size") || s.is(e - 2, "length")); };
+    if (measured(right) && !measured(left)) {
+      from = left + 2;
+      to = right;
+      other = s.slice(i, left);
+      op = op == "<" ? ">" : op == ">" ? "<" : op == "<=" ? ">=" : op == ">=" ? "<=" : op;
+    } else {
+      other = s.slice(left + 2, right);
+    }
+  }
+  std::string object, member = ".";
+  if (to >= 3 && s.is(to, ")") && s.is(to - 1, "(") && (s.is(to - 2, "size") || s.is(to - 2, "length")) &&
+      (s.is(to - 3, ".") || s.is(to - 3, "->")) && to - 3 > from) {
+    object = s.slice(from, to - 4);
+    member = s.text(to - 3);
+  } else if (!op.empty() && (other == "\"\"" || ends(other, "{}") || ends(other, "()"))) {
+    object = s.slice(from, to);
+  } else {
+    return;
+  }
+  bool full; /* true where the expression says the container has elements */
+  if (op.empty()) full = !negated;
+  else if (op == "!=") full = true;
+  else if (op == "==") full = other == "1";
+  else if (op == ">") full = true;
+  else if (op == ">=") full = true;
+  else full = false;
+  if (op == "==" && other == "1") return;
+  const size_t start = negated ? i - 1 : i;
+  /* The token pass rewrites the call alone, which leaves the comparison. */
+  out.clear();
+  out.push_back({s.begin(start), s.end(end) - s.begin(start), (full ? "!" : "") + object + member + "empty()"});
 }
 
 void equals_default(const Source &s, size_t i, const Diagnostic &, Fixes &out) {
@@ -314,15 +463,15 @@ bool sole_declarator(const Source &s, size_t i) {
   /* A parameter: the commas around it separate other declarations. */
   for (size_t j = i; j-- > 0;) {
     const std::string &w = s.text(j);
-    if (w == ")" || w == "]" || w == "}" || w == ">") ++depth;
-    else if (w == "(" || w == "[" || w == "{" || w == "<") {
+    if (w == "{" || w == "}" || w == ";") break;
+    if (w == ")" || w == "]") {
+      ++depth;
+    } else if (w == "(" || w == "[") {
       if (depth == 0) {
         if (w == "(" && !(j > 0 && s.is(j - 1, "for"))) return true;
         break;
       }
       --depth;
-    } else if (depth == 0 && w == ";") {
-      break;
     }
   }
   depth = 0;
@@ -365,6 +514,10 @@ void const_correctness(const Source &s, size_t i, const Diagnostic &d, Fixes &ou
   const size_t at = named(s, i, q[0]);
   if (at == npos || at == 0 || !sole_declarator(s, at)) return;
   if (!(s.word(at - 1) || s.is(at - 1, "*") || s.is(at - 1, "&") || s.is(at - 1, "&&") || s.is(at - 1, ">"))) return;
+  /* Reported before the body: a parameter a macro declares. */
+  for (size_t k = i; k < at; ++k) {
+    if (s.is(k, "{")) return;
+  }
   /* `T (&name)(args)`: the edit would go inside the declarator's parentheses. */
   if (s.is(at + 1, ")") && s.is(at + 2, "(")) return;
   size_t j = at;
@@ -738,6 +891,11 @@ const Rule rules[] = {
     {"modernize-use-nodiscard", nodiscard},
     {"modernize-use-trailing-return-type", trailing_return},
     {"modernize-use-using", use_using},
+    {"fuchsia-default-arguments-declarations", default_argument},
+    {"readability-avoid-return-with-void-value", return_void},
+    {"readability-container-size-empty", size_empty},
+    {"readability-inconsistent-ifelse-braces", inconsistent_braces},
+    {"readability-trailing-comma", trailing_comma},
     {"performance-noexcept-move-constructor", noexcept_move},
     {"performance-unnecessary-value-param", value_param},
     {"readability-implicit-bool-conversion", implicit_bool},
@@ -749,7 +907,7 @@ const Rule rules[] = {
 }  // namespace
 
 bool wants_synthesized_fix(const std::string &check) {
-  return std::any_of(std::begin(rules), std::end(rules), [&](const Rule &r) { return check == r.check; });
+  return check == "misc-include-cleaner" || std::any_of(std::begin(rules), std::end(rules), [&](const Rule &r) { return check == r.check; });
 }
 
 void synthesize_fixes(const SourceBuffer &buf, const std::vector<Tok> &code, std::vector<Diagnostic> &diags) {
@@ -761,10 +919,25 @@ void synthesize_fixes(const SourceBuffer &buf, const std::vector<Tok> &code, std
   /* What these write is C++. */
   const bool c_file = ends(buf.path, ".c");
   for (Diagnostic &d : diags) {
-    if (!d.fixes.empty() || d.is_error) continue;
+    if (d.is_error) continue;
+    if (!d.fixes.empty() && d.check != "readability-container-size-empty") continue;
+    /* An unused include goes with its line. */
+    if (d.check == "misc-include-cleaner" && starts(d.message, "included header ")) {
+      const size_t at = buf.offset_of(d.line, 1);
+      const size_t eol = buf.text.find('\n', at);
+      /* <inttypes.h> hands on <stdint.h>, which the check does not see: kept. */
+      if (at < buf.text.size() && buf.text[at] == '#' && eol != npos && d.message.find("inttypes") == npos) {
+        d.fixes.push_back({at, eol + 1 - at, ""});
+      }
+    }
     for (const Rule &r : rules) {
       if (d.check != r.check) continue;
-      const size_t i = s.at(buf.offset_of(d.line, d.col));
+      size_t i = s.at(buf.offset_of(d.line, d.col));
+      /* Reported between tokens. */
+      if (i == npos && (d.check == "readability-trailing-comma" ||
+                        d.check == "readability-inconsistent-ifelse-braces")) {
+        i = 0;
+      }
       if (i != npos && !(c_file && (starts(r.check, "modernize-") || starts(r.check, "google-")))) {
         r.make(s, i, d, d.fixes);
       }

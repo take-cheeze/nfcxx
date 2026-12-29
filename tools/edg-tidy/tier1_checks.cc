@@ -261,6 +261,35 @@ namespace {
 /* Find the end index (inclusive) of a single statement starting at `start`. */
 }  // namespace
 
+/* Where clang-tidy puts the closing brace of a body whose last token ends at
+   `p`: after the trailing comments of its line, before what follows them.
+   `ended` says that token is the `;` or `}` of the statement. */
+size_t closing_brace_position(const std::string &s, size_t p, bool ended) {
+  const size_t n = s.size();
+  if (!ended) {
+    for (;;) {
+      while (p < n && std::isspace(static_cast<unsigned char>(s[p]))) ++p;
+      if (s.compare(p, 2, "//") == 0) p = std::min(s.find('\n', p), n);
+      else if (s.compare(p, 2, "/*") == 0) p = std::min(s.find("*/", p + 2), n - 2) + 2;
+      else break;
+    }
+    if (p < n && s[p] == ';') ++p;
+  }
+  for (;;) {
+    while (p < n && (s[p] == ' ' || s[p] == '\t' || s[p] == '\v' || s[p] == '\f')) ++p;
+    if (s.compare(p, 2, "//") == 0) {
+      p = std::min(s.find_first_of("\r\n", p), n);
+    } else if (s.compare(p, 2, "/*") == 0) {
+      const size_t e = s.find("*/", p + 2);
+      if (e == std::string::npos || s.find('\n', p) < e) break;
+      p = e + 2;
+    } else {
+      break;
+    }
+  }
+  return p;
+}
+
 size_t find_statement_end(const std::vector<Tok> &toks, size_t start) {
   if (start >= toks.size()) return std::string::npos;
   if (toks[start].kind == EDG_TOK_LBRACE) {
@@ -485,35 +514,6 @@ char macro_statement_shape(const std::string &body) {
     }
   }
   return 0;
-}
-
-/* Where clang-tidy puts the closing brace of a body whose last token ends at
-   `p`: after the trailing comments of its line, before what follows them.
-   `ended` says that token is the `;` or `}` of the statement. */
-size_t closing_brace_position(const std::string &s, size_t p, bool ended) {
-  const size_t n = s.size();
-  if (!ended) {
-    for (;;) {
-      while (p < n && std::isspace(static_cast<unsigned char>(s[p]))) ++p;
-      if (s.compare(p, 2, "//") == 0) p = std::min(s.find('\n', p), n);
-      else if (s.compare(p, 2, "/*") == 0) p = std::min(s.find("*/", p + 2), n - 2) + 2;
-      else break;
-    }
-    if (p < n && s[p] == ';') ++p;
-  }
-  for (;;) {
-    while (p < n && (s[p] == ' ' || s[p] == '\t' || s[p] == '\v' || s[p] == '\f')) ++p;
-    if (s.compare(p, 2, "//") == 0) {
-      p = std::min(s.find_first_of("\r\n", p), n);
-    } else if (s.compare(p, 2, "/*") == 0) {
-      const size_t e = s.find("*/", p + 2);
-      if (e == std::string::npos || s.find('\n', p) < e) break;
-      p = e + 2;
-    } else {
-      break;
-    }
-  }
-  return p;
 }
 
 void check_control_flow(const SourceBuffer &buf,

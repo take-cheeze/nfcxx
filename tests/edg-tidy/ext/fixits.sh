@@ -123,3 +123,36 @@ struct P { int *off; }; struct Q { int off; };
 void k(Q &q, int *off) { q.off = 0; *off = 0; }
 EOF
 assert_eq "use-nullptr leaves numbers alone" "$("$BIN" --fast --checks='-*,modernize-use-nullptr' "$TMP/fixnp.cc" -- -std=c++17 2>/dev/null | sed 's/^[^:]*:\([0-9]*:[0-9]*\):.*/\1/')" "9:69"
+
+cat > "$TMP/fixits.cc" <<'EOF'
+#include <string>
+#include <vector>
+void rv();
+void rv2(int x) { if (x) return rv(); return rv(); }
+void rv3(int x) { if (x) { return rv(); } rv(); }
+void g(int);
+void braces(int x) { if (x > 1) { g(1); } else g(2); if (x) g(1); else { g(3); } }
+int table[] = {
+  1,
+  2
+};
+void def(int a, int b = 0, std::string s = std::string());
+void sz(const std::vector<int> &v) { if (v.size()) {} if (!v.size()) {} if (v.size() == 0) {} if (0 != v.size()) {} }
+EOF
+assert_eq "fix readability-inconsistent-ifelse-braces" "$(cat <<'EOF'
+void braces(int x) { if (x > 1) { g(1); } else { g(2); 
+}if (x) { g(1); } else { g(3); } }
+EOF
+)" "$(fixed_by readability-inconsistent-ifelse-braces)"
+assert_eq "fix readability-trailing-comma" "$(cat <<'EOF'
+  2,
+EOF
+)" "$(fixed_by readability-trailing-comma)"
+assert_eq "fix fuchsia-default-arguments-declarations" "$(cat <<'EOF'
+void def(int a, int b, std::string s);
+EOF
+)" "$(fixed_by fuchsia-default-arguments-declarations)"
+assert_eq "fix readability-container-size-empty" "$(cat <<'EOF'
+void sz(const std::vector<int> &v) { if (!v.empty()) {} if (v.empty()) {} if (v.empty()) {} if (!v.empty()) {} }
+EOF
+)" "$(fixed_by readability-container-size-empty)"
