@@ -1716,6 +1716,14 @@ A `require` turns type flow off unless the build says that every file one names 
 program says so with `closed_requires: true` (`ScriptWorldMrbbcBuild.build`): optcarrot's bundle does, as its remaining
 requires (`zlib`, `stackprof`) name no file of it and are no-ops in the lowered program.
 
+`ALIAS_BY_NAME`: the flow reads the calls by name (`send`, `instance_variable_set`, `define_method`, `method`, `new`,
+`require` and the other guarded names of `COMPUTED_SEND_GUARD`) at the sends that spell them. An `alias` or `alias_method`
+of one of those names, or of such an alias, is that call under a name the flow does not read, so the program has no
+type flow ("an alias of a call by name"); nor with an `alias_method` whose two names the lowering does not read (computed
+names, another receiver: "an alias of a computed name"), which may be one and names a body no send was read under. A
+computed send may not select `alias_method` (the guard's strict names). `method(:send)`, `public_method`,
+`instance_method`, `:send.to_proc` and `&:send` turn type flow off by the rules above.
+
 With `--type-flow-in`, a note says why there is no type flow. `--no-type-flow` turns it off, and `--report-facts` lists the kinds.
 
 What a kind covers:

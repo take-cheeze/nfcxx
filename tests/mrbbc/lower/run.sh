@@ -2092,6 +2092,10 @@ fi
 #   initialize calls); another class's calls keep their kinds. A writer, and a reader made in a method, a module, a
 #   `class <<` body or on another receiver: no type flow.
 # - method(:[]=): type flow stays on; method(:each) turns it off.
+# - ALIAS_BY_NAME: an alias of a method of the program's leaves type flow on. An alias (or alias_method) of send, of another
+#   name the flow reads where it is spelled (instance_variable_set, instance_eval, define_method, method, new, require,
+#   alias_method), of such an alias, and an alias_method of computed names or on another receiver: no type flow. Nor with
+#   method(:send), public_method, instance_method, :send.to_proc and &:send.
 if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ type_flow_reflect == $MRBBC_LOWER_ONLY ]]; then
   while IFS='|' read -r label want use flow via; do
     cat > "$work/type_flow_reflect.rb" <<RUBY
@@ -2144,6 +2148,26 @@ reader_singleton|none|none|none|class << self; [:a].each { |n| attr_reader n }; 
 reader_other|none|none|none|def self.mk(k, n) = k.attr_reader(n)
 method_builtin|instx:Pt|instx:Pt|instx:Pt|def via(a) = a.method(:[]=)
 method_other_builtin|none|instx:Pt|none|def via(a) = a.method(:each)
+alias_plain|instx:Pt|instx:Pt|instx:Pt|alias other2 other
+alias_send|none|instx:Pt|none|alias snd send
+alias_under|none|instx:Pt|none|alias snd __send__
+alias_public|none|instx:Pt|none|alias_method :snd, :public_send
+alias_chain|none|instx:Pt|none|alias one send; alias two one
+alias_ivset|none|instx:Pt|none|alias set instance_variable_set
+alias_eval|none|instx:Pt|none|alias ev instance_eval
+alias_define|none|instx:Pt|none|class << self; alias dm define_method; end
+alias_method_of|none|instx:Pt|none|alias m method
+alias_new|none|instx:Pt|none|class << self; alias make new; end
+alias_require|none|instx:Pt|none|alias req require
+alias_computed|none|none|none|def self.mk(a, b) = alias_method(a, b)
+alias_computed_old|none|none|none|def self.mk(b) = alias_method(:snd, b)
+alias_other|none|none|none|def self.mk(k) = k.alias_method(:snd, :send)
+alias_alias|none|instx:Pt|none|alias am alias_method
+method_send|none|instx:Pt|none|def via = method(:send)
+public_method_send|none|instx:Pt|none|def via = public_method(:__send__)
+instance_method_send|none|instx:Pt|none|def via = H.instance_method(:send).bind(self)
+proc_send|none|instx:Pt|none|def via = :send.to_proc
+amp_send|none|instx:Pt|none|def via(a) = a.map(&:send)
 TABLE
 fi
 

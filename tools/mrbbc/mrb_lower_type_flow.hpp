@@ -822,7 +822,7 @@ std::vector<std::string> flow_guard_names(bool strict) {
   if (strict) {
     out = kFlowComputed;
     out.insert(kFlowBySymbol.begin(), kFlowBySymbol.end());
-    out.insert({"to_proc", "initialize"});
+    out.insert({"to_proc", "initialize", "alias_method"});
   } else {
     out = {"require", "require_relative", "load", "autoload", "new", "include", "extend", "prepend", "attr", "attr_reader",
            "attr_writer", "attr_accessor", "instance_variable_get"};
@@ -939,6 +939,23 @@ const char *flow_refusal(const Shared &sh, const std::vector<const mrb::Irep *> 
   if (sh.direct_disabled || g_self_fact.empty()) return "a rebinding of methods";
   if (g_subclass_unknown || g_chain_unknown_global) return "a class not known";
   if (sh.dm_id >= 0 || sh.dyn_writer >= 0 || (sh.dyn_reader >= 0 && !flow_dyn_readers(sh))) return "methods defined at run time";
+  // ALIAS_BY_NAME: an alias of a name the flow reads at the sends that spell it (the guarded names, and the loads) is that
+  // call under a name the flow does not read; so is an alias of such an alias. An alias_method the lowering does not read
+  // the two names of (computed names, another receiver's) may be one, and gives a body a name no send of it was read under.
+  auto by_name = [&](const std::string &old) {
+    return flow_guarded_name(old) || old == "require" || old == "require_relative" || old == "load" || old == "autoload" ||
+           old == "alias_method";
+  };
+  {
+    std::set<std::string> bad;
+    for (bool more = true; more;) {
+      more = false;
+      for (const auto &al : sh.aliases) {
+        if ((by_name(al.second) || bad.count(al.second) != 0) && bad.insert(al.first).second) more = true;
+      }
+    }
+    if (!bad.empty()) return "an alias of a call by name";
+  }
   if ((sh.defined.count("method_missing") != 0 || sh.native_names.count("method_missing") != 0) && !flow_mm_local(sh))
     return "method_missing";
   const bool named = options.native_names_given && !sh.native_owners.empty() && !options.type_flow_in.empty();
@@ -960,8 +977,16 @@ const char *flow_refusal(const Shared &sh, const std::vector<const mrb::Irep *> 
       if ((in.op == mrb::OP_SSEND || in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB) &&
           loads.count(sym_at(*irep, in.args.at(1), in.pc)) != 0)
         return "code loaded at run time";
+      if (in.op == mrb::OP_ALIAS && by_name(sym_at(*irep, in.args.at(1), in.pc))) return "an alias of a call by name";
       if (is_send(in.op)) {
         const std::string name = sym_at(*irep, in.args.at(1), in.pc);
+        if (name == "alias_method") {
+          std::string fresh, old;
+          const bool read = in.op == mrb::OP_SSEND && (in.args.at(2) & 0x0f) == 2 && ((in.args[2] >> 4) & 0x0f) == 0 &&
+                            alias_method_names(*irep, insns, i, fresh, old);
+          if (!read) return "an alias of a computed name";
+          if (by_name(old)) return "an alias of a call by name";
+        }
         // (type_class_prepare's blockless_raising_eval: an eval with no block runs no Ruby)
         const bool raises = in.op != mrb::OP_SENDB && in.op != mrb::OP_SSENDB &&
                             (name == "eval" || name == "instance_eval" || name == "class_eval" || name == "module_eval");
