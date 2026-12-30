@@ -801,41 +801,64 @@ static void coalesce_imm_stores(MFn &mf, Pool &pool) {
     size_t n = b.ins.size();
     if (n < 2) continue;
     bool any = false;
-    for (size_t i = 0; i + 1 < n; i++) {
-      if (is_qword_imm_store(b.ins[i]) && is_qword_imm_store(b.ins[i + 1]) &&
-          b.ins[i].imm == b.ins[i + 1].imm &&
-          b.ins[i].mem.slot == b.ins[i + 1].mem.slot &&
-          b.ins[i].mem.base == b.ins[i + 1].mem.base &&
+    for (size_t i = 0; i < n; i++) {
+      if (!is_qword_imm_store(b.ins[i])) continue;
+      const bool slot_only = b.ins[i].mem.slot >= 0 && !b.ins[i].mem.base;
+      size_t j = i + 1;
+      while (j < n && slot_only && b.ins[j].op == MLea) j++;
+      if (j < n && is_qword_imm_store(b.ins[j]) &&
+          b.ins[i].imm == b.ins[j].imm &&
+          b.ins[i].mem.slot == b.ins[j].mem.slot &&
+          b.ins[i].mem.base == b.ins[j].mem.base &&
           b.ins[i].mem.disp <= INT32_MAX - 8 &&
-          b.ins[i + 1].mem.disp == b.ins[i].mem.disp + 8) {
+          b.ins[j].mem.disp == b.ins[i].mem.disp + 8) {
         any = true;
         break;
       }
     }
     if (!any) continue;
-    std::vector<MIns> out;
+    std::vector<MIns> out, run_stores, deferred;
     out.reserve(n);
     for (size_t i = 0; i < n;) {
       if (!is_qword_imm_store(b.ins[i])) {
         out.push_back(b.ins[i++]);
         continue;
       }
-      size_t j = i + 1;
-      while (j < n && is_qword_imm_store(b.ins[j]) &&
-             b.ins[j].imm == b.ins[i].imm &&
-             b.ins[j].mem.slot == b.ins[i].mem.slot &&
-             b.ins[j].mem.base == b.ins[i].mem.base &&
-             b.ins[j - 1].mem.disp <= INT32_MAX - 8 &&
-             b.ins[j].mem.disp == b.ins[j - 1].mem.disp + 8)
-        j++;
-      const size_t run = j - i;
+      run_stores.clear();
+      deferred.clear();
+      run_stores.push_back(b.ins[i]);
       const int64_t imm = b.ins[i].imm;
+      const int32_t slot = b.ins[i].mem.slot;
+      const int32_t base = b.ins[i].mem.base;
+      const bool slot_only = slot >= 0 && !base;
+      size_t j = i + 1;
+      size_t last_store_j = i + 1;
+      while (j < n) {
+        if (is_qword_imm_store(b.ins[j]) &&
+            b.ins[j].imm == imm &&
+            b.ins[j].mem.slot == slot &&
+            b.ins[j].mem.base == base &&
+            run_stores.back().mem.disp <= INT32_MAX - 8 &&
+            b.ins[j].mem.disp == run_stores.back().mem.disp + 8) {
+          run_stores.push_back(b.ins[j]);
+          last_store_j = ++j;
+        } else if (slot_only && b.ins[j].op == MLea) {
+          j++;
+        } else {
+          break;
+        }
+      }
+      const size_t run = run_stores.size();
       const size_t min_run = imm == 0 ? 2 : 3;
       if (run < min_run) {
-        for (size_t k = i; k < j; k++) out.push_back(b.ins[k]);
-        i = j;
+        for (size_t k = i; k < last_store_j; k++) out.push_back(b.ins[k]);
+        i = last_store_j;
         continue;
       }
+      // Collect any pure MLea instructions that appeared between i and last_store_j.
+      // They neither read/write memory nor feed these slot-only immediate stores.
+      for (size_t k = i; k < last_store_j; k++)
+        if (b.ins[k].op == MLea) deferred.push_back(b.ins[k]);
       const int32_t v = (int32_t)mf.cls.size();
       mf.cls.push_back(X);
       mf.home.push_back(-1);
@@ -843,7 +866,7 @@ static void coalesce_imm_stores(MFn &mf, Pool &pool) {
       ld.d = v;
       ld.sz = 16;
       ld.fp = true;
-      ld.loc = b.ins[i].loc;
+      ld.loc = run_stores[0].loc;
       if (imm == 0) {
         ld.op = MImm;
         ld.imm = 0;
@@ -854,9 +877,9 @@ static void coalesce_imm_stores(MFn &mf, Pool &pool) {
         ld.mem.fcon = pool.get(imm, 16, imm);
       }
       out.push_back(ld);
-      size_t k = i;
-      for (; k + 1 < j; k += 2) {
-        MIns st = b.ins[k];
+      size_t k = 0;
+      for (; k + 1 < run; k += 2) {
+        MIns st = run_stores[k];
         st.fp = true;
         st.hasimm = false;
         st.imm = 0;
@@ -865,8 +888,9 @@ static void coalesce_imm_stores(MFn &mf, Pool &pool) {
         st.sz = 16;
         out.push_back(st);
       }
-      if (k < j) out.push_back(b.ins[k]);
-      i = j;
+      if (k < run) out.push_back(run_stores[k]);
+      for (const MIns &d : deferred) out.push_back(d);
+      i = last_store_j;
     }
     b.ins.swap(out);
   }
