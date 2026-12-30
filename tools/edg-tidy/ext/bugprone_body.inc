@@ -89,9 +89,24 @@ static int calc_width(an_expr_node_ptr e, int depth) {
   return int_width(e->type);
 }
 
+/* CheckImplicitCasts: the computation itself is converted to the wider type. */
+static void check_implicit_widening(an_expr_node_ptr w) {
+  if (w == NULL || !is_op(w, eok_cast) || !is_implicit_cast(w)) return;
+  an_expr_node_ptr in = operands(w);
+  if (in == NULL || !is_plain_int(w->type) || !is_plain_int(in->type)) return;
+  if (int_width(w->type) <= int_width(in->type)) return;
+  if (!(is_op(in, eok_add) || is_op(in, eok_multiply) || is_op(in, eok_shiftl))) return;
+  if (calc_width(in, 0) <= int_width(in->type)) return;
+  report(in, "bugprone-misplaced-widening-cast",
+         "either cast from " + quoted(in->type) + " to " + quoted(w->type) +
+             " is ineffective, or there is loss of precision before the conversion");
+}
+
 static void check_widening(an_expr_node_ptr e) {
   an_expr_node_ptr w = e;
   if (w != NULL && w->kind == enk_object_lifetime) w = w->variant.object_lifetime.expr;
+  static const bool implicit = edg_tidy_option_bool("bugprone-misplaced-widening-cast", "CheckImplicitCasts", FALSE);
+  if (implicit) check_implicit_widening(w);
   /* An implicit conversion may sit on top of the written cast. */
   while (w != NULL && is_implicit_cast(w)) w = operands(w);
   while (w != NULL && is_op(w, eok_parens)) w = operands(w);
@@ -157,6 +172,21 @@ static void check_multilevel(an_expr_node_ptr e) {
 
 /* ---- pointer-arithmetic-on-polymorphic-object ---- */
 
+/* Whether the class itself writes `virtual` on a member function. */
+static bool writes_virtual(a_type_ptr cls) {
+  a_class_type_supplement_ptr supp = class_type_supp(cls);
+  if (supp == NULL) return false;
+  for (an_il_entity_list_entry_ptr m = supp->member_declarations; m != NULL; m = m->next) {
+    if (m->entity.kind != iek_routine) continue;
+    a_routine_ptr r = (a_routine_ptr)m->entity.ptr;
+    if (r != NULL && r->is_virtual && !r->compiler_generated &&
+        tidymod::declaration_says(&r->source_corresp.decl_position, "virtual")) {
+      return true;
+    }
+  }
+  return false;
+}
+
 static void check_poly_arithmetic(an_expr_node_ptr e) {
   if (e->kind != enk_operation) return;
   an_expr_node_ptr l = operands(e), r = l != NULL ? l->next : NULL;
@@ -181,6 +211,9 @@ static void check_poly_arithmetic(an_expr_node_ptr e) {
   an_expr_node_ptr written = strip(ptr);
   if (written == NULL || is_op(written, eok_array_to_pointer)) return;
   a_type_ptr cls = skip(pointee(written->type));
+  static const bool own = edg_tidy_option_bool("bugprone-pointer-arithmetic-on-polymorphic-object",
+                                               "IgnoreInheritedVirtualFunctions", FALSE);
+  if (own && cls != NULL && is_class(cls) && !writes_virtual(cls)) return;
   if (cls == NULL || !(cls->kind == tk_class || cls->kind == tk_struct) ||
       !cls->variant.class_struct_union.any_virtual_functions_including_in_base_classes ||
       cls->variant.class_struct_union.final) {
@@ -250,14 +283,23 @@ static void check_pmf_compare(an_expr_node_ptr e) {
 
 /* ---- missing-end-comparison ---- */
 
+static bool is_extra_algorithm(a_routine_ptr r) {
+  static const std::vector<std::string> extra =
+      tidy_option_items("bugprone-missing-end-comparison", "ExtraAlgorithms", "");
+  return r != NULL && !extra.empty() && tidy_has_name(extra, tidy_qualified_name(&r->source_corresp));
+}
+
 static bool is_end_algorithm(a_routine_ptr r) {
-  if (r == NULL || !in_std(&r->source_corresp)) return false;
+  if (r == NULL) return false;
+  if (is_extra_algorithm(r)) return true;
+  if (!in_std(&r->source_corresp)) return false;
   static const std::unordered_set<std::string> names = {
       "find",        "find_if",     "find_if_not", "search",          "search_n",
       "find_end",    "find_first_of", "lower_bound", "upper_bound",   "partition_point",
       "min_element", "max_element", "adjacent_find", "is_sorted_until"};
   return names.count(name_of(&r->source_corresp)) != 0;
 }
+
 
 static void check_bool_use(an_expr_node_ptr e) {
   e = strip(e);
@@ -455,7 +497,12 @@ static an_expr_node_ptr view_data_object(an_expr_node_ptr e, const char *member)
   a_routine_ptr r = callee_of(e);
   if (r == NULL || strcmp(name_of(&r->source_corresp), member) != 0) return NULL;
   a_type_ptr o = owner_of(r);
-  if (o == NULL || !(is_string_view(o) || std_class(o, "span"))) return NULL;
+  static const std::vector<std::string> views = tidy_option_items(
+      "bugprone-suspicious-stringview-data-usage", "StringViewTypes", "::std::basic_string_view;::llvm::StringRef");
+  if (o == NULL) return NULL;
+  /* `size` and `length` of any of them, and std::span, pair with data(). */
+  const std::string owner = tidy_qualified_name(&skip(o)->source_corresp);
+  if (!tidy_has_name(views, owner) && !std_class(o, "span")) return NULL;
   return object_of(e);
 }
 
@@ -469,7 +516,7 @@ static a_variable_ptr named_variable(an_expr_node_ptr e) {
   return (e != NULL && e->kind == enk_variable) ? e->variant.variable.ptr : NULL;
 }
 
-static void check_view_data(an_expr_node_ptr args) {
+static void check_view_data(an_expr_node_ptr args, a_routine_ptr callee) {
   for (an_expr_node_ptr a = args; a != NULL; a = a->next) {
     an_expr_node_ptr obj = view_data_object(a, "data");
     if (obj == NULL) continue;
@@ -482,6 +529,10 @@ static void check_view_data(an_expr_node_ptr args) {
     }
     if (sized) continue;
     an_expr_node_ptr call = strip(a);
+    static const std::vector<std::string> callees =
+        tidy_option_items("bugprone-suspicious-stringview-data-usage", "AllowedCallees", "");
+    a_routine_ptr to = callee != NULL ? callee : NULL;
+    if (to != NULL && !callees.empty() && tidy_has_name(callees, tidy_qualified_name(&to->source_corresp))) continue;
     tidy_report(&operands(call)->position, "bugprone-suspicious-stringview-data-usage",
                 "result of a `data()` call may not be null terminated, provide size information to "
                 "the callee to prevent potential issues");
@@ -490,7 +541,12 @@ static void check_view_data(an_expr_node_ptr args) {
 
 /* ---- optional-value-conversion ---- */
 
-static bool is_optional(a_type_ptr t) { return std_class(t, "optional"); }
+static bool is_optional(a_type_ptr t) {
+  static const std::vector<std::string> types = tidy_option_items(
+      "bugprone-optional-value-conversion", "OptionalTypes", "::std::optional;::absl::optional;::boost::optional");
+  t = skip(t);
+  return t != NULL && is_class(t) && tidy_has_name(types, tidy_qualified_name(&t->source_corresp));
+}
 
 /* `o.value()` or `*o` on an optional: the optional's type, else NULL. */
 static a_type_ptr optional_unwrap(an_expr_node_ptr e) {
@@ -506,7 +562,9 @@ static a_type_ptr optional_unwrap(an_expr_node_ptr e) {
   if (ot != NULL && ot->kind == tk_pointer) ot = skip(ot->variant.pointer.type);
   if (!(o != NULL && is_optional(o)) && !(ot != NULL && is_optional(ot))) return NULL;
   const bool star = r->special_kind == sfk_operator && r->variant.opname_kind == onk_star;
-  if (!star && strcmp(name_of(&r->source_corresp), "value") != 0) return NULL;
+  static const std::vector<std::string> methods =
+      tidy_option_items("bugprone-optional-value-conversion", "ValueMethods", "::value$;::get$");
+  if (!star && !tidy_matches_any(methods, tidy_qualified_name(&r->source_corresp))) return NULL;
   return (ot != NULL && is_optional(ot)) ? ot : skip(o);
 }
 
@@ -545,7 +603,7 @@ static void check_optional_init(a_dynamic_init_ptr d, const a_source_position *s
   if (w != NULL && is_op(w, eok_ref_indirect)) w = strip(operands(w));
   a_type_ptr value = first_type_arg(to);
   if (value == NULL) return;
-  const std::string opt = "std::optional<" + type_str(value) + ">";
+  std::string opt = tidy_qualified_name(&to->source_corresp).substr(2) + "<" + type_str(value) + ">";
   const std::string msg = "conversion from '" + opt + "' into '" + type_str(value) + "' and back into '" + opt +
                           "', remove potentially error-prone optional dereference";
   /* clang points at where the construction starts. */
@@ -698,11 +756,11 @@ static void check_two_news(an_expr_node_ptr args) {
 /* ---- argument-comment ---- */
 
 /* Every named argument is a candidate; bugprone.cc keeps those with a comment. */
-static void argument_candidates(a_routine_ptr r, an_expr_node_ptr a) {
+static void argument_candidates(a_routine_ptr r, an_expr_node_ptr a, an_expr_node_ptr call = NULL) {
   static std::unordered_set<unsigned long long> seen;
   if (r == NULL || r->compiler_generated) return;
   a_param_type_ptr p = param_types(r);
-  for (; p != NULL && a != NULL; p = p->next, a = a->next) {
+  for (int index = 0; p != NULL && a != NULL; p = p->next, a = a->next, ++index) {
     /* A comment does not name one element of a pack. */
     if (p->name == NULL || p->is_parameter_pack || p->is_pack_element) continue;
     an_expr_node_ptr e = strip(a);
@@ -711,12 +769,25 @@ static void argument_candidates(a_routine_ptr r, an_expr_node_ptr a) {
     a_source_position *pos = at(e);
     if (pos->seq == 0) pos = &e->position; /* a literal the front end converted */
     if (!tidy_in_primary(pos, &line)) pos = at(a);
-    if (!tidy_in_primary(pos, &line)) continue;
-    if (!seen.insert(((unsigned long long)line << 24) | (unsigned long long)pos->column).second) {
+    /* A converted `{}` has no position: bugprone.cc finds argument `index`
+       after the call's. */
+    std::string entity = p->name;
+    if (!tidy_in_primary(pos, &line)) {
+      if (call == NULL || pos->seq != 0) continue;
+      pos = &call->position;
+      if (!tidy_in_primary(pos, &line)) pos = at(call);
+      if (!tidy_in_primary(pos, &line)) continue;
+      entity = "\001" + std::to_string(index) + ":" + entity;
+    } else if (e->kind == enk_temp_init && is_class(skip(e->type))) {
+      /* A temporary of a class, as opposed to what a function returns. */
+      entity = "\002" + entity;
+    }
+    const unsigned long long where = ((unsigned long long)line << 24) | (unsigned long long)pos->column;
+    if (!seen.insert(entity[0] == '\001' ? where ^ ((unsigned long long)(index + 1) << 56) : where).second) {
       continue;
     }
     push_sem_diag(EDG_SEM_PLAIN, "bugprone-argument-comment", (uint32_t)line,
-                  (uint32_t)pos->column, "", p->name);
+                  (uint32_t)pos->column, "", entity.c_str());
   }
 }
 
@@ -860,6 +931,9 @@ static void check_setter(a_routine_ptr r) {
 static a_type_ptr zeroless_enum(a_type_ptr t) {
   t = skip(t);
   if (t == NULL || !is_enum(t) || enumerators(t) == NULL) return NULL;
+  static const std::vector<std::string> ignored =
+      tidy_option_items("bugprone-invalid-enum-default-initialization", "IgnoredEnums", "::std::errc");
+  if (tidy_matches_any(ignored, tidy_qualified_name(&t->source_corresp))) return NULL;
   for (a_constant_ptr c = enumerators(t); c != NULL; c = c->next) {
     if (c->kind != ck_integer) return NULL;
     a_host_large_integer v = 0;
@@ -982,14 +1056,14 @@ struct BodyChecks : Visitor {
 
   void call(an_expr_node_ptr e) {
     a_routine_ptr r = callee_of(e);
-    if (r != NULL && r->special_kind != sfk_operator) argument_candidates(r, args_of(e));
+    if (r != NULL && r->special_kind != sfk_operator) argument_candidates(r, args_of(e), e);
     check_swapped(e);
     check_fold(e);
     check_char_ostream(e);
     check_memcpy_cast(e);
     check_string_to_number(e);
     an_expr_node_ptr a = args_of(e);
-    check_view_data(a);
+    check_view_data(a, r);
     if (bad_alloc_caught()) check_two_news(a);
     const bool oper = r != NULL && r->special_kind == sfk_operator;
     for (an_expr_node_ptr p = a; p != NULL; p = p->next) {
@@ -1073,7 +1147,7 @@ struct BodyChecks : Visitor {
   void construct(a_dynamic_init_ptr d) override {
     argument_candidates(d->variant.constructor.ptr, d->variant.constructor.args);
     if (converted.count(d) == 0) check_optional_init(d);
-    check_view_data(d->variant.constructor.args);
+    check_view_data(d->variant.constructor.args, d->variant.constructor.ptr);
     if (bad_alloc_caught() && !d->is_braced_initializer) {
       check_two_news(d->variant.constructor.args);
     }

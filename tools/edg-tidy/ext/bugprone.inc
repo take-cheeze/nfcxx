@@ -2,6 +2,7 @@
 
 namespace tidymod {
 static std::string type_text(a_type_ptr t);
+static bool declaration_says(a_source_position *pos, const char *word);
 }
 
 namespace bp {
@@ -73,6 +74,22 @@ static bool in_std(a_source_correspondence *sc) {
 static bool std_class(a_type_ptr t, const char *name) {
   t = skip(t);
   return is_class(t) && strcmp(name_of(&t->source_corresp), name) == 0 && in_std(&t->source_corresp);
+}
+
+/* hasAnyName: `::a::b` is the whole name, `b` or `a::b` its end. `qualified`
+   starts with `::`. */
+static bool tidy_has_name(const std::vector<std::string> &names, const std::string &qualified) {
+  for (const std::string &n : names) {
+    if (n.rfind("::", 0) == 0) {
+      if (qualified == n) return true;
+      continue;
+    }
+    const std::string end = "::" + n;
+    if (qualified.size() >= end.size() && qualified.compare(qualified.size() - end.size(), end.size(), end) == 0) {
+      return true;
+    }
+  }
+  return false;
 }
 
 static a_template_arg_ptr targs(a_type_ptr t) {
