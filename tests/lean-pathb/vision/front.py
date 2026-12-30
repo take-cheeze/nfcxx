@@ -269,6 +269,11 @@ WARPED = [(f, c) for fs, cs in (
         "geq='sgn(p(X,Y)-p(X+1,Y))*40+max(p(X,Y),p(X,Y+1))-min(p(X,Y),p(X+1,Y))'", "geq='if(gte(p(X,Y),p(X+1,Y)),eq(p(X,Y),p(X,Y+1))*99,lte(p(X,Y),p(X,Y+1))*7+not(p(X+1,Y))*3)'", "geq='pow(p(X,Y),1.1)'")),
     (("gbrp", "gbrap"), ("geq=r='b(X,Y)':g='(r(X,Y)+b(X,Y))/2':b='hypot(X-W/2,Y-H/2)'", "geq=g='255-g(X,Y)'", "geq=b='g(X/2,Y/2)':i=n")),
     (("gray", "yuv420p", "rgb24", "bgra"), ("perms=random,hflip", "fifo,perms=ro:3,fifo"))) for f in fs for c in cs]
+# Blocks' edges smoothed (scripts/vision_filters_spatial.py): widths that leave the last edge all of its pixels
+WARPED += [(f, c) for fs, cs in (
+    (("gray", "yuv444p", "gbrp", "gbrap"), ("deblock", "deblock=weak:block=4:alpha=.6:beta=.4:gamma=.4", "deblock=block=7:alpha=1:beta=.2:gamma=.2:delta=.2", "deblock=block=16:alpha=.5:beta=.3:gamma=.3:delta=.3:planes=5",
+                                            "crop=48:12,deblock=alpha=.5", "crop=8:40,deblock=alpha=.5:beta=.5:gamma=.5:delta=.5")),
+    (("yuv420p", "yuva422p"), ("deblock=weak:alpha=.3:beta=.2:gamma=.2", "crop=48:40,deblock=block=12:alpha=.5:beta=.3:gamma=.3:delta=.3"))) for f in fs for c in cs]
 # Noise taken away (scripts/vision_filters_denoise.py), and pictures of a sphere (scripts/vision_filters_360.py)
 KINDS = "e he c3x2 c6x1 c1x6 flat sg fisheye dfisheye cylindrical mercator ball".split()
 WARPED += [(f, c) for fs, cs in (
@@ -486,6 +491,7 @@ def random_filters(r):
         "geq": lambda: "{}:i={}".format(r.choice([f"'{t}'" if fmt[0] != "g" or fmt == "gray" else f"r='{t}':g='{t}+9'" for t in (
             f"p(X+{x(-9, 9)},Y*{x(.3, 2)})", f"p(X,Y)*{x(0, 2)}+X*{x(-1, 1)}", f"p(X+p(X,Y)/{n(9, 99)},Y)", f"if(gt(p(X,Y),p({n(0, 40)},Y)),p(Y,X),p(X,Y)*{x(0, 1)})", f"mod(p(X,Y)*X,{n(2, 300)})",
             f"abs(p(X-{x(0, 3)},Y)-p(X,Y+{x(0, 3)}))*{x(0, 2)}", f"p(X,Y)*gauss((X-W/2)/{n(9, 30)})*{x(1, 3)}")]), n(0, 1)),
+        "deblock": lambda: f"{n(0, 1)}:{8 * n(1, 3)}:{x(0, 1)}:{x(0, .5)}:{x(0, .5)}:{x(0, .5)}:{n(0, 15)}",
         "bitplanenoise": lambda: f"{n(1, 8)}:1", "pp7": lambda: f"{n(1, 64)}:{n(0, 2)}", "nlmeans": lambda: f"{x(1, 30)}:{n(0, 9)}:{n(0, 9)}:{n(0, 7)}:{n(0, 7)}",
         "vaguedenoiser": lambda: f"{x(.1, 60)}:{n(0, 2)}:{n(1, 6)}:{x(0, 100)}:{n(0, 15)}", "owdenoise": lambda: f"{n(8, 16)}:{x(0, 40)}:{x(0, 40)}",
         "v360": lambda: f"{r.choice(KINDS)}:{r.choice(KINDS)}:{r.choice('near line lagrange9 cubic sp16'.split())}:{n(9, 90)}:{n(9, 70)}:" + ":".join(filter(None, (
@@ -677,7 +683,7 @@ def commands():
                  "format=yuv444p,chromanr=threy=9", "rotate=t", "rotate=.1:c=none", "rotate=.1:ow=0", "shear=.1:c=none", "shear=3", "perspective=0:0:9:9:9:9:9:9",                  "perspective=0:0:W:0:0:H:W/4:H/4", "perspective=eval=frame", "displace", "vignette", "vignette=dither=0:eval=frame", "vignette=dither=0:aspect=2", "deband=c=1", "noise=alls=9:allf=t", "noise=alls=101", "gradfun=60", "guided=eps=0", "guided=9",
                  "format=yuv444p,chromakey", "format=yuv444p,colorspace=bt709", "format=yuv444p,colorspace=all=bt709:iall=bt709:dither=fsb", "format=yuv420p,colorspace=all=bt709:iall=bt2020", "colorspace=all=bt709:iall=bt2020",
                  "geq", "geq=r=1", "geq=T", "geq=lum=9:r=9", "geq='sin(p(X,Y)*X)'", "geq='p(X,Y)/(p(X+1,Y)-9)'", "geq='sqrt(p(X,Y)-p(X+1,Y))'", "geq='lumsum(X,Y)'", "geq='pow(p(X,Y),X)'", "geq='p(0/0,Y)'", "geq=9:i=cubic",
-                 "format=rgb24,geq=r=1", "format=rgb24,split[a][b];[a][b]haldclut", "scale2ref", "deblock",
+                 "format=rgb24,geq=r=1", "format=rgb24,split[a][b];[a][b]haldclut", "scale2ref", "deblock=block=4", "crop=49:40,deblock",
                  "bitplanenoise", "bitplanenoise=1:1,crop=1:1,bitplanenoise=1:1", "pp7", "crop=7:9,pp7=5", "crop=9:9,nlmeans=r=19", "nlmeans=r=19", "vaguedenoiser=type=bayes", "vaguedenoiser=0", "crop=4:4,vaguedenoiser",
                  "owdenoise", "format=yuv420p,owdenoise=cs=0", "fftdnoiz=block=24", "fftdnoiz=prev=1", "fftdnoiz=window=hamming", "crop=36:40,fftdnoiz", "fftfilt=eval=frame", "fftfilt=weight_Y=N", "fftfilt=weight_Y='weight_Y(X,Y)'", "split[a][b];[a][b]convolve", "crop=64:48,split[a][b];[a][b]convolve=impulse=first", "split[a][b];[a][b]xcorrelate", "split[a][b];[a][b]deconvolve", "spp=3", "bm3d", "uspp", "format=rgb24,dctdnoiz=overlap=3", "format=rgb24,dctdnoiz=n=4", "format=rgb24,dctdnoiz=e=1", "dctdnoiz", "hqdn3d=1:2:3:4:5", "split[a][b];[a][b]morpho", "crop=1:9,split[a][b];[a][b]varblur", "split[a][b];[b]crop=3:3[c];[a][c]morpho=structure=first", "split[a][b];[b]crop=12:11[c];[a][c]morpho", "v360=e:eac", "v360=tetrahedron:e", "v360=out_stereo=sbs", "v360=alpha_mask=1", "v360=interp=lanczos", "v360=w=20", "v360=in_forder=rrudfb"):
         refused(f"the filters {text}", lambda t=text: vision_ffmpeg.to_model(command("gray", 53, 67, t)))

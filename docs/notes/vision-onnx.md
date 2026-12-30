@@ -122,7 +122,7 @@ not see a file's metadata: a rotation, or a mark that the frames have the full r
 |---|---|
 | proved (`lean/Vision`) | `negate lut lutyuv lutrgb limiter hflip vflip transpose crop convolution erosion dilation` |
 | sizes and formats | `scale scale2ref zoompan format noformat null copy pixdesctest realtime cue fifo perms pad fillborders setsar setdar setfield setrange setparams scroll swaprect shufflepixels super2xsai hqx xbr epx` |
-| windows | `boxblur avgblur unsharp cas median removegrain inflate deflate pixelize chromanr yaepblur deband gradfun guided noise bitplanenoise pp7 nlmeans smartblur sab`, and `erosion` and `dilation` with thresholds |
+| windows | `boxblur avgblur unsharp cas median removegrain inflate deflate pixelize chromanr yaepblur deband gradfun guided noise bitplanenoise pp7 nlmeans smartblur sab deblock`, and `erosion` and `dilation` with thresholds |
 | edges | `sobel prewitt roberts scharr kirsch edgedetect` |
 | colour | `eq hue curves colorlevels colormatrix colorchannelmixer colorbalance colorcontrast colorcorrect vibrance colortemperature colorize huesaturation selectivecolor chromahold lut1d lut3d haldclut colorspace pseudocolor monochrome vignette` |
 | float planar RGB (below) | `exposure tonemap multiply` (and `colorchannelmixer colorlevels` again) |
@@ -172,7 +172,7 @@ mold or colours: `format=rgb24`); they take no file.
 Refused: `nullsrc` (memory that was not written), `mandelbrot`, `zoneplate` with a phase that changes with time, `colorspectrum`, a
 constant picture over 2^20 pixels (a moving one over 2^24), and patches of `colorchart` that are not square.
 
-That is 242 of the 301 video filters of ffmpeg 6.1.1 that run on the CPU (another 67 need a GPU or a device): 80%, on 18 of its pixel
+That is 243 of the 301 video filters of ffmpeg 6.1.1 that run on the CPU (another 67 need a GPU or a device): 81%, on 18 of its pixel
 formats. Some options are refused by name. All but the first row are written in Python after ffmpeg's C and assembly (`vision_filters.py`,
 `vision_ffmpeg_filters.py`; for warps, `geq` and what else is new with them `vision_filters_warp.py`, `vision_filters_geq.py`, `vision_ffmpeg_warp.py`; for noise, wavelets and `dctdnoiz` `vision_filters_denoise.py`, for `v360` `vision_filters_360.py`, their options in `vision_ffmpeg_denoise.py`; for alpha and the others of that batch `vision_filters_key.py`, `vision_ffmpeg_key.py`; for the rows over time `vision_filters_time.py`, `vision_ffmpeg_time.py`, and `vision_filters_content.py` for the choice of frames), in exact integers, or in float32 or double with the same operations in the same order: tested, not proved. The filters that count pixels are in `vision_filters_counts.py` and `vision_ffmpeg_counts.py`; their
 counts come from `ScatterElements` that adds. Refused: `histeq`'s antibanding (it draws numbers one pixel after the other); `histogram`'s
@@ -297,6 +297,12 @@ frame, and `noise` has no flags `t` and `a` for the same reason. `perspective` i
 floats of all its pixels must be added in ffmpeg's order), `colorspace` with an odd size or error diffusion.
 `nlmeans` is refused with a research window above 15 (its default), `pp7` without `qp`, `vaguedenoiser=type=bayes`, whose thresholds are sums over the frame, and `bitplanenoise` without `filter=1`. So is `owdenoise=cs=0` on subsampled formats: 6.1.1 copies the chroma with the
 luma's size, and aborts. Another build of 6.1.1 was seen to round differently (by up to 2) from yuv420p to rgb24 at widths below 16; the models are what the stock build gives.
+`deblock` (`vision_filters_spatial.py`) goes through the frame block by block, and ffmpeg's filter of the edges between columns stops
+at a block's first row of pixels whose steps are too large. What a row of blocks does to the one below is a function of one number of
+0 to 3 for each edge, so the model makes that function for all rows of blocks at once and composes them in pairs; no `Scan` is needed.
+Refused: `block` below 6 (`filter=weak`: 4), where one edge's pixels are the next one's too, and a plane whose last edge is within 2
+(1) pixels of its right side, where ffmpeg reads what is beyond the frame.
+
 `smartblur` and `sab` blur through swscale (the same columns as `scale`: a 16-bit product each, but the last two rows in C), so they need an x86 build
 of ffmpeg with its assembly; one built with `--disable-x86asm` writes wrong pixels for `smartblur`, not the ones the model gives. `smartblur` and `sab` refuse a plane smaller than a filter. `removelogo`
 takes its mask only as a binary PGM of the frame's size, and even frame sizes: 6.1.1 leaves a chroma column or row of odd ones unwritten.
