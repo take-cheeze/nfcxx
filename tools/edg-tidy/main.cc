@@ -1178,7 +1178,7 @@ FileResult process_single_file(const std::string &file_path,
         std::vector<IncludeRepeat> uses;
         for (Diagnostic &d : include_cleaner(file_path, buf.text, out, option("UnusedIncludes", "true") != "false",
                                              option("MissingIncludes", "true") != "false",
-                                             option("IgnoreHeaders", ""), &uses)) {
+                                             option("IgnoreHeaders", ""), &uses, &refs)) {
           d.file = buf.path;
           diags.push_back(std::move(d));
         }
