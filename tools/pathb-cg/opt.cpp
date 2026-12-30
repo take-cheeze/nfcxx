@@ -3339,6 +3339,142 @@ static void hoist_syms(Fn &f, const Options &opt) {
   }
 }
 
+// A block that only chooses values for the block it jumps to (phis, no instruction, each phi read by one phi of that block
+// on this edge) is left out: its predecessors jump there with their own values. A flag that several tests in a row may
+// clear is then a phi of constants at its test, which jumpthread takes (the IL of `ok = 0; if (a) { if (b) ok = 1; } if (ok)`
+// has a join behind each `if`).
+static bool forward_joins(Fn &f) {
+  bool any = false, counted = false;
+  for (int32_t ei : f.order) {
+    Blk &e = f.blk[ei];
+    if (ei == 0 || e.rpo < 0 || e.jt != Jjmp || e.s1 < 0 || e.s1 == ei || e.pad >= 0 || e.eh >= 0) continue;
+    if (e.wide || e.zero || !e.tab.empty() || e.loop == ei || e.pred.empty()) continue;
+    const int32_t si = e.s1;
+    Blk &s = f.blk[si];
+    if (s.pad >= 0 || s.loop == si || s.loop != e.loop || s.rare != e.rare || (e.phi.empty() && s.phi.empty())) continue;
+    bool ok = true;
+    for (const Ins &i : e.ins) ok = ok && i.op == Nop;
+    for (int32_t p : e.pred) {
+      const Blk &pb = f.blk[p];
+      ok = ok && p != ei && pb.rpo >= 0 && pb.tab.empty() && pb.jt != Jtab && pb.eh != ei && pb.s1 != si && pb.s2 != si;
+      ok = ok && std::count(e.pred.begin(), e.pred.end(), p) == 1 && std::find(s.pred.begin(), s.pred.end(), p) == s.pred.end();
+    }
+    if (!ok) continue;
+    if (!counted) count_uses(f), counted = true;
+    // each phi of E: read once, by a phi of S of its class, for the edge from E
+    for (const Phi &p : e.phi) {
+      int found = 0;
+      for (const Phi &q : s.phi)
+        for (size_t k = 0; k < q.blk.size(); k++)
+          if (q.blk[k] == ei && q.arg[k] == p.to) found += q.cls == p.cls ? 1 : 2;
+      ok = ok && found == 1 && f.tmp[p.to].nuse == 1;
+    }
+    if (!ok) continue;
+    const std::vector<int32_t> preds = e.pred;
+    for (Phi &q : s.phi) {
+      size_t k = 0;
+      while (k < q.blk.size() && q.blk[k] != ei) k++;
+      if (k == q.blk.size()) continue;
+      const Ref v = q.arg[k];
+      const Phi *from = nullptr;
+      for (const Phi &p : e.phi)
+        if (p.to == v) from = &p;
+      q.blk.erase(q.blk.begin() + (long)k);
+      q.arg.erase(q.arg.begin() + (long)k);
+      for (int32_t p : preds) {
+        Ref r = v;
+        if (from)
+          for (size_t j = 0; j < from->blk.size(); j++)
+            if (from->blk[j] == p) r = from->arg[j];
+        q.blk.push_back(p);
+        q.arg.push_back(r);
+      }
+    }
+    for (int32_t p : preds) {
+      Blk &pb = f.blk[p];
+      if (pb.s1 == ei) pb.s1 = si;
+      if (pb.s2 == ei) pb.s2 = si;
+      s.pred.push_back(p);
+    }
+    s.pred.erase(std::remove(s.pred.begin(), s.pred.end(), ei), s.pred.end());
+    e.pred.clear();
+    e.phi.clear();
+    any = true;
+  }
+  return any;
+}
+
+// A block that does nothing but branch on a value that a block before it has branched on already (`c = a < b; if (c) x = 20;
+// else x = 0; if (c) ...`, as the IL of a comparison's value and its test has it): the block on each way of the first
+// branch jumps to where the second one goes for it. Before Opt::sink, which would give the second block the stores of
+// both ways.
+static bool thread_known(Fn &f) {
+  bool any = false, counted = false;
+  auto dom = [&](int32_t a, int32_t b) { return f.blk[a].dpre <= f.blk[b].dpre && f.blk[b].dpre < f.blk[a].dpost; };
+  auto bare = [&](const Blk &b) {
+    if (b.rpo < 0 || b.pad >= 0 || b.eh >= 0 || b.wide || b.zero || !b.tab.empty()) return false;
+    for (const Ins &i : b.ins)
+      if (i.op != Nop) return false;
+    return true;
+  };
+  for (int32_t bi : f.order) {
+    Blk &b = f.blk[bi];
+    if (bi == 0 || !b.phi.empty() || !bare(b)) continue;
+    // the branch: B's own, or that of the block B jumps to with the value (a phi there that only the branch reads)
+    int32_t ji = bi, phis = bi;
+    Ref c = b.jarg, chosen = 0;
+    if (b.jt == Jjmp && b.s1 > 0 && b.s1 != bi) {
+      const int32_t at = b.s1;   // where the phi is; the branch may be behind empty blocks that only it leads to
+      const Blk &m = f.blk[at];
+      if (m.phi.size() != 1 || !bare(m) || m.loop == at) continue;
+      ji = phis = at;
+      for (int n = 0; n < 8 && f.blk[ji].jt == Jjmp; n++) {
+        const int32_t next = f.blk[ji].s1;
+        if (next <= 0 || next == at || next == bi || f.blk[next].pred.size() != 1 || !f.blk[next].phi.empty() || !bare(f.blk[next]) ||
+            f.blk[next].loop == next)
+          break;
+        ji = next;
+      }
+      const Blk &j = f.blk[ji];
+      if (j.jt != Jnz || m.phi[0].to != j.jarg) continue;
+      if (!counted) count_uses(f), counted = true;
+      if (f.tmp[j.jarg].nuse != 1) continue;
+      chosen = j.jarg, c = 0;
+      for (size_t k = 0; k < m.phi[0].blk.size(); k++)
+        if (m.phi[0].blk[k] == bi) c = m.phi[0].arg[k];
+    } else if (b.jt != Jnz)
+      continue;
+    const Blk &j = f.blk[ji];
+    if (c <= 0 || j.s1 == j.s2 || j.s1 < 0 || j.s2 < 0) continue;
+    const std::vector<int32_t> preds = b.pred;
+    for (int32_t pi : preds) {
+      Blk &p = f.blk[pi];
+      if (pi == bi || pi == ji || p.rpo < 0 || p.jt != Jjmp || p.s1 != bi || p.eh >= 0 || !p.tab.empty() || p.pred.size() != 1) continue;
+      if (std::count(preds.begin(), preds.end(), pi) != 1) continue;
+      const Blk &h = f.blk[p.pred[0]];
+      if (h.jt != Jnz || h.jarg != c || h.s1 == h.s2 || (h.s1 == pi) == (h.s2 == pi) || h.eh >= 0) continue;
+      const int32_t target = h.s1 == pi ? j.s1 : j.s2;
+      Blk &t = f.blk[target];
+      if (target == bi || target == ji || target == phis || target == 0 || target == pi || t.pad >= 0) continue;
+      if (t.loop >= 0 && target != t.loop && !dom(t.loop, pi)) continue;   // (no second way into a loop)
+      if (std::find(t.pred.begin(), t.pred.end(), pi) != t.pred.end()) continue;
+      for (Phi &q : t.phi) {
+        Ref v = 0;
+        for (size_t k = 0; k < q.blk.size(); k++)
+          if (q.blk[k] == ji) v = q.arg[k];
+        if (chosen && v == chosen) v = c;
+        q.blk.push_back(pi);
+        q.arg.push_back(v);
+      }
+      p.s1 = target;
+      t.pred.push_back(pi);
+      b.pred.erase(std::remove(b.pred.begin(), b.pred.end(), pi), b.pred.end());
+      any = true;
+    }
+  }
+  return any;
+}
+
 // Jump threading: when a block B has no side-effecting instructions (empty, or a single Cmp feeding its Jnz)
 // and a predecessor P jumps unconditionally to B with incoming Phi value(s) that determine B's Jnz outcome,
 // redirect P directly to the known successor of B and update Phis accordingly.
@@ -3821,6 +3957,10 @@ void optimize(Module &m, Fn &f) {
       repair(f);
     }
   }
+  if (f.order.size() > 3 && thread_known(f)) {
+    prune_edges(f);
+    repair(f);
+  }
   {
     Opt o(f, opt.ptr(), &m);
     if (!opt.csky && !opt.nomul) o.divisions(opt);   // (which has an instruction for them and none for the high half of a product)
@@ -3854,6 +3994,11 @@ void optimize(Module &m, Fn &f) {
       prune_edges(f);
       repair(f);
     }
+    place(f);
+  }
+  if (f.order.size() > 2 && forward_joins(f)) {
+    prune_edges(f);
+    repair(f);
     place(f);
   }
   if (f.order.size() > 2 && jumpthread(f, opt)) {

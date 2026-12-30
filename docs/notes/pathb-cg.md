@@ -54,9 +54,22 @@ function has no loops, and SLP (`straight`) bails out before `count_uses` when n
    shifts, extensions, conversions of ints, which cannot fail; into the one block that leads to the loop); a product of the loop's
    count gets a count of its own (`reduce`: `b + (k * 48 + j) * 8` is a pointer that 384 is added to; where the count steps by a
    number, three instructions or more go for it, three such values a loop at most).
+   Three steps before the threading take a flag that is only tested away. `thread_known`: a block that does nothing but branch on a
+   value that a block before it has branched on already (`c = a < b; if (c) x = 20; else x = 0; if (c) ...`, or the value passed by a
+   phi, read by that branch alone, to a join that tests it behind empty blocks) is left out by the block on each way of the first
+   branch, which jumps to where the second one goes for it; never into a loop from outside it. `forward_joins`: an empty block whose
+   phis are read once, by the phis of the block it jumps to, gives its predecessors to that block, so a flag that several tests
+   clear reaches the block that tests it as the constants themselves, which the threading then follows. Neither takes a loop's
+   header, a landing pad, a block of another loop or of the other kind (`rare`), or an edge that the target has already.
 3. `isel.h`: selection from the end of each block to its start, with what all targets share: calls and parameters, exceptions, copies.
    `x64-isel.cpp` and `a64-isel.cpp` say what an instruction of the machine takes in (addresses, loads, immediates, comparisons) and
    which registers the ABI gives to an argument.
+   On x86-64 a branch on a comparison with a number that another block made, or that has other readers, compares again instead of
+   testing the comparison's value. The sign of `(a ^ s) & (b ^ s)` for `s = a + b` (or of `(a ^ s) & (a ^ b)` for `s = a - b`, or the
+   same with a number taken away written as its negative added), which is how the IL asks whether a signed sum overflowed, is the
+   sum's own overflow flag when the four instructions end the block and nothing else reads the three in the middle: `add; jo`. A
+   function whose calls are all tail calls (the call ends its block and its result is returned or unread, no stack argument, no
+   `alloc`) has no frame, as one without calls: a wrapper that adds an argument is the jump alone.
 4. `regalloc.cpp`, for any `Machine` (`ir.h`: its registers, and which of them a call keeps): first which values are in registers at each point (spilling what is used furthest away, by loop depth), then
    registers in a walk over the dominator tree, with hints for calls, two-address forms and phis; moves on edges in parallel;
    slots shared by phis; constants made anew instead of spilled.
@@ -521,7 +534,7 @@ A loop that stays scalar for want of an option says so: `root: line 14: loop not
 
 ## Checks
 
-`tests/pathb-cg/run.sh` runs the tests of the IL (`tests/il`, which are QBE's) and `cases/` through it, and random functions (`fuzz.rb`; they throw and catch as well). What those have to print,
+`tests/pathb-cg/flags/` has the branches on a value already tested, the overflow flag and the functions that only jump away, each with the forms that have to stay (a value changed or read between, a third operand, a carry, a call whose result is used or that takes an `alloc`'s address) and a C program for the values. `tests/pathb-cg/run.sh` runs the tests of the IL (`tests/il`, which are QBE's) and `cases/` through it, and random functions (`fuzz.rb`; they throw and catch as well). What those have to print,
 the C++ compiler says: `il-c.rb` writes their IL as C++, which runs on this machine, whatever the target is. It has the target's NaN and, for csky_fpu, 0 for
 a denormal float. `pads.il` has the forms of the exception tables that the emitter does not write, `swap.rb` makes
 values that change places far away in a frame, and input that is not the IL has to give the line. Random signatures (`abi.rb`) are compiled by it, twice, and by the C compiler, and each calls

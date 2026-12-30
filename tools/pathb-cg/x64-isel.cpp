@@ -188,10 +188,66 @@ struct X64Sel : Sel {
     return cc;
   }
 
+  // The branch's value is the overflow of a signed sum or difference made in this block, as two exclusive-ors and the sign
+  // of their conjunction tell it (`((a ^ s) & (b ^ s)) < 0` for s = a + b, `((a ^ b) & (a ^ s)) < 0` for s = a - b): the
+  // flag of the addition itself. Nothing but those instructions is between the sum and the block's end, so nothing else
+  // sets the flags behind it (the allocator's moves and constants leave them: Emit::flags). Returns the condition, or 255.
+  Ref flagged = 0;   // the sum whose instruction has to set the flags: an add or a sub, not an lea
+  uint8_t overflow(const Ins &c) {
+    if (ia32 && c.acls != W) return 255;
+    if (c.cc != CcL && c.cc != CcGE) return 255;
+    if ((c.acls != L && c.acls != W) || !f.isnum(c.b) || f.num(c.b) != 0 || c.a <= 0) return 255;
+    auto here = [&](Ref r, uint8_t op) -> Ins * {
+      Ins *d = def(r);
+      return d && d->op == op && d->cls == c.acls && f.tmp[r].blk == cb ? d : nullptr;
+    };
+    auto once = [&](Ref r) { return f.tmp[r].nuse == 1 && !need[r]; };
+    auto trunc = [](int64_t v, uint8_t k) { return k == W ? (int64_t)(int32_t)v : v; };
+    Ins *both = here(c.a, And);
+    if (!both || !once(c.a) || both->a <= 0 || both->b <= 0 || both->a == both->b) return 255;
+    Ins *x = here(both->a, Xor), *y = here(both->b, Xor);
+    if (!x || !y || !once(both->a) || !once(both->b) || f.tmp[c.to].nuse != 1) return 255;
+    for (int turn = 0; turn < 4; turn++) {
+      const Ins *xs = turn & 2 ? y : x, *ys = turn & 2 ? x : y;
+      const Ref s = turn & 1 ? xs->b : xs->a, xo = turn & 1 ? xs->a : xs->b;   // xs = s ^ xo
+      if (s <= 0) continue;
+      Ins *sum = here(s, Add);
+      if (sum) {   // ys = s ^ the other operand; or a difference by a number, written as the sum with its negative
+        const Ref yo = ys->a == s ? ys->b : ys->b == s ? ys->a : 0;
+        const bool plain = yo && ((sum->a == xo && sum->b == yo) || (sum->a == yo && sum->b == xo));
+        const Ref k = ys->a == sum->a ? ys->b : ys->b == sum->a ? ys->a : 0;
+        const bool less = xo == sum->a && sum->a > 0 && k && f.isnum(k) && f.isnum(sum->b) && f.num(sum->b) != INT64_MIN &&
+                          trunc(f.num(k), c.acls) == trunc(-f.num(sum->b), c.acls) && trunc(f.num(k), c.acls) != (c.acls == W ? INT32_MIN : INT64_MIN);
+        if (!plain && !less) continue;
+      } else if ((sum = here(s, Sub))) {   // xs = s ^ a, ys = a ^ b
+        if (xo != sum->a || !((ys->a == sum->a && ys->b == sum->b) || (ys->a == sum->b && ys->b == sum->a))) continue;
+        if (sum->a <= 0) continue;
+      } else
+        continue;
+      if (f.isnum(sum->b) && f.num(sum->b) == 0) continue;   // (no instruction: no flags)
+      // between the sum and the end: the four instructions only
+      const int32_t at = f.tmp[s].ins;
+      const std::vector<Ins> &v = f.blk[cb].ins;
+      bool clear = at >= 0;
+      for (size_t k = (size_t)at + 1; clear && k < v.size(); k++)
+        clear = v[k].op == Nop || &v[k] == x || &v[k] == y || &v[k] == both || &v[k] == &c;
+      if (!clear) continue;
+      flagged = s;
+      need[s] = 1;
+      return c.cc == CcL ? CcO : invert(CcO);
+    }
+    return 255;
+  }
+
   // Emits what tells whether R is 0; returns the condition for not.
   uint8_t condition(Ref r, int32_t p) override {
     Ins *d = def(r);
+    if (d && d->op == Cmp && f.tmp[r].blk == cb)
+      if (uint8_t cc = overflow(*d); cc != 255) return cc;
     if (d && d->op == Cmp && (f.tmp[r].blk == cb || f.tmp[r].nuse == 1)) return compare(*d, p);
+    // a comparison with a number, made in another block and read more than once: compared again here (an instruction, as
+    // the test of its truth is), so that a truth every reader of which is a branch is never made
+    if (int64_t v; d && d->op == Cmp && !isfp(d->acls) && d->a > 0 && isimm(d->b, d->acls, &v)) return compare(*d, p);
     MIns o = make(MTest, W);
     o.a = o.b = use(r, W);
     out(o);
@@ -588,7 +644,7 @@ struct X64Sel : Sel {
         pend.swap(made);
         return flush();
       }
-      case Add: return isfp(i.cls) ? binary(i, p, AluFadd, true) : add(i, p);
+      case Add: return isfp(i.cls) ? binary(i, p, AluFadd, true) : i.to == flagged ? binary(i, p, AluAdd, true) : add(i, p);
       case Sub: return binary(i, p, isfp(i.cls) ? AluFsub : AluSub, false);
       case Mul: return multiply(i, p);
       case Div: case Rem: case Udiv: case Urem: return divide(i, p);
