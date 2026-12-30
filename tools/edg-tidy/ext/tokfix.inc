@@ -94,7 +94,8 @@ static void tokfix_casting(an_expr_node_ptr e) {
   }
   /* The operand as written, behind what the front end added. */
   while (in->kind == enk_operation && in->variant.operation.operands != NULL &&
-         in->variant.operation.kind != eok_ref_indirect && (in->compiler_generated || in->variant.operation.kind == eok_array_to_pointer ||
+         in->variant.operation.kind != eok_ref_indirect &&
+         in->variant.operation.kind != eok_points_to_field && in->variant.operation.kind != eok_dot_field && (in->compiler_generated || in->variant.operation.kind == eok_array_to_pointer ||
           (tidy_is_conversion(in->variant.operation.kind) &&
            in->expr_range.start.seq == in->variant.operation.operands->expr_range.start.seq &&
            in->expr_range.start.column == in->variant.operation.operands->expr_range.start.column))) {
@@ -146,6 +147,57 @@ static void tokfix_casting(an_expr_node_ptr e) {
   const std::string message = std::string("C-style casts are discouraged; use ") + use;
   tidy_report(&e->expr_range.start, "google-readability-casting", message.c_str());
 }
+
+/* readability-use-std-min-max: the fix names the type where the compared
+   operands, as written, are not of one type. */
+static void tokfix_min_max(a_statement_ptr s) {
+  if (s->kind != stmk_if || s->expr == NULL) return;
+  an_expr_node_ptr c = s->expr;
+  while (c->kind == enk_operation && c->compiler_generated && c->variant.operation.operands != NULL &&
+         c->variant.operation.operands->next == NULL) {
+    c = c->variant.operation.operands;
+  }
+  if (c->kind != enk_operation || (c->variant.operation.kind != eok_lt && c->variant.operation.kind != eok_gt &&
+                                   c->variant.operation.kind != eok_le && c->variant.operation.kind != eok_ge)) {
+    return;
+  }
+  a_type_ptr written[2], converted = NULL;
+  int i = 0, constants = 0;
+  for (an_expr_node_ptr o = c->variant.operation.operands; o != NULL && i < 2; o = o->next, ++i) {
+    an_expr_node_ptr in = o;
+    while (in->kind == enk_operation && in->compiler_generated && in->variant.operation.operands != NULL &&
+           in->variant.operation.kind != eok_ref_indirect && tidy_is_conversion(in->variant.operation.kind)) {
+      in = in->variant.operation.operands;
+    }
+    if (in->kind == enk_constant) constants |= 1 << i;
+    if (o->type == NULL || in->type == NULL) return;
+    written[i] = in->type;
+    if (skip_typerefs(written[i])->kind == tk_pointer && skip_typerefs(written[i])->variant.pointer.is_reference) {
+      written[i] = skip_typerefs(written[i])->variant.pointer.type;
+    }
+    written[i] = make_unqualified_type(written[i]);
+    converted = o->type;
+  }
+  if (i != 2 || is_template_dependent_type(written[0]) || is_template_dependent_type(written[1])) return;
+  /* A folded literal carries the converted type: fixes.cc reads it from the
+     text, and needs the other operand's. */
+  if (constants == 3) return;
+  converted = skip_typerefs(converted);
+  a_type_ptr named = converted;
+  for (int k = 1; k >= 0; --k) {
+    if ((constants & (1 << k)) == 0 && identical_types(skip_typerefs(written[k]), converted)) named = written[k];
+  }
+  a_boolean sugared = FALSE;
+  std::string type = "<" + tidy_type_str(named, FALSE, &sugared) + ">";
+  if (constants != 0) {
+    type += "|" + std::to_string(constants) + "|" +
+            tidy_type_str(skip_typerefs(written[constants == 1 ? 1 : 0]), TRUE, NULL);
+  } else if (identical_types(skip_typerefs(written[0]), skip_typerefs(written[1]))) {
+    type = "=";
+  }
+  tidy_report(&s->position, "readability-use-std-min-max", "<hint>", type.c_str());
+}
+static RegisterSem tokfix_min_max_sem({NULL, tokfix_min_max, NULL, NULL, NULL});
 
 static RegisterSem tokfix_casting_sem({tokfix_casting, NULL, NULL, NULL, NULL});
 static RegisterSem tokfix_sem({tokfix_throw_copy, NULL, tokfix_copy_constructor_init, NULL, NULL});

@@ -962,6 +962,10 @@ FileResult process_single_file(const std::string &file_path,
             o.typed = true;
           }
         }
+      } else if (d.message == kHint) {
+        for (Diagnostic &o : *to) {
+          if (o.check == d.check && o.line == d.line && o.col == d.col) o.hint = d.hint;
+        }
       } else if (!d.hint.empty() && std::any_of(to->begin(), to->end(), [&](const Diagnostic &o) {
                    return o.check == d.check && o.line == d.line && o.col == d.col;
                  })) {

@@ -1309,6 +1309,7 @@ static void tidy_ctor_hooks(a_dynamic_init_ptr d);
 static const a_source_position *g_element_pos = NULL;
 
 /* The run-time parts of a braced initializer. */
+static std::string tidy_qualified_name(const a_source_correspondence *s);
 static void tidy_report(a_source_position *pos, const char *check, const char *msg, const char *entity = NULL);
 /* The array size every arm of a (nested) conditional's literals has, else 0. */
 static a_targ_size_t tidy_literal_size(an_expr_node_ptr e) {
@@ -1710,9 +1711,25 @@ static void tidy_check_wave6_operation(an_expr_node_ptr expr) {
       an_expr_node_ptr inner = object->variant.operation.operands;
       object = inner->next != NULL && inner->next->expr_range.start.seq != 0 ? inner->next : inner;
     }
+    /* The fix writes the object's class for the object: `Class::|member`. */
+    std::string hint;
+    a_type_ptr held = skip_typerefs(ops->type);
+    if (op == eok_points_to_static && held->kind == tk_pointer) held = skip_typerefs(held->variant.pointer.type);
+    const char *member = ops->next->kind == enk_variable
+                             ? tidy_name(&ops->next->variant.variable.ptr->source_corresp)
+                             : tidy_name(&ops->next->variant.routine.ptr->source_corresp);
+    if ((held->kind == tk_class || held->kind == tk_struct || held->kind == tk_union) && member != NULL &&
+        !held->variant.class_struct_union.is_template_class && tidy_name(&held->source_corresp) != NULL &&
+        !tidy_in_std(&held->source_corresp)) {
+      const std::string name = tidy_qualified_name(&held->source_corresp).substr(2);
+      /* clang-tidy edits only a short qualifier. */
+      size_t parts = 1;
+      for (size_t at = name.find("::"); at != std::string::npos; at = name.find("::", at + 2)) ++parts;
+      if (parts <= 3) hint = name + "::|" + member;
+    }
     tidy_report(object->expr_range.start.seq != 0 ? &object->expr_range.start : &expr->expr_range.start,
                 "readability-static-accessed-through-instance",
-                "static member accessed through instance");
+                "static member accessed through instance", hint.c_str());
   }
 
   if (op == eok_derived_class_cast && ops != NULL && ops->type != NULL && expr->type != NULL) {
@@ -3479,8 +3496,19 @@ static void tidy_check_local_var_list(const std::vector<a_variable_ptr> &locals)
       char msg[512];
       snprintf(msg, sizeof(msg), "variable '%s' is not initialized",
                lvname ? lvname : "<unnamed>");
+      /* What the fix writes: nothing for an enum. */
+      const char *value = "";
+      if (lvt->kind == tk_pointer) {
+        value = C_dialect == C_dialect_cplusplus ? " = nullptr" : " = NULL";
+      } else if (lvt->kind == tk_float) {
+        value = " = NAN";
+      } else if (lvt->variant.integer.bool_type) {
+        value = " = false";
+      } else if (!lvt->variant.integer.enum_type) {
+        value = " = 0";
+      }
       push_sem_diag(EDG_SEM_INIT_VARIABLES, "cppcoreguidelines-init-variables",
-                    (uint32_t)lvline, lvcol, msg, lvname);
+                    (uint32_t)lvline, lvcol, msg, value);
     }
 
     /* bugprone-unused-local-non-trivial-variable */
