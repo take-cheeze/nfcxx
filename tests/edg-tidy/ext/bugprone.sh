@@ -1146,3 +1146,85 @@ END
 out=$("$BIN" --semantic --checks='-*,fuchsia-default-arguments-calls' "$TMP/defargs/defargs_b.cpp" -- -std=c++17 2>&1) || true
 got=$(sed -n 's/^.*\.cpp:\([0-9]*:[0-9]*\): warning:.*$/\1/p' <<<"$out" | sort -u -t: -k1,1n -k2,2n | tr '\n' ' ')
 assert_eq "defargs: lines of defargs_b.cpp" "$got" "4:16 4:56 7:7 8:20 9:19 10:19 14:29 14:67 16:66 18:33 "
+
+# Returns and stream operators in template prototypes.
+# Expected lines are clang-tidy 23's.
+echo "=== constproto: misc-const-correctness ==="
+mkdir -p "$TMP/constproto"
+cat > "$TMP/constproto/constproto_h.cpp" <<'END'
+#include <string>
+#include <sstream>
+template <typename F> void e(F reg, std::ostringstream &out) {
+std::string r = reg();
+out << r;
+}
+template <typename F> void f(F reg, std::ostringstream &out) {
+long c = reg(); long d = 3;
+out << c << d;
+}
+int main() { std::ostringstream o; e([]{ return std::string(); }, o); f([]{return 1;}, o); }
+END
+out=$("$BIN" --semantic --checks='-*,misc-const-correctness' "$TMP/constproto/constproto_h.cpp" -- -std=c++17 2>&1) || true
+got=$(sed -n 's/^.*\.cpp:\([0-9]*:[0-9]*\): warning:.*$/\1/p' <<<"$out" | sort -u -t: -k1,1n -k2,2n | tr '\n' ' ')
+assert_eq "constproto: lines of constproto_h.cpp" "$got" "4:1 8:1 8:17 "
+cat > "$TMP/constproto/constproto_l.cpp" <<'END'
+#include <sstream>
+#include <string>
+template <typename F> auto e1(F reg, std::ostringstream &out) { long d = 3; reg(); out << d; }
+template <typename F> auto e2(F reg, std::ostringstream &out) { long d = reg(); out << d; }
+template <typename F> auto e3(F reg, std::ostringstream &out) { std::string r = "a"; out << r; }
+template <typename F> auto e4(F reg, std::ostringstream &out) { long c = 1; long d = 3; out << c << d; }
+template <typename F> auto e5(F reg, std::ostringstream &out) { long d = 3; out << d << reg(); }
+template <typename F> auto e6(F reg, std::ostringstream &out) { long d = 3; out << d; return reg(); }
+int main() { std::ostringstream o; auto f = []{return 1;}; e1(f,o); e2(f,o); e3(f,o); e4(f,o); e5(f,o); e6(f,o); }
+END
+out=$("$BIN" --semantic --checks='-*,misc-const-correctness' "$TMP/constproto/constproto_l.cpp" -- -std=c++17 2>&1) || true
+got=$(sed -n 's/^.*\.cpp:\([0-9]*:[0-9]*\): warning:.*$/\1/p' <<<"$out" | sort -u -t: -k1,1n -k2,2n | tr '\n' ' ')
+assert_eq "constproto: lines of constproto_l.cpp" "$got" "3:65 4:65 5:65 6:65 6:77 7:65 8:65 9:36 "
+cat > "$TMP/constproto/constproto_d.cpp" <<'END'
+long g();
+template <typename F> int e1(F &&reg) { long c = 1; return c; }
+template <typename F> int e2(F reg) { long c = 1; return c; }
+template <typename F> long e3(F &&reg) { long c = 1; return c; }
+template <typename F> void e4(F &&reg) { long c = 1; }
+template <typename F> void e5(F &&reg) { long c = 1; reg(); }
+template <typename F> int e6(long av) { long c = av; return c; }
+int f7(long av) { long c = av; return c; }
+END
+out=$("$BIN" --semantic --checks='-*,misc-const-correctness' "$TMP/constproto/constproto_d.cpp" -- -std=c++17 2>&1) || true
+got=$(sed -n 's/^.*\.cpp:\([0-9]*:[0-9]*\): warning:.*$/\1/p' <<<"$out" | sort -u -t: -k1,1n -k2,2n | tr '\n' ' ')
+assert_eq "constproto: lines of constproto_d.cpp" "$got" "2:41 3:39 4:42 5:42 6:42 7:41 8:19 "
+cat > "$TMP/constproto/constproto_e.cpp" <<'END'
+void v(long); long g(); struct S { long m; S(long); };
+template <typename F> void e1(F reg, long av) { long c = av; long y = c; (void)y; }
+template <typename F> void e2(F reg, long av) { long c = av; long x; x = c; }
+template <typename F> void e3(F reg, long av) { long c = av; v(c); }
+template <typename F> void e4(F reg, long av) { long c = av; if (c) v(1); }
+template <typename F> void e5(F reg, long av) { long c = av; v(c + 1); }
+template <typename F> void e6(F reg, long av) { long c = av; long a[2] = {c, 1}; }
+template <typename F> void e9(F reg, long av) { long c = av; while (c > 0) break; }
+template <typename F> void e10(F reg, long av) { long c = av; switch (c) { default: break; } }
+template <typename F> void e11(F reg, long av) { long c = av; for (long i = c; i < 2; ++i) {} }
+template <typename F> void e12(F reg, long av) { long c = av; long y = c ? c : 1; }
+template <typename F> void e13(F reg, long av) { long c = av; auto y = c; }
+template <typename F> void e14(F reg, long av) { long c = av; v(static_cast<int>(c)); }
+template <typename F> void e15(F reg, long av) { long c = av; int *p = new int[c]; delete[] p; }
+template <typename F> void e16(F reg, long av) { long c = av; throw c; }
+template <typename F> void e17(F reg, long av) { long c = av; int a[4]; a[c] = 1; }
+template <typename F> void e18(F reg, long av) { long c = av; long y = -c; y = c, v(y); }
+END
+out=$("$BIN" --semantic --checks='-*,misc-const-correctness' "$TMP/constproto/constproto_e.cpp" -- -std=c++17 2>&1) || true
+got=$(sed -n 's/^.*\.cpp:\([0-9]*:[0-9]*\): warning:.*$/\1/p' <<<"$out" | sort -u -t: -k1,1n -k2,2n | tr '\n' ' ')
+assert_eq "constproto: lines of constproto_e.cpp" "$got" "2:49 2:62 3:49 4:49 5:49 6:49 7:49 7:62 8:49 9:50 10:50 11:50 11:63 12:50 12:63 13:50 14:50 14:63 15:50 16:50 17:50 "
+cat > "$TMP/constproto/constproto_c.cpp" <<'END'
+long g();
+template <typename F> void e1(F reg, long av) { long c = av; }
+template <typename F> void e2(F reg) { long c = g(); }
+template <typename F> void e3(F reg) { long c = 1; }
+template <typename F> void e4(F reg) { long c = g(); reg(c); }
+template <typename F> void e5(F reg) { int c = 1; reg(); (void)c; }
+void e6(long av) { long c = av; }
+END
+out=$("$BIN" --semantic --checks='-*,misc-const-correctness' "$TMP/constproto/constproto_c.cpp" -- -std=c++17 2>&1) || true
+got=$(sed -n 's/^.*\.cpp:\([0-9]*:[0-9]*\): warning:.*$/\1/p' <<<"$out" | sort -u -t: -k1,1n -k2,2n | tr '\n' ' ')
+assert_eq "constproto: lines of constproto_c.cpp" "$got" "2:49 3:40 4:40 6:40 7:20 "

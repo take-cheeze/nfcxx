@@ -498,6 +498,7 @@ struct TidyMutation {
   /* Where a variable is copied from, outside any loop. */
   std::unordered_map<const void *, an_expr_node_ptr> copied;
   int loops = 0;
+  a_boolean by_value = FALSE; /* the function returns no reference */
   /* `v[i]` through the non-const operator writes v only if the result is
      written (performance-unnecessary-copy-initialization). */
   a_boolean const_overloads = FALSE;
@@ -894,6 +895,12 @@ struct TidyMutation {
       case eok_bool_cast:
         for (an_expr_node_ptr o = ops; o != NULL; o = o->next) expr(o, FALSE);
         return;
+      case eok_shiftl:
+        /* In a template's prototype `stream << x` is left an operator, which
+           writes the stream and never `x`. */
+        expr(ops, w);
+        if (ops->next != NULL) expr(ops->next, FALSE);
+        return;
       case eok_padd:
       case eok_psubtract:
         for (an_expr_node_ptr o = ops; o != NULL; o = o->next) expr(o, w && !const_target(e->type));
@@ -1054,7 +1061,13 @@ struct TidyMutation {
           a_type_ptr rt = skip_typerefs(re->variant.variable.ptr->type);
           if (tidy_is_class(rt) && (tidy_class_has_move_ctor(rt) || tidy_moves_implicitly(rt))) mutated.insert(re->variant.variable.ptr);
         }
-        expr(s->expr, TRUE);
+        {
+          /* A template's prototype returns a number by naming it, with no
+             conversion to show that it is only read. */
+          a_type_ptr rt = s->expr != NULL && s->expr->kind == enk_variable && s->expr->type != NULL
+                              ? skip_typerefs(s->expr->type) : NULL;
+          expr(s->expr, !by_value || rt == NULL || (rt->kind != tk_integer && rt->kind != tk_float));
+        }
         dinit(s->variant.return_dynamic_init);
         break;
       }
@@ -4394,6 +4407,11 @@ static void tidy_check_const_params(a_routine_ptr rout, a_scope_ptr fscope, cons
 /* The analyses that need a function's body as a whole. */
 static void tidy_check_body(a_routine_ptr rout, a_type_ptr owner, a_scope_ptr fscope) {
   TidyMutation m;
+  a_type_ptr ft = skip_typerefs(rout->type);
+  if (ft->kind == tk_routine) {
+    a_type_ptr rt = skip_typerefs(ft->variant.routine.return_type);
+    m.by_value = !(rt->kind == tk_pointer && (rt->variant.pointer.is_reference || rt->variant.pointer.is_rvalue_reference));
+  }
   if (fscope->assoc_block != NULL) m.stmt(fscope->assoc_block);
   for (a_constructor_init_ptr ci = fscope->variant.routine.constructor_inits; ci != NULL; ci = ci->next) {
     m.dinit(ci->initializer);
