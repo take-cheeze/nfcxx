@@ -99,16 +99,21 @@ process's work, the sizes of the functions and the names each part uses.
 ## Lanes
 
 The compiled helper has worker threads (`ThreadRactor`, `mrbbc-thread-ractor.md`; x86-64 Linux, where it is built with 8-byte
-values), and with `--jobs=N` it does two things by up to 8 lanes (`FlatLanes`), each a thread that reads this process's
+values), and with `--jobs=N` it does four things by up to 8 lanes (`FlatLanes`), each a thread that reads this process's
 objects and whose results the process takes over without a copy:
 
+- **Leaving out what is unused** (`FlatPrefilter`). The text is cut as for reading, and each lane finds the chunks of its
+  piece, the name each defines and whether it is a root. The search from the roots is one thread's, a round at a time: its
+  rounds are too short for a lane to pay.
 - **Reading.** The text is cut at the starts of lines that begin a form, and each lane reads its piece with a table of names
   of its own, so no lane waits for another. The tables are then joined lane by lane in the text's order, which is the order
   one reader meets the names in, and each lane's atoms get the numbers one reader gives them: the forms are the same,
   number for number. A piece that a lane cannot read (a cut that was no boundary, a text no reader takes) sends the whole
   text to one reader.
-- **Measuring.** `--parts` needs every function's size before it lays the parts out: the lanes measure, the layout is one
-  thread's.
+- **Measuring.** `--parts` needs every function's size before it lays the parts out: the lanes measure, each about the same
+  number of nodes, and the layout is one thread's.
+- **The parts' text.** A lane for each part collects the names it uses and writes its forms to a String; the lists that
+  need every part's names, and the files, are one thread's. (Without threads, forked processes write the parts.)
 
 Under CRuby, and in a helper built without threads, the same code reads and measures in one go. `sqlite3.c`'s 19.7 MB of IR,
 32 processors, seconds:
@@ -119,10 +124,24 @@ Under CRuby, and in a helper built without threads, the same code reads and meas
 | 8-byte values, threads, `--jobs=1` | | 1.20 | | 222 MB |
 | 8 lanes | 0.09 | 0.92 | 2.36 | 317 MB |
 
+With the unused definitions left out and the parts' text made by lanes too (and a lane's literals kept, `mrbbc-thread-ractor.md`),
+milliseconds on the same file and on a C++ unit of five standard headers (2.4 MB of IR), old and new timed in turn:
+
+| | Left out | Parts | All passes | Compile |
+| --- | ---: | ---: | ---: | ---: |
+| `sqlite3.c`, before | 185 | 140 to 240 | 950 | 2,380 |
+| `sqlite3.c`, now | 75 | 90 | 800 | 2,220 |
+| C++ unit, before | 32 | | 65 | 485 |
+| C++ unit, now | 12 | | 49 | 474 |
+
+The objects are the same. The passes' peak memory on `sqlite3.c` is 402 MB where it was 357: a lane's garbage waits for
+its end. `NFCXX_IR_FLAT_TIMES=1` prints each step's time. A lane is slower than the first thread at the same work (its caches start
+cold, and the processor gives eight busy cores less than one), so a step under about 50 ms gains little, and the steps that
+are left are the ones that are one thread's by nature.
+
 The 8-byte layout alone is a quarter faster than the 4-byte one here and a third larger; the lanes' garbage is not collected
 until they end, which is the rest of the memory. The object is the same. What is left of the passes is the inliner (0.32 s),
-which follows the module's call graph, the hoist of pure calls (0.16 s), whose states are shared tables, and the writing of the
-parts (0.23 s, by forked processes).
+which follows the module's call graph, and the hoist of pure calls (0.10 s), whose rewrite is one thread's.
 
 ## What it does not take
 

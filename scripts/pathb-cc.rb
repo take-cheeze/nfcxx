@@ -295,7 +295,9 @@ def unit_jobs
 end
 
 # How many parts the code of a large unit is generated in, side by side (scripts/pathb-lto.rb --parts), or 0 on one processor. A
-# build runs several compiles at once: fewer parts than a link's module gets.
+# build runs several compiles at once: fewer parts than a link's module gets, 8, and 16 from 16 processors (sqlite3.c with 32:
+# 2.15 s in 8 parts, 1.96 s in 16 for 3% more processor time, and no slower beside 16 busy processes; 24 parts take a fifth
+# more processor time).
 def unit_parts
   return 0 if ENV["NFCXX_LTO_PARTITIONS"] == "0"
 
@@ -303,7 +305,7 @@ def unit_parts
   jobs = processors if ENV["NFCXX_LTO_JOBS"].to_s.empty?
   return 0 if jobs < 2
 
-  ENV["NFCXX_LTO_PARTITIONS"].to_s.empty? ? [2 * jobs, 8].min : ENV["NFCXX_LTO_PARTITIONS"].to_i
+  ENV["NFCXX_LTO_PARTITIONS"].to_s.empty? ? (jobs >= 16 ? 16 : [2 * jobs, 8].min) : ENV["NFCXX_LTO_PARTITIONS"].to_i
 end
 
 # The processors this process may use, as Etc.nprocessors, which a compiled build does not have; 0 where it cannot be told.
@@ -1207,7 +1209,8 @@ ssa_args = ["-o", s_path, *il_opts, *i386opt, *pic, *nopie, *ldopt, *safe, *asan
 # (A unit of a -flto=thin link, --lto-ir with its .imported list, is a unit like any other here; a merged module is cut
 # by the link step itself.)
 if in_parts && (cut > 1 || (cutter.empty? && File.size(ir) >= parts_min))
-  LTO[:parted] = system(RUBY, File.join(ROOT, "scripts", "pathb-lto.rb"), "--parts=#{ir}", "--obj=#{out}", "--dir=#{File.join(tmp, "parts")}", *(cut > 1 ? ["--cut=#{cut}"] : []),
+  # (--disable-gems: the script needs none, and RubyGems is half of its start, 20 ms)
+  LTO[:parted] = system(RUBY, "--disable-gems", File.join(ROOT, "scripts", "pathb-lto.rb"), "--parts=#{ir}", "--obj=#{out}", "--dir=#{File.join(tmp, "parts")}", *(cut > 1 ? ["--cut=#{cut}"] : []),
                         "--", *(LTO[:flags] + lto_extra(safe_on, asan_on, prof_on, src, ld_trap)).uniq) == true
 end
 if cut > 1 && !LTO[:parted]   # a part did not compile: the unit whole, whose IR the passes have not written yet

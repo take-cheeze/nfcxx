@@ -5451,8 +5451,9 @@ end
     out
   end
 
-  def module_context(forms)
-    facts, mod = scan_functions(forms)
+  # scan: scan_functions of forms, when the caller has it already
+  def module_context(forms, scan = nil)
+    facts, mod = scan || scan_functions(forms)
     self.nothrow = nothrow_callees(forms, facts)
     gs = forms.select { |g| head(g) == "global" }
     self.module_has_data = forms.any? { |f| %w[global data].include?(head(f)) }
