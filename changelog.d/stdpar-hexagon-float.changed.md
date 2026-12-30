@@ -1,0 +1,1 @@
+- `par_unseq` and stdexec loops on a Hexagon DSP (`scripts/stdpar-build.rb --target=hexagon`): loops over floats use the DSP's vector unit too, about ten times as fast (a saxpy over 2^20 floats 13.7 ms to 1.15 ms on a V68 cDSP). A float sum may be reordered; `NFCXX_STDPAR_HVX_FLOAT=0` turns it off.
