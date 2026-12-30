@@ -776,3 +776,98 @@ XEOF
 options4_case "omp.cc openmp-exception-escape IgnoredExceptions: 'G'" openmp-exception-escape omp.cc "-std=c++14 -fopenmp" '{CheckOptions: {openmp-exception-escape.IgnoredExceptions: "G"}}' <<'XEOF'
 6:3: an exception thrown inside of the OpenMP 'parallel' region is not caught in that same region [openmp-exception-escape]
 XEOF
+cat > "$TMP/options4/il.cc" <<'XEOF'
+void f() {}
+int v;
+struct S {};
+enum E { A };
+class C {};
+union U { int a; };
+template <class T> struct Tm {};
+extern "C" void g() {}
+XEOF
+options4_case "il.cc misc-use-internal-linkage " misc-use-internal-linkage il.cc "-std=c++20" '{CheckOptions: {}}' <<'XEOF'
+1:6: function 'f' can be made static or moved into an anonymous namespace to enforce internal linkage [misc-use-internal-linkage]
+2:5: variable 'v' can be made static or moved into an anonymous namespace to enforce internal linkage [misc-use-internal-linkage]
+3:8: struct 'S' can be moved into an anonymous namespace to enforce internal linkage [misc-use-internal-linkage]
+4:6: enum 'E' can be moved into an anonymous namespace to enforce internal linkage [misc-use-internal-linkage]
+5:7: class 'C' can be moved into an anonymous namespace to enforce internal linkage [misc-use-internal-linkage]
+6:7: union 'U' can be moved into an anonymous namespace to enforce internal linkage [misc-use-internal-linkage]
+7:27: struct 'Tm' can be moved into an anonymous namespace to enforce internal linkage [misc-use-internal-linkage]
+XEOF
+options4_case "il.cc misc-use-internal-linkage AnalyzeFunctions: false" misc-use-internal-linkage il.cc "-std=c++20" '{CheckOptions: {misc-use-internal-linkage.AnalyzeFunctions: false}}' <<'XEOF'
+2:5: variable 'v' can be made static or moved into an anonymous namespace to enforce internal linkage [misc-use-internal-linkage]
+3:8: struct 'S' can be moved into an anonymous namespace to enforce internal linkage [misc-use-internal-linkage]
+4:6: enum 'E' can be moved into an anonymous namespace to enforce internal linkage [misc-use-internal-linkage]
+5:7: class 'C' can be moved into an anonymous namespace to enforce internal linkage [misc-use-internal-linkage]
+6:7: union 'U' can be moved into an anonymous namespace to enforce internal linkage [misc-use-internal-linkage]
+7:27: struct 'Tm' can be moved into an anonymous namespace to enforce internal linkage [misc-use-internal-linkage]
+XEOF
+options4_case "il.cc misc-use-internal-linkage AnalyzeTypes: false" misc-use-internal-linkage il.cc "-std=c++20" '{CheckOptions: {misc-use-internal-linkage.AnalyzeTypes: false}}' <<'XEOF'
+1:6: function 'f' can be made static or moved into an anonymous namespace to enforce internal linkage [misc-use-internal-linkage]
+2:5: variable 'v' can be made static or moved into an anonymous namespace to enforce internal linkage [misc-use-internal-linkage]
+XEOF
+options4_case "il.cc misc-use-internal-linkage AnalyzeVariables: false" misc-use-internal-linkage il.cc "-std=c++20" '{CheckOptions: {misc-use-internal-linkage.AnalyzeVariables: false}}' <<'XEOF'
+1:6: function 'f' can be made static or moved into an anonymous namespace to enforce internal linkage [misc-use-internal-linkage]
+3:8: struct 'S' can be moved into an anonymous namespace to enforce internal linkage [misc-use-internal-linkage]
+4:6: enum 'E' can be moved into an anonymous namespace to enforce internal linkage [misc-use-internal-linkage]
+5:7: class 'C' can be moved into an anonymous namespace to enforce internal linkage [misc-use-internal-linkage]
+6:7: union 'U' can be moved into an anonymous namespace to enforce internal linkage [misc-use-internal-linkage]
+7:27: struct 'Tm' can be moved into an anonymous namespace to enforce internal linkage [misc-use-internal-linkage]
+XEOF
+cat > "$TMP/options4/ov.cc" <<'XEOF'
+struct B {
+  virtual void a(); virtual void b(); virtual ~B(); virtual void operator+(int); virtual void c(); virtual operator int();
+  protected: virtual void d();
+};
+struct D : B {
+private: void a() override; ~D() override; void operator+(int) override; operator int() override;
+protected: void b() override;
+public: void d() override; void c() override;
+};
+namespace n { struct N { virtual void q(); }; }
+struct M : n::N { private: void q() override; };
+XEOF
+options4_case "ov.cc misc-override-with-different-visibility " misc-override-with-different-visibility ov.cc "-std=c++20" '{CheckOptions: {}}' <<'XEOF'
+11:33: visibility of function 'q' is changed from public in class 'N' to private [misc-override-with-different-visibility]
+6:15: visibility of function 'a' is changed from public in class 'B' to private [misc-override-with-different-visibility]
+7:17: visibility of function 'b' is changed from public in class 'B' to protected [misc-override-with-different-visibility]
+8:14: visibility of function 'd' is changed from protected in class 'B' to public [misc-override-with-different-visibility]
+XEOF
+options4_case "ov.cc misc-override-with-different-visibility CheckDestructors: true" misc-override-with-different-visibility ov.cc "-std=c++20" '{CheckOptions: {misc-override-with-different-visibility.CheckDestructors: true}}' <<'XEOF'
+11:33: visibility of function 'q' is changed from public in class 'N' to private [misc-override-with-different-visibility]
+6:15: visibility of function 'a' is changed from public in class 'B' to private [misc-override-with-different-visibility]
+6:29: visibility of function '~D' is changed from public in class 'B' to private [misc-override-with-different-visibility]
+7:17: visibility of function 'b' is changed from public in class 'B' to protected [misc-override-with-different-visibility]
+8:14: visibility of function 'd' is changed from protected in class 'B' to public [misc-override-with-different-visibility]
+XEOF
+options4_case "ov.cc misc-override-with-different-visibility CheckOperators: true" misc-override-with-different-visibility ov.cc "-std=c++20" '{CheckOptions: {misc-override-with-different-visibility.CheckOperators: true}}' <<'XEOF'
+11:33: visibility of function 'q' is changed from public in class 'N' to private [misc-override-with-different-visibility]
+6:15: visibility of function 'a' is changed from public in class 'B' to private [misc-override-with-different-visibility]
+6:49: visibility of function 'operator+' is changed from public in class 'B' to private [misc-override-with-different-visibility]
+6:74: visibility of function 'operator int' is changed from public in class 'B' to private [misc-override-with-different-visibility]
+7:17: visibility of function 'b' is changed from public in class 'B' to protected [misc-override-with-different-visibility]
+8:14: visibility of function 'd' is changed from protected in class 'B' to public [misc-override-with-different-visibility]
+XEOF
+options4_case "ov.cc misc-override-with-different-visibility DisallowedVisibilityChange: widening" misc-override-with-different-visibility ov.cc "-std=c++20" '{CheckOptions: {misc-override-with-different-visibility.DisallowedVisibilityChange: widening}}' <<'XEOF'
+8:14: visibility of function 'd' is changed from protected in class 'B' to public [misc-override-with-different-visibility]
+XEOF
+options4_case "ov.cc misc-override-with-different-visibility DisallowedVisibilityChange: narrowing" misc-override-with-different-visibility ov.cc "-std=c++20" '{CheckOptions: {misc-override-with-different-visibility.DisallowedVisibilityChange: narrowing}}' <<'XEOF'
+11:33: visibility of function 'q' is changed from public in class 'N' to private [misc-override-with-different-visibility]
+6:15: visibility of function 'a' is changed from public in class 'B' to private [misc-override-with-different-visibility]
+7:17: visibility of function 'b' is changed from public in class 'B' to protected [misc-override-with-different-visibility]
+XEOF
+options4_case "ov.cc misc-override-with-different-visibility IgnoredFunctions: 'a;b'" misc-override-with-different-visibility ov.cc "-std=c++20" '{CheckOptions: {misc-override-with-different-visibility.IgnoredFunctions: "a;b"}}' <<'XEOF'
+11:33: visibility of function 'q' is changed from public in class 'N' to private [misc-override-with-different-visibility]
+8:14: visibility of function 'd' is changed from protected in class 'B' to public [misc-override-with-different-visibility]
+XEOF
+options4_case "ov.cc misc-override-with-different-visibility IgnoredFunctions: 'B::a'" misc-override-with-different-visibility ov.cc "-std=c++20" '{CheckOptions: {misc-override-with-different-visibility.IgnoredFunctions: "B::a"}}' <<'XEOF'
+11:33: visibility of function 'q' is changed from public in class 'N' to private [misc-override-with-different-visibility]
+7:17: visibility of function 'b' is changed from public in class 'B' to protected [misc-override-with-different-visibility]
+8:14: visibility of function 'd' is changed from protected in class 'B' to public [misc-override-with-different-visibility]
+XEOF
+options4_case "ov.cc misc-override-with-different-visibility IgnoredFunctions: 'n::N::q'" misc-override-with-different-visibility ov.cc "-std=c++20" '{CheckOptions: {misc-override-with-different-visibility.IgnoredFunctions: "n::N::q"}}' <<'XEOF'
+6:15: visibility of function 'a' is changed from public in class 'B' to private [misc-override-with-different-visibility]
+7:17: visibility of function 'b' is changed from public in class 'B' to protected [misc-override-with-different-visibility]
+8:14: visibility of function 'd' is changed from protected in class 'B' to public [misc-override-with-different-visibility]
+XEOF

@@ -2025,6 +2025,57 @@ static a_boolean tidy_is_interface(a_type_ptr t) {
   return TRUE;
 }
 
+static std::vector<std::string> tidy_option_items(const char *check, const char *name, const char *def);
+static std::string tidy_qualified_name(const a_source_correspondence *s);
+
+/* The routine of a base class that `like`, a destructor or an operator, overrides. */
+static a_routine_ptr tidy_find_base_special(a_type_ptr cls, a_routine_ptr like, a_type_ptr *found) {
+  a_class_type_supplement_ptr supp = class_type_supp(cls);
+  for (a_base_class_ptr bc = supp ? supp->base_classes : NULL; bc != NULL; bc = bc->next) {
+    if (!bc->direct) continue;
+    a_type_ptr base = skip_typerefs(bc->type);
+    a_class_type_supplement_ptr bs = class_type_supp(base);
+    for (an_il_entity_list_entry_ptr e = bs ? bs->member_declarations : NULL; e != NULL; e = e->next) {
+      if (e->entity.kind != iek_routine) continue;
+      a_routine_ptr r = (a_routine_ptr)e->entity.ptr;
+      if (r == NULL || r->special_kind != like->special_kind || !r->is_virtual) continue;
+      a_type_ptr a = skip_typerefs(r->type), b = skip_typerefs(like->type);
+      if (like->special_kind == sfk_operator && r->variant.opname_kind != like->variant.opname_kind) continue;
+      if (like->special_kind == sfk_conversion &&
+          skip_typerefs(a->variant.routine.return_type) != skip_typerefs(b->variant.routine.return_type)) continue;
+      a_param_type_ptr p = a->variant.routine.extra_info->param_type_list;
+      a_param_type_ptr q = b->variant.routine.extra_info->param_type_list;
+      while (p && q && skip_typerefs(p->type) == skip_typerefs(q->type)) { p = p->next; q = q->next; }
+      if (p == NULL && q == NULL) { *found = base; return r; }
+    }
+    if (a_routine_ptr r = tidy_find_base_special(base, like, found)) return r;
+  }
+  return NULL;
+}
+
+/* misc-override-with-different-visibility, with its options. */
+static void tidy_check_visibility(a_routine_ptr r, a_routine_ptr over, a_type_ptr base, const std::string &name) {
+  static const char *const check = "misc-override-with-different-visibility";
+  const an_access_specifier from = (an_access_specifier)over->source_corresp.access;
+  const an_access_specifier to = (an_access_specifier)r->source_corresp.access;
+  if (from == to) return;
+  const char *which = edg_tidy_option(check, "DisallowedVisibilityChange");
+  if (which != NULL && strcmp(which, "widening") == 0 && !(to < from)) return;
+  if (which != NULL && strcmp(which, "narrowing") == 0 && !(to > from)) return;
+  const std::string qualified = tidy_qualified_name(&over->source_corresp);
+  const std::string plain = qualified.substr(qualified.rfind(':') + 1);
+  for (const std::string &p : tidy_option_items(check, "IgnoredFunctions", "")) {
+    const std::string &subject = p.rfind("::", 0) == 0 ? qualified
+                                 : p.find(':') != std::string::npos ? qualified.substr(2) : plain;
+    if (edg_tidy_regex_found(p.c_str(), subject.c_str())) return;
+  }
+  const char *bn = tidy_name(&base->source_corresp);
+  char msg[512];
+  snprintf(msg, sizeof(msg), "visibility of function '%s' is changed from %s in class '%s' to %s", name.c_str(),
+           tidy_access_name(from), bn ? bn : "?", tidy_access_name(to));
+  tidy_report(&r->source_corresp.decl_position, check, msg);
+}
+
 static void tidy_check_wave7_class(a_type_ptr type) {
   if (type->kind == tk_union) return;
   a_class_type_supplement_ptr supp = class_type_supp(type);
@@ -2041,6 +2092,23 @@ static void tidy_check_wave7_class(a_type_ptr type) {
                 "inheriting multiple classes that aren't pure virtual is discouraged");
   }
   if (bases == 0) return;
+  const bool destructors = edg_tidy_option_bool("misc-override-with-different-visibility", "CheckDestructors", FALSE);
+  const bool operators = edg_tidy_option_bool("misc-override-with-different-visibility", "CheckOperators", FALSE);
+  for (an_il_entity_list_entry_ptr e = supp->member_declarations; (destructors || operators) && e != NULL; e = e->next) {
+    if (e->entity.kind != iek_routine) continue;
+    a_routine_ptr r = (a_routine_ptr)e->entity.ptr;
+    if (r == NULL || r->compiler_generated || !r->is_virtual) continue;
+    const bool destructor = r->special_kind == sfk_destructor;
+    if (destructor ? !destructors
+                   : !operators || (r->special_kind != sfk_operator && r->special_kind != sfk_conversion)) continue;
+    a_type_ptr base = NULL;
+    a_routine_ptr over = tidy_find_base_special(type, r, &base);
+    if (over == NULL) continue;
+    const char *n = tidy_name(&r->source_corresp);
+    std::string name = n != NULL ? n : "";
+    if (destructor) name = std::string("~") + cname;
+    tidy_check_visibility(r, over, base, name);
+  }
   for (an_il_entity_list_entry_ptr e = supp->member_declarations; e != NULL; e = e->next) {
     if (e->entity.kind != iek_routine) continue;
     a_routine_ptr r = (a_routine_ptr)e->entity.ptr;
@@ -2065,11 +2133,8 @@ static void tidy_check_wave7_class(a_type_ptr type) {
       snprintf(msg, sizeof(msg), "'%s::%s' shadows method with the same name in class '%s'", cname, rn,
                bn ? bn : "?");
       tidy_report(&r->source_corresp.decl_position, "bugprone-derived-method-shadowing-base-method", msg);
-    } else if (r->is_virtual && r->source_corresp.access != over->source_corresp.access) {
-      snprintf(msg, sizeof(msg), "visibility of function '%s' is changed from %s in class '%s' to %s", rn,
-               tidy_access_name((an_access_specifier)over->source_corresp.access), bn ? bn : "?",
-               tidy_access_name((an_access_specifier)r->source_corresp.access));
-      tidy_report(&r->source_corresp.decl_position, "misc-override-with-different-visibility", msg);
+    } else if (r->is_virtual) {
+      tidy_check_visibility(r, over, base, rn);
     }
   }
 }

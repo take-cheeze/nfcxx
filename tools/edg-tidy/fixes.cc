@@ -238,6 +238,7 @@ void nodiscard(const Source &s, size_t i, const Diagnostic &, Fixes &out) {
 
 void internal_linkage(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
   if (!starts(d.message, "function ") && !starts(d.message, "variable ")) return;
+  if (option_string("misc-use-internal-linkage", "FixMode", "UseStatic") == "None") return;
   const size_t from = s.declaration_start(i);
   for (size_t j = from; j < i; ++j) {
     if (s.is(j, "extern") || s.is(j, ",")) return;
