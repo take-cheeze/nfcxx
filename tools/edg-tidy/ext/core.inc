@@ -1264,3 +1264,103 @@ static RegisterSem const_member_reg([] {
 }());
 
 static RegisterSem core_reg({core_expr, core_statement, core_routine, core_type, core_scope});
+
+/* ---- modernize-loop-convert: what its fix declares ----
+
+   For each element access of an index loop, whether it may write through the
+   element.  Each access reports the loop's state so far; the last one stands. */
+
+struct CoreLoop {
+  a_source_position at;
+  int accesses = 0;
+  bool written = false;
+};
+static std::unordered_map<a_variable_ptr, CoreLoop> &core_loops() {
+  static std::unordered_map<a_variable_ptr, CoreLoop> loops;
+  return loops;
+}
+
+static a_variable_ptr core_variable(an_expr_node_ptr e) {
+  e = tidy_as_written(e);
+  while (e != NULL && e->kind == enk_operation && tidy_is_conversion(e->variant.operation.kind)) {
+    e = e->variant.operation.operands;
+  }
+  return e != NULL && e->kind == enk_variable ? e->variant.variable.ptr : NULL;
+}
+
+static void core_loop_statement(a_statement_ptr s) {
+  if (s->kind != stmk_for || s->expr == NULL || s->expr->kind != enk_operation) return;
+  a_variable_ptr index = core_variable(s->expr->variant.operation.operands);
+  if (index == NULL) return;
+  CoreLoop loop;
+  loop.at = s->position;
+  core_loops()[index] = loop;
+}
+
+/* The index variable `e` takes an element of an array or container by. */
+static a_variable_ptr core_element_index(an_expr_node_ptr e) {
+  if (e == NULL || e->kind != enk_operation) return NULL;
+  if (e->variant.operation.kind == eok_subscript) {
+    /* Of an array, not of a pointer, which has no range. */
+    an_expr_node_ptr o = e->variant.operation.operands;
+    if (o == NULL || o->kind != enk_operation || o->variant.operation.kind != eok_array_to_pointer) return NULL;
+    return core_variable(o->next);
+  }
+  if (e->variant.operation.kind != eok_ref_indirect) return NULL;
+  an_expr_node_ptr call = e->variant.operation.operands;
+  a_routine_ptr r = core_callee(call);
+  if (r == NULL || r->special_kind != sfk_operator || r->variant.opname_kind != onk_subscript) return NULL;
+  an_expr_node_ptr o = call->variant.operation.operands->next;
+  return o != NULL ? core_variable(o->next) : NULL;
+}
+
+/* How the loop declares its element, up to the name. */
+static std::string core_element_declaration(a_type_ptr element, bool written) {
+  const bool constant = (f_get_type_qualifiers(element, TRUE) & TQ_CONST) != 0;
+  a_type_ptr t = skip_typerefs(element);
+  if ((t->kind == tk_integer && !t->variant.integer.enum_type) || t->kind == tk_float) {
+    const std::string name = tidy_type_str(t, TRUE, NULL);
+    return written ? name + " & " : name + " ";
+  }
+  if (t->kind == tk_pointer) return constant || t->variant.pointer.is_reference ? "" : "auto & ";
+  if (written) return "auto & ";
+  if ((t->kind == tk_integer) || ((t->kind == tk_class || t->kind == tk_struct) && t->size <= 16 && tidy_trivially_copyable(t))) {
+    return "auto ";
+  }
+  return t->kind == tk_class || t->kind == tk_struct ? "const auto & " : "";
+}
+
+/* `element` used by `parent`, or by nothing this walk can see where it is NULL. */
+static void core_loop_access(an_expr_node_ptr element, an_expr_node_ptr parent) {
+  /* Parents are walked first: what one of them judged is not judged again. */
+  static std::unordered_set<an_expr_node_ptr> judged;
+  a_variable_ptr index = core_element_index(element);
+  if (index == NULL) return;
+  auto it = core_loops().find(index);
+  if (it == core_loops().end() || !judged.insert(element).second) return;
+  CoreLoop &loop = it->second;
+  const bool read = !element->is_lvalue ||
+                    (parent != NULL && parent->variant.operation.kind == eok_lvalue_adjust && parent->type != NULL &&
+                     (f_get_type_qualifiers(parent->type, TRUE) & TQ_CONST) != 0) ||
+                    (f_get_type_qualifiers(element->type, TRUE) & TQ_CONST) != 0;
+  ++loop.accesses;
+  loop.written = loop.written || !read;
+  const std::string hint = core_element_declaration(element->type, loop.written) + "|" + std::to_string(loop.accesses);
+  /* Not tidy_report, which keeps one finding of a check at a place. */
+  a_line_number line = 0;
+  if (tidy_in_primary(&loop.at, &line)) {
+    push_sem_diag(EDG_SEM_PLAIN, "modernize-loop-convert", (uint32_t)line, (uint32_t)loop.at.column, "<hint>", hint.c_str());
+  }
+}
+
+static void core_loop_expr(an_expr_node_ptr e) {
+  if (core_loops().empty() || e->kind != enk_operation) return;
+  for (an_expr_node_ptr o = e->variant.operation.operands; o != NULL; o = o->next) core_loop_access(o, e);
+  core_loop_access(e, NULL);
+}
+static RegisterSem core_loop_reg([] {
+  SemExtension e;
+  e.statement = core_loop_statement;
+  e.expr = core_loop_expr;
+  return e;
+}());

@@ -1752,6 +1752,121 @@ void prefer_initializer(const Source &s, size_t i, const Diagnostic &d, Fixes &o
   out.push_back({s.begin(i), s.end(semi) - s.begin(i), ""});
 }
 
+/* `for (i = 0; i < v.size(); ++i) v[i]` becomes `for (T x : v) x`, where the
+   front end saw every `v[i]` and said how to declare `x`. */
+void loop_convert(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
+  const size_t bar = d.hint.find('|');
+  if (bar == npos || bar == 0 || !s.is(i, "for") || !s.is(i + 1, "(")) return;
+  const std::string type = d.hint.substr(0, bar);
+  const size_t accesses = std::strtoul(d.hint.c_str() + bar + 1, nullptr, 10);
+  const size_t close = s.close(i + 1);
+  if (close == npos) return;
+  std::vector<size_t> semis;
+  for (size_t j = i + 2; j < close; ++j) {
+    if (s.is(j, ";")) semis.push_back(j);
+  }
+  if (semis.size() != 2) return;
+  size_t eq = i + 2;
+  while (eq < semis[0] && !s.is(eq, "=")) ++eq;
+  /* The index is the loop's own: one variable, declared here. */
+  if (eq >= semis[0] || eq < i + 4 || !s.word(eq - 1)) return;
+  for (size_t j = i + 2; j < eq; ++j) {
+    if (s.is(j, ",")) return;
+  }
+  const std::string &index = s.text(eq - 1);
+  /* `i < c.size()`, `i != c.size()` or `i < N` */
+  const size_t first = semis[0] + 3, last = semis[1] - 1;
+  if (first > last) return;
+  size_t from = npos, to = npos; /* the container's tokens */
+  std::string container, size;
+  if (last >= first + 3 && s.is(last, ")") && s.is(last - 1, "(") && s.is(last - 2, "size") && s.is(last - 3, ".")) {
+    from = first, to = last - 4;
+    container = s.slice(from, to);
+  } else if (first == last) {
+    size = s.text(first);
+  } else {
+    return;
+  }
+  const size_t open = close + 1;
+  size_t end = s.is(open, "{") ? s.close(open) : open;
+  if (!s.is(open, "{")) {
+    while (end < s.n && !s.is(end, ";")) {
+      if (s.is(end, "{")) return;
+      if (s.is(end, "(") || s.is(end, "[")) end = s.close(end);
+      if (end != npos) ++end;
+    }
+  }
+  if (end >= s.n) return;
+  std::vector<std::pair<size_t, size_t>> uses; /* first and last token of each `c[i]` */
+  for (size_t j = open; j <= end; ++j) {
+    if (!s.is(j, index.c_str()) || s.is(j - 1, ".") || s.is(j - 1, "->") || s.is(j - 1, "::")) continue;
+    if (!s.is(j - 1, "[") || !s.is(j + 1, "]")) return;
+    size_t b = j - 2;
+    if (b < open) return;
+    while (b >= 2 && (s.is(b - 1, ".") || s.is(b - 1, "->") || s.is(b - 1, "::"))) b -= 2;
+    const std::string base = s.slice(b, j - 2);
+    if (container.empty()) {
+      container = base;
+      from = b, to = j - 2;
+    } else if (base != container) {
+      return;
+    }
+    uses.emplace_back(b, j + 1);
+  }
+  if (uses.empty() || uses.size() != accesses || container.empty()) return;
+  /* A first statement that only names the element: clang-tidy takes its name. */
+  std::string alias;
+  if (s.is(open, "{") && uses.front().first >= open + 3) {
+    const size_t at = uses.front().first;
+    bool declares = s.is(at - 1, "=") && s.is(uses.front().second + 1, ";") && s.word(at - 2);
+    for (size_t j = open + 1; declares && j < at - 2; ++j) declares = !(s.is(j, ";") || s.is(j, "(") || s.is(j, "="));
+    if (declares && at - 2 > open + 1) alias = s.text(at - 2);
+  }
+  /* The name: the singular of the container's, else the index's. */
+  const std::string &last_word = s.text(size.empty() ? to : from);
+  std::string name = index;
+  size_t head = i;
+  while (head > 0 && !(enclosing(s, head).function && !enclosing(s, head - 1).function)) --head;
+  const size_t top = head > 0 ? s.declaration_start(head > 1 ? head - 2 : 0) : 0;
+  size_t stop = i;
+  while (stop < s.n && enclosing(s, stop + 1).function) ++stop;
+  const auto taken = [&](const std::string &candidate) {
+    static const std::set<std::string> keywords = {"int", "char", "bool", "auto", "this", "case", "class", "new", "for",
+                                                   "do", "if", "long", "short", "float", "double", "default", "operator"};
+    if (keywords.count(candidate) != 0) return true;
+    for (size_t j = top; j <= stop && j < s.n; ++j) {
+      if (s.is(j, candidate.c_str()) && !s.is(j - 1, ".") && !s.is(j - 1, "->")) return true;
+    }
+    return false;
+  };
+  for (const std::string suffix : {"s", "s_"}) {
+    if (last_word.size() > suffix.size() && ends(last_word, suffix.c_str())) {
+      const std::string one = last_word.substr(0, last_word.size() - suffix.size());
+      if (one == index || !taken(one)) {
+        name = one;
+        break;
+      }
+    }
+  }
+  std::string declared = type;
+  if (!alias.empty()) {
+    name = alias;
+    if (!s.is(uses.front().first - 3, "&") && !s.is(uses.front().first - 3, "&&")) { /* a copy of the element */
+      if (declared == "const auto & ") declared = "auto ";
+      else if (declared.find('&') != npos) return;
+    }
+    if (!s.is(uses.front().first - 3, "&") && !s.is(uses.front().first - 3, "&&") && declared.find("auto") == npos) {
+      declared = s.slice(open + 1, uses.front().first - 3) + " "; /* as the variable had it */
+    }
+    size_t rest = s.end(uses.front().second + 1);
+    while (rest < s.buf.text.size() && std::isspace(static_cast<unsigned char>(s.buf.text[rest]))) ++rest;
+    out.push_back({s.begin(open + 1), rest - s.begin(open + 1), ""});
+    uses.erase(uses.begin());
+  }
+  out.push_back({s.begin(i + 1), s.end(close) - s.begin(i + 1), "(" + declared + name + " : " + container + ")"});
+  for (const auto &use : uses) out.push_back({s.begin(use.first), s.end(use.second) - s.begin(use.first), name});
+}
+
 void member_const(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
   const auto found = member_declarations(s, i);
   for (size_t f : found) {
@@ -2383,6 +2498,7 @@ const Rule rules[] = {
     {"readability-simplify-boolean-expr", simplify_boolean},
     {"boost-use-ranges", boost_ranges},
     {"modernize-use-emplace", use_emplace},
+    {"modernize-loop-convert", loop_convert},
     {"modernize-min-max-use-initializer-list", min_max_list},
     {"modernize-return-braced-init-list", return_braced},
     {"readability-make-member-function-const", member_const},

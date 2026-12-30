@@ -894,7 +894,7 @@ bool any_semantic_check(const CheckFilter &filter) {
          filter.is_enabled("bugprone-reserved-identifier") || filter.is_enabled("cert-dcl51-cpp") ||
          filter.is_enabled("cert-dcl37-c") || filter.is_enabled("modernize-use-bool-literals") ||
          filter.is_enabled("readability-use-std-min-max") || filter.is_enabled("readability-named-parameter") ||
-         filter.is_enabled("modernize-min-max-use-initializer-list");
+         filter.is_enabled("modernize-min-max-use-initializer-list") || filter.is_enabled("modernize-loop-convert");
 }
 
 bool run_tier2_checks(const SourceBuffer &buf,
