@@ -1,6 +1,20 @@
-"""ffmpeg's deblock as an ONNX operator: what the operators of scripts/vision_filters.py are for the others. Python
+"""ffmpeg's deblock, bilateral and dblur as ONNX operators: what the operators of scripts/vision_filters.py are for the others. Python
 after ffmpeg 6.1.1's C, with the same operations in the same order: tested, not proved."""
+import ctypes
+import ctypes.util
+import math
+
 import numpy as np
+
+f32 = np.float32
+_libm = ctypes.CDLL(ctypes.util.find_library("m") or "libm.so.6")
+
+
+def _m(name, x):
+    """libm's float function, as the C code calls it."""
+    f = getattr(_libm, name)
+    f.restype, f.argtypes = ctypes.c_float, [ctypes.c_float]
+    return f32(f(float(x)))
 
 
 def _edges(size, block, last):
@@ -109,6 +123,78 @@ def _deblock(g, planes, a):
     return [g.where("Greater", place, reach, columns, made)]
 
 
+def _bilateral(g, planes, a):
+    """vf_bilateral.c: a recursive filter along the rows, forwards and backwards, then down and up the columns, of the pixels
+    (temp) and of their weights (factor). How much of the place before is kept goes with how close the two pixels of the source
+    are: alpha e^(-difference / (255 sigmaR)), alpha = e^(-sqrt(2) / sigmaS), looked up by the difference."""
+    v = planes[0]
+    sigma_s, sigma_r = f32(a["sigmaS"]), f32(a["sigmaR"])
+    inv_range = f32(1.0) / (sigma_r * f32(255))
+    with np.errstate(divide="ignore"):
+        alpha = _m("expf", -_m("sqrtf", 2) / sigma_s)
+    keep = f32(1.0) - alpha
+    table = [alpha * _m("expf", f32(-i) * inv_range) for i in range(256)] + [f32(0)]  # [256]: there is no place before
+    col, row = g.cols(list(range(v.w)), v.h), g.rows(list(range(v.h)), v.w)
+
+    def along(at, place, size, step):
+        """For each pixel, the weight of the one before it (step -1) or behind it (1) along `at`, 0 where there is none."""
+        other = g.pick(v, at, [min(max(i + step, 0), size - 1) for i in range(size)])
+        d = g.sub(v, other)
+        edge = 0 if step < 0 else size - 1
+        return g.real_table(table, g.where("Equal", place, edge, 256, g.clamp(g.max(d, g.mul(d, -1)), 0, 255)))
+
+    def ends(place, edge, first, other):
+        return g.real_where("Equal", place, edge, first, other)
+
+    x = g.real(v)
+    one = x * 0.0 + 1.0
+    rest = one * keep
+    before, behind = along(3, col, v.w, -1), along(3, col, v.w, 1)
+    temp = g.lrec(ends(col, 0, x, x * keep), before, 3) + g.lrec(ends(col, v.w - 1, x, x * keep), behind, 3, back=True)
+    # the last pixel's weight gets the 1 that the way back starts with
+    factor = g.lrec(ends(col, 0, one, rest), before, 3) + g.lrec(ends(col, v.w - 1, one, rest), behind, 3, back=True)
+    above, below = along(2, row, v.h, -1), along(2, row, v.h, 1)
+    low = v.h - 1
+    got = g.lrec(ends(row, 0, temp, temp * keep), above, 2)
+    weights = g.lrec(ends(row, 0, factor, factor * keep), above, 2)
+    got = got + g.lrec(ends(row, low, temp, temp * keep), below, 2, back=True)
+    weights = weights + g.lrec(ends(row, low, factor, factor * keep), below, 2, back=True)
+    return [(got / weights).nearest()]
+
+
+def _dblur_numbers(angle, radius):
+    """set_params of vf_dblur.c."""
+    angle = f32(float(f32(angle)) * math.pi / float(f32(180)))
+    radius = f32(radius)
+    mu, nu = _m("cosf", angle), _m("sinf", angle)
+    r1, r2, r3 = (mu * radius) * (mu * radius), (nu * radius) * (nu * radius), mu * nu * radius * radius
+    w1, w2 = _m("sqrtf", f32(.25) + r1), _m("sqrtf", f32(.25) + r2)
+    a0 = (w1 + f32(.5)) * (w2 + f32(.5)) - abs(r3)
+    a1, a2, a3 = f32(.5) + w2 - a0, f32(.5) + w1 - a0, a0 - w1 - w2
+    return f32(1.0) / a0, -a2 / a0, -a1 / a0, -a3 / a0, bool(r3 > 0)
+
+
+def _dblur(g, planes, a):
+    """vf_dblur.c: the rows from the second one down, each along x from the row above it, then those but the last up, along x
+    the other way from the row below; which way is first goes with the sign of R3."""
+    v = planes[0]
+    b0, b1, q, c, forward = _dblur_numbers(a["angle"], a["radius"])
+    x = g.real(v)
+
+    if v.h > 1:
+        first = g.pick(x, 2, [0])
+        down = g.dblur_rows(g.pick(x, 2, list(range(1, v.h))), first, b0, b1, q, c, not forward, False)
+        x = down._made(g.op("Concat", first.name, down.name, axis=2), -1e30, 1e30)
+        x.h = v.h
+        last = g.pick(x, 2, [v.h - 1])
+        up = g.dblur_rows(g.pick(x, 2, list(range(v.h - 1))), last, b0, b1, q, c, forward, True)
+        x = up._made(g.op("Concat", up.name, last.name, axis=2), -1e30, 1e30)
+        x.h = v.h
+    return [x.nearest()]
+
+
 WRITTEN = {
+    "bilateral": (("sigmaS", "sigmaR"), _bilateral),
+    "dblur": (("angle", "radius"), _dblur),
     "deblock": (("block", "weak", "thresholds"), _deblock),
 }

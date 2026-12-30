@@ -1,4 +1,4 @@
-"""ffmpeg's deblock: its options, as the operator of scripts/vision_filters_spatial.py."""
+"""ffmpeg's deblock, bilateral and dblur: their options, as the operator of scripts/vision_filters_spatial.py."""
 import numpy as np
 
 from vision_ffmpeg_filters import PLANAR, YUVA, _choice, _float, _int, _planes, one
@@ -21,6 +21,24 @@ def _deblock(f, o):
         f.on([p], "deblock", block=block, weak=int(weak), thresholds=thresholds)
 
 
+def _bilateral(f, o):
+    sigma_s, sigma_r = _float(o, "sigmaS", .1, 0, 512), _float(o, "sigmaR", .1, 0, 1)
+    if f32(sigma_r) == 0:
+        raise ValueError("bilateral: with sigmaR=0 the C code's table begins with a NaN")
+    bits = _int(o, "planes", 1, 0, 15)
+    for p in range(len(f.sub)):
+        if bits >> p & 1:
+            f.on([p], "bilateral", sigmaS=float(f32(sigma_s)), sigmaR=float(f32(sigma_r)))
+
+
+def _dblur(f, o):
+    angle, radius = _float(o, "angle", 45, 0, 360), _float(o, "radius", 5, 0, 8192)
+    for p in _planes(o, f):
+        f.on([p], "dblur", angle=float(f32(angle)), radius=float(f32(radius)))
+
+
 FILTERS = {
+    "bilateral": ((*PLANAR, *YUVA, "gbrap"), ["sigmaS", "sigmaR", "planes"], one(_bilateral)),
+    "dblur": ((*PLANAR, *YUVA, "gbrap"), ["angle", "radius", "planes"], one(_dblur)),
     "deblock": ((*PLANAR, *YUVA, "gbrap"), ["filter", "block", "alpha", "beta", "gamma", "delta", "planes"], one(_deblock)),
 }
