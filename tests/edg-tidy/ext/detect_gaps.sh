@@ -88,3 +88,114 @@ void f() {
 REAL_EOF
 real_case readability-qualified-auto "$TMP/real/qualified_auto_ref_to_pointer.cc" \
   "4:8 5:8 6:8 7:8 8:8 10:3 11:3 12:3"
+
+echo "=== real: copy_source_u ==="
+cat > "$TMP/real/copy_source_u.cc" <<'REAL_EOF'
+#include <string>
+#include <vector>
+struct Node { std::vector<Node> items; std::string text; const std::string& get() const; };
+const std::string& head_of(const Node&);
+const std::string& nothing();
+const std::string& by_int(int);
+const std::string& by_ref(const std::string&);
+Node make();
+void use(const std::string&);
+void f(const Node& x, Node& y, std::vector<Node> v, const std::string& s) {
+  const std::string a = head_of(x); use(a);
+  std::string b = head_of(y); use(b);
+  std::string c = nothing(); use(c);
+  std::string d = by_int(1); use(d);
+  std::string e = by_ref(s); use(e);
+  std::string g = x.get(); use(g);
+  std::string h = y.get(); use(h);
+  Node l; std::string i = head_of(l); use(i);
+  std::string j = head_of(v[0]); use(j);
+  std::string k = head_of(make()); use(k);
+  std::string m = by_ref("abc"); use(m);
+  for (const Node& it : v) { std::string n = head_of(it); use(n); }
+  std::string o = head_of(x.items[0]); use(o);
+}
+REAL_EOF
+real_case performance-unnecessary-copy-initialization "$TMP/real/copy_source_u.cc" \
+  "13:15 16:15 17:15"
+
+echo "=== real: copy_source_v ==="
+cat > "$TMP/real/copy_source_v.cc" <<'REAL_EOF'
+#include <string>
+#include <vector>
+#include <map>
+struct N { const std::string& get(int) const; static const std::string& st(); static const std::string& st2(int); const std::string& get2(const std::string&) const; };
+void use(const std::string&);
+const std::string& two(const char*, int);
+const std::string& fc(const char*);
+void f(const N& x, const std::vector<std::string>& v, const std::map<int,std::string>& m, int i) {
+  std::string a = x.get(1); use(a);
+  std::string b = x.get(i); use(b);
+  std::string c = v.at(0); use(c);
+  std::string d = v[i]; use(d);
+  std::string e = m.at(i); use(e);
+  std::string g = N::st(); use(g);
+  std::string h = N::st2(2); use(h);
+  std::string k = x.get2("a"); use(k);
+  std::string l = v.front(); use(l);
+  std::string n = fc("x"); use(n);
+  std::string o = two("x", 1); use(o);
+}
+REAL_EOF
+real_case performance-unnecessary-copy-initialization "$TMP/real/copy_source_v.cc" \
+  "9:15 10:15 11:15 12:15 13:15 14:15 17:15"
+
+echo "=== real: copy_source_w ==="
+cat > "$TMP/real/copy_source_w.cc" <<'REAL_EOF'
+#include <string>
+#include <vector>
+struct N { const std::string& get2(const std::string&) const; const std::string& g3(const int&) const; const std::string& g4(const char*) const; std::string s; };
+void use(const std::string&);
+N make(); N glob;
+struct H { N n; std::vector<std::string> v;
+void f(const N& x, const std::string& s, int i, N* p) {
+  std::string a = x.get2(s); use(a);
+  std::string b = x.g3(1); use(b);
+  std::string c = x.g3(i); use(c);
+  std::string d = x.g4("q"); use(d);
+  std::string e = make().get2(s); use(e);
+  std::string g = glob.get2(s); use(g);
+  std::string h = n.get2(s); use(h);
+  std::string k = p->get2(s); use(k);
+  std::string l = v.at(0); use(l);
+  std::string m = v[x.s.size()]; use(m);
+}
+};
+REAL_EOF
+real_case performance-unnecessary-copy-initialization "$TMP/real/copy_source_w.cc" \
+  "8:15 10:15 11:15 13:15 15:15"
+
+echo "=== real: copy_source_x ==="
+cat > "$TMP/real/copy_source_x.cc" <<'REAL_EOF'
+#include <string>
+#include <vector>
+#include <memory>
+struct N { const std::string& g() const; N sub() const; };
+struct W { N n; N* pn; };
+void use(const std::string&);
+struct H { N n; N* pn; const std::string& mine() const;
+void f(const W& w, const std::vector<N>& v, std::unique_ptr<N>& u, N* p, W* q, int i) {
+  std::string a = w.n.g(); use(a);
+  std::string b = v[0].g(); use(b);
+  std::string c = v.at(i).g(); use(c);
+  std::string d = (*p).g(); use(d);
+  std::string e = u->g(); use(e);
+  std::string h = q->n.g(); use(h);
+  std::string k = w.pn->g(); use(k);
+  std::string l = mine(); use(l);
+  std::string m = this->mine(); use(m);
+  std::string o = pn->g(); use(o);
+  for (const N& it : v) { std::string r = it.g(); use(r); }
+  const N& ref = w.n; std::string s = ref.g(); use(s);
+  const N& ref2 = v[0]; std::string t = ref2.g(); use(t);
+  N loc; std::string z = loc.g(); use(z);
+}
+};
+REAL_EOF
+real_case performance-unnecessary-copy-initialization "$TMP/real/copy_source_x.cc" \
+  "12:15 19:39 21:37 22:22"
