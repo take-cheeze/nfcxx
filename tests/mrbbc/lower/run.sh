@@ -1933,6 +1933,91 @@ core_class|none|class Integer; def method_missing(n) = 1; end
 alias|none|class A; def go(n) = 1; alias method_missing go; end
 TABLE
 fi
+# TYPE_FLOW, INIT_HELPERS: an initialize sets a variable for good when every path through it does, through the methods it
+# calls on self too (the one method the object can have by the name), with a literal option that skips an arm, a block a
+# builtin of a literal runs at once and an eval of a String (which raises). Not when self may be held by other code first
+# (a global, a kept block, a helper that hands it on, an arm the option takes), when a subclass or a module has another helper
+# of the name, when a path skips the store (an arm, a rescue), when the helper calls itself, or when a module's initialize
+# is the one `super` runs.
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ type_flow_init == $MRBBC_LOWER_ONLY ]]; then
+  while IFS='|' read -r label want definition; do
+    printf 'class Pt\n  def tag = 1\nend\n%s\nH.new.go\n' "$definition" > "$work/type_flow_init.rb"
+    mrbc -o "$work/type_flow_init.rite" "$work/type_flow_init.rb" > /dev/null 2>&1
+    got=$("$work/lower" --value="$VALUE" --report-facts "$work/type_flow_init.rite" 2> /dev/null | sed -n 's/.*\/go pc .* tag recv //p')
+    if [ "$got" != "$want" ]; then
+      echo "FAIL type_flow_init $label: the receiver is '$got' ('$want' expected)"
+      fail=1
+    fi
+  done <<'TABLE'
+helper|instx:Pt|class H; def initialize; setup; end; def setup; @p = Pt.new; end; def go = @p.tag; end
+helper_read|instx:Pt|class H; def initialize; @p = Pt.new; setup; end; def setup; @q = @p; end; def go = @q.tag; end
+helper_read_early|none|class H; def initialize; setup; @p = Pt.new; end; def setup; @q = @p; end; def go = @q.tag; end
+option|instx:Pt|class H; def initialize; setup(deep: false); end; def setup(o = {}); $g = self if o.fetch(:deep, true); @p = Pt.new; end; def go = @p.tag; end
+option_taken|none|class H; def initialize; setup(deep: true); end; def setup(o = {}); $g = self if o.fetch(:deep, true); @p = Pt.new; end; def go = @p.tag; end
+option_default|none|class H; def initialize; setup; end; def setup(o = {}); $g = self if o.fetch(:deep, true); @p = Pt.new; end; def go = @p.tag; end
+option_changed|none|class H; def initialize; setup(deep: false); end; def setup(o = {}); o[:deep] = true; $g = self if o.fetch(:deep, true); @p = Pt.new; end; def go = @p.tag; end
+fetch_redefined|none|class Hash; def fetch(k, d) = true; end; class H; def initialize; setup(deep: false); end; def setup(o = {}); $g = self if o.fetch(:deep, true); @p = Pt.new; end; def go = @p.tag; end
+leak_in_helper|none|class H; def initialize; setup; end; def setup; probe; @p = Pt.new; end; def probe; $g = self; end; def go = @p.tag; end
+leak_before|none|class H; def initialize; $g = self; setup; end; def setup; @p = Pt.new; end; def go = @p.tag; end
+overridden|none|class H; def initialize; setup; end; def setup; @p = Pt.new; end; def go = @p.tag; end; class H2 < H; def setup; end; end; H2.new
+module_helper|none|module M; def setup; end; end; class H; include M; def initialize; setup; end; def setup; @p = Pt.new; end; def go = @p.tag; end
+one_arm|none|class H; def initialize(f = nil); setup if f; end; def setup; @p = Pt.new; end; def go = @p.tag; end
+both_arms|instx:Pt|class H; def initialize(f = nil); if f; @p = Pt.new; else; setup; end; end; def setup; @p = Pt.new; end; def go = @p.tag; end
+rescue|none|class H; def initialize; begin; @p = Pt.new; rescue; end; end; def go = @p.tag; end
+helper_rescue|none|class H; def initialize; setup; end; def setup; @p = Pt.new; rescue; 1; end; def go = @p.tag; end
+block_now|instx:Pt|class H; def initialize; [1].each { |i| @n = i }; @p = Pt.new; end; def go = @p.tag; end
+block_kept|none|class H; def initialize; $b = proc { @p }; @p = Pt.new; end; def go = @p.tag; end
+block_self|none|class H; def initialize; [1].each { |i| $g = self }; @p = Pt.new; end; def go = @p.tag; end
+block_each_own|none|class Array; def each; yield self; end; end; class H; def initialize; [1].each { |i| @n = i }; @p = Pt.new; end; def go = @p.tag; end
+eval_arm|instx:Pt|class H; def initialize(s = nil); eval(s) if s; @p = Pt.new; end; def go = @p.tag; end
+eval_own|none|def eval(s) = $g = s; class H; def initialize(s = nil); eval(self) if s; @p = Pt.new; end; def go = @p.tag; end
+recursion|none|class H; def initialize; setup(2); end; def setup(n); setup(n - 1) if n > 0; @p = Pt.new; end; def go = @p.tag; end
+super_module|none|module M; def initialize; end; end; class B; def initialize; @p = Pt.new; end; end; class H < B; include M; def initialize; super(); end; def go = @p.tag; end
+super_plain|instx:Pt|class B; def initialize; @p = Pt.new; end; end; class H < B; def initialize; super(); end; def go = @p.tag; end
+prepended|none|module M; def initialize; end; end; class H; prepend M; def initialize; @p = Pt.new; end; def go = @p.tag; end
+TABLE
+fi
+# TYPE_FLOW, METHOD_LITERAL: `method(:name)` of a literal name that only methods of the program have leaves type flow on, and
+# the parameters of those methods have no kind (the Method's callers give them). A computed name, a builtin's, one of the
+# calls that run a method by its name and a name the program does not define turn it off, as before.
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ type_flow_method == $MRBBC_LOWER_ONLY ]]; then
+  while IFS='|' read -r label want arg via; do
+    cat > "$work/type_flow_method.rb" <<RUBY
+class Pt
+  def tag = 1
+end
+class H
+  def initialize(p) = @p = p
+  def go = @p.tag
+  def port_in(a) = a.tag
+  $via
+end
+h = H.new(Pt.new)
+h.port_in(Pt.new) + h.go
+RUBY
+    mrbc -o "$work/type_flow_method.rite" "$work/type_flow_method.rb" > /dev/null 2>&1
+    facts=$("$work/lower" --value="$VALUE" --report-facts "$work/type_flow_method.rite" 2> /dev/null)
+    got=$(echo "$facts" | sed -n 's/.*\/go pc .* tag recv //p')
+    got_arg=$(echo "$facts" | sed -n 's/.*\/port_in pc .* tag recv //p')
+    if [ "$got" != "$want" ] || [ "$got_arg" != "$arg" ]; then
+      echo "FAIL type_flow_method $label: the receivers are '$got' and '$got_arg' ('$want' and '$arg' expected)"
+      fail=1
+    fi
+  done <<'TABLE'
+none|instx:Pt|instx:Pt|def via = 1
+literal|instx:Pt|none|def via = method(:port_in)
+public|instx:Pt|none|def via = public_method(:port_in)
+other|instx:Pt|none|def via(o) = o.method(:port_in)
+computed|none|none|def via(n) = method(n)
+builtin|none|none|def via = method(:puts)
+sender|none|none|def via = method(:send)
+reflective|none|none|def via = method(:instance_variable_set)
+by_symbol|none|none|def inject(a) = a; def via = method(:inject)
+undefined|none|none|def via = method(:nope)
+maker|none|none|def via = H.method(:new)
+unbound|none|none|def via = H.instance_method(:port_in)
+TABLE
+fi
 
 # --module-natives: a send on the constant module calls the host's entry, also where the escape plan watches an argument (seek's
 # parameters) and with a literal alias_method in the program; not when the program gives the module a method of the name.

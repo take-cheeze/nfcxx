@@ -175,3 +175,4 @@ const_set.
 send_splat_self, dyn_attr_kept and bind_any_count are CRuby's too: mruby has no send, instance_variable_set or public_send here, and it gives
 a lambda any count of arguments.
 attr_link is CRuby's run (the pinned mruby has no `instance_method`).
+type_flow_method_literal is CRuby's run (the pinned mruby has no `method`).
