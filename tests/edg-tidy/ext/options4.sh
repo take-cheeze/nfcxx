@@ -871,3 +871,75 @@ options4_case "ov.cc misc-override-with-different-visibility IgnoredFunctions: '
 7:17: visibility of function 'b' is changed from public in class 'B' to protected [misc-override-with-different-visibility]
 8:14: visibility of function 'd' is changed from protected in class 'B' to public [misc-override-with-different-visibility]
 XEOF
+cat > "$TMP/options4/g1.cc" <<'XEOF'
+struct T { int x; }; struct U { U(); };
+void f(T aa, U bb);
+void h() { f(/*xx=*/{}, /*yy=*/U()); f(/*aa=*/{}, /*bb=*/{}); }
+XEOF
+options4_case "g1.cc bugprone-argument-comment " bugprone-argument-comment g1.cc "-std=c++20" '{CheckOptions: {}}' <<'XEOF'
+3:14: argument name 'xx' in comment does not match parameter name 'aa' [bugprone-argument-comment]
+3:25: argument name 'yy' in comment does not match parameter name 'bb' [bugprone-argument-comment]
+XEOF
+cat > "$TMP/options4/g5.cc" <<'XEOF'
+extern int e; int *gp; const int *cp; const char *const names[] = {"a"}; const char *arr[] = {"a"};
+struct S {}; const S *sp; int &gr = *gp; const int &cr = *cp; void (*fp)(); S *const csp = nullptr;
+void a(); void a(); extern int q;
+struct Th { Th() noexcept(false); }; struct Th2 { Th2(); }; Th th; Th2 th2; static Th th3;
+XEOF
+options4_case "g5.cc cppcoreguidelines-avoid-non-const-global-variables " cppcoreguidelines-avoid-non-const-global-variables g5.cc "-std=c++20" '{CheckOptions: {}}' <<'XEOF'
+1:12: variable 'e' is non-const and globally accessible, consider making it const [cppcoreguidelines-avoid-non-const-global-variables]
+1:20: variable 'gp' is non-const and globally accessible, consider making it const [cppcoreguidelines-avoid-non-const-global-variables]
+1:20: variable 'gp' provides global access to a non-const object; consider making the pointed-to data 'const' [cppcoreguidelines-avoid-non-const-global-variables]
+1:35: variable 'cp' is non-const and globally accessible, consider making it const [cppcoreguidelines-avoid-non-const-global-variables]
+1:86: variable 'arr' is non-const and globally accessible, consider making it const [cppcoreguidelines-avoid-non-const-global-variables]
+2:23: variable 'sp' is non-const and globally accessible, consider making it const [cppcoreguidelines-avoid-non-const-global-variables]
+2:32: variable 'gr' provides global access to a non-const object; consider making the referenced data 'const' [cppcoreguidelines-avoid-non-const-global-variables]
+2:70: variable 'fp' is non-const and globally accessible, consider making it const [cppcoreguidelines-avoid-non-const-global-variables]
+2:70: variable 'fp' provides global access to a non-const object; consider making the pointed-to data 'const' [cppcoreguidelines-avoid-non-const-global-variables]
+2:86: variable 'csp' provides global access to a non-const object; consider making the pointed-to data 'const' [cppcoreguidelines-avoid-non-const-global-variables]
+3:32: variable 'q' is non-const and globally accessible, consider making it const [cppcoreguidelines-avoid-non-const-global-variables]
+4:64: variable 'th' is non-const and globally accessible, consider making it const [cppcoreguidelines-avoid-non-const-global-variables]
+4:72: variable 'th2' is non-const and globally accessible, consider making it const [cppcoreguidelines-avoid-non-const-global-variables]
+4:87: variable 'th3' is non-const and globally accessible, consider making it const [cppcoreguidelines-avoid-non-const-global-variables]
+XEOF
+cat > "$TMP/options4/g2.cc" <<'XEOF'
+extern int e; int *gp; const int *cp; const char *const names[] = {"a"}; const char *arr[] = {"a"};
+struct S {}; const S *sp; int &gr = *gp; const int &cr = *cp; void (*fp)(); S *const csp = nullptr;
+void a(); void a(); extern int q; extern int q;
+struct Th { Th() noexcept(false); }; struct Th2 { Th2(); }; Th th; Th2 th2; static Th th3;
+XEOF
+options4_case "g2.cc readability-redundant-declaration " readability-redundant-declaration g2.cc "-std=c++20" '{CheckOptions: {}}' <<'XEOF'
+3:16: redundant 'a' declaration [readability-redundant-declaration]
+3:46: redundant 'q' declaration [readability-redundant-declaration]
+XEOF
+options4_case "g2.cc bugprone-throwing-static-initialization " bugprone-throwing-static-initialization g2.cc "-std=c++20" '{CheckOptions: {}}' <<'XEOF'
+4:64: initialization of 'th' with static storage duration may throw an exception that cannot be caught [bugprone-throwing-static-initialization]
+4:72: initialization of 'th2' with static storage duration may throw an exception that cannot be caught [bugprone-throwing-static-initialization]
+4:87: initialization of 'th3' with static storage duration may throw an exception that cannot be caught [bugprone-throwing-static-initialization]
+XEOF
+cat > "$TMP/options4/g6.cc" <<'XEOF'
+#include <string>
+#include <memory>
+struct M { M(); };
+template <class T> struct R {
+  M m; std::string s;
+  int g(int i) { return static_cast<int>(i); }
+  void k(std::unique_ptr<int> &p) { if (*p.get()) return; std::string e = ""; return; }
+};
+void v(std::unique_ptr<int> &p) { R<int> r; r.g(1); r.k(p); }
+struct N { void n() { return; } };
+namespace ns { void m() { return; } }
+extern int q;
+extern int q;
+XEOF
+options4_case "g6.cc readability-redundant-control-flow " readability-redundant-control-flow g6.cc "-std=c++20" '{CheckOptions: {}}' <<'XEOF'
+10:23: redundant return statement at the end of a function with a void return type [readability-redundant-control-flow]
+11:27: redundant return statement at the end of a function with a void return type [readability-redundant-control-flow]
+7:79: redundant return statement at the end of a function with a void return type [readability-redundant-control-flow]
+XEOF
+options4_case "g6.cc readability-redundant-declaration " readability-redundant-declaration g6.cc "-std=c++20" '{CheckOptions: {}}' <<'XEOF'
+13:12: redundant 'q' declaration [readability-redundant-declaration]
+XEOF
+options4_case "g6.cc readability-redundant-string-init " readability-redundant-string-init g6.cc "-std=c++20" '{CheckOptions: {}}' <<'XEOF'
+7:71: redundant string initialization [readability-redundant-string-init]
+XEOF

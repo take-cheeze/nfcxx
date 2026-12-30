@@ -2255,6 +2255,19 @@ static void tidy_check_wave8_operation(an_expr_node_ptr expr) {
 }
 
 /* Whether evaluating `e` calls something that may throw, or a throwing `new`. */
+/* Nothing declared, or declared potentially throwing: `noexcept(false)`, `throw(X)`. */
+static a_boolean tidy_declares_throwing(an_exception_specification_ptr es) {
+  if (es == NULL) return TRUE;
+  if (es->compiler_generated || es->indeterminate) return FALSE;
+  if (!es->is_noexcept) return es->variant.exception_specification_type_list != NULL;
+  a_constant_ptr c = es->variant.noexcept_arg;
+  if (c == NULL || c->kind != ck_integer) return FALSE;
+  a_host_large_integer v = 0;
+  a_boolean err = FALSE;
+  conv_integer_value_to_host_large_integer(&c->variant.integer_value, FALSE, &v, &err);
+  return !err && v == 0;
+}
+
 static a_boolean tidy_initializer_may_throw(an_expr_node_ptr e, int depth) {
   if (e == NULL || depth > 16) return FALSE;
   if (e->kind == enk_object_lifetime) return tidy_initializer_may_throw(e->variant.object_lifetime.expr, depth + 1);
@@ -2266,7 +2279,7 @@ static a_boolean tidy_initializer_may_throw(an_expr_node_ptr e, int depth) {
     a_routine_ptr r = o->variant.routine.ptr;
     a_type_ptr ft = r != NULL ? skip_typerefs(r->type) : NULL;
     if (ft != NULL && !r->compiler_generated && !r->is_declared_constexpr &&
-        ft->variant.routine.extra_info->exception_specification == NULL) {
+        tidy_declares_throwing(ft->variant.routine.extra_info->exception_specification)) {
       return TRUE;
     }
   }
@@ -2281,7 +2294,7 @@ static a_boolean tidy_default_may_throw(a_type_ptr t, int depth);
 
 static a_boolean tidy_ctor_may_throw(a_routine_ptr ctor) {
   if (ctor == NULL || ctor->is_declared_constexpr) return FALSE;
-  if (skip_typerefs(ctor->type)->variant.routine.extra_info->exception_specification != NULL) return FALSE;
+  if (!tidy_declares_throwing(skip_typerefs(ctor->type)->variant.routine.extra_info->exception_specification)) return FALSE;
   /* `T() = default;` throws as what it constructs does. */
   if (ctor->is_defaulted && !ctor->compiler_generated && ctor->source_corresp.is_class_member &&
       skip_typerefs(ctor->type)->variant.routine.extra_info->param_type_list == NULL) {
@@ -2316,7 +2329,7 @@ static a_boolean tidy_default_may_throw(a_type_ptr t, int depth) {
           skip_typerefs(r->type)->variant.routine.extra_info->param_type_list != NULL) continue;
       written = TRUE;
       if (!r->is_declared_constexpr && !r->is_defaulted &&
-          skip_typerefs(r->type)->variant.routine.extra_info->exception_specification == NULL) return TRUE;
+          tidy_declares_throwing(skip_typerefs(r->type)->variant.routine.extra_info->exception_specification)) return TRUE;
       if (r->is_defaulted && tidy_default_may_throw(part, depth + 1)) return TRUE;
     }
     if (!written && tidy_default_may_throw(part, depth + 1)) return TRUE;
@@ -5088,13 +5101,7 @@ static void tidy_check_scope(a_scope_ptr scope) {
       tidy_check_static_object(gv);
     }
     for (a_variable_ptr gv = scope->variables; gv != NULL; gv = gv->next) {
-      if (gv->compiler_generated || gv->storage_class == sc_extern) continue;
-      if (gv->type == NULL) continue;
-      /* An array is as const as its elements. */
-      a_type_ptr gt = gv->type;
-      while (skip_typerefs(gt)->kind == tk_array) gt = skip_typerefs(gt)->variant.array.element_type;
-      a_type_qualifier_set gq = f_get_type_qualifiers(gt, /*top_level=*/TRUE);
-      if ((gq & TQ_CONST) != 0) continue;
+      if (gv->compiler_generated || gv->type == NULL) continue;
       if (gv->source_corresp.name_linkage == (a_name_linkage_kind)nlk_internal &&
           edg_tidy_option_bool("cppcoreguidelines-avoid-non-const-global-variables", "AllowInternalLinkage", FALSE)) {
         continue;
@@ -5102,14 +5109,28 @@ static void tidy_check_scope(a_scope_ptr scope) {
       a_line_number gline = 0;
       if (!tidy_in_primary(&gv->source_corresp.decl_position, &gline)) continue;
       const char *gname = tidy_name(&gv->source_corresp);
-      char msg[512];
-      snprintf(msg, sizeof(msg),
-               "variable '%s' is non-const and globally accessible, consider making it const",
-               gname ? gname : "<unnamed>");
-      push_sem_diag(EDG_SEM_NON_CONST_GLOBAL,
-                    "cppcoreguidelines-avoid-non-const-global-variables",
-                    (uint32_t)gline, (uint32_t)gv->source_corresp.decl_position.column,
-                    msg, gname);
+      if (gname == NULL) gname = "<unnamed>";
+      auto report = [&](const std::string &msg) {
+        push_sem_diag(EDG_SEM_NON_CONST_GLOBAL, "cppcoreguidelines-avoid-non-const-global-variables",
+                      (uint32_t)gline, (uint32_t)gv->source_corresp.decl_position.column, msg.c_str(), gname);
+      };
+      a_type_ptr plain = skip_typerefs(gv->type);
+      const a_boolean pointer = plain->kind == tk_pointer;
+      const a_boolean reference =
+          pointer && (plain->variant.pointer.is_reference || plain->variant.pointer.is_rvalue_reference);
+      /* An array is as const as its elements. */
+      a_type_ptr gt = gv->type;
+      while (skip_typerefs(gt)->kind == tk_array) gt = skip_typerefs(gt)->variant.array.element_type;
+      if (!reference && (f_get_type_qualifiers(gt, /*top_level=*/TRUE) & TQ_CONST) == 0) {
+        report(std::string("variable '") + gname + "' is non-const and globally accessible, consider making it const");
+      }
+      if (pointer) {
+        a_type_ptr to = plain->variant.pointer.type;
+        if ((f_get_type_qualifiers(to, /*top_level=*/TRUE) & TQ_CONST) == 0) {
+          report(std::string("variable '") + gname + "' provides global access to a non-const object; consider making the " +
+                 (reference ? "referenced" : "pointed-to") + " data 'const'");
+        }
+      }
     }
   }
   for (a_namespace_ptr ns = scope->namespaces; ns != NULL; ns = ns->next) {

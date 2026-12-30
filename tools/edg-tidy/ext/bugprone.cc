@@ -132,7 +132,13 @@ size_t argument_start(const std::string &s, size_t at, int index) {
     else if (c == ')' || c == '}' || c == ']') --depth;
     else if (c == ',' && depth == 0) --index;
   }
-  return skip_space(s, p);
+  /* The comment written for it comes first. */
+  for (p = skip_space(s, p); s.compare(p, 2, "/*") == 0;) {
+    const size_t end = s.find("*/", p + 2);
+    if (end == std::string::npos) return end;
+    p = skip_space(s, end + 2);
+  }
+  return p;
 }
 
 /* `T()` or `T(a, b)` at `at`: the comment a parenthesized temporary lacks. */

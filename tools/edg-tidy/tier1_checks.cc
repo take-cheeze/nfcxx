@@ -1937,6 +1937,34 @@ static size_t statement_start(const std::vector<Tok> &toks, size_t i) {
 }
 
 /* The name declared between `from` and `to`: what precedes the first `(`. */
+/* Whether the `}` at `close` ends the body of a function or a lambda: only
+   there is a last `return;` redundant. */
+static bool ends_function_body(const std::vector<Tok> &toks, size_t close) {
+  size_t open = close;
+  for (int depth = 0; open-- > 0;) {
+    if (toks[open].kind == EDG_TOK_RBRACE) ++depth;
+    else if (toks[open].kind == EDG_TOK_LBRACE && depth-- == 0) break;
+  }
+  if (open == static_cast<size_t>(-1)) return false;
+  size_t p = open;
+  while (p > 0 && (toks[p - 1].is_id("const") || toks[p - 1].is_id("noexcept") || toks[p - 1].is_id("override") ||
+                   toks[p - 1].is_id("final") || toks[p - 1].is_id("mutable") || toks[p - 1].is_id("volatile"))) {
+    --p;
+  }
+  if (p > 2 && toks[p - 1].is_id("void") && toks[p - 2].kind == EDG_TOK_ARROW) p -= 2;
+  if (p > 0 && toks[p - 1].kind == EDG_TOK_RBRACKET) return true; /* `[] {` */
+  if (p == 0 || toks[p - 1].kind != EDG_TOK_RPAREN) return false;
+  --p;
+  for (int depth = 0; p-- > 0;) {
+    if (toks[p].kind == EDG_TOK_RPAREN) ++depth;
+    else if (toks[p].kind == EDG_TOK_LPAREN && depth-- == 0) break;
+  }
+  if (p == static_cast<size_t>(-1) || p == 0) return false;
+  const Tok &before = toks[p - 1];
+  return !(before.is_id("if") || before.is_id("for") || before.is_id("while") || before.is_id("switch") ||
+           before.is_id("catch") || before.is_id("constexpr"));
+}
+
 static std::string declared_name(const std::vector<Tok> &toks, size_t from, size_t to) {
   for (size_t k = from + 1; k < to; ++k) {
     if (toks[k].kind == EDG_TOK_LPAREN) return toks[k - 1].text;
@@ -2046,7 +2074,7 @@ void check_extra_token_rules(const SourceBuffer &buf,
     /* 8. readability-redundant-control-flow: `return;` right before `}` of a void function */
     if (do_red_cf && t.is_id("return") && i + 2 < n &&
         toks[i + 1].kind == EDG_TOK_SEMI && toks[i + 2].kind == EDG_TOK_RBRACE &&
-        brace_depth == 1) {
+        ends_function_body(toks, i + 2)) {
       Diagnostic d{buf.path, t.line, t.col, "readability-redundant-control-flow",
                    "redundant return statement at the end of a function with a void return type",
                    {}, false};
@@ -5172,6 +5200,21 @@ void check_wave7_rules(const SourceBuffer &buf, const std::vector<Tok> &toks, bo
     /* The same function declaration twice at namespace scope. */
     bool at_namespace_scope = true;
     for (bool b : braces) at_namespace_scope &= b;
+    if (do_redecl && at_namespace_scope && t.text == "extern" && !directive(i) && kind(i + 1) != EDG_TOK_STRING) {
+      /* `extern int q;` a second time. */
+      std::string key;
+      size_t e = i + 1;
+      while (e < n && kind(e) != EDG_TOK_SEMI && kind(e) != EDG_TOK_LPAREN && kind(e) != EDG_TOK_LBRACE &&
+             kind(e) != EDG_TOK_ASSIGN && kind(e) != EDG_TOK_COMMA) {
+        key += toks[e++].text + " ";
+      }
+      if (e < n && kind(e) == EDG_TOK_SEMI && kind(e - 1) == EDG_TOK_IDENTIFIER) {
+        for (size_t b = 0; b < braces.size(); ++b) key += "{";
+        if (!declarations.insert("extern " + key).second) {
+          report(toks[e - 1], "readability-redundant-declaration", "redundant '" + toks[e - 1].text + "' declaration");
+        }
+      }
+    }
     if (do_redecl && at_namespace_scope && t.kind == EDG_TOK_LPAREN && i >= 2 &&
         kind(i - 1) == EDG_TOK_IDENTIFIER && !directive(i)) {
       const size_t close = find_matching(toks, i);
