@@ -6,7 +6,7 @@
     "nfcxx-(nix|mrbbc|k1om\\.rb|cuda-live|cu-records|emit-hip|ast-dump|csky|cosmo\\.rb).*|nfcxx-cuda|ci",
     "pathb-(function-cache|asm-store|object-cache|read-memo|jit)\\.rb|nfcc-hs-record\\.rb|emit-c-inline\\.rb",
     "(cuda-cub|cuda-driver-shim|cosmo-libc|k1om-cc|win-predef|ptxas-occupancy)\\.rb|oneapi-env\\.sh|onnxsim|uopgen|k1om-bin",
-    "(eval_unit_scope|selfhost-cpfe|egraph-prune|nfcc-pathb-measure|pathb-inline-sweep|pathb-c-split)\\.rb",
+    "(eval_unit_scope|selfhost-cpfe|egraph-prune|nfcc-pathb-measure|pathb-inline-sweep|pathb-qbe-split)\\.rb",
     "pathb-(bento|borrowck|c-emit|cil|dump-wasm|eir|hexagon|hvx|ircount|proof|spirv|veryl|wasm|wgsl).*"
   ],
   "lib": [

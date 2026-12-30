@@ -3,8 +3,8 @@
 
 # scripts/pathb-qbe-split.rb (the IL in many files, each compiled by tools/pathb-cg and assembled on its own, for an IR too
 # large for one run of the code generator) builds a program that prints what the whole-module IL does, from the default
-# lowering and from --compact's, with the dispatchers as tables and as compare chains; a function more leaves the other files
-# as they were; what needs the driver's work on the assembly is refused.
+# lowering and from --compact's, with the dispatchers as tables and as compare chains, and a build takes this route by itself
+# for a large IR; a function more leaves the other files as they were; what needs the driver's work on the assembly is refused.
 #
 #   bundle exec ruby tests/bc2cpp/mrbbc_qbe_split.rb
 require 'open3'
@@ -45,16 +45,24 @@ Dir.mktmpdir('mrbbc-qbe-split') do |dir|
   raise '--compact lowers no send as one call' unless File.binread(compact).include?('mrbbc_send_ic')
 
   # (small files, and the largest functions in files of their own; the smaller ones have the data in several files too)
-  { 'default' => [ir, 200_000, false, []], 'compact' => [compact, 20_000, true, ['--byte-strings']] }.each do |name, (file, bytes, many_data, flags)|
+  # (the objects from the code generator's own assembler, and through the C compiler's with --as)
+  { 'default' => [ir, 200_000, false, []],
+    'compact' => [compact, 20_000, true, ['--byte-strings', "--as=#{cc}"]] }.each do |name, (file, bytes, many_data, flags)|
     out_dir = File.join(dir, "split-#{name}")
-    B.capture(RbConfig.ruby, split, "--chunk-bytes=#{bytes}", '--big-bytes=40000', "--cg=#{codegen}", "--as=#{cc}", '--keep', *flags,
-              file, out_dir)
+    B.capture(RbConfig.ruby, split, "--chunk-bytes=#{bytes}", '--big-bytes=40000', "--cg=#{codegen}", '--keep', *flags, file, out_dir)
+    assembly = Dir.children(out_dir).grep(/\.s\z/)
+    raise "#{name}: assembly files #{assembly.length}" unless assembly.empty? == (name == 'default')
+
+    # a section for each function, which the link's --gc-sections needs
+    object = File.binread(File.join(out_dir, Dir.children(out_dir).grep(/\Ac_.*\.o\z/).first))
+    raise "#{name}: no section of a function's own" unless object.include?('.text.mrb_')
+
     files = Dir.children(out_dir).grep(/\.ssa\z/)
     data = many_data ? files.grep(/\Adata_/).length > 1 : files.include?('data.ssa')
     raise "one file only: #{files}" unless files.grep(/\Ac_/).length > 1 && files.grep(/\Abig_/).any? && data
 
     strings = files.any? { |f| File.binread(File.join(out_dir, f)).match?(/ = \{ b "/) }
-    raise "#{name}: the strings are #{strings ? 'string items' : 'bytes'}" unless strings == flags.empty?
+    raise "#{name}: the strings are #{strings ? 'string items' : 'bytes'}" unless strings == !flags.include?('--byte-strings')
 
     # The two dispatchers are tables of the functions.
     tables = files.map { |f| File.binread(File.join(out_dir, f)) }.join.scan(/^data \$(mrbbc_user_\w+)__tbl = /).flatten.sort
@@ -71,6 +79,14 @@ Dir.mktmpdir('mrbbc-qbe-split') do |dir|
 
   got = link.call(["@#{File.join(chains, 'objects.txt')}"], File.join(dir, 'chains.exe'))
   raise "the compare chains print otherwise: #{got.inspect} and #{whole.inspect}" unless got == whole
+
+  # A build takes this route by itself from MRBBC_SPLIT_BYTES of IR (a closed world's size), and prints the same.
+  ENV['MRBBC_SPLIT_BYTES'] = '1'
+  built = B.build(sources: sources, output: File.join(dir, 'built', 'program'))
+  ENV.delete('MRBBC_SPLIT_BYTES')
+  got = Open3.capture3(built).then { |o, e, s| [o, e, s.exitstatus] }
+  raise "the build in parts prints otherwise: #{got.inspect} and #{whole.inspect}" unless got == whole
+  raise 'the build in parts kept its symbol table' if File.binread(built).include?('.symtab')
 
   # Without --keep only the objects stay.
   B.capture(RbConfig.ruby, split, "--cg=#{codegen}", ir, lean = File.join(dir, 'lean'))

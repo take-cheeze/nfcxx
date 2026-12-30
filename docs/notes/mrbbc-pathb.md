@@ -6045,9 +6045,8 @@ the lookup is the one every other site uses. A block record, an array or an obje
 to the heap before the call, as at any site whose branches are not written. A module (`--module`) is never compact, and
 `--no-ic` and `--no-sym-names` programs keep their sends.
 
-The C compiler matters as much as the lowering: tcc's code for a world is about four times clang's. For a binary to keep, pass
-`scripts/pathb-c-split.rb` `--cc="clang -std=gnu99 -Os -w -ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables"`
-and link with `-fuse-ld=lld -Wl,--gc-sections,--icf=safe,-z,pack-relative-relocs`. tcc remains the faster build to try a change with.
+For a binary to keep, link what `scripts/pathb-qbe-split.rb` builds ("Splitting the IL", below) with
+`-fuse-ld=lld -Wl,--gc-sections,-z,pack-relative-relocs,-s`.
 
 Two reductions apply without the switch. A test of the method number against more than four numbers (does this method keep its
 arguments?) is a search of a shared table (`mrbbc_id_in`) instead of a comparison each. And `mrbbc_mm_try` is
@@ -6066,36 +6065,39 @@ A size-bound program also gets smaller functions:
 In every build, a method copies its block to its frame only where something reads it there (`block_slot_read`). A C compiler
 then passes no block to the others.
 
-### Splitting the C
-
-`scripts/pathb-c-split.rb --cc="gcc -Os ..." FILE.ir DIR` writes the `--stream` C as many files and compiles them in parallel, for
-a program whose C is too large for an optimizing compiler to take whole. The caches and tables are hidden symbols defined in
-`data.c`; a string is a literal in each file that uses it. `DIR/objects.txt` is the response file for the link. The largest
-functions have files of their own (`--big-bytes`, `--big-cc` for another command). `tests/bc2cpp/mrbbc_c_stream.rb` checks that
-the result prints what the whole-module C does.
-
-**Incremental builds.** A file is named after its first function, and where it ends depends on the function there alone (its name's
-hash against its size), so a change to the program leaves the files of its unchanged parts as they were. With `--cc="ccache cc ..."`,
-the same `DIR` (emptied) each time, the unchanged ones come from the cache. A lowering rule that changes 1% of the functions still
-changes many files; a method added or removed renumbers the methods after it, which changes most of them.
-
 ### Splitting the IL
 
-`scripts/pathb-qbe-split.rb --cg=build/pathb-cg/pathb-cg FILE.ir DIR` is the same for the other back end: the QBE IL as many
-files, each through `tools/pathb-cg` and the assembler, no C compiler in between. One run of the code generator over a closed
-world's IL (2.9 GB for the pinned Discourse) needs more memory than a 15 GB machine has; a file of it needs under 1 GB. The
-emitter runs in the workers, which the parent forks after it has read the forms that are not functions, so the IL is written in
-parallel too (`pathb-qbe-emit.rb --stream` is one process: 550 s for that world, against 300 s here for the IL, the assembly
-and the objects on four CPUs; the C route takes 1,300 to 1,500 s). Every function is exported and the data is defined once,
-in `data*.ssa`; strings are `b "..."` items. A module that needs the driver's work on the assembly (weak references, aliases,
-x87 thunks, raw assembly) is refused. `tests/bc2cpp/mrbbc_qbe_split.rb` checks that the result prints what the whole-module IL
-does.
+`scripts/pathb-qbe-split.rb --cg=scripts/mrbbc-codegen FILE.ir DIR` writes the QBE IL as many files and compiles each with
+`tools/pathb-cg`, whose own assembler writes the object: no C compiler and no assembler run for the program. One run of the code
+generator over a closed world's IL (2.9 GB for the pinned Discourse) needs more memory than a 15 GB machine has; a file of it
+needs under 1 GB. The emitter runs in the workers, which the parent forks after it has read the forms that are not functions, so
+the IL is written in parallel too (`pathb-qbe-emit.rb --stream` is one process: 550 s for that world, against 300 s here for the
+IL and the objects on four CPUs). Every function is exported and the data is defined once, in `data*.ssa`; strings are `b "..."`
+items. `DIR/objects.txt` is the response file for the link. The largest functions have files of their own (`--big-bytes`). A
+module that needs the driver's work on the assembly (weak references, aliases, x87 thunks, raw assembly) is refused.
+`tests/bc2cpp/mrbbc_qbe_split.rb` checks that the result prints what the whole-module IL does.
+
+A host build (`ScriptWorldMrbbcBuild.build`, so `bc2cpp`'s native builds and `scripts/mrbbc-run`) takes this route by itself
+from `MRBBC_SPLIT_BYTES` of IR (64 MB), and links such a program with `--gc-sections` and without its symbol table
+(`MRBBC_KEEP_SYMBOLS=1` keeps it, for a profiler). There was a route through C for such programs (`scripts/pathb-c-split.rb`
+and a C compiler, 1,300 to 1,500 s for that world) and `MRBBC_BACKEND=c` for any host build: both are gone. The C emitter stays
+for the targets `tools/pathb-cg` has none for (Thumb-2, WebAssembly) and for the suite that checks it (below).
+
+**Incremental builds.** A file is named after its first function, and where it ends depends on the function there alone (its name's
+hash against its size), so a change to the program leaves the files of its unchanged parts as they were. A lowering rule that
+changes 1% of the functions still changes many files; a method added or removed renumbers the methods after it, which changes
+most of them.
 
 **Dispatch tables.** The lowering writes `mrbbc_user_call_kw` and `mrbbc_user_yield` as a search by halves over the method's or
 block's number, which the C emitter turns into a table and a C compiler would too. `pathb-cg` keeps what it is given, seventeen
 compares for a hundred thousand methods, so the emitter's `--dispatch-tables` (on in the split tool, `--no-dispatch-tables` there)
 writes the two as a table of the functions and one indirect call; a number whose body was pruned goes to `NAME__rest`, the
 dispatcher without the table's branches.
+
+**Size.** The code generator's options are `--cg-flags`, by default `-U -z -f -B` (`docs/notes/pathb-cg.md`): no unwind tables
+(the code of mrbbc unwinds by the status its calls return; they were 17 MB of that world's 374 MB), a section for each function,
+functions aligned to 2 bytes and not 16, no `endbr64`. With them the world's binary is 353 MB against 341 MB through
+`clang -Os`, and 281 MB against 274 MB without the symbol table, which was about 70 MB of either.
 
 ### WebAssembly
 

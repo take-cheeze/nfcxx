@@ -1,18 +1,21 @@
 #!/usr/bin/env ruby
 # Path B: the IL of scripts/pathb-qbe-emit.rb as many files instead of one, written, compiled and assembled in parallel. For a
 # program whose IL is too large for one run of the code generator (a closed world's is gigabytes: docs/notes/mrbbc-pathb.md,
-# "Splitting the IL"). scripts/pathb-c-split.rb does the same for the C.
+# "Splitting the IL").
 #
-#   scripts/pathb-qbe-split.rb [--jobs=N] [--chunk-bytes=N] [--big-bytes=N] [--cg=CMD] [--as="CC FLAGS"] [--keep]
-#                              [--byte-strings] [--inline-copies] [--no-dispatch-tables] FILE.ir DIR
+#   scripts/pathb-qbe-split.rb [--jobs=N] [--chunk-bytes=N] [--big-bytes=N] [--cg=CMD] [--cg-flags=FLAGS] [--as="CC FLAGS"]
+#                              [--keep] [--byte-strings] [--inline-copies] [--no-dispatch-tables] FILE.ir DIR
 #
 # DIR (made if missing; it must be empty) gets c_NAME.ssa, each holding a run of functions of about --chunk-bytes of IR (8 MB),
 # and data.ssa, which defines the module's data (data_NAME.ssa, of about four times --chunk-bytes each, when they are more).
-# A function of --big-bytes of IR or more (4 MB) has a file of its own, big_NAME.ssa. With --cg each file is compiled by that
-# command (`-o FILE.s FILE.ssa` added; scripts/mrbbc-codegen is tools/pathb-cg) and assembled by --as (cc; `-c FILE.s -o
-# FILE.o` added), --jobs at a time (the number of processors; fewer while the functions being written would need more memory
-# than the machine has free); the .ssa and the .s are removed then unless --keep, and DIR/objects.txt lists the objects, a
-# response file for the link.
+# A function of --big-bytes of IR or more (4 MB) has a file of its own, big_NAME.ssa. With --cg each file is compiled to an
+# object by that command (scripts/mrbbc-codegen is tools/pathb-cg, whose own assembler writes the object: `-c -o FILE.o
+# FILE.ssa` added, no C compiler and no assembler run), --jobs at a time (the number of processors; fewer while the functions
+# being written would need more memory than the machine has free); the .ssa is removed then unless --keep, and
+# DIR/objects.txt lists the objects, a response file for the link. --as="CC FLAGS" assembles with that command instead (`-o
+# FILE.s FILE.ssa` and `-c FILE.s -o FILE.o` added). --cg-flags are the code generator's options, by default those for a small
+# program, `-U -z -f -B`: no unwind tables (the code of mrbbc unwinds by the status its calls return), next to no padding
+# between functions, a section for each function (the linker's --gc-sections), no endbr64.
 #
 # A file is named after its first function or definition, and where it ends depends on the function there alone
 # (stable_runs): after a change to the program, the files of the parts that did not change are the same text under the same
@@ -39,7 +42,7 @@ emitter_source = File.read(emitter, encoding: "UTF-8")
 abort "error: #{emitter} no longer ends with its tail" unless emitter_source.end_with?(emitter_tail)
 eval(emitter_source.delete_suffix(emitter_tail), TOPLEVEL_BINDING, emitter)
 
-# [first, count] of each run of items, [name, bytes] pairs, of about target bytes (scripts/pathb-c-split.rb's): a run ends
+# [first, count] of each run of items, [name, bytes] pairs, of about target bytes: a run ends
 # after an item whose name's hash falls within its share of target, but no run under a quarter of it ends, and none passes
 # three times it.
 def stable_runs(items, target)
@@ -176,11 +179,16 @@ def qbe_split_file(emit, base, run, opts)
   end
   return 0 if opts["cg"].nil?
   quoted = Shellwords.escape(base)
-  return 1 unless system("#{opts["cg"]} -o #{quoted}.s #{quoted}.ssa")
   # (the object appears whole)
-  return 1 unless system("#{opts["as"]} -c #{quoted}.s -o #{quoted}.part.o")
+  if opts["as"].empty?
+    return 1 unless system("#{opts["cg"]} #{opts["cg-flags"]} -c -o #{quoted}.part.o #{quoted}.ssa")
+  else
+    return 1 unless system("#{opts["cg"]} #{opts["cg-flags"]} -o #{quoted}.s #{quoted}.ssa")
+    return 1 unless system("#{opts["as"]} -c #{quoted}.s -o #{quoted}.part.o")
+    File.delete(base + ".s") unless opts["keep"]
+  end
   File.rename("#{base}.part.o", "#{base}.o")
-  File.delete(base + ".ssa", base + ".s") unless opts["keep"]
+  File.delete(base + ".ssa") unless opts["keep"]
   0
 rescue Refused => e
   warn "refused: #{e.message}"
@@ -191,7 +199,8 @@ rescue BadIR => e
 end
 
 def qbe_split_main(argv)
-  opts = { "jobs" => Etc.nprocessors.to_s, "chunk-bytes" => "8000000", "big-bytes" => "4000000", "cg" => nil, "as" => "cc" }
+  opts = { "jobs" => Etc.nprocessors.to_s, "chunk-bytes" => "8000000", "big-bytes" => "4000000", "cg" => nil, "cg-flags" => "-U -z -f -B",
+           "as" => "" }
   argv = argv.reject do |a|
     m = a.match(/\A--([a-z-]+)=(.*)\z/m)
     next false unless m && opts.key?(m[1])
@@ -203,8 +212,8 @@ def qbe_split_main(argv)
   $inline_copies = true unless argv.delete("--inline-copies").nil?
   $dispatch_tables = argv.delete("--no-dispatch-tables").nil?
   if argv.length != 2 || argv.any? { |a| a.start_with?("--") }
-    warn "usage: pathb-qbe-split.rb [--jobs=N] [--chunk-bytes=N] [--big-bytes=N] [--cg=CMD] [--as=CMD] [--keep] [--byte-strings] " \
-         "[--inline-copies] [--no-dispatch-tables] FILE.ir DIR"
+    warn "usage: pathb-qbe-split.rb [--jobs=N] [--chunk-bytes=N] [--big-bytes=N] [--cg=CMD] [--cg-flags=FLAGS] [--as=CMD] [--keep] " \
+         "[--byte-strings] [--inline-copies] [--no-dispatch-tables] FILE.ir DIR"
     return 1
   end
   path, dir = argv
