@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <regex>
 #include <set>
 #include <unordered_set>
 
@@ -617,6 +618,15 @@ bool declarator_here(const Source &s, size_t i) {
   return s.is(c + 1, "const") || s.is(c + 1, ")") || s.is(c + 1, ",") || s.is(c + 1, ";") || s.is(c + 1, "{");
 }
 
+/* Whether the name at `i` is a macro that writes its own parentheses: the
+   limits of <cstdint>, or one of this file's. */
+bool parenthesized_macro(const Source &s, size_t i) {
+  static const std::regex limit("(U?INT(8|16|32|64|MAX|PTR)_(MAX|MIN))|SIZE_MAX");
+  if (!s.word(i)) return false;
+  if (std::regex_match(s.text(i), limit)) return true;
+  return std::regex_search(s.buf.text, std::regex("#\\s*define\\s+" + s.text(i) + "[ \t]+\\(.*\\)[ \t]*\n"));
+}
+
 void google_casting(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
   if (declarator_here(s, i)) return;
   const size_t use = d.message.find("; use ");
@@ -631,7 +641,7 @@ void google_casting(const Source &s, size_t i, const Diagnostic &d, Fixes &out) 
       /* Without the types: nearly always from a pointer, which takes reinterpret_cast. */
       if (named == "static_cast" && !d.typed && ends(type, "intptr_t")) return;
       const std::string cast = named + "<" + type + ">";
-      if (s.is(c + 1, "(") && s.close(c + 1) == e) {
+      if ((s.is(c + 1, "(") && s.close(c + 1) == e) || (e == c + 1 && parenthesized_macro(s, e))) {
         out.push_back({s.begin(i), s.begin(c + 1) - s.begin(i), cast});
       } else {
         out.push_back({s.begin(i), s.begin(c + 1) - s.begin(i), cast + "("});
@@ -1589,6 +1599,7 @@ void std_min_max(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
       const bool max = (s.text(op)[0] == '<') == (side == 1);
       std::string type;
       if (!min_max_type(s, i, op, close, d.hint, type)) return;
+      if (!type.empty()) type = "<" + std_spelling(s, type.substr(1, type.size() - 2)) + ">";
       out.push_back({s.begin(i), s.end(end) - s.begin(i),
                      (side == 1 ? left : right) + " = std::" + (max ? "max" : "min") + type + "(" + left + ", " + right +
                          ");"});
@@ -1841,6 +1852,10 @@ void reserved_name(const Source &s, size_t, const Diagnostic &d, Fixes &out) {
       else if (s.is(k, ")")) --parens;
     }
     global = open.empty() && parens == 0;
+    /* What `std` declares is the library's, and so its users'. */
+    for (size_t k : open) {
+      if (k > 1 && s.is(k - 1, "std") && s.is(k - 2, "namespace")) return;
+    }
     for (size_t k = open.empty() ? 0 : open.back(); !open.empty() && k-- > 0;) {
       if (s.is(k, ";") || s.is(k, "{") || s.is(k, "}")) break;
       if (s.is(k, "class") || s.is(k, "struct") || s.is(k, "union")) member = true;

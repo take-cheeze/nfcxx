@@ -127,7 +127,8 @@ static void tokfix_casting(an_expr_node_ptr e) {
         (tokfix_function_like(s) && tokfix_function_like(d))) {
       use = "static_cast";
     } else if (identical_types(s, d)) {
-      /* a different spelling of one type: clang-tidy names no cast */
+      /* a different spelling of one type: clang-tidy names a cast for numbers only */
+      if (tokfix_arithmetic(s)) use = "static_cast";
     } else if (drops && same_unqualified) {
       use = "const_cast";
     } else if (op == eok_derived_class_cast) {
@@ -144,6 +145,8 @@ static void tokfix_casting(an_expr_node_ptr e) {
       }
     }
   }
+  /* The builtin's type is not the one it is used at here. */
+  if (in->kind == enk_builtin_operation && !dependent) use = "static_cast/const_cast/reinterpret_cast";
   const std::string message = std::string("C-style casts are discouraged; use ") + use;
   tidy_report(&e->expr_range.start, "google-readability-casting", message.c_str());
 }
@@ -188,7 +191,11 @@ static void tokfix_min_max(a_statement_ptr s) {
     if ((constants & (1 << k)) == 0 && identical_types(skip_typerefs(written[k]), converted)) named = written[k];
   }
   a_boolean sugared = FALSE;
+  /* `std::int64_t`, as the file may only know it that way. */
+  const a_boolean qualify = g_qualify_types;
+  g_qualify_types = TRUE;
   std::string type = "<" + tidy_type_str(named, FALSE, &sugared) + ">";
+  g_qualify_types = qualify;
   if (constants != 0) {
     type += "|" + std::to_string(constants) + "|" +
             tidy_type_str(skip_typerefs(written[constants == 1 ? 1 : 0]), TRUE, NULL);
