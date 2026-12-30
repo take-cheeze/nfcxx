@@ -95,7 +95,7 @@ static int select_flags(const nfc_launch *l, const u32 *block3) {
 }
 
 // cub_radix_count<unsigned>(keys, counts, n, tile, shift, mask, flip): counts[d * blocks + b], the keys of block b with digit d
-// (a digit is taken from key ^ flip)
+// (of key ^ flip: all ones for a descending sort)
 static int radix_count(const nfc_launch *l, const u32 *block3) {
   if (!tile_block(l, 7)) return 0;
   const u32 *keys = (const u32 *)NFC_LDP(NFC_ARG(l, 0));
@@ -112,7 +112,7 @@ static int radix_count(const nfc_launch *l, const u32 *block3) {
 }
 
 // cub_radix_scatter<unsigned>(keys, vals, okeys, ovals, places, n, tile, shift, mask, flip): places[d * blocks + b] is where the
-// first key of block b with digit d goes; the keys of a digit keep their order; vals and ovals are null for a sort of keys alone
+// first key of block b with digit d goes; the keys of a digit keep their order. vals and ovals are null for a sort of keys alone
 static int radix_scatter(const nfc_launch *l, const u32 *block3) {
   if (!tile_block(l, 10)) return 0;
   const u32 *keys = (const u32 *)NFC_LDP(NFC_ARG(l, 0)), *vals = (const u32 *)NFC_LDP(NFC_ARG(l, 1));
