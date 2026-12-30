@@ -834,7 +834,7 @@ static void core_static_redeclarations(a_scope_ptr s) {
     a_src_seq_secondary_decl_ptr d = (a_src_seq_secondary_decl_ptr)e->entity.ptr;
     if (d->entity.kind != iek_routine) continue;
     a_routine_ptr r = (a_routine_ptr)d->entity.ptr;
-    if (r->compiler_generated || r->storage_class != sc_static || r->special_kind != sfk_none) continue;
+    if (r->compiler_generated || d->declared_storage_class != sc_static || r->special_kind != sfk_none) continue;
     const char *n = tidy_name(&r->source_corresp);
     a_line_number line = 0;
     if (n == NULL || r->source_corresp.is_class_member || !tidy_in_primary(&d->decl_position, &line)) continue;
