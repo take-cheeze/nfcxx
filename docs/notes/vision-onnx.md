@@ -138,7 +138,7 @@ not see a file's metadata: a rotation, or a mark that the frames have the full r
 | an element that is a second video | `morpho` |
 | a radius for each pixel from a second video | `varblur` |
 | counts of the pixels of each value | `histeq midequalizer histogram waveform vectorscope thistogram` |
-| the pixels' values written out | `datascope` |
+| the pixels' values written out | `datascope pixscope` |
 | deinterlacing down each column | `pp`, its deinterlacers only (see below) |
 | several images | `split hstack vstack xstack overlay blend lut2 maskedmin maskedmax maskedmerge maskedthreshold maskedclamp threshold limitdiff mix xmedian premultiply unpremultiply framepack remap` (maps in gray16le) |
 | one video into another | `xfade` (and `concat` of video, not counted) |
@@ -172,12 +172,14 @@ mold or colours: `format=rgb24`); they take no file.
 Refused: `nullsrc` (memory that was not written), `mandelbrot`, `zoneplate` with a phase that changes with time, `colorspectrum`, a
 constant picture over 2^20 pixels (a moving one over 2^24), and patches of `colorchart` that are not square.
 
-That is 247 of the 301 video filters of ffmpeg 6.1.1 that run on the CPU (another 67 need a GPU or a device): 82%, on 18 of its pixel
+That is 248 of the 301 video filters of ffmpeg 6.1.1 that run on the CPU (another 67 need a GPU or a device): 82%, on 18 of its pixel
 formats. Some options are refused by name. All but the first row are written in Python after ffmpeg's C and assembly (`vision_filters.py`,
 `vision_ffmpeg_filters.py`; for warps, `geq` and what else is new with them `vision_filters_warp.py`, `vision_filters_geq.py`, `vision_ffmpeg_warp.py`; for noise, wavelets and `dctdnoiz` `vision_filters_denoise.py`, for `v360` `vision_filters_360.py`, their options in `vision_ffmpeg_denoise.py`; for alpha and the others of that batch `vision_filters_key.py`, `vision_ffmpeg_key.py`; for the rows over time `vision_filters_time.py`, `vision_ffmpeg_time.py`, and `vision_filters_content.py` for the choice of frames), in exact integers, or in float32 or double with the same operations in the same order: tested, not proved. The filters that count pixels are in `vision_filters_counts.py` and `vision_ffmpeg_counts.py`; their
 counts come from `ScatterElements` that adds. Refused: `histeq`'s antibanding (it draws numbers one pixel after the other); `histogram`'s
 logarithmic levels; `waveform`'s other filters than lowpass, its envelope, graticule and tints; `vectorscope`'s mode `color4`, envelope,
-graticule, thresholds, tints and gray frames; `midequalizer` over 2^24 pixels. `datascope` (every mode, both formats of numbers, the axes) is in `vision_filters_scope.py`: each number has a fixed
+graticule, thresholds, tints and gray frames; `midequalizer` over 2^24 pixels. `pixscope` (the scope, its window of colours and the statistics
+under it, rounded as printf rounds them; refused: frames below 640x480, as ffmpeg refuses them, and a `w` whose cells would start
+left of the frame, where 6.1.1 writes into the row above) and `datascope` (every mode, both formats of numbers, the axes) are in `vision_filters_scope.py`: in `datascope` each number has a fixed
 place, so a byte of the picture is a table of the pixel's value; a picture above 4096 pixels across or down is refused,
 as are axes that do not fit. `front.py`
 compares each with ffmpeg, those of two images on all 65536 pairs of pixels, and random chains of all of them.

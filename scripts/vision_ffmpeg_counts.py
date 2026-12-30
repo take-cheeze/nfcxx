@@ -218,7 +218,44 @@ def _datascope(f, o):
     f.square = True
 
 
+def _pixscope(f, o):
+    xpos, ypos = (np.float32(_float(o, k, .5, 0, 1)) for k in "xy")
+    wx, wy = (np.float32(_float(o, k, -1, -1, 1)) for k in ("wx", "wy"))
+    sw, sh = (_int(o, k, 7, 1, 80) for k in "wh")
+    opacity = np.float32(_float(o, "o", .5, 0, 1))
+    if f.w < 640 or f.h < 480:
+        raise ValueError("pixscope: a frame below 640x480")
+    x, y = int(xpos * np.float32(f.w - 1)), int(ypos * np.float32(f.h - 1))
+    if x + sw >= f.w or y + sh >= f.h:
+        x, y = min(x, f.w - sw), min(y, f.h - sh)
+    ww, wh = 300, 480
+
+    def place(room, at):
+        return int(np.float32(room) * (at if at >= 0 else -at))
+    X, Y = place(f.w - ww, wx), place(f.h - wh, wy)
+    # a window that would cover the scope goes to the other side
+    if wx < 0 and x + sw >= X and x + sw <= X + ww and y + sh >= Y and y + sh <= Y + wh:
+        X = int(np.float32(f.w - ww) * (np.float32(1) + wx))
+    if wy < 0 and x + sw >= X and x + sw <= X + ww and y + sh >= Y and y + sh <= Y + wh:
+        Y = int(np.float32(f.h - wh) * (np.float32(1) + wy))
+    if X + int((ww - 4 - sw * (ww // sw)) / 2) < 0:
+        raise ValueError("pixscope: its cells start left of the frame, where 6.1.1 writes into the row above")
+    f.flush()
+    comps = "y" if f.fmt == "gray" else f.comps
+    named = (("black", (0, 0, 0)), ("white", (255, 255, 255)))
+    # of the components in their order
+    ink = [(255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 255)] if "r" in comps else [(255, 255, 255), (0, 0, 255), (255, 0, 0), (255, 255, 255)]
+    colours = {name: _drawn_colour(f, (*rgb, 255)) for name, rgb in (*named, *((f"ink{i}", c) for i, c in enumerate(ink)))}
+    dark_a = int(opacity * np.float32(255))
+    sub = f.sub
+    outs = [f._name() for _ in sub]
+    f._node("pixscope", f.names, outs, x=x, y=y, w=sw, h=sh, wx=X, wy=Y, comps=comps, shift_h=[s for _, s in sub],
+            shift_w=[s for s, _ in sub], dark_a=dark_a, dark=_drawn_colour(f, (0, 0, 0, dark_a)), **colours)
+    f.names = outs
+
+
 FILTERS = {
+    "pixscope": ((*ALL, "yuv440p", *ALPHA, "bgr0"), ["x", "y", "w", "h", "o", "wx", "wy"], one(_pixscope)),
     "datascope": ((*ALL, "yuv440p", *ALPHA, "bgr0"), ["size/s", "x", "y", "mode", "axis", "opacity", "format", "components"], one(_datascope)),
     "histeq": (PACKED_RGB, ["strength", "intensity", "antibanding"], one(_histeq)),
     "midequalizer": (SHOWN, ["planes"], _midequalizer),

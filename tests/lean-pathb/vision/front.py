@@ -557,6 +557,13 @@ def commands():
                   "colorlevels=bimin=0.261:romin=0.338:gimax=0.774", "-vf", "", (39, 45)))
     # one row of colours has the shape of a plane of 3 or 4 columns: the generated code once took it for that
     cases += [(f, c, "-vf", "", (40, 1)) for f, c in (("rgb24", "negate"), ("rgb24", "histeq"), ("rgba", "hflip"), ("bgr24", "datascope=s=40x1"))]
+    # pixscope: a frame of 640x480 and more, the scope in the middle, at the edges and under its window
+    cases += [(f, "pixscope" + o, "-vf", "", s) for f, o, s in (
+        ("yuv420p", "", (640, 480)), ("yuv420p", "=x=0:y=0:w=80:h=80:o=1", (641, 481)), ("yuv420p", "=x=1:y=1:wx=.5:wy=1:w=1:h=3", (650, 490)),
+        ("yuv422p", "=x=.3:y=.7:w=13:h=5:o=0", (643, 483)), ("yuv444p", "=x=.9:y=.1:w=14:h=20:o=.8", (640, 480)),
+        ("yuv440p", "=x=.11:w=9:h=9:wx=.333", (645, 481)), ("gray", "=w=3:h=2", (640, 480)), ("gbrp", "=x=.7:y=.4", (641, 480)),
+        ("rgb24", "=x=.2:w=8", (640, 480)), ("bgr0", "=y=.8", (640, 480)), ("rgba", "=x=.6:y=.6:w=11:h=11", (640, 481)),
+        ("argb", "=wx=0:wy=0", (642, 480)), ("yuva420p", "=x=.25:y=.25:wx=.25:wy=.25", (640, 480)), ("gbrap", "=w=33:h=40", (640, 480)))]
     # one pixel: all operands of an addition had one element, and the result the shape of the number. A waveform of rows that have
     # at most one or two pixels of a value: a count that its range did not say, and no model had a cast from it
     cases += [("gray", "negate", "-vf", "", (1, 1)), ("rgb24", "negate", "-vf", "", (1, 1)), ("gray", "waveform", "-vf", "", (40, 1)), ("gray", "waveform=display=overlay", "-vf", "", (40, 2))]
@@ -681,7 +688,7 @@ def commands():
                  "format=rgb24,limiter=9", "format=nv12", "noformat=gray|yuv420p", "scale=out_color_matrix=bt709,format=yuv444p", "format=yuv420p,scale=in_color_matrix=bt601:out_color_matrix=bt709", "negate=enable='gt(t,3)'",
                  "transpose=1:passthrough=portrait", "split[a][b];[a][b]blend=all_mode=interpolate", "sobel=delta=-1", "eq=contrast=t", "median=2", "drawbox=w=t*10", "split[a][b];[b]transpose[c];[a][c]hstack", "format=yuv420p,format=yuva420p,split[a][b];[a][b]hstack", "format=yuv420p,format=yuva420p,split[a][b];[a][b]vstack", "boxblur=99", "shufflepixels", "shufflepixels=2:s=1", "shufflepixels=1:h=5:s=1", "pseudocolor=preset=viridis", "pseudocolor=i=1", "lut1d=none.cube", "format=yuv420p,setfield=tff,fieldorder=bff", "curves=vintage", "split[a][b];[a][b]blend=all_expr=X", "scroll=h=0.1", "swaprect=30:30:0:0:9:9", "swaprect=x1=n",
                  "huesaturation", "split[a][b];[a][b]mix=weights=1 -1", "split[a][b];[a][b]framepack=frameseq", "split=3[a][b][c];[a][b][c]maskedclamp=300", "format=yuv422p,split[a][b];[a][b]premultiply", "removegrain=25", "format=rgb24,selectivecolor=reds=2",
-                 "datascope=s=5000x20", "datascope=s=12x8:axis=1", "datascope=s=0x20", "datascope=mode=3", "pad=20:20", "split[a][b];[a][b]overlay=format=rgb", "split[a][b];[a]hflip", "[a]negate[a]", "overlay", "lut=c0=random(0)", "lut=c0=2k", "lut=c0=val+", "hflip=1", "crop=c=3",
+                 "pixscope", "scale=700:500,pixscope=x=1:y=1:w=50", "datascope=s=5000x20", "datascope=s=12x8:axis=1", "datascope=s=0x20", "datascope=mode=3", "pad=20:20", "split[a][b];[a][b]overlay=format=rgb", "split[a][b];[a]hflip", "[a]negate[a]", "overlay", "lut=c0=random(0)", "lut=c0=2k", "lut=c0=val+", "hflip=1", "crop=c=3",
                  "convolution=0m='1 2 1':0mode=row", "convolution=0m='-1 0 0 0 0 0 0 0 0'", "lutyuv=y=val", "lut=c0=st(0\\,1)",
                  "format=rgb24,colorkey", "alphaextract", "alphamerge", "split[a][b];[a][b]alphamerge", "format=bgra,format=yuva420p", "format=bgra,scale=20:20", "format=bgra,format=gbrap", "hqx=5",
                  "format=bgra,hqx=5", "delogo", "delogo=0:5:9:9", "delogo=9:9:44:9", "delogo=t:5:9:9", "setsar=2,delogo=9:9:9:9", "edgedetect=low=.5:high=.4", "stereo3d", "format=rgb24,stereo3d", "format=yuv444p,stereo3d=sbsl:abl",

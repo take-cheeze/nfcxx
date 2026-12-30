@@ -39,6 +39,7 @@ COMMANDS = [
     "-i hd.mp4 -vf unsharp,scale=160:90 -c:v libx264 -crf 18 OUT.mp4", "-i hd.mp4 -vf hflip -c:v ffv1 -c:a copy OUT.mkv", "-i hd.mp4 -vf scale=200:-2,format=yuv444p -c:v ffv1 -an OUT.mkv",
     "-i hd.mp4 -vf format=gbrp,curves=vintage -c:v ffv1 OUT.mkv", "-i hd.mp4 -vf format=gbrp,colorbalance=rs=.2 -pix_fmt yuv420p -c:v libx264 -preset veryfast OUT.mp4",
     "-i hd.mp4 -vf eq=contrast=1.2 -t 0.5 -c:v ffv1 OUT.mkv", "-i hd.mp4 -vf avgblur=3 -frames:v 7 -c:v ffv1 -an OUT.mkv", "-i hd.mp4 -s 100x80 -c:v ffv1 OUT.mkv",
+    "-i hd.mp4 -vf scale=640:480,pixscope=x=.2:y=.7 -frames:v 5 -c:v ffv1 -an OUT.mkv",
     "-i hd.mp4 -filter_complex split[a][b];[b]scale=iw/2:ih/2,negate[c];[a][c]overlay=W-w:H-h -c:v libx264 OUT.mp4",
     "-i sd.mkv -vf crop=100:80,transpose=1 -c:v libx264 OUT.mp4", "-i sd.mkv -vf pad=200:160:-1:-1:navy -c:v ffv1 OUT.mkv", "-i sd.mkv -vf scale=80:60 -c:v rawvideo OUT.avi",
     "-i full.mkv -vf scale=80:60 -c:v ffv1 OUT.mkv", "-i full.mkv -vf boxblur -c:v ffv1 OUT.mkv", "-i full.mkv -vf format=gbrp -c:v ffv1 OUT.mkv",
