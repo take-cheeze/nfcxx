@@ -1313,10 +1313,15 @@ static void tidy_report(a_source_position *pos, const char *check, const char *m
 /* The array size every arm of a (nested) conditional's literals has, else 0. */
 static a_targ_size_t tidy_literal_size(an_expr_node_ptr e) {
   e = tidy_as_written(e);
+  if (e != NULL && e->kind == enk_constant && e->variant.constant.ptr != NULL && e->variant.constant.ptr->expr != NULL &&
+      e->variant.constant.ptr->expr->kind == enk_operation) {
+    e = e->variant.constant.ptr->expr;
+  }
   if (e == NULL || e->kind != enk_operation) return 0;
   an_expr_node_ptr o = e->variant.operation.operands;
   if (e->variant.operation.kind == eok_array_to_pointer) {
-    return o != NULL && o->kind == enk_constant ? skip_typerefs(o->type)->size : 0;
+    /* A literal, or a named array of one size in both arms. */
+    return o != NULL && (o->kind == enk_constant || o->kind == enk_variable) ? skip_typerefs(o->type)->size : 0;
   }
   if (e->variant.operation.kind != eok_question || o == NULL || o->next == NULL || o->next->next == NULL) return 0;
   const a_targ_size_t a = tidy_literal_size(o->next);
@@ -1338,6 +1343,13 @@ static void tidy_report_decay(an_expr_node_ptr o) {
                     "do not implicitly decay an array into a pointer; consider using gsl::array_view or an explicit cast instead");
         break;
       }
+    }
+  }
+  /* A static array's decay is folded into its address, which keeps it. */
+  if (w != NULL && w->kind == enk_constant && w->variant.constant.ptr != NULL && w->expr_range.start.seq != 0) {
+    an_expr_node_ptr folded = w->variant.constant.ptr->expr;
+    if (folded != NULL && folded->kind == enk_operation && folded->variant.operation.kind == eok_array_to_pointer) {
+      w = folded;
     }
   }
   if (w != NULL && w->kind == enk_operation && w->variant.operation.kind == eok_array_to_pointer &&

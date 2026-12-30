@@ -313,3 +313,12 @@ void f(C c, C* p, const std::string& s, size_t comma, int m1) {
 REAL_EOF
 real_case readability-static-accessed-through-instance "$TMP/real/static_constant_member.cc" \
   "5:16 6:11 6:17 6:24 6:29 6:36 7:22 8:35"
+
+echo "=== real: decay_static_array ==="
+cat > "$TMP/real/decay_static_array.cc" <<'REAL_EOF'
+static const char SWZ[] = "xyzw"; char segs[4][2];
+long g(const char* p) { long o = p - SWZ; long q = p - segs[0]; static unsigned char tm[8]; long r = reinterpret_cast<const unsigned char*>(p) - tm; char loc[4]; long s = p - loc; bool b = p == SWZ; const char* t = SWZ; return o + q + r + s + b + (t != nullptr); }
+static int Four[4], Eight[4]; int g(bool w, int i) { return (w ? Four : Eight)[i]; }
+REAL_EOF
+real_case cppcoreguidelines-pro-bounds-array-to-pointer-decay "$TMP/real/decay_static_array.cc" \
+  "2:38 2:56 2:146 2:176 2:195 2:216"
