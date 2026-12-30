@@ -1199,6 +1199,15 @@ for form in "kwreb:less" "kwreb --module=100,100:less" "kwreb_read:same"; do
   esac
 done
 
+# FRAME_REUSE: a function whose frame is on the heap hands it back at its exit (frame_reuse_rounds.rb runs such functions
+# with closures that keep the frame and without); a function with a frame on the stack does not, and --no-frame-reuse
+# leaves the call out.
+printf 'class K\n  def run = yield(1)\nend\ndef heap(k, n)\n  a = n\n  k.run { |x| x + a }\nend\ndef flat(n) = n + 1\nheap(K.new, 2) + flat(1)\n' > "$work/frreuse.rb"
+with=$(aryinc_ir frreuse | grep -c 'mrbbc_frame_done')
+without=$(aryinc_ir frreuse --no-frame-reuse | grep -c 'mrbbc_frame_done')
+heaps=$(aryinc_ir frreuse | grep -c 'mrbbc_gc_enter_heap')
+[ "$with" -ge 1 ] && [ "$with" -le "$heaps" ] && [ "$without" = 0 ] || { echo "FAIL frame reuse: $with exits hand a frame back for $heaps heap frames, $without with --no-frame-reuse (one or more, at most one a heap frame, and none, expected)"; fail=1; }
+
 # CHR_SET: include? of a constant that is always one frozen literal is a bit test. Not for a literal that is not frozen, a
 # constant with two values or one set on one side of a jump, a program with a const_set, a core include? of the program's, or
 # with --module (chr_set*.rb run such programs). The byte of s[i] is read with no call.

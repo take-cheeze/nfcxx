@@ -1217,6 +1217,9 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
         leave_fargs.replace(at, 8, base);
     }
     out << leave_fargs;
+    // FRAME_REUSE: a heap frame that no closure took (the BLOCKs it ran were records, or it ran none) goes back to the
+    // runtime for the next heap frame of its size (mrbbc_frame_done), instead of waiting for a collection
+    if (c.heap && g_frame_reuse) out << "  (eval (call void &\"mrbbc_frame_done\" $\"gcf\"))\n";
   }
   if (!region_data.empty()) {
     {

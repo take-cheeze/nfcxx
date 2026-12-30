@@ -150,8 +150,14 @@ static inline void rc_dec_ptr(void *p) {
 #endif
   }
 }
+/* FRAME_REUSE: a heap frame that a closure took as an owner (GCHdr.fitems of its GC_VEC, which an Array's bit never is) is
+ * not handed back at its function's exit (mrbbc_frame_done) */
+static inline void frame_kept(void *o) {
+  if (o != NULL) ((GCHdr *)o - 1)->fitems = 1;
+}
 static inline void own_store(void **slot, void *o) {
   rc_inc_ptr(o);
+  frame_kept(o);
   *slot = o;
 }
 /* A push: the slot past the last item holds no item (its bytes are unset), so only the new item counts. */
@@ -190,7 +196,14 @@ void mrbbc_arena_restore(long n) { (void)n; }
 #define rc_push_item(slot, v) (*(slot) = (v))
 #define rc_inc_ptr(p) ((void)(p))
 #define rc_dec_ptr(p) ((void)(p))
-#define own_store(slot, o) (*(slot) = (o))
+static inline void frame_kept(void *o) {
+  if (o != NULL) ((GCHdr *)o - 1)->fitems = 1;
+}
+static inline void own_store_kept(void **slot, void *o) {
+  frame_kept(o);
+  *slot = o;
+}
+#define own_store(slot, o) own_store_kept((void **)(slot), (o))
 #endif
 /* Stores into a frame's slot or a C local (dst, roots[], a register): with counted frames they count as heap stores do; under
  * MRBBC_RC_DEFERRED they are plain, and nothing releases what such a slot held (rc_frelease). A count that a heap edge gave
@@ -656,8 +669,11 @@ static int owner_same(const OwnerRange *r, MClass *owner, int kind) {
 
 /* the class that holds the singleton methods of ENV or ARGV (`class << ENV; def pretty_print...`), NULL for any other value */
 static MClass *host_value_class(const MV *v);
+/* OWNER_MEMO: owner_of's answers by method number, good until a method's owner is set (owner_gen): a super asks its method's
+ * owner at every call, and the search of the ranges of a program of 150,000 methods misses the cache at each step */
+static unsigned long owner_gen = 1;
 static void set_owner(int id, MClass *owner, int kind) {
-  size_t at = owner_position(id);
+  size_t at = (owner_gen++, owner_position(id));
   OwnerRange items[3];
   size_t n = 0, remove = 0;
   OwnerRange current = owner_range(owner, kind, id, id);
@@ -700,12 +716,31 @@ static void set_owner(int id, MClass *owner, int kind) {
 }
 
 static MClass *owner_of(int id, int *kind) {
-  size_t at = owner_position(id);
+  size_t at;
+#if !MRBBC_SMALL_SYMBOLS
+  static RT_TLS struct { unsigned long gen; MClass *cls; int id, kind; } memo[256];
+  const size_t slot = (size_t)(unsigned)id & 255;
+  if (memo[slot].gen == owner_gen && memo[slot].id == id) {
+    *kind = memo[slot].kind;
+    return memo[slot].cls;
+  }
+  memo[slot].gen = owner_gen;
+  memo[slot].id = id;
+#endif
+  at = owner_position(id);
   if (at < owner_count && owner_first(&owner_ranges[at]) <= id) {
     *kind = owner_kind(&owner_ranges[at]);
+#if !MRBBC_SMALL_SYMBOLS
+    memo[slot].kind = *kind;
+    memo[slot].cls = owner_cls(&owner_ranges[at]);
+#endif
     return owner_cls(&owner_ranges[at]);
   }
   *kind = OWNER_INSTANCE;
+#if !MRBBC_SMALL_SYMBOLS
+  memo[slot].kind = OWNER_INSTANCE;
+  memo[slot].cls = NULL;
+#endif
   return NULL;
 }
 
@@ -1273,6 +1308,7 @@ static int pool_room(size_t k) {
     PoolRun *run = pool_runs;
     pool_runs = run->next;
     if (pool_runs == NULL) pool_runs_end = &pool_runs;
+    else __builtin_prefetch(pool_runs, 1); /* (freed memory, long out of the cache: its link is read when this run is full) */
     pool_open((char *)run, run->n);
     return 1;
   }
@@ -1283,6 +1319,7 @@ static int pool_room(size_t k) {
     void *p = pool_free[n];
     pool_free[n] = *(void **)p;
     if (pool_free[n] == NULL) pool_mask &= ~((uint64_t)1 << (n - 1));
+    else __builtin_prefetch(pool_free[n], 1);
     pool_open(p, n);
     return 1;
   }
@@ -5901,7 +5938,7 @@ void mrbbc_attr_link_count(int hit) {
   attr_link_counts[hit != 0]++;
 }
 static int um_plain_entry(const MDef *d) { return d->alias_owner != NULL && !d->has_proc && d->dm_kind == DM_UM_PLAIN; }
-static int um_plain_in(MClass *c, int method, const char *name) {
+static int um_plain_walk(MClass *c, int method, const char *name) {
   const MDef *at = c->defs, *d;
   MDef buf;
   int done = 0, kind;
@@ -5915,6 +5952,25 @@ static int um_plain_in(MClass *c, int method, const char *name) {
     if (d->id == method && um_plain_entry(d)) return 1;
   }
   return 0;
+}
+/* (kept by class and method for one method epoch: a super in a method called through an alias (`alias_method :<<, :concat`)
+ * asks at every call, and the walk is over all of the class's methods) */
+static int um_plain_in(MClass *c, int method, const char *name) {
+#if !MRBBC_SMALL_SYMBOLS
+  static RT_TLS struct { const MClass *c; unsigned long epoch, gen; int method, ans; } memo[64];
+  const size_t slot = lookup_slot(c, (const char *)(uintptr_t)(unsigned)method, 64);
+  if (memo[slot].c != c || memo[slot].method != method || memo[slot].epoch != meth_epoch || memo[slot].gen != owner_gen) {
+    const unsigned long epoch = meth_epoch;
+    memo[slot].ans = um_plain_walk(c, method, name);
+    memo[slot].c = c;
+    memo[slot].method = method;
+    memo[slot].epoch = epoch;
+    memo[slot].gen = owner_gen;
+  }
+  return memo[slot].ans;
+#else
+  return um_plain_walk(c, method, name);
+#endif
 }
 
 int mrbbc_find_super(const MV *self, int method, const char *name, long argc, long kw, const MV *home) {
@@ -10703,6 +10759,13 @@ static void clo_rc_copy(Clo *c) {
 static Clo *clo_copy(const Clo *from) {
   Clo *c = gc_alloc(GC_CLO, clo_size(from));
   memcpy(c, from, clo_size(from));
+  {
+    /* (a record's owners were not stored through own_store: the copy keeps them) */
+    long q;
+    frame_kept(c->frame_o);
+    frame_kept(c->home_o);
+    for (q = 0; q < c->nd; q++) frame_kept(clo_disp_o(c)[q]);
+  }
   clo_rc_copy(c);
   return c;
 }
@@ -42133,8 +42196,50 @@ void mrbbc_error_roots_p(MrbbcGCFrame *f, MrbbcCallError **slot, MrbbcCallError 
   err_slot_frames++;
 }
 
+/* FRAME_REUSE: the heap frames that their functions handed back at the exit (mrbbc_frame_done: no closure took the frame, so
+ * nothing refers to it), by their number of values, each linked through its first word. They are unreachable objects, which
+ * the next collection frees: the lists are good for one count of collections (frame_pool_gen), as a class's esc_pool is. A
+ * function with a block literal has its frame on the heap whether or not the call makes a closure, and in the Discourse
+ * world six heap frames of ten ended with no closure, a sixth of all the bytes a page allocated. */
+#if !MRBBC_GC_MMTK && !RC_COUNT_ON && !MRBBC_SMALL_SYMBOLS
+#define FRAME_REUSE 1
+#define FRAME_POOL_MAX 48
+static RT_TLS void *frame_pool[FRAME_POOL_MAX + 1];
+static RT_TLS long frame_pool_gen = -1;
+#else
+#define FRAME_REUSE 0
+#endif
+void mrbbc_frame_done(MrbbcGCFrame *f) {
+#if FRAME_REUSE
+  void *own;
+  long n;
+  if (!gcf_has_tail(f) || (own = GCF_TAIL(f)->own) == NULL || unwind_pending) return;
+  n = gcf_n(f);
+  if (n < 1 || n > FRAME_POOL_MAX || (void *)f->base != own || HDR(own)->fitems || HDR(own)->kind != GC_VEC) return;
+  if (frame_pool_gen != gc_runs) {
+    memset(frame_pool, 0, sizeof frame_pool);
+    frame_pool_gen = gc_runs;
+  }
+  GCF_TAIL(f)->own = NULL; /* (the record roots its values until the function's exit unlinks it; the frame has no owner now) */
+  *(void **)own = frame_pool[n];
+  frame_pool[n] = own;
+#else
+  (void)f;
+#endif
+}
+
 MV *mrbbc_gc_enter_heap(MrbbcGCFrame *f, long n) {
-  MV *fr = (MV *)mrbbc_frame_alloc(n);  /* every value nil */
+  MV *fr;
+#if FRAME_REUSE
+  if (n >= 1 && n <= FRAME_POOL_MAX && frame_pool_gen == gc_runs && frame_pool[n] != NULL) {
+    long k;
+    fr = frame_pool[n];
+    frame_pool[n] = *(void **)fr;
+    if (MRBBC_NIL_ZERO) memset(fr, 0, (size_t)n * sizeof(MV));
+    else for (k = 0; k < n; k++) fr[k] = nil_value();
+  } else
+#endif
+  fr = (MV *)mrbbc_frame_alloc(n);  /* every value nil */
   gc_enter_set(f, fr, n);
   gcf_tail_init(f);
   GCF_TAIL(f)->own = fr;

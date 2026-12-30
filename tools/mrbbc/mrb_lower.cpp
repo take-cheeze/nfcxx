@@ -1399,6 +1399,7 @@ bool g_inline_calls = true;
 // frame is linked (ENTER_INLINE) and unlinked (root_frame) in place, a pending exit is a load (emit_unwind_check), and the
 // ivar and send cells compare the epoch itself, which starts at 1 so that a zeroed cell never matches
 bool g_rt_direct = true;
+bool g_frame_reuse = true;  // LowerOptions::no_frame_reuse off: a heap frame is handed back at the function's exit (FRAME_REUSE)
 bool g_thread_state = false;  // --thread-state
 // A cell that is a cache of one site (an ivar's, a send's, an operator's, a Symbol's): with --thread-state each thread has its
 // own, zeroed, so no thread reads a cell another is writing. (A cell that holds a value of the program, a literal's String or
@@ -7070,6 +7071,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_kw_rebuild_elide = options.kw_rebuild_elide;
   g_cmp_direct = options.cmp_direct && !g_compact;
   g_rt_direct = !options.no_rt_direct;
+  g_frame_reuse = !options.no_frame_reuse;
   g_thread_state = options.thread_state;
   g_no_mul_inline = options.no_mul_inline;
   g_sym_ids = options.sym_ids && !options.module_mode;
@@ -8369,6 +8371,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_kw_rebuild_elide = options.kw_rebuild_elide;
   g_cmp_direct = options.cmp_direct && !g_compact;
   g_rt_direct = !options.no_rt_direct;
+  g_frame_reuse = !options.no_frame_reuse;
   g_thread_state = options.thread_state;
   g_no_mul_inline = options.no_mul_inline;
   g_sym_ids = options.sym_ids && !options.module_mode;

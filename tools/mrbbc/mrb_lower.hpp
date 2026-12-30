@@ -225,6 +225,9 @@ struct LowerOptions {
   // --no-rt-direct: RT_DIRECT off; the frame link and unlink, the pending-exit check and the cache epochs go through the
   // runtime's functions and the cells' pointers instead of the runtime's state by name (mrbbc_rt_*, mrbrt.h)
   bool no_rt_direct = false;
+  // --no-frame-reuse: FRAME_REUSE off; a function with a heap frame does not hand it back at its exit (mrbbc_frame_done), so
+  // every heap frame waits for a collection
+  bool no_frame_reuse = false;
   // --thread-state: the runtime's state of one thread of execution is thread-local (a runtime built with MRBBC_THREADS=1): the
   // lowered code declares the names it reaches so (the frame chain, the alias owner, the pending exit, the Float return's
   // request), and keeps reaching them by name. The epochs stay the process's.

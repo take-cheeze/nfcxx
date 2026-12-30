@@ -3316,6 +3316,21 @@ Not done:
 - `yield` in a protected region of the callee takes the usual path; so does a block number no site passes.
 - The record is cleared whole (`memset` of about 500 bytes); the block's own frame setup and bind remain per yield.
 
+#### Heap frames handed back (FRAME_REUSE)
+
+A function with a block literal that is not a builtin iterator's has its frame on the heap (`mrbbc_gc_enter_heap`), because
+a closure it makes may outlive the call. Whether one does is known only when the call ends: the BLOCK may be on a path not
+taken, or a record of "Blocks given to program methods" that was never promoted. The runtime sets a bit in the frame's
+header (`GCHdr.fitems` of its `GC_VEC`) whenever a closure takes the frame as an owner (`own_store`, and the copy a
+promotion makes, `clo_copy`). At its exit, before the record is unlinked, such a function calls `mrbbc_frame_done`: a frame
+without the bit, when no exception is passing, goes on a list by its number of values, and `mrbbc_gc_enter_heap` takes the
+next frame of that size from it and makes it nil. The frames on the lists are unreachable objects, so the lists are good
+for one count of collections, as a class's pool of dead instances is. Region functions (rescue, ensure) do not call it: they
+run inside their function's frame. `--no-frame-reuse` leaves the call out.
+
+In the pinned Discourse world a round of 32 pages makes about 101,000 heap frames (13.6 MB of the 53 MB it allocates) and
+about 60,000 of them end with no closure.
+
 #### Floats across calls
 
 Which layouts box a Float: layout 16 never does (the tag byte says Float and the int64 holds the double's bits, so a Float
