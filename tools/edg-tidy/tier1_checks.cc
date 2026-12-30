@@ -7391,11 +7391,14 @@ void check_wave8_rules(const SourceBuffer &buf, const std::vector<Tok> &toks, bo
     const Tok &t = toks[i];
 
     /* A call, not a declaration or a member. */
+    /* `::fopen(` and `std::fopen(` are the same call. */
+    size_t head = i;
+    if (i >= 1 && id(i - 1, "::")) head = i >= 2 && id(i - 2, "std") ? i - 2 : (i >= 2 && kind(i - 2) == EDG_TOK_IDENTIFIER && !id(i - 2, "return") ? i : i - 1);
     if (t.kind == EDG_TOK_IDENTIFIER && kind(i + 1) == EDG_TOK_LPAREN &&
-        (i == 0 || kind(i - 1) == EDG_TOK_SEMI || kind(i - 1) == EDG_TOK_LBRACE ||
-         kind(i - 1) == EDG_TOK_RBRACE || kind(i - 1) == EDG_TOK_ASSIGN ||
-         kind(i - 1) == EDG_TOK_LPAREN || kind(i - 1) == EDG_TOK_RPAREN ||
-         kind(i - 1) == EDG_TOK_COMMA || id(i - 1, "return") || id(i - 1, "!"))) {
+        (head == 0 || kind(head - 1) == EDG_TOK_SEMI || kind(head - 1) == EDG_TOK_LBRACE ||
+         kind(head - 1) == EDG_TOK_RBRACE || kind(head - 1) == EDG_TOK_ASSIGN ||
+         kind(head - 1) == EDG_TOK_LPAREN || kind(head - 1) == EDG_TOK_RPAREN ||
+         kind(head - 1) == EDG_TOK_COMMA || id(head - 1, "return") || id(head - 1, "!"))) {
       for (const Cloexec &c : kCloexec) {
         if (t.text != c.fn) continue;
         const std::string check = std::string("android-cloexec-") + c.check;

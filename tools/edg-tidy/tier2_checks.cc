@@ -842,6 +842,14 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
       if (name == std::string::npos || at - name > 64) continue;
       move_to(buf.text, name, d);
     }
+    /* A cast a system header's macro makes is that header's business. */
+    if (d.check == "performance-no-int-to-ptr") {
+      static const char *const kSystem[] = {"MAP_FAILED", "SIG_IGN",   "SIG_DFL",      "SIG_ERR",
+                                            "SIG_HOLD",   "RTLD_NEXT", "RTLD_DEFAULT", "SEM_FAILED"};
+      bool system = false;
+      for (const char *m : kSystem) system |= buf.text.compare(at, strlen(m), m) == 0;
+      if (system) continue;
+    }
     if (d.check == "modernize-use-nodiscard") move_to(buf.text, start_of_declaration(code, at, false), d);
     if (d.check == "performance-enum-size" && at > 0) {
       /* An enum without a name of its own is reported at `enum`. */

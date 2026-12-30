@@ -218,3 +218,17 @@ std::optional<std::string> i() { const std::string e = "x"; return e; }
 auto j = [](bool b) -> std::string { const std::string e = "x"; if (b) return e; return ""; };
 EOF
 assert_eq "performance-no-automatic-move" "$(realcode_at performance-no-automatic-move rc_move.cpp)" "4:79 4:110 6:91 7:45 9:75 9:85 10:68 11:79 "
+
+cat > "$TMP/rc_sys.cpp" <<'EOF'
+#include <sys/mman.h>
+#include <cstdio>
+struct V { static V boolean(bool); };
+V f(int op, double x, double y) { return V::boolean(op == 1 ? x < y : op == 2 ? x <= y : x >= y); }
+const char* g(int v) { return v >= 16 ? "20" : v >= 11 ? "17" : "14"; }
+bool h(void* m) { if (m == MAP_FAILED) return false; void* p = MAP_FAILED; void* q = (void*)-1; return p == q; }
+void k(const char* p) { FILE* f = std::fopen(p, "a"); ::fopen(p, "rb"); fopen(p, "r"); }
+struct F { static int* fopen(const char*, const char*); };
+void m() { F::fopen("x", "r"); }
+EOF
+assert_eq "android-cloexec-fopen" "$(realcode_at android-cloexec-fopen rc_sys.cpp)" "7:49 7:66 7:82 "
+assert_eq "performance-no-int-to-ptr" "$(realcode_at performance-no-int-to-ptr rc_sys.cpp)" "6:86 "
