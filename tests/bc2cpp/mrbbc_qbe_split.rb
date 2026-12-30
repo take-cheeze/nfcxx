@@ -46,7 +46,9 @@ Dir.mktmpdir('mrbbc-qbe-split') do |dir|
 
   # (small files, and the largest functions in files of their own; the smaller ones have the data in several files too)
   # (the objects from the code generator's own assembler, and through the C compiler's with --as)
-  { 'default' => [ir, 200_000, false, []],
+  # (the default's chunk is above the data's size: a run of data ends by its names' hashes once it is a quarter of four
+  # chunks, so one file of data is certain only when the data is under that)
+  { 'default' => [ir, 700_000, false, []],
     'compact' => [compact, 20_000, true, ['--byte-strings', "--as=#{cc}"]] }.each do |name, (file, bytes, many_data, flags)|
     out_dir = File.join(dir, "split-#{name}")
     B.capture(RbConfig.ruby, split, "--chunk-bytes=#{bytes}", '--big-bytes=40000', "--cg=#{codegen}", '--keep', *flags, file, out_dir)

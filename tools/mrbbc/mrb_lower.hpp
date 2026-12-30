@@ -116,6 +116,10 @@ struct LowerOptions {
   // Store nil into registers that are dead, on a few edges of each function's control flow, so the collector does not keep
   // their objects (live roots, mrb_lower.cpp's live_clears). --no-live-roots leaves them as they are.
   bool live_roots = true;
+  // FRAME_DEAD: say that a function's frame is its own between two calls ((own "frame")) and where its registers die
+  // ((dead R 8), from the liveness of the live roots), so that tools/pathb-cg makes a store to a register only where
+  // something may read it. --no-frame-dead leaves both out.
+  bool frame_dead = true;
   // --no-jump-thread: a conditional jump to a test of the same register keeps its target (JUMP_THREAD, mrb_lower.cpp's
   // thread_jumps). --no-cmp-direct: a comparison before a conditional jump copies its operands first (CMP_DIRECT, cmp_direct).
   bool jump_thread = true;

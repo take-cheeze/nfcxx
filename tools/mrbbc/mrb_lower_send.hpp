@@ -983,6 +983,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     // (FAST_ENTRY: the method's fast code first, for the plain call)
     c.line(spec == plain && c.spec_name != name ? fe_wrap(c, m, c.reg(a), ca.argv, ca.argc, ca.kw, call) : call);
     if (!method_cannot_unwind(sh, m)) emit_unwind_check(c);
+    fe_place_done(c);
   };
   // PROVEN_ARM: the facts name the receiver's class, so the arm needs no test. In guard_table_mode(), only non-accessor
   // targets are taken (and not inlined) so no class words or accessor-inline changes are needed.
@@ -1997,8 +1998,12 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
         direct_only.insert(direct_m);
         only = &direct_only;
       }
+      // (FAST_ENTRY: a call without a block that fast code answered has nothing to unwind and no native method to run, so its
+      // results go behind both)
+      c.fe_defer = !has_blk;
       const bool shared_handled = emit_method_branches(c, sh, name, id, c.reg(a), ca.argv, blk, ca.argc, ca.kw, nullptr, "", va,
                                                        only);
+      c.fe_defer = false;
       // a native method's id is not a program method's: the hook runs it (it ignores the program's ids, as the branches above do)
       if ((native || runtime_id(sh, name) || g_module_mode) && !shared_handled) emit_native_call(c, id, c.reg(a), ca.argv, blk, ca.argc, ca.kw, k);
       if (has_blk) {
@@ -2007,6 +2012,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
                    method_cannot_unwind(sh, direct_m))) {
         emit_unwind_check(c);
       }
+      fe_place_done(c);
       const std::string neg = c.fresh();
       c.line("(let " + neg + " bool (lt.s int " + id + " (const int 0)))");
       c.line("(if " + neg + " (then");
@@ -2850,8 +2856,9 @@ void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep 
   // the program's methods first: the receiver's method of the name, called by its number
   const CallArgs pa = emit_call_args(c, "dynpargv" + c.uniq(), c.reg(a), a, n - 1, 0);
   const std::string pid = c.fresh(), phit = c.fresh();
-  c.line("(let " + pid + " int (call int &\"mrbbc_find_dyn\" " + c.reg(a) + " $\"" + slot + "\" " + pa.argc + " " + pa.kw +
-         " (const int " + num(mode == SendMode::kPublic ? 1 : 0) + ")))");
+  // (DYN_SEND_CELL: the site's cell keeps the last answer the runtime's table kept)
+  c.line("(let " + pid + " int (call int &\"mrbbc_find_dyn_c\" " + c.reg(a) + " $\"" + slot + "\" " + pa.argc + " " + pa.kw +
+         " (const int " + num(mode == SendMode::kPublic ? 1 : 0) + ") " + send_ic(sh) + "))");
   const std::string pnil = nil_block(c, "dynpnil" + c.uniq());
   c.line("(let " + phit + " bool (lt.s int " + pid + " (const int 0)))");
   c.line("(if " + phit + " (then");
