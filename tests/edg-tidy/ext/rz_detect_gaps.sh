@@ -298,3 +298,18 @@ void q(int ctx, bool w) { if (w && (ctx & FF_A)) {} bool b = ctx & FF_A; }
 REAL_EOF
 real_case bugprone-signed-bitwise "$TMP/real/signed_bitwise_member.cc" \
   "4:9 5:15 6:13 11:9 12:15 14:37 14:62"
+
+echo "=== real: static_constant_member ==="
+cat > "$TMP/real/static_constant_member.cc" <<'REAL_EOF'
+#include <string>
+#include <cstdarg>
+struct C { static int s; static constexpr int k = 1; enum { E }; static void m(); };
+void f(C c, C* p, const std::string& s, size_t comma, int m1) {
+  if (comma == s.npos || comma < m1) {}
+  int a = c.s + p->k + c.E; c.m(); p->m();
+  if (s.find('a') != s.npos) {}
+  size_t r = s.substr(1, comma == s.npos ? comma : comma - 1).size();
+}
+REAL_EOF
+real_case readability-static-accessed-through-instance "$TMP/real/static_constant_member.cc" \
+  "5:16 6:11 6:17 6:24 6:29 6:36 7:22 8:35"
