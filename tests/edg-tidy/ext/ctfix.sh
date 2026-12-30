@@ -212,3 +212,152 @@ cp "$ctfix/stdfn.cpp" "$ctfix/stdfn.orig"
 out=$("$BIN" --semantic --fix --checks='-*,performance-unnecessary-value-param' "$ctfix/stdfn.cpp" -- -std=c++17 2>&1 || true)
 assert_eq "ct value-param in std reported" "$(grep -c "stdfn.cpp:3:.*performance-unnecessary-value-param" <<<"$out")" "1"
 assert_eq "ct value-param in std unfixed" "$(cat "$ctfix/stdfn.cpp")" "$(cat "$ctfix/stdfn.orig")"
+
+# Constructors taking by value, copies bound by reference, lambdas' types.
+cat > "$ctfix/pbv.cpp" <<'CPP'
+#include <string>
+struct B {
+  std::string a, b;
+  B(const std::string &x, const std::string &y);
+  B(std::string z) : a(z) {}
+};
+B::B(const std::string &x, const std::string &y) : a(x), b(y) {}
+CPP
+"$BIN" --semantic --fix --checks='-*,modernize-pass-by-value' "$ctfix/pbv.cpp" -- -std=c++17 > /dev/null 2>&1 || true
+assert_eq "ct fix pass-by-value" "$(cat "$ctfix/pbv.cpp")" "$(cat <<'CPP'
+#include <string>
+#include <utility>
+struct B {
+  std::string a, b;
+  B(std::string x, std::string y);
+  B(std::string z) : a(std::move(z)) {}
+};
+B::B(std::string x, std::string y) : a(std::move(x)), b(std::move(y)) {}
+CPP
+)"
+cat > "$ctfix/copies.cpp" <<'CPP'
+#include <string>
+struct S { std::string n; const std::string &get() const { return n; } };
+std::size_t f(const S &s) {
+  std::string a = s.get();
+  auto c = s.get();
+  if (std::string g = s.get(); !g.empty()) return 1;
+  return a.size() + c.size();
+}
+CPP
+"$BIN" --semantic --fix --checks='-*,performance-unnecessary-copy-initialization' "$ctfix/copies.cpp" -- -std=c++17 > /dev/null 2>&1 || true
+assert_eq "ct fix copy-initialization" "$(cat "$ctfix/copies.cpp")" "$(cat <<'CPP'
+#include <string>
+struct S { std::string n; const std::string &get() const { return n; } };
+std::size_t f(const S &s) {
+  const std::string& a = s.get();
+  const auto& c = s.get();
+  if (const std::string& g = s.get(); !g.empty()) return 1;
+  return a.size() + c.size();
+}
+CPP
+)"
+cat > "$ctfix/lambdas.cpp" <<'CPP'
+void use(int);
+namespace {
+struct Form { int a; };
+}
+void f() {
+  int s = 0;
+  auto a = [&](auto f) { s += f(1); };
+  auto c = [](auto... args) { (use(args), ...); };
+  auto d = [&](Form x) { return x; };
+  a([](int v) { return v; });
+  c(1); d(Form{1});
+}
+CPP
+"$BIN" --semantic --fix --checks='-*,modernize-use-trailing-return-type' "$ctfix/lambdas.cpp" -- -std=c++17 > /dev/null 2>&1 || true
+assert_eq "ct fix lambdas" "$(sed -n '7,10p' "$ctfix/lambdas.cpp")" "$(cat <<'CPP'
+  auto a = [&](auto f) -> auto { s += f(1); };
+  auto c = [](auto... args) -> auto { (use(args), ...); };
+  auto d = [&](Form x) -> Form { return x; };
+  a([](int v) -> int { return v; });
+CPP
+)"
+cat > "$ctfix/clamp.cpp" <<'CPP'
+#include <cstddef>
+std::size_t clamp(std::size_t len) {
+  const std::size_t limit = 45;
+  if (len > limit) len = limit;
+  return len;
+}
+CPP
+"$BIN" --semantic --fix --checks='-*,readability-use-std-min-max' "$ctfix/clamp.cpp" -- -std=c++17 > /dev/null 2>&1 || true
+assert_eq "ct fix min of a named constant" "$(cat "$ctfix/clamp.cpp")" "$(cat <<'CPP'
+#include <algorithm>
+#include <cstddef>
+std::size_t clamp(std::size_t len) {
+  const std::size_t limit = 45;
+  len = std::min(len, limit);
+  return len;
+}
+CPP
+)"
+cat > "$ctfix/mathh.c" <<'CPP'
+#include <algorithm>
+void use(double);
+void f() {
+  double d;
+  use(d = 1);
+}
+#ifdef __unix__
+#include <unistd.h>
+#endif
+CPP
+cp "$ctfix/mathh.c" "$ctfix/mathh.cpp"
+"$BIN" --semantic --fix --checks='-*,cppcoreguidelines-init-variables' "$ctfix/mathh.cpp" -- -std=c++17 > /dev/null 2>&1 || true
+assert_eq "ct fix include behind a condition" "$(cat "$ctfix/mathh.cpp")" "$(cat <<'CPP'
+#include <algorithm>
+void use(double);
+void f() {
+  double d = NAN;
+  use(d = 1);
+}
+#ifdef __unix__
+#include <math.h>
+#include <unistd.h>
+#endif
+CPP
+)"
+
+cat > "$ctfix/constfix.cpp" <<'CPP'
+#include <chrono>
+#include <utility>
+#include <vector>
+struct T { int a; T *next; };
+T *as(int);
+void use(double);
+void f(int b) {
+  for (T *p = as(b); p; p = p->next)
+    use(p->a);
+  double now = std::chrono::duration<double, std::milli>(1).count();
+  use(now);
+  std::vector<std::pair<int, int>> v(b);
+  use(v.size());
+}
+void *g(long p) { return reinterpret_cast<void *>(p); }
+CPP
+"$BIN" --semantic --fix --checks='-*,misc-const-correctness' "$ctfix/constfix.cpp" -- -std=c++17 > /dev/null 2>&1 || true
+assert_eq "ct fix const-correctness" "$(cat "$ctfix/constfix.cpp")" "$(cat <<'CPP'
+#include <chrono>
+#include <utility>
+#include <vector>
+struct T { int a; T *next; };
+T *as(int);
+void use(double);
+void f(int b) {
+  for (T  const*p = as(b); p; p = p->next)
+    use(p->a);
+  double const now = std::chrono::duration<double, std::milli>(1).count();
+  use(now);
+  std::vector<std::pair<int, int>> const v(b);
+  use(v.size());
+}
+void *g(long p) { return reinterpret_cast<void *>(p); }
+CPP
+)"
