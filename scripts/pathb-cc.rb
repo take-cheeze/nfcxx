@@ -894,6 +894,8 @@ if borrow_gate == 1
   checker.insert(2, "--jobs", borrowck_jobs(File.size(bir)).to_s)
   kept = borrowck_cache(checker[1])
   checker.insert(2, "--cache", kept) if kept
+  # (off unless asked for: it saves little, and a question HeapUse's kept walks did not record would hide an error)
+  checker.insert(2, "--cache-heap") if kept && ENV["NFCXX_BORROWCK_HEAP_CACHE"] == "1"
   # -fborrowck-init: a local that may be uninitialized where it is read is an error too, not only one that is on every path
   checker.insert(2, "--lenient-init") unless ENV["NFCXX_BORROWCK_INIT"] == "1"
   # A call without a contract is taken as opaque, and the rest of the function is checked. NFCXX_BORROWCK_ASSUME=0: such a function is

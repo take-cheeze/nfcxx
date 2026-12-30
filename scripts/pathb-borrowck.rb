@@ -3,7 +3,7 @@
 # --infer-loan-ends enables conservative last-use inference; default uses explicit ends.
 # --effects FILE adds trusted call-effects forms for functions the module does not describe.
 # --emitted-only checks only the functions the QBE emitter keeps (emitted_functions).
-# --cache DIR keeps what was found of each function there (BorrowCache); --jobs N uses N processes for a large module (BorrowWorkers).
+# --cache DIR keeps what was found of each function there (BorrowCache), and with --cache-heap the walks of HeapUse too; --jobs N uses N processes for a large module (BorrowWorkers).
 # --lenient-init reports a read of a C++ local only where it is uninitialized on every path, not where it may be.
 # Exit 0: supported local checks passed; 1: lifetime error; 2: malformed IR;
 # 3: unsupported analysis. This is not full Rust or C++ borrow checking.
@@ -10964,6 +10964,64 @@ def add_form_text(out, x)
   out << '"'
 end
 
+# The text of what a walk of HeapUse found, for BorrowCache: nil, true, false, an Integer, a String, a Symbol of a flow, and Arrays
+# and Hashes of these.
+module KeptValue
+  SYMBOLS = %i[count uses frees writes exact stores ret read].to_h { |k| [k.to_s, k] }.freeze
+
+  def self.dump(x, out = ''.b)
+    case x
+    when nil then out << 'n'
+    when true then out << 't'
+    when false then out << 'f'
+    when Integer then out << 'i' << x.to_s << ';'
+    when String then out << 's' << x.bytesize.to_s << ':' << x.b
+    when Symbol then out << 'y' << x.to_s << ';'
+    when Array
+      out << 'a' << x.length.to_s << ':'
+      x.each { |y| dump(y, out) }
+    when Hash
+      out << 'h' << x.length.to_s << ':'
+      x.each do |k, v|
+        dump(k, out)
+        dump(v, out)
+      end
+    else raise "no text of #{x.class}"
+    end
+    out
+  end
+
+  # [the value at AT of TEXT, the index after it]
+  def self.load(text, at = 0)
+    tag = text.byteslice(at, 1)
+    at += 1
+    case tag
+    when 'n' then [nil, at]
+    when 't' then [true, at]
+    when 'f' then [false, at]
+    when 'i', 'y'
+      stop = text.index(';', at)
+      word = text.byteslice(at, stop - at)
+      [tag == 'i' ? word.to_i : SYMBOLS.fetch(word), stop + 1]
+    else
+      stop = text.index(':', at)
+      n = text.byteslice(at, stop - at).to_i
+      at = stop + 1
+      return [text.byteslice(at, n), at + n] if tag == 's'
+      out = tag == 'a' ? [] : {}
+      n.times do
+        a, at = load(text, at)
+        if tag == 'a'
+          out << a
+        else
+          out[a], at = load(text, at)
+        end
+      end
+      [out, at]
+    end
+  end
+end
+
 # What the search and the check of a function found, kept between runs (--cache DIR, docs/notes/pathb-borrowck.md, "Kept
 # results"). The key of a function is a digest of all that they read: its text without its (loc ...) statements, what the module
 # says of each name that the text reaches (`record`: layouts, marks, contracts, what main noted of a library function), and the
@@ -10987,6 +11045,7 @@ class BorrowCache
       end
     end
     @records = {}
+    @spelled = {} # the object_id of a function => [the digest of its text, the names in it]
     @scopes = {}
     @hits = 0
     @misses = 0
@@ -11011,6 +11070,16 @@ class BorrowCache
       out << x.sig << s.bytesize.to_s << ':' << s
     else
       out << ' ' << x.to_s
+    end
+  end
+
+  # [digest, names] of the function F, whose text is made once: the search's key and HeapUse's walks both need it.
+  def spelled(f)
+    @spelled[f.object_id] ||= begin
+      out = +''
+      names = {}
+      spell(f, out, names)
+      [Digest::SHA256.hexdigest(out), names.keys]
     end
   end
 
@@ -11048,9 +11117,11 @@ class BorrowCache
   def scope(f)
     own = bname(f[1])
     @scopes[own] ||= begin
+      text, names = spelled(f)
       out = +''
+      out << text
       seen = {}
-      spell(f, out, seen)
+      names.each { |n| seen[n] = true }
       queue = seen.keys
       at = 0
       while at < queue.length
@@ -11077,6 +11148,14 @@ class BorrowCache
       text = inferred[n]
       out << "\n" << text if text
     end
+    Digest::SHA256.hexdigest(out)
+  end
+
+  # The key of a walk of HeapUse over F: all that the walk reads but what it asks of other functions, which is kept with its result.
+  def walk_key(f, flowing, engaged)
+    out = "heap #{flowing ? 'flow' : 'summary'} ".b
+    engaged.each { |type, offset| out << type.bytesize.to_s << ':' << type << offset.to_s << ' ' }
+    out << spelled(f)[0]
     Digest::SHA256.hexdigest(out)
   end
 
@@ -13920,12 +13999,15 @@ class HeapUse
   USED = ['used', nil].freeze
   MAX_DEPTH = 60
   MAX_FLOW = 400 # the forms of a function that `flow` looks at, at most
+  KEPT_FORMS = 200 # a walk of a function with fewer forms costs about what reading it back does, and is not kept
 
   attr_reader :errors, :engaged, :functions, :scope_errors
 
   # ENGAGED: the offset of the flag in a std::optional<T>, by T as a name spells it (engaged_flags).
   # FORMS: the module, with the functions of the library that are not walked, but whose bodies `flow` reads.
-  def initialize(functions, engaged = {}, forms = [])
+  def initialize(functions, engaged = {}, forms = [], cache = nil)
+    @cache = cache
+    @asked = nil # what the walk under way asked of other functions: the kind and the name => the answer's text
     @functions = {}
     @engaged = engaged
     functions.each { |f| @functions[bname(f[1])] = f if f[1].is_a?(IRStr) }
@@ -13963,14 +14045,20 @@ class HeapUse
     return nil if f.nil? || @depth > MAX_DEPTH
     @summaries[name] = nil
     @depth += 1
-    walker = HeapWalk.new(self, f)
-    walker.run
+    errors, scope_errors, params = walked(f, false)
     @depth -= 1
     unless f.any? { |x| x.is_a?(Array) && %w[system unchecked].include?(bh(x)) }
-      @errors.concat(walker.errors)
-      walker.scope_errors.each { |e| @scope_errors << [name, e] }
+      @errors.concat(errors)
+      scope_errors.each { |e| @scope_errors << [name, e] }
     end
-    @summaries[name] = replaceable?(f) ? nil : walker.params
+    @summaries[name] = replaceable?(f) ? nil : params
+  end
+
+  # What a walk asks: whether NAME is a function of the module that is walked ('f'), its summary ('s') or its flow ('w').
+  def ask(kind, name)
+    answer = answer_to(kind, name)
+    @asked[kind + name] ||= KeptValue.dump(answer) if @asked
+    answer
   end
 
   # (weak attr): another definition may take its place
@@ -13986,10 +14074,44 @@ class HeapUse
     @flows[name] = nil
     return nil if replaceable?(f) || forms_in(f, 0) > MAX_FLOW
     @depth += 1
-    walker = HeapWalk.new(self, f, true)
-    walker.run
+    found = walked(f, true)[2]
     @depth -= 1
-    @flows[name] = walker.flow
+    @flows[name] = found
+  end
+
+  def answer_to(kind, name)
+    case kind
+    when 'f' then @functions.key?(name)
+    when 's' then summary(name)
+    else flow(name)
+    end
+  end
+
+  # [errors, scope errors, result] of a walk of F, from the walk or from what was kept of one. Only a walk that found no error is kept.
+  def walked(f, flowing)
+    key = @cache && forms_in(f, 0) > KEPT_FORMS && @cache.walk_key(f, flowing, @engaged)
+    kept = key && recall(key)
+    return [[], [], kept[0]] if kept
+    outer = @asked
+    @asked = key ? {} : nil
+    walker = HeapWalk.new(self, f, flowing)
+    walker.run
+    result = flowing ? walker.flow : walker.params
+    @cache.write(key, KeptValue.dump([@asked.to_a, result])) if key && walker.errors.empty? && walker.scope_errors.empty?
+    @asked = outer
+    [walker.errors, walker.scope_errors, result]
+  end
+
+  # [result] of the walk kept under KEY, when each thing that it asked is still answered the same. The questions are asked in the walk's
+  # order, so where one has another answer, those before it are the ones that a new walk asks first: none is asked that it would not.
+  def recall(key)
+    body = @cache.read(key)
+    return nil unless body
+    asked, result = KeptValue.load(body.b)[0]
+    asked.each do |question, was|
+      return nil unless KeptValue.dump(answer_to(question.byteslice(0, 1), question.byteslice(1, question.bytesize - 1))) == was
+    end
+    [result]
   end
 
   def forms_in(x, n)
@@ -15447,7 +15569,7 @@ class HeapWalk
     return owner_call(op, args, reg, state) if op
     args.each { |a| @shared.delete(value(a)[0]) if value(a) } unless @shared.empty?
     @regs[reg] = [new_number(reg), 0] if reg && ret
-    if callee && NEWS.key?(callee) && !@owner.functions.key?(callee)
+    if callee && NEWS.key?(callee) && !@owner.ask('f', callee)
       @fresh[@regs[reg][0]] = true if reg && ret && !@set[reg]
       return
     end
@@ -15456,7 +15578,7 @@ class HeapWalk
       use(this, state) if this && this[0].start_with?('&')
       kept_use(args[bh(args[0]) == 'sret' ? 1 : 0], state)
     end
-    known = callee && @owner.summary(callee)
+    known = callee && @owner.ask('s', callee)
     if known
       args.each_with_index do |a, i|
         next unless known[i]
@@ -15467,7 +15589,7 @@ class HeapWalk
       end
     end
     # (what makes an object that is followed by its members is known better below)
-    flow = callee && !maker?(callee) && args.none? { |a| bh(a) == 'sret' && node_iterator?(a[1]) } ? @owner.flow(callee) : nil
+    flow = callee && !maker?(callee) && args.none? { |a| bh(a) == 'sret' && node_iterator?(a[1]) } ? @owner.ask('w', callee) : nil
     return if flow && flow_call(flow, args, ret ? reg : nil, state)
     args.each do |a|
       next unless bh(a) == 'sret'
@@ -15849,6 +15971,7 @@ def main(argv)
   assume_calls = false
   per_function = false # --per-function: what became of each function, on standard error (scripts/pathb-borrowck-census.sh)
   cache_dir = nil # --cache DIR: results of functions kept there (BorrowCache)
+  keep_heap = false # --cache-heap: and the walks of HeapUse
   jobs = 1 # --jobs N: processes that check functions beside each other (BorrowWorkers)
   effect_files = []
   while args[0] && args[0].start_with?('--')
@@ -15873,6 +15996,8 @@ def main(argv)
     elsif option == '--cache'
       raise BadIR, '--cache requires a directory' unless args[0]
       cache_dir = args.shift
+    elsif option == '--cache-heap'
+      keep_heap = true
     elsif option == '--jobs'
       raise BadIR, '--jobs requires a number' unless args[0] && args[0] =~ /\A[1-9][0-9]*\z/
       jobs = args.shift.to_i
@@ -15881,7 +16006,7 @@ def main(argv)
     end
   end
   unless args.length == 1
-    raise BadIR, 'usage: scripts/mrb.rb scripts/pathb-borrowck.rb [--infer-loan-ends] [--infer-summaries] [--emitted-only] [--lenient-init] [--heap-use] [--assume-calls] [--per-function] [--cache DIR] [--jobs N] [--effects FILE]... FILE.ir'
+    raise BadIR, 'usage: scripts/mrb.rb scripts/pathb-borrowck.rb [--infer-loan-ends] [--infer-summaries] [--emitted-only] [--lenient-init] [--heap-use] [--assume-calls] [--per-function] [--cache DIR] [--cache-heap] [--jobs N] [--effects FILE]... FILE.ir'
   end
   forms = read_module(args[0], emitted_only)
   raise BadIR, 'missing ir-module' unless bh(forms[0]) == 'ir-module'
@@ -16051,7 +16176,7 @@ def main(argv)
   errors = signature_errors || []
   past_scope = []
   if heap_use
-    heap = HeapUse.new(functions, HeapUse.engaged_flags(forms), forms).run
+    heap = HeapUse.new(functions, HeapUse.engaged_flags(forms), forms, keep_heap ? cache : nil).run
     errors.concat(heap.errors)
     past_scope = heap.scope_errors if assume_calls # (the driver's view: without it the function is refused)
   end

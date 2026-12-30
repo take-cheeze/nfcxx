@@ -4481,6 +4481,14 @@ diagnostic, which names a line, is not kept and is found again each time. Neithe
 module. Anything new that the checker reads must be in the key: `tests/borrowck/run.sh` runs programs that use the same names for
 different things on one cache.
 
+With `NFCXX_BORROWCK_HEAP_CACHE=1` (the checker's `--cache-heap`; off by default) the walk that looks for released memory
+(`HeapUse`) is kept too, one walk of a function at a time (of more than 200 forms: a smaller
+one costs about as much to read back), under its text and the offsets of
+the optionals' flags. It asks other functions for their summaries while it goes, so each question and its answer are kept with the
+result, which is used only when every question is answered the same now. A walk that found an error is not kept. Anything else that
+`HeapWalk` comes to read must be in the key or asked through `HeapUse#ask`. On an 89 MB IR dump it made a native recheck no faster
+(10.15 s without, 10.46 s with) and the entries 56 to 70 MB.
+
 Files share few results: the library functions that are searched are mostly instances for a file's own types (nfcast_js_regex and
 nfcuop_hir have 9 functions in common, of 726 and 576).
 
