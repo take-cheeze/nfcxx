@@ -26385,7 +26385,31 @@ int mrbbc_mm_wanted(const MV *recv, const char *name) {
   if (basic_rooted(recv)) return !basic_object_name(name) && !(kcopy_included(obj_of(recv)->cls) && kcopy_answers(name));  /* (no Object or Kernel method: the class's method_missing, or NoMethodError) */
   if (tag_of(recv) != MRBBC_OBJ) return 0;
   /* (first, as most classes have none and the lookup is kept) */
-  if (find_chain(obj_of(recv)->cls, "method_missing", NULL, &buf) == NULL && find_obj_sdef(recv, "method_missing", &buf) == NULL) return 0;
+  {
+    const MObj *o = obj_of(recv);
+    int has;
+#if !MRBBC_SMALL_SYMBOLS
+    /* MM_MEMO: whether the class's chain has a method_missing, kept by class for one method epoch (any definition, include or
+     * collection ends it, as it ends a send cell): a program with a method_missing anywhere asks this at every call of a
+     * builtin's name on a program object (obj.respond_to?(:x), obj.is_a?(M)), and the chain's lookup was a quarter of such a
+     * call in the Discourse world. */
+    static RT_TLS struct { const MClass *cls; unsigned long epoch; int has; } mm_memo[256];
+    const size_t at = ((uintptr_t)o->cls >> 5 ^ (uintptr_t)o->cls >> 13) & 255;
+    if (mm_memo[at].cls == o->cls && mm_memo[at].epoch == meth_epoch) {
+      has = mm_memo[at].has;
+    } else {
+      const unsigned long epoch = meth_epoch;
+      has = find_chain(o->cls, "method_missing", NULL, &buf) != NULL;
+      mm_memo[at].cls = o->cls;
+      mm_memo[at].epoch = epoch;
+      mm_memo[at].has = has;
+    }
+#else
+    has = find_chain(o->cls, "method_missing", NULL, &buf) != NULL;
+#endif
+    /* (an object with no singleton method and no extended module has no method_missing of its own) */
+    if (!has && ((obj_sdefs(o) == NULL && obj_ext(o) == NULL) || find_obj_sdef(recv, "method_missing", &buf) == NULL)) return 0;
+  }
   if (!plain_program_object(recv)) return 0;
   return !(object_method_name(name) && !kernel_function_name(name));  /* (Kernel's functions are private: a call with a receiver is method_missing's) */
 }
