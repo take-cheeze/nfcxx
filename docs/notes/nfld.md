@@ -45,6 +45,8 @@ threads, iostreams, thread-local variables, IFUNCs, `dlopen`.
   An x86-64 relocation's three words are read from the table where they are (`relocate_words`; WORD_LOAD), not from an
   Array of a piece's words: the same link went from 224 to 206 ms and a large one without debug information from 122 to 108.
   CRuby keeps the Array (`IN_PLACE`), which is quicker there.
+  The three are one assignment, `off, info, addend = data.byteslice(at, 24).unpack("q<q<q<")`, which the compiler reads with
+  one test of the place (WORD_LOADS): about 1 ms of a debug link's 87.
 - Reading: an object's section headers, symbol table and COMDAT groups, and a shared library's symbols, are read where
   they are in the file too (`SYMBOLS_IN_PLACE`), not unpacked into Arrays: a C++ object with debug information has more
   sections than symbols, and most of its groups are dropped. A library's default definitions wait in `@exports` only

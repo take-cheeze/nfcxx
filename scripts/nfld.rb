@@ -4263,9 +4263,7 @@ module Nfld
       strings_addr = 0
       while at < stop
         if direct
-          off = data.byteslice(at, 8).unpack1("q<")
-          info = data.byteslice(at + 8, 8).unpack1("q<")
-          addend = data.byteslice(at + 16, 8).unpack1("q<")
+          off, info, addend = data.byteslice(at, 24).unpack("q<q<q<")
         else
           if at >= upto
             first = at
