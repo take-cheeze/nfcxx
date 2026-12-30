@@ -773,10 +773,16 @@ void implicit_bool(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
     }
     bool compared = false;
     for (size_t j = i; question != npos && j < question; ++j) {
+      /* `static_cast<T>`: no comparison. */
+      if (s.is(j, "<") && s.angle(j) != npos && s.angle(j) < question) {
+        j = s.angle(j);
+        continue;
+      }
       const int level = Source::precedence(s.text(j));
       compared |= level == 5 || level == 6;
     }
-    if (!negated && compared) {
+    /* `p && x == y ? a : b`: `p` is the operand of the `&&`, not the value. */
+    if (!negated && compared && !s.is(e + 1, "&&") && !s.is(e + 1, "||")) {
       e = whole;
       compound = true;
     } else if (!negated && prior != "!" && prior != "~" && p > before && (p >= 7 || (p >= 2 && p <= 4))) {

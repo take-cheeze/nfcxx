@@ -872,3 +872,18 @@ std::string g() { return {"x"}; }
 void i() { double d = NAN; d = 1; }
 SRC
 )"
+
+# --fix of implicit-bool-conversion: an operand of `&&` before `?:` alone.
+cat > "$TMP/tokfix_cond.cc" <<'SRC'
+#include <string>
+struct D { int op; };
+D *f(D *d) { return d && d->op == 1 ? d : nullptr; }
+std::string g(int n, std::string a) { return {n && static_cast<long>(n) ? a : a}; }
+SRC
+cp "$TMP/tokfix_cond.cc" "$TMP/tokfix_cond_fixed.cc"
+"$BIN" --semantic --fix --checks='-*,readability-implicit-bool-conversion' "$TMP/tokfix_cond_fixed.cc" -- -std=c++17 >/dev/null 2>&1 || true
+assert_eq "the converted operand alone" "$(diff "$TMP/tokfix_cond.cc" "$TMP/tokfix_cond_fixed.cc" | sed -n 's/^> //p')" "$(cat <<'SRC'
+D *f(D *d) { return (d != nullptr) && d->op == 1 ? d : nullptr; }
+std::string g(int n, std::string a) { return {(n != 0) && (static_cast<long>(n) != 0) ? a : a}; }
+SRC
+)"
