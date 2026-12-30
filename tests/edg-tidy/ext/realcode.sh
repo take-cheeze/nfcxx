@@ -56,3 +56,23 @@ std::unique_ptr<int> owned;
 EOF
 assert_eq "fuchsia-statically-constructed-objects" \
   "$(realcode_at fuchsia-statically-constructed-objects rc_static.cpp)" "7:1 8:1 9:1 11:1 15:1 "
+
+cat > "$TMP/rc_widen.cpp" <<'EOF'
+#include <cstddef>
+#include <ctime>
+#include <vector>
+void f(long lim, std::size_t *p, int a, int k, char *q, float x[], std::size_t z) {
+  std::vector<int> heads(3 * 129, 0);
+  long m = lim > 64 * 1024 ? lim : 64 * 1024;
+  *p = 3 * 129;
+  char *e = q + k * a + 3;
+  float y = x[a * k] + x[a * k + 1] + x[z * a] + x[(2 * a)];
+  q += a * k;
+  long n = a + k * 2;
+  int same = a * k;
+}
+constexpr time_t age = 24 * 3600;
+EOF
+assert_eq "bugprone-implicit-widening-of-multiplication-result" \
+  "$(realcode_at bugprone-implicit-widening-of-multiplication-result rc_widen.cpp)" "5:26 6:18 6:36 7:8 8:13 9:13 9:50 10:3 14:24 "
+

@@ -1574,6 +1574,22 @@ static an_expr_node_ptr tidy_as_written(an_expr_node_ptr e) {
   return e;
 }
 
+/* The multiplication `e` is, also one folded to a constant, when its type is an integer narrower than `bytes`. */
+static a_boolean tidy_narrow_multiplication(an_expr_node_ptr e, a_targ_size_t bytes) {
+  for (int guard = 0; e != NULL && guard < 8; ++guard) {
+    if (e->kind == enk_constant) {
+      e = e->variant.constant.ptr != NULL ? e->variant.constant.ptr->expr : NULL;
+    } else if (e->kind == enk_operation && e->variant.operation.kind == eok_parens) {
+      e = e->variant.operation.operands;
+    } else {
+      break;
+    }
+  }
+  if (e == NULL || e->kind != enk_operation || e->variant.operation.kind != eok_multiply || e->type == NULL) return FALSE;
+  a_type_ptr t = skip_typerefs(e->type);
+  return t->kind == tk_integer && t->size < bytes;
+}
+
 static a_boolean tidy_is_std_exception(a_type_ptr t) {
   if (t == NULL) return FALSE;
   t = skip_typerefs(t);
@@ -1725,6 +1741,17 @@ static void tidy_check_wave6_operation(an_expr_node_ptr expr) {
 
   const a_boolean on_pointer = first != NULL && first->kind == tk_pointer &&
                                !first->variant.pointer.is_reference;
+  /* `p + a * b`, `p[a * b]`: the offset is widened to ptrdiff_t. */
+  if ((op == eok_padd || op == eok_psubtract || op == eok_subscript || op == eok_padd_assign ||
+       op == eok_psubtract_assign) && ops != NULL && ops->next != NULL) {
+    an_expr_node_ptr index = ops->next;
+    if (index->type != NULL && skip_typerefs(index->type)->kind == tk_pointer) index = ops;
+    if (tidy_narrow_multiplication(tidy_as_written(index), targ_sizeof_pointer)) {
+      tidy_report(&expr->expr_range.start, "bugprone-implicit-widening-of-multiplication-result",
+                  "result of multiplication is used as a pointer offset after an implicit widening conversion to "
+                  "type 'ptrdiff_t'");
+    }
+  }
   const char *arith = "do not use pointer arithmetic";
   if (op == eok_padd || op == eok_psubtract || op == eok_padd_assign ||
       op == eok_psubtract_assign) {
@@ -2955,8 +2982,7 @@ static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
           /* bugprone-implicit-widening-of-multiplication-result */
           if (dst->kind == tk_integer && !dst->variant.integer.bool_type &&
               src->kind == tk_integer && !src->variant.integer.bool_type &&
-              dst->size > src->size &&
-              ops->kind == enk_operation && ops->variant.operation.kind == eok_multiply) {
+              dst->size > src->size && tidy_narrow_multiplication(ops, dst->size)) {
             push_sem_diag(EDG_SEM_IMPLICIT_WIDENING_MUL,
                           "bugprone-implicit-widening-of-multiplication-result",
                           (uint32_t)nline, ncol,
