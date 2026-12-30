@@ -200,3 +200,17 @@ struct S : B {
 };
 REAL_EOF
 assert_eq "function-size on a constructor with initializers" "$("$BIN" '--config={Checks: "-*,readability-function-size", CheckOptions: {readability-function-size.LineThreshold: 1}}' "$TMP/real/function_size_ctor.cc" -- -std=c++17 2>&1 | grep -F '[readability-function-size]' | sed -E 's/^[^:]*:([0-9]+):([0-9]+):.*/\1:\2/' | tr '\n' ' ')" "4:3 10:3 "
+
+echo "=== real: qualified_decl_names ==="
+cat > "$TMP/real/qualified_decl_names.cc" <<'REAL_EOF'
+namespace a { namespace b { void f(int x); } }
+void a::b::f(int y) {}
+namespace c::d { struct S { void m(int p); }; void S::m(int q) {} }
+namespace { void g(int u); void g(int v) {} }
+struct T { static void h(int k); };
+void T::h(int z) {}
+extern "C" { void e(int k); }
+void e(int w) {}
+REAL_EOF
+real_case readability-inconsistent-declaration-parameter-name "$TMP/real/qualified_decl_names.cc" \
+  "1:34 3:34 4:18 5:24 7:19"

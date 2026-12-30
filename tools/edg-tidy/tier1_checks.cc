@@ -5094,6 +5094,40 @@ static std::vector<FunctionSpan> function_definitions(const std::vector<Tok> &to
   return found;
 }
 
+/* The name at `at` with the namespaces and classes around it, as clang-tidy
+   gives a function. */
+static std::string qualified_at(const std::vector<Tok> &toks, size_t at) {
+  std::vector<std::string> open; /* one per `{`; empty for one that names nothing */
+  for (size_t i = 0; i < at; ++i) {
+    if (toks[i].kind == EDG_TOK_RBRACE && !open.empty()) open.pop_back();
+    if (toks[i].kind != EDG_TOK_LBRACE) continue;
+    size_t p = i;
+    while (p > 0 && !toks[p - 1].is_id("namespace") && !toks[p - 1].is_id("class") && !toks[p - 1].is_id("struct") &&
+           toks[p - 1].kind != EDG_TOK_LBRACE && toks[p - 1].kind != EDG_TOK_RBRACE &&
+           toks[p - 1].kind != EDG_TOK_SEMI && toks[p - 1].kind != EDG_TOK_RPAREN) {
+      --p;
+    }
+    std::string name;
+    if (p > 0 && toks[p - 1].is_id("namespace")) {
+      for (size_t k = p; k < i; ++k) name += toks[k].text;
+      if (name.empty()) name = "(anonymous namespace)";
+    } else if (p > 0 && (toks[p - 1].is_id("class") || toks[p - 1].is_id("struct")) && p < i) {
+      name = toks[p].text;
+    }
+    open.push_back(name);
+  }
+  size_t first = at;
+  while (first > 1 && toks[first - 1].kind == EDG_TOK_COLON_COLON && toks[first - 2].kind == EDG_TOK_IDENTIFIER) {
+    first -= 2;
+  }
+  std::string name;
+  for (const std::string &part : open) {
+    if (!part.empty()) name += part + "::";
+  }
+  for (size_t k = first; k <= at; ++k) name += toks[k].text;
+  return name;
+}
+
 static bool word_char(char c) { return c == '_' || isalnum(static_cast<unsigned char>(c)); }
 
 /* One `#define` in a file's text: std::regex over a whole file costs too much. */
@@ -7175,7 +7209,7 @@ void check_wave8_rules(const SourceBuffer &buf, const std::vector<Tok> &toks, bo
         }
         if (differ) {
           report(toks[j], "readability-inconsistent-declaration-parameter-name",
-                 "function '" + toks[f.name].text + "' has a definition with different parameter names");
+                 "function '" + qualified_at(toks, j) + "' has a definition with different parameter names");
           break;
         }
       }
