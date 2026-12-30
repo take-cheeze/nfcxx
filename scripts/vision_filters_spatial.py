@@ -50,34 +50,63 @@ def _part(g, delta, eighths):
     return g.where("Greater", signed, 0, size, g.mul(size, -1))
 
 
-def _column_edges(g, v, edges, a):
-    """The pixels on both sides of each edge between columns: what each becomes where the steps beside its edge are all small, and
-    where they are not (1). No two edges reach the same pixel."""
-    reach, size = _reach(a["weak"]), v.w
-    cls, edge = [0] * size, [edges[0]] * size  # cls: which pixel of an edge it is, 0 for none
-    for e in edges:
-        for k, off in enumerate(reach):
-            cls[e + off], edge[e + off] = k + 1, e
-    at = {off: g.pick(v, 3, [min(max(e + off, 0), size - 1) for e in edge]) for off in reach}
+def _columns(g, v, edges, a):
+    """The pixels at each offset about the edges between columns, from left to right: images with a column for each edge."""
+    return {off: g.pick(v, 3, [min(max(e + off, 0), v.w - 1) for e in edges]) for off in _reach(a["weak"])}
+
+
+def _scatter(g, v, made, edges):
+    """v with its columns about the edges from `made`, images as _columns answers. No two edges reach the same pixel."""
+    index = list(range(v.w))
+    for i, (off, _) in enumerate(made.items()):
+        for k, e in enumerate(edges):
+            if 0 <= e + off < v.w:
+                index[e + off] = v.w + i * len(edges) + k
+    return g.pick(g.beside(v, *made.values()), 3, index)
+
+
+def _filtered(g, at, a):
+    """An edge's pixels, `at` the offsets about it: what each becomes where the steps beside the edge are all small, and where
+    they are not (1)."""
     delta = g.sub(at[0], at[-1])
-    parts = g.cols([0 if not c else _steps(a["weak"])[c - 1] for c in cls], v.h)
-    return g.clamp(g.add(v, _part(g, delta, parts))), _bad(g, at, a)
+    return {off: g.clamp(g.add(v, _part(g, delta, part))) for part, (off, v) in zip(_steps(a["weak"]), at.items())}, _bad(g, at, a)
+
+
+def _columns(g, v, edges, a):
+    """The pixels at each offset about the edges between columns, from left to right: images with a column for each edge."""
+    return {off: g.pick(v, 3, [min(max(e + off, 0), v.w - 1) for e in edges]) for off in _reach(a["weak"])}
+
+
+def _scatter(g, v, made, edges):
+    """v with its columns about the edges from `made`, images as _columns answers. No two edges reach the same pixel."""
+    index = list(range(v.w))
+    for i, (off, _) in enumerate(made.items()):
+        for k, e in enumerate(edges):
+            if 0 <= e + off < v.w:
+                index[e + off] = v.w + i * len(edges) + k
+    return g.pick(g.beside(v, *made.values()), 3, index)
+
+
+def _filtered(g, at, a):
+    """An edge's pixels, `at` the offsets about it: what each becomes where the steps beside the edge are all small, and where
+    they are not (1)."""
+    delta = g.sub(at[0], at[-1])
+    return {off: g.clamp(g.add(v, _part(g, delta, part))) for part, (off, v) in zip(_steps(a["weak"]), at.items())}, _bad(g, at, a)
 
 
 def _row_edges(g, at, a):
     """Edges between rows, one in each row of the images `at` the offsets about them: what the pixels at each offset become."""
-    delta, bad = g.sub(at[0], at[-1]), _bad(g, at, a)
-    return {off: g.where("Greater", bad, 0, v, g.clamp(g.add(v, _part(g, delta, part))))
-            for part, (off, v) in zip(_steps(a["weak"]), at.items())}
+    made, bad = _filtered(g, at, a)
+    return {off: g.where("Greater", bad, 0, v, made[off]) for off, v in at.items()}
 
 
-def _passing(g, v, made, bad, a):
+def _passing(g, at, made, bad, a):
     """The C code steps its pointer at the end of its loop and leaves the loop's body with `continue`, so after the first row that
     fails the test it looks at that row again and again: of each block of rows, those above the first that fails are filtered."""
     block = a["block"]
-    starts = [y - y % block for y in range(v.h)]
-    before = g.pick(g.cumsum(bad, 2, before=True), 2, starts)
-    return g.where("Greater", g.sub(g.cumsum(bad, 2), before), 0, v, made)
+    starts = [y - y % block for y in range(bad.h)]
+    failed = g.sub(g.cumsum(bad, 2), g.pick(g.cumsum(bad, 2, before=True), 2, starts))
+    return {off: g.where("Greater", failed, 0, v, made[off]) for off, v in at.items()}
 
 
 def _stack(g, images):
@@ -114,23 +143,28 @@ def _deblock(g, planes, a):
             for k, e in enumerate(down):
                 index[e + off] = v.h + i * count + k
         return [g.pick(_stack(g, [v, *(made[off] for off in offs)]), 2, index)]
-    filtered, bad = _column_edges(g, v, across, a)
+    at = _columns(g, v, across, a)
+    filtered, bad = _filtered(g, at, a)
     if not down:
-        return [_passing(g, v, filtered, bad, a)]
-    raw = g.where("Greater", bad, 0, v, filtered)  # as if every row of the block had passed until then
-    at = {off: g.pick(v, 2, [e + off for e in down]) for off in offs}
-    above = [g.pick(raw, 2, [e - reach + r for e in down]) for r in range(reach)]
+        return [_scatter(g, v, _passing(g, at, filtered, bad, a), across)]
+    rows = {off: g.pick(v, 2, [e + off for e in down]) for off in offs}
+    above = []  # the rows above the edges as they are if every row of their block passes
+    for r in range(reach):
+        lines = [e - reach + r for e in down]
+        here = {off: g.pick(x, 2, lines) for off, x in at.items()}
+        made = {off: g.where("Greater", g.pick(bad, 2, lines), 0, here[off], g.pick(x, 2, lines)) for off, x in filtered.items()}
+        above.append(_scatter(g, g.pick(v, 2, lines), made, across))
 
     def given(changed):
         """The row edges, where of the rows above each `changed` were filtered: an image of one row for each edge, or a number."""
-        rows = dict(at)
+        near = dict(rows)
         for r, up in enumerate(above):
             off = r - reach
             if isinstance(changed, int):
-                rows[off] = up if changed > r else at[off]
+                near[off] = up if changed > r else rows[off]
             else:
-                rows[off] = g.where("Greater", changed, r, up, at[off])
-        return _row_edges(g, rows, a)
+                near[off] = g.where("Greater", changed, r, up, rows[off])
+        return _row_edges(g, near, a)
 
     # of the rows just above each edge, how many the block they are in passes if the rows its own row edge wrote all pass
     total = g.cumsum(bad, 2)
@@ -145,14 +179,11 @@ def _deblock(g, planes, a):
     after = []
     for changed in range(reach + 1):
         lower = given(changed)
-        failed = _column_edges(g, _stack(g, [lower[r] for r in range(reach)]), across, a)[1]
+        failed = _bad(g, _columns(g, _stack(g, [lower[r] for r in range(reach)]), across, a), a)
         worst = g.pick(failed, 2, list(range(count)))
         for r in range(1, reach):
             worst = g.max(worst, g.pick(failed, 2, list(range(r * count, (r + 1) * count))))
-        if count > 1:
-            worst = g.stack(first, g.pick(worst, 2, list(range(count - 1))))
-        else:
-            worst = first
+        worst = g.stack(first, g.pick(worst, 2, list(range(count - 1)))) if count > 1 else first
         after.append(g.where("Greater", worst, 0, 0, tail))
     step = 1
     while step < count:  # the function of a row of blocks, then of 2, 4, ...; the first one's is a constant
@@ -164,16 +195,23 @@ def _deblock(g, planes, a):
                 out = g.where("Equal", i, t, after[t], out)
             composed.append(out)
         after, step = composed, step * 2
-    made = given(after[0])
+    edge = [min(range(len(across)), key=lambda k: abs(across[k] - x)) for x in range(v.w)]  # the edge a column may be at
+    made = given(g.pick(after[0], 3, edge))
     lower = _stack(g, [made[r] for r in range(reach)])
-    lower_filtered, lower_bad = _column_edges(g, lower, across, a)
+    lower_at = _columns(g, lower, across, a)
+    lower_filtered, lower_bad = _filtered(g, lower_at, a)
     index, last = list(range(v.h)), list(range(v.h))
     for r in range(reach):
         for k, e in enumerate(down):
             index[e + r] = v.h + r * count + k
             last[e - reach + r] = v.h + r * count + k
-    data, filtered, bad = (g.pick(g.stack(x, y), 2, index) for x, y in ((v, lower), (filtered, lower_filtered), (bad, lower_bad)))
-    columns = _passing(g, data, filtered, bad, a)
+
+    def merged(top, below):
+        return g.pick(g.stack(top, below), 2, index)
+
+    at = {off: merged(x, lower_at[off]) for off, x in at.items()}
+    filtered = {off: merged(x, lower_filtered[off]) for off, x in filtered.items()}
+    columns = _scatter(g, merged(v, lower), _passing(g, at, filtered, merged(bad, lower_bad), a), across)
     return [g.pick(_stack(g, [columns, *(made[r - reach] for r in range(reach))]), 2, last)]
 
 

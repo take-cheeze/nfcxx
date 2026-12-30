@@ -605,9 +605,9 @@ module UopGen
       end
 
       # A stage for e. Tables have a loop of their own, over a row as it is in memory
-      def rows_of(e, h, w)
+      def rows_of(e, h, w, take: true)
         e = lines(split(HostImage.fold(e), h, w, true))
-        return e.arg.stage if e.op == :load && e.arg.stage.fir && !e.arg.stage.full && e.arg.stage.equal?(@stages[-1]) && e.arg.rows == (0...h).to_a && e.arg.cols == (0...w).to_a
+        return e.arg.stage if take && e.op == :load && e.arg.stage.fir && !e.arg.stage.full && e.arg.stage.equal?(@stages[-1]) && e.arg.rows == (0...h).to_a && e.arg.cols == (0...w).to_a
 
         cols = e.loads.map { |l| l.arg.cols }.uniq
         if cols.size > 1 && cols.all? { |c| c[w / 2] < c[w / 2 - 1] }
@@ -832,10 +832,16 @@ module UopGen
       # The stages of images that are parts of one
       def parts(vs)
         vs.map do |v|
-          s = rows_of(v.expr, v.rows, v.cols)
+          s = rows_of(v.expr, v.rows, v.cols, take: !shared?(v))
           @stages.delete_if { |x| x.equal?(s) }
           s
         end
+      end
+
+      # Whether what v reads is read by others too, so that it cannot become a part of its own
+      def shared?(v)
+        v.expr.op == :load &&
+          (read?(v.expr.arg.stage) || @values.sum { |name, x| x.equal?(v) || x.expr == v.expr ? @uses[name] : 0 } > 1)
       end
 
       def beside(vs)
