@@ -660,6 +660,10 @@ static void string_ctor(a_dynamic_init_ptr d, const a_source_position *pos) {
   }
   if (a.empty()) return;
   const char *msg = NULL;
+  const char *const limit = edg_tidy_option("bugprone-string-constructor", "LargeLengthThreshold");
+  const long long large =
+      !edg_tidy_option_bool("bugprone-string-constructor", "WarnOnLargeLength", TRUE) ? LLONG_MAX
+      : limit != NULL ? atoll(limit) : 0x800000;
   a_type_ptr first = skip(a[0]->type);
   long long v = 0;
   size_t len = 0;
@@ -674,7 +678,7 @@ static void string_ctor(a_dynamic_init_ptr d, const a_source_position *pos) {
       msg = "constructor creating an empty string";
     } else if (int_value(a[0], &v) && v < 0) {
       msg = "negative value used as length parameter";
-    } else if (int_value(a[0], &v) && v > 0x800000) {
+    } else if (int_value(a[0], &v) && v > large) {
       msg = "suspicious large length parameter";
     }
   } else if (a.size() >= 1 && is_null(a[0]) && f->type != NULL && a.size() == 1) {
@@ -686,7 +690,7 @@ static void string_ctor(a_dynamic_init_ptr d, const a_source_position *pos) {
         msg = "constructor creating an empty string";
       } else if (v < 0) {
         msg = "negative value used as length parameter";
-      } else if (v > 0x800000) {
+      } else if (v > large) {
         msg = "suspicious large length parameter";
       } else if (string_constant(a[0], &len) && (size_t)v >= len) {
         msg = "length is bigger than string literal size";

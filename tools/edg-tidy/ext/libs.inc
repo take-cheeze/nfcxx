@@ -509,7 +509,11 @@ static a_boolean lib_written_leaf(a_constant_ptr c, a_source_position *pos, int 
       return lib_written_leaf(d->variant.expression, pos, lists, depth + 1);
     }
     if (d->kind == dik_constructor) {
-      return lib_written_leaf(d->variant.constructor.args, pos, lists, depth + 1);
+      const int before = *lists;
+      if (d->is_braced_initializer) ++*lists; /* `{"x", y}` for an element */
+      if (lib_written_leaf(d->variant.constructor.args, pos, lists, depth + 1)) return TRUE;
+      *lists = before;
+      return FALSE;
     }
     if (d->kind == dik_nonconstant_aggregate || d->kind == dik_constant) {
       /* An aggregate element, with braces of its own. */
@@ -553,7 +557,13 @@ static a_boolean lib_written_leaf(an_expr_node_ptr e, a_source_position *pos, in
     return FALSE;
   }
   if (e->kind == enk_operation) {
-    return lib_written_leaf(e->variant.operation.operands, pos, lists, depth + 1);
+    if (lib_written_leaf(e->variant.operation.operands, pos, lists, depth + 1)) return TRUE;
+    /* A member named without `this->`: only the access has a position. */
+    if (e->variant.operation.kind == eok_points_to_field && e->position.seq != 0) {
+      *pos = e->position;
+      return TRUE;
+    }
+    return FALSE;
   }
   if (e->kind == enk_constant) return lib_written_leaf(e->variant.constant.ptr, pos, lists, depth + 1);
   return FALSE;
