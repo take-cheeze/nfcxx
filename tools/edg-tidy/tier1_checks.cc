@@ -6136,6 +6136,9 @@ void check_declared_type_rules(const SourceBuffer &buf, const std::vector<Tok> &
   size_t const_until = 0;
 
   /* A loop that only fills a vector declared just before it. */
+  const std::vector<std::string> vector_like =
+      do_vector ? option_list("performance-inefficient-vector-operation", "VectorLikeClasses", "::std::vector")
+                : std::vector<std::string>();
   const auto filled_vector = [&](size_t i) {
       const size_t close = find_matching(toks, i + 1);
       if (close == npos) return;
@@ -6172,7 +6175,7 @@ void check_declared_type_rules(const SourceBuffer &buf, const std::vector<Tok> &
         if (toks[k].text != name) continue;
         const Declarations::Decl *d = decls.find(name, k + 1);
         const bool bare = is(k + 1, ";") || (is(k + 1, "{") && is(k + 2, "}") && is(k + 3, ";"));
-        if (up == 0 && bare && d != nullptr && d->at == k && decls.type_name(*d) == "vector") {
+        if (up == 0 && bare && d != nullptr && d->at == k && names_class(vector_like, decls.type_name(*d))) {
           report(toks[s], "performance-inefficient-vector-operation",
                  "'" + toks[s + 2].text +
                      "' is called inside a loop; consider pre-allocating the container capacity before the loop");
@@ -6624,6 +6627,33 @@ class UseAfterMove {
   std::vector<Diagnostic> &out_;
   std::unordered_map<std::string, std::string> types_; /* locals and parameters */
   std::unordered_map<std::string, std::set<size_t>> mutable_params_; /* function -> positions */
+  /* InvalidationFunctions and ReinitializationFunctions, and where the former were called. */
+  const std::vector<std::string> invalidators_ = option_list("bugprone-use-after-move", "InvalidationFunctions", "");
+  const std::vector<std::string> reviving_ = option_list("bugprone-use-after-move", "ReinitializationFunctions", "");
+  std::unordered_map<size_t, std::string> invalidated_by_;
+
+  /* Whether an entry of `names` is the function written at `at`: its last part,
+     with what qualifies it as written, or the object's class, a part of it. */
+  bool listed(const std::vector<std::string> &names, size_t at, const std::string &object_type) const {
+    for (const std::string &entry : names) {
+      const size_t colons = entry.rfind("::");
+      if (entry.compare(colons == std::string::npos ? 0 : colons + 2, std::string::npos, toks_[at].text) != 0) continue;
+      const std::string scope = "::" + (colons == std::string::npos ? "" : entry.substr(entry.find_first_not_of(':'),
+                                        colons - std::min(colons, entry.find_first_not_of(':'))) + "::");
+      if (!object_type.empty()) {
+        const size_t end = scope.size() < 4 ? 0 : scope.size() - 2;
+        const std::string cls = end == 0 ? "" : scope.substr(scope.rfind("::", end - 1) + 2, end - scope.rfind("::", end - 1) - 2);
+        if (cls.empty() || (" " + object_type + " ").find(" " + cls + " ") != std::string::npos) return true;
+        continue;
+      }
+      std::string written = "::";
+      for (size_t i = at; i >= 2 && is(i - 1, "::") && ident(i - 2); i -= 2) written = "::" + toks_[i - 2].text + written;
+      if (scope.size() >= written.size() && scope.compare(scope.size() - written.size(), std::string::npos, written) == 0) {
+        return true;
+      }
+    }
+    return false;
+  }
   std::unordered_set<size_t> reported_moves_, reported_uses_;
   std::vector<std::vector<std::string>> scopes_;
   std::vector<Use> *uses_ = nullptr;
@@ -6957,9 +6987,12 @@ class UseAfterMove {
     }
     if (move == std::string::npos || !reported_uses_.insert(use).second) return;
     reported_moves_.insert(moves.begin(), moves.end());
-    const bool forwarded = is(move, "forward");
+    const auto call = invalidated_by_.find(move);
+    const std::string how = call != invalidated_by_.end() ? "invalidated by '" + call->second + "'"
+                            : is(move, "forward")          ? "forwarded"
+                                                           : "moved";
     out_.push_back({buf_.path, toks_[use].line, toks_[use].col, "bugprone-use-after-move",
-                    "'" + name + "' used after it was " + (forwarded ? "forwarded" : "moved"), {}, false});
+                    "'" + name + "' used after it was " + how, {}, false});
   }
 
   void check_use(size_t i, const std::string &name, const State &s) {
@@ -7107,6 +7140,7 @@ class UseAfterMove {
         i += 3;
         continue;
       }
+      if (!(invalidators_.empty() && reviving_.empty()) && custom_call(i, s)) continue;
       if (types_.count(word) && !(i > 0 && (is(i - 1, ".") || is(i - 1, "->") || is(i - 1, "::"))) &&
           !is(i + 1, "::")) {
         const bool address = i > 1 && is(i - 1, "&") &&
@@ -7128,6 +7162,33 @@ class UseAfterMove {
       }
       ++i;
     }
+  }
+
+  /* `f(x, ...)` or `x.f(...)` of a listed function: `x` is what it changes. */
+  bool custom_call(size_t &i, State &s) {
+    size_t object = i, name = i;
+    std::string type;
+    if (types_.count(toks_[i].text) && (is(i + 1, ".") || is(i + 1, "->")) && ident(i + 2) && is(i + 3, "(")) {
+      name = i + 2;
+      type = types_[toks_[i].text] + " ";
+    } else if (is(i + 1, "(") && ident(i + 2) && types_.count(toks_[i + 2].text) &&
+               (is(i + 3, ",") || is(i + 3, ")")) && !(i > 0 && (is(i - 1, ".") || is(i - 1, "->")))) {
+      object = i + 2;
+    } else {
+      return false;
+    }
+    const std::string &var = toks_[object].text;
+    if (listed(reviving_, name, type)) {
+      s.moved.erase(var);
+    } else if (listed(invalidators_, name, type)) {
+      check_use(object, var, s);
+      if (s.live) s.moved[var] = {name};
+      invalidated_by_[name] = toks_[name].text;
+    } else {
+      return false;
+    }
+    i = std::max(object, name) + 1;
+    return true;
   }
 
   /* A parenthesized or braced group [open, end). Arguments of a call are
@@ -7596,6 +7657,9 @@ void check_wave8_rules(const SourceBuffer &buf, const std::vector<Tok> &toks, bo
       }
     }
     if (coroutine && do_suspend) {
+      const std::vector<std::string> lock_guards =
+          option_list("cppcoreguidelines-no-suspend-with-lock", "LockGuards",
+                      "::std::unique_lock;::std::scoped_lock;::std::shared_lock;::std::lock_guard");
       std::vector<std::pair<std::string, int>> locks; /* name, block depth */
       int depth = 0;
       for (size_t j = f.body; j <= f.end; ++j) {
@@ -7603,8 +7667,9 @@ void check_wave8_rules(const SourceBuffer &buf, const std::vector<Tok> &toks, bo
         else if (kind(j) == EDG_TOK_RBRACE) {
           --depth;
           while (!locks.empty() && locks.back().second > depth) locks.pop_back();
-        } else if (id(j, "lock_guard") || id(j, "unique_lock") || id(j, "scoped_lock") ||
-                   id(j, "shared_lock")) {
+        } else if (kind(j) == EDG_TOK_IDENTIFIER && names_class(lock_guards, toks[j].text) &&
+                   /* one of the listed templates, not a variable of the name */
+                   (kind(j + 1) == EDG_TOK_LT || kind(j + 1) == EDG_TOK_IDENTIFIER)) {
           size_t k = j + 1;
           if (kind(k) == EDG_TOK_LT) {
             while (k < f.end && kind(k) != EDG_TOK_GT && kind(k) != EDG_TOK_GT_GT) ++k;

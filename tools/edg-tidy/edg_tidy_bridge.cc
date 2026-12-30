@@ -259,7 +259,7 @@ static a_boolean tidy_matches_any(const std::vector<std::string> &patterns, cons
   return FALSE;
 }
 
-static a_boolean tidy_type_allowed(const char *check, a_type_ptr t);
+static a_boolean tidy_type_allowed(const char *check, a_type_ptr t, const char *option = "AllowedTypes");
 
 /* The name to push a finding of `check` under, when its alias has options of its
    own: tier2_checks.cc reads the mark. */
@@ -2284,7 +2284,8 @@ static void tidy_check_wave8_operation(an_expr_node_ptr expr) {
                               skip_typerefs(expr->type)->variant.integer.bool_type)) {
     an_expr_node_ptr in = tidy_as_written(ops);
     a_type_ptr t = in && in->type ? skip_typerefs(in->type) : NULL;
-    if (t != NULL && t->kind == tk_integer && t->variant.integer.enum_type && !tidy_enum_has_zero(t)) {
+    if (t != NULL && t->kind == tk_integer && t->variant.integer.enum_type && !tidy_enum_has_zero(t) &&
+        !tidy_type_allowed("bugprone-non-zero-enum-to-bool-conversion", t, "EnumIgnoreList")) {
       const char *tn = tidy_name(&t->source_corresp);
       char msg[256];
       snprintf(msg, sizeof(msg),
@@ -2500,9 +2501,9 @@ static const char *tidy_int_kind_name(an_integer_kind k);
 
 /* Whether AllowedTypes of `check` names `t`: an entry with a ':' is matched
    against the qualified name. */
-static a_boolean tidy_type_allowed(const char *check, a_type_ptr t) {
+static a_boolean tidy_type_allowed(const char *check, a_type_ptr t, const char *option) {
   if (t == NULL) return FALSE;
-  const std::vector<std::string> patterns = tidy_option_items(check, "AllowedTypes", "");
+  const std::vector<std::string> patterns = tidy_option_items(check, option, "");
   if (patterns.empty()) return FALSE;
   a_type_ptr u = t->kind == tk_typeref && t->source_corresp.name != NULL ? t : skip_typerefs(t);
   std::string plain, qualified;
@@ -3564,17 +3565,24 @@ static bool tidy_unused_local_type(a_type_ptr t) {
     p = ns->source_corresp.parent_scope;
   }
   name = "::" + name;
+  const char *excluded = edg_tidy_option("bugprone-unused-local-non-trivial-variable", "ExcludeTypes");
   const char *set = edg_tidy_option("bugprone-unused-local-non-trivial-variable", "IncludeTypes");
   const std::string list = set != NULL ? set
       : "::std::.*mutex;::std::future;::std::basic_string;::std::basic_regex;::std::basic_istringstream;"
         "::std::basic_stringstream;::std::bitset;::std::filesystem::path";
-  for (size_t at = 0; at < list.size();) {
-    size_t end = list.find(';', at);
-    if (end == std::string::npos) end = list.size();
-    if (end > at && edg_tidy_regex_found(("^(" + list.substr(at, end - at) + ")$").c_str(), name.c_str())) return true;
-    at = end + 1;
-  }
-  return false;
+  auto in = [&](const std::string &patterns) {
+    for (size_t at = 0; at < patterns.size();) {
+      size_t end = patterns.find(';', at);
+      if (end == std::string::npos) end = patterns.size();
+      if (end > at && edg_tidy_regex_found(("^(" + patterns.substr(at, end - at) + ")$").c_str(), name.c_str())) {
+        return true;
+      }
+      at = end + 1;
+    }
+    return false;
+  };
+  if (excluded != NULL && in(excluded)) return false;
+  return in(list);
 }
 
 static void tidy_check_local_var_list(const std::vector<a_variable_ptr> &locals) {

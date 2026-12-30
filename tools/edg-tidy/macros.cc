@@ -30,6 +30,7 @@ struct IgnoresMacros {
   const char *check;
   bool def;
   bool body_only;
+  bool expands = true; /* told to look, whether the macros' own bodies are read too */
 };
 
 const IgnoresMacros kChecks[] = {
@@ -38,6 +39,8 @@ const IgnoresMacros kChecks[] = {
     {"cert-dcl16-c", true, true},
     {"cppcoreguidelines-avoid-non-const-global-variables", false, false},
     {"cppcoreguidelines-use-enum-class", false, false},
+    {"modernize-make-shared", true, false, false},
+    {"modernize-make-unique", true, false, false},
     {"modernize-pass-by-value", false, false},
     {"modernize-type-traits", false, false},
     {"cppcoreguidelines-use-default-member-init", false, false},
@@ -145,7 +148,7 @@ void ignore_macros(const SourceBuffer &buf, std::vector<Diagnostic> &diags) {
 
 bool wants_macro_bodies(const std::string &check) {
   const IgnoresMacros *r = rule_of(check);
-  return r != nullptr && r->def && !option_bool(check, "IgnoreMacros", r->def);
+  return r != nullptr && r->expands && r->def && !option_bool(check, "IgnoreMacros", r->def);
 }
 
 namespace {
