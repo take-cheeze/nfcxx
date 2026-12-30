@@ -3358,6 +3358,66 @@ static void tidy_check_goto(a_statement_ptr s) {
               forward && loops >= 2 ? "exempt" : "goto");
 }
 
+/* Whether a `return` in `s` and what follows it gives something other than the local `v`: clang then
+   constructs `v` where it stands, not in the caller's object, and its constness costs a copy. */
+static a_boolean tidy_returns_other(a_statement_ptr s, a_variable_ptr v, int depth) {
+  for (; s != NULL && depth < 64; s = s->next) {
+    switch (s->kind) {
+      case stmk_return: {
+        an_expr_node_ptr rv = s->expr;
+        a_dynamic_init_ptr d = s->variant.return_dynamic_init;
+        if (rv == NULL && d != NULL) {
+          if (d->kind == dik_expression || d->kind == dik_class_result_via_ctor) rv = d->variant.expression;
+          else if (d->kind == dik_constructor) rv = d->variant.constructor.args;
+        }
+        if (!s->compiler_generated && tidy_variable_of(rv) != v) return TRUE;
+        break;
+      }
+      case stmk_block:
+        if (tidy_returns_other(s->variant.block.statements, v, depth + 1)) return TRUE;
+        break;
+      case stmk_if:
+        if (tidy_returns_other(s->variant.if_stmt.then_statement, v, depth + 1) ||
+            tidy_returns_other(s->variant.if_stmt.else_statement, v, depth + 1)) return TRUE;
+        break;
+      case stmk_while:
+      case stmk_end_test_while:
+        if (tidy_returns_other(s->variant.loop_statement, v, depth + 1)) return TRUE;
+        break;
+      case stmk_for:
+        if (tidy_returns_other(s->variant.for_loop.statement, v, depth + 1)) return TRUE;
+        break;
+      case stmk_range_based_for:
+        if (tidy_returns_other(s->variant.range_based_for_loop.statement, v, depth + 1)) return TRUE;
+        break;
+      case stmk_switch:
+        if (tidy_returns_other(s->variant.switch_stmt.body_statement, v, depth + 1)) return TRUE;
+        break;
+      default:
+        break;
+    }
+  }
+  return FALSE;
+}
+
+/* The same, from the declaration of `v` to the end of the block it is declared in. */
+static a_boolean tidy_not_returned_in_place(a_statement_ptr ret, a_variable_ptr v) {
+  for (a_statement_ptr p = ret->parent; p != NULL; p = p->parent) {
+    if (p->kind != stmk_block) continue;
+    for (a_statement_ptr s = p->variant.block.statements; s != NULL; s = s->next) {
+      a_boolean declares = s->kind == stmk_init && s->variant.dynamic_init != NULL &&
+                           s->variant.dynamic_init->variable == v;
+      if (s->kind == stmk_decl) {
+        for (an_il_entity_list_entry_ptr en = s->variant.decl.entities; en != NULL; en = en->next) {
+          declares |= en->entity.kind == iek_variable && (a_variable_ptr)en->entity.ptr == v;
+        }
+      }
+      if (declares) return tidy_returns_other(s, v, 0);
+    }
+  }
+  return FALSE;
+}
+
 static void tidy_check_stmt(a_statement_ptr stmt) {
   for (a_statement_ptr s = stmt; s != NULL; s = s->next) {
     for (const SemExtension &e : sem_extensions()) {
@@ -3451,7 +3511,8 @@ static void tidy_check_stmt(a_statement_ptr stmt) {
             a_type_ptr lbase = skip_typerefs(lv->type);
             a_type_ptr result = g_curr_routine != NULL
                                     ? skip_typerefs(g_curr_routine->type)->variant.routine.return_type : NULL;
-            if ((lq & TQ_CONST) != 0 && lbase != NULL && (lv->is_parameter || result == NULL || skip_typerefs(result) != lbase) &&
+            if ((lq & TQ_CONST) != 0 && lbase != NULL &&
+                (lv->is_parameter || result == NULL || skip_typerefs(result) != lbase || tidy_not_returned_in_place(s, lv)) &&
                 (lbase->kind == tk_class || lbase->kind == tk_struct) &&
                 !tidy_trivially_copyable(lbase) && !tidy_type_allowed("performance-no-automatic-move", lv->type)) {
               a_line_number rline = 0;

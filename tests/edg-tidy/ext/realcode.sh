@@ -203,3 +203,18 @@ template <class T> void t(T x) { return v(); }
 void e(int x) { switch (x) { case 1: return v(); default: return (void)0; } }
 EOF
 assert_eq "readability-avoid-return-with-void-value" "$(realcode_at readability-avoid-return-with-void-value rc_retvoid.cpp)" "3:36 3:54 4:49 4:109 5:12 6:34 7:38 7:59 "
+
+cat > "$TMP/rc_move.cpp" <<'EOF'
+#include <string>
+#include <optional>
+std::string a(bool b) { const std::string tag = "x"; if (b) return tag; return tag; }
+std::string b1(bool b) { const std::string tag = "x"; if (tag.empty()) return tag; if (b) return "y"; return tag; }
+std::string c(bool b) { if (b) { const std::string in = "a"; return in; } return "z"; }
+std::string d(bool b) { const std::string e = "x"; if (b) return std::string("q"); return e; }
+std::string f(const std::string x) { return x; }
+std::string g(bool b) { if (b) return "n"; const std::string e = "x"; return e; }
+std::string h(bool b) { const std::string e = "x", f = "y"; if (b) return f; return e; }
+std::optional<std::string> i() { const std::string e = "x"; return e; }
+auto j = [](bool b) -> std::string { const std::string e = "x"; if (b) return e; return ""; };
+EOF
+assert_eq "performance-no-automatic-move" "$(realcode_at performance-no-automatic-move rc_move.cpp)" "4:79 4:110 6:91 7:45 9:75 9:85 10:68 11:79 "
