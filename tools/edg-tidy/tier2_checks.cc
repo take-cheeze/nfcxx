@@ -514,7 +514,10 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
       d.check.resize(mark);
     }
     d.message = sd.message ? sd.message : "";
-    if (d.check == "modernize-use-trailing-return-type" && sd.entity_name) d.hint = sd.entity_name;
+    if ((d.check == "modernize-use-trailing-return-type" ||
+         d.check == "cppcoreguidelines-pro-type-static-cast-downcast") && sd.entity_name) {
+      d.hint = sd.entity_name;
+    }
     size_t at = buf.offset_of(sd.line, sd.col);
     /* A parameter a macro writes is not at its name. */
     if (d.check == "misc-unused-parameters" && sd.entity_name &&

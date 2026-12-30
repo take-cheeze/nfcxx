@@ -739,3 +739,52 @@ assert_eq "missing includes are added in order" "$(sed -n '1,/^#endif/p' "$TMP/t
 #endif
 SRC
 )"
+
+# --fix: the one-token rewrites.
+cat > "$TMP/tokfix_small.cc" <<'SRC'
+#include <mutex>
+#include <string>
+namespace a {
+namespace b {
+struct B { virtual ~B() = default; };
+struct D : B {};
+struct P {};
+struct Q : P {};
+}  // namespace b
+}  // namespace a
+namespace {
+static int counter = 0;
+}
+#if defined(__linux__)
+#endif
+#if !defined LATER
+#endif
+using Lock = std::lock_guard<std::mutex>;
+std::mutex m;
+void f(a::b::B* p, a::b::P* q, const std::string& def = "") {
+  std::lock_guard<std::mutex> g(m);
+  auto l = []() { return 1; };
+  std::string s = "";
+  auto* d = static_cast<a::b::D*>(p);
+  auto* e = static_cast<a::b::Q*>(q);
+}
+SRC
+cp "$TMP/tokfix_small.cc" "$TMP/tokfix_small_fixed.cc"
+tokfix_small_checks='readability-redundant-lambda-parameter-list,readability-static-definition-in-anonymous-namespace'
+tokfix_small_checks="$tokfix_small_checks,cppcoreguidelines-pro-type-static-cast-downcast,readability-redundant-string-init"
+tokfix_small_checks="$tokfix_small_checks,modernize-use-scoped-lock,modernize-concat-nested-namespaces"
+tokfix_small_checks="$tokfix_small_checks,readability-use-concise-preprocessor-directives"
+"$BIN" --semantic --fix --checks="-*,$tokfix_small_checks" "$TMP/tokfix_small_fixed.cc" -- -std=c++17 >/dev/null 2>&1 || true
+assert_eq "small rewrites" "$(diff "$TMP/tokfix_small.cc" "$TMP/tokfix_small_fixed.cc" | sed -n 's/^> //p' | grep .)" "$(cat <<'SRC'
+namespace a::b {
+} // namespace a::b
+int counter = 0;
+#ifdef __linux__
+#ifndef LATER
+using Lock = std::scoped_lock<std::mutex>;
+  std::scoped_lock g(m);
+  auto l = [] { return 1; };
+  std::string s;
+  auto* d = dynamic_cast<a::b::D*>(p);
+SRC
+)"

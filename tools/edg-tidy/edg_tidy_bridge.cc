@@ -1473,8 +1473,15 @@ static void tidy_check_wave6_operation(an_expr_node_ptr expr) {
 
   if (op == eok_derived_class_cast) {
     /* tier2_checks.cc keeps this only where the source says static_cast. */
+    a_type_ptr base = ops != NULL && ops->type != NULL ? skip_typerefs(ops->type) : NULL;
+    if (base != NULL && base->kind == tk_pointer) base = skip_typerefs(base->variant.pointer.type);
+    const a_boolean virtuals =
+        base != NULL && (base->kind == tk_class || base->kind == tk_struct) &&
+        base->variant.class_struct_union.any_virtual_functions_including_in_base_classes;
     tidy_report(&expr->expr_range.start, "cppcoreguidelines-pro-type-static-cast-downcast",
-                "do not use static_cast to downcast from a base to a derived class; use dynamic_cast instead");
+                virtuals ? "do not use static_cast to downcast from a base to a derived class; use dynamic_cast instead"
+                         : "do not use static_cast to downcast from a base to a derived class",
+                virtuals ? "virtual" : NULL);
   }
 }
 

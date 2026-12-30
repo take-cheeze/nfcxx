@@ -1167,6 +1167,130 @@ void simplify_boolean(const Source &s, size_t i, const Diagnostic &d, Fixes &out
   out.insert(out.end(), edits.begin(), edits.end());
 }
 
+/* `[] () {` -> `[] {` */
+void lambda_parameters(const Source &s, size_t i, const Diagnostic &, Fixes &out) {
+  if (s.is(i, "(") && s.is(i + 1, ")")) out.push_back({s.begin(i), s.end(i + 1) - s.begin(i), ""});
+}
+
+/* `static` and the space after it, before the name it says nothing about. */
+void anonymous_static(const Source &s, size_t i, const Diagnostic &, Fixes &out) {
+  for (size_t j = i; j-- > 0 && !s.is(j, ";") && !s.is(j, "{") && !s.is(j, "}");) {
+    if (!s.is(j, "static")) continue;
+    size_t e = s.end(j);
+    while (e < s.buf.text.size() && (s.buf.text[e] == ' ' || s.buf.text[e] == '\t')) ++e;
+    out.push_back({s.begin(j), e - s.begin(j), ""});
+    return;
+  }
+}
+
+void dynamic_downcast(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
+  if (s.is(i, "static_cast") && d.hint == "virtual") {
+    out.push_back({s.begin(i), s.t[i].len, "dynamic_cast"});
+  }
+}
+
+/* `std::string s = "";` -> `std::string s;` */
+void string_init(const Source &s, size_t i, const Diagnostic &, Fixes &out) {
+  size_t e = npos;
+  if (i == 0 || !(s.is(i - 1, "string") || s.is(i - 1, "wstring"))) return;
+  /* A parameter's default is not the variable's initializer. */
+  int depth = 0;
+  for (size_t j = i; j-- > 0 && !s.is(j, ";") && !s.is(j, "{") && !s.is(j, "}");) {
+    if (s.is(j, ")")) ++depth;
+    else if (s.is(j, "(") && depth-- == 0) return;
+  }
+  if (s.is(i + 1, "=") && s.is(i + 2, "\"\"")) e = i + 2;
+  else if ((s.is(i + 1, "(") && s.is(i + 2, "\"\"") && s.is(i + 3, ")")) ||
+           (s.is(i + 1, "{") && s.is(i + 2, "\"\"") && s.is(i + 3, "}"))) e = i + 3;
+  if (e != npos) out.push_back({s.begin(i), s.end(e) - s.begin(i), s.text(i)});
+}
+
+/* `std::lock_guard<M> l(m);` -> `std::scoped_lock l(m);` */
+void scoped_lock(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
+  if (d.message.find("single") != npos) return;
+  size_t e = i;
+  /* `using L = std::lock_guard<M>;` keeps its arguments. */
+  if (i > 0 && (s.is(i - 1, "=") || s.is(i - 1, "typedef")) && s.is(i + 2, "lock_guard")) {
+    out.push_back({s.begin(i + 2), s.t[i + 2].len, "scoped_lock"});
+    return;
+  }
+  if (s.is(i, "std") && s.is(i + 2, "lock_guard")) {
+    e = i + 2;
+    if (s.is(e + 1, "<")) e = s.angle(e + 1);
+  }
+  if (e != npos) out.push_back({s.begin(i), s.end(e) - s.begin(i), "std::scoped_lock"});
+}
+
+/* `namespace a { namespace b {` ... `}}` -> `namespace a::b {` ... `}` */
+void concat_namespace(const Source &s, size_t i, const Diagnostic &, Fixes &out) {
+  const std::string &text = s.buf.text;
+  /* The end of the closing brace at `j`, with the comment after it. */
+  auto closing_end = [&](size_t j) {
+    size_t e = s.end(j), k = e;
+    while (k < text.size() && (text[k] == ' ' || text[k] == '\t')) ++k;
+    if (text.compare(k, 2, "//") == 0) {
+      k = text.find('\n', k);
+      return k == npos ? text.size() : k;
+    }
+    if (text.compare(k, 2, "/*") == 0) {
+      const size_t c = text.find("*/", k + 2);
+      if (c != npos) return c + 2;
+    }
+    return e;
+  };
+  std::string name;
+  std::vector<size_t> words, braces;
+  for (size_t at = i; s.is(at, "namespace");) {
+    size_t open = at + 1;
+    while (s.word(open) || s.is(open, "::")) ++open;
+    if (open == at + 1 || !s.is(open, "{")) break;
+    name += (name.empty() ? "" : "::") + s.slice(at + 1, open - 1);
+    words.push_back(at);
+    braces.push_back(open);
+    const size_t c = s.close(open);
+    const size_t inner = open + 1;
+    size_t after = inner + 1;
+    while (s.word(after) || s.is(after, "::")) ++after;
+    if (c == npos || !s.is(inner, "namespace") || !s.is(after, "{") || s.close(after) + 1 != c) break;
+    at = inner;
+  }
+  if (words.size() < 2) return;
+  for (size_t k = 0; k + 1 < words.size(); ++k) {
+    out.push_back({s.begin(words[k]), s.end(braces[k]) - s.begin(words[k]), ""});
+  }
+  const size_t last = words.size() - 1;
+  out.push_back({s.begin(words[last]), s.end(braces[last] - 1) - s.begin(words[last]), "namespace " + name});
+  for (size_t k = words.size(); k-- > 0;) {
+    const size_t c = s.close(braces[k]);
+    out.push_back({s.begin(c), closing_end(c) - s.begin(c), k == last ? "} // namespace " + name : std::string()});
+  }
+}
+
+/* `#if !defined(X)` -> `#ifndef X`, the diagnostic at the `if`. */
+void concise_directive(const SourceBuffer &buf, Diagnostic &d) {
+  const size_t at = buf.offset_of(d.line, d.col);
+  const std::string &text = buf.text;
+  if (text.compare(at, 2, "if") != 0) return;
+  size_t eol = text.find('\n', at);
+  eol = eol == npos ? text.size() : eol;
+  const size_t key = text.find("defined", at);
+  if (key == npos || key > eol) return;
+  auto word = [&](size_t k) { return std::isalnum(static_cast<unsigned char>(text[k])) || text[k] == '_'; };
+  size_t a = key + 7;
+  while (a < eol && !word(a)) ++a;
+  size_t b = a;
+  while (b < eol && word(b)) ++b;
+  size_t end = b;
+  if (text.find('(', key) < a) {
+    end = text.find(')', b);
+    if (end >= eol) return;
+    ++end;
+  }
+  if (a == b) return;
+  const bool negated = text.find('!', at) < key;
+  d.fixes.push_back({at, end - at, (negated ? "ifndef " : "ifdef ") + text.substr(a, b - a)});
+}
+
 struct Rule {
   const char *check;
   void (*make)(const Source &, size_t, const Diagnostic &, Fixes &);
@@ -1196,12 +1320,18 @@ const Rule rules[] = {
     {"readability-math-missing-parentheses", math_parentheses},
     {"readability-qualified-auto", qualified_auto},
     {"readability-simplify-boolean-expr", simplify_boolean},
+    {"readability-redundant-lambda-parameter-list", lambda_parameters},
+    {"readability-static-definition-in-anonymous-namespace", anonymous_static},
+    {"cppcoreguidelines-pro-type-static-cast-downcast", dynamic_downcast},
+    {"readability-redundant-string-init", string_init},
+    {"modernize-use-scoped-lock", scoped_lock},
+    {"modernize-concat-nested-namespaces", concat_namespace},
 };
 
 }  // namespace
 
 bool wants_synthesized_fix(const std::string &check) {
-  return check == "misc-include-cleaner" || std::any_of(std::begin(rules), std::end(rules), [&](const Rule &r) { return check == r.check; });
+  return check == "misc-include-cleaner" || check == "readability-use-concise-preprocessor-directives" || std::any_of(std::begin(rules), std::end(rules), [&](const Rule &r) { return check == r.check; });
 }
 
 void synthesize_fixes(const SourceBuffer &buf, const std::vector<Tok> &code, std::vector<Diagnostic> &diags) {
@@ -1224,6 +1354,7 @@ void synthesize_fixes(const SourceBuffer &buf, const std::vector<Tok> &code, std
         d.fixes.push_back({at, eol + 1 - at, ""});
       }
     }
+    if (d.check == "readability-use-concise-preprocessor-directives") concise_directive(buf, d);
     for (const Rule &r : rules) {
       if (d.check != r.check) continue;
       size_t i = s.at(buf.offset_of(d.line, d.col));
