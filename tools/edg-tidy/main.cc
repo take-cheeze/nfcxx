@@ -28,7 +28,6 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <tuple>
-#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -872,6 +871,55 @@ void run_semantic_checks(const SourceBuffer &buf, bool is_cpp, bool is_cuda, con
   for (size_t n = in.num(), i = 0; i < n; ++i) diags.push_back(get_diag(in));
 }
 
+/* The checks again over the file's macros expanded, for the checks told
+   to look into them. */
+void check_macro_bodies(const SourceBuffer &buf, bool is_cpp, bool is_cuda, const std::vector<std::string> &flags,
+                        const std::string &edg_base_dir, bool semantic, const CheckFilter &filter,
+                        std::vector<Diagnostic> &diags) {
+  bool wanted = false;
+  for (const auto &ci : all_checks()) wanted |= filter.is_enabled(ci.name) && wants_macro_bodies(ci.name);
+  if (!wanted || buf.text.find("define") == std::string::npos) return;
+  const Expansion x = expand_file_macros(buf);
+  const size_t dot = buf.path.rfind('.');
+  const std::string suffix = dot == std::string::npos ? "" : buf.path.substr(dot);
+  const char *dir = getenv("TMPDIR");
+  std::string path = std::string(dir ? dir : "/tmp") + "/edg-tidy-XXXXXX" + suffix;
+  const int fd = mkstemps(&path[0], static_cast<int>(suffix.size()));
+  if (fd < 0) return;
+  const bool written = write(fd, x.text.data(), x.text.size()) == static_cast<ssize_t>(x.text.size());
+  close(fd);
+  SourceBuffer expanded;
+  std::vector<Diagnostic> found;
+  if (written && expanded.load(path)) {
+    run_token_checks(expanded, is_cpp, is_cuda, flags, filter, found);
+    if (semantic) {
+      /* The copy still finds what the file includes beside itself. */
+      std::vector<std::string> with = flags;
+      const size_t slash = buf.path.rfind('/');
+      with.push_back("-I" + (slash == std::string::npos ? std::string(".") : buf.path.substr(0, slash)));
+      FileResult unused;
+      run_semantic_checks(expanded, is_cpp, is_cuda, with, edg_base_dir, filter, {}, found, unused);
+    }
+  }
+  unlink(path.c_str());
+  for (Diagnostic &d : found) {
+    if (d.file != path || d.message == kWithdraw || !wants_macro_bodies(d.check)) continue;
+    const size_t at = expanded.offset_of(d.line, d.col);
+    if (at >= x.expanded.size() || !x.expanded[at]) continue;
+    const size_t from = x.origin[at];
+    const auto next = std::upper_bound(buf.line_offsets.begin(), buf.line_offsets.end(), from);
+    d.file = buf.path;
+    d.line = static_cast<uint32_t>(next - buf.line_offsets.begin());
+    d.col = static_cast<uint32_t>(from - *(next - 1)) + 1;
+    d.fixes.clear();
+    if (std::none_of(diags.begin(), diags.end(), [&](const Diagnostic &o) {
+          return o.check == d.check && o.line == d.line && o.col == d.col;
+        })) {
+      diags.push_back(std::move(d));
+    }
+  }
+}
+
 FileResult process_single_file(const std::string &file_path,
                                const CliOptions &opts,
                                const CompileDatabase &cdb,
@@ -987,6 +1035,7 @@ FileResult process_single_file(const std::string &file_path,
       }
     }
   }
+  if (!is_cuda) check_macro_bodies(buf, is_cpp, is_cuda, flags, edg_base_dir, run_semantic, check_filter, diags);
   /* misc-header-include-cycle: it needs the order the files are read in. */
   if (check_filter.is_enabled("misc-header-include-cycle") && !is_cuda) {
     std::vector<std::string> user_dirs, sys_dirs, preincludes;

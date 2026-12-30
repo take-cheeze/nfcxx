@@ -1847,6 +1847,19 @@ static a_boolean tidy_is_swap(a_routine_ptr r, a_type_ptr owner) {
   return b->kind == tk_pointer && b->variant.pointer.is_reference && skip_typerefs(b->variant.pointer.type) == obj;
 }
 
+/* Whether two initializers of a scalar are the same value written out. */
+static a_boolean tidy_same_value(a_dynamic_init_ptr a, a_dynamic_init_ptr b) {
+  auto value = [](a_dynamic_init_ptr d) -> a_constant_ptr {
+    return d->kind == dik_constant ? d->variant.constant.ptr : NULL;
+  };
+  auto zero = [&](a_dynamic_init_ptr d) {
+    a_constant_ptr c = value(d);
+    return d->kind == dik_zero || (c != NULL && c->kind == ck_integer && cmplit_integer_constant(c, 0) == 0);
+  };
+  if (zero(a) || zero(b)) return zero(a) && zero(b);
+  return value(a) != NULL && value(b) != NULL && compare_constants(value(a), value(b), 0);
+}
+
 static void tidy_check_wave6_ctor(a_routine_ptr rout, a_type_ptr owner, a_scope_ptr fscope,
                                   uint32_t line, uint32_t col) {
   if (owner == NULL || rout->special_kind != sfk_constructor) return;
@@ -1920,6 +1933,12 @@ static void tidy_check_wave6_ctor(a_routine_ptr rout, a_type_ptr owner, a_scope_
         snprintf(msg, sizeof(msg), "initializer for member '%s' is redundant", fname);
         push_sem_diag(EDG_SEM_PLAIN, "readability-redundant-member-init", line, col, msg, fname);
       }
+    }
+    /* Given again what the field says itself. */
+    if (f->has_initializer && f->initializer != NULL && !is_class && tidy_same_value(di, f->initializer)) {
+      char msg[256];
+      snprintf(msg, sizeof(msg), "member initializer for '%s' is redundant", fname);
+      push_sem_diag(EDG_SEM_PLAIN, "modernize-use-default-member-init", line, col, msg, fname);
     }
     if (first == NULL && !f->has_initializer &&
         (di->kind == dik_constant || di->kind == dik_zero) && !is_class) {

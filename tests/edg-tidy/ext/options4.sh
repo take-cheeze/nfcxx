@@ -1070,3 +1070,149 @@ XEOF
 options4_case "b2.cc cert-msc32-c DisallowedSeedTypes: ''" cert-msc32-c b2.cc "-std=c++20" '{CheckOptions: {cert-msc32-c.DisallowedSeedTypes: ""}}' <<'XEOF'
 4:60: random number generator seeded with a constant value will generate a predictable sequence of values [cert-msc32-c]
 XEOF
+cat > "$TMP/options4/m1.cc" <<'XEOF'
+#define BL bool b = 1
+#define ED struct A { A() {} ~A(); }; A::~A() = default
+#define DEL struct B { private: B(const B&); }
+#define US typedef int T1
+#define CP void f(const int)
+#define RV(x) void g() { return x; }
+#define V() void vv()
+#define DCL struct W { int w; }; extern int q; extern int q
+#define CAST int c(int i) { return static_cast<int>(i); }
+#define SW(i) switch (i) {}
+#define SUF long n = 1l
+#define NUL int *p = 0
+BL;
+ED;
+DEL;
+US;
+CP;
+V();
+RV(vv());
+DCL;
+CAST
+void s(int i) { SW(i); }
+SUF;
+NUL;
+#define CRT const int crt()
+CRT;
+#define IDP void idp(int a); void idp(int b) {}
+IDP
+#include <memory>
+#define GET(p) if (*p.get()) {}
+void gg(std::unique_ptr<int> &p) { GET(p); }
+struct P { int x, y; };
+#define PI P pp{1, 2}
+PI;
+#define MEM struct M2 { int m = 0; M2() : m(0) {} }
+MEM;
+#define MEM2 struct M3 { int m; M3() : m(0) {} }
+MEM2;
+#define BOOLR(a) bool br(int a) { if (a > 1) return true; else return false; }
+BOOLR(z)
+#define DOW void dw() { do {} while (0); }
+DOW
+XEOF
+options4_case "m1.cc modernize-use-equals-default " modernize-use-equals-default m1.cc "-std=c++20" '{CheckOptions: {}}' <<'XEOF'
+XEOF
+options4_case "m1.cc modernize-use-equals-default IgnoreMacros: false" modernize-use-equals-default m1.cc "-std=c++20" '{CheckOptions: {modernize-use-equals-default.IgnoreMacros: false}}' <<'XEOF'
+14:1: use '= default' to define a trivial default constructor [modernize-use-equals-default]
+XEOF
+options4_case "m1.cc modernize-use-equals-delete " modernize-use-equals-delete m1.cc "-std=c++20" '{CheckOptions: {}}' <<'XEOF'
+XEOF
+options4_case "m1.cc modernize-use-equals-delete IgnoreMacros: false" modernize-use-equals-delete m1.cc "-std=c++20" '{CheckOptions: {modernize-use-equals-delete.IgnoreMacros: false}}' <<'XEOF'
+15:1: use '= delete' to prohibit calling of a special member function [modernize-use-equals-delete]
+XEOF
+options4_case "m1.cc modernize-use-using " modernize-use-using m1.cc "-std=c++20" '{CheckOptions: {}}' <<'XEOF'
+XEOF
+options4_case "m1.cc modernize-use-using IgnoreMacros: false" modernize-use-using m1.cc "-std=c++20" '{CheckOptions: {modernize-use-using.IgnoreMacros: false}}' <<'XEOF'
+16:1: use 'using' instead of 'typedef' [modernize-use-using]
+XEOF
+options4_case "m1.cc readability-avoid-const-params-in-decls " readability-avoid-const-params-in-decls m1.cc "-std=c++20" '{CheckOptions: {}}' <<'XEOF'
+XEOF
+options4_case "m1.cc readability-avoid-const-params-in-decls IgnoreMacros: false" readability-avoid-const-params-in-decls m1.cc "-std=c++20" '{CheckOptions: {readability-avoid-const-params-in-decls.IgnoreMacros: false}}' <<'XEOF'
+17:1: parameter 1 is const-qualified in the function declaration; const-qualification of parameters only has an effect in function definitions [readability-avoid-const-params-in-decls]
+XEOF
+options4_case "m1.cc readability-avoid-return-with-void-value " readability-avoid-return-with-void-value m1.cc "-std=c++20" '{CheckOptions: {}}' <<'XEOF'
+XEOF
+options4_case "m1.cc readability-avoid-return-with-void-value IgnoreMacros: false" readability-avoid-return-with-void-value m1.cc "-std=c++20" '{CheckOptions: {readability-avoid-return-with-void-value.IgnoreMacros: false}}' <<'XEOF'
+19:1: return statement within a void function should not have a specified return value [readability-avoid-return-with-void-value]
+XEOF
+options4_case "m1.cc readability-inconsistent-declaration-parameter-name " readability-inconsistent-declaration-parameter-name m1.cc "-std=c++20" '{CheckOptions: {}}' <<'XEOF'
+XEOF
+options4_case "m1.cc readability-inconsistent-declaration-parameter-name IgnoreMacros: false" readability-inconsistent-declaration-parameter-name m1.cc "-std=c++20" '{CheckOptions: {readability-inconsistent-declaration-parameter-name.IgnoreMacros: false}}' <<'XEOF'
+28:1: function 'idp' has a definition with different parameter names [readability-inconsistent-declaration-parameter-name]
+XEOF
+options4_case "m1.cc readability-redundant-casting " readability-redundant-casting m1.cc "-std=c++20" '{CheckOptions: {}}' <<'XEOF'
+XEOF
+options4_case "m1.cc readability-redundant-casting IgnoreMacros: false" readability-redundant-casting m1.cc "-std=c++20" '{CheckOptions: {readability-redundant-casting.IgnoreMacros: false}}' <<'XEOF'
+21:1: redundant explicit casting to the same type 'int' as the sub-expression, remove this casting [readability-redundant-casting]
+XEOF
+options4_case "m1.cc readability-redundant-declaration " readability-redundant-declaration m1.cc "-std=c++20" '{CheckOptions: {}}' <<'XEOF'
+XEOF
+options4_case "m1.cc readability-redundant-declaration IgnoreMacros: false" readability-redundant-declaration m1.cc "-std=c++20" '{CheckOptions: {readability-redundant-declaration.IgnoreMacros: false}}' <<'XEOF'
+20:1: redundant 'q' declaration [readability-redundant-declaration]
+XEOF
+options4_case "m1.cc readability-redundant-smartptr-get " readability-redundant-smartptr-get m1.cc "-std=c++20" '{CheckOptions: {}}' <<'XEOF'
+XEOF
+options4_case "m1.cc readability-redundant-smartptr-get IgnoreMacros: false" readability-redundant-smartptr-get m1.cc "-std=c++20" '{CheckOptions: {readability-redundant-smartptr-get.IgnoreMacros: false}}' <<'XEOF'
+31:40: redundant get() call on smart pointer [readability-redundant-smartptr-get]
+XEOF
+options4_case "m1.cc readability-trivial-switch " readability-trivial-switch m1.cc "-std=c++20" '{CheckOptions: {}}' <<'XEOF'
+XEOF
+options4_case "m1.cc readability-trivial-switch IgnoreMacros: false" readability-trivial-switch m1.cc "-std=c++20" '{CheckOptions: {readability-trivial-switch.IgnoreMacros: false}}' <<'XEOF'
+22:17: switch statement without labels has no effect [readability-trivial-switch]
+XEOF
+options4_case "m1.cc readability-uppercase-literal-suffix " readability-uppercase-literal-suffix m1.cc "-std=c++20" '{CheckOptions: {}}' <<'XEOF'
+XEOF
+options4_case "m1.cc readability-uppercase-literal-suffix IgnoreMacros: false" readability-uppercase-literal-suffix m1.cc "-std=c++20" '{CheckOptions: {readability-uppercase-literal-suffix.IgnoreMacros: false}}' <<'XEOF'
+23:1: integer literal has suffix 'l', which is not uppercase [readability-uppercase-literal-suffix]
+XEOF
+options4_case "m1.cc modernize-use-designated-initializers " modernize-use-designated-initializers m1.cc "-std=c++20" '{CheckOptions: {}}' <<'XEOF'
+XEOF
+options4_case "m1.cc modernize-use-designated-initializers IgnoreMacros: false" modernize-use-designated-initializers m1.cc "-std=c++20" '{CheckOptions: {modernize-use-designated-initializers.IgnoreMacros: false}}' <<'XEOF'
+34:1: use designated initializer list to initialize 'P' [modernize-use-designated-initializers]
+XEOF
+cat > "$TMP/options4/s1.cc" <<'XEOF'
+void f(const int);
+void g(int, const char, const int* const);
+struct A { void m(const int); A(const int); };
+void s(int i) {
+  switch (i) {}
+  switch (i) ;
+  switch (i) { default: break; }
+  switch (i) { case 1: break; }
+  switch (i) i++;
+}
+enum E { X };
+struct M { int a = 0; int b{1}; char c = 'x'; bool d = false; int *p = nullptr; E e = X; double h = 1.0; int z{}; int n = 0;
+  M() : a(0), b(1), c('x'), d(false), p(nullptr), e(X), h(1.0), z(0), n(1) {}
+  M(int) : a{}, b{2}, z{} {}
+};
+XEOF
+options4_case "s1.cc readability-trivial-switch " readability-trivial-switch s1.cc "-std=c++20" '{CheckOptions: {}}' <<'XEOF'
+5:3: switch statement without labels has no effect [readability-trivial-switch]
+6:3: switch statement without labels has no effect [readability-trivial-switch]
+7:3: switch with default label only [readability-trivial-switch]
+8:3: switch with only one case; use an if statement [readability-trivial-switch]
+9:3: switch statement without labels has no effect [readability-trivial-switch]
+XEOF
+options4_case "s1.cc modernize-use-default-member-init " modernize-use-default-member-init s1.cc "-std=c++20" '{CheckOptions: {}}' <<'XEOF'
+13:15: member initializer for 'b' is redundant [modernize-use-default-member-init]
+13:21: member initializer for 'c' is redundant [modernize-use-default-member-init]
+13:29: member initializer for 'd' is redundant [modernize-use-default-member-init]
+13:39: member initializer for 'p' is redundant [modernize-use-default-member-init]
+13:51: member initializer for 'e' is redundant [modernize-use-default-member-init]
+13:57: member initializer for 'h' is redundant [modernize-use-default-member-init]
+13:65: member initializer for 'z' is redundant [modernize-use-default-member-init]
+13:9: member initializer for 'a' is redundant [modernize-use-default-member-init]
+14:12: member initializer for 'a' is redundant [modernize-use-default-member-init]
+14:23: member initializer for 'z' is redundant [modernize-use-default-member-init]
+XEOF
+cat > "$TMP/options4/s2.cc" <<'XEOF'
+void s(int i) { switch (i) { case 1: break; default: break; } }
+XEOF
+options4_case "s2.cc readability-trivial-switch " readability-trivial-switch s2.cc "-std=c++20" '{CheckOptions: {}}' <<'XEOF'
+1:17: switch could be better written as an if-else statement [readability-trivial-switch]
+XEOF

@@ -2599,8 +2599,16 @@ void check_wave2_token_rules(const SourceBuffer &buf,
         toks[i - 1].kind == EDG_TOK_IDENTIFIER && brace_depth == 0) {
       size_t rp = find_matching(toks, i);
       if (rp != std::string::npos && rp + 1 < n && toks[rp + 1].kind == EDG_TOK_SEMI) {
-        for (size_t k = i + 1; k + 2 < rp; ++k) {
+        for (size_t k = i + 1; k + 1 < rp; ++k) {
           if (toks[k].is_id("const") && is_scalar_type_kw(toks[k + 1]) &&
+              (toks[k - 1].kind == EDG_TOK_LPAREN || toks[k - 1].kind == EDG_TOK_COMMA) &&
+              (k + 2 == rp || toks[k + 2].kind == EDG_TOK_COMMA)) {
+            size_t number = 1;
+            for (size_t j = i + 1; j < k; ++j) number += toks[j].kind == EDG_TOK_COMMA;
+            out.push_back({buf.path, toks[k].line, toks[k].col, "readability-avoid-const-params-in-decls",
+                           "parameter " + std::to_string(number) + " is const-qualified in the function declaration; const-qualification of parameters only has an effect in function definitions",
+                           {}, false});
+          } else if (toks[k].is_id("const") && is_scalar_type_kw(toks[k + 1]) &&
               toks[k + 2].kind == EDG_TOK_IDENTIFIER &&
               (k + 3 == rp || toks[k + 3].kind == EDG_TOK_COMMA)) {
             out.push_back({buf.path, toks[k].line, toks[k].col,
@@ -7332,18 +7340,27 @@ void check_wave8_rules(const SourceBuffer &buf, const std::vector<Tok> &toks, bo
 
     if (do_switch && t.text == "switch" && kind(i + 1) == EDG_TOK_LPAREN) {
       const size_t cond = find_matching(toks, i + 1);
-      if (cond != npos && kind(cond + 1) == EDG_TOK_LBRACE) {
-        const size_t end = find_matching(toks, cond + 1);
+      if (cond != npos && cond + 1 < n) {
+        size_t end = cond + 1;
+        if (kind(end) == EDG_TOK_LBRACE) {
+          end = find_matching(toks, end);
+        } else {
+          while (end < n && kind(end) != EDG_TOK_SEMI && kind(end) != EDG_TOK_LBRACE) ++end;
+          if (end < n && kind(end) == EDG_TOK_LBRACE) end = npos;
+        }
         int cases = 0, defaults = 0;
-        for (size_t j = cond + 2; end != npos && j < end; ++j) {
+        for (size_t j = cond + 1; end != npos && j < end; ++j) {
           if (id(j, "switch")) { cases = 99; break; }
           cases += id(j, "case");
           defaults += id(j, "default") && kind(j - 1) != EDG_TOK_ASSIGN;
         }
-        if (cases == 1) {
+        if (end != npos && cases == 0) {
+          report(t, "readability-trivial-switch",
+                 defaults ? "switch with default label only" : "switch statement without labels has no effect");
+        } else if (cases == 1) {
           report(t, "readability-trivial-switch",
                  defaults ? "switch could be better written as an if-else statement"
-                          : "switch could be better written as an if statement");
+                          : "switch with only one case; use an if statement");
         }
       }
     }
