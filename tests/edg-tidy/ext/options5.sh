@@ -223,3 +223,69 @@ cp "$TMP/options5/smart.cc" "$TMP/options5/fix.cc"
 "$BIN" --checks='-*,modernize-make-unique' --config="{CheckOptions: {modernize-make-unique.MakeSmartPtrFunction: 'my::make', modernize-make-unique.MakeSmartPtrFunctionHeader: 'my.h'}}" --fix "$TMP/options5/fix.cc" -- -std=c++17 >/dev/null 2>&1 || true
 assert_eq "options5 smart header" "$(grep -c '#include "my.h"' "$TMP/options5/fix.cc")" 1
 assert_contains "options5 smart function fix" "$(cat "$TMP/options5/fix.cc")" "= my::make<int>(1)"
+cat > "$TMP/options5/lines.cc" <<'XEOF'
+void f() {
+  int a = 1;
+  a++;
+  int b = 2;
+
+  b++;
+  int c = 3;
+  int d;
+}
+XEOF
+cat > "$TMP/options5/ns.cc" <<'XEOF'
+namespace aaa {
+int a;
+int b;
+int c;
+int d;
+int e;
+int f;
+int g;
+int h;
+int i;
+int j;
+int k;
+int l;
+}
+namespace bbb {
+int a;
+int b;
+int c;
+int d;
+int e;
+int f;
+int g;
+int h;
+int i;
+int j;
+int k;
+int l;
+} // namespace
+XEOF
+cat > "$TMP/options5/del.cc" <<'XEOF'
+#include <memory>
+void f(std::unique_ptr<int> &p) { delete p.release(); }
+XEOF
+cat > "$TMP/options5/this.cc" <<'XEOF'
+#include <functional>
+namespace my { template <class T> struct Fn { Fn() {} template <class F> Fn(F) {} template <class F> Fn &operator=(F) { return *this; } }; template <class F, class... A> int bind(F, A...) { return 0; } }
+struct S { my::Fn<void()> a; int b; int x; void m(); S() : a([this] { m(); }), b(my::bind(&S::m, this)) {} };
+XEOF
+options5_case line-count readability-identifier-length lines.cc c++17 \
+  "readability-identifier-length.LineCountThreshold: 2" <<'XEOF'
+4:7: variable name 'b' is too short, expected at least 3 characters
+XEOF
+options5_case allow-omitting llvm-namespace-comment ns.cc c++17 \
+  "llvm-namespace-comment.AllowOmittingNamespaceComments: true" <<'XEOF'
+28:2: namespace 'bbb' ends with a comment that refers to a wrong namespace ''
+XEOF
+options5_case prefer-reset readability-uniqueptr-delete-release del.cc c++17 \
+  "readability-uniqueptr-delete-release.PreferResetCall: true" <<'XEOF'
+2:35: prefer 'reset()' to reset 'unique_ptr<>' objects
+XEOF
+options5_case function-wrappers bugprone-capturing-this-in-member-variable this.cc c++17 \
+  "bugprone-capturing-this-in-member-variable.FunctionWrapperTypes: '::my::Fn'" <<'XEOF'
+3:62: 'this' captured by a lambda and stored in a class member variable; disable implicit class copying/moving to prevent potential use-after-free
+XEOF

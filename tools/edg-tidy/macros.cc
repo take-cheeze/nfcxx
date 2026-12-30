@@ -104,6 +104,36 @@ void text_spans(const SourceBuffer &buf, std::vector<Span> &uses, std::vector<Sp
   }
 }
 
+/* readability-identifier-length's LineCountThreshold: a variable last named
+   that many lines on, its own included, is left alone. */
+void drop_short_lived(const SourceBuffer &buf, std::vector<Diagnostic> &diags) {
+  const long long limit = option_int("readability-identifier-length", "LineCountThreshold", 0);
+  if (limit <= 0) return;
+  std::vector<Tok> toks;
+  diags.erase(std::remove_if(diags.begin(), diags.end(),
+                             [&](const Diagnostic &d) {
+                               if (d.check != "readability-identifier-length" ||
+                                   d.message.compare(0, 15, "variable name '") != 0) {
+                                 return false;
+                               }
+                               if (toks.empty()) toks = code_tokens(buf, true);
+                               const size_t at = buf.offset_of(d.line, d.col);
+                               auto it = std::lower_bound(toks.begin(), toks.end(), at,
+                                                          [](const Tok &t, size_t o) { return t.offset < o; });
+                               if (it == toks.end() || it->offset != at) return false;
+                               const std::string &name = it->text;
+                               uint32_t last = it->line;
+                               int depth = 0;
+                               for (auto k = it + 1; k != toks.end() && depth >= 0; ++k) {
+                                 if (k->text == "{") ++depth;
+                                 else if (k->text == "}") --depth;
+                                 else if (k->text == name && (k - 1)->text != "." && (k - 1)->text != "->") last = k->line;
+                               }
+                               return static_cast<long long>(last - it->line) + 1 <= limit;
+                             }),
+              diags.end());
+}
+
 }  // namespace
 
 void note_macro_range(const std::string &path, uint32_t line, uint32_t col, uint32_t end_line, uint32_t end_col) {
@@ -111,6 +141,7 @@ void note_macro_range(const std::string &path, uint32_t line, uint32_t col, uint
 }
 
 void ignore_macros(const SourceBuffer &buf, std::vector<Diagnostic> &diags) {
+  drop_short_lived(buf, diags);
   bool read = false;
   std::vector<Span> uses, bodies;
   auto holds = [](const std::vector<Span> &spans, size_t at, bool body_only) {

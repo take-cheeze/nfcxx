@@ -4500,7 +4500,9 @@ void check_wave5_rules(const SourceBuffer &buf,
     if (do_del_rel && t.is_id("delete") && kind(i + 1) == EDG_TOK_IDENTIFIER &&
         unique_ptrs.count(toks[i + 1].text) && kind(i + 2) == EDG_TOK_DOT && id(i + 3, "release")) {
       report(t, "readability-uniqueptr-delete-release",
-             "prefer '= nullptr' to reset 'unique_ptr<>' objects");
+             option_bool("readability-uniqueptr-delete-release", "PreferResetCall", false)
+                 ? "prefer 'reset()' to reset 'unique_ptr<>' objects"
+                 : "prefer '= nullptr' to reset 'unique_ptr<>' objects");
     }
 
     if (do_alias && t.is_id("namespace") && kind(i + 1) == EDG_TOK_IDENTIFIER &&
@@ -4819,7 +4821,9 @@ void check_wave5_rules(const SourceBuffer &buf,
         const bool matched = std::regex_match(rest, m, comment_re);
         const std::string what = name.empty() ? "anonymous namespace" : "namespace '" + name + "'";
         Diagnostic d{buf.path, close.line, close.col, "google-readability-namespace-comments", "", {}, false};
-        if (!matched) {
+        if (!matched && option_bool("google-readability-namespace-comments", "AllowOmittingNamespaceComments", false)) {
+          /* only a comment that names another namespace is said */
+        } else if (!matched) {
           d.message = what + " not terminated with a closing comment";
           if (rest.empty()) {
             const std::string gap(static_cast<size_t>(option_int("google-readability-namespace-comments",
