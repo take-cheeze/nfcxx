@@ -1392,12 +1392,12 @@ prune_fns() {
     "$work/lower" --value="$VALUE" $3 "$work/prune_$1.rite" 2> "$work/prune_$1.err" | grep '^(function "mrb_[mb][0-9]' | grep -vc '^(function "mrb_m[0-9]*_fe"'  # (not FAST_ENTRY's functions)
 }
 # The dispatchers by a number are jump tables with the default backend (scripts/pathb-qbe-emit.rb, Fn#dispatch_run: the IL's
-# jtab). tests/mruby/pathb-edge/dispatch_table.ir has three dispatches that are tables (a tree of halves, 64-bit numbers
+# jtab). tests/mrbbc/lower/dispatch_table.ir has three dispatches that are tables (a tree of halves, 64-bit numbers
 # with a hole and a negative start, arms that store) and four that must stay comparisons (a test that is read again, numbers
 # far apart, a number its half of the tree never reaches, under eight arms); its main returns 0 where each gives what the
 # comparisons give. And a program of eight methods or more has a table in mrbbc_user_call_kw.
 if [ "$BACKEND" = qbe ] && [ "$VALUE" = 8 ] && [ "$TARGET" = host ] && { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ dispatch_table == $MRBBC_LOWER_ONLY ]]; }; then
-  dt=$root/tests/mruby/pathb-edge/dispatch_table.ir
+  dt=$root/tests/mrbbc/lower/dispatch_table.ir
   if qbe_emit "$dt" > "$work/dispatch_table.ssa" 2> "$work/dispatch_table.err" &&
     [ "$(grep -c '^	jtab ' "$work/dispatch_table.ssa")" = 3 ] &&
     "$CODEGEN" "$work/dispatch_table.ssa" > "$work/dispatch_table.s" 2>> "$work/dispatch_table.err" &&

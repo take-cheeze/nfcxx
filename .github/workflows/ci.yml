@@ -650,8 +650,6 @@ jobs:
             - "scripts/mrb.rb"
             - "lib/ast/rb/**"
             - "tests/nfcast-rb/**"
-            # the dispatch tables that tests/mrbbc/lower/run.sh builds with pathb-qbe-emit.rb and pathb-cg
-            - "tests/mruby/pathb-edge/dispatch_table.ir"
             - "tools/qbe-as/**"
             - "scripts/qbe-as.rb"
             - "scripts/nfcast-rb-build.rb"

@@ -6630,7 +6630,7 @@ What is left, by the last profile (millions of instructions a frame):
   and `mrbbc_ary_cat_arg` and `mrbbc_bind` at 0.28 each.
 
 Tests: `tests/mrbbc/lower/fast_entry_edges.rb` and the counts of `run.sh`'s `fast_entry` check;
-`tests/pathb-cg/run.sh` ("partial loads and rare blocks"); `tests/mruby/pathb-edge/dispatch_table.ir`, which `run.sh`'s
+`tests/pathb-cg/run.sh` ("partial loads and rare blocks"); `tests/mrbbc/lower/dispatch_table.ir`, which `run.sh`'s
 "dispatch table" check builds and runs; `tests/mrbbc/lower/ivar_guard_object.rb` (the guard's object where the guard
 fails, a frozen self, an unset variable, a Float where an Integer was, and bodies that leave their fast code for a
 while, every other time, and always) with `run.sh`'s "ivar guard object" counts; `tests/mrbbc/lower/send_kept_hit.rb`. The third round: `tests/mrbbc/lower/fast_entry_gate.rb`, `send_splat_kept.rb`,
