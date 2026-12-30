@@ -1488,6 +1488,10 @@ void mrbbc_fiber_resume(MV *dst, MV *argv, long argc);
 void mrbbc_fiber_transfer(MV *dst, MV *argv, long argc);
 void mrbbc_fiber_yield(MV *dst, MV *argv, long argc);
 void mrbbc_fiber_alive(MV *dst, const MV *recv);
+/* Ractor (mrbrt.c, "Ractor"): Ractor.value_of(r), Ractor.make_shareable(v) and Ractor.shareable?(v); Ractor.new { } is mrbbc_new_blk's */
+void mrbbc_ractor_value_of(MV *dst, const MV *recv, const MV *r);
+void mrbbc_ractor_make_shareable(MV *dst, const MV *recv, const MV *v);
+void mrbbc_ractor_shareable(MV *dst, const MV *recv, const MV *v);
 void mrbbc_array_new_blk(MV *dst, const MV *cls, const MV *count, const MV *blk);
 /* Kernel#Integer(value) or Integer(string, base): argv[0] is self, argv[1] the value, argv[2] the base when given */
 void mrbbc_kernel_integer(MV *dst, MV *argv, long argc);

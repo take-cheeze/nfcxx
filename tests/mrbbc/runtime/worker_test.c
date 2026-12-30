@@ -96,6 +96,12 @@ static void body(MV *ret) {
     mrbbc_int_new(&fr[1], i * 3);
     mrbbc_ary_push(&fr[0], &fr[1]);
   }
+  /* (the first start makes the classes the runtime otherwise makes at their first use: before the count) */
+  {
+    Job none = {&fr[0], 0, 0};
+    check(mrbbc_worker_join(mrbbc_worker_start(job, &none), &fr[1], &error), "a first worker");
+    mrbbc_set_nil(&fr[1]);
+  }
   mrbbc_gc_collect();
   baseline = mrbbc_gc_count();
   for (k = 0; k < WORKERS; k++) {

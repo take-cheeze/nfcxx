@@ -218,6 +218,33 @@ int __nfcxx_smul64_ovf(long a, long b) {
 }
 
 
+/* Worker threads ("Worker threads", at the end): while one runs, the program is held as it is. No thread defines a class,
+ * a method or a constant, the runtime's own caches inside shared objects are left alone (world_held), and a new Symbol is
+ * made under a lock. A worker is a thread other than the first (in_worker). */
+#if MRBBC_THREADS && MRBBC_GC_WALK && !MRBBC_RC_COUNTING && !MRBBC_GC_CONSERVATIVE && !MRBBC_GC_MMTK
+#define WORKERS_ON 1
+#include <pthread.h>
+static int workers_live; /* the workers started and not joined yet (the starting thread's alone: starts and joins are its) */
+static RT_TLS int in_worker;
+static inline int world_held(void) { return in_worker || workers_live > 0; }
+static void world_change(const char *what) {
+  if (world_held()) {
+    char msg[120];
+    snprintf(msg, sizeof msg, "can't %s while a Ractor runs", what);
+    mrbbc_raise("RuntimeError", msg);
+  }
+}
+static pthread_mutex_t sym_lock = PTHREAD_MUTEX_INITIALIZER;
+#define SYM_LOCK() ((void)pthread_mutex_lock(&sym_lock))
+#define SYM_UNLOCK() ((void)pthread_mutex_unlock(&sym_lock))
+#else
+#define WORKERS_ON 0
+#define world_held() 0
+#define world_change(what) ((void)0)
+#define SYM_LOCK() ((void)0)
+#define SYM_UNLOCK() ((void)0)
+#endif
+
 /* The innermost frame the lowered code registered (mrbbc_gc_enter), and the values a helper protects while it allocates:
  * precise roots (MRBBC_GC_CONSERVATIVE 0, the default), see "the collector". */
 RT_TLS MrbbcGCFrame *gc_top = NULL; /* (mrbbc_rt_gc_top: the lowered code links and unlinks its frames itself, RT_DIRECT) */
@@ -473,6 +500,7 @@ static void subclass_forget(void);
 #endif
 /* The class joins the registry, which it never leaves: registered says so without a walk (program_class). */
 static void register_class(MClass *c) {
+  world_change("make a class");
   c->next = class_registry;
   class_registry = c;
   c->registered = 1;
@@ -1531,6 +1559,10 @@ void mrbbc_flt_lit(MV *dst, MV *cell, long long bits) {
   (void)cell;
   mrbbc_flt_new(dst, bits);
 #else
+  if (cell->w == 0 && world_held()) { /* (the cell is the program's: not filled while a Ractor runs) */
+    mrbbc_flt_new(dst, bits);
+    return;
+  }
   if (cell->w == 0) {
     unsigned block;
     GCHdr *h = raw_alloc(sizeof(GCHdr) + sizeof(double), &block); /* the arena under layout 4: a 32-bit address */
@@ -1622,18 +1654,37 @@ typedef long SymSlot;
 #define SYM_TABLE_FULL(t) (((t)->count + 1) * 2 > (t)->cap)
 static const char **sym_names;
 static unsigned char *sym_encs;
+#if WORKERS_ON
+/* (another thread may read a name while the table grows: it reads the table it found, which is never freed, as are the
+ * hash tables' slots) */
+#define DYN_NAME(id) (__atomic_load_n(&sym_names, __ATOMIC_ACQUIRE)[id])
+#define dyn_encoding(id) (__atomic_load_n(&sym_encs, __ATOMIC_ACQUIRE)[id])
+#else
 #define DYN_NAME(id) (sym_names[id])
 #define dyn_encoding(id) (sym_encs[id])
+#endif
 #define sym_set_encoding(id, encoding) (sym_encs[id] = (encoding))
 
 static void sym_grow(void) {
   long cap = sym_cap ? sym_cap * 2 : 32;
+#if WORKERS_ON
+  const char **names = malloc((size_t)cap * sizeof *names);
+  unsigned char *encodings = malloc((size_t)cap);
+  if (names == NULL || encodings == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+  if (sym_cap > 0) {
+    memcpy(names, sym_names, (size_t)sym_cap * sizeof *names);
+    memcpy(encodings, sym_encs, (size_t)sym_cap);
+  }
+  __atomic_store_n(&sym_names, names, __ATOMIC_RELEASE);
+  __atomic_store_n(&sym_encs, encodings, __ATOMIC_RELEASE);
+#else
   const char **names = realloc(sym_names, (size_t)cap * sizeof *names);
   if (names == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
   sym_names = names;
   unsigned char *encodings = realloc(sym_encs, (size_t)cap);
   if (encodings == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
   sym_encs = encodings;
+#endif
   sym_cap = cap;
 }
 #endif
@@ -1854,7 +1905,11 @@ static unsigned long sym_bucket(unsigned long hash, long cap) { return (hash >> 
 
 static void sym_rehash(SymTable *table) {
   long cap = table->cap ? table->cap * 2 : 64;
+#if WORKERS_ON
+  SymSlot *slots = malloc((size_t)cap * sizeof *slots); /* (the old slots stay: see sym_grow; the lookups are under the lock) */
+#else
   SymSlot *slots = realloc(table->slots, (size_t)cap * sizeof *slots);
+#endif
   if (slots == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
   memset(slots, 0, (size_t)cap * sizeof *slots);
   for (long k = 0; k < sym_count; k++) {
@@ -1913,18 +1968,26 @@ static long intern_enc(const char *name, int binary) {
 #endif
   unsigned long hash = name_hash(name);
   SymTable *table = &sym_tables[sym_shard(hash)];
+  SYM_LOCK(); /* (the run-time names' tables are one process's) */
   for (i = table->cap ? sym_bucket(hash, table->cap) : 0;
        table->cap && table->slots[i]; i = (i + 1) & (unsigned long)(table->cap - 1)) {
     long k = table->slots[i] - 1;
     const char *n = DYN_NAME(k);
     if ((dyn_encoding(k) == MRBBC_ENC_BINARY) != binary) continue;
     if (n == name) {
+      SYM_UNLOCK();
       if (!binary) SYM_CACHE_FILL(name, k);
       return k;
     }
-    if (strcmp(n, name) == 0) return k;
+    if (strcmp(n, name) == 0) {
+      SYM_UNLOCK();
+      return k;
+    }
   }
-  if (sym_count == SYM_STATIC_BASE - 1) mrbbc_raise("RuntimeError", "symbol table overflow");
+  if (sym_count == SYM_STATIC_BASE - 1) {
+    SYM_UNLOCK();
+    mrbbc_raise("RuntimeError", "symbol table overflow");
+  }
   if (sym_count == sym_cap) sym_grow();
   DYN_NAME(sym_count) = name;
   sym_set_encoding(sym_count, binary ? MRBBC_ENC_BINARY : name_ascii_only(name) ? MRBBC_ENC_USASCII : MRBBC_ENC_UTF8);
@@ -1936,7 +1999,11 @@ static long intern_enc(const char *name, int binary) {
   table->slots[i] = (SymSlot)(sym_count + 1);
   table->count++;
   if (!binary) SYM_CACHE_FILL(name, sym_count);
-  return sym_count++;
+  {
+    const long made = sym_count++;
+    SYM_UNLOCK();
+    return made;
+  }
 }
 
 static long intern(const char *name) { return intern_enc(name, 0); }
@@ -1955,17 +2022,26 @@ static long intern_lookup_enc(const char *name, int binary) {
 #endif
   unsigned long hash = name_hash(name);
   const SymTable *table = &sym_tables[sym_shard(hash)];
-  if (table->cap == 0) return -1;
+  SYM_LOCK();
+  if (table->cap == 0) {
+    SYM_UNLOCK();
+    return -1;
+  }
   for (i = sym_bucket(hash, table->cap); table->slots[i]; i = (i + 1) & (unsigned long)(table->cap - 1)) {
     long k = table->slots[i] - 1;
     const char *n = DYN_NAME(k);
     if ((dyn_encoding(k) == MRBBC_ENC_BINARY) != binary) continue;
     if (n == name) {
+      SYM_UNLOCK();
       if (!binary) SYM_CACHE_FILL(name, k);
       return k;
     }
-    if (strcmp(n, name) == 0) return k;
+    if (strcmp(n, name) == 0) {
+      SYM_UNLOCK();
+      return k;
+    }
   }
+  SYM_UNLOCK();
   return -1;
 }
 
@@ -2027,6 +2103,7 @@ static int str_ascii_only(const MStr *s) {
   }
   for (; k < s->len; k++)
     if ((unsigned char)s->p[k] >= 0x80) return 0;
+  if (world_held()) return 1; /* (the String may be another thread's to read: nothing is noted in it) */
   if (!view) ((MStr *)s)->ascii_len = s->len;
   else if (s->len == str_view_owner(s)->len) str_view_owner(s)->ascii_len = s->len;
   return 1;
@@ -2601,6 +2678,11 @@ void mrbbc_str_new_frozen(MV *dst, const char *p, long n) {
       }
     }
   }
+  if (world_held()) { /* (the table is one process's: a literal met first while a Ractor runs is a String of its own) */
+    mrbbc_str_new(dst, p, n);
+    freeze_object(dst);
+    return;
+  }
   frozen_lit_add(dst, p, n);
 }
 
@@ -2608,7 +2690,7 @@ void mrbbc_str_new_frozen(MV *dst, const char *p, long n) {
  * the table of frozen literals roots it, and later evaluations load the cell */
 void mrbbc_str_new_frozen_ic(MV *dst, const char *p, long n, MV *cell) {
   mrbbc_str_new_frozen(dst, p, n);
-  *cell = *dst;
+  if (!world_held()) *cell = *dst;
 }
 
 /* a frozen literal of a compact program: its cell's String, made the first time */
@@ -2709,7 +2791,7 @@ static void frozen_lit_add(MV *dst, const char *p, long n) {
  * String (kept by the collector, mrbbc_gc_register) for the lowered code to copy from at the site's later runs. */
 void mrbbc_fstr_lit(MV *dst, MV *cell, const char *p, long n) {
   mrbbc_str_new_frozen(dst, p, n);
-  *cell = *dst;
+  if (!world_held()) *cell = *dst;
 }
 
 /* The lowering passes a literal that is the right operand of an == or != (`c == "("`) here, the register dying at the
@@ -3468,6 +3550,7 @@ static void core_method_final_check(const MClass *c, const char *name);
 /* Defines the name on the list (a redefinition takes the place of the name's entry, a run's row included, so the list holds
  * a name once) and returns the entry, which the caller may change further. */
 static MDef *add_def(MDef **head, const char *name, int id, long min, long max, int flags) {
+  world_change("change a method");
   MDef *d;
   long sym = name == NULL ? find_sym_override : -1;
   long look = sym;
@@ -4591,6 +4674,7 @@ void mrbbc_def_singleton(const MV *recv, const char *name, int id, long min, lon
 static void cls_list_add(MClass ***v, long *n, MClass *m);
 static void prepended_hook(const MV *module, const MV *base);
 void mrbbc_prepend_singleton(MV *dst, MV *argv, long argc) {
+  world_change("change a method");
   long k, i;
   MObj *o;
   if (tag_of(&argv[0]) == MRBBC_CLS) {
@@ -4652,6 +4736,7 @@ void mrbbc_prepend_singleton(MV *dst, MV *argv, long argc) {
 
 /* Removes the name's entry from the list (a run's row: cut out, run_cut); whether there was one. */
 static int remove_def(MDef **head, const char *name) {
+  world_change("change a method");
   long sym = -2;
   MHit h = find_hit(*head, name, &sym);
   MDef **at = head;
@@ -4810,6 +4895,7 @@ static int extends_module(const MV *v, MClass *m) {
 /* The names of m and of the modules it includes or prepends: a kept lookup of one may have another answer now, and one of any
  * other name has not. */
 static void names_changed_of(MClass *m, int depth) {
+  world_change("change a method");
   long i;
   const MDef *d;
   if (depth > 16) {
@@ -7010,7 +7096,7 @@ static int core_name(const char *name) {
       "Array",     "Hash",        "Range",     "Proc",           "Exception", "StandardError", "NameError",
       "NoMethodError", "ArgumentError", "TypeError", "ZeroDivisionError", "IndexError", "RuntimeError",
       "LocalJumpError", "NotImplementedError", "SystemCallError", "Math", "Struct", "Time", "File", "IO", "Dir", "Regexp", "MatchData",
-      "EncodingError", "Fiber", "FiberError", "Complex", "UncaughtThrowError", "Random",
+      "EncodingError", "Fiber", "FiberError", "Complex", "UncaughtThrowError", "Random", "Ractor",
       "NoMatchingPatternError", "RangeError", "FloatDomainError", "WeakRef", "WeakRef::RefError"};
   size_t i;
   for (i = 0; i < sizeof names / sizeof names[0]; i++) {
@@ -7348,6 +7434,7 @@ static MClass *core_class(const char *name) {
   if (strcmp(name, "Encoding::CompatibilityError") == 0) return builtin_cls(BC_ENC_COMPAT);
   if (strcmp(name, "Math::DomainError") == 0) return builtin_cls(BC_MATH_DOMAIN_ERROR);
   if (strcmp(name, "Fiber") == 0) return builtin_cls(BC_FIBER);
+  if (strcmp(name, "Ractor") == 0) return builtin_cls(BC_RACTOR);
   if (strcmp(name, "Enumerator") == 0) return builtin_cls(BC_ENUMERATOR);
   if (strcmp(name, "Enumerator::Lazy") == 0) return builtin_cls(BC_LAZY);
   if (strcmp(name, "FiberError") == 0) return builtin_cls(BC_FIBER_ERROR);
@@ -7628,6 +7715,7 @@ static void getmcnst_walk(MV *dst, const MV *cbase, const char *name) {
 /* Foo::X = v (target is the class body's class) and X = v at the top level (the object's constants) */
 /* The constant sym of c, whose entry is e (NULL: a new one, private if priv), gets val */
 static void const_put(MClass *c, long sym, MConst *e, int priv, const MV *val) {
+  world_change("set a constant");
   meth_epoch++; /* the constant cache (and a class this names) */
   if (e != NULL && e->rom) e = const_own(&c->consts, e);
   if (e == NULL) {
@@ -8788,8 +8876,14 @@ static long ivl_find(const MClass *c, long sym) {
   const long *l;
   long j, n;
   if (c->ivl_rom) return ivl_find_rom(c, sym_static_key(sym));
+#if WORKERS_ON
+  n = __atomic_load_n(&c->ivl_n, __ATOMIC_ACQUIRE); /* (the count, then the list it counts: ivl_slot) */
+  l = (const long *)__atomic_load_n(&c->ivl, __ATOMIC_ACQUIRE);
+#else
+  n = c->ivl_n;
   l = (const long *)c->ivl;
-  for (j = 0, n = c->ivl_n; j < n; j++) {
+#endif
+  for (j = 0; j < n; j++) {
     if (l[j] == sym) return j;
   }
   return -1;
@@ -8803,6 +8897,30 @@ static long ivl_slot(MClass *c, long sym) {
   if (j >= 0) return j;
   if (c->is_packed || c == pkarr_cls) return -1; /* PACKED_STRUCT: no layout (a view's slot[0] is no variable) */
   if (n >= IVL_MAX) return -1;
+#if WORKERS_ON
+  if (world_held()) {
+    /* Another thread may be reading the layout: the names go to a new list, which is given before its count grows (ivl_find
+     * takes the count first), and the old one stays. Two threads that add a name take turns. */
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    long *made;
+    if (c->ivl_rom) world_change("give a class of the program a new instance variable");
+    pthread_mutex_lock(&lock);
+    j = ivl_find(c, sym);
+    if (j < 0 && c->ivl_n < IVL_MAX) {
+      n = c->ivl_n;
+      l = (long *)(uintptr_t)c->ivl;
+      made = malloc((size_t)(n / 4 + 1) * 4 * sizeof *made);
+      if (made == NULL) abort();
+      if (n > 0) memcpy(made, l, (size_t)n * sizeof *made);
+      made[n] = sym;
+      __atomic_store_n(&c->ivl, (void *)made, __ATOMIC_RELEASE);
+      __atomic_store_n(&c->ivl_n, (uint8_t)(n + 1), __ATOMIC_RELEASE);
+      j = n;
+    }
+    pthread_mutex_unlock(&lock);
+    return j;
+  }
+#endif
   if (c->ivl_rom) {
     l = malloc((size_t)(n / 4 + 1) * 4 * sizeof *l);
     if (l == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
@@ -9945,6 +10063,9 @@ static MIvar *gvar_find(const char *name) {
 }
 
 void mrbbc_setglobal(const char *name, const MV *val) {
+#if WORKERS_ON
+  if (in_worker) mrbbc_raise("RuntimeError", "can't set a global variable in a Ractor");
+#endif
   MIvar *g;
   if (strcmp(name, "$-w") == 0) name = "$VERBOSE";
   else if (strcmp(name, "$>") == 0) name = "$stdout";
@@ -13940,6 +14061,8 @@ static int hash_index_sync(MHash *h) {
   uint32_t *codes;
   if (h->fl.idx_off) return 0;
   if (h->idx_n == h->len && h->idx) return 1;
+  /* a frozen Hash may be another thread's to read: its index is not built here (ractor_share builds it), the keys are walked */
+  if (world_held() && HDR(h)->frozen) return 0;
   if (h->idx_cap < 2 * h->len || (h->len > 0xffff && !h->fl.idx32)) {
     /* at most half full; rebuilt at twice the size, the keys it had from their codes */
     long cap = 64, had = h->idx != NULL ? h->idx_n : 0;
@@ -14051,7 +14174,7 @@ static RT_TLS struct {
   uint32_t code;
 } hash_miss;
 static inline long hash_found(MHash *h, long k) {
-  h->fl.hint = (unsigned)k & 0x7ffffffu;
+  if (!world_held()) h->fl.hint = (unsigned)k & 0x7ffffffu;
   return k;
 }
 static inline long hash_missed(const MHash *h, uint64_t c) {
@@ -18881,7 +19004,7 @@ RT_SHARED MClass *builtin_cls(int k) {
                                                 "NotImplementedError", "IOError", "EOFError", "RangeError", "WeakRef", "WeakRef::RefError",
                                                 "FloatDomainError", "Signal", "Pathname", "Thread::Queue", "Rational", "Enumerator",
                                                 "SystemExit", "UnboundMethod", "Class", "KeyError", "StopIteration", "SignalException", "Interrupt",
-                                                "ClosedQueueError"};
+                                                "ClosedQueueError", "Ractor"};
   MClass *sup, *c;
   if (bcls[k] != NULL) return bcls[k];
   consts_of_runtime++;
@@ -22741,7 +22864,7 @@ void mrbbc_str_justify(MV *dst, const MV *recv, const MV *first, long n, const M
  * unless it is short enough for an inline String, which costs less than the borrowed one's own record */
 static MV str_part(const MStr *s, long off, long n) {
 #if STR_VIEW_ON
-  if (n >= STR_VIEW_MIN && (str_is_view(s) || (!str_borrowed(s) && s->p != s->inline_buf && !s->sub && !HDR(s)->stack))) {
+  if (n >= STR_VIEW_MIN && !world_held() && (str_is_view(s) || (!str_borrowed(s) && s->p != s->inline_buf && !s->sub && !HDR(s)->stack))) {
     MV v = new_str_static_value(s->p + off, n);  /* the view first: the owner's allocation may collect */
     int mark = gc_protect(&v);
     MStr *view = str_of(&v), *parent = (MStr *)s;
@@ -32255,10 +32378,15 @@ void mrbbc_hash_has_value(MV *dst, const MV *recv, const MV *value) {
  * the lowering passes only a closed block (hash_default_closed in mrb_lower.cpp). Fiber.new { } comes here too (the same
  * call form): a new fiber whose body is the block (fiber_new, see "Fiber"). */
 static void fiber_new(MV *dst, const MV *blk);
+static void ractor_new(MV *dst, const MV *blk);
 void mrbbc_hash_new_blk(MV *dst, const MV *cls, const MV *blk) {
   MV roots[2];
   MrbbcGCFrame frame;
   if (tag_of(cls) != MRBBC_CLS) mrbbc_no_method(cls, "new");
+  if (cls_of(cls) == builtin_cls(BC_RACTOR)) {
+    ractor_new(dst, blk);
+    return;
+  }
   if (cls_of(cls) == builtin_cls(BC_FIBER)) {
     fiber_new(dst, blk);
     return;
@@ -32315,7 +32443,7 @@ void mrbbc_new_blk(MV *dst, const MV *cls, const MV *blk) {
   if (c->is_module) mrbbc_no_method(cls, "new");
   if (c == builtin_cls(BC_CLASS) || c == builtin_cls(BC_MODULE))
     mrbbc_raise("NotImplementedError", "new with a block is not lowered for this receiver");
-  if (c == builtin_cls(BC_HASH) || c == builtin_cls(BC_FIBER) || c == builtin_cls(BC_ENUMERATOR)) {
+  if (c == builtin_cls(BC_HASH) || c == builtin_cls(BC_FIBER) || c == builtin_cls(BC_ENUMERATOR) || c == builtin_cls(BC_RACTOR)) {
     mrbbc_hash_new_blk(dst, cls, blk);
     return;
   }
@@ -40931,12 +41059,6 @@ static size_t pk_live = 0;            /* of those, the packed arrays' records (P
 static RT_TLS size_t gc_peak = 0;            /* the most bytes of objects at once (MRBBC_GC_STATS) */
 static RT_TLS size_t gc_total = 0;           /* every byte allocated (MRBBC_GC_STATS) */
 static RT_TLS long gc_runs = 0;              /* the collections (MRBBC_GC_STATS) */
-#if MRBBC_THREADS && MRBBC_GC_WALK && !MRBBC_RC_COUNTING && !MRBBC_GC_CONSERVATIVE && !MRBBC_GC_MMTK
-#define WORKERS_ON 1
-static int workers_live; /* the workers started and not joined yet (the starting thread's alone: starts and joins are its) */
-#else
-#define WORKERS_ON 0
-#endif
 static RT_TLS size_t gc_threshold = GC_MIN_THRESHOLD;
 static RT_TLS int gc_forced = 0;             /* the threshold is forced (MRBBC_GC_THRESHOLD, mrbbc_gc_set_threshold) */
 static RT_TLS int gc_busy = 0;               /* a collection is running */
@@ -44199,6 +44321,7 @@ void mrbbc_esc_bump(void) {
 /* v (owned by a frame that started at epoch e0) is dead: nothing refers to it but dead registers and argument vectors. Only
  * a plain instance with no singleton methods, extensions or freeze goes to the pool, once. */
 void mrbbc_obj_dead(const MV *v, long e0) {
+  if (world_held()) return; /* (a class's pool is one thread's: not used while a Ractor runs) */
 #ifdef MRBBC_NO_ESC_POOL
   (void)v;
   (void)e0;
@@ -44332,7 +44455,7 @@ static MObj *esc_pop(MClass *c, const SInitCell *cell) {
   (void)cell;
   return NULL;
 #else
-  if (!cell->rising) return NULL;
+  if (!cell->rising || world_held()) return NULL;
   while (c->esc_gen == gc_runs && c->esc_n > 0) {
     MObj *o = c->esc_pool[--c->esc_n];
     long i, set = 0;
@@ -44493,7 +44616,7 @@ static int new_stack(MV *dst, const MV *cls, const MV *args, long n, void *cellp
   if (cell->cls != c || cell->epoch != meth_epoch) sinit_fill(cell, c, n, table);
   if (cell->count < 0) return 0;
   /* the names in rising slots the record has (else the simple new, whose setiv orders them) */
-  if (!cell->rising || (cell->count > 0 && cell->slot[cell->count - 1] >= STK_SLOTS))
+  if (!cell->rising || (cell->count > 0 && cell->slot[cell->count - 1] >= STK_SLOTS) || world_held())
     return new_simple(dst, cls, args, n, cellp, table, fmask);
 #if !MRBBC_STABLE_LOOKUP
   e = stk_layout(o);
@@ -57074,6 +57197,11 @@ struct MrbbcWorker {
   size_t registered_n;
 };
 int mrbbc_workers_available(void) { return 1; }
+#ifndef MRBBC_WORKER_STACK
+#define MRBBC_WORKER_STACK ((size_t)16 << 20)
+#endif
+#define WORKER_STACK ((size_t)MRBBC_WORKER_STACK)
+#define WORKER_STATE ((size_t)64 << 20)
 
 typedef struct WorkerCall { MrbbcWorker *w; } WorkerCall;
 static void worker_body(void *data) {
@@ -57087,6 +57215,7 @@ static void *worker_main(void *arg) {
   MrbbcGCFrameFull frame;
   WorkerCall call;
   thread_state_init();
+  in_worker = 1;
   gc_threshold = (size_t)-1 / 2; /* (no collection is ever due: the allocation's fast path stays) */
   mrbbc_gc_enter((MrbbcGCFrame *)&frame, roots, 2);
   mrbbc_error_roots((MrbbcGCFrame *)&frame, &w->error, &w->error);
@@ -57126,13 +57255,29 @@ MrbbcWorker *mrbbc_worker_start(MrbbcWorkerFn fn, void *data) {
   w->data = data;
   w->result = nil_value();
   w->error.exception = nil_value();
+  if (workers_live == 0) {
+    /* the classes the runtime makes at their first use: made now, as no thread makes one while a worker runs */
+    int k;
+    for (k = 0; k < BC_COUNT; k++) (void)builtin_cls(k);
+    for (k = 0; k < (int)(sizeof sys_names / sizeof sys_names[0]); k++) (void)sys_class(sys_names[k]);
+  }
   workers_live++;
-  if (pthread_create(&w->thread, NULL, worker_main, w) != 0) {
+  /* The thread's own copy of the runtime's state (RT_TLS: the caches are megabytes) is cut from its stack's memory, so the
+   * stack is asked for by size: WORKER_STACK for the program, on top of room for that state. Untouched pages cost nothing. */
+  {
+    pthread_attr_t attr;
+    int rc;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, WORKER_STACK + WORKER_STATE);
+    rc = pthread_create(&w->thread, &attr, worker_main, w);
+    pthread_attr_destroy(&attr);
+    if (rc == 0) return w;
+  }
+  {
     workers_live--;
     free(w);
     mrbbc_raise("ThreadError", "can't create a worker thread");
   }
-  return w;
 }
 
 /* the worker's heap becomes the calling thread's */
@@ -57207,3 +57352,205 @@ int mrbbc_worker_join(MrbbcWorker *w, MV *ret, MrbbcCallError *error) {
 }
 #endif
 #endif
+
+/* Ractor: a block of the program on a worker thread ("Worker threads").
+ *
+ *   r = Ractor.new { ... }     the block starts on a thread of its own
+ *   Ractor.value_of(r)         waits for it: the block's value, or its error raised here; the same value at every call
+ *                              (CRuby's r.value: the lowering does not give the name `value` to the runtime)
+ *   Ractor.make_shareable(x)   x and what it refers to, frozen, and made ready for threads that only read: x
+ *   Ractor.shareable?(x)       whether that is so
+ *
+ * The block is no copy: it reads the variables of the frames it was made in (CRuby refuses such a block). What it reads
+ * there, and what it reaches through constants, must be shareable, and it must not assign those variables; neither is
+ * checked. What it may not do raises: define a class, a method or a constant, set a global variable, give a class an
+ * instance variable no object of it had. Until every Ractor's value is taken the starting thread is held to the same, and
+ * runs no collection. Without worker threads in the build, Ractor.new raises NotImplementedError. */
+static const char ractor_domain;
+typedef struct RactorRec {
+  MV blk;
+#if WORKERS_ON
+  MrbbcWorker *w;
+#endif
+  int done, failed;
+  char kind[MRBBC_ERROR_KIND_BYTES], message[MRBBC_ERROR_MESSAGE_BYTES];
+} RactorRec;
+#if WORKERS_ON
+static void ractor_release(void *data) { free(data); }
+#endif
+
+#define RACTOR_DEPTH 10000
+/* v, and every object it refers to, is frozen and ready to be read by several threads: a Hash has its index, an Array its
+ * Floats as objects, a String its count of ASCII bytes. make 0 only asks. */
+static int ractor_share(const MV *v, int make, int depth) {
+  long k;
+  if (depth > RACTOR_DEPTH) mrbbc_raise("ArgumentError", "an object too deep to share (or one that refers to itself)");
+  switch (tag_of(v)) {
+    case MRBBC_NIL: case MRBBC_FALSE: case MRBBC_TRUE: case MRBBC_INT: case MRBBC_SYM: case MRBBC_FLT: case MRBBC_BIG:
+    case MRBBC_CLS: case MRBBC_CPX: case MRBBC_TIME:
+      return 1;
+    case MRBBC_STR:
+      if (!make) return value_frozen(v);
+      freeze_object(v);
+      if (!world_held()) (void)str_ascii_only(str_of(v));
+      return 1;
+    case MRBBC_RANGE:
+      if (make) freeze_object(v);
+      return 1;
+    case MRBBC_ARY: {
+      MAry *a = ary_of(v);
+      if (!make && !value_frozen(v)) return 0;
+      if (make) {
+        if (HDR(a)->fitems) ary_flt_seen(a);
+        freeze_object(v);
+      } else if (HDR(a)->fitems) {
+        return 0;
+      }
+      for (k = 0; k < a->len; k++)
+        if (!ractor_share(&a->items[k], make, depth + 1)) return 0;
+      return 1;
+    }
+    case MRBBC_HASH: {
+      MHash *h = hash_of(v);
+      if (!make && !value_frozen(v)) return 0;
+      if (make) {
+        if (!value_frozen(v) || !world_held()) (void)hash_index_sync(h);
+        freeze_object(v);
+      }
+      for (k = 0; k < h->len; k++)
+        if (!ractor_share(&h->keys[k], make, depth + 1) || !ractor_share(&h->vals[k], make, depth + 1)) return 0;
+      return ractor_share(&h->dflt, make, depth + 1);
+    }
+    case MRBBC_OBJ: {
+      MObj *o = obj_of(v);
+      if (o->pk_ref) {
+        if (make) mrbbc_raise("ArgumentError", "can't make a packed record shareable");
+        return 0;
+      }
+      if (!make && !value_frozen(v)) return 0;
+      if (make) freeze_object(v);
+      for (k = 0; k < o->hi; k++)
+        if (!ractor_share(&o->slot[k].val, make, depth + 1)) return 0;
+      if (o->iv != NULL)
+        for (k = 0; k < o->iv->n; k++)
+          if (!ractor_share(&o->iv->e[k].val, make, depth + 1)) return 0;
+      return 1;
+    }
+    default:
+      if (make) mrbbc_raise("ArgumentError", "can't make this object shareable (a Proc, a Regexp, a MatchData or a host object)");
+      return 0;
+  }
+}
+
+static void ractor_class_check(const MV *recv, const char *name) {
+  if (tag_of(recv) != MRBBC_CLS || cls_of(recv) != builtin_cls(BC_RACTOR)) no_method(name, recv);
+}
+void mrbbc_ractor_make_shareable(MV *dst, const MV *recv, const MV *v) {
+  MV kept = *v;
+  ractor_class_check(recv, "make_shareable");
+  (void)ractor_share(&kept, 1, 0);
+  rc_fput(dst, kept);
+}
+void mrbbc_ractor_shareable(MV *dst, const MV *recv, const MV *v) {
+  MV kept = *v;
+  ractor_class_check(recv, "shareable?");
+  rc_fput(dst, bool_value(ractor_share(&kept, 0, 0)));
+}
+
+static RactorRec *ractor_of(const MV *v) {
+  if (tag_of(v) == MRBBC_OBJ && obj_of(v)->cls == builtin_cls(BC_RACTOR)) {
+    MV rec;
+    mrbbc_getiv(&rec, v, "ractor");
+    return mrbbc_foreign_data(&rec, &ractor_domain);
+  }
+  return NULL;
+}
+
+#if WORKERS_ON
+/* the worker: the block's value (as a fiber's body takes it) */
+static void ractor_run(MV *ret, void *data) {
+  RactorRec *rec = data;
+  MV roots[3];
+  MrbbcGCFrame frame;
+  mrbbc_gc_enter(&frame, roots, 3);
+  rc_fput(&roots[0], rec->blk);
+  mrbbc_yield(&roots[1], &roots[0], &roots[2], 0);
+  if (unwind_pending) {
+    int brk = unwind_break;
+    unwind_pending = unwind_break = 0;
+    unwind_value = nil_value();
+    mrbbc_raise("LocalJumpError", brk ? "break from proc-closure" : "unexpected return");
+  }
+  *ret = roots[1];
+  mrbbc_gc_leave(&frame);
+}
+#endif
+
+static void ractor_new(MV *dst, const MV *blk) {
+#if WORKERS_ON
+  MV roots[3];
+  MrbbcGCFrame frame;
+  RactorRec *rec;
+  if (tag_of(blk) != MRBBC_BLK) mrbbc_raise("ArgumentError", "must be called with a block");
+  if (in_worker) mrbbc_raise("RuntimeError", "a Ractor can't start a Ractor");
+  mrbbc_gc_enter(&frame, roots, 3);
+  rc_fput(&roots[0], *blk);
+  rec = calloc(1, sizeof *rec);
+  if (rec == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+  rec->blk = roots[0];
+  mrbbc_foreign_new(&roots[1], &ractor_domain, rec, ractor_release);
+  set_obj(&roots[2], MRBBC_OBJ, obj_new(builtin_cls(BC_RACTOR)));
+  mrbbc_setiv(&roots[2], "ractor", &roots[1]);
+  mrbbc_setiv(&roots[2], "block", &roots[0]);
+  {
+    /* (every variable a Ractor will have, now: its class learns no name while one runs) */
+    const MV none = nil_value();
+    mrbbc_setiv(&roots[2], "value", &none);
+    mrbbc_setiv(&roots[2], "error", &none);
+  }
+  rec->w = mrbbc_worker_start(ractor_run, rec);
+  rc_fput(dst, roots[2]);
+  mrbbc_gc_leave(&frame);
+#else
+  (void)dst; (void)blk;
+  mrbbc_raise("NotImplementedError", "Ractor needs a runtime with worker threads (MRBBC_THREADS=1, the 8-byte layout)");
+#endif
+}
+
+/* Ractor.value_of(r) */
+void mrbbc_ractor_value_of(MV *dst, const MV *recv, const MV *r) {
+  RactorRec *rec;
+  MV roots[3];
+  MrbbcGCFrameFull frame;
+  MrbbcCallError error;
+  ractor_class_check(recv, "value_of");
+  rec = ractor_of(r);
+  if (rec == NULL) mrbbc_raise("TypeError", "not a Ractor");
+  mrbbc_gc_enter((MrbbcGCFrame *)&frame, roots, 3);
+  mrbbc_error_roots((MrbbcGCFrame *)&frame, &error, &error);
+  rc_fput(&roots[0], *r);
+#if WORKERS_ON
+  if (!rec->done) {
+    MrbbcWorker *w = rec->w;
+    rec->w = NULL;
+    rec->failed = !mrbbc_worker_join(w, &roots[1], &error);
+    rec->done = 1;
+    if (rec->failed) {
+      memcpy(rec->kind, error.kind, sizeof rec->kind);
+      memcpy(rec->message, error.message, sizeof rec->message);
+      mrbbc_setiv(&roots[0], "error", &error.exception);
+    } else {
+      mrbbc_setiv(&roots[0], "value", &roots[1]);
+    }
+  }
+#endif
+  if (rec->failed) {
+    memcpy(error.kind, rec->kind, sizeof error.kind);
+    memcpy(error.message, rec->message, sizeof error.message);
+    mrbbc_getiv(&error.exception, &roots[0], "error");
+    mrbbc_reraise(&error);
+  }
+  mrbbc_getiv(&roots[1], &roots[0], "value");
+  rc_fput(dst, roots[1]);
+  mrbbc_gc_leave((MrbbcGCFrame *)&frame);
+}
