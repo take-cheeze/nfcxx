@@ -277,7 +277,12 @@ static void qualified_auto(a_variable_ptr v) {
     was = std::string("auto *") + (east ? "const " : "") + written;
     now = "const " + was;
   } else if (reference) {
-    if (constant || !pointee_const || skip_typerefs(to)->kind == tk_pointer) return;
+    if (constant || !pointee_const) return;
+    /* Only `const` to add, which llvm-qualified-auto leaves by default. */
+    const a_boolean mine = edg_tidy_option_exact(check, "AddConstToQualified", TRUE);
+    const a_boolean theirs = edg_tidy_option_exact("llvm-qualified-auto", "AddConstToQualified", FALSE);
+    if (!mine && !theirs) return;
+    check = tidy_split_name(check, mine, "llvm-qualified-auto", theirs);
     was = "auto &" + written;
     now = "const auto &" + written;
   } else {

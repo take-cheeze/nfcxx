@@ -48,3 +48,43 @@ void g(int a, int b, int* p) {
 REAL_EOF
 real_case readability-avoid-nested-conditional-operator "$TMP/real/nested_cond_first.cc" \
   "7:19 7:20 8:12 9:16 9:21"
+
+echo "=== real: qualified_auto_llvm ==="
+cat > "$TMP/real/qualified_auto_llvm.cc" <<'REAL_EOF'
+#include <vector>
+void f() {
+  const std::vector<int> w; const std::vector<int*> v; const std::vector<const int*> u;
+  for (auto& m : w) {}
+  for (auto& p : v) {}
+  for (auto p : v) {}
+  for (auto p : u) {}
+  for (auto& p : u) {}
+  const int x = 0;
+  auto& r = x;
+  auto* q = &x;
+  auto s = &x;
+  auto&& t = x;
+}
+REAL_EOF
+real_case llvm-qualified-auto "$TMP/real/qualified_auto_llvm.cc" \
+  "6:8 7:8 12:3"
+
+echo "=== real: qualified_auto_ref_to_pointer ==="
+cat > "$TMP/real/qualified_auto_ref_to_pointer.cc" <<'REAL_EOF'
+#include <vector>
+void f() {
+  const std::vector<int> w; const std::vector<int*> v; const std::vector<const int*> u;
+  for (auto& m : w) {}
+  for (auto& p : v) {}
+  for (auto p : v) {}
+  for (auto p : u) {}
+  for (auto& p : u) {}
+  const int x = 0;
+  auto& r = x;
+  auto* q = &x;
+  auto s = &x;
+  auto&& t = x;
+}
+REAL_EOF
+real_case readability-qualified-auto "$TMP/real/qualified_auto_ref_to_pointer.cc" \
+  "4:8 5:8 6:8 7:8 8:8 10:3 11:3 12:3"
