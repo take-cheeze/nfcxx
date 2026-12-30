@@ -1,8 +1,11 @@
 #include "fixes.h"
+#include "include_block.h"
 
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <set>
+#include <unordered_set>
 
 namespace edgtidy {
 namespace {
@@ -79,6 +82,8 @@ struct Source {
 
   /* Offsets of the casts reported, so an inner one is known to be a cast. */
   std::vector<size_t> casts;
+  IncludeBlock block;
+  mutable std::set<std::string> includes; /* added by a fix already */
   bool known_cast(size_t i) const { return std::binary_search(casts.begin(), casts.end(), begin(i)) && close(i) != npos; }
 
   /* The last token of the unary expression starting at `i`. */
@@ -1291,6 +1296,55 @@ void concise_directive(const SourceBuffer &buf, Diagnostic &d) {
   d.fixes.push_back({at, end - at, (negated ? "ifndef " : "ifdef ") + text.substr(a, b - a)});
 }
 
+/* `std::find(v.begin(), v.end(), x)` -> `boost::range::find(v, x)`, and the
+   header that declares it. */
+void boost_ranges(const Source &s, size_t i, const Diagnostic &, Fixes &out) {
+  if (!s.is(i, "std") || !s.is(i + 1, "::") || !s.is(i + 3, "(")) return;
+  const std::string &name = s.text(i + 2);
+  const size_t close = s.close(i + 3);
+  if (close == npos) return;
+  /* The first two arguments: `x.begin()` or `std::begin(x)`, and the end of the same. */
+  auto argument = [&](size_t from, size_t &to) {
+    for (to = from; to < close && !s.is(to, ","); ++to) {
+      if (s.is(to, "(") || s.is(to, "[") || s.is(to, "{")) to = s.close(to);
+      if (to == npos) return false;
+    }
+    return to > from;
+  };
+  auto range_of = [&](size_t from, size_t to, const char *which) -> std::string {
+    const std::string plain = which, constant = "c" + plain;
+    if (s.is(to - 1, ")") && s.is(to - 2, "(") && (s.text(to - 3) == plain || s.text(to - 3) == constant) &&
+        (s.is(to - 4, ".") || s.is(to - 4, "->")) && to >= from + 5) {
+      return s.is(to - 4, "->") ? "*" + s.slice(from, to - 5) : s.slice(from, to - 5);
+    }
+    if (s.is(to - 1, ")") && s.is(from, "std") && (s.text(from + 2) == plain || s.text(from + 2) == constant) &&
+        s.is(from + 3, "(") && to >= from + 6) {
+      return s.slice(from + 4, to - 2);
+    }
+    return std::string();
+  };
+  size_t first = 0, second = 0;
+  if (!argument(i + 4, first) || !s.is(first, ",") || !argument(first + 1, second)) return;
+  const std::string range = range_of(i + 4, first, "begin");
+  if (range.empty() || range != range_of(first + 1, second, "end")) return;
+  static const std::unordered_set<std::string> cxx11 = {
+      "all_of",     "any_of",          "none_of",       "one_of",         "iota",           "copy_if",
+      "find_if_not", "is_sorted",      "is_sorted_until", "is_partitioned", "is_permutation", "partition_copy",
+      "partition_point", "copy_n"};
+  static const std::unordered_set<std::string> numeric = {"accumulate", "partial_sum", "adjacent_difference",
+                                                          "inner_product"};
+  std::string space = "boost::range::", header = "boost/range/algorithm/" + name + ".hpp";
+  if (cxx11.count(name)) space = "boost::algorithm::", header = "boost/algorithm/cxx11/" + name + ".hpp";
+  if (numeric.count(name)) space = "boost::", header = "boost/range/numeric.hpp";
+  if (name.size() > 5 && name.compare(name.size() - 5, 5, "_heap") == 0) header = "boost/range/algorithm/heap_algorithm.hpp";
+  if (s.includes.insert(header).second) {
+    const auto at = s.block.inserted("<" + header + ">");
+    out.push_back({at.first, 0, at.second});
+  }
+  out.push_back({s.begin(i), s.end(i + 2) - s.begin(i), space + name});
+  out.push_back({s.begin(i + 4), s.end(second - 1) - s.begin(i + 4), range});
+}
+
 struct Rule {
   const char *check;
   void (*make)(const Source &, size_t, const Diagnostic &, Fixes &);
@@ -1320,6 +1374,7 @@ const Rule rules[] = {
     {"readability-math-missing-parentheses", math_parentheses},
     {"readability-qualified-auto", qualified_auto},
     {"readability-simplify-boolean-expr", simplify_boolean},
+    {"boost-use-ranges", boost_ranges},
     {"readability-redundant-lambda-parameter-list", lambda_parameters},
     {"readability-static-definition-in-anonymous-namespace", anonymous_static},
     {"cppcoreguidelines-pro-type-static-cast-downcast", dynamic_downcast},
@@ -1335,7 +1390,7 @@ bool wants_synthesized_fix(const std::string &check) {
 }
 
 void synthesize_fixes(const SourceBuffer &buf, const std::vector<Tok> &code, std::vector<Diagnostic> &diags) {
-  Source s{buf, code, code.size(), {}};
+  Source s{buf, code, code.size(), {}, IncludeBlock(buf.path, buf.text), {}};
   for (const Diagnostic &d : diags) {
     if (d.check == "google-readability-casting") s.casts.push_back(buf.offset_of(d.line, d.col));
   }

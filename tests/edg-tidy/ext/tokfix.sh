@@ -788,3 +788,30 @@ using Lock = std::scoped_lock<std::mutex>;
   auto* d = dynamic_cast<a::b::D*>(p);
 SRC
 )"
+
+# --fix of boost-use-ranges: the range call and its header.
+cat > "$TMP/tokfix_boost.cc" <<'SRC'
+#include <algorithm>
+#include <numeric>
+#include <vector>
+struct S { std::vector<int> v; };
+void f(std::vector<int> &v, S *p, int x) {
+  auto a = std::find(v.begin(), v.end(), x);
+  std::sort(p->v.begin(), p->v.end());
+  bool b = std::any_of(v.cbegin(), v.cend(), [](int l) { return l > 0; });
+  int t = std::accumulate(v.begin(), v.end(), 0);
+}
+SRC
+cp "$TMP/tokfix_boost.cc" "$TMP/tokfix_boost_fixed.cc"
+"$BIN" --semantic --fix --checks='-*,boost-use-ranges' "$TMP/tokfix_boost_fixed.cc" -- -std=c++17 >/dev/null 2>&1 || true
+assert_eq "boost range calls" "$(sed 's/^  //' "$TMP/tokfix_boost_fixed.cc" | grep 'boost')" "$(cat <<'SRC'
+#include <boost/range/algorithm/find.hpp>
+#include <boost/range/algorithm/sort.hpp>
+#include <boost/algorithm/cxx11/any_of.hpp>
+#include <boost/range/numeric.hpp>
+auto a = boost::range::find(v, x);
+boost::range::sort(p->v);
+bool b = boost::algorithm::any_of(v, [](int l) { return l > 0; });
+int t = boost::accumulate(v, 0);
+SRC
+)"
