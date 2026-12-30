@@ -3135,7 +3135,11 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
       if (g_flow.on && f.count(a) == 0 && ty_is_inst(self_kind) && in.args.at(1) < irep.syms.size()) {
         const int k = flow_ivar((self_kind - kTyObj) / 2, sym_at(irep, in.args.at(1), in.pc));
         // (initialize reads it before it is set, too)
-        if (k != kTyNone) f[a] = g_flow.init.count(&irep) != 0 ? ty_maybe(k) : k;
+        // (a body an initialize runs reads nil until the variable is set: INIT_HELPERS knows where it is)
+        bool unset = g_flow.init.count(&irep) != 0;
+        if (const auto walked = g_flow.init_read.find(&irep); unset && walked != g_flow.init_read.end())
+          unset = walked->second.count(in.pc) != 0;
+        if (k != kTyNone) f[a] = unset ? ty_maybe(k) : k;
       }
     } else if (in.op == mrb::OP_STRING || in.op == mrb::OP_FSTRING) {
       f[a] = kTyStr;
@@ -4739,6 +4743,8 @@ void class_pools_prepare(Shared &sh, const mrb::Irep &root) {
       const int cid = (g_self_fact.at(init) - kTyObj) / 2;
       const std::string &scope = g_fact_classes.at(static_cast<std::size_t>(cid));
       if (has_subclass.count(scope) != 0 || g_class_chain.count(scope) == 0) continue;
+      // (a store that a rescue or an ensure of the body may skip is not assured)
+      if (!init->catches.empty()) continue;
       std::set<std::string> seen_get;
       for (const mrb::Insn &in : decode_lowered(*init)) {
         if (in.op == mrb::OP_ENTER || in.op == mrb::OP_NOP || in.op == mrb::OP_MOVE || in.op == mrb::OP_LOADNIL ||

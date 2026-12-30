@@ -1623,6 +1623,25 @@ It is right only while the program's own code is all that calls its methods and 
   no native, other image or `Marshal.load` makes or changes. `--type-flow-apart=SCOPE` names the program's other modules whose code
   never holds an object of those. The lowerer cannot check the last two. A wrong one is a miscompile.
 
+`INIT_HELPERS` decides "every `initialize` sets it before self can be read". The walk (`flow_assured`) follows the jumps of
+the body, so a variable counts when every path to a return has stored it, and three things that hold self without handing it
+on:
+
+- a call on self to the one method the object can have by the name (a method of a class on the chain that no subclass,
+  module or singleton has another of, called with plain arguments): the callee's body is walked with the arguments the call
+  passes when they are literals (`true`, `false`, `nil`, a Symbol, a `key: literal` Hash), so `opt.fetch(:key, default)` of
+  such a Hash has its value and a jump on it goes one way (`reset(mapping: false)` skips the arm that hands self on);
+- a block given at once to a builtin that runs it before it returns, on a literal Array, Hash, Range or Integer
+  (`0x20.times { ... }`), when the block's body has no self as a value, no call on self, no closure and no `return`;
+- `eval` of a String, which raises (`mrbbc_eval_string`): the path ends there.
+
+Anything else that holds self ends the count (a `self` value, any other call on self, a kept block, `super`, which first adds
+what the superclass's `initialize` sets): what is stored after it is not counted. Nothing is counted from a body with a
+`rescue` or an `ensure` (a store may be skipped), from a walk that meets a recursion, or from above when a module has an
+`initialize` (it may be the one `super` runs). A body the walk covers (an `initialize`, a helper, a block run at once) may run
+before the variable is set, so a read there is nil-or-kind unless every path of every walk to it has stored the variable
+(`g_flow.init_read`). `MRBBC_FLOW_INIT=Class` says where self escapes in that class's `initialize`.
+
 With `--type-flow-in`, a note says why there is no type flow. `--no-type-flow` turns it off, and `--report-facts` lists the kinds.
 
 What a kind covers:

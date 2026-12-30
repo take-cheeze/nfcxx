@@ -1612,7 +1612,9 @@ struct TypeFlow {
   std::map<const mrb::Irep *, std::vector<int>> params;        // a method body -> its required parameters' kinds
   std::map<const mrb::Irep *, std::map<std::string, int>> kw;  // a method body -> its keyword parameters' kinds, as calls give them
   std::map<const mrb::Irep *, int> block_self;                 // a block of an instance method -> its self
-  std::set<const mrb::Irep *> init;                            // the initialize bodies and their blocks
+  std::set<const mrb::Irep *> init;                            // the initialize bodies, the methods they call on self, their blocks
+  // INIT_HELPERS: a body of init whose reads the walk followed -> the pcs of the GETIVs that may read nil (flow_assured)
+  std::map<const mrb::Irep *, std::set<std::size_t>> init_read;
   std::map<int, int> ret;                                      // a method number -> its result's kind
   std::map<std::string, std::map<int, int>> writes;            // an ivar -> (class id -> what its methods store there)
   std::set<std::string> ivar_none;                             // the ivars that code without a known self stores
