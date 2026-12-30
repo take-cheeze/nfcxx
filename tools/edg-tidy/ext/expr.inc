@@ -277,7 +277,12 @@ static void qualified_auto(a_variable_ptr v) {
     was = std::string("auto *") + (east ? "const " : "") + written;
     now = "const " + was;
   } else if (reference) {
-    if (constant || !pointee_const || skip_typerefs(to)->kind == tk_pointer) return;
+    if (constant || !pointee_const) return;
+    /* Only `const` to add, which llvm-qualified-auto leaves by default. */
+    const a_boolean mine = edg_tidy_option_exact(check, "AddConstToQualified", TRUE);
+    const a_boolean theirs = edg_tidy_option_exact("llvm-qualified-auto", "AddConstToQualified", FALSE);
+    if (!mine && !theirs) return;
+    check = tidy_split_name(check, mine, "llvm-qualified-auto", theirs);
     was = "auto &" + written;
     now = "const auto &" + written;
   } else {
@@ -371,6 +376,11 @@ static bool signed_type(a_type_ptr t) {
 static an_expr_node_ptr written_operand(an_expr_node_ptr e) {
   while (e != NULL && e->expr_range.start.seq == 0 && e->kind == enk_operation) {
     an_expr_node_ptr in = e->variant.operation.operands;
+    /* A member named without `this->` starts at its name. */
+    if (e->variant.operation.kind == eok_points_to_field && e->position.seq != 0 && in != NULL &&
+        in->expr_range.start.seq == 0) {
+      break;
+    }
     e = a1::is_call(e) && in != NULL ? in->next : in;
   }
   return e;
@@ -392,7 +402,7 @@ static void signed_bitwise(an_expr_node_ptr e) {
     if (w == NULL || !signed_type(w->type)) continue;
     an_expr_node_ptr spelled = written_operand(w);
     if (spelled == NULL) return;
-    const a_source_position at = a1::begin_of(spelled);
+    const a_source_position at = spelled->expr_range.start.seq == 0 ? spelled->position : a1::begin_of(spelled);
     if (system_macro(at, w)) return;
     a1::report(&at, "hicpp-signed-bitwise",
                unary ? "use of a signed integer operand with a unary bitwise operator"

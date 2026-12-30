@@ -1313,10 +1313,15 @@ static void tidy_report(a_source_position *pos, const char *check, const char *m
 /* The array size every arm of a (nested) conditional's literals has, else 0. */
 static a_targ_size_t tidy_literal_size(an_expr_node_ptr e) {
   e = tidy_as_written(e);
+  if (e != NULL && e->kind == enk_constant && e->variant.constant.ptr != NULL && e->variant.constant.ptr->expr != NULL &&
+      e->variant.constant.ptr->expr->kind == enk_operation) {
+    e = e->variant.constant.ptr->expr;
+  }
   if (e == NULL || e->kind != enk_operation) return 0;
   an_expr_node_ptr o = e->variant.operation.operands;
   if (e->variant.operation.kind == eok_array_to_pointer) {
-    return o != NULL && o->kind == enk_constant ? skip_typerefs(o->type)->size : 0;
+    /* A literal, or a named array of one size in both arms. */
+    return o != NULL && (o->kind == enk_constant || o->kind == enk_variable) ? skip_typerefs(o->type)->size : 0;
   }
   if (e->variant.operation.kind != eok_question || o == NULL || o->next == NULL || o->next->next == NULL) return 0;
   const a_targ_size_t a = tidy_literal_size(o->next);
@@ -1338,6 +1343,13 @@ static void tidy_report_decay(an_expr_node_ptr o) {
                     "do not implicitly decay an array into a pointer; consider using gsl::array_view or an explicit cast instead");
         break;
       }
+    }
+  }
+  /* A static array's decay is folded into its address, which keeps it. */
+  if (w != NULL && w->kind == enk_constant && w->variant.constant.ptr != NULL && w->expr_range.start.seq != 0) {
+    an_expr_node_ptr folded = w->variant.constant.ptr->expr;
+    if (folded != NULL && folded->kind == enk_operation && folded->variant.operation.kind == eok_array_to_pointer) {
+      w = folded;
     }
   }
   if (w != NULL && w->kind == enk_operation && w->variant.operation.kind == eok_array_to_pointer &&
@@ -1699,6 +1711,8 @@ static void tidy_check_wave6_operation(an_expr_node_ptr expr) {
      anything yet. */
   if ((op == eok_dot_static || op == eok_points_to_static) && ops != NULL && ops->next != NULL &&
       (ops->next->kind == enk_variable ||
+       (ops->next->kind == enk_constant && ops->next->variant.constant.ptr != NULL &&
+        ops->next->variant.constant.ptr->kind != ck_template_param) ||
        (ops->next->kind == enk_routine && ops->next->variant.routine.ptr != NULL)) &&
       ops->type != NULL && skip_typerefs(ops->type)->kind != tk_template_param) {
     /* At the object; a call's expression starts at the member name. */
@@ -3846,6 +3860,65 @@ static void tidy_check_value_params(a_routine_ptr rout, a_type_ptr owner, a_scop
 
 /* performance-unnecessary-copy-initialization: `T copy = returns_const_ref();`
    where the copy is only read. */
+/* Whether clang-tidy trusts what this call's returned reference points into to
+   outlive the copy: a free or static function without arguments, or a method
+   of a variable (not of a member, an element or a temporary) that binds no
+   temporary to a parameter. */
+static a_boolean tidy_copy_source_is_stable(an_expr_node_ptr call) {
+  an_expr_node_ptr f = call->variant.operation.operands;
+  a_routine_ptr r = f->variant.routine.ptr;
+  a_type_ptr rt = skip_typerefs(r->type);
+  an_expr_node_ptr args = f->next;
+  const a_boolean method = rt->variant.routine.extra_info->this_class != NULL;
+  if (!method) return args == NULL;
+  if (args == NULL) return FALSE;
+  an_expr_node_ptr object = args;
+  args = args->next;
+  for (a_param_type_ptr p = rt->variant.routine.extra_info->param_type_list; p != NULL && args != NULL;
+       p = p->next, args = args->next) {
+    a_type_ptr pt = skip_typerefs(p->type);
+    if (pt->kind != tk_pointer || !pt->variant.pointer.is_reference) continue;
+    /* What is not an lvalue is a temporary that the result may point into. */
+    an_expr_node_ptr a = args;
+    while (a != NULL && a->kind == enk_operation &&
+           (a->variant.operation.kind == eok_reference_to || tidy_is_conversion(a->variant.operation.kind))) {
+      a = a->variant.operation.operands;
+    }
+    if (a != NULL && (a->kind == enk_temp_init || (a->kind == enk_constant && !a->is_lvalue))) return FALSE;
+  }
+  for (int depth = 0; object != NULL && depth < 8; ++depth) {
+    if (object->kind == enk_variable) {
+      /* A reference is as good as what it was bound to. */
+      a_variable_ptr v = object->variant.variable.ptr;
+      if (v->is_this_parameter) return FALSE;
+      a_type_ptr vt = skip_typerefs(v->type);
+      if (vt->kind != tk_pointer || !vt->variant.pointer.is_reference || v->is_parameter ||
+          v->init_kind != initk_dynamic || v->initializer.dynamic == NULL ||
+          v->initializer.dynamic->kind != dik_expression) {
+        return TRUE;
+      }
+      an_expr_node_ptr init = v->initializer.dynamic->variant.expression;
+      while (init != NULL && init->kind == enk_operation &&
+             (tidy_is_conversion(init->variant.operation.kind) || init->variant.operation.kind == eok_reference_to)) {
+        init = init->variant.operation.operands;
+      }
+      if (init != NULL && init->kind == enk_operation &&
+          (init->variant.operation.kind == eok_dot_field || init->variant.operation.kind == eok_points_to_field)) {
+        return FALSE;
+      }
+      return TRUE;
+    }
+    if (object->kind != enk_operation) return FALSE;
+    const an_expr_operator_kind op = object->variant.operation.kind;
+    if (op != eok_indirect && op != eok_reference_to && op != eok_ref_indirect && op != eok_address_of &&
+        !tidy_is_conversion(op)) {
+      return FALSE;
+    }
+    object = object->variant.operation.operands;
+  }
+  return FALSE;
+}
+
 static void tidy_check_copies(const TidyMutation &m) {
   for (a_variable_ptr v : m.declared) {
     if (v == NULL || v->compiler_generated || v->is_parameter || v->storage_class == sc_static ||
@@ -3880,7 +3953,7 @@ static void tidy_check_copies(const TidyMutation &m) {
     }
     a_type_ptr ret = skip_typerefs(skip_typerefs(f->variant.routine.ptr->type)->variant.routine.return_type);
     if (ret->kind != tk_pointer || !ret->variant.pointer.is_reference || ret->variant.pointer.is_rvalue_reference ||
-        !TidyMutation::const_target(ret)) {
+        !TidyMutation::const_target(ret) || !tidy_copy_source_is_stable(e)) {
       continue;
     }
     const char *name = tidy_name(&v->source_corresp);
