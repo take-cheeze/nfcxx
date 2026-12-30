@@ -1107,12 +1107,15 @@ static void lib_expr(an_expr_node_ptr expr) {
 
 /* The functions a local's constant initializer names, which no expression
    holds: `void (*f)() = run;`.  tier2 moves each from the variable to the name. */
-static void lib_constant_callees(a_variable_ptr v, a_constant_ptr c, int depth) {
+static void lib_constant_callees(a_variable_ptr v, a_constant_ptr c, int depth,
+                                 std::map<std::string, int> *seen) {
+  std::map<std::string, int> first;
+  if (seen == NULL) seen = &first;
   if (c == NULL || depth > 8) return;
   a_routine_ptr r = NULL;
   if (c->kind == ck_aggregate) {
     for (a_constant_ptr e = c->variant.aggregate.first_constant; e != NULL; e = e->next) {
-      lib_constant_callees(v, e, depth + 1);
+      lib_constant_callees(v, e, depth + 1, seen);
     }
   } else if (c->kind == ck_address && c->variant.address.kind == abk_routine) {
     r = c->variant.address.variant.routine;
@@ -1129,7 +1132,7 @@ static void lib_constant_callees(a_variable_ptr v, a_constant_ptr c, int depth) 
   lib_report(v->source_corresp.decl_position, "llvmlibc-callee-namespace",
              std::string("'") + n +
                  "' must resolve to a function declared within the namespace defined by the 'LIBC_NAMESPACE' macro",
-             "funcref");
+             "funcref " + std::to_string((*seen)[n]++));
 }
 
 static void lib_statement(a_statement_ptr s) {
@@ -1137,7 +1140,7 @@ static void lib_statement(a_statement_ptr s) {
     for (an_il_entity_list_entry_ptr en = s->variant.decl.entities; en != NULL; en = en->next) {
       if (en->entity.kind != iek_variable || en->entity.ptr == NULL) continue;
       a_variable_ptr v = (a_variable_ptr)en->entity.ptr;
-      if (v->init_kind == initk_static) lib_constant_callees(v, v->initializer.constant, 0);
+      if (v->init_kind == initk_static) lib_constant_callees(v, v->initializer.constant, 0, NULL);
     }
   }
   if (s->kind == stmk_range_based_for && !s->compiler_generated) lib_range_for_namespace(s);
@@ -1152,7 +1155,7 @@ static void lib_statement(a_statement_ptr s) {
     a_dynamic_init_ptr di = s->variant.dynamic_init;
     lib_id_init(di->variable, di, NULL);
     if (di->variable != NULL && (di->kind == dik_constant || di->kind == dik_nonconstant_aggregate)) {
-      lib_constant_callees(di->variable, di->variant.constant.ptr, 0);
+      lib_constant_callees(di->variable, di->variant.constant.ptr, 0, NULL);
     }
     if (di->variable != NULL && !di->variable->compiler_generated) {
       lib_default_ctor(di, di->variable->source_corresp.decl_position);
@@ -1188,6 +1191,7 @@ static void lib_scope(a_scope_ptr scope) {
     if (v->init_kind == initk_dynamic) {
       lib_default_ctor(v->initializer.dynamic, v->source_corresp.decl_position);
     }
+    if (v->init_kind == initk_static) lib_constant_callees(v, v->initializer.constant, 0, NULL);
   }
   if (scope->kind != sck_file) return;
   g_lib_linkage_blocks.clear();
@@ -1402,6 +1406,20 @@ static void lib_member_use(an_expr_node_ptr e) {
   }
 }
 
+/* A local static's constant initializer is kept on the function's or block's
+   scope, not on the variable. */
+static void lib_local_statics(a_scope_ptr scope) {
+  if (scope == NULL) return;
+  for (a_local_static_variable_init_ptr i = scope->local_static_variable_inits; i != NULL; i = i->next) {
+    if (i->init_kind == initk_static && i->variable != NULL && !i->variable->compiler_generated) {
+      lib_constant_callees(i->variable, i->initializer.constant, 0, NULL);
+    }
+  }
+  for (a_scope_ptr s = scope->scopes; s != NULL; s = s->next) {
+    if (s->kind == sck_block) lib_local_statics(s);
+  }
+}
+
 static RegisterSem lib_reg([] {
   SemExtension e;
   e.expr = [](an_expr_node_ptr x) {
@@ -1412,6 +1430,9 @@ static RegisterSem lib_reg([] {
   e.routine = [](a_routine_ptr r, a_type_ptr owner) {
     lib_routine(r, owner);
     lib_default_members(r);
+    if (!r->compiler_generated && r->defined && r->function_def_number != NULL_function_def_number) {
+      lib_local_statics(scope_for_routine_or_null(r));
+    }
   };
   e.type = lib_type;
   e.scope = lib_scope;

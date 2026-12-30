@@ -340,14 +340,15 @@ bool post(const SourceBuffer &buf, size_t at, const char *entity, Diagnostic &d)
     }
     return true;
   }
-  if (c == "llvmlibc-callee-namespace" && e == "funcref") {
+  if (c == "llvmlibc-callee-namespace" && e.compare(0, 8, "funcref ") == 0) {
     /* From the variable's name to the function's, after its `=` or `{`. */
     const size_t quote = d.message.find('\'', 1);
     const std::string name = d.message.substr(1, quote - 1);
+    int skip = atoi(e.c_str() + 8);
     for (size_t i = buf.text.find_first_of("={", at); i != std::string::npos;
          i = buf.text.find(name, i + 1)) {
       if (buf.text.compare(i, name.size(), name) == 0 && !ident_char(buf.text[i - 1]) &&
-          (i + name.size() >= buf.text.size() || !ident_char(buf.text[i + name.size()]))) {
+          (i + name.size() >= buf.text.size() || !ident_char(buf.text[i + name.size()])) && skip-- == 0) {
         /* A qualified name starts at its first part. */
         while (i > 0 && (ident_char(buf.text[i - 1]) || buf.text[i - 1] == ':')) --i;
         move_to(buf, i, d);
