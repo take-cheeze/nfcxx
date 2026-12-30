@@ -4562,13 +4562,40 @@ microcontroller), linked into the class's lists in place instead of being built 
     as the call of each count the splat may have, each classified as the call written with its arguments
     (`const_rom_strings_splat_first.rb`: one constant static, two not), and a send of a computed name answers no by
     itself.
+  - `CORE_ARITY`, `NAMED_BLK`: a builtin called with a count of arguments it does not take, where the count is known
+    only when the call runs (a splat, a send of a computed name), is mruby's ArgumentError: `mrbbc_send_fail_n` and
+    `mrbbc_send_fail_dyn_n` take the count, and `mrbbc_core_arity.inc` (written by `scripts/mrbbc-core-arity.rb`, which
+    asks the pinned mruby each method with 0 to 16 arguments) has the counts of each core method. A send of a computed
+    name with a block and arguments runs the builtin (`core_named_blk`: the iterations with an argument, inject, sub and
+    gsub, a Hash's fetch, delete and merge). Neither adds a call of the program (`splat_builtin_arity.rb`,
+    `named_send_block.rb`).
+  - `Hash#value?` and `has_value?` ask the argument (`arg == value`, as the pinned mruby does; `key`, `include?`, `index`,
+    `count` and `delete` ask the element). An object of the program given to them gets the Hash's values as arguments
+    (`const_rom_strings_value_eq.rb`: the constants asked so are the heap's; `hash_value_operand.rb` is the order).
+  - `EQL_OWN`: `Array#eql?` and `Hash#eql?` ask an element of a program class its `eql?` alone (no `hash`, as mruby and
+    CRuby do: `ary_eql_own.rb`). A Hash's key lookup and `uniq` still ask `hash` first and then `eql?` at any size, as
+    CRuby does (`eql_hash_keys.rb`); the pinned mruby asks only `eql?` up to its small-table size.
+  - `intersection` and `union` with several arguments ask in the pinned mruby's order (`ary_set_ops_multi.rb`).
+  - A program's `to_s` on a core class, where a builtin makes a String of a value (an interpolation, `join`): nil, true
+    and false are sent `to_s` once the program defines one for their class (`bool_to_s_overridden`, one word tested per
+    append); an Integer and a Symbol are not, as in mruby's `mrb_obj_as_string` (`to_s_core_own.rb`). The program's
+    method gets the receiver alone, so the taint needs nothing new for it.
+  - Not dispatched, and different from mruby: a program's `String#<=>` is called by `<=>` and by a block that calls it,
+    and not by `max`, `min`, `sort`, `minmax`, `between?` or `<` of Strings (mruby's `Comparable` and `Enumerable` call
+    it; `STR_OWN_OP` covers `==`, `!=`, `<`, `<=`, `>`, `>=` defined themselves). A program's `Symbol#to_proc` is
+    refused (`err/sym_to_proc_own.rb`): the block of a `&:name` is lowered as the call of the method named.
 
   A program that defines `each` in Array, Hash or Range themselves is lowered, and a send of `each` calls it
   (`tests/mrbbc/prelude/iter_guards.rb`). Different from mruby, and not refused: the pinned mruby builds `map`,
   `select`, `inject`, `include?` and most of the rest on `each`, and the runtime's builtins iterate the value themselves,
   so they do not run the program's each (nor that of a subclass of Array). A refusal of the redefinition was tried and
   taken back: it broke `iter_guards.rb`. The each of a subclass or of a class of the program is the program's own
-  (`core_each_subclass.rb`).
+  (`core_each_subclass.rb`). Making the builtins go through the program's each was measured and not done: the guard
+  itself is cheap (a word tested in `mrbbc_it_begin` and `mrbbc_iter`: 0.19 % of the instructions of a loop of `map`,
+  `select`, `inject`, `count` and `include?` over an Array of 8, by callgrind), but `iter_guards.rb` pins CRuby's
+  answer for `map` of an Array whose `each` the program redefined (CRuby's `Array#map`, `select` and `include?` are
+  Array's own and do not call `each`), and the builtins of an Array are entered in many more places than those two
+  (the typed paths of the lowering among them).
 
 Each node's `next` is the node the lowering expects before it on the same list (the class bodies in the order the boot runs
 them). The runtime links a node only when the list's static part is that node and the list has none of the node's names,
