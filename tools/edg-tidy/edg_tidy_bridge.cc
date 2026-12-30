@@ -1542,7 +1542,9 @@ static void tidy_check_wave6_operation(an_expr_node_ptr expr) {
       op == eok_psubtract_assign) {
     tidy_report(&expr->position, "cppcoreguidelines-pro-bounds-pointer-arithmetic", arith);
   } else if (on_pointer && (op == eok_pre_incr || op == eok_post_incr ||
-                            op == eok_pre_decr || op == eok_post_decr)) {
+                            op == eok_pre_decr || op == eok_post_decr) &&
+             !edg_tidy_option_bool("cppcoreguidelines-pro-bounds-pointer-arithmetic",
+                                   "AllowIncrementDecrementOperators", FALSE)) {
     tidy_report(&expr->position, "cppcoreguidelines-pro-bounds-pointer-arithmetic", arith);
   } else if (op == eok_subscript) {
     an_expr_node_ptr base = tidy_as_written(ops);
@@ -1589,17 +1591,20 @@ static void tidy_check_wave6_operation(an_expr_node_ptr expr) {
                 "static member accessed through instance");
   }
 
-  if (op == eok_derived_class_cast) {
+  if (op == eok_derived_class_cast && ops != NULL && ops->type != NULL && expr->type != NULL) {
     /* tier2_checks.cc keeps this only where the source says static_cast. */
-    a_type_ptr base = ops != NULL && ops->type != NULL ? skip_typerefs(ops->type) : NULL;
-    if (base != NULL && base->kind == tk_pointer) base = skip_typerefs(base->variant.pointer.type);
-    const a_boolean virtuals =
-        base != NULL && (base->kind == tk_class || base->kind == tk_struct) &&
-        base->variant.class_struct_union.any_virtual_functions_including_in_base_classes;
-    tidy_report(&expr->expr_range.start, "cppcoreguidelines-pro-type-static-cast-downcast",
-                virtuals ? "do not use static_cast to downcast from a base to a derived class; use dynamic_cast instead"
-                         : "do not use static_cast to downcast from a base to a derived class",
-                virtuals ? "virtual" : NULL);
+    a_type_ptr source = skip_typerefs(ops->type);
+    if (source->kind == tk_pointer) source = skip_typerefs(source->variant.pointer.type);
+    const a_boolean polymorphic = is_class_struct_union_type(source) &&
+        source->variant.class_struct_union.any_virtual_functions_including_in_base_classes;
+    if (polymorphic) {
+      tidy_report(&expr->expr_range.start, "cppcoreguidelines-pro-type-static-cast-downcast",
+                  "do not use static_cast to downcast from a base to a derived class; use dynamic_cast instead",
+                  "virtual");
+    } else if (edg_tidy_option_bool("cppcoreguidelines-pro-type-static-cast-downcast", "StrictMode", TRUE)) {
+      tidy_report(&expr->expr_range.start, "cppcoreguidelines-pro-type-static-cast-downcast",
+                  "do not use static_cast to downcast from a base to a derived class");
+    }
   }
 }
 
@@ -1747,6 +1752,21 @@ static void tidy_check_wave6_ctor(a_routine_ptr rout, a_type_ptr owner, a_scope_
           tidy_class_has_move_ctor(base)) {
         push_sem_diag(EDG_SEM_PLAIN, "performance-move-constructor-init", line, col,
                       "move constructor initializes base class by calling a copy constructor", bname);
+      }
+    }
+    if ((ci->kind == cik_direct_base_class) && !ci->compiler_generated && ci->initializer != NULL &&
+        ci->initializer->kind == dik_constructor && ci->initializer->variant.constructor.args == NULL) {
+      /* A copy constructor may name the base to avoid a compiler's warning. */
+      const a_boolean copying = pt && pt->kind == tk_pointer && pt->variant.pointer.is_reference &&
+                                !pt->variant.pointer.is_rvalue_reference &&
+                                skip_typerefs(pt->variant.pointer.type) == cls;
+      a_type_ptr base = skip_typerefs(ci->variant.base_class->type);
+      const char *bname = tidy_name(&base->source_corresp);
+      if (bname != NULL && !(copying && edg_tidy_option_bool("readability-redundant-member-init",
+                                                              "IgnoreBaseInCopyConstructors", FALSE))) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "initializer for base class '%s' is redundant", bname);
+        push_sem_diag(EDG_SEM_PLAIN, "readability-redundant-member-init", line, col, msg, bname);
       }
     }
     if (ci->kind != cik_field) continue;
@@ -2133,6 +2153,7 @@ static a_boolean tidy_aggregate_may_throw(a_constant_ptr c, int depth) {
 }
 
 static void tidy_report_static_throw(a_variable_ptr v) {
+  if (tidy_type_allowed("bugprone-throwing-static-initialization", v->type)) return;
   const char *name = tidy_name(&v->source_corresp);
   char msg[256];
   snprintf(msg, sizeof(msg),
@@ -3014,7 +3035,7 @@ static void tidy_check_stmt(a_statement_ptr stmt) {
                                     ? skip_typerefs(g_curr_routine->type)->variant.routine.return_type : NULL;
             if ((lq & TQ_CONST) != 0 && lbase != NULL && (lv->is_parameter || result == NULL || skip_typerefs(result) != lbase) &&
                 (lbase->kind == tk_class || lbase->kind == tk_struct) &&
-                !tidy_trivially_copyable(lbase)) {
+                !tidy_trivially_copyable(lbase) && !tidy_type_allowed("performance-no-automatic-move", lv->type)) {
               a_line_number rline = 0;
               if (tidy_in_primary(&s->position, &rline)) {
                 const char *vname = tidy_name(&lv->source_corresp);
@@ -3868,6 +3889,10 @@ static void tidy_check_const_value(a_variable_ptr v, const TidyMutation &m) {
   }
   if (u->kind == tk_template_param || u->kind == tk_unknown || u->kind == tk_error) return;
   if (v->is_parameter && u->kind == tk_array) return; /* spelled `T (&)[n]` */
+  if (tidy_type_allowed("misc-const-correctness", u) ||
+      (tidy_is_lambda_class(u) && !edg_tidy_option_bool("misc-const-correctness", "AnalyzeLambdas", TRUE))) {
+    return;
+  }
   if (!edg_tidy_option_bool("misc-const-correctness",
                             t->kind == tk_pointer && !pointer_value ? "AnalyzeReferences" : "AnalyzeValues", TRUE) ||
       (v->declared_with_auto_type_specifier &&
@@ -3895,6 +3920,7 @@ static void tidy_check_const_pointee(a_variable_ptr v, const TidyMutation &m) {
   }
   a_type_ptr u = skip_typerefs(t->variant.pointer.type);
   if (u->kind == tk_routine || u->kind == tk_template_param || u->kind == tk_unknown || u->kind == tk_error) return;
+  if (tidy_type_allowed("misc-const-correctness", u)) return;
   const char *name = tidy_name(&v->source_corresp);
   std::string type_text = tidy_quoted_type(v->type);
   if ((f_get_type_qualifiers(v->type, TRUE) & TQ_RESTRICT) != 0 && type_text.find("__restrict") == std::string::npos) {
@@ -4086,7 +4112,9 @@ static void tidy_check_nodiscard(a_routine_ptr rout, a_type_ptr owner) {
   const char *name = tidy_name(&rout->source_corresp);
   if (name == NULL || !name[0]) return;
   char msg[512];
-  snprintf(msg, sizeof(msg), "function '%s' should be marked [[nodiscard]]", name);
+  const char *written = edg_tidy_option("modernize-use-nodiscard", "ReplacementString");
+  snprintf(msg, sizeof(msg), "function '%s' should be marked %s", name,
+           written != NULL ? written : "[[nodiscard]]");
   /* tier2_checks.cc moves this to the start of the declaration. */
   tidy_report(&rout->source_corresp.decl_position, "modernize-use-nodiscard", msg, name);
 }
@@ -4183,6 +4211,14 @@ static void tidy_check_routine(a_routine_ptr rout, a_type_ptr owner) {
                   (uint32_t)line, col,
                   said.c_str(),
                   rname);
+  }
+  /* Keywords that say again what another says: tier2_checks.cc sees whether
+     `virtual` is written. */
+  if (rout->is_virtual && (rout->override || rout->final) &&
+      !(rout->special_kind == sfk_destructor &&
+        edg_tidy_option_bool("modernize-use-override", "IgnoreDestructors", FALSE))) {
+    const std::string flags = std::string("redundant ") + (rout->override ? "o" : "-") + (rout->final ? "f" : "-");
+    push_sem_diag(EDG_SEM_USE_OVERRIDE, "modernize-use-override", (uint32_t)line, col, flags.c_str(), rname);
   }
 
   /* 2. google-explicit-constructor */
@@ -4870,6 +4906,10 @@ static void tidy_check_scope(a_scope_ptr scope) {
       while (skip_typerefs(gt)->kind == tk_array) gt = skip_typerefs(gt)->variant.array.element_type;
       a_type_qualifier_set gq = f_get_type_qualifiers(gt, /*top_level=*/TRUE);
       if ((gq & TQ_CONST) != 0) continue;
+      if (gv->source_corresp.name_linkage == (a_name_linkage_kind)nlk_internal &&
+          edg_tidy_option_bool("cppcoreguidelines-avoid-non-const-global-variables", "AllowInternalLinkage", FALSE)) {
+        continue;
+      }
       a_line_number gline = 0;
       if (!tidy_in_primary(&gv->source_corresp.decl_position, &gline)) continue;
       const char *gname = tidy_name(&gv->source_corresp);
@@ -4972,6 +5012,28 @@ void cpp_driver(void) {
   exp_header_name = FALSE;
   exp_system_header_name = FALSE;
 }
+
+#if RECORD_MACRO_INVOCATIONS
+/* Where each macro invocation written in the primary file begins and ends, as
+   "@macro" entries: the IgnoreMacros options are applied outside the tree. */
+static void tidy_note_macros(a_macro_invocation_record_block_ptr block) {
+  if (block == NULL) return;
+  tidy_note_macros(block->left_subtree);
+  for (int i = 0; i < MACRO_INVOCATION_RECORDS_PER_BLOCK; ++i) {
+    const a_macro_invocation_record &r = block->records[i];
+    if (r.assoc_macro == NULL || r.parent_macro_index != NO_PARENT_MACRO_INVOCATION || r.start.seq == 0) continue;
+    a_source_position from = null_source_position, to = null_source_position;
+    from.seq = r.start.seq;
+    to.seq = r.end.seq != 0 ? r.end.seq : r.start.seq;
+    a_line_number line = 0, end_line = 0;
+    if (!tidy_in_primary(&from, &line) || !tidy_in_primary(&to, &end_line)) continue;
+    const std::string end = std::to_string(end_line) + " " +
+        std::to_string(g_columns.byte_col((uint32_t)end_line, r.end.seq != 0 ? r.end.column : r.start.column));
+    push_sem_diag(EDG_SEM_PLAIN, "@macro", (uint32_t)line, (uint32_t)r.start.column, end.c_str(), NULL);
+  }
+  tidy_note_macros(block->right_subtree);
+}
+#endif /* RECORD_MACRO_INVOCATIONS */
 
 static void tidy_run_pass(void) {
   std::unordered_set<const void *> visited;
@@ -5082,6 +5144,9 @@ void back_end(void) {
   /* Before the primary file's pass, so that the children start clean. */
   for (size_t i = 0; i < g_header_count; ++i) tidy_run_header_pass(i);
   tidy_run_pass();
+#if RECORD_MACRO_INVOCATIONS
+  tidy_note_macros(il_header.root_macro_invocation_record_block);
+#endif
 }
 
 END_EDG_NAMESPACE

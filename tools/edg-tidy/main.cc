@@ -3,6 +3,7 @@
 #include "fixes.h"
 #include "include_cleaner.h"
 #include "include_cycle.h"
+#include "macros.h"
 #include "edg_tidy_bridge.h"
 #include "tier1_checks.h"
 #include "tier2_checks.h"
@@ -545,6 +546,7 @@ void finish_diags(const SourceBuffer &buf, std::vector<Diagnostic> &diags, const
       std::any_of(diags.begin(), diags.end(), [](const Diagnostic &d) { return wants_synthesized_fix(d.check); })) {
     synthesize_fixes(buf, code_tokens(buf, true), diags);
   }
+  ignore_macros(buf, diags);
   const std::string path = absolute_path(buf.path);
   auto keep = [&](Diagnostic &d, bool werror) {
     /* --line-filter does not hide a broken NOLINT block. */
