@@ -2083,6 +2083,49 @@ RUBY
   fi
 fi
 
+# PROVEN_ARM in guard-table mode: a non-accessor send whose receiver class is proven emits a direct call with no
+# mrbbc_find_and_call_guard or mrbbc_find_and_call_nb4 lookup (and no guard row).
+if [ "$VALUE" != 16 ] && { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ guard_table_proven == $MRBBC_LOWER_ONLY ]]; }; then
+  cat > "$work/guard_table_proven.rb" <<'RUBY'
+class GPBase
+  def compute(x)
+    x + 1
+  end
+end
+class GPSub < GPBase
+  def compute(x)
+    x + 2
+  end
+end
+class GPOther
+  def compute(x)
+    x + 3
+  end
+end
+def go
+  b = GPBase.new
+  s = GPSub.new
+  o = GPOther.new
+  b.compute(1) + s.compute(2) + o.compute(3)
+end
+go
+RUBY
+  mrbc -o "$work/guard_table_proven.rite" "$work/guard_table_proven.rb" > /dev/null 2>&1
+  if "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids --shared-dispatch \
+       "$work/guard_table_proven.rite" > "$work/guard_table_proven.ir" 2> /dev/null &&
+     awk '/^\(function "mrb_m[0-9]+"/ { body = ($0 ~ /"mrb_m[0-9]+"/) }
+          /^\(function "mrb_k[0-9]+"/ { body = 0 }
+          body && /call void &"mrb_m[0-9]+"/ { direct++ }
+          body && /call int &"mrbbc_find_and_call_guard"/ { guard++ }
+          body && /call int &"mrbbc_find_and_call_nb4?"/ { nb4++ }
+          END { exit !(direct >= 3 && guard == 0 && nb4 == 0) }' "$work/guard_table_proven.ir"; then
+    :
+  else
+    echo "FAIL guard_table_proven: expected proven sends in guard-table mode to emit direct calls without guard/nb4"
+    fail=1
+  fi
+fi
+
 if [ "$fail" -ne 0 ]; then
   echo "mrbbc-lower: FAILED"
   exit 1
