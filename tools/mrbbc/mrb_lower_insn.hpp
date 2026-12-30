@@ -7612,6 +7612,9 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     }
   }
   if (kind == Kind::Method) fn << kMethodCount;
+  // No return is pending in a call that never enters the ensure's region (`if block_given?` around the begin): the trailing
+  // RETURN reads retpend there too, and the region's entry, which clears it, has not run.
+  if (rescue && ensure) fn << "  (store long $\"retpend\" (const long 0))\n";
   fn << body << ")\n";
   sh.functions += fn.str();
 
