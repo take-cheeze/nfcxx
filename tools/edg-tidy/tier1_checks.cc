@@ -7427,17 +7427,61 @@ void check_wave8_rules(const SourceBuffer &buf, const std::vector<Tok> &toks, bo
       }
     }
 
-    if (do_overload && t.text == "operator" && i > 0 && !id(i - 1, "using") &&
-        kind(i + 1) != EDG_TOK_ASSIGN) {
-      /* Declarations only, not explicit calls; conversions are allowed. */
-      if (kind(i + 1) != EDG_TOK_IDENTIFIER && !id(i + 1, "new") && !id(i + 1, "delete") &&
-          kind(i - 1) != EDG_TOK_DOT && kind(i - 1) != EDG_TOK_ARROW &&
-          !id(i + 1, "bool") && !id(i + 1, "int")) {
-        std::string name = "operator" + toks[i + 1].text;
-        if (kind(i + 1) == EDG_TOK_LPAREN || kind(i + 1) == EDG_TOK_LBRACKET) name += toks[i + 2].text;
-        size_t s = i; /* reported where the declaration starts */
-        while (s > 0 && !id(s - 1, ";") && !id(s - 1, "{") && !id(s - 1, "}") && !id(s - 1, ":")) --s;
-        report(toks[s], "fuchsia-overloaded-operator", "overloading '" + name + "' is disallowed");
+    if (do_overload && t.text == "operator" && i > 0 && !id(i - 1, "using")) {
+      /* Declarations only, not explicit calls.  Conversions and literal operators are not overloads. */
+      const bool allocation = id(i + 1, "new") || id(i + 1, "delete");
+      if ((allocation || (kind(i + 1) != EDG_TOK_IDENTIFIER && kind(i + 1) != EDG_TOK_STRING && toks[i + 1].text.find('"') == std::string::npos &&
+                          !id(i + 1, "bool") && !id(i + 1, "int"))) &&
+          kind(i - 1) != EDG_TOK_DOT && kind(i - 1) != EDG_TOK_ARROW) {
+        std::string name = "operator" + std::string(allocation ? " " : "") + toks[i + 1].text;
+        size_t params = i + 2;
+        if (kind(i + 1) == EDG_TOK_LPAREN || kind(i + 1) == EDG_TOK_LBRACKET ||
+            (allocation && kind(i + 2) == EDG_TOK_LBRACKET)) {
+          name += toks[i + 2].text;
+          params = i + (allocation ? 4 : 3);
+        }
+        /* The copy and move assignments are allowed: `=` taking the class itself. */
+        bool own_assignment = false;
+        if (kind(i + 1) == EDG_TOK_ASSIGN && kind(i + 2) == EDG_TOK_LPAREN) {
+          std::string cls;
+          if (i >= 2 && kind(i - 1) == EDG_TOK_COLON_COLON) {
+            cls = toks[i - 2].text;
+          } else {
+            int depth = 0;
+            for (size_t k = i; k-- > 0;) {
+              if (kind(k) == EDG_TOK_RBRACE) ++depth;
+              if (kind(k) != EDG_TOK_LBRACE) continue;
+              if (depth-- > 0) continue;
+              size_t h = k;
+              while (h > 0 && !id(h - 1, ";") && !id(h - 1, "{") && !id(h - 1, "}")) --h;
+              for (; h < k; ++h) {
+                if (!id(h, "class") && !id(h, "struct") && !id(h, "union")) continue;
+                while (h + 1 < k && kind(h + 1) == EDG_TOK_LBRACKET) h = find_matching(toks, h + 1);
+                if (h + 1 < k) cls = toks[h + 1].text;
+                break;
+              }
+              break;
+            }
+          }
+          const size_t close = find_matching(toks, i + 2);
+          size_t k = i + 3;
+          while (k < n && (id(k, "const") || id(k, "volatile"))) ++k;
+          own_assignment = close != npos && !cls.empty() && id(k, cls.c_str());
+        }
+        if (!own_assignment && (params < n)) {
+          size_t s = i; /* reported where the declaration starts, after any template header */
+          while (s > 0 && !id(s - 1, ";") && !id(s - 1, "{") && !id(s - 1, "}") && !id(s - 1, ":")) --s;
+          while (s + 1 < i && id(s, "template") && kind(s + 1) == EDG_TOK_LT) {
+            int depth = 0;
+            for (++s; s < i; ++s) {
+              if (kind(s) == EDG_TOK_LT) ++depth;
+              else if (kind(s) == EDG_TOK_GT && --depth == 0) break;
+              else if (kind(s) == EDG_TOK_GT_GT && (depth -= 2) <= 0) break;
+            }
+            ++s;
+          }
+          report(toks[s], "fuchsia-overloaded-operator", "overloading '" + name + "' is disallowed");
+        }
       }
     }
 

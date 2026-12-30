@@ -100,3 +100,21 @@ assert_eq "modernize-make-unique through a header's member" \
   "$(realcode_at modernize-make-unique rc_reset.cpp)" "5:10 7:8 10:7 "
 assert_eq "modernize-make-shared through a header's member" \
   "$(realcode_at modernize-make-shared rc_reset.cpp)" "6:12 "
+
+cat > "$TMP/rc_over.cpp" <<'EOF'
+#include <cstddef>
+void *operator new(std::size_t n) { return nullptr; }
+void operator delete(void *p) noexcept {}
+struct S {
+  void *operator new[](std::size_t);
+  S &operator=(const S &);
+  S &operator=(S &&);
+  S &operator=(int);
+  operator bool() const;
+  int operator[](int);
+};
+template <class T> void *operator new(std::size_t, T *);
+long long operator""_x(unsigned long long);
+EOF
+assert_eq "fuchsia-overloaded-operator" "$(realcode_at fuchsia-overloaded-operator rc_over.cpp)" \
+  "2:1 3:1 5:3 8:3 10:3 12:20 "
