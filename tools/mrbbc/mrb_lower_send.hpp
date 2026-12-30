@@ -835,16 +835,24 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     g_direct_sites.insert({&c.irep, in.pc});
     return;
   }
-  if (plain_site && (ty_is_mod(c.send_fact) || ty_is_cls(c.send_fact))) {
+  const bool singleton_site = mode == SendMode::kDirect && k < 15 && n < 15 && c.vcall == nullptr && !stk_has_site(c) &&
+                              (c.spec_name != name || std::count(c.spec_tys.begin(), c.spec_tys.end(), kTyFlt) == 0) &&
+                              !c.no_recv_guard && (in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0 || in.op == mrb::OP_SENDB) &&
+                              (c.kind == Kind::Method || c.kind == Kind::Block || c.kind == Kind::Main) &&
+                              c.recv_pc != in.pc && !c.fret_meth && !c.fret_acc && ((!has_blk && k == 0) || !esc_has_site(c));
+  if (singleton_site && (ty_is_mod(c.send_fact) || ty_is_cls(c.send_fact))) {
     const bool is_class = ty_is_cls(c.send_fact);
     const std::size_t id = static_cast<std::size_t>(is_class ? (c.send_fact - kTyObj - 1) / 2 : c.send_fact - kTyModBase);
-    const int m = singleton_target(sh, g_fact_classes.at(id), name, n, is_class, c.kind == Kind::Main);
-    if (m >= 0) {
-      esc_send_hook(c, "", name, a, n, m);
-      const CallArgs ca = emit_call_args(c, "sgargv" + std::to_string(in.pc) + sfx, c.reg(a), a, n, 0, true);
-      const std::string blk = nil_block(c, "sgnil" + std::to_string(in.pc) + sfx);
+    const bool main_like = c.kind == Kind::Main || (c.kind == Kind::Block && sh.block_method.count(&c.irep) == 0);
+    const long arity_n = k == 0 ? static_cast<long>(n) : -1L;
+    const int m = singleton_target(sh, g_fact_classes.at(id), name, arity_n, is_class, main_like);
+    if (m >= 0 && method_takes_kw(sh, m, n, k)) {
+      if (!has_blk && k == 0) esc_send_hook(c, "", name, a, n, m);
+      const CallArgs ca = emit_call_args(c, "sgargv" + std::to_string(in.pc) + sfx, c.reg(a), a, n, k, !has_blk && k == 0);
+      const std::string blk = has_blk ? c.reg(block_reg(a, n, k)) : nil_block(c, "sgnil" + std::to_string(in.pc) + sfx);
       c.line(method_call(sh, m, ca.argv, c.reg(a) + " " + ca.argv + " " + blk + " " + ca.argc + " " + ca.kw));
-      if (!method_cannot_unwind(sh, m)) emit_unwind_check(c);
+      if (has_blk) emit_block_site(c, c.reg(a), in.pc + in.len);
+      else if (!method_cannot_unwind(sh, m)) emit_unwind_check(c);
       g_direct_sites.insert({&c.irep, in.pc});
       return;
     }
