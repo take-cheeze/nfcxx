@@ -34,6 +34,10 @@ CASES = [(f, c) for fs, cs in (
         "weave", "weave=bottom", "doubleweave", "doubleweave=bottom", "separatefields", "telecine", "telecine=bottom:2332", "telecine=pattern=32", "telecine=pattern=5", "framestep=2", "framestep=3",
         "shuffleframes=1 0", "shuffleframes=2|0|1|1", "untile=2x2", "untile=1x4", "tile=2x1", "tile=3x3:nb_frames=4:margin=4:padding=6:color=red", "tile=2x2:padding=2")),
     (("gray", *P4), tuple(f"tinterlace={m}" for m in range(8)) + ("tinterlace=4:vlpf", "tinterlace=5:cvlpf", "interlace", "interlace=bff:complex", "interlace=lowpass=off")),
+    # they hand on frames that they write again: a filter behind them that makes new ones reads them before that
+    ((*FORMATS, "rgb24"), ("detelecine,negate", "detelecine=bottom:32,negate", "detelecine=pattern=2332,negate", "detelecine=pattern=8,negate")),
+    (("gray", "yuv420p", "yuv422p", "gbrp"), ("thistogram,negate", "thistogram=w=5,negate", "thistogram=w=8:slide=frame,negate", "thistogram=w=8:slide=scroll:c=5,negate",
+                                              "thistogram=w=7:slide=rscroll:d=parade,negate", "thistogram=w=9:d=overlay,negate", "thistogram=w=1,negate")),
     # with others
     (("yuv420p", "gbrp"), (
         "yadif,tblend=all_mode=average", "tblend=all_mode=average,tmedian", "hflip,tmix,framestep=2", "yadif=1,negate,crop=30:20", "setfield=bff,yadif=1:auto:interlaced",
@@ -112,7 +116,9 @@ REFUSED = ["tmix,tmix", "framestep=2,tmix", "yadif=1,tmedian", "split[a][b];[a]f
            "lagfun,tmix", "lagfun,framestep=2", "lagfun,reverse", "yadif=1,lagfun", "framestep=2,tile=2x2,lagfun", "lagfun=decay=.9999", "negate,mpdecimate", "reverse,decimate", "scale=40:32,thumbnail", "mpdecimate,reverse", "decimate,setpts=N/FRAME_RATE/TB", "tmix,mpdecimate", "lagfun,thumbnail",
            "decimate=ppsrc=1", "decimate=mixed=1", "decimate=blockx=12", "format=gray,mpdecimate", "thumbnail=1001",
            "split[a][b];[b]hflip[c];[a][c]freezeframes", "setpts=2*PTS", "setpts=N/FRAME_RATE/TB", "setpts=PTS/TB", "select='not(mod(n,2))',setpts=PTS-STARTPTS", "tmix,setpts=PTS-STARTPTS",
-           "tmix,reverse", "framestep=2,trim=start_frame=1", "yadif,tpad=stop=1:stop_mode=clone", "split[a][b];[a]reverse[c];[b][c]hstack", "streamselect=map=2", "streamselect=map=1 0", "detelecine"]
+           "tmix,reverse", "framestep=2,trim=start_frame=1", "yadif,tpad=stop=1:stop_mode=clone", "split[a][b];[a]reverse[c];[b][c]hstack", "streamselect=map=2", "streamselect=map=1 0",
+           "detelecine=pattern=203", "detelecine=pattern=1", "detelecine=start_frame=1", "detelecine,tmix", "thistogram,tmix", "thistogram=envelope=1",
+           "thistogram=slide=picture", "thistogram=d=parade:slide=scroll"]
 
 
 # frames kept by what is in them: longer videos, with frames that are there more than once

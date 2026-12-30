@@ -160,6 +160,8 @@ def _histogram(f, o):
     display = _choice(o, "display_mode", "stack", {"overlay": 0, "0": 0, "parade": 1, "1": 1, "stack": 2, "2": 2})
     _choice(o, "levels_mode", "linear", {"linear": 0, "0": 0})  # logarithmic takes log2 of the C library
     fg, bg = _histogram_colours(f, o, display)
+    order = _components(f, _int(o, "components", 7, 1, 15))
+    rgb = "r" in f.comps
     n = len(order)
     w, h = 256 * (n if display == 1 else 1), (level + scale) * (n if display == 2 else 1)
     fmt = _out_format(f)

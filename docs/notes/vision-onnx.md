@@ -137,13 +137,13 @@ not see a file's metadata: a rotation, or a mark that the frames have the full r
 | the whole frame's sum, least and largest | `maskfun normalize` |
 | an element that is a second video | `morpho` |
 | a radius for each pixel from a second video | `varblur` |
-| counts of the pixels of each value | `histeq midequalizer histogram waveform vectorscope` |
+| counts of the pixels of each value | `histeq midequalizer histogram waveform vectorscope thistogram` |
 | the pixels' values written out | `datascope` |
 | deinterlacing down each column | `pp`, its deinterlacers only (see below) |
 | several images | `split hstack vstack xstack overlay blend lut2 maskedmin maskedmax maskedmerge maskedthreshold maskedclamp threshold limitdiff mix xmedian premultiply unpremultiply framepack remap` (maps in gray16le) |
 | one video into another | `xfade` (and `concat` of video, not counted) |
 | frames around each one | `tmix tmedian tblend tlut2 amplify atadenoise dedot tmidequalizer`, and for interlaced video `yadif bwdif w3fdif kerndeint phase` |
-| other numbers of frames | `framestep shuffleframes tile untile weave doubleweave separatefields tinterlace interlace telecine framerate minterpolate` (`mi_mode` `dup` and `blend`) |
+| other numbers of frames | `framestep shuffleframes tile untile weave doubleweave separatefields tinterlace interlace telecine detelecine framerate minterpolate` (`mi_mode` `dup` and `blend`) |
 | fields of the frames around | `fieldhint` (`mode=pattern`) `fieldmatch` (`combmatch=none`) |
 | frames taken out, again or in another order | `trim` (by frame numbers) `tpad` (copies of the first or last frame) `loop reverse random` (with a seed) `select` (expressions of `n` that repeat) `interleave streamselect freezeframes` |
 | the frame's number or time, and the rate | `fade` `fps` `setpts` (`PTS`, `PTS-STARTPTS`, `N/FRAME_RATE/TB`) `deflicker` (the am, hm and qm means) |
@@ -172,7 +172,9 @@ mold or colours: `format=rgb24`); they take no file.
 Refused: `nullsrc` (memory that was not written), `mandelbrot`, `zoneplate` with a phase that changes with time, `colorspectrum`, a
 constant picture over 2^20 pixels (a moving one over 2^24), and patches of `colorchart` that are not square.
 
-That is 243 of the 301 video filters of ffmpeg 6.1.1 that run on the CPU (another 67 need a GPU or a device): 81%, on 18 of its pixel
+That is 245 of the 301 video filters of ffmpeg 6.1.1 that run on the CPU (another 67 need a GPU or a device): 81%, on 18 of its pixel
+That is 240 of the 301 video filters of ffmpeg 6.1.1 that run on the CPU (another 67 need a GPU or a device): 80%, on 18 of its pixel
+>>>>>>> 3e03e7db6 (vision: detelecine and thistogram: tests and notes, and histogram's components after the colours moved)
 formats. Some options are refused by name. All but the first row are written in Python after ffmpeg's C and assembly (`vision_filters.py`,
 `vision_ffmpeg_filters.py`; for warps, `geq` and what else is new with them `vision_filters_warp.py`, `vision_filters_geq.py`, `vision_ffmpeg_warp.py`; for noise, wavelets and `dctdnoiz` `vision_filters_denoise.py`, for `v360` `vision_filters_360.py`, their options in `vision_ffmpeg_denoise.py`; for alpha and the others of that batch `vision_filters_key.py`, `vision_ffmpeg_key.py`; for the rows over time `vision_filters_time.py`, `vision_ffmpeg_time.py`, and `vision_filters_content.py` for the choice of frames), in exact integers, or in float32 or double with the same operations in the same order: tested, not proved. The filters that count pixels are in `vision_filters_counts.py` and `vision_ffmpeg_counts.py`; their
 counts come from `ScatterElements` that adds. Refused: `histeq`'s antibanding (it draws numbers one pixel after the other); `histogram`'s
@@ -276,9 +278,12 @@ without `print_summary`.
 
 Refused, because ffmpeg itself does not give one answer: `unsharp` on an image too low for its threads (nothing is written), `il` with an
 odd number of rows, `fillborders` whose source is a border, `colormatrix` on yuv420p with an odd number of rows (it writes behind the
-image; 6.1.1 aborts). `detelecine` of 6.1.1 hands on frames that are its own memory, which it
-writes again for the next one, so its output differs from run to run. So does `thistogram`, which draws each column into the
-frame that it has already handed on. `zoompan` takes `d=1`, expressions that are the same for every frame and `fps` equal to the
+image; 6.1.1 aborts). `detelecine` and `thistogram` of 6.1.1 hand on frames that are their own memory, which they write
+again for the next one. The models give the frames as they were when they were handed on, which is what ffmpeg gives where the
+filter behind them reads them at once; where they are held (by the encoder of a command without such a filter, at the end of a
+video, or by `-f rawvideo` from run to run) ffmpeg may give a later state of them, and filters over time behind them are refused. `detelecine` refuses `start_frame`, a `pattern` with a 0 (the rate that 6.1.1 then
+says is not that of its frames) and patterns that do not come back to their start; `thistogram` refuses `envelope`, logarithmic
+levels, `slide=picture` and a parade that scrolls. `zoompan` takes `d=1`, expressions that are the same for every frame and `fps` equal to the
 video's. `vibrance` and `colorlevels` of 6.1.1 step through rows wrongly on several threads when they cannot work in place;
 the models are what one thread gives. Parts of `pseudocolor` on subsampled formats start at a row of the
 other plane that is not theirs when the number of threads does not divide the height. Not there: what depends on

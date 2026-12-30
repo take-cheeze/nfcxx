@@ -90,6 +90,11 @@ COMMANDS = [
     "-i sd.mkv -i other.mkv -filter_complex streamselect=map=1 -c:v ffv1 OUT.mkv",
     "-i other.mkv -i sd.mkv -filter_complex [1:v][0:v]scale2ref=iw/4:ih/4[a][b];[a]format=yuv420p[c];[b][c]overlay=8:8 -c:v ffv1 OUT.mkv",
     "-i dup.mkv -vf thumbnail=12,setpts=N/FRAME_RATE/TB -c:v ffv1 -an OUT.mkv", "-i dup.mkv -vf thumbnail -frames:v 1 OUT.png", "-i hd.mp4 -vf thumbnail=10,scale=80:45 -frames:v 1 OUT.png",
+    # whole frames and fields back out of a telecine, and a histogram's column for each frame. Both write their frames again, so a
+    # filter behind them reads them at once: without one, ffmpeg's encoder may see a later state at the end of the video
+    "-i tele.mkv -vf detelecine,negate -c:v ffv1 OUT.mkv", "-i sd.mkv -vf detelecine=bottom:32,hflip -c:v ffv1 OUT.mkv",
+    "-i sd.mkv -vf thistogram=w=64,negate -c:v ffv1 OUT.mkv", "-i hd.mp4 -vf thistogram=slide=scroll:d=overlay,negate -c:v libx264 OUT.mp4",
+    "-i sd.mkv -vf format=gbrp,thistogram=w=12:slide=frame:d=parade,hflip -c:v ffv1 OUT.mkv",
     # between the frames, and fields of the frames around
     "-i sd.mkv -vf minterpolate=fps=40:mi_mode=blend:scd_threshold=2 -c:v ffv1 OUT.mkv", "-i hd.mp4 -vf minterpolate=fps=60000/1001:mi_mode=dup -c:v ffv1 -an OUT.mkv",
     # a source (vision_ffmpeg_sources) and the video
