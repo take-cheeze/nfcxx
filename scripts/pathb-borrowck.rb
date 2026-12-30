@@ -13564,20 +13564,28 @@ def const_view_calls!(forms, index, layouts, own)
           unless decl
             decl = [callee[0], IRStr.new(tname), callee[2], callee[3], ['system'].freeze].freeze
             decl = nil unless system_effects_instance(index, decl, layouts)
-            made << decl if decl
+            (made << decl; functions[tname] = decl) if decl
           end
           twin = IRSym.new(SIGIL_AMP, tname) if decl && decl.any? { |x| bh(x) == 'system' } && system_effects_instance(index, decl, layouts)
         end
         twins[name] = twin
       end
-      changed << [call, twin] if twin
+      next unless twin
+      # the const member's own result type (a pointer to const of the same type), on the call and on its register
+      ret = functions[twin.name.to_s]
+      ret = ret && ret[2].is_a?(Array) && ret[2].length == 2 ? ret[2][1] : call[1]
+      next unless bh(ret) == 'ptr' && bh(call[1]) == 'ptr' && ret.length == 2 && call[1].length == 2 && unconst(ret[1]) == unconst(call[1][1])
+      changed << [call, twin, ret]
     end
     next if changed.empty?
     # (the forms are frozen: the function is built again around the calls that changed)
     rebuild = lambda do |x|
       next x unless x.is_a?(Array)
       hit = bh(x) == 'call' ? changed.find { |c| c[0].equal?(x) } : nil
-      next ([x[0], x[1], hit[1]] + x.drop(3).map { |y| rebuild.call(y) }).freeze if hit
+      next ([x[0], hit[2], hit[1]] + x.drop(3).map { |y| rebuild.call(y) }).freeze if hit
+      if x[0] == 'let' && x.length == 4 && (hit = changed.find { |c| c[0].equal?(x[3]) })
+        next [x[0], x[1], hit[2], rebuild.call(x[3])].freeze
+      end
       kids = x.map { |y| rebuild.call(y) }
       kids.each_index.all? { |i| kids[i].equal?(x[i]) } ? x : kids.freeze
     end

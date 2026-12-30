@@ -14,4 +14,6 @@ int f(const std::string &a, bool w) {
   if (t[1] != ")") return 0;
   return x.size() == 1;
 }
+// (the const member is also called as itself: its declared result, a pointer to const, is what the renamed call takes)
+unsigned long g(const std::vector<std::string> &c) { return c[0].size(); }
 int main() { return f("a", true); }
