@@ -101,7 +101,7 @@ COMMANDS = [
     f"-i sd.mkv -vf fieldhint=hint={HINTS}:mode=pattern -c:v ffv1 OUT.mkv", "-i tele.mkv -vf fieldmatch=order=tff:combmatch=none,realtime=speed=50,cue -c:v ffv1 OUT.mkv",
 ]
 # filters that measure: the lines that ffmpeg prints of them, by each filter, must be those that vision_run.py prints
-MEASURED = "psnr identity msad ssim blackdetect bbox cropdetect scdet freezedetect vmafmotion corr idet siti blurdetect blockdetect blackframe".split()
+MEASURED = "psnr identity msad ssim blackdetect bbox cropdetect scdet freezedetect vmafmotion corr idet siti blurdetect blockdetect blackframe vif".split()
 # ffmpeg first makes a graph once without frames, and these filters say so when they are freed
 EMPTY = (r"\[(?:Parsed_)?idet\S* @ [^\]]*\] [^\n]*(?:Neither: +0 Top: +0 Bottom: +0|TFF: +0 BFF: +0 Progressive: +0 Undetermined: +0)\n"
          r"|\[(?:Parsed_)?siti\S* @ [^\]]*\] SITI Summary:\nTotal frames: 0\n(?s:.*?)Temporal Information:\n(?s:.*?)Min: [^\n]*\n")
@@ -111,6 +111,7 @@ STATS = [*(f"-i sd.mkv -i other.mkv -lavfi {m}" for m in MEASURED[:4]), "-i sd.m
          "-i hd.mp4 -vf bbox=min_val=80", "-i hd.mp4 -vf cropdetect=limit=60:round=2:skip=0:reset=9", "-i full.mkv -vf vmafmotion",
          "-i sd.mkv -vf boxblur,bbox=100,scdet=1,cropdetect=skip=1",
          "-i sd.mkv -i other.mkv -lavfi corr", "-i rgb.mkv -i rgb.mkv -lavfi [0]split[a][b];[b]boxblur=2[c];[a][c]corr",
+         "-i sd.mkv -i other.mkv -lavfi vif", "-i hd.mp4 -i hd.mp4 -lavfi [0]split[a][b];[b]avgblur=3[c];[a][c]vif",
          "-i tele.mkv -vf idet", "-i field.mkv -vf format=gray,idet=intl_thres=1:prog_thres=1:rep_thres=1", "-i hd.mp4 -vf idet",
          "-i sd.mkv -vf siti=print_summary=1", "-i full.mkv -vf siti=print_summary=1", "-i hd.mp4 -vf blurdetect",
          "-i sd.mkv -vf blurdetect=high=0.05:low=0.01:radius=3:block_width=32:block_height=16:block_pct=30", "-i rgb.mkv -vf blockdetect=planes=7",

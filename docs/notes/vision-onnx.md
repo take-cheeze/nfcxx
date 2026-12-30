@@ -149,7 +149,7 @@ not see a file's metadata: a rotation, or a mark that the frames have the full r
 | what goes from frame to frame | `lagfun photosensitivity backgroundkey hqdn3d` (below) |
 | what a measuring filter marks on the picture | `signalstats` with `out=` |
 | frames kept by what is in them | `mpdecimate decimate thumbnail` |
-| measured and printed, the picture going through (below) | `psnr identity msad ssim blackdetect bbox cropdetect scdet freezedetect vmafmotion corr idet siti blurdetect blockdetect blackframe` |
+| measured and printed, the picture going through (below) | `psnr identity msad ssim blackdetect bbox cropdetect scdet freezedetect vmafmotion corr idet siti blurdetect blockdetect blackframe vif` |
 | sources inside a graph (below) | `color smptebars smptehdbars pal75bars pal100bars rgbtestsrc yuvtestsrc haldclutsrc colorchart zoneplate` |
 
 **Sources** are those whose picture does not change with time; a source is constants of the model (`vision_ffmpeg_sources.py`). A
@@ -160,7 +160,7 @@ several formats. Refused: `nullsrc` (memory that was not written), sources that 
 sierpinski gradients mptestsrc`), `zoneplate` with a phase that changes with time, `allrgb` and `allyuv` (16 million pixels of
 constants), `colorspectrum`, a picture over 2^20 pixels, and patches of `colorchart` that are not square.
 
-That is 228 of the 301 video filters of ffmpeg 6.1.1 that run on the CPU (another 67 need a GPU or a device): 76%, on 18 of its pixel
+That is 229 of the 301 video filters of ffmpeg 6.1.1 that run on the CPU (another 67 need a GPU or a device): 76%, on 18 of its pixel
 formats. Some options are refused by name. All but the first row are written in Python after ffmpeg's C and assembly (`vision_filters.py`,
 `vision_ffmpeg_filters.py`; for warps, `geq` and what else is new with them `vision_filters_warp.py`, `vision_filters_geq.py`, `vision_ffmpeg_warp.py`; for noise, wavelets and `dctdnoiz` `vision_filters_denoise.py`, for `v360` `vision_filters_360.py`, their options in `vision_ffmpeg_denoise.py`; for alpha and the others of that batch `vision_filters_key.py`, `vision_ffmpeg_key.py`; for the rows over time `vision_filters_time.py`, `vision_ffmpeg_time.py`, and `vision_filters_content.py` for the choice of frames), in exact integers, or in float32 or double with the same operations in the same order: tested, not proved. The filters that count pixels are in `vision_filters_counts.py` and `vision_ffmpeg_counts.py`; their
 counts come from `ScatterElements` that adds. Refused: `histeq`'s antibanding (it draws numbers one pixel after the other); `histogram`'s
@@ -238,11 +238,14 @@ frame, sums of each row, column or 4x4 block into images that go from one frame 
 double and float arithmetic. Nothing of it is in the frames or in a metadata file, so `metadata`, `signature` and options such as
 `stats_file` are refused. Also refused: these filters behind one that takes frames out, adds or waits for them, `-t`, `-to` and
 `-frames:v` (ffmpeg may give the filter more frames than the output has), `scdet=sc_pass=1`, `cropdetect=mode=mvedges` (it needs the
-decoder's motion vectors) and, in a graph of several videos, all of them but `psnr identity msad ssim corr`. `ssim` of a yuva format is
+decoder's motion vectors) and, in a graph of several videos, all of them but `psnr identity msad ssim corr vif`. `ssim` of a yuva format is
 refused because ffmpeg leaves the alpha out before the filter.
 
-For `corr`, `idet`, `siti`, `blurdetect` and `blockdetect` the model only hands the planes over, and all their arithmetic is numpy in
-the report: exact, in the same order as the C, but not compiled. `blackframe` also prints each picture's type, which only the decoder
+For `corr` and `vif` the model only hands the planes over, and all their arithmetic is numpy in the report: exact, in the same order
+as the C, but not compiled (`vif` with glibc's `log2f` written out; about 1 s a frame at 1080p). It does the same for `blockdetect`.
+The arithmetic of `idet`, `siti` and `blurdetect` over the pixels is in the model; their reports keep the sums, roots and widths in
+numpy. `vif` takes 8 bits, luma at least 40 each way, and no options.
+`blackframe` also prints each picture's type, which only the decoder
 knows: `vision_run.py` decodes the video once more, with `showinfo`, to read it. `idet` marks the frames' field order, so filters behind
 it that need one are refused, and `analyze_interlaced_flag` is refused. `blurdetect` takes `planes=1` only; `siti` prints nothing
 without `print_summary`.

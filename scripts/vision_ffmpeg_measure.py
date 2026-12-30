@@ -16,7 +16,7 @@ from vision_ffmpeg_text import number
 PLANAR = ("gray", "gbrp", *P4, "gbrap", *YUVA)
 PACKED = ("rgb24", "bgr24", "rgba", "bgra", "argb", "abgr")
 # the filters of two videos, whose states may be those of a graph of several ("more": their further planes)
-PAIRS = ("psnr", "identity", "msad", "ssim", "corr", "more")
+PAIRS = ("psnr", "identity", "msad", "ssim", "corr", "vif", "more")
 _TAPS = [round(float(np.float32(v)) * 32768) for v in (0.054488685, 0.244201342, 0.402619947, 0.244201342, 0.054488685)]
 
 
@@ -262,6 +262,19 @@ def _corr(fs, _):
     return a
 
 
+def _vif(fs, _):
+    a, b = fs[0], fs[1]
+    _whole(a, "vif")
+    if (a.fmt, a.w, a.h) != (b.fmt, b.w, b.h):
+        raise ValueError("vif: of two videos of one size and format")
+    a.flush()
+    b.flush()
+    if min(a.size(0)) < 40:  # the filters of the smaller scales reflect at the sides only once
+        raise ValueError(f"vif: of {a.w}x{a.h}: at least 40 each way")
+    _measure(a, "vif", [a.size(0)] * 2, "hand", [a.names[0], b.names[0]], {"planes": [a.size(0)]})
+    return a
+
+
 def _two(f):
     return lambda fs, o: f(fs, o)
 
@@ -285,6 +298,7 @@ FILTERS = {
     "freezedetect": (_ALL, ["noise/n", "duration/d"], _one(_freezedetect)),
     "vmafmotion": (_YUV, [], _one(_vmafmotion)),
     "corr": (("gray", *P4, *YUVA, "gbrp", "gbrap"), [], _two(_corr)),
+    "vif": (("gray", *P4), [], _two(_vif)),
     "idet": (_YUV, ["intl_thres", "prog_thres", "rep_thres", "half_life", "analyze_interlaced_flag"], _one(_idet)),
     "siti": (("yuv420p", "yuv422p"), ["print_summary"], _one(_siti)),
     "blurdetect": (("gray", "gbrp", *P4, "gbrap", *YUVA), ["high", "low", "radius", "block_pct", "block_width", "block_height", "planes"], _one(_blurdetect)),
@@ -838,9 +852,97 @@ class _Corr(_Report):
         self.say("corr%s average:%f min:%f max:%f" % (each, self.total / self.n, self.least, self.most))
 
 
+# vf_vif.c's four filters
+_VIF = [np.array(v.split(), np.float64).astype(np.float32) for v in (
+    "0.00745626912 0.0142655009 0.0250313189 0.0402820669 0.0594526194 0.0804751068 0.0999041125 0.113746084 0.118773937 "
+    "0.113746084 0.0999041125 0.0804751068 0.0594526194 0.0402820669 0.0250313189 0.0142655009 0.00745626912",
+    "0.0189780835 0.0558981746 0.120920904 0.192116052 0.224173605 0.192116052 0.120920904 0.0558981746 0.0189780835",
+    "0.054488685 0.244201347 0.402619958 0.244201347 0.054488685",
+    "0.166378498 0.667243004 0.166378498")]
+# glibc's log2f (e_log2f.c, its table and polynomial): numpy's own log2 is not the same to the last bit
+_INVC = np.array([float.fromhex(v) for v in (
+    "0x1.661ec79f8f3bep+0 0x1.571ed4aaf883dp+0 0x1.49539f0f010bp+0 0x1.3c995b0b80385p+0 0x1.30d190c8864a5p+0 0x1.25e227b0b8eap+0 "
+    "0x1.1bb4a4a1a343fp+0 0x1.12358f08ae5bap+0 0x1.0953f419900a7p+0 0x1p+0 0x1.e608cfd9a47acp-1 0x1.ca4b31f026aap-1 "
+    "0x1.b2036576afce6p-1 0x1.9c2d163a1aa2dp-1 0x1.886e6037841edp-1 0x1.767dcf5534862p-1").split()])
+_LOGC = np.array([float.fromhex(v) for v in (
+    "-0x1.efec65b963019p-2 -0x1.b0b6832d4fca4p-2 -0x1.7418b0a1fb77bp-2 -0x1.39de91a6dcf7bp-2 -0x1.01d9bf3f2b631p-2 "
+    "-0x1.97c1d1b3b7afp-3 -0x1.2f9e393af3c9fp-3 -0x1.960cbbf788d5cp-4 -0x1.a6f9db6475fcep-5 0x0p+0 0x1.338ca9f24f53dp-4 "
+    "0x1.476a9543891bap-3 0x1.e840b4ac4e4d2p-3 0x1.40645f0c6651cp-2 0x1.88e9c2c1b9ff8p-2 0x1.ce0a44eb17bccp-2").split()])
+_POLY = [float.fromhex(v) for v in "-0x1.712b6f70a7e4dp-2 0x1.ecabf496832ep-2 -0x1.715479ffae3dep-1 0x1.715475f35c8b8p0".split()]
+
+
+def _log2f(x):
+    """Of float32 numbers that are normal and above 0."""
+    ix = x.view(np.uint32).astype(np.int64)
+    tmp = ix - 0x3f330000
+    i = (tmp >> 19) & 15
+    r = (ix - (tmp & ~0x7fffff)).astype(np.uint32).view(np.float32).astype(np.float64) * _INVC[i] - 1
+    r2 = r * r
+    y = _POLY[0] * r2 + (_POLY[1] * r + _POLY[2])
+    y = y * r2 + (_POLY[3] * r + (_LOGC[i] + (tmp >> 23)))
+    return np.where(ix == 0x3f800000, 0.0, y).astype(np.float32)
+
+
+def _blurred(x, taps):
+    """vif_filter1d: along the columns, then along the rows, each sum from the first tap on."""
+    for axis in (0, 1):
+        n, half = x.shape[axis], len(taps) // 2
+        at = np.abs(np.arange(-half, n + half))
+        at = np.where(at >= n, 2 * n - at - 1, at)
+        total = np.zeros_like(x)
+        for k, c in enumerate(taps):
+            total += c * np.take(x, at[k:k + n], axis)
+        x = total
+    return x
+
+
+def _vif_scores(ref, main):
+    """compute_vif2 on two planes of float32."""
+    f, scores = np.float32, []
+    eps, two, one, zero = f(1e-10), f(2), f(1), f(0)
+    for scale, taps in enumerate(_VIF):
+        if scale:
+            h, w = ref.shape
+            ref, main = (_blurred(v, taps)[:h // 2 * 2:2, :w // 2 * 2:2] for v in (ref, main))
+        mu1, mu2 = _blurred(ref, taps), _blurred(main, taps)
+        s1 = np.maximum(_blurred(ref * ref, taps) - mu1 * mu1, zero)
+        s2 = np.maximum(_blurred(main * main, taps) - mu2 * mu2, zero)
+        s12 = np.maximum(_blurred(ref * main, taps) - mu1 * mu2, zero)
+        g = s12 / (s1 + eps)
+        sv = s2 - g * s12
+        flat = s1 < eps
+        g, sv, s1 = np.where(flat, zero, g), np.where(flat, s2, sv), np.where(flat, zero, s1)
+        still = s2 < eps
+        g, sv = np.where(still, zero, g), np.where(still, zero, sv)
+        sv, g = np.where(g < 0, s2, sv), np.where(g < 0, zero, g)
+        sv, g = np.maximum(sv, eps), np.minimum(g, f(100))
+        num = _log2f(one + g * g * s1 / (sv + two))
+        den = _log2f(one + s1 / two)
+        num, den = (np.add.accumulate(np.add.accumulate(v, axis=1, dtype=f)[:, -1], dtype=f)[-1] for v in (num, den))
+        scores.append(float(one if den <= np.finfo(f).eps else num / den))
+    return scores
+
+
+class _Vif(_Report):
+    def __init__(self, info):
+        super().__init__(info)
+        self.total, self.least, self.most = [0.0] * 4, [math.inf] * 4, [-math.inf] * 4
+
+    def take(self, got, n):
+        size = self.info["planes"][0]
+        main, ref = (_plane(got[i], size).astype(np.float32) - np.float32(128) for i in (0, 1))
+        for i, score in enumerate(_vif_scores(ref, main)):
+            self.total[i] += score
+            self.least[i], self.most[i] = min(self.least[i], score), max(self.most[i], score)
+
+    def summary(self):
+        for i in range(4):
+            self.say("VIF scale=%d average:%f min:%f: max:%f" % (i, self.total[i] / self.n, self.least[i], self.most[i]))
+
+
 _REPORTS = {"psnr": _Psnr, "identity": _Identity, "msad": _Identity, "ssim": _Ssim, "blackdetect": _Blackdetect, "bbox": _Bbox,
             "cropdetect": _Cropdetect, "scdet": _Scdet, "freezedetect": _Freezedetect, "vmafmotion": _Vmafmotion,
-            "corr": _Corr, "idet": _Idet, "siti": _Siti, "blurdetect": _Blurdetect, "blockdetect": _Blockdetect, "blackframe": _Blackframe}
+            "corr": _Corr, "vif": _Vif, "idet": _Idet, "siti": _Siti, "blurdetect": _Blurdetect, "blockdetect": _Blockdetect, "blackframe": _Blackframe}
 
 
 class Reports:

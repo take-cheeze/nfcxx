@@ -589,7 +589,7 @@ PREFIX = "uvw"
 # Filters of several videos, and which frames go together (framesync.c): as many as the longest has, the last of each
 # again; up to the end of the shortest; or as many as the first has. main: as longest, but the first must not end first
 SYNC = dict.fromkeys("""overlay blend hstack vstack xstack xmedian mix lut2 maskedmin maskedmax maskedmerge maskedclamp maskedthreshold limitdiff
-alphamerge midequalizer haldclut morpho varblur multiply psnr identity msad ssim corr""".split(), "longest") | {"mergeplanes": "shortest", "threshold": "shortest", "displace": "first",
+alphamerge midequalizer haldclut morpho varblur multiply psnr identity msad ssim corr""".split(), "longest") | {"mergeplanes": "shortest", "vif": "shortest", "threshold": "shortest", "displace": "first",
                                                           "premultiply": "main", "unpremultiply": "main", "remap": "first",
                                                           "streamselect": "shortest"}
 # These say it themselves (vision_ffmpeg_time), and scale2ref puts no frames together: each of its results is of one video
@@ -602,6 +602,8 @@ def _across(name, args):
         return None, args
     if name not in SYNC:
         raise ValueError(f"{name}: of two videos")
+    if name == "vif" and args:
+        raise ValueError("vif: has no options")
     rule, kept = SYNC[name], []
     for part in args.split(":") if args else []:
         key, _, value = (v.strip() for v in part.partition("="))
