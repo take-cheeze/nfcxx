@@ -586,7 +586,7 @@ ivar_dyn() { "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-i
 if "$MRBC" -o "$work/ivmod.rite" "$dir/ivar_module_slots.rb" > /dev/null 2>&1 &&
   "$MRBC" -o "$work/ivmod_break.rite" "$dir/ivar_module_slots_break.rb" > /dev/null 2>&1; then
   static_dyn=$(ivar_dyn "$work/ivmod.rite") break_dyn=$(ivar_dyn "$work/ivmod_break.rite")
-  static_s=$("$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids --ivar-slot-hints "$work/ivmod.rite" 2> /dev/null |
+  static_s=$("$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --no-shared-dispatch --sym-ids --ivar-slot-hints "$work/ivmod.rite" 2> /dev/null |
     grep -c '&"mrbbc_\(getiv\|setiv\)_[sf]"')
   if [ "$static_dyn" != 0 ] || [ "$static_s" -lt 10 ] || [ "$break_dyn" != 1 ]; then
     echo "FAIL module slots: dynamic ivar sites [$static_dyn static, $break_dyn with a receiver that lacks the name], expected 0 and 1; static sites $static_s"

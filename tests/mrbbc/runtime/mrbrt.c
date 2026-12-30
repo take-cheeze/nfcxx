@@ -10044,7 +10044,8 @@ void mrbbc_getiv_i(MV *dst, const MV *self, int name) {
     return;
   }
   if (tag_of(self) != MRBBC_OBJ) {
-    mrbbc_getiv(dst, self, sym_name(sym_static_id(name)));
+    v = ivar_ref_i(self, name);
+    rc_fput(dst, v != NULL ? *ivar_val(v) : nil_value());
     return;
   }
   if (pk_obj(self)) {

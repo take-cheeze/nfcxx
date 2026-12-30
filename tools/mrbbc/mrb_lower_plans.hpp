@@ -3962,7 +3962,7 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
         }
         // a method of the receiver's class, told by its class word as RECV_GUARD tells it: a reader's slot or the method's
         // fast code; a receiver of no such class bails
-        if (!ivar_direct_on() || g_shared_dispatch) return {};
+        if (!ivar_direct_on() || g_compact) return {};
         // slot j of an accessor of the classes (emit_accessor_guarded's: one slot in each layout), or -1
         auto acc_slot = [&](const std::pair<std::string, bool> &acc, const std::vector<std::string> &classes) {
           long j = 0;

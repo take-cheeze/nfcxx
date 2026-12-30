@@ -965,7 +965,7 @@ constexpr int kGcObj = 5, kObjIv = 8, kObjSlots = 24, kObjSlotBytes = 16, kObjNs
 bool ivar_direct_on();
 bool packed_direct(const Shared &sh, int m) {
   const auto it = sh.packed_acc.find(m);
-  return it != sh.packed_acc.end() && it->second.kind != kPkF32 && ivar_direct_on() && !g_shared_dispatch;
+  return it != sh.packed_acc.end() && it->second.kind != kPkF32 && ivar_direct_on() && !g_compact;
 }
 void emit_packed_direct(Ctx &c, const Shared &sh, int m, const std::string &ret, const std::string &argv, const std::string &val,
                         bool give, const std::string &done, const std::string &rec = "") {

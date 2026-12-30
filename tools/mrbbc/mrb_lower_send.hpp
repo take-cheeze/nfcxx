@@ -512,7 +512,7 @@ std::string obj_cls_word(Ctx &c, const std::string &addr) {
 void emit_accessor_guarded(Ctx &c, Shared &sh, int m, const std::vector<std::string> &classes, const std::string &ret,
                            const std::string &argv, bool give) {
   const auto &acc = sh.accessors.at(m);
-  long j = ivar_direct_on() && !g_shared_dispatch ? 0 : -1;
+  long j = ivar_direct_on() && !g_compact ? 0 : -1;
   for (std::size_t i = 0; i < classes.size() && j >= 0; ++i) {
     if (g_ivar_fam.count(classes[i]) == 0) {
       j = -1;
