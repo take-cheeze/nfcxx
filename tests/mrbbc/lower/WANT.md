@@ -172,4 +172,6 @@ word_load is CRuby's: mruby's unpack1 refuses an unsigned 64-bit Integer past 2^
 sort_large and sym_block_kept are CRuby's: mruby has no tally or each_cons in this build, and its sort is not stable.
 fast_entry_inline, const_site, dyn_attr_ic and dyn_send_cache are CRuby's: this build of mruby has no send, instance_variable_set, remove_const or
 const_set.
+send_splat_self, dyn_attr_kept and bind_any_count are CRuby's too: mruby has no send, instance_variable_set or public_send here, and it gives
+a lambda any count of arguments.
 attr_link is CRuby's run (the pinned mruby has no `instance_method`).

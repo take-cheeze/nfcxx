@@ -1091,9 +1091,39 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
       }
       if (!c.enter_given.empty()) {
         const std::string r1 = c.fresh();
-        out << "  (let " << r1 << " (ptr unsigned_char) (offset $\"frame\" " << kV() << "))\n"
-            << "  (let " << c.enter_given << " long (call long &\"mrbbc_bind\" " << r1 << " %1 %3 %4 (const long "
-            << c.enter_shape << ")))\n";
+        const std::string w = wty();
+        out << "  (let " << r1 << " (ptr unsigned_char) (offset $\"frame\" " << kV() << "))\n";
+        if (g_enter_inline && word_layout() && !g_rc_counts && !g_rc_heap && ((c.enter_shape >> 6) & 0x3fffUL) == 0 && req <= 8) {
+          // BIND_INLINE: mrbbc_bind's two first cases in place, for a body whose frame mrbbc_method_enter makes (one with
+          // a rescue or an ensure): only required parameters and no keywords given. As many arguments are copied; a body
+          // of no parameters takes any count. Any other call is the runtime's.
+          const std::string ok = c.fresh(), full = c.fresh();
+          out << "  (let " << c.enter_given << " long (const long 0))\n";
+          if (req != 0) {
+            // (one test: the keyword flag and the count's difference are both zero)
+            const std::string diff = c.fresh(), any = c.fresh();
+            out << "  (let " << diff << " long (wsub long %3 (const long " << req << ")))\n"
+                << "  (let " << any << " long (or long %4 " << diff << "))\n"
+                << "  (let " << ok << " bool (eq long " << any << " (const long 0)))\n";
+          } else {
+            out << "  (let " << ok << " bool (eq long %4 (const long 0)))\n";
+          }
+          out << "  (if " << ok << " (then\n";
+          for (unsigned long i = 1; i <= req; ++i) {
+            const std::string sp = c.fresh(), v = c.fresh(), dp = c.fresh();
+            out << "    (let " << sp << " (ptr " << w << ") (offset %1 " << i * g_value_bytes << "))\n"
+                << "    (let " << v << " " << w << " (load " << w << " " << sp << "))\n"
+                << "    (let " << dp << " (ptr " << w << ") (offset $\"frame\" " << i * g_value_bytes << "))\n"
+                << "    (store " << w << " " << dp << " " << v << ")\n";
+          }
+          out << "  ) (else\n"
+              << "    (let " << full << " long (call long &\"mrbbc_bind\" " << r1 << " %1 %3 %4 (const long " << c.enter_shape
+              << ")))\n"
+              << "    (set " << c.enter_given << " " << full << ")))\n";
+        } else {
+          out << "  (let " << c.enter_given << " long (call long &\"mrbbc_bind\" " << r1 << " %1 %3 %4 (const long "
+              << c.enter_shape << ")))\n";
+        }
       }
     }
   } else if (block_bind && c.frame_in_gcf) {

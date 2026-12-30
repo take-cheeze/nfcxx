@@ -6677,23 +6677,45 @@ and 37.0 million with the C backend, 1.6 % apart.
   rarely run way's call and not on the way that is taken, or not at all. A marker is dropped with the stores before it
   only where the register holds a value that was stored, so the collector of a callee finds a value the register had.
   The C emitter and nfcast-rb ignore both statements; `--no-frame-dead` says neither. The gain is small because stores
-  only move to rarely run code (looser rules cost more in register moves than the stores they saved) and several slow
-  ways of the lowering are not marked `(unlikely)` yet.
+  only move to rarely run code (looser rules cost more in register moves than the stores they saved). Marking the
+  remaining slow ways (`mrbbc_binop_at`, `mrbbc_getidx_at`, `mrbbc_flt_box`) rare was measured and gains nothing
+  (38.11 against 38.07 million).
+- **The runtime's kept answers, a fourth round** (37.3 to 35.7 million; the runtime 7.0 to 5.5). Each short way is one
+  the general function would give, behind the tests the caches already make.
+  - SPLAT_SELF: `send(*DISPATCH[op])` of a name alone (half the CPU's instructions) runs the method on the receiver's
+    own register, as a send of a literal name does, when SPLAT_KEPT's answer is kept and the answer goes to the
+    receiver's place (the lowered site: R[a] of the caller's frame). A call with arguments builds its vector in a
+    function of its own, filled before the frame is entered, so the call without them has no array on its stack and no
+    stack check. The method sees the Array in neither. 147 instructions a call to 104, and 50 more with arguments.
+  - ARYCAT_ARG_INLINE: the splat before such a send moves the Array's word in place (R[a] nil, R[a+1] an Array) and
+    calls `mrbbc_ary_cat_arg` for anything else.
+  - ACCESSOR_KEPT: `mrbbc_find_ic_self`'s kept hit (this receiver, this method epoch, this call, a public method) on a
+    run-time reader (a definition with a variable and no argument, without an alias owner) hands
+    `mrbbc_dyn_attr_call` the variable itself when the reader's cell (DYN_ATTR_IC, now by thread) has this object's for
+    this ivar epoch; any other lookup clears it (`def_pending`), and the call then reads through the name as before.
+    `@conf.loglevel` is 81 instructions where it was 105.
+  - ROTATE_HALF and SPLICE_SAME of eight elements move the words in pairs (`rotate!(8)` 92 to 52, the slice 106 to
+    80).
+  - BIND_INLINE: a block without parameters takes any count without `mrbbc_bind` (the scanline blocks: `mrbbc_bind`'s
+    second case, which gives 0 for any count), and a body whose frame `mrbbc_method_enter` makes binds its required
+    parameters in place when the count is theirs and no keywords came. `--no-enter-inline` turns both off.
+  - pathb-cg threads one way of a predecessor's own conditional branch through a block that only tests a phi, as it
+    does a jump (not where the branch's other way already goes there): 0.12 million.
 
 What is left, by the last profile (millions of instructions a frame):
 
-- Between the backends, 0.6: `mrbbc_user_call_kw` 0.28 (gcc makes it one function with its caller; pathb-cg has no
-  inlining), the CPU's loop 0.17, the APU's three samplers 0.35 together (mostly the flag of an unboxed Float pair that
-  crosses blocks with side effects), the PPU's second scanline block 0.10.
-- In both, the PPU's scanline block is 15.3 of the 37.6 million (about 2,000 instructions for 8 pixels): about 200
-  stores to the frame's registers stay on the way that is taken (marking `mrbbc_binop_at`, `mrbbc_getidx_at`,
-  `mrbbc_flt_box` and the remaining `mrbbc_getiv_ic` ways `(unlikely)` is the next step for FRAME_DEAD), the tests of a
-  slot for unset and an unboxed Float (which only types checked at run time could spare here), the frozen test of each
-  write (17 a call), and the three tests of a receiver for a plain object (26 a call).
-- In the runtime (6.9 million): `mrbbc_send_splat` 1.45 (the vector's frame, the copy and the stack protector),
-  `mrbbc_ary_splice` 0.84 and `mrbbc_send_more` 0.71 (`load_tiles`), the run-time accessor `@conf.loglevel` 1.0
-  (`mrbbc_find_ic_self`, `mrbbc_dyn_attr_call`, `mrbbc_getiv_ic`; the site could read the slot behind the cell's hit),
-  and `mrbbc_ary_cat_arg` and `mrbbc_bind` at 0.28 each.
+- Between the backends, nothing in the total: 35.70 with pathb-cg against 35.74 with the C emitter and gcc -O2 (37.31
+  and 37.21 before the fourth round). gcc still makes `mrbbc_user_call_kw` (0.28) one function with its caller, and
+  pathb-cg's lowered code is shorter elsewhere by as much.
+- In both, the PPU's scanline block is 15.3 of the 35.7 million (about 2,000 instructions for 8 pixels): about 200
+  stores to the frame's registers stay on the way that is taken, the tests of a slot for unset and an unboxed Float
+  (which only types checked at run time could spare here), the frozen test of each write (17 a call), and the three
+  tests of a receiver for a plain object (26 a call).
+- In the runtime (5.5 million): `mrbbc_send_splat` 1.28 with its vector (the tests of the Array, the receiver and the
+  kept answer are 90 of its 104 instructions: the 256 names of one site need the table), `mrbbc_find_ic_self` 0.88 (60
+  a call at the accessor's site; reading the slot in the lowered code behind the cell's hit would need a second way
+  out of the site's dispatch), `mrbbc_ary_splice` 0.63 and `mrbbc_send_more` 0.40 (the tests of two plain Arrays),
+  `mrbbc_find_dyn_c` 0.38, `mrbbc_it_next` 0.32, `mrbbc_user_call_kw` 0.28 and `mrbbc_getidx_at` 0.25.
 
 Tests: `tests/mrbbc/lower/fast_entry_edges.rb` and the counts of `run.sh`'s `fast_entry` check;
 `tests/pathb-cg/run.sh` ("partial loads and rare blocks"); `tests/mrbbc/lower/dispatch_table.ir`, which `run.sh`'s
@@ -6702,6 +6724,10 @@ fails, a frozen self, an unset variable, a Float where an Integer was, and bodie
 while, every other time, and always) with `run.sh`'s "ivar guard object" counts; `tests/mrbbc/lower/send_kept_hit.rb`. The third round: `tests/mrbbc/lower/fast_entry_gate.rb`, `send_splat_kept.rb`,
 `ary_splice_rotate.rb`, `int_bit_step.rb` and `frame_dead.rb` with their counts in `run.sh`, and
 `tests/pathb-cg/run.sh` ("branches decided before, overflow flags, tail calls only", "delayed stores").
+The fourth: `tests/mrbbc/lower/send_splat_self.rb` (a method that changes the table and the entry, allocates, raises
+and sends again; no Array, a subclass's, a frozen one, a Hash at the end, a redefinition, a singleton method, a private
+name), `dyn_attr_kept.rb` (a writer's store, a removed variable, another object, a def, a singleton method, an alias, a
+private reader), `bind_any_count.rb`, and `$ja`/`$jb` in `tests/pathb-cg/run.sh` ("partial loads and rare blocks").
 
 ### Where the compiled code is behind gcc's C++ (the battle simulator)
 
