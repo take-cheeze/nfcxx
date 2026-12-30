@@ -6254,10 +6254,20 @@ tens of thousands of pairs of a class and a name, misses included.
 - `super_cache` keeps where a `super` goes on (`super_def`) by the class of self, the owner, the kind and the name, for one
   `meth_epoch`: the walk lists all of self's ancestors. An object with singleton methods or modules of its own is not kept.
 - `site_answers` (SITE_ANSWERS) has what the send cells were last filled with, by the receiver's class (a class value: itself), the name, the
-  finder and the count of arguments, for one `meth_epoch`. A site that sees several classes takes its next answer from there. Only answers that
-  any caller and any receiver of the class gets are in it: a fast cell (public or a self call, no alias or `define_method` body), or a miss.
+  finder and the count of arguments (which is in the slot's hash too: `option(a)` and `option(a, b)` do not take each other's place), for
+  one `meth_epoch`. A site that sees several classes takes its next answer from there. Only answers that any receiver of the class gets are
+  in it: a miss, or a filled cell whose method the finder found too. A fast one (public or a self call, no alias or `define_method` body)
+  is taken as it is; any other (an accessor, an alias, a `define_method` body, a call with keywords, a private method) goes through
+  `ic_hit`, as the cell of a site that sees its class again does: the visibility for the caller, the count, and what the call has pending.
   A value of a core class keeps the program's method in its cell as a plain object does, except under a builtin's name: while an alias of
-  the builtin runs on a value, the program's method is hidden from that value (`alias_skips`), and nothing found then is kept.
+  the builtin runs on a value, the program's method is hidden from that value (`alias_skips`), which a cell read in place does not ask.
+  Such a method, and an alias of a builtin (`blank?` for `empty?`), is an answer that fills no cell (`cell` 0): the sites ask
+  `alias_skips` before they look.
+- `mrbbc_find_ic` takes a fast cell for another plain object of the cell's class without leaving its frame, as `mrbbc_find_ic_self` does
+  (the objects of a list, one after the other).
+- `ancestor_answers` keeps `has_ancestor`'s walks by the two classes for one `meth_epoch`: the tests of what a value is (a Mutex, a Queue,
+  a Thread, an Enumerable) ask the same pairs at every send, and a Rails model's class has about a hundred modules to walk.
+  `-DMRBBC_ANCESTOR_CHECK=1` walks at every hit too and aborts on an answer that differs. Not with `MRBBC_SMALL_SYMBOLS`.
 - `core_rows` is the index of `mrbbc_core_methods`' lines by class name; a class of the program, which has no line, read them all.
 - A method name given as a String (`public_send("x_#{y}")`) is looked up as its symbol's text (`name_cstr`), which has one address,
   and `sym_text_cache` finds the symbol of a text at another address, or that there is none, without searching the table.
