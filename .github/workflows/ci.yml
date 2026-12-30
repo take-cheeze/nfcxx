@@ -871,6 +871,8 @@ jobs:
               tests/ehshim/run.sh
               NFCXX_BACKEND=pathb tests/lib/run.sh
               ASAN_BACKEND=pathb tests/asan/run.sh
+          # Stage 3 is three legs: in one they took 47 minutes, the longest of the run by 10. The suites of each leg are in
+          # the order they had there, and each leg installs what was installed before its first suite.
           - name: Path B stage 3 (IR to QBE translation validation) and hosted Path B (NFCXX_PATH=b)
             run: |
               # tests/qbe-as and tests/pathb-cg run riscv64 programs with these, and skip them without
@@ -880,11 +882,19 @@ jobs:
               tests/qbe-as/run.sh
               tests/pathb-cg/run.sh
               sudo apt-get install -y -q --no-install-recommends gdb clang g++-aarch64-linux-gnu
+              tests/pathb-cg/no-qbe.sh
+              ruby tests/mrustc/check-asm-cut.rb
+              tests/pathb-qbe/hosted.sh
+              tests/pathb-qbe/static_linkage.sh
+          - name: Path B JIT (x86-64, riscv64 and aarch64 Mach-O)
+            run: |
+              sudo apt-get install -y -q --no-install-recommends g++-riscv64-linux-gnu qemu-user gdb clang g++-aarch64-linux-gnu
               tests/pathb-jit/all.sh
               PATHB_JIT_ARCH=riscv64 tests/pathb-jit/all.sh
               PATHB_JIT_ARCH=aarch64 PATHB_JIT_MACHO=1 tests/pathb-jit/all.sh   # macOS's objects and calling convention
-              tests/pathb-cg/no-qbe.sh
-              ruby tests/mrustc/check-asm-cut.rb
+          - name: Path B code generator on other targets, debug information and the vectorizer
+            run: |
+              sudo apt-get install -y -q --no-install-recommends g++-riscv64-linux-gnu qemu-user gdb clang g++-aarch64-linux-gnu
               tests/pathb-cg/cross.sh arm64
               tests/pathb-cg/cross.sh rv64
               PATHB_CG_REQUIRE=1 PATHB_CG_FUZZ=100 tests/pathb-cg/cross.sh i386
@@ -903,8 +913,6 @@ jobs:
               tests/vectorize/zmm.sh
               tests/vectorize/fits.sh
               tests/vectorize/assoc/run.sh
-              tests/pathb-qbe/hosted.sh
-              tests/pathb-qbe/static_linkage.sh
           - name: Safe pointers (-fsafe-pointers, with the sweep of the Path B probes)
             # tests/pathb-qbe/cases/gaps_regex.cpp takes about 275 s to compile on a developer machine, so it
             # ran into the default 300 s Path B limit on the CI runner. The limit is raised for this step only.
@@ -1400,10 +1408,16 @@ jobs:
     timeout-minutes: 60
     strategy:
       fail-fast: false
-      # The prelude's programs, 436 builds of the whole prelude, took 47 of the job's 53 minutes beside the other tests on one machine.
+      # The prelude's programs, 436 builds of the whole prelude, took 47 of the job's 53 minutes beside the other tests on one machine,
+      # and 28 minutes on one of their own: they are two shards (MRBBC_PRELUDE_SHARD).
       matrix:
-        part: [prelude, rest]
-    name: mrbc-rb (${{ matrix.part }})
+        include:
+          - part: prelude
+            shard: 1/2
+          - part: prelude
+            shard: 2/2
+          - part: rest
+    name: mrbc-rb (${{ matrix.part }}${{ matrix.shard && format(' {0}', matrix.shard) || '' }})
     env:
       RUBY_YJIT_ENABLE: "1"
     steps:
@@ -1455,8 +1469,8 @@ jobs:
           git submodule update --init --depth 1 3rd/naraku
           bash tests/mrbbc/runtime/naraku.sh > /dev/null
           bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=pathb-qbe-emit  # (half the time of each build under Ruby)
-          MRBBC_PRELUDE_NATIVE=1 bundle exec ruby tests/bc2cpp/mrbbc_prelude.rb
-          bundle exec ruby tests/bc2cpp/mrbbc_attr_link_default.rb
+          MRBBC_PRELUDE_NATIVE=1 MRBBC_PRELUDE_SHARD=${{ matrix.shard }} bundle exec ruby tests/bc2cpp/mrbbc_prelude.rb
+          [ "${{ matrix.shard }}" != 1/2 ] || bundle exec ruby tests/bc2cpp/mrbbc_attr_link_default.rb
 
       - name: mrbbc backend lowering and runtime
         if: matrix.part == 'rest'
