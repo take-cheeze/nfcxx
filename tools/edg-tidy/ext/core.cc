@@ -9,6 +9,7 @@
 #include <cstring>
 #include <map>
 #include <regex>
+#include "textscan.h"
 #include <set>
 
 namespace edgtidy {
@@ -1132,13 +1133,14 @@ bool post(const SourceBuffer &buf, size_t at, const char *entity, Diagnostic &d)
   };
   /* clang's matchers do not see through `using llvm::X;`. */
   auto by_using = [&](const char *name) {
+    if (t.find(std::string("llvm::") + name) == std::string::npos) return false;
     return std::regex_search(t.substr(0, at),
                              std::regex(std::string("\\busing\\s+(::)?llvm::") + name + "\\s*;"));
   };
   if (d.check == "llvm-twine-local") {
     const std::string h = head();
-    if (std::regex_search(h, std::regex("\\bdecltype\\b"))) return false;
-    if (by_using("Twine") && !std::regex_search(h, std::regex("llvm::Twine|\\bauto\\b"))) {
+    if (has_word(h, "decltype")) return false;
+    if (by_using("Twine") && h.find("llvm::Twine") == std::string::npos && !has_word(h, "auto")) {
       return false;
     }
   } else if (d.check == "llvm-prefer-register-over-unsigned") {
@@ -1175,11 +1177,11 @@ bool post(const SourceBuffer &buf, size_t at, const char *entity, Diagnostic &d)
     if (p != std::string::npos) {
       size_t q = p;
       while (q < before.size() && (isalnum((unsigned char)before[q]) || before[q] == '_')) ++q;
-      if (q > p && std::regex_search(t, std::regex("#[ \\t]*define[ \\t]+" + before.substr(p, q - p) + "\\b"))) {
+      if (q > p && defines_macro(t, std::string_view(before).substr(p, q - p))) {
         return false;
       }
     }
-    if (std::regex_search(head(), std::regex("\\bstatic\\b")) && entity != nullptr) {
+    if (has_word(head(), "static") && entity != nullptr) {
       d.message = std::string("place static function '") + entity +
                   "' outside of an anonymous namespace";
     }
@@ -1192,7 +1194,7 @@ bool post(const SourceBuffer &buf, size_t at, const char *entity, Diagnostic &d)
   } else if (d.check == "cppcoreguidelines-misleading-capture-default-by-value") {
     const size_t close = t.find(']', at), eq = t.find('=', at);
     if (close == std::string::npos || eq == std::string::npos || eq > close) return false;
-    if (std::regex_search(t.substr(at, close - at), std::regex("\\bthis\\b"))) {
+    if (has_word(std::string_view(t).substr(at, close - at), "this")) {
       d.message.replace(d.message.find("implicitly capture"), 18, "capture");
     }
     move_to(eq);

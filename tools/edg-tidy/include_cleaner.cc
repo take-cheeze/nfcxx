@@ -154,6 +154,7 @@ struct Declarations {
   std::unordered_map<std::string, std::set<std::string>> by_last; /* last part -> qualified */
   std::set<int> specialising; /* files that specialise a template or declare operators */
   std::unordered_map<std::string, Names> bases; /* class name -> the names of its bases */
+  Names constructed;                            /* the classes that declare a constructor */
   std::vector<std::pair<std::string, int>> directives; /* global `using namespace`, and its file */
 
   void add(const std::vector<std::string> &scope, const std::string &name, int file) {
@@ -313,7 +314,14 @@ class Parser {
         }
       }
       if (at(j) == "{") {
-        if (name) add(at(name), name);
+        if (name) {
+          add(at(name), name);
+          const size_t end = skip_group(j);
+          for (size_t k = j + 1; k + 1 < end; ++k) {
+            if (at(k) == "{") k = skip_group(k) - 1;
+            else if (at(k) == at(name) && at(k + 1) == "(" && at(k - 1) != "~") d_.constructed.insert(at(name));
+          }
+        }
         if (key == "enum" && !scoped) {
           const size_t end = skip_group(j);
           bool expect = true;
@@ -385,7 +393,7 @@ class Parser {
           i = end;
           continue;
         }
-        if (!function && !initialiser && i > 0 && plain_name(t_[i - 1]) && (i < 2 || at(i - 2) != "::")) {
+        if (!function && !initialiser && i > 0 && plain_name(t_[i - 1]) && (i < 2 || (at(i - 2) != "::" && at(i - 2) != "~"))) {
           add(at(i - 1), i - 1);
         }
         function = true;
@@ -455,7 +463,14 @@ struct File {
   std::vector<Include> includes;
 };
 
+/* A function-like macro: what its arguments become. */
+struct MacroDef {
+  std::vector<std::string> params;
+  std::vector<Token> body;
+};
+
 struct Unit {
+  std::unordered_map<std::string, MacroDef> functions;
   std::vector<File> files; /* 0 is the main file */
   Declarations decls;
   std::unordered_map<std::string, FileSet> macros;
@@ -537,6 +552,18 @@ Unit read_unit(const std::string &main_path, const std::string &preprocessed) {
       const std::string name = l.substr(8, e - 8);
       u.macros[name].insert(current);
       if (l.compare(e, std::string::npos, " " + name) == 0) u.self_macros.insert(name);
+      if (e < l.size() && l[e] == '(') {
+        std::vector<Token> t;
+        lex(l.substr(e), current, t);
+        MacroDef def;
+        size_t k = 1;
+        for (; k < t.size() && t[k].text != ")"; ++k) {
+          if (t[k].id) def.params.push_back(t[k].text);
+          else if (t[k].text == "...") def.params.push_back("__VA_ARGS__");
+        }
+        if (k < t.size()) def.body.assign(t.begin() + static_cast<std::ptrdiff_t>(k) + 1, t.end());
+        u.functions[name] = std::move(def);
+      }
       continue;
     }
     if (l.empty() || l[0] == '#' || builtin) continue;
@@ -566,9 +593,58 @@ Unit read_unit(const std::string &main_path, const std::string &preprocessed) {
   return u;
 }
 
+/* Which parameters of each macro only make other tokens (`#x`, `a_##x`), or are
+   handed on to such a parameter: what is written for one names nothing. */
+std::unordered_map<std::string, std::vector<bool>> pasted_parameters(const Unit &u) {
+  std::unordered_map<std::string, std::vector<bool>> out;
+  for (const auto &[name, def] : u.functions) out[name].assign(def.params.size(), false);
+  for (int round = 0; round < 4; ++round) {
+    bool changed = false;
+    for (const auto &[name, def] : u.functions) {
+      const std::vector<Token> &b = def.body;
+      for (size_t p = 0; p < def.params.size(); ++p) {
+        if (out[name][p]) continue;
+        bool used = false, plain = false;
+        std::vector<std::pair<std::string, size_t>> calls; /* open calls and the argument */
+        for (size_t i = 0; i < b.size(); ++i) {
+          const std::string &t = b[i].text;
+          if (t == "(") {
+            calls.emplace_back(i && out.count(b[i - 1].text) ? b[i - 1].text : std::string(), 0);
+          } else if (t == ")" && !calls.empty()) {
+            calls.pop_back();
+          } else if (t == "," && !calls.empty()) {
+            ++calls.back().second;
+          } else if (t == def.params[p]) {
+            used = true;
+            const bool pasted = (i > 0 && b[i - 1].text == "#") || (i + 2 < b.size() && b[i + 1].text == "#" && b[i + 2].text == "#");
+            if (pasted) continue;
+            if (!calls.empty() && !calls.back().first.empty()) {
+              const std::vector<bool> &inner = out[calls.back().first];
+              if (calls.back().second < inner.size() && inner[calls.back().second]) continue;
+            }
+            plain = true;
+          }
+        }
+        if (used && !plain) out[name][p] = changed = true;
+      }
+    }
+    if (!changed) break;
+  }
+  return out;
+}
+
 std::string read_file(const std::string &path) {
   std::ifstream in(path, std::ios::binary);
   return std::string(std::istreambuf_iterator<char>(in), {});
+}
+
+/* The first `n` bytes: the rest of a system header is not looked at. */
+std::string read_head(const std::string &path, size_t n) {
+  std::ifstream in(path, std::ios::binary);
+  std::string out(n, '\0');
+  in.read(out.data(), static_cast<std::streamsize>(n));
+  out.resize(static_cast<size_t>(in.gcount()));
+  return out;
 }
 
 /* The standard table: a name, `std::` or not, and the headers that satisfy it. */
@@ -654,7 +730,7 @@ bool has_note(const std::string &line, const char *what) { return line.find(std:
 /* The names of `@headername{...}` of an internal libstdc++ header. */
 std::vector<std::string> header_names(const std::string &path) {
   std::vector<std::string> out;
-  const std::string text = read_file(path).substr(0, 4000);
+  const std::string text = read_head(path, 4000);
   const size_t p = text.find("@headername{");
   if (p == std::string::npos) return out;
   std::string word;
@@ -722,7 +798,8 @@ std::string include_name(const Unit &u, int f, const std::string &main_path) {
 std::vector<Diagnostic> include_cleaner(const std::string &path, const std::string &text, const std::string &preprocessed,
                                         bool unused_includes, bool missing_includes,
                                         const std::string &ignore_headers,
-                                        std::vector<IncludeRepeat> *uses) {
+                                        std::vector<IncludeRepeat> *uses,
+                                        const std::map<std::pair<uint32_t, uint32_t>, std::string> *refs) {
   static const char *const kCheck = "misc-include-cleaner";
   std::vector<Diagnostic> out;
   if (preprocessed.empty()) return out;
@@ -785,6 +862,33 @@ std::vector<Diagnostic> include_cleaner(const std::string &path, const std::stri
     return false;
   };
 
+  std::unordered_map<int, bool> guarded;
+  auto self_contained = [&](int f) {
+    const auto it = guarded.find(f);
+    return it != guarded.end() ? it->second : guarded.emplace(f, notes_of(u.files[f].path).guarded).first->second;
+  };
+
+  auto owners = [&](const FileSet &of) {
+    FileSet out;
+    std::vector<int> todo(of.begin(), of.end());
+    std::set<int> seen;
+    while (!todo.empty()) {
+      const int f = todo.back();
+      todo.pop_back();
+      if (!seen.insert(f).second) continue;
+      bool moved = false;
+      if (f != 0 && !u.files[f].system && !self_contained(f)) {
+        for (size_t from = 0; from < u.files.size(); ++from) {
+          for (const Include &inc : u.files[from].includes) {
+            if (inc.target == f) todo.push_back(static_cast<int>(from)), moved = true;
+          }
+        }
+      }
+      if (!moved) out.insert(f);
+    }
+    return out;
+  };
+
   std::vector<Provider> providers;
   for (const Include &inc : u.files[0].includes) {
     Provider p;
@@ -802,7 +906,9 @@ std::vector<Diagnostic> include_cleaner(const std::string &path, const std::stri
         const std::string &to = u.files[sub.target].path;
         /* The C library's private headers, and what a header exports. */
         const bool private_part = system && u.files[sub.target].system &&
-                                  (to.find("/bits/") != std::string::npos || to.find("/asm") != std::string::npos ||
+                                  /* A guarded header of bits/ is one of its own to clang. */
+                                  ((to.find("/bits/") != std::string::npos && !self_contained(sub.target)) ||
+                                   to.find("/asm") != std::string::npos ||
                                    (to.find("/lib/gcc/") != std::string::npos && ends_in_intrin(to))) &&
                                   public_names[sub.target].empty();
         /* The C++ library's NAME.h wraps cNAME, which reads the C library's. */
@@ -837,7 +943,7 @@ std::vector<Diagnostic> include_cleaner(const std::string &path, const std::stri
   lex(text, 0, raw);
 
   /* What the main file itself declares, the namespaces it opens or uses. */
-  Names own;
+  Names own, variables;
   for (const auto &[q, files] : u.decls.symbols) {
     if (files.count(0)) own.insert(q.substr(q.rfind(':') == std::string::npos ? 0 : q.rfind(':') + 1));
   }
@@ -901,9 +1007,22 @@ std::vector<Diagnostic> include_cleaner(const std::string &path, const std::stri
         if (s == ";" || s == "{" || s == "}" || s == "(") break;
         if (s == "<") comparison = false;
       }
-      if (type_before && !logical && !comparison && (next == "=" || next == ";" || next == "(" || next == "{" || next == "[" || next == ")" ||
+      /* `p->flags & X)` and `(&X)` declare nothing: before a declarator's `*` or
+         `&` stands a type, itself not a member or an operand. */
+      bool operand = false;
+      if (before.text == "*" || before.text == "&") {
+        size_t k = i - 1;
+        while (k > 0 && (raw[k].text == "*" || raw[k].text == "&" || raw[k].text == "const")) --k;
+        const Token &type = raw[k];
+        if (!type.id && type.text != ">") operand = true;
+        while (k > 1 && raw[k - 1].text == "::" && raw[k - 2].id) k -= 2;
+        static const Names kOperand = {".", "->", "=", "+", "-", "/", "|", "^", "!", "?", "%", "return"};
+        operand |= type.id && (variables.count(type.text) != 0 || (k > 0 && kOperand.count(raw[k - 1].text) != 0));
+      }
+      if (type_before && !logical && !comparison && !operand && (next == "=" || next == ";" || next == "(" || next == "{" || next == "[" || next == ")" ||
                           next == "," || next == ":")) {
         own.insert(t.text);
+        if (before.text != "class" && before.text != "struct" && before.text != "enum" && next != "(") variables.insert(t.text);
       }
       if (before.text == "define" || (before.text == "," && (next == ";" || next == "[" || next == "="))) {
         own.insert(t.text);
@@ -975,8 +1094,100 @@ std::vector<Diagnostic> include_cleaner(const std::string &path, const std::stri
     return any;
   };
 
-  for (size_t i = 0; i < raw.size(); ++i) {
+  /* The order clang meets the names in: what a macro of the file spells comes
+     where the macro is first used, and nowhere if it never is.  An argument a
+     macro only pastes is no reference. */
+  std::vector<size_t> order;
+  std::vector<bool> none(raw.size(), false);
+  {
+    const auto pasted = pasted_parameters(u);
+    std::unordered_map<std::string, std::pair<size_t, size_t>> bodies; /* macro -> its tokens */
+    std::vector<std::string> in_macro(raw.size());
+    for (size_t i = 0; i + 2 < raw.size(); ++i) {
+      if (!raw[i].directive || raw[i].text != "#" || raw[i + 1].text != "define") continue;
+      const std::string &name = raw[i + 2].text;
+      size_t from = i + 3, end = i + 3;
+      while (end < raw.size() && raw[end].directive && !(raw[end].text == "#" && raw[end].col <= raw[i].col &&
+                                                       raw[end].line > raw[i].line)) {
+        ++end;
+      }
+      std::set<std::string> params;
+      if (from < end && raw[from].text == "(" && raw[from].offset == raw[i + 2].offset + name.size()) {
+        for (; from < end && raw[from].text != ")"; ++from) params.insert(raw[from].text);
+        if (from < end) ++from;
+      }
+      for (size_t k = i; k < from; ++k) none[k] = true;
+      for (size_t k = from; k < end; ++k) {
+        if (params.count(raw[k].text) || (raw[k - 1].text == "#") || (k + 2 < end && raw[k + 1].text == "#" && raw[k + 2].text == "#")) {
+          none[k] = true;
+        }
+        in_macro[k] = name;
+      }
+      bodies[name] = {from, end};
+      i = end - 1;
+    }
+    std::unordered_map<std::string, size_t> first_use;
+    std::vector<std::pair<std::string, size_t>> todo;
+    for (size_t i = 0; i < raw.size(); ++i) {
+      if (raw[i].directive || !raw[i].id || skipped.count(raw[i].line)) continue;
+      if (bodies.count(raw[i].text)) todo.emplace_back(raw[i].text, i);
+      const auto p = pasted.find(raw[i].text);
+      if (p == pasted.end() || i + 1 >= raw.size() || raw[i + 1].text != "(") continue;
+      int depth = 0;
+      size_t arg = 0;
+      for (size_t k = i + 1; k < raw.size(); ++k) {
+        const std::string &t = raw[k].text;
+        if (t == "(" || t == "[" || t == "{") {
+          ++depth;
+        } else if (t == ")" || t == "]" || t == "}") {
+          if (--depth == 0) break;
+        } else if (t == "," && depth == 1) {
+          ++arg;
+        } else if (arg < p->second.size() && p->second[arg]) {
+          none[k] = true;
+        }
+      }
+    }
+    for (size_t n = 0; n < todo.size(); ++n) {
+      const auto [name, at] = todo[n];
+      const auto it = first_use.find(name);
+      if (it != first_use.end() && it->second <= at) continue;
+      first_use[name] = at;
+      for (size_t k = bodies[name].first; k < bodies[name].second; ++k) {
+        if (raw[k].id && bodies.count(raw[k].text)) todo.emplace_back(raw[k].text, at);
+      }
+    }
+    std::vector<std::pair<size_t, size_t>> keyed;
+    for (size_t i = 0; i < raw.size(); ++i) {
+      if (none[i]) continue;
+      size_t at = i;
+      if (!in_macro[i].empty()) {
+        const auto it = first_use.find(in_macro[i]);
+        if (it == first_use.end()) continue;
+        at = it->second;
+      }
+      keyed.emplace_back(at, i);
+    }
+    std::sort(keyed.begin(), keyed.end());
+    for (const auto &k : keyed) order.push_back(k.second);
+  }
+
+  for (size_t i = 0; i + 1 < raw.size(); ++i) {
+    if (raw[i].text != "alignas" || raw[i + 1].text != "(") continue;
+    int depth = 0;
+    for (size_t k = i + 1; k < raw.size(); ++k) {
+      none[k] = true;
+      if (raw[k].text == "(") ++depth;
+      else if (raw[k].text == ")" && --depth == 0) break;
+    }
+  }
+  order.erase(std::remove_if(order.begin(), order.end(), [&](size_t i) { return none[i]; }), order.end());
+
+  size_t chain_end = 0; /* past the qualified name last looked at */
+  size_t chain_start = 0;
+  for (const size_t i : order) {
     const Token &first = raw[i];
+    if (i > chain_start && i < chain_end) continue;
     if (!plain_name(first) || skipped.count(first.line)) continue;
     const std::string before = i ? raw[i - 1].text : std::string();
     if (before == "." || before == "->") continue;
@@ -988,6 +1199,18 @@ std::vector<Diagnostic> include_cleaner(const std::string &path, const std::stri
     }
 
     /* A macro wins over any declaration of the name. */
+    /* What the front end found a call here to be of. */
+    const std::string *named_function = nullptr;
+    if (refs != nullptr) {
+      const auto it = refs->find({first.line, first.col});
+      if (it != refs->end()) named_function = &it->second;
+    }
+    /* A member function, which hides whatever has its name outside. */
+    if (named_function != nullptr && chain.size() == 1 && !global &&
+        named_function->compare(named_function->size() - 2, 2, " m") == 0) {
+      continue;
+    }
+
     const auto macro = u.macros.find(first.text);
     if (macro != u.macros.end() && !macro->second.count(0)) {
       const auto t = standard.headers.find(first.text);
@@ -1061,9 +1284,20 @@ std::vector<Diagnostic> include_cleaner(const std::string &path, const std::stri
         }
         if (commas >= 2) table = &kAlgorithm;
       }
+      /* What a header with no guard declares is its includer's. */
+      files = owners(files);
+      if (files.count(0)) in_main = true;
       files.erase(0);
+      /* `throw T{...}`: clang says nothing of a braced temporary made by a
+         constructor, nor of the class after it. */
+      if (k + 1 == chain.size() && chain[k] + 1 < raw.size() && raw[chain[k] + 1].text == "{" &&
+          u.decls.constructed.count(name.text) != 0 && (before == "throw" || before == "return" || before == "=" ||
+                                                        before == "(" || before == ",")) {
+        reported.insert(symbol);
+      }
       const bool provided = use(table, files);
-      const bool local = chain.size() == 1 && !global && (own.count(name.text) != 0);
+      /* A call the front end resolved is of no variable of the same name. */
+      const bool local = chain.size() == 1 && !global && named_function == nullptr && own.count(name.text) != 0;
       /* A global name of the table may be written without the header declaring it. */
       const bool library = symbol.compare(0, 5, "std::") == 0;
       /* A std name the table lacks could come from several headers. */
@@ -1087,7 +1321,8 @@ std::vector<Diagnostic> include_cleaner(const std::string &path, const std::stri
       }
       break;
     }
-    i = chain.back();
+    chain_start = i;
+    chain_end = chain.back() + 1;
   }
 
   if (!unused_includes) return out;
@@ -1175,7 +1410,7 @@ std::vector<Diagnostic> include_cleaner(const std::string &path, const std::stri
       if (named) break;
     }
     for (const std::string &s : spelled) {
-      if (named || p.below.empty()) break;
+      break;
       if (standard.headers.count(s)) continue;
       const auto macro = u.macros.find(s);
       const auto d = u.decls.symbols.find(s);
@@ -1189,7 +1424,9 @@ std::vector<Diagnostic> include_cleaner(const std::string &path, const std::stri
       const size_t hash = lines[inc.line - 1].find('#');
       if (hash != std::string::npos) col = static_cast<uint32_t>(hash + 1);
     }
-    out.push_back({path, inc.line, col, kCheck, "included header " + inc.spelled + " is not used directly", {}, false});
+    out.push_back({path, inc.line, col, kCheck,
+                   "included header " + inc.spelled.substr(inc.spelled.find_last_of('/') + 1) + " is not used directly",
+                   {}, false});
   }
   return out;
 }

@@ -5,6 +5,7 @@
 #include "edg_tidy_bridge.h"
 
 #include <regex>
+#include "textscan.h"
 #include <set>
 #include <cstdio>
 #include <cstdlib>
@@ -541,6 +542,12 @@ void point_at_keywords(const SourceBuffer &buf, const std::string &code, Diagnos
 }
 
 /* Filters and places the diagnostics of the file in `buf`, by its text. */
+/* `\bname\b` in `text`. */
+bool used_after(const std::string &text, const char *name) {
+  if (all_word_chars(name)) return has_word(text, name);
+  return std::regex_search(text, std::regex(std::string("\\b") + name + "\\b"));
+}
+
 void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDiag *> &sem_diags,
                  const CheckFilter &filter, std::vector<Diagnostic> &out_diags) {
   const std::string code = code_only(buf.text);
@@ -566,7 +573,12 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
     if ((d.message == kHint || d.check == "cppcoreguidelines-init-variables" ||
          d.check == "readability-static-accessed-through-instance" ||
          d.check == "modernize-use-trailing-return-type" ||
-         d.check == "cppcoreguidelines-pro-type-static-cast-downcast") && sd.entity_name) {
+         d.check == "readability-make-member-function-const" ||
+         d.check == "cppcoreguidelines-prefer-member-initializer" ||
+         d.check == "readability-implicit-bool-conversion" ||
+         d.check == "readability-convert-member-functions-to-static" ||
+         d.check == "cppcoreguidelines-pro-type-static-cast-downcast" ||
+         d.check == "performance-unnecessary-value-param") && sd.entity_name) {
       d.hint = sd.entity_name;
     }
     size_t at = buf.offset_of(sd.line, sd.col);
@@ -683,7 +695,7 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
       while (end < buf.text.size() && (isalnum((unsigned char)buf.text[end]) || buf.text[end] == '_')) ++end;
       const std::string word = buf.text.substr(at, end - at);
       if (word == "assert" ||
-          (!word.empty() && std::regex_search(buf.text, std::regex("#[ \\t]*define[ \\t]+" + word + "\\b")))) {
+          (!word.empty() && defines_macro(buf.text, word))) {
         continue;
       }
     }
@@ -694,7 +706,7 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
       size_t s = buf.text.find_last_of(";{}", at);
       s = s == std::string::npos ? 0 : s + 1;
       const std::string head = buf.text.substr(s, at - s);
-      if (std::regex_search(head, std::regex("\\bauto\\b"))) continue;
+      if (has_word(head, "auto")) continue;
     }
     bool keep = true;
     for (const Extension &e : extensions()) {
@@ -739,13 +751,13 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
     }
     /* Named again below the using declaration, so used. */
     if (d.check == "misc-unused-using-decls" && sd.entity_name &&
-        std::regex_search(code.substr(std::min(code.size(), code.find(';', at))),
-                          std::regex(std::string("\\b") + sd.entity_name + "\\b"))) {
+        used_after(code.substr(std::min(code.size(), code.find(';', at))), sd.entity_name)) {
       continue;
     }
     /* What a system macro such as WIFEXITED expands to is not reported. */
+    static const std::regex macro_call("^[A-Z][A-Z_0-9]{2,}\\s*\\(");
     if ((d.check == "hicpp-signed-bitwise" || d.check == "bugprone-signed-bitwise") &&
-        std::regex_search(code.substr(at, 40), std::regex("^[A-Z][A-Z_0-9]{2,}\\s*\\("))) {
+        std::regex_search(code.substr(at, 40), macro_call)) {
       continue;
     }
     /* clang reports these on the declaration in the class, not on an
@@ -789,7 +801,7 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
         const std::string head =
           from_macro ? head_in_macro(buf.text, at, sd.entity_name) : code.substr(s, at - s);
         if ((after != std::string::npos && code[after] == '[') ||
-            (head.find('*') == std::string::npos && std::regex_search(head, std::regex("\\bauto\\b")))) {
+            (head.find('*') == std::string::npos && has_word(head, "auto"))) {
           continue;
         }
       }
@@ -890,7 +902,8 @@ bool any_semantic_check(const CheckFilter &filter) {
          filter.is_enabled("cppcoreguidelines-avoid-goto") || filter.is_enabled("cert-flp30-c") ||
          filter.is_enabled("bugprone-reserved-identifier") || filter.is_enabled("cert-dcl51-cpp") ||
          filter.is_enabled("cert-dcl37-c") || filter.is_enabled("modernize-use-bool-literals") ||
-         filter.is_enabled("readability-use-std-min-max") || filter.is_enabled("readability-named-parameter");
+         filter.is_enabled("readability-use-std-min-max") || filter.is_enabled("readability-named-parameter") ||
+         filter.is_enabled("modernize-min-max-use-initializer-list") || filter.is_enabled("modernize-loop-convert");
 }
 
 bool run_tier2_checks(const SourceBuffer &buf,

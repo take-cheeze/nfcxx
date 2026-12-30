@@ -842,6 +842,10 @@ static bool moves_itself(a_type_ptr t) {
 }
 
 static bool stored_function(a_type_ptr t) {
+  const char *check = "bugprone-capturing-this-in-member-variable";
+  if (edg_tidy_option(check, "FunctionWrapperTypes") != NULL) {
+    return tidy_type_allowed(check, t, "FunctionWrapperTypes");
+  }
   t = skip(t);
   return std_class(t, "function") || std_class(t, "move_only_function");
 }
