@@ -563,7 +563,9 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
       d.check.resize(mark);
     }
     d.message = sd.message ? sd.message : "";
-    if ((d.check == "modernize-use-trailing-return-type" ||
+    if ((d.message == kHint || d.check == "cppcoreguidelines-init-variables" ||
+         d.check == "readability-static-accessed-through-instance" ||
+         d.check == "modernize-use-trailing-return-type" ||
          d.check == "cppcoreguidelines-pro-type-static-cast-downcast") && sd.entity_name) {
       d.hint = sd.entity_name;
     }
@@ -886,7 +888,8 @@ bool any_semantic_check(const CheckFilter &filter) {
          filter.is_enabled("hicpp-use-nullptr") || filter.is_enabled("readability-container-size-empty") ||
          filter.is_enabled("cppcoreguidelines-avoid-goto") || filter.is_enabled("cert-flp30-c") ||
          filter.is_enabled("bugprone-reserved-identifier") || filter.is_enabled("cert-dcl51-cpp") ||
-         filter.is_enabled("cert-dcl37-c") || filter.is_enabled("modernize-use-bool-literals");
+         filter.is_enabled("cert-dcl37-c") || filter.is_enabled("modernize-use-bool-literals") ||
+         filter.is_enabled("readability-use-std-min-max") || filter.is_enabled("readability-named-parameter");
 }
 
 bool run_tier2_checks(const SourceBuffer &buf,

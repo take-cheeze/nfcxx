@@ -113,6 +113,8 @@ void check_include_order(const TokenPass &pass) {
     uint32_t line, col;
     std::string file;
     bool angled, main_module;
+    uint32_t arg_col;
+    std::string spec; /* the name as written, with its quotes or brackets */
   };
   std::vector<Inc> incs;
   bool look_for_main = true;
@@ -129,7 +131,7 @@ void check_include_order(const TokenPass &pass) {
     const bool angled = d.arg[0] == '<';
     const size_t close = d.arg.find(angled ? '>' : '"', 1);
     if (close == std::string::npos) continue;
-    Inc inc{d.line, d.col, d.arg.substr(1, close - 1), angled, false};
+    Inc inc{d.line, d.col, d.arg.substr(1, close - 1), angled, false, d.arg_col, d.arg.substr(0, close + 1)};
     if (look_for_main && !angled) {
       inc.main_module = true;
       look_for_main = false;
@@ -157,6 +159,13 @@ void check_include_order(const TokenPass &pass) {
       if (order[i - begin] != i && incs[order[i - begin]].file != incs[i].file) {
         pass.report(incs[i].line, incs[i].col, "llvm-include-order",
                     "#includes are not sorted properly");
+        /* One edit for the block: each name moves to the line it sorts to. */
+        for (size_t k = i; k < end; ++k) {
+          const Inc &to = incs[k], &from = incs[order[k - begin]];
+          if (to.spec == from.spec) continue;
+          pass.out.back().fixes.push_back(
+              {pass.buf.offset_of(to.line, to.arg_col), to.spec.size(), from.spec});
+        }
         break;
       }
     }
