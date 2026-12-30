@@ -1676,6 +1676,46 @@ DYN_SEND_CACHE, DYN_SEND_CELL or SPLAT_KEPT's answers, so a kept hit needs no ch
 name is one of a few literals may be bound without the runtime's lookup, so a guarded name among them turns the flow off
 at build time instead. The rebinders stay `static_dyn_check`'s.
 
+`METHOD_BUILTIN`: `method(:name)` of a literal name of a builtin that reads or stores an element, compares or counts
+(`[]`, `[]=`, `<<`, `push`, `fetch`, `key?`, `include?`, `size`, `length`, the arithmetic and comparison operators, `to_s`,
+`to_i`, `inspect`) leaves type flow on too. The Method runs the builtin on the receiver with arguments the flow does not
+see: the receiver's Array or Hash is out of the flow at the `method` call (as at any call the flow does not know), and a
+method of the program's of the name takes anything. Any other builtin's name still turns type flow off.
+
+`IVAR_SET`: `instance_variable_set` does not turn type flow off where the variables it may store are known.
+
+- A literal name (`x.instance_variable_set(:@v, y)`, any receiver): the variables of that name have no kind, in every
+  class (`g_flow.ivar_none`).
+- A computed name in self, in a method (or a block that runs with the method's self) of a class: no variable of the
+  classes self may be of has a kind (`g_flow.ivar_any`: the class, and by `flow_ivar` every class above or below it). In
+  a method of a module: of every class that has the module among its ancestors or a mixin the lowering could not name;
+  not in a program that names `extend` (an object's own class is then not known).
+- A computed name in any other receiver, a class variable's name and `remove_instance_variable` turn type flow off, as
+  before. A computed send of `instance_variable_set` is the guard's (`COMPUTED_SEND_GUARD`).
+
+`RUNTIME_READERS`: an `attr_reader` (or `attr`) of names known at run time does not turn type flow off when every one is
+made in the body of a class of the program's, or in a block of that body that runs with the class as self
+(`flow_dyn_readers`; `g_flow.dyn_classes` has the classes). Such a reader is a method of that class or of a subclass, so a
+receiver that may be an instance of one of the classes, of one above or of one below (`flow_dyn_reach`: any receiver but a
+number, a boolean, nil, a class or a module itself, or an instance of a class apart) may run it:
+
+- a call with no argument on such a receiver gives anything (`flow_result`, which the lowering gives the count of
+  arguments), whatever the program's methods of the name return;
+- an Array stored in an instance variable of such a class, by a store or a writer, is out of the flow (the reader hands
+  it out);
+- no variable of such a class counts as set by `initialize` (INIT_HELPERS): the reader may be the method a call in an
+  `initialize` runs.
+
+The variables keep their kinds (a reader stores nothing). A writer made at run time (`attr_writer`, `attr_accessor`), a
+reader made in a method, a module, a `class <<` body, on a receiver other than self or by a computed send, and
+`define_method` still turn type flow off. With the classes known, the flow takes a send to an Array or a Hash of a literal
+as the builtin's (`arrs_core_name`), as in a program without such readers; the lowering of that send is not changed.
+
+A `require` turns type flow off unless the build says that every file one names is compiled in (`--closed-requires`,
+`MRBBC_CLOSED_REQUIRES`, which a build of several sources sets). A build of one source that is a bundle of the whole
+program says so with `closed_requires: true` (`ScriptWorldMrbbcBuild.build`): optcarrot's bundle does, as its remaining
+requires (`zlib`, `stackprof`) name no file of it and are no-ops in the lowered program.
+
 With `--type-flow-in`, a note says why there is no type flow. `--no-type-flow` turns it off, and `--report-facts` lists the kinds.
 
 What a kind covers:

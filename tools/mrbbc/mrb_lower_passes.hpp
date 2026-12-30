@@ -361,6 +361,7 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
     // an attr_* whose names are known only at run time (dyn_attr_site): the run-time reader and writer bodies it needs
     if (dyn_attr_site(sh, irep, kind, insns, i)) {
       if (kind == Kind::Class) sh.dyn_attr_calls.emplace_back(&irep, i);
+      sh.dyn_attr_ireps.insert(&irep);
       if (kind == Kind::Method) sh.dyn_any_scope = true;  // (self is any class or module)
       const auto scope = sh.lexical.find(&irep);
       if (scope != sh.lexical.end() && !scope->second.empty()) sh.dyn_scopes.insert(scope->second);
@@ -8065,9 +8066,11 @@ void singleton_walk(const mrb::Irep &irep, const std::string &scope, bool body) 
 }
 
 // The gates both rules share: a name with one meaning at run time.
-bool bindable_name(const Shared &sh, const std::string &name, bool natives_ok = false) {
+// (readers_ok: the caller allows for the readers made at run time itself, flow_result's RUNTIME_READERS)
+bool bindable_name(const Shared &sh, const std::string &name, bool natives_ok = false, bool readers_ok = false) {
   const bool mixin_ok = sh.direct_pure_mixin_only && sh.module_defined_names.count(name) == 0 && !mruby_builtin_name(name);
-  if (!g_direct_static_sends || (sh.direct_disabled && !mixin_ok) || sh.dm_id >= 0 || sh.dyn_reader >= 0 || sh.dyn_writer >= 0 || g_module_mode)
+  if (!g_direct_static_sends || (sh.direct_disabled && !mixin_ok) || sh.dm_id >= 0 || (sh.dyn_reader >= 0 && !readers_ok) ||
+      sh.dyn_writer >= 0 || g_module_mode)
     return false;
   if (sh.direct_no_bind.count(name) != 0 || (!natives_ok && sh.native_names.count(name) != 0) || sh.top.count(name) != 0) return false;
   if (name == "new" || name == "call" || name == "method_missing" || name == "respond_to_missing?" ||

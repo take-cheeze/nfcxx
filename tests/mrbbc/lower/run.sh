@@ -2024,7 +2024,7 @@ fi
 # kind, none of the program's classes for a number) that take the count of arguments (any count with a splat or keywords),
 # or those of the few literal names the name is one of; a writer it may select stores anything. The module then calls
 # mrbbc_send_guard_init (the last column: the runtime refuses the guarded names, lower/type_flow_send_guard.rb and
-# rterr/type_flow_send_guarded.rb). A literal name that is guarded, a computed `method` and an instance_variable_set the
+# rterr/type_flow_send_guarded.rb). A literal name that is guarded, a computed `method` and a remove_instance_variable the
 # program spells turn the flow off, as do --no-send-guard and --module.
 if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ type_flow_send == $MRBBC_LOWER_ONLY ]]; then
   while IFS='|' read -r label want arg two table via; do
@@ -2076,7 +2076,74 @@ writer|none|none|instx:Pt|1|attr_writer :p; def via(n, v) = send(n, v)
 writer_zero|instx:Pt|instx:Pt|instx:Pt|1|attr_writer :p; def via(n) = send(n)
 literal|none|none|none|0|def via = send(:port_in, 1)
 method|none|none|none|0|def via(n) = method(n)
-setter|none|none|none|0|def via(n) = send(n, 1); def set(v) = instance_variable_set(:@p, v)
+setter|none|none|instx:Pt|1|def via(n) = send(n, 1); def set(v) = instance_variable_set(:@p, v)
+remover|none|none|none|0|def via(n) = send(n, 1); def set = remove_instance_variable(:@p)
+TABLE
+fi
+
+# TYPE_FLOW, IVAR_SET, RUNTIME_READERS and METHOD_BUILTIN. The columns: the receiver of H#go's `@p.tag` (a variable a
+# parameter fills), of H#use's `pt.tag` (a call's result) and of Pt#twice's `o.tag` (a parameter of another class, none when
+# the program has no type flow).
+# - instance_variable_set of a literal name: that variable has no kind; of a computed name in self: no variable of self's
+#   classes has one (H, a subclass's method; not a class apart). Of a computed name in another receiver, of a class
+#   variable's name, and remove_instance_variable: no type flow.
+# - attr_reader of names known at run time in a class's body: a call with no argument on that class's instances (and its
+#   subclasses' and superclasses') gives anything, and their variables may be nil (the reader may be the method an
+#   initialize calls); another class's calls keep their kinds. A writer, and a reader made in a method, a module, a
+#   `class <<` body or on another receiver: no type flow.
+# - method(:[]=): type flow stays on; method(:each) turns it off.
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ type_flow_reflect == $MRBBC_LOWER_ONLY ]]; then
+  while IFS='|' read -r label want use flow via; do
+    cat > "$work/type_flow_reflect.rb" <<RUBY
+class Pt
+  def tag = 1
+  def twice(o) = o.tag
+end
+class H
+  def initialize(p)
+    @p = p
+    @q = Pt.new
+  end
+  def go = @p.tag
+  def other = @q.tag
+  def pt = @q
+  def use = pt.tag
+  $via
+end
+h = H.new(Pt.new)
+h.go + h.other + h.use + Pt.new.twice(Pt.new)
+RUBY
+    mrbc -o "$work/type_flow_reflect.rite" "$work/type_flow_reflect.rb" > /dev/null 2>&1
+    facts=$("$work/lower" --value="$VALUE" --report-facts "$work/type_flow_reflect.rite" 2> /dev/null)
+    got=$(echo "$facts" | sed -n 's/.*\/go pc .* tag recv //p')
+    got_use=$(echo "$facts" | sed -n 's/.*\/use pc .* tag recv //p')
+    got_flow=$(echo "$facts" | sed -n 's/.*\/twice pc .* tag recv //p')
+    if [ "$got|$got_use|$got_flow" != "$want|$use|$flow" ]; then
+      echo "FAIL type_flow_reflect $label: the receivers are '$got|$got_use|$got_flow' ('$want|$use|$flow' expected)"
+      fail=1
+    fi
+  done <<'TABLE'
+none|instx:Pt|instx:Pt|instx:Pt|def via = 1
+set_literal|none|instx:Pt|instx:Pt|def via(v) = instance_variable_set(:@p, v)
+set_literal_other|none|instx:Pt|instx:Pt|def via(o, v) = o.instance_variable_set(:@p, v)
+set_computed|none|none|instx:Pt|def via(n, v) = instance_variable_set(n, v)
+set_computed_block|none|none|instx:Pt|def via(h) = h.each { |n, v| instance_variable_set(n, v) }
+set_computed_other|none|none|none|def via(o, n, v) = o.instance_variable_set(n, v)
+set_apart|instx:Pt|instx:Pt|instx:Pt|def via = 1; end; class Q; def q(n, v) = instance_variable_set(n, v)
+set_sub|none|none|instx:Pt|def via = 1; end; class S < H; def q(n, v) = instance_variable_set(n, v)
+set_class_var|none|none|none|def via(v) = instance_variable_set(:@@p, v)
+remove|none|none|none|def via = remove_instance_variable(:@p)
+reader|none|none|instx:Pt|[:a].each { |n| attr_reader n }
+reader_sub|none|none|instx:Pt|def via = 1; end; class S < H; [:a].each { |n| attr_reader n }
+reader_apart|instx:Pt|instx:Pt|instx:Pt|def via = 1; end; class Q; [:a].each { |n| attr_reader n }
+writer|none|none|none|[:a].each { |n| attr_writer n }
+accessor|none|none|none|[:a].each { |n| attr_accessor n }
+reader_method|none|none|none|def self.mk(n) = attr_reader(n)
+reader_module|none|none|none|def via = 1; end; module M; [:a].each { |n| attr_reader n }
+reader_singleton|none|none|none|class << self; [:a].each { |n| attr_reader n }; end
+reader_other|none|none|none|def self.mk(k, n) = k.attr_reader(n)
+method_builtin|instx:Pt|instx:Pt|instx:Pt|def via(a) = a.method(:[]=)
+method_other_builtin|none|instx:Pt|none|def via(a) = a.method(:each)
 TABLE
 fi
 

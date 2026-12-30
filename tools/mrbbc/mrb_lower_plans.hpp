@@ -2788,7 +2788,7 @@ struct VerFacts {
 // seed: the facts of the parameters after the ENTER of a body with required parameters only (a specialized entry, spec_call):
 // that ENTER's next instruction is then reached from it alone.
 int flow_ivar(int id, const std::string &iv);
-int flow_result(const Shared &sh, int recv, const std::string &name);
+int flow_result(const Shared &sh, int recv, const std::string &name, long argc = -1);
 bool flow_mm_reach(const Shared &sh, int recv, const std::string &name);
 const Shared *g_flow_sh = nullptr;
 
@@ -2798,7 +2798,7 @@ bool arrs_core_name(const Shared &sh, const std::string &name, bool hash = false
   const bool native = sh.native_names.count(name) != 0;
   if (!native && sh.defined.count(name) == 0) return true;
   if (native && (!g_no_core_natives || g_no_sym_names)) return false;
-  return core_program_free(sh, name, native, true, hash ? "Hash" : "Array");
+  return core_program_free(sh, name, native, true, hash ? "Hash" : "Array", false, false, true);
 }
 // What Array's builtin of a name does with its receiver, an Array of a site. n: the count of arguments; index: the first
 // one is a number.
@@ -3214,6 +3214,10 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
               ? sym_at(irep, in.args.at(1), in.pc)
               : std::string();
       const int index_k = kind_of(f, a + 1);
+      // (the count of positional arguments, -1 with a splat or keywords: flow_result's RUNTIME_READERS)
+      const bool send0 = in.op == mrb::OP_SEND0 || in.op == mrb::OP_SSEND0;
+      const long flow_argc = !is_send(in.op) ? -1 : send0 ? 0
+                             : (in.args.at(2) >> 4) != 0 || (in.args[2] & 0x0f) == 15 ? -1 : static_cast<long>(in.args[2] & 0x0f);
       forget_captured();
       forget_from(a);
       // x.m1 with x copied from the local L just before (MOVE): when m1 returns, L holds an instance of m1's one class
@@ -3235,11 +3239,11 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
           if (ur != g_unique_ret_fact.end() && ur->second != kTyNone) f[a] = ur->second;
         }
         if (g_flow.on && f.count(a) == 0) {
-          const int k = flow_result(*g_flow_sh, recv_k, sname);
+          const int k = flow_result(*g_flow_sh, recv_k, sname, flow_argc);
           if (k != kTyNone) f[a] = k;
         } else if (g_flow.on && g_arrs.on && (kind_of(f, a) == kTyArr || kind_of(f, a) == kTyHsh)) {
           // (ARRAY_ELEMS: a pool proves an Array or a Hash and never nil; the flow has its site)
-          const int fk = flow_result(*g_flow_sh, recv_k, sname);
+          const int fk = flow_result(*g_flow_sh, recv_k, sname, flow_argc);
           if (const int c = arrs_class(fk); c >= 0 && arrs_plain(fk) == kind_of(f, a)) f[a] = kTyArrS + c;
           else if (ty_strip_nil(fk) == kTyBot) f[a] = kTyBot;
         }
