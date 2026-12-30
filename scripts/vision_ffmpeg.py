@@ -49,6 +49,7 @@ import vision_ffmpeg_key
 import vision_ffmpeg_measure
 import vision_ffmpeg_time
 import vision_ffmpeg_denoise
+import vision_ffmpeg_freq
 import vision_ffmpeg_warp
 import vision_filters_content
 import vision_onnx
@@ -57,7 +58,7 @@ from vision_ffmpeg_filters import Results
 from vision_ffmpeg_text import Expression, link, number, options, switch
 
 vision_ffmpeg_filters.FILTERS.update(vision_ffmpeg_time.FILTERS | vision_ffmpeg_key.FILTERS | vision_ffmpeg_warp.FILTERS | vision_ffmpeg_denoise.FILTERS | vision_ffmpeg_counts.FILTERS
-                                   | vision_ffmpeg_measure.FILTERS)
+                                   | vision_ffmpeg_measure.FILTERS | vision_ffmpeg_freq.FILTERS)
 
 # name: (the planes' log2 shrink of width and height, component of each plane in `lut`, limited range)
 FORMATS = {"gray": ([(0, 0)], "c", False), "gbrp": ([(0, 0)] * 3, "gbr", False),

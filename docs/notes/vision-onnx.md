@@ -130,6 +130,7 @@ not see a file's metadata: a rotation, or a mark that the frames have the full r
 | warps | `rotate shear perspective lenscorrection displace` |
 | wavelets | `vaguedenoiser owdenoise` |
 | a transform of blocks | `dctdnoiz` |
+| spectra, within 1 of ffmpeg (below) | `fftdnoiz fftfilt convolve xcorrelate` |
 | pictures of a sphere | `v360` |
 | an expression for each pixel | `geq` |
 | planes, fields, drawing | `extractplanes mergeplanes shuffleplanes swapuv chromashift rgbashift field il fieldorder drawbox drawgrid delogo removelogo stereo3d` |
@@ -171,7 +172,7 @@ mold or colours: `format=rgb24`); they take no file.
 Refused: `nullsrc` (memory that was not written), `mandelbrot`, `zoneplate` with a phase that changes with time, `colorspectrum`, a
 constant picture over 2^20 pixels (a moving one over 2^24), and patches of `colorchart` that are not square.
 
-That is 238 of the 301 video filters of ffmpeg 6.1.1 that run on the CPU (another 67 need a GPU or a device): 79%, on 18 of its pixel
+That is 242 of the 301 video filters of ffmpeg 6.1.1 that run on the CPU (another 67 need a GPU or a device): 80%, on 18 of its pixel
 formats. Some options are refused by name. All but the first row are written in Python after ffmpeg's C and assembly (`vision_filters.py`,
 `vision_ffmpeg_filters.py`; for warps, `geq` and what else is new with them `vision_filters_warp.py`, `vision_filters_geq.py`, `vision_ffmpeg_warp.py`; for noise, wavelets and `dctdnoiz` `vision_filters_denoise.py`, for `v360` `vision_filters_360.py`, their options in `vision_ffmpeg_denoise.py`; for alpha and the others of that batch `vision_filters_key.py`, `vision_ffmpeg_key.py`; for the rows over time `vision_filters_time.py`, `vision_ffmpeg_time.py`, and `vision_filters_content.py` for the choice of frames), in exact integers, or in float32 or double with the same operations in the same order: tested, not proved. The filters that count pixels are in `vision_filters_counts.py` and `vision_ffmpeg_counts.py`; their
 counts come from `ScatterElements` that adds. Refused: `histeq`'s antibanding (it draws numbers one pixel after the other); `histogram`'s
@@ -228,6 +229,18 @@ promised). The frames must be read in this format: ffmpeg converts to and from i
 and `scale` to or from it are refused, as are all other filters of such frames but `split`. `tonemap=gamma` (the maths library's `pow`),
 `desat` on frames that have a matrix, `pc` of `colorchannelmixer`, `preserve` of `colorlevels` and levels measured from the frame are
 refused; `lut3d` of float frames too (its x86 code fuses products and sums).
+
+`fftdnoiz`, `fftfilt`, `convolve` and `xcorrelate` (`vision_filters_freq.py`) are not to the bit: their Fourier transforms are radix-2
+in float32 operators, where ffmpeg's are av_tx's, whose assembly differs with the CPU. A pixel is within 1 of ffmpeg's, which the
+tests check on noise and on waves to 100x75 (by hand to 1280x720): the value that is rounded or cut off to it differs from
+ffmpeg's by far less than 1. Where many values are next to whole numbers, many pixels differ: `convolve` with an impulse of one
+pixel, which gives the picture back, is 1 off on up to a fifth of them. Elsewhere it is mostly none, or a few in 100000.
+The blocks of `fftdnoiz` lie side by side in one tensor, so its model has some hundred nodes. Refused: `fftdnoiz`'s `prev`, `next`,
+other windows, block sizes that are not powers of 2, and widths where ffmpeg would read past the line (the last block's rest of
+`width - columns*step` is not more than half the overlap; so is an overlap above 2/3); `eval=frame` of `fftfilt` and weights that
+read the spectrum or the frame's number; `impulse=first`, odd sizes (ffmpeg's buffer keeps a column of the frame before) and planes
+over 2048 of `convolve`; `deconvolve`, which divides by spectra that are near 0, so that no bound holds. `xcorrelate`'s second input
+must be smaller than the first, as ffmpeg wants it.
 
 `dctdnoiz` is its C in float32 operators, operation for operation: the DCT of the blocks of 8 at every place, then the terms
 that each block adds to a pixel, in the order in which one thread adds them. Only that: with steps between the blocks

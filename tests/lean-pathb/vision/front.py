@@ -505,6 +505,21 @@ def random_filters(r):
         yield fmt, text, "-filter_complex", "", (n(16, 90), n(16, 70))
 
 
+# (format, graph, size, the share of pixels that may be off by 1): the filters on spectra. An impulse of one pixel is the worst
+# for convolve, which cuts off what is then near a whole number
+IMPULSE = "split[a][b];[b]geq=lum='if(eq(X,32)*eq(Y,20),200,0)'[c];[a][c]convolve"
+NEAR = [
+    ("gray", "fftdnoiz", (64, 40), .05), ("gray", "fftdnoiz=sigma=30:block=8:overlap=0.25", (64, 40), .01),
+    ("yuv420p", "fftdnoiz=sigma=20:block=16:method=hard:amount=0.7", (80, 72), .01), ("yuva444p", "fftdnoiz=sigma=15:planes=9", (64, 48), .01),
+    ("gbrp", "fftdnoiz=sigma=50:overlap=0.6", (64, 40), .01), ("gray", "fftfilt", (64, 40), .02),
+    ("gray", "fftfilt=dc_Y=3:weight_Y='squish((Y+X)/100-1)'", (64, 40), .01), ("yuv420p", "fftfilt=weight_Y='lt(X,20)':weight_U=2", (60, 46), .01),
+    ("yuv422p", "fftfilt=weight_Y='1+squish(1-(Y+X)/100)':dc_U=5", (53, 37), .01), ("gray", "split[a][b];[b]avgblur=3[c];[a][c]convolve", (64, 48), .01),
+    ("yuv420p", "split[a][b];[b]vflip,avgblur=2[c];[a][c]convolve=planes=1:noise=0.1", (64, 48), .01),
+    ("gbrp", "split[a][b];[b]negate[c];[a][c]convolve=planes=5", (32, 32), .01), ("gray", IMPULSE, (64, 40), .4),
+    ("gray", "split[a][b];[b]crop=40:32,hflip[c];[a][c]xcorrelate", (64, 48), .01), ("gray", "split[a][b];[b]crop=16:12:20:30[c];[a][c]xcorrelate", (100, 75), .01),
+    ("yuv420p", "split[a][b];[b]crop=64:48:10:20[c];[a][c]xcorrelate", (128, 96), .01)]
+
+
 def command(fmt, w, h, graph, option="-vf", after=""):
     out = ["-map", "[out]"] if graph.endswith("[out]") else []
     # with several threads these two read rows of another width than the frame's, if the filter makes a new frame (6.1.1)
@@ -609,9 +624,38 @@ def commands():
         except Exception as e:
             return case, f"{type(e).__name__}: {e}"
 
+    # The filters of scripts/vision_filters_freq.py, whose Fourier transforms are not av_tx's: within 1 of ffmpeg, on pictures of
+    # noise and of waves; the compiled code and the custom operators make what ONNX Runtime makes of the model, to the bit
+    def near(case):
+        fmt, graph, (w, h), most = case
+        try:
+            cmd = command(fmt, w, h, graph, "-filter_complex" if "[" in graph else "-vf")
+            model = vision_ffmpeg.to_model(cmd, like=like)
+            custom = vision_ffmpeg.to_model(cmd, like=like, custom=True)
+            rng = np.random.default_rng(w * h)
+            shapes = vision_ffmpeg.Frame(fmt, w, h).shape()
+            waves = [np.clip(128 + 100 * np.sin(np.arange(s[1]) / 7) * np.cos(np.arange(s[0]) / 5)[:, None] + rng.integers(-8, 9, s), 0, 255).astype(np.uint8) for s in shapes]
+            for x in ([rng.integers(0, 256, s, dtype=np.uint8) for s in shapes], waves):
+                run = subprocess.run([FFMPEG, *cmd[1:]], input=b"".join(p.tobytes() for p in x), capture_output=True)
+                got = by_ort(model, x)
+                flat, want = np.concatenate([g.ravel() for g in got]), np.frombuffer(run.stdout, np.uint8)
+                if run.returncode or flat.size != want.size:
+                    return case, f"{flat.size} pixels against {want.size}, {run.stderr[-200:]}"
+                off = np.abs(flat.astype(int) - want.astype(int))
+                if off.max() > 1 or (off > 0).mean() > most:
+                    return case, f"off by up to {off.max()}, {(off > 0).mean():.4f} of the pixels"
+                if not (standard(model) and same(by_code(model, x), got) and same(by_ort(custom, x), got)):
+                    return case, "code, or custom operators"
+            return case, ""
+        except Exception as e:
+            return case, f"{type(e).__name__}: {e}"
+
     with ThreadPoolExecutor(os.cpu_count()) as pool:
         for (graph, frames), why in pool.map(moving, [c for c in MOVING if c[0].split("=")[0].split(",")[0] in have and (not only or re.search(only, c[0]))]):
             expect(f"{graph}, {frames} frames", not why, why)
+        for (fmt, graph, size, _), why in pool.map(near, [c for c in NEAR if all(f[0] in have for chain in vision_ffmpeg_text.parse_graph(c[1]) for f in chain)
+                                                          and (not only or re.search(only, c[1]))]):
+            expect(f"{fmt} {size} {graph}, within 1", not why, why)
         no = 0
         for (fmt, graph, _, after, size), why in pool.map(one, cases):
             if why is None:
@@ -635,7 +679,7 @@ def commands():
                  "geq", "geq=r=1", "geq=T", "geq=lum=9:r=9", "geq='sin(p(X,Y)*X)'", "geq='p(X,Y)/(p(X+1,Y)-9)'", "geq='sqrt(p(X,Y)-p(X+1,Y))'", "geq='lumsum(X,Y)'", "geq='pow(p(X,Y),X)'", "geq='p(0/0,Y)'", "geq=9:i=cubic",
                  "format=rgb24,geq=r=1", "format=rgb24,split[a][b];[a][b]haldclut", "scale2ref", "deblock",
                  "bitplanenoise", "bitplanenoise=1:1,crop=1:1,bitplanenoise=1:1", "pp7", "crop=7:9,pp7=5", "crop=9:9,nlmeans=r=19", "nlmeans=r=19", "vaguedenoiser=type=bayes", "vaguedenoiser=0", "crop=4:4,vaguedenoiser",
-                 "owdenoise", "format=yuv420p,owdenoise=cs=0", "format=rgb24,dctdnoiz=overlap=3", "format=rgb24,dctdnoiz=n=4", "format=rgb24,dctdnoiz=e=1", "dctdnoiz", "hqdn3d=1:2:3:4:5", "split[a][b];[a][b]morpho", "crop=1:9,split[a][b];[a][b]varblur", "split[a][b];[b]crop=3:3[c];[a][c]morpho=structure=first", "split[a][b];[b]crop=12:11[c];[a][c]morpho", "v360=e:eac", "v360=tetrahedron:e", "v360=out_stereo=sbs", "v360=alpha_mask=1", "v360=interp=lanczos", "v360=w=20", "v360=in_forder=rrudfb"):
+                 "owdenoise", "format=yuv420p,owdenoise=cs=0", "fftdnoiz=block=24", "fftdnoiz=prev=1", "fftdnoiz=window=hamming", "crop=36:40,fftdnoiz", "fftfilt=eval=frame", "fftfilt=weight_Y=N", "fftfilt=weight_Y='weight_Y(X,Y)'", "split[a][b];[a][b]convolve", "crop=64:48,split[a][b];[a][b]convolve=impulse=first", "split[a][b];[a][b]xcorrelate", "split[a][b];[a][b]deconvolve", "spp=3", "bm3d", "uspp", "format=rgb24,dctdnoiz=overlap=3", "format=rgb24,dctdnoiz=n=4", "format=rgb24,dctdnoiz=e=1", "dctdnoiz", "hqdn3d=1:2:3:4:5", "split[a][b];[a][b]morpho", "crop=1:9,split[a][b];[a][b]varblur", "split[a][b];[b]crop=3:3[c];[a][c]morpho=structure=first", "split[a][b];[b]crop=12:11[c];[a][c]morpho", "v360=e:eac", "v360=tetrahedron:e", "v360=out_stereo=sbs", "v360=alpha_mask=1", "v360=interp=lanczos", "v360=w=20", "v360=in_forder=rrudfb"):
         refused(f"the filters {text}", lambda t=text: vision_ffmpeg.to_model(command("gray", 53, 67, t)))
     for fmt, text in (("gray", "exposure"), ("gbrp", "split[a][b];[a][b]multiply"), ("gbrp", "tonemap"), ("gbrpf32le", "negate"), ("gbrpf32le", "hflip"), ("gbrpf32le", "format=gbrp"), ("gbrp", "format=gbrpf32le"),
                       ("gbrpf32le", "scale=20:20"), ("gbrpf32le", "tonemap=gamma"), ("gbrpf32le", "setparams=colorspace=bt709,tonemap"), ("gbrpf32le", "colorchannelmixer=pc=lum")):
