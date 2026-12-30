@@ -4556,7 +4556,11 @@ gives back needs no check at all; this is for a file that was edited, whose othe
 The key of a function (`BorrowCache`) is a digest of all that its search and check read: its text, what the module says of each name
 that the text reaches (layouts, marks, contracts, the facts of a library function, the call operators of a closure type, the targets of
 a virtual call), and the summaries of the functions among them. A callee's body is not in it: a change that leaves the callee's summary
-as it was leaves its callers' results too. The `(loc ...)` statements are not in it either, so lines may move. Therefore a result with a
+as it was leaves its callers' results too. One fact of a callee's body is no part of its summary and is in the key by itself: the
+arguments whose containers' elements a call of it moves to another owner (`TakesBuffer`, asked with `--lenient-init`; with one cache,
+`hand(k, v)` that does `k = std::move(v)` and one that copies had the same summary, and the caller of the second got the answer kept
+of the first). Where that fact rests on more than 3000 bodies, so that the checker may give up on it, nothing of the caller is kept.
+The `(loc ...)` statements are not in it either, so lines may move. Therefore a result with a
 diagnostic, which names a line, is not kept and is found again each time. Neither is one that asked `MayFree`, which looks at the whole
 module. Anything new that the checker reads must be in the key: `tests/borrowck/run.sh` runs programs that use the same names for
 different things on one cache.

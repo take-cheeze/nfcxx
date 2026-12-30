@@ -358,6 +358,22 @@ NFCXX_BORROWCK_CACHE=$kept $nfcxx -fborrowck -c "$tmp/keep_ok.cpp" -o "$tmp/keep
 find "$kept" -type f -exec sh -c 'for f; do tail -c +2 "$f" > "$f.x"; mv "$f.x" "$f"; done' sh {} +
 NFCXX_BORROWCK_CACHE=$kept $nfcxx -fborrowck -c "$tmp/keep_bad.cpp" -o "$tmp/keep.o" 2>"$tmp/err" && bad "cache: damaged entries hide an error" || ok "cache: damaged entries are not used"
 
+# What a callee does with the elements of a container is no part of its summary (TakesBuffer finds it in the bodies): the caller's text
+# and the summary of hand are the same in both programs, so the key of the caller has that fact too. Each program gets the answer it
+# gets with nothing kept, whichever of them filled the directory.
+takes="$tmp/takes"
+hand='#include <vector>\n__attribute__((noinline)) void hand(std::vector<int> &to, std::vector<int> &from, int n) { if (n > 100) throw 1; %s }\nint caller(int n) { std::vector<int> v(3, n); std::vector<int> k; int *q = v.data(); hand(k, v, n); return *q; }\n'
+printf "$hand" 'to = std::move(from);' > "$tmp/take_mv.cpp"
+printf "$hand" 'to = from; from.clear(); from.shrink_to_fit();' > "$tmp/take_cp.cpp"
+for name in take_mv take_cp; do NFCXX_BORROWCK_CACHE=0 $nfcxx -fborrowck -c "$tmp/$name.cpp" -o "$tmp/take.o" 2>"$tmp/$name.plain" || true; done
+for round in cold kept; do
+  for name in take_mv take_cp; do
+    NFCXX_BORROWCK_CACHE=$takes $nfcxx -fborrowck -c "$tmp/$name.cpp" -o "$tmp/take.o" 2>"$tmp/err" || true
+    if cmp -s "$tmp/$name.plain" "$tmp/err"; then ok "cache ($round): $name is judged by what its own callee moves"
+    else bad "cache ($round): $name got another program's answer"; diff "$tmp/$name.plain" "$tmp/err"; fi
+  done
+done
+
 # The same for the walk that looks for released memory (HeapUse): the caller's text does not change, what its callee releases does.
 heapcache="$tmp/heapkept"
 # (only the walk of a large function is kept: HeapUse::KEPT_FORMS)
