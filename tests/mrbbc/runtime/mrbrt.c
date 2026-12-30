@@ -230,7 +230,7 @@ static inline int world_held(void) { return in_worker || workers_live > 0; }
 static void world_change(const char *what) {
   if (world_held()) {
     char msg[120];
-    snprintf(msg, sizeof msg, "can't %s while a Ractor runs", what);
+    snprintf(msg, sizeof msg, "can't %s while a ThreadRactor runs", what);
     mrbbc_raise("RuntimeError", msg);
   }
 }
@@ -243,6 +243,26 @@ static pthread_mutex_t sym_lock = PTHREAD_MUTEX_INITIALIZER;
 #define world_change(what) ((void)0)
 #define SYM_LOCK() ((void)0)
 #define SYM_UNLOCK() ((void)0)
+#endif
+
+/* A big table that is each thread's own (a lookup cache): not in the thread's static storage, which the system clears whole at
+ * each thread's start (the method cache alone is 12 MB: eight workers took 19 ms to start), but the first thread's static array
+ * and, for any other thread, memory of its own asked for at its first use, of which only the pages it touches are made.
+ * RT_THREAD_TABLE(type, name, count) declares it; `name` is then used as the array was (a #define beside each). */
+#if MRBBC_THREADS
+static RT_TLS int rt_thread_started; /* a thread the runtime started (thread_state_init's caller), not the program's first */
+#define RT_THREAD_TABLE(type, name, count) \
+  static type name##_first[count]; \
+  static RT_TLS type *name##_own; \
+  static __attribute__((noinline)) type *name##_make(void) { \
+    if (!rt_thread_started) return name##_own = name##_first; \
+    name##_own = calloc(count, sizeof(type)); \
+    if (name##_own == NULL) abort(); \
+    return name##_own; \
+  }
+#define RT_THREAD_TABLE_OF(name) (name##_own != NULL ? name##_own : name##_make())
+#else
+#define RT_THREAD_TABLE(type, name, count) static type name[count];
 #endif
 
 /* The innermost frame the lowered code registered (mrbbc_gc_enter), and the values a helper protects while it allocates:
@@ -1559,7 +1579,7 @@ void mrbbc_flt_lit(MV *dst, MV *cell, long long bits) {
   (void)cell;
   mrbbc_flt_new(dst, bits);
 #else
-  if (cell->w == 0 && world_held()) { /* (the cell is the program's: not filled while a Ractor runs) */
+  if (cell->w == 0 && world_held()) { /* (the cell is the program's: not filled while a ThreadRactor runs) */
     mrbbc_flt_new(dst, bits);
     return;
   }
@@ -2678,7 +2698,7 @@ void mrbbc_str_new_frozen(MV *dst, const char *p, long n) {
       }
     }
   }
-  if (world_held()) { /* (the table is one process's: a literal met first while a Ractor runs is a String of its own) */
+  if (world_held()) { /* (the table is one process's: a literal met first while a ThreadRactor runs is a String of its own) */
     mrbbc_str_new(dst, p, n);
     freeze_object(dst);
     return;
@@ -3060,13 +3080,9 @@ typedef struct MethCache {
 static RT_TLS IvarCache ivar_cache[IVAR_CACHE_SIZE];
 #endif
 #ifndef MRBBC_NO_METH_CACHE
+RT_THREAD_TABLE(MethCache, meth_cache, METH_CACHE_SIZE)
 #if MRBBC_THREADS
-/* (megabytes: a worker's is memory of its own, asked for when it starts (worker_main), not a part of the thread's state, which
- * the C library clears whole at each thread's start) */
-static MethCache meth_cache_first[METH_CACHE_SIZE];
-static __thread MethCache *meth_cache = meth_cache_first;
-#else
-static MethCache meth_cache[METH_CACHE_SIZE];
+#define meth_cache RT_THREAD_TABLE_OF(meth_cache)
 #endif
 /* METH_CACHE_PRUNE: a collection takes out the entries that name a class or a method it frees and keeps the others (a server makes
  * and drops a few singleton classes at each request, and would look every name up again after each collection). meth_used: the pairs
@@ -3074,7 +3090,10 @@ static MethCache meth_cache[METH_CACHE_SIZE];
 #if !MRBBC_SMALL_SYMBOLS && !RC_ZCT_ON && !RC_FREE_ON && !MRBBC_STABLE_LOOKUP && \
     (defined(__unix__) || defined(__APPLE__) || defined(_WIN32))
 #define METH_CACHE_PRUNE 1
-static RT_TLS uint32_t meth_used[METH_CACHE_SIZE / 2];
+RT_THREAD_TABLE(uint32_t, meth_used, METH_CACHE_SIZE / 2)
+#if MRBBC_THREADS
+#define meth_used RT_THREAD_TABLE_OF(meth_used)
+#endif
 static RT_TLS unsigned char meth_listed[METH_CACHE_SIZE / 2];
 static RT_TLS size_t meth_used_n;
 #define METH_OFF(e, c) ((void)((e)->off = (unsigned char)((uintptr_t)(e)->cls - (uintptr_t)(c))))
@@ -6003,7 +6022,10 @@ typedef struct SuperCache {
   MDef row;
   char name[48];
 } SuperCache;
-static RT_TLS SuperCache super_cache[2048];
+RT_THREAD_TABLE(SuperCache, super_cache, 2048)
+#if MRBBC_THREADS
+#define super_cache RT_THREAD_TABLE_OF(super_cache)
+#endif
 static const MDef *super_def_cached(const MV *self, MClass *owner, int kind, const char *name, MDef *buf) {
   const int tag = tag_of(self);
   const MClass *cls = NULL;
@@ -7117,7 +7139,7 @@ static int core_name(const char *name) {
       "Array",     "Hash",        "Range",     "Proc",           "Exception", "StandardError", "NameError",
       "NoMethodError", "ArgumentError", "TypeError", "ZeroDivisionError", "IndexError", "RuntimeError",
       "LocalJumpError", "NotImplementedError", "SystemCallError", "Math", "Struct", "Time", "File", "IO", "Dir", "Regexp", "MatchData",
-      "EncodingError", "Fiber", "FiberError", "Complex", "UncaughtThrowError", "Random", "Ractor",
+      "EncodingError", "Fiber", "FiberError", "Complex", "UncaughtThrowError", "Random", "ThreadRactor",
       "NoMatchingPatternError", "RangeError", "FloatDomainError", "WeakRef", "WeakRef::RefError"};
   size_t i;
   for (i = 0; i < sizeof names / sizeof names[0]; i++) {
@@ -7455,7 +7477,7 @@ static MClass *core_class(const char *name) {
   if (strcmp(name, "Encoding::CompatibilityError") == 0) return builtin_cls(BC_ENC_COMPAT);
   if (strcmp(name, "Math::DomainError") == 0) return builtin_cls(BC_MATH_DOMAIN_ERROR);
   if (strcmp(name, "Fiber") == 0) return builtin_cls(BC_FIBER);
-  if (strcmp(name, "Ractor") == 0) return builtin_cls(BC_RACTOR);
+  if (strcmp(name, "ThreadRactor") == 0) return builtin_cls(BC_RACTOR);
   if (strcmp(name, "Enumerator") == 0) return builtin_cls(BC_ENUMERATOR);
   if (strcmp(name, "Enumerator::Lazy") == 0) return builtin_cls(BC_LAZY);
   if (strcmp(name, "FiberError") == 0) return builtin_cls(BC_FIBER_ERROR);
@@ -10085,7 +10107,7 @@ static MIvar *gvar_find(const char *name) {
 
 void mrbbc_setglobal(const char *name, const MV *val) {
 #if WORKERS_ON
-  if (in_worker) mrbbc_raise("RuntimeError", "can't set a global variable in a Ractor");
+  if (in_worker) mrbbc_raise("RuntimeError", "can't set a global variable in a ThreadRactor");
 #endif
   MIvar *g;
   if (strcmp(name, "$-w") == 0) name = "$VERBOSE";
@@ -19112,7 +19134,7 @@ RT_SHARED MClass *builtin_cls(int k) {
                                                 "NotImplementedError", "IOError", "EOFError", "RangeError", "WeakRef", "WeakRef::RefError",
                                                 "FloatDomainError", "Signal", "Pathname", "Thread::Queue", "Rational", "Enumerator",
                                                 "SystemExit", "UnboundMethod", "Class", "KeyError", "StopIteration", "SignalException", "Interrupt",
-                                                "ClosedQueueError", "Ractor"};
+                                                "ClosedQueueError", "ThreadRactor"};
   MClass *sup, *c;
   if (bcls[k] != NULL) return bcls[k];
   consts_of_runtime++;
@@ -23561,11 +23583,9 @@ typedef struct SiteAnswer {
   signed char finder, tag;
   SendIC ic;
 } SiteAnswer;
+RT_THREAD_TABLE(SiteAnswer, site_answers, SITE_ANSWERS)
 #if MRBBC_THREADS
-static SiteAnswer site_answers_first[SITE_ANSWERS]; /* (as meth_cache) */
-static __thread SiteAnswer *site_answers = site_answers_first;
-#else
-static SiteAnswer site_answers[SITE_ANSWERS];
+#define site_answers RT_THREAD_TABLE_OF(site_answers)
 #endif
 /* what an answer for recv goes by, or NULL for a receiver with methods of its own, and for one that is asked itself (a WeakRef) */
 static const void *site_key(const MV *recv, int prim, int plain) {
@@ -44530,7 +44550,7 @@ void mrbbc_esc_bump(void) {
 /* v (owned by a frame that started at epoch e0) is dead: nothing refers to it but dead registers and argument vectors. Only
  * a plain instance with no singleton methods, extensions or freeze goes to the pool, once. */
 void mrbbc_obj_dead(const MV *v, long e0) {
-  if (world_held()) return; /* (a class's pool is one thread's: not used while a Ractor runs) */
+  if (world_held()) return; /* (a class's pool is one thread's: not used while a ThreadRactor runs) */
 #ifdef MRBBC_NO_ESC_POOL
   (void)v;
   (void)e0;
@@ -57446,7 +57466,7 @@ int mrbbc_workers_available(void) { return 1; }
 #define MRBBC_WORKER_STACK ((size_t)16 << 20)
 #endif
 #define WORKER_STACK ((size_t)MRBBC_WORKER_STACK)
-#define WORKER_STATE ((size_t)64 << 20)
+#define WORKER_STATE ((size_t)8 << 20)
 
 typedef struct WorkerCall { MrbbcWorker *w; } WorkerCall;
 static void worker_body(void *data) {
@@ -57459,12 +57479,9 @@ static void *worker_main(void *arg) {
   MV roots[2];
   MrbbcGCFrameFull frame;
   WorkerCall call;
+  rt_thread_started = 1;
   thread_state_init();
   in_worker = 1;
-  /* the lookup caches, zeroed pages that cost nothing until they are used */
-  meth_cache = calloc(METH_CACHE_SIZE, sizeof *meth_cache);
-  site_answers = calloc(SITE_ANSWERS, sizeof *site_answers);
-  if (meth_cache == NULL || site_answers == NULL) abort();
   gc_threshold = (size_t)-1 / 2; /* (no collection is ever due: the allocation's fast path stays) */
   mrbbc_gc_enter((MrbbcGCFrame *)&frame, roots, 2);
   mrbbc_error_roots((MrbbcGCFrame *)&frame, &w->error, &w->error);
@@ -57494,8 +57511,11 @@ static void *worker_main(void *arg) {
   w->registered_n = gc_registered_n;
   free(errinfo_stack);
   free(gray);
-  free(meth_cache);
-  free(site_answers);
+  /* (the thread's own tables, RT_THREAD_TABLE) */
+  free(meth_cache_own);
+  free(meth_used_own);
+  free(super_cache_own);
+  free(site_answers_own);
   return NULL;
 }
 
@@ -57513,8 +57533,9 @@ MrbbcWorker *mrbbc_worker_start(MrbbcWorkerFn fn, void *data) {
     for (k = 0; k < (int)(sizeof sys_names / sizeof sys_names[0]); k++) (void)sys_class(sys_names[k]);
   }
   workers_live++;
-  /* The thread's own copy of the runtime's state (RT_TLS: the caches are megabytes) is cut from its stack's memory, so the
-   * stack is asked for by size: WORKER_STACK for the program, on top of room for that state. Untouched pages cost nothing. */
+  /* The thread's own copy of the runtime's state (RT_TLS, and the lowered code's cells: megabytes in a large program) is cut
+   * from its stack's memory, so the stack is asked for by size: WORKER_STACK for the program, on top of room for that state.
+   * Untouched pages cost nothing. */
   {
     pthread_attr_t attr;
     int rc;
@@ -57604,19 +57625,19 @@ int mrbbc_worker_join(MrbbcWorker *w, MV *ret, MrbbcCallError *error) {
 #endif
 #endif
 
-/* Ractor: a block of the program on a worker thread ("Worker threads").
+/* ThreadRactor: a block of the program on a worker thread ("Worker threads"). (Ractor itself is the closed program's
+ * prelude, a forked process each: tests/mrbbc/runtime/ractor_prelude.rb. This one shares the starter's objects instead of
+ * copying them, and is not isolated by the build.)
  *
- *   r = Ractor.new { ... }     the block starts on a thread of its own
- *   Ractor.value_of(r)         waits for it: the block's value, or its error raised here; the same value at every call
- *                              (CRuby's r.value: the lowering does not give the name `value` to the runtime)
- *   Ractor.make_shareable(x)   x and what it refers to, frozen, and made ready for threads that only read: x
- *   Ractor.shareable?(x)       whether that is so
+ *   r = ThreadRactor.new { ... }     the block starts on a thread of its own
+ *   ThreadRactor.value_of(r)         waits for it: the block's value, or its error raised here; the same value at every call
+ *   ThreadRactor.make_shareable(x)   x and what it refers to, frozen, and made ready for threads that only read: x
+ *   ThreadRactor.shareable?(x)       whether that is so
  *
- * The block is no copy: it reads the variables of the frames it was made in (CRuby refuses such a block). What it reads
- * there, and what it reaches through constants, must be shareable, and it must not assign those variables; neither is
- * checked. What it may not do raises: define a class, a method or a constant, set a global variable, give a class an
- * instance variable no object of it had. Until every Ractor's value is taken the starting thread is held to the same, and
- * runs no collection. Without worker threads in the build, Ractor.new raises NotImplementedError. */
+ * The block is no copy: it reads the variables of the frames it was made in. What it reads there, and what it reaches through
+ * constants, must be shareable, and it must not assign those variables; neither is checked. What it may not do raises: define
+ * a class, a method or a constant, set a global variable. Until every one's value is taken the starting thread is held to the
+ * same, and runs no collection. Without worker threads in the build, ThreadRactor.new raises NotImplementedError. */
 static const char ractor_domain;
 typedef struct RactorRec {
   MV blk;
@@ -57743,7 +57764,7 @@ static void ractor_new(MV *dst, const MV *blk) {
   MrbbcGCFrame frame;
   RactorRec *rec;
   if (tag_of(blk) != MRBBC_BLK) mrbbc_raise("ArgumentError", "must be called with a block");
-  if (in_worker) mrbbc_raise("RuntimeError", "a Ractor can't start a Ractor");
+  if (in_worker) mrbbc_raise("RuntimeError", "a ThreadRactor can't start a ThreadRactor");
   mrbbc_gc_enter(&frame, roots, 3);
   rc_fput(&roots[0], *blk);
   rec = calloc(1, sizeof *rec);
@@ -57764,11 +57785,11 @@ static void ractor_new(MV *dst, const MV *blk) {
   mrbbc_gc_leave(&frame);
 #else
   (void)dst; (void)blk;
-  mrbbc_raise("NotImplementedError", "Ractor needs a runtime with worker threads (MRBBC_THREADS=1, the 8-byte layout)");
+  mrbbc_raise("NotImplementedError", "ThreadRactor needs a runtime with worker threads (MRBBC_THREADS=1, the 8-byte layout)");
 #endif
 }
 
-/* Ractor.value_of(r) */
+/* ThreadRactor.value_of(r) */
 void mrbbc_ractor_value_of(MV *dst, const MV *recv, const MV *r) {
   RactorRec *rec;
   MV roots[3];
@@ -57776,7 +57797,7 @@ void mrbbc_ractor_value_of(MV *dst, const MV *recv, const MV *r) {
   MrbbcCallError error;
   ractor_class_check(recv, "value_of");
   rec = ractor_of(r);
-  if (rec == NULL) mrbbc_raise("TypeError", "not a Ractor");
+  if (rec == NULL) mrbbc_raise("TypeError", "not a ThreadRactor");
   mrbbc_gc_enter((MrbbcGCFrame *)&frame, roots, 3);
   mrbbc_error_roots((MrbbcGCFrame *)&frame, &error, &error);
   rc_fput(&roots[0], *r);

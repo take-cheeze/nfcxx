@@ -94,7 +94,7 @@ build = lambda do |exe, helper|
                         extra_c: helper.natives ? [File.join(root, "#{helper.natives}.c")] : [],
                         module_natives: helper.natives && File.join(root, "#{helper.natives}.natives"),
                         type_flow_in: helper.type_flow, float_inline: helper.float_inline,
-                        threads: NfcxxMrbbcBuild.threads?(helper), runtime_ractor: helper.threads)
+                        threads: NfcxxMrbbcBuild.threads?(helper))
 end
 
 if [jobs, builds.count { |_, helper| helper }].min <= 1

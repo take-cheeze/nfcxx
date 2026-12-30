@@ -128,6 +128,9 @@ module Bc2cppBackend
     if rt_cflags.include?('MRBBC_RC_DEFERRED=1') then lower_args << '--rc-heap-counts'
     elsif rt_cflags.match?(/MRBBC_RC_VERIFY|MRBBC_RC=1/) then lower_args << '--rc-counts'
     end
+    # a runtime with worker threads (RT_CFLAGS=-DMRBBC_THREADS=1, docs/notes/mrbbc-thread-ractor.md): its state is each thread's
+    # own, and so are the cache cells of the lowered code's sites
+    lower_args << '--thread-state' if rt_cflags.include?('MRBBC_THREADS=1')
     # a moving collector keeps no global that holds an object: no constant slots, no closed constants
     lower_args.push('--no-static-const', '--no-closed-consts') if rt_cflags.include?('MRBBC_GC_MMTK=1')
     # a runtime with source positions (RT_CFLAGS=-DMRBBC_SOURCE_POSITIONS=1) needs the lowering's: each frame keeps the file and
@@ -149,8 +152,6 @@ module Bc2cppBackend
     end
     # BC2CPP_MRBBC_NO_FLT_INLINE=1: the lowerer's --no-flt-inline
     lower_args << '--no-flt-inline' if ENV['BC2CPP_MRBBC_NO_FLT_INLINE'] == '1'
-    # BC2CPP_MRBBC_THREAD_CELLS=1: the lowerer's --thread-cells (a runtime with worker threads)
-    lower_args << '--thread-cells' if ENV['BC2CPP_MRBBC_THREAD_CELLS'] == '1'
     lower_args.concat(type_flow_args(ENV['BC2CPP_MRBBC_TYPE_FLOW_IN'].to_s, table, natives))
     lower_args.concat(ENV.fetch('BC2CPP_MRBBC_WITHOUT_GEMS', '').split(',').reject(&:empty?).map { |g| "--without-gem=#{g}" })
     # BC2CPP_MRBBC_UNUSED_GEMS=1: the gems the program cannot name are taken out too (the lowerer's --without-unused-gems)

@@ -15,7 +15,7 @@ lowering = lambda do |sources, table, scope, flags: [], threads: false|
     scope, table, flags, threads = ARGV.shift(4)
     Dir.mktmpdir do |dir|
       ScriptWorldMrbbcBuild.lower_ir(sources: ARGV, dir: dir, module_natives: table, type_flow_in: scope, flags: flags.split,
-                                     threads: threads == 'threads', runtime_ractor: threads == 'threads')
+                                     threads: threads == 'threads')
     end
   RUBY
   _, err, status = Open3.capture3({ 'MRBBC_FLOW_STATS' => '1' }, RbConfig.ruby, '-e', code,
@@ -35,7 +35,7 @@ end
 
 helper = NfcxxMrbbc::BUILDS.fetch('nfld')
 table = File.join(root, "#{helper.natives}.natives")
-# (nfld's Ractors are the runtime's: scripts/nfcxx-mrbbc.rb's threads)
+# (as the build lowers it: scripts/nfcxx-mrbbc.rb's threads)
 says.call('nfld', 'on', lowering.call(helper.build.map { |path| File.join(root, path) }, table, helper.type_flow, threads: helper.threads))
 
 Dir.mktmpdir do |dir|

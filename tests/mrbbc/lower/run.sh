@@ -461,7 +461,7 @@ if [ -n "$mrbc_batch" ]; then
       *) base=$(basename "$rb" .rb) ;;
     esac
     [ -n "${MRBBC_LOWER_ONLY:-}" ] && case $base in $MRBBC_LOWER_ONLY) ;; *) continue ;; esac
-    case $base in ractor_*) case " $RT_CFLAGS " in *MRBBC_THREADS=1*) ;; *) continue ;; esac ;; esac  # (worker threads: mrbrt.c, "Ractor")
+    case $base in thread_ractor_*) case " $RT_CFLAGS " in *MRBBC_THREADS=1*) ;; *) continue ;; esac ;; esac  # (worker threads: mrbrt.c, "ThreadRactor")
   [ "$TARGET" = cortex-m4 ] && { [ -f "${rb%.rb}.regexp" ] || [ -f "${rb%.rb}.no_m4" ]; } && continue
     printf '%s\t%s\n' "$rb" "$work/$base.rite" >> "$work/mrbc_batch.list"
   done
@@ -491,7 +491,7 @@ val_res=()
 for rb in "$dir"/*.rb "$wide_ok" "$wide_ext" "$wide_sym" "$wide_blob" "$wide_sdef"; do
   base=$(basename "$rb" .rb)
   [ -n "${MRBBC_LOWER_ONLY:-}" ] && case $base in $MRBBC_LOWER_ONLY) ;; *) continue ;; esac
-  case $base in ractor_*) case " $RT_CFLAGS " in *MRBBC_THREADS=1*) ;; *) continue ;; esac ;; esac  # (worker threads: mrbrt.c, "Ractor")
+  case $base in thread_ractor_*) case " $RT_CFLAGS " in *MRBBC_THREADS=1*) ;; *) continue ;; esac ;; esac  # (worker threads: mrbrt.c, "ThreadRactor")
   [ "$TARGET" = cortex-m4 ] && { [ -f "${rb%.rb}.regexp" ] || [ -f "${rb%.rb}.no_m4" ]; } && continue
   res=$work/res_val_$n
   val_res+=("$res")
@@ -506,7 +506,7 @@ rterr_res=()
 for rb in "$dir"/rterr/*.rb; do
   base=rterr_$(basename "$rb" .rb)
   [ -n "${MRBBC_LOWER_ONLY:-}" ] && case $base in $MRBBC_LOWER_ONLY) ;; *) continue ;; esac
-  case $base in ractor_*) case " $RT_CFLAGS " in *MRBBC_THREADS=1*) ;; *) continue ;; esac ;; esac  # (worker threads: mrbrt.c, "Ractor")
+  case $base in thread_ractor_*) case " $RT_CFLAGS " in *MRBBC_THREADS=1*) ;; *) continue ;; esac ;; esac  # (worker threads: mrbrt.c, "ThreadRactor")
   [ "$TARGET" = cortex-m4 ] && { [ -f "${rb%.rb}.regexp" ] || [ -f "${rb%.rb}.no_m4" ]; } && continue
   res=$work/res_rterr_$nr
   rterr_res+=("$res")
@@ -521,7 +521,7 @@ err_res=()
 for rb in "$dir"/err/*.rb; do
   base=err_$(basename "$rb" .rb)
   [ -n "${MRBBC_LOWER_ONLY:-}" ] && case $base in $MRBBC_LOWER_ONLY) ;; *) continue ;; esac
-  case $base in ractor_*) case " $RT_CFLAGS " in *MRBBC_THREADS=1*) ;; *) continue ;; esac ;; esac  # (worker threads: mrbrt.c, "Ractor")
+  case $base in thread_ractor_*) case " $RT_CFLAGS " in *MRBBC_THREADS=1*) ;; *) continue ;; esac ;; esac  # (worker threads: mrbrt.c, "ThreadRactor")
   [ "$TARGET" = cortex-m4 ] && { [ -f "${rb%.rb}.regexp" ] || [ -f "${rb%.rb}.no_m4" ]; } && continue
   res=$work/res_err_$ne
   err_res+=("$res")

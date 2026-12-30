@@ -45,8 +45,8 @@ module NfcxxMrbbc
   # Integers, whose code then tests for no Float; a Float it does meet goes the runtime's way.
   # type_flow: SCOPE, mrbbc's whole-program type flow for the classes under SCOPE (--type-flow-in). With natives, their C
   # functions must only read their arguments and write their result: they call no method and touch no instance variable.
-  # threads: true, the runtime with worker threads and the lowering's --thread-cells (docs/notes/mrbbc-ractor.md): Ractor is
-  # then the runtime's own, on threads that share the program's memory, where the build allows it (NfcxxMrbbcBuild.threads?).
+  # threads: true, the runtime with worker threads and the lowering's --thread-state (docs/notes/mrbbc-thread-ractor.md), where
+  # the build allows it (NfcxxMrbbcBuild.threads?): the helper has ThreadRactor.
   # (a class, not a keyword_init Struct: the compiled helpers that choose another helper load this file, and mrbbc lowers the
   # class)
   class Helper

@@ -4,7 +4,7 @@
 # them, first come first served (put the costliest first), and each process sends its results back with Marshal, so they are
 # plain data. What the block changes in memory stays in the process that ran it.
 #
-# A program compiled by mrbbc with worker threads (docs/notes/mrbbc-ractor.md) runs the block on Ractors of that runtime
+# A program compiled by mrbbc with worker threads (docs/notes/mrbbc-thread-ractor.md) runs the block on its ThreadRactors
 # instead (ParallelMap.threads?): they read the caller's objects where they are and their results are the caller's objects
 # afterwards, with no process to start and nothing to copy. The items are dealt out in turn there (item i to job i modulo
 # jobs). Such a block must change nothing but what it makes: the objects it reads are the caller's own, not a copy's.
@@ -36,9 +36,9 @@ module ParallelMap
     [done, (0...items.size).reject { |i| have[i] }]
   end
 
-  # Whether the Ractors are mrbbc's on threads, which share the caller's memory. CRuby has no Ractor.value_of (NoMethodError,
-  # and no Ractor of its is started here); mrbbc's refuses nil (TypeError), and its Ractor.new raises NotImplementedError in
-  # a runtime built without threads. PARALLEL_MAP_FORK: processes all the same.
+  # Whether the program has mrbbc's ThreadRactor on threads, which share the caller's memory. CRuby has no such class
+  # (NameError), and its new raises NotImplementedError in a runtime built without threads. PARALLEL_MAP_FORK: processes
+  # all the same.
   def self.threads?
     @threads = shared_ractors if @threads.nil?
     @threads
@@ -46,15 +46,7 @@ module ParallelMap
 
   def self.shared_ractors
     return false unless ENV["PARALLEL_MAP_FORK"].nil?
-    begin
-      Ractor.value_of(nil)
-      return false
-    rescue TypeError
-      nil
-    rescue StandardError
-      return false
-    end
-    Ractor.value_of(Ractor.new { true })
+    ThreadRactor.value_of(ThreadRactor.new { true })
   rescue NotImplementedError, StandardError
     false
   end
@@ -72,14 +64,14 @@ module ParallelMap
 
   def self.deal_threads(items, jobs, here, done, have, &work)
     others = here ? jobs - 1 : jobs
-    ractors = (0...others).map { |k| Ractor.new { stride(items, k, jobs, work) } }
+    ractors = (0...others).map { |k| ThreadRactor.new { stride(items, k, jobs, work) } }
     lists = []
     begin
       lists << stride(items, others, jobs, work) if here
-    ensure # (every Ractor's value is taken, whatever the block raised here)
+    ensure # (every ThreadRactor's value is taken, whatever the block raised here)
       ractors.each do |r|
         lists << begin
-          Ractor.value_of(r)
+          ThreadRactor.value_of(r)
         rescue StandardError
           [] # (its items are the caller's to run again)
         end

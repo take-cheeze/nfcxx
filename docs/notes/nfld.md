@@ -375,8 +375,8 @@ where one process takes 12 to 13: the children alone took 14 to 16. As the slice
 
 ## Threads
 
-On Linux the native build has the runtime's worker threads (`threads: true` in scripts/nfcxx-mrbbc.rb, `docs/notes/mrbbc-ractor.md`):
-a `Ractor` there is a thread that reads the linker's objects where they are, and what it makes is the linker's afterwards.
+On Linux the native build has the runtime's worker threads (`threads: true` in scripts/nfcxx-mrbbc.rb, `docs/notes/mrbbc-thread-ractor.md`):
+a `ThreadRactor` there is a thread that reads the linker's objects where they are, and what it makes is the linker's afterwards.
 `ParallelMap` (scripts/parallel_map.rb) runs a block on such threads when it finds them and on forked processes otherwise (CRuby,
 another system, `PARALLEL_MAP_FORK=1`). A thread's block may write only what it makes and what no other thread reads or writes.
 

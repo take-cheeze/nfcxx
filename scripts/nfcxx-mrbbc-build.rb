@@ -35,7 +35,7 @@ module NfcxxMrbbcBuild
   end
 
   # Whether HELPER is built on the runtime with worker threads (its threads: true): Linux with 8-byte values, where they are
-  # tested (docs/notes/mrbbc-ractor.md). NFCXX_MRBBC_THREADS=0 turns them off.
+  # tested (docs/notes/mrbbc-thread-ractor.md). NFCXX_MRBBC_THREADS=0 turns them off.
   def threads?(helper, value = runtime(helper)[0])
     helper.threads && value == '8' && RbConfig::CONFIG['host_os'].start_with?('linux') && ENV['NFCXX_MRBBC_THREADS'] != '0'
   end
@@ -71,14 +71,13 @@ module NfcxxMrbbcBuild
   # RUNTIME: as settings has it. CORE_CONSTS: the constants' file (CORE_CONSTS for a helper), or nil. Aborts (SystemExit) when the build fails.
   def build(exe, sources:, settings:, return_status: false, inputs: [], keep: [], ir_output: nil, runtime: defaults,
             core_consts: nil, extra_c: [], module_natives: nil, type_flow_in: nil, float_inline: true,
-            threads: false, runtime_ractor: threads)
+            threads: false)
     inputs = inputs.dup
     inputs << core_consts if core_consts
     built = ScriptWorldMrbbcBuild.build(sources: sources, output: exe, return_status: return_status, inputs: inputs,
                                         ir_output: ir_output, value: runtime[0], rt_cflags: runtime[1],
                                         closed_native: core_consts, extra_c: extra_c, module_natives: module_natives,
-                                        type_flow_in: type_flow_in, float_inline: float_inline, threads: threads,
-                                        runtime_ractor: runtime_ractor)
+                                        type_flow_in: type_flow_in, float_inline: float_inline, threads: threads)
     inputs += $LOADED_FEATURES + NfcxxMrbbc::TOOLCHAIN_EXTRA.flat_map { |pattern| Dir.glob(pattern, base: ROOT) }
     NfcxxMrbbc.write_stamp(built, settings, stamp_inputs(inputs, keep: keep))
     built
