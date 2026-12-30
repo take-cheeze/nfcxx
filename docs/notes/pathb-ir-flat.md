@@ -78,6 +78,34 @@ between them, and the files are the same. `pathb-cc.rb` gives it the number of p
 with 32 processors the text of the 8 parts took 0.47 s of the passes' 1.5 s, and takes 0.27 s; what is left of it is one
 process's work, the sizes of the functions and the names each part uses.
 
+## Lanes
+
+The compiled helper has worker threads (`ThreadRactor`, `mrbbc-thread-ractor.md`; x86-64 Linux, where it is built with 8-byte
+values), and with `--jobs=N` it does two things by up to 8 lanes (`FlatLanes`), each a thread that reads this process's
+objects and whose results the process takes over without a copy:
+
+- **Reading.** The text is cut at the starts of lines that begin a form, and each lane reads its piece with a table of names
+  of its own, so no lane waits for another. The tables are then joined lane by lane in the text's order, which is the order
+  one reader meets the names in, and each lane's atoms get the numbers one reader gives them: the forms are the same,
+  number for number. A piece that a lane cannot read (a cut that was no boundary, a text no reader takes) sends the whole
+  text to one reader.
+- **Measuring.** `--parts` needs every function's size before it lays the parts out: the lanes measure, the layout is one
+  thread's.
+
+Under CRuby, and in a helper built without threads, the same code reads and measures in one go. `sqlite3.c`'s 19.7 MB of IR,
+32 processors, seconds:
+
+| | Read | All passes, `--parts=8` | `nfcc -c sqlite3.c` | Peak memory of the passes |
+| --- | ---: | ---: | ---: | ---: |
+| 4-byte values, no lanes (before) | 0.29 | 1.34 | 2.87 | 162 MB |
+| 8-byte values, threads, `--jobs=1` | | 1.20 | | 222 MB |
+| 8 lanes | 0.09 | 0.92 | 2.36 | 317 MB |
+
+The 8-byte layout alone is a quarter faster than the 4-byte one here and a third larger; the lanes' garbage is not collected
+until they end, which is the rest of the memory. The object is the same. What is left of the passes is the inliner (0.32 s),
+which follows the module's call graph, the hoist of pure calls (0.16 s), whose states are shared tables, and the writing of the
+parts (0.23 s, by forked processes).
+
 ## What it does not take
 
 Exit status 3, with nothing written: dynamic exception specifications (`eh-spec`, C++14), device modules, `--inline-policy`,

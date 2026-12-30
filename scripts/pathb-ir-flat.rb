@@ -78,6 +78,44 @@ class FlatForm
   end
 end
 
+# Work on a range of items by lanes: threads of the compiled helper that read this process's objects and whose results it
+# takes over without a copy (ThreadRactor, docs/notes/mrbbc-thread-ractor.md). A lane must only read what it did not make.
+module FlatLanes
+  MOST = 8      # lanes: past this the starts and the joins cost what the lanes save
+  LEAST = 256   # items for a lane to be worth its start
+
+  # The results of the block for [from, to) of each of up to `jobs` ranges that cover [0, n), in order; nil when there are no such
+  # threads here (CRuby, a helper built without them) or too few items, and the caller does the work itself. An error of a lane
+  # is raised here, after every lane has ended.
+  def self.run(n, jobs, &work)
+    lanes = [jobs, MOST, n / LEAST].min
+    return nil if lanes < 2
+
+    workers = []
+    begin
+      lanes.times do |k|
+        from = n * k / lanes
+        to = n * (k + 1) / lanes
+        workers << ThreadRactor.new { work.call(from, to) }
+      end
+    rescue NameError, NotImplementedError
+      return nil if workers.empty?
+    end
+    results = []
+    failed = nil
+    workers.each do |w|
+      begin
+        results << ThreadRactor.value_of(w)
+      rescue StandardError => e
+        failed ||= e
+      end
+    end
+    raise failed if failed
+
+    results
+  end
+end
+
 class FlatIR
   # the kinds of the atoms in names
   OTHER = 0
@@ -189,6 +227,79 @@ class FlatIR
       @short[key] ||= make_atom(s)
     else
       @long[s] ||= make_atom(s)
+    end
+  end
+
+  # A text of this size or more is read by several lanes (read_lanes); --lanes-min=BYTES sets it (the tests: small files too)
+  LANES_MIN = 1 << 20
+  attr_accessor :lanes_min
+
+  # Reads a module's text in up to `lanes` pieces at once, each by a thread of its own (ThreadRactor, a compiled helper with
+  # worker threads: docs/notes/mrbbc-thread-ractor.md), and gives the atoms the numbers one reader gives them. A lane has its
+  # own table of names, so no lane waits for another; the tables are joined afterwards, lane by lane in the text's order, which
+  # is the order one reader meets the names in. Where there are no such threads (CRuby, a helper without them), or the text is
+  # not cut at the starts of lines that begin a form, one reader reads it.
+  def read_lanes(text, lanes)
+    n = text.bytesize
+    lanes = FlatLanes::MOST if lanes > FlatLanes::MOST
+    return read(text) if lanes < 2 || n < (@lanes_min || LANES_MIN)
+
+    cuts = [0]
+    k = 1
+    while k < lanes
+      i = n / lanes * k
+      i += 1 while i < n && !(text.getbyte(i) == 10 && text.getbyte(i + 1) == 40)
+      cuts << i + 1 if i + 1 < n && i + 1 > cuts[-1]
+      k += 1
+    end
+    cuts << n
+    return read(text) if cuts.length < 3
+
+    workers = []
+    begin
+      shared = ThreadRactor.make_shareable(text)
+      # (a block of its own for each lane: its bounds are that block's variables, which no later lane's start changes)
+      (cuts.length - 1).times do |lane_at|
+        from = cuts[lane_at]
+        to = cuts[lane_at + 1]
+        workers << ThreadRactor.new do
+          lane = FlatIR.new
+          lane.read(shared.byteslice(from, to - from))
+          lane
+        end
+      end
+    rescue NameError, NotImplementedError
+      return read(text) if workers.empty?
+    end
+    parts = []
+    failed = nil
+    workers.each do |w|
+      begin
+        parts << ThreadRactor.value_of(w)
+      rescue FlatError, FlatUnsupported => e
+        failed ||= e
+      end
+    end
+    # (a lane that could not read its piece: the cut was no boundary, or the text is one that no reader takes; one reader says)
+    return read(text) if failed || parts.length != workers.length
+
+    parts.each { |lane| join_lane(lane) }
+    self
+  end
+
+  # The forms of a lane become this module's: each of its atoms gets this module's number for its text.
+  def join_lane(lane)
+    numbers = lane.names.map { |s| atom(s) }
+    lane.forms.each do |f|
+      op = f.op
+      i = 0
+      m = op.length
+      while i < m
+        a = op[i]
+        op[i] = numbers[a] if a.is_a?(Integer) && a >= 0
+        i += 1
+      end
+      @forms << f
     end
   end
 
@@ -3517,17 +3628,19 @@ class FlatSplit
 
     syms = @ir.syms
     kinds = @ir.kinds
-    sizes = []
-    total = 0
+    functions = []
     forms.each_with_index do |f, i|
       case f.op[0]
-      when :function
-        sizes << function_size(f)
-        total += sizes[-1]
+      when :function then functions << f
       when :global, :data, :declare, :"abi-type", :"x87-thunk", :alias, :contract then nil
       else return 0 if i > 0
       end
     end
+    # each function's size is its own work: measured by lanes (FlatLanes), then laid out here
+    sizes = FlatLanes.run(functions.length, @jobs) { |from, to| (from...to).map { |k| function_size(functions[k]) } }
+    sizes = sizes ? sizes.flatten(1) : functions.map { |f| function_size(f) }
+    total = 0
+    sizes.each { |size| total += size }
     n = [@parts, total / [@min, 1].max, sizes.length].min
     return 0 if total < @least || n < 2
 
@@ -3722,6 +3835,7 @@ def flat_main(argv)
     elsif a.start_with?("--min-total=") then split.least = a[12..-1].to_i
     elsif a.start_with?("--prefix=") then split.prefix = a[9..-1]
     elsif a.start_with?("--jobs=") then split.jobs = a[7..-1].to_i
+    elsif a.start_with?("--lanes-min=") then ir.lanes_min = a[12..-1].to_i
     elsif a.start_with?("--max-depth=") then pass.max_depth = a[12..-1].to_i
     elsif a.start_with?("--max-callee=") then pass.max_callee = a[13..-1].to_i
     elsif a.start_with?("--max-caller=") then pass.max_caller = a[13..-1].to_i
@@ -3747,7 +3861,7 @@ def flat_main(argv)
     end
     raise FlatUnsupported, "a device module" if inline && !prune && text.include?("__nfcxx_sycl_entry_")
 
-    forms = ir.read(text).forms
+    forms = ir.read_lanes(text, split.jobs).forms
     text = nil
     # the order of pathb-ir-opt.rb's main, which says why
     eh = FlatEh.new(ir)
