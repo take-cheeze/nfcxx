@@ -226,6 +226,11 @@ its 14 device files give 152 kernels, and none is refused.
   its 64 threads. The same bits as the compiled kernel with `NFCXX_CUDA_FMAD=0` (27 steps and the test renders' SSIM and PSNR to
   every digit on this processor, 12 steps on one thread of the DSP), and 2.4 times as fast on the DSP (2.9 s to 1.2 s). The
   kernel's argument is a struct that the host fills: in it a `float2` is aligned to 8 bytes and a `float4` to 16, as CUDA has them.
+- `lib/cuda/cpu/native/instantgs_ssim.c` is the loss (`fusedssimCUDA` of `training/loss.cu`): a warp takes a strip of 28 columns
+  and filters along a row by taking its neighbours' values, ten shuffles for each pixel and row. By hand a warp's 32 threads are
+  arrays and a neighbour's value is an index. The same bits as the compiled kernel with `NFCXX_CUDA_FMAD=0` (29 steps on this
+  processor, 12 steps on one thread of the DSP), and 6.9 times as fast on the DSP (1.10 s to 0.16 s; on this processor, one
+  thread, 0.37 s to 0.03 s).
 
 What the DSP's time was after the renders, and what became of it (the 30 steps, 4 threads, kernels by hand as named):
 
@@ -242,8 +247,10 @@ What the DSP's time was after the renders, and what became of it (the 30 steps, 
   in kernels and 19.4 s for the 30 steps.
 - With the rounding without the library (above) the optimizer's step went from 5.7 s to 4.9 s, and by hand to 1.9 s: 13.9 s in
   kernels and 15.0 s for the 30 steps (SSIM 0.5639, PSNR 15.51). With the projection by hand too: 12.0 s in kernels and 13.4 s
-  for the 30 steps. What is left: the forward render's split tiles (1.9 s), the optimizer's step (2.0 s, mostly scalar code), the
-  nearest neighbours of the first step (`boxMeanDist`, 1.5 s), the gathers of a densification (1.2 s), the SSIM loss (1.1 s).
+  for the 30 steps. With the loss by hand too: 11.1 s in kernels and 12.4 s for the 30 steps. What is left: the forward render
+  (1.9 s, all of it the kernel by hand: this run has no tile that is split, and the blocks for those do nothing), the
+  optimizer's step (2.0 s, mostly scalar code), the nearest neighbours of the first step (`boxMeanDist`, 1.5 s, one launch a
+  run), the gathers of a densification (1.2 s, three launches).
 - The run had 210 million operations of a warp (72 for each thread of the optimizer's step, 700 for each of the SSIM loss's).
   Those that are left are still about a quarter of the DSP's time; the rest of the optimizer's step is its own code, a thread after the other.
   On this processor, one thread, compiled kernels only: 19.0 s in kernels became 13.0 s, and the Gaussians after 8 steps are the
