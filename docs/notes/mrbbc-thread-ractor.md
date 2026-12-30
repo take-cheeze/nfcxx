@@ -22,8 +22,12 @@ results = rs.map { |r| ThreadRactor.value_of(r) }       # waits; a ThreadRactor'
   is one programs give their accessors, so it is no row of the lowering's send table (a row takes those sends,
   `tests/mrbbc/lower/class_new_block.rb`) but the last resort of that name; where the program makes a `value` accessor at
   run time, use `ThreadRactor.value_of(r)`.
-- The block is not a copy. It reads the variables of the frames it was made in (the build refuses such a block for `Ractor`). Those variables
-  must hold shareable values and the block must not assign them. Neither is checked.
+- The block is not a copy. It reads the variables of the frames it was made in (the build refuses such a block for `Ractor`).
+  Those variables must hold shareable values. The build (`bc2cpp/tools/script_world/thread_ractor_check.rb`) refuses a block
+  that assigns an outer local or a global variable, and one that reads a variable the `while`, `until` or `for` loop around
+  `ThreadRactor.new` assigns: such a loop makes no scope, so every thread started in it reads the one variable while the next
+  turn changes it (the first lanes of `pathb-ir-flat` read each other's bounds that way). Start it from a block of its own
+  (`times`, `each`). What a method called from the block does, and what the starter assigns afterwards, is not checked.
 - `ThreadRactor.make_shareable(x)` freezes `x` and everything it refers to (Arrays, Hashes, Strings, objects of the program's classes),
   builds each Hash's index and boxes each Array's unboxed Floats, so that reading them writes nothing. A Proc, a Regexp, a
   MatchData or a host object is refused.
