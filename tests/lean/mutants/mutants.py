@@ -1,8 +1,9 @@
 """The seeded bugs of tests/lean/mutants/run.py: `old` is in `file` exactly once and is replaced by `new`.
 
-`expect` is `proof` for code a locked theorem is about; `nodes` for the emitter of ONNX nodes, which no theorem covers
-and lean/AutogradCheck.lean holds to the proved gradient by running both; and `cases` for the readers, which only the
-written answers of the suites hold in place.
+`expect` is `proof` for code a locked theorem is about. No theorem covers the two ends of the autograd, which
+lean/AutogradCheck.lean holds to the proved instructions by running them: `nodes` for the emitter of ONNX nodes, `read`
+for the readers of the caller's nodes. `cases` is for what only the written answers of the suites hold in place: the
+other text layers, and a reader slip that makes the proved shape check refuse the program.
 """
 
 MUTANTS = [
@@ -51,7 +52,7 @@ MUTANTS = [
          old="    decide (a < n) && decide (b < n) && decide (shp a = shp n) && decide (shp b = shp n)",
          new="    decide (a < n) && decide (b < n) && decide (shp a = shp n)"),
     # --- Autograd: the reader and the emitter (not covered by backward_correct) ------------------------------
-    dict(name="text-neg-is-identity", file="Autograd/Text.lean", expect="cases",
+    dict(name="text-neg-is-identity", file="Autograd/Text.lean", expect="read",
          what='the reader takes "Neg" for the identity',
          old='    | "Neg", [a] => pure (addOp p name (.neg a))',
          new='    | "Neg", [a] => pure (addOp p name (.ident a))'),
@@ -103,10 +104,54 @@ MUTANTS = [
          what='a reciprocal is written as a product with 1',
          old='    .ok (e1.node "Div" out [one, nm a] "")',
          new='    .ok (e1.node "Mul" out [one, nm a] "")'),
-    dict(name="onnx-gemm-transB", file="Autograd/Onnx.lean", expect="cases",
+    dict(name="onnx-gemm-transB", file="Autograd/Onnx.lean", expect="read",
          what="Gemm's transB is read from transA",
          old='      (if (attrInt n.attrs "transB" (false, 0)).2 != 0 then "tB" else "")',
          new='      (if (attrInt n.attrs "transA" (false, 0)).2 != 0 then "tB" else "")'),
+    dict(name="onnx-pool-count-default", file="Autograd/Onnx.lean", expect="read",
+         what='AveragePool counts the padding unless told not to',
+         old='    let c := if (attrInt n.attrs "count_include_pad" (false, 0)).2 != 0 then 1 else 0',
+         new='    let c := if (attrInt n.attrs "count_include_pad" (false, 1)).2 != 0 then 1 else 0'),
+    dict(name="onnx-depthtospace-order", file="Autograd/Onnx.lean", expect="read",
+         what='DepthToSpace in DCR mode takes the channels in another order',
+         old='        if mode == "DCR" then ([nb, block, block, c\', h, w], [0, 3, 4, 1, 5, 2])',
+         new='        if mode == "DCR" then ([nb, block, block, c\', h, w], [0, 3, 4, 2, 5, 1])'),
+    dict(name="onnx-slice-negative-start", file="Autograd/Onnx.lean", expect="read",
+         what='a slice start counted from the end is one place late',
+         old='    let clamp := fun (z : Z) => if z.1 then (if z.2 > size then 0 else size - z.2) else (if z.2 > size then size else z.2)',
+         new='    let clamp := fun (z : Z) => if z.1 then (if z.2 > size then 0 else size - z.2 + 1) else (if z.2 > size then size else z.2)'),
+    dict(name="onnx-gather-negative", file="Autograd/Onnx.lean", expect="read",
+         what='a Gather index counted from the end is one place late',
+         old='    if z.1 then (if z.2 ≤ size && z.2 != 0 then gatherAxis size zs (some (size - z.2) :: acc) else none)',
+         new='    if z.1 then (if z.2 ≤ size && z.2 != 0 then gatherAxis size zs (some (size - z.2 + 1) :: acc) else none)'),
+    dict(name="text-sub-swapped", file="Autograd/Text.lean", expect="read",
+         what='Sub is read with its operands exchanged',
+         old='    | "Sub", [a, b] => addBinary p name .sub a b',
+         new='    | "Sub", [a, b] => addBinary p name .sub b a'),
+    dict(name="text-normalize-eps-subtracted", file="Autograd/Text.lean", expect="read",
+         what='BatchNormalization subtracts epsilon from the variance',
+         old='  let (p3, ve) ← hiddenBinary p2 .add var e',
+         new='  let (p3, ve) ← hiddenBinary p2 .sub var e'),
+    dict(name="text-variance-not-squared", file="Autograd/Text.lean", expect="read",
+         what='the variance of a normalization is the mean of the differences, not of their squares',
+         old='  let (p4, v) ← hiddenReduce p3 true axes dd',
+         new='  let (p4, v) ← hiddenReduce p3 true axes d'),
+    dict(name="text-window-dilation-is-stride", file="Autograd/Text.lean", expect="read",
+         what='the window table of a pool or convolution steps its columns by the stride, not the dilation',
+         old='  let col := (r % Q) * sw + (k % kw) * dw',
+         new='  let col := (r % Q) * sw + (k % kw) * sw'),
+    dict(name="text-clip-upper-adds", file="Autograd/Text.lean", expect="read",
+         what="Clip's upper bound is added to, not subtracted from",
+         old='  if isLower then hiddenBinary p2 .add bound r else hiddenBinary p2 .sub bound r',
+         new='  if isLower then hiddenBinary p2 .add bound r else hiddenBinary p2 .add bound r'),
+    dict(name="text-leakyrelu-sign", file="Autograd/Text.lean", expect="read",
+         what='LeakyRelu adds the scaled negative part',
+         old='      pure (addOp p3 name (.sub r sc))',
+         new='      pure (addOp p3 name (.add r sc))'),
+    dict(name="text-min-is-max", file="Autograd/Text.lean", expect="read",
+         what='Min is read as Max',
+         old='  let (p4, t) ← if isMax then hiddenBinary p3 .add sm ad else hiddenBinary p3 .sub sm ad',
+         new='  let (p4, t) ← if isMax then hiddenBinary p3 .add sm ad else hiddenBinary p3 .add sm ad'),
     dict(name="onnx-reduce-keepdims", file="Autograd/Onnx.lean", expect="cases",
          what="keepdims defaults to 0",
          old='    let keep := if (attrInt n.attrs "keepdims" (false, 1)).2 != 0 then "1" else "0"',
