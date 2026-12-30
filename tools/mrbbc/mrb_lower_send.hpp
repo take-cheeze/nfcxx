@@ -244,7 +244,8 @@ const SendRow kSendRows[] = {
     {"yield", 0, 0, 14, "mrbbc_fiber_yield", "rvC", 0, ' ', "f"},
     {"alive?", 0, 0, 0, "mrbbc_fiber_alive", "rr", 0, ' '},
     // ThreadRactor.value_of(r) waits for its thread, which runs the program beside this one: nothing of it crosses to this
-    // frame. (No r.value: `value` is a name programs give their own accessors, and a row would take those sends.)
+    // frame. (r.value is not a row: `value` is a name programs give their own accessors, and a row would take those sends. It is
+    // the last resort of that name, below.)
     {"value_of", 0, 1, 1, "mrbbc_ractor_value_of", "rr1", 0, ' '},
     {"make_shareable", 0, 1, 1, "mrbbc_ractor_make_shareable", "rr1", 0, ' '},
     {"shareable?", 0, 1, 1, "mrbbc_ractor_shareable", "rr1", 0, ' '},
@@ -1812,6 +1813,14 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       send1_more < 0 && blk_misc < 0 && core_more < 0 && core_extra < 0 && random_fn < 0 && !merge_bang_kw && !unbind_call && !bind_call1 && !bind_call_n && !allocate_call && proc_query < 0 && !curry && send_more < 0 &&
       !weakref_getobj && !weakref_alive && !include_call && wi_kind < 0 && !with_index_enum && !with_object && !time_send && !stat_send && !proc_send && !uri && !set_send && !pathname_send)
   {
+    // r.value of a ThreadRactor: the last use of that name, which is no row of the table (a program's own `value`, a method or
+    // an accessor made at run time, is found before this or looked up below). Any other receiver: NoMethodError.
+    if (!g_module_mode && name == "value" && n == 0 && k == 0 && !has_blk && !is_new && sh.defined.count(name) == 0 &&
+        !dyn_attr_call(sh, name, n, k, has_blk) && !dyn_dm_call(sh, name, n, k, has_blk) && !method_missing_call(sh, k, has_blk) &&
+        core_super_name(sh, name).empty()) {
+      c.line("(eval (call void &\"mrbbc_ractor_value\" " + c.reg(a) + " " + c.reg(a) + "))");
+      return;
+    }
     // (a name that a define_singleton_method may have made on such an object is looked up instead)
     if (sh.unknown_const_recv == in.pc && !g_module_mode && !dyn_dm_call(sh, name, n, k, has_blk) && core_super_name(sh, name).empty()) {
       // the receiver's GETCONST raised NameError already, unless the runtime has the constant: then it refuses at run time

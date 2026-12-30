@@ -19,6 +19,7 @@ err = begin; ThreadRactor.value_of(bad); rescue ArgumentError => e; e.message; e
 held = begin; ThreadRactor.value_of(defs); rescue RuntimeError => e; e.message; end
 junk = (1..3000).map { |i| [i] }.size
 GC.start
-[rs.map { |r| ThreadRactor.value_of(r) }, ThreadRactor.value_of(strs), ThreadRactor.value_of(look), err, held, junk, ThreadRactor.value_of(rs[0]).equal?(ThreadRactor.value_of(rs[0])),
+[rs.map { |r| r.value }, ThreadRactor.value_of(strs), ThreadRactor.value_of(look), err, held, junk, ThreadRactor.value_of(rs[0]).equal?(ThreadRactor.value_of(rs[0])),
  ThreadRactor.shareable?(base), ThreadRactor.shareable?([1, "x"]), ThreadRactor.shareable?(3), base.frozen?, table["a"].frozen?, pts[0].frozen?,
- (begin; ThreadRactor.value_of(5); rescue TypeError; :none; end)]
+ (begin; ThreadRactor.value_of(5); rescue TypeError; :none; end), (begin; 5.value; rescue NoMethodError; :no_value; end),
+ strs.value]
