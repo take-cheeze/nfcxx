@@ -513,6 +513,22 @@ std::string obj_cls_word(Ctx &c, const std::string &addr) {
 void emit_accessor_guarded(Ctx &c, Shared &sh, int m, const std::vector<std::string> &classes, const std::string &ret,
                            const std::string &argv, bool give) {
   const auto &acc = sh.accessors.at(m);
+  if (g_no_ic) {
+    const long fslot = ivar_flat_slot_classes(sh, classes, acc.first);
+    if (fslot >= 0) {
+      const std::string j = "(const int " + std::to_string(fslot) + ")";
+      if (acc.second) {
+        c.line("(eval (call void &\"mrbbc_method_frame\" (const long 0)))");
+        const std::string v = c.fresh();
+        c.line("(let " + v + " (ptr unsigned_char) (offset " + argv + " " + std::to_string(kV()) + "))");
+        c.line("(eval (call void &\"mrbbc_setiv_f\" " + argv + " " + v + " " + j + "))");
+        c.line("(copy " + vsize() + " " + ret + " " + v + ")");
+        return;
+      }
+      c.line("(eval (call void &\"mrbbc_getiv_f\" " + ret + " " + argv + " " + j + "))");
+      return;
+    }
+  }
   long j = ivar_direct_on() && !g_shared_dispatch ? 0 : -1;
   for (std::size_t i = 0; i < classes.size() && j >= 0; ++i) {
     if (g_ivar_fam.count(classes[i]) == 0) {
