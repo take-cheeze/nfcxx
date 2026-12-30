@@ -1622,6 +1622,12 @@ bool g_new_safe = false;  // Class#new of a class object gives an instance of it
 bool g_new_exact = false;  // and of exactly that class: neither `new` nor `allocate` is defined, aliased or native anywhere
 std::set<std::string> g_reopened;  // full names defined by more than one class/module body (type_class_prepare)
 std::set<std::string> g_reopened_after_call;  // subset of g_reopened with an executable send between bodies
+// Subset of g_reopened_after_call that cannot use per-method first-body safety (loop, chain, unvisited, or core class).
+std::set<std::string> g_reopened_unsafe;
+// Reopened classes whose later body calls include/prepend/extend/alias/remove/undef.
+std::set<std::string> g_reopened_mixin_later;
+// (class_full, method_name) pairs defined unconditionally in the class's first body before any executable send.
+std::set<std::pair<std::string, std::string>> g_reopen_first_defs;
 // Call facts (call_facts_prepare; bc2cpp's CALL_FACTS, codegen_call_facts.rb): after `x.m1` returns normally, the receiver
 // is an instance of the one class that answers m1 (g_cf_answer, a ty_inst), so a later send of m2 on it keeps only the
 // arms of the classes on that class's chain (call_facts_send_prepare).
