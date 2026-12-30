@@ -2805,8 +2805,11 @@ static void tidy_check_reset_new(an_expr_node_ptr expr) {
   if (held != NULL && held->kind == tak_type && skip_typerefs(held->variant.type)->kind == tk_array) return;
   /* An array has no factory here, and `new int` leaves a value the factory would set. */
   if (made->kind == tk_array || (made->kind != tk_class && made->kind != tk_struct && !nd->has_new_initializer)) return;
-  tidy_report(&expr->position, unique ? "modernize-make-unique" : "modernize-make-shared",
-              unique ? "use std::make_unique instead" : "use std::make_shared instead", "reset");
+  const char *check = unique ? "modernize-make-unique" : "modernize-make-shared";
+  const char *named = edg_tidy_option(check, "MakeSmartPtrFunction");
+  const std::string message = "use " + std::string(named != NULL && *named != '\0' ? named
+                                                   : unique ? "std::make_unique" : "std::make_shared") + " instead";
+  tidy_report(&expr->position, check, message.c_str(), "reset");
 }
 
 static void tidy_check_compound_narrowing(an_expr_node_ptr expr) {
