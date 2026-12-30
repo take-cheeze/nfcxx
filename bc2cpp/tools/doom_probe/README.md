@@ -24,6 +24,6 @@ Two things are particular to the closed world:
   rebinding in the prelude turns the lowering's static rules off. The one method the engine needed from it, `File#seek`,
   is the runtime's own (`mrbbc_host_send`).
 
-Type flow is off for the bundle ("a rebinding of methods": the engine's `Struct.new(...) do ... end` classes and their
-run-time accessors), so a frame is mostly the runtime's lookups of Struct members and boxed Float arithmetic; see
+Type flow is off for the bundle (the renderer's literal `send(:load_sprite_frame, ...)` counts as a rebinding, and the Structs'
+accessors are methods defined at run time), so much of a frame is the runtime's lookups of Struct members; see
 `docs/notes/mrbbc-pathb.md`, "DOOM Ruby's render benchmark".

@@ -5931,6 +5931,45 @@ The block-taking builtins rpg-maker-clone's engine uses (CRuby's semantics):
   (CRuby's, as the pinned mruby has no `chomp:` and keeps every newline of a paragraph), `rterr/each_line_sep_type.rb`,
   `tests/bc2cpp/mrbbc_uv.rb`.
 
+### DOOM Ruby's render benchmark
+
+`tests/bc2cpp/run_doom.sh` builds [DOOM Ruby](https://github.com/khasinski/doom)'s headless benchmark (`bin/doom --bench`:
+E1M1 of Freedoom drawn from the player's start, frame after frame) as a closed program: `bc2cpp/tools/doom_probe` bundles
+the eleven files the benchmark requires with a tail that prints the frames per second and a checksum of the pictures, and
+the native program's checksum must be CRuby's. The engine (GPL-2.0) and the levels are fetched, not checked in, and the
+script is not in CI. What the route needed: a File's `seek`, `tell` and `pos=` in a program that defines no method of
+those names (the lowering's host send; before, only a dispatch reached FILE_READ_IO's methods, so a program without the
+prelude and without a `seek` of its own was refused), and `MRBBC_LOWER_UNKNOWN_SENDS=1`, since the renderer names
+methods of objects the benchmark never gives it. The closed world prelude is left out: its rebinding turns the static
+rules off (190M instructions a frame with it, 170M without).
+
+Measured 2026-12-30 (a 4-core container with other suites running; three interleaved runs of 3000 frames from the
+start of the process, the same bundle on every runtime; medians):
+
+| runtime | frames/s, all 3000 | second half |
+| --- | --- | --- |
+| mrbbc (pathb-cg) | 68.5 | 73.4 |
+| Ruby 4.1 `--yjit` | 79.8 | 80.1 |
+| Ruby 4.1 `--zjit` | 75.9 | 67.6 |
+| Ruby 4.1 interpreter | 31.6 | 31.5 |
+| TruffleRuby 40.1.1 (native) | 148.3 | 223.3 |
+
+TruffleRuby's picture differs from the others' in 38 of 76,800 pixels (the others agree to the byte), so its checksum is
+its own. The native program takes 150M instructions a frame in the steady state (callgrind, a 60-frame run less a
+20-frame one), 65M of them lowered code and 85M the runtime's:
+
+- The engine's records are `Struct.new(...)` classes, whose readers are run-time accessors: 296,000 lookups a frame
+  (`mrbbc_find_ic_self`, `find_ic_from`, `ic_hit`, `mrbbc_dyn_attr_call`, `mrbbc_getiv_ic`), about 170 instructions for
+  one `seg.v1`, some 35M a frame. A Struct of literal member names made in a class body or bound to a constant could
+  have static readers and slots.
+- `draw_span`, the floor and ceiling loop, is 25M: about 300 instructions a pixel, with two `Float#to_i` calls
+  (`mrbbc_send0`, 42 each after its short way; the full conversion was 160) whose receivers are boxed for the call
+  (`mrbbc_flt_box`, 104,000 a frame). An inline `to_i` of an unboxed Float would drop both.
+- Type flow is off: the renderer's four `@sprites.send(:load_sprite_frame, ...)` count as a rebinding of methods (a
+  literal `send` is not read as the call it is there), and behind that "methods defined at run time" (the Structs'
+  accessors).
+
+
 ### Complex
 
 Complex values are a runtime type (tag `MRBBC_CPX`, the class `Complex` < `Numeric`, frozen) of Integer or Float parts,
