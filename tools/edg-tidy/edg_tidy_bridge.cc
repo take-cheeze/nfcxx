@@ -208,6 +208,12 @@ static int map_edg_token(a_token_kind k) {
 static int g_semantic_active = 0;
 static EdgSemanticDiag *g_diags = NULL;
 static size_t g_diag_count = 0;
+static std::unordered_map<uint32_t, std::vector<size_t>> g_diags_by_line;
+static size_t g_indexed_diags = 0;
+static void tidy_forget_diag_index(void) {
+  g_diags_by_line.clear();
+  g_indexed_diags = 0;
+}
 static size_t g_diag_cap = 0;
 static std::unordered_set<const void *> *g_visited = NULL;
 
@@ -255,7 +261,7 @@ static a_boolean tidy_matches_any(const std::vector<std::string> &patterns, cons
   return FALSE;
 }
 
-static a_boolean tidy_type_allowed(const char *check, a_type_ptr t);
+static a_boolean tidy_type_allowed(const char *check, a_type_ptr t, const char *option = "AllowedTypes");
 
 /* The name to push a finding of `check` under, when its alias has options of its
    own: tier2_checks.cc reads the mark. */
@@ -1534,7 +1540,12 @@ static void tidy_report(a_source_position *pos, const char *check, const char *m
   if (tidy_in_primary(pos, &line)) {
     /* An operand can be reached twice; say it once. */
     const uint32_t col = g_columns.byte_col((uint32_t)line, (uint32_t)pos->column);
-    for (size_t i = 0; i < g_diag_count; ++i) {
+    /* The findings by line, so as not to compare with every one: the line is
+       never changed once pushed. */
+    for (; g_indexed_diags < g_diag_count; ++g_indexed_diags) {
+      g_diags_by_line[g_diags[g_indexed_diags].line].push_back(g_indexed_diags);
+    }
+    for (const size_t i : g_diags_by_line[(uint32_t)line]) {
       /* Not the findings of the headers' passes, which come first. */
       if (g_diags[i].header < 0 && g_diags[i].line == (uint32_t)line && g_diags[i].col == col &&
           strcmp(g_diags[i].check, check) == 0 && (g_in_instance > 0 || strcmp(g_diags[i].message, msg) == 0) &&
@@ -2331,7 +2342,8 @@ static void tidy_check_wave8_operation(an_expr_node_ptr expr) {
                               skip_typerefs(expr->type)->variant.integer.bool_type)) {
     an_expr_node_ptr in = tidy_as_written(ops);
     a_type_ptr t = in && in->type ? skip_typerefs(in->type) : NULL;
-    if (t != NULL && t->kind == tk_integer && t->variant.integer.enum_type && !tidy_enum_has_zero(t)) {
+    if (t != NULL && t->kind == tk_integer && t->variant.integer.enum_type && !tidy_enum_has_zero(t) &&
+        !tidy_type_allowed("bugprone-non-zero-enum-to-bool-conversion", t, "EnumIgnoreList")) {
       const char *tn = tidy_name(&t->source_corresp);
       char msg[256];
       snprintf(msg, sizeof(msg),
@@ -2547,9 +2559,9 @@ static const char *tidy_int_kind_name(an_integer_kind k);
 
 /* Whether AllowedTypes of `check` names `t`: an entry with a ':' is matched
    against the qualified name. */
-static a_boolean tidy_type_allowed(const char *check, a_type_ptr t) {
+static a_boolean tidy_type_allowed(const char *check, a_type_ptr t, const char *option) {
   if (t == NULL) return FALSE;
-  const std::vector<std::string> patterns = tidy_option_items(check, "AllowedTypes", "");
+  const std::vector<std::string> patterns = tidy_option_items(check, option, "");
   if (patterns.empty()) return FALSE;
   a_type_ptr u = t->kind == tk_typeref && t->source_corresp.name != NULL ? t : skip_typerefs(t);
   std::string plain, qualified;
@@ -3612,17 +3624,24 @@ static bool tidy_unused_local_type(a_type_ptr t) {
     p = ns->source_corresp.parent_scope;
   }
   name = "::" + name;
+  const char *excluded = edg_tidy_option("bugprone-unused-local-non-trivial-variable", "ExcludeTypes");
   const char *set = edg_tidy_option("bugprone-unused-local-non-trivial-variable", "IncludeTypes");
   const std::string list = set != NULL ? set
       : "::std::.*mutex;::std::future;::std::basic_string;::std::basic_regex;::std::basic_istringstream;"
         "::std::basic_stringstream;::std::bitset;::std::filesystem::path";
-  for (size_t at = 0; at < list.size();) {
-    size_t end = list.find(';', at);
-    if (end == std::string::npos) end = list.size();
-    if (end > at && edg_tidy_regex_found(("^(" + list.substr(at, end - at) + ")$").c_str(), name.c_str())) return true;
-    at = end + 1;
-  }
-  return false;
+  auto in = [&](const std::string &patterns) {
+    for (size_t at = 0; at < patterns.size();) {
+      size_t end = patterns.find(';', at);
+      if (end == std::string::npos) end = patterns.size();
+      if (end > at && edg_tidy_regex_found(("^(" + patterns.substr(at, end - at) + ")$").c_str(), name.c_str())) {
+        return true;
+      }
+      at = end + 1;
+    }
+    return false;
+  };
+  if (excluded != NULL && in(excluded)) return false;
+  return in(list);
 }
 
 static void tidy_check_local_var_list(const std::vector<a_variable_ptr> &locals) {
@@ -5664,6 +5683,7 @@ static void tidy_run_header_pass(size_t index) {
       g_target = g_headers[index];
       load_source(g_target);
       g_diag_count = 0; /* the parent's findings so far are not this header's */
+      tidy_forget_diag_index();
       tidy_run_pass();
       for (size_t i = 0; i < g_diag_count; ++i) {
         const EdgSemanticDiag &d = g_diags[i];
@@ -5806,6 +5826,7 @@ extern "C" int edg_tidy_analyze_file(int argc, char **argv,
 
   g_diags = NULL;
   g_diag_count = 0;
+  tidy_forget_diag_index();
   g_diag_cap = 0;
   g_semantic_active = 1;
   g_headers = headers;

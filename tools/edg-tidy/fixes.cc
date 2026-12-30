@@ -2416,7 +2416,7 @@ void use_std_move(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
 
 /* `unique_ptr<T> p(new T(args))` and `p.reset(new T(args))`. */
 void make_unique(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
-  if (d.message.find("make_unique") == npos) return;
+  if (d.check != "modernize-make-unique") return;
   /* The finding is at `reset`, or at the declared name. */
   const bool reset = i > 0 && s.is(i, "reset") && s.is(i - 1, ".");
   const size_t open = i + 1;
@@ -2444,7 +2444,7 @@ void make_unique(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
     }
     if (less == 0 || !s.is(less - 1, "unique_ptr") || s.slice(less + 1, i - 2) != type) return;
   }
-  const std::string made = "std::make_unique<" + type + ">";
+  const std::string made = option_string(d.check, "MakeSmartPtrFunction", "std::make_unique") + "<" + type + ">";
   if (reset) {
     out.push_back({s.begin(i - 1), s.end(i) - s.begin(i - 1), " = " + made});
   } else {
@@ -2457,7 +2457,10 @@ void make_unique(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
     out.push_back({s.begin(open + 1), s.end(k) - s.begin(open + 1), ""});
     out.push_back({s.begin(end - 1), s.t[end - 1].len, ""});
   }
-  include(s, "<memory>", out);
+  std::string header = option_string(d.check, "MakeSmartPtrFunctionHeader", "<memory>");
+  if (header.empty()) return;
+  if (header[0] != '<') header = "\"" + header + "\"";
+  include(s, header.c_str(), out);
 }
 
 /* `} else if` after a branch that leaves: the `else` goes. */

@@ -1070,12 +1070,23 @@ FileResult process_single_file(const std::string &file_path,
   if (any_tier2) {
     std::vector<Diagnostic> found;
     run_semantic_checks(buf, is_cpp, is_cuda, flags, edg_base_dir, check_filter, header_paths, found, res);
+    /* The lines each list has had a finding on: most of what follows names one
+       line, and looking through every finding for it is quadratic. */
+    std::map<const std::vector<Diagnostic> *, std::unordered_set<uint32_t>> lines;
     for (Diagnostic &d : found) {
       std::vector<Diagnostic> *to = &diags;
       for (size_t i = 0; i < header_paths.size(); ++i) {
         if (d.file == header_paths[i]) to = &header_diags[i];
       }
-      if (d.check == "google-readability-casting") {
+      const auto had = lines.try_emplace(to);
+      if (had.second) {
+        for (const Diagnostic &o : *to) had.first->second.insert(o.line);
+      }
+      const bool none_on_line = had.first->second.count(d.line) == 0;
+      if (none_on_line && (d.check == "google-readability-casting" || d.message == kWithdraw ||
+                           (d.message == kHint && d.check != "readability-named-parameter"))) {
+        /* Nothing for it to change. */
+      } else if (d.check == "google-readability-casting") {
         /* The types decide which cast is named; the finding is the token check's. */
         for (Diagnostic &o : *to) {
           if (o.check == d.check && o.line == d.line && o.col == d.col) {
@@ -1109,6 +1120,7 @@ FileResult process_single_file(const std::string &file_path,
                                  }),
                   to->end());
       } else {
+        had.first->second.insert(d.line);
         to->push_back(std::move(d));
       }
     }

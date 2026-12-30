@@ -116,6 +116,7 @@ bool is_header_file(const std::string &path) {
 
 /* The value `name` is #defined to in this file, or "". */
 std::string macro_value(const std::string &text, const char *name) {
+  if (text.find(name) == std::string::npos) return std::string();
   std::smatch m;
   const std::regex re(std::string("(^|\\n)[ \\t]*#[ \\t]*define[ \\t]+") + name + "[ \\t]+([^\\r\\n]*)");
   return std::regex_search(text, m, re) ? m[2].str() : std::string();

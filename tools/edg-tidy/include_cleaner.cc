@@ -638,6 +638,15 @@ std::string read_file(const std::string &path) {
   return std::string(std::istreambuf_iterator<char>(in), {});
 }
 
+/* The first `n` bytes: the rest of a system header is not looked at. */
+std::string read_head(const std::string &path, size_t n) {
+  std::ifstream in(path, std::ios::binary);
+  std::string out(n, '\0');
+  in.read(out.data(), static_cast<std::streamsize>(n));
+  out.resize(static_cast<size_t>(in.gcount()));
+  return out;
+}
+
 /* The standard table: a name, `std::` or not, and the headers that satisfy it. */
 struct Standard {
   std::unordered_map<std::string, std::set<std::string>> headers;
@@ -721,7 +730,7 @@ bool has_note(const std::string &line, const char *what) { return line.find(std:
 /* The names of `@headername{...}` of an internal libstdc++ header. */
 std::vector<std::string> header_names(const std::string &path) {
   std::vector<std::string> out;
-  const std::string text = read_file(path).substr(0, 4000);
+  const std::string text = read_head(path, 4000);
   const size_t p = text.find("@headername{");
   if (p == std::string::npos) return out;
   std::string word;
