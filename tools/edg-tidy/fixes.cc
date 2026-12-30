@@ -640,6 +640,8 @@ void google_casting(const Source &s, size_t i, const Diagnostic &d, Fixes &out) 
       const std::string type = s.slice(i + 1, c - 1);
       /* Without the types: nearly always from a pointer, which takes reinterpret_cast. */
       if (named == "static_cast" && !d.typed && ends(type, "intptr_t")) return;
+      /* A type-generic builtin's result is not what the front end says. */
+      if (starts(s.text(c + 1), "__atomic_") || starts(s.text(c + 1), "__sync_")) return;
       const std::string cast = named + "<" + type + ">";
       if ((s.is(c + 1, "(") && s.close(c + 1) == e) || (e == c + 1 && parenthesized_macro(s, e))) {
         out.push_back({s.begin(i), s.begin(c + 1) - s.begin(i), cast});

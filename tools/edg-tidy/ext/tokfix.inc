@@ -145,8 +145,6 @@ static void tokfix_casting(an_expr_node_ptr e) {
       }
     }
   }
-  /* The builtin's type is not the one it is used at here. */
-  if (in->kind == enk_builtin_operation && !dependent) use = "static_cast/const_cast/reinterpret_cast";
   const std::string message = std::string("C-style casts are discouraged; use ") + use;
   tidy_report(&e->expr_range.start, "google-readability-casting", message.c_str());
 }
