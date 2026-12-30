@@ -17,6 +17,24 @@ A walk is a loop over indexes with no recursion. Words are Symbols because passe
 to one compare (CASE_LIT in `mrbbc-pathb.md`). Program names are Integers because passes use them as keys: a table by name is an
 Array, not a Hash. The spans are relative, so a run of whole forms is copied as it is.
 
+## Unused definitions are not read
+
+A unit that uses a header-only library is a few functions that are used among thousands of inline ones that are not:
+scept:re's benchmark (`realworld.md`) is 11.6 MB of IR with 3,675 functions, of which `--prune-unused` keeps 42 and 3.0 MB.
+Making atoms and forms of all of it first was 70 % of this script's time under CRuby. With `--prune-unused`,
+`FlatPrefilter` now leaves the text of those definitions out before the module is read. It works on the text as
+`be/nfcxx_ir.c` lays it out (a form of the module starts a line; what is in it is on that line or on indented ones) and
+keeps at least what `FlatPrune` keeps, which still runs: a name is used wherever a kept form has it in quotes, a definition
+is a root unless one of its own children is `(static ...)` or `(weak)` and nothing in it says `constructor`, `destructor`,
+`thread`, `used` or a weak attribute, a vtable is a root as in `vtable_root?`, and what an x87 thunk names stays. A text in
+another layout (a word or a child that starts a line, a quote that is not closed, parentheses that do not match) is read
+whole. `NFCXX_IR_FLAT_PREFILTER=0` turns it off; the output is the same bytes either way (`tests/pathb-ir-flat/run.sh`, and
+364 programs of `tests/cases`, `tests/pathb-qbe/cases` and `tests/c` compared by hand).
+
+Measured 2026-12-30 on that unit, the passes alone: CRuby 3.3 1.56 s to 0.73 s, the compiled helper 0.40 s to 0.30 s. The whole
+compile at `-O2`: 3.04 s to 2.33 s with this script under CRuby, 2.06 s to 2.03 s with the compiled helpers (clang 18: 1.51 s);
+the front end is then half of it (1.0 s, 10 % of that printing the IR).
+
 ## The inliner
 
 The decisions, their order and the numbers of the copies are those of `inline_pass`, whose comments give the reasons. What differs
