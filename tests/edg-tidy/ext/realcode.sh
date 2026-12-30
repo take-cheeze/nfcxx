@@ -118,3 +118,53 @@ long long operator""_x(unsigned long long);
 EOF
 assert_eq "fuchsia-overloaded-operator" "$(realcode_at fuchsia-overloaded-operator rc_over.cpp)" \
   "2:1 3:1 5:3 8:3 10:3 12:20 "
+
+cat > "$TMP/rc_clone.cpp" <<'EOF'
+void g(int); 
+int f(int t, int a) {
+  switch (t) {
+    case 1: break;
+    case 2: break;
+    case 3: g(1); break;
+    case 4: g(1); break;
+    case 5: case 6: return 4;
+    case 7: return 4;
+    case 8: { return 1; }
+    case 9: { return 1; }
+    case 10: g(2); [[fallthrough]];
+    case 11: g(2); [[fallthrough]];
+    case 12: break;
+  }
+  switch (t) {
+    case 1: break;  // why
+    case 2: break;
+    case 3:
+      a++;
+      break;
+    case 4:
+      a++;
+      break;
+    default:
+      a++;
+      break;
+  }
+  switch (t) {
+    case 1:
+    case 2: g(1); break;
+    case 3: g(3); break;
+    case 4: g(1); break;
+  }
+  if (a == 1) { } else if (a == 2) g(1); else if (a == 3) { }
+  if (a == 1) { } else if (a == 2) { }
+  if (a == 1) { } else { }
+  if (a) {
+  } else if (t) {
+  } else {
+    g(1);
+  }
+  return a ? t : t;
+}
+int h(int a, int b) { int x = a ? b + 1 : b + 1; return x + (a > 1 ? (b) : b); }
+EOF
+assert_eq "bugprone-branch-clone" "$(realcode_at bugprone-branch-clone rc_clone.cpp)" \
+  "4:5 6:5 8:5 10:5 17:5 19:5 35:15 36:15 37:3 38:10 43:12 45:33 "

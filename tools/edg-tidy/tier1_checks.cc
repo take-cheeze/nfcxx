@@ -746,7 +746,7 @@ bool branches_equal(const std::vector<Tok> &toks,
     ++b_s;
     --b_e;
   }
-  if (a_s > a_e || b_s > b_e) return false; /* skip empty branches */
+  if (a_s > a_e || b_s > b_e) return a_s > a_e && b_s > b_e;
   size_t len_a = a_e - a_s + 1;
   size_t len_b = b_e - b_s + 1;
   if (len_a != len_b) return false;
