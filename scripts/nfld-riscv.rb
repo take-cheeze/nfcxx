@@ -48,6 +48,7 @@ module Nfld
         s.rela = [@data.bytesize, s.rela[1]]
         @data << rels.pack("q<*")
       end
+      unpack_symbols
       i = 0
       while i < @nsyms
         cut = cuts[section_index(i, @symtab[3 * i])]
@@ -160,6 +161,7 @@ module Nfld
       @data = @data.byteslice(back, @size)
       @base = 0
       @strtab -= back
+      @symtab_at -= back
       @sections.each do |s|
         next if s.nil?
         s.pos -= back

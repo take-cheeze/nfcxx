@@ -45,6 +45,11 @@ threads, iostreams, thread-local variables, IFUNCs, `dlopen`.
   An x86-64 relocation's three words are read from the table where they are (`relocate_words`; WORD_LOAD), not from an
   Array of a piece's words: the same link went from 224 to 206 ms and a large one without debug information from 122 to 108.
   CRuby keeps the Array (`IN_PLACE`), which is quicker there.
+- Reading: an object's section headers, symbol table and COMDAT groups, and a shared library's symbols, are read where
+  they are in the file too (`SYMBOLS_IN_PLACE`), not unpacked into Arrays: a C++ object with debug information has more
+  sections than symbols, and most of its groups are dropped. A library's default definitions wait in `@exports` only
+  (`wanted?`). The read of a 46-object debug link went from 33 to 27 ms. RISC-V objects keep the Array of symbols, as
+  their relocations name nearly every symbol and relaxation changes the table. CRuby keeps the Arrays.
 - Thin archives, and debug sections compressed with zlib or zstd (`Nfld::Inflate`, `Nfld::Zstd` in `scripts/nfld-zstd.rb`, as
   mrbbc's runtime has neither library). Matches of the zstd text are copied in slices below 128 bytes: the runtime shares a longer
   slice of a String, and appending to the String then copies all of it, which made one link take a second more.
