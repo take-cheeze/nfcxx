@@ -938,6 +938,8 @@ std::string module_of_accessor(const Shared &sh, int m);
 // count of positional arguments (the callee's optional parameters depend on it), and kw is 1 when the call gave keyword
 // arguments (its hash is argv[argc+1]).
 long accessor_slot(const Shared &sh, int m);  // (defined with the layouts, IVAR_LAYOUT)
+long ivar_flat_slot_accessor(const Shared &sh, int m);
+long ivar_flat_slot_classes(const Shared &sh, const std::vector<std::string> &classes, const std::string &raw);
 
 // The runtime function that is a whole accessor (mrbbc_attr_get_i, mrbbc_attr_set_i): under --no-ic, for an instance variable
 // passed by its index and with no slot hint; empty otherwise.
@@ -1096,6 +1098,22 @@ void emit_accessor_inline(Ctx &c, Shared &sh, int m, const std::string &ret, con
   if (!whole.empty()) {
     c.line("(eval (call int &\"" + whole + "\" " + ret + " " + argv + " " + sym_iv_arg(sh, acc.first) + "))");
     return;
+  }
+  if (g_no_ic) {
+    const long fslot = ivar_flat_slot_accessor(sh, m);
+    if (fslot >= 0) {
+      const std::string j = "(const int " + std::to_string(fslot) + ")";
+      if (acc.second) {
+        c.line("(eval (call void &\"mrbbc_method_frame\" (const long 0)))");
+        const std::string v = c.fresh();
+        c.line("(let " + v + " (ptr unsigned_char) (offset " + argv + " " + std::to_string(kV()) + "))");
+        c.line("(eval (call void &\"mrbbc_setiv_f\" " + argv + " " + v + " " + j + "))");
+        c.line("(copy " + vsize() + " " + ret + " " + v + ")");
+        return;
+      }
+      c.line("(eval (call void &\"mrbbc_getiv_f\" " + ret + " " + argv + " " + j + "))");
+      return;
+    }
   }
   c.line("(eval (call void &\"mrbbc_method_frame\" (const long 0)))");
   if (g_no_ic) {
@@ -5832,17 +5850,13 @@ long module_slot_hint(const Shared &sh, const std::string &mod, const std::strin
   return result;
 }
 
-// IVAR_FLAT: when self in `irep` is statically guaranteed to be an MObj whose ROM layout has `raw` at slot `j`
-// (for `cls` and every subclass in the closed world), return `j` so mrbbc_getiv_f/mrbbc_setiv_f can omit `name` and
-// all runtime layout checks.
-long ivar_flat_slot_body(const Shared &sh, const mrb::Irep &irep, const std::string &raw) {
+// IVAR_FLAT: when a receiver of `cls` (or any subclass in the closed world) is statically guaranteed to be an MObj whose ROM
+// layout has `raw` at slot `j`, return `j` so mrbbc_getiv_f/mrbbc_setiv_f can omit `name` and all runtime layout checks.
+long ivar_flat_slot_cls(const Shared &sh, const std::string &cls, const std::string &raw) {
   if (!g_no_ic || g_module_mode || !g_sym_ids || !g_ivar_slot_hints) return -1;
   if (g_chain_unknown_global || g_subclass_unknown || sh.direct_disabled || sh.dm_id >= 0) return -1;
   if (sh.defined.count("allocate") != 0 || sh.native_names.count("allocate") != 0) return -1;
   if (g_strip_symtab && sh.keep_names.count(raw) != 0) return -1;
-  const auto self_cls = g_ivar_self.find(&irep);
-  if (self_cls == g_ivar_self.end()) return -1;
-  const std::string &cls = self_cls->second;
   const auto ch = g_class_chain.find(cls);
   if (ch == g_class_chain.end()) return -1;
   // Every ancestor must be a plain program class (no core C-tag super like Array/String/Exception, no native owner).
@@ -5865,6 +5879,30 @@ long ivar_flat_slot_body(const Shared &sh, const mrb::Irep &irep, const std::str
       return -1;
   }
   return slot;
+}
+
+long ivar_flat_slot_body(const Shared &sh, const mrb::Irep &irep, const std::string &raw) {
+  const auto self_cls = g_ivar_self.find(&irep);
+  if (self_cls == g_ivar_self.end()) return -1;
+  return ivar_flat_slot_cls(sh, self_cls->second, raw);
+}
+
+long ivar_flat_slot_accessor(const Shared &sh, int m) {
+  if (!g_accessor_slot_hints) return -1;
+  const auto owner = sh.acc_owners.find(m);
+  if (owner == sh.acc_owners.end()) return -1;
+  return ivar_flat_slot_cls(sh, ivar_cref(owner->second), sh.accessors.at(m).first);
+}
+
+long ivar_flat_slot_classes(const Shared &sh, const std::vector<std::string> &classes, const std::string &raw) {
+  if (classes.empty()) return -1;
+  long j = -1;
+  for (std::size_t i = 0; i < classes.size(); ++i) {
+    const long s = ivar_flat_slot_cls(sh, classes[i], raw);
+    if (s < 0 || (i > 0 && s != j)) return -1;
+    j = s;
+  }
+  return j;
 }
 
 long ivar_flat_slot(const Shared &sh, const Ctx &c, const mrb::Irep &irep, const std::string &raw) {

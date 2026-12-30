@@ -46467,15 +46467,33 @@ int mrbbc_guard_run(const char *rows, const void *names, const char *loaded, MV 
     if (((const char *const *)names)[cls & 0x7fff] != cname || ((cls & 0x8000) && !*loaded)) continue;
     if (!(id & 0x8000)) return (int)id;
 #if !MRBBC_NO_SYMTAB /* (--sym-ids, which the table's lowering needs) */
-    mrbbc_method_frame(0);
     if (id & 0x4000) {
       const int sym = arm[4] | arm[5] << 8;
-      if (id & 0x3fff) mrbbc_setiv_s(recv, sym, recv + 1, (int)(id & 0x3fff) - 1);
+      const int j = (int)(id & 0x3fff) - 1;
+      MObj *o = obj_of(recv);
+      if (j >= 0 && j < o->nslot && o->cls->ivl_rom && ivl_key(o->cls, j) == sym) {
+        MV *v = &o->slot[j].val;
+        if (!iv_unset(v) && !HDR(o)->frozen) {
+          rc_set_item(v, recv[1]);
+          rc_fput(recv, recv[1]);
+          return -2;
+        }
+      }
+      mrbbc_method_frame(0);
+      if (j >= 0) mrbbc_setiv_s(recv, sym, recv + 1, j);
       else mrbbc_setiv_i(recv, sym, recv + 1);
       rc_fput(recv, recv[1]);
     } else {
       const int sym = arm[4] | arm[5] << 8;
-      if (id & 0x3fff) mrbbc_getiv_s(recv, recv, sym, (int)(id & 0x3fff) - 1);
+      const int j = (int)(id & 0x3fff) - 1;
+      MObj *o = obj_of(recv);
+      if (j >= 0 && j < o->nslot && o->cls->ivl_rom && ivl_key(o->cls, j) == sym) {
+        MV *v = &o->slot[j].val;
+        rc_fput(recv, iv_unset(v) ? nil_value() : *ivar_val(v));
+        return -2;
+      }
+      mrbbc_method_frame(0);
+      if (j >= 0) mrbbc_getiv_s(recv, recv, sym, j);
       else mrbbc_getiv_i(recv, recv, sym);
     }
     return -2;
