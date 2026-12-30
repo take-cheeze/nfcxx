@@ -3,3 +3,4 @@
 NfldCodec z_deflate nfld_deflate 4
 NfldCodec z_adler32 nfld_adler32 3
 NfldCodec z_zstd nfld_zstd 4
+NfldCodec sums nfld_sums 3
