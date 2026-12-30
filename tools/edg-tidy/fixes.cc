@@ -569,13 +569,18 @@ void init_variables(const Source &s, size_t i, const Diagnostic &d, Fixes &out) 
     const size_t from = s.declaration_start(i);
     for (size_t j = from; j < i; ++j) {
       const std::string &w = s.text(j);
-      if (w == "float" || w == "double") return; /* NAN needs <math.h> */
+      if (w == "bool") value = " = false";
+      if (w == "float" || w == "double") value = " = NAN";
       if (w == "int" || w == "char" || w == "long" || w == "short" || w == "unsigned" || w == "signed" ||
           w == "wchar_t" || w == "size_t" || w == "ptrdiff_t" || ends(w, "int8_t") || ends(w, "int16_t") ||
           ends(w, "int32_t") || ends(w, "int64_t") || ends(w, "intptr_t")) {
         value = " = 0";
       }
     }
+  }
+  if (value == " = NAN" && !s.block.has("<math.h>") && s.includes.insert("math.h").second) {
+    const auto at = s.block.inserted("<math.h>");
+    out.push_back({at.first, 0, at.second});
   }
   if (!value.empty()) out.push_back({s.end(i), 0, value});
 }
@@ -1398,6 +1403,104 @@ void use_emplace(const Source &s, size_t i, const Diagnostic &, Fixes &out) {
   out.push_back({s.begin(close - 1), s.end(close - 1) - s.begin(close - 1), ""});
 }
 
+/* `return T(a, b);` -> `return {a, b};` */
+void return_braced(const Source &s, size_t i, const Diagnostic &, Fixes &out) {
+  size_t open = i;
+  while (s.word(open) || s.is(open, "::")) {
+    if (s.is(open + 1, "<") && s.angle(open + 1) != npos) open = s.angle(open + 1);
+    ++open;
+  }
+  if (!s.is(open, "(") && !s.is(open, "{")) return;
+  const size_t close = s.close(open);
+  if (close == npos || !s.is(close + 1, ";")) return;
+  out.push_back({s.begin(i), s.end(open) - s.begin(i), "{"});
+  out.push_back({s.begin(close), s.t[close].len, "}"});
+}
+
+/* The name token of every declaration in this file of the member function
+   defined or declared at `i`: its own, and for `A::f` the one in `class A`. */
+std::vector<size_t> member_declarations(const Source &s, size_t i) {
+  std::vector<size_t> found = {i};
+  if (i < 2 || !s.is(i - 1, "::") || !s.word(i - 2) || !s.is(i + 1, "(")) return found;
+  const size_t close = s.close(i + 1);
+  if (close == npos) return found;
+  auto parameters = [&](size_t open, size_t end) {
+    std::vector<std::string> types;
+    size_t from = open + 1;
+    for (size_t j = open + 1; j <= end; ++j) {
+      if (s.is(j, "(") || s.is(j, "[") || s.is(j, "{")) j = s.close(j);
+      else if (s.is(j, "<") && s.angle(j) != npos) j = s.angle(j);
+      if (j == npos) break;
+      if (j != end && !s.is(j, ",")) continue;
+      /* The type as written, without a name or a default value. */
+      size_t to = from;
+      while (to < j && !s.is(to, "=")) ++to;
+      if (to > from + 1 && s.word(to - 1) && !s.is(to - 2, "::") && !s.is(to - 2, "const")) --to;
+      std::string type;
+      for (size_t k = from; k < to; ++k) type += s.text(k) + " ";
+      types.push_back(type);
+      from = j + 1;
+    }
+    return types;
+  };
+  const auto wanted = parameters(i + 1, close);
+  const std::string &owner = s.text(i - 2), &name = s.text(i);
+  for (size_t k = 0; k + 2 < s.n; ++k) {
+    if (!(s.is(k, "class") || s.is(k, "struct")) || !s.is(k + 1, owner.c_str())) continue;
+    size_t open = k + 2;
+    while (open < s.n && !s.is(open, "{") && !s.is(open, ";")) ++open;
+    if (!s.is(open, "{")) continue;
+    const size_t end = s.close(open);
+    for (size_t j = open + 1; end != npos && j < end; ++j) {
+      if (s.is(j, "{")) {
+        if ((j = s.close(j)) == npos) break;
+        continue;
+      }
+      if (!s.is(j, name.c_str()) || !s.is(j + 1, "(")) continue;
+      const size_t last = s.close(j + 1);
+      if (last != npos && parameters(j + 1, last) == wanted) found.push_back(j);
+    }
+  }
+  return found;
+}
+
+/* The declaration in the class is in a header, which is not edited. */
+bool declared_elsewhere(const Source &s, size_t i, const std::vector<size_t> &found) {
+  return found.size() == 1 && i > 0 && s.is(i - 1, "::");
+}
+
+void member_const(const Source &s, size_t i, const Diagnostic &, Fixes &out) {
+  const auto found = member_declarations(s, i);
+  if (declared_elsewhere(s, i, found)) return;
+  for (size_t d : found) {
+    if (!s.is(d + 1, "(")) return;
+    const size_t close = s.close(d + 1);
+    if (close != npos && !s.is(close + 1, "const")) out.push_back({s.end(close), 0, " const"});
+  }
+}
+
+void member_static(const Source &s, size_t i, const Diagnostic &, Fixes &out) {
+  const auto found = member_declarations(s, i);
+  if (declared_elsewhere(s, i, found)) return;
+  for (size_t d : found) {
+    if (!s.is(d + 1, "(")) return;
+    const size_t close = s.close(d + 1);
+    if (close != npos && s.is(close + 1, "const")) {
+      size_t to = s.end(close + 1);
+      while (to < s.buf.text.size() && (s.buf.text[to] == ' ' || s.buf.text[to] == '\t')) ++to;
+      out.push_back({s.begin(close + 1), to - s.begin(close + 1), ""});
+    }
+  }
+  /* `static` goes on the declaration inside the class. */
+  const size_t d = found.back();
+  size_t from = s.declaration_start(d);
+  while (from > 1 && s.is(from - 1, "]") && s.is(from - 2, "]")) {
+    while (from > 1 && !(s.is(from - 2, "[") && s.is(from - 1, "["))) --from;
+    from = from > 1 ? from - 2 : 0;
+  }
+  if (from < s.n) out.push_back({s.begin(from), 0, "static "});
+}
+
 struct Rule {
   const char *check;
   void (*make)(const Source &, size_t, const Diagnostic &, Fixes &);
@@ -1429,6 +1532,9 @@ const Rule rules[] = {
     {"readability-simplify-boolean-expr", simplify_boolean},
     {"boost-use-ranges", boost_ranges},
     {"modernize-use-emplace", use_emplace},
+    {"modernize-return-braced-init-list", return_braced},
+    {"readability-make-member-function-const", member_const},
+    {"readability-convert-member-functions-to-static", member_static},
     {"readability-redundant-lambda-parameter-list", lambda_parameters},
     {"readability-static-definition-in-anonymous-namespace", anonymous_static},
     {"cppcoreguidelines-pro-type-static-cast-downcast", dynamic_downcast},

@@ -2857,6 +2857,7 @@ static void tidy_check_stmt(a_statement_ptr stmt) {
                                 : NULL;
           if (rctor && rctor->source_corresp.is_class_member &&
               !rctor->is_explicit_constructor &&
+              !g_curr_routine->has_deducible_return_type &&
               parent_class_of(rctor) == rret &&
               s->expr == NULL) {
             a_line_number rline = 0;
@@ -2864,7 +2865,7 @@ static void tidy_check_stmt(a_statement_ptr stmt) {
               push_sem_diag(EDG_SEM_RETURN_BRACED_INIT, "modernize-return-braced-init-list",
                             (uint32_t)rline, (uint32_t)s->position.column,
                             "avoid repeating the return type from the declaration; use a braced initializer list instead",
-                            NULL);
+                            tidy_name(&rret->source_corresp));
             }
           }
         }

@@ -841,3 +841,34 @@ assert_eq "emplace forwards the arguments" "$(diff "$TMP/tokfix_emplace.cc" "$TM
   s.emplace_back("abc");
 SRC
 )"
+
+# --fix of the member-function checks, braced returns and NAN.
+cat > "$TMP/tokfix_member.cc" <<'SRC'
+#include <string>
+#include <vector>
+class C {
+  int n;
+ public:
+  int get(int k);
+  [[nodiscard]] int twice(int k) const;
+};
+int C::get(int k) { return n + k; }
+int C::twice(int k) const { return 2 * k; }
+std::string g() { return std::string("x"); }
+std::vector<int> h() { return std::vector<int>(10, 0); }
+auto l = [](int) { return std::string("a"); };
+void i() { double d; d = 1; }
+SRC
+cp "$TMP/tokfix_member.cc" "$TMP/tokfix_member_fixed.cc"
+"$BIN" --semantic --fix --checks='-*,readability-make-member-function-const,readability-convert-member-functions-to-static,modernize-return-braced-init-list,cppcoreguidelines-init-variables' "$TMP/tokfix_member_fixed.cc" -- -std=c++17 >/dev/null 2>&1 || true
+assert_eq "member const and static, braced return, NAN" "$(diff "$TMP/tokfix_member.cc" "$TMP/tokfix_member_fixed.cc" | sed -n 's/^> //p')" "$(cat <<'SRC'
+#include <math.h>
+
+  int get(int k) const;
+  static [[nodiscard]] int twice(int k) ;
+int C::get(int k) const { return n + k; }
+int C::twice(int k) { return 2 * k; }
+std::string g() { return {"x"}; }
+void i() { double d = NAN; d = 1; }
+SRC
+)"

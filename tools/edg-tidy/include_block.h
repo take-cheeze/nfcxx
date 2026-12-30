@@ -100,6 +100,10 @@ struct IncludeBlock {
   /* Where clang-tidy's IncludeInserter, which the checks that add one use,
      puts `#include name` (angled): the C headers, then the others, then the
      quoted ones, each a block of its own. */
+  bool has(const std::string &name) const {
+    return std::any_of(lines.begin(), lines.end(), [&](const Line &l) { return l.name == name; });
+  }
+
   std::pair<size_t, std::string> inserted(const std::string &name) const {
     auto kind = [](const std::string &n) {
       return n[0] != '<' ? 3 : n.size() > 3 && n.compare(n.size() - 3, 3, ".h>") == 0 ? 1 : 2;
