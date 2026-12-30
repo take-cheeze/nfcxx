@@ -4160,6 +4160,7 @@ static bool jumpthread(Fn &f, const Options &opt) {
       if (pi == bi || f.blk[pi].rpo < 0) continue;
       const Blk &p = f.blk[pi];
       if (p.jt == Jjmp && p.s1 == bi && p.s2 < 0 && p.tab.empty() && p.eh < 0) { has_cand_pred = true; break; }
+      if (p.jt == Jnz && (p.s1 == bi) != (p.s2 == bi) && p.tab.empty() && p.eh < 0) { has_cand_pred = true; break; }
     }
     if (!has_cand_pred) continue;
 
@@ -4203,7 +4204,10 @@ static bool jumpthread(Fn &f, const Options &opt) {
     for (int32_t pi : preds) {
       if (pi == bi || f.blk[pi].rpo < 0) continue;
       Blk &pb_blk = f.blk[pi];
-      if (pb_blk.jt != Jjmp || pb_blk.s1 != bi || pb_blk.s2 >= 0 || !pb_blk.tab.empty() || pb_blk.eh >= 0) continue;
+      // One way of a predecessor's own branch is threaded as its jump is, where the value is known on it (`ok = 0` and a
+      // branch whose one way goes straight to the test of ok).
+      const bool arm = pb_blk.jt == Jnz && (pb_blk.s1 == bi) != (pb_blk.s2 == bi) && pb_blk.tab.empty() && pb_blk.eh < 0;
+      if (!arm && (pb_blk.jt != Jjmp || pb_blk.s1 != bi || pb_blk.s2 >= 0 || !pb_blk.tab.empty() || pb_blk.eh >= 0)) continue;
 
       int cond = -1;
       if (!cmp) {
@@ -4266,6 +4270,7 @@ static bool jumpthread(Fn &f, const Options &opt) {
         }
         tb.pred.push_back(pi);
       };
+      if (cond < 0 && arm) continue;
       if (cond < 0) {
         // The value is a comparison that P itself makes (`a == b` in one arm of a choice, and the choice is tested): P takes
         // B's branch, and the comparison is its jump, not a value that B tests again.
@@ -4279,7 +4284,10 @@ static bool jumpthread(Fn &f, const Options &opt) {
       } else {
         const int32_t target = cond ? b.s1 : b.s2;
         if (!may(target)) continue;
-        pb_blk.s1 = target;
+        // (a branch keeps two different ways, and the target one edge from each predecessor)
+        if (arm && (pb_blk.s1 == target || pb_blk.s2 == target)) continue;
+        if (arm && pb_blk.s2 == bi) pb_blk.s2 = target;
+        else pb_blk.s1 = target;
         enter(target);
       }
 
