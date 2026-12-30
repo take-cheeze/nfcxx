@@ -4491,7 +4491,15 @@ void lower_define_method(Ctx &c, Shared &sh, const mrb::Insn &in, const std::str
     const std::string mname = sh.method_names.at(&body);
     const std::vector<DefRow> rows{{mname, number_of(sh.method_ids, body, "method"), bp.req + bp.post,
                                     bp.rest != 0 ? -1L : bp.len(), static_cast<int>(bp.kd) | (fast_params(bp) ? 2 : 0)}};
-    c.line(def_rows_call(c, sh, 0, rows, "$\"visibility\""));
+    // (static_dm_body checked the counts and the flags; the method's number is known only now, and a program with more
+    // than a row's 14 bits of methods defines it as a def in a class body does: mrbbc_def_in_mode)
+    if (def_row_fits(rows[0])) {
+      c.line(def_rows_call(c, sh, 0, rows, "$\"visibility\""));
+    } else {
+      c.line("(eval (call void &\"" + sym_str_fn("mrbbc_def_in_mode") + "\" " + c.reg(0) + " " + sym_str_arg(sh, mname) +
+             " (const int " + num(rows[0].id) + ") (const long " + num(rows[0].min) + ") (const long " + num(rows[0].max) +
+             ") (const int " + num(rows[0].flags) + ") $\"visibility\"))");
+    }
     c.line("(eval (call void &\"" + sym_str_fn("mrbbc_sym") + "\" " + c.reg(a) + " " + sym_str_arg(sh, mname) + "))");
     return;
   }

@@ -1484,6 +1484,39 @@ if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ body_notes == $MRBBC_LOWER_ONLY ]]; then
     fi
   fi
 fi
+# A static define_method (static_dm) in a program with more methods than a def row's 14-bit number holds: its method number is
+# known only when the call is lowered, and the row once kept its low bits, so `obj.dm(1)` ran another method (the Discourse
+# world has 157,000). The program is generated: 16,500 methods, then a class whose define_method has a literal name and block.
+# The same program with few methods keeps the static row (no mrbbc_define_method, no mrbbc_def_in_mode of the name).
+if { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ static_dm_wide == $MRBBC_LOWER_ONLY ]]; } && [ "$TARGET" = host ]; then
+  sdw() {  # N: the program with N methods before the class
+    echo "class SdwBig"
+    awk -v n="$1" 'BEGIN { for (i = 0; i < n; i++) printf "  def m%d = %d\n", i, i }'
+    echo "end"
+    echo "class SdwLate"
+    echo "  def base = 40"
+    echo "  define_method(:dm) { |a| a + base }"
+    echo "  def after = dm(1) + 1"
+    echo "end"
+    echo "[SdwLate.new.dm(2), SdwLate.new.after, SdwBig.new.m7, SdwBig.new.m16499 || 0].inspect"
+  }
+  sdw 16500 > "$work/static_dm_wide.rb"
+  sdw 8 > "$work/static_dm_few.rb"
+  mrbc -o "$work/static_dm_few.rite" "$work/static_dm_few.rb" > /dev/null 2>&1
+  "$work/lower" --value="$VALUE" "$work/static_dm_few.rite" > "$work/static_dm_few.ir" 2> /dev/null
+  few_dyn=$(grep -c 'mrbbc_define_method\|mrbbc_def_in_mode' "$work/static_dm_few.ir")
+  if ! msg=$(build "$work/static_dm_wide.rb" static_dm_wide); then
+    echo "FAIL static_dm_wide: $msg"
+    fail=1
+  else
+    got=$($RUN "$work/static_dm_wide")
+    wide_dyn=$(grep -c 'mrbbc_define_method' "$work/static_dm_wide.ir")
+    if [ "$got" != '"[42, 42, 7, 16499]"' ] || [ "$wide_dyn" != 0 ] || [ "$few_dyn" != 0 ]; then
+      echo "FAIL static_dm_wide: got [$got] ([42, 42, 7, 16499] expected), $wide_dyn mrbbc_define_method calls (0 expected), $few_dyn dynamic definitions with 8 methods (0 expected: a static row)"
+      fail=1
+    fi
+  fi
+fi
 # CONST_ROM's Strings (const_rom_strings_kept): in lower/const_rom_strings.rb three frozen literals hold Strings the program
 # only reads (EXTS and DIRS through `first` and `last` too), so their constants' nodes (mrbbc_crom) point at static objects
 # (mrbbc_cobjN), and seven hold Strings it changes (two of them through what `first` and `last` give), so they are the
