@@ -30,6 +30,8 @@ struct Diagnostic {
   bool is_error = false;
   const char *not_alias = nullptr; /* an alias whose own options would not report this one */
   const char *only_alias = nullptr; /* an alias that reports this one when the check itself does not */
+  bool typed = false;             /* the message was chosen from the types */
+  std::string hint;               /* what the fix writes, from the types */
 };
 
 inline bool glob_match(std::string_view pat, std::string_view str) {

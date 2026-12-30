@@ -1591,8 +1591,15 @@ static void tidy_check_wave6_operation(an_expr_node_ptr expr) {
 
   if (op == eok_derived_class_cast) {
     /* tier2_checks.cc keeps this only where the source says static_cast. */
+    a_type_ptr base = ops != NULL && ops->type != NULL ? skip_typerefs(ops->type) : NULL;
+    if (base != NULL && base->kind == tk_pointer) base = skip_typerefs(base->variant.pointer.type);
+    const a_boolean virtuals =
+        base != NULL && (base->kind == tk_class || base->kind == tk_struct) &&
+        base->variant.class_struct_union.any_virtual_functions_including_in_base_classes;
     tidy_report(&expr->expr_range.start, "cppcoreguidelines-pro-type-static-cast-downcast",
-                "do not use static_cast to downcast from a base to a derived class; use dynamic_cast instead");
+                virtuals ? "do not use static_cast to downcast from a base to a derived class; use dynamic_cast instead"
+                         : "do not use static_cast to downcast from a base to a derived class",
+                virtuals ? "virtual" : NULL);
   }
 }
 
@@ -3052,6 +3059,7 @@ static void tidy_check_stmt(a_statement_ptr stmt) {
                                 : NULL;
           if (rctor && rctor->source_corresp.is_class_member &&
               !rctor->is_explicit_constructor &&
+              !g_curr_routine->has_deducible_return_type &&
               parent_class_of(rctor) == rret &&
               s->expr == NULL) {
             a_line_number rline = 0;
@@ -3059,7 +3067,7 @@ static void tidy_check_stmt(a_statement_ptr stmt) {
               push_sem_diag(EDG_SEM_RETURN_BRACED_INIT, "modernize-return-braced-init-list",
                             (uint32_t)rline, (uint32_t)s->position.column,
                             "avoid repeating the return type from the declaration; use a braced initializer list instead",
-                            NULL);
+                            tidy_name(&rret->source_corresp));
             }
           }
         }
@@ -4451,8 +4459,22 @@ static void tidy_check_lambda(a_type_ptr closure) {
   a_scope_ptr fscope = scope_for_routine_or_null(r);
   if (fscope == NULL) return;
   /* tier2_checks.cc drops it where a return type is written. */
+  /* The type the fix writes, where it has a name. */
+  a_type_ptr rt = skip_typerefs(r->type)->variant.routine.return_type;
+  a_boolean sugared = FALSE;
+  std::string written = rt != NULL ? tidy_type_str(rt, FALSE, &sugared) : std::string();
+  /* A container's member typedef means nothing outside the container. */
+  for (const char *member : {"value_type", "mapped_type", "key_type", "element_type", "reference", "const_reference"}) {
+    if (written.find(member) != std::string::npos) written = tidy_type_str(rt, TRUE, NULL);
+  }
+  /* A generic lambda's deduced type waits for the instantiation. */
+  if (r->is_template_function && (rt == NULL || is_template_dependent_type(rt))) written = "auto";
+  if (rt != NULL && skip_typerefs(rt)->kind == tk_nullptr) written = "std::nullptr_t";
+  const bool nameable = !written.empty() && written.find_first_of("?(") == std::string::npos &&
+                        written.find("lambda") == std::string::npos && written.find("unnamed") == std::string::npos &&
+                        written.find("anonymous") == std::string::npos;
   tidy_report(&closure->source_corresp.decl_position, "modernize-use-trailing-return-type",
-              "use a trailing return type for this lambda");
+              "use a trailing return type for this lambda", nameable ? written.c_str() : NULL);
   for (a_variable_ptr p = fscope->variant.routine.parameters; p != NULL; p = p->next) {
     const char *name = tidy_name(&p->source_corresp);
     if (p->is_this_parameter || p->compiler_generated || name == NULL || !name[0]) continue;

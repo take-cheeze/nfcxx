@@ -230,7 +230,7 @@ void place_at_initializer(const SourceBuffer &buf, size_t from, const std::strin
 
 /* `at` is a `return`. True if it returns `Name(...)` and a function above is
    declared to return `Name`; the diagnostic moves to the name. */
-bool place_at_repeated_return_type(const SourceBuffer &buf, size_t at, Diagnostic &d) {
+bool place_at_repeated_return_type(const SourceBuffer &buf, size_t at, Diagnostic &d, const char *cls) {
   auto is_name = [](char c) { return isalnum((unsigned char)c) || c == '_' || c == ':'; };
   if (buf.text.compare(at, 6, "return") != 0) return false;
   size_t s = at + 6;
@@ -247,8 +247,31 @@ bool place_at_repeated_return_type(const SourceBuffer &buf, size_t at, Diagnosti
     return q;
   };
   const std::string name = buf.text.substr(s, e - s);
+  const size_t arguments = e;
   e = past_arguments(e);
   if (name.empty() || e >= buf.text.size() || buf.text[e] != '(') return false;
+  /* `return T(...)` of a function returning `optional<T>` converts: it repeats
+     nothing. `name` is the wrapper itself or an alias of it. */
+  const std::string outer = cls ? cls : "";
+  if ((outer == "optional" || outer == "variant" || outer == "expected") &&
+      name.compare(name.size() < outer.size() ? 0 : name.size() - outer.size(), outer.size(), outer) != 0) {
+    const size_t alias = buf.text.find("using " + name + " =");
+    if (alias == std::string::npos || buf.text.find(outer, alias) > buf.text.find(';', alias)) return false;
+  }
+  /* A braced list of numbers would be a vector of those numbers. */
+  if ((name == "std::vector" || name == "vector") && arguments < e) {
+    static const char *const numeric[] = {"int", "unsigned", "long", "size_t", "uint32_t", "uint64_t",
+                                          "int32_t", "int64_t", "float", "double"};
+    std::string element = buf.text.substr(arguments + 1, e - arguments - 2);
+    if (element.compare(0, 5, "std::") == 0) element.erase(0, 5);
+    const size_t close = buf.text.find(')', e);
+    const bool literals = close != std::string::npos && close > e + 1 &&
+                          buf.text.substr(e + 1, close - e - 1).find_first_not_of("0123456789, -") == std::string::npos;
+    if (literals && std::find_if(std::begin(numeric), std::end(numeric),
+                                 [&](const char *t) { return element == t; }) != std::end(numeric)) {
+      return false;
+    }
+  }
   for (size_t p = buf.text.rfind(name, at - 1); p != std::string::npos && p > 0;
        p = buf.text.rfind(name, p - 1)) {
     size_t q = past_arguments(p + name.size());
@@ -535,6 +558,10 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
       d.check.resize(mark);
     }
     d.message = sd.message ? sd.message : "";
+    if ((d.check == "modernize-use-trailing-return-type" ||
+         d.check == "cppcoreguidelines-pro-type-static-cast-downcast") && sd.entity_name) {
+      d.hint = sd.entity_name;
+    }
     size_t at = buf.offset_of(sd.line, sd.col);
     /* A parameter a macro writes is not at its name. */
     if (d.check == "misc-unused-parameters" && sd.entity_name &&
@@ -803,7 +830,7 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
     }
     /* Only `return Type(...)` repeating the declared return type. */
     if (d.check == "modernize-return-braced-init-list" &&
-        !place_at_repeated_return_type(buf, at, d)) {
+        !place_at_repeated_return_type(buf, at, d, sd.entity_name)) {
       continue;
     }
     /* Reported at the constructor: move to the member's initializer. */
@@ -833,7 +860,8 @@ bool any_semantic_check(const CheckFilter &filter) {
     if (ci.tier == 2 && filter.is_enabled(ci.name)) return true;
   }
   /* Token checks whose remaining cases need types. */
-  return filter.is_enabled("readability-implicit-bool-conversion") || filter.is_enabled("modernize-use-auto") ||
+  return filter.is_enabled("google-readability-casting") ||
+         filter.is_enabled("readability-implicit-bool-conversion") || filter.is_enabled("modernize-use-auto") ||
          filter.is_enabled("modernize-replace-auto-ptr") ||
          filter.is_enabled("cppcoreguidelines-avoid-goto") || filter.is_enabled("cert-flp30-c");
 }
