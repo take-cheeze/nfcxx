@@ -2551,6 +2551,7 @@ static a_boolean tidy_default_initialized_members(a_variable_ptr v) {
 /* A namespace-scope object built by a constructor at run time. */
 static void tidy_check_static_object(a_variable_ptr v) {
   if (v->compiler_generated || v->storage_class == sc_extern || v->is_constexpr) return;
+  a_boolean thrown = FALSE;
   if (v->init_kind == initk_dynamic && v->initializer.dynamic != NULL &&
       v->initializer.dynamic->kind == dik_expression &&
       tidy_initializer_may_throw(v->initializer.dynamic->variant.expression, 0)) {
@@ -2561,7 +2562,7 @@ static void tidy_check_static_object(a_variable_ptr v) {
       v->initializer.dynamic->kind == dik_nonconstant_aggregate &&
       tidy_aggregate_may_throw(v->initializer.dynamic->variant.constant.ptr, 0)) {
     tidy_report_static_throw(v);
-    return;
+    thrown = TRUE;
   }
   a_source_position start = v->source_corresp.decl_position;
   a_boolean built = tidy_default_initialized_members(v);
@@ -2577,7 +2578,7 @@ static void tidy_check_static_object(a_variable_ptr v) {
   /* tier2_checks.cc moves this one to the start of the declaration. */
   tidy_report(&start, "fuchsia-statically-constructed-objects",
               "static objects are disallowed; if possible, use a constexpr constructor instead");
-  if (ctor != NULL && !ctor->is_declared_constexpr && tidy_ctor_may_throw(ctor)) tidy_report_static_throw(v);
+  if (!thrown && ctor != NULL && !ctor->is_declared_constexpr && tidy_ctor_may_throw(ctor)) tidy_report_static_throw(v);
 }
 
 /* Semantic hooks of the ext/ files: each registers what it looks at. */

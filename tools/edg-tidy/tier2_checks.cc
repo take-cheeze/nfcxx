@@ -875,7 +875,34 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
       size_t s = buf.text.find_last_of(";{}(\n", at);
       s = s == std::string::npos ? 0 : s + 1;
       while (s < at && isspace((unsigned char)buf.text[s])) ++s;
-      d.col -= static_cast<uint32_t>(at - s);
+      /* `T a{1}, b{2};`: the second object's finding is at the declaration too. */
+      if (d.check == "fuchsia-statically-constructed-objects") {
+        size_t p = at;
+        int depth = 0;
+        bool later = false;
+        while (p > 0) {
+          const char c = buf.text[p - 1];
+          if (c == ')' || c == '}' || c == ']') {
+            if (depth == 0 && c == '}' && !later) break;
+            ++depth;
+          } else if (c == '(' || c == '{' || c == '[') {
+            if (depth-- == 0) break;
+          } else if (depth == 0 && c == ';') {
+            break;
+          } else if (depth == 0 && c == ',') {
+            later = true;
+          }
+          --p;
+        }
+        if (later) {
+          while (p < at && isspace((unsigned char)buf.text[p])) ++p;
+          move_to(buf.text, p, d);
+        } else {
+          d.col -= static_cast<uint32_t>(at - s);
+        }
+      } else {
+        d.col -= static_cast<uint32_t>(at - s);
+      }
     }
     /* Only `return Type(...)` repeating the declared return type. */
     if (d.check == "modernize-return-braced-init-list" &&

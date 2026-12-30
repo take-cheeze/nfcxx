@@ -232,3 +232,19 @@ void m() { F::fopen("x", "r"); }
 EOF
 assert_eq "android-cloexec-fopen" "$(realcode_at android-cloexec-fopen rc_sys.cpp)" "7:49 7:66 7:82 "
 assert_eq "performance-no-int-to-ptr" "$(realcode_at performance-no-int-to-ptr rc_sys.cpp)" "6:86 "
+
+cat > "$TMP/rc_aggr.cpp" <<'EOF'
+#include <string>
+namespace {
+struct Ty { std::string kind; int size = -1; bool s = false; bool b = false; };
+const Ty kPtr{"ptr", -1, false, false};
+const Ty kA{"a", 1}, kB{"b", 2};
+struct U { std::string a; };
+U u{"x"};
+U u2 = {"y"};
+std::string s = "q";
+const std::string arr[] = {"a", "b"};
+}
+EOF
+assert_eq "fuchsia-statically-constructed-objects of aggregates" \
+  "$(realcode_at fuchsia-statically-constructed-objects rc_aggr.cpp)" "4:1 5:1 7:1 8:1 9:1 10:1 "
