@@ -5291,6 +5291,9 @@ static void tidy_check_lambda_swappable(a_type_ptr closure, a_boolean invoker) {
 /* The return type of a generic lambda, which only its prototype has: `auto`
    unless it does not depend on the parameters. */
 static void tidy_generic_lambda_return(a_type_ptr closure) {
+  /* all_except_auto leaves a generic lambda's deduced type alone. */
+  const char *lambdas = edg_tidy_option("modernize-use-trailing-return-type", "TransformLambdas");
+  if (lambdas != NULL && strcmp(lambdas, "all_except_auto") == 0) return;
   a_class_type_supplement_ptr supp = class_type_supp(closure);
   if (supp == NULL || supp->assoc_scope == NULL) return;
   for (a_routine_ptr r = supp->assoc_scope->routines; r != NULL; r = r->next) {
