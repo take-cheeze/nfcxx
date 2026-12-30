@@ -248,3 +248,14 @@ const std::string arr[] = {"a", "b"};
 EOF
 assert_eq "fuchsia-statically-constructed-objects of aggregates" \
   "$(realcode_at fuchsia-statically-constructed-objects rc_aggr.cpp)" "4:1 5:1 7:1 8:1 9:1 10:1 "
+
+cat > "$TMP/rc_proxy.cpp" <<'EOF'
+namespace a {
+struct S { int x; };
+template <class E>
+struct T : S { E e; static S* run(S* s) { auto* self = static_cast<T*>(s); self->e.E::eval(); return self; } };
+struct D { void eval(); };
+S* (*p)(S*) = &T<D>::run;
+}
+EOF
+assert_eq "llvmlibc-implementation-in-namespace" "$(realcode_at llvmlibc-implementation-in-namespace rc_proxy.cpp)" "1:11 "
