@@ -390,6 +390,15 @@ static void signed_bitwise(an_expr_node_ptr e) {
   for (an_expr_node_ptr o = e->variant.operation.operands; o != NULL; o = o->next) {
     an_expr_node_ptr w = unconverted(o);
     if (w == NULL || !signed_type(w->type)) continue;
+    {
+      long long v;
+      an_expr_node_ptr lit = bp::unfold(w);
+      if (lit->kind == enk_constant && lit->variant.constant.ptr->source_corresp.name == NULL &&
+          bp::const_int(lit, &v) && v >= 0 &&
+          edg_tidy_option_bool("bugprone-signed-bitwise", "IgnorePositiveIntegerLiterals", FALSE)) {
+        continue;
+      }
+    }
     an_expr_node_ptr spelled = written_operand(w);
     if (spelled == NULL) return;
     const a_source_position at = a1::begin_of(spelled);

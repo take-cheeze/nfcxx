@@ -943,3 +943,130 @@ XEOF
 options4_case "g6.cc readability-redundant-string-init " readability-redundant-string-init g6.cc "-std=c++20" '{CheckOptions: {}}' <<'XEOF'
 7:71: redundant string initialization [readability-redundant-string-init]
 XEOF
+cat > "$TMP/options4/b1.cc" <<'XEOF'
+#include <mutex>
+#include <functional>
+#include <cstdlib>
+#define DISALLOW_COPY_AND_ASSIGN(x) x(const x&) = delete
+#define NOCOPY(x) x(const x&) = delete
+struct S { DISALLOW_COPY_AND_ASSIGN(S); };
+struct Q { NOCOPY(Q); };
+const char *a = "a\\b\\c";
+enum E { E1, E2, E3 };
+int arr[] = {1, 2, 3};
+enum F { A, B };
+int arr2[] = {
+  1,
+  2
+};
+void use_seed() { std::srand(1); std::srand(time(0)); }
+void locks(std::mutex &m) { std::lock_guard<std::mutex> l(m); }
+using LG = std::lock_guard<std::mutex>;
+struct St { static int v; }; St s; namespace a1 { namespace b { namespace c { struct St2 { static int v; }; St2 s2; } } } int y = s.v + a1::b::c::s2.v;
+int sh(int x, unsigned u) { return x & 4 | u >> 1; }
+XEOF
+options4_case "b1.cc readability-trailing-comma " readability-trailing-comma b1.cc "-std=c++20" '{CheckOptions: {}}' <<'XEOF'
+14:4: initializer list should have a trailing comma [readability-trailing-comma]
+XEOF
+options4_case "b1.cc readability-trailing-comma SingleLineCommaPolicy: Append" readability-trailing-comma b1.cc "-std=c++20" '{CheckOptions: {readability-trailing-comma.SingleLineCommaPolicy: Append}}' <<'XEOF'
+10:21: initializer list should have a trailing comma [readability-trailing-comma]
+11:14: enum should have a trailing comma [readability-trailing-comma]
+14:4: initializer list should have a trailing comma [readability-trailing-comma]
+9:20: enum should have a trailing comma [readability-trailing-comma]
+XEOF
+options4_case "b1.cc readability-trailing-comma SingleLineCommaPolicy: Ignore" readability-trailing-comma b1.cc "-std=c++20" '{CheckOptions: {readability-trailing-comma.SingleLineCommaPolicy: Ignore}}' <<'XEOF'
+14:4: initializer list should have a trailing comma [readability-trailing-comma]
+XEOF
+options4_case "b1.cc readability-trailing-comma MultiLineCommaPolicy: Remove" readability-trailing-comma b1.cc "-std=c++20" '{CheckOptions: {readability-trailing-comma.MultiLineCommaPolicy: Remove}}' <<'XEOF'
+XEOF
+options4_case "b1.cc readability-trailing-comma MultiLineCommaPolicy: Ignore" readability-trailing-comma b1.cc "-std=c++20" '{CheckOptions: {readability-trailing-comma.MultiLineCommaPolicy: Ignore}}' <<'XEOF'
+XEOF
+cat > "$TMP/options4/b3.cc" <<'XEOF'
+enum E { E1, E2, };
+enum F {
+  F1,
+};
+int a[] = {1, 2, };
+int b[2][2] = {
+  {1, 2},
+  {3, 4},
+};
+int c[] = {};
+XEOF
+options4_case "b3.cc readability-trailing-comma " readability-trailing-comma b3.cc "-std=c++20" '{CheckOptions: {}}' <<'XEOF'
+1:16: enum should not have a trailing comma [readability-trailing-comma]
+5:16: initializer list should not have a trailing comma [readability-trailing-comma]
+XEOF
+options4_case "b3.cc readability-trailing-comma SingleLineCommaPolicy: Append" readability-trailing-comma b3.cc "-std=c++20" '{CheckOptions: {readability-trailing-comma.SingleLineCommaPolicy: Append}}' <<'XEOF'
+7:8: initializer list should have a trailing comma [readability-trailing-comma]
+8:8: initializer list should have a trailing comma [readability-trailing-comma]
+XEOF
+options4_case "b3.cc readability-trailing-comma SingleLineCommaPolicy: Ignore" readability-trailing-comma b3.cc "-std=c++20" '{CheckOptions: {readability-trailing-comma.SingleLineCommaPolicy: Ignore}}' <<'XEOF'
+XEOF
+options4_case "b3.cc readability-trailing-comma MultiLineCommaPolicy: Remove" readability-trailing-comma b3.cc "-std=c++20" '{CheckOptions: {readability-trailing-comma.MultiLineCommaPolicy: Remove}}' <<'XEOF'
+1:16: enum should not have a trailing comma [readability-trailing-comma]
+3:5: enum should not have a trailing comma [readability-trailing-comma]
+5:16: initializer list should not have a trailing comma [readability-trailing-comma]
+8:9: initializer list should not have a trailing comma [readability-trailing-comma]
+XEOF
+options4_case "b3.cc readability-trailing-comma MultiLineCommaPolicy: Ignore" readability-trailing-comma b3.cc "-std=c++20" '{CheckOptions: {readability-trailing-comma.MultiLineCommaPolicy: Ignore}}' <<'XEOF'
+1:16: enum should not have a trailing comma [readability-trailing-comma]
+5:16: initializer list should not have a trailing comma [readability-trailing-comma]
+XEOF
+options4_case "b1.cc modernize-replace-disallow-copy-and-assign-macro MacroName: NOCOPY" modernize-replace-disallow-copy-and-assign-macro b1.cc "-std=c++20" '{CheckOptions: {modernize-replace-disallow-copy-and-assign-macro.MacroName: NOCOPY}}' <<'XEOF'
+7:12: prefer deleting copy constructor and assignment operator over using macro 'NOCOPY' [modernize-replace-disallow-copy-and-assign-macro]
+XEOF
+options4_case "b1.cc modernize-raw-string-literal DelimiterStem: zz" modernize-raw-string-literal b1.cc "-std=c++20" '{CheckOptions: {modernize-raw-string-literal.DelimiterStem: zz}}' <<'XEOF'
+XEOF
+options4_case "b1.cc modernize-use-scoped-lock " modernize-use-scoped-lock b1.cc "-std=c++20" '{CheckOptions: {}}' <<'XEOF'
+17:29: use 'std::scoped_lock' instead of 'std::lock_guard' [modernize-use-scoped-lock]
+18:12: use 'std::scoped_lock' instead of 'std::lock_guard' [modernize-use-scoped-lock]
+XEOF
+options4_case "b1.cc modernize-use-scoped-lock WarnOnSingleLocks: false" modernize-use-scoped-lock b1.cc "-std=c++20" '{CheckOptions: {modernize-use-scoped-lock.WarnOnSingleLocks: false}}' <<'XEOF'
+18:12: use 'std::scoped_lock' instead of 'std::lock_guard' [modernize-use-scoped-lock]
+XEOF
+options4_case "b1.cc modernize-use-scoped-lock WarnOnUsingAndTypedef: false" modernize-use-scoped-lock b1.cc "-std=c++20" '{CheckOptions: {modernize-use-scoped-lock.WarnOnUsingAndTypedef: false}}' <<'XEOF'
+17:29: use 'std::scoped_lock' instead of 'std::lock_guard' [modernize-use-scoped-lock]
+XEOF
+options4_case "b1.cc bugprone-signed-bitwise IgnorePositiveIntegerLiterals: true" bugprone-signed-bitwise b1.cc "-std=c++20" '{CheckOptions: {bugprone-signed-bitwise.IgnorePositiveIntegerLiterals: true}}' <<'XEOF'
+20:36: use of a signed integer operand with a binary bitwise operator [bugprone-signed-bitwise]
+XEOF
+cat > "$TMP/options4/b2.cc" <<'XEOF'
+#include <cstdlib>
+#include <random>
+typedef long my_t; long get();
+void f() { my_t t = get(); std::mt19937 g(t); std::mt19937 h(5); std::srand(t); }
+XEOF
+options4_case "b2.cc cert-msc51-cpp " cert-msc51-cpp b2.cc "-std=c++20" '{CheckOptions: {}}' <<'XEOF'
+4:60: random number generator seeded with a constant value will generate a predictable sequence of values [cert-msc51-cpp]
+XEOF
+options4_case "b2.cc cert-msc51-cpp DisallowedSeedTypes: 'my_t'" cert-msc51-cpp b2.cc "-std=c++20" '{CheckOptions: {cert-msc51-cpp.DisallowedSeedTypes: "my_t"}}' <<'XEOF'
+4:41: random number generator seeded with a disallowed source of seed value will generate a predictable sequence of values [cert-msc51-cpp]
+4:60: random number generator seeded with a constant value will generate a predictable sequence of values [cert-msc51-cpp]
+4:66: random number generator seeded with a disallowed source of seed value will generate a predictable sequence of values [cert-msc51-cpp]
+XEOF
+options4_case "b2.cc cert-msc51-cpp DisallowedSeedTypes: ''" cert-msc51-cpp b2.cc "-std=c++20" '{CheckOptions: {cert-msc51-cpp.DisallowedSeedTypes: ""}}' <<'XEOF'
+4:60: random number generator seeded with a constant value will generate a predictable sequence of values [cert-msc51-cpp]
+XEOF
+options4_case "b2.cc bugprone-random-generator-seed " bugprone-random-generator-seed b2.cc "-std=c++20" '{CheckOptions: {}}' <<'XEOF'
+4:60: random number generator seeded with a constant value will generate a predictable sequence of values [bugprone-random-generator-seed]
+XEOF
+options4_case "b2.cc bugprone-random-generator-seed DisallowedSeedTypes: 'my_t'" bugprone-random-generator-seed b2.cc "-std=c++20" '{CheckOptions: {bugprone-random-generator-seed.DisallowedSeedTypes: "my_t"}}' <<'XEOF'
+4:41: random number generator seeded with a disallowed source of seed value will generate a predictable sequence of values [bugprone-random-generator-seed]
+4:60: random number generator seeded with a constant value will generate a predictable sequence of values [bugprone-random-generator-seed]
+4:66: random number generator seeded with a disallowed source of seed value will generate a predictable sequence of values [bugprone-random-generator-seed]
+XEOF
+options4_case "b2.cc bugprone-random-generator-seed DisallowedSeedTypes: ''" bugprone-random-generator-seed b2.cc "-std=c++20" '{CheckOptions: {bugprone-random-generator-seed.DisallowedSeedTypes: ""}}' <<'XEOF'
+4:60: random number generator seeded with a constant value will generate a predictable sequence of values [bugprone-random-generator-seed]
+XEOF
+options4_case "b2.cc cert-msc32-c " cert-msc32-c b2.cc "-std=c++20" '{CheckOptions: {}}' <<'XEOF'
+4:60: random number generator seeded with a constant value will generate a predictable sequence of values [cert-msc32-c]
+XEOF
+options4_case "b2.cc cert-msc32-c DisallowedSeedTypes: 'my_t'" cert-msc32-c b2.cc "-std=c++20" '{CheckOptions: {cert-msc32-c.DisallowedSeedTypes: "my_t"}}' <<'XEOF'
+4:41: random number generator seeded with a disallowed source of seed value will generate a predictable sequence of values [cert-msc32-c]
+4:60: random number generator seeded with a constant value will generate a predictable sequence of values [cert-msc32-c]
+4:66: random number generator seeded with a disallowed source of seed value will generate a predictable sequence of values [cert-msc32-c]
+XEOF
+options4_case "b2.cc cert-msc32-c DisallowedSeedTypes: ''" cert-msc32-c b2.cc "-std=c++20" '{CheckOptions: {cert-msc32-c.DisallowedSeedTypes: ""}}' <<'XEOF'
+4:60: random number generator seeded with a constant value will generate a predictable sequence of values [cert-msc32-c]
+XEOF

@@ -1303,6 +1303,18 @@ static bool is_engine(a_type_ptr t) {
   return false;
 }
 
+/* Whether `t` is written as one of the DisallowedSeedTypes. */
+static bool disallowed_seed_type(a_type_ptr t) {
+  if (t == NULL) return false;
+  const std::string written = tidy_qualified_name(&t->source_corresp);
+  if (written.size() <= 2) return false;
+  const std::string name = written.substr(2);
+  const char *given = edg_tidy_option("cert-msc51-cpp", "DisallowedSeedTypes");
+  std::string list = given != NULL ? given : "time_t,std::time_t";
+  list = "," + list + ",";
+  return list.find("," + name + ",") != std::string::npos;
+}
+
 static void seed(const a_source_position &pos, an_expr_node_ptr arg) {
   const char *what = NULL;
   if (arg == NULL || arg->generated_default_arg) {
@@ -1312,10 +1324,10 @@ static void seed(const a_source_position &pos, an_expr_node_ptr arg) {
     while (e != NULL && (implicit_conversion(e) || explicit_cast(e))) e = bp::unfold(operands(e));
     long long v;
     if (e == NULL) return;
-    if (is_call(e) && plain_name(callee_of(e)) == "time" && global_or_std(callee_of(e))) {
-      what = "a disallowed source of seed value";
-    } else if (e->kind == enk_constant || bp::const_int(e, &v)) {
+    if (e->kind == enk_constant || bp::const_int(e, &v)) {
       what = "a constant value";
+    } else if (disallowed_seed_type(e->type)) {
+      what = "a disallowed source of seed value";
     } else {
       return;
     }

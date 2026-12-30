@@ -2757,6 +2757,8 @@ void check_wave3_rules(const SourceBuffer &buf,
     return k == EDG_TOK_LT || k == EDG_TOK_GT || k == EDG_TOK_LE || k == EDG_TOK_GE;
   };
 
+  const std::string disallow_macro = option_string("modernize-replace-disallow-copy-and-assign-macro", "MacroName",
+                                                   "DISALLOW_COPY_AND_ASSIGN");
   for (size_t i = 0; i < n; ++i) {
     const Tok &t = toks[i];
 
@@ -3042,9 +3044,9 @@ void check_wave3_rules(const SourceBuffer &buf,
     }
 
     /* 19. modernize-replace-disallow-copy-and-assign-macro */
-    if (do_disallow && t.is_id("DISALLOW_COPY_AND_ASSIGN")) {
+    if (do_disallow && t.is_id(disallow_macro.c_str())) {
       out.push_back({buf.path, t.line, t.col, "modernize-replace-disallow-copy-and-assign-macro",
-                     "prefer deleting copy constructor and assignment operator over using macro 'DISALLOW_COPY_AND_ASSIGN'",
+                     "prefer deleting copy constructor and assignment operator over using macro '" + disallow_macro + "'",
                      {}, false});
     }
 
@@ -3383,6 +3385,9 @@ void check_wave4_rules(const SourceBuffer &buf,
 
   size_t locks_reported_to = 0;
   std::unordered_set<std::string> lock_aliases;
+  const std::string raw_stem = option_string("modernize-raw-string-literal", "DelimiterStem", "lit");
+  const bool single_locks = option_bool("modernize-use-scoped-lock", "WarnOnSingleLocks", true);
+  const bool lock_usings = option_bool("modernize-use-scoped-lock", "WarnOnUsingAndTypedef", true);
   for (size_t i = 0; i < n; ++i) {
     const Tok &t = toks[i];
 
@@ -3486,9 +3491,9 @@ void check_wave4_rules(const SourceBuffer &buf,
         value += c;
       }
       /* R"(...)", or R"lit(...)lit" when the text closes the former. */
-      const size_t delimiters = value.find(")\"") == std::string::npos ? 0 : 6;
+      const size_t delimiters = value.find(")\"") == std::string::npos ? 0 : 2 * raw_stem.size();
       if (escaped && !other && (shorter_raw || value.size() + 5 + delimiters <= t.text.size())) {
-        const std::string mark = delimiters ? "lit" : "";
+        const std::string mark = delimiters ? raw_stem : "";
         out.push_back({buf.path, t.line, t.col, "modernize-raw-string-literal",
                        "escaped string literal can be written as a raw string literal",
                        {{t.offset, t.len, "R\"" + mark + "(" + value + ")" + mark + "\""}}, false});
@@ -3597,7 +3602,8 @@ void check_wave4_rules(const SourceBuffer &buf,
       const bool alias = (i >= 4 && toks[i - 3].kind == EDG_TOK_ASSIGN) || (i >= 3 && toks[i - 3].is_id("typedef"));
       const bool variable = e + 1 < n && toks[e].kind == EDG_TOK_IDENTIFIER &&
                             (toks[e + 1].kind == EDG_TOK_LPAREN || toks[e + 1].kind == EDG_TOK_LBRACE);
-      if (alias) {
+      if (alias && !lock_usings) {
+      } else if (alias) {
         lock_aliases.insert(toks[i - 3].is_id("typedef") ? toks[e].text : toks[i - 4].text);
         out.push_back({buf.path, toks[i - 2].line, toks[i - 2].col, "modernize-use-scoped-lock",
                        "use 'std::scoped_lock' instead of 'std::lock_guard'", {}, false});
@@ -3608,7 +3614,7 @@ void check_wave4_rules(const SourceBuffer &buf,
           ++count, ++at;
         }
         locks_reported_to = at;
-        out.push_back({buf.path, toks[i - 2].line, toks[i - 2].col, "modernize-use-scoped-lock",
+        if (count > 1 || single_locks) out.push_back({buf.path, toks[i - 2].line, toks[i - 2].col, "modernize-use-scoped-lock",
                        count > 1 ? "use single 'std::scoped_lock' instead of multiple locks"
                                  : "use 'std::scoped_lock' instead of 'std::lock_guard'",
                        {}, false});
@@ -3625,7 +3631,7 @@ void check_wave4_rules(const SourceBuffer &buf,
       }
       if (count != 0) {
         locks_reported_to = at;
-        out.push_back({buf.path, t.line, t.col, "modernize-use-scoped-lock",
+        if (count > 1 || single_locks) out.push_back({buf.path, t.line, t.col, "modernize-use-scoped-lock",
                        count > 1 ? "use single 'std::scoped_lock' instead of multiple locks"
                                  : "use 'std::scoped_lock' instead of 'std::lock_guard'",
                        {}, false});
@@ -4834,6 +4840,8 @@ void check_wave7_rules(const SourceBuffer &buf, const std::vector<Tok> &toks, bo
   const bool do_enum_class = is_cpp && filter.is_enabled("cppcoreguidelines-use-enum-class");
   const bool do_enum_init = filter.is_enabled("readability-enum-initial-value");
   const bool do_comma = filter.is_enabled("readability-trailing-comma");
+  const std::string single_line = option_string("readability-trailing-comma", "SingleLineCommaPolicy", "Remove");
+  const std::string multi_line = option_string("readability-trailing-comma", "MultiLineCommaPolicy", "Append");
   const bool do_concise = filter.is_enabled("readability-use-concise-preprocessor-directives");
   const bool do_lambda = is_cpp && filter.is_enabled("readability-redundant-lambda-parameter-list");
   const bool do_parens = filter.is_enabled("readability-redundant-parentheses");
@@ -4857,6 +4865,17 @@ void check_wave7_rules(const SourceBuffer &buf, const std::vector<Tok> &toks, bo
   /* Just past a token: where clang says something is missing. */
   const auto report_after = [&](const Tok &t, const char *check, const std::string &msg) {
     report_at(t.line, t.col + static_cast<uint32_t>(t.len), check, msg);
+  };
+  /* The list that `open` and `close` bracket, by the policy for its layout. */
+  const auto comma_policy = [&](size_t open, size_t close, const char *what) {
+    const std::string &policy = toks[open].line == toks[close].line ? single_line : multi_line;
+    const bool has = toks[close - 1].kind == EDG_TOK_COMMA;
+    if (policy == "Append" && !has) {
+      report_after(toks[close - 1], "readability-trailing-comma", std::string(what) + " should have a trailing comma");
+    } else if (policy == "Remove" && has) {
+      report_at(toks[close - 1].line, toks[close - 1].col, "readability-trailing-comma",
+                std::string(what) + " should not have a trailing comma");
+    }
   };
   const auto directive = [&](size_t i) {
     const std::string l(buf.line_text(toks[i].line));
@@ -5062,10 +5081,7 @@ void check_wave7_rules(const SourceBuffer &buf, const std::vector<Tok> &toks, bo
                "initial values in enum '" + toks[name].text +
                    "' are not consistent, consider explicit initialization of all, none or only the first enumerator");
       }
-      if (do_comma && end > j + 1 && kind(end - 1) != EDG_TOK_COMMA &&
-          toks[end].line != toks[j].line) {
-        report_after(toks[end - 1], "readability-trailing-comma", "enum should have a trailing comma");
-      }
+      if (do_comma && end > j + 1) comma_policy(j, end, "enum");
     }
 
     /* A braced list spread over lines, and the lists nested in it */
@@ -5078,11 +5094,8 @@ void check_wave7_rules(const SourceBuffer &buf, const std::vector<Tok> &toks, bo
         if (kind(k) == EDG_TOK_LBRACE) {
           open.push_back(k);
         } else if (kind(k) == EDG_TOK_RBRACE && !open.empty()) {
-          if (kind(k - 1) != EDG_TOK_COMMA && kind(k - 1) != EDG_TOK_LBRACE &&
-              kind(k - 1) != EDG_TOK_SEMI && toks[open.back()].line != toks[k].line &&
-              commas.insert(toks[k - 1].offset).second) {
-            report_after(toks[k - 1], "readability-trailing-comma",
-                         "initializer list should have a trailing comma");
+          if (kind(k - 1) != EDG_TOK_LBRACE && kind(k - 1) != EDG_TOK_SEMI && commas.insert(toks[k - 1].offset).second) {
+            comma_policy(open.back(), k, "initializer list");
           }
           open.pop_back();
         }
