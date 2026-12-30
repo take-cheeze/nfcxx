@@ -11,6 +11,9 @@
 # --target=cpu or hexagon (or NFCXX_STDPAR_TARGET): the kernels run on this processor, or on a Hexagon DSP through the Hexagon
 # worker, as CUDA source does with NFCXX_CUDA_TARGET (docs/notes/cuda-cpu.md). Their image is C from tools/pathb-c-emit, and the
 # program is linked with build/libnfcxx_cudart_cpu.so. Every object of a program is built for the same target.
+#
+# --image-source=FILE.cpp also writes the generated file that registers the kernels' image, for a host side that another compiler
+# builds on another machine (the board of a DSP, docs/notes/stdpar.md): it includes "nfcxx_stdpar_new.hpp" from lib/stdpar.
 require "fileutils"
 require "rbconfig"
 require "tmpdir"
@@ -256,6 +259,7 @@ std = "-std=c++17"
 sm = ENV["NFCXX_SM"].to_s.empty? ? "75" : ENV["NFCXX_SM"]
 target = ENV["NFCXX_STDPAR_TARGET"].to_s
 compile_only = keep = false
+image_source = nil
 fallback = !ENV["NFCXX_STDPAR_FALLBACK"].to_s.empty?
 args = ARGV.dup
 until args.empty?
@@ -267,6 +271,7 @@ until args.empty?
   when "--fallback" then fallback = true
   when /\A--sm=(\d+)\z/ then sm = $1
   when /\A--target=(.*)\z/ then target = $1
+  when /\A--image-source=(.*)\z/ then image_source = $1
   when /\A-std=/ then std = a
   when /\A-O/ then opt = a
   when "-I", "-D", "-U", "-isystem", "-iquote" then front << a << args.shift
@@ -302,14 +307,15 @@ File.open(reg, "w") do |f|
   f.puts %(#include "#{ROOT}/lib/stdpar/nfcxx_stdpar_new.hpp")
   unless kernels.empty?
     f.puts "namespace {"
-    f.puts "const char ptx[] = {#{(ptx.bytes << 0).map { |b| b > 127 ? b - 256 : b }.each_slice(40).map { |s| s.join(",") }.join(",\n")}};"
+    f.puts "const unsigned char ptx[] = {#{(ptx.bytes << 0).each_slice(40).map { |s| s.join(",") }.join(",\n")}};"
     f.puts "const char *const names[] = {#{kernels.map { |k| "\"#{k}\"" }.join(", ")}};"
-    f.puts "nfcxx_stdpar::image image = {ptx, names, #{kernels.size}, nullptr, nullptr};"
+    f.puts "nfcxx_stdpar::image image = {reinterpret_cast<const char *>(ptx), names, #{kernels.size}, nullptr, nullptr};"
     f.puts "nfcxx_stdpar::image_registrar registrar(&image);"
     f.puts "}"
   end
 end
 
+File.write(image_source, File.read(reg).sub(%(#include "#{ROOT}/lib/stdpar/nfcxx_stdpar_new.hpp"), %(#include "nfcxx_stdpar_new.hpp"))) if image_source
 regobj = File.join(work, "image.o")
 pic = host_flags.grep(/\A-f(PIC|pic)\z/)
 run({}, nfcxx, std, "-O1", *pic, *(target ? ["-D__NFCXX_STDPAR_CPU__"] : []), "-c", reg, "-o", regobj)

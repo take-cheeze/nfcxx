@@ -430,43 +430,68 @@ struct Remote {
     if (colon == std::string::npos) { std::fprintf(stderr, "nfcxx: NFCXX_HEXAGON_WORKER=HOST:PORT names the Hexagon worker that runs the kernels\n"); return cudaErrorNoDevice; }
     host = at.substr(0, colon);
     port = static_cast<uint16_t>(std::atoi(at.c_str() + colon + 1));
-    std::string skel;
-    if (const char *s = std::getenv("NFCXX_CUDA_HEXAGON_SKEL")) skel = s;
-    else {
-      Dl_info info;
-      if (dladdr(reinterpret_cast<void *>(&cudaGetLastError), &info) && info.dli_fname) skel = std::string(info.dli_fname);
-      skel = skel.substr(0, skel.rfind('/') == std::string::npos ? 0 : skel.rfind('/')) + "/cuda-hexagon";
+    // NFCXX_HEXAGON_PROGRAM=FILE: the linked program is kept in FILE and taken from it when it is there, so that a host without
+    // the DSP's toolchain (the board itself) runs a program that was linked elsewhere. FILE is "NFCXXHP1", the DSP's
+    // architecture, a line end, and the shared object. It has to be the one of this program's images: nothing checks that.
+    const char *kept = std::getenv("NFCXX_HEXAGON_PROGRAM");
+    std::string so, arch, dir;
+    if (kept && *kept) {
+      const std::string f = slurp(kept);
+      const size_t nl = f.find('\n');
+      if (f.rfind("NFCXXHP1", 0) == 0 && nl != std::string::npos) { arch = f.substr(8, nl - 8); so = f.substr(nl + 1); }
     }
-    std::vector<std::string> tc;
-    {
-      const std::string t = slurp(skel + "/toolchain.txt");
-      for (size_t p = 0; p < t.size();) { const size_t e = t.find('\n', p); tc.push_back(t.substr(p, e - p)); p = e == std::string::npos ? t.size() : e + 1; }
+    if (so.empty()) {
+      std::string skel;
+      if (const char *s = std::getenv("NFCXX_CUDA_HEXAGON_SKEL")) skel = s;
+      else {
+        Dl_info info;
+        if (dladdr(reinterpret_cast<void *>(&cudaGetLastError), &info) && info.dli_fname) skel = std::string(info.dli_fname);
+        skel = skel.substr(0, skel.rfind('/') == std::string::npos ? 0 : skel.rfind('/')) + "/cuda-hexagon";
+      }
+      std::vector<std::string> tc;
+      {
+        const std::string t = slurp(skel + "/toolchain.txt");
+        for (size_t p = 0; p < t.size();) { const size_t e = t.find('\n', p); tc.push_back(t.substr(p, e - p)); p = e == std::string::npos ? t.size() : e + 1; }
+      }
+      if (tc.size() < 3) { std::fprintf(stderr, "nfcxx: %s is not there: run scripts/setup-cuda-hexagon.sh (or set NFCXX_CUDA_HEXAGON_SKEL)\n", (skel + "/toolchain.txt").c_str()); return cudaErrorNoDevice; }
+      const char *tmp = std::getenv("TMPDIR");
+      dir = std::string(tmp && *tmp ? tmp : "/tmp") + "/nfcxx-hexagon-XXXXXX";
+      if (!mkdtemp(&dir[0])) return cudaErrorUnknown;
+      // -Bsymbolic: the program's own functions (libm's and libgcc's too) are the ones it calls. The DSP's loader would give it those
+      // of a program that was loaded before it, and they are gone when that one is unloaded.
+      std::string cmd = quoted(tc[0]) + " -Bdynamic -shared -Bsymbolic -export-dynamic -o " + quoted(dir + "/tg_graph.so") + " " + quoted(skel + "/skel_rpc.o") + " " + quoted(skel + "/skel.o") + " " +
+                        quoted(skel + "/kernel_rt.o");
+      for (size_t i = 0; i < libs.size(); i++) {
+        const std::string o = dir + "/m" + std::to_string(i) + ".o";
+        FILE *f = std::fopen(o.c_str(), "wb");
+        if (!f || std::fwrite(libs[i]->object.data(), 1, libs[i]->object.size(), f) != libs[i]->object.size()) return cudaErrorUnknown;
+        std::fclose(f);
+        libs[i]->module = static_cast<uint32_t>(i);
+        cmd += " " + quoted(o);
+      }
+      for (const std::string &f : native_files()) cmd += " " + quoted(f);
+      cmd += " " + quoted(tc[1] + "/libm.a") + " " + quoted(tc[1] + "/libgcc.a") + " " + quoted(tc[1] + "/libgcc.so") + " 1>&2";
+      if (std::system(cmd.c_str()) != 0) { std::fprintf(stderr, "nfcxx: the program for the DSP does not link (%s)\n", dir.c_str()); return cudaErrorInvalidKernelImage; }
+      so = slurp(dir + "/tg_graph.so");
+      arch = tc[2];
+      for (const char *f : {"/tg_graph.so"}) std::remove((dir + f).c_str());
+      for (size_t i = 0; i < libs.size(); i++) std::remove((dir + "/m" + std::to_string(i) + ".o").c_str());
+      rmdir(dir.c_str());
+      if (kept && *kept) {
+        if (FILE *f = std::fopen(kept, "wb")) {
+          const std::string head = "NFCXXHP1" + arch + "\n";
+          std::fwrite(head.data(), 1, head.size(), f);
+          std::fwrite(so.data(), 1, so.size(), f);
+          std::fclose(f);
+        }
+      }
+    } else {
+      for (size_t i = 0; i < libs.size(); i++) libs[i]->module = static_cast<uint32_t>(i);
     }
-    if (tc.size() < 3) { std::fprintf(stderr, "nfcxx: %s is not there: run scripts/setup-cuda-hexagon.sh (or set NFCXX_CUDA_HEXAGON_SKEL)\n", (skel + "/toolchain.txt").c_str()); return cudaErrorNoDevice; }
-    const char *tmp = std::getenv("TMPDIR");
-    std::string dir = std::string(tmp && *tmp ? tmp : "/tmp") + "/nfcxx-hexagon-XXXXXX";
-    if (!mkdtemp(&dir[0])) return cudaErrorUnknown;
-    // -Bsymbolic: the program's own functions (libm's and libgcc's too) are the ones it calls. The DSP's loader would give it those
-    // of a program that was loaded before it, and they are gone when that one is unloaded.
-    std::string cmd = quoted(tc[0]) + " -Bdynamic -shared -Bsymbolic -export-dynamic -o " + quoted(dir + "/tg_graph.so") + " " + quoted(skel + "/skel_rpc.o") + " " + quoted(skel + "/skel.o") + " " +
-                      quoted(skel + "/kernel_rt.o");
-    for (size_t i = 0; i < libs.size(); i++) {
-      const std::string o = dir + "/m" + std::to_string(i) + ".o";
-      FILE *f = std::fopen(o.c_str(), "wb");
-      if (!f || std::fwrite(libs[i]->object.data(), 1, libs[i]->object.size(), f) != libs[i]->object.size()) return cudaErrorUnknown;
-      std::fclose(f);
-      libs[i]->module = static_cast<uint32_t>(i);
-      cmd += " " + quoted(o);
-    }
-    for (const std::string &f : native_files()) cmd += " " + quoted(f);
-    cmd += " " + quoted(tc[1] + "/libm.a") + " " + quoted(tc[1] + "/libgcc.a") + " " + quoted(tc[1] + "/libgcc.so") + " 1>&2";
-    if (std::system(cmd.c_str()) != 0) { std::fprintf(stderr, "nfcxx: the program for the DSP does not link (%s)\n", dir.c_str()); return cudaErrorInvalidKernelImage; }
-    const std::string so = slurp(dir + "/tg_graph.so");
     const std::string io = std::to_string(NFC_IO_BYTES);
     const char *th = std::getenv("NFCXX_HEXAGON_THREADS");   // the DSP's threads for a launch's blocks, 1 to 4
     const std::string threads = std::to_string(std::max(1, std::min(4, th && *th ? std::atoi(th) : 4)));
     const std::string program = "ncalls 1\nthreads " + threads + "\noutput_bytes " + io + "\noutput_align 128\ninput 0 2 " + io + " 0\noutput 2 " + io + " " + io + "\n";
-    std::string arch = tc[2];
     for (char &c : arch) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
     std::string art = "TGHX" + arch + std::string(1, '\0');
     auto file = [&](const std::string &name, const std::string &data) {
@@ -485,9 +510,6 @@ struct Remote {
     char name[32];
     std::snprintf(name, sizeof name, "cuda%016llx", static_cast<unsigned long long>(h));
     id = name;
-    for (const char *f : {"/tg_graph.so"}) std::remove((dir + f).c_str());
-    for (size_t i = 0; i < libs.size(); i++) std::remove((dir + "/m" + std::to_string(i) + ".o").c_str());
-    rmdir(dir.c_str());
     remember(true);   // (before the program is loaded: what it unloads gives the DSP its memory back)
     onnx_remote::Request rq;
     rq.op = "load_compiled";
@@ -780,7 +802,7 @@ struct Remote {
       std::memcpy(&v, static_cast<const char *>(f) + o, 8);
       if (v < (1ull << 32) || mirror_of(static_cast<uintptr_t>(v), nullptr)) continue;
       unsigned char in = 0;
-      if (v < (1ull << 47) && mincore(reinterpret_cast<void *>(v & ~4095ull), 1, &in) == 0) {   // an address of this process
+      if (mincore(reinterpret_cast<void *>(v & ~4095ull), 1, &in) == 0) {   // an address of this process (the call fails for what is none)
         if (g_trace > 1) std::fprintf(stderr, "nfcxx-cpu: %s: its argument has %p at offset %zu, host memory that the DSP has no copy of\n", l.kernel->name.c_str(), reinterpret_cast<void *>(v), o);
         return 1;
       }
