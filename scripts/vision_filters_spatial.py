@@ -39,12 +39,15 @@ def _bad(g, at, a):
 
 
 def _steps(weak):
-    """What each pixel of an edge gets of the step across it, divided towards 0 as C does: one table of 511 for each, after one of
-    zeros."""
-    parts = (8, 2, -2, -8) if weak else (8, 4, 2, -2, -4, -8)
-    d = np.arange(-255, 256)
-    table = np.concatenate([np.zeros(511, np.int64)] + [np.sign(d) * (np.abs(d) // abs(p)) * (1 if p > 0 else -1) for p in parts])
-    return [int(x) for x in table]
+    """What each pixel of an edge gets of the step across it, in eighths."""
+    return (1, 4, -4, -1) if weak else (1, 2, 4, -4, -2, -1)
+
+
+def _part(g, delta, eighths):
+    """delta times `eighths` (an image or a number) / 8, divided towards 0 as C does."""
+    signed = g.mul(delta, eighths) if isinstance(eighths, int) else g._new(delta, -255 * 4, 255 * 4, "Mul", g.int(delta), g.int(eighths))
+    size = g.shr(g.max(signed, g.mul(signed, -1)), 3)
+    return g.where("Greater", signed, 0, size, g.mul(size, -1))
 
 
 def _column_edges(g, v, edges, a):
@@ -57,15 +60,15 @@ def _column_edges(g, v, edges, a):
             cls[e + off], edge[e + off] = k + 1, e
     at = {off: g.pick(v, 3, [min(max(e + off, 0), size - 1) for e in edge]) for off in reach}
     delta = g.sub(at[0], at[-1])
-    base = g.cols([c * 511 + 255 for c in cls], v.h)
-    return g.clamp(g.add(v, g.table(_steps(a["weak"]), g.add(delta, base)))), _bad(g, at, a)
+    parts = g.cols([0 if not c else _steps(a["weak"])[c - 1] for c in cls], v.h)
+    return g.clamp(g.add(v, _part(g, delta, parts))), _bad(g, at, a)
 
 
 def _row_edges(g, at, a):
     """Edges between rows, one in each row of the images `at` the offsets about them: what the pixels at each offset become."""
-    delta, bad, table = g.sub(at[0], at[-1]), _bad(g, at, a), _steps(a["weak"])
-    return {off: g.where("Greater", bad, 0, v, g.clamp(g.add(v, g.table(table, g.add(delta, (k + 1) * 511 + 255)))))
-            for k, (off, v) in enumerate(at.items())}
+    delta, bad = g.sub(at[0], at[-1]), _bad(g, at, a)
+    return {off: g.where("Greater", bad, 0, v, g.clamp(g.add(v, _part(g, delta, part))))
+            for part, (off, v) in zip(_steps(a["weak"]), at.items())}
 
 
 def _passing(g, v, made, bad, a):
