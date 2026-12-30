@@ -3511,6 +3511,14 @@ static void tidy_check_stmt(a_statement_ptr stmt) {
             }
           }
         }
+        /* Lambdas and `auto` functions that return void, which the token pass does not see. */
+        if (s->expr != NULL && s->expr->type != NULL && skip_typerefs(s->expr->type)->kind == tk_void &&
+            !s->compiler_generated && g_curr_routine != NULL &&
+            skip_typerefs(skip_typerefs(g_curr_routine->type)->variant.routine.return_type)->kind == tk_void &&
+            edg_tidy_option_bool("readability-avoid-return-with-void-value", "StrictMode", TRUE)) {
+          tidy_report(&s->position, "readability-avoid-return-with-void-value",
+                      "return statement within a void function should not have a specified return value");
+        }
         tidy_report_decay(s->expr);
         if (s->expr) tidy_check_expr(s->expr, FALSE);
         if (s->variant.return_dynamic_init) tidy_check_dynamic_init(s->variant.return_dynamic_init);

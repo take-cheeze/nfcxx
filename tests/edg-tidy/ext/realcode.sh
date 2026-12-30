@@ -168,3 +168,38 @@ int h(int a, int b) { int x = a ? b + 1 : b + 1; return x + (a > 1 ? (b) : b); }
 EOF
 assert_eq "bugprone-branch-clone" "$(realcode_at bugprone-branch-clone rc_clone.cpp)" \
   "4:5 6:5 8:5 10:5 17:5 19:5 35:15 36:15 37:3 38:10 43:12 45:33 "
+
+cat > "$TMP/rc_named.cpp" <<'EOF'
+#include <cstdlib>
+#include <string>
+#include <memory>
+struct E { const char* a; const char* b; };
+struct P { int* f(int); int* binary(int* (P::*sub)(), int ops); };
+void k(E& e) { e = E{std::getenv("CC") ? std::getenv("CC") : "cc", std::getenv("CXX") ? std::getenv("CXX") : "c++"}; }
+template <int O> int g(int x) {
+  if constexpr (O == 1) { return x; }
+  else if constexpr (O == 2) {
+    return 2;
+  }
+  return 0;
+}
+void h(void* a, std::unique_ptr<void, void (*)(void*)> keep) {}
+void i(void (*)(int), int) {}
+void j(void (*cb)(int), int (&)[3]) {}
+struct C { int m; };
+void l(int C::*, int (C::*)() , int (C::*f)()) {}
+struct V { V(const char*, const char*); };
+V m(bool q) { return V{q ? std::getenv("A") : "a", std::getenv("B") ? "b" : "c"}; }
+EOF
+assert_eq "readability-named-parameter" "$(realcode_at readability-named-parameter rc_named.cpp)" "15:15 16:31 18:16 "
+
+cat > "$TMP/rc_retvoid.cpp" <<'EOF'
+void v(); int fail(const char*); void line(int);
+struct C { void line(int); };
+void a(C& c, bool two) { if (!two) return c.line(1); return v(); }
+void b(bool& ok) { auto f = [&](int x) { if (x) return void(ok = false); ok = true; }; f(1); auto g = [&] { return v(); }; }
+auto d() { return v(); }
+template <class T> void t(T x) { return v(); }
+void e(int x) { switch (x) { case 1: return v(); default: return (void)0; } }
+EOF
+assert_eq "readability-avoid-return-with-void-value" "$(realcode_at readability-avoid-return-with-void-value rc_retvoid.cpp)" "3:36 3:54 4:49 4:109 5:12 6:34 7:38 7:59 "

@@ -5355,7 +5355,7 @@ static void check_named_parameters(const SourceBuffer &buf, const std::vector<To
                                    const CheckFilter &filter, std::vector<Diagnostic> &out) {
   if (!filter.is_enabled("readability-named-parameter")) return;
   static const std::unordered_set<std::string> kNot = {
-      "if", "for", "while", "switch", "catch", "return", "sizeof", "decltype", "noexcept",
+      "if", "constexpr", "for", "while", "switch", "catch", "return", "sizeof", "decltype", "noexcept",
       "alignof", "static_assert", "defined", "__attribute__", "alignas", "__declspec", "asm"};
   static const std::unordered_set<std::string> kQualifier = {
       "const", "volatile", "struct", "class", "enum", "union", "typename", "restrict", "__restrict",
@@ -5376,10 +5376,17 @@ static void check_named_parameters(const SourceBuffer &buf, const std::vector<To
       at = end;
       return end > from + 1;
     }
-    /* `int (*name)(int)` and `int (&name)[3]` */
+    /* `int (*name)(int)`, `int (&name)[3]` and `int (C::*name)()`, outside any template argument list */
+    int angles = 0;
     for (size_t k = from; k + 2 < end; ++k) {
-      if (toks[k].kind != EDG_TOK_LPAREN || (toks[k + 1].text != "*" && toks[k + 1].text != "&")) continue;
-      size_t m = k + 2;
+      if (toks[k].text == "<") ++angles;
+      else if (toks[k].text == ">") --angles;
+      else if (toks[k].text == ">>") angles -= 2;
+      if (angles > 0 || toks[k].kind != EDG_TOK_LPAREN) continue;
+      size_t q = k + 1;
+      while (q + 2 < end && toks[q].kind == EDG_TOK_IDENTIFIER && toks[q + 1].text == "::") q += 2;
+      if (toks[q].text != "*" && !(q == k + 1 && toks[q].text == "&")) continue;
+      size_t m = q + 1;
       while (m < end && (toks[m].text == "*" || toks[m].text == "const")) ++m;
       at = m;
       return m < end && toks[m].kind == EDG_TOK_RPAREN;
@@ -5460,6 +5467,7 @@ static void check_named_parameters(const SourceBuffer &buf, const std::vector<To
         if (j == npos) break;
         continue;
       }
+      if (toks[j].text == "?") break; /* a call in a conditional expression */
       if (toks[j].text == ":") inits = true;
       else if (k == EDG_TOK_SEMI || k == EDG_TOK_RBRACE || k == EDG_TOK_ASSIGN || k == EDG_TOK_RPAREN ||
                (!inits && k == EDG_TOK_COMMA)) {
@@ -5497,7 +5505,7 @@ static void check_named_parameters(const SourceBuffer &buf, const std::vector<To
 /* A function definition: its name, parameter list and body. */
 static std::vector<FunctionSpan> function_definitions(const std::vector<Tok> &toks) {
   static const std::unordered_set<std::string> kNot = {
-      "if", "for", "while", "switch", "catch", "return", "sizeof", "decltype", "noexcept",
+      "if", "constexpr", "for", "while", "switch", "catch", "return", "sizeof", "decltype", "noexcept",
       "alignof", "static_assert", "defined", "__attribute__", "alignas"};
   std::vector<FunctionSpan> found;
   const size_t n = toks.size(), npos = std::string::npos;
