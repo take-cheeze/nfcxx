@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <functional>
 #include <regex>
 #include <set>
 #include <unordered_set>
@@ -1676,6 +1677,111 @@ void member_static(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
   add_static(s, found.back(), out);
 }
 
+std::string literal_type(const std::string &text);
+
+/* The `(` of the `std::min` or `std::max` call written from `i`, its name, and
+   whether it has template arguments; npos where there is none. */
+size_t min_max_call(const Source &s, size_t i, std::string &name, bool &typed) {
+  if (s.is(i, "::")) ++i;
+  if (!s.is(i, "std") || !s.is(i + 1, "::") || !(s.is(i + 2, "min") || s.is(i + 2, "max"))) return npos;
+  name = s.text(i + 2);
+  size_t j = i + 3;
+  typed = s.is(j, "<");
+  if (typed) {
+    j = s.angle(j);
+    if (j == npos) return npos;
+    ++j;
+  }
+  return s.is(j, "(") ? j : npos;
+}
+
+/* The elements between the brackets at `open` and `close`, as [first, last]. */
+std::vector<std::pair<size_t, size_t>> elements(const Source &s, size_t open, size_t close) {
+  std::vector<std::pair<size_t, size_t>> found;
+  size_t from = open + 1;
+  for (size_t j = from; j <= close; ++j) {
+    if (j < close) {
+      size_t e = j;
+      if (s.is(j, "(") || s.is(j, "[") || s.is(j, "{")) e = s.close(j);
+      else if (s.is(j, "<") && s.angle(j) != npos) e = s.angle(j);
+      if (e == npos) return {};
+      if (e != j) {
+        j = e;
+        continue;
+      }
+      if (!s.is(j, ",")) continue;
+    }
+    if (j > from) found.emplace_back(from, j - 1);
+    from = j + 1;
+  }
+  return found;
+}
+
+/* `std::max(a, std::max(b, c))` becomes `std::max({a, b, c})`; a value that is
+   not of the type the calls compare in is cast to it. */
+void min_max_list(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
+  std::string name;
+  bool typed = false;
+  const size_t open = min_max_call(s, i, name, typed);
+  const size_t close = open == npos ? npos : s.close(open);
+  if (close == npos) return;
+  Fixes edits;
+  std::vector<std::pair<size_t, size_t>> leaves;
+  bool casts = typed, sound = true;
+  const auto drop = [&](size_t from, size_t to) { edits.push_back({s.begin(from), s.end(to) - s.begin(from), ""}); };
+  std::function<void(size_t, size_t, int)> flatten = [&](size_t from, size_t to, int depth) {
+    std::string inner;
+    bool explicit_type = false;
+    const size_t at = min_max_call(s, from, inner, explicit_type);
+    if (at == npos || inner != name || s.close(at) != to || depth > 8) {
+      leaves.emplace_back(from, to);
+      return;
+    }
+    const auto args = elements(s, at, to);
+    const bool list = args.size() == 1 && s.is(args[0].first, "{") && s.close(args[0].first) == args[0].second;
+    if (!list && args.size() != 2) {
+      sound = false; /* a comparator */
+      return;
+    }
+    casts |= explicit_type;
+    drop(from, at);
+    drop(to, to);
+    if (list) {
+      drop(args[0].first, args[0].first);
+      drop(args[0].second, args[0].second);
+      for (const auto &e : elements(s, args[0].first, args[0].second)) flatten(e.first, e.second, depth + 1);
+    } else {
+      for (const auto &a : args) flatten(a.first, a.second, depth + 1);
+    }
+  };
+  auto args = elements(s, open, close);
+  const bool list = args.size() == 1 && s.is(args[0].first, "{") && s.close(args[0].first) == args[0].second;
+  if (list) {
+    args = elements(s, args[0].first, args[0].second);
+  } else if (args.size() != 2) {
+    return;
+  }
+  for (const auto &a : args) flatten(a.first, a.second, 0);
+  if (!sound || leaves.empty()) return;
+  if (casts) {
+    const size_t bar = d.hint.find('|');
+    if (bar == npos || d.hint.size() - bar - 1 != leaves.size()) return;
+    const std::string type = d.hint.substr(0, bar);
+    for (size_t k = 0; k < leaves.size(); ++k) {
+      const auto [from, to] = leaves[k];
+      const bool number = from == to && s.t[from].kind == EDG_TOK_NUMBER;
+      if (number ? literal_type(s.text(from)) == type : d.hint[bar + 1 + k] == '0') continue;
+      edits.push_back({s.begin(from), 0, "static_cast<" + type + ">("});
+      edits.push_back({s.end(to), 0, ")"});
+    }
+  }
+  if (!list) {
+    out.push_back({s.begin(args.front().first), 0, "{"});
+    out.push_back({s.begin(close), 0, "}"});
+  }
+  out.insert(out.end(), edits.begin(), edits.end());
+}
+
 /* The canonical type of the number written as `text`. */
 std::string literal_type(const std::string &text) {
   const bool hex = text.size() > 1 && text[0] == '0' && (text[1] == 'x' || text[1] == 'X');
@@ -2192,6 +2298,7 @@ const Rule rules[] = {
     {"readability-simplify-boolean-expr", simplify_boolean},
     {"boost-use-ranges", boost_ranges},
     {"modernize-use-emplace", use_emplace},
+    {"modernize-min-max-use-initializer-list", min_max_list},
     {"modernize-return-braced-init-list", return_braced},
     {"readability-make-member-function-const", member_const},
     {"readability-convert-member-functions-to-static", member_static},

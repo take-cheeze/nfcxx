@@ -66,6 +66,63 @@ static a_routine_ptr core_callee(an_expr_node_ptr e) {
   return f != NULL && f->kind == enk_routine ? f->variant.routine.ptr : NULL;
 }
 
+/* ---- modernize-min-max-use-initializer-list: what its fix casts ---- */
+
+static bool core_std_min_max(a_routine_ptr r) {
+  const char *n = r != NULL ? tidy_name(&r->source_corresp) : NULL;
+  return n != NULL && (strcmp(n, "min") == 0 || strcmp(n, "max") == 0) && tidy_in_std(&r->source_corresp);
+}
+
+/* An argument as written, behind the reference it binds to. */
+static an_expr_node_ptr core_bound_value(an_expr_node_ptr e) {
+  for (int depth = 0; e != NULL && depth < 16; ++depth) {
+    e = tidy_as_written(e);
+    if (e->kind == enk_temp_init && e->variant.init.dynamic_init != NULL &&
+        e->variant.init.dynamic_init->kind == dik_expression) {
+      e = e->variant.init.dynamic_init->variant.expression;
+    } else if (e->kind == enk_operation &&
+               (e->variant.operation.kind == eok_address_of || e->variant.operation.kind == eok_reference_to ||
+                e->variant.operation.kind == eok_ref_indirect)) {
+      e = e->variant.operation.operands;
+    } else {
+      break;
+    }
+  }
+  return e;
+}
+
+/* One flag for each value of the flattened call: '1' where it is not a `to`. */
+static void core_min_max_leaves(an_expr_node_ptr call, a_routine_ptr callee, a_type_ptr to, std::string &flags, int depth) {
+  for (an_expr_node_ptr a = call->variant.operation.operands->next; a != NULL; a = a->next) {
+    an_expr_node_ptr v = core_bound_value(a);
+    a_routine_ptr inner = core_callee(v);
+    if (depth < 8 && core_std_min_max(inner) && strcmp(tidy_name(&inner->source_corresp), tidy_name(&callee->source_corresp)) == 0) {
+      core_min_max_leaves(v, inner, to, flags, depth + 1);
+    } else {
+      flags += v != NULL && v->type != NULL && skip_typerefs(v->type) != to ? '1' : '0';
+    }
+  }
+}
+
+static void core_min_max_expr(an_expr_node_ptr e) {
+  a_routine_ptr callee = core_callee(e);
+  if (!core_std_min_max(callee)) return;
+  a_type_ptr type = skip_typerefs(callee->type)->variant.routine.return_type;
+  if (type == NULL) return;
+  type = skip_typerefs(type);
+  if (type->kind == tk_pointer) type = skip_typerefs(type->variant.pointer.type);
+  std::string flags;
+  core_min_max_leaves(e, callee, type, flags, 0);
+  if (flags.size() < 3 || (type->kind != tk_integer && type->kind != tk_float)) return;
+  const std::string hint = tidy_type_str(type, TRUE, NULL) + "|" + flags;
+  tidy_report(&e->expr_range.start, "modernize-min-max-use-initializer-list", "<hint>", hint.c_str());
+}
+static RegisterSem core_min_max_reg([] {
+  SemExtension e;
+  e.expr = core_min_max_expr;
+  return e;
+}());
+
 /* ---- variables: llvm-twine-local, llvm-prefer-register-over-unsigned ---- */
 
 static void core_check_lambda(a_lambda_ptr l);
