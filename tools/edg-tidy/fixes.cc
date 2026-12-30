@@ -453,7 +453,19 @@ void noexcept_move(const Source &s, size_t i, const Diagnostic &, Fixes &out) {
   if (at < s.n) out.push_back({s.begin(at), 0, " noexcept "});
 }
 
-void value_param(const Source &s, size_t i, const Diagnostic &, Fixes &out) {
+void value_param(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
+  /* "only copied once": reported at the use, not at the declaration. */
+  if (d.message.find("consider moving it") != npos) {
+    const auto q = quoted(d.message);
+    if (q.empty() || !s.is(i, q[0].c_str())) return;
+    if (!s.block.has("<utility>") && s.includes.insert("utility").second) {
+      const auto at = s.block.inserted("<utility>");
+      out.push_back({at.first, 0, at.second});
+    }
+    out.push_back({s.begin(i), 0, "std::move("});
+    out.push_back({s.end(i), 0, ")"});
+    return;
+  }
   size_t j = i;
   int depth = 0;
   bool is_const = false;

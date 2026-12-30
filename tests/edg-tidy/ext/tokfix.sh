@@ -887,3 +887,101 @@ D *f(D *d) { return (d != nullptr) && d->op == 1 ? d : nullptr; }
 std::string g(int n, std::string a) { return {(n != 0) && (static_cast<long>(n) != 0) ? a : a}; }
 SRC
 )"
+
+# Fixes that did not compile: a const that could not be, a finding the types refute.
+cat > "$TMP/tokfix_constw.cc" <<'SRC'
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+struct N { int k; };
+N *get();
+struct A { explicit A(N *f); };
+void statics() {
+  static std::string written;
+  auto f = [] { written = "x"; };
+  static std::string read;
+  auto g = [] { return read.size(); };
+  static std::string inner;
+  static int once = [] { inner = "y"; return 0; }();
+  f(); g(); (void)once;
+}
+void forwards() {
+  N *a = get(); (void)std::make_unique<A>(a);
+  std::vector<std::pair<N *, int>> v; N *b = get(); v.push_back({b, 1});
+  N *c = get(); v.emplace_back(c, 2);
+}
+long long casts() {
+  void *d = get(); long long x = *(long long *)d;
+  void *e = get(); long long y = *reinterpret_cast<long long *>(e);
+  void *f = get(); long long z = *(const long long *)f;
+  void *g = get(); long w = (long)g;
+  return x + y + z + w;
+}
+template <class F> void bind(F &fn) { void *h = get(); fn = reinterpret_cast<F>(h); }
+int parens() { N *p = get(); if (!(p)) return 0; return p->k; }
+SRC
+cat > "$TMP/tokfix_nofix.h" <<'SRC'
+#include <cstddef>
+struct In { std::size_t at; };
+SRC
+cat > "$TMP/tokfix_nofix.cc" <<'SRC'
+#include <vector>
+#include "tokfix_nofix.h"
+struct E { const char *at; };
+struct Dim { std::size_t size() const; };
+struct S { std::size_t size() const; bool empty() const; };
+void f(In &in, E &e, const Dim &k, S s, bool first) {
+  if (first) in.at = 0;
+  if (in.at == 0) return;
+  e.at = 0;
+  if (k.size() < 1) return;
+  if (s.size() == 0) return;
+}
+std::vector<long> g(std::size_t n, long v) { return std::vector<long>(n, v); }
+using V = std::vector<long>;
+V h(std::size_t n, long v) { return V(n, v); }
+std::vector<int> i() { auto l = [] { return std::vector<int>(); }; return l(); }
+SRC
+cat > "$TMP/tokfix_move.cc" <<'SRC'
+#include <memory>
+#include <string>
+#include <vector>
+struct Src { std::string s; };
+struct V { std::shared_ptr<int> p; };
+void set(V &to, V from) { to = from; }
+std::vector<Src> all(Src a, Src b) { std::vector<Src> v{a, b}; return v; }
+SRC
+assert_eq "const: statics a lambda writes, forwarded and cast pointers" "$(tokfix_run misc-const-correctness tokfix_constw.cc -std=c++17)" "$(cat <<SRC
+10:3 variable 'f' of type '(lambda at $(realpath "$TMP")/tokfix_constw.cc:10:12)' can be declared 'const'
+11:3 variable 'read' of type 'std::string' (aka 'basic_string<char>') can be declared 'const'
+12:3 variable 'g' of type '(lambda at $(realpath "$TMP")/tokfix_constw.cc:12:12)' can be declared 'const'
+14:3 variable 'once' of type 'int' can be declared 'const'
+23:20 variable 'x' of type 'long long' can be declared 'const'
+24:20 variable 'y' of type 'long long' can be declared 'const'
+25:3 pointee of variable 'f' of type 'void *' can be declared 'const'
+25:20 variable 'z' of type 'long long' can be declared 'const'
+26:3 pointee of variable 'g' of type 'void *' can be declared 'const'
+26:20 variable 'w' of type 'long' can be declared 'const'
+30:16 pointee of variable 'p' of type 'N *' can be declared 'const'
+SRC
+)"
+assert_eq "use-nullptr: a member another header holds as a number" "$(tokfix_run modernize-use-nullptr tokfix_nofix.cc -std=c++17)" "$(cat <<SRC
+9:10 use nullptr
+SRC
+)"
+assert_eq "size-empty: a class without empty()" "$(tokfix_run readability-container-size-empty tokfix_nofix.cc -std=c++17)" "$(cat <<SRC
+11:7 the 'empty' method should be used to check for emptiness instead of 'size'
+SRC
+)"
+assert_eq "braced return: a sized container, a deduced lambda" "$(tokfix_run modernize-return-braced-init-list tokfix_nofix.cc -std=c++17)" "$(cat <<SRC
+15:37 avoid repeating the return type from the declaration; use a braced initializer list instead
+SRC
+)"
+"$BIN" --semantic --fix --checks='-*,performance-unnecessary-value-param' "$TMP/tokfix_move.cc" -- -std=c++17 >/dev/null 2>&1 || true
+assert_eq "a parameter copied once is moved" "$(sed -n '3p;7,$p' "$TMP/tokfix_move.cc")" "$(cat <<'SRC'
+#include <utility>
+void set(V &to, V from) { to = std::move(from); }
+std::vector<Src> all(Src a, Src b) { std::vector<Src> v{std::move(a), std::move(b)}; return v; }
+SRC
+)"

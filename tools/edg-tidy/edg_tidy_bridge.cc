@@ -477,6 +477,8 @@ static a_boolean tidy_is_class(a_type_ptr t);
 static a_boolean tidy_class_has_move_ctor(a_type_ptr type);
 static a_boolean tidy_moves_implicitly(a_type_ptr type);
 
+static a_boolean tidy_is_lambda_class(a_type_ptr t);
+
 struct TidyMutation {
   std::unordered_set<const void *> mutated;
   std::unordered_set<const void *> referenced; /* every variable named */
@@ -489,7 +491,8 @@ struct TidyMutation {
   /* A local `T &r = v;`: v is written only if r is. */
   std::vector<std::pair<const void *, const void *>> aliases;
   a_boolean leaves = FALSE; /* return, break, goto, throw */
-  a_boolean has_lambda = FALSE;
+  /* A lambda body that could not be read: it may write any static. */
+  a_boolean unread_lambda = FALSE;
   /* Where a variable is copied from, outside any loop. */
   std::unordered_map<const void *, an_expr_node_ptr> copied;
   int loops = 0;
@@ -539,7 +542,6 @@ struct TidyMutation {
 
   void lambda(a_lambda_ptr l) {
     if (l == NULL) return;
-    has_lambda = TRUE;
     for (a_lambda_capture_ptr c = l->capture_list; c != NULL; c = c->next) {
       if (c->is_init_capture) {
         dinit(c->captured.initializer);
@@ -551,6 +553,31 @@ struct TidyMutation {
         pointee.insert(c->captured.variable); /* the body may write through it */
       }
     }
+  }
+
+  /* A lambda's body may write a static without capturing it. */
+  void statics_written(a_lambda_ptr l) {
+    statics_written(l != NULL && !l->is_generic ? l->lambda_routine : NULL);
+  }
+
+  void statics_written(a_routine_ptr r) {
+    a_scope_ptr f = r != NULL && r->defined && r->function_def_number != NULL_function_def_number
+                        ? scope_for_routine_or_null(r) : NULL;
+    if (f == NULL) {
+      unread_lambda = TRUE;
+      return;
+    }
+    const a_boolean this_was = g_body_mutates_this;
+    TidyMutation inner;
+    if (f->assoc_block != NULL) inner.stmt(f->assoc_block);
+    inner.settle();
+    g_body_mutates_this = this_was;
+    auto is_static = [](const void *v) {
+      return static_cast<const a_variable *>(v)->storage_class == sc_static;
+    };
+    for (const void *v : inner.mutated) if (is_static(v)) mutated.insert(v);
+    for (const void *v : inner.pointee) if (is_static(v)) pointee.insert(v);
+    unread_lambda |= inner.unread_lambda;
   }
 
   /* The argument of a `T &&` parameter deduced as an lvalue reference is
@@ -574,6 +601,12 @@ struct TidyMutation {
                 skip_typerefs(gt->variant.pointer.type) == skip_typerefs(t->variant.pointer.type);
     }
     if (!deduced) return false;
+    /* clang-tidy takes a pointer bound to `T &&` to be written through. */
+    an_expr_node_ptr bound = a->variant.operation.operands;
+    if (bound != NULL && bound->kind == enk_variable && bound->variant.variable.ptr != NULL &&
+        mutable_indirection(bound->variant.variable.ptr->type)) {
+      pointee.insert(bound->variant.variable.ptr);
+    }
     static std::map<std::pair<const void *, int>, std::pair<bool, bool>> seen;
     static const void *of = NULL;
     if (of != il_header.primary_scope) {
@@ -705,6 +738,7 @@ struct TidyMutation {
         dinit(e->variant.init.dynamic_init);
         return;
       case enk_lambda:
+        statics_written(e->variant.init.source.lambda);
         dinit(e->variant.init.dynamic_init);
         return;
       case enk_object_lifetime:
@@ -862,6 +896,13 @@ struct TidyMutation {
         /* A written cast to a non-const reference counts as a write. */
         if (e->is_static_cast && (e->is_lvalue || e->is_xvalue) &&
             (f_get_type_qualifiers(e->type, FALSE) & TQ_CONST) == 0) cw = TRUE;
+        /* So does any written cast of a pointer to a pointer that can write,
+           or to a type only an instantiation knows. */
+        if (op != eok_parens && !e->compiler_generated && !e->is_lvalue && !e->is_xvalue && rt != NULL &&
+            skip_typerefs(ops->type)->kind == tk_pointer &&
+            (ptr_result ? !const_target(e->type) : rt->kind == tk_template_param)) {
+          cw = TRUE;
+        }
         expr(ops, cw);
         return;
       }
@@ -952,6 +993,14 @@ struct TidyMutation {
             declared.push_back((a_variable_ptr)en->entity.ptr);
             if (before != NULL) earlier[en->entity.ptr] = before;
             before = (a_variable_ptr)en->entity.ptr;
+            /* The initializer of a lambda with no captures does not lead to its body. */
+            a_type_ptr t = skip_typerefs(before->type);
+            if (tidy_is_lambda_class(t)) {
+              a_scope_ptr cs = class_type_supp(t)->assoc_scope;
+              for (a_routine_ptr r = cs != NULL ? cs->routines : NULL; r != NULL; r = r->next) {
+                if (r->special_kind == sfk_operator && r->variant.opname_kind == onk_function_call) statics_written(r);
+              }
+            }
           }
         }
         break;
@@ -1087,6 +1136,20 @@ static a_boolean tidy_in_std(a_source_correspondence *sc) {
     s = ns->source_corresp.parent_scope;
   }
   return FALSE;
+}
+
+/* A std sequence container built from a size.  Written as
+   `std::vector<T>(n, value)`, clang-tidy says nothing: braces would take the
+   size for an element (tier2_checks.cc sees the spelling). */
+static a_boolean tidy_sized_std_container(a_type_ptr t, a_routine_ptr ctor) {
+  const char *n = t != NULL ? tidy_name(&t->source_corresp) : NULL;
+  if (n == NULL || !tidy_in_std(&t->source_corresp)) return FALSE;
+  if (strcmp(n, "vector") != 0 && strcmp(n, "deque") != 0 && strcmp(n, "list") != 0 &&
+      strcmp(n, "forward_list") != 0) {
+    return FALSE;
+  }
+  a_param_type_ptr p = skip_typerefs(ctor->type)->variant.routine.extra_info->param_type_list;
+  return p != NULL && skip_typerefs(p->type)->kind == tk_integer;
 }
 
 /* Set while a type is printed as a template argument of a function's name,
@@ -1489,6 +1552,65 @@ static void tidy_check_signed_char_store(an_expr_node_ptr e) {
   tidy_report(&in->expr_range.start, "bugprone-signed-char-misuse", msg.c_str());
 }
 
+/* modernize-use-nullptr's token pass knows a member only by its name: a `0`
+   that the types say is a number takes its finding back ("<withdraw>" is
+   kWithdraw of tier2_checks.h). */
+static void tidy_withdraw_number_zero(an_expr_node_ptr expr) {
+  for (an_expr_node_ptr o = expr->variant.operation.operands; o != NULL; o = o->next) {
+    a_type_ptr t = o->type != NULL ? skip_typerefs(o->type) : NULL;
+    if (t == NULL || (t->kind != tk_integer && t->kind != tk_float)) continue;
+    an_expr_node_ptr c = tidy_as_written(o);
+    a_line_number line = 0;
+    if (c != NULL && c->kind == enk_constant && tidy_in_primary(&c->expr_range.start, &line)) {
+      push_sem_diag(EDG_SEM_PLAIN, "modernize-use-nullptr", (uint32_t)line, (uint32_t)c->expr_range.start.column,
+                    "<withdraw>", NULL);
+    }
+  }
+}
+
+/* Whether `t` or a base of it declares both `size()` or `length()` and a
+   `bool empty() const`: what clang-tidy calls a container. */
+static a_boolean tidy_container_class(a_type_ptr t, int depth) {
+  t = t != NULL ? skip_typerefs(t) : NULL;
+  if (t == NULL || !tidy_is_class(t) || depth > 16) return FALSE;
+  a_class_type_supplement_ptr cs = class_type_supp(t);
+  if (cs == NULL) return FALSE;
+  a_boolean sized = FALSE, empty = FALSE;
+  for (a_routine_ptr r = cs->assoc_scope != NULL ? cs->assoc_scope->routines : NULL; r != NULL; r = r->next) {
+    const char *n = tidy_name(&r->source_corresp);
+    a_type_ptr ft = r->type != NULL ? skip_typerefs(r->type) : NULL;
+    if (n == NULL || ft == NULL || ft->kind != tk_routine || ft->variant.routine.extra_info->param_type_list != NULL) {
+      continue;
+    }
+    if (strcmp(n, "size") == 0 || strcmp(n, "length") == 0) sized = TRUE;
+    if (strcmp(n, "empty") == 0) empty = TRUE;
+  }
+  if (sized && empty) return TRUE;
+  for (a_base_class_ptr b = cs->base_classes; b != NULL; b = b->next) {
+    if (tidy_container_class(b->type, depth + 1)) return TRUE;
+  }
+  return FALSE;
+}
+
+/* readability-container-size-empty: the token pass does not know whether the
+   object's class has an `empty` to call. */
+static void tidy_withdraw_size_empty(an_expr_node_ptr expr) {
+  an_expr_node_ptr f = expr->variant.operation.operands;
+  if (f == NULL || f->kind != enk_routine || f->variant.routine.ptr == NULL) return;
+  a_routine_ptr r = f->variant.routine.ptr;
+  const char *n = tidy_name(&r->source_corresp);
+  if (n == NULL || (strcmp(n, "size") != 0 && strcmp(n, "length") != 0) || !r->source_corresp.is_class_member ||
+      f->next == NULL || f->next->type == NULL) {
+    return;
+  }
+  a_type_ptr t = skip_typerefs(f->next->type);
+  if (t->kind == tk_pointer) t = skip_typerefs(t->variant.pointer.type);
+  a_line_number line = 0;
+  if (!tidy_is_class(t) || tidy_container_class(t, 0) || !tidy_in_primary(&expr->expr_range.start, &line)) return;
+  push_sem_diag(EDG_SEM_PLAIN, "readability-container-size-empty", (uint32_t)line,
+                (uint32_t)expr->expr_range.start.column, "<withdraw>", NULL);
+}
+
 static void tidy_check_wave6_operation(an_expr_node_ptr expr) {
   const an_expr_operator_kind op = expr->variant.operation.kind;
   an_expr_node_ptr ops = expr->variant.operation.operands;
@@ -1496,6 +1618,8 @@ static void tidy_check_wave6_operation(an_expr_node_ptr expr) {
   a_type_ptr first = ops->type ? skip_typerefs(ops->type) : NULL;
 
   if (op == eok_assign && ops->next != NULL) tidy_check_signed_char_store(ops->next);
+  if ((op == eok_assign || op == eok_eq || op == eok_ne) && ops->next != NULL) tidy_withdraw_number_zero(expr);
+  if (op == eok_dot_member_call || op == eok_points_to_member_call) tidy_withdraw_size_empty(expr);
   if ((op == eok_eq || op == eok_ne) && ops->next != NULL &&
       edg_tidy_option_bool("bugprone-signed-char-misuse", "DiagnoseSignedUnsignedCharComparisons", TRUE)) {
     an_expr_node_ptr l = tidy_as_written(ops), r = tidy_as_written(ops->next);
@@ -3060,7 +3184,8 @@ static void tidy_check_stmt(a_statement_ptr stmt) {
                                        !di->variant.constructor.ptr->is_explicit_constructor;
           a_line_number rline = 0;
           if (rret != NULL && (rret->kind == tk_class || rret->kind == tk_struct || rret->kind == tk_union) &&
-              (empty_ctor || di->kind == dik_zero) && tidy_in_primary(&s->position, &rline)) {
+              (empty_ctor || di->kind == dik_zero) && !g_curr_routine->has_deducible_return_type &&
+              tidy_in_primary(&s->position, &rline)) {
             /* tier2_checks.cc keeps the `return Type(` of the declared type. */
             push_sem_diag(EDG_SEM_RETURN_BRACED_INIT, "modernize-return-braced-init-list",
                           (uint32_t)rline, (uint32_t)s->position.column,
@@ -3088,7 +3213,7 @@ static void tidy_check_stmt(a_statement_ptr stmt) {
               push_sem_diag(EDG_SEM_RETURN_BRACED_INIT, "modernize-return-braced-init-list",
                             (uint32_t)rline, (uint32_t)s->position.column,
                             "avoid repeating the return type from the declaration; use a braced initializer list instead",
-                            tidy_name(&rret->source_corresp));
+                            tidy_sized_std_container(rret, rctor) ? "<sized>" : tidy_name(&rret->source_corresp));
             }
           }
         }
@@ -3947,8 +4072,7 @@ static void tidy_check_const_locals(const TidyMutation &m) {
   for (a_variable_ptr v : m.declared) {
     if (v == NULL || v->compiler_generated || v->is_parameter || v->is_this_parameter || v->is_constexpr) continue;
     if (v->storage_class == sc_extern || v->is_struct_binding || v->is_struct_binding_container ||
-        /* A lambda's body may write a static without capturing it. */
-        (v->storage_class == sc_static && (m.has_lambda || v->init_kind == initk_none))) {
+        (v->storage_class == sc_static && (m.unread_lambda || v->init_kind == initk_none))) {
       continue;
     }
     const char *name = tidy_name(&v->source_corresp);

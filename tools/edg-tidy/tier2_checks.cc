@@ -260,6 +260,7 @@ bool place_at_repeated_return_type(const SourceBuffer &buf, size_t at, Diagnosti
     const size_t alias = buf.text.find("using " + name + " =");
     if (alias == std::string::npos || buf.text.find(outer, alias) > buf.text.find(';', alias)) return false;
   }
+  if (outer == "<sized>" && arguments < e) return false; /* not through an alias */
   /* A braced list of numbers would be a vector of those numbers. */
   if ((name == "std::vector" || name == "vector") && arguments < e) {
     static const char *const numeric[] = {"int", "unsigned", "long", "size_t", "uint32_t", "uint64_t",
@@ -545,7 +546,9 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
   const std::string code = code_only(buf.text);
   for (const EdgSemanticDiag *one : sem_diags) {
     const EdgSemanticDiag &sd = *one;
-    if (!sd.check || !filter.is_enabled(std::string(sd.check, strcspn(sd.check, "!=")))) continue;
+    /* A withdrawal stands whichever name of the check is enabled. */
+    if (!sd.check || (!filter.is_enabled(std::string(sd.check, strcspn(sd.check, "!="))) &&
+                      !(sd.message && strcmp(sd.message, kWithdraw) == 0))) continue;
     Diagnostic d;
     d.file = buf.path;
     d.line = sd.line;
@@ -879,7 +882,8 @@ bool any_semantic_check(const CheckFilter &filter) {
   /* Token checks whose remaining cases need types. */
   return filter.is_enabled("google-readability-casting") ||
          filter.is_enabled("readability-implicit-bool-conversion") || filter.is_enabled("modernize-use-auto") ||
-         filter.is_enabled("modernize-replace-auto-ptr") ||
+         filter.is_enabled("modernize-replace-auto-ptr") || filter.is_enabled("modernize-use-nullptr") ||
+         filter.is_enabled("hicpp-use-nullptr") || filter.is_enabled("readability-container-size-empty") ||
          filter.is_enabled("cppcoreguidelines-avoid-goto") || filter.is_enabled("cert-flp30-c");
 }
 
