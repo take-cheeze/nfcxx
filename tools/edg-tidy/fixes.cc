@@ -1504,41 +1504,93 @@ std::vector<size_t> member_declarations(const Source &s, size_t i) {
   return found;
 }
 
-/* The declaration in the class is in a header, which is not edited. */
-bool declared_elsewhere(const Source &s, size_t i, const std::vector<size_t> &found) {
-  return found.size() == 1 && i > 0 && s.is(i - 1, "::");
-}
-
-void member_const(const Source &s, size_t i, const Diagnostic &, Fixes &out) {
-  const auto found = member_declarations(s, i);
-  if (declared_elsewhere(s, i, found)) return;
-  for (size_t d : found) {
-    if (!s.is(d + 1, "(")) return;
-    const size_t close = s.close(d + 1);
-    if (close != npos && !s.is(close + 1, "const")) out.push_back({s.end(close), 0, " const"});
-  }
-}
-
-void member_static(const Source &s, size_t i, const Diagnostic &, Fixes &out) {
-  const auto found = member_declarations(s, i);
-  if (declared_elsewhere(s, i, found)) return;
-  for (size_t d : found) {
-    if (!s.is(d + 1, "(")) return;
-    const size_t close = s.close(d + 1);
-    if (close != npos && s.is(close + 1, "const")) {
-      size_t to = s.end(close + 1);
-      while (to < s.buf.text.size() && (s.buf.text[to] == ' ' || s.buf.text[to] == '\t')) ++to;
-      out.push_back({s.begin(close + 1), to - s.begin(close + 1), ""});
+/* The in-class declaration in the header that `hint` names, as
+   `path<TAB>line<TAB>name`; `then` edits it.  False where the hint names one
+   that is not found, so that the definition is left as it is. */
+template <class Edit>
+bool declaration_elsewhere(const Diagnostic &d, Fixes &out, Edit then) {
+  const size_t a = d.hint.find('\t'), b = a == npos ? a : d.hint.find('\t', a + 1);
+  if (b == npos) return true;
+  SourceBuffer header;
+  if (!header.load(d.hint.substr(0, a))) return false;
+  const uint32_t line = static_cast<uint32_t>(std::strtoul(d.hint.c_str() + a + 1, nullptr, 10));
+  const std::string name = d.hint.substr(b + 1);
+  const std::vector<Tok> code = code_tokens(header, true);
+  const Source h{header, code, code.size(), {}, IncludeBlock(header.path, header.text), {}};
+  size_t found = npos;
+  for (size_t j = 0; j < h.n; ++j) {
+    if (!h.is(j, name.c_str()) || !h.is(j + 1, "(") || header.offset_of(line, 1) > h.begin(j) ||
+        h.begin(j) >= header.offset_of(line + 1, 1)) {
+      continue;
     }
+    if (found != npos) return false;
+    found = j;
   }
-  /* `static` goes on the declaration inside the class. */
-  const size_t d = found.back();
+  if (found == npos || h.close(found + 1) == npos) return false;
+  const size_t first = out.size();
+  then(h, found);
+  for (size_t k = first; k < out.size(); ++k) out[k].file = header.path;
+  return true;
+}
+
+void add_const(const Source &s, size_t d, Fixes &out) {
+  const size_t close = s.close(d + 1);
+  if (close != npos && !s.is(close + 1, "const")) out.push_back({s.end(close), 0, " const"});
+}
+
+void drop_const(const Source &s, size_t d, Fixes &out) {
+  const size_t close = s.close(d + 1);
+  if (close == npos || !s.is(close + 1, "const")) return;
+  size_t to = s.end(close + 1);
+  while (to < s.buf.text.size() && (s.buf.text[to] == ' ' || s.buf.text[to] == '\t')) ++to;
+  out.push_back({s.begin(close + 1), to - s.begin(close + 1), ""});
+}
+
+/* `static` goes on the declaration inside the class. */
+void add_static(const Source &s, size_t d, Fixes &out) {
   size_t from = s.declaration_start(d);
   while (from > 1 && s.is(from - 1, "]") && s.is(from - 2, "]")) {
     while (from > 1 && !(s.is(from - 2, "[") && s.is(from - 1, "["))) --from;
     from = from > 1 ? from - 2 : 0;
   }
   if (from < s.n) out.push_back({s.begin(from), 0, "static "});
+}
+
+/* The declaration in the class is in a header. */
+bool declared_elsewhere(const Source &s, size_t i, const std::vector<size_t> &found) {
+  return found.size() == 1 && i > 0 && s.is(i - 1, "::");
+}
+
+void member_const(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
+  const auto found = member_declarations(s, i);
+  for (size_t f : found) {
+    if (!s.is(f + 1, "(")) return;
+  }
+  if (declared_elsewhere(s, i, found) &&
+      (d.hint.find('\t') == npos ||
+       !declaration_elsewhere(d, out, [&](const Source &h, size_t j) { add_const(h, j, out); }))) {
+    return;
+  }
+  for (size_t f : found) add_const(s, f, out);
+}
+
+void member_static(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
+  const auto found = member_declarations(s, i);
+  for (size_t f : found) {
+    if (!s.is(f + 1, "(")) return;
+  }
+  if (declared_elsewhere(s, i, found)) {
+    if (d.hint.find('\t') == npos || !declaration_elsewhere(d, out, [&](const Source &h, size_t j) {
+          drop_const(h, j, out);
+          add_static(h, j, out);
+        })) {
+      return;
+    }
+    for (size_t f : found) drop_const(s, f, out);
+    return;
+  }
+  for (size_t f : found) drop_const(s, f, out);
+  add_static(s, found.back(), out);
 }
 
 /* The canonical type of the number written as `text`. */

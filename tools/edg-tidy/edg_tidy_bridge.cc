@@ -4473,6 +4473,39 @@ static bool tidy_parts_may_throw(a_type_ptr t, int depth) {
   return false;
 }
 
+/* The later declarations in the file's source sequence, by the entity declared.
+   The member declarations of classes are among them. */
+static void tidy_secondary_positions(a_source_sequence_entry_ptr e,
+                                     std::unordered_map<const void *, a_source_position> &out, int depth) {
+  for (; e != NULL && depth < 8; e = e->next) {
+    if (e->entity.kind == iek_src_seq_secondary_decl) {
+      a_src_seq_secondary_decl_ptr d = (a_src_seq_secondary_decl_ptr)e->entity.ptr;
+      out.emplace(d->entity.ptr, d->decl_position);
+    } else if (e->entity.kind == iek_src_seq_sublist) {
+      tidy_secondary_positions(((a_src_seq_sublist_ptr)e->entity.ptr)->source_sequence_list, out, depth + 1);
+    }
+  }
+}
+
+/* `path<TAB>line<TAB>name` for the in-class declaration of `r` when a header has
+   it, where a fix of the definition has to follow it; else empty. */
+static std::string tidy_declaration_elsewhere(a_routine_ptr r, const char *name) {
+  static std::unordered_map<const void *, a_source_position> later;
+  static a_boolean read = FALSE;
+  if (!read) {
+    read = TRUE;
+    tidy_secondary_positions(il_header.primary_scope->source_sequence_list, later, 0);
+  }
+  const auto found = later.find(r);
+  if (name == NULL || found == later.end() || found->second.seq == 0) return std::string();
+  a_const_char *file_name = NULL, *full_name = NULL;
+  a_line_number line = 0;
+  a_boolean at_end = FALSE;
+  a_source_file_ptr sfp = conv_seq_to_file_and_line(found->second.seq, &file_name, &full_name, &line, &at_end);
+  if (sfp == NULL || sfp == il_header.primary_source_file || sfp->full_name == NULL) return std::string();
+  return std::string(sfp->full_name) + "\t" + std::to_string((unsigned long)line) + "\t" + name;
+}
+
 static void tidy_check_routine(a_routine_ptr rout, a_type_ptr owner) {
   for (const SemExtension &e : sem_extensions()) {
     if (e.routine != NULL && rout != NULL) e.routine(rout, owner);
@@ -4781,9 +4814,10 @@ static void tidy_check_routine(a_routine_ptr rout, a_type_ptr owner) {
           !is_empty_block_body(fscope->assoc_block)) {
         char msg[512];
         snprintf(msg, sizeof(msg), "method '%s' can be made static", rname);
+        const std::string elsewhere = tidy_declaration_elsewhere(rout, rname);
         push_sem_diag(EDG_SEM_CONVERT_TO_STATIC,
                       "readability-convert-member-functions-to-static",
-                      (uint32_t)line, col, msg, rname);
+                      (uint32_t)line, col, msg, elsewhere.empty() ? rname : elsewhere.c_str());
       } else if (is_nonstatic_member && g_body_uses_this && !g_body_mutates_this &&
                  !rout->is_virtual &&
                  rout->special_kind == sfk_none && rname && rname[0] &&
@@ -4792,9 +4826,10 @@ static void tidy_check_routine(a_routine_ptr rout, a_type_ptr owner) {
         /* readability-make-member-function-const */
         char msg[512];
         snprintf(msg, sizeof(msg), "method '%s' can be made const", rname);
+        const std::string elsewhere = tidy_declaration_elsewhere(rout, rname);
         push_sem_diag(EDG_SEM_MAKE_MEMBER_CONST,
                       "readability-make-member-function-const",
-                      (uint32_t)line, col, msg, rname);
+                      (uint32_t)line, col, msg, elsewhere.empty() ? rname : elsewhere.c_str());
       }
     }
   }
