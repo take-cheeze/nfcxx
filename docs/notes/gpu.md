@@ -195,13 +195,18 @@ placeholders, and each device module is registered with the runtime.
   lines, 7 GB for 410k, and ran out of 12 GB at 1.3M. Both layers have to be turned down, since the emitter inlines what
   the IR passes leave: `--ir-opt=sroa` (no inlining there) with `NFCXX_INLINE_DEPTH=1` or `0` (the emitter's depth,
   default 4), or `NFCXX_INLINE_DEVICE=0`.
-- **gpucc.** It builds unmodified with `--ir-opt=sroa NFCXX_INLINE_DEPTH=0 NFCXX_CUDA_MAX_PTX_LINES=4000000` (7 minutes
+  With the depth below its default, small callees still inline (`pathb-ptx-emit --inline-small=N`, `NFCXX_INLINE_SMALL`,
+  default 150 forms for a `__forceinline__` function and 50 for any other, 0 for none): a cut depth otherwise leaves
+  every one-line helper (`__ldg`, an accessor) a call, which costs more than its body in time and in PTX lines.
+- **gpucc.** It builds unmodified with `--ir-opt=sroa NFCXX_INLINE_DEPTH=0 NFCXX_CUDA_MAX_PTX_LINES=4000000` (5 minutes
   for the slowest of its four units, built side by side; nvcc's build takes 17) and passes its C99, kernel-features
-  and inline-asm suites on an RTX 5050. Its objects differ from the nvcc build's in three ways: floating-point literals
-  (it scales them with device `pow`, which here is correctly rounded for whole powers and in nvcc's libdevice is not:
-  `9.0e18` comes out as gcc has it here, one unit up there), two sign extensions of an `int` argument (`movslq` here,
-  `mov` there), and the undefined symbols of unused `scanf` declarations, which only the nvcc build lists. The last two
-  are not understood yet.
+  and inline-asm suites on an RTX 5050; Lua and SQLite compiled with it run as with the nvcc build. GPU time for
+  SQLite's two files: 121 ms (107 with `NFCXX_CUDA_CHECKS=0`), nvcc's build 81; before small callees were inlined, 143.
+  What differs in its objects from the nvcc build's: floating-point literals (it scales them with device `pow`, which
+  here is correctly rounded for whole powers and in nvcc's libdevice is not: `9.0e18` comes out as gcc has it here, one
+  unit up there), and `movslq` for `mov` (or the reverse) where a local in a register is stored: gpucc's register
+  promotion reads a slot's access kind in every lane while lane 0 overwrites it (`gpu_ir.cuh`), and both instructions are
+  correct. The order of string constants changes from run to run with either build.
 - **Float contraction and fast math.** The driver passes `--fmad=on`: f32 and f64 `add`, `sub` and `mul` have no
   rounding modifier, so ptxas may fuse a multiply and an add into an `fma`, as nvcc does by default (`-fmad=true`).
   `NFCXX_CUDA_FMAD=0` keeps each operation rounded (`.rn`). `NFCXX_CUDA_FAST_MATH=1` is nvcc's `-use_fast_math`

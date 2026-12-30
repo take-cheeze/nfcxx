@@ -264,6 +264,13 @@ DataDecls collect_data_decls(const std::vector<Node> &forms, ModuleSymbols *syms
         throw Refused("global " + name + ": only zero initializers are lowered");
       if (zero_form && !(as_int(at(at(init, 1), 1)) == 0 && as_int(at(at(init, 1), 2)) == size))
         throw Refused("global " + name + ": partial zero initializer");
+      // An object with initializers of its own that are all zero (the temporary of `return {0, false}`, a function object) is a
+      // constant with that value: read-only zero bytes. Only the zero form is CUDA's __shared__, which nothing zeroes: as
+      // block-shared memory such a temporary read whatever the block's last kernel left there.
+      if (!zero_form && (linkage == "static" || (linkage == "weak" && name.rfind("_ZZ", 0) == 0))) {
+        consts.set(name, Const{"b8", std::string(), align, size, size});
+        continue;
+      }
       if (linkage == "static" || (linkage == "weak" && name.rfind("_ZZ", 0) == 0)) {
         shared.set(name, Shared{size, align});
       } else {
