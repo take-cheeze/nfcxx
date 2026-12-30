@@ -1731,11 +1731,18 @@ module UopGen
         out = ["  for (int at = #{a}; at < #{b}; at += 256) {", "    const int n = #{b} - at < 256 ? #{b} - at : 256;"]
         coefs.each_with_index { |c, i| out << "    const #{number(c)} *restrict x#{i} = w#{i} + at;" unless c.axis == 2 }
         # each column's numbers are loaded once an iteration, so that what is made of them is made once
+        written = args
         args = args.map { |x| x.sub(/\Ax(\d+)\[k\]\z/, 'y\1') }
         lets = coefs.each_with_index.filter_map { |c, i| "const #{number(c)} y#{i} = x#{i}[k]; " unless c.axis == 2 }.join
+        args = args.each_with_index.map do |x, i|
+          next x unless i < loads.size && x.match?(/\A\w+\[[^\[\]]*\bk\b[^\[\]]*\]\z/)
+
+          lets += "const #{loads[i].arg.stage.type} z#{i} = #{x}; "
+          "z#{i}"
+        end
         # places that are a row as it is, or those of another read, are not copied
         ready = asks.map.with_index do |(x, body), n|
-          row = passed(x, loads, args)
+          row = passed(x, loads, written)
           next row if row
 
           m = asks.index { |_, other| other == body }
@@ -2298,10 +2305,12 @@ module UopGen
       // u[k] = a[o[k]] for k < n. nfcc's vectorizer has no gathers, and 8 lanes at a time would store 8 bytes, which the
       // loop that reads u does not get forwarded: 32 bytes are gathered and stored at once. What is gathered is the
       // aligned words that hold the bytes, so no read leaves the page of its byte.
+      // A gather's register is cleared before it: the lanes are merged into it, so it would wait for the last gather.
       static const int32_t image_order[8] __attribute__((aligned(32))) = {0, 4, 1, 5, 2, 6, 3, 7};
       #define IMAGE_GATHER(at, to) \\
         "vpaddd " #at "(%1), %%ymm5, %%ymm0\\n\\t" "vpandn %%ymm0, %%ymm4, %%ymm1\\n\\t" \\
-        "vpcmpeqd %%ymm6, %%ymm6, %%ymm6\\n\\t" "vpgatherdd %%ymm6, (%3,%%ymm1,1), " to "\\n\\t" \\
+        "vpcmpeqd %%ymm6, %%ymm6, %%ymm6\\n\\t" "vpxor " to ", " to ", " to "\\n\\t" \\
+        "vpgatherdd %%ymm6, (%3,%%ymm1,1), " to "\\n\\t" \\
         "vpand %%ymm4, %%ymm0, %%ymm0\\n\\t" "vpslld $3, %%ymm0, %%ymm0\\n\\t" \\
         "vpsrlvd %%ymm0, " to ", " to "\\n\\t" "vpand %%ymm7, " to ", " to "\\n\\t"
       static void image_take(uint8_t *u, const uint8_t *a, const int32_t *o, int n) {
@@ -2343,7 +2352,7 @@ module UopGen
           const int32_t *at = o;
           long left = k;
           __asm__ volatile("1:\\n\\t" "vmovdqu (%1), %%ymm0\\n\\t" "vpcmpeqd %%ymm1, %%ymm1, %%ymm1\\n\\t"
-                           "vpgatherdd %%ymm1, (%3,%%ymm0,4), %%ymm2\\n\\t" "vmovdqu %%ymm2, (%0)\\n\\t"
+                           "vpxor %%ymm2, %%ymm2, %%ymm2\\n\\t" "vpgatherdd %%ymm1, (%3,%%ymm0,4), %%ymm2\\n\\t" "vmovdqu %%ymm2, (%0)\\n\\t"
                            "addq $32, %0\\n\\t" "addq $32, %1\\n\\t" "subq $8, %2\\n\\t" "jnz 1b\\n\\t" "vzeroupper"
                            : "+r"(to), "+r"(at), "+r"(left) : "r"(from) : "memory", "cc", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5",
                              "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15");

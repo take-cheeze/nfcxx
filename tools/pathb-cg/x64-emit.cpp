@@ -278,6 +278,9 @@ struct X64Emit : Emit {
       case VShufb: t("\tvpshufb "), src(i, i.b, z), comma(), r(i.a, z); break;
       case VGather: {   // (its mask, which it clears, in the moves' own register: xmm15, on Windows xmm5)
         const int mask = XMM0 + (win ? 5 : 15) + 1;
+        // (the lanes are merged into the destination, which the processor waits for though all are read: a gather after
+        // one in the same register, of the iteration before, would wait for it. So the register is cleared first)
+        t("\tvpxor "), r(i.d, 16), comma(), r(i.d, 16), comma(), r(i.d, 16), nl();
         t("\tvpcmpeqd "), r(mask, z), comma(), r(mask, z), comma(), r(mask, z), nl();
         t("\tvpgatherdd "), r(mask, z), comma(), t("("), r(i.b, 8), comma(), r(i.a, z), t(",4)"), comma(), r(i.d, z);
         return nl();
@@ -914,7 +917,7 @@ struct X64Emit : Emit {
       case MCmov: return n + 3 + rex;
       case MFmov: return n + 4 + rex;
       case MCvt: case MSqrt: case MRound: return n + 7 + rex;
-      case MVec: return n + (i.cc == VGather ? 11 : 5) + prefix;
+      case MVec: return n + (i.cc == VGather ? 16 : 5) + prefix;
       default: return 0;
     }
   }
