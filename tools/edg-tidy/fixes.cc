@@ -1345,6 +1345,59 @@ void boost_ranges(const Source &s, size_t i, const Diagnostic &, Fixes &out) {
   out.push_back({s.begin(i + 4), s.end(second - 1) - s.begin(i + 4), range});
 }
 
+/* `v.push_back(T(a, b))` -> `v.emplace_back(a, b)`, `{a, b}` and make_pair alike. */
+void use_emplace(const Source &s, size_t i, const Diagnostic &, Fixes &out) {
+  if (!s.is(i + 1, "(")) return;
+  const size_t close = s.close(i + 1);
+  if (close == npos || close < i + 3) return;
+  const std::string &name = s.text(i);
+  const std::string emplace = name == "push"         ? "emplace"
+                              : name == "push_back"  ? "emplace_back"
+                              : name == "push_front" ? "emplace_front"
+                                                     : name;
+  /* The temporary the argument spells: `open` is where its own arguments start. */
+  size_t open = i + 2;
+  while (s.word(open) || s.is(open, "::")) {
+    if (s.is(open + 1, "<") && s.angle(open + 1) != npos) open = s.angle(open + 1);
+    ++open;
+  }
+  const bool built = (s.is(open, "(") || s.is(open, "{")) && s.close(open) == close - 1 &&
+                     !(open > i + 2 && (s.is(open - 1, "move") || s.is(open - 1, "forward")));
+  /* `(x)` is no temporary. */
+  if (!built || (open == i + 2 && !s.is(open, "{"))) {
+    if (name != emplace) out.push_back({s.begin(i), s.t[i].len, emplace});
+    return;
+  }
+  /* A list inside has no type to forward, and `T{...}` may be an aggregate. */
+  for (size_t j = open + 1; j + 1 < close; ++j) {
+    if (s.is(j, "{") && (s.is(j - 1, "{") || s.is(j - 1, ",") || s.is(j - 1, "("))) return;
+  }
+  if (open > i + 2) {
+    /* `make(x)` calls a function, and `T{x}` keeps the braces an aggregate
+       needs: as far as this file says. */
+    size_t last = open - 1;
+    if (s.is(last, ">") || s.is(last, ">>")) {
+      while (last > i + 2 && !s.is(last, "<")) --last;
+      --last;
+    }
+    const std::string &callee = s.text(last);
+    bool constructor = false, function = false;
+    for (size_t k = 1; k + 1 < s.n; ++k) {
+      if (!s.is(k, callee.c_str()) || !s.is(k + 1, "(")) continue;
+      constructor |= s.is(k - 1, "explicit") || s.is(k - 1, "{") || s.is(k - 1, ";") || s.is(k - 1, ":") ||
+                     s.is(k - 1, "}");
+      function |= (s.word(k - 1) && !s.is(k - 1, "return") && !s.is(k - 1, "explicit")) || s.is(k - 1, "&") ||
+                  s.is(k - 1, "*") || s.is(k - 1, ">");
+    }
+    if (s.is(open, "{") ? !constructor : function) {
+      if (name != emplace) out.push_back({s.begin(i), s.t[i].len, emplace});
+      return;
+    }
+  }
+  out.push_back({s.begin(i), s.end(open) - s.begin(i), emplace + "("});
+  out.push_back({s.begin(close - 1), s.end(close - 1) - s.begin(close - 1), ""});
+}
+
 struct Rule {
   const char *check;
   void (*make)(const Source &, size_t, const Diagnostic &, Fixes &);
@@ -1375,6 +1428,7 @@ const Rule rules[] = {
     {"readability-qualified-auto", qualified_auto},
     {"readability-simplify-boolean-expr", simplify_boolean},
     {"boost-use-ranges", boost_ranges},
+    {"modernize-use-emplace", use_emplace},
     {"readability-redundant-lambda-parameter-list", lambda_parameters},
     {"readability-static-definition-in-anonymous-namespace", anonymous_static},
     {"cppcoreguidelines-pro-type-static-cast-downcast", dynamic_downcast},

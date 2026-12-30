@@ -815,3 +815,29 @@ bool b = boost::algorithm::any_of(v, [](int l) { return l > 0; });
 int t = boost::accumulate(v, 0);
 SRC
 )"
+
+# --fix of use-emplace: the temporary's arguments are forwarded.
+cat > "$TMP/tokfix_emplace.cc" <<'SRC'
+#include <string>
+#include <utility>
+#include <vector>
+struct T { int a, b; T(int a, int b) : a(a), b(b) {} };
+int make(int);
+void f(std::vector<T> &v, std::vector<std::pair<int, int>> &p, std::vector<std::string> &s) {
+  v.push_back(T(1, 2));
+  v.push_back({3, 4});
+  v.push_back(T{5, 6});
+  p.push_back(std::make_pair(1, 2));
+  s.push_back("abc");
+}
+SRC
+cp "$TMP/tokfix_emplace.cc" "$TMP/tokfix_emplace_fixed.cc"
+"$BIN" --semantic --fix --checks='-*,modernize-use-emplace' "$TMP/tokfix_emplace_fixed.cc" -- -std=c++17 >/dev/null 2>&1 || true
+assert_eq "emplace forwards the arguments" "$(diff "$TMP/tokfix_emplace.cc" "$TMP/tokfix_emplace_fixed.cc" | sed -n 's/^> //p')" "$(cat <<'SRC'
+  v.emplace_back(1, 2);
+  v.emplace_back(3, 4);
+  v.emplace_back(5, 6);
+  p.emplace_back(1, 2);
+  s.emplace_back("abc");
+SRC
+)"
