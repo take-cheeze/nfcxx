@@ -7247,7 +7247,12 @@ std::string emit_vargs_getidx(Ctx &c, Shared &sh, const mrb::Irep &irep, const m
 // before it; `taken` on the jump edge of the JMP, JMPIF, JMPNOT or JMPNIL at pc. Empty when the irep is not handled.
 struct LiveClears {
   std::map<std::size_t, std::vector<unsigned>> fall, taken;
+  // FRAME_DEAD: by pc, the registers that are dead before the instruction and that an instruction right before it (on any
+  // way to it) read or wrote: what nothing reads until it is written again, so the code generator need not store it
+  std::map<std::size_t, std::vector<unsigned>> dead;
 };
+// --no-frame-dead: no (own "frame") and no (dead ...) statements (FRAME_DEAD)
+bool g_frame_dead = true;
 
 // Where the nil stores go. Liveness (backward) gives the dead registers at each pc; a forward pass tracks the registers that
 // may hold an object (held: written by an instruction whose ptr is set, or a MOVE of such a register, and not cleared
@@ -7425,6 +7430,19 @@ LiveClears live_clears(const mrb::Irep &irep, const std::vector<mrb::Insn> &insn
         }
       }
       loops.push_back(std::move(body));
+    }
+  }
+  if (g_frame_dead) {
+    for (std::size_t i = 0; i < n; ++i) {
+      std::vector<unsigned> regs;
+      for (std::size_t p : pred[i]) {
+        for (const std::vector<unsigned> *v : {&uses[p].use, &uses[p].def}) {
+          for (unsigned r : *v) {
+            if (r < N && clearable[r] && !live[i][r] && std::find(regs.begin(), regs.end(), r) == regs.end()) regs.push_back(r);
+          }
+        }
+      }
+      if (!regs.empty()) out.dead[insns[i].pc] = std::move(regs);
     }
   }
   std::vector<long> inner(n + 1, -1);

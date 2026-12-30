@@ -92,7 +92,7 @@ struct Ins {
   uint8_t cc = 0;        // Cmp
   uint8_t acls = W;      // the class of the arguments, where it is not cls
   uint8_t size = 0;      // bytes of a load, store or extension; Alloc: the alignment
-  bool sign = false;     // Blit: as Arg::parts
+  bool sign = false;     // Blit: as Arg::parts; Store: a marker (the IL's `dead`): nothing reads the memory before its next store, and Opt::delay drops this one
   Ref to = 0, a = 0, b = 0;
   int32_t aux = 0;       // Call: Fn::calls, Blit: the size
   int32_t loc = 0;       // the source line (Fn::locs), or 0
@@ -213,6 +213,7 @@ struct Fn {
   int file = 0;                  // the number of its source file
   bool leaf = true;
   std::vector<Ref> again;        // temporaries with more than one definition (until make_ssa)
+  std::vector<Ref> own;          // allocs whose memory is read and written, between two calls, only through addresses made from them here (the IL's `own`)
 
   bool isnum(Ref r) const { return r < 0 && con[~r].sym < 0; }
   int64_t num(Ref r) const { return con[~r].v; }

@@ -736,7 +736,7 @@ struct Fn {
       call(c, nullptr);
     } else if (h == "fence") {
       line("nfc_threadfence(T);");
-    } else if (h == "loc" || h == "likely" || h == "unlikely" || h == "unreachable" || h == "bounds" || h == "nonnull" || h == "barrier" || h == "decl" || h == "scope-end") {
+    } else if (h == "loc" || h == "likely" || h == "unlikely" || h == "own" || h == "dead" || h == "unreachable" || h == "bounds" || h == "nonnull" || h == "barrier" || h == "decl" || h == "scope-end") {
     } else {
       throw Refused("statement " + (h.empty() ? form_text(s) : h));
     }

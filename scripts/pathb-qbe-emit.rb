@@ -3332,6 +3332,24 @@ def s_hint(fn, x)
   fn.emit("rare")
 end
 
+# (own "SLOT"): the slot's memory is read and written, between two calls, only through addresses made from the slot in this
+# function (what a callee does with an address it was given is the call's). tools/pathb-cg lets the stores to it wait for
+# what may read them (the IL's `own`).
+def s_own(fn, x)
+  raise BadIR, "own form" if x.length != 2
+  q, = fn.slots[pstr(x[1])]
+  raise BadIR, "own of #{pstr(x[1])}, which is no slot" if q.nil?
+  fn.emit("own #{q}") if fn.rare_blocks?
+end
+
+# (dead ADDR BYTES VALUE): the BYTES (1, 2, 4 or 8) at ADDR are read by nothing until they are stored again, and may hold the
+# integer VALUE or anything that was stored there before (the IL's `dead`).
+def s_dead(fn, x)
+  raise BadIR, "dead form" if x.length != 4 || ![1, 2, 4, 8].include?(as_int(x[2]))
+  addr = fn.opnd(x[1])
+  fn.emit("dead #{addr.t}, #{as_int(x[2])}, #{as_int(x[3])}") if fn.rare_blocks?
+end
+
 # (barrier): a compiler barrier, from an empty asm statement with a "memory" clobber. A call of an empty function
 # defined in the module (QBE cannot look into a call, and keeps calls in order, see vhelper): accesses of escaped
 # memory do not move across it. It has no operands, so it does not make any stack slot escape.
@@ -3359,6 +3377,7 @@ STMT = {
   "eh-state-outer" => ->(fn, x) { s_eh_inline(fn, x) }, "eh-resume-outer" => ->(fn, x) { s_eh_resume_outer(fn, x) },
   "return" => ->(fn, x) { s_return(fn, x) }, "unreachable" => ->(fn, x) { s_unreachable(fn, x) },
   "loc" => ->(fn, x) { s_loc(fn, x) }, "likely" => ->(fn, x) { s_hint(fn, x) }, "unlikely" => ->(fn, x) { s_hint(fn, x) },
+  "own" => ->(fn, x) { s_own(fn, x) }, "dead" => ->(fn, x) { s_dead(fn, x) },
   "barrier" => ->(fn, x) { s_barrier(fn, x) }, "trap" => ->(fn, x) { s_trap(fn, x) }, "fence" => ->(fn, x) { s_fence(fn, x) },
   "decl" => ->(fn, x) { s_decl(fn, x) }, "scope-end" => ->(fn, x) { s_scope_end(fn, x) },
   "rref-arg" => ->(fn, x) { s_rref_arg(fn, x) },

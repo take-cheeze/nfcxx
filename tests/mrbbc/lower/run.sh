@@ -1362,6 +1362,23 @@ if [ "$BACKEND" = qbe ] && [ "$VALUE" = 8 ] && [ "$TARGET" = host ] && { [ -z "$
   fi
 fi
 
+# FRAME_DEAD: frame_dead.rb's functions say that their frame is their own and where its registers die; --no-frame-dead says
+# neither, and a function with a rescue (a catch table: with_rescue) says neither in any case.
+if [ "$VALUE" = 8 ] && [ "$TARGET" = host ] && { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ frame_dead == $MRBBC_LOWER_ONLY ]]; }; then
+  mrbc -o "$work/fd_frame_dead.rite" "$dir/frame_dead.rb" > /dev/null 2>&1
+  fd_count() { "$work/lower" --value="$VALUE" ${2:-} "$work/fd_frame_dead.rite" 2> /dev/null | grep -c "$1"; }
+  own=$(fd_count '^  (own "frame")$')
+  dead=$(fd_count '^  (dead %[0-9]* 8 4)$')
+  off=$(fd_count '^  (own \|^  (dead ' --no-frame-dead)
+  # (the functions with a rescue, which call mrbbc_rescue_match)
+  resc=$("$work/lower" --value="$VALUE" "$work/fd_frame_dead.rite" 2> /dev/null |
+    awk '/^\(function / { if (t) bad += n; n = 0; t = 0 } /^  \(own |^  \(dead / { n++ } /mrbbc_rescue_match/ { t = 1; r++ } END { if (t) bad += n; print r ? bad + 0 : "no rescue" }')
+  if [ "$own" -lt 6 ] || [ "$dead" -lt 20 ] || [ "$off" != 0 ] || [ "$resc" != 0 ]; then
+    echo "FAIL frame_dead: $own functions with (own \"frame\") (6 or more expected), $dead (dead ...) statements (20 or more expected), $off of either with --no-frame-dead (0 expected), $resc of either in functions with a rescue (0 expected)"
+    fail=1
+  fi
+fi
+
 # FAST_ENTRY: fast_entry.rb's small methods start with the fast code (a label "feN" each); --no-fast-entry has none.
 # fast_entry_open_ops.rb, which defines & and |, has it for the methods without them only; fast_entry_calls.rb has functions of
 # fast code that other fast code calls (mrb_mN_fe); fast_entry_writes.rb's methods that write have an undo log; and in

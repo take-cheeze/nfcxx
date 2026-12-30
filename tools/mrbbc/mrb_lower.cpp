@@ -1194,6 +1194,11 @@ struct Ctx {
   std::map<unsigned, std::string> spec_leave;
   std::set<unsigned> spec_boxed;
   std::ostringstream body;
+  // FRAME_DEAD: the instruction whose label was written last and where the body ended then, and the instructions that
+  // wrote nothing behind their label (their code is the next one's: a fused pair)
+  std::size_t dead_idx = SIZE_MAX;
+  std::streamoff dead_pos = -1;
+  std::set<std::size_t> dead_silent;
   std::vector<std::pair<std::string, std::size_t>> slots;
   // slots of the function that the collector does not read, by name and size (iter_inline's disp, pblk's block records)
   std::vector<std::pair<std::string, std::size_t>> raw_slots;
@@ -6789,6 +6794,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_rc_counts = options.rc_counts;
   g_rc_heap = options.rc_counts || options.rc_heap_counts;
   g_live_roots = options.live_roots;
+  g_frame_dead = options.frame_dead;
   g_ver_loops = options.ver_loops;
   g_ver_regions = options.ver_regions;
   g_shared_dispatch = options.shared_dispatch;
@@ -8045,6 +8051,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_rc_counts = options.rc_counts;
   g_rc_heap = options.rc_counts || options.rc_heap_counts;
   g_live_roots = options.live_roots;
+  g_frame_dead = options.frame_dead;
   g_ver_loops = options.ver_loops;
   g_ver_regions = options.ver_regions;
   g_shared_dispatch = options.shared_dispatch;

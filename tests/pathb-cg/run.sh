@@ -527,6 +527,161 @@ if "$cg" -o "$work/partial.s" "$work/partial.il" && cc -o "$work/partial" "$work
   echo "ok partial loads and rare blocks"
 else echo "FAIL partial loads and rare blocks"; fail=1; fi
 
+# the stores to a slot that is the function's own between calls (`own`) wait for what reads them (Opt::delay): one that only a
+# rare block reads is made there, one that a marker (`dead`) follows is not made where the slot holds an older value, and
+# they are made before a call, a read of a part, an access through a pointer of unknown offset and a loop
+cat > "$work/delay.il" <<'EOF'
+export function l $ds(l %c, l %v) {
+@start
+	%s =l alloc8 16
+	own %s
+	storel %v, %s
+	jnz %c, @slow, @fast
+@slow
+	rare
+	%r =l call $dl_get(l %s)
+	ret %r
+@fast
+	ret 1
+}
+export function l $dd(l %c, l %v) {
+@start
+	%s =l alloc8 16
+	own %s
+	storel 7, %s
+	%k =l call $dl_get(l %s)
+	jnz %c, @n, @z
+@n
+	storel %v, %s
+	dead %s, 8, 4
+	%r =l call $dl_get(l %s)
+	ret %r
+@z
+	ret %k
+}
+export function l $dn(l %c, l %v) {
+@start
+	%s =l alloc8 16
+	own %s
+	jnz %c, @n, @z
+@n
+	storel %v, %s
+	dead %s, 8, 4
+	%r =l call $dl_get(l %s)
+	ret %r
+@z
+	ret 0
+}
+export function l $dk(l %v) {
+@start
+	%s =l alloc8 16
+	own %s
+	storel %v, %s
+	%r =l call $dl_get(l %s)
+	storel 3, %s
+	ret %r
+}
+export function l $dov(l %c, l %v) {
+@start
+	%s =l alloc8 16
+	own %s
+	storel %v, %s
+	jnz %c, @a, @b
+@a
+	%p =l add %s, 4
+	%h =w loadw %p
+	%r =l extuw %h
+	ret %r
+@b
+	ret 0
+}
+export function l $dp(l %i, l %c) {
+@start
+	%s =l alloc8 16
+	own %s
+	storel 5, %s
+	%q =l add %s, 8
+	storel 6, %q
+	%p =l add %s, %i
+	jnz %c, @w, @r
+@w
+	storel 9, %p
+	%a =l call $dl_get(l %s)
+	%b =l call $dl_get(l %q)
+	%m =l mul %a, 10
+	%t =l add %m, %b
+	ret %t
+@r
+	%x =l loadl %p
+	ret %x
+}
+export function l $dl(l %n) {
+@start
+	%s =l alloc8 16
+	own %s
+	storel 0, %s
+	jmp @loop
+@loop
+	%i =l phi @start 0, @loop %j
+	%x =l loadl %s
+	%y =l add %x, %i
+	storel %y, %s
+	%j =l add %i, 1
+	%g =w csltl %j, %n
+	jnz %g, @loop, @out
+@out
+	%r =l call $dl_get(l %s)
+	ret %r
+}
+export function l $dj(l %c, l %v, l %g) {
+@start
+	%s =l alloc8 16
+	own %s
+	storel 4, %s
+	jnz %c, @a, @b
+@a
+	storel %v, %s
+	jmp @j
+@b
+	rare
+	call $dl_set(l %s)
+	jmp @j
+@j
+	%x =l loadl %s
+	jnz %g, @u, @w
+@u
+	rare
+	%r =l call $dl_get(l %s)
+	%t =l add %r, %x
+	ret %t
+@w
+	ret %x
+}
+EOF
+cat > "$work/delay.c" <<'EOF'
+long dl_get(long *p) { return *p; }
+void dl_set(long *p) { *p = 77; }
+long ds(long, long), dd(long, long), dn(long, long), dk(long), dov(long, long), dp(long, long), dl(long), dj(long, long, long);
+int main(void) {
+  if (ds(1, 30) != 30 || ds(0, 30) != 1) return 1;
+  if (dd(1, 30) != 7 || dd(0, 30) != 7) return 2;   /* (the marker: no store is made, and the slot holds what it was filled with) */
+  if (dn(1, 30) != 30 || dn(0, 30) != 0) return 3;   /* (nothing was stored there before: the marker does not count) */
+  if (dk(30) != 30) return 4;
+  if (dov(1, 0x500000007) != 5 || dov(0, 9) != 0) return 5;
+  if (dp(0, 1) != 96 || dp(8, 1) != 59 || dp(0, 0) != 5 || dp(8, 0) != 6) return 6;
+  if (dl(5) != 10) return 7;
+  if (dj(1, 30, 0) != 30 || dj(0, 30, 0) != 77 || dj(1, 30, 1) != 60 || dj(0, 30, 1) != 154) return 8;
+  return 0;
+}
+EOF
+if "$cg" -o "$work/delay.s" "$work/delay.il" && cc -o "$work/delay" "$work/delay.c" "$work/delay.s" && "$work/delay" &&
+   [ "$(awk '/^ds:/ { f = 1 } /^dd:/ { f = 0 } f && /ret$/ { r++ } f && !r && /, -[0-9]+\(%rbp\)$/ { n++ } f && r && /, -[0-9]+\(%rbp\)$/ { a++ } END { print n + 0, a + 0 }' "$work/delay.s")" = "0 1" ] &&
+   [ "$(awk '/^dj:/ { f = 1 } f && /ret$/ { r++ } f && !r && /, -[0-9]+\(%rbp\)$/ { n++ } END { print n + 0 }' "$work/delay.s")" = 0 ]; then
+  echo "ok delayed stores"
+else echo "FAIL delayed stores"; fail=1; fi
+if printf 'export function w $f(l %%p) {\n@start\n\town 5\n\tret 0\n}\n' > "$work/own.il" && ! "$cg" -o /dev/null "$work/own.il" 2> /dev/null; then echo "ok own of a constant is refused"
+else echo "FAIL own of a constant"; fail=1; fi
+
 # a loop's test that is read again behind the loop (rotate_ivsr, opt.cpp): the search of a list that asks at its end whether it found something
 # (jump threading takes the && of its condition away, which leaves the test of the pointer alone in the loop's head)
 cat > "$work/rotuse.il" <<'EOF'

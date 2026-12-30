@@ -48,6 +48,12 @@ function has no loops, and SLP (`straight`) bails out before `count_uses` when n
 1. `parse.cpp`: the IL, one definition after another, a function as instructions over numbered temporaries. The classes of the operands are checked at the function's end. A `dbgloc` is no instruction: it becomes an attribute of the
    instructions after it, so `-g` cannot change the code. Neither is `rare`, which pathb-cg adds to the IL: a line of a block that says the
    block is rarely run, as one that ends in a trap is. Such a block goes behind the function's others and no value is kept in a register for it.
+   Two more lines are promises of who made the IL (mrbbc's lowering, for a function's frame of registers). `own %s` says of the
+   `alloc` %s that between two calls its memory is read and written only through addresses that are made from %s in this function
+   (a callee may read and write all of it, and so may the collector it runs; no pointer that is loaded from memory points there).
+   `dead %p, N, V` says that the N bytes (1, 2, 4 or 8) at %p are read by nothing before they are stored again, and that they
+   may hold the integer V (0 when it is left out) or any value that was stored there before. It is a store of V that no pass
+   counts on: it hides no earlier store and gives no later load its value.
 2. `opt.cpp`: reachable blocks, dominators, loops; SSA form for temporaries with several definitions; value numbering with
    simplifications; divisions by constants; jump threading (`jumpthread`: redirects unconditional predecessors through side-effect-free `jnz` blocks whose incoming phi or integer comparison is known along the edge, updating successor phis while preserving SSA dominance and natural loops; one way of a conditional branch is redirected like an unconditional one, and where the phi is not a constant but the
    predecessor's own value, the predecessor branches on that value itself); what a loop computes from values made before it goes before it (`hoist`: sums, products,
@@ -160,6 +166,25 @@ conditional moves. Only instructions that touch no memory and call nothing may f
 another store to the same bytes follows on every way on, with no load that may read them, no call and no return between,
 goes (`overwritten`): the lowering of a dynamic language writes each step of a chain to the same register of its frame.
 A back edge ends that search. (A volatile store is a call, and stays.)
+
+The stores to an `own` alloc wait (`Opt::delay`, after `overwritten`). A store to a known offset of it is taken from its
+place and made where something may read it: before a call or another instruction that is not pure, before a load that
+overlaps it (a load of all of it takes its value, and nothing is made), before a store that writes a part of it, before an
+access through an address of the alloc whose offset is not known (addresses are followed through copies, additions and
+phis; one that a call returned may be of any own alloc), and on the edge into a block that not all ways reach with the same
+store waiting, such as a loop's head. It is never made where the place is dead first: another store writes all of it, the
+function returns, or a `dead` marker follows. Where the ways to a block leave different values waiting, the value is a phi;
+a way that leaves none may be a rarely run one that goes nowhere else, which then reads the place at its end. A store is
+only taken from its place when every place it would be made at is in a rarely run block or right before a call of
+another block (the way with the call pays for it, and no way makes the store more often than before); the others stay,
+since a value that waits in a register across the function's hot code costs more than its store. So a register of a
+frame that only a slow way's call reads is stored on the slow way.
+A marker is dropped with what waits for its place only where the place holds a value that was stored: behind a call
+that follows a store to it, which the pass makes before the call at the latest, or behind the first store to it on each
+way, which then stays in its place. The collector of a callee that looks at the whole frame so finds a value the register
+had, if not its last. Other markers are taken out and change nothing. Functions with landing pads are left alone.
+On optcarrot's frames (mrbbc, 180 frames) this takes 1.5% of the instructions (44.13M to 43.48M a frame); most of a hot
+block's stores stay, as their value is read where ways meet that are not marked rare.
 
 A volatile store is a call in the IL, a volatile load an operation of its own (`vload...`, `Vload`): it is made once, in its place, also when
 nothing uses it, no other instruction takes it as its memory operand, and what is known of the memory ends at it, so a loop that waits for

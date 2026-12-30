@@ -390,6 +390,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
     if (c.elem_pc != SIZE_MAX ? in.pc != c.elem_pc : oc.elem_pc != SIZE_MAX)
       throw Refused("refused: internal: a packed record's read was not lowered as one");
     c.pc = in.pc;
+    if (here == nullptr && oc.dead_idx != SIZE_MAX && static_cast<std::streamoff>(oc.body.tellp()) == oc.dead_pos) oc.dead_silent.insert(oc.dead_idx);
     c.line("");
     flt_switch(c);
     // Live roots: the fall-through from the instruction before clears the registers that die here (live_clears). Not
@@ -408,6 +409,24 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
       emit_ver_guard(c, *vl, insns[vl->copy].pc, flags);
     }
     c.body << "  (label " << lbl(in.pc) << ")\n";
+    // FRAME_DEAD: the registers that died on every way here (LiveClears::dead), under the conditions of the nil stores.
+    // Not the registers of the instructions right before this one that wrote no code: this one's code does theirs (a fused
+    // pair: an ARRAY whose elements the ADD behind it appends), and reads them.
+    if (auto dv = live_nil.dead.find(in.pc); dv != live_nil.dead.end() && here == nullptr && idx >= lit_run_end &&
+                                             idx >= def_run_end && elided_pc != in.pc && fused_pc != in.pc) {
+      std::set<unsigned> held;
+      bool all = false;
+      for (std::size_t j = idx; j-- > 0 && oc.dead_silent.count(j) != 0;) {
+        const RegUse u = reg_use(insns[j]);
+        all = all || u.all;
+        held.insert(u.use.begin(), u.use.end());
+        held.insert(u.def.begin(), u.def.end());
+      }
+      for (unsigned r : dv->second) {
+        if (!all && held.count(r) == 0) c.line("(dead " + c.reg(r) + " 8 " + num(word_of_tag(kTagNil)) + ")");
+      }
+    }
+    if (here == nullptr) oc.dead_idx = idx, oc.dead_pos = static_cast<std::streamoff>(oc.body.tellp());
     // MRBBC_LOWER_LENIENT: a refused instruction is replaced by a run-time NotImplementedError naming the refusal (the IR of the
     // refused instruction is cut back to this mark), so the code that never runs does not stop the build
     const std::streamoff lenient_mark = g_report == nullptr && lenient_mode() ? static_cast<std::streamoff>(c.body.tellp()) : -1;
@@ -6314,7 +6333,13 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     const auto it = tyf[idx].find(r);
     return it == tyf[idx].end() ? static_cast<int>(kTyNone) : it->second;
   };
-  const LiveClears live_nil = g_report != nullptr ? LiveClears{} : live_clears(irep, insns, c.heap || !iter_blocks.empty());
+  // FRAME_DEAD: the frame is a slot of this function that nothing else addresses between two calls (the 8-byte layout)
+  const bool own_frame = g_frame_dead && g_value_bytes == 8 && g_pointer_bytes == 8 && !c.heap && !c.frame_in_gcf && irep.catches.empty();
+  const LiveClears live_nil = [&] {
+    LiveClears lc = g_report != nullptr ? LiveClears{} : live_clears(irep, insns, c.heap || !iter_blocks.empty());
+    if (!own_frame) lc.dead.clear();
+    return lc;
+  }();
   std::size_t fused_pc = SIZE_MAX;  // the JMPIF or JMPNOT that tests fused_var instead of its register
   std::string fused_var;
   const Ctx *fused_ctx = nullptr;
@@ -7636,6 +7661,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     }
   }
   if (kind == Kind::Method) fn << kMethodCount;
+  if (own_frame && !c.heap && !c.frame_in_gcf && regions.empty()) fn << "  (own \"frame\")\n";
   fn << body << ")\n";
   sh.functions += fn.str();
 

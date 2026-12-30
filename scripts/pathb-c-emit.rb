@@ -1140,6 +1140,10 @@ class CEmit
       end
     when "likely", "unlikely"
       # (a hint about what follows it, which the C compiler is left to find out)
+    when "own"
+      # (what tools/pathb-cg may do with the stores to a slot: nothing C can say)
+    when "dead"
+      out << "#{ind}(void)#{pointer(s[1])};"   # (the address may have no other use)
     else
       raise Refused, "statement (#{s[0]} ...)"
     end

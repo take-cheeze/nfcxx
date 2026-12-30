@@ -1942,6 +1942,7 @@ struct Builder {
       open.clear();
       return;
     }
+    if (h == "own" || h == "dead") return;   // (what a code generator may do with a slot's stores: nothing to run)
     if (h == "likely" || h == "unlikely") return;   // (a hint about the statements behind it: nothing to run)
     fail("unsupported statement (" + h + ")");
   }
