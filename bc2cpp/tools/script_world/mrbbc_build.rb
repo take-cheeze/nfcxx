@@ -179,8 +179,15 @@ module ScriptWorldMrbbcBuild
       emit = native ? [native] : [ruby_env.merge(record_env), *ruby, *record, emitter]
       c_file = File.join(dir, 'program.c')
       File.binwrite(c_backend ? c_file : ssa, capture(*emit, ir))
-      asm = File.join(dir, 'program.s')
-      File.binwrite(asm, capture(codegen, ssa)) unless c_backend
+      if !c_backend
+        if ENV['QBE'].to_s.empty?
+          asm = File.join(dir, 'program.o')
+          capture(codegen, '--obj', '-o', asm, ssa)
+        else
+          asm = File.join(dir, 'program.s')
+          File.binwrite(asm, capture(codegen, ssa))
+        end
+      end
       runtime = File.join(root, 'tests/mrbbc/runtime')
       exe = File.join(dir, target)
       status_flag = return_status ? ['-DMRBBC_RETURN_STATUS=1'] : []
