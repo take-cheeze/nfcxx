@@ -79,6 +79,8 @@ void usage(FILE *f) {
         "  -R           with -V: say which loops are vectorized, and why the others are not\n"
         "  -M           fmin, fmax and sqrt are the C library's; -Me: and nothing reads errno\n"
         "  -z           optimize for code size\n"
+        "  -f           each function in a section of its own (ELF)\n"
+        "  -B           no endbr64 at the start of a function\n"
         "  -j N         worker threads for large inputs (default: auto, up to 8)\n"
         "  -m16         i386 code for real mode\n"
         "  -n           no floating-point registers in integer code\n", f);
@@ -294,6 +296,8 @@ int main(int argc, char **argv) {
     else if (a == "-F") m.opt.assoc = true;
     else if (a == "-M" || a == "-Me") m.opt.math = true, m.opt.noerrno = m.opt.noerrno || a.size() > 2;
     else if (a == "-z") m.opt.optsize = true;
+    else if (a == "-f") m.opt.fnsec = true;
+    else if (a == "-B") m.opt.nocet = true;
     else if (a == "-R") m.opt.report = true;
     else if (a == "-C") ;   // (no cost model for QBE's vectorizer)
     else if (a == "-n") m.opt.nofp = true;
