@@ -832,7 +832,10 @@ elsif ENV["PATHB_IR"].to_s.empty?
       FileUtils.mv(omp_ir, ir)
     end
     if File.size?(vec_list)
-      vec_obj, vec_why = PathbVecHelpers.build(vec_list, tmp, csky == 1 ? "#{csky_prefix}g++" : rv32 ? "#{PathbRv32.prefix}g++" : mingw == 1 ? "x86_64-w64-mingw32-g++" : "c++")
+      # (for another machine's Linux, PATHB_QBE_TARGET, its GNU C++: the helpers are that machine's code)
+      vec_cross = qbe_target == HostSys.qbe_target ? nil : { "arm64" => "aarch64-linux-gnu-g++", "rv64" => "riscv64-linux-gnu-g++" }[qbe_target]
+      vec_cxx = csky == 1 ? "#{csky_prefix}g++" : rv32 ? "#{PathbRv32.prefix}g++" : mingw == 1 ? "x86_64-w64-mingw32-g++" : vec_cross || "c++"
+      vec_obj, vec_why = PathbVecHelpers.build(vec_list, tmp, vec_cxx)
       if vec_why
         warn("pathb-cc: #{src}: #{vec_why}")
         unless keep.empty?
