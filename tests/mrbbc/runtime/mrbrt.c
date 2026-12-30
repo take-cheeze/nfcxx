@@ -23421,7 +23421,7 @@ static int plain_program_object(const MV *v) {
 #if METH_CACHE_PRUNE
   {
     /* (a class's answer is good for one method epoch, which every include and prepend ends) */
-    static struct { const MClass *cls; unsigned long epoch; int plain; } memo[256];
+    static RT_TLS struct { const MClass *cls; unsigned long epoch; int plain; } memo[256]; /* (each thread its own) */
     const MClass *c = obj_of(v)->cls;
     const size_t at = lookup_slot(c, NULL, 256);
     if (memo[at].cls != c || memo[at].epoch != meth_epoch) {
