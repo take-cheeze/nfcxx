@@ -681,6 +681,9 @@ struct Shared {
   // an attr_* of an explicit receiver (a singleton class value's, `singleton_class.attr_accessor :x`, or a class's) defines a
   // run-time accessor on a class the lowering cannot name: any scope may have one
   bool dyn_any_scope = false;
+  // dyn_any_scope for another reason than an attr_* of self in a method: one of another receiver, by a computed send, a
+  // Struct's members known at run time, a program's own attr_* (RUNTIME_ACCESSORS refuses these)
+  bool dyn_other_scope = false;
   std::set<const mrb::Irep *> dyn_attr_ireps;  // the bodies and blocks with an attr_* of names known at run time (dyn_attr_site)
   bool dyn_attr_send = false;  // a computed send may name attr_reader, attr_writer or attr_accessor (attr_send_site)
   std::set<std::string> shadow;
@@ -1620,8 +1623,10 @@ struct TypeFlow {
   // may be when every load of it is a literal ("" alone: any name), and the methods one of them may select
   std::map<std::pair<const mrb::Irep *, std::size_t>, std::set<std::string>> send_sites;
   std::set<int> sent;
-  // RUNTIME_READERS: the classes whose bodies define readers of names known at run time (flow_dyn_readers)
+  // RUNTIME_READERS: the classes whose bodies define readers of names known at run time (flow_dyn_readers), and
+  // whether writers too (RUNTIME_WRITERS)
   std::set<int> dyn_classes;
+  bool dyn_writers = false;
   // IVAR_SET: the classes whose methods store an instance variable of a computed name in self (instance_variable_set)
   std::set<int> ivar_any;
   std::map<int, int> ret;                                      // a method number -> its result's kind
@@ -5996,7 +6001,7 @@ bool own_attr_call(const Shared &sh) {
 void own_attr_prepare(Shared &sh) {
   if (!own_attr_call(sh)) return;
   sh.acc_owners.clear();
-  sh.dyn_any_scope = true;
+  sh.dyn_any_scope = sh.dyn_other_scope = true;
   for (int *id : {&sh.dyn_reader, &sh.dyn_writer}) {
     if (*id >= 0) continue;
     *id = next_method_id(sh);

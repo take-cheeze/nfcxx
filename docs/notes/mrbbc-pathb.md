@@ -1706,9 +1706,17 @@ number, a boolean, nil, a class or a module itself, or an instance of a class ap
 - no variable of such a class counts as set by `initialize` (INIT_HELPERS): the reader may be the method a call in an
   `initialize` runs.
 
-The variables keep their kinds (a reader stores nothing). A writer made at run time (`attr_writer`, `attr_accessor`), a
-reader made in a method, a module, a `class <<` body, on a receiver other than self or by a computed send, and
-`define_method` still turn type flow off. With the classes known, the flow takes a send to an Array or a Hash of a literal
+The variables keep their kinds (a reader stores nothing). A site in a `def self.name` of such a class's body (or in a
+`class << self` def) counts as one of the class's: self there is the class or a subclass, never a singleton class.
+
+`RUNTIME_WRITERS`: with an `attr_writer` or `attr_accessor` among those sites, the classes also get stores of no known
+kind: no variable of theirs has a kind (`g_flow.ivar_any`, as IVAR_SET's computed name in self), a call of a `name=`
+with one argument on a receiver that may reach one gives anything, and an Array given to such a call is out of the flow.
+
+An accessor made in a module's body or method, in a `class <<` body, in another object's method, on a receiver other
+than self or by a computed send, a Struct of members known at run time, a program's own `attr_*` and `define_method`
+still turn type flow off (`Shared::dyn_other_scope`): self there may be a singleton class or any class, and the calls on
+classes and `new` would lose their facts too. With the classes known, the flow takes a send to an Array or a Hash of a literal
 as the builtin's (`arrs_core_name`), as in a program without such readers; the lowering of that send is not changed.
 
 A `require` turns type flow off unless the build says that every file one names is compiled in (`--closed-requires`,

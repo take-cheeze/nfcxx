@@ -2087,10 +2087,11 @@ fi
 # - instance_variable_set of a literal name: that variable has no kind; of a computed name in self: no variable of self's
 #   classes has one (H, a subclass's method; not a class apart). Of a computed name in another receiver, of a class
 #   variable's name, and remove_instance_variable: no type flow.
-# - attr_reader of names known at run time in a class's body: a call with no argument on that class's instances (and its
-#   subclasses' and superclasses') gives anything, and their variables may be nil (the reader may be the method an
-#   initialize calls); another class's calls keep their kinds. A writer, and a reader made in a method, a module, a
-#   `class <<` body or on another receiver: no type flow.
+# - attr_reader of names known at run time in a class's body or in a `def self.` of it: a call with no argument on that
+#   class's instances (and its subclasses' and superclasses') gives anything, and their variables may be nil (the reader
+#   may be the method an initialize calls); another class's calls keep their kinds. With a writer (attr_writer,
+#   attr_accessor) the variables of those classes have no kind either. An accessor made in a module, a `class <<` body,
+#   another object's method or on another receiver: no type flow.
 # - method(:[]=): type flow stays on; method(:each) turns it off.
 # - ALIAS_BY_NAME: an alias of a method of the program's leaves type flow on. An alias (or alias_method) of send, of another
 #   name the flow reads where it is spelled (instance_variable_set, instance_eval, define_method, method, new, require,
@@ -2140,9 +2141,15 @@ remove|none|none|none|def via = remove_instance_variable(:@p)
 reader|none|none|instx:Pt|[:a].each { |n| attr_reader n }
 reader_sub|none|none|instx:Pt|def via = 1; end; class S < H; [:a].each { |n| attr_reader n }
 reader_apart|instx:Pt|instx:Pt|instx:Pt|def via = 1; end; class Q; [:a].each { |n| attr_reader n }
-writer|none|none|none|[:a].each { |n| attr_writer n }
-accessor|none|none|none|[:a].each { |n| attr_accessor n }
-reader_method|none|none|none|def self.mk(n) = attr_reader(n)
+writer|none|none|instx:Pt|[:a].each { |n| attr_writer n }
+accessor|none|none|instx:Pt|[:a].each { |n| attr_accessor n }
+reader_method|none|none|instx:Pt|def self.mk(n) = attr_reader(n)
+reader_method_block|none|none|instx:Pt|def self.mk(a) = a.each { |n| attr_reader n }
+writer_method|none|none|instx:Pt|def self.mk(n) = attr_accessor(n)
+writer_apart|instx:Pt|instx:Pt|instx:Pt|def via = 1; end; class Q; [:a].each { |n| attr_writer n }
+reader_obj_method|none|none|none|def via = 1; end; K = Class.new; def K.mk(n) = attr_reader(n); class Q
+reader_module_method|none|none|none|def via = 1; end; module M; def self.mk(n) = attr_reader(n)
+reader_instance_method|none|none|none|def mk(n) = self.class.attr_reader(n)
 reader_module|none|none|none|def via = 1; end; module M; [:a].each { |n| attr_reader n }
 reader_singleton|none|none|none|class << self; [:a].each { |n| attr_reader n }; end
 reader_other|none|none|none|def self.mk(k, n) = k.attr_reader(n)
