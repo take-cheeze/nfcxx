@@ -40,4 +40,12 @@ if "$root/scripts/stdpar-build.rb" --fallback refuse_global.cpp -o "$out/fallbac
    grep -q "on the host: .*hits" "$out/fallback.log" && NFCXX_STDPAR_TRACE=1 timeout 120 "$out/fallback" 2> "$out/trace2" &&
    grep -q "stdpar: host" "$out/trace2"; then echo "ok stdpar fallback"
 else echo "FAIL stdpar fallback: $(tail -3 "$out/fallback.log")"; fail=1; fi
+# stdexec's bulk on nfcxx_stdexec::device_scheduler (lib/stdpar/nfcxx_stdexec.hpp), with NFCXX_STDEXEC_INCLUDE=stdexec's include directory
+if [ -n "${NFCXX_STDEXEC_INCLUDE:-}" ]; then
+  if "$root/scripts/stdpar-build.rb" -std=c++20 -I"$NFCXX_STDEXEC_INCLUDE" exec.cpp -o "$out/exec" > "$out/exec.log" 2>&1; then
+    got=$(NFCXX_STDPAR_TRACE=1 timeout 120 "$out/exec" 2> "$out/trace3")
+    if [ "$got" = "stdpar exec: 0 wrong" ]; then echo "ok stdpar stdexec ($(grep -c "stdpar: gpu" "$out/trace3") loops on the GPU, $(grep -c "stdpar: host" "$out/trace3") on the host)"
+    else echo "FAIL stdpar stdexec: $got"; fail=1; fi
+  else grep -v '^$' "$out/exec.log" | tail -5; echo "FAIL stdpar stdexec build"; fail=1; fi
+else echo "SKIP: stdpar stdexec: needs NFCXX_STDEXEC_INCLUDE"; fi
 exit $fail

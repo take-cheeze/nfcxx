@@ -258,6 +258,7 @@ until args.empty?
   end
 end
 abort "usage: scripts/stdpar-build.rb [-I dir] [-D mac] [-c] prog.cpp -o prog" unless src && out
+front << "-I#{ROOT}/lib/stdpar"   # nfcxx_stdexec.hpp, the scheduler for stdexec
 abort "stdpar-build: --target is nvidia, cpu or hexagon" unless ["", "nvidia", "cpu", "hexagon"].include?(target)
 target = nil if ["", "nvidia"].include?(target)
 front << "-D__NFCXX_STDPAR_CPU__" if target   # both passes: the host's launches go through the processor's runtime

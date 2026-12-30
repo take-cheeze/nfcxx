@@ -92,6 +92,30 @@ for the first and 0.4 ms for the third. From a PC, a launch costs about 13 ms on
 
 Tests: `tests/cuda/cpu/run.sh` and `tests/cuda/hexagon/run.sh` run `tests/cuda/stdpar/algo.cpp` and `mirror.cpp` for their target.
 
+## stdexec
+
+`lib/stdpar/nfcxx_stdexec.hpp` has `nfcxx_stdexec::device_scheduler`, a scheduler for stdexec (the reference implementation of
+`std::execution`'s senders; not in this repository, C++20). The build is the same (`scripts/stdpar-build.rb -std=c++20
+-I stdexec/include`, any target), and the device is the build's.
+
+```cpp
+nfcxx_stdexec::device_scheduler dev;
+auto work = stdexec::schedule(dev) | stdexec::bulk(stdexec::par_unseq, n, [x, y, a](std::size_t i) { y[i] += a * x[i]; });
+stdexec::sync_wait(std::move(work));
+```
+
+- `schedule()` completes at once on the thread that starts the work. The scheduler's domain rewrites a `bulk`, `bulk_chunked` or
+  `bulk_unchunked` that completes on it into the loop of a `par_unseq` algorithm: one kernel over the indices, launched and waited
+  for when the work before it has completed. So the rules above hold: the function is copied as bytes, and what the device cannot
+  take or reach runs on the host. `starts_on(dev, ...)`, `continues_on(dev)` and `when_all` of such work behave as stdexec defines.
+- A bulk stays a loop of the host when its policy is `seq`, when its shape is no integer, and when the work before it sends
+  values: the function takes those by reference, and they are the host's objects.
+- Nothing runs at the same time as the host here: a launch waits. Two pieces of work under `when_all` run one after the other.
+
+Test: `tests/cuda/stdpar/exec.cpp`, in the three suites when `NFCXX_STDEXEC_INCLUDE` names stdexec's include directory (checked
+with stdexec at its commit 0a7b8ba; the customization uses names of its implementation, `__forward_like` and the policy's
+`__get`, which may move).
+
 ## Not done
 
 - A compiler driver option in `nfcxx` itself (`scripts/stdpar-cxx` stands in for it).

@@ -87,9 +87,14 @@ run "lanes.cu: the DSP's vector operations are the host's" env NFCXX_CUDA_NATIVE
 # std::execution::par_unseq (scripts/stdpar-build.rb --target=hexagon, docs/notes/stdpar.md): the algorithms' results, and what
 # the host and the device see of each other's writes. Loops must have run on the DSP, and with NFCXX_STDPAR=0 all on the host.
 sp=$root/tests/cuda/stdpar
-for t in algo mirror; do "$root/scripts/stdpar-build.rb" --target=hexagon "$sp/$t.cpp" -o "$out/stdpar_$t" > "$out/log.stdpar_$t" 2>&1 & done
+# (exec.cpp: the same through stdexec's bulk on nfcxx_stdexec::device_scheduler, with NFCXX_STDEXEC_INCLUDE=stdexec's include directory)
+tests="algo mirror"
+[ -n "${NFCXX_STDEXEC_INCLUDE:-}" ] && tests="$tests exec" || echo "SKIP: stdpar exec.cpp: needs NFCXX_STDEXEC_INCLUDE"
+for t in $tests; do
+  "$root/scripts/stdpar-build.rb" --target=hexagon $([ $t = exec ] && echo "-std=c++20 -I$NFCXX_STDEXEC_INCLUDE") "$sp/$t.cpp" -o "$out/stdpar_$t" > "$out/log.stdpar_$t" 2>&1 &
+done
 wait
-for t in algo mirror; do
+for t in $tests; do
   if [ -x "$out/stdpar_$t" ]; then
     got=$(NFCXX_STDPAR_TRACE=1 timeout 120 "$out/stdpar_$t" 2> "$out/trace"); s=$?
     [ $s = 0 ] && [ "$got" = "stdpar $t: 0 wrong" ] && grep -q "stdpar: device" "$out/trace" && echo "ok   stdpar $t.cpp on the DSP ($(grep -c 'stdpar: device' "$out/trace") loops, $(grep -c 'stdpar: host' "$out/trace") on the host)" ||
