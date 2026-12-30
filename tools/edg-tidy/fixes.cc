@@ -1888,6 +1888,140 @@ void reserved_name(const Source &s, size_t, const Diagnostic &d, Fixes &out) {
   out.insert(out.end(), renamed.begin(), renamed.end());
 }
 
+/* `#include <name>` once, unless the file has it. */
+void include(const Source &s, const char *name, Fixes &out) {
+  if (s.block.has(name) || !s.includes.insert(name).second) return;
+  const auto at = s.block.inserted(name);
+  out.push_back({at.first, 0, at.second});
+}
+
+/* `fopen(p, "r")` with the close-on-exec mode. */
+void cloexec_mode(const Source &s, size_t i, const Diagnostic &, Fixes &out) {
+  if (s.t[i].kind != EDG_TOK_STRING) return;
+  const std::string &mode = s.text(i);
+  if (mode.size() < 2 || mode.back() != '"') return;
+  out.push_back({s.begin(i), mode.size(), mode.substr(0, mode.size() - 1) + "e\""});
+}
+
+/* The finding is just past the flags. */
+void cloexec_flag(const Source &s, size_t i, const Diagnostic &, Fixes &out) {
+  if (s.is(i, ",") || s.is(i, ")")) out.push_back({s.begin(i), 0, " | O_CLOEXEC"});
+}
+
+void cloexec_pipe(const Source &s, size_t i, const Diagnostic &, Fixes &out) {
+  if (!s.is(i, "pipe") || !s.is(i + 1, "(")) return;
+  const size_t c = s.close(i + 1);
+  if (c == npos || c == i + 2) return;
+  out.push_back({s.begin(i), s.end(c) - s.begin(i), "pipe2(" + s.slice(i + 2, c - 1) + ", O_CLOEXEC)"});
+}
+
+void string_compare(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
+  if (d.message.find("without explicitly comparing") == npos) return;
+  size_t open = i;
+  while (open < s.n && open < i + 3 && !s.is(open, "(")) ++open;
+  const size_t c = s.is(open, "(") ? s.close(open) : npos;
+  if (c == npos) return;
+  if (i > 0 && s.is(i - 1, "!")) {
+    out.push_back({s.begin(i - 1), 1, ""});
+    out.push_back({s.end(c), 0, " == 0"});
+  } else {
+    out.push_back({s.end(c), 0, " != 0"});
+  }
+}
+
+/* A declaration of its own that only repeats an earlier one. */
+void redundant_declaration(const Source &s, size_t i, const Diagnostic &, Fixes &out) {
+  const size_t from = s.declaration_start(i);
+  if (from >= s.n || (from > 0 && !(s.is(from - 1, ";") || s.is(from - 1, "{") || s.is(from - 1, "}")))) return;
+  int depth = 0;
+  for (size_t k = from; k < s.n; ++k) {
+    if (s.is(k, "(") || s.is(k, "[") || s.is(k, "<")) ++depth;
+    else if (s.is(k, ")") || s.is(k, "]") || s.is(k, ">")) --depth;
+    else if (s.is(k, ">>")) depth -= 2;
+    else if (s.is(k, "{") || (depth == 0 && s.is(k, ","))) return;
+    else if (s.is(k, ";")) {
+      out.push_back({s.begin(from), s.end(k) - s.begin(from), ""});
+      return;
+    }
+  }
+}
+
+/* The variable at `i` handed on for the last time. */
+void use_std_move(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
+  const auto q = quoted(d.message);
+  if (q.empty() || !s.is(i, q[0].c_str()) || s.is(i + 1, ".") || s.is(i + 1, "->") || s.is(i + 1, "[") ||
+      s.is(i + 1, "(")) {
+    return;
+  }
+  out.push_back({s.begin(i), s.t[i].len, "std::move(" + s.text(i) + ")"});
+}
+
+/* `unique_ptr<T> p(new T(args))` and `p.reset(new T(args))`. */
+void make_unique(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
+  if (d.message.find("make_unique") == npos) return;
+  /* The finding is at `reset`, or at the declared name. */
+  const bool reset = i > 0 && s.is(i, "reset") && s.is(i - 1, ".");
+  const size_t open = i + 1;
+  if (!s.is(open, "(") || !s.is(open + 1, "new")) return;
+  const size_t end = s.close(open);
+  /* The type `new` makes: a name, with its template arguments. */
+  size_t k = open + 2;
+  while (k < s.n && (s.word(k) || s.is(k, "::"))) {
+    ++k;
+    if (s.is(k, "<")) {
+      const size_t c = s.angle(k);
+      if (c == npos) return;
+      k = c + 1;
+    }
+  }
+  if (end == npos || k == open + 2 || !(k == end || (s.is(k, "(") && s.close(k) == end - 1))) return;
+  const std::string type = s.slice(open + 2, k - 1);
+  if (!reset) {
+    /* The pointer's own type has to be the one made. */
+    if (!(i > 2 && s.is(i - 1, ">"))) return;
+    size_t less = i - 2;
+    for (int depth = 1; less > 0; --less) {
+      if (s.is(less, ">")) ++depth;
+      else if (s.is(less, "<") && --depth == 0) break;
+    }
+    if (less == 0 || !s.is(less - 1, "unique_ptr") || s.slice(less + 1, i - 2) != type) return;
+  }
+  const std::string made = "std::make_unique<" + type + ">";
+  if (reset) {
+    out.push_back({s.begin(i - 1), s.end(i) - s.begin(i - 1), " = " + made});
+  } else {
+    out.push_back({s.begin(i), s.t[i].len, s.text(i) + " = " + made});
+  }
+  if (k == end || k + 1 == s.close(k)) {
+    /* `new T` and `new T()` leave nothing between the parentheses. */
+    out.push_back({s.begin(open + 1), s.end(end - 1) - s.begin(open + 1), ""});
+  } else {
+    out.push_back({s.begin(open + 1), s.end(k) - s.begin(open + 1), ""});
+    out.push_back({s.begin(end - 1), s.t[end - 1].len, ""});
+  }
+  include(s, "<memory>", out);
+}
+
+/* `} else if` after a branch that leaves: the `else` goes. */
+void else_after_return(const Source &s, size_t i, const Diagnostic &, Fixes &out) {
+  if (!s.is(i, "else") || !s.is(i + 1, "if") || i == 0 || !s.is(i - 1, "}")) return;
+  /* A condition may declare a name the later branches use. */
+  int depth = 0;
+  for (size_t k = i; k-- > 0;) {
+    if (s.is(k, "}")) {
+      ++depth;
+    } else if (s.is(k, "{")) {
+      if (depth-- == 0) break;
+    } else if (depth == 0 && s.is(k, "if") && s.is(k + 1, "(")) {
+      const size_t c = s.close(k + 1);
+      for (size_t j = k + 2; c != npos && j < c; ++j) {
+        if (s.is(j, "=") || s.is(j, ";") || s.is(j, "{") || (s.word(j) && s.word(j + 1))) return;
+      }
+    }
+  }
+  out.push_back({s.begin(i), s.begin(i + 1) - s.begin(i), ""});
+}
+
 struct Rule {
   const char *check;
   void (*make)(const Source &, size_t, const Diagnostic &, Fixes &);
@@ -1929,6 +2063,14 @@ const Rule rules[] = {
     {"modernize-use-scoped-lock", scoped_lock},
     {"modernize-concat-nested-namespaces", concat_namespace},
     {"bugprone-reserved-identifier", reserved_name},
+    {"android-cloexec-fopen", cloexec_mode},
+    {"android-cloexec-open", cloexec_flag},
+    {"android-cloexec-pipe", cloexec_pipe},
+    {"bugprone-suspicious-string-compare", string_compare},
+    {"readability-redundant-declaration", redundant_declaration},
+    {"performance-use-std-move", use_std_move},
+    {"modernize-make-unique", make_unique},
+    {"readability-else-after-return", else_after_return},
     {"readability-use-std-min-max", std_min_max},
     {"performance-inefficient-vector-operation", reserve_vector},
     {"readability-redundant-nested-if", merge_nested_if},
