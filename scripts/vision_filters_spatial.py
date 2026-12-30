@@ -195,7 +195,7 @@ def _deblock(g, planes, a):
                 out = g.where("Equal", i, t, after[t], out)
             composed.append(out)
         after, step = composed, step * 2
-    edge = [min(range(len(across)), key=lambda k: abs(across[k] - x)) for x in range(v.w)]  # the edge a column may be at
+    edge = [min(max((x + reach) // block - 1, 0), len(across) - 1) for x in range(v.w)]  # the edge a column may be at
     made = given(g.pick(after[0], 3, edge))
     lower = _stack(g, [made[r] for r in range(reach)])
     lower_at = _columns(g, lower, across, a)
