@@ -584,3 +584,195 @@ options4_case "so.cc cert-arr39-c WarnOnSizeOfPointer: 'true'" cert-arr39-c so.c
 41:19: suspicious 'sizeof' by 'sizeof' multiplication [cert-arr39-c]
 42:7: suspicious usage of 'sizeof(sizeof(...))' [cert-arr39-c]
 XEOF
+cat > "$TMP/options4/ex.cc" <<'XEOF'
+namespace n { struct E {}; struct F : E {}; }
+struct G {};
+void thrower() { throw n::F(); }
+void undecl();
+void opaque_noexcept() noexcept;
+struct S {
+  ~S() { throw 1; }
+  S() {}
+  S(S &&) { throw G(); }
+  S &operator=(S &&) { thrower(); return *this; }
+};
+void swap(S &, S &) { throw 2; }
+void iter_move(int) { throw 2.0; }
+void mine(int) { throw 'c'; }
+void a() noexcept { throw n::E(); }
+void b() noexcept { thrower(); }
+void c() noexcept { throw G(); }
+void d() noexcept { undecl(); }
+void e() noexcept { thrower(); throw 3; }
+void g() throw() { opaque_noexcept(); }
+int main() { throw 4; }
+XEOF
+options4_case "ex.cc bugprone-exception-escape " bugprone-exception-escape ex.cc "-std=c++14 -w" '{CheckOptions: {}}' <<'XEOF'
+10:6: an exception may be thrown in function 'operator=' which should not throw exceptions [bugprone-exception-escape]
+12:6: an exception may be thrown in function 'swap' which should not throw exceptions [bugprone-exception-escape]
+13:6: an exception may be thrown in function 'iter_move' which should not throw exceptions [bugprone-exception-escape]
+15:6: an exception may be thrown in function 'a' which should not throw exceptions [bugprone-exception-escape]
+16:6: an exception may be thrown in function 'b' which should not throw exceptions [bugprone-exception-escape]
+17:6: an exception may be thrown in function 'c' which should not throw exceptions [bugprone-exception-escape]
+19:6: an exception may be thrown in function 'e' which should not throw exceptions [bugprone-exception-escape]
+21:5: an exception may be thrown in function 'main' which should not throw exceptions [bugprone-exception-escape]
+7:3: an exception may be thrown in function '~S' which should not throw exceptions [bugprone-exception-escape]
+9:3: an exception may be thrown in function 'S' which should not throw exceptions [bugprone-exception-escape]
+XEOF
+options4_case "ex.cc bugprone-exception-escape CheckDestructors: false" bugprone-exception-escape ex.cc "-std=c++14 -w" '{CheckOptions: {bugprone-exception-escape.CheckDestructors: false}}' <<'XEOF'
+10:6: an exception may be thrown in function 'operator=' which should not throw exceptions [bugprone-exception-escape]
+12:6: an exception may be thrown in function 'swap' which should not throw exceptions [bugprone-exception-escape]
+13:6: an exception may be thrown in function 'iter_move' which should not throw exceptions [bugprone-exception-escape]
+15:6: an exception may be thrown in function 'a' which should not throw exceptions [bugprone-exception-escape]
+16:6: an exception may be thrown in function 'b' which should not throw exceptions [bugprone-exception-escape]
+17:6: an exception may be thrown in function 'c' which should not throw exceptions [bugprone-exception-escape]
+19:6: an exception may be thrown in function 'e' which should not throw exceptions [bugprone-exception-escape]
+21:5: an exception may be thrown in function 'main' which should not throw exceptions [bugprone-exception-escape]
+7:3: an exception may be thrown in function '~S' which should not throw exceptions [bugprone-exception-escape]
+9:3: an exception may be thrown in function 'S' which should not throw exceptions [bugprone-exception-escape]
+XEOF
+options4_case "ex.cc bugprone-exception-escape CheckMain: false" bugprone-exception-escape ex.cc "-std=c++14 -w" '{CheckOptions: {bugprone-exception-escape.CheckMain: false}}' <<'XEOF'
+10:6: an exception may be thrown in function 'operator=' which should not throw exceptions [bugprone-exception-escape]
+12:6: an exception may be thrown in function 'swap' which should not throw exceptions [bugprone-exception-escape]
+13:6: an exception may be thrown in function 'iter_move' which should not throw exceptions [bugprone-exception-escape]
+15:6: an exception may be thrown in function 'a' which should not throw exceptions [bugprone-exception-escape]
+16:6: an exception may be thrown in function 'b' which should not throw exceptions [bugprone-exception-escape]
+17:6: an exception may be thrown in function 'c' which should not throw exceptions [bugprone-exception-escape]
+19:6: an exception may be thrown in function 'e' which should not throw exceptions [bugprone-exception-escape]
+7:3: an exception may be thrown in function '~S' which should not throw exceptions [bugprone-exception-escape]
+9:3: an exception may be thrown in function 'S' which should not throw exceptions [bugprone-exception-escape]
+XEOF
+options4_case "ex.cc bugprone-exception-escape CheckMoveMemberFunctions: false" bugprone-exception-escape ex.cc "-std=c++14 -w" '{CheckOptions: {bugprone-exception-escape.CheckMoveMemberFunctions: false}}' <<'XEOF'
+12:6: an exception may be thrown in function 'swap' which should not throw exceptions [bugprone-exception-escape]
+13:6: an exception may be thrown in function 'iter_move' which should not throw exceptions [bugprone-exception-escape]
+15:6: an exception may be thrown in function 'a' which should not throw exceptions [bugprone-exception-escape]
+16:6: an exception may be thrown in function 'b' which should not throw exceptions [bugprone-exception-escape]
+17:6: an exception may be thrown in function 'c' which should not throw exceptions [bugprone-exception-escape]
+19:6: an exception may be thrown in function 'e' which should not throw exceptions [bugprone-exception-escape]
+21:5: an exception may be thrown in function 'main' which should not throw exceptions [bugprone-exception-escape]
+7:3: an exception may be thrown in function '~S' which should not throw exceptions [bugprone-exception-escape]
+XEOF
+options4_case "ex.cc bugprone-exception-escape CheckNothrowFunctions: false" bugprone-exception-escape ex.cc "-std=c++14 -w" '{CheckOptions: {bugprone-exception-escape.CheckNothrowFunctions: false}}' <<'XEOF'
+10:6: an exception may be thrown in function 'operator=' which should not throw exceptions [bugprone-exception-escape]
+12:6: an exception may be thrown in function 'swap' which should not throw exceptions [bugprone-exception-escape]
+13:6: an exception may be thrown in function 'iter_move' which should not throw exceptions [bugprone-exception-escape]
+21:5: an exception may be thrown in function 'main' which should not throw exceptions [bugprone-exception-escape]
+7:3: an exception may be thrown in function '~S' which should not throw exceptions [bugprone-exception-escape]
+9:3: an exception may be thrown in function 'S' which should not throw exceptions [bugprone-exception-escape]
+XEOF
+options4_case "ex.cc bugprone-exception-escape CheckedSwapFunctions: 'mine'" bugprone-exception-escape ex.cc "-std=c++14 -w" '{CheckOptions: {bugprone-exception-escape.CheckedSwapFunctions: "mine"}}' <<'XEOF'
+10:6: an exception may be thrown in function 'operator=' which should not throw exceptions [bugprone-exception-escape]
+14:6: an exception may be thrown in function 'mine' which should not throw exceptions [bugprone-exception-escape]
+15:6: an exception may be thrown in function 'a' which should not throw exceptions [bugprone-exception-escape]
+16:6: an exception may be thrown in function 'b' which should not throw exceptions [bugprone-exception-escape]
+17:6: an exception may be thrown in function 'c' which should not throw exceptions [bugprone-exception-escape]
+19:6: an exception may be thrown in function 'e' which should not throw exceptions [bugprone-exception-escape]
+21:5: an exception may be thrown in function 'main' which should not throw exceptions [bugprone-exception-escape]
+7:3: an exception may be thrown in function '~S' which should not throw exceptions [bugprone-exception-escape]
+9:3: an exception may be thrown in function 'S' which should not throw exceptions [bugprone-exception-escape]
+XEOF
+options4_case "ex.cc bugprone-exception-escape FunctionsThatShouldNotThrow: 'mine'" bugprone-exception-escape ex.cc "-std=c++14 -w" '{CheckOptions: {bugprone-exception-escape.FunctionsThatShouldNotThrow: "mine"}}' <<'XEOF'
+10:6: an exception may be thrown in function 'operator=' which should not throw exceptions [bugprone-exception-escape]
+12:6: an exception may be thrown in function 'swap' which should not throw exceptions [bugprone-exception-escape]
+13:6: an exception may be thrown in function 'iter_move' which should not throw exceptions [bugprone-exception-escape]
+14:6: an exception may be thrown in function 'mine' which should not throw exceptions [bugprone-exception-escape]
+15:6: an exception may be thrown in function 'a' which should not throw exceptions [bugprone-exception-escape]
+16:6: an exception may be thrown in function 'b' which should not throw exceptions [bugprone-exception-escape]
+17:6: an exception may be thrown in function 'c' which should not throw exceptions [bugprone-exception-escape]
+19:6: an exception may be thrown in function 'e' which should not throw exceptions [bugprone-exception-escape]
+21:5: an exception may be thrown in function 'main' which should not throw exceptions [bugprone-exception-escape]
+7:3: an exception may be thrown in function '~S' which should not throw exceptions [bugprone-exception-escape]
+9:3: an exception may be thrown in function 'S' which should not throw exceptions [bugprone-exception-escape]
+XEOF
+options4_case "ex.cc bugprone-exception-escape IgnoredExceptions: 'F'" bugprone-exception-escape ex.cc "-std=c++14 -w" '{CheckOptions: {bugprone-exception-escape.IgnoredExceptions: "F"}}' <<'XEOF'
+12:6: an exception may be thrown in function 'swap' which should not throw exceptions [bugprone-exception-escape]
+13:6: an exception may be thrown in function 'iter_move' which should not throw exceptions [bugprone-exception-escape]
+15:6: an exception may be thrown in function 'a' which should not throw exceptions [bugprone-exception-escape]
+17:6: an exception may be thrown in function 'c' which should not throw exceptions [bugprone-exception-escape]
+19:6: an exception may be thrown in function 'e' which should not throw exceptions [bugprone-exception-escape]
+21:5: an exception may be thrown in function 'main' which should not throw exceptions [bugprone-exception-escape]
+7:3: an exception may be thrown in function '~S' which should not throw exceptions [bugprone-exception-escape]
+9:3: an exception may be thrown in function 'S' which should not throw exceptions [bugprone-exception-escape]
+XEOF
+options4_case "ex.cc bugprone-exception-escape IgnoredExceptions: 'G,int'" bugprone-exception-escape ex.cc "-std=c++14 -w" '{CheckOptions: {bugprone-exception-escape.IgnoredExceptions: "G,int"}}' <<'XEOF'
+10:6: an exception may be thrown in function 'operator=' which should not throw exceptions [bugprone-exception-escape]
+12:6: an exception may be thrown in function 'swap' which should not throw exceptions [bugprone-exception-escape]
+13:6: an exception may be thrown in function 'iter_move' which should not throw exceptions [bugprone-exception-escape]
+15:6: an exception may be thrown in function 'a' which should not throw exceptions [bugprone-exception-escape]
+16:6: an exception may be thrown in function 'b' which should not throw exceptions [bugprone-exception-escape]
+19:6: an exception may be thrown in function 'e' which should not throw exceptions [bugprone-exception-escape]
+21:5: an exception may be thrown in function 'main' which should not throw exceptions [bugprone-exception-escape]
+7:3: an exception may be thrown in function '~S' which should not throw exceptions [bugprone-exception-escape]
+XEOF
+options4_case "ex.cc bugprone-exception-escape TreatFunctionsWithoutSpecificationAsThrowing: OnlyUndefined" bugprone-exception-escape ex.cc "-std=c++14 -w" '{CheckOptions: {bugprone-exception-escape.TreatFunctionsWithoutSpecificationAsThrowing: OnlyUndefined}}' <<'XEOF'
+10:6: an exception may be thrown in function 'operator=' which should not throw exceptions [bugprone-exception-escape]
+12:6: an exception may be thrown in function 'swap' which should not throw exceptions [bugprone-exception-escape]
+13:6: an exception may be thrown in function 'iter_move' which should not throw exceptions [bugprone-exception-escape]
+15:6: an exception may be thrown in function 'a' which should not throw exceptions [bugprone-exception-escape]
+16:6: an exception may be thrown in function 'b' which should not throw exceptions [bugprone-exception-escape]
+17:6: an exception may be thrown in function 'c' which should not throw exceptions [bugprone-exception-escape]
+18:6: an exception may be thrown in function 'd' which should not throw exceptions [bugprone-exception-escape]
+19:6: an exception may be thrown in function 'e' which should not throw exceptions [bugprone-exception-escape]
+21:5: an exception may be thrown in function 'main' which should not throw exceptions [bugprone-exception-escape]
+7:3: an exception may be thrown in function '~S' which should not throw exceptions [bugprone-exception-escape]
+9:3: an exception may be thrown in function 'S' which should not throw exceptions [bugprone-exception-escape]
+XEOF
+cat > "$TMP/options4/ex2.cc" <<'XEOF'
+namespace n { struct E {}; void named() { throw E(); } void other() noexcept(false) { throw 1; } }
+struct Base {}; struct Der : Base {};
+void quiet() {}
+void h() noexcept { quiet(); }
+void i() noexcept { throw Der(); }
+struct M { void named() { throw 2; } };
+void swap(int &, int &) noexcept(false) { throw 1; }
+void iter_swap(int *, int *) noexcept(false) {}
+void mine() noexcept(false) {}
+struct T { ~T() noexcept(false) { throw 1; } T(T &&) noexcept(false) {} };
+void u() noexcept { quiet(); n::other(); }
+XEOF
+options4_case "ex2.cc bugprone-exception-escape FunctionsThatShouldNotThrow: 'named'" bugprone-exception-escape ex2.cc "-std=c++14 -w" '{CheckOptions: {bugprone-exception-escape.FunctionsThatShouldNotThrow: "named"}}' <<'XEOF'
+11:6: an exception may be thrown in function 'u' which should not throw exceptions [bugprone-exception-escape]
+1:33: an exception may be thrown in function 'named' which should not throw exceptions [bugprone-exception-escape]
+5:6: an exception may be thrown in function 'i' which should not throw exceptions [bugprone-exception-escape]
+6:17: an exception may be thrown in function 'named' which should not throw exceptions [bugprone-exception-escape]
+XEOF
+options4_case "ex2.cc bugprone-exception-escape IgnoredExceptions: 'Base'" bugprone-exception-escape ex2.cc "-std=c++14 -w" '{CheckOptions: {bugprone-exception-escape.IgnoredExceptions: "Base"}}' <<'XEOF'
+11:6: an exception may be thrown in function 'u' which should not throw exceptions [bugprone-exception-escape]
+5:6: an exception may be thrown in function 'i' which should not throw exceptions [bugprone-exception-escape]
+XEOF
+options4_case "ex2.cc bugprone-exception-escape TreatFunctionsWithoutSpecificationAsThrowing: All" bugprone-exception-escape ex2.cc "-std=c++14 -w" '{CheckOptions: {bugprone-exception-escape.TreatFunctionsWithoutSpecificationAsThrowing: All}}' <<'XEOF'
+11:6: an exception may be thrown in function 'u' which should not throw exceptions [bugprone-exception-escape]
+4:6: an exception may be thrown in function 'h' which should not throw exceptions [bugprone-exception-escape]
+5:6: an exception may be thrown in function 'i' which should not throw exceptions [bugprone-exception-escape]
+XEOF
+options4_case "ex2.cc bugprone-unsafe-to-allow-exceptions " bugprone-unsafe-to-allow-exceptions ex2.cc "-std=c++14 -w" '{CheckOptions: {}}' <<'XEOF'
+10:12: function '~T' should not throw exceptions but it is still marked as potentially throwing [bugprone-unsafe-to-allow-exceptions]
+10:46: function 'T' should not throw exceptions but it is still marked as potentially throwing [bugprone-unsafe-to-allow-exceptions]
+7:6: function 'swap' should not throw exceptions but it is still marked as potentially throwing [bugprone-unsafe-to-allow-exceptions]
+8:6: function 'iter_swap' should not throw exceptions but it is still marked as potentially throwing [bugprone-unsafe-to-allow-exceptions]
+XEOF
+options4_case "ex2.cc bugprone-unsafe-to-allow-exceptions CheckedSwapFunctions: 'mine'" bugprone-unsafe-to-allow-exceptions ex2.cc "-std=c++14 -w" '{CheckOptions: {bugprone-unsafe-to-allow-exceptions.CheckedSwapFunctions: "mine"}}' <<'XEOF'
+10:12: function '~T' should not throw exceptions but it is still marked as potentially throwing [bugprone-unsafe-to-allow-exceptions]
+10:46: function 'T' should not throw exceptions but it is still marked as potentially throwing [bugprone-unsafe-to-allow-exceptions]
+XEOF
+options4_case "ex2.cc bugprone-unsafe-to-allow-exceptions CheckedSwapFunctions: 'mine;swap'" bugprone-unsafe-to-allow-exceptions ex2.cc "-std=c++14 -w" '{CheckOptions: {bugprone-unsafe-to-allow-exceptions.CheckedSwapFunctions: "mine;swap"}}' <<'XEOF'
+10:12: function '~T' should not throw exceptions but it is still marked as potentially throwing [bugprone-unsafe-to-allow-exceptions]
+10:46: function 'T' should not throw exceptions but it is still marked as potentially throwing [bugprone-unsafe-to-allow-exceptions]
+7:6: function 'swap' should not throw exceptions but it is still marked as potentially throwing [bugprone-unsafe-to-allow-exceptions]
+XEOF
+cat > "$TMP/options4/omp.cc" <<'XEOF'
+struct G {};
+void f() {
+#pragma omp parallel
+  { throw G(); }
+#pragma omp parallel
+  { throw 1; }
+}
+XEOF
+options4_case "omp.cc openmp-exception-escape " openmp-exception-escape omp.cc "-std=c++14 -fopenmp" '{CheckOptions: {}}' <<'XEOF'
+4:3: an exception thrown inside of the OpenMP 'parallel' region is not caught in that same region [openmp-exception-escape]
+6:3: an exception thrown inside of the OpenMP 'parallel' region is not caught in that same region [openmp-exception-escape]
+XEOF
+options4_case "omp.cc openmp-exception-escape IgnoredExceptions: 'G'" openmp-exception-escape omp.cc "-std=c++14 -fopenmp" '{CheckOptions: {openmp-exception-escape.IgnoredExceptions: "G"}}' <<'XEOF'
+6:3: an exception thrown inside of the OpenMP 'parallel' region is not caught in that same region [openmp-exception-escape]
+XEOF
