@@ -4368,10 +4368,39 @@ void check_wave5_rules(const SourceBuffer &buf,
     }
 
     if (do_nested && t.kind == EDG_TOK_QUESTION) {
+      /* clang-tidy reports one nested conditional of each parent: the first of
+         its condition and branches.  Here, the condition in parentheses. */
+      bool found = false;
+      if (kind(i - 1) == EDG_TOK_RPAREN) {
+        size_t open = i - 1;
+        for (int d = 0; open > 0; --open) {
+          if (is_close(kind(open))) ++d;
+          if (is_open(kind(open)) && --d == 0) break;
+        }
+        const bool whole = open > 0 && (kind(open - 1) == EDG_TOK_ASSIGN || kind(open - 1) == EDG_TOK_LPAREN ||
+                                        kind(open - 1) == EDG_TOK_COMMA || kind(open - 1) == EDG_TOK_QUESTION ||
+                                        kind(open - 1) == EDG_TOK_COLON || kind(open - 1) == EDG_TOK_SEMI ||
+                                        kind(open - 1) == EDG_TOK_LBRACE || id(open - 1, "return"));
+        while (kind(open + 1) == EDG_TOK_LPAREN) ++open;
+        for (size_t j = open + 1, d = 0; whole && j + 1 < i; ++j) {
+          if (is_open(kind(j))) ++d;
+          else if (is_close(kind(j))) {
+            if (d-- == 0) break;
+          } else if (d == 0 && kind(j) == EDG_TOK_QUESTION) {
+            found = true;
+            nested_reported.insert(j);
+            report(toks[open + 1], "readability-avoid-nested-conditional-operator",
+                   "conditional operator is used as sub-expression of parent conditional operator, refrain from using nested conditional operators");
+            break;
+          }
+        }
+      }
       /* Look through the branches of this `?` for a directly nested one. */
-      int depth = 0, skip_at = 0;
-      for (size_t j = i + 1; j < n; ++j) {
+      int depth = 0, skip_at = 0, colons = 1; /* the `:`s its own `?`s still expect */
+      for (size_t j = i + 1; !found && j < n; ++j) {
         const int k = kind(j);
+        if (depth == 0 && k == EDG_TOK_QUESTION) ++colons;
+        if (depth == 0 && k == EDG_TOK_COLON && colons-- == 0) break; /* a parent's */
         if (is_open(k)) {
           ++depth;
           const bool call = k != EDG_TOK_LPAREN ||
@@ -4384,9 +4413,23 @@ void check_wave5_rules(const SourceBuffer &buf,
           break;
         } else if (k == EDG_TOK_QUESTION && !skip_at) {
           const size_t s = direct_operand_start(toks, j);
-          if (s != std::string::npos && nested_reported.insert(j).second) {
-            report(toks[s], "readability-avoid-nested-conditional-operator",
-                   "conditional operator is used as sub-expression of parent conditional operator, refrain from using nested conditional operators");
+          /* The condition of another: that one is the parent's child. */
+          bool condition = false;
+          if (s != std::string::npos) {
+            size_t e = j + 1;
+            for (int d = 0; e < n; ++e) {
+              if (is_open(kind(e))) ++d;
+              else if (is_close(kind(e)) && d-- == 0) break;
+            }
+            while (kind(e + 1) == EDG_TOK_RPAREN) ++e;
+            condition = e < n && s > 0 && kind(s - 1) == EDG_TOK_LPAREN && kind(e + 1) == EDG_TOK_QUESTION;
+          }
+          if (s != std::string::npos && !condition) {
+            if (nested_reported.insert(j).second) {
+              report(toks[s], "readability-avoid-nested-conditional-operator",
+                     "conditional operator is used as sub-expression of parent conditional operator, refrain from using nested conditional operators");
+            }
+            break;
           }
         }
       }

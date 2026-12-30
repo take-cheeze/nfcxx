@@ -32,3 +32,19 @@ Op glob2{jit, 0};
 REAL_EOF
 real_case llvmlibc-callee-namespace "$TMP/real/callee_fnref.cc" \
   "11:31 15:60 16:22 16:33 17:3 17:9 18:3 18:23 20:14 21:3 23:20 24:10"
+
+echo "=== real: nested_cond_first ==="
+cat > "$TMP/real/nested_cond_first.cc" <<'REAL_EOF'
+int f(int); struct S { int v; S(int); };
+void g(int a, int b, int* p) {
+  int x = a ? f(b ? 1 : 2) : 3;
+  int y = a ? p[b ? 1 : 2] : (b + (a ? 1 : 0));
+  S s = a ? S(b ? 1 : 2) : S(3);
+  int z = f(a ? 1 : 2) ? 3 : 4;
+  int w = a ? b : (a ? 1 : 2) ? 3 : 4;
+  int q = (a ? 1 : 2) ? (b ? 1 : 2) : (a ? 3 : 4);
+  int r = a ? (b ? (a ? 1 : 2) : (b ? 3 : 4)) : (b ? 1 : 2);
+}
+REAL_EOF
+real_case readability-avoid-nested-conditional-operator "$TMP/real/nested_cond_first.cc" \
+  "7:19 7:20 8:12 9:16 9:21"
