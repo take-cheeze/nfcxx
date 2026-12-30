@@ -18,8 +18,10 @@ results = rs.map { |r| ThreadRactor.value_of(r) }       # waits; a ThreadRactor'
 
 - A thread with its own execution state, lookup caches and heap (`RT_TLS`). It allocates in chunks of its own and never collects.
 - `ThreadRactor.value_of(r)` joins the thread and moves its heap into the caller's: from then on the caller's collector owns what the
-  ThreadRactor made, and the value is an ordinary object. An `r.value` is not lowered: `value` is a name programs give their own
-  accessors, and a row of the lowering's send table for it takes those sends (`tests/mrbbc/lower/class_new_block.rb`).
+  ThreadRactor made, and the value is an ordinary object. `r.value` is the same in a program that has no `value` of its own: the name
+  is one programs give their accessors, so it is no row of the lowering's send table (a row takes those sends,
+  `tests/mrbbc/lower/class_new_block.rb`) but the last resort of that name; where the program makes a `value` accessor at
+  run time, use `ThreadRactor.value_of(r)`.
 - The block is not a copy. It reads the variables of the frames it was made in (the build refuses such a block for `Ractor`). Those variables
   must hold shareable values and the block must not assign them. Neither is checked.
 - `ThreadRactor.make_shareable(x)` freezes `x` and everything it refers to (Arrays, Hashes, Strings, objects of the program's classes),
@@ -52,8 +54,9 @@ ThreadRactor that needs them, or the ThreadRactor's first use raises.
   the caches off, `--no-rt-direct --no-ic`, which also works). The cells that hold a value of the program (a literal's String
   or Float, a constant's slot) stay the process's, and are not filled while a ThreadRactor runs.
 - An object a ThreadRactor did not make is not protected from its writes: sharing an unfrozen object is a data race.
-- A thread's state is about 15 MB of address space, cut from its stack's mapping; a worker's stack is asked for by size
-  (`MRBBC_WORKER_STACK`, 16 MiB for the program).
+- A thread's static storage is under 1 MB (the big lookup tables are asked for at their first use), cut from its stack's
+  mapping; a worker's stack is asked for by size (`MRBBC_WORKER_STACK`, 16 MiB for the program). Eight workers that return at
+  once take 0.7 ms.
 
 ## C level
 
