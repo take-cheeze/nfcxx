@@ -640,6 +640,9 @@ typedef struct MClass {
   uint8_t gone : 1;             /* remove_const took its constant: no lookup by name finds it (class_remove) */
   uint8_t kwinit : 2;           /* Struct.new's keyword_init: 0 not given (or nil), 1 true, 2 false */
   uint8_t is_packed : 1;        /* a class made by Struct.packed, or a subclass: its instances keep the members as bytes (MClassX's pk) */
+  /* mrbbc_alloc found that an instance is a plain object (obj_new): no core class or subclass of one, no module, Set or
+   * host handle, and `new` of it is no builtin's (mrbbc_new_kind). All of that is the class's ancestry, which never changes. */
+  uint8_t alloc_plain : 1;
   uint8_t ivl_n;
   uint8_t own_name;         /* name is the class's own buffer (a full name, A::B), freed with it */
   /* IVAR_DIRECT: the number the lowering gave the class's static layout (mrbbc_ivl_family), 0 for a class without one: the

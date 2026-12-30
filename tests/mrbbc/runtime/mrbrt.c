@@ -3002,9 +3002,39 @@ void mrbbc_sym_cells(MV *cells, const char *ids, long n) {
   long i;
   for (i = 0; i < n; i++, e += 4) mrbbc_sym_i(&cells[i], (int)(e[0] | (unsigned)e[1] << 8 | (unsigned)e[2] << 16 | (unsigned)e[3] << 24));
 }
-void mrbbc_getconst_i(MV *dst, int name) { mrbbc_getconst(dst, sym_at(name)); }
-void mrbbc_getconst_lex_i(MV *dst, int scope, int name) { mrbbc_getconst_lex(dst, sym_at(scope), sym_at(name)); }
-void mrbbc_getmcnst_i(MV *dst, const MV *cbase, int name) { mrbbc_getmcnst(dst, cbase, sym_at(name)); }
+/* (--sym-ids) A constant's read where the lowering keeps no static slot for it (--no-static-const, a program that defines
+ * const_missing): the hit of the constant cache is found here, with the names read in place and no call; anything else is
+ * the read by name. cc_hit is defined with the cache. */
+static inline __attribute__((always_inline)) const MV *cc_hit(const void *scope, const char *name);
+static RT_TLS MClass *miss_cref;
+void mrbbc_getconst_i(MV *dst, int name) {
+  const char *n = sym_at_hot(name);
+  const MV *v = cc_hit(NULL, n);
+  if (v != NULL) {
+    miss_cref = NULL; /* (as mrbbc_getconst leaves it) */
+    rc_fput(dst, *v);
+    return;
+  }
+  mrbbc_getconst(dst, n);
+}
+void mrbbc_getconst_lex_i(MV *dst, int scope, int name) {
+  const char *s = sym_at_hot(scope), *n = sym_at_hot(name);
+  const MV *v = cc_hit(s, n);
+  if (v != NULL) {
+    rc_fput(dst, *v);
+    return;
+  }
+  mrbbc_getconst_lex(dst, s, n);
+}
+void mrbbc_getmcnst_i(MV *dst, const MV *cbase, int name) {
+  const char *n = sym_at_hot(name);
+  const MV *v = tag_of(cbase) == MRBBC_CLS ? cc_hit(cls_of(cbase), n) : NULL;
+  if (v != NULL) {
+    rc_fput(dst, *v);
+    return;
+  }
+  mrbbc_getmcnst(dst, cbase, n);
+}
 void mrbbc_setconst_i(const MV *target, int name, const MV *val) { mrbbc_setconst(target, sym_at(name), val); }
 void mrbbc_setmcnst_i(const MV *target, int name, const MV *val) { mrbbc_setmcnst(target, sym_at(name), val); }
 void mrbbc_def_in_mode_i(const MV *cls, int name, int id, long min, long max, int flags, const MV *mode) {
@@ -7707,6 +7737,19 @@ static ConstCache *cc_slot(const void *a, const char *b) { return cc_set(a, b); 
 static inline int cc_live(const ConstCache *e) { return e->epoch == meth_epoch; }
 static inline void cc_stamp(ConstCache *e) { e->epoch = meth_epoch; }
 #endif
+/* the value of the live entry of (a, b), or NULL: the hit of mrbbc_getconst, mrbbc_getconst_lex and mrbbc_getmcnst alone */
+static inline __attribute__((always_inline)) const MV *cc_hit(const void *a, const char *b) {
+#if CONST_CACHE_ONE_EPOCH
+  (void)a;
+  (void)b;
+  return NULL; /* (the small table is dropped whole by cc_slot: the read by name) */
+#else
+  const ConstCache *w = &const_cache[lookup_slot(a, b, CONST_CACHE_SIZE / 2) * 2];
+  if (w[0].scope == a && w[0].name == b && cc_live(&w[0])) return &w[0].val;
+  if (w[1].scope == a && w[1].name == b && cc_live(&w[1])) return &w[1].val;
+  return NULL;
+#endif
+}
 /* The entry of (a, b) if the table has it, else the one to fill: the table is 2-way (a pair of sites whose keys share a set would
  * otherwise evict each other at every read, and each miss walks the registry), a free way first, else alternately. */
 static ConstCache *cc_set(const void *a, const char *b) {
@@ -7733,7 +7776,6 @@ static void cc_mark(void) {
  * const_hit_missing is set when the hook answered a read, so the caches skip it. miss_cref is the cref class of the
  * lexical read that is going to the top level (mrbbc_getconst takes it at once). */
 static RT_TLS int const_hit_missing;
-static RT_TLS MClass *miss_cref;
 static int const_missing_call(MV *dst, MClass *c, const char *name) {
   MDef buf;
   const MDef *d = find_sdef_chain(c, "const_missing", &buf);
@@ -8847,6 +8889,7 @@ static void hash_init(const MV *hash, const MV *argv, long argc, long kw) {
 /* Hash#default=, for the CRuby layer (rb_hash_set_ifnone) */
 void mrbbc_hash_set_default(const MV *hash, const MV *value) { hash_init(hash, value, 1, 0); }
 
+static int new_kind_slow(const MV *recv, long argc);
 void mrbbc_alloc(MV *dst, const MV *cls) {
   MObj *o;
   if (tag_of(cls) != MRBBC_CLS) mrbbc_no_method(cls, "new");
@@ -8866,6 +8909,12 @@ void mrbbc_alloc(MV *dst, const MV *cls) {
     }
   }
 #endif
+  /* a class this function found plain before (a program lowered without static layouts has no ivl_fam) */
+  if (cls_of(cls)->alloc_plain) {
+    o = obj_new(cls_of(cls));
+    set_obj(dst, MRBBC_OBJ, o);
+    return;
+  }
   /* an empty Array or Hash, which its initialize (mrbbc_find_init) fills or gives a default */
   if (cls_of(cls) == builtin_cls(BC_ARRAY)) {
     mrbbc_ary_new(dst, 0);
@@ -8931,6 +8980,8 @@ void mrbbc_alloc(MV *dst, const MV *cls) {
   o = obj_new(cls_of(cls));
   set_obj(dst, MRBBC_OBJ, o);
   if (is_set(dst)) set_new(dst, cls_of(cls)); /* (an allocated Set is an empty one, whose initialize may never run) */
+  else if (!world_held() && !cls_of(cls)->is_packed && new_kind_slow(cls, 0) == 0 && new_kind_slow(cls, 1) == 0)
+    cls_of(cls)->alloc_plain = 1;
 }
 
 /* The word of an object's inline slot that holds no instance variable (an immediate no value has, which the collector and
@@ -9858,7 +9909,41 @@ void mrbbc_getiv_ic_give(MV *dst, const MV *self, const char *name, void *cell) 
   mrbbc_getiv_ic(dst, self, name, cell);
 }
 
+static __attribute__((noinline)) void setiv_ic_slow(const MV *self, const char *name, const MV *val, void *cell);
+/* The two common cases first, with no call that would make every set save registers: the cell's own object, and an object of
+ * the cell's class whose slot is set already or is the next one an initialize fills. (A packed class's cell holds neither:
+ * its hit is never filled and its class half has PK_KBIT.) */
 void mrbbc_setiv_ic(const MV *self, const char *name, const MV *val, void *cell) {
+  IvarIC *ic = cell;
+  if (ic->epoch == (long)ivar_epoch && same_value(&ic->self, self) && !HDR(ptr_of(self))->frozen) {
+    rc_set_item(ic->node, *val);
+    return;
+  }
+  if (ic->kcls != NULL && ic->kpack >> 8 == IVAR_KEPOCH && tag_of(self) == MRBBC_OBJ) {
+    MObj *o = obj_of(self);
+    const unsigned n = (unsigned)(ic->kpack & 0xff);
+    if (o->cls == ic->kcls && o->nslot >= n && !HDR(o)->frozen) {
+      MV *v = &o->slot[n - 1].val;
+      if (!iv_unset(v)) {
+        ic->self = *self;
+        ic->node = v;
+        ic->epoch = (long)ivar_epoch;
+        ic->eptr = (const long *)&ivar_epoch;
+        rc_set_item(v, *val);
+        return;
+      }
+      if (!HDR(o)->stack && !o->ordered && o->hi < n && o->iv == NULL) {
+        o->hi = (unsigned char)n;
+        GC_REMEMBER(o);
+        *v = nil_value();
+        rc_push_item(v, *val);
+        return;
+      }
+    }
+  }
+  setiv_ic_slow(self, name, val, cell);
+}
+static void setiv_ic_slow(const MV *self, const char *name, const MV *val, void *cell) {
   IvarIC *ic = cell;
   MV *v;
   const PkField *pf = pk_site(ic, self, name, 0);
@@ -10308,8 +10393,29 @@ void mrbbc_setiv_hidden(const MV *self, const char *name, const MV *val) {
 }
 #if !MRBBC_NO_SYMTAB
 /* (--sym-ids: name is the index of the program's symbol table; with its ROM table, the symbol is known without a lookup) */
+#if !WORKERS_ON
+/* A learned layout (a class lowered without a static one, a Struct's members): the slot the last read of this name in this
+ * class found. An entry is right wherever the object's class's layout still names the symbol in that slot, whatever class
+ * the entry was made for (a name's symbol never changes), so nothing ends one. */
+typedef struct GetivMemo { const MClass *cls; long sym; int name; unsigned j1; } GetivMemo;
+static GetivMemo getiv_memo[256];
+#define GETIV_MEMO_AT(c, name) ((unsigned)(((uintptr_t)(c) >> 4) ^ (unsigned)(name) * 31u) & 255u)
+#endif
 void mrbbc_getiv_i(MV *dst, const MV *self, int name) {
   MV *v;
+#if !WORKERS_ON
+  if (tag_of(self) == MRBBC_OBJ) {
+    const MObj *o = obj_of(self);
+    const GetivMemo *m = &getiv_memo[GETIV_MEMO_AT(o->cls, name)];
+    const unsigned j = m->j1 - 1u;
+    if (m->cls == o->cls && m->name == name && j < o->nslot && j < o->cls->ivl_n && !o->cls->ivl_rom &&
+        ((const long *)o->cls->ivl)[j] == m->sym) {
+      v = (MV *)&o->slot[j].val;
+      rc_fput(dst, iv_unset(v) ? nil_value() : *ivar_val(v));
+      return;
+    }
+  }
+#endif
   if (symtab_sorted == NULL && symtab != NULL && name < symtab_n) {
     mrbbc_getiv(dst, self, sym_at(name));
     return;
@@ -10343,6 +10449,19 @@ void mrbbc_getiv_i(MV *dst, const MV *self, int name) {
         return;
       }
     }
+#if !WORKERS_ON
+    if (o->nslot > 0 && !o->cls->ivl_rom) {
+      const long sym = sym_static_id(name), j = ivl_find(o->cls, sym);
+      if (j >= 0 && j < o->nslot) {
+        GetivMemo *m = &getiv_memo[GETIV_MEMO_AT(o->cls, name)];
+        m->cls = o->cls;
+        m->sym = sym;
+        m->name = name;
+        m->j1 = (unsigned)j + 1;
+      }
+      v = obj_ivar_at(o, j, sym);
+    } else
+#endif
     v = obj_ivar(o, sym_static_id(name));
   }
   rc_fput(dst, v != NULL ? *ivar_val(v) : nil_value());
@@ -11467,22 +11586,50 @@ static RT_TLS int explicit_cause_set, cause_busy;
 static const char *raise_files[64];
 static long raise_lines[64], raise_n = -1;
 
+/* A raise records the places only ("btraw": a String of BtRaw records, the file names the program's own static text): most
+ * exceptions are rescued and never asked. Whatever reads or sets "bt" or "btl" makes them first (exc_bt_force). */
+typedef struct BtRaw { const char *file; long line; } BtRaw;
+static int exc_bt_pending(const MV *exc) {
+  const MV *v = ivar_ref(exc, "btraw");
+  return v != NULL && tag_of(v) == MRBBC_STR;
+}
 static void raise_bt_set(const MV *exc) {
-  MV roots[2];
-  MrbbcGCFrame frame;
+  BtRaw raw[64];
+  MV s;
+  int mark;
   long i;
-  if (raise_n < 0 || tag_of(exc) != MRBBC_OBJ || ivar_defined(exc, "bt")) return;
-  mrbbc_gc_enter(&frame, roots, 2);
-  rc_push_item(&roots[0], new_ary_value(raise_n));
+  if (raise_n < 0 || tag_of(exc) != MRBBC_OBJ || ivar_defined(exc, "bt") || exc_bt_pending(exc)) return;
   for (i = 0; i < raise_n; i++) {
+    raw[i].file = raise_files[i];
+    raw[i].line = raise_lines[i];
+  }
+  s = new_str_value((const char *)raw, (long)((size_t)raise_n * sizeof raw[0]));
+  raise_n = -1;
+  mark = gc_protect(&s);
+  mrbbc_setiv_hidden(exc, "btraw", &s);
+  gc_unprotect(mark);
+}
+static void exc_bt_force(const MV *exc) {
+  MV roots[3];
+  MrbbcGCFrame frame;
+  long i, n;
+  if (tag_of(exc) != MRBBC_OBJ || !exc_bt_pending(exc)) return;
+  mrbbc_gc_enter(&frame, roots, 3);
+  mrbbc_getiv(&roots[2], exc, "btraw");
+  n = (long)((size_t)str_of(&roots[2])->len / sizeof(BtRaw));
+  rc_push_item(&roots[0], new_ary_value(n));
+  for (i = 0; i < n; i++) {
     char text[512];
-    snprintf(text, sizeof text, "%s:%ld", raise_files[i], raise_lines[i]);
-    rc_push_item(&roots[1], new_str_value(text, (long)strlen(text)));
+    BtRaw r;
+    memcpy(&r, str_of(&roots[2])->p + (size_t)i * sizeof r, sizeof r);
+    snprintf(text, sizeof text, "%s:%ld", r.file, r.line);
+    rc_set_item(&roots[1], new_str_value(text, (long)strlen(text)));
     mrbbc_ary_push(&roots[0], &roots[1]);
   }
-  raise_n = -1;
-  mrbbc_setiv(exc, "bt", &roots[0]);
-  mrbbc_setiv(exc, "btl", &roots[0]); /* backtrace_locations', which set_backtrace leaves */
+  rc_set_item(&roots[1], nil_value());
+  mrbbc_setiv_hidden(exc, "btraw", &roots[1]);
+  if (!ivar_defined(exc, "bt")) mrbbc_setiv_hidden(exc, "bt", &roots[0]);
+  mrbbc_setiv_hidden(exc, "btl", &roots[0]); /* backtrace_locations', which set_backtrace leaves */
   mrbbc_gc_leave(&frame);
 }
 #endif
@@ -34069,8 +34216,10 @@ void mrbbc_between(MV *dst, const MV *recv, const MV *lo, const MV *hi) {
 
 /* The kind of a new call with argc arguments (emit_new): 1 for Class.new (none or one argument) and for WeakRef.new(target)
  * (mrbbc_class_new makes either), 2 for Hash.new(default), 3 for Array.new (up to two arguments), 0 for any other receiver. */
-int mrbbc_new_kind(const MV *recv, long argc) {
+int mrbbc_new_kind(const MV *recv, long argc) { return new_kind_slow(recv, argc); }
+static int new_kind_slow(const MV *recv, long argc) {
   if (tag_of(recv) != MRBBC_CLS) return 0;
+  if (cls_of(recv)->alloc_plain) return 0; /* (mrbbc_alloc: no class of the ones below) */
   if (cls_of(recv) == builtin_cls(BC_CLASS)) return argc <= 1 ? 1 : 0;
   if (argc == 0 && cls_of(recv) == builtin_cls(BC_MODULE)) return 1; /* Module.new (mrbbc_class_new) */
   if (argc == 1 && cls_of(recv) == builtin_cls(BC_WEAKREF)) return 1;
@@ -41739,6 +41888,22 @@ long mrbbc_method_enter_bind4(MrbbcGCFrame *f, const MV *argv, long argc_kw, lon
 long mrbbc_block_enter_bind4(MrbbcGCFrame *f, const MV *argv, long argc, long desc) {
   const unsigned long ud = (unsigned long)desc;
   MV *frame = (MV *)(void *)((char *)f + MRBBC_GCF_FRAME_OFFSET);
+  /* the common case (mrbbc_bind's first): required parameters only, as many as the yield gave, so no Array is spread and no
+   * register is left for bind to fill. Self and the arguments are written once and the other registers made nil. */
+  if (((ud >> 6) & 0x3fffUL) == 0 && argc == (long)(ud & 0x3fUL) && argc < (long)(ud >> 22)) {
+    const long n = (long)(ud >> 22);
+    long k;
+    rc_fput(&frame[0], argv[0]);
+    for (k = 1; k <= argc; k++) rc_fput(&frame[k], argv[k]);
+    for (; k + 1 < n; k += 2) {
+      __asm__("" : "+r"(k)); /* (no memset call: a frame is a few stores) */
+      frame[k] = nil_value();
+      frame[k + 1] = nil_value();
+    }
+    if (k < n) frame[k] = nil_value();
+    gc_enter_set(f, frame, n);
+    return 0;
+  }
   mrbbc_gc_enter(f, frame, (long)(ud >> 22));
   rc_fput(&frame[0], argv[0]);
   return mrbbc_bind(frame + 1, argv, argc, 0, (long)(ud & 0x3fffffUL));
@@ -49765,6 +49930,9 @@ static void exc_backtrace(MV *dst, const MV *recv) {
   MV line;
   int mark;
   if (tag_of(recv) != MRBBC_OBJ || !exception_class(obj_of(recv)->cls)) no_method("backtrace", recv);
+#if MRBBC_SOURCE_POSITIONS
+  exc_bt_force(recv);
+#endif
   if (ivar_defined(recv, "bt")) {  /* set_backtrace's */
     mrbbc_getiv(dst, recv, "bt");
     return;
@@ -51452,6 +51620,9 @@ void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, lo
         bt = one;
         gc_unprotect(m2);
       }
+#if MRBBC_SOURCE_POSITIONS
+      exc_bt_force(recv);
+#endif
       mrbbc_setiv(recv, "bt", &bt);
       rc_fput(dst, bt);
       gc_unprotect(mark);
@@ -51471,6 +51642,7 @@ void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, lo
         MV roots[4];
         MrbbcGCFrame frame;
         long i;
+        exc_bt_force(recv);
         mrbbc_gc_enter(&frame, roots, 4);
         if (ivar_defined(recv, "btl")) mrbbc_getiv(&roots[0], recv, "btl");
         else rc_push_item(&roots[0], nil_value());

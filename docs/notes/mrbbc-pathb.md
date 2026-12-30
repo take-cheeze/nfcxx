@@ -6107,6 +6107,28 @@ the lookup is the one every other site uses. A block record, an array or an obje
 to the heap before the call, as at any site whose branches are not written. A module (`--module`) is never compact, and
 `--no-ic` and `--no-sym-names` programs keep their sends.
 
+The calls a compact program makes most have their common case first, with no call inside it (a function that calls
+saves registers on every entry):
+
+- `mrbbc_alloc` remembers a class whose instance is a plain object (`MClass.alloc_plain`: no core class or subclass of one,
+  no module, Set, Struct.packed class or host handle, and no class `mrbbc_new_kind` builds itself). That is the class's
+  ancestry, which never changes; a program with static layouts has `ivl_fam` for the same test.
+- `mrbbc_setiv_ic` sets the cell's own object, or an object of the cell's class whose slot is set already or is the next
+  one an `initialize` fills, before anything else; `setiv_ic_slow` is the rest (a packed member, a subclass, a frozen
+  object, a variable on the list).
+- `mrbbc_getiv_i` (an accessor's body, a Struct member's reader) keeps the slot the last read of a name found in a class
+  with a learned layout (`getiv_memo`, 256 entries). An entry is used only where the object's class's layout names the
+  same symbol in that slot, so nothing has to end one. Not with worker threads, whose layouts are read atomically.
+- `mrbbc_block_enter_bind4` binds a yield of exactly the block's required parameters itself, as
+  `mrbbc_method_enter_bind4` does a method's plain call.
+- `mrbbc_getconst_i`, `mrbbc_getconst_lex_i` and `mrbbc_getmcnst_i` (a program without static constant slots:
+  `--no-static-const`, or one that defines `const_missing`) find the constant cache's hit themselves (`cc_hit`), with the
+  names read in place; a miss is the read by name, which alone fills the cache.
+
+With source positions, a raise keeps the places it was at as one String of records (`"btraw"`, `raise_bt_set`) and
+`exc_bt_force` makes the Array of `"file:line"` when `backtrace`, `backtrace_locations` or `set_backtrace` first asks:
+most exceptions are rescued and never asked.
+
 For a binary to keep, link what `scripts/pathb-qbe-split.rb` builds ("Splitting the IL", below) with
 `-fuse-ld=lld -Wl,--gc-sections,-z,pack-relative-relocs,-s`.
 
