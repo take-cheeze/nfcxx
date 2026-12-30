@@ -166,7 +166,23 @@ MIXED = [(f, c) for f, c in (
     ("yuv420p", "[0:v]format=yuv420p[v];rgbtestsrc=s=48x40,format=rgb24,format=yuv420p[c];[v][c]blend=all_mode=difference:shortest=1[out]"),
     ("yuv420p", "smptehdbars=s=48x40,format=yuv420p[c];[0:v][c]hstack=shortest=1[out]"),
     ("yuv444p", "color=0x123456:s=48x40,format=yuv444p[a];zoneplate=s=48x40:kx2=40:ky2=40,format=yuv444p[b];[0:v][a]blend=all_mode=screen:shortest=1[m];[m][b]blend=all_mode=average:shortest=1[out]"),
-    ("gbrp", "haldclutsrc=4,format=gbrp[h];[0:v][h]haldclut=shortest=1[out]"))]
+    ("gbrp", "haldclutsrc=4,format=gbrp[h];[0:v][h]haldclut=shortest=1[out]"),
+    ("yuv420p", "testsrc2=s=64x64,format=yuva420p[c];[0:v]format=yuv420p[v];[v][c]overlay=4:2:shortest=1[out]"),
+    ("yuv420p", "testsrc=s=48x40,format=yuv420p[c];[0:v][c]blend=all_mode=average:shortest=1[out]"),
+    ("rgb24", "gradients=s=48x40:c0=red:c1=blue:seed=1,format=rgba,format=rgb24[c];[0:v][c]hstack=shortest=1[out]"))]
+# Sources whose picture changes with time (vision_ffmpeg_moving), alone: graphs of which the first frames are taken. Their
+# frames are drawn in Python and are inputs of the model; what follows them is the model's work
+MOVING = [(n, frames) for frames, names in (
+    (12, ("testsrc=s=161x75:r=30000/1001:n=2", "testsrc=s=7x5", "testsrc,format=yuv420p,negate",
+          "testsrc2=s=199x101:alpha=128,format=yuva420p", "testsrc2=s=130x72:r=3,format=yuv422p", "testsrc2=s=82x78,format=gbrp", "testsrc2=s=66x65,format=bgra",
+          "testsrc2=s=9x9,format=rgb24", "testsrc2,format=gray,hflip",
+          "cellauto=s=64x40:seed=5,format=gray", "cellauto=p='@ @@':s=33x20:full=0:rule=90,format=gray", "cellauto=p=@@.@:scroll=0:stitch=0:start_full=0,format=gray",
+          "life=s=40x30:seed=7,format=gray", "life=s=40x30:seed=7:stitch=0:rule=B36/S23,format=gray", "life=s=40x30:seed=7:mold=10:death_color=red:mold_color=0x008000,format=rgb24",
+          "sierpinski=s=81x60:seed=3,format=rgb24", "sierpinski=s=81x60:seed=3:type=triangle:jump=7,format=rgb24",
+          "gradients=s=64x48:c0=red:c1=blue:seed=1:speed=0.3", "gradients=s=64x48:c0=red:c1=0x00ff0080:c2=blue:n=3:x0=0:y0=0:x1=60:y1=40:type=radial:speed=1",
+          "gradients=s=64x48:c0=red:c1=blue:seed=4:t=circular:speed=0.2", "gradients=s=64x48:c0=white:c1=blue:c2=black:n=3:seed=9:t=spiral,format=rgb24", "mptestsrc=m=1",
+          *(f"mptestsrc=t={t}" for t in "dc_luma dc_chroma freq_luma freq_chroma amp_luma amp_chroma cbp mv ring1 ring2".split()))),
+    (1, ("allrgb", "allyuv,format=yuv444p", "allyuv,format=gbrp"))) for n in names]
 
 WRITTEN = [(f, c) for fs, cs in (
     (("gray", "yuv420p", "yuv422p", "yuv444p"), (
@@ -559,7 +575,7 @@ def commands():
                 return f"ffmpeg, ONNX Runtime and the code differ: {run.stderr[-200:]}"
             return ""
         x = [rng.integers(0, 256, s, dtype=np.uint8) for s in vision_ffmpeg.Frame(fmt, w, h).shape()]
-        x = x if model.graph.input else []  # sources alone read no video
+        x = x if any(i.name.startswith("x") for i in model.graph.input) else []  # sources alone read no video
         if (h, w) == (256, 256):
             x = [np.tile(np.arange(256, dtype=np.uint8), (256, 1))] * len(x)
         if (fmt, graph) in FEW:  # nine colours, of which some are near others
@@ -569,12 +585,33 @@ def commands():
         if w % 2 and case in maybe:  # the greatest differences between neighbours
             x = [np.where(p < 128, 0, 255).astype(np.uint8) for p in x]
         run = subprocess.run([FFMPEG, *cmd[1:]], input=b"".join(p.tobytes() for p in x), capture_output=True)
+        x += [p for frames in vision_ffmpeg.drawn(model) for p in next(frames)]  # the models of moving sources read their frames too
         want, got = np.frombuffer(run.stdout, np.uint8), by_ort(model, x)
         flat = np.concatenate([g.ravel() for g in got])
         if run.returncode or not np.array_equal(flat, want):
             return f"{flat.size} pixels against {want.size}, {run.stderr[-200:]}"
         return "" if standard(model) and same(by_code(model, x), got) and same(by_ort(custom, x), got) else "code, or custom operators"
+    def moving(case):
+        graph, frames = case
+        try:
+            cmd = command("gray", 16, 16, graph + "[out]", "-filter_complex", f"-frames:v {frames}")
+            model = vision_ffmpeg.to_model(cmd, like=like)
+            custom = vision_ffmpeg.to_model(cmd, like=like, custom=True)
+            run = subprocess.run([FFMPEG, *cmd[1:]], input=bytes(256), capture_output=True)
+            out, sources = b"", vision_ffmpeg.drawn(model)
+            for k in range(frames):
+                x = [p for source in sources for p in next(source)]
+                got = by_ort(model, x)
+                if k in (0, frames - 1) and not (same(by_code(model, x), got) and same(by_ort(custom, x), got)):
+                    return case, f"code, or custom operators, at frame {k}"
+                out += b"".join(g.tobytes() for g in got)
+            return case, "" if not run.returncode and out == run.stdout and standard(model) else f"{len(out)} bytes against {len(run.stdout)}, {run.stderr[-200:]}"
+        except Exception as e:
+            return case, f"{type(e).__name__}: {e}"
+
     with ThreadPoolExecutor(os.cpu_count()) as pool:
+        for (graph, frames), why in pool.map(moving, [c for c in MOVING if c[0].split("=")[0].split(",")[0] in have and (not only or re.search(only, c[0]))]):
+            expect(f"{graph}, {frames} frames", not why, why)
         no = 0
         for (fmt, graph, _, after, size), why in pool.map(one, cases):
             if why is None:
@@ -603,7 +640,10 @@ def commands():
     for fmt, text in (("gray", "exposure"), ("gbrp", "split[a][b];[a][b]multiply"), ("gbrp", "tonemap"), ("gbrpf32le", "negate"), ("gbrpf32le", "hflip"), ("gbrpf32le", "format=gbrp"), ("gbrp", "format=gbrpf32le"),
                       ("gbrpf32le", "scale=20:20"), ("gbrpf32le", "tonemap=gamma"), ("gbrpf32le", "setparams=colorspace=bt709,tonemap"), ("gbrpf32le", "colorchannelmixer=pc=lum")):
         refused(f"{fmt}: {text}", lambda f=fmt, t=text: vision_ffmpeg.to_model(command(f, 53, 67, t)))
-    for text in ("nullsrc,format=gray[out]", "testsrc2,format=yuv420p[out]", "color[out]", "color,format=gray,fade=in:0:5[out]", "zoneplate=kt=1,format=yuv444p[out]",
+    for text in ("nullsrc,format=gray[out]", "mandelbrot,format=gray[out]", "testsrc2[out]", "testsrc2,format=nv12[out]", "cellauto=s=8x8,format=gray[out]", "life=s=8x8,format=gray[out]",
+                 "life=s=8x8:seed=1:mold=3,format=gray[out]", "sierpinski,format=rgb24[out]", "gradients=c0=red:c1=blue[out]", "gradients=seed=1[out]", "testsrc,tmix[out]", "testsrc,fade=in:0:5[out]",
+                 "testsrc=s=48x40,format=yuv420p[c];[0:v][c]overlay[out]", "testsrc=s=48x40:r=30,format=yuv420p[c];[0:v][c]overlay=shortest=1[out]",
+                 "[0:v]tmix[t];testsrc=s=48x40,format=yuv420p[c];[t][c]overlay=shortest=1[out]", "color[out]", "color,format=gray,fade=in:0:5[out]", "zoneplate=kt=1,format=yuv444p[out]",
                  "color=s=20x20,format=yuv420p[c];[0:v][c]overlay[out]", "color=s=20x20:r=30,format=yuv420p[c];[0:v][c]overlay=shortest=1[out]",
                  "color=s=20x20:d=1,format=yuv420p[c];[0:v][c]overlay=shortest=1[out]", "[0:v]tmix[t];color=s=20x20,format=yuv420p[c];[t][c]overlay=shortest=1[out]"):
         refused(f"the graph {text}", lambda t=text: vision_ffmpeg.to_model(command("yuv420p", 48, 40, t, "-filter_complex")))

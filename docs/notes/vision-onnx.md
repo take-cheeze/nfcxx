@@ -151,16 +151,27 @@ not see a file's metadata: a rotation, or a mark that the frames have the full r
 | frames kept by what is in them | `mpdecimate decimate thumbnail` |
 | measured and printed, the picture going through (below) | `psnr identity msad ssim blackdetect bbox cropdetect scdet freezedetect vmafmotion corr idet siti blurdetect blockdetect blackframe vif` |
 | sources inside a graph (below) | `color smptebars smptehdbars pal75bars pal100bars rgbtestsrc yuvtestsrc haldclutsrc colorchart zoneplate` |
+| sources that move, drawn in Python (below) | `testsrc testsrc2 cellauto life sierpinski gradients mptestsrc allrgb allyuv` |
 
-**Sources** are those whose picture does not change with time; a source is constants of the model (`vision_ffmpeg_sources.py`). A
-graph may consist of sources alone, or put them and one video together. A source never ends, so next to the video each filter that
-takes both must end with it (`shortest=1`, or a filter that ends with its first input), its rate must be the video's (`r=`), `d=`
-is refused, and `vision_run.py` needs a video to read. Behind a source `format=` must say what it draws in, where it can draw in
-several formats. Refused: `nullsrc` (memory that was not written), sources that move (`testsrc testsrc2 mandelbrot life cellauto
-sierpinski gradients mptestsrc`), `zoneplate` with a phase that changes with time, `allrgb` and `allyuv` (16 million pixels of
-constants), `colorspectrum`, a picture over 2^20 pixels, and patches of `colorchart` that are not square.
+**Sources** are of two kinds. Those whose picture does not change with time are constants of the model
+(`vision_ffmpeg_sources.py`). A graph may consist of sources alone, or put them and one video together. A source never ends, so next
+to the video each filter that takes both must end with it (`shortest=1`, or a filter that ends with its first input), its rate must
+be the video's (`r=`), `d=` is refused, and `vision_run.py` needs a video to read. Behind a source `format=` must say what it draws
+in, where it can draw in several formats.
 
-That is 229 of the 301 video filters of ffmpeg 6.1.1 that run on the CPU (another 67 need a GPU or a device): 76%, on 18 of its pixel
+The **sources that move** (`vision_ffmpeg_moving.py`) are not computed by the model. Their frames are drawn in Python after ffmpeg's
+C, to the bit, and are inputs of the model (its property `drawn` says which; `vision_ffmpeg.drawn(model)` draws them);
+`vision_run.py` draws one for each frame of the video. What the graph does to them is the model's work. Result `k` is made of frame
+`k` of the source, so no filter over time and no filter that counts frames may be in such a graph, nor a second video. The drawing is
+NumPy on one thread and can be the slowest step: per 1920x1080 frame about 2 ms for `testsrc`, 20 ms for `testsrc2`, 60 ms for `life`,
+0.2 s for `gradients`, 0.5 s for `sierpinski`'s carpet, and 0.2 s for `allrgb` (4096x4096). Random seeds and colours must be given
+(`seed=`, `c0=`, ...). `cellauto` and `life` draw one bit a pixel, which `format=gray` behind them makes 0 and 255 of (`life` with
+mold or colours: `format=rgb24`); they take no file.
+
+Refused: `nullsrc` (memory that was not written), `mandelbrot`, `zoneplate` with a phase that changes with time, `colorspectrum`, a
+constant picture over 2^20 pixels (a moving one over 2^24), and patches of `colorchart` that are not square.
+
+That is 238 of the 301 video filters of ffmpeg 6.1.1 that run on the CPU (another 67 need a GPU or a device): 79%, on 18 of its pixel
 formats. Some options are refused by name. All but the first row are written in Python after ffmpeg's C and assembly (`vision_filters.py`,
 `vision_ffmpeg_filters.py`; for warps, `geq` and what else is new with them `vision_filters_warp.py`, `vision_filters_geq.py`, `vision_ffmpeg_warp.py`; for noise, wavelets and `dctdnoiz` `vision_filters_denoise.py`, for `v360` `vision_filters_360.py`, their options in `vision_ffmpeg_denoise.py`; for alpha and the others of that batch `vision_filters_key.py`, `vision_ffmpeg_key.py`; for the rows over time `vision_filters_time.py`, `vision_ffmpeg_time.py`, and `vision_filters_content.py` for the choice of frames), in exact integers, or in float32 or double with the same operations in the same order: tested, not proved. The filters that count pixels are in `vision_filters_counts.py` and `vision_ffmpeg_counts.py`; their
 counts come from `ScatterElements` that adds. Refused: `histeq`'s antibanding (it draws numbers one pixel after the other); `histogram`'s

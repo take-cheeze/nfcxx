@@ -42,6 +42,7 @@ from onnx import TensorProto, helper, numpy_helper
 
 import vision_ffmpeg_filters
 import vision_ffmpeg_float
+import vision_ffmpeg_moving
 import vision_ffmpeg_sources
 import vision_ffmpeg_counts
 import vision_ffmpeg_key
@@ -99,6 +100,7 @@ class Frame:
         # the inputs it is made of, by number; how the frames of several go together, and the (prefix, format and size) of each
         self.sources, self.syncs, self.inputs = frozenset({0}), [], [("x", self.first)]
         self.timing = None  # (ticks of the time base per frame, ticks per second), if the times of the frames are known
+        self.drawn = []  # the sources that move: (prefix of the planes, format and size, [name, arguments, format]), one list too
         self.nodes, self.count, self.full, self.matrix, self.like = [], itertools.count(1), full, matrix, like
         self._be(fmt, w, h)
         self.names = _names("x", len(self.sub))
@@ -563,7 +565,7 @@ def _format(name, args, now):
     return fmt
 
 
-KNOWN = {*FILTERS, *vision_ffmpeg_filters.FILTERS, *vision_ffmpeg_float.FILTERS, *vision_ffmpeg_sources.SOURCES, "format", "noformat", "scale", "scale2ref"}
+KNOWN = {*FILTERS, *vision_ffmpeg_filters.FILTERS, *vision_ffmpeg_float.FILTERS, *vision_ffmpeg_sources.SOURCES, *vision_ffmpeg_moving.MOVING, "format", "noformat", "scale", "scale2ref"}
 
 
 def _wanted(steps, link, now):
@@ -622,6 +624,9 @@ def _across(name, args):
     return rule, ":".join(kept)
 
 
+SOURCE_NAMES = {*vision_ffmpeg_sources.SOURCES, *vision_ffmpeg_moving.MOVING}
+
+
 def filters(text, w=None, h=None, fmt=None, like=STOCK, after=(), flags="", full=None, matrix=None, field=None, edge=(), timing=None, others=()):
     """A filter graph's text -> the Frame it answers, or if it makes several of one, a list of them, for frames of w x h in the pixel format fmt.
     after: more filters [(name, arguments)]; flags: -sws_flags; full, matrix, field: how the frames are marked;
@@ -634,11 +639,11 @@ def filters(text, w=None, h=None, fmt=None, like=STOCK, after=(), flags="", full
     frames = {}
     video = any(k is None or str(k).startswith("#") for s in steps for k in s[2])
     base = None  # what the frames of the sources share with those of the videos
-    if any(s[0] in vision_ffmpeg_sources.SOURCES for s in steps):
+    if any(s[0] in SOURCE_NAMES for s in steps):
         if video:
             generated = set()
             for name, args, ins, outs in steps:
-                if name in vision_ffmpeg_sources.SOURCES or ins and generated.issuperset(ins):
+                if name in SOURCE_NAMES or ins and generated.issuperset(ins):
                     generated.update(outs)
                 elif fmt is None and name in ("format", "noformat") and sum(None in s[2] for s in steps) == 1:
                     fmt = _format(name, args, None)
@@ -654,7 +659,7 @@ def filters(text, w=None, h=None, fmt=None, like=STOCK, after=(), flags="", full
             frames.update(_inputs(steps, others, fmt, w, h, full, matrix, like, field, edge, timing))
         if name not in KNOWN:
             raise ValueError(f"the filter {name} is not supported (there are {', '.join(sorted(KNOWN))})")
-        if name in vision_ffmpeg_sources.SOURCES:
+        if name in SOURCE_NAMES:
             frames[outs[0]] = Results([_source(name, args, steps[i + 1:], outs[0], base, video)])
             continue
         got = [Results(f.fork() for f in frames[k]) if k is None or str(k).startswith("#") else frames.pop(k) for k in ins]
@@ -685,26 +690,39 @@ def filters(text, w=None, h=None, fmt=None, like=STOCK, after=(), flags="", full
     got = frames[end] if steps else Results([_frame(fmt, w, h, full, matrix, like, field, edge, timing=timing)])
     if not got[0].sources and (len(got) > 1 or got[0].window != Window() or got[0].view or got[0].states or got[0].numbered()):
         raise ValueError("a filter over time, or one that counts the frames, of a source alone")
+    if got[0].drawn and (len(got) > 1 or len(got[0].inputs) > 1 or got[0].window != Window() or got[0].view or got[0].states or got[0].numbered() or got[0].timed or got[0].around):
+        raise ValueError("a source that moves, with a filter over time, one that counts the frames, or a second video")
     if len(got[0].inputs) > 1:
         _together(got)
     return got if len(got) > 1 else got[0]
 
 
 def _source(name, args, later, link, base, video):
-    """The frame of a source (vision_ffmpeg_sources), whose planes are constants. video: whether the graph reads one."""
-    layouts = vision_ffmpeg_sources.SOURCES[name][1]
+    """The frame of a source. That of vision_ffmpeg_sources has constants for its planes, that of vision_ffmpeg_moving inputs of
+    the model, which are drawn for it. video: whether the graph reads one."""
+    moving = name in vision_ffmpeg_moving.MOVING
+    if moving:
+        layouts, named = vision_ffmpeg_moving.MOVING[name][1:]
+    else:
+        layouts, named = vision_ffmpeg_sources.SOURCES[name][1], False
     behind = next((s for s in later if link in s[2]), None)
-    if len(layouts) == 1:
+    if len(layouts) == 1 and not named:
         fmt = layouts[0]
     elif behind and behind[0] == "format":
         fmt = _format(*behind[:2], None)
         if fmt not in layouts:
             raise ValueError(f"{name} does not draw in {fmt}")
     else:
-        raise ValueError(f"{name}: put format=... right behind it, for it draws in several formats")
+        raise ValueError(f"{name}: put format=... right behind it, for it draws in several formats" if len(layouts) > 1 else
+                         f"{name}: put format={layouts[0]} right behind it")
+    source = vision_ffmpeg_moving if moving else vision_ffmpeg_sources
     try:
-        (w, h), planes, full, matrix, seconds = vision_ffmpeg_sources.picture(name, args, fmt, FORMATS[fmt], parse_size)
-        rate = vision_ffmpeg_sources.rate(vision_ffmpeg_sources.read(name, args))
+        got = source.picture(name, args, fmt, FORMATS[fmt], parse_size)
+        if moving:
+            (w, h), full, matrix, seconds, _ = got
+        else:
+            (w, h), planes, full, matrix, seconds = got
+        rate = vision_ffmpeg_sources.rate(source.read(name, args))
     except ValueError as e:
         raise ValueError(str(e) if name in str(e) else f"{name}={args}: {e}") from None
     if video:  # the frames go together by their times
@@ -715,7 +733,12 @@ def _source(name, args, later, link, base, video):
             raise ValueError(f"{name}: a source that ends, next to a video")
     f = Frame(fmt, w, h, full, matrix, base.like)
     f.nodes, f.count, f.states, f.edges, f.syncs, f.inputs, f.timing = base.nodes, base.count, base.states, base.edges, base.syncs, base.inputs, base.timing
-    f.sources, f.names = frozenset(), [f._name() for _ in planes]
+    f.drawn, f.sources = base.drawn, frozenset()
+    if moving:
+        f.names = _names(f"d{len(f.drawn)}_", len(f.sub))
+        f.drawn.append((f"d{len(f.drawn)}_", f.first, [name, args, fmt]))
+        return f
+    f.names = [f._name() for _ in planes]
     for out, plane in zip(f.names, planes):
         f.nodes.append(helper.make_node("Constant", [], [out], value=numpy_helper.from_array(plane[None, None], out)))
     return f
@@ -747,7 +770,7 @@ def _inputs(steps, others, fmt, w, h, full, matrix, like, field, edge, timing):
         o = others[k - 1]
         f = _frame(o["fmt"], o["w"], o["h"], o["full"], o["matrix"], like, o["field"], edge, timing=timing)
         f.nodes, f.count, f.states, f.edges, f.syncs, f.inputs = first.nodes, first.count, first.states, first.edges, first.syncs, first.inputs
-        f.reports = first.reports
+        f.reports, f.drawn = first.reports, first.drawn
         f.names, f.sources = _names(PREFIX[k - 1], len(f.sub)), frozenset({k})
         first.inputs.append((PREFIX[k - 1], f.first))
         extra[name] = Results([f])
@@ -949,7 +972,8 @@ def frame_model(frames, custom=False):
     for n in nodes:
         n.input[:] = [new.get(i, i) for i in n.input]
         n.output[:] = [new.get(o, o) for o in n.output]
-    for v, f in reversed(videos):
+    fed = videos + [(v, Frame(*made)) for v, made, _ in frame.drawn]  # the inputs that are pictures
+    for v, f in reversed(fed):
         if f.fmt in PACKED:  # [1, H, W, C] -> C planes
             c = len(f.sub)
             nodes = [n for k in times for n in (
@@ -963,7 +987,7 @@ def frame_model(frames, custom=False):
     numbers = [vision_onnx.image(_later(NUMBER, k), (1, 4)) for k in counted]
     kept_in = [vision_onnx.image(s, size) for s, size in zip(states, frame.states)]
     kept_out = [vision_onnx.image(f"{s}_new", size) for s, size in zip(states, frame.states)]
-    images = [i for v, f in videos for i in ends(f, v, times)]
+    images = [i for v, f in fed for i in ends(f, v, times)]
     graph = helper.make_graph(nodes, "ffmpeg", images + numbers + kept_in, ends(frame, "y", range(len(frames))) + kept_out)
     model = helper.make_model(graph, opset_imports=vision_onnx.imports(), ir_version=8)
     model = (vision_onnx.define if custom else vision_onnx.lower)(model)
@@ -985,10 +1009,24 @@ def frame_model(frames, custom=False):
             props["window"] += f" state={len(states)}"
         if len(videos) > 1:
             props["window"] += f" sync={':'.join(map(str, frame.syncs[0]))}"
+    if frame.drawn:
+        props["drawn"] = json.dumps([said for _, _, said in frame.drawn])
     helper.set_model_props(model, props)
     if frame.reports:
         helper.set_model_props(model, {p.key: p.value for p in model.metadata_props} | {"report": json.dumps(frame.reports)})
     return model
+
+
+def drawn(model):
+    """For each source of the model that moves, in the order of its inputs (they are behind those of the videos): an endless
+    iterator of its frames from frame 0 on, each a list of arrays as the model reads them."""
+    said = json.loads(next((p.value for p in model.metadata_props if p.key == "drawn"), "[]"))
+
+    def frames(name, args, fmt):
+        draw = vision_ffmpeg_moving.picture(name, args, fmt, FORMATS[fmt], parse_size)[4]
+        for planes in draw():
+            yield [np.stack(planes, -1)] if fmt in PACKED else [np.ascontiguousarray(p) for p in planes]
+    return [frames(*s) for s in said]
 
 
 def _later(name, k):
