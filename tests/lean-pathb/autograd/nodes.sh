@@ -1,9 +1,15 @@
 #!/usr/bin/env bash
-# The ONNX nodes lean/Autograd/Emit.lean writes for a gradient, run and compared with the instructions of the proved
-# sweep they are written from (lean/AutogradCheck.lean), on every case in cases/.
+# The two unproved ends of the proved autograd, run against the proved middle (lean/AutogradCheck.lean), on every
+# case in cases/:
 #
-# The .want files hold the emitter to what it printed when they were written; this holds what it prints to the
-# gradient `backward_correct` is about. A case with an `emit` line and an answer must be checked, not skipped.
+#   the way out  the ONNX nodes lean/Autograd/Emit.lean writes for a gradient compute what the instructions of the
+#                proved sweep compute;
+#   the way in   each ONNX node of the caller (an `onnx` line), run as ONNX defines it, gives what the program
+#                lean/Autograd/{Onnx,Text}.lean made of it has under that name.
+#
+# The .want files hold the two to what they printed when the files were written; this holds them to the instructions
+# `backward_correct` is about. A case with an answer in nodes must be checked, not skipped, and no node of a case with
+# an answer may be left unread for want of a rule.
 #
 # Exit 77 (skip) when lean or lake is not available.
 set -u
@@ -32,9 +38,21 @@ for f in *.txt; do
     fail=1
   fi
 done
-[ "$checked" -gt 0 ] || { echo "FAIL: no case was checked"; fail=1; }
+read=0
+for f in *.txt; do
+  grep -q '^onnx ' "$f" || continue
+  case "$(tail -n 1 "${f%.txt}.want")" in "exit 0") ;; *) continue ;; esac
+  if printf '%s\n' "$out" | grep -q "^read $f: "; then
+    read=$((read + 1))
+  else
+    echo "FAIL $f: has ONNX nodes and an answer, and they were not run"
+    fail=1
+  fi
+  if printf '%s\n' "$out" | grep "^unread $f: "; then fail=1; fi
+done
+[ "$checked" -gt 0 ] && [ "$read" -gt 0 ] || { echo "FAIL: no case was checked"; fail=1; }
 if [ "$fail" = 0 ]; then
-  echo "PASS tests/lean-pathb/autograd/nodes: the nodes of $checked cases compute the proved gradient"
+  echo "PASS tests/lean-pathb/autograd/nodes: the emitted nodes of $checked cases compute the proved gradient; $(printf '%s\n' "$out" | tail -n 1 | sed 's/.* skipped, \([0-9]*\) nodes read.*/\1/') nodes of $read cases are read as ONNX defines them"
 else
   echo "FAIL tests/lean-pathb/autograd/nodes"
   exit 1
