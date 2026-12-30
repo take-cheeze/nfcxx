@@ -137,7 +137,7 @@ void osr_continuation(cg::Fn &f, const OsrPlan &p, size_t k);
 
 // ---- tls.cpp: thread-local data. Code asks for its address: the data of a context is one block, which each thread gets when it first asks.
 
-constexpr size_t NoTls = (size_t)-1;
+constexpr size_t NoTls = static_cast<size_t>(-1);
 struct Tls {
   size_t id = NoTls, size = 0, align = 1;
   std::string image;       // the first bytes; the others are 0

@@ -1,4 +1,5 @@
 /* bugprone: see ext.h. */
+#include <cstdlib>
 #include <cstring>
 #include "ext.h"
 
@@ -120,11 +121,82 @@ bool missing_comment(const SourceBuffer &buf, size_t at, const char *param, Diag
   return true;
 }
 
+/* Argument `index` of the call whose '(' is the first at or after `at`. */
+size_t argument_start(const std::string &s, size_t at, int index) {
+  size_t p = s.find('(', at);
+  if (p == std::string::npos) return p;
+  int depth = 0;
+  for (++p; p < s.size() && index > 0; ++p) {
+    const char c = s[p];
+    if (c == '(' || c == '{' || c == '[') ++depth;
+    else if (c == ')' || c == '}' || c == ']') --depth;
+    else if (c == ',' && depth == 0) --index;
+  }
+  /* The comment written for it comes first. */
+  for (p = skip_space(s, p); s.compare(p, 2, "/*") == 0;) {
+    const size_t end = s.find("*/", p + 2);
+    if (end == std::string::npos) return end;
+    p = skip_space(s, end + 2);
+  }
+  return p;
+}
+
+/* `T()` or `T(a, b)` at `at`: the comment a parenthesized temporary lacks. */
+bool missing_temporary_comment(const SourceBuffer &buf, size_t at, const char *param, Diagnostic &d) {
+  const std::string &s = buf.text;
+  if (!option_bool("bugprone-argument-comment", "CommentParenthesizedTemporaries", false)) return false;
+  size_t p = at;
+  while (p < s.size() && (word_char(s[p]) || s[p] == ':')) ++p;
+  if (p == at) return false;
+  p = skip_space(s, p);
+  int angle = 0;
+  if (p < s.size() && s[p] == '<') {
+    do {
+      if (s[p] == '<') ++angle;
+      else if (s[p] == '>') --angle;
+      ++p;
+    } while (p < s.size() && angle > 0);
+    p = skip_space(s, p);
+  }
+  if (p >= s.size() || s[p] != '(') return false;
+  int depth = 0;
+  bool comma = false, empty = skip_space(s, p + 1) < s.size() && s[skip_space(s, p + 1)] == ')';
+  for (; p < s.size(); ++p) {
+    if (s[p] == '(' || s[p] == '{' || s[p] == '[' || s[p] == '<') ++depth;
+    else if (s[p] == ')' || s[p] == '}' || s[p] == ']' || s[p] == '>') {
+      if (--depth == 0 && s[p] == ')') break;
+    } else if (s[p] == ',' && depth == 1) comma = true;
+  }
+  if (!empty && !comma) return false;
+  p = skip_space(s, p + 1);
+  const size_t before = skip_space_back(s, at);
+  if (p >= s.size() || (s[p] != ',' && s[p] != ')') || before == 0 || (s[before - 1] != '(' && s[before - 1] != ',')) {
+    return false;
+  }
+  if (s[p] == ')' && s[before - 1] != ',' && option_bool("bugprone-argument-comment", "IgnoreSingleArgument", false)) {
+    return false;
+  }
+  d.message = std::string("argument comment missing for argument '") + param + "'";
+  return true;
+}
+
 bool argument_comment(const SourceBuffer &buf, size_t at, const char *param, Diagnostic &d) {
   const std::string &s = buf.text;
-  const size_t end = skip_space_back(s, at);
   if (param == nullptr) return false;
-  if (end < 4 || s.compare(end - 2, 2, "*/") != 0) return missing_comment(buf, at, param, d);
+  if (*param == '\001') {
+    char *name = nullptr;
+    const long index = std::strtol(param + 1, &name, 10);
+    at = argument_start(s, at, static_cast<int>(index));
+    if (at == std::string::npos || at >= s.size() || s[at] != '{') return false;
+    move_to(buf, at, d);
+    param = name + 1;
+  }
+  const bool temporary = *param == '\002';
+  if (temporary) ++param;
+  const size_t end = skip_space_back(s, at);
+  if (end < 4 || s.compare(end - 2, 2, "*/") != 0) {
+    return temporary && missing_temporary_comment(buf, at, param, d) ? true : missing_comment(buf, at, param, d);
+  }
   const size_t open = s.rfind("/*", end - 2);
   if (open == std::string::npos) return false;
   size_t p = skip_space(s, open + 2);
@@ -224,6 +296,10 @@ bool enum_initializer(const SourceBuffer &buf, size_t at, const char *entity, Di
 
 bool post(const SourceBuffer &buf, size_t at, const char *entity, Diagnostic &d) {
   if (d.check == "bugprone-argument-comment") return argument_comment(buf, at, entity, d);
+  if (d.check == "bugprone-multi-level-implicit-pointer-conversion" &&
+      !option_bool(d.check, "EnableInC", true) && buf.path.size() > 2 && buf.path.compare(buf.path.size() - 2, 2, ".c") == 0) {
+    return false;
+  }
   if (d.check == "bugprone-misleading-setter-of-reference") return declaration_start(buf, at, d);
   if (d.check == "bugprone-invalid-enum-default-initialization") {
     return enum_initializer(buf, at, entity, d);

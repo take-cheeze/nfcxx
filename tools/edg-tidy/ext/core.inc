@@ -825,9 +825,84 @@ static void core_statics(a_scope_ptr s) {
   }
 }
 
+/* clang-tidy reports each declaration of a static function, not only its
+   definition. */
+static void core_static_redeclarations(a_scope_ptr s) {
+  if (core_in_anonymous_namespace(s)) return;
+  for (a_source_sequence_entry_ptr e = s->source_sequence_list; e != NULL; e = e->next) {
+    if (e->entity.kind != iek_src_seq_secondary_decl) continue;
+    a_src_seq_secondary_decl_ptr d = (a_src_seq_secondary_decl_ptr)e->entity.ptr;
+    if (d->entity.kind != iek_routine) continue;
+    a_routine_ptr r = (a_routine_ptr)d->entity.ptr;
+    if (r->compiler_generated || d->declared_storage_class != sc_static || r->special_kind != sfk_none) continue;
+    const char *n = tidy_name(&r->source_corresp);
+    a_line_number line = 0;
+    if (n == NULL || r->source_corresp.is_class_member || !tidy_in_primary(&d->decl_position, &line)) continue;
+    const std::string msg = std::string("function '") + n + "' declared 'static', move to anonymous namespace instead";
+    tidy_report(&d->decl_position, "misc-use-anonymous-namespace", msg.c_str());
+  }
+}
+
+/* bugprone-reserved-identifier: what a system header declares first may be
+   declared again.  The token pass takes a name for reserved; this takes back
+   the ones whose routine or namespace a header already has. */
+static void core_system_redeclarations(a_scope_ptr file) {
+  std::unordered_set<const void *> from_header;
+  std::unordered_set<std::string> c_from_header; /* `extern "C"` is one function in any namespace */
+  std::vector<std::pair<std::pair<const void *, std::string>, a_source_position>> here;
+  std::vector<a_scope_ptr> scopes(1, file);
+  while (!scopes.empty()) {
+    a_scope_ptr s = scopes.back();
+    scopes.pop_back();
+    for (a_source_sequence_entry_ptr e = s->source_sequence_list; e != NULL; e = e->next) {
+      a_source_correspondence *sc = NULL;
+      const void *entity = e->entity.ptr;
+      a_source_position pos = {0, 0};
+      a_scope_ptr inner = NULL;
+      an_il_entry_kind kind = e->entity.kind;
+      if (kind == iek_src_seq_secondary_decl) {
+        a_src_seq_secondary_decl_ptr d = (a_src_seq_secondary_decl_ptr)e->entity.ptr;
+        kind = d->entity.kind;
+        entity = d->entity.ptr;
+        pos = d->decl_position;
+      }
+      if (kind == iek_routine) {
+        sc = &((a_routine_ptr)entity)->source_corresp;
+      } else if (kind == iek_namespace) {
+        a_namespace_ptr n = (a_namespace_ptr)entity;
+        sc = &n->source_corresp;
+        if (!n->is_namespace_alias) inner = n->variant.assoc_scope;
+      }
+      if (inner != NULL) scopes.push_back(inner);
+      if (sc == NULL) continue;
+      if (pos.seq == 0) pos = sc->decl_position;
+      const char *n = tidy_name(sc);
+      a_line_number line = 0;
+      if (n == NULL || n[0] != '_' || pos.seq == 0) continue;
+      if (tidy_in_primary(&pos, &line)) {
+        const a_boolean c = kind == iek_routine && sc->name_linkage != nlk_cplusplus_external;
+        here.emplace_back(std::make_pair(entity, c ? std::string(n) : std::string()), pos);
+      } else {
+        from_header.insert(entity);
+        if (kind == iek_routine && sc->name_linkage != nlk_cplusplus_external) c_from_header.insert(n);
+      }
+    }
+  }
+  for (const auto &h : here) {
+    a_line_number line = 0;
+    a_source_position pos = h.second;
+    if ((from_header.count(h.first.first) || c_from_header.count(h.first.second)) && tidy_in_primary(&pos, &line)) {
+      push_sem_diag(EDG_SEM_PLAIN, "bugprone-reserved-identifier", (uint32_t)line, (uint32_t)pos.column,
+                    "<withdraw>", NULL);
+    }
+  }
+}
+
 static void core_scope(a_scope_ptr s) {
+  if (s->kind == sck_file) core_system_redeclarations(s);
   if (s->kind != sck_file && s->kind != sck_namespace) return;
   core_statics(s);
+  core_static_redeclarations(s);
   for (a_variable_ptr v = s->variables; v != NULL; v = v->next) core_check_variable(v);
   core_global_initializers(s);
 }
@@ -1051,5 +1126,78 @@ static void core_statement(a_statement_ptr s) {
     core_dropped_value(s->variant.for_loop.extra_info->increment);
   }
 }
+
+/* modernize-use-bool-literals: the token pass goes by names; an integer
+   constant that the types say is used as a number takes its finding back. */
+static void bool_literal_number(an_expr_node_ptr o) {
+  if (o == NULL || o->kind != enk_constant || o->type == NULL) return;
+  a_type_ptr t = skip_typerefs(o->type);
+  a_line_number line = 0;
+  if (t->kind != tk_integer || t->variant.integer.bool_type || !tidy_in_primary(&o->expr_range.start, &line)) return;
+  push_sem_diag(EDG_SEM_PLAIN, "modernize-use-bool-literals", (uint32_t)line, (uint32_t)o->expr_range.start.column,
+                "<withdraw>", NULL);
+}
+static void bool_literal_expr(an_expr_node_ptr e) {
+  if (e->kind != enk_operation || e->variant.operation.kind == eok_bool_cast || tidy_is_conversion(e->variant.operation.kind)) return;
+  for (an_expr_node_ptr o = e->variant.operation.operands; o != NULL; o = o->next) bool_literal_number(o);
+}
+static void bool_literal_statement(a_statement_ptr s) {
+  if (s->kind == stmk_return) bool_literal_number(s->expr);
+}
+static RegisterSem bool_literal_reg([] {
+  SemExtension e;
+  e.expr = bool_literal_expr;
+  e.statement = bool_literal_statement;
+  return e;
+}());
+
+/* readability-make-member-function-const: reading a private or protected
+   member keeps a method non-const unless what is read is a number; its
+   pointers, arrays and objects are the object's own state. */
+static void const_member_expr(an_expr_node_ptr e) {
+  static std::unordered_set<an_expr_node_ptr> inner; /* a longer chain judges it */
+  if (g_curr_routine == NULL || e->kind != enk_operation) return;
+  const an_expr_operator_kind op = e->variant.operation.kind;
+  if (op != eok_dot_field && op != eok_points_to_field) return;
+  an_expr_node_ptr o = e->variant.operation.operands;
+  if (o == NULL || o->next == NULL || o->next->kind != enk_field) return;
+  an_expr_node_ptr base = o;
+  an_expr_operator_kind from = op;
+  a_boolean hidden = o->next->variant.field.ptr->source_corresp.access != as_public;
+  while (base != NULL && base->kind == enk_operation) {
+    const an_expr_operator_kind b = base->variant.operation.kind;
+    if (b == eok_dot_field || b == eok_points_to_field) {
+      /* What `->` goes through is a pointer read, judged on its own. */
+      if (from == eok_dot_field) {
+        inner.insert(base);
+        an_expr_node_ptr bo = base->variant.operation.operands;
+        if (bo != NULL && bo->next != NULL && bo->next->kind == enk_field &&
+            bo->next->variant.field.ptr->source_corresp.access != as_public) {
+          hidden = TRUE;
+        }
+      }
+      from = b;
+    } else if (b != eok_indirect && b != eok_ref_indirect && b != eok_cast) {
+      return; /* through a call or a subscript: judged where the member is */
+    }
+    base = base->variant.operation.operands;
+  }
+  if (inner.count(e) || base == NULL || base->kind != enk_variable ||
+      !base->variant.variable.ptr->is_this_parameter) {
+    return;
+  }
+  a_field_ptr f = o->next->variant.field.ptr;
+  /* An array decays, which is no read, when anything on the way is hidden. */
+  if (f->source_corresp.access == as_public && (!hidden || skip_typerefs(f->type)->kind != tk_array)) return;
+  a_type_ptr t = skip_typerefs(f->type);
+  if (t->kind == tk_pointer && t->variant.pointer.is_reference) t = skip_typerefs(t->variant.pointer.type);
+  const a_boolean number = t->kind == tk_float || (t->kind == tk_integer && !t->variant.integer.enum_type);
+  if (!number) g_body_mutates_this = TRUE;
+}
+static RegisterSem const_member_reg([] {
+  SemExtension e;
+  e.expr = const_member_expr;
+  return e;
+}());
 
 static RegisterSem core_reg({core_expr, core_statement, core_routine, core_type, core_scope});

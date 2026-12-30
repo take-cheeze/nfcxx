@@ -340,14 +340,15 @@ bool post(const SourceBuffer &buf, size_t at, const char *entity, Diagnostic &d)
     }
     return true;
   }
-  if (c == "llvmlibc-callee-namespace" && e == "funcref") {
+  if (c == "llvmlibc-callee-namespace" && e.compare(0, 8, "funcref ") == 0) {
     /* From the variable's name to the function's, after its `=` or `{`. */
     const size_t quote = d.message.find('\'', 1);
     const std::string name = d.message.substr(1, quote - 1);
-    for (size_t i = buf.text.find_first_of("={", at); i != std::string::npos;
+    int skip = atoi(e.c_str() + 8);
+    for (size_t i = buf.text.find_first_of("={", at - skip); i != std::string::npos;
          i = buf.text.find(name, i + 1)) {
       if (buf.text.compare(i, name.size(), name) == 0 && !ident_char(buf.text[i - 1]) &&
-          (i + name.size() >= buf.text.size() || !ident_char(buf.text[i + name.size()]))) {
+          (i + name.size() >= buf.text.size() || !ident_char(buf.text[i + name.size()])) && skip-- == 0) {
         /* A qualified name starts at its first part. */
         while (i > 0 && (ident_char(buf.text[i - 1]) || buf.text[i - 1] == ':')) --i;
         move_to(buf, i, d);
@@ -355,6 +356,19 @@ bool post(const SourceBuffer &buf, size_t at, const char *entity, Diagnostic &d)
       }
     }
     return false;
+  }
+  if (c == "llvmlibc-callee-namespace" && e == "constref") {
+    /* A constant holds the function: only when its name is written here. */
+    const std::string name = d.message.substr(1, d.message.find('\'', 1) - 1);
+    size_t i = at;
+    while (i < buf.text.size() && (buf.text[i] == '&' || buf.text[i] == '(' || isspace((unsigned char)buf.text[i]))) ++i;
+    size_t q = i;
+    while (q < buf.text.size() && (ident_char(buf.text[q]) || buf.text[q] == ':')) ++q;
+    const std::string written = buf.text.substr(i, q - i);
+    if (written.size() < name.size() || written.compare(written.size() - name.size(), name.size(), name) != 0 ||
+        (written.size() > name.size() && written[written.size() - name.size() - 1] != ':')) return false;
+    move_to(buf, i, d);
+    return true;
   }
   if (c == "llvmlibc-callee-namespace" && e == "udl") {
     /* From the literal to its suffix, where clang has the call. */
@@ -374,8 +388,11 @@ bool post(const SourceBuffer &buf, size_t at, const char *entity, Diagnostic &d)
   }
   if (c == "llvmlibc-callee-namespace" && e == "callee") {
     /* `errno` and the like: a system macro's own call, which clang leaves. */
-    if (d.message.compare(1, 2, "__") == 0 && d.message.compare(1, 9, "__invoke'") != 0 &&
-        buf.text.compare(at, 2, "__") != 0) return false;
+    if (d.message.compare(1, 2, "__") == 0 && d.message.compare(1, 9, "__invoke'") != 0) {
+      size_t q = at; /* `abi::__cxa_get_globals` writes it */
+      while (q < buf.text.size() && (ident_char(buf.text[q]) || buf.text[q] == ':')) ++q;
+      if (buf.text.substr(at, q - at).find("__") == std::string::npos) return false;
+    }
     /* A namespace the file itself names as LIBC_NAMESPACE is fine. */
     /* Cached: this runs once per call in the file. */
     static std::string seen, ns;

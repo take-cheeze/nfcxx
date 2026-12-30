@@ -177,3 +177,177 @@ const char *end_of(const std::string &head) { return head.data() + head.size(); 
 std::string join(const std::string &a, const std::string &b) { return a.c_str() + b; }
 SRC
 assert_eq "string-cstr leaves pointer arithmetic alone" "$("$BIN" --fast --checks='-*,readability-redundant-string-cstr' "$TMP/cstrptr.cc" -- -std=c++17 2>/dev/null | sed 's/^[^:]*:\([0-9]*:[0-9]*\):.*/\1/')" "3:71"
+
+# Fixes read off the types and the whole file. $1 check; expected: the changed lines.
+cat > "$TMP/fixgap.cc" <<'EOF'
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <fcntl.h>
+#include <memory>
+#include <stdio.h>
+#include <unistd.h>
+#include <vector>
+typedef long long ll;
+struct Big { int a, b; };
+struct Fields { int n; double d; };
+struct Box { static int count(); unsigned sym; void cast(); };
+struct Base { virtual void take(int value); };
+struct Derived : Base { void take(int) override {} };
+typedef int Ref;
+void vars() { ll off; bool b; char *p; double d; Big s; }
+void bounds(ll left, int n, size_t len, int *out) {
+  const int limit = 3;
+  if (left < 0) left = 0;
+  if (n > 7) n = 7;
+  if (len > 45) { len = 45; }
+  *out = n + static_cast<int>(left + len);
+}
+void fill(const std::vector<int> &in, std::vector<int> &sink) {
+  std::vector<int> a;
+  for (size_t i = 0; i < in.size(); ++i) a.push_back(in[i]);
+  std::vector<int> b;
+  for (int x : in) b.push_back(x);
+  sink = a;
+}
+void nest(int x, int y) {
+  if (x > 0 || y) {
+    if (y < 3) vars();
+  }
+  if (x) if (y) if (x > y) vars();
+}
+int through(Box &box, Box *ptr) { return box.count() + ptr->count(); }
+void Box::cast() { Ref r = (Ref)sym; uint8_t z = 0; if (r) z = (uint8_t)sym; (void)z; }
+uint64_t wide(int v) { return std::uint64_t(v) << 3; }
+int __twice__(int _Qx) { return _Qx * 2; }
+int use_twice() { return __twice__(1); }
+void repeat(int);
+void repeat(int);
+int files(int *fds, const char *path) {
+  FILE *f = fopen(path, "rb");
+  int fd = open(path, O_RDONLY);
+  if (strcmp(path, "x")) return pipe(fds);
+  if (!strncmp(path, "y", 1)) return fd;
+  return f == nullptr;
+}
+void own(std::unique_ptr<Big> &q) {
+  std::unique_ptr<Big> p(new Big);
+  q.reset(new Big());
+}
+int chain(int w) {
+  for (;;) {
+    if (w == 1) {
+      break;
+    } else if (w == 2) {
+      w = 1;
+    }
+  }
+  return w;
+}
+EOF
+gap_fixed_by() {
+  cp "$TMP/fixgap.cc" "$TMP/fixedgap.cc"
+  "$BIN" --semantic --fix --checks="-*,$1" "$TMP/fixedgap.cc" -- -std=c++17 >/dev/null 2>&1 || true
+  diff "$TMP/fixgap.cc" "$TMP/fixedgap.cc" | grep '^[<>]'
+}
+assert_eq "fix cppcoreguidelines-init-variables" "$(cat <<'EOF'
+> #include <math.h>
+< void vars() { ll off; bool b; char *p; double d; Big s; }
+> void vars() { ll off = 0; bool b = false; char *p = nullptr; double d = NAN; Big s; }
+EOF
+)" "$(gap_fixed_by cppcoreguidelines-init-variables)"
+assert_eq "fix readability-use-std-min-max" "$(cat <<'EOF'
+<   if (left < 0) left = 0;
+<   if (n > 7) n = 7;
+<   if (len > 45) { len = 45; }
+>   left = std::max<ll>(left, 0);
+>   n = std::min(n, 7);
+>   len = std::min<size_t>(len, 45);
+EOF
+)" "$(gap_fixed_by readability-use-std-min-max)"
+assert_eq "fix performance-inefficient-vector-operation" "$(cat <<'EOF'
+<   for (size_t i = 0; i < in.size(); ++i) a.push_back(in[i]);
+>   a.reserve(in.size());
+> for (size_t i = 0; i < in.size(); ++i) a.push_back(in[i]);
+<   for (int x : in) b.push_back(x);
+>   b.reserve(in.size());
+> for (int x : in) b.push_back(x);
+EOF
+)" "$(gap_fixed_by performance-inefficient-vector-operation)"
+assert_eq "fix readability-redundant-nested-if" "$(cat <<'EOF'
+<   if (x > 0 || y) {
+<     if (y < 3) vars();
+<   }
+<   if (x) if (y) if (x > y) vars();
+>   if ((x > 0 || y) && (y < 3)) 
+>     vars();
+>   
+>   if ((x) && (y) && (x > y)) vars();
+EOF
+)" "$(gap_fixed_by readability-redundant-nested-if)"
+assert_eq "fix cppcoreguidelines-pro-type-member-init" "$(cat <<'EOF'
+< void vars() { ll off; bool b; char *p; double d; Big s; }
+> void vars() { ll off; bool b; char *p; double d; Big s{}; }
+EOF
+)" "$(gap_fixed_by cppcoreguidelines-pro-type-member-init)"
+assert_eq "fix readability-static-accessed-through-instance" "$(cat <<'EOF'
+< int through(Box &box, Box *ptr) { return box.count() + ptr->count(); }
+> int through(Box &box, Box *ptr) { return Box::count() + Box::count(); }
+EOF
+)" "$(gap_fixed_by readability-static-accessed-through-instance)"
+assert_eq "fix google-readability-casting" "$(cat <<'EOF'
+< void Box::cast() { Ref r = (Ref)sym; uint8_t z = 0; if (r) z = (uint8_t)sym; (void)z; }
+< uint64_t wide(int v) { return std::uint64_t(v) << 3; }
+> void Box::cast() { Ref r = static_cast<Ref>(sym); uint8_t z = 0; if (r) z = static_cast<uint8_t>(sym); (void)z; }
+> uint64_t wide(int v) { return static_cast<std::uint64_t>(v) << 3; }
+EOF
+)" "$(gap_fixed_by google-readability-casting)"
+assert_eq "fix bugprone-reserved-identifier" "$(cat <<'EOF'
+< int __twice__(int _Qx) { return _Qx * 2; }
+< int use_twice() { return __twice__(1); }
+> int twice_(int Qx) { return Qx * 2; }
+> int use_twice() { return twice_(1); }
+EOF
+)" "$(gap_fixed_by bugprone-reserved-identifier)"
+assert_eq "fix readability-named-parameter" "$(cat <<'EOF'
+< struct Derived : Base { void take(int) override {} };
+> struct Derived : Base { void take(int /*value*/) override {} };
+EOF
+)" "$(gap_fixed_by readability-named-parameter)"
+assert_eq "fix android-cloexec-fopen" "$(cat <<'EOF'
+<   FILE *f = fopen(path, "rb");
+>   FILE *f = fopen(path, "rbe");
+EOF
+)" "$(gap_fixed_by android-cloexec-fopen)"
+assert_eq "fix android-cloexec-open" "$(cat <<'EOF'
+<   int fd = open(path, O_RDONLY);
+>   int fd = open(path, O_RDONLY | O_CLOEXEC);
+EOF
+)" "$(gap_fixed_by android-cloexec-open)"
+assert_eq "fix android-cloexec-pipe" "$(cat <<'EOF'
+<   if (strcmp(path, "x")) return pipe(fds);
+>   if (strcmp(path, "x")) return pipe2(fds, O_CLOEXEC);
+EOF
+)" "$(gap_fixed_by android-cloexec-pipe)"
+assert_eq "fix bugprone-suspicious-string-compare" "$(cat <<'EOF'
+<   if (strcmp(path, "x")) return pipe(fds);
+>   if (strcmp(path, "x") != 0) return pipe(fds);
+EOF
+)" "$(gap_fixed_by bugprone-suspicious-string-compare)"
+assert_eq "fix readability-redundant-declaration" "$(cat <<'EOF'
+< void repeat(int);
+> 
+EOF
+)" "$(gap_fixed_by readability-redundant-declaration)"
+assert_eq "fix modernize-make-unique" "$(cat <<'EOF'
+<   std::unique_ptr<Big> p(new Big);
+<   q.reset(new Big());
+>   std::unique_ptr<Big> p = std::make_unique<Big>();
+>   q = std::make_unique<Big>();
+EOF
+)" "$(gap_fixed_by modernize-make-unique)"
+assert_eq "fix readability-else-after-return" "$(cat <<'EOF'
+<     } else if (w == 2) {
+>     } if (w == 2) {
+EOF
+)" "$(gap_fixed_by readability-else-after-return)"

@@ -28,7 +28,6 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <tuple>
-#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -432,18 +431,46 @@ class InactiveBranches {
     const auto dead = [&](const Diagnostic &d) {
       /* It reads comments, which the preprocessor does not remove from dead branches. */
       if (d.check == "misc-misleading-bidirectional") return false;
-      for (const auto &[first, last] : found) {
-        if (d.line < first || d.line > last || !load()) continue;
-        const std::set<uint32_t> &live = active_[path];
-        const auto it = live.lower_bound(first);
-        if (it == live.end() || *it > last) return true;
-      }
-      return false;
+      return dead_line(found, path, d.line);
     };
     diags.erase(std::remove_if(diags.begin(), diags.end(), dead), diags.end());
   }
 
+  /* Whether `name` is in what another file contributes to this translation
+     unit: renaming it in this one would part the two. */
+  bool used_elsewhere(const std::string &name) {
+    if (!load()) return true;
+    const auto part = [](char c) { return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_'; };
+    for (size_t p = others_.find(name); p != std::string::npos; p = others_.find(name, p + 1)) {
+      if ((p == 0 || !part(others_[p - 1])) && !part(others_[p + name.size()])) return true;
+    }
+    return false;
+  }
+
+  /* A fix's edits in such a branch: clang-tidy has nothing to edit there. */
+  void drop_edits(const SourceBuffer &buf, std::vector<FixIt> &fixes) {
+    const std::vector<std::pair<uint32_t, uint32_t>> found = branches(buf.text);
+    if (found.empty()) return;
+    const std::string path = absolute_path(buf.path);
+    fixes.erase(std::remove_if(fixes.begin(), fixes.end(),
+                               [&](const FixIt &f) {
+                                 const auto next = std::upper_bound(buf.line_offsets.begin(), buf.line_offsets.end(), f.offset);
+                                 return dead_line(found, path, static_cast<uint32_t>(next - buf.line_offsets.begin()));
+                               }),
+                fixes.end());
+  }
+
  private:
+  bool dead_line(const std::vector<std::pair<uint32_t, uint32_t>> &found, const std::string &path, uint32_t line) {
+    for (const auto &[first, last] : found) {
+      if (line < first || line > last || !load()) continue;
+      const std::set<uint32_t> &live = active_[path];
+      const auto it = live.lower_bound(first);
+      if (it == live.end() || *it > last) return true;
+    }
+    return false;
+  }
+
   /* The first and last lines of each branch of a conditional. */
   static std::vector<std::pair<uint32_t, uint32_t>> branches(const std::string &text) {
     std::vector<std::pair<uint32_t, uint32_t>> found;
@@ -500,6 +527,7 @@ class InactiveBranches {
         }
       } else {
         if (lines != nullptr && out.find_first_not_of(" \t\r", p) < e) lines->insert(line);
+        if (lines != nullptr && lines != &active_[absolute_path(file_)]) others_.append(out, p, e - p + 1);
         ++line;
       }
       p = e + 1;
@@ -512,6 +540,7 @@ class InactiveBranches {
   const std::vector<std::string> flags_;
   bool loaded_ = false, ok_ = false;
   std::map<std::string, std::set<uint32_t>> active_;
+  std::string others_; /* the preprocessed text of the files included */
 };
 
 bool regex_found(const std::optional<std::string> &pattern, const std::string &path, bool def) {
@@ -539,12 +568,51 @@ bool line_passes(const std::vector<LineFilterEntry> &filter, const std::string &
   return false;
 }
 
+/* Writes the parameter's own name in place of `unused` in the finding that
+   follows the routine `hint` names, where the name is known elsewhere. */
+void use_parameter_names(const SourceBuffer &buf, const Diagnostic &hint, std::vector<Diagnostic> &diags) {
+  std::vector<std::string> names;
+  for (size_t at = 0, comma; (comma = hint.hint.find(',', at)) != std::string::npos; at = comma + 1) {
+    names.push_back(hint.hint.substr(at, comma - at));
+  }
+  const size_t from = buf.offset_of(hint.line, hint.col);
+  const size_t open = buf.text.find('(', from);
+  if (open == std::string::npos || buf.text.find_first_of(";{", from) < open) return;
+  size_t index = 0, p = open + 1;
+  int depth = 0;
+  for (Diagnostic &d : diags) {
+    if (d.check != "readability-named-parameter") continue;
+    for (FixIt &f : d.fixes) {
+      for (; p < f.offset && depth >= 0; ++p) {
+        const char c = buf.text[p];
+        if (c == '(' || c == '<' || c == '[' || c == '{') ++depth;
+        else if (c == ')' || c == '>' || c == ']' || c == '}') --depth;
+        else if (c == ',' && depth == 0) ++index;
+      }
+      /* Past the list's end: another routine's finding. */
+      if (p == f.offset && depth == 0 && index < names.size() && !names[index].empty()) {
+        f.replacement = " /*" + names[index] + "*/";
+      }
+    }
+  }
+}
+
 /* Applies NOLINT, renaming, WarningsAsErrors and --line-filter to one file's diagnostics. */
 void finish_diags(const SourceBuffer &buf, std::vector<Diagnostic> &diags, const CliOptions &opts,
-                  const CheckFilter &check_filter, const CheckFilter &werror_filter, FileResult &res) {
+                  const CheckFilter &check_filter, const CheckFilter &werror_filter, FileResult &res,
+                InactiveBranches *inactive = nullptr) {
   if ((opts.fix || !opts.export_fixes.empty()) &&
       std::any_of(diags.begin(), diags.end(), [](const Diagnostic &d) { return wants_synthesized_fix(d.check); })) {
     synthesize_fixes(buf, code_tokens(buf, true), diags);
+    for (Diagnostic &d : diags) {
+      if (d.check != "bugprone-reserved-identifier" || d.fixes.empty()) continue;
+      const size_t a = d.message.find('\''), b = a == std::string::npos ? a : d.message.find('\'', a + 1);
+      if (inactive == nullptr || b == std::string::npos || inactive->used_elsewhere(d.message.substr(a + 1, b - a - 1))) {
+        d.fixes.clear();
+      } else {
+        inactive->drop_edits(buf, d.fixes);
+      }
+    }
   }
   ignore_macros(buf, diags);
   const std::string path = absolute_path(buf.path);
@@ -663,7 +731,8 @@ bool run_token_checks(const SourceBuffer &buf, bool is_cpp, bool is_cuda,
   }
   any |= filter.is_enabled("readability-identifier-length") ||
          filter.is_enabled("modernize-use-trailing-return-type") ||
-         filter.is_enabled("bugprone-switch-missing-default-case") || filter.is_enabled("bugprone-sizeof-expression");
+         filter.is_enabled("bugprone-switch-missing-default-case") || filter.is_enabled("bugprone-sizeof-expression") ||
+         filter.is_enabled("cert-arr39-c");
   any |= token_fallback(filter);
   if (!any) return false;
   /* The language level decides which token checks apply. */
@@ -871,6 +940,55 @@ void run_semantic_checks(const SourceBuffer &buf, bool is_cpp, bool is_cuda, con
   for (size_t n = in.num(), i = 0; i < n; ++i) diags.push_back(get_diag(in));
 }
 
+/* The checks again over the file's macros expanded, for the checks told
+   to look into them. */
+void check_macro_bodies(const SourceBuffer &buf, bool is_cpp, bool is_cuda, const std::vector<std::string> &flags,
+                        const std::string &edg_base_dir, bool semantic, const CheckFilter &filter,
+                        std::vector<Diagnostic> &diags) {
+  bool wanted = false;
+  for (const auto &ci : all_checks()) wanted |= filter.is_enabled(ci.name) && wants_macro_bodies(ci.name);
+  if (!wanted || buf.text.find("define") == std::string::npos) return;
+  const Expansion x = expand_file_macros(buf);
+  const size_t dot = buf.path.rfind('.');
+  const std::string suffix = dot == std::string::npos ? "" : buf.path.substr(dot);
+  const char *dir = getenv("TMPDIR");
+  std::string path = std::string(dir ? dir : "/tmp") + "/edg-tidy-XXXXXX" + suffix;
+  const int fd = mkstemps(&path[0], static_cast<int>(suffix.size()));
+  if (fd < 0) return;
+  const bool written = write(fd, x.text.data(), x.text.size()) == static_cast<ssize_t>(x.text.size());
+  close(fd);
+  SourceBuffer expanded;
+  std::vector<Diagnostic> found;
+  if (written && expanded.load(path)) {
+    run_token_checks(expanded, is_cpp, is_cuda, flags, filter, found);
+    if (semantic) {
+      /* The copy still finds what the file includes beside itself. */
+      std::vector<std::string> with = flags;
+      const size_t slash = buf.path.rfind('/');
+      with.push_back("-I" + (slash == std::string::npos ? std::string(".") : buf.path.substr(0, slash)));
+      FileResult unused;
+      run_semantic_checks(expanded, is_cpp, is_cuda, with, edg_base_dir, filter, {}, found, unused);
+    }
+  }
+  unlink(path.c_str());
+  for (Diagnostic &d : found) {
+    if (d.file != path || d.message == kWithdraw || !wants_macro_bodies(d.check)) continue;
+    const size_t at = expanded.offset_of(d.line, d.col);
+    if (at >= x.expanded.size() || !x.expanded[at]) continue;
+    const size_t from = x.origin[at];
+    const auto next = std::upper_bound(buf.line_offsets.begin(), buf.line_offsets.end(), from);
+    d.file = buf.path;
+    d.line = static_cast<uint32_t>(next - buf.line_offsets.begin());
+    d.col = static_cast<uint32_t>(from - *(next - 1)) + 1;
+    d.fixes.clear();
+    if (std::none_of(diags.begin(), diags.end(), [&](const Diagnostic &o) {
+          return o.check == d.check && o.line == d.line && o.col == d.col;
+        })) {
+      diags.push_back(std::move(d));
+    }
+  }
+}
+
 FileResult process_single_file(const std::string &file_path,
                                const CliOptions &opts,
                                const CompileDatabase &cdb,
@@ -962,6 +1080,12 @@ FileResult process_single_file(const std::string &file_path,
             o.typed = true;
           }
         }
+      } else if (d.message == kHint && d.check == "readability-named-parameter") {
+        use_parameter_names(buf, d, *to);
+      } else if (d.message == kHint) {
+        for (Diagnostic &o : *to) {
+          if (o.check == d.check && o.line == d.line && o.col == d.col) o.hint = d.hint;
+        }
       } else if (!d.hint.empty() && std::any_of(to->begin(), to->end(), [&](const Diagnostic &o) {
                    return o.check == d.check && o.line == d.line && o.col == d.col;
                  })) {
@@ -986,6 +1110,7 @@ FileResult process_single_file(const std::string &file_path,
       }
     }
   }
+  if (!is_cuda) check_macro_bodies(buf, is_cpp, is_cuda, flags, edg_base_dir, run_semantic, check_filter, diags);
   /* misc-header-include-cycle: it needs the order the files are read in. */
   if (check_filter.is_enabled("misc-header-include-cycle") && !is_cuda) {
     std::vector<std::string> user_dirs, sys_dirs, preincludes;
@@ -1090,11 +1215,11 @@ FileResult process_single_file(const std::string &file_path,
       }
     }
   }
-  finish_diags(buf, diags, opts, check_filter, werror_filter, res);
+  finish_diags(buf, diags, opts, check_filter, werror_filter, res, is_cuda ? nullptr : &inactive);
   for (size_t i = 0; i < header_bufs.size(); ++i) {
     header_diags[i].erase(std::remove_if(header_diags[i].begin(), header_diags[i].end(), main_file_only),
                           header_diags[i].end());
-    finish_diags(header_bufs[i], header_diags[i], opts, check_filter, werror_filter, res);
+    finish_diags(header_bufs[i], header_diags[i], opts, check_filter, werror_filter, res, is_cuda ? nullptr : &inactive);
   }
 
   std::stable_sort(res.findings.begin(), res.findings.end(), [](const Finding &a, const Finding &b) {
