@@ -219,12 +219,30 @@ module UopGen
                when :float, :double then [x.lo.to_f, x.hi.to_f]
                when :ffloor then [x.lo.floor.to_f, x.hi.floor.to_f]
                when :fround then [x.lo.round(half: :even).to_f, x.hi.round(half: :even).to_f]
-               when :trunc then return Expr.new(op, a, nil, x.lo.truncate, x.hi.truncate)
+               when :trunc
+                 (v = whole(x)) and return v
+                 return Expr.new(op, a, nil, x.lo.truncate, x.hi.truncate)
                end
       lo, hi = f32(lo), f32(hi) unless wide
       raise Error, "a float that may be infinite" unless lo.finite? && hi.finite?
 
       a.all? { |e| constant?(e) } ? const(lo, wide) : Expr.new(op, a, nil, lo, hi, wide: wide)
+    end
+
+    # The integer that the float E is, where E is an integer that the float holds exactly, clamped by whole numbers: then the
+    # loop computes no floats, and its lanes can be narrower than 32 bits. nil otherwise
+    def whole(e)
+      case e.op
+      when :float, :double
+        v = e.args[0]
+        limit = e.wide ? 2**53 : 2**24
+        v if !float?(v) && v.lo >= -limit && v.hi <= limit
+      when :fmin, :fmax
+        c, x = e.args.partition { |y| constant?(y) }
+        return unless c.size == 1 && x.size == 1 && c[0].arg == c[0].arg.floor && c[0].arg.abs < 2**31 && (v = whole(x[0]))
+
+        alu(e.op == :fmin ? :min : :max, v, const(c[0].arg.to_i))
+      end
     end
 
     # The same with fewer operations, or nil. A division that rounds down is written as (x + k * n) / n - k in ONNX
@@ -1964,7 +1982,13 @@ module UopGen
         c.join("\n")
       end
 
-      def number(coef) = coef.list[0].is_a?(Float) ? (coef.wide ? "double" : "float") : HostImage.type([coef.list.min, 0].min, [coef.list.max, 256].max)
+      # A mask of 0 and 1 is bytes, so that a loop of bytes that is chosen by it stays one of bytes
+      def number(coef)
+        return coef.wide ? "double" : "float" if coef.list[0].is_a?(Float)
+        return "uint8_t" if coef.list.min >= 0 && coef.list.max <= 1
+
+        HostImage.type([coef.list.min, 0].min, [coef.list.max, 256].max)
+      end
 
       # a table that is read inside of an expression
       def lut(e)
@@ -2069,7 +2093,10 @@ module UopGen
         when :mulh then "((int16_t)(((int32_t)(int16_t)#{a[0]} * (int16_t)#{a[1]}) >> 16))"
         when :sel then chosen(e, a)
         when :high then "((uint16_t)(((uint32_t)(uint16_t)#{a[0]} * #{e.arg}u) >> 16))"
-        else "((#{t})(#{%w[int32_t int64_t].include?(t) ? a.map { |x| "(#{t})#{x}" }.join(" #{SIGN[e.op]} ") : a.join(" #{SIGN[e.op]} ")}))"
+        else
+          # (a product of 0s and 1s is their and, of which there are vectors in lanes of bytes)
+          sign = e.op == :mul && e.args.all? { |x| x.lo >= 0 && x.hi <= 1 } ? "&" : SIGN[e.op]
+          "((#{t})(#{%w[int32_t int64_t].include?(t) ? a.map { |x| "(#{t})#{x}" }.join(" #{sign} ") : a.join(" #{sign} ")}))"
         end
       end
 
