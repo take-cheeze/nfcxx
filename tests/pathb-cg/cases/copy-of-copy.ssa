@@ -1,0 +1,119 @@
+# A copy of a copy: an object that was filled from another and is copied on (or returned) while both still hold the same bytes
+# reads the first one, and the copy between them is not made when nothing else reads it (opt.cpp: forward_copies): the result
+# object of a function that returns another's result by value. Not when the first object was written to or passed to a call in
+# between ($changed, $called), nor past the bytes that were copied ($partial).
+
+type :pair = { l, l }
+
+function $touch(l %p) {
+@start
+	storel 99, %p
+	ret
+}
+
+export
+function :pair $pass(l %x, l %y) {
+@start
+	%a =l alloc8 16
+	%b =l alloc8 16
+	%c =l alloc8 16
+	storel %x, %a
+	%a8 =l add %a, 8
+	storel %y, %a8
+	blit %a, %b, 16
+	blit %b, %c, 16
+	ret %c
+}
+
+export
+function :pair $changed(l %x, l %y) {
+@start
+	%a =l alloc8 16
+	%b =l alloc8 16
+	%c =l alloc8 16
+	storel %x, %a
+	%a8 =l add %a, 8
+	storel %y, %a8
+	blit %a, %b, 16
+	storel 5, %a
+	blit %b, %c, 16
+	%v =l loadl %a
+	%c8 =l add %c, 8
+	%w =l loadl %c8
+	%s =l add %v, %w
+	storel %s, %c8
+	ret %c
+}
+
+export
+function :pair $called(l %x, l %y) {
+@start
+	%a =l alloc8 16
+	%b =l alloc8 16
+	storel %x, %a
+	%a8 =l add %a, 8
+	storel %y, %a8
+	blit %a, %b, 16
+	call $touch(l %a)
+	ret %b
+}
+
+export
+function :pair $partial(l %x, l %y) {
+@start
+	%a =l alloc8 16
+	%b =l alloc8 16
+	%c =l alloc8 16
+	storel %x, %a
+	%a8 =l add %a, 8
+	storel %y, %a8
+	storel 1, %b
+	%b8 =l add %b, 8
+	storel 2, %b8
+	blit %a, %b, 8
+	blit %b, %c, 16
+	ret %c
+}
+
+export
+function l $chain(l %x) {
+@start
+	%a =l alloc8 16
+	%b =l alloc8 16
+	%c =l alloc8 16
+	%d =l alloc8 16
+	storel %x, %a
+	%a8 =l add %a, 8
+	storel 4, %a8
+	blit %a, %b, 16
+	blit %b, %c, 16
+	storel 8, %b
+	blit %c, %d, 16
+	%v =l loadl %d
+	%d8 =l add %d, 8
+	%w =l loadl %d8
+	%u =l loadl %b
+	%s =l add %v, %w
+	%t =l add %s, %u
+	ret %t
+}
+
+# >>> driver
+# struct pair { long a, b; };
+# extern struct pair pass(long, long), changed(long, long), called(long, long), partial(long, long);
+# extern long chain(long);
+# int main() {
+# 	for (long x = -3; x < 40; x += 7) {
+# 		struct pair p = pass(x, x * 3);
+# 		if (p.a != x || p.b != x * 3) return 1;
+# 		p = changed(x, x + 1);
+# 		if (p.a != x || p.b != 5 + x + 1) return 2;
+# 		p = called(x, x - 1);
+# 		if (p.a != x || p.b != x - 1) return 3;
+# 		p = partial(x, 50);
+# 		if (p.a != x || p.b != 2) return 4;
+# 		if (chain(x) != x + 4 + 8) return 5;
+# 	}
+# 	return 0;
+# }
+# <<<
