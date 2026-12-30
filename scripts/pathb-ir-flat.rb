@@ -7,7 +7,7 @@
 #   scripts/pathb-ir-flat.rb [--prune-unused] [--strip-leaf-eh] [--inline] [--hoist-pure] [--shrink-eh-frames] [--scope-facts]
 #                            [--max-depth=N] [--max-callee=N] [--max-caller=N] [--big-caller=N] [--max-growth=F] [--max-plain-growth=F] [--max-tiny=N] [--tiers=A,B]
 #                            [--nothrow-extern=NAME,NAME] [--drop-imported=FILE] [--unit-budgets=FILE] [--report]
-#                            [--parts=N [--min=BYTES] [--min-total=BYTES] --prefix=PATH] [FILE.ir | -]
+#                            [--parts=N [--min=BYTES] [--min-total=BYTES] [--jobs=N] --prefix=PATH] [FILE.ir | -]
 #
 # --parts: the module as parts that are compiled side by side (FlatSplit), or on standard output when it is not cut.
 #
@@ -3121,7 +3121,7 @@ end
 
 FLAT_USAGE = "usage: pathb-ir-flat.rb [--prune-unused] [--strip-leaf-eh] [--inline] [--hoist-pure] [--shrink-eh-frames] [--merge-functions] " \
              "[--scope-facts] [--max-depth=N] [--max-callee=N] [--max-caller=N] [--big-caller=N] [--max-growth=F] [--max-plain-growth=F] [--max-tiny=N] [--tiers=A,B] " \
-             "[--nothrow-extern=NAME,NAME] [--drop-imported=FILE] [--unit-budgets=FILE] [--report] [--parts=N [--min=BYTES] [--min-total=BYTES] --prefix=PATH] [FILE.ir | -]\n"
+             "[--nothrow-extern=NAME,NAME] [--drop-imported=FILE] [--unit-budgets=FILE] [--report] [--parts=N [--min=BYTES] [--min-total=BYTES] [--jobs=N] --prefix=PATH] [FILE.ir | -]\n"
 
 # --merge-functions: the calls of a copy of a function (an inline function or a template's instance, or a static function) that is
 # the same as another but for the types its pointers point to go to that other one, as vector<A*>::push_back's to vector<B*>'s. The
@@ -3395,7 +3395,7 @@ class FlatSplit
   # the least IR text of a part (pathb-lto-split.rb's MIN_PART)
   MIN_PART = 200_000
 
-  attr_accessor :parts, :min, :least, :prefix
+  attr_accessor :parts, :min, :least, :prefix, :jobs
 
   def initialize(ir)
     @ir = ir
@@ -3403,6 +3403,7 @@ class FlatSplit
     @min = MIN_PART
     @least = 0
     @prefix = nil
+    @jobs = 1
   end
 
   # The bytes of the text of the nodes [i, stop) of f, each with the space or the parenthesis that follows it.
@@ -3494,6 +3495,19 @@ class FlatSplit
     return text << " 1 1 (extern))\n" if op[0] == :data
 
     text << (marked?(f, :thread, 1) ? " (thread) (extern))\n" : " (extern))\n")
+  end
+
+  # Writes the part p: the module's head and what every part has, the declarations of what it names of part 0, its forms; and the
+  # list of its definitions that other parts name.
+  def write_part(p, head, named, decls, list, globalize)
+    text = head.dup
+    named.each { |s| text << decls[s] if decls[s] } if p > 0
+    text << "\n"
+    File.open("#{@prefix}#{p}.ir", "wb") do |io|
+      io.write(text)
+      list.each { |f| io.write(@ir.show(+"", f) << "\n") }
+    end
+    File.write("#{@prefix}#{p}.globalize", globalize)
   end
 
   # Writes the parts of forms, and what the caller joins their objects with (PATH<K>.globalize, PATH.localize). Returns their number,
@@ -3600,31 +3614,55 @@ class FlatSplit
         return 0 if decls[s].nil?
       end
     end
+    # which definitions other parts name (the lists are small: made here, in the parts' order)
     localize = +""
     local = {}
+    globalized = []
     n.times do |p|
       globalize = +""
-      text = @ir.show(+"", forms[0]) << "\n"
-      common.each { |f| @ir.show(text, f) << "\n" }
-      named[p].each { |s| text << decls[s] if decls[s] } if p > 0
-      text << "\n"
-      File.open("#{@prefix}#{p}.ir", "wb") do |io|
-        io.write(text)
-        out[p].each do |f|
-          io.write(@ir.show(+"", f) << "\n")
-          next unless internal?(f)
+      out[p].each do |f|
+        next unless internal?(f)
 
-          s = syms[f.op[1]]
-          next unless (0...n).any? { |q| q != p && marks[q][s] }
+        s = syms[f.op[1]]
+        next unless (0...n).any? { |q| q != p && marks[q][s] }
 
-          name = @ir.texts[s]
-          globalize << name << "\n"
-          localize << name << "\n" unless local[s]
-          local[s] = true
-        end
+        name = @ir.texts[s]
+        globalize << name << "\n"
+        localize << name << "\n" unless local[s]
+        local[s] = true
       end
-      File.write("#{@prefix}#{p}.globalize", globalize)
+      globalized << globalize
     end
+    head = @ir.show(+"", forms[0]) << "\n"
+    common.each { |f| @ir.show(head, f) << "\n" }
+    # The text of a part is its own work, and most of this pass's time: with --jobs=N, N processes write the parts side by side
+    # (each a copy of this one, so nothing is sent between them). A process that cannot be made leaves its parts to this one.
+    workers = [@jobs, n].min
+    pids = []
+    mine = []
+    n.times { |p| mine << p if workers < 2 || p % workers == 0 }
+    (1...workers).each do |w|
+      pid = begin
+        fork do
+          n.times { |p| write_part(p, head, named[p], decls, out[p], globalized[p]) if p % workers == w }
+          $stdout.flush
+          exit!(0)
+        end
+      rescue NotImplementedError, SystemCallError
+        nil
+      end
+      if pid then pids << pid
+      else n.times { |p| mine << p if p % workers == w }
+      end
+    end
+    mine.each { |p| write_part(p, head, named[p], decls, out[p], globalized[p]) }
+    failed = false
+    pids.each do |pid|
+      Process.wait(pid)
+      failed = true unless $?.exitstatus == 0
+    end
+    raise FlatError, "a process that wrote a part of the module failed" if failed
+
     File.write("#{@prefix}.localize", localize)
     n
   end
@@ -3683,6 +3721,7 @@ def flat_main(argv)
     elsif a.start_with?("--min=") then split.min = a[6..-1].to_i
     elsif a.start_with?("--min-total=") then split.least = a[12..-1].to_i
     elsif a.start_with?("--prefix=") then split.prefix = a[9..-1]
+    elsif a.start_with?("--jobs=") then split.jobs = a[7..-1].to_i
     elsif a.start_with?("--max-depth=") then pass.max_depth = a[12..-1].to_i
     elsif a.start_with?("--max-callee=") then pass.max_callee = a[13..-1].to_i
     elsif a.start_with?("--max-caller=") then pass.max_caller = a[13..-1].to_i

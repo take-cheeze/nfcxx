@@ -1,8 +1,10 @@
-#!/usr/bin/env ruby
+#!/usr/bin/env -S ruby --disable-gems
 # nfcxx: the C++ compiler driver, the Ruby driver (scripts/nfcxx.rb). This file only starts it, so callers that run ./nfcxx keep
 # working. The driver body is scripts/nfcxx-body.rb (in this process).
 # The driver runs in this process, as if Ruby had been started on it ($0 is its path), rather than in a second Ruby started
 # here: that one cost a Ruby start with RubyGems (about 40 ms) on every compile. A RUBY other than this Ruby still runs it.
+# This Ruby starts without RubyGems too (the first line): the driver uses the standard library only, and loading RubyGems
+# was about 30 ms of every compile. Its children have had --disable=gems from RUBYOPT (scripts/nfcxx.rb).
 require "rbconfig"
 # "nfcxx nix ...", "nfcxx nix-shell ..." and the other old commands: the user-space Nix (tools/nix, docs/notes/nix.md), no compile
 if %w[nix nix-shell nix-build nix-instantiate nix-store nix-prefetch-url nix-collect-garbage nix-hash nix-copy-closure nix-daemon nix-env

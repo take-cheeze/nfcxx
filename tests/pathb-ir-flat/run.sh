@@ -237,4 +237,12 @@ grep -q '^(x87-thunk entry' "$work"/parts0/b[012].ir || { echo "FAIL: parts.ir h
 # (parts of one or two functions: f2 uses g_tls of the first part, and only f0, in it, uses g_here)
 grep -qx g_tls "$work/partsa/b0.globalize" && grep -q '^(global "g_tls" int 4 4 (thread) (extern))$' "$work"/partsa/b[1-5].ir &&
   grep -qx f3 "$work/partsa/b.localize" && ! grep -q g_here "$work/partsa/b.localize" || { echo "FAIL: the names across parts"; exit 1; }
+# --jobs=N: N processes write the parts, and the files are those of one
+mkdir "$work/partsj"
+"${flat[@]}" --prune-unused --parts=9 --min=1 --min-total=0 --jobs=3 --prefix="$work/partsj/b" "$work/parts.ir" > /dev/null ||
+  { echo "FAIL: --parts with --jobs"; exit 1; }
+[ "$(cd "$work/partsj" && ls | wc -l)" = "$(cd "$work/partsa" && ls b* | wc -l)" ] || { echo "FAIL: --jobs=3: other files"; exit 1; }
+for g in "$work"/partsa/b*; do
+  cmp -s "$g" "$work/partsj/${g##*/}" || { echo "FAIL: --jobs=3: ${g##*/} differs"; exit 1; }
+done
 echo "pathb-ir-flat: $n files, the same output as pathb-ir-opt.rb"
