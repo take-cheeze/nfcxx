@@ -568,6 +568,9 @@ there where the condition does not hold.
 - `-A`: the address of a symbol is an immediate.
 - `-S`: no tail calls (`-fno-optimize-sibling-calls`).
 - `-N`: null checks are left to the processor (above).
+- `-z`: for size: loops are not aligned and, on x86-64, functions are aligned to 2 bytes, not 16.
+- `-f`: each function in a section of its own, `.text.NAME` (ELF), for the linker's `--gc-sections`; C-SKY has them always.
+- `-B`: no `endbr64` at the start of a function (x86-64), for a program that is not linked for indirect branch tracking.
 - `-V`, `-Y`, `-F`: loops of vectors, of 32 bytes, with sums of floats in another order.
 - `-M`, `-Me`: `sqrt`, `fmin` and `fmax` are the C library's, and may be instructions; `-Me`: `errno` does not matter.
 - `-R`: a line on the standard error output for each loop: how many elements a vector has, or why it was left scalar, with the line of the source if there is a line table.

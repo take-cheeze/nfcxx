@@ -941,6 +941,21 @@ else
   echo "FAIL direct object emission (--obj / -c)"; fail=1
 fi
 
+# for size (-z -f -B): a section for each function, functions aligned to 2 bytes and no endbr64; the same program, also from the
+# code generator's own assembler, and a function that nothing calls leaves the link with --gc-sections
+if "$cg" -z -f -B -o "$work/size.s" "$work/hoist.il" && ! grep -q 'endbr64\|^\.balign 16' "$work/size.s" &&
+   [ "$(grep -c '^\.section \.text\.' "$work/size.s")" = "$(grep -c '^/\* end function' "$work/size.s")" ] &&
+   "$cg" -o "$work/size0.s" "$work/hoist.il" && grep -q endbr64 "$work/size0.s" && ! grep -q '^\.section \.text\.' "$work/size0.s" &&
+   cc -o "$work/size_run" "$work/hoist.c" "$work/size.s" && "$work/size_run" &&
+   "$cg" -z -f -B -c -o "$work/size.o" "$work/hoist.il" && cc -o "$work/size_run2" "$work/hoist.c" "$work/size.o" && "$work/size_run2" &&
+   printf 'export function w $size_unused() {\n@start\n\tret 7\n}\nexport function w $size_used() {\n@start\n\tret 0\n}\n' > "$work/gc.il" &&
+   "$cg" -f -o "$work/gc.s" "$work/gc.il" && printf 'int size_used(void); int main(void) { return size_used(); }\n' > "$work/gc.c" &&
+   cc -Wl,--gc-sections -o "$work/gc_run" "$work/gc.c" "$work/gc.s" && "$work/gc_run" && ! nm "$work/gc_run" | grep -q size_unused; then
+  echo "ok options for size (-z -f -B)"
+else
+  echo "FAIL options for size (-z -f -B)"; fail=1
+fi
+
 # parallel codegen (-j N): byte-for-byte identical to -j 1 on a >64 KiB multi-function module with types, data, dbgfile, float constants and loops
 ruby -e '
   puts "type :pair = { d, l }"

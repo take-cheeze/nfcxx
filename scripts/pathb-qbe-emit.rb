@@ -3,6 +3,7 @@
 # Usage: scripts/mrb.rb scripts/pathb-qbe-emit.rb [--safe] [FILE.ir | -]   QBE IL on stdout (reads stdin for '-' or no argument)
 #          --safe: the checks of -fsafe-pointers (docs/notes/safe-pointers.md)
 #          --string-data (before --extern-data-got and the flags after it): string data as `b "..."` items
+#          --dispatch-tables (after --string-data): mrbbc's two dispatchers as tables of functions (emit_dispatch_table)
 #        scripts/mrb.rb scripts/pathb-qbe-emit.rb --append-weak IL.ssa ASM.s [TARGET]
 #                                                              append `.weak` lines for the IR (weak) definitions
 #
@@ -2385,6 +2386,7 @@ end
 $safe = false
 $inline_copies = false
 $string_data = false
+$dispatch_tables = false
 SP_LEAVE = "#sp-leave"
 
 # A load or store at a slot or a global needs no check: the address is the object's own, the type its own.
@@ -4445,12 +4447,208 @@ def emit_module_head(mod, forms)
   forms.drop(1).each { |f| emit_global(mod, f) if head_of(f) == "global" }
 end
 
+# --dispatch-tables: mrbbc's two dispatchers (tools/mrbbc: mrbbc_user_call_kw takes a method's number, mrbbc_user_yield a
+# block's) as a table of the functions and one indirect call, as scripts/pathb-c-emit.rb writes them. The lowering tests the
+# number in halves and then one by one, a compare and a branch per level, which a code generator without jump tables keeps:
+# seventeen levels for a hundred thousand methods. Opt-in, as --inline-copies. A dispatcher of another shape is emitted as it is.
+
+# A dispatcher's branches as one run (pathb-c-emit.rb's flat_branches): `(let %n bool (lt.s TY REG ...)) (if %n (then LOW)
+# (else HIGH))` is LOW's and then HIGH's.
+def dispatch_flat(stmts, ty, reg)
+  out = []
+  i = 0
+  while i < stmts.length
+    l = stmts[i]
+    b = i + 1 < stmts.length ? stmts[i + 1] : nil
+    if head_of(l) == "let" && l.length == 4 && l[2] == "bool" && head_of(l[3]) == "lt.s" && l[3].length == 4 && l[3][1] == ty &&
+       l[3][2] == reg && head_of(b) == "if" && b.length == 4 && b[1] == l[1] && head_of(b[2]) == "then" && head_of(b[3]) == "else"
+      out.concat(dispatch_flat(b[2].drop(1), ty, reg))
+      out.concat(dispatch_flat(b[3].drop(1), ty, reg))
+      i += 2
+    else
+      out << l
+      i += 1
+    end
+  end
+  out
+end
+
+# The function that a branch's statement `(eval (call void &"F" ARGS))` calls with exactly the registers args, or nil.
+def dispatch_callee(stmt, args)
+  return nil unless head_of(stmt) == "eval" && stmt.length == 2
+  call = stmt[1]
+  return nil unless head_of(call) == "call" && call.length == 3 + args.length && call[2].is_a?(IRSym) && call[2].sig == "&"
+  return nil unless call.drop(3) == args
+  call[2].name
+end
+
+# Is s `(let %N TY (call TY &"NAME" %1))`, a block's field?
+def dispatch_field?(s, reg, name)
+  head_of(s) == "let" && s.length == 4 && s[1] == reg && head_of(s[3]) == "call" && s[3].length == 4 && s[3][2].is_a?(IRSym) &&
+    s[3][2].sig == "&" && s[3][2].name == name && s[3][3] == "%1"
+end
+
+# The parameters of f are the registers %0, %1, ... of these kinds ("int", "long", "ptr").
+def dispatch_params?(f, kinds)
+  return false if head_of(f[3]) != "params" || f[3].length != kinds.length + 1
+  kinds.each_with_index do |kind, i|
+    p = f[3][i + 1]
+    return false unless head_of(p) == "param" && p.length == 4 && p[1] == "%#{i}"
+    return false unless kind == "ptr" ? head_of(p[3]) == "ptr" : p[3] == kind
+  end
+  true
+end
+
+def dispatch_table_data(mod, name, fns)
+  mod.out << "data $#{name} = align 8 { #{fns.map { |fn| fn.nil? ? "l 0" : "l $#{qsym(fn)}" }.join(", ")} }"
+end
+
+# mrbbc_user_call_kw(id, ret, argv, blk, argc, kw): branch k is `(let %n bool (eq int %0 (const int k))) (if %n (then (eval
+# (call void &"mrb_mK" ...)) (return)))`. A branch that calls with the dispatcher's own arguments is a table entry; the others
+# (a body that --prune-uncalled left out) and a number past the table go to NAME__rest, the function without those branches.
+def emit_call_dispatch(mod, f)
+  return false unless dispatch_params?(f, %w[int ptr ptr ptr long long])
+  stmts = f.drop(4)
+  packed = stmts.length >= 2 && stmts[0] == ["let", "%6", "long", ["wshl", "long", "%4", ["const", "int", "2"]]] &&
+           stmts[1] == ["let", "%7", "long", ["or", "long", "%6", "%5"]]
+  pk = packed ? 2 : 0
+  flat = dispatch_flat(stmts.drop(pk), "int", "%0")
+  return false if flat.length < 2 || (flat.length - 2).odd? || flat[flat.length - 1] != ["return"]
+  n = (flat.length - 2) / 2
+  want = packed ? %w[%1 %2 %3 %7] : %w[%1 %2 %3 %4 %5]
+  fns = []
+  rest = []
+  n.times do |k|
+    l = flat[2 * k]
+    b = flat[2 * k + 1]
+    return false unless head_of(l) == "let" && l.length == 4 && l[3] == ["eq", "int", "%0", ["const", "int", k.to_s]]
+    return false unless head_of(b) == "if" && b.length == 3 && b[1] == l[1] && head_of(b[2]) == "then" && b[2].length == 3 &&
+                        b[2][2] == ["return"] && head_of(b[2][1]) == "eval" && head_of(b[2][1][1]) == "call"
+    fn = dispatch_callee(b[2][1], want)
+    fns << fn
+    rest << l << b if fn.nil?
+  end
+  return false if fns.all?(&:nil?)
+  q = qsym(pstr(f[1]))
+  args = "w %p0, l %p1, l %p2, l %p3, l %p4, l %p5"
+  mod.out << "#{f.drop(4).any? { |s| head_of(s) == "static" } ? "" : "export "}function $#{q}(#{args}) {"
+  mod.out << "@start"
+  mod.out << "\t%dtin =w cultw %p0, #{n}"
+  mod.out << "\tjnz %dtin, @dttbl, @dtrest"
+  mod.out << "@dttbl"
+  mod.out << "\t%dti =l extuw %p0"
+  mod.out << "\t%dto =l shl %dti, 3"
+  mod.out << "\t%dta =l add $#{q}__tbl, %dto"
+  mod.out << "\t%dtf =l loadl %dta"
+  unless rest.empty?
+    mod.out << "\tjnz %dtf, @dtgo, @dtrest"
+    mod.out << "@dtgo"
+  end
+  if packed
+    mod.out << "\t%dtk =l shl %p4, 2"
+    mod.out << "\t%dtw =l or %dtk, %p5"
+    mod.out << "\tcall %dtf(l %p1, l %p2, l %p3, l %dtw)"
+  else
+    mod.out << "\tcall %dtf(l %p1, l %p2, l %p3, l %p4, l %p5)"
+  end
+  mod.out << "\tret"
+  mod.out << "@dtrest"
+  mod.out << "\tcall $#{q}__rest(#{args})"
+  mod.out << "\tret"
+  mod.out << "}"
+  dispatch_table_data(mod, "#{q}__tbl", fns)
+  emit_function(mod, [f[0], "#{pstr(f[1])}__rest", f[2], f[3], ["static"], *stmts[0, pk], *rest, flat[2 * n], flat[2 * n + 1]])
+  true
+end
+
+# mrbbc_user_yield(ret, blk, argv, argc): the block's number and three more of its fields, then branch k, `(let %n bool (eq
+# long %4 (const long k))) (if %n (then [(eval (call void &"mrbbc_blk_enter" %1))] (eval (call void &"mrb_bK" %0 %2 %3 %5 %6
+# %7)) [(return)]))`. Every branch is a table entry, and a bit says which of them enter the block first.
+def emit_yield_dispatch(mod, f)
+  return false unless dispatch_params?(f, %w[ptr ptr ptr long])
+  stmts = f.drop(4)
+  return false if stmts.length < 5
+  return false unless dispatch_field?(stmts[0], "%4", "mrbbc_blk_id") && dispatch_field?(stmts[1], "%5", "mrbbc_blk_frame") &&
+                      dispatch_field?(stmts[2], "%6", "mrbbc_blk_home") && dispatch_field?(stmts[3], "%7", "mrbbc_blk_disp")
+  flat = dispatch_flat(stmts.drop(4), "long", "%4")
+  return false if flat.empty? || (flat.length - 1).odd? || flat[flat.length - 1] != ["return"]
+  n = (flat.length - 1) / 2
+  return false if n == 0
+  want = %w[%0 %2 %3 %5 %6 %7]
+  fns = []
+  heap = []
+  n.times do |k|
+    l = flat[2 * k]
+    b = flat[2 * k + 1]
+    return false unless head_of(l) == "let" && l.length == 4 && l[3] == ["eq", "long", "%4", ["const", "long", k.to_s]]
+    return false unless head_of(b) == "if" && b.length == 3 && b[1] == l[1] && head_of(b[2]) == "then"
+    body = b[2].drop(1)
+    body = body[0, body.length - 1] if !body.empty? && body[body.length - 1] == ["return"]
+    if body.length == 2 && dispatch_callee(body[0], %w[%1]) == "mrbbc_blk_enter"
+      heap << k
+      body = body.drop(1)
+    end
+    return false unless body.length == 1
+    fn = dispatch_callee(body[0], want)
+    return false if fn.nil?
+    fns << fn
+  end
+  q = qsym(pstr(f[1]))
+  mod.out << "#{f.drop(4).any? { |s| head_of(s) == "static" } ? "" : "export "}function $#{q}(l %p0, l %p1, l %p2, l %p3) {"
+  mod.out << "@start"
+  mod.out << "\t%dtid =l call $mrbbc_blk_id(l %p1)"
+  mod.out << "\t%dtfr =l call $mrbbc_blk_frame(l %p1)"
+  mod.out << "\t%dtho =l call $mrbbc_blk_home(l %p1)"
+  mod.out << "\t%dtdi =l call $mrbbc_blk_disp(l %p1)"
+  mod.out << "\t%dtin =w cultl %dtid, #{n}"
+  mod.out << "\tjnz %dtin, @dttbl, @dtrest"
+  mod.out << "@dttbl"
+  mod.out << "\t%dto =l shl %dtid, 3"
+  mod.out << "\t%dta =l add $#{q}__tbl, %dto"
+  mod.out << "\t%dtf =l loadl %dta"
+  unless heap.empty?
+    mod.out << "\t%dthb =l shr %dtid, 3"
+    mod.out << "\t%dtha =l add $#{q}__heap, %dthb"
+    mod.out << "\t%dthv =l loadub %dtha"
+    mod.out << "\t%dthm =l and %dtid, 7"
+    mod.out << "\t%dths =l shr %dthv, %dthm"
+    mod.out << "\t%dth1 =l and %dths, 1"
+    mod.out << "\t%dthw =w cnel %dth1, 0"
+    mod.out << "\tjnz %dthw, @dtenter, @dtcall"
+    mod.out << "@dtenter"
+    mod.out << "\tcall $mrbbc_blk_enter(l %p1)"
+    mod.out << "@dtcall"
+  end
+  mod.out << "\tcall %dtf(l %p0, l %p2, l %p3, l %dtfr, l %dtho, l %dtdi)"
+  mod.out << "\tret"
+  mod.out << "@dtrest"
+  mod.out << "\tret"
+  mod.out << "}"
+  dispatch_table_data(mod, "#{q}__tbl", fns)
+  unless heap.empty?
+    bits = Array.new((n + 7) / 8, 0)
+    heap.each { |k| bits[k >> 3] |= 1 << (k & 7) }
+    mod.out << "data $#{q}__heap = { #{bits.map { |b| "b #{b}" }.join(", ")} }"
+  end
+  true
+end
+
+# Was f, one of the two dispatchers, emitted as a table?
+def emit_dispatch_table(mod, f)
+  return false unless f.length > 4 && head_of(f[2]) == "ret" && f[2][1] == "void"
+  return false unless f.drop(4).all? { |s| %w[let if eval return].include?(head_of(s)) }
+  name = pstr(f[1])
+  return emit_call_dispatch(mod, f) if name == "mrbbc_user_call_kw"
+  return emit_yield_dispatch(mod, f) if name == "mrbbc_user_yield"
+  false
+end
+
 # A top-level form's code: a function's, an asm-decl's or an alias's.
 def emit_top_form(mod, f)
     h = head_of(f)
     if h == "function"
       begin
-        emit_function(mod, f)
+        emit_function(mod, f) unless $dispatch_tables && emit_dispatch_table(mod, f)
       rescue Refused => e
         raise Refused, "#{e.message} [in #{pstr(f[1])}]"   # which function holds the unsupported node
       end
@@ -4584,6 +4782,11 @@ def main(argv)
     # each): the same bytes, a fraction of the IL and assembly. Opt-in, as --inline-copies: the PHP front end's
     # build (scripts/php-build.sh) passes it; the default output stays byte-identical to the oracle's.
     $string_data = true
+    args = args.drop(1)
+  end
+  if !args.empty? && args[0] == "--dispatch-tables"
+    # mrbbc's dispatchers as tables (emit_dispatch_table). Opt-in, as --inline-copies.
+    $dispatch_tables = true
     args = args.drop(1)
   end
   if !args.empty? && args[0] == "--extern-data-got"

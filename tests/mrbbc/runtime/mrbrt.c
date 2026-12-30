@@ -3986,19 +3986,49 @@ static MClass **mro_of(MClass *c, long *n) {
 }
 
 /* Whether c is m or has m among its ancestors (its superclasses and the modules it and they include or prepend). */
-static int has_ancestor(MClass *c, MClass *m) {
+static int has_ancestor_walk(MClass *c, MClass *m) {
   for (; c != NULL; c = c->super) {
     long i;
     if (c == m) return 1;
     for (i = 0; i < cls_xr(c)->ninc; i++) {
-      if (has_ancestor(cls_xr(c)->incs[i], m)) return 1;
+      if (has_ancestor_walk(cls_xr(c)->incs[i], m)) return 1;
     }
     for (i = 0; i < cls_xr(c)->npre; i++) {
-      if (has_ancestor(cls_xr(c)->pres[i], m)) return 1;
+      if (has_ancestor_walk(cls_xr(c)->pres[i], m)) return 1;
     }
   }
   return 0;
 }
+#if MRBBC_SMALL_SYMBOLS
+#define has_ancestor has_ancestor_walk
+#else
+/* The walk's answers of this method epoch, by the two classes: the tests of what a value is (a Mutex? a Queue? an Enumerable?)
+ * ask the same few pairs at every send of a program with deep ancestries (a Rails model's class has about a hundred modules).
+ * A class made, a module included, prepended or extended and a collection (which may free a class) all bump the epoch.
+ * -DMRBBC_ANCESTOR_CHECK=1 walks at every hit too and stops at an answer that differs. */
+#define ANCESTOR_ANSWERS 1024
+static struct AncestorAnswer { MClass *c, *m; unsigned long epoch; int yes; } ancestor_answers[ANCESTOR_ANSWERS];
+static int has_ancestor(MClass *c, MClass *m) {
+  struct AncestorAnswer *a;
+  if (c == m) return c != NULL;
+  if (c == NULL) return 0;
+  a = &ancestor_answers[lookup_slot(c, (const char *)m, ANCESTOR_ANSWERS)];
+  if (a->c == c && a->m == m && a->epoch == meth_epoch) {
+#if MRBBC_ANCESTOR_CHECK
+    if (a->yes != has_ancestor_walk(c, m)) {
+      fprintf(stderr, "mrbbc: has_ancestor: a kept answer (%d) differs from the walk\n", a->yes);
+      abort();
+    }
+#endif
+    return a->yes;
+  }
+  a->yes = has_ancestor_walk(c, m);
+  a->c = c;
+  a->m = m;
+  a->epoch = meth_epoch;
+  return a->yes;
+}
+#endif
 
 /* ALIAS copies the current method entry and arity. Its invocation uses the installing class for super lookup,
  * while the body retains the original method name (mruby resolves an alias proc to that name). */
@@ -23638,14 +23668,17 @@ static inline int ic_kept_miss(const SendIC *ic, const MV *recv) {
 
 /* SITE_ANSWERS: what the cells of the program were last filled with, by the receiver's class (a class value: itself), the name, the
  * finder and the call: a site that sees several classes, and a new one, takes the answer from here. Only answers any caller
- * and any receiver of the key gets are here: a cell that is fast, or a kept miss. Each is good for one method epoch. */
+ * and any receiver of the key gets are here: a kept miss, or a filled cell, which is fast or, like the cell of a site that sees its
+ * class again, goes through ic_hit (the visibility, the count, what a call of the method has pending). An answer that fills no
+ * cell (cell 0) is a program's method of a core class under a builtin's name, or one that is not plain (an alias): the sites ask
+ * alias_skips before they come here, which a cell read in place would not. Each is good for one method epoch. */
 #if METH_CACHE_PRUNE
 #define SITE_ANSWERS 16384
 typedef struct SiteAnswer {
   const void *key;
   const char *name;
   int call;
-  signed char finder, tag;
+  signed char finder, tag, cell;
   SendIC ic;
 } SiteAnswer;
 RT_THREAD_TABLE(SiteAnswer, site_answers, SITE_ANSWERS)
@@ -23658,8 +23691,9 @@ static const void *site_key(const MV *recv, int prim, int plain) {
   if (tag_of(recv) == MRBBC_CLS) return cls_of(recv);
   return plain && (!weakref_made || obj_of(recv)->cls != builtin_cls(BC_WEAKREF)) ? obj_of(recv)->cls : NULL;
 }
-static SiteAnswer *site_answer(const void *key, const char *name, int finder) {
-  return &site_answers[lookup_slot((const char *)key + finder, name, SITE_ANSWERS)];
+static SiteAnswer *site_answer(const void *key, const char *name, int finder, int call) {
+  /* (the call too: the sites of one name with one argument and with two do not take each other's place) */
+  return &site_answers[lookup_slot((const char *)key + finder + ((size_t)call << 4), name, SITE_ANSWERS)];
 }
 #endif
 
@@ -23697,9 +23731,15 @@ static __attribute__((noinline)) int find_ic_from(int finder, const MV *caller, 
 #if METH_CACHE_PRUNE
   key = name != NULL ? site_key(recv, prim, plain) : NULL;
   if (key != NULL) {
-    const SiteAnswer *a = site_answer(key, name, finder);
+    const SiteAnswer *a = site_answer(key, name, finder, IC_CALL(argc, kw));
     if (a->key == key && a->name == name && a->ic.epoch == meth_epoch && a->finder == finder && a->tag == tag_of(recv) &&
         a->call == IC_CALL(argc, kw)) {
+      if (!a->cell) {
+        SendIC own = a->ic;
+        if (!own.fast) return ic_hit(&own, finder, caller, recv, name, argc, kw);
+        pending_alias_owner = NULL;
+        return own.fid;
+      }
       *ic = a->ic;
       if (ic->def == NULL) {
         if (tag_of(recv) == MRBBC_CLS) ic->recv = *recv;
@@ -23707,8 +23747,11 @@ static __attribute__((noinline)) int find_ic_from(int finder, const MV *caller, 
       }
       ic->recv = *recv;
       if (plain) obj_of(recv)->kept = 1;
-      pending_alias_owner = NULL;
-      return ic->fid;
+      if (ic->fast) {
+        pending_alias_owner = NULL;
+        return ic->fid;
+      }
+      return ic_hit(ic, finder, caller, recv, name, argc, kw);
     }
   }
   ic->epoch = 0; /* (filled below, or empty) */
@@ -23732,22 +23775,36 @@ static __attribute__((noinline)) int find_ic_from(int finder, const MV *caller, 
     }
   }
 #if METH_CACHE_PRUNE
-  if (prim && id >= 0 && name != NULL && !builtin_name(name) && class_of_value(recv) != NULL) {
-    /* a value of a core class, and the method that the program gives the class: kept as a plain object's is. Not under a builtin's
-     * name: an alias of the builtin hides the program's method from the value it runs on (alias_skips), which a site that takes
-     * the hit in place does not ask. */
+  if (prim && id >= 0 && name != NULL && class_of_value(recv) != NULL) {
+    /* a value of a core class, and the method that the program gives the class: kept as a plain object's is. Not in the cell
+     * under a builtin's name: an alias of the builtin hides the program's method from the value it runs on (alias_skips), which a
+     * site that takes the hit in place does not ask. That one is an answer of the sites only (they have asked). */
     MClass *owner = pending_alias_owner;
     MHit h = find_chain_hit(class_of_value(recv), name, NULL);
     MDef buf;
     const MDef *d = hit_def(h, &buf);
-    if (d != NULL && d->id == id && d->alias_owner == owner && def_plain(d)) {
-      ic->cls = class_of_value(recv);
-      ic->def = h.node;
-      ic->row = h.row;
-      ic->epoch = meth_epoch;
-      ic->recv = *recv;
-      ic->checked = IC_CALL(argc, kw);
-      ic_fast(ic, finder, d);
+    if (d != NULL && d->id == id && d->alias_owner == owner && (def_plain(d) || key != NULL)) {
+      /* (a method that is not plain, an alias of a builtin above all (blank? for empty?), is an answer of the sites too: ic_hit
+       * sets what its call has pending) */
+      SendIC own, *to = builtin_name(name) || !def_plain(d) ? &own : ic;
+      memset(&own, 0, sizeof own);
+      to->cls = class_of_value(recv);
+      to->def = h.node;
+      to->row = h.row;
+      to->epoch = meth_epoch;
+      to->recv = *recv;
+      to->checked = IC_CALL(argc, kw);
+      ic_fast(to, finder, d);
+      if (to == &own && key != NULL) {
+        SiteAnswer *a = site_answer(key, name, finder, IC_CALL(argc, kw));
+        a->key = key;
+        a->name = name;
+        a->call = IC_CALL(argc, kw);
+        a->finder = (signed char)finder;
+        a->tag = (signed char)tag_of(recv);
+        a->cell = 0;
+        a->ic = own;
+      }
     }
   }
 #endif
@@ -23818,13 +23875,16 @@ static __attribute__((noinline)) int find_ic_from(int finder, const MV *caller, 
     }
   }
 #if METH_CACHE_PRUNE
-  if (key != NULL && ic->epoch == meth_epoch && (id >= 0 ? ic->fast && ic->fid == id && ic->checked == IC_CALL(argc, kw) : ic->def == NULL)) {
-    SiteAnswer *a = site_answer(key, name, finder);
+  /* (the cell was emptied above, so one of this epoch is this call's: for id >= 0 the method of the key's class, which the
+   * finder found too (checked), as the fills above have it for any receiver of the key) */
+  if (key != NULL && ic->epoch == meth_epoch && (id >= 0 ? ic->def != NULL && ic->checked == IC_CALL(argc, kw) : ic->def == NULL)) {
+    SiteAnswer *a = site_answer(key, name, finder, IC_CALL(argc, kw));
     a->key = key;
     a->name = name;
     a->call = IC_CALL(argc, kw);
     a->finder = (signed char)finder;
     a->tag = (signed char)tag_of(recv);
+    a->cell = 1;
     a->ic = *ic;
   }
 #endif
@@ -23837,8 +23897,16 @@ int mrbbc_find_ic(int finder, const MV *recv, const char *name, long argc, long 
   SendIC *ic = cell;
   if (ic_kept_miss(ic, recv)) return -1;
   /* fast: a method whose call sets no pending value but the cleared alias owner (def_plain), so its row is not read */
-  if (ic->epoch == meth_epoch && ic->def != NULL && same_value(&ic->recv, recv) && ic->checked == IC_CALL(argc, kw) && ic->fast &&
-      finder != 1) {
+  if (ic->fast && ic->epoch == meth_epoch && ic->checked == IC_CALL(argc, kw) && finder != 1) {
+    if (!same_value(&ic->recv, recv)) {
+      /* another plain object of the cell's class (the objects of a list, one after the other), as mrbbc_find_ic_self takes it */
+      MObj *o;
+      if (tag_of(recv) != MRBBC_OBJ) return find_ic_from(finder, NULL, recv, name, argc, kw, cell);
+      o = obj_of(recv);
+      if (ic->cls != o->cls || obj_sdefs(o) != NULL || obj_ext(o) != NULL) return find_ic_from(finder, NULL, recv, name, argc, kw, cell);
+      ic->recv = *recv;
+      o->kept = 1;
+    }
     pending_alias_owner = NULL;
     return ic->fid;
   }
