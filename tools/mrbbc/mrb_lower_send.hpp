@@ -983,17 +983,20 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.line(spec == plain && c.spec_name != name ? fe_wrap(c, m, c.reg(a), ca.argv, ca.argc, ca.kw, call) : call);
     if (!method_cannot_unwind(sh, m)) emit_unwind_check(c);
   };
-  // PROVEN_ARM: the facts name the receiver's class, so the arm needs no test
-  if (arm_site && !guard_table_mode() && (c.recv_pc != in.pc || sh.accessors.count(c.recv_m) != 0)) {
+  // PROVEN_ARM: the facts name the receiver's class, so the arm needs no test. In guard_table_mode(), only non-accessor
+  // targets are taken (and not inlined) so no class words or accessor-inline changes are needed.
+  if (arm_site && (c.recv_pc != in.pc || sh.accessors.count(c.recv_m) != 0)) {
     std::vector<std::string> classes;
-    if (const int m = proven_arm(sh, c.send_fact, name, n, classes, c.kind == Kind::Main); m >= 0) {
-      emit_arm(m, classes, sfx, true);
+    if (const int m = proven_arm(sh, c.send_fact, name, n, classes, c.kind == Kind::Main);
+        m >= 0 && (!guard_table_mode() || sh.accessors.count(m) == 0)) {
+      emit_arm(m, classes, sfx, !guard_table_mode());
       g_direct_sites.insert({&c.irep, in.pc});
       return;
     }
     std::string core_cls;
-    if (const int m = core_proven_arm(sh, c.send_fact, name, n, core_cls, c.kind == Kind::Main); m >= 0) {
-      emit_arm(m, {core_cls}, sfx, true);
+    if (const int m = core_proven_arm(sh, c.send_fact, name, n, core_cls, c.kind == Kind::Main);
+        m >= 0 && (!guard_table_mode() || sh.accessors.count(m) == 0)) {
+      emit_arm(m, {core_cls}, sfx, !guard_table_mode());
       g_direct_sites.insert({&c.irep, in.pc});
       return;
     }
