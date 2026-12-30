@@ -433,6 +433,8 @@ void CheckFilter::add_rules(const std::string &glob_list) {
       }
       if (!r.pattern.empty()) {
         rules_.push_back(std::move(r));
+        answers_[0].clear();
+        answers_[1].clear();
       }
     }
     if (comma == std::string::npos) break;
@@ -532,6 +534,14 @@ std::string CheckFilter::reported_name(const std::string &check) const {
 
 bool CheckFilter::is_enabled(const std::string &check_name, bool default_state) const {
   if (is_opt_in(check_name)) default_state = false;
+  const auto known = answers_[default_state].find(check_name);
+  if (known != answers_[default_state].end()) return known->second;
+  const bool answer = evaluate(check_name, default_state);
+  answers_[default_state].emplace(check_name, answer);
+  return answer;
+}
+
+bool CheckFilter::evaluate(const std::string &check_name, bool default_state) const {
   auto eval_direct = [&](const std::string &name, bool def) {
     bool state = def;
     for (const auto &r : rules_) {

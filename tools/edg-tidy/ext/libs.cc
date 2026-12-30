@@ -116,6 +116,7 @@ bool is_header_file(const std::string &path) {
 
 /* The value `name` is #defined to in this file, or "". */
 std::string macro_value(const std::string &text, const char *name) {
+  if (text.find(name) == std::string::npos) return std::string();
   std::smatch m;
   const std::regex re(std::string("(^|\\n)[ \\t]*#[ \\t]*define[ \\t]+") + name + "[ \\t]+([^\\r\\n]*)");
   return std::regex_search(text, m, re) ? m[2].str() : std::string();
@@ -345,7 +346,15 @@ bool post(const SourceBuffer &buf, size_t at, const char *entity, Diagnostic &d)
     const size_t quote = d.message.find('\'', 1);
     const std::string name = d.message.substr(1, quote - 1);
     int skip = atoi(e.c_str() + 8);
-    for (size_t i = buf.text.find_first_of("={", at - skip); i != std::string::npos;
+    /* Only within this declaration: its `;` outside any bracket. */
+    size_t end = at;
+    for (int depth = 0; end < buf.text.size(); ++end) {
+      const char ch = buf.text[end];
+      if (ch == '(' || ch == '{' || ch == '[') ++depth;
+      else if (ch == ')' || ch == '}' || ch == ']') --depth;
+      else if (ch == ';' && depth <= 0) break;
+    }
+    for (size_t i = buf.text.find_first_of("={", at - skip); i < end;
          i = buf.text.find(name, i + 1)) {
       if (buf.text.compare(i, name.size(), name) == 0 && !ident_char(buf.text[i - 1]) &&
           (i + name.size() >= buf.text.size() || !ident_char(buf.text[i + name.size()])) && skip-- == 0) {

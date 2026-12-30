@@ -574,11 +574,16 @@ static void lib_default_element(a_dynamic_init_ptr d) {
   an_expr_node_ptr a = d->variant.constructor.args;
   /* A member initializer is reported at the member, which is not recorded. */
   if (a == NULL || a->generated_default_arg || d->is_constructor_init) return;
+  /* A braced list that makes a temporary records its brace only here. */
+  if (a->kind == enk_temp_init && a->expr_range.start.seq == 0 && a->position.seq != 0 && d->is_braced_initializer) {
+    lib_default_ctor(d, a->position);
+    return;
+  }
   a_source_position pos = a->expr_range.start;
   if (pos.seq == 0 && g_element_pos != NULL) pos = *g_element_pos;
   /* A converted argument shares its position with this construction, which
      clang starts further back, at the type or the brace. */
-  if (pos.seq != 0 && a->kind != enk_temp_init) {
+  if (pos.seq != 0 && a->kind != enk_temp_init && !d->is_braced_initializer) {
     lib_default_ctor(d, pos, d->is_explicit_cast ? std::string("list;0;x") : std::string());
     return;
   }
@@ -718,7 +723,7 @@ static void lib_callee_namespace(an_expr_node_ptr e) {
   in_arg = written;
   if (g_in_instance == 0 && g_target == NULL && tidy_in_primary(&in_arg, &line)) {
     char id[32];
-    snprintf(id, sizeof(id), "ref %p", (void *)r);
+    snprintf(id, sizeof(id), "ref %p%s", (void *)r, r->source_corresp.is_class_member ? " m" : "");
     push_sem_diag(EDG_SEM_PLAIN, "misc-include-cleaner", (uint32_t)line, (uint32_t)written.column, id, NULL);
   }
   if (lib_is_builtin(&r->source_corresp) && !(strcmp(n, "move") == 0 && params > 1)) return;
@@ -753,6 +758,7 @@ static void lib_lambda_pointer(an_expr_node_ptr expr, const LibCall &c) {
   if (o == NULL) return;
   const a_source_position &at = o->expr_range.start.seq != 0 ? o->expr_range.start
                                 : expr->expr_range.start.seq != 0 ? expr->expr_range.start : expr->position;
+  tidy_check_lambda_swappable((a_type_ptr)parent_class_of(r), TRUE);
   lib_report_callee(at, "__invoke");
 }
 
@@ -785,6 +791,35 @@ static void lib_operator_namespace(an_expr_node_ptr expr, const LibCall &c) {
         return;
       }
     }
+  }
+  /* `a[i]` and `f(x)` that depend on the template are resolved in the
+     instantiations only, and clang has them at the object. */
+  if ((r->variant.opname_kind == onk_subscript || r->variant.opname_kind == onk_function_call) &&
+      lib_instance_routine == NULL && g_curr_routine != NULL && g_curr_routine->is_prototype_instantiation &&
+      o != NULL && o->type != NULL && is_template_dependent_type(o->type)) {
+    return;
+  }
+  if (r->variant.opname_kind == onk_subscript || r->variant.opname_kind == onk_function_call) {
+    static std::unordered_set<unsigned long long> resolved; /* outside any instantiation */
+    const unsigned long long key = ((unsigned long long)at.seq << 16) | at.column;
+    if (lib_instance_routine == NULL) {
+      resolved.insert(key);
+    } else if (!resolved.count(key) &&
+               /* A generic lambda has no prototype walked: only what is of
+                  its own parameters depends on it. */
+               (!lib_instance_routine->source_corresp.is_class_member ||
+                !tidy_is_lambda_class((a_type_ptr)parent_class_of(lib_instance_routine)) ||
+                (o != NULL && o->kind == enk_variable && o->variant.variable.ptr->is_parameter))) {
+      /* A member of `this` has no position of its own. */
+      if (o != NULL && o->expr_range.start.seq != 0) at = o->expr_range.start;
+      else if (expr->expr_range.start.seq != 0) at = expr->expr_range.start;
+    }
+  }
+  /* `operator new(n)` written out is at the name. */
+  if ((r->variant.opname_kind == onk_new || r->variant.opname_kind == onk_array_new ||
+       r->variant.opname_kind == onk_delete || r->variant.opname_kind == onk_array_delete) &&
+      c.fn != NULL && c.fn->expr_range.start.seq != 0) {
+    at = c.fn->expr_range.start;
   }
   lib_report_callee(at, lib_instance_name(r, n).c_str());
 }
@@ -1040,6 +1075,13 @@ static void lib_id_loop(a_statement_ptr s) {
 
 /* `&L::f` and a function's address that was folded into a constant: no
    expression names the function. */
+/* A member function that has no object: naming it is naming a function. */
+static a_boolean lib_is_static_member(a_routine_ptr r) {
+  const a_type_ptr t = skip_typerefs(r->type);
+  return r->source_corresp.is_class_member && t->kind == tk_routine && t->variant.routine.extra_info != NULL &&
+         t->variant.routine.extra_info->this_class == NULL;
+}
+
 static void lib_constant_reference(an_expr_node_ptr expr) {
   if (expr->kind != enk_constant || expr->compiler_generated || expr->expr_range.start.seq == 0) return;
   a_constant_ptr c = expr->variant.constant.ptr;
@@ -1053,7 +1095,8 @@ static void lib_constant_reference(an_expr_node_ptr expr) {
   const char *n = tidy_name(&r->source_corresp);
   a_boolean in_class = FALSE;
   if (n == NULL || lib_is_builtin(&r->source_corresp) ||
-      lib_outer_namespace_is_libc(&r->source_corresp, &in_class) || (in_class && c->kind != ck_ptr_to_member)) {
+      lib_outer_namespace_is_libc(&r->source_corresp, &in_class) ||
+      (in_class && c->kind != ck_ptr_to_member && !lib_is_static_member(r))) {
     return;
   }
   lib_report(expr->expr_range.start, "llvmlibc-callee-namespace",
@@ -1062,8 +1105,29 @@ static void lib_constant_reference(an_expr_node_ptr expr) {
              "constref");
 }
 
+/* `&run` and `p = T::run` name a static member function without calling it. */
+static void lib_static_member_address(an_expr_node_ptr expr) {
+  if (expr->kind != enk_operation || expr->compiler_generated) return;
+  const an_expr_operator_kind op = expr->variant.operation.kind;
+  an_expr_node_ptr o = expr->variant.operation.operands;
+  if (op == eok_dot_static || op == eok_points_to_static) return; /* `obj.f` is a member access */
+  if (op == eok_call || op == eok_dot_member_call || op == eok_points_to_member_call) {
+    o = o == NULL ? NULL : o->next; /* the first operand is what is called */
+  }
+  for (; o != NULL; o = o->next) {
+    if (o->kind != enk_routine || o->compiler_generated || o->expr_range.start.seq == 0) continue;
+    a_routine_ptr r = o->variant.routine.ptr;
+    if (r == NULL || r->compiler_generated || r->special_kind != sfk_none || !lib_is_static_member(r)) continue;
+    a_boolean in_class = FALSE;
+    const char *n = tidy_name(&r->source_corresp);
+    if (n == NULL || lib_outer_namespace_is_libc(&r->source_corresp, &in_class)) continue;
+    lib_report_callee(o->expr_range.start, lib_instance_name(r, n).c_str());
+  }
+}
+
 static void lib_expr(an_expr_node_ptr expr) {
   lib_callee_namespace(expr);
+  lib_static_member_address(expr);
   lib_constant_reference(expr);
   if (expr->kind == enk_temp_init) {
     lib_default_ctor(expr->variant.init.dynamic_init, expr->expr_range.start);
@@ -1159,7 +1223,7 @@ static void lib_constant_callees(a_variable_ptr v, a_constant_ptr c, int depth,
   const char *n = tidy_name(&r->source_corresp);
   a_boolean in_class = FALSE;
   if (n == NULL || lib_is_builtin(&r->source_corresp) || lib_outer_namespace_is_libc(&r->source_corresp, &in_class) ||
-      (in_class && c->kind != ck_ptr_to_member)) {
+      (in_class && c->kind != ck_ptr_to_member && !lib_is_static_member(r))) {
     return;
   }
   /* One column apart, so that two mentions of a name are two diagnostics. */
@@ -1217,6 +1281,45 @@ static void lib_statement(a_statement_ptr s) {
                      "result from function '" + c.name + "' is unused");
         }
       }
+    }
+  }
+}
+
+static void lib_instantiation(a_routine_ptr r);
+
+/* What a class has that no call in the file names: the virtual functions and
+   constructors of a template's instantiation, and the instantiations of a
+   generic lambda that a library header calls. */
+static void lib_class_instantiations(a_type_ptr t) {
+  if (t == NULL || (t->kind != tk_class && t->kind != tk_struct)) return;
+  const a_boolean lambda = tidy_is_lambda_class(t);
+  if (!lambda && (!t->variant.class_struct_union.is_template_class ||
+                  t->variant.class_struct_union.is_prototype_instantiation)) return;
+  a_class_type_supplement_ptr supp = class_type_supp(t);
+  if (supp == NULL || supp->assoc_scope == NULL) return;
+  if (lambda) tidy_check_lambda_swappable(t, FALSE);
+  for (a_routine_ptr r = supp->assoc_scope->routines; r != NULL; r = r->next) {
+    lib_instantiation(r);
+  }
+}
+
+/* The calls of a default member initializer, which no walked body holds where
+   the constructors are implicit. */
+static void lib_expr(an_expr_node_ptr expr);
+static void lib_field_callees(a_type_ptr t) {
+  if (t == NULL || (t->kind != tk_class && t->kind != tk_struct && t->kind != tk_union)) return;
+  for (a_field_ptr f = t->variant.class_struct_union.field_list; f != NULL; f = f->next) {
+    a_line_number line = 0;
+    if (!f->has_initializer || f->initializer == NULL || !tidy_in_primary(&f->source_corresp.decl_position, &line)) continue;
+    const a_dynamic_init_ptr di = f->initializer;
+    an_expr_node_ptr e = di->kind == dik_expression || di->kind == dik_call_returning_class_via_cctor
+                             ? di->variant.expression
+                             : di->kind == dik_constructor ? di->variant.constructor.args : NULL;
+    for (; e != NULL; e = di->kind == dik_constructor ? e->next : NULL) {
+      lib_mentions(e, [](an_expr_node_ptr n) {
+        lib_expr(n);
+        return (a_boolean)FALSE;
+      });
     }
   }
 }
@@ -1428,7 +1531,8 @@ static void lib_member_use(an_expr_node_ptr e) {
   }
   if (member == NULL || !member->is_class_member || object->type == NULL) return;
   a_line_number line = 0;
-  a_source_position at = e->position;
+  /* Clang visits the access before what it is of: where the expression starts. */
+  a_source_position at = e->expr_range.start.seq != 0 ? e->expr_range.start : e->position;
   if (at.seq == 0 || !tidy_in_primary(&at, &line)) return;
   a_type_ptr t = skip_typerefs(object->type);
   if (t->kind == tk_pointer) t = skip_typerefs(t->variant.pointer.type);
@@ -1471,7 +1575,11 @@ static RegisterSem lib_reg([] {
       lib_local_statics(scope_for_routine_or_null(r));
     }
   };
-  e.type = lib_type;
+  e.type = [](a_type_ptr t) {
+    lib_field_callees(t);
+    lib_class_instantiations(t);
+    lib_type(t);
+  };
   e.scope = lib_scope;
   e.ctor = lib_default_element;
   return e;

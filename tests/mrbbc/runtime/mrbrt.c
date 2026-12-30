@@ -2694,6 +2694,50 @@ static inline size_t frozen_slot(const char *p, size_t mask) {
   return (size_t)(((uint64_t)(uintptr_t)p * UINT64_C(0x9E3779B97F4A7C15)) >> 32) & mask;
 }
 static void frozen_lit_add(MV *dst, const char *p, long n) __attribute__((noinline));
+#if WORKERS_ON
+/* The literals a thread met first while a ThreadRactor ran (the table above is one process's, and is left alone then): a
+ * table of the thread's own, so that a literal in a lane's loop is still one String for that thread and allocates once. No
+ * collection runs while it has an entry (a worker never collects, and the starting thread does not while a worker lives):
+ * a worker's goes with the worker, the starting thread's at the last join (held_lits_drop), and a literal met again later is
+ * the process's. */
+static RT_TLS FrozenLit *held_lits;
+static RT_TLS size_t held_lits_cap, held_lits_n;
+static void held_lit(MV *dst, const char *p, long n) __attribute__((noinline));
+static void held_lit(MV *dst, const char *p, long n) {
+  size_t mask, k;
+  if (held_lits_n * 2 >= held_lits_cap) {
+    size_t cap = held_lits_cap == 0 ? 64 : held_lits_cap * 2, i;
+    FrozenLit *table = calloc(cap, sizeof *table);
+    if (table == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+    for (i = 0; i < held_lits_cap; i++) {
+      if (held_lits[i].p == NULL) continue;
+      for (k = frozen_slot(held_lits[i].p, cap - 1); table[k].p != NULL; k = (k + 1) & (cap - 1)) {}
+      table[k] = held_lits[i];
+    }
+    free(held_lits);
+    held_lits = table;
+    held_lits_cap = cap;
+  }
+  mask = held_lits_cap - 1;
+  for (k = frozen_slot(p, mask); held_lits[k].p != NULL; k = (k + 1) & mask) {
+    if (held_lits[k].p == p && held_lits[k].n == n) {
+      rc_fput(dst, held_lits[k].v);
+      return;
+    }
+  }
+  mrbbc_str_new(dst, p, n);
+  freeze_object(dst);
+  held_lits[k].p = p;
+  held_lits[k].n = n;
+  held_lits[k].v = *dst;
+  held_lits_n++;
+}
+static void held_lits_drop(void) {
+  free(held_lits);
+  held_lits = NULL;
+  held_lits_cap = held_lits_n = 0;
+}
+#endif
 void mrbbc_str_new_frozen(MV *dst, const char *p, long n) {
   if (frozen_lits_cap != 0) {
     size_t mask = frozen_lits_cap - 1, k;
@@ -2704,11 +2748,12 @@ void mrbbc_str_new_frozen(MV *dst, const char *p, long n) {
       }
     }
   }
-  if (world_held()) { /* (the table is one process's: a literal met first while a ThreadRactor runs is a String of its own) */
-    mrbbc_str_new(dst, p, n);
-    freeze_object(dst);
+#if WORKERS_ON
+  if (world_held()) { /* (the table is one process's: a literal met first while a ThreadRactor runs is the thread's own) */
+    held_lit(dst, p, n);
     return;
   }
+#endif
   frozen_lit_add(dst, p, n);
 }
 
@@ -2890,6 +2935,10 @@ void mrbbc_str_new_arg(MV *dst, const char *p, long n, MV *cell, int ary) {
     return;
   }
   if (!is_str(cell)) {
+    if (world_held()) { /* (the cell is the program's, and what the collector keeps of it is the table's: not filled now) */
+      mrbbc_str_new_frozen(dst, p, n);
+      return;
+    }
     mrbbc_str_new_frozen(cell, p, n);
   }
   rc_fput(dst, *cell);
@@ -5768,7 +5817,8 @@ static void case_eq_settle(void) {
     own |= cls_xr(str)->npre != 0 && find_in_pres_hit(str, names[j], NULL, &sym).node != NULL;
     own |= find_own_cached(str, names[j]).node != NULL;
   }
-  mrbbc_rt_case_eq = own ? 2 : 0;
+  /* (two threads that settle it at once store the same answer) */
+  __atomic_store_n(&mrbbc_rt_case_eq, own ? 2 : 0, __ATOMIC_RELAXED);
 }
 
 /* Kernel.warn, Kernel.puts and Kernel.print: module functions, which are Kernel's own singleton methods, so a method that the
@@ -5992,8 +6042,9 @@ int mrbbc_find_super_of(const MV *self, const MV *target, int singleton, const c
  * for the builtin initialize (nil); NoMethodError when there is none. */
 static int data_builtin_name(const char *name);
 static int exception_class(MClass *c);
-static const char *super_builtin_name;
-static int super_core; /* CORE_SUPER: super_builtin_name is the core class's own builtin (mrbbc_super_core) */
+/* (each thread's own: a super in a worker thread answers through them beside another's) */
+static RT_TLS const char *super_builtin_name;
+static RT_TLS int super_core; /* CORE_SUPER: super_builtin_name is the core class's own builtin (mrbbc_super_core) */
 static int core_lacks(const MV *recv, const char *name);
 static int module_op_call(MV *ret, MV *argv, long argc, long kw, const char *name);
 /* attr_reader, attr_writer and attr_accessor: 0, 1 and 2 (attr: 0), or -1 for another name */
@@ -23087,7 +23138,9 @@ void mrbbc_str_justify(MV *dst, const MV *recv, const MV *first, long n, const M
  * unless it is short enough for an inline String, which costs less than the borrowed one's own record */
 static MV str_part(const MStr *s, long off, long n) {
 #if STR_VIEW_ON
-  if (n >= STR_VIEW_MIN && !world_held() && (str_is_view(s) || (!str_borrowed(s) && s->p != s->inline_buf && !s->sub && !HDR(s)->stack && !str_fixed(s)))) {
+  /* (while a ThreadRactor runs, only of a String that is a view already: the new view then reads it and writes nothing in it;
+   * a String that would become one is another thread's to read, and is copied) */
+  if (n >= STR_VIEW_MIN && (str_is_view(s) || (!world_held() && !str_borrowed(s) && s->p != s->inline_buf && !s->sub && !HDR(s)->stack && !str_fixed(s)))) {
     MV v = new_str_static_value(s->p + off, n);  /* the view first: the owner's allocation may collect */
     int mark = gc_protect(&v);
     MStr *view = str_of(&v), *parent = (MStr *)s;
@@ -23728,7 +23781,7 @@ static __attribute__((noinline)) int find_ic_from(int finder, const MV *caller, 
     }
     return ic_hit(ic, finder, caller, recv, name, argc, kw);
   }
-  if (mrbbc_rt_case_eq == 1) case_eq_settle();
+  if (__atomic_load_n(&mrbbc_rt_case_eq, __ATOMIC_RELAXED) == 1) case_eq_settle();
   /* (an alias of the builtin runs on this very value: the answer is for it alone) */
   if (prim && alias_skips(recv, name))
     return finder == 0 ? mrbbc_find(recv, name, argc, kw) : finder == 1 ? find_send_from(caller, recv, name, argc, kw)
@@ -27974,8 +28027,8 @@ void mrbbc_const_get2(MV *dst, const MV *mod, const MV *name, const MV *inherit)
  * recv's class chain (a top-level def is public in this mruby, so it counts). Any other name is an error, as the builtin
  * names are not listed. */
 /* respond_to?'s include_all while mrbbc_reflect answers it (the argument respond_to_missing? gets) */
-static MV respond_all = MRBBC_NIL_INIT;
-static int respond_all_on;
+static RT_TLS MV respond_all = MRBBC_NIL_INIT;
+static RT_TLS int respond_all_on;
 static void reflect_kind(MV *dst, const MV *recv, const MV *arg, int which) __attribute__((noinline));
 static void reflect_respond(MV *dst, const MV *recv, const MV *arg) __attribute__((noinline));
 /* class_of_value, with the common receivers' classes (a program object, and the builtin classes once made) read here */
@@ -34576,7 +34629,7 @@ static int64_t data_hash(const MV *v, int depth) {
 
 /* The superclass method the lookup chose for a Data's or a Struct's method (super_lookup): its builtin of the name, which
  * mrbbc_super_builtin runs; NULL when the lookup chose none (the builtin initialize, whose value is nil). */
-static const char *super_builtin_name = NULL;
+static RT_TLS const char *super_builtin_name = NULL;
 
 static int data_builtin_name(const char *name) {
   static const char *const names[] = {"to_h", "inspect", "to_s", "==", "eql?", "hash", "members"};
@@ -44958,8 +45011,8 @@ void mrbbc_gc_set_threshold(long bytes) {
  * (a method other than the ones it was lowered for), and an owner reuses nothing once the epoch has moved since it started.
  * A pooled instance is still an object of the collector (it is on the list, its ivars are valid); a collection empties
  * every pool (esc_gen), so the pools need no marking. */
-static long esc_epoch = 1;
-static int esc_off;            /* the epoch ran out: nothing is reused any more */
+static RT_TLS long esc_epoch = 1; /* (a thread's own, as its cell below: no pool is used while a worker thread runs) */
+static RT_TLS int esc_off;            /* the epoch ran out: nothing is reused any more */
 static unsigned long esc_reused; /* instances a new took from a pool (MRBBC_GC_STATS=2) */
 static RT_TLS MV esc_cell = MRBBC_NIL_INIT;            /* the owned instance a method returned (mrbbc_esc_ret), until its caller takes it */
 static RT_TLS int esc_cell_set;
@@ -58183,6 +58236,7 @@ static void *worker_main(void *arg) {
     cell->block = (uint16_t)j;
     pool_next += j * POOL_G;
   }
+  held_lits_drop();
   w->chunks = pool_chunks;
   w->nchunks = pool_nchunks;
   w->big = big_objects;
@@ -58217,6 +58271,11 @@ MrbbcWorker *mrbbc_worker_start(MrbbcWorkerFn fn, void *data) {
     int k;
     for (k = 0; k < BC_COUNT; k++) (void)builtin_cls(k);
     for (k = 0; k < (int)(sizeof sys_names / sizeof sys_names[0]); k++) (void)sys_class(sys_names[k]);
+#if MRBBC_LIBUV
+    /* and the methods of an open File or IO, which its first one would define: a worker may be the one that opens it */
+    file_io_define(host_class("File"));
+    file_io_define(host_class("IO"));
+#endif
   }
   workers_live++;
   /* The thread's own copy of the runtime's state (RT_TLS, and the lowered code's cells: megabytes in a large program) is cut
@@ -58239,6 +58298,7 @@ MrbbcWorker *mrbbc_worker_start(MrbbcWorkerFn fn, void *data) {
   {
     worker_stack_give(w->stack);
     workers_live--;
+    if (workers_live == 0) held_lits_drop();
     free(w);
     mrbbc_raise("ThreadError", "can't create a worker thread");
   }
@@ -58305,6 +58365,7 @@ int mrbbc_worker_join(MrbbcWorker *w, MV *ret, MrbbcCallError *error) {
   pthread_join(w->thread, NULL);
   worker_stack_give(w->stack); /* (the thread has left it) */
   workers_live--;
+  if (workers_live == 0) held_lits_drop(); /* (this thread collects again: its literals of the meantime are the process's to make) */
   /* (rooted before anything allocates: the registered values below can grow a table, which collects nothing while it does) */
   gc_busy++;
   rc_fput(ret, w->result);

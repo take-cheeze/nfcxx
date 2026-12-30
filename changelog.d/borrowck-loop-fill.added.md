@@ -1,0 +1,1 @@
+- The borrow checker takes a local array as initialized after a counted loop that stores one element in each round (`for (int i = 0; i < N; i++) b[i] = ...;`), where the loop's own test ends it (`tools/nix/remote.cpp`).

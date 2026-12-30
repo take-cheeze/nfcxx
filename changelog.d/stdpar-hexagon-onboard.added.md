@@ -1,0 +1,1 @@
+- `par_unseq` and stdexec loops on a Hexagon DSP: the host side can be built and run on the DSP's board (`scripts/stdpar-build.rb --image-source=FILE.cpp`, `NFCXX_HEXAGON_PROGRAM=FILE` keeps the linked DSP program for a host without the Hexagon toolchain). A launch costs about 1 ms on top of its kernel there, against 13 ms from a PC.

@@ -49,6 +49,29 @@ int main() {
   std::transform(par, rows.begin(), rows.end(), got.begin(), [](const int *p) { return *p + 1; });
   for (size_t i = 0; i < got.size(); i += 991) wrong += got[i] != (int)i + 1;
 
+  // pointers kept in device-readable memory to small objects of the host, which a DSP has no copy of: the host's loop
+  std::vector<int> small[8];
+  for (int k = 0; k < 8; k++) small[k].assign(16, 100 * k);
+  std::vector<const int *> far(100000);
+  for (size_t i = 0; i < far.size(); i++) far[i] = small[i % 8].data() + i % 16;
+  std::transform(par, far.begin(), far.end(), got.begin(), [](const int *p) { return *p + 2; });
+  for (size_t i = 0; i < got.size(); i += 991) wrong += got[i] != 100 * (int)(i % 8) + 2;
+  // and after the host made them point into device-readable memory again
+  for (size_t i = 0; i < far.size(); i++) far[i] = &a[i];
+  std::transform(par, far.begin(), far.end(), got.begin(), [](const int *p) { return *p + 3; });
+  for (size_t i = 0; i < got.size(); i += 991) wrong += got[i] != (int)i + 3;
+
+  // a body with unused bytes between its members, which hold whatever was there before
+  {
+    const float scale = 0.5f;
+    const short add = 3;
+    const int *ap = a.data();
+    float *out = new float[n];
+    std::for_each_n(par, out, n, [scale, ap, add, out](float &v) { v = scale * (float)ap[&v - out] + add; });
+    for (size_t i = 0; i < n; i += 997) wrong += out[i] != 0.5f * (float)a[i] + 3;
+    delete[] out;
+  }
+
   // memory that is freed and allocated again
   for (int round = 0; round < 3; round++) {
     std::vector<int16_t> p(70000 + 4096 * round, (int16_t)round), q(p.size());

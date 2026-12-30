@@ -4790,7 +4790,11 @@ see), in a closed program with a word layout as wide as a pointer. The lowered c
 heap value, its kind byte: an Array, String or Hash is of the class when its kind is the class's (an instance of a
 program subclass has the kind too), and a small Integer is of none. Every other receiver calls `mrbbc_reflect` as
 before, since an instance may be a `BasicObject` or need the full answer. The test sits in the branch of the send that is
-the builtin's: a program `is_a?` or `kind_of?` is found by the lookup before it. `tests/mrbbc/lower/isa_inline.rb` has the
+the builtin's: a program `is_a?` or `kind_of?` is found by the lookup before it. `Symbol` is a fourth such class and a
+Symbol a fourth such receiver: its word, `(index << 2) | 2`, is of Symbol alone, so `x.is_a?(Symbol)` and
+`x.is_a?(Integer)` of a Symbol are decided in place (`pathb-ir-flat`'s arrays hold Symbols and Integers, and a tenth of
+its time on `sqlite3.c` was these calls); `isa_inline_symbol.rb` and `isa_inline_symbol_shadow.rb` are its programs, and
+`run.sh` checks the test in the IR. `tests/mrbbc/lower/isa_inline.rb` has the
 receivers and `isa_inline_shadow.rb` the programs that break each assumption (a constant of the name in a module, a
 class with its own `is_a?`, a reopened core class). An instance of a program class is of none of the three, which the
 test also decides inline while no class sits under BasicObject alone (such an instance has no `is_a?`, and

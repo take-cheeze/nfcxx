@@ -3729,7 +3729,8 @@ bool class_apart(const Shared &sh, const mrb::Irep &irep, std::size_t pc, const 
 // reaches the inline test only in its builtin branch.
 ClassTest class_test(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
                      const std::set<std::size_t> &landing, std::size_t idx) {
-  static const std::map<std::string, int> cores = {{"Array", kGcAry}, {"String", kGcStr}, {"Hash", kGcHash}, {"Integer", kGcSmallInt}};
+  static const std::map<std::string, int> cores = {{"Array", kGcAry}, {"String", kGcStr}, {"Hash", kGcHash}, {"Integer", kGcSmallInt},
+                                                   {"Symbol", kGcSym}};
   ClassTest t;
   if (!g_isa_inline || !sh.closed_world_consts || !word_layout() || g_value_bytes != g_pointer_bytes || idx == 0) return t;
   const mrb::Insn &in = insns[idx];

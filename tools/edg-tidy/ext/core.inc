@@ -66,6 +66,63 @@ static a_routine_ptr core_callee(an_expr_node_ptr e) {
   return f != NULL && f->kind == enk_routine ? f->variant.routine.ptr : NULL;
 }
 
+/* ---- modernize-min-max-use-initializer-list: what its fix casts ---- */
+
+static bool core_std_min_max(a_routine_ptr r) {
+  const char *n = r != NULL ? tidy_name(&r->source_corresp) : NULL;
+  return n != NULL && (strcmp(n, "min") == 0 || strcmp(n, "max") == 0) && tidy_in_std(&r->source_corresp);
+}
+
+/* An argument as written, behind the reference it binds to. */
+static an_expr_node_ptr core_bound_value(an_expr_node_ptr e) {
+  for (int depth = 0; e != NULL && depth < 16; ++depth) {
+    e = tidy_as_written(e);
+    if (e->kind == enk_temp_init && e->variant.init.dynamic_init != NULL &&
+        e->variant.init.dynamic_init->kind == dik_expression) {
+      e = e->variant.init.dynamic_init->variant.expression;
+    } else if (e->kind == enk_operation &&
+               (e->variant.operation.kind == eok_address_of || e->variant.operation.kind == eok_reference_to ||
+                e->variant.operation.kind == eok_ref_indirect)) {
+      e = e->variant.operation.operands;
+    } else {
+      break;
+    }
+  }
+  return e;
+}
+
+/* One flag for each value of the flattened call: '1' where it is not a `to`. */
+static void core_min_max_leaves(an_expr_node_ptr call, a_routine_ptr callee, a_type_ptr to, std::string &flags, int depth) {
+  for (an_expr_node_ptr a = call->variant.operation.operands->next; a != NULL; a = a->next) {
+    an_expr_node_ptr v = core_bound_value(a);
+    a_routine_ptr inner = core_callee(v);
+    if (depth < 8 && core_std_min_max(inner) && strcmp(tidy_name(&inner->source_corresp), tidy_name(&callee->source_corresp)) == 0) {
+      core_min_max_leaves(v, inner, to, flags, depth + 1);
+    } else {
+      flags += v != NULL && v->type != NULL && skip_typerefs(v->type) != to ? '1' : '0';
+    }
+  }
+}
+
+static void core_min_max_expr(an_expr_node_ptr e) {
+  a_routine_ptr callee = core_callee(e);
+  if (!core_std_min_max(callee)) return;
+  a_type_ptr type = skip_typerefs(callee->type)->variant.routine.return_type;
+  if (type == NULL) return;
+  type = skip_typerefs(type);
+  if (type->kind == tk_pointer) type = skip_typerefs(type->variant.pointer.type);
+  std::string flags;
+  core_min_max_leaves(e, callee, type, flags, 0);
+  if (flags.size() < 3 || (type->kind != tk_integer && type->kind != tk_float)) return;
+  const std::string hint = tidy_type_str(type, TRUE, NULL) + "|" + flags;
+  tidy_report(&e->expr_range.start, "modernize-min-max-use-initializer-list", "<hint>", hint.c_str());
+}
+static RegisterSem core_min_max_reg([] {
+  SemExtension e;
+  e.expr = core_min_max_expr;
+  return e;
+}());
+
 /* ---- variables: llvm-twine-local, llvm-prefer-register-over-unsigned ---- */
 
 static void core_check_lambda(a_lambda_ptr l);
@@ -308,7 +365,13 @@ static void core_check_member_init(a_routine_ptr rout) {
     char msg[300];
     snprintf(msg, sizeof(msg), "'%s' should be initialized in a member initializer of the constructor",
              name ? name : "");
-    tidy_report(&s->position, "cppcoreguidelines-prefer-member-initializer", msg);
+    /* The fix keeps the initializer list in the order of the fields. */
+    std::string order;
+    for (a_field_ptr f : fields) {
+      const char *one = tidy_name(&f->source_corresp);
+      order += std::string(one != NULL ? one : "") + ",";
+    }
+    tidy_report(&s->position, "cppcoreguidelines-prefer-member-initializer", msg, order.c_str());
   }
 }
 
@@ -583,6 +646,13 @@ static a_boolean core_one_bit(an_expr_node_ptr e) {
   return FALSE;
 }
 
+/* The arithmetic of `size + flag` is in `size`'s type as written, which the
+   conversion of `flag` does not carry. */
+static std::unordered_map<an_expr_node_ptr, a_type_ptr> &core_operand_sugar() {
+  static std::unordered_map<an_expr_node_ptr, a_type_ptr> types;
+  return types;
+}
+
 static void core_implicit_bool(an_expr_node_ptr e) {
   if (e->kind == enk_condition && e->variant.condition != NULL) {
     /* `if (T v = x)` */
@@ -604,6 +674,14 @@ static void core_implicit_bool(an_expr_node_ptr e) {
       /* A converted literal is folded, and keeps what it was folded from. */
       if (side->kind == enk_constant && side->variant.constant.ptr->expr != NULL) {
         core_bool_skip.insert(side->variant.constant.ptr->expr);
+      }
+    }
+  }
+  if (a->next != NULL && a->next->next == NULL) {
+    for (an_expr_node_ptr side : {a, a->next}) {
+      if (side->type == NULL || side->kind != enk_operation || !side->compiler_generated) continue;
+      if (a_type_ptr sugar = tidy_operand_sugar(side == a ? a->next : a, side->type, 0)) {
+        core_operand_sugar()[side] = sugar;
       }
     }
   }
@@ -664,9 +742,13 @@ static void core_implicit_bool(an_expr_node_ptr e) {
     if (i >= start + back && g_text[i - back] == '(') pos.column -= (a_column_number)back;
   }
   std::string msg = "implicit conversion ";
-  msg += to_bool ? tidy_quoted_type(a->type) + " -> 'bool'" : "'bool' -> " + tidy_quoted_type(e->type);
+  const auto named = core_operand_sugar().find(e);
+  msg += to_bool ? tidy_quoted_type(a->type) + " -> 'bool'"
+                 : "'bool' -> " + tidy_quoted_type(named != core_operand_sugar().end() ? named->second : e->type);
+  /* The fix has to know a conditional that is converted as a whole. */
+  const a_boolean whole = !a->is_parenthesized && a->kind == enk_operation && a->variant.operation.kind == eok_question;
   tidy_report(&pos, "readability-implicit-bool-conversion", msg.c_str(),
-              a->is_parenthesized ? "(" : NULL);
+              a->is_parenthesized ? "(" : whole ? "?" : NULL);
 }
 
 /* `const int *` and `int *` differ in qualifiers only. */
@@ -1201,3 +1283,103 @@ static RegisterSem const_member_reg([] {
 }());
 
 static RegisterSem core_reg({core_expr, core_statement, core_routine, core_type, core_scope});
+
+/* ---- modernize-loop-convert: what its fix declares ----
+
+   For each element access of an index loop, whether it may write through the
+   element.  Each access reports the loop's state so far; the last one stands. */
+
+struct CoreLoop {
+  a_source_position at;
+  int accesses = 0;
+  bool written = false;
+};
+static std::unordered_map<a_variable_ptr, CoreLoop> &core_loops() {
+  static std::unordered_map<a_variable_ptr, CoreLoop> loops;
+  return loops;
+}
+
+static a_variable_ptr core_variable(an_expr_node_ptr e) {
+  e = tidy_as_written(e);
+  while (e != NULL && e->kind == enk_operation && tidy_is_conversion(e->variant.operation.kind)) {
+    e = e->variant.operation.operands;
+  }
+  return e != NULL && e->kind == enk_variable ? e->variant.variable.ptr : NULL;
+}
+
+static void core_loop_statement(a_statement_ptr s) {
+  if (s->kind != stmk_for || s->expr == NULL || s->expr->kind != enk_operation) return;
+  a_variable_ptr index = core_variable(s->expr->variant.operation.operands);
+  if (index == NULL) return;
+  CoreLoop loop;
+  loop.at = s->position;
+  core_loops()[index] = loop;
+}
+
+/* The index variable `e` takes an element of an array or container by. */
+static a_variable_ptr core_element_index(an_expr_node_ptr e) {
+  if (e == NULL || e->kind != enk_operation) return NULL;
+  if (e->variant.operation.kind == eok_subscript) {
+    /* Of an array, not of a pointer, which has no range. */
+    an_expr_node_ptr o = e->variant.operation.operands;
+    if (o == NULL || o->kind != enk_operation || o->variant.operation.kind != eok_array_to_pointer) return NULL;
+    return core_variable(o->next);
+  }
+  if (e->variant.operation.kind != eok_ref_indirect) return NULL;
+  an_expr_node_ptr call = e->variant.operation.operands;
+  a_routine_ptr r = core_callee(call);
+  if (r == NULL || r->special_kind != sfk_operator || r->variant.opname_kind != onk_subscript) return NULL;
+  an_expr_node_ptr o = call->variant.operation.operands->next;
+  return o != NULL ? core_variable(o->next) : NULL;
+}
+
+/* How the loop declares its element, up to the name. */
+static std::string core_element_declaration(a_type_ptr element, bool written) {
+  const bool constant = (f_get_type_qualifiers(element, TRUE) & TQ_CONST) != 0;
+  a_type_ptr t = skip_typerefs(element);
+  if ((t->kind == tk_integer && !t->variant.integer.enum_type) || t->kind == tk_float) {
+    const std::string name = tidy_type_str(t, TRUE, NULL);
+    return written ? name + " & " : name + " ";
+  }
+  if (t->kind == tk_pointer) return constant || t->variant.pointer.is_reference ? "" : "auto & ";
+  if (written) return "auto & ";
+  if ((t->kind == tk_integer) || ((t->kind == tk_class || t->kind == tk_struct) && t->size <= 16 && tidy_trivially_copyable(t))) {
+    return "auto ";
+  }
+  return t->kind == tk_class || t->kind == tk_struct ? "const auto & " : "";
+}
+
+/* `element` used by `parent`, or by nothing this walk can see where it is NULL. */
+static void core_loop_access(an_expr_node_ptr element, an_expr_node_ptr parent) {
+  /* Parents are walked first: what one of them judged is not judged again. */
+  static std::unordered_set<an_expr_node_ptr> judged;
+  a_variable_ptr index = core_element_index(element);
+  if (index == NULL) return;
+  auto it = core_loops().find(index);
+  if (it == core_loops().end() || !judged.insert(element).second) return;
+  CoreLoop &loop = it->second;
+  const bool read = !element->is_lvalue ||
+                    (parent != NULL && parent->variant.operation.kind == eok_lvalue_adjust && parent->type != NULL &&
+                     (f_get_type_qualifiers(parent->type, TRUE) & TQ_CONST) != 0) ||
+                    (f_get_type_qualifiers(element->type, TRUE) & TQ_CONST) != 0;
+  ++loop.accesses;
+  loop.written = loop.written || !read;
+  const std::string hint = core_element_declaration(element->type, loop.written) + "|" + std::to_string(loop.accesses);
+  /* Not tidy_report, which keeps one finding of a check at a place. */
+  a_line_number line = 0;
+  if (tidy_in_primary(&loop.at, &line)) {
+    push_sem_diag(EDG_SEM_PLAIN, "modernize-loop-convert", (uint32_t)line, (uint32_t)loop.at.column, "<hint>", hint.c_str());
+  }
+}
+
+static void core_loop_expr(an_expr_node_ptr e) {
+  if (core_loops().empty() || e->kind != enk_operation) return;
+  for (an_expr_node_ptr o = e->variant.operation.operands; o != NULL; o = o->next) core_loop_access(o, e);
+  core_loop_access(e, NULL);
+}
+static RegisterSem core_loop_reg([] {
+  SemExtension e;
+  e.statement = core_loop_statement;
+  e.expr = core_loop_expr;
+  return e;
+}());
