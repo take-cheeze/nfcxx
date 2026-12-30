@@ -624,6 +624,14 @@ bool sole_declarator(const Source &s, size_t i) {
   depth = 0;
   for (size_t j = i + 1; j < s.n; ++j) {
     const std::string &w = s.text(j);
+    /* `= std::chrono::duration<double, std::milli>(...)` */
+    if (w == "<" && s.word(j - 1)) {
+      const size_t c = s.angle(j);
+      if (c != npos) {
+        j = c;
+        continue;
+      }
+    }
     if (w == "(" || w == "[" || w == "{") ++depth;
     else if (w == ")" || w == "]" || w == "}") {
       if (--depth < 0) return true;
@@ -671,7 +679,21 @@ void const_correctness(const Source &s, size_t i, const Diagnostic &d, Fixes &ou
   size_t j = at;
   const bool pointee = starts(d.message, "pointee ") || (!q[1].empty() && q[1].back() == '&');
   /* `static_cast<T *>(name)` further on: const would not survive it. */
-  for (size_t k = at + 1; pointee && k + 2 < s.n; ++k) {
+  bool in_for = false;
+  for (size_t k = at, depth = 0; pointee && k-- > 0 && !s.is(k, "{") && !s.is(k, "}");) {
+    if (s.is(k, ")")) ++depth;
+    else if (s.is(k, "(") && depth-- == 0) {
+      in_for = k > 0 && s.is(k - 1, "for");
+      break;
+    }
+  }
+  for (size_t k = at + 1, depth = 0; pointee && k + 2 < s.n; ++k) {
+    /* Only where the variable lives: another of its name may follow. */
+    if (s.is(k, "{")) {
+      ++depth;
+    } else if (s.is(k, "}")) {
+      if (depth == 0 || (--depth == 0 && in_for)) break;
+    }
     if (!(s.is(k, ">") && s.is(k - 1, "*") && s.is(k + 1, "(") && s.is(k + 2, q[0].c_str()) && s.is(k + 3, ")"))) continue;
     size_t open = k;
     while (open > at && !s.is(open, "<")) --open;
