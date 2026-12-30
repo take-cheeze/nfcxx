@@ -285,6 +285,7 @@ void promote(Fn &f, uint8_t ptr) {
   p.phis(at);
   p.rename(at);
   p.clear();
+  if (std::any_of(p.slots.begin(), p.slots.end(), [](const Slot &s) { return !s.bad && s.cls == X; })) vector_zeros(f);
 }
 
 }  // namespace cg

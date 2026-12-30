@@ -50,6 +50,10 @@ with the interpreter. Cases the emitter or the interpreter does not cover are re
 - Globals become QBE `data` with their initialisers (zero, integer and pointer scalars, addresses of module globals).
   Extern, thread-local and other initialisers are not emitted; a reference to one raises `QbeUnsupported`.
 - Calls: `(call RET &"name" ARG...)` is a direct call by name; module functions and libc (`_setjmp`, `longjmp`) alike.
+- `memcpy` of a constant number of bytes is a `blit`, loads and stores as GCC writes it, not a call: up to 16 bytes on csky,
+  the PSP, rv32 and riscv64, up to 64 on x86-64, where 16 bytes are one load and one store (`small_memcpy`, `Qbe.memcpy_max`;
+  not with `--asan` or `--safe`, which check the call). The assignment of a structure whose last member leaves padding, 17
+  bytes of 24, is such a `memcpy` (`tests/cases/memcpy_constant_sizes.cpp`).
 - `(nonnull P)` traps on a null pointer (code 5); `(bounds I N)` traps on an index outside [0, N) (code 6), with an
   unsigned comparison so a negative index is caught too.
 - On x86-64 Linux a null check that the program's own access decides is left to the processor (QBE's `-N`, `nullck` in

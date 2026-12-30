@@ -1032,9 +1032,11 @@ struct Parser {
         if (i.op != Call) continue;
         CallInfo &c = f.calls[i.aux];
         c.eh = unwind[b].first == EhThrough && f.ehnoexc ? (uint8_t)EhTerm : unwind[b].first;
-        if (i.a < 0 && f.con[~i.a].sym >= 0 && f.con[~i.a].v == 0)
+        if (i.a < 0 && f.con[~i.a].sym >= 0 && f.con[~i.a].v == 0) {
           for (int32_t s : nothrow)
             if (s == f.con[~i.a].sym) c.eh = EhNever;
+          if (vector_helper(m.syms[f.con[~i.a].sym])) c.eh = EhNever;   // (an operation on vectors: vval.cpp)
+        }
         any = any || c.eh == EhPad;
       }
     }

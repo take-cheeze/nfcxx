@@ -6171,12 +6171,13 @@ bool direct_visibility_blocked(const Shared &sh, const std::string &scope, const
   return false;
 }
 
-int recv_direct_target(const Shared &sh, const std::string &scope, const std::string &name, long n) {
+int recv_direct_target(const Shared &sh, const std::string &scope, const std::string &name, long n,
+                       bool allow_reopen = false) {
   if (direct_visibility_blocked(sh, scope, name)) return -1;
   if (name == "new" || name == "method_missing" || name == "respond_to_missing?" || name.rfind("initialize", 0) == 0) return -1;
   const int u = unique_method_on(sh, scope, name, n);
   if (u >= 0) return u;
-  return subclass_uniform_method_on(sh, scope, name, n);
+  return subclass_uniform_method_on(sh, scope, name, n, allow_reopen);
 }
 
 // recv_direct_prepare (--direct-static-sends): the send's binding, for the instruction being lowered (Ctx::recv_pc, new_pc).
@@ -6194,8 +6195,12 @@ void recv_direct_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const Re
   }
   // A class body (and a block it runs while defining) executes its defs in order: a method defined later in the body
   // does not exist yet at an earlier call there, so no direct bind (rterr/cls_before_def). In the main body the
-  // constant load itself fails first when the class is not yet defined; in a method body the class is complete.
-  if (c.kind == Kind::Class || c.kind == Kind::Block) return;
+  // constant load itself fails first when the class is not yet defined; in a method body (and blocks inside one) the class is complete.
+  if (c.kind == Kind::Class) return;
+  if (c.kind == Kind::Block) {
+    const auto f = sh.frame_owner.find(&c.irep);
+    if (f == sh.frame_owner.end() || sh.method_ids.count(f->second) == 0) return;
+  }
   if (!g_direct_static_sends || g_module_mode || (in.op != mrb::OP_SEND && in.op != mrb::OP_SEND0)) return;
   const bool zero = in.op == mrb::OP_SEND0;
   const unsigned n = zero ? 0 : in.args.at(2) & 0x0f, k = zero ? 0 : in.args.at(2) >> 4;
@@ -6204,11 +6209,12 @@ void recv_direct_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const Re
   if (rf == facts.end()) return;
   const std::string name = sym_at(c.irep, in.args.at(1), in.pc);
   const long arity_n = k == 0 ? static_cast<long>(n) : -1L;
+  const bool allow_reopen = c.kind != Kind::Main;
   if (name == "new" && ty_is_cls(rf->second)) {
     if (!g_new_safe) return;
     const std::string &scope = g_fact_classes.at(static_cast<std::size_t>((rf->second - kTyObj - 1) / 2));
     int m = unique_method_on(sh, scope, "initialize", arity_n);
-    if (m < 0) m = chain_method_on(sh, scope, "initialize", arity_n);
+    if (m < 0) m = chain_method_on(sh, scope, "initialize", arity_n, false, false, allow_reopen);
     if (m < 0 || !method_takes_kw(sh, m, n, k)) return;
     c.new_pc = in.pc;
     c.new_m = m;
@@ -6223,7 +6229,7 @@ void recv_direct_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const Re
     if (id < 0 || static_cast<std::size_t>(id) >= g_fact_classes.size()) return;
     const std::string &scope = g_fact_classes[static_cast<std::size_t>(id)];
     if (direct_visibility_blocked(sh, scope, name)) return;
-    const int m = chain_method_on(sh, scope, name, arity_n);
+    const int m = chain_method_on(sh, scope, name, arity_n, false, !sh.native_owners.empty(), allow_reopen);
     if (m < 0 || !method_takes_kw(sh, m, n, k)) return;
     c.recv_pc = in.pc;
     c.recv_m = m;
@@ -6231,7 +6237,7 @@ void recv_direct_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const Re
   }
   if (!ty_is_inst(rf->second)) return;
   const std::string &scope = g_fact_classes.at(static_cast<std::size_t>((rf->second - kTyObj) / 2));
-  const int m = recv_direct_target(sh, scope, name, arity_n);
+  const int m = recv_direct_target(sh, scope, name, arity_n, allow_reopen);
   if (m < 0 || !method_takes_kw(sh, m, n, k)) return;
   c.recv_pc = in.pc;
   c.recv_m = m;
