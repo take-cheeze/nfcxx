@@ -2085,8 +2085,9 @@ fi
 # parameter fills), of H#use's `pt.tag` (a call's result) and of Pt#twice's `o.tag` (a parameter of another class, none when
 # the program has no type flow).
 # - instance_variable_set of a literal name: that variable has no kind; of a computed name in self: no variable of self's
-#   classes has one (H, a subclass's method; not a class apart). Of a computed name in another receiver, of a class
-#   variable's name, and remove_instance_variable: no type flow.
+#   classes has one (H, a subclass's method; not a class apart). Of a computed name in another receiver: no variable of
+#   the receiver's classes (Pt.new's: H keeps its kinds), or of any class when the receiver's class is not known (a
+#   parameter nothing gives, a class itself). Of a class variable's name, and remove_instance_variable: no type flow.
 # - attr_reader of names known at run time in a class's body or in a `def self.` of it: a call with no argument on that
 #   class's instances (and its subclasses' and superclasses') gives anything, and their variables may be nil (the reader
 #   may be the method an initialize calls); another class's calls keep their kinds. With a writer (attr_writer,
@@ -2133,7 +2134,11 @@ set_literal|none|instx:Pt|instx:Pt|def via(v) = instance_variable_set(:@p, v)
 set_literal_other|none|instx:Pt|instx:Pt|def via(o, v) = o.instance_variable_set(:@p, v)
 set_computed|none|none|instx:Pt|def via(n, v) = instance_variable_set(n, v)
 set_computed_block|none|none|instx:Pt|def via(h) = h.each { |n, v| instance_variable_set(n, v) }
-set_computed_other|none|none|none|def via(o, n, v) = o.instance_variable_set(n, v)
+set_computed_other|none|none|instx:Pt|def via(o, n, v) = o.instance_variable_set(n, v)
+set_computed_known|instx:Pt|instx:Pt|instx:Pt|def via(n, v) = Pt.new.instance_variable_set(n, v)
+set_computed_known_own|none|none|instx:Pt|def via(n, v) = H.new(1).instance_variable_set(n, v)
+set_computed_class|none|none|instx:Pt|def via(n, v) = Pt.instance_variable_set(n, v)
+set_computed_module|instx:Pt|instx:Pt|instx:Pt|def via = 1; end; module M; def set(n, v) = instance_variable_set(n, v)
 set_apart|instx:Pt|instx:Pt|instx:Pt|def via = 1; end; class Q; def q(n, v) = instance_variable_set(n, v)
 set_sub|none|none|instx:Pt|def via = 1; end; class S < H; def q(n, v) = instance_variable_set(n, v)
 set_class_var|none|none|none|def via(v) = instance_variable_set(:@@p, v)

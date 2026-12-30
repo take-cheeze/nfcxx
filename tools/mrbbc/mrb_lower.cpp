@@ -1629,6 +1629,10 @@ struct TypeFlow {
   bool dyn_writers = false;
   // IVAR_SET: the classes whose methods store an instance variable of a computed name in self (instance_variable_set)
   std::set<int> ivar_any;
+  // (and the sites of one in another receiver, whose classes the fixpoint adds to ivar_any; ivar_all: a receiver of no
+  // known class, so no variable of any class has a kind)
+  std::set<std::pair<const mrb::Irep *, std::size_t>> ivar_sites;
+  bool ivar_all = false;
   std::map<int, int> ret;                                      // a method number -> its result's kind
   std::map<std::string, std::map<int, int>> writes;            // an ivar -> (class id -> what its methods store there)
   std::set<std::string> ivar_none;                             // the ivars that code without a known self stores

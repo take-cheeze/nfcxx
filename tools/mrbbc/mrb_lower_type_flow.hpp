@@ -20,7 +20,7 @@ int flow_ivar(int id, const std::string &iv) {
     Quiet() { ++g_arrs.quiet; }
     ~Quiet() { --g_arrs.quiet; }
   } quiet;
-  if (g_flow.ivar_none.count(iv) != 0 || g_flow.covered.count(id) == 0) return kTyNone;
+  if (g_flow.ivar_none.count(iv) != 0 || g_flow.covered.count(id) == 0 || g_flow.ivar_all) return kTyNone;
   // (IVAR_SET: a method of a class the object may be of stores variables of names it computes)
   for (const int d : g_flow.related[static_cast<std::size_t>(id)]) {
     if (g_flow.ivar_any.count(d) != 0) return kTyNone;
@@ -1007,8 +1007,8 @@ const char *flow_refusal(const Shared &sh, const std::vector<const mrb::Irep *> 
         const bool raises = in.op != mrb::OP_SENDB && in.op != mrb::OP_SSENDB &&
                             (name == "eval" || name == "instance_eval" || name == "class_eval" || name == "module_eval");
         // IVAR_SET: instance_variable_set of a literal name leaves the variables of that name with no kind, in every
-        // class; of a computed name in self, every variable of the classes self may be of. (Any other receiver's class
-        // is not known here: refused below.)
+        // class; of a computed name in self, every variable of the classes self may be of. Any other receiver's class
+        // is the fixpoint's to find (g_flow.ivar_sites).
         if (name == "instance_variable_set" && (in.op == mrb::OP_SEND || in.op == mrb::OP_SSEND) && in.args.at(2) == 2) {
           std::string lit;
           if (literal_name(*irep, insns, i, in.args[0] + 1, lit)) {
@@ -1016,7 +1016,8 @@ const char *flow_refusal(const Shared &sh, const std::vector<const mrb::Irep *> 
               g_flow.ivar_none.insert(lit);
               continue;
             }
-          } else if (in.op == mrb::OP_SSEND && flow_ivar_set_self(sh, all, irep)) {
+          } else {
+            if (in.op != mrb::OP_SSEND || !flow_ivar_set_self(sh, all, irep)) g_flow.ivar_sites.insert({irep, in.pc});
             continue;
           }
         }
@@ -2077,6 +2078,19 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
             }
             continue;
           }
+          // IVAR_SET: instance_variable_set of a computed name in a receiver that is not a method's self: the variables of
+          // the receiver's class (and by flow_ivar of the classes above and below it) have no kind; of a receiver of no
+          // known class, or a class or module itself, no variable has one.
+          if (!sup && recv != kTyBot && fl.ivar_sites.count({&irep, in.pc}) != 0) {
+            const int rk = ty_strip_nil(recv);
+            const int id = ty_is_cls(rk) || ty_is_cls_sub(rk) || ty_is_mod(rk) ? -1 : flow_class(recv);
+            if (id >= 0 && static_cast<std::size_t>(id) < fl.related.size() ? fl.ivar_any.insert(id).second
+                                                                           : !std::exchange(fl.ivar_all, true)) {
+              changed = true;
+              ++edits;
+            }
+            if (g_arrs.on) arrs_lose(kind(in.args[0] + 2));
+          }
           // COMPUTED_SEND_GUARD: the methods the send may select get arguments the flow does not follow, and their results
           // go to this send, which has no kind. (The send itself is the builtin's, or the program's own send: below.)
           if (const auto site = sup ? fl.send_sites.end() : fl.send_sites.find({&irep, in.pc}); site != fl.send_sites.end()) {
@@ -2266,6 +2280,7 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
     std::fprintf(stderr, "type_flow: %d rounds; array sites %zu, with elements known %zu\n", g_flow_rounds, g_arrs.parent.size(), kept);
     for (const int c : g_flow.ivar_any)
       std::fprintf(stderr, "type_flow: %s: stores of computed names (instance_variable_set, writers made at run time)\n", g_fact_classes[static_cast<std::size_t>(c)].c_str());
+    if (g_flow.ivar_all) std::fprintf(stderr, "type_flow: an instance_variable_set of a computed name in a receiver of no known class\n");
     for (const int c : g_flow.dyn_classes)
       std::fprintf(stderr, "type_flow: %s: readers made at run time\n", g_fact_classes[static_cast<std::size_t>(c)].c_str());
     // the instance variables of each class: how many have a kind, and how many of those may be nil

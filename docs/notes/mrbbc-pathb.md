@@ -1690,8 +1690,12 @@ method of the program's of the name takes anything. Any other builtin's name sti
   classes self may be of has a kind (`g_flow.ivar_any`: the class, and by `flow_ivar` every class above or below it). In
   a method of a module: of every class that has the module among its ancestors or a mixin the lowering could not name;
   not in a program that names `extend` (an object's own class is then not known).
-- A computed name in any other receiver, a class variable's name and `remove_instance_variable` turn type flow off, as
-  before. A computed send of `instance_variable_set` is the guard's (`COMPUTED_SEND_GUARD`).
+- A computed name in any other receiver (`g_flow.ivar_sites`): the fixpoint adds the receiver's class to
+  `g_flow.ivar_any` where it has a kind; a receiver of no known class, or a class or module itself, leaves no variable
+  of any class with a kind (`g_flow.ivar_all`): the parameters, results and Array elements keep theirs. The value
+  stored is out of the Array flow.
+- A class variable's name and `remove_instance_variable` turn type flow off, as before. A computed send of
+  `instance_variable_set` is the guard's (`COMPUTED_SEND_GUARD`).
 
 `RUNTIME_READERS`: an `attr_reader` (or `attr`) of names known at run time does not turn type flow off when every one is
 made in the body of a class of the program's, or in a block of that body that runs with the class as self
