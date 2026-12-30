@@ -27,3 +27,4 @@ lib/cuda/cpu/.ninja_deps
 
 # Pulsar2 fixtures, fetched by tools/axera/fetch_fixtures.sh
 /tools/axera/fixtures/
+__pycache__/
