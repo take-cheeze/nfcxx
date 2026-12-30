@@ -669,6 +669,161 @@ std::vector<std::string> header_names(const std::string &path) {
   return out;
 }
 
+/* ---- the `#include` that is missing ------------------------------------ */
+
+/* Where clang's HeaderIncludes puts one: LLVM's categories (the file's own
+   header, "quoted", then <angled> with the test frameworks), each in the order
+   of the names; only the includes above the code and outside `#if` count. */
+struct IncludeBlock {
+  struct Line {
+    std::string name; /* with its quotes or brackets */
+    size_t begin = 0, end = 0;
+    int priority = 0;
+  };
+  std::vector<Line> lines;
+  size_t first = 0; /* where an include goes when there is none */
+
+  static int priority_of(const std::string &name) {
+    for (const char *p : {"\"llvm/", "\"llvm-c/", "\"clang/", "\"clang-c/"}) {
+      if (name.rfind(p, 0) == 0) return 2;
+    }
+    if (name[0] == '<') return 3;
+    for (const char *p : {"\"gtest/", "\"gmock/", "\"isl/", "\"json/"}) {
+      if (name.rfind(p, 0) == 0) return 3;
+    }
+    return 1;
+  }
+
+  IncludeBlock(const std::string &path, const std::string &text) {
+    const std::string stem = std::filesystem::path(path).stem().string();
+    int depth = 0, guard = 0;
+    bool comment = false, began = false, guarding = false;
+    for (size_t at = 0; at < text.size();) {
+      size_t eol = text.find('\n', at);
+      eol = eol == std::string::npos ? text.size() : eol;
+      const size_t next = std::min(eol + 1, text.size());
+      size_t i = at;
+      while (i < eol) {
+        if (comment) {
+          const size_t c = text.find("*/", i);
+          if (c == std::string::npos || c >= eol) {
+            i = eol;
+          } else {
+            comment = false;
+            i = c + 2;
+          }
+        } else if (std::isspace(static_cast<unsigned char>(text[i]))) {
+          ++i;
+        } else if (text.compare(i, 2, "//") == 0) {
+          i = eol;
+        } else if (text.compare(i, 2, "/*") == 0) {
+          comment = true;
+          i += 2;
+        } else {
+          break;
+        }
+      }
+      if (i < eol && text[i] != '#') break; /* the code starts */
+      if (i < eol) {
+        size_t w = i + 1;
+        while (w < eol && std::isspace(static_cast<unsigned char>(text[w]))) ++w;
+        size_t e = w;
+        while (e < eol && word_char(text[e])) ++e;
+        const std::string word = text.substr(w, e - w);
+        if (word.rfind("if", 0) == 0) {
+          guarding = !began && word == "ifndef";
+          ++depth;
+        } else if (word == "endif") {
+          --depth;
+        } else if (word == "define" && guarding && depth == 1) {
+          guard = 1;
+          first = next;
+          guarding = false;
+        } else if (word == "pragma" && text.substr(e, eol - e).find("once") != std::string::npos) {
+          first = next;
+        } else if (word == "include" && depth == guard) {
+          size_t q = e;
+          while (q < eol && text[q] != '"' && text[q] != '<') ++q;
+          const size_t close = q < eol ? text.find(text[q] == '<' ? '>' : '"', q + 1) : std::string::npos;
+          if (close < eol) {
+            Line l{text.substr(q, close + 1 - q), at, next, 0};
+            const std::string base = std::filesystem::path(l.name.substr(1, l.name.size() - 2)).stem().string();
+            const bool own = l.name[0] == '"' && (stem == base || stem == base + "_test");
+            l.priority = own ? 0 : priority_of(l.name);
+            lines.push_back(std::move(l));
+          }
+        }
+        began = true;
+      } else if (!began) {
+        first = next; /* past the file's leading comments */
+      }
+      at = next;
+    }
+  }
+
+  size_t offset_for(const std::string &name) const {
+    const int priority = priority_of(name);
+    for (const Line &l : lines) {
+      if (l.priority == priority && name < l.name) return l.begin;
+    }
+    /* After the last include of this category, or of an earlier one. */
+    size_t offset = lines.empty() ? first : lines.front().begin;
+    for (int p = 0; p <= priority; ++p) {
+      for (const Line &l : lines) {
+        if (l.priority == p) offset = l.end;
+      }
+    }
+    return offset;
+  }
+};
+
+/* The standard header clang names for `symbol`, of those that declare it. */
+std::string standard_header(const std::string &symbol, const std::set<std::string> &table) {
+  static const Names posix = {"setenv",  "unsetenv",    "realpath",  "mkdtemp",       "mkstemp",
+                              "popen",   "pclose",      "strsignal", "clock_gettime", "abort",
+                              "fileno",  "fdopen",      "strdup",    "strndup",       "strcasecmp"};
+  const bool in_std = symbol.compare(0, 5, "std::") == 0;
+  const std::string name = symbol.substr(symbol.rfind(':') == std::string::npos ? 0 : symbol.rfind(':') + 1);
+  const bool c_form = !in_std && posix.count(name) != 0;
+  auto fits = [&](const std::string &h) {
+    const bool dot_h = h.size() > 2 && h.compare(h.size() - 2, 2, ".h") == 0;
+    return c_form ? dot_h : !dot_h;
+  };
+  for (const char *h : {"cstddef", "cstdint", "utility", "string_view", "string", "memory", "ios", "iterator",
+                        "functional", "cstdlib", "cstdio", "cstring", "ctime", "cctype", "cmath", "exception",
+                        "initializer_list", "ostream", "ratio"}) {
+    if (table.count(h) != 0 && fits(h)) return h;
+  }
+  for (const std::string &h : table) {
+    if (fits(h)) return h;
+  }
+  return table.empty() ? std::string() : *table.begin();
+}
+
+/* How an `#include` of `u.files[f]` is written from the main file.  A C
+   library header that may not be included itself is named by its includer. */
+std::string include_name(const Unit &u, int f, const std::string &main_path) {
+  for (int hops = 0; hops < 8; ++hops) {
+    const std::filesystem::path at(u.files[f].path);
+    if (!u.files[f].system && at.parent_path() == std::filesystem::path(normal(main_path)).parent_path()) {
+      return "\"" + at.filename().string() + "\"";
+    }
+    const bool closed = u.files[f].system && u.files[f].path.find("/bits/") != std::string::npos &&
+                        read_file(u.files[f].path).find(" directly") != std::string::npos;
+    int includer = -1;
+    for (size_t from = 0; from < u.files.size(); ++from) {
+      for (const Include &inc : u.files[from].includes) {
+        if (inc.target != f) continue;
+        if (!closed) return inc.angled ? "<" + inc.spelled + ">" : "\"" + inc.spelled + "\"";
+        if (includer < 0) includer = static_cast<int>(from);
+      }
+    }
+    if (includer <= 0) break;
+    f = includer;
+  }
+  return std::string();
+}
+
 }  // namespace
 
 std::vector<Diagnostic> include_cleaner(const std::string &path, const std::string &text, const std::string &preprocessed,
@@ -888,6 +1043,26 @@ std::vector<Diagnostic> include_cleaner(const std::string &path, const std::stri
     }
   }
 
+  const IncludeBlock block(path, text);
+  std::set<std::string> added; /* clang-tidy adds a header at its first use */
+  auto add_include = [&](Diagnostic &d, const std::string &symbol, const std::set<std::string> *table,
+                         const FileSet &files) {
+    std::string name;
+    if (table != nullptr) {
+      const std::string h = standard_header(symbol, *table);
+      if (!h.empty()) name = "<" + h + ">";
+    } else {
+      for (int f : files) {
+        /* A fragment (`.inc`) is no header to add. */
+        if (f == 0 || (u.files[f].path.size() > 4 && u.files[f].path.compare(u.files[f].path.size() - 4, 4, ".inc") == 0)) {
+          continue;
+        }
+        name = include_name(u, f, path);
+        break;
+      }
+    }
+    if (!name.empty() && added.insert(name).second) d.fixes.push_back({block.offset_for(name), 0, "#include " + name + "\n"});
+  };
   Names reported;
   /* The providers that have one of `files`, or are a header of `symbol`; returns whether any does. */
   auto use = [&](const std::set<std::string> *table, const FileSet &files) {
@@ -928,6 +1103,7 @@ std::vector<Diagnostic> include_cleaner(const std::string &path, const std::stri
           reported.insert(first.text).second && missing_includes) {
         out.push_back({path, first.line, first.col, kCheck,
                        "no header providing \"" + first.text + "\" is directly included", {}, false});
+        add_include(out.back(), first.text, t == standard.headers.end() ? nullptr : &t->second, macro->second);
       }
       continue;
     }
@@ -1007,7 +1183,10 @@ std::vector<Diagnostic> include_cleaner(const std::string &path, const std::stri
         const bool fresh = reported.insert(vector_bool ? "std::vector<bool>" : symbol).second;
         Diagnostic d{path, name.line, name.col, kCheck,
                      "no header providing \"" + symbol + "\" is directly included", {}, false};
-        if (fresh) out.push_back(d);
+        if (fresh) {
+          add_include(d, symbol, table, files);
+          out.push_back(d);
+        }
         /* `T::make()` names T, not a function. */
         if (uses != nullptr && k + 1 == chain.size()) {
           uses->push_back({symbol, first.line, first.col, std::move(d), fresh});

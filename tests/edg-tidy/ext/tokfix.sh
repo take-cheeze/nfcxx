@@ -703,3 +703,39 @@ assert_eq "De Morgan is written out" "$(cat <<'SRC'
 bool g(bool a, bool b) { return a || b; }
 SRC
 )" "$(diff "$TMP/tokfix_demorgan.cc" "$TMP/tokfix_demorgan_fixed.cc" | sed -n 's/^> //p')"
+
+# --fix of include-cleaner: the missing header, where clang-tidy puts it.
+printf '#pragma once\nstruct Widget { int n; };\n' > "$TMP/tokfix_widget.h"
+printf '#pragma once\n#include <cstddef>\n#include <cstdint>\n#include <string>\n#include <utility>\n#include "tokfix_widget.h"\n' > "$TMP/tokfix_all.h"
+cat > "$TMP/tokfix_inc.cc" <<'SRC'
+// A leading comment.
+#include <cstdio>
+#include <vector>
+
+#include "tokfix_all.h"
+
+#ifdef __unix__
+#include <unistd.h>
+#endif
+
+std::vector<std::string> names;
+std::size_t n = 0;
+uint8_t byte = 0;
+Widget w;
+void f() { std::printf("%zu\n", std::move(n)); }
+SRC
+"$BIN" --semantic --fix --checks='-*,misc-include-cleaner' "$TMP/tokfix_inc.cc" -- -std=c++17 >/dev/null 2>&1 || true
+assert_eq "missing includes are added in order" "$(sed -n '1,/^#endif/p' "$TMP/tokfix_inc.cc" | grep -v 'tokfix_all')" "$(cat <<'SRC'
+// A leading comment.
+#include <cstdint>
+#include <cstdio>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "tokfix_widget.h"
+
+#ifdef __unix__
+#endif
+SRC
+)"
