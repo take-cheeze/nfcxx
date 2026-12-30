@@ -886,7 +886,7 @@ bool any_semantic_check(const CheckFilter &filter) {
          filter.is_enabled("hicpp-use-nullptr") || filter.is_enabled("readability-container-size-empty") ||
          filter.is_enabled("cppcoreguidelines-avoid-goto") || filter.is_enabled("cert-flp30-c") ||
          filter.is_enabled("bugprone-reserved-identifier") || filter.is_enabled("cert-dcl51-cpp") ||
-         filter.is_enabled("cert-dcl37-c");
+         filter.is_enabled("cert-dcl37-c") || filter.is_enabled("modernize-use-bool-literals");
 }
 
 bool run_tier2_checks(const SourceBuffer &buf,

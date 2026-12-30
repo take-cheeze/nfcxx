@@ -1127,4 +1127,28 @@ static void core_statement(a_statement_ptr s) {
   }
 }
 
+/* modernize-use-bool-literals: the token pass goes by names; an integer
+   constant that the types say is used as a number takes its finding back. */
+static void bool_literal_number(an_expr_node_ptr o) {
+  if (o == NULL || o->kind != enk_constant || o->type == NULL) return;
+  a_type_ptr t = skip_typerefs(o->type);
+  a_line_number line = 0;
+  if (t->kind != tk_integer || t->variant.integer.bool_type || !tidy_in_primary(&o->expr_range.start, &line)) return;
+  push_sem_diag(EDG_SEM_PLAIN, "modernize-use-bool-literals", (uint32_t)line, (uint32_t)o->expr_range.start.column,
+                "<withdraw>", NULL);
+}
+static void bool_literal_expr(an_expr_node_ptr e) {
+  if (e->kind != enk_operation || e->variant.operation.kind == eok_bool_cast || tidy_is_conversion(e->variant.operation.kind)) return;
+  for (an_expr_node_ptr o = e->variant.operation.operands; o != NULL; o = o->next) bool_literal_number(o);
+}
+static void bool_literal_statement(a_statement_ptr s) {
+  if (s->kind == stmk_return) bool_literal_number(s->expr);
+}
+static RegisterSem bool_literal_reg([] {
+  SemExtension e;
+  e.expr = bool_literal_expr;
+  e.statement = bool_literal_statement;
+  return e;
+}());
+
 static RegisterSem core_reg({core_expr, core_statement, core_routine, core_type, core_scope});

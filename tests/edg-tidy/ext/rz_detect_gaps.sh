@@ -264,3 +264,17 @@ namespace __gnu_cxx {}
 REAL_EOF
 real_case cert-dcl51-cpp "$TMP/real/reserved_system.cc" \
   "7:8 12:6"
+
+echo "=== real: bool_literal_numbers ==="
+cat > "$TMP/real/bool_literal_numbers.cc" <<'REAL_EOF'
+struct S { int osr; bool flag; int jump_if; };
+void f(bool); void g(int);
+bool h() { return 1; }
+int k() { return 0; }
+void m(bool jump_if, bool nb, S* s) {
+  bool a = 1; bool b{0}; a = 0; s->flag = 1; f(1); f(0);
+  s->osr = 1; s->jump_if = jump_if ? 1 : 0; g(1);
+}
+REAL_EOF
+real_case modernize-use-bool-literals "$TMP/real/bool_literal_numbers.cc" \
+  "3:19 6:12 6:22 6:30 6:43 6:48 6:54"
