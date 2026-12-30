@@ -759,7 +759,7 @@ static void lib_lambda_pointer(an_expr_node_ptr expr, const LibCall &c) {
 static void lib_operator_namespace(an_expr_node_ptr expr, const LibCall &c) {
   a_routine_ptr r = c.routine;
   lib_instantiation(r); /* a generic lambda's `operator()` */
-  if (r->special_kind != sfk_operator || expr->compiler_generated) return;
+  if (r->special_kind != sfk_operator || expr->compiler_generated || lib_instance_skip.count(expr)) return;
   a_boolean in_class = FALSE;
   if (lib_outer_namespace_is_libc(&r->source_corresp, &in_class)) return;
   const char *n = tidy_name(&r->source_corresp);
@@ -822,6 +822,14 @@ static void lib_range_for_namespace(a_statement_ptr s) {
                               ? x->iterator->initializer.dynamic : NULL;
   if (di != NULL && di->kind == dik_expression) parts[2] = di->variant.expression;
   if (di != NULL && di->kind == dik_constructor) parts[2] = di->variant.constructor.args;
+  /* `*__begin` is walked as an expression too, at the range. */
+  if (parts[2] != NULL) {
+    lib_mentions(parts[2], [](an_expr_node_ptr n) {
+      const LibCall c = lib_call_at(n);
+      if (c && c.routine->special_kind == sfk_operator) lib_instance_skip.insert(n);
+      return (a_boolean)FALSE;
+    });
+  }
   for (an_expr_node_ptr part : parts) {
     if (part == NULL) continue;
     lib_mentions(part, [&](an_expr_node_ptr n) {
@@ -1030,8 +1038,33 @@ static void lib_id_loop(a_statement_ptr s) {
 
 /* ---- hooks ---- */
 
+/* `&L::f` and a function's address that was folded into a constant: no
+   expression names the function. */
+static void lib_constant_reference(an_expr_node_ptr expr) {
+  if (expr->kind != enk_constant || expr->compiler_generated || expr->expr_range.start.seq == 0) return;
+  a_constant_ptr c = expr->variant.constant.ptr;
+  if (c == NULL) return;
+  a_routine_ptr r = NULL;
+  if (c->kind == ck_address && c->variant.address.kind == abk_routine) r = c->variant.address.variant.routine;
+  else if (c->kind == ck_ptr_to_member && c->variant.ptr_to_member.is_function_ptr) {
+    r = c->variant.ptr_to_member.variant.routine;
+  }
+  if (r == NULL || r->compiler_generated || r->special_kind != sfk_none) return;
+  const char *n = tidy_name(&r->source_corresp);
+  a_boolean in_class = FALSE;
+  if (n == NULL || lib_is_builtin(&r->source_corresp) ||
+      lib_outer_namespace_is_libc(&r->source_corresp, &in_class) || (in_class && c->kind != ck_ptr_to_member)) {
+    return;
+  }
+  lib_report(expr->expr_range.start, "llvmlibc-callee-namespace",
+             std::string("'") + lib_instance_name(r, n) +
+                 "' must resolve to a function declared within the namespace defined by the 'LIBC_NAMESPACE' macro",
+             "constref");
+}
+
 static void lib_expr(an_expr_node_ptr expr) {
   lib_callee_namespace(expr);
+  lib_constant_reference(expr);
   if (expr->kind == enk_temp_init) {
     lib_default_ctor(expr->variant.init.dynamic_init, expr->expr_range.start);
     return;
@@ -1129,10 +1162,14 @@ static void lib_constant_callees(a_variable_ptr v, a_constant_ptr c, int depth,
       (in_class && c->kind != ck_ptr_to_member)) {
     return;
   }
-  lib_report(v->source_corresp.decl_position, "llvmlibc-callee-namespace",
+  /* One column apart, so that two mentions of a name are two diagnostics. */
+  const int nth = (*seen)[n]++;
+  a_source_position at = v->source_corresp.decl_position;
+  at.column += nth;
+  lib_report(at, "llvmlibc-callee-namespace",
              std::string("'") + n +
                  "' must resolve to a function declared within the namespace defined by the 'LIBC_NAMESPACE' macro",
-             "funcref " + std::to_string((*seen)[n]++));
+             "funcref " + std::to_string(nth));
 }
 
 static void lib_statement(a_statement_ptr s) {
