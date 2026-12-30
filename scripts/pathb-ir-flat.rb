@@ -2602,8 +2602,11 @@ class FlatHoist < FlatRewrite
   RETURN = 3
   STORE = 4
 
+  attr_accessor :jobs
+
   def initialize(ir)
     super(ir)
+    @jobs = 1       # the lanes the tables and the searches are made by (FlatLanes)
     @single = {}    # a root -> the Array of it alone
     @a0 = ir.atom("0")
     @a1 = ir.atom("1")
@@ -2805,6 +2808,14 @@ class FlatHoist < FlatRewrite
     @states[g] ||= state(@defs[g])
   end
 
+  # What find finds in the function f: the calls to memoise and the loops that have them, by index; nil when there is none.
+  def search(f)
+    @found = {}
+    @count = 0
+    find(f, 0, nil, @states[@ir.syms[f.op[1]]] || state_of(@ir.syms[f.op[1]]))
+    @count > 0 ? @found : nil
+  end
+
   # The function's stores, loads and calls (hp_items), two entries each: 0 and the index of a store's address, 1 and that of a load's, 2
   # and a call's index; nil when it is opaque by itself.
   def items(f)
@@ -2859,35 +2870,64 @@ class FlatHoist < FlatRewrite
   end
 
   # The effects of the module's functions (hp_summaries)
+  # The function g by itself, before the summaries: its state, its items with the roots in place of an address, and the functions
+  # it calls; nil when it is opaque by itself. Nothing of another function is read, so the functions' tables are made side by side.
+  def table_of(g)
+    f = @defs[g]
+    list = items(f)
+    return nil if list.nil?
+
+    st = state(f)
+    own = []
+    to = []
+    j = 0
+    while j < list.length
+      k = list[j]
+      if k == 2
+        own << 2 << list[j + 1]
+        c = callee(f, list[j + 1])
+        to << c unless to.include?(c)
+      else
+        own << k << roots(f, list[j + 1], st)
+      end
+      j += 2
+    end
+    [st, own, to]
+  end
+
+  # A pass of a lane's own: this one's tables to read, and memos of its own.
+  def lane
+    pass = FlatHoist.new(@ir)
+    pass.share(@defs, @states, @summ, @pure)
+    pass
+  end
+
+  def share(defs, states, summ, pure)
+    @defs = defs
+    @states = states
+    @summ = summ
+    @pure = pure
+  end
+
   def summaries(order)
     summ = @summ
     open = []
     its = []
     calls = []
-    order.each do |g|
-      f = @defs[g]
-      list = items(f)
-      if list.nil?
+    tables = FlatLanes.run(order.length, @jobs) do |from, to|
+      pass = lane
+      (from...to).map { |k| pass.table_of(order[k]) }
+    end
+    tables = tables ? tables.flatten(1) : order.map { |g| table_of(g) }
+    order.each_with_index do |g, k|
+      t = tables[k]
+      if t.nil?
         summ[g] = FlatEffect.new(NONE, NONE, true)
         next
       end
-      st = state_of(g)
-      own = []     # as items, with the roots in place of an address
-      to = []
-      j = 0
-      while j < list.length
-        k = list[j]
-        if k == 2
-          own << 2 << list[j + 1]
-          c = callee(f, list[j + 1])
-          to << c unless to.include?(c)
-        else
-          own << k << roots(f, list[j + 1], st)
-        end
-        j += 2
-      end
-      its[g] = own
-      calls[g] = to
+      @states[g] = t[0]
+      its[g] = t[1]
+      calls[g] = t[2]
       summ[g] = FlatEffect.new(NONE, NONE, false)
       open << g
     end
@@ -3205,24 +3245,30 @@ class FlatHoist < FlatRewrite
       end
     end
     total = 0
-    i = any ? 0 : forms.length
-    while i < forms.length
+    # The search of a function reads the tables and changes only its own state: the functions are searched side by side, and
+    # those with a call to memoise are rewritten here, in the module's order (the rewrite makes names).
+    todo = []
+    if any
+      forms.each_with_index { |f, i| todo << i if f.form?(0, :function) && work?(f) }
+    end
+    hits = FlatLanes.run(todo.length, @jobs) do |from, to|
+      pass = lane
+      (from...to).map { |k| pass.search(forms[todo[k]]) }
+    end
+    hits = hits ? hits.flatten(1) : todo.map { |i| search(forms[i]) }
+    todo.each_with_index do |i, k|
+      next if hits[k].nil?
+
       f = forms[i]
-      if f.form?(0, :function) && work?(f)
-        @found = {}
-        @count = 0
-        find(f, 0, nil, state_of(syms[f.op[1]]))
-        if @count > 0
-          total += @count
-          low = -1    # the largest register is the smallest op
-          f.op.each { |a| low = a if a.is_a?(Integer) && a < low }
-          @next = -low
-          at = @found.keys.sort
-          types = at.select { |j| @found[j].is_a?(Integer) }.map { |j| f.child(j, 1) }
-          forms[i] = with_slots(rewrite(f, at), f, types)
-        end
-      end
-      i += 1
+      @found = hits[k]
+      @count = @found.count { |_, v| v.is_a?(Integer) }
+      total += @count
+      low = -1    # the largest register is the smallest op
+      f.op.each { |a| low = a if a.is_a?(Integer) && a < low }
+      @next = -low
+      at = @found.keys.sort
+      types = at.select { |j| @found[j].is_a?(Integer) }.map { |j| f.child(j, 1) }
+      forms[i] = with_slots(rewrite(f, at), f, types)
     end
     @defs = @states = @summ = nil
     $stderr.write("pathb-ir-flat: memoised #{total} pure call(s) in loops\n") if report
@@ -3874,7 +3920,11 @@ def flat_main(argv)
     forms = pass.run(forms, report) if inline
     forms = forms.reject { |f| f.form?(0, :function) && dropped[ir.syms[f.op[1]]] } if dropped
     forms = FlatPrune.new(ir).run(forms, false) if prune && inline
-    forms = FlatHoist.new(ir).run(forms, report) if hoist
+    if hoist
+      hoister = FlatHoist.new(ir)
+      hoister.jobs = split.jobs
+      forms = hoister.run(forms, report)
+    end
     forms = eh.strip(forms, report) if strip && inline
     forms = eh.drop_guards(forms, report) if strip
     forms = FlatPrune.new(ir).run(forms, report) if prune && inline
