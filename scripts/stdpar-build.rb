@@ -11,6 +11,9 @@
 # --target=cpu or hexagon (or NFCXX_STDPAR_TARGET): the kernels run on this processor, or on a Hexagon DSP through the Hexagon
 # worker, as CUDA source does with NFCXX_CUDA_TARGET (docs/notes/cuda-cpu.md). Their image is C from tools/pathb-c-emit, and the
 # program is linked with build/libnfcxx_cudart_cpu.so. Every object of a program is built for the same target.
+#
+# --image-source=FILE.cpp also writes the generated file that registers the kernels' image, for a host side that another compiler
+# builds on another machine (the board of a DSP, docs/notes/stdpar.md): it includes "nfcxx_stdpar_new.hpp" from lib/stdpar.
 require "fileutils"
 require "rbconfig"
 require "tmpdir"
@@ -70,6 +73,122 @@ def refuse(why, fallback)
 end
 
 CPU_DIR = File.join(ROOT, "lib/cuda/cpu")
+
+# ---- where a loop body has pointers (a DSP's launch looks at them: lib/cuda/cpu/runtime.cpp)
+#
+# The IR's types have no members, but its code names them: a member is taken as an offset from a pointer to its struct with the
+# member's type, the first one as a load, a store or a cast of that pointer. Every function that names the struct is read (the
+# closure's copy constructor names every capture), so the members found are at least those the kernel's code can load.
+
+# A type of the IR as nested arrays, without its const marks. `at` is where it starts in `text`; returns it and where it ends.
+def ir_type(text, at)
+  if text[at] != "("
+    stop = text.index(/[\s()]/, at) || text.size
+    return [text[at...stop], stop]
+  end
+  items = []
+  at += 1
+  loop do
+    at += 1 while text[at] == " "
+    break if text[at] == ")" || at >= text.size
+    item, at = text[at] == "\"" ? [text[at..text.index("\"", at + 1)], text.index("\"", at + 1) + 1] : ir_type(text, at)
+    items << item
+  end
+  [items[0] == "const" ? items[1] : items, at + 1]
+end
+
+def ir_pointee(type) = type.is_a?(Array) && type[0] == "ptr" ? type[1] : nil
+def ir_struct(type) = type.is_a?(Array) && type[0] == "struct" ? type[1][1..-2] : nil
+
+# The members that `function` shows: members[struct][offset] << type. A pointer to a struct that a call passes as a pointer to
+# another one (a member function of the first member) is such a use too: signature.call(name) has a function's parameter types.
+def ir_members(function, members, signature)
+  types = {}
+  note = lambda do |base, offset, type|
+    s = ir_struct(ir_pointee(types[base]))
+    (members[s][offset] ||= []) << type if s && type && ir_struct(type) != s && !members[s][offset]&.include?(type)
+  end
+  function.each_line do |line|
+    line.scan(/\(param (%\d+) "[^"]*" /) { types[$1] = ir_type(line, $~.end(0))[0] } if line.include?("(params ")
+    if (m = line.match(/\A\s*\(let (%\d+) /))
+      type, stop = ir_type(line, m.end(0))
+      types[m[1]] = type
+      expr = line[stop..].strip
+      if (o = expr.match(/\A\(offset (%\d+) (\d+)\)/)) then note.call(o[1], o[2].to_i, ir_pointee(type))
+      elsif (c = expr.match(/\A\(bitcast .* (%\d+)\)\)\s*\z/)) then note.call(c[1], 0, ir_pointee(type))
+      elsif expr.start_with?("(load ")
+        loaded, at = ir_type(expr, 6)
+        b = expr[at..][/\A\s*(%\d+)\)/, 1]
+        note.call(b, 0, loaded) if b
+      end
+    elsif (m = line.match(/\A\s*\(store /))
+      stored, at = ir_type(line, m.end(0))
+      b = line[at..][/\A\s*(%\d+) /, 1]
+      note.call(b, 0, stored) if b
+    end
+    line.scan(/\(call /) do
+      _, at = ir_type(line, $~.end(0))
+      at += 1 while line[at] == " "
+      next unless (callee = line[at..][/\A&"([^"]+)"/, 1])
+
+      at += callee.size + 3
+      params = signature.call(callee)
+      params.each do |param|
+        at += 1 while line[at] == " "
+        break if line[at] == ")" || at >= line.size
+        arg, at = ir_type(line, at)
+        note.call(arg, 0, ir_pointee(param)) if arg.is_a?(String) && arg.start_with?("%")
+      end
+    end
+  end
+end
+
+# The offsets of the 8-byte words of `struct` that are pointers.
+def ir_pointer_words(struct, members, sizes, inside = {})
+  return [] if inside[struct]
+
+  inside = inside.merge(struct => true)
+  words = []
+  members[struct].each do |offset, types|
+    types.each do |type|
+      count = 1
+      count, type = type[1].to_i, type[2] if type.is_a?(Array) && type[0] == "array"
+      step = ir_pointee(type) ? 8 : sizes[ir_struct(type)].to_i
+      [count, 64].min.times do |i|
+        at = offset + i * step
+        if ir_pointee(type) then words << at
+        elsif ir_struct(type) then words.concat(ir_pointer_words(ir_struct(type), members, sizes, inside).map { |w| at + w })
+        end
+      end
+    end
+  end
+  words
+end
+
+# For each kernel the pointer words of its loop body, or nil where the IR shows nothing of the body's struct.
+def kernel_pointer_words(text_of, other, kernels)
+  sizes = other.join.scan(/\(abi-type "([^"]+)" (\d+) /).to_h
+  bodies = kernels.to_h { |k| [k, text_of[k].to_s[/\(param %0 "[^"]*" \(byval \(struct "([^"]+)"\)/, 1]] }
+  members = Hash.new { |h, k| h[k] = {} }
+  read = {}
+  want = bodies.values.compact.uniq
+  signatures = {}
+  signature = lambda do |name|
+    signatures[name] ||= begin
+      line = text_of[name].to_s[/^\s*\(params .*$/].to_s
+      types = []
+      line.scan(/\(param %\d+ "[^"]*" /) { types << ir_type(line, $~.end(0))[0] }
+      types
+    end
+  end
+  until want.empty?
+    named = Regexp.union(want.map { |n| %("#{n}") })
+    text_of.each_value { |f| ir_members(f, members, signature) if f.start_with?("(function ") && f.match?(named) }
+    want.each { |n| read[n] = true }
+    want = members.values.flat_map { |m| m.values.flatten(1) }.filter_map { |t| ir_struct(t.is_a?(Array) && t[0] == "array" ? t[2] : t) }.uniq.reject { |n| read[n] }
+  end
+  bodies.transform_values { |b| b && !members[b].empty? ? ir_pointer_words(b, members, sizes).select { |w| (w % 8).zero? }.uniq.sort : nil }
+end
 
 # The C compiler of a processor's kernels and its options, as scripts/nfcxx-cuda-device.rb has them for CUDA source.
 def cpu_cc(target)
@@ -133,7 +252,7 @@ end
 
 # The device pass: the source's kernels and their image (PTX, or a processor's). With `fallback`, the kernels that can be lowered.
 def device_image(work, src, std, front, sm, fallback, target)
-  none = [[], ""]
+  none = [[], "", {}]
   ruby = ENV["RUBY"].to_s.empty? ? "ruby" : ENV["RUBY"]
   ir = File.join(work, "device.ir")
   front = front.map { |a| a.sub(/\A-iquote/, "-I") }   # the front end takes only -I
@@ -168,6 +287,7 @@ def device_image(work, src, std, front, sm, fallback, target)
   named = {}   # by the host's code alone
   refs.each { |n, r| r.each { |m| named[m] = true unless m == n } unless device[n] }
   File.write("#{ir}.kernels", (other + text_of.select { |n, _| device[n] }.values).join)
+  pointer_words = target == "hexagon" ? kernel_pointer_words(text_of, other, kernels) : {}
   text_of = refs = nil
 
   roots = File.join(work, "kernels")
@@ -243,7 +363,7 @@ def device_image(work, src, std, front, sm, fallback, target)
     end.map(&:first)
     return none if kernels.empty? || !lower.call(kernels, ptx_file, nil)
   end
-  [kernels, File.binread(ptx_file)]
+  [kernels, File.binread(ptx_file), pointer_words]
 end
 
 front = []   # what both passes see
@@ -256,6 +376,7 @@ std = "-std=c++17"
 sm = ENV["NFCXX_SM"].to_s.empty? ? "75" : ENV["NFCXX_SM"]
 target = ENV["NFCXX_STDPAR_TARGET"].to_s
 compile_only = keep = false
+image_source = nil
 fallback = !ENV["NFCXX_STDPAR_FALLBACK"].to_s.empty?
 args = ARGV.dup
 until args.empty?
@@ -267,6 +388,7 @@ until args.empty?
   when "--fallback" then fallback = true
   when /\A--sm=(\d+)\z/ then sm = $1
   when /\A--target=(.*)\z/ then target = $1
+  when /\A--image-source=(.*)\z/ then image_source = $1
   when /\A-std=/ then std = a
   when /\A-O/ then opt = a
   when "-I", "-D", "-U", "-isystem", "-iquote" then front << a << args.shift
@@ -295,21 +417,28 @@ nfcxx = "#{ROOT}/nfcxx"
 host = File.join(work, "host.o")
 run({}, nfcxx, std, opt, *host_flags, "-include", HEADER, *front, "-c", src, "-o", host)
 launches = IO.popen(["nm", host], &:read).include?("nfcxx_stdpar6imagesE")
-kernels, ptx = launches ? device_image(work, src, std, front, sm, fallback, target) : [[], ""]
+kernels, ptx, pointer_words = launches ? device_image(work, src, std, front, sm, fallback, target) : [[], "", {}]
 
 reg = File.join(work, "image.cpp")
 File.open(reg, "w") do |f|
   f.puts %(#include "#{ROOT}/lib/stdpar/nfcxx_stdpar_new.hpp")
   unless kernels.empty?
     f.puts "namespace {"
-    f.puts "const char ptx[] = {#{(ptx.bytes << 0).map { |b| b > 127 ? b - 256 : b }.each_slice(40).map { |s| s.join(",") }.join(",\n")}};"
+    f.puts "const unsigned char ptx[] = {#{(ptx.bytes << 0).each_slice(40).map { |s| s.join(",") }.join(",\n")}};"
     f.puts "const char *const names[] = {#{kernels.map { |k| "\"#{k}\"" }.join(", ")}};"
-    f.puts "nfcxx_stdpar::image image = {ptx, names, #{kernels.size}, nullptr, nullptr};"
+    lists = kernels.each_with_index.map do |k, i|
+      w = pointer_words[k]
+      f.puts "const int words#{i}[] = {#{[w.size, *w].join(", ")}};" if w
+      w ? "words#{i}" : "nullptr"
+    end
+    f.puts "const int *const words[] = {#{lists.join(", ")}};"
+    f.puts "nfcxx_stdpar::image image = {reinterpret_cast<const char *>(ptx), names, #{kernels.size}, nullptr, nullptr, words};"
     f.puts "nfcxx_stdpar::image_registrar registrar(&image);"
     f.puts "}"
   end
 end
 
+File.write(image_source, File.read(reg).sub(%(#include "#{ROOT}/lib/stdpar/nfcxx_stdpar_new.hpp"), %(#include "nfcxx_stdpar_new.hpp"))) if image_source
 regobj = File.join(work, "image.o")
 pic = host_flags.grep(/\A-f(PIC|pic)\z/)
 run({}, nfcxx, std, "-O1", *pic, *(target ? ["-D__NFCXX_STDPAR_CPU__"] : []), "-c", reg, "-o", regobj)

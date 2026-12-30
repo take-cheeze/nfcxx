@@ -81,6 +81,9 @@ struct image {
   int count;
   image *next;
   void *module;
+  // of a DSP's image: for each kernel the number of pointers in its loop body and their offsets (what the build read from the
+  // device code), or null where it found nothing and the host's own guess serves (add_words)
+  const int *const *words;
 };
 inline image *images = nullptr;
 struct image_registrar {
@@ -189,7 +192,9 @@ template <class F> inline bool launch_gpu(F f, std::size_t n, std::size_t pieces
         add_words(w, &f, f);
         return w;
       }();
-      const int st = rt::mirror_launch(e->kernel, (unsigned)pieces, &f, sizeof f, n, words.data(), words.size());
+      const int *known = e->im->words ? e->im->words[e->index] : nullptr;
+      const int st = known ? rt::mirror_launch(e->kernel, (unsigned)pieces, &f, sizeof f, n, reinterpret_cast<const unsigned *>(known + 1), (std::size_t)known[0])
+                           : rt::mirror_launch(e->kernel, (unsigned)pieces, &f, sizeof f, n, words.data(), words.size());
       if (st == 0) {
         if (rt::trace()) std::fprintf(stderr, "nfcxx stdpar: device, %zu indices\n", n);
         return true;
