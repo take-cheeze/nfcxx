@@ -7604,6 +7604,71 @@ const Shared::InlCallee *inline_callee(Shared &sh, int m) {
   return &at->second;
 }
 
+// WORD_STORE_CALL: the method m is nothing but a WORD_STORE of its parameters, `def put32(out, at, v) =
+// out.bytesplice(at, 4, [v].pack("V"))`: which parameter (1..) is the String, the place and the value, and the word's size in
+// bytes (0: m is no such method). A self call bound direct to m asks the runtime for the store before it makes the call
+// (lower_insn's SSEND): the method's frame was most of what a put cost a linker's relocation. pack and bytesplice are the core's
+// (ary_operand_core, a closed-world rule), as for WORD_STORE.
+struct WordStoreCallee {
+  int size = 0;
+  unsigned params = 0, str = 0, at = 0, value = 0;
+};
+const WordStoreCallee &word_store_callee(Shared &sh, int m) {
+  static std::map<std::pair<const Shared *, int>, WordStoreCallee> known;
+  const auto found = known.find({&sh, m});
+  if (found != known.end()) return found->second;
+  WordStoreCallee &w = known[{&sh, m}];
+  const mrb::Irep *body = method_body(sh, m);
+  if (g_compact || body == nullptr || !body->catches.empty() || !body->reps.empty()) return w;
+  if (sh.method_ids.count(body) == 0 && sh.dm_bodies.count(body) == 0) return w;
+  std::vector<mrb::Insn> insns;
+  try {
+    insns = decode_lowered(*body);
+  } catch (const std::exception &) {
+    return w;
+  }
+  Params lp;
+  if (insns.size() < 6 || insns[0].op != mrb::OP_ENTER || !body_params(*body, lp)) return w;
+  if (lp.opt != 0 || lp.rest != 0 || lp.kd != 0 || lp.kdict || lp.blk || lp.noblock || lp.len() != 3) return w;
+  const std::size_t n = insns.size();
+  const mrb::Insn &ary = insns[n - 5], &lit = insns[n - 4], &pack = insns[n - 3], &splice = insns[n - 2], &ret = insns[n - 1];
+  if (ary.op != mrb::OP_ARRAY || ary.args.at(1) != 1 || ary.args.at(0) < 3) return w;
+  const unsigned a = ary.args.at(0);
+  if (a - 3 < body->nlocals) return w;
+  if ((lit.op != mrb::OP_STRING && lit.op != mrb::OP_FSTRING) || lit.args.at(0) != a + 1 || pack.op != mrb::OP_SEND ||
+      pack.args.at(0) != a || pack.args.at(2) != 1 || splice.op != mrb::OP_SEND || splice.args.at(0) != a - 3 ||
+      splice.args.at(2) != 3 || ret.op != mrb::OP_RETURN || ret.args.at(0) != a - 3)
+    return w;
+  if (sym_at(*body, pack.args.at(1), pack.pc) != "pack" || sym_at(*body, splice.args.at(1), splice.pc) != "bytesplice" ||
+      !ary_operand_core(sh, "pack") || !ary_operand_core(sh, "bytesplice"))
+    return w;
+  const std::string format = pool_at(*body, lit.args.at(1), lit.pc).s;
+  const int size = format == "V" || format == "L<" || format == "l<" ? 4 : format == "Q<" || format == "q<" ? 8 : 0;
+  // what the four temporaries hold at the ARRAY: a parameter each, and the constant length
+  unsigned from[4] = {0, 0, 0, 0};
+  long long len = -1;
+  for (std::size_t i = 1; i + 5 < n; ++i) {
+    const mrb::Insn &in = insns[i];
+    const unsigned dst = in.args.empty() ? 0 : in.args.at(0);
+    long long k = 0;
+    if (dst + 3 < a || dst > a) return w;
+    if (in.op == mrb::OP_MOVE && in.args.at(1) >= 1 && in.args.at(1) <= 3 && dst != a - 1) {
+      from[dst - (a - 3)] = in.args.at(1);
+    } else if (loadi_value(in, k) && dst == a - 1) {
+      len = k;
+    } else {
+      return w;
+    }
+  }
+  if (size == 0 || len != size || from[0] == 0 || from[1] == 0 || from[3] == 0) return w;
+  w.params = 3;
+  w.str = from[0];
+  w.at = from[1];
+  w.value = from[3];
+  w.size = size;
+  return w;
+}
+
 // CMP_DIRECT: a comparison whose operands were loaded just for it (`c >= 9`: MOVE, LOADI, GE), with the conditional jump
 // after it. Two small integers are compared where they are, and jump: no copy of an operand is stored, as nothing reads those
 // registers later (liveness), and the boolean only on an edge where something does (the last `b` of `return a && b`). Any

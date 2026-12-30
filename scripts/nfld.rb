@@ -110,6 +110,15 @@ module Nfld
       @to = []
       @near = [] # for each 32 bytes of the input: the last string that starts before them or with them
       @packed = nil
+      @table = nil # the compiled linker's: each string's start and place as the table of nfld-codec.c gave them,
+      @news = nil  # and the places of the strings that the section's thread found new (NfldCodec.strs_place)
+    end
+
+    # The places as the table gave them (Linker#merge_native): nothing is read again or unpacked, in any process.
+    def looked_up(table, news)
+      @table = table
+      @news = news
+      self
     end
 
     # The same from what another process found (Linker#new_strings): a word of 32 bits for each string of the section, its
@@ -150,6 +159,7 @@ module Nfld
     # Where the input's byte `at` is in the merged section. (A method with a name: mrbbc binds a send of it to this
     # method, where `[]` goes the way of every index, which looks the method up by name at each call.)
     def merged_at(at)
+      return NfldCodec.strs_place(@table, @news, at) unless @table.nil?
       unpack unless @packed.nil?
       i = @near[at >> 5] || @from.size - 1
       last = @from.size - 1
@@ -2566,7 +2576,7 @@ module Nfld
 
     # merge and merge_apart with the table of nfld-codec.c in the Hash's place (the compiled linker's; NfldCodec.strs_new
     # gives nil under CRuby): the same strings at the same places, with no String made for a string of the input. A
-    # section's places are the words that the table gives (StringPlaces#packed).
+    # section's places are the words that the table gives (StringPlaces#looked_up).
     def merge_native(list, jobs, table, unit, constants)
       from = 0
       runs = []
@@ -2591,32 +2601,26 @@ module Nfld
       else
         from = list.size
       end
-      none = []
+      none = ""
       (0...from).each do |i|
         s = list[i]
-        s.strings = StringPlaces.new.packed(s, unit, constants, string_words(table, nil, s), none)
+        s.strings = StringPlaces.new.looked_up(string_words(table, nil, s), none)
       end
       found = ParallelMap.map(runs, jobs) { |run| new_words(list, run[0], run[1], table, unit, constants) }
       found.each_with_index do |(strings, parts), n|
-        places = NfldCodec.strs_add(table, strings, 0, strings.bytesize).b.unpack("V*")
-        parts.each_with_index do |words, i|
-          section = list[runs[n][0] + i]
-          section.strings = StringPlaces.new.packed(section, unit, constants, words, places)
-        end
+        places = NfldCodec.strs_add(table, strings, 0, strings.bytesize)
+        parts.each_with_index { |words, i| list[runs[n][0] + i].strings = StringPlaces.new.looked_up(words, places) }
       end
       NfldCodec.strs_take(table).b
     end
 
-    # The words of a section's strings: their places in `table`, which takes those it lacks, or with `others` their numbers
-    # there (and StringPlaces::NEW), `table` being only read. (.b: a String from C is UTF-8 to the program.)
+    # The words of a section's strings: where each starts and its place in `table`, which takes those it lacks, or with
+    # `others` its number there (and StringPlaces::NEW), `table` being only read. (They are read by NfldCodec.strs_place
+    # alone, so they stay as C gave them: no .b, which would copy them.)
     def string_words(table, others, s)
-      if s.packed == 0
-        data = s.obj.data
-        words = others.nil? ? NfldCodec.strs_add(table, data, s.pos, s.pos + s.size) : NfldCodec.strs_find(table, others, data, s.pos, s.pos + s.size)
-        return words.b
-      end
+      return others.nil? ? NfldCodec.strs_add(table, s.obj.data, s.pos, s.pos + s.size) : NfldCodec.strs_find(table, others, s.obj.data, s.pos, s.pos + s.size) if s.packed == 0
       text = s.obj.bytes(s)
-      (others.nil? ? NfldCodec.strs_add(table, text, 0, text.bytesize) : NfldCodec.strs_find(table, others, text, 0, text.bytesize)).b
+      others.nil? ? NfldCodec.strs_add(table, text, 0, text.bytesize) : NfldCodec.strs_find(table, others, text, 0, text.bytesize)
     end
 
     # new_strings by the table: [the strings that it lacks, one after another; each section's words]

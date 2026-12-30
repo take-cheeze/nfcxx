@@ -416,6 +416,11 @@ A megabyte of mergeable strings or more (a debug link's `.debug_str`) is merged 
   finds its string reads one slot and compares the bytes once.
 - The threads only read the table and list what it lacks in a table of their own, as `new_strings` does with a Hash; the
   first thread then takes those lists in the order of the runs.
+- What a call gives for a section is what a place is looked up in (`NfldCodec.strs_place`, `StringPlaces#merged_at`): each
+  string's start beside its place, and for each 32 bytes of the section its last string. Before, a call gave the places
+  alone, and each process that writes read its sections again to find the starts and kept them in Arrays; the lookup
+  and that were a tenth of the debug link's processor time (357 ms to 319 ms, the write 104 ms to 85 ms and 109 ms to
+  93 ms in two sets of 25 alternating runs; the merge is 2 ms to 4 ms slower for the larger words).
 - The debug link of "Speed": the merge 42 ms to 19 ms, the link 162 ms to 143 ms, processor time 391 ms to 345 ms (15
   alternating runs). With `--threads=1` the merge is 25 ms.
 

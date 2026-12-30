@@ -3595,6 +3595,35 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           lower_send(c, sh, in, name, x[0], n, k, in.op == mrb::OP_SSENDB, SendMode::kSelf);
           break;
         }
+        // WORD_STORE_CALL: a callee that is one WORD_STORE of its parameters (word_store_callee). The runtime stores the word
+        // when the String, the place and the value are what the store takes, and the value of the call is the String, as
+        // bytesplice's is; otherwise it does nothing, and the call is made as anywhere, with every error it has. The runtime
+        // reads the arguments from the frame, so none of them may be held unboxed. Part of CALL_INLINE (--no-inline-calls).
+        if (direct_m >= 0 && g_inline_calls && g_coverage_map.empty() && (c.esc == nullptr || !esc_blocked(*c.esc, c.pc)) && k == 0 &&
+            n == 3 && in.op != mrb::OP_SSENDB && !c.fret_meth && !c.fret_acc && c.spec_name != name && fret_site(idx) == 0 &&
+            vsites.calls.count(idx) == 0) {
+          const WordStoreCallee &w = word_store_callee(sh, direct_m);
+          bool boxed = w.size != 0;
+          for (unsigned r = x[0]; boxed && r <= x[0] + 3; ++r) boxed = unboxed.count(r) == 0 && flt_local.count(r) == 0;
+          if (boxed) {
+            const std::string slot = "wsc" + c.uniq();
+            c.add_slot(slot, kV() * 4);
+            std::string p[4];
+            for (unsigned i = 0; i < 4; ++i) {
+              p[i] = c.fresh();
+              c.line("(let " + p[i] + " (ptr unsigned_char) (offset $\"" + slot + "\" " + num(kV() * i) + "))");
+            }
+            c.line("(copy " + vsize() + " " + p[0] + " " + c.reg(x[0] + w.str) + ")");
+            c.line("(copy " + vsize() + " " + p[1] + " " + c.reg(x[0] + w.at) + ")");
+            store_int_const(c, p[2], w.size);
+            c.line("(copy " + vsize() + " " + p[3] + " " + c.reg(x[0] + w.value) + ")");
+            const std::string got = c.fresh(), some = c.fresh();
+            std::string &done = piece.far[idx];
+            if (done.empty()) done = done_label(c);
+            c.line("(let " + got + " int (call int &\"mrbbc_str_store\" " + p[0] + " (const int " + num(w.size) + ")))");
+            temp_answered(got, some, 0, done, "(copy " + vsize() + " " + c.reg(x[0]) + " " + p[0] + ") ");
+          }
+        }
         // CALL_INLINE: a straight-line callee is lowered as its body (no lookup, no call, no frame of its own)
         if ((c.esc == nullptr || !esc_blocked(*c.esc, c.pc)) && k == 0 && n != 15 && in.op != mrb::OP_SSENDB &&
             !c.fret_meth && !c.fret_acc && c.spec_name != name &&
