@@ -6439,28 +6439,76 @@ instructions a frame with pathb-cg and 42.3 million with the C backend.
   `ic_hit`) at every send. optcarrot's `@conf.loglevel`, once an instruction of the CPU, is 40 instructions where it was
   134.
 
+A third round took the items that list left, each from its own profile: 37.6 million instructions a frame with pathb-cg
+and 37.0 million with the C backend, 1.6 % apart.
+
+- **FE_GATE and the per-site tests of fast code** (lowering; 44.1 to 42.4 million by itself). A body without a loop that
+  has call sites with fast code in place reads their budgets as one word at its entry (`mrbbc_fegN`, a bit a site, the
+  first 31 sites): a site tests its bit and loads no cell, and the rarely run ways that change a budget to or from 0 keep
+  the bit in step. The word is as old as the body's entry, which only decides how soon a site follows its budget; a body
+  with a loop keeps the loads, because a reload at the loop's head cost more than it saved. Where the body's guard failed
+  the word reads as all ones, so a call on self makes no test of the guard. Three more tests are shorter: fast code's jump
+  on an instance variable's word tests its truth first (`v & ~12`) and the unboxed Float's word 8 only where it looks
+  false; a body's own read tests unset and unboxed Float as `((v - 8) & ~4) == 0`; and a comparison right before its jump
+  sets the branch's register to a constant on each way, so the back end writes one branch. None of this depends on the
+  closed world; `--no-fast-entry` removes the word. A static proof that a variable is never unset or never a Float was
+  looked for and is not there for optcarrot: its whole-program type flow is off (computed `send`, `const_get`, methods
+  defined at run time), and arithmetic can make a Float of any Integer variable.
+- **The runtime's short ways** (10.5 to 7.0 million of a frame). Each call the frame makes often has a small function in
+  front of the general one, which keeps the frame and the stack check its messages and buffers need. `mrbbc_send_splat`
+  (SPLAT_KEPT) runs `send(*DISPATCH[@opcode])` on a vector of the stack when the Array is plain, has a name and up to
+  seven arguments of which the last is no Hash, and DYN_SEND_CACHE keeps the name's answer: 147 instructions where the
+  call and its probe were 200. `mrbbc_find_dyn_c` (DYN_SEND_CELL) gives `send(instr, x)` a cell of the site with the last
+  answer the table kept, by the receiver's class, the Symbol's word, the call and the method epoch, for a receiver with
+  no singleton methods and no extended modules: 38 where `mrbbc_find_dyn` was 67. `mrbbc_ary_splice` (SPLICE_SAME)
+  copies the words of `@bg_pixels[@scroll_xfine, 8] = lut` when both are plain Arrays of boxed items, the receiver is
+  not frozen and not the value, and as many elements come as go; `mrbbc_send_more` (ROTATE_HALF) swaps the halves for
+  `rotate!(8)` of sixteen. `mrbbc_getidx` answers `Integer#[]` of two small Integers first, and `mrbbc_it_next` steps
+  `341.step(589, 8)` on the words. Anything else (a subclass of Array, unboxed Float items, a frozen receiver, other
+  counts, a Hash as the last argument, a name the table does not keep) is the general function, unchanged: a computed
+  send stays the dynamic path, and every short answer is one the lookup gave in the same method epoch.
+- **pathb-cg's branches, overflow flag and tail calls** (`docs/notes/pathb-cg.md`; 1.8 to 0.7 million apart from the C
+  backend by itself). A branch goes past a later branch on the same value (`thread_known`, also through a phi to a
+  join); an empty join gives its predecessors to the block behind it, so a guard flag cleared by several tests is
+  threaded as constants (`forward_joins`); a branch on a comparison with a number made in another block compares again;
+  the general Integer `+`/`-` overflow test (`(a ^ s) & (b ^ s) < 0`) is the instruction's own flag (`add; jo`); and a
+  function whose calls are all tail calls has no frame (`mrbbc_user_call` is a jump).
+- **FRAME_DEAD** (44.1 to 43.5 million by itself). A function whose frame is a stack slot (no heap frame, no catch
+  table, no regions, the 8-byte layout) starts with `(own "frame")`: between two calls nothing reads or writes the frame
+  but addresses made from it in this function. After the label of each instruction it says `(dead R 8 4)` for each
+  register that is dead there (the liveness of the live roots, `live_clears`) and that an instruction right before it
+  read or wrote: nothing reads R before it is stored again, and it may hold nil or any value it held before. Not for the
+  registers of instructions right before that wrote no code of their own (a fused pair, whose code is the next
+  instruction's), nor where the nil stores of the live roots are left out, nor for register 0 and the registers a block
+  can read. `tools/pathb-cg` (`Opt::delay`) then makes a store to a register only where something may read it: on a
+  rarely run way's call and not on the way that is taken, or not at all. A marker is dropped with the stores before it
+  only where the register holds a value that was stored, so the collector of a callee finds a value the register had.
+  The C emitter and nfcast-rb ignore both statements; `--no-frame-dead` says neither. The gain is small because stores
+  only move to rarely run code (looser rules cost more in register moves than the stores they saved) and several slow
+  ways of the lowering are not marked `(unlikely)` yet.
+
 What is left, by the last profile (millions of instructions a frame):
 
-- Between the backends, 1.8: the call through `mrbbc_user_call` to `mrbbc_user_call_kw` 0.34 (gcc makes one function of
-  the two; pathb-cg has no inlining and no tail call), the CPU's loop 0.26, the APU's three samplers 0.55 together, the
-  PPU's scanline blocks 0.33, and 0.1 or less in each of the CPU's handlers. pathb-cg keeps a register or two fewer
-  across the calls there, has no instruction that changes memory in place, and sets a flag and tests it where gcc
-  branches on the comparison.
-- In both, in the PPU's scanline block (17 of the 44 million; about 2,000 instructions for 8 pixels): about 240 stores
-  to registers of the frame for a tile, most of them read only by a slow way's call (the arguments of a call that fast
-  code left for, the undo log); the tests of a slot for unset and for an unboxed Float, which a known type of the
-  variable would spare; the general Integer addition's overflow test of two exclusive-ors; and the guard's flag at the
-  call sites with fast code in place (RAW_SLOT).
-- In the runtime (10 million): `send(*DISPATCH[@opcode])` is about 260 instructions an instruction of the CPU
-  (`mrbbc_ary_cat_arg`, `mrbbc_send_splat` and its kept answer, the dispatcher) and `send(instr, ...)` 67 more
-  (`mrbbc_find_dyn`); `load_tiles`'s `rotate!` and slice assignment about 330 a tile (`mrbbc_send_more`,
-  `mrbbc_ary_splice`); a step of a builtin iterator (`mrbbc_it_next`) 76.
+- Between the backends, 0.6: `mrbbc_user_call_kw` 0.28 (gcc makes it one function with its caller; pathb-cg has no
+  inlining), the CPU's loop 0.17, the APU's three samplers 0.35 together (mostly the flag of an unboxed Float pair that
+  crosses blocks with side effects), the PPU's second scanline block 0.10.
+- In both, the PPU's scanline block is 15.3 of the 37.6 million (about 2,000 instructions for 8 pixels): about 200
+  stores to the frame's registers stay on the way that is taken (marking `mrbbc_binop_at`, `mrbbc_getidx_at`,
+  `mrbbc_flt_box` and the remaining `mrbbc_getiv_ic` ways `(unlikely)` is the next step for FRAME_DEAD), the tests of a
+  slot for unset and an unboxed Float (which only types checked at run time could spare here), the frozen test of each
+  write (17 a call), and the three tests of a receiver for a plain object (26 a call).
+- In the runtime (6.9 million): `mrbbc_send_splat` 1.45 (the vector's frame, the copy and the stack protector),
+  `mrbbc_ary_splice` 0.84 and `mrbbc_send_more` 0.71 (`load_tiles`), the run-time accessor `@conf.loglevel` 1.0
+  (`mrbbc_find_ic_self`, `mrbbc_dyn_attr_call`, `mrbbc_getiv_ic`; the site could read the slot behind the cell's hit),
+  and `mrbbc_ary_cat_arg` and `mrbbc_bind` at 0.28 each.
 
 Tests: `tests/mrbbc/lower/fast_entry_edges.rb` and the counts of `run.sh`'s `fast_entry` check;
 `tests/pathb-cg/run.sh` ("partial loads and rare blocks"); `tests/mruby/pathb-edge/dispatch_table.ir`, which `run.sh`'s
 "dispatch table" check builds and runs; `tests/mrbbc/lower/ivar_guard_object.rb` (the guard's object where the guard
 fails, a frozen self, an unset variable, a Float where an Integer was, and bodies that leave their fast code for a
-while, every other time, and always) with `run.sh`'s "ivar guard object" counts; `tests/mrbbc/lower/send_kept_hit.rb`.
+while, every other time, and always) with `run.sh`'s "ivar guard object" counts; `tests/mrbbc/lower/send_kept_hit.rb`. The third round: `tests/mrbbc/lower/fast_entry_gate.rb`, `send_splat_kept.rb`,
+`ary_splice_rotate.rb`, `int_bit_step.rb` and `frame_dead.rb` with their counts in `run.sh`, and
+`tests/pathb-cg/run.sh` ("branches decided before, overflow flags, tail calls only", "delayed stores").
 
 ### Where the compiled code is behind gcc's C++ (the battle simulator)
 
