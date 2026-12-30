@@ -314,7 +314,7 @@ struct Emit {
       o += fn.sec;
       if (!fn.secflags.empty()) o += ',', o += fn.secflags;
       nl();
-    } else if (m.opt.csky) t(".section .text."), bare(), t(",\"ax\",@progbits\n");   // (linked with --gc-sections)
+    } else if (m.opt.csky || (m.opt.fnsec && !m.opt.apple && !m.opt.win)) t(".section .text."), bare(), t(",\"ax\",@progbits\n");   // (linked with --gc-sections)
     else
       t(".text\n");
     t(align);

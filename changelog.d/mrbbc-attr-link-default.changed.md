@@ -1,0 +1,1 @@
+- bc2cpp (mrbbc backend): a build whose sources have model files under an `app/models` directory, below a `db/structure.sql` or `db/schema.rb`, passes the lowerer the attribute link (`--attr-link`) by itself. `BC2CPP_MRBBC_ATTR_LINK=FILE` names another link and `BC2CPP_MRBBC_NO_ATTR_LINK=1` turns it off. `scripts/mrbbc-attr-link.rb` reads a `schema.rb` too.

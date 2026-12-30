@@ -47,6 +47,8 @@ module NfcxxMrbbc
   # Integers, whose code then tests for no Float; a Float it does meet goes the runtime's way.
   # type_flow: SCOPE, mrbbc's whole-program type flow for the classes under SCOPE (--type-flow-in). With natives, their C
   # functions must only read their arguments and write their result: they call no method and touch no instance variable.
+  # threads: true, the runtime with worker threads and the lowering's --thread-state (docs/notes/mrbbc-thread-ractor.md), where
+  # the build allows it (NfcxxMrbbcBuild.threads?): the helper has ThreadRactor.
   # (a class, not a keyword_init Struct: the compiled helpers that choose another helper load this file, and mrbbc lowers the
   # class)
   class Helper
@@ -203,7 +205,7 @@ module NfcxxMrbbc
     # the linker (docs/notes/nfld.md), which scripts/nfld-bin/ld runs when the build is fresh
     Helper.new(name: "nfld", var: "NFCXX_NFLD_BACKEND", build: %w[scripts/parallel_map.rb scripts/nfld.rb scripts/nfld-lto.rb scripts/nfld-aarch64.rb scripts/nfld-macho.rb scripts/nfld-macho-link.rb scripts/nfld-macho-partial.rb scripts/nfld-script.rb scripts/nfld-zstd.rb scripts/nfld-riscv.rb scripts/nfld-deflate.rb scripts/nfld-zstd-out.rb scripts/nfld-emit.rb scripts/nfld-debugfile.rb scripts/nfld-gdb-index.rb scripts/nfld-elf32.rb scripts/nfld-main.rb], stale: [], status: true,
                script: "nfld.rb", gc_first: 256, map_reads: true,
-               natives: "scripts/nfld-codec", type_flow: "Nfld", float_inline: false),
+               natives: "scripts/nfld-codec", type_flow: "Nfld", float_inline: false, threads: true),
   ].freeze
 
   HELPERS = HELPER_LIST.to_h { |h| [h.name, h] }.freeze

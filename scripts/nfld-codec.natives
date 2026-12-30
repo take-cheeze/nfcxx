@@ -4,3 +4,7 @@ NfldCodec z_deflate nfld_deflate 4
 NfldCodec z_adler32 nfld_adler32 3
 NfldCodec z_zstd nfld_zstd 4
 NfldCodec sums nfld_sums 3
+NfldCodec strs_new nfld_strs_new 4
+NfldCodec strs_add nfld_strs_add 4
+NfldCodec strs_find nfld_strs_find 5
+NfldCodec strs_take nfld_strs_take 1

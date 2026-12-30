@@ -65,4 +65,7 @@ module NfldCodec
     size = compress.call(out, out.bytesize, part, part.bytesize, level)
     failed.call(size) == 0 ? out.byteslice(0, size) : nil
   end
+
+  # The compiled linker's table of a merged section's strings (nfld-codec.c): CRuby's linker has the Hash of Linker#merge.
+  def self.strs_new(_align, _unit, _constants, _own) = nil
 end

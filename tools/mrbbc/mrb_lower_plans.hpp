@@ -8109,7 +8109,7 @@ bool esc_new_fast(Ctx &c, unsigned a, unsigned n, unsigned k) {
   if (k != 0 || n >= 15 || !esc_has_sinit(sh, n)) return false;
   sh.sinit_used = true;
   const std::string cell = "mrbbc_sinitc" + std::to_string(sh.ivar_ics++);
-  sh.data << "(global \"" << cell << "\" (array 128 char) 128 8 (static) (init (zero 0 128)))\n";
+  sh.data << "(global \"" << cell << "\" (array 128 char) 128 8 (static)" << cache_cell_tls() << " (init (zero 0 128)))\n";
   const std::string ok = c.fresh(), okb = c.fresh();
   const std::string rec = stk_new_rec(c, a, n);  // (objects kept on the stack)
   c.line("(let " + ok + " int (call int &\"" + (rec.empty() ? "mrbbc_new_simple" : "mrbbc_new_stack") + "\" " + c.reg(a) + " " +
@@ -9190,7 +9190,7 @@ std::string emit_fnew_fast(Ctx &c, unsigned a, unsigned n, const std::vector<std
   Shared &sh = c.sh;
   sh.sinit_used = true;
   const std::string cell = "mrbbc_sinitc" + std::to_string(sh.ivar_ics++);
-  sh.data << "(global \"" << cell << "\" (array 128 char) 128 8 (static) (init (zero 0 128)))\n";
+  sh.data << "(global \"" << cell << "\" (array 128 char) 128 8 (static)" << cache_cell_tls() << " (init (zero 0 128)))\n";
   const std::string mask = c.fresh(), ok = c.fresh(), okb = c.fresh(), done = "\"fnew" + c.fresh().substr(1) + "\"";
   c.line("(let " + mask + " long (const long 0))");
   for (const auto &f : args) {

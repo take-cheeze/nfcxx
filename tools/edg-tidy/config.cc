@@ -693,12 +693,14 @@ ClangTidyConfig discover_clang_tidy_config(const std::string &file_path) {
       ss << in.rdbuf();
       ClangTidyConfig cfg;
       std::string error;
-      if (in && parse_clang_tidy_config(ss.str(), candidate, false, cfg, error)) {
-        if (!error.empty()) std::cerr << error;
+      /* As clang-tidy: a file with an unknown key is not used at all, and the
+         search goes on to the parent. */
+      if (in && parse_clang_tidy_config(ss.str(), candidate, true, cfg, error)) {
         chain.push_back(cfg);
         if (!cfg.inherit_parent) break;
       } else {
-        std::cerr << "edg-tidy: error: cannot parse " << candidate << "\n";
+        std::cerr << error << (error.empty() ? "edg-tidy: error: cannot parse " + candidate : "\nError parsing " + candidate + ": Invalid argument")
+                  << "\n";
       }
     }
     const std::string parent = dirname_of(dir);
@@ -737,6 +739,57 @@ const std::string *find_option(const std::string &check, const std::string &name
     }
   }
   return nullptr;
+}
+
+std::vector<std::vector<std::string>> option_records(const std::string &check, const std::string &name) {
+  std::vector<std::vector<std::string>> out;
+  const std::string *value = find_option(check, name);
+  if (value == nullptr) return out;
+  std::vector<std::string> record(1);
+  auto finish = [&]() {
+    for (std::string &f : record) {
+      const size_t a = f.find_first_not_of(" \t\r\n"), b = f.find_last_not_of(" \t\r\n");
+      f = a == std::string::npos ? "" : f.substr(a, b - a + 1);
+    }
+    if (!record[0].empty()) out.push_back(record);
+    record.assign(1, "");
+  };
+  for (const char c : *value) {
+    if (c == ';') finish();
+    else if (c == ',') record.emplace_back();
+    else record.back() += c;
+  }
+  finish();
+  return out;
+}
+
+bool names_any(const std::vector<std::string> &names, const std::string &qualified) {
+  const std::string full = "::" + qualified;
+  for (const std::string &n : names) {
+    if (n.compare(0, 2, "::") == 0 ? full == n
+        : full.size() > n.size() + 1 && full.compare(full.size() - n.size() - 2, std::string::npos, "::" + n) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool names_class(const std::vector<std::string> &classes, const std::string &simple) {
+  for (const std::string &c : classes) {
+    const size_t at = c.rfind("::");
+    const std::string last = at == std::string::npos ? c : c.substr(at + 2);
+    if (last == simple) return true;
+    if (last == "basic_string" && (simple == "string" || simple == "wstring" || simple == "u8string" ||
+                                   simple == "u16string" || simple == "u32string")) {
+      return true;
+    }
+    if (last == "basic_string_view" && (simple == "string_view" || simple == "wstring_view" ||
+                                        simple == "u8string_view" || simple == "u16string_view" ||
+                                        simple == "u32string_view")) {
+      return true;
+    }
+  }
+  return false;
 }
 
 bool option_exact(const std::string &name, const std::string &option, bool def) {

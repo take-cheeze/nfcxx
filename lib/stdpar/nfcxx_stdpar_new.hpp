@@ -26,6 +26,31 @@ inline state &the_state() {
 }
 inline thread_local bool busy = false;  // an allocation that the driver or this code makes itself
 
+#ifdef __NFCXX_STDPAR_CPU__
+// A DSP's kernels read only the host memory that the DSP has a copy of: the large allocations are such memory. On this
+// processor the kernels read everything, and malloc serves.
+inline void *allocate(std::size_t bytes) {
+  if (bytes < threshold || busy || !rt::enabled()) return nullptr;
+  static const bool off = [] {
+    const char *v = std::getenv("NFCXX_STDPAR_MANAGED");
+    return v && std::strcmp(v, "0") == 0;
+  }();
+  if (off) return nullptr;
+  busy = true;
+  rt::load_images();
+  void *p = rt::mirror_alloc(bytes);
+  busy = false;
+  return p;
+}
+inline bool release(void *p) {
+  // such memory is at one of the DSP's addresses, which have 32 bits, and starts a page
+  if (!p || (reinterpret_cast<std::size_t>(p) & 4095) || (reinterpret_cast<std::size_t>(p) >> 32) || busy) return false;
+  busy = true;
+  const bool ours = rt::mirror_free(p) != 0;
+  busy = false;
+  return ours;
+}
+#else
 inline void *allocate(std::size_t bytes) {
   if (bytes < threshold || busy) return nullptr;
   static const bool off = [] {
@@ -79,6 +104,7 @@ inline bool release(void *p) {
   busy = false;
   return ours;
 }
+#endif
 }  // namespace heap
 }  // namespace nfcxx_stdpar
 
