@@ -1133,6 +1133,16 @@ struct Ctx {
   bool packed_tested = false;  // PACKED_DIRECT: this send's code has tried the packed member's bytes already
   // IVAR_DIRECT: the bool the body's guard set (ivar_direct_guard), and the class its family is of; empty for no guard
   std::string ivar_ok, ivar_cref;
+  std::string ivar_obj;  // the guard's object, or the runtime's poison object (ivar_direct_guard); empty: sites test ivar_ok
+  int fe_inlines = 0;  // the call sites that have a method's fast code as their own (fe_inline)
+  // FE_GATE: the budgets of the function's first call sites with fast code as one word, a bit a site, read once at the
+  // function's entry (fe_gate; fe_gate_ok: every bit set where the guard ivar_ok failed), and its cell
+  std::string fe_gate, fe_gate_ok, fe_gate_cell;
+  long ivar_need = 0;  // the slots the guard ivar_ok found self to have
+  // FAST_ENTRY at a call (fe_wrap, fe_inline): the labels the fast code's results go to, which the call's site places behind
+  // the call and its test for an unwinding (fe_place_done)
+  std::vector<std::string> fe_done;
+  bool fe_defer = false;  // (the site places them itself, behind its own test: emit_method_branches leaves them)
   bool heap = false;  // the frame is on the heap (mrbbc_gc_enter_heap, see root_frame): the closures it makes own it
   bool owns = false;  // the function's frame is on the heap: heap of the function itself, and the same in its regions, which run on its frame
   bool frame_in_gcf = false;  // the stack frame is in the slot "gcf", after the record (root_frame's mrbbc_method_enter_bind4)
@@ -1239,6 +1249,11 @@ struct Ctx {
   std::map<unsigned, std::string> spec_leave;
   std::set<unsigned> spec_boxed;
   IrText body;
+  // FRAME_DEAD: the instruction whose label was written last and where the body ended then, and the instructions that
+  // wrote nothing behind their label (their code is the next one's: a fused pair)
+  std::size_t dead_idx = SIZE_MAX;
+  std::streamoff dead_pos = -1;
+  std::set<std::size_t> dead_silent;
   std::vector<std::pair<std::string, std::size_t>> slots;
   // slots of the function that the collector does not read, by name and size (iter_inline's disp, pblk's block records)
   std::vector<std::pair<std::string, std::size_t>> raw_slots;
@@ -1411,7 +1426,6 @@ extern std::set<int> g_fe_open;
 extern std::set<int> g_fe_writes;
 extern std::map<int, unsigned> g_fe_args;
 extern std::string g_fe_text;
-extern bool g_fe_null;
 // the largest frame it unrolls (one store a register); a larger one calls mrbbc_method_enter_bind
 constexpr unsigned long kEnterInlineMax = 64;
 // MRBBC_SYMTAB_HEAD (mrbrt.h): the indexes a two-byte Thumb movs loads
@@ -1955,6 +1969,19 @@ void store_tag(Ctx &c, const std::string &dst, int tag) {
   c.line("(store unsigned_char " + p + " (const unsigned_char " + num(tag) + "))");
 }
 
+// A comparison's truth r goes to dst, then to done. Where the next instruction is the jump on it (cmp, the branch's
+// register), each arm sets cmp to its constant and goes to done itself: the jump behind done then has one way from each.
+void cmp_give(Ctx &c, const std::string &r, const std::string &dst, const std::string &cmp, const std::string &done) {
+  c.line("(if " + r + " (then");
+  store_tag(c, dst, kTagTrue);
+  if (!cmp.empty()) c.line("(set " + cmp + " (const bool 1)) (goto " + done + ")");
+  c.line(") (else");
+  store_tag(c, dst, kTagFalse);
+  if (!cmp.empty()) c.line("(set " + cmp + " (const bool 0)) (goto " + done + ")");
+  c.line("))");
+  if (cmp.empty()) c.line("(goto " + done + ")");
+}
+
 // The stores of nil into the registers regs (live_clears), as statements to put in a (then ...) or on lines of their own.
 std::string nil_stores(Ctx &c, const std::vector<unsigned> &regs) {
   std::string s;
@@ -2136,13 +2163,7 @@ bool emit_word_op(Ctx &c, int op, const std::string &dst, const std::string &lhs
     const char *cop = (op == kOpLt || op == kOpGt) ? "lt.s" : "le.s";
     std::string r = c.fresh();
     c.line("(let " + r + " bool (" + cop + " " + w + " " + (swap ? y : va) + " " + (swap ? va : y) + "))");
-    c.line("(if " + r + " (then");
-    store_tag(c, dst, kTagTrue);
-    c.line(") (else");
-    store_tag(c, dst, kTagFalse);
-    c.line("))");
-    if (!cmp.empty()) c.line("(set " + cmp + " " + r + ")");
-    c.line("(goto " + done + ")");
+    cmp_give(c, r, dst, cmp, done);
     if (!open) return true;
   }
   if (open) c.line("))");
@@ -3104,13 +3125,7 @@ void emit_binop_fast(Ctx &c, int op, const std::string &dst, const std::string &
     if (op == kOpEq || op == kOpNeq) {
       std::string r = c.fresh();
       c.line("(let " + r + " bool (" + (op == kOpEq ? "eq " : "ne ") + w + " " + va + " " + vb + "))");
-      c.line("(if " + r + " (then");
-      store_tag(c, dst, kTagTrue);
-      c.line(") (else");
-      store_tag(c, dst, kTagFalse);
-      c.line("))");
-      if (!cmp.empty()) c.line("(set " + cmp + " " + r + ")");
-      c.line("(goto " + done + ")");
+      cmp_give(c, r, dst, cmp, done);
     } else if (op == kOpDiv || op == kOpMod) {
       // Integer#/ and #% floor (mruby's): the truncating quotient and remainder, moved down when the remainder's sign is
       // not the divisor's. A divisor of 0 (ZeroDivisionError) or -1 (the quotient of the smallest integer leaves the
@@ -6949,6 +6964,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_rc_counts = options.rc_counts;
   g_rc_heap = options.rc_counts || options.rc_heap_counts;
   g_live_roots = options.live_roots;
+  g_frame_dead = options.frame_dead;
   g_ver_loops = options.ver_loops;
   g_ver_regions = options.ver_regions;
   g_shared_dispatch = options.shared_dispatch;
@@ -6963,7 +6979,6 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_fe_writes.clear();
   g_fe_args.clear();
   g_fe_text.clear();
-  g_fe_null = false;
   g_static_dyn_sends = options.static_dynamic_sends;
   g_literal_respond_to = options.literal_respond_to;
   g_enumerable_mixin = options.enumerable_mixin;
@@ -7133,7 +7148,6 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   g_fe_writes.clear();
   g_fe_args.clear();
   g_fe_text.clear();
-  g_fe_null = false;
   g_static_dyn_sends = options.static_dynamic_sends;
   g_literal_respond_to = options.literal_respond_to;
   g_enumerable_mixin = options.enumerable_mixin;
@@ -8247,6 +8261,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_rc_counts = options.rc_counts;
   g_rc_heap = options.rc_counts || options.rc_heap_counts;
   g_live_roots = options.live_roots;
+  g_frame_dead = options.frame_dead;
   g_ver_loops = options.ver_loops;
   g_ver_regions = options.ver_regions;
   g_shared_dispatch = options.shared_dispatch;
@@ -8261,7 +8276,6 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_fe_writes.clear();
   g_fe_args.clear();
   g_fe_text.clear();
-  g_fe_null = false;
   g_static_dyn_sends = options.static_dynamic_sends;
   g_literal_respond_to = options.literal_respond_to;
   g_enumerable_mixin = options.enumerable_mixin;
@@ -8696,7 +8710,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   }
   // (static names first: the def names it adds become ROM symbols too; number_sym_ids's call still goes first in mrb_irep_0)
   // only mrbbc_find_dyn reads mrbbc_static_names (static_dyn_check in mrbrt.c)
-  if (g_static_dyn_sends && !g_no_sym_names && sh.functions.find("&\"mrbbc_find_dyn\"") != std::string::npos)
+  if (g_static_dyn_sends && !g_no_sym_names && sh.functions.find("&\"mrbbc_find_dyn") != std::string::npos)
     static_names_table(sh);
   if (!options.module_mode && !options.no_const_final && sh.functions.find("&\"mrbbc_end_boot\"") == std::string::npos)
     consts_final_call(sh);

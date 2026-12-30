@@ -128,4 +128,26 @@ if NFCXX_BACKEND=gcc "$root/nfcxx" -std=c++17 -I"$root/lib/vulkan" -I"$root/lib/
 else
   tail -n 20 "$out/log"; echo "FAIL cub_device_int.cu does not build"; rc=1
 fi
+# std::execution::par_unseq (scripts/stdpar-build.rb --target=cpu, docs/notes/stdpar.md): the algorithms' results, and what
+# the host and the device see of each other's writes. Loops must have run on this processor, and with NFCXX_STDPAR=0 all on the host.
+sp=$root/tests/cuda/stdpar
+# (exec.cpp: the same through stdexec's bulk on nfcxx_stdexec::device_scheduler, with NFCXX_STDEXEC_INCLUDE=stdexec's include directory)
+tests="algo mirror"
+[ -n "${NFCXX_STDEXEC_INCLUDE:-}" ] && tests="$tests exec" || echo "SKIP: stdpar exec.cpp: needs NFCXX_STDEXEC_INCLUDE"
+for t in $tests; do
+  "$root/scripts/stdpar-build.rb" --target=cpu $([ $t = exec ] && echo "-std=c++20 -I$NFCXX_STDEXEC_INCLUDE") "$sp/$t.cpp" -o "$out/stdpar_$t" > "$out/log.stdpar_$t" 2>&1 &
+done
+wait
+for t in $tests; do
+  if [ -x "$out/stdpar_$t" ]; then
+    got=$(NFCXX_STDPAR_TRACE=1 timeout 120 "$out/stdpar_$t" 2> "$out/trace"); s=$?
+    [ $s = 0 ] && [ "$got" = "stdpar $t: 0 wrong" ] && grep -q "stdpar: device" "$out/trace" && echo "ok   stdpar $t.cpp on this processor ($(grep -c 'stdpar: device' "$out/trace") loops, $(grep -c 'stdpar: host' "$out/trace") on the host)" ||
+      { tail -n 5 "$out/trace"; echo "FAIL stdpar $t.cpp on this processor: status $s, $got"; rc=1; }
+    got=$(NFCXX_STDPAR=0 NFCXX_STDPAR_TRACE=1 timeout 120 "$out/stdpar_$t" 2> "$out/trace"); s=$?
+    [ $s = 0 ] && [ "$got" = "stdpar $t: 0 wrong" ] && ! grep -q "stdpar: device" "$out/trace" && echo "ok   stdpar $t.cpp with NFCXX_STDPAR=0" ||
+      { tail -n 5 "$out/trace"; echo "FAIL stdpar $t.cpp with NFCXX_STDPAR=0: status $s, $got"; rc=1; }
+  else
+    grep -v '^ *$' "$out/log.stdpar_$t" | tail -n 20; echo "FAIL stdpar $t.cpp does not build for cpu"; rc=1
+  fi
+done
 exit $rc

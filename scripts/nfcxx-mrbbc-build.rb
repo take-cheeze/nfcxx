@@ -24,14 +24,17 @@ module NfcxxMrbbcBuild
   # 64-bit hosts. MRBBC_VALUE and RT_CFLAGS win.
   def runtime(helper)
     host = RbConfig::CONFIG.values_at('host_os', 'host_cpu')
-    small = helper.small_values && host[0].start_with?('linux') && %w[x86_64 amd64].include?(host[1])
+    linux64 = host[0].start_with?('linux') && %w[x86_64 amd64].include?(host[1])
+    # (worker threads: the 8-byte layout's collector on Linux, mrbrt.c's WORKERS_ON)
+    threads = helper.threads && linux64 && ENV['NFCXX_MRBBC_THREADS'] != '0'
+    small = helper.small_values && linux64 && !threads
     growth = helper.gc_growth ? "-DMRBBC_GC_GROWTH_PERCENT=#{helper.gc_growth} " : ''
     first = helper.gc_first ? "-DMRBBC_GC_MIN_THRESHOLD=#{helper.gc_first << 20} " : ''
     max = helper.gc_max ? "-DMRBBC_GC_MAX_THRESHOLD=#{helper.gc_max << 20} " : ''
     maps = helper.map_reads ? '-DMRBBC_MAP_READS=1 ' : ''
     value = ENV.fetch('MRBBC_VALUE', small ? '4' : '8')
-    threads = threads?(helper, value) ? '-DMRBBC_THREADS=1 -pthread ' : ''
-    [value, "#{growth}#{first}#{max}#{maps}#{threads}#{ENV.fetch('RT_CFLAGS', '')}".strip]
+    workers = threads?(helper, value) ? '-DMRBBC_THREADS=1 -pthread ' : ''
+    [value, "#{growth}#{first}#{max}#{maps}#{workers}#{ENV.fetch('RT_CFLAGS', '')}".strip]
   end
 
   # Whether HELPER is built on the runtime with worker threads (its threads: true): Linux with 8-byte values, where they are

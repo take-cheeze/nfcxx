@@ -11,6 +11,8 @@ runtime's (`lib/vulkan/cuda_runtime.h`, docs/notes/cuda-vulkan.md), so the host 
     NFCXX_CUDA_TARGET=hexagon nfcxx -Ilib/vulkan prog.cu -Lbuild -lnfcxx_cudart_cpu -Wl,-rpath,$PWD/build -o prog
     NFCXX_HEXAGON_WORKER=board:39520 ./prog              # the Hexagon worker of tools/onnx-remote-workers
 
+`std::execution::par_unseq` loops are built for the two targets as well (`scripts/stdpar-build.rb --target=cpu` or `hexagon`, [stdpar.md](stdpar.md)).
+
 ## The path
 
 1. `tools/cuda-rewrite`, `pathb-dump --cuda-device --ir` and `pathb-ir-opt`: the same device IR as for PTX, amdgcn and Vulkan.

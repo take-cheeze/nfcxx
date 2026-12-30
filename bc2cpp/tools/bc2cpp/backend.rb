@@ -162,7 +162,32 @@ module Bc2cppBackend
     # --closed-native)
     core = ENV['BC2CPP_MRBBC_CLOSED_NATIVE'].to_s
     lower_args << "--closed-native=#{core}" unless core.empty? || rt_cflags.include?('MRBBC_GC_MMTK=1')
+    lower_args.concat(attr_link_args(input == 'ruby' ? sources : []))
     lower_and_emit(lower, lower_args + [bytecode], emit)
+  end
+
+  # ATTR_LINK (docs/notes/mrbbc-pathb.md): the lowerer's --attr-link. BC2CPP_MRBBC_ATTR_LINK=FILE names the link; without it,
+  # a program with model files (under an app/models directory) below a db/structure.sql or db/schema.rb gets the one
+  # scripts/mrbbc-attr-link.rb writes from them. BC2CPP_MRBBC_NO_ATTR_LINK=1 turns both off.
+  def attr_link_args(sources)
+    return [] if ENV['BC2CPP_MRBBC_NO_ATTR_LINK'] == '1'
+
+    given = ENV['BC2CPP_MRBBC_ATTR_LINK'].to_s
+    return ["--attr-link=#{given}"] unless given.empty?
+    return [] unless sources.any? { |path| path.include?('/app/models/') }
+
+    dir = ENV['OUT_DIR'] || File.dirname(sources.first)
+    FileUtils.mkdir_p(dir)
+    list = File.join(dir, 'attr-link.sources')
+    link = File.join(dir, 'attr.link')
+    File.write(list, sources.map { |path| "#{File.expand_path(path)}\n" }.join)
+    FileUtils.rm_f(link)
+    # (without the caller's Bundler: the script needs only Ruby's own Prism)
+    env = { 'RUBYOPT' => nil, 'BUNDLE_GEMFILE' => nil, 'RUBYLIB' => nil }
+    errors, status = Open3.capture2e(env, RbConfig.ruby, File.join(ROOT, 'scripts/mrbbc-attr-link.rb'), "--sources=#{list}", '-o', link)
+    raise Error, "scripts/mrbbc-attr-link.rb: #{errors}" unless status.success?
+
+    File.file?(link) ? ["--attr-link=#{link}"] : []
   end
 
   # BC2CPP_MRBBC_TYPE_FLOW_IN=SCOPE: type flow for the classes under SCOPE (the lowerer's --type-flow-in). Natives turn it off

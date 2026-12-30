@@ -25,6 +25,13 @@ template <class It, class Out, class Op>
 Out transform(NFCXX_PAR_UNSEQ , It first, It last, Out out, Op op) {
   if constexpr (nfcxx_stdpar::random_access<It> && nfcxx_stdpar::random_access<Out>) {
     const size_t n = static_cast<size_t>(last - first);
+#ifdef __NFCXX_STDPAR_CPU__
+    if constexpr (is_same_v<It, Out>)
+      if (first == out) {
+        nfcxx_stdpar::launch(nfcxx_stdpar::map_self_body<Out, Op>{out, op}, n);
+        return out + n;
+      }
+#endif
     nfcxx_stdpar::launch(nfcxx_stdpar::map_body<It, Out, Op>{first, out, op}, n);
     return out + n;
   } else {
@@ -36,6 +43,18 @@ template <class It1, class It2, class Out, class Op>
 Out transform(NFCXX_PAR_UNSEQ , It1 first, It1 last, It2 second, Out out, Op op) {
   if constexpr (nfcxx_stdpar::random_access<It1> && nfcxx_stdpar::random_access<It2> && nfcxx_stdpar::random_access<Out>) {
     const size_t n = static_cast<size_t>(last - first);
+#ifdef __NFCXX_STDPAR_CPU__
+    if constexpr (is_same_v<It2, Out>)
+      if (second == out && !nfcxx_stdpar::same_iterator(first, out)) {
+        nfcxx_stdpar::launch(nfcxx_stdpar::zip_self_body<It1, Out, Op, false>{first, out, op}, n);
+        return out + n;
+      }
+    if constexpr (is_same_v<It1, Out>)
+      if (first == out && !nfcxx_stdpar::same_iterator(second, out)) {
+        nfcxx_stdpar::launch(nfcxx_stdpar::zip_self_body<It2, Out, Op, true>{second, out, op}, n);
+        return out + n;
+      }
+#endif
     nfcxx_stdpar::launch(nfcxx_stdpar::zip_body<It1, It2, Out, Op>{first, second, out, op}, n);
     return out + n;
   } else {

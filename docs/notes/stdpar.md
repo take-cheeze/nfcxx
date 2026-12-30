@@ -1,4 +1,4 @@
-# `std::execution::par_unseq` on an NVIDIA GPU
+# `std::execution::par_unseq` on an NVIDIA GPU, a processor or a Hexagon DSP
 
 `scripts/stdpar-build.rb prog.cpp -o prog` builds a C++17 (or later) program whose `par_unseq` algorithms run as GPU kernels.
 It needs no `.cu` file, no annotation and no CUDA SDK: the source is ordinary C++.
@@ -47,6 +47,74 @@ where the plain build refuses it. A link gets `-ldl`. Only objects that launch s
 - A functor that cannot be copied as bytes (it captures a `std::vector` by value) runs on the host.
 - Each call waits for its kernel. A launch and wait costs about 9 us (a reduction 12 us), so short loops are faster on the host.
   Spin waiting is already the driver's default here.
+
+## On this processor and on a Hexagon DSP
+
+`scripts/stdpar-build.rb --target=cpu` (or `hexagon`, or `NFCXX_STDPAR_TARGET`) builds the same kernels as CUDA source is built
+for those targets ([cuda-cpu.md](cuda-cpu.md)): C from `tools/pathb-c-emit`, run by `build/libnfcxx_cudart_cpu.so`, which the
+program is linked with. Every object of a program is built for one target.
+
+- A launch is blocks of one thread, each with a piece of the range (at most 64 pieces), so a kernel is a plain loop over
+  neighbours that the C compiler unrolls and vectorizes (`-O3`). A reduction gives one partial result a piece, in the range's
+  order. A transform whose output is one of its inputs has its own loop body with that range named once: the compiler vectorizes
+  only ranges that it sees to be apart.
+- `cpu`: the kernels read the host's memory, and every loop the emitter takes runs on the device's threads (`NFCXX_CPU_THREADS`).
+- `hexagon`: the DSP has its own memory (32-bit addresses) behind the Hexagon worker (`NFCXX_HEXAGON_WORKER=HOST:PORT`), so it
+  reads only what it has a copy of. The allocations of `new` from 64 KiB on are such memory (`nfcxx_cpu_mirror_alloc` in
+  `lib/cuda/cpu/runtime.cpp`): the DSP allocates, and the host maps its own pages **at the same address**, so a pointer into it is
+  one on both sides, also a pointer stored in such memory. Which side has the newer bytes is kept by the pages' protection: a
+  launch sends the blocks the host wrote and leaves all of them without access; the host's first read of a block brings it back
+  whole, and its first write marks it. Launches in a row move nothing.
+- A loop body with a pointer to other host memory (the stack, a small allocation, a container captured by reference) runs on the
+  host: the launch looks at the body's words that can hold a pointer, which the bodies of `nfcxx_stdpar.hpp` name; of a lambda
+  with captures every word counts. Without a worker everything runs on the host.
+- The DSP's kernels are built with its vector unit (`-mhvx -mhvx-ieee-fp -fvectorize`; `NFCXX_STDPAR_HVX=0`: without). Its
+  compiler vectorizes integer loops; its cost model leaves float loops scalar, and it does not reorder a float sum.
+
+What is not safe on a DSP: a pointer that the DSP reads out of copied memory and that points to memory without a copy (the DSP
+would read an address of its own); a system call that reads or writes such memory directly while the DSP's copy is newer (it
+fails with `EFAULT`; the host's own reads and writes are fine); an object built for the target that is loaded after the first
+loop ran. A lambda's padding bytes can look like a pointer, and its loop then runs on the host (`NFCXX_CPU_TRACE=2` says why).
+
+Numbers, V68 cDSP of a Radxa Dragon Q8B (4 threads) against one of the board's ARM cores (`g++ -O2`), a launch over 2^20
+elements, kernel time on the DSP without the transfer:
+
+| loop | DSP | one ARM core |
+|---|---|---|
+| `y = a * x + y`, float (scalar on the DSP) | 13.7 ms | 0.31 ms |
+| a 16-bit blend, in place (64 lanes) | 0.63 ms | 0.22 ms |
+| sum of squares, float (scalar on the DSP) | 4.1 ms | 0.23 ms |
+| the 16-bit blend over 2^15 elements | 0.010 ms | 0.024 ms |
+
+Forcing 32 lanes on the float loops (`-mllvm -force-vector-width=32`, not the default: it also reorders float sums) gave 1.2 ms
+for the first and 0.4 ms for the third. From a PC, a launch costs about 13 ms on top (the worker's fixed 64 KiB each way on a
+100 Mbit link), and a megabyte that crosses about 0.2 s.
+
+Tests: `tests/cuda/cpu/run.sh` and `tests/cuda/hexagon/run.sh` run `tests/cuda/stdpar/algo.cpp` and `mirror.cpp` for their target.
+
+## stdexec
+
+`lib/stdpar/nfcxx_stdexec.hpp` has `nfcxx_stdexec::device_scheduler`, a scheduler for stdexec (the reference implementation of
+`std::execution`'s senders; not in this repository, C++20). The build is the same (`scripts/stdpar-build.rb -std=c++20
+-I stdexec/include`, any target), and the device is the build's.
+
+```cpp
+nfcxx_stdexec::device_scheduler dev;
+auto work = stdexec::schedule(dev) | stdexec::bulk(stdexec::par_unseq, n, [x, y, a](std::size_t i) { y[i] += a * x[i]; });
+stdexec::sync_wait(std::move(work));
+```
+
+- `schedule()` completes at once on the thread that starts the work. The scheduler's domain rewrites a `bulk`, `bulk_chunked` or
+  `bulk_unchunked` that completes on it into the loop of a `par_unseq` algorithm: one kernel over the indices, launched and waited
+  for when the work before it has completed. So the rules above hold: the function is copied as bytes, and what the device cannot
+  take or reach runs on the host. `starts_on(dev, ...)`, `continues_on(dev)` and `when_all` of such work behave as stdexec defines.
+- A bulk stays a loop of the host when its policy is `seq`, when its shape is no integer, and when the work before it sends
+  values: the function takes those by reference, and they are the host's objects.
+- Nothing runs at the same time as the host here: a launch waits. Two pieces of work under `when_all` run one after the other.
+
+Test: `tests/cuda/stdpar/exec.cpp`, in the three suites when `NFCXX_STDEXEC_INCLUDE` names stdexec's include directory (checked
+with stdexec at its commit 0a7b8ba; the customization uses names of its implementation, `__forward_like` and the policy's
+`__get`, which may move).
 
 ## Not done
 

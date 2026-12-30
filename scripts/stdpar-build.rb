@@ -1,13 +1,18 @@
 #!/usr/bin/env ruby
 # Build a C++17 source whose std::execution::par_unseq algorithms run on an NVIDIA GPU (lib/stdpar, docs/notes/stdpar.md).
 #
-#   scripts/stdpar-build.rb [-I dir] [-D mac] [-std=c++17] [-O<n>] [--sm=75] [--keep-ir] [-c] prog.cpp [a.o b.o -L... -l...] -o prog
+#   scripts/stdpar-build.rb [-I dir] [-D mac] [-std=c++17] [-O<n>] [--sm=75] [--target=cpu|hexagon] [--keep-ir] [-c] prog.cpp [a.o b.o -L... -l...] -o prog
 #
 # A device pass compiles prog.cpp with -D__NFCXX_STDPAR_DEVICE__ through the Path B front end; every instance of the kernel
 # template that the algorithms name is a kernel, lowered to PTX (tools/pathb-ptx-emit). The host pass compiles prog.cpp with nfcxx,
 # and a generated file registers the PTX, which the driver compiles when the program first launches. No CUDA SDK is needed.
 # Exit status 3 when the emitter refuses a kernel (the reason is on stderr).
+#
+# --target=cpu or hexagon (or NFCXX_STDPAR_TARGET): the kernels run on this processor, or on a Hexagon DSP through the Hexagon
+# worker, as CUDA source does with NFCXX_CUDA_TARGET (docs/notes/cuda-cpu.md). Their image is C from tools/pathb-c-emit, and the
+# program is linked with build/libnfcxx_cudart_cpu.so. Every object of a program is built for the same target.
 require "fileutils"
+require "rbconfig"
 require "tmpdir"
 
 ROOT = File.expand_path("..", __dir__)
@@ -64,8 +69,46 @@ def refuse(why, fallback)
   exit 3 unless fallback
 end
 
-# The device pass: the source's kernels and their PTX. With `fallback`, the kernels that can be lowered.
-def device_image(work, src, std, front, sm, fallback)
+CPU_DIR = File.join(ROOT, "lib/cuda/cpu")
+
+# The C compiler of a processor's kernels and its options, as scripts/nfcxx-cuda-device.rb has them for CUDA source.
+def cpu_cc(target)
+  common = ["-std=gnu11", "-O2", "-fwrapv", "-fno-strict-aliasing", "-fno-math-errno", "-fPIC", "-fvisibility=hidden", "-w", "-I#{CPU_DIR}",
+            ENV["NFCXX_CUDA_FMAD"] == "0" ? "-ffp-contract=off" : "-ffp-contract=fast"]
+  if target == "hexagon"
+    tc = ENV["HEXAGON_TOOLCHAIN"].to_s
+    cc = ENV["NFCXX_HEXAGON_CC"].to_s
+    cc = tc.empty? ? "hexagon-clang" : "#{tc}/bin/hexagon-clang" if cc.empty?
+    # The DSP's vector unit for the loops that its compiler vectorizes (integers; NFCXX_STDPAR_HVX=0: none). A block is one thread
+    # that waits for no other, so no thread's vectors have to outlive a wait, as they would in CUDA source.
+    hvx = ENV["NFCXX_STDPAR_HVX"] == "0" ? [] : ["-O3", "-mhvx", "-mhvx-length=128B", "-mhvx-ieee-fp", "-fvectorize"]
+    [cc, "-m#{ENV["NFCXX_HEXAGON_ARCH"].to_s.empty? ? "v68" : ENV["NFCXX_HEXAGON_ARCH"]}", "-G0", *common, *hvx]
+  else
+    [ENV["NFCXX_CPU_CC"].to_s.empty? ? "cc" : ENV["NFCXX_CPU_CC"], *common, "-O3"]
+  end
+end
+
+# The image of a processor's kernels (the one of CUDA source for the target): the C, compiled, packed. false when a step fails.
+def cpu_image(target, ir, names, image, err)
+  opts = err ? { err: err } : {}
+  emit = "#{ROOT}/build/pathb-c-emit"
+  c = "#{image}.c"
+  cc = cpu_cc(target)
+  return false unless pass_ok(emit, "--header=#{CPU_DIR}/nfcxx_kernel.h", *names.map { |k| "--kernel=#{k}" }, "--out=#{c}", ir, **opts)
+
+  if target == "hexagon"   # an object, which the runtime links with the DSP's side
+    arch = "-m#{ENV["NFCXX_HEXAGON_ARCH"].to_s.empty? ? "v68" : ENV["NFCXX_HEXAGON_ARCH"]}"
+    return false unless pass_ok(*cc, "-DNFC_TABLE=static", "-c", c, "-o", "#{c}.o", **opts) &&
+                        pass_ok(cc[0], arch, "-nostdlib", "-r", "#{c}.o", "-o", "#{image}.so", **opts)
+  else
+    return false unless pass_ok(*cc, "-shared", c, "#{CPU_DIR}/kernel_rt.c", "-o", "#{image}.so", "-lm", **opts)
+  end
+  arch = target == "hexagon" ? "hexagon" : RbConfig::CONFIG["host_cpu"].sub(/\Aarm64\z/, "aarch64")
+  pass_ok(emit, "--pack=#{image}", "--arch=#{arch}", "#{image}.so", **opts)
+end
+
+# The device pass: the source's kernels and their image (PTX, or a processor's). With `fallback`, the kernels that can be lowered.
+def device_image(work, src, std, front, sm, fallback, target)
   none = [[], ""]
   ruby = ENV["RUBY"].to_s.empty? ? "ruby" : ENV["RUBY"]
   ir = File.join(work, "device.ir")
@@ -105,8 +148,9 @@ def device_image(work, src, std, front, sm, fallback)
 
   roots = File.join(work, "kernels")
   File.write(roots, kernels.map { |k| "#{k}\n" }.join)
-  unless pass_ok(ruby, "#{ROOT}/scripts/pathb-ir-opt.rb", "--strip-eh", "--inline", "--sroa", "--device-module", "--unswitch",
-                "--runtime-unroll", *INLINE_ALL, "--kernel-roots=#{roots}", "#{ir}.kernels", out: "#{ir}.opt")
+  # (a processor's loops are left as they are: its C compiler unrolls and vectorizes them)
+  loops = target ? [] : ["--unswitch", "--runtime-unroll"]
+  unless pass_ok(ruby, "#{ROOT}/scripts/pathb-ir-opt.rb", "--strip-eh", "--inline", "--sroa", "--device-module", *loops, *INLINE_ALL, "--kernel-roots=#{roots}", "#{ir}.kernels", out: "#{ir}.opt")
     refuse("#{src}: the IR passes failed", fallback)
     return none
   end
@@ -143,6 +187,10 @@ def device_image(work, src, std, front, sm, fallback)
 
   emit = "#{ROOT}/build/pathb-ptx-emit"
   run({}, "ninja", "-C", "#{ROOT}/tools/pathb-ptx-emit", out: File.join(work, "ninja.log"))
+  if target
+    run({}, "ninja", "-C", "#{ROOT}/tools/pathb-c-emit", out: File.join(work, "ninja.log"))
+    run({}, "ninja", "-C", CPU_DIR, out: File.join(work, "ninja.log"))
+  end
   ptx_file = File.join(work, "device.ptx")
   lower = lambda do |names, ptx_out, err|
     reached = reach(opt_refs, names)
@@ -151,6 +199,8 @@ def device_image(work, src, std, front, sm, fallback)
     end.join
     MATH.each { |m| text.gsub!(%(&"#{m}"), %(&"__nfcxx_#{m}")) unless functions[m] }
     File.write("#{ptx_out}.ir", text)
+    next cpu_image(target, "#{ptx_out}.ir", names, ptx_out, err) if target
+
     # NFCXX_CUDA_CHECKS=0: no null-pointer and array-bounds traps in device code, as for .cu files
     checks = ENV["NFCXX_CUDA_CHECKS"] == "0" ? ["--checks=off"] : []
     pass_ok(emit, "--emit", "--sm=#{sm}", "--f2i=convert", "--int=gpu", *checks, *names.map { |k| "--kernel=#{k}" }, "#{ptx_out}.ir",
@@ -169,7 +219,7 @@ def device_image(work, src, std, front, sm, fallback)
     end.map(&:first)
     return none if kernels.empty? || !lower.call(kernels, ptx_file, nil)
   end
-  [kernels, File.read(ptx_file)]
+  [kernels, File.binread(ptx_file)]
 end
 
 front = []   # what both passes see
@@ -180,6 +230,7 @@ out = nil
 opt = "-O2"
 std = "-std=c++17"
 sm = ENV["NFCXX_SM"].to_s.empty? ? "75" : ENV["NFCXX_SM"]
+target = ENV["NFCXX_STDPAR_TARGET"].to_s
 compile_only = keep = false
 fallback = !ENV["NFCXX_STDPAR_FALLBACK"].to_s.empty?
 args = ARGV.dup
@@ -191,6 +242,7 @@ until args.empty?
   when "--keep-ir" then keep = true
   when "--fallback" then fallback = true
   when /\A--sm=(\d+)\z/ then sm = $1
+  when /\A--target=(.*)\z/ then target = $1
   when /\A-std=/ then std = a
   when /\A-O/ then opt = a
   when "-I", "-D", "-U", "-isystem", "-iquote" then front << a << args.shift
@@ -206,6 +258,10 @@ until args.empty?
   end
 end
 abort "usage: scripts/stdpar-build.rb [-I dir] [-D mac] [-c] prog.cpp -o prog" unless src && out
+front << "-I#{ROOT}/lib/stdpar"   # nfcxx_stdexec.hpp, the scheduler for stdexec
+abort "stdpar-build: --target is nvidia, cpu or hexagon" unless ["", "nvidia", "cpu", "hexagon"].include?(target)
+target = nil if ["", "nvidia"].include?(target)
+front << "-D__NFCXX_STDPAR_CPU__" if target   # both passes: the host's launches go through the processor's runtime
 
 work = keep ? "#{out}.stdpar" : Dir.mktmpdir("stdpar")
 FileUtils.mkdir_p(work)
@@ -215,14 +271,14 @@ nfcxx = "#{ROOT}/nfcxx"
 host = File.join(work, "host.o")
 run({}, nfcxx, std, opt, *host_flags, "-include", HEADER, *front, "-c", src, "-o", host)
 launches = IO.popen(["nm", host], &:read).include?("nfcxx_stdpar6imagesE")
-kernels, ptx = launches ? device_image(work, src, std, front, sm, fallback) : [[], ""]
+kernels, ptx = launches ? device_image(work, src, std, front, sm, fallback, target) : [[], ""]
 
 reg = File.join(work, "image.cpp")
 File.open(reg, "w") do |f|
   f.puts %(#include "#{ROOT}/lib/stdpar/nfcxx_stdpar_new.hpp")
   unless kernels.empty?
     f.puts "namespace {"
-    f.puts "const char ptx[] = {#{(ptx.bytes << 0).each_slice(40).map { |s| s.join(",") }.join(",\n")}};"
+    f.puts "const char ptx[] = {#{(ptx.bytes << 0).map { |b| b > 127 ? b - 256 : b }.each_slice(40).map { |s| s.join(",") }.join(",\n")}};"
     f.puts "const char *const names[] = {#{kernels.map { |k| "\"#{k}\"" }.join(", ")}};"
     f.puts "nfcxx_stdpar::image image = {ptx, names, #{kernels.size}, nullptr, nullptr};"
     f.puts "nfcxx_stdpar::image_registrar registrar(&image);"
@@ -232,10 +288,11 @@ end
 
 regobj = File.join(work, "image.o")
 pic = host_flags.grep(/\A-f(PIC|pic)\z/)
-run({}, nfcxx, std, "-O1", *pic, "-c", reg, "-o", regobj)
+run({}, nfcxx, std, "-O1", *pic, *(target ? ["-D__NFCXX_STDPAR_CPU__"] : []), "-c", reg, "-o", regobj)
 if compile_only
   run({}, "ld", "-r", host, regobj, "-o", out)
 else
   tbb = File.exist?("/usr/include/tbb/version.h") ? ["-ltbb"] : []
-  run({}, nfcxx, *host_flags, host, regobj, *link, "-ldl", *tbb, "-o", out)
+  rt = target ? ["-L#{ROOT}/build", "-lnfcxx_cudart_cpu", "-Wl,-rpath,#{ROOT}/build"] : []
+  run({}, nfcxx, *host_flags, host, regobj, *link, *rt, "-ldl", *tbb, "-o", out)
 end

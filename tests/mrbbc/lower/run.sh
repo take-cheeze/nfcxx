@@ -1401,13 +1401,57 @@ prune_fns() {
   mrbc -o "$work/prune_$1.rite" "$2" > /dev/null 2>&1 &&
     "$work/lower" --value="$VALUE" $3 "$work/prune_$1.rite" 2> "$work/prune_$1.err" | grep '^(function "mrb_[mb][0-9]' | grep -vc '^(function "mrb_m[0-9]*_fe"'  # (not FAST_ENTRY's functions)
 }
+# The dispatchers by a number are jump tables with the default backend (scripts/pathb-qbe-emit.rb, Fn#dispatch_run: the IL's
+# jtab). tests/mrbbc/lower/dispatch_table.ir has three dispatches that are tables (a tree of halves, 64-bit numbers
+# with a hole and a negative start, arms that store) and four that must stay comparisons (a test that is read again, numbers
+# far apart, a number its half of the tree never reaches, under eight arms); its main returns 0 where each gives what the
+# comparisons give. And a program of eight methods or more has a table in mrbbc_user_call_kw.
+if [ "$BACKEND" = qbe ] && [ "$VALUE" = 8 ] && [ "$TARGET" = host ] && { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ dispatch_table == $MRBBC_LOWER_ONLY ]]; }; then
+  dt=$root/tests/mrbbc/lower/dispatch_table.ir
+  if qbe_emit "$dt" > "$work/dispatch_table.ssa" 2> "$work/dispatch_table.err" &&
+    [ "$(grep -c '^	jtab ' "$work/dispatch_table.ssa")" = 3 ] &&
+    "$CODEGEN" "$work/dispatch_table.ssa" > "$work/dispatch_table.s" 2>> "$work/dispatch_table.err" &&
+    cc -o "$work/dispatch_table" "$work/dispatch_table.s" && "$work/dispatch_table"; then
+    :
+  else
+    echo "FAIL dispatch table: expected three jump tables in dispatch_table.ir and its main to return 0 ($(head -c 200 "$work/dispatch_table.err"))"
+    fail=1
+  fi
+  if mrbc -o "$work/dt_fe.rite" "$dir/fast_entry.rb" > /dev/null 2>&1 &&
+    "$work/lower" --value="$VALUE" "$work/dt_fe.rite" 2> /dev/null > "$work/dt_fe.ir" &&
+    qbe_emit "$work/dt_fe.ir" 2> /dev/null | awk '/^(export )?function .*\$mrbbc_user_call_kw\(/ { f = 1 } f && /^\tjtab / { n++ } /^}/ { f = 0 } END { exit n != 1 }'; then
+    :
+  else
+    echo "FAIL dispatch table: expected a jump table in fast_entry.rb's mrbbc_user_call_kw"
+    fail=1
+  fi
+fi
+
+# FRAME_DEAD: frame_dead.rb's functions say that their frame is their own and where its registers die; --no-frame-dead says
+# neither, and a function with a rescue (a catch table: with_rescue) says neither in any case.
+if [ "$VALUE" = 8 ] && [ "$TARGET" = host ] && { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ frame_dead == $MRBBC_LOWER_ONLY ]]; }; then
+  mrbc -o "$work/fd_frame_dead.rite" "$dir/frame_dead.rb" > /dev/null 2>&1
+  fd_count() { "$work/lower" --value="$VALUE" ${2:-} "$work/fd_frame_dead.rite" 2> /dev/null | grep -c "$1"; }
+  own=$(fd_count '^  (own "frame")$')
+  dead=$(fd_count '^  (dead %[0-9]* 8 4)$')
+  off=$(fd_count '^  (own \|^  (dead ' --no-frame-dead)
+  # (the functions with a rescue, which call mrbbc_rescue_match)
+  resc=$("$work/lower" --value="$VALUE" "$work/fd_frame_dead.rite" 2> /dev/null |
+    awk '/^\(function / { if (t) bad += n; n = 0; t = 0 } /^  \(own |^  \(dead / { n++ } /mrbbc_rescue_match/ { t = 1; r++ } END { if (t) bad += n; print r ? bad + 0 : "no rescue" }')
+  if [ "$own" -lt 6 ] || [ "$dead" -lt 20 ] || [ "$off" != 0 ] || [ "$resc" != 0 ]; then
+    echo "FAIL frame_dead: $own functions with (own \"frame\") (6 or more expected), $dead (dead ...) statements (20 or more expected), $off of either with --no-frame-dead (0 expected), $resc of either in functions with a rescue (0 expected)"
+    fail=1
+  fi
+fi
+
 # FAST_ENTRY: fast_entry.rb's small methods start with the fast code (a label "feN" each); --no-fast-entry has none.
 # fast_entry_open_ops.rb, which defines & and |, has it for the methods without them only; fast_entry_calls.rb has functions of
 # fast code that other fast code calls (mrb_mN_fe); fast_entry_writes.rb's methods that write have an undo log; and in
-# fast_entry_direct.rb a body's own code calls fast code (fe_wrap).
+# fast_entry_direct.rb a body's own code has a small method's fast code at the call (fe_inline: a label "feNd" each) or calls
+# its function (fe_wrap).
 if [ "$VALUE" = 8 ] && [ "$TARGET" = host ] && { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ fast_entry == $MRBBC_LOWER_ONLY ]]; }; then
   fe_count() { "$work/lower" --value="$VALUE" ${3:-} "$work/$1.rite" 2> /dev/null | grep -c "$2"; }
-  for name in fast_entry fast_entry_open_ops fast_entry_calls fast_entry_writes fast_entry_direct; do
+  for name in fast_entry fast_entry_open_ops fast_entry_calls fast_entry_writes fast_entry_direct fast_entry_inline fast_entry_edges const_site; do
     mrbc -o "$work/fe_$name.rite" "$dir/$name.rb" > /dev/null 2>&1
   done
   on=$(fe_count fe_fast_entry '^  (label "fe[0-9]*")$')
@@ -1415,9 +1459,61 @@ if [ "$VALUE" = 8 ] && [ "$TARGET" = host ] && { [ -z "${MRBBC_LOWER_ONLY:-}" ] 
   ops=$(fe_count fe_fast_entry_open_ops '^  (label "fe[0-9]*")$')
   fns=$(fe_count fe_fast_entry_calls '^(function "mrb_m[0-9]*_fe"')
   logs=$(fe_count fe_fast_entry_writes '^  (slot "felog" ')
-  direct=$(fe_count fe_fast_entry_direct 'call long &"mrb_m[0-9]*_fe"')
+  direct=$(fe_count fe_fast_entry_direct 'call long &"mrb_m[0-9]*_fe"\|(label "fe[0-9]*d")')
+  # fast_entry_inline.rb's step has the fast code of its four small methods in place, with no test of self again where the
+  # caller's guard holds (a word compared with the caller's self); const_site.rb's reads have cells (CONST_SITE)
+  inl=$(fe_count fe_fast_entry_inline '(label "fe[0-9]*d")')
+  csites=$(fe_count fe_const_site 'call void &"mrbbc_getconst_lex_c' --no-const-final)
+  if [ "$inl" -lt 4 ] || [ "$csites" -lt 4 ]; then
+    echo "FAIL fast_entry: $inl call sites with fast code in place in fast_entry_inline (4 or more expected), $csites constant sites with a cell in const_site (4 or more expected)"
+    fail=1
+  fi
+  # fast_entry_edges.rb: the results of fast code at a call go behind the call's test for an unwinding (a label "feNd" right
+  # behind one), a run-time accessor's body is made at its calls, and IVAR_DIRECT's guard tests a family of several classes
+  # with one unsigned comparison
+  behind=$("$work/lower" --value="$VALUE" "$work/fe_fast_entry_edges.rite" 2> /dev/null | grep -A3 'mrbbc_rt_unwind_pending' | grep -c '(label "fe[0-9]*d")')
+  dyn=$(fe_count fe_fast_entry_edges 'call void &"mrbbc_dyn_attr_call"')
+  fam=$(fe_count fe_fast_entry_edges '(lt.u int (const int [0-9]*) %')
+  if [ "$behind" -lt 4 ] || [ "$dyn" -lt 10 ] || [ "$fam" -lt 4 ]; then
+    echo "FAIL fast_entry: in fast_entry_edges $behind results of fast code behind the test for an unwinding (4 or more expected), $dyn calls of a run-time accessor's body (10 or more expected), $fam family guards of one comparison (4 or more expected)"
+    fail=1
+  fi
   if [ "$on" -lt 13 ] || [ "$off" != 0 ] || [ "$ops" != 5 ] || [ "$fns" -lt 3 ] || [ "$logs" -lt 10 ] || [ "$direct" -lt 4 ]; then
     echo "FAIL fast_entry: $on methods with the fast code (13 or more expected), $off lines of it with --no-fast-entry (0 expected), $ops in fast_entry_open_ops (5 expected), $fns functions in fast_entry_calls (3 or more expected), $logs undo logs in fast_entry_writes (10 or more expected), $direct calls of fast code in fast_entry_direct (4 or more expected)"
+    fail=1
+  fi
+fi
+# IVAR_DIRECT's guard object: ivar_guard_object.rb's bodies take the object their sites read from the guard (the runtime's
+# poison object where it fails) and test no flag at a site; --no-rt-direct and --no-ivar-direct have no such object. A
+# variable a Float operator reads sets a pair of the site's own (no read of mrbbc_rt_fret_given behind a slot's read),
+# and a write of a register that may hold a double stores an Integer in the slot (the Float's call, then the slot's test).
+if [ "$VALUE" = 8 ] && [ "$TARGET" = host ] && { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ ivar_guard_object == $MRBBC_LOWER_ONLY ]]; }; then
+  mrbc -o "$work/igo.rite" "$dir/ivar_guard_object.rb" > /dev/null 2>&1
+  igo() { "$work/lower" --value="$VALUE" --sym-names ${2:-} "$work/igo.rite" 2> /dev/null | grep -c "$1"; }
+  poison=$(igo 'load (ptr unsigned_char) @"mrbbc_rt_iv_poison"')
+  nort=$(igo 'mrbbc_rt_iv_poison' --no-rt-direct)
+  noiv=$(igo 'mrbbc_rt_iv_poison' --no-ivar-direct)
+  fltset=$("$work/lower" --value="$VALUE" --sym-names "$work/igo.rite" 2> /dev/null | grep -A1 'call void &"mrbbc_setiv_flt"' | grep -c '^  (let %[0-9]* (ptr long) (offset %[0-9]* [0-9]*))$')
+  if [ "$poison" -lt 5 ] || [ "$nort" != 0 ] || [ "$noiv" != 0 ] || [ "$fltset" -lt 1 ]; then
+    echo "FAIL ivar guard object: $poison bodies with the poison object (5 or more expected), $nort lines of it with --no-rt-direct and $noiv with --no-ivar-direct (0 expected), $fltset writes of a possible double with the slot's store (1 or more expected)"
+    fail=1
+  fi
+fi
+# FE_GATE: fast_entry_gate.rb's step, a body without a loop, reads the word of its sites' budgets once (a load of
+# mrbbc_fegN) and its sites keep their bits in it (the stores); --no-fast-entry has no word. Its jumps on a slot's word
+# test the truth first (the mask -13), its body's own reads of a slot test the word less 8, and a comparison before its
+# jump sets the branch's register to a constant on each way.
+if [ "$VALUE" = 8 ] && [ "$TARGET" = host ] && { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ fast_entry_gate == $MRBBC_LOWER_ONLY ]]; }; then
+  mrbc -o "$work/feg.rite" "$dir/fast_entry_gate.rb" > /dev/null 2>&1
+  feg() { "$work/lower" --value="$VALUE" --sym-names ${2:-} "$work/feg.rite" 2> /dev/null | grep -c "$1"; }
+  words=$(feg '(load long @"mrbbc_feg')
+  bits=$(feg '(store long @"mrbbc_feg')
+  off=$(feg 'mrbbc_feg' --no-fast-entry)
+  truth=$(feg '(const long -13))')
+  less=$(feg 'wsub long %[0-9]* (const long 8))')
+  arms=$(feg '(const bool [01])) (goto "ok')
+  if [ "$words" -lt 4 ] || [ "$bits" -lt 6 ] || [ "$off" != 0 ] || [ "$truth" -lt 2 ] || [ "$less" -lt 4 ] || [ "$arms" -lt 12 ]; then
+    echo "FAIL fast entry gate: $words reads of a body's word (4 or more expected), $bits stores of a site's bit (6 or more expected), $off lines of it with --no-fast-entry (0 expected), $truth jumps on a slot's truth first (2 or more expected), $less reads of a slot with the one test (4 or more expected), $arms ways of a comparison with the jump's constant (12 or more expected)"
     fail=1
   fi
 fi
@@ -2101,6 +2197,49 @@ RUBY
     :
   else
     echo "FAIL guard_table_compact: expected compact guard tables with hot row at index 0 (3 uses) and cold row at index 1 (1 use)"
+    fail=1
+  fi
+fi
+
+# PROVEN_ARM in guard-table mode: a non-accessor send whose receiver class is proven emits a direct call with no
+# mrbbc_find_and_call_guard or mrbbc_find_and_call_nb4 lookup (and no guard row).
+if [ "$VALUE" != 16 ] && { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ guard_table_proven == $MRBBC_LOWER_ONLY ]]; }; then
+  cat > "$work/guard_table_proven.rb" <<'RUBY'
+class GPBase
+  def compute(x)
+    x + 1
+  end
+end
+class GPSub < GPBase
+  def compute(x)
+    x + 2
+  end
+end
+class GPOther
+  def compute(x)
+    x + 3
+  end
+end
+def go
+  b = GPBase.new
+  s = GPSub.new
+  o = GPOther.new
+  b.compute(1) + s.compute(2) + o.compute(3)
+end
+go
+RUBY
+  mrbc -o "$work/guard_table_proven.rite" "$work/guard_table_proven.rb" > /dev/null 2>&1
+  if "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids --shared-dispatch \
+       "$work/guard_table_proven.rite" > "$work/guard_table_proven.ir" 2> /dev/null &&
+     awk '/^\(function "mrb_m[0-9]+"/ { body = ($0 ~ /"mrb_m[0-9]+"/) }
+          /^\(function "mrb_k[0-9]+"/ { body = 0 }
+          body && /call void &"mrb_m[0-9]+"/ { direct++ }
+          body && /call int &"mrbbc_find_and_call_guard"/ { guard++ }
+          body && /call int &"mrbbc_find_and_call_nb4?"/ { nb4++ }
+          END { exit !(direct >= 3 && guard == 0 && nb4 == 0) }' "$work/guard_table_proven.ir"; then
+    :
+  else
+    echo "FAIL guard_table_proven: expected proven sends in guard-table mode to emit direct calls without guard/nb4"
     fail=1
   fi
 fi

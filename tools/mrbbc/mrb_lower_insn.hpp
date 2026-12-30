@@ -388,6 +388,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
     if (c.elem_pc != SIZE_MAX ? in.pc != c.elem_pc : oc.elem_pc != SIZE_MAX)
       throw Refused("refused: internal: a packed record's read was not lowered as one");
     c.pc = in.pc;
+    if (here == nullptr && oc.dead_idx != SIZE_MAX && static_cast<std::streamoff>(oc.body.tellp()) == oc.dead_pos) oc.dead_silent.insert(oc.dead_idx);
     c.line("");
     flt_switch(c);
     // Live roots: the fall-through from the instruction before clears the registers that die here (live_clears). Not
@@ -406,6 +407,24 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
       emit_ver_guard(c, *vl, insns[vl->copy].pc, flags);
     }
     c.body << "  (label " << lbl(in.pc) << ")\n";
+    // FRAME_DEAD: the registers that died on every way here (LiveClears::dead), under the conditions of the nil stores.
+    // Not the registers of the instructions right before this one that wrote no code: this one's code does theirs (a fused
+    // pair: an ARRAY whose elements the ADD behind it appends), and reads them.
+    if (auto dv = live_nil.dead.find(in.pc); dv != live_nil.dead.end() && here == nullptr && idx >= lit_run_end &&
+                                             idx >= def_run_end && elided_pc != in.pc && fused_pc != in.pc) {
+      std::set<unsigned> held;
+      bool all = false;
+      for (std::size_t j = idx; j-- > 0 && oc.dead_silent.count(j) != 0;) {
+        const RegUse u = reg_use(insns[j]);
+        all = all || u.all;
+        held.insert(u.use.begin(), u.use.end());
+        held.insert(u.def.begin(), u.def.end());
+      }
+      for (unsigned r : dv->second) {
+        if (!all && held.count(r) == 0) c.line("(dead " + c.reg(r) + " 8 " + num(word_of_tag(kTagNil)) + ")");
+      }
+    }
+    if (here == nullptr) oc.dead_idx = idx, oc.dead_pos = static_cast<std::streamoff>(oc.body.tellp());
     // MRBBC_LOWER_LENIENT: a refused instruction is replaced by a run-time NotImplementedError naming the refusal (the IR of the
     // refused instruction is cut back to this mark), so the code that never runs does not stop the build
     const std::streamoff lenient_mark = g_report == nullptr && lenient_mode() ? static_cast<std::streamoff>(c.body.tellp()) : -1;
@@ -638,6 +657,8 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
     const bool getiv_here = idx >= def_run_end && getiv_site(idx);
     const int fret_kind = getiv_here ? 0 : fret_site(idx);
     const bool fret_here = getiv_here || fret_kind != 0;  // (flt_ret, Floats across calls)
+    Unboxed getiv_pair;         // (a GETIV that set its own pair: no state of the runtime to take behind it)
+    bool getiv_paired = false;
     c.fret_name = fret_kind != 0 ? sym_at(irep, x[1], in.pc) : std::string();
     c.fret_meth = (fret_kind & kFretMeth) != 0;
     c.fret_acc = (fret_kind & kFretAcc) != 0;
@@ -2327,13 +2348,16 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
             c.line("(let " + id + " int (call int &\"" + sym_ns_fn("mrbbc_find_ic") + "\" (const int 2) " + rcv + " " +
                    sym + " " + ca.argc + " " + ca.kw + " " + ic + "))");
           }
+          c.fe_defer = !emit_blk_site;  // (FAST_ENTRY: its results go behind the test for an unwinding, as lower_send's)
           const bool shared_handled = emit_method_branches(c, sh, name, id, c.reg(x[0]), ca.argv, blk, ca.argc, ca.kw);
+          c.fe_defer = false;
           // the method found may be a native one or, for a module, another module's (a World's Kernel#sleep, called from a
           // later module): the runtime's dispatch runs it, as the branches above run only this program's own
           if ((g_module_mode || sh.native_names.count(name) != 0) && !shared_handled)
             emit_native_call(c, id, c.reg(x[0]), ca.argv, blk, ca.argc, ca.kw, k);
           if (emit_blk_site) emit_block_site(c, c.reg(x[0]), in.pc + in.len);
           else emit_unwind_check(c);
+          fe_place_done(c);
           const std::string missing = c.fresh();
           c.line("(let " + missing + " bool (lt.s int " + id + " (const int 0)))");
           c.line("(if " + missing + " (then");
@@ -3662,9 +3686,11 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           vtaken = vcall != vsites.calls.end();
           esc_send_hook(c, id, name, x[0], n);
           stk_send_hook(c, id, name, x[0], n, ca.argv);
+          c.fe_defer = nv == 0 && in.op != mrb::OP_SSENDB;  // (FAST_ENTRY: its results go behind the test below)
           const bool shared_handled =
               emit_method_branches(c, sh, name, id, c.reg(x[0]), ca.argv, blk, ca.argc, ca.kw, nv != 0 ? &mret_ids : nullptr,
                                    spread, vtaken ? &vcall->second : nullptr);
+          c.fe_defer = false;
           // a module: self's method of the name may be another module's (a subclass's override defined later)
           if (g_module_mode && !shared_handled) emit_native_call(c, id, c.reg(x[0]), ca.argv, blk, ca.argc, ca.kw, k);
           if (nv != 0) {
@@ -3680,6 +3706,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         } else if (!nb_unwind) {
           emit_unwind_check(c);
         }
+        fe_place_done(c);
         break;
       }
       case mrb::OP_SEND0:
@@ -4071,9 +4098,12 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
               c.line("(let " + id + " int (call int &\"" + sym_ns_fn("mrbbc_find_ic") + "\" (const int 1) " + c.reg(x[0]) + " " +
                      sym + " " + ca.argc + " " + ca.kw + " " + ic + "))");
             }
+            c.fe_defer = in.op != mrb::OP_SENDB;
             emit_method_branches(c, sh, name, id, c.reg(x[0]), ca.argv, blk, ca.argc, ca.kw);
+            c.fe_defer = false;
             if (in.op == mrb::OP_SENDB) emit_block_site(c, c.reg(x[0]), in.pc + in.len);
             else emit_unwind_check(c);
+            fe_place_done(c);
             c.line("(let " + missing + " bool (lt.s int " + id + " (const int 0)))");
             c.line("(if " + missing + " (then");
             open = true;
@@ -4158,22 +4188,41 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
           const long dj = c.ivar_ok.empty() ? -1 : ivar_family_slot(c.ivar_cref, raw);
           const bool reader = c.kind == Kind::Method && !c.fret.empty() && fret_reader_body(c.irep);
           if (dj >= 0 && in.op == mrb::OP_GETIV && !reader) {
+            // (the site's pair is made here and set by the read: no way but the runtime's read goes through its state)
+            const bool own_pair = getiv_here && flt_inline() && g_rt_direct;
+            if (own_pair) {
+              getiv_pair = unboxed_pair(c);
+              getiv_paired = true;
+            }
             emit_getiv_direct(c, c.ivar_ok, c.reg(0), dj, c.reg(x[0]),
                               "(eval (call void &\"" +
                                   sym_ns_fn(getiv_here && flt_inline() ? "mrbbc_getiv_ic_give" : "mrbbc_getiv_ic") + "\" " +
                                   c.reg(x[0]) + " " + c.reg(0) + " " + sym + " " + ic + "))",
-                              getiv_here && flt_inline());
+                              getiv_here && flt_inline(), own_pair ? &getiv_pair : nullptr, c.ivar_obj);
           } else if (dj >= 0 && in.op == mrb::OP_SETIV && unboxed.find(x[0]) == unboxed.end()) {
             emit_setiv_direct(c, c.ivar_ok, c.reg(0), dj, c.reg(x[0]),
                               "(eval (call void &\"" + sym_ns_fn("mrbbc_setiv_ic") + "\" " + c.reg(0) + " " + sym + " " +
-                                  c.reg(x[0]) + " " + ic + "))");
+                                  c.reg(x[0]) + " " + ic + "))",
+                              c.ivar_obj);
           } else if (in.op == mrb::OP_GETIV) {
             if (!emit_reader_getiv(c, ic, c.reg(x[0]), sym)) emit_getiv(c, ic, c.reg(x[0]), c.reg(0), sym, getiv_here);
           } else if (const auto u = unboxed.find(x[0]); u != unboxed.end()) {
             // an operator's unboxed result: the node keeps the double (Floats across calls)
-            c.line("(if " + u->second.flag + " (then (eval (call void &\"" + sym_ns_fn("mrbbc_setiv_flt") + "\" " + c.reg(0) +
-                   " " + sym + " " + u->second.d + " " + ic + "))) (else (eval (call void &\"" + sym_ns_fn("mrbbc_setiv_ic") +
-                   "\" " + c.reg(0) + " " + sym + " " + c.reg(x[0]) + " " + ic + "))))");
+            if (dj >= 0) {
+              // (a register that holds no double is stored as any other: IVAR_DIRECT's slot, where the guard holds)
+              const std::string stored = done_label(c);
+              c.line("(if " + u->second.flag + " (then (eval (call void &\"" + sym_ns_fn("mrbbc_setiv_flt") + "\" " + c.reg(0) +
+                     " " + sym + " " + u->second.d + " " + ic + ")) (goto " + stored + ")))");
+              emit_setiv_direct(c, c.ivar_ok, c.reg(0), dj, c.reg(x[0]),
+                                "(eval (call void &\"" + sym_ns_fn("mrbbc_setiv_ic") + "\" " + c.reg(0) + " " + sym + " " +
+                                    c.reg(x[0]) + " " + ic + "))",
+                                c.ivar_obj);
+              c.line("(label " + stored + ")");
+            } else {
+              c.line("(if " + u->second.flag + " (then (eval (call void &\"" + sym_ns_fn("mrbbc_setiv_flt") + "\" " + c.reg(0) +
+                     " " + sym + " " + u->second.d + " " + ic + "))) (else (eval (call void &\"" + sym_ns_fn("mrbbc_setiv_ic") +
+                     "\" " + c.reg(0) + " " + sym + " " + c.reg(x[0]) + " " + ic + "))))");
+            }
             unboxed.erase(u);
           } else {
             emit_setiv(c, ic, c.reg(0), sym, c.reg(x[0]));
@@ -4287,7 +4336,7 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
         if (scope == sh.lexical.end() || scope->second.empty()) {
           c.line("(eval (call void &\"" + sym_str_fn("mrbbc_getconst") + "\" " + c.reg(x[0]) + " " + name + "))");
         } else {
-          c.line("(eval (call void &\"" + sym_str_fn("mrbbc_getconst_lex") + "\" " + c.reg(x[0]) + " " + sym_str_arg(sh, const_scope(sh, irep)) + " " + name + "))");
+          emit_getconst_lex(c, sh, c.reg(x[0]), sym_str_arg(sh, const_scope(sh, irep)), name);
         }
         break;
       }
@@ -4840,7 +4889,7 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
     }
     if (fret_here) {
       c.fret_name.clear();
-      unboxed[x[0]] = emit_fret_got(c);
+      unboxed[x[0]] = getiv_paired ? getiv_pair : emit_fret_got(c);
     }
     fret_fold_emit(c, fret_fold.fall(idx + 1, oc.esc));  // the RETURN this falls into (flt_ret_wide)
     if (idx == pvf_held_until) {  // (Float upvars)
@@ -5247,9 +5296,47 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         if (in.op != mrb::OP_GETIV && in.op != mrb::OP_SETIV) continue;
         need = std::max(need, ivar_family_slot(self_cls->second, sym_at(irep, in.args[1], in.pc)) + 1);
       }
+      // (and the variables of the small methods its sends may inline, CALL_INLINE: their self may be this one)
+      if (g_inline_calls && g_coverage_map.empty()) {
+        for (const mrb::Insn &in : insns) {
+          if (in.op != mrb::OP_SEND && in.op != mrb::OP_SSEND) continue;
+          const auto named = sh.methods_named.find(sym_at(irep, in.args[1], in.pc));
+          if (named == sh.methods_named.end()) continue;
+          for (const int m : named->second) {
+            const Shared::InlCallee *e = inline_callee(sh, m);
+            if (e == nullptr) continue;
+            for (const mrb::Insn &q : e->insns) {
+              if (q.op != mrb::OP_GETIV && q.op != mrb::OP_SETIV) continue;
+              need = std::max(need, ivar_family_slot(self_cls->second, sym_at(*e->body, q.args[1], q.pc)) + 1);
+            }
+          }
+        }
+      }
       if (need > 0) {
+        c.ivar_need = need;
         c.ivar_cref = self_cls->second;
-        c.ivar_ok = ivar_direct_guard(c, g_ivar_fam.at(self_cls->second), need);
+        c.ivar_ok = ivar_direct_guard(c, g_ivar_fam.at(self_cls->second), need,
+                                      g_rt_direct && need <= kIvPoisonSlots ? &c.ivar_obj : nullptr);
+        // FE_GATE: the word of the budgets of the body's call sites with fast code in place (fast_body), read here once.
+        // Not in a body with a loop: its sites would follow their budgets only at the body's next call, and a read at the
+        // loop's head costs the loop more than its sites' loads (the CPU's loop of optcarrot).
+        bool sends = false, loops = false;
+        for (const mrb::Insn &in : insns) {
+          sends = sends || ((in.op == mrb::OP_SEND || in.op == mrb::OP_SSEND || in.op == mrb::OP_SEND0 || in.op == mrb::OP_SSEND0) &&
+                            sh.methods_named.count(sym_at(irep, in.args[1], in.pc)) != 0);
+          if (in.op == mrb::OP_JMP || cond_jump(in.op))
+            loops = loops || jump_target(in, s16(in.args.at(in.op == mrb::OP_JMP ? 0 : 1))) <= in.pc;
+        }
+        if (sends && !loops && g_fe_gate && g_fast_entry && g_fe_inline_on && g_fe_calls && g_rt_direct && word_layout() && g_value_bytes == 8 &&
+            g_pointer_bytes == 8) {
+          c.fe_gate_cell = "@\"mrbbc_feg" + std::to_string(g_fe_gates++) + "\"";
+          c.fe_gate = c.fresh();
+          c.fe_gate_ok = c.fresh();
+          c.line("(let " + c.fe_gate + " long (load long " + c.fe_gate_cell + "))");
+          c.line("(let " + c.fe_gate_ok + " long " + c.fe_gate + ")");
+          c.line("(if " + c.ivar_ok + " (then) (else (set " + c.fe_gate_ok + " (const long -1))))");
+          sh.data << "(global " << c.fe_gate_cell.substr(1) << " (array 8 char) 8 8 (static)" << cache_cell_tls() << " (init (zero 0 8)))\n";
+        }
       }
     }
   }
@@ -6277,7 +6364,13 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     const auto it = tyf[idx].find(r);
     return it == tyf[idx].end() ? static_cast<int>(kTyNone) : it->second;
   };
-  const LiveClears live_nil = g_report != nullptr ? LiveClears{} : live_clears(irep, insns, c.heap || !iter_blocks.empty());
+  // FRAME_DEAD: the frame is a slot of this function that nothing else addresses between two calls (the 8-byte layout)
+  const bool own_frame = g_frame_dead && g_value_bytes == 8 && g_pointer_bytes == 8 && !c.heap && !c.frame_in_gcf && irep.catches.empty();
+  const LiveClears live_nil = [&] {
+    LiveClears lc = g_report != nullptr ? LiveClears{} : live_clears(irep, insns, c.heap || !iter_blocks.empty());
+    if (!own_frame) lc.dead.clear();
+    return lc;
+  }();
   std::size_t fused_pc = SIZE_MAX;  // the JMPIF or JMPNOT that tests fused_var instead of its register
   std::string fused_var;
   const Ctx *fused_ctx = nullptr;
@@ -7624,6 +7717,10 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     }
   }
   if (kind == Kind::Method) fn << kMethodCount;
+  if (own_frame && !c.heap && !c.frame_in_gcf && regions.empty()) fn << "  (own \"frame\")\n";
+  // No return is pending in a call that never enters the ensure's region (`if block_given?` around the begin): the trailing
+  // RETURN reads retpend there too, and the region's entry, which clears it, has not run.
+  if (rescue && ensure) fn << "  (store long $\"retpend\" (const long 0))\n";
   fn << body << ")\n";
   sh.functions += fn.text();
 
@@ -7670,6 +7767,10 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     rfn << "(function \"" << r->fn << "\" (ret void) (params (param " << kData << " \"data\" (ptr unsigned_char)))\n";
     rfn << "  (slot \"frame\" (struct \"MV\") " << kV() * std::max<std::size_t>(region_values, 1) << " " << kAlign() << ")\n";
     rfn << "  (slot \"gcf\" (struct \"MV\") @@GCF@@ " << g_pointer_bytes << ")\n";
+    // (a region's calls take the fast code of methods that write too: an undo log of its own, fe_wrap)
+    for (const auto &s : rc.raw_slots) {
+      if (s.first == "felog") rfn << "  (slot \"" << s.first << "\" (struct \"MV\") " << s.second << " 8)\n";
+    }
     if (nest || mixed) {
       for (const Region *ch : regions) {
         if (ch->parent == r && !ch->rec.empty()) rfn << "  (slot \"" << ch->rec << "\" (struct \"MV\") " << (carriers.count(ch) != 0 ? carrier_size : rec_size) << " 8)\n";

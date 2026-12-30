@@ -253,6 +253,14 @@ Ctx *ctx() {
 
 // ---- a Hexagon DSP as the device
 struct Remote;
+struct sigaction g_old_fault;
+// The runtime's own allocations while it talks to the DSP are not mirrors (a program of lib/stdpar gives its `new` to
+// nfcxx_cpu_mirror_alloc, the runtime's too): a request for one in the middle of another would mix the two.
+thread_local int g_talking = 0;
+struct Talking {
+  Talking() { g_talking++; }
+  ~Talking() { g_talking--; }
+};
 extern Remote *g_remote;   // not null once an image for a DSP is there
 void remote_bye();
 struct Remote {
@@ -264,6 +272,12 @@ struct Remote {
   std::map<uintptr_t, size_t> dev;                   // device memory: address -> size
   struct Pin { char *host; uint32_t dev; size_t n; std::vector<unsigned char> last; };
   std::map<uintptr_t, Pin> pins;                     // host memory with a copy on the DSP, by its host address
+  // Host memory at the address of its copy on the DSP (nfcxx_cpu_mirror_alloc, lib/stdpar): a pointer into it is one on both
+  // sides. Which side has the newer bytes is kept by the pages' protection: a launch sends what the host wrote and leaves the
+  // host's pages without access, and the host's first read after it brings the DSP's bytes back, its first write marks it.
+  struct Mirror { uint32_t raw; size_t n; int state; };   // state: 0 the host's is newer (read and write), 1 the same (read), 2 the DSP's is newer (no access)
+  std::map<uintptr_t, Mirror> mirrors;
+  bool dead = false;                                 // no worker: said once
   size_t used = 0;
   struct Cmd { uint32_t op; std::string body; size_t answer; };
   struct Ans { uint32_t status; std::string body; };
@@ -273,6 +287,7 @@ struct Remote {
   static cudaError_t status(uint32_t s) { return s == 0 ? cudaSuccess : s == 2 /* AEE_ENOMEMORY */ ? cudaErrorMemoryAllocation : cudaErrorLaunchFailure; }
 
   bool talk(onnx_remote::Request &rq, onnx_remote::Response &rs, bool quiet = false) {
+    Talking t;
     for (int attempt = 0; attempt < 2; attempt++) {
       std::string err;
       if (fd < 0) fd = onnx_remote::connect_tcp(host, port);
@@ -288,6 +303,7 @@ struct Remote {
   }
   // The commands in as few runs as their sizes allow; one answer for each that ran. The first that fails ends it.
   cudaError_t exec(const std::vector<Cmd> &cmds, std::vector<Ans> &out) {
+    Talking t;
     size_t at = 0;
     while (at < cmds.size()) {
       std::string in(8, 0);
@@ -407,6 +423,7 @@ struct Remote {
   // The program: the modules linked with the DSP's side, loaded on the worker, and what it says of its kernels.
   cudaError_t connect() {
     if (up) return cudaSuccess;
+    Talking t;
     const char *w = std::getenv("NFCXX_HEXAGON_WORKER");
     const std::string at = w ? w : "";
     const size_t colon = at.rfind(':');
@@ -673,8 +690,131 @@ struct Remote {
     }
     return e;
   }
+
+  Mirror *mirror_of(uintptr_t a, uintptr_t *base) {
+    auto it = mirrors.upper_bound(a);
+    if (it == mirrors.begin()) return nullptr;
+    --it;
+    if (a > it->first + it->second.n) return nullptr;   // the end is in: a range's last iterator
+    if (base) *base = it->first;
+    return &it->second;
+  }
+  static void on_fault(int sig, siginfo_t *info, void *uc);
+  void *mirror_alloc(size_t bytes) {
+    if (dead || bytes == 0 || bytes > 0x7ffff000u) return nullptr;
+    if (connect() != cudaSuccess) { dead = true; return nullptr; }
+    static bool handler = false;
+    if (!handler) {
+      struct sigaction sa{};
+      sa.sa_sigaction = &Remote::on_fault;
+      sa.sa_flags = SA_SIGINFO | SA_NODEFER;
+      sigemptyset(&sa.sa_mask);
+      if (sigaction(SIGSEGV, &sa, &g_old_fault) != 0) return nullptr;
+      handler = true;
+    }
+    const size_t n = (bytes + 4095) & ~static_cast<size_t>(4095);
+    // The DSP's address may be one that the host uses already (its program, its heap): the DSP then gives another, while the
+    // ones that did not serve are held.
+    std::vector<uint32_t> held;
+    uint32_t raw = 0;
+    uintptr_t at = 0;
+    void *m = MAP_FAILED;
+    for (int attempt = 0; attempt < 8 && m == MAP_FAILED; attempt++) {
+      std::string q, a;
+      put(q, static_cast<uint32_t>(n + 4096));   // a page more: the copy starts at a page, as the host's mapping must
+      if (one(NFC_OP_ALLOC, q, 4, &a) != cudaSuccess) break;
+      raw = get(a, 0);
+      at = (static_cast<uintptr_t>(raw) + 4095) & ~static_cast<uintptr_t>(4095);
+      m = mmap(reinterpret_cast<void *>(at), n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+      if (m != MAP_FAILED && m != reinterpret_cast<void *>(at)) { munmap(m, n); m = MAP_FAILED; }   // a kernel without MAP_FIXED_NOREPLACE
+      if (m == MAP_FAILED) held.push_back(raw);
+    }
+    for (uint32_t h : held) {
+      std::string f;
+      put(f, h);
+      one(NFC_OP_FREE, f, 0);
+    }
+    if (m == MAP_FAILED) return nullptr;
+    mirrors[at] = Mirror{raw, n, 0};
+    used += n;
+    return m;
+  }
+  bool mirror_free(void *p) {
+    auto it = mirrors.find(reinterpret_cast<uintptr_t>(p));
+    if (it == mirrors.end()) return false;
+    munmap(p, it->second.n);
+    used -= it->second.n;
+    std::string q;
+    put(q, it->second.raw);
+    mirrors.erase(it);
+    if (up && !g_ended) one(NFC_OP_FREE, q, 0);
+    return true;
+  }
+  // A fault at `a`: true when it was the first read or write of a mirror since a launch or a send, which is now allowed.
+  bool mirror_fault(uintptr_t a) {
+    uintptr_t base = 0;
+    Mirror *m = mirror_of(a, &base);
+    if (!m || a >= base + m->n || m->state == 0) return false;
+    char *host = reinterpret_cast<char *>(base);
+    mprotect(host, m->n, PROT_READ | PROT_WRITE);
+    if (m->state == 2) {
+      if (g_trace > 1) std::fprintf(stderr, "nfcxx-cpu: %zu bytes of host memory at %p from the DSP\n", m->n, static_cast<void *>(host));
+      if (read(host, static_cast<uint32_t>(base), m->n) != cudaSuccess) {
+        std::fprintf(stderr, "nfcxx: the DSP's copy of host memory at %p cannot be read\n", static_cast<void *>(host));
+        std::abort();
+      }
+      mprotect(host, m->n, PROT_READ);
+      m->state = 1;
+    } else {
+      m->state = 0;
+    }
+    return true;
+  }
+  // A launch whose argument (a loop body) is `size` bytes at f, with what may be a pointer at the offsets `words`: 1 when one
+  // of them is to host memory that the DSP has no copy of.
+  int mirror_launch(Launch &l, const void *f, size_t size, const unsigned *words, size_t count) {
+    for (size_t i = 0; i < count; i++) {
+      const size_t o = words[i];
+      if (o + 8 > size) continue;
+      uint64_t v;
+      std::memcpy(&v, static_cast<const char *>(f) + o, 8);
+      if (v < (1ull << 32) || mirror_of(static_cast<uintptr_t>(v), nullptr)) continue;
+      unsigned char in = 0;
+      if (v < (1ull << 47) && mincore(reinterpret_cast<void *>(v & ~4095ull), 1, &in) == 0) {   // an address of this process
+        if (g_trace > 1) std::fprintf(stderr, "nfcxx-cpu: %s: its argument has %p at offset %zu, host memory that the DSP has no copy of\n", l.kernel->name.c_str(), reinterpret_cast<void *>(v), o);
+        return 1;
+      }
+    }
+    for (auto &mm : mirrors) {
+      Mirror &m = mm.second;
+      if (m.state != 0) continue;
+      if (g_trace > 1) std::fprintf(stderr, "nfcxx-cpu: %zu bytes of host memory at %p to the DSP\n", m.n, reinterpret_cast<void *>(mm.first));
+      if (cudaError_t e = write(static_cast<uint32_t>(mm.first), reinterpret_cast<const char *>(mm.first), m.n)) return e;
+      mprotect(reinterpret_cast<void *>(mm.first), m.n, PROT_READ);
+      m.state = 1;
+    }
+    const cudaError_t e = launch({&l}, ctx()->trace ? &ctx()->times : nullptr, nullptr);
+    for (auto &mm : mirrors) {
+      mprotect(reinterpret_cast<void *>(mm.first), mm.second.n, PROT_NONE);
+      mm.second.state = 2;
+    }
+    return e;
+  }
 };
 Remote *g_remote = nullptr;
+void Remote::on_fault(int sig, siginfo_t *info, void *uc) {
+  {
+    Lock g(g_lock);
+    Talking t;
+    if (g_remote && g_remote->mirror_fault(reinterpret_cast<uintptr_t>(info->si_addr))) return;
+  }
+  if (g_old_fault.sa_flags & SA_SIGINFO) {
+    if (g_old_fault.sa_sigaction) return g_old_fault.sa_sigaction(sig, info, uc);
+  } else if (g_old_fault.sa_handler != SIG_DFL && g_old_fault.sa_handler != SIG_IGN) {
+    return g_old_fault.sa_handler(sig);
+  }
+  signal(SIGSEGV, SIG_DFL);   // the fault is the program's: it happens again when this returns
+}
 void remote_bye() {
   if (!g_remote || !g_remote->up) return;
   onnx_remote::Request bye;
@@ -1026,6 +1166,43 @@ cudaError_t cudaLaunchKernel(const void *func, dim3 grid, dim3 block, void **arg
   cfg.dynamicSmemBytes = smem;
   cfg.stream = stream;
   return cudaLaunchKernelExC(&cfg, func, args);
+}
+// lib/stdpar on a processor (scripts/stdpar-build.rb --target=cpu or hexagon): host memory that a DSP has a copy of at the same
+// address (null where there is no DSP, whose kernels read the host's memory themselves), and a launch of a loop's kernel: `blocks`
+// blocks of one thread with the body f (size bytes) and n as its arguments; `words` are the offsets in f of what may be a
+// pointer. 0, an error, or 1: the loop is the host's, because the DSP is not there or the body points to host memory that the DSP
+// has no copy of.
+void *nfcxx_cpu_mirror_alloc(size_t bytes) {
+  if (g_talking) return nullptr;
+  Lock g(g_lock);
+  Talking t;
+  return g_remote && !g_ended ? g_remote->mirror_alloc(bytes) : nullptr;
+}
+int nfcxx_cpu_mirror_free(void *p) {
+  Lock g(g_lock);
+  Talking t;
+  return g_remote && g_remote->mirror_free(p);
+}
+int nfcxx_cpu_mirror_launch(const void *kernel, unsigned blocks, void *f, size_t size, size_t n, const unsigned *words, size_t count) {
+  Launch l;
+  {
+    Lock g(g_lock);
+    if (g_ended) return 1;
+    Talking t;
+    l.kernel = kernel_of(kernel);
+    if (!l.kernel) return cudaErrorInvalidDeviceFunction;
+    if (l.kernel->lib->remote) {
+      if (g_remote->dead) return 1;
+      if (g_remote->connect() != cudaSuccess) { g_remote->dead = true; return 1; }
+    }
+    if (!l.kernel->known) return cudaErrorInvalidDeviceFunction;
+    l.grid = dim3{blocks, 1, 1};
+    l.block = dim3{1, 1, 1};
+    void *args[2] = {f, &n};
+    pack(l, args);
+    if (g_remote) return g_remote->mirror_launch(l, f, size, words, count);
+  }
+  return ctx()->launch(l);
 }
 cudaError_t cudaLaunchCooperativeKernel(const void *, dim3, dim3, void **, size_t, cudaStream_t) { return fail(cudaErrorNotSupported); }
 
