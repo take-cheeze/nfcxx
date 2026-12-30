@@ -88,6 +88,29 @@ def cpu_cc(target)
   end
 end
 
+# hexagon-clang's cost model never vectorizes a loop over floats, though the vector unit has them (-mhvx-ieee-fp) and is several
+# times as fast: the innermost loops that work on floats get the hint, with the 32 lanes of a float. The hint also lets the
+# compiler reorder a float sum that such a loop makes: a reduction's (std::reduce asks for an operation whose order does not
+# matter), and one that the program's own function makes in a loop of its own, whose last bits then differ from the host's.
+# NFCXX_STDPAR_HVX_FLOAT=0: no hints.
+def hint_float_loops(c)
+  lines = File.readlines(c)
+  open_loops = []   # [indent, line index, has a loop inside]
+  hints = []
+  lines.each_with_index do |l, i|
+    if (m = l.match(/\A( *)for \(;;\) \{\s*\z/))
+      open_loops.last[2] = true unless open_loops.empty?
+      open_loops << [m[1].size, i, false]
+    elsif !open_loops.empty? && l.match?(/\A {#{open_loops.last[0]}}\}\s*\z/)
+      indent, from, nested = open_loops.pop
+      body = lines[from..i].join
+      hints << [from, indent] if !nested && body.match?(/\bf32\b/) && !body.match?(/\bf64\b/)
+    end
+  end
+  hints.reverse_each { |from, indent| lines.insert(from, "#{" " * indent}_Pragma(\"clang loop vectorize_width(32)\")\n") }
+  File.write(c, lines.join) unless hints.empty?
+end
+
 # The image of a processor's kernels (the one of CUDA source for the target): the C, compiled, packed. false when a step fails.
 def cpu_image(target, ir, names, image, err)
   opts = err ? { err: err } : {}
@@ -96,6 +119,7 @@ def cpu_image(target, ir, names, image, err)
   cc = cpu_cc(target)
   return false unless pass_ok(emit, "--header=#{CPU_DIR}/nfcxx_kernel.h", *names.map { |k| "--kernel=#{k}" }, "--out=#{c}", ir, **opts)
 
+  hint_float_loops(c) if target == "hexagon" && ENV["NFCXX_STDPAR_HVX"] != "0" && ENV["NFCXX_STDPAR_HVX_FLOAT"] != "0"
   if target == "hexagon"   # an object, which the runtime links with the DSP's side
     arch = "-m#{ENV["NFCXX_HEXAGON_ARCH"].to_s.empty? ? "v68" : ENV["NFCXX_HEXAGON_ARCH"]}"
     return false unless pass_ok(*cc, "-DNFC_TABLE=static", "-c", c, "-o", "#{c}.o", **opts) &&

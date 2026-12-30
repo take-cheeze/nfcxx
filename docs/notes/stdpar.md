@@ -69,26 +69,28 @@ program is linked with. Every object of a program is built for one target.
   host: the launch looks at the body's words that can hold a pointer, which the bodies of `nfcxx_stdpar.hpp` name; of a lambda
   with captures every word counts. Without a worker everything runs on the host.
 - The DSP's kernels are built with its vector unit (`-mhvx -mhvx-ieee-fp -fvectorize`; `NFCXX_STDPAR_HVX=0`: without). Its
-  compiler vectorizes integer loops; its cost model leaves float loops scalar, and it does not reorder a float sum.
+  compiler vectorizes integer loops by itself. Its cost model never takes a float loop, so the build gives the innermost loops
+  that work on floats a hint with a float's 32 lanes (`hint_float_loops` in `scripts/stdpar-build.rb`). The hint also lets the
+  compiler reorder a float sum that such a loop makes: a reduction's, which `std::reduce` allows, and one in a loop of the
+  program's own function, whose last bits then differ from the host's. `NFCXX_STDPAR_HVX_FLOAT=0`: no hints.
 
 What is not safe on a DSP: a pointer that the DSP reads out of copied memory and that points to memory without a copy (the DSP
 would read an address of its own); a system call that reads or writes such memory directly while the DSP's copy is newer (it
 fails with `EFAULT`; the host's own reads and writes are fine); an object built for the target that is loaded after the first
 loop ran. A lambda's padding bytes can look like a pointer, and its loop then runs on the host (`NFCXX_CPU_TRACE=2` says why).
 
-Numbers, V68 cDSP of a Radxa Dragon Q8B (4 threads) against one of the board's ARM cores (`g++ -O2`), a launch over 2^20
+Numbers, V68 cDSP of a Radxa Dragon Q8B (4 threads) against one of the board's ARM cores (`g++ -O2`), a launch over 2^20 or 2^15
 elements, kernel time on the DSP without the transfer:
 
-| loop | DSP | one ARM core |
-|---|---|---|
-| `y = a * x + y`, float (scalar on the DSP) | 13.7 ms | 0.31 ms |
-| a 16-bit blend, in place (64 lanes) | 0.63 ms | 0.22 ms |
-| sum of squares, float (scalar on the DSP) | 4.1 ms | 0.23 ms |
-| the 16-bit blend over 2^15 elements | 0.010 ms | 0.024 ms |
+| loop | DSP, 2^20 | ARM, 2^20 | DSP, 2^15 | ARM, 2^15 |
+|---|---|---|---|---|
+| `y = a * x + y`, float (32 lanes) | 1.15 ms | 0.31 ms | 0.03 ms | 0.011 ms |
+| a 16-bit blend, in place (64 lanes) | 0.60 ms | 0.22 ms | 0.011 ms | 0.024 ms |
+| sum of squares, float (32 lanes) | 0.42 ms | 0.23 ms | 0.015 ms | 0.022 ms |
 
-Forcing 32 lanes on the float loops (`-mllvm -force-vector-width=32`, not the default: it also reorders float sums) gave 1.2 ms
-for the first and 0.4 ms for the third. From a PC, a launch costs about 13 ms on top (the worker's fixed 64 KiB each way on a
-100 Mbit link), and a megabyte that crosses about 0.2 s.
+Without the hint the two float loops are scalar: 13.7 ms and 4.1 ms at 2^20. A kernel's first launch costs about 4 ms once.
+From a PC, a launch costs about 13 ms on top (the worker's fixed 64 KiB each way on a 100 Mbit link), and a megabyte that
+crosses about 0.2 s.
 
 Tests: `tests/cuda/cpu/run.sh` and `tests/cuda/hexagon/run.sh` run `tests/cuda/stdpar/algo.cpp` and `mirror.cpp` for their target.
 
