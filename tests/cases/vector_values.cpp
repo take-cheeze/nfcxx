@@ -1,5 +1,4 @@
 // EXPECT: 0
-// MACOS-XFAIL-gcc: macOS arm64 gcc backend: the front end reports vector_size as unknown; Path B passes here. Cause unconfirmed (not reproduced off macOS).
 // Plain operations on 16-byte GNU vectors of integers, which tools/pathb-cg makes SSE2 instructions on values in
 // registers on x86-64 (vval.cpp; the helpers of docs/notes/pathb-vectors.md elsewhere). Each result is compared with
 // the same operation on the elements: all lane sizes, the comparisons with and without a sign, a vector that lives
