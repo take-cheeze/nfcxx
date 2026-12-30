@@ -875,31 +875,31 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
       size_t s = buf.text.find_last_of(";{}(\n", at);
       s = s == std::string::npos ? 0 : s + 1;
       while (s < at && isspace((unsigned char)buf.text[s])) ++s;
-      /* `T a{1}, b{2};`: the second object's finding is at the declaration too. */
-      if (d.check == "fuchsia-statically-constructed-objects") {
-        size_t p = at;
-        int depth = 0;
-        bool later = false;
-        while (p > 0) {
-          const char c = buf.text[p - 1];
-          if (c == ')' || c == '}' || c == ']') {
-            if (depth == 0 && c == '}' && !later) break;
-            ++depth;
-          } else if (c == '(' || c == '{' || c == '[') {
-            if (depth-- == 0) break;
-          } else if (depth == 0 && c == ';') {
-            break;
-          } else if (depth == 0 && c == ',') {
-            later = true;
-          }
-          --p;
+      /* `T a{1}, b{2};`: the later object's finding is at the declaration too. */
+      size_t first = at;
+      while (d.check == "fuchsia-statically-constructed-objects") {
+        const auto before = [&](size_t p) {
+          while (p > 0 && isspace((unsigned char)buf.text[p - 1])) --p;
+          return p == 0 ? std::string::npos : p - 1;
+        };
+        const size_t comma = before(first);
+        if (comma == std::string::npos || buf.text[comma] != ',') break;
+        size_t p = before(comma);
+        if (p == std::string::npos || (buf.text[p] != '}' && buf.text[p] != ')')) break;
+        for (int depth = 0;; --p) {
+          const char c = buf.text[p];
+          depth += c == ')' || c == '}' ? 1 : c == '(' || c == '{' ? -1 : 0;
+          if (depth == 0 || p == 0) break;
         }
-        if (later) {
-          while (p < at && isspace((unsigned char)buf.text[p])) ++p;
-          move_to(buf.text, p, d);
-        } else {
-          d.col -= static_cast<uint32_t>(at - s);
-        }
+        while (p > 0 && isspace((unsigned char)buf.text[p - 1])) --p;
+        while (p > 0 && (isalnum((unsigned char)buf.text[p - 1]) || buf.text[p - 1] == '_')) --p;
+        first = p;
+      }
+      if (first != at) {
+        s = buf.text.find_last_of(";{}(\n", first);
+        s = s == std::string::npos ? 0 : s + 1;
+        while (s < first && isspace((unsigned char)buf.text[s])) ++s;
+        move_to(buf.text, s, d);
       } else {
         d.col -= static_cast<uint32_t>(at - s);
       }
