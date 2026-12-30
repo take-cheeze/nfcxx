@@ -66,18 +66,23 @@ program is linked with. Every object of a program is built for one target.
   launch sends the blocks the host wrote and leaves all of them without access; the host's first read of a block brings it back
   whole, and its first write marks it. Launches in a row move nothing.
 - A loop body with a pointer to other host memory (the stack, a small allocation, a container captured by reference) runs on the
-  host: the launch looks at the body's words that can hold a pointer, which the bodies of `nfcxx_stdpar.hpp` name; of a lambda
-  with captures every word counts. Without a worker everything runs on the host.
+  host. The launch looks at the body's words that are pointers: the build reads them from the device code, where every use of a
+  member names its offset and type (`kernel_pointer_words` in `scripts/stdpar-build.rb`), so the unused bytes between members
+  count for nothing. Where the code shows nothing of a body, the host's own guess serves (`add_words` in `nfcxx_stdpar.hpp`).
+- Pointers kept in copied memory are followed: before host memory is sent, its words are looked through for addresses of other
+  copied memory and of host memory without a copy, and a loop whose body leads to the latter runs on the host. So does every
+  loop without a worker.
 - The DSP's kernels are built with its vector unit (`-mhvx -mhvx-ieee-fp -fvectorize`; `NFCXX_STDPAR_HVX=0`: without). Its
   compiler vectorizes integer loops by itself. Its cost model never takes a float loop, so the build gives the innermost loops
   that work on floats a hint with a float's 32 lanes (`hint_float_loops` in `scripts/stdpar-build.rb`). The hint also lets the
   compiler reorder a float sum that such a loop makes: a reduction's, which `std::reduce` allows, and one in a loop of the
   program's own function, whose last bits then differ from the host's. `NFCXX_STDPAR_HVX_FLOAT=0`: no hints.
 
-What is not safe on a DSP: a pointer that the DSP reads out of copied memory and that points to memory without a copy (the DSP
-would read an address of its own); a system call that reads or writes such memory directly while the DSP's copy is newer (it
-fails with `EFAULT`; the host's own reads and writes are fine); an object built for the target that is loaded after the first
-loop ran. A lambda's padding bytes can look like a pointer, and its loop then runs on the host (`NFCXX_CPU_TRACE=2` says why).
+What is not safe on a DSP: a pointer that the kernel makes itself or reads from other than a word of copied memory at a multiple
+of 8 bytes; a system call that reads or writes copied memory directly while the DSP's copy is newer (it fails with `EFAULT`; the
+host's own reads and writes are fine); an object built for the target that is loaded after the first loop ran. A number in
+copied memory that is the address of something in this process counts as a pointer to it, and the loop runs on the host
+(`NFCXX_CPU_TRACE=2` says why a loop did).
 
 Numbers, V68 cDSP of a Radxa Dragon Q8B (4 threads) against one of the board's ARM cores (`g++ -O2`), a launch over 2^20 or 2^15
 elements, kernel time on the DSP without the transfer:

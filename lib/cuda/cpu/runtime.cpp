@@ -275,7 +275,10 @@ struct Remote {
   // Host memory at the address of its copy on the DSP (nfcxx_cpu_mirror_alloc, lib/stdpar): a pointer into it is one on both
   // sides. Which side has the newer bytes is kept by the pages' protection: a launch sends what the host wrote and leaves the
   // host's pages without access, and the host's first read after it brings the DSP's bytes back, its first write marks it.
-  struct Mirror { uint32_t raw; size_t n; int state; };   // state: 0 the host's is newer (read and write), 1 the same (read), 2 the DSP's is newer (no access)
+  // state: 0 the host's is newer (read and write), 3 the same but looked through (read), 1 both the same (read), 2 the DSP's is
+  // newer (no access). Looked through: its words that are addresses are known, of other such memory (refs) and of host memory
+  // that the DSP has no copy of (foreign, the first one).
+  struct Mirror { uint32_t raw; size_t n; int state; uintptr_t foreign; std::vector<uintptr_t> refs; };
   std::map<uintptr_t, Mirror> mirrors;
   bool dead = false;                                 // no worker: said once
   size_t used = 0;
@@ -757,7 +760,7 @@ struct Remote {
       one(NFC_OP_FREE, f, 0);
     }
     if (m == MAP_FAILED) return nullptr;
-    mirrors[at] = Mirror{raw, n, 0};
+    mirrors[at] = Mirror{raw, n, 0, 0, {}};
     used += n;
     return m;
   }
@@ -776,7 +779,7 @@ struct Remote {
   bool mirror_fault(uintptr_t a) {
     uintptr_t base = 0;
     Mirror *m = mirror_of(a, &base);
-    if (!m || a >= base + m->n || m->state == 0) return false;
+    if (!m || a >= base + m->n || m->state == 0) return false;   // (a write to memory in state 1 or 3 makes it 0 again)
     char *host = reinterpret_cast<char *>(base);
     mprotect(host, m->n, PROT_READ | PROT_WRITE);
     if (m->state == 2) {
@@ -792,27 +795,86 @@ struct Remote {
     }
     return true;
   }
+  // The ranges of this process's memory (/proc/self/maps), in order: for the words of copied memory that may be addresses.
+  static std::vector<std::pair<uintptr_t, uintptr_t>> host_ranges() {
+    std::vector<std::pair<uintptr_t, uintptr_t>> r;
+    if (FILE *f = std::fopen("/proc/self/maps", "r")) {
+      char line[512];
+      while (std::fgets(line, sizeof line, f)) {
+        unsigned long long lo = 0, hi = 0;
+        if (std::sscanf(line, "%llx-%llx", &lo, &hi) == 2 && hi > lo) r.push_back({static_cast<uintptr_t>(lo), static_cast<uintptr_t>(hi)});
+      }
+      std::fclose(f);
+    }
+    std::sort(r.begin(), r.end());
+    return r;
+  }
+  // The words of host memory that is about to be sent: which are addresses of other copied memory, and whether one is an address
+  // of host memory without a copy. The DSP's kernels would follow such a word to an address of their own.
+  void look_through(uintptr_t base, Mirror &m, std::vector<std::pair<uintptr_t, uintptr_t>> &ranges) {
+    m.foreign = 0;
+    m.refs.clear();
+    const uintptr_t lowest = mirrors.begin()->first, highest = mirrors.rbegin()->first + mirrors.rbegin()->second.n;
+    uintptr_t last_ref = 0;
+    const uint64_t *w = reinterpret_cast<const uint64_t *>(base);
+    for (size_t i = 0, n = m.n / 8; i < n; i++) {
+      const uint64_t v = w[i];
+      if (v < (1ull << 32)) {
+        if (v < lowest || v > highest) continue;
+        uintptr_t at = 0;
+        if (mirror_of(static_cast<uintptr_t>(v), &at) && at != base && at != last_ref) {
+          last_ref = at;
+          if (std::find(m.refs.begin(), m.refs.end(), at) == m.refs.end()) m.refs.push_back(at);
+        }
+      } else if ((v >> 48) == 0) {
+        if (ranges.empty()) ranges = host_ranges();
+        auto it = std::upper_bound(ranges.begin(), ranges.end(), std::make_pair(static_cast<uintptr_t>(v), ~static_cast<uintptr_t>(0)));
+        if (it != ranges.begin() && v < (--it)->second) { m.foreign = static_cast<uintptr_t>(v); return; }
+      }
+    }
+  }
   // A launch whose argument (a loop body) is `size` bytes at f, with what may be a pointer at the offsets `words`: 1 when one
-  // of them is to host memory that the DSP has no copy of.
+  // of them is to host memory that the DSP has no copy of, or leads to such memory through the words of copied memory.
   int mirror_launch(Launch &l, const void *f, size_t size, const unsigned *words, size_t count) {
+    std::vector<uintptr_t> reach;
     for (size_t i = 0; i < count; i++) {
       const size_t o = words[i];
       if (o + 8 > size) continue;
       uint64_t v;
       std::memcpy(&v, static_cast<const char *>(f) + o, 8);
-      if (v < (1ull << 32) || mirror_of(static_cast<uintptr_t>(v), nullptr)) continue;
-      unsigned char in = 0;
-      if (mincore(reinterpret_cast<void *>(v & ~4095ull), 1, &in) == 0) {   // an address of this process (the call fails for what is none)
-        if (g_trace > 1) std::fprintf(stderr, "nfcxx-cpu: %s: its argument has %p at offset %zu, host memory that the DSP has no copy of\n", l.kernel->name.c_str(), reinterpret_cast<void *>(v), o);
-        return 1;
+      uintptr_t at = 0;
+      if (v >= (1ull << 32)) {
+        unsigned char in = 0;
+        if (mincore(reinterpret_cast<void *>(v & ~4095ull), 1, &in) == 0) {   // an address of this process (the call fails for what is none)
+          if (g_trace > 1) std::fprintf(stderr, "nfcxx-cpu: %s: its argument has %p at offset %zu, host memory that the DSP has no copy of\n", l.kernel->name.c_str(), reinterpret_cast<void *>(v), o);
+          return 1;
+        }
+      } else if (mirror_of(static_cast<uintptr_t>(v), &at) && std::find(reach.begin(), reach.end(), at) == reach.end()) {
+        reach.push_back(at);
       }
     }
+    std::vector<std::pair<uintptr_t, uintptr_t>> ranges;
     for (auto &mm : mirrors) {
       Mirror &m = mm.second;
       if (m.state != 0) continue;
+      look_through(mm.first, m, ranges);
+      mprotect(reinterpret_cast<void *>(mm.first), m.n, PROT_READ);   // (a write from here on makes it 0 again)
+      m.state = 3;
+    }
+    for (size_t i = 0; i < reach.size(); i++) {   // what the body's pointers lead to
+      const Mirror &m = mirrors.at(reach[i]);
+      if (m.foreign) {
+        if (g_trace > 1) std::fprintf(stderr, "nfcxx-cpu: %s: host memory at %p, which the DSP has a copy of, has the address %p of host memory that it has no copy of\n", l.kernel->name.c_str(), reinterpret_cast<void *>(reach[i]), reinterpret_cast<void *>(m.foreign));
+        return 1;
+      }
+      for (uintptr_t r : m.refs)
+        if (mirrors.count(r) && std::find(reach.begin(), reach.end(), r) == reach.end()) reach.push_back(r);
+    }
+    for (auto &mm : mirrors) {
+      Mirror &m = mm.second;
+      if (m.state != 3) continue;
       if (g_trace > 1) std::fprintf(stderr, "nfcxx-cpu: %zu bytes of host memory at %p to the DSP\n", m.n, reinterpret_cast<void *>(mm.first));
       if (cudaError_t e = write(static_cast<uint32_t>(mm.first), reinterpret_cast<const char *>(mm.first), m.n)) return e;
-      mprotect(reinterpret_cast<void *>(mm.first), m.n, PROT_READ);
       m.state = 1;
     }
     const cudaError_t e = launch({&l}, ctx()->trace ? &ctx()->times : nullptr, nullptr);
