@@ -2368,6 +2368,10 @@ module TakesBuffer
     forms.each { |f| @bodies[f[1].to_s] = f if bh(f) == 'function' && f[1].is_a?(IRStr) }
   end
 
+  def self.body?(name)
+    @bodies.key?(name)
+  end
+
   # 'take' (the move constructor), 'assign' (the move assignment), 'swap', or nil.
   def self.kind(name)
     return nil unless name.start_with?('_ZNSt', '_ZSt4swapI') && !name.include?('polymorphic_allocator')
@@ -2535,6 +2539,66 @@ module TakesBuffer
       end
     end
     out.uniq
+  end
+end
+
+# The parameters of a function of the program whose containers it may give a new array, or clear: it calls a member of
+# LocalLifetime::MOVES_ELEMENTS on one, itself or in what it calls (`void grow(std::vector<int> &v) { v.push_back(0); }`). A pointer to
+# an element that the caller holds is dead after the call, as after the member itself (LocalLifetime#moves_elements?, --lenient-init).
+# The bodies of the standard containers are not read: their members are judged by name, as in the caller.
+module ElementMoves
+  NONE = {}.freeze
+  LEAF = /\A_ZNK?(St6vectorI|St7__cxx1112basic_stringI|Ss)/.freeze
+
+  def self.build
+    @known = {}
+  end
+
+  # {INDEX => true}, or nil where NAME reaches more bodies than TakesBuffer::MAX_REACHED (no answer: the caller is not told, and
+  # nothing of it is kept by BorrowCache).
+  def self.of(name)
+    return @known[name] if @known.key?(name)
+    return @known[name] = NONE unless TakesBuffer.body?(name) && !name.match?(LEAF)
+    reached = { name => true }
+    work = [name]
+    until work.empty?
+      TakesBuffer.calls(work.pop).each do |callee, _args|
+        next if reached[callee] || !TakesBuffer.body?(callee) || callee.match?(LEAF)
+        if @known.key?(callee)
+          return @known[name] = nil if @known[callee].nil?
+          next
+        end
+        reached[callee] = true
+        work << callee
+      end
+      return @known[name] = nil if reached.length > TakesBuffer::MAX_REACHED
+    end
+    found = {}
+    reached.each_key { |n| found[n] = {} }
+    changed = true
+    while changed
+      changed = false
+      reached.each_key do |n|
+        calls = TakesBuffer.calls(n)
+        # (a function that calls reserve or pop_back may push without a move, as in LocalLifetime#moves_elements?)
+        room = calls.count { |callee, _args| callee.match?(LocalLifetime::KEEPS_ROOM) }
+        calls.each do |callee, args|
+          at = found[callee] || @known[callee]
+          if !at && callee.match?(LocalLifetime::MOVES_ELEMENTS)
+            at = { 0 => true } if room == 0 || (room == 1 && callee.include?('7reserve'))
+          end
+          (at || NONE).each_key do |i|
+            (args[i] || []).each do |p|
+              next if found[n][p]
+              found[n][p] = true
+              changed = true
+            end
+          end
+        end
+      end
+    end
+    found.each { |n, at| @known[n] = at }
+    @known[name]
   end
 end
 
@@ -6456,7 +6520,7 @@ class LocalLifetime
   # iterator is held), not a read of that object, another pointer into it, or a write of an object that a reference names.
   def loan_conflict(label, id, state, changes)
     if @layouts.lenient_init && !@layouts.rust
-      return unless changes && !@creating_loan && @owned_src_loans[id] && (@nested_loans[id] ? releases_all? : moves_elements?)
+      return unless changes && !@creating_loan && @owned_src_loans[id] && (@nested_loans[id] ? releases_all? : (moves_elements? || callee_moves_elements?(id, state)))
       return if @report && !loan_held?(id, state)
     end
     diagnostic('loan-conflict', label + ' (' + id + ')', id)
@@ -6520,6 +6584,26 @@ class LocalLifetime
     @keeps_room ||= @nodes.each_index.select { |i| (g = direct_callee(call_in(@nodes[i][0]))) && g.match?(KEEPS_ROOM) }
     # (the function's one reserve is itself what moves the elements)
     @keeps_room.empty? || (f.include?('7reserve') && @keeps_room.all? { |i| @nodes[i][0].equal?(@nodes[@at][0]) })
+  end
+
+  # Whether the statement calls a function of the program that may give the container of the loan ID a new array (ElementMoves): the
+  # container is, or is in, the local that an argument of the call names at a parameter the callee does that to.
+  def callee_moves_elements?(id, state)
+    x = @at && call_in(@nodes[@at][0])
+    f = direct_callee(x)
+    return false unless f && bh(x) == 'call'
+    at = ElementMoves.of(f)
+    return false if at.nil? || at.empty?
+    @keeps_room ||= @nodes.each_index.select { |i| (g = direct_callee(call_in(@nodes[i][0]))) && g.match?(KEEPS_ROOM) }
+    return false unless @keeps_room.empty?
+    args = x.drop(3).reject { |a| bh(a) == 'variadic' }
+    at.each_key do |i|
+      a = args[i]
+      next unless a
+      a = a[2] if %w[sret byval].include?(bh(a))
+      return true if named_values(a, state).any? { |v| value_root(v) == @loans[id][0] }
+    end
+    false
   end
 
   def loan_held?(id, state)
@@ -11463,6 +11547,10 @@ class BorrowCache
       takes = TakesBuffer.settled(name)
       @unsettled[name] = true if takes.nil?
       out << ' takes ' << takes if takes && !takes.empty?
+      # (and whose elements it moves to a new array: ElementMoves)
+      moves = ElementMoves.of(name)
+      @unsettled[name] = true if moves.nil?
+      out << ' regrows ' << moves.keys.sort.join(',') if moves && !moves.empty?
       if TakesBuffer.kind(name) || TakesBuffer.holder?(name) || TakesBuffer::NEST_PUSH.match?(name)
         [0, 1].each do |i|
           ty = TakesBuffer.object_type(name, i)
@@ -16633,6 +16721,7 @@ def main(argv)
   end
   MayFree.build(forms, SYSTEM_FUNCTIONS)
   TakesBuffer.build(forms)
+  ElementMoves.build
   PureReads.build(forms)
   functions = emitted_only ? emitted_functions(forms, trusted) : forms.select { |f| bh(f) == 'function' }
   functions = functions.reject { |f| f[1].is_a?(IRStr) && trusted.key?(bname(f[1])) }

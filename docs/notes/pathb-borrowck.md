@@ -4734,6 +4734,20 @@ containers that a container is pushed into (`NEST_PUSH`), whose `clear()` and en
 latter only where the function does nothing with the outer vector that hands out an element (`NEST_USES`), so that none was
 moved out again. Elsewhere, as for a callee's move or an element of a container of containers that is used, the new owner is not known. `std::string` is left out, as the characters of a short string are in the string itself, and so are `std::pmr` containers.
 
+**A callee that gives a container a new array** (`ElementMoves`). With `--lenient-init` a pointer to an element ends at a call of a
+member that may move the elements (`MOVES_ELEMENTS`: `push_back`, `insert`, `reserve`, `assign`, `clear` and the like of a `vector` or
+a `std::string`), and until now only where the function itself made that call: `void grow(std::vector<int> &v) { v.push_back(0); }`
+followed by a read through a pointer taken before `grow(v)` was built without a word, and so was a callee that copies a vector and then
+does `clear()` and `shrink_to_fit()` on it. Now the parameters of a function of the program whose containers it may do that to are found
+over the bodies in the module, as for `TakesBuffer` and with its map from a callee's arguments to the caller's parameters: a parameter
+that is the container, or that the container is loaded or reached through (a class with a vector member). A call that hands a local
+at such a parameter ends the pointers into that local's containers, as the member itself would; a pointer that is not used again, or
+is taken again, is no error, as before. The bodies of `vector` and `std::string` members are not read (they are judged by name), and
+the rule about `reserve` and `pop_back` holds on both sides: a body that calls one of them is taken to push without a move, and so
+is a caller that does. A name that reaches more than 3000 bodies has no answer and its callers are not told.
+`tests/borrowck/cases/regrow_bad.cpp` (five callers, each reported) and `regrow_ok.cpp` (a callee that writes elements, reads, grows
+another vector; a pointer taken again or not used). The fact is in the key of a kept result, next to `TakesBuffer`'s.
+
 ### What a vector's elements point to
 
 `tests/borrowck/cases/element_target_bad.cpp` and `element_target_ok.cpp`; with `--heap-use`, so in the gate only.

@@ -174,6 +174,17 @@ else bad "vector_ok.cpp did not build and run"; cat "$tmp/err"; fi
 if $nfcxx -fborrowck "$cases/vector_invalidate.cpp" -o "$tmp/vinv" 2>"$tmp/err"; then bad "an invalidated element pointer was built"
 elif grep -q 'loan-conflict: xs' "$tmp/err"; then ok "an element pointer used after push_back fails the build"
 else bad "vector_invalidate.cpp: no diagnostic"; cat "$tmp/err"; fi
+# 14b. The same where a function of the program does the push_back (ElementMoves; docs/notes/pathb-borrowck.md, "A callee that
+#      gives a container a new array"): each caller of regrow_bad.cpp is reported, and none of regrow_ok.cpp, which runs.
+if $nfcxx -fborrowck "$cases/regrow_bad.cpp" -o "$tmp/regrow" 2>"$tmp/err"; then bad "a pointer used after a callee's push_back was built"
+else
+  for want in '_Z6directi: loan-conflict: v ' '_Z6nestedi: loan-conflict: v ' '_Z6memberi: loan-conflict: b ' '_Z4texti: loan-conflict: s ' '_Z6secondi: loan-conflict: v '; do
+    grep -q "^$want" "$tmp/err" && ok "regrow_bad.cpp: ${want%%:*}" || { bad "regrow_bad.cpp: no $want"; cat "$tmp/err"; }
+  done
+fi
+if $nfcxx -fborrowck "$cases/regrow_ok.cpp" -o "$tmp/regrow_ok" 2>"$tmp/err" && "$tmp/regrow_ok"; then
+  if grep -q 'borrow check' "$tmp/err"; then bad "regrow_ok.cpp: a note or an error"; cat "$tmp/err"; else ok "regrow_ok.cpp is checked in full and runs"; fi
+else bad "regrow_ok.cpp did not build and run"; cat "$tmp/err"; fi
 
 # 15. std::map, std::set and std::runtime_error through scripts/pathb-stdlib.effects; a pointer to a mapped value used
 #     after clear() (which frees the node) fails the build.
@@ -371,6 +382,25 @@ for round in cold kept; do
     NFCXX_BORROWCK_CACHE=$takes $nfcxx -fborrowck -c "$tmp/$name.cpp" -o "$tmp/take.o" 2>"$tmp/err" || true
     if cmp -s "$tmp/$name.plain" "$tmp/err"; then ok "cache ($round): $name is judged by what its own callee moves"
     else bad "cache ($round): $name got another program's answer"; diff "$tmp/$name.plain" "$tmp/err"; fi
+  done
+done
+
+# And whether a callee gives a container a new array (ElementMoves) is no part of its summary either.
+regrows="$tmp/regrows"
+fill='#include <vector>\n__attribute__((noinline)) void fill(std::vector<int> &v, int n) { if (n > 100) throw 1; %s }\nint caller(int n) { std::vector<int> v(3, n); int *q = v.data(); fill(v, n); return *q; }\n'
+printf "$fill" 'v.push_back(n);' > "$tmp/fill_push.cpp"
+printf "$fill" 'v.back() = n;' > "$tmp/fill_set.cpp"
+for name in fill_push fill_set; do NFCXX_BORROWCK_CACHE=0 $nfcxx -fborrowck -c "$tmp/$name.cpp" -o "$tmp/fill.o" 2>"$tmp/$name.plain" || true; done
+grep -q 'loan-conflict: v' "$tmp/fill_push.plain" && ! grep -q 'borrow check' "$tmp/fill_set.plain" && ok "cache: the two callees differ with nothing kept" \
+  || { bad "cache: fill_push and fill_set"; cat "$tmp/fill_push.plain" "$tmp/fill_set.plain"; }
+for order in "fill_set fill_push" "fill_push fill_set"; do
+  rm -rf "$regrows"
+  for round in cold kept; do
+    for name in $order; do
+      NFCXX_BORROWCK_CACHE=$regrows $nfcxx -fborrowck -c "$tmp/$name.cpp" -o "$tmp/fill.o" 2>"$tmp/err" || true
+      if cmp -s "$tmp/$name.plain" "$tmp/err"; then ok "cache ($round, $order): $name is judged by what its own callee does to the vector"
+      else bad "cache ($round, $order): $name got another program's answer"; diff "$tmp/$name.plain" "$tmp/err"; fi
+    done
   done
 done
 
