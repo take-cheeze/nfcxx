@@ -663,7 +663,8 @@ bool run_token_checks(const SourceBuffer &buf, bool is_cpp, bool is_cuda,
   }
   any |= filter.is_enabled("readability-identifier-length") ||
          filter.is_enabled("modernize-use-trailing-return-type") ||
-         filter.is_enabled("bugprone-switch-missing-default-case") || filter.is_enabled("bugprone-sizeof-expression");
+         filter.is_enabled("bugprone-switch-missing-default-case") || filter.is_enabled("bugprone-sizeof-expression") ||
+         filter.is_enabled("cert-arr39-c");
   any |= token_fallback(filter);
   if (!any) return false;
   /* The language level decides which token checks apply. */

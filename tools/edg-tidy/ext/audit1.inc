@@ -1393,7 +1393,7 @@ static void unused_result(an_expr_node_ptr e) {
 /* ---- sizes scaled twice by pointer arithmetic ---- */
 
 /* `sizeof`, `alignof` or `offsetof` in the operand written after the operator. */
-static const char *scaled_by(const a_source_position &op) {
+static const char *scaled_by(const a_source_position &op, const char *check = "bugprone-sizeof-expression") {
   size_t i = offset_of(&op);
   if (i == std::string::npos) return NULL;
   while (i < g_text.size() && strchr("+-=/", g_text[i]) != NULL) ++i;
@@ -1405,7 +1405,13 @@ static const char *scaled_by(const a_source_position &op) {
     if (g_text[j] == ',' && depth == 0) break;
   }
   const std::string text = g_text.substr(i, j - i);
-  if (text.find('/') != std::string::npos) return NULL;
+  /* A parenthesized offset is its own; a quotient counts only with the option. */
+  const size_t first = text.find_first_not_of(" \t\n"), last = text.find_last_not_of(" \t\n");
+  if (first != std::string::npos && text[first] == '(' && text[last] == ')' && text.find('/') != std::string::npos) return NULL;
+  if (text.find('/') != std::string::npos &&
+      !edg_tidy_option_bool(check, "WarnOnOffsetDividedBySizeOf", TRUE)) {
+    return NULL;
+  }
   if (text.find("offsetof") != std::string::npos) return "offsetof";
   if (text.find("sizeof") != std::string::npos) return "sizeof";
   if (text.find("alignof") != std::string::npos) return "alignof";
@@ -1422,8 +1428,11 @@ static void scaled_twice(an_expr_node_ptr e) {
     case eok_psubtract_assign: op = "-="; break;
     case eok_divide: {
       an_expr_node_ptr l = condition_of(operands(e));
-      while (l != NULL && (is_op(l, eok_parens) || explicit_cast(l))) l = condition_of(operands(l));
-      if (l != NULL && is_op(l, eok_pdiff) && scaled_by(e->position) != NULL) {
+      while (l != NULL && is_op(l, eok_parens)) l = condition_of(operands(l));
+      a_type_ptr of = l != NULL && is_op(l, eok_pdiff) && operands(l) != NULL ? bp::pointee(operands(l)->type) : NULL;
+      an_expr_node_ptr by = operands(e) != NULL ? operands(e)->next : NULL;
+      a_type_ptr measured = by != NULL && bp::as_sizeof(by) != NULL ? bp::sizeof_type(bp::as_sizeof(by)) : NULL;
+      if (of != NULL && (measured == NULL || measured->size == skip(of)->size) && scaled_by(e->position) != NULL) {
         a_source_position at = e->position;
         const size_t from = offset_of(&at);
         const size_t word = from == std::string::npos ? from : g_text.find(scaled_by(e->position), from);
@@ -1443,6 +1452,7 @@ static void scaled_twice(an_expr_node_ptr e) {
   const an_integer_kind k = skip(pt)->kind == tk_integer ? skip(pt)->variant.integer.int_kind : ik_int;
   if (skip(pt)->kind == tk_integer && (k == ik_char || k == ik_signed_char || k == ik_unsigned_char)) return;
   for (const char *check : {"bugprone-sizeof-expression", "cert-arr39-c"}) {
+    if (scaled_by(e->position, check) == NULL) continue;
     report(&e->position, check,
            std::string("suspicious usage of '") + what + "(...)' in pointer arithmetic; this scaled value will be " +
                "scaled again by the '" + op + "' operator");

@@ -161,3 +161,426 @@ options4_case "mlp.c bugprone-multi-level-implicit-pointer-conversion " bugprone
 XEOF
 options4_case "mlp.c bugprone-multi-level-implicit-pointer-conversion EnableInC: 'false'" bugprone-multi-level-implicit-pointer-conversion mlp.c "-std=c11" '{CheckOptions: {bugprone-multi-level-implicit-pointer-conversion.EnableInC: "false"}}' <<'XEOF'
 XEOF
+cat > "$TMP/options4/so.cc" <<'XEOF'
+#include <cstddef>
+#define KK 10
+struct S { int a[4]; void f() { (void)sizeof(this); } };
+int g(); short h(); enum E { EA };
+const char *cp = "x"; char arr[10]; int iarr[10]; S s; S *sp = &s; S **spp = &sp; int *ip;
+struct Q { S *m; int *n; } q;
+void use(size_t, ...);
+void f(int x) {
+  use(sizeof(KK));
+  use(sizeof(10 + 2));
+  use(sizeof(g()));
+  use(sizeof(x));
+  use(sizeof(x + 1));
+  use(sizeof(EA));
+  use(sizeof(ip));
+  use(sizeof(sp));
+  use(sizeof(spp));
+  use(sizeof(*spp));
+  use(sizeof(&s));
+  use(sizeof(cp));
+  use(sizeof(char *));
+  use(sizeof(S *));
+  use(sizeof(int *));
+  use(sizeof(q.m));
+  use(sizeof(q.n));
+  use(sizeof(iarr + 0));
+  use(sizeof(&iarr));
+  if (sizeof(x) < 10) {}
+  if (10 > sizeof(S)) {}
+  if (sizeof(x) < 0x80000) {}
+  if (sizeof(x) == 0) {}
+  for (size_t i = 0; i < sizeof(x); ++i) {}
+  for (size_t i = 0; i < sizeof(iarr) / sizeof(int); ++i) {}
+  while (x < sizeof(int)) {}
+  int *p = iarr;
+  p += sizeof(int);
+  (void)(p + 10 * sizeof(int));
+  (void)((p - iarr) / sizeof(int));
+  (void)(offsetof(S, a) / sizeof(int));
+  (void)(p + offsetof(S, a));
+  use(sizeof(int) * sizeof(int));
+  use(sizeof(sizeof(int)));
+}
+XEOF
+options4_case "so.cc bugprone-sizeof-expression " bugprone-sizeof-expression so.cc "-std=c++17" '{CheckOptions: {}}' <<'XEOF'
+10:7: suspicious usage of 'sizeof(K)'; did you mean 'K'? [bugprone-sizeof-expression]
+16:7: suspicious usage of 'sizeof()' on an expression of pointer type [bugprone-sizeof-expression]
+19:7: suspicious usage of 'sizeof()' on an expression of pointer type [bugprone-sizeof-expression]
+20:7: suspicious usage of 'sizeof(char*)'; do you mean 'strlen'? [bugprone-sizeof-expression]
+24:7: suspicious usage of 'sizeof()' on an expression of pointer type [bugprone-sizeof-expression]
+26:7: suspicious usage of 'sizeof()' on an expression of pointer type [bugprone-sizeof-expression]
+27:7: suspicious usage of 'sizeof()' on an expression of pointer type [bugprone-sizeof-expression]
+36:5: suspicious usage of 'sizeof(...)' in pointer arithmetic; this scaled value will be scaled again by the '+=' operator [bugprone-sizeof-expression]
+37:12: suspicious usage of 'sizeof(...)' in pointer arithmetic; this scaled value will be scaled again by the '+' operator [bugprone-sizeof-expression]
+38:23: suspicious usage of 'sizeof(...)' in pointer arithmetic [bugprone-sizeof-expression]
+3:39: suspicious usage of 'sizeof(this)'; did you mean 'sizeof(*this)' [bugprone-sizeof-expression]
+40:12: suspicious usage of 'offsetof(...)' in pointer arithmetic; this scaled value will be scaled again by the '+' operator [bugprone-sizeof-expression]
+41:19: suspicious 'sizeof' by 'sizeof' multiplication [bugprone-sizeof-expression]
+42:7: suspicious usage of 'sizeof(sizeof(...))' [bugprone-sizeof-expression]
+9:7: suspicious usage of 'sizeof(K)'; did you mean 'K'? [bugprone-sizeof-expression]
+XEOF
+cat > "$TMP/options4/so2.cc" <<'XEOF'
+#include <cstddef>
+void use(size_t, ...);
+struct S { int a; }; S sarr[4];
+template <class T> void t() { use(sizeof(T)); }
+void f(int x, int *a, int *b, char *c, char *d, S *p1, S *p2) {
+  use((a - b) / sizeof(int));
+  use((a - b) / sizeof(*a));
+  use((c - d) / sizeof(char));
+  use((p1 - p2) / sizeof(S));
+  use((a - b) * sizeof(int));
+  if (sizeof(x) < 0) {}
+  if (0 < sizeof(x)) {}
+  if (sizeof(x) < 0x100000) {}
+  if (sizeof(x) >= 100000000) {}
+  for (size_t i = 0; sizeof(x) < 4; ++i) {}
+  for (int i = 0; i < (int)sizeof(x); i += sizeof(x)) {}
+  for (; x < sizeof(sarr) / sizeof(S);) {}
+  while (sizeof(x)) { break; }
+  do {} while (x < sizeof(x));
+  for (int i = 0; sizeof(int) + i < 10; ++i) {}
+  if (x > 0 && sizeof(x) == 0) {}
+}
+XEOF
+options4_case "so2.cc bugprone-sizeof-expression " bugprone-sizeof-expression so2.cc "-std=c++17" '{CheckOptions: {}}' <<'XEOF'
+11:17: suspicious comparison of 'sizeof(expr)' to a constant [bugprone-sizeof-expression]
+12:9: suspicious comparison of 'sizeof(expr)' to a constant [bugprone-sizeof-expression]
+13:17: suspicious comparison of 'sizeof(expr)' to a constant [bugprone-sizeof-expression]
+14:17: suspicious comparison of 'sizeof(expr)' to a constant [bugprone-sizeof-expression]
+6:17: suspicious usage of 'sizeof(...)' in pointer arithmetic [bugprone-sizeof-expression]
+7:17: suspicious usage of 'sizeof(...)' in pointer arithmetic [bugprone-sizeof-expression]
+8:17: suspicious usage of 'sizeof(...)' in pointer arithmetic [bugprone-sizeof-expression]
+9:19: suspicious usage of 'sizeof(...)' in pointer arithmetic [bugprone-sizeof-expression]
+XEOF
+cat > "$TMP/options4/so3.cc" <<'XEOF'
+#include <cstddef>
+void use(size_t, ...);
+struct S { int a, b; char c[20]; }; S sarr[4];
+int arr[10]; char carr[10]; short sh[3]; int *ip; long n;
+void f(int x, int *p, char *c) {
+  for (int i = 0; i < sizeof(arr); ++i) {}
+  for (int i = 0; i < sizeof(carr); ++i) {}
+  for (int i = 0; i < 2 * sizeof(arr); ++i) {}
+  for (int *q = p; q < arr + sizeof(arr); ++q) {}
+  int i = 0; while (i < sizeof(arr)) ++i;
+  do {} while (i < sizeof(sarr));
+  if (i < sizeof(arr)) {}
+  for (int i = 0; arr[i] < sizeof(arr); ++i) {}
+  for (int i = 0; i < 10; i += sizeof(arr)) {}
+  use(sizeof(arr) / sizeof(short));
+  use(sizeof(arr) / sizeof(arr[0]));
+  use(sizeof(S) / sizeof(S));
+  use(sizeof(arr) / sizeof(sarr));
+  use(sizeof(ip) / sizeof(*ip));
+  use(sizeof(ip) / sizeof(char *));
+  use(sizeof(int) / sizeof(long));
+  use(sizeof(arr) / sizeof(char));
+  use(sizeof(S) / sizeof(int));
+  use(sizeof(carr) / sizeof(int));
+  use(sizeof(x, arr));
+  use(offsetof(S, c) / sizeof(int));
+  use((size_t)(p - arr) / sizeof(int));
+  use((long)sizeof(arr) / n);
+  use((c - (char *)p) / sizeof(int));
+  use(p + sizeof(S) / 2 - p);
+}
+XEOF
+options4_case "so3.cc bugprone-sizeof-expression " bugprone-sizeof-expression so3.cc "-std=c++17" '{CheckOptions: {}}' <<'XEOF'
+10:25: suspicious usage of 'sizeof' in the loop [bugprone-sizeof-expression]
+11:20: suspicious usage of 'sizeof' in the loop [bugprone-sizeof-expression]
+13:28: suspicious usage of 'sizeof' in the loop [bugprone-sizeof-expression]
+17:17: suspicious usage of 'sizeof(...)/sizeof(...)'; both expressions have the same type [bugprone-sizeof-expression]
+18:19: suspicious usage of 'sizeof(...)/sizeof(...)'; numerator is not a multiple of denominator [bugprone-sizeof-expression]
+19:18: suspicious usage of 'sizeof(...)/sizeof(...)'; size of pointer is divided by size of pointed type [bugprone-sizeof-expression]
+20:18: suspicious usage of 'sizeof(...)/sizeof(...)'; both expressions have pointer types [bugprone-sizeof-expression]
+21:19: suspicious usage of 'sizeof(...)/sizeof(...)'; numerator is not a multiple of denominator [bugprone-sizeof-expression]
+24:20: suspicious usage of 'sizeof(...)/sizeof(...)'; numerator is not a multiple of denominator [bugprone-sizeof-expression]
+25:15: suspicious usage of 'sizeof(..., ...)' [bugprone-sizeof-expression]
+25:7: suspicious usage of 'sizeof()' on an expression of pointer type [bugprone-sizeof-expression]
+30:9: suspicious usage of 'sizeof(...)' in pointer arithmetic; this scaled value will be scaled again by the '+' operator [bugprone-sizeof-expression]
+6:23: suspicious usage of 'sizeof' in the loop [bugprone-sizeof-expression]
+9:28: suspicious usage of 'sizeof(...)' in pointer arithmetic; this scaled value will be scaled again by the '+' operator [bugprone-sizeof-expression]
+XEOF
+cat > "$TMP/options4/so4.cc" <<'XEOF'
+#include <cstddef>
+struct S { int a[4]; };
+void f(S *p, int *q, size_t n, char *c) {
+  (void)(p + n / sizeof(S));
+  (void)(p + sizeof(S) / 2);
+  (void)(q + (n / sizeof(int)));
+  q += n / sizeof(*q);
+  (void)(p + sizeof(S) / n + 1);
+  (void)(p + n * sizeof(S));
+  (void)(p + offsetof(S, a) / 4);
+  (void)(c + n / sizeof(int));
+}
+XEOF
+options4_case "so4.cc bugprone-sizeof-expression " bugprone-sizeof-expression so4.cc "-std=c++17" '{CheckOptions: {}}' <<'XEOF'
+10:12: suspicious usage of 'offsetof(...)' in pointer arithmetic; this scaled value will be scaled again by the '+' operator [bugprone-sizeof-expression]
+4:12: suspicious usage of 'sizeof(...)' in pointer arithmetic; this scaled value will be scaled again by the '+' operator [bugprone-sizeof-expression]
+5:12: suspicious usage of 'sizeof(...)' in pointer arithmetic; this scaled value will be scaled again by the '+' operator [bugprone-sizeof-expression]
+7:5: suspicious usage of 'sizeof(...)' in pointer arithmetic; this scaled value will be scaled again by the '+=' operator [bugprone-sizeof-expression]
+8:12: suspicious usage of 'sizeof(...)' in pointer arithmetic; this scaled value will be scaled again by the '+' operator [bugprone-sizeof-expression]
+9:12: suspicious usage of 'sizeof(...)' in pointer arithmetic; this scaled value will be scaled again by the '+' operator [bugprone-sizeof-expression]
+XEOF
+options4_case "so4.cc bugprone-sizeof-expression WarnOnOffsetDividedBySizeOf: 'false'" bugprone-sizeof-expression so4.cc "-std=c++17" '{CheckOptions: {bugprone-sizeof-expression.WarnOnOffsetDividedBySizeOf: "false"}}' <<'XEOF'
+9:12: suspicious usage of 'sizeof(...)' in pointer arithmetic; this scaled value will be scaled again by the '+' operator [bugprone-sizeof-expression]
+XEOF
+options4_case "so.cc bugprone-sizeof-expression WarnOnSizeOfConstant: 'false'" bugprone-sizeof-expression so.cc "-std=c++17" '{CheckOptions: {bugprone-sizeof-expression.WarnOnSizeOfConstant: "false"}}' <<'XEOF'
+16:7: suspicious usage of 'sizeof()' on an expression of pointer type [bugprone-sizeof-expression]
+19:7: suspicious usage of 'sizeof()' on an expression of pointer type [bugprone-sizeof-expression]
+20:7: suspicious usage of 'sizeof(char*)'; do you mean 'strlen'? [bugprone-sizeof-expression]
+24:7: suspicious usage of 'sizeof()' on an expression of pointer type [bugprone-sizeof-expression]
+26:7: suspicious usage of 'sizeof()' on an expression of pointer type [bugprone-sizeof-expression]
+27:7: suspicious usage of 'sizeof()' on an expression of pointer type [bugprone-sizeof-expression]
+36:5: suspicious usage of 'sizeof(...)' in pointer arithmetic; this scaled value will be scaled again by the '+=' operator [bugprone-sizeof-expression]
+37:12: suspicious usage of 'sizeof(...)' in pointer arithmetic; this scaled value will be scaled again by the '+' operator [bugprone-sizeof-expression]
+38:23: suspicious usage of 'sizeof(...)' in pointer arithmetic [bugprone-sizeof-expression]
+3:39: suspicious usage of 'sizeof(this)'; did you mean 'sizeof(*this)' [bugprone-sizeof-expression]
+40:12: suspicious usage of 'offsetof(...)' in pointer arithmetic; this scaled value will be scaled again by the '+' operator [bugprone-sizeof-expression]
+41:19: suspicious 'sizeof' by 'sizeof' multiplication [bugprone-sizeof-expression]
+42:7: suspicious usage of 'sizeof(sizeof(...))' [bugprone-sizeof-expression]
+XEOF
+options4_case "so.cc bugprone-sizeof-expression WarnOnSizeOfIntegerExpression: 'true'" bugprone-sizeof-expression so.cc "-std=c++17" '{CheckOptions: {bugprone-sizeof-expression.WarnOnSizeOfIntegerExpression: "true"}}' <<'XEOF'
+10:7: suspicious usage of 'sizeof(K)'; did you mean 'K'? [bugprone-sizeof-expression]
+11:7: suspicious usage of 'sizeof()' on an expression of integer type [bugprone-sizeof-expression]
+16:7: suspicious usage of 'sizeof()' on an expression of pointer type [bugprone-sizeof-expression]
+19:7: suspicious usage of 'sizeof()' on an expression of pointer type [bugprone-sizeof-expression]
+20:7: suspicious usage of 'sizeof(char*)'; do you mean 'strlen'? [bugprone-sizeof-expression]
+24:7: suspicious usage of 'sizeof()' on an expression of pointer type [bugprone-sizeof-expression]
+26:7: suspicious usage of 'sizeof()' on an expression of pointer type [bugprone-sizeof-expression]
+27:7: suspicious usage of 'sizeof()' on an expression of pointer type [bugprone-sizeof-expression]
+36:5: suspicious usage of 'sizeof(...)' in pointer arithmetic; this scaled value will be scaled again by the '+=' operator [bugprone-sizeof-expression]
+37:12: suspicious usage of 'sizeof(...)' in pointer arithmetic; this scaled value will be scaled again by the '+' operator [bugprone-sizeof-expression]
+38:23: suspicious usage of 'sizeof(...)' in pointer arithmetic [bugprone-sizeof-expression]
+3:39: suspicious usage of 'sizeof(this)'; did you mean 'sizeof(*this)' [bugprone-sizeof-expression]
+40:12: suspicious usage of 'offsetof(...)' in pointer arithmetic; this scaled value will be scaled again by the '+' operator [bugprone-sizeof-expression]
+41:19: suspicious 'sizeof' by 'sizeof' multiplication [bugprone-sizeof-expression]
+42:7: suspicious usage of 'sizeof(sizeof(...))' [bugprone-sizeof-expression]
+9:7: suspicious usage of 'sizeof(K)'; did you mean 'K'? [bugprone-sizeof-expression]
+XEOF
+options4_case "so.cc bugprone-sizeof-expression WarnOnSizeOfThis: 'false'" bugprone-sizeof-expression so.cc "-std=c++17" '{CheckOptions: {bugprone-sizeof-expression.WarnOnSizeOfThis: "false"}}' <<'XEOF'
+10:7: suspicious usage of 'sizeof(K)'; did you mean 'K'? [bugprone-sizeof-expression]
+16:7: suspicious usage of 'sizeof()' on an expression of pointer type [bugprone-sizeof-expression]
+19:7: suspicious usage of 'sizeof()' on an expression of pointer type [bugprone-sizeof-expression]
+20:7: suspicious usage of 'sizeof(char*)'; do you mean 'strlen'? [bugprone-sizeof-expression]
+24:7: suspicious usage of 'sizeof()' on an expression of pointer type [bugprone-sizeof-expression]
+26:7: suspicious usage of 'sizeof()' on an expression of pointer type [bugprone-sizeof-expression]
+27:7: suspicious usage of 'sizeof()' on an expression of pointer type [bugprone-sizeof-expression]
+36:5: suspicious usage of 'sizeof(...)' in pointer arithmetic; this scaled value will be scaled again by the '+=' operator [bugprone-sizeof-expression]
+37:12: suspicious usage of 'sizeof(...)' in pointer arithmetic; this scaled value will be scaled again by the '+' operator [bugprone-sizeof-expression]
+38:23: suspicious usage of 'sizeof(...)' in pointer arithmetic [bugprone-sizeof-expression]
+40:12: suspicious usage of 'offsetof(...)' in pointer arithmetic; this scaled value will be scaled again by the '+' operator [bugprone-sizeof-expression]
+41:19: suspicious 'sizeof' by 'sizeof' multiplication [bugprone-sizeof-expression]
+42:7: suspicious usage of 'sizeof(sizeof(...))' [bugprone-sizeof-expression]
+9:7: suspicious usage of 'sizeof(K)'; did you mean 'K'? [bugprone-sizeof-expression]
+XEOF
+options4_case "so2.cc bugprone-sizeof-expression WarnOnSizeOfCompareToConstant: 'false'" bugprone-sizeof-expression so2.cc "-std=c++17" '{CheckOptions: {bugprone-sizeof-expression.WarnOnSizeOfCompareToConstant: "false"}}' <<'XEOF'
+6:17: suspicious usage of 'sizeof(...)' in pointer arithmetic [bugprone-sizeof-expression]
+7:17: suspicious usage of 'sizeof(...)' in pointer arithmetic [bugprone-sizeof-expression]
+8:17: suspicious usage of 'sizeof(...)' in pointer arithmetic [bugprone-sizeof-expression]
+9:19: suspicious usage of 'sizeof(...)' in pointer arithmetic [bugprone-sizeof-expression]
+XEOF
+options4_case "so3.cc bugprone-sizeof-expression WarnOnSizeOfInLoopTermination: 'false'" bugprone-sizeof-expression so3.cc "-std=c++17" '{CheckOptions: {bugprone-sizeof-expression.WarnOnSizeOfInLoopTermination: "false"}}' <<'XEOF'
+17:17: suspicious usage of 'sizeof(...)/sizeof(...)'; both expressions have the same type [bugprone-sizeof-expression]
+18:19: suspicious usage of 'sizeof(...)/sizeof(...)'; numerator is not a multiple of denominator [bugprone-sizeof-expression]
+19:18: suspicious usage of 'sizeof(...)/sizeof(...)'; size of pointer is divided by size of pointed type [bugprone-sizeof-expression]
+20:18: suspicious usage of 'sizeof(...)/sizeof(...)'; both expressions have pointer types [bugprone-sizeof-expression]
+21:19: suspicious usage of 'sizeof(...)/sizeof(...)'; numerator is not a multiple of denominator [bugprone-sizeof-expression]
+24:20: suspicious usage of 'sizeof(...)/sizeof(...)'; numerator is not a multiple of denominator [bugprone-sizeof-expression]
+25:15: suspicious usage of 'sizeof(..., ...)' [bugprone-sizeof-expression]
+25:7: suspicious usage of 'sizeof()' on an expression of pointer type [bugprone-sizeof-expression]
+30:9: suspicious usage of 'sizeof(...)' in pointer arithmetic; this scaled value will be scaled again by the '+' operator [bugprone-sizeof-expression]
+9:28: suspicious usage of 'sizeof(...)' in pointer arithmetic; this scaled value will be scaled again by the '+' operator [bugprone-sizeof-expression]
+XEOF
+options4_case "so.cc bugprone-sizeof-expression WarnOnSizeOfPointerToAggregate: 'false'" bugprone-sizeof-expression so.cc "-std=c++17" '{CheckOptions: {bugprone-sizeof-expression.WarnOnSizeOfPointerToAggregate: "false"}}' <<'XEOF'
+10:7: suspicious usage of 'sizeof(K)'; did you mean 'K'? [bugprone-sizeof-expression]
+20:7: suspicious usage of 'sizeof(char*)'; do you mean 'strlen'? [bugprone-sizeof-expression]
+36:5: suspicious usage of 'sizeof(...)' in pointer arithmetic; this scaled value will be scaled again by the '+=' operator [bugprone-sizeof-expression]
+37:12: suspicious usage of 'sizeof(...)' in pointer arithmetic; this scaled value will be scaled again by the '+' operator [bugprone-sizeof-expression]
+38:23: suspicious usage of 'sizeof(...)' in pointer arithmetic [bugprone-sizeof-expression]
+3:39: suspicious usage of 'sizeof(this)'; did you mean 'sizeof(*this)' [bugprone-sizeof-expression]
+40:12: suspicious usage of 'offsetof(...)' in pointer arithmetic; this scaled value will be scaled again by the '+' operator [bugprone-sizeof-expression]
+41:19: suspicious 'sizeof' by 'sizeof' multiplication [bugprone-sizeof-expression]
+42:7: suspicious usage of 'sizeof(sizeof(...))' [bugprone-sizeof-expression]
+9:7: suspicious usage of 'sizeof(K)'; did you mean 'K'? [bugprone-sizeof-expression]
+XEOF
+options4_case "so3.cc bugprone-sizeof-expression WarnOnSizeOfPointer: 'true'" bugprone-sizeof-expression so3.cc "-std=c++17" '{CheckOptions: {bugprone-sizeof-expression.WarnOnSizeOfPointer: "true"}}' <<'XEOF'
+10:25: suspicious usage of 'sizeof' in the loop [bugprone-sizeof-expression]
+11:20: suspicious usage of 'sizeof' in the loop [bugprone-sizeof-expression]
+13:28: suspicious usage of 'sizeof' in the loop [bugprone-sizeof-expression]
+17:17: suspicious usage of 'sizeof(...)/sizeof(...)'; both expressions have the same type [bugprone-sizeof-expression]
+18:19: suspicious usage of 'sizeof(...)/sizeof(...)'; numerator is not a multiple of denominator [bugprone-sizeof-expression]
+19:7: suspicious usage of 'sizeof()' on an expression of pointer type [bugprone-sizeof-expression]
+20:7: suspicious usage of 'sizeof()' on an expression of pointer type [bugprone-sizeof-expression]
+21:19: suspicious usage of 'sizeof(...)/sizeof(...)'; numerator is not a multiple of denominator [bugprone-sizeof-expression]
+24:20: suspicious usage of 'sizeof(...)/sizeof(...)'; numerator is not a multiple of denominator [bugprone-sizeof-expression]
+25:15: suspicious usage of 'sizeof(..., ...)' [bugprone-sizeof-expression]
+30:9: suspicious usage of 'sizeof(...)' in pointer arithmetic; this scaled value will be scaled again by the '+' operator [bugprone-sizeof-expression]
+6:23: suspicious usage of 'sizeof' in the loop [bugprone-sizeof-expression]
+9:28: suspicious usage of 'sizeof(...)' in pointer arithmetic; this scaled value will be scaled again by the '+' operator [bugprone-sizeof-expression]
+XEOF
+options4_case "so.cc bugprone-sizeof-expression WarnOnSizeOfPointer: 'true'" bugprone-sizeof-expression so.cc "-std=c++17" '{CheckOptions: {bugprone-sizeof-expression.WarnOnSizeOfPointer: "true"}}' <<'XEOF'
+10:7: suspicious usage of 'sizeof(K)'; did you mean 'K'? [bugprone-sizeof-expression]
+15:7: suspicious usage of 'sizeof()' on an expression of pointer type [bugprone-sizeof-expression]
+16:7: suspicious usage of 'sizeof()' on an expression of pointer type [bugprone-sizeof-expression]
+17:7: suspicious usage of 'sizeof()' on an expression of pointer type [bugprone-sizeof-expression]
+19:7: suspicious usage of 'sizeof()' on an expression of pointer type [bugprone-sizeof-expression]
+20:7: suspicious usage of 'sizeof(char*)'; do you mean 'strlen'? [bugprone-sizeof-expression]
+24:7: suspicious usage of 'sizeof()' on an expression of pointer type [bugprone-sizeof-expression]
+25:7: suspicious usage of 'sizeof()' on an expression of pointer type [bugprone-sizeof-expression]
+26:7: suspicious usage of 'sizeof()' on an expression of pointer type [bugprone-sizeof-expression]
+27:7: suspicious usage of 'sizeof()' on an expression of pointer type [bugprone-sizeof-expression]
+36:5: suspicious usage of 'sizeof(...)' in pointer arithmetic; this scaled value will be scaled again by the '+=' operator [bugprone-sizeof-expression]
+37:12: suspicious usage of 'sizeof(...)' in pointer arithmetic; this scaled value will be scaled again by the '+' operator [bugprone-sizeof-expression]
+38:23: suspicious usage of 'sizeof(...)' in pointer arithmetic [bugprone-sizeof-expression]
+3:39: suspicious usage of 'sizeof(this)'; did you mean 'sizeof(*this)' [bugprone-sizeof-expression]
+40:12: suspicious usage of 'offsetof(...)' in pointer arithmetic; this scaled value will be scaled again by the '+' operator [bugprone-sizeof-expression]
+41:19: suspicious 'sizeof' by 'sizeof' multiplication [bugprone-sizeof-expression]
+42:7: suspicious usage of 'sizeof(sizeof(...))' [bugprone-sizeof-expression]
+9:7: suspicious usage of 'sizeof(K)'; did you mean 'K'? [bugprone-sizeof-expression]
+XEOF
+options4_case "so.cc cert-arr39-c " cert-arr39-c so.cc "-std=c++17" '{CheckOptions: {}}' <<'XEOF'
+20:7: suspicious usage of 'sizeof(char*)'; do you mean 'strlen'? [cert-arr39-c]
+36:5: suspicious usage of 'sizeof(...)' in pointer arithmetic; this scaled value will be scaled again by the '+=' operator [cert-arr39-c]
+37:12: suspicious usage of 'sizeof(...)' in pointer arithmetic; this scaled value will be scaled again by the '+' operator [cert-arr39-c]
+38:23: suspicious usage of 'sizeof(...)' in pointer arithmetic [cert-arr39-c]
+40:12: suspicious usage of 'offsetof(...)' in pointer arithmetic; this scaled value will be scaled again by the '+' operator [cert-arr39-c]
+41:19: suspicious 'sizeof' by 'sizeof' multiplication [cert-arr39-c]
+42:7: suspicious usage of 'sizeof(sizeof(...))' [cert-arr39-c]
+XEOF
+options4_case "so2.cc cert-arr39-c " cert-arr39-c so2.cc "-std=c++17" '{CheckOptions: {}}' <<'XEOF'
+6:17: suspicious usage of 'sizeof(...)' in pointer arithmetic [cert-arr39-c]
+7:17: suspicious usage of 'sizeof(...)' in pointer arithmetic [cert-arr39-c]
+8:17: suspicious usage of 'sizeof(...)' in pointer arithmetic [cert-arr39-c]
+9:19: suspicious usage of 'sizeof(...)' in pointer arithmetic [cert-arr39-c]
+XEOF
+options4_case "so3.cc cert-arr39-c " cert-arr39-c so3.cc "-std=c++17" '{CheckOptions: {}}' <<'XEOF'
+10:25: suspicious usage of 'sizeof' in the loop [cert-arr39-c]
+11:20: suspicious usage of 'sizeof' in the loop [cert-arr39-c]
+13:28: suspicious usage of 'sizeof' in the loop [cert-arr39-c]
+17:17: suspicious usage of 'sizeof(...)/sizeof(...)'; both expressions have the same type [cert-arr39-c]
+18:19: suspicious usage of 'sizeof(...)/sizeof(...)'; numerator is not a multiple of denominator [cert-arr39-c]
+19:18: suspicious usage of 'sizeof(...)/sizeof(...)'; size of pointer is divided by size of pointed type [cert-arr39-c]
+20:18: suspicious usage of 'sizeof(...)/sizeof(...)'; both expressions have pointer types [cert-arr39-c]
+21:19: suspicious usage of 'sizeof(...)/sizeof(...)'; numerator is not a multiple of denominator [cert-arr39-c]
+24:20: suspicious usage of 'sizeof(...)/sizeof(...)'; numerator is not a multiple of denominator [cert-arr39-c]
+25:15: suspicious usage of 'sizeof(..., ...)' [cert-arr39-c]
+30:9: suspicious usage of 'sizeof(...)' in pointer arithmetic; this scaled value will be scaled again by the '+' operator [cert-arr39-c]
+6:23: suspicious usage of 'sizeof' in the loop [cert-arr39-c]
+9:28: suspicious usage of 'sizeof(...)' in pointer arithmetic; this scaled value will be scaled again by the '+' operator [cert-arr39-c]
+XEOF
+options4_case "so4.cc cert-arr39-c " cert-arr39-c so4.cc "-std=c++17" '{CheckOptions: {}}' <<'XEOF'
+10:12: suspicious usage of 'offsetof(...)' in pointer arithmetic; this scaled value will be scaled again by the '+' operator [cert-arr39-c]
+4:12: suspicious usage of 'sizeof(...)' in pointer arithmetic; this scaled value will be scaled again by the '+' operator [cert-arr39-c]
+5:12: suspicious usage of 'sizeof(...)' in pointer arithmetic; this scaled value will be scaled again by the '+' operator [cert-arr39-c]
+7:5: suspicious usage of 'sizeof(...)' in pointer arithmetic; this scaled value will be scaled again by the '+=' operator [cert-arr39-c]
+8:12: suspicious usage of 'sizeof(...)' in pointer arithmetic; this scaled value will be scaled again by the '+' operator [cert-arr39-c]
+9:12: suspicious usage of 'sizeof(...)' in pointer arithmetic; this scaled value will be scaled again by the '+' operator [cert-arr39-c]
+XEOF
+options4_case "so4.cc cert-arr39-c WarnOnOffsetDividedBySizeOf: 'false'" cert-arr39-c so4.cc "-std=c++17" '{CheckOptions: {cert-arr39-c.WarnOnOffsetDividedBySizeOf: "false"}}' <<'XEOF'
+9:12: suspicious usage of 'sizeof(...)' in pointer arithmetic; this scaled value will be scaled again by the '+' operator [cert-arr39-c]
+XEOF
+options4_case "so.cc cert-arr39-c WarnOnSizeOfConstant: 'true'" cert-arr39-c so.cc "-std=c++17" '{CheckOptions: {cert-arr39-c.WarnOnSizeOfConstant: "true"}}' <<'XEOF'
+10:7: suspicious usage of 'sizeof(K)'; did you mean 'K'? [cert-arr39-c]
+20:7: suspicious usage of 'sizeof(char*)'; do you mean 'strlen'? [cert-arr39-c]
+36:5: suspicious usage of 'sizeof(...)' in pointer arithmetic; this scaled value will be scaled again by the '+=' operator [cert-arr39-c]
+37:12: suspicious usage of 'sizeof(...)' in pointer arithmetic; this scaled value will be scaled again by the '+' operator [cert-arr39-c]
+38:23: suspicious usage of 'sizeof(...)' in pointer arithmetic [cert-arr39-c]
+40:12: suspicious usage of 'offsetof(...)' in pointer arithmetic; this scaled value will be scaled again by the '+' operator [cert-arr39-c]
+41:19: suspicious 'sizeof' by 'sizeof' multiplication [cert-arr39-c]
+42:7: suspicious usage of 'sizeof(sizeof(...))' [cert-arr39-c]
+9:7: suspicious usage of 'sizeof(K)'; did you mean 'K'? [cert-arr39-c]
+XEOF
+options4_case "so.cc cert-arr39-c WarnOnSizeOfIntegerExpression: 'true'" cert-arr39-c so.cc "-std=c++17" '{CheckOptions: {cert-arr39-c.WarnOnSizeOfIntegerExpression: "true"}}' <<'XEOF'
+11:7: suspicious usage of 'sizeof()' on an expression of integer type [cert-arr39-c]
+20:7: suspicious usage of 'sizeof(char*)'; do you mean 'strlen'? [cert-arr39-c]
+36:5: suspicious usage of 'sizeof(...)' in pointer arithmetic; this scaled value will be scaled again by the '+=' operator [cert-arr39-c]
+37:12: suspicious usage of 'sizeof(...)' in pointer arithmetic; this scaled value will be scaled again by the '+' operator [cert-arr39-c]
+38:23: suspicious usage of 'sizeof(...)' in pointer arithmetic [cert-arr39-c]
+40:12: suspicious usage of 'offsetof(...)' in pointer arithmetic; this scaled value will be scaled again by the '+' operator [cert-arr39-c]
+41:19: suspicious 'sizeof' by 'sizeof' multiplication [cert-arr39-c]
+42:7: suspicious usage of 'sizeof(sizeof(...))' [cert-arr39-c]
+XEOF
+options4_case "so.cc cert-arr39-c WarnOnSizeOfThis: 'true'" cert-arr39-c so.cc "-std=c++17" '{CheckOptions: {cert-arr39-c.WarnOnSizeOfThis: "true"}}' <<'XEOF'
+20:7: suspicious usage of 'sizeof(char*)'; do you mean 'strlen'? [cert-arr39-c]
+36:5: suspicious usage of 'sizeof(...)' in pointer arithmetic; this scaled value will be scaled again by the '+=' operator [cert-arr39-c]
+37:12: suspicious usage of 'sizeof(...)' in pointer arithmetic; this scaled value will be scaled again by the '+' operator [cert-arr39-c]
+38:23: suspicious usage of 'sizeof(...)' in pointer arithmetic [cert-arr39-c]
+3:39: suspicious usage of 'sizeof(this)'; did you mean 'sizeof(*this)' [cert-arr39-c]
+40:12: suspicious usage of 'offsetof(...)' in pointer arithmetic; this scaled value will be scaled again by the '+' operator [cert-arr39-c]
+41:19: suspicious 'sizeof' by 'sizeof' multiplication [cert-arr39-c]
+42:7: suspicious usage of 'sizeof(sizeof(...))' [cert-arr39-c]
+XEOF
+options4_case "so2.cc cert-arr39-c WarnOnSizeOfCompareToConstant: 'true'" cert-arr39-c so2.cc "-std=c++17" '{CheckOptions: {cert-arr39-c.WarnOnSizeOfCompareToConstant: "true"}}' <<'XEOF'
+11:17: suspicious comparison of 'sizeof(expr)' to a constant [cert-arr39-c]
+12:9: suspicious comparison of 'sizeof(expr)' to a constant [cert-arr39-c]
+13:17: suspicious comparison of 'sizeof(expr)' to a constant [cert-arr39-c]
+14:17: suspicious comparison of 'sizeof(expr)' to a constant [cert-arr39-c]
+6:17: suspicious usage of 'sizeof(...)' in pointer arithmetic [cert-arr39-c]
+7:17: suspicious usage of 'sizeof(...)' in pointer arithmetic [cert-arr39-c]
+8:17: suspicious usage of 'sizeof(...)' in pointer arithmetic [cert-arr39-c]
+9:19: suspicious usage of 'sizeof(...)' in pointer arithmetic [cert-arr39-c]
+XEOF
+options4_case "so3.cc cert-arr39-c WarnOnSizeOfInLoopTermination: 'false'" cert-arr39-c so3.cc "-std=c++17" '{CheckOptions: {cert-arr39-c.WarnOnSizeOfInLoopTermination: "false"}}' <<'XEOF'
+17:17: suspicious usage of 'sizeof(...)/sizeof(...)'; both expressions have the same type [cert-arr39-c]
+18:19: suspicious usage of 'sizeof(...)/sizeof(...)'; numerator is not a multiple of denominator [cert-arr39-c]
+19:18: suspicious usage of 'sizeof(...)/sizeof(...)'; size of pointer is divided by size of pointed type [cert-arr39-c]
+20:18: suspicious usage of 'sizeof(...)/sizeof(...)'; both expressions have pointer types [cert-arr39-c]
+21:19: suspicious usage of 'sizeof(...)/sizeof(...)'; numerator is not a multiple of denominator [cert-arr39-c]
+24:20: suspicious usage of 'sizeof(...)/sizeof(...)'; numerator is not a multiple of denominator [cert-arr39-c]
+25:15: suspicious usage of 'sizeof(..., ...)' [cert-arr39-c]
+30:9: suspicious usage of 'sizeof(...)' in pointer arithmetic; this scaled value will be scaled again by the '+' operator [cert-arr39-c]
+9:28: suspicious usage of 'sizeof(...)' in pointer arithmetic; this scaled value will be scaled again by the '+' operator [cert-arr39-c]
+XEOF
+options4_case "so.cc cert-arr39-c WarnOnSizeOfPointerToAggregate: 'true'" cert-arr39-c so.cc "-std=c++17" '{CheckOptions: {cert-arr39-c.WarnOnSizeOfPointerToAggregate: "true"}}' <<'XEOF'
+16:7: suspicious usage of 'sizeof()' on an expression of pointer type [cert-arr39-c]
+19:7: suspicious usage of 'sizeof()' on an expression of pointer type [cert-arr39-c]
+20:7: suspicious usage of 'sizeof(char*)'; do you mean 'strlen'? [cert-arr39-c]
+24:7: suspicious usage of 'sizeof()' on an expression of pointer type [cert-arr39-c]
+26:7: suspicious usage of 'sizeof()' on an expression of pointer type [cert-arr39-c]
+27:7: suspicious usage of 'sizeof()' on an expression of pointer type [cert-arr39-c]
+36:5: suspicious usage of 'sizeof(...)' in pointer arithmetic; this scaled value will be scaled again by the '+=' operator [cert-arr39-c]
+37:12: suspicious usage of 'sizeof(...)' in pointer arithmetic; this scaled value will be scaled again by the '+' operator [cert-arr39-c]
+38:23: suspicious usage of 'sizeof(...)' in pointer arithmetic [cert-arr39-c]
+40:12: suspicious usage of 'offsetof(...)' in pointer arithmetic; this scaled value will be scaled again by the '+' operator [cert-arr39-c]
+41:19: suspicious 'sizeof' by 'sizeof' multiplication [cert-arr39-c]
+42:7: suspicious usage of 'sizeof(sizeof(...))' [cert-arr39-c]
+XEOF
+options4_case "so3.cc cert-arr39-c WarnOnSizeOfPointer: 'true'" cert-arr39-c so3.cc "-std=c++17" '{CheckOptions: {cert-arr39-c.WarnOnSizeOfPointer: "true"}}' <<'XEOF'
+10:25: suspicious usage of 'sizeof' in the loop [cert-arr39-c]
+11:20: suspicious usage of 'sizeof' in the loop [cert-arr39-c]
+13:28: suspicious usage of 'sizeof' in the loop [cert-arr39-c]
+17:17: suspicious usage of 'sizeof(...)/sizeof(...)'; both expressions have the same type [cert-arr39-c]
+18:19: suspicious usage of 'sizeof(...)/sizeof(...)'; numerator is not a multiple of denominator [cert-arr39-c]
+19:7: suspicious usage of 'sizeof()' on an expression of pointer type [cert-arr39-c]
+20:7: suspicious usage of 'sizeof()' on an expression of pointer type [cert-arr39-c]
+21:19: suspicious usage of 'sizeof(...)/sizeof(...)'; numerator is not a multiple of denominator [cert-arr39-c]
+24:20: suspicious usage of 'sizeof(...)/sizeof(...)'; numerator is not a multiple of denominator [cert-arr39-c]
+25:15: suspicious usage of 'sizeof(..., ...)' [cert-arr39-c]
+30:9: suspicious usage of 'sizeof(...)' in pointer arithmetic; this scaled value will be scaled again by the '+' operator [cert-arr39-c]
+6:23: suspicious usage of 'sizeof' in the loop [cert-arr39-c]
+9:28: suspicious usage of 'sizeof(...)' in pointer arithmetic; this scaled value will be scaled again by the '+' operator [cert-arr39-c]
+XEOF
+options4_case "so.cc cert-arr39-c WarnOnSizeOfPointer: 'true'" cert-arr39-c so.cc "-std=c++17" '{CheckOptions: {cert-arr39-c.WarnOnSizeOfPointer: "true"}}' <<'XEOF'
+15:7: suspicious usage of 'sizeof()' on an expression of pointer type [cert-arr39-c]
+16:7: suspicious usage of 'sizeof()' on an expression of pointer type [cert-arr39-c]
+17:7: suspicious usage of 'sizeof()' on an expression of pointer type [cert-arr39-c]
+19:7: suspicious usage of 'sizeof()' on an expression of pointer type [cert-arr39-c]
+20:7: suspicious usage of 'sizeof(char*)'; do you mean 'strlen'? [cert-arr39-c]
+24:7: suspicious usage of 'sizeof()' on an expression of pointer type [cert-arr39-c]
+25:7: suspicious usage of 'sizeof()' on an expression of pointer type [cert-arr39-c]
+26:7: suspicious usage of 'sizeof()' on an expression of pointer type [cert-arr39-c]
+27:7: suspicious usage of 'sizeof()' on an expression of pointer type [cert-arr39-c]
+36:5: suspicious usage of 'sizeof(...)' in pointer arithmetic; this scaled value will be scaled again by the '+=' operator [cert-arr39-c]
+37:12: suspicious usage of 'sizeof(...)' in pointer arithmetic; this scaled value will be scaled again by the '+' operator [cert-arr39-c]
+38:23: suspicious usage of 'sizeof(...)' in pointer arithmetic [cert-arr39-c]
+40:12: suspicious usage of 'offsetof(...)' in pointer arithmetic; this scaled value will be scaled again by the '+' operator [cert-arr39-c]
+41:19: suspicious 'sizeof' by 'sizeof' multiplication [cert-arr39-c]
+42:7: suspicious usage of 'sizeof(sizeof(...))' [cert-arr39-c]
+XEOF

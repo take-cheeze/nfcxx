@@ -1024,6 +1024,247 @@ static void check_named_address(an_expr_node_ptr e) {
   tidy_report(&pos, "performance-no-int-to-ptr", "integer to pointer cast pessimizes optimization opportunities");
 }
 
+/* ---- sizeof-expression (and cert-arr39-c, the same with other defaults) ---- */
+
+struct SizeofOptions {
+  const char *check;
+  bool constant, integer, self, compare, loop, aggregate, pointer;
+};
+
+static const SizeofOptions *sizeof_options() {
+  static SizeofOptions all[2];
+  static bool read = false;
+  if (!read) {
+    read = true;
+    int i = 0;
+    for (const char *check : {"bugprone-sizeof-expression", "cert-arr39-c"}) {
+      const bool cert = i == 1;
+      auto on = [&](const char *name, bool def) {
+        return edg_tidy_option_bool(check, name, def ? TRUE : FALSE) != 0;
+      };
+      all[i++] = {check, on("WarnOnSizeOfConstant", !cert), on("WarnOnSizeOfIntegerExpression", false),
+                  on("WarnOnSizeOfThis", !cert), on("WarnOnSizeOfCompareToConstant", !cert),
+                  on("WarnOnSizeOfInLoopTermination", true), on("WarnOnSizeOfPointerToAggregate", !cert),
+                  on("WarnOnSizeOfPointer", false)};
+    }
+  }
+  return all;
+}
+
+static void sizeof_report(const a_source_position &pos, const char *msg, bool SizeofOptions::*option = NULL) {
+  const SizeofOptions *o = sizeof_options();
+  for (int i = 0; i < 2; ++i) {
+    if (option != NULL && !(o[i].*option)) continue;
+    a_source_position p = pos;
+    tidy_report(&p, o[i].check, msg);
+  }
+}
+
+/* The operand without the casts, parentheses and temporaries around it. */
+static an_expr_node_ptr sizeof_bare(an_expr_node_ptr e) {
+  while (e != NULL) {
+    if (e->kind == enk_object_lifetime) e = e->variant.object_lifetime.expr;
+    else if (e->kind == enk_operation &&
+             (is_op(e, eok_parens) || is_op(e, eok_cast) || is_op(e, eok_lvalue_adjust))) e = operands(e);
+    else break;
+  }
+  return e;
+}
+
+/* The `sizeof` node `e` is, however it is wrapped: a folded constant keeps it. */
+static an_expr_node_ptr as_sizeof(an_expr_node_ptr e) {
+  e = sizeof_bare(e);
+  if (e != NULL && e->kind == enk_constant && e->variant.constant.ptr != NULL) {
+    e = sizeof_bare(e->variant.constant.ptr->expr);
+  }
+  return e != NULL && e->kind == enk_sizeof ? e : NULL;
+}
+
+/* The type a sizeof measures. */
+static a_type_ptr sizeof_type(an_expr_node_ptr s) {
+  if (s->variant.sizeof_info.is_type) return skip(s->variant.sizeof_info.variant.type);
+  an_expr_node_ptr e = s->variant.sizeof_info.variant.expr;
+  while (e != NULL && is_op(e, eok_parens)) e = operands(e);
+  if (e == NULL) return NULL;
+  a_type_ptr t = skip(e->type);
+  return t;
+}
+
+/* A literal, or arithmetic on literals: not the name of a constant. */
+static bool literal_value(an_expr_node_ptr e, int depth) {
+  e = sizeof_bare(e);
+  if (e == NULL || depth > 8) return false;
+  if (e->kind == enk_constant) {
+    a_constant_ptr c = e->variant.constant.ptr;
+    if (c == NULL || c->kind != ck_integer || c->source_corresp.name != NULL) return false;
+    return c->expr == NULL || c->expr->kind == enk_constant || literal_value(c->expr, depth + 1);
+  }
+  if (e->kind != enk_operation) return false;
+  an_expr_node_ptr o = operands(e);
+  for (; o != NULL; o = o->next) {
+    if (!literal_value(o, depth + 1)) return false;
+  }
+  return true;
+}
+
+static bool is_record(a_type_ptr t) {
+  return t != NULL && (t->kind == tk_struct || t->kind == tk_class || t->kind == tk_union);
+}
+
+static void check_sizeof(an_expr_node_ptr s) {
+  if (s->variant.sizeof_info.is_type) return;
+  an_expr_node_ptr e = s->variant.sizeof_info.variant.expr;
+  while (e != NULL && (e->kind == enk_object_lifetime || is_op(e, eok_parens))) {
+    e = e->kind == enk_object_lifetime ? e->variant.object_lifetime.expr : operands(e);
+  }
+  if (e == NULL) return;
+  const a_source_position &pos = s->position;
+  an_expr_node_ptr bare = sizeof_bare(e);
+  if (literal_value(e, 0) && as_sizeof(e) == NULL) {
+    sizeof_report(pos, "suspicious usage of 'sizeof(K)'; did you mean 'K'?", &SizeofOptions::constant);
+  }
+  if (bare != NULL && bare->kind == enk_variable && bare->variant.variable.ptr != NULL &&
+      bare->variant.variable.ptr->is_this_parameter) {
+    sizeof_report(pos, "suspicious usage of 'sizeof(this)'; did you mean 'sizeof(*this)'", &SizeofOptions::self);
+    return;
+  }
+  if (callee_of(bare) != NULL && bare->type != NULL && is_plain_int(bare->type)) {
+    sizeof_report(pos, "suspicious usage of 'sizeof()' on an expression of integer type", &SizeofOptions::integer);
+  }
+  an_expr_node_ptr comma = e;
+  const bool is_comma = is_op(e, eok_comma);
+  if (is_op(comma, eok_comma)) {
+    sizeof_report(comma->position, "suspicious usage of 'sizeof(..., ...)'");
+    comma = operands(comma) != NULL ? operands(comma)->next : NULL;
+    if (comma == NULL) return;
+    e = comma;
+  }
+  a_type_ptr t = e->type != NULL ? skip(e->type) : NULL;
+  a_type_ptr to = t != NULL ? pointee(t) : NULL;
+  /* An array named last in a comma has decayed. */
+  if (t != NULL && t->kind == tk_array && is_comma) {
+    const SizeofOptions *decayed = sizeof_options();
+    for (int i = 0; i < 2; ++i) {
+      a_source_position p = pos;
+      if (decayed[i].aggregate && !decayed[i].pointer) {
+        tidy_report(&p, decayed[i].check, "suspicious usage of 'sizeof()' on an expression of pointer type");
+      }
+    }
+    return;
+  }
+  if (to == NULL || t->variant.pointer.is_reference || t->variant.pointer.is_rvalue_reference) return;
+  to = skip(to);
+  /* `sizeof(*p)` and `sizeof(p[i])` are how an element is measured. */
+  if (is_op(e, eok_ref_indirect)) return;
+  if (is_op(e, eok_indirect) || is_op(e, eok_subscript)) return;
+  if (to->kind == tk_integer && !to->variant.integer.bool_type && !to->variant.integer.enum_type &&
+      to->variant.integer.int_kind == ik_char && !to->variant.integer.wchar_t_type) {
+    sizeof_report(pos, "suspicious usage of 'sizeof(char*)'; do you mean 'strlen'?");
+    return;
+  }
+  /* The address of a record or an array, arithmetic on an array, or a pointer
+     to a record or an array. */
+  bool aggregate = is_record(to) || to->kind == tk_array || is_op(e, eok_array_to_pointer);
+  if (e->kind == enk_operation) {
+    for (an_expr_node_ptr o = operands(e); o != NULL; o = o->next) {
+      an_expr_node_ptr x = o;
+      if (is_op(x, eok_array_to_pointer)) aggregate = true;
+    }
+  }
+  const SizeofOptions *opts = sizeof_options();
+  for (int i = 0; i < 2; ++i) {
+    if (!opts[i].pointer && !(opts[i].aggregate && aggregate)) continue;
+    a_source_position p = pos;
+    tidy_report(&p, opts[i].check, "suspicious usage of 'sizeof()' on an expression of pointer type");
+  }
+}
+
+static bool integer_constant(an_expr_node_ptr e, long long *v) {
+  e = sizeof_bare(e);
+  return e != NULL && e->kind == enk_constant && literal_value(e, 0) && const_int(e, v);
+}
+
+static void check_sizeof_operation(an_expr_node_ptr e) {
+  an_expr_node_ptr l = operands(e), r = l != NULL ? l->next : NULL;
+  if (l == NULL || r == NULL) return;
+  switch (e->variant.operation.kind) {
+    case eok_lt:
+    case eok_gt:
+    case eok_le:
+    case eok_ge: {
+      long long v = 0;
+      if (((as_sizeof(l) != NULL && integer_constant(r, &v)) || (as_sizeof(r) != NULL && integer_constant(l, &v))) &&
+          (v == 0 || v > 0x80000)) {
+        sizeof_report(e->position, "suspicious comparison of 'sizeof(expr)' to a constant", &SizeofOptions::compare);
+      }
+      break;
+    }
+    case eok_multiply:
+      if (as_sizeof(l) != NULL && as_sizeof(r) != NULL) {
+        sizeof_report(e->position, "suspicious 'sizeof' by 'sizeof' multiplication");
+      }
+      break;
+    case eok_divide: {
+      an_expr_node_ptr ls = as_sizeof(l), rs = as_sizeof(r);
+      if (ls == NULL || rs == NULL) break;
+      a_type_ptr num = sizeof_type(ls), den = sizeof_type(rs);
+      if (num == NULL || den == NULL || den->size == 0) break;
+      a_type_ptr element = num->kind == tk_array ? skip(num->variant.array.element_type) : NULL;
+      a_type_ptr np = pointee(num), dp = pointee(den);
+      const bool pointers = sizeof_options()[0].pointer || sizeof_options()[1].pointer;
+      const char *what = NULL;
+      if (num->size % den->size != 0) what = "numerator is not a multiple of denominator";
+      else if (element != NULL && (is_record(element) || element->kind == tk_pointer) && element->size != den->size)
+        what = "denominator differs from the size of array elements";
+      else if (np != NULL && skip(np) == den && !pointers) what = "size of pointer is divided by size of pointed type";
+      else if (np != NULL && dp != NULL && !pointers) what = "both expressions have pointer types";
+      else if (num == den) what = "both expressions have the same type";
+      if (what != NULL) {
+        const std::string msg = std::string("suspicious usage of 'sizeof(...)/sizeof(...)'; ") + what;
+        sizeof_report(e->position, msg.c_str());
+      }
+      break;
+    }
+    default: break;
+  }
+}
+
+/* `i < sizeof(array)` as a loop's condition counts bytes, not elements. */
+static void on_sizeof_loop(a_statement_ptr s) {
+  if (s->kind != stmk_for && s->kind != stmk_while && s->kind != stmk_end_test_while) return;
+  an_expr_node_ptr c = s->expr;
+  while (c != NULL && (c->kind == enk_object_lifetime || is_op(c, eok_bool_cast) || is_op(c, eok_parens))) {
+    c = c->kind == enk_object_lifetime ? c->variant.object_lifetime.expr : operands(c);
+  }
+  if (c == NULL || !(is_op(c, eok_lt) || is_op(c, eok_le) || is_op(c, eok_gt) || is_op(c, eok_ge) ||
+                     is_op(c, eok_eq) || is_op(c, eok_ne))) {
+    return;
+  }
+  for (an_expr_node_ptr o = operands(c); o != NULL; o = o->next) {
+    an_expr_node_ptr z = as_sizeof(o);
+    if (z == NULL) continue;
+    a_type_ptr t = sizeof_type(z);
+    if (t == NULL || t->kind != tk_array || skip(t->variant.array.element_type)->size <= 1) continue;
+    sizeof_report(z->position, "suspicious usage of 'sizeof' in the loop", &SizeofOptions::loop);
+    return;
+  }
+}
+
+/* Every node of an expression a constant was folded from. */
+static void sizeof_tree(an_expr_node_ptr e, int depth) {
+  if (e == NULL || depth > 32) return;
+  if (e->kind == enk_sizeof) {
+    check_sizeof(e);
+  } else if (e->kind == enk_object_lifetime) {
+    sizeof_tree(e->variant.object_lifetime.expr, depth + 1);
+  } else if (e->kind == enk_constant) {
+    if (e->variant.constant.ptr != NULL) sizeof_tree(e->variant.constant.ptr->expr, depth + 1);
+  } else if (e->kind == enk_operation) {
+    check_sizeof_operation(e);
+    for (an_expr_node_ptr o = operands(e); o != NULL; o = o->next) sizeof_tree(o, depth + 1);
+  }
+}
+
 /* ---- the visitor ---- */
 
 struct BodyChecks : Visitor {
@@ -1087,6 +1328,9 @@ struct BodyChecks : Visitor {
   }
 
   void expr(an_expr_node_ptr e) override {
+    if (e->kind == enk_sizeof) check_sizeof(e);
+    else if (e->kind == enk_constant && e->variant.constant.ptr != NULL) sizeof_tree(e->variant.constant.ptr->expr, 0);
+    else if (e->kind == enk_operation) check_sizeof_operation(e);
     /* `take(std::optional<int>{*o})` is reported where the temporary starts. */
     if (e->kind == enk_temp_init && e->variant.init.dynamic_init != NULL &&
         e->variant.init.dynamic_init->is_explicit_cast && e->expr_range.start.seq != 0 &&
@@ -1171,6 +1415,9 @@ struct BodyChecks : Visitor {
         (v->has_parenthesized_initializer || v->has_direct_braced_initializer)) {
       converted.insert(d);
       check_optional_init(d, &v->source_corresp.decl_position);
+    }
+    if (d != NULL && d->kind == dik_constant && d->variant.constant.ptr != NULL) {
+      sizeof_tree(d->variant.constant.ptr->expr, 0);
     }
     if (d != NULL && d->kind == dik_expression) {
       check_multilevel(d->variant.expression);
@@ -1324,6 +1571,7 @@ struct BodyChecks : Visitor {
   }
 
   void stmt(a_statement_ptr s) override {
+    on_sizeof_loop(s);
     switch (s->kind) {
       case stmk_if: {
         a_statement_ptr other = s->variant.if_stmt.else_statement;

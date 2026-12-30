@@ -2258,6 +2258,7 @@ void check_wave2_token_rules(const SourceBuffer &buf,
   const bool do_assert_se = filter.is_enabled("bugprone-assert-side-effect");
   const bool do_memset = filter.is_enabled("bugprone-suspicious-memset-usage");
   const bool do_sizeof = filter.is_enabled("bugprone-sizeof-expression");
+  const bool do_arr39 = filter.is_enabled("cert-arr39-c");
   const bool do_dangling = is_cpp && by_token(filter, "bugprone-dangling-handle");
   const bool do_str_ctor = is_cpp && by_token(filter, "bugprone-string-constructor");
   const bool do_inc_cond = by_token(filter, "bugprone-inc-dec-in-conditions");
@@ -2355,14 +2356,6 @@ void check_wave2_token_rules(const SourceBuffer &buf,
   }
   int pending_brace_kind = 0;
   int paren_depth_w2 = 0;
-  /* `#define K 42` */
-  std::unordered_set<std::string> integer_macros;
-  for (size_t p = buf.text.find("#define "); do_sizeof && p != std::string::npos; p = buf.text.find("#define ", p + 1)) {
-    std::istringstream line(buf.text.substr(p + 8, buf.text.find('\n', p) - p - 8));
-    std::string name, value, rest;
-    line >> name >> value >> rest;
-    if (!value.empty() && rest.empty() && isdigit((unsigned char)value[0])) integer_macros.insert(name);
-  }
   for (size_t i = 0; i < n; ++i) {
     const Tok &t = toks[i];
 
@@ -2493,33 +2486,12 @@ void check_wave2_token_rules(const SourceBuffer &buf,
       }
     }
 
-    /* 7. bugprone-sizeof-expression: `sizeof` of a constant, of `this`, of
-       another `sizeof` or of an address, and two multiplied. */
-    if (do_sizeof && t.is_id("sizeof") && i + 1 < n) {
-      const bool paren = toks[i + 1].kind == EDG_TOK_LPAREN;
-      const size_t rp = paren ? find_matching(toks, i + 1) : i + 2;
-      const size_t first = paren ? i + 2 : i + 1;
-      if (rp != std::string::npos && first < n) {
-        const bool alone = paren ? rp == first + 1 : true;
-        std::string message;
-        if (toks[first].is_id("sizeof")) {
-          message = "suspicious usage of 'sizeof(sizeof(...))'";
-        } else if (alone && toks[first].is_id("this")) {
-          message = "suspicious usage of 'sizeof(this)'; did you mean 'sizeof(*this)'";
-        } else if (alone && (toks[first].kind == EDG_TOK_NUMBER || integer_macros.count(toks[first].text)) &&
-                   option_bool("bugprone-sizeof-expression", "WarnOnSizeOfConstant", true)) {
-          message = "suspicious usage of 'sizeof(K)'; did you mean 'K'?";
-        } else if (paren && toks[first].kind == EDG_TOK_AMP) {
-          message = "suspicious usage of 'sizeof()' on an expression of pointer type";
-        }
-        if (!message.empty()) {
-          out.push_back({buf.path, t.line, t.col, "bugprone-sizeof-expression", message, {}, false});
-        }
-        if (paren && rp + 2 < n && toks[rp + 1].kind == EDG_TOK_STAR && toks[rp + 2].is_id("sizeof")) {
-          out.push_back({buf.path, toks[rp + 1].line, toks[rp + 1].col, "bugprone-sizeof-expression",
-                         "suspicious 'sizeof' by 'sizeof' multiplication", {}, false});
-        }
-      }
+    /* 7. `sizeof(sizeof(...))`: the inner one leaves nothing in the IL. */
+    if ((do_sizeof || do_arr39) && t.is_id("sizeof") && i + 2 < n && toks[i + 1].kind == EDG_TOK_LPAREN &&
+        toks[i + 2].is_id("sizeof")) {
+      const char *const message = "suspicious usage of 'sizeof(sizeof(...))'";
+      if (do_sizeof) out.push_back({buf.path, t.line, t.col, "bugprone-sizeof-expression", message, {}, false});
+      if (do_arr39) out.push_back({buf.path, t.line, t.col, "cert-arr39-c", message, {}, false});
     }
 
     /* 8. bugprone-dangling-handle: `string_view sv = std::string(...)` */
@@ -7832,7 +7804,8 @@ void run_tier1_checks(const SourceBuffer &buf,
   /* two semantic checks also have a token part, for what EDG does not visit */
   any_tier1 |= filter.is_enabled("readability-identifier-length") ||
                filter.is_enabled("modernize-use-trailing-return-type") ||
-               filter.is_enabled("bugprone-switch-missing-default-case") || filter.is_enabled("bugprone-sizeof-expression");
+               filter.is_enabled("bugprone-switch-missing-default-case") || filter.is_enabled("bugprone-sizeof-expression") ||
+               filter.is_enabled("cert-arr39-c");
   any_tier1 |= token_fallback(filter);
   if (!any_tier1) return;
 
