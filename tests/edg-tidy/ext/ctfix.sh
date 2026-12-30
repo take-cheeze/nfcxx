@@ -1,0 +1,202 @@
+#!/usr/bin/env bash
+# `--fix` writes what clang-tidy 23's writes. Sourced by run.sh; each expected
+# file is clang-tidy's output for the same input.
+echo "=== fixes agree with clang-tidy ==="
+
+ctfix="$TMP/ctfix"
+mkdir -p "$ctfix"
+cat > "$ctfix/member.cpp" <<'CPP'
+#include "member.hpp"
+int *Box::data() const { return data_; }
+int Box::twice(int n) { return n * 2; }
+CPP
+cat > "$ctfix/member.hpp" <<'CPP'
+#pragma once
+struct Box {
+  int size_;
+  int *data_;
+  int *data() const;
+  static int twice(int n);
+};
+CPP
+"$BIN" --semantic --fix --checks='-*,readability-make-member-function-const,readability-convert-member-functions-to-static' "$ctfix/member.cpp" -- -std=c++17 > /dev/null 2>&1 || true
+assert_eq "ct fix member header" "$(cat "$ctfix/member.hpp")" "$(cat <<'CPP'
+#pragma once
+struct Box {
+  int size_;
+  int *data_;
+  int *data() const;
+  static int twice(int n);
+};
+CPP
+)"
+cat > "$ctfix/std_static.cpp" <<'CPP'
+#include <string>
+#include <string_view>
+struct S { static constexpr int k = 3; };
+bool f(const std::string &a, std::string_view b, S s) {
+  return a.find(' ') != a.npos && b.find('x') == b.npos && s.k > 0;
+}
+CPP
+"$BIN" --semantic --fix --checks='-*,readability-static-accessed-through-instance' "$ctfix/std_static.cpp" -- -std=c++17 > /dev/null 2>&1 || true
+cat > "$ctfix/pmi.cpp" <<'CPP'
+struct A {
+  int first;
+  int second;
+  int third;
+  bool last;
+  A(int v) : second(v), last(false) {
+    first = v;
+    third = v + 1;
+    last = v > 0;
+  }
+  A() {
+    first = 1;
+    second = 2;
+  }
+};
+CPP
+"$BIN" --semantic --fix --checks='-*,cppcoreguidelines-prefer-member-initializer' "$ctfix/pmi.cpp" -- -std=c++17 > /dev/null 2>&1 || true
+cat > "$ctfix/minmax.cpp" <<'CPP'
+#include <algorithm>
+#include <cstdint>
+int f(int a, int b, int c) { return std::max(a, std::max(b, c)); }
+int g(int a, int b, int c, int d) { return std::min(std::min(a, b), std::min(c, d)); }
+unsigned long h(unsigned long a, unsigned long b) { return std::max<std::uint64_t>(a, std::max<uint64_t>(b, 1)); }
+int i(int a, char b, int c) { return std::max<int>(a, std::max<int>(b, c)); }
+CPP
+"$BIN" --semantic --fix --checks='-*,modernize-min-max-use-initializer-list' "$ctfix/minmax.cpp" -- -std=c++17 > /dev/null 2>&1 || true
+cat > "$ctfix/params.cpp" <<'CPP'
+namespace {
+int first(int unused, int kept) { return kept; }
+int last(int kept, int unused) { return kept; }
+int taken(int unused) { return 1; }
+}
+int (*address)(int) = taken;
+int exported(int unused) { return 2; }
+int run() { return first(1, 2) + last(3, 4); }
+CPP
+"$BIN" --semantic --fix --checks='-*,misc-unused-parameters' "$ctfix/params.cpp" -- -std=c++17 > /dev/null 2>&1 || true
+cat > "$ctfix/loops.cpp" <<'CPP'
+#include <cstddef>
+#include <string>
+#include <vector>
+struct R { int a; std::string s; };
+void use(int);
+void usec(const R &);
+void mut(R &);
+int arr[10];
+void f(std::vector<int> &values, std::vector<R> &recs, const std::vector<R> &crecs, std::string &s) {
+  for (std::size_t i = 0; i < values.size(); ++i) use(values[i]);
+  for (std::size_t i = 0; i < values.size(); ++i) values[i] = 1;
+  for (std::size_t i = 0; i < recs.size(); ++i) usec(recs[i]);
+  for (std::size_t i = 0; i < recs.size(); ++i) mut(recs[i]);
+  for (std::size_t i = 0; i < crecs.size(); ++i) { use(crecs[i].a); }
+  for (std::size_t i = 0; i < s.size(); ++i) use(s[i]);
+  for (int i = 0; i < 10; ++i) use(arr[i]);
+  for (std::size_t i = 0; i < values.size(); ++i) { int x = values[i]; use(x); }
+  for (std::size_t i = 0; i < recs.size(); ++i) { const auto &r = recs[i]; use(r.a); }
+}
+CPP
+"$BIN" --semantic --fix --checks='-*,modernize-loop-convert' "$ctfix/loops.cpp" -- -std=c++17 > /dev/null 2>&1 || true
+cat > "$ctfix/boolfix.cpp" <<'CPP'
+int f(int a, int *p, bool b, unsigned u) {
+  bool x;
+  x = !a;
+  x = p;
+  b &= !a;
+  if (!(unsigned)a) x = (unsigned)a;
+  b = a ? !u : !p;
+  if (::f && p) x = true;
+  return a + x;
+}
+CPP
+"$BIN" --semantic --fix --checks='-*,readability-implicit-bool-conversion' "$ctfix/boolfix.cpp" -- -std=c++17 > /dev/null 2>&1 || true
+assert_eq "ct fix member" "$(cat "$ctfix/member.cpp")" "$(cat <<'CPP'
+#include "member.hpp"
+int *Box::data() const { return data_; }
+int Box::twice(int n) { return n * 2; }
+CPP
+)"
+assert_eq "ct fix std_static" "$(cat "$ctfix/std_static.cpp")" "$(cat <<'CPP'
+#include <string>
+#include <string_view>
+struct S { static constexpr int k = 3; };
+bool f(const std::string &a, std::string_view b, S s) {
+  return a.find(' ') != std::string::npos && b.find('x') == std::string_view::npos && S::k > 0;
+}
+CPP
+)"
+assert_eq "ct fix pmi" "$(cat "$ctfix/pmi.cpp")" "$(cat <<'CPP'
+struct A {
+  int first;
+  int second;
+  int third;
+  bool last;
+  A(int v) : first(v), second(v), third(v + 1), last(v > 0) {
+    
+    
+    
+  }
+  A() : first(1), second(2) {
+    
+    
+  }
+};
+CPP
+)"
+assert_eq "ct fix minmax" "$(cat "$ctfix/minmax.cpp")" "$(cat <<'CPP'
+#include <algorithm>
+#include <cstdint>
+int f(int a, int b, int c) { return std::max({a, b, c}); }
+int g(int a, int b, int c, int d) { return std::min({a, b, c, d}); }
+unsigned long h(unsigned long a, unsigned long b) { return std::max<std::uint64_t>({a, b, static_cast<unsigned long>(1)}); }
+int i(int a, char b, int c) { return std::max<int>({a, static_cast<int>(b), c}); }
+CPP
+)"
+assert_eq "ct fix params" "$(cat "$ctfix/params.cpp")" "$(cat <<'CPP'
+namespace {
+int first(int kept) { return kept; }
+int last(int kept) { return kept; }
+int taken(int  /*unused*/) { return 1; }
+}
+int (*address)(int) = taken;
+int exported(int  /*unused*/) { return 2; }
+int run() { return first(2) + last(3); }
+CPP
+)"
+assert_eq "ct fix loops" "$(cat "$ctfix/loops.cpp")" "$(cat <<'CPP'
+#include <cstddef>
+#include <string>
+#include <vector>
+struct R { int a; std::string s; };
+void use(int);
+void usec(const R &);
+void mut(R &);
+int arr[10];
+void f(std::vector<int> &values, std::vector<R> &recs, const std::vector<R> &crecs, std::string &s) {
+  for (int value : values) use(value);
+  for (int & value : values) value = 1;
+  for (const auto & rec : recs) usec(rec);
+  for (auto & rec : recs) mut(rec);
+  for (const auto & crec : crecs) { use(crec.a); }
+  for (char i : s) use(i);
+  for (int i : arr) use(i);
+  for (int x : values) { use(x); }
+  for (const auto & r : recs) { use(r.a); }
+}
+CPP
+)"
+assert_eq "ct fix boolfix" "$(cat "$ctfix/boolfix.cpp")" "$(cat <<'CPP'
+int f(int a, int *p, bool b, unsigned u) {
+  bool x;
+  x = (a == 0);
+  x = (p != nullptr);
+  b &= a == 0;
+  if (((unsigned)a) == 0u) x = (((unsigned)a) != 0u);
+  b = (a != 0) ? (u == 0u) : (p == nullptr);
+  if ((::f != nullptr) && (p != nullptr)) x = true;
+  return a + static_cast<int>(x);
+}
+CPP
+)"
