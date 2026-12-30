@@ -57,8 +57,8 @@ def twoIfs (a b : Nat) : Nat := (if a < 5 then 1 else 2) + (if b < 5 then 10 els
 def atMost (a b : Nat) : Bool := a ≤ b
 def greet (s : String) : String := "hi " ++ s
 
-/-- Not in the fragment (an `Array`): the exporter writes it as before. -/
-def twoLen (a b : Nat) : Nat := #[a, b].size + a
+/-- Not in the fragment (`Array.any` takes a closure, and the helper calls it): the exporter writes it as before. -/
+def twoLen (a b : Nat) : Nat := if #[a, b].any (· > 5) then 0 else 2 + a
 
 def entry : Nat :=
   clampAdd (poly 7 5) (fact 5) + pick (band (isSmall 3) (eqn 4 4)) (sumTo 10 0) 1 +

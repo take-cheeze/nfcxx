@@ -771,7 +771,7 @@ enum mrbbc_method { MRBBC_M_TO_S, MRBBC_M_SIZE, MRBBC_M_LENGTH, MRBBC_M_NOT, MRB
                     MRBBC_M_REAL_P, MRBBC_M_COMPARE_BY_IDENTITY, MRBBC_M_SUM, MRBBC_M_PATH, MRBBC_M_MINMAX, MRBBC_M_SVALUE, MRBBC_M_TO_INT,
                     MRBBC_M_ASCII_ONLY_P, MRBBC_M_TIMES_ARY, MRBBC_M_SUCC, MRBBC_M_ID2NAME, MRBBC_M_START,
                     MRBBC_M_TO_R, MRBBC_M_NUMERATOR, MRBBC_M_DENOMINATOR, MRBBC_M_SINGLETON_CLASS_P, MRBBC_M_PEEK, MRBBC_M_REWIND, MRBBC_M_EACH,
-                    MRBBC_M_NEXT };
+                    MRBBC_M_NEXT, MRBBC_M_TO_STR };
 /* The one-argument String (and Array) builtins (mrbbc_str_one; the codes of mrb_lower.cpp). */
 enum mrbbc_str_one { MRBBC_S_INCLUDE, MRBBC_S_DEL_PREFIX, MRBBC_S_DEL_SUFFIX, MRBBC_S_PARTITION,
                   MRBBC_S_RPARTITION, MRBBC_S_CASECMP, MRBBC_S_CASECMP_P, MRBBC_S_EQUAL, MRBBC_S_GETBYTE,
@@ -1293,6 +1293,10 @@ void mrbbc_send_fail(const MV *recv, const char *name, int pub) __attribute__((n
  * any other receiver (mrbbc_arity_fail in mrbrt.c). */
 void mrbbc_arity_fail(const MV *recv, const char *name, long given) __attribute__((noreturn));
 void mrbbc_send_fail_dyn(const MV *recv, const MV *name, int pub) __attribute__((noreturn));
+/* The same where the call's count of arguments is known: a count that the builtin's method in the pinned mruby does not take is
+ * its ArgumentError (CORE_ARITY, mrbbc_core_arity.inc) in place of the NotImplementedError. */
+void mrbbc_send_fail_n(const MV *recv, const char *name, int pub, long given) __attribute__((noreturn));
+void mrbbc_send_fail_dyn_n(const MV *recv, const MV *name, int pub, long given) __attribute__((noreturn));
 int mrbbc_find_no_name(const MV *recv, const MV *name, int pub);
 int mrbbc_ivar_defined(const MV *self, const char *key); /* a stored name: "@a", or a hidden one without the @ */
 void mrbbc_ivar_dyn(MV *dst, const MV *self, const MV *name, const MV *val, int op);

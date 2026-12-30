@@ -1577,6 +1577,18 @@ if { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ const_rom_strings_splat_first == $MRBB
     fail=1
   fi
 fi
+# Hash#value? and has_value? under const_rom_strings_kept: they ask the argument `==` with each value, so a program's object
+# given to them gets the constant's Strings. In lower/const_rom_strings_value_eq.rb H and G are asked by a Probe whose ==
+# changes its argument (the test's output shows the changes), and KEPT by no value?: one constant is static.
+if { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ const_rom_strings_value_eq == $MRBBC_LOWER_ONLY ]]; } && [ "$VALUE" = 8 ] && [ "$TARGET" = host ]; then
+  mrbc -o "$work/crve.rite" "$dir/const_rom_strings_value_eq.rb" > /dev/null 2>&1
+  "$work/lower" --value="$VALUE" "$work/crve.rite" > "$work/crve.ir" 2> /dev/null
+  kept=$(crs_static "$work/crve.ir")
+  if [ "$kept" != 1 ] || [ ! -s "$work/crve.ir" ]; then
+    echo "FAIL const_rom_strings_value_eq: $kept constants are static objects (1 expected: KEPT)"
+    fail=1
+  fi
+fi
 
 # MIXIN_ONLY: prepend, extend and a block class_eval leave the self calls of a name with one def bound direct (kept and near of
 # lower/direct_mixin_sole.rb, which runs the breaking cases too); a computed send with an argument under --no-static-mixins
