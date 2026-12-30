@@ -1382,6 +1382,21 @@ Object.const_set(:Other, 1)'
       fail=1
     fi
   done
+  # a Symbol is of Symbol alone: x.is_a?(Symbol) is in place and tests the word's two low bits against 2, which a test of
+  # another class does too (a Symbol is of none of them); not in a program that sets constants by name, with --module or with
+  # --no-isa-inline (isa_inline_symbol.rb and isa_inline_symbol_shadow.rb run such programs)
+  printf 'def t(x) = x.is_a?(Symbol)\nt(1)\n' > "$work/isasym.rb"
+  printf 'def t(x) = x.is_a?(Symbol)\nt(1)\nObject.const_set(:Other, 1)\n' > "$work/isasym_cset.rb"
+  for form in "isasym:1" "isacls:1" "isasym_cset:0" "isasym --module=100,100:0" "isasym --no-isa-inline:0"; do
+    # shellcheck disable=SC2086
+    aryinc_ir ${form%%:*} > "$work/isacls.ir" || fail=1
+    got=$(awk '/&"mrbbc_reflect(_u)?"/ { at = NR } /\(label "ok/ && at && NR - at <= 3 { n++ } END { print n + 0 }' "$work/isacls.ir")
+    syms=$(awk '/\(and [a-z_ ]+ %[a-z0-9_.]+ \(const [a-z_ ]+ 3\)\)/ { at = NR } /bool \(eq [a-z_ ]+ %[a-z0-9_.]+ \(const [a-z_ ]+ 2\)\)/ && at && NR - at == 1 { n++ } END { print n + 0 }' "$work/isacls.ir")
+    if [ "$got" != "${form#*:}" ] || [ "$syms" != "${form#*:}" ]; then
+      echo "FAIL Symbol class test: ${form%%:*} has $got in place with $syms test(s) of a Symbol's word, expected ${form#*:}"
+      fail=1
+    fi
+  done
   # a `when Node` in place tests the kind byte of a program object (5), which nothing else in these programs does
   for form in "isacls_when:1" "isacls_whensub:0" "isacls_when --module=100,100:0" "isacls_when --no-isa-inline:0"; do
     # shellcheck disable=SC2086
