@@ -44,10 +44,19 @@ Until every ThreadRactor's value is taken, the program is held as it is, in ever
 - the runtime writes none of its notes into objects that may be shared: a Hash's hint and a frozen Hash's index, a String's
   ASCII count, the buffer a String slice would share, the frozen-literal table and the cells of literal sites, a class's pool
   of dead instances, objects kept in a frame's storage
+- a frozen literal met first in that time is kept in a table of the thread's own, so a literal in a loop is still one String
+  for that thread and allocates once. (It was a new String at every evaluation: a lane that appended `"("` in a loop spent a
+  tenth of its time making them.) The starting thread's table goes at the last join, before it collects again, and a worker's
+  with the worker; a literal met again afterwards is the process's.
+- what a `super`, an escape and a `respond_to?` leave for their caller is each thread's own
+- a slice of a String shares its bytes only when that String shares its own already (it was sliced before the ThreadRactor
+  started): the slice then writes nothing in it. Any other slice is a copy. A text that lanes read in pieces is sliced once
+  first for that.
 
 The classes the runtime makes at their first use (the builtin ones, `GC`, `Process`, `Math`, `ObjectSpace`, `Thread`) are made
-before the first ThreadRactor starts. `Comparable`, `Enumerable` and the host's classes are not: use them once before starting a
-ThreadRactor that needs them, or the ThreadRactor's first use raises.
+before the first ThreadRactor starts, and so are the methods of an open `File` or `IO`, so a ThreadRactor may be the first to
+open a file. `Comparable`, `Enumerable` and the host's other classes are not: use them once before starting a ThreadRactor that
+needs them, or the ThreadRactor's first use raises.
 
 ## Limits
 

@@ -356,7 +356,8 @@ for g in "$work"/partsa/b*; do
   cmp -s "$g" "$work/partsj/${g##*/}" || { echo "FAIL: --jobs=3: ${g##*/} differs"; exit 1; }
 done
 # The lanes (FlatLanes, read_lanes: a compiled helper with worker threads; anything else reads and measures in one go): every
-# file read in pieces of any size by 4 lanes, and its parts measured by them, gives what one reader gives.
+# file read in pieces of any size by 4 lanes (its unused definitions left out by them first, FlatPrefilter), and its parts
+# measured by them, gives what one reader gives. (The parts written by lanes are the --jobs=3 ones above.)
 lanes_bad=0
 for f in "$work/parts.ir" "$work/forms.ir" tests/pathb-ir/*.ir; do
   "${flat[@]}" --prune-unused --inline "$f" > "$work/one.out" 2> /dev/null; a=$?
