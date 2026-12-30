@@ -15,9 +15,9 @@ compiler is `build/mruby-tool/out/host/mrbc/bin/mrbc`, built by the same ninja r
 | File | What it is |
 | --- | --- |
 | `tools/mrbbc/mrb_opcodes.inc` | The opcode table: `OPCODE(name, format)` for the 119 opcodes of `include/mruby/ops.h`, in enum order. |
-| `tools/mrbbc/mrb_rite.hpp`, `mrb_rite.cpp` | The RITE 04.00 reader (`read_module`) and the instruction decoder (`decode_iseq`). |
+| `tools/mrbbc/mrb_rite.hpp`, `mrb_rite.cpp` | The RITE 04.00 reader (`read_module`) and the instruction decoder (`decode_iseq`). The ireps are one array in the file's order (`Module::ireps`; an irep's `reps` is a run of it), so the lowering's containers keyed by an irep's address iterate in program order whatever the allocator: `tests/mrbbc/lower/run.sh` lowers each program again under `alloc_reverse.c` and compares. |
 | `tools/mrbbc/mrbbc_dump.cpp` | Prints the ireps, pools, symbols, locals and instructions of a RITE file. |
-| `tools/mrbbc/mrb_lower.hpp`, `mrb_lower.cpp` | The lowering of the root irep to IR text. `mrb_lower.cpp` is one translation unit that includes its four parts in place: `mrb_lower_passes.hpp` (the whole-program passes), `mrb_lower_send.hpp` (the lowering of a send), `mrb_lower_plans.hpp` (the facts and plans of one function) and `mrb_lower_insn.hpp` (`lower_insn` and `lower_irep`). |
+| `tools/mrbbc/mrb_lower.hpp`, `mrb_lower.cpp` | The lowering of the root irep to IR text. `mrb_lower.cpp` is one translation unit that includes its four parts in place: `mrb_lower_passes.hpp` (the whole-program passes), `mrb_lower_send.hpp` (the lowering of a send), `mrb_lower_plans.hpp` (the facts and plans of one function) and `mrb_lower_insn.hpp` (`lower_insn` and `lower_irep`). The IR does not depend on the compiler that built the lowerer (`EVAL_ORDER`): C++ leaves the order of a call's arguments and of the operands of `+` to the compiler, and gcc and clang take opposite ones, so two calls of the helpers that number things (`symbol_data`, `sym_cstr`, `sym_ns_arg`, `send_ic`, `Ctx::fresh` through `truthy`, `done_label`, `fast_body`'s `let`, ...) are never operands of one expression: each is made into a local first, in the order gcc had. `tests/mrbbc/lower/eval_order.sh` builds the lowerer with clang++ as well and compares the IR of programs that reach those expressions. |
 | `tools/common/pathb_text.hpp` | The string escape of IR text (`ir_escape`), shared with the other producers. |
 | `tools/mrbbc/mrbbc_lower_main.cpp` | `mrbbc_lower program.rite > program.ir`. |
 | `tests/mrbbc/runtime/mrbrt.{h,c}`, `driver.c` | The runtime: the tagged value, heap strings, arrays and symbols, the operators, indexing, the SEND0 methods, the classes and objects of the program, the blocks and breaks, the inspect printer, error exits, the program's entry point. |
@@ -4537,10 +4537,65 @@ microcontroller), linked into the class's lists in place instead of being built 
   A method of a new name on a core class (`String#blank?`) costs nothing but the sends of that name. Not seen: a
   `prepend` whose class and module both come from variables, and what `--module` or the dynamic switches already turn off
   (`define_method` and `send` of a computed name answer no through `dm_dynamic`; `method_missing` answers no).
-  `tests/mrbbc/lower/const_rom_strings_core.rb` is the static side and the eleven `const_rom_strings_core_*.rb` programs
-  the breaking one. The tests are known to detect the holes: the lowerer before the nested rule (`3f50a7c5d`) lowers
+  `tests/mrbbc/lower/const_rom_strings_core.rb` is the static side and the `const_rom_strings_core_*.rb` programs
+  the breaking one (eleven, and `const_rom_strings_core_string_eq.rb`, below). The tests are known to detect the holes: the lowerer before the nested rule (`3f50a7c5d`) lowers
   `const_rom_strings_nested.rb` and its binary ends with a fault (exit 139, a write into read-only memory), and the one
   before this paragraph does the same for ten of the eleven core programs and for `const_rom_strings_core.rb`.
+
+  *Where a builtin does call the program.* Three places in the runtime call a method of the program that the paragraph
+  above would otherwise read as "only builtins", and the rule already answers no for each:
+  - `STR_OWN_OP`: once the program defines `==`, `!=`, `<`, `<=`, `>` or `>=` in String itself, the comparisons of two
+    Strings that the runtime makes in place (`mrbbc_binop`, `mrbbc_eq_strlit`, `mrbbc_case_str`, `mrbbc_strs_include`,
+    `value_eq`: `include?`, `index`, `delete`, `count`, `assoc`, `Array#==`, `Hash#==`, a `when` of a literal) call the
+    program's method, as the pinned mruby does (its VM sends `==`, `!=` and `<` of two Strings; `+` it adds itself, so
+    a program's `String#+` is still not called for two Strings). The test is one word per comparison
+    (`str_own_state`, looked up again after a change of a method table that may give String such a method), which a
+    loop of nothing but String comparisons pays as 6.5% more instructions (callgrind, 299.7M to 319.3M). Such a def is a core method's name in a value class, so `core_methods_changed` keeps
+    every constant on the heap (`const_rom_strings_core_string_eq.rb`; `string_own_ops.rb` is the dispatch, and the
+    builtin's comparisons before the def runs).
+  - `SET_SMALL`: `Array#-`, `#&`, `#|`, `difference`, `union`, `intersection`, `intersect?` and `uniq` of Arrays that
+    hold an instance of a program class with an `==` of its own ask that `==` (`#|` asks `eql?`) element by element up
+    to 32 elements, as the pinned mruby does; past that, and for an instance without one, the comparison is by `hash`
+    and `eql?` as before. A String is asked the program's `String#==` the same way. The comparison methods of the program were already readers that may change their argument
+    (`const_rom_strings_set_eq.rb` runs the write; `ary_set_ops_own.rb` is the order of the calls).
+  - `SPLAT_COUNTS` and `NAMED_MORE` add no call of the program: a builtin called with a splat (`K.first(*n)`) is lowered
+    as the call of each count the splat may have, each classified as the call written with its arguments
+    (`const_rom_strings_splat_first.rb`: one constant static, two not), and a send of a computed name answers no by
+    itself.
+  - `CORE_ARITY`, `NAMED_BLK`: a builtin called with a count of arguments it does not take, where the count is known
+    only when the call runs (a splat, a send of a computed name), is mruby's ArgumentError: `mrbbc_send_fail_n` and
+    `mrbbc_send_fail_dyn_n` take the count, and `mrbbc_core_arity.inc` (written by `scripts/mrbbc-core-arity.rb`, which
+    asks the pinned mruby each method with 0 to 16 arguments) has the counts of each core method. A send of a computed
+    name with a block and arguments runs the builtin (`core_named_blk`: the iterations with an argument, inject, sub and
+    gsub, a Hash's fetch, delete and merge). Neither adds a call of the program (`splat_builtin_arity.rb`,
+    `named_send_block.rb`).
+  - `Hash#value?` and `has_value?` ask the argument (`arg == value`, as the pinned mruby does; `key`, `include?`, `index`,
+    `count` and `delete` ask the element). An object of the program given to them gets the Hash's values as arguments
+    (`const_rom_strings_value_eq.rb`: the constants asked so are the heap's; `hash_value_operand.rb` is the order).
+  - `EQL_OWN`: `Array#eql?` and `Hash#eql?` ask an element of a program class its `eql?` alone (no `hash`, as mruby and
+    CRuby do: `ary_eql_own.rb`). A Hash's key lookup and `uniq` still ask `hash` first and then `eql?` at any size, as
+    CRuby does (`eql_hash_keys.rb`); the pinned mruby asks only `eql?` up to its small-table size.
+  - `intersection` and `union` with several arguments ask in the pinned mruby's order (`ary_set_ops_multi.rb`).
+  - A program's `to_s` on a core class, where a builtin makes a String of a value (an interpolation, `join`): nil, true
+    and false are sent `to_s` once the program defines one for their class (`bool_to_s_overridden`, one word tested per
+    append); an Integer and a Symbol are not, as in mruby's `mrb_obj_as_string` (`to_s_core_own.rb`). The program's
+    method gets the receiver alone, so the taint needs nothing new for it.
+  - Not dispatched, and different from mruby: a program's `String#<=>` is called by `<=>` and by a block that calls it,
+    and not by `max`, `min`, `sort`, `minmax`, `between?` or `<` of Strings (mruby's `Comparable` and `Enumerable` call
+    it; `STR_OWN_OP` covers `==`, `!=`, `<`, `<=`, `>`, `>=` defined themselves). A program's `Symbol#to_proc` is
+    refused (`err/sym_to_proc_own.rb`): the block of a `&:name` is lowered as the call of the method named.
+
+  A program that defines `each` in Array, Hash or Range themselves is lowered, and a send of `each` calls it
+  (`tests/mrbbc/prelude/iter_guards.rb`). Different from mruby, and not refused: the pinned mruby builds `map`,
+  `select`, `inject`, `include?` and most of the rest on `each`, and the runtime's builtins iterate the value themselves,
+  so they do not run the program's each (nor that of a subclass of Array). A refusal of the redefinition was tried and
+  taken back: it broke `iter_guards.rb`. The each of a subclass or of a class of the program is the program's own
+  (`core_each_subclass.rb`). Making the builtins go through the program's each was measured and not done: the guard
+  itself is cheap (a word tested in `mrbbc_it_begin` and `mrbbc_iter`: 0.19 % of the instructions of a loop of `map`,
+  `select`, `inject`, `count` and `include?` over an Array of 8, by callgrind), but `iter_guards.rb` pins CRuby's
+  answer for `map` of an Array whose `each` the program redefined (CRuby's `Array#map`, `select` and `include?` are
+  Array's own and do not call `each`), and the builtins of an Array are entered in many more places than those two
+  (the typed paths of the lowering among them).
 
 Each node's `next` is the node the lowering expects before it on the same list (the class bodies in the order the boot runs
 them). The runtime links a node only when the list's static part is that node and the list has none of the node's names,

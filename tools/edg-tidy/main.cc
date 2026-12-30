@@ -1,7 +1,9 @@
 #include "config.h"
 #include "diagnostic.h"
+#include "fixes.h"
 #include "include_cleaner.h"
 #include "include_cycle.h"
+#include "macros.h"
 #include "edg_tidy_bridge.h"
 #include "tier1_checks.h"
 #include "tier2_checks.h"
@@ -540,9 +542,15 @@ bool line_passes(const std::vector<LineFilterEntry> &filter, const std::string &
 /* Applies NOLINT, renaming, WarningsAsErrors and --line-filter to one file's diagnostics. */
 void finish_diags(const SourceBuffer &buf, std::vector<Diagnostic> &diags, const CliOptions &opts,
                   const CheckFilter &check_filter, const CheckFilter &werror_filter, FileResult &res) {
+  if ((opts.fix || !opts.export_fixes.empty()) &&
+      std::any_of(diags.begin(), diags.end(), [](const Diagnostic &d) { return wants_synthesized_fix(d.check); })) {
+    synthesize_fixes(buf, code_tokens(buf, true), diags);
+  }
+  ignore_macros(buf, diags);
   const std::string path = absolute_path(buf.path);
   auto keep = [&](Diagnostic &d, bool werror) {
-    if (!line_passes(opts.line_filter, path, d.line)) {
+    /* --line-filter does not hide a broken NOLINT block. */
+    if (d.check != "clang-tidy-nolint" && !line_passes(opts.line_filter, path, d.line)) {
       ++res.line_filtered;
       return;
     }
@@ -555,13 +563,33 @@ void finish_diags(const SourceBuffer &buf, std::vector<Diagnostic> &diags, const
     f.d = std::move(d);
     res.findings.push_back(std::move(f));
   };
+  std::vector<std::regex> allowed_names;
+  for (const std::string &pattern : option_list("bugprone-reserved-identifier", "AllowedIdentifiers", "")) {
+    try {
+      allowed_names.emplace_back(pattern);
+    } catch (const std::regex_error &) {
+    }
+  }
+  auto allowed = [&](const Diagnostic &d) {
+    if (allowed_names.empty() || d.check != "bugprone-reserved-identifier") return false;
+    const size_t from = d.message.find('\''), to = d.message.find('\'', from + 1);
+    if (from == std::string::npos || to == std::string::npos) return false;
+    const std::string name = d.message.substr(from + 1, to - from - 1);
+    return std::any_of(allowed_names.begin(), allowed_names.end(),
+                       [&](const std::regex &r) { return std::regex_match(name, r); });
+  };
   for (auto &d : diags) {
+    if (allowed(d)) continue;
     std::vector<std::string> names = check_filter.reported_names(d.check);
     if (d.check == "bugprone-signed-char-misuse" && d.message.find("comparison between") != std::string::npos) {
       d.not_alias = "cert-str34-c"; /* it does not look at comparisons */
     }
     if (d.not_alias != nullptr) {
       names.erase(std::remove(names.begin(), names.end(), d.not_alias), names.end());
+    }
+    if (d.only_alias != nullptr) {
+      const bool named = std::find(names.begin(), names.end(), d.only_alias) != names.end();
+      names.assign(named ? 1 : 0, d.only_alias);
     }
     if (names.empty()) continue;
     /* NOLINT takes out the names it lists; the diagnostic goes when none is left. */
@@ -689,6 +717,9 @@ void put_diag(std::string &out, const Diagnostic &d) {
   put(out, d.check);
   put(out, d.message);
   put(out, d.is_error);
+  put(out, d.hint);
+  put(out, std::string(d.not_alias ? d.not_alias : ""));
+  put(out, std::string(d.only_alias ? d.only_alias : ""));
   put(out, d.fixes.size());
   for (const auto &fix : d.fixes) {
     put(out, fix.offset);
@@ -705,6 +736,14 @@ Diagnostic get_diag(Reader &in) {
   d.check = in.str();
   d.message = in.str();
   d.is_error = in.num() != 0;
+  d.hint = in.str();
+  static std::set<std::string> aliases; /* Diagnostic keeps a pointer to the name */
+  auto alias = [&]() -> const char * {
+    const std::string name = in.str();
+    return name.empty() ? nullptr : aliases.insert(name).first->c_str();
+  };
+  d.not_alias = alias();
+  d.only_alias = alias();
   for (size_t m = in.num(), j = 0; j < m; ++j) {
     FixIt fix;
     fix.offset = in.num();
@@ -915,7 +954,22 @@ FileResult process_single_file(const std::string &file_path,
       for (size_t i = 0; i < header_paths.size(); ++i) {
         if (d.file == header_paths[i]) to = &header_diags[i];
       }
-      if (d.message == kWithdraw) {
+      if (d.check == "google-readability-casting") {
+        /* The types decide which cast is named; the finding is the token check's. */
+        for (Diagnostic &o : *to) {
+          if (o.check == d.check && o.line == d.line && o.col == d.col) {
+            o.message = d.message;
+            o.typed = true;
+          }
+        }
+      } else if (!d.hint.empty() && std::any_of(to->begin(), to->end(), [&](const Diagnostic &o) {
+                   return o.check == d.check && o.line == d.line && o.col == d.col;
+                 })) {
+        /* The token check found it too: it takes what the types say. */
+        for (Diagnostic &o : *to) {
+          if (o.check == d.check && o.line == d.line && o.col == d.col) o.hint = d.hint;
+        }
+      } else if (d.message == kWithdraw) {
         to->erase(std::remove_if(to->begin(), to->end(),
                                  [&](const Diagnostic &o) {
                                    /* use-auto's finding is at the type before the name, and only
@@ -962,12 +1016,20 @@ FileResult process_single_file(const std::string &file_path,
   }
   /* The front end's notes of which function each name in the file is. */
   std::map<std::pair<uint32_t, uint32_t>, std::string> refs;
+  /* ...and where a member of each class is first accessed. */
+  std::map<std::string, std::pair<uint32_t, uint32_t>> members;
   diags.erase(std::remove_if(diags.begin(), diags.end(),
                              [&](const Diagnostic &d) {
-                               if (d.check != "misc-include-cleaner" || d.message.compare(0, 4, "ref ") != 0) {
+                               if (d.check != "misc-include-cleaner") return false;
+                               const std::pair<uint32_t, uint32_t> at(d.line, d.col);
+                               if (d.message.compare(0, 4, "ref ") == 0) {
+                                 refs.emplace(at, d.message);
+                               } else if (d.message.compare(0, 4, "use ") == 0) {
+                                 const auto it = members.emplace(d.message.substr(4), at).first;
+                                 it->second = std::min(it->second, at);
+                               } else {
                                  return false;
                                }
-                               refs.emplace(std::make_pair(d.line, d.col), d.message);
                                return true;
                              }),
               diags.end());
@@ -987,6 +1049,7 @@ FileResult process_single_file(const std::string &file_path,
         return it == cfg.options.end() ? std::string(def) : it->second;
       };
       if (cleaner) {
+        const size_t before = diags.size();
         std::vector<IncludeRepeat> uses;
         for (Diagnostic &d : include_cleaner(file_path, buf.text, out, option("UnusedIncludes", "true") != "false",
                                              option("MissingIncludes", "true") != "false",
@@ -1004,6 +1067,15 @@ FileResult process_single_file(const std::string &file_path,
             diags.push_back(std::move(u.diag));
           }
         }
+        /* A member accessed earlier has used the class up, as in clang. */
+        auto used_up = [&](const Diagnostic &d) {
+          const size_t open = d.message.find('"'), close = d.message.rfind('"');
+          if (open == std::string::npos) return false;
+          const auto it = members.find(d.message.substr(open + 1, close - open - 1));
+          return it != members.end() && it->second < std::make_pair(d.line, d.col);
+        };
+        diags.erase(std::remove_if(diags.begin() + static_cast<std::ptrdiff_t>(before), diags.end(), used_up),
+                    diags.end());
       }
       if (gtest) {
         for (Diagnostic &d : upgrade_googletest_case(file_path, buf.text, out)) {
@@ -1148,15 +1220,29 @@ void print_finding(const Finding &f, bool color) {
 /* Writes the fixes of `findings` to their files, formatting the changed text. */
 void apply_all_fixes(const std::vector<Finding> &findings, const std::string &style) {
   std::map<std::string, std::vector<FixIt>> per_file;
-  std::set<std::tuple<std::string, size_t, size_t, std::string>> seen;
+  /* The edits of one diagnostic are applied together or not at all: half of a
+     pair of braces does not compile. */
+  std::map<std::string, std::map<size_t, size_t>> taken; /* replaced ranges, begin to end */
+  std::set<std::pair<std::string, std::string>> includes;
   size_t total = 0, applied = 0;
   for (const auto &f : findings) {
+    auto &ranges = taken[f.path];
+    const bool clash = std::any_of(f.d.fixes.begin(), f.d.fixes.end(), [&](const FixIt &fix) {
+      auto it = ranges.lower_bound(fix.offset + std::max<size_t>(fix.length, 1));
+      if (fix.length == 0) it = ranges.lower_bound(fix.offset);
+      return it != ranges.begin() && std::prev(it)->second > fix.offset;
+    });
+    if (clash) continue;
     bool any = false;
     for (const auto &fix : f.d.fixes) {
-      if (seen.insert({f.path, fix.offset, fix.length, fix.replacement}).second) {
-        per_file[f.path].push_back(fix);
-        any = true;
+      /* One `#include` serves every diagnostic that asks for it. */
+      if (fix.length == 0 && fix.replacement.compare(0, 8, "#include") == 0 &&
+          !includes.insert({f.path, fix.replacement}).second) {
+        continue;
       }
+      if (fix.length > 0) ranges[fix.offset] = fix.offset + fix.length;
+      per_file[f.path].push_back(fix);
+      any = true;
     }
     total += any;
   }
@@ -1164,7 +1250,7 @@ void apply_all_fixes(const std::vector<Finding> &findings, const std::string &st
     SourceBuffer buf;
     if (!buf.load(entry.first)) continue;
     std::vector<FixIt> fixes = entry.second;
-    std::sort(fixes.begin(), fixes.end(), [](const FixIt &a, const FixIt &b) { return a.offset < b.offset; });
+    std::stable_sort(fixes.begin(), fixes.end(), [](const FixIt &a, const FixIt &b) { return a.offset < b.offset; });
     std::string fixed = buf.text;
     const size_t n = apply_fixes(fixed, fixes);
     if (n == 0) continue;

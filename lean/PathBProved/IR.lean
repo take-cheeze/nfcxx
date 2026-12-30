@@ -9,11 +9,13 @@ no matching arm, `(unreachable)`, arithmetic on anything but numbers, a field a 
 the wrong number of arguments. So a result `some v` is only ever given to a run that reads what was written, and
 every arm of which ends in a `return`.
 
-A value is a tree: a natural number of any size, a constructor with its fields, a closure, or a string. A constructor
-without fields is the number of its index, as the runtime has it. Nothing is said about where a value lives. The dump
-has no reference counts: the lowering adds them, and the runtime updates a string or an array in place when the
-count says nothing else holds it. Here a helper of the runtime is a function of the values it is given, so that such
-an update cannot be seen is part of what the lowering and the runtime are trusted for.
+A value is a tree: a natural number of any size, a constructor with its fields, a closure, a string, an array (its
+elements), or a negative `Int`. A constructor without fields is the number of its index, as the runtime has it. Nothing is said about
+where a value lives. The dump has no reference counts: the lowering adds them, and the runtime updates a string or an
+array in place when the count says nothing else holds it. Here a helper of the runtime is a function of the values it
+is given, an array helper among them (`Array.push a x` is the array `a` with `x` after it, and `a` is still what it
+was), so that such an update cannot be seen by another holder of the value is part of what the lowering and the
+runtime are trusted for.
 
 A join point is a label: `(goto L)` goes on with the operations after `(label L)`. `Op.jp` holds the operations
 before the label and those after it, and the meaning gives a `goto` the latter as a function of the slots.
@@ -34,6 +36,12 @@ inductive Val where
   | clo (f arity : Nat) (caps : List (Option Val))
   /-- A string. -/
   | str (s : String)
+  /-- An array: its elements, in order. Like a string it is a value and nothing else: no place, no count of
+  holders. Only the helpers of the runtime make one or read one (`prim`). -/
+  | arr (elems : List Val)
+  /-- A negative `Int`: `-(n + 1)`. An `Int` that is not negative is the number (`nat`). Only the helpers of the
+  runtime make one or read one (`prim`). -/
+  | negSucc (n : Nat)
 
 instance : Inhabited Val := ⟨.nat 0⟩
 
@@ -46,6 +54,8 @@ def Val.tag : Val → Option Nat
   | .ctor t _ => some t
   | .clo .. => none
   | .str _ => none
+  | .arr _ => none
+  | .negSucc _ => none
 
 /-- Field `i`, as `(proj D S I)` gives it. -/
 def Val.field : Val → Nat → Option Val
@@ -56,6 +66,30 @@ def Val.field : Val → Nat → Option Val
 def Val.asNat : Val → Option Nat
   | .nat n => some n
   | _ => none
+
+/-- What applying a value to arguments gives (`leanrt_apply_own`), `call` being what a function of the module
+returns. A closure that still needs more arguments than it is given is a closure over those it has and those it is
+given; one that is given what it needs is called; one that is given more is called on what it needs (nothing, for
+a closure of a function without parameters), and what it returns is applied to the rest. A value that is no
+closure is stuck. `fuel` bounds the number of calls: a use gives one more than the number of arguments, which is
+enough when every call but one takes an argument; past it the meaning is stuck. -/
+def Val.apply (call : Nat → List (Option Val) → Option Val) : Nat → Val → List (Option Val) → Option Val
+  | fuel + 1, .clo f arity caps, args =>
+    if caps.length + args.length < arity then some (.clo f arity (caps ++ args))
+    else
+      match call f (caps ++ args.take (arity - caps.length)) with
+      | some v =>
+        if caps.length + args.length = arity then some v
+        else Val.apply call fuel v (args.drop (arity - caps.length))
+      | none => none
+  | _, _, _ => none
+
+/-- `(extern D "leanrt_beq_via" I A B)`: `a == b` through the `DecidableEq` instance in `I`. An instance that is a
+closure is applied to the two; for any other the helper decides by itself (`prim`). -/
+def Val.beqVia (call : Nat → List (Option Val) → Option Val) (prim : Prim) (inst a b : Val) : Option Val :=
+  match inst with
+  | .clo .. => Val.apply call 2 inst [some a, some b]
+  | _ => prim "leanrt_beq_via" [inst, a, b]
 
 /-- The two-operand operations of the dump: `(add D A B)` and the like. -/
 inductive BinOp where
@@ -106,6 +140,12 @@ inductive Op where
   | str (d : Nat) (s : String)
   /-- `(extern D "NAME" ARGS...)`: a helper of the runtime on the slots `ARGS`. -/
   | extern (d : Nat) (name : String) (args : List Nat)
+  /-- `(apply D FN ARGS...)`: the value in slot `FN`, a closure, on the slots `ARGS`; `none` is `-1`. -/
+  | apply (d fn : Nat) (args : List (Option Nat))
+  /-- `(extern D "leanrt_beq_via" I A B)` -/
+  | beqVia (d i a b : Nat)
+  /-- `(const D 0 unit)`: the value of `Unit`. -/
+  | unit (d : Nat)
   /-- `(switch D (body (case K OPS...)... (default OPS...)))` -/
   | switch (d : Nat) (arms : Arms) (dflt : Ops)
   /-- `(switch D (body (case K OPS...)... (default (unreachable))))` -/
@@ -181,6 +221,9 @@ def Ops.lines : Ops → List String
   | .cons (.ctag d s) k => s!"(ctag {d} {s})" :: k.lines
   | .cons (.str d str) k => s!"(str {d} \"{escapeStr str}\")" :: k.lines
   | .cons (.extern d name args) k => s!"(extern {d} \"{name}\" {joinNats args})" :: k.lines
+  | .cons (.apply d fn args) k => s!"(apply {d} {fn} {joinArgs args})" :: k.lines
+  | .cons (.beqVia d i a b) k => s!"(extern {d} \"leanrt_beq_via\" {i} {a} {b})" :: k.lines
+  | .cons (.unit d) k => s!"(const {d} 0 unit)" :: k.lines
   | .cons (.switch d arms dflt) k =>
     arms.lines s!"(switch {d} (body" ++ (") (default" :: dflt.lines) ++ (")))" :: k.lines)
   | .cons (.switchX d arms) k => arms.lines s!"(switch {d} (body" ++ (") (default (unreachable))))" :: k.lines)
@@ -296,6 +339,21 @@ def Ops.exec (ext : Nat → List (Option Val) → Option Val) (prim : Prim) : Op
       | some t => k.exec ext prim L (r.set d (some (.nat t)))
       | none => none
     | none => none
+  | .cons (.apply d fn args) k, L, r =>
+    match r fn, r.readArgs args with
+    | some fv, some vs =>
+      match Val.apply ext (vs.length + 1) fv vs with
+      | some v => k.exec ext prim L (r.set d (some v))
+      | none => none
+    | _, _ => none
+  | .cons (.beqVia d i a b) k, L, r =>
+    match r i, r a, r b with
+    | some iv, some x, some y =>
+      match Val.beqVia ext prim iv x y with
+      | some v => k.exec ext prim L (r.set d (some v))
+      | none => none
+    | _, _, _ => none
+  | .cons (.unit d) k, L, r => k.exec ext prim L (r.set d (some (.nat 0)))
   | .cons (.switch d arms dflt) _, L, r =>
     match r d with
     | some (.nat v) => arms.exec ext prim L v (dflt.exec ext prim L r) r

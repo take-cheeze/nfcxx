@@ -48,7 +48,7 @@ function has no loops, and SLP (`straight`) bails out before `count_uses` when n
 1. `parse.cpp`: the IL, one definition after another, a function as instructions over numbered temporaries. The classes of the operands are checked at the function's end. A `dbgloc` is no instruction: it becomes an attribute of the
    instructions after it, so `-g` cannot change the code.
 2. `opt.cpp`: reachable blocks, dominators, loops; SSA form for temporaries with several definitions; value numbering with
-   simplifications; divisions by constants; jump threading (`jumpthread`: redirects unconditional predecessors through side-effect-free `jnz` blocks whose incoming phi or integer comparison is known along the edge, updating successor phis while preserving SSA dominance and natural loops); what a loop computes from values made before it goes before it (`hoist`: sums, products,
+   simplifications; divisions by constants; jump threading (`jumpthread`: redirects unconditional predecessors through side-effect-free `jnz` blocks whose incoming phi or integer comparison is known along the edge, updating successor phis while preserving SSA dominance and natural loops; a predecessor that makes the comparison the phi brings takes the branch itself); a block that only one block jumps to is the end of that block, and a block of nothing but phis on the way to another block's phis is left out (`merge_blocks`, in turn with the jump threading up to three times: `a || (b && c)` is then compare-and-jump with no `setcc`; `tests/pathb-cg/cases/branch-on-joined.ssa`); what a loop computes from values made before it goes before it (`hoist`: sums, products,
    shifts, extensions, conversions of ints, which cannot fail; into the one block that leads to the loop); a product of the loop's
    count gets a count of its own (`reduce`: `b + (k * 48 + j) * 8` is a pointer that 384 is added to; where the count steps by a
    number, three instructions or more go for it, three such values a loop at most).
@@ -130,6 +130,10 @@ alias). Stores to an object that nothing reads go.
 - A load of a part of a wider value that was stored takes its bits (a shift and an extension). When the wide value is a copy of a structure
   one of whose fields was stored last, it takes that field's value. A copy (`blit`) passes on what is known of its source, and one of 1, 2, 4
   or 8 bytes is a load and a store from the start (`copies` in `promote.cpp`; not with 32-bit registers).
+- A copy of a copy reads the first object: when a frame object was filled by a copy from another and is copied on, or returned, with no
+  store or call in the block between, the second copy reads the first's source, and the copy between them goes when nothing else reads
+  it (`forward_copies`; `tests/pathb-cg/cases/copy-of-copy.ssa`). The result object of a function that returns another's result by value
+  was 18 moves of 16 bytes in scept:re's `fill_result<2>` and is 6.
 - A copy of 16 to 64 bytes that were stored 8 bytes or less at a time reads them so too, not 16 at once (`Opt::parts`). A store of 16 bytes where
   the copy reads 16 is no such part: a vector that is passed by value goes to the stack whole, and its callee reads it whole (two stores
   of 8 under a load of 16 cost scept:re's scanners a fifth of their time).
@@ -387,6 +391,9 @@ Taken:
 - with `-Y`, bytes at every second or third place (rgb24, a halved plane), at 8 pixels a step or more: a load shuffles the bytes it needs
   out of 8 or 16 bytes at a time (`vpshufb`), none before the first or after the last byte that the loop reads. Stores are written only when every
   byte of a step is stored, without an access of the same array in between. `tests/vectorize/stride.sh`.
+- with `-Y`, loads of 4 bytes at computed places, `base[x]` with `x` computed from what the loop reads: a gather (`vpgatherdd`). The loop
+  has no store, or `base` is a variable of the module that is not exported, whose size is known, and C tests that no store is in it (a place
+  may be anywhere in the variable). A gather under a condition is none. `tests/vectorize/gather.sh`.
 
 Left scalar, because the vectors would touch memory that the scalar loop does not:
 
@@ -395,7 +402,7 @@ Left scalar, because the vectors would touch memory that the scalar loop does no
   `vpmaskmov` for elements of 4 and 8 bytes;
 - a store at every other element (QBE writes the ones between back), and at some bytes of each two or three.
 
-And because of a lesser worth: products and signed right shifts of 64 bits without `-Y` (two lanes are no gain), calls, loops with a second exit, an outer loop, loads by an index from an array, floats to unsigned.
+And because of a lesser worth: products and signed right shifts of 64 bits without `-Y` (two lanes are no gain), calls, loops with a second exit, an outer loop, loads of 1, 2 or 8 bytes by an index from an array, floats to unsigned.
 A loop whose body has a check left (`pathb_check`) has a second exit.
 
 **64 bits (`-Y`).** AVX2 multiplies only the low 32 bits of each 64-bit lane: `vpmuludq` without a sign, `vpmuldq` with one. `vec.cpp`
@@ -431,7 +438,12 @@ vectors of 64 bytes:
 | `deband` | 36 | 28 | 28 | 5.6 |
 | `rotate` | 33 | 29 | 29 | 7.3 |
 
-`deband` and `rotate` read computed places. gcc has gathers for those, and `tools/qbe-as` has no VSIB addresses yet. Their loops also have a second exit, the check of a variable shift.
+`deband` and `rotate` read computed places, bytes, which are not gathered. Their loops also have a second exit, the check of a variable shift.
+
+A subscript of an array has a check against its length (below), which is a second exit unless the index is shown to be in range. The image
+programs (`scripts/uopgen/targets/host_image.rb`) read their tables for nfcc through a pointer, `(lut + 0)[x]` (gcc's loops of that form were half as fast): the graph says that `x` is in the
+table, and then the row of table reads and arithmetic is one vector loop of gathers, instead of a loop for the places, one of `vpgatherdd`
+in inline assembly and one for the arithmetic.
 
 Measured again on 2026-12-27 on another machine (a 2.1 GHz Xeon with AVX-512, one thread, best of 1.2 s), after two changes. `lowbits`
 (`opt.cpp`) takes away an extension of a byte or half that only extensions and stores as narrow look behind, which C's arithmetic on
@@ -526,8 +538,9 @@ What the drivers make of GCC's options, `nfcc` and `nfcxx` alike (`scripts/pathb
 | option | `tools/pathb-cg` |
 |---|---|
 | `-ftree-vectorize`, `-fno-tree-vectorize` | `-V` (the default), without |
-| `-mavx2`, `-mavx512*`, a `-march=` with AVX2 (`haswell`, `x86-64-v3`, `znver3`, ..., and `native` where this processor has it) | `-Y`. There are no 64-byte vectors |
+| `-mavx2`, `-mavx512*`, a `-march=` with AVX2 (`haswell`, `x86-64-v3`, `znver3`, ..., and `native` where this processor has it) | `-Y` |
 | with AVX2, `-mavx512dq -mavx512vl`, or a `-march=` with them (`x86-64-v4`, `icelake-server`, `znver4`, ..., and `native`); `-mno-avx512f`, `-dq` or `-vl` against it | `-Yq` |
+| the same, with `-mprefer-vector-width=512` | `-Yz`: a loop whose largest values have 8 bytes has 8 lanes, those of 8 bytes in zmm registers (`tests/vectorize/zmm.sh`) |
 | `-mno-avx2`, `-mno-avx`, `-mprefer-vector-width=128` | without `-Y`; the first two also against a later `-march=` |
 | `-fassociative-math` | `-F` |
 | `-ffast-math`, `-funsafe-math-optimizations` | `nfcxx`: `-F`, and the first `-Me`. `nfcc` gives such a unit to gcc |

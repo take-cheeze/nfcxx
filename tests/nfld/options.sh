@@ -128,6 +128,12 @@ gcc "${nfld[@]}" -o id1 t-id.c -Wl,--build-id=sha1; gcc "${nfld[@]}" -o id2 t-id
 # (an old readelf warns of a build ID as short as the 4 bytes below)
 id() { readelf -nW "$1" 2> /dev/null | sed -n 's/.*Build ID: //p'; }
 if [ "$(id id1 | wc -c)" = 41 ] && [ "$(id id1)" = "$(id id2)" ] && [ "$(id id1)" != "$(id id3)" ]; then ok; else bad "--build-id: $(id id1) $(id id2) $(id id3)"; fi
+# no hash named: checksums of the slices, as many bytes, another ID than the named hash's; one byte of the output changes it
+gcc "${nfld[@]}" -o id6 t-id.c -Wl,--build-id; gcc "${nfld[@]}" -o id7 t-id.c -Wl,--build-id; gcc "${nfld[@]}" -DX -g -o id8 t-id.c -Wl,--build-id
+gcc "${nfld[@]}" -o id9 t-id.c -Wl,--build-id=fast
+if [ "$(id id6 | wc -c)" = 41 ] && [ "$(id id6)" = "$(id id7)" ] && [ "$(id id6)" != "$(id id8)" ] && [ "$(id id6)" != "$(id id1)" ] &&
+   [ "$(id id9 | wc -c)" = 17 ]; then ok
+else bad "--build-id with no hash named: $(id id6) $(id id7) $(id id8) $(id id1) $(id id9)"; fi
 gcc "${nfld[@]}" -o id4 t-id.c -Wl,--build-id=0xdeadbeef && says "--build-id=0x" "deadbeef" id id4
 gcc "${nfld[@]}" -o id5 t-id.c -Wl,--build-id=none && says "--build-id=none" "" id id5
 for style in sysv gnu both; do

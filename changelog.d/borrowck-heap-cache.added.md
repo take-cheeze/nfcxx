@@ -1,0 +1,1 @@
+- `NFCXX_BORROWCK_HEAP_CACHE=1` also keeps the walks that look for released memory between runs. It is off by default: it made rechecking a large file no faster.

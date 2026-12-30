@@ -30,6 +30,7 @@ struct Op {
 	uint8_t rel = 0;     // its @suffix
 	int8_t base = -1, index = -1; // -1: none
 	uint8_t scale = 0;   // log2
+	Class vindex = NONE; // XMM or YMM: the index is a vector register (a gather's places)
 	bool rip = false;
 	uint8_t seg = 0;     // the prefix
 	bool disp = false;   // a displacement was written
@@ -52,7 +53,7 @@ enum Form : uint8_t {
 	X_SSESHIFT, // by an immediate or xmm/m
 	X_MOVD, X_MOVQ, X_CVTSI2, X_CVT2SI, X_MOVMSK,
 	X_X87ST,   // an operand st(i), or none for st(1)
-	X_VSSE, X_VSSEI, X_VMOV, X_VZERO, X_VEXTRACT, X_VBROADCAST, X_VMOVD,
+	X_VSSE, X_VSSEI, X_VMOV, X_VZERO, X_VEXTRACT, X_VBROADCAST, X_VMOVD, X_VGATHER,
 };
 
 struct Insn {
@@ -393,6 +394,7 @@ struct Table {
 		add("vpbroadcastw", make(X_VBROADCAST, 0x66, 2, 0x79));
 		add("vpbroadcastd", make(X_VBROADCAST, 0x66, 2, 0x58));
 		add("vpbroadcastq", make(X_VBROADCAST, 0x66, 2, 0x59));
+		add("vpgatherdd", make(X_VGATHER, 0x66, 2, 0x90)); // the VEX forms (the mask is a vector register)
 	}
 };
 inline const Table &table() {
@@ -714,6 +716,16 @@ template <class Out> struct Encoder {
 				bad();
 			vex(i.pfx, i.map, o[1].cls == YMM, i.op, o[1], 0, o[0]);
 			break;
+		case X_VGATHER: { // mask, (base,places,scale), destination: three different registers of one width
+			if (k != 3)
+				bad();
+			const Class c = o[2].cls;
+			if (o[2].kind != Op::Reg || (c != XMM && c != YMM) || !o[0].is(c) || !o[1].mem() || o[1].vindex != c || o[0].num == o[2].num || o[1].index == o[2].num ||
+			    o[1].index == o[0].num || o[1].rip)
+				bad();
+			vex(i.pfx, i.map, c == YMM, i.op, o[2], o[0].num, o[1]);
+			break;
+		}
 		case X_VMOVD:
 			if (k != 2)
 				bad();

@@ -324,7 +324,7 @@ struct Opt {
       case Maskstore: return second ? P : X;
       case Ext: return W;
       case Sar: case Shr: case Shl: return second ? W : i.cls;
-      case Vec: return i.cc == VConst ? (uint8_t)L : i.cc == VBcast ? i.acls : (uint8_t)X;
+      case Vec: return i.cc == VConst ? (uint8_t)L : i.cc == VBcast ? i.acls : i.cc == VGather && second ? P : (uint8_t)X;
       case Cmp: case Exts: case Truncd: case Ftosi: case Ftoui: case Sitof: case Uitof: return i.acls;
     }
     return i.cls;
@@ -1203,7 +1203,7 @@ struct Opt {
         int32_t aux = i.op == Vec || i.op == Select || i.op == Tlv ? i.aux : 0;
         for (int32_t e = table[slot(key, i.a, i.b)]; e >= 0; e = ents[e].next) {
           Ent &x = ents[e];
-          if (x.key == key && x.aux == aux && x.a == i.a && x.b == i.b && dominates(x.to, bi) && (i.cls != Y || f.blk[f.tmp[x.to].blk].wide == b.wide)) {   // (a Y does not leave its loop)
+          if (x.key == key && x.aux == aux && x.a == i.a && x.b == i.b && dominates(x.to, bi) && ((i.cls != Y && i.cls != Z) || f.blk[f.tmp[x.to].blk].wide == b.wide)) {   // (a Y or Z does not leave its loop)
             rep[i.to] = x.to;
             i.op = Nop;
             hit = true;
@@ -2880,7 +2880,7 @@ static bool unroll(Fn &f, const Options &opt) {
         nbins++;
         if (i.op == Call || i.op == Alloc || i.op == Tlv || i.op == Vastart ||
             i.op == Xadd || i.op == Cmpxchg0 || i.op == Cmpxchg1 || i.op == Vload || i.op == Blit ||
-            i.op == Maskload || i.op == Maskstore || i.cls == X || i.cls == Y) {
+            i.op == Maskload || i.op == Maskstore || i.cls == X || i.cls == Y || i.cls == Z) {
           bad = true;
           break;
         }
@@ -3378,35 +3378,49 @@ static bool jumpthread(Fn &f, const Options &opt) {
           }
         }
       }
-      if (cond < 0) continue;
-
-      int32_t target = cond ? b.s1 : b.s2;
-      if (target == bi || target == 0 || f.blk[target].pad >= 0) continue;
-
-      // Avoid creating an irreducible loop: if target is a non-header block inside loop L,
-      // only allow threading if L already dominates P.
-      int32_t tl = f.blk[target].loop;
-      if (tl >= 0 && target != tl && !dom(tl, pi)) continue;
-
-      pb_blk.s1 = target;
-
-      Blk &tb = f.blk[target];
-      for (Phi &q : tb.phi) {
-        Ref v = 0;
-        for (size_t k = 0; k < q.blk.size(); k++)
-          if (q.blk[k] == bi) { v = q.arg[k]; break; }
-        if (const Phi *bp = find_phi(v)) {
-          Ref r = phi_in(*bp, pi);
-          // A W-phi value used in an L-phi stands for its zero-extended 32 bits (Opt::find).
-          if (bp->cls == W && q.cls == L && r < 0 && f.isnum(r) && f.num(r) != (int64_t)(uint32_t)f.num(r))
-            r = f.number((int64_t)(uint32_t)f.num(r));
-          v = r;
+      // Whether a jump from P may go to TARGET in place of B (not into the middle of a loop that P is outside of: the loop would
+      // have two ways in).
+      auto may = [&](int32_t target) {
+        if (target == bi || target == 0 || f.blk[target].pad >= 0) return false;
+        const int32_t tl = f.blk[target].loop;
+        return !(tl >= 0 && target != tl && !dom(tl, pi));
+      };
+      // The edge from P to TARGET, with what B's edge gave its phis.
+      auto enter = [&](int32_t target) {
+        Blk &tb = f.blk[target];
+        for (Phi &q : tb.phi) {
+          Ref v = 0;
+          for (size_t k = 0; k < q.blk.size(); k++)
+            if (q.blk[k] == bi) { v = q.arg[k]; break; }
+          if (const Phi *bp = find_phi(v)) {
+            Ref r = phi_in(*bp, pi);
+            // A W-phi value used in an L-phi stands for its zero-extended 32 bits (Opt::find).
+            if (bp->cls == W && q.cls == L && r < 0 && f.isnum(r) && f.num(r) != (int64_t)(uint32_t)f.num(r))
+              r = f.number((int64_t)(uint32_t)f.num(r));
+            v = r;
+          }
+          q.blk.push_back(pi);
+          q.arg.push_back(v);
+          if (v > 0) f.tmp[v].nuse++;
         }
-        q.blk.push_back(pi);
-        q.arg.push_back(v);
-        if (v > 0) f.tmp[v].nuse++;
+        tb.pred.push_back(pi);
+      };
+      if (cond < 0) {
+        // The value is a comparison that P itself makes (`a == b` in one arm of a choice, and the choice is tested): P takes
+        // B's branch, and the comparison is its jump, not a value that B tests again.
+        const Ref v = cmp ? 0 : phi_in(*jp, pi);
+        if (v <= 0 || jp->cls != W || f.tmp[v].blk != pi || f.tmp[v].ins < 0 || (size_t)f.tmp[v].ins >= pb_blk.ins.size()) continue;
+        const Ins &made = pb_blk.ins[f.tmp[v].ins];
+        if (made.op != Cmp || made.to != v || made.cls != W || !may(b.s1) || !may(b.s2)) continue;
+        pb_blk.jt = Jnz, pb_blk.jarg = v, pb_blk.s1 = b.s1, pb_blk.s2 = b.s2;
+        f.tmp[v].nuse++;
+        enter(b.s1), enter(b.s2);
+      } else {
+        const int32_t target = cond ? b.s1 : b.s2;
+        if (!may(target)) continue;
+        pb_blk.s1 = target;
+        enter(target);
       }
-      tb.pred.push_back(pi);
 
       for (Phi &p : b.phi) {
         for (size_t k = 0; k < p.blk.size(); k++) {
@@ -3420,6 +3434,131 @@ static bool jumpthread(Fn &f, const Options &opt) {
       }
       b.pred.erase(std::remove(b.pred.begin(), b.pred.end(), pi), b.pred.end());
       any = true;
+    }
+  }
+  return any;
+}
+
+// A block that only one block goes to, with a plain jump, is the end of that block: after jump threading the comparison of
+// `a && b` is in one block and the branch on it in the next (behind a phi of one value), and the selection makes a value
+// of the comparison and tests it. One block has them as a comparison and a jump.
+static bool merge_blocks(Fn &f) {
+  std::vector<Ref> same(f.tmp.size(), 0);
+  bool any = false, renamed = false;
+  for (size_t k = 0; k < f.order.size(); k++) {
+    const int32_t pi = f.order[k];
+    for (;;) {
+      Blk &p = f.blk[pi];
+      const int32_t bi = p.s1;
+      if (p.jt != Jjmp || bi <= 0 || bi == pi || p.s2 >= 0 || !p.tab.empty() || p.eh >= 0) break;
+      Blk &b = f.blk[bi];
+      if (b.pred.size() != 1 || b.pred[0] != pi || b.pad >= 0 || b.rpo < 0) break;
+      if (b.rare != p.rare || b.wide || b.zero || p.wide || p.zero) break;
+      for (const Phi &q : b.phi) {
+        const Ref v = q.arg.empty() ? 0 : q.arg[0];
+        if (v > 0 && f.tmp[v].cls == q.cls) {
+          same[q.to] = v, renamed = true;
+          continue;
+        }
+        Ins c;
+        c.op = Copy, c.cls = q.cls, c.to = q.to, c.a = v, c.loc = b.loc;
+        p.ins.push_back(c);
+      }
+      p.ins.insert(p.ins.end(), b.ins.begin(), b.ins.end());
+      p.jt = b.jt, p.jarg = b.jarg, p.loc = b.loc, p.s1 = b.s1, p.s2 = b.s2, p.tab = b.tab, p.eh = b.eh;
+      p.succs([&](int32_t si) {
+        Blk &t = f.blk[si];
+        std::replace(t.pred.begin(), t.pred.end(), bi, pi);
+        for (Phi &q : t.phi) std::replace(q.blk.begin(), q.blk.end(), bi, pi);
+      });
+      b.phi.clear(), b.ins.clear(), b.pred.clear(), b.tab.clear();
+      b.jt = Jhlt, b.jarg = 0, b.s1 = b.s2 = b.eh = -1;
+      any = true;
+    }
+  }
+  // A block of nothing but phis that goes on to one block, which reads them in its own phis and nowhere else, is a stop on the
+  // way: `a || (b && c)` joins b && c before it joins a. The blocks that come to it go on to that block themselves, and then a
+  // jump can go around the test there.
+  {
+    bool counted = false;
+    for (size_t k = 0; k < f.order.size(); k++) {
+      const int32_t bi = f.order[k];
+      Blk &b = f.blk[bi];
+      const int32_t ti = b.s1;
+      if (bi == 0 || b.jt != Jjmp || ti <= 0 || ti == bi || b.s2 >= 0 || !b.tab.empty() || b.eh >= 0 || b.pad >= 0) continue;
+      if (b.phi.empty() || b.pred.size() < 2 || b.loop == bi) continue;
+      Blk &t = f.blk[ti];
+      if (t.phi.empty() || t.pad >= 0 || t.loop == ti) continue;
+      bool ok = true;
+      for (const Ins &i : b.ins) ok = ok && i.op == Nop;
+      for (int32_t pi : b.pred) {
+        const Blk &p = f.blk[pi];
+        ok = ok && pi != bi && p.rpo >= 0 && p.tab.empty() && p.eh != bi && (p.jt == Jjmp || p.jt == Jnz) && p.s1 != ti && p.s2 != ti &&
+             std::find(t.pred.begin(), t.pred.end(), pi) == t.pred.end() && std::count(b.pred.begin(), b.pred.end(), pi) == 1 &&
+             (p.s1 == bi) != (p.s2 == bi);
+      }
+      if (!ok) continue;
+      if (!counted) counted = true, count_uses(f);
+      for (const Phi &q : b.phi) {
+        int n = 0;
+        for (const Phi &u : t.phi)
+          for (size_t j = 0; j < u.blk.size(); j++) n += u.blk[j] == bi && u.arg[j] == q.to;
+        ok = ok && n == (int)f.tmp[q.to].nuse && q.blk.size() == b.pred.size();
+        for (const Phi &u : t.phi)
+          for (size_t j = 0; j < u.blk.size(); j++)
+            if (u.blk[j] == bi && u.arg[j] == q.to) ok = ok && u.cls == q.cls;
+      }
+      if (!ok) continue;
+      for (Phi &u : t.phi) {
+        Ref v = 0;
+        size_t at = u.blk.size();
+        for (size_t j = 0; j < u.blk.size(); j++)
+          if (u.blk[j] == bi) v = u.arg[j], at = j;
+        if (at == u.blk.size()) continue;
+        const Phi *from = nullptr;
+        for (const Phi &q : b.phi)
+          if (q.to == v) from = &q;
+        u.blk.erase(u.blk.begin() + (long)at), u.arg.erase(u.arg.begin() + (long)at);
+        for (int32_t pi : b.pred) {
+          Ref r = v;
+          if (from) {
+            r = 0;
+            for (size_t j = 0; j < from->blk.size(); j++)
+              if (from->blk[j] == pi) r = from->arg[j];
+          }
+          u.blk.push_back(pi), u.arg.push_back(r);
+        }
+      }
+      t.pred.erase(std::remove(t.pred.begin(), t.pred.end(), bi), t.pred.end());
+      for (int32_t pi : b.pred) {
+        Blk &p = f.blk[pi];
+        if (p.s1 == bi) p.s1 = ti;
+        if (p.s2 == bi) p.s2 = ti;
+        t.pred.push_back(pi);
+      }
+      b.phi.clear(), b.ins.clear(), b.pred.clear();
+      b.jt = Jhlt, b.jarg = 0, b.s1 = b.s2 = -1;
+      any = true;
+    }
+    if (counted && any) count_uses(f);
+  }
+  if (renamed) {
+    auto to = [&](Ref &r) {
+      while (r > 0 && (size_t)r < same.size() && same[r]) r = same[r];
+    };
+    for (Blk &b : f.blk) {
+      for (Phi &q : b.phi)
+        for (Ref &r : q.arg) to(r);
+      for (Ins &i : b.ins) {
+        if (i.op == Nop) continue;
+        to(i.a), to(i.b);
+        if (i.op == Select || i.op == Maskstore) to(i.aux);
+        if (i.op == Call) {
+          to(f.calls[i.aux].env);
+          for (Arg &x : f.calls[i.aux].args) to(x.r);
+        }
+      }
+      to(b.jarg);
     }
   }
   return any;
@@ -3805,7 +3944,7 @@ static void late_values(Fn &f) {
   for (int32_t bi : f.order) {
     Blk &b = f.blk[bi];
     int n = (int)b.ins.size();
-    if (n < 64 || std::none_of(b.ins.begin(), b.ins.end(), [](const Ins &i) { return i.op == Vec && (i.cls == X || i.cls == Y); })) continue;
+    if (n < 64 || std::none_of(b.ins.begin(), b.ins.end(), [](const Ins &i) { return i.op == Vec && (i.cls == X || i.cls == Y || i.cls == Z); })) continue;
     std::vector<uint8_t> later(n, 0);
     for (int k = 0; k < n; k++) {
       const Ins &i = b.ins[k];
@@ -3875,10 +4014,67 @@ static void late_values(Fn &f) {
   place(f);
 }
 
+// A structure that goes through temporaries on its way (a result that is built in one object, copied to the one the function
+// returns, and copied again to the caller's): a copy out of an object that was just copied whole from another reads that other
+// one, and so does a return. The copies between are then stores that nothing reads (unread). Inside a block, and until the next
+// instruction that may write memory; the first object is one of the frame, so nothing that is written can be it, and the others
+// are other objects of the frame.
+static bool forward_copies(Fn &f) {
+  std::vector<Ref> root(f.tmp.size(), 0);
+  std::vector<int64_t> size(f.tmp.size(), 0);   // of an object of the frame, at its own name
+  bool blits = false;
+  for (int32_t b : f.order)
+    for (const Ins &i : f.blk[b].ins) {
+      if (i.op == Alloc && i.to > 0 && f.isnum(i.a)) root[i.to] = i.to, size[i.to] = f.num(i.a);
+      else if (i.op == Copy && i.to > 0 && i.a > 0) root[i.to] = root[i.a];
+      blits = blits || i.op == Blit;
+    }
+  if (!blits) return false;
+  struct Same { Ref to, from; int64_t n; };   // the N bytes at TO are those at FROM
+  std::vector<Same> now;
+  bool any = false;
+  auto from = [&](Ref r, int64_t n) -> Ref {
+    for (const Same &x : now)
+      if (x.to == r && n <= x.n) return x.from;
+    return 0;
+  };
+  for (int32_t bi : f.order) {
+    Blk &b = f.blk[bi];
+    now.clear();
+    for (Ins &i : b.ins) {
+      switch (i.op) {
+        case Blit: {
+          const Ref src = i.a > 0 ? from(i.a, i.aux) : 0;
+          if (src && i.b > 0 && root[i.b] && root[i.b] != root[src]) i.a = src, any = true;
+          now.clear();
+          // (to an object of the frame at its start, from another one)
+          if (i.a > 0 && i.b > 0 && root[i.a] && root[i.b] == i.b && root[i.a] != i.b) now.push_back({i.b, i.a, i.aux});
+          break;
+        }
+        case Store: case Maskstore: case Call: case Xadd: case Cmpxchg0: case Cmpxchg1: case Vastart: case Vload: now.clear(); break;
+        default: break;
+      }
+    }
+    if (b.jt == Jret && b.jarg > 0 && f.rettype >= 0 && root[b.jarg] == b.jarg)
+      if (const Ref src = from(b.jarg, size[b.jarg])) b.jarg = src, any = true;
+  }
+  return any;
+}
+
 void optimize(Module &m, Fn &f) {
+  {
+    const auto &sizes = m.sizes ? *m.sizes : m.symsize;
+    if (!sizes.empty())
+      for (const Con &c : f.con)
+        if (c.sym >= 0 && !c.thread) {
+          const auto it = sizes.find(m.syms[(size_t)c.sym]);
+          if (it != sizes.end() && it->second.second < m.known) f.symsize[c.sym] = it->second.first;
+        }
+  }
   const Options &opt = m.opt;
   {
     fpmath(m, f);
+    forward_copies(f);
     if (opt.arch == X64 && !opt.ia32 && bitscans(f)) place(f);   // (it adds instructions: where each value is made moves)
     Opt o(f, opt.ptr(), &m);
     o.gvn();
@@ -3922,10 +4118,22 @@ void optimize(Module &m, Fn &f) {
     }
     place(f);
   }
-  if (f.order.size() > 2 && jumpthread(f, opt)) {
-    prune_edges(f);
-    repair(f);
-    place(f);
+  // (a merged block may be one that a jump can go around: `a || (b && c)` is two phis, one behind the other)
+  for (int round = 0; round < 3; round++) {
+    bool ch = false;
+    if (f.order.size() > 2 && jumpthread(f, opt)) {
+      prune_edges(f);
+      repair(f);
+      place(f);
+      ch = true;
+    }
+    if (f.order.size() > 1 && merge_blocks(f)) {
+      repair(f);
+      place(f);
+      count_uses(f);
+      ch = true;
+    }
+    if (!ch) break;
   }
   bool loops = has_loops(f);
   if (loops) {

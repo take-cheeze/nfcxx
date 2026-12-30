@@ -391,6 +391,7 @@ static void const_ref_move(an_expr_node_ptr e) {
     for (int guard = 0; v != NULL && v->kind == enk_operation && operands(v) != NULL && guard < 8; ++guard) {
       v = bp::strip(operands(v));
     }
+    if (!edg_tidy_option_bool("performance-move-const-arg", "CheckMoveToConstRef", TRUE)) continue;
     /* A const object has its own message. */
     if (v == NULL || v->kind != enk_variable) continue;
     a_type_ptr vt = v->variant.variable.ptr->type;
@@ -659,6 +660,10 @@ static void string_ctor(a_dynamic_init_ptr d, const a_source_position *pos) {
   }
   if (a.empty()) return;
   const char *msg = NULL;
+  const char *const limit = edg_tidy_option("bugprone-string-constructor", "LargeLengthThreshold");
+  const long long large =
+      !edg_tidy_option_bool("bugprone-string-constructor", "WarnOnLargeLength", TRUE) ? LLONG_MAX
+      : limit != NULL ? atoll(limit) : 0x800000;
   a_type_ptr first = skip(a[0]->type);
   long long v = 0;
   size_t len = 0;
@@ -673,7 +678,7 @@ static void string_ctor(a_dynamic_init_ptr d, const a_source_position *pos) {
       msg = "constructor creating an empty string";
     } else if (int_value(a[0], &v) && v < 0) {
       msg = "negative value used as length parameter";
-    } else if (int_value(a[0], &v) && v > 0x800000) {
+    } else if (int_value(a[0], &v) && v > large) {
       msg = "suspicious large length parameter";
     }
   } else if (a.size() >= 1 && is_null(a[0]) && f->type != NULL && a.size() == 1) {
@@ -685,7 +690,7 @@ static void string_ctor(a_dynamic_init_ptr d, const a_source_position *pos) {
         msg = "constructor creating an empty string";
       } else if (v < 0) {
         msg = "negative value used as length parameter";
-      } else if (v > 0x800000) {
+      } else if (v > large) {
         msg = "suspicious large length parameter";
       } else if (string_constant(a[0], &len) && (size_t)v >= len) {
         msg = "length is bigger than string literal size";
@@ -1378,7 +1383,11 @@ static void unused_result(an_expr_node_ptr e) {
         "ferror",   "feof"};
     listed = kStd.count(n) != 0 && !(n == "remove" && call_args(e).size() == 1);
   }
-  if (listed) report(&p, "bugprone-unused-return-value", msg);
+  /* A configured list replaces these: ext/core.inc reports it. */
+  if (listed && edg_tidy_option("bugprone-unused-return-value", "CheckedFunctions") == NULL &&
+      !edg_tidy_option_bool("bugprone-unused-return-value", "AllowCastToVoid", FALSE)) {
+    report(&p, "bugprone-unused-return-value", msg);
+  }
 }
 
 /* ---- sizes scaled twice by pointer arithmetic ---- */

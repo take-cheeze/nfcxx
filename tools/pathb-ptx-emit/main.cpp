@@ -160,6 +160,8 @@ int main(int argc, char **argv) {
       g_inline_device = true;
     } else if (a.rfind("--inline-depth=", 0) == 0) {
       g_inline_depth = std::atoi(a.c_str() + 15);
+    } else if (a.rfind("--inline-small=", 0) == 0) {
+      g_inline_small = std::atoi(a.c_str() + 15);
     } else if (a == "--inline=off") {
       g_inline_device = false;
     } else if (a == "--promote=slots") {

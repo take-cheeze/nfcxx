@@ -236,6 +236,13 @@ build() {
   # shellcheck disable=SC2086
   "$work/lower" --value="$VALUE" --pointer="$POINTER" $flags "$work/$base.rite" > "$work/$base.ir" 2> "$work/$base.err" \
     || { echo "lowering: $(cat "$work/$base.err")"; return 1; }
+  # ALLOC_ORDER: the IR is the same under a malloc whose addresses go the other way (alloc_so, below)
+  if [ -n "$alloc_so" ]; then
+    # shellcheck disable=SC2086
+    LD_PRELOAD=$alloc_so "$work/lower" --value="$VALUE" --pointer="$POINTER" $flags "$work/$base.rite" > "$work/$base.ir2" 2> /dev/null
+    cmp -s "$work/$base.ir" "$work/$base.ir2" || { echo "lowering: the IR depends on the allocator (another under alloc_reverse.c)"; return 1; }
+    rm -f "$work/$base.ir2"
+  fi
   # a line begins with "(" only where a top-level form does: the emitters' --stream splits the IR there
   if grep -nvE '^([^(]|$|\((ir-module|producer|abi-type|global|data|function)[ )])' "$work/$base.ir" > "$work/$base.err"; then
     echo "a form inside a function begins a line: $(head -n 1 "$work/$base.err" | cut -c1-200)"; return 1
@@ -281,9 +288,15 @@ build() {
   fi
   qbe_emit "$work/$base.ir" > "$work/$base.ssa" 2> "$work/$base.err" \
     || { echo "emitter: $(cat "$work/$base.err")"; return 1; }
-  "$CODEGEN" "$work/$base.ssa" > "$work/$base.s" 2> "$work/$base.err" || { echo "codegen: $(cat "$work/$base.err")"; return 1; }
-  # shellcheck disable=SC2086
-  cc $RT_CFLAGS -o "$work/$base" "$work/$base.s" "$work/mrbrt.o" "$work/driver.o" "$onig_lib" -lm $RT_LIBS || { echo "link"; return 1; }
+  if [ -z "${QBE:-}" ] && [ "$TARGET" = host ]; then
+    "$CODEGEN" --obj -o "$work/$base.o" "$work/$base.ssa" 2> "$work/$base.err" || { echo "codegen: $(cat "$work/$base.err")"; return 1; }
+    # shellcheck disable=SC2086
+    cc $RT_CFLAGS -o "$work/$base" "$work/$base.o" "$work/mrbrt.o" "$work/driver.o" "$onig_lib" -lm $RT_LIBS || { echo "link"; return 1; }
+  else
+    "$CODEGEN" "$work/$base.ssa" > "$work/$base.s" 2> "$work/$base.err" || { echo "codegen: $(cat "$work/$base.err")"; return 1; }
+    # shellcheck disable=SC2086
+    cc $RT_CFLAGS -o "$work/$base" "$work/$base.s" "$work/mrbrt.o" "$work/driver.o" "$onig_lib" -lm $RT_LIBS || { echo "link"; return 1; }
+  fi
 }
 
 # value_ref SRC OUT: SRC with its last line replaced by p(LAST), the reference program.
@@ -465,6 +478,16 @@ if [ -n "$mrbc_batch" ]; then
   wait "${batch_pids[@]}"
 fi
 wait "$lower_pid" || exit 1
+# ALLOC_ORDER: the lowering's output is a function of the program: not of where the allocator puts things (the ireps are one
+# array in the file's order, mrb_rite.hpp's Module, so the many containers keyed by an irep's address iterate in program
+# order). Each program is lowered a second time under alloc_reverse.c, a malloc that hands out addresses in the opposite
+# order (LD_PRELOAD), and the two IRs are compared (build); lower/alloc_order.rb is a program whose instance variable
+# layout differed that way. Not checked where the library cannot be built or loaded (alloc_so stays empty).
+alloc_so=
+if cc -O1 -shared -fPIC -o "$work/alloc_reverse.so" "$dir/alloc_reverse.c" 2> /dev/null &&
+   LD_PRELOAD=$work/alloc_reverse.so ALLOC_REVERSE_SAY=1 "$work/lower" 2>&1 | grep -q '^alloc_reverse: in use$'; then
+  alloc_so=$work/alloc_reverse.so
+fi
 [ -z "$nfcast_pid" ] || wait "$nfcast_pid" || exit 1
 
 fail=0
@@ -1540,6 +1563,31 @@ if { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ const_rom_strings_core == $MRBBC_LOWER
   done
   if [ "$kept" != 3 ] || [ "$changed" != 2 ] || [ "$off" != 0 ] || [ "$mod" != 0 ] || [ ! -s "$work/crc_off.ir" ] || [ ! -s "$work/crc_mod.ir" ] || [ -n "$broken" ]; then
     echo "FAIL const_rom_strings_core: $kept constants are static objects (3 expected: KEPT, NAMES, UNITS), $changed with KEPT asked by Probe#=== (2 expected), $off lines of static constants with --no-const-rom and $mod as a module (0 expected); static constants in a program that changes a core class:${broken:- none} (none expected)"
+    fail=1
+  fi
+fi
+
+# SPLAT_COUNTS under const_rom_strings_kept: a builtin called with a splat (`K.first(*n)`) gives the constant's Strings out as
+# the call written with its arguments does. In lower/const_rom_strings_splat_first.rb one constant is static (KEPT, only read
+# through such calls); K and L, whose Strings are changed through one, are not (the test's output shows the changes).
+if { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ const_rom_strings_splat_first == $MRBBC_LOWER_ONLY ]]; } && [ "$VALUE" = 8 ] && [ "$TARGET" = host ]; then
+  mrbc -o "$work/crsf.rite" "$dir/const_rom_strings_splat_first.rb" > /dev/null 2>&1
+  "$work/lower" --value="$VALUE" "$work/crsf.rite" > "$work/crsf.ir" 2> /dev/null
+  kept=$(crs_static "$work/crsf.ir")
+  if [ "$kept" != 1 ] || [ ! -s "$work/crsf.ir" ]; then
+    echo "FAIL const_rom_strings_splat_first: $kept constants are static objects (1 expected: KEPT)"
+    fail=1
+  fi
+fi
+# Hash#value? and has_value? under const_rom_strings_kept: they ask the argument `==` with each value, so a program's object
+# given to them gets the constant's Strings. In lower/const_rom_strings_value_eq.rb H and G are asked by a Probe whose ==
+# changes its argument (the test's output shows the changes), and KEPT by no value?: one constant is static.
+if { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ const_rom_strings_value_eq == $MRBBC_LOWER_ONLY ]]; } && [ "$VALUE" = 8 ] && [ "$TARGET" = host ]; then
+  mrbc -o "$work/crve.rite" "$dir/const_rom_strings_value_eq.rb" > /dev/null 2>&1
+  "$work/lower" --value="$VALUE" "$work/crve.rite" > "$work/crve.ir" 2> /dev/null
+  kept=$(crs_static "$work/crve.ir")
+  if [ "$kept" != 1 ] || [ ! -s "$work/crve.ir" ]; then
+    echo "FAIL const_rom_strings_value_eq: $kept constants are static objects (1 expected: KEPT)"
     fail=1
   fi
 fi

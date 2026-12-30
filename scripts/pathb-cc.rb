@@ -11,7 +11,7 @@
 #   --keep=DIR, --timeout=SEC (NFCXX_PATHB_TIMEOUT, default 300; 0: no limit; a stage over it is stopped with status 124),
 #   --safe-pointers, --asan, --sanitize=LIST, --ir-opt=LIST, --ir-opt-max=BYTES, --emitter=ssa|mruby, --i386, --regparm=3,
 #   --lto (NFCXX_LTO=1), --lto-slim (NFCXX_LTO_SLIM=1), --lto-ir=FILE (link-time optimization, docs/notes/pathb-lto.md),
-#   --m16, --target=mingw64 (Windows x64), --pic, --no-pie, --long-double=trap, --trap-checks, --no-fp, --as-opt=OPT, --vectorize-assoc, --no-unwind, --no-sibling-calls, --vectorize (default on amd64 Linux with the SSA emitter), --no-vectorize, --avx2, --avx512, --no-null-faults.
+#   --m16, --target=mingw64 (Windows x64), --pic, --no-pie, --long-double=trap, --trap-checks, --no-fp, --as-opt=OPT, --vectorize-assoc, --no-unwind, --no-sibling-calls, --vectorize (default on amd64 Linux with the SSA emitter), --no-vectorize, --avx2, --avx512, --zmm, --no-null-faults.
 # Exit status: 0 done; 3 the IR has a node, type or marker the emitter refuses (reason on stderr); 98 nothing here compiles the IL (no
 # code generator, or IL that tools/pathb-cg does not take): the drivers end the build then, not with gcc; anything else failed.
 # x86-64, i386 and arm64 Linux objects are assembled by tools/qbe-as (docs/notes/pathb-qbe-as.md); NFCXX_PATHB_AS=gas: by GNU as.
@@ -181,7 +181,7 @@ LTO = { on: false, ir: nil, flags: [], off: nil, slim: false, emit: nil, part: n
 # under which the IR is not stored sets LTO[:off] to it: the other targets have no section to carry the IR, and a .cu host
 # unit belongs to its device unit.
 LTO_SAME = ["--target=mingw64", "--target=csky", "--target=rv32", "--target=rv32i", "--target=rv32f", "--target=rv32d", "--no-pie", "--i386", "--target=linux_i686", "--regparm=3", "--m16", "--pic", "--long-double=trap", "--trap-checks",
-            "--no-fp", "--no-unwind", "--no-sibling-calls", "--vectorize", "--no-vectorize", "--vectorize-assoc", "--avx2", "--avx512", "--math=lib", "--math=noerrno", "--optsize", "-Os", "-Oz", "--no-null-faults", "-ffunction-sections",
+            "--no-fp", "--no-unwind", "--no-sibling-calls", "--vectorize", "--no-vectorize", "--vectorize-assoc", "--avx2", "--avx512", "--zmm", "--math=lib", "--math=noerrno", "--optsize", "-Os", "-Oz", "--no-null-faults", "-ffunction-sections",
             "-fno-function-sections", "-fdata-sections", "-fno-data-sections", "-nostdinc", "-ffreestanding", "--asan",
             "--safe-pointers", "--profile"].freeze
 LTO_SAME_PREFIX = ["--sanitize=", "--csky-cpu=", "--csky-float-abi=", "--stack-protector=", "--ir-opt=", "--ir-opt-max=", "--emitter=", "--as-opt=", "--timeout=", "--profile-ir"].freeze
@@ -287,6 +287,11 @@ end
 # The largest input (bytes) a compiled helper is given by default: the environment's VAR, else DEFAULT.
 def mrbbc_max(var, default)
   ENV[var].to_s.empty? ? default : ENV[var].to_i
+end
+
+# How many processes work on a large unit at once: NFCXX_LTO_JOBS, else the processors.
+def unit_jobs
+  ENV["NFCXX_LTO_JOBS"].to_s.empty? ? processors : [ENV["NFCXX_LTO_JOBS"].to_i, 1].max
 end
 
 # How many parts the code of a large unit is generated in, side by side (scripts/pathb-lto.rb --parts), or 0 on one processor. A
@@ -549,6 +554,7 @@ nullfaults = ENV["NFCXX_NULL_FAULTS"] == "0" ? 0 : nil   # --no-null-faults: eve
 assoc = 0   # --vectorize-assoc: float reductions are vectorized (reassociated), qbe -F
 avx2 = 0
 avx512 = 0
+zmm = 0
 math = nil
 vec_report = nil
 trapchk = 0
@@ -639,6 +645,7 @@ while !args.empty?
   when "--no-null-faults" then nullfaults = 0
   when "--avx2" then avx2 = 1
   when "--avx512" then avx512 = 1
+  when "--zmm" then zmm = 1
   when "--math=lib", "--math=noerrno" then math = x   # sqrt, fmin, fmax: calls; instructions that set no errno (without one: where no errno is due)
   when /\A--vec-report=(optimized|missed|all)\z/ then vec_report = x
   when "-ffunction-sections" then fsections = 1   # a section per function, per object: the last of the two forms wins
@@ -832,7 +839,10 @@ elsif ENV["PATHB_IR"].to_s.empty?
       FileUtils.mv(omp_ir, ir)
     end
     if File.size?(vec_list)
-      vec_obj, vec_why = PathbVecHelpers.build(vec_list, tmp, csky == 1 ? "#{csky_prefix}g++" : rv32 ? "#{PathbRv32.prefix}g++" : mingw == 1 ? "x86_64-w64-mingw32-g++" : "c++")
+      # (for another machine's Linux, PATHB_QBE_TARGET, its GNU C++: the helpers are that machine's code)
+      vec_cross = qbe_target == HostSys.qbe_target ? nil : { "arm64" => "aarch64-linux-gnu-g++", "rv64" => "riscv64-linux-gnu-g++" }[qbe_target]
+      vec_cxx = csky == 1 ? "#{csky_prefix}g++" : rv32 ? "#{PathbRv32.prefix}g++" : mingw == 1 ? "x86_64-w64-mingw32-g++" : vec_cross || "c++"
+      vec_obj, vec_why = PathbVecHelpers.build(vec_list, tmp, vec_cxx)
       if vec_why
         warn("pathb-cc: #{src}: #{vec_why}")
         unless keep.empty?
@@ -894,6 +904,8 @@ if borrow_gate == 1
   checker.insert(2, "--jobs", borrowck_jobs(File.size(bir)).to_s)
   kept = borrowck_cache(checker[1])
   checker.insert(2, "--cache", kept) if kept
+  # (off unless asked for: it saves little, and a question HeapUse's kept walks did not record would hide an error)
+  checker.insert(2, "--cache-heap") if kept && ENV["NFCXX_BORROWCK_HEAP_CACHE"] == "1"
   # -fborrowck-init: a local that may be uninitialized where it is read is an error too, not only one that is on every path
   checker.insert(2, "--lenient-init") unless ENV["NFCXX_BORROWCK_INIT"] == "1"
   # A call without a contract is taken as opaque, and the rest of the function is checked. NFCXX_BORROWCK_ASSUME=0: such a function is
@@ -995,8 +1007,8 @@ if LTO[:on] && LTO[:slim] && !LTO[:ir] && !LTO[:off] && !rv32 && keep.empty? && 
 end
 
 # the host's uname -s and -m, read once
-uname_s = Open3.capture2("uname", "-s")[0].chomp
-uname_m = Open3.capture2("uname", "-m")[0].chomp
+uname_s = HostSys.uname("-s")
+uname_m = HostSys.uname("-m")
 # Whether the code of a large unit is generated in parts, and the least function text of such a unit (see "A large unit" below)
 parts_min = mrbbc_max("NFCXX_PARTS_MIN_IR", 1024 * 1024)
 in_parts = parts_min > 0 && emitter == "ssa" && (!LTO[:ir] || File.exist?("#{LTO[:ir]}.imported")) && !LTO[:part] && csky == 0 && !rv32 && mingw == 0 && i386 == 0 &&
@@ -1077,6 +1089,8 @@ elsif !passes.empty? && passes != "none" && passes != "off" && (ENV["PATHB_IR"].
       FileUtils.mkdir_p(File.join(tmp, "parts"))
       cutter = ["--parts=#{parts}", "--min-total=#{parts_min}", "--prefix=#{File.join(tmp, "parts", "u.p")}"]
       cutter << "--min=#{ENV["NFCXX_LTO_PART_MIN"]}" unless ENV["NFCXX_LTO_PART_MIN"].to_s.empty?
+      # (the parts' text is written by as many processes as the parts are compiled by)
+      cutter << "--jobs=#{unit_jobs}"
     end
     st = flat ? status_of(*flat, *merge, *irpasses, *cutter, ir, out: opt_ir, err: opt_err) : 3
     counted = File.join(tmp, "parts", "u.p.count")
@@ -1130,6 +1144,7 @@ if guard
 end
 ldopt << "--avx2" if avx2 != 0 && vectorize != 0
 ldopt << "--avx512" if avx512 != 0 && vectorize != 0
+ldopt << "--zmm" if zmm != 0 && vectorize != 0
 math = "--math=lib" if opts.include?("-ffreestanding")
 ldopt << math if math && emitter == "ssa"
 ldopt << vec_report if vec_report && vectorize != 0
@@ -1173,6 +1188,7 @@ if il_only
   ldopt.delete("--vectorize-assoc")
   ldopt.delete("--avx2")
   ldopt.delete("--avx512")
+  ldopt.delete("--zmm")
   ldopt.delete(math)
   ldopt.delete(vec_report)
   ldopt.delete("--null-faults")

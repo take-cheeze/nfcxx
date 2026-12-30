@@ -153,7 +153,7 @@ module UopGen
     def self.parse_attr(bytes, dir)
       name = nil
       type = nil
-      vals = { f: nil, i: nil, s: nil, t: nil, floats: [], ints: [], strings: [] }
+      vals = { f: nil, i: nil, s: nil, t: nil, g: nil, floats: [], ints: [], strings: [] }
       Reader.new(bytes).each do |f, w, v|
         case f
         when 1 then name = v.force_encoding("UTF-8")
@@ -161,18 +161,20 @@ module UopGen
         when 3 then vals[:i] = signed64(v)
         when 4 then vals[:s] = v
         when 5 then vals[:t] = parse_tensor(v, dir)
+        when 6 then vals[:g] = parse_graph(v, dir)
         when 7 then w == 2 ? vals[:floats].concat(v.unpack("e*")) : vals[:floats] << v.unpack1("e")
         when 8 then push_ints(vals[:ints], w, v)
         when 9 then vals[:strings] << v
         when 20 then type = v
         end
       end
-      # AttributeProto.AttributeType: FLOAT 1, INT 2, STRING 3, TENSOR 4, FLOATS 6, INTS 7, STRINGS 8
+      # AttributeProto.AttributeType: FLOAT 1, INT 2, STRING 3, TENSOR 4, GRAPH 5, FLOATS 6, INTS 7, STRINGS 8
       val = case type
             when 1 then vals[:f]
             when 2 then vals[:i]
             when 3 then vals[:s]
             when 4 then vals[:t]
+            when 5 then vals[:g]
             when 6 then vals[:floats]
             when 7 then vals[:ints]
             when 8 then vals[:strings]

@@ -5,6 +5,7 @@
    Where it cannot tell, it says nothing: an include is kept if any spelled name
    could come from it. */
 #include "include_cleaner.h"
+#include "include_block.h"
 
 #include <algorithm>
 #include <cctype>
@@ -458,6 +459,7 @@ struct Unit {
   std::vector<File> files; /* 0 is the main file */
   Declarations decls;
   std::unordered_map<std::string, FileSet> macros;
+  Names self_macros; /* `#define x x`: clang reports no use of one */
   std::set<uint32_t> active; /* lines of the main file the preprocessor kept */
 };
 
@@ -532,7 +534,9 @@ Unit read_unit(const std::string &main_path, const std::string &preprocessed) {
       if (builtin) continue;
       size_t e = 8;
       while (e < l.size() && word_char(l[e])) ++e;
-      u.macros[l.substr(8, e - 8)].insert(current);
+      const std::string name = l.substr(8, e - 8);
+      u.macros[name].insert(current);
+      if (l.compare(e, std::string::npos, " " + name) == 0) u.self_macros.insert(name);
       continue;
     }
     if (l.empty() || l[0] == '#' || builtin) continue;
@@ -664,6 +668,53 @@ std::vector<std::string> header_names(const std::string &path) {
     }
   }
   return out;
+}
+
+/* The standard header clang names for `symbol`, of those that declare it. */
+std::string standard_header(const std::string &symbol, const std::set<std::string> &table) {
+  static const Names posix = {"setenv",  "unsetenv",    "realpath",  "mkdtemp",       "mkstemp",
+                              "popen",   "pclose",      "strsignal", "clock_gettime", "abort",
+                              "fileno",  "fdopen",      "strdup",    "strndup",       "strcasecmp"};
+  const bool in_std = symbol.compare(0, 5, "std::") == 0;
+  const std::string name = symbol.substr(symbol.rfind(':') == std::string::npos ? 0 : symbol.rfind(':') + 1);
+  const bool c_form = !in_std && posix.count(name) != 0;
+  auto fits = [&](const std::string &h) {
+    const bool dot_h = h.size() > 2 && h.compare(h.size() - 2, 2, ".h") == 0;
+    return c_form ? dot_h : !dot_h;
+  };
+  for (const char *h : {"cstddef", "cstdint", "utility", "string_view", "string", "memory", "ios", "iterator",
+                        "functional", "cstdlib", "cstdio", "cstring", "ctime", "cctype", "cmath", "exception",
+                        "initializer_list", "ostream", "ratio"}) {
+    if (table.count(h) != 0 && fits(h)) return h;
+  }
+  for (const std::string &h : table) {
+    if (fits(h)) return h;
+  }
+  return table.empty() ? std::string() : *table.begin();
+}
+
+/* How an `#include` of `u.files[f]` is written from the main file.  A C
+   library header that may not be included itself is named by its includer. */
+std::string include_name(const Unit &u, int f, const std::string &main_path) {
+  for (int hops = 0; hops < 8; ++hops) {
+    const std::filesystem::path at(u.files[f].path);
+    if (!u.files[f].system && at.parent_path() == std::filesystem::path(normal(main_path)).parent_path()) {
+      return "\"" + at.filename().string() + "\"";
+    }
+    const bool closed = u.files[f].system && u.files[f].path.find("/bits/") != std::string::npos &&
+                        read_file(u.files[f].path).find(" directly") != std::string::npos;
+    int includer = -1;
+    for (size_t from = 0; from < u.files.size(); ++from) {
+      for (const Include &inc : u.files[from].includes) {
+        if (inc.target != f) continue;
+        if (!closed) return inc.angled ? "<" + inc.spelled + ">" : "\"" + inc.spelled + "\"";
+        if (includer < 0) includer = static_cast<int>(from);
+      }
+    }
+    if (includer <= 0) break;
+    f = includer;
+  }
+  return std::string();
 }
 
 }  // namespace
@@ -841,7 +892,16 @@ std::vector<Diagnostic> include_cleaner(const std::string &path, const std::stri
                                before.text == "long" || before.text == "double" || before.text == "float" ||
                                before.text == "class" || before.text == "struct" || before.text == "enum";
       const std::string next = at(i + 1);
-      if (type_before && (next == "=" || next == ";" || next == "(" || next == "{" || next == "[" || next == ")" ||
+      /* `a && f(x)` and `a > X` declare nothing: `&&` is two tokens, and a
+         `>` ends a type only when a `<` opened it. */
+      const bool logical = before.text == "&" && i > 1 && raw[i - 2].text == "&" && (next == "(" || next == ")");
+      bool comparison = before.text == ">";
+      for (size_t k = i - 1; comparison && k > 0; --k) {
+        const std::string &s = raw[k - 1].text;
+        if (s == ";" || s == "{" || s == "}" || s == "(") break;
+        if (s == "<") comparison = false;
+      }
+      if (type_before && !logical && !comparison && (next == "=" || next == ";" || next == "(" || next == "{" || next == "[" || next == ")" ||
                           next == "," || next == ":")) {
         own.insert(t.text);
       }
@@ -876,6 +936,26 @@ std::vector<Diagnostic> include_cleaner(const std::string &path, const std::stri
     }
   }
 
+  const IncludeBlock block(path, text);
+  std::set<std::string> added; /* clang-tidy adds a header at its first use */
+  auto add_include = [&](Diagnostic &d, const std::string &symbol, const std::set<std::string> *table,
+                         const FileSet &files) {
+    std::string name;
+    if (table != nullptr) {
+      const std::string h = standard_header(symbol, *table);
+      if (!h.empty()) name = "<" + h + ">";
+    } else {
+      for (int f : files) {
+        /* A fragment (`.inc`) is no header to add. */
+        if (f == 0 || (u.files[f].path.size() > 4 && u.files[f].path.compare(u.files[f].path.size() - 4, 4, ".inc") == 0)) {
+          continue;
+        }
+        name = include_name(u, f, path);
+        break;
+      }
+    }
+    if (!name.empty() && added.insert(name).second) d.fixes.push_back({block.offset_for(name), 0, "#include " + name + "\n"});
+  };
   Names reported;
   /* The providers that have one of `files`, or are a header of `symbol`; returns whether any does. */
   auto use = [&](const std::set<std::string> *table, const FileSet &files) {
@@ -912,9 +992,11 @@ std::vector<Diagnostic> include_cleaner(const std::string &path, const std::stri
     if (macro != u.macros.end() && !macro->second.count(0)) {
       const auto t = standard.headers.find(first.text);
       const bool provided = use(t == standard.headers.end() ? nullptr : &t->second, macro->second);
-      if (!provided && !own.count(first.text) && reported.insert(first.text).second && missing_includes) {
+      if (!provided && !own.count(first.text) && !u.self_macros.count(first.text) &&
+          reported.insert(first.text).second && missing_includes) {
         out.push_back({path, first.line, first.col, kCheck,
                        "no header providing \"" + first.text + "\" is directly included", {}, false});
+        add_include(out.back(), first.text, t == standard.headers.end() ? nullptr : &t->second, macro->second);
       }
       continue;
     }
@@ -967,12 +1049,6 @@ std::vector<Diagnostic> include_cleaner(const std::string &path, const std::stri
       }
       if (symbol.empty()) continue;
       if (within != nullptr && table == nullptr) table = within;
-      /* A member of a std type names no header of its own. */
-      if (symbol.compare(0, 5, "std::") == 0 && k + 1 < chain.size() && u.decls.symbols.count(symbol) != 0) {
-        const FileSet declared = u.decls.symbols[symbol];
-        use(table, declared);
-        break;
-      }
       /* std::move over a range is <algorithm>'s. */
       static const std::set<std::string> kAlgorithm = {"algorithm"};
       if (symbol == "std::move" && chain[k] + 1 < raw.size() && raw[chain[k] + 1].text == "(") {
@@ -994,10 +1070,16 @@ std::vector<Diagnostic> include_cleaner(const std::string &path, const std::stri
       const bool unsure = library && table == nullptr;
       if (!provided && !in_main && !local && !unsure && (table != nullptr || !files.empty()) &&
           missing_includes) {
-        const bool fresh = reported.insert(symbol).second;
+        /* A specialization the library declares apart is another declaration. */
+        const bool vector_bool = symbol == "std::vector" && chain[k] + 2 < raw.size() &&
+                                 raw[chain[k] + 1].text == "<" && raw[chain[k] + 2].text == "bool";
+        const bool fresh = reported.insert(vector_bool ? "std::vector<bool>" : symbol).second;
         Diagnostic d{path, name.line, name.col, kCheck,
                      "no header providing \"" + symbol + "\" is directly included", {}, false};
-        if (fresh) out.push_back(d);
+        if (fresh) {
+          add_include(d, symbol, table, files);
+          out.push_back(d);
+        }
         /* `T::make()` names T, not a function. */
         if (uses != nullptr && k + 1 == chain.size()) {
           uses->push_back({symbol, first.line, first.col, std::move(d), fresh});

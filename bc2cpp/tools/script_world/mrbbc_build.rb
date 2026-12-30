@@ -188,7 +188,12 @@ module ScriptWorldMrbbcBuild
         link_flags << '-s' unless ENV['MRBBC_KEEP_SYMBOLS'] == '1'
       else
         File.binwrite(ssa, capture(*emit, ir))
-        File.binwrite(asm, capture(codegen, ssa))
+        if ENV['QBE'].to_s.empty?
+          asm = File.join(dir, 'program.o')
+          capture(codegen, '--obj', '-o', asm, ssa)
+        else
+          File.binwrite(asm, capture(codegen, ssa))
+        end
       end
       runtime = File.join(root, 'tests/mrbbc/runtime')
       exe = File.join(dir, target)

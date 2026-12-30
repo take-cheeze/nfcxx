@@ -242,32 +242,56 @@ static void qualified_auto(a_variable_ptr v) {
     --i;
   }
   const bool east = word_before(i, "const");
-  if (!word_before(i, "auto")) return; /* `auto *x` and the rest are qualified */
+  bool starred = false; /* `auto *x`: only its pointee's const may be missing */
+  if (!word_before(i, "auto")) {
+    if (reference || i == 0 || g_text[i - 1] != '*') return;
+    --i;
+    if (!word_before(i, "auto")) return;
+    starred = true;
+  }
   const bool west = word_before(i, "const");
   const bool constant = west || east;
+  const bool loose = !constant && !starred && word_before(i, "volatile");
 
   a_type_ptr t = skip_typerefs(v->type);
   a_boolean pointee_const = FALSE;
   if (t->kind != tk_pointer || t->variant.pointer.is_reference != (reference ? 1 : 0)) return;
   a_type_ptr to = t->variant.pointer.type;
   pointee_const = (f_get_type_qualifiers(to, FALSE) & TQ_CONST) != 0;
+  if (tidy_type_allowed("readability-qualified-auto", to)) return;
+  a_type_ptr as_said = v->type; /* past the `const` of `const auto` */
+  while (as_said->kind == tk_typeref && as_said->source_corresp.name == NULL) as_said = as_said->variant.typeref.type;
+  if (as_said->kind == tk_typeref &&
+      !edg_tidy_option_bool("readability-qualified-auto", "IgnoreAliasing", TRUE)) {
+    return;
+  }
+  const char *check = "readability-qualified-auto";
   std::string was, now;
   const std::string written = a1::word_at(&v->source_corresp.decl_position);
-  if (reference) {
+  if (starred) {
+    if (west || !pointee_const || skip_typerefs(to)->kind == tk_routine) return;
+    const a_boolean mine = edg_tidy_option_exact(check, "AddConstToQualified", TRUE);
+    const a_boolean theirs = edg_tidy_option_exact("llvm-qualified-auto", "AddConstToQualified", FALSE);
+    if (!mine && !theirs) return;
+    check = tidy_split_name(check, mine, "llvm-qualified-auto", theirs);
+    was = std::string("auto *") + (east ? "const " : "") + written;
+    now = "const " + was;
+  } else if (reference) {
     if (constant || !pointee_const || skip_typerefs(to)->kind == tk_pointer) return;
     was = "auto &" + written;
     now = "const auto &" + written;
   } else {
     if (skip_typerefs(to)->kind == tk_routine) return;
-    was = std::string(constant ? "const " : "") + "auto " + written;
-    now = std::string(pointee_const ? "const " : "") + "auto *" + (constant ? "const " : "") + written;
+    was = std::string(constant ? "const " : loose ? "volatile " : "") + "auto " + written;
+    now = std::string(pointee_const ? "const " : "") + "auto *" + (constant ? "const " : loose ? "volatile " : "") +
+          written;
   }
   if (declares_more(name)) return;
   a_source_position at = v->source_corresp.decl_position;
   a_line_number line = 0;
   if (!tidy_in_primary(&at, &line) || i < g_line_starts[line - 1]) return;
   at.column -= (a_column_number)(name - i);
-  tidy_report(&at, "readability-qualified-auto", ("'" + was + "' can be declared as '" + now + "'").c_str());
+  tidy_report(&at, check, ("'" + was + "' can be declared as '" + now + "'").c_str());
 }
 
 struct Locals : bp::Visitor {

@@ -295,7 +295,7 @@ bool flow_param_value(const Shared &sh, const mrb::Irep *body, std::uint32_t reg
   if (set_by_block(*body)) return false;
   bool written = false;
   for (const mrb::Insn &w : decode_lowered(*body)) {
-    const std::vector<unsigned> def = reg_use(w).def;
+    const auto def = reg_use(w).def;
     if (w.op == mrb::OP_ENTER || std::count(def.begin(), def.end(), reg) == 0) continue;
     written = true;
     if (w.op == mrb::OP_LOADSYM) names.insert(sym_at(*body, w.args.at(1), w.pc));
@@ -349,7 +349,7 @@ bool flow_unknown_symbol(const Shared &sh, const mrb::Irep &irep, const std::vec
 std::string flow_const_name(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t i, std::uint32_t r) {
   std::size_t d = i;
   while (d > 0) {
-    const std::vector<unsigned> def = reg_use(insns[--d]).def;
+    const auto def = reg_use(insns[--d]).def;
     if (std::count(def.begin(), def.end(), r) == 0) continue;
     if (insns[d].op != mrb::OP_GETCONST && insns[d].op != mrb::OP_GETMCNST) return std::string();
     // nothing outside of insns[d+1..i] jumps into it

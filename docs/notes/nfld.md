@@ -69,6 +69,11 @@ rustc (programs and cdylibs), Go's external linking with cgo, gcc's and clang's 
 - `--wrap`, `--defsym` (a number, or a symbol and numbers added), `-z muldefs`, `--unresolved-symbols=ignore-all`,
   `--warn-unresolved-symbols` (such a name is 0).
 - `--build-id`: the first bytes of a SHA-256 of the output, as many as the hash that was asked for has; also `uuid`, `0xHEX`.
+  With no hash named (as `gcc` passes it), and for `fast` and `tree`, the SHA-256 is of each slice's CRC-32, Adler-32 and
+  size and not of its bytes: SHA-256 was a tenth of a debug link's processor time even with the processor's instructions,
+  and the two checksums take about half of that (`NfldCodec.sums`: C in `nfld-codec.c` for the compiled linker, with
+  carry-less multiplication and vector sums on x86-64; CRuby's Zlib, or nfld's own in Ruby, under CRuby). Such an ID tells one output from another (64 bits a slice) but is not a
+  cryptographic hash of the file, as `mold`'s and `lld`'s `fast` are not either; `sha1`, `sha256` and `md5` still are.
 - `--hash-style=sysv`, `gnu` and `both`; `-Map`; `-z stack-size`; `--sysroot`.
 - `--dependency-file`: a rule of `make` for the output with every file that was read, as GNU ld writes it.
 - TLS descriptors (`-mtls-dialect=gnu2`): direct in a program, kept in a shared library.

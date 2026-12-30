@@ -648,6 +648,8 @@ void size_empty(const TokenPass &pass, const Decls &decls) {
     const Decl *d = decls.var(name);
     return d && containers.count(d->type);
   };
+  /* ExcludedComparisonTypes: not compared to an empty object. */
+  const std::vector<std::string> excluded = option_list(check, "ExcludedComparisonTypes", "::std::array");
   const auto report = [&](size_t at, const std::string &how, std::vector<FixIt> fix = {}) {
     report_once(pass, t[at].line, t[at].col, check,
                 "the 'empty' method should be used to check for emptiness instead of " + how, std::move(fix));
@@ -716,7 +718,8 @@ void size_empty(const TokenPass &pass, const Decls &decls) {
           t[e + 1].kind == EDG_TOK_RPAREN) {
         empty = true;
       }
-      if (empty) report(i, "comparing to an empty object");
+      const Decl *object = decls.var(t[i].text);
+      if (empty && !(object && names_class(excluded, object->type))) report(i, "comparing to an empty object");
     }
   }
 }
@@ -783,7 +786,9 @@ void string_cstr(const TokenPass &pass, const Decls &decls) {
     } else if (is_equality(b) || b.kind == EDG_TOK_PLUS || b.kind == EDG_TOK_LT) {
       hit = from >= 2 && stringy(t[from - 2].text, 0);
     } else if (is_equality(t[to + 1]) || next == EDG_TOK_PLUS) {
-      hit = to + 2 < n && stringy(t[to + 2].text, 0);
+      /* `s.data() + s.size()` adds to a pointer: the string is not the operand. */
+      const int after = to + 3 < n ? t[to + 3].kind : EDG_TOK_SEMI;
+      hit = to + 2 < n && stringy(t[to + 2].text, 0) && after != EDG_TOK_DOT && after != EDG_TOK_LBRACKET;
     } else if (b.kind == EDG_TOK_LPAREN || b.kind == EDG_TOK_COMMA) {
       size_t p = from - 1, arg = 0;
       int depth = 0;
@@ -818,6 +823,7 @@ void string_compare(const TokenPass &pass, const Decls &decls) {
   const char *check = "readability-string-compare";
   if (!pass.is_cpp || !pass.filter.is_enabled(check)) return;
   const Toks &t = pass.toks;
+  const std::vector<std::string> classes = option_list(check, "StringLikeClasses", "");
   const size_t n = t.size();
   for (size_t i = 2; i + 2 < n; ++i) {
     decls.at = i;
@@ -825,7 +831,7 @@ void string_compare(const TokenPass &pass, const Decls &decls) {
     const bool arrow = t[i - 1].kind == EDG_TOK_ARROW;
     if (!arrow && t[i - 1].kind != EDG_TOK_DOT) continue;
     const Decl *d = decls.var(t[i - 2].text);
-    if (!d || !(is_string_type(d->type) || is_view_type(d->type)) || d->stars != (arrow ? 1 : 0)) continue;
+    if (!d || !(classes.empty() ? is_string_type(d->type) || is_view_type(d->type) : names_class(classes, d->type)) || d->stars != (arrow ? 1 : 0)) continue;
     const size_t close = find_matching(t, i + 1);
     if (close == std::string::npos || close + 2 >= n) continue;
     int depth = 0, commas = 0;
@@ -1093,9 +1099,12 @@ void more_nullptr(const TokenPass &pass, const Decls &decls) {
     if (!null(i)) continue;
     const Tok &b = t[i - 1];
     if (b.kind == EDG_TOK_LPAREN && i >= 2) {
-      if (is_word(t[i - 2]) && pointer(t[i - 2].text)) report(i); /* `m(0)` */
+      /* `m(0)`; a call of a member or of a qualified function is none. */
+      const bool qualified = i >= 3 && (t[i - 3].kind == EDG_TOK_DOT || t[i - 3].kind == EDG_TOK_ARROW ||
+                                        t[i - 3].kind == EDG_TOK_COLON_COLON);
+      if (is_word(t[i - 2]) && !qualified && pointer(t[i - 2].text)) report(i);
       const auto f = decls.params.find(t[i - 2].text);
-      if (f != decls.params.end() && !f->second.empty() && f->second[0].back() == '*') report(i);
+      if (!qualified && f != decls.params.end() && !f->second.empty() && f->second[0].back() == '*') report(i);
     } else if (b.kind == EDG_TOK_RPAREN && i >= 3 && t[i - 2].kind == EDG_TOK_STAR) {
       report(i); /* `(char *)0` */
     } else if (b.kind == EDG_TOK_ASSIGN && i >= 4) {
@@ -1109,7 +1118,7 @@ void more_nullptr(const TokenPass &pass, const Decls &decls) {
       }
       if (declared || (t[i - 3].kind == EDG_TOK_STAR && is_word(t[i - 2]) &&
                        (t[i - 4].kind == EDG_TOK_COLON_COLON || t[i - 4].kind == EDG_TOK_LPAREN ||
-                        t[i - 4].kind == EDG_TOK_COMMA || is_word(t[i - 4])))) {
+                        t[i - 4].kind == EDG_TOK_COMMA || (is_word(t[i - 4]) && !t[i - 4].is_id("return"))))) {
         report(i);
       }
     } else if (b.kind == EDG_TOK_LBRACE || b.kind == EDG_TOK_COMMA) {
@@ -1313,9 +1322,16 @@ void simplify_boolean(const TokenPass &pass) {
     if (close == std::string::npos || close + 1 >= n) continue;
     const Branch then = branch(close + 1);
     if (!then.at) continue;
+    /* The fall-through return pairs only with an `if` that is a statement of a
+       block, and not with the last of a chain of them. */
+    const int before = t[i - 1].kind;
+    const bool in_block = before == EDG_TOK_SEMI || before == EDG_TOK_LBRACE || before == EDG_TOK_RBRACE ||
+                          before == EDG_TOK_COLON;
+    const bool chained = before == EDG_TOK_SEMI && i >= 4 && literal(i - 2) && t[i - 3].is_id("return") &&
+                         t[i - 4].kind == EDG_TOK_RPAREN;
     Branch other;
     if (then.end + 1 < n && t[then.end + 1].is_id("else")) other = branch(then.end + 2);
-    else if (then.target == "return") other = branch(then.end + 1); /* `if (x) return true; return false;` */
+    else if (then.target == "return" && in_block && !chained) other = branch(then.end + 1); /* `if (x) return true; return false;` */
     if (!other.at || other.target != then.target || t[other.at].text == t[then.at].text) continue;
     report(then.at, then.target == "return" ? "in conditional return statement" : "in conditional assignment");
   }

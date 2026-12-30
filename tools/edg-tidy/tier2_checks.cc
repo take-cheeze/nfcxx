@@ -1,8 +1,11 @@
 #include "tier2_checks.h"
+
+#include "macros.h"
 #include "ext.h"
 #include "edg_tidy_bridge.h"
 
 #include <regex>
+#include <set>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -229,7 +232,7 @@ void place_at_initializer(const SourceBuffer &buf, size_t from, const std::strin
 
 /* `at` is a `return`. True if it returns `Name(...)` and a function above is
    declared to return `Name`; the diagnostic moves to the name. */
-bool place_at_repeated_return_type(const SourceBuffer &buf, size_t at, Diagnostic &d) {
+bool place_at_repeated_return_type(const SourceBuffer &buf, size_t at, Diagnostic &d, const char *cls) {
   auto is_name = [](char c) { return isalnum((unsigned char)c) || c == '_' || c == ':'; };
   if (buf.text.compare(at, 6, "return") != 0) return false;
   size_t s = at + 6;
@@ -246,8 +249,32 @@ bool place_at_repeated_return_type(const SourceBuffer &buf, size_t at, Diagnosti
     return q;
   };
   const std::string name = buf.text.substr(s, e - s);
+  const size_t arguments = e;
   e = past_arguments(e);
   if (name.empty() || e >= buf.text.size() || buf.text[e] != '(') return false;
+  /* `return T(...)` of a function returning `optional<T>` converts: it repeats
+     nothing. `name` is the wrapper itself or an alias of it. */
+  const std::string outer = cls ? cls : "";
+  if ((outer == "optional" || outer == "variant" || outer == "expected") &&
+      name.compare(name.size() < outer.size() ? 0 : name.size() - outer.size(), outer.size(), outer) != 0) {
+    const size_t alias = buf.text.find("using " + name + " =");
+    if (alias == std::string::npos || buf.text.find(outer, alias) > buf.text.find(';', alias)) return false;
+  }
+  if (outer == "<sized>" && arguments < e) return false; /* not through an alias */
+  /* A braced list of numbers would be a vector of those numbers. */
+  if ((name == "std::vector" || name == "vector") && arguments < e) {
+    static const char *const numeric[] = {"int", "unsigned", "long", "size_t", "uint32_t", "uint64_t",
+                                          "int32_t", "int64_t", "float", "double"};
+    std::string element = buf.text.substr(arguments + 1, e - arguments - 2);
+    if (element.compare(0, 5, "std::") == 0) element.erase(0, 5);
+    const size_t close = buf.text.find(')', e);
+    const bool literals = close != std::string::npos && close > e + 1 &&
+                          buf.text.substr(e + 1, close - e - 1).find_first_not_of("0123456789, -") == std::string::npos;
+    if (literals && std::find_if(std::begin(numeric), std::end(numeric),
+                                 [&](const char *t) { return element == t; }) != std::end(numeric)) {
+      return false;
+    }
+  }
   for (size_t p = buf.text.rfind(name, at - 1); p != std::string::npos && p > 0;
        p = buf.text.rfind(name, p - 1)) {
     size_t q = past_arguments(p + name.size());
@@ -382,6 +409,27 @@ size_t start_of_declaration(const std::string &code, size_t at, bool in_list) {
     }
   }
   while (p < at && isspace((unsigned char)code[p])) ++p;
+  /* Attributes written first are not part of the declaration's range. */
+  while (p + 1 < at) {
+    size_t q = p;
+    if (code.compare(p, 2, "[[") == 0) {
+      q = code.find("]]", p + 2);
+      if (q == std::string::npos) break;
+      q += 2;
+    } else if (code.compare(p, 13, "__attribute__") == 0) {
+      int depth = 0;
+      for (q = p + 13; q < at; ++q) {
+        if (code[q] == '(') ++depth;
+        else if (code[q] == ')' && --depth == 0) break;
+      }
+      ++q;
+    } else {
+      break;
+    }
+    if (q >= at) break;
+    while (q < at && isspace((unsigned char)code[q])) ++q;
+    p = q;
+  }
   return p;
 }
 
@@ -498,14 +546,34 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
   const std::string code = code_only(buf.text);
   for (const EdgSemanticDiag *one : sem_diags) {
     const EdgSemanticDiag &sd = *one;
-    if (!sd.check || !filter.is_enabled(sd.check)) continue;
+    /* A withdrawal stands whichever name of the check is enabled. */
+    if (!sd.check || (!filter.is_enabled(std::string(sd.check, strcspn(sd.check, "!="))) &&
+                      !(sd.message && strcmp(sd.message, kWithdraw) == 0))) continue;
     Diagnostic d;
     d.file = buf.path;
     d.line = sd.line;
     d.col = sd.col;
     d.check = sd.check;
+    /* `check!alias`: the alias's options leave this one out; `check=alias`: only they report it. */
+    const size_t mark = d.check.find_first_of("!=");
+    if (mark != std::string::npos) {
+      static std::set<std::string> aliases; /* Diagnostic keeps a pointer to the name */
+      const char *name = aliases.insert(d.check.substr(mark + 1)).first->c_str();
+      (d.check[mark] == '!' ? d.not_alias : d.only_alias) = name;
+      d.check.resize(mark);
+    }
     d.message = sd.message ? sd.message : "";
+    if ((d.check == "modernize-use-trailing-return-type" ||
+         d.check == "cppcoreguidelines-pro-type-static-cast-downcast") && sd.entity_name) {
+      d.hint = sd.entity_name;
+    }
     size_t at = buf.offset_of(sd.line, sd.col);
+    /* A parameter a macro writes is not at its name. */
+    if (d.check == "misc-unused-parameters" && sd.entity_name &&
+        buf.text.compare(at, strlen(sd.entity_name), sd.entity_name) != 0 &&
+        option_bool(d.check, "IgnoreMacroParameters", false)) {
+      continue;
+    }
     if (d.check == "cppcoreguidelines-pro-type-static-cast-downcast" &&
         buf.text.compare(at, 11, "static_cast") != 0) {
       continue;
@@ -526,6 +594,7 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
     /* A `goto` written here has the token check's finding, withdrawn if it is
        exempt.  clang takes one from a macro for a backward jump. */
     if (d.check == "cppcoreguidelines-avoid-goto" && sd.entity_name) {
+      if (buf.text.compare(at, 4, "goto") != 0 && option_bool(d.check, "IgnoreMacros", false)) continue;
       if (buf.text.compare(at, 4, "goto") == 0) {
         if (strcmp(sd.entity_name, "exempt") != 0) continue;
         d.message = kWithdraw;
@@ -585,6 +654,25 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
       if (p > 0 && buf.text[p - 1] == '(') {
         d.col -= static_cast<uint32_t>(at - (p - 1));
         at = p - 1;
+      }
+    }
+    /* A parenthesized conditional decays at its parenthesis. */
+    if (d.check == "cppcoreguidelines-pro-bounds-array-to-pointer-decay" && buf.text[at] != '"') {
+      size_t p = at;
+      while (p > 0 && isspace((unsigned char)code[p - 1])) --p;
+      size_t b = p > 0 ? p - 1 : 0;
+      while (b > 0 && isspace((unsigned char)code[b - 1])) --b;
+      if (p > 0 && code[p - 1] == '(' &&
+          (b == 0 || !(isalnum((unsigned char)code[b - 1]) || strchr("_)>]", code[b - 1])))) {
+        int depth = 0;
+        for (size_t i = at; i < code.size() && depth >= 0 && code[i] != ';'; ++i) {
+          depth += code[i] == '(' ? 1 : code[i] == ')' ? -1 : 0;
+          if (depth == 0 && code[i] == '?') {
+            d.col -= static_cast<uint32_t>(at - (p - 1));
+            at = p - 1;
+            break;
+          }
+        }
       }
     }
     /* clang-tidy leaves conversions that a macro wrote. */
@@ -664,6 +752,30 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
          d.check == "modernize-use-override") && at >= 2 && code.compare(at - 2, 2, "::") == 0) {
       continue;
     }
+    /* A written `virtual` gives way to the specifier. */
+    if (d.check == "modernize-use-override") {
+      const size_t s = start_of_declaration(code, at, false);
+      static const std::regex word("\\bvirtual\\b");
+      if (d.message.compare(0, 10, "redundant ") == 0) {
+        const bool over = d.message[10] == 'o', final_ = d.message[11] == 'f';
+        const std::string o = "'" + option_string(d.check, "OverrideSpelling", "override") + "'";
+        const std::string f = "'" + option_string(d.check, "FinalSpelling", "final") + "'";
+        const bool virt = at > s && std::regex_search(code.substr(s, at - s), word);
+        if (over && final_ && !option_bool(d.check, "AllowOverrideAndFinal", false)) {
+          d.message = o + " is redundant since the function is already declared " + f;
+        } else if (virt && over && !option_bool(d.check, "AllowVirtualAndOverride", false)) {
+          d.message = "'virtual' is redundant since the function is already declared " + o;
+        } else if (virt && final_) {
+          d.message = "'virtual' is redundant since the function is already declared " + f;
+        } else {
+          continue;
+        }
+      }
+      const size_t said = d.message.find("annotate this function with ");
+      if (said != std::string::npos && at > s && std::regex_search(code.substr(s, at - s), word)) {
+        d.message = "prefer using " + d.message.substr(said + 28) + " instead of 'virtual'";
+      }
+    }
     if (d.check == "misc-const-correctness") {
       /* One a macro declares is placed at the macro's name, which is where
          clang-tidy reports it: what precedes it may be another invocation. */
@@ -691,8 +803,17 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
       /* One per declaration. */
       if (!out_diags.empty() && out_diags.back().file == d.file && out_diags.back().check == d.check &&
           out_diags.back().line == d.line &&
-          out_diags.back().col == d.col) {
+          out_diags.back().col == d.col && out_diags.back().message == d.message) {
         continue;
+      }
+    }
+    /* IgnoreMacros: a class a macro writes does not have its name here. */
+    if (d.check == "cppcoreguidelines-special-member-functions" && sd.entity_name &&
+        buf.text.compare(at, strlen(sd.entity_name), sd.entity_name) != 0 &&
+        option_bool(d.check, "IgnoreMacros", true)) {
+      const size_t word = buf.text.find_first_not_of(" \t", at);
+      if (word == std::string::npos || buf.text.compare(word, 6, "class ") != 0) {
+        if (buf.text.compare(word, 7, "struct ") != 0) continue;
       }
     }
     if (d.check == "bugprone-easily-swappable-parameters") {
@@ -729,7 +850,7 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
     }
     /* Only `return Type(...)` repeating the declared return type. */
     if (d.check == "modernize-return-braced-init-list" &&
-        !place_at_repeated_return_type(buf, at, d)) {
+        !place_at_repeated_return_type(buf, at, d, sd.entity_name)) {
       continue;
     }
     /* Reported at the constructor: move to the member's initializer. */
@@ -737,7 +858,7 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
                            d.check == "readability-redundant-member-init")) {
       place_at_initializer(buf, at, sd.entity_name, d);
     }
-    if (sd.check_kind == EDG_SEM_USE_OVERRIDE) {
+    if (sd.check_kind == EDG_SEM_USE_OVERRIDE && d.message.find(" redundant ") == std::string::npos) {
       FixIt fix;
       if (compute_override_fixit(buf, sd.line, sd.col, fix)) {
         d.fixes.push_back(std::move(fix));
@@ -759,9 +880,11 @@ bool any_semantic_check(const CheckFilter &filter) {
     if (ci.tier == 2 && filter.is_enabled(ci.name)) return true;
   }
   /* Token checks whose remaining cases need types. */
-  return filter.is_enabled("readability-implicit-bool-conversion") || filter.is_enabled("modernize-use-auto") ||
-         filter.is_enabled("modernize-replace-auto-ptr") ||
-         filter.is_enabled("cppcoreguidelines-avoid-goto");
+  return filter.is_enabled("google-readability-casting") ||
+         filter.is_enabled("readability-implicit-bool-conversion") || filter.is_enabled("modernize-use-auto") ||
+         filter.is_enabled("modernize-replace-auto-ptr") || filter.is_enabled("modernize-use-nullptr") ||
+         filter.is_enabled("hicpp-use-nullptr") || filter.is_enabled("readability-container-size-empty") ||
+         filter.is_enabled("cppcoreguidelines-avoid-goto") || filter.is_enabled("cert-flp30-c");
 }
 
 bool run_tier2_checks(const SourceBuffer &buf,
@@ -814,6 +937,8 @@ bool run_tier2_checks(const SourceBuffer &buf,
     args.push_back(std_flag.empty() ? "--c++23" : std_flag);
     args.push_back("--g++");
     args.push_back("-tused");
+    /* clang's template depth: EDG's 64 stops a std::tie of many values. */
+    args.push_back("--pending_instantiations=1024");
   } else {
     args.push_back("--c");
     args.push_back(std_flag.empty() ? "--c23" : std_flag);
@@ -871,7 +996,11 @@ bool run_tier2_checks(const SourceBuffer &buf,
   std::vector<std::vector<const EdgSemanticDiag *>> per_file(headers.size() + 1);
   for (size_t i = 0; i < sem_count; ++i) {
     const size_t file = static_cast<size_t>(sem_diags[i].header + 1);
-    if (sem_diags[i].check == nullptr) {
+    if (sem_diags[i].check != nullptr && strcmp(sem_diags[i].check, "@macro") == 0) {
+      unsigned end_line = 0, end_col = 0;
+      sscanf(sem_diags[i].message, "%u %u", &end_line, &end_col);
+      note_macro_range(buf.path, sem_diags[i].line, sem_diags[i].col, end_line, end_col);
+    } else if (sem_diags[i].check == nullptr) {
       crashed.push_back(headers[file - 1]);
     } else {
       per_file[file].push_back(&sem_diags[i]);

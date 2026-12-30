@@ -969,7 +969,7 @@ module Nfld
         o.section_align[name] = n
       when "-hash-style" then hash_style(o, value.(a))
       when /\A-hash-style=(.*)/ then hash_style(o, $1)
-      when "-build-id" then o.build_id = "sha1"
+      when "-build-id" then o.build_id = "plain"
       when /\A-build-id=(.*)/ then o.build_id = $1 == "none" ? nil : $1
       when "-no-build-id" then o.build_id = nil
       when "-gc-sections" then o.gc = true
@@ -1495,6 +1495,7 @@ module Nfld
       @warned = {}
       @named = nil
       @build_id = nil
+      @build_id_sums = false
       @trees = []        # the objects of link-time optimization, in the first link
       @translated = nil
       @placed = false
@@ -2994,11 +2995,16 @@ module Nfld
     # What a static program's IFUNC relocations are called
     def irelative_name = ".rela.plt"
 
-    # .note.gnu.build-id: a hash of the output, put in when it is written (write_build_id). SHA-256's first bytes, whatever hash
-    # --build-id asks for: only its size is what others can tell.
+    # .note.gnu.build-id: a hash of the output, put in when it is written (write_file). SHA-256's first bytes, whatever hash
+    # --build-id asks for: only its size is what others can tell. With no hash named (and for `fast` and `tree`, which ask
+    # for speed) the SHA-256 is of a CRC-32 and an Adler-32 of each slice and not of the slice's bytes, as SHA-256 takes
+    # several times as long: an ID that tells one output from another, though not one that nobody can forge.
+    BUILD_ID_SIZES = { "plain" => 20, "sha1" => 20, "tree" => 20, "md5" => 16, "uuid" => 16, "fast" => 8, "sha256" => 32 }.freeze
+
     def own_build_id
       kind = @o.build_id
-      size = { "sha1" => 20, "tree" => 20, "md5" => 16, "uuid" => 16, "fast" => 8, "sha256" => 32 }[kind]
+      size = BUILD_ID_SIZES[kind]
+      @build_id_sums = kind == "plain" || kind == "fast" || kind == "tree"
       id = nil
       if kind.start_with?("0x", "0X")
         id = [kind[2..].delete("-:")].pack("H*")
@@ -3519,6 +3525,13 @@ module Nfld
 
     def build_id_hash? = !@build_id.nil? && @build_id_hash > 0
 
+    # What the build ID has of a part of the output
+    def digest(bytes)
+      return "" unless build_id_hash?
+      return Digest::SHA256.digest(bytes) unless @build_id_sums
+      NfldCodec.sums(bytes, 0, bytes.bytesize).b + [bytes.bytesize].pack("Q<") # (the compiled call's String is not binary)
+    end
+
     # parts: [section, its bytes from, to, its relocations from, to (bytes of its table)]
     class Slice
       attr_reader :pos, :parts
@@ -3645,7 +3658,7 @@ module Nfld
       else
         slice.chunks = chunks_of(slice, out)
       end
-      slice.data.nil? && build_id_hash? ? Digest::SHA256.digest(out) : ""
+      slice.data.nil? ? digest(out) : ""
     end
 
     # The slice's bytes: its sections' are joined into one String of the size that they need (one that grows as they are added
@@ -3705,7 +3718,7 @@ module Nfld
         end
       end
       File.binwrite(@o.out, tail, @file_end)
-      build_id_hash? ? Digest::SHA256.digest(text << tail) : ""
+      digest(text << tail)
     end
 
     # The same by several processes; nil when there is work for one only, or when one failed. Each takes the number of the

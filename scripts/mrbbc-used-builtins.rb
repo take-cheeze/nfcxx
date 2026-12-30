@@ -201,9 +201,9 @@ srcs.sort.each do |path|
         used[name] << 'MRBBC_M_CLONE' if fn == 'mrbbc_send_zero_dyn' && symbols.include?('clone')
         table = text[/sym_methods\[\] = \{(.*?)\};/m, 1] or abort "#{path}: no sym_methods table in yield_symbol"
         table.scan(/\{"([^"]+)", (MRBBC_M_\w+)\}/) { |n, c| used[name] << c if symbols.include?(n) }
-      elsif (fn == 'mrbbc_send1_dyn' && code =~ /\A(\w+)\[t\]\.which\z/) || (fn == 'enum_super' && code =~ /\A(iters)\[k\]\.kind\z/)
-        # a by-name table of mrbbc_send1_dyn (a send, an inject or an alias of a name known at run time) or of a super to
-        # Enumerable: the names the program has as symbols
+      elsif (%w[mrbbc_send1_dyn named_more_call].include?(fn) && code =~ /\A(\w+)\[t\]\.which\z/) || (fn == 'enum_super' && code =~ /\A(iters)\[k\]\.kind\z/)
+        # a by-name table of mrbbc_send1_dyn or named_more_call (a send, an inject or an alias of a name known at run time)
+        # or of a super to Enumerable: the names the program has as symbols
         table = text[/\b#{Regexp.last_match(1)}\[\] = \{(.*?)\};/m, 1] or abort "#{path}: no #{Regexp.last_match(1)} table in #{fn}"
         table.scan(/\{"([^"]+)", (MRBBC_\w+)\}/) { |n, c| used[name] << c if symbols.include?(n) }
       elsif FORWARDS.include?([name, fn, code])
@@ -274,6 +274,9 @@ puts "#define MRBBC_USED_TIME #{time_used ? 1 : 0}"
 # mrbrt.c's ENUM_MIXIN and ENUM_CONST
 puts "#define MRBBC_USED_ENUM_MIXIN #{ir.include?('"mrbbc_enum_wrap') ? 1 : 0}"
 puts "#define MRBBC_USED_ENUM_CONST #{ir.include?('"Enumerator\\000"') ? 1 : 0}"
+# mrbrt.c's CORE_ARITY table (mrbbc_core_arity.inc) answers a builtin called with a count known only at run time: a splat
+# and a send of a computed name. A program with neither links none of it.
+puts '#define MRBBC_NO_CORE_ARITY 1' unless ir =~ /&"mrbbc_(?:send_fail_n|send_fail_dyn_n|send_fail_dyn|send_core\w*|find_dyn\w*|send_splat\w*)"/
 puts '#define MRBBC_USED_BY_NAME 1'
 by_name.sort.each { |id, kept| puts "#define MRBBC_USED_BY_NAME_#{id} #{kept ? 1 : 0}" }
 # mrbbc_core_methods.inc's table, each list cut down to the program's symbols (a class keeps its line and its ancestors).

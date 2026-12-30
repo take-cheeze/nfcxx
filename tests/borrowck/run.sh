@@ -358,6 +358,30 @@ NFCXX_BORROWCK_CACHE=$kept $nfcxx -fborrowck -c "$tmp/keep_ok.cpp" -o "$tmp/keep
 find "$kept" -type f -exec sh -c 'for f; do tail -c +2 "$f" > "$f.x"; mv "$f.x" "$f"; done' sh {} +
 NFCXX_BORROWCK_CACHE=$kept $nfcxx -fborrowck -c "$tmp/keep_bad.cpp" -o "$tmp/keep.o" 2>"$tmp/err" && bad "cache: damaged entries hide an error" || ok "cache: damaged entries are not used"
 
+# The same for the walk that looks for released memory (HeapUse): the caller's text does not change, what its callee releases does.
+heapcache="$tmp/heapkept"
+# (only the walk of a large function is kept: HeapUse::KEPT_FORMS)
+pad=$(for i in $(seq 60); do printf 'sink += %s; ' "$i"; done)
+heap_caller="int main() { $pad int *p = new int(1); drop(p); return *p; }"
+printf 'int sink;\nvoid drop(int *p) { %s sink += *p; }\n%s\n' "$pad" "$heap_caller" > "$tmp/heap_ok.cpp"
+printf 'int sink;\nvoid drop(int *p) { delete p; }\n%s\n' "$heap_caller" > "$tmp/heap_bad.cpp"
+member_caller="int main() { $pad Box b{new int(1)}; int *p = b.p; drop(&b); return *p; }"
+printf 'struct Box { int *p; };\nint sink;\nvoid drop(Box *b) { %s sink += *b->p; }\n%s\n' "$pad" "$member_caller" > "$tmp/member_ok.cpp"
+printf 'struct Box { int *p; };\nint sink;\nvoid drop(Box *b) { delete b->p; }\n%s\n' "$member_caller" > "$tmp/member_bad.cpp"
+# (and only where it is asked for: the same compile keeps more with it than without)
+for heap in 0 1; do
+  NFCXX_BORROWCK_HEAP_CACHE=$heap NFCXX_BORROWCK_CACHE="$tmp/heap$heap" $nfcxx -fborrowck -c "$tmp/heap_ok.cpp" -o "$tmp/heap.o" 2>"$tmp/err" || { bad "heap cache: a valid program"; cat "$tmp/err"; }
+done
+if [ "$(find "$tmp/heap1" -type f | wc -l)" -gt "$(find "$tmp/heap0" -type f | wc -l)" ]; then ok "heap cache: walks are kept only when asked for"
+else bad "heap cache: NFCXX_BORROWCK_HEAP_CACHE changed nothing"; fi
+for name in heap member; do
+  for round in cold kept; do
+    NFCXX_BORROWCK_HEAP_CACHE=1 NFCXX_BORROWCK_CACHE=$heapcache $nfcxx -fborrowck -c "$tmp/${name}_ok.cpp" -o "$tmp/heap.o" 2>"$tmp/err" || { bad "$name cache ($round): a valid program"; cat "$tmp/err"; }
+    if NFCXX_BORROWCK_HEAP_CACHE=1 NFCXX_BORROWCK_CACHE=$heapcache $nfcxx -fborrowck -c "$tmp/${name}_bad.cpp" -o "$tmp/heap.o" 2>"$tmp/err"; then bad "$name cache ($round): a released pointer was used"
+    elif grep -q 'use-after-free' "$tmp/err"; then ok "$name cache ($round): the callee's release is seen"; else bad "$name cache ($round): no diagnostic"; cat "$tmp/err"; fi
+  done
+done
+
 # The checker gives the same answer with a cache that other programs filled (their functions have the same names) and with several
 # processes (--jobs): a program large enough for them, with one error in it.
 ruby -e 'puts "int sink;"

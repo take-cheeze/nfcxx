@@ -775,8 +775,8 @@ void emit_gem_guard(Ctx &c, const std::string &recv, const std::string &name) {
   if (!c.sh.gems) return;
   const std::string &tokens = c.sh.gems->tokens(name);
   if (tokens.empty()) return;
-  c.line("(eval (call void &\"mrbbc_gem_guard\" " + recv + " @\"" + symbol_data(c.sh, name) + "\" @\"" +
-         symbol_data(c.sh, " " + tokens + " ") + "\"))");
+  const std::string toks = symbol_data(c.sh, " " + tokens + " "), sym = symbol_data(c.sh, name);  // (in this order: EVAL_ORDER)
+  c.line("(eval (call void &\"mrbbc_gem_guard\" " + recv + " @\"" + sym + "\" @\"" + toks + "\"))");
 }
 
 // Jumps to the function's unwind exit when pending (a bool) holds; close_unwind_exit places the exit.
@@ -6195,11 +6195,14 @@ void recv_direct_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const Re
   }
   // A class body (and a block it runs while defining) executes its defs in order: a method defined later in the body
   // does not exist yet at an earlier call there, so no direct bind (rterr/cls_before_def). In the main body the
-  // constant load itself fails first when the class is not yet defined; in a method body (and blocks inside one) the class is complete.
+  // constant load itself fails first when the class is not yet defined; in a method body (and its blocks) the class is complete.
   if (c.kind == Kind::Class) return;
   if (c.kind == Kind::Block) {
-    const auto f = sh.frame_owner.find(&c.irep);
-    if (f == sh.frame_owner.end() || sh.method_ids.count(f->second) == 0) return;
+    for (const mrb::Irep *p = &c.irep; p != nullptr;) {
+      if (sh.class_ids.count(p) != 0) return;
+      auto it = sh.creator.find(p);
+      p = it == sh.creator.end() ? nullptr : it->second;
+    }
   }
   if (!g_direct_static_sends || g_module_mode || (in.op != mrb::OP_SEND && in.op != mrb::OP_SEND0)) return;
   const bool zero = in.op == mrb::OP_SEND0;
@@ -7037,13 +7040,17 @@ std::vector<std::pair<int, std::string>> owner_call_arms(const Shared &sh, const
       if (ij && ji) return {};
     }
   }
-  std::sort(arms.begin(), arms.end(), [&](const auto &a, const auto &b) {
-    const bool ab = may_inherit(sh, a.second, b.second);
-    const bool ba = may_inherit(sh, b.second, a.second);
-    if (ab != ba) return ab;
-    return a.first < b.first;
-  });
-  return arms;
+  // Subclasses before superclasses, otherwise by method number: each arm (they are in number order) goes before the first
+  // arm placed that its class may inherit from, or last. Not a std::sort by "inherits, else the number": that is no
+  // ordering (C < A by inheritance, A < B and B < C by number), so what a sort makes of it is the library's choice, and
+  // an arm of a superclass before its subclass's would take the subclass's instances.
+  std::vector<std::pair<int, std::string>> sorted;
+  for (const auto &arm : arms) {
+    auto at = sorted.begin();
+    while (at != sorted.end() && !may_inherit(sh, arm.second, at->second)) ++at;
+    sorted.insert(at, arm);
+  }
+  return sorted;
 }
 
 // MIXIN_ONLY: the target of a self call under a program that prepends, extends or evals a block, or -1. The name has one
@@ -7510,8 +7517,8 @@ bool emit_inline_call(Ctx &c, Shared &sh, int m, const std::string &name, unsign
         } else if (scope == sh.lexical.end() || scope->second.empty()) {
           c.line("(eval (call void &\"" + sym_str_fn("mrbbc_getconst") + "\" " + c.reg(g.args[0]) + " " + sym_str_arg(sh, cname) + "))");
         } else {
-          c.line("(eval (call void &\"" + sym_str_fn("mrbbc_getconst_lex") + "\" " + c.reg(g.args[0]) + " " +
-                 sym_str_arg(sh, const_scope(sh, body)) + " " + sym_str_arg(sh, cname) + "))");
+          const std::string sym = sym_str_arg(sh, cname), lex = sym_str_arg(sh, const_scope(sh, body));  // (in this order: EVAL_ORDER)
+          c.line("(eval (call void &\"" + sym_str_fn("mrbbc_getconst_lex") + "\" " + c.reg(g.args[0]) + " " + lex + " " + sym + "))");
         }
         emit_call_checked(c, "mrbbc_reflect", c.reg(x[0]) + " " + c.reg(x[0]) + " " + c.reg(x[0] + 1) + " (const int " + num(which) + ")");
         c.line("(label " + ok + ")");
@@ -7651,14 +7658,23 @@ bool emit_inline_call(Ctx &c, Shared &sh, int m, const std::string &name, unsign
         c.line("(goto " + label_of(jump_target(q, s16(x[0]))) + ")");
         break;
       case mrb::OP_JMPIF:
-        c.line("(if " + truthy(c, c.reg(x[0])) + " (then (goto " + label_of(jump_target(q, s16(x[1]))) + ")))");
+      {
+        const std::string to = label_of(jump_target(q, s16(x[1])));  // (before the test: EVAL_ORDER)
+        c.line("(if " + truthy(c, c.reg(x[0])) + " (then (goto " + to + ")))");
         break;
+      }
       case mrb::OP_JMPNOT:
-        c.line("(if " + falsy(c, c.reg(x[0])) + " (then (goto " + label_of(jump_target(q, s16(x[1]))) + ")))");
+      {
+        const std::string to = label_of(jump_target(q, s16(x[1])));  // (before the test: EVAL_ORDER)
+        c.line("(if " + falsy(c, c.reg(x[0])) + " (then (goto " + to + ")))");
         break;
+      }
       case mrb::OP_JMPNIL:
-        c.line("(if " + is_nil(c, c.reg(x[0])) + " (then (goto " + label_of(jump_target(q, s16(x[1]))) + ")))");
+      {
+        const std::string to = label_of(jump_target(q, s16(x[1])));  // (before the test: EVAL_ORDER)
+        c.line("(if " + is_nil(c, c.reg(x[0])) + " (then (goto " + to + ")))");
         break;
+      }
       case mrb::OP_RETURN:
         c.line("(copy " + vsize() + " " + dst + " " + c.reg(x[0]) + ")");
         c.line("(goto " + done + ")");
@@ -7869,7 +7885,7 @@ int singleton_self_target_impl(const Shared &sh, const std::string &scope, const
 // MODULE_SINGLETON: the method a send to the constant module or class `scope` runs: the one `def self.name` of scope's body
 // (for a class, the first of its superclass chain), or -1. In Kind::Main (main_kind), every owner on the chain must be
 // opened once (not in g_reopened) so the constant load guarantees the single body already ran.
-int singleton_target(const Shared &sh, const std::string &scope, const std::string &name, unsigned n, bool is_class,
+int singleton_target(const Shared &sh, const std::string &scope, const std::string &name, long n, bool is_class,
                      bool main_kind = false) {
   if (!bindable_name(sh, name) || g_binding.foreign_singletons.count(name) != 0 || g_chain_unknown_global) return -1;
   std::vector<std::string> order{scope};
@@ -7890,7 +7906,7 @@ int singleton_target(const Shared &sh, const std::string &scope, const std::stri
     if (it->second.size() != 1) return -1;
     const mrb::Irep *body = it->second.front();
     const auto id = sh.method_ids.find(body);
-    if (id == sh.method_ids.end() || sh.pruned.count(body) != 0 || !arity_takes(*body, n)) return -1;
+    if (id == sh.method_ids.end() || sh.pruned.count(body) != 0 || (n >= 0 && !arity_takes(*body, n))) return -1;
     return id->second;
   }
   return -1;

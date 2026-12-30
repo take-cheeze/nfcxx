@@ -475,7 +475,7 @@ class CudaDevicePlan
     target = vulkan? || metal? || cpu? ? { "NFCXX_CUDA_TARGET" => env("NFCXX_CUDA_TARGET") } : amd? ? { "NFCXX_CUDA_TARGET" => "amdgpu", "NFCXX_AMDGPU_ARCH" => amd_tools[0] } : { "NFCXX_SM" => @sm }
     target.merge(
       "NFCXX_CUDA_JIT" => env("NFCXX_CUDA_JIT", "0") == "1" ? "1" : "0", "NFCXX_INLINE_DEVICE" => env("NFCXX_INLINE_DEVICE", "1"),
-      "NFCXX_INLINE_DEPTH" => env("NFCXX_INLINE_DEPTH", ""),
+      "NFCXX_INLINE_DEPTH" => env("NFCXX_INLINE_DEPTH", ""), "NFCXX_INLINE_SMALL" => env("NFCXX_INLINE_SMALL", ""),
       "NFCXX_PROMOTE_SLOTS" => promote_slots, "NFCXX_UNROLL" => unroll, "NFCXX_STRUCT_SLOTS" => struct_slots,
       "NFCXX_CUDA_FMAD" => fmad, "NFCXX_CUDA_FAST_MATH" => fast_math, "NFCXX_CUDA_CHECKS" => device_checks,
       "NFCXX_CUDA_CHECK_MERGE" => check_merge, "NFCXX_CUDA_ASSUME_SINK" => assume_sink, "NFCXX_CUDA_HOIST_PARTS" => hoist_parts,
@@ -819,6 +819,9 @@ class CudaDevicePlan
     inl << "--inline=off" if env("NFCXX_INLINE_DEVICE", "1") == "0"
     depth = env("NFCXX_INLINE_DEPTH")
     inl << "--inline-depth=#{depth}" if depth
+    # NFCXX_INLINE_SMALL=N: the forms of a callee that still inlines past the depth (pathb-ptx-emit --inline-small; 0: none)
+    small = env("NFCXX_INLINE_SMALL")
+    inl << "--inline-small=#{small}" if small
     inl << "--promote=off" if promote_slots == "0"
     inl << "--unroll=off" if unroll == "0"
     inl << "--struct-slots=off" if struct_slots == "0"
@@ -1235,6 +1238,7 @@ class CudaDevicePlan
     text << "\nconst #{env("NFCXX_CUDA_MAX_CONST_BYTES", "65536")} lines #{env("NFCXX_CUDA_MAX_PTX_LINES", "1000000")}\n"
     text << "inline #{env("NFCXX_INLINE_DEVICE", "1")}\n"
     text << "inline-depth #{env("NFCXX_INLINE_DEPTH")}\n" if env("NFCXX_INLINE_DEPTH")
+    text << "inline-small #{env("NFCXX_INLINE_SMALL")}\n" if env("NFCXX_INLINE_SMALL")
     text << "promote #{promote_slots}\n" << "unroll #{unroll}\n" << "struct-slots #{struct_slots}\n"
     text << "fmad #{fmad} fast-math #{fast_math} checks #{device_checks}\n"
     text << "nc #{read_only_cache}\n" unless read_only_cache == "1"   # the default keeps the pinned keys

@@ -145,6 +145,12 @@ void prove_checks(std::vector<std::string> &lines, const std::vector<std::string
 extern bool g_inline_device;
 // --inline-depth=N (default 4): how many inlined bodies nest before a call stays a call
 extern int g_inline_depth;
+// --inline-small=N: past the depth, a callee the source marks always-inline (CUDA's __forceinline__) still inlines when
+// it has at most N forms, and any callee with at most N / 3 (a wrapper, an intrinsic of the prelude): a call is a frame
+// and an ABI move each time, more than such a body. -1 (the default): 150 when the depth is below its default of 4, where
+// a cut depth otherwise leaves every one-line helper a call (gpucc: 20505 calls in one unit, 7222 with this, in fewer
+// PTX lines; 250 made the module a third bigger and nothing faster); 0: never.
+extern int g_inline_small;
 
 // --promote=slots (the default; --promote=off turns it off): a frame slot whose every use is a whole load or store of its
 // scalar type (a 4- or 8-byte integer, a pointer, a float) lives in a register (Fn::promote_slots); the frame keeps its

@@ -17,7 +17,7 @@ struct Error {
   explicit Error(std::string w, const char *a = nullptr) : why(std::move(w)), at(a) {}
 };
 
-enum Cls : uint8_t { W, L, S, D, X, Y, None };   // X: 16 bytes in an SSE register (block copies, vectors); Y: 32 of them (Options::avx)
+enum Cls : uint8_t { W, L, S, D, X, Y, Z, None };   // X: 16 bytes in an SSE register (block copies, vectors); Y: 32 of them (Options::avx); Z: 64 (zmm)
 inline bool isfp(uint8_t c) { return c >= S; }
 
 // The operands of an instruction: 0 none, > 0 a temporary, < 0 the constant ~r of the function.
@@ -53,7 +53,7 @@ enum Op : uint8_t {
   Fsqrt, Fmin, Fmax,     // x86-64: of S or D; min, max: a < b ? a : b, a > b ? a : b (b where one is a NaN)
   Fround,                // x86-64, SSE4.1: a rounded to an integral value; cc: the mode (4 the current one, 9 down, 10 up, 11 to zero)
 };
-// The operations on vectors (classes X and Y).
+// The operations on vectors (classes X, Y and Z).
 enum VOp : uint8_t {
   VAdd, VSub, VMul, VDiv, VAnd, VAndn, VOr, VXor, VShl, VShr, VSar, VEq, VGt,   // VMul of w: the products of the lanes 0 and 2, as l (aux 1: with a sign, AVX)
   VUnpk,                 // the first lanes of a and b in turn (aux: their bytes; + 16: the last ones; a Y: of each half)
@@ -77,6 +77,7 @@ enum VOp : uint8_t {
   VSlide,                // the lanes of a from the one of number aux on
   VRound,                // as Fround (aux: the mode)
   VShufb,                // AVX: the bytes of a at the places that b says, 0 where the top bit of b's is set (pshufb, on an X; or on each half of a Y)
+  VGather,               // AVX2: the 4 bytes at b + 4 * each lane of a (a lane of w with a sign; b: an address)
   VBits,                 // x86-64: the top bits of the 16 bytes of a, as a w (pmovmskb)
 };
 enum : uint8_t { LaneB = None + 1, LaneH };   // lanes of one or two bytes (Ins::acls of a Vec)
@@ -214,6 +215,7 @@ struct Fn {
   int file = 0;                  // the number of its source file
   bool leaf = true;
   std::vector<Ref> again;        // temporaries with more than one definition (until make_ssa)
+  std::unordered_map<int32_t, int64_t> symsize;   // of the symbols that have one (Module::symsize)
 
   bool isnum(Ref r) const { return r < 0 && con[~r].sym < 0; }
   int64_t num(Ref r) const { return con[~r].v; }
@@ -255,6 +257,7 @@ struct Options {
   bool vec = false, assoc = false;   // -V, -F: vectorize loops, also sums of floats
   bool avx = false;              // -Y: with vectors of 32 bytes (AVX2)
   bool avx512 = false;           // -Yq: and products and signed shifts of l lanes (AVX-512 DQ and VL: vpmullq, vpsraq)
+  bool zmm = false;              // -Yz: loops with 64-bit lanes have vectors of 64 bytes for them (AVX-512, -mprefer-vector-width=512)
   bool rvv = false;              // -Y on riscv64: the V extension, 16 bytes of its registers
   bool report = false;           // -R: say which loops are vectorized, and why the others are not
   bool math = false;             // -M: fmin, fmax and sqrt are the C library's functions
@@ -301,6 +304,10 @@ struct Module {
   std::vector<std::string> syms;
   std::vector<Type> types;
   Options opt;
+  // The bytes of the variables of this file alone, by their names, and how many came before each (main.cpp's workers read functions in modules of their own: SIZES is the whole file's, of which the first KNOWN came before the function)
+  std::unordered_map<std::string, std::pair<int64_t, size_t>> symsize;
+  const std::unordered_map<std::string, std::pair<int64_t, size_t>> *sizes = nullptr;
+  size_t known = SIZE_MAX;
   int32_t sym(std::string_view s);
   int32_t findtype(std::string_view s) const;   // or -1
 

@@ -1093,3 +1093,41 @@ echo "=== using directive outside the libc namespace ==="
 out="$("$BIN" --checks='-*,llvmlibc-implementation-in-namespace' "$TMP/usingdir/y.cpp" -- -std=c++17 |
   sed -n 's#^.*/y.cpp:\([0-9]*:[0-9]*\): warning: .*#\1#p' | LC_ALL=C sort -t: -k1n -k2n | tr '\n' ' ')"
 assert_eq "libc using directive" "$out" '1:17 2:11 3:5 '
+
+# what is outside every linkage block is outside the namespace.
+{
+  cat >"$TMP/nsblock.cpp" <<'X'
+#ifdef __cplusplus
+extern "C" {
+#endif
+void from_header(int);
+extern int hv;
+struct HS { int a; };
+#ifdef __cplusplus
+}
+#endif
+void from_header(int) {}
+int hv = 1;
+extern "C" void braceless(void) {}
+extern "C" {
+void braced(void) {}
+int bv;
+struct In { int x; };
+}
+void braced2(void);
+extern "C" void d2(void);
+void d2(void) {}
+struct Fwd;
+static void s() {}
+template <class E, class C> struct T {};
+template <int N> void t() {}
+void lam(int n) { auto l = [](const auto &kv) { return kv; }; l(n); }
+struct jit { jit *next, *prev; };
+extern "C" { struct jit2 { jit2 *next; struct Inner *in; }; }
+extern const char al __asm__("zz");
+extern "C" const char al2 __asm__("zz2");
+X
+  out=$("$BIN" --semantic --checks='-*,llvmlibc-implementation-in-namespace' "$TMP/nsblock.cpp" -- -std=c++17 2>&1 |
+    grep -o '[0-9]*:[0-9]*: warning:' | sed 's/: warning://' | tr '\n' ' ')
+  assert_eq "what is outside every linkage block is outside the namespace" "$out" "10:6 11:5 18:6 20:6 21:8 22:13 23:36 24:23 25:6 26:8 28:19 "
+}

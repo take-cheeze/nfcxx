@@ -69,6 +69,7 @@ COMMANDS = [
     "-i sd.mkv -vf select=lt(n\\,9),setpts=N/FRAME_RATE/TB,fade=in:0:5 -c:v ffv1 OUT.mkv",
     # from frame to frame
     "-i hd.mp4 -vf lagfun -c:v ffv1 -an OUT.mkv", "-i sd.mkv -vf lagfun=decay=.99:planes=1,hflip -c:v ffv1 OUT.mkv", "-i hd.mp4 -vf tmix,lagfun=.8 -c:v libx264 OUT.mp4",
+    "-i hd.mp4 -vf hqdn3d -c:v libx264 OUT.mp4", "-i sd.mkv -vf hqdn3d=8:6:12:9,hflip -c:v ffv1 OUT.mkv",
     "-i sd.mkv -vf split[a][b];[a][b]freezeframes=first=5:last=15:replace=3 -c:v ffv1 OUT.mkv",
     # frames kept by what is in them
     "-i dup.mkv -vf decimate -c:v ffv1 OUT.mkv", "-i hd.mp4 -vf decimate=cycle=3,hflip -c:v libx264 OUT.mp4", "-i dup.mkv -vf decimate=4,tmix -c:v ffv1 OUT.mkv",
@@ -91,9 +92,33 @@ COMMANDS = [
     "-i dup.mkv -vf thumbnail=12,setpts=N/FRAME_RATE/TB -c:v ffv1 -an OUT.mkv", "-i dup.mkv -vf thumbnail -frames:v 1 OUT.png", "-i hd.mp4 -vf thumbnail=10,scale=80:45 -frames:v 1 OUT.png",
     # between the frames, and fields of the frames around
     "-i sd.mkv -vf minterpolate=fps=40:mi_mode=blend:scd_threshold=2 -c:v ffv1 OUT.mkv", "-i hd.mp4 -vf minterpolate=fps=60000/1001:mi_mode=dup -c:v ffv1 -an OUT.mkv",
+    # a source (vision_ffmpeg_sources) and the video
+    "-i sd.mkv -filter_complex color=c=red@0.4:s=60x40,format=yuva420p[c];[0:v][c]overlay=8:8:shortest=1 -c:v ffv1 OUT.mkv",
+    "-i sd.mkv -filter_complex smptebars=s=176x144,format=yuv420p[c];[c][0:v]hstack=shortest=1 -c:v ffv1 OUT.mkv",
+    "-i sd.mkv -filter_complex smptehdbars=s=200x160,format=yuv420p[c];[c][0:v]overlay=12:8:shortest=1 -c:v ffv1 OUT.mkv",
+    "-i sd.mkv -filter_complex color=gray:s=176x144,format=yuv420p[c];[c]fade=out:0:9[f];[0:v][f]overlay=shortest=1 -c:v ffv1 OUT.mkv",
+    "-i rgb.mkv -filter_complex haldclutsrc=4:r=10,format=gbrp[h];[0:v]format=gbrp[v];[v][h]haldclut=shortest=1 -c:v ffv1 OUT.mkv",
     f"-i sd.mkv -vf fieldhint=hint={HINTS}:mode=pattern -c:v ffv1 OUT.mkv", "-i tele.mkv -vf fieldmatch=order=tff:combmatch=none,realtime=speed=50,cue -c:v ffv1 OUT.mkv",
 ]
-REFUSED = ["-i sd.mkv -vf trim=start_frame=3,fade=st=1 -c:v ffv1 OUT.mkv", "-i sd.mkv -vf yadif=1,lagfun -c:v ffv1 OUT.mkv", "-i sd.mkv -vf lagfun,framestep=2 -c:v ffv1 OUT.mkv", "-i dup.mkv -vf mpdecimate -c:v ffv1 OUT.mkv", "-i dup.mkv -vf thumbnail -c:v ffv1 OUT.mkv", "-i dup.mkv -vf decimate,setpts=N/FRAME_RATE/TB -c:v ffv1 OUT.mkv", "-i sd.mkv -vf select=not(mod(n\\,3)) -c:v ffv1 OUT.mkv", "-i sd.mkv -vf split[a][b];[a][b]interleave -c:v ffv1 OUT.mkv", "-i sd.mkv -vf delogo=20:20:30:20 -c:v ffv1 OUT.mkv", "-i sd.mkv -vf telecine -c:v ffv1 OUT.mkv", "-i sd.mkv -vf untile=2x2 -c:v ffv1 OUT.mkv", "-i field.mkv -vf yadif -c:v ffv1 OUT.mkv", "-i sd.mkv -vf tinterlace=6 -c:v ffv1 OUT.mkv", "-i rgb.mkv -vf crop=160:120,negate -c:v libx264 OUT.mp4", "-i hd.mp4 -vf hflip -c:v mjpeg -pix_fmt yuvj420p OUT.avi", "-i vfr.mkv -vf hflip OUT.mkv", "-i hd.mp4 -vf hflip -r 10 OUT.mkv", "-ss 1 -i hd.mp4 -vf hflip OUT.mkv", "-i none.mp4 -vf hflip OUT.mkv",
+# filters that measure: the lines that ffmpeg prints of them, by each filter, must be those that vision_run.py prints
+MEASURED = "psnr identity msad ssim blackdetect bbox cropdetect scdet freezedetect vmafmotion corr idet siti blurdetect blockdetect blackframe".split()
+# ffmpeg first makes a graph once without frames, and these filters say so when they are freed
+EMPTY = (r"\[(?:Parsed_)?idet\S* @ [^\]]*\] [^\n]*(?:Neither: +0 Top: +0 Bottom: +0|TFF: +0 BFF: +0 Progressive: +0 Undetermined: +0)\n"
+         r"|\[(?:Parsed_)?siti\S* @ [^\]]*\] SITI Summary:\nTotal frames: 0\n(?s:.*?)Temporal Information:\n(?s:.*?)Min: [^\n]*\n")
+STATS = [*(f"-i sd.mkv -i other.mkv -lavfi {m}" for m in MEASURED[:4]), "-i sd.mkv -i other.mkv -lavfi psnr=shortest=1",
+         "-i rgb.mkv -i rgb.mkv -lavfi [0]split[a][b];[b]boxblur=2[c];[a][c]ssim", "-i sd.mkv -vf split[a][b];[b]avgblur=3[c];[a][c]msad",
+         "-i hd.mp4 -vf scdet=t=0", "-i dup.mkv -vf freezedetect=d=0.05", "-i sd.mkv -vf blackdetect=d=0:pix_th=0.4:pic_th=0.1",
+         "-i hd.mp4 -vf bbox=min_val=80", "-i hd.mp4 -vf cropdetect=limit=60:round=2:skip=0:reset=9", "-i full.mkv -vf vmafmotion",
+         "-i sd.mkv -vf boxblur,bbox=100,scdet=1,cropdetect=skip=1",
+         "-i sd.mkv -i other.mkv -lavfi corr", "-i rgb.mkv -i rgb.mkv -lavfi [0]split[a][b];[b]boxblur=2[c];[a][c]corr",
+         "-i tele.mkv -vf idet", "-i field.mkv -vf format=gray,idet=intl_thres=1:prog_thres=1:rep_thres=1", "-i hd.mp4 -vf idet",
+         "-i sd.mkv -vf siti=print_summary=1", "-i full.mkv -vf siti=print_summary=1", "-i hd.mp4 -vf blurdetect",
+         "-i sd.mkv -vf blurdetect=high=0.05:low=0.01:radius=3:block_width=32:block_height=16:block_pct=30", "-i rgb.mkv -vf blockdetect=planes=7",
+         "-i hd.mp4 -vf blockdetect=period_min=2:period_max=9", "-i hd.mp4 -vf blackframe=amount=10:threshold=90", "-i sd.mkv -vf boxblur,blackframe=0:64"]
+STATS_REFUSED = ["-i sd.mkv -vf bbox -frames:v 3", "-i sd.mkv -vf tmix,bbox", "-i sd.mkv -vf bbox,framestep=2", "-i sd.mkv -vf scdet=sc_pass=1",
+                 "-i sd.mkv -vf cropdetect=mode=mvedges", "-i sd.mkv -i other.mkv -lavfi [0]bbox[a];[a][1]psnr",
+                 "-i sd.mkv -vf idet=analyze_interlaced_flag=2", "-i sd.mkv -vf blurdetect=planes=7", "-i sd.mkv -vf tmix,idet", "-i sd.mkv -vf idet,yadif"]
+REFUSED = ["-i sd.mkv -filter_complex color,format=yuv420p -c:v ffv1 OUT.mkv", "-i sd.mkv -filter_complex color=r=10,format=yuv420p[c];[0:v][c]overlay=shortest=1 -c:v ffv1 OUT.mkv", "-i sd.mkv -vf trim=start_frame=3,fade=st=1 -c:v ffv1 OUT.mkv", "-i sd.mkv -vf yadif=1,lagfun -c:v ffv1 OUT.mkv", "-i sd.mkv -vf lagfun,framestep=2 -c:v ffv1 OUT.mkv", "-i dup.mkv -vf mpdecimate -c:v ffv1 OUT.mkv", "-i dup.mkv -vf thumbnail -c:v ffv1 OUT.mkv", "-i dup.mkv -vf decimate,setpts=N/FRAME_RATE/TB -c:v ffv1 OUT.mkv", "-i sd.mkv -vf select=not(mod(n\\,3)) -c:v ffv1 OUT.mkv", "-i sd.mkv -vf split[a][b];[a][b]interleave -c:v ffv1 OUT.mkv", "-i sd.mkv -vf delogo=20:20:30:20 -c:v ffv1 OUT.mkv", "-i sd.mkv -vf telecine -c:v ffv1 OUT.mkv", "-i sd.mkv -vf untile=2x2 -c:v ffv1 OUT.mkv", "-i field.mkv -vf yadif -c:v ffv1 OUT.mkv", "-i sd.mkv -vf tinterlace=6 -c:v ffv1 OUT.mkv", "-i rgb.mkv -vf crop=160:120,negate -c:v libx264 OUT.mp4", "-i hd.mp4 -vf hflip -c:v mjpeg -pix_fmt yuvj420p OUT.avi", "-i vfr.mkv -vf hflip OUT.mkv", "-i hd.mp4 -vf hflip -r 10 OUT.mkv", "-ss 1 -i hd.mp4 -vf hflip OUT.mkv", "-i none.mp4 -vf hflip OUT.mkv",
            "-i sd.mkv -i hd.mp4 -filter_complex vstack -c:v ffv1 OUT.mkv", "-i sd.mkv -i other.mkv -filter_complex overlay=eof_action=pass -c:v ffv1 OUT.mkv",
            "-i sd.mkv -i other.mkv -filter_complex [0:v]tmix[a];[a][1:v]hstack -c:v ffv1 OUT.mkv", "-i sd.mkv -i other.mkv -filter_complex [0:v][1:v]xfade -c:v ffv1 OUT.mkv",
            "-i sd.mkv -i other.mkv -filter_complex framepack=sbs -c:v ffv1 OUT.mkv"]
@@ -142,6 +167,32 @@ def main():
                 if why:
                     bad += 1
                     print(f"FAIL {text}: {why}")
+        def printed(lines):
+            found = (re.match(r"\[(?:Parsed_)?([a-z]+)(?:_\d+)? @ [^\]]*\] (.*)", s) for s in lines)
+            return sorted(((m[1], m[2].rstrip()) for m in found if m and m[1] in MEASURED and not m[2].startswith(("master and", "not matching"))), key=lambda x: x[0])
+        for text in STATS:
+            try:
+                said = re.sub(EMPTY, "", ff("-v", "info", *text.split(), "-f", "null", "-").stderr)
+                want = printed(said.splitlines())
+                job = vision_run.Job([FFMPEG, *text.split(), "-f", "null", "-"])
+                job.run(2)
+                got = printed(job.said)
+                # what is said in several lines must be there as a whole
+                theirs = re.sub(r"\[(?:Parsed_)?([a-z]+)(?:_\d+)? @ [^\]]*\] ", r"[\1] ", said)
+                lines = [s for s in (re.sub(r"\[(\w+) @ vision\] ", r"[\1] ", s) for s in job.said) if "\n" in s and s not in theirs]
+                why = "" if want == got and want and not lines else "".join(f"\n  {a}\n  {b}" for a, b in zip(want, got) if a != b)[:900] or f"{len(want)} and {len(got)} lines"
+            except ValueError as e:
+                why = str(e)
+            if why:
+                bad += 1
+                print(f"FAIL {text}: {why}")
+        for text in STATS_REFUSED:
+            try:
+                vision_run.Job([FFMPEG, *text.split(), "-f", "null", "-"])
+                bad += 1
+                print(f"FAIL {text}: is accepted")
+            except ValueError:
+                pass
         for text in REFUSED:
             try:
                 vision_run.Job([FFMPEG, *text.split()])
@@ -149,7 +200,7 @@ def main():
                 print(f"FAIL {text}: is accepted")
             except ValueError:
                 pass
-    n = len(COMMANDS) + len(REFUSED)
+    n = len(COMMANDS) + len(REFUSED) + len(STATS) + len(STATS_REFUSED)
     print(f"{n - bad} of {n} commands with files hold")
     return bad != 0
 

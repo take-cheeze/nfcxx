@@ -16,6 +16,17 @@
 
 namespace edgtidy {
 
+static bool builtin_type_word(const std::string &w);
+
+static bool matches_any(const std::vector<std::string> &patterns, const std::string &text) {
+  for (const std::string &p : patterns) {
+    if (edg_tidy_regex_found(p.c_str(), text.c_str())) return true;
+  }
+  return false;
+}
+
+
+
 namespace {
 
 bool is_floating_literal(const std::string &text) {
@@ -33,7 +44,9 @@ bool is_ignored_number(const std::string &text) {
     if (c != '\'') digits += c;
   }
   const bool binary = digits.size() > 1 && digits[0] == '0' && (digits[1] == 'b' || digits[1] == 'B');
+  if (option_bool(check, "IgnoreUserDefinedLiterals", false) && digits.find('_') != std::string::npos) return true;
   if (is_floating_literal(digits)) {
+    if (option_bool(check, "IgnoreAllFloatingPointValues", false)) return true;
     const double v = std::strtod(digits.c_str(), nullptr);
     if (v == 0.0) return true;
     for (const std::string &s : option_list(check, "IgnoredFloatingPointValues", "1.0;100.0;")) {
@@ -256,10 +269,86 @@ size_t find_matching(const std::vector<Tok> &toks, size_t open_idx) {
   return std::string::npos;
 }
 
+/* Where clang-tidy reports the assembler at `toks[i]` (`asm` and its
+   spellings): the statement itself, the name of the variable it labels, or
+   nowhere for the label of a function (returns npos). */
+static size_t asm_site(const std::vector<Tok> &toks, size_t i) {
+  const size_t npos = std::string::npos;
+  if (i == 0 || (i + 1 < toks.size() && toks[i + 1].kind != EDG_TOK_LPAREN)) return i;
+  /* The `(` of the group that ends at `close`. */
+  auto opener = [&](size_t close, int open_kind, int close_kind) {
+    for (int depth = 0;; --close) {
+      if (toks[close].kind == close_kind) ++depth;
+      else if (toks[close].kind == open_kind && --depth == 0) return close;
+      if (close == 0) return npos;
+    }
+  };
+  size_t k = i - 1;
+  while (k > 0) {
+    if (toks[k].kind == EDG_TOK_RPAREN) {
+      const size_t open = opener(k, EDG_TOK_LPAREN, EDG_TOK_RPAREN);
+      if (open == npos || open == 0) return i;
+      const std::string &before = toks[open - 1].text;
+      if (before == "if" || before == "for" || before == "while" || before == "switch") return i;
+      if (before == "__attribute__" || before == "__attribute") {
+        k = open >= 2 ? open - 2 : 0;
+        continue;
+      }
+      /* `(*name)(args)` declares a pointer to a function: a variable. */
+      if (toks[open - 1].kind == EDG_TOK_RPAREN && open >= 2) {
+        const size_t inner = opener(open - 1, EDG_TOK_LPAREN, EDG_TOK_RPAREN);
+        if (inner != npos && inner + 2 < open && toks[inner + 1].text == "*") return inner + 2;
+      }
+      return npos;
+    }
+    if (toks[k].kind == EDG_TOK_RBRACKET) {
+      const size_t open = opener(k, EDG_TOK_LBRACKET, EDG_TOK_RBRACKET);
+      if (open == npos || open == 0) return i;
+      k = open - 1;
+      continue;
+    }
+    const std::string &s = toks[k].text;
+    if (s == "const" || s == "noexcept" || s == "volatile" || s == "override" || s == "final") return npos;
+    if (s == "else" || s == "do") return i;
+    return toks[k].kind == EDG_TOK_IDENTIFIER ? k : i;
+  }
+  return i;
+}
+
+
 namespace {
 
 /* Find the end index (inclusive) of a single statement starting at `start`. */
 }  // namespace
+
+/* Where clang-tidy puts the closing brace of a body whose last token ends at
+   `p`: after the trailing comments of its line, before what follows them.
+   `ended` says that token is the `;` or `}` of the statement. */
+size_t closing_brace_position(const std::string &s, size_t p, bool ended) {
+  const size_t n = s.size();
+  if (!ended) {
+    for (;;) {
+      while (p < n && std::isspace(static_cast<unsigned char>(s[p]))) ++p;
+      if (s.compare(p, 2, "//") == 0) p = std::min(s.find('\n', p), n);
+      else if (s.compare(p, 2, "/*") == 0) p = std::min(s.find("*/", p + 2), n - 2) + 2;
+      else break;
+    }
+    if (p < n && s[p] == ';') ++p;
+  }
+  for (;;) {
+    while (p < n && (s[p] == ' ' || s[p] == '\t' || s[p] == '\v' || s[p] == '\f')) ++p;
+    if (s.compare(p, 2, "//") == 0) {
+      p = std::min(s.find_first_of("\r\n", p), n);
+    } else if (s.compare(p, 2, "/*") == 0) {
+      const size_t e = s.find("*/", p + 2);
+      if (e == std::string::npos || s.find('\n', p) < e) break;
+      p = e + 2;
+    } else {
+      break;
+    }
+  }
+  return p;
+}
 
 size_t find_statement_end(const std::vector<Tok> &toks, size_t start) {
   if (start >= toks.size()) return std::string::npos;
@@ -320,6 +409,11 @@ size_t find_statement_end(const std::vector<Tok> &toks, size_t start) {
   }
   return std::string::npos;
 }
+
+struct FunctionSpan {
+  size_t name, open, close, body, end;
+};
+static std::vector<FunctionSpan> function_definitions(const std::vector<Tok> &toks);
 
 namespace {
 
@@ -404,6 +498,176 @@ bool is_do_while(const std::vector<Tok> &toks, size_t while_idx) {
   return false;
 }
 
+/* What readability-function-size counts in the body `lb`..`rb` besides lines
+   and statements. */
+struct BodyCounts {
+  long long branches = 0, variables = 0, nesting = 0;
+};
+
+static BodyCounts body_counts(const std::vector<Tok> &toks, size_t lb, size_t rb) {
+  BodyCounts c;
+  long long depth = 0;
+  std::vector<bool> block; /* per open brace: a statement block, not an initializer list */
+  size_t lambda_end = 0;
+  for (size_t i = lb; i <= rb; ++i) {
+    const Tok &t = toks[i];
+    if (t.kind == EDG_TOK_LBRACE) {
+      const Tok *p = i > lb ? &toks[i - 1] : nullptr;
+      const bool is_block = !p || p->kind == EDG_TOK_RPAREN || p->kind == EDG_TOK_SEMI || p->kind == EDG_TOK_LBRACE ||
+                            p->kind == EDG_TOK_RBRACE || p->kind == EDG_TOK_COLON || p->is_id("else") ||
+                            p->is_id("do") || p->is_id("try") || p->is_id("const") || p->is_id("noexcept") ||
+                            p->is_id("mutable") || p->kind == EDG_TOK_RBRACKET;
+      block.push_back(is_block);
+      if (is_block) c.nesting = std::max(c.nesting, ++depth);
+      /* A lambda's own variables are not the function's. */
+      if (is_block && i > lambda_end && p && (p->kind == EDG_TOK_RPAREN || p->kind == EDG_TOK_RBRACKET)) {
+        size_t q = i - 1;
+        if (p->kind == EDG_TOK_RPAREN) {
+          for (int d = 0; q > lb; --q) {
+            if (toks[q].kind == EDG_TOK_RPAREN) ++d;
+            else if (toks[q].kind == EDG_TOK_LPAREN && --d == 0) break;
+          }
+          if (q > lb) --q;
+        }
+        if (toks[q].kind == EDG_TOK_RBRACKET) lambda_end = find_matching(toks, i);
+      }
+    } else if (t.kind == EDG_TOK_RBRACE && !block.empty()) {
+      if (block.back()) --depth;
+      block.pop_back();
+    }
+    if (t.is_id("if") || t.is_id("for") || t.is_id("switch") || t.is_id("do") ||
+        (t.is_id("while") && !is_do_while(toks, i))) {
+      ++c.branches;
+    }
+    const bool starts = t.kind == EDG_TOK_LBRACE || t.kind == EDG_TOK_SEMI || t.kind == EDG_TOK_RBRACE ||
+                        (t.kind == EDG_TOK_LPAREN && i > lb && toks[i - 1].is_id("for"));
+    if (!starts || i <= lambda_end || i + 2 >= rb || (i > lb && toks[i - 1].is_id("for"))) {
+      if (!(starts && t.kind == EDG_TOK_LPAREN)) continue;
+    }
+    size_t j = i + 1, words = 0;
+    if (toks[j].is_id("return") || toks[j].is_id("delete") || toks[j].is_id("throw") || toks[j].is_id("goto") ||
+        toks[j].is_id("new") || toks[j].is_id("using") || toks[j].is_id("typedef") || toks[j].is_id("case")) {
+      continue;
+    }
+    for (int angle = 0; j < rb; ++j) {
+      const Tok &w = toks[j];
+      if (w.kind == EDG_TOK_LT) ++angle;
+      else if (w.kind == EDG_TOK_GT && angle > 0) --angle;
+      else if (w.kind == EDG_TOK_GT_GT && angle > 1) angle -= 2;
+      else if (angle > 0) continue;
+      else if (w.kind == EDG_TOK_COLON_COLON || w.text == "*" || w.text == "&" || w.text == "&&") continue;
+      else if (w.text.empty() || !(std::isalpha(static_cast<unsigned char>(w.text[0])) || w.text[0] == '_')) break;
+      else if (!(j > i + 1 && toks[j - 1].kind == EDG_TOK_COLON_COLON)) ++words;
+    }
+    if (words < 2 || j >= rb) continue;
+    const int k = toks[j].kind;
+    if (!(toks[j].text == "=" || k == EDG_TOK_SEMI || k == EDG_TOK_LBRACE || k == EDG_TOK_LPAREN ||
+          k == EDG_TOK_LBRACKET || k == EDG_TOK_COMMA || k == EDG_TOK_COLON)) {
+      continue;
+    }
+    ++c.variables;
+    for (int d = 0; j < rb; ++j) { /* the further declarators */
+      const int kj = toks[j].kind;
+      if (kj == EDG_TOK_LPAREN || kj == EDG_TOK_LBRACE || kj == EDG_TOK_LBRACKET) ++d;
+      else if (kj == EDG_TOK_RPAREN || kj == EDG_TOK_RBRACE || kj == EDG_TOK_RBRACKET) --d;
+      if (d < 0 || (d == 0 && (kj == EDG_TOK_SEMI || kj == EDG_TOK_COLON))) break;
+      if (d == 0 && kj == EDG_TOK_COMMA) ++c.variables;
+    }
+  }
+  return c;
+}
+
+/* What `readability-else-after-return` needs of an `if`'s `else` for its options. */
+struct ElseShape {
+  bool last = false;                    /* the `if` ends its block */
+  bool declares = false;                /* the `else` block declares a name of its own */
+  bool uses_condition_variable = false; /* ... or uses one declared in the condition */
+};
+
+/* `[type] name =` or `{`: the name a segment of an `if` head declares, or empty. */
+static std::string declared_in(const std::vector<Tok> &toks, size_t from, size_t to) {
+  int depth = 0;
+  for (size_t i = from; i < to; ++i) {
+    const int k = toks[i].kind;
+    if (k == EDG_TOK_LPAREN || k == EDG_TOK_LBRACKET) ++depth;
+    else if (k == EDG_TOK_RPAREN || k == EDG_TOK_RBRACKET) --depth;
+    else if (depth == 0 && i >= from + 2 && (toks[i].text == "=" || k == EDG_TOK_LBRACE)) {
+      const Tok &name = toks[i - 1], &type = toks[i - 2];
+      const bool typed = type.kind == EDG_TOK_IDENTIFIER || type.text == "*" || type.text == "&" ||
+                         type.text == "&&" || type.text == ">" || type.text == "auto" || type.text == "]";
+      return name.kind == EDG_TOK_IDENTIFIER && typed ? name.text : std::string();
+    }
+  }
+  return std::string();
+}
+
+static ElseShape else_shape(const std::vector<Tok> &toks, size_t if_at, size_t close, size_t else_at) {
+  ElseShape shape;
+  const size_t n = toks.size();
+  const size_t else_end = find_statement_end(toks, else_at + 1);
+  if (else_end == std::string::npos) return shape;
+  shape.last = else_end + 1 >= n || toks[else_end + 1].kind == EDG_TOK_RBRACE;
+  size_t open = if_at + 1;
+  while (open < close && toks[open].kind != EDG_TOK_LPAREN) ++open;
+  std::vector<std::string> names;
+  for (size_t i = open + 1, from = i; i <= close; ++i) {
+    if (i < close && toks[i].kind != EDG_TOK_SEMI) continue;
+    const std::string name = declared_in(toks, from, i);
+    if (!name.empty()) names.push_back(name);
+    from = i + 1;
+  }
+  for (size_t i = else_at + 1; i <= else_end && !names.empty(); ++i) {
+    if (toks[i].kind != EDG_TOK_IDENTIFIER || toks[i - 1].text == "." || toks[i - 1].text == "->") continue;
+    if (std::find(names.begin(), names.end(), toks[i].text) != names.end()) shape.uses_condition_variable = true;
+  }
+  if (toks[else_at + 1].kind != EDG_TOK_LBRACE) return shape;
+  /* A statement of the `else` block that is `type name ...;`, or declares a type. */
+  int depth = 0;
+  for (size_t i = else_at + 1; i < else_end; ++i) {
+    const int k = toks[i].kind;
+    if (k == EDG_TOK_LBRACE || k == EDG_TOK_LPAREN) ++depth;
+    else if (k == EDG_TOK_RBRACE || k == EDG_TOK_RPAREN) --depth;
+    const bool starts = (k == EDG_TOK_LBRACE && i == else_at + 1) ||
+                        (depth == 1 && (k == EDG_TOK_SEMI || k == EDG_TOK_RBRACE));
+    if (!starts) continue;
+    size_t j = i + 1;
+    if (j >= else_end) break;
+    if (toks[j].is_id("using") || toks[j].is_id("typedef") || toks[j].is_id("struct") ||
+        toks[j].is_id("class") || toks[j].is_id("enum")) {
+      shape.declares = true;
+      break;
+    }
+    if (toks[j].is_id("return") || toks[j].is_id("delete") || toks[j].is_id("throw") || toks[j].is_id("goto") ||
+        toks[j].is_id("new") || toks[j].is_id("co_return") || toks[j].is_id("co_yield") || toks[j].is_id("co_await")) {
+      continue;
+    }
+    /* Qualified name and template arguments, then `*`/`&`, then the declared name. */
+    int angle = 0;
+    size_t words = 0;
+    for (; j < else_end; ++j) {
+      const Tok &t = toks[j];
+      if (t.kind == EDG_TOK_LT) ++angle;
+      else if (t.kind == EDG_TOK_GT && angle > 0) --angle;
+      else if (angle > 0) continue;
+      else if (t.kind == EDG_TOK_IDENTIFIER || t.text == "auto" || t.text == "const" || t.text == "int" ||
+               t.text == "unsigned" || t.text == "char" || t.text == "bool" || t.text == "long" ||
+               t.text == "double" || t.text == "float" || t.text == "static" || t.text == "short") {
+        if (j > i + 1 && toks[j - 1].kind == EDG_TOK_COLON_COLON) continue;
+        ++words;
+      } else if (t.kind != EDG_TOK_COLON_COLON && t.text != "*" && t.text != "&" && t.text != "&&") {
+        break;
+      }
+    }
+    if (words >= 2 && j < else_end &&
+        (toks[j].text == "=" || toks[j].kind == EDG_TOK_SEMI || toks[j].kind == EDG_TOK_LBRACE ||
+         toks[j].kind == EDG_TOK_LPAREN || toks[j].kind == EDG_TOK_LBRACKET || toks[j].text == ",")) {
+      shape.declares = true;
+      break;
+    }
+  }
+  return shape;
+}
+
 /* Check if branch [start..end] unconditionally ends with return/break/continue/throw.
    Returns the keyword name or nullptr. */
 const char *branch_terminating_keyword(const std::vector<Tok> &toks, size_t start, size_t end) {
@@ -465,12 +729,35 @@ bool branches_equal(const std::vector<Tok> &toks,
   return true;
 }
 
+/* What a braceless body that begins with a macro of this file is to clang-tidy:
+   '{' a compound statement, ';' several statements, 0 one statement. */
+char macro_statement_shape(const std::string &body) {
+  size_t i = body.find_first_not_of(" \t\r\n\\");
+  if (i == std::string::npos) return 0;
+  if (body[i] == '{') return '{';
+  int depth = 0;
+  for (; i < body.size(); ++i) {
+    const char c = body[i];
+    if (c == '"' || c == '\'') {
+      while (++i < body.size() && body[i] != c) i += body[i] == '\\';
+    } else if (c == '(' || c == '{') {
+      ++depth;
+    } else if (c == ')' || c == '}') {
+      --depth;
+    } else if (c == ';' && depth == 0) {
+      return ';';
+    }
+  }
+  return 0;
+}
+
 void check_control_flow(const SourceBuffer &buf,
                         const std::vector<Tok> &toks,
                         bool do_braces,
                         bool do_semi,
                         bool do_clone,
                         bool do_else_after_ret,
+                        const std::unordered_map<std::string, char> &macro_shapes,
                         std::vector<Diagnostic> &out) {
   const size_t n = toks.size();
   std::set<size_t> forced_primary, forced_google; /* bodies an earlier branch forces */
@@ -528,8 +815,10 @@ void check_control_flow(const SourceBuffer &buf,
 
     /* 2. readability-braces-around-statements */
     bool keep_primary = true, keep_google = true;
+    const auto macro = macro_shapes.find(toks[body_start].text);
+    const char shape = macro == macro_shapes.end() ? 0 : macro->second;
     if (do_braces && toks[body_start].kind != EDG_TOK_SEMI) {
-      const bool braced = toks[body_start].kind == EDG_TOK_LBRACE;
+      const bool braced = toks[body_start].kind == EDG_TOK_LBRACE || shape == '{';
       const size_t body_end = find_statement_end(toks, body_start);
       long long span = 0;
       bool before_else = false;
@@ -551,7 +840,7 @@ void check_control_flow(const SourceBuffer &buf,
       keep_google = wanted(
           option_int("google-readability-braces-around-statements", "ShortStatementLines", 1), forced_google);
     }
-    if (do_braces && toks[body_start].kind != EDG_TOK_LBRACE &&
+    if (do_braces && toks[body_start].kind != EDG_TOK_LBRACE && shape != '{' &&
         toks[body_start].kind != EDG_TOK_SEMI && keep_primary) {
       size_t body_end = find_statement_end(toks, body_start);
       Diagnostic d;
@@ -561,15 +850,15 @@ void check_control_flow(const SourceBuffer &buf,
       d.check = "readability-braces-around-statements";
       d.message = "statement should be inside braces";
       if (!keep_google) d.not_alias = "google-readability-braces-around-statements";
-      if (body_end != std::string::npos) {
-        size_t open_ins = toks[head_end].offset + toks[head_end].len;
-        size_t close_ins = toks[body_end].offset + toks[body_end].len;
-        d.fixes.push_back(FixIt{open_ins, 0, " {"});
-        if (toks[body_end].line == toks[head_end].line) {
-          d.fixes.push_back(FixIt{close_ins, 0, " }"});
+      /* A macro of several statements cannot be enclosed where it is used. */
+      if (body_end != std::string::npos && shape != ';') {
+        d.fixes.push_back(FixIt{toks[head_end].offset + toks[head_end].len, 0, " {"});
+        if (is_if && body_end + 1 < n && toks[body_end + 1].is_id("else")) {
+          d.fixes.push_back(FixIt{toks[body_end + 1].offset, 0, "} "});
         } else {
-          std::string indent = buf.line_indent(toks[i].line);
-          d.fixes.push_back(FixIt{close_ins, 0, "\n" + indent + "}"});
+          const bool ended = toks[body_end].kind == EDG_TOK_SEMI || toks[body_end].kind == EDG_TOK_RBRACE;
+          d.fixes.push_back(FixIt{closing_brace_position(buf.text, toks[body_end].offset + toks[body_end].len, ended),
+                                  0, "\n}"});
         }
       }
       out.push_back(std::move(d));
@@ -590,11 +879,22 @@ void check_control_flow(const SourceBuffer &buf,
           if (const char *kw = branch_terminating_keyword(toks, body_start, then_end)) {
             Diagnostic d;
             d.file = buf.path;
+            const ElseShape shape = else_shape(toks, i, head_end, else_idx);
+            auto reports = [&](const char *name, bool def) {
+              const bool vars = option_exact(name, "WarnOnConditionVariables", def);
+              const bool unfixable = option_exact(name, "WarnOnUnfixable", def);
+              if (shape.declares && !shape.last) return unfixable;
+              if (shape.uses_condition_variable) return vars && (shape.last || unfixable);
+              return true;
+            };
+            const bool mine = reports("readability-else-after-return", true);
+            if (!reports("llvm-else-after-return", false)) d.not_alias = "llvm-else-after-return";
+            else if (!mine) d.only_alias = "llvm-else-after-return";
             d.line = toks[else_idx].line;
             d.col = toks[else_idx].col;
             d.check = "readability-else-after-return";
             d.message = std::string("do not use 'else' after '") + kw + "'";
-            out.push_back(std::move(d));
+            if (mine || d.only_alias != nullptr) out.push_back(std::move(d));
           }
         }
 
@@ -976,7 +1276,9 @@ bool declares_name(const std::vector<Tok> &toks, size_t i) {
   }
   if (next != EDG_TOK_SEMI && next != EDG_TOK_ASSIGN && next != EDG_TOK_COMMA && next != EDG_TOK_RPAREN &&
       next != EDG_TOK_LPAREN && next != EDG_TOK_LBRACKET && next != EDG_TOK_LBRACE && next != EDG_TOK_COLON &&
-      next != EDG_TOK_GT) {
+      next != EDG_TOK_GT &&
+      /* `extern int x __asm__("y");` */
+      toks[i + 1].text != "__asm__" && toks[i + 1].text != "asm" && toks[i + 1].text != "__attribute__") {
     return false;
   }
   /* The type before the name. */
@@ -995,9 +1297,27 @@ bool declares_name(const std::vector<Tok> &toks, size_t i) {
   /* `a * b` is a declaration only where one can start. */
   if (k == 0) return true;
   const int before = toks[k - 1].kind;
+  static const std::unordered_set<std::string> specifiers = {
+      "const", "static", "extern", "inline", "virtual", "constexpr", "friend", "mutable", "volatile",
+      "typedef", "struct", "class", "union", "enum", "unsigned", "signed"};
+  if (specifiers.count(toks[k - 1].text)) return true;
+  if (before == EDG_TOK_COLON && k > 1 &&
+      (toks[k - 2].is_id("public") || toks[k - 2].is_id("private") || toks[k - 2].is_id("protected"))) {
+    return true;
+  }
+  /* `__attribute__((used)) void *f(void)` */
+  if (before == EDG_TOK_RPAREN) {
+    int depth = 0;
+    for (size_t j = k - 1; j > 0; --j) {
+      if (toks[j].kind == EDG_TOK_RPAREN) ++depth;
+      else if (toks[j].kind == EDG_TOK_LPAREN && --depth == 0) {
+        return toks[j - 1].text == "__attribute__" || toks[j - 1].text == "alignas" ||
+               toks[j - 1].text == "__declspec";
+      }
+    }
+  }
   return before == EDG_TOK_SEMI || before == EDG_TOK_LBRACE || before == EDG_TOK_RBRACE ||
-         before == EDG_TOK_LPAREN || before == EDG_TOK_COMMA || toks[k - 1].is_id("const") ||
-         toks[k - 1].is_id("static") || toks[k - 1].is_id("extern") || before == EDG_TOK_STRING /* extern "C" */ ||
+         before == EDG_TOK_LPAREN || before == EDG_TOK_COMMA || before == EDG_TOK_STRING /* extern "C" */ ||
          before == EDG_TOK_COLON_COLON;
 }
 
@@ -1063,10 +1383,10 @@ class PointerNames {
       return;
     }
     size_t j = i - 1;
-    bool star = false;
+    int star = 0;
     while (j > 0 && (toks_[j].kind == EDG_TOK_STAR || toks_[j].text == "&" || toks_[j].text == "&&" ||
                      toks_[j].text == "const")) {
-      star |= toks_[j].kind == EDG_TOK_STAR;
+      star += toks_[j].kind == EDG_TOK_STAR;
       --j;
     }
     if (toks_[j].kind == EDG_TOK_COMMA && declaring_) {
@@ -1080,6 +1400,9 @@ class PointerNames {
     if (!typed) return;
     /* `a * b` is a product unless a declaration can start at `a`. */
     if (star) {
+      for (const auto &scope : scopes_) {
+        if (scope.count(toks_[j].text) != 0) return; /* `(a * b)`: `a` is a variable */
+      }
       size_t h = j;
       while (h >= 2 && toks_[h - 1].kind == EDG_TOK_COLON_COLON) h -= 2;
       while (h > 0 && (toks_[h - 1].text == "const" || toks_[h - 1].text == "static" ||
@@ -1101,19 +1424,39 @@ class PointerNames {
   /* `members` are the pointer members, for a name declared nowhere nearer. */
   bool pointer(size_t i, const std::unordered_set<std::string> &members) const {
     const std::string &name = toks_[i].text;
+    /* Unary `*`s in front: what is compared or assigned is what it points at. */
+    int derefs = 0;
+    size_t j = i;
+    while (j >= 2 && (toks_[j - 1].kind == EDG_TOK_DOT || toks_[j - 1].kind == EDG_TOK_ARROW) &&
+           toks_[j - 2].kind == EDG_TOK_IDENTIFIER) {
+      j -= 2; /* `*a.b` */
+    }
+    while (j > 0 && toks_[j - 1].kind == EDG_TOK_STAR) {
+      --j;
+      ++derefs;
+    }
+    /* A product is not assigned to, so a `*` before `name =` dereferences. */
+    if (derefs > 0 && j > 0 && !(i + 1 < toks_.size() && toks_[i + 1].kind == EDG_TOK_ASSIGN)) {
+      const Tok &b = toks_[j - 1];
+      /* after an operand it multiplies */
+      if (b.kind == EDG_TOK_NUMBER || b.kind == EDG_TOK_RPAREN || b.kind == EDG_TOK_RBRACKET ||
+          (b.kind == EDG_TOK_IDENTIFIER && b.text != "return")) {
+        derefs = 0;
+      }
+    }
     const bool member = i > 0 && (toks_[i - 1].kind == EDG_TOK_DOT || toks_[i - 1].kind == EDG_TOK_ARROW);
     if (!member) {
       for (auto s = scopes_.rbegin(); s != scopes_.rend(); ++s) {
         const auto found = s->find(name);
-        if (found != s->end()) return found->second;
+        if (found != s->end()) return found->second > derefs;
       }
     }
-    return members.count(name) != 0;
+    return derefs == 0 && members.count(name) != 0;
   }
 
  private:
   const std::vector<Tok> &toks_;
-  std::vector<std::unordered_map<std::string, bool>> scopes_;
+  std::vector<std::unordered_map<std::string, int>> scopes_;
   bool declaring_ = false;
 };
 
@@ -1121,15 +1464,20 @@ void check_use_nullptr(const SourceBuffer &buf,
                        const std::vector<Tok> &toks,
                        std::vector<Diagnostic> &out) {
   /* Members may be declared after the functions that use them. */
-  std::unordered_set<std::string> members;
+  std::unordered_set<std::string> members, others;
   const std::vector<Scope> scopes = token_scopes(toks);
   const size_t n = toks.size();
   for (size_t i = 1; i + 1 < n; ++i) {
     if (!scopes[i].code && toks[i].kind == EDG_TOK_IDENTIFIER && toks[i - 1].kind == EDG_TOK_STAR &&
         (toks[i + 1].kind == EDG_TOK_SEMI || toks[i + 1].kind == EDG_TOK_ASSIGN)) {
       members.insert(toks[i].text);
+    } else if (!scopes[i].code && toks[i].kind == EDG_TOK_IDENTIFIER && toks[i - 1].kind == EDG_TOK_IDENTIFIER &&
+               (toks[i + 1].kind == EDG_TOK_SEMI || toks[i + 1].kind == EDG_TOK_ASSIGN)) {
+      others.insert(toks[i].text);
     }
   }
+  /* A name some class holds as a number says nothing of another's object. */
+  for (const std::string &name : others) members.erase(name);
   PointerNames names(toks);
 
   const std::vector<std::string> null_macros = option_list("modernize-use-nullptr", "NullMacros", "NULL");
@@ -1312,6 +1660,18 @@ void check_redundant_expression(const SourceBuffer &buf,
     }
     if (k == EDG_TOK_LT && rhs_end + 1 < n && toks[rhs_end + 1].kind == EDG_TOK_LT) same = false;
     if (!same || effect) continue;
+    /* `x != x` asks whether a floating number is one. */
+    if (len == 1 && toks[lhs_start].kind == EDG_TOK_IDENTIFIER && (k == EDG_TOK_EQ_EQ || k == EDG_TOK_EXCLAIM_EQ)) {
+      size_t d = lhs_start;
+      while (d-- > 1) {
+        if (toks[d].text != toks[lhs_start].text) continue;
+        size_t w = d - 1;
+        while (w > 0 && (toks[w].kind == EDG_TOK_AMP || toks[w].is_id("const"))) --w;
+        /* a declaration, not a use */
+        if (toks[w].is_id("double") || toks[w].is_id("float")) break;
+      }
+      if (d > 0 && d < lhs_start) continue;
+    }
     out.push_back({buf.path, toks[i].line, toks[i].col, "misc-redundant-expression",
                    ternary ? "'true' and 'false' expressions are equivalent" : "both sides of operator are equivalent",
                    {}, false});
@@ -1380,6 +1740,8 @@ void check_duplicate_include(const SourceBuffer &buf,
                              const std::vector<IncludeDir> &includes,
                              std::vector<Diagnostic> &out) {
   std::unordered_set<std::string> seen_top;
+  const std::vector<std::string> ignored_files =
+      option_list("readability-duplicate-include", "IgnoredFilesList", "");
   size_t checked = 0;
   for (const auto &inc : includes) {
     for (size_t p = buf.text.find('#', checked); p != std::string::npos && p < inc.offset; p = buf.text.find('#', p + 1)) {
@@ -1390,7 +1752,9 @@ void check_duplicate_include(const SourceBuffer &buf,
     }
     checked = inc.offset;
     if (inc.if_depth != 0) continue;
-    if (!seen_top.insert(inc.header).second) {
+    bool ignored_file = false;
+    for (const std::string &p : ignored_files) ignored_file |= edg_tidy_regex_found(p.c_str(), inc.header.c_str());
+    if (!seen_top.insert(inc.header).second && !ignored_file) {
       Diagnostic d;
       d.file = buf.path;
       d.line = inc.line;
@@ -1405,9 +1769,26 @@ void check_duplicate_include(const SourceBuffer &buf,
 void check_macro_usage(const SourceBuffer &buf,
                        const std::vector<RawDefine> &defines,
                        std::vector<Diagnostic> &out) {
+  const char *check = "cppcoreguidelines-macro-usage";
+  const std::string allowed = option_string(check, "AllowedRegexp", "^DEBUG_*");
+  const bool caps = option_bool(check, "CheckCapsOnly", false);
+  std::regex skip;
+  try {
+    skip = std::regex(allowed);
+  } catch (const std::regex_error &) {
+  }
   for (const auto &rd : defines) {
-    /* A constant is a macro of literals alone; DEBUG* is allowed. */
-    if (rd.empty_body || rd.name.rfind("DEBUG", 0) == 0) continue;
+    /* A constant is a macro of literals alone. */
+    if (!allowed.empty() && std::regex_search(rd.name, skip)) continue;
+    if (caps) {
+      if (std::any_of(rd.name.begin(), rd.name.end(), [](unsigned char c) { return std::islower(c); })) {
+        out.push_back({buf.path, rd.line, rd.col, check,
+                       "macro definition does not define the macro name '" + rd.name + "' using all uppercase characters",
+                       {}, false});
+      }
+      continue;
+    }
+    if (rd.empty_body) continue;
     if (!rd.literal_body && (!rd.is_func_like || rd.uses_hash)) continue;
     Diagnostic d;
     d.file = buf.path;
@@ -1576,8 +1957,17 @@ void check_extra_token_rules(const SourceBuffer &buf,
   const bool do_upper_lit = filter.is_enabled("readability-uppercase-literal-suffix");
   const bool do_mislead = filter.is_enabled("readability-misleading-indentation");
   const bool do_empty_catch = is_cpp && filter.is_enabled("bugprone-empty-catch");
+  const std::vector<std::string> catch_keywords =
+      option_list("bugprone-empty-catch", "IgnoreCatchWithKeywords", "@TODO;@FIXME");
+  const std::vector<std::string> catch_types =
+      option_list("bugprone-empty-catch", "AllowEmptyCatchForExceptions", "");
   const bool do_assign_if = by_token(filter, "bugprone-assignment-in-if-condition");
   const bool do_miss_comma = filter.is_enabled("bugprone-suspicious-missing-comma");
+  const size_t comma_size = static_cast<size_t>(option_int("bugprone-suspicious-missing-comma", "SizeThreshold", 5));
+  const size_t comma_tokens =
+      static_cast<size_t>(option_int("bugprone-suspicious-missing-comma", "MaxConcatenatedTokens", 5));
+  const double comma_ratio =
+      std::atof(option_string("bugprone-suspicious-missing-comma", "RatioThreshold", "0.2").c_str());
   const bool do_using_ns = is_cpp && filter.is_enabled("google-build-using-namespace");
   const bool do_goto = filter.is_enabled("cppcoreguidelines-avoid-goto");
 
@@ -1586,6 +1976,7 @@ void check_extra_token_rules(const SourceBuffer &buf,
   std::vector<std::string> last_access_at_depth(32);
 
 
+  size_t c_linkage_end = 0; /* the last token under `extern "C"` */
   for (size_t i = 0; i < n; ++i) {
     const Tok &t = toks[i];
 
@@ -1615,7 +2006,14 @@ void check_extra_token_rules(const SourceBuffer &buf,
     }
 
     /* 3. modernize-use-using */
-    if (do_using && t.is_id("typedef")) {
+    /* IgnoreExternC: a `typedef` that C must read too stays. */
+    if (do_using && t.is_id("extern") && i + 2 < n && toks[i + 1].text == "\"C\"" &&
+        option_bool("modernize-use-using", "IgnoreExternC", true)) {
+      size_t end = toks[i + 2].kind == EDG_TOK_LBRACE ? find_matching(toks, i + 2) : i + 2;
+      while (end < n && toks[i + 2].kind != EDG_TOK_LBRACE && toks[end].kind != EDG_TOK_SEMI) ++end;
+      c_linkage_end = end == std::string::npos ? n : end;
+    }
+    if (do_using && t.is_id("typedef") && (c_linkage_end == 0 || i > c_linkage_end)) {
       Diagnostic d{buf.path, t.line, t.col, "modernize-use-using",
                    "use 'using' instead of 'typedef'", {}, false};
       out.push_back(std::move(d));
@@ -1750,7 +2148,25 @@ void check_extra_token_rules(const SourceBuffer &buf,
     /* 13. bugprone-empty-catch: `catch (...) {}` */
     if (do_empty_catch && t.is_id("catch") && i + 1 < n && toks[i + 1].kind == EDG_TOK_LPAREN) {
       size_t rp = find_matching(toks, i + 1);
+      bool excused = false;
       if (rp != std::string::npos && rp + 2 < n &&
+          toks[rp + 1].kind == EDG_TOK_LBRACE && toks[rp + 2].kind == EDG_TOK_RBRACE) {
+        const size_t from = toks[rp + 1].offset, to = toks[rp + 2].offset;
+        const std::string body = buf.text.substr(from, to - from);
+        for (const std::string &word : catch_keywords) excused |= body.find(word) != std::string::npos;
+        /* The type the handler names, without its declarator. */
+        std::string type;
+        for (size_t k = i + 2; k < rp; ++k) {
+          if (toks[k].is_id("const") || toks[k].kind == EDG_TOK_AMP || toks[k].kind == EDG_TOK_STAR) continue;
+          if (!type.empty() && toks[k].kind == EDG_TOK_IDENTIFIER && toks[k - 1].kind != EDG_TOK_COLON_COLON) break;
+          type += toks[k].text;
+        }
+        /* Only a named type is matched, not a built-in one. */
+        for (const std::string &p : catch_types) {
+          excused |= !builtin_type_word(type) && edg_tidy_regex_found(p.c_str(), type.c_str());
+        }
+      }
+      if (!excused && rp != std::string::npos && rp + 2 < n &&
           toks[rp + 1].kind == EDG_TOK_LBRACE && toks[rp + 2].kind == EDG_TOK_RBRACE) {
         Diagnostic d{buf.path, t.line, t.col, "bugprone-empty-catch",
                      "empty catch statements hide issues; to handle exceptions appropriately, consider re-throwing, handling, or avoiding catch altogether",
@@ -1794,19 +2210,28 @@ void check_extra_token_rules(const SourceBuffer &buf,
       }
     }
 
-    /* 15. bugprone-suspicious-missing-comma: adjacent string literals inside `{ ... }` */
-    if (do_miss_comma && t.kind == EDG_TOK_STRING && i + 1 < n &&
-        toks[i + 1].kind == EDG_TOK_STRING && brace_depth > 0 &&
-        ((i > 0 && (toks[i - 1].kind == EDG_TOK_COMMA || toks[i - 1].kind == EDG_TOK_LBRACE)) ||
-         (i + 2 < n && (toks[i + 2].kind == EDG_TOK_COMMA || toks[i + 2].kind == EDG_TOK_RBRACE)))) {
-      /* Only flag when on different lines or inside a comma-separated list */
-      if (i + 2 < n && (toks[i + 2].kind == EDG_TOK_COMMA || toks[i + 2].kind == EDG_TOK_RBRACE) &&
-          i > 0 && (toks[i - 1].kind == EDG_TOK_COMMA || toks[i - 1].kind == EDG_TOK_LBRACE) &&
-          list_elements(toks, i) >= 5) {
-        Diagnostic d{buf.path, toks[i].line, toks[i].col,
-                     "bugprone-suspicious-missing-comma",
-                     "suspicious string literal, probably missing a comma", {}, false};
-        out.push_back(std::move(d));
+    /* 15. bugprone-suspicious-missing-comma: in a long list of strings, the few
+       elements that are several literals. */
+    if (do_miss_comma && t.kind == EDG_TOK_LBRACE) {
+      const size_t close = find_matching(toks, i);
+      std::vector<std::pair<size_t, size_t>> parts; /* first token, token count */
+      bool strings = close != std::string::npos;
+      for (size_t k = i + 1; strings && k < close;) {
+        const size_t from = k;
+        while (k < close && toks[k].kind == EDG_TOK_STRING) ++k;
+        strings = k > from && (k == close || toks[k].kind == EDG_TOK_COMMA);
+        parts.push_back({from, k - from});
+        ++k;
+      }
+      size_t joined = 0;
+      for (const auto &p : parts) joined += p.second > 1;
+      if (strings && parts.size() >= comma_size && joined != 0 && joined != parts.size() &&
+          static_cast<double>(joined) / parts.size() <= comma_ratio) {
+        for (const auto &p : parts) {
+          if (p.second <= 1 || p.second >= comma_tokens) continue;
+          out.push_back({buf.path, toks[p.first].line, toks[p.first].col, "bugprone-suspicious-missing-comma",
+                         "suspicious string literal, probably missing a comma", {}, false});
+        }
       }
     }
 
@@ -1848,8 +2273,51 @@ void check_wave2_token_rules(const SourceBuffer &buf,
   const bool do_hdr_global = is_cpp && is_header_path(buf.path) && filter.is_enabled("google-global-names-in-headers");
   const bool do_str_concat = is_cpp && by_token(filter, "performance-inefficient-string-concatenation");
   const bool do_const_cast = is_cpp && filter.is_enabled("cppcoreguidelines-pro-type-const-cast");
+  const bool const_cast_strict = option_bool("cppcoreguidelines-pro-type-const-cast", "StrictMode", false);
+  const std::vector<std::string> assert_macros =
+      option_list("bugprone-assert-side-effect", "AssertMacros", "assert,NSAssert,NSCAssert");
+  const std::vector<std::string> assert_ignored =
+      option_list("bugprone-assert-side-effect", "IgnoredFunctions", "__builtin_expect");
+  const bool assert_calls = option_bool("bugprone-assert-side-effect", "CheckFunctionCalls", false);
+  /* `#define mine(x) assert(x)`: a use is reported as the assert it expands to. */
+  std::unordered_map<std::string, std::string> assert_wrappers;
+  if (do_assert_se) {
+    const std::string &text = buf.text;
+    for (size_t at = 0; (at = text.find("define ", at)) != std::string::npos; ++at) {
+      const size_t open = text.find_first_of("(\n", at + 7);
+      const size_t close = open == std::string::npos ? open : text.find(')', open);
+      if (close == std::string::npos || text[open] != '(') continue;
+      const std::string name = text.substr(at + 7, open - at - 7);
+      const size_t from = text.find_first_not_of(" \t\\\n", close + 1);
+      const size_t to = from == std::string::npos ? from : text.find_first_of("( \t\n", from);
+      if (to != std::string::npos && name.find(' ') == std::string::npos &&
+          names_any(assert_macros, text.substr(from, to - from))) {
+        assert_wrappers[name] = text.substr(from, to - from);
+      }
+    }
+  }
+  std::unordered_set<std::string> const_members;
+  if (do_assert_se && assert_calls) {
+    /* `name(...) const` */
+    for (size_t i = 0; i + 2 < toks.size(); ++i) {
+      if (toks[i].kind != EDG_TOK_IDENTIFIER || toks[i + 1].kind != EDG_TOK_LPAREN) continue;
+      int depth = 0;
+      size_t j = i + 1;
+      for (; j < toks.size() && toks[j].kind != EDG_TOK_SEMI && toks[j].kind != EDG_TOK_LBRACE; ++j) {
+        if (toks[j].kind == EDG_TOK_LPAREN) ++depth;
+        else if (toks[j].kind == EDG_TOK_RPAREN && --depth == 0) break;
+      }
+      if (j + 1 < toks.size() && depth == 0 && toks[j + 1].is_id("const")) const_members.insert(toks[i].text);
+    }
+  }
   const bool do_reinterp = is_cpp && filter.is_enabled("cppcoreguidelines-pro-type-reinterpret-cast");
   const bool do_no_malloc = is_cpp && filter.is_enabled("cppcoreguidelines-no-malloc");
+  std::vector<std::string> allocations, reallocations, deallocations;
+  if (do_no_malloc) {
+    allocations = option_list("cppcoreguidelines-no-malloc", "Allocations", "::malloc;::calloc");
+    reallocations = option_list("cppcoreguidelines-no-malloc", "Reallocations", "::realloc");
+    deallocations = option_list("cppcoreguidelines-no-malloc", "Deallocations", "::free");
+  }
 
   const size_t n = toks.size();
   int brace_depth = 0;
@@ -1929,9 +2397,16 @@ void check_wave2_token_rules(const SourceBuffer &buf,
     }
 
     /* 1. cppcoreguidelines-pro-type-const-cast */
-    if (do_const_cast && t.is_id("const_cast")) {
+    /* Without StrictMode, only a cast away from const: one whose target says
+       `const` adds it. */
+    bool adds_const = false;
+    if (do_const_cast && !const_cast_strict && t.is_id("const_cast")) {
+      for (size_t k = i + 1; k < n && toks[k].kind != EDG_TOK_LPAREN; ++k) adds_const |= toks[k].is_id("const");
+    }
+    if (do_const_cast && t.is_id("const_cast") && !adds_const) {
       out.push_back({buf.path, t.line, t.col, "cppcoreguidelines-pro-type-const-cast",
-                     "do not use const_cast", {}, false});
+                     const_cast_strict ? "do not use const_cast" : "do not use const_cast to remove const qualifier",
+                     {}, false});
     }
 
     /* 2. cppcoreguidelines-pro-type-reinterpret-cast */
@@ -1940,29 +2415,52 @@ void check_wave2_token_rules(const SourceBuffer &buf,
                      "do not use reinterpret_cast", {}, false});
     }
 
-    /* 4. cppcoreguidelines-no-malloc */
-    if (do_no_malloc && (t.is_id("malloc") || t.is_id("calloc") || t.is_id("realloc") || t.is_id("free")) &&
-        i + 1 < n && toks[i + 1].kind == EDG_TOK_LPAREN &&
-        (i == 0 || (toks[i - 1].kind != EDG_TOK_DOT && toks[i - 1].kind != EDG_TOK_ARROW))) {
-      /* The call starts at its qualifier: `std::free`. */
+    /* 4. cppcoreguidelines-no-malloc: a call, not a declaration. */
+    if (do_no_malloc && t.kind == EDG_TOK_IDENTIFIER && i + 1 < n && toks[i + 1].kind == EDG_TOK_LPAREN) {
       size_t start = i;
-      if (start >= 1 && toks[start - 1].kind == EDG_TOK_COLON_COLON) {
-        start -= start >= 2 && toks[start - 2].is_id("std") ? 2 : 1;
+      std::string qualified = t.text;
+      while (start >= 2 && toks[start - 1].kind == EDG_TOK_COLON_COLON &&
+             toks[start - 2].kind == EDG_TOK_IDENTIFIER) {
+        start -= 2;
+        qualified = toks[start].text + "::" + qualified;
       }
-      out.push_back({buf.path, toks[start].line, toks[start].col, "cppcoreguidelines-no-malloc",
-                     "do not manage memory manually; consider a container or a smart pointer",
-                     {}, false});
+      if (start >= 1 && toks[start - 1].kind == EDG_TOK_COLON_COLON) --start;
+      /* `std::free` is a using-declaration of `::free`. */
+      if (qualified.compare(0, 5, "std::") == 0) qualified.erase(0, 5);
+      const int before = start > 0 ? toks[start - 1].kind : static_cast<int>(EDG_TOK_SEMI);
+      if (before != EDG_TOK_DOT && before != EDG_TOK_ARROW && before != EDG_TOK_STAR && before != EDG_TOK_AMP &&
+          (before != EDG_TOK_IDENTIFIER || toks[start - 1].is_id("return"))) {
+        const char *advice = names_any(allocations, qualified) ? "consider a container or a smart pointer"
+                             : names_any(reallocations, qualified) ? "consider std::vector or std::string"
+                             : names_any(deallocations, qualified) ? "use RAII" : nullptr;
+        if (advice != nullptr) {
+          out.push_back({buf.path, toks[start].line, toks[start].col, "cppcoreguidelines-no-malloc",
+                         std::string("do not manage memory manually; ") + advice, {}, false});
+        }
+      }
     }
 
-    /* 5. bugprone-assert-side-effect: `assert(expr)` containing `++`, `--`, or `=` */
-    if (do_assert_se && t.is_id("assert") && i + 1 < n && toks[i + 1].kind == EDG_TOK_LPAREN) {
+    /* 5. bugprone-assert-side-effect: an assert whose condition writes, or
+       calls what may with CheckFunctionCalls. */
+    if (do_assert_se && t.kind == EDG_TOK_IDENTIFIER && i + 1 < n && toks[i + 1].kind == EDG_TOK_LPAREN &&
+        (names_any(assert_macros, t.text) || assert_wrappers.count(t.text)) && !(i > 0 && toks[i - 1].is_id("define"))) {
       size_t rp = find_matching(toks, i + 1);
       if (rp != std::string::npos) {
         for (size_t k = i + 2; k < rp; ++k) {
-          if (toks[k].kind == EDG_TOK_PLUS_PLUS || toks[k].kind == EDG_TOK_MINUS_MINUS ||
-              toks[k].kind == EDG_TOK_ASSIGN || toks[k].kind == EDG_TOK_ASSIGN_OP) {
+          bool effect = toks[k].kind == EDG_TOK_PLUS_PLUS || toks[k].kind == EDG_TOK_MINUS_MINUS ||
+                        toks[k].kind == EDG_TOK_ASSIGN || toks[k].kind == EDG_TOK_ASSIGN_OP ||
+                        toks[k].is_id("new") || toks[k].is_id("delete") || toks[k].is_id("throw");
+          if (!effect && assert_calls && toks[k].kind == EDG_TOK_IDENTIFIER && k + 1 < rp &&
+              toks[k + 1].kind == EDG_TOK_LPAREN && !toks[k].is_id("sizeof") &&
+              !names_any(assert_ignored, toks[k].text)) {
+            /* A member function declared `const` changes nothing. */
+            const bool member = toks[k - 1].kind == EDG_TOK_DOT || toks[k - 1].kind == EDG_TOK_ARROW;
+            effect = !member || !const_members.count(toks[k].text);
+          }
+          if (effect) {
             out.push_back({buf.path, t.line, t.col, "bugprone-assert-side-effect",
-                           "found assert() with side effect", {}, false});
+                           "side effect in " + (assert_wrappers.count(t.text) ? assert_wrappers[t.text] : t.text) +
+                               "() condition discarded in release builds", {}, false});
             break;
           }
         }
@@ -2008,7 +2506,8 @@ void check_wave2_token_rules(const SourceBuffer &buf,
           message = "suspicious usage of 'sizeof(sizeof(...))'";
         } else if (alone && toks[first].is_id("this")) {
           message = "suspicious usage of 'sizeof(this)'; did you mean 'sizeof(*this)'";
-        } else if (alone && (toks[first].kind == EDG_TOK_NUMBER || integer_macros.count(toks[first].text))) {
+        } else if (alone && (toks[first].kind == EDG_TOK_NUMBER || integer_macros.count(toks[first].text)) &&
+                   option_bool("bugprone-sizeof-expression", "WarnOnSizeOfConstant", true)) {
           message = "suspicious usage of 'sizeof(K)'; did you mean 'K'?";
         } else if (paren && toks[first].kind == EDG_TOK_AMP) {
           message = "suspicious usage of 'sizeof()' on an expression of pointer type";
@@ -2230,6 +2729,10 @@ void check_wave3_rules(const SourceBuffer &buf,
   const bool do_reserved = filter.is_enabled("bugprone-reserved-identifier");
   const bool do_stand_empty = is_cpp && by_token(filter, "bugprone-standalone-empty");
   const bool do_susp_strcmp = filter.is_enabled("bugprone-suspicious-string-compare");
+  const bool compare_implicit = option_bool("bugprone-suspicious-string-compare", "WarnOnImplicitComparison", true);
+  const bool compare_not = option_bool("bugprone-suspicious-string-compare", "WarnOnLogicalNotComparison", false);
+  const std::vector<std::string> compare_like =
+      option_list("bugprone-suspicious-string-compare", "StringCompareLikeFunctions", "");
   const bool do_term_cont = filter.is_enabled("bugprone-terminating-continue");
   const bool do_throw_miss = is_cpp && by_token(filter, "bugprone-throw-keyword-missing");
   const bool do_avoid_bind = is_cpp && filter.is_enabled("modernize-avoid-bind");
@@ -2237,7 +2740,12 @@ void check_wave3_rules(const SourceBuffer &buf,
   const bool do_disallow = is_cpp && filter.is_enabled("modernize-replace-disallow-copy-and-assign-macro");
   const bool do_rand_shuf = is_cpp && filter.is_enabled("modernize-replace-random-shuffle");
   const bool do_data_ptr = is_cpp && filter.is_enabled("readability-container-data-pointer");
+  const std::vector<std::string> ignored_containers =
+      do_data_ptr ? option_list("readability-container-data-pointer", "IgnoredContainers", "")
+                  : std::vector<std::string>();
   const bool do_red_str_init = is_cpp && filter.is_enabled("readability-redundant-string-init");
+  const std::vector<std::string> string_names =
+      do_red_str_init ? option_list("readability-redundant-string-init", "StringNames", "") : std::vector<std::string>();
   const bool do_std_minmax = is_cpp && filter.is_enabled("readability-use-std-min-max");
   const bool do_avoid_endl = is_cpp && filter.is_enabled("performance-avoid-endl");
 
@@ -2424,15 +2932,42 @@ void check_wave3_rules(const SourceBuffer &buf,
                      "ignoring the result of 'empty()', did you mean 'clear()'?", {}, false});
     }
 
-    /* 14. bugprone-suspicious-string-compare: `if (strcmp(a, b))` without `== 0` / `!= 0` */
-    if (do_susp_strcmp && (t.is_id("strcmp") || t.is_id("strncmp") || t.is_id("strcasecmp")) &&
-        i >= 2 && toks[i - 1].kind == EDG_TOK_LPAREN && toks[i - 2].is_id("if") &&
-        i + 1 < n && toks[i + 1].kind == EDG_TOK_LPAREN) {
-      size_t rp = find_matching(toks, i + 1);
-      if (rp != std::string::npos && rp + 1 < n && toks[rp + 1].kind == EDG_TOK_RPAREN) {
-        out.push_back({buf.path, t.line, t.col, "bugprone-suspicious-string-compare",
-                       "function '" + t.text + "' is called without explicitly comparing result",
-                       {}, false});
+    /* 14. bugprone-suspicious-string-compare: a comparison function's result
+       tested as a truth value, or compared to what it need not return. */
+    if (do_susp_strcmp && t.kind == EDG_TOK_IDENTIFIER && i > 0 && i + 1 < n && toks[i + 1].kind == EDG_TOK_LPAREN &&
+        (t.text == "strcmp" || t.text == "strncmp" || t.text == "strcasecmp" || t.text == "strncasecmp" ||
+         t.text == "memcmp" || t.text == "wcscmp" || names_any(compare_like, t.text))) {
+      const size_t rp = find_matching(toks, i + 1);
+      size_t s = i;
+      if (s > 1 && toks[s - 1].kind == EDG_TOK_COLON_COLON) s -= toks[s - 2].is_id("std") ? 2 : 1;
+      if (rp != std::string::npos && rp + 2 < n && s > 1) {
+        const auto say = [&](const Tok &at, const char *how) {
+          out.push_back({buf.path, at.line, at.col, "bugprone-suspicious-string-compare",
+                         "function '" + t.text + "' " + how, {}, false});
+        };
+        const auto nonzero = [&](size_t k) {
+          if (toks[k].text == "-") ++k;
+          const std::string &v = toks[k].text;
+          return !v.empty() && isdigit(static_cast<unsigned char>(v[0])) && v.find_first_of("123456789") != std::string::npos;
+        };
+        const auto comparison = [&](size_t k) {
+          const std::string &v = toks[k].text;
+          return v == "==" || v == "!=" || v == "<" || v == ">" || v == "<=" || v == ">=";
+        };
+        const auto joins = [&](size_t k) {
+          return toks[k].text == "&&" || toks[k].text == "||" || toks[k].text == "?";
+        };
+        const Tok &before = toks[s - 1];
+        const bool negated = before.text == "!";
+        if (comparison(rp + 1) && nonzero(rp + 2)) {
+          say(toks[s], "is compared to a suspicious constant");
+        } else if (negated) {
+          if (compare_not) say(toks[s], "is compared using logical not operator");
+        } else if (compare_implicit && (toks[rp + 1].kind == EDG_TOK_RPAREN || joins(rp + 1)) &&
+                   (joins(s - 1) || (before.kind == EDG_TOK_LPAREN &&
+                                     (toks[s - 2].is_id("if") || toks[s - 2].is_id("while"))))) {
+          say(toks[s], "is called without explicitly comparing result");
+        }
       }
     }
 
@@ -2530,6 +3065,34 @@ void check_wave3_rules(const SourceBuffer &buf,
         toks[i + 4].kind == EDG_TOK_RBRACKET &&
         (i == 0 || toks[i - 1].kind == EDG_TOK_LPAREN || toks[i - 1].kind == EDG_TOK_COMMA ||
          toks[i - 1].kind == EDG_TOK_ASSIGN || toks[i - 1].is_id("return"))) {
+      if (!ignored_containers.empty()) {
+        /* The type its declaration names, as `std::vector` or `Name`. */
+        std::string type;
+        for (size_t k = 0; k + 1 < i && type.empty(); ++k) {
+          size_t j = k + 1;
+          if (toks[k].kind != EDG_TOK_IDENTIFIER) continue;
+          if (toks[j].kind == EDG_TOK_LT) {
+            for (int depth = 0; j < i && toks[j].kind != EDG_TOK_SEMI; ++j) {
+              if (toks[j].kind == EDG_TOK_LT) ++depth;
+              else if (toks[j].kind == EDG_TOK_GT) --depth;
+              else if (toks[j].kind == EDG_TOK_GT_GT) depth -= 2;
+              if (depth <= 0) break;
+            }
+            ++j;
+          }
+          while (toks[j].kind == EDG_TOK_AMP || toks[j].kind == EDG_TOK_STAR) ++j;
+          if (j < i && toks[j].text == toks[i + 1].text && toks[j - 1].kind != EDG_TOK_DOT && toks[k].text != "return") {
+            size_t from = k;
+            type = toks[k].text;
+            while (from >= 2 && toks[from - 1].kind == EDG_TOK_COLON_COLON) {
+              from -= 2;
+              type = toks[from].text + "::" + type;
+            }
+          }
+        }
+        if (type.compare(0, 5, "std::") == 0 && type == "std::string") type = "std::basic_string";
+        if (!type.empty() && matches_any(ignored_containers, "::" + type)) continue;
+      }
       size_t end_off = toks[i + 4].offset + toks[i + 4].len;
       Diagnostic d{buf.path, t.line, t.col, "readability-container-data-pointer",
                    "'data' should be used for accessing the data pointer instead of taking the address of the 0-th element",
@@ -2541,7 +3104,9 @@ void check_wave3_rules(const SourceBuffer &buf,
     }
 
     /* 24. readability-redundant-string-init: `std::string s = "";` or `std::string s("");` */
-    if (do_red_str_init && t.is_id("string") && i + 3 < n &&
+    if (do_red_str_init && (string_names.empty() ? t.is_id("string")
+                                                 : t.kind == EDG_TOK_IDENTIFIER && names_class(string_names, t.text)) &&
+        i + 3 < n &&
         toks[i + 1].kind == EDG_TOK_IDENTIFIER) {
       if (toks[i + 2].kind == EDG_TOK_ASSIGN && toks[i + 3].kind == EDG_TOK_STRING &&
           toks[i + 3].text == "\"\"") {
@@ -2557,20 +3122,59 @@ void check_wave3_rules(const SourceBuffer &buf,
       }
     }
 
-    /* 25. readability-use-std-min-max: `if (a < b) a = b;` or `if (a > b) a = b;` */
-    if (do_std_minmax && t.is_id("if") && i + 8 < n &&
-        toks[i + 1].kind == EDG_TOK_LPAREN && toks[i + 2].kind == EDG_TOK_IDENTIFIER &&
-        (toks[i + 3].kind == EDG_TOK_LT || toks[i + 3].kind == EDG_TOK_GT) &&
-        toks[i + 4].kind == EDG_TOK_IDENTIFIER && toks[i + 5].kind == EDG_TOK_RPAREN) {
-      size_t body = i + 6;
-      if (toks[body].kind == EDG_TOK_LBRACE && body + 1 < n) ++body;
-      if (body + 3 < n && toks[body].text == toks[i + 2].text &&
-          toks[body + 1].kind == EDG_TOK_ASSIGN && toks[body + 2].text == toks[i + 4].text &&
-          toks[body + 3].kind == EDG_TOK_SEMI) {
-        out.push_back({buf.path, t.line, t.col, "readability-use-std-min-max",
-                       toks[i + 3].kind == EDG_TOK_LT ? "use `std::max` instead of `<`"
-                                                      : "use `std::min` instead of `>`",
-                       {}, false});
+    /* 25. readability-use-std-min-max: `if (a < b) a = b;`, either operand
+       assigned the other. */
+    if (do_std_minmax && t.is_id("if") && i + 1 < n && toks[i + 1].kind == EDG_TOK_LPAREN &&
+        (i == 0 || !toks[i - 1].is_id("else"))) {
+      const size_t close = find_matching(toks, i + 1);
+      size_t op = 0;
+      bool single = close != std::string::npos;
+      for (size_t k = i + 2; single && k < close; ++k) {
+        const int kk = toks[k].kind;
+        if (kk == EDG_TOK_LPAREN) {
+          k = find_matching(toks, k);
+          single = k != std::string::npos && k < close;
+        } else if (kk == EDG_TOK_AMP_AMP || kk == EDG_TOK_PIPE_PIPE || kk == EDG_TOK_QUESTION) {
+          single = false;
+        } else if ((toks[k].text == "<" || toks[k].text == ">" || toks[k].text == "<=" || toks[k].text == ">=") &&
+                   !template_opens(toks, k)) {
+          if (op != 0 && toks[k].text == "<") single = false;
+          if (op == 0) op = k;
+        }
+      }
+      if (single && op > i + 2 && op + 1 < close && close + 1 < n) {
+        size_t body = close + 1;
+        const bool braced = toks[body].kind == EDG_TOK_LBRACE;
+        if (braced) ++body;
+        /* Whether the tokens at `at` spell the condition's [from, to). */
+        const auto spells = [&](size_t at, size_t from, size_t to) {
+          if (at + (to - from) >= n) return false;
+          for (size_t k = 0; k < to - from; ++k) {
+            if (toks[at + k].text != toks[from + k].text) return false;
+          }
+          return true;
+        };
+        int assigned = 0; /* 1: the left operand, 2: the right one */
+        size_t end = 0;
+        for (int side = 1; side <= 2 && assigned == 0; ++side) {
+          const size_t lf = side == 1 ? i + 2 : op + 1, lt = side == 1 ? op : close;
+          const size_t rf = side == 1 ? op + 1 : i + 2, rt = side == 1 ? close : op;
+          const size_t eq = body + (lt - lf), semi = eq + 1 + (rt - rf);
+          if (spells(body, lf, lt) && eq < n && toks[eq].kind == EDG_TOK_ASSIGN && spells(eq + 1, rf, rt) &&
+              semi < n && toks[semi].kind == EDG_TOK_SEMI) {
+            assigned = side;
+            end = semi;
+          }
+        }
+        if (braced && assigned != 0 && (end + 1 >= n || toks[end + 1].kind != EDG_TOK_RBRACE)) assigned = 0;
+        if (braced) ++end;
+        if (assigned != 0 && (end + 1 >= n || !toks[end + 1].is_id("else"))) {
+          const bool less = toks[op].text[0] == '<';
+          out.push_back({buf.path, t.line, t.col, "readability-use-std-min-max",
+                         std::string("use `std::") + (less == (assigned == 1) ? "max" : "min") + "` instead of `" +
+                             toks[op].text + "`",
+                         {}, false});
+        }
       }
     }
 
@@ -2636,9 +3240,13 @@ void check_wave4_rules(const SourceBuffer &buf,
   bool do_macro_enum = is_cpp && filter.is_enabled("modernize-macro-to-enum");
   bool do_minmax_il = is_cpp && filter.is_enabled("modernize-min-max-use-initializer-list");
   bool do_raw_str = is_cpp && filter.is_enabled("modernize-raw-string-literal");
+  const bool shorter_raw = do_raw_str && option_bool("modernize-raw-string-literal", "ReplaceShorterLiterals", false);
   bool do_shrink = is_cpp && filter.is_enabled("modernize-shrink-to-fit");
   bool do_unary_sa = is_cpp && filter.is_enabled("modernize-unary-static-assert");
   bool do_use_noexc = is_cpp && filter.is_enabled("modernize-use-noexcept");
+  const std::string noexcept_macro =
+      do_use_noexc ? option_string("modernize-use-noexcept", "ReplacementString", "") : std::string();
+  const bool noexcept_false = option_bool("modernize-use-noexcept", "UseNoexceptFalse", true);
   bool do_scoped_lk = is_cpp && filter.is_enabled("modernize-use-scoped-lock");
   bool do_uncaught = is_cpp && filter.is_enabled("modernize-use-uncaught-exceptions");
   bool do_build_ns = is_cpp && filter.is_enabled("google-build-namespaces");
@@ -2655,10 +3263,11 @@ void check_wave4_rules(const SourceBuffer &buf,
   bool do_self_asgn = is_cpp && filter.is_enabled("bugprone-unhandled-self-assignment");
   bool do_do_while = filter.is_enabled("cppcoreguidelines-avoid-do-while");
   bool do_no_asm = filter.is_enabled("hicpp-no-assembler");
+  /* A front-end run tells the variables apart: these tokens are for --fast. */
+  bool do_flp30 = !edg_tidy_semantic_run && filter.is_enabled("cert-flp30-c");
   bool do_msc50 = is_cpp && filter.is_enabled("cert-msc50-cpp");
   bool do_msc51 = is_cpp && by_token(filter, "cert-msc51-cpp");
   bool do_err34 = filter.is_enabled("cert-err34-c");
-  bool do_flp30 = filter.is_enabled("cert-flp30-c");
 
   const size_t n = toks.size();
   bool is_header = is_header_path(buf.path);
@@ -2773,6 +3382,7 @@ void check_wave4_rules(const SourceBuffer &buf,
   }
 
   size_t locks_reported_to = 0;
+  std::unordered_set<std::string> lock_aliases;
   for (size_t i = 0; i < n; ++i) {
     const Tok &t = toks[i];
 
@@ -2877,9 +3487,11 @@ void check_wave4_rules(const SourceBuffer &buf,
       }
       /* R"(...)", or R"lit(...)lit" when the text closes the former. */
       const size_t delimiters = value.find(")\"") == std::string::npos ? 0 : 6;
-      if (escaped && !other && value.size() + 5 + delimiters <= t.text.size()) {
+      if (escaped && !other && (shorter_raw || value.size() + 5 + delimiters <= t.text.size())) {
+        const std::string mark = delimiters ? "lit" : "";
         out.push_back({buf.path, t.line, t.col, "modernize-raw-string-literal",
-                       "escaped string literal can be written as a raw string literal", {}, false});
+                       "escaped string literal can be written as a raw string literal",
+                       {{t.offset, t.len, "R\"" + mark + "(" + value + ")" + mark + "\""}}, false});
       }
     }
 
@@ -2922,15 +3534,54 @@ void check_wave4_rules(const SourceBuffer &buf,
       }
     }
 
-    /* 9. modernize-use-noexcept: `throw()` -> `noexcept` */
-    if (do_use_noexc && t.is_id("throw") && i + 2 < n &&
-        toks[i + 1].kind == EDG_TOK_LPAREN && toks[i + 2].kind == EDG_TOK_RPAREN &&
-        i > 0 && (toks[i - 1].kind == EDG_TOK_RPAREN || toks[i - 1].is_id("const") ||
-                  toks[i - 1].is_id("volatile") || toks[i - 1].is_id("override"))) {
-      size_t end_off = toks[i + 2].offset + toks[i + 2].len;
-      out.push_back({buf.path, t.line, t.col, "modernize-use-noexcept",
-                     "dynamic exception specification 'throw()' is deprecated; consider using 'noexcept' instead",
-                     {{t.offset, end_off - t.offset, "noexcept"}}, false});
+    /* 9. modernize-use-noexcept: `throw()` and `throw(T)` as a specification. */
+    if (do_use_noexc && t.is_id("throw") && i + 2 < n && toks[i + 1].kind == EDG_TOK_LPAREN && i > 0 &&
+        (toks[i - 1].kind == EDG_TOK_RPAREN || toks[i - 1].is_id("const") ||
+         toks[i - 1].is_id("volatile") || toks[i - 1].is_id("override"))) {
+      const size_t rp = find_matching(toks, i + 1);
+      /* A throw expression is followed by no body, `;`, `=` or `override`. */
+      const bool spec = rp != std::string::npos && rp + 1 < n &&
+                        (rp == i + 2 || toks[rp + 1].kind == EDG_TOK_LBRACE || toks[rp + 1].kind == EDG_TOK_SEMI ||
+                         toks[rp + 1].kind == EDG_TOK_ASSIGN);
+      /* `if (c) throw (e);` is no specification. */
+      bool expression = false;
+      if (spec && rp != i + 2 && toks[i - 1].kind == EDG_TOK_RPAREN) {
+        int depth = 0;
+        for (size_t k = i; k-- > 0;) {
+          if (toks[k].kind == EDG_TOK_RPAREN) ++depth;
+          else if (toks[k].kind == EDG_TOK_LPAREN && --depth == 0) {
+            expression = k > 0 && (toks[k - 1].is_id("if") || toks[k - 1].is_id("while") ||
+                                   toks[k - 1].is_id("for") || toks[k - 1].is_id("switch"));
+            break;
+          }
+        }
+      }
+      if (spec && !expression) {
+        const size_t end_off = toks[rp].offset + toks[rp].len;
+        const std::string written = buf.text.substr(t.offset, end_off - t.offset);
+        /* A destructor or `operator delete` is noexcept unless it says not. */
+        bool releases = false;
+        for (size_t k = i; k-- > 0 && toks[k].kind != EDG_TOK_SEMI && toks[k].kind != EDG_TOK_LBRACE &&
+                           toks[k].kind != EDG_TOK_RBRACE;) {
+          releases |= toks[k].text == "~" || toks[k].is_id("delete");
+        }
+        std::string instead, fix;
+        if (rp == i + 2) {
+          fix = noexcept_macro.empty() ? "noexcept" : noexcept_macro;
+          instead = "using '" + fix + "'";
+        } else if (noexcept_macro.empty() && (releases || noexcept_false)) {
+          fix = "noexcept(false)";
+          instead = "using '" + fix + "'";
+        } else {
+          instead = "removing it";
+        }
+        Diagnostic d{buf.path, t.line, t.col, "modernize-use-noexcept",
+                     "dynamic exception specification '" + written + "' is deprecated; consider " + instead +
+                         " instead",
+                     {}, false};
+        d.fixes.push_back({t.offset, end_off - t.offset, fix});
+        out.push_back(std::move(d));
+      }
     }
 
     /* 10. modernize-use-scoped-lock: a lock_guard variable, or an alias of the
@@ -2947,6 +3598,7 @@ void check_wave4_rules(const SourceBuffer &buf,
       const bool variable = e + 1 < n && toks[e].kind == EDG_TOK_IDENTIFIER &&
                             (toks[e + 1].kind == EDG_TOK_LPAREN || toks[e + 1].kind == EDG_TOK_LBRACE);
       if (alias) {
+        lock_aliases.insert(toks[i - 3].is_id("typedef") ? toks[e].text : toks[i - 4].text);
         out.push_back({buf.path, toks[i - 2].line, toks[i - 2].col, "modernize-use-scoped-lock",
                        "use 'std::scoped_lock' instead of 'std::lock_guard'", {}, false});
       } else if (variable && i - 2 >= locks_reported_to) {
@@ -2957,6 +3609,23 @@ void check_wave4_rules(const SourceBuffer &buf,
         }
         locks_reported_to = at;
         out.push_back({buf.path, toks[i - 2].line, toks[i - 2].col, "modernize-use-scoped-lock",
+                       count > 1 ? "use single 'std::scoped_lock' instead of multiple locks"
+                                 : "use 'std::scoped_lock' instead of 'std::lock_guard'",
+                       {}, false});
+      }
+    }
+
+    /* ...and variables of such an alias. */
+    if (do_scoped_lk && !lock_aliases.empty() && i >= locks_reported_to && lock_aliases.count(t.text)) {
+      size_t count = 0, at = i;
+      while (at + 2 < n && lock_aliases.count(toks[at].text) && toks[at + 1].kind == EDG_TOK_IDENTIFIER &&
+             (toks[at + 2].kind == EDG_TOK_LPAREN || toks[at + 2].kind == EDG_TOK_LBRACE)) {
+        while (at < n && toks[at].kind != EDG_TOK_SEMI) ++at;
+        ++count, ++at;
+      }
+      if (count != 0) {
+        locks_reported_to = at;
+        out.push_back({buf.path, t.line, t.col, "modernize-use-scoped-lock",
                        count > 1 ? "use single 'std::scoped_lock' instead of multiple locks"
                                  : "use 'std::scoped_lock' instead of 'std::lock_guard'",
                        {}, false});
@@ -3004,8 +3673,10 @@ void check_wave4_rules(const SourceBuffer &buf,
         for (size_t k = b; k <= i; ++k) written += (k > b ? " " : "") + toks[k].text;
         if (i + 1 < n && toks[i + 1].is_id("long")) written += " long";
         out.push_back({buf.path, toks[b].line, toks[b].col, "google-runtime-int",
-                       "consider replacing '" + written + "' with '" + (is_unsigned ? "uint" : "int") +
-                           (t.is_id("short") ? "16'" : "64'"),
+                       "consider replacing '" + written + "' with '" +
+                           option_string("google-runtime-int", is_unsigned ? "UnsignedTypePrefix" : "SignedTypePrefix",
+                                         is_unsigned ? "uint" : "int") +
+                           (t.is_id("short") ? "16" : "64") + option_string("google-runtime-int", "TypeSuffix", "") + "'",
                        {}, false});
       }
     }
@@ -3053,53 +3724,6 @@ void check_wave4_rules(const SourceBuffer &buf,
                          "function '" + toks[j - 1].text +
                              "' declared 'static', move to anonymous namespace instead",
                          {}, false});
-        }
-      }
-    }
-
-    /* 20. readability-function-size: > 100 semicolons in function body or >= 7 parameters */
-    if (do_fn_size && t.kind == EDG_TOK_LPAREN && i > 0 &&
-        toks[i - 1].kind == EDG_TOK_IDENTIFIER &&
-        !toks[i - 1].is_id("if") && !toks[i - 1].is_id("while") &&
-        !toks[i - 1].is_id("for") && !toks[i - 1].is_id("switch") &&
-        !toks[i - 1].is_id("catch")) {
-      size_t rp = find_matching(toks, i);
-      if (rp != std::string::npos && rp + 1 < n) {
-        size_t lb = rp + 1;
-        while (lb < n && (toks[lb].is_id("const") || toks[lb].is_id("noexcept") ||
-                          toks[lb].is_id("override") || toks[lb].is_id("final"))) {
-          ++lb;
-        }
-        if (lb < n && toks[lb].kind == EDG_TOK_LBRACE) {
-          size_t rb = find_matching(toks, lb);
-          if (rb != std::string::npos) {
-            int commas = 0;
-            int angle = 0;
-            for (size_t k = i + 1; k < rp; ++k) {
-              if (toks[k].kind == EDG_TOK_LT) ++angle;
-              else if (toks[k].kind == EDG_TOK_GT && angle > 0) --angle;
-              else if (toks[k].kind == EDG_TOK_COMMA && angle == 0) ++commas;
-            }
-            int stmts = 0;
-            for (size_t k = lb + 1; k < rb; ++k) {
-              if (toks[k].kind == EDG_TOK_SEMI) ++stmts;
-            }
-            const char *fs = "readability-function-size";
-            /* As clang-tidy: parameters and lines have no limit unless an option sets one. */
-            const long long params = rp == i + 1 || (rp == i + 2 && toks[i + 1].is_id("void")) ? 0 : commas + 1;
-            auto over = [&](const char *option, long long def, long long value) {
-              const long long limit = option_int(fs, option, def);
-              return limit >= 0 && value > limit;
-            };
-            const bool too_big = over("ParameterThreshold", -1, params) || over("StatementThreshold", 800, stmts) ||
-                                 over("LineThreshold", -1, toks[rb].line - toks[lb].line);
-            if (too_big) {
-              out.push_back({buf.path, toks[i - 1].line, toks[i - 1].col,
-                             "readability-function-size",
-                             "function '" + toks[i - 1].text + "' exceeds recommended size/complexity thresholds",
-                             {}, false});
-            }
-          }
         }
       }
     }
@@ -3253,10 +3877,31 @@ void check_wave4_rules(const SourceBuffer &buf,
             }
             /* Copy assignment only: a by-value parameter is already a copy. */
             bool reference = false;
-            for (size_t k = i + 3; k < rp; ++k) reference = reference || toks[k].kind == EDG_TOK_AMP;
-            if (has_delete_or_free && !has_guard && reference) {
-              out.push_back({buf.path, t.line, t.col, "bugprone-unhandled-self-assignment",
-                             "operator=() does not handle self-assignment properly", {}, false});
+            std::string type; /* the class, as the parameter names it */
+            for (size_t k = i + 3; k < rp; ++k) {
+              if (toks[k].kind == EDG_TOK_AMP && !reference && k > i + 3) type = toks[k - 1].text;
+              reference = reference || toks[k].kind == EDG_TOK_AMP;
+            }
+            /* Copy-and-swap or copy-and-move: the body makes its own copy. */
+            for (size_t k = lb + 1; k + 1 < rb; ++k) {
+              if (toks[k].text == type && (toks[k + 1].kind == EDG_TOK_IDENTIFIER ||
+                                           toks[k + 1].kind == EDG_TOK_LPAREN || toks[k + 1].kind == EDG_TOK_LBRACE)) {
+                has_guard = true;
+              }
+            }
+            if (!has_guard && reference) {
+              auto reports = [&](const char *name, bool def) {
+                return has_delete_or_free || !option_exact(name, "WarnOnlyIfThisHasSuspiciousField", def);
+              };
+              const bool mine = reports("bugprone-unhandled-self-assignment", true);
+              const bool cert = reports("cert-oop54-cpp", false);
+              if (mine || cert) {
+                Diagnostic d{buf.path, t.line, t.col, "bugprone-unhandled-self-assignment",
+                             "operator=() does not handle self-assignment properly", {}, false};
+                if (!cert) d.not_alias = "cert-oop54-cpp";
+                if (!mine) d.only_alias = "cert-oop54-cpp";
+                out.push_back(std::move(d));
+              }
             }
           }
         }
@@ -3271,8 +3916,11 @@ void check_wave4_rules(const SourceBuffer &buf,
 
     /* 32. hicpp-no-assembler */
     if (do_no_asm && (t.is_id("asm") || t.is_id("__asm__") || t.is_id("__asm"))) {
-      out.push_back({buf.path, t.line, t.col, "hicpp-no-assembler",
-                     "do not use inline assembler in safety-critical code", {}, false});
+      const size_t at = asm_site(toks, i);
+      if (at != std::string::npos) {
+        out.push_back({buf.path, toks[at].line, toks[at].col, "hicpp-no-assembler",
+                       "do not use inline assembler in safety-critical code", {}, false});
+      }
     }
 
     /* 33. cert-msc50-cpp: std::rand() / rand() */
@@ -3373,6 +4021,36 @@ void check_wave4_rules(const SourceBuffer &buf,
     }
   }
 
+  /* readability-function-size */
+  for (const FunctionSpan &f : do_fn_size ? function_definitions(toks) : std::vector<FunctionSpan>()) {
+    const size_t i = f.open, rp = f.close, lb = f.body, rb = f.end;
+    const Tok &name = toks[f.name];
+    int commas = 0;
+    int angle = 0;
+    for (size_t k = i + 1; k < rp; ++k) {
+      if (toks[k].kind == EDG_TOK_LT) ++angle;
+      else if (toks[k].kind == EDG_TOK_GT && angle > 0) --angle;
+      else if (toks[k].kind == EDG_TOK_COMMA && angle == 0) ++commas;
+    }
+    int stmts = 0;
+    for (size_t k = lb + 1; k < rb; ++k) {
+      if (toks[k].kind == EDG_TOK_SEMI) ++stmts;
+    }
+    const char *fs = "readability-function-size";
+    /* As clang-tidy: parameters and lines have no limit unless an option sets one. */
+    const long long params = rp == i + 1 || (rp == i + 2 && toks[i + 1].is_id("void")) ? 0 : commas + 1;
+    auto over = [&](const char *option, long long def, long long value) {
+      const long long limit = option_int(fs, option, def);
+      return limit >= 0 && value > limit;
+    };
+    const BodyCounts counts = body_counts(toks, lb, rb);
+    if (over("BranchThreshold", -1, counts.branches) || over("VariableThreshold", -1, counts.variables) ||
+        over("NestingThreshold", -1, counts.nesting) || over("ParameterThreshold", -1, params) ||
+        over("StatementThreshold", 800, stmts) || over("LineThreshold", -1, toks[rb].line - toks[lb].line)) {
+      out.push_back({buf.path, name.line, name.col, "readability-function-size",
+                     "function '" + name.text + "' exceeds recommended size/complexity thresholds", {}, false});
+    }
+  }
 }
 
 /* ---- Wave 5 ---- */
@@ -3414,6 +4092,43 @@ bool has_unbalanced_bidi(const std::string &line) {
   return embed > 0 || isolate > 0;
 }
 
+/* The functions clang-tidy's concurrency-mt-unsafe knows, by FunctionSet. */
+static std::unordered_set<std::string> thread_unsafe_functions(const std::string &set) {
+  static const char *const kPosix =
+      "asctime basename catgets ctime dirname dlerror drand48 endgrent endpwent endutxent ftw getc_unlocked "
+      "getchar_unlocked getdate getenv getgrent getgrgid getgrnam gethostent getlogin getnetbyaddr "
+      "getnetbyname getnetent getopt getprotobyname getprotobynumber getprotoent getpwent getpwnam getpwuid "
+      "getservbyname getservbyport getservent getutxent getutxid getutxline gmtime hcreate hdestroy hsearch "
+      "inet_ntoa l64a localeconv localtime lrand48 mrand48 nftw nl_langinfo ptsname putc_unlocked "
+      "putchar_unlocked putenv pututxline rand readdir setenv setgrent setpwent setutxent strerror "
+      "strsignal strtok system ttyname unsetenv wcstombs wctomb ";
+  static const char *const kGlibc =
+      "exit "
+      "argp_error argp_help argp_parse argp_state_help argp_usage asctime clearenv ctime cuserid drand48 "
+      "ecvt endfsent endgrent endhostent endnetent endnetgrent endprotoent endpwent endservent endutent "
+      "endutxent erand48 error_at_line fcloseall fcvt fgetgrent fgetpwent getchar_unlocked getdate getfsent "
+      "getfsfile getfsspec getgrent getgrent_r getgrgid getgrnam gethostbyaddr gethostbyname gethostbyname2 "
+      "gethostent getlogin getmntent getnetbyaddr getnetbyname getnetent getnetgrent getnetgrent_r getopt "
+      "getopt_long getopt_long_only getpass getprotobyname getprotobynumber getprotoent getpwent getpwent_r "
+      "getpwnam getpwuid getservbyname getservbyport getservent getutent getutent_r getutid getutid_r "
+      "getutline getutline_r getutxent getutxid getutxline getwchar_unlocked glob glob64 gmtime hcreate "
+      "hdestroy hsearch innetgr jrand48 l64a lcong48 localeconv localtime login login_tty logout logwtmp "
+      "lrand48 mallinfo mallopt mblen mbrlen mbrtowc mbsnrtowcs mbsrtowcs mbtowc mcheck mprobe mrand48 "
+      "mtrace muntrace nrand48 ptsname putchar_unlocked putenv pututline pututxline putwchar_unlocked qecvt "
+      "qfcvt register_printf_function seed48 setenv setfsent setgrent sethostent sethostid setlocale "
+      "setlogmask setnetent setnetgrent setprotoent setpwent setservent setutent setutxent siginterrupt "
+      "sigpause sigprocmask sigsuspend sleep srand48 strsignal strtok tcflow tcsendbreak tmpnam ttyname "
+      "unsetenv updwtmp utmpname utmpxname valloc vlimit wcrtomb wcsnrtombs wcsrtombs wctomb wordexp ";
+  std::unordered_set<std::string> out;
+  auto add = [&](const char *list) {
+    std::istringstream in(list);
+    for (std::string name; in >> name;) out.insert(name);
+  };
+  if (set != "glibc") add(kPosix);
+  if (set != "posix") add(kGlibc);
+  return out;
+}
+
 void check_wave5_rules(const SourceBuffer &buf,
                        const std::vector<Tok> &toks,
                        bool is_cpp,
@@ -3422,6 +4137,7 @@ void check_wave5_rules(const SourceBuffer &buf,
   const bool do_nested = filter.is_enabled("readability-avoid-nested-conditional-operator");
   const bool do_uncond_pp = filter.is_enabled("readability-avoid-unconditional-preprocessor-if");
   const bool do_void_ret = filter.is_enabled("readability-avoid-return-with-void-value");
+  const bool void_ret_strict = option_bool("readability-avoid-return-with-void-value", "StrictMode", true);
   const bool do_index = filter.is_enabled("readability-misplaced-array-index");
   const bool do_subscript = is_cpp && filter.is_enabled("readability-simplify-subscript-expr");
   const bool do_del_rel = is_cpp && filter.is_enabled("readability-uniqueptr-delete-release");
@@ -3438,6 +4154,8 @@ void check_wave5_rules(const SourceBuffer &buf,
   const bool do_setjmp = is_cpp && filter.is_enabled("cert-err52-cpp");
   const bool do_std_ns = is_cpp && filter.is_enabled("cert-dcl58-cpp");
   const bool do_coro = is_cpp && filter.is_enabled("cppcoreguidelines-avoid-capturing-lambda-coroutines");
+  const bool explicit_object_ok =
+      option_bool("cppcoreguidelines-avoid-capturing-lambda-coroutines", "AllowExplicitObjectParameters", false);
   const bool do_ns_comment = is_cpp && filter.is_enabled("google-readability-namespace-comments");
   const bool do_gtest = is_cpp && filter.is_enabled("google-readability-avoid-underscore-in-googletest-name");
 
@@ -3445,8 +4163,17 @@ void check_wave5_rules(const SourceBuffer &buf,
   const bool do_mt = filter.is_enabled("concurrency-mt-unsafe");
   const bool do_cancel = filter.is_enabled("concurrency-thread-canceltype-asynchronous");
   const bool do_anon_static = is_cpp && filter.is_enabled("readability-static-definition-in-anonymous-namespace");
+  const std::unordered_set<std::string> thread_unsafe =
+      do_mt ? thread_unsafe_functions(option_string("concurrency-mt-unsafe", "FunctionSet", "any"))
+            : std::unordered_set<std::string>();
 
   const size_t n = toks.size();
+  const bool default_unsafe = !do_unsafe || option_bool("bugprone-unsafe-functions", "ReportDefaultFunctions", true);
+  const bool more_unsafe = !do_unsafe || option_bool("bugprone-unsafe-functions", "ReportMoreUnsafeFunctions", true);
+  std::vector<std::vector<std::string>> custom_unsafe;
+  if (do_unsafe) {
+    custom_unsafe = option_records("bugprone-unsafe-functions", "CustomFunctions");
+  }
   const auto kind = [&](size_t i) { return i < n ? toks[i].kind : (int)EDG_TOK_EOF; };
   const auto id = [&](size_t i, const char *s) { return i < n && toks[i].is_id(s); };
   const auto report = [&](const Tok &t, const char *check, std::string msg) {
@@ -3485,12 +4212,15 @@ void check_wave5_rules(const SourceBuffer &buf,
 
   /* Names of variables declared with one of the given standard class templates
      or plain types: `name<...> [*&] var` and `name [*&] var`. */
-  std::unordered_set<std::string> containers, unique_ptrs, files;
+  std::unordered_set<std::string> containers, unique_ptrs, files, subscriptable;
+  const std::vector<std::string> subscript_types =
+      do_subscript ? option_list("readability-simplify-subscript-expr", "Types", "") : std::vector<std::string>();
   for (size_t i = 0; i + 1 < n; ++i) {
     if (kind(i) != EDG_TOK_IDENTIFIER) continue;
     const std::string &s = toks[i].text;
     std::unordered_set<std::string> *set = nullptr;
-    if (s == "string" || s == "wstring" || s == "string_view" || s == "vector" ||
+    if (!subscript_types.empty() && names_class(subscript_types, s)) set = &subscriptable;
+    else if (s == "string" || s == "wstring" || s == "string_view" || s == "vector" ||
         s == "array" || s == "span") set = &containers;
     else if (s == "unique_ptr") set = &unique_ptrs;
     else if (s == "FILE") set = &files;
@@ -3597,17 +4327,13 @@ void check_wave5_rules(const SourceBuffer &buf,
     }
 
     if (do_mt && t.kind == EDG_TOK_IDENTIFIER && kind(i + 1) == EDG_TOK_LPAREN) {
-      static const std::unordered_set<std::string> kUnsafe = {
-          "asctime", "ctime", "exit", "getenv", "getgrgid", "getgrnam", "getlogin", "getpwnam",
-          "getpwuid", "gmtime", "localtime", "rand", "readdir", "setenv", "setlocale", "strerror",
-          "strsignal", "strtok", "system", "tmpnam", "unsetenv"};
       size_t s = i;
       if (s >= 1 && kind(s - 1) == EDG_TOK_COLON_COLON) s -= (s >= 2 && id(s - 2, "std")) ? 2 : 1;
       const bool member_or_decl =
           s > 0 && (kind(s - 1) == EDG_TOK_DOT || kind(s - 1) == EDG_TOK_ARROW ||
                     kind(s - 1) == EDG_TOK_STAR ||
                     (kind(s - 1) == EDG_TOK_IDENTIFIER && !id(s - 1, "return")));
-      if (!member_or_decl && kUnsafe.count(t.text) && !(s == i && own(t.text))) {
+      if (!member_or_decl && thread_unsafe.count(t.text) && !(s == i && own(t.text))) {
         report(toks[s], "concurrency-mt-unsafe", "function is not thread safe");
       }
     }
@@ -3689,7 +4415,9 @@ void check_wave5_rules(const SourceBuffer &buf,
             size_t close = find_matching(toks, body);
             if (close == std::string::npos) break;
             k = close;
-          } else if (id(k, "return") && kind(k + 1) != EDG_TOK_SEMI) {
+          } else if (id(k, "return") && kind(k + 1) != EDG_TOK_SEMI &&
+                     (void_ret_strict || kind(k - 1) == EDG_TOK_LBRACE || kind(k - 1) == EDG_TOK_RBRACE ||
+                      kind(k - 1) == EDG_TOK_SEMI)) {
             report(toks[k], "readability-avoid-return-with-void-value",
                    "return statement within a void function should not have a specified return value");
           }
@@ -3703,7 +4431,8 @@ void check_wave5_rules(const SourceBuffer &buf,
              "confusing array subscript expression, usually the index is inside the []");
     }
 
-    if (do_subscript && t.kind == EDG_TOK_IDENTIFIER && containers.count(t.text) &&
+    if (do_subscript && t.kind == EDG_TOK_IDENTIFIER &&
+        (subscript_types.empty() ? containers : subscriptable).count(t.text) &&
         kind(i + 1) == EDG_TOK_DOT && id(i + 2, "data") && kind(i + 3) == EDG_TOK_LPAREN &&
         kind(i + 4) == EDG_TOK_RPAREN && kind(i + 5) == EDG_TOK_LBRACKET) {
       report(toks[i + 2], "readability-simplify-subscript-expr",
@@ -3877,65 +4606,121 @@ void check_wave5_rules(const SourceBuffer &buf,
       }
     }
 
-    /* A call of a free function (not a member and not a declaration of one). */
-    if ((do_unsafe || do_setjmp) && t.kind == EDG_TOK_IDENTIFIER && kind(i + 1) == EDG_TOK_LPAREN) {
+    /* A call of a free function (not a member and not a declaration of one),
+       or its address. */
+    if ((do_unsafe || do_setjmp) && t.kind == EDG_TOK_IDENTIFIER) {
       size_t p = i;
-      if (p >= 1 && kind(p - 1) == EDG_TOK_COLON_COLON) p -= (p >= 2 && id(p - 2, "std")) ? 2 : 1;
-      const bool free_call =
-          p == 0 || (kind(p - 1) != EDG_TOK_DOT && kind(p - 1) != EDG_TOK_ARROW &&
-                     kind(p - 1) != EDG_TOK_STAR && kind(p - 1) != EDG_TOK_AMP &&
-                     (kind(p - 1) != EDG_TOK_IDENTIFIER || id(p - 1, "return")));
-      if (free_call && do_unsafe) {
-        static const struct { const char *name, *why, *instead; } kUnsafe[] = {
-            {"gets", "is insecure, was deprecated and removed in C11 and C++14", "fgets"},
-            {"asctime", "is not bounds-checking and non-reentrant", "strftime"},
-            {"asctime_r", "is not bounds-checking and non-reentrant", "strftime"},
-            {"rewind", "has no error detection", "fseek"},
-            {"setbuf", "has no error detection", "setvbuf"},
-            {"bcmp", "is deprecated", "memcmp"},
-            {"bcopy", "is deprecated", "memmove"},
-            {"bzero", "is deprecated", "memset"},
-            {"getpw", "is dangerous as it may overflow the provided buffer", "getpwuid"},
-            {"vfork", "is insecure as it can lead to denial of service situations in the parent process", "posix_spawn"},
+      std::string qualified = t.text;
+      while (p >= 2 && kind(p - 1) == EDG_TOK_COLON_COLON && kind(p - 2) == EDG_TOK_IDENTIFIER) {
+        p -= 2;
+        qualified = toks[p].text + "::" + qualified;
+      }
+      if (p >= 1 && kind(p - 1) == EDG_TOK_COLON_COLON) --p;
+      const bool called = kind(i + 1) == EDG_TOK_LPAREN &&
+          (p == 0 || (kind(p - 1) != EDG_TOK_DOT && kind(p - 1) != EDG_TOK_ARROW &&
+                      kind(p - 1) != EDG_TOK_STAR && kind(p - 1) != EDG_TOK_AMP &&
+                      (kind(p - 1) != EDG_TOK_IDENTIFIER || id(p - 1, "return"))));
+      const bool taken = p >= 1 && (kind(p - 1) == EDG_TOK_ASSIGN || kind(p - 1) == EDG_TOK_AMP) &&
+                         (kind(i + 1) == EDG_TOK_SEMI || kind(i + 1) == EDG_TOK_COMMA ||
+                          kind(i + 1) == EDG_TOK_RPAREN);
+      if (do_unsafe && (called || taken)) {
+        const bool in_std = qualified == t.text || qualified == "std::" + t.text;
+        static const struct { const char *name, *why, *instead; bool more; } kUnsafe[] = {
+            {"gets", "is insecure, was deprecated and removed in C11 and C++14", "fgets", false},
+            {"asctime", "is not bounds-checking and non-reentrant", "strftime", false},
+            {"asctime_r", "is not bounds-checking and non-reentrant", "strftime", false},
+            {"rewind", "has no error detection", "fseek", false},
+            {"setbuf", "has no error detection", "setvbuf", false},
+            {"bcmp", "is deprecated", "memcmp", true},
+            {"bcopy", "is deprecated", "memmove", true},
+            {"bzero", "is deprecated", "memset", true},
+            {"getpw", "is dangerous as it may overflow the provided buffer", "getpwuid", true},
+            {"vfork", "is insecure as it can lead to denial of service situations in the parent process", "posix_spawn", true},
         };
         for (const auto &u : kUnsafe) {
-          if (t.text == u.name) {
-            report(t, "bugprone-unsafe-functions",
+          if (in_std && t.text == u.name && default_unsafe && (more_unsafe || !u.more)) {
+            report(toks[p], "bugprone-unsafe-functions",
                    "function '" + t.text + "' " + u.why + "; '" + u.instead + "' should be used instead");
           }
         }
+        /* CustomFunctions: `name[,replacement[,reason]]`, the name a regex. */
+        for (const std::vector<std::string> &c : custom_unsafe) {
+          const bool whole = c[0].find(':') != std::string::npos;
+          if (!edg_tidy_regex_found(c[0].c_str(), (!whole ? t.text : c[0].compare(0, 2, "::") == 0 ? "::" + qualified : qualified).c_str())) continue;
+          const std::string why = c.size() > 2 && !c[2].empty() ? c[2] : "is marked as unsafe";
+          report(toks[p], "bugprone-unsafe-functions",
+                 "function '" + t.text + "' " + why + "; " +
+                     (c.size() > 1 && !c[1].empty() ? "'" + c[1] + "' should be used instead"
+                                                    : "it should not be used"));
+          break;
+        }
       }
-      if (free_call && do_setjmp && (t.text == "setjmp" || t.text == "longjmp")) {
+      if (called && do_setjmp && (t.text == "setjmp" || t.text == "longjmp")) {
         report(t, "cert-err52-cpp",
                "do not call '" + t.text + "'; consider using exception handling instead");
       }
     }
 
-    /* Anything but an explicit specialization added to namespace std. */
-    if (do_std_ns && t.is_id("namespace") && id(i + 1, "std") && kind(i + 2) == EDG_TOK_LBRACE) {
-      size_t end = find_matching(toks, i + 2);
-      for (size_t s = i + 3; end != std::string::npos && s < end;) {
-        const bool specialization = id(s, "template") && kind(s + 1) == EDG_TOK_LT && kind(s + 2) == EDG_TOK_GT;
-        size_t e = s, name = s;
-        for (; e < end && kind(e) != EDG_TOK_SEMI && kind(e) != EDG_TOK_LBRACE &&
-               kind(e) != EDG_TOK_LPAREN && kind(e) != EDG_TOK_ASSIGN; ++e) {
-          if (kind(e) == EDG_TOK_IDENTIFIER) name = e;
+    /* Anything but an explicit specialization declared in namespace std or
+       posix: each declaration directly in it, at its name. */
+    if (do_std_ns && t.is_id("namespace") && (id(i + 1, "std") || id(i + 1, "posix"))) {
+      size_t open = i + 2;
+      if (kind(open) == EDG_TOK_COLON_COLON) {
+        /* `namespace std::x` declares x in std. */
+        report(toks[open + 1], "cert-dcl58-cpp", "modification of 'std' namespace can result in undefined behavior");
+        continue;
+      }
+      while (open < n && (id(open, "__attribute__") || kind(open) == EDG_TOK_LBRACKET)) {
+        const size_t group = kind(open) == EDG_TOK_LBRACKET ? open : open + 1;
+        const size_t close = find_matching(toks, group);
+        open = close == std::string::npos ? n : close + 1;
+      }
+      const size_t end = kind(open) == EDG_TOK_LBRACE ? find_matching(toks, open) : std::string::npos;
+      for (size_t s = open + 1; end != std::string::npos && s < end;) {
+        bool specialization = false;
+        size_t e = s;
+        while (id(e, "template") && kind(e + 1) == EDG_TOK_LT) {
+          specialization = specialization || kind(e + 2) == EDG_TOK_GT;
+          int depth = 0;
+          for (++e; e < end; ++e) {
+            if (kind(e) == EDG_TOK_LT) ++depth;
+            else if (kind(e) == EDG_TOK_GT) --depth;
+            else if (kind(e) == EDG_TOK_LPAREN) e = std::min(end, find_matching(toks, e));
+            if (depth == 0) break;
+          }
+          ++e;
         }
-        if (!specialization && e > s) {
-          report(toks[name], "cert-dcl58-cpp",
-                 "modification of 'std' namespace can result in undefined behavior");
-          break;
+        size_t name = std::string::npos, last = e;
+        for (; e < end && kind(e) != EDG_TOK_SEMI && kind(e) != EDG_TOK_LBRACE; ++e) {
+          if (kind(e) == EDG_TOK_IDENTIFIER && !id(e, "final")) last = e;
+          const bool stops = kind(e) == EDG_TOK_LPAREN || kind(e) == EDG_TOK_ASSIGN ||
+                             kind(e) == EDG_TOK_LBRACKET || kind(e) == EDG_TOK_COLON;
+          if (stops && name == std::string::npos && !id(e - 1, "__attribute__")) name = last;
+          if (kind(e) == EDG_TOK_LPAREN || kind(e) == EDG_TOK_LBRACKET) {
+            const size_t close = find_matching(toks, e);
+            if (close == std::string::npos) break;
+            e = close;
+          }
         }
-        for (; e < end && kind(e) != EDG_TOK_SEMI && kind(e) != EDG_TOK_LBRACE; ++e) {}
+        if (name == std::string::npos) name = id(s, "static_assert") ? s : last;
+        if (!specialization && e > s && name < end) {
+          report(toks[name], "cert-dcl58-cpp", "modification of 'std' namespace can result in undefined behavior");
+        }
         if (kind(e) == EDG_TOK_LBRACE) e = find_matching(toks, e);
         if (e == std::string::npos) break;
         s = e + 1;
-        if (kind(s) == EDG_TOK_SEMI) ++s;
+        while (s < end && kind(s) == EDG_TOK_SEMI) ++s;
       }
     }
 
     if (do_coro && is_lambda_intro(i) && kind(i + 1) != EDG_TOK_RBRACKET) {
       size_t body = lambda_body(i);
+      /* `(this auto self, ...)` keeps the closure alive. */
+      if (explicit_object_ok) {
+        for (size_t j = i + 1; body != std::string::npos && j < body; ++j) {
+          if (id(j, "this") && kind(j - 1) == EDG_TOK_LPAREN) body = std::string::npos;
+        }
+      }
       size_t end = body == std::string::npos ? body : find_matching(toks, body);
       for (size_t j = body + 1; end != std::string::npos && j < end; ++j) {
         if (is_lambda_intro(j)) {
@@ -4052,6 +4837,8 @@ void check_wave7_rules(const SourceBuffer &buf, const std::vector<Tok> &toks, bo
   const bool do_concise = filter.is_enabled("readability-use-concise-preprocessor-directives");
   const bool do_lambda = is_cpp && filter.is_enabled("readability-redundant-lambda-parameter-list");
   const bool do_parens = filter.is_enabled("readability-redundant-parentheses");
+  const std::vector<std::string> parens_allowed =
+      option_list("readability-redundant-parentheses", "AllowedDecls", "std::max;std::min");
   const bool do_nested = filter.is_enabled("readability-redundant-nested-if");
   const bool do_ifelse = filter.is_enabled("readability-inconsistent-ifelse-braces");
   const bool do_redecl = filter.is_enabled("readability-redundant-declaration");
@@ -4152,7 +4939,10 @@ void check_wave7_rules(const SourceBuffer &buf, const std::vector<Tok> &toks, bo
     }
 
     if (do_asm && (t.text == "asm" || t.text == "__asm__" || t.text == "__asm")) {
-      report(t, "portability-no-assembler", "do not use inline assembler in safety-critical code");
+      const size_t at = asm_site(toks, i);
+      if (at != npos) {
+        report(toks[at], "portability-no-assembler", "do not use inline assembler in safety-critical code");
+      }
     }
 
 
@@ -4211,24 +5001,60 @@ void check_wave7_rules(const SourceBuffer &buf, const std::vector<Tok> &toks, bo
       if (kind(j) != EDG_TOK_LBRACE) continue;
       const size_t end = find_matching(toks, j);
       if (end == npos) continue;
-      if (do_enum_class && !scoped && name != npos) {
+      bool in_class = false;
+      if (do_enum_class && !scoped && name != npos &&
+          option_bool("cppcoreguidelines-use-enum-class", "IgnoreUnscopedEnumsInClasses", false)) {
+        /* The head of the braces around: a class's, not a function's. */
+        int depth = 0;
+        for (size_t k = i; k-- > 0;) {
+          if (kind(k) == EDG_TOK_RBRACE) ++depth;
+          if (kind(k) != EDG_TOK_LBRACE || depth-- > 0) continue;
+          for (size_t h = k; h-- > 0 && !in_class;) {
+            const int kk = kind(h);
+            if (kk == EDG_TOK_SEMI || kk == EDG_TOK_LBRACE || kk == EDG_TOK_RBRACE || kk == EDG_TOK_RPAREN) break;
+            in_class = id(h, "class") || id(h, "struct") || id(h, "union");
+          }
+          break;
+        }
+      }
+      if (do_enum_class && !scoped && name != npos && !in_class) {
         report(toks[name], "cppcoreguidelines-use-enum-class",
                "enum '" + toks[name].text + "' is unscoped, use 'enum class' instead");
       }
       size_t count = 0, initialized = 0;
-      bool first_initialized = false;
+      bool first_initialized = false, sequential = true;
+      size_t first_value = 0;
+      long long previous = 0;
       for (size_t k = j + 1; k < end;) {
         bool init = false;
         int depth = 0;
         for (; k < end && !(depth == 0 && kind(k) == EDG_TOK_COMMA); ++k) {
           if (kind(k) == EDG_TOK_LPAREN) ++depth;
           else if (kind(k) == EDG_TOK_RPAREN) --depth;
-          else if (depth == 0 && kind(k) == EDG_TOK_ASSIGN) init = true;
+          else if (depth == 0 && kind(k) == EDG_TOK_ASSIGN) {
+            init = true;
+            if (count == 0) first_value = k + 1;
+            const bool literal = kind(k + 1) == EDG_TOK_NUMBER && (k + 2 == end || kind(k + 2) == EDG_TOK_COMMA);
+            const long long value = literal ? std::strtoll(toks[k + 1].text.c_str(), nullptr, 0) : 0;
+            sequential = sequential && literal && (count == 0 || value == previous + 1);
+            previous = value;
+          }
         }
         if (count == 0) first_initialized = init;
         initialized += init;
         ++count;
         ++k;
+      }
+      if (do_enum_init && name != npos && initialized == 1 && first_initialized &&
+          kind(first_value) == EDG_TOK_NUMBER && toks[first_value].text == "0" &&
+          !option_bool("readability-enum-initial-value", "AllowExplicitZeroFirstInitialValue", true)) {
+        report(toks[first_value - 2], "readability-enum-initial-value",
+               "zero initial value for the first enumerator in '" + toks[name].text + "' can be disregarded");
+      }
+      if (do_enum_init && name != npos && count > 1 && initialized == count && sequential &&
+          !option_bool("readability-enum-initial-value", "AllowExplicitSequentialInitialValues", true)) {
+        report(t, "readability-enum-initial-value",
+               "sequential initial value in '" + toks[name].text + "' can be ignored");
       }
       if (do_enum_init && name != npos && initialized > 0 && initialized < count &&
           !(initialized == 1 && first_initialized)) {
@@ -4283,7 +5109,7 @@ void check_wave7_rules(const SourceBuffer &buf, const std::vector<Tok> &toks, bo
       for (size_t k = 1; closed && k <= depth; ++k) closed = kind(j + k) == EDG_TOK_RPAREN;
       const size_t after = j + depth + 1;
       if (closed && !is_word(after) && kind(after) != EDG_TOK_LPAREN &&
-          kind(after) != EDG_TOK_LBRACE) {
+          kind(after) != EDG_TOK_LBRACE && !names_any(parens_allowed, toks[j].text)) {
         report(t, "readability-redundant-parentheses", "redundant parentheses around expression");
       }
     }
@@ -4522,6 +5348,7 @@ static void check_named_parameters(const SourceBuffer &buf, const std::vector<To
     if (!body) continue;
     int depth = 0;
     size_t from = open + 1;
+    Diagnostic found{buf.path, 0, 0, "readability-named-parameter", "all parameters should be named in a function", {}, false};
     for (size_t k = open + 1; k <= close; ++k) {
       const std::string &t = toks[k].text;
       if (k < close && (t == "(" || t == "<" || t == "[" || t == "{")) ++depth;
@@ -4533,21 +5360,20 @@ static void check_named_parameters(const SourceBuffer &buf, const std::vector<To
         /* A comment in the name's place counts as one. */
         const size_t lo = toks[at - 1].offset + toks[at - 1].text.size(), hi = toks[at].offset;
         if (hi <= lo || buf.text.substr(lo, hi - lo).find("/*") == std::string::npos) {
-          out.push_back({buf.path, toks[at].line, toks[at].col, "readability-named-parameter",
-                         "all parameters should be named in a function", {}, false});
-          break;
+          if (found.line == 0) {
+            found.line = toks[at].line;
+            found.col = toks[at].col;
+          }
+          found.fixes.push_back({toks[at].offset, 0, " /*unused*/"});
         }
       }
       from = k + 1;
     }
+    if (found.line != 0) out.push_back(std::move(found));
   }
 }
 
 /* A function definition: its name, parameter list and body. */
-struct FunctionSpan {
-  size_t name, open, close, body, end;
-};
-
 static std::vector<FunctionSpan> function_definitions(const std::vector<Tok> &toks) {
   static const std::unordered_set<std::string> kNot = {
       "if", "for", "while", "switch", "catch", "return", "sizeof", "decltype", "noexcept",
@@ -4595,6 +5421,40 @@ static std::vector<FunctionSpan> function_definitions(const std::vector<Tok> &to
     i = end; /* lambdas and local classes belong to this one */
   }
   return found;
+}
+
+/* The name at `at` with the namespaces and classes around it, as clang-tidy
+   gives a function. */
+static std::string qualified_at(const std::vector<Tok> &toks, size_t at) {
+  std::vector<std::string> open; /* one per `{`; empty for one that names nothing */
+  for (size_t i = 0; i < at; ++i) {
+    if (toks[i].kind == EDG_TOK_RBRACE && !open.empty()) open.pop_back();
+    if (toks[i].kind != EDG_TOK_LBRACE) continue;
+    size_t p = i;
+    while (p > 0 && !toks[p - 1].is_id("namespace") && !toks[p - 1].is_id("class") && !toks[p - 1].is_id("struct") &&
+           toks[p - 1].kind != EDG_TOK_LBRACE && toks[p - 1].kind != EDG_TOK_RBRACE &&
+           toks[p - 1].kind != EDG_TOK_SEMI && toks[p - 1].kind != EDG_TOK_RPAREN) {
+      --p;
+    }
+    std::string name;
+    if (p > 0 && toks[p - 1].is_id("namespace")) {
+      for (size_t k = p; k < i; ++k) name += toks[k].text;
+      if (name.empty()) name = "(anonymous namespace)";
+    } else if (p > 0 && (toks[p - 1].is_id("class") || toks[p - 1].is_id("struct")) && p < i) {
+      name = toks[p].text;
+    }
+    open.push_back(name);
+  }
+  size_t first = at;
+  while (first > 1 && toks[first - 1].kind == EDG_TOK_COLON_COLON && toks[first - 2].kind == EDG_TOK_IDENTIFIER) {
+    first -= 2;
+  }
+  std::string name;
+  for (const std::string &part : open) {
+    if (!part.empty()) name += part + "::";
+  }
+  for (size_t k = first; k <= at; ++k) name += toks[k].text;
+  return name;
 }
 
 static bool word_char(char c) { return c == '_' || isalnum(static_cast<unsigned char>(c)); }
@@ -5056,6 +5916,8 @@ void check_declared_type_rules(const SourceBuffer &buf, const std::vector<Tok> &
   const bool do_emplace = is_cpp && by_token(filter, "modernize-use-emplace");
   const bool do_vector = is_cpp && filter.is_enabled("performance-inefficient-vector-operation");
   const bool do_find = is_cpp && filter.is_enabled("performance-faster-string-find");
+  const std::vector<std::string> string_classes =
+      do_find ? option_list("performance-faster-string-find", "StringLikeClasses", "") : std::vector<std::string>();
   const bool do_loop = is_cpp && filter.is_enabled("modernize-loop-convert");
   if (!(do_magic || do_float || do_cast || do_emplace || do_vector || do_find || do_loop)) return;
 
@@ -5232,10 +6094,17 @@ void check_declared_type_rules(const SourceBuffer &buf, const std::vector<Tok> &
       }
   };
 
+  const bool ignore_widths = !do_magic || option_bool("readability-magic-numbers", "IgnoreBitFieldsWidths", true);
+  const bool ignore_aliases = do_magic && option_bool("readability-magic-numbers", "IgnoreTypeAliases", false);
+  bool in_alias = false; /* inside `using X = ...;` or `typedef ...;` */
   for (size_t i = 0; i < n; ++i) {
     const Tok &t = toks[i];
 
     if (do_magic) {
+      if (ignore_aliases) {
+        if (is(i, "typedef") || (is(i, "using") && i + 2 < n && kind(i + 2) == EDG_TOK_ASSIGN)) in_alias = true;
+        else if (t.kind == EDG_TOK_SEMI) in_alias = false;
+      }
       if (t.kind == EDG_TOK_LBRACE) {
         size_t j = i;
         while (j > 0 && (ident(j - 1) || kind(j - 1) == EDG_TOK_COLON || is(j - 1, "::"))) --j;
@@ -5308,13 +6177,13 @@ void check_declared_type_rules(const SourceBuffer &buf, const std::vector<Tok> &
           const_until = k;
         }
       }
-      if (t.kind == EDG_TOK_NUMBER && i >= const_until && !unnamed[i] && !is_ignored_number(t.text) &&
+      if (t.kind == EDG_TOK_NUMBER && !in_alias && i >= const_until && !unnamed[i] && !is_ignored_number(t.text) &&
           !(!enum_brace.empty() && enum_brace.back())) {
         /* `int a : 5;` */
         const bool bit_field = i > 2 && kind(i - 1) == EDG_TOK_COLON && ident(i - 2) &&
                                (ident(i - 3) || is(i - 3, ",")) && !is(i - 3, "case") &&
                                (is(i + 1, ";") || is(i + 1, "=") || is(i + 1, ","));
-        if (!bit_field) {
+        if (!bit_field || !ignore_widths) {
           report(t, "readability-magic-numbers",
                  t.text + " is a magic number; consider replacing it with a named constant");
         }
@@ -5499,8 +6368,7 @@ void check_declared_type_rules(const SourceBuffer &buf, const std::vector<Tok> &
       if ((t.is_id("find") || t.is_id("rfind") || t.is_id("find_first_of") || t.is_id("find_last_of") ||
            t.is_id("find_first_not_of") || t.is_id("find_last_not_of") || t.is_id("starts_with") ||
            t.is_id("ends_with") || t.is_id("contains")) &&
-          i > 0 && (kind(i - 1) == EDG_TOK_DOT || kind(i - 1) == EDG_TOK_ARROW) &&
-          kind(i + 1) == EDG_TOK_LPAREN && kind(i + 2) == EDG_TOK_STRING) {
+          i > 0 && kind(i - 1) == EDG_TOK_DOT && kind(i + 1) == EDG_TOK_LPAREN && kind(i + 2) == EDG_TOK_STRING) {
         /* the overload with a count takes no character */
         const size_t close = find_matching(toks, i + 1);
         int commas = 0;
@@ -5512,6 +6380,9 @@ void check_declared_type_rules(const SourceBuffer &buf, const std::vector<Tok> &
         for (size_t c = 0; !receiver_type.empty() && !other_class && c + 2 < n; ++c) {
           other_class = (is(c, "struct") || is(c, "class")) && is(c + 1, receiver_type.c_str()) &&
                         (kind(c + 2) == EDG_TOK_LBRACE || is(c + 2, ":"));
+        }
+        if (!string_classes.empty()) { /* StringLikeClasses: those and no others */
+          other_class = !receiver_type.empty() && !names_class(string_classes, receiver_type);
         }
         if (!other_class && close != npos && commas < 2 && (is(i + 3, ",") || is(i + 3, ")"))) {
           literal = i + 2;
@@ -6573,7 +7444,9 @@ void check_wave8_rules(const SourceBuffer &buf, const std::vector<Tok> &toks, bo
   }
 
   const long long limit = option_int("readability-function-cognitive-complexity", "Threshold", 25);
-  const Macros macros = do_complex ? defined_macros(buf.text) : Macros();
+  const Macros macros = do_complex && !option_bool("readability-function-cognitive-complexity", "IgnoreMacros", false)
+                            ? defined_macros(buf.text)
+                            : Macros();
   const auto complexity = [&](const Tok &at, const std::string &what, size_t head, size_t body, size_t end) {
     const int score = cognitive_complexity(toks, head, body, end, macros);
     if (score > limit) {
@@ -6658,12 +7531,18 @@ void check_wave8_rules(const SourceBuffer &buf, const std::vector<Tok> &toks, bo
         const size_t close = find_matching(toks, j + 1);
         const std::vector<std::string> theirs = parameter_names(toks, j + 1, close);
         bool differ = false;
+        const bool strict = option_bool("readability-inconsistent-declaration-parameter-name", "Strict", false);
+        /* Not Strict: a name may be another one's beginning or end. */
+        auto ends = [](const std::string &a, const std::string &b) {
+          return a.rfind(b, 0) == 0 || (a.size() >= b.size() && a.compare(a.size() - b.size(), b.size(), b) == 0);
+        };
         for (size_t p = 0; theirs.size() == mine.size() && p < mine.size(); ++p) {
-          differ |= !mine[p].empty() && !theirs[p].empty() && mine[p] != theirs[p];
+          differ |= !mine[p].empty() && !theirs[p].empty() && mine[p] != theirs[p] &&
+                    (strict || !(ends(mine[p], theirs[p]) || ends(theirs[p], mine[p])));
         }
         if (differ) {
           report(toks[j], "readability-inconsistent-declaration-parameter-name",
-                 "function '" + toks[f.name].text + "' has a definition with different parameter names");
+                 "function '" + qualified_at(toks, j) + "' has a definition with different parameter names");
           break;
         }
       }
@@ -6685,6 +7564,10 @@ void check_unvisited_declarations(const SourceBuffer &buf, const std::vector<Tok
   const auto kind = [&](size_t i) { return i < n ? toks[i].kind : (int)EDG_TOK_EOF; };
   const auto is = [&](size_t i, const char *s) { return i < n && toks[i].text == s; };
   const auto ident = [&](size_t i) { return kind(i) == EDG_TOK_IDENTIFIER; };
+  const size_t binding_length = static_cast<size_t>(
+      option_int("readability-identifier-length", "MinimumBindingNameLength", 2));
+  const std::string ignored_bindings =
+      option_string("readability-identifier-length", "IgnoredBindingNames", "^[_]$");
   const auto length_report = [&](size_t i, const char *what, size_t minimum) {
     const std::string &name = toks[i].text;
     if (!do_length || name.size() >= minimum || builtin_type_word(name)) return;
@@ -6862,7 +7745,9 @@ void check_unvisited_declarations(const SourceBuffer &buf, const std::vector<Tok
     if (t.kind == EDG_TOK_LBRACKET && i > 0 &&
         (is(i - 1, "auto") || ((is(i - 1, "&") || is(i - 1, "&&")) && i > 1 && is(i - 2, "auto")))) {
       for (size_t k = i + 1; k < n && !is(k, "]"); ++k) {
-        if (ident(k)) length_report(k, "binding variable", 2);
+        if (ident(k) && !(!ignored_bindings.empty() && edg_tidy_regex_found(ignored_bindings.c_str(), toks[k].text.c_str()))) {
+          length_report(k, "binding variable", binding_length);
+        }
       }
       continue;
     }
@@ -6904,6 +7789,19 @@ bool token_fallback(const CheckFilter &filter) {
     if (filter.is_enabled(check)) return true;
   }
   return false;
+}
+
+std::vector<Tok> code_tokens(const SourceBuffer &buf, bool is_cpp) {
+  EdgRawToken *raw = nullptr;
+  size_t count = 0;
+  edg_tidy_lex_file(buf.path.c_str(), is_cpp ? 1 : 0, 0, &raw, &count);
+  std::vector<Tok> code;
+  std::vector<MacroDef> macros;
+  std::vector<IncludeDir> includes;
+  std::vector<RawDefine> defines;
+  partition_tokens(buf, raw, count, code, macros, includes, defines);
+  edg_tidy_free_tokens(raw, count);
+  return code;
 }
 
 void run_tier1_checks(const SourceBuffer &buf,
@@ -6963,7 +7861,14 @@ void run_tier1_checks(const SourceBuffer &buf,
   if (do_dep_hdr) check_deprecated_headers(buf, includes, out_diags);
   if (do_dup_inc) check_duplicate_include(buf, includes, out_diags);
   if (do_braces || do_semi || do_clone || do_else_after_ret) {
-    check_control_flow(buf, code, do_braces, do_semi, do_clone, do_else_after_ret, out_diags);
+    std::unordered_map<std::string, char> shapes;
+    if (do_braces) {
+      Define d;
+      for (size_t at = 0; next_define(buf.text, at, d);) {
+        if (const char shape = macro_statement_shape(d.body)) shapes[d.name] = shape;
+      }
+    }
+    check_control_flow(buf, code, do_braces, do_semi, do_clone, do_else_after_ret, shapes, out_diags);
   }
   if (do_nullptr) check_use_nullptr(buf, code, out_diags);
   if (do_redundant) check_redundant_expression(buf, code, out_diags);

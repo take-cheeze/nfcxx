@@ -99,16 +99,34 @@ theorem set_self {r : Regs} {d : Nat} {v : Option Val} : r.set d v d = v := by
 
 theorem compileVal_next {m m1 : Slots} {next x n1 : Nat} {v : Src.LetVal} {ops : List Op}
     (h : compileVal m next x v = some (ops, m1, n1)) : next ≤ n1 := by
-  cases v <;> simp only [compileVal] at h <;> (try split at h) <;>
-    first
-    | (simp only [Option.some.injEq, Prod.mk.injEq] at h; omega)
-    | cases h
+  cases v with
+  | neg w =>
+    simp only [compileVal] at h
+    split at h
+    · cases h
+    · split at h
+      · split at h
+        · simp only [Option.some.injEq, Prod.mk.injEq] at h
+          omega
+        · cases h
+      · cases h
+  | _ =>
+    simp only [compileVal] at h <;> (try split at h) <;>
+      first
+      | (simp only [Option.some.injEq, Prod.mk.injEq] at h; omega)
+      | cases h
+
+theorem prepend_append (l1 l2 : List Op) (k : Ops) :
+    Ops.prepend (l1 ++ l2) k = Ops.prepend l1 (Ops.prepend l2 k) := by
+  induction l1 with
+  | nil => rfl
+  | cons o l ih => simp [Ops.prepend, ih]
 
 /-- A `let`: when its value can be computed, its operations leave the slots holding the variables with the new one
 bound; when it cannot, they are stuck. -/
-theorem compileVal_correct (ext : Ext) (prim : Prim) {m m1 : Slots} {next x n1 : Nat} {v : Src.LetVal}
+theorem compileVal_correct_base (ext : Ext) (prim : Prim) {m m1 : Slots} {next x n1 : Nat} {v : Src.LetVal}
     {ops : List Op} {e : Src.Env} {r : Regs}
-    (h : compileVal m next x v = some (ops, m1, n1)) (inv : Inv m next e r) :
+    (h : compileVal m next x v = some (ops, m1, n1)) (inv : Inv m next e r) (hb : v.isNeg = false) :
     match v.eval ext prim e with
     | some val => ∃ r', Inv m1 n1 (e.set x val) r' ∧ (∀ s, s < next → r' s = r s) ∧ ∀ k L, (Ops.prepend ops k).exec ext prim L r = k.exec ext prim L r'
     | none => ∀ k L, (Ops.prepend ops k).exec ext prim L r = none := by
@@ -168,6 +186,8 @@ theorem compileVal_correct (ext : Ext) (prim : Prim) {m m1 : Slots} {next x n1 :
           simp [Ops.prepend, Ops.exec, set_below la, set_self, ra, hx, BinOp.eval, BinOp.evalNat]
         | ctor t fs => intro k L; simp [Ops.prepend, Ops.exec, set_below la, set_self, ra, hx, BinOp.eval]
         | str t => intro k L; simp [Ops.prepend, Ops.exec, set_below la, set_self, ra, hx, BinOp.eval]
+        | arr t => intro k L; simp [Ops.prepend, Ops.exec, set_below la, set_self, ra, hx, BinOp.eval]
+        | negSucc t => intro k L; simp [Ops.prepend, Ops.exec, set_below la, set_self, ra, hx, BinOp.eval]
         | clo f ar cs => intro k L; simp [Ops.prepend, Ops.exec, set_below la, set_self, ra, hx, BinOp.eval]
     · cases h
   | call f args =>
@@ -253,6 +273,172 @@ theorem compileVal_correct (ext : Ext) (prim : Prim) {m m1 : Slots} {next x n1 :
           simp only [hv]
           exact ⟨_, fresh v, fun s hs => set_below hs, fun k L => by simp [Ops.prepend, Ops.exec, rd, hvs, hv]⟩
     · cases h
+  | apply f args =>
+    simp only [compileVal] at h
+    split at h
+    · rename_i sf ss hf hss
+      simp only [Option.some.injEq, Prod.mk.injEq] at h
+      obtain ⟨rfl, rfl, rfl⟩ := h
+      have rf := (inv f sf hf).2
+      have rd := inv.readArgs args ss hss
+      simp only [Src.LetVal.eval]
+      cases hfv : e f with
+      | none => intro k L; simp [Ops.prepend, Ops.exec, rf, hfv]
+      | some fv =>
+        cases hvs : e.readArgs args with
+        | none => intro k L; simp [Ops.prepend, Ops.exec, rf, rd, hfv, hvs]
+        | some vs =>
+          cases hv : Val.apply ext (vs.length + 1) fv vs with
+          | none => simp only [hv]; intro k L; simp [Ops.prepend, Ops.exec, rf, rd, hfv, hvs, hv]
+          | some v =>
+            simp only [hv]
+            exact ⟨_, fresh v, fun s hs => set_below hs,
+              fun k L => by simp [Ops.prepend, Ops.exec, rf, rd, hfv, hvs, hv]⟩
+    · cases h
+  | beqVia i a b =>
+    simp only [compileVal] at h
+    split at h
+    · rename_i si sa sb hi ha hb
+      simp only [Option.some.injEq, Prod.mk.injEq] at h
+      obtain ⟨rfl, rfl, rfl⟩ := h
+      have ri := (inv i si hi).2
+      have ra := (inv a sa ha).2
+      have rb := (inv b sb hb).2
+      simp only [Src.LetVal.eval]
+      cases hiv : e i with
+      | none => intro k L; simp [Ops.prepend, Ops.exec, ri, hiv]
+      | some iv =>
+        cases hx : e a with
+        | none => intro k L; simp [Ops.prepend, Ops.exec, ri, ra, hiv, hx]
+        | some vx =>
+          cases hy : e b with
+          | none => intro k L; simp [Ops.prepend, Ops.exec, ri, ra, rb, hiv, hx, hy]
+          | some vy =>
+            cases hv : Val.beqVia ext prim iv vx vy with
+            | none => simp only [hv]; intro k L; simp [Ops.prepend, Ops.exec, ri, ra, rb, hiv, hx, hy, hv]
+            | some v =>
+              simp only [hv]
+              exact ⟨_, fresh v, fun s hs => set_below hs,
+                fun k L => by simp [Ops.prepend, Ops.exec, ri, ra, rb, hiv, hx, hy, hv]⟩
+    · cases h
+  | unit =>
+    simp only [compileVal, Option.some.injEq, Prod.mk.injEq] at h
+    obtain ⟨rfl, rfl, rfl⟩ := h
+    exact ⟨_, fresh _, fun s hs => set_below hs, fun k L => by simp [Ops.prepend, Ops.exec]⟩
+  | isZero a =>
+    simp only [compileVal] at h
+    split at h
+    · rename_i sa ha
+      simp only [Option.some.injEq, Prod.mk.injEq] at h
+      obtain ⟨rfl, rfl, rfl⟩ := h
+      have ⟨la, ra⟩ := inv a sa ha
+      simp only [Src.LetVal.eval]
+      cases hx : e a with
+      | none => intro k L; simp [Ops.prepend, Ops.exec, set_below la, ra, hx]
+      | some vx =>
+        cases hv : BinOp.eq.eval vx (.nat 0) with
+        | none => simp only [hv]; intro k L; simp [Ops.prepend, Ops.exec, set_below la, set_self, ra, hx, hv]
+        | some v =>
+          simp only [hv]
+          refine ⟨(r.set next (some (.nat 0))).set (next + 1) (some v),
+            inv.bind (Nat.le_succ _) (Nat.lt_succ_self _)
+              (fun s hs => by rw [set_below (Nat.lt_succ_of_lt hs), set_below hs]) set_self,
+            fun s hs => by rw [set_below (Nat.lt_succ_of_lt hs), set_below hs], fun k L => ?_⟩
+          simp [Ops.prepend, Ops.exec, set_below la, set_self, ra, hx, hv]
+    · cases h
+  | neg w => simp [Src.LetVal.isNeg] at hb
+  | over f arity caps rest =>
+    simp only [compileVal] at h
+    split at h
+    · rename_i cs rs hcs hrs
+      simp only [Option.some.injEq, Prod.mk.injEq] at h
+      obtain ⟨rfl, rfl, rfl⟩ := h
+      have rc := inv.readArgs caps cs hcs
+      simp only [Src.LetVal.eval]
+      cases hcv : e.readArgs caps with
+      | none => intro k L; simp [Ops.prepend, Ops.exec, rc, hcv]
+      | some cvs =>
+        have inv1 : Inv m (next + 2) e (r.set (next + 1) (some (.clo f arity cvs))) :=
+          inv.mono (by omega) (fun s hs => set_below (by omega))
+        have rr := inv1.readArgs rest rs hrs
+        cases hrv : e.readArgs rest with
+        | none => intro k L; simp [Ops.prepend, Ops.exec, rc, hcv, set_self, rr, hrv]
+        | some rvs =>
+          cases hv : Val.apply ext (rvs.length + 1) (.clo f arity cvs) rvs with
+          | none => simp only [hv]; intro k L; simp [Ops.prepend, Ops.exec, rc, hcv, set_self, rr, hrv, hv]
+          | some v =>
+            simp only [hv]
+            refine ⟨(r.set (next + 1) (some (.clo f arity cvs))).set next (some v), ?_, ?_, fun k L => ?_⟩
+            · exact inv.bind (Nat.le_refl _) (by omega)
+                (fun s hs => by rw [set_below hs, set_below (by omega)]) set_self
+            · intro s hs
+              rw [set_below hs, set_below (by omega)]
+            · simp [Ops.prepend, Ops.exec, rc, hcv, set_self, rr, hrv, hv]
+    · cases h
+
+/-- A `let`: when its value can be computed, its operations leave the slots holding the variables with the new one
+bound; when it cannot, they are stuck. -/
+theorem compileVal_correct (ext : Ext) (prim : Prim) {m m1 : Slots} {next x n1 : Nat} {v : Src.LetVal}
+    {ops : List Op} {e : Src.Env} {r : Regs}
+    (h : compileVal m next x v = some (ops, m1, n1)) (inv : Inv m next e r) :
+    match v.eval ext prim e with
+    | some val => ∃ r', Inv m1 n1 (e.set x val) r' ∧ (∀ s, s < next → r' s = r s) ∧ ∀ k L, (Ops.prepend ops k).exec ext prim L r = k.exec ext prim L r'
+    | none => ∀ k L, (Ops.prepend ops k).exec ext prim L r = none := by
+  cases hn : v.isNeg with
+  | false => exact compileVal_correct_base ext prim h inv hn
+  | true =>
+    cases v with
+    | neg w =>
+      simp only [compileVal] at h
+      split at h
+      · cases h
+      · rename_i hw
+        split at h
+        · rename_i wops y s mrest nw hc
+          split at h
+          · rename_i hsn
+            obtain ⟨rfl, rfl, rfl⟩ := hsn
+            simp only [Option.some.injEq, Prod.mk.injEq] at h
+            obtain ⟨rfl, rfl, rfl⟩ := h
+            have hb := compileVal_correct_base ext prim hc inv (by simpa using hw)
+            simp only [Src.LetVal.eval]
+            cases hval : w.eval ext prim e with
+            | none =>
+              rw [hval] at hb
+              intro k L
+              rw [prepend_append]
+              exact hb _ L
+            | some val =>
+              rw [hval] at hb
+              obtain ⟨r', inv', hfr, hk⟩ := hb
+              have hnx : r' s = val := by
+                have := (inv' y s (by simp [Slots.find])).2
+                simpa [Src.Env.set] using this
+              have l1 : s < s + 1 := Nat.lt_succ_self _
+              cases val with
+              | none =>
+                intro k L
+                rw [prepend_append, hk]
+                simp [Ops.prepend, Ops.exec, set_self, set_below l1, hnx]
+              | some iv =>
+                cases hw2 : BinOp.sub.eval (.nat 1) iv with
+                | none =>
+                  simp only [hw2]
+                  intro k L
+                  rw [prepend_append, hk]
+                  simp [Ops.prepend, Ops.exec, set_self, set_below l1, hnx, hw2]
+                | some wv =>
+                  simp only [hw2]
+                  refine ⟨(r'.set (s + 1) (some (.nat 1))).set (s + 2) (some wv), ?_, ?_, fun k L => ?_⟩
+                  · exact inv.bind (by omega) (by omega)
+                      (fun t ht => by rw [set_below (by omega), set_below (by omega), hfr t ht]) set_self
+                  · intro t ht
+                    rw [set_below (by omega), set_below (by omega), hfr t ht]
+                  · rw [prepend_append, hk]
+                    simp [Ops.prepend, Ops.exec, set_self, set_below l1, hnx, hw2]
+          · cases h
+        · cases h
+    | _ => simp [Src.LetVal.isNeg] at hn
 
 theorem bindFields_next (d : Nat) : ∀ (ps : List Nat) (j : Nat) (m : Slots) (next : Nat) (ops : List Op)
     (m' : Slots) (n' : Nat), bindFields d ps j m next = (ops, m', n') → next ≤ n' := by
@@ -665,6 +851,8 @@ theorem compileCode_ok (ext : Ext) (prim : Prim) :
                 | n + 2 => simp [Arms.exec]
               | ctor t fs => rfl
               | str t => rfl
+              | arr t => rfl
+              | negSucc t => rfl
               | clo f ar cs => rfl
           · cases h
         · cases h
@@ -713,6 +901,8 @@ theorem compileCode_ok (ext : Ext) (prim : Prim) :
                   simpa only [OutOK] using h1
               | ctor t fs => rfl
               | str t => rfl
+              | arr t => rfl
+              | negSucc t => rfl
               | clo f ar cs => rfl
           · cases h
         · cases h
@@ -743,6 +933,8 @@ theorem compileCode_ok (ext : Ext) (prim : Prim) :
               | nat t => simp only [Val.asNat]; exact hA ld t _ (by rw [rd, hx])
               | ctor t fs => rfl
               | str t => rfl
+              | arr t => rfl
+              | negSucc t => rfl
               | clo f ar cs => rfl
           | true =>
             simp only [if_true, Option.some.injEq, Prod.mk.injEq] at h
@@ -778,6 +970,8 @@ theorem compileCode_ok (ext : Ext) (prim : Prim) :
               | nat t => simp only [Val.asNat]; exact hA ld t _ (by rw [rd, hx])
               | ctor t fs => rfl
               | str t => rfl
+              | arr t => rfl
+              | negSucc t => rfl
               | clo f ar cs => rfl
           | true =>
             simp only [if_true, Option.some.injEq, Prod.mk.injEq] at h

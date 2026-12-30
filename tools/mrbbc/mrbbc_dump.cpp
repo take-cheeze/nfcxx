@@ -99,7 +99,7 @@ int main(int argc, char **argv) {
     std::string out = "RITE 04.00, " + std::to_string(m.binary_size) + " bytes, compiler " + m.compiler + " " +
                       m.compiler_version + "\n";
     std::size_t ninsn = 0;
-    dump_irep(m.root, 0, 0, ninsn, out);
+    dump_irep(m.root(), 0, 0, ninsn, out);
     out += "decoded " + std::to_string(ninsn) + " instructions\n";
     const std::size_t out_size = out.size();  // before data(): its exclusive loan of out conflicts with a later size()
     std::fwrite(out.data(), 1, out_size, stdout);
