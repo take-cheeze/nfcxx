@@ -50,11 +50,20 @@ namespace nfcxx_stdpar {
 #ifdef __NFCXX_STDPAR_DEVICE__
 
 template <class F> void __nfcxx_range_kernel(F f, std::size_t n) {
+#ifdef __NFCXX_STDPAR_CPU__
+  // On a processor a block is one thread with a piece of the range, so that its loop is over neighbours.
+  const std::size_t pieces = __nfcxx_nctaid_x(), piece = (n + pieces - 1) / pieces, begin = __nfcxx_ctaid_x() * piece;
+  const std::size_t end = begin + piece < n ? begin + piece : n;
+  // (a copy of the body that nothing else points to: the C compiler keeps its members in registers over the loop's stores)
+  const F g = f;
+  for (std::size_t i = begin; i < end; i++) g(i);
+#else
   const std::size_t step = (std::size_t)__nfcxx_nctaid_x() * __nfcxx_ntid_x();
   for (std::size_t i = (std::size_t)__nfcxx_ctaid_x() * __nfcxx_ntid_x() + __nfcxx_tid_x(); i < n; i += step) f(i);
+#endif
 }
 
-template <class F> inline bool launch_gpu(F, std::size_t) {
+template <class F> inline bool launch_gpu(F, std::size_t, std::size_t = 0) {
   void (*volatile kernel)(F, std::size_t) = &__nfcxx_range_kernel<F>;
   (void)kernel;
   return true;
@@ -77,6 +86,144 @@ inline image *images = nullptr;
 struct image_registrar {
   explicit image_registrar(image *i) { i->next = images, images = i; }
 };
+
+#ifdef __NFCXX_STDPAR_CPU__
+// A processor that is no GPU: this one or a Hexagon DSP (scripts/stdpar-build.rb --target=cpu or hexagon). The image is the
+// one of CUDA source for that target, and the program is linked with its runtime (build/libnfcxx_cudart_cpu.so,
+// docs/notes/cuda-cpu.md): these are its functions, under names that do not meet a CUDA header's.
+namespace rt {
+extern "C" {
+int load_image(void **lib, const void *image, void *, void *, unsigned, void *, void *, unsigned) __asm__("cudaLibraryLoadData");
+int get_kernel(void **kernel, void *lib, const char *name) __asm__("cudaLibraryGetKernel");
+// Host memory that a DSP has a copy of at the same address (null where the kernels read the host's memory themselves), and a
+// launch of `blocks` blocks of one thread with the body f: 0, or 1 when the loop is the host's (no DSP, or f points to host
+// memory that the DSP has no copy of). `words` are the offsets in f of what may be a pointer.
+void *mirror_alloc(std::size_t bytes) __asm__("nfcxx_cpu_mirror_alloc");
+int mirror_free(void *p) __asm__("nfcxx_cpu_mirror_free");
+int mirror_launch(const void *kernel, unsigned blocks, void *f, std::size_t size, std::size_t n, const unsigned *words, std::size_t count)
+    __asm__("nfcxx_cpu_mirror_launch");
+}
+
+inline bool trace() {
+  static const bool on = std::getenv("NFCXX_STDPAR_TRACE") != nullptr;
+  return on;
+}
+inline bool enabled() {
+  static const bool on = [] {
+    const char *want = std::getenv("NFCXX_STDPAR");
+    return !(want && std::strcmp(want, "0") == 0);
+  }();
+  return on;
+}
+inline void die(const char *what, int code) {
+  std::fprintf(stderr, "nfcxx stdpar: %s (error %d)\n", what, code);
+  std::abort();
+}
+inline std::string demangle(const char *name) {
+  int status = 0;
+  char *s = abi::__cxa_demangle(name, nullptr, nullptr, &status);
+  std::string r = status == 0 && s ? s : name;
+  std::free(s);
+  return r;
+}
+// The images are loaded together, before the first use of the device: a DSP's program is all of them.
+inline void load_images() {
+  static std::once_flag once;
+  std::call_once(once, [] {
+    for (image *im = images; im; im = im->next)
+      if (int err = load_image(&im->module, im->ptx, nullptr, nullptr, 0, nullptr, nullptr, 0)) die("the device image does not load", err);
+  });
+}
+// A kernel of the registered images.
+struct entry {
+  image *im;
+  int index;
+  void *kernel;
+};
+inline entry *find_kernel(const char *type) {
+  static std::mutex lock;
+  std::lock_guard<std::mutex> guard(lock);
+  static std::unordered_map<std::string, entry> index;
+  static image *indexed = nullptr;
+  for (image *im = images; im != indexed; im = im->next)
+    for (int i = 0; i < im->count; i++) index.emplace(demangle(im->names[i]), entry{im, i, nullptr});
+  indexed = images;
+  const std::string t = demangle(type);
+  const auto hit = index.find("void nfcxx_stdpar::__nfcxx_range_kernel<" + t + (t.back() == '>' ? " " : "") + ">(" + t + ", unsigned long)");
+  if (hit == index.end()) return nullptr;
+  entry &e = hit->second;
+  if (!e.kernel) {
+    load_images();
+    if (!e.im->module) die("a device image that was registered after the first use of the device", 0);
+    if (int err = get_kernel(&e.kernel, e.im->module, e.im->names[e.index])) die("the device image has no such entry", err);
+  }
+  return &e;
+}
+}  // namespace rt
+
+// The 8-byte words of a loop body that may hold a pointer, as offsets from `base`. A DSP reads only the host memory it has a copy
+// of, so a body with a pointer to other memory stays on the host, and bytes that are no pointer must not look like one: the
+// bodies below name their members, an empty member (a lambda without captures, std::plus) and a number have none, and of
+// any other class (a lambda with captures) every word counts, its padding too.
+template <class M, class = void> struct has_words : std::false_type {};
+template <class M> struct has_words<M, std::void_t<decltype(&M::template words<std::vector<unsigned>>)>> : std::true_type {};
+template <class M> inline void add_words(std::vector<unsigned> &w, const void *base, const M &m) {
+  if constexpr (std::is_empty_v<M> || std::is_arithmetic_v<M> || std::is_enum_v<M> || sizeof(M) < 8) {
+    (void)w, (void)base, (void)m;
+  } else if constexpr (has_words<M>::value) {
+    m.words(w, base);
+  } else {
+    const std::size_t at = static_cast<std::size_t>(reinterpret_cast<const char *>(&m) - static_cast<const char *>(base));
+    for (std::size_t o = (at + 7) / 8 * 8; o + 8 <= at + sizeof(M); o += 8) w.push_back(static_cast<unsigned>(o));
+  }
+}
+
+// The kernel of f over n indices, as `pieces` blocks of one thread (0: a block for each 1024 indices, at most 64).
+template <class F> inline bool launch_gpu(F f, std::size_t n, std::size_t pieces = 0) {
+  if constexpr (std::is_trivially_copyable_v<F>) {
+    static rt::entry *const e = rt::enabled() ? rt::find_kernel(typeid(F).name()) : nullptr;
+    if (e) {
+      if (pieces == 0) pieces = std::min<std::size_t>((n + 1023) / 1024, 64);
+      static const std::vector<unsigned> words = [&] {
+        std::vector<unsigned> w;
+        add_words(w, &f, f);
+        return w;
+      }();
+      const int st = rt::mirror_launch(e->kernel, (unsigned)pieces, &f, sizeof f, n, words.data(), words.size());
+      if (st == 0) {
+        if (rt::trace()) std::fprintf(stderr, "nfcxx stdpar: device, %zu indices\n", n);
+        return true;
+      }
+      if (st != 1) rt::die("a kernel failed", st);
+    }
+  }
+  return false;
+}
+
+template <class F> inline void launch(F f, std::size_t n) {
+  if (n == 0 || launch_gpu(f, n)) return;
+  if (rt::trace()) std::fprintf(stderr, "nfcxx stdpar: host, %zu indices\n", n);
+  for (std::size_t i = 0; i < n; i++) f(i);
+}
+
+// Memory for a reduction's partial results, which the device writes and the host reads.
+inline void *scratch(std::size_t bytes) {
+  static thread_local void *p = nullptr;
+  static thread_local std::size_t size = 0, mirrored = 0;
+  if (bytes <= size) return p;
+  if (p) mirrored ? (void)rt::mirror_free(p) : std::free(p);
+  p = nullptr;
+  if (rt::enabled()) {
+    rt::load_images();
+    p = rt::mirror_alloc(bytes);
+  }
+  mirrored = p != nullptr;
+  if (!p) p = std::malloc(bytes);
+  size = bytes;
+  return p;
+}
+
+#else   // an NVIDIA GPU
 
 namespace rt {
 // The CUDA driver API, loaded when first used.
@@ -194,7 +341,7 @@ inline void *find_kernel(const char *type) {
 }
 }  // namespace rt
 
-template <class F> inline bool launch_gpu(F f, std::size_t n) {
+template <class F> inline bool launch_gpu(F f, std::size_t n, std::size_t = 0) {
   if constexpr (std::is_trivially_copyable_v<F>) {
     rt::driver &d = rt::the_driver();
     static void *const kernel = d.ok ? rt::find_kernel(typeid(F).name()) : nullptr;
@@ -241,6 +388,7 @@ inline void *scratch(std::size_t bytes) {
   return b.p;
 }
 
+#endif  // an NVIDIA GPU
 #endif  // host
 
 #ifdef __NFCXX_STDPAR_DEVICE__
@@ -261,30 +409,80 @@ inline constexpr bool random_access = std::is_base_of_v<std::random_access_itera
 // algorithm's function objects and iterators have non-const operators.
 template <class It, class F> struct each_body {
   mutable It first; mutable F f;
+#if defined(__NFCXX_STDPAR_CPU__) && !defined(__NFCXX_STDPAR_DEVICE__)
+  template <class W> void words(W &w, const void *base) const { nfcxx_stdpar::add_words(w, base, first); nfcxx_stdpar::add_words(w, base, f); }
+#endif
   void operator()(std::size_t i) const { f(first[i]); }
 };
 template <class It, class Out, class Op> struct map_body {
   mutable It first; mutable Out out; mutable Op op;
+#if defined(__NFCXX_STDPAR_CPU__) && !defined(__NFCXX_STDPAR_DEVICE__)
+  template <class W> void words(W &w, const void *base) const { nfcxx_stdpar::add_words(w, base, first); nfcxx_stdpar::add_words(w, base, out); nfcxx_stdpar::add_words(w, base, op); }
+#endif
   void operator()(std::size_t i) const { out[i] = op(first[i]); }
 };
 template <class It1, class It2, class Out, class Op> struct zip_body {
   mutable It1 a; mutable It2 b; mutable Out out; mutable Op op;
+#if defined(__NFCXX_STDPAR_CPU__) && !defined(__NFCXX_STDPAR_DEVICE__)
+  template <class W> void words(W &w, const void *base) const { nfcxx_stdpar::add_words(w, base, a); nfcxx_stdpar::add_words(w, base, b); nfcxx_stdpar::add_words(w, base, out); nfcxx_stdpar::add_words(w, base, op); }
+#endif
   void operator()(std::size_t i) const { out[i] = op(a[i], b[i]); }
 };
+template <class A, class B> inline bool same_iterator(const A &a, const B &b) {
+  if constexpr (std::is_same_v<A, B>) return a == b;
+  else return (void)a, (void)b, false;
+}
+#ifdef __NFCXX_STDPAR_CPU__
+// A transform whose output is one of its inputs, with that range named once: a C compiler vectorizes a loop over ranges only
+// when it sees that they are apart, which it cannot of two names for one range.
+template <class Out, class Op> struct map_self_body {
+  mutable Out out; mutable Op op;
+#ifndef __NFCXX_STDPAR_DEVICE__
+  template <class W> void words(W &w, const void *base) const { nfcxx_stdpar::add_words(w, base, out); nfcxx_stdpar::add_words(w, base, op); }
+#endif
+  void operator()(std::size_t i) const { out[i] = op(out[i]); }
+};
+template <class It, class Out, class Op, bool First> struct zip_self_body {  // First: the output is the first input
+  mutable It other; mutable Out out; mutable Op op;
+#ifndef __NFCXX_STDPAR_DEVICE__
+  template <class W> void words(W &w, const void *base) const {
+    nfcxx_stdpar::add_words(w, base, other); nfcxx_stdpar::add_words(w, base, out); nfcxx_stdpar::add_words(w, base, op);
+  }
+#endif
+  void operator()(std::size_t i) const { out[i] = First ? op(out[i], other[i]) : op(other[i], out[i]); }
+};
+#endif
 template <class It, class T> struct fill_body {
   mutable It first; T value;
+#if defined(__NFCXX_STDPAR_CPU__) && !defined(__NFCXX_STDPAR_DEVICE__)
+  template <class W> void words(W &w, const void *base) const { nfcxx_stdpar::add_words(w, base, first); nfcxx_stdpar::add_words(w, base, value); }
+#endif
   void operator()(std::size_t i) const { first[i] = value; }
 };
 template <class It, class Out> struct copy_body {
   mutable It first; mutable Out out;
+#if defined(__NFCXX_STDPAR_CPU__) && !defined(__NFCXX_STDPAR_DEVICE__)
+  template <class W> void words(W &w, const void *base) const { nfcxx_stdpar::add_words(w, base, first); nfcxx_stdpar::add_words(w, base, out); }
+#endif
   void operator()(std::size_t i) const { out[i] = first[i]; }
 };
 // Thread t of `lanes` (whole blocks of 256, so every thread of a block is here) reduces the elements t, t + lanes, ...; the
 // block then combines its threads' results in shared memory, and its first thread writes the one result the host reads.
 template <class T, class Get, class Op> struct reduce_body {
   mutable Get get; mutable Op op; T *part; std::size_t lanes, n;
+#if defined(__NFCXX_STDPAR_CPU__) && !defined(__NFCXX_STDPAR_DEVICE__)
+  template <class W> void words(W &w, const void *base) const { nfcxx_stdpar::add_words(w, base, get); nfcxx_stdpar::add_words(w, base, op); nfcxx_stdpar::add_words(w, base, part); }
+#endif
   void operator()(std::size_t t) const {
-#ifdef __NFCXX_STDPAR_DEVICE__
+#if defined(__NFCXX_STDPAR_DEVICE__) && defined(__NFCXX_STDPAR_CPU__)
+    // lanes pieces of the range, each a block's: piece t gives part[t]
+    const std::size_t piece = (n + lanes - 1) / lanes, begin = t * piece, end = begin + piece < n ? begin + piece : n;
+    if (begin < n) {
+      T acc = get(begin);
+      for (std::size_t i = begin + 1; i < end; i++) acc = op(acc, get(i));
+      part[t] = acc;
+    }
+#elif defined(__NFCXX_STDPAR_DEVICE__)
     alignas(T) static unsigned char nfcxx_block_partials[256 * sizeof(T)];  // __shared__
     T *shared = reinterpret_cast<T *>(nfcxx_block_partials);
     const unsigned tid = __nfcxx_tid_x();
@@ -306,10 +504,16 @@ template <class T, class Get, class Op> struct reduce_body {
 };
 template <class It, class U> struct get_one {
   mutable It first; mutable U u;
+#if defined(__NFCXX_STDPAR_CPU__) && !defined(__NFCXX_STDPAR_DEVICE__)
+  template <class W> void words(W &w, const void *base) const { nfcxx_stdpar::add_words(w, base, first); nfcxx_stdpar::add_words(w, base, u); }
+#endif
   auto operator()(std::size_t i) const { return u(first[i]); }
 };
 template <class It1, class It2, class B> struct get_two {
   mutable It1 a; mutable It2 b; mutable B bin;
+#if defined(__NFCXX_STDPAR_CPU__) && !defined(__NFCXX_STDPAR_DEVICE__)
+  template <class W> void words(W &w, const void *base) const { nfcxx_stdpar::add_words(w, base, a); nfcxx_stdpar::add_words(w, base, b); nfcxx_stdpar::add_words(w, base, bin); }
+#endif
   auto operator()(std::size_t i) const { return bin(a[i], b[i]); }
 };
 struct same {
@@ -320,12 +524,21 @@ template <class T, class Get, class Op> T reduce_indices(std::size_t n, T init, 
   static_assert(std::is_trivially_copyable_v<T>, "nfcxx stdpar: a reduction's type must be trivially copyable");
   if (n == 0) return init;
   static_assert(sizeof(T) <= 128, "nfcxx stdpar: a reduction's type is at most 128 bytes");
+#ifdef __NFCXX_STDPAR_CPU__
+  // as many pieces as the launch has blocks (launch_gpu), each with one partial result, in the range's order
+  const std::size_t lanes = (n + 1023) / 1024 < 64 ? (n + 1023) / 1024 : 64;
+  T *part = static_cast<T *>(scratch(lanes * sizeof(T)));
+  const std::size_t parts = (n + (n + lanes - 1) / lanes - 1) / ((n + lanes - 1) / lanes), pieces = lanes;
+#else
   const std::size_t lanes = ((n < 16384 ? n : 16384) + 255) / 256 * 256;
   T *part = static_cast<T *>(scratch(lanes / 256 * sizeof(T)));
-  if (launch_gpu(reduce_body<T, Get, Op>{get, op, part, lanes, n}, lanes)) {
+  const std::size_t parts = ((n < lanes ? n : lanes) + 255) / 256, pieces = 0;
+#endif
+  if (launch_gpu(reduce_body<T, Get, Op>{get, op, part, lanes, n}, lanes, pieces)) {
 #ifndef __NFCXX_STDPAR_DEVICE__
-    const std::size_t blocks = ((n < lanes ? n : lanes) + 255) / 256;
-    for (std::size_t k = 0; k < blocks; k++) init = op(init, part[k]);
+    for (std::size_t k = 0; k < parts; k++) init = op(init, part[k]);
+#else
+    (void)parts;
 #endif
     return init;
   }
