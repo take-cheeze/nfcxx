@@ -2498,8 +2498,10 @@ and this batch). The 236 files both runs lowered: inferred 23549 -> 24259, check
 (the four were false: a value set under a success chain, and arrays filled by a loop); no file gained a refusal, and the three files
 that ended with exit 1 now end with 3. Not dumped 31 -> 18: the census's include directories, and `tools/cmake/presets.cpp`, which
 failed an assertion of the front end (a thrown aggregate with constants, fixed in `3rd/edg`). Of the 13 files checked for the first
-time, one has errors: `tools/edg-tidy/ext/misses.cc`, two `loan-conflict`s in `macro_shapes` (`out` and `t`). The one on `out` is a
-reference from `out.find(w)->second` read while a reference to another entry of `out` is written; neither has been looked into.
+time, one has errors: `tools/edg-tidy/ext/misses.cc`, two `loan-conflict`s in `macro_shapes` (`out` and `t`). The one on `t` was
+false and is gone with "Const views of a non-const accessor" (249 files: errors 2 -> 1, every other count and every exit status
+unchanged). The one on `out` stays: `out.find(w)` while the loop's mutable iterator over `out` is live, and the two references the
+body then holds (`entry.second` written, `used->second` read) are the same object when a macro mentions itself.
 `tests/pathb-borrow/run.sh` passes 2562, and `tests/borrowck/run.sh`, `tests/pathb-ir/run.sh`, `tests/pathb/run.sh` and `tests/run.sh`
 (Path B, 104 cases) pass.
 
