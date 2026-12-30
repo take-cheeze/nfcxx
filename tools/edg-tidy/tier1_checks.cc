@@ -126,7 +126,8 @@ void partition_tokens(const SourceBuffer &buf,
                       std::vector<Tok> &code,
                       std::vector<MacroDef> &macros,
                       std::vector<IncludeDir> &includes,
-                      std::vector<RawDefine> &defines) {
+                      std::vector<RawDefine> &defines,
+                      std::vector<MacroDef> *every = nullptr) {
   size_t i = 0;
   bool at_line_start = true;
   int if_depth = 0, guard_depth = 0, directives = 0;
@@ -200,6 +201,7 @@ void partition_tokens(const SourceBuffer &buf,
             }
             ++body;
           }
+          const size_t body_from = body;
           for (; body < dir.size(); ++body) {
             const Tok &b = dir[body];
             rd.empty_body = false;
@@ -210,6 +212,17 @@ void partition_tokens(const SourceBuffer &buf,
           rd.enumerable = !is_fn && if_depth <= guard_depth && is_int_expression(dir, 3);
           if (guard_depth == 0 && if_depth == 1 && rd.name == guard_name) guard_depth = 1;
           defines.push_back(std::move(rd));
+
+          if (every) {
+            MacroDef m;
+            m.name = dir[2].text;
+            m.line = dir[2].line;
+            for (size_t j = 4; is_fn && j < body_from && j < dir.size(); ++j) {
+              if (dir[j].kind == EDG_TOK_IDENTIFIER) m.params.insert(dir[j].text);
+            }
+            if (body_from < dir.size()) m.body.assign(dir.begin() + body_from, dir.end());
+            if (!m.body.empty()) every->push_back(std::move(m));
+          }
 
           if (is_fn) {
             MacroDef m;
@@ -418,54 +431,70 @@ static std::vector<FunctionSpan> function_definitions(const std::vector<Tok> &to
 
 namespace {
 
-bool is_binary_macro_op(int k) {
-  switch (k) {
-    case EDG_TOK_PLUS:
-    case EDG_TOK_MINUS:
-    case EDG_TOK_STAR:
-    case EDG_TOK_SLASH:
-    case EDG_TOK_PERCENT:
-    case EDG_TOK_LT_LT:
-    case EDG_TOK_GT_GT:
-    case EDG_TOK_AMP:
-    case EDG_TOK_PIPE:
-    case EDG_TOK_CARET:
-      return true;
-    default:
-      return false;
+/* The replacement list of an object-like or function-like macro: an operator outside all brackets, as
+   clang-tidy's check reads the tokens. */
+void check_macro_replacement(const SourceBuffer &buf, const MacroDef &m, std::vector<Diagnostic> &out) {
+  const auto &b = m.body;
+  int depth = 0;
+  const Tok *op = nullptr; /* the last one is the one reported */
+  for (size_t i = 0; i < b.size(); ++i) {
+    const std::string &t = b[i].text;
+    if (t == "(" || t == "[" || t == "{") ++depth;
+    else if (t == ")" || t == "]" || t == "}") --depth;
+    else if (depth != 0) continue;
+    else if (t == "," || t == ";" || t == "if" || t == "while" || t == "for" || t == "do" || t == "using") return;
+    else if (t == "+" || t == "-" || t == "*" || t == "/" || t == "%" || t == "&" || t == "|" || t == "^") {
+      /* `* 10` is not meant to stand alone. */
+      if (i == 0 && t != "+" && t != "-") return;
+      op = &b[i];
+    }
   }
+  if (!op || b.back().text == "*") return;
+  /* Nor is a call or a subscript with more after it. */
+  if (b[0].kind == EDG_TOK_IDENTIFIER && b[0].text != "sizeof" && b.size() > 1 && (b[1].text == "(" || b[1].text == "[")) return;
+  Diagnostic d;
+  d.file = buf.path;
+  d.line = op->line;
+  d.col = op->col;
+  d.check = "bugprone-macro-parentheses";
+  d.message = "macro replacement list should be enclosed in parentheses";
+  out.push_back(std::move(d));
 }
 
 void check_macro_parentheses(const SourceBuffer &buf,
                              const std::vector<MacroDef> &macros,
                              std::vector<Diagnostic> &out) {
   for (const auto &m : macros) {
+    check_macro_replacement(buf, m, out);
     const auto &b = m.body;
-    for (size_t i = 0; i < b.size(); ++i) {
+    /* The first and the last token of the list are never reported. */
+    for (size_t i = 1; i + 1 < b.size(); ++i) {
       if (b[i].kind != EDG_TOK_IDENTIFIER) continue;
       if (m.params.find(b[i].text) == m.params.end()) continue;
-
-      int prev_k = (i > 0) ? b[i - 1].kind : EDG_TOK_UNKNOWN;
-      int next_k = (i + 1 < b.size()) ? b[i + 1].kind : EDG_TOK_UNKNOWN;
-
-      /* Skip stringizing, token pasting, member access, function call, or decl */
-      if (prev_k == EDG_TOK_SHARP || prev_k == EDG_TOK_PASTE || next_k == EDG_TOK_PASTE) continue;
-      if (prev_k == EDG_TOK_DOT || prev_k == EDG_TOK_ARROW || prev_k == EDG_TOK_COLON_COLON) continue;
-      if (next_k == EDG_TOK_LPAREN) continue;
-
-      /* Properly parenthesized: (param) */
-      if (prev_k == EDG_TOK_LPAREN && next_k == EDG_TOK_RPAREN) continue;
-
-      /* Flag if directly participating in a binary arithmetic/bitwise/shift expression */
-      if (is_binary_macro_op(prev_k) || is_binary_macro_op(next_k)) {
-        Diagnostic d;
-        d.file = buf.path;
-        d.line = b[i].line;
-        d.col = b[i].col;
-        d.check = "bugprone-macro-parentheses";
-        d.message = "macro argument should be enclosed in parentheses";
-        out.push_back(std::move(d));
-      }
+      const Tok &p = b[i - 1], &n = b[i + 1];
+      auto one_of = [](const Tok &t, std::initializer_list<const char *> texts) {
+        for (const char *x : texts) {
+          if (t.text == x) return true;
+        }
+        return false;
+      };
+      if (one_of(p, {"(", "{", "[", ",", ";"}) && one_of(n, {")", "}", "]", ",", ";"})) continue;
+      if (one_of(p, {"#", "##"}) || n.text == "##") continue;
+      if (one_of(p, {".", "->", "::", "->*", ".*"}) || n.text == "::") continue;
+      if (p.kind == EDG_TOK_STRING || n.kind == EDG_TOK_STRING) continue;
+      /* A template argument, a cast to a pointer, and the name in a declaration. */
+      if (one_of(p, {"<", ","}) && one_of(n, {">", ","})) continue;
+      if (n.text == "*" && i + 2 < b.size() && b[i + 2].text == ")") continue;
+      if (n.kind == EDG_TOK_IDENTIFIER || n.text == "(") continue;
+      if (p.kind == EDG_TOK_IDENTIFIER && !one_of(p, {"goto", "new", "class", "unsigned", "signed", "throw", "delete"}))
+        continue;
+      Diagnostic d;
+      d.file = buf.path;
+      d.line = b[i].line;
+      d.col = b[i].col;
+      d.check = "bugprone-macro-parentheses";
+      d.message = "macro argument should be enclosed in parentheses";
+      out.push_back(std::move(d));
     }
   }
 }
@@ -5230,8 +5259,9 @@ void check_wave7_rules(const SourceBuffer &buf, const std::vector<Tok> &toks, bo
         size_t e = body_end + 1;
         while (e < n && id(e, "else")) {
           size_t s = e + 1;
-          if (id(s, "if") && kind(s + 1) == EDG_TOK_LPAREN) {
-            const size_t c = find_matching(toks, s + 1);
+          const size_t paren = id(s, "if") && id(s + 1, "constexpr") ? s + 2 : s + 1;
+          if (id(s, "if") && kind(paren) == EDG_TOK_LPAREN) {
+            const size_t c = find_matching(toks, paren);
             if (c == npos) break;
             const bool b = kind(c + 1) == EDG_TOK_LBRACE;
             const size_t end = b ? find_matching(toks, c + 1) : find_statement_end(toks, c + 1);
@@ -8007,9 +8037,10 @@ void run_tier1_checks(const SourceBuffer &buf,
   std::vector<IncludeDir> includes;
   std::vector<RawDefine> defines;
   code.reserve(count);
-  partition_tokens(buf, tokens, count, code, macros, includes, defines);
+  std::vector<MacroDef> every_define;
+  partition_tokens(buf, tokens, count, code, macros, includes, defines, do_macro ? &every_define : nullptr);
 
-  if (do_macro) check_macro_parentheses(buf, macros, out_diags);
+  if (do_macro) check_macro_parentheses(buf, every_define, out_diags);
   if (do_macro_use) check_macro_usage(buf, defines, out_diags);
   if (filter.is_enabled("bugprone-reserved-identifier")) {
     for (const RawDefine &rd : defines) {

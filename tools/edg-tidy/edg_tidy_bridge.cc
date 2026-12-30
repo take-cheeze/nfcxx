@@ -2485,6 +2485,42 @@ static void tidy_report_static_throw(a_variable_ptr v) {
   tidy_report(&start, "bugprone-throwing-static-initialization", msg);
 }
 
+/* Whether building `d` runs a constructor that is not constexpr, or leaves an object with a destructor:
+   clang's initializer is then not a constant one. */
+static a_boolean tidy_static_needs_ctor(a_dynamic_init_ptr d, int depth);
+static a_boolean tidy_aggregate_needs_ctor(a_constant_ptr c, int depth) {
+  if (c == NULL || depth > 24) return FALSE;
+  if (c->kind == ck_dynamic_init) return tidy_static_needs_ctor(c->variant.dynamic_init.ptr, depth + 1);
+  if (c->kind != ck_aggregate) return FALSE;
+  for (a_constant_ptr e = c->variant.aggregate.first_constant; e != NULL; e = e->next) {
+    if (tidy_aggregate_needs_ctor(e, depth + 1)) return TRUE;
+  }
+  return FALSE;
+}
+static a_boolean tidy_static_needs_ctor(a_dynamic_init_ptr d, int depth) {
+  if (d == NULL || depth > 24) return FALSE;
+  if (d->kind == dik_constructor) {
+    a_routine_ptr ctor = d->variant.constructor.ptr;
+    return ctor != NULL && (!ctor->is_declared_constexpr || d->destructor != NULL);
+  }
+  return d->kind == dik_nonconstant_aggregate && tidy_aggregate_needs_ctor(d->variant.constant.ptr, depth + 1);
+}
+
+/* `P p;` with a trivial default constructor, which is not constexpr once there is a member to leave unset. */
+static a_boolean tidy_default_initialized_members(a_variable_ptr v) {
+  if (v->has_explicit_initializer || (v->init_kind != initk_none && v->init_kind != initk_zero)) return FALSE;
+  a_type_ptr t = skip_typerefs(v->type);
+  while (t->kind == tk_array) t = skip_typerefs(t->variant.array.element_type);
+  if (t->kind != tk_class && t->kind != tk_struct) return FALSE;
+  for (int guard = 0; guard < 8; ++guard) {
+    if (t->variant.class_struct_union.field_list != NULL) return TRUE;
+    a_class_type_supplement_ptr ct = t->variant.class_struct_union.extra_info;
+    if (ct == NULL || ct->base_classes == NULL) break;
+    t = skip_typerefs(ct->base_classes->type);
+  }
+  return FALSE;
+}
+
 /* A namespace-scope object built by a constructor at run time. */
 static void tidy_check_static_object(a_variable_ptr v) {
   if (v->compiler_generated || v->storage_class == sc_extern || v->is_constexpr) return;
@@ -2500,17 +2536,21 @@ static void tidy_check_static_object(a_variable_ptr v) {
     tidy_report_static_throw(v);
     return;
   }
-  a_type_ptr t = skip_typerefs(v->type);
-  if (t->kind != tk_class && t->kind != tk_struct) return;
-  if (v->init_kind != initk_dynamic || v->initializer.dynamic == NULL ||
-      v->initializer.dynamic->kind != dik_constructor) return;
-  a_routine_ptr ctor = v->initializer.dynamic->variant.constructor.ptr;
-  if (ctor == NULL || ctor->is_declared_constexpr) return;
   a_source_position start = v->source_corresp.decl_position;
+  a_boolean built = tidy_default_initialized_members(v);
+  a_routine_ptr ctor = NULL;
+  if (v->init_kind == initk_dynamic && v->initializer.dynamic != NULL) {
+    built = tidy_static_needs_ctor(v->initializer.dynamic, 0);
+    if (v->initializer.dynamic->kind == dik_constructor) ctor = v->initializer.dynamic->variant.constructor.ptr;
+  }
+  /* `std::shared_ptr<T> p;`: the constexpr constructor was folded, the destructor stays. */
+  built |= v->init_kind == initk_dynamic && v->initializer.dynamic != NULL && !v->has_explicit_initializer &&
+           v->initializer.dynamic->kind == dik_constant && v->initializer.dynamic->destructor != NULL;
+  if (!built) return;
   /* tier2_checks.cc moves this one to the start of the declaration. */
   tidy_report(&start, "fuchsia-statically-constructed-objects",
               "static objects are disallowed; if possible, use a constexpr constructor instead");
-  if (tidy_ctor_may_throw(ctor)) tidy_report_static_throw(v);
+  if (ctor != NULL && !ctor->is_declared_constexpr && tidy_ctor_may_throw(ctor)) tidy_report_static_throw(v);
 }
 
 /* Semantic hooks of the ext/ files: each registers what it looks at. */
