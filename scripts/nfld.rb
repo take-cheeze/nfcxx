@@ -766,7 +766,7 @@ module Nfld
   end
 
   class Options
-    attr_accessor :relax, :compress_debug, :wrapper, :resolution, :pac_plt, :force_bti, :jobs, :merge, :out, :entry, :strip, :eh_hdr, :paths, :inputs, :undefined, :relro, :exec_stack, :trace, :static, :pie, :shared,
+    attr_accessor :no_map_output, :relax, :compress_debug, :wrapper, :resolution, :pac_plt, :force_bti, :jobs, :merge, :out, :entry, :strip, :eh_hdr, :paths, :inputs, :undefined, :relro, :exec_stack, :trace, :static, :pie, :shared,
                   :interp, :no_interp, :export, :soname, :runpaths, :old_rpath, :symbolic, :symbolic_functions, :defs, :flags1, :gc, :print_gc, :build_id, :gnu_hash, :sysv_hash, :map, :defsyms, :wraps, :version_script, :required, :init_name, :fini_name, :traced, :retain_file, :retained, :auxiliaries, :filter, :audits, :depaudits, :spare_tags,
                   :package_metadata, :undefined_globs, :reverse, :shuffle, :unique, :nocopyreloc, :nonweak, :nonweak_functions, :dynamic_data,
                   :dynamic_lists, :list_binds, :excluded, :unresolved, :muldefs, :relocatable, :stack_size, :sysroot, :keep_boundaries,
@@ -798,6 +798,7 @@ module Nfld
       @soname = nil
       @runpaths = []
       @old_rpath = false  # DT_RPATH for DT_RUNPATH
+      @no_map_output = false # --no-mmap-output-file
       @symbolic = false
       @symbolic_functions = false
       @required = []      # --require-defined
@@ -934,7 +935,8 @@ module Nfld
       when "-eh-frame-hdr" then o.eh_hdr = true
       when "-no-eh-frame-hdr" then o.eh_hdr = false
       when "-t", "-trace" then o.trace = true
-      when "-mmap-output-file" then nil
+      when "-mmap-output-file" then o.no_map_output = false
+      when "-no-mmap-output-file" then o.no_map_output = true
       when "-m", /\A-m(.+)/
         m = $1 || value.(a)
         m = "elf32lriscv" if m.start_with?("elf32lriscv_") # (_ilp32 and _ilp32f: the objects' flags say the float ABI)
@@ -1067,7 +1069,7 @@ module Nfld
            "-warn-execstack", "-warn-rwx-segments", "-no-warn-mismatch", "-no-ld-generated-unwind-info", "-ld-generated-unwind-info",
            "-undefined-version", "-no-undefined-version", "-no-rosegment", "-rosegment",
            "-no-warn-symbol-ordering", "-no-call-graph-profile-sort", "-no-demangle", "-demangle", "-Qy", "-no-allow-multiple-definition",
-           "-no-mmap-output-file", "-no-fork", "-fork", "-traditional-format",
+           "-no-fork", "-fork", "-traditional-format",
            "-error-limit=0",
            # (nfld keeps each function's address its own unless --icf)
            "-ignore-data-address-equality"
@@ -1615,6 +1617,8 @@ module Nfld
       @named = nil
       @build_id = nil
       @build_id_sums = false
+      @mapped = nil # (the output file, while a compiled linker writes it: map_output)
+      @file_size = 0
       @laps = @o.perf ? [] : nil
       @lap_from = 0.0
       @trees = []        # the objects of link-time optimization, in the first link
@@ -3814,6 +3818,7 @@ module Nfld
 
     def write_file
       list = slices(true)
+      @mapped = map_output(list)
       digests = write_with_others(list)
       if digests.nil? # (one process: also when another failed, for its errors)
         begin
@@ -3824,11 +3829,33 @@ module Nfld
         end
         check
       end
+      unless @mapped.nil? # (the mapping ends with a page, which may be after the file's end)
+        @mapped = nil
+        raise Error, "#{@o.out}: cannot be cut to its length" if NfldCodec.out_cut(@o.out, @file_size).nil?
+      end
       id = build_id_hash? ? Digest::SHA256.digest(digests.join) : nil
       File.binwrite(@o.out, id.byteslice(0, @build_id_hash), file_pos(@build_id) + 16) unless id.nil?
     end
 
     def build_id_hash? = !@build_id.nil? && @build_id_hash > 0
+
+    # The output file as a String that is the file mapped for writing (NfldCodec.out_map, the compiled linker's): a slice's
+    # sections are copied and relocated there, in whichever process takes it, in place of a String of the slice that is then
+    # written. nil where that is not to be: CRuby, a machine whose relocation moves bytes, a file that is written twice
+    # (compressed debug sections) or made flat, and --no-mmap-output-file.
+    def map_output(list)
+      return nil if !words_in_place? || @machine != X86_64 || @o.compress_debug || @o.binary || @o.no_map_output
+      stop = 0
+      list.each do |slice|
+        return nil unless slice.room.nil?
+        next unless slice.data.nil?
+        slice.parts.each do |s, low, high, _from, _to|
+          to = file_pos(s) + (s.records.nil? && s.packed == 0 ? high : low + s.size)
+          stop = to if to > stop
+        end
+      end
+      stop == 0 ? nil : NfldCodec.out_map(@o.out, stop)
+    end
 
     # What the build ID has of a part of the output
     def digest(bytes)
@@ -3960,6 +3987,7 @@ module Nfld
 
     # Writes or compresses a slice; the digest of its bytes (none for nfld's own, which write_rest counts)
     def write_slice(slice)
+      return write_mapped(slice) if !@mapped.nil? && slice.data.nil?
       out = slice.data.nil? ? slice_bytes(slice) : slice.data
       if slice.room.nil?
         File.binwrite(@o.out, out, slice.pos)
@@ -3967,6 +3995,37 @@ module Nfld
         slice.chunks = chunks_of(slice, out)
       end
       slice.data.nil? ? digest(out) : ""
+    end
+
+    # slice_bytes into the mapped output: the file is new, so what no section has is zeros already.
+    def write_mapped(slice)
+      out = @mapped
+      stop = slice.pos
+      slice.parts.each do |s, low, high, _from, _to|
+        at = file_pos(s) + low
+        if !s.records.nil?
+          stop = at + s.size
+        elsif s.packed == 0
+          NfldCodec.out_copy(out, at, s.obj.data, s.pos + low, high - low)
+          stop = at + high - low
+        else
+          piece = s.obj.bytes(s)
+          NfldCodec.out_copy(out, at, piece, 0, piece.bytesize)
+          stop = at + piece.bytesize
+        end
+      end
+      slice.parts.each do |s, low, _high, from, to|
+        at = file_pos(s) + low
+        if !s.records.nil?
+          write_eh_frame(out, at, s)
+          next
+        end
+        relocate(out, at - low, s, from, to) if to > from
+        patch(out, at, s) unless @patches.empty?
+      end
+      return "" unless build_id_hash?
+      return digest(out.byteslice(slice.pos, stop - slice.pos)) unless @build_id_sums
+      NfldCodec.sums(out, slice.pos, stop).b + [stop - slice.pos].pack("Q<")
     end
 
     # The slice's bytes: its sections' are joined into one String of the size that they need (one that grows as they are added
@@ -4026,6 +4085,7 @@ module Nfld
         end
       end
       File.binwrite(@o.out, tail, @file_end)
+      @file_size = @file_end + tail.bytesize
       digest(text << tail)
     end
 

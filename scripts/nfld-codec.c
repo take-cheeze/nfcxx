@@ -2,10 +2,16 @@
  * of nfld-codec.natives. The libraries are opened when first asked for, so that a build needs neither them nor their headers;
  * each call gives nil when its library is not there, and nfld then compresses by itself. scripts/nfld-codec-ruby.rb does the
  * same calls under CRuby, so both linkers write the same bytes. */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE /* (truncate, off_t) */
+#endif
 #include <dlfcn.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include "mrbrt.h"
 #if defined(__GNUC__) && defined(__x86_64__) && !defined(__TINYC__)
 #include <cpuid.h>
@@ -501,6 +507,57 @@ int nfcx_modfn_nfld_strs_take(MV *ret, MV *table) {
   if (t == NULL) return 0;
   mrbbc_str_new(ret, t->size ? (const char *)t->data : "", (long)t->size);
   strs_free(t);
+  return 1;
+}
+
+/* The output file mapped for writing (Linker#map_output): the file at `path`, made `size` bytes long, as a String whose
+ * bytes are the file's; nil where the runtime has no such mapping, and the file is then written as before. */
+int nfcx_modfn_nfld_out_map(MV *ret, MV *path, MV *size) {
+  const char *p;
+  long n;
+  int64_t bytes;
+  char name[4096];
+  if (!mrbbc_str_view(path, &p, &n) || !mrbbc_int_read(size, &bytes)) return 0;
+  mrbbc_set_nil(ret);
+  if (n <= 0 || (size_t)n >= sizeof name || memchr(p, 0, (size_t)n) != NULL) return 1;
+  memcpy(name, p, (size_t)n);
+  name[n] = 0;
+  (void)mrbbc_str_map_file(ret, name, (long long)bytes);
+  return 1;
+}
+/* The file at `path` cut to `size` bytes when it is longer (the mapping ends with a page): true when it is that long now. */
+int nfcx_modfn_nfld_out_cut(MV *ret, MV *path, MV *size) {
+  const char *p;
+  long n;
+  int64_t bytes;
+  char name[4096];
+  struct stat st;
+  if (!mrbbc_str_view(path, &p, &n) || !mrbbc_int_read(size, &bytes)) return 0;
+  mrbbc_set_nil(ret);
+  if (n <= 0 || (size_t)n >= sizeof name || memchr(p, 0, (size_t)n) != NULL || bytes < 0) return 1;
+  memcpy(name, p, (size_t)n);
+  name[n] = 0;
+  if (stat(name, &st) != 0) return 1;
+  if (st.st_size > (off_t)bytes && truncate(name, (off_t)bytes) != 0) return 1;
+  mrbbc_int_new(ret, (long long)bytes);
+  return 1;
+}
+/* dst[at, len] = src[from, len] with no String between them: a section's bytes into the mapped output. dst is to own its
+ * bytes; the count, or nil when the bytes are not all there. */
+int nfcx_modfn_nfld_out_copy(MV *ret, MV *dst, MV *at, MV *src, MV *from, MV *len) {
+  const char *s, *d;
+  char *to;
+  long have, room;
+  int64_t a, b, n;
+  if (!mrbbc_str_view(dst, &d, &room) || !mrbbc_str_view(src, &s, &have)) return 0;
+  if (!mrbbc_int_read(at, &a) || !mrbbc_int_read(from, &b) || !mrbbc_int_read(len, &n)) return 0;
+  mrbbc_set_nil(ret);
+  if (a < 0 || b < 0 || n < 0 || n > room - a || n > have - b || a > room || b > have) return 1;
+  mrbbc_str_modify(dst);
+  to = (char *)mrbbc_str_cstr_inplace(dst);
+  if (to == NULL) return 1;
+  memmove(to + a, s + b, (size_t)n);
+  mrbbc_int_new(ret, (long long)n);
   return 1;
 }
 

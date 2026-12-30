@@ -9,3 +9,6 @@ NfldCodec strs_add nfld_strs_add 4
 NfldCodec strs_find nfld_strs_find 5
 NfldCodec strs_take nfld_strs_take 1
 NfldCodec strs_place nfld_strs_place 3
+NfldCodec out_map nfld_out_map 2
+NfldCodec out_copy nfld_out_copy 5
+NfldCodec out_cut nfld_out_cut 2

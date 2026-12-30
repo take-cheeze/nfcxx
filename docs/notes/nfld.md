@@ -378,6 +378,16 @@ Memory that the processes share (`Klass.shared` of `mrbbc-packed-struct.md`) doe
 wrote the relocations worth a look (89 000) into such an array, for the first process to act on in order, took 18 to 22 ms
 where one process takes 12 to 13: the children alone took 14 to 16. As the slices' queue it could save about 1.4 µs a slice.
 
+**The output file is mapped.** The compiled linker maps the output for writing (`Linker#map_output`, `NfldCodec.out_map`,
+the runtime's `mrbbc_str_map_file`): a String whose bytes are the file's, which cannot grow and of which no view is made. A
+slice's sections are copied there (`NfldCodec.out_copy`) and relocated in place, by whichever process takes the slice, in
+place of a String of the slice that is then written: one copy of the output less. The String ends with a page, so that the
+byte after it is not the file's; the file is cut to its length afterwards (`NfldCodec.out_cut`). Not under CRuby, for a
+machine whose relocation moves bytes (RISC-V) or patches (AArch64), with compressed debug sections (the file is written
+twice), `--oformat=binary`, or `--no-mmap-output-file`; the bytes are the same either way (`tests/nfld/mold-options.sh`).
+Debug link 103 to 99 ms, PIE 75 to 68 ms; in plain C the same change is 22 to 17.5 ms for 64 MB by four processes, and a
+mapping without `posix_fallocate` is slower than `pwrite`.
+
 **No libuv loop in the writers.** `mrbbc_uv_fork` renewed libuv's default loop in every child, which made one in a
 process that had none. libuv 1.45 to 1.48 start an io_uring with a polling kernel thread per loop (`iou-sqp-PID` in a
 profile, 4% of a debug link's samples), so each writer took a processor from another. A child now renews the loop only

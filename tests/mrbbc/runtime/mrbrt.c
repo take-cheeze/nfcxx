@@ -2107,6 +2107,11 @@ static MV sym_string(const MV *v) {
 typedef char str_view_word_check[sizeof(long) >= sizeof(void *) ? 1 : -1];
 static inline int str_is_view(const MStr *s) { return STR_VIEW_ON && HDR(s)->kind == GC_STR && HDR(s)->multi == 1; }
 static inline MStr *str_view_owner(const MStr *s) { return (MStr *)(uintptr_t)s->ascii_len; }
+/* A String whose bytes are a file mapped for writing (mrbbc_str_map_file): it owns them (cap is len + 1, so every write in
+ * place is as in any String), but they are neither moved nor freed: it cannot grow, no view of it is made (a view's owner
+ * never changes), and its end unmaps them. */
+static inline int str_fixed(const MStr *s) { return HDR(s)->kind == GC_STR && HDR(s)->multi == 2; }
+static void str_fixed_release(MStr *s);
 
 /* whether every byte of the String is ASCII (the bytes of any encoding here are ASCII-compatible); a yes is cached in the
  * String (MStr.ascii_len) until it changes */
@@ -23082,7 +23087,7 @@ void mrbbc_str_justify(MV *dst, const MV *recv, const MV *first, long n, const M
  * unless it is short enough for an inline String, which costs less than the borrowed one's own record */
 static MV str_part(const MStr *s, long off, long n) {
 #if STR_VIEW_ON
-  if (n >= STR_VIEW_MIN && !world_held() && (str_is_view(s) || (!str_borrowed(s) && s->p != s->inline_buf && !s->sub && !HDR(s)->stack))) {
+  if (n >= STR_VIEW_MIN && !world_held() && (str_is_view(s) || (!str_borrowed(s) && s->p != s->inline_buf && !s->sub && !HDR(s)->stack && !str_fixed(s)))) {
     MV v = new_str_static_value(s->p + off, n);  /* the view first: the owner's allocation may collect */
     int mark = gc_protect(&v);
     MStr *view = str_of(&v), *parent = (MStr *)s;
@@ -36265,6 +36270,7 @@ static void str_reserve(MStr *s, size_t need) {
     cap = s->cap;
   }
   if (need <= cap) return;
+  if (str_fixed(s)) mrbbc_raise("RuntimeError", "a String that is a mapped file cannot grow");
   if (need > limit) mrbbc_raise("ArgumentError", "argument too big");
   if (s->p == s->inline_buf && cap < 64) cap = 64;
   while (cap < need) cap = cap > limit / 2 ? need : cap * 2;
@@ -43610,7 +43616,10 @@ static inline void free_owned(GCHdr *h) {
       if (foreign->release) foreign->release(foreign->data);
       break;
     }
-    case GC_STR: if (((MStr *)p)->p != ((MStr *)p)->inline_buf && ((MStr *)p)->cap != 0) free(((MStr *)p)->p); break;
+    case GC_STR:
+      if (h->multi == 2) str_fixed_release(p);
+      else if (((MStr *)p)->p != ((MStr *)p)->inline_buf && ((MStr *)p)->cap != 0) free(((MStr *)p)->p);
+      break;
 #if RC_DEFERRED_ON
     case GC_VEC:
       if (h->multi) rc_frame_forget(p);
@@ -52827,6 +52836,65 @@ int mrbbc_str_store(const MV *a, int size) {
   }
   return 1;
 }
+
+/* The file at path, made size bytes long and then as long as its last page, and mapped for writing, as a binary String in dst
+ * (str_fixed) of all those bytes: what is written into the String is written into the file, by this process and by every
+ * child of fork. 1 when it was done; 0, with dst as it was, where there is no such mapping (another system, a file too
+ * large for a String, an error of the system): the caller writes the file as it would have. The String ends with a page
+ * so that the byte after it, which any String has and a write may set to NUL, is of a page of no file after the mapping:
+ * in the file's own last page it would be a byte of the file once the file grows. The caller cuts the file to its length.
+ * A file that is there keeps the bytes it has. */
+#if defined(__linux__) && !defined(MRBBC_NO_MAP_WRITES)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+static size_t str_fixed_pages(size_t len) {
+  const size_t page = (size_t)sysconf(_SC_PAGESIZE);
+  return (len + page - 1) / page * page;
+}
+static size_t str_fixed_room(size_t len) { return str_fixed_pages(len) + (size_t)sysconf(_SC_PAGESIZE); }
+static void str_fixed_release(MStr *s) { munmap(s->p, str_fixed_room(s->cap - 1)); }
+int mrbbc_str_map_file(MV *dst, const char *path, long long size) {
+  int fd;
+  char *room, *m;
+  MStr *s;
+  MV v;
+  if (size <= 0 || (unsigned long long)size > UINT32_MAX - sizeof(MStr) - 65536) return 0;
+  size = (long long)str_fixed_pages((size_t)size);
+  fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0666);
+  if (fd < 0) return 0;
+  if (ftruncate(fd, (off_t)size) != 0) {
+    close(fd);
+    return 0;
+  }
+  (void)posix_fallocate(fd, 0, (off_t)size);  /* (the blocks now: a page's first write does not wait for one) */
+  room = mmap(NULL, str_fixed_room((size_t)size), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (room == MAP_FAILED) {
+    close(fd);
+    return 0;
+  }
+  m = mmap(room, (size_t)size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0);
+  close(fd);
+  if (m == MAP_FAILED) {
+    munmap(room, str_fixed_room((size_t)size));
+    return 0;
+  }
+  s = gc_alloc_dirty(GC_STR, sizeof(MStr));
+  s->enc = MRBBC_ENC_BINARY;
+  s->sub = 0;
+  s->ascii_len = 0;
+  s->cap = (size_t)size + 1;
+  s->p = m;
+  s->len = (long)size;
+  HDR(s)->multi = 2;
+  v = ptr_value(MRBBC_STR, s);
+  rc_fput(dst, v);
+  return 1;
+}
+#else
+static void str_fixed_release(MStr *s) { (void)s; }
+int mrbbc_str_map_file(MV *dst, const char *path, long long size) { (void)dst; (void)path; (void)size; return 0; }
+#endif
 
 /* String#[]=(start, length, replacement), in characters */
 static void str_splice(MV *dst, const MV *recv, const MV *start, const MV *length, const MV *value) {
