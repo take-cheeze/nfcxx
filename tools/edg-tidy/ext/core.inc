@@ -308,7 +308,13 @@ static void core_check_member_init(a_routine_ptr rout) {
     char msg[300];
     snprintf(msg, sizeof(msg), "'%s' should be initialized in a member initializer of the constructor",
              name ? name : "");
-    tidy_report(&s->position, "cppcoreguidelines-prefer-member-initializer", msg);
+    /* The fix keeps the initializer list in the order of the fields. */
+    std::string order;
+    for (a_field_ptr f : fields) {
+      const char *one = tidy_name(&f->source_corresp);
+      order += std::string(one != NULL ? one : "") + ",";
+    }
+    tidy_report(&s->position, "cppcoreguidelines-prefer-member-initializer", msg, order.c_str());
   }
 }
 

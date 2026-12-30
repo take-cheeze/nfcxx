@@ -567,6 +567,7 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
          d.check == "readability-static-accessed-through-instance" ||
          d.check == "modernize-use-trailing-return-type" ||
          d.check == "readability-make-member-function-const" ||
+         d.check == "cppcoreguidelines-prefer-member-initializer" ||
          d.check == "readability-convert-member-functions-to-static" ||
          d.check == "cppcoreguidelines-pro-type-static-cast-downcast") && sd.entity_name) {
       d.hint = sd.entity_name;

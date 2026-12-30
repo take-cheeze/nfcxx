@@ -85,6 +85,7 @@ struct Source {
   std::vector<size_t> casts;
   IncludeBlock block;
   mutable std::set<std::string> includes; /* added by a fix already */
+  mutable std::set<size_t> lists = {};    /* constructor bodies given an initializer list */
   bool known_cast(size_t i) const { return std::binary_search(casts.begin(), casts.end(), begin(i)) && close(i) != npos; }
 
   /* The last token of the unary expression starting at `i`. */
@@ -1565,6 +1566,84 @@ bool declared_elsewhere(const Source &s, size_t i, const std::vector<size_t> &fo
   return found.size() == 1 && i > 0 && s.is(i - 1, "::");
 }
 
+/* `member = value;` in a constructor's body becomes `member(value)` in its
+   initializer list, among the others in the order of the fields. */
+void prefer_initializer(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
+  const auto q = quoted(d.message);
+  if (q.empty() || d.hint.empty()) return;
+  std::vector<std::string> order;
+  for (size_t at = 0, comma; (comma = d.hint.find(',', at)) != npos; at = comma + 1) {
+    order.push_back(d.hint.substr(at, comma - at));
+  }
+  const auto rank = [&](const std::string &name) {
+    return static_cast<size_t>(std::find(order.begin(), order.end(), name) - order.begin());
+  };
+  const size_t field = rank(q[0]);
+  if (field == order.size()) return;
+  size_t name = i;
+  if (s.is(name, "this") && s.is(name + 1, "->")) name += 2;
+  if (!s.is(name, q[0].c_str()) || !s.is(name + 1, "=") || s.is(name + 2, "{")) return;
+  size_t semi = name + 2;
+  while (semi < s.n && !s.is(semi, ";")) {
+    if (s.is(semi, "(") || s.is(semi, "[") || s.is(semi, "{")) semi = s.close(semi);
+    if (semi != npos) ++semi;
+  }
+  if (semi >= s.n || semi == name + 2) return;
+  /* The `{` of the body the statement is directly in. */
+  size_t body = i;
+  for (int depth = 0; body > 0;) {
+    --body;
+    if (s.is(body, "}")) ++depth;
+    else if (s.is(body, "{") && depth-- == 0) break;
+  }
+  if (body == 0 || !s.is(body, "{")) return;
+  /* The initializers as written, last first: (name, opening bracket). */
+  std::vector<std::pair<size_t, size_t>> written;
+  size_t j = body - 1;
+  while (j > 0 && (s.is(j, ")") || s.is(j, "}"))) {
+    size_t open = j;
+    for (int depth = 0;; --open) {
+      if (s.is(open, ")") || s.is(open, "}")) ++depth;
+      else if ((s.is(open, "(") || s.is(open, "{")) && --depth == 0) break;
+      if (open == 0) return;
+    }
+    if (open < 2 || !s.word(open - 1) || !(s.is(open - 2, ",") || s.is(open - 2, ":"))) break;
+    written.emplace_back(open - 1, open);
+    if (s.is(open - 2, ":")) break;
+    j = open - 3;
+  }
+  if (!written.empty() && !s.is(written.back().first - 1, ":")) return;
+  /* Where there is no list, `{` follows the parameters or their qualifiers. */
+  if (written.empty() && !(s.is(body - 1, ")") || s.is(body - 1, "noexcept"))) return;
+  const std::string value = s.slice(name + 2, semi - 1);
+  const std::string init = q[0] + "(" + value + ")";
+  FixIt add;
+  if (written.empty()) {
+    add = {s.end(body - 1), 0, (s.lists.insert(body).second ? " : " : ", ") + init};
+  } else {
+    const auto same = std::find_if(written.begin(), written.end(),
+                                   [&](const auto &w) { return s.is(w.first, q[0].c_str()); });
+    if (same != written.end()) {
+      const size_t end = s.close(same->second);
+      if (end == npos) return;
+      add = {s.end(same->second), s.begin(end) - s.end(same->second), value};
+    } else {
+      /* Before the first of a later field. */
+      auto later = written.rbegin();
+      while (later != written.rend() && rank(s.text(later->first)) <= field) ++later;
+      if (later != written.rend() && rank(s.text(later->first)) < order.size()) {
+        add = {s.begin(later->first), 0, init + ", "};
+      } else {
+        const size_t end = s.close(written.front().second);
+        if (end == npos) return;
+        add = {s.end(end), 0, ", " + init};
+      }
+    }
+  }
+  out.push_back(add);
+  out.push_back({s.begin(i), s.end(semi) - s.begin(i), ""});
+}
+
 void member_const(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
   const auto found = member_declarations(s, i);
   for (size_t f : found) {
@@ -2088,6 +2167,7 @@ struct Rule {
 
 const Rule rules[] = {
     {"cppcoreguidelines-init-variables", init_variables},
+    {"cppcoreguidelines-prefer-member-initializer", prefer_initializer},
     {"google-explicit-constructor", explicit_constructor},
     {"google-readability-casting", google_casting},
     {"misc-const-correctness", const_correctness},
