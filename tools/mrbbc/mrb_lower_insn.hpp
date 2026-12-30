@@ -3621,7 +3621,10 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
             std::string &done = piece.far[idx];
             if (done.empty()) done = done_label(c);
             c.line("(let " + got + " int (call int &\"mrbbc_str_store\" " + p[0] + " (const int " + num(w.size) + ")))");
-            temp_answered(got, some, 0, done, "(copy " + vsize() + " " + c.reg(x[0]) + " " + p[0] + ") ");
+            // (the call's register takes the String before the test: a call that is made sets it again, and a copy is a
+            // statement of its own for every emitter)
+            c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + p[0] + ")");
+            temp_answered(got, some, 0, done);
           }
         }
         // CALL_INLINE: a straight-line callee is lowered as its body (no lookup, no call, no frame of its own)
