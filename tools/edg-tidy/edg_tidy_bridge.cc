@@ -206,6 +206,12 @@ static int map_edg_token(a_token_kind k) {
 static int g_semantic_active = 0;
 static EdgSemanticDiag *g_diags = NULL;
 static size_t g_diag_count = 0;
+static std::unordered_map<uint32_t, std::vector<size_t>> g_diags_by_line;
+static size_t g_indexed_diags = 0;
+static void tidy_forget_diag_index(void) {
+  g_diags_by_line.clear();
+  g_indexed_diags = 0;
+}
 static size_t g_diag_cap = 0;
 static std::unordered_set<const void *> *g_visited = NULL;
 
@@ -1494,7 +1500,12 @@ static void tidy_report(a_source_position *pos, const char *check, const char *m
   if (tidy_in_primary(pos, &line)) {
     /* An operand can be reached twice; say it once. */
     const uint32_t col = g_columns.byte_col((uint32_t)line, (uint32_t)pos->column);
-    for (size_t i = 0; i < g_diag_count; ++i) {
+    /* The findings by line, so as not to compare with every one: the line is
+       never changed once pushed. */
+    for (; g_indexed_diags < g_diag_count; ++g_indexed_diags) {
+      g_diags_by_line[g_diags[g_indexed_diags].line].push_back(g_indexed_diags);
+    }
+    for (const size_t i : g_diags_by_line[(uint32_t)line]) {
       /* Not the findings of the headers' passes, which come first. */
       if (g_diags[i].header < 0 && g_diags[i].line == (uint32_t)line && g_diags[i].col == col &&
           strcmp(g_diags[i].check, check) == 0 && (g_in_instance > 0 || strcmp(g_diags[i].message, msg) == 0) &&
@@ -5425,6 +5436,7 @@ static void tidy_run_header_pass(size_t index) {
       g_target = g_headers[index];
       load_source(g_target);
       g_diag_count = 0; /* the parent's findings so far are not this header's */
+      tidy_forget_diag_index();
       tidy_run_pass();
       for (size_t i = 0; i < g_diag_count; ++i) {
         const EdgSemanticDiag &d = g_diags[i];
@@ -5567,6 +5579,7 @@ extern "C" int edg_tidy_analyze_file(int argc, char **argv,
 
   g_diags = NULL;
   g_diag_count = 0;
+  tidy_forget_diag_index();
   g_diag_cap = 0;
   g_semantic_active = 1;
   g_headers = headers;

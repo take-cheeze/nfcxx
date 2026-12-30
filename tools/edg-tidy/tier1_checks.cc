@@ -10,6 +10,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -6009,7 +6010,7 @@ void check_declared_type_rules(const SourceBuffer &buf, const std::vector<Tok> &
 
   const size_t n = toks.size(), npos = std::string::npos;
   const auto kind = [&](size_t i) { return i < n ? toks[i].kind : (int)EDG_TOK_EOF; };
-  const auto is = [&](size_t i, const char *s) { return i < n && toks[i].text == s; };
+  const auto is = [&](size_t i, std::string_view s) { return i < n && toks[i].text == s; };
   const auto ident = [&](size_t i) { return kind(i) == EDG_TOK_IDENTIFIER; };
   const auto report = [&](const Tok &t, const char *check, const std::string &msg) {
     out.push_back({buf.path, t.line, t.col, check, msg, {}, false});
@@ -7657,7 +7658,7 @@ void check_unvisited_declarations(const SourceBuffer &buf, const std::vector<Tok
 
   const size_t n = toks.size(), npos = std::string::npos;
   const auto kind = [&](size_t i) { return i < n ? toks[i].kind : (int)EDG_TOK_EOF; };
-  const auto is = [&](size_t i, const char *s) { return i < n && toks[i].text == s; };
+  const auto is = [&](size_t i, std::string_view s) { return i < n && toks[i].text == s; };
   const auto ident = [&](size_t i) { return kind(i) == EDG_TOK_IDENTIFIER; };
   const size_t binding_length = static_cast<size_t>(
       option_int("readability-identifier-length", "MinimumBindingNameLength", 2));

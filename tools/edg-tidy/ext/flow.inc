@@ -195,6 +195,8 @@ class Analysis {
      are one path that does not know it. */
   /* Whether two paths are one; if so, shrink `s` by it. */
   static bool reduce_pair(State &s, State::iterator a, State::iterator b) {
+    /* A larger one is no part of a smaller, and differs from it in size. */
+    if (a->size() > b->size()) return false;
     if (std::includes(b->begin(), b->end(), a->begin(), a->end())) {
       s.erase(b);
       return true;
