@@ -184,6 +184,15 @@ id<MTLComputePipelineState> pipeline(Ctx &c, nfcxx_vk_kernel &k, const dim3 &b) 
         std::fclose(f);
       }
     }
+    // NFCXX_METAL_SOURCE=DIR: DIR/<kernel>.metal, if there is one, in place of the kernel's source (an edited dump, to measure)
+    if (const char *dir = std::getenv("NFCXX_METAL_SOURCE")) {
+      if (FILE *f = std::fopen((std::string(dir) + "/" + k.name.substr(0, 200) + ".metal").c_str(), "r")) {
+        k.source.clear();
+        char buf[65536];
+        for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) k.source.append(buf, n);
+        std::fclose(f);
+      }
+    }
     MTLCompileOptions *options = [MTLCompileOptions new];
     options.mathMode = MTLMathModeSafe;
     k.compiled = [c.device newLibraryWithSource:@(k.source.c_str()) options:options error:&error];
