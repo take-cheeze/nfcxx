@@ -3712,10 +3712,10 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
       o << "  (return " << value << ")\n";
       return;
     }
-    o << "  (store long @\"mrbbc_rt_alias_owner\" (const long 0))\n";  // (as the frame's record takes it: frame_link_ir)
+    o << "  " << alias_owner_clear_ir() << "\n";  // (as the frame's record takes it: frame_link_ir)
     const std::string rp = let("(ptr long)", "(offset %0 0)");
     o << "  (store long " << rp << " " << value << ")\n";
-    const std::string u = let("int", "(load int @\"mrbbc_rt_unwind_pending\")");
+    const std::string u = let("int", g_rt_direct ? "(load int @\"mrbbc_rt_unwind_pending\")" : "(call int &\"mrbbc_unwinding\")");
     o << "  (return " << u << ")\n";
   };
   // the fast code of method m with the arguments R[a+1..a+n] and the receiver word recv, its value in R[a]; false: m has none

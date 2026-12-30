@@ -1,33 +1,70 @@
-# Ractor in mrbbc
+# Ractor in the compiled-Ruby runtime (worker threads)
 
-A `Ractor` of a closed program is a forked process. Its heap is a copy of its maker's, so nothing of mrbrt's runtime is
-shared between threads and every static rule of the closed world stays true in it. Ractors run on their own processors.
+A program lowered by `tools/mrbbc` can run blocks on threads of their own. It is a build option of the runtime
+(`tests/mrbbc/runtime/mrbrt.c`, "Worker threads" and "Ractor"): `-DMRBBC_THREADS=1 -pthread`, the 8-byte value layout, and a
+lowering with `--no-rt-direct --no-ic`. Without the option nothing changes, and `Ractor.new` raises `NotImplementedError`.
 
-- **What there is:** `Ractor.new(*args, name:) { }`, `value` (`take`), `join`, `send` / `<<`, `Ractor.receive`,
-  `Ractor::Port` (`new`, `send` / `<<`, `receive`, `close`, `closed?`), `Ractor.select` of ports and ractors,
-  `Ractor.current`, `Ractor.main`, `default_port`, `Ractor[]`, `name`, `make_shareable` (its argument), `RemoteError`
-  (with `ractor` and `cause`), `ClosedError`. `tests/mrbbc/runtime/ractor_prelude.rb` is the whole of it, compiled into a
-  program that calls `Ractor.new` or `Ractor::Port.new`.
-- **A port is a socket pair**, and may be sent in a message (in Arrays and the values of Hashes, at most 40 in one): its
-  descriptors go along with it, so the receiver can write it though it was forked before the port was made. Only its
-  creator receives from it. A port cannot be a Hash key or part of a block's value.
-- **Cost:** a ractor costs about 1 ms to start. On 4 processors, 8 ractors of 260 ms of work each take 0.55 s, 3.7 times
-  less than one after another; of 2 ms each, ractors take about as long as, or longer than, not using them.
-- **Isolation is checked by the build** (`bc2cpp/tools/script_world/ractor_check.rb`): the block written at `Ractor.new`
-  uses no outer local, global (but its standard streams), instance or class variable, and sets no constant. CRuby raises
-  there when it runs; this build refuses. What a *method called from the block* writes is not checked: the ractor changes
-  its own copy, where CRuby raises Ractor::IsolationError.
-- **Messages and values are `Marshal`'s** (through a pipe): plain data, unless the program has the prelude's Marshal.
-  Anything may be an argument of `Ractor.new`, since the fork copies it. A `Struct.packed` array made with `shared` is one
-  memory for all of them (mrbbc-packed-struct.md).
+```ruby
+table = Ractor.make_shareable(build_table)        # frozen, deep, and ready for readers
+rs = parts.map { |part| Ractor.new { work(table, part) } }
+results = rs.map { |r| Ractor.value_of(r) }       # waits; a Ractor's error is raised here
+```
 
-## Differences from CRuby
+## What a Ractor is here
 
-- No `Ractor.yield`, `monitor`, `move:`, `Ractor.count` or `store_if_absent`.
-- A ractor that raises prints nothing; `value` raises RemoteError, whose cause is a RuntimeError of "Class: message".
-- When the program ends, a ractor waiting in `receive` or `select` ends; one still computing goes on until it waits or
-  finishes. `at_exit` blocks never run in a ractor.
-- A thread that waits in `receive` or `select` blocks the other green threads of its process.
-- `ractor.send(:name)` is refused when no method of the program has the name (the reflective `send`'s rule): use `<<`.
-- A `value` of much data blocks its ractor until it is read, and a `send` of much data waits for its receiver to read.
-- It needs the host layer's `fork` (`MRBBC_HOST_IO` / libuv).
+- A thread with its own execution state, lookup caches and heap (`RT_TLS`). It allocates in chunks of its own and never collects.
+- `Ractor.value_of(r)` joins the thread and moves its heap into the caller's: from then on the caller's collector owns what the
+  Ractor made, and the value is an ordinary object. CRuby's `r.value` is not lowered: `value` is a name programs give their own
+  accessors, and a row of the lowering's send table for it takes those sends (`tests/mrbbc/lower/class_new_block.rb`).
+- The block is not a copy. It reads the variables of the frames it was made in (CRuby refuses such a block). Those variables
+  must hold shareable values and the block must not assign them. Neither is checked.
+- `Ractor.make_shareable(x)` freezes `x` and everything it refers to (Arrays, Hashes, Strings, objects of the program's classes),
+  builds each Hash's index and boxes each Array's unboxed Floats, so that reading them writes nothing. A Proc, a Regexp, a
+  MatchData or a host object is refused.
+
+## While a Ractor runs
+
+Until every Ractor's value is taken, the program is held as it is, in every thread:
+
+- defining a class, a method or a constant, or prepending a module, raises `RuntimeError`; a Ractor cannot set a global variable
+- the starting thread runs no collection (a Ractor's roots are in its own storage)
+- a class may still learn an instance variable name (a new list under a lock, published before its count), unless its layout
+  is the lowering's ROM one
+- new Symbols are made under a lock
+- the runtime writes none of its notes into objects that may be shared: a Hash's hint and a frozen Hash's index, a String's
+  ASCII count, the buffer a String slice would share, the frozen-literal table and the cells of literal sites, a class's pool
+  of dead instances, objects kept in a frame's storage
+
+The classes the runtime makes at their first use (the builtin ones, `GC`, `Process`, `Math`, `ObjectSpace`, `Thread`) are made
+before the first Ractor starts. `Comparable`, `Enumerable` and the host's classes are not: use them once before starting a
+Ractor that needs them, or the Ractor's first use raises.
+
+## Limits
+
+- The 4-byte value layout has another allocator and no workers yet (`mrbbc_workers_available()` is 0 there).
+- The lowered code's inline caches are off (`--no-ic`) and its state is reached through calls (`--no-rt-direct`): a threaded
+  build is slower on one thread. Other cells of the lowered code (a site's Symbol, a constant's slot) are still one process's;
+  they hold the same value whoever fills them.
+- An object a Ractor did not make is not protected from its writes: sharing an unfrozen object is a data race.
+- A thread's state is about 15 MB of address space, cut from its stack's mapping; a worker's stack is asked for by size
+  (`MRBBC_WORKER_STACK`, 16 MiB for the program).
+- `--no-ic` alone fails four programs of `tests/mrbbc/lower` (core_subclass_super_more, param_facts_self,
+  proven_arm_core_sub, string_subclass_sql), with or without threads.
+
+## C level
+
+`mrbbc_worker_start(fn, data)` and `mrbbc_worker_join(w, &ret, &error)` (mrbrt.h) are what `Ractor` is made of.
+
+## Scaling
+
+One shared Array of 192,000 pairs, 64 passes that fill a Hash, split over n Ractors (32 processors, the machine not idle):
+
+| Ractors | 1 | 2 | 4 | 8 | 16 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| seconds | 1.74 | 0.87 | 0.47 | 0.29 | 0.23 |
+
+## Tests
+
+`tests/mrbbc/runtime/worker_test.c` (run.sh: plain, a small threshold, ThreadSanitizer) and
+`tests/mrbbc/lower/ractor_basic.rb`, which `tests/mrbbc/lower/run.sh` runs only with
+`RT_CFLAGS="-DMRBBC_THREADS=1 -pthread" MRBBC_LOWER_FLAGS="--no-rt-direct --no-ic"`.
