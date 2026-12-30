@@ -5260,7 +5260,7 @@ static void tidy_check_scope(a_scope_ptr scope) {
        position. The standard library has none in the primary file. */
     const char *name = tidy_name(&ns->source_corresp);
     if (scope->kind == sck_file && name != NULL &&
-        (strcmp(name, "std") == 0 || strcmp(name, "__gnu_cxx") == 0)) {
+        strcmp(name, "__gnu_cxx") == 0) {
       continue;
     }
     if (ns->variant.assoc_scope != NULL) tidy_check_scope(ns->variant.assoc_scope);

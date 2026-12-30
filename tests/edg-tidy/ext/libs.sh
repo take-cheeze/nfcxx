@@ -1131,3 +1131,94 @@ X
     grep -o '[0-9]*:[0-9]*: warning:' | sed 's/: warning://' | tr '\n' ' ')
   assert_eq "what is outside every linkage block is outside the namespace" "$out" "10:6 11:5 18:6 20:6 21:8 22:13 23:36 24:23 25:6 26:8 28:19 "
 }
+
+# llvmlibc-callee-namespace: static members named for their address, calls a
+# template or a generic lambda resolves only in its instantiations, members of
+# std defined in the file, default member initializers.  Expected lines are
+# clang-tidy 23's.
+echo "=== libs: callee namespace in templates ==="
+mkdir -p "$TMP/callee"
+cat > "$TMP/callee/a.cpp" <<'END'
+#include <memory>
+#include <vector>
+#include <map>
+struct St { St* (*f)(int); explicit St(St* (*g)(int)) : f(g) {} };
+struct M : St { M() : St(&run) {} static St* run(int) { return nullptr; } };
+template <class E> struct T : St {
+  E e;
+  T() : St(&run) {}
+  static St* run(int) { return nullptr; }
+  static int bits(double x) { return (int)x; }
+  template <int O> static int apply(int x) { return x + O; }
+  int eval(double x) { return apply<1>(bits(x + 1)); }
+  std::unique_ptr<E> a[4];
+  int get(int i) { return a[i]->v; }
+};
+struct V { int v; int get(int) { return v; } };
+template <int N> struct U { V a[N]; int f() { int s = 0; for (int i = 0; i < N; ++i) s += a[i].get(i); return s; } };
+int g(std::vector<int>& v, int i) { v[i] = 1; int x = v[i] + v.at(0); auto self = [](auto& s) -> int { return 0; }; return self(self) + x; }
+int h(const std::map<int, int>& m) { auto it = m.find(1); return it == m.end() ? 0 : it->second; }
+struct R { static void on(int) {} };
+void (*gp)(int) = &R::on;
+void k() { void (*p)(int) = &R::on; p = R::on; R::on(1); }
+struct W { std::vector<int> items_; int f(int i) { return items_[i]; } int* p(int i) { return &items_[i]; } };
+int* op = static_cast<int*>(operator new(4));
+int use() { U<2> u; T<V> t; return u.f() + t.eval(1) + t.get(0); }
+END
+out=$("$BIN" --semantic --checks='-*,llvmlibc-callee-namespace' "$TMP/callee/a.cpp" -- -std=c++17 2>&1) || true
+got=$(sed -n 's/^.*\.cpp:\([0-9]*:[0-9]*\): warning:.*$/\1/p' <<<"$out" | sort -u -t: -k1,1n -k2,2n | tr '\n' ' ')
+assert_eq "libs: callee lines of a.cpp" "$got" "5:27 8:13 12:31 12:40 14:31 18:38 18:56 18:128 19:69 19:88 21:20 22:30 22:41 22:48 23:65 23:102 24:29 "
+cat > "$TMP/callee/b.cpp" <<'END'
+#include <vector>
+#include <string>
+#include <utility>
+template <class V> struct T {
+  std::vector<std::pair<std::string, V>> items_;
+  std::vector<int> ints_;
+  V* p(int i) { return &items_[i].second; }
+  int q(int i) { return ints_[i]; }
+  int w(std::vector<V>& v, int i) { v[i] = V(); ints_[i] += 1; v[i](1); return v[i] == v[0]; }
+  auto it(typename std::vector<V>::iterator a) { return a == a ? *a : a[1]; }
+};
+template <class V> int f(std::vector<V>& v, std::vector<int>& u, int i) { auto self = [](auto& s, int) {}; self(self, 0); return u[i] + v[i] + u.at(0); }
+struct F { int operator()(int) { return 0; } int operator[](int) { return 0; } };
+int use(std::vector<F>& fs, std::vector<int>& u) { T<int> t; t.p(0); t.q(0); T<F> g; g.p(0); g.q(0); return f(u, u, 0); }
+END
+out=$("$BIN" --semantic --checks='-*,llvmlibc-callee-namespace' "$TMP/callee/b.cpp" -- -std=c++17 2>&1) || true
+got=$(sed -n 's/^.*\.cpp:\([0-9]*:[0-9]*\): warning:.*$/\1/p' <<<"$out" | sort -u -t: -k1,1n -k2,2n | tr '\n' ' ')
+assert_eq "libs: callee lines of b.cpp" "$got" "7:25 8:30 9:54 12:108 12:131 12:137 14:109 "
+cat > "$TMP/callee/c.cpp" <<'END'
+#include <map>
+#include <algorithm>
+#include <vector>
+double bits(double x) { return x; }
+template <int O> struct F { double e(double x, double y) { return bits(x + y); } };
+struct B { B(int (*f)(int)) {} };
+template <class E> struct S : B { S() : B(&run) {} static int run(int) { return 0; } E e; };
+bool gm(int, int);
+void g(std::map<int, int>& m, std::vector<std::pair<int,int>>& v, int name) { std::find_if(m.begin(), m.end(), [&](const auto& kv) { return kv.first == name || gm(kv.second, name); }); }
+void h(std::vector<int>& seen, int x) { auto f = [&](auto& s) { if (seen[x]) return; seen[x] = 1; }; f(f); }
+namespace std { struct Ep { void add() noexcept; }; }
+extern "C" void __eh_pin(void*);
+static bool have_hooks() { return true; }
+void std::Ep::add() noexcept { __eh_pin(nullptr); if (have_hooks()) bits(1); }
+int use() { F<1> f; S<int> s; return f.e(1, 2); }
+struct D { int v = gi(); static int gi(); }; D dd;
+END
+out=$("$BIN" --semantic --checks='-*,llvmlibc-callee-namespace' "$TMP/callee/c.cpp" -- -std=c++17 2>&1) || true
+got=$(sed -n 's/^.*\.cpp:\([0-9]*:[0-9]*\): warning:.*$/\1/p' <<<"$out" | sort -u -t: -k1,1n -k2,2n | tr '\n' ' ')
+assert_eq "libs: callee lines of c.cpp" "$got" "5:67 7:44 9:79 9:161 10:73 10:90 10:103 14:32 14:55 14:69 16:20 "
+cat > "$TMP/callee/d.cpp" <<'END'
+double bits(double x) { return x; }
+int gi(int x) { return x; }
+struct V { virtual double e(double x, double y) = 0; };
+template <int O> struct F final : V { double e(double x, double y) override { return bits(x + y); } };
+struct B { B(int (*f)(int)) {} };
+template <class E> struct S : B { S() : B(&run) {} static int run(int) { return 0; } E e; int q() { return gi(1); } };
+template <int O> static int apply(int r) { return r; }
+template <class E> struct T { E e; int q(int r) { return apply<1>(r) + gi(e); } int w(int r) { return apply<sizeof(E)>(r); } };
+V* use() { S<int> s; T<int> t; t.q(1); return new F<1>(); }
+END
+out=$("$BIN" --semantic --checks='-*,llvmlibc-callee-namespace' "$TMP/callee/d.cpp" -- -std=c++17 2>&1) || true
+got=$(sed -n 's/^.*\.cpp:\([0-9]*:[0-9]*\): warning:.*$/\1/p' <<<"$out" | sort -u -t: -k1,1n -k2,2n | tr '\n' ' ')
+assert_eq "libs: callee lines of d.cpp" "$got" "4:86 6:44 6:108 8:58 8:72 "
