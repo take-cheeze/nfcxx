@@ -574,11 +574,16 @@ static void lib_default_element(a_dynamic_init_ptr d) {
   an_expr_node_ptr a = d->variant.constructor.args;
   /* A member initializer is reported at the member, which is not recorded. */
   if (a == NULL || a->generated_default_arg || d->is_constructor_init) return;
+  /* A braced list that makes a temporary records its brace only here. */
+  if (a->kind == enk_temp_init && a->expr_range.start.seq == 0 && a->position.seq != 0 && d->is_braced_initializer) {
+    lib_default_ctor(d, a->position);
+    return;
+  }
   a_source_position pos = a->expr_range.start;
   if (pos.seq == 0 && g_element_pos != NULL) pos = *g_element_pos;
   /* A converted argument shares its position with this construction, which
      clang starts further back, at the type or the brace. */
-  if (pos.seq != 0 && a->kind != enk_temp_init) {
+  if (pos.seq != 0 && a->kind != enk_temp_init && !d->is_braced_initializer) {
     lib_default_ctor(d, pos, d->is_explicit_cast ? std::string("list;0;x") : std::string());
     return;
   }

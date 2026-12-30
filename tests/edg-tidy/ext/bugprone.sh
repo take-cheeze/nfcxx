@@ -1086,3 +1086,63 @@ END
 out=$("$BIN" --semantic --checks='-*,performance-unnecessary-copy-initialization' "$TMP/copyinit/copyinit_e.cpp" -- -std=c++17 2>&1) || true
 got=$(sed -n 's/^.*\.cpp:\([0-9]*:[0-9]*\): warning:.*$/\1/p' <<<"$out" | sort -u -t: -k1,1n -k2,2n | tr '\n' ' ')
 assert_eq "copyinit: lines of copyinit_e.cpp" "$got" "14:71 "
+
+# Braced lists that make a temporary are reported at their brace.
+# Expected lines are clang-tidy 23's.
+echo "=== defargs: fuchsia-default-arguments-calls ==="
+mkdir -p "$TMP/defargs"
+cat > "$TMP/defargs/defargs_a.cpp" <<'END'
+#include <string>
+#include <vector>
+#include <string_view>
+#include <utility>
+struct Err { Err(const char *m, int c = 0); };
+struct V { std::vector<int> a; int b; };
+struct W { V x; V y; };
+void take(const std::vector<int> &); void takev(V); void take2(std::vector<int>, std::vector<int>);
+struct Val { std::string s; int k; };
+std::string fc(const char *, const std::vector<std::string> &);
+Val f() { return Val{fc("x", {"a", "1.0"}), 1}; }
+void g() {
+  std::vector<int> indents{0};
+  Err err{""};
+  Err err2("");
+  std::vector<std::pair<std::string_view, int>> h{64};
+  take({1, 2});
+  takev({{1}, 2});
+  take2({1}, {2});
+  W w = {{{1}, 2}, {{3}, 4}};
+  w = {{{1}, 2}, {{3}, 4}};
+  std::vector<V> vs; vs.push_back({{0, 1}, 2});
+  std::string s = std::string(1, '\0');
+  auto def = [](int x, int y = 1) {}; def(1);
+  takev(V{{1}, 2});
+}
+struct Launch { std::vector<int> d; std::string s; };
+END
+out=$("$BIN" --semantic --checks='-*,fuchsia-default-arguments-calls' "$TMP/defargs/defargs_a.cpp" -- -std=c++17 2>&1) || true
+got=$(sed -n 's/^.*\.cpp:\([0-9]*:[0-9]*\): warning:.*$/\1/p' <<<"$out" | sort -u -t: -k1,1n -k2,2n | tr '\n' ' ')
+assert_eq "defargs: lines of defargs_a.cpp" "$got" "11:30 11:31 11:36 13:20 14:7 15:7 16:49 17:8 18:10 19:9 19:14 20:11 20:21 21:9 21:19 22:36 23:19 24:42 25:11 "
+cat > "$TMP/defargs/defargs_b.cpp" <<'END'
+#include <string>
+#include <vector>
+struct F { void operator()(int a, int b = 1) const; };
+void g(F f) { f(1); auto d = [](int x, int y = 1) {}; d(1); }
+struct Err { Err(const char *m, int c = 0); };
+void h() {
+  Err err{""};
+  std::vector<int> indents{0};
+  std::string s = std::string(1, '\0');
+  std::string t = "x";
+}
+struct R { std::vector<int> own; };
+void run(const std::vector<int> &, const std::vector<int> &);
+void i(R &I, int mid) { run({I.own.begin(), I.own.begin() + mid}, {I.own.end() - mid, I.own.end()}); }
+struct FI { std::string n; unsigned long s; };
+void j(std::vector<FI> &files, const char *n) { files.push_back({std::string(n), 1ul}); }
+
+void k() { std::string s2; s2 = std::string(1, 'a'); }
+END
+out=$("$BIN" --semantic --checks='-*,fuchsia-default-arguments-calls' "$TMP/defargs/defargs_b.cpp" -- -std=c++17 2>&1) || true
+got=$(sed -n 's/^.*\.cpp:\([0-9]*:[0-9]*\): warning:.*$/\1/p' <<<"$out" | sort -u -t: -k1,1n -k2,2n | tr '\n' ' ')
+assert_eq "defargs: lines of defargs_b.cpp" "$got" "4:16 4:56 7:7 8:20 9:19 10:19 14:29 14:67 16:66 18:33 "
