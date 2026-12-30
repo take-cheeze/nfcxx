@@ -489,6 +489,29 @@ struct TidyMutation {
   std::vector<std::pair<const void *, const void *>> aliases;
   a_boolean leaves = FALSE; /* return, break, goto, throw */
   a_boolean has_lambda = FALSE;
+  /* Where a variable is copied from, outside any loop. */
+  std::unordered_map<const void *, an_expr_node_ptr> copied;
+  int loops = 0;
+
+  /* `a` is copied by `r`, a copy constructor or copy assignment. */
+  void note_copy(a_routine_ptr r, an_expr_node_ptr a) {
+    if (loops != 0 || r == NULL || a == NULL || (a->next != NULL && !a->next->compiler_generated) ||
+        !r->source_corresp.is_class_member ||
+        (r->special_kind != sfk_constructor &&
+         !(r->special_kind == sfk_operator && r->variant.opname_kind == onk_assign))) return;
+    a_param_type_ptr p = skip_typerefs(r->type)->variant.routine.extra_info->param_type_list;
+    a_type_ptr t = p != NULL ? skip_typerefs(p->type) : NULL;
+    if (t == NULL || t->kind != tk_pointer || !t->variant.pointer.is_reference ||
+        t->variant.pointer.is_rvalue_reference ||
+        skip_typerefs(t->variant.pointer.type) != skip_typerefs((a_type_ptr)parent_class_of(r))) return;
+    an_expr_node_ptr o = a;
+    while (o->kind == enk_operation && o->variant.operation.operands != NULL &&
+           (tidy_is_conversion(o->variant.operation.kind) || o->variant.operation.kind == eok_reference_to ||
+            o->variant.operation.kind == eok_address_of || o->variant.operation.kind == eok_ref_indirect)) {
+      o = o->variant.operation.operands;
+    }
+    if (o->kind == enk_variable && o->variant.variable.ptr != NULL) copied[o->variant.variable.ptr] = o;
+  }
 
   /* A pointer or reference through which the caller can write. */
   static a_boolean mutable_indirection(a_type_ptr t) {
@@ -640,6 +663,7 @@ struct TidyMutation {
         break;
       case dik_constructor:
         if (d->variant.constructor.ptr != NULL) callees.push_back(d->variant.constructor.ptr);
+        note_copy(d->variant.constructor.ptr, d->variant.constructor.args);
         arguments(d->variant.constructor.ptr, d->variant.constructor.args);
         break;
       case dik_bitwise_copy:
@@ -760,6 +784,7 @@ struct TidyMutation {
         expr(a, TRUE);
         a = a->next;
       }
+      note_copy(r, a);
       arguments(r, a);
       return;
     }
@@ -903,6 +928,14 @@ struct TidyMutation {
   }
 
   void one(a_statement_ptr s) {
+    const bool loop = s->kind == stmk_while || s->kind == stmk_end_test_while || s->kind == stmk_for ||
+                      s->kind == stmk_range_based_for;
+    loops += loop;
+    walk(s);
+    loops -= loop;
+  }
+
+  void walk(a_statement_ptr s) {
     switch (s->kind) {
       case stmk_block:
         stmt(s->variant.block.statements);
@@ -1613,6 +1646,24 @@ static a_boolean tidy_class_has_move_ctor(a_type_ptr type) {
     }
   }
   return FALSE;
+}
+
+/* No copy operation or destructor of its own, so it moves implicitly. */
+static a_boolean tidy_moves_implicitly(a_type_ptr type) {
+  a_class_type_supplement_ptr supp = class_type_supp(type);
+  for (an_il_entity_list_entry_ptr e = supp ? supp->member_declarations : NULL; e != NULL; e = e->next) {
+    if (e->entity.kind != iek_routine) continue;
+    a_routine_ptr r = (a_routine_ptr)e->entity.ptr;
+    if (r == NULL || r->compiler_generated) continue;
+    if (r->special_kind == sfk_destructor ||
+        (r->special_kind == sfk_operator && r->variant.opname_kind == onk_assign)) return FALSE;
+    if (r->special_kind != sfk_constructor) continue;
+    a_param_type_ptr p = skip_typerefs(r->type)->variant.routine.extra_info->param_type_list;
+    a_type_ptr pt = p ? skip_typerefs(p->type) : NULL;
+    if (pt && pt->kind == tk_pointer && pt->variant.pointer.is_reference &&
+        skip_typerefs(pt->variant.pointer.type) == type) return FALSE;
+  }
+  return TRUE;
 }
 
 /* Fields assigned somewhere in a constructor body. */
@@ -3536,10 +3587,23 @@ static void tidy_check_value_params(a_routine_ptr rout, a_type_ptr owner, a_scop
           uses->second == 1 && !is_trivially_copyable_type(t) && tidy_class_has_move_ctor(t)) {
         tidy_check_copied_parameter(p, t, fscope);
       }
-      if (is_trivially_copyable_type(t) || m.mutated.count(p) || rout->is_virtual ||
+      if (is_trivially_copyable_type(t) || m.mutated.count(p) ||
           tidy_type_allowed("performance-unnecessary-value-param", p->type)) {
         continue;
       }
+      /* The one use is a copy: clang-tidy asks to move instead, virtual or not. */
+      const auto copy = m.copied.find(p);
+      if (copy != m.copied.end() && uses != m.uses.end() && uses->second == 1 &&
+          (tidy_class_has_move_ctor(t) || tidy_moves_implicitly(t)) &&
+          (f_get_type_qualifiers(p->type, TRUE) & TQ_CONST) == 0 &&
+          !(rout->special_kind == sfk_constructor && owner != NULL)) {
+        snprintf(msg, sizeof(msg),
+                 "parameter '%s' of type %s is passed by value and only copied once; consider moving it to avoid unnecessary copies",
+                 name, tidy_quoted_type(p->type).c_str());
+        tidy_report(&copy->second->expr_range.start, "performance-unnecessary-value-param", msg, name);
+        continue;
+      }
+      if (rout->is_virtual) continue;
       /* A type that can only be moved has to be passed by value. */
       a_boolean copyable = TRUE;
       a_class_type_supplement_ptr supp = class_type_supp(t);
@@ -4430,6 +4494,15 @@ static void tidy_check_enum(a_type_ptr type) {
   const std::vector<std::string> ignored = tidy_option_items("performance-enum-size", "EnumIgnoreList", "");
   if (!ignored.empty()) {
     if (tidy_matches_any(ignored, tidy_qualified_name(&type->source_corresp))) return;
+  }
+  /* clang-tidy leaves what is inside `extern "C" { }` to C. */
+  for (a_source_sequence_entry_ptr e = il_header.primary_scope->source_sequence_list; e != NULL; e = e->next) {
+    if (e->entity.kind != iek_linkage_spec_block) continue;
+    const a_linkage_spec_block *b = (const a_linkage_spec_block *)e->entity.ptr;
+    if (b->name_linkage != nlk_cplusplus_external && type->source_corresp.decl_position.seq >= b->position.seq &&
+        type->source_corresp.decl_position.seq <= b->end_position.seq) {
+      return;
+    }
   }
   tidy_report(&type->source_corresp.decl_position, "performance-enum-size", msg);
 }

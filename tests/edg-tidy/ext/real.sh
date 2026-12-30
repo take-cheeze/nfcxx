@@ -145,3 +145,58 @@ struct W { std::string s; int k = 0; };  W w;
 REAL_EOF
 real_case cppcoreguidelines-pro-type-member-init "$TMP/real/implicit_ctor_fields.cc" \
   "2:8 3:8 4:8 5:8"
+
+echo "=== real: value_param_copied_once ==="
+cat > "$TMP/real/value_param_copied_once.cc" <<'REAL_EOF'
+#include <string>
+#include <vector>
+struct S { std::string s; std::vector<int> v; };
+void take(std::string); void ref(const std::string&);
+void a(std::string x) { std::string y = x; ref(y); }
+void b(S& o, std::string x) { o.s = x; }
+void c(std::string x) { take(x); }
+std::string d(std::string x) { return x; }
+void e(S o) { std::vector<S> v{o}; }
+void f(std::vector<S>& v, S o) { v.push_back(o); }
+void g(std::string x, int n) { for (int i = 0; i < n; ++i) take(x); }
+void h(std::string x) { take(x); ref(x); }
+void i(std::string x) { ref(x); take(x); }
+void j(std::string x, bool c) { if (c) take(x); }
+void k(const std::string x) { take(x); }
+struct C { void m(std::string x) { s = x; } std::string s; static void n(std::string x) { take(x); } virtual void v(std::string x) { take(x); } };
+void l(std::string x) { auto q = [&] { take(x); }; q(); }
+void m(std::string x) { std::string y; y = x; }
+void n(S o) { S p(o); }
+REAL_EOF
+real_case performance-unnecessary-value-param "$TMP/real/value_param_copied_once.cc" \
+  "5:41 6:37 7:30 9:32 10:29 11:20 14:45 15:26 16:40 16:96 16:139 18:44 19:19"
+
+echo "=== real: enum_size_extern_c ==="
+cat > "$TMP/real/enum_size_extern_c.cc" <<'REAL_EOF'
+struct S { int k; };
+extern "C" { enum A { a1 }; typedef enum { b1 } B; }
+enum D { d1 };
+extern "C" { struct T { enum E { e1 } m; }; }
+namespace n { extern "C" { enum F { f1 }; } }
+REAL_EOF
+real_case performance-enum-size "$TMP/real/enum_size_extern_c.cc" \
+  "3:6"
+
+echo "=== real: function_size_ctor ==="
+cat > "$TMP/real/function_size_ctor.cc" <<'REAL_EOF'
+struct B { B(int){} };
+struct S : B {
+  int a, b;
+  S()
+      : B(1),
+        a(0),
+        b(0) {
+    a = 1;
+  }
+  S(char) try : B(1), a(0), b(0) {
+    a = 2;
+  } catch (...) {
+  }
+};
+REAL_EOF
+assert_eq "function-size on a constructor with initializers" "$("$BIN" '--config={Checks: "-*,readability-function-size", CheckOptions: {readability-function-size.LineThreshold: 1}}' "$TMP/real/function_size_ctor.cc" -- -std=c++17 2>&1 | grep -F '[readability-function-size]' | sed -E 's/^[^:]*:([0-9]+):([0-9]+):.*/\1:\2/' | tr '\n' ' ')" "4:3 10:3 "
