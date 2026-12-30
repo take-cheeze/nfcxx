@@ -147,7 +147,9 @@ module Nfld
       @to << to
     end
 
-    def [](at)
+    # Where the input's byte `at` is in the merged section. (A method with a name: mrbbc binds a send of it to this
+    # method, where `[]` goes the way of every index, which looks the method up by name at each call.)
+    def merged_at(at)
       unpack unless @packed.nil?
       i = @near[at >> 5] || @from.size - 1
       last = @from.size - 1
@@ -2664,13 +2666,13 @@ module Nfld
         s = obj.sections[obj.section_index(i, w)]
         if !s.nil? && !s.strings.nil? && w >> 32 & 15 != STT_SECTION
           sym = obj.symbol(i)
-          sym.value = s.strings[obj.symtab[3 * i + 1]] if sym.section.equal?(s)
+          sym.value = s.strings.merged_at(obj.symtab[3 * i + 1]) if sym.section.equal?(s)
         end
         i += 1
       end
     end
 
-    def string_addend(sym, addend) = sym.section.strings[sym.value + addend] - sym.value
+    def string_addend(sym, addend) = sym.section.strings.merged_at(sym.value + addend) - sym.value
 
     # Whether the relocations against the symbol are to have string_addend's
     def merged?(sym) = sym.type == STT_SECTION && !sym.section.nil? && !sym.section.strings.nil?
@@ -3948,7 +3950,7 @@ module Nfld
           last = off
         end
         if info == strings_info && !strings.nil?
-          put32(out, base + off, strings[addend] + strings_addr)
+          put32(out, base + off, strings.merged_at(addend) + strings_addr)
           at += 24
           next
         end
