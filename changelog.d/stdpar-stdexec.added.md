@@ -1,0 +1,1 @@
+- `lib/stdpar/nfcxx_stdexec.hpp`: `nfcxx_stdexec::device_scheduler`, a scheduler for stdexec whose `bulk` algorithms run as device kernels on the target of `scripts/stdpar-build.rb` (an NVIDIA GPU, this processor, a Hexagon DSP).
