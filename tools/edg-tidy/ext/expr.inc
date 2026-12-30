@@ -338,6 +338,26 @@ static an_expr_node_ptr unconverted(an_expr_node_ptr e) {
 /* Whether a system header's macro begins at `pos`, past any `(`: clang-tidy
    says nothing about what one expands to. Taken to be an ALL_CAPS name, with
    an underscore or arguments, that the file does not define. */
+/* The macros the file's own headers define: theirs are not the system's. */
+static void user_defines(a_source_file_ptr f, std::unordered_set<std::string> &out) {
+  for (; f != NULL; f = f->next) {
+    if (f->from_system_include_dir || f->included_by_system_include || f->full_name == NULL) continue;
+    std::ifstream in(f->full_name);
+    std::string line;
+    while (std::getline(in, line)) {
+      size_t i = line.find_first_not_of(" \t");
+      if (i == std::string::npos || line[i] != '#') continue;
+      i = line.find_first_not_of(" \t", i + 1);
+      if (i == std::string::npos || line.compare(i, 6, "define") != 0) continue;
+      i = line.find_first_not_of(" \t", i + 6);
+      size_t e = i;
+      while (e < line.size() && a1::word_char(line[e])) ++e;
+      if (i != std::string::npos) out.insert(line.substr(i, e - i));
+    }
+    user_defines(f->first_child_file, out);
+  }
+}
+
 static bool system_macro(const a_source_position &pos, an_expr_node_ptr operand) {
   size_t at = a1::offset_of(&pos);
   if (at == std::string::npos) return false;
@@ -361,7 +381,11 @@ static bool system_macro(const a_source_position &pos, an_expr_node_ptr operand)
     written = e->variant.variable.ptr->source_corresp.name;
   }
   if (written != NULL && name == written) return false;
-  return g_text.find("define " + name) == std::string::npos && g_text.find(name + " =") == std::string::npos;
+  if (g_text.find("define " + name) != std::string::npos || g_text.find(name + " =") != std::string::npos) return false;
+  static std::unordered_set<std::string> ours;
+  static bool read = false;
+  if (!read) user_defines(il_header.primary_source_file, ours), read = true;
+  return ours.count(name) == 0;
 }
 
 static bool signed_type(a_type_ptr t) {

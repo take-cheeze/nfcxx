@@ -31,6 +31,7 @@ bool edg_tidy_threadsafe_statics = true;
 #include <unistd.h>
 
 #include <algorithm>
+#include <fstream>
 #include <string>
 #include <map>
 #include <unordered_map>

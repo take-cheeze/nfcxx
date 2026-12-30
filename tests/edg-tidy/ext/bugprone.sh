@@ -988,3 +988,12 @@ END
 out=$("$BIN" --semantic --checks='-*,bugprone-easily-swappable-parameters' "$TMP/swappable/swappable_e.cpp" -- -std=c++17 2>&1) || true
 got=$(sed -n 's/^.*\.cpp:\([0-9]*:[0-9]*\): warning:.*$/\1/p' <<<"$out" | sort -u -t: -k1,1n -k2,2n | tr '\n' ' ')
 assert_eq "swappable: lines of swappable_e.cpp" "$got" "3:16 4:22 5:16 5:34 8:16 "
+
+# A constant-like macro of the file's own header is not a system macro.
+# Expected lines are clang-tidy 23's.
+echo "=== bitwise: header macros ==="
+mkdir -p "$TMP/bitwise"
+printf '#define NFC_IO_BYTES (64u << 10)\n' > "$TMP/bitwise/proto.h"
+printf '#include "proto.h"\nbool f(unsigned long n) { return n > NFC_IO_BYTES; }\n' > "$TMP/bitwise/m.cpp"
+out=$("$BIN" --semantic --checks='-*,bugprone-signed-bitwise' "$TMP/bitwise/m.cpp" -- -std=c++17 2>&1) || true
+assert_contains "bitwise: header macro" "$out" "m.cpp:2:38: warning"
