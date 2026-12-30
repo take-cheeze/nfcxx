@@ -1065,9 +1065,10 @@ void make_smart(const TokenPass &pass, const Decls &decls) {
     if ((u ? unique_keeps : shared_keeps) && last + 1 == close && builtins.count(t[last].text)) return false;
     int depth = 0;
     for (size_t k = open + 2; k < close; ++k) {
+      if (depth == 0 && t[k].kind == EDG_TOK_LBRACKET) return false; /* an array */
       if (t[k].kind == EDG_TOK_LPAREN || t[k].kind == EDG_TOK_LBRACE || t[k].kind == EDG_TOK_LBRACKET) ++depth;
       if (t[k].kind == EDG_TOK_RPAREN || t[k].kind == EDG_TOK_RBRACE || t[k].kind == EDG_TOK_RBRACKET) --depth;
-      if (depth == 0 && (t[k].kind == EDG_TOK_COMMA || t[k].kind == EDG_TOK_LBRACKET)) return false;
+      if (depth == 0 && t[k].kind == EDG_TOK_COMMA) return false;
     }
     return true;
   };

@@ -835,6 +835,13 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
       qualify_as_written(buf.text.substr(s, at - s), d);
       move_to(buf.text, s, d);
     }
+    /* The semantic finding is at the call's `(`; clang-tidy's is at `reset`. */
+    if (sd.entity_name && strcmp(sd.entity_name, "reset") == 0 &&
+        (d.check == "modernize-make-unique" || d.check == "modernize-make-shared")) {
+      const size_t name = buf.text.rfind("reset", at);
+      if (name == std::string::npos || at - name > 64) continue;
+      move_to(buf.text, name, d);
+    }
     if (d.check == "modernize-use-nodiscard") move_to(buf.text, start_of_declaration(code, at, false), d);
     if (d.check == "performance-enum-size" && at > 0) {
       /* An enum without a name of its own is reported at `enum`. */
@@ -903,7 +910,8 @@ bool any_semantic_check(const CheckFilter &filter) {
          filter.is_enabled("bugprone-reserved-identifier") || filter.is_enabled("cert-dcl51-cpp") ||
          filter.is_enabled("cert-dcl37-c") || filter.is_enabled("modernize-use-bool-literals") ||
          filter.is_enabled("readability-use-std-min-max") || filter.is_enabled("readability-named-parameter") ||
-         filter.is_enabled("modernize-min-max-use-initializer-list") || filter.is_enabled("modernize-loop-convert");
+         filter.is_enabled("modernize-min-max-use-initializer-list") || filter.is_enabled("modernize-loop-convert") ||
+         filter.is_enabled("modernize-make-unique") || filter.is_enabled("modernize-make-shared");
 }
 
 bool run_tier2_checks(const SourceBuffer &buf,

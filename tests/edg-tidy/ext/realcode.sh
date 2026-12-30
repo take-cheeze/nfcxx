@@ -76,3 +76,27 @@ EOF
 assert_eq "bugprone-implicit-widening-of-multiplication-result" \
   "$(realcode_at bugprone-implicit-widening-of-multiplication-result rc_widen.cpp)" "5:26 6:18 6:36 7:8 8:13 9:13 9:50 10:3 14:24 "
 
+
+cat > "$TMP/rc_reset.h" <<'EOF'
+struct Impl { Impl() {} Impl(int) {} };
+struct H { std::unique_ptr<Impl> impl; std::shared_ptr<Impl> shared; std::unique_ptr<int[]> arr; std::unique_ptr<int> n; };
+EOF
+cat > "$TMP/rc_reset.cpp" <<'EOF'
+#include <map>
+#include <memory>
+#include "rc_reset.h"
+void f(H &h, std::map<int, std::unique_ptr<Impl>> &t) {
+  h.impl.reset(new Impl());
+  h.shared.reset(new Impl(1));
+  t[0].reset(new Impl);
+  h.arr.reset(new int[3]);
+  h.n.reset(new int);
+  h.n.reset(new int(3));
+  h.impl.reset();
+  std::unique_ptr<int[]> local(new int[3]);
+}
+EOF
+assert_eq "modernize-make-unique through a header's member" \
+  "$(realcode_at modernize-make-unique rc_reset.cpp)" "5:10 7:8 10:7 "
+assert_eq "modernize-make-shared through a header's member" \
+  "$(realcode_at modernize-make-shared rc_reset.cpp)" "6:12 "

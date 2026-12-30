@@ -2780,6 +2780,34 @@ static void tidy_report_narrowing(a_type_ptr dst, a_type_ptr src, a_type_ptr dst
 
 /* `s += wide`: the right operand, as the usual promotions leave it, is what is
    narrowed to the left one. */
+/* `member.reset(new T)`: the token pass only knows the pointers the file itself declares. */
+static void tidy_check_reset_new(an_expr_node_ptr expr) {
+  if (expr->kind != enk_operation || (expr->variant.operation.kind != eok_dot_member_call &&
+                                      expr->variant.operation.kind != eok_points_to_member_call)) return;
+  an_expr_node_ptr ops = expr->variant.operation.operands;
+  if (ops == NULL || ops->kind != enk_routine || ops->next == NULL || ops->next->next == NULL) return;
+  a_routine_ptr r = ops->variant.routine.ptr;
+  if (r == NULL || !r->source_corresp.is_class_member || !tidy_in_std(&parent_class_of(r)->source_corresp)) return;
+  const char *fn = tidy_name(&r->source_corresp);
+  const char *cls = tidy_name(&parent_class_of(r)->source_corresp);
+  if (fn == NULL || cls == NULL || strcmp(fn, "reset") != 0) return;
+  const a_boolean unique = strcmp(cls, "unique_ptr") == 0;
+  if (!unique && strcmp(cls, "__shared_ptr") != 0 && strcmp(cls, "shared_ptr") != 0) return;
+  an_expr_node_ptr arg = tidy_as_written(ops->next->next);
+  if (arg == NULL || arg->kind != enk_new_delete) return;
+  a_new_delete_supplement_ptr nd = arg->variant.new_delete;
+  if (nd == NULL || !nd->is_new || nd->placement_new || nd->type == NULL) return;
+  a_type_ptr made = skip_typerefs(nd->type);
+  /* `unique_ptr<T[]>::reset` is not offered a factory. */
+  a_class_type_supplement_ptr supp = class_type_supp(skip_typerefs(parent_class_of(r)));
+  a_template_arg_ptr held = supp != NULL ? supp->template_arg_list : NULL;
+  if (held != NULL && held->kind == tak_type && skip_typerefs(held->variant.type)->kind == tk_array) return;
+  /* An array has no factory here, and `new int` leaves a value the factory would set. */
+  if (made->kind == tk_array || (made->kind != tk_class && made->kind != tk_struct && !nd->has_new_initializer)) return;
+  tidy_report(&expr->position, unique ? "modernize-make-unique" : "modernize-make-shared",
+              unique ? "use std::make_unique instead" : "use std::make_shared instead", "reset");
+}
+
 static void tidy_check_compound_narrowing(an_expr_node_ptr expr) {
   if (expr->kind != enk_operation) return;
   const an_expr_operator_kind op = expr->variant.operation.kind;
@@ -2909,6 +2937,7 @@ static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
     an_expr_operator_kind op = expr->variant.operation.kind;
     an_expr_node_ptr ops = expr->variant.operation.operands;
     tidy_check_wave6_operation(expr);
+    tidy_check_reset_new(expr);
     tidy_check_wave7_operation(expr);
     tidy_check_wave8_operation(expr);
     tidy_check_compound_narrowing(expr);
