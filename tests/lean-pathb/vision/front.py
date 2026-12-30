@@ -861,6 +861,12 @@ def code():
         for p in (check.rng.integers(0, 256, (40, 640), dtype=np.uint8), np.where(check.rng.random((40, 640)) < .5, 0, 255).astype(np.uint8)):
             expect(f"{text} in parts", np.array_equal(f(p), by_ort(model, [p])[0]))
 
+    # Asm with 32- or 64-byte registers ends with vzeroupper: nfcc's scalar code is SSE's own, at half speed while the
+    # upper halves are in use (shear's gathers were)
+    asm = re.findall(r"__asm__ volatile\((.*?)\);", vision_host.render(vision_ffmpeg.to_model("ffmpeg -s 640x40 -pix_fmt gray -i a -vf deband b")), re.S)
+    wide = [a for a in asm if "ymm" in a or "zmm" in a]
+    expect("asm ends with vzeroupper", wide and all("vzeroupper" in a for a in wide), "one does not")
+
     # chromanr's mask rows: sums of 16 bits, cut off from their end in floats
     model = vision_ffmpeg.to_model("ffmpeg -s 640x40 -pix_fmt yuv420p -i a -vf chromanr -f rawvideo b")
     expect("chromanr is written in parts", "void m" in vision_host.render(model), "no part of 16 bits")
