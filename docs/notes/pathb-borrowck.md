@@ -2492,6 +2492,17 @@ local). It was taken out again; the sound form is still a count taken from `last
 Also open: `vector::insert` of a range, `std::u16string` (the `char_traits<char16_t>` bodies are defined, and a counted
 contract is not checked against a defined function), and `std::function` (`no layout of (union "_ZSt9_Any_data")`).
 
+**Census** (`scripts/pathb-borrowck-census.sh -j 4 -t 300`, CRuby, the gate view; the 267 first-party files under 60 KB, before and
+after the changes of this branch: success through an `&&` chain, arrays filled by a counted loop, the pointers handed over by reference
+and this batch). The 236 files both runs lowered: inferred 23549 -> 24259, checked 27436 -> 27942, refused 18198 -> 17682, errors 4 -> 0
+(the four were false: a value set under a success chain, and arrays filled by a loop); no file gained a refusal, and the three files
+that ended with exit 1 now end with 3. Not dumped 31 -> 18: the census's include directories, and `tools/cmake/presets.cpp`, which
+failed an assertion of the front end (a thrown aggregate with constants, fixed in `3rd/edg`). Of the 13 files checked for the first
+time, one has errors: `tools/edg-tidy/ext/misses.cc`, two `loan-conflict`s in `macro_shapes` (`out` and `t`). The one on `out` is a
+reference from `out.find(w)->second` read while a reference to another entry of `out` is written; neither has been looked into.
+`tests/pathb-borrow/run.sh` passes 2562, and `tests/borrowck/run.sh`, `tests/pathb-ir/run.sh`, `tests/pathb/run.sh` and `tests/run.sh`
+(Path B, 104 cases) pass.
+
 ### Library contracts, ninth batch (`tests/pathb-borrow/library9/`)
 
 Chosen from the candidates the eighth batch left open (`std::array`, `std::optional`, `std::minmax`, `vector<pair<..>>::emplace_back(a, b)`, by-value `std::string_view`,
