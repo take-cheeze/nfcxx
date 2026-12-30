@@ -70,6 +70,10 @@ twice the `mma.sync` of halves, which is shuffles and products, 27 % more), atom
 `simd_shuffle_xor` in place of `simd_shuffle` for the shuffles by xor is 11 % less (0.84 to 0.75 ms and 9.4 to 8.4 ms a
 launch), so the emitter writes it when the mask is a literal (it has to be the same in every lane). The matrix product from
 shuffles by xor and selects, `simd_broadcast`, and shuffles of whole vectors were no faster.
+Both changes together, a whole training of playroom (23,958 launches), three runs of each kind in turn while another program
+had the GPU: 78.1, 78.8 and 73.1 s before, 67.8, 67.2 and 62.5 s after (14 % less; GPU time 71.3 to 60.2 s). In one pair of
+runs the sort's three kernels were 24.7 and 15.4 s and the two backward render kernels 13.4 and 11.5 s. Alone on the GPU the
+training before was 11.6 s; after has not been measured alone.
 `NFCXX_METAL_SYNC=1` waits for each launch, which tells a fault of timing from one within a kernel.
 `NFCXX_METAL_PROFILE=1` writes, at the end or at `nfcxxMetalProfile()` (`lib/metal/nfcxx_metal.h`), each kernel's launches
 and the GPU's time in them, and the host's time in launches and waits.
