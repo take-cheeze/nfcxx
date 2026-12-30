@@ -245,6 +245,26 @@ static pthread_mutex_t sym_lock = PTHREAD_MUTEX_INITIALIZER;
 #define SYM_UNLOCK() ((void)0)
 #endif
 
+/* A big table that is each thread's own (a lookup cache): not in the thread's static storage, which the system clears whole at
+ * each thread's start (the method cache alone is 12 MB: eight workers took 19 ms to start), but the first thread's static array
+ * and, for any other thread, memory of its own asked for at its first use, of which only the pages it touches are made.
+ * RT_THREAD_TABLE(type, name, count) declares it; `name` is then used as the array was (a #define beside each). */
+#if MRBBC_THREADS
+static RT_TLS int rt_thread_started; /* a thread the runtime started (thread_state_init's caller), not the program's first */
+#define RT_THREAD_TABLE(type, name, count) \
+  static type name##_first[count]; \
+  static RT_TLS type *name##_own; \
+  static __attribute__((noinline)) type *name##_make(void) { \
+    if (!rt_thread_started) return name##_own = name##_first; \
+    name##_own = calloc(count, sizeof(type)); \
+    if (name##_own == NULL) abort(); \
+    return name##_own; \
+  }
+#define RT_THREAD_TABLE_OF(name) (name##_own != NULL ? name##_own : name##_make())
+#else
+#define RT_THREAD_TABLE(type, name, count) static type name[count];
+#endif
+
 /* The innermost frame the lowered code registered (mrbbc_gc_enter), and the values a helper protects while it allocates:
  * precise roots (MRBBC_GC_CONSERVATIVE 0, the default), see "the collector". */
 RT_TLS MrbbcGCFrame *gc_top = NULL; /* (mrbbc_rt_gc_top: the lowered code links and unlinks its frames itself, RT_DIRECT) */
@@ -3048,14 +3068,20 @@ typedef struct MethCache {
 static RT_TLS IvarCache ivar_cache[IVAR_CACHE_SIZE];
 #endif
 #ifndef MRBBC_NO_METH_CACHE
-static RT_TLS MethCache meth_cache[METH_CACHE_SIZE];
+RT_THREAD_TABLE(MethCache, meth_cache, METH_CACHE_SIZE)
+#if MRBBC_THREADS
+#define meth_cache RT_THREAD_TABLE_OF(meth_cache)
+#endif
 /* METH_CACHE_PRUNE: a collection takes out the entries that name a class or a method it frees and keeps the others (a server makes
  * and drops a few singleton classes at each request, and would look every name up again after each collection). meth_used: the pairs
  * that have had an entry, so that the walk is as long as the program's lookups are many. */
 #if !MRBBC_SMALL_SYMBOLS && !RC_ZCT_ON && !RC_FREE_ON && !MRBBC_STABLE_LOOKUP && \
     (defined(__unix__) || defined(__APPLE__) || defined(_WIN32))
 #define METH_CACHE_PRUNE 1
-static RT_TLS uint32_t meth_used[METH_CACHE_SIZE / 2];
+RT_THREAD_TABLE(uint32_t, meth_used, METH_CACHE_SIZE / 2)
+#if MRBBC_THREADS
+#define meth_used RT_THREAD_TABLE_OF(meth_used)
+#endif
 static RT_TLS unsigned char meth_listed[METH_CACHE_SIZE / 2];
 static RT_TLS size_t meth_used_n;
 #define METH_OFF(e, c) ((void)((e)->off = (unsigned char)((uintptr_t)(e)->cls - (uintptr_t)(c))))
@@ -5982,7 +6008,10 @@ typedef struct SuperCache {
   MDef row;
   char name[48];
 } SuperCache;
-static RT_TLS SuperCache super_cache[2048];
+RT_THREAD_TABLE(SuperCache, super_cache, 2048)
+#if MRBBC_THREADS
+#define super_cache RT_THREAD_TABLE_OF(super_cache)
+#endif
 static const MDef *super_def_cached(const MV *self, MClass *owner, int kind, const char *name, MDef *buf) {
   const int tag = tag_of(self);
   const MClass *cls = NULL;
@@ -23453,7 +23482,10 @@ typedef struct SiteAnswer {
   signed char finder, tag;
   SendIC ic;
 } SiteAnswer;
-static RT_TLS SiteAnswer site_answers[SITE_ANSWERS];
+RT_THREAD_TABLE(SiteAnswer, site_answers, SITE_ANSWERS)
+#if MRBBC_THREADS
+#define site_answers RT_THREAD_TABLE_OF(site_answers)
+#endif
 /* what an answer for recv goes by, or NULL for a receiver with methods of its own, and for one that is asked itself (a WeakRef) */
 static const void *site_key(const MV *recv, int prim, int plain) {
   if (prim) return class_of_value(recv);
@@ -57201,7 +57233,7 @@ int mrbbc_workers_available(void) { return 1; }
 #define MRBBC_WORKER_STACK ((size_t)16 << 20)
 #endif
 #define WORKER_STACK ((size_t)MRBBC_WORKER_STACK)
-#define WORKER_STATE ((size_t)64 << 20)
+#define WORKER_STATE ((size_t)8 << 20)
 
 typedef struct WorkerCall { MrbbcWorker *w; } WorkerCall;
 static void worker_body(void *data) {
@@ -57214,6 +57246,7 @@ static void *worker_main(void *arg) {
   MV roots[2];
   MrbbcGCFrameFull frame;
   WorkerCall call;
+  rt_thread_started = 1;
   thread_state_init();
   in_worker = 1;
   gc_threshold = (size_t)-1 / 2; /* (no collection is ever due: the allocation's fast path stays) */
@@ -57245,6 +57278,11 @@ static void *worker_main(void *arg) {
   w->registered_n = gc_registered_n;
   free(errinfo_stack);
   free(gray);
+  /* (the thread's own tables, RT_THREAD_TABLE) */
+  free(meth_cache_own);
+  free(meth_used_own);
+  free(super_cache_own);
+  free(site_answers_own);
   return NULL;
 }
 
@@ -57262,8 +57300,9 @@ MrbbcWorker *mrbbc_worker_start(MrbbcWorkerFn fn, void *data) {
     for (k = 0; k < (int)(sizeof sys_names / sizeof sys_names[0]); k++) (void)sys_class(sys_names[k]);
   }
   workers_live++;
-  /* The thread's own copy of the runtime's state (RT_TLS: the caches are megabytes) is cut from its stack's memory, so the
-   * stack is asked for by size: WORKER_STACK for the program, on top of room for that state. Untouched pages cost nothing. */
+  /* The thread's own copy of the runtime's state (RT_TLS, and the lowered code's cells: megabytes in a large program) is cut
+   * from its stack's memory, so the stack is asked for by size: WORKER_STACK for the program, on top of room for that state.
+   * Untouched pages cost nothing. */
   {
     pthread_attr_t attr;
     int rc;
