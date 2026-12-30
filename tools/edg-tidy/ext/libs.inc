@@ -1354,7 +1354,15 @@ static void lib_scope(a_scope_ptr scope) {
     lib_outside(&r->source_corresp);
   }
   for (a_type_ptr t = scope->types; t != NULL; t = t->next) {
-    if (t->kind != tk_template_param) lib_outside(&t->source_corresp);
+    /* The stand-ins an instantiation makes for `T::name` are not declarations of this file. */
+    if (t->kind == tk_template_param) continue;
+    if ((t->kind == tk_class || t->kind == tk_struct) && t->variant.class_struct_union.proxy_class &&
+        !t->variant.class_struct_union.is_template_class) {
+      /* A named parameter's, as in `E::eval`; an `auto` parameter's is one clang has too. */
+      const char *name = tidy_name(&t->source_corresp);
+      if (name != NULL && name[0] != '<' && strstr(name, "auto") == NULL) continue;
+    }
+    lib_outside(&t->source_corresp);
   }
   for (a_namespace_ptr n = scope->namespaces; n != NULL; n = n->next) {
     /* Namespaces themselves are seen by the token pass, at each opening. */

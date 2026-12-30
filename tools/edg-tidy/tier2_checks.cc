@@ -835,6 +835,21 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
       qualify_as_written(buf.text.substr(s, at - s), d);
       move_to(buf.text, s, d);
     }
+    /* The semantic finding is at the call's `(`; clang-tidy's is at `reset`. */
+    if (sd.entity_name && strcmp(sd.entity_name, "reset") == 0 &&
+        (d.check == "modernize-make-unique" || d.check == "modernize-make-shared")) {
+      const size_t name = buf.text.rfind("reset", at);
+      if (name == std::string::npos || at - name > 64) continue;
+      move_to(buf.text, name, d);
+    }
+    /* A cast a system header's macro makes is that header's business. */
+    if (d.check == "performance-no-int-to-ptr") {
+      static const char *const kSystem[] = {"MAP_FAILED", "SIG_IGN",   "SIG_DFL",      "SIG_ERR",
+                                            "SIG_HOLD",   "RTLD_NEXT", "RTLD_DEFAULT", "SEM_FAILED"};
+      bool system = false;
+      for (const char *m : kSystem) system |= buf.text.compare(at, strlen(m), m) == 0;
+      if (system) continue;
+    }
     if (d.check == "modernize-use-nodiscard") move_to(buf.text, start_of_declaration(code, at, false), d);
     if (d.check == "performance-enum-size" && at > 0) {
       /* An enum without a name of its own is reported at `enum`. */
@@ -860,7 +875,34 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
       size_t s = buf.text.find_last_of(";{}(\n", at);
       s = s == std::string::npos ? 0 : s + 1;
       while (s < at && isspace((unsigned char)buf.text[s])) ++s;
-      d.col -= static_cast<uint32_t>(at - s);
+      /* `T a{1}, b{2};`: the later object's finding is at the declaration too. */
+      size_t first = at;
+      while (d.check == "fuchsia-statically-constructed-objects") {
+        const auto before = [&](size_t p) {
+          while (p > 0 && isspace((unsigned char)buf.text[p - 1])) --p;
+          return p == 0 ? std::string::npos : p - 1;
+        };
+        const size_t comma = before(first);
+        if (comma == std::string::npos || buf.text[comma] != ',') break;
+        size_t p = before(comma);
+        if (p == std::string::npos || (buf.text[p] != '}' && buf.text[p] != ')')) break;
+        for (int depth = 0;; --p) {
+          const char c = buf.text[p];
+          depth += c == ')' || c == '}' ? 1 : c == '(' || c == '{' ? -1 : 0;
+          if (depth == 0 || p == 0) break;
+        }
+        while (p > 0 && isspace((unsigned char)buf.text[p - 1])) --p;
+        while (p > 0 && (isalnum((unsigned char)buf.text[p - 1]) || buf.text[p - 1] == '_')) --p;
+        first = p;
+      }
+      if (first != at) {
+        s = buf.text.find_last_of(";{}(\n", first);
+        s = s == std::string::npos ? 0 : s + 1;
+        while (s < first && isspace((unsigned char)buf.text[s])) ++s;
+        move_to(buf.text, s, d);
+      } else {
+        d.col -= static_cast<uint32_t>(at - s);
+      }
     }
     /* Only `return Type(...)` repeating the declared return type. */
     if (d.check == "modernize-return-braced-init-list" &&
@@ -903,7 +945,9 @@ bool any_semantic_check(const CheckFilter &filter) {
          filter.is_enabled("bugprone-reserved-identifier") || filter.is_enabled("cert-dcl51-cpp") ||
          filter.is_enabled("cert-dcl37-c") || filter.is_enabled("modernize-use-bool-literals") ||
          filter.is_enabled("readability-use-std-min-max") || filter.is_enabled("readability-named-parameter") ||
-         filter.is_enabled("modernize-min-max-use-initializer-list") || filter.is_enabled("modernize-loop-convert");
+         filter.is_enabled("modernize-min-max-use-initializer-list") || filter.is_enabled("modernize-loop-convert") ||
+         filter.is_enabled("readability-avoid-return-with-void-value") ||
+         filter.is_enabled("modernize-make-unique") || filter.is_enabled("modernize-make-shared");
 }
 
 bool run_tier2_checks(const SourceBuffer &buf,
