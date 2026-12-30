@@ -223,3 +223,40 @@ got=$("$BIN" '--checks=-*,modernize-use-nullptr' "$TMP/real/uk/a.cpp" -- -std=c+
 assert_contains "the unknown key is an error" "$got" "error: unknown key 'FooBar'"
 assert_contains "the command line's checks still run" "$got" "[modernize-use-nullptr]"
 assert_not_contains "the file's checks are not used" "$got" "readability-magic-numbers"
+
+echo "=== real: decay_paren_conditional ==="
+cat > "$TMP/real/decay_paren_conditional.cc" <<'REAL_EOF'
+#include <string>
+std::string h(const std::string&);
+std::string f(int s, std::string x, bool g) {
+  if (s) return h((s == 8 ? "d" : s == 2 ? "h" : "f") + x + "_rn");
+  return h((g ? "d" : "f") + x);
+}
+REAL_EOF
+real_case cppcoreguidelines-pro-bounds-array-to-pointer-decay "$TMP/real/decay_paren_conditional.cc" \
+  "4:19"
+
+echo "=== real: defaulted_may_throw ==="
+cat > "$TMP/real/defaulted_may_throw.cc" <<'REAL_EOF'
+struct Alloc { Alloc(); int* p; };
+struct Base { Alloc a; };
+struct Holder { Holder() = default; Base b; };
+static Holder h1;
+struct Plain { Plain() = default; int k; };
+static Plain p1;
+REAL_EOF
+real_case cert-err58-cpp "$TMP/real/defaulted_may_throw.cc" \
+  "4:15"
+
+echo "=== real: deleted_default_ctor ==="
+cat > "$TMP/real/deleted_default_ctor.cc" <<'REAL_EOF'
+struct R { int& r; int n; virtual void f() {} };
+struct C { const int c; int n; virtual void f() {} };
+struct B0 { B0(int) {} virtual void g() {} };
+struct D : B0 { using B0::B0; int n; };
+struct F : B0 { F(const F&) = default; int n; };
+struct G : B0 { int n; };
+struct E { int n; virtual void f() {} };
+REAL_EOF
+real_case cppcoreguidelines-pro-type-member-init "$TMP/real/deleted_default_ctor.cc" \
+  "1:8 2:8 6:8 7:8"

@@ -475,6 +475,7 @@ static a_variable_ptr tidy_variable_of(an_expr_node_ptr e) {
    write them.  Anything not understood counts as a modification. */
 static a_boolean tidy_is_class(a_type_ptr t);
 static a_boolean tidy_class_has_move_ctor(a_type_ptr type);
+static a_boolean tidy_moves_implicitly(a_type_ptr type);
 
 struct TidyMutation {
   std::unordered_set<const void *> mutated;
@@ -615,7 +616,8 @@ struct TidyMutation {
     a_param_type_ptr pt = ft != NULL && ft->kind == tk_routine ? ft->variant.routine.extra_info->param_type_list : NULL;
     for (int i = 0; a != NULL; a = a->next, ++i, pt = pt != NULL ? pt->next : NULL) {
       if (!forwarded(r, pt, i, a)) expr(a, TRUE);
-      if (pt != NULL) converted_to_rvalue(pt->type, a);
+      /* Not a forwarding reference, whose callee is looked into instead. */
+      if (pt != NULL && (r == NULL || r->template_arg_list == NULL)) converted_to_rvalue(pt->type, a);
     }
   }
 
@@ -975,7 +977,7 @@ struct TidyMutation {
         }
         if (re != NULL && re->kind == enk_variable && re->variant.variable.ptr != NULL) {
           a_type_ptr rt = skip_typerefs(re->variant.variable.ptr->type);
-          if (tidy_is_class(rt) && (is_trivially_copyable_type(rt) || tidy_class_has_move_ctor(rt))) mutated.insert(re->variant.variable.ptr);
+          if (tidy_is_class(rt) && (tidy_class_has_move_ctor(rt) || tidy_moves_implicitly(rt))) mutated.insert(re->variant.variable.ptr);
         }
         expr(s->expr, TRUE);
         dinit(s->variant.return_dynamic_init);
@@ -2059,9 +2061,51 @@ static a_boolean tidy_initializer_may_throw(an_expr_node_ptr e, int depth) {
 }
 
 /* A constructor that lacks `noexcept`; a defaulted one computes its own. */
+static a_boolean tidy_default_may_throw(a_type_ptr t, int depth);
+
 static a_boolean tidy_ctor_may_throw(a_routine_ptr ctor) {
-  if (ctor == NULL || ctor->is_declared_constexpr || ctor->compiler_generated || ctor->is_defaulted) return FALSE;
-  return skip_typerefs(ctor->type)->variant.routine.extra_info->exception_specification == NULL;
+  if (ctor == NULL || ctor->is_declared_constexpr) return FALSE;
+  if (skip_typerefs(ctor->type)->variant.routine.extra_info->exception_specification != NULL) return FALSE;
+  /* `T() = default;` throws as what it constructs does. */
+  if (ctor->is_defaulted && !ctor->compiler_generated && ctor->source_corresp.is_class_member &&
+      skip_typerefs(ctor->type)->variant.routine.extra_info->param_type_list == NULL) {
+    return tidy_default_may_throw((a_type_ptr)parent_class_of(ctor), 0);
+  }
+  return !ctor->compiler_generated && !ctor->is_defaulted;
+}
+
+/* Whether default-initializing a base or a member of `t` may throw. */
+static a_boolean tidy_default_may_throw(a_type_ptr t, int depth) {
+  t = skip_typerefs(t);
+  if (depth > 8 || (t->kind != tk_class && t->kind != tk_struct)) return FALSE;
+  std::vector<a_type_ptr> parts;
+  if (a_class_type_supplement_ptr supp = class_type_supp(t)) {
+    for (a_base_class_ptr b = supp->base_classes; b != NULL; b = b->next) {
+      if (b->direct) parts.push_back(b->type);
+    }
+  }
+  for (a_field_ptr f = t->variant.class_struct_union.field_list; f != NULL; f = f->next) {
+    if (!f->has_initializer) parts.push_back(f->type);
+  }
+  for (a_type_ptr part : parts) {
+    part = skip_typerefs(part);
+    while (part->kind == tk_array) part = skip_typerefs(part->variant.array.element_type);
+    if (part->kind != tk_class && part->kind != tk_struct) continue;
+    a_class_type_supplement_ptr supp = class_type_supp(part);
+    a_boolean written = FALSE;
+    for (an_il_entity_list_entry_ptr e = supp ? supp->member_declarations : NULL; e != NULL; e = e->next) {
+      if (e->entity.kind != iek_routine || e->entity.ptr == NULL) continue;
+      a_routine_ptr r = (a_routine_ptr)e->entity.ptr;
+      if (r->special_kind != sfk_constructor || r->compiler_generated ||
+          skip_typerefs(r->type)->variant.routine.extra_info->param_type_list != NULL) continue;
+      written = TRUE;
+      if (!r->is_declared_constexpr && !r->is_defaulted &&
+          skip_typerefs(r->type)->variant.routine.extra_info->exception_specification == NULL) return TRUE;
+      if (r->is_defaulted && tidy_default_may_throw(part, depth + 1)) return TRUE;
+    }
+    if (!written && tidy_default_may_throw(part, depth + 1)) return TRUE;
+  }
+  return FALSE;
 }
 
 /* The members and elements of an aggregate initializer. */
@@ -2748,7 +2792,8 @@ static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
                            (expr->expr_range.start.seq != ops->expr_range.start.seq ||
                             expr->expr_range.start.column != ops->expr_range.start.column);
     for (an_expr_node_ptr o = ops; o != NULL; o = o->next) {
-      if (op != eok_subscript && !cast) tidy_report_decay(o);
+      /* An arm that stays an array is the whole conditional's to decay. */
+      if (op != eok_subscript && !cast && !(op == eok_question && tidy_literal_size(expr) != 0)) tidy_report_decay(o);
       tidy_check_expr(o, FALSE);
     }
   }
@@ -3910,7 +3955,7 @@ static void tidy_check_body(a_routine_ptr rout, a_type_ptr owner, a_scope_ptr fs
   /* With NRVO the return statements do not name the local they return. */
   if (a_variable_ptr rv = fscope->variant.routine.return_value_variable) {
     a_type_ptr rt = skip_typerefs(rv->type);
-    if (tidy_is_class(rt) && (is_trivially_copyable_type(rt) || tidy_class_has_move_ctor(rt))) m.mutated.insert(rv);
+    if (tidy_is_class(rt) && (tidy_class_has_move_ctor(rt) || tidy_moves_implicitly(rt))) m.mutated.insert(rv);
   }
   m.settle();
   for (const void *v : m.pointee) {

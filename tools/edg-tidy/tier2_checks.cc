@@ -624,6 +624,25 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
         at = p - 1;
       }
     }
+    /* A parenthesized conditional decays at its parenthesis. */
+    if (d.check == "cppcoreguidelines-pro-bounds-array-to-pointer-decay" && buf.text[at] != '"') {
+      size_t p = at;
+      while (p > 0 && isspace((unsigned char)code[p - 1])) --p;
+      size_t b = p > 0 ? p - 1 : 0;
+      while (b > 0 && isspace((unsigned char)code[b - 1])) --b;
+      if (p > 0 && code[p - 1] == '(' &&
+          (b == 0 || !(isalnum((unsigned char)code[b - 1]) || strchr("_)>]", code[b - 1])))) {
+        int depth = 0;
+        for (size_t i = at; i < code.size() && depth >= 0 && code[i] != ';'; ++i) {
+          depth += code[i] == '(' ? 1 : code[i] == ')' ? -1 : 0;
+          if (depth == 0 && code[i] == '?') {
+            d.col -= static_cast<uint32_t>(at - (p - 1));
+            at = p - 1;
+            break;
+          }
+        }
+      }
+    }
     /* clang-tidy leaves conversions that a macro wrote. */
     if (d.check == "readability-implicit-bool-conversion") {
       size_t end = at;

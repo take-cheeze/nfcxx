@@ -862,6 +862,22 @@ static void core_implicit_ctor(a_type_ptr t) {
         skip_typerefs(r->type)->variant.routine.extra_info->param_type_list == NULL) used = TRUE;
   }
   if (!used && !always) return;
+  /* Inherited constructors stand in for a declared one. */
+  for (a_routine_ptr r = supp->assoc_scope == NULL ? NULL : supp->assoc_scope->routines; r != NULL; r = r->next) {
+    if (r->is_inheriting_ctor) return;
+  }
+  for (an_il_entity_list_entry_ptr e = supp->member_declarations; e != NULL; e = e->next) {
+    if (e->entity.kind == iek_routine && e->entity.ptr != NULL && ((a_routine_ptr)e->entity.ptr)->is_inheriting_ctor) return;
+  }
+  /* A deleted default constructor is not one, unless the virtual table makes the class count anyway. */
+  for (a_field_ptr f = t->variant.class_struct_union.field_list; f != NULL && !always; f = f->next) {
+    if (f->has_initializer) continue;
+    a_type_ptr ft = f->type;
+    const a_boolean reference = skip_typerefs(ft)->kind == tk_pointer && skip_typerefs(ft)->variant.pointer.is_reference;
+    const a_boolean constant = skip_typerefs(ft)->kind != tk_class && skip_typerefs(ft)->kind != tk_struct &&
+                               (f_get_type_qualifiers(ft, TRUE) & TQ_CONST) != 0;
+    if (reference || constant) return;
+  }
   std::string missing;
   for (a_field_ptr f = t->variant.class_struct_union.field_list; f != NULL; f = f->next) {
     a_type_ptr ft = skip_typerefs(f->type);
