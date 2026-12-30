@@ -83,12 +83,12 @@ std::unordered_map<std::string, MacroShape> macro_shapes(const std::string &text
   /* A macro that uses a looping one loops too. */
   for (bool changed = true; changed;) {
     changed = false;
-    for (auto &entry : out) {
-      for (const std::string &w : mentions[entry.first]) {
+    for (const auto &[name, words] : mentions) {
+      for (const std::string &w : words) {
         const auto used = out.find(w);
         if (used == out.end()) continue;
-        MacroShape &m = entry.second;
-        const MacroShape &u = used->second;
+        const MacroShape u = used->second; /* a copy: `out[name]` follows */
+        MacroShape &m = out[name];
         if ((u.do_loop && !m.do_loop) || (u.loop && !m.loop)) {
           m.do_loop |= u.do_loop;
           m.loop |= u.loop;
