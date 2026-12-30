@@ -1581,6 +1581,8 @@ void mrbbc_require(MV *dst, const MV *feature);
 typedef int (*MrbbcRequireFn)(MV *dst, const MV *feature);
 extern MrbbcRequireFn mrbbc_require_hook;
 int mrbbc_find_dyn(const MV *recv, const MV *name, long argc, long kw, int pub);
+/* the same, with a zeroed cell of MRBBC_SEND_IC_BYTES the site owns (DYN_SEND_CELL) */
+int mrbbc_find_dyn_c(const MV *recv, const MV *name, long argc, long kw, int pub, void *cell);
 /* Math.name(x) for the one-argument functions of Math (sqrt, cbrt, exp, log, log2, log10, the trigonometric ones) */
 void mrbbc_math1(MV *dst, const MV *recv, const char *name, const MV *arg);
 void mrbbc_math2(MV *dst, const MV *recv, const char *name, const MV *a, const MV *b);

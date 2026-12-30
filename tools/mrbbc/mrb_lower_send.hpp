@@ -2717,8 +2717,9 @@ void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep 
   // the program's methods first: the receiver's method of the name, called by its number
   const CallArgs pa = emit_call_args(c, "dynpargv" + c.uniq(), c.reg(a), a, n - 1, 0);
   const std::string pid = c.fresh(), phit = c.fresh();
-  c.line("(let " + pid + " int (call int &\"mrbbc_find_dyn\" " + c.reg(a) + " $\"" + slot + "\" " + pa.argc + " " + pa.kw +
-         " (const int " + num(mode == SendMode::kPublic ? 1 : 0) + ")))");
+  // (DYN_SEND_CELL: the site's cell keeps the last answer the runtime's table kept)
+  c.line("(let " + pid + " int (call int &\"mrbbc_find_dyn_c\" " + c.reg(a) + " $\"" + slot + "\" " + pa.argc + " " + pa.kw +
+         " (const int " + num(mode == SendMode::kPublic ? 1 : 0) + ") " + send_ic(sh) + "))");
   const std::string pnil = nil_block(c, "dynpnil" + c.uniq());
   c.line("(let " + phit + " bool (lt.s int " + pid + " (const int 0)))");
   c.line("(if " + phit + " (then");

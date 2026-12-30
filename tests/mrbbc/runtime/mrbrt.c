@@ -17884,7 +17884,20 @@ int mrbbc_slice_at(MV *a, int exclude) {
   return 1;
 }
 
+static __attribute__((noinline)) void getidx_rest(MV *dst, const MV *recv, const MV *idx);
 void mrbbc_getidx(MV *dst, const MV *recv, const MV *idx) {
+#if MRBBC_VALUE != 16
+  if (recv->w & idx->w & 1) {
+    /* Integer#[](n) of two small Integers (the case below, first: an emulator's `data[8]`, which the lowered code does not
+     * read in place) */
+    const int64_t x = (int64_t)((SWord)recv->w >> 1), n = (int64_t)((SWord)idx->w >> 1);
+    rc_fput(dst, int_value(n < 0 ? 0 : n >= 64 ? (x < 0 ? 1 : 0) : (int64_t)(((uint64_t)x >> n) & 1)));
+    return;
+  }
+#endif
+  getidx_rest(dst, recv, idx);
+}
+static void getidx_rest(MV *dst, const MV *recv, const MV *idx) {
   if (is_hash(recv) && hash_of(recv)->cls == NULL) {
     /* first, as most receivers here are: the lowered code reads an Array in place. getidx_full's Hash#[] of a Hash (no
      * program subclass, so no program [] of its own: user_method's -1) */
@@ -23532,6 +23545,7 @@ static inline DynSend *dyn_send_at(const MClass *cls, MRBBC_WORD name, int call)
   return &dyn_sends[(((uintptr_t)cls >> 4) ^ ((uintptr_t)name >> 3) ^ ((uintptr_t)name >> 12) ^ (uintptr_t)call) & (DYN_SENDS - 1)];
 }
 /* the kept answer for the call, or -2 */
+static inline int dyn_send_hit(const MV *recv, const MV *name, long argc, long kw, int pub) __attribute__((always_inline));
 static inline int dyn_send_hit(const MV *recv, const MV *name, long argc, long kw, int pub) {
   if (tag_of(recv) == MRBBC_OBJ && tag_of(name) == MRBBC_SYM) {
     const MObj *o = obj_of(recv);
@@ -23592,6 +23606,61 @@ int mrbbc_find_dyn(const MV *recv, const MV *name, long argc, long kw, int pub) 
   dyn_send_keep(recv, name, key, argc, kw, pub, id);
   return id;
 }
+
+/* DYN_SEND_CELL: mrbbc_find_dyn for a site with a cell of its own (MRBBC_SEND_IC_BYTES, zeroed): the cell keeps the last
+ * answer DYN_SEND_CACHE kept for the site, by the receiver's class, the Symbol's word, the call and the method epoch, and a
+ * plain instance of the class (no singleton methods, no extended modules) takes it without the table. Only an answer the
+ * table holds goes into the cell, so a hit here is a hit there. */
+#if MRBBC_VALUE != 16
+typedef struct DynCell {
+  const MClass *cls;
+  MRBBC_WORD name;
+  unsigned long epoch;
+  int call, id;
+} DynCell;
+typedef char dyn_cell_fits[sizeof(DynCell) <= MRBBC_SEND_IC_BYTES ? 1 : -1];
+#endif
+#if MRBBC_VALUE != 16
+static __attribute__((noinline)) int find_dyn_fill(const MV *recv, const MV *name, long argc, long kw, int pub, DynCell *c);
+#endif
+int mrbbc_find_dyn_c(const MV *recv, const MV *name, long argc, long kw, int pub, void *cell) {
+#if MRBBC_VALUE != 16
+  DynCell *c = cell;
+  const MRBBC_WORD w = recv->w;
+  const int call = IC_CALL(argc, kw) * 2 + (pub != 0);
+  if (c->cls != NULL && c->name == name->w && c->epoch == meth_epoch && c->call == call && (w & 3) == 0 && w > MRBBC_W_TRUE &&
+      kind_tag(((const GCHdr *)(uintptr_t)w - 1)->kind) == MRBBC_OBJ) {
+    const MObj *o = (const MObj *)(uintptr_t)w;
+    if (o->cls == c->cls && obj_sdefs(o) == NULL && obj_ext(o) == NULL) {
+      pending_alias_owner = NULL;
+      return c->id;
+    }
+  }
+  return find_dyn_fill(recv, name, argc, kw, pub, c);
+#else
+  (void)cell;
+  return mrbbc_find_dyn(recv, name, argc, kw, pub);
+#endif
+}
+#if MRBBC_VALUE != 16
+static int find_dyn_fill(const MV *recv, const MV *name, long argc, long kw, int pub, DynCell *c) {
+  const int call = IC_CALL(argc, kw) * 2 + (pub != 0);
+  const int id = mrbbc_find_dyn(recv, name, argc, kw, pub);
+  if (id >= 0 && tag_of(recv) == MRBBC_OBJ && tag_of(name) == MRBBC_SYM) {
+    const MObj *o = obj_of(recv);
+    const DynSend *e = dyn_send_at(o->cls, name->w, call);
+    if (e->cls == o->cls && e->name == name->w && e->epoch == meth_epoch && e->call == call && e->id == id && obj_sdefs(o) == NULL &&
+        obj_ext(o) == NULL) {
+      c->cls = o->cls;
+      c->name = name->w;
+      c->epoch = meth_epoch;
+      c->call = call;
+      c->id = id;
+    }
+  }
+  return id;
+}
+#endif
 
 /* ---- mrbgem layers ----
  * A gem the program's build leaves out (mrbbc_lower --without-gem, --gems; tools/mrbbc/mrb_gems.hpp) takes its builtins
@@ -26365,7 +26434,35 @@ static int builtin_splat_call(MV *ret, const MV *recv, const MV *ary, MV *blk, c
   return 1;
 }
 
+static __attribute__((noinline)) int send_splat_rest(MV *ret, const MV *recv, const MV *ary, MV *blk, int pub);
 int mrbbc_send_splat(MV *ret, const MV *recv, const MV *ary, MV *blk, int pub) {
+#if MRBBC_VALUE != 16
+  /* SPLAT_KEPT: a plain Array of a name and up to seven arguments, the last of them no Hash (so no keywords of a
+   * ruby2_keywords method), whose answer DYN_SEND_CACHE keeps: the method runs on a vector of this stack, as below, without
+   * the name's text and the lookups' frame. The kept answer is the lookup's (dyn_send_hit); any other call is the function
+   * below. */
+  const MAry *a = plain_ary(ary);
+  if (a != NULL && a->len >= 1 && a->len <= 8) {
+    const long n = a->len - 1;
+    if (n == 0 || tag_of(&a->items[n]) != MRBBC_HASH) {
+      const int id = dyn_send_hit(recv, &a->items[0], n, 0, pub);
+      if (id >= 0) {
+        MV local[8];
+        MrbbcGCFrame frame;
+        long k;
+        mrbbc_gc_enter(&frame, local, n + 1);
+        rc_fput(&local[0], *recv);
+        for (k = 0; k < n; k++) rc_fput(&local[k + 1], a->items[k + 1]);
+        mrbbc_user_call(id, ret, local, blk, n);
+        mrbbc_gc_leave(&frame);
+        return 1;
+      }
+    }
+  }
+#endif
+  return send_splat_rest(ret, recv, ary, blk, pub);
+}
+static int send_splat_rest(MV *ret, const MV *recv, const MV *ary, MV *blk, int pub) {
   char buf[256];
   const char *key;
   const MAry *a;
@@ -32754,7 +32851,28 @@ int mrbbc_it_int(MV *st, int kind) {
 }
 
 /* The next arguments into st[4] and st[5]: 0 when the loop is done. */
+static __attribute__((noinline)) int it_next_rest(MV *st);
 int mrbbc_it_next(MV *st) {
+#if MRBBC_VALUE != 16
+  /* step's Integers when the kind, the value, the limit and the step are small Integers and the next one is too (the case
+   * below, on the words: optcarrot's `341.step(589, 8)` in the PPU's loop) */
+  if (st[9].w & st[2].w & st[1].w & st[8].w & 1) {
+    const int k = (int)((SWord)st[9].w >> 1);
+    if (k == MRBBC_IT_STEP1 || k == MRBBC_IT_STEP2) {
+      const int64_t at = (int64_t)((SWord)st[2].w >> 1), to = (int64_t)((SWord)st[1].w >> 1), by = (int64_t)((SWord)st[8].w >> 1);
+      const int64_t nx = at + by;
+      if (by > 0 ? at > to : at < to) return 0;
+      if (nx >= SMALL_MIN && nx <= SMALL_MAX) {
+        rc_fset(&st[4], st[2]);
+        st[2] = word_value(((MRBBC_WORD)nx << 1) | 1);
+        return 1;
+      }
+    }
+  }
+#endif
+  return it_next_rest(st);
+}
+static int it_next_rest(MV *st) {
   const int kind = it_kind(st);
   int64_t i;
   if (kind == MRBBC_IT_STEP1 || kind == MRBBC_IT_STEP2) {
@@ -47878,7 +47996,36 @@ void mrbbc_pathname_send(MV *dst, MV *argv, long argc, const char *name) {
 #else
 #define MRBBC_SPLAT_MAX 16
 #endif
+static __attribute__((noinline)) void send_more_rest(MV *dst, const MV *recv, const MV *args, long nargs, int which);
 void mrbbc_send_more(MV *dst, const MV *recv, const MV *args, long nargs, int which) {
+#if MRBBC_VALUE != 16
+  /* ROTATE_HALF: rotate!(n) of a plain Array that is not frozen, by a small Integer that is half its length (optcarrot's
+   * sixteen pixels by eight, once a tile): the halves change places. Any other call is the function below, which has the
+   * frame the builtins need. */
+  if (which == MRBBC_X_ROTATE_BANG && nargs == 1 && (args[0].w & 1)) {
+    const MAry *r = plain_ary(recv);
+    if (r != NULL) {
+      const GCHdr *h = (const GCHdr *)(const void *)r - 1;
+      const int64_t by = (int64_t)((SWord)args[0].w >> 1);
+      if (!h->frozen && !h->stack && by > 0 && by * 2 == r->len) {
+        long k;
+#ifdef MRBBC_USED_SEND_MORE
+        BUILTIN_USED(MRBBC_USED_SEND_MORE, "mrbbc_send_more", which);
+#endif
+        for (k = 0; k < (long)by; k++) {
+          const MV t = r->items[k];
+          r->items[k] = r->items[k + by];
+          r->items[k + by] = t;
+        }
+        rc_fput(dst, *recv);
+        return;
+      }
+    }
+  }
+#endif
+  send_more_rest(dst, recv, args, nargs, which);
+}
+static void send_more_rest(MV *dst, const MV *recv, const MV *args, long nargs, int which) {
 #ifdef MRBBC_USED_SEND_MORE
   BUILTIN_USED(MRBBC_USED_SEND_MORE, "mrbbc_send_more", which);
 #endif
@@ -51723,7 +51870,29 @@ static void str_splice(MV *dst, const MV *recv, const MV *start, const MV *lengt
 /* Array#[]=(start, length, value): the length elements from start are replaced by the elements of value (an Array) or by
  * value itself; a start past the end pads with nil. CRuby's IndexError for a start before the first element and for a
  * negative length. dst is the value (the assignment's). */
+static __attribute__((noinline)) void ary_splice_rest(MV *dst, const MV *recv, const MV *start, const MV *length, const MV *value);
 void mrbbc_ary_splice(MV *dst, const MV *recv, const MV *start, const MV *length, const MV *value) {
+#if MRBBC_VALUE != 16 && !RC_COUNT_ON
+  /* SPLICE_SAME: as many elements as it replaces, inside the Array (optcarrot's `@bg_pixels[@scroll_xfine, 8] = lut`, once a
+   * tile): the words are copied in. Both are plain Arrays of boxed items (plain_ary: not a subclass's, none unboxed), the
+   * receiver is not frozen and not the value, and the two counts are small Integers; anything else is the general way. */
+  if ((start->w & 1) && (length->w & 1)) {
+    const MAry *r = plain_ary(recv), *v = plain_ary(value);
+    if (r != NULL && v != NULL && r != v) {
+      const GCHdr *h = (const GCHdr *)(const void *)r - 1;
+      const int64_t st = (int64_t)((SWord)start->w >> 1), ln = (int64_t)((SWord)length->w >> 1);
+      if (!h->frozen && !h->stack && st >= 0 && ln == v->len && st <= r->len && ln <= r->len - st) {
+        long k;
+        for (k = 0; k < (long)ln; k++) r->items[st + k] = v->items[k];
+        rc_fput(dst, *value);
+        return;
+      }
+    }
+  }
+#endif
+  ary_splice_rest(dst, recv, start, length, value);
+}
+static void ary_splice_rest(MV *dst, const MV *recv, const MV *start, const MV *length, const MV *value) {
   MV roots[4];
   MrbbcGCFrame frame;
   int64_t st, ln, len, i;
