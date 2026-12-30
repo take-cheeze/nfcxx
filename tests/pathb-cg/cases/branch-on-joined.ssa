@@ -1,0 +1,184 @@
+# Branches on a value that was joined: `a && b` and `a || (b && c)` arrive as a comparison in one block, a phi of it and 0 or 1 in
+# the next, and a test of the phi. A block that only one block jumps to is the end of that block, a block of nothing but phis on
+# the way to another's phis is left out, and a block that makes the comparison takes the branch itself (opt.cpp: merge_blocks,
+# jumpthread). $kept reads the inner phi again, $both reads the comparison again, and in $scan the test is a loop's.
+
+export
+function w $word(w %c) {
+@start
+	%a =w cugew %c, 97
+	jnz %a, @l1, @l0
+@l1
+	%la =w culew %c, 122
+	jmp @lj
+@l0
+	jmp @lj
+@lj
+	%lower =w phi @l1 %la, @l0 0
+	jnz %lower, @yes, @up
+@up
+	%b =w cugew %c, 65
+	jnz %b, @u1, @u0
+@u1
+	%ua =w culew %c, 90
+	jmp @uj
+@u0
+	jmp @uj
+@uj
+	%upper =w phi @u1 %ua, @u0 0
+	jnz %upper, @yes, @no
+@yes
+	ret 1
+@no
+	ret 0
+}
+
+export
+function w $either(w %a, l %b, l %c) {
+@start
+	jnz %a, @t, @r
+@r
+	%nb =w cnel %b, 0
+	jnz %nb, @rc, @rf
+@rc
+	%x =w csltl %c, %b
+	jmp @j1
+@rf
+	jmp @j1
+@j1
+	%p1 =w phi @rc %x, @rf 0
+	jmp @j2
+@t
+	jmp @j2
+@j2
+	%p2 =w phi @t 1, @j1 %p1
+	jnz %p2, @yes, @no
+@yes
+	ret 7
+@no
+	ret 3
+}
+
+export
+function w $kept(w %a, w %b, w %c) {
+@start
+	jnz %a, @t, @r
+@r
+	jnz %b, @rc, @rf
+@rc
+	%x =w ceqw %c, 5
+	jmp @j1
+@rf
+	jmp @j1
+@j1
+	%p1 =w phi @rc %x, @rf 0
+	jmp @j2
+@t
+	jmp @j2
+@j2
+	%p2 =w phi @t 1, @j1 %p1
+	%seen =w phi @t 100, @j1 %p1
+	jnz %p2, @yes, @no
+@yes
+	%y =w add %seen, 10
+	ret %y
+@no
+	ret %seen
+}
+
+export
+function w $both(w %a, w %b, l %out) {
+@start
+	jnz %a, @l, @r
+@l
+	%x =w csgtw %b, 9
+	storew %x, %out
+	jmp @j
+@r
+	storew 77, %out
+	jmp @j
+@j
+	%p =w phi @l %x, @r 1
+	jnz %p, @yes, @no
+@yes
+	%s =w add %b, 1
+	ret %s
+@no
+	ret %b
+}
+
+export
+function w $scan(l %p, w %n) {
+@start
+	jmp @head
+@head
+	%i =w phi @start 0, @next %i1
+	%in =w csltw %i, %n
+	jnz %in, @in1, @in0
+@in1
+	%il =l extsw %i
+	%at =l add %p, %il
+	%ch =w loadub %at
+	%nz =w cnew %ch, 32
+	jmp @join
+@in0
+	jmp @join
+@join
+	%go =w phi @in1 %nz, @in0 0
+	jnz %go, @next, @done
+@next
+	%i1 =w add %i, 1
+	jmp @head
+@done
+	ret %i
+}
+
+export
+function w $after(l %p, w %v) {
+@start
+	storew %v, %p
+	jmp @only
+@only
+	%q =w phi @start %v
+	%r =w loadw %p
+	%s =w add %q, %r
+	%big =w csgtw %s, 10
+	jnz %big, @a, @b
+@a
+	jmp @end
+@b
+	jmp @end
+@end
+	%t =w phi @a 1, @b %s
+	ret %t
+}
+
+# >>> driver
+# extern int word(unsigned), either(int, long, long), kept(int, int, int), both(int, int, int *), scan(const char *, int), after(int *, int);
+# static int word_(unsigned c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); }
+# int main() {
+# 	for (unsigned c = 0; c < 300; c++)
+# 		if (word(c) != word_(c)) return 1;
+# 	for (int a = 0; a < 2; a++)
+# 		for (long b = -2; b < 3; b++)
+# 			for (long c = -3; c < 4; c++)
+# 				if (either(a, b, c) != ((a || (b != 0 && c < b)) ? 7 : 3)) return 2;
+# 	for (int a = 0; a < 2; a++)
+# 		for (int b = 0; b < 2; b++)
+# 			for (int c = 4; c < 7; c++) {
+# 				int p1 = b ? c == 5 : 0, p2 = a ? 1 : p1, seen = a ? 100 : p1;
+# 				if (kept(a, b, c) != (p2 ? seen + 10 : seen)) return 3;
+# 			}
+# 	for (int a = 0; a < 2; a++)
+# 		for (int b = 7; b < 13; b++) {
+# 			int out = -1, p = a ? b > 9 : 1;
+# 			if (both(a, b, &out) != (p ? b + 1 : b) || out != (a ? b > 9 : 77)) return 4;
+# 		}
+# 	if (scan("abc def", 7) != 3 || scan("abcdef", 4) != 4 || scan(" x", 2) != 0 || scan("x", 0) != 0) return 5;
+# 	for (int v = 0; v < 9; v++) {
+# 		int m = -1;
+# 		if (after(&m, v) != (2 * v > 10 ? 1 : 2 * v) || m != v) return 6;
+# 	}
+# 	return 0;
+# }
+# <<<

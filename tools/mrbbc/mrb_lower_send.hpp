@@ -12,7 +12,8 @@ void emit_send_ic(Ctx &c, const std::string &id, int finder, int miss, bool pub,
   Shared &sh = c.sh;
   sh.user_call_kw = true;
   const long meta = finder | (miss << 2) | (pub ? 16 : 0) | (mm << 5) | (k != 0 ? 128 : 0) | (static_cast<long>(n) << 8);
-  const std::string tail = " @\"" + symbol_data(sh, name) + "\" " + send_ic(sh) + "))";
+  const std::string ic = send_ic(sh);  // (before the name: EVAL_ORDER)
+  const std::string tail = " @\"" + symbol_data(sh, name) + "\" " + ic + "))";
   if (blk.empty() && k == 0 && ca.argv == ret) {
     c.line("(let " + id + " int (call int &\"mrbbc_send_ic\" (const long " + num(meta) + ") " + c.reg(0) + " " + ret + tail);
     return;
@@ -620,8 +621,10 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.line("(eval (call void &\"mrbbc_struct_new\" " + c.reg(a) + " " + c.reg(a) + "))");
     const auto &members = sh.struct_sites.at({&c.irep, in.pc});
     for (std::size_t m = 0; m < members.size(); ++m) {
-      c.line("(eval (call void &\"mrbbc_struct_member\" " + c.reg(a) + " " + sym_cstr(sh, std::get<0>(members[m])) + " " +
-             sym_cstr(sh, std::get<0>(members[m]) + "=") + " " + sym_cstr(sh, "@" + std::get<0>(members[m])) + " (const long " +
+      // (in this order: EVAL_ORDER)
+      const std::string iv = sym_cstr(sh, "@" + std::get<0>(members[m])), set = sym_cstr(sh, std::get<0>(members[m]) + "="),
+                        get = sym_cstr(sh, std::get<0>(members[m]));
+      c.line("(eval (call void &\"mrbbc_struct_member\" " + c.reg(a) + " " + get + " " + set + " " + iv + " (const long " +
              num(std::get<1>(members[m])) + ") (const long " + num(std::get<2>(members[m])) + ")))");
       c.line("(eval (call void &\"mrbbc_struct_pack\" " + c.reg(a) + " (const int " + num(pk->second[m]) + ")))");
     }
@@ -1351,8 +1354,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     if (site != sh.struct_sites.end() && (site->second.size() == n || site->second.size() + 1 == n)) {
       c.line("(eval (call void &\"mrbbc_struct_new\" " + c.reg(a) + " " + c.reg(a) + "))");
       for (const auto &m : site->second) {
-        c.line("(eval (call void &\"mrbbc_struct_member\" " + c.reg(a) + " " + sym_cstr(sh, std::get<0>(m)) + " " +
-               sym_cstr(sh, std::get<0>(m) + "=") + " " + sym_cstr(sh, "@" + std::get<0>(m)) + " (const long " +
+        // (in this order: EVAL_ORDER)
+        const std::string iv = sym_cstr(sh, "@" + std::get<0>(m)), set = sym_cstr(sh, std::get<0>(m) + "="), get = sym_cstr(sh, std::get<0>(m));
+        c.line("(eval (call void &\"mrbbc_struct_member\" " + c.reg(a) + " " + get + " " + set + " " + iv + " (const long " +
                num(std::get<1>(m)) + ") (const long " + num(std::get<2>(m)) + ")))");
       }
       struct_options();
@@ -1861,7 +1865,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
              symbol_data(sh, ocls) + "\"))");
       c.line("(let " + hit + " bool (ne int " + is_a + " (const int 0)))");
       c.line("(if " + hit + " (then");
-      c.line("  " + sret_ask(c, om, name) + method_call(sh, om, ca.argv, c.reg(a) + " " + ca.argv + " " + blk + " " + ca.argc + " " + ca.kw));
+      const std::string call = method_call(sh, om, ca.argv, c.reg(a) + " " + ca.argv + " " + blk + " " + ca.argc + " " + ca.kw);  // (before the ask: EVAL_ORDER)
+      c.line("  " + sret_ask(c, om, name) + call);
       c.line(") (else");
     }
     if (method_missing_forwards(sh, n)) method_missing_line(c, sh, name, c.reg(a), ca, blk, k);  // (NoMethodError without one)
@@ -1877,13 +1882,15 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     if (const int m = predicted_self_target(sh, c, name, n); m >= 0) {
       const bool linked = g_attr_link_pick;
       const std::string done = done_label(c), found = c.fresh(), hit = c.fresh();
-      emit_find_ic(c, found, c.reg(a), sym_ns_arg(sh, name), "(const long " + num(n) + ")", "(const long 0)", send_ic(sh));
+      const std::string ic = send_ic(sh), sym = sym_ns_arg(sh, name);  // (in this order: EVAL_ORDER)
+      emit_find_ic(c, found, c.reg(a), sym, "(const long " + num(n) + ")", "(const long 0)", ic);
       c.line("(let " + hit + " bool (eq int " + found + " (const int " + num(m) + ")))");
       c.line("(if " + hit + " (then");
       if (linked && g_attr_link_count) c.line("(eval (call void &\"mrbbc_attr_link_count\" (const int 1)))");
       const CallArgs ca = emit_call_args(c, "vargv" + pc, c.reg(a), a, n, 0, true);
       const std::string blk = nil_block(c, "vnil" + pc);
-      c.line(sret_ask(c, m, name) + method_call(sh, m, ca.argv, c.reg(a) + " " + ca.argv + " " + blk + " " + ca.argc + " " + ca.kw));
+      const std::string call = method_call(sh, m, ca.argv, c.reg(a) + " " + ca.argv + " " + blk + " " + ca.argc + " " + ca.kw);  // (before the ask: EVAL_ORDER)
+      c.line(sret_ask(c, m, name) + call);
       if (!method_cannot_unwind(sh, m)) emit_unwind_check(c);
       c.line("(goto " + done + ")");
       c.line("))");
@@ -1941,11 +1948,12 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       } else {
         // the finder (mrbbc_find_ic): 2 is mrbbc_find_any (send and self calls), 1 mrbbc_find_send
         // an explicit receiver's lookup also takes the caller's self (R0), which a protected method is checked against
+        const std::string ic = send_ic(sh), sym = sym_ns_arg(sh, name);  // (in this order: EVAL_ORDER)
         if (mode == SendMode::kSend || mode == SendMode::kSelf) {
-          emit_find_ic(c, id, c.reg(a), sym_ns_arg(sh, name), ca.argc, ca.kw, send_ic(sh));
+          emit_find_ic(c, id, c.reg(a), sym, ca.argc, ca.kw, ic);
         } else {
           c.line("(let " + id + " int (call int &\"" + sym_ns_fn("mrbbc_find_ic_self") + "\" " + c.reg(0) + " " + c.reg(a) +
-                 " " + sym_ns_arg(sh, name) + " " + ca.argc + " " + ca.kw + " " + send_ic(sh) + "))");
+                 " " + sym + " " + ca.argc + " " + ca.kw + " " + ic + "))");
         }
       }
       esc_send_hook(c, id, name, a, n);
@@ -2019,8 +2027,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       // Struct.new of the literal members: the class, then each member's reader and writer (mrbbc_struct_member)
       c.line("(eval (call void &\"mrbbc_struct_new\" " + c.reg(a) + " " + c.reg(a) + "))");
       for (const auto &m : site->second) {
-        c.line("(eval (call void &\"mrbbc_struct_member\" " + c.reg(a) + " " + sym_cstr(sh, std::get<0>(m)) + " " +
-               sym_cstr(sh, std::get<0>(m) + "=") + " " + sym_cstr(sh, "@" + std::get<0>(m)) + " (const long " +
+        // (in this order: EVAL_ORDER)
+        const std::string iv = sym_cstr(sh, "@" + std::get<0>(m)), set = sym_cstr(sh, std::get<0>(m) + "="), get = sym_cstr(sh, std::get<0>(m));
+        c.line("(eval (call void &\"mrbbc_struct_member\" " + c.reg(a) + " " + get + " " + set + " " + iv + " (const long " +
                num(std::get<1>(m)) + ") (const long " + num(std::get<2>(m)) + ")))");
       }
       struct_options();

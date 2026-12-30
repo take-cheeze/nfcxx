@@ -461,7 +461,30 @@ def _dctdnoiz(g, planes, a):
     return [g.clamp(v.int()) for v in out]
 
 
+def _hqdn3d(g, planes, a):
+    """vf_hqdn3d.c. A pixel is byte * 256 + 127, and lowpass(before, now) is now + table[(before - now) >> 4]. Along each row,
+    then down the columns (but not from LOAD(0) of the first pixel of a row, which only row 0 puts through the filter), then
+    from the frame before. A plane, then the state of its pixels as low and high bytes; those are answered again behind the result."""
+    p, low, high = planes
+    spatial, temporal = a["spatial"], a["temporal"]
+    cur = g.add(g.mul(p, 256), 127)
+    # the first pixel of the first row, which alone at its place has been through the filter once before the row's recursion
+    corner = g.striped([1] + [0] * (p.h - 1), 1)
+    if p.w > 1:
+        corner = g.beside(corner, g.flat(p.h, p.w - 1, 0))
+    at = g.where("Greater", corner, 0, g.add(cur, spatial[4096]), cur)
+    line = g.recur(g.recur(at, 3, spatial), 2, spatial)
+    before = g.add(low, g.mul(high, 256))
+    before = g.where("Greater", g.add(low, high), 0, before, cur)
+    d = g.shr(g.add(g.add(before, g.mul(line, -1)), 65536), 4)
+    made = g.add(line, g.table(temporal, d))
+    made = g.clamp(made, 0, 65535)
+    top = g.shr(made, 8)
+    return [top, g.clamp(g.sub(made, g.mul(top, 256))), top]
+
+
 WRITTEN = {
+    "hqdn3d": (("spatial", "temporal"), _hqdn3d),
     "dctdnoiz": (("sigma",), _dctdnoiz),
     "bitplanenoise": (("bit",), _bitplanenoise),
     "pp7": (("qp", "mode"), _pp7),

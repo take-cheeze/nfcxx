@@ -210,9 +210,15 @@ and exit 0. A Path B build that fell back to the gcc backend fails the script. I
   was two `movq` and an `or` (now `pmovmskb`), and the assignment of a capture, 17 bytes, was a call of `memcpy`.
   1.85 billion instructions for the run became 0.46 billion; clang's build takes 0.37 billion. In the scanners Path B
   is level with clang. What is left is spread over the matchers: clang inlines `find_byte_simd`, `try_match_at` and
-  `fill_result` into each `search<Pattern>`, and Path B's inliner stops at its budget for the module's growth
-  (`--max-growth`); a tier between 40 and 150 nodes that inlined `simd_splat` and `simd_first_match` gained 1 % and
-  was not kept.
+  `fill_result` into each `search<Pattern>`, and Path B's inliner refuses them for their size (`--max-callee`; a
+  larger `--max-growth` changes nothing); a tier between 40 and 150 nodes that inlined `simd_splat` and
+  `simd_first_match` gained 1 % and was not kept. A second round on a faster machine (clang 10.5 us, the gcc backend
+  21.0 us) took Path B from 12.0 us to 11.8 us: a result that is returned through two copies is copied once
+  (`forward_copies`), and the matchers' `a || (b && c)` tests, which were a `setcc`, a `movzbl` and a `test` for each
+  part, are compare-and-jump (`merge_blocks`, and jump threading through a comparison; `pathb-cg.md`). Timed one
+  pattern at a time, Path B is ahead of clang on 5 of the 30 and within 10 % on 12 more; the widest gaps (about 25 %)
+  are the patterns that run the Pike VM, where the loop of `pike_exec` reloads several values from the stack that
+  clang keeps in registers.
 
 ## C inputs and Lua 5.4
 

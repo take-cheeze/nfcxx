@@ -78,6 +78,10 @@ CASES = [(f, c) for fs, cs in (
     (("gray", "gbrp", "yuv420p", "yuv422p"), ("lagfun", "lagfun=decay=1", "lagfun=decay=0", "lagfun=.5:planes=5", "lagfun=decay=.99", "lagfun=.001")),
     (("yuv420p",), ("negate,lagfun,hflip", "tmix,lagfun", "reverse,lagfun=.9", "lagfun,lagfun=.8:planes=1", "lagfun,fade=in:2:5", "trim=start_frame=3,lagfun",
                     "split[a][b];[a]lagfun[c];[b][c]hstack", "fps=10,lagfun")),
+    # along the rows, down the columns and from frame to frame
+    (tuple(P4), ("hqdn3d", "hqdn3d=8", "hqdn3d=1:2:3:4", "hqdn3d=20:15:30:25", "hqdn3d=luma_tmp=.001:chroma_spatial=50", "hqdn3d=100")),
+    (("yuv420p",), ("negate,hqdn3d,hflip", "reverse,hqdn3d=10", "hqdn3d,hqdn3d=2", "trim=start_frame=3,hqdn3d", "split[a][b];[a]hqdn3d[c];[b][c]hstack",
+                    "hqdn3d,scale=80:60")),
     (("gray", *P4, "rgb24"), ("split[a][b];[a][b]freezeframes=first=2:last=5:replace=8", "split[a][b];[a][b]freezeframes=first=4:last=9:replace=1",
                               "split[a][b];[a][b]freezeframes=first=3:last=3:replace=3", "split[a][b];[a][b]freezeframes", "split[a][b];[a][b]freezeframes=first=9:last=30:replace=2",
                               "split[a][b];[a][b]freezeframes=first=4:last=2:replace=0", "split[a][b];[a][b]freezeframes=first=2:last=4:replace=12",

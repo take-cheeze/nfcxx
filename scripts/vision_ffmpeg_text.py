@@ -256,7 +256,7 @@ def link(text, pads):
     if len(set(made)) != len(made) or len(set(read)) != len(read) or set(read) - set(made) or len(ends) != 1:
         raise ValueError(f"the graph '{text}' does not go from the video to one result")
     sources = {i for s in steps for i in s[2] if i is None or str(i).startswith("#")}
-    if None not in sources:
+    if None not in sources and (sources or all(s[2] for s in steps)):
         raise ValueError(f"the graph '{text}' does not read the first video")
     done, order = set(sources), []
     while steps:

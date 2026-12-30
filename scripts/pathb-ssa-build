@@ -287,7 +287,7 @@ EXIT_CODEGEN = 98   # (scripts/pathb-cc.rb passes it on, and the drivers do not 
 EXIT_NOFP = 5   # --no-fp: the code QBE wrote uses SSE or x87 (nfcc's -mno-sse; scripts/pathb-cc.rb does not retry this one)
 
 def usage_exit
-  warn "usage: pathb-ssa-build [-o OUT.s] [--obj] [--qbe=PATH] [--no-opt] [--no-fp] [--no-unwind] [--no-sibling-calls] [--stack-protector=strong|all] [--vectorize] [--vectorize-assoc] [--avx2] [--avx512] [--math=lib|noerrno] [--vec-report=optimized|missed|all] [--function-sections] [--data-sections] [--gc-data] [--trap-checks] [--no-pie] [--safe | --asan] [--pic] [--debug-lines] [--target=i386|i386_regparm3|rv32|rv32i|rv32f|rv32d|csky|csky_fpu|mips_psp] [--m16] [--il=OUT.ssa [--il-only]] FILE.ir"
+  warn "usage: pathb-ssa-build [-o OUT.s] [--obj] [--qbe=PATH] [--no-opt] [--no-fp] [--no-unwind] [--no-sibling-calls] [--stack-protector=strong|all] [--vectorize] [--vectorize-assoc] [--avx2] [--avx512] [--zmm] [--math=lib|noerrno] [--vec-report=optimized|missed|all] [--function-sections] [--data-sections] [--gc-data] [--trap-checks] [--no-pie] [--safe | --asan] [--pic] [--debug-lines] [--target=i386|i386_regparm3|rv32|rv32i|rv32f|rv32d|csky|csky_fpu|mips_psp] [--m16] [--il=OUT.ssa [--il-only]] FILE.ir"
   exit EXIT_USAGE
 end
 
@@ -1342,6 +1342,7 @@ while args.first&.start_with?("-") && args.first != "-"
   when "--vectorize-assoc" then $qbe_flags << "-F"
   when "--avx2" then $qbe_flags << "-Y"
   when "--avx512" then $qbe_flags << "-Yq"
+  when "--zmm" then $qbe_flags << "-Yz"
   when "--math=lib" then $math = nil         # sqrt, fmin and fmax stay calls
   when "--math=noerrno" then $math = "-Me"   # and sqrt sets no errno
   when "--vec-report=optimized" then $qbe_flags << "-R"; $vec_report = /: loop vectorized/

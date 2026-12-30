@@ -148,6 +148,26 @@ GRAPHS = [("gray", "[0:v]negate,hflip[a];[a]vflip[out]"), ("gray", "[0]negate"),
 SIZE = (56, 68)
 CURVE, COLOURS = (os.path.join(os.path.dirname(os.path.abspath(__file__)), n) for n in ("curve.cube", "colours.cube"))
 YUV, GREY = ("yuv420p", "yuv422p", "yuv444p", "yuv440p"), ("gray", "gbrp", "yuv420p", "yuv422p")
+# Sources (vision_ffmpeg_sources): graphs that draw their picture, of which one frame is taken, and graphs that put one and the
+# video together. "gray" is the format of the input that they do not read
+SOURCED = [("gray", f"{n}{':' if '=' in n else '='}s={s},format={f}[out]") for s in ("64x48", "63x47", "17x9") for n, fs in (
+    ("color=c=0x3a9fd1@0.4", ("gray", "yuv420p", "yuv422p", "yuv440p", "yuv444p", "yuva420p", "rgb24", "bgra", "argb", "gbrap")),
+    ("smptebars", YUV), ("smptehdbars", YUV), ("pal75bars", YUV), ("pal100bars", YUV),
+    ("rgbtestsrc", ("rgba", "bgr24", "gbrp")), ("yuvtestsrc", ("yuv444p",)),
+    ("zoneplate=kx=300:ky=17:kxy=5:kx2=9:ky2=-7:k0=13:ku=100:kv=-40:xo=3:yo=-5:precision=12", ("yuv444p",))) for f in fs] + [
+    ("gray", f"haldclutsrc={n},format={f}[out]") for n in (2, 3, 6) for f in ("rgb24", "abgr", "gbrap")] + [
+    ("gray", f"colorchart=preset={p}:patch_size={s}[out]") for p in ("reference", "skintones") for s in ("64x64", "9x9")] + [
+    ("gray", "colorchart,format=rgb24[out]"), ("gray", "rgbtestsrc=s=30x20:complement=1,format=rgb24[out]"), ("gray", "smptebars,format=yuv420p,negate,hflip[out]"),
+    ("gray", "color=red:s=20x20,format=gray[a];color=blue:s=20x20,format=gray[b];[a][b]hstack[out]")]
+MIXED = [(f, c) for f, c in (
+    ("yuv420p", "color=red@0.5:s=20x20,format=yuva420p[c];[0:v][c]overlay=4:6:shortest=1[out]"),
+    ("yuv420p", "color=navy:s=48x40,format=yuv420p[c];[c][0:v]overlay=W-w:2:shortest=1[out]"),
+    ("yuv420p", "smptebars=s=48x40,format=yuv420p[c];[0:v]format=yuv420p[v];[c][v]overlay=10:10:shortest=1[out]"),
+    ("yuv420p", "[0:v]format=yuv420p[v];rgbtestsrc=s=48x40,format=rgb24,format=yuv420p[c];[v][c]blend=all_mode=difference:shortest=1[out]"),
+    ("yuv420p", "smptehdbars=s=48x40,format=yuv420p[c];[0:v][c]hstack=shortest=1[out]"),
+    ("yuv444p", "color=0x123456:s=48x40,format=yuv444p[a];zoneplate=s=48x40:kx2=40:ky2=40,format=yuv444p[b];[0:v][a]blend=all_mode=screen:shortest=1[m];[m][b]blend=all_mode=average:shortest=1[out]"),
+    ("gbrp", "haldclutsrc=4,format=gbrp[h];[0:v][h]haldclut=shortest=1[out]"))]
+
 WRITTEN = [(f, c) for fs, cs in (
     (("gray", "yuv420p", "yuv422p", "yuv444p"), (
         "eq", "eq=contrast=1.5:brightness=-0.1", "eq=contrast=-3:saturation=2.5", "eq=gamma=1.7:gamma_r=0.6:gamma_b=1.3", "eq=contrast=9:gamma=0.4:gamma_weight=0.3")),
@@ -503,6 +523,7 @@ def commands():
     cases += [("yuv420p", c, "-vf", "", (48, 46)) for c in ("pp=subfilters=linblenddeint|y", "pp=fd|n", "pp=li|nochrom/-li/md|c", "pp=-ci")]
     cases += [("yuv420p", f"removelogo={path}", "-vf", "", size) for size, path in logo_masks(tempfile.mkdtemp())]
     cases += [("gbrpf32le", c, "-vf", "", (53, 67)) for c in FLOAT]
+    cases += [(f, c, "-filter_complex", "-frames:v 1", (16, 16)) for f, c in SOURCED] + [(f, c, "-filter_complex", "", (48, 40)) for f, c in MIXED]
     cases += [(f, c, "-vf", "", SIZE) for f, c in WRITTEN + WARPED] + [(f, c, "-filter_complex", "", SIZE) for f, c in BRANCHES]
     cases += [(f, c, "-filter_complex", "", (256, 256)) for f, c in PAIRS] + [(f, c, "-vf", "", (200, 150)) for f, c in FEW]
     maybe = list(random_scales(random.Random(int(os.environ.get("SEED", "4")))))
@@ -538,6 +559,7 @@ def commands():
                 return f"ffmpeg, ONNX Runtime and the code differ: {run.stderr[-200:]}"
             return ""
         x = [rng.integers(0, 256, s, dtype=np.uint8) for s in vision_ffmpeg.Frame(fmt, w, h).shape()]
+        x = x if model.graph.input else []  # sources alone read no video
         if (h, w) == (256, 256):
             x = [np.tile(np.arange(256, dtype=np.uint8), (256, 1))] * len(x)
         if (fmt, graph) in FEW:  # nine colours, of which some are near others
@@ -576,11 +598,15 @@ def commands():
                  "geq", "geq=r=1", "geq=T", "geq=lum=9:r=9", "geq='sin(p(X,Y)*X)'", "geq='p(X,Y)/(p(X+1,Y)-9)'", "geq='sqrt(p(X,Y)-p(X+1,Y))'", "geq='lumsum(X,Y)'", "geq='pow(p(X,Y),X)'", "geq='p(0/0,Y)'", "geq=9:i=cubic",
                  "format=rgb24,geq=r=1", "format=rgb24,split[a][b];[a][b]haldclut", "scale2ref", "deblock",
                  "bitplanenoise", "bitplanenoise=1:1,crop=1:1,bitplanenoise=1:1", "pp7", "crop=7:9,pp7=5", "crop=9:9,nlmeans=r=19", "nlmeans=r=19", "vaguedenoiser=type=bayes", "vaguedenoiser=0", "crop=4:4,vaguedenoiser",
-                 "owdenoise", "format=yuv420p,owdenoise=cs=0", "format=rgb24,dctdnoiz=overlap=3", "format=rgb24,dctdnoiz=n=4", "format=rgb24,dctdnoiz=e=1", "dctdnoiz", "split[a][b];[a][b]morpho", "crop=1:9,split[a][b];[a][b]varblur", "split[a][b];[b]crop=3:3[c];[a][c]morpho=structure=first", "split[a][b];[b]crop=12:11[c];[a][c]morpho", "v360=e:eac", "v360=tetrahedron:e", "v360=out_stereo=sbs", "v360=alpha_mask=1", "v360=interp=lanczos", "v360=w=20", "v360=in_forder=rrudfb"):
+                 "owdenoise", "format=yuv420p,owdenoise=cs=0", "format=rgb24,dctdnoiz=overlap=3", "format=rgb24,dctdnoiz=n=4", "format=rgb24,dctdnoiz=e=1", "dctdnoiz", "hqdn3d=1:2:3:4:5", "split[a][b];[a][b]morpho", "crop=1:9,split[a][b];[a][b]varblur", "split[a][b];[b]crop=3:3[c];[a][c]morpho=structure=first", "split[a][b];[b]crop=12:11[c];[a][c]morpho", "v360=e:eac", "v360=tetrahedron:e", "v360=out_stereo=sbs", "v360=alpha_mask=1", "v360=interp=lanczos", "v360=w=20", "v360=in_forder=rrudfb"):
         refused(f"the filters {text}", lambda t=text: vision_ffmpeg.to_model(command("gray", 53, 67, t)))
     for fmt, text in (("gray", "exposure"), ("gbrp", "split[a][b];[a][b]multiply"), ("gbrp", "tonemap"), ("gbrpf32le", "negate"), ("gbrpf32le", "hflip"), ("gbrpf32le", "format=gbrp"), ("gbrp", "format=gbrpf32le"),
                       ("gbrpf32le", "scale=20:20"), ("gbrpf32le", "tonemap=gamma"), ("gbrpf32le", "setparams=colorspace=bt709,tonemap"), ("gbrpf32le", "colorchannelmixer=pc=lum")):
         refused(f"{fmt}: {text}", lambda f=fmt, t=text: vision_ffmpeg.to_model(command(f, 53, 67, t)))
+    for text in ("nullsrc,format=gray[out]", "testsrc2,format=yuv420p[out]", "color[out]", "color,format=gray,fade=in:0:5[out]", "zoneplate=kt=1,format=yuv444p[out]",
+                 "color=s=20x20,format=yuv420p[c];[0:v][c]overlay[out]", "color=s=20x20:r=30,format=yuv420p[c];[0:v][c]overlay=shortest=1[out]",
+                 "color=s=20x20:d=1,format=yuv420p[c];[0:v][c]overlay=shortest=1[out]", "[0:v]tmix[t];color=s=20x20,format=yuv420p[c];[t][c]overlay=shortest=1[out]"):
+        refused(f"the graph {text}", lambda t=text: vision_ffmpeg.to_model(command("yuv420p", 48, 40, t, "-filter_complex")))
     refused("transpose of 4:2:2", lambda: vision_ffmpeg.to_model(command("yuv422p", 53, 67, "transpose")))
     for text in ("ffmpeg -i a.mp4 -vf format=gray,negate b.mp4", "ffmpeg -s 9x9 -i a -vf negate b", "ffmpeg -s 9x9 -pix_fmt gray -i a -s 0x3 b",
                  "ffmpeg -s 9x9 -pix_fmt gray -i a -vf negate -pix_fmt nv12 b", "ffmpeg -s 9x9 -color_range pc -pix_fmt yuv420p -i a -s 3x3 b",
