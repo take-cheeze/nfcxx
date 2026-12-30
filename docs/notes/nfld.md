@@ -378,6 +378,11 @@ Memory that the processes share (`Klass.shared` of `mrbbc-packed-struct.md`) doe
 wrote the relocations worth a look (89 000) into such an array, for the first process to act on in order, took 18 to 22 ms
 where one process takes 12 to 13: the children alone took 14 to 16. As the slices' queue it could save about 1.4 µs a slice.
 
+**No libuv loop in the writers.** `mrbbc_uv_fork` renewed libuv's default loop in every child, which made one in a
+process that had none. libuv 1.45 to 1.48 start an io_uring with a polling kernel thread per loop (`iou-sqp-PID` in a
+profile, 4% of a debug link's samples), so each writer took a processor from another. A child now renews the loop only
+when the process has asked for it (`uv_the_loop`): debug link 126 to 113 ms, PIE 92 to 80 ms.
+
 ## Threads
 
 On Linux the native build has the runtime's worker threads (`threads: true` in scripts/nfcxx-mrbbc.rb, `docs/notes/mrbbc-thread-ractor.md`):
