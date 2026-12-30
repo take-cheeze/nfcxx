@@ -454,6 +454,7 @@ class InactiveBranches {
     const std::string path = absolute_path(buf.path);
     fixes.erase(std::remove_if(fixes.begin(), fixes.end(),
                                [&](const FixIt &f) {
+                                 if (!f.file.empty()) return false;
                                  const auto next = std::upper_bound(buf.line_offsets.begin(), buf.line_offsets.end(), f.offset);
                                  return dead_line(found, path, static_cast<uint32_t>(next - buf.line_offsets.begin()));
                                }),
@@ -794,6 +795,7 @@ void put_diag(std::string &out, const Diagnostic &d) {
     put(out, fix.offset);
     put(out, fix.length);
     put(out, fix.replacement);
+    put(out, fix.file);
   }
 }
 
@@ -818,6 +820,7 @@ Diagnostic get_diag(Reader &in) {
     fix.offset = in.num();
     fix.length = in.num();
     fix.replacement = in.str();
+    fix.file = in.str();
     d.fixes.push_back(fix);
   }
   return d;
@@ -1318,7 +1321,7 @@ std::string export_yaml(const std::string &main_file, const std::vector<Finding>
     } else {
       y << "      Replacements:\n";
       for (const auto &fix : f.d.fixes) {
-        y << "        - FilePath:        " << yaml_scalar(f.path) << "\n"
+        y << "        - FilePath:        " << yaml_scalar(fix.file.empty() ? f.path : fix.file) << "\n"
           << "          Offset:          " << fix.offset << "\n"
           << "          Length:          " << fix.length << "\n"
           << "          ReplacementText: " << yaml_scalar(fix.replacement) << "\n";
@@ -1351,8 +1354,9 @@ void apply_all_fixes(const std::vector<Finding> &findings, const std::string &st
   std::set<std::pair<std::string, std::string>> includes;
   size_t total = 0, applied = 0;
   for (const auto &f : findings) {
-    auto &ranges = taken[f.path];
+    const auto target = [&](const FixIt &fix) -> const std::string & { return fix.file.empty() ? f.path : fix.file; };
     const bool clash = std::any_of(f.d.fixes.begin(), f.d.fixes.end(), [&](const FixIt &fix) {
+      auto &ranges = taken[target(fix)];
       auto it = ranges.lower_bound(fix.offset + std::max<size_t>(fix.length, 1));
       if (fix.length == 0) it = ranges.lower_bound(fix.offset);
       return it != ranges.begin() && std::prev(it)->second > fix.offset;
@@ -1362,11 +1366,11 @@ void apply_all_fixes(const std::vector<Finding> &findings, const std::string &st
     for (const auto &fix : f.d.fixes) {
       /* One `#include` serves every diagnostic that asks for it. */
       if (fix.length == 0 && fix.replacement.compare(0, 8, "#include") == 0 &&
-          !includes.insert({f.path, fix.replacement}).second) {
+          !includes.insert({target(fix), fix.replacement}).second) {
         continue;
       }
-      if (fix.length > 0) ranges[fix.offset] = fix.offset + fix.length;
-      per_file[f.path].push_back(fix);
+      if (fix.length > 0) taken[target(fix)][fix.offset] = fix.offset + fix.length;
+      per_file[target(fix)].push_back(fix);
       any = true;
     }
     total += any;

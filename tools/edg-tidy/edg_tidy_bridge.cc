@@ -1331,6 +1331,7 @@ static std::string tidy_type_str(a_type_ptr t, a_boolean desugar, a_boolean *sug
 }
 
 /* "'T'" or "'T' (aka 'U')". */
+static a_type_ptr tidy_operand_sugar(an_expr_node_ptr e, a_type_ptr t, int depth);
 static std::string tidy_quoted_type(a_type_ptr t) {
   a_boolean sugared = FALSE;
   std::string s = "'" + tidy_type_str(t, FALSE, &sugared) + "'";
@@ -1770,7 +1771,12 @@ static void tidy_check_wave6_operation(an_expr_node_ptr expr) {
     if (op == eok_points_to_static && held->kind == tk_pointer) held = skip_typerefs(held->variant.pointer.type);
     const char *member = ops->next->kind == enk_variable
                              ? tidy_name(&ops->next->variant.variable.ptr->source_corresp)
-                             : tidy_name(&ops->next->variant.routine.ptr->source_corresp);
+                             : ops->next->kind == enk_routine ? tidy_name(&ops->next->variant.routine.ptr->source_corresp) : NULL;
+    if (ops->next->kind == enk_constant) {
+      /* A folded member constant keeps the variable it was read from. */
+      an_expr_node_ptr from = ops->next->variant.constant.ptr->expr;
+      if (from != NULL && from->kind == enk_variable) member = tidy_name(&from->variant.variable.ptr->source_corresp);
+    }
     if ((held->kind == tk_class || held->kind == tk_struct || held->kind == tk_union) && member != NULL &&
         !held->variant.class_struct_union.is_template_class && tidy_name(&held->source_corresp) != NULL &&
         !tidy_in_std(&held->source_corresp)) {
@@ -1779,6 +1785,19 @@ static void tidy_check_wave6_operation(an_expr_node_ptr expr) {
       size_t parts = 1;
       for (size_t at = name.find("::"); at != std::string::npos; at = name.find("::", at + 2)) ++parts;
       if (parts <= 3) hint = name + "::|" + member;
+    } else if ((held->kind == tk_class || held->kind == tk_struct) && member != NULL &&
+               tidy_name(&held->source_corresp) != NULL && tidy_in_std(&held->source_corresp)) {
+      /* The strings of `char` go by their aliases. */
+      const std::string name = tidy_name(&held->source_corresp);
+      a_class_type_supplement_ptr supp = class_type_supp(held);
+      a_template_arg_ptr arg = supp != NULL ? supp->template_arg_list : NULL;
+      if ((name == "basic_string" || name == "basic_string_view") && arg != NULL && arg->kind == tak_type) {
+        a_type_ptr of = skip_typerefs(arg->variant.type);
+        if (of->kind == tk_integer && !of->variant.integer.enum_type && !of->variant.integer.wchar_t_type &&
+            of->variant.integer.int_kind == ik_char) {
+          hint = std::string(name == "basic_string" ? "std::string" : "std::string_view") + "::|" + member;
+        }
+      }
     }
     tidy_report(object->expr_range.start.seq != 0 ? &object->expr_range.start : &expr->expr_range.start,
                 "readability-static-accessed-through-instance",
@@ -4581,6 +4600,39 @@ static bool tidy_parts_may_throw(a_type_ptr t, int depth) {
   return false;
 }
 
+/* The later declarations in the file's source sequence, by the entity declared.
+   The member declarations of classes are among them. */
+static void tidy_secondary_positions(a_source_sequence_entry_ptr e,
+                                     std::unordered_map<const void *, a_source_position> &out, int depth) {
+  for (; e != NULL && depth < 8; e = e->next) {
+    if (e->entity.kind == iek_src_seq_secondary_decl) {
+      a_src_seq_secondary_decl_ptr d = (a_src_seq_secondary_decl_ptr)e->entity.ptr;
+      out.emplace(d->entity.ptr, d->decl_position);
+    } else if (e->entity.kind == iek_src_seq_sublist) {
+      tidy_secondary_positions(((a_src_seq_sublist_ptr)e->entity.ptr)->source_sequence_list, out, depth + 1);
+    }
+  }
+}
+
+/* `path<TAB>line<TAB>name` for the in-class declaration of `r` when a header has
+   it, where a fix of the definition has to follow it; else empty. */
+static std::string tidy_declaration_elsewhere(a_routine_ptr r, const char *name) {
+  static std::unordered_map<const void *, a_source_position> later;
+  static a_boolean read = FALSE;
+  if (!read) {
+    read = TRUE;
+    tidy_secondary_positions(il_header.primary_scope->source_sequence_list, later, 0);
+  }
+  const auto found = later.find(r);
+  if (name == NULL || found == later.end() || found->second.seq == 0) return std::string();
+  a_const_char *file_name = NULL, *full_name = NULL;
+  a_line_number line = 0;
+  a_boolean at_end = FALSE;
+  a_source_file_ptr sfp = conv_seq_to_file_and_line(found->second.seq, &file_name, &full_name, &line, &at_end);
+  if (sfp == NULL || sfp == il_header.primary_source_file || sfp->full_name == NULL) return std::string();
+  return std::string(sfp->full_name) + "\t" + std::to_string((unsigned long)line) + "\t" + name;
+}
+
 static void tidy_check_routine(a_routine_ptr rout, a_type_ptr owner) {
   for (const SemExtension &e : sem_extensions()) {
     if (e.routine != NULL && rout != NULL) e.routine(rout, owner);
@@ -4889,9 +4941,10 @@ static void tidy_check_routine(a_routine_ptr rout, a_type_ptr owner) {
           !is_empty_block_body(fscope->assoc_block)) {
         char msg[512];
         snprintf(msg, sizeof(msg), "method '%s' can be made static", rname);
+        const std::string elsewhere = tidy_declaration_elsewhere(rout, rname);
         push_sem_diag(EDG_SEM_CONVERT_TO_STATIC,
                       "readability-convert-member-functions-to-static",
-                      (uint32_t)line, col, msg, rname);
+                      (uint32_t)line, col, msg, elsewhere.empty() ? rname : elsewhere.c_str());
       } else if (is_nonstatic_member && g_body_uses_this && !g_body_mutates_this &&
                  !rout->is_virtual &&
                  rout->special_kind == sfk_none && rname && rname[0] &&
@@ -4900,12 +4953,68 @@ static void tidy_check_routine(a_routine_ptr rout, a_type_ptr owner) {
         /* readability-make-member-function-const */
         char msg[512];
         snprintf(msg, sizeof(msg), "method '%s' can be made const", rname);
+        const std::string elsewhere = tidy_declaration_elsewhere(rout, rname);
         push_sem_diag(EDG_SEM_MAKE_MEMBER_CONST,
                       "readability-make-member-function-const",
-                      (uint32_t)line, col, msg, rname);
+                      (uint32_t)line, col, msg, elsewhere.empty() ? rname : elsewhere.c_str());
       }
     }
   }
+}
+
+/* The typedef name that arithmetic of type `t` took from one of its operands:
+   the front end gives the result the canonical type. */
+static a_type_ptr tidy_operand_sugar(an_expr_node_ptr e, a_type_ptr t, int depth) {
+  e = e != NULL ? tidy_as_written(e) : NULL;
+  if (e == NULL || e->type == NULL || depth > 6 || skip_typerefs(e->type) != skip_typerefs(t)) return NULL;
+  for (a_type_ptr named = e->type; named->kind == tk_typeref; named = named->variant.typeref.type) {
+    const char *name = tidy_name(&named->source_corresp);
+    const size_t n = name != NULL ? strlen(name) : 0;
+    if (n > 2 && strcmp(name + n - 2, "_t") == 0) return named;
+  }
+  if (e->kind != enk_operation) return NULL;
+  const an_expr_operator_kind k = e->variant.operation.kind;
+  an_expr_node_ptr o = e->variant.operation.operands;
+  if (k == eok_question && o != NULL) o = o->next;
+  else if (k != eok_add && k != eok_subtract && k != eok_multiply && k != eok_divide && k != eok_remainder &&
+           k != eok_and && k != eok_or && k != eok_xor && k != eok_parens) {
+    return NULL;
+  }
+  for (; o != NULL; o = o->next) {
+    if (a_type_ptr found = tidy_operand_sugar(o, t, depth + 1)) return found;
+  }
+  return NULL;
+}
+
+static an_expr_node_ptr tidy_first_returned(a_statement_ptr s, int depth) {
+  for (; s != NULL && depth < 12; s = s->next) {
+    an_expr_node_ptr found = NULL;
+    switch (s->kind) {
+      case stmk_return:
+        return s->expr;
+      case stmk_block:
+        found = tidy_first_returned(s->variant.block.statements, depth + 1);
+        break;
+      case stmk_if:
+        found = tidy_first_returned(s->variant.if_stmt.then_statement, depth + 1);
+        if (found == NULL) found = tidy_first_returned(s->variant.if_stmt.else_statement, depth + 1);
+        break;
+      case stmk_for:
+        found = tidy_first_returned(s->variant.for_loop.statement, depth + 1);
+        break;
+      case stmk_range_based_for:
+        found = tidy_first_returned(s->variant.range_based_for_loop.statement, depth + 1);
+        break;
+      case stmk_while:
+      case stmk_end_test_while:
+        found = tidy_first_returned(s->variant.loop_statement, depth + 1);
+        break;
+      default:
+        break;
+    }
+    if (found != NULL) return found;
+  }
+  return NULL;
 }
 
 /* A lambda's body gets the same checks as a function's. */
@@ -4945,6 +5054,11 @@ static void tidy_check_lambda(a_type_ptr closure) {
   a_type_ptr rt = skip_typerefs(r->type)->variant.routine.return_type;
   a_boolean sugared = FALSE;
   std::string written = rt != NULL ? tidy_type_str(rt, FALSE, &sugared) : std::string();
+  /* Deduction loses the `_t` name the returned value was declared with. */
+  if (rt != NULL && rt->kind == tk_integer && fscope->assoc_block != NULL) {
+    an_expr_node_ptr value = tidy_first_returned(fscope->assoc_block, 0);
+    if (a_type_ptr sugar = tidy_operand_sugar(value, rt, 0)) written = tidy_type_str(sugar, FALSE, NULL);
+  }
   /* A container's member typedef means nothing outside the container. */
   for (const char *member : {"value_type", "mapped_type", "key_type", "element_type", "reference", "const_reference"}) {
     if (written.find(member) != std::string::npos) written = tidy_type_str(rt, TRUE, NULL);

@@ -566,6 +566,10 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
     if ((d.message == kHint || d.check == "cppcoreguidelines-init-variables" ||
          d.check == "readability-static-accessed-through-instance" ||
          d.check == "modernize-use-trailing-return-type" ||
+         d.check == "readability-make-member-function-const" ||
+         d.check == "cppcoreguidelines-prefer-member-initializer" ||
+         d.check == "readability-implicit-bool-conversion" ||
+         d.check == "readability-convert-member-functions-to-static" ||
          d.check == "cppcoreguidelines-pro-type-static-cast-downcast") && sd.entity_name) {
       d.hint = sd.entity_name;
     }
@@ -890,7 +894,8 @@ bool any_semantic_check(const CheckFilter &filter) {
          filter.is_enabled("cppcoreguidelines-avoid-goto") || filter.is_enabled("cert-flp30-c") ||
          filter.is_enabled("bugprone-reserved-identifier") || filter.is_enabled("cert-dcl51-cpp") ||
          filter.is_enabled("cert-dcl37-c") || filter.is_enabled("modernize-use-bool-literals") ||
-         filter.is_enabled("readability-use-std-min-max") || filter.is_enabled("readability-named-parameter");
+         filter.is_enabled("readability-use-std-min-max") || filter.is_enabled("readability-named-parameter") ||
+         filter.is_enabled("modernize-min-max-use-initializer-list") || filter.is_enabled("modernize-loop-convert");
 }
 
 bool run_tier2_checks(const SourceBuffer &buf,
