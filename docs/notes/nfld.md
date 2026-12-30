@@ -393,6 +393,28 @@ processes' output). The C functions of scripts/nfld-codec.c find the system's zl
 could see another's half-made answer and compress with the linker's own code, which the tests of compressed sections caught
 once in three runs.
 
+### Merging strings
+
+A megabyte of mergeable strings or more (a debug link's `.debug_str`) is merged by the compiled linker with a table of
+`scripts/nfld-codec.c` (`Linker#merge_native`, `NfldCodec.strs_new` and its three calls), CRuby's with a Hash (`merge`,
+`merge_apart`). Both put the same strings at the same places, in the same order of sections and runs.
+
+- The Hash took a String for each string of the input, and a lookup missed the cache three times (the Hash's index, its keys,
+  the key's String): the lookup alone was 5% of a debug link's samples, and the new Strings' pages another share.
+- The table hashes a string where it lies in the input. A slot is 64 bits, 32 of the hash beside the place, so a lookup that
+  finds its string reads one slot and compares the bytes once.
+- The threads only read the table and list what it lacks in a table of their own, as `new_strings` does with a Hash; the
+  first thread then takes those lists in the order of the runs.
+- The debug link of "Speed": the merge 42 ms to 19 ms, the link 162 ms to 143 ms, processor time 391 ms to 345 ms (15
+  alternating runs). With `--threads=1` the merge is 25 ms.
+
+### What threads did not help
+
+- Parsing the objects of the command line ahead of their turn (sections and symbol table, which are a file's own): the
+  read went from 32 ms to 37 ms for 46 objects. Most of the parse is new memory (the symbol table's words), and threads of one
+  process take turns at the kernel for pages.
+- Making the files' own symbols before the scan: no gain for RISC-V, slower for a debug link.
+
 `--perf` prints the time of each stage on stderr.
 
 ## Tests

@@ -2548,7 +2548,11 @@ module Nfld
         raise Error, "#{s.obj.name}: #{s.name} is not made of strings" unless constants || s.obj.bytes(s).getbyte(-1) == 0
       end
       jobs = merge_jobs(list)
-      if jobs > 1
+      size = list.sum(&:size)
+      table = size >= MERGE_APART && size < StringPlaces::NEW ? NfldCodec.strs_new(align, unit, constants ? 1 : 0, 0) : nil
+      if !table.nil?
+        data = merge_native(list, jobs, table, unit, constants)
+      elsif jobs > 1
         merge_apart(list, jobs, unit, constants, data, taken)
       else
         list.each { |s| merge_section(s, unit, constants, align, data, taken) }
@@ -2558,6 +2562,72 @@ module Nfld
       merged.sources = list
       merged.out = first.out
       merged
+    end
+
+    # merge and merge_apart with the table of nfld-codec.c in the Hash's place (the compiled linker's; NfldCodec.strs_new
+    # gives nil under CRuby): the same strings at the same places, with no String made for a string of the input. A
+    # section's places are the words that the table gives (StringPlaces#packed).
+    def merge_native(list, jobs, table, unit, constants)
+      from = 0
+      runs = []
+      if jobs > 1
+        share = list.sum(&:size) / (4 * jobs) + 1
+        size = 0
+        while from < list.size && size < share
+          size += list[from].size
+          from += 1
+        end
+        size = 0
+        first = from
+        at = from
+        while at < list.size
+          size += list[at].size
+          at += 1
+          next if size < share && at < list.size
+          runs << [first, at]
+          first = at
+          size = 0
+        end
+      else
+        from = list.size
+      end
+      none = []
+      (0...from).each do |i|
+        s = list[i]
+        s.strings = StringPlaces.new.packed(s, unit, constants, string_words(table, nil, s), none)
+      end
+      found = ParallelMap.map(runs, jobs) { |run| new_words(list, run[0], run[1], table, unit, constants) }
+      found.each_with_index do |(strings, parts), n|
+        places = NfldCodec.strs_add(table, strings, 0, strings.bytesize).b.unpack("V*")
+        parts.each_with_index do |words, i|
+          section = list[runs[n][0] + i]
+          section.strings = StringPlaces.new.packed(section, unit, constants, words, places)
+        end
+      end
+      NfldCodec.strs_take(table).b
+    end
+
+    # The words of a section's strings: their places in `table`, which takes those it lacks, or with `others` their numbers
+    # there (and StringPlaces::NEW), `table` being only read. (.b: a String from C is UTF-8 to the program.)
+    def string_words(table, others, s)
+      if s.packed == 0
+        data = s.obj.data
+        words = others.nil? ? NfldCodec.strs_add(table, data, s.pos, s.pos + s.size) : NfldCodec.strs_find(table, others, data, s.pos, s.pos + s.size)
+        return words.b
+      end
+      text = s.obj.bytes(s)
+      (others.nil? ? NfldCodec.strs_add(table, text, 0, text.bytesize) : NfldCodec.strs_find(table, others, text, 0, text.bytesize)).b
+    end
+
+    # new_strings by the table: [the strings that it lacks, one after another; each section's words]
+    def new_words(list, from, to, table, unit, constants)
+      others = NfldCodec.strs_new(1, unit, constants ? 1 : 0, 1)
+      parts = []
+      while from < to
+        parts << string_words(table, others, list[from])
+        from += 1
+      end
+      [NfldCodec.strs_take(others).b, parts]
     end
 
     # Puts a string that is not yet in the merged section at its end; gives its place

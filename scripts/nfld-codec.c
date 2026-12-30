@@ -271,3 +271,218 @@ int nfcx_modfn_nfld_sums(MV *ret, MV *data, MV *from, MV *to) {
   mrbbc_str_new(ret, (const char *)out, 8);
   return 1;
 }
+
+/* The table of a merged section's strings (Linker#merge_native, docs/notes/nfld.md "Merging strings"). The program's Hash
+ * takes a String for each string of the input and three misses of the cache for each lookup (its index, its keys, the key's
+ * String); here a string is hashed where it lies in the input, and a slot holds 32 bits of its hash beside its place, so a
+ * lookup that finds it reads one slot and the string once. A table is the program's own memory behind a number (its
+ * address): no value of the program is kept or changed.
+ *
+ * A table that is `own` is one thread's list of the strings another table lacks: its strings stand one after another with
+ * no padding, numbered in the order they came. */
+#include <string.h>
+#define STRS_NEW UINT32_C(0x80000000) /* (StringPlaces::NEW) */
+typedef struct {
+  uint64_t *slots; /* 0, or hash << 32 | (place or number) + 1 */
+  size_t cap, n;
+  unsigned char *data;
+  size_t size, room;
+  uint32_t *starts; /* own: where each string starts */
+  size_t starts_room;
+  long align, unit;
+  int constants, own;
+} Strs;
+
+static uint32_t strs_hash(const unsigned char *p, size_t n) {
+  uint64_t c = UINT64_C(0x9E3779B97F4A7C15) ^ n, w;
+  for (; n >= 8; p += 8, n -= 8) {
+    memcpy(&w, p, 8);
+    c = (c ^ w) * UINT64_C(0xff51afd7ed558ccd);
+    c ^= c >> 29;
+  }
+  if (n > 0) {
+    w = 0;
+    memcpy(&w, p, n);
+    c = (c ^ w) * UINT64_C(0xff51afd7ed558ccd);
+  }
+  c ^= c >> 32;
+  c *= UINT64_C(0xc4ceb9fe1a85ec53);
+  return (uint32_t)(c >> 32);
+}
+
+/* the end of the string at p + at (its terminator included), or 0 when it has none before n */
+static size_t strs_end(const Strs *t, const unsigned char *p, size_t at, size_t n) {
+  const size_t u = (size_t)t->unit;
+  if (t->constants) return at + u <= n ? at + u : 0;
+  if (u == 1) {
+    const unsigned char *z = memchr(p + at, 0, n - at);
+    return z ? (size_t)(z - p) + 1 : 0;
+  }
+  for (; at + u <= n; at += u) {
+    size_t i;
+    for (i = 0; i < u && p[at + i] == 0; i++) {}
+    if (i == u) return at + u;
+  }
+  return 0;
+}
+
+static size_t strs_at(const Strs *t, uint64_t slot) {
+  const size_t v = (size_t)(uint32_t)slot - 1;
+  return t->own ? t->starts[v] : v;
+}
+
+/* the place (or number) of the string, or -1 */
+static long strs_find(const Strs *t, const unsigned char *p, size_t n, uint32_t h) {
+  size_t i;
+  if (t->cap == 0) return -1;
+  for (i = h & (t->cap - 1); t->slots[i] != 0; i = (i + 1) & (t->cap - 1)) {
+    if ((uint32_t)(t->slots[i] >> 32) == h) {
+      const size_t at = strs_at(t, t->slots[i]);
+      if (at + n <= t->size && memcmp(t->data + at, p, n) == 0) return (long)(uint32_t)t->slots[i] - 1;
+    }
+  }
+  return -1;
+}
+
+static int strs_grow(Strs *t) {
+  const size_t cap = t->cap ? 2 * t->cap : 1024;
+  uint64_t *slots = calloc(cap, sizeof *slots);
+  size_t i, k;
+  if (slots == NULL) return 0;
+  for (k = 0; k < t->cap; k++) {
+    if (t->slots[k] == 0) continue;
+    for (i = (size_t)(t->slots[k] >> 32) & (cap - 1); slots[i] != 0; i = (i + 1) & (cap - 1)) {}
+    slots[i] = t->slots[k];
+  }
+  free(t->slots);
+  t->slots = slots;
+  t->cap = cap;
+  return 1;
+}
+
+/* puts the string, which the table lacks, at its end; its place (or number), or -1 */
+static long strs_put(Strs *t, const unsigned char *p, size_t n, uint32_t h) {
+  size_t to = t->size, i, v;
+  if (!t->own) to = (to + (size_t)t->align - 1) / (size_t)t->align * (size_t)t->align;
+  if (to + n > t->room) {
+    size_t room = t->room ? t->room : 1 << 16;
+    unsigned char *data;
+    while (room < to + n) room *= 2;
+    if ((data = realloc(t->data, room)) == NULL) return -1;
+    t->data = data;
+    t->room = room;
+  }
+  if (to + n >= STRS_NEW || 2 * (t->n + 1) > t->cap) {
+    if (to + n >= STRS_NEW || !strs_grow(t)) return -1;
+  }
+  memset(t->data + t->size, 0, to - t->size);
+  memcpy(t->data + to, p, n);
+  t->size = to + n;
+  v = to;
+  if (t->own) {
+    if (t->n == t->starts_room) {
+      const size_t room = t->starts_room ? 2 * t->starts_room : 1024;
+      uint32_t *starts = realloc(t->starts, room * sizeof *starts);
+      if (starts == NULL) return -1;
+      t->starts = starts;
+      t->starts_room = room;
+    }
+    t->starts[t->n] = (uint32_t)to;
+    v = t->n;
+  }
+  for (i = h & (t->cap - 1); t->slots[i] != 0; i = (i + 1) & (t->cap - 1)) {}
+  t->slots[i] = (uint64_t)h << 32 | (uint64_t)(v + 1);
+  t->n++;
+  return (long)v;
+}
+
+static Strs *strs_of(const MV *v) {
+  int64_t a;
+  return mrbbc_int_read(v, &a) && a != 0 ? (Strs *)(uintptr_t)a : NULL;
+}
+
+static void strs_free(Strs *t) {
+  free(t->slots);
+  free(t->data);
+  free(t->starts);
+  free(t);
+}
+
+/* A new table: strings of `unit` bytes a character (or constants of that size) put at multiples of `align` */
+int nfcx_modfn_nfld_strs_new(MV *ret, MV *align, MV *unit, MV *constants, MV *own) {
+  int64_t a, u, c, o;
+  Strs *t;
+  if (!mrbbc_int_read(align, &a) || !mrbbc_int_read(unit, &u) || !mrbbc_int_read(constants, &c) || !mrbbc_int_read(own, &o)) return 0;
+  if (a < 1 || u < 1 || (t = calloc(1, sizeof *t)) == NULL) return 0;
+  t->align = (long)a;
+  t->unit = (long)u;
+  t->constants = c != 0;
+  t->own = o != 0;
+  mrbbc_int_new(ret, (long long)(uintptr_t)t);
+  return 1;
+}
+
+/* For each string of data[from...to] a word of 32 bits: its place in `table`, where it is put when it is not there; with
+ * `others` (an own table), its number there and STRS_NEW instead, and `table` is only read. */
+static int strs_words(MV *ret, Strs *t, Strs *others, const MV *data, const MV *from, const MV *to) {
+  const char *s;
+  long size;
+  int64_t a, b;
+  const unsigned char *p;
+  size_t n, at = 0, count = 0, room = 1024;
+  uint32_t *words;
+  if (t == NULL || !mrbbc_str_view(data, &s, &size) || !mrbbc_int_read(from, &a) || !mrbbc_int_read(to, &b)) return 0;
+  if (a < 0 || b < a || b > size) return 0;
+  p = (const unsigned char *)s + a;
+  n = (size_t)(b - a);
+  if ((words = malloc(room * sizeof *words)) == NULL) return 0;
+  while (at < n) {
+    const size_t stop = strs_end(t, p, at, n);
+    uint32_t h;
+    long v;
+    if (stop == 0) break;
+    h = strs_hash(p + at, stop - at);
+    v = strs_find(t, p + at, stop - at, h);
+    if (v < 0 && others != NULL) {
+      v = strs_find(others, p + at, stop - at, h);
+      if (v < 0) v = strs_put(others, p + at, stop - at, h);
+      if (v >= 0) v += (long)STRS_NEW;
+    } else if (v < 0) {
+      v = strs_put(t, p + at, stop - at, h);
+    }
+    if (v < 0) break;
+    if (count == room) {
+      uint32_t *more = realloc(words, 2 * room * sizeof *words);
+      if (more == NULL) break;
+      words = more;
+      room *= 2;
+    }
+    words[count++] = (uint32_t)v; /* (the hosts of a native build are little-endian) */
+    at = stop;
+  }
+  if (at < n) {
+    free(words);
+    return 0;
+  }
+  mrbbc_str_new(ret, (const char *)words, (long)(count * sizeof *words));
+  free(words);
+  return 1;
+}
+
+int nfcx_modfn_nfld_strs_add(MV *ret, MV *table, MV *data, MV *from, MV *to) {
+  return strs_words(ret, strs_of(table), NULL, data, from, to);
+}
+
+int nfcx_modfn_nfld_strs_find(MV *ret, MV *table, MV *others, MV *data, MV *from, MV *to) {
+  Strs *o = strs_of(others);
+  return o != NULL && o->own && strs_words(ret, strs_of(table), o, data, from, to);
+}
+
+/* The table's bytes: the merged section, or an own table's strings in their order. The table is no more. */
+int nfcx_modfn_nfld_strs_take(MV *ret, MV *table) {
+  Strs *t = strs_of(table);
+  if (t == NULL) return 0;
+  mrbbc_str_new(ret, t->size ? (const char *)t->data : "", (long)t->size);
+  strs_free(t);
+  return 1;
+}
