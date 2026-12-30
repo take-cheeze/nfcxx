@@ -6121,11 +6121,34 @@ static const MDef *super_def_cached(const MV *self, MClass *owner, int kind, con
 #define super_def_cached super_def
 #endif
 
+#if !MRBBC_SMALL_SYMBOLS
+typedef struct { const MClass *cls, *owner; unsigned long epoch; long argc, kw; int tag; char name[28]; } CoreSuperMemo;
+static RT_TLS CoreSuperMemo core_super_memo[256];
+#endif
 static int super_lookup(const MV *self, MClass *owner, int kind, const char *name, long argc, long kw) {
   MDef buf;
   const MDef *d;
+#if !MRBBC_SMALL_SYMBOLS
+  CoreSuperMemo *memo = NULL;
+  const MClass *memo_cls = NULL;
+#endif
   super_builtin_name = NULL;
   super_core = 0;
+#if !MRBBC_SMALL_SYMBOLS
+  /* CORE_SUPER_MEMO: a super that ended at the core class's builtin (CORE_SUPER below) for this class, owner, name and
+   * argument count, in this method epoch: the same again, without the lookup and the name tests in between (`super(key)` in
+   * the [] of a program's subclass of Hash was a third of that call in the Discourse world). */
+  if (name != NULL && kind == OWNER_INSTANCE && (tag_of(self) == MRBBC_HASH || tag_of(self) == MRBBC_ARY || tag_of(self) == MRBBC_STR)) {
+    memo_cls = class_of_value(self);
+    memo = &core_super_memo[lookup_slot(memo_cls, (const char *)owner + name_start(name) * 16, 256)];
+    if (memo->cls == memo_cls && memo->owner == owner && memo->epoch == meth_epoch && memo->tag == tag_of(self) &&
+        memo->argc == argc && memo->kw == kw && strcmp(memo->name, name) == 0) {
+      super_builtin_name = name;
+      super_core = 1;
+      return -1;
+    }
+  }
+#endif
   d = super_def_cached(self, owner, kind, name, &buf);
   if (d != NULL) return check_arity(d, argc, kw);
   if (tag_of(self) == MRBBC_OBJ && (obj_of(self)->cls->is_data || obj_of(self)->cls->is_struct) && kind == OWNER_INSTANCE &&
@@ -6254,6 +6277,17 @@ static int super_lookup(const MV *self, MClass *owner, int kind, const char *nam
    * the program prepends to it */
   if (kind == OWNER_INSTANCE && tag_of(self) != MRBBC_OBJ && tag_of(self) != MRBBC_CLS && strcmp(name, "initialize") != 0 &&
       (value_core(self) != NULL || (owner != NULL && owner->is_module)) && !core_lacks(self, name)) {
+#if !MRBBC_SMALL_SYMBOLS
+    if (memo != NULL && strlen(name) < sizeof memo->name && !mrbbc_unwinding()) {
+      memo->cls = memo_cls;
+      memo->owner = owner;
+      memo->epoch = meth_epoch;
+      memo->tag = tag_of(self);
+      memo->argc = argc;
+      memo->kw = kw;
+      strcpy(memo->name, name);
+    }
+#endif
     super_builtin_name = name;
     super_core = 1;
     return -1;
@@ -35249,7 +35283,9 @@ void mrbbc_hash_delete_blk(MV *dst, const MV *recv, const MV *key, const MV *blk
   k = hash_index(h, key);
   if (k >= 0) {
     MV out = h->vals[k];
-    hash_dirty(h);
+    /* (the index stays, as for delete(key): `cache.delete(key) { }` then a set, an LRU's touch, rebuilt it for every key) */
+    if (h == env_hash) hash_dirty(h);
+    else hash_index_remove(h, k);
     memmove(&h->keys[k], &h->keys[k + 1], (size_t)(h->len - k - 1) * sizeof(MV));
     memmove(&h->vals[k], &h->vals[k + 1], (size_t)(h->len - k - 1) * sizeof(MV));
     h->len--;
@@ -56188,7 +56224,7 @@ static int set_drop(const MV *set, const MV *v) {
   MHash *h = set_table(set);
   long k = hash_index(h, v);
   if (k < 0) return 0;
-  hash_dirty(h);
+  hash_index_remove(h, k);
   memmove(&h->keys[k], &h->keys[k + 1], (size_t)(h->len - k - 1) * sizeof(MV));
   memmove(&h->vals[k], &h->vals[k + 1], (size_t)(h->len - k - 1) * sizeof(MV));
   h->len--;
