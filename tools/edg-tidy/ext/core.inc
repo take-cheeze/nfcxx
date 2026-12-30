@@ -646,6 +646,13 @@ static a_boolean core_one_bit(an_expr_node_ptr e) {
   return FALSE;
 }
 
+/* The arithmetic of `size + flag` is in `size`'s type as written, which the
+   conversion of `flag` does not carry. */
+static std::unordered_map<an_expr_node_ptr, a_type_ptr> &core_operand_sugar() {
+  static std::unordered_map<an_expr_node_ptr, a_type_ptr> types;
+  return types;
+}
+
 static void core_implicit_bool(an_expr_node_ptr e) {
   if (e->kind == enk_condition && e->variant.condition != NULL) {
     /* `if (T v = x)` */
@@ -667,6 +674,14 @@ static void core_implicit_bool(an_expr_node_ptr e) {
       /* A converted literal is folded, and keeps what it was folded from. */
       if (side->kind == enk_constant && side->variant.constant.ptr->expr != NULL) {
         core_bool_skip.insert(side->variant.constant.ptr->expr);
+      }
+    }
+  }
+  if (a->next != NULL && a->next->next == NULL) {
+    for (an_expr_node_ptr side : {a, a->next}) {
+      if (side->type == NULL || side->kind != enk_operation || !side->compiler_generated) continue;
+      if (a_type_ptr sugar = tidy_operand_sugar(side == a ? a->next : a, side->type, 0)) {
+        core_operand_sugar()[side] = sugar;
       }
     }
   }
@@ -727,9 +742,13 @@ static void core_implicit_bool(an_expr_node_ptr e) {
     if (i >= start + back && g_text[i - back] == '(') pos.column -= (a_column_number)back;
   }
   std::string msg = "implicit conversion ";
-  msg += to_bool ? tidy_quoted_type(a->type) + " -> 'bool'" : "'bool' -> " + tidy_quoted_type(e->type);
+  const auto named = core_operand_sugar().find(e);
+  msg += to_bool ? tidy_quoted_type(a->type) + " -> 'bool'"
+                 : "'bool' -> " + tidy_quoted_type(named != core_operand_sugar().end() ? named->second : e->type);
+  /* The fix has to know a conditional that is converted as a whole. */
+  const a_boolean whole = !a->is_parenthesized && a->kind == enk_operation && a->variant.operation.kind == eok_question;
   tidy_report(&pos, "readability-implicit-bool-conversion", msg.c_str(),
-              a->is_parenthesized ? "(" : NULL);
+              a->is_parenthesized ? "(" : whole ? "?" : NULL);
 }
 
 /* `const int *` and `int *` differ in qualifiers only. */

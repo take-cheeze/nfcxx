@@ -1292,6 +1292,7 @@ static std::string tidy_type_str(a_type_ptr t, a_boolean desugar, a_boolean *sug
 }
 
 /* "'T'" or "'T' (aka 'U')". */
+static a_type_ptr tidy_operand_sugar(an_expr_node_ptr e, a_type_ptr t, int depth);
 static std::string tidy_quoted_type(a_type_ptr t) {
   a_boolean sugared = FALSE;
   std::string s = "'" + tidy_type_str(t, FALSE, &sugared) + "'";
@@ -4853,6 +4854,61 @@ static void tidy_check_routine(a_routine_ptr rout, a_type_ptr owner) {
   }
 }
 
+/* The typedef name that arithmetic of type `t` took from one of its operands:
+   the front end gives the result the canonical type. */
+static a_type_ptr tidy_operand_sugar(an_expr_node_ptr e, a_type_ptr t, int depth) {
+  e = e != NULL ? tidy_as_written(e) : NULL;
+  if (e == NULL || e->type == NULL || depth > 6 || skip_typerefs(e->type) != skip_typerefs(t)) return NULL;
+  for (a_type_ptr named = e->type; named->kind == tk_typeref; named = named->variant.typeref.type) {
+    const char *name = tidy_name(&named->source_corresp);
+    const size_t n = name != NULL ? strlen(name) : 0;
+    if (n > 2 && strcmp(name + n - 2, "_t") == 0) return named;
+  }
+  if (e->kind != enk_operation) return NULL;
+  const an_expr_operator_kind k = e->variant.operation.kind;
+  an_expr_node_ptr o = e->variant.operation.operands;
+  if (k == eok_question && o != NULL) o = o->next;
+  else if (k != eok_add && k != eok_subtract && k != eok_multiply && k != eok_divide && k != eok_remainder &&
+           k != eok_and && k != eok_or && k != eok_xor && k != eok_parens) {
+    return NULL;
+  }
+  for (; o != NULL; o = o->next) {
+    if (a_type_ptr found = tidy_operand_sugar(o, t, depth + 1)) return found;
+  }
+  return NULL;
+}
+
+static an_expr_node_ptr tidy_first_returned(a_statement_ptr s, int depth) {
+  for (; s != NULL && depth < 12; s = s->next) {
+    an_expr_node_ptr found = NULL;
+    switch (s->kind) {
+      case stmk_return:
+        return s->expr;
+      case stmk_block:
+        found = tidy_first_returned(s->variant.block.statements, depth + 1);
+        break;
+      case stmk_if:
+        found = tidy_first_returned(s->variant.if_stmt.then_statement, depth + 1);
+        if (found == NULL) found = tidy_first_returned(s->variant.if_stmt.else_statement, depth + 1);
+        break;
+      case stmk_for:
+        found = tidy_first_returned(s->variant.for_loop.statement, depth + 1);
+        break;
+      case stmk_range_based_for:
+        found = tidy_first_returned(s->variant.range_based_for_loop.statement, depth + 1);
+        break;
+      case stmk_while:
+      case stmk_end_test_while:
+        found = tidy_first_returned(s->variant.loop_statement, depth + 1);
+        break;
+      default:
+        break;
+    }
+    if (found != NULL) return found;
+  }
+  return NULL;
+}
+
 /* A lambda's body gets the same checks as a function's. */
 static void tidy_check_lambda(a_type_ptr closure) {
   a_class_type_supplement_ptr supp = class_type_supp(closure);
@@ -4874,6 +4930,11 @@ static void tidy_check_lambda(a_type_ptr closure) {
   a_type_ptr rt = skip_typerefs(r->type)->variant.routine.return_type;
   a_boolean sugared = FALSE;
   std::string written = rt != NULL ? tidy_type_str(rt, FALSE, &sugared) : std::string();
+  /* Deduction loses the `_t` name the returned value was declared with. */
+  if (rt != NULL && rt->kind == tk_integer && fscope->assoc_block != NULL) {
+    an_expr_node_ptr value = tidy_first_returned(fscope->assoc_block, 0);
+    if (a_type_ptr sugar = tidy_operand_sugar(value, rt, 0)) written = tidy_type_str(sugar, FALSE, NULL);
+  }
   /* A container's member typedef means nothing outside the container. */
   for (const char *member : {"value_type", "mapped_type", "key_type", "element_type", "reference", "const_reference"}) {
     if (written.find(member) != std::string::npos) written = tidy_type_str(rt, TRUE, NULL);

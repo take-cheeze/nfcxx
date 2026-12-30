@@ -889,6 +889,8 @@ void implicit_bool(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
     if (e == npos) return;
     bool compound = !s.word(i) && !s.is(i, "(") && s.t[i].kind != EDG_TOK_NUMBER;
     compound |= s.is(e, "++") || s.is(e, "--");
+    if (s.is(i, "::")) compound = false;
+    compound |= s.is(i, "(") && (s.known_cast(i) || s.cast_at(i));
     /* The operand is the whole of an arithmetic or assignment expression that starts here. */
     const std::string prior = i > 0 ? s.text(i - 1) : std::string();
     const int before = Source::precedence(prior);
@@ -906,6 +908,11 @@ void implicit_bool(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
     }
     bool compared = false;
     for (size_t j = i; question != npos && j < question; ++j) {
+      if (s.is(j, "[")) { /* what an index compares is not the value */
+        j = s.close(j);
+        if (j == npos) break;
+        continue;
+      }
       /* `static_cast<T>`: no comparison. */
       if (s.is(j, "<") && s.angle(j) != npos && s.angle(j) < question) {
         j = s.angle(j);
@@ -915,6 +922,7 @@ void implicit_bool(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
       compared |= level == 5 || level == 6;
     }
     /* `p && x == y ? a : b`: `p` is the operand of the `&&`, not the value. */
+    if (d.hint == "?" && !negated && whole != npos) compared = true; /* the conditional itself */
     if (!negated && compared && !s.is(e + 1, "&&") && !s.is(e + 1, "||")) {
       e = whole;
       compound = true;
@@ -942,7 +950,13 @@ void implicit_bool(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
     else if (from == "long double") zero = "0.0l";
     else if (unsigned_type(from) || !signed_type(from)) zero = "0u";
     const size_t outer = negated ? i - 1 : i;
-    const bool wrap = operator_before(s, outer) || operator_after(s, e + 1);
+    const std::string lead_in = outer > 0 ? s.text(outer - 1) : std::string();
+    bool arm = false; /* the last arm of a conditional */
+    for (size_t j = outer; lead_in == ":" && !arm && j-- > 0 && !s.is(j, ";") && !s.is(j, "{") && !s.is(j, "}");) {
+      arm = s.is(j, "?");
+    }
+    const bool updates = assignment_at(s, outer - 1) && lead_in != "=";
+    const bool wrap = arm || (!updates && operator_before(s, outer)) || operator_after(s, e + 1);
     std::string open = wrap ? "(" : "", close = wrap ? ")" : "";
     if (compound) {
       open += "(";
