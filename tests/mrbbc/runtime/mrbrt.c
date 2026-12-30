@@ -57632,6 +57632,7 @@ struct MrbbcWorker {
   size_t rem_n;
   MV *registered;
   size_t registered_n;
+  void *stack; /* (worker_stack_take's, or NULL for one that pthread_create made) */
 };
 int mrbbc_workers_available(void) { return 1; }
 #ifndef MRBBC_WORKER_STACK
@@ -57639,6 +57640,64 @@ int mrbbc_workers_available(void) { return 1; }
 #endif
 #define WORKER_STACK ((size_t)MRBBC_WORKER_STACK)
 #define WORKER_STATE ((size_t)8 << 20)
+
+/* A worker's stack is kept after its join and given to the next worker. pthread_create clears the thread's own state at
+ * the top of every stack it is given, megabytes in a large program; on a new mapping each page of that is a fault (1.3 ms a
+ * worker for the 3.3 MB of scripts/nfld.rb, in the starting thread), on a kept one it is only a memset. The C library keeps
+ * stacks it made too, but few of this size (glibc: 40 MB of them). Below each is a page that faults, as below one of the
+ * library's. The pages a worker's calls touched stay with the stack. */
+#include <sys/mman.h>
+#include <unistd.h>
+#ifndef MRBBC_WORKER_STACKS_KEPT
+#define MRBBC_WORKER_STACKS_KEPT 64
+#endif
+static pthread_mutex_t worker_stacks_lock = PTHREAD_MUTEX_INITIALIZER;
+static void *worker_stacks[MRBBC_WORKER_STACKS_KEPT > 0 ? MRBBC_WORKER_STACKS_KEPT : 1];
+static int worker_nstacks = 0;
+static size_t worker_guard(void) {
+  const long page = sysconf(_SC_PAGESIZE);
+  return page > 0 ? (size_t)page : 4096;
+}
+/* the mapping of a stack (its guard page first), or NULL when there is none to be had */
+static void *worker_stack_take(void) {
+  void *m = NULL;
+  if (MRBBC_WORKER_STACKS_KEPT <= 0) return NULL;
+  pthread_mutex_lock(&worker_stacks_lock);
+  if (worker_nstacks > 0) m = worker_stacks[--worker_nstacks];
+  pthread_mutex_unlock(&worker_stacks_lock);
+  if (m != NULL) return m;
+  {
+    int flags = MAP_PRIVATE;
+#if defined(MAP_ANONYMOUS)
+    flags |= MAP_ANONYMOUS;
+#elif defined(MAP_ANON)
+    flags |= MAP_ANON;
+#else
+    return NULL;
+#endif
+#ifdef MAP_STACK
+    flags |= MAP_STACK;
+#endif
+    m = mmap(NULL, worker_guard() + WORKER_STACK + WORKER_STATE, PROT_READ | PROT_WRITE, flags, -1, 0);
+    if (m == MAP_FAILED) return NULL;
+    if (mprotect(m, worker_guard(), PROT_NONE) != 0) {
+      (void)munmap(m, worker_guard() + WORKER_STACK + WORKER_STATE);
+      return NULL;
+    }
+    return m;
+  }
+}
+/* (after the join of the thread that ran on it, or when none was started) */
+static void worker_stack_give(void *m) {
+  if (m == NULL) return;
+  pthread_mutex_lock(&worker_stacks_lock);
+  if (worker_nstacks < MRBBC_WORKER_STACKS_KEPT) {
+    worker_stacks[worker_nstacks++] = m;
+    m = NULL;
+  }
+  pthread_mutex_unlock(&worker_stacks_lock);
+  if (m != NULL) (void)munmap(m, worker_guard() + WORKER_STACK + WORKER_STATE);
+}
 
 typedef struct WorkerCall { MrbbcWorker *w; } WorkerCall;
 static void worker_body(void *data) {
@@ -57706,18 +57765,24 @@ MrbbcWorker *mrbbc_worker_start(MrbbcWorkerFn fn, void *data) {
   }
   workers_live++;
   /* The thread's own copy of the runtime's state (RT_TLS, and the lowered code's cells: megabytes in a large program) is cut
-   * from its stack's memory, so the stack is asked for by size: WORKER_STACK for the program, on top of room for that state.
-   * Untouched pages cost nothing. */
+   * from its stack's memory, so the stack has WORKER_STACK for the program, on top of room for that state. Untouched pages
+   * cost nothing. The stack is one that an earlier worker left, where there is one (worker_stack_take). */
   {
     pthread_attr_t attr;
     int rc;
     pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, WORKER_STACK + WORKER_STATE);
+    w->stack = worker_stack_take();
+    if (w->stack == NULL || pthread_attr_setstack(&attr, (char *)w->stack + worker_guard(), WORKER_STACK + WORKER_STATE) != 0) {
+      worker_stack_give(w->stack);
+      w->stack = NULL;
+      pthread_attr_setstacksize(&attr, WORKER_STACK + WORKER_STATE);
+    }
     rc = pthread_create(&w->thread, &attr, worker_main, w);
     pthread_attr_destroy(&attr);
     if (rc == 0) return w;
   }
   {
+    worker_stack_give(w->stack);
     workers_live--;
     free(w);
     mrbbc_raise("ThreadError", "can't create a worker thread");
@@ -57783,6 +57848,7 @@ static void worker_adopt(MrbbcWorker *w) {
 int mrbbc_worker_join(MrbbcWorker *w, MV *ret, MrbbcCallError *error) {
   int ok;
   pthread_join(w->thread, NULL);
+  worker_stack_give(w->stack); /* (the thread has left it) */
   workers_live--;
   /* (rooted before anything allocates: the registered values below can grow a table, which collects nothing while it does) */
   gc_busy++;

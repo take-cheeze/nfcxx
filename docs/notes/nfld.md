@@ -384,9 +384,20 @@ another system, `PARALLEL_MAP_FORK=1`). A thread's block may write only what it 
 - RISC-V: each object is relaxed on a thread (`riscv_relax_objects`). An object's part writes its own bytes, sections and local
   symbols, and reads of the others only the sections' addresses and the global symbols, which move after all the parts. Processes
   could not do this: what they change stays theirs.
+- RISC-V: the scan of the relocations (`scan`) is split in two. Threads find, object by object, the relocations that may need
+  something beside their own word (`scan_places`: a symbol of another module, a GOT or PLT entry, an error), which writes only
+  the object's local symbols; the first thread then does what those need, in the order of the files, so the GOT and the PLT
+  are laid out as before. Its objects have several relocations an instruction, nearly all of them branches, `%pcrel_lo`s and
+  marks for relaxing against symbols of the program itself (`riscv_quiet`): the scan of a static C++ link went from 62 ms to
+  40 ms. x86-64 and AArch64 keep the single pass (`scan_object`): theirs takes 6 ms for a debug link, and 12 ms with threads.
 - The shards of a compressed debug section and the pieces of a debug file's CRC go to threads as they went to processes.
 - The output is still written by processes (`write_with_others`): a slice's relocations are applied by code that keeps notes
   in the linker's objects (an error's list, a section's unpacked strings), which processes may and threads may not.
+
+A slice's cost counts a RISC-V relocation as 240 bytes, four times x86-64's (`RISCV_RELOCATION_COST`): they are applied
+one by one from an Array of the table's words. With the lower cost a static C++ program of 2.5 MB was two slices' worth, so two
+of four processors wrote it; with all four the write went from 71 ms to 50 ms. (The build ID hashes the slices' digests, so it
+is another one for the same program than before; it does not depend on the number of jobs.)
 
 The output is the same with threads, with processes and with one of either (20 links of each of seven kinds, against the
 processes' output). The C functions of scripts/nfld-codec.c find the system's zlib and zstd with `pthread_once`: without it a thread
@@ -414,6 +425,15 @@ A megabyte of mergeable strings or more (a debug link's `.debug_str`) is merged 
   read went from 32 ms to 37 ms for 46 objects. Most of the parse is new memory (the symbol table's words), and threads of one
   process take turns at the kernel for pages.
 - Making the files' own symbols before the scan: no gain for RISC-V, slower for a debug link.
+- The keys of `--icf` (each candidate's bytes, relocations and unwind records) by threads: 88 ms to 70 ms for one large object
+  split into runs of candidates, 12 ms to 18 ms for 46 objects, and the keys then have to name symbols and sections by
+  numbers that do not depend on the thread. Not kept.
+- Splitting each object's `.eh_frame` for `--gc-sections` on threads: 7 ms became 9 ms or more.
+- A stage of a few milliseconds loses to the threads' start. A thread begins with its own empty caches of method lookups, so
+  its first calls all take the slow path, and the runtime clears the thread's copy of its state (3.3 MB for nfld) before it
+  runs. The runtime keeps the stacks of joined workers for the next ones (`worker_stack_take` in mrbrt.c), which saves the
+  page faults of that clearing from the second round on: 8.5 ms to 5.3 ms of thread creation in a debug link with
+  `--gc-sections`.
 
 `--perf` prints the time of each stage on stderr.
 

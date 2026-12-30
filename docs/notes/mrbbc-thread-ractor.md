@@ -52,8 +52,10 @@ ThreadRactor that needs them, or the ThreadRactor's first use raises.
   the caches off, `--no-rt-direct --no-ic`, which also works). The cells that hold a value of the program (a literal's String
   or Float, a constant's slot) stay the process's, and are not filled while a ThreadRactor runs.
 - An object a ThreadRactor did not make is not protected from its writes: sharing an unfrozen object is a data race.
-- A thread's state is about 15 MB of address space, cut from its stack's mapping; a worker's stack is asked for by size
-  (`MRBBC_WORKER_STACK`, 16 MiB for the program).
+- A thread's state is cut from its stack's mapping, which has 8 MiB of room for it on top of the program's stack
+  (`MRBBC_WORKER_STACK`, 16 MiB). The stack of a joined worker is kept for the next one, up to `MRBBC_WORKER_STACKS_KEPT` of them
+  (64; 0 leaves every stack to the C library): the C library clears the thread's state at each start, and on a new mapping
+  every page of that is a fault. Each kept stack has a guard page below it.
 
 ## C level
 

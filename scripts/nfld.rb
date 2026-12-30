@@ -2820,28 +2820,99 @@ module Nfld
 
     # What each relocation needs beside its own word.
     def scan
-      @objects.each do |obj|
-        obj.sections.each do |s|
-          next if s.nil? || s.out.nil? || s.rela.nil? || s.flags & SHF_ALLOC == 0
-          rels = relocations(s)
-          i = 1
-          n = rels.size
-          while i < n
+      places = scan_objects
+      return @objects.each { |obj| scan_object(obj) } if places.nil?
+      @objects.each_with_index do |obj, n|
+        found = places[n]
+        raise found if found.is_a?(StandardError)
+        s = nil
+        rels = nil
+        after = -1 # the relocation that goes with the one before it (scan_one)
+        k = 0
+        while k < found.size
+          i = found[k + 1]
+          if i < 0 # (the section of those that follow)
+            s = obj.sections[found[k]]
+            rels = relocations(s)
+            after = -1
+          elsif i != after
             info = rels[i]
             type = info & 0xffffffff
             sym = obj.symbol(info >> 32)
-            gone = false
-            if type == 4 && sym.plt >= 0 # (one more call of a library's function)
-              i += 3
-              next
-            end
-            if type > 8 || (@pic && type == (@riscv ? 2 : 1)) || sym.type == STT_IFUNC || sym.kind < WEAK || (@shared && !sym.name.nil?)
-              gone = scan_one(obj, s, rels[i - 1], type, sym, rels[i + 1])
-            end
-            i += gone ? 6 : 3
+            # (type 4 with a PLT entry: one more call of a library's function)
+            after = i + 3 if !(type == 4 && sym.plt >= 0) && scan_one(obj, s, rels[i - 1], type, sym, rels[i + 1])
           end
+          k += 2
         end
       end
+    end
+
+    # One object's relocations in one pass: what scan does with scan_places' list
+    def scan_object(obj)
+      obj.sections.each do |s|
+        next if s.nil? || s.out.nil? || s.rela.nil? || s.flags & SHF_ALLOC == 0
+        rels = relocations(s)
+        i = 1
+        n = rels.size
+        while i < n
+          info = rels[i]
+          type = info & 0xffffffff
+          sym = obj.symbol(info >> 32)
+          gone = false
+          if type == 4 && sym.plt >= 0 # (one more call of a library's function)
+            i += 3
+            next
+          end
+          if type > 8 || (@pic && type == (@riscv ? 2 : 1)) || sym.type == STT_IFUNC || sym.kind < WEAK || (@shared && !sym.name.nil?)
+            gone = scan_one(obj, s, rels[i - 1], type, sym, rels[i + 1])
+          end
+          i += gone ? 6 : 3
+        end
+      end
+    end
+
+    SCAN_APART = 16 # (objects from which several threads pay for themselves)
+
+    # By object: scan_places, or the error that it raised; nil when the objects are better scanned one after the other.
+    # Nearly every relocation needs nothing, and finding that out reads of the other files only what nothing writes meanwhile
+    # (the global symbols) and writes only the object's own local symbols, so the objects are dealt out to threads where the
+    # runtime has them (ParallelMap.threads?). Only for RISC-V, whose objects have several relocations an instruction
+    # (62 ms to 38 for a program of 3 MB); x86-64's are scanned in 6 ms, less than the threads take to start.
+    def scan_objects
+      jobs = [@o.jobs || Nfld.processors, @objects.size].min
+      return nil if !@riscv || jobs < 2 || @objects.size < SCAN_APART || !ParallelMap.threads?
+      ParallelMap.map(@objects, jobs) { |obj| scan_places(obj) }
+    end
+
+    # The relocations of obj that may need something beside their own word: [a section's number, -1] and then, for each of
+    # them, [the section's number, where the relocation's symbol and type are in relocations(section)].
+    def scan_places(obj)
+      found = []
+      quiet = riscv_quiet
+      obj.sections.each_with_index do |s, k|
+        next if s.nil? || s.out.nil? || s.rela.nil? || s.flags & SHF_ALLOC == 0
+        rels = relocations(s)
+        first = true
+        i = 1
+        n = rels.size
+        while i < n
+          info = rels[i]
+          type = info & 0xffffffff
+          sym = obj.symbol(info >> 32)
+          needs = type > 8 || (@pic && type == (@riscv ? 2 : 1)) || sym.type == STT_IFUNC || sym.kind < WEAK || (@shared && !sym.name.nil?)
+          # (RISC-V's types are nearly all above 8: those that need nothing of a symbol the program defines for itself)
+          needs = false if needs && quiet[type] && sym.kind >= WEAK && sym.type != STT_IFUNC && (!@shared || sym.name.nil?)
+          if needs
+            found << k << -1 if first
+            first = false
+            found << k << i
+          end
+          i += 3
+        end
+      end
+      found
+    rescue StandardError => e
+      e
     end
 
     # Gives true when the relocation after it goes too: a TLSGD or TLSLD sequence's call of __tls_get_addr.
@@ -3667,8 +3738,11 @@ module Nfld
       o.name.start_with?(".debug_") && o.size >= STREAM_LEAST && o.inputs.all? { |s| !s.obj.nil? || !s.sources.nil? || s.size == 0 }
     end
     RELOCATION_COST = 60 # (as many bytes)
+    # RISC-V's are applied one by one from an Array of the table's words (relocate_piece), not read in place: a program of
+    # 2.5 MB with 12 MB of them was written by two processes in 70 ms, and is by four in 45.
+    RISCV_RELOCATION_COST = 240
 
-    def cost(bytes, relocations) = bytes + relocations / 24 * RELOCATION_COST
+    def cost(bytes, relocations) = bytes + relocations / 24 * (@riscv ? RISCV_RELOCATION_COST : RELOCATION_COST)
 
     def slices(split)
       all = []
