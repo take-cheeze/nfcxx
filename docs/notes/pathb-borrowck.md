@@ -464,11 +464,32 @@ is derived from a loan of such a slot. Ranged pointers have these rules (a `cons
 - A read through one requires every byte of that range to be initialized, unmoved, and alive.
 - A write is a *weak update*. It must be allowed on every byte, and live loans over any part of the
   range conflict with it, but it initializes nothing. So `for (int &x : a) x = 0;` does not make
-  `a` initialized. Initializing an array element by element needs constant indices.
+  `a` initialized. Initializing an array element by element needs constant indices, or a counted
+  loop (below).
 - A pointer store through one, a borrow or reborrow from one, and a store into drop-obligated
   storage other than a C++ object are refused. A non-pointer store through one makes pointer values held in the range unknown.
 - At a CFG join, different offsets from one array base widen to that base's ranged pointer. A
   pointer advanced in a loop, such as the iterators of a range-based `for`, therefore converges.
+
+**Counted loops.** `for (int i = 0; i < N; i++) a[i] = ...;` fills the first `N` elements: where the loop's own test
+ends it, rounds 0 to `N-1` have all run and each stored its element, so those bytes are initialized on that exit
+(`counted_fill`, an `array-filled` node on the edge of the test's `break`; any other way out of the loop keeps the weak
+updates' state). The shape is read off the text, and each part of it is needed:
+
+- `(store T $i 0)` is the statement before the loop, the body starts with the test `i < N` (a constant `N`, `lt.s` or
+  `lt.u`, the else arm a `break`), and the step is `i = i + 1`. Nothing else in the function stores to `i` inside the loop
+  or takes its address, so `i` counts the rounds.
+- The store `a[i] = V` is a statement of the body itself (or of a block of it), and nothing before it in the body has a
+  `break`, `continue`, `goto` or label; the loop has no label or `goto` at all. So every round that reaches the step has
+  stored its element. A round that leaves by a `return`, a throw, or a `break` after the store does not take the test's
+  exit, and a loop with such a `break` of its own is not taken as one.
+- The loop names the array nowhere else (but for the end of its scope on a `return`), and the registers of the store's
+  address have no other use. The elements are scalars that are not pointers.
+
+Only bytes that are stored or not yet set become initialized: one that ended, was moved or dropped stays as it is.
+`members/fill_loop_ok.cpp` is accepted; the eleven `members/fill_loop_*.cpp` beside it are each one part missing (a
+`break`, a `continue` before the store, a store in an `if`, a shorter count, a changed counter, its address taken,
+another index, a start at 1, a step of 2, a `goto` into the body, a throw caught in the function) and stay `uninitialized`.
 
 A pointer loaded through a dynamic index from a local array of pointers is one of the pointers stored in the array: the
 union of every element's. Every element must hold a pointer the checker knows (one stored as a pointer and not made
@@ -1325,6 +1346,15 @@ each flag implied where it is nonzero, and the else arm each flag implied where 
 `if (stat(d, &st) != 0 || !S_ISDIR(st.st_mode)) return ...;` the struct is filled (`success/stat_or.cpp`). `fread(h, 1, n, f) == n && h[0] == 1` is checked, while the same read after `||`
 (`success/fread_or.cpp`) or with the result unused (`success/fread_unchecked.cpp`) is `uninitialized`. Any change to
 the snapshots' bytes drops them, as for a guard flag's object.
+
+A register also implies what its own value tests. In `stat(a, &x) == 0 && stat(b, &y) == 0 && ...` the second call runs
+in the then arm of the first test, and the `&&` register is set there to `(eq %R2 0)`, before anything tested it: that
+value is nonzero only where the second call succeeded, so the register implies its flag too (`success_implies_own`).
+The result of a `(success nonzero)` call is its own test, a register handed on keeps what it implied, and `(eq R 0)`
+(`!ok`) has the two sets the other way round: `if (a || b || !get(v, i)) return false;` leaves `i` written. A success
+call that has not run has not succeeded, so its flag starts at 0 and a path that never reaches the call joins as one
+where it failed. When a call runs again, its flag is taken out of every register's sets: what a register said of the
+earlier run says nothing of this one. Tests `success/stat_and_chain*.cpp`, `out_not_or*.cpp`, `stat_loop_again.cpp`.
 
 ### Out-parameters written on success
 
