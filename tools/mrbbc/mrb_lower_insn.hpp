@@ -4881,6 +4881,13 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     const char *what = kind == Kind::Main ? "the main program" : kind == Kind::Method ? "a method" : kind == Kind::Class ? "a class body" : "a block";
     refuse_or_record(fname, mname, std::string("refused: ") + what + (mname.empty() ? "" : " " + mname) + " has a catch table (" + std::to_string(irep.catches.size()) + " entries" + [&] { std::string d; for (const mrb::Catch &h : irep.catches) d += " [" + std::to_string(h.type) + " " + std::to_string(h.begin) + "-" + std::to_string(h.end) + " to " + std::to_string(h.target) + "]"; return d; }() + ")");
   }
+  // SYM_TO_PROC: the block of a `&:name` is lowered as the call of the method named, wherever it goes, so a program's own
+  // Symbol#to_proc (which the pinned mruby asks for that block) would be passed over: refused
+  if (kind == Kind::Method && mname == "to_proc") {
+    const auto lx = sh.lexical.find(&irep);
+    if (lx != sh.lexical.end() && (lx->second == "Symbol" || lx->second == "Object::Symbol"))
+      refuse_or_record(fname, mname, "refused: a program's Symbol#to_proc is not lowered yet (the block of a &:name calls the method named)");
+  }
   // the parameters of the body: a method or a block takes its required and optional ones (a block with two or more splats a
   // single array argument, see the prologue); a class body takes none and has no ENTER
   Params pr;
