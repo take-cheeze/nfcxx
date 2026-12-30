@@ -677,3 +677,7 @@
 (system-effects "_ZNKSt4spanI" "E7subspanEmm" (returns (into 0 0 (loaded 1 0))) (nothrow) (args init read value value))
 ; A span made of another span (of a mutable T, or of the same T) has its pointer.
 (system-effects "_ZNSt4spanIK" "EERKS_IT_XT0_EE" (returns (into 0 0 (loaded 1 0 exact))) (nothrow) (args init read))
+
+; --- Library contracts, tenth batch (docs/notes/pathb-borrowck.md, "Library contracts, tenth batch") ---
+; std::bitset's word of a bit (_Base_bitset<N>::_M_getword(pos) const, by value): a read of the bitset's own words.
+(system-effects "_ZNKSt12_Base_bitsetI" "E10_M_getwordEm" (returns) (nothrow) (args read value))

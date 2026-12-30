@@ -12322,6 +12322,8 @@ class SummaryInference
         end
         next unless desc && kind != 'sret'
         @layouts.loaded_pointers(ty).keys.sort.first(LOADED_CANDIDATES).each { |off| aliases << [i, ['loaded', off], readonly] }
+        # (a reference to a pointer, `T *&` or `T *const &`: the pointer it refers to)
+        aliases << [i, ['loaded', 0], readonly] if bh(unconst_type(ty)) == 'ptr' && unconst_type(ty).length == 2
       end
       nested_members(slots).each { |i, at, _pointee, _w| aliases << [i, ['loaded'] + at, readonly] } if @ptr_nested_pass
     elsif !(ret == 'void' || BorrowLayouts::PRIMITIVES.key?(ret))
@@ -12414,6 +12416,36 @@ class SummaryInference
           next unless j > k && desc2 && kind2 != 'readonly' && kind2 != 'byval' && kind2 != 'sret' && same_type?(ty, ty2)
           swap = offs.map { |o| [k, o, j, ['loaded', j.to_s, o.to_s]] } + offs.map { |o| [j, o, k, ['loaded', k.to_s, o.to_s]] }
           form = search_modes(f, name, ret, slots, nil, [], swap)
+          return form if form
+        end
+      end
+      # Pointers handed over by reference (`pair(T *const &, T *const &)`, `_Head_base(T *&)`, a constructor `H(N *&q) : p(q)`):
+      # each pointer member takes what the argument that refers to a pointer of its type held on entry, the members and
+      # those arguments in order, (into K OFF (loaded J 0)). And a swap of two pointers (`std::swap<char *>`).
+      slots.each_with_index do |(_r, ty, desc, kind), k|
+        next unless desc && kind != 'readonly' && kind != 'byval'
+        pointers = @layouts.loaded_pointers(ty).reject { |o, _p| @layouts.external_offsets(ty).include?(o) }
+        next if pointers.empty? || pointers.length > LOADED_CANDIDATES
+        taken = {}
+        items = pointers.sort.filter_map do |o, pointee|
+          j = slots.each_index.find do |i|
+            _r2, ty2, desc2, kind2 = slots[i]
+            i != k && !taken[i] && desc2 && kind2 != 'byval' && kind2 != 'sret' && bh(unconst_type(ty2)) == 'ptr' && unconst_type(ty2).length == 2 &&
+              same_type?(unconst_type(unconst_type(ty2)[1]), unconst_type(pointee))
+          end
+          next nil unless j
+          taken[j] = true
+          [k, o, j, ['loaded', j.to_s, '0']]
+        end
+        next if items.empty?
+        form = search_modes(f, name, ret, slots, nil, [], items)
+        return form if form
+      end
+      slots.each_with_index do |(_r, ty, desc, kind), k|
+        next unless desc && kind != 'readonly' && kind != 'byval' && kind != 'sret' && bh(unconst_type(ty)) == 'ptr'
+        slots.each_with_index do |(_r2, ty2, desc2, kind2), j|
+          next unless j > k && desc2 && kind2 != 'readonly' && kind2 != 'byval' && kind2 != 'sret' && same_type?(unconst_type(ty), unconst_type(ty2))
+          form = search_modes(f, name, ret, slots, nil, [], [[k, 0, j, ['loaded', j.to_s, '0']], [j, 0, k, ['loaded', k.to_s, '0']]])
           return form if form
         end
       end

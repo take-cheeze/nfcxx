@@ -2476,6 +2476,22 @@ its exit status (83 exit 3, 8 exit 0), and no file gained a refusal. The drop is
 pass, and the mrbbc closed-world build of the checker gives 3412 of 3413 cases the same stdout, stderr and status as CRuby (the other is the
 `no_such_file.ir` stderr difference).
 
+### Library contracts, tenth batch (`tests/pathb-borrow/library10/`)
+
+Chosen from a census of 236 first-party files (the ones under 60 KB that the front end lowers), by the number of functions
+each missing summary blocks through its callers.
+
+- `_Base_bitset<N>::_M_getword(pos) const`: a read of the bitset's words, by value (`bitset::operator[] const`, `test`).
+  The non-const one returns a reference into the bitset and has no contract.
+
+**Not added.** `__copy_move<..>::__copy_m` and `__copy_move_backward<..>::__copy_move_b` are still the largest library
+group of this census. A template `(args heap heap heap)` for them was tried and makes the callers of `std::copy` over a
+vector's elements check, but it accepts what the fifth batch refused on purpose: a copy into raw storage that is too
+small or freed (`library5/uninit_copy_heap_refused.cpp` then stops at another diagnostic only because its source is a
+local). It was taken out again; the sound form is still a count taken from `last - first` (the ninth batch's note).
+Also open: `vector::insert` of a range, `std::u16string` (the `char_traits<char16_t>` bodies are defined, and a counted
+contract is not checked against a defined function), and `std::function` (`no layout of (union "_ZSt9_Any_data")`).
+
 ### Library contracts, ninth batch (`tests/pathb-borrow/library9/`)
 
 Chosen from the candidates the eighth batch left open (`std::array`, `std::optional`, `std::minmax`, `vector<pair<..>>::emplace_back(a, b)`, by-value `std::string_view`,
@@ -3361,6 +3377,14 @@ calls (`tests/pathb-borrow/summaries/loaded_*.ir`, `tests/pathb-borrow/members/b
   caller's pointer unknown.
 - A copy constructor copies the pointers: `(into K OFF (loaded J OFF))` for each pointer member. A container's
   `begin()` copies those of the iterator it holds at byte BASE: `(into K OFF (loaded J BASE+OFF))`.
+- A pointer handed over by reference (`tests/pathb-borrow/members/ref_pointer_*.cpp`): a getter `N *get(N *&q)` returns
+  `(loaded K 0)`, the pointer the argument refers to; a constructor `H(N *&q) : p(q)`, `std::pair<N *, N *>(x, y)` and
+  libstdc++'s `_Head_base(T *&)` put it in a member, `(into K OFF (loaded J 0))`, the pointer members and the arguments
+  that refer to a pointer of the member's type taken in order; a swap of two pointers (`std::swap<char *>`) is
+  `(into K 0 (loaded J 0))` with `(into J 0 (loaded K 0))`. Each is a candidate the search checks against the body, as
+  the others are. Before, such a function had no summary (`return with unknown pointer provenance`, `store of unknown
+  pointer provenance into argument memory`) and every caller was refused. A move constructor that also nulls its source
+  (`__shared_ptr(__shared_ptr &&)`) is still refused: `store into a reference member of argument memory`.
 - A constructor binds a member to an argument: `(into K OFF (from-arg J OFF2 KIND))`, the address of byte OFF2 of
   argument J. The caller lends that place (an implicit loan, as for a returned alias) for as long as the object holds
   the pointer: a write to the place while the object is still used is `loan-conflict`, as is an exclusive binding
