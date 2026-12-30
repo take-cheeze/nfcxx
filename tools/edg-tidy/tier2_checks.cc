@@ -582,6 +582,19 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
          d.check == "performance-unnecessary-value-param") && sd.entity_name) {
       d.hint = sd.entity_name;
     }
+    if (d.check == "modernize-use-trailing-return-type") {
+      if (d.message.find("this lambda") == std::string::npos) {
+        if (!option_bool(d.check, "TransformFunctions", true)) continue;
+      } else {
+        const std::string lambdas = option_string(d.check, "TransformLambdas", "all");
+        if (lambdas == "none") {
+          d.hint.clear();
+          d.message = kWithdraw;
+          out_diags.push_back(d);
+          continue;
+        }
+      }
+    }
     size_t at = buf.offset_of(sd.line, sd.col);
     /* A parameter a macro writes is not at its name. */
     if (d.check == "misc-unused-parameters" && sd.entity_name &&
