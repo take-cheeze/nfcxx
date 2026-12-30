@@ -23,6 +23,8 @@ bool edg_tidy_threadsafe_statics = true;
 #include "edg_utf8_column.h"
 
 #include <fcntl.h>
+#include <poll.h>
+#include <sched.h>
 #include <signal.h>
 #include <sys/wait.h>
 #include <stdio.h>
@@ -5685,37 +5687,92 @@ static void tidy_write_string(int fd, const char *s) {
   if (s != NULL) tidy_write_all(fd, s, n);
 }
 
-/* The pass for header `index`, in a child of its own: the checks keep state in
-   statics, which a fresh copy of the process starts without.  The findings come
-   back through a pipe. */
-static void tidy_run_header_pass(size_t index) {
-  int fd[2];
-  FILE *in = NULL;
-  pid_t pid = -1;
-  if (pipe(fd) == 0) {
-    pid = fork();
-    if (pid == 0) {
-      close(fd[0]);
-      g_target = g_headers[index];
-      load_source(g_target);
-      g_diag_count = 0; /* the parent's findings so far are not this header's */
-      tidy_forget_diag_index();
-      tidy_run_pass();
-      for (size_t i = 0; i < g_diag_count; ++i) {
-        const EdgSemanticDiag &d = g_diags[i];
-        tidy_write_all(fd[1], &d, sizeof(d));
-        tidy_write_string(fd[1], d.check);
-        tidy_write_string(fd[1], d.message);
-        tidy_write_string(fd[1], d.entity_name);
-      }
-      const EdgSemanticDiag end = {};
-      tidy_write_all(fd[1], &end, sizeof(end));
-      _exit(0);
-    }
-    close(fd[1]);
-    in = fdopen(fd[0], "rb");
-    if (in == NULL) close(fd[0]);
+/* The pass for header `index`, in a process of its own: the checks keep state
+   in statics, which a fresh copy of the process starts without.  The findings
+   are written to `fd`. */
+static void tidy_header_child(size_t index, int fd) {
+  g_target = g_headers[index];
+  load_source(g_target);
+  g_diag_count = 0; /* the parent's findings so far are not this header's */
+  tidy_forget_diag_index();
+  tidy_run_pass();
+  for (size_t i = 0; i < g_diag_count; ++i) {
+    const EdgSemanticDiag &d = g_diags[i];
+    tidy_write_all(fd, &d, sizeof(d));
+    tidy_write_string(fd, d.check);
+    tidy_write_string(fd, d.message);
+    tidy_write_string(fd, d.entity_name);
   }
+  const EdgSemanticDiag end = {};
+  tidy_write_all(fd, &end, sizeof(end));
+  _exit(0);
+}
+
+static size_t tidy_cpu_count(void) {
+  cpu_set_t set;
+  if (sched_getaffinity(0, sizeof(set), &set) == 0 && CPU_COUNT(&set) > 0) {
+    return (size_t)CPU_COUNT(&set);
+  }
+  return 1;
+}
+
+/* Runs every header's pass, as many at once as there are processors, and
+   writes each one's output, after its length, to `out`. */
+static void tidy_dispatch_header_passes(int out) {
+  struct Job {
+    size_t index;
+    pid_t pid;
+    int fd;
+  };
+  std::vector<std::string> results(g_header_count);
+  std::vector<Job> running;
+  std::vector<struct pollfd> polled;
+  const size_t slots = tidy_cpu_count();
+  size_t next = 0;
+  while (next < g_header_count || !running.empty()) {
+    while (next < g_header_count && running.size() < slots) {
+      const size_t index = next++;
+      int fd[2];
+      if (pipe(fd) != 0) continue;
+      const pid_t pid = fork();
+      if (pid == 0) {
+        close(out);
+        close(fd[0]);
+        for (const Job &job : running) close(job.fd);
+        tidy_header_child(index, fd[1]);
+      }
+      close(fd[1]);
+      if (pid < 0) {
+        close(fd[0]);
+        continue;
+      }
+      running.push_back(Job{index, pid, fd[0]});
+    }
+    if (running.empty()) continue;
+    polled.clear();
+    for (const Job &job : running) polled.push_back({job.fd, POLLIN, 0});
+    if (poll(polled.data(), polled.size(), -1) < 0) continue;
+    for (size_t i = running.size(); i-- > 0;) {
+      if (polled[i].revents == 0) continue;
+      char buf[1 << 16];
+      const ssize_t n = read(running[i].fd, buf, sizeof(buf));
+      if (n > 0) {
+        results[running[i].index].append(buf, (size_t)n);
+        continue;
+      }
+      close(running[i].fd);
+      waitpid(running[i].pid, NULL, 0);
+      running.erase(running.begin() + (std::ptrdiff_t)i);
+    }
+  }
+  for (const std::string &result : results) {
+    const size_t n = result.size();
+    if (!tidy_write_all(out, &n, sizeof(n)) || !tidy_write_all(out, result.data(), n)) return;
+  }
+}
+
+/* The findings of one header's pass, as its process wrote them. */
+static void tidy_take_header_findings(size_t index, FILE *in) {
   static std::unordered_set<std::string> names; /* check names outlive the diags */
   bool complete = false;
   EdgSemanticDiag d;
@@ -5736,22 +5793,54 @@ static void tidy_run_header_pass(size_t index) {
     free(message);
     free(entity);
   }
-  if (in != NULL) fclose(in);
-  if (pid > 0) waitpid(pid, NULL, 0);
   if (!complete) {
     push_sem_diag(EDG_SEM_PLAIN, NULL, 0, 1, "", NULL);
     g_diags[g_diag_count - 1].header = (int)index;
   }
 }
 
-void back_end(void) {
-  if (!g_semantic_active) return;
-  /* Before the primary file's pass, so that the children start clean. */
-  for (size_t i = 0; i < g_header_count; ++i) tidy_run_header_pass(i);
+/* The primary file's pass, and beside it the headers'.  The process that hands
+   these out is forked first, so that each of them starts clean.  The headers'
+   findings are put ahead of the primary file's. */
+static void tidy_run_passes(void) {
+  int fd[2] = {-1, -1};
+  pid_t pid = -1;
+  if (g_header_count > 0 && pipe(fd) == 0) {
+    pid = fork();
+    if (pid == 0) {
+      close(fd[0]);
+      tidy_dispatch_header_passes(fd[1]);
+      _exit(0);
+    }
+    close(fd[1]);
+  }
   tidy_run_pass();
 #if RECORD_MACRO_INVOCATIONS
   tidy_note_macros(il_header.root_macro_invocation_record_block);
 #endif
+  const size_t primary = g_diag_count;
+  FILE *in = pid > 0 ? fdopen(fd[0], "rb") : NULL;
+  std::string data;
+  for (size_t i = 0; i < g_header_count; ++i) {
+    size_t n = 0;
+    FILE *one = NULL;
+    if (in != NULL && tidy_read_all(in, &n, sizeof(n)) && n > 0) {
+      data.resize(n);
+      if (tidy_read_all(in, &data[0], n)) one = fmemopen(&data[0], n, "rb");
+    }
+    tidy_take_header_findings(i, one);
+    if (one != NULL) fclose(one);
+  }
+  if (in != NULL) fclose(in);
+  else if (pid > 0) close(fd[0]);
+  if (pid > 0) waitpid(pid, NULL, 0);
+  if (g_diag_count > primary) std::rotate(g_diags, g_diags + primary, g_diags + g_diag_count);
+  tidy_forget_diag_index();
+}
+
+void back_end(void) {
+  if (!g_semantic_active) return;
+  tidy_run_passes();
 }
 
 END_EDG_NAMESPACE

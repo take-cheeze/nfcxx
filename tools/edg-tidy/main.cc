@@ -24,6 +24,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -283,15 +284,21 @@ struct Header {
   bool system = false;
 };
 
-/* Stdout of `argv`, or false if it did not run or failed. */
-bool capture(const std::vector<std::string> &args, std::string &out) {
-  int fd[2];
-  if (pipe(fd) != 0) return false;
+/* A command running with its stdout in a memory file, so that it can run
+   while we do something else. */
+struct Running {
+  pid_t pid = -1;
+  int fd = -1;
+};
+
+Running start(const std::vector<std::string> &args) {
+  Running r;
+  r.fd = memfd_create("edg-tidy", MFD_CLOEXEC);
+  if (r.fd < 0) return r;
   std::cout.flush();
-  const pid_t pid = fork();
-  if (pid == 0) {
-    close(fd[0]);
-    dup2(fd[1], 1);
+  r.pid = fork();
+  if (r.pid == 0) {
+    dup2(r.fd, 1);
     if (FILE *null = std::fopen("/dev/null", "w")) dup2(fileno(null), 2);
     std::vector<char *> argv;
     for (const auto &a : args) argv.push_back(const_cast<char *>(a.c_str()));
@@ -299,13 +306,57 @@ bool capture(const std::vector<std::string> &args, std::string &out) {
     execvp(argv[0], argv.data());
     _exit(127);
   }
-  close(fd[1]);
-  char buf[4096];
-  ssize_t n;
-  while (pid > 0 && (n = read(fd[0], buf, sizeof(buf))) > 0) out.append(buf, static_cast<size_t>(n));
-  close(fd[0]);
+  return r;
+}
+
+bool finish(const Running &r, std::string &out) {
   int status = 0;
-  return pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+  const bool ok = r.pid > 0 && waitpid(r.pid, &status, 0) == r.pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+  struct stat st;
+  if (r.fd >= 0 && fstat(r.fd, &st) == 0 && st.st_size > 0) {
+    const size_t had = out.size();
+    out.resize(had + static_cast<size_t>(st.st_size));
+    size_t got = 0;
+    ssize_t n;
+    while (got < static_cast<size_t>(st.st_size) &&
+           (n = pread(r.fd, &out[had + got], static_cast<size_t>(st.st_size) - got, static_cast<off_t>(got))) > 0) {
+      got += static_cast<size_t>(n);
+    }
+    out.resize(had + got);
+  }
+  if (r.fd >= 0) close(r.fd);
+  return ok;
+}
+
+/* The commands started ahead, and what each command gave: a file's
+   preprocessed text is wanted by several checks. */
+std::map<std::vector<std::string>, Running> started;
+std::map<std::vector<std::string>, std::pair<bool, std::string>> captured;
+
+void prefetch(const std::vector<std::string> &args) {
+  if (captured.count(args) == 0 && started.count(args) == 0) started.emplace(args, start(args));
+}
+
+/* Stdout of `args`, or false if it did not run or failed. */
+bool capture(const std::vector<std::string> &args, std::string &out) {
+  auto had = captured.find(args);
+  if (had == captured.end()) {
+    prefetch(args);
+    std::pair<bool, std::string> result;
+    result.first = finish(started[args], result.second);
+    started.erase(args);
+    had = captured.emplace(args, std::move(result)).first;
+  }
+  out += had->second.second;
+  return had->second.first;
+}
+
+/* Forgets what was captured; the files may have changed. */
+void drop_captures() {
+  std::string unused;
+  for (const auto &[args, r] : started) finish(r, unused);
+  started.clear();
+  captured.clear();
 }
 
 /* The -I and the system directories of the flags, and the --preinclude files. */
@@ -1029,6 +1080,16 @@ FileResult process_single_file(const std::string &file_path,
   }
 
   edg_tidy_semantic_run = run_semantic;
+  /* The preprocessor runs that will be asked for later start now, beside the
+     checks. */
+  if (!is_cuda) {
+    if (check_filter.is_enabled("misc-include-cleaner")) {
+      prefetch(host_preprocessor({"-E", "-dD", "-dI"}, file_path, is_cpp, flags));
+    }
+    if (check_filter.is_enabled("misc-header-include-cycle")) {
+      prefetch(host_preprocessor({"-E", "-dI"}, file_path, is_cpp, flags));
+    }
+  }
   std::vector<Diagnostic> diags;
   /* Tier 1: fast raw-lexer checks */
   const bool any_tier1 = run_token_checks(buf, is_cpp, is_cuda, flags, check_filter, diags);
@@ -1243,6 +1304,7 @@ FileResult process_single_file(const std::string &file_path,
     if (a.d.col != b.d.col) return a.d.col < b.d.col;
     return a.d.check < b.d.check;
   });
+  drop_captures();
   return res;
 }
 
@@ -1413,7 +1475,7 @@ void apply_all_fixes(const std::vector<Finding> &findings, const std::string &st
     }
     args.push_back(entry.first);
     std::string out;
-    if (!capture(args, out)) std::cerr << "edg-tidy: warning: clang-format failed; fixes left unformatted\n";
+    if (!finish(start(args), out)) std::cerr << "edg-tidy: warning: clang-format failed; fixes left unformatted\n";
   }
   if (total > 0) {
     size_t edits = 0;

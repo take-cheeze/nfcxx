@@ -24,8 +24,8 @@ struct HostToolchainInfo {
   bool initialized = false;
 };
 
-static std::string run_capture(const char *cmd) {
-  FILE *fp = popen(cmd, "r");
+/* What a command started with popen printed. */
+static std::string read_and_close(FILE *fp) {
   if (!fp) return {};
   std::string out;
   char buf[512];
@@ -62,8 +62,7 @@ static std::vector<std::string> parse_sys_includes(const std::string &output) {
   return dirs;
 }
 
-static std::string detect_gnu_version() {
-  std::string ver = run_capture("g++ -dumpfullversion -dumpversion 2>/dev/null");
+static std::string gnu_version_of(const std::string &ver) {
   int maj = 0, min = 0, pat = 0;
   if (sscanf(ver.c_str(), "%d.%d.%d", &maj, &min, &pat) >= 2 && maj > 0) {
     char buf[32];
@@ -76,11 +75,13 @@ static std::string detect_gnu_version() {
 static const HostToolchainInfo &get_host_toolchain() {
   static HostToolchainInfo info;
   if (!info.initialized) {
-    info.cxx_sys_includes =
-        parse_sys_includes(run_capture("g++ -v -x c++ -E /dev/null 2>&1"));
-    info.c_sys_includes =
-        parse_sys_includes(run_capture("gcc -v -x c -E /dev/null 2>&1"));
-    info.gnu_version = detect_gnu_version();
+    /* The three run at once. */
+    FILE *cxx = popen("g++ -v -x c++ -E /dev/null 2>&1", "r");
+    FILE *cc = popen("gcc -v -x c -E /dev/null 2>&1", "r");
+    FILE *version = popen("g++ -dumpfullversion -dumpversion 2>/dev/null", "r");
+    info.cxx_sys_includes = parse_sys_includes(read_and_close(cxx));
+    info.c_sys_includes = parse_sys_includes(read_and_close(cc));
+    info.gnu_version = gnu_version_of(read_and_close(version));
     info.initialized = true;
   }
   return info;
