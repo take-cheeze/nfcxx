@@ -32296,46 +32296,57 @@ static void hash_to_h_blk(MV *dst, const MV *recv, const MV *blk) {
 enum { KEEP_REJECT_BANG = -1 }; /* core_keep's which, beside the MRBBC_CM_* */
 static void core_keep(MV *dst, const MV *recv, const MV *blk, int which);
 
+static __attribute__((noinline)) void iter_slow(MV *dst, const MV *recv, const MV *blk, int method);
+
 void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
   CODE_GIVEN(method);
 #ifdef MRBBC_USED_ITER
   BUILTIN_USED(MRBBC_USED_ITER, "mrbbc_iter", method);
 #endif
+  iter_find_found = 0;
+  /* Fast path for Array#each and Set#each with a plain lowered closure block: avoids iter_slow's large stack frame,
+   * ~25 type/method dispatches, mrbbc_yield's inner GC frame, and Set#each's temporary Array allocation + recursion. */
+  if (method == MRBBC_I_EACH && tag_of(blk) == MRBBC_BLK) {
+    const int is_ary = tag_of(recv) == MRBBC_ARY && !HDR(ptr_of(recv))->multi;
+    const int is_st = !is_ary && is_set(recv);
+    if (is_ary || is_st) {
+      const Clo *c = clo_of(blk);
+      if (!c->collect && !c->spread && c->cfun == NULL && !c->meth && !c->lambda && !c->returns_here && !yield_given_on) {
+        MV r[5];
+        MrbbcGCFrame ef;
+        long i;
+        mrbbc_gc_enter(&ef, r, 5);
+        rc_fput(&r[0], *recv);
+        rc_fput(&r[1], *blk);
+        for (i = 0; i < (is_ary ? ary_of(&r[0])->len : set_table(&r[0])->len); i++) {
+          core_call_name = NULL;
+          rc_fput(&r[3], clo_of(&r[1])->self);
+          rc_fput(&r[4], is_ary ? ary_of(&r[0])->items[i] : set_table(&r[0])->keys[i]);
+          block_param_next = nil_value();
+          mrbbc_user_yield(&r[2], &r[1], &r[3], 1);
+          if (unwind_pending) {
+            if (!frame_live(unwind_home)) {
+              int was_break = unwind_break;
+              unwind_pending = 0;
+              unwind_break = 0;
+              mrbbc_raise("LocalJumpError", was_break ? "break from proc-closure" : "unexpected return");
+            }
+            break;
+          }
+        }
+        rc_fput(dst, r[0]);
+        mrbbc_gc_leave(&ef);
+        return;
+      }
+    }
+  }
+  iter_slow(dst, recv, blk, method);
+}
+
+static void iter_slow(MV *dst, const MV *recv, const MV *blk, int method) {
   MV roots[7];
   MrbbcGCFrame frame;
   long i, original_len;
-  iter_find_found = 0;
-  /* Fast path for Array#each with a plain lowered closure block: skips ~25 type/method dispatches and mrbbc_yield's
-   * inner GC frame. */
-  if (method == MRBBC_I_EACH && tag_of(recv) == MRBBC_ARY && tag_of(blk) == MRBBC_BLK && !HDR(ptr_of(recv))->multi) {
-    const Clo *c = clo_of(blk);
-    if (!c->collect && !c->spread && c->cfun == NULL && !c->meth && !c->lambda && !c->returns_here && !yield_given_on) {
-      MV r[5];
-      MrbbcGCFrame ef;
-      mrbbc_gc_enter(&ef, r, 5);
-      rc_fput(&r[0], *recv);
-      rc_fput(&r[1], *blk);
-      for (i = 0; i < ary_of(&r[0])->len; i++) {
-        core_call_name = NULL;
-        rc_fput(&r[3], clo_of(&r[1])->self);
-        rc_fput(&r[4], ary_of(&r[0])->items[i]);
-        block_param_next = nil_value();
-        mrbbc_user_yield(&r[2], &r[1], &r[3], 1);
-        if (unwind_pending) {
-          if (!frame_live(unwind_home)) {
-            int was_break = unwind_break;
-            unwind_pending = 0;
-            unwind_break = 0;
-            mrbbc_raise("LocalJumpError", was_break ? "break from proc-closure" : "unexpected return");
-          }
-          break;
-        }
-      }
-      rc_fput(dst, r[0]);
-      mrbbc_gc_leave(&ef);
-      return;
-    }
-  }
   if (lazy_value(recv)) {
     /* Enumerator::Lazy: map, select (filter), reject, filter_map and take_while add a stage; each and find (detect)
      * run it */
