@@ -383,6 +383,27 @@ size_t start_of_declaration(const std::string &code, size_t at, bool in_list) {
     }
   }
   while (p < at && isspace((unsigned char)code[p])) ++p;
+  /* Attributes written first are not part of the declaration's range. */
+  while (p + 1 < at) {
+    size_t q = p;
+    if (code.compare(p, 2, "[[") == 0) {
+      q = code.find("]]", p + 2);
+      if (q == std::string::npos) break;
+      q += 2;
+    } else if (code.compare(p, 13, "__attribute__") == 0) {
+      int depth = 0;
+      for (q = p + 13; q < at; ++q) {
+        if (code[q] == '(') ++depth;
+        else if (code[q] == ')' && --depth == 0) break;
+      }
+      ++q;
+    } else {
+      break;
+    }
+    if (q >= at) break;
+    while (q < at && isspace((unsigned char)code[q])) ++q;
+    p = q;
+  }
   return p;
 }
 
@@ -601,6 +622,25 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
       if (p > 0 && buf.text[p - 1] == '(') {
         d.col -= static_cast<uint32_t>(at - (p - 1));
         at = p - 1;
+      }
+    }
+    /* A parenthesized conditional decays at its parenthesis. */
+    if (d.check == "cppcoreguidelines-pro-bounds-array-to-pointer-decay" && buf.text[at] != '"') {
+      size_t p = at;
+      while (p > 0 && isspace((unsigned char)code[p - 1])) --p;
+      size_t b = p > 0 ? p - 1 : 0;
+      while (b > 0 && isspace((unsigned char)code[b - 1])) --b;
+      if (p > 0 && code[p - 1] == '(' &&
+          (b == 0 || !(isalnum((unsigned char)code[b - 1]) || strchr("_)>]", code[b - 1])))) {
+        int depth = 0;
+        for (size_t i = at; i < code.size() && depth >= 0 && code[i] != ';'; ++i) {
+          depth += code[i] == '(' ? 1 : code[i] == ')' ? -1 : 0;
+          if (depth == 0 && code[i] == '?') {
+            d.col -= static_cast<uint32_t>(at - (p - 1));
+            at = p - 1;
+            break;
+          }
+        }
       }
     }
     /* clang-tidy leaves conversions that a macro wrote. */

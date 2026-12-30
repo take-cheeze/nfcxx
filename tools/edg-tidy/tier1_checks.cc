@@ -399,6 +399,11 @@ size_t find_statement_end(const std::vector<Tok> &toks, size_t start) {
   return std::string::npos;
 }
 
+struct FunctionSpan {
+  size_t name, open, close, body, end;
+};
+static std::vector<FunctionSpan> function_definitions(const std::vector<Tok> &toks);
+
 namespace {
 
 bool is_binary_macro_op(int k) {
@@ -3490,56 +3495,6 @@ void check_wave4_rules(const SourceBuffer &buf,
       }
     }
 
-    /* 20. readability-function-size: > 100 semicolons in function body or >= 7 parameters */
-    if (do_fn_size && t.kind == EDG_TOK_LPAREN && i > 0 &&
-        toks[i - 1].kind == EDG_TOK_IDENTIFIER &&
-        !toks[i - 1].is_id("if") && !toks[i - 1].is_id("while") &&
-        !toks[i - 1].is_id("for") && !toks[i - 1].is_id("switch") &&
-        !toks[i - 1].is_id("catch")) {
-      size_t rp = find_matching(toks, i);
-      if (rp != std::string::npos && rp + 1 < n) {
-        size_t lb = rp + 1;
-        while (lb < n && (toks[lb].is_id("const") || toks[lb].is_id("noexcept") ||
-                          toks[lb].is_id("override") || toks[lb].is_id("final"))) {
-          ++lb;
-        }
-        if (lb < n && toks[lb].kind == EDG_TOK_LBRACE) {
-          size_t rb = find_matching(toks, lb);
-          if (rb != std::string::npos) {
-            int commas = 0;
-            int angle = 0;
-            for (size_t k = i + 1; k < rp; ++k) {
-              if (toks[k].kind == EDG_TOK_LT) ++angle;
-              else if (toks[k].kind == EDG_TOK_GT && angle > 0) --angle;
-              else if (toks[k].kind == EDG_TOK_COMMA && angle == 0) ++commas;
-            }
-            int stmts = 0;
-            for (size_t k = lb + 1; k < rb; ++k) {
-              if (toks[k].kind == EDG_TOK_SEMI) ++stmts;
-            }
-            const char *fs = "readability-function-size";
-            /* As clang-tidy: parameters and lines have no limit unless an option sets one. */
-            const long long params = rp == i + 1 || (rp == i + 2 && toks[i + 1].is_id("void")) ? 0 : commas + 1;
-            auto over = [&](const char *option, long long def, long long value) {
-              const long long limit = option_int(fs, option, def);
-              return limit >= 0 && value > limit;
-            };
-            const BodyCounts counts = body_counts(toks, lb, rb);
-            const bool too_big = over("BranchThreshold", -1, counts.branches) ||
-                                 over("VariableThreshold", -1, counts.variables) ||
-                                 over("NestingThreshold", -1, counts.nesting) || over("ParameterThreshold", -1, params) || over("StatementThreshold", 800, stmts) ||
-                                 over("LineThreshold", -1, toks[rb].line - toks[lb].line);
-            if (too_big) {
-              out.push_back({buf.path, toks[i - 1].line, toks[i - 1].col,
-                             "readability-function-size",
-                             "function '" + toks[i - 1].text + "' exceeds recommended size/complexity thresholds",
-                             {}, false});
-            }
-          }
-        }
-      }
-    }
-
     /* 24. readability-container-contains: `c.find(x) != c.end()` or `c.count(x) > 0` */
     if (do_contains && (edg_tidy_cxx_year == 0 || edg_tidy_cxx_year >= 2020) && (t.is_id("find") || t.is_id("count")) && i > 0 &&
         (toks[i - 1].kind == EDG_TOK_DOT || toks[i - 1].kind == EDG_TOK_ARROW) &&
@@ -3833,6 +3788,36 @@ void check_wave4_rules(const SourceBuffer &buf,
     }
   }
 
+  /* readability-function-size */
+  for (const FunctionSpan &f : do_fn_size ? function_definitions(toks) : std::vector<FunctionSpan>()) {
+    const size_t i = f.open, rp = f.close, lb = f.body, rb = f.end;
+    const Tok &name = toks[f.name];
+    int commas = 0;
+    int angle = 0;
+    for (size_t k = i + 1; k < rp; ++k) {
+      if (toks[k].kind == EDG_TOK_LT) ++angle;
+      else if (toks[k].kind == EDG_TOK_GT && angle > 0) --angle;
+      else if (toks[k].kind == EDG_TOK_COMMA && angle == 0) ++commas;
+    }
+    int stmts = 0;
+    for (size_t k = lb + 1; k < rb; ++k) {
+      if (toks[k].kind == EDG_TOK_SEMI) ++stmts;
+    }
+    const char *fs = "readability-function-size";
+    /* As clang-tidy: parameters and lines have no limit unless an option sets one. */
+    const long long params = rp == i + 1 || (rp == i + 2 && toks[i + 1].is_id("void")) ? 0 : commas + 1;
+    auto over = [&](const char *option, long long def, long long value) {
+      const long long limit = option_int(fs, option, def);
+      return limit >= 0 && value > limit;
+    };
+    const BodyCounts counts = body_counts(toks, lb, rb);
+    if (over("BranchThreshold", -1, counts.branches) || over("VariableThreshold", -1, counts.variables) ||
+        over("NestingThreshold", -1, counts.nesting) || over("ParameterThreshold", -1, params) ||
+        over("StatementThreshold", 800, stmts) || over("LineThreshold", -1, toks[rb].line - toks[lb].line)) {
+      out.push_back({buf.path, name.line, name.col, "readability-function-size",
+                     "function '" + name.text + "' exceeds recommended size/complexity thresholds", {}, false});
+    }
+  }
 }
 
 /* ---- Wave 5 ---- */
@@ -5060,10 +5045,6 @@ static void check_named_parameters(const SourceBuffer &buf, const std::vector<To
 }
 
 /* A function definition: its name, parameter list and body. */
-struct FunctionSpan {
-  size_t name, open, close, body, end;
-};
-
 static std::vector<FunctionSpan> function_definitions(const std::vector<Tok> &toks) {
   static const std::unordered_set<std::string> kNot = {
       "if", "for", "while", "switch", "catch", "return", "sizeof", "decltype", "noexcept",
@@ -5111,6 +5092,40 @@ static std::vector<FunctionSpan> function_definitions(const std::vector<Tok> &to
     i = end; /* lambdas and local classes belong to this one */
   }
   return found;
+}
+
+/* The name at `at` with the namespaces and classes around it, as clang-tidy
+   gives a function. */
+static std::string qualified_at(const std::vector<Tok> &toks, size_t at) {
+  std::vector<std::string> open; /* one per `{`; empty for one that names nothing */
+  for (size_t i = 0; i < at; ++i) {
+    if (toks[i].kind == EDG_TOK_RBRACE && !open.empty()) open.pop_back();
+    if (toks[i].kind != EDG_TOK_LBRACE) continue;
+    size_t p = i;
+    while (p > 0 && !toks[p - 1].is_id("namespace") && !toks[p - 1].is_id("class") && !toks[p - 1].is_id("struct") &&
+           toks[p - 1].kind != EDG_TOK_LBRACE && toks[p - 1].kind != EDG_TOK_RBRACE &&
+           toks[p - 1].kind != EDG_TOK_SEMI && toks[p - 1].kind != EDG_TOK_RPAREN) {
+      --p;
+    }
+    std::string name;
+    if (p > 0 && toks[p - 1].is_id("namespace")) {
+      for (size_t k = p; k < i; ++k) name += toks[k].text;
+      if (name.empty()) name = "(anonymous namespace)";
+    } else if (p > 0 && (toks[p - 1].is_id("class") || toks[p - 1].is_id("struct")) && p < i) {
+      name = toks[p].text;
+    }
+    open.push_back(name);
+  }
+  size_t first = at;
+  while (first > 1 && toks[first - 1].kind == EDG_TOK_COLON_COLON && toks[first - 2].kind == EDG_TOK_IDENTIFIER) {
+    first -= 2;
+  }
+  std::string name;
+  for (const std::string &part : open) {
+    if (!part.empty()) name += part + "::";
+  }
+  for (size_t k = first; k <= at; ++k) name += toks[k].text;
+  return name;
 }
 
 static bool word_char(char c) { return c == '_' || isalnum(static_cast<unsigned char>(c)); }
@@ -7194,7 +7209,7 @@ void check_wave8_rules(const SourceBuffer &buf, const std::vector<Tok> &toks, bo
         }
         if (differ) {
           report(toks[j], "readability-inconsistent-declaration-parameter-name",
-                 "function '" + toks[f.name].text + "' has a definition with different parameter names");
+                 "function '" + qualified_at(toks, j) + "' has a definition with different parameter names");
           break;
         }
       }
