@@ -2051,7 +2051,7 @@ module UopGen
         when :trunc
           wide = e.lo < -2**31 || e.hi >= 2**31
           from = e.args[0] # (in range: lo and hi are those of the float; image_held_* says so to the compiler)
-          "((#{wide ? "int64_t" : "int32_t"})#{wide || !HostImage.float?(from) ? a[0] : "image_held_#{from.wide ? "double" : "float"}(#{a[0]})"})"
+          "((#{wide ? "int64_t" : "int32_t"})#{wide || !HostImage.float?(from) || clamped?(from) ? a[0] : "image_held_#{from.wide ? "double" : "float"}(#{a[0]})"})"
         when :fsqrt, :ffloor, :fround then "__builtin_#{{ fsqrt: "sqrt", ffloor: "floor", fround: "rint" }[e.op]}#{"f" unless e.wide}(#{a[0]})"
         when :fmin, :fmax # (the builtin where one is a constant: nfcc makes an instruction of that one, and a call of the others)
           e.args.any? { |x| x.op == :const } ? "__builtin_#{e.op}#{"f" unless e.wide}(#{a.join(", ")})" : "image_#{e.op.to_s[1..]}_#{e.wide ? "double" : "float"}(#{a.join(", ")})"
@@ -2071,6 +2071,13 @@ module UopGen
         when :high then "((uint16_t)(((uint32_t)(uint16_t)#{a[0]} * #{e.arg}u) >> 16))"
         else "((#{t})(#{%w[int32_t int64_t].include?(t) ? a.map { |x| "(#{t})#{x}" }.join(" #{SIGN[e.op]} ") : a.join(" #{SIGN[e.op]} ")}))"
         end
+      end
+
+      # Is E a clamp by numbers of int32_t's range, min(max(x, low), high)? nfcc sees the range of that itself: held again it is
+      # two instructions more in each lane
+      def clamped?(e)
+        bound = ->(x) { x.args.any? { |y| y.op == :const && y.lo.to_f.between?(-2.0**31, 2.0**30) } }
+        e.op == :fmin && bound.(e) && e.args.any? { |y| y.op == :fmax && bound.(y) }
       end
 
       # gcc makes branches of a choice in a choice, and then no vectors. So the outer one is made with bits
