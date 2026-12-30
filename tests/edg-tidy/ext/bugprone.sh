@@ -936,3 +936,55 @@ X
     grep -o '[0-9]*:[0-9]*: warning:' | sed 's/: warning://' | tr '\n' ' ')
   assert_eq "what stays quiet" "$out" "12:3 13:3 15:3 23:7 30:20 46:22 "
 }
+
+# Lambdas: only one converted to a function pointer (as __invoke) or an operator() of other than two parameters.
+# Expected lines are clang-tidy 23's.
+echo "=== swappable: bugprone-easily-swappable-parameters ==="
+mkdir -p "$TMP/swappable"
+cat > "$TMP/swappable/swappable_a.cpp" <<'END'
+#include <cmath>
+int take(float (*f)(float, float));
+int g(int a) {
+  auto add = [&](int x, int y) { int c = x; c += y; return c; };
+  take([](float y, float x) { return std::atan2(y, x); });
+  take([](float y, float x) { return y + x; });
+  take([](float y, float x) { float r = y; return r; });
+  auto two = [](int x, int y) { return x + y; };
+  auto three = [](int x, int y) { int q = 0; q += x; q -= y; return q; };
+  auto gen = [](auto x, int y, int z) { int q = y; return q; };
+  [a](int x, int y) { int q = x; return q + a; }(1, 2);
+  return add(1, 2);
+}
+void h() { auto f = [](int x, int y) { int q = x; return q; }; }
+auto glob = [](int x, int y) { int q = x; return q; };
+END
+out=$("$BIN" --semantic --checks='-*,bugprone-easily-swappable-parameters' "$TMP/swappable/swappable_a.cpp" -- -std=c++17 2>&1) || true
+got=$(sed -n 's/^.*\.cpp:\([0-9]*:[0-9]*\): warning:.*$/\1/p' <<<"$out" | sort -u -t: -k1,1n -k2,2n | tr '\n' ' ')
+assert_eq "swappable: lines of swappable_a.cpp" "$got" "5:11 6:11 7:11 10:25 "
+cat > "$TMP/swappable/swappable_c.cpp" <<'END'
+void s(int);
+void plain(int from, int to) {}
+void g(int a) {
+  auto f1 = [&](int from, int to) { s(from); if (to) return; };
+  auto f2 = [](int from, int to) {};
+  for (int b = 0; b < a; ++b) { auto use = [&](int from, int to, int at) { if (from) s(to); else s(at + 1); }; use(1,2,3); }
+}
+struct S { void m() { auto f3 = [this](int from, int to) { if (from) return; }; } };
+END
+out=$("$BIN" --semantic --checks='-*,bugprone-easily-swappable-parameters' "$TMP/swappable/swappable_c.cpp" -- -std=c++17 2>&1) || true
+got=$(sed -n 's/^.*\.cpp:\([0-9]*:[0-9]*\): warning:.*$/\1/p' <<<"$out" | sort -u -t: -k1,1n -k2,2n | tr '\n' ' ')
+assert_eq "swappable: lines of swappable_c.cpp" "$got" "2:12 6:48 "
+cat > "$TMP/swappable/swappable_e.cpp" <<'END'
+struct P {};
+void g(int a) {
+  auto f1 = [](int from, int to, P at) {};
+  auto f2 = [](P at, int from, int to) {};
+  auto f3 = [](int from, int to, P at, P b2) {};
+  auto f4 = [](P at, P b2) {};
+  struct F { void operator()(int from, int to) const {} };
+  auto f5 = [](int from, int to, int x, int y) {};
+}
+END
+out=$("$BIN" --semantic --checks='-*,bugprone-easily-swappable-parameters' "$TMP/swappable/swappable_e.cpp" -- -std=c++17 2>&1) || true
+got=$(sed -n 's/^.*\.cpp:\([0-9]*:[0-9]*\): warning:.*$/\1/p' <<<"$out" | sort -u -t: -k1,1n -k2,2n | tr '\n' ' ')
+assert_eq "swappable: lines of swappable_e.cpp" "$got" "3:16 4:22 5:16 5:34 8:16 "

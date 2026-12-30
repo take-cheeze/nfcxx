@@ -2511,6 +2511,7 @@ static a_boolean tidy_type_allowed(const char *check, a_type_ptr t) {
 #include "ext/bugprone.inc"
 #include "ext/modern.inc"
 #include "ext/core.inc"
+static void tidy_check_lambda_swappable(a_type_ptr closure, a_boolean invoker);
 #include "ext/libs.inc"
 #include "ext/tokfix.inc"
 #include "ext/remaining.inc"
@@ -3847,15 +3848,19 @@ static bool tidy_alike_names(const char *a, const char *b) {
   return big - pre <= (size_t)apart || big - suf <= (size_t)apart;
 }
 
-static void tidy_check_swappable(a_routine_ptr rout, a_scope_ptr fscope) {
+/* `invoker`: a lambda's conversion to a function pointer, whose `__invoke` has
+   the parameters and no body to use them in. */
+static void tidy_check_swappable(a_routine_ptr rout, a_scope_ptr fscope, a_boolean invoker = FALSE) {
   std::vector<a_variable_ptr> ps;
   for (a_variable_ptr p = fscope->variant.routine.parameters; p != NULL; p = p->next) {
     if (!p->is_this_parameter && !p->compiler_generated) ps.push_back(p);
   }
   if (ps.size() < 2) return;
+  /* An operator of two operands is left alone, `operator()` too. */
+  if (!invoker && ps.size() == 2 && rout->special_kind == sfk_operator) return;
   const char *check = "bugprone-easily-swappable-parameters";
   const a_boolean conversions = edg_tidy_option_bool(check, "ModelImplicitConversions", TRUE);
-  const a_boolean together = edg_tidy_option_bool(check, "SuppressParametersUsedTogether", TRUE);
+  const a_boolean together = !invoker && edg_tidy_option_bool(check, "SuppressParametersUsedTogether", TRUE);
   TidyParamUse use;
   if (fscope->assoc_block != NULL) use.stmt(fscope->assoc_block);
   for (a_constructor_init_ptr ci = fscope->variant.routine.constructor_inits; ci != NULL; ci = ci->next) {
@@ -3881,6 +3886,7 @@ static void tidy_check_swappable(a_routine_ptr rout, a_scope_ptr fscope) {
     if (j - i >= (size_t)edg_tidy_option_int("bugprone-easily-swappable-parameters", "MinimumLength", 2)) {
       const char *rn = tidy_name(&rout->source_corresp);
       if (rout->special_kind == sfk_constructor) rn = tidy_name(&parent_class_of(rout)->source_corresp);
+      if (invoker) rn = "__invoke";
       std::string msg = std::to_string(j - i) + " adjacent parameters of '" + (rn ? rn : "operator()") + "' of " +
                         (worst == 3 ? "convertible types" : "similar type");
       if (worst == 1) msg += " ('" + tidy_type_str(ps[i]->type, FALSE, NULL) + "')";
@@ -4801,6 +4807,22 @@ static void tidy_check_routine(a_routine_ptr rout, a_type_ptr owner) {
 }
 
 /* A lambda's body gets the same checks as a function's. */
+/* The call operator of a lambda with `auto` parameters, or of one that is used
+   as a function pointer. */
+static void tidy_check_lambda_swappable(a_type_ptr closure, a_boolean invoker) {
+  a_class_type_supplement_ptr supp = class_type_supp(closure);
+  if (supp == NULL || supp->assoc_scope == NULL) return;
+  for (a_routine_ptr r = supp->assoc_scope->routines; r != NULL; r = r->next) {
+    if (r->special_kind != sfk_operator || r->variant.opname_kind != onk_function_call ||
+        r->function_def_number == NULL_function_def_number ||
+        (!invoker && !r->is_prototype_instantiation)) continue;
+    a_line_number line = 0;
+    if (!tidy_in_primary(&r->source_corresp.decl_position, &line)) continue;
+    a_scope_ptr fscope = scope_for_routine_or_null(r);
+    if (fscope != NULL) tidy_check_swappable(r, fscope, invoker);
+  }
+}
+
 static void tidy_check_lambda(a_type_ptr closure) {
   a_class_type_supplement_ptr supp = class_type_supp(closure);
   if (g_visited->count(closure)) return;
@@ -4843,6 +4865,7 @@ static void tidy_check_lambda(a_type_ptr closure) {
       tidy_report(&p->source_corresp.decl_position, "misc-unused-parameters", msg, name);
     }
   }
+  tidy_check_swappable(r, fscope);
   std::vector<a_variable_ptr> local_vars;
   g_local_vars = &local_vars;
   g_curr_routine = r;

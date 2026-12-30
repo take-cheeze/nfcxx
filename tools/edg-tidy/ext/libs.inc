@@ -753,6 +753,7 @@ static void lib_lambda_pointer(an_expr_node_ptr expr, const LibCall &c) {
   if (o == NULL) return;
   const a_source_position &at = o->expr_range.start.seq != 0 ? o->expr_range.start
                                 : expr->expr_range.start.seq != 0 ? expr->expr_range.start : expr->position;
+  tidy_check_lambda_swappable((a_type_ptr)parent_class_of(r), TRUE);
   lib_report_callee(at, "__invoke");
 }
 
@@ -1291,6 +1292,7 @@ static void lib_class_instantiations(a_type_ptr t) {
                   t->variant.class_struct_union.is_prototype_instantiation)) return;
   a_class_type_supplement_ptr supp = class_type_supp(t);
   if (supp == NULL || supp->assoc_scope == NULL) return;
+  if (lambda) tidy_check_lambda_swappable(t, FALSE);
   for (a_routine_ptr r = supp->assoc_scope->routines; r != NULL; r = r->next) {
     lib_instantiation(r);
   }
