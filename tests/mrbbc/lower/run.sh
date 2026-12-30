@@ -1978,7 +1978,8 @@ prepended|none|module M; def initialize; end; end; class H; prepend M; def initi
 TABLE
 fi
 # TYPE_FLOW, METHOD_LITERAL: `method(:name)` of a literal name that only methods of the program have leaves type flow on, and
-# the parameters of those methods have no kind (the Method's callers give them). A computed name, a builtin's, one of the
+# the parameters of those methods have no kind (the Method's callers give them). A computed name leaves it on too, with
+# the parameters of every method it may name of no kind (METHOD_COMPUTED, the send table below). A builtin's, one of the
 # calls that run a method by its name and a name the program does not define turn it off, as before.
 if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ type_flow_method == $MRBBC_LOWER_ONLY ]]; then
   while IFS='|' read -r label want arg via; do
@@ -2008,7 +2009,7 @@ none|instx:Pt|instx:Pt|def via = 1
 literal|instx:Pt|none|def via = method(:port_in)
 public|instx:Pt|none|def via = public_method(:port_in)
 other|instx:Pt|none|def via(o) = o.method(:port_in)
-computed|none|none|def via(n) = method(n)
+computed|instx:Pt|none|def via(n) = method(n)
 builtin|none|none|def via = method(:puts)
 sender|none|none|def via = method(:send)
 reflective|none|none|def via = method(:instance_variable_set)
@@ -2024,8 +2025,9 @@ fi
 # kind, none of the program's classes for a number) that take the count of arguments (any count with a splat or keywords),
 # or those of the few literal names the name is one of; a writer it may select stores anything. The module then calls
 # mrbbc_send_guard_init (the last column: the runtime refuses the guarded names, lower/type_flow_send_guard.rb and
-# rterr/type_flow_send_guarded.rb). A literal name that is guarded, a computed `method` and a remove_instance_variable the
-# program spells turn the flow off, as do --no-send-guard and --module.
+# rterr/type_flow_send_guarded.rb). A `method` of a computed name is such a send made later, of any count of arguments
+# (METHOD_COMPUTED; rterr/type_flow_method_guarded.rb). A literal name that is guarded, a computed public_method and a
+# remove_instance_variable the program spells turn the flow off, as do --no-send-guard and --module.
 if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ type_flow_send == $MRBBC_LOWER_ONLY ]]; then
   while IFS='|' read -r label want arg two table via; do
     cat > "$work/type_flow_send.rb" <<RUBY
@@ -2075,7 +2077,10 @@ few_guarded|none|none|none|0|def o1(a, b) = 1; def via(f, x) = send(f ? :o1 : :i
 writer|none|none|instx:Pt|1|attr_writer :p; def via(n, v) = send(n, v)
 writer_zero|instx:Pt|instx:Pt|instx:Pt|1|attr_writer :p; def via(n) = send(n)
 literal|none|none|none|0|def via = send(:port_in, 1)
-method|none|none|none|0|def via(n) = method(n)
+method|instx:Pt|none|none|1|def via(n) = method(n)
+method_other|instx:Pt|none|none|1|def via(o, n) = o.method(n)
+method_number|instx:Pt|instx:Pt|instx:Pt|1|def via(n) = 1.method(n)
+public_method|none|none|none|0|def via(n) = public_method(n)
 setter|none|none|instx:Pt|1|def via(n) = send(n, 1); def set(v) = instance_variable_set(:@p, v)
 remover|none|none|none|0|def via(n) = send(n, 1); def set = remove_instance_variable(:@p)
 TABLE

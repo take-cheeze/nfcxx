@@ -1623,6 +1623,8 @@ struct TypeFlow {
   // may be when every load of it is a literal ("" alone: any name), and the methods one of them may select
   std::map<std::pair<const mrb::Irep *, std::size_t>, std::set<std::string>> send_sites;
   std::set<int> sent;
+  // (the send_sites that are a `method` of a computed name: the Method takes arguments of any count)
+  std::set<std::pair<const mrb::Irep *, std::size_t>> method_sites;
   // RUNTIME_READERS: the classes whose bodies define readers of names known at run time (flow_dyn_readers), and
   // whether writers too (RUNTIME_WRITERS)
   std::set<int> dyn_classes;

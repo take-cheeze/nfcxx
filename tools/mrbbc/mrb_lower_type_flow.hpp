@@ -1039,6 +1039,14 @@ const char *flow_refusal(const Shared &sh, const std::vector<const mrb::Irep *> 
             names.insert(lit);
             continue;
           }
+          // METHOD_COMPUTED: `method(name)` of a name no literal gives is a computed send made later, by the Method's
+          // callers: the methods the name may select take anything (the fixpoint's send_sites) and the runtime refuses
+          // a guarded name where it makes the Method (mrbbc_method_new).
+          if (guard && name == "method" && !literal_name(*irep, insns, i, in.args[0] + 1, lit)) {
+            g_flow.send_sites[{irep, in.pc}] = {std::string()};
+            g_flow.method_sites.insert({irep, in.pc});
+            continue;
+          }
         }
         if (const auto at = computed.find(name); at != computed.end() && !raises) {
           // (the prelude's own inject sends the Symbol it was given, which its calls have tested)
@@ -2099,7 +2107,7 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
                 if (r >= in.args[0]) arrs_lose(kind(r));
               }
             }
-            const long argc = positional && !kw ? static_cast<long>(n) - 1 : -1;
+            const long argc = positional && !kw && fl.method_sites.count({&irep, in.pc}) == 0 ? static_cast<long>(n) - 1 : -1;
             const std::vector<std::pair<std::string, int>> held = kws;
             const bool held_splat = kw_splat;
             kws.clear();

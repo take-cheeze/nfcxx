@@ -24057,14 +24057,16 @@ static int send_guard_has(const char *names, const char *key) {
   }
   return 0;
 }
-static __attribute__((noinline)) void send_guard_check(const char *key, int id) {
+static __attribute__((noinline)) void send_guard_check_of(const char *what, const char *key, int id) {
   if (send_guard_has(send_guard_strict, key) || (id < 0 && send_guard_has(send_guard_own, key))) {
     char msg[320];
     snprintf(msg, sizeof msg,
-             "a computed send of '%s' is not supported in a program with type flow (--no-send-guard lowers it without the flow)", key);
+             "a computed %s of '%s' is not supported in a program with type flow (--no-send-guard lowers it without the flow)",
+             what, key);
     mrbbc_raise("NotImplementedError", msg);
   }
 }
+static void send_guard_check(const char *key, int id) { send_guard_check_of("send", key, id); }
 
 static int static_mixins; /* (--static-mixins) */
 void mrbbc_static_mixins(void) { static_mixins = 1; }
@@ -31310,6 +31312,10 @@ void mrbbc_method_new(MV *dst, const MV *recv, const MV *name) {
   if (d == NULL && builtin < 0 && tag_of(&roots[0]) != MRBBC_CLS && host_stream_fd(&roots[0]) < 0 &&
       (method_kernel_call(NULL, key, NULL, 0) || (builtin_name(key) && !core_lacks_method(CORE_LISTS_CUT, &roots[0], key))))
     builtin = METHOD_BY_NAME;
+  /* COMPUTED_SEND_GUARD: the Method runs what a computed send of the name would (the lowering's type flow allows for a
+   * `method` of a computed name as for that send): a guarded name is refused here, an own name unless the receiver has
+   * a method of the program's of it. (A literal name the flow reads is never a guarded one in a program with the table.) */
+  if (send_guard_strict != NULL) send_guard_check_of("method", key, d != NULL && d->id >= 0 ? d->id : -1);
   if (d == NULL && builtin < 0) {
     /* a core method the prelude has as __super__NAME (`constants.map(&method(:const_get))`) */
     MClass *start = tag_of(&roots[0]) == MRBBC_CLS ? class_value_start(&roots[0]) : class_of_value(&roots[0]);

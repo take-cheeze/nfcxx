@@ -1728,6 +1728,12 @@ A `require` turns type flow off unless the build says that every file one names 
 program says so with `closed_requires: true` (`ScriptWorldMrbbcBuild.build`): optcarrot's bundle does, as its remaining
 requires (`zlib`, `stackprof`) name no file of it and are no-ops in the lowered program.
 
+`METHOD_COMPUTED`: `method(name)` of a name no literal gives is a computed send its Method's callers make later. The site
+is one of the guard's (`g_flow.send_sites`, `method_sites`): every method the receiver may have, of any count of
+parameters, takes anything, an Array the receiver is leaves the flow, and the runtime makes the guard's test where it
+makes the Method (`mrbbc_method_new`: "a computed method of 'name' is not supported ..."). `public_method` of a computed
+name, and a Method given as a block argument (`&m`, "a computed block argument"), still turn type flow off.
+
 The splat form (`send(*args)`, `mrbbc_send_splat`) makes the same two tests where it looks the name up
 (`send_splat_rest`): the static test of a rebinder's name (`static_dyn_check`; a name the program does not use
 statically misses the lookup there, and is a NoMethodError or a builtin's call) and the guard's.
