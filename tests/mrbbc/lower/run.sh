@@ -1977,6 +1977,47 @@ super_plain|instx:Pt|class B; def initialize; @p = Pt.new; end; end; class H < B
 prepended|none|module M; def initialize; end; end; class H; prepend M; def initialize; @p = Pt.new; end; def go = @p.tag; end
 TABLE
 fi
+# TYPE_FLOW, METHOD_LITERAL: `method(:name)` of a literal name that only methods of the program have leaves type flow on, and
+# the parameters of those methods have no kind (the Method's callers give them). A computed name, a builtin's, one of the
+# calls that run a method by its name and a name the program does not define turn it off, as before.
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ type_flow_method == $MRBBC_LOWER_ONLY ]]; then
+  while IFS='|' read -r label want arg via; do
+    cat > "$work/type_flow_method.rb" <<RUBY
+class Pt
+  def tag = 1
+end
+class H
+  def initialize(p) = @p = p
+  def go = @p.tag
+  def port_in(a) = a.tag
+  $via
+end
+h = H.new(Pt.new)
+h.port_in(Pt.new) + h.go
+RUBY
+    mrbc -o "$work/type_flow_method.rite" "$work/type_flow_method.rb" > /dev/null 2>&1
+    facts=$("$work/lower" --value="$VALUE" --report-facts "$work/type_flow_method.rite" 2> /dev/null)
+    got=$(echo "$facts" | sed -n 's/.*\/go pc .* tag recv //p')
+    got_arg=$(echo "$facts" | sed -n 's/.*\/port_in pc .* tag recv //p')
+    if [ "$got" != "$want" ] || [ "$got_arg" != "$arg" ]; then
+      echo "FAIL type_flow_method $label: the receivers are '$got' and '$got_arg' ('$want' and '$arg' expected)"
+      fail=1
+    fi
+  done <<'TABLE'
+none|instx:Pt|instx:Pt|def via = 1
+literal|instx:Pt|none|def via = method(:port_in)
+public|instx:Pt|none|def via = public_method(:port_in)
+other|instx:Pt|none|def via(o) = o.method(:port_in)
+computed|none|none|def via(n) = method(n)
+builtin|none|none|def via = method(:puts)
+sender|none|none|def via = method(:send)
+reflective|none|none|def via = method(:instance_variable_set)
+by_symbol|none|none|def inject(a) = a; def via = method(:inject)
+undefined|none|none|def via = method(:nope)
+maker|none|none|def via = H.method(:new)
+unbound|none|none|def via = H.instance_method(:port_in)
+TABLE
+fi
 
 # --module-natives: a send on the constant module calls the host's entry, also where the escape plan watches an argument (seek's
 # parameters) and with a literal alias_method in the program; not when the program gives the module a method of the name.

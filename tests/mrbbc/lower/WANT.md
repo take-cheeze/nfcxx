@@ -173,3 +173,4 @@ sort_large and sym_block_kept are CRuby's: mruby has no tally or each_cons in th
 fast_entry_inline, const_site, dyn_attr_ic and dyn_send_cache are CRuby's: this build of mruby has no send, instance_variable_set, remove_const or
 const_set.
 attr_link is CRuby's run (the pinned mruby has no `instance_method`).
+type_flow_method_literal is CRuby's run (the pinned mruby has no `method`).

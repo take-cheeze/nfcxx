@@ -1610,7 +1610,7 @@ does not hide a kind. A send to a proved class then takes the method or the vari
 It is right only while the program's own code is all that calls its methods and stores its variables, so:
 
 - a name also in a Symbol, an alias, a builtin, a hook or a native gives its parameters no kind;
-- a program that computes a call (`send`, `define_method`, `instance_variable_set`, `inject(sym)` of an unknown Symbol, ...)
+- a program that computes a call (`send`, `method(x)`, `define_method`, `instance_variable_set`, `inject(sym)` of an unknown Symbol, ...)
   or loads code has no type flow at all. Loading code is Kernel's `load`, and, without `--closed-requires`,
   `require`, `require_relative` and `autoload`, which may name a file the program lacks;
 - a `method_missing` that an instance method of a class or module declares (`METHOD_MISSING`) costs only what may reach it: a
@@ -1641,6 +1641,14 @@ what the superclass's `initialize` sets): what is stored after it is not counted
 `initialize` (it may be the one `super` runs). A body the walk covers (an `initialize`, a helper, a block run at once) may run
 before the variable is set, so a read there is nil-or-kind unless every path of every walk to it has stored the variable
 (`g_flow.init_read`). `MRBBC_FLOW_INIT=Class` says where self escapes in that class's `initialize`.
+
+`METHOD_LITERAL`: `method(:name)` and `public_method(:name)` of a literal name that only methods of the program have (not a
+builtin's, a native's or one of the calls that run a method by name) do not turn type flow off. The Method object runs a
+method of the name on a receiver and with arguments the facts do not follow, as a `&:name` does: the name's methods have
+parameters of no kind, an Array they return is out of the flow, and the call of the Method gives anything. A computed name
+(`method(x)`) still turns type flow off, and so does a computed `send`: the name may be a builtin's that the facts must know
+of (`instance_variable_set`, `method`, `new`, `to_enum`), and the runtime's check of a computed name (`static_dyn_check`)
+refuses the rebinders only.
 
 With `--type-flow-in`, a note says why there is no type flow. `--no-type-flow` turns it off, and `--report-facts` lists the kinds.
 

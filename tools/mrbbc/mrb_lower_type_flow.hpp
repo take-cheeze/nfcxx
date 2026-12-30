@@ -814,6 +814,18 @@ const char *flow_refusal(const Shared &sh, const std::vector<const mrb::Irep *> 
         // (type_class_prepare's blockless_raising_eval: an eval with no block runs no Ruby)
         const bool raises = in.op != mrb::OP_SENDB && in.op != mrb::OP_SSENDB &&
                             (name == "eval" || name == "instance_eval" || name == "class_eval" || name == "module_eval");
+        // METHOD_LITERAL: `method(:name)` of a literal name that only methods of the program have. The Method object runs
+        // one of them, on a receiver and with arguments the facts do not follow, as a `&:name` does: the name is open.
+        if ((name == "method" || name == "public_method") && (in.op == mrb::OP_SEND || in.op == mrb::OP_SSEND) &&
+            in.args.at(2) == 1) {
+          std::string lit;
+          if (literal_name(*irep, insns, i, in.args[0] + 1, lit) && sh.methods_named.count(lit) != 0 && !mruby_builtin_name(lit) &&
+              sh.native_names.count(lit) == 0 && computed.count(lit) == 0 && kFlowBySymbol.count(lit) == 0 && lit != "to_proc" &&
+              lit != "new" && lit != "initialize") {
+            names.insert(lit);
+            continue;
+          }
+        }
         if (const auto at = computed.find(name); at != computed.end() && !raises) {
           // (the prelude's own inject sends the Symbol it was given, which its calls have tested)
           const auto home = sh.frame_owner.find(irep);
