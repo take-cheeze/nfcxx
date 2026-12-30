@@ -2,7 +2,7 @@
 # Differential test of the nfcxx Lean route: each fixture is run by Lean itself (`lean --run`) and through
 # scripts/lean-pathb-run.sh (LeanPathB -> lean_lower -> QBE -> cc), with the same arguments, and the two must write
 # the same bytes to stdout and to stderr and end with the same status. What Lean prints is the specification; no
-# expected output is kept here.
+# expected output is kept here. Refused.lean holds programs the route must refuse at export, with the reason.
 # Exit 77 (skip) when lean, lake, or ruby is not available.
 set -u
 src="$(cd "$(dirname "$0")" && pwd)"
@@ -41,12 +41,30 @@ check() {
   fi
 }
 
+# refused FIXTURE ENTRY REASON: the route refuses the entry at export, naming the reason, and Lean runs the fixture.
+refused() {
+  local fixture=$1 entry=$2 reason=$3
+  local tag="$fixture $entry"
+  n=$((n + 1))
+  if ! (cd "$root/lean" && lean --run "$src/$fixture" 3) > "$work/want.out" 2> "$work/want.err"; then
+    echo "FAIL $tag: Lean does not run the fixture"; sed 's/^/  /' "$work/want.err" | head -20; fail=1; return
+  fi
+  if QBE="$qbe" bash "$root/scripts/lean-pathb-run.sh" -o "$work/prog" "$src/$fixture" "$entry" > "$work/build.log" 2>&1; then
+    echo "FAIL $tag: the nfcxx route builds it (expected a refusal: $reason)"; fail=1; return
+  fi
+  if ! grep -q "refused: .*$reason" "$work/build.log"; then
+    echo "FAIL $tag: refused, but not for: $reason"; sed 's/^/  /' "$work/build.log" | head -20; fail=1
+  fi
+}
+
 check Show.lean 998
 check Show.lean 5000
 check Show.lean 4
+refused Refused.lean mainExcept "the Monad dictionary of Except/Option is passed to twice"
+refused Refused.lean mainOption "the Monad dictionary of Except/Option is passed to twice"
 
 if [ "$fail" != 0 ]; then
   echo "FAIL tests/lean-pathb/diff"
   exit 1
 fi
-echo "PASS tests/lean-pathb/diff ($n runs agree with Lean)"
+echo "PASS tests/lean-pathb/diff ($n runs: the output agrees with Lean, or the refusal is the expected one)"
