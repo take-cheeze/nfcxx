@@ -57398,6 +57398,7 @@ int mrbbc_worker_join(MrbbcWorker *w, MV *ret, MrbbcCallError *error) {
  *
  *   r = ThreadRactor.new { ... }     the block starts on a thread of its own
  *   ThreadRactor.value_of(r)         waits for it: the block's value, or its error raised here; the same value at every call
+ *   r.value                          the same, in a program that has no method or accessor `value` of its own
  *   ThreadRactor.make_shareable(x)   x and what it refers to, frozen, and made ready for threads that only read: x
  *   ThreadRactor.shareable?(x)       whether that is so
  *
@@ -57556,15 +57557,25 @@ static void ractor_new(MV *dst, const MV *blk) {
 #endif
 }
 
+static void ractor_take(MV *dst, const MV *r, RactorRec *rec);
 /* ThreadRactor.value_of(r) */
 void mrbbc_ractor_value_of(MV *dst, const MV *recv, const MV *r) {
   RactorRec *rec;
-  MV roots[3];
-  MrbbcGCFrameFull frame;
-  MrbbcCallError error;
   ractor_class_check(recv, "value_of");
   rec = ractor_of(r);
   if (rec == NULL) mrbbc_raise("TypeError", "not a ThreadRactor");
+  ractor_take(dst, r, rec);
+}
+/* r.value, where the program has no `value` of its own (mrb_lower_send.hpp) */
+void mrbbc_ractor_value(MV *dst, const MV *recv) {
+  RactorRec *rec = ractor_of(recv);
+  if (rec == NULL) no_method("value", recv);
+  ractor_take(dst, recv, rec);
+}
+static void ractor_take(MV *dst, const MV *r, RactorRec *rec) {
+  MV roots[3];
+  MrbbcGCFrameFull frame;
+  MrbbcCallError error;
   mrbbc_gc_enter((MrbbcGCFrame *)&frame, roots, 3);
   mrbbc_error_roots((MrbbcGCFrame *)&frame, &error, &error);
   rc_fput(&roots[0], *r);
