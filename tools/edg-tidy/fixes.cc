@@ -351,7 +351,11 @@ void trailing_comma(const Source &s, size_t, const Diagnostic &d, Fixes &out) {
       if (s.is(j, ")")) ++depth;
       else if (s.is(j, "(") && --depth == 0) break;
     }
-    if (j > 0 && j != npos && (s.is(j - 2, "{") || s.is(j - 2, ","))) return;
+    if (j > 1 && j != npos && (s.is(j - 2, "{") || s.is(j - 2, ","))) {
+      const std::string &name = s.text(j - 1);
+      const bool upper = std::none_of(name.begin(), name.end(), [](unsigned char c) { return std::islower(c) != 0; });
+      if (upper || s.buf.text.find("#define " + name + "(") != npos) return;
+    }
   }
   if (d.message.find("should have") != npos) out.push_back({at, 0, ","});
 }

@@ -1731,7 +1731,12 @@ static void tidy_check_wave6_operation(an_expr_node_ptr expr) {
     if (op == eok_points_to_static && held->kind == tk_pointer) held = skip_typerefs(held->variant.pointer.type);
     const char *member = ops->next->kind == enk_variable
                              ? tidy_name(&ops->next->variant.variable.ptr->source_corresp)
-                             : tidy_name(&ops->next->variant.routine.ptr->source_corresp);
+                             : ops->next->kind == enk_routine ? tidy_name(&ops->next->variant.routine.ptr->source_corresp) : NULL;
+    if (ops->next->kind == enk_constant) {
+      /* A folded member constant keeps the variable it was read from. */
+      an_expr_node_ptr from = ops->next->variant.constant.ptr->expr;
+      if (from != NULL && from->kind == enk_variable) member = tidy_name(&from->variant.variable.ptr->source_corresp);
+    }
     if ((held->kind == tk_class || held->kind == tk_struct || held->kind == tk_union) && member != NULL &&
         !held->variant.class_struct_union.is_template_class && tidy_name(&held->source_corresp) != NULL &&
         !tidy_in_std(&held->source_corresp)) {
@@ -1740,6 +1745,19 @@ static void tidy_check_wave6_operation(an_expr_node_ptr expr) {
       size_t parts = 1;
       for (size_t at = name.find("::"); at != std::string::npos; at = name.find("::", at + 2)) ++parts;
       if (parts <= 3) hint = name + "::|" + member;
+    } else if ((held->kind == tk_class || held->kind == tk_struct) && member != NULL &&
+               tidy_name(&held->source_corresp) != NULL && tidy_in_std(&held->source_corresp)) {
+      /* The strings of `char` go by their aliases. */
+      const std::string name = tidy_name(&held->source_corresp);
+      a_class_type_supplement_ptr supp = class_type_supp(held);
+      a_template_arg_ptr arg = supp != NULL ? supp->template_arg_list : NULL;
+      if ((name == "basic_string" || name == "basic_string_view") && arg != NULL && arg->kind == tak_type) {
+        a_type_ptr of = skip_typerefs(arg->variant.type);
+        if (of->kind == tk_integer && !of->variant.integer.enum_type && !of->variant.integer.wchar_t_type &&
+            of->variant.integer.int_kind == ik_char) {
+          hint = std::string(name == "basic_string" ? "std::string" : "std::string_view") + "::|" + member;
+        }
+      }
     }
     tidy_report(object->expr_range.start.seq != 0 ? &object->expr_range.start : &expr->expr_range.start,
                 "readability-static-accessed-through-instance",
