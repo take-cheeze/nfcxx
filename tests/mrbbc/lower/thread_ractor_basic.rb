@@ -1,4 +1,4 @@
-# ThreadRactor (a runtime with worker threads: RT_CFLAGS="-DMRBBC_THREADS=1 -pthread" MRBBC_LOWER_FLAGS="--no-rt-direct --no-ic";
+# ThreadRactor (a runtime with worker threads: RT_CFLAGS="-DMRBBC_THREADS=1 -pthread" MRBBC_LOWER_FLAGS="--thread-state";
 # run.sh skips thread_ractor_* without them): blocks run on threads of their own, read what the starter shares, and their values
 # come back as the starter's objects. The .want is CRuby 4.0's run with Ractor and r.value in its place, but for the
 # message of the refused constant, which is this runtime's.

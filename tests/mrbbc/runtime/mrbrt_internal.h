@@ -945,8 +945,8 @@ static inline MObj *obj_of(const MV *v) { return (MObj *)ptr_of(v); }
 struct MTime;
 int mrbbc_truthy_ptr(const void *v); /* mrbrt.h has it for C++ only */
 #if MRBBC_SEPARATE_GEMS
-extern RT_SHARED int unwind_break;
-extern RT_SHARED MV *unwind_home;
+extern RT_SHARED RT_TLS int unwind_break;
+extern RT_SHARED RT_TLS MV *unwind_home;
 #endif
 RT_SHARED void *alloc(size_t n);
 RT_SHARED void ary_fill(MV *dst, const MV *recv, const MV *args, long nargs, const MV *blk);

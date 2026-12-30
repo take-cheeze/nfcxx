@@ -8836,7 +8836,7 @@ bool opsend_call(Ctx &c, int op, const std::string &dst, const std::string &lhs,
   const CallArgs ca = emit_call_args(c, key, c.reg(a), a, 1, 0);
   const std::string blk = nil_block(c, "onil" + std::to_string(c.pc) + "_" + c.fresh().substr(1));
   const std::string cell = "mrbbc_opic" + std::to_string(sh.ivar_ics++);
-  sh.data << "(global \"" << cell << "\" (array 48 char) 48 8 (static) (init (zero 0 48)))\n";
+  sh.data << "(global \"" << cell << "\" (array 48 char) 48 8 (static)" << cache_cell_tls() << " (init (zero 0 48)))\n";
   const std::string id = c.fresh(), neg = c.fresh();
   opsend_find(c, id, c.reg(a), "@\"" + symbol_data(sh, name) + "\"", "@\"" + cell + "\"");
   esc_send_hook(c, id, name, a, 1);

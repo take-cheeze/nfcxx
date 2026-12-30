@@ -6,7 +6,7 @@ results over without a copy, with nothing but the rules below between them.
 
 A program lowered by `tools/mrbbc` can run blocks on threads of their own. It is a build option of the runtime
 (`tests/mrbbc/runtime/mrbrt.c`, "Worker threads" and "ThreadRactor"): `-DMRBBC_THREADS=1 -pthread`, the 8-byte value layout, and a
-lowering with `--no-rt-direct --no-ic`. Without the option nothing changes, and `ThreadRactor.new` raises `NotImplementedError`.
+lowering with `--thread-state` (bc2cpp's mrbbc backend adds it when `RT_CFLAGS` has `MRBBC_THREADS=1`). Without the option nothing changes, and `ThreadRactor.new` raises `NotImplementedError`.
 
 ```ruby
 table = ThreadRactor.make_shareable(build_table)        # frozen, deep, and ready for readers
@@ -46,14 +46,14 @@ ThreadRactor that needs them, or the ThreadRactor's first use raises.
 ## Limits
 
 - The 4-byte value layout has another allocator and no workers yet (`mrbbc_workers_available()` is 0 there).
-- The lowered code's inline caches are off (`--no-ic`) and its state is reached through calls (`--no-rt-direct`): a threaded
-  build is slower on one thread. Other cells of the lowered code (a site's Symbol, a constant's slot) are still one process's;
-  they hold the same value whoever fills them.
+- `--thread-state` declares the runtime's per-thread state thread-local in the lowered code and gives each thread its own
+  cache cells (a send's, an instance variable's, an operator's, a Symbol's), zeroed at its start. A threaded build runs one
+  thread as fast as a plain one: `pathb-ir-flat` on `sqlite3.c`'s IR takes 1.01 s either way with 8-byte values (1.32 s with
+  the caches off, `--no-rt-direct --no-ic`, which also works). The cells that hold a value of the program (a literal's String
+  or Float, a constant's slot) stay the process's, and are not filled while a ThreadRactor runs.
 - An object a ThreadRactor did not make is not protected from its writes: sharing an unfrozen object is a data race.
 - A thread's state is about 15 MB of address space, cut from its stack's mapping; a worker's stack is asked for by size
   (`MRBBC_WORKER_STACK`, 16 MiB for the program).
-- `--no-ic` alone fails four programs of `tests/mrbbc/lower` (core_subclass_super_more, param_facts_self,
-  proven_arm_core_sub, string_subclass_sql), with or without threads.
 
 ## C level
 
@@ -71,4 +71,4 @@ One shared Array of 192,000 pairs, 64 passes that fill a Hash, split over n Thre
 
 `tests/mrbbc/runtime/worker_test.c` (run.sh: plain, a small threshold, ThreadSanitizer) and
 `tests/mrbbc/lower/thread_ractor_basic.rb`, which `tests/mrbbc/lower/run.sh` runs only with
-`RT_CFLAGS="-DMRBBC_THREADS=1 -pthread" MRBBC_LOWER_FLAGS="--no-rt-direct --no-ic"`.
+`RT_CFLAGS="-DMRBBC_THREADS=1 -pthread" MRBBC_LOWER_FLAGS="--thread-state"`.
