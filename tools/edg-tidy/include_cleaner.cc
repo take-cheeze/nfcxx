@@ -493,7 +493,7 @@ bool ends_in_intrin(const std::string &path) {
   return path.size() > 8 && path.compare(path.size() - 8, 8, "intrin.h") == 0;
 }
 
-Unit read_unit(const std::string &main_path, const std::string &preprocessed) {
+Unit parse_unit(const std::string &main_path, const std::string &preprocessed) {
   Unit u;
   std::unordered_map<std::string, int> ids;
   auto file_of = [&](const std::string &name) {
@@ -591,6 +591,21 @@ Unit read_unit(const std::string &main_path, const std::string &preprocessed) {
   drop_attributes(toks);
   Parser(toks, u.decls).run();
   return u;
+}
+
+/* The last unit parsed: the cleaner and then each header's googletest check
+   read the same preprocessed text. */
+const Unit &read_unit(const std::string &main_path, const std::string &preprocessed) {
+  static Unit unit;
+  static std::string path, text;
+  static bool have = false;
+  if (!have || main_path != path || preprocessed != text) {
+    path = main_path;
+    text = preprocessed;
+    unit = parse_unit(path, text);
+    have = true;
+  }
+  return unit;
 }
 
 /* Which parameters of each macro only make other tokens (`#x`, `a_##x`), or are
@@ -804,7 +819,7 @@ std::vector<Diagnostic> include_cleaner(const std::string &path, const std::stri
   std::vector<Diagnostic> out;
   if (preprocessed.empty()) return out;
   static const Standard standard;
-  Unit u = read_unit(path, preprocessed);
+  const Unit &u = read_unit(path, preprocessed);
 
   std::vector<std::regex> ignored;
   for (size_t p = 0; p < ignore_headers.size();) {
@@ -1404,7 +1419,9 @@ std::vector<Diagnostic> include_cleaner(const std::string &path, const std::stri
         for (const std::string &n : q->second) {
           /* A std name the table places elsewhere is not this header's. */
           if (standard.headers.count(n)) continue;
-          for (int f : u.decls.symbols[n]) named |= p.files.count(f) != 0;
+          const auto sym = u.decls.symbols.find(n);
+          if (sym == u.decls.symbols.end()) continue;
+          for (int f : sym->second) named |= p.files.count(f) != 0;
         }
       }
       if (named) break;
@@ -1442,7 +1459,7 @@ std::vector<Diagnostic> upgrade_googletest_case(const std::string &path, const s
                                                 const std::string &preprocessed) {
   std::vector<Diagnostic> out;
   if (!may_use_test_case(text)) return out;
-  Unit u = read_unit(path, preprocessed);
+  const Unit &u = read_unit(path, preprocessed);
   auto declared = [&](const char *q) { return u.decls.symbols.count(q) != 0; };
   auto report = [&](const Token &t) {
     out.push_back({path, t.line, t.col, "google-upgrade-googletest-case",

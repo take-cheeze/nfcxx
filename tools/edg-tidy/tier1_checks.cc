@@ -534,6 +534,26 @@ struct BodyCounts {
   long long branches = 0, variables = 0, nesting = 0;
 };
 
+/* How many initializers stand between the parameter list closing at `rp` and
+   the body at `lb`. */
+static int member_initializers(const std::vector<Tok> &toks, size_t rp, size_t lb) {
+  size_t k = rp + 1;
+  for (int depth = 0; k < lb && !(depth == 0 && toks[k].kind == EDG_TOK_COLON); ++k) {
+    if (toks[k].kind == EDG_TOK_LPAREN) ++depth;
+    else if (toks[k].kind == EDG_TOK_RPAREN) --depth;
+  }
+  if (k >= lb) return 0;
+  int count = 1;
+  for (int depth = 0; ++k < lb;) {
+    const int kind = toks[k].kind;
+    if (kind == EDG_TOK_LPAREN || kind == EDG_TOK_LBRACE || kind == EDG_TOK_LT) ++depth;
+    else if (kind == EDG_TOK_RPAREN || kind == EDG_TOK_RBRACE || kind == EDG_TOK_GT) --depth;
+    else if (kind == EDG_TOK_GT_GT) depth -= 2;
+    else if (kind == EDG_TOK_COMMA && depth == 0) ++count;
+  }
+  return count;
+}
+
 static BodyCounts body_counts(const std::vector<Tok> &toks, size_t lb, size_t rb) {
   BodyCounts c;
   long long depth = 0;
@@ -4081,6 +4101,8 @@ void check_wave4_rules(const SourceBuffer &buf,
       if (toks[k].kind == EDG_TOK_SEMI) ++stmts;
     }
     const char *fs = "readability-function-size";
+    /* A constructor's initializers are statements too, as clang counts. */
+    if (option_bool(fs, "CountMemberInitAsStmt", true)) stmts += member_initializers(toks, rp, lb);
     /* As clang-tidy: parameters and lines have no limit unless an option sets one. */
     const long long params = rp == i + 1 || (rp == i + 2 && toks[i + 1].is_id("void")) ? 0 : commas + 1;
     auto over = [&](const char *option, long long def, long long value) {
@@ -6785,6 +6807,21 @@ class UseAfterMove {
     if (!scopes_.empty()) scopes_.back().push_back(name);
   }
 
+  /* The further declarators of `T a, b = x, *c;` after the first, at `name`. */
+  void declare_rest(size_t name, size_t e, const std::string &type, State &s) {
+    for (size_t j = name + 1, depth = 0; j < e; ++j) {
+      if (is(j, "(") || is(j, "[") || is(j, "{")) ++depth;
+      else if (is(j, ")") || is(j, "]") || is(j, "}")) --depth;
+      if (depth != 0 || !is(j, ",")) continue;
+      size_t k = j + 1;
+      while (is(k, "*") || is(k, "&") || is(k, "const")) ++k;
+      if (k < e && ident(k) && (k + 1 == e || is(k + 1, ",") || is(k + 1, "=") || is(k + 1, "(") ||
+                                is(k + 1, "{") || is(k + 1, "["))) {
+        declare(toks_[k].text, type, s);
+      }
+    }
+  }
+
   void params(size_t open, size_t close, State &s) {
     for (const auto &part : split_params(open, close)) {
       size_t end = top_level(part.first, part.second, "=");
@@ -7091,6 +7128,7 @@ class UseAfterMove {
           type = "shared_ptr ";
         }
         declare(toks_[name].text, type, s);
+        declare_rest(name, e, type, s);
       } else if (assign == b + 1 && ident(b)) {
         expr(assign + 1, e, s);
         s.moved.erase(toks_[b].text);
@@ -7117,6 +7155,7 @@ class UseAfterMove {
     if (name < e) {
       walk(name + 1, e, s);
       declare(toks_[name].text, join(b, name), s);
+      declare_rest(name, e, join(b, name), s);
       return;
     }
     if (is(b, "auto")) { /* structured binding */
@@ -7807,7 +7846,10 @@ void check_wave8_rules(const SourceBuffer &buf, const std::vector<Tok> &toks, bo
 void check_unvisited_declarations(const SourceBuffer &buf, const std::vector<Tok> &toks, bool is_cpp,
                                   const CheckFilter &filter, std::vector<Diagnostic> &out) {
   const bool do_length = filter.is_enabled("readability-identifier-length");
-  const bool do_trailing = is_cpp && filter.is_enabled("modernize-use-trailing-return-type");
+  /* all_except_auto needs the types: the semantic pass reports those itself. */
+  const std::string lambdas = option_string("modernize-use-trailing-return-type", "TransformLambdas", "all");
+  const bool do_trailing = is_cpp && filter.is_enabled("modernize-use-trailing-return-type") && lambdas != "none" &&
+                           (lambdas != "all_except_auto" || !edg_tidy_semantic_run);
   if (!do_length && !do_trailing) return;
 
   const size_t n = toks.size(), npos = std::string::npos;

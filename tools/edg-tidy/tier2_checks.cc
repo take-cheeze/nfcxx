@@ -24,8 +24,8 @@ struct HostToolchainInfo {
   bool initialized = false;
 };
 
-static std::string run_capture(const char *cmd) {
-  FILE *fp = popen(cmd, "r");
+/* What a command started with popen printed. */
+static std::string read_and_close(FILE *fp) {
   if (!fp) return {};
   std::string out;
   char buf[512];
@@ -62,8 +62,7 @@ static std::vector<std::string> parse_sys_includes(const std::string &output) {
   return dirs;
 }
 
-static std::string detect_gnu_version() {
-  std::string ver = run_capture("g++ -dumpfullversion -dumpversion 2>/dev/null");
+static std::string gnu_version_of(const std::string &ver) {
   int maj = 0, min = 0, pat = 0;
   if (sscanf(ver.c_str(), "%d.%d.%d", &maj, &min, &pat) >= 2 && maj > 0) {
     char buf[32];
@@ -76,11 +75,13 @@ static std::string detect_gnu_version() {
 static const HostToolchainInfo &get_host_toolchain() {
   static HostToolchainInfo info;
   if (!info.initialized) {
-    info.cxx_sys_includes =
-        parse_sys_includes(run_capture("g++ -v -x c++ -E /dev/null 2>&1"));
-    info.c_sys_includes =
-        parse_sys_includes(run_capture("gcc -v -x c -E /dev/null 2>&1"));
-    info.gnu_version = detect_gnu_version();
+    /* The three run at once. */
+    FILE *cxx = popen("g++ -v -x c++ -E /dev/null 2>&1", "r");
+    FILE *cc = popen("gcc -v -x c -E /dev/null 2>&1", "r");
+    FILE *version = popen("g++ -dumpfullversion -dumpversion 2>/dev/null", "r");
+    info.cxx_sys_includes = parse_sys_includes(read_and_close(cxx));
+    info.c_sys_includes = parse_sys_includes(read_and_close(cc));
+    info.gnu_version = gnu_version_of(read_and_close(version));
     info.initialized = true;
   }
   return info;
@@ -580,6 +581,19 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
          d.check == "cppcoreguidelines-pro-type-static-cast-downcast" ||
          d.check == "performance-unnecessary-value-param") && sd.entity_name) {
       d.hint = sd.entity_name;
+    }
+    if (d.check == "modernize-use-trailing-return-type") {
+      if (d.message.find("this lambda") == std::string::npos) {
+        if (!option_bool(d.check, "TransformFunctions", true)) continue;
+      } else {
+        const std::string lambdas = option_string(d.check, "TransformLambdas", "all");
+        if (lambdas == "none") {
+          d.hint.clear();
+          d.message = kWithdraw;
+          out_diags.push_back(d);
+          continue;
+        }
+      }
     }
     size_t at = buf.offset_of(sd.line, sd.col);
     /* A parameter a macro writes is not at its name. */

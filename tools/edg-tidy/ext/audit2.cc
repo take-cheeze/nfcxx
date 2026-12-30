@@ -887,6 +887,25 @@ void redundant_casting(const TokenPass &pass, const Decls &decls) {
   const auto spelled = [](const Decl &d, int extra) {
     return d.full + (d.stars + extra ? " " + std::string(d.stars + extra, '*') : "");
   };
+  /* `using I = int;`, `typedef long L;`: what the file's own aliases of the
+     built-in types stand for, which IgnoreTypeAliases sees through. */
+  std::unordered_map<std::string, std::string> aliases;
+  if (option_bool(check, "IgnoreTypeAliases", false)) {
+    for (size_t i = 0; i + 3 < n; ++i) {
+      const bool use = t[i].is_id("using") && t[i + 2].kind == EDG_TOK_ASSIGN;
+      if (!use && !t[i].is_id("typedef")) continue;
+      std::string type;
+      size_t j = i + (use ? 3 : 1);
+      while (j < n && builtin.count(t[j].text)) type += (type.empty() ? "" : " ") + t[j++].text;
+      if (type.empty() || j >= n) continue;
+      if (use && t[j].kind == EDG_TOK_SEMI) aliases[t[i + 1].text] = type;
+      if (!use && j + 1 < n && t[j + 1].kind == EDG_TOK_SEMI) aliases[t[j].text] = type;
+    }
+  }
+  const auto meant = [&](const std::string &type) {
+    const auto it = aliases.find(type);
+    return it == aliases.end() ? type : it->second;
+  };
   for (size_t i = 0; i + 3 < n; ++i) {
     decls.at = i;
     Decl to;
@@ -930,7 +949,7 @@ void redundant_casting(const TokenPass &pass, const Decls &decls) {
         same = k > first && to.type == "int" && t[k].text.find_first_not_of("0123456789") == std::string::npos;
       } else {
         const Decl *x = is_word(t[k]) ? decls.var(t[k].text) : nullptr;
-        same = x && !x->array && (!d || d->full == x->full);
+        same = x && !x->array && (!d || meant(d->full) == meant(x->full));
         d = x;
       }
     }
@@ -942,14 +961,16 @@ void redundant_casting(const TokenPass &pass, const Decls &decls) {
       const size_t e = read_type(t, first + 2, inner);
       literal = e != first + 2 && t[e].kind == EDG_TOK_GT && inner.full == to.full && inner.stars == to.stars;
     }
-    if (!literal && (!same || !d || d->full != to.full || d->stars + address != to.stars || d->constant)) {
+    if (!literal && (!same || !d || meant(d->full) != meant(to.full) || d->stars + address != to.stars ||
+                     d->constant)) {
       continue;
     }
     static const std::unordered_set<std::string> classes = {"string", "vector", "map", "set", "unique_ptr"};
-    if (to.stars == 0 && !builtin.count(to.type)) continue;
+    if (to.stars == 0 && !builtin.count(meant(to.type))) continue;
+    const std::string aka = aliases.count(to.full) != 0 && to.stars == 0 ? " (aka '" + meant(to.full) + "')" : "";
     report_once(pass, t[start].line, t[start].col, check,
-                "redundant explicit casting to the same type '" + spelled(to, 0) +
-                    "' as the sub-expression, remove this casting");
+                "redundant explicit casting to the same type '" + spelled(to, 0) + "'" + aka +
+                    " as the sub-expression, remove this casting");
   }
 }
 

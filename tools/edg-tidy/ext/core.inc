@@ -421,6 +421,23 @@ static void core_anonymous_members(a_scope_ptr scope) {
       continue;
     }
     if (open.empty() || !open.back()) continue;
+    if (ent.kind == iek_variable &&
+        !edg_tidy_option_bool("llvm-prefer-static-over-anonymous-namespace", "AllowVariableDeclarations", TRUE)) {
+      a_variable_ptr v = (a_variable_ptr)ent.ptr;
+      const char *named = tidy_name(&v->source_corresp);
+      /* A static member counts where it is defined, anything else where it
+         is declared and not just named `extern`. */
+      const a_boolean member = v->source_corresp.is_class_member;
+      if (named != NULL && v->declared_storage_class != sc_extern && e->entity.kind == iek_variable) {
+        const std::string msg =
+            !member && v->declared_storage_class == sc_static
+                ? "place static variable '" + std::string(named) + "' outside of an anonymous namespace"
+                : "variable '" + std::string(named) + "' is declared in an anonymous namespace; prefer using "
+                  "'static' for restricting visibility";
+        tidy_report(&v->source_corresp.decl_position, "llvm-prefer-static-over-anonymous-namespace", msg.c_str());
+      }
+      continue;
+    }
     a_routine_ptr r = NULL;
     if (e->entity.kind == iek_routine) {
       r = (a_routine_ptr)ent.ptr;
@@ -431,7 +448,9 @@ static void core_anonymous_members(a_scope_ptr scope) {
       }
     }
     if (r == NULL || r->compiler_generated || !r->source_corresp.is_class_member || !r->defined ||
-        r->is_defaulted || r->is_deleted || r->inline_in_class_definition) {
+        r->is_defaulted || r->is_deleted ||
+        (r->inline_in_class_definition && edg_tidy_option_bool("llvm-prefer-static-over-anonymous-namespace",
+                                                               "AllowMemberFunctionsInClass", TRUE))) {
       continue;
     }
     const char *name = tidy_name(&r->source_corresp);

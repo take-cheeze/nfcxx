@@ -4,7 +4,11 @@
 #include <cctype>
 #include <cstdlib>
 #include <cstring>
+#include <map>
+#include <regex>
+#include <sstream>
 
+#include "config.h"
 #include "ext.h"
 #include "tier1_checks.h"
 
@@ -872,6 +876,22 @@ void check_tokens(const TokenPass &pass) {
   const bool internal = f.is_enabled("abseil-no-internal-dependencies");
   const bool ctad = f.is_enabled("abseil-cleanup-ctad");
   const bool retry = f.is_enabled("android-comparison-in-temp-failure-retry");
+  /* The macros that retry, and the ones this file defines in terms of them. */
+  std::map<std::string, std::string> retriers;
+  if (retry) {
+    for (const std::string &m : option_list("android-comparison-in-temp-failure-retry", "RetryMacros",
+                                            "TEMP_FAILURE_RETRY")) {
+      retriers[m] = m;
+    }
+    static const std::regex define("^[ \t]*#[ \t]*define[ \t]+(\\w+)\\([^)]*\\)[ \t]*(\\w+)[ \t]*\\(");
+    std::istringstream lines(pass.buf.text);
+    std::smatch m;
+    for (std::string line; std::getline(lines, line);) {
+      if (!std::regex_search(line, m, define)) continue;
+      const auto to = retriers.find(m[2]);
+      if (to != retriers.end()) retriers.emplace(m[1], to->second);
+    }
+  }
   for (size_t i = 0; i < k.size(); ++i) {
     const std::string &w = k[i].text;
     if (trailing && w == "auto") {
@@ -917,7 +937,7 @@ void check_tokens(const TokenPass &pass) {
         pass.report(k[i], "abseil-cleanup-ctad",
                     "prefer absl::Cleanup's class template argument deduction pattern in C++17 and higher");
       }
-    } else if (retry && w == "TEMP_FAILURE_RETRY" && i + 1 < k.size() && k[i + 1].kind == EDG_TOK_LPAREN) {
+    } else if (retry && retriers.count(w) && i + 1 < k.size() && k[i + 1].kind == EDG_TOK_LPAREN) {
       size_t a = i + 1, b = find_matching(k, a);
       if (b == std::string::npos) continue;
       /* through redundant parentheses */
@@ -933,7 +953,7 @@ void check_tokens(const TokenPass &pass) {
         if (depth == 0 && (t == EDG_TOK_EQ_EQ || t == EDG_TOK_EXCLAIM_EQ || t == EDG_TOK_LE ||
                            t == EDG_TOK_GE || t == EDG_TOK_LT || t == EDG_TOK_GT)) {
           pass.report(k[j], "android-comparison-in-temp-failure-retry",
-                      "top-level comparison in TEMP_FAILURE_RETRY");
+                      "top-level comparison in " + retriers.at(w));
           break;
         }
       }

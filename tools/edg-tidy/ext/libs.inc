@@ -1463,8 +1463,9 @@ static void lib_type(a_type_ptr t) {
   /* A class of bases and vptr alone still needs one byte. */
   const unsigned long need = bits == 0 ? 1 : (bits + 7) / 8, size = (unsigned long)t->size,
                       align = (unsigned long)t->alignment;
-  unsigned long best = 128;
-  if (need <= 128) {
+  const unsigned long most = (unsigned long)edg_tidy_option_int("altera-struct-pack-align", "MaxConfiguredAlignment", 128);
+  unsigned long best = most;
+  if (need <= most) {
     for (best = 1; best < need;) best *= 2;
   }
   const char *tn = tidy_name(&t->source_corresp);

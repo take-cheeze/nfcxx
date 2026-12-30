@@ -678,6 +678,11 @@ void const_correctness(const Source &s, size_t i, const Diagnostic &d, Fixes &ou
   if (s.is(at + 1, ")") && s.is(at + 2, "(")) return;
   size_t j = at;
   const bool pointee = starts(d.message, "pointee ") || (!q[1].empty() && q[1].back() == '&');
+  const char *transform = starts(d.message, "pointee ")          ? "TransformPointersAsPointers"
+                          : !q[1].empty() && q[1].back() == '&' ? "TransformReferences"
+                          : !q[1].empty() && q[1].back() == '*' ? "TransformPointersAsValues"
+                                                                : "TransformValues";
+  if (!option_bool(d.check, transform, std::strcmp(transform, "TransformPointersAsValues") != 0)) return;
   /* `static_cast<T *>(name)` further on: const would not survive it. */
   bool in_for = false;
   for (size_t k = at, depth = 0; pointee && k-- > 0 && !s.is(k, "{") && !s.is(k, "}");) {
@@ -841,14 +846,18 @@ void copy_initialization(const Source &s, size_t i, const Diagnostic &d, Fixes &
   if (!constant) out.push_back({s.begin(from), 0, "const "});
   out.push_back({s.end(at - 1), 0, "&"});
 }
+void include(const Source &s, const char *name, Fixes &out);
 
 /* The semantic pass says what the variable's type takes. */
 void init_variables(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
   const auto q = quoted(d.message);
   if (q.empty() || !s.is(i, q[0].c_str()) || i == 0 || d.hint.empty()) return;
-  if (d.hint == " = NAN" && !s.block.has("<math.h>") && s.includes.insert("math.h").second) {
-    const auto at = s.block.inserted("<math.h>");
-    out.push_back({at.first, 0, at.second});
+  if (d.hint == " = NAN") {
+    std::string header = option_string(d.check, "MathHeader", "<math.h>");
+    if (!header.empty()) {
+      if (header[0] != '<') header = "\"" + header + "\"";
+      include(s, header.c_str(), out);
+    }
   }
   out.push_back({s.end(i), 0, d.hint});
 }
@@ -1033,6 +1042,15 @@ std::string std_spelling(const Source &s, const std::string &type) {
   return written ? "std::" + type : type;
 }
 
+/* `0u` and `1.0f` as `UseUpperCaseLiteralSuffix` has them written. */
+std::string literal_suffix(const Diagnostic &d, std::string literal) {
+  if (option_bool(d.check, "UseUpperCaseLiteralSuffix", false) && !literal.empty() &&
+      std::isalpha(static_cast<unsigned char>(literal.back()))) {
+    literal.back() = static_cast<char>(std::toupper(static_cast<unsigned char>(literal.back())));
+  }
+  return literal;
+}
+
 void implicit_bool(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
   const auto q = quoted(d.message);
   if (q.size() < 2) return;
@@ -1108,6 +1126,7 @@ void implicit_bool(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
     else if (from == "double") zero = "0.0";
     else if (from == "long double") zero = "0.0l";
     else if (unsigned_type(from) || !signed_type(from)) zero = "0u";
+    if (!pointer) zero = literal_suffix(d, zero);
     const size_t outer = negated ? i - 1 : i;
     const std::string lead_in = outer > 0 ? s.text(outer - 1) : std::string();
     bool arm = false; /* the last arm of a conditional */
@@ -1145,6 +1164,7 @@ void implicit_bool(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
       else if (to == "double") v += ".0";
       else if (to == "long double") v += ".0l";
       else if (unsigned_type(to)) v += "u";
+      v = literal_suffix(d, v);
       out.push_back({s.begin(i), s.t[i].len, v});
       return;
     }
