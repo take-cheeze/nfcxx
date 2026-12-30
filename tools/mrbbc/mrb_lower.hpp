@@ -222,6 +222,13 @@ struct LowerOptions {
   // --no-rt-direct: RT_DIRECT off; the frame link and unlink, the pending-exit check and the cache epochs go through the
   // runtime's functions and the cells' pointers instead of the runtime's state by name (mrbbc_rt_*, mrbrt.h)
   bool no_rt_direct = false;
+  // --thread-cells: the cells a site's cache keeps (a send's, an instance variable's, an operator's, a simple new's, a packed
+  // class's) are thread-local, so a program whose runtime has worker threads (MRBBC_THREADS, docs/notes/mrbbc-ractor.md) keeps
+  // its inline caches: each thread fills its own, from zero. The cells that are filled once with a value that is the same
+  // for every thread (a literal's, a Symbol's, a constant's slot, a class's word) stay the process's.
+  // The runtime's state that RT_DIRECT reads by name and that such a runtime keeps for each thread (mrbrt.h's RT_TLS names)
+  // is declared thread-local too, so --no-rt-direct is not needed.
+  bool thread_cells = false;
   // --no-mul-inline: an Integer * goes to the runtime too; its inline path (four range checks) is the longest of the operators.
   bool no_mul_inline = false;
   // --compact, --no-compact: the sites are runtime calls instead of inline fast paths (COMPACT in mrb_lower.cpp): a much

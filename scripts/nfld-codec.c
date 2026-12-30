@@ -3,6 +3,7 @@
  * each call gives nil when its library is not there, and nfld then compresses by itself. scripts/nfld-codec-ruby.rb does the
  * same calls under CRuby, so both linkers write the same bytes. */
 #include <dlfcn.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include "mrbrt.h"
@@ -42,27 +43,32 @@ static void *library(const char *name, const char *mac) {
   return h ? h : dlopen(mac, RTLD_NOW | RTLD_LOCAL);
 }
 
+/* What is found once is found by pthread_once: the linker's threads (mrbbc's Ractors, scripts/parallel_map.rb) call these
+ * functions side by side, and one that saw another's half-made answer compressed with the linker's own code instead. */
+static int zlib_found, zstd_found;
+static void find_zlib(void) {
+  void *h = library("libz.so.1", "libz.1.dylib");
+  zlib_found = h != NULL && (*(void **)&z_version = dlsym(h, "zlibVersion")) != NULL &&
+               (*(void **)&z_bound = dlsym(h, "compressBound")) != NULL && (*(void **)&z_adler32 = dlsym(h, "adler32")) != NULL &&
+               (*(void **)&z_init = dlsym(h, "deflateInit2_")) != NULL && (*(void **)&z_deflate = dlsym(h, "deflate")) != NULL &&
+               (*(void **)&z_end = dlsym(h, "deflateEnd")) != NULL;
+}
 static int have_zlib(void) {
-  static int have = -1;
-  if (have < 0) {
-    void *h = library("libz.so.1", "libz.1.dylib");
-    have = h != NULL && (*(void **)&z_version = dlsym(h, "zlibVersion")) != NULL &&
-           (*(void **)&z_bound = dlsym(h, "compressBound")) != NULL && (*(void **)&z_adler32 = dlsym(h, "adler32")) != NULL &&
-           (*(void **)&z_init = dlsym(h, "deflateInit2_")) != NULL && (*(void **)&z_deflate = dlsym(h, "deflate")) != NULL &&
-           (*(void **)&z_end = dlsym(h, "deflateEnd")) != NULL;
-  }
-  return have;
+  static pthread_once_t once = PTHREAD_ONCE_INIT;
+  pthread_once(&once, find_zlib);
+  return zlib_found;
 }
 
+static void find_zstd(void) {
+  void *h = library("libzstd.so.1", "libzstd.1.dylib");
+  zstd_found = h != NULL && (*(void **)&zstd_bound = dlsym(h, "ZSTD_compressBound")) != NULL &&
+               (*(void **)&zstd_compress = dlsym(h, "ZSTD_compress")) != NULL &&
+               (*(void **)&zstd_is_error = dlsym(h, "ZSTD_isError")) != NULL;
+}
 static int have_zstd(void) {
-  static int have = -1;
-  if (have < 0) {
-    void *h = library("libzstd.so.1", "libzstd.1.dylib");
-    have = h != NULL && (*(void **)&zstd_bound = dlsym(h, "ZSTD_compressBound")) != NULL &&
-           (*(void **)&zstd_compress = dlsym(h, "ZSTD_compress")) != NULL &&
-           (*(void **)&zstd_is_error = dlsym(h, "ZSTD_isError")) != NULL;
-  }
-  return have;
+  static pthread_once_t once = PTHREAD_ONCE_INIT;
+  pthread_once(&once, find_zstd);
+  return zstd_found;
 }
 
 /* data[from...to] of the call's arguments, or 0 when they are not that */
@@ -138,9 +144,8 @@ int nfcx_modfn_nfld_zstd(MV *ret, MV *data, MV *from, MV *to, MV *level) {
  * carry-less multiplication and byte sums in vectors where the compiler and the processor have them, several times as fast
  * as SHA-256 is with the processor's instructions, and both over a piece that stays in the cache. */
 static uint32_t zck_crc_table[8][256];
-static void zck_crc_init(void) {
+static void zck_crc_fill(void) {
   uint32_t i, k;
-  if (zck_crc_table[0][1] != 0) return;
   for (i = 0; i < 256; i++) {
     uint32_t c = i;
     for (k = 0; k < 8; k++) c = c & 1 ? 0xedb88320u ^ c >> 1 : c >> 1;
@@ -148,6 +153,10 @@ static void zck_crc_init(void) {
   }
   for (i = 0; i < 256; i++)
     for (k = 1; k < 8; k++) zck_crc_table[k][i] = zck_crc_table[0][zck_crc_table[k - 1][i] & 0xff] ^ zck_crc_table[k - 1][i] >> 8;
+}
+static void zck_crc_init(void) {
+  static pthread_once_t once = PTHREAD_ONCE_INIT;
+  pthread_once(&once, zck_crc_fill);
 }
 /* (c is the register, the complement of the CRC) */
 static uint32_t zck_crc_bytes(uint32_t c, const unsigned char *p, size_t n) {
@@ -175,13 +184,15 @@ static uint32_t zck_adler_bytes(uint32_t a, const unsigned char *p, size_t n) {
   return s2 << 16 | s1;
 }
 #ifdef ZCK_VECTORS
+static int zck_vectors;
+static void zck_find_vectors(void) {
+  unsigned a, b, c, d;
+  zck_vectors = __get_cpuid(1, &a, &b, &c, &d) && (c >> 1 & 1) && (c >> 9 & 1) && (c >> 19 & 1); /* PCLMULQDQ, SSSE3, SSE4.1 */
+}
 static int zck_has_vectors(void) {
-  static int has = -1;
-  if (has < 0) {
-    unsigned a, b, c, d;
-    has = __get_cpuid(1, &a, &b, &c, &d) && (c >> 1 & 1) && (c >> 9 & 1) && (c >> 19 & 1); /* PCLMULQDQ, SSSE3, SSE4.1 */
-  }
-  return has;
+  static pthread_once_t once = PTHREAD_ONCE_INIT;
+  pthread_once(&once, zck_find_vectors);
+  return zck_vectors;
 }
 /* n is a multiple of 16, 64 or more: four 128-bit parts are folded onto the next four, then onto one, and that one is 16
  * bytes whose CRC, from a register of 0, is the whole's (Gopal and others, "Fast CRC Computation for Generic Polynomials

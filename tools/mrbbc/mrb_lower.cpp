@@ -1399,6 +1399,9 @@ bool g_inline_calls = true;
 // frame is linked (ENTER_INLINE) and unlinked (root_frame) in place, a pending exit is a load (emit_unwind_check), and the
 // ivar and send cells compare the epoch itself, which starts at 1 so that a zeroed cell never matches
 bool g_rt_direct = true;
+bool g_thread_cells = false;  // --thread-cells
+// the linkage of a site cache's cell
+const char *cache_cell_linkage() { return g_thread_cells ? "(static) (thread)" : "(static)"; }
 bool g_fast_entry = true;  // FAST_ENTRY (fast_entry_ir)
 bool g_fe_calls = true;   // fast code may be called as a function (fe_function): not under --world-enter
 extern std::map<int, std::string> g_fe_fns;
@@ -4294,7 +4297,7 @@ std::string gem_name_table(Shared &sh, const std::string &prefix, const std::vec
 std::string send_ic(Shared &sh) {
   std::string item = "mrbbc_sendic" + std::to_string(sh.ivar_ics++);
   const std::string bytes = g_value_bytes == 16 ? "80" : "64";
-  sh.data << "(global \"" << item << "\" (array " << bytes << " char) " << bytes << " 8 (static) (init (zero 0 " << bytes << ")))\n";
+  sh.data << "(global \"" << item << "\" (array " << bytes << " char) " << bytes << " 8 " << cache_cell_linkage() << " (init (zero 0 " << bytes << ")))\n";
   return "@\"" + item + "\"";
 }
 
@@ -4363,7 +4366,7 @@ void emit_find_ic(Ctx &c, const std::string &id, const std::string &recv, const 
 std::string ivar_ic(Shared &sh) {
   std::string item = "mrbbc_ivic" + std::to_string(sh.ivar_ics++);
   const char *bytes = g_value_bytes == 16 ? "56" : "48";
-  sh.data << "(global \"" << item << "\" (array " << bytes << " char) " << bytes << " 8 (static) (init (zero 0 " << bytes << ")))\n";
+  sh.data << "(global \"" << item << "\" (array " << bytes << " char) " << bytes << " 8 " << cache_cell_linkage() << " (init (zero 0 " << bytes << ")))\n";
   return "@\"" + item + "\"";
 }
 
@@ -6976,6 +6979,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_jump_thread = options.jump_thread;
   g_cmp_direct = options.cmp_direct && !g_compact;
   g_rt_direct = !options.no_rt_direct;
+  g_thread_cells = options.thread_cells;
   g_no_mul_inline = options.no_mul_inline;
   g_sym_ids = options.sym_ids && !options.module_mode;
   g_strip_symtab = options.strip_symtab && !options.module_mode;
@@ -8273,6 +8277,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_jump_thread = options.jump_thread;
   g_cmp_direct = options.cmp_direct && !g_compact;
   g_rt_direct = !options.no_rt_direct;
+  g_thread_cells = options.thread_cells;
   g_no_mul_inline = options.no_mul_inline;
   g_sym_ids = options.sym_ids && !options.module_mode;
   g_strip_symtab = options.strip_symtab && !options.module_mode;
@@ -8541,6 +8546,12 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
        << "  ))\n"
        << "  (return %10))\n";
     sh.functions += fc.str();
+  }
+  if (g_thread_cells && g_rt_direct) {
+    // (the state RT_DIRECT reads by name that a runtime with threads keeps for each thread: RT_TLS in mrbrt.h)
+    for (const char *name : {"mrbbc_rt_gc_top", "mrbbc_rt_alias_owner", "mrbbc_rt_unwind_pending", "mrbbc_rt_fret_req",
+                             "mrbbc_rt_fret_given", "mrbbc_rt_fret_d"})
+      sh.data << "(global \"" << name << "\" long 8 8 (thread) (extern))\n";
   }
   if (sh.find_and_call_guard || sh.loaded_used) sh.data << "(global \"mrbbc_loaded\" (array 1 char) 1 1 (static) (init (zero 0 1)))\n";
   if (sh.find_and_call_guard) {

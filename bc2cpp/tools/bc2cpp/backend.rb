@@ -149,6 +149,8 @@ module Bc2cppBackend
     end
     # BC2CPP_MRBBC_NO_FLT_INLINE=1: the lowerer's --no-flt-inline
     lower_args << '--no-flt-inline' if ENV['BC2CPP_MRBBC_NO_FLT_INLINE'] == '1'
+    # BC2CPP_MRBBC_THREAD_CELLS=1: the lowerer's --thread-cells (a runtime with worker threads)
+    lower_args << '--thread-cells' if ENV['BC2CPP_MRBBC_THREAD_CELLS'] == '1'
     lower_args.concat(type_flow_args(ENV['BC2CPP_MRBBC_TYPE_FLOW_IN'].to_s, table, natives))
     lower_args.concat(ENV.fetch('BC2CPP_MRBBC_WITHOUT_GEMS', '').split(',').reject(&:empty?).map { |g| "--without-gem=#{g}" })
     # BC2CPP_MRBBC_UNUSED_GEMS=1: the gems the program cannot name are taken out too (the lowerer's --without-unused-gems)

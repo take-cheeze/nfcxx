@@ -654,7 +654,7 @@ module Nfld
                   :interp, :no_interp, :export, :soname, :runpaths, :old_rpath, :symbolic, :symbolic_functions, :defs, :flags1, :gc, :print_gc, :build_id, :gnu_hash, :sysv_hash, :map, :defsyms, :wraps, :version_script, :required, :init_name, :fini_name, :traced, :retain_file, :retained, :auxiliaries, :filter, :audits, :depaudits, :spare_tags,
                   :package_metadata, :undefined_globs, :reverse, :shuffle, :unique, :nocopyreloc, :nonweak, :nonweak_functions, :dynamic_data,
                   :dynamic_lists, :list_binds, :excluded, :unresolved, :muldefs, :relocatable, :stack_size, :sysroot, :keep_boundaries,
-                  :now, :textrel, :page, :image_base, :starts, :check_shlibs, :link_paths, :machine, :dependency_file, :option_files, :icf, :print_icf, :fix_843419, :fix_835769, :pack_relative,
+                  :now, :textrel, :page, :image_base, :starts, :check_shlibs, :link_paths, :machine, :dependency_file, :option_files, :icf, :print_icf, :perf, :fix_843419, :fix_835769, :pack_relative,
                   :scripts, :entry_given, :check_sections
     attr_accessor :relax_gp, :elf32, :discard_all, :error_rwx, :spare_headers, :section_align, :start_stop_visibility
 
@@ -1018,9 +1018,10 @@ module Nfld
       when /\A-color-diagnostics/, /\A-sort-section=/ then nil
       # (they ask for nothing that nfld does otherwise: warnings about other things, statistics, how the process ends)
       when "-w", "-no-warnings", "-warn-once", "-no-warn-common", "-warn-textrel", "-warn-shared-textrel", "-sort-section",
-           "-dc", "-dp", "-no-color-diagnostics", "-perf", "-stats", "-quick-exit", "-no-quick-exit", "-detach", "-no-detach",
+           "-dc", "-dp", "-no-color-diagnostics", "-stats", "-quick-exit", "-no-quick-exit", "-detach", "-no-detach",
            "-no-fat-lto-objects", "-apply-dynamic-relocs", "-discard-none", "-no-error-rwx-segments"
         nil
+      when "-perf" then o.perf = true
       when "-no-icf" then o.icf = nil
       when "-start-lib" then o.inputs << [:lazy, true]
       when "-end-lib" then o.inputs << [:lazy, false]
@@ -1496,6 +1497,8 @@ module Nfld
       @named = nil
       @build_id = nil
       @build_id_sums = false
+      @laps = @o.perf ? [] : nil
+      @lap_from = 0.0
       @trees = []        # the objects of link-time optimization, in the first link
       @translated = nil
       @placed = false
@@ -1538,7 +1541,9 @@ module Nfld
     def tls_module_base = @shared ? @tls_start : @tls_end
 
     def link
+      lap(nil)
       read_all
+      lap("read")
       return optimize unless @trees.empty?
       make_common
       assign_defsyms
@@ -1546,23 +1551,51 @@ module Nfld
       other = @libraries.find { |f| (f.machine == 243) != @riscv }
       raise Error, "#{other.name}: a shared library for another machine" unless other.nil?
       name_versions
+      lap("names")
       collect_garbage if @o.gc
+      lap("gc")
       fold_identical unless @o.icf.nil? || !@o.scripts.empty? # (a linker script says where each section goes)
+      lap("icf")
       assign
+      lap("assign")
       merge_strings if @o.merge
+      lap("merge")
       scan
+      lap("scan")
       synthesize
+      lap("synthesize")
       layout
       place_islands
+      lap("layout")
       if @riscv
         riscv_relax
         layout # (with the code's new sizes)
+        lap("relax")
       end
       define_linker_symbols
       check
       write
+      lap("write")
       write_map unless @o.map.nil?
       write_dependencies unless @o.dependency_file.nil?
+      lap("rest")
+      print_laps
+    end
+
+    # --perf: the time of each stage of the link, on stderr (name: where the time since the last call went; nil starts)
+    def lap(name)
+      return if @laps.nil?
+      now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      @laps << [name, now - @lap_from] unless name.nil?
+      @lap_from = now
+    end
+
+    def print_laps
+      return if @laps.nil?
+      total = 0.0
+      @laps.each { |_, t| total += t }
+      @laps.each { |name, t| $stderr.puts format("nfld: %-10s %7.1f ms", name, t * 1000) }
+      $stderr.puts format("nfld: %-10s %7.1f ms", "all", total * 1000)
     end
 
     # --dependency-file: a rule of make for the output with every file that was read, and an empty one for each, so that

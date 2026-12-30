@@ -212,11 +212,13 @@ module Nfld
       @objects.each do |obj|
         obj.sections.each { |s| code += s.size if !s.nil? && s.live && s.flags & SHF_EXEC != 0 }
       end
-      @objects.each do |obj|
-        actions = {}
-        riscv_actions(obj, gp, code, actions) if @o.relax
-        obj.riscv_shrink(actions).each { |i, cut| moved[obj.sections[i]] = cut }
-        obj.symbols.each_with_index { |sym, i| riscv_moved(obj, sym, moved) if i < obj.first_global && !sym.nil? }
+      riscv_relax_objects(gp, code).each do |found|
+        raise found if found.is_a?(StandardError)
+        n = 0
+        while n < found.size
+          moved[found[n]] = found[n + 1]
+          n += 2
+        end
       end
       @globals.each_value { |sym| riscv_moved(sym.obj, sym, moved) }
       @rels.each do |row| # (a dynamic relocation's addend that is a place in a section)
@@ -226,7 +228,33 @@ module Nfld
       end
     end
 
-    # gp's value when data may be addressed from it: a program at its place, whose start-up code uses the name (and so sets gp)
+    RELAX_APART = 16 # (objects from which several threads pay for themselves)
+
+    # Each object's [section, its cut, ...], or the error that it raised. An object's part writes only what is the object's own
+    # (its bytes, its sections, its local symbols) and reads of the others only what no part writes (the sections' addresses,
+    # the global symbols, which move afterwards), so the objects are dealt out to threads where the runtime has them
+    # (ParallelMap.threads?; processes would keep what they change to themselves).
+    def riscv_relax_objects(gp, code)
+      jobs = [@o.jobs || Nfld.processors, @objects.size].min
+      return @objects.map { |obj| riscv_relax_object(obj, gp, code) } if jobs < 2 || @objects.size < RELAX_APART || !ParallelMap.threads?
+      ParallelMap.map(@objects, jobs) { |obj| riscv_relax_object(obj, gp, code) }
+    end
+
+    def riscv_relax_object(obj, gp, code)
+      actions = {}
+      riscv_actions(obj, gp, code, actions) if @o.relax
+      found = []
+      moved = {}
+      obj.riscv_shrink(actions).each do |i, cut|
+        found << obj.sections[i] << cut
+        moved[obj.sections[i]] = cut
+      end
+      obj.symbols.each_with_index { |sym, i| riscv_moved(obj, sym, moved) if i < obj.first_global && !sym.nil? } unless moved.empty?
+      found
+    rescue StandardError => e # (raised by the caller, in the objects' order: a part that fails is not run again)
+      e
+    end
+
     def riscv_relax_gp
       sym = @globals["__global_pointer$"]
       return nil if !@o.relax || !@o.relax_gp || @o.emit_relocs || @pic || @shared || sym.nil?

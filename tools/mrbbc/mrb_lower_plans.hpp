@@ -8109,7 +8109,7 @@ bool esc_new_fast(Ctx &c, unsigned a, unsigned n, unsigned k) {
   if (k != 0 || n >= 15 || !esc_has_sinit(sh, n)) return false;
   sh.sinit_used = true;
   const std::string cell = "mrbbc_sinitc" + std::to_string(sh.ivar_ics++);
-  sh.data << "(global \"" << cell << "\" (array 128 char) 128 8 (static) (init (zero 0 128)))\n";
+  sh.data << "(global \"" << cell << "\" (array 128 char) 128 8 " << cache_cell_linkage() << " (init (zero 0 128)))\n";
   const std::string ok = c.fresh(), okb = c.fresh();
   const std::string rec = stk_new_rec(c, a, n);  // (objects kept on the stack)
   c.line("(let " + ok + " int (call int &\"" + (rec.empty() ? "mrbbc_new_simple" : "mrbbc_new_stack") + "\" " + c.reg(a) + " " +
@@ -8881,7 +8881,7 @@ bool opsend_call(Ctx &c, int op, const std::string &dst, const std::string &lhs,
   const CallArgs ca = emit_call_args(c, key, c.reg(a), a, 1, 0);
   const std::string blk = nil_block(c, "onil" + std::to_string(c.pc) + "_" + c.fresh().substr(1));
   const std::string cell = "mrbbc_opic" + std::to_string(sh.ivar_ics++);
-  sh.data << "(global \"" << cell << "\" (array 48 char) 48 8 (static) (init (zero 0 48)))\n";
+  sh.data << "(global \"" << cell << "\" (array 48 char) 48 8 " << cache_cell_linkage() << " (init (zero 0 48)))\n";
   const std::string id = c.fresh(), neg = c.fresh();
   opsend_find(c, id, c.reg(a), "@\"" + symbol_data(sh, name) + "\"", "@\"" + cell + "\"");
   esc_send_hook(c, id, name, a, 1);
@@ -9190,7 +9190,7 @@ std::string emit_fnew_fast(Ctx &c, unsigned a, unsigned n, const std::vector<std
   Shared &sh = c.sh;
   sh.sinit_used = true;
   const std::string cell = "mrbbc_sinitc" + std::to_string(sh.ivar_ics++);
-  sh.data << "(global \"" << cell << "\" (array 128 char) 128 8 (static) (init (zero 0 128)))\n";
+  sh.data << "(global \"" << cell << "\" (array 128 char) 128 8 " << cache_cell_linkage() << " (init (zero 0 128)))\n";
   const std::string mask = c.fresh(), ok = c.fresh(), okb = c.fresh(), done = "\"fnew" + c.fresh().substr(1) + "\"";
   c.line("(let " + mask + " long (const long 0))");
   for (const auto &f : args) {

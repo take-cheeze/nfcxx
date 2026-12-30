@@ -56,7 +56,8 @@ end
 settings = lambda do |helper|
   NfcxxMrbbcBuild.settings(["helper #{helper.name}", "build #{helper.build.join(' ')}", "status #{helper.status}",
                             *("type-flow-in #{helper.type_flow}" if helper.type_flow),
-                            *("no-flt-inline" unless helper.float_inline)],
+                            *("no-flt-inline" unless helper.float_inline),
+                            *("threads" if NfcxxMrbbcBuild.threads?(helper))],
                            runtime: NfcxxMrbbcBuild.runtime(helper))
 end
 
@@ -92,7 +93,8 @@ build = lambda do |exe, helper|
                         runtime: NfcxxMrbbcBuild.runtime(helper), core_consts: NfcxxMrbbcBuild::CORE_CONSTS,
                         extra_c: helper.natives ? [File.join(root, "#{helper.natives}.c")] : [],
                         module_natives: helper.natives && File.join(root, "#{helper.natives}.natives"),
-                        type_flow_in: helper.type_flow, float_inline: helper.float_inline)
+                        type_flow_in: helper.type_flow, float_inline: helper.float_inline,
+                        threads: NfcxxMrbbcBuild.threads?(helper), runtime_ractor: helper.threads)
 end
 
 if [jobs, builds.count { |_, helper| helper }].min <= 1

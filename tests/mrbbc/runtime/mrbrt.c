@@ -3060,7 +3060,14 @@ typedef struct MethCache {
 static RT_TLS IvarCache ivar_cache[IVAR_CACHE_SIZE];
 #endif
 #ifndef MRBBC_NO_METH_CACHE
-static RT_TLS MethCache meth_cache[METH_CACHE_SIZE];
+#if MRBBC_THREADS
+/* (megabytes: a worker's is memory of its own, asked for when it starts (worker_main), not a part of the thread's state, which
+ * the C library clears whole at each thread's start) */
+static MethCache meth_cache_first[METH_CACHE_SIZE];
+static __thread MethCache *meth_cache = meth_cache_first;
+#else
+static MethCache meth_cache[METH_CACHE_SIZE];
+#endif
 /* METH_CACHE_PRUNE: a collection takes out the entries that name a class or a method it frees and keeps the others (a server makes
  * and drops a few singleton classes at each request, and would look every name up again after each collection). meth_used: the pairs
  * that have had an entry, so that the walk is as long as the program's lookups are many. */
@@ -23554,7 +23561,12 @@ typedef struct SiteAnswer {
   signed char finder, tag;
   SendIC ic;
 } SiteAnswer;
-static RT_TLS SiteAnswer site_answers[SITE_ANSWERS];
+#if MRBBC_THREADS
+static SiteAnswer site_answers_first[SITE_ANSWERS]; /* (as meth_cache) */
+static __thread SiteAnswer *site_answers = site_answers_first;
+#else
+static SiteAnswer site_answers[SITE_ANSWERS];
+#endif
 /* what an answer for recv goes by, or NULL for a receiver with methods of its own, and for one that is asked itself (a WeakRef) */
 static const void *site_key(const MV *recv, int prim, int plain) {
   if (prim) return class_of_value(recv);
@@ -57449,6 +57461,10 @@ static void *worker_main(void *arg) {
   WorkerCall call;
   thread_state_init();
   in_worker = 1;
+  /* the lookup caches, zeroed pages that cost nothing until they are used */
+  meth_cache = calloc(METH_CACHE_SIZE, sizeof *meth_cache);
+  site_answers = calloc(SITE_ANSWERS, sizeof *site_answers);
+  if (meth_cache == NULL || site_answers == NULL) abort();
   gc_threshold = (size_t)-1 / 2; /* (no collection is ever due: the allocation's fast path stays) */
   mrbbc_gc_enter((MrbbcGCFrame *)&frame, roots, 2);
   mrbbc_error_roots((MrbbcGCFrame *)&frame, &w->error, &w->error);
@@ -57478,6 +57494,8 @@ static void *worker_main(void *arg) {
   w->registered_n = gc_registered_n;
   free(errinfo_stack);
   free(gray);
+  free(meth_cache);
+  free(site_answers);
   return NULL;
 }
 
