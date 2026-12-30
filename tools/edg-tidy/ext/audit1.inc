@@ -646,7 +646,9 @@ static bool dying_init(a_dynamic_init_ptr d, bool local_too, a_source_position *
     return from_dying_string(d->variant.expression, local_too, source);
   }
   if (d->kind == dik_constructor && d->variant.constructor.args != NULL) {
-    a_type_ptr owner = bp::owner_of(d->variant.constructor.ptr);
+    /* A template's code may not have chosen the constructor yet. */
+    a_routine_ptr ctor = d->variant.constructor.ptr;
+    a_type_ptr owner = ctor != NULL ? bp::owner_of(ctor) : NULL;
     if (!is_handle(owner) || bp::std_class(owner, "basic_string_view")) {
       return from_dying_string(d->variant.constructor.args, local_too, source);
     }

@@ -354,3 +354,13 @@ options6_fix macro-typedef modernize-use-using "modernize-use-using.IgnoreMacros
   '#define ID(x) x
 ID(typedef int I;)' '#define ID(x) x
 ID(typedef int I;)'
+
+# A template's view has no constructor chosen yet: the pass must not crash.
+cat > "$TMP/options6/tmplview.cc" <<'XEOF'
+#include <string_view>
+template <class T> void f(T x) { std::string_view v(x); (void)v; }
+template <class T> void g(T x) { std::string_view w{x.data(), 1}; (void)w; }
+void use(const char *p) { f(p); }
+XEOF
+out=$("$BIN" --semantic --checks='-*,bugprone-dangling-handle' "$TMP/options6/tmplview.cc" -- -std=c++17 2>&1 || true)
+assert_eq "options6 dangling-handle template view" "$(grep -c crashed <<<"$out")" "0"
