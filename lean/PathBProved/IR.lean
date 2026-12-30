@@ -9,11 +9,13 @@ no matching arm, `(unreachable)`, arithmetic on anything but numbers, a field a 
 the wrong number of arguments. So a result `some v` is only ever given to a run that reads what was written, and
 every arm of which ends in a `return`.
 
-A value is a tree: a natural number of any size, a constructor with its fields, a closure, or a string. A constructor
-without fields is the number of its index, as the runtime has it. Nothing is said about where a value lives. The dump
-has no reference counts: the lowering adds them, and the runtime updates a string or an array in place when the
-count says nothing else holds it. Here a helper of the runtime is a function of the values it is given, so that such
-an update cannot be seen is part of what the lowering and the runtime are trusted for.
+A value is a tree: a natural number of any size, a constructor with its fields, a closure, a string, an array (its
+elements), or a negative `Int`. A constructor without fields is the number of its index, as the runtime has it. Nothing is said about
+where a value lives. The dump has no reference counts: the lowering adds them, and the runtime updates a string or an
+array in place when the count says nothing else holds it. Here a helper of the runtime is a function of the values it
+is given, an array helper among them (`Array.push a x` is the array `a` with `x` after it, and `a` is still what it
+was), so that such an update cannot be seen by another holder of the value is part of what the lowering and the
+runtime are trusted for.
 
 A join point is a label: `(goto L)` goes on with the operations after `(label L)`. `Op.jp` holds the operations
 before the label and those after it, and the meaning gives a `goto` the latter as a function of the slots.
@@ -34,6 +36,12 @@ inductive Val where
   | clo (f arity : Nat) (caps : List (Option Val))
   /-- A string. -/
   | str (s : String)
+  /-- An array: its elements, in order. Like a string it is a value and nothing else: no place, no count of
+  holders. Only the helpers of the runtime make one or read one (`prim`). -/
+  | arr (elems : List Val)
+  /-- A negative `Int`: `-(n + 1)`. An `Int` that is not negative is the number (`nat`). Only the helpers of the
+  runtime make one or read one (`prim`). -/
+  | negSucc (n : Nat)
 
 instance : Inhabited Val := ⟨.nat 0⟩
 
@@ -46,6 +54,8 @@ def Val.tag : Val → Option Nat
   | .ctor t _ => some t
   | .clo .. => none
   | .str _ => none
+  | .arr _ => none
+  | .negSucc _ => none
 
 /-- Field `i`, as `(proj D S I)` gives it. -/
 def Val.field : Val → Nat → Option Val

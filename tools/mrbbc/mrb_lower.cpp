@@ -89,7 +89,7 @@ constexpr int kMToS = 0, kMSize = 1, kMLength = 2, kMNot = 3, kMInspect = 4, kMF
     kMReal = 75, kMImag = 76, kMConj = 77, kMArg = 78, kMAbs2 = 79, kMRect = 80, kMPolar = 81, kMRealP = 82,
     kMCompareByIdentity = 83, kMSum = 84, kMPath = 85, kMMinmax = 86, kMSvalue = 87, kMToInt = 88, kMAsciiOnly = 89, kMTimesAry = 90,
     kMSucc = 91, kMId2name = 92, kMStart = 93, kMToR = 94, kMNumerator = 95, kMDenominator = 96, kMSingletonClassP = 97,
-    kMPeek = 98, kMRewind = 99, kMEach = 100, kMNext = 101;
+    kMPeek = 98, kMRewind = 99, kMEach = 100, kMNext = 101, kMToStr = 102;
 // The one-argument builtins of mrbbc_send1_more and the block methods of mrbbc_blk_misc (enum mrbbc_send1_more, mrbbc_blk_misc).
 constexpr int kS1ToI = 0, kS1Count = 1, kS1Take = 2, kS1DeleteAt = 3, kS1Replace = 4, kS1ClockGettime = 5, kS1SliceBang = 6, kS1Cover = 7,
               kS1EachSlice = 8, kS1EachCons = 9, kS1HashDefaultEq = 10, kS1MatchBegin = 11, kS1MatchEnd = 12, kS1MatchOffset = 13,
@@ -1414,6 +1414,11 @@ bool g_inline_calls = true;
 // frame is linked (ENTER_INLINE) and unlinked (root_frame) in place, a pending exit is a load (emit_unwind_check), and the
 // ivar and send cells compare the epoch itself, which starts at 1 so that a zeroed cell never matches
 bool g_rt_direct = true;
+bool g_thread_state = false;  // --thread-state
+// A cell that is a cache of one site (an ivar's, a send's, an operator's, a Symbol's): with --thread-state each thread has its
+// own, zeroed, so no thread reads a cell another is writing. (A cell that holds a value of the program, a literal's String or
+// Float, stays the process's.)
+const char *cache_cell_tls() { return g_thread_state ? " (thread)" : ""; }
 bool g_fast_entry = true;  // FAST_ENTRY (fast_entry_ir)
 bool g_fe_calls = true;   // fast code may be called as a function (fe_function): not under --world-enter
 extern std::map<int, std::string> g_fe_fns;
@@ -1636,6 +1641,12 @@ bool g_new_safe = false;  // Class#new of a class object gives an instance of it
 bool g_new_exact = false;  // and of exactly that class: neither `new` nor `allocate` is defined, aliased or native anywhere
 std::set<std::string> g_reopened;  // full names defined by more than one class/module body (type_class_prepare)
 std::set<std::string> g_reopened_after_call;  // subset of g_reopened with an executable send between bodies
+// Subset of g_reopened_after_call that cannot use per-method first-body safety (loop, chain, unvisited, or core class).
+std::set<std::string> g_reopened_unsafe;
+// Reopened classes whose later body calls include/prepend/extend/alias/remove/undef.
+std::set<std::string> g_reopened_mixin_later;
+// (class_full, method_name) pairs defined unconditionally in the class's first body before any executable send.
+std::set<std::pair<std::string, std::string>> g_reopen_first_defs;
 // Call facts (call_facts_prepare; bc2cpp's CALL_FACTS, codegen_call_facts.rb): after `x.m1` returns normally, the receiver
 // is an instance of the one class that answers m1 (g_cf_answer, a ty_inst), so a later send of m2 on it keeps only the
 // arms of the classes on that class's chain (call_facts_send_prepare).
@@ -2837,6 +2848,11 @@ Unboxed unboxed_pair(Ctx &c) {
 // (the address is the data name itself, an operand of the load or store: a register made of it QBE would compute once at
 // the function's entry and keep in a register throughout)
 std::string rt_sym(const char *name) { return std::string("@\"") + name + "\""; }
+// The alias owner a lookup left is dropped before a call that binds no method by a lookup: the store by name, or the
+// runtime's call (--no-rt-direct, the form of a runtime whose state is a thread's own).
+std::string alias_owner_clear_ir() {
+  return g_rt_direct ? "(store long @\"mrbbc_rt_alias_owner\" (const long 0))" : "(eval (call void &\"mrbbc_alias_owner_clear\"))";
+}
 std::string fret_ask_ir() {
   if (!g_rt_direct) return "(eval (call void &\"mrbbc_fret_ask\"))";
   const std::string rq = rt_sym("mrbbc_rt_fret_req"), gv = rt_sym("mrbbc_rt_fret_given");
@@ -4304,7 +4320,7 @@ std::string gem_name_table(Shared &sh, const std::string &prefix, const std::vec
 std::string send_ic(Shared &sh) {
   std::string item = "mrbbc_sendic" + std::to_string(sh.ivar_ics++);
   const std::string bytes = g_value_bytes == 16 ? "80" : "64";
-  sh.data << "(global \"" << item << "\" (array " << bytes << " char) " << bytes << " 8 (static) (init (zero 0 " << bytes << ")))\n";
+  sh.data << "(global \"" << item << "\" (array " << bytes << " char) " << bytes << " 8 (static)" << cache_cell_tls() << " (init (zero 0 " << bytes << ")))\n";
   return "@\"" + item + "\"";
 }
 
@@ -4373,7 +4389,7 @@ void emit_find_ic(Ctx &c, const std::string &id, const std::string &recv, const 
 std::string ivar_ic(Shared &sh) {
   std::string item = "mrbbc_ivic" + std::to_string(sh.ivar_ics++);
   const char *bytes = g_value_bytes == 16 ? "56" : "48";
-  sh.data << "(global \"" << item << "\" (array " << bytes << " char) " << bytes << " 8 (static) (init (zero 0 " << bytes << ")))\n";
+  sh.data << "(global \"" << item << "\" (array " << bytes << " char) " << bytes << " 8 (static)" << cache_cell_tls() << " (init (zero 0 " << bytes << ")))\n";
   return "@\"" + item + "\"";
 }
 
@@ -4686,7 +4702,7 @@ bool zero_arg_method(const std::string &name, int &code) {
       {"exclude_end?", kMRangeExclude}, {"max", kMMax}, {"length", kMLength}, {"!", kMNot}, {"inspect", kMInspect},
       {"first", kMFirst}, {"last", kMLast}, {"reverse", kMReverse}, {"join", kMJoin}, {"message", kMMessage},
       {"name", kMName}, {"superclass", kMSuperclass}, {"class", kMClass}, {"frozen?", kMFrozen}, {"freeze", kMFreeze},
-      {"dup", kMDup}, {"clone", kMClone}, {"nil?", kMNilP}, {"empty?", kMEmptyP}, {"to_sym", kMToSym}, {"intern", kMIntern},
+      {"dup", kMDup}, {"clone", kMClone}, {"nil?", kMNilP}, {"empty?", kMEmptyP}, {"to_sym", kMToSym}, {"intern", kMIntern}, {"to_str", kMToStr},
       {"to_i", kMToI}, {"ord", kMOrd}, {"object_id", kMObjectId}, {"__id__", kMObjectId}, {"source", kMSource},
       {"captures", kMCaptures}, {"pre_match", kMPreMatch}, {"post_match", kMPostMatch}, {"abs", kMAbs},
       {"positive?", kMPositiveP}, {"negative?", kMNegativeP}, {"nonzero?", kMNonzeroP}, {"to_a", kMToA}, {"entries", kMToA},
@@ -6986,6 +7002,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_jump_thread = options.jump_thread;
   g_cmp_direct = options.cmp_direct && !g_compact;
   g_rt_direct = !options.no_rt_direct;
+  g_thread_state = options.thread_state;
   g_no_mul_inline = options.no_mul_inline;
   g_sym_ids = options.sym_ids && !options.module_mode;
   g_strip_symtab = options.strip_symtab && !options.module_mode;
@@ -8282,6 +8299,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_jump_thread = options.jump_thread;
   g_cmp_direct = options.cmp_direct && !g_compact;
   g_rt_direct = !options.no_rt_direct;
+  g_thread_state = options.thread_state;
   g_no_mul_inline = options.no_mul_inline;
   g_sym_ids = options.sym_ids && !options.module_mode;
   g_strip_symtab = options.strip_symtab && !options.module_mode;
@@ -8550,6 +8568,16 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
        << "  ))\n"
        << "  (return %10))\n";
     sh.functions += fc.str();
+  }
+  if (g_thread_state && g_rt_direct) {
+    // (mrbrt.h: these are RT_TLS in a runtime with threads; a plain load of one would not link)
+    const std::string pb = std::to_string(g_pointer_bytes);
+    sh.data << "(global \"mrbbc_rt_gc_top\" (ptr unsigned_char) " << pb << " " << pb << " (thread) (extern))\n"
+            << "(global \"mrbbc_rt_alias_owner\" (ptr unsigned_char) " << pb << " " << pb << " (thread) (extern))\n"
+            << "(global \"mrbbc_rt_unwind_pending\" int 4 4 (thread) (extern))\n"
+            << "(global \"mrbbc_rt_fret_req\" long 8 8 (thread) (extern))\n"
+            << "(global \"mrbbc_rt_fret_given\" long 8 8 (thread) (extern))\n"
+            << "(global \"mrbbc_rt_fret_d\" double 8 8 (thread) (extern))\n";
   }
   if (sh.find_and_call_guard || sh.loaded_used) sh.data << "(global \"mrbbc_loaded\" (array 1 char) 1 1 (static) (init (zero 0 1)))\n";
   if (sh.find_and_call_guard) {

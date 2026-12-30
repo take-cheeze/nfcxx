@@ -288,9 +288,15 @@ build() {
   fi
   qbe_emit "$work/$base.ir" > "$work/$base.ssa" 2> "$work/$base.err" \
     || { echo "emitter: $(cat "$work/$base.err")"; return 1; }
-  "$CODEGEN" "$work/$base.ssa" > "$work/$base.s" 2> "$work/$base.err" || { echo "codegen: $(cat "$work/$base.err")"; return 1; }
-  # shellcheck disable=SC2086
-  cc $RT_CFLAGS -o "$work/$base" "$work/$base.s" "$work/mrbrt.o" "$work/driver.o" "$onig_lib" -lm $RT_LIBS || { echo "link"; return 1; }
+  if [ -z "${QBE:-}" ] && [ "$TARGET" = host ]; then
+    "$CODEGEN" --obj -o "$work/$base.o" "$work/$base.ssa" 2> "$work/$base.err" || { echo "codegen: $(cat "$work/$base.err")"; return 1; }
+    # shellcheck disable=SC2086
+    cc $RT_CFLAGS -o "$work/$base" "$work/$base.o" "$work/mrbrt.o" "$work/driver.o" "$onig_lib" -lm $RT_LIBS || { echo "link"; return 1; }
+  else
+    "$CODEGEN" "$work/$base.ssa" > "$work/$base.s" 2> "$work/$base.err" || { echo "codegen: $(cat "$work/$base.err")"; return 1; }
+    # shellcheck disable=SC2086
+    cc $RT_CFLAGS -o "$work/$base" "$work/$base.s" "$work/mrbrt.o" "$work/driver.o" "$onig_lib" -lm $RT_LIBS || { echo "link"; return 1; }
+  fi
 }
 
 # value_ref SRC OUT: SRC with its last line replaced by p(LAST), the reference program.
@@ -461,6 +467,7 @@ if [ -n "$mrbc_batch" ]; then
       *) base=$(basename "$rb" .rb) ;;
     esac
     [ -n "${MRBBC_LOWER_ONLY:-}" ] && case $base in $MRBBC_LOWER_ONLY) ;; *) continue ;; esac
+    case $base in thread_ractor_*) case " $RT_CFLAGS " in *MRBBC_THREADS=1*) ;; *) continue ;; esac ;; esac  # (worker threads: mrbrt.c, "ThreadRactor")
   [ "$TARGET" = cortex-m4 ] && { [ -f "${rb%.rb}.regexp" ] || [ -f "${rb%.rb}.no_m4" ]; } && continue
     printf '%s\t%s\n' "$rb" "$work/$base.rite" >> "$work/mrbc_batch.list"
   done
@@ -490,6 +497,7 @@ val_res=()
 for rb in "$dir"/*.rb "$wide_ok" "$wide_ext" "$wide_sym" "$wide_blob" "$wide_sdef"; do
   base=$(basename "$rb" .rb)
   [ -n "${MRBBC_LOWER_ONLY:-}" ] && case $base in $MRBBC_LOWER_ONLY) ;; *) continue ;; esac
+  case $base in thread_ractor_*) case " $RT_CFLAGS " in *MRBBC_THREADS=1*) ;; *) continue ;; esac ;; esac  # (worker threads: mrbrt.c, "ThreadRactor")
   [ "$TARGET" = cortex-m4 ] && { [ -f "${rb%.rb}.regexp" ] || [ -f "${rb%.rb}.no_m4" ]; } && continue
   res=$work/res_val_$n
   val_res+=("$res")
@@ -504,6 +512,7 @@ rterr_res=()
 for rb in "$dir"/rterr/*.rb; do
   base=rterr_$(basename "$rb" .rb)
   [ -n "${MRBBC_LOWER_ONLY:-}" ] && case $base in $MRBBC_LOWER_ONLY) ;; *) continue ;; esac
+  case $base in thread_ractor_*) case " $RT_CFLAGS " in *MRBBC_THREADS=1*) ;; *) continue ;; esac ;; esac  # (worker threads: mrbrt.c, "ThreadRactor")
   [ "$TARGET" = cortex-m4 ] && { [ -f "${rb%.rb}.regexp" ] || [ -f "${rb%.rb}.no_m4" ]; } && continue
   res=$work/res_rterr_$nr
   rterr_res+=("$res")
@@ -518,6 +527,7 @@ err_res=()
 for rb in "$dir"/err/*.rb; do
   base=err_$(basename "$rb" .rb)
   [ -n "${MRBBC_LOWER_ONLY:-}" ] && case $base in $MRBBC_LOWER_ONLY) ;; *) continue ;; esac
+  case $base in thread_ractor_*) case " $RT_CFLAGS " in *MRBBC_THREADS=1*) ;; *) continue ;; esac ;; esac  # (worker threads: mrbrt.c, "ThreadRactor")
   [ "$TARGET" = cortex-m4 ] && { [ -f "${rb%.rb}.regexp" ] || [ -f "${rb%.rb}.no_m4" ]; } && continue
   res=$work/res_err_$ne
   err_res+=("$res")
@@ -582,10 +592,10 @@ if "$MRBC" -o "$work/attr.rite" "$dir/ivar_attr_slots.rb" > /dev/null 2>&1 &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids --ivar-slot-hints "$work/attr.rite" > "$work/attr.ir" &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids --no-ivar-slot-hints "$work/attr.rite" > "$work/attr_plain.ir" &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids --ivar-slot-hints --no-accessor-slot-hints "$work/attr.rite" > "$work/attr_noacc.ir"; then
-  if ! grep -q '^  (eval (call void &"mrbbc_getiv_s" %0 %1 (const int [0-9]*) (const int [0-9]*)))$' "$work/attr.ir" ||
-    ! grep -q '^  (eval (call void &"mrbbc_setiv_s" %1 (const int [0-9]*) %6 (const int [0-9]*)))$' "$work/attr.ir" ||
-    grep -q '&"mrbbc_\(getiv\|setiv\)_s"' "$work/attr_plain.ir" ||
-    grep -q '^  (eval (call void &"mrbbc_getiv_s" %0 %1 ' "$work/attr_noacc.ir"; then
+  if ! grep -q '^  (eval (call void &"mrbbc_getiv_[sf]" %0 %1 ' "$work/attr.ir" ||
+    ! grep -q '^  (eval (call void &"mrbbc_setiv_[sf]" %1 ' "$work/attr.ir" ||
+    grep -q '&"mrbbc_\(getiv\|setiv\)_[sf]"' "$work/attr_plain.ir" ||
+    grep -q '^  (eval (call void &"mrbbc_getiv_[sf]" %0 %1 ' "$work/attr_noacc.ir"; then
     echo "FAIL attr slots: the accessors of --ivar-slot-hints are not in their slot form"
     fail=1
   fi
@@ -1666,6 +1676,18 @@ if { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ const_rom_strings_splat_first == $MRBB
   kept=$(crs_static "$work/crsf.ir")
   if [ "$kept" != 1 ] || [ ! -s "$work/crsf.ir" ]; then
     echo "FAIL const_rom_strings_splat_first: $kept constants are static objects (1 expected: KEPT)"
+    fail=1
+  fi
+fi
+# Hash#value? and has_value? under const_rom_strings_kept: they ask the argument `==` with each value, so a program's object
+# given to them gets the constant's Strings. In lower/const_rom_strings_value_eq.rb H and G are asked by a Probe whose ==
+# changes its argument (the test's output shows the changes), and KEPT by no value?: one constant is static.
+if { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ const_rom_strings_value_eq == $MRBBC_LOWER_ONLY ]]; } && [ "$VALUE" = 8 ] && [ "$TARGET" = host ]; then
+  mrbc -o "$work/crve.rite" "$dir/const_rom_strings_value_eq.rb" > /dev/null 2>&1
+  "$work/lower" --value="$VALUE" "$work/crve.rite" > "$work/crve.ir" 2> /dev/null
+  kept=$(crs_static "$work/crve.ir")
+  if [ "$kept" != 1 ] || [ ! -s "$work/crve.ir" ]; then
+    echo "FAIL const_rom_strings_value_eq: $kept constants are static objects (1 expected: KEPT)"
     fail=1
   fi
 fi

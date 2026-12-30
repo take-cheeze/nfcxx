@@ -122,6 +122,10 @@ dynamic() { # NAME DRIVER MODE ARGS...
     # shellcheck disable=SC2086
     NFCXX_NFLD_BACKEND=mrbbc "$driver" $mode "${nfld[@]}" -o native "$@"
     if cmp -s new native; then ok; else bad "$name: the native build writes other bytes"; fi
+    # (the native build relaxes each object on a thread where it has them: scripts/parallel_map.rb; the same by processes)
+    # shellcheck disable=SC2086
+    PARALLEL_MAP_FORK=1 NFCXX_NFLD_BACKEND=mrbbc "$driver" $mode "${nfld[@]}" -o forked "$@"
+    if cmp -s native forked; then ok; else bad "$name: threads and processes write other bytes"; fi
   fi
 }
 for flags in "-O0 -g" "-O2 -fPIE"; do

@@ -648,6 +648,8 @@ void size_empty(const TokenPass &pass, const Decls &decls) {
     const Decl *d = decls.var(name);
     return d && containers.count(d->type);
   };
+  /* ExcludedComparisonTypes: not compared to an empty object. */
+  const std::vector<std::string> excluded = option_list(check, "ExcludedComparisonTypes", "::std::array");
   const auto report = [&](size_t at, const std::string &how, std::vector<FixIt> fix = {}) {
     report_once(pass, t[at].line, t[at].col, check,
                 "the 'empty' method should be used to check for emptiness instead of " + how, std::move(fix));
@@ -716,7 +718,8 @@ void size_empty(const TokenPass &pass, const Decls &decls) {
           t[e + 1].kind == EDG_TOK_RPAREN) {
         empty = true;
       }
-      if (empty) report(i, "comparing to an empty object");
+      const Decl *object = decls.var(t[i].text);
+      if (empty && !(object && names_class(excluded, object->type))) report(i, "comparing to an empty object");
     }
   }
 }
@@ -820,6 +823,7 @@ void string_compare(const TokenPass &pass, const Decls &decls) {
   const char *check = "readability-string-compare";
   if (!pass.is_cpp || !pass.filter.is_enabled(check)) return;
   const Toks &t = pass.toks;
+  const std::vector<std::string> classes = option_list(check, "StringLikeClasses", "");
   const size_t n = t.size();
   for (size_t i = 2; i + 2 < n; ++i) {
     decls.at = i;
@@ -827,7 +831,7 @@ void string_compare(const TokenPass &pass, const Decls &decls) {
     const bool arrow = t[i - 1].kind == EDG_TOK_ARROW;
     if (!arrow && t[i - 1].kind != EDG_TOK_DOT) continue;
     const Decl *d = decls.var(t[i - 2].text);
-    if (!d || !(is_string_type(d->type) || is_view_type(d->type)) || d->stars != (arrow ? 1 : 0)) continue;
+    if (!d || !(classes.empty() ? is_string_type(d->type) || is_view_type(d->type) : names_class(classes, d->type)) || d->stars != (arrow ? 1 : 0)) continue;
     const size_t close = find_matching(t, i + 1);
     if (close == std::string::npos || close + 2 >= n) continue;
     int depth = 0, commas = 0;

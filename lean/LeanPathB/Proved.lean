@@ -61,6 +61,11 @@ structure ReifySt where
   kinds : Std.HashMap FVarId DictKind := {}
   /-- Parameters that are a `StateT` dictionary: any use is refused. -/
   stateT : Std.HashSet FVarId := {}
+  /-- Binders of `instGetElem?OfGetElemOfDecidable` (the instance behind `a[i]?` and `a[i]!`), which is no value:
+  the collection it reads, `array` or `list`. -/
+  getElem : Std.HashMap FVarId String := {}
+  /-- Binders of a field of such an instance: the collection, and whether it is `getElem!` (else `getElem?`). -/
+  getElemFns : Std.HashMap FVarId (String × Bool) := {}
   /-- Whether the exporter still marks the function `(unboxed)`: until it meets a constructor with fields, a
   projection, a partial application, a `cases` that reads the constructor index, or a call of an `Except` wrapper. -/
   allNat : Bool := true
@@ -199,6 +204,40 @@ private def helperOf : Name → Option (Nat × String × Bool)
   | ``Nat.gcd => some (2, "leanrt_nat_gcd", true)
   | _ => none
 
+/-- Functions with erased arguments (a type, a proof) that are one helper of the runtime on their values: the
+number of values, the helper, the order it takes them in, and whether the exporter then stops marking the function
+`(unboxed)`. The array helpers are functions of values in the model (`Val.arr`, the elements): the runtime updates
+an array nothing else holds in place, and that this is never seen is trusted (the note, "What the meaning leaves
+out"). `String.push` is the same for a string. -/
+private def valueHelperOf : Name → Option (Nat × String × List Nat × Bool)
+  | ``Array.mkEmpty => some (1, "leanrt_array_mk_empty", [0], true)
+  | ``mkArray => some (2, "leanrt_array_mk", [0, 1], true)
+  | ``Array.push => some (2, "leanrt_array_push", [0, 1], true)
+  | ``Array.get! => some (3, "leanrt_array_get_bang", [1, 2, 0], true)
+  | ``Array.pop => some (1, "leanrt_array_pop", [0], true)
+  | ``Array.size => some (1, "leanrt_array_size", [0], false)
+  | ``Array.get => some (2, "leanrt_array_get", [0, 1], true)
+  | ``Array.getD => some (3, "leanrt_array_getd", [0, 1, 2], true)
+  | ``Array.set => some (3, "leanrt_array_set", [0, 1, 2], true)
+  | ``Array.set! => some (3, "leanrt_array_set", [0, 1, 2], true)
+  | ``Array.swap => some (3, "leanrt_array_swap", [0, 1, 2], true)
+  | ``Array.toList => some (1, "leanrt_array_tolist", [0], true)
+  | ``String.push => some (2, "leanrt_string_push", [0, 1], true)
+  | ``UInt8.ofNat | ``UInt8.instOfNat => some (1, "leanrt_u8_ofnat", [0], true)
+  | ``UInt16.ofNat | ``UInt16.instOfNat => some (1, "leanrt_u16_ofnat", [0], true)
+  | ``UInt32.ofNat | ``UInt32.instOfNat => some (1, "leanrt_u32_ofnat", [0], true)
+  | _ => none
+
+/-- The comparisons of `UIntN`, numbers below 2^N: `lt`, `eq`, or the helper for `≤`. -/
+private def uintCmp : Name → Option (Option BinOp)
+  | ``instDecidableLtUInt8 | ``instDecidableLtUInt16 | ``instDecidableLtUInt32
+  | ``UInt8.decLt | ``UInt16.decLt | ``UInt32.decLt => some (some .lt)
+  | ``instDecidableLeUInt8 | ``instDecidableLeUInt16 | ``instDecidableLeUInt32
+  | ``UInt8.decLe | ``UInt16.decLe | ``UInt32.decLe => some none
+  | ``instDecidableEqUInt8 | ``instDecidableEqUInt16 | ``instDecidableEqUInt32
+  | ``UInt8.decEq | ``UInt16.decEq | ``UInt32.decEq => some (some .eq)
+  | _ => none
+
 /-- A constructor: its index, the number of its fields, the number of constructors of its type and whether one of
 them has fields. -/
 private def ctorOf (env : Environment) (n : Name) : Option (Nat × Nat × Nat × Bool) :=
@@ -237,6 +276,10 @@ private def reifyLet (env : Environment) (calls : Name → Option (Nat × Nat)) 
     let dict (k : DictKind) : ReifyM (Option Src.LetVal) := do
       modify fun s => { s with kinds := s.kinds.insert fvar k, erased := s.erased.insert fvar }
       return none
+    if let some kind := st.getElem[x]? then
+      if i != 1 && i != 2 then throw "a field of the a[i]! instance other than getElem? and getElem!"
+      modify fun s => { s with getElemFns := s.getElemFns.insert fvar (kind, i == 2), erased := s.erased.insert fvar }
+      return none
     match st.kinds[x]?, i with
     | some .monadExcept, 0 => dict .throw
     | some .monadExcept, _ => throw "a field of MonadExcept other than throw"
@@ -253,8 +296,15 @@ private def reifyLet (env : Environment) (calls : Name → Option (Nat × Nat)) 
       return some (.proj i (← use x))
   | .fvar f args => do
     let fv := args.filterMap fun | .fvar f => some f | _ => none
-    if fv.isEmpty then return some (.alias (← use f))
     let st ← get
+    -- `a[i]?` and `a[i]!` through the instance: the helper of the runtime on the collection and the index (and,
+    -- for `a[i]!`, the default).
+    if let some (kind, bang) := st.getElemFns[f]? then
+      match bang, fv with
+      | false, #[a, i] => notNat; return some (.extern s!"leanrt_{kind}_get_opt" [← use a, ← use i])
+      | true, #[inh, a, i] => notNat; return some (.extern s!"leanrt_{kind}_get_bang" [← use a, ← use i, ← use inh])
+      | _, _ => throw "a[i]? or a[i]! on an unexpected number of values"
+    if fv.isEmpty then return some (.alias (← use f))
     if st.stateT.contains f then throw "a StateT dictionary"
     let wrapper (w : Name) (as : List FVarId) : ReifyM (Option Src.LetVal) := do
       match calls w with
@@ -334,6 +384,22 @@ private def reifyLet (env : Environment) (calls : Name → Option (Nat × Nat)) 
       if fv.size == arity && allFVars then
         if boxed then notNat
         return some (.extern helper (← fv.toList.mapM use))
+    if let some (arity, helper, order, boxed) := valueHelperOf n then
+      if fv.size != arity then throw s!"{n} that is not on {arity} values"
+      if boxed then notNat
+      return some (.extern helper (← order.mapM fun i => use fv[i]!))
+    if let some cmp := uintCmp n then
+      if let #[a, b] := fv then
+        notNat
+        match cmp with
+        | some op => return some (.bin op (← use a) (← use b))
+        | none => return some (.extern "leanrt_nat_decle" [← use a, ← use b])
+      throw s!"{n} that is not on two values"
+    if n == ``USize.ofNatCore || n == ``UInt8.ofNatCore || n == ``UInt16.ofNatCore || n == ``UInt32.ofNatCore then
+      if fv.size == 1 || fv.size == 2 then return some (.alias (← use fv[0]!))
+      throw s!"{n} that is not on one value"
+    if (n == ``instDecidableEqChar || n == ``Char.instDecidableLt) && fv.size == 2 then
+      return some (.bin (if n == ``instDecidableEqChar then .eq else .lt) (← use fv[0]!) (← use fv[1]!))
     if let some (cidx, nfields, _, _) := ctorOf env n then
       -- As the exporter: with no value among the arguments it is the index; otherwise every field must be a value.
       if fv.isEmpty then return some (.lit cidx)
@@ -395,6 +461,35 @@ private def reifyLet (env : Environment) (calls : Name → Option (Nat × Nat)) 
         notNat
         return some (.isZero (← use a))
       throw "instDecidableNot that is not on one value"
+    -- The instance behind `a[i]?` and `a[i]!`: no value; what it reads is known by the `GetElem` instance it wraps.
+    if n == ``instGetElem?OfGetElemOfDecidable then
+      let kind? := fv.findSome? fun a => match st.cnames[a]? with
+        | some ``Array.instGetElemNatLtSize => some "array"
+        | some ``List.instGetElemNatLtLength => some "list"
+        | _ => none
+      match kind? with
+      | some kind =>
+        modify fun s => { s with getElem := s.getElem.insert fvar kind, erased := s.erased.insert fvar }
+        return none
+      | none => throw "a[i]? or a[i]! of a collection other than Array and List"
+    -- The bit operations on `Nat`: a helper of the runtime on the two numbers.
+    if n == ``instHShiftLeftOfShiftLeft || n == ``instHShiftRightOfShiftRight || n == ``instHAndOfAndOp ||
+        n == ``instHOrOfOrOp || n == ``instHXorOfXor then
+      if let #[inst, a, b] := fv then
+        let helper? := match n, st.inames[inst]? with
+          | ``instHShiftLeftOfShiftLeft, some ``Nat.instShiftLeft => some "leanrt_nat_shl"
+          | ``instHShiftRightOfShiftRight, some ``Nat.instShiftRight => some "leanrt_nat_shr"
+          | ``instHAndOfAndOp, some ``Nat.instAndOp => some "leanrt_nat_land"
+          | ``instHOrOfOrOp, some ``Nat.instOrOp => some "leanrt_nat_lor"
+          | ``instHXorOfXor, some ``Nat.instXor => some "leanrt_nat_xor"
+          | _, _ => none
+        if let some helper := helper? then return ← extern helper true [a, b]
+      throw s!"{n} at an instance other than Nat's"
+    -- `a <|> b` on `Option`: a call of the exporter's wrapper on the two.
+    if n == ``instHOrElseOfOrElse then
+      if let #[inst, a, th] := fv then
+        if st.inames[inst]? == some ``Option.instOrElse then return ← wrapper ``instHOrElseOfOrElse [a, th]
+      throw "instHOrElseOfOrElse at an instance other than Option's"
     if n == ``Unit.unit then
       notNat
       return some .unit

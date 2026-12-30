@@ -938,6 +938,8 @@ std::string module_of_accessor(const Shared &sh, int m);
 // count of positional arguments (the callee's optional parameters depend on it), and kw is 1 when the call gave keyword
 // arguments (its hash is argv[argc+1]).
 long accessor_slot(const Shared &sh, int m);  // (defined with the layouts, IVAR_LAYOUT)
+long ivar_flat_slot_accessor(const Shared &sh, int m);
+long ivar_flat_slot_classes(const Shared &sh, const std::vector<std::string> &classes, const std::string &raw);
 
 // The runtime function that is a whole accessor (mrbbc_attr_get_i, mrbbc_attr_set_i): under --no-ic, for an instance variable
 // passed by its index and with no slot hint; empty otherwise.
@@ -1097,6 +1099,22 @@ void emit_accessor_inline(Ctx &c, Shared &sh, int m, const std::string &ret, con
   if (!whole.empty()) {
     c.line("(eval (call int &\"" + whole + "\" " + ret + " " + argv + " " + sym_iv_arg(sh, acc.first) + "))");
     return;
+  }
+  if (g_no_ic) {
+    const long fslot = ivar_flat_slot_accessor(sh, m);
+    if (fslot >= 0) {
+      const std::string j = "(const int " + std::to_string(fslot) + ")";
+      if (acc.second) {
+        c.line("(eval (call void &\"mrbbc_method_frame\" (const long 0)))");
+        const std::string v = c.fresh();
+        c.line("(let " + v + " (ptr unsigned_char) (offset " + argv + " " + std::to_string(kV()) + "))");
+        c.line("(eval (call void &\"mrbbc_setiv_f\" " + argv + " " + v + " " + j + "))");
+        c.line("(copy " + vsize() + " " + ret + " " + v + ")");
+        return;
+      }
+      c.line("(eval (call void &\"mrbbc_getiv_f\" " + ret + " " + argv + " " + j + "))");
+      return;
+    }
   }
   c.line("(eval (call void &\"mrbbc_method_frame\" (const long 0)))");
   if (g_no_ic) {
@@ -1295,7 +1313,7 @@ void emit_getconst_lex(Ctx &c, Shared &sh, const std::string &dst, const std::st
     return;
   }
   const std::string item = "mrbbc_csite" + std::to_string(g_const_sites++), cell = "@\"" + item + "\"";
-  sh.data << "(global \"" << item << "\" (array 32 char) 32 8 (static) (init (zero 0 32)))\n";
+  sh.data << "(global \"" << item << "\" (array 32 char) 32 8 (static)" << cache_cell_tls() << " (init (zero 0 32)))\n";
   const std::string done = done_label(c), ep = c.fresh(), cur = c.fresh(), now = c.fresh(), epp = c.fresh(), e = c.fresh(), ee = c.fresh(),
                     ks = c.fresh(), ksp = c.fresh(), es = c.fresh(), esp = c.fresh(), same_s = c.fresh(), kn = c.fresh(), knp = c.fresh(),
                     en = c.fresh(), enp = c.fresh(), same_n = c.fresh(), vp = c.fresh(), v = c.fresh(), dp = c.fresh();
@@ -4978,6 +4996,9 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
   g_chain_unknown_global = false;
   g_reopened.clear();
   g_reopened_after_call.clear();
+  g_reopened_unsafe.clear();
+  g_reopened_mixin_later.clear();
+  g_reopen_first_defs.clear();
   g_visibility_used = false;
   g_loads_code = false;
   g_class_chain.clear();
@@ -5447,11 +5468,13 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
         "attr_reader", "attr_writer", "attr_accessor", "attr", "private", "protected", "public",
         "module_function", "private_class_method", "public_class_method", "include", "alias_method",
         "require", "require_relative"};
+    static const std::set<std::string> mixin_sends = {
+        "include", "prepend", "extend", "alias_method", "remove_method", "undef_method"};
     int exec_epoch = 0;
     std::map<std::string, int> first_body_epoch;
     std::set<std::string> visited_bodies;
-    std::function<void(const mrb::Irep *, const std::string &, bool)> scan_reopen_order =
-        [&](const mrb::Irep *irep, const std::string &scope, bool in_loop) {
+    std::function<void(const mrb::Irep *, const std::string &, bool, bool, int)> scan_reopen_order =
+        [&](const mrb::Irep *irep, const std::string &scope, bool in_loop, bool is_first_body, int body_epoch) {
           const std::vector<mrb::Insn> &insns = decode_lowered(*irep);
           bool has_backedge = false;
           for (const mrb::Insn &w : insns) {
@@ -5465,11 +5488,34 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
             }
           }
           const bool loop = in_loop || has_backedge;
+          std::size_t branch_end_pc = 0;
           for (std::size_t i = 0; i < insns.size(); ++i) {
             const mrb::Insn &in = insns[i];
-            if (is_send(in.op)) {
-              const std::string name = sym_at(*irep, in.args[1], in.pc);
+            if (cond_jump(in.op) && in.args.size() >= 2) {
+              const int off = s16(in.args[1]);
+              if (off > 0) branch_end_pc = std::max(branch_end_pc, in.pc + static_cast<std::size_t>(off));
+            } else if ((in.op == mrb::OP_JMP || in.op == mrb::OP_JMPUW) && !in.args.empty()) {
+              const int off = s16(in.args[0]);
+              if (off > 0 && in.pc <= branch_end_pc)
+                branch_end_pc = std::max(branch_end_pc, in.pc + static_cast<std::size_t>(off));
+            }
+            const bool in_branch = in.pc < branch_end_pc;
+            const bool in_first_epoch = is_first_body && !loop && !in_branch && exec_epoch == body_epoch && !scope.empty();
+            if (in.op == mrb::OP_TDEF || in.op == mrb::OP_DEF) {
+              if (in_first_epoch) g_reopen_first_defs.insert({scope, sym_at(*irep, in.args.at(1), in.pc)});
+            } else if (is_send(in.op)) {
+              const CallShape cs = call_shape(*irep, insns, i);
+              const std::string name = cs.name.empty() ? sym_at(*irep, in.args[1], in.pc) : cs.name;
               const bool has_blk = in.op == mrb::OP_SENDB || in.op == mrb::OP_SSENDB;
+              if (!scope.empty() && !in_first_epoch && mixin_sends.count(name) != 0)
+                g_reopened_mixin_later.insert(scope);
+              if (in_first_epoch && cs.self_call && !has_blk && sh.defined.count(name) == 0 &&
+                  (name == "attr_reader" || name == "attr_writer" || name == "attr_accessor")) {
+                for (const std::string &an : attr_names(*irep, insns, i)) {
+                  if (name != "attr_writer") g_reopen_first_defs.insert({scope, an});
+                  if (name == "attr_writer" || name == "attr_accessor") g_reopen_first_defs.insert({scope, an + "="});
+                }
+              }
               if (has_blk || decl_sends.count(name) == 0 || sh.defined.count(name) != 0) ++exec_epoch;
             } else if (in.op == mrb::OP_CLASS || in.op == mrb::OP_MODULE) {
               const std::string name = sym_at(*irep, in.args[1], in.pc);
@@ -5480,29 +5526,41 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
                 chain = insns[j].op == mrb::OP_GETMCNST || insns[j].op == mrb::OP_GETCONST;
                 break;
               }
+              bool child_first = false;
+              int child_epoch = exec_epoch;
               if (chain) {
                 ++exec_epoch;
                 g_reopened_after_call.insert(full);
+                g_reopened_unsafe.insert(full);
               } else {
                 visited_bodies.insert(full);
                 const auto [it, inserted] = first_body_epoch.emplace(full, exec_epoch);
-                if (loop || (!inserted && it->second != exec_epoch)) g_reopened_after_call.insert(full);
+                child_epoch = it->second;
+                const bool same_epoch = !inserted && it->second == exec_epoch;
+                child_first = (inserted || same_epoch) && !in_branch;
+                if (loop || (!inserted && !same_epoch)) g_reopened_after_call.insert(full);
+                if (loop || in_branch) g_reopened_unsafe.insert(full);
               }
               if (i + 1 < insns.size() && insns[i + 1].op == mrb::OP_EXEC) {
                 const unsigned idx = insns[i + 1].args[1];
-                if (idx < irep->reps.size()) scan_reopen_order(&irep->reps[idx], full, loop);
+                if (idx < irep->reps.size()) scan_reopen_order(&irep->reps[idx], full, loop, child_first, child_epoch);
                 ++i;
               }
             }
           }
           if (has_backedge) ++exec_epoch;
         };
-    scan_reopen_order(&root, "", false);
+    scan_reopen_order(&root, "", false, false, -1);
     for (const std::string &cls : g_reopened) {
-      if (visited_bodies.count(cls) == 0) g_reopened_after_call.insert(cls);
+      if (visited_bodies.count(cls) == 0 || kCoreSuper.count(cls) != 0 || cls == "Object" || cls == "BasicObject" ||
+          cls == "Kernel") {
+        g_reopened_after_call.insert(cls);
+        g_reopened_unsafe.insert(cls);
+      }
     }
   } else {
     g_reopened_after_call = g_reopened;
+    g_reopened_unsafe = g_reopened;
   }
   if (!g_chain_unknown_global && g_chain_unknown.count("Object") == 0) {
     const auto obj_inc = g_includes.find("Object");
@@ -5962,17 +6020,13 @@ long module_slot_hint(const Shared &sh, const std::string &mod, const std::strin
   return result;
 }
 
-// IVAR_FLAT: when self in `irep` is statically guaranteed to be an MObj whose ROM layout has `raw` at slot `j`
-// (for `cls` and every subclass in the closed world), return `j` so mrbbc_getiv_f/mrbbc_setiv_f can omit `name` and
-// all runtime layout checks.
-long ivar_flat_slot_body(const Shared &sh, const mrb::Irep &irep, const std::string &raw) {
+// IVAR_FLAT: when a receiver of `cls` (or any subclass in the closed world) is statically guaranteed to be an MObj whose ROM
+// layout has `raw` at slot `j`, return `j` so mrbbc_getiv_f/mrbbc_setiv_f can omit `name` and all runtime layout checks.
+long ivar_flat_slot_cls(const Shared &sh, const std::string &cls, const std::string &raw) {
   if (!g_no_ic || g_module_mode || !g_sym_ids || !g_ivar_slot_hints) return -1;
   if (g_chain_unknown_global || g_subclass_unknown || sh.direct_disabled || sh.dm_id >= 0) return -1;
   if (sh.defined.count("allocate") != 0 || sh.native_names.count("allocate") != 0) return -1;
   if (g_strip_symtab && sh.keep_names.count(raw) != 0) return -1;
-  const auto self_cls = g_ivar_self.find(&irep);
-  if (self_cls == g_ivar_self.end()) return -1;
-  const std::string &cls = self_cls->second;
   const auto ch = g_class_chain.find(cls);
   if (ch == g_class_chain.end()) return -1;
   // Every ancestor must be a plain program class (no core C-tag super like Array/String/Exception, no native owner).
@@ -5995,6 +6049,30 @@ long ivar_flat_slot_body(const Shared &sh, const mrb::Irep &irep, const std::str
       return -1;
   }
   return slot;
+}
+
+long ivar_flat_slot_body(const Shared &sh, const mrb::Irep &irep, const std::string &raw) {
+  const auto self_cls = g_ivar_self.find(&irep);
+  if (self_cls == g_ivar_self.end()) return -1;
+  return ivar_flat_slot_cls(sh, self_cls->second, raw);
+}
+
+long ivar_flat_slot_accessor(const Shared &sh, int m) {
+  if (!g_accessor_slot_hints) return -1;
+  const auto owner = sh.acc_owners.find(m);
+  if (owner == sh.acc_owners.end()) return -1;
+  return ivar_flat_slot_cls(sh, ivar_cref(owner->second), sh.accessors.at(m).first);
+}
+
+long ivar_flat_slot_classes(const Shared &sh, const std::vector<std::string> &classes, const std::string &raw) {
+  if (classes.empty()) return -1;
+  long j = -1;
+  for (std::size_t i = 0; i < classes.size(); ++i) {
+    const long s = ivar_flat_slot_cls(sh, classes[i], raw);
+    if (s < 0 || (i > 0 && s != j)) return -1;
+    j = s;
+  }
+  return j;
 }
 
 long ivar_flat_slot(const Shared &sh, const Ctx &c, const mrb::Irep &irep, const std::string &raw) {
@@ -6151,6 +6229,17 @@ bool guard_native_free(const Shared &sh, const std::string &cls, const std::stri
 // emit_class_word), so no call binds a method of a body that has not run; guard_native_free has checked its natives.
 // allow_native_free: when --native-owners is given, allow a name in sh.native_names if guard_native_free proves no native
 // owner precedes the winning home on scope's chain.
+// Whether `cls` (possibly in g_reopened_after_call) is safe to bind `name` through when allow_reopen is true.
+// When `is_home` is true, `name` must be unconditionally defined in `cls`'s first body before any call;
+// when `is_home` is false (`cls` inherits `name`), its later bodies must not mix in or alter methods.
+bool reopen_blocks_method(const std::string &cls, const std::string &name, bool is_home, bool allow_reopen) {
+  if (!allow_reopen) return g_reopened.count(cls) != 0;
+  if (g_reopened_after_call.count(cls) == 0) return false;
+  if (g_reopened_unsafe.count(cls) != 0 || g_reopened_mixin_later.count(cls) != 0) return true;
+  if (is_home) return g_reopen_first_defs.count({cls, name}) == 0;
+  return false;
+}
+
 int chain_method_on(const Shared &sh, const std::string &scope, const std::string &name, long n, bool guard = false,
                     bool allow_native_free = false, bool allow_reopen = false) {
   if ((sh.direct_disabled && !pure_mixin_bind_ok(sh, name)) || sh.dm_id >= 0 || sh.dyn_reader >= 0 || sh.dyn_writer >= 0) return -1;
@@ -6159,8 +6248,7 @@ int chain_method_on(const Shared &sh, const std::string &scope, const std::strin
   for (const auto &al : sh.aliases) {
     if (al.first == name || al.second == name) return -1;
   }
-  const auto &reopen_set = allow_reopen ? g_reopened_after_call : g_reopened;
-  if (g_chain_unknown_global || (!guard && reopen_set.count(scope) != 0)) return -1;
+  if (g_chain_unknown_global) return -1;
   const auto chain = g_class_chain.find(scope);
   if (chain == g_class_chain.end()) return -1;
   const auto named = sh.methods_named.find(name);
@@ -6188,7 +6276,7 @@ int chain_method_on(const Shared &sh, const std::string &scope, const std::strin
   // first). Two modules of one segment defining the name is order-ambiguous here (reopened bodies merge unordered),
   // so def_at's redefinition refusal covers it.
   for (const std::string &cls : chain->second) {
-    if (g_chain_unknown.count(cls) != 0 || (!guard && reopen_set.count(cls) != 0)) return -1;
+    if (g_chain_unknown.count(cls) != 0) return -1;
     std::vector<std::string> order;
     if (const auto it = g_prepends.find(cls); it != g_prepends.end())
       order.insert(order.end(), it->second.rbegin(), it->second.rend());
@@ -6199,9 +6287,12 @@ int chain_method_on(const Shared &sh, const std::string &scope, const std::strin
       const int m = def_at(anc);
       if (m == -1) return -1;
       if (m == -2) continue;
+      if (!guard && reopen_blocks_method(cls, name, anc == cls, allow_reopen)) return -1;
+      if (!guard && anc != cls && reopen_blocks_method(anc, name, true, allow_reopen)) return -1;
       if (check_native && !guard_native_free(sh, scope, name, anc)) return -1;
       return bindable(m) ? m : -1;
     }
+    if (!guard && reopen_blocks_method(cls, name, false, allow_reopen)) return -1;
   }
   return -1;
 }
@@ -6215,8 +6306,7 @@ bool is_foreign_singleton(const std::string &name);
 // subclasses are all known, return the method m if scope and every subclass of scope resolve name to the exact same m.
 int subclass_uniform_method_on(const Shared &sh, const std::string &scope, const std::string &name, long n,
                                bool allow_reopen = false) {
-  const auto &reopen_set = allow_reopen ? g_reopened_after_call : g_reopened;
-  if (g_chain_unknown_global || g_subclass_unknown || reopen_set.count(scope) != 0) return -1;
+  if (g_chain_unknown_global || g_subclass_unknown) return -1;
   if (sh.top.count(name) != 0) return -1;
   const auto named = sh.methods_named.find(name);
   if (named == sh.methods_named.end()) return -1;
@@ -6586,7 +6676,7 @@ std::string sym_word(Ctx &c, Shared &sh, const std::string &name, const std::str
   const std::string bytes = std::to_string(g_value_bytes), w = wty(), cell = "@\"" + it->second + "\"";
   if (sh.sym_cells_made.insert(name).second)
     sh.data << "(global \"" << it->second << "\" (array " << bytes << " char) " << bytes << " " << bytes
-            << " (static) (init (zero 0 " << bytes << ")))\n";
+            << " (static)" << cache_cell_tls() << " (init (zero 0 " << bytes << ")))\n";
   const std::string cp = c.fresh(), v = c.fresh(), z = c.fresh();
   c.line("(let " + cp + " (ptr " + w + ") (offset " + cell + " 0))");
   c.line("(let " + v + " " + w + " (load " + w + " " + cp + "))");
@@ -6843,8 +6933,7 @@ std::string body_cref(const Shared &sh, const mrb::Irep *body);
 
 int self_uniform_method_on(const Shared &sh, const std::string &caller_scope, const std::string &name,
                            bool allow_reopen = false) {
-  const auto &reopen_set = allow_reopen ? g_reopened_after_call : g_reopened;
-  if (g_chain_unknown_global || g_subclass_unknown || reopen_set.count(caller_scope) != 0) return -1;
+  if (g_chain_unknown_global || g_subclass_unknown) return -1;
   if (kCoreSuper.count(caller_scope) != 0 || caller_scope == "Object" || caller_scope == "BasicObject" || caller_scope == "Kernel") return -1;
   if (sh.direct_disabled || sh.dm_id >= 0 || sh.dyn_reader >= 0 || sh.dyn_writer >= 0) return -1;
   if (sh.top.count(name) != 0 || sh.native_names.count(name) != 0 || sh.direct_no_bind.count(name) != 0) return -1;
@@ -6870,7 +6959,11 @@ int self_uniform_method_on(const Shared &sh, const std::string &caller_scope, co
       if (found != -2) return -1;
       found = m;
     }
-    if (found == -2) continue;
+    if (found == -2) {
+      if (reopen_blocks_method(cls, name, false, allow_reopen)) return -1;
+      continue;
+    }
+    if (reopen_blocks_method(cls, name, true, allow_reopen)) return -1;
     if (!method_bindable(sh, found, -1)) return -1;
     win_m = found;
     break;
@@ -8301,7 +8394,7 @@ void class_cells_data(Shared &sh) {
   if (!sh.packed_index.empty() && ivar_direct_on()) {  // (PACKED_DIRECT: the class each site made last, mrbbc_struct_pack_cell)
     const std::string bytes = std::to_string(sh.packed_index.size() * g_pointer_bytes);
     sh.data << "(global \"mrbbc_pkcls\" (array " << bytes << " char) " << bytes << " " << g_pointer_bytes
-            << " (static) (init (zero 0 " << bytes << ")))\n";
+            << " (static)" << cache_cell_tls() << " (init (zero 0 " << bytes << ")))\n";
   }
   if (g_binding.cells.empty()) return;
   const std::string bytes = std::to_string(g_binding.cells.size() * g_pointer_bytes);

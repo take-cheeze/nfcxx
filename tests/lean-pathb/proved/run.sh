@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The proved lowering (lean/PathBProved, docs/notes/lean-pathb.md "A proved lowering") against the exporter.
 #
-# For Proved.lean and for Wider.lean (what the lowering took in second):
+# For Proved.lean, for Wider.lean (what the lowering took in second) and for Arrays.lean (in third):
 # 1. Lean checks the file: the theorems that the dump of each fixture function computes the Lean definition, with
 #    no axioms beyond Lean's own.
 # 2. The dump scripts/lean-pathb-run.sh writes for the fixture holds, at each function's index, the text of the module
@@ -101,6 +101,14 @@ check "$here/Proved.lean" Fx.entry 27 20 Fx.entry Fx.sumList Fx.upTo Fx.getOr Fx
 check "$here/Wider.lean" Wx.entry 17 19 Wx.entry Wx.entry._lam_0 Wx.instMixNat Wx.force Wx.lenPlus Wx.getOk \
   Wx.safeDiv Wx.pick Wx.notLt Wx.strNe Wx.samePt Wx.sumWith Wx.addK Wx.useTwice Wx.applyTwice Wx.instDecidableEqPt \
   Wx.mixNat
+# What it took in third: arrays, `Int`, `UInt32`, the bit operations, `a[i]?` and `a[i]!`; every theorem of this
+# file is stated and proved by `pathb_proved_theorem`, and the file holds what the command says of the functions
+# it refuses (`#guard_msgs`: a difference is an error of step 1).
+check "$here/Arrays.lean" Ax.entry 18 31 Ax.entry Ax.two Ax.at1 Ax.pushLen Ax.toL Ax.bang Ax.opt Ax.fill Ax.setAt \
+  Ax.sumL Ax.wide Ax.bits Ax.clamp Ax.dist Ax.width Ax.grow Ax.shade Ax.rank Ax.grown Ax.score Ax.total \
+  Ax.usesOwn Ax.viaClosure Ax.applyTo
+grep -q '^own [0-9]* Ax.anyBig: ' "$work/Arrays.report" 2>/dev/null ||
+  { echo "FAIL: Ax.anyBig (Array.any) was not left to the exporter"; fail=1; }
 
 # 5. A callee outside the fragment.
 got=$(LEANPATHB_PROVED_REPORT="$work/report2" bash "$root/scripts/lean-pathb-run.sh" "$work/Proved.Defs.lean" Fx.mixed 2>&1)

@@ -4936,6 +4936,13 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     const char *what = kind == Kind::Main ? "the main program" : kind == Kind::Method ? "a method" : kind == Kind::Class ? "a class body" : "a block";
     refuse_or_record(fname, mname, std::string("refused: ") + what + (mname.empty() ? "" : " " + mname) + " has a catch table (" + std::to_string(irep.catches.size()) + " entries" + [&] { std::string d; for (const mrb::Catch &h : irep.catches) d += " [" + std::to_string(h.type) + " " + std::to_string(h.begin) + "-" + std::to_string(h.end) + " to " + std::to_string(h.target) + "]"; return d; }() + ")");
   }
+  // SYM_TO_PROC: the block of a `&:name` is lowered as the call of the method named, wherever it goes, so a program's own
+  // Symbol#to_proc (which the pinned mruby asks for that block) would be passed over: refused
+  if (kind == Kind::Method && mname == "to_proc") {
+    const auto lx = sh.lexical.find(&irep);
+    if (lx != sh.lexical.end() && (lx->second == "Symbol" || lx->second == "Object::Symbol"))
+      refuse_or_record(fname, mname, "refused: a program's Symbol#to_proc is not lowered yet (the block of a &:name calls the method named)");
+  }
   // the parameters of the body: a method or a block takes its required and optional ones (a block with two or more splats a
   // single array argument, see the prologue); a class body takes none and has no ENTER
   Params pr;
@@ -5328,7 +5335,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           c.line("(let " + c.fe_gate + " long (load long " + c.fe_gate_cell + "))");
           c.line("(let " + c.fe_gate_ok + " long " + c.fe_gate + ")");
           c.line("(if " + c.ivar_ok + " (then) (else (set " + c.fe_gate_ok + " (const long -1))))");
-          sh.data << "(global " << c.fe_gate_cell.substr(1) << " (array 8 char) 8 8 (static) (init (zero 0 8)))\n";
+          sh.data << "(global " << c.fe_gate_cell.substr(1) << " (array 8 char) 8 8 (static)" << cache_cell_tls() << " (init (zero 0 8)))\n";
         }
       }
     }
@@ -6126,7 +6133,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     if (id >= 0) {
       const auto ca = emit_call_args(c, "argv" + std::to_string(insns[idx].pc), c.reg(0), reg, n, 0, true);
       const auto blk = nil_block(c, "nil" + std::to_string(insns[idx].pc));
-      c.line("(store long @\"mrbbc_rt_alias_owner\" (const long 0))");
+      c.line(alias_owner_clear_ir());
       const std::string target = "(const int " + num(id) + ")";
       esc_send_hook(c, target, name, reg, n);
       stk_send_hook(c, target, name, reg, n, ca.argv);
@@ -7827,6 +7834,32 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
 // lookup (mrbbc_def_in's 0 or 1), and the values are in the caller's frame, so the accessor needs no frame of its own.
 void lower_accessor(Shared &sh, int id) {
   const auto &acc = sh.accessors.at(id);
+  const long fslot = ivar_flat_slot_accessor(sh, id);
+  if (fslot >= 0) {
+    const std::string j = "(const int " + std::to_string(fslot) + ")";
+    IrText fn;
+    fn << "(function \"mrb_m" << id << "\" (ret int) (params (param %0 \"ret\" (ptr (struct \"MV\")))"
+       << kMethodParams << ")\n";
+    if (acc.second) {
+      fn << "  (eval (call void &\"mrbbc_method_frame\" (const long 0)))\n"
+         << "  (let %6 (ptr unsigned_char) (offset %1 " << kV() << "))\n"
+         << "  (eval (call void &\"mrbbc_setiv_f\" %1 %6 " << j << "))\n";
+      if (!g_rc_counts && (kV() == 4 || kV() == 8)) {
+        const std::string ty = kV() == 4 ? "int" : "long";
+        fn << "  (let %7 " << ty << " (load " << ty << " %6))\n"
+           << "  (store " << ty << " %0 %7)\n"
+           << "  (return (const int 0)))\n";
+      } else {
+        fn << "  (copy " << vsize() << " %0 %6)\n"
+           << "  (return (const int 0)))\n";
+      }
+    } else {
+      fn << "  (eval (call void &\"mrbbc_getiv_f\" %0 %1 " << j << "))\n"
+         << "  (return (const int 0)))\n";
+    }
+    sh.functions += fn.text();
+    return;
+  }
   const std::string ivar = sym_iv_arg(sh, acc.first);
   long slot = accessor_slot(sh, id);  // (--ivar-slot-hints: mrbbc_getiv_s and mrbbc_setiv_s check the receiver's layout)
   if (slot < 0 && g_no_ic && g_accessor_slot_hints) slot = module_slot_hint(sh, module_of_accessor(sh, id), acc.first);  // IVAR_MODULE
@@ -7918,7 +7951,7 @@ void emit_entry_points(Shared &sh, const LowerOptions &options) {
     out << "(function \"" << symbol << "\" (ret void)"
         << " (params (param %0 \"ret\" (ptr (struct \"MV\"))) (param %1 \"argv\" (ptr (struct \"MV\")))"
         << " (param %2 \"blk\" (ptr (struct \"MV\"))))\n"
-        << "  (store long @\"mrbbc_rt_alias_owner\" (const long 0))\n"
+        << "  " << alias_owner_clear_ir() << "\n"
         << "  " << method_call(sh, target, "%1", "%0 %1 %2 " + argc + " (const long 0)")
         << "\n  (return))\n";
     sh.functions += out.text();

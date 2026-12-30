@@ -243,6 +243,11 @@ const SendRow kSendRows[] = {
     {"transfer", 0, 0, 14, "mrbbc_fiber_transfer", "rvC", 0, ' ', "f"},
     {"yield", 0, 0, 14, "mrbbc_fiber_yield", "rvC", 0, ' ', "f"},
     {"alive?", 0, 0, 0, "mrbbc_fiber_alive", "rr", 0, ' '},
+    // ThreadRactor.value_of(r) waits for its thread, which runs the program beside this one: nothing of it crosses to this
+    // frame. (No r.value: `value` is a name programs give their own accessors, and a row would take those sends.)
+    {"value_of", 0, 1, 1, "mrbbc_ractor_value_of", "rr1", 0, ' '},
+    {"make_shareable", 0, 1, 1, "mrbbc_ractor_make_shareable", "rr1", 0, ' '},
+    {"shareable?", 0, 1, 1, "mrbbc_ractor_shareable", "rr1", 0, ' '},
     // File.open: without a block no program code runs (the IO is the value, or the runtime raises)
     {"open", 2, 1, 3, "mrbbc_file_open", "rr1nB", 0, 'B', "fo"},
     {"trap", 2, 1, 2, "mrbbc_signal_send", "rvCBs", 0, 'B', "sig"},
@@ -513,6 +518,22 @@ std::string obj_cls_word(Ctx &c, const std::string &addr) {
 void emit_accessor_guarded(Ctx &c, Shared &sh, int m, const std::vector<std::string> &classes, const std::string &ret,
                            const std::string &argv, bool give) {
   const auto &acc = sh.accessors.at(m);
+  if (g_no_ic) {
+    const long fslot = ivar_flat_slot_classes(sh, classes, acc.first);
+    if (fslot >= 0) {
+      const std::string j = "(const int " + std::to_string(fslot) + ")";
+      if (acc.second) {
+        c.line("(eval (call void &\"mrbbc_method_frame\" (const long 0)))");
+        const std::string v = c.fresh();
+        c.line("(let " + v + " (ptr unsigned_char) (offset " + argv + " " + std::to_string(kV()) + "))");
+        c.line("(eval (call void &\"mrbbc_setiv_f\" " + argv + " " + v + " " + j + "))");
+        c.line("(copy " + vsize() + " " + ret + " " + v + ")");
+        return;
+      }
+      c.line("(eval (call void &\"mrbbc_getiv_f\" " + ret + " " + argv + " " + j + "))");
+      return;
+    }
+  }
   long j = ivar_direct_on() && !g_shared_dispatch ? 0 : -1;
   for (std::size_t i = 0; i < classes.size() && j >= 0; ++i) {
     if (g_ivar_fam.count(classes[i]) == 0) {
@@ -787,8 +808,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // SPLAT_COUNTS: a builtin's call with a splat that no form below takes (`a.first(*n)`, `s.center(*args)`): the call of each
   // count from none to four, chosen by the Array's length at run time. mrbbc_splat_spread puts the elements in R[a+1] and
   // the registers after it, which are the call's own (the frame keeps kRegSlack past the irep's); a count whose form is
-  // refused, or one past four, is mrbbc_send_fail's NotImplementedError when it runs. False (the refusal stands) when no
-  // count has a form or the registers do not reach.
+  // refused, or one past four, is mrbbc_send_fail_n's error when it runs: mruby's ArgumentError for a count the builtin's
+  // method does not take, else NotImplementedError. False (the refusal stands) when no count has a form or the registers do
+  // not reach.
   auto splat_counts = [&]() {
     static int depth = 0;
     const unsigned regs = c.regmap != nullptr ? static_cast<unsigned>(c.regmap->size()) : c.nregs;
@@ -796,6 +818,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
         a + 3 >= regs)
       return false;
     const std::string fail = "(eval (call void &\"mrbbc_send_fail\" " + c.reg(a) + " " + sym_cstr(sh, name) + " (const int 0)))";
+    // (with the count: one that the builtin's method does not take is mruby's ArgumentError, CORE_ARITY in the runtime)
+    const std::string fail_n = "(eval (call void &\"mrbbc_send_fail_n\" " + c.reg(a) + " " + sym_cstr(sh, name) + " (const int 0) ";
     if (c.vrest_x != 0 && a + 1 == c.vrest_x) {
       // a rest parameter that is not made: R[a+1] is its count. This text does not take it through vrest_call_args, so
       // the call is lowered again with the Array made (vrest_send_ok), and this is dropped
@@ -831,10 +855,10 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       c.line("(let " + is + " bool (eq long " + cnt + " (const long " + num(i) + ")))");
       c.line("(if " + is + " (then");
       if (has[i]) c.body << forms[i];
-      else c.line(fail);
+      else c.line(fail_n + "(const long " + num(i) + ")))");
       c.line(") (else");
     }
-    c.line(fail);
+    c.line(fail_n + cnt + "))");
     for (unsigned i = 0; i <= most; ++i) c.line("))");
     emit_unwind_check(c);
     return true;
@@ -2651,7 +2675,7 @@ void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep 
     // a splat (`send(*a)`, `send(name, *args)`: R[a+1] is the Array [name, args...]): the program method of the name runs with
     // the other elements (mrbbc_send_splat). With none, the builtins of no argument and of one are tried by the name and the
     // count (mrbbc_splat_shift gives both, and the first argument into R[a+1]), as a dynamic name's are; any other name is
-    // mrbbc_send_fail_dyn's error.
+    // mrbbc_send_fail_dyn_n's error.
     if (g_r2k) sh.user_call_kw = true;
     const int pub = mode == SendMode::kPublic ? 1 : 0;
     const std::string blk = has_blk ? c.reg(block_reg(a, n, k)) : nil_block(c, "snil" + c.uniq());
@@ -2669,6 +2693,9 @@ void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep 
     c.add_slot(slot, kV());
     const std::string cnt = c.fresh();
     c.line("(let " + cnt + " long (call long &\"mrbbc_splat_shift\" $\"" + slot + "\" " + c.reg(a + 1) + " " + c.reg(a + 1) + "))");
+    // (the count goes with the name: one that the builtin's method does not take is mruby's ArgumentError, CORE_ARITY)
+    const std::string fail_n = "(eval (call void &\"mrbbc_send_fail_dyn_n\" " + c.reg(a) + " $\"" + slot + "\" (const int " + num(pub) +
+                               ") " + cnt + "))";
     std::size_t open = 0;
     // a block passed on (`send(name, *args, &block)`): the builtins below take no block, so they run when it is nil at run time
     if (has_blk) {
@@ -2687,7 +2714,7 @@ void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep 
         c.line("(let " + ok + " int (call int &\"mrbbc_send_zero_dyn\" " + c.reg(a) + " " + c.reg(a) + " $\"" + slot + "\"))");
         c.line("(let " + no + " bool (eq int " + ok + " (const int 0)))");
         c.line("(if " + no + " (then");
-        c.line("(eval (call void &\"mrbbc_send_fail_dyn\" " + c.reg(a) + " $\"" + slot + "\" (const int " + num(pub) + ")))");
+        c.line(fail_n);
         c.line("))");
         c.line(") (else");
         ++open;
@@ -2702,13 +2729,13 @@ void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep 
         emit_unwind_check(c);
         c.line("(let " + no + " bool (eq int " + ok + " (const int 0)))");
         c.line("(if " + no + " (then");
-        c.line("(eval (call void &\"mrbbc_send_fail_dyn\" " + c.reg(a) + " $\"" + slot + "\" (const int " + num(pub) + ")))");
+        c.line(fail_n);
         c.line("))");
         c.line(") (else");
         ++open;
       }
     }
-    c.line("(eval (call void &\"mrbbc_send_fail_dyn\" " + c.reg(a) + " $\"" + slot + "\" (const int " + num(pub) + ")))");
+    c.line(fail_n);
     for (std::size_t i = 0; i < open; ++i) c.line("))");
     if (has_blk) {
       // (the slot's address is made before the line that names it, so ") (else" comes first)
@@ -2735,11 +2762,11 @@ void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep 
         c.line(") (else");
         ++inner;
       }
-      c.line("(eval (call void &\"mrbbc_send_fail_dyn\" " + c.reg(a) + " $\"" + slot + "\" (const int " + num(pub) + ")))");
+      c.line(fail_n);
       for (std::size_t i = 0; i < inner; ++i) c.line("))");
       c.line("))");  // (the no branch)
       c.line(") (else");
-      c.line("(eval (call void &\"mrbbc_send_fail_dyn\" " + c.reg(a) + " $\"" + slot + "\" (const int " + num(pub) + ")))");
+      c.line(fail_n);
       c.line("))");
       c.line("))");
     }

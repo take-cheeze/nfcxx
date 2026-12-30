@@ -301,10 +301,21 @@ void mrbbc_fe_undo(void *log);
  * the alias owner a lookup leaves for the next frame, the pending exit (mrbbc_unwinding), and the epochs the inline caches
  * compare (an ivar cell's, a send cell's). Inside the runtime they are gc_top, pending_alias_owner, unwind_pending,
  * ivar_epoch and meth_epoch (mrbrt_internal.h). An epoch starts at 1 and only grows, so a zeroed cell never matches. */
-extern MrbbcGCFrame *mrbbc_rt_gc_top;
-extern struct MClass *mrbbc_rt_alias_owner;
+/* MRBBC_THREADS=1: the state of one thread of execution (what a fiber switch saves, the lookup caches, the scratch values) is
+ * the thread's own (RT_TLS), for threads that run lowered code side by side. The lowered code then reaches this state through
+ * the runtime's functions (the lowering's --no-rt-direct): its loads and stores by name are of plain globals. */
+#ifndef MRBBC_THREADS
+#define MRBBC_THREADS 0
+#endif
+#if MRBBC_THREADS
+#define RT_TLS __thread
+#else
+#define RT_TLS
+#endif
+extern RT_TLS MrbbcGCFrame *mrbbc_rt_gc_top;
+extern RT_TLS struct MClass *mrbbc_rt_alias_owner;
 extern struct MClass *mrbbc_rt_pkarr;
-extern int mrbbc_rt_unwind_pending;
+extern RT_TLS int mrbbc_rt_unwind_pending;
 extern unsigned long mrbbc_rt_ivar_epoch, mrbbc_rt_meth_epoch;
 /* IVAR_DIRECT: the object of a failed guard, frozen and with every slot unset (mrbrt.c) */
 extern unsigned char *mrbbc_rt_iv_poison;
@@ -312,8 +323,19 @@ extern unsigned char *mrbbc_rt_iv_poison;
  * changed since that was last looked up, 2 when the program has one of its own. Lowered code tests a literal in place only at 0. */
 extern int mrbbc_rt_case_eq;
 /* and the unboxed Float return's request, given flag and double (mrbbc_fret_ask, _take, _give, _got and _slot) */
-extern long mrbbc_rt_fret_req, mrbbc_rt_fret_given;
-extern double mrbbc_rt_fret_d;
+extern RT_TLS long mrbbc_rt_fret_req, mrbbc_rt_fret_given;
+extern RT_TLS double mrbbc_rt_fret_d;
+
+#if MRBBC_THREADS
+/* Worker threads (mrbrt.c, "Worker threads"): fn runs on a thread of its own with data, and leaves its value in *ret.
+ * mrbbc_worker_join waits for it: 1 with the value, 0 with the error it raised. mrbbc_workers_available: whether this build's
+ * collector has them. */
+typedef struct MrbbcWorker MrbbcWorker;
+typedef void (*MrbbcWorkerFn)(MV *ret, void *data);
+int mrbbc_workers_available(void);
+MrbbcWorker *mrbbc_worker_start(MrbbcWorkerFn fn, void *data);
+int mrbbc_worker_join(MrbbcWorker *w, MV *ret, MrbbcCallError *error);
+#endif
 
 /* The program's methods (TDEF). mrbbc_def adds a top-level method (on Object) with the lowered body's number, its counts
  * of arguments, min (the required and post parameters) to max (the ones before the rest parameter and the optional ones;
@@ -708,6 +730,8 @@ void mrbbc_return_block(const MV *value, MV *home);
 void mrbbc_return_unexpected(void);
 void mrbbc_break(const MV *value, MV *home);
 int mrbbc_unwinding(void);
+/* the alias owner a lookup left for the next frame is dropped (the lowered code's store by name, as a call: --no-rt-direct) */
+void mrbbc_alias_owner_clear(void);
 void mrbbc_unwind_take(MV *ret, MV *frame);
 void mrbbc_unwind_top(MV *ret, MV *frame);
 int mrbbc_unwind_check(MV *ret, MV *frame);
@@ -754,7 +778,7 @@ enum mrbbc_method { MRBBC_M_TO_S, MRBBC_M_SIZE, MRBBC_M_LENGTH, MRBBC_M_NOT, MRB
                     MRBBC_M_REAL_P, MRBBC_M_COMPARE_BY_IDENTITY, MRBBC_M_SUM, MRBBC_M_PATH, MRBBC_M_MINMAX, MRBBC_M_SVALUE, MRBBC_M_TO_INT,
                     MRBBC_M_ASCII_ONLY_P, MRBBC_M_TIMES_ARY, MRBBC_M_SUCC, MRBBC_M_ID2NAME, MRBBC_M_START,
                     MRBBC_M_TO_R, MRBBC_M_NUMERATOR, MRBBC_M_DENOMINATOR, MRBBC_M_SINGLETON_CLASS_P, MRBBC_M_PEEK, MRBBC_M_REWIND, MRBBC_M_EACH,
-                    MRBBC_M_NEXT };
+                    MRBBC_M_NEXT, MRBBC_M_TO_STR };
 /* The one-argument String (and Array) builtins (mrbbc_str_one; the codes of mrb_lower.cpp). */
 enum mrbbc_str_one { MRBBC_S_INCLUDE, MRBBC_S_DEL_PREFIX, MRBBC_S_DEL_SUFFIX, MRBBC_S_PARTITION,
                   MRBBC_S_RPARTITION, MRBBC_S_CASECMP, MRBBC_S_CASECMP_P, MRBBC_S_EQUAL, MRBBC_S_GETBYTE,
@@ -1277,6 +1301,10 @@ void mrbbc_send_fail(const MV *recv, const char *name, int pub) __attribute__((n
  * any other receiver (mrbbc_arity_fail in mrbrt.c). */
 void mrbbc_arity_fail(const MV *recv, const char *name, long given) __attribute__((noreturn));
 void mrbbc_send_fail_dyn(const MV *recv, const MV *name, int pub) __attribute__((noreturn));
+/* The same where the call's count of arguments is known: a count that the builtin's method in the pinned mruby does not take is
+ * its ArgumentError (CORE_ARITY, mrbbc_core_arity.inc) in place of the NotImplementedError. */
+void mrbbc_send_fail_n(const MV *recv, const char *name, int pub, long given) __attribute__((noreturn));
+void mrbbc_send_fail_dyn_n(const MV *recv, const MV *name, int pub, long given) __attribute__((noreturn));
 int mrbbc_find_no_name(const MV *recv, const MV *name, int pub);
 int mrbbc_ivar_defined(const MV *self, const char *key); /* a stored name: "@a", or a hidden one without the @ */
 void mrbbc_ivar_dyn(MV *dst, const MV *self, const MV *name, const MV *val, int op);
@@ -1475,6 +1503,10 @@ void mrbbc_fiber_resume(MV *dst, MV *argv, long argc);
 void mrbbc_fiber_transfer(MV *dst, MV *argv, long argc);
 void mrbbc_fiber_yield(MV *dst, MV *argv, long argc);
 void mrbbc_fiber_alive(MV *dst, const MV *recv);
+/* ThreadRactor (mrbrt.c, "ThreadRactor"): value_of(r), make_shareable(v) and shareable?(v); ThreadRactor.new { } is mrbbc_new_blk's */
+void mrbbc_ractor_value_of(MV *dst, const MV *recv, const MV *r);
+void mrbbc_ractor_make_shareable(MV *dst, const MV *recv, const MV *v);
+void mrbbc_ractor_shareable(MV *dst, const MV *recv, const MV *v);
 void mrbbc_array_new_blk(MV *dst, const MV *cls, const MV *count, const MV *blk);
 /* Kernel#Integer(value) or Integer(string, base): argv[0] is self, argv[1] the value, argv[2] the base when given */
 void mrbbc_kernel_integer(MV *dst, MV *argv, long argc);

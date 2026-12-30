@@ -13,7 +13,7 @@ exe=${QBE:-$root/build/pathb-cg/pathb-cg}
 # whether the executable is there and no source is newer
 fresh() {
   [ -f "$exe" ] || return 1
-  for src in "$root"/tools/pathb-cg/*.cpp "$root"/tools/pathb-cg/*.h; do
+  for src in "$root"/tools/pathb-cg/*.cpp "$root"/tools/pathb-cg/*.h "$root"/tools/qbe-as/*.cpp "$root"/tools/qbe-as/*.h; do
     [ "$src" -nt "$exe" ] && return 1
   done
   return 0
