@@ -206,5 +206,43 @@ static void tokfix_min_max(a_statement_ptr s) {
 }
 static RegisterSem tokfix_min_max_sem({NULL, tokfix_min_max, NULL, NULL, NULL});
 
+/* readability-named-parameter: the names the fix takes, from the method
+   overridden or from the other declarations; `,` separated by position. */
+static a_routine_ptr tokfix_overridden(a_routine_ptr m, a_type_ptr cls, int depth) {
+  a_class_type_supplement_ptr supp = class_type_supp(skip_typerefs(cls));
+  for (a_base_class_ptr bc = supp ? supp->base_classes : NULL; bc != NULL && depth < 8; bc = bc->next) {
+    if (!bc->direct) continue;
+    a_class_type_supplement_ptr bs = class_type_supp(skip_typerefs(bc->type));
+    a_scope_ptr sc = bs ? bs->assoc_scope : NULL;
+    for (a_routine_ptr b = sc ? sc->routines : NULL; b != NULL; b = b->next) {
+      if (!b->is_virtual || b->source_corresp.name == NULL || m->source_corresp.name == NULL ||
+          strcmp(b->source_corresp.name, m->source_corresp.name) != 0) continue;
+      a_param_type_ptr p = skip_typerefs(b->type)->variant.routine.extra_info->param_type_list;
+      a_param_type_ptr q = skip_typerefs(m->type)->variant.routine.extra_info->param_type_list;
+      while (p != NULL && q != NULL && identical_types(p->type, q->type)) p = p->next, q = q->next;
+      if (p == NULL && q == NULL) return b;
+    }
+    if (a_routine_ptr b = tokfix_overridden(m, bc->type, depth + 1)) return b;
+  }
+  return NULL;
+}
+static void tokfix_parameter_names(a_routine_ptr r, a_type_ptr owner) {
+  if (r->compiler_generated || !r->defined) return;
+  if (owner == NULL && r->source_corresp.is_class_member) owner = parent_class_of(r);
+  a_routine_ptr from = r;
+  if (owner != NULL && r->is_virtual) {
+    if (a_routine_ptr base = tokfix_overridden(r, owner, 0)) from = base;
+  }
+  std::string names;
+  bool any = false;
+  for (a_param_type_ptr p = skip_typerefs(from->type)->variant.routine.extra_info->param_type_list; p != NULL;
+       p = p->next) {
+    if (p->name != NULL) names += p->name, any = true;
+    names += ',';
+  }
+  if (any) tidy_report(&r->source_corresp.decl_position, "readability-named-parameter", "<hint>", names.c_str());
+}
+static RegisterSem tokfix_names_sem({NULL, NULL, tokfix_parameter_names, NULL, NULL});
+
 static RegisterSem tokfix_casting_sem({tokfix_casting, NULL, NULL, NULL, NULL});
 static RegisterSem tokfix_sem({tokfix_throw_copy, NULL, tokfix_copy_constructor_init, NULL, NULL});

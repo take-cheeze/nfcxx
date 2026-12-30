@@ -569,6 +569,35 @@ bool line_passes(const std::vector<LineFilterEntry> &filter, const std::string &
   return false;
 }
 
+/* Writes the parameter's own name in place of `unused` in the finding that
+   follows the routine `hint` names, where the name is known elsewhere. */
+void use_parameter_names(const SourceBuffer &buf, const Diagnostic &hint, std::vector<Diagnostic> &diags) {
+  std::vector<std::string> names;
+  for (size_t at = 0, comma; (comma = hint.hint.find(',', at)) != std::string::npos; at = comma + 1) {
+    names.push_back(hint.hint.substr(at, comma - at));
+  }
+  const size_t from = buf.offset_of(hint.line, hint.col);
+  const size_t open = buf.text.find('(', from);
+  if (open == std::string::npos || buf.text.find_first_of(";{", from) < open) return;
+  size_t index = 0, p = open + 1;
+  int depth = 0;
+  for (Diagnostic &d : diags) {
+    if (d.check != "readability-named-parameter") continue;
+    for (FixIt &f : d.fixes) {
+      for (; p < f.offset && depth >= 0; ++p) {
+        const char c = buf.text[p];
+        if (c == '(' || c == '<' || c == '[' || c == '{') ++depth;
+        else if (c == ')' || c == '>' || c == ']' || c == '}') --depth;
+        else if (c == ',' && depth == 0) ++index;
+      }
+      /* Past the list's end: another routine's finding. */
+      if (p == f.offset && depth == 0 && index < names.size() && !names[index].empty()) {
+        f.replacement = " /*" + names[index] + "*/";
+      }
+    }
+  }
+}
+
 /* Applies NOLINT, renaming, WarningsAsErrors and --line-filter to one file's diagnostics. */
 void finish_diags(const SourceBuffer &buf, std::vector<Diagnostic> &diags, const CliOptions &opts,
                   const CheckFilter &check_filter, const CheckFilter &werror_filter, FileResult &res,
@@ -1002,6 +1031,8 @@ FileResult process_single_file(const std::string &file_path,
             o.typed = true;
           }
         }
+      } else if (d.message == kHint && d.check == "readability-named-parameter") {
+        use_parameter_names(buf, d, *to);
       } else if (d.message == kHint) {
         for (Diagnostic &o : *to) {
           if (o.check == d.check && o.line == d.line && o.col == d.col) o.hint = d.hint;
