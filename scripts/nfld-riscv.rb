@@ -388,6 +388,19 @@ module Nfld
     end
 
     # What the program needs for a relocation; dyn: the name may be another's when the program runs
+    # By type: whether riscv_scan does nothing for a relocation against a symbol that the program defines for itself, that is
+    # no IFUNC and that no other module may define (Linker#scan_places): the types it lists as nil, a branch, jump or call,
+    # a PCREL_HI20, and an address in a program that stays where it is linked.
+    def riscv_quiet
+      @riscv_quiet ||= begin
+        quiet = Array.new(66, false)
+        [24, 25, 27, 28, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 43, 51, 52, 53, 54, 55, 56, 57, 60, 61, 63, 64, 65,
+         16, 17, 18, 19, 44, 45, 23].each { |type| quiet[type] = true }
+        [1, 26].each { |type| quiet[type] = true } unless @pic
+        quiet
+      end
+    end
+
     def riscv_scan(obj, s, at, type, sym, addend, dyn)
       if @rv32 && (dyn || sym.type == STT_IFUNC || type == 22)
         raise Unsupported, "rv32: #{type == 22 ? "general-dynamic TLS (compile without -fPIC, or with -ftls-model=local-exec)" : "IFUNC and shared libraries"}: not supported"
