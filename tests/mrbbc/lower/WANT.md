@@ -176,3 +176,5 @@ send_splat_self, dyn_attr_kept and bind_any_count are CRuby's too: mruby has no 
 a lambda any count of arguments.
 attr_link is CRuby's run (the pinned mruby has no `instance_method`).
 type_flow_method_literal is CRuby's run (the pinned mruby has no `method`).
+type_flow_send_guard and rterr/type_flow_send_guarded are the closed world's own answers: the values are CRuby's, and the
+refusals of a computed send of a guarded name (COMPUTED_SEND_GUARD) are the runtime's NotImplementedError.

@@ -1615,6 +1615,10 @@ struct TypeFlow {
   std::set<const mrb::Irep *> init;                            // the initialize bodies, the methods they call on self, their blocks
   // INIT_HELPERS: a body of init whose reads the walk followed -> the pcs of the GETIVs that may read nil (flow_assured)
   std::map<const mrb::Irep *, std::set<std::size_t>> init_read;
+  // COMPUTED_SEND_GUARD: the computed sends (a body, the send's pc) the facts allow for, each with the names its name
+  // may be when every load of it is a literal ("" alone: any name), and the methods one of them may select
+  std::map<std::pair<const mrb::Irep *, std::size_t>, std::set<std::string>> send_sites;
+  std::set<int> sent;
   std::map<int, int> ret;                                      // a method number -> its result's kind
   std::map<std::string, std::map<int, int>> writes;            // an ivar -> (class id -> what its methods store there)
   std::set<std::string> ivar_none;                             // the ivars that code without a known self stores
@@ -1657,6 +1661,7 @@ bool g_private_names = true;  // LowerOptions::private_names
 bool g_literal_respond_to = false;  // LowerOptions::literal_respond_to
 bool g_enumerable_mixin = true;     // LowerOptions::enumerable_mixin
 bool g_static_dyn_sends = false;  // static_dyn_computed and the static names table (the runtime's check)
+bool g_send_guard = false;       // LowerOptions::send_guard (COMPUTED_SEND_GUARD)
 std::map<std::string, int> g_cf_answer;           // m1 -> the ty_inst of its one class K
 std::map<int, std::set<std::string>> g_cf_chain;  // a ty_inst -> the crefs on K's chain, K first
 std::set<std::string> g_cf_classes;               // the crefs of the program's classes (not modules)
@@ -6982,6 +6987,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_fe_args.clear();
   g_fe_text.clear();
   g_static_dyn_sends = options.static_dynamic_sends;
+  g_send_guard = options.send_guard;
   g_literal_respond_to = options.literal_respond_to;
   g_enumerable_mixin = options.enumerable_mixin;
   g_private_names = options.private_names;
@@ -7151,6 +7157,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   g_fe_args.clear();
   g_fe_text.clear();
   g_static_dyn_sends = options.static_dynamic_sends;
+  g_send_guard = options.send_guard;
   g_literal_respond_to = options.literal_respond_to;
   g_enumerable_mixin = options.enumerable_mixin;
   g_private_names = options.private_names;
@@ -7577,6 +7584,29 @@ void static_names_table(Shared &sh) {
   const std::string symtab_init = "  (eval (call void &\"mrbbc_symtab_init";
   if (text.compare(body, symtab_init.size(), symtab_init) == 0) body = text.find('\n', body) + 1;
   text.insert(body, "  (eval (call void &\"mrbbc_static_names_init\" @\"mrbbc_static_names\" (const long " + std::to_string(n) + ")))\n");
+}
+
+// COMPUTED_SEND_GUARD: the names a computed send may not select (flow_guard_names), for the runtime's lookups of a computed
+// name (mrbbc_send_guard_init, called in mrb_irep_0 as mrbbc_static_names_init is): two texts of names, each between
+// spaces: the strict names, and the ones refused when the receiver has no method of the program's of the name.
+std::vector<std::string> flow_guard_names(bool strict);
+void send_guard_table(Shared &sh) {
+  std::string call = "  (eval (call void &\"mrbbc_send_guard_init\"";
+  for (const bool strict : {true, false}) {
+    const std::string global = strict ? "mrbbc_send_guard_strict" : "mrbbc_send_guard_own";
+    std::string text = " ";
+    for (const std::string &name : flow_guard_names(strict)) text += name + " ";
+    add_data(sh, global, text);
+    call += " @\"" + global + "\"";
+  }
+  std::string &text = sh.functions;
+  std::size_t body = text.find("(function \"mrb_irep_0\" ");
+  if (body == std::string::npos) throw std::runtime_error("send guard: the module has no mrb_irep_0");
+  body = text.find('\n', body) + 1;
+  while (text.compare(body, 8, "  (slot ") == 0) body = text.find('\n', body) + 1;
+  const std::string symtab_init = "  (eval (call void &\"mrbbc_symtab_init";
+  if (text.compare(body, symtab_init.size(), symtab_init) == 0) body = text.find('\n', body) + 1;
+  text.insert(body, call + "))\n");
 }
 
 // A closed-world program says its constants are final, first thing (mrbbc_consts_final in mrbrt.c; --no-const-final leaves it
@@ -8279,6 +8309,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_fe_args.clear();
   g_fe_text.clear();
   g_static_dyn_sends = options.static_dynamic_sends;
+  g_send_guard = options.send_guard;
   g_literal_respond_to = options.literal_respond_to;
   g_enumerable_mixin = options.enumerable_mixin;
   g_private_names = options.private_names;
@@ -8714,6 +8745,8 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   // only mrbbc_find_dyn reads mrbbc_static_names (static_dyn_check in mrbrt.c)
   if (g_static_dyn_sends && !g_no_sym_names && sh.functions.find("&\"mrbbc_find_dyn") != std::string::npos)
     static_names_table(sh);
+  // (the facts of a program with computed sends rely on the runtime's refusals: flow_refusal)
+  if (g_flow.on && !g_flow.send_sites.empty()) send_guard_table(sh);
   if (!options.module_mode && !options.no_const_final && sh.functions.find("&\"mrbbc_end_boot\"") == std::string::npos)
     consts_final_call(sh);
   if (sh.static_mixins) forbid_dynamic_mixins(sh);

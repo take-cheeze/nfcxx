@@ -1646,9 +1646,35 @@ before the variable is set, so a read there is nil-or-kind unless every path of 
 builtin's, a native's or one of the calls that run a method by name) do not turn type flow off. The Method object runs a
 method of the name on a receiver and with arguments the facts do not follow, as a `&:name` does: the name's methods have
 parameters of no kind, an Array they return is out of the flow, and the call of the Method gives anything. A computed name
-(`method(x)`) still turns type flow off, and so does a computed `send`: the name may be a builtin's that the facts must know
-of (`instance_variable_set`, `method`, `new`, `to_enum`), and the runtime's check of a computed name (`static_dyn_check`)
-refuses the rebinders only.
+(`method(x)`) still turns type flow off.
+
+`COMPUTED_SEND_GUARD` (`--no-send-guard` turns it off; not with `--no-static-dynamic-sends` or `--module`): a computed
+send (`send`, `__send__` or `public_send` of a name no literal gives) does not turn type flow off. Two things make that
+sound.
+
+- The methods of the program it may select take anything (`flow_send_names`, in the fixpoint, so the receiver's kind is
+  used): every method the receiver may have (`flow_targets`: its class's family for an instance of a known class, none of
+  the program's own classes for a number or a boolean, every method for a receiver of no kind) that takes the send's count
+  of arguments (any count with a splat or keywords). Their parameters and keywords have no kind, a writer among them stores
+  anything, an Array they return or a reader hands out is out of the flow, and so are the Arrays the send passes and its
+  receiver. The send's own result has no kind. A name that is one of a few literals (`send(flag ? :a : :b)`,
+  `reaching_names`) selects the methods of those names only.
+- The names the flow reads at the sends that spell them are refused by the runtime when a computed send selects one
+  (`flow_guard_names`, emitted as two texts and given to `mrbbc_send_guard_init` first thing in `mrb_irep_0`, only when
+  the flow is on and the program has such a send). Strict, whatever the receiver's method is: the names `flow_refusal`
+  refuses or checks by their spelling alone (`kFlowComputed`: the send family, `method` and the other Method makers,
+  `define_method`, `instance_variable_set`, `remove_instance_variable`, `allocate`, `each_object`, the evals, `binding`,
+  `callcc`; `inject`, `reduce`, `to_enum`, `enum_for` and `to_proc`, which call a method by a Symbol), and `initialize`,
+  whose parameters have the kinds the `new` sites give. Refused when the receiver has no method of the program's of the
+  name (the builtin would answer; a method of the program's is selected as any other): `require`, `require_relative`,
+  `load`, `autoload`, `new`, `include`, `extend`, `prepend`, the `attr` family and `instance_variable_get`. The error is a
+  NotImplementedError that names `--no-send-guard`.
+
+The check runs where the runtime looks a computed name up (`mrbbc_find_dyn`, also for a name with an id past the symbol
+table, and `mrbbc_send_splat`'s lookup), after the lookup and before the answer is kept: a refused name is never in
+DYN_SEND_CACHE, DYN_SEND_CELL or SPLAT_KEPT's answers, so a kept hit needs no check and costs what it did. A send whose
+name is one of a few literals may be bound without the runtime's lookup, so a guarded name among them turns the flow off
+at build time instead. The rebinders stay `static_dyn_check`'s.
 
 With `--type-flow-in`, a note says why there is no type flow. `--no-type-flow` turns it off, and `--report-facts` lists the kinds.
 

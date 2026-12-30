@@ -24037,6 +24037,35 @@ static void static_dyn_check(const MV *recv, const char *key) {
   mrbbc_raise("NotImplementedError", msg);
 }
 
+/* COMPUTED_SEND_GUARD: the lowering's type flow allows for the program's computed sends (send, __send__, public_send of a
+ * name no literal gives): the methods of the program one may select take anything. The facts still read these names at
+ * the sends that spell them (instance_variable_set's stores, method's and inject's Symbols, new's arguments, a require),
+ * so a computed send of one is refused: a strict name always, an own name when the lookup found no method of the
+ * program's (id < 0: the builtin would answer). Checked where a computed name is looked up, never on a kept answer: a
+ * refused name is never kept (dyn_send_keep follows the check). */
+static const char *send_guard_strict, *send_guard_own;
+void mrbbc_send_guard_init(const char *strict, const char *own) {
+  send_guard_strict = strict;
+  send_guard_own = own;
+}
+static int send_guard_has(const char *names, const char *key) {
+  const size_t n = strlen(key);
+  const char *p;
+  if (n == 0) return 0;
+  for (p = names; (p = strstr(p + 1, key)) != NULL;) {
+    if (p[-1] == ' ' && p[n] == ' ') return 1;
+  }
+  return 0;
+}
+static __attribute__((noinline)) void send_guard_check(const char *key, int id) {
+  if (send_guard_has(send_guard_strict, key) || (id < 0 && send_guard_has(send_guard_own, key))) {
+    char msg[320];
+    snprintf(msg, sizeof msg,
+             "a computed send of '%s' is not supported in a program with type flow (--no-send-guard lowers it without the flow)", key);
+    mrbbc_raise("NotImplementedError", msg);
+  }
+}
+
 static int static_mixins; /* (--static-mixins) */
 void mrbbc_static_mixins(void) { static_mixins = 1; }
 void mrbbc_static_names_init(const char *const *names, long n) {
@@ -24238,14 +24267,21 @@ int mrbbc_find_dyn(const MV *recv, const MV *name, long argc, long kw, int pub) 
   }
 #if !MRBBC_NO_SYMTAB
   if (tag_of(name) == MRBBC_SYM && sym_static_p(sym_index(name)) && sym_index(name) >= SYM_STATIC_BASE + symtab_n) {
+    int found;
     find_sym_override = sym_index(name);
-    return pub ? mrbbc_find_send(recv, NULL, argc, kw) : mrbbc_find_any(recv, NULL, argc, kw);
+    found = pub ? mrbbc_find_send(recv, NULL, argc, kw) : mrbbc_find_any(recv, NULL, argc, kw);
+    if (send_guard_strict != NULL) {
+      char text[256];
+      send_guard_check(name_cstr(name, text, sizeof text), found);
+    }
+    return found;
   }
 #endif
   char buf[256];
   const char *key = name_cstr(name, buf, sizeof buf);
   static_dyn_check(recv, key);
   int id = pub ? mrbbc_find_send(recv, key, argc, kw) : mrbbc_find_any(recv, key, argc, kw);
+  if (send_guard_strict != NULL) send_guard_check(key, id);
   if (id < 0 && gem_nlayers != 0 && gem_removed_dyn(recv, key)) no_method(key, recv);
   dyn_send_keep(recv, name, key, argc, kw, pub, id);
   return id;
@@ -27297,6 +27333,7 @@ static int send_splat_rest(MV *ret, const MV *recv, const MV *ary, MV *blk, int 
   key = id == -2 ? name_cstr(&a->items[0], buf, sizeof buf) : NULL;
   if (id == -2) {
     id = pub ? mrbbc_find_send(recv, key, n - kw, kw) : mrbbc_find_any(recv, key, n - kw, kw);
+    if (send_guard_strict != NULL) send_guard_check(key, id); /* (COMPUTED_SEND_GUARD) */
     dyn_send_keep(recv, &a->items[0], key, n - kw, kw, pub, id);
   }
   if (id < 0 && (!pub || mrbbc_find_any(recv, key, n - kw, kw) < 0)) {

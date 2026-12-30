@@ -2019,6 +2019,67 @@ unbound|none|none|def via = H.instance_method(:port_in)
 TABLE
 fi
 
+# TYPE_FLOW, COMPUTED_SEND_GUARD: a computed send (send, __send__, public_send of a name no literal gives) leaves type flow
+# on. The methods it may select have parameters of no kind: those the receiver may have (every method for a receiver of no
+# kind, none of the program's classes for a number) that take the count of arguments (any count with a splat or keywords),
+# or those of the few literal names the name is one of; a writer it may select stores anything. The module then calls
+# mrbbc_send_guard_init (the last column: the runtime refuses the guarded names, lower/type_flow_send_guard.rb and
+# rterr/type_flow_send_guarded.rb). A literal name that is guarded, a computed `method` and an instance_variable_set the
+# program spells turn the flow off, as do --no-send-guard and --module.
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ type_flow_send == $MRBBC_LOWER_ONLY ]]; then
+  while IFS='|' read -r label want arg two table via; do
+    cat > "$work/type_flow_send.rb" <<RUBY
+class Pt
+  def tag = 1
+end
+class H
+  def initialize(p) = @p = p
+  def go = @p.tag
+  def port_in(a) = a.tag
+  def two(a, b) = a.tag
+  $via
+end
+h = H.new(Pt.new)
+h.port_in(Pt.new) + h.go + h.two(Pt.new, 1)
+RUBY
+    mrbc -o "$work/type_flow_send.rite" "$work/type_flow_send.rb" > /dev/null 2>&1
+    for flags in "" --no-send-guard --module; do
+      facts=$("$work/lower" --value="$VALUE" --report-facts $flags "$work/type_flow_send.rite" 2> /dev/null)
+      got=$(echo "$facts" | sed -n 's/.*\/go pc .* tag recv //p')
+      got_arg=$(echo "$facts" | sed -n 's/.*\/port_in pc .* tag recv //p')
+      got_two=$(echo "$facts" | sed -n 's/.*\/two pc .* tag recv //p')
+      got_table=$("$work/lower" --value="$VALUE" $flags "$work/type_flow_send.rite" 2> /dev/null | grep -c 'call void &"mrbbc_send_guard_init"')
+      expect="$want|$arg|$two|$table"
+      # (without the guard a computed send turns the flow off, as a literal one does; a module has no flow)
+      [ "$flags" = --no-send-guard ] && [ "$table" = 1 ] && expect="none|none|none|0"
+      [ "$flags" = --module ] && expect="|||0"
+      if [ "$got|$got_arg|$got_two|$got_table" != "$expect" ]; then
+        echo "FAIL type_flow_send $label $flags: the receivers and the table are '$got|$got_arg|$got_two|$got_table' ('$expect' expected)"
+        fail=1
+      fi
+    done
+  done <<'TABLE'
+none|instx:Pt|instx:Pt|instx:Pt|0|def via = 1
+one|instx:Pt|none|instx:Pt|1|def via(n) = send(n, 1)
+zero|instx:Pt|instx:Pt|instx:Pt|1|def via(n) = send(n)
+two|instx:Pt|instx:Pt|none|1|def via(n) = send(n, 1, 2)
+splat|instx:Pt|none|none|1|def via(a) = send(*a)
+keywords|instx:Pt|none|none|1|def via(n) = send(n, k: 1)
+under|instx:Pt|none|instx:Pt|1|def via(n) = __send__(n, 1)
+public|instx:Pt|none|instx:Pt|1|def via(o, n) = o.public_send(n, 1)
+core|instx:Pt|instx:Pt|instx:Pt|1|def via(n) = 5.send(n, 1)
+apart|instx:Pt|instx:Pt|instx:Pt|1|def via = 1; end; class Q; def q(n) = send(n, 1)
+few|instx:Pt|instx:Pt|instx:Pt|1|def o1(a) = 1; def o2(a) = 2; def via(f, x) = send(f ? :o1 : :o2, x)
+few_hit|instx:Pt|none|instx:Pt|1|def o1(a) = 1; def via(f, x) = send(f ? :o1 : :port_in, x)
+few_guarded|none|none|none|0|def o1(a, b) = 1; def via(f, x) = send(f ? :o1 : :instance_variable_set, :@p, x)
+writer|none|none|instx:Pt|1|attr_writer :p; def via(n, v) = send(n, v)
+writer_zero|instx:Pt|instx:Pt|instx:Pt|1|attr_writer :p; def via(n) = send(n)
+literal|none|none|none|0|def via = send(:port_in, 1)
+method|none|none|none|0|def via(n) = method(n)
+setter|none|none|none|0|def via(n) = send(n, 1); def set(v) = instance_variable_set(:@p, v)
+TABLE
+fi
+
 # --module-natives: a send on the constant module calls the host's entry, also where the escape plan watches an argument (seek's
 # parameters) and with a literal alias_method in the program; not when the program gives the module a method of the name.
 if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ module_natives == $MRBBC_LOWER_ONLY ]]; then

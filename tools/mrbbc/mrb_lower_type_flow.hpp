@@ -775,6 +775,83 @@ std::string flow_const_name(const mrb::Irep &irep, const std::vector<mrb::Insn> 
   return std::string();
 }
 
+// The sends flow_refusal refuses by their name: a call by a name or of a body the lowering does not see, a store of an
+// instance variable it does not see, an object no initialize made
+const std::set<std::string> kFlowComputed = {
+    "send", "__send__", "public_send", "method", "public_method", "instance_method", "public_instance_method", "unbind",
+    "singleton_method", "define_method", "define_singleton_method", "instance_variable_set", "remove_instance_variable",
+    "allocate", "each_object", "eval", "instance_eval", "instance_exec", "class_eval", "class_exec", "module_eval",
+    "module_exec", "binding", "callcc"};
+
+// COMPUTED_SEND_GUARD: the names a computed send may not select in a program whose facts allow for computed sends
+// (mrbbc_send_guard_init; the runtime refuses them where it looks a computed name up). They are the names the flow reads at
+// the sends that spell them, which a computed send does not:
+//  - strict, refused whatever method the receiver has of the name: flow_refusal's own names (kFlowComputed, kFlowBySymbol
+//    and to_proc, which it refuses or checks the arguments of whoever defines them), and initialize, whose parameters have
+//    the kinds the `new` sites give;
+//  - the others, refused when the receiver has no method of the program's of the name (one it has is a method as any
+//    other, flow_send_names): the builtins that load code (flow_refusal's loads), make an object (new: Class#new, and
+//    Struct's and Class's, which make classes), change a class's ancestors or define accessors at run time (the class
+//    chains and the accessors the facts read are those of the program's text), and hand out an instance variable's value
+//    under a computed name.
+std::vector<std::string> flow_guard_names(bool strict) {
+  std::set<std::string> out;
+  if (strict) {
+    out = kFlowComputed;
+    out.insert(kFlowBySymbol.begin(), kFlowBySymbol.end());
+    out.insert({"to_proc", "initialize"});
+  } else {
+    out = {"require", "require_relative", "load", "autoload", "new", "include", "extend", "prepend", "attr", "attr_reader",
+           "attr_writer", "attr_accessor", "instance_variable_get"};
+  }
+  return std::vector<std::string>(out.begin(), out.end());
+}
+bool flow_guarded_name(const std::string &name) {
+  for (const bool strict : {true, false}) {
+    const std::vector<std::string> names = flow_guard_names(strict);
+    if (std::binary_search(names.begin(), names.end(), name)) return true;
+  }
+  return false;
+}
+
+// COMPUTED_SEND_GUARD: the methods a computed send to a receiver of kind recv may select with argc arguments (-1: any
+// number, a splat or keywords): those the receiver may have (flow_targets) of every name, or of the names the send's name
+// is one of (names; "" alone: any), that take the count. A strict guarded name selects none: the runtime refuses it.
+std::vector<int> flow_send_names(const Shared &sh, int recv, const std::set<std::string> &names, long argc) {
+  static const std::vector<std::string> strict = flow_guard_names(true);
+  const bool any = names.count(std::string()) != 0;
+  std::vector<int> out;
+  // (a number or a boolean: a class with no subclass that has instances, and no singleton methods)
+  const int plain = ty_strip_nil(recv);
+  const bool core = plain == kTyInt || plain == kTySmall || plain == kTyFlt || plain == kTyBool;
+  auto of_name = [&](const std::string &name) {
+    if (std::binary_search(strict.begin(), strict.end(), name)) return;
+    for (const int m : flow_targets(sh, recv, name)) {
+      // (a core value has no method of the program's own classes)
+      if (const auto own = g_flow.owner.find(m);
+          core && own != g_flow.owner.end() && kCoreSuper.count(g_fact_classes[static_cast<std::size_t>(own->second)]) == 0)
+        continue;
+      bool takes = argc < 0 || m < 0 || static_cast<std::size_t>(m) >= sh.methods.size();
+      if (const auto acc = sh.accessors.find(m); !takes && acc != sh.accessors.end()) {
+        takes = argc == (acc->second.second ? 1 : 0);
+      } else if (!takes) {
+        // (a body with no ENTER takes any number; a Hash may be the keywords)
+        const mrb::Irep *body = sh.methods[static_cast<std::size_t>(m)];
+        Params p;
+        takes = body == nullptr || !body_params(*body, p) ||
+                (argc >= p.req + p.post && (p.rest != 0 || argc <= p.req + p.opt + p.post + (p.kd != 0 || p.kdict ? 1 : 0)));
+      }
+      if (takes) out.push_back(m);
+    }
+  };
+  if (any) {
+    for (const auto &named : sh.methods_named) of_name(named.first);
+  } else {
+    for (const std::string &name : names) of_name(name);
+  }
+  return out;
+}
+
 // Why the program has no type flow, or null. Facts need every call and every store of an instance variable to be code the
 // lowering sees: no method called by a computed name (send, a Symbol made at run time given as a block or to inject), no
 // reflection on instance variables, and for a program with natives the names their sources spell (--native-names).
@@ -789,11 +866,8 @@ const char *flow_refusal(const Shared &sh, const std::vector<const mrb::Irep *> 
     return "method_missing";
   const bool named = options.native_names_given && !sh.native_owners.empty() && !options.type_flow_in.empty();
   if (!sh.native_names.empty() && !named) return "natives of unknown calls";
-  static const std::set<std::string> computed = {
-      "send", "__send__", "public_send", "method", "public_method", "instance_method", "public_instance_method", "unbind",
-      "singleton_method", "define_method", "define_singleton_method", "instance_variable_set", "remove_instance_variable",
-      "allocate", "each_object", "eval", "instance_eval", "instance_exec", "class_eval", "class_exec", "module_eval",
-      "module_exec", "binding", "callcc"};
+  const std::set<std::string> &computed = kFlowComputed;
+  const bool guard = g_send_guard && g_static_dyn_sends;
   static const std::set<std::string> sends = {"send", "__send__", "public_send"};
   std::set<std::string> computed_names;
   // (a self call: x.load is Marshal's or the program's own. With MRBBC_CLOSED_REQUIRES every file a require names is compiled in, as
@@ -834,7 +908,24 @@ const char *flow_refusal(const Shared &sh, const std::vector<const mrb::Irep *> 
           const auto lex = sh.lexical.find(body);
           const bool given = sends.count(name) != 0 && mn != sh.method_names.end() && kFlowBySymbol.count(mn->second) != 0 &&
                              lex != sh.lexical.end() && (lex->second == "Enumerable" || lex->second == "Array");
-          if (!given) return at->c_str();
+          if (!given) {
+            // COMPUTED_SEND_GUARD: a send of a name no literal gives. The methods it may select take anything
+            // (flow_send_names) and the runtime refuses the guarded names. A name that is one of a few literals
+            // (reaching_names, which the lowering may bind without the runtime's lookup) is none of the guarded ones.
+            std::string lit;
+            std::set<std::string> reach;
+            const bool family = guard && sends.count(name) != 0 && (in.op == mrb::OP_SEND || in.op == mrb::OP_SSEND ||
+                                                                    in.op == mrb::OP_SENDB || in.op == mrb::OP_SSENDB);
+            if (!family || (in.args.at(2) & 0x0f) == 0 || literal_name(*irep, insns, i, in.args[0] + 1, lit)) return at->c_str();
+            if ((in.args[2] & 0x0f) != 15 && reaching_names(*irep, insns, i, in.args[0] + 1, reach)) {
+              for (const std::string &s : reach) {
+                if (flow_guarded_name(s)) return at->c_str();
+              }
+            } else {
+              reach = {std::string()};
+            }
+            g_flow.send_sites[{irep, in.pc}] = reach;
+          }
         }
         const bool zero = in.op == mrb::OP_SEND0 || in.op == mrb::OP_SSEND0;
         const unsigned n = zero ? 0 : in.args.at(2) & 0x0f, k = zero ? 0 : (in.args.at(2) >> 4) & 0x0f;
@@ -1499,7 +1590,8 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
           // (ARRAY_ELEMS: a method anyone may call hands its Array to code the flow does not follow)
           const auto home = sh.frame_owner.find(&irep);
           const auto nm = sh.method_names.find(home == sh.frame_owner.end() ? &irep : home->second);
-          if (mine == method_of.end() || nm == sh.method_names.end() || is_open(nm->second)) arrs_lose(k);
+          if (mine == method_of.end() || nm == sh.method_names.end() || is_open(nm->second) || fl.sent.count(mine->second) != 0)
+            arrs_lose(k);
           if (mine == method_of.end()) return;
           // (ARRAY_ELEMS: a site's Array among results of other kinds is kept apart, in ret_arrs: a call whose result nothing
           // reads does not lose it, and one whose result is read finds no such fact and does: arrives)
@@ -1568,7 +1660,7 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
               mine != method_of.end()) {
             const auto home = sh.frame_owner.find(&irep);
             const auto nm = sh.method_names.find(home == sh.frame_owner.end() ? &irep : home->second);
-            if (nm != sh.method_names.end() && !is_open(nm->second)) {
+            if (nm != sh.method_names.end() && !is_open(nm->second) && fl.sent.count(mine->second) == 0) {
               if (ret_arrs[mine->second].insert(kTyArrS + arrs_class(k)).second) {
                 changed = true;
                 ++edits;
@@ -1841,6 +1933,29 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
             }
             continue;
           }
+          // COMPUTED_SEND_GUARD: the methods the send may select get arguments the flow does not follow, and their results
+          // go to this send, which has no kind. (The send itself is the builtin's, or the program's own send: below.)
+          if (const auto site = sup ? fl.send_sites.end() : fl.send_sites.find({&irep, in.pc}); site != fl.send_sites.end()) {
+            if (g_arrs.on) {
+              for (const unsigned r : reg_use(in).use) {
+                if (r >= in.args[0]) arrs_lose(kind(r));
+              }
+            }
+            const long argc = positional && !kw ? static_cast<long>(n) - 1 : -1;
+            const std::vector<std::pair<std::string, int>> held = kws;
+            const bool held_splat = kw_splat;
+            kws.clear();
+            kw_splat = true;
+            for (const int m : flow_send_names(sh, recv, site->second, argc)) {
+              if (fl.sent.insert(m).second) {
+                changed = true;
+                ++edits;
+              }
+              pass(m, {}, false, true);
+            }
+            kws = held;
+            kw_splat = held_splat;
+          }
           const std::size_t passed = passes;
           bool arrs_args_kept = false;  // (the arguments are in parameters with kinds, or the builtin keeps none)
           if (g_arrs.on) {
@@ -1968,7 +2083,7 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
     if (g_arrs.on) {
       for (const auto &acc : sh.accessors) {
         const auto nm = name_of.find(acc.first);
-        if (acc.second.second || (nm != name_of.end() && !is_open(nm->second))) continue;
+        if (acc.second.second || (nm != name_of.end() && !is_open(nm->second) && fl.sent.count(acc.first) == 0)) continue;
         const auto w = fl.writes.find(acc.second.first);
         if (w == fl.writes.end()) continue;
         for (const auto &c : w->second) arrs_lose(c.second);
