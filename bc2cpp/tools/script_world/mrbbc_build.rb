@@ -7,6 +7,7 @@ require 'shellwords'
 require 'tmpdir'
 require_relative 'mrbbc_runtime_cache'
 require_relative 'ractor_check'
+require_relative 'thread_ractor_check'
 require_relative 'reference_ruby'
 require_relative '../../../scripts/pathb-cg'
 
@@ -108,6 +109,8 @@ module ScriptWorldMrbbcBuild
     # several sources are a closed list (every file a `require` names is among them): a require loads nothing the program lacks
     env['MRBBC_CLOSED_REQUIRES'] = '1' if sources.size > 1
     sources = [JSON_PRELUDE, *sources] if json?(sources)
+    # (aborts on a block that changes a variable under a thread that reads it)
+    ThreadRactorCheck.check!(sources)
     # (aborts on a block that a ractor cannot run in isolation)
     sources = [RACTOR_PRELUDE, *sources] if RactorCheck.uses?(sources)
     ruby_env, ruby = self.ruby
