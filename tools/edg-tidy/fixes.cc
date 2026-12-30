@@ -581,6 +581,7 @@ void value_param(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
     out.push_back({s.end(i), 0, ")"});
     return;
   }
+  if (d.hint == "std") return;
   size_t j = i;
   int depth = 0;
   bool is_const = false;

@@ -3993,6 +3993,18 @@ static void tidy_check_copied_parameter(a_variable_ptr p, a_type_ptr base, a_sco
   }
 }
 
+/* Whether an entity is a member of namespace std, at any depth. */
+static a_boolean tidy_in_namespace_std(const a_source_correspondence *sc) {
+  for (a_scope_ptr scope = sc->parent_scope; scope != NULL; ) {
+    if (scope->kind != sck_namespace) return FALSE;
+    a_namespace_ptr ns = scope->variant.assoc_namespace;
+    if (ns == NULL || ns->source_corresp.name == NULL) return FALSE;
+    scope = ns->source_corresp.parent_scope;
+    if ((scope == NULL || scope->kind == sck_file) && strcmp(ns->source_corresp.name, "std") == 0) return TRUE;
+  }
+  return FALSE;
+}
+
 /* performance-unnecessary-value-param and modernize-pass-by-value. */
 static void tidy_check_value_params(a_routine_ptr rout, a_type_ptr owner, a_scope_ptr fscope,
                                     const TidyMutation &m) {
@@ -4049,7 +4061,11 @@ static void tidy_check_value_params(a_routine_ptr rout, a_type_ptr owner, a_scop
                  "the parameter '%s' of type %s is copied for each invocation but only used as a const reference; consider making it a const reference",
                  name, tidy_quoted_type(p->type).c_str());
       }
-      tidy_report(&p->source_corresp.decl_position, "performance-unnecessary-value-param", msg, name);
+      /* A function of namespace std is declared by a system header too:
+         changing only this one would declare another, and clang-tidy drops the
+         fix. */
+      tidy_report(&p->source_corresp.decl_position, "performance-unnecessary-value-param", msg,
+                  tidy_in_namespace_std(&rout->source_corresp) ? "std" : NULL);
       continue;
     }
     if (rout->special_kind != sfk_constructor || owner == NULL || t->kind != tk_pointer ||

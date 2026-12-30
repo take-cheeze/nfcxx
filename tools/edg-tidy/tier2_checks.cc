@@ -577,7 +577,8 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
          d.check == "cppcoreguidelines-prefer-member-initializer" ||
          d.check == "readability-implicit-bool-conversion" ||
          d.check == "readability-convert-member-functions-to-static" ||
-         d.check == "cppcoreguidelines-pro-type-static-cast-downcast") && sd.entity_name) {
+         d.check == "cppcoreguidelines-pro-type-static-cast-downcast" ||
+         d.check == "performance-unnecessary-value-param") && sd.entity_name) {
       d.hint = sd.entity_name;
     }
     size_t at = buf.offset_of(sd.line, sd.col);

@@ -200,3 +200,15 @@ int f(int a, int *p, bool b, unsigned u) {
 }
 CPP
 )"
+
+# A function of namespace std is declared by a system header too: no fix.
+cat > "$ctfix/stdfn.cpp" <<'CPP'
+#include <string>
+namespace std {
+void shown(string p) { (void)p.size(); }
+}
+CPP
+cp "$ctfix/stdfn.cpp" "$ctfix/stdfn.orig"
+out=$("$BIN" --semantic --fix --checks='-*,performance-unnecessary-value-param' "$ctfix/stdfn.cpp" -- -std=c++17 2>&1 || true)
+assert_eq "ct value-param in std reported" "$(grep -c "stdfn.cpp:3:.*performance-unnecessary-value-param" <<<"$out")" "1"
+assert_eq "ct value-param in std unfixed" "$(cat "$ctfix/stdfn.cpp")" "$(cat "$ctfix/stdfn.orig")"
