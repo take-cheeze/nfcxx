@@ -93,24 +93,27 @@ static const struct {
     {"execution", "execution"},
     {"filesystem", "filesystem hash"},
     {"forward_list", "forward_list erase erase_if begin end size empty data swap"},
-    {"fstream", "left right internal fixed scientific hex dec oct boolalpha noboolalpha showbase noshowbase showpoint noshowpoint showpos noshowpos skipws noskipws uppercase nouppercase unitbuf nounitbuf hexfloat defaultfloat ios ios_base streamsize streamoff streampos fstream ifstream ofstream filebuf wfstream wifstream wofstream basic_fstream basic_ifstream "
-                "basic_ofstream basic_filebuf"},
+    {"fstream", "fstream ifstream ofstream filebuf wfstream wifstream wofstream basic_fstream basic_ifstream "
+              "basic_ofstream basic_filebuf"},
     {"functional", "function bind bind_front ref cref reference_wrapper plus minus multiplies divides modulus "
                    "negate equal_to not_equal_to greater less greater_equal less_equal logical_and logical_or "
                    "logical_not bit_and bit_or bit_xor bit_not not_fn not1 not2 mem_fn invoke placeholders hash "
                    "bad_function_call default_searcher boyer_moore_searcher identity ranges"},
     {"future", "future promise async launch packaged_task shared_future future_status future_error future_errc"},
     {"initializer_list", "initializer_list begin end"},
-    {"iomanip", "left right internal fixed scientific hex dec oct boolalpha noboolalpha showbase noshowbase showpoint noshowpoint showpos noshowpos skipws noskipws uppercase nouppercase unitbuf nounitbuf hexfloat defaultfloat setw setprecision setfill setbase put_time get_time put_money get_money quoted setiosflags "
-                "resetiosflags"},
-    {"ios", "ios ios_base basic_ios wios streampos streamoff streamsize boolalpha noboolalpha hex dec oct fixed "
-            "scientific showbase noshowbase left right internal skipws noskipws uppercase nouppercase showpos "
-            "noshowpos unitbuf nounitbuf showpoint noshowpoint hexfloat defaultfloat io_errc fpos"},
+    {"iomanip", "setw setprecision setfill setbase put_time get_time put_money get_money quoted setiosflags "
+              "resetiosflags"},
+    {"ios", "ios ios_base basic_ios wios streamoff streamsize boolalpha noboolalpha hex dec oct fixed "
+          "scientific showbase noshowbase left right internal skipws noskipws uppercase nouppercase showpos "
+          "noshowpos unitbuf nounitbuf showpoint noshowpoint hexfloat defaultfloat io_errc fpos"},
     {"iosfwd", "streambuf istream ostream iostream stringstream istringstream ostringstream stringbuf fstream "
-               "ifstream ofstream filebuf ios char_traits allocator basic_ostream basic_istream basic_ios "
-               "basic_string_view"},
-    {"iostream", "left right internal fixed scientific hex dec oct boolalpha noboolalpha showbase noshowbase showpoint noshowpoint showpos noshowpos skipws noskipws uppercase nouppercase unitbuf nounitbuf hexfloat defaultfloat ios ios_base streamsize streamoff streampos cin cout cerr clog wcin wcout wcerr wclog endl ends flush ws ostream istream iostream"},
-    {"istream", "left right internal fixed scientific hex dec oct boolalpha noboolalpha showbase noshowbase showpoint noshowpoint showpos noshowpos skipws noskipws uppercase nouppercase unitbuf nounitbuf hexfloat defaultfloat ios ios_base streamsize streamoff streampos istream iostream basic_istream basic_iostream wistream ws"},
+             "ifstream ofstream filebuf ios char_traits allocator basic_ostream basic_istream basic_ios "
+             "basic_string_view streampos"},
+    {"iostream", "left right internal fixed scientific hex dec oct boolalpha noboolalpha showbase noshowbase "
+               "showpoint noshowpoint showpos noshowpos skipws noskipws uppercase nouppercase unitbuf nounitbuf "
+               "hexfloat defaultfloat ios ios_base streamsize streamoff cin cout cerr clog wcin wcout wcerr "
+               "wclog endl ends flush ws ostream istream iostream"},
+    {"istream", "istream iostream basic_istream basic_iostream wistream ws"},
     {"iterator", "iterator iterator_traits reverse_iterator move_iterator back_insert_iterator back_inserter "
                  "front_inserter inserter istream_iterator ostream_iterator istreambuf_iterator "
                  "ostreambuf_iterator advance distance next prev make_reverse_iterator make_move_iterator "
@@ -137,7 +140,7 @@ static const struct {
     {"numeric", "accumulate reduce transform_reduce inner_product adjacent_difference partial_sum inclusive_scan "
                 "exclusive_scan transform_inclusive_scan transform_exclusive_scan iota gcd lcm midpoint"},
     {"optional", "optional nullopt nullopt_t make_optional bad_optional_access hash"},
-    {"ostream", "left right internal fixed scientific hex dec oct boolalpha noboolalpha showbase noshowbase showpoint noshowpoint showpos noshowpos skipws noskipws uppercase nouppercase unitbuf nounitbuf hexfloat defaultfloat ios ios_base streamsize streamoff streampos ostream iostream basic_ostream wostream endl ends flush"},
+    {"ostream", "ostream iostream basic_ostream wostream endl ends flush"},
     {"queue", "queue priority_queue"},
     {"random", "random_device mt19937 mt19937_64 minstd_rand minstd_rand0 default_random_engine "
                "uniform_int_distribution uniform_real_distribution normal_distribution bernoulli_distribution "
@@ -153,8 +156,8 @@ static const struct {
     {"shared_mutex", "shared_mutex shared_timed_mutex shared_lock"},
     {"source_location", "source_location"},
     {"span", "span as_bytes as_writable_bytes dynamic_extent"},
-    {"sstream", "left right internal fixed scientific hex dec oct boolalpha noboolalpha showbase noshowbase showpoint noshowpoint showpos noshowpos skipws noskipws uppercase nouppercase unitbuf nounitbuf hexfloat defaultfloat ios ios_base streamsize streamoff streampos stringstream istringstream ostringstream stringbuf wstringstream wistringstream wostringstream "
-                "basic_stringstream basic_istringstream basic_ostringstream basic_stringbuf"},
+    {"sstream", "stringstream istringstream ostringstream stringbuf wstringstream wistringstream wostringstream "
+              "basic_stringstream basic_istringstream basic_ostringstream basic_stringbuf"},
     {"stack", "stack"},
     {"stdexcept", "logic_error domain_error invalid_argument length_error out_of_range runtime_error range_error "
                   "overflow_error underflow_error"},

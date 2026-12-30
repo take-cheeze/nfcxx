@@ -391,6 +391,7 @@ static void const_ref_move(an_expr_node_ptr e) {
     for (int guard = 0; v != NULL && v->kind == enk_operation && operands(v) != NULL && guard < 8; ++guard) {
       v = bp::strip(operands(v));
     }
+    if (!edg_tidy_option_bool("performance-move-const-arg", "CheckMoveToConstRef", TRUE)) continue;
     /* A const object has its own message. */
     if (v == NULL || v->kind != enk_variable) continue;
     a_type_ptr vt = v->variant.variable.ptr->type;
@@ -1378,7 +1379,11 @@ static void unused_result(an_expr_node_ptr e) {
         "ferror",   "feof"};
     listed = kStd.count(n) != 0 && !(n == "remove" && call_args(e).size() == 1);
   }
-  if (listed) report(&p, "bugprone-unused-return-value", msg);
+  /* A configured list replaces these: ext/core.inc reports it. */
+  if (listed && edg_tidy_option("bugprone-unused-return-value", "CheckedFunctions") == NULL &&
+      !edg_tidy_option_bool("bugprone-unused-return-value", "AllowCastToVoid", FALSE)) {
+    report(&p, "bugprone-unused-return-value", msg);
+  }
 }
 
 /* ---- sizes scaled twice by pointer arithmetic ---- */

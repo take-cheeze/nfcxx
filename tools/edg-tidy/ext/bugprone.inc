@@ -736,8 +736,55 @@ static void on_scope(a_scope_ptr s) {
   }
 }
 
+/* The floating variables `e` names, or, with `written`, those it assigns. */
+static void float_variables(an_expr_node_ptr e, bool written, std::vector<a_variable_ptr> &out) {
+  for (; e != NULL; e = e->next) {
+    if (e->kind == enk_variable && !written) {
+      a_variable_ptr v = e->variant.variable.ptr;
+      a_type_ptr t = v != NULL ? skip_typerefs(v->type) : NULL;
+      if (t != NULL && t->kind == tk_pointer && t->variant.pointer.is_reference) {
+        t = skip_typerefs(t->variant.pointer.type);
+      }
+      if (t != NULL && t->kind == tk_float) out.push_back(v);
+      continue;
+    }
+    if (e->kind != enk_operation) continue;
+    const an_expr_operator_kind op = e->variant.operation.kind;
+    an_expr_node_ptr o = e->variant.operation.operands;
+    if (written && (op == eok_post_incr || op == eok_post_decr || op == eok_pre_incr || op == eok_pre_decr ||
+                    (op >= eok_assign && op <= eok_xor_assign))) {
+      an_expr_node_ptr target = o;
+      /* Through a reference variable. */
+      if (target != NULL && target->kind == enk_operation &&
+          target->variant.operation.kind == eok_ref_indirect) {
+        target = target->variant.operation.operands;
+      }
+      if (target != NULL && target->kind == enk_variable) out.push_back(target->variant.variable.ptr);
+    }
+    float_variables(o, written, out);
+  }
+}
+
+/* A `for` whose condition names a floating variable that its increment sets. */
+static void on_float_loop(a_statement_ptr s) {
+  if (s->kind != stmk_for || s->expr == NULL || s->variant.for_loop.extra_info == NULL) return;
+  an_expr_node_ptr step = s->variant.for_loop.extra_info->increment;
+  if (step == NULL) return;
+  std::vector<a_variable_ptr> tested, set;
+  float_variables(s->expr, false, tested);
+  if (tested.empty()) return;
+  float_variables(step, true, set);
+  for (a_variable_ptr v : set) {
+    if (std::find(tested.begin(), tested.end(), v) == tested.end()) continue;
+    tidy_report(&step->expr_range.start, "cert-flp30-c",
+                "loop induction expression should not have floating-point type");
+    return;
+  }
+}
+
 static RegisterSem reg([] {
   SemExtension e;
+  e.statement = on_float_loop;
   e.routine = on_routine;
   e.scope = on_scope;
   e.type = on_type;

@@ -1,4 +1,5 @@
 /* bugprone: see ext.h. */
+#include <cstring>
 #include "ext.h"
 
 #include <cctype>
@@ -38,10 +39,92 @@ std::string comparable(const std::string &n) {
 }
 
 /* `at` is an argument; the check is about the `name=` comment before it. */
+/* The Comment*Literals and Comment*InitLists options: the argument at `at` has no
+   comment naming its parameter. */
+bool missing_comment(const SourceBuffer &buf, size_t at, const char *param, Diagnostic &d) {
+  const std::string &s = buf.text;
+  const char *check = "bugprone-argument-comment";
+  auto on = [&](const char *option) { return option_bool(check, option, false); };
+  auto quoted_end = [&](size_t q) {
+    const char quote = s[q];
+    for (++q; q < s.size() && s[q] != quote; ++q) {
+      if (s[q] == '\\') ++q;
+    }
+    return q + 1;
+  };
+  size_t p = at;
+  if (p < s.size() && (s[p] == '-' || s[p] == '+')) p = skip_space(s, p + 1);
+  size_t word = p;
+  while (word < s.size() && word_char(s[word])) ++word;
+  const std::string head = s.substr(p, word - p);
+  const char *kind = nullptr;
+  bool literal = true;
+  size_t end = word;
+  if (p >= s.size()) return false;
+  if (head == "true" || head == "false") kind = "CommentBoolLiterals";
+  else if (head == "nullptr") kind = "CommentNullPtrs";
+  else if (isdigit(static_cast<unsigned char>(s[p])) || (s[p] == '.' && isdigit(static_cast<unsigned char>(s[p + 1])))) {
+    while (end < s.size() && (word_char(s[end]) || s[end] == '.' || s[end] == '\'' ||
+                              ((s[end] == '+' || s[end] == '-') && strchr("eEpP", s[end - 1]) != nullptr))) {
+      ++end;
+    }
+    const std::string number = s.substr(p, end - p);
+    const bool hex = number.compare(0, 2, "0x") == 0 || number.compare(0, 2, "0X") == 0;
+    if (number.find('_') != std::string::npos) kind = "CommentUserDefinedLiterals";
+    else if (number.find('.') != std::string::npos || (!hex && number.find_first_of("eE") != std::string::npos)) {
+      kind = "CommentFloatLiterals";
+    } else {
+      kind = "CommentIntegerLiterals";
+    }
+  } else if (s[p] == '\'' || ((head == "L" || head == "u" || head == "U" || head == "u8") && s[word] == '\'')) {
+    kind = "CommentCharacterLiterals";
+    end = quoted_end(s[p] == '\'' ? p : word);
+  } else if (s[p] == '"' || ((head == "L" || head == "u" || head == "U" || head == "u8") && s[word] == '"')) {
+    kind = "CommentStringLiterals";
+    end = quoted_end(s[p] == '"' ? p : word);
+  } else if ((head == "R" || head == "LR" || head == "uR" || head == "UR" || head == "u8R") && s[word] == '"') {
+    kind = "CommentStringLiterals";
+    const size_t open = s.find('(', word);
+    if (open == std::string::npos) return false;
+    const size_t close = s.find(")" + s.substr(word + 1, open - word - 1) + "\"", open);
+    if (close == std::string::npos) return false;
+    end = close + open - word + 1;
+  } else {
+    literal = false;
+    size_t q = word;
+    while (q + 1 < s.size() && s[q] == ':' && s[q + 1] == ':') {
+      for (q += 2; q < s.size() && word_char(s[q]); ++q) {
+      }
+    }
+    q = skip_space(s, q);
+    if (q >= s.size() || s[q] != '{') return false;
+    kind = q == p ? "CommentAnonymousInitLists" : "CommentTypedInitLists";
+    int depth = 0;
+    for (end = q; end < s.size(); ++end) {
+      if (s[end] == '{') ++depth;
+      else if (s[end] == '}' && --depth == 0) break;
+    }
+    ++end;
+  }
+  end = skip_space(s, end);
+  if (end >= s.size() || (s[end] != ',' && s[end] != ')') || !on(kind)) return false;
+  const size_t before = skip_space_back(s, at);
+  if (before == 0 || (s[before - 1] != '(' && s[before - 1] != ',' && s[before - 1] != '{')) return false;
+  if (s[end] == ')' && s[before - 1] != ',' && on("IgnoreSingleArgument")) return false;
+  /* `f((1))`: the argument is the parenthesized expression. */
+  if (s[before - 1] == '(') {
+    const size_t outer = skip_space_back(s, before - 1);
+    if (outer > 0 && (s[outer - 1] == '(' || s[outer - 1] == ',')) return false;
+  }
+  d.message = std::string("argument comment missing for ") + (literal ? "literal " : "") + "argument '" + param + "'";
+  return true;
+}
+
 bool argument_comment(const SourceBuffer &buf, size_t at, const char *param, Diagnostic &d) {
   const std::string &s = buf.text;
   const size_t end = skip_space_back(s, at);
-  if (param == nullptr || end < 4 || s.compare(end - 2, 2, "*/") != 0) return false;
+  if (param == nullptr) return false;
+  if (end < 4 || s.compare(end - 2, 2, "*/") != 0) return missing_comment(buf, at, param, d);
   const size_t open = s.rfind("/*", end - 2);
   if (open == std::string::npos) return false;
   size_t p = skip_space(s, open + 2);
@@ -50,7 +133,10 @@ bool argument_comment(const SourceBuffer &buf, size_t at, const char *param, Dia
   const std::string word = s.substr(from, p - from);
   p = skip_space(s, p);
   if (word.empty() || p >= end - 2 || s[p] != '=' || skip_space(s, p + 1) != end - 2) return false;
-  if (comparable(word) == comparable(param)) return false;
+  if (option_bool("bugprone-argument-comment", "StrictMode", false) ? word == param
+                                                                    : comparable(word) == comparable(param)) {
+    return false;
+  }
   d.message = "argument name '" + word + "' in comment does not match parameter name '" + param +
               "'";
   move_to(buf, open, d);

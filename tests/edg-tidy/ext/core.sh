@@ -993,3 +993,107 @@ echo "=== identifier length of bindings and later declarators ==="
 out="$("$BIN" --checks='-*,readability-identifier-length' "$TMP/idlen/s.cpp" -- -std=c++17 |
   sed -n 's#^.*/s.cpp:\([0-9]*:[0-9]*\): warning: .*#\1#p' | LC_ALL=C sort -u -t: -k1n -k2n | tr '\n' ' ')"
 assert_eq "identifier length" "$out" '5:27 5:32 7:21 7:24 8:14 8:18 9:9 11:29 11:37 13:36 13:52 14:30 16:29 16:36 16:44 '
+
+# Neither check of clang-tidy 23 sees an array through a reference, the index in
+# a lambda, or a union through a typedef's name.
+{
+  cat >"$TMP/bounds.cpp" <<'X'
+typedef union W { long i; double d; } W;
+union U { int a; float f; };
+struct S { int (&m)[3]; int o[3]; };
+int g[3];
+int (&gr)[3] = g;
+void f(int (&r)[3], int i, S &s, W w, U u) {
+  r[i] = 0;
+  s.m[i] = 0;
+  s.o[i] = 0;
+  gr[i] = 0;
+  g[i] = 0;
+  w.i = 1;
+  u.a = 1;
+  [&] { g[i] = 0; };
+}
+X
+  out=$("$BIN" --semantic --checks='-*,cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-type-union-access' \
+    "$TMP/bounds.cpp" -- -std=c++17 2>&1 | grep -o '[0-9]*:[0-9]*: warning:' | sed 's/: warning://' | tr '\n' ' ')
+  assert_eq "array through a reference or in a lambda, union through a typedef" "$out" "9:3 11:3 13:5 "
+}
+
+# A static member through an object, data too; not what a template may mean.
+{
+  cat >"$TMP/static.cpp" <<'X'
+struct S { static int v; static void f(); int m; };
+void g(S s, S *p) {
+  s.v = 1;
+  s.f();
+  p->f();
+  (void)p->v;
+  s.m = 1;
+  (void)S::v;
+}
+template <class T> struct W : S { void a(T *q) { q->next->step(1); q->e.T::eval(); } };
+X
+  out=$("$BIN" --semantic --checks='-*,readability-static-accessed-through-instance' "$TMP/static.cpp" -- -std=c++17 2>&1 |
+    grep -o '[0-9]*:[0-9]*: warning:' | sed 's/: warning://' | tr '\n' ' ')
+  assert_eq "static members through an instance" "$out" "3:3 4:3 5:3 6:9 "
+}
+
+# static calls through an instance are placed at the object.
+{
+  cat >"$TMP/statobj.cpp" <<'X'
+struct L { static void fail(int); static int v; };
+L *get();
+void f(L lx, L *p, L a[3]) {
+  lx.fail(1);
+  if (p) p->fail(2);
+  (*p).fail(3);
+  a[1].fail(4);
+  get()->fail(5);
+  (lx).v = 1;
+  int n = (*p).v + a[2].v;
+}
+X
+  out=$("$BIN" --semantic --checks='-*,readability-static-accessed-through-instance' "$TMP/statobj.cpp" -- -std=c++17 2>&1 |
+    grep -o '[0-9]*:[0-9]*: warning:' | sed 's/: warning://' | tr '\n' ' ')
+  assert_eq "static calls through an instance are placed at the object" "$out" "4:3 5:10 6:3 7:3 8:3 9:3 10:11 10:20 "
+}
+
+# A reference, or a member named without this->, is still placed at the object.
+{
+  cat >"$TMP/statref.cpp" <<'X'
+struct L { void fail(int); static void fail(int, int); };
+struct P { L lx; L &r;
+ void g(int i) {
+  lx.fail(i, i);
+  r.fail(i, i);
+  this->lx.fail(1, 2);
+ } };
+X
+  out=$("$BIN" --semantic --checks='-*,readability-static-accessed-through-instance' "$TMP/statref.cpp" -- -std=c++17 2>&1 |
+    grep -o '[0-9]*:[0-9]*: warning:' | sed 's/: warning://' | tr '\n' ' ')
+  assert_eq "static calls through a reference or an implicit member" "$out" "4:3 5:3 6:3 "
+}
+
+# A typedef name hides a union from the rule; an anonymous member is none.
+{
+  cat >"$TMP/unions.cpp" <<'X'
+#include <vector>
+typedef union W { int i; float f; } W;
+union V { int i; float f; };
+typedef V Vt;
+struct C { union { int n; char *p; }; int t; };
+typedef C Ct;
+int a(W &w, V &v, Vt &x, Ct &c, std::vector<C> &cs, std::vector<V> &vs) {
+  int r = w.i;
+  r += v.i;
+  r += x.i;
+  r += c.n;
+  r += cs[0].n;
+  r += vs[0].i;
+  return r;
+}
+X
+  out=$("$BIN" --semantic --checks='-*,cppcoreguidelines-pro-type-union-access' "$TMP/unions.cpp" -- -std=c++17 2>&1 |
+    grep -o '[0-9]*:[0-9]*: warning:' | sed 's/: warning://' | tr '\n' ' ')
+  assert_eq "union access through typedefs" "$out" "9:10 11:10 12:14 "
+}

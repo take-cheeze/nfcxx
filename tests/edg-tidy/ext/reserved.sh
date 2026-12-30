@@ -28,3 +28,16 @@ cat > "$TMP/traits.cc" <<'SRC'
 static_assert(std::is_void<void>::value && !::std::is_void<int>::value);
 SRC
 assert_eq "type-traits reports at the qualified name" "$(reserved_positions modernize-type-traits traits.cc)" "2:15 2:45 "
+
+# Declarators after an attribute or a specifier, and before an assembler label.
+{
+  cat >"$TMP/resv.cpp" <<'X'
+extern const char t__a __asm__("_Za");
+inline __attribute__((used)) void *__v_new(int n);
+inline void *__v_two(int n);
+class C { public: int *__m; };
+X
+  out=$("$BIN" --semantic --checks='-*,bugprone-reserved-identifier' "$TMP/resv.cpp" -- -std=c++17 2>&1 |
+    grep -o '[0-9]*:[0-9]*: warning:' | sed 's/: warning://' | tr '\n' ' ')
+  assert_eq "reserved names after attributes and specifiers" "$out" "1:19 2:36 3:14 4:24 "
+}

@@ -465,7 +465,8 @@ static bool renames(const std::string &name) {
       "misc-explicit-constructor", "cppcoreguidelines-explicit-constructor",
       "modernize-avoid-c-style-cast", "bugprone-assignment-in-selection-statement",
       "performance-prefer-single-char-overloads", "cert-err58-cpp", "cert-oop58-cpp",
-      "hicpp-invalid-access-moved", "fuchsia-multiple-inheritance", "llvm-namespace-comment", "llvm-qualified-auto"};
+      "hicpp-invalid-access-moved", "fuchsia-multiple-inheritance", "llvm-namespace-comment", "llvm-qualified-auto",
+      "cppcoreguidelines-non-private-member-variables-in-classes"};
   for (const char *n : kNames) {
     if (name == n) return true;
   }
@@ -479,8 +480,7 @@ static bool joins(const std::string &name) {
   static const char *const kNever[] = {
       "misc-misleading-indentation", "cert-dcl21-cpp", "cert-dcl03-c-static-assert", "cert-dcl03-c",
       "cert-oop57-cpp",
-      "cert-arr39-c", "cert-err33-c", "llvm-qualified-auto", "llvm-namespace-comment",
-      "cppcoreguidelines-non-private-member-variables-in-classes"};
+      "cert-arr39-c", "cert-err33-c", "llvm-namespace-comment"};
   for (const char *n : kNever) {
     if (name == n) return false;
   }
@@ -739,6 +739,11 @@ const std::string *find_option(const std::string &check, const std::string &name
   return nullptr;
 }
 
+bool option_exact(const std::string &name, const std::string &option, bool def) {
+  const auto it = g_options.find(name + "." + option);
+  return it == g_options.end() ? def : yaml_bool(it->second);
+}
+
 std::string option_string(const std::string &check, const std::string &name, const std::string &def) {
   const std::string *v = find_option(check, name);
   return v ? *v : def;
@@ -830,6 +835,144 @@ const std::vector<KnownOption> &known_options() {
       {"readability-magic-numbers", "IgnoredFloatingPointValues", "1.0;100.0;"},
       {"readability-magic-numbers", "IgnoredIntegerValues", "1;2;3;4;"},
       {"readability-uppercase-literal-suffix", "NewSuffixes", ""},
+      {"altera-single-work-item-barrier", "AOCVersion", "1600"},
+      {"bugprone-argument-comment", "CommentBoolLiterals", "0"},
+      {"bugprone-argument-comment", "CommentCharacterLiterals", "0"},
+      {"bugprone-argument-comment", "CommentFloatLiterals", "0"},
+      {"bugprone-argument-comment", "CommentIntegerLiterals", "0"},
+      {"bugprone-argument-comment", "CommentNullPtrs", "0"},
+      {"bugprone-argument-comment", "CommentStringLiterals", "0"},
+      {"bugprone-argument-comment", "CommentTypedInitLists", "0"},
+      {"bugprone-argument-comment", "CommentUserDefinedLiterals", "0"},
+      {"bugprone-argument-comment", "IgnoreSingleArgument", "0"},
+      {"bugprone-argument-comment", "StrictMode", "0"},
+      {"bugprone-easily-swappable-parameters", "IgnoredParameterNames", "\"\";iterator;Iterator;begin;Begin;end;End;first;First;last;Last;lhs;LHS;rhs;RHS"},
+      {"bugprone-easily-swappable-parameters", "IgnoredParameterTypeSuffixes", "bool;Bool;_Bool;it;It;iterator;Iterator;inputit;InputIt;forwardit;ForwardIt;bidirit;BidirIt;constiterator;const_iterator;Const_Iterator;Constiterator;ConstIterator;RandomIt;randomit;random_iterator;ReverseIt;reverse_iterator;reverse_const_iterator;ConstReverseIterator;Const_Reverse_Iterator;const_reverse_iterator;Constreverseiterator;constreverseiterator"},
+      {"bugprone-easily-swappable-parameters", "ModelImplicitConversions", "true"},
+      {"bugprone-easily-swappable-parameters", "NamePrefixSuffixSilenceDissimilarityThreshold", "1"},
+      {"bugprone-easily-swappable-parameters", "SuppressParametersUsedTogether", "true"},
+      {"bugprone-narrowing-conversions", "IgnoreConversionFromTypes", ""},
+      {"bugprone-narrowing-conversions", "WarnOnEquivalentBitWidth", "true"},
+      {"bugprone-narrowing-conversions", "WarnOnFloatingPointNarrowingConversion", "true"},
+      {"bugprone-narrowing-conversions", "WarnOnIntegerNarrowingConversion", "true"},
+      {"bugprone-narrowing-conversions", "WarnOnIntegerToFloatingPointNarrowingConversion", "true"},
+      {"bugprone-reserved-identifier", "AllowedIdentifiers", ""},
+      {"bugprone-signed-char-misuse", "CharTypedefsToIgnore", ""},
+      {"bugprone-signed-char-misuse", "DiagnoseSignedUnsignedCharComparisons", "true"},
+      {"bugprone-sizeof-expression", "WarnOnSizeOfConstant", "true"},
+      {"bugprone-too-small-loop-variable", "MagnitudeBitsUpperLimit", "16"},
+      {"bugprone-unhandled-self-assignment", "WarnOnlyIfThisHasSuspiciousField", "true"},
+      {"bugprone-unused-local-non-trivial-variable", "IncludeTypes", "::std::.*mutex;::std::future;::std::basic_string;::std::basic_regex;::std::basic_istringstream;::std::basic_stringstream;::std::bitset;::std::filesystem::path"},
+      {"bugprone-unused-return-value", "AllowCastToVoid", "false"},
+      {"bugprone-unused-return-value", "CheckedFunctions", "^::std::async$;^::std::launder$;^::std::remove$;^::std::remove_if$;^::std::unique$;^::std::unique_ptr::release$;^::std::basic_string::empty$;^::std::vector::empty$;^::std::back_inserter$;^::std::distance$;^::std::find$;^::std::find_if$;^::std::inserter$;^::std::lower_bound$;^::std::make_pair$;^::std::map::count$;^::std::map::find$;^::std::map::lower_bound$;^::std::multimap::equal_range$;^::std::multimap::upper_bound$;^::std::set::count$;^::std::set::find$;^::std::setfill$;^::std::setprecision$;^::std::setw$;^::std::upper_bound$;^::std::vector::at$;^::bsearch$;^::ferror$;^::feof$;^::isalnum$;^::isalpha$;^::isblank$;^::iscntrl$;^::isdigit$;^::isgraph$;^::islower$;^::isprint$;^::ispunct$;^::isspace$;^::isupper$;^::iswalnum$;^::iswprint$;^::iswspace$;^::isxdigit$;^::memchr$;^::memcmp$;^::strcmp$;^::strcoll$;^::strncmp$;^::strpbrk$;^::strrchr$;^::strspn$;^::strstr$;^::wcscmp$;^::access$;^::bind$;^::connect$;^::difftime$;^::dlsym$;^::fnmatch$;^::getaddrinfo$;^::getopt$;^::htonl$;^::htons$;^::iconv_open$;^::inet_addr$;^::isascii$;^::isatty$;^::mmap$;^::newlocale$;^::openat$;^::pathconf$;^::pthread_equal$;^::pthread_getspecific$;^::pthread_mutex_trylock$;^::readdir$;^::readlink$;^::recvmsg$;^::regexec$;^::scandir$;^::semget$;^::setjmp$;^::shm_open$;^::shmget$;^::sigismember$;^::strcasecmp$;^::strsignal$;^::ttyname$"},
+      {"bugprone-unused-return-value", "CheckedReturnTypes", "^::std::error_code$;^::std::error_condition$;^::std::errc$;^::std::expected$;^::boost::system::error_code$"},
+      {"cert-dcl16-c", "NewSuffixes", "L;LL;LU;LLU"},
+      {"cert-dcl37-c", "AllowedIdentifiers", ""},
+      {"cert-dcl51-cpp", "AllowedIdentifiers", ""},
+      {"cert-err09-cpp", "CheckThrowTemporaries", "true"},
+      {"cert-err09-cpp", "MaxSize", "18446744073709551615"},
+      {"cert-err09-cpp", "WarnOnLargeObject", "false"},
+      {"cert-err33-c", "AllowCastToVoid", "true"},
+      {"cert-err33-c", "CheckedFunctions", "^::aligned_alloc$;^::asctime_s$;^::at_quick_exit$;^::atexit$;^::bsearch$;^::bsearch_s$;^::btowc$;^::c16rtomb$;^::c32rtomb$;^::calloc$;^::clock$;^::cnd_broadcast$;^::cnd_init$;^::cnd_signal$;^::cnd_timedwait$;^::cnd_wait$;^::ctime_s$;^::fclose$;^::fflush$;^::fgetc$;^::fgetpos$;^::fgets$;^::fgetwc$;^::fopen$;^::fopen_s$;^::fprintf$;^::fprintf_s$;^::fputc$;^::fputs$;^::fputwc$;^::fputws$;^::fread$;^::freopen$;^::freopen_s$;^::fscanf$;^::fscanf_s$;^::fseek$;^::fsetpos$;^::ftell$;^::fwprintf$;^::fwprintf_s$;^::fwrite$;^::fwscanf$;^::fwscanf_s$;^::getc$;^::getchar$;^::getenv$;^::getenv_s$;^::gets_s$;^::getwc$;^::getwchar$;^::gmtime$;^::gmtime_s$;^::localtime$;^::localtime_s$;^::malloc$;^::mbrtoc16$;^::mbrtoc32$;^::mbsrtowcs$;^::mbsrtowcs_s$;^::mbstowcs$;^::mbstowcs_s$;^::memchr$;^::mktime$;^::mtx_init$;^::mtx_lock$;^::mtx_timedlock$;^::mtx_trylock$;^::mtx_unlock$;^::printf_s$;^::putc$;^::putwc$;^::raise$;^::realloc$;^::remove$;^::rename$;^::scanf$;^::scanf_s$;^::setlocale$;^::setvbuf$;^::signal$;^::snprintf$;^::snprintf_s$;^::sprintf$;^::sprintf_s$;^::sscanf$;^::sscanf_s$;^::strchr$;^::strerror_s$;^::strftime$;^::strpbrk$;^::strrchr$;^::strstr$;^::strtod$;^::strtof$;^::strtoimax$;^::strtok$;^::strtok_s$;^::strtol$;^::strtold$;^::strtoll$;^::strtoul$;^::strtoull$;^::strtoumax$;^::strxfrm$;^::swprintf$;^::swprintf_s$;^::swscanf$;^::swscanf_s$;^::thrd_create$;^::thrd_detach$;^::thrd_join$;^::thrd_sleep$;^::time$;^::timespec_get$;^::tmpfile$;^::tmpfile_s$;^::tmpnam$;^::tmpnam_s$;^::tss_create$;^::tss_get$;^::tss_set$;^::ungetc$;^::ungetwc$;^::vfprintf$;^::vfprintf_s$;^::vfscanf$;^::vfscanf_s$;^::vfwprintf$;^::vfwprintf_s$;^::vfwscanf$;^::vfwscanf_s$;^::vprintf_s$;^::vscanf$;^::vscanf_s$;^::vsnprintf$;^::vsnprintf_s$;^::vsprintf$;^::vsprintf_s$;^::vsscanf$;^::vsscanf_s$;^::vswprintf$;^::vswprintf_s$;^::vswscanf$;^::vswscanf_s$;^::vwprintf_s$;^::vwscanf$;^::vwscanf_s$;^::wcrtomb$;^::wcschr$;^::wcsftime$;^::wcspbrk$;^::wcsrchr$;^::wcsrtombs$;^::wcsrtombs_s$;^::wcsstr$;^::wcstod$;^::wcstof$;^::wcstoimax$;^::wcstok$;^::wcstok_s$;^::wcstol$;^::wcstold$;^::wcstoll$;^::wcstombs$;^::wcstombs_s$;^::wcstoul$;^::wcstoull$;^::wcstoumax$;^::wcsxfrm$;^::wctob$;^::wctrans$;^::wctype$;^::wmemchr$;^::wprintf_s$;^::wscanf$;^::wscanf_s$"},
+      {"cert-err61-cpp", "CheckThrowTemporaries", "true"},
+      {"cert-err61-cpp", "MaxSize", "18446744073709551615"},
+      {"cert-err61-cpp", "WarnOnLargeObject", "false"},
+      {"cert-int09-c", "AllowExplicitSequentialInitialValues", "true"},
+      {"cert-int09-c", "AllowExplicitZeroFirstInitialValue", "true"},
+      {"cert-oop54-cpp", "WarnOnlyIfThisHasSuspiciousField", "false"},
+      {"cert-str34-c", "CharTypedefsToIgnore", ""},
+      {"cert-str34-c", "DiagnoseSignedUnsignedCharComparisons", "false"},
+      {"cppcoreguidelines-avoid-c-arrays", "AllowStringArrays", "false"},
+      {"cppcoreguidelines-avoid-do-while", "IgnoreMacros", "false"},
+      {"cppcoreguidelines-avoid-goto", "IgnoreMacros", "false"},
+      {"cppcoreguidelines-avoid-magic-numbers", "IgnoreAllFloatingPointValues", "false"},
+      {"cppcoreguidelines-avoid-magic-numbers", "IgnoreBitFieldsWidths", "true"},
+      {"cppcoreguidelines-avoid-magic-numbers", "IgnorePowersOf2IntegerValues", "false"},
+      {"cppcoreguidelines-avoid-magic-numbers", "IgnoreTypeAliases", "false"},
+      {"cppcoreguidelines-avoid-magic-numbers", "IgnoreUserDefinedLiterals", "false"},
+      {"cppcoreguidelines-avoid-magic-numbers", "IgnoredFloatingPointValues", "1.0;100.0;"},
+      {"cppcoreguidelines-avoid-magic-numbers", "IgnoredIntegerValues", "1;2;3;4;"},
+      {"cppcoreguidelines-explicit-virtual-functions", "FinalSpelling", "final"},
+      {"cppcoreguidelines-explicit-virtual-functions", "IgnoreDestructors", "false"},
+      {"cppcoreguidelines-explicit-virtual-functions", "OverrideSpelling", "override"},
+      {"cppcoreguidelines-macro-usage", "AllowedRegexp", "^DEBUG_*"},
+      {"cppcoreguidelines-macro-usage", "CheckCapsOnly", "false"},
+      {"cppcoreguidelines-narrowing-conversions", "IgnoreConversionFromTypes", ""},
+      {"cppcoreguidelines-narrowing-conversions", "WarnOnEquivalentBitWidth", "true"},
+      {"cppcoreguidelines-narrowing-conversions", "WarnOnFloatingPointNarrowingConversion", "true"},
+      {"cppcoreguidelines-narrowing-conversions", "WarnOnIntegerNarrowingConversion", "true"},
+      {"cppcoreguidelines-narrowing-conversions", "WarnOnIntegerToFloatingPointNarrowingConversion", "true"},
+      {"cppcoreguidelines-non-private-member-variables-in-classes", "IgnoreClassesWithAllMemberVariablesBeingPublic", "true"},
+      {"cppcoreguidelines-non-private-member-variables-in-classes", "IgnorePublicMemberVariables", "false"},
+      {"cppcoreguidelines-pro-type-member-init", "IgnoreArrays", "false"},
+      {"cppcoreguidelines-special-member-functions", "IgnoreMacros", "true"},
+      {"google-readability-braces-around-statements", "ShortStatementLines", "1"},
+      {"google-readability-function-size", "BranchThreshold", "none"},
+      {"google-readability-function-size", "LineThreshold", "none"},
+      {"google-readability-function-size", "NestingThreshold", "none"},
+      {"google-readability-function-size", "ParameterThreshold", "none"},
+      {"google-readability-function-size", "StatementThreshold", "800"},
+      {"google-readability-function-size", "VariableThreshold", "none"},
+      {"google-runtime-int", "SignedTypePrefix", "int"},
+      {"google-runtime-int", "TypeSuffix", ""},
+      {"google-runtime-int", "UnsignedTypePrefix", "uint"},
+      {"llvm-else-after-return", "WarnOnConditionVariables", "false"},
+      {"llvm-else-after-return", "WarnOnUnfixable", "false"},
+      {"llvm-namespace-comment", "ShortNamespaceLines", "1"},
+      {"llvm-namespace-comment", "SpacesBeforeComments", "1"},
+      {"misc-const-correctness", "AnalyzeAutoVariables", "true"},
+      {"misc-const-correctness", "AnalyzeParameters", "true"},
+      {"misc-const-correctness", "AnalyzePointers", "true"},
+      {"misc-const-correctness", "AnalyzeReferences", "true"},
+      {"misc-const-correctness", "AnalyzeValues", "true"},
+      {"misc-const-correctness", "WarnPointersAsPointers", "true"},
+      {"misc-const-correctness", "WarnPointersAsValues", "false"},
+      {"misc-header-include-cycle", "IgnoredFilesList", ""},
+      {"misc-include-cleaner", "IgnoreHeaders", ""},
+      {"misc-include-cleaner", "MissingIncludes", "true"},
+      {"misc-include-cleaner", "UnusedIncludes", "true"},
+      {"misc-non-private-member-variables-in-classes", "IgnoreClassesWithAllMemberVariablesBeingPublic", "false"},
+      {"misc-non-private-member-variables-in-classes", "IgnorePublicMemberVariables", "false"},
+      {"misc-throw-by-value-catch-by-reference", "CheckThrowTemporaries", "true"},
+      {"misc-throw-by-value-catch-by-reference", "MaxSize", "18446744073709551615"},
+      {"misc-throw-by-value-catch-by-reference", "WarnOnLargeObject", "false"},
+      {"misc-unused-parameters", "IgnoreMacroParameters", "false"},
+      {"misc-unused-parameters", "IgnoreVirtual", "false"},
+      {"misc-unused-parameters", "StrictMode", "false"},
+      {"modernize-avoid-c-arrays", "AllowStringArrays", "false"},
+      {"modernize-use-auto", "MinTypeNameLength", "5"},
+      {"modernize-use-override", "FinalSpelling", "final"},
+      {"modernize-use-override", "IgnoreDestructors", "false"},
+      {"modernize-use-override", "OverrideSpelling", "override"},
+      {"modernize-use-std-numbers", "DiffThreshold", "0.001"},
+      {"modernize-use-using", "IgnoreExternC", "true"},
+      {"performance-enum-size", "EnumIgnoreList", ""},
+      {"performance-move-const-arg", "CheckMoveToConstRef", "true"},
+      {"performance-move-const-arg", "CheckTriviallyCopyableMove", "true"},
+      {"readability-else-after-return", "WarnOnConditionVariables", "true"},
+      {"readability-else-after-return", "WarnOnUnfixable", "true"},
+      {"readability-enum-initial-value", "AllowExplicitSequentialInitialValues", "true"},
+      {"readability-enum-initial-value", "AllowExplicitZeroFirstInitialValue", "true"},
+      {"readability-function-cognitive-complexity", "IgnoreMacros", "false"},
+      {"readability-function-size", "BranchThreshold", "none"},
+      {"readability-function-size", "NestingThreshold", "none"},
+      {"readability-function-size", "VariableThreshold", "none"},
+      {"readability-implicit-bool-conversion", "AllowIntegerConditions", "false"},
+      {"readability-implicit-bool-conversion", "AllowPointerConditions", "false"},
+      {"readability-inconsistent-declaration-parameter-name", "Strict", "false"},
+      {"readability-magic-numbers", "IgnoreAllFloatingPointValues", "false"},
+      {"readability-magic-numbers", "IgnoreBitFieldsWidths", "true"},
+      {"readability-magic-numbers", "IgnoreTypeAliases", "false"},
+      {"readability-magic-numbers", "IgnoreUserDefinedLiterals", "false"},
+      {"readability-operators-representation", "BinaryOperators", ""},
+      {"readability-operators-representation", "OverloadedOperators", ""},
+      {"readability-simplify-boolean-expr", "SimplifyDeMorgan", "true"},
+      {"llvm-qualified-auto", "AllowedTypes", ""},
+      {"performance-for-range-copy", "AllowedTypes", ""},
+      {"performance-for-range-copy", "WarnOnAllAutoCopies", "false"},
+      {"performance-unnecessary-copy-initialization", "AllowedTypes", ""},
+      {"performance-unnecessary-value-param", "AllowedTypes", ""},
+      {"readability-qualified-auto", "AllowedTypes", ""},
   });
   return kOptions;
 }
@@ -1103,6 +1246,10 @@ CompileCommand CompileDatabase::lookup(const std::string &file_path) const {
 }
 
 }  // namespace edgtidy
+
+extern "C" int edg_tidy_option_exact(const char *name, const char *option, int def) {
+  return edgtidy::option_exact(name, option, def != 0);
+}
 
 extern "C" const char *edg_tidy_option(const char *check, const char *name) {
   const std::string *v = edgtidy::find_option(check, name);
