@@ -266,8 +266,11 @@ What the DSP's time was after the renders, and what became of it (the 30 steps, 
 - Beyond a GPU's device code: `printf` in a kernel (the C library's; a DSP keeps the text in a ring of 64 KiB, and the host
   prints a launch's part when its answer comes; the format is a string constant, and each conversion takes the length of its
   argument's type), calls through pointers to functions of the module (no struct arguments), variable-length arrays (on the
-  thread's stack until the function returns, 32 KiB a function, a trap beyond), bit-fields.
-- Not supported: virtual calls and tables of function pointers in data, and inline PTX other than the Vulkan target's.
+  thread's stack until the function returns, 32 KiB a function, a trap beyond), bit-fields, virtual calls, and constant
+  tables with addresses (a class's virtual table, `__device__ const` arrays of pointers to functions or of structs with them):
+  such a table is a struct of its words in the generated C, which the C compiler fills in, and a call through one counts as a
+  call of every function it names. A virtual table's word for the type information is null (no `typeid`, no `dynamic_cast`).
+- Not supported: addresses in a table that is not constant, and inline PTX other than the Vulkan target's.
 - An `hfma` of three halves is rounded twice where its exact value needs more than a float's 24 bits.
 
 ## Tests
@@ -284,4 +287,5 @@ leave while the rest go on, and a last warp of 16 lanes, on one thread and on fo
 `truncf` and `rintf` against the library (`rounding all`: every float), and `tests/cuda/cpu/rounding.cu` runs them, `__fmaf_rd`
 and the e4m3 pairs in a kernel against the host's (its `fmaf` in the mode that rounds down), on the DSP too.
 `tests/cuda/cpu/language.cu` has a kernel for each of `printf`, calls through pointers, variable-length arrays (with a barrier,
-so on the threads' own stacks) and bit-fields; the suites compare the printed text.
+so on the threads' own stacks), bit-fields, virtual calls and constant tables of pointers to functions (three kinds of
+declaration); the suites compare the printed text.

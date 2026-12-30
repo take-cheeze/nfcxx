@@ -1328,6 +1328,11 @@ int nfcxx_cpu_mirror_launch2(const void *kernel, unsigned blocks, void *f, size_
     Talking t;
     l.kernel = kernel_of(kernel);
     if (!l.kernel) return cudaErrorInvalidDeviceFunction;
+    if (flags & 0x200) {
+      // (a function of the host is not one of the module's: it has no thread argument, and a DSP has none of the host's code)
+      if (g_trace > 1) std::fprintf(stderr, "nfcxx-cpu: %s: it calls through a pointer, which may lead to a function of the host\n", l.kernel->name.c_str());
+      return 1;
+    }
     if (l.kernel->lib->remote) {
       if (g_remote->dead) return 1;
       if (g_remote->connect() != cudaSuccess) { g_remote->dead = true; return 1; }

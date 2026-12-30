@@ -141,12 +141,16 @@ struct Module {
   string gname = "nfc_globals";   // the C name of the variables in global memory
   std::set<string> known;   // the nfc_ functions of the header ("" when it was not read)
   std::map<string, string> strings;   // the text of the string constants (a printf's format)
+  // a constant table that holds addresses (a virtual table, an array of pointers to functions): the functions that a call
+  // through it may reach, also through the tables it names
+  std::map<string, std::set<string>> table_fns;
 };
 
 struct Fn {
   Module &m;
   const Node &form;
   string name, cname;
+  std::set<string> tables;   // the tables with addresses that it names
   bool kernel = false;
   std::vector<Param> params;
   std::optional<Ty> ret;
@@ -286,6 +290,9 @@ struct Fn {
     }
     for (const Node &c : x.items) {
       if (is_sym(c, '&')) callees.insert(c.text);   // also a function whose address is taken: a call through it may reach it
+      if (is_sym(c, '@')) {
+        if (auto t = m.table_fns.find(c.text); t != m.table_fns.end()) { callees.insert(t->second.begin(), t->second.end()); tables.insert(c.text); }
+      }
       scan(c);
     }
   }
@@ -1249,13 +1256,15 @@ struct Input {
   std::set<string> vars;
 };
 
-// The bytes of an initializer: scalars and runs of zeros. nullopt for another form.
-std::optional<std::vector<uint8_t>> init_bytes(const Node *init, ll size) {
+// The bytes of an initializer: scalars and runs of zeros. nullopt for another form. With `addrs`, the addresses it has are
+// put there (their bytes stay zero).
+std::optional<std::vector<uint8_t>> init_bytes(const Node *init, ll size, std::vector<const Node *> *addrs = nullptr) {
   std::vector<uint8_t> b(static_cast<size_t>(std::max(0LL, size)), 0);
   if (!init) return b;
   for (size_t i = 1; i < init->items.size(); i++) {
     const Node &f = init->items[i];
     if (head_of(f) == "zero") continue;
+    if (addrs && head_of(f) == "addr") { addrs->push_back(&f); continue; }
     if (head_of(f) != "scalar") return std::nullopt;
     const ll off = int_of(at(f, 1));
     const Ty t = parse_type(&at(f, 2));
@@ -1332,6 +1341,16 @@ int run(const Input &in) {
       };
       walk(f);
     }
+    if (h == "global") {
+      // what a global's initializer names. A virtual table's type information is left out (a null word): nothing of a kernel
+      // reads it, and it leads to the C++ library's own tables.
+      const string &g = at(f, 1).text;
+      std::function<void(const Node &)> walk = [&](const Node &x) {
+        if (is_sym(x, '&') || (is_sym(x, '@') && !(g.rfind("_ZTV", 0) == 0 && x.text.rfind("_ZTI", 0) == 0))) refs[g].insert(x.text);
+        for (const Node &c : x.items) walk(c);
+      };
+      for (size_t i = 5; i < f.items.size(); i++) if (head_of(f.items[i]) == "init") walk(f.items[i]);
+    }
   }
   // the kernels by their names in the IR: the name itself, or _Z<length><name>
   std::vector<string> roots;
@@ -1354,6 +1373,8 @@ int run(const Input &in) {
   // an initialized static is a constant table, a variable of the host (--var) and any other object is in global memory.
   std::ostringstream tables;
   int ntab = 0;
+  struct AddrTable { string name, var; ll size = 0; std::vector<uint8_t> bytes; std::vector<const Node *> addrs; string decl, def; };
+  std::vector<AddrTable> atabs;
   for (const Node &f : forms) {
     const string &h = head_of(f);
     if (h == "data" && live.count(at(f, 1).text)) {
@@ -1381,10 +1402,30 @@ int run(const Input &in) {
       if (g == "init") init = &f.items[i];
     }
     if (link == "extern") throw Refused("global " + name + " is extern");
-    auto b = init_bytes(init, d.size);
-    if (!b) throw Refused("the initializer of global " + name);
-    const bool zero = std::all_of(b->begin(), b->end(), [](uint8_t c) { return c == 0; });
     const bool cst = head_of(at(f, 2)) == "const";
+    std::vector<const Node *> addrs;
+    auto b = init_bytes(init, d.size, &addrs);
+    if (!b) throw Refused("the initializer of global " + name);
+    if (!addrs.empty()) {
+      // a constant table with addresses: a struct of its words, which the C compiler fills in
+      if (!cst || in.vars.count(name)) throw Refused("the initializer of global " + name + ": addresses in a variable");
+      d.sp = Const;
+      const string v = "c" + num(ntab++);
+      d.var = "&" + v;
+      atabs.push_back(AddrTable{name, v, d.size, *b, addrs, "", ""});
+      std::set<string> seen, &fns = m.table_fns[name];
+      std::vector<string> go(refs[name].begin(), refs[name].end());
+      while (!go.empty()) {
+        const string r = go.back();
+        go.pop_back();
+        if (!seen.insert(r).second) continue;
+        if (by_name.count(r)) fns.insert(r);
+        else for (const string &c : refs[r]) go.push_back(c);
+      }
+      m.data[name] = d;
+      continue;
+    }
+    const bool zero = std::all_of(b->begin(), b->end(), [](uint8_t c) { return c == 0; });
     if (!in.vars.count(name)) {
       if (zero && !cst && (link == "static" || (link == "weak" && name.rfind("_ZZ", 0) == 0))) d.sp = Shared;
       else if (cst || (link == "static" && !zero)) d.sp = Const;
@@ -1425,6 +1466,69 @@ int run(const Input &in) {
     m.fns[n] = std::move(f);
   }
   for (auto &f : m.fns) f.second->read();
+  // the tables with addresses, now that the functions have their names
+  std::map<string, AddrTable *> atab_of;
+  for (AddrTable &t : atabs) {
+    atab_of[t.name] = &t;
+    std::map<ll, string> at_off;
+    for (const Node *a : t.addrs) {
+      const ll off = int_of(at(*a, 1)), add = int_of(at(*a, 4));
+      const Ty ty = parse_type(&at(*a, 2));
+      const Node &sym = at(*a, 3);
+      if (off < 0 || off % 8 || off + 8 > t.size || size_of(ty) != 8) throw Refused("the initializer of global " + t.name + ": an address at offset " + num(off));
+      string e;
+      if (is_sym(sym, '&')) {
+        auto it = m.fns.find(sym.text);
+        if (it == m.fns.end() || it->second->kernel || add) throw Refused("the address of function " + sym.text + " in global " + t.name);
+        e = "(const void *)" + it->second->cname;
+      } else if (is_sym(sym, '@') && t.name.rfind("_ZTV", 0) == 0 && sym.text.rfind("_ZTI", 0) == 0) {
+        e = "0";
+      } else if (is_sym(sym, '@')) {
+        auto it = m.data.find(sym.text);
+        if (it == m.data.end() || it->second.sp == Shared) throw Refused("the address of " + sym.text + " in global " + t.name);
+        e = it->second.sp == Const ? "(const void *)((const u8 *)" + it->second.var + " + " + num(add) + ")"
+                                   : "(const void *)(" + m.gname + " + " + num(it->second.off + add) + ")";
+      } else {
+        throw Refused("the initializer of global " + t.name);
+      }
+      at_off[off] = e;
+    }
+    string members, values;
+    for (ll o = 0; o < t.size;) {
+      if (auto it = at_off.find(o); it != at_off.end()) {
+        members += " nfc_aw a" + num(o) + ";";
+        values += string(values.empty() ? "" : ", ") + "{" + it->second + "}";
+        o += 8;
+        continue;
+      }
+      auto nx = at_off.upper_bound(o);
+      const ll e = nx == at_off.end() ? t.size : nx->first;
+      members += " u8 b" + num(o) + "[" + num(e - o) + "];";
+      values += string(values.empty() ? "" : ", ") + "{" + byte_list(std::vector<uint8_t>(t.bytes.begin() + o, t.bytes.begin() + e)) + "}";
+      o = e;
+    }
+    t.decl = "static const struct " + t.var + "_t {" + members + " } " + t.var + ";\n";
+    t.def = "static const struct " + t.var + "_t " + t.var + " = {" + values + "};\n";
+  }
+  // (a word that holds an address: 8 bytes on a 32-bit DSP too, the upper ones zero)
+  const string aw = atabs.empty() ? "" : "typedef struct { const void *p;\n#if __SIZEOF_POINTER__ == 4\n  u32 hi;\n#endif\n} __attribute__((aligned(8))) nfc_aw;\n";
+  // the tables a set of functions needs, with those the tables name
+  auto tables_of = [&](const std::set<string> &fns, bool all) {
+    std::set<string> need;
+    std::vector<string> go;
+    if (all) for (const AddrTable &t : atabs) need.insert(t.name);
+    else for (const string &n : fns) for (const string &t : m.fns[n]->tables) go.push_back(t);
+    while (!go.empty()) {
+      const string r = go.back();
+      go.pop_back();
+      if (!atab_of.count(r) || !need.insert(r).second) continue;
+      for (const string &c : refs[r]) go.push_back(c);
+    }
+    string text;
+    for (const AddrTable &t : atabs) if (need.count(t.name)) text += t.decl;
+    for (const AddrTable &t : atabs) if (need.count(t.name)) text += t.def;
+    return text;
+  };
   for (auto &f : m.fns)
     if (f.second->callees.count("__nfcxx_dynshared_addr")) m.dyn = true;
   // what a kernel reaches: whether it waits, and the deepest chain of frames
@@ -1452,8 +1556,9 @@ int run(const Input &in) {
   o << (in.parts ? "__attribute__((visibility(\"hidden\"))) " : "static ") << "_Alignas(64) u8 " << m.gname << "[" << std::max<size_t>(8, m.globals.size()) << "] = {"
     << byte_list(m.globals) << "};\n";
   if (!in.parts) {
-    o << tables.str();
+    o << tables.str() << aw;
     for (const string &n : order) if (m.fns.count(n)) o << m.fns[n]->signature() << ";\n";
+    o << tables_of({}, true);
     for (const string &n : order) if (m.fns.count(n)) o << m.fns[n]->compile();
   } else {
     // FILE.c.K.c for kernel K, with the functions it reaches; FILE.c.parts and FILE.c.objs name them and their objects, a line each
@@ -1470,8 +1575,9 @@ int run(const Input &in) {
       const string file = in.out + "." + num(static_cast<ll>(k)) + ".c";
       std::ofstream q(file);
       if (!q) throw BadIR("cannot write " + file);
-      q << "// generated by pathb-c-emit\n#include \"kernel_rt.h\"\nextern u8 " << m.gname << "[] __attribute__((visibility(\"hidden\")));\n" << tables.str();
+      q << "// generated by pathb-c-emit\n#include \"kernel_rt.h\"\nextern u8 " << m.gname << "[] __attribute__((visibility(\"hidden\")));\n" << tables.str() << aw;
       for (const string &n : order) if (need.count(n)) q << m.fns[n]->signature() << ";\n";
+      q << tables_of(need, false);
       for (const string &n : order) if (need.count(n)) q << m.fns[n]->compile();
       list << file << "\n";
       objs << file << ".o\n";

@@ -127,6 +127,105 @@ int main() {
   std::for_each(par, neg.begin(), neg.end(), [](long &v) { v = std::abs(v) + std::abs((int)v); });
   CHECK(neg[999] == 6 && fegetexcept() == (FE_DIVBYZERO | FE_INVALID | FE_OVERFLOW));
 
+  // counts and searches: reductions over the indices
+  {
+    std::vector<int> q(n);
+    for (std::size_t i = 0; i < n; i++) q[i] = (int)((i * 2654435761u) % 1000);
+    CHECK(std::count(par, q.begin(), q.end(), 7) == std::count(q.begin(), q.end(), 7));
+    CHECK(std::count_if(par, q.begin(), q.end(), [](int v) { return v % 3 == 0; }) == std::count_if(q.begin(), q.end(), [](int v) { return v % 3 == 0; }));
+    CHECK(std::find(par, q.begin(), q.end(), 999) == std::find(q.begin(), q.end(), 999));
+    CHECK(std::find(par, q.begin(), q.end(), -1) == q.end());
+    CHECK(std::find_if(par, q.begin(), q.end(), [](int v) { return v > 990; }) == std::find_if(q.begin(), q.end(), [](int v) { return v > 990; }));
+    CHECK(std::find_if_not(par, q.begin(), q.end(), [](int v) { return v < 990; }) == std::find_if(q.begin(), q.end(), [](int v) { return v >= 990; }));
+    CHECK(std::all_of(par, q.begin(), q.end(), [](int v) { return v < 1000; }) && !std::all_of(par, q.begin(), q.end(), [](int v) { return v < 999; }));
+    CHECK(std::any_of(par, q.begin(), q.end(), [](int v) { return v == 500; }) && !std::any_of(par, q.begin(), q.end(), [](int v) { return v < 0; }));
+    CHECK(std::none_of(par, q.begin(), q.end(), [](int v) { return v < 0; }) && !std::none_of(par, q.begin(), q.end(), [](int v) { return v == 1; }));
+    CHECK(std::min_element(par, q.begin(), q.end()) == std::min_element(q.begin(), q.end()));
+    CHECK(std::max_element(par, q.begin(), q.end()) == std::max_element(q.begin(), q.end()));
+    CHECK(std::max_element(par, q.begin(), q.end(), std::greater<>()) == std::max_element(q.begin(), q.end(), std::greater<>()));
+    CHECK(std::min_element(par, q.begin(), q.begin()) == q.begin());
+    std::vector<int> r(q);
+    CHECK(std::equal(par, q.begin(), q.end(), r.begin()) && std::mismatch(par, q.begin(), q.end(), r.begin()).first == q.end());
+    r[n - 5] += 1;
+    CHECK(!std::equal(par, q.begin(), q.end(), r.begin()) && std::mismatch(par, q.begin(), q.end(), r.begin()).second == r.end() - 5);
+    CHECK(std::is_sorted_until(par, q.begin(), q.end()) == std::is_sorted_until(q.begin(), q.end()) && !std::is_sorted(par, q.begin(), q.end()));
+
+    // loops
+    std::vector<int> want(q), got(q), out(n), out2(n);
+    std::replace(want.begin(), want.end(), 7, -7);
+    std::replace(par, got.begin(), got.end(), 7, -7);
+    CHECK(got == want);
+    std::replace_if(want.begin(), want.end(), [](int v) { return v > 900; }, 0);
+    std::replace_if(par, got.begin(), got.end(), [](int v) { return v > 900; }, 0);
+    CHECK(got == want);
+    std::replace_copy(q.begin(), q.end(), out.begin(), 3, 33);
+    CHECK(std::replace_copy(par, q.begin(), q.end(), out2.begin(), 3, 33) == out2.end() && out == out2);
+    CHECK(std::copy_n(par, q.begin(), n - 1, out2.begin()) == out2.end() - 1 && std::equal(q.begin(), q.end() - 1, out2.begin()));
+    std::reverse(want.begin(), want.end());
+    std::reverse(par, got.begin(), got.end());
+    CHECK(got == want);
+    CHECK(std::reverse_copy(par, q.begin(), q.end(), out2.begin()) == out2.end() && out2[0] == q[n - 1] && out2[n - 1] == q[0]);
+    CHECK(std::swap_ranges(par, got.begin(), got.end(), out2.begin()) == out2.end() && out2 == want && got[0] == q[n - 1]);
+    std::adjacent_difference(q.begin(), q.end(), out.begin());
+    CHECK(std::adjacent_difference(par, q.begin(), q.end(), out2.begin()) == out2.end() && out == out2);
+
+    // scans, also in place and with a type of several words
+    std::vector<long> ps(n), ps2(n);
+    std::inclusive_scan(q.begin(), q.end(), ps.begin(), std::plus<>(), 0L);
+    CHECK(std::inclusive_scan(par, q.begin(), q.end(), ps2.begin(), std::plus<>(), 0L) == ps2.end() && ps == ps2);
+    std::inclusive_scan(q.begin(), q.end(), out.begin());
+    std::inclusive_scan(par, q.begin(), q.end(), out2.begin());
+    CHECK(out == out2);
+    std::inclusive_scan(q.begin(), q.end(), out.begin(), [](int a, int b) { return a > b ? a : b; });
+    std::inclusive_scan(par, q.begin(), q.end(), out2.begin(), [](int a, int b) { return a > b ? a : b; });
+    CHECK(out == out2);
+    std::exclusive_scan(q.begin(), q.end(), ps.begin(), 5L);
+    std::exclusive_scan(par, q.begin(), q.end(), ps2.begin(), 5L);
+    CHECK(ps == ps2);
+    std::transform_exclusive_scan(q.begin(), q.end(), ps.begin(), 1L, std::plus<>(), [](int v) { return (long)v * v; });
+    std::transform_exclusive_scan(par, q.begin(), q.end(), ps2.begin(), 1L, std::plus<>(), [](int v) { return (long)v * v; });
+    CHECK(ps == ps2);
+    std::transform_inclusive_scan(q.begin(), q.end(), ps.begin(), std::plus<>(), [](int v) { return (long)v + 1; });
+    std::transform_inclusive_scan(par, q.begin(), q.end(), ps2.begin(), std::plus<>(), [](int v) { return (long)v + 1; });
+    CHECK(ps == ps2);
+    std::vector<int> in_place(q), in_place2(q);
+    std::exclusive_scan(in_place.begin(), in_place.end(), in_place.begin(), 0);
+    std::exclusive_scan(par, in_place2.begin(), in_place2.end(), in_place2.begin(), 0);
+    CHECK(in_place == in_place2);
+    std::inclusive_scan(par, q.begin(), q.begin() + 5, out2.begin());   // a short one
+    CHECK(out2[4] == q[0] + q[1] + q[2] + q[3] + q[4]);
+    std::vector<Vec3> pv(5000), pv2(5000);
+    std::inclusive_scan(v.begin(), v.end(), pv.begin(), Add3{});
+    std::inclusive_scan(par, v.begin(), v.end(), pv2.begin(), Add3{});
+    CHECK(pv2[4999].x == 5000 && pv2[4999].z == 15000 && pv2[17].y == pv[17].y);
+
+    // sorts: stable, with a comparison of the caller's, of sizes that are no multiple of anything
+    struct Rec { int key; unsigned at; };
+    for (std::size_t m : {std::size_t(5), std::size_t(4096), std::size_t(70001), n}) {
+      std::vector<int> a(q.begin(), q.begin() + m), b(a);
+      std::sort(a.begin(), a.end());
+      std::sort(par, b.begin(), b.end());
+      CHECK(a == b && std::is_sorted(par, b.begin(), b.end()));
+      std::sort(par, b.begin(), b.end(), std::greater<>());
+      CHECK(std::is_sorted(b.begin(), b.end(), std::greater<>()) && b[0] == a[m - 1]);
+      std::vector<Rec> ra(m), rb;
+      for (std::size_t i = 0; i < m; i++) ra[i] = Rec{q[i] % 50, (unsigned)i};
+      rb = ra;
+      const auto by_key = [](const Rec &l, const Rec &r) { return l.key < r.key; };
+      std::stable_sort(ra.begin(), ra.end(), by_key);
+      std::stable_sort(par, rb.begin(), rb.end(), by_key);
+      bool same = true;
+      for (std::size_t i = 0; i < m; i++) same = same && ra[i].key == rb[i].key && ra[i].at == rb[i].at;
+      CHECK(same);
+    }
+    std::vector<double> ds(n);
+    for (std::size_t i = 0; i < n; i++) ds[i] = std::sqrt((double)q[i]) - 10;
+    std::vector<double> dw(ds);
+    std::sort(dw.begin(), dw.end());
+    std::sort(par, ds.data(), ds.data() + n);
+    CHECK(ds == dw);
+  }
+
   std::printf("stdpar algo: %d wrong\n", wrong);
   return wrong != 0;
 }

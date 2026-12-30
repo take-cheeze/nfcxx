@@ -15,6 +15,8 @@
 struct Row { int id; const int *p; };   // 12 bytes, the pointer at offset 4
 #pragma pack(pop)
 struct Node { Node *next; int v; };
+struct Base { virtual int f(int x) const { return x + k; } virtual ~Base() {} int k = 1; };
+struct Der : Base { int f(int x) const override { return 2 * x + k; } };
 
 int main(int, char **argv) {
   const size_t n = 200000;
@@ -144,6 +146,18 @@ int main(int, char **argv) {
     std::transform(par, z.begin(), z.begin() + n, y.begin(), [](int v) { return v + 1; });   // the device reads what the calls read
     for (size_t i = 0; i < n; i += 997) wrong += y[i] != (int)i * 3 + 1;
     std::remove(path.c_str());
+  }
+
+  // calls through pointers to the host's code (a virtual function of a host object, a pointer to a function): on the host
+  {
+    std::vector<int> a(100000, 3);
+    const Base *b = new Der;
+    int (*fp)(int) = [](int x) { return x * 5; };
+    std::for_each(par, a.begin(), a.end(), [b](int &e) { e = b->f(e); });
+    wrong += a[0] != 7 || a[99999] != 7;
+    std::for_each(par, a.begin(), a.end(), [fp](int &e) { e = fp(e); });
+    wrong += a[0] != 35 || a[99999] != 35;
+    delete b;
   }
 
   // memory that is freed and allocated again

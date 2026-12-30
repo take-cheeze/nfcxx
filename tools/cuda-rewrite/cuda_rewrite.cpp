@@ -2115,6 +2115,23 @@ static bool scalar_device_const(const std::string &text) {
   }
   return is_const && scalar;
 }
+// A device constant of another type with an initializer (`__device__ const Op ops[2] = {{f, 1}, {g, 2}};`, a table of pointers
+// to functions): kept as the scalar ones are. An emitter that has no such table refuses it by its name.
+static bool device_const(const std::string &text) {
+  if (scalar_device_const(text)) return true;
+  const std::string t = blank_comments(text);
+  const size_t eq = t.find('=');
+  if (eq == std::string::npos) return false;
+  const std::string head = t.substr(0, eq);
+  // const applies to the object: no pointer declarator, or `*const`
+  const size_t star = head.rfind('*');
+  const std::vector<std::string> toks = tokens_of(head);
+  if (std::find(toks.begin(), toks.end(), "const") == toks.end()) return false;
+  if (star == std::string::npos) return true;
+  size_t k = star + 1;
+  while (k < head.size() && isspace((unsigned char)head[k])) k++;
+  return head.compare(k, 5, "const") == 0;
+}
 
 // The declaration of a mutable `__device__` or `__constant__` variable (`static __device__ float t[4] = {...};`,
 // `extern __constant__ P p;`), which the host reaches by its symbol (cudaMemcpyToSymbol): its names and its storage words.
@@ -3793,7 +3810,10 @@ bool code_only(const std::string &s) {
 
 // Ruby brace_is_initializer? (line 1991): a depth-0 `{` after `=` in its piece is an initializer list, not a body.
 bool brace_is_initializer(const std::string &chunk) {
-  if (str_index(chunk, "(", 0) >= 0) return false;
+  // (a brace right after `=` is one also where the declarator has parentheses: `int (*const table[3])(int) = {f, g, h};`)
+  const std::string head = strip(blank_comments(chunk));
+  const bool after_eq = head.size() > 1 && head.back() == '=' && std::string("=!<>+-*/%&|^").find(head[head.size() - 2]) == std::string::npos;
+  if (!after_eq && str_index(chunk, "(", 0) >= 0) return false;
   std::vector<std::string> toks = tokens_of(chunk);
   if (toks.empty()) return false;
   static const std::vector<std::string> kw = {"struct", "class", "union", "enum", "namespace", "template", "operator"};
@@ -5892,7 +5912,7 @@ std::pair<std::string, std::vector<std::string>> device_tu(const std::string &te
       continue;
     }
     if (str_index(pc.text, "__device__", 0) >= 0 && !pc.body && str_index(pc.text, "(", 0) < 0 &&
-        !scalar_device_const(pc.text))
+        !device_const(pc.text))
       refuse("device variable: " + sl(strip(pc.text), 0, 60));
     if (pc.body) {
       bool has_g = std::find(pc.toks.begin(), pc.toks.end(), "__global__") != pc.toks.end();
@@ -5991,7 +6011,7 @@ std::pair<std::string, std::vector<std::string>> device_tu(const std::string &te
         pc.keep = true;
         seeds.insert(seeds.end(), pc.toks.begin(), pc.toks.end());
       }
-    } else if (scalar_device_const(pc.text)) {
+    } else if (device_const(pc.text)) {
       // a const table (`static __device__ __constant__ const uint8_t t[256] = {...};`): the prelude has no __constant__
       pc.text = remove_words(pc.text, {"__constant__"});
     }

@@ -14,6 +14,7 @@
 #include <execution>
 #include <functional>
 #include <iterator>
+#include <new>
 #include <numeric>
 #include <type_traits>
 
@@ -85,7 +86,8 @@ struct image {
   // device code), or null where it found nothing and the host's own guess serves (add_words)
   const int *const *words;
   // and for each kernel what else the build read: in the low byte the step in bytes of the addresses that the kernel reads from
-  // memory (8, or less where a packed struct holds one; 0: it makes addresses from numbers), 0x100: it stores addresses
+  // memory (8, or less where a packed struct holds one; 0: it makes addresses from numbers), 0x100: it stores addresses, 0x200: it calls
+  // through a pointer
   const int *flags;
 };
 inline image *images = nullptr;
@@ -556,6 +558,221 @@ template <class T, class Get, class Op> T reduce_indices(std::size_t n, T init, 
   for (std::size_t i = 0; i < n; i++) init = op(init, get(i));
 #endif
   return init;
+}
+
+// ---- the algorithms that are a loop or a reduction over indices ----
+template <class It, class P> struct count_get {
+  mutable It first; mutable P pred;
+  std::ptrdiff_t operator()(std::size_t i) const { return pred(first[i]) ? 1 : 0; }
+};
+// the first index with the property, or `none`
+template <class It, class P> struct where_get {
+  mutable It first; mutable P pred; std::size_t none;
+  std::size_t operator()(std::size_t i) const { return pred(first[i]) ? i : none; }
+};
+template <class It1, class It2, class P> struct differ_get {   // where two ranges differ
+  mutable It1 a; mutable It2 b; mutable P pred; std::size_t none;
+  std::size_t operator()(std::size_t i) const { return pred(a[i], b[i]) ? none : i; }
+};
+template <class It, class C> struct unsorted_get {   // where element i + 1 is before element i
+  mutable It first; mutable C comp; std::size_t none;
+  std::size_t operator()(std::size_t i) const { return comp(first[i + 1], first[i]) ? i + 1 : none; }
+};
+struct least {
+  std::size_t operator()(std::size_t a, std::size_t b) const { return a < b ? a : b; }
+};
+struct index_get {
+  std::size_t operator()(std::size_t i) const { return i; }
+};
+// the index of the smallest element (Max: of the largest), the first of equal ones
+template <class It, class C, bool Max> struct extreme_op {
+  mutable It first; mutable C comp;
+  std::size_t operator()(std::size_t a, std::size_t b) const {
+    const bool ab = Max ? comp(first[b], first[a]) : comp(first[a], first[b]), ba = Max ? comp(first[a], first[b]) : comp(first[b], first[a]);
+    return ab ? a : ba ? b : a < b ? a : b;
+  }
+};
+template <class T> struct equals {
+  T value;
+  template <class X> bool operator()(const X &x) const { return x == value; }
+};
+template <class P> struct negate {
+  mutable P pred;
+  template <class X> bool operator()(const X &x) const { return !pred(x); }
+};
+template <class It, class P, class T> struct replace_body {
+  mutable It first; mutable P pred; T value;
+  void operator()(std::size_t i) const { if (pred(first[i])) first[i] = value; }
+};
+template <class It, class Out, class P, class T> struct replace_copy_body {
+  mutable It first; mutable Out out; mutable P pred; T value;
+  void operator()(std::size_t i) const { if (pred(first[i])) out[i] = value; else out[i] = first[i]; }
+};
+template <class It1, class It2> struct swap_body {
+  mutable It1 a; mutable It2 b;
+  void operator()(std::size_t i) const { auto t = a[i]; a[i] = b[i]; b[i] = t; }
+};
+template <class It> struct reverse_body {
+  mutable It first; std::size_t n;
+  void operator()(std::size_t i) const { auto t = first[i]; first[i] = first[n - 1 - i]; first[n - 1 - i] = t; }
+};
+template <class It, class Out> struct reverse_copy_body {
+  mutable It first; mutable Out out; std::size_t n;
+  void operator()(std::size_t i) const { out[i] = first[n - 1 - i]; }
+};
+template <class It, class Out, class Op> struct difference_body {
+  mutable It first; mutable Out out; mutable Op op;
+  void operator()(std::size_t i) const { if (i) out[i] = op(first[i], first[i - 1]); else out[i] = first[i]; }
+};
+
+// ---- tasks: a body that is called once for each of a few pieces of a range, each a loop of its own ----
+// As many tasks as the device runs at once has no use for more: 64 blocks of a thread on a processor, a block's 256 on a GPU.
+inline std::size_t task_count(std::size_t n, std::size_t least_each) {
+#ifdef __NFCXX_STDPAR_CPU__
+  const std::size_t most = 64;
+#else
+  const std::size_t most = 256;
+#endif
+  std::size_t tasks = 1;
+  while (tasks < most && n / (2 * tasks) >= least_each) tasks *= 2;
+  return tasks;
+}
+template <class F> inline bool launch_tasks(F f, std::size_t tasks) {
+  if (launch_gpu(f, tasks, tasks)) return true;
+#ifndef __NFCXX_STDPAR_DEVICE__
+  if (rt::trace()) std::fprintf(stderr, "nfcxx stdpar: host, %zu tasks\n", tasks);
+  for (std::size_t k = 0; k < tasks; k++) f(k);
+#endif
+  return false;
+}
+
+// A scan in two launches: each piece's total, then (after the host has combined the totals before each piece into part[])
+// each piece's results from what is before it.
+template <class It, class Out, class T, class Op, class U> struct scan_body {
+  mutable It first; mutable Out out; mutable Op op; mutable U u; T *part;
+  std::size_t n, len;
+  bool totals, inclusive, has_init;
+  void operator()(std::size_t k) const {
+    const std::size_t begin = k * len, end = begin + len < n ? begin + len : n;
+    if (begin >= n) return;
+    if (totals) {
+      T acc = u(first[begin]);
+      for (std::size_t i = begin + 1; i < end; i++) acc = op(acc, u(first[i]));
+      part[k] = acc;
+    } else if (inclusive) {
+      std::size_t i = begin;
+      T acc = k == 0 && !has_init ? T(u(first[i++])) : part[k];
+      if (i > begin) out[begin] = acc;
+      for (; i < end; i++) { acc = op(acc, u(first[i])); out[i] = acc; }
+    } else {
+      T acc = part[k];
+      for (std::size_t i = begin; i < end; i++) { T v = u(first[i]); out[i] = acc; acc = op(acc, v); }
+    }
+  }
+};
+template <class It, class Out, class T, class Op, class U>
+Out scan_indices(It first, Out out, std::size_t n, T init, Op op, U u, bool inclusive, bool has_init) {
+  static_assert(std::is_trivially_copyable_v<T>, "nfcxx stdpar: a scan's type must be trivially copyable");
+  if (n == 0) return out;
+  const std::size_t tasks = task_count(n, 2048), len = (n + tasks - 1) / tasks;
+  T *part = static_cast<T *>(scratch(tasks * sizeof(T)));
+  scan_body<It, Out, T, Op, U> body{first, out, op, u, part, n, len, true, inclusive, has_init};
+  if (tasks > 1) launch_tasks(body, tasks);
+#ifndef __NFCXX_STDPAR_DEVICE__
+  // part[k]: what is before piece k
+  T acc = init;
+  for (std::size_t k = 0; k < tasks && k * len < n; k++) {
+    const T total = tasks > 1 ? part[k] : init;
+    part[k] = acc;
+    acc = k == 0 && !has_init ? total : op(acc, total);
+  }
+#else
+  (void)init;
+#endif
+  body.totals = false;
+  launch_tasks(body, tasks);
+  return out + n;
+}
+
+// A stable sort: each piece is sorted by merging (runs of 16 by insertion first), then the pieces are merged pair by pair, each
+// merge cut into as many tasks as there are pieces: a task finds by bisection where its part of the output begins in both runs.
+template <class A, class B, class C>
+inline void merge_into(A &a, std::size_t i, std::size_t ie, std::size_t j, std::size_t je, B &out, std::size_t o, C &comp) {
+  while (i < ie && j < je) {
+    if (comp(a[j], a[i])) out[o++] = a[j++];
+    else out[o++] = a[i++];
+  }
+  while (i < ie) out[o++] = a[i++];
+  while (j < je) out[o++] = a[j++];
+}
+// how many of the first k merged elements of the runs [s, m) and [m, e) of a are of the first run
+template <class A, class C> inline std::size_t merge_cut(A &a, std::size_t s, std::size_t m, std::size_t e, std::size_t k, C &comp) {
+  const std::size_t na = m - s, nb = e - m;
+  std::size_t lo = k > nb ? k - nb : 0, hi = k < na ? k : na;
+  while (lo < hi) {
+    const std::size_t i = lo + (hi - lo) / 2, j = k - i;   // (j > 0: i < hi <= k)
+    if (!comp(a[m + j - 1], a[s + i])) lo = i + 1;
+    else hi = i;
+  }
+  return lo;
+}
+template <class A, class B, class C> inline void sort_piece(A &a, B &t, std::size_t begin, std::size_t end, C &comp) {
+  for (std::size_t r = begin; r < end; r += 16) {
+    const std::size_t re = r + 16 < end ? r + 16 : end;
+    for (std::size_t i = r + 1; i < re; i++) {
+      auto v = a[i];
+      std::size_t j = i;
+      for (; j > r && comp(v, a[j - 1]); j--) a[j] = a[j - 1];
+      a[j] = v;
+    }
+  }
+  bool in_a = true;
+  for (std::size_t w = 16; w < end - begin; w *= 2, in_a = !in_a)
+    for (std::size_t r = begin; r < end; r += 2 * w) {
+      const std::size_t m = r + w < end ? r + w : end, e = r + 2 * w < end ? r + 2 * w : end;
+      if (in_a) merge_into(a, r, m, m, e, t, r, comp);
+      else merge_into(t, r, m, m, e, a, r, comp);
+    }
+  if (!in_a) for (std::size_t i = begin; i < end; i++) a[i] = t[i];
+}
+template <class It, class T, class C> struct sort_body {
+  mutable It a; T *t; mutable C comp;
+  std::size_t n, len, width;   // width: the pieces of a run that is merged with the next one (0: sort the pieces)
+  bool to_tmp;
+  void operator()(std::size_t k) const {
+    const std::size_t begin = k * len, end = begin + len < n ? begin + len : n;
+    if (begin >= n) return;
+    T *tmp = t;
+    if (width == 0) return sort_piece(a, tmp, begin, end, comp);
+    const std::size_t s = k / (2 * width) * (2 * width) * len;
+    const std::size_t m = s + width * len < n ? s + width * len : n, e = s + 2 * width * len < n ? s + 2 * width * len : n;
+    const std::size_t k0 = begin - s, k1 = end - s;
+    if (to_tmp) {
+      const std::size_t i0 = merge_cut(a, s, m, e, k0, comp), i1 = merge_cut(a, s, m, e, k1, comp);
+      merge_into(a, s + i0, s + i1, m + (k0 - i0), m + (k1 - i1), tmp, begin, comp);
+    } else {
+      const std::size_t i0 = merge_cut(tmp, s, m, e, k0, comp), i1 = merge_cut(tmp, s, m, e, k1, comp);
+      merge_into(tmp, s + i0, s + i1, m + (k0 - i0), m + (k1 - i1), a, begin, comp);
+    }
+  }
+};
+template <class T, class It> struct copy_back_body {
+  T *t; mutable It a;
+  void operator()(std::size_t i) const { a[i] = t[i]; }
+};
+template <class It, class C> void sort_indices(It first, std::size_t n, C comp) {
+  using T = typename std::iterator_traits<It>::value_type;
+  const std::size_t tasks = task_count(n, 2048), len = (n + tasks - 1) / tasks;
+  T *t = static_cast<T *>(::operator new(n * sizeof(T), std::align_val_t(alignof(T) > 64 ? alignof(T) : 64)));
+  sort_body<It, T, C> body{first, t, comp, n, len, 0, true};
+  launch_tasks(body, tasks);
+  for (std::size_t w = 1; w < tasks; w *= 2) {
+    body.width = w;
+    launch_tasks(body, tasks);
+    body.to_tmp = !body.to_tmp;
+  }
+  if (!body.to_tmp) launch(copy_back_body<T, It>{t, first}, n);
+  ::operator delete(t, std::align_val_t(alignof(T) > 64 ? alignof(T) : 64));
 }
 
 }  // namespace nfcxx_stdpar

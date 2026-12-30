@@ -1,5 +1,5 @@
 // What device code may use on a processor besides a GPU's subset: printf, calls through pointers to functions, variable-length
-// arrays, bit-fields.
+// arrays, bit-fields, virtual calls, constant tables of pointers to functions.
 #include <cuda_runtime.h>
 #include <stdio.h>
 
@@ -7,6 +7,41 @@ struct Bits { unsigned a : 3; unsigned b : 13; int c : 7; unsigned d : 9; };
 __device__ int twice(int x) { return 2 * x; }
 __device__ int plus7(int x) { return x + 7; }
 __device__ int apply(int (*f)(int), int x) { return f(x); }
+// virtual calls: the tables of the classes are constant data of the module, with the addresses of its functions
+struct Shape {
+  int k = 3;
+  __device__ virtual int area(int x) const { return x; }
+  __device__ virtual int id() const { return 1; }
+};
+struct Sq : Shape {
+  __device__ int area(int x) const override { return x * x + k; }
+  __device__ int id() const override { return 2; }
+};
+struct Tri : Shape {
+  __device__ int area(int x) const override { return x * x / 2 - k; }
+};
+__device__ int use(const Shape &s, int x) { return s.area(x) * 10 + s.id(); }
+// tables of pointers to functions, of three kinds of declaration
+struct Op { int (*f)(int); int bias; };
+typedef int (*Fn)(int);
+__device__ int minus9(int x) { return x - 9; }
+__device__ int (*const table[3])(int) = {plus7, twice, minus9};
+__device__ const Fn table2[2] = {minus9, twice};
+__device__ const Op ops[2] = {{twice, 5}, {minus9, -5}};
+
+__global__ void k_virt(int *p, int n) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  Sq a;
+  Tri b;
+  Shape c;
+  const Shape *s = i % 3 == 0 ? (const Shape *)&a : i % 3 == 1 ? (const Shape *)&b : &c;
+  p[i] = use(*s, i);
+}
+__global__ void k_table(int *p, int n) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) p[i] = table[i % 3](i) + ops[i & 1].f(i) + ops[i & 1].bias + table2[(i >> 1) & 1](i);
+}
 
 __global__ void k_printf(int n, float f, long big) {
   if (threadIdx.x < n) printf("thread %d value %.2f big %ld %5s|%-4u|%c 100%%\n", (int)threadIdx.x, f, big + threadIdx.x, "str", 7u, 'x');
@@ -60,6 +95,18 @@ int main() {
     int s = 0;
     for (int k = 0; k < 37; k++) s += (36 - k) * i * (k + 1);
     wrong += hv[i] != s;
+  }
+  k_virt<<<(n + 63) / 64, 64>>>(v, n);
+  cudaMemcpy(hv, v, sizeof hv, cudaMemcpyDeviceToHost);
+  for (int i = 0; i < n; i++) {
+    const int area = i % 3 == 0 ? i * i + 3 : i % 3 == 1 ? i * i / 2 - 3 : i;
+    wrong += hv[i] != area * 10 + (i % 3 == 0 ? 2 : 1);
+  }
+  k_table<<<(n + 63) / 64, 64>>>(v, n);
+  cudaMemcpy(hv, v, sizeof hv, cudaMemcpyDeviceToHost);
+  for (int i = 0; i < n; i++) {
+    const int t = i % 3 == 0 ? i + 7 : i % 3 == 1 ? 2 * i : i - 9, o = (i & 1) ? i - 9 - 5 : 2 * i + 5, u = ((i >> 1) & 1) ? 2 * i : i - 9;
+    wrong += hv[i] != t + o + u;
   }
   printf("language: %d wrong\n", wrong);
   return wrong != 0;

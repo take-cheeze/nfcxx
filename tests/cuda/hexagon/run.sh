@@ -79,7 +79,7 @@ want_language=$'thread 0 value 1.50 big 5000000000   str|7   |x 100%\nthread 1 v
 if [ -x "$out/language" ]; then
   for threads in 1 4; do
     got=$(NFCXX_HEXAGON_THREADS=$threads timeout 120 "$out/language" 2>&1)
-    [ "$got" = "$want_language" ] && echo "ok   language.cu: printf, function pointers, variable-length arrays and bit-fields on $threads threads of the DSP" ||
+    [ "$got" = "$want_language" ] && echo "ok   language.cu: printf, function pointers and tables of them, virtual calls, variable-length arrays and bit-fields on $threads threads of the DSP" ||
       { echo "$got" | tail -n 5; echo "FAIL language.cu on $threads threads of the DSP"; rc=1; }
   done
 else

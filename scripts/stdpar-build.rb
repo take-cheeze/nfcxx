@@ -194,8 +194,8 @@ def kernel_pointer_words(text_of, other, kernels)
 end
 
 # What a kernel does with addresses, from the code that it reaches after the passes (`functions`, `refs`): in the low byte the
-# step in bytes of the places where it may read one from memory, 0x100 when it may store one. A step of 0: it makes an address
-# from a number. The step is 8 unless a struct that holds a pointer has it, or itself, at another multiple (a packed struct:
+# step in bytes of the places where it may read one from memory, 0x100 when it may store one, 0x200 when it calls through a
+# pointer (a processor's launch looks at this one too). A step of 0: it makes an address from a number. The step is 8 unless a struct that holds a pointer has it, or itself, at another multiple (a packed struct:
 # the offsets of such members and the sizes of such elements divide the step).
 def kernel_address_flags(functions, refs, kernels)
   members = Hash.new { |h, k| h[k] = {} }
@@ -223,10 +223,13 @@ def kernel_address_flags(functions, refs, kernels)
   kernels.to_h do |k|
     step = 8
     stores = false
+    through = false
     reach(refs, [k]).each_key do |n|
       next unless (f = lines[n])
 
       step = 0 if f.include?("(i2p ")
+      # a call through a pointer (a virtual one too): the address may be one of the host's code
+      f.scan(/\(call /) { through ||= f[ir_type(f, $~.end(0))[1]..].match?(/\A\s*%/) }
       stores ||= f.match?(/\(store \(ptr [^\n]*?\) %\d+ |\(store \((?:struct|array) |\(p2i |\(copy |&"mem(?:cpy|move)"/)
       f.each_line do |line|
         next unless (m = line.match(/\A\s*\(let %\d+ /))
@@ -236,7 +239,7 @@ def kernel_address_flags(functions, refs, kernels)
         step = step.gcd(at.to_i) if at && step.positive? && hold.call(ir_pointee(type), {})
       end
     end
-    [k, step | (stores ? 0x100 : 0)]
+    [k, step | (stores ? 0x100 : 0) | (through ? 0x200 : 0)]
   end
 end
 
@@ -361,7 +364,7 @@ def device_image(work, src, std, front, sm, fallback, target)
   end
   opt_refs = {}
   functions.merge(globals).each { |n, f| opt_refs[n] = names_in(f) }
-  pointer_words[:flags] = kernel_address_flags(functions, opt_refs, kernels) if target == "hexagon"
+  pointer_words[:flags] = kernel_address_flags(functions, opt_refs, kernels) if %w[cpu hexagon].include?(target)
 
   unusable = globals.keys.select do |n|
     next false if n.include?("nfcxx_block_partials")   # a kernel's shared memory

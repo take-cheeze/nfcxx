@@ -24,8 +24,25 @@ std::for_each(std::execution::par_unseq, v.begin(), v.end(), [a](double &x) { x 
   Memory from `malloc`, `mmap`, the stack and static arrays stays where it is, which is correct but slow.
   `NFCXX_STDPAR_MANAGED=0` turns the replacement off. A `fork`ed child must not touch the parent's managed blocks.
 
-Algorithms: `for_each`, `for_each_n`, `transform` (both forms), `fill`, `fill_n`, `copy`, `reduce`, `transform_reduce`.
-The others that take a policy (`sort`, `stable_sort`, the scans, `count_if`, ...) keep the library's host implementation.
+Algorithms:
+
+- Loops: `for_each`, `for_each_n`, `transform` (both forms), `fill`, `fill_n`, `copy`, `copy_n`, `replace`, `replace_if`,
+  `replace_copy`, `replace_copy_if`, `swap_ranges`, `reverse`, `reverse_copy`, `adjacent_difference`.
+- Reductions: `reduce`, `transform_reduce`, and those that are one over the indices: `count`, `count_if`, `find`, `find_if`,
+  `find_if_not`, `all_of`, `any_of`, `none_of`, `mismatch`, `equal` (the forms with one end), `is_sorted`, `is_sorted_until`,
+  `min_element`, `max_element`. A search has no early end: the predicate is called for every element.
+- Scans: `inclusive_scan`, `exclusive_scan`, `transform_inclusive_scan`, `transform_exclusive_scan`, also in place. Two launches
+  over pieces of the range (`scan_indices`): each piece's total, then, after the host has combined the totals before each piece,
+  each piece's results. The type is trivially copyable; the operation is associative, and floating-point sums differ from the
+  host's in their last bits.
+- Sorts: `sort` and `stable_sort` of trivially copyable elements from 4096 on, both stable (`sort_indices`). Each piece is sorted
+  by merging, then the pieces are merged pair by pair, every merge cut into as many tasks as there are pieces (a task finds by
+  bisection where its part of the output begins in the two runs). It takes a second array of the range's size. 4,000,000 random
+  `int`s on this processor (32 threads): 20 ms, the library's `std::sort` 333 ms; on one thread 253 ms. On a DSP behind the
+  network the elements' way there and back is most of the time (6.4 s from this PC).
+
+The others that take a policy (`copy_if`, `partition`, `unique`, `generate`, `nth_element`, ...) keep the library's host
+implementation, and so does every algorithm on iterators that are not random access.
 
 ## As a build system's compiler
 
@@ -42,8 +59,9 @@ where the plain build refuses it. A link gets `-ldl`. Only objects that launch s
   processor and a DSP have the library's (`CPU_MATH` in `scripts/stdpar-build.rb`: exponentials, logarithms, powers, the
   trigonometric and hyperbolic functions and their inverses, `cbrt`, `hypot`, `fmod`, `erf`, `round`, `copysign`, in both
   precisions), whose last bits may differ from the host's.
-- No virtual calls or calls through pointers to host functions, no allocation, no exceptions (they are stripped from the
-  kernel), no I/O other than `printf`.
+- No virtual calls or calls through pointers to host functions on a GPU (refused); on a processor and a DSP a loop with a call
+  through a pointer runs on the host, since the address may be one of the host's code. No allocation, no exceptions (they are
+  stripped from the kernel), no I/O other than `printf`.
 - A reduction is combined block by block in shared memory, so the host adds at most 64 partial results. `reduce` and
   `transform_reduce` need a trivially copyable result type of at most 128 bytes and, as the standard says, an associative and commutative
   operation: the order differs from the host's, so floating-point sums differ in their last bits.
