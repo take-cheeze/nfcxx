@@ -1878,6 +1878,19 @@ static a_boolean tidy_is_swap(a_routine_ptr r, a_type_ptr owner) {
   return b->kind == tk_pointer && b->variant.pointer.is_reference && skip_typerefs(b->variant.pointer.type) == obj;
 }
 
+/* Whether two initializers of a scalar are the same value written out. */
+static a_boolean tidy_same_value(a_dynamic_init_ptr a, a_dynamic_init_ptr b) {
+  auto value = [](a_dynamic_init_ptr d) -> a_constant_ptr {
+    return d->kind == dik_constant ? d->variant.constant.ptr : NULL;
+  };
+  auto zero = [&](a_dynamic_init_ptr d) {
+    a_constant_ptr c = value(d);
+    return d->kind == dik_zero || (c != NULL && c->kind == ck_integer && cmplit_integer_constant(c, 0) == 0);
+  };
+  if (zero(a) || zero(b)) return zero(a) && zero(b);
+  return value(a) != NULL && value(b) != NULL && compare_constants(value(a), value(b), 0);
+}
+
 static void tidy_check_wave6_ctor(a_routine_ptr rout, a_type_ptr owner, a_scope_ptr fscope,
                                   uint32_t line, uint32_t col) {
   if (owner == NULL || rout->special_kind != sfk_constructor) return;
@@ -1951,6 +1964,12 @@ static void tidy_check_wave6_ctor(a_routine_ptr rout, a_type_ptr owner, a_scope_
         snprintf(msg, sizeof(msg), "initializer for member '%s' is redundant", fname);
         push_sem_diag(EDG_SEM_PLAIN, "readability-redundant-member-init", line, col, msg, fname);
       }
+    }
+    /* Given again what the field says itself. */
+    if (f->has_initializer && f->initializer != NULL && !is_class && tidy_same_value(di, f->initializer)) {
+      char msg[256];
+      snprintf(msg, sizeof(msg), "member initializer for '%s' is redundant", fname);
+      push_sem_diag(EDG_SEM_PLAIN, "modernize-use-default-member-init", line, col, msg, fname);
     }
     if (first == NULL && !f->has_initializer &&
         (di->kind == dik_constant || di->kind == dik_zero) && !is_class) {
@@ -2056,6 +2075,57 @@ static a_boolean tidy_is_interface(a_type_ptr t) {
   return TRUE;
 }
 
+static std::vector<std::string> tidy_option_items(const char *check, const char *name, const char *def);
+static std::string tidy_qualified_name(const a_source_correspondence *s);
+
+/* The routine of a base class that `like`, a destructor or an operator, overrides. */
+static a_routine_ptr tidy_find_base_special(a_type_ptr cls, a_routine_ptr like, a_type_ptr *found) {
+  a_class_type_supplement_ptr supp = class_type_supp(cls);
+  for (a_base_class_ptr bc = supp ? supp->base_classes : NULL; bc != NULL; bc = bc->next) {
+    if (!bc->direct) continue;
+    a_type_ptr base = skip_typerefs(bc->type);
+    a_class_type_supplement_ptr bs = class_type_supp(base);
+    for (an_il_entity_list_entry_ptr e = bs ? bs->member_declarations : NULL; e != NULL; e = e->next) {
+      if (e->entity.kind != iek_routine) continue;
+      a_routine_ptr r = (a_routine_ptr)e->entity.ptr;
+      if (r == NULL || r->special_kind != like->special_kind || !r->is_virtual) continue;
+      a_type_ptr a = skip_typerefs(r->type), b = skip_typerefs(like->type);
+      if (like->special_kind == sfk_operator && r->variant.opname_kind != like->variant.opname_kind) continue;
+      if (like->special_kind == sfk_conversion &&
+          skip_typerefs(a->variant.routine.return_type) != skip_typerefs(b->variant.routine.return_type)) continue;
+      a_param_type_ptr p = a->variant.routine.extra_info->param_type_list;
+      a_param_type_ptr q = b->variant.routine.extra_info->param_type_list;
+      while (p && q && skip_typerefs(p->type) == skip_typerefs(q->type)) { p = p->next; q = q->next; }
+      if (p == NULL && q == NULL) { *found = base; return r; }
+    }
+    if (a_routine_ptr r = tidy_find_base_special(base, like, found)) return r;
+  }
+  return NULL;
+}
+
+/* misc-override-with-different-visibility, with its options. */
+static void tidy_check_visibility(a_routine_ptr r, a_routine_ptr over, a_type_ptr base, const std::string &name) {
+  static const char *const check = "misc-override-with-different-visibility";
+  const an_access_specifier from = (an_access_specifier)over->source_corresp.access;
+  const an_access_specifier to = (an_access_specifier)r->source_corresp.access;
+  if (from == to) return;
+  const char *which = edg_tidy_option(check, "DisallowedVisibilityChange");
+  if (which != NULL && strcmp(which, "widening") == 0 && !(to < from)) return;
+  if (which != NULL && strcmp(which, "narrowing") == 0 && !(to > from)) return;
+  const std::string qualified = tidy_qualified_name(&over->source_corresp);
+  const std::string plain = qualified.substr(qualified.rfind(':') + 1);
+  for (const std::string &p : tidy_option_items(check, "IgnoredFunctions", "")) {
+    const std::string &subject = p.rfind("::", 0) == 0 ? qualified
+                                 : p.find(':') != std::string::npos ? qualified.substr(2) : plain;
+    if (edg_tidy_regex_found(p.c_str(), subject.c_str())) return;
+  }
+  const char *bn = tidy_name(&base->source_corresp);
+  char msg[512];
+  snprintf(msg, sizeof(msg), "visibility of function '%s' is changed from %s in class '%s' to %s", name.c_str(),
+           tidy_access_name(from), bn ? bn : "?", tidy_access_name(to));
+  tidy_report(&r->source_corresp.decl_position, check, msg);
+}
+
 static void tidy_check_wave7_class(a_type_ptr type) {
   if (type->kind == tk_union) return;
   a_class_type_supplement_ptr supp = class_type_supp(type);
@@ -2072,6 +2142,23 @@ static void tidy_check_wave7_class(a_type_ptr type) {
                 "inheriting multiple classes that aren't pure virtual is discouraged");
   }
   if (bases == 0) return;
+  const bool destructors = edg_tidy_option_bool("misc-override-with-different-visibility", "CheckDestructors", FALSE);
+  const bool operators = edg_tidy_option_bool("misc-override-with-different-visibility", "CheckOperators", FALSE);
+  for (an_il_entity_list_entry_ptr e = supp->member_declarations; (destructors || operators) && e != NULL; e = e->next) {
+    if (e->entity.kind != iek_routine) continue;
+    a_routine_ptr r = (a_routine_ptr)e->entity.ptr;
+    if (r == NULL || r->compiler_generated || !r->is_virtual) continue;
+    const bool destructor = r->special_kind == sfk_destructor;
+    if (destructor ? !destructors
+                   : !operators || (r->special_kind != sfk_operator && r->special_kind != sfk_conversion)) continue;
+    a_type_ptr base = NULL;
+    a_routine_ptr over = tidy_find_base_special(type, r, &base);
+    if (over == NULL) continue;
+    const char *n = tidy_name(&r->source_corresp);
+    std::string name = n != NULL ? n : "";
+    if (destructor) name = std::string("~") + cname;
+    tidy_check_visibility(r, over, base, name);
+  }
   for (an_il_entity_list_entry_ptr e = supp->member_declarations; e != NULL; e = e->next) {
     if (e->entity.kind != iek_routine) continue;
     a_routine_ptr r = (a_routine_ptr)e->entity.ptr;
@@ -2096,11 +2183,8 @@ static void tidy_check_wave7_class(a_type_ptr type) {
       snprintf(msg, sizeof(msg), "'%s::%s' shadows method with the same name in class '%s'", cname, rn,
                bn ? bn : "?");
       tidy_report(&r->source_corresp.decl_position, "bugprone-derived-method-shadowing-base-method", msg);
-    } else if (r->is_virtual && r->source_corresp.access != over->source_corresp.access) {
-      snprintf(msg, sizeof(msg), "visibility of function '%s' is changed from %s in class '%s' to %s", rn,
-               tidy_access_name((an_access_specifier)over->source_corresp.access), bn ? bn : "?",
-               tidy_access_name((an_access_specifier)r->source_corresp.access));
-      tidy_report(&r->source_corresp.decl_position, "misc-override-with-different-visibility", msg);
+    } else if (r->is_virtual) {
+      tidy_check_visibility(r, over, base, rn);
     }
   }
 }
@@ -2221,6 +2305,19 @@ static void tidy_check_wave8_operation(an_expr_node_ptr expr) {
 }
 
 /* Whether evaluating `e` calls something that may throw, or a throwing `new`. */
+/* Nothing declared, or declared potentially throwing: `noexcept(false)`, `throw(X)`. */
+static a_boolean tidy_declares_throwing(an_exception_specification_ptr es) {
+  if (es == NULL) return TRUE;
+  if (es->compiler_generated || es->indeterminate) return FALSE;
+  if (!es->is_noexcept) return es->variant.exception_specification_type_list != NULL;
+  a_constant_ptr c = es->variant.noexcept_arg;
+  if (c == NULL || c->kind != ck_integer) return FALSE;
+  a_host_large_integer v = 0;
+  a_boolean err = FALSE;
+  conv_integer_value_to_host_large_integer(&c->variant.integer_value, FALSE, &v, &err);
+  return !err && v == 0;
+}
+
 static a_boolean tidy_initializer_may_throw(an_expr_node_ptr e, int depth) {
   if (e == NULL || depth > 16) return FALSE;
   if (e->kind == enk_object_lifetime) return tidy_initializer_may_throw(e->variant.object_lifetime.expr, depth + 1);
@@ -2232,7 +2329,7 @@ static a_boolean tidy_initializer_may_throw(an_expr_node_ptr e, int depth) {
     a_routine_ptr r = o->variant.routine.ptr;
     a_type_ptr ft = r != NULL ? skip_typerefs(r->type) : NULL;
     if (ft != NULL && !r->compiler_generated && !r->is_declared_constexpr &&
-        ft->variant.routine.extra_info->exception_specification == NULL) {
+        tidy_declares_throwing(ft->variant.routine.extra_info->exception_specification)) {
       return TRUE;
     }
   }
@@ -2247,7 +2344,7 @@ static a_boolean tidy_default_may_throw(a_type_ptr t, int depth);
 
 static a_boolean tidy_ctor_may_throw(a_routine_ptr ctor) {
   if (ctor == NULL || ctor->is_declared_constexpr) return FALSE;
-  if (skip_typerefs(ctor->type)->variant.routine.extra_info->exception_specification != NULL) return FALSE;
+  if (!tidy_declares_throwing(skip_typerefs(ctor->type)->variant.routine.extra_info->exception_specification)) return FALSE;
   /* `T() = default;` throws as what it constructs does. */
   if (ctor->is_defaulted && !ctor->compiler_generated && ctor->source_corresp.is_class_member &&
       skip_typerefs(ctor->type)->variant.routine.extra_info->param_type_list == NULL) {
@@ -2282,7 +2379,7 @@ static a_boolean tidy_default_may_throw(a_type_ptr t, int depth) {
           skip_typerefs(r->type)->variant.routine.extra_info->param_type_list != NULL) continue;
       written = TRUE;
       if (!r->is_declared_constexpr && !r->is_defaulted &&
-          skip_typerefs(r->type)->variant.routine.extra_info->exception_specification == NULL) return TRUE;
+          tidy_declares_throwing(skip_typerefs(r->type)->variant.routine.extra_info->exception_specification)) return TRUE;
       if (r->is_defaulted && tidy_default_may_throw(part, depth + 1)) return TRUE;
     }
     if (!written && tidy_default_may_throw(part, depth + 1)) return TRUE;
@@ -5124,13 +5221,7 @@ static void tidy_check_scope(a_scope_ptr scope) {
       tidy_check_static_object(gv);
     }
     for (a_variable_ptr gv = scope->variables; gv != NULL; gv = gv->next) {
-      if (gv->compiler_generated || gv->storage_class == sc_extern) continue;
-      if (gv->type == NULL) continue;
-      /* An array is as const as its elements. */
-      a_type_ptr gt = gv->type;
-      while (skip_typerefs(gt)->kind == tk_array) gt = skip_typerefs(gt)->variant.array.element_type;
-      a_type_qualifier_set gq = f_get_type_qualifiers(gt, /*top_level=*/TRUE);
-      if ((gq & TQ_CONST) != 0) continue;
+      if (gv->compiler_generated || gv->type == NULL) continue;
       if (gv->source_corresp.name_linkage == (a_name_linkage_kind)nlk_internal &&
           edg_tidy_option_bool("cppcoreguidelines-avoid-non-const-global-variables", "AllowInternalLinkage", FALSE)) {
         continue;
@@ -5138,14 +5229,28 @@ static void tidy_check_scope(a_scope_ptr scope) {
       a_line_number gline = 0;
       if (!tidy_in_primary(&gv->source_corresp.decl_position, &gline)) continue;
       const char *gname = tidy_name(&gv->source_corresp);
-      char msg[512];
-      snprintf(msg, sizeof(msg),
-               "variable '%s' is non-const and globally accessible, consider making it const",
-               gname ? gname : "<unnamed>");
-      push_sem_diag(EDG_SEM_NON_CONST_GLOBAL,
-                    "cppcoreguidelines-avoid-non-const-global-variables",
-                    (uint32_t)gline, (uint32_t)gv->source_corresp.decl_position.column,
-                    msg, gname);
+      if (gname == NULL) gname = "<unnamed>";
+      auto report = [&](const std::string &msg) {
+        push_sem_diag(EDG_SEM_NON_CONST_GLOBAL, "cppcoreguidelines-avoid-non-const-global-variables",
+                      (uint32_t)gline, (uint32_t)gv->source_corresp.decl_position.column, msg.c_str(), gname);
+      };
+      a_type_ptr plain = skip_typerefs(gv->type);
+      const a_boolean pointer = plain->kind == tk_pointer;
+      const a_boolean reference =
+          pointer && (plain->variant.pointer.is_reference || plain->variant.pointer.is_rvalue_reference);
+      /* An array is as const as its elements. */
+      a_type_ptr gt = gv->type;
+      while (skip_typerefs(gt)->kind == tk_array) gt = skip_typerefs(gt)->variant.array.element_type;
+      if (!reference && (f_get_type_qualifiers(gt, /*top_level=*/TRUE) & TQ_CONST) == 0) {
+        report(std::string("variable '") + gname + "' is non-const and globally accessible, consider making it const");
+      }
+      if (pointer) {
+        a_type_ptr to = plain->variant.pointer.type;
+        if ((f_get_type_qualifiers(to, /*top_level=*/TRUE) & TQ_CONST) == 0) {
+          report(std::string("variable '") + gname + "' provides global access to a non-const object; consider making the " +
+                 (reference ? "referenced" : "pointed-to") + " data 'const'");
+        }
+      }
     }
   }
   for (a_namespace_ptr ns = scope->namespaces; ns != NULL; ns = ns->next) {

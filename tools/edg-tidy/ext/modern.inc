@@ -668,7 +668,11 @@ static void use_internal_linkage(Unit &u) {
   const std::string tail = C_mode() ? " can be made static to enforce internal linkage"
                                     : " can be made static or moved into an anonymous namespace to enforce "
                                       "internal linkage";
+  auto analyze = [](const char *what) {
+    return edg_tidy_option_bool("misc-use-internal-linkage", what, TRUE);
+  };
   for (const Fn &f : u.fns) {
+    if (!analyze("AnalyzeFunctions")) break;
     a_routine_ptr r = f.r;
     a_source_correspondence *sc = &r->source_corresp;
     if (f.owner != NULL || f.body == NULL || !linkage_candidate(sc)) continue;
@@ -691,6 +695,7 @@ static void use_internal_linkage(Unit &u) {
     tidy_report(&at, "misc-use-internal-linkage", ("function '" + shown + "'" + tail).c_str());
   }
   for (const Var &vv : u.vars) {
+    if (!analyze("AnalyzeVariables")) break;
     a_variable_ptr v = vv.v;
     a_source_correspondence *sc = &v->source_corresp;
     if (vv.owner != NULL || !linkage_candidate(sc) || v->compiler_generated) continue;
@@ -709,7 +714,7 @@ static void use_internal_linkage(Unit &u) {
     }
     tidy_report(&sc->decl_position, "misc-use-internal-linkage", ("variable '" + n + "'" + tail).c_str());
   }
-  if (C_mode()) return;
+  if (C_mode() || !analyze("AnalyzeTypes")) return;
   for (a_type_ptr t : u.types) {
     a_source_correspondence *sc = &t->source_corresp;
     if (!linkage_candidate(sc) || !here(&sc->decl_position)) continue;

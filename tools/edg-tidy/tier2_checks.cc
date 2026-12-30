@@ -857,7 +857,8 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
     }
     /* Reported at the constructor: move to the member's initializer. */
     if (sd.entity_name && (d.check == "performance-move-constructor-init" ||
-                           d.check == "readability-redundant-member-init")) {
+                           d.check == "readability-redundant-member-init" ||
+                           (d.check == "modernize-use-default-member-init" && d.message.rfind("member ", 0) == 0))) {
       place_at_initializer(buf, at, sd.entity_name, d);
     }
     if (sd.check_kind == EDG_SEM_USE_OVERRIDE && d.message.find(" redundant ") == std::string::npos) {
