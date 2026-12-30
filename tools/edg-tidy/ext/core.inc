@@ -843,7 +843,63 @@ static void core_static_redeclarations(a_scope_ptr s) {
   }
 }
 
+/* bugprone-reserved-identifier: what a system header declares first may be
+   declared again.  The token pass takes a name for reserved; this takes back
+   the ones whose routine or namespace a header already has. */
+static void core_system_redeclarations(a_scope_ptr file) {
+  std::unordered_set<const void *> from_header;
+  std::unordered_set<std::string> c_from_header; /* `extern "C"` is one function in any namespace */
+  std::vector<std::pair<std::pair<const void *, std::string>, a_source_position>> here;
+  std::vector<a_scope_ptr> scopes(1, file);
+  while (!scopes.empty()) {
+    a_scope_ptr s = scopes.back();
+    scopes.pop_back();
+    for (a_source_sequence_entry_ptr e = s->source_sequence_list; e != NULL; e = e->next) {
+      a_source_correspondence *sc = NULL;
+      const void *entity = e->entity.ptr;
+      a_source_position pos = {0, 0};
+      a_scope_ptr inner = NULL;
+      an_il_entry_kind kind = e->entity.kind;
+      if (kind == iek_src_seq_secondary_decl) {
+        a_src_seq_secondary_decl_ptr d = (a_src_seq_secondary_decl_ptr)e->entity.ptr;
+        kind = d->entity.kind;
+        entity = d->entity.ptr;
+        pos = d->decl_position;
+      }
+      if (kind == iek_routine) {
+        sc = &((a_routine_ptr)entity)->source_corresp;
+      } else if (kind == iek_namespace) {
+        a_namespace_ptr n = (a_namespace_ptr)entity;
+        sc = &n->source_corresp;
+        if (!n->is_namespace_alias) inner = n->variant.assoc_scope;
+      }
+      if (inner != NULL) scopes.push_back(inner);
+      if (sc == NULL) continue;
+      if (pos.seq == 0) pos = sc->decl_position;
+      const char *n = tidy_name(sc);
+      a_line_number line = 0;
+      if (n == NULL || n[0] != '_' || pos.seq == 0) continue;
+      if (tidy_in_primary(&pos, &line)) {
+        const a_boolean c = kind == iek_routine && sc->name_linkage != nlk_cplusplus_external;
+        here.emplace_back(std::make_pair(entity, c ? std::string(n) : std::string()), pos);
+      } else {
+        from_header.insert(entity);
+        if (kind == iek_routine && sc->name_linkage != nlk_cplusplus_external) c_from_header.insert(n);
+      }
+    }
+  }
+  for (const auto &h : here) {
+    a_line_number line = 0;
+    a_source_position pos = h.second;
+    if ((from_header.count(h.first.first) || c_from_header.count(h.first.second)) && tidy_in_primary(&pos, &line)) {
+      push_sem_diag(EDG_SEM_PLAIN, "bugprone-reserved-identifier", (uint32_t)line, (uint32_t)pos.column,
+                    "<withdraw>", NULL);
+    }
+  }
+}
+
 static void core_scope(a_scope_ptr s) {
+  if (s->kind == sck_file) core_system_redeclarations(s);
   if (s->kind != sck_file && s->kind != sck_namespace) return;
   core_statics(s);
   core_static_redeclarations(s);

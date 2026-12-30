@@ -245,3 +245,22 @@ static int w2 = 0;
 REAL_EOF
 real_case cppcoreguidelines-use-enum-class "$TMP/real/cppcoreguidelines_use_enum_class_decls.cc" \
   "1:1 2:1 3:12 4:12 5:9 6:15"
+
+echo "=== real: reserved_system ==="
+cat > "$TMP/real/reserved_system.cc" <<'REAL_EOF'
+#include <new>
+#include <stdexcept>
+#include <cxxabi.h>
+namespace std {
+  void __throw_bad_alloc() { throw bad_alloc(); }
+  void __throw_logic_error(const char* s) { throw logic_error(s); }
+  void __mine();
+  namespace __exception_ptr { class exception_ptr; }
+}
+extern "C" void __cxa_rethrow() { }
+namespace __cxxabiv1 { extern "C" void __cxa_rethrow(); }
+void __f(); void __f() {}
+namespace __gnu_cxx {}
+REAL_EOF
+real_case cert-dcl51-cpp "$TMP/real/reserved_system.cc" \
+  "7:8 12:6"
