@@ -59,7 +59,9 @@ torch; CI does not run it). From Python, the buffer is `t.untyped_storage().data
 (`__match_any_sync`), `warp.cu` (warp operations after the lanes went different ways) and `order.cu` (launches that depend on
 the one before), and runs them.
 
-`NFCXX_METAL_DUMP=DIR` writes each kernel's Metal source as `DIR/<kernel>.metal` when it is compiled, and
+`NFCXX_METAL_DUMP=DIR` writes each kernel's Metal source as `DIR/<kernel>.metal` when it is compiled,
+`NFCXX_METAL_SOURCE=DIR` compiles `DIR/<kernel>.metal` in its place if there is one (an edited dump; Metal takes about a
+minute for a kernel of 60,000 lines, and that time is in the kernel's first launch), and
 `NFCXX_METAL_SYNC=1` waits for each launch, which tells a fault of timing from one within a kernel.
 `NFCXX_METAL_PROFILE=1` writes, at the end or at `nfcxxMetalProfile()` (`lib/metal/nfcxx_metal.h`), each kernel's launches
 and the GPU's time in them, and the host's time in launches and waits.
@@ -85,7 +87,10 @@ the trainer building for Metal, and their kernels' shaders compiling on an M4 (t
 What the port changes:
 
 - `common/radix_sort.cu` is replaced by `tests/cuda/metal/instantgs/radix_sort.cu`: upstream's uses CUB's onesweep agents,
-  which no target lowers. A stable sort without a lookback, three launches a pass.
+  which no target lowers. A stable sort without a lookback, three launches a pass: a count for each tile of 4,096 keys, a scan
+  of the counts, and a scatter in which a warp ranks 32 keys at a time among themselves (as `lib/cuda/cub/device.cu` does).
+  The scatter first sorted each tile by its digit, a split for each of the 8 bits; ranking is about half its time, measured
+  back to back while another program had the GPU (15.9 s to 8.2 s of 3,149 launches; alone the old one was 0.93 s).
 - `rasterizer/binning.cu`: the lookback that gives each block the buckets before it is a launch of each block's total and a
   sum of them. Apple's GPUs promise no forward progress between threadgroups, which a lookback's wait needs.
 - `ImageTileSplitRule::depth_factor` is a `float`.
