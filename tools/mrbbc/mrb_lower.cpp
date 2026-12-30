@@ -1429,6 +1429,8 @@ bool g_compact = false;
 bool g_big_endian = false;  // LowerOptions::big_endian: a word of a String is read byte by byte (emit_str_word)
 bool g_case_guard = true;  // CASE_GUARD (--no-case-guard turns it off)
 bool g_jump_thread = true;  // LowerOptions::jump_thread
+bool g_kw_rebuild_elide = true;  // LowerOptions::kw_rebuild_elide
+void elide_kw_rebuild(const mrb::Irep &irep, std::vector<mrb::Insn> &insns);
 bool g_cmp_direct = true;   // LowerOptions::cmp_direct (off with COMPACT)
 // The program has the closed-world prelude's __utf8_strings: the length and the indices of a String count its characters, which
 // only the runtime does (mrbrt.c, str_by_char), so no site reads them from the object.
@@ -3314,6 +3316,7 @@ const std::vector<mrb::Insn> &decode_lowered(const mrb::Irep &irep) {
     in.name = mrb::op_name(in.op);
     in.kernel = true;
   }
+  if (g_kw_rebuild_elide) elide_kw_rebuild(irep, insns);
   if (g_jump_thread) thread_jumps(irep, insns);
   BodyNotes notes;
   for (const mrb::Insn &in : insns) {
@@ -6482,6 +6485,85 @@ bool core_module_method(const Shared &sh, const std::string &name);  // (mrb_low
 #include "mrb_lower_send.hpp"
 #include "mrb_lower_plans.hpp"
 #include "mrb_lower_type_flow.hpp"
+
+// KW_REBUILD. A body with named keywords and no `**` parameter ends its keyword prologue, after KEYEND, by building a Hash
+// of the keywords' values and moving it into the keyword register (codegen.c; mrbc_rb's method_keywords): a LOADSYM and a
+// MOVE per keyword into temporaries, HASH, MOVE. vm.c reads that register for a zsuper; the lowering's ARGARY builds the
+// Hash a zsuper passes from the keywords' registers themselves, and nothing in the source can name the register (a body
+// without a `**` parameter cannot write `**`). So each call allocated a Hash that nothing reads.
+// The instructions become NOPs when no instruction of the body reads the register (by each opcode's reads, reg_use; an
+// opcode that table does not model keeps the Hash, but for the ones known to read only their operands) and no block in the
+// body's subtree reaches it (GETUPVAR or SETUPVAR of that register at any level, an ARGARY, a call of binding). This is a
+// property of the body's own bytecode: it assumes nothing about the rest of the program. --no-kw-rebuild-elide keeps them.
+static bool kw_rebuild_reached_below(const mrb::Irep &irep, unsigned dict) {
+  for (const mrb::Irep &child : irep.reps) {
+    for (const mrb::Insn &in : mrb::decode_iseq(child)) {
+      if (in.op == mrb::OP_ARGARY) return true;
+      if ((in.op == mrb::OP_GETUPVAR || in.op == mrb::OP_SETUPVAR) && in.args.size() >= 2 && in.args[1] == dict) return true;
+      if (is_send(in.op) && in.args.size() >= 2 && (in.args[1] >= child.syms.size() || child.syms[in.args[1]] == "binding"))
+        return true;
+    }
+    if (kw_rebuild_reached_below(child, dict)) return true;
+  }
+  return false;
+}
+
+void elide_kw_rebuild(const mrb::Irep &irep, std::vector<mrb::Insn> &insns) {
+  const std::size_t n = insns.size();
+  std::size_t first = n, last = n;
+  unsigned dict = 0;
+  for (std::size_t i = 0; i < n && first == n; ++i) {
+    if (insns[i].op != mrb::OP_KEYEND) continue;
+    // the pairs, HASH base k, MOVE dict base
+    std::size_t j = i + 1;
+    unsigned base = 0, k = 0;
+    for (; j + 1 < n && insns[j].op == mrb::OP_LOADSYM && insns[j + 1].op == mrb::OP_MOVE; j += 2, ++k) {
+      if (k == 0) base = insns[j].args[0];
+      if (insns[j].args[0] != base + 2 * k || insns[j + 1].args[0] != base + 2 * k + 1) return;
+    }
+    if (k == 0 || j + 1 >= n || insns[j].op != mrb::OP_HASH || insns[j].args[0] != base || insns[j].args[1] != k) return;
+    if (insns[j + 1].op != mrb::OP_MOVE || insns[j + 1].args[1] != base) return;
+    dict = insns[j + 1].args[0];
+    if (base < irep.nlocals || dict == 0 || dict >= irep.nlocals) return;
+    first = i + 1;
+    last = j + 1;
+  }
+  if (first == n) return;
+  for (std::size_t i = 0; i < n; ++i) {
+    const mrb::Insn &in = insns[i];
+    if (i >= first && i <= last) continue;
+    // no jump lands inside the run (it is straight-line code of the prologue)
+    if (is_jump_op(in.op)) {
+      const std::uint32_t off = (in.op == mrb::OP_JMP || in.op == mrb::OP_JMPUW) ? in.args.at(0) : in.args.at(1);
+      const std::size_t t = jump_target(in, s16(off));
+      if (t > insns[first].pc && t <= insns[last].pc) return;
+    }
+    switch (in.op) {
+      // the keyword prologue itself; the opcodes reg_use does not model that read no register but their operands
+      case mrb::OP_KEY_P: case mrb::OP_KARG: case mrb::OP_KEYEND: case mrb::OP_BLKPUSH: case mrb::OP_DEBUG:
+        continue;
+      case mrb::OP_EXCEPT: case mrb::OP_RAISEIF:
+        if (in.args.at(0) == dict) return;
+        continue;
+      case mrb::OP_RESCUE:
+        if (in.args.at(0) == dict || in.args.at(1) == dict) return;
+        continue;
+      default: break;
+    }
+    if (is_send(in.op) && in.args.size() >= 2 && (in.args[1] >= irep.syms.size() || irep.syms[in.args[1]] == "binding")) return;
+    const RegUse u = reg_use(in);
+    if (u.all) return;
+    for (unsigned r : u.use) {
+      if (r == dict) return;
+    }
+  }
+  if (kw_rebuild_reached_below(irep, dict)) return;
+  for (std::size_t i = first; i <= last; ++i) {
+    insns[i].op = mrb::OP_NOP;
+    insns[i].name = mrb::op_name(mrb::OP_NOP);
+    insns[i].args.clear();
+  }
+}
 #include "mrb_lower_summ.hpp"
 #include "mrb_lower_insn.hpp"
 
@@ -6985,6 +7067,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_send_ic_inline = !options.no_send_ic_inline;
   g_inline_calls = !options.no_inline_calls;
   g_jump_thread = options.jump_thread;
+  g_kw_rebuild_elide = options.kw_rebuild_elide;
   g_cmp_direct = options.cmp_direct && !g_compact;
   g_rt_direct = !options.no_rt_direct;
   g_thread_state = options.thread_state;
@@ -8283,6 +8366,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_send_ic_inline = !options.no_send_ic_inline;
   g_inline_calls = !options.no_inline_calls;
   g_jump_thread = options.jump_thread;
+  g_kw_rebuild_elide = options.kw_rebuild_elide;
   g_cmp_direct = options.cmp_direct && !g_compact;
   g_rt_direct = !options.no_rt_direct;
   g_thread_state = options.thread_state;

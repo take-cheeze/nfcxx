@@ -2164,6 +2164,13 @@ rules drop that. None of them assumes anything about the program, so `--module` 
 - JUMP_THREAD (`thread_jumps`, `--no-jump-thread`): a `JMPIF` or `JMPNOT` whose target tests the same register again goes where
   that test leads. The register has not changed on that edge, so the second test's answer is known. Only forward, and only where
   both jumps and the new target are in the same catch ranges.
+- KW_REBUILD (`elide_kw_rebuild`, `--no-kw-rebuild-elide`; not a rule about comparisons, but made at the same place, where a body's
+  instructions are decoded): a body with named keywords and no `**` parameter builds, after `KEYEND`, a Hash of the keywords and
+  moves it into the keyword register, which vm.c reads for a zsuper. The lowering's `ARGARY` builds a zsuper's Hash from the
+  keywords' registers, so nothing reads that one: its instructions become NOPs when no instruction of the body reads the register
+  (`reg_use`; an opcode that table does not model keeps the Hash) and no block below it has a `GETUPVAR` or `SETUPVAR` of the
+  register, an `ARGARY` or a call of `binding`. It reads only the body's own bytecode, so it holds with `--module` too
+  (`kw_names_cached.rb`, `kw_rebuild_read.rb`, and the counts in `tests/mrbbc/lower/run.sh`).
 - CMP_DIRECT (`cmp_direct`, `emit_cmp_direct`, `--no-cmp-direct`): an operator `== < <= > >=` whose operands are loaded just for it
   and whose result the next jump tests. Two small Integers are compared where they are and the code goes to the jump's edge; the
   Boolean is stored only on an edge where something still reads its register. Any other operands (and so a program's own operator)
@@ -6318,6 +6325,16 @@ tens of thousands of pairs of a class and a name, misses included.
   the builtin runs on a value, the program's method is hidden from that value (`alias_skips`), which a cell read in place does not ask.
   Such a method, and an alias of a builtin (`blank?` for `empty?`), is an answer that fills no cell (`cell` 0): the sites ask
   `alias_skips` before they look.
+- `yield_symbol` (YIELD_SYMS) keeps what a Symbol block's Symbol was last found to be for a kind of receiver, in a table of 16 by
+  the Symbol and the kind: a builtin of `mrbbc_send0` or a case mapping of `mrbbc_str_mut` for a plain value of a core class (its
+  tag), or the program's method for the plain instances of a class (no singleton methods, no extend; only a method whose call sets
+  no pending value, `def_plain`). An entry holds for a method epoch and is not looked at within a `__core__` call or an alias of a
+  builtin, where a lookup may skip the program's method. Before, only the builtins were kept, in one entry, so
+  `words.map(&:upcase)` and `users.map(&:name)` searched the name tables for every element (`sym_block_answers.rb`).
+- `kw_sym` (KW_NAMES) finds the Symbol of a keyword parameter's name (`mrbbc_key_p`, `mrbbc_karg`) and of a literal Symbol in a run
+  of literals (`mrbbc_lit_run`) by the name's address, with its text compared at a hit. The names are the lowered program's
+  strings, not the symbol table's own, so the pointer cache of `intern` never had them and every call searched the table. The few
+  keys of a call's keywords are compared in place (`kw_index`): a Symbol is its own identity.
 - `mrbbc_find_ic` takes a fast cell for another plain object of the cell's class without leaving its frame, as `mrbbc_find_ic_self` does
   (the objects of a list, one after the other).
 - `ancestor_answers` keeps `has_ancestor`'s walks by the two classes for one `meth_epoch`: the tests of what a value is (a Mutex, a Queue,

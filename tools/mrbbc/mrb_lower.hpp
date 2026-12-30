@@ -120,6 +120,9 @@ struct LowerOptions {
   // thread_jumps). --no-cmp-direct: a comparison before a conditional jump copies its operands first (CMP_DIRECT, cmp_direct).
   bool jump_thread = true;
   bool cmp_direct = true;
+  // --no-kw-rebuild-elide: a body with named keywords and no `**` keeps the Hash of them that the bytecode rebuilds into the
+  // keyword register after KEYEND, though nothing reads it (KW_REBUILD, mrb_lower.cpp's elide_kw_rebuild).
+  bool kw_rebuild_elide = true;
   // Run a small innermost loop of integer arithmetic in a second copy when its operands are small integers at its entry (mrb_lower.cpp's
   // ver_loops). --no-ver-loops keeps one copy.
   bool ver_loops = true;

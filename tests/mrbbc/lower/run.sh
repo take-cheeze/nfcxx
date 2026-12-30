@@ -1184,6 +1184,21 @@ if [ "$VALUE" != 16 ]; then
   done
 fi
 
+# KW_REBUILD: the Hash of the keywords that a body rebuilds after KEYEND is not built where nothing reads the keyword register
+# (kw_names_cached.rb runs such bodies), and stays for a zsuper in the body or in a block of it (kw_rebuild_read.rb). With --module too: it reads only the body's own bytecode.
+printf 'def plain(a: 1, b: 2) = a + b\ndef yields(a: 1) = yield(a)\nplain(a: 3) + yields { |v| v }\n' > "$work/kwreb.rb"
+printf 'class P\n  def f(**o) = o\n  def g(**o) = o\nend\nclass C < P\n  def f(a: 2) = super\n  def g(a: 2) = [1].map { super }\nend\nC.new.f\n' > "$work/kwreb_read.rb"
+for form in "kwreb:less" "kwreb --module=100,100:less" "kwreb_read:same"; do
+  # shellcheck disable=SC2086
+  with=$(aryinc_ir ${form%%:*} | grep -c 'mrbbc_hash_lit')
+  # shellcheck disable=SC2086
+  without=$(aryinc_ir ${form%%:*} --no-kw-rebuild-elide | grep -c 'mrbbc_hash_lit')
+  case ${form#*:} in
+    less) [ "$with" = 0 ] && [ "$without" -ge 2 ] || { echo "FAIL keyword rebuild (${form%%:*}): $with Hashes built, $without without the rule (none, and two or more, expected)"; fail=1; } ;;
+    same) [ "$with" = "$without" ] && [ "$with" -ge 2 ] || { echo "FAIL keyword rebuild (${form%%:*}): $with Hashes built where the register is read, $without without the rule"; fail=1; } ;;
+  esac
+done
+
 # CHR_SET: include? of a constant that is always one frozen literal is a bit test. Not for a literal that is not frozen, a
 # constant with two values or one set on one side of a jump, a program with a const_set, a core include? of the program's, or
 # with --module (chr_set*.rb run such programs). The byte of s[i] is read with no call.

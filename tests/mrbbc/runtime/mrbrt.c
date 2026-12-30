@@ -2892,6 +2892,35 @@ void mrbbc_str_new_arg(MV *dst, const char *p, long n, MV *cell, int ary) {
 
 void mrbbc_sym(MV *dst, const char *name) { rc_fput(dst, sym_value(intern(name))); }
 
+/* KW_NAMES: the Symbol of a name that lowered code gives at every run of a place: a keyword parameter's (a body's KEY_P and
+ * KARG) and a literal Symbol's in a run of literals (mrbbc_lit_run). The name is the lowered program's string, not the
+ * symbol table's own, so intern's pointer cache never has it and each run searched the table. An entry is found by the name's address and holds its text, compared again at a hit: an address may come to
+ * hold another name (a buffer, a module loaded where another was). Symbols keep their numbers, so an entry never ends. */
+#if MRBBC_SMALL_SYMBOLS
+#define KW_NAMES 0
+#else
+#define KW_NAMES 256
+#endif
+static inline long kw_sym(const char *name) {
+#if KW_NAMES
+  static RT_TLS struct { const char *name; long sym; char text[24]; } kw_names[KW_NAMES];
+  const size_t at = (((uintptr_t)name >> 3) ^ ((uintptr_t)name >> 11)) & (KW_NAMES - 1);
+  long id;
+  size_t n;
+  if (kw_names[at].name == name && strcmp(kw_names[at].text, name) == 0) return kw_names[at].sym;
+  id = intern(name);
+  n = strlen(name);
+  if (n < sizeof kw_names[at].text) {
+    kw_names[at].name = name;
+    kw_names[at].sym = id;
+    memcpy(kw_names[at].text, name, n + 1);
+  }
+  return id;
+#else
+  return intern(name);
+#endif
+}
+
 /* names: the program's table of n names; sorted: their indexes in byte order of the names, or names itself when
  * names[0, MRBBC_SYMTAB_HEAD) and the rest are each in byte order (NULL: they are interned at run time as any other
  * name). A name interned before this call keeps its id (sym_alias). */
@@ -4636,7 +4665,7 @@ void mrbbc_lit_run(MV *r, const unsigned char *code, const char *const *names, M
     old = *d;  /* (a register: what an op writes over is released after it) */
     switch (op) {
       case MRBBC_LIT_END: return;
-      case MRBBC_LIT_SYM: mrbbc_sym(d, names[code[1] | code[2] << 8]); code += 3; break;
+      case MRBBC_LIT_SYM: rc_fput(d, sym_value(kw_sym(names[code[1] | code[2] << 8]))); code += 3; break;
       case MRBBC_LIT_I8: rc_fput(d, int_value((signed char)code[1])); code += 2; break;
       case MRBBC_LIT_I32:
         rc_fput(d, int_value((int32_t)((uint32_t)code[1] | (uint32_t)code[2] << 8 | (uint32_t)code[3] << 16 | (uint32_t)code[4] << 24)));
@@ -14418,11 +14447,21 @@ static void hash_check(const MV *v) {
   if (tag_of(v) != MRBBC_HASH) mrbbc_raise("TypeError", "a keyword argument hash is expected");
 }
 
+/* The place of the keyword key in the hash of a call's keywords, or -1. A Symbol is its own identity and a Hash holds a key
+ * once, so the few keys of a call are compared in place, with no code computed and no index kept. */
+static inline long kw_index(const MHash *h, const MV *key) {
+  long k;
+  if (h->len > 8) return hash_index(h, key);
+  for (k = 0; k < h->len; k++)
+    if (same_value(&h->keys[k], key)) return k;
+  return -1;
+}
+
 void mrbbc_key_p(MV *dst, const MV *kdict, const char *name) {
   MV key;
   hash_check(kdict);
-  mrbbc_sym(&key, name);
-  rc_fput(dst, bool_value(hash_index(hash_of(kdict), &key) >= 0));
+  key = sym_value(kw_sym(name));
+  rc_fput(dst, bool_value(kw_index(hash_of(kdict), &key) >= 0));
 }
 
 /* KARG of a required keyword: body is reqkw_find's key when the body has required keywords after this one (-1 otherwise),
@@ -14464,8 +14503,8 @@ void mrbbc_karg_req(MV *dst, const MV *kdict, const char *name, long body) {
   hash_check(kdict);
   check_mutable(kdict);
   h = hash_of(kdict);
-  mrbbc_sym(&key, name);
-  k = hash_index(h, &key);
+  key = sym_value(kw_sym(name));
+  k = kw_index(h, &key);
   if (k < 0) karg_missing(h, name, body);
   rc_fput(dst, h->vals[k]);
   hash_dirty(h);
@@ -29134,17 +29173,55 @@ static int has_class_mm(const MV *recv) {
 }
 static void yield_symbol(MV *ret, const MV *sym, MV *argv, long argc) __attribute__((noinline));
 static void yield_symbol(MV *ret, const MV *sym, MV *argv, long argc) {
-  /* The last builtin without arguments that a Symbol was found to be for a plain value of a core class (rows.map(&:first)):
-   * a method the program defines later ends the epoch. */
-  static struct { MV sym; unsigned long epoch; int tag, method; } kept = {{0}, 0, -1, -1};
+  /* YIELD_SYMS: what a Symbol without arguments was last found to be for a kind of receiver (rows.map(&:first),
+   * words.map(&:upcase), users.map(&:name)): a builtin of mrbbc_send0 or a case mapping of mrbbc_str_mut for a plain value of
+   * a core class (its tag), or the program's method for the plain instances (no singleton methods, no extend) of a class.
+   * Only a method whose call sets no pending value (def_plain) is kept. A def, an include, an extend, a removal and a
+   * collection end the epoch, and with it every entry. */
+  enum { YS_SEND0, YS_STR_MUT, YS_USER };
+  typedef struct { MV sym; unsigned long epoch; const MClass *cls; int tag, kind, n; } YieldSym;
+  static RT_TLS YieldSym yield_syms[16];
+  YieldSym *kept = NULL;
+  const MClass *kcls = NULL;
+  int ktag = -1;
   const char *name;
   int id, method = -1;
   if (argc == 0) mrbbc_raise("ArgumentError", "no receiver given");
-  if (argc == 1 && kept.epoch == meth_epoch && plain_core_tag(&argv[1]) == kept.tag && same_value(&kept.sym, sym)) {
-    method = kept.method;
-    mrbbc_send0(ret, &argv[1], method);
-    return;
+  /* (not within a __core__ call or an alias of a builtin: there a lookup may skip the program's method) */
+  if (argc == 1 && core_call_name == NULL && alias_skip_name == NULL) {
+    if (tag_of(&argv[1]) == MRBBC_OBJ) {
+      const MObj *o = obj_of(&argv[1]);
+      if (obj_sdefs(o) == NULL && obj_ext(o) == NULL) kcls = o->cls;
+    } else {
+      ktag = plain_core_tag(&argv[1]);
+    }
+    if (kcls != NULL || ktag >= 0) {
+      kept = &yield_syms[((uintptr_t)sym_index(sym) * 31u + (uintptr_t)(unsigned)(ktag + 1) + ((uintptr_t)kcls >> 4)) &
+                         (sizeof yield_syms / sizeof yield_syms[0] - 1)];
+      if (kept->epoch == meth_epoch && kept->cls == kcls && kept->tag == ktag && same_value(&kept->sym, sym)) {
+        if (kept->kind == YS_USER) {
+          MV nil = nil_value();
+          pending_alias_owner = NULL;
+          mrbbc_user_call(kept->n, ret, argv + 1, &nil, 0);
+        } else if (kept->kind == YS_STR_MUT) {
+          mrbbc_str_mut(ret, &argv[1], kept->n);
+        } else {
+          method = kept->n;
+          mrbbc_send0(ret, &argv[1], method);
+        }
+        return;
+      }
+    }
   }
+#define YS_KEEP(k, v) \
+  do { \
+    kept->sym = *sym; \
+    kept->cls = kcls; \
+    kept->tag = ktag; \
+    kept->kind = (k); \
+    kept->n = (v); \
+    kept->epoch = meth_epoch; \
+  } while (0)
   name = sym_of(sym);
 #if !MRBBC_NO_SYMTAB
   if (sym_static_p(sym_index(sym)) && sym_index(sym) >= SYM_STATIC_BASE + symtab_n) {
@@ -29154,6 +29231,12 @@ static void yield_symbol(MV *ret, const MV *sym, MV *argv, long argc) {
 #endif
   /* Symbol#to_proc uses funcall, including private Object methods, as mruby's generated proc does. */
   id = user_method(&argv[1], name, argc - 1);
+  if (id >= 0 && kcls != NULL && name != NULL && value_core(&argv[1]) == NULL) {
+    /* (the method user_method found for a plain object: its class's) */
+    MDef buf;
+    const MDef *d = find_chain((MClass *)(uintptr_t)kcls, name, NULL, &buf);
+    if (d != NULL && d->id == id && def_plain(d)) YS_KEEP(YS_USER, id);
+  }
   if (id < 0 && name != NULL && tag_of(&argv[1]) != MRBBC_OBJ && tag_of(&argv[1]) != MRBBC_CLS &&
       class_of_value(&argv[1]) != NULL) {
     /* a value of a core class (reject(&:blank?) on Strings): the program's method of its class (one the class reopens, or
@@ -29185,6 +29268,7 @@ static void yield_symbol(MV *ret, const MV *sym, MV *argv, long argc) {
         if (strcmp(name, sym_methods[t].name) == 0) method = CODE_NUMBER(sym_methods[t].code);
       for (t = 0; t < sizeof sym_case / sizeof sym_case[0] && method < 0; t++) {
         if (strcmp(name, sym_case[t].name) == 0 && argc == 1) {
+          if (kept != NULL && (ktag == MRBBC_STR || ktag == MRBBC_SYM)) YS_KEEP(YS_STR_MUT, sym_case[t].which);
           mrbbc_str_mut(ret, &argv[1], sym_case[t].which);
           return;
         }
@@ -29251,14 +29335,10 @@ static void yield_symbol(MV *ret, const MV *sym, MV *argv, long argc) {
     }
     if (method < 0 && name != NULL && (!builtin_name(name) || core_lacks_method(CORE_LISTS_CUT, &argv[1], name))) no_method(name, &argv[1]);
     if (method < 0 || argc != 1) mrbbc_raise("NotImplementedError", "this Symbol block call is not lowered yet");
-    if (plain_core_tag(&argv[1]) >= 0) {
-      kept.sym = *sym;
-      kept.tag = plain_core_tag(&argv[1]);
-      kept.method = method;
-      kept.epoch = meth_epoch;
-    }
+    if (kept != NULL && ktag >= 0) YS_KEEP(YS_SEND0, method);
     mrbbc_send0(ret, &argv[1], method);
   }
+#undef YS_KEEP
 }
 
 /* mrbbc_yield of a spreading block (its own frame, as yield_symbol's); given is mrbbc_yield's root of the given block. */
