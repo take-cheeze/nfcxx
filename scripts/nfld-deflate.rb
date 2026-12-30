@@ -430,21 +430,21 @@ module Nfld
 
     # [checksum, bytes] of each shard, by as many processes as there are processors
     def deflate_shards(file, shards)
-      z = nil
-      ParallelMap.map(shards, @o.jobs || Nfld.processors) { |shard| packed(z ||= compressor, file, shard) }
+      # (no compressor is kept across shards here: the block may run on threads, which share what it would assign)
+      ParallelMap.map(shards, @o.jobs || Nfld.processors) { |shard| packed(nil, file, shard) }
     end
 
     def compressor = @o.compress_debug == :zstd ? ZstdOut.new : Deflate.new
 
-    # [checksum, bytes] of a shard, by the system's library as mold does, at its levels; by z, this linker's own compressor,
-    # when there is none. A zstd frame has no checksum here.
+    # [checksum, bytes] of a shard, by the system's library as mold does, at its levels; by z, this linker's own compressor
+    # (a new one without z), when there is none. A zstd frame has no checksum here.
     def packed(z, file, shard)
       from = shard[1]
       to = shard[2]
       zstd = @o.compress_debug == :zstd
       bytes = zstd ? NfldCodec.z_zstd(file, from, to, 3) : NfldCodec.z_deflate(file, from, to, 1)
       sum = zstd ? 0 : NfldCodec.z_adler32(file, from, to) || Deflate.adler32(file, from, to)
-      [sum, bytes.nil? ? z.shard(file, from, to) : bytes.b]
+      [sum, bytes.nil? ? (z || compressor).shard(file, from, to) : bytes.b]
     end
 
   end

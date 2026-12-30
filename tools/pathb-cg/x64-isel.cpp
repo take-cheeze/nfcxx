@@ -792,9 +792,90 @@ struct X64Sel : Sel {
 
 std::unique_ptr<Sel> x64_sel(Module &m, Fn &f, Pool &pool) { return std::make_unique<X64Sel>(m, f, pool); }
 
+static void coalesce_imm_stores(MFn &mf, Pool &pool) {
+  auto is_qword_imm_store = [](const MIns &x) {
+    return x.op == MStore && !x.fp && x.hasimm && x.size == 8 && x.mem.on &&
+           x.mem.sym < 0 && x.mem.fcon < 0 && x.mem.out < 0 && !x.mem.index;
+  };
+  for (MBlk &b : mf.blk) {
+    size_t n = b.ins.size();
+    if (n < 2) continue;
+    bool any = false;
+    for (size_t i = 0; i + 1 < n; i++) {
+      if (is_qword_imm_store(b.ins[i]) && is_qword_imm_store(b.ins[i + 1]) &&
+          b.ins[i].imm == b.ins[i + 1].imm &&
+          b.ins[i].mem.slot == b.ins[i + 1].mem.slot &&
+          b.ins[i].mem.base == b.ins[i + 1].mem.base &&
+          b.ins[i].mem.disp <= INT32_MAX - 8 &&
+          b.ins[i + 1].mem.disp == b.ins[i].mem.disp + 8) {
+        any = true;
+        break;
+      }
+    }
+    if (!any) continue;
+    std::vector<MIns> out;
+    out.reserve(n);
+    for (size_t i = 0; i < n;) {
+      if (!is_qword_imm_store(b.ins[i])) {
+        out.push_back(b.ins[i++]);
+        continue;
+      }
+      size_t j = i + 1;
+      while (j < n && is_qword_imm_store(b.ins[j]) &&
+             b.ins[j].imm == b.ins[i].imm &&
+             b.ins[j].mem.slot == b.ins[i].mem.slot &&
+             b.ins[j].mem.base == b.ins[i].mem.base &&
+             b.ins[j - 1].mem.disp <= INT32_MAX - 8 &&
+             b.ins[j].mem.disp == b.ins[j - 1].mem.disp + 8)
+        j++;
+      const size_t run = j - i;
+      const int64_t imm = b.ins[i].imm;
+      const size_t min_run = imm == 0 ? 2 : 3;
+      if (run < min_run) {
+        for (size_t k = i; k < j; k++) out.push_back(b.ins[k]);
+        i = j;
+        continue;
+      }
+      const int32_t v = (int32_t)mf.cls.size();
+      mf.cls.push_back(X);
+      mf.home.push_back(-1);
+      MIns ld;
+      ld.d = v;
+      ld.sz = 16;
+      ld.fp = true;
+      ld.loc = b.ins[i].loc;
+      if (imm == 0) {
+        ld.op = MImm;
+        ld.imm = 0;
+      } else {
+        ld.op = MLoad;
+        ld.size = 16;
+        ld.mem.on = true;
+        ld.mem.fcon = pool.get(imm, 16, imm);
+      }
+      out.push_back(ld);
+      size_t k = i;
+      for (; k + 1 < j; k += 2) {
+        MIns st = b.ins[k];
+        st.fp = true;
+        st.hasimm = false;
+        st.imm = 0;
+        st.a = v;
+        st.size = 16;
+        st.sz = 16;
+        out.push_back(st);
+      }
+      if (k < j) out.push_back(b.ins[k]);
+      i = j;
+    }
+    b.ins.swap(out);
+  }
+}
+
 MFn select(Module &m, Fn &f, Pool &pool) {
   std::unique_ptr<Sel> s = m.opt.arch == A64 ? a64_sel(m, f, pool) : m.opt.arch == R64 ? r64_sel(m, f, pool) : m.opt.arch == CK ? csky_sel(m, f, pool) : m.opt.arch == MP ? mips_sel(m, f, pool) : x64_sel(m, f, pool);
   s->run();
+  if (m.opt.arch == X64 && !m.opt.ia32 && !m.opt.nofp) coalesce_imm_stores(s->mf, pool);
   if (s->mf.mc->arch == R64 && std::find(s->mf.cls.begin(), s->mf.cls.end(), X) != s->mf.cls.end()) s->mf.mc = &Mr64v, s->mf.vector = true;
   if (s->mf.mc->arch == CK && s->mf.dynamic) s->mf.mc = &Mcskyfp;
   if (s->mf.mc->arch == MP && s->mf.dynamic) s->mf.mc = &Mmipsfp;

@@ -288,9 +288,15 @@ build() {
   fi
   qbe_emit "$work/$base.ir" > "$work/$base.ssa" 2> "$work/$base.err" \
     || { echo "emitter: $(cat "$work/$base.err")"; return 1; }
-  "$CODEGEN" "$work/$base.ssa" > "$work/$base.s" 2> "$work/$base.err" || { echo "codegen: $(cat "$work/$base.err")"; return 1; }
-  # shellcheck disable=SC2086
-  cc $RT_CFLAGS -o "$work/$base" "$work/$base.s" "$work/mrbrt.o" "$work/driver.o" "$onig_lib" -lm $RT_LIBS || { echo "link"; return 1; }
+  if [ -z "${QBE:-}" ] && [ "$TARGET" = host ]; then
+    "$CODEGEN" --obj -o "$work/$base.o" "$work/$base.ssa" 2> "$work/$base.err" || { echo "codegen: $(cat "$work/$base.err")"; return 1; }
+    # shellcheck disable=SC2086
+    cc $RT_CFLAGS -o "$work/$base" "$work/$base.o" "$work/mrbrt.o" "$work/driver.o" "$onig_lib" -lm $RT_LIBS || { echo "link"; return 1; }
+  else
+    "$CODEGEN" "$work/$base.ssa" > "$work/$base.s" 2> "$work/$base.err" || { echo "codegen: $(cat "$work/$base.err")"; return 1; }
+    # shellcheck disable=SC2086
+    cc $RT_CFLAGS -o "$work/$base" "$work/$base.s" "$work/mrbrt.o" "$work/driver.o" "$onig_lib" -lm $RT_LIBS || { echo "link"; return 1; }
+  fi
 }
 
 # value_ref SRC OUT: SRC with its last line replaced by p(LAST), the reference program.
@@ -461,6 +467,7 @@ if [ -n "$mrbc_batch" ]; then
       *) base=$(basename "$rb" .rb) ;;
     esac
     [ -n "${MRBBC_LOWER_ONLY:-}" ] && case $base in $MRBBC_LOWER_ONLY) ;; *) continue ;; esac
+    case $base in thread_ractor_*) case " $RT_CFLAGS " in *MRBBC_THREADS=1*) ;; *) continue ;; esac ;; esac  # (worker threads: mrbrt.c, "ThreadRactor")
   [ "$TARGET" = cortex-m4 ] && { [ -f "${rb%.rb}.regexp" ] || [ -f "${rb%.rb}.no_m4" ]; } && continue
     printf '%s\t%s\n' "$rb" "$work/$base.rite" >> "$work/mrbc_batch.list"
   done
@@ -490,6 +497,7 @@ val_res=()
 for rb in "$dir"/*.rb "$wide_ok" "$wide_ext" "$wide_sym" "$wide_blob" "$wide_sdef"; do
   base=$(basename "$rb" .rb)
   [ -n "${MRBBC_LOWER_ONLY:-}" ] && case $base in $MRBBC_LOWER_ONLY) ;; *) continue ;; esac
+  case $base in thread_ractor_*) case " $RT_CFLAGS " in *MRBBC_THREADS=1*) ;; *) continue ;; esac ;; esac  # (worker threads: mrbrt.c, "ThreadRactor")
   [ "$TARGET" = cortex-m4 ] && { [ -f "${rb%.rb}.regexp" ] || [ -f "${rb%.rb}.no_m4" ]; } && continue
   res=$work/res_val_$n
   val_res+=("$res")
@@ -504,6 +512,7 @@ rterr_res=()
 for rb in "$dir"/rterr/*.rb; do
   base=rterr_$(basename "$rb" .rb)
   [ -n "${MRBBC_LOWER_ONLY:-}" ] && case $base in $MRBBC_LOWER_ONLY) ;; *) continue ;; esac
+  case $base in thread_ractor_*) case " $RT_CFLAGS " in *MRBBC_THREADS=1*) ;; *) continue ;; esac ;; esac  # (worker threads: mrbrt.c, "ThreadRactor")
   [ "$TARGET" = cortex-m4 ] && { [ -f "${rb%.rb}.regexp" ] || [ -f "${rb%.rb}.no_m4" ]; } && continue
   res=$work/res_rterr_$nr
   rterr_res+=("$res")
@@ -518,6 +527,7 @@ err_res=()
 for rb in "$dir"/err/*.rb; do
   base=err_$(basename "$rb" .rb)
   [ -n "${MRBBC_LOWER_ONLY:-}" ] && case $base in $MRBBC_LOWER_ONLY) ;; *) continue ;; esac
+  case $base in thread_ractor_*) case " $RT_CFLAGS " in *MRBBC_THREADS=1*) ;; *) continue ;; esac ;; esac  # (worker threads: mrbrt.c, "ThreadRactor")
   [ "$TARGET" = cortex-m4 ] && { [ -f "${rb%.rb}.regexp" ] || [ -f "${rb%.rb}.no_m4" ]; } && continue
   res=$work/res_err_$ne
   err_res+=("$res")
@@ -582,10 +592,10 @@ if "$MRBC" -o "$work/attr.rite" "$dir/ivar_attr_slots.rb" > /dev/null 2>&1 &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids --ivar-slot-hints "$work/attr.rite" > "$work/attr.ir" &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids --no-ivar-slot-hints "$work/attr.rite" > "$work/attr_plain.ir" &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids --ivar-slot-hints --no-accessor-slot-hints "$work/attr.rite" > "$work/attr_noacc.ir"; then
-  if ! grep -q '^  (eval (call void &"mrbbc_getiv_s" %0 %1 (const int [0-9]*) (const int [0-9]*)))$' "$work/attr.ir" ||
-    ! grep -q '^  (eval (call void &"mrbbc_setiv_s" %1 (const int [0-9]*) %6 (const int [0-9]*)))$' "$work/attr.ir" ||
-    grep -q '&"mrbbc_\(getiv\|setiv\)_s"' "$work/attr_plain.ir" ||
-    grep -q '^  (eval (call void &"mrbbc_getiv_s" %0 %1 ' "$work/attr_noacc.ir"; then
+  if ! grep -q '^  (eval (call void &"mrbbc_getiv_[sf]" %0 %1 ' "$work/attr.ir" ||
+    ! grep -q '^  (eval (call void &"mrbbc_setiv_[sf]" %1 ' "$work/attr.ir" ||
+    grep -q '&"mrbbc_\(getiv\|setiv\)_[sf]"' "$work/attr_plain.ir" ||
+    grep -q '^  (eval (call void &"mrbbc_getiv_[sf]" %0 %1 ' "$work/attr_noacc.ir"; then
     echo "FAIL attr slots: the accessors of --ivar-slot-hints are not in their slot form"
     fail=1
   fi
@@ -2091,6 +2101,49 @@ RUBY
     :
   else
     echo "FAIL guard_table_compact: expected compact guard tables with hot row at index 0 (3 uses) and cold row at index 1 (1 use)"
+    fail=1
+  fi
+fi
+
+# PROVEN_ARM in guard-table mode: a non-accessor send whose receiver class is proven emits a direct call with no
+# mrbbc_find_and_call_guard or mrbbc_find_and_call_nb4 lookup (and no guard row).
+if [ "$VALUE" != 16 ] && { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ guard_table_proven == $MRBBC_LOWER_ONLY ]]; }; then
+  cat > "$work/guard_table_proven.rb" <<'RUBY'
+class GPBase
+  def compute(x)
+    x + 1
+  end
+end
+class GPSub < GPBase
+  def compute(x)
+    x + 2
+  end
+end
+class GPOther
+  def compute(x)
+    x + 3
+  end
+end
+def go
+  b = GPBase.new
+  s = GPSub.new
+  o = GPOther.new
+  b.compute(1) + s.compute(2) + o.compute(3)
+end
+go
+RUBY
+  mrbc -o "$work/guard_table_proven.rite" "$work/guard_table_proven.rb" > /dev/null 2>&1
+  if "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids --shared-dispatch \
+       "$work/guard_table_proven.rite" > "$work/guard_table_proven.ir" 2> /dev/null &&
+     awk '/^\(function "mrb_m[0-9]+"/ { body = ($0 ~ /"mrb_m[0-9]+"/) }
+          /^\(function "mrb_k[0-9]+"/ { body = 0 }
+          body && /call void &"mrb_m[0-9]+"/ { direct++ }
+          body && /call int &"mrbbc_find_and_call_guard"/ { guard++ }
+          body && /call int &"mrbbc_find_and_call_nb4?"/ { nb4++ }
+          END { exit !(direct >= 3 && guard == 0 && nb4 == 0) }' "$work/guard_table_proven.ir"; then
+    :
+  else
+    echo "FAIL guard_table_proven: expected proven sends in guard-table mode to emit direct calls without guard/nb4"
     fail=1
   fi
 fi

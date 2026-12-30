@@ -74,7 +74,7 @@ the sample battle per second, one core of the same machine (gcc 13 -O2, CRuby 3.
 | | per second | slower than C++ |
 |---|---|---|
 | C++ | 36,800 | 1 |
-| mrbbc, C backend, gcc -O2 (`MRBBC_BACKEND=c scripts/mrbbc-run`) | 2,730 | 13 |
+| mrbbc through C and gcc -O2 (`MRBBC_BACKEND=c`, which host builds no longer have) | 2,730 | 13 |
 | mrbbc, the default code generator (what `scripts/mrbbc-run` does) | 1,620 | 23 |
 | CRuby | 500 | 73 |
 
@@ -85,5 +85,5 @@ of the C++ programs multiplies 64-bit words, which leave the fixnum range.
 
 ```
 c++ -std=c++17 -O2 -DBATTLESIM_XORSHIFT32 tools/battlesim/rpg2k_bench.cpp -o bench && ./bench 60000
-MRBBC_RUN=mrbbc MRBBC_BACKEND=c scripts/mrbbc-run tools/battlesim/rpg2k.rb 6000
+MRBBC_RUN=mrbbc scripts/mrbbc-run tools/battlesim/rpg2k.rb 6000
 ```

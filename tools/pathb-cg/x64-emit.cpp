@@ -993,12 +993,13 @@ struct X64Emit : Emit {
 
   void run() {
     layout();
-    begin(".balign 16\n");
+    // (-z: next to no padding between functions, as a C compiler's -Os; an even address, as bit 0 of a pointer to a member function says "virtual")
+    begin(m.opt.optsize && !ia32 ? ".balign 2\n" : ".balign 16\n");
     if (ia32) {
       auto eight = [](uint8_t &x) { if (x == 8) x = 4; };
       for (MBlk &b : f.blk)
         for (MIns &i : b.ins) eight(i.sz), eight(i.size);
-    } else if (!apple)
+    } else if (!apple && !m.opt.nocet)
       t("\tendbr64\n");
     if (win && f.f->variadic && !leaf) {   // (to where the others are)
       static const int8_t Int[4] = {RCX, RDX, R8, R9};

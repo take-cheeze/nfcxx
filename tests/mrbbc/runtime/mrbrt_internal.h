@@ -717,7 +717,7 @@ enum { BC_INTEGER, BC_NUMERIC, BC_NIL, BC_TRUE, BC_FALSE, BC_STRING, BC_ARRAY, B
        BC_SCRIPT_ERROR, BC_NOT_IMPLEMENTED_ERROR, BC_IO_ERROR, BC_EOF_ERROR, BC_RANGE_ERROR, BC_WEAKREF,
        BC_WEAKREF_REF_ERROR, BC_FLOAT_DOMAIN_ERROR, BC_SIGNAL, BC_PATHNAME, BC_QUEUE, BC_RATIONAL, BC_ENUMERATOR,
        BC_SYSTEM_EXIT, BC_UNBOUND_METHOD, BC_SINGLETON_CLASS, BC_KEY_ERROR, BC_STOP_ITERATION, BC_SIGNAL_EXCEPTION, BC_INTERRUPT,
-       BC_CLOSED_QUEUE_ERROR,
+       BC_CLOSED_QUEUE_ERROR, BC_RACTOR,
        BC_COUNT };
 
 /* what a method's owner is: an instance method of the class, a singleton method of the class (its owner's superclass chain
@@ -945,8 +945,8 @@ static inline MObj *obj_of(const MV *v) { return (MObj *)ptr_of(v); }
 struct MTime;
 int mrbbc_truthy_ptr(const void *v); /* mrbrt.h has it for C++ only */
 #if MRBBC_SEPARATE_GEMS
-extern RT_SHARED int unwind_break;
-extern RT_SHARED MV *unwind_home;
+extern RT_SHARED RT_TLS int unwind_break;
+extern RT_SHARED RT_TLS MV *unwind_home;
 #endif
 RT_SHARED void *alloc(size_t n);
 RT_SHARED void ary_fill(MV *dst, const MV *recv, const MV *args, long nargs, const MV *blk);

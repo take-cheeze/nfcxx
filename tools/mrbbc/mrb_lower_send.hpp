@@ -243,6 +243,12 @@ const SendRow kSendRows[] = {
     {"transfer", 0, 0, 14, "mrbbc_fiber_transfer", "rvC", 0, ' ', "f"},
     {"yield", 0, 0, 14, "mrbbc_fiber_yield", "rvC", 0, ' ', "f"},
     {"alive?", 0, 0, 0, "mrbbc_fiber_alive", "rr", 0, ' '},
+    // ThreadRactor.value_of(r) waits for its thread, which runs the program beside this one: nothing of it crosses to this
+    // frame. (r.value is not a row: `value` is a name programs give their own accessors, and a row would take those sends. It is
+    // the last resort of that name, below.)
+    {"value_of", 0, 1, 1, "mrbbc_ractor_value_of", "rr1", 0, ' '},
+    {"make_shareable", 0, 1, 1, "mrbbc_ractor_make_shareable", "rr1", 0, ' '},
+    {"shareable?", 0, 1, 1, "mrbbc_ractor_shareable", "rr1", 0, ' '},
     // File.open: without a block no program code runs (the IO is the value, or the runtime raises)
     {"open", 2, 1, 3, "mrbbc_file_open", "rr1nB", 0, 'B', "fo"},
     {"trap", 2, 1, 2, "mrbbc_signal_send", "rvCBs", 0, 'B', "sig"},
@@ -513,6 +519,22 @@ std::string obj_cls_word(Ctx &c, const std::string &addr) {
 void emit_accessor_guarded(Ctx &c, Shared &sh, int m, const std::vector<std::string> &classes, const std::string &ret,
                            const std::string &argv, bool give) {
   const auto &acc = sh.accessors.at(m);
+  if (g_no_ic) {
+    const long fslot = ivar_flat_slot_classes(sh, classes, acc.first);
+    if (fslot >= 0) {
+      const std::string j = "(const int " + std::to_string(fslot) + ")";
+      if (acc.second) {
+        c.line("(eval (call void &\"mrbbc_method_frame\" (const long 0)))");
+        const std::string v = c.fresh();
+        c.line("(let " + v + " (ptr unsigned_char) (offset " + argv + " " + std::to_string(kV()) + "))");
+        c.line("(eval (call void &\"mrbbc_setiv_f\" " + argv + " " + v + " " + j + "))");
+        c.line("(copy " + vsize() + " " + ret + " " + v + ")");
+        return;
+      }
+      c.line("(eval (call void &\"mrbbc_getiv_f\" " + ret + " " + argv + " " + j + "))");
+      return;
+    }
+  }
   long j = ivar_direct_on() && !g_shared_dispatch ? 0 : -1;
   for (std::size_t i = 0; i < classes.size() && j >= 0; ++i) {
     if (g_ivar_fam.count(classes[i]) == 0) {
@@ -962,17 +984,20 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.line(spec == plain && c.spec_name != name ? fe_wrap(c, m, c.reg(a), ca.argv, ca.argc, ca.kw, call) : call);
     if (!method_cannot_unwind(sh, m)) emit_unwind_check(c);
   };
-  // PROVEN_ARM: the facts name the receiver's class, so the arm needs no test
-  if (arm_site && !guard_table_mode() && (c.recv_pc != in.pc || sh.accessors.count(c.recv_m) != 0)) {
+  // PROVEN_ARM: the facts name the receiver's class, so the arm needs no test. In guard_table_mode(), only non-accessor
+  // targets are taken (and not inlined) so no class words or accessor-inline changes are needed.
+  if (arm_site && (c.recv_pc != in.pc || sh.accessors.count(c.recv_m) != 0)) {
     std::vector<std::string> classes;
-    if (const int m = proven_arm(sh, c.send_fact, name, n, classes, c.kind == Kind::Main); m >= 0) {
-      emit_arm(m, classes, sfx, true);
+    if (const int m = proven_arm(sh, c.send_fact, name, n, classes, c.kind == Kind::Main);
+        m >= 0 && (!guard_table_mode() || sh.accessors.count(m) == 0)) {
+      emit_arm(m, classes, sfx, !guard_table_mode());
       g_direct_sites.insert({&c.irep, in.pc});
       return;
     }
     std::string core_cls;
-    if (const int m = core_proven_arm(sh, c.send_fact, name, n, core_cls, c.kind == Kind::Main); m >= 0) {
-      emit_arm(m, {core_cls}, sfx, true);
+    if (const int m = core_proven_arm(sh, c.send_fact, name, n, core_cls, c.kind == Kind::Main);
+        m >= 0 && (!guard_table_mode() || sh.accessors.count(m) == 0)) {
+      emit_arm(m, {core_cls}, sfx, !guard_table_mode());
       g_direct_sites.insert({&c.irep, in.pc});
       return;
     }
@@ -1788,6 +1813,14 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       send1_more < 0 && blk_misc < 0 && core_more < 0 && core_extra < 0 && random_fn < 0 && !merge_bang_kw && !unbind_call && !bind_call1 && !bind_call_n && !allocate_call && proc_query < 0 && !curry && send_more < 0 &&
       !weakref_getobj && !weakref_alive && !include_call && wi_kind < 0 && !with_index_enum && !with_object && !time_send && !stat_send && !proc_send && !uri && !set_send && !pathname_send)
   {
+    // r.value of a ThreadRactor: the last use of that name, which is no row of the table (a program's own `value`, a method or
+    // an accessor made at run time, is found before this or looked up below). Any other receiver: NoMethodError.
+    if (!g_module_mode && name == "value" && n == 0 && k == 0 && !has_blk && !is_new && sh.defined.count(name) == 0 &&
+        !dyn_attr_call(sh, name, n, k, has_blk) && !dyn_dm_call(sh, name, n, k, has_blk) && !method_missing_call(sh, k, has_blk) &&
+        core_super_name(sh, name).empty()) {
+      c.line("(eval (call void &\"mrbbc_ractor_value\" " + c.reg(a) + " " + c.reg(a) + "))");
+      return;
+    }
     // (a name that a define_singleton_method may have made on such an object is looked up instead)
     if (sh.unknown_const_recv == in.pc && !g_module_mode && !dyn_dm_call(sh, name, n, k, has_blk) && core_super_name(sh, name).empty()) {
       // the receiver's GETCONST raised NameError already, unless the runtime has the constant: then it refuses at run time

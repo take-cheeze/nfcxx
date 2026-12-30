@@ -327,6 +327,31 @@ for i in "${!native_stress[@]}"; do
   fi
 done
 
+# Worker threads (worker_test.c, -DMRBBC_THREADS=1; the 8-byte layout's walking pool on a host with pthreads): workers read the
+# starter's Array and return objects of their own heaps, which the starter then collects as its own; and the same under
+# ThreadSanitizer where the compiler has it (a report is a failure).
+if [ "${MRBBC_VALUE:-8}" = 8 ] && [ "$(uname -s)" = Linux ]; then
+  wflags=(-std=c99 -Wall -Wextra -Werror -O1 -DMRBBC_VALUE=8 -DMRBBC_THREADS=1 -I"$onig_inc" -I"$rt" -pthread)
+  if cc "${wflags[@]}" -o "$work/worker_test" "$rt/worker_test.c" "$rt/mrbrt.c" "$onig_lib" -lm; then
+    for th in "" 4096; do
+      if got=$(MRBBC_GC_THRESHOLD=$th "$work/worker_test" 2>&1); then echo "$got (threshold ${th:-default})"
+      else echo "FAIL worker_test (threshold ${th:-default}): $got"; fail=1
+      fi
+    done
+  else
+    echo "FAIL worker_test: build"; fail=1
+  fi
+  if echo 'int main(void){return 0;}' | cc -x c -fsanitize=thread -o "$work/tsan_probe" - 2> /dev/null && "$work/tsan_probe"; then
+    if cc "${wflags[@]}" -g -fsanitize=thread -o "$work/worker_test_tsan" "$rt/worker_test.c" "$rt/mrbrt.c" "$onig_lib" -lm &&
+       got=$("$work/worker_test_tsan" 2>&1) && ! printf '%s' "$got" | grep -q 'WARNING: ThreadSanitizer'; then
+      echo "worker_test under ThreadSanitizer: ok"
+    else
+      echo "FAIL worker_test under ThreadSanitizer: $(printf '%s' "$got" | grep -m 3 -A 3 'WARNING\|FAILED')"; fail=1
+    fi
+  else
+    echo "worker_test under ThreadSanitizer: skipped (no -fsanitize=thread here)"
+  fi
+fi
 if [ "$fail" -ne 0 ]; then
   echo "mrbbc-runtime: FAILED"
   exit 1

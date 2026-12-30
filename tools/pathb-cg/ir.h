@@ -263,6 +263,8 @@ struct Options {
   bool math = false;             // -M: fmin, fmax and sqrt are the C library's functions
   bool noerrno = false;          // -Me: and nothing reads the errno that sqrt sets
   bool optsize = false;          // -z: optimize for code size
+  bool fnsec = false;            // -f: each function in a section of its own (ELF), for the linker's --gc-sections and --icf
+  bool nocet = false;            // -B: no endbr64 at the start of a function
   uint8_t arch = 0;              // Arch
   bool apple = false;            // arm64_apple and amd64_apple: Mach-O; on arm64, Apple's calling convention
   bool plain = false;            // (with apple, for tools/pathb-jit: no line numbers, and thread-local data without descriptors, whose address stays a constant)

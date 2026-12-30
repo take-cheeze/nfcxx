@@ -297,6 +297,12 @@ NFC_F2(fadd_rn, a + b) NFC_F2(fsub_rn, a - b) NFC_F2(fmul_rn, a * b) NFC_F2(fdiv
 NFC_INLINE f32 nfc_fmaf(nfc_thr *T, f32 a, f32 b, f32 c) { (void)T; return __builtin_fmaf(a, b, c); }
 NFC_INLINE f32 nfc_ffma_rn(nfc_thr *T, f32 a, f32 b, f32 c) { (void)T; return __builtin_fmaf(a, b, c); }
 NFC_INLINE f64 nfc_sqrt(nfc_thr *T, f64 a) { (void)T; return __builtin_sqrt(a); }
+// the rest of double precision that a loop of lib/stdpar may call (the C library's, by the device's names)
+#define NFC_D1(name, expr) NFC_INLINE f64 nfc_##name(nfc_thr *T, f64 a) { (void)T; return expr; }
+#define NFC_D2(name, expr) NFC_INLINE f64 nfc_##name(nfc_thr *T, f64 a, f64 b) { (void)T; return expr; }
+NFC_D1(fabs, __builtin_fabs(a)) NFC_D1(floor, __builtin_floor(a)) NFC_D1(ceil, __builtin_ceil(a)) NFC_D1(trunc, __builtin_trunc(a))
+NFC_D1(rint, __builtin_rint(a)) NFC_D2(fmin, __builtin_fmin(a, b)) NFC_D2(fmax, __builtin_fmax(a, b))
+NFC_INLINE f64 nfc_fma(nfc_thr *T, f64 a, f64 b, f64 c) { (void)T; return __builtin_fma(a, b, c); }
 NFC_INLINE u32 nfc_rmi_u32(nfc_thr *T, f32 a) { (void)T; return nfc_f2u32((f64)nfc_floor1(a)); }
 NFC_INLINE i32 nfc_rni_s32(nfc_thr *T, f32 a) { (void)T; return nfc_f2i32((f64)nfc_rint1(a)); }
 // Directed rounding: the nearest float f of the exact value d + e (d the nearest double), moved down where it is above.

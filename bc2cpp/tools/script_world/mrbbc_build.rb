@@ -7,6 +7,7 @@ require 'shellwords'
 require 'tmpdir'
 require_relative 'mrbbc_runtime_cache'
 require_relative 'ractor_check'
+require_relative 'thread_ractor_check'
 require_relative 'reference_ruby'
 require_relative '../../../scripts/pathb-cg'
 
@@ -93,21 +94,26 @@ module ScriptWorldMrbbcBuild
   # Aborts (SystemExit) when the lowering fails or refuses the program.
   def self.lower_ir(sources:, dir:, value: ENV.fetch('MRBBC_VALUE', '8'), lower: ensure_lower, record: [], record_env: {}, flags: [],
                    closed_native: nil, module_natives: nil, type_flow_in: nil, float_inline: true,
-                   const_final: true)
+                   const_final: true, threads: false)
     env = ENV.keys.grep(/\A(?:BC2CPP_|OUT_DIR\z|OUT_SYMBOL\z|ONLY_OWNERS\z|OTHER_OWNERS\z|NATIVE_SRCS\z|FOREIGN_RUBY_SRCS\z)/)
              .to_h { |key| [key, nil] }
     env.merge!('BC2CPP_NO_MRBC' => '1', 'BC2CPP_WORLD_ROOT' => dir, 'OUT_DIR' => dir,
                'OUT_SYMBOL' => 'program', 'BC2CPP_MRBBC_LOWER' => lower)
     # the build's gems reach the lowering, as they choose the runtime's gem parts the build links (gem_args)
-    env.merge!(ENV.slice('BC2CPP_MRBBC_GEMS', 'BC2CPP_MRBBC_WITHOUT_GEMS', 'BC2CPP_MRBBC_UNUSED_GEMS', 'BC2CPP_MRBBC_NO_CONST_FINAL'))
+    env.merge!(ENV.slice('BC2CPP_MRBBC_GEMS', 'BC2CPP_MRBBC_WITHOUT_GEMS', 'BC2CPP_MRBBC_UNUSED_GEMS', 'BC2CPP_MRBBC_NO_CONST_FINAL',
+                         'BC2CPP_MRBBC_ATTR_LINK', 'BC2CPP_MRBBC_NO_ATTR_LINK'))
     env['BC2CPP_MRBBC_NO_CONST_FINAL'] = '1' unless const_final
     env['BC2CPP_MRBBC_CLOSED_NATIVE'] = closed_native if closed_native
     env['BC2CPP_MRBBC_MODULE_NATIVES'] = module_natives if module_natives
     env['BC2CPP_MRBBC_TYPE_FLOW_IN'] = type_flow_in if type_flow_in
     env['BC2CPP_MRBBC_NO_FLT_INLINE'] = '1' unless float_inline
+    # (the runtime with worker threads: the backend lowers with --thread-state when RT_CFLAGS names it)
+    env['RT_CFLAGS'] = "#{ENV.fetch('RT_CFLAGS', '')} -DMRBBC_THREADS=1".strip if threads
     # several sources are a closed list (every file a `require` names is among them): a require loads nothing the program lacks
     env['MRBBC_CLOSED_REQUIRES'] = '1' if sources.size > 1
     sources = [JSON_PRELUDE, *sources] if json?(sources)
+    # (aborts on a block that changes a variable under a thread that reads it)
+    ThreadRactorCheck.check!(sources)
     # (aborts on a block that a ractor cannot run in isolation)
     sources = [RACTOR_PRELUDE, *sources] if RactorCheck.uses?(sources)
     ruby_env, ruby = self.ruby
@@ -124,39 +130,38 @@ module ScriptWorldMrbbcBuild
   # ir: the program's Path B IR, already lowered (a world image's, scripts/mrbbc-world-image.rb --ir), in place of SOURCES'.
   # extra_c: C files linked into the program (a world image's --embed file: the program starts from the image).
   # emitter: an executable that emits the assembly's IL in place of scripts/pathb-qbe-emit.rb under Ruby (native_emitter), or nil.
-  # MRBBC_BACKEND=c: the program is emitted as C (scripts/pathb-c-emit.rb) and compiled by CC (MRBBC_C_CFLAGS, default -O2)
-  # in place of QBE: a slower build of faster code (docs/notes/mrbbc-run.md).
+  # MRBBC_BACKEND: qbe, the only one (the code generator behind the QBE IL, tools/pathb-cg). There was a `c` (the program as
+  # C through CC): no host build goes through a C compiler now.
   def self.backend
     backend = ENV.fetch('MRBBC_BACKEND', 'qbe')
-    abort "MRBBC_BACKEND is qbe or c, not #{backend}" unless %w[qbe c].include?(backend)
+    abort 'MRBBC_BACKEND=c is gone: a host build compiles the program with tools/pathb-cg, no C compiler' if backend == 'c'
+    abort "MRBBC_BACKEND is qbe, not #{backend}" unless backend == 'qbe'
     backend
   end
+
+  # MRBBC_SPLIT_BYTES=N: from N bytes of IR (64 MB) the program is built by scripts/pathb-qbe-split.rb, in many files, each
+  # compiled and assembled by tools/pathb-cg in a process of its own (a closed world's IL is too large for one run), and the
+  # link leaves out what nothing refers to and the symbol table (MRBBC_KEEP_SYMBOLS=1 keeps it, for a profiler).
+  def self.split_bytes = ENV.fetch('MRBBC_SPLIT_BYTES', (64 << 20).to_s).to_i
 
   # The native build of scripts/pathb-qbe-emit.rb where scripts/mrb.rb has a fresh one, else nil: the same output in a fraction of the
   # time, which is most of a build's, for a test that builds many programs.
   def self.native_emitter
-    return nil if backend == 'c'
-
+    backend
     exe = capture(RbConfig.ruby, File.join(ROOT, 'scripts/mrb.rb'), '--which', File.join(ROOT, 'scripts/pathb-qbe-emit.rb')).strip
     exe.empty? ? nil : exe
   end
 
-  # the C declarations of a --module-natives table's entry points
-  def self.module_shims(table, header)
-    rows = File.readlines(table).map(&:split).reject { |row| row.empty? || row[0].start_with?('#') }
-    File.write(header, rows.map { |_, _, symbol, arity| "int nfcx_modfn_#{symbol}(MV *ret#{', MV *' * arity.to_i});\n" }.join)
-  end
-
   def self.build(sources:, output:, return_status: false, value: ENV.fetch('MRBBC_VALUE', '8'), inputs: nil, ir_output: nil,
                  ir: nil, extra_c: [], rt_cflags: ENV.fetch('RT_CFLAGS', ''), closed_native: nil, emitter: nil,
-                 module_natives: nil, type_flow_in: nil, float_inline: true, const_final: true)
+                 module_natives: nil, type_flow_in: nil, float_inline: true, const_final: true, threads: false)
     root = ROOT
     output = File.expand_path(output)
     target = File.basename(output)
     output = File.dirname(output)
     raise ArgumentError, 'MRBBC_VALUE must be 8, 4 or 16' unless %w[8 4 16].include?(value)
-    c_backend = backend == 'c'
-    codegen = c_backend ? nil : ensure_codegen
+    backend
+    codegen = ensure_codegen
     uv = MrbbcRuntimeCache.host_libraries(method(:capture))
     lower = ensure_lower
     onig_inc, onig_lib = capture(File.join(root, 'tests/mrbbc/runtime/naraku.sh')).lines.map(&:chomp)
@@ -171,16 +176,30 @@ module ScriptWorldMrbbcBuild
       File.binwrite(ir, lowered ? File.binread(lowered) :
                           lower_ir(sources: sources, dir: dir, value: value, lower: lower, record: record, record_env: record_env,
                                    closed_native: closed_native, module_natives: module_natives, type_flow_in: type_flow_in,
-                                   float_inline: float_inline, const_final: const_final))
+                                   float_inline: float_inline, const_final: const_final, threads: threads))
       ssa = File.join(dir, 'program.ssa')
       ruby_env, ruby = self.ruby
       native = emitter
-      emitter = File.join(root, c_backend ? 'scripts/pathb-c-emit.rb' : 'scripts/pathb-qbe-emit.rb')
+      emitter = File.join(root, 'scripts/pathb-qbe-emit.rb')
       emit = native ? [native] : [ruby_env.merge(record_env), *ruby, *record, emitter]
-      c_file = File.join(dir, 'program.c')
-      File.binwrite(c_backend ? c_file : ssa, capture(*emit, ir))
       asm = File.join(dir, 'program.s')
-      File.binwrite(asm, capture(codegen, ssa)) unless c_backend
+      split = File.size(ir) >= split_bytes
+      link_flags = []
+      if split
+        parts = File.join(dir, 'parts')
+        capture(ruby_env.merge(record_env), *ruby, *record, File.join(root, 'scripts/pathb-qbe-split.rb'), "--cg=#{codegen}", ir, parts)
+        asm = "@#{File.join(parts, 'objects.txt')}"
+        link_flags = RbConfig::CONFIG['host_os'].include?('darwin') ? ['-Wl,-dead_strip'] : ['-Wl,--gc-sections']
+        link_flags << '-s' unless ENV['MRBBC_KEEP_SYMBOLS'] == '1'
+      else
+        File.binwrite(ssa, capture(*emit, ir))
+        if ENV['QBE'].to_s.empty?
+          asm = File.join(dir, 'program.o')
+          capture(codegen, '--obj', '-o', asm, ssa)
+        else
+          File.binwrite(asm, capture(codegen, ssa))
+        end
+      end
       runtime = File.join(root, 'tests/mrbbc/runtime')
       exe = File.join(dir, target)
       status_flag = return_status ? ['-DMRBBC_RETURN_STATUS=1'] : []
@@ -198,12 +217,6 @@ module ScriptWorldMrbbcBuild
       rescue MrbbcRuntimeCache::Error => e
         abort "build command failed: #{e.message}"
       end
-      if c_backend
-        asm = File.join(dir, 'program.o')
-        module_shims(module_natives, File.join(dir, 'nfcx_modfn_shims.h')) if module_natives
-        capture(cc, '-std=c99', '-w', *Shellwords.split(ENV.fetch('MRBBC_C_CFLAGS', '-O2')), "-DMRBBC_VALUE=#{value}",
-                *Shellwords.split(rt_cflags), "-I#{runtime}", "-I#{dir}", '-c', '-o', asm, c_file)
-      end
       json = json?(sources)
       begin
         cxx = ENV.fetch('CXX', 'c++')
@@ -212,7 +225,7 @@ module ScriptWorldMrbbcBuild
         abort "build command failed: #{e.message}"
       end
       # (extra_c may include the runtime's header, and open libraries itself)
-      capture(cc, *cflags, *MrbbcRuntimeCache.pgo_link_flags, *(extra_c.empty? ? [] : ["-I#{runtime}"]), asm, *objects, *extra_c, File.join(runtime, 'uv_driver.c'),
+      capture(cc, *cflags, *MrbbcRuntimeCache.pgo_link_flags, *link_flags, *(extra_c.empty? ? [] : ["-I#{runtime}"]), asm, *objects, *extra_c, File.join(runtime, 'uv_driver.c'),
               onig_lib, *uv, '-lm', *(extra_c.empty? ? [] : ['-ldl']),
               *(json ? ['-lstdc++'] : []), '-o', exe)
       if inputs
@@ -224,7 +237,8 @@ module ScriptWorldMrbbcBuild
                       c_dependencies(cc, [*cflags, "-I#{runtime}"],
                                      ['mrbrt.c', *MrbbcRuntimeCache::GEM_PARTS.values, 'uv_driver.c'].map { |c| File.join(runtime, c) } +
                                        MrbbcRuntimeCache.host_sources),
-                      (c_backend ? [] : codegen_inputs), [lower, onig_lib], lower_sources)
+                      codegen_inputs, [lower, onig_lib], lower_sources)
+        inputs << File.join(root, 'scripts/pathb-qbe-split.rb') if split
         inputs.concat([JSON_PRELUDE], MrbbcRuntimeCache.includes(JSON_HOST, false)) if json
         inputs.concat(extra_c, [module_natives].compact)
       end

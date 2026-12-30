@@ -4735,6 +4735,15 @@ each predicted call report to the runtime, which prints the hits and misses at e
 Like VERIFIED_DIRECT, the sites exist only where a self call is lowered as a lookup (a program with `method_missing`,
 `--compact`, no `--no-ic`).
 
+A bc2cpp build of Ruby sources passes the link by itself (`backend.rb` and `native_main.rb`, `attr_link_args`): when a
+source is under an `app/models` directory, `scripts/mrbbc-attr-link.rb --sources` links the model files among the
+sources against the `db/structure.sql`, else `db/schema.rb`, of the nearest directory above each (a plugin's models
+use the application's), and the build gives the lowerer the file it wrote (`OUT_DIR/attr.link`). A program with no
+such file, or no schema above it, is lowered as before, and the script is not run. `BC2CPP_MRBBC_ATTR_LINK=FILE` names
+a link in place of the detected one, and `BC2CPP_MRBBC_NO_ATTR_LINK=1` turns both off
+(`tests/bc2cpp/mrbbc_attr_link_default.rb`). The schema is read at build time only: a column added later is an
+ordinary send, and one removed is a prediction the lookup refuses.
+
 TOP_DIRECT (`--no-top-direct` turns it off): a self call of a top-level def binds direct, as a class's own methods do
 under `direct_static_prepare`. A top-level def is Object's, so a lookup from any self finds whatever precedes Object on
 that self's chain first, and the rule holds when nothing can: the name has that one definition in the whole program (no
@@ -6091,9 +6100,8 @@ the lookup is the one every other site uses. A block record, an array or an obje
 to the heap before the call, as at any site whose branches are not written. A module (`--module`) is never compact, and
 `--no-ic` and `--no-sym-names` programs keep their sends.
 
-The C compiler matters as much as the lowering: tcc's code for a world is about four times clang's. For a binary to keep, pass
-`scripts/pathb-c-split.rb` `--cc="clang -std=gnu99 -Os -w -ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables"`
-and link with `-fuse-ld=lld -Wl,--gc-sections,--icf=safe,-z,pack-relative-relocs`. tcc remains the faster build to try a change with.
+For a binary to keep, link what `scripts/pathb-qbe-split.rb` builds ("Splitting the IL", below) with
+`-fuse-ld=lld -Wl,--gc-sections,-z,pack-relative-relocs,-s`.
 
 Two reductions apply without the switch. A test of the method number against more than four numbers (does this method keep its
 arguments?) is a search of a shared table (`mrbbc_id_in`) instead of a comparison each. And `mrbbc_mm_try` is
@@ -6112,18 +6120,39 @@ A size-bound program also gets smaller functions:
 In every build, a method copies its block to its frame only where something reads it there (`block_slot_read`). A C compiler
 then passes no block to the others.
 
-### Splitting the C
+### Splitting the IL
 
-`scripts/pathb-c-split.rb --cc="gcc -Os ..." FILE.ir DIR` writes the `--stream` C as many files and compiles them in parallel, for
-a program whose C is too large for an optimizing compiler to take whole. The caches and tables are hidden symbols defined in
-`data.c`; a string is a literal in each file that uses it. `DIR/objects.txt` is the response file for the link. The largest
-functions have files of their own (`--big-bytes`, `--big-cc` for another command). `tests/bc2cpp/mrbbc_c_stream.rb` checks that
-the result prints what the whole-module C does.
+`scripts/pathb-qbe-split.rb --cg=scripts/mrbbc-codegen FILE.ir DIR` writes the QBE IL as many files and compiles each with
+`tools/pathb-cg`, whose own assembler writes the object: no C compiler and no assembler run for the program. One run of the code
+generator over a closed world's IL (2.9 GB for the pinned Discourse) needs more memory than a 15 GB machine has; a file of it
+needs under 1 GB. The emitter runs in the workers, which the parent forks after it has read the forms that are not functions, so
+the IL is written in parallel too (`pathb-qbe-emit.rb --stream` is one process: 550 s for that world, against 300 s here for the
+IL and the objects on four CPUs). Every function is exported and the data is defined once, in `data*.ssa`; strings are `b "..."`
+items. `DIR/objects.txt` is the response file for the link. The largest functions have files of their own (`--big-bytes`). A
+module that needs the driver's work on the assembly (weak references, aliases, x87 thunks, raw assembly) is refused.
+`tests/bc2cpp/mrbbc_qbe_split.rb` checks that the result prints what the whole-module IL does.
+
+A host build (`ScriptWorldMrbbcBuild.build`, so `bc2cpp`'s native builds and `scripts/mrbbc-run`) takes this route by itself
+from `MRBBC_SPLIT_BYTES` of IR (64 MB), and links such a program with `--gc-sections` and without its symbol table
+(`MRBBC_KEEP_SYMBOLS=1` keeps it, for a profiler). There was a route through C for such programs (`scripts/pathb-c-split.rb`
+and a C compiler, 1,300 to 1,500 s for that world) and `MRBBC_BACKEND=c` for any host build: both are gone. The C emitter stays
+for the targets `tools/pathb-cg` has none for (Thumb-2, WebAssembly) and for the suite that checks it (below).
 
 **Incremental builds.** A file is named after its first function, and where it ends depends on the function there alone (its name's
-hash against its size), so a change to the program leaves the files of its unchanged parts as they were. With `--cc="ccache cc ..."`,
-the same `DIR` (emptied) each time, the unchanged ones come from the cache. A lowering rule that changes 1% of the functions still
-changes many files; a method added or removed renumbers the methods after it, which changes most of them.
+hash against its size), so a change to the program leaves the files of its unchanged parts as they were. A lowering rule that
+changes 1% of the functions still changes many files; a method added or removed renumbers the methods after it, which changes
+most of them.
+
+**Dispatch tables.** The lowering writes `mrbbc_user_call_kw` and `mrbbc_user_yield` as a search by halves over the method's or
+block's number, which the C emitter turns into a table and a C compiler would too. `pathb-cg` keeps what it is given, seventeen
+compares for a hundred thousand methods, so the emitter's `--dispatch-tables` (on in the split tool, `--no-dispatch-tables` there)
+writes the two as a table of the functions and one indirect call; a number whose body was pruned goes to `NAME__rest`, the
+dispatcher without the table's branches.
+
+**Size.** The code generator's options are `--cg-flags`, by default `-U -z -f -B` (`docs/notes/pathb-cg.md`): no unwind tables
+(the code of mrbbc unwinds by the status its calls return; they were 17 MB of that world's 374 MB), a section for each function,
+functions aligned to 2 bytes and not 16, no `endbr64`. With them the world's binary is 353 MB against 341 MB through
+`clang -Os`, and 281 MB against 274 MB without the symbol table, which was about 70 MB of either.
 
 ### WebAssembly
 
@@ -6280,10 +6309,20 @@ tens of thousands of pairs of a class and a name, misses included.
 - `super_cache` keeps where a `super` goes on (`super_def`) by the class of self, the owner, the kind and the name, for one
   `meth_epoch`: the walk lists all of self's ancestors. An object with singleton methods or modules of its own is not kept.
 - `site_answers` (SITE_ANSWERS) has what the send cells were last filled with, by the receiver's class (a class value: itself), the name, the
-  finder and the count of arguments, for one `meth_epoch`. A site that sees several classes takes its next answer from there. Only answers that
-  any caller and any receiver of the class gets are in it: a fast cell (public or a self call, no alias or `define_method` body), or a miss.
+  finder and the count of arguments (which is in the slot's hash too: `option(a)` and `option(a, b)` do not take each other's place), for
+  one `meth_epoch`. A site that sees several classes takes its next answer from there. Only answers that any receiver of the class gets are
+  in it: a miss, or a filled cell whose method the finder found too. A fast one (public or a self call, no alias or `define_method` body)
+  is taken as it is; any other (an accessor, an alias, a `define_method` body, a call with keywords, a private method) goes through
+  `ic_hit`, as the cell of a site that sees its class again does: the visibility for the caller, the count, and what the call has pending.
   A value of a core class keeps the program's method in its cell as a plain object does, except under a builtin's name: while an alias of
-  the builtin runs on a value, the program's method is hidden from that value (`alias_skips`), and nothing found then is kept.
+  the builtin runs on a value, the program's method is hidden from that value (`alias_skips`), which a cell read in place does not ask.
+  Such a method, and an alias of a builtin (`blank?` for `empty?`), is an answer that fills no cell (`cell` 0): the sites ask
+  `alias_skips` before they look.
+- `mrbbc_find_ic` takes a fast cell for another plain object of the cell's class without leaving its frame, as `mrbbc_find_ic_self` does
+  (the objects of a list, one after the other).
+- `ancestor_answers` keeps `has_ancestor`'s walks by the two classes for one `meth_epoch`: the tests of what a value is (a Mutex, a Queue,
+  a Thread, an Enumerable) ask the same pairs at every send, and a Rails model's class has about a hundred modules to walk.
+  `-DMRBBC_ANCESTOR_CHECK=1` walks at every hit too and aborts on an answer that differs. Not with `MRBBC_SMALL_SYMBOLS`.
 - `core_rows` is the index of `mrbbc_core_methods`' lines by class name; a class of the program, which has no line, read them all.
 - A method name given as a String (`public_send("x_#{y}")`) is looked up as its symbol's text (`name_cstr`), which has one address,
   and `sym_text_cache` finds the symbol of a text at another address, or that there is none, without searching the table.
