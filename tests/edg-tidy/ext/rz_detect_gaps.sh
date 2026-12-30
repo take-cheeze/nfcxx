@@ -1,5 +1,5 @@
 # Differences from clang-tidy 23 found on real sources; sourced by ../run.sh
-# after real.sh, whose real_case it uses.
+# after real.sh (the name sorts later), whose real_case it uses.
 
 mkdir -p "$TMP/real"
 
