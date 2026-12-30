@@ -718,7 +718,7 @@ static void lib_callee_namespace(an_expr_node_ptr e) {
   in_arg = written;
   if (g_in_instance == 0 && g_target == NULL && tidy_in_primary(&in_arg, &line)) {
     char id[32];
-    snprintf(id, sizeof(id), "ref %p", (void *)r);
+    snprintf(id, sizeof(id), "ref %p%s", (void *)r, r->source_corresp.is_class_member ? " m" : "");
     push_sem_diag(EDG_SEM_PLAIN, "misc-include-cleaner", (uint32_t)line, (uint32_t)written.column, id, NULL);
   }
   if (lib_is_builtin(&r->source_corresp) && !(strcmp(n, "move") == 0 && params > 1)) return;
@@ -1428,7 +1428,8 @@ static void lib_member_use(an_expr_node_ptr e) {
   }
   if (member == NULL || !member->is_class_member || object->type == NULL) return;
   a_line_number line = 0;
-  a_source_position at = e->position;
+  /* Clang visits the access before what it is of: where the expression starts. */
+  a_source_position at = e->expr_range.start.seq != 0 ? e->expr_range.start : e->position;
   if (at.seq == 0 || !tidy_in_primary(&at, &line)) return;
   a_type_ptr t = skip_typerefs(object->type);
   if (t->kind == tk_pointer) t = skip_typerefs(t->variant.pointer.type);
