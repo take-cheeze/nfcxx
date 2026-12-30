@@ -68,4 +68,28 @@ module NfldCodec
 
   # The compiled linker's table of a merged section's strings (nfld-codec.c): CRuby's linker has the Hash of Linker#merge.
   def self.strs_new(_align, _unit, _constants, _own) = nil
+
+  # CRuby has no String that is a mapped file: the output is written slice by slice (Linker#write_slice).
+  def self.out_map(_path, _size) = nil
+
+  def self.out_cut(path, size)
+    File.truncate(path, size) if File.size(path) > size
+    size
+  end
+
+  def self.out_copy(dst, at, src, from, len)
+    dst.bytesplice(at, len, src, from, len)
+    len
+  end
+
+  # (and so no words of that table's to look a place up in: what nfld-codec.c does with them, for the record)
+  def self.strs_place(places, news, at)
+    count = places.unpack1("V")
+    i = places.unpack1("V", offset: 8 + 8 * count + 4 * (at >> 5)) if 8 + 8 * count + 4 * (at >> 5) + 4 <= places.bytesize
+    i ||= count - 1
+    i += 1 while i + 1 < count && places.unpack1("V", offset: 16 + 8 * i) <= at
+    from, to = places.unpack("VV", offset: 8 + 8 * i)
+    to = news.unpack1("V", offset: 12 + 8 * (to - 0x80000000)) if to >= 0x80000000
+    to + at - from
+  end
 end

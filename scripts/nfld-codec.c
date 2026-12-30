@@ -2,10 +2,16 @@
  * of nfld-codec.natives. The libraries are opened when first asked for, so that a build needs neither them nor their headers;
  * each call gives nil when its library is not there, and nfld then compresses by itself. scripts/nfld-codec-ruby.rb does the
  * same calls under CRuby, so both linkers write the same bytes. */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE /* (truncate, off_t) */
+#endif
 #include <dlfcn.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include "mrbrt.h"
 #if defined(__GNUC__) && defined(__x86_64__) && !defined(__TINYC__)
 #include <cpuid.h>
@@ -422,20 +428,24 @@ int nfcx_modfn_nfld_strs_new(MV *ret, MV *align, MV *unit, MV *constants, MV *ow
   return 1;
 }
 
-/* For each string of data[from...to] a word of 32 bits: its place in `table`, where it is put when it is not there; with
- * `others` (an own table), its number there and STRS_NEW instead, and `table` is only read. */
+/* For each string of data[from...to] its place in `table`, where it is put when it is not there; with `others` (an own
+ * table), its number there and STRS_NEW instead, and `table` is only read. What is given is what nfld_strs_place looks a
+ * place up in, so that no process reads the section again to find where its strings start. Words of 32 bits: how many
+ * strings, and 0; for each string where it starts in the run, and its place; then for each 32 bytes of the run the last
+ * string that starts before them or with them. */
 static int strs_words(MV *ret, Strs *t, Strs *others, const MV *data, const MV *from, const MV *to) {
   const char *s;
   long size;
   int64_t a, b;
   const unsigned char *p;
-  size_t n, at = 0, count = 0, room = 1024;
+  size_t n, at = 0, count = 0, room = 1024, blocks, k, i;
   uint32_t *words;
   if (t == NULL || !mrbbc_str_view(data, &s, &size) || !mrbbc_int_read(from, &a) || !mrbbc_int_read(to, &b)) return 0;
   if (a < 0 || b < a || b > size) return 0;
   p = (const unsigned char *)s + a;
   n = (size_t)(b - a);
-  if ((words = malloc(room * sizeof *words)) == NULL) return 0;
+  blocks = (n + 31) / 32;
+  if (n >= STRS_NEW || (words = malloc((2 + 2 * room) * sizeof *words)) == NULL) return 0;
   while (at < n) {
     const size_t stop = strs_end(t, p, at, n);
     uint32_t h;
@@ -452,19 +462,32 @@ static int strs_words(MV *ret, Strs *t, Strs *others, const MV *data, const MV *
     }
     if (v < 0) break;
     if (count == room) {
-      uint32_t *more = realloc(words, 2 * room * sizeof *words);
+      uint32_t *more = realloc(words, (2 + 4 * room) * sizeof *words);
       if (more == NULL) break;
       words = more;
       room *= 2;
     }
-    words[count++] = (uint32_t)v; /* (the hosts of a native build are little-endian) */
+    words[2 + 2 * count] = (uint32_t)at; /* (the hosts of a native build are little-endian) */
+    words[3 + 2 * count] = (uint32_t)v;
+    count++;
     at = stop;
+  }
+  if (at == n) {
+    uint32_t *more = realloc(words, (2 + 2 * count + blocks) * sizeof *words);
+    if (more == NULL) at = 0, n = 1;
+    else words = more;
   }
   if (at < n) {
     free(words);
     return 0;
   }
-  mrbbc_str_new(ret, (const char *)words, (long)(count * sizeof *words));
+  words[0] = (uint32_t)count;
+  words[1] = 0;
+  for (k = 0, i = 0; k < blocks; k++) {
+    while (i + 1 < count && words[2 + 2 * (i + 1)] <= 32 * k) i++;
+    words[2 + 2 * count + k] = (uint32_t)i;
+  }
+  mrbbc_str_new(ret, (const char *)words, (long)((2 + 2 * count + blocks) * sizeof *words));
   free(words);
   return 1;
 }
@@ -484,5 +507,90 @@ int nfcx_modfn_nfld_strs_take(MV *ret, MV *table) {
   if (t == NULL) return 0;
   mrbbc_str_new(ret, t->size ? (const char *)t->data : "", (long)t->size);
   strs_free(t);
+  return 1;
+}
+
+/* The output file mapped for writing (Linker#map_output): the file at `path`, made `size` bytes long, as a String whose
+ * bytes are the file's; nil where the runtime has no such mapping, and the file is then written as before. */
+int nfcx_modfn_nfld_out_map(MV *ret, MV *path, MV *size) {
+  const char *p;
+  long n;
+  int64_t bytes;
+  char name[4096];
+  if (!mrbbc_str_view(path, &p, &n) || !mrbbc_int_read(size, &bytes)) return 0;
+  mrbbc_set_nil(ret);
+  if (n <= 0 || (size_t)n >= sizeof name || memchr(p, 0, (size_t)n) != NULL) return 1;
+  memcpy(name, p, (size_t)n);
+  name[n] = 0;
+  (void)mrbbc_str_map_file(ret, name, (long long)bytes);
+  return 1;
+}
+/* The file at `path` cut to `size` bytes when it is longer (the mapping ends with a page): true when it is that long now. */
+int nfcx_modfn_nfld_out_cut(MV *ret, MV *path, MV *size) {
+  const char *p;
+  long n;
+  int64_t bytes;
+  char name[4096];
+  struct stat st;
+  if (!mrbbc_str_view(path, &p, &n) || !mrbbc_int_read(size, &bytes)) return 0;
+  mrbbc_set_nil(ret);
+  if (n <= 0 || (size_t)n >= sizeof name || memchr(p, 0, (size_t)n) != NULL || bytes < 0) return 1;
+  memcpy(name, p, (size_t)n);
+  name[n] = 0;
+  if (stat(name, &st) != 0) return 1;
+  if (st.st_size > (off_t)bytes && truncate(name, (off_t)bytes) != 0) return 1;
+  mrbbc_int_new(ret, (long long)bytes);
+  return 1;
+}
+/* dst[at, len] = src[from, len] with no String between them: a section's bytes into the mapped output. dst is to own its
+ * bytes; the count, or nil when the bytes are not all there. */
+int nfcx_modfn_nfld_out_copy(MV *ret, MV *dst, MV *at, MV *src, MV *from, MV *len) {
+  const char *s, *d;
+  char *to;
+  long have, room;
+  int64_t a, b, n;
+  if (!mrbbc_str_view(dst, &d, &room) || !mrbbc_str_view(src, &s, &have)) return 0;
+  if (!mrbbc_int_read(at, &a) || !mrbbc_int_read(from, &b) || !mrbbc_int_read(len, &n)) return 0;
+  mrbbc_set_nil(ret);
+  if (a < 0 || b < 0 || n < 0 || n > room - a || n > have - b || a > room || b > have) return 1;
+  mrbbc_str_modify(dst);
+  to = (char *)mrbbc_str_cstr_inplace(dst);
+  if (to == NULL) return 1;
+  memmove(to + a, s + b, (size_t)n);
+  mrbbc_int_new(ret, (long long)n);
+  return 1;
+}
+
+/* Where byte `at` of a section is in the merged one (StringPlaces#merged_at): `places` are the section's words from
+ * nfld_strs_add or nfld_strs_find, and `news` those that nfld_strs_add gave for the strings its thread's own table had (a
+ * word of STRS_NEW and a number is the place of that one of them). The string is the last that starts at `at` or before. */
+int nfcx_modfn_nfld_strs_place(MV *ret, MV *places, MV *news, MV *at) {
+  const char *s, *m;
+  long size, more;
+  int64_t a;
+  size_t count, i;
+  uint32_t from, to, next;
+  if (!mrbbc_str_view(places, &s, &size) || !mrbbc_str_view(news, &m, &more) || !mrbbc_int_read(at, &a)) return 0;
+  if (size < 16 || a < 0) return 0;
+  memcpy(&from, s, 4);
+  count = from;
+  if (count == 0 || 8 + 8 * count > (size_t)size) return 0;
+  i = count - 1;
+  if (8 + 8 * count + 4 * ((size_t)a >> 5) + 4 <= (size_t)size) {
+    memcpy(&from, s + 8 + 8 * count + 4 * ((size_t)a >> 5), 4);
+    if (from >= count) return 0;
+    for (i = from; i + 1 < count; i++) {
+      memcpy(&next, s + 8 + 8 * (i + 1), 4);
+      if ((int64_t)next > a) break;
+    }
+  }
+  memcpy(&from, s + 8 + 8 * i, 4);
+  memcpy(&to, s + 8 + 8 * i + 4, 4);
+  if (to >= STRS_NEW) {
+    const size_t k = (size_t)(to - STRS_NEW);
+    if (more < 16 || 16 + 8 * k > (size_t)more) return 0;
+    memcpy(&to, m + 8 + 8 * k + 4, 4);
+  }
+  mrbbc_int_new(ret, (long long)to + a - (long long)from);
   return 1;
 }

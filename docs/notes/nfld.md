@@ -45,6 +45,11 @@ threads, iostreams, thread-local variables, IFUNCs, `dlopen`.
   An x86-64 relocation's three words are read from the table where they are (`relocate_words`; WORD_LOAD), not from an
   Array of a piece's words: the same link went from 224 to 206 ms and a large one without debug information from 122 to 108.
   CRuby keeps the Array (`IN_PLACE`), which is quicker there.
+- Reading: an object's section headers, symbol table and COMDAT groups, and a shared library's symbols, are read where
+  they are in the file too (`SYMBOLS_IN_PLACE`), not unpacked into Arrays: a C++ object with debug information has more
+  sections than symbols, and most of its groups are dropped. A library's default definitions wait in `@exports` only
+  (`wanted?`). The read of a 46-object debug link went from 33 to 27 ms. RISC-V objects keep the Array of symbols, as
+  their relocations name nearly every symbol and relaxation changes the table. CRuby keeps the Arrays.
 - Thin archives, and debug sections compressed with zlib or zstd (`Nfld::Inflate`, `Nfld::Zstd` in `scripts/nfld-zstd.rb`, as
   mrbbc's runtime has neither library). Matches of the zstd text are copied in slices below 128 bytes: the runtime shares a longer
   slice of a String, and appending to the String then copies all of it, which made one link take a second more.
@@ -373,6 +378,21 @@ Memory that the processes share (`Klass.shared` of `mrbbc-packed-struct.md`) doe
 wrote the relocations worth a look (89 000) into such an array, for the first process to act on in order, took 18 to 22 ms
 where one process takes 12 to 13: the children alone took 14 to 16. As the slices' queue it could save about 1.4 µs a slice.
 
+**The output file is mapped.** The compiled linker maps the output for writing (`Linker#map_output`, `NfldCodec.out_map`,
+the runtime's `mrbbc_str_map_file`): a String whose bytes are the file's, which cannot grow and of which no view is made. A
+slice's sections are copied there (`NfldCodec.out_copy`) and relocated in place, by whichever process takes the slice, in
+place of a String of the slice that is then written: one copy of the output less. The String ends with a page, so that the
+byte after it is not the file's; the file is cut to its length afterwards (`NfldCodec.out_cut`). Not under CRuby, for a
+machine whose relocation moves bytes (RISC-V) or patches (AArch64), with compressed debug sections (the file is written
+twice), `--oformat=binary`, or `--no-mmap-output-file`; the bytes are the same either way (`tests/nfld/mold-options.sh`).
+Debug link 103 to 99 ms, PIE 75 to 68 ms; in plain C the same change is 22 to 17.5 ms for 64 MB by four processes, and a
+mapping without `posix_fallocate` is slower than `pwrite`.
+
+**No libuv loop in the writers.** `mrbbc_uv_fork` renewed libuv's default loop in every child, which made one in a
+process that had none. libuv 1.45 to 1.48 start an io_uring with a polling kernel thread per loop (`iou-sqp-PID` in a
+profile, 4% of a debug link's samples), so each writer took a processor from another. A child now renews the loop only
+when the process has asked for it (`uv_the_loop`): debug link 126 to 113 ms, PIE 92 to 80 ms.
+
 ## Threads
 
 On Linux the native build has the runtime's worker threads (`threads: true` in scripts/nfcxx-mrbbc.rb, `docs/notes/mrbbc-thread-ractor.md`):
@@ -416,6 +436,11 @@ A megabyte of mergeable strings or more (a debug link's `.debug_str`) is merged 
   finds its string reads one slot and compares the bytes once.
 - The threads only read the table and list what it lacks in a table of their own, as `new_strings` does with a Hash; the
   first thread then takes those lists in the order of the runs.
+- What a call gives for a section is what a place is looked up in (`NfldCodec.strs_place`, `StringPlaces#merged_at`): each
+  string's start beside its place, and for each 32 bytes of the section its last string. Before, a call gave the places
+  alone, and each process that writes read its sections again to find the starts and kept them in Arrays; the lookup
+  and that were a tenth of the debug link's processor time (357 ms to 319 ms, the write 104 ms to 85 ms and 109 ms to
+  93 ms in two sets of 25 alternating runs; the merge is 2 ms to 4 ms slower for the larger words).
 - The debug link of "Speed": the merge 42 ms to 19 ms, the link 162 ms to 143 ms, processor time 391 ms to 345 ms (15
   alternating runs). With `--threads=1` the merge is 25 ms.
 

@@ -2282,6 +2282,25 @@ which are lowered as anywhere, so an error is the calls' own. The rule holds whe
 (`ary_operand_core`: no method of these names on a core class, no alias, `define_method` or name made at run time that could be one;
 never in module mode); another class may have its own `bytesplice`, as only a String is stored into. Not in size builds.
 
+**The store at the call of a method that is only the store** (WORD_STORE_CALL, `word_store_callee`). A method of three parameters
+whose body is one WORD_STORE of them, `def put32(out, at, v) = out.bytesplice(at, 4, [v].pack("V"))`, is what a program writes
+once and calls from every loop. A self call that is bound direct to such a method copies the String, the place, the length and
+the value to four slots and asks `mrbbc_str_store` first; when it stored, the call's value is the String and no call is made
+(no frame, no arguments' vector). When it did not, the call is made as anywhere, so every error is the method's own. The
+arguments are read from the frame, so a site with one held unboxed is left. It is part of CALL_INLINE (`--no-inline-calls`
+turns it off) and rests on the same proof as any direct-bound self call, plus WORD_STORE's `ary_operand_core`.
+`tests/mrbbc/lower/word_store_call.rb` has the store, each case that takes the call, a subclass with a put of its own and a
+method that is more than the store. It reaches scripts/nfld.rb's `put32` and `put64` through REOPEN_FIRST_BODY, below.
+
+**A reopened class's opening body** (REOPEN_FIRST_BODY, `scan_reopen_order`, `g_reopen_first_defs`). A class that code reopens
+after something ran (`g_reopened_after_call`) binds a self call direct only to a method its first body is known to define. That
+was a def before the body ran anything; a class body that makes a constant first (`DIRS = %w[...].freeze`) lost every method
+after it, and with them every direct self call of the class (scripts/nfld.rb's `Nfld::Linker`, which a dozen files reopen: 628
+sends). Now a def anywhere in the body that opens the class counts, outside a loop and a branch: every later body runs after
+it, so the class is to that method what a class with one body is. A later body's def of the name is a second def (`def_at`
+refuses), a def only in a later body stays on the lookup (`direct_reopen_order.rb`), and so does a def under a condition.
+`tests/mrbbc/lower/reopen_first_body.rb` has each. It rests on `--no-direct-static-sends` as the bindings it feeds do.
+
 **A packed Integer read in place** (WORD_LOAD, `word_load`, `emit_str_word`). In `s.byteslice(at, 4).unpack1("V")` the `byteslice`, the STRING
 and the `unpack1` are three instructions in a row whose temporaries nothing else sees. Before the `byteslice`, the code reads the
 little-endian word (`v`: 2 bytes; `V`, `L<`, `l<`: 4; `Q<`, `q<`: 8) where it is and goes past the `unpack1`: neither the piece nor the
