@@ -278,3 +278,23 @@ void m(bool jump_if, bool nb, S* s) {
 REAL_EOF
 real_case modernize-use-bool-literals "$TMP/real/bool_literal_numbers.cc" \
   "3:19 6:12 6:22 6:30 6:43 6:48 6:54"
+
+echo "=== real: signed_bitwise_member ==="
+cat > "$TMP/real/signed_bitwise_member.cc" <<'REAL_EOF'
+enum { FF_A = 1 };
+struct P { int ctx;
+  void f(bool w) {
+    if (ctx & FF_A) {}
+    if (w && (ctx & FF_A)) {}
+    int a = ctx & FF_A;
+  }
+  void g(bool w);
+};
+void P::g(bool w) {
+    if (ctx & FF_A) {}
+    if (w && (ctx & FF_A)) {}
+}
+void q(int ctx, bool w) { if (w && (ctx & FF_A)) {} bool b = ctx & FF_A; }
+REAL_EOF
+real_case bugprone-signed-bitwise "$TMP/real/signed_bitwise_member.cc" \
+  "4:9 5:15 6:13 11:9 12:15 14:37 14:62"
