@@ -84,6 +84,9 @@ struct image {
   // of a DSP's image: for each kernel the number of pointers in its loop body and their offsets (what the build read from the
   // device code), or null where it found nothing and the host's own guess serves (add_words)
   const int *const *words;
+  // and for each kernel what else the build read: in the low byte the step in bytes of the addresses that the kernel reads from
+  // memory (8, or less where a packed struct holds one; 0: it makes addresses from numbers), 0x100: it stores addresses
+  const int *flags;
 };
 inline image *images = nullptr;
 struct image_registrar {
@@ -100,11 +103,11 @@ int load_image(void **lib, const void *image, void *, void *, unsigned, void *, 
 int get_kernel(void **kernel, void *lib, const char *name) __asm__("cudaLibraryGetKernel");
 // Host memory that a DSP has a copy of at the same address (null where the kernels read the host's memory themselves), and a
 // launch of `blocks` blocks of one thread with the body f: 0, or 1 when the loop is the host's (no DSP, or f points to host
-// memory that the DSP has no copy of). `words` are the offsets in f of what may be a pointer.
+// memory that the DSP has no copy of). `words` are the offsets in f of what may be a pointer; `flags` are the image's.
 void *mirror_alloc(std::size_t bytes) __asm__("nfcxx_cpu_mirror_alloc");
 int mirror_free(void *p) __asm__("nfcxx_cpu_mirror_free");
-int mirror_launch(const void *kernel, unsigned blocks, void *f, std::size_t size, std::size_t n, const unsigned *words, std::size_t count)
-    __asm__("nfcxx_cpu_mirror_launch");
+int mirror_launch(const void *kernel, unsigned blocks, void *f, std::size_t size, std::size_t n, const unsigned *words, std::size_t count,
+                  unsigned flags) __asm__("nfcxx_cpu_mirror_launch2");
 }
 
 inline bool trace() {
@@ -193,8 +196,9 @@ template <class F> inline bool launch_gpu(F f, std::size_t n, std::size_t pieces
         return w;
       }();
       const int *known = e->im->words ? e->im->words[e->index] : nullptr;
-      const int st = known ? rt::mirror_launch(e->kernel, (unsigned)pieces, &f, sizeof f, n, reinterpret_cast<const unsigned *>(known + 1), (std::size_t)known[0])
-                           : rt::mirror_launch(e->kernel, (unsigned)pieces, &f, sizeof f, n, words.data(), words.size());
+      const unsigned flags = e->im->flags ? (unsigned)e->im->flags[e->index] : 8u | 0x100u;
+      const int st = known ? rt::mirror_launch(e->kernel, (unsigned)pieces, &f, sizeof f, n, reinterpret_cast<const unsigned *>(known + 1), (std::size_t)known[0], flags)
+                           : rt::mirror_launch(e->kernel, (unsigned)pieces, &f, sizeof f, n, words.data(), words.size(), flags);
       if (st == 0) {
         if (rt::trace()) std::fprintf(stderr, "nfcxx stdpar: device, %zu indices\n", n);
         return true;

@@ -112,6 +112,8 @@ string float_text(const string &text, const Ty &t) {
 
 struct Agg { ll size = 0, align = 1; };
 enum Space { Global, Shared, Const };
+string c_string(const string &s);
+const ll kVlaBytes = 32768;   // of a function's variable-length arrays
 struct Data { Space sp = Global; ll off = 0, size = 0, align = 1; string var; };
 // half: 0, or the number of halves the value has (1 or 2) when it has their floats beside it (var_l, var_h)
 struct Slot { ll size = 0, align = 1; string var; ll cell = 0; std::vector<char> own, half; };   // cell: the bytes of one; own, half: of each cell
@@ -138,6 +140,7 @@ struct Module {
   bool split = false;       // a file for each kernel: the kernels and the variables are symbols of the module then
   string gname = "nfc_globals";   // the C name of the variables in global memory
   std::set<string> known;   // the nfc_ functions of the header ("" when it was not read)
+  std::map<string, string> strings;   // the text of the string constants (a printf's format)
 };
 
 struct Fn {
@@ -243,6 +246,8 @@ struct Fn {
     if (m.half_floats) halves();
     frame = 64 + 8 * static_cast<ll>(regs.size());
     for (const auto &s : slots) frame += (s.second.size + 15) / 16 * 16;
+    if (callees.count("__vla_alloc")) frame += kVlaBytes;
+    if (callees.count("printf")) frame += 16384;   // (the C library's formatting, on the thread's stack)
   }
   void add_slot(const string &n, Slot s) {
     s.var = "s" + num(static_cast<ll>(slot_order.size()));
@@ -279,7 +284,10 @@ struct Fn {
       const string &t = at(x, 1).text;
       if (t.find("mma.sync") != string::npos || t.find("vote.sync") != string::npos) sync = true;
     }
-    for (const Node &c : x.items) scan(c);
+    for (const Node &c : x.items) {
+      if (is_sym(c, '&')) callees.insert(c.text);   // also a function whose address is taken: a call through it may reach it
+      scan(c);
+    }
   }
 
   // ---------------------------------------------------------------- halves
@@ -545,7 +553,11 @@ struct Fn {
       if (d.sp == Const) return {"(u8 *)" + d.var, kPtr};
       return {"(" + m.gname + " + " + num(d.off) + ")", kPtr};
     }
-    if (is_sym(x, '&')) throw Refused("the address of function " + x.text);
+    if (is_sym(x, '&')) {
+      auto it = m.fns.find(x.text);
+      if (it == m.fns.end() || it->second->kernel) throw Refused("the address of function " + x.text);
+      return {"(u8 *)" + it->second->cname, kPtr};
+    }
     const string &h = head_of(x);
     if (h == "const") {
       const Ty t = parse_type(&at(x, 1));
@@ -705,10 +717,41 @@ struct Fn {
     if (!m.known.empty() && !m.known.count("nfc_" + n.substr(8))) throw Refused("device function " + n);
   }
   Val call(const Node &x, const Ty *ty) {
-    if (!is_sym(at(x, 2), '&')) throw Refused("indirect call");
-    const string &n = at(x, 2).text;
     std::vector<const Node *> a;
     for (size_t i = 3; i < x.items.size(); i++) a.push_back(&x.items[i]);
+    if (!is_sym(at(x, 2), '&')) {
+      // through a pointer: to a function of this module (the only addresses there are), with the arguments' types as its parameters'
+      const Node &rt = at(x, 1);
+      const bool none = rt.kind == Node::Atom && rt.text == "void";
+      const Ty r = none ? kU32 : parse_type(&rt);
+      string type = (none ? string("void") : cty(r)) + " (*)(nfc_thr *", list = "T";
+      for (const Node *v : a) {
+        if (v->kind == Node::List && (head_of(*v) == "byval" || head_of(*v) == "sret" || head_of(*v) == "variadic")) throw Refused("call through a pointer with a " + head_of(*v) + " argument");
+        const Val o = operand(*v);
+        type += ", " + cty(o.ty);
+        list += ", " + o.e;
+      }
+      const string e = "((" + type + "))" + pval(at(x, 2)) + ")(" + list + ")";
+      if (none) { line(e + ";"); return {"", kU32}; }
+      const string t = temp(cty(r));
+      line(t + " = " + e + ";");
+      return {t, r};
+    }
+    const string &n = at(x, 2).text;
+    if (n == "printf") return print(a);
+    // a variable-length array: on the thread's stack until the function returns, kVlaBytes of them at most (a thread that
+    // waits for others has a stack of the size that its kernel's frames need)
+    if (n == "__vla_dealloc") return {"", kU32};
+    if (n == "__vla_alloc") {
+      if (a.size() != 2) throw Refused(n + " with " + num(static_cast<ll>(a.size())) + " arguments");
+      if (std::find(decls.begin(), decls.end(), "size_t nfc_vla = 0;") == decls.end()) decls.push_back("size_t nfc_vla = 0;");
+      const string t = temp("size_t");
+      line(t + " = ((size_t)(" + operand(*a[1]).e + ") + 15) & ~(size_t)15;");
+      line("if (" + t + " > " + num(kVlaBytes) + " - nfc_vla) __builtin_trap();");
+      line("nfc_vla += " + t + ";");
+      line("*(u8 **)" + pval(*a[0]) + " = (u8 *)__builtin_alloca(" + t + ");");
+      return {"", kU32};
+    }
     if (n.compare(0, 8, "__nfcxx_") == 0) return builtin(n, a, ty);
     if (n == "memset" || n == "memcpy" || n == "memmove") {
       if (a.size() != 3) throw Refused(n + " with " + num(static_cast<ll>(a.size())) + " arguments");
@@ -731,6 +774,58 @@ struct Fn {
     const string r = temp(cty(*f.ret));
     line(r + " = " + e + ";");
     return {r, *f.ret};
+  }
+  // printf: the C library's on this processor; a DSP keeps the text for the launch's answer (nfc_rt_printf, kernel_rt.c). The
+  // format is a constant, as a GPU's has to be; each conversion gets the length of its argument's type, whatever the format
+  // says (a long is 8 bytes in the source and 4 on a DSP).
+  Val print(const std::vector<const Node *> &a) {
+    size_t i = 0;
+    if (i < a.size() && a[i]->kind == Node::List && head_of(*a[i]) == "variadic") i++;
+    if (i >= a.size() || !is_sym(*a[i], '@') || !m.strings.count(a[i]->text)) throw Refused("printf format must be a string constant");
+    const string &f = m.strings[a[i++]->text];
+    auto arg = [&]() {
+      if (i >= a.size()) throw Refused("printf with fewer arguments than its format has conversions");
+      return operand(*a[i++]);
+    };
+    string fmt, list;
+    for (size_t p = 0; p < f.size() && f[p]; p++) {
+      if (f[p] != '%') { fmt += f[p]; continue; }
+      size_t q = p + 1;
+      if (q < f.size() && f[q] == '%') { fmt += "%%"; p = q; continue; }
+      string spec = "%";
+      while (q < f.size() && f[q] && std::strchr("-+ #0", f[q])) spec += f[q++];
+      for (int part = 0; part < 2; part++) {   // the width, and after a point the precision
+        if (part == 1) {
+          if (q >= f.size() || f[q] != '.') break;
+          spec += f[q++];
+        }
+        if (q < f.size() && f[q] == '*') { spec += f[q++]; list += ", (int)(" + conv(arg(), kS32) + ")"; }
+        else while (q < f.size() && isdigit(static_cast<unsigned char>(f[q]))) spec += f[q++];
+      }
+      while (q < f.size() && f[q] && std::strchr("hlLqjzt", f[q])) q++;
+      const char c = q < f.size() ? f[q] : 0;
+      if (!c) throw Refused("printf format that ends in a conversion");
+      const Val v = arg();
+      if (std::strchr("diouxXc", c)) {
+        if (is_ptr(v.ty) || is_float(v.ty)) throw Refused(string("printf %") + c + " of a " + cty(v.ty));
+        const bool wide = size_of(v.ty) == 8 && c != 'c', sg = c == 'd' || c == 'i' || c == 'c';
+        spec += wide ? "ll" : "";
+        list += string(", (") + (wide ? (sg ? "long long" : "unsigned long long") : sg ? "int" : "unsigned") + ")(" + v.e + ")";
+      } else if (std::strchr("fFeEgGaA", c)) {
+        if (!is_float(v.ty)) throw Refused(string("printf %") + c + " of a " + cty(v.ty));
+        list += ", (double)(" + v.e + ")";
+      } else if (c == 's' || c == 'p') {
+        if (!is_ptr(v.ty)) throw Refused(string("printf %") + c + " of a " + cty(v.ty));
+        list += ", (void *)(" + v.e + ")";
+      } else {
+        throw Refused(string("printf conversion %") + c);
+      }
+      fmt += spec + c;
+      p = q;
+    }
+    const string t = temp("i32");
+    line(t + " = nfc_rt_printf(T, " + c_string(fmt) + list + ");");
+    return {t, kS32};
   }
   Val builtin(const string &n, const std::vector<const Node *> &a, const Ty *ty) {
     const string b = n.substr(8);
@@ -1270,6 +1365,7 @@ int run(const Input &in) {
       d.size = static_cast<ll>(at(c, 1).text.size()) + 1;
       tables << "static const u8 " << d.var << "[] = " << c_string(at(c, 1).text) << ";\n";
       m.data[at(f, 1).text] = d;
+      m.strings[at(f, 1).text] = at(c, 1).text;
       continue;
     }
     if (h != "global" || (!live.count(at(f, 1).text) && !in.vars.count(at(f, 1).text))) continue;

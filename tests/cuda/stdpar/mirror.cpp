@@ -5,10 +5,18 @@
 #include <cstdint>
 #include <cstdio>
 #include <execution>
+#include <fstream>
 #include <numeric>
+#include <string>
+#include <unistd.h>
 #include <vector>
 
-int main() {
+#pragma pack(push, 4)
+struct Row { int id; const int *p; };   // 12 bytes, the pointer at offset 4
+#pragma pack(pop)
+struct Node { Node *next; int v; };
+
+int main(int, char **argv) {
   const size_t n = 200000;
   int wrong = 0;
   std::vector<int> a(n), b(n), c(n);
@@ -70,6 +78,72 @@ int main() {
     std::for_each_n(par, out, n, [scale, ap, add, out](float &v) { v = scale * (float)ap[&v - out] + add; });
     for (size_t i = 0; i < n; i += 997) wrong += out[i] != 0.5f * (float)a[i] + 3;
     delete[] out;
+  }
+
+  // pointers that are not at a multiple of 8 bytes: to small objects of the host (the host's loop), then into device-readable memory
+  {
+    std::vector<Row> packed(n);
+    std::vector<int> sum(n);
+    for (size_t i = 0; i < n; i++) packed[i] = {(int)i, small[i % 8].data() + i % 16};
+    std::transform(par, packed.begin(), packed.end(), sum.begin(), [](const Row &r) { return *r.p + r.id; });
+    for (size_t i = 0; i < n; i += 997) wrong += sum[i] != 100 * (int)(i % 8) + (int)i;
+    for (size_t i = 0; i < n; i++) packed[i].p = &b[i];
+    std::transform(par, packed.begin(), packed.end(), sum.begin(), [](const Row &r) { return *r.p + r.id; });
+    for (size_t i = 0; i < n; i += 997) wrong += sum[i] != 4 * (int)i;
+
+    // a pointer that the loop makes from a number: the host's loop on a DSP
+    std::vector<uintptr_t> number(n);
+    for (size_t i = 0; i < n; i++) number[i] = (uintptr_t)(small[i % 8].data() + i % 16);
+    std::transform(par, number.begin(), number.end(), sum.begin(), [](uintptr_t x) { return *(const int *)x + 5; });
+    for (size_t i = 0; i < n; i += 997) wrong += sum[i] != 100 * (int)(i % 8) + 5;
+
+    // pointers that a loop stored, to memory that the host then fills with pointers to its small objects
+    std::vector<Node> from(n), to(n);
+    Node *fp = from.data(), *tp = to.data();
+    std::for_each(par, from.begin(), from.end(), [fp, tp](Node &x) { x.next = tp + (&x - fp); x.v = 1; });
+    Node last[4] = {{nullptr, 7}, {nullptr, 8}, {nullptr, 9}, {nullptr, 10}};
+    for (size_t i = 0; i < n; i++) to[i] = {&last[i % 4], (int)i};
+    std::transform(par, from.begin(), from.end(), sum.begin(), [](const Node &x) { return x.next->next->v + x.next->v; });
+    for (size_t i = 0; i < n; i += 997) wrong += sum[i] != 7 + (int)(i % 4) + (int)i;
+  }
+
+  // system calls on memory that a launch left with the device: the C library's, a stream's and the calls themselves
+  {
+    const std::string path = std::string(argv[0]) + ".bin";
+    const size_t bytes = n * sizeof(int);
+    std::vector<int> x(n), y(n), z(3 * n);
+    for (size_t i = 0; i < n; i++) x[i] = (int)i;
+    std::transform(par, x.begin(), x.end(), y.begin(), [](int v) { return v * 3; });
+    FILE *f = std::fopen(path.c_str(), "wb");
+    wrong += !f || std::fwrite(y.data(), sizeof(int), n, f) != n;
+    if (f) std::fclose(f);
+    std::transform(par, x.begin(), x.end(), y.begin(), [](int v) { return v * 5; });
+    {
+      std::ofstream o(path, std::ios::binary | std::ios::app);
+      o.write((const char *)y.data(), (std::streamsize)bytes);
+      wrong += !o;
+    }
+    std::transform(par, x.begin(), x.end(), y.begin(), [](int v) { return v * 7; });
+    if ((f = std::fopen(path.c_str(), "ab"))) {
+      wrong += write(fileno(f), y.data(), bytes) != (ssize_t)bytes;
+      std::fclose(f);
+    }
+    std::fill(par, z.begin(), z.end(), -1);
+    if ((f = std::fopen(path.c_str(), "rb"))) {
+      wrong += std::fread(z.data(), sizeof(int), n, f) != n;
+      wrong += pread(fileno(f), z.data() + 2 * n, bytes, (off_t)(2 * bytes)) != (ssize_t)bytes;
+      std::fclose(f);
+    }
+    {
+      std::ifstream in(path, std::ios::binary);
+      in.seekg((std::streamoff)bytes);
+      in.read((char *)(z.data() + n), (std::streamsize)bytes);
+      wrong += !in;
+    }
+    for (size_t i = 0; i < n; i += 997) wrong += z[i] != (int)i * 3 || z[n + i] != (int)i * 5 || z[2 * n + i] != (int)i * 7;
+    std::transform(par, z.begin(), z.begin() + n, y.begin(), [](int v) { return v + 1; });   // the device reads what the calls read
+    for (size_t i = 0; i < n; i += 997) wrong += y[i] != (int)i * 3 + 1;
+    std::remove(path.c_str());
   }
 
   // memory that is freed and allocated again

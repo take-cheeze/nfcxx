@@ -54,7 +54,7 @@ build_own() {   # NAME
   echo "ok   $1.cu builds"
 }
 "${CC:-cc}" -O2 -fno-math-errno -I"$root/lib/cuda/cpu" "$root/tests/cuda/cpu/rounding.c" -o "$out/rounding_c" -lm || { echo "FAIL rounding.c"; exit 1; }
-build target & build_own warp & build_own rounding & build_native cub "$root/lib/cuda/cub/device.cu" & build fmad NFCXX_CUDA_FMAD=0 & build_native native & build_native lanes "$out/lanes_expect.o" &
+build target & build_own warp & build_own rounding & build_own language & build_native cub "$root/lib/cuda/cub/device.cu" & build fmad NFCXX_CUDA_FMAD=0 & build_native native & build_native lanes "$out/lanes_expect.o" &
 build_halves floats NFCXX_UNUSED=1 & build_halves soft NFCXX_CPU_NATIVE_HALF=0 & build_halves bits NFCXX_CPU_HALF_FLOATS=0 NFCXX_CPU_NATIVE_HALF=0 & wait
 for t in target fmad; do
   [ -x "$out/$t" ] || { rc=1; continue; }
@@ -86,6 +86,17 @@ else
   rc=1
 fi
 run "rounding.c: floor, ceil, trunc and rint without the library are the library's" "$out/rounding_c"
+# What a processor's kernels may use beyond a GPU's (language.cu): printf, calls through pointers, variable-length arrays, bit-fields.
+want_language=$'thread 0 value 1.50 big 5000000000   str|7   |x 100%\nthread 1 value 1.50 big 5000000001   str|7   |x 100%\nthread 2 value 1.50 big 5000000002   str|7   |x 100%\nlanguage: 0 wrong'
+if [ -x "$out/language" ]; then
+  for threads in 1 4; do
+    got=$(NFCXX_CPU_THREADS=$threads timeout 120 "$out/language" 2>&1)
+    [ "$got" = "$want_language" ] && echo "ok   language.cu: printf, function pointers, variable-length arrays and bit-fields on $threads threads" ||
+      { echo "$got" | tail -n 5; echo "FAIL language.cu on $threads threads"; rc=1; }
+  done
+else
+  rc=1
+fi
 if [ -x "$out/rounding" ]; then
   run "rounding.cu: floors, a sum rounded down and e4m3 are the host's" "$out/rounding"
 else
@@ -132,7 +143,7 @@ fi
 # the host and the device see of each other's writes. Loops must have run on this processor, and with NFCXX_STDPAR=0 all on the host.
 sp=$root/tests/cuda/stdpar
 # (exec.cpp: the same through stdexec's bulk on nfcxx_stdexec::device_scheduler, with NFCXX_STDEXEC_INCLUDE=stdexec's include directory)
-tests="algo mirror"
+tests="algo mirror math"
 [ -n "${NFCXX_STDEXEC_INCLUDE:-}" ] && tests="$tests exec" || echo "SKIP: stdpar exec.cpp: needs NFCXX_STDEXEC_INCLUDE"
 for t in $tests; do
   "$root/scripts/stdpar-build.rb" --target=cpu $([ $t = exec ] && echo "-std=c++20 -I$NFCXX_STDEXEC_INCLUDE") "$sp/$t.cpp" -o "$out/stdpar_$t" > "$out/log.stdpar_$t" 2>&1 &

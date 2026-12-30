@@ -263,7 +263,11 @@ What the DSP's time was after the renders, and what became of it (the 30 steps, 
 - The blocks of a launch do not run at the same time on one worker, so an algorithm that waits for another block hangs, and
   `cudaLaunchCooperativeKernel` returns `cudaErrorNotSupported`, as on Vulkan.
 - A thread that waits for another one without a barrier or an operation of the warp (a loop on a word in shared memory) never ends.
-- Not supported: `printf` in a kernel, function pointers, bit-fields, variable-length arrays, and inline PTX other than the Vulkan target's.
+- Beyond a GPU's device code: `printf` in a kernel (the C library's; a DSP keeps the text in a ring of 64 KiB, and the host
+  prints a launch's part when its answer comes; the format is a string constant, and each conversion takes the length of its
+  argument's type), calls through pointers to functions of the module (no struct arguments), variable-length arrays (on the
+  thread's stack until the function returns, 32 KiB a function, a trap beyond), bit-fields.
+- Not supported: virtual calls and tables of function pointers in data, and inline PTX other than the Vulkan target's.
 - An `hfma` of three halves is rounded twice where its exact value needs more than a float's 24 bits.
 
 ## Tests
@@ -279,3 +283,5 @@ leave while the rest go on, and a last warp of 16 lanes, on one thread and on fo
 (every 251st float in the suite; `half_round 1` does all 2^32). `tests/cuda/cpu/rounding.c` does the same for `floorf`, `ceilf`,
 `truncf` and `rintf` against the library (`rounding all`: every float), and `tests/cuda/cpu/rounding.cu` runs them, `__fmaf_rd`
 and the e4m3 pairs in a kernel against the host's (its `fmaf` in the mode that rounds down), on the DSP too.
+`tests/cuda/cpu/language.cu` has a kernel for each of `printf`, calls through pointers, variable-length arrays (with a barrier,
+so on the threads' own stacks) and bit-fields; the suites compare the printed text.

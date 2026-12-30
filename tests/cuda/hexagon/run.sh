@@ -51,7 +51,7 @@ build_own() {   # NAME
   fi
   echo "ok   $1.cu builds"
 }
-build target & build_own warp & build_own rounding & build_native cub "$root/lib/cuda/cub/device.cu" & build fmad NFCXX_CUDA_FMAD=0 & build_native native & build_native lanes "$out/lanes_expect.o" &
+build target & build_own warp & build_own rounding & build_own language & build_native cub "$root/lib/cuda/cub/device.cu" & build fmad NFCXX_CUDA_FMAD=0 & build_native native & build_native lanes "$out/lanes_expect.o" &
 build_halves floats NFCXX_UNUSED=1 & build_halves bits NFCXX_CPU_HALF_FLOATS=0 & wait
 [ -x "$out/target" ] && [ -x "$out/fmad" ] && [ -x "$out/native" ] && [ -x "$out/lanes" ] && [ -x "$out/halves-floats" ] && [ -x "$out/halves-bits" ] && [ -x "$out/warp" ] && [ -x "$out/rounding" ] && [ -x "$out/cub" ] || exit 1
 [ -n "${NFCXX_HEXAGON_WORKER:-}" ] || { echo "SKIP: cuda hexagon: no NFCXX_HEXAGON_WORKER for the runs"; exit 0; }
@@ -73,6 +73,18 @@ for threads in 1 4; do
 done
 for threads in 1 4; do run "warp.cu: every thread's values are the host's on $threads threads of the DSP" env NFCXX_HEXAGON_THREADS=$threads "$out/warp"; done
 for threads in 1 4; do run "rounding.cu: floors, a sum rounded down and e4m3 are the host's on $threads threads of the DSP" env NFCXX_HEXAGON_THREADS=$threads "$out/rounding"; done
+# What a processor's kernels may use beyond a GPU's (tests/cuda/cpu/language.cu): printf (the DSP's text comes back with the
+# launch's answer), calls through pointers, variable-length arrays, bit-fields.
+want_language=$'thread 0 value 1.50 big 5000000000   str|7   |x 100%\nthread 1 value 1.50 big 5000000001   str|7   |x 100%\nthread 2 value 1.50 big 5000000002   str|7   |x 100%\nlanguage: 0 wrong'
+if [ -x "$out/language" ]; then
+  for threads in 1 4; do
+    got=$(NFCXX_HEXAGON_THREADS=$threads timeout 120 "$out/language" 2>&1)
+    [ "$got" = "$want_language" ] && echo "ok   language.cu: printf, function pointers, variable-length arrays and bit-fields on $threads threads of the DSP" ||
+      { echo "$got" | tail -n 5; echo "FAIL language.cu on $threads threads of the DSP"; rc=1; }
+  done
+else
+  echo "FAIL language.cu does not build for hexagon"; rc=1
+fi
 run "cub.cu: sort, sums and selection are the host's, compiled, on the DSP" "$out/cub"
 for threads in 1 4; do   # written by hand (lib/cuda/cpu/native/cub.c): the report has to name all eight kernels
   got=$(NFCXX_HEXAGON_THREADS=$threads NFCXX_CPU_TRACE=1 NFCXX_CUDA_NATIVE="$out/cub.o" timeout 120 "$out/cub" 2>&1); s=$?
@@ -88,7 +100,7 @@ run "lanes.cu: the DSP's vector operations are the host's" env NFCXX_CUDA_NATIVE
 # the host and the device see of each other's writes. Loops must have run on the DSP, and with NFCXX_STDPAR=0 all on the host.
 sp=$root/tests/cuda/stdpar
 # (exec.cpp: the same through stdexec's bulk on nfcxx_stdexec::device_scheduler, with NFCXX_STDEXEC_INCLUDE=stdexec's include directory)
-tests="algo mirror"
+tests="algo mirror math"
 [ -n "${NFCXX_STDEXEC_INCLUDE:-}" ] && tests="$tests exec" || echo "SKIP: stdpar exec.cpp: needs NFCXX_STDEXEC_INCLUDE"
 for t in $tests; do
   "$root/scripts/stdpar-build.rb" --target=hexagon $([ $t = exec ] && echo "-std=c++20 -I$NFCXX_STDEXEC_INCLUDE") "$sp/$t.cpp" -o "$out/stdpar_$t" > "$out/log.stdpar_$t" 2>&1 &

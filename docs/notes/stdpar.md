@@ -38,7 +38,10 @@ where the plain build refuses it. A link gets `-ldl`. Only objects that launch s
 - A loop that names a host variable directly (a global, or a static local) is refused at build time, unless the variable is a
   constant with its value in the program. The kernel would have its own copy. Capture the value, or a pointer to it.
 - Math: `sqrt`, `fabs`, `floor`, `ceil`, `trunc`, `rint`, `fma`, `fmin`, `fmax` in double and float. Anything else the C library
-  provides (`exp`, `log`, `pow`, `sin`, ...) is refused: the device path has no double-precision version of them.
+  provides (`exp`, `log`, `pow`, `sin`, ...) is refused on a GPU: the device path has no double-precision version of them. A
+  processor and a DSP have the library's (`CPU_MATH` in `scripts/stdpar-build.rb`: exponentials, logarithms, powers, the
+  trigonometric and hyperbolic functions and their inverses, `cbrt`, `hypot`, `fmod`, `erf`, `round`, `copysign`, in both
+  precisions), whose last bits may differ from the host's.
 - No virtual calls or calls through pointers to host functions, no allocation, no exceptions (they are stripped from the
   kernel), no I/O other than `printf`.
 - A reduction is combined block by block in shared memory, so the host adds at most 64 partial results. `reduce` and
@@ -72,17 +75,26 @@ program is linked with. Every object of a program is built for one target.
 - Pointers kept in copied memory are followed: before host memory is sent, its words are looked through for addresses of other
   copied memory and of host memory without a copy, and a loop whose body leads to the latter runs on the host. So does every
   loop without a worker.
+- What a kernel does with addresses is read from its code after the passes (`kernel_address_flags`). The step of the words that
+  are looked at is 8 bytes, or less where the kernel's code has a struct with a pointer at another offset or of another size
+  (a packed struct). A kernel that makes an address from a number (a cast of an integer) runs on the host, since nothing says
+  where such an address leads. Memory that a kernel which stores addresses may have written counts as leading to all copied
+  memory until the host has its bytes again and they are looked through.
+- A system call on copied memory goes wrong where the program's own read or write would not: the kernel does not come to the
+  handler that brings the bytes back. The runtime has the C library's calls that hand memory to the kernel in front of the
+  library's own (`read`, `write`, `pread`, `pwrite`, `readv`, `writev`, `recv`, `send`, `fread`, `fwrite`, which streams end
+  in too) and does there what the fault would have done.
 - The DSP's kernels are built with its vector unit (`-mhvx -mhvx-ieee-fp -fvectorize`; `NFCXX_STDPAR_HVX=0`: without). Its
   compiler vectorizes integer loops by itself. Its cost model never takes a float loop, so the build gives the innermost loops
   that work on floats a hint with a float's 32 lanes (`hint_float_loops` in `scripts/stdpar-build.rb`). The hint also lets the
   compiler reorder a float sum that such a loop makes: a reduction's, which `std::reduce` allows, and one in a loop of the
   program's own function, whose last bits then differ from the host's. `NFCXX_STDPAR_HVX_FLOAT=0`: no hints.
 
-What is not safe on a DSP: a pointer that the kernel makes itself or reads from other than a word of copied memory at a multiple
-of 8 bytes; a system call that reads or writes copied memory directly while the DSP's copy is newer (it fails with `EFAULT`; the
-host's own reads and writes are fine); an object built for the target that is loaded after the first loop ran. A number in
-copied memory that is the address of something in this process counts as a pointer to it, and the loop runs on the host
-(`NFCXX_CPU_TRACE=2` says why a loop did).
+What is not safe on a DSP: a system call other than those above on copied memory while the DSP's copy is newer (it fails with
+`EFAULT`), or one of them while another thread launches a loop; a pointer in memory that starts at an odd address inside its
+allocation (the steps are counted from the allocation's start); an object built for the target that is loaded after the first
+loop ran. A number in copied memory that is the address of something in this process counts as a pointer to it, and the loop
+runs on the host (`NFCXX_CPU_TRACE=2` says why a loop did).
 
 Numbers, V68 cDSP of a Radxa Dragon Q8B (4 threads) against one of the board's ARM cores (`g++ -O2`), a launch over 2^20 or 2^15
 elements, kernel time on the DSP without the transfer:
@@ -116,7 +128,7 @@ board needs no Hexagon toolchain. Nothing checks that FILE belongs to the progra
 about 1 ms on top of its kernel (the worker's round trip), and a megabyte that crosses about 30 ms. That is still more than one
 of the board's ARM cores needs for the loops of the table, so the DSP frees the ARM cores but does not beat one of them there.
 
-Tests: `tests/cuda/cpu/run.sh` and `tests/cuda/hexagon/run.sh` run `tests/cuda/stdpar/algo.cpp` and `mirror.cpp` for their target.
+Tests: `tests/cuda/cpu/run.sh` and `tests/cuda/hexagon/run.sh` run `tests/cuda/stdpar/algo.cpp`, `mirror.cpp` and `math.cpp` for their target.
 
 ## stdexec
 
