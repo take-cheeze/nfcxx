@@ -19,6 +19,9 @@ struct IncludeBlock {
   };
   std::vector<Line> lines;
   size_t first = 0; /* where an include goes when there is none */
+  /* Every include the compile reaches, wherever it stands: IncludeInserter,
+     unlike HeaderIncludes, looks at all of them. */
+  std::vector<Line> every;
 
   static int priority_of(const std::string &name) {
     for (const char *p : {"\"llvm/", "\"llvm-c/", "\"clang/", "\"clang-c/"}) {
@@ -82,20 +85,61 @@ struct IncludeBlock {
           size_t q = e;
           while (q < eol && text[q] != '"' && text[q] != '<') ++q;
           const size_t close = q < eol ? text.find(text[q] == '<' ? '>' : '"', q + 1) : std::string::npos;
-          if (close < eol) {
-            Line l{text.substr(q, close + 1 - q), at, next, 0};
-            const std::string base = std::filesystem::path(l.name.substr(1, l.name.size() - 2)).stem().string();
-            const bool own = l.name[0] == '"' && (stem == base || stem == base + "_test");
-            l.priority = own ? 0 : priority_of(l.name);
-            l.tail = l.name[0] == '"' && stem.size() > base.size() &&
-                     stem.compare(stem.size() - base.size(), base.size(), base) == 0 &&
-                     (stem[stem.size() - base.size() - 1] == '-' || stem[stem.size() - base.size() - 1] == '_');
-            lines.push_back(std::move(l));
-          }
+          if (close < eol) lines.push_back(line_of(stem, text.substr(q, close + 1 - q), at, next));
         }
         began = true;
       } else if (!began) {
         first = next; /* past the file's leading comments */
+      }
+      at = next;
+    }
+    /* Those behind a condition before the code, too. */
+    later(stem, text);
+  }
+
+  static Line line_of(const std::string &stem, const std::string &name, size_t begin, size_t end) {
+    Line l{name, begin, end, 0};
+    const std::string base = std::filesystem::path(name.substr(1, name.size() - 2)).stem().string();
+    const bool own = name[0] == '"' && (stem == base || stem == base + "_test");
+    l.priority = own ? 0 : priority_of(name);
+    l.tail = name[0] == '"' && stem.size() > base.size() &&
+             stem.compare(stem.size() - base.size(), base.size(), base) == 0 &&
+             (stem[stem.size() - base.size() - 1] == '-' || stem[stem.size() - base.size() - 1] == '_');
+    return l;
+  }
+
+  /* Fills `every` from `from` on; branches for Windows and `#if 0` are skipped. */
+  void later(const std::string &stem, const std::string &text) {
+    std::vector<bool> dead; /* per open conditional */
+    for (size_t at = 0; at < text.size();) {
+      size_t eol = text.find('\n', at);
+      eol = eol == std::string::npos ? text.size() : eol;
+      const size_t next = std::min(eol + 1, text.size());
+      size_t i = at;
+      while (i < eol && std::isspace(static_cast<unsigned char>(text[i]))) ++i;
+      if (i < eol && text[i] == '#') {
+        ++i;
+        while (i < eol && std::isspace(static_cast<unsigned char>(text[i]))) ++i;
+        size_t e = i;
+        while (e < eol && std::isalpha(static_cast<unsigned char>(text[e])) != 0) ++e;
+        const std::string word = text.substr(i, e - i);
+        size_t c = e;
+        while (c < eol && std::isspace(static_cast<unsigned char>(text[c]))) ++c;
+        std::string cond = text.substr(c, eol - c);
+        cond = cond.substr(0, cond.find("//"));
+        while (!cond.empty() && std::isspace(static_cast<unsigned char>(cond.back()))) cond.pop_back();
+        if (word == "if" || word == "ifdef" || word == "ifndef") {
+          dead.push_back(word != "ifndef" && (cond == "0" || cond == "_WIN32" || cond == "_MSC_VER" ||
+                                              cond == "defined(_WIN32)" || cond == "defined(_MSC_VER)"));
+        } else if ((word == "else" || word == "elif") && !dead.empty()) {
+          dead.back() = false;
+        } else if (word == "endif" && !dead.empty()) {
+          dead.pop_back();
+        } else if (word == "include" && std::find(dead.begin(), dead.end(), true) == dead.end() && c < eol &&
+                   (text[c] == '"' || text[c] == '<')) {
+          const size_t close = text.find(text[c] == '<' ? '>' : '"', c + 1);
+          if (close < eol) every.push_back(line_of(stem, text.substr(c, close + 1 - c), at, next));
+        }
       }
       at = next;
     }
@@ -105,7 +149,7 @@ struct IncludeBlock {
      puts `#include name` (angled): the C headers, then the others, then the
      quoted ones, each a block of its own. */
   bool has(const std::string &name) const {
-    return std::any_of(lines.begin(), lines.end(), [&](const Line &l) { return l.name == name; });
+    return std::any_of(every.begin(), every.end(), [&](const Line &l) { return l.name == name; });
   }
 
   std::pair<size_t, std::string> inserted(const std::string &name) const {
@@ -115,20 +159,20 @@ struct IncludeBlock {
     const int wanted = kind(name);
     const std::string line = "#include " + name + "\n";
     size_t after = std::string::npos;
-    for (const Line &l : lines) {
+    for (const Line &l : every) {
       if (l.priority == 0 || l.tail || kind(l.name) != wanted) continue;
       if (name < l.name) return {l.begin, line};
       after = l.end;
     }
     if (after != std::string::npos) return {after, line};
-    for (const Line &l : lines) {
+    for (const Line &l : every) {
       if (l.priority == 0 || l.tail || kind(l.name) < wanted) after = l.end; /* 0: the main header */
     }
     if (after != std::string::npos) return {after, "\n" + line};
-    for (const Line &l : lines) {
+    for (const Line &l : every) {
       if (l.priority != 0) return {l.begin, line + "\n"};
     }
-    return {lines.empty() ? first : lines.back().end, line};
+    return {every.empty() ? first : every.back().end, line};
   }
 
   size_t offset_for(const std::string &name) const {

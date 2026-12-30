@@ -5069,6 +5069,20 @@ static void tidy_check_lambda_swappable(a_type_ptr closure, a_boolean invoker) {
   }
 }
 
+/* The return type of a generic lambda, which only its prototype has: `auto`
+   unless it does not depend on the parameters. */
+static void tidy_generic_lambda_return(a_type_ptr closure) {
+  a_class_type_supplement_ptr supp = class_type_supp(closure);
+  if (supp == NULL || supp->assoc_scope == NULL) return;
+  for (a_routine_ptr r = supp->assoc_scope->routines; r != NULL; r = r->next) {
+    if (r->special_kind != sfk_operator || r->variant.opname_kind != onk_function_call ||
+        !r->is_prototype_instantiation) continue;
+    tidy_report(&closure->source_corresp.decl_position, "modernize-use-trailing-return-type",
+                "use a trailing return type for this lambda", "auto");
+    return;
+  }
+}
+
 static void tidy_check_lambda(a_type_ptr closure) {
   a_class_type_supplement_ptr supp = class_type_supp(closure);
   if (g_visited->count(closure)) return;
@@ -5081,7 +5095,10 @@ static void tidy_check_lambda(a_type_ptr closure) {
     a_routine_ptr m = (a_routine_ptr)e->entity.ptr;
     if (m != NULL && m->special_kind == sfk_operator && m->variant.opname_kind == onk_function_call) r = m;
   }
-  if (r == NULL || r->function_def_number == NULL_function_def_number) return;
+  if (r == NULL || r->function_def_number == NULL_function_def_number) {
+    tidy_generic_lambda_return(closure);
+    return;
+  }
   a_scope_ptr fscope = scope_for_routine_or_null(r);
   if (fscope == NULL) return;
   /* tier2_checks.cc drops it where a return type is written. */
@@ -5101,6 +5118,8 @@ static void tidy_check_lambda(a_type_ptr closure) {
   /* A generic lambda's deduced type waits for the instantiation. */
   if (r->is_template_function && (rt == NULL || is_template_dependent_type(rt))) written = "auto";
   if (rt != NULL && skip_typerefs(rt)->kind == tk_nullptr) written = "std::nullptr_t";
+  /* clang writes a type of an unnamed namespace without it. */
+  for (size_t at; (at = written.find("(anonymous namespace)::")) != std::string::npos;) written.erase(at, 23);
   const bool nameable = !written.empty() && written.find_first_of("?(") == std::string::npos &&
                         written.find("lambda") == std::string::npos && written.find("unnamed") == std::string::npos &&
                         written.find("anonymous") == std::string::npos;

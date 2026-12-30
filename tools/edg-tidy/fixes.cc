@@ -2,6 +2,7 @@
 #include "include_block.h"
 
 #include <algorithm>
+#include <numeric>
 #include <cctype>
 #include <cstring>
 #include <functional>
@@ -635,6 +636,7 @@ bool sole_declarator(const Source &s, size_t i) {
   for (size_t j = i; j-- > 0;) {
     const std::string &w = s.text(j);
     if (w == ">" || w == ")" || w == "]" || w == "}") ++depth;
+    else if (w == ">>") depth += 2; /* `vector<pair<a, b>> v` */
     else if (w == "<" || w == "(" || w == "[" || w == "{") {
       if (--depth < 0) return true;
     } else if (depth == 0 && w == ",") {
@@ -659,7 +661,7 @@ void const_correctness(const Source &s, size_t i, const Diagnostic &d, Fixes &ou
   if (q.size() < 2) return;
   const size_t at = named(s, i, q[0]);
   if (at == npos || at == 0 || !sole_declarator(s, at)) return;
-  if (!(s.word(at - 1) || s.is(at - 1, "*") || s.is(at - 1, "&") || s.is(at - 1, "&&") || s.is(at - 1, ">"))) return;
+  if (!(s.word(at - 1) || s.is(at - 1, "*") || s.is(at - 1, "&") || s.is(at - 1, "&&") || s.is(at - 1, ">") || s.is(at - 1, ">>"))) return;
   /* Reported before the body: a parameter a macro declares. */
   for (size_t k = i; k < at; ++k) {
     if (s.is(k, "{")) return;
@@ -682,6 +684,140 @@ void const_correctness(const Source &s, size_t i, const Diagnostic &d, Fixes &ou
   } else {
     out.push_back({s.begin(at), 0, "const "});
   }
+}
+
+/* The name of the parameter that starts at `i`, npos where it has none. */
+size_t parameter_name(const Source &s, size_t i) {
+  int depth = 0;
+  for (size_t j = i; j < s.n; ++j) {
+    if (s.is(j, "<") || s.is(j, "(") || s.is(j, "[")) ++depth;
+    else if (s.is(j, ">") || s.is(j, "]") || (s.is(j, ")") && depth > 0)) --depth;
+    else if (s.is(j, ">>")) depth -= 2;
+    else if (depth == 0 && (s.is(j, ",") || s.is(j, ")") || s.is(j, "="))) {
+      return j > i + 1 && s.word(j - 1) && !s.is(j - 2, "::") ? j - 1 : npos;
+    }
+  }
+  return npos;
+}
+
+/* `const T &p` -> `T p`, for the parameter at `i` named at `name`. */
+void by_value_type(const Source &s, size_t i, size_t name, Fixes &out) {
+  if (!s.is(name - 1, "&")) return;
+  size_t from = i, to = name - 1;
+  if (s.is(from, "const")) ++from;
+  else if (s.is(to - 1, "const")) --to;
+  else return;
+  if (from < to) out.push_back({s.begin(i), s.begin(name) - s.begin(i), s.slice(from, to - 1) + " "});
+}
+
+/* A constructor's `const T &p` that only initializes a member: taken by value
+   and moved.  An out-of-line definition needs its declaration here too. */
+void pass_by_value(const Source &s, size_t i, const Diagnostic &, Fixes &out) {
+  const size_t name = parameter_name(s, i);
+  if (name == npos || s.is(name - 1, "&&")) return;
+  size_t open = i;
+  for (int depth = 0; open > 0; --open) {
+    if (s.is(open - 1, ")")) ++depth;
+    else if (s.is(open - 1, "(") && depth-- == 0) break;
+  }
+  if (open < 2) return;
+  --open;
+  const size_t c = s.close(open);
+  if (c == npos) return;
+  size_t index = 0;
+  {
+    int depth = 0;
+    for (size_t j = open + 1; j < i; ++j) {
+      if (s.is(j, "<") || s.is(j, "(")) ++depth;
+      else if (s.is(j, ">") || s.is(j, ")")) --depth;
+      else if (s.is(j, ">>")) depth -= 2;
+      else if (depth == 0 && s.is(j, ",")) ++index;
+    }
+  }
+  size_t colon = c + 1;
+  while (s.is(colon, "noexcept")) ++colon;
+  if (!s.is(colon, ":")) return;
+  size_t used = npos;
+  for (size_t j = colon + 1; j + 1 < s.n && !s.is(j, ";"); ++j) {
+    if (s.is(j, "(") || s.is(j, "{")) {
+      const size_t e = s.close(j);
+      if (e == npos) return;
+      /* clang-tidy does not see a braced initializer as a copy. */
+      if (s.is(j, "(") && e == j + 2 && s.is(j + 1, s.text(name).c_str())) used = j + 1;
+      j = e;
+      if (!s.is(j + 1, ",")) break;
+    }
+  }
+  if (used == npos) return;
+  Fixes edits;
+  if (s.is(open - 2, "::")) {
+    /* The declaration in the class: the same parameter of a `Class(` there. */
+    const std::string cls = s.text(open - 1);
+    size_t found = npos;
+    for (size_t k = 0; k + 1 < s.n && found == npos; ++k) {
+      if (!(s.is(k, "struct") || s.is(k, "class")) || !s.is(k + 1, cls.c_str())) continue;
+      size_t brace = k + 2;
+      while (brace < s.n && !s.is(brace, "{") && !s.is(brace, ";")) ++brace;
+      const size_t end = s.is(brace, "{") ? s.close(brace) : npos;
+      for (size_t m = brace + 1; end != npos && m + 1 < end; ++m) {
+        if (!s.is(m, cls.c_str()) || !s.is(m + 1, "(") || s.is(m - 1, "~")) continue;
+        size_t p = m + 2, n = 0;
+        int depth = 0;
+        const size_t stop = s.close(m + 1);
+        for (; p < stop && n < index; ++p) {
+          if (s.is(p, "<") || s.is(p, "(")) ++depth;
+          else if (s.is(p, ">") || s.is(p, ")")) --depth;
+          else if (s.is(p, ">>")) depth -= 2;
+          else if (depth == 0 && s.is(p, ",")) ++n;
+        }
+        /* The same type, as the definition writes it. */
+        size_t q = 0;
+        while (i + q < name && p + q < stop && s.text(p + q) == s.text(i + q)) ++q;
+        if (i + q == name) {
+          found = p;
+          break;
+        }
+      }
+    }
+    if (found == npos) return;
+    by_value_type(s, found, found + (name - i), edits);
+  }
+  by_value_type(s, i, name, edits);
+  out.insert(out.end(), edits.begin(), edits.end());
+  out.push_back({s.begin(used), 0, "std::move("});
+  out.push_back({s.end(used), 0, ")"});
+  if (!s.block.has("<utility>") && s.includes.insert("utility").second) {
+    const auto at = s.block.inserted("<utility>");
+    out.push_back({at.first, 0, at.second});
+  }
+}
+
+/* `T copy = f();` -> `const T &copy = f();` */
+void copy_initialization(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
+  const auto q = quoted(d.message);
+  if (q.empty()) return;
+  const size_t at = named(s, i, q[0]);
+  if (at == npos || at == 0 || !sole_declarator(s, at)) return;
+  if (!(s.word(at - 1) || s.is(at - 1, ">") || s.is(at - 1, ">>"))) return;
+  size_t from = s.declaration_start(at);
+  /* The declaration of an `if (...; ...)` or `for (...; ...)`. */
+  for (size_t k = at, depth = 0; k-- > from;) {
+    if (s.is(k, ")")) ++depth;
+    else if (s.is(k, "(") && depth-- == 0) {
+      from = k + 1;
+      break;
+    }
+  }
+  while (from < at && (s.is(from, "static") || s.is(from, "constexpr"))) ++from;
+  if (from >= at) return;
+  bool constant = starts(d.message, "the const qualified");
+  int angles = 0;
+  for (size_t k = from; k < at; ++k) {
+    angles += s.is(k, "<") ? 1 : s.is(k, ">") ? -1 : s.is(k, ">>") ? -2 : 0;
+    constant |= angles == 0 && s.is(k, "const");
+  }
+  if (!constant) out.push_back({s.begin(from), 0, "const "});
+  out.push_back({s.end(at - 1), 0, "&"});
 }
 
 /* The semantic pass says what the variable's type takes. */
@@ -2028,8 +2164,22 @@ bool min_max_type(const Source &s, size_t i, size_t op, size_t close, const std:
   size_t k = first ? i + 2 : op + 1;
   const size_t end = first ? op : close;
   if (s.is(k, "-")) ++k;
-  if (k + 1 != end || s.t[k].kind != EDG_TOK_NUMBER) return false;
-  if (literal_type(s.text(k)) != hint.substr(bar + 3)) type = hint.substr(0, bar);
+  if (k + 1 != end) return false;
+  if (s.t[k].kind == EDG_TOK_NUMBER) {
+    if (literal_type(s.text(k)) != hint.substr(bar + 3)) type = hint.substr(0, bar);
+    return true;
+  }
+  if (!s.word(k)) return false;
+  /* A named constant: no argument where its declaration writes the other
+     operand's type, `const std::size_t n = 45;`. */
+  type = hint.substr(0, bar);
+  std::string other = type.substr(1, type.size() - 2);
+  other = other.substr(other.find_last_of(": ") + 1);
+  for (size_t d = i; d-- > 1;) {
+    if (s.text(d) != s.text(k) || !(s.is(d + 1, "=") || s.is(d + 1, "{"))) continue;
+    if (s.text(d - 1) == other) type.clear();
+    break;
+  }
   return true;
 }
 
@@ -2495,6 +2645,8 @@ const Rule rules[] = {
     {"google-explicit-constructor", explicit_constructor},
     {"google-readability-casting", google_casting},
     {"misc-const-correctness", const_correctness},
+    {"performance-unnecessary-copy-initialization", copy_initialization},
+    {"modernize-pass-by-value", pass_by_value},
     {"misc-unused-parameters", unused_parameter},
     {"misc-use-internal-linkage", internal_linkage},
     {"modernize-use-auto", use_auto},
@@ -2557,7 +2709,14 @@ void synthesize_fixes(const SourceBuffer &buf, const std::vector<Tok> &code, std
   std::sort(s.casts.begin(), s.casts.end());
   /* What these write is C++. */
   const bool c_file = ends(buf.path, ".c");
-  for (Diagnostic &d : diags) {
+  /* In source order: an added `#include` goes with the first that needs it. */
+  std::vector<size_t> order(diags.size());
+  std::iota(order.begin(), order.end(), size_t{0});
+  std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+    return std::make_pair(diags[a].line, diags[a].col) < std::make_pair(diags[b].line, diags[b].col);
+  });
+  for (const size_t index : order) {
+    Diagnostic &d = diags[index];
     if (d.is_error) continue;
     if (!d.fixes.empty() && d.check != "readability-container-size-empty") continue;
     /* An unused include goes with its line. */
