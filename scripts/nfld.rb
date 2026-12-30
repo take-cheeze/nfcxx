@@ -105,6 +105,8 @@ module Nfld
   end
 
   class StringPlaces
+    attr_reader :table, :news
+
     def initialize
       @from = [] # (in order)
       @to = []
@@ -4261,8 +4263,25 @@ module Nfld
       strings = nil # the merged section that the last 32-bit relocation against one was about: how it is written there,
       strings_info = -1
       strings_addr = 0
+      wait = 0 # how many relocations go by before the plain ones are asked for again (NfldCodec.relocs)
+      asked = 1
       while at < stop
         if direct
+          if wait == 0
+            # the plain ones from here on, in one call: all of what debug information has but a symbol's first
+            got = NfldCodec.relocs(out, base, data, at, stop, addresses, dropped, sorted ? 1 : 0, last, strings_info, strings_addr,
+                                   strings.nil? ? nil : strings.table, strings.nil? ? nil : strings.news)
+            if got > at
+              last = data.byteslice(got - 24, 8).unpack1("q<") if sorted
+              at = got
+              asked = 1
+              next
+            end
+            # (none: a section of code has few, so it is asked less and less often)
+            asked = asked < 64 ? asked * 2 : 64
+            wait = asked
+          end
+          wait -= 1
           off, info, addend = data.byteslice(at, 24).unpack("q<q<q<")
         else
           if at >= upto

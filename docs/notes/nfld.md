@@ -47,6 +47,14 @@ threads, iostreams, thread-local variables, IFUNCs, `dlopen`.
   CRuby keeps the Array (`IN_PLACE`), which is quicker there.
   The three are one assignment, `off, info, addend = data.byteslice(at, 24).unpack("q<q<q<")`, which the compiler reads with
   one test of the place (WORD_LOADS): about 1 ms of a debug link's 87.
+  The plain ones are applied by a function of `scripts/nfld-codec.c` (`NfldCodec.relocs`): R_X86_64_64 and R_X86_64_32 against
+  a symbol whose address the object's table of addresses has, and the 32-bit ones against the merged strings' section symbol
+  that the loop found last, which are all of what debug information has but each symbol's first. It goes on from a place in
+  the table and answers where it stopped: at a relocation of another kind, a symbol with no address yet, a value that does
+  not fit, a place before the last one of a part that is to be in order. `relocate_words` does that one itself, as before,
+  and asks again; where a call applied none (a section of code has few plain ones) it asks less and less often, down to once
+  in 64 relocations. The loop was about 190 instructions a relocation and a third of the write: the debug link went from 88
+  to 80 ms (the write from 37 to 29) and the PIE link from 61 to 57, with the same output.
 - Reading: an object's section headers, symbol table and COMDAT groups, and a shared library's symbols, are read where
   they are in the file too (`SYMBOLS_IN_PLACE`), not unpacked into Arrays: a C++ object with debug information has more
   sections than symbols, and most of its groups are dropped. A library's default definitions wait in `@exports` only
