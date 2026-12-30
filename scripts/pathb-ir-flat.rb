@@ -78,6 +78,44 @@ class FlatForm
   end
 end
 
+# Work on a range of items by lanes: threads of the compiled helper that read this process's objects and whose results it
+# takes over without a copy (ThreadRactor, docs/notes/mrbbc-thread-ractor.md). A lane must only read what it did not make.
+module FlatLanes
+  MOST = 8      # lanes: past this the starts and the joins cost what the lanes save
+  LEAST = 256   # items for a lane to be worth its start
+
+  # The results of the block for [from, to) of each of up to `jobs` ranges that cover [0, n), in order; nil when there are no such
+  # threads here (CRuby, a helper built without them) or too few items, and the caller does the work itself. An error of a lane
+  # is raised here, after every lane has ended.
+  def self.run(n, jobs, &work)
+    lanes = [jobs, MOST, n / LEAST].min
+    return nil if lanes < 2
+
+    workers = []
+    begin
+      lanes.times do |k|
+        from = n * k / lanes
+        to = n * (k + 1) / lanes
+        workers << ThreadRactor.new { work.call(from, to) }
+      end
+    rescue NameError, NotImplementedError
+      return nil if workers.empty?
+    end
+    results = []
+    failed = nil
+    workers.each do |w|
+      begin
+        results << ThreadRactor.value_of(w)
+      rescue StandardError => e
+        failed ||= e
+      end
+    end
+    raise failed if failed
+
+    results
+  end
+end
+
 class FlatIR
   # the kinds of the atoms in names
   OTHER = 0
@@ -189,6 +227,79 @@ class FlatIR
       @short[key] ||= make_atom(s)
     else
       @long[s] ||= make_atom(s)
+    end
+  end
+
+  # A text of this size or more is read by several lanes (read_lanes); --lanes-min=BYTES sets it (the tests: small files too)
+  LANES_MIN = 1 << 20
+  attr_accessor :lanes_min
+
+  # Reads a module's text in up to `lanes` pieces at once, each by a thread of its own (ThreadRactor, a compiled helper with
+  # worker threads: docs/notes/mrbbc-thread-ractor.md), and gives the atoms the numbers one reader gives them. A lane has its
+  # own table of names, so no lane waits for another; the tables are joined afterwards, lane by lane in the text's order, which
+  # is the order one reader meets the names in. Where there are no such threads (CRuby, a helper without them), or the text is
+  # not cut at the starts of lines that begin a form, one reader reads it.
+  def read_lanes(text, lanes)
+    n = text.bytesize
+    lanes = FlatLanes::MOST if lanes > FlatLanes::MOST
+    return read(text) if lanes < 2 || n < (@lanes_min || LANES_MIN)
+
+    cuts = [0]
+    k = 1
+    while k < lanes
+      i = n / lanes * k
+      i += 1 while i < n && !(text.getbyte(i) == 10 && text.getbyte(i + 1) == 40)
+      cuts << i + 1 if i + 1 < n && i + 1 > cuts[-1]
+      k += 1
+    end
+    cuts << n
+    return read(text) if cuts.length < 3
+
+    workers = []
+    begin
+      shared = ThreadRactor.make_shareable(text)
+      # (a block of its own for each lane: its bounds are that block's variables, which no later lane's start changes)
+      (cuts.length - 1).times do |lane_at|
+        from = cuts[lane_at]
+        to = cuts[lane_at + 1]
+        workers << ThreadRactor.new do
+          lane = FlatIR.new
+          lane.read(shared.byteslice(from, to - from))
+          lane
+        end
+      end
+    rescue NameError, NotImplementedError
+      return read(text) if workers.empty?
+    end
+    parts = []
+    failed = nil
+    workers.each do |w|
+      begin
+        parts << ThreadRactor.value_of(w)
+      rescue FlatError, FlatUnsupported => e
+        failed ||= e
+      end
+    end
+    # (a lane that could not read its piece: the cut was no boundary, or the text is one that no reader takes; one reader says)
+    return read(text) if failed || parts.length != workers.length
+
+    parts.each { |lane| join_lane(lane) }
+    self
+  end
+
+  # The forms of a lane become this module's: each of its atoms gets this module's number for its text.
+  def join_lane(lane)
+    numbers = lane.names.map { |s| atom(s) }
+    lane.forms.each do |f|
+      op = f.op
+      i = 0
+      m = op.length
+      while i < m
+        a = op[i]
+        op[i] = numbers[a] if a.is_a?(Integer) && a >= 0
+        i += 1
+      end
+      @forms << f
     end
   end
 
@@ -2675,8 +2786,11 @@ class FlatHoist < FlatRewrite
   RETURN = 3
   STORE = 4
 
+  attr_accessor :jobs
+
   def initialize(ir)
     super(ir)
+    @jobs = 1       # the lanes the tables and the searches are made by (FlatLanes)
     @single = {}    # a root -> the Array of it alone
     @a0 = ir.atom("0")
     @a1 = ir.atom("1")
@@ -2878,6 +2992,14 @@ class FlatHoist < FlatRewrite
     @states[g] ||= state(@defs[g])
   end
 
+  # What find finds in the function f: the calls to memoise and the loops that have them, by index; nil when there is none.
+  def search(f)
+    @found = {}
+    @count = 0
+    find(f, 0, nil, @states[@ir.syms[f.op[1]]] || state_of(@ir.syms[f.op[1]]))
+    @count > 0 ? @found : nil
+  end
+
   # The function's stores, loads and calls (hp_items), two entries each: 0 and the index of a store's address, 1 and that of a load's, 2
   # and a call's index; nil when it is opaque by itself.
   def items(f)
@@ -2932,35 +3054,64 @@ class FlatHoist < FlatRewrite
   end
 
   # The effects of the module's functions (hp_summaries)
+  # The function g by itself, before the summaries: its state, its items with the roots in place of an address, and the functions
+  # it calls; nil when it is opaque by itself. Nothing of another function is read, so the functions' tables are made side by side.
+  def table_of(g)
+    f = @defs[g]
+    list = items(f)
+    return nil if list.nil?
+
+    st = state(f)
+    own = []
+    to = []
+    j = 0
+    while j < list.length
+      k = list[j]
+      if k == 2
+        own << 2 << list[j + 1]
+        c = callee(f, list[j + 1])
+        to << c unless to.include?(c)
+      else
+        own << k << roots(f, list[j + 1], st)
+      end
+      j += 2
+    end
+    [st, own, to]
+  end
+
+  # A pass of a lane's own: this one's tables to read, and memos of its own.
+  def lane
+    pass = FlatHoist.new(@ir)
+    pass.share(@defs, @states, @summ, @pure)
+    pass
+  end
+
+  def share(defs, states, summ, pure)
+    @defs = defs
+    @states = states
+    @summ = summ
+    @pure = pure
+  end
+
   def summaries(order)
     summ = @summ
     open = []
     its = []
     calls = []
-    order.each do |g|
-      f = @defs[g]
-      list = items(f)
-      if list.nil?
+    tables = FlatLanes.run(order.length, @jobs) do |from, to|
+      pass = lane
+      (from...to).map { |k| pass.table_of(order[k]) }
+    end
+    tables = tables ? tables.flatten(1) : order.map { |g| table_of(g) }
+    order.each_with_index do |g, k|
+      t = tables[k]
+      if t.nil?
         summ[g] = FlatEffect.new(NONE, NONE, true)
         next
       end
-      st = state_of(g)
-      own = []     # as items, with the roots in place of an address
-      to = []
-      j = 0
-      while j < list.length
-        k = list[j]
-        if k == 2
-          own << 2 << list[j + 1]
-          c = callee(f, list[j + 1])
-          to << c unless to.include?(c)
-        else
-          own << k << roots(f, list[j + 1], st)
-        end
-        j += 2
-      end
-      its[g] = own
-      calls[g] = to
+      @states[g] = t[0]
+      its[g] = t[1]
+      calls[g] = t[2]
       summ[g] = FlatEffect.new(NONE, NONE, false)
       open << g
     end
@@ -3278,24 +3429,30 @@ class FlatHoist < FlatRewrite
       end
     end
     total = 0
-    i = any ? 0 : forms.length
-    while i < forms.length
+    # The search of a function reads the tables and changes only its own state: the functions are searched side by side, and
+    # those with a call to memoise are rewritten here, in the module's order (the rewrite makes names).
+    todo = []
+    if any
+      forms.each_with_index { |f, i| todo << i if f.form?(0, :function) && work?(f) }
+    end
+    hits = FlatLanes.run(todo.length, @jobs) do |from, to|
+      pass = lane
+      (from...to).map { |k| pass.search(forms[todo[k]]) }
+    end
+    hits = hits ? hits.flatten(1) : todo.map { |i| search(forms[i]) }
+    todo.each_with_index do |i, k|
+      next if hits[k].nil?
+
       f = forms[i]
-      if f.form?(0, :function) && work?(f)
-        @found = {}
-        @count = 0
-        find(f, 0, nil, state_of(syms[f.op[1]]))
-        if @count > 0
-          total += @count
-          low = -1    # the largest register is the smallest op
-          f.op.each { |a| low = a if a.is_a?(Integer) && a < low }
-          @next = -low
-          at = @found.keys.sort
-          types = at.select { |j| @found[j].is_a?(Integer) }.map { |j| f.child(j, 1) }
-          forms[i] = with_slots(rewrite(f, at), f, types)
-        end
-      end
-      i += 1
+      @found = hits[k]
+      @count = @found.count { |_, v| v.is_a?(Integer) }
+      total += @count
+      low = -1    # the largest register is the smallest op
+      f.op.each { |a| low = a if a.is_a?(Integer) && a < low }
+      @next = -low
+      at = @found.keys.sort
+      types = at.select { |j| @found[j].is_a?(Integer) }.map { |j| f.child(j, 1) }
+      forms[i] = with_slots(rewrite(f, at), f, types)
     end
     @defs = @states = @summ = nil
     $stderr.write("pathb-ir-flat: memoised #{total} pure call(s) in loops\n") if report
@@ -3701,17 +3858,19 @@ class FlatSplit
 
     syms = @ir.syms
     kinds = @ir.kinds
-    sizes = []
-    total = 0
+    functions = []
     forms.each_with_index do |f, i|
       case f.op[0]
-      when :function
-        sizes << function_size(f)
-        total += sizes[-1]
+      when :function then functions << f
       when :global, :data, :declare, :"abi-type", :"x87-thunk", :alias, :contract then nil
       else return 0 if i > 0
       end
     end
+    # each function's size is its own work: measured by lanes (FlatLanes), then laid out here
+    sizes = FlatLanes.run(functions.length, @jobs) { |from, to| (from...to).map { |k| function_size(functions[k]) } }
+    sizes = sizes ? sizes.flatten(1) : functions.map { |f| function_size(f) }
+    total = 0
+    sizes.each { |size| total += size }
     n = [@parts, total / [@min, 1].max, sizes.length].min
     return 0 if total < @least || n < 2
 
@@ -3906,6 +4065,7 @@ def flat_main(argv)
     elsif a.start_with?("--min-total=") then split.least = a[12..-1].to_i
     elsif a.start_with?("--prefix=") then split.prefix = a[9..-1]
     elsif a.start_with?("--jobs=") then split.jobs = a[7..-1].to_i
+    elsif a.start_with?("--lanes-min=") then ir.lanes_min = a[12..-1].to_i
     elsif a.start_with?("--max-depth=") then pass.max_depth = a[12..-1].to_i
     elsif a.start_with?("--max-callee=") then pass.max_callee = a[13..-1].to_i
     elsif a.start_with?("--max-caller=") then pass.max_caller = a[13..-1].to_i
@@ -3935,7 +4095,7 @@ def flat_main(argv)
       used = FlatPrefilter.new.run(text)
       text = used unless nil == used
     end
-    forms = ir.read(text).forms
+    forms = ir.read_lanes(text, split.jobs).forms
     text = nil
     # the order of pathb-ir-opt.rb's main, which says why
     eh = FlatEh.new(ir)
@@ -3948,7 +4108,11 @@ def flat_main(argv)
     forms = pass.run(forms, report) if inline
     forms = forms.reject { |f| f.form?(0, :function) && dropped[ir.syms[f.op[1]]] } if dropped
     forms = FlatPrune.new(ir).run(forms, false) if prune && inline
-    forms = FlatHoist.new(ir).run(forms, report) if hoist
+    if hoist
+      hoister = FlatHoist.new(ir)
+      hoister.jobs = split.jobs
+      forms = hoister.run(forms, report)
+    end
     forms = eh.strip(forms, report) if strip && inline
     forms = eh.drop_guards(forms, report) if strip
     forms = FlatPrune.new(ir).run(forms, report) if prune && inline
