@@ -4989,6 +4989,89 @@ static bool fold_const_jnz(Fn &f) {
   return any;
 }
 
+// Sink pure instructions that are only used in a single-predecessor successor of their defining block
+// (never sinking into deeper loops or across landing pads).
+static bool sink_pure(Fn &f) {
+  bool any = false;
+  auto is_sinkable = [](uint8_t op) {
+    switch (op) {
+      case Add: case Sub: case Neg: case Mul: case And: case Or: case Xor:
+      case Sar: case Shr: case Shl: case Ext: case Exts: case Truncd:
+      case Sitof: case Uitof: case Cast: case Copy: case Cmp: case Select:
+        return true;
+      default:
+        return false;
+    }
+  };
+  for (int pass = 0; pass < 2; pass++) {
+    std::vector<int32_t> ublk(f.tmp.size(), -1);   // -1: unused, >=0: unique use block, -2: multiple/phi
+    auto note = [&](Ref r, int32_t bi) {
+      if (r <= 0) return;
+      if (ublk[r] == -1) ublk[r] = bi;
+      else if (ublk[r] != bi) ublk[r] = -2;
+    };
+    for (int32_t bi : f.order) {
+      const Blk &b = f.blk[bi];
+      for (const Phi &p : b.phi)
+        for (Ref r : p.arg)
+          if (r > 0) ublk[r] = -2;
+      for (const Ins &i : b.ins) {
+        if (i.op == Nop) continue;
+        note(i.a, bi);
+        note(i.b, bi);
+        if (i.op == Select || i.op == Maskstore) note(i.aux, bi);
+        if (i.op == Call) {
+          note(f.calls[i.aux].env, bi);
+          for (const Arg &a : f.calls[i.aux].args) note(a.r, bi);
+        }
+      }
+      if (b.jt == Jnz || b.jt == Jret || b.jt == Jtab) note(b.jarg, bi);
+    }
+    bool moved = false;
+    for (size_t oi = f.order.size(); oi-- > 0;) {
+      const int32_t bi = f.order[oi];
+      Blk &b = f.blk[bi];
+      if (b.jt != Jnz || b.s1 < 0 || b.s2 < 0 || b.s1 == b.s2 || b.eh >= 0 || b.wide) continue;
+      auto can_sink_to = [&](int32_t s) {
+        const Blk &sb = f.blk[s];
+        return sb.rpo >= 0 && sb.pred.size() == 1 && sb.pred[0] == bi && sb.pad < 0 && sb.depth <= b.depth && !sb.wide;
+      };
+      const bool ok1 = can_sink_to(b.s1), ok2 = can_sink_to(b.s2);
+      if (!ok1 && !ok2) continue;
+      std::vector<Ins> to1, to2;
+      for (size_t k = b.ins.size(); k-- > 0;) {
+        Ins &i = b.ins[k];
+        if (!is_sinkable(i.op) || i.to <= 0 || i.cls == Y || i.cls == Z) continue;
+        const int32_t t = ublk[i.to];
+        if (t == b.s1 && ok1) {
+          to1.push_back(i);
+          i.op = Nop;
+          i.to = 0;
+          moved = any = true;
+        } else if (t == b.s2 && ok2) {
+          to2.push_back(i);
+          i.op = Nop;
+          i.to = 0;
+          moved = any = true;
+        }
+      }
+      if (!to1.empty()) {
+        std::reverse(to1.begin(), to1.end());
+        Blk &s = f.blk[b.s1];
+        s.ins.insert(s.ins.begin(), to1.begin(), to1.end());
+      }
+      if (!to2.empty()) {
+        std::reverse(to2.begin(), to2.end());
+        Blk &s = f.blk[b.s2];
+        s.ins.insert(s.ins.begin(), to2.begin(), to2.end());
+      }
+    }
+    if (!moved) break;
+    place(f);
+  }
+  return any;
+}
+
 void optimize(Module &m, Fn &f) {
   {
     const auto &sizes = m.sizes ? *m.sizes : m.symsize;
@@ -5082,6 +5165,7 @@ void optimize(Module &m, Fn &f) {
     }
     if (!ch) break;
   }
+  if (f.order.size() > 1) sink_pure(f);
   bool loops = has_loops(f);
   if (loops) {
     hoist(f);
