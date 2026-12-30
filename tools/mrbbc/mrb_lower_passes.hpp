@@ -1365,9 +1365,15 @@ std::string getiv_direct_open(Ctx &c, const std::string &ok, const std::string &
            " (goto " + done + ")))");
   }
   // (the words 8, an unboxed Float, and 12, unset, are one test: both go to the slow read, which gives nil for an unset one)
-  const std::string v4 = c.fresh();
-  c.line("(let " + v4 + " " + w + " (or " + w + " " + v + " " + wconst(4) + "))");
-  c.line("(let " + un + " bool (eq " + w + " " + v4 + " " + wconst(12) + "))");
+  // (the word less 8 has no bit but the 4 then; behind the Float's own test above, only 12 is left)
+  if (give) {
+    c.line("(let " + un + " bool (eq " + w + " " + v + " " + wconst(12) + "))");
+  } else {
+    const std::string v8 = c.fresh(), v4 = c.fresh();
+    c.line("(let " + v8 + " " + w + " (wsub " + w + " " + v + " " + wconst(8) + "))");
+    c.line("(let " + v4 + " " + w + " (and " + w + " " + v8 + " " + wconst(-5) + "))");
+    c.line("(let " + un + " bool (eq " + w + " " + v4 + " " + wconst(0) + "))");
+  }
   c.line("(if " + un + " (then) (else");
   c.line("(let " + dp + " (ptr " + w + ") (offset " + dst + " 0))");
   c.line("(store " + w + " " + dp + " " + v + ")");

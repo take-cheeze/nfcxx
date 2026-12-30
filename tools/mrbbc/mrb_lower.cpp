@@ -1080,6 +1080,9 @@ struct Ctx {
   std::string ivar_ok, ivar_cref;
   std::string ivar_obj;  // the guard's object, or the runtime's poison object (ivar_direct_guard); empty: sites test ivar_ok
   int fe_inlines = 0;  // the call sites that have a method's fast code as their own (fe_inline)
+  // FE_GATE: the budgets of the function's first call sites with fast code as one word, a bit a site, read once at the
+  // function's entry (fe_gate; fe_gate_ok: every bit set where the guard ivar_ok failed), and its cell
+  std::string fe_gate, fe_gate_ok, fe_gate_cell;
   long ivar_need = 0;  // the slots the guard ivar_ok found self to have
   // FAST_ENTRY at a call (fe_wrap, fe_inline): the labels the fast code's results go to, which the call's site places behind
   // the call and its test for an unwinding (fe_place_done)
@@ -1881,6 +1884,19 @@ void store_tag(Ctx &c, const std::string &dst, int tag) {
   c.line("(store unsigned_char " + p + " (const unsigned_char " + num(tag) + "))");
 }
 
+// A comparison's truth r goes to dst, then to done. Where the next instruction is the jump on it (cmp, the branch's
+// register), each arm sets cmp to its constant and goes to done itself: the jump behind done then has one way from each.
+void cmp_give(Ctx &c, const std::string &r, const std::string &dst, const std::string &cmp, const std::string &done) {
+  c.line("(if " + r + " (then");
+  store_tag(c, dst, kTagTrue);
+  if (!cmp.empty()) c.line("(set " + cmp + " (const bool 1)) (goto " + done + ")");
+  c.line(") (else");
+  store_tag(c, dst, kTagFalse);
+  if (!cmp.empty()) c.line("(set " + cmp + " (const bool 0)) (goto " + done + ")");
+  c.line("))");
+  if (cmp.empty()) c.line("(goto " + done + ")");
+}
+
 // The stores of nil into the registers regs (live_clears), as statements to put in a (then ...) or on lines of their own.
 std::string nil_stores(Ctx &c, const std::vector<unsigned> &regs) {
   std::string s;
@@ -2062,13 +2078,7 @@ bool emit_word_op(Ctx &c, int op, const std::string &dst, const std::string &lhs
     const char *cop = (op == kOpLt || op == kOpGt) ? "lt.s" : "le.s";
     std::string r = c.fresh();
     c.line("(let " + r + " bool (" + cop + " " + w + " " + (swap ? y : va) + " " + (swap ? va : y) + "))");
-    c.line("(if " + r + " (then");
-    store_tag(c, dst, kTagTrue);
-    c.line(") (else");
-    store_tag(c, dst, kTagFalse);
-    c.line("))");
-    if (!cmp.empty()) c.line("(set " + cmp + " " + r + ")");
-    c.line("(goto " + done + ")");
+    cmp_give(c, r, dst, cmp, done);
     if (!open) return true;
   }
   if (open) c.line("))");
@@ -2940,13 +2950,7 @@ void emit_binop_fast(Ctx &c, int op, const std::string &dst, const std::string &
     if (op == kOpEq || op == kOpNeq) {
       std::string r = c.fresh();
       c.line("(let " + r + " bool (" + (op == kOpEq ? "eq " : "ne ") + w + " " + va + " " + vb + "))");
-      c.line("(if " + r + " (then");
-      store_tag(c, dst, kTagTrue);
-      c.line(") (else");
-      store_tag(c, dst, kTagFalse);
-      c.line("))");
-      if (!cmp.empty()) c.line("(set " + cmp + " " + r + ")");
-      c.line("(goto " + done + ")");
+      cmp_give(c, r, dst, cmp, done);
     } else if (op == kOpDiv || op == kOpMod) {
       // Integer#/ and #% floor (mruby's): the truncating quotient and remainder, moved down when the remainder's sign is
       // not the divisor's. A divisor of 0 (ZeroDivisionError) or -1 (the quotient of the smallest integer leaves the

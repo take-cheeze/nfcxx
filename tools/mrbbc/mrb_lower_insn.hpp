@@ -5267,6 +5267,26 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         c.ivar_cref = self_cls->second;
         c.ivar_ok = ivar_direct_guard(c, g_ivar_fam.at(self_cls->second), need,
                                       g_rt_direct && need <= kIvPoisonSlots ? &c.ivar_obj : nullptr);
+        // FE_GATE: the word of the budgets of the body's call sites with fast code in place (fast_body), read here once.
+        // Not in a body with a loop: its sites would follow their budgets only at the body's next call, and a read at the
+        // loop's head costs the loop more than its sites' loads (the CPU's loop of optcarrot).
+        bool sends = false, loops = false;
+        for (const mrb::Insn &in : insns) {
+          sends = sends || ((in.op == mrb::OP_SEND || in.op == mrb::OP_SSEND || in.op == mrb::OP_SEND0 || in.op == mrb::OP_SSEND0) &&
+                            sh.methods_named.count(sym_at(irep, in.args[1], in.pc)) != 0);
+          if (in.op == mrb::OP_JMP || cond_jump(in.op))
+            loops = loops || jump_target(in, s16(in.args.at(in.op == mrb::OP_JMP ? 0 : 1))) <= in.pc;
+        }
+        if (sends && !loops && g_fe_gate && g_fast_entry && g_fe_inline_on && g_fe_calls && g_rt_direct && word_layout() && g_value_bytes == 8 &&
+            g_pointer_bytes == 8) {
+          c.fe_gate_cell = "@\"mrbbc_feg" + std::to_string(g_fe_gates++) + "\"";
+          c.fe_gate = c.fresh();
+          c.fe_gate_ok = c.fresh();
+          c.line("(let " + c.fe_gate + " long (load long " + c.fe_gate_cell + "))");
+          c.line("(let " + c.fe_gate_ok + " long " + c.fe_gate + ")");
+          c.line("(if " + c.ivar_ok + " (then) (else (set " + c.fe_gate_ok + " (const long -1))))");
+          sh.data << "(global " << c.fe_gate_cell.substr(1) << " (array 8 char) 8 8 (static) (init (zero 0 8)))\n";
+        }
       }
     }
   }

@@ -1417,6 +1417,24 @@ if [ "$VALUE" = 8 ] && [ "$TARGET" = host ] && { [ -z "${MRBBC_LOWER_ONLY:-}" ] 
     fail=1
   fi
 fi
+# FE_GATE: fast_entry_gate.rb's step, a body without a loop, reads the word of its sites' budgets once (a load of
+# mrbbc_fegN) and its sites keep their bits in it (the stores); --no-fast-entry has no word. Its jumps on a slot's word
+# test the truth first (the mask -13), its body's own reads of a slot test the word less 8, and a comparison before its
+# jump sets the branch's register to a constant on each way.
+if [ "$VALUE" = 8 ] && [ "$TARGET" = host ] && { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ fast_entry_gate == $MRBBC_LOWER_ONLY ]]; }; then
+  mrbc -o "$work/feg.rite" "$dir/fast_entry_gate.rb" > /dev/null 2>&1
+  feg() { "$work/lower" --value="$VALUE" --sym-names ${2:-} "$work/feg.rite" 2> /dev/null | grep -c "$1"; }
+  words=$(feg '(load long @"mrbbc_feg')
+  bits=$(feg '(store long @"mrbbc_feg')
+  off=$(feg 'mrbbc_feg' --no-fast-entry)
+  truth=$(feg '(const long -13))')
+  less=$(feg 'wsub long %[0-9]* (const long 8))')
+  arms=$(feg '(const bool [01])) (goto "ok')
+  if [ "$words" -lt 4 ] || [ "$bits" -lt 6 ] || [ "$off" != 0 ] || [ "$truth" -lt 2 ] || [ "$less" -lt 4 ] || [ "$arms" -lt 12 ]; then
+    echo "FAIL fast entry gate: $words reads of a body's word (4 or more expected), $bits stores of a site's bit (6 or more expected), $off lines of it with --no-fast-entry (0 expected), $truth jumps on a slot's truth first (2 or more expected), $less reads of a slot with the one test (4 or more expected), $arms ways of a comparison with the jump's constant (12 or more expected)"
+    fail=1
+  fi
+fi
 if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ prune_uncalled == $MRBBC_LOWER_ONLY ]]; then
   kept=$(prune_fns all "$dir/prune_uncalled.rb" "") pruned=$(prune_fns some "$dir/prune_uncalled.rb" --prune-uncalled)
   strict=$(prune_fns strict "$dir/rterr/prune_uncalled_computed.rb" --prune-uncalled=strict)

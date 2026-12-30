@@ -3326,7 +3326,12 @@ bool g_fe_counted = false;  // the entry being made needs no test of the count (
 // FE_INLINE: the fast code being made is a call site's own copy (fe_inline): its registers are the words of the call's vector
 // at argv, its value goes to ret and it goes on at the label done
 // (ok, self, cref, need: the caller's IVAR_DIRECT guard, the word of its self, its class and the slots the guard counted)
-struct FeInline { std::string argv, ret, done, ok, self, cref; long need = 0; };
+struct FeInline {
+  std::string argv, ret, done, ok, self, cref;
+  long need = 0;
+  std::string gate, gate_ok, gate_cell;  // (FE_GATE: the function's registers and cell, and this site's bit)
+  int bit = -1;
+};
 const FeInline *g_fe_inline = nullptr;
 // --world-enter: each method reports its start, so no method's fast code is called but through the method (g_fe_calls false)
 std::string fe_function(Shared &sh, int m, unsigned n) {
@@ -3565,10 +3570,35 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
   // that leaves no more than every other time comes back to 0. Past kFeBudget the fast code is not tried: the calls count
   // on from there, and after kFeRetry of them the cell is set back below the budget for another kFeBudget - kFeAgain
   // leaves, so a body that left for a while (a mode of the program) gets its fast code back.
+  // FE_GATE: a call site's own copy tests its bit of the function's word, which the function read at its entry: no load
+  // at the site. The bit is set while the cell is not 0, and every store of the cell (all of them rarely run) keeps the
+  // word so; the function's registers are as old as its entry, which only decides how soon a site follows its budget (a
+  // body with a loop has no word). Where the receiver's tests are the caller's guard (via_guard, below) the site reads the
+  // word that has every bit set when that guard failed, and makes no test of the guard either.
   const std::string budget = "@\"mrbbc_feb" + std::to_string(g_fe_budgets++) + "\"";
-  const std::string spent = let("long", "(load long " + budget + ")");
-  const std::string clean = let("bool", "(eq long " + spent + " (const long 0))");
-  o << "  (if " << clean << " (then) (else (goto \"fe" << bail_tag << "a\")))\n  (label \"fe" << bail_tag << "g\")\n";
+  const bool gated = inl != nullptr && inl->bit >= 0;
+  bool via_guard = false;
+  if (need > 0 && inl != nullptr && !inl->ok.empty() && g_ivar_fam.count(inl->cref) != 0) {
+    const IvarFam &f = g_ivar_fam.at(self_cls->second);
+    via_guard = f.id <= g_ivar_fam.at(inl->cref).id && g_ivar_fam.at(inl->cref).hi <= f.hi && !fe_self_object(irep);
+  }
+  std::string spent;
+  if (gated) {
+    const std::string mine = let("long", "(and long " + (via_guard ? inl->gate_ok : inl->gate) + " (const long " + num(1LL << inl->bit) + "))");
+    const std::string clean = let("bool", "(eq long " + mine + " (const long 0))");
+    o << "  (if " << clean << " (then) (else (goto \"fe" << bail_tag << "a\")))\n  (label \"fe" << bail_tag << "g\")\n";
+  } else {
+    spent = let("long", "(load long " + budget + ")");
+    const std::string clean = let("bool", "(eq long " + spent + " (const long 0))");
+    o << "  (if " << clean << " (then) (else (goto \"fe" << bail_tag << "a\")))\n  (label \"fe" << bail_tag << "g\")\n";
+  }
+  // the site's bit set or cleared in the function's cell and registers
+  auto gate_sync = [&](bool on) {
+    const std::string m = let("long", "(load long " + inl->gate_cell + ")");
+    const std::string m2 = let("long", on ? "(or long " + m + " (const long " + num(1LL << inl->bit) + "))"
+                                          : "(and long " + m + " (const long " + num(~(1LL << inl->bit)) + "))");
+    o << "  (store long " << inl->gate_cell << " " << m2 << ")\n";
+  };
   if (!standalone && !g_fe_counted && inl == nullptr) to_bail(let("bool", "(eq long %5 (const long " + num(static_cast<long long>(req << 2)) + "))"));
   for (std::uint32_t r = 0; r < irep.nregs; ++r) {
     if (r > req) {
@@ -3586,11 +3616,12 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
     // (a call site's own copy, FE_INLINE: where the receiver is the caller's self and the caller's guard holds for a family
     // inside this one's and as many slots, the tests below have been made)
     std::string tested;
-    if (inl != nullptr && !inl->ok.empty() && g_ivar_fam.count(inl->cref) != 0 &&
-        f.id <= g_ivar_fam.at(inl->cref).id && g_ivar_fam.at(inl->cref).hi <= f.hi && !fe_self_object(irep)) {
+    if (via_guard) {
       tested = new_label();
       const std::string same = let("bool", "(eq long " + reg(0) + " " + inl->self + ")");
-      o << "  (if " << inl->ok << " (then (if " << same << " (then (goto " << tested << ")))))\n";
+      // (FE_GATE: a site that came past its bit has the guard)
+      if (gated) o << "  (if " << same << " (then (goto " << tested << ")))\n";
+      else o << "  (if " << inl->ok << " (then (if " << same << " (then (goto " << tested << ")))))\n";
     }
     if (!tested.empty()) {
       obj(reg(0), kGcObj);
@@ -4058,9 +4089,21 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
           break;
         } else {  // (nil is 4 and false 0; a slot's word that nothing reads again, RAW_SLOT: unset is 12, and a Float leaves)
           const bool rawa = rawreg.at(a) != 0;
-          if (rawa) to_bail(let("bool", "(ne long " + reg(a) + " (const long 8))"));
           rawreg[a] = 0;
           const std::string t = let("long", "(and long " + reg(a) + " (const long " + (rawa ? "-13" : "-5") + "))");
+          if (rawa) {
+            // (one test where the word is true: only a word of 0, 4, 8 or 12 is then looked at for the Float's 8)
+            const std::string tr = let("bool", "(ne long " + t + " (const long 0))");
+            if (in.op == mrb::OP_JMPIF) {
+              o << "  (if " << tr << " (then (goto " << l << ")))\n";
+              to_bail(let("bool", "(ne long " + reg(a) + " (const long 8))"));
+            } else {
+              o << "  (if " << tr << " (then) (else\n";
+              to_bail(let("bool", "(ne long " + reg(a) + " (const long 8))"));
+              o << "  (goto " << l << ")))\n";
+            }
+            break;
+          }
           cnd = let("bool", std::string("(") + (in.op == mrb::OP_JMPIF ? "ne" : "eq") + " long " + t + " (const long 0))");
         }
         o << "  (if " << cnd << " (then (goto " << l << ")))\n";
@@ -4226,17 +4269,35 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
   {
     // (what comes here from above leaves, as before the cell's own code stood here)
     o << "  (goto \"fe" << bail_tag << "x\")\n  (label \"fe" << bail_tag << "a\")\n  (unlikely)\n";
+    if (gated) {
+      // (the caller's guard failed: the call, and nothing is counted; a bit another activation left set: fast code)
+      if (via_guard) o << "  (if " << inl->ok << " (then) (else (goto \"fe" << bail_tag << "o\")))\n";
+      spent = let("long", "(load long " + budget + ")");
+      const std::string none = let("bool", "(eq long " + spent + " (const long 0))");
+      o << "  (if " << none << " (then\n";
+      gate_sync(false);
+      o << "  (goto \"fe" << bail_tag << "g\")))\n";
+    }
     const std::string over = let("bool", "(lt.s long (const long " + num(kFeBudget) + ") " + spent + ")");
     const std::string on = let("long", "(wadd long " + spent + " (const long 1))");
     const std::string again = let("bool", "(lt.s long (const long " + num(kFeBudget + kFeRetry) + ") " + on + ")");
     o << "  (if " << over << " (then (if " << again << " (then (store long " << budget << " (const long " << num(kFeAgain)
       << "))) (else (store long " << budget << " " << on << "))) (goto \"fe" << bail_tag << "o\")))\n";
     const std::string less = let("long", "(wsub long " + spent + " (const long 1))");
-    o << "  (store long " << budget << " " << less << ")\n  (goto \"fe" << bail_tag << "g\")\n";
+    o << "  (store long " << budget << " " << less << ")\n";
+    if (gated) {
+      const std::string back = let("bool", "(eq long " + less + " (const long 0))");
+      o << "  (if " << back << " (then\n";
+      gate_sync(false);
+      o << "  ))\n";
+    }
+    o << "  (goto \"fe" << bail_tag << "g\")\n";
     o << "  (label \"fe" << bail_tag << "x\")\n";
     const std::string now = let("long", "(load long " + budget + ")");
     const std::string more = let("long", "(wadd long " + now + " (const long " + num(kFeLeave) + "))");
-    o << "  (store long " << budget << " " << more << ")\n  (label \"fe" << bail_tag << "o\")\n  " << bail_out << "\n";
+    o << "  (store long " << budget << " " << more << ")\n";
+    if (gated) gate_sync(true);
+    o << "  (label \"fe" << bail_tag << "o\")\n  " << bail_out << "\n";
   }
   if (!returns || open) return {};
   sh.data << "(global " << budget.substr(1) << " (array 8 char) 8 8 (static) (init (zero 0 8)))\n";
@@ -4289,6 +4350,9 @@ std::string fe_wrap(Ctx &c, int m, const std::string &ret, const std::string &ar
 // the same code on the words of the call's vector, with the call as it was where it leaves (after mrbbc_fe_undo, when it
 // writes). Small bodies only, and so many a function. "" where the call keeps the function.
 constexpr int kFeInlineInsns = 100, kFeInlineSites = 32;
+constexpr int kFeGateBits = 31;  // (FE_GATE: a site's bit is a 32-bit immediate of the test)
+bool g_fe_gate = true;  // (no switch of its own: --no-fast-entry has no fast code and no word)
+int g_fe_gates = 0;     // (the functions' words, mrbbc_fegN)
 bool g_fe_inline_on = true;
 std::string fe_inline(Ctx &c, int m, const std::string &ret, const std::string &argv, long n, const std::string &call) {
   Shared &sh = c.sh;
@@ -4308,7 +4372,8 @@ std::string fe_inline(Ctx &c, int m, const std::string &ret, const std::string &
       static_cast<int>(head.size()) > kFeInlineInsns)
     return {};
   const std::string tag = c.fresh().substr(1), logp = c.fresh();
-  FeInline fi{argv, ret, "\"fe" + tag + "d\"", {}, {}, {}, 0};
+  FeInline fi;
+  fi.argv = argv, fi.ret = ret, fi.done = "\"fe" + tag + "d\"";
   std::string pre;
   if (!c.ivar_ok.empty()) {
     // (the function's own self, R(0): the guard is about it, whatever register an inlined body calls its self)
@@ -4318,6 +4383,10 @@ std::string fe_inline(Ctx &c, int m, const std::string &ret, const std::string &
     fi.self = sw;
     fi.cref = c.ivar_cref;
     fi.need = c.ivar_need;
+    if (!c.fe_gate.empty() && c.fe_inlines < kFeGateBits) {
+      fi.gate = c.fe_gate, fi.gate_ok = c.fe_gate_ok, fi.gate_cell = c.fe_gate_cell;
+      fi.bit = c.fe_inlines;
+    }
   }
   const std::string left = "\"fe" + tag + "b\"";
   Ctx fc(sh, *body, Kind::Method, body->nregs);
