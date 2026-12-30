@@ -10,6 +10,7 @@ import re
 
 import numpy as np
 
+import vision_ffmpeg_sources
 import vision_filters
 from vision_ffmpeg_text import Expression, colour, number, options, switch
 
@@ -28,6 +29,8 @@ class Results(list):
 
 def pads(name, args):
     """How many inputs and outputs a filter has."""
+    if name in vision_ffmpeg_sources.SOURCES:
+        return 0, 1
     if name in ("split", "hstack", "vstack", "xstack", "xmedian", "mix"):
         o = options(name, args, ["outputs"] if name == "split" else FILTERS[name][1])
         n = int(number(o.get("outputs", o.get("inputs", "3" if name == "xmedian" else "2"))))
@@ -57,7 +60,8 @@ def pads(name, args):
     if name == "scale2ref":
         return 2, 2
     return {"xfade": 2, "blend": 2, "lut2": 2, "overlay": 2, "maskedthreshold": 2, "maskedmin": 3, "maskedmax": 3, "maskedmerge": 3, "threshold": 4, "maskedclamp": 3,
-            "framepack": 2, "freezeframes": 2, "alphamerge": 2, "premultiply": 2, "unpremultiply": 2, "displace": 3, "remap": 3, "haldclut": 2, "morpho": 2, "varblur": 2, "midequalizer": 2, "multiply": 2}.get(name, 1), 1
+            "framepack": 2, "freezeframes": 2, "alphamerge": 2, "premultiply": 2, "unpremultiply": 2, "displace": 3, "remap": 3, "haldclut": 2, "morpho": 2, "varblur": 2, "midequalizer": 2, "multiply": 2,
+            "psnr": 2, "identity": 2, "msad": 2, "ssim": 2, "corr": 2}.get(name, 1), 1
 
 
 def evaluate(name, text, env, never=()):
