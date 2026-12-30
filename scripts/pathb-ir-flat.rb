@@ -7,7 +7,7 @@
 #   scripts/pathb-ir-flat.rb [--prune-unused] [--strip-leaf-eh] [--inline] [--hoist-pure] [--shrink-eh-frames] [--scope-facts]
 #                            [--max-depth=N] [--max-callee=N] [--max-caller=N] [--big-caller=N] [--max-growth=F] [--max-plain-growth=F] [--max-tiny=N] [--tiers=A,B]
 #                            [--nothrow-extern=NAME,NAME] [--drop-imported=FILE] [--unit-budgets=FILE] [--report]
-#                            [--parts=N [--min=BYTES] [--min-total=BYTES] --prefix=PATH] [FILE.ir | -]
+#                            [--parts=N [--min=BYTES] [--min-total=BYTES] [--jobs=N] --prefix=PATH] [FILE.ir | -]
 #
 # --parts: the module as parts that are compiled side by side (FlatSplit), or on standard output when it is not cut.
 #
@@ -376,6 +376,190 @@ def flat_external_root?(f)
     end
   end
   !local
+end
+
+# Before the module is read: the text of the definitions that --prune-unused would drop is left out, so that it is not made
+# atoms and forms first (a unit of <regex> or of a compile-time library is a few used functions among thousands of inline ones:
+# reading them was most of this script's time). It works on the text as the front end lays it out (be/nfcxx_ir.c: a form of the
+# module starts a line, what is in it is on that line or on indented ones) and keeps at least what FlatPrune keeps, which
+# runs after it as before: a name counts as used wherever a kept form has it in quotes, a definition is a root unless its
+# own children say `(static)` or `(weak)` and nothing in it says constructor, destructor, thread, used or a weak
+# attribute, and what an x87 thunk names stays. Any other layout (a hand-written file, the one-line forms of
+# pathb-ir-opt.rb where a definition's linkage is not found) is read whole. NFCXX_IR_FLAT_PREFILTER=0 turns it off.
+class FlatPrefilter
+  # The text with the unused definitions left out, or nil when all of it is to be read.
+  def run(whole)
+    text = whole.b   # (bytes: a name may be in any encoding, and the places are bytes)
+    n = text.bytesize
+    starts = []
+    i = 0
+    while i < n
+      b = text.getbyte(i)
+      if b == 40
+        starts << i
+      elsif b != 32 && b != 10 && b != 9 && b != 13
+        return nil   # something else starts a line: not the layout this knows
+      end
+      nl = text.index("\n", i)
+      break if nil == nl
+
+      i = nl + 1
+    end
+    return nil if starts.length < 2
+    return nil unless text.byteslice(0, starts[0]).strip.empty?
+
+    count = starts.length
+    starts << n
+    name = []       # of the chunk k: the name it defines, or nil (it stays)
+    root = []
+    defs = {}       # a name -> the chunks that define it
+    queue = []
+    k = 0
+    while k < count
+      c = text.byteslice(starts[k], starts[k + 1] - starts[k])
+      if c.count("(") != c.count(")") || c.count("\"") % 2 != 0 || c.include?("\\")
+        inside = strings(c)
+        return nil if nil == inside
+
+        depth = c.count("(") - c.count(")")
+        inside.each { |x| depth -= x.count("(") - x.count(")") }
+        return nil if depth != 0
+      end
+      kind = c.start_with?("(function \"") ? 1 : (c.start_with?("(global \"") ? 2 : (c.start_with?("(data \"") ? 3 : 0))
+      nm = kind == 0 ? nil : defined_name(c, kind == 1 ? 11 : (kind == 2 ? 9 : 7))
+      if nil == nm
+        inside = strings(c)
+        return nil if nil == inside
+
+        inside.each { |x| queue << x }
+        inside.each { |x| queue << "__nfcxx_ldr_" + x } if c.start_with?("(x87-thunk ")
+      else
+        name[k] = nm
+        (defs[nm] ||= []) << k
+        if kind != 3 && !local?(c)
+          root[k] = true
+          queue << nm
+        end
+      end
+      k += 1
+    end
+    # (vtable_root? of FlatPrune, with the functions that are roots here)
+    prefixes = []
+    k = 0
+    while k < count
+      prefixes << name[k] if root[k] && text.getbyte(starts[k] + 1) == 102   # (function
+      k += 1
+    end
+    defs.each_key do |nm|
+      next unless nm.start_with?("_ZTV") && !nm.start_with?("_ZTVZ")
+
+      inner = nm.byteslice(4, nm.bytesize - 4)
+      inner = inner.byteslice(1, inner.bytesize - 2) if inner.start_with?("N") && inner.end_with?("E")
+      a = "_ZN" + inner
+      b = "_ZNK" + inner
+      queue << nm if prefixes.any? { |fn| fn.start_with?(a) || fn.start_with?(b) }
+    end
+    seen = {}
+    keep = []
+    until queue.empty?
+      nm = queue.pop
+      next if seen[nm]
+
+      seen[nm] = true
+      of = defs[nm]
+      next if nil == of
+
+      of.each do |d|
+        next if keep[d]
+
+        keep[d] = true
+        inside = strings(text.byteslice(starts[d], starts[d + 1] - starts[d]))
+        return nil if nil == inside
+
+        inside.each { |x| queue << x unless seen[x] }
+      end
+    end
+    out = whole.byteslice(0, 0)
+    dropped = 0
+    k = 0
+    while k < count
+      if nil == name[k] || keep[k]
+        out << whole.byteslice(starts[k], starts[k + 1] - starts[k])
+      else
+        dropped += 1
+      end
+      k += 1
+    end
+    dropped == 0 ? nil : out
+  end
+
+  # What is in quotes in c, each without its quotes (the names: "x", $"x", &"x", @"x"), or nil when a quote is not closed.
+  def strings(c)
+    out = []
+    p = c.index("\"")
+    until nil == p
+      q = p + 1
+      while true
+        q = c.index("\"", q)
+        return nil if nil == q
+
+        back = q - 1
+        back -= 1 while back > p && c.getbyte(back) == 92
+        break if (q - 1 - back) % 2 == 0
+
+        q += 1
+      end
+      out << c.byteslice(p + 1, q - p - 1)
+      p = c.index("\"", q + 1)
+    end
+    out
+  end
+
+  # The name that the definition c gives, which starts at at; nil unless it is a plain one that a space or the line's end follows
+  # and the chunk is the one form (it ends where its last parenthesis closes).
+  def defined_name(c, at)
+    q = c.index("\"", at)
+    return nil if nil == q || q == at
+
+    nm = c.byteslice(at, q - at)
+    return nil if nm.include?("\\")
+
+    after = c.getbyte(q + 1)
+    return nil unless after == 32 || after == 10
+    return nil unless c.rstrip.end_with?(")")
+
+    nm
+  end
+
+  # Whether flat_external_root? says no to the definition c: one of its own children is (static ...) or (weak), and nothing in it
+  # is one of the heads that make a root whatever else it says.
+  def local?(c)
+    return false if c.include?("(constructor") || c.include?("(destructor") || c.include?("(thread") || c.include?("(used") ||
+                    c.include?("(weak ")
+
+    ["(static)", "(static ", "(weak)"].each do |mark|
+      at = c.index(mark)
+      tries = 0
+      until nil == at || tries == 4
+        return true if depth_at(c, at) == 1
+
+        tries += 1
+        at = c.index(mark, at + 1)
+      end
+    end
+    false
+  end
+
+  # How many forms are open in c before the byte at stop, or -1 when that is inside quotes.
+  def depth_at(c, stop)
+    head = c.byteslice(0, stop)
+    inside = strings(head)
+    return -1 if nil == inside
+
+    depth = head.count("(") - head.count(")")
+    inside.each { |x| depth -= x.count("(") - x.count(")") }
+    depth
+  end
 end
 
 # --prune-unused (prune_pass of pathb-ir-opt.rb with UNUSED_ROOTS): the functions, globals and data that a definition of external
@@ -792,6 +976,7 @@ class FlatInline < FlatPass
     @hoist_buf = FlatBuf.new
     @last_buf = FlatBuf.new
     @fns = []        # the number of a name -> the function
+    @cycles = []     # the number of a name -> whether that function is in a call cycle
     @k = 0           # the copies made
     @once = []
     @a0 = ir.atom("0")
@@ -949,7 +1134,7 @@ class FlatInline < FlatPass
       i += 1
     end
     h = head_facts(f)
-    b.refused = frame || named || h.ctor || h.weak_attr || (h.noinline && !empty_body?(f)) || signature_refused?(f, rets)
+    b.refused = frame || named || @cycles[f.sym] || h.ctor || h.weak_attr || (h.noinline && !empty_body?(f)) || signature_refused?(f, rets)
     b
   end
 
@@ -978,6 +1163,85 @@ class FlatInline < FlatPass
       return true if !head_facts(f).always && !@once[f.sym] && !body_facts(f).asm
     end
     body_facts(f).refused
+  end
+
+  # ---- call cycles ----
+
+  # The numbers of the functions that f calls directly (cycle_functions of pathb-ir-opt.rb: an address that is only taken is
+  # no call).
+  def direct_callees(f)
+    op = f.op
+    span = f.span
+    syms = @ir.syms
+    kinds = @ir.kinds
+    found = {}
+    i = 0
+    n = op.length
+    while i < n
+      if op[i] == :call && span[i] > 0
+        j = i + 1
+        e = i + span[i]
+        j += span[j] == 0 ? 1 : span[j] if j < e
+        if j < e && span[j] == 0
+          t = op[j]
+          found[syms[t]] = true if t.is_a?(Integer) && t >= 0 && kinds[t] == FlatIR::FUNC && @fns[syms[t]]
+        end
+      end
+      i += 1
+    end
+    found.keys
+  end
+
+  # Marks in @cycles the functions that are reachable from their own callees: Tarjan's strongly connected components, with its
+  # own stack (call chains are long).
+  def find_cycles(forms)
+    refs = []
+    forms.each { |f| refs[f.sym] = direct_callees(f) if f.sym }
+    index = []
+    low = []
+    path = []
+    on_path = []
+    count = 0
+    forms.each do |f|
+      root = f.sym
+      next if root.nil? || index[root]
+
+      index[root] = low[root] = count
+      count += 1
+      path << root
+      on_path[root] = true
+      work = [[root, 0]]
+      until work.empty?
+        frame = work.last
+        v = frame[0]
+        w = refs[v][frame[1]]
+        if w
+          frame[1] += 1
+          if !index[w]
+            index[w] = low[w] = count
+            count += 1
+            path << w
+            on_path[w] = true
+            work << [w, 0]
+          elsif on_path[w] && index[w] < low[v]
+            low[v] = index[w]
+          end
+          next
+        end
+        work.pop
+        low[work.last[0]] = low[v] if !work.empty? && low[v] < low[work.last[0]]
+        next unless low[v] == index[v]
+
+        members = []
+        loop do
+          m = path.pop
+          on_path[m] = false
+          members << m
+          break if m == v
+        end
+        members.each { |m| @cycles[m] = true } if members.length > 1 || refs[v].include?(v)
+      end
+    end
   end
 
   # ---- a callee's templates ----
@@ -1962,6 +2226,7 @@ class FlatInline < FlatPass
       f.sym = @ir.syms[f.op[1]]
       fns[f.sym] = f
     end
+    find_cycles(forms)
     counts = @ref_count = Array.new(@ir.texts.length, 0)
     total = 1
     forms.each do |f|
@@ -2037,6 +2302,7 @@ class FlatInline < FlatPass
     # the templates and the lists of calls have served
     forms.each { |f| f.info = f.sites = nil }
     @fns = []
+    @cycles = []
     $stderr.write("pathb-ir-flat: made #{inlined} copies\n") if report
     forms
   end
@@ -3039,7 +3305,7 @@ end
 
 FLAT_USAGE = "usage: pathb-ir-flat.rb [--prune-unused] [--strip-leaf-eh] [--inline] [--hoist-pure] [--shrink-eh-frames] [--merge-functions] " \
              "[--scope-facts] [--max-depth=N] [--max-callee=N] [--max-caller=N] [--big-caller=N] [--max-growth=F] [--max-plain-growth=F] [--max-tiny=N] [--tiers=A,B] " \
-             "[--nothrow-extern=NAME,NAME] [--drop-imported=FILE] [--unit-budgets=FILE] [--report] [--parts=N [--min=BYTES] [--min-total=BYTES] --prefix=PATH] [FILE.ir | -]\n"
+             "[--nothrow-extern=NAME,NAME] [--drop-imported=FILE] [--unit-budgets=FILE] [--report] [--parts=N [--min=BYTES] [--min-total=BYTES] [--jobs=N] --prefix=PATH] [FILE.ir | -]\n"
 
 # --merge-functions: the calls of a copy of a function (an inline function or a template's instance, or a static function) that is
 # the same as another but for the types its pointers point to go to that other one, as vector<A*>::push_back's to vector<B*>'s. The
@@ -3313,7 +3579,7 @@ class FlatSplit
   # the least IR text of a part (pathb-lto-split.rb's MIN_PART)
   MIN_PART = 200_000
 
-  attr_accessor :parts, :min, :least, :prefix
+  attr_accessor :parts, :min, :least, :prefix, :jobs
 
   def initialize(ir)
     @ir = ir
@@ -3321,6 +3587,7 @@ class FlatSplit
     @min = MIN_PART
     @least = 0
     @prefix = nil
+    @jobs = 1
   end
 
   # The bytes of the text of the nodes [i, stop) of f, each with the space or the parenthesis that follows it.
@@ -3412,6 +3679,19 @@ class FlatSplit
     return text << " 1 1 (extern))\n" if op[0] == :data
 
     text << (marked?(f, :thread, 1) ? " (thread) (extern))\n" : " (extern))\n")
+  end
+
+  # Writes the part p: the module's head and what every part has, the declarations of what it names of part 0, its forms; and the
+  # list of its definitions that other parts name.
+  def write_part(p, head, named, decls, list, globalize)
+    text = head.dup
+    named.each { |s| text << decls[s] if decls[s] } if p > 0
+    text << "\n"
+    File.open("#{@prefix}#{p}.ir", "wb") do |io|
+      io.write(text)
+      list.each { |f| io.write(@ir.show(+"", f) << "\n") }
+    end
+    File.write("#{@prefix}#{p}.globalize", globalize)
   end
 
   # Writes the parts of forms, and what the caller joins their objects with (PATH<K>.globalize, PATH.localize). Returns their number,
@@ -3518,31 +3798,55 @@ class FlatSplit
         return 0 if decls[s].nil?
       end
     end
+    # which definitions other parts name (the lists are small: made here, in the parts' order)
     localize = +""
     local = {}
+    globalized = []
     n.times do |p|
       globalize = +""
-      text = @ir.show(+"", forms[0]) << "\n"
-      common.each { |f| @ir.show(text, f) << "\n" }
-      named[p].each { |s| text << decls[s] if decls[s] } if p > 0
-      text << "\n"
-      File.open("#{@prefix}#{p}.ir", "wb") do |io|
-        io.write(text)
-        out[p].each do |f|
-          io.write(@ir.show(+"", f) << "\n")
-          next unless internal?(f)
+      out[p].each do |f|
+        next unless internal?(f)
 
-          s = syms[f.op[1]]
-          next unless (0...n).any? { |q| q != p && marks[q][s] }
+        s = syms[f.op[1]]
+        next unless (0...n).any? { |q| q != p && marks[q][s] }
 
-          name = @ir.texts[s]
-          globalize << name << "\n"
-          localize << name << "\n" unless local[s]
-          local[s] = true
-        end
+        name = @ir.texts[s]
+        globalize << name << "\n"
+        localize << name << "\n" unless local[s]
+        local[s] = true
       end
-      File.write("#{@prefix}#{p}.globalize", globalize)
+      globalized << globalize
     end
+    head = @ir.show(+"", forms[0]) << "\n"
+    common.each { |f| @ir.show(head, f) << "\n" }
+    # The text of a part is its own work, and most of this pass's time: with --jobs=N, N processes write the parts side by side
+    # (each a copy of this one, so nothing is sent between them). A process that cannot be made leaves its parts to this one.
+    workers = [@jobs, n].min
+    pids = []
+    mine = []
+    n.times { |p| mine << p if workers < 2 || p % workers == 0 }
+    (1...workers).each do |w|
+      pid = begin
+        fork do
+          n.times { |p| write_part(p, head, named[p], decls, out[p], globalized[p]) if p % workers == w }
+          $stdout.flush
+          exit!(0)
+        end
+      rescue NotImplementedError, SystemCallError
+        nil
+      end
+      if pid then pids << pid
+      else n.times { |p| mine << p if p % workers == w }
+      end
+    end
+    mine.each { |p| write_part(p, head, named[p], decls, out[p], globalized[p]) }
+    failed = false
+    pids.each do |pid|
+      Process.wait(pid)
+      failed = true unless $?.exitstatus == 0
+    end
+    raise FlatError, "a process that wrote a part of the module failed" if failed
+
     File.write("#{@prefix}.localize", localize)
     n
   end
@@ -3601,6 +3905,7 @@ def flat_main(argv)
     elsif a.start_with?("--min=") then split.min = a[6..-1].to_i
     elsif a.start_with?("--min-total=") then split.least = a[12..-1].to_i
     elsif a.start_with?("--prefix=") then split.prefix = a[9..-1]
+    elsif a.start_with?("--jobs=") then split.jobs = a[7..-1].to_i
     elsif a.start_with?("--max-depth=") then pass.max_depth = a[12..-1].to_i
     elsif a.start_with?("--max-callee=") then pass.max_callee = a[13..-1].to_i
     elsif a.start_with?("--max-caller=") then pass.max_caller = a[13..-1].to_i
@@ -3626,6 +3931,10 @@ def flat_main(argv)
     end
     raise FlatUnsupported, "a device module" if inline && !prune && text.include?("__nfcxx_sycl_entry_")
 
+    if prune && ENV["NFCXX_IR_FLAT_PREFILTER"] != "0"
+      used = FlatPrefilter.new.run(text)
+      text = used unless nil == used
+    end
     forms = ir.read(text).forms
     text = nil
     # the order of pathb-ir-opt.rb's main, which says why

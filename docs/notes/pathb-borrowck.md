@@ -4200,6 +4200,10 @@ An apt or distribution Ruby is usually older than 4.0; building 4.0 from source 
 
 ## Driver
 
+A command that names a C++ source and has neither a flag nor `NFCXX_BORROWCK` gets `-fborrowck=warn`; `-fno-borrowck` and
+`NFCXX_BORROWCK=0` turn it off. A C source is checked only when asked. A check of 10 s or more under CRuby names the missing native
+checker (`NFCXX_BORROWCK_NOTES=1`: every check under CRuby does).
+
 `nfcxx -fborrowck` runs the checker on each Path B compile, in the mode the tally measures (inferred loan ends and
 summaries, the runtime, libc, string, heap, stdio, container and stdlib effects, emitted functions only), with `--lenient-init`
 ("Valid C++", below). The driver takes the flag in `scripts/nfcxx.rb` and exports `NFCXX_BORROWCK=1`, which
@@ -4236,7 +4240,7 @@ file as without the flag. It is written beside the output and renamed once the c
   `scripts/`, the checker and its effects among them, and only a build that succeeds is stored, so an object that it gives back was
   checked by the same checker. The notes of that check are not printed again.
 
-`tests/borrowck/run.sh` covers the clean, dangling, uninitialized, refused, `-c`, default-off, cache, driver-route, valid-C++, unchecked-attribute
+`tests/borrowck/run.sh` covers the clean, dangling, uninitialized, refused, `-c`, default, cache, driver-route, valid-C++, unchecked-attribute
 and refusal-does-not-hide-error cases, and the counted writes and stdio calls (`memcpy_ok.cpp`, `memcpy_uninit.cpp`).
 
 ### Valid C++
@@ -4462,8 +4466,11 @@ A function of more than 20000 statements that has an opaque one is refused (`ASS
 
 #### Kept results
 
-With a compile cache (`--cache=DIR`, `NFCXX_CACHE`) or `NFCXX_BORROWCK_CACHE=DIR` (`0`: none) the checker keeps what it found of each
-function in `borrowck/VERSION` there (its own `--cache DIR`; VERSION is a digest of the checker). An object that the compile cache
+The checker keeps what it found of each function (its own `--cache DIR`), in a directory named VERSION, a digest of the checker:
+under `NFCXX_BORROWCK_CACHE=DIR` (`0`: keep nothing), else under `borrowck/` of a compile cache (`--cache=DIR`, `NFCXX_CACHE`),
+else under `nfcxx/borrowck/` of the user's cache directory (`XDG_CACHE_HOME`, else `~/.cache`). From that last one, a version that
+no compile used for 14 days is removed; a directory that was named is left as it is. Its size: 14 MB of entries for a 26 MB IR dump,
+56 MB for an 89 MB one. An object that the compile cache
 gives back needs no check at all; this is for a file that was edited, whose other functions are as they were.
 
 The key of a function (`BorrowCache`) is a digest of all that its search and check read: its text, what the module says of each name
@@ -4473,6 +4480,14 @@ as it was leaves its callers' results too. The `(loc ...)` statements are not in
 diagnostic, which names a line, is not kept and is found again each time. Neither is one that asked `MayFree`, which looks at the whole
 module. Anything new that the checker reads must be in the key: `tests/borrowck/run.sh` runs programs that use the same names for
 different things on one cache.
+
+With `NFCXX_BORROWCK_HEAP_CACHE=1` (the checker's `--cache-heap`; off by default) the walk that looks for released memory
+(`HeapUse`) is kept too, one walk of a function at a time (of more than 200 forms: a smaller
+one costs about as much to read back), under its text and the offsets of
+the optionals' flags. It asks other functions for their summaries while it goes, so each question and its answer are kept with the
+result, which is used only when every question is answered the same now. A walk that found an error is not kept. Anything else that
+`HeapWalk` comes to read must be in the key or asked through `HeapUse#ask`. On an 89 MB IR dump it made a native recheck no faster
+(10.15 s without, 10.46 s with) and the entries 56 to 70 MB.
 
 Files share few results: the library functions that are searched are mostly instances for a file's own types (nfcast_js_regex and
 nfcuop_hir have 9 functions in common, of 726 and 576).

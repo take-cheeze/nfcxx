@@ -121,13 +121,15 @@ not see a file's metadata: a rotation, or a mark that the frames have the full r
 | | filters |
 |---|---|
 | proved (`lean/Vision`) | `negate lut lutyuv lutrgb limiter hflip vflip transpose crop convolution erosion dilation` |
-| sizes and formats | `scale scale2ref format noformat null copy fifo perms pad fillborders setsar setdar setfield setrange setparams scroll swaprect shufflepixels super2xsai hqx xbr epx` |
+| sizes and formats | `scale scale2ref zoompan format noformat null copy pixdesctest realtime cue fifo perms pad fillborders setsar setdar setfield setrange setparams scroll swaprect shufflepixels super2xsai hqx xbr epx` |
 | windows | `boxblur avgblur unsharp cas median removegrain inflate deflate pixelize chromanr yaepblur deband gradfun guided noise bitplanenoise pp7 nlmeans smartblur sab`, and `erosion` and `dilation` with thresholds |
 | edges | `sobel prewitt roberts scharr kirsch edgedetect` |
 | colour | `eq hue curves colorlevels colormatrix colorchannelmixer colorbalance colorcontrast colorcorrect vibrance colortemperature colorize huesaturation selectivecolor chromahold lut1d lut3d haldclut colorspace pseudocolor monochrome vignette` |
+| float planar RGB (below) | `exposure tonemap multiply` (and `colorchannelmixer colorlevels` again) |
 | alpha, and what is keyed | `alphaextract alphamerge colorkey colorhold chromakey lumakey hsvkey hsvhold despill` |
 | warps | `rotate shear perspective lenscorrection displace` |
 | wavelets | `vaguedenoiser owdenoise` |
+| a transform of blocks | `dctdnoiz` |
 | pictures of a sphere | `v360` |
 | an expression for each pixel | `geq` |
 | planes, fields, drawing | `extractplanes mergeplanes shuffleplanes swapuv chromashift rgbashift field il fieldorder drawbox drawgrid delogo removelogo stereo3d` |
@@ -136,22 +138,36 @@ not see a file's metadata: a rotation, or a mark that the frames have the full r
 | a radius for each pixel from a second video | `varblur` |
 | counts of the pixels of each value | `histeq midequalizer histogram waveform vectorscope` |
 | the pixels' values written out | `datascope` |
-| several images | `split hstack vstack xstack overlay blend lut2 maskedmin maskedmax maskedmerge maskedthreshold maskedclamp threshold limitdiff mix xmedian premultiply unpremultiply framepack` |
+| deinterlacing down each column | `pp`, its deinterlacers only (see below) |
+| several images | `split hstack vstack xstack overlay blend lut2 maskedmin maskedmax maskedmerge maskedthreshold maskedclamp threshold limitdiff mix xmedian premultiply unpremultiply framepack remap` (maps in gray16le) |
+| one video into another | `xfade` (and `concat` of video, not counted) |
 | frames around each one | `tmix tmedian tblend tlut2 amplify atadenoise dedot tmidequalizer`, and for interlaced video `yadif bwdif w3fdif kerndeint phase` |
-| other numbers of frames | `framestep shuffleframes tile untile weave doubleweave separatefields tinterlace interlace telecine framerate` |
+| other numbers of frames | `framestep shuffleframes tile untile weave doubleweave separatefields tinterlace interlace telecine framerate minterpolate` (`mi_mode` `dup` and `blend`) |
+| fields of the frames around | `fieldhint` (`mode=pattern`) `fieldmatch` (`combmatch=none`) |
 | frames taken out, again or in another order | `trim` (by frame numbers) `tpad` (copies of the first or last frame) `loop reverse random` (with a seed) `select` (expressions of `n` that repeat) `interleave streamselect freezeframes` |
 | the frame's number or time, and the rate | `fade` `fps` `setpts` (`PTS`, `PTS-STARTPTS`, `N/FRAME_RATE/TB`) `deflicker` (the am, hm and qm means) |
-| what goes from frame to frame | `lagfun` |
+| what goes from frame to frame | `lagfun photosensitivity backgroundkey hqdn3d` (below) |
+| what a measuring filter marks on the picture | `signalstats` with `out=` |
 | frames kept by what is in them | `mpdecimate decimate thumbnail` |
+| measured and printed, the picture going through (below) | `psnr identity msad ssim blackdetect bbox cropdetect scdet freezedetect vmafmotion corr idet siti blurdetect blockdetect blackframe` |
+| sources inside a graph (below) | `color smptebars smptehdbars pal75bars pal100bars rgbtestsrc yuvtestsrc haldclutsrc colorchart zoneplate` |
 
-That is 184 of the 301 video filters of ffmpeg 6.1.1 that run on the CPU (another 67 need a GPU or a device): 61%, on 17 of its pixel
+**Sources** are those whose picture does not change with time; a source is constants of the model (`vision_ffmpeg_sources.py`). A
+graph may consist of sources alone, or put them and one video together. A source never ends, so next to the video each filter that
+takes both must end with it (`shortest=1`, or a filter that ends with its first input), its rate must be the video's (`r=`), `d=`
+is refused, and `vision_run.py` needs a video to read. Behind a source `format=` must say what it draws in, where it can draw in
+several formats. Refused: `nullsrc` (memory that was not written), sources that move (`testsrc testsrc2 mandelbrot life cellauto
+sierpinski gradients mptestsrc`), `zoneplate` with a phase that changes with time, `allrgb` and `allyuv` (16 million pixels of
+constants), `colorspectrum`, a picture over 2^20 pixels, and patches of `colorchart` that are not square.
+
+That is 228 of the 301 video filters of ffmpeg 6.1.1 that run on the CPU (another 67 need a GPU or a device): 76%, on 18 of its pixel
 formats. Some options are refused by name. All but the first row are written in Python after ffmpeg's C and assembly (`vision_filters.py`,
-`vision_ffmpeg_filters.py`; for warps, `geq` and what else is new with them `vision_filters_warp.py`, `vision_filters_geq.py`, `vision_ffmpeg_warp.py`; for noise and wavelets `vision_filters_denoise.py`, for `v360` `vision_filters_360.py`, their options in `vision_ffmpeg_denoise.py`; for alpha and the others of that batch `vision_filters_key.py`, `vision_ffmpeg_key.py`; for the last six rows `vision_filters_time.py`, `vision_ffmpeg_time.py`, and `vision_filters_content.py` for the choice of frames), in exact integers, or in float32 or double with the same operations in the same order: tested, not proved. The filters that count pixels are in `vision_filters_counts.py` and `vision_ffmpeg_counts.py`; their
+`vision_ffmpeg_filters.py`; for warps, `geq` and what else is new with them `vision_filters_warp.py`, `vision_filters_geq.py`, `vision_ffmpeg_warp.py`; for noise, wavelets and `dctdnoiz` `vision_filters_denoise.py`, for `v360` `vision_filters_360.py`, their options in `vision_ffmpeg_denoise.py`; for alpha and the others of that batch `vision_filters_key.py`, `vision_ffmpeg_key.py`; for the rows over time `vision_filters_time.py`, `vision_ffmpeg_time.py`, and `vision_filters_content.py` for the choice of frames), in exact integers, or in float32 or double with the same operations in the same order: tested, not proved. The filters that count pixels are in `vision_filters_counts.py` and `vision_ffmpeg_counts.py`; their
 counts come from `ScatterElements` that adds. Refused: `histeq`'s antibanding (it draws numbers one pixel after the other); `histogram`'s
 logarithmic levels; `waveform`'s other filters than lowpass, its envelope, graticule and tints; `vectorscope`'s mode `color4`, envelope,
 graticule, thresholds, tints and gray frames; `midequalizer` over 2^24 pixels. `datascope` (every mode, both formats of numbers, the axes) is in `vision_filters_scope.py`: each number has a fixed
 place, so a byte of the picture is a table of the pixel's value; a picture above 4096 pixels across or down is refused,
-as are axes that do not fit, and one-row packed frames (which the C generator does not take at all). `front.py`
+as are axes that do not fit. `front.py`
 compares each with ffmpeg, those of two images on all 65536 pairs of pixels, and random chains of all of them.
 
 `maskfun` and `normalize` need the sum, the least and the largest of a whole plane. The models get them from `Add`, `Min` and `Max` of the
@@ -174,6 +190,9 @@ off). It is not the vectorizer's work: 8 places fill a vector of 32-bit words, s
 loop behind does not get forwarded, and that was slower than the scalar reads (deband 8.19 ms against 7.27 at 1080p). Gathering
 32 bytes and storing them at once takes `deband` from 7.33 to 6.38 ms and `rotate` from 8.62 to 7.91 on one thread of a
 Sapphire Rapids Xeon. Where gathers are microcode (Intel before it, with the Downfall mitigation) they may well lose.
+A row whose places take a division has none (`image_pick`, the reads one at a time): the divider is what it waits for, and
+gathers in a loop of their own only add to that. `perspective`, 1080p gray on one thread: 8.7 ms with them, 5.4 without
+(gcc 5.3 with `-mavx2`, 4.6 with `-march=native`).
 
 The loops that resample a row (`scale`, `smartblur`) bring the pixels from a window of the row with a permutation of bytes and
 multiply them with `vpmaddwd`, which the vectorizer makes neither of. With `-mavx2` (or AVX-512 VBMI) `nfcc` gets them as asm over
@@ -191,15 +210,55 @@ is the eight reads at computed places for each pixel, not the sums (about 2.5 ms
 `morpho` reads its element from the second input anew for every frame, so the element's pixels are data of the model and the
 work grows with its size: above 121 pixels it is refused, as is `structure=first`.
 
+Frames of float planar RGB (gbrpf32le) are three float32 inputs, and the models of their filters are standard operators of one
+pixel each (`vision_ffmpeg_float.py`), which `uopgen/targets/host_float.rb` makes C of; no product and sum are fused, and NaNs,
+infinities and negative zeros come out as ffmpeg's (where two NaNs meet in one sum or product, which one's sign stays is not
+promised). The frames must be read in this format: ffmpeg converts to and from it through YUV, which is not modelled, so `format`
+and `scale` to or from it are refused, as are all other filters of such frames but `split`. `tonemap=gamma` (the maths library's `pow`),
+`desat` on frames that have a matrix, `pc` of `colorchannelmixer`, `preserve` of `colorlevels` and levels measured from the frame are
+refused; `lut3d` of float frames too (its x86 code fuses products and sums).
+
+`dctdnoiz` is its C in float32 operators, operation for operation: the DCT of the blocks of 8 at every place, then the terms
+that each block adds to a pixel, in the order in which one thread adds them. Only that: with steps between the blocks
+(`overlap` below 7) ffmpeg's threads start them at different rows, so its output depends on their number, and `n=4` and `expr`
+are refused too. A frame makes a model of some 6000 nodes, whose C takes gcc most of a minute.
+
+`pp` is libpostproc as built for SSE2, whose averages round up: `li ci md fd l5 lb`, each alone, also with `|y` (not on the chroma) or `|n`
+(not on the luma). The deblocking and denoising subfilters (and so the default, `de`) are refused, as are frames of fewer than 16 rows and `l5`
+on subsampled chroma whose columns are not a multiple of 8 (the library's two line buffers overlap there).
+
+`minterpolate` in its default mode searches for motion, and `combmatch` of `fieldmatch` looks for combs in what it made; both are
+refused, as are `fieldhint`'s modes `absolute` and `relative` (they end the video where the file of hints does) and its hint `+`, and
+`pullup`, whose choice of fields goes from field to field with what it chose before. `realtime` and `cue` only wait. For planes of 4:4:4
+chroma `fieldmatch` compares what 6.1.1 does, whose rows of differences are shorter than the plane and overlap.
+
+The measuring filters leave the picture as it is, and `vision_run.py` prints ffmpeg's lines of them, which `video.py` compares
+(`vision_ffmpeg_measure.py`, and `vision_filters_measure.py` for their part in the model). The model reads the pixels and writes, for each
+frame, sums of each row, column or 4x4 block into images that go from one frame to the next; Python makes the text of them, in the same
+double and float arithmetic. Nothing of it is in the frames or in a metadata file, so `metadata`, `signature` and options such as
+`stats_file` are refused. Also refused: these filters behind one that takes frames out, adds or waits for them, `-t`, `-to` and
+`-frames:v` (ffmpeg may give the filter more frames than the output has), `scdet=sc_pass=1`, `cropdetect=mode=mvedges` (it needs the
+decoder's motion vectors) and, in a graph of several videos, all of them but `psnr identity msad ssim corr`. `ssim` of a yuva format is
+refused because ffmpeg leaves the alpha out before the filter.
+
+For `corr`, `idet`, `siti`, `blurdetect` and `blockdetect` the model only hands the planes over, and all their arithmetic is numpy in
+the report: exact, in the same order as the C, but not compiled. `blackframe` also prints each picture's type, which only the decoder
+knows: `vision_run.py` decodes the video once more, with `showinfo`, to read it. `idet` marks the frames' field order, so filters behind
+it that need one are refused, and `analyze_interlaced_flag` is refused. `blurdetect` takes `planes=1` only; `siti` prints nothing
+without `print_summary`.
+
 Refused, because ffmpeg itself does not give one answer: `unsharp` on an image too low for its threads (nothing is written), `il` with an
 odd number of rows, `fillborders` whose source is a border, `colormatrix` on yuv420p with an odd number of rows (it writes behind the
 image; 6.1.1 aborts). `detelecine` of 6.1.1 hands on frames that are its own memory, which it
-writes again for the next one, so its output differs from run to run. `vibrance` and `colorlevels` of 6.1.1 step through rows wrongly on several threads when they cannot work in place;
+writes again for the next one, so its output differs from run to run. So does `thistogram`, which draws each column into the
+frame that it has already handed on. `zoompan` takes `d=1`, expressions that are the same for every frame and `fps` equal to the
+video's. `vibrance` and `colorlevels` of 6.1.1 step through rows wrongly on several threads when they cannot work in place;
 the models are what one thread gives. Parts of `pseudocolor` on subsampled formats start at a row of the
 other plane that is not theirs when the number of threads does not divide the height. Not there: what depends on
-what the filter made before in a way that needs a loop over the pixels (`hqdn3d`), `estdif`, modes that choose by looking at the picture (`phase=A`), recursive float filters (`gblur`, whose x86 passes of 6.1.1 use fused multiply-add and, with SSE4, another order of
+what the filter made before in a way that needs a loop over the pixels (but for `hqdn3d`, below; `estdif`, which carries the slope that it found along each line), modes that choose by looking at the picture (`phase=A`), recursive float filters (`gblur`, whose x86 passes of 6.1.1 use fused multiply-add and, with SSE4, another order of
 the arithmetic, so they do not give what the C gives), and `deblock`: where one
-row of an edge does not fit its limits, 6.1.1 looks at that row again and again and leaves the rows below it, so each block depends on all above it.
+row of an edge does not fit its limits, 6.1.1 looks at that row again and again and leaves the rows below it, so each block depends on all above it. `grayworld` is not there: it takes the logarithm and the exponential of every pixel by the maths library, which ONNX Runtime's are not. `greyedge` is not there: 6.1.1 writes its result as if the rows had no gaps between them, and with its default `minknorm=1` adds floats in an order that depends on the threads.
+`hqdn3d` denoises along each row, then down the columns, then from frame to frame. The first two are each an ONNX `Scan` whose body is one step, `r = x + table[(r before - x) >> 4]`; the C generator knows that one body (`Ints.recur`) and makes a loop of it, the rows divided among the threads in the first pass and the columns in the second. No other `Scan` is compiled. What a pixel keeps for the next frame is 16 bits, two planes of bytes, so the frames must come one after the other, as for the other filters here. A strength whose table does not fit 16 bits is refused.
 `chromakey` is, like `pseudocolor`, what one filter thread gives: behind the frame's edge it takes what its thread had last.
 `overlay` takes an overlay with alpha (yuva420p, yuva422p, yuva444p or gbrap; with `format=rgb` rgba, bgra, argb or abgr over rgb24 or bgr24) on a main image without, straight or premultiplied;
 not a main image with alpha, or `format=auto`, which may choose a format of its own for the output.
@@ -207,14 +266,14 @@ Also refused: `stereo3d` to or from alternating frames, to `hdmi`, and from rows
 pixels that are not square, or up to the right or lower edge (6.1.1 fails); `yaepblur` with sums above 32 bits; `lut3d` files other than `.cube`; `normalize` with `smoothing`, which is over the frames before, and `maskfun` on frames
 of 4K and more, whose sum needs more than 32 bits.
 `rotate`, `vignette`, `perspective` and `geq` take expressions of the size, not of the time; `vignette` needs `dither=0`, whose default goes on from frame to
-frame, and `noise` has no flags `t` and `a` for the same reason. `perspective` is refused with the horizon in the frame, `guided` with a radius above 6 (the
+frame, and `noise` has no flags `t` and `a` for the same reason. `perspective` is refused with the horizon in the frame or a plane of one row or column, `guided` with a radius above 6 (the
 floats of all its pixels must be added in ffmpeg's order), `colorspace` with an odd size or error diffusion.
 `nlmeans` is refused with a research window above 15 (its default), `pp7` without `qp`, `vaguedenoiser=type=bayes`, whose thresholds are sums over the frame, and `bitplanenoise` without `filter=1`. So is `owdenoise=cs=0` on subsampled formats: 6.1.1 copies the chroma with the
 luma's size, and aborts. Another build of 6.1.1 was seen to round differently (by up to 2) from yuv420p to rgb24 at widths below 16; the models are what the stock build gives.
 `smartblur` and `sab` blur through swscale (the same columns as `scale`: a 16-bit product each, but the last two rows in C), so they need an x86 build
 of ffmpeg with its assembly; one built with `--disable-x86asm` writes wrong pixels for `smartblur`, not the ones the model gives. `smartblur` and `sab` refuse a plane smaller than a filter. `removelogo`
 takes its mask only as a binary PGM of the frame's size, and even frame sizes: 6.1.1 leaves a chroma column or row of odd ones unwritten.
-Filters that only measure (`blackdetect`, `cropdetect`, `signalstats`, ...) are not counted and not accepted: what they are for is not in the pixels.
+Filters that only measure (`blackdetect`, `cropdetect`, `signalstats` without `out=`, ...) are not counted and not accepted: what they are for is not in the pixels.
 
 Milliseconds for a 1080p frame on one thread, against the filter in stock 6.1.1 on one thread (its time less that of `null`; one run each, on a
 shared machine). Filters that ffmpeg has only in C gain most; against its hand-written SSE2 of `removegrain` the search for the closest pixel loses:
@@ -337,7 +396,7 @@ filters such frames one at a time, the rows of each on several threads. The floa
 some number of times, so the state is that byte and that number, and the model is exact integers and two tables. A decay that needs
 more than 4096 ages (above about 0.998 and below 1) is refused. Nothing that looks at several frames or takes frames out goes behind it.
 
-`freezeframes` takes the frames of one video (`split`) and is only another order of them. `mpdecimate`, `decimate` and `thumbnail`
+`freezeframes` of one video (`split`) is only another order of its frames; of two it is one of the graphs below. `mpdecimate`, `decimate` and `thumbnail`
 choose frames by their pictures, which is not part of the model: `vision_filters_content.py` does their arithmetic (block sums in
 integers, histograms and their squared errors in double) and `groups(model, n, frames)` asks for the frames it looks at. So each must
 come first: filters that change the pictures go behind it. Behind `mpdecimate` and `thumbnail` the times have gaps, so `vision_run.py`
@@ -355,7 +414,23 @@ An ONNX model has no files, no streams and no memory from frame to frame, so the
 The file is the one that the command itself makes: pixels, times, sound, title, aspect, range and matrix (`video.py` compares them; for the
 timings below the bytes are the same too). Two runs on one frame tell the formats and marks that the decoder gives and the encoder takes.
 Filters over time work too, with the output's frame rate and first time as ffmpeg has them. Refused: `-ss`, `-r`, `-map`, `untile`, `select` or `mpdecimate` without `setpts=N/FRAME_RATE/TB` behind it, `interleave`
-(ffmpeg gives each part the duration of the whole), results that are marked as interlaced only now and then (`telecine`), frames that are not at equal times, more than one input, and formats that the models do not have.
+(ffmpeg gives each part the duration of the whole), results that are marked as interlaced only now and then (`telecine`), frames that are not at equal times, and formats that the models do not have.
+
+**Several inputs** (`-i` more than once): an input that no filter reads only lends its sound and other streams, as in ffmpeg. A graph
+may read the video of up to four inputs, `[1:v]` or without labels in their order, and `vision_run.py` runs a decoder for each. The
+model has the planes of each as its own inputs (`x0`..., `u0`...), and its property `window` says which frames go together (`sync=`,
+`vision_ffmpeg.synced`): what `framesync.c` makes of `overlay`, `blend`, the stacks, `lut2`, the `masked...` filters, `mix`
+and the others of that kind (as long as the longest video with the last frame of each again, or with `shortest=1` as long as the
+shortest; `mergeplanes` and `threshold` end with the first that does, `displace` with the first video, and `premultiply` is refused if
+that ends first), `streamselect` up to the end of the shortest, `remap` as long as its first input (its maps are
+videos in gray16le, of which the model reads the bytes; its source must be the first input), the frames that `xfade` takes while it
+goes from one video to the other (57 of its 58 named transitions; refused: `custom`, an expression, and `slideleft`, `slideup`, `revealleft` and `revealup` when the offset is a whole number
+of frames, for their first frame then reads memory beside the picture), the two halves of `concat` (two videos, no sound), and the
+`replace` of `freezeframes`. All videos must be at equal times of one rate and time base, or be a single picture. Refused too: a
+`framepack` of two videos (6.1.1 ends
+while it still holds the last frame of the video that ends first, or not, as its frames happen to arrive), a filter over time or one that counts the frames anywhere in such a graph, `eof_action=pass`, `repeatlast=0`, two ways of
+putting frames together in one graph. `scale2ref` of two videos puts no frames
+together: each of its two results is of one of them.
 
 1920x1080, 200 frames of H.264, 4 cores, seconds; the container's own ffmpeg 6.1.1, best of 2. The second number has the start of the
 script, the two probes and the C compiler in it, 1 to 4 s for any length:

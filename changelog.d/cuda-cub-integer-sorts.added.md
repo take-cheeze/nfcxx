@@ -1,0 +1,1 @@
+- CUB on the host: `DeviceReduce::Sum` of 4- and 8-byte integers, and `DeviceRadixSort`'s `SortKeys`, `SortPairs` and their descending forms for 4- and 8-byte unsigned keys.

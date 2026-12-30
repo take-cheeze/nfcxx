@@ -197,3 +197,13 @@ misses2_case 'folded operands' 'bugprone-signed-bitwise,bugprone-narrowing-conve
 5:5 [bugprone-signed-bitwise]
 7:6 [bugprone-narrowing-conversions]
 XEOF
+
+# A header's finding does not hide the main file's one at the same place.
+mkdir -p "$TMP/samepos"
+printf '#pragma once\n\nstatic int in_header() { return 1; }\n' > "$TMP/samepos/h.h"
+printf '#include "h.h"\n\nstatic int in_main_() { return 2; }\n' > "$TMP/samepos/m.cpp"
+echo "=== same place in a header and the main file ==="
+out="$("$BIN" --checks='-*,modernize-use-trailing-return-type' --header-filter='.*' "$TMP/samepos/m.cpp" -- -std=c++17 |
+  sed -n 's#^.*/\([^/]*:[0-9]*:[0-9]*\): warning: .*#\1#p' | LC_ALL=C sort)"
+assert_eq "same place in two files" "$out" 'h.h:3:12
+m.cpp:3:12'

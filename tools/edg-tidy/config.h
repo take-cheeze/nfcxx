@@ -76,6 +76,10 @@ bool option_bool(const std::string &check, const std::string &name, bool def);
 std::vector<std::string> option_list(const std::string &check, const std::string &name,
                                      const std::string &def);
 
+/* `name.option` as written, with no fallback between a check and its aliases:
+   for an alias whose default differs from its check's. */
+bool option_exact(const std::string &name, const std::string &option, bool def);
+
 /* The options edg-tidy's own checks honour, with their defaults ("none": unset). */
 struct KnownOption {
   const char *check;

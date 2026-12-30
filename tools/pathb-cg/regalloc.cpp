@@ -852,7 +852,7 @@ struct Alloc_ {
     reg[v] = NoReg;
   }
 
-  static uint8_t bytes(uint8_t c) { return c == L || c == D ? 8 : c == X ? 16 : c == Y ? 32 : 4; }
+  static uint8_t bytes(uint8_t c) { return c == L || c == D ? 8 : c == X ? 16 : c == Y ? 32 : c == Z ? 64 : 4; }
   bool rv32() const { return mc.word == 4 && mc.arch == R64; }
   // the class of a word that goes through a float register: rv32's holds 4 bytes of it (fmv.w.x, flw, fsw), not 8
   uint8_t infreg(uint8_t c) const { return rv32() && bytes(c) == 4 ? (uint8_t)S : (uint8_t)D; }
@@ -1033,7 +1033,7 @@ struct Alloc_ {
       if (!tied) {
         if (x.op == MAdd && x.b > 0 && !(busy & bit(x.b - 1)) && !(cross[d] && !(bit(x.b - 1) & mc.saved)) && (hintv[d] == b || (reg[hintv[d]] == NoReg && hint[d] == NoReg))) dr = x.b - 1;
         else if (x.op == MAdd && x.a > 0 && !(busy & bit(x.a - 1)) && !(cross[d] && !(bit(x.a - 1) & mc.saved)) && (hintv[d] == a || (reg[hintv[d]] == NoReg && hint[d] == NoReg))) dr = x.a - 1;
-        else dr = pick(d, 0);
+        else dr = pick(d, x.early && x.a > 0 ? bit(x.a - 1) : 0);
       }
       set(d, dr);
       x.d = dr + 1;
@@ -1432,7 +1432,7 @@ struct Alloc_ {
     for (const MBlk &b : f.blk)
       if (b.zero) succs(b, [&](int32_t s) {
         for (const Live &l : bi[s].in)
-          if (f.cls[l.v] == Y) throw Error{"a vector of 32 bytes behind its loop"};
+          if (f.cls[l.v] == Y || f.cls[l.v] == Z) throw Error{"a vector of 32 bytes or more behind its loop"};
       });
     belady();
     slots();

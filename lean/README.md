@@ -45,6 +45,19 @@ run is fuel-bounded, and so is the nesting of calls.
 The checker also builds with nfcxx itself (LeanPathB -> Path B -> QBE) and must agree with the lake build on every
 golden and command: `tests/lean-pathb/selfhost/run.sh` (docs/notes/lean-pathb.md, "Self-hosting the IR checker").
 
+## Locked statements (`Spec/`)
+
+The statements of the theorems cited below, and the axioms under their proofs, are kept in `Spec/statements.txt` and
+compared with what Lean has on every run of `tests/lean/statements/run.sh`: a statement cannot be weakened to get a
+proof through without that file changing (`Spec/README.md`).
+
+## A proved lowering (`PathBProved/`)
+
+The step from Lean's compiled code to the dump of the Lean front end, for functions built from numbers, constructors
+and their fields, `cases`, join points, calls, string literals and some helpers of the runtime: the lowering as a
+plain function, a meaning for both sides, and `compileProg_correct`. The exporter writes those functions with it.
+What it says, what stays trusted and the test are in `docs/notes/lean-pathb.md`, "A proved lowering".
+
 ## The integer operators against the C++ draft (`NfcxxIR/CxxInt.lean`)
 
 The semantics above is nfcxx's own reading of what the IR's integer operators mean. `CxxInt.lean` states what the C++
@@ -112,6 +125,14 @@ copied out of the proof into another language.
   windows, a reshape and a batched matrix product; `AveragePool` the same `take` and a mean; `MaxPool` the `take`
   and a maximum. A value the rewriting added and the gradient reads is printed as a node of its own.
 
+- `AutogradCheck.lean` (`onnx_autograd_check FILE...`): the two ends outside the proof, tested against the proved
+  middle. The way in rewrites the caller's ONNX nodes into instructions and the way out writes the emitted
+  instructions as ONNX nodes (`Autograd/Emit.lean`); neither is one to one, so they are compared by what they compute,
+  over the integers, with arbitrary integer functions for the ones the theorem leaves open. Each node of the caller,
+  run as ONNX defines its operator, must give the value the program has under that name; and the emitted nodes, run
+  by ONNX's rules, must give the adjoints the instructions give when run by `evalOp`. `tests/lean-pathb/autograd/nodes.sh`
+  does both for every case. It is a test at one point, not a proof, and it is not run when a gradient is asked for.
+
 What the theorem does not cover: the text layer (names in, lines out, and the rewriting above, the window table of a
 convolution included); that `evalOp` is what an ONNX runtime computes for these operators; floating point (the proof
 is over a ring); and the derivative table itself, which is the definition of "derivative" here. That table has three
@@ -127,6 +148,7 @@ instructions. Not there: three spatial axes, training-mode `BatchNormalization`,
     ../scripts/lean-pathb-run.sh -s bundle AutogradMain.lean Nfcxx.Autograd.differentiateText   # sources for a wheel build
     ../scripts/lean-pathb-run.sh -c cbundle AutogradMain.lean Nfcxx.Autograd.differentiateText  # portable C: macOS, Windows, wasm
     ../tests/lean-pathb/autograd/run.sh               # the three builds agree on every case
+    ../tests/lean-pathb/autograd/nodes.sh             # the nodes in and the nodes out against the instructions
 
 The last build is a shared library for a host program (onnxsim): the host calls `leanrt_call_string` with the program
 text and gets the gradient lines back (docs/notes/lean-pathb.md, "Library entry").

@@ -20,6 +20,10 @@
 // on by two of them. An index of 32 bits that is extended to 64 has to stay in its range, which C tests where the loop's own test does not say it.
 // Two accesses of which one writes are at a known distance that keeps the order of the scalar loop, or compared in C.
 //
+// With AVX2 a load of 4 bytes at a computed place of a table (base + 4 * x, x computed from what the loop reads) is a gather. Its places
+// are anywhere in the table, so the loop has no store, or the table is a variable of this file and C tests that no store is in it.
+// A gather under a condition is none (all lanes are read).
+//
 // The body may have branches: it becomes one line of instructions (Item), each with the condition that it is under (Guard). A value is computed
 // whatever its condition is, and chosen by masks where the ways meet. A store stays under its condition: other elements are not written, not even with
 // what they had (another thread may write them, or they may be in memory that is only read). So there is one of a kind for both ways, or AVX2's
@@ -81,6 +85,8 @@ struct Vectorizer {
     int acc = -1;
     bool skip = false;     // (part of what HIGH makes at once)
     int high = -1;         // the high half of a product: highs
+    Ref gather = 0;        // a load at computed places: of the address GATHER + 4 * i.a, i.a a lane of w (gathers)
+    bool gsign = false;    // (which is extended with its sign)
   };
   struct Term {            // a part of an address: times V, or V extended from 32 bits (1: without its sign, 2: with it)
     Ref v;
@@ -99,7 +105,7 @@ struct Vectorizer {
     int64_t zero = 0;      // OFF of ROOT, which is the address of the first access with this sum
     int with = -1;         // the access of the other elements, of two in turn
     bool first = false;    // (it is the one behind it)
-    int group = -1;        // of bytes that are each second or third one: groups
+    int group = -1;        // of bytes that are each second, third or fourth one: groups
   };
   // Accesses of one kind (packed) that are a step apart at most: they are made together, with pshufb
   struct Group {
@@ -147,6 +153,7 @@ struct Vectorizer {
   int64_t step = 1;
   int nb = 4;              // the bytes of a w lane
   int vs = 16, vf = 4;     // the bytes of a vector, its lanes
+  bool zmm = false;        // those of 8 bytes are of 64 (and vf twice as many)
   int dir = 1;             // -1: the last iteration of a vector is in its first lane
   Ref first = 0;           // the induction that the loop's test is of
   Ref from = 0, bound = 0;
@@ -182,7 +189,7 @@ struct Vectorizer {
     if (at <= 0 || f.tmp[at].cls != L || info[at].k != Lin) return no("an address that does not go on by a constant (an index out of memory)", t.i.loc);
     int64_t c = info[at].coef;
     if (!c) return no(store ? "a store to one place" : "a load from one place, which the loop may write", t.i.loc);
-    const bool bytes = size == 1 && (c == 2 || c == 3) && opt.avx && !opt.rvv;   // each second or third byte
+    const bool bytes = size == 1 && c >= 2 && c <= 4 && opt.avx && !opt.rvv;   // each second, third or fourth byte
     if (!bytes && c != size && c != -size && (c != 2 * size || size != width(cls))) return no("an address that goes on by more than an element", t.i.loc);
     Acc a{at, at, 0, c, size, store, t.g};
     split(a, at, 1, 0);
@@ -369,6 +376,7 @@ struct Vectorizer {
     if (i.op == Load) {
       if (i.to <= 0) return false;
       info[i.to].k = Lane;
+      if (t.gather) return i.a > 0 && info[i.a].k == Lane && operand(i.a, W);
       return (i.cls == L || i.cls == D || i.size <= 4) && access(t, i.a, i.cls, i.size, false);
     }
     if (i.op == Store) return i.cls < X && operand(i.a, i.size == 8 && !isfp(i.cls) ? (uint8_t)L : i.cls) && access(t, i.b, i.cls, i.size, true);
@@ -560,6 +568,33 @@ struct Vectorizer {
       if ((t.i.op == Mul || t.i.op == Sar) && t.i.cls == L && info[t.i.to].k == Lane && !opt.avx) return false;
     return true;
   }
+  // The signed shifts of l values by 32 places or less whose results are only read for their low 32 bits: there a shift without a sign gives
+  // the same, and AVX2 has that one. Not a result that is extended again (`kept` takes its lane as it is).
+  std::vector<char> lowly;
+  void lows() {
+    lowly.assign(f.tmp.size(), 0);
+    if (nb != 4 || opt.avx512 || opt.rvv) return;
+    for (const Item &t : items)
+      if (t.i.op == Sar && t.i.cls == L && t.i.to > 0 && info[t.i.to].k == Lane && f.isnum(t.i.b) && (f.num(t.i.b) & 63) <= 32) lowly[(size_t)t.i.to] = 1;
+    for (const Item &t : items) {
+      const Ins &i = t.i;
+      auto full = [&](Ref r) { if (r > 0) lowly[(size_t)r] = 0; };
+      if (i.op == Store) {
+        if (i.size > 4) full(i.a);
+        continue;
+      }
+      if (t.red >= 0 && red[(size_t)t.red].cls != W) full(i.a);
+      if (i.op == Cmp ? i.acls == W : i.cls == W && (i.op == Add || i.op == Sub || i.op == Mul || i.op == And || i.op == Or || i.op == Xor || i.op == Neg || i.op == Shl || i.op == Shr || i.op == Sar || i.op == Select)) continue;
+      full(i.a), full(i.b);
+      if (i.op == Select) full((Ref)i.aux);
+    }
+  }
+  // Is the extension of R's low 32 bits R itself? (Then its lane is the result, with nothing to take apart and extend.)
+  bool kept(const Ins &i) {
+    if (nb != 4 || i.size != 4 || width(i.cls) != 8 || i.a <= 0 || info[i.a].k != Lane || f.tmp[i.a].cls != L) return false;
+    const Rng q = range64(i.a);
+    return i.sign ? q.lo >= INT32_MIN && q.hi <= INT32_MAX : q.lo >= 0 && q.hi <= (int64_t)UINT32_MAX;
+  }
   // T = (x * c + r) >> k of w values, k from 16 up, as High.
   bool rounded(Item &t) {
     const Ins &i = t.i;
@@ -651,6 +686,7 @@ struct Vectorizer {
       const Ins &i = t.i;
       if (i.to > 0 && info[i.to].k == Lin) continue;
       ranged(t);   // (what divided found out says more)
+      if (t.gather) return false;
       if (t.acc >= 0) {
         if (i.size > z || i.cls != W) return false;
         any = true;
@@ -926,6 +962,93 @@ struct Vectorizer {
   }
   Ref prior = 0;   // the reduction's value before the last item of one
 
+  // AVX2: a load of 4 bytes at an address that does not go on by a constant, but is that of an array and a place which is
+  // computed from what the loop reads (a table): a gather. The address is base + 4 * (l) x, with x of 1, 2 or 4 bytes. Not under a
+  // condition: every lane would be read.
+  bool gathers() {
+    if (!opt.avx || opt.rvv) return false;
+    std::vector<int> at(f.tmp.size(), -1);
+    std::vector<char> varies(f.tmp.size(), 0);   // (no sum of the inductions)
+    for (size_t k = 0; k < items.size(); k++) {
+      const Ins &i = items[k].i;
+      if (i.to <= 0) continue;
+      at[(size_t)i.to] = (int)k;
+      auto v = [&](Ref r) { return r > 0 && (size_t)r < varies.size() && varies[(size_t)r]; };
+      varies[(size_t)i.to] = i.op == Load || i.op == And || i.op == Or || i.op == Xor || i.op == Shr || i.op == Sar || i.op == Select || i.op == Cmp ||
+                             (i.op == Ext && i.size < 4) || v(i.a) || (i.op != Store && v(i.b));
+    }
+    auto item = [&](Ref r) -> const Ins * { return r > 0 && (size_t)r < at.size() && at[(size_t)r] >= 0 ? &items[(size_t)at[(size_t)r]].i : nullptr; };
+    bool any = false;
+    for (size_t k = 0; k < items.size(); k++) {
+      const Item &t = items[k];
+      if (t.i.op != Load || t.i.size != 4 || (t.i.cls != W && t.i.cls != S) || t.g || t.red >= 0) continue;
+      const Ins *sum = item(t.i.a);
+      if (!sum || sum->op != Add || sum->cls != L) continue;
+      for (int side = 0; side < 2; side++) {
+        const Ref base = side ? sum->b : sum->a, times = side ? sum->a : sum->b;
+        if (!(base < 0 ? f.con[~base].sym >= 0 && !f.con[~base].thread && !f.con[~base].ext : base > 0 && !in[base])) continue;
+        const Ins *m = item(times);
+        if (!m || m->cls != L || !f.isnum(m->b) || !((m->op == Shl && f.num(m->b) == 2) || (m->op == Mul && f.num(m->b) == 4))) continue;
+        if (m->a <= 0 || (size_t)m->a >= varies.size() || !varies[(size_t)m->a]) continue;
+        const Ins *e = item(m->a);
+        Ref x;
+        bool sign = false;
+        if (e && e->op == Ext && e->cls == L) {
+          if (e->a <= 0 || f.tmp[e->a].cls != W) continue;
+          x = e->a;
+          sign = e->sign || e->size < 4;
+          if (e->size < 4) {   // the number of 32 bits, with the places in w lanes
+            Item w;
+            w.i = *e;
+            w.i.cls = W;
+            w.i.to = x = fresh(W);
+            w.g = t.g;
+            items.insert(items.begin() + (long)k, w);
+            for (int &p : at)
+              if (p >= (int)k) p++;
+            k++;
+          }
+        } else if (f.tmp[m->a].cls == W)
+          x = m->a;   // (a w value in an operation of l: its high half is 0, as opt.cpp leaves it)
+        else
+          continue;
+        Item &l = items[k];
+        l.gather = base;
+        l.gsign = sign;
+        l.i.a = x;
+        any = true;
+        break;
+      }
+    }
+    return any;
+  }
+  // A gather's reads are anywhere in their array. No store of the loop is to be in it: that C tests where it knows the array,
+  // a variable of this file (an index out of it would be undefined).
+  struct Table {
+    int32_t sym;
+    int64_t size;
+  };
+  std::vector<Table> tables;
+  bool gatherable() {
+    tables.clear();
+    bool writes = false;
+    for (const Acc &a : acc) writes = writes || a.store;
+    for (const Item &t : items) {
+      if (!t.gather) continue;
+      if (vs != 32) return false;
+      if (!t.gsign && range(t.i.a).lo < 0) return no("a place without a sign that may have 32 bits", t.i.loc);
+      if (!writes) continue;
+      const Con *c = t.gather < 0 ? &f.con[~t.gather] : nullptr;
+      const auto known = c ? f.symsize.find(c->sym) : f.symsize.end();
+      if (known == f.symsize.end()) return no("a read at a computed place from memory that the loop may write", t.i.loc);
+      bool have = false;
+      for (const Table &b : tables) have = have || b.sym == c->sym;
+      if (!have) tables.push_back({c->sym, known->second});
+    }
+    if (tables.size() > 16) return no("more than 16 tables beside stores");
+    return true;
+  }
+
   // Operations whose result nothing reads are none of the loop.
   void drop() {
     std::vector<char> read(f.tmp.size(), 0);
@@ -977,7 +1100,7 @@ struct Vectorizer {
   }
 
   bool strided(const Acc &a) const { return a.size > 1 && a.coef == 2 * a.size; }
-  bool packed(const Acc &a) const { return a.size == 1 && (a.coef == 2 || a.coef == 3); }
+  bool packed(const Acc &a) const { return a.size == 1 && a.coef >= 2 && a.coef <= 4; }
   // The groups of the packed accesses. Loads are made at the first of a group, so no store comes between its loads; stores at the
   // last, so none of the group's memory does, and all of the bytes of a step are written: what is between is not to be.
   bool group() {
@@ -985,7 +1108,7 @@ struct Vectorizer {
     for (size_t x = 0; x < acc.size(); x++) {
       if (!packed(acc[x])) continue;
       if (vs != 32) return false;   // (why of the 32-byte attempt stays)
-      if (vf < 8) return no("each second or third byte next to a type of 8 bytes");
+      if (vf < 8) return no("each second, third or fourth byte next to a type of 8 bytes");
       while (acc[x].group < 0) {
         const Acc a = acc[x];
         std::vector<int> may;
@@ -1008,9 +1131,9 @@ struct Vectorizer {
             if (have & bit) return no("two stores to one byte");
             have |= bit;
           }
-          if (have != (1u << a.coef) - 1) return no("a store to each second or third byte");
+          if (have != (1u << a.coef) - 1) return no("a store to each second, third or fourth byte");
           for (int z = g.of.front() + 1; z < g.of.back(); z++)
-            if (acc[(size_t)z].root == a.root && acc[(size_t)z].group != (int)groups.size()) return no("stores of each second or third byte with an access of the memory between them");
+            if (acc[(size_t)z].root == a.root && acc[(size_t)z].group != (int)groups.size()) return no("stores of each second, third or fourth byte with an access of the memory between them");
         }
         groups.push_back(std::move(g));
       }
@@ -1024,9 +1147,35 @@ struct Vectorizer {
   };
   std::vector<Pair> pairs;
 
+  // -Yz: with vectors of 64 bytes for the lanes of 8 bytes, twice as many of them, can the loop be built? The others are then Y. Only what
+  // computes in 64 bits is of a Z: not a load backwards or of each second element, a store, a comparison, a choice or a sum of those, nor
+  // doubles; a counter is not widened into them either.
+  bool doubled() const {
+    if (!opt.zmm || nb != 4 || !red.empty()) return false;
+    for (const Item &t : items) {
+      const Ins &i = t.i;
+      if (i.to > 0 && info[i.to].k == Lin) continue;
+      if (i.cls == D || ((i.op == Cmp || i.op == Cast || i.op == Exts || i.op == Truncd || i.op == Sitof || i.op == Ftosi) && (i.acls == D || i.acls == L))) return false;
+      if (i.op == Store) {
+        if (i.size == 8) return false;
+        continue;
+      }
+      if (i.cls != L) continue;
+      if (i.op == Load) {
+        const Acc &a = acc[(size_t)(t.acc < 0 ? 0 : t.acc)];
+        if (t.acc < 0 || i.size == 8 || a.coef < 0 || strided(a) || a.g > 0) return false;
+        continue;
+      }
+      if (i.op != Add && i.op != Sub && i.op != Mul && i.op != And && i.op != Or && i.op != Xor && i.op != Neg && i.op != Shl && i.op != Shr && i.op != Sar && i.op != Ext && i.op != Select) return false;
+      for (Ref r : {i.a, i.b})
+        if (r > 0 && info[r].k == Lin) return false;
+    }
+    return true;
+  }
   // Can it be done with vectors of SIZE bytes?
   bool plan(int size) {
-    vs = size;
+    vs = std::min(size, 32);
+    zmm = size == 64;
     pairs.clear();
     int most = nb;
     bool forward = false, fp = false;
@@ -1042,6 +1191,10 @@ struct Vectorizer {
       if (t.i.op == Cmp || t.i.op == Cast || t.i.op == Sitof || t.i.op == Ftosi || t.i.op == Exts || t.i.op == Truncd) see(t.i.acls);
     }
     vf = vs / most;
+    if (size == 64) {
+      if (most != 8 || !doubled()) return false;
+      vf *= 2;
+    }
     const bool avx = vs == 32 || opt.rvv;
     if (most > 8) return no("a type without vectors");
     if (f.isnum(from) && f.isnum(bound) && (step > 0 ? f.num(bound) - f.num(from) : f.num(from) - f.num(bound)) / (step > 0 ? step : -step) < vf) return no("fewer iterations than a vector has lanes");
@@ -1052,7 +1205,7 @@ struct Vectorizer {
     }
     dir = forward ? 1 : -1;
     for (const Acc &a : acc)
-      if (nb < 4 && a.coef * dir < 0) return false;
+      if (nb < 4 && a.coef * dir < 0 && (vs != 32 || opt.rvv)) return false;   // (turn: vpshufb, in blocks with VEX instructions)
     if (nb < 4)
       for (const Acc &a : acc)
         if (strided(a)) return false;
@@ -1077,6 +1230,7 @@ struct Vectorizer {
       if (known && !a.store) a.g = -1;   // (a load like others)
       else if (!avx || (a.size != 4 && a.size != 8) || strided(a)) return no(a.store ? "a store under a condition (4 and 8 bytes: with -mavx2)" : "a load under a condition (4 and 8 bytes: with -mavx2)");
     }
+    if (!gatherable()) return false;
     if (!group()) return false;
     // X comes before Y in the body. X of a later iteration came behind Y of an earlier one, and is before it now
     for (size_t x = 0; x < acc.size(); x++)
@@ -1143,7 +1297,7 @@ struct Vectorizer {
     i.a = a;
     return put(i, cls);
   }
-  uint8_t holds(int w) const { return w * vf > 16 ? Y : X; }   // the class of a vector whose lanes have W bytes
+  uint8_t holds(int w) const { return w * vf > 32 ? Z : w * vf > 16 ? Y : X; }   // the class of a vector whose lanes have W bytes
   Ref vecx(uint8_t c, uint8_t o, uint8_t e, Ref a, Ref b = 0, int32_t aux = 0) {
     Ins i;
     i.op = Vec;
@@ -1233,6 +1387,7 @@ struct Vectorizer {
       for (; from > to; from /= 2) v = vecx(X, VNarrow, from == 8 ? (uint8_t)W : from == 4 ? LaneH : LaneB, v);
       return v;
     }
+    if (holds(from) == Z) return narrow(vecx(Y, VNarrow, W, v), 4, to, clean);   // (a Z has lanes of 8 bytes only: vpmovqd)
     const bool y = holds(from) == Y;
     auto halves = [&](uint8_t o, int32_t aux, Ref v) {
       Ref a = y ? vecx(X, VHalf, L, v) : v, b = y ? vecx(X, VHalf, L, v, 0, 1) : v;
@@ -1251,8 +1406,27 @@ struct Vectorizer {
     v = halves(VPack, vs == 32 ? 1 : 0, v);
     return to == 1 ? vecx(X, VPack, W, v, v, 2) : v;
   }
+  Ref shuffle(Ref v, const uint8_t *m) {   // the bytes of an X at the places M (0x80: 0)
+    uint64_t q[2];
+    for (int h = 0; h < 2; h++) {
+      q[h] = 0;
+      for (int k = 7; k >= 0; k--) q[h] = q[h] << 8 | m[8 * h + k];
+    }
+    return vecx(X, VShufb, W, v, vconst(X, q[0], q[1]));
+  }
   Ref turn(Ref v, int w) {   // the lanes the other way round
     if (opt.rvv) return vecx(X, VTurn, w == 1 ? LaneB : w == 2 ? LaneH : w == 4 ? (uint8_t)W : (uint8_t)L, v);
+    if (w < 4) {   // (bytes and halves: by pshufb; of 32 bytes, in each half, which are then exchanged)
+      const int n = holds(w) == Y ? 16 : vf * w;
+      uint8_t m[16];
+      for (int i = 0; i < 16; i++) m[i] = i < n ? (uint8_t)(n - w - (i / w) * w + i % w) : 0x80;
+      if (holds(w) == X) return shuffle(v, m);
+      uint64_t q[2] = {0, 0};
+      for (int k = 15; k >= 0; k--) q[k / 8] = q[k / 8] << 8 | m[k];
+      const Ref half = vconst(X, q[0], q[1]);
+      v = vecx(Y, VShufb, W, v, vecx(Y, VPair, L, half, half));
+      return vecx(Y, VPermq, L, v, 0, 0x4e);
+    }
     if (holds(w) == X) return vf * w == 8 ? vecx(X, VShuf, W, v, 0, 0xe1) : vecx(X, VShuf, W, v, 0, w == 4 ? 0x1b : 0x4e);
     if (w == 4) v = vecx(Y, VShuf, W, v, 0, 0x1b);
     return vecx(Y, VPermq, L, v, 0, w == 4 ? 0x4e : 0x1b);
@@ -1390,14 +1564,6 @@ struct Vectorizer {
   };
   std::vector<Two> twos;
   std::vector<Ref> wait;   // of a store that is made with a later one: its value
-  Ref shuffle(Ref v, const uint8_t *m) {   // the bytes of an X at the places M (0x80: 0)
-    uint64_t q[2];
-    for (int h = 0; h < 2; h++) {
-      q[h] = 0;
-      for (int k = 7; k >= 0; k--) q[h] = q[h] << 8 | m[8 * h + k];
-    }
-    return vecx(X, VShufb, W, v, vconst(X, q[0], q[1]));
-  }
   // The bytes of a group of loads: for each distance from its lowest access, vf of them, coef apart. With 32 lanes, 16 at a time.
   // What is read lies between the first and the last byte that the steps of this turn read.
   void deinterleave(Group &g) {
@@ -1458,6 +1624,10 @@ struct Vectorizer {
     }
   }
   Ref load(const Item &t) {
+    if (t.gather) {
+      const Ref x = value(t.i.a, W);
+      return vecx(holds(4), VGather, W, x, t.gather);
+    }
     const Acc &a = acc[(size_t)t.acc];
     const int w = width(t.i.cls), z = a.size;
     if (packed(a)) {
@@ -1650,13 +1820,20 @@ struct Vectorizer {
         break;
       }
       case Neg: {
+        // -(a condition, as 0 or 1) is the comparison's own mask (a choice made with bits: b ^ ((a ^ b) & -c))
+        Ref c = i.a;
+        if (const Ins *d = e == W && c > 0 && info[c].k == Lane ? def(c) : nullptr; d && d->op == Ext && d->a > 0) c = d->a;
+        if (e == W && c > 0 && info[c].k == Mask && !info[c].flip) {
+          r = narrow(lane[c], info[c].mw, nb);
+          break;
+        }
         Ref a = value(i.a, e);
         if (isfp(e)) r = vec(VXor, e, a, fixed(width(e), e == S ? 0x80000000u : 1ull << 63));
         else r = vec(VSub, e, steady(f.number(0), e), a);
         break;
       }
       case Sar:
-        if (e == L && !range64(i.a).lo >= 0 && !opt.avx512) {   // (AVX2 has no such shift: the sign of the bit that was the top one is spread)
+        if (e == L && !range64(i.a).lo >= 0 && !opt.avx512 && !lowly[(size_t)i.to]) {   // (AVX2 has no such shift: the sign of the bit that was the top one is spread)
           const int k = (int)(f.num(i.b) & 63);
           r = value(i.a, e);
           if (!k) break;
@@ -1665,15 +1842,20 @@ struct Vectorizer {
           break;
         }
         // fall through
-      case Shl: case Shr: r = vec(i.op == Shl ? VShl : i.op == Shr || (e == L && range64(i.a).lo >= 0) || (e == W && nb == 2 && range(i.a).lo >= 0) ? VShr : VSar, e, value(i.a, e), 0, (int32_t)(f.num(i.b) & (e == W ? 31 : 63))); break;
+      case Shl: case Shr: r = vec(i.op == Shl ? VShl : i.op == Shr || (e == L && (range64(i.a).lo >= 0 || lowly[(size_t)i.to])) || (e == W && nb == 2 && range(i.a).lo >= 0) ? VShr : VSar, e, value(i.a, e), 0, (int32_t)(f.num(i.b) & (e == W ? 31 : 63))); break;
       case Cast: r = value(i.a, i.acls); break;
       case Ext: {
+        if (kept(i)) {
+          r = lane[i.a];
+          break;
+        }
         Ref a = value(i.a, W);
-        if (nb == 2 && i.size == 1) r = i.sign ? vec(VSar, W, vec(VShl, W, a, 0, 8), 0, 8) : vec(VAnd, W, a, fixed(2, 0xff));
+        // (the range of a says that the bytes above are already those of the extension: a minimum of bytes, say, or a cast of a cast)
+        const bool fits = i.size < 4 && within(range(i.a), i.size, i.sign);
+        if (nb == 2 && i.size == 1 && !fits) r = i.sign ? vec(VSar, W, vec(VShl, W, a, 0, 8), 0, 8) : vec(VAnd, W, a, fixed(2, 0xff));
         else if (nb < 4) r = a;
         else {
-          if (i.size < 4 && !i.sign) a = vec(VAnd, W, a, fixed(4, i.size == 1 ? 0xff : 0xffff));
-          else if (i.size < 4) a = vec(VSar, W, vec(VShl, W, a, 0, 32 - 8 * i.size), 0, 32 - 8 * i.size);
+          if (i.size < 4 && !fits) a = i.sign ? vec(VSar, W, vec(VShl, W, a, 0, 32 - 8 * i.size), 0, 32 - 8 * i.size) : vec(VAnd, W, a, fixed(4, i.size == 1 ? 0xff : 0xffff));
           r = widen(a, 4, width(e), i.sign);
         }
         break;
@@ -1761,7 +1943,7 @@ struct Vectorizer {
     for (const Ins &i : f.blk[H].ins) l = l ? l : i.loc;
     auto line = [&](int32_t x) { return "line " + std::to_string(f.locs[(size_t)x].first); };
     s = "pathb-cg: " + f.name + ": " + (l ? line(l) + ": " : "");
-    if (ok) s += "loop vectorized: " + std::to_string(vf) + " elements in " + std::to_string(vs) + " bytes\n";
+    if (ok) s += "loop vectorized: " + std::to_string(vf) + " elements in " + std::to_string(zmm ? 64 : vs) + " bytes\n";
     else s += std::string("loop not vectorized: ") + (why ? why : "a loop of a form that is not looked at") + (whyloc && whyloc != l ? " (" + line(whyloc) + ")" : "") + "\n";
     fputs(s.c_str(), stderr);
   }
@@ -1905,6 +2087,7 @@ struct Vectorizer {
     if (!flatten(H, T)) return no("a value that goes on from one iteration to the next (a sum of floats: -fassociative-math)");
     join();
     drop();
+    if (gathers()) drop();   // (the addresses)
     for (Item &t : items)
       if (!classify(t)) return no(refused(t.i), t.i.loc);
     for (const Guard &g : guards)
@@ -1917,7 +2100,7 @@ struct Vectorizer {
     // (without stores) takes two vectors a step, with a sum each (make, V2). Small unconditional store loops without reductions also benefit from 2x unrolling.
     pairwise = false;
     for (const Redn &d : red) pairwise = pairwise || (!writes && !opt.rvv && isfp(d.cls));
-    if (!pairwise && writes && red.empty() && guards.size() == 1 && acc.size() >= 2 && !opt.rvv && items.size() <= 12 && profitable(opt, {8, 80, 1})) pairwise = true;
+    if (!pairwise && !opt.zmm && writes && red.empty() && guards.size() == 1 && acc.size() >= 2 && !opt.rvv && items.size() <= 12 && profitable(opt, {8, 80, 1})) pairwise = true;
     std::vector<int> was;
     for (const Acc &a : acc) was.push_back(a.g);
     const int z = opt.rvv && red.empty() ? small() : 4;
@@ -1925,8 +2108,8 @@ struct Vectorizer {
     for (int narrow : {1, 2, 4}) {
       nb = 4;
       if (opt.rvv && narrow != 4 ? narrow != z : !narrows(narrow)) continue;
-      for (int bytes : {32, 16}) {
-        if (bytes == 32 && (!opt.avx || opt.rvv)) continue;
+      for (int bytes : {64, 32, 16}) {
+        if (bytes >= 32 && (!opt.avx || opt.rvv)) continue;
         nb = narrow;
         for (size_t q = 0; q < acc.size(); q++) acc[q].g = was[q];
         if (plan(bytes)) return true;
@@ -1984,7 +2167,7 @@ struct Vectorizer {
     Ref vt = op(And, L, trip, f.number(-vf));
     auto both = [&](Ref t) { ok = ok ? op(And, W, ok, t) : t; };
     const int32_t C0 = C;
-    if (!checks.empty() || !pairs.empty()) {   // (a short loop is not to wait for all of the tests)
+    if (!checks.empty() || !pairs.empty() || !tables.empty()) {   // (a short loop is not to wait for all of the tests)
       C = newblk();
       to(at, test(CcNE, L, vt, f.number(0)), C, H);
       at = C;
@@ -2016,6 +2199,14 @@ struct Vectorizer {
       if (p.lo) y = op(Add, L, y, f.number(p.lo));
       both(test(CcAE, L, op(Add, L, op(Sub, L, y, x), less), most));
     }
+    for (const Table &g : tables)   // (apart from each store: as above)
+      for (const Acc &a : acc) {
+        if (!a.store) continue;
+        Ref x = clone(a.at, mc);
+        if (a.coef < 0) x = op(Add, L, x, op(Mul, L, op(Add, L, vt, f.number(-1)), f.number(a.coef)));
+        const Ref y = f.addcon(Con{g.sym, false, false, 0});
+        both(test(CcAE, L, op(Add, L, op(Sub, L, y, x), f.number(g.size - 1)), op(Add, L, length(a, 0), f.number(g.size - 1))));
+      }
     to(C, ok, Q, H);
     // Q and V
     f.blk[Q].jt = Jjmp;
@@ -2037,6 +2228,7 @@ struct Vectorizer {
       f.blk[V].phi.push_back({d.v, c, {Q, V}, {d.v0, 0}});
     }
     at = V;
+    lows();
     for (const Item &t : items) {
       loc = t.i.loc;
       build(t);

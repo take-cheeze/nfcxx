@@ -295,7 +295,7 @@ bool flow_param_value(const Shared &sh, const mrb::Irep *body, std::uint32_t reg
   if (set_by_block(*body)) return false;
   bool written = false;
   for (const mrb::Insn &w : decode_lowered(*body)) {
-    const std::vector<unsigned> def = reg_use(w).def;
+    const auto def = reg_use(w).def;
     if (w.op == mrb::OP_ENTER || std::count(def.begin(), def.end(), reg) == 0) continue;
     written = true;
     if (w.op == mrb::OP_LOADSYM) names.insert(sym_at(*body, w.args.at(1), w.pc));
@@ -349,7 +349,7 @@ bool flow_unknown_symbol(const Shared &sh, const mrb::Irep &irep, const std::vec
 std::string flow_const_name(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t i, std::uint32_t r) {
   std::size_t d = i;
   while (d > 0) {
-    const std::vector<unsigned> def = reg_use(insns[--d]).def;
+    const auto def = reg_use(insns[--d]).def;
     if (std::count(def.begin(), def.end(), r) == 0) continue;
     if (insns[d].op != mrb::OP_GETCONST && insns[d].op != mrb::OP_GETMCNST) return std::string();
     // nothing outside of insns[d+1..i] jumps into it
@@ -396,7 +396,7 @@ const char *flow_refusal(const Shared &sh, const std::vector<const mrb::Irep *> 
                                                                                        : std::set<std::string>{"load"})
                                                       : std::set<std::string>{"require", "require_relative", "load", "autoload"};
   for (const mrb::Irep *irep : all) {
-    const std::vector<mrb::Insn> insns = decode_lowered(*irep);
+    const std::vector<mrb::Insn> &insns = decode_lowered(*irep);
     for (std::size_t i = 0; i < insns.size(); ++i) {
       const mrb::Insn &in = insns[i];
       if ((in.op == mrb::OP_SSEND || in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB) &&
@@ -690,7 +690,7 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
     // (an alias in a class's or a module's own body is that class's; anywhere else it is of whatever self's class is)
     const bool own = irep == &root || std::count(sh.classes.begin(), sh.classes.end(), irep) != 0;
     const std::string scope = irep == &root ? std::string("Object") : own ? body_cref(sh, irep) : std::string("*");
-    const std::vector<mrb::Insn> insns = decode_lowered(*irep);
+    const std::vector<mrb::Insn> &insns = decode_lowered(*irep);
     for (std::size_t i = 0; i < insns.size(); ++i) {
       const mrb::Insn &in = insns[i];
       std::string fresh, old;
@@ -892,7 +892,7 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
   std::map<int, bool> yields_only;
   std::function<bool(int)> runs_block_now;
   auto passes_block_on = [&](const mrb::Irep &body, std::uint32_t slot) {
-    const std::vector<mrb::Insn> insns = decode_lowered(body);
+    const std::vector<mrb::Insn> &insns = decode_lowered(body);
     // the registers that hold the block: its slot, and the locals it is copied to (which nothing else is stored in)
     std::set<std::uint32_t> held = {slot};
     for (bool grew = true; grew;) {
@@ -959,7 +959,7 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
     if (ok) ok = body_params(*sh.methods[static_cast<std::size_t>(m)], p);
     if (ok && p.blk) ok = passes_block_on(*sh.methods[static_cast<std::size_t>(m)], static_cast<std::uint32_t>(p.block_slot()));
     std::function<void(const mrb::Irep &)> scan = [&](const mrb::Irep &ir) {
-      const std::vector<mrb::Insn> insns = decode_lowered(ir);
+      const std::vector<mrb::Insn> &insns = decode_lowered(ir);
       for (std::size_t i = 0; ok && i < insns.size(); ++i) {
         const mrb::Insn &in = insns[i];
         if (in.op == mrb::OP_SUPER || in.op == mrb::OP_ARGARY) ok = false;
@@ -1005,7 +1005,7 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
     if (ok) ok = body_params(*sh.methods[static_cast<std::size_t>(m)], p);
     std::function<void(const mrb::Irep &, bool)> scan = [&](const mrb::Irep &ir, bool top) {
       if (!ok) return;
-      const std::vector<mrb::Insn> insns = decode_lowered(ir);
+      const std::vector<mrb::Insn> &insns = decode_lowered(ir);
       const std::vector<std::vector<bool>> &live = arrs_liveness(ir, insns);
       std::set<std::uint32_t> held;
       if (top && p.blk) {

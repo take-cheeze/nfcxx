@@ -76,7 +76,9 @@ def by_ort(model, images):
     opts.log_severity_level, opts.intra_op_num_threads = 3, 1
     s = ort.InferenceSession(model.SerializeToString(), opts, providers=["CPUExecutionProvider"])
     got = s.run(None, {i.name: x[None, None] if x.ndim == 2 else x[None] for i, x in zip(s.get_inputs(), images)})
-    return [v[0, 0] if v.shape[1] == 1 else v[0] for v in got]
+    # [1, 1, W, 3 or 4] is one row of colours if the image was, not a plane of 3 or 4 columns
+    row = any(x.ndim == 3 and x.shape[0] == 1 for x in images)
+    return [v[0, 0] if v.shape[1] == 1 and not (row and v.shape[3] in (3, 4)) else v[0] for v in got]
 
 
 def by_code(model, images, threads=None):
@@ -87,7 +89,7 @@ def by_code(model, images, threads=None):
     got = f(*images)
     got = list(got) if isinstance(got, tuple) else [got]
     # the rows that are written another way for nfcc, and the resampling loops in asm (which need AVX2), by the same compiler
-    if "#ifdef __EDG__\n  for (" in f.source or "\n  IMAGE_FIR(" in f.source or "\n  IMAGE_PICK(" in f.source:
+    if "#ifdef __EDG__\n  for (" in f.source or "\n  IMAGE_FIR(" in f.source or "\n  IMAGE_PICK(" in f.source or "\n  image_transpose(" in f.source or "\n  image_table(" in f.source:
         edg = vision_host.load(model, threads, [*(BUILDS.get(how) or vision_host.FLAGS), "-D__EDG__"])(*images)
         for i, e in enumerate(edg if isinstance(edg, tuple) else [edg]):
             if not np.array_equal(e, got[i]):
@@ -105,6 +107,27 @@ def standard(model):
 
 # --- ffmpeg
 
+# The filters of scripts/vision_ffmpeg_float.py, on float planar RGB
+FLOAT = ["exposure=1.5:black=0.1", "exposure=-3:black=-1", "colorchannelmixer=.393:.769:.189:0:.349:.686:.168:0:.272:.534:.131", "colorchannelmixer=rr=-1.3:bg=2",
+         "colorlevels=rimin=0.1:gimax=0.7:bomin=0.2:romax=0.5", "colorlevels=rimin=0.9:rimax=0.2:gomin=0.8:gomax=0.1",
+         "tonemap", "tonemap=clip:param=0.7,tonemap=reinhard:param=0.3", "tonemap=hable:peak=100", "tonemap=mobius:param=0.8:peak=2", "tonemap=linear:param=2.5:peak=4,exposure",
+         "split[a][b];[b]exposure=1[c];[a][c]multiply=scale=1.5:offset=-0.25:planes=5"]
+
+
+def floats(rng, h, w):
+    """G, B, R: numbers about 0..1, and in some pixels one that is no number, infinite or large. Only one: of two NaNs, the one
+    that comes out of a sum or a product is not the same in all the compilers' code."""
+    x = (rng.random((3, h, w)) * 3 - 1).astype(np.float32)
+    plain = np.array([0.0, -0.0, 1.0, 1e-6, 1e-7, 10.0, 0.3, 1e-45], np.float32)
+    odd = np.array([np.nan, np.inf, -np.inf, 1e30, -1e30], np.float32)
+    x = np.where(rng.random((3, h, w)) < .3, rng.choice(plain, (3, h, w)), x)
+    y, c = np.nonzero(rng.random((h, w)) < .3)
+    x[rng.integers(0, 3, y.size), y, c] = rng.choice(odd, y.size)
+    for i, v in enumerate(plain[:w]):
+        x[:, 0, i] = v
+    return list(x)
+
+
 G3, G5 = "1 2 1 2 4 2 1 2 1", check.outer([1, 2, 3, 2, 1])
 COMMANDS = [("gray", c) for c in (
     "negate", "hflip,vflip", "lut=val*0.8+7", "lut=c0='if(gt(val,100),val-20,2^3^2+val)'", r"lut=c0=clip(val*1.2\,16\,235)",
@@ -113,7 +136,7 @@ COMMANDS = [("gray", c) for c in (
     f"convolution=0m='{G3}'", f"convolution='{G5}':0bias=3", f"convolution=0m={G3.replace(' ', '|')}:0rdiv=1/20",
     "convolution=0m='0 -1 0 -1 5 -1 0 -1 0'", "transpose", "transpose=1", "transpose=dir=cclock", "transpose=clock_flip",
     "crop=20:30", "crop=iw/2:ih/3:5:7", "crop=w=in_w-11:h=ow/2:x=iw-ow:y=(ih-oh)/4", "crop=out_w=oh:out_h=21", "crop=20:30:1000:-5",
-    "null,copy", "hflip@first,transpose=clock,erosion,lut=val/2,negate", "hflip , vflip , negate")]
+    "null,copy,pixdesctest", "realtime=speed=50,cue", "hflip@first,transpose=clock,erosion,lut=val/2,negate", "hflip , vflip , negate")]
 COMMANDS += [(f, c) for f in ("yuv420p", "yuv444p", "gbrp") for c in (
     "hflip,negate", "lut=val+9", "lut=c0=255-val:c2=maxval+minval-val", "crop=31:27:3:5", "crop=31:27:3:5:exact=1", "transpose=1,vflip",
     f"convolution=0m='{G3}':1m='{G5}':2bias=4", "erosion=threshold1=0,dilation", "limiter=30:90:planes=5")]
@@ -125,6 +148,26 @@ GRAPHS = [("gray", "[0:v]negate,hflip[a];[a]vflip[out]"), ("gray", "[0]negate"),
 SIZE = (56, 68)
 CURVE, COLOURS = (os.path.join(os.path.dirname(os.path.abspath(__file__)), n) for n in ("curve.cube", "colours.cube"))
 YUV, GREY = ("yuv420p", "yuv422p", "yuv444p", "yuv440p"), ("gray", "gbrp", "yuv420p", "yuv422p")
+# Sources (vision_ffmpeg_sources): graphs that draw their picture, of which one frame is taken, and graphs that put one and the
+# video together. "gray" is the format of the input that they do not read
+SOURCED = [("gray", f"{n}{':' if '=' in n else '='}s={s},format={f}[out]") for s in ("64x48", "63x47", "17x9") for n, fs in (
+    ("color=c=0x3a9fd1@0.4", ("gray", "yuv420p", "yuv422p", "yuv440p", "yuv444p", "yuva420p", "rgb24", "bgra", "argb", "gbrap")),
+    ("smptebars", YUV), ("smptehdbars", YUV), ("pal75bars", YUV), ("pal100bars", YUV),
+    ("rgbtestsrc", ("rgba", "bgr24", "gbrp")), ("yuvtestsrc", ("yuv444p",)),
+    ("zoneplate=kx=300:ky=17:kxy=5:kx2=9:ky2=-7:k0=13:ku=100:kv=-40:xo=3:yo=-5:precision=12", ("yuv444p",))) for f in fs] + [
+    ("gray", f"haldclutsrc={n},format={f}[out]") for n in (2, 3, 6) for f in ("rgb24", "abgr", "gbrap")] + [
+    ("gray", f"colorchart=preset={p}:patch_size={s}[out]") for p in ("reference", "skintones") for s in ("64x64", "9x9")] + [
+    ("gray", "colorchart,format=rgb24[out]"), ("gray", "rgbtestsrc=s=30x20:complement=1,format=rgb24[out]"), ("gray", "smptebars,format=yuv420p,negate,hflip[out]"),
+    ("gray", "color=red:s=20x20,format=gray[a];color=blue:s=20x20,format=gray[b];[a][b]hstack[out]")]
+MIXED = [(f, c) for f, c in (
+    ("yuv420p", "color=red@0.5:s=20x20,format=yuva420p[c];[0:v][c]overlay=4:6:shortest=1[out]"),
+    ("yuv420p", "color=navy:s=48x40,format=yuv420p[c];[c][0:v]overlay=W-w:2:shortest=1[out]"),
+    ("yuv420p", "smptebars=s=48x40,format=yuv420p[c];[0:v]format=yuv420p[v];[c][v]overlay=10:10:shortest=1[out]"),
+    ("yuv420p", "[0:v]format=yuv420p[v];rgbtestsrc=s=48x40,format=rgb24,format=yuv420p[c];[v][c]blend=all_mode=difference:shortest=1[out]"),
+    ("yuv420p", "smptehdbars=s=48x40,format=yuv420p[c];[0:v][c]hstack=shortest=1[out]"),
+    ("yuv444p", "color=0x123456:s=48x40,format=yuv444p[a];zoneplate=s=48x40:kx2=40:ky2=40,format=yuv444p[b];[0:v][a]blend=all_mode=screen:shortest=1[m];[m][b]blend=all_mode=average:shortest=1[out]"),
+    ("gbrp", "haldclutsrc=4,format=gbrp[h];[0:v][h]haldclut=shortest=1[out]"))]
+
 WRITTEN = [(f, c) for fs, cs in (
     (("gray", "yuv420p", "yuv422p", "yuv444p"), (
         "eq", "eq=contrast=1.5:brightness=-0.1", "eq=contrast=-3:saturation=2.5", "eq=gamma=1.7:gamma_r=0.6:gamma_b=1.3", "eq=contrast=9:gamma=0.4:gamma_weight=0.3")),
@@ -217,6 +260,7 @@ WARPED += [(f, c) for fs, cs in (
     (("gray", "yuv422p", "yuva420p", "gbrap"), ("vaguedenoiser", "vaguedenoiser=9:hard:3:60", "vaguedenoiser=threshold=30:method=soft:percent=100:planes=5", "vaguedenoiser=4:nsteps=1:planes=1")),
     (("yuv420p", "yuv422p", "yuva444p"), ("owdenoise", "owdenoise=ls=20:cs=3", "owdenoise=ls=0", "owdenoise=16:.5:300")),
     (("yuv444p",), ("owdenoise=ls=20:cs=0",)),
+    (("gbrp",), ("dctdnoiz=s=4.5",)),  # one case: its C takes most of a minute to compile
     (("gray",), tuple(f"v360={k}:e:w=60:h=40:yaw={i * 31 - 170}:pitch={i * 9 - 40}" for i, k in enumerate(KINDS)) + tuple(f"v360=e:{k}:interp={i}:w=60:h=44:roll=40" for k in KINDS for i in ("near", "cubic"))),
     (("yuv420p", "yuv422p", "yuva444p", "gbrp"), ("v360", "v360=e:flat:lagrange9", "v360=c3x2:c6x1:sp16:in_forder=dlrbfu:in_frot=012301:out_forder=bfdulr:out_frot=321000:in_pad=.05:fout_pad=2", "v360=e:flat:in_stereo=sbs:h_fov=100:v_fov=70:ih_flip=1",
                                                   "v360=dfisheye:e:in_stereo=tb:d_flip=1:h_offset=.2:id_fov=200", "v360=e:sg:in_trans=1:out_trans=1:h_flip=1:v_flip=1:d_fov=230", "v360=flat:fisheye:iv_flip=1:v_offset=-.3:rorder=ryp:yaw=20:roll=9"))) for f in fs for c in cs]
@@ -468,7 +512,18 @@ def commands():
     # a table of a float between 0 and 1
     cases.append(("rgb24", "colorchannelmixer=rr=1.836:rb=1.284:gr=1.662:gb=-0.688:br=-0.968:bb=1.192,colorbalance=bs=0.749:rm=-0.182:rh=-0.085,"
                   "colorlevels=bimin=0.261:romin=0.338:gimax=0.774", "-vf", "", (39, 45)))
+    # one row of colours has the shape of a plane of 3 or 4 columns: the generated code once took it for that
+    cases += [(f, c, "-vf", "", (40, 1)) for f, c in (("rgb24", "negate"), ("rgb24", "histeq"), ("rgba", "hflip"), ("bgr24", "datascope=s=40x1"))]
+    # one pixel: all operands of an addition had one element, and the result the shape of the number. A waveform of rows that have
+    # at most one or two pixels of a value: a count that its range did not say, and no model had a cast from it
+    cases += [("gray", "negate", "-vf", "", (1, 1)), ("rgb24", "negate", "-vf", "", (1, 1)), ("gray", "waveform", "-vf", "", (40, 1)), ("gray", "waveform=display=overlay", "-vf", "", (40, 2))]
+    # pp's deinterlacers: at heights of 6 or 7 past a multiple of 8 the library reads lines left over from the block before
+    cases += [(f, f"pp={k}", "-vf", "", size) for k in ("li", "md", "fd", "lb", "l5", "ci") for f, size in (
+        ("gray", (33, 16)), ("gray", (24, 22)), ("yuv420p", (48, 30)), ("yuv422p", (48, 23)), ("yuv440p", (19, 38)), ("gbrp", (27, 31)), ("yuv444p", (48, 68)))]
+    cases += [("yuv420p", c, "-vf", "", (48, 46)) for c in ("pp=subfilters=linblenddeint|y", "pp=fd|n", "pp=li|nochrom/-li/md|c", "pp=-ci")]
     cases += [("yuv420p", f"removelogo={path}", "-vf", "", size) for size, path in logo_masks(tempfile.mkdtemp())]
+    cases += [("gbrpf32le", c, "-vf", "", (53, 67)) for c in FLOAT]
+    cases += [(f, c, "-filter_complex", "-frames:v 1", (16, 16)) for f, c in SOURCED] + [(f, c, "-filter_complex", "", (48, 40)) for f, c in MIXED]
     cases += [(f, c, "-vf", "", SIZE) for f, c in WRITTEN + WARPED] + [(f, c, "-filter_complex", "", SIZE) for f, c in BRANCHES]
     cases += [(f, c, "-filter_complex", "", (256, 256)) for f, c in PAIRS] + [(f, c, "-vf", "", (200, 150)) for f, c in FEW]
     maybe = list(random_scales(random.Random(int(os.environ.get("SEED", "4")))))
@@ -496,7 +551,15 @@ def commands():
         except ValueError as e:
             return None if case in maybe else str(e)
         rng = np.random.default_rng(w * h)
+        if fmt == "gbrpf32le":  # the bits, which a comparison of numbers would not see in NaNs and zeros
+            x = floats(rng, h, w)
+            run = subprocess.run([FFMPEG, *cmd[1:]], input=b"".join(p.tobytes() for p in x), capture_output=True)
+            got = [by_ort(model, x), by_code(model, x), by_ort(custom, x)]
+            if run.returncode or not standard(model) or any(b"".join(p.tobytes() for p in g) != run.stdout for g in got):
+                return f"ffmpeg, ONNX Runtime and the code differ: {run.stderr[-200:]}"
+            return ""
         x = [rng.integers(0, 256, s, dtype=np.uint8) for s in vision_ffmpeg.Frame(fmt, w, h).shape()]
+        x = x if model.graph.input else []  # sources alone read no video
         if (h, w) == (256, 256):
             x = [np.tile(np.arange(256, dtype=np.uint8), (256, 1))] * len(x)
         if (fmt, graph) in FEW:  # nine colours, of which some are near others
@@ -520,7 +583,7 @@ def commands():
                 expect(f"{fmt} {size} {graph} {after}", not why, why)
     print(f"{no} of {len(maybe)} random chains have no model")
 
-    for text in ("crop=10:10:n:0", "crop=100:10", "format=yuv420p|yuv444p", "scale=20:20:interl=1", "scale=20:20:eval=frame",
+    for text in ("crop=10:10:n:0", "pp", "pp=hb", "pp=li/md", "pp=fd|x", "crop=100:10", "format=yuv420p|yuv444p", "scale=20:20:interl=1", "scale=20:20:eval=frame",
                  "scale=20:20:flags=fast_bilinear", "scale=20:20:flags=area+bilinear", "scale=n+20:20", "scale=20:20:in_v_chr_pos=0", "scale=0-0/0:20", "scale=20*dar:20",
                  "format=rgb24,limiter=9", "format=nv12", "noformat=gray|yuv420p", "scale=out_color_matrix=bt709,format=yuv444p", "format=yuv420p,scale=in_color_matrix=bt601:out_color_matrix=bt709", "negate=enable='gt(t,3)'",
                  "transpose=1:passthrough=portrait", "split[a][b];[a][b]blend=all_mode=interpolate", "sobel=delta=-1", "eq=contrast=t", "median=2", "drawbox=w=t*10", "split[a][b];[b]transpose[c];[a][c]hstack", "format=yuv420p,format=yuva420p,split[a][b];[a][b]hstack", "format=yuv420p,format=yuva420p,split[a][b];[a][b]vstack", "boxblur=99", "shufflepixels", "shufflepixels=2:s=1", "shufflepixels=1:h=5:s=1", "pseudocolor=preset=viridis", "pseudocolor=i=1", "lut1d=none.cube", "format=yuv420p,setfield=tff,fieldorder=bff", "curves=vintage", "split[a][b];[a][b]blend=all_expr=X", "scroll=h=0.1", "swaprect=30:30:0:0:9:9", "swaprect=x1=n",
@@ -535,8 +598,15 @@ def commands():
                  "geq", "geq=r=1", "geq=T", "geq=lum=9:r=9", "geq='sin(p(X,Y)*X)'", "geq='p(X,Y)/(p(X+1,Y)-9)'", "geq='sqrt(p(X,Y)-p(X+1,Y))'", "geq='lumsum(X,Y)'", "geq='pow(p(X,Y),X)'", "geq='p(0/0,Y)'", "geq=9:i=cubic",
                  "format=rgb24,geq=r=1", "format=rgb24,split[a][b];[a][b]haldclut", "scale2ref", "deblock",
                  "bitplanenoise", "bitplanenoise=1:1,crop=1:1,bitplanenoise=1:1", "pp7", "crop=7:9,pp7=5", "crop=9:9,nlmeans=r=19", "nlmeans=r=19", "vaguedenoiser=type=bayes", "vaguedenoiser=0", "crop=4:4,vaguedenoiser",
-                 "owdenoise", "format=yuv420p,owdenoise=cs=0", "split[a][b];[a][b]morpho", "crop=1:9,split[a][b];[a][b]varblur", "split[a][b];[b]crop=3:3[c];[a][c]morpho=structure=first", "split[a][b];[b]crop=12:11[c];[a][c]morpho", "v360=e:eac", "v360=tetrahedron:e", "v360=out_stereo=sbs", "v360=alpha_mask=1", "v360=interp=lanczos", "v360=w=20", "v360=in_forder=rrudfb"):
+                 "owdenoise", "format=yuv420p,owdenoise=cs=0", "format=rgb24,dctdnoiz=overlap=3", "format=rgb24,dctdnoiz=n=4", "format=rgb24,dctdnoiz=e=1", "dctdnoiz", "hqdn3d=1:2:3:4:5", "split[a][b];[a][b]morpho", "crop=1:9,split[a][b];[a][b]varblur", "split[a][b];[b]crop=3:3[c];[a][c]morpho=structure=first", "split[a][b];[b]crop=12:11[c];[a][c]morpho", "v360=e:eac", "v360=tetrahedron:e", "v360=out_stereo=sbs", "v360=alpha_mask=1", "v360=interp=lanczos", "v360=w=20", "v360=in_forder=rrudfb"):
         refused(f"the filters {text}", lambda t=text: vision_ffmpeg.to_model(command("gray", 53, 67, t)))
+    for fmt, text in (("gray", "exposure"), ("gbrp", "split[a][b];[a][b]multiply"), ("gbrp", "tonemap"), ("gbrpf32le", "negate"), ("gbrpf32le", "hflip"), ("gbrpf32le", "format=gbrp"), ("gbrp", "format=gbrpf32le"),
+                      ("gbrpf32le", "scale=20:20"), ("gbrpf32le", "tonemap=gamma"), ("gbrpf32le", "setparams=colorspace=bt709,tonemap"), ("gbrpf32le", "colorchannelmixer=pc=lum")):
+        refused(f"{fmt}: {text}", lambda f=fmt, t=text: vision_ffmpeg.to_model(command(f, 53, 67, t)))
+    for text in ("nullsrc,format=gray[out]", "testsrc2,format=yuv420p[out]", "color[out]", "color,format=gray,fade=in:0:5[out]", "zoneplate=kt=1,format=yuv444p[out]",
+                 "color=s=20x20,format=yuv420p[c];[0:v][c]overlay[out]", "color=s=20x20:r=30,format=yuv420p[c];[0:v][c]overlay=shortest=1[out]",
+                 "color=s=20x20:d=1,format=yuv420p[c];[0:v][c]overlay=shortest=1[out]", "[0:v]tmix[t];color=s=20x20,format=yuv420p[c];[t][c]overlay=shortest=1[out]"):
+        refused(f"the graph {text}", lambda t=text: vision_ffmpeg.to_model(command("yuv420p", 48, 40, t, "-filter_complex")))
     refused("transpose of 4:2:2", lambda: vision_ffmpeg.to_model(command("yuv422p", 53, 67, "transpose")))
     for text in ("ffmpeg -i a.mp4 -vf format=gray,negate b.mp4", "ffmpeg -s 9x9 -i a -vf negate b", "ffmpeg -s 9x9 -pix_fmt gray -i a -s 0x3 b",
                  "ffmpeg -s 9x9 -pix_fmt gray -i a -vf negate -pix_fmt nv12 b", "ffmpeg -s 9x9 -color_range pc -pix_fmt yuv420p -i a -s 3x3 b",
@@ -750,6 +820,24 @@ def code():
         f = vision_host.load(model, 1, [*vision_host.FLAGS, "-D__EDG__"])
         for p in (check.rng.integers(0, 256, (40, 640), dtype=np.uint8), np.where(check.rng.random((40, 640)) < .5, 0, 255).astype(np.uint8)):
             expect(f"{text} in parts", np.array_equal(f(p), by_ort(model, [p])[0]))
+
+    # chromanr's mask rows: sums of 16 bits, cut off from their end in floats
+    model = vision_ffmpeg.to_model("ffmpeg -s 640x40 -pix_fmt yuv420p -i a -vf chromanr -f rawvideo b")
+    expect("chromanr is written in parts", "void m" in vision_host.render(model), "no part of 16 bits")
+    planes = [check.rng.integers(0, 256, s, dtype=np.uint8) for s in ((40, 640), (20, 320), (20, 320))]
+    got = vision_host.load(model, 1, [*vision_host.FLAGS, "-D__EDG__"])(*planes)
+    expect("chromanr in parts", all(np.array_equal(a, b) for a, b in zip(got, by_ort(model, planes))))
+
+    # Picks in asm (__EDG__) and in intrinsics, with AVX2: a block of 16 is taken from two windows of 16 bytes. chromanr reads
+    # its chroma shifted and held at the edges: every second place fits them, every third does not and is a byte at a time
+    if os.uname().machine == "x86_64":
+        for step in (2, 3):
+            model = vision_ffmpeg.to_model(f"ffmpeg -s 640x40 -pix_fmt yuv420p -i a -vf chromanr=sizew=12:sizeh=4:stepw={step} -f rawvideo b")
+            expect(f"stepw={step} picks", "IMAGE_PICK(uint8_t" in vision_host.render(model), "no pick")
+            want = by_ort(model, planes)
+            for edg in ([], ["-D__EDG__"]):
+                got = vision_host.load(model, 1, [*BUILDS["AVX2"], *edg])(*planes)
+                expect(f"stepw={step} picked {edg}", all(np.array_equal(a, b) for a, b in zip(got, want)))
 
     from onnx import helper
     one = helper.make_model(helper.make_graph([helper.make_node("Relu", ["x"], ["y"])], "g", [vision_onnx.image("x", (9, 9))], [vision_onnx.image("y", (9, 9))]))

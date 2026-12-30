@@ -51,6 +51,37 @@ module MrbbcRuntimeCache
   # A failed compile: the compiler's output is the message.
   class Error < StandardError; end
 
+  # Profile-guided optimisation of the runtime (gcc), by BC2CPP_MRBBC_PGO: "generate:DIR" builds objects that write their
+  # counts into DIR when the program exits, "use:DIR" builds from those counts. The objects are DIR/NAME.o, not the cache's:
+  # gcc finds a count file by its object's name, so both builds name them alike. [mode, DIR], or nil when unset.
+  def self.pgo
+    spec = ENV['BC2CPP_MRBBC_PGO'].to_s
+    return nil if spec.empty?
+
+    mode, out = spec.split(':', 2)
+    raise Error, "BC2CPP_MRBBC_PGO=#{spec}: give generate:DIR or use:DIR" unless %w[generate use].include?(mode) && out && !out.empty?
+
+    [mode, File.expand_path(out)]
+  end
+
+  # The words the link of a program with such objects needs
+  def self.pgo_link_flags = pgo&.first == 'generate' ? ['-fprofile-generate'] : []
+
+  def self.pgo_object(cc, source, flags)
+    mode, out = pgo
+    FileUtils.mkdir_p(out)
+    name = File.basename(source, '.*')
+    object = File.join(out, "#{name}.o")
+    raise Error, "BC2CPP_MRBBC_PGO: no profile of #{name} in #{out}" if mode == 'use' && !File.exist?(File.join(out, "#{name}.gcda"))
+
+    # (partial training: what the training run did not reach is optimised as without a profile, not for size)
+    extra = mode == 'generate' ? ['-fprofile-generate'] : ['-fprofile-use', '-fprofile-partial-training']
+    output, status = Open3.capture2e(cc, *flags, *extra, '-c', source, '-o', object)
+    raise Error, "#{cc} #{File.basename(source)}: #{output}" unless status.success?
+
+    object
+  end
+
   def self.dir
     ENV.fetch('MRBBC_RT_CACHE', File.join(ROOT, 'build/mrbbc/rt-cache'))
   end
@@ -107,6 +138,8 @@ module MrbbcRuntimeCache
   # Raises Error with the compiler's output when the compile fails.
   def self.object(cc, source, flags)
     source = File.expand_path(source, RUNTIME)
+    return pgo_object(cc, source, flags) if pgo && source.start_with?("#{RUNTIME}/") && source.end_with?('.c')
+
     deps = includes(source, flags.include?(SEPARATE))
     deps += flags.grep(/\A-I./).flat_map { |flag| Dir[File.join(flag[2..], '*.h')].sort }
     digest = Digest::SHA256.new

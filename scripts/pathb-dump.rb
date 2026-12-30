@@ -281,8 +281,8 @@ unless nostdinc || hosted == "0"
 end
 
 # The feature-test macros of the host's C library: _DARWIN_C_SOURCE on Darwin, _POSIX_SOURCE elsewhere
-uname_s = Open3.capture2("uname", "-s")[0].chomp
-uname_m = Open3.capture2("uname", "-m")[0].chomp
+uname_s = HostSys.uname("-s")
+uname_m = HostSys.uname("-m")
 posix_def = uname_s == "Darwin" ? ["-D_DARWIN_C_SOURCE", "-U__BLOCKS__"] : ["-D_POSIX_SOURCE"]
 posix_def = [] if gnu_std && lang == "c" && uname_s != "Darwin"   # as gcc: glibc gives its default set of names only when none is asked for
 posix_def = ["--preinclude", "#{ROOT}/lib/pathb/mingw64_macros.h"] if mingw

@@ -106,7 +106,9 @@ std::vector<int> widths_for(const std::string &fmt, int ext) {
 
 // One irep record (dump.c's write_irep_record without the children; the children follow it). The record size field
 // counts the header, iseq, pool and symbol blocks only.
-Irep read_record(Reader &r, int depth) {
+// The record and its children's are appended to `flat` (so the file's order, the tree in preorder), each with its child
+// count in `kids`; read_module puts them where they stay.
+void read_record(Reader &r, int depth, std::vector<Irep> &flat, std::vector<std::uint16_t> &kids) {
   if (depth > 512) throw ReadError("irep nesting deeper than 512");
   const std::size_t start = r.p;
   const std::uint32_t rec_size = r.u32("irep record size");
@@ -196,8 +198,43 @@ Irep read_record(Reader &r, int depth) {
                     ", its blocks take " + std::to_string(r.p - start));
   }
 
-  for (std::uint16_t i = 0; i < rlen; ++i) irep.reps.push_back(read_record(r, depth + 1));
-  return irep;
+  flat.push_back(std::move(irep));
+  kids.push_back(rlen);
+  for (std::uint16_t i = 0; i < rlen; ++i) read_record(r, depth + 1, flat, kids);
+}
+
+// The ireps of the file in the module's array (Module::ireps): the root, then, walking the tree in preorder, the children
+// of each irep as one run. `flat` and `kids` are read_record's.
+struct Placer {
+  const std::vector<std::uint16_t> &kids;
+  std::vector<std::size_t> pos, run;  // by the file's order: an irep's index in the array, and its first child's
+  std::size_t next = 1;               // (the root is at 0)
+  // Places the children of the irep at `i` of the file and the ireps below them; returns the file's index after them.
+  // (As deep as the tree, which read_record limits.)
+  std::size_t walk(std::size_t i) {
+    const std::size_t n = kids[i];
+    run[i] = next;
+    next += n;
+    std::size_t c = i + 1;
+    for (std::size_t k = 0; k < n; ++k) {
+      pos[c] = run[i] + k;
+      c = walk(c);
+    }
+    return c;
+  }
+};
+
+void place_ireps(Module &m, std::vector<Irep> &flat, const std::vector<std::uint16_t> &kids) {
+  const std::size_t n = flat.size();
+  Placer p{kids, std::vector<std::size_t>(n, 0), std::vector<std::size_t>(n, 0)};
+  p.walk(0);
+  m.ireps.clear();
+  m.ireps.resize(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    Irep &to = m.ireps[p.pos[i]];
+    to = std::move(flat[i]);
+    to.reps = IrepList(kids[i] != 0 ? &m.ireps[p.run[i]] : nullptr, kids[i]);
+  }
 }
 
 // The DBG section's record of one irep and its children (load.c's read_debug_record). Its contents are checked and
@@ -297,7 +334,10 @@ Module read_module(const std::uint8_t *data, std::size_t size) {
       if (have_irep) throw ReadError("second IREP section at byte " + std::to_string(sec));
       if (std::memcmp(data + sec + 8, "0400", 4) != 0) throw ReadError("IREP section is not version 0400");
       r.p = sec + 12;
-      m.root = read_record(r, 0);
+      std::vector<Irep> flat;
+      std::vector<std::uint16_t> kids;
+      read_record(r, 0, flat, kids);
+      place_ireps(m, flat, kids);
       if (r.p != sec_end) throw ReadError("IREP section size does not match its records");
       have_irep = true;
     } else if (std::memcmp(ident, "DBG\0", 4) == 0) {
@@ -310,7 +350,7 @@ Module read_module(const std::uint8_t *data, std::size_t size) {
         filenames.emplace_back(reinterpret_cast<const char *>(data + r.p), len);
         r.p += len;
       }
-      skip_debug_record(r, m.root, names, 0);
+      skip_debug_record(r, m.root(), names, 0);
       m.dbg_filenames = std::move(filenames);
       if (r.p != sec_end) throw ReadError("DBG section size does not match its records");
     } else if (std::memcmp(ident, "LVAR", 4) == 0) {
@@ -324,7 +364,7 @@ Module read_module(const std::uint8_t *data, std::size_t size) {
         syms.emplace_back(reinterpret_cast<const char *>(data + r.p), len);  // no NUL in LVAR names (dump.c)
         r.p += len;
       }
-      read_lv_record(r, m.root, syms, 0);
+      read_lv_record(r, m.root(), syms, 0);
       if (r.p != sec_end) throw ReadError("LVAR section size does not match its records");
     } else if (std::memcmp(ident, "END\0", 4) == 0) {
       if (sec_size != 8) throw ReadError("END section has size " + std::to_string(sec_size));

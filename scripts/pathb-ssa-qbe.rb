@@ -196,7 +196,7 @@ module Qbe
     # win64: the QBE target is amd64_win (docs/notes/pathb-windows.md).
     attr_accessor :ptr32, :csky, :mips, :rv32, :hardfp, :regparm3, :xadd, :cmpxchg, :jtab, :weak_order, :safe, :asan, :prof, :darwin, :got_extern, :pic, :win64
     attr_accessor :ubsan, :module_has_data, :sp_objects, :sp_funcs, :asan_objects, :aarch64, :hidden_thunks, :trap_checks, :no_pie, :weak_funcs, :nothrow, :extern_nothrow, :debug_lines, :cxx, :guard
-    attr_accessor :dbg_files
+    attr_accessor :dbg_files, :memcpy_max
   end
   # --asan, milestone 2: the redzone on each side of a slot that stays in memory (poisoned at the function's entry, unpoisoned
   # before its return). 32 bytes, as the qbe backend's (docs/notes/asan.md).
@@ -215,6 +215,7 @@ module Qbe
   # --i386 (the 32-bit targets, i386 and i386_regparm3): pointers are 32-bit, of class w; `long` is read as `int` by the driver
   # (scripts/pathb-ssa-build renames the IR's tokens), long long stays class l. docs/notes/nfcc-pathb.md, docs/il/i386.txt.
   self.ptr32 = false
+  self.memcpy_max = 16   # the most constant bytes of a memcpy that is written as loads and stores (small_memcpy)
   self.csky = false      # the 32-bit C-SKY target (--target=csky)
   self.mips = false      # the PSP's Allegrex (--target=mips_psp): as csky, but a long long and a double are aligned on 8
   # csky and mips_psp: a 32-bit target of tools/pathb-cg that traps an access off its alignment, and has exception tables, jump tables
@@ -3912,6 +3913,7 @@ end
       return false if Qbe.safe || !f.is_a?(Ref) || f.sigil != "&"
       return false unless ATOMIC_LOAD.include?(f.raw.delete('"')) && c.length == 5
       return false if Qbe.weak_order && !Qbe.xadd && !atomic_relaxed?(c[4])
+      return false if Qbe.rv32 && !atomic_relaxed?(c[4]) # RISC-V reorders: the call fences (be/nfcxx_atomic32.c)
 
       # A load is plain for every order (x86 loads are acquire), so a non-constant order (a std::atomic member function
       # emitted out of line, whose order is a parameter) is a plain load too, unless the order holds a call: the order is not
@@ -4095,10 +4097,12 @@ end
     end
 
     # csky and x86-64: memcpy of a few constant bytes is a blit (loads and stores, as gcc writes it), not a call. The destination
-    # operand, or nil when C is no such call.
+    # operand, or nil when C is no such call. Up to Qbe.memcpy_max bytes: 16, and 64 on x86-64 (pathb-ssa-build), which copies 16
+    # with one load and one store (the assignment of a structure of 17 bytes was a call of libc for each capture of a match
+    # in scept:re).
     def small_memcpy(c)
       return nil unless (Qbe.strict || (!Qbe.ptr32 && !Qbe.aarch64)) && !Qbe.safe && !Qbe.asan && c.size == 6 && c[2].is_a?(Ref) && c[2].raw == '"memcpy"'
-      return nil unless head(c[5]) == "const" && (n = Qbe.int_lit(c[5][2])) > 0 && n <= 16
+      return nil unless head(c[5]) == "const" && (n = Qbe.int_lit(c[5][2])) > 0 && n <= Qbe.memcpy_max
 
       src = op(c[4])
       dst = op(c[3])

@@ -1,5 +1,6 @@
 #include "config.h"
 #include "diagnostic.h"
+#include "fixes.h"
 #include "include_cleaner.h"
 #include "include_cycle.h"
 #include "edg_tidy_bridge.h"
@@ -415,6 +416,103 @@ void keep_preprocessed(std::vector<Header> &headers, const std::string &file, bo
                 headers.end());
 }
 
+/* clang has no code in a conditional branch the preprocessor leaves out, so
+   the token checks' findings there are not reported.  The host preprocessor is
+   run only when a finding lies inside some `#if`. */
+class InactiveBranches {
+ public:
+  InactiveBranches(const std::string &file, bool is_cpp, const std::vector<std::string> &flags)
+      : file_(file), is_cpp_(is_cpp), flags_(flags) {}
+
+  void drop(const SourceBuffer &buf, std::vector<Diagnostic> &diags) {
+    const std::vector<std::pair<uint32_t, uint32_t>> found = branches(buf.text);
+    if (found.empty()) return;
+    const std::string path = absolute_path(buf.path);
+    const auto dead = [&](const Diagnostic &d) {
+      /* It reads comments, which the preprocessor does not remove from dead branches. */
+      if (d.check == "misc-misleading-bidirectional") return false;
+      for (const auto &[first, last] : found) {
+        if (d.line < first || d.line > last || !load()) continue;
+        const std::set<uint32_t> &live = active_[path];
+        const auto it = live.lower_bound(first);
+        if (it == live.end() || *it > last) return true;
+      }
+      return false;
+    };
+    diags.erase(std::remove_if(diags.begin(), diags.end(), dead), diags.end());
+  }
+
+ private:
+  /* The first and last lines of each branch of a conditional. */
+  static std::vector<std::pair<uint32_t, uint32_t>> branches(const std::string &text) {
+    std::vector<std::pair<uint32_t, uint32_t>> found;
+    std::vector<uint32_t> open;
+    uint32_t line = 0;
+    bool comment = false;
+    for (size_t p = 0; p < text.size();) {
+      size_t e = text.find('\n', p);
+      if (e == std::string::npos) e = text.size();
+      ++line;
+      size_t i = p;
+      while (i < e && (text[i] == ' ' || text[i] == '\t')) ++i;
+      if (!comment && i < e && text[i] == '#') {
+        ++i;
+        while (i < e && (text[i] == ' ' || text[i] == '\t')) ++i;
+        const bool closes = text.compare(i, 5, "endif") == 0 || text.compare(i, 4, "else") == 0 ||
+                            text.compare(i, 4, "elif") == 0;
+        if (closes && !open.empty()) {
+          if (line > open.back() + 1) found.emplace_back(open.back() + 1, line - 1);
+          open.pop_back();
+        }
+        if (text.compare(i, 2, "if") == 0 || (closes && text.compare(i, 5, "endif") != 0)) open.push_back(line);
+      }
+      for (size_t k = p; k + 1 < e; ++k) {
+        if (comment && text[k] == '*' && text[k + 1] == '/') comment = false, ++k;
+        else if (!comment && text[k] == '/' && text[k + 1] == '/') break;
+        else if (!comment && text[k] == '/' && text[k + 1] == '*') comment = true, ++k;
+      }
+      p = e + 1;
+    }
+    return found;
+  }
+
+  /* The lines of each file that the preprocessed text has something from. */
+  bool load() {
+    if (loaded_) return ok_;
+    loaded_ = true;
+    std::string out;
+    ok_ = capture(host_preprocessor({"-E", "-dD", "-dI"}, file_, is_cpp_, flags_), out);
+    std::map<std::string, std::string> names;
+    std::set<uint32_t> *lines = nullptr;
+    uint32_t line = 0;
+    for (size_t p = 0; ok_ && p < out.size();) {
+      size_t e = out.find('\n', p);
+      if (e == std::string::npos) e = out.size();
+      if (out.compare(p, 2, "# ") == 0 && p + 2 < e && std::isdigit(static_cast<unsigned char>(out[p + 2]))) {
+        line = static_cast<uint32_t>(std::strtoul(out.c_str() + p + 2, nullptr, 10));
+        const size_t a = out.find('"', p), b = a < e ? out.find('"', a + 1) : std::string::npos;
+        if (b != std::string::npos && b < e) {
+          const std::string name = out.substr(a + 1, b - a - 1);
+          auto it = names.find(name);
+          if (it == names.end()) it = names.emplace(name, absolute_path(name)).first;
+          lines = &active_[it->second];
+        }
+      } else {
+        if (lines != nullptr && out.find_first_not_of(" \t\r", p) < e) lines->insert(line);
+        ++line;
+      }
+      p = e + 1;
+    }
+    return ok_;
+  }
+
+  const std::string file_;
+  const bool is_cpp_;
+  const std::vector<std::string> flags_;
+  bool loaded_ = false, ok_ = false;
+  std::map<std::string, std::set<uint32_t>> active_;
+};
+
 bool regex_found(const std::optional<std::string> &pattern, const std::string &path, bool def) {
   if (!pattern) return def;
   if (pattern->empty()) return false;
@@ -443,9 +541,14 @@ bool line_passes(const std::vector<LineFilterEntry> &filter, const std::string &
 /* Applies NOLINT, renaming, WarningsAsErrors and --line-filter to one file's diagnostics. */
 void finish_diags(const SourceBuffer &buf, std::vector<Diagnostic> &diags, const CliOptions &opts,
                   const CheckFilter &check_filter, const CheckFilter &werror_filter, FileResult &res) {
+  if ((opts.fix || !opts.export_fixes.empty()) &&
+      std::any_of(diags.begin(), diags.end(), [](const Diagnostic &d) { return wants_synthesized_fix(d.check); })) {
+    synthesize_fixes(buf, code_tokens(buf, true), diags);
+  }
   const std::string path = absolute_path(buf.path);
   auto keep = [&](Diagnostic &d, bool werror) {
-    if (!line_passes(opts.line_filter, path, d.line)) {
+    /* --line-filter does not hide a broken NOLINT block. */
+    if (d.check != "clang-tidy-nolint" && !line_passes(opts.line_filter, path, d.line)) {
       ++res.line_filtered;
       return;
     }
@@ -458,13 +561,33 @@ void finish_diags(const SourceBuffer &buf, std::vector<Diagnostic> &diags, const
     f.d = std::move(d);
     res.findings.push_back(std::move(f));
   };
+  std::vector<std::regex> allowed_names;
+  for (const std::string &pattern : option_list("bugprone-reserved-identifier", "AllowedIdentifiers", "")) {
+    try {
+      allowed_names.emplace_back(pattern);
+    } catch (const std::regex_error &) {
+    }
+  }
+  auto allowed = [&](const Diagnostic &d) {
+    if (allowed_names.empty() || d.check != "bugprone-reserved-identifier") return false;
+    const size_t from = d.message.find('\''), to = d.message.find('\'', from + 1);
+    if (from == std::string::npos || to == std::string::npos) return false;
+    const std::string name = d.message.substr(from + 1, to - from - 1);
+    return std::any_of(allowed_names.begin(), allowed_names.end(),
+                       [&](const std::regex &r) { return std::regex_match(name, r); });
+  };
   for (auto &d : diags) {
+    if (allowed(d)) continue;
     std::vector<std::string> names = check_filter.reported_names(d.check);
     if (d.check == "bugprone-signed-char-misuse" && d.message.find("comparison between") != std::string::npos) {
       d.not_alias = "cert-str34-c"; /* it does not look at comparisons */
     }
     if (d.not_alias != nullptr) {
       names.erase(std::remove(names.begin(), names.end(), d.not_alias), names.end());
+    }
+    if (d.only_alias != nullptr) {
+      const bool named = std::find(names.begin(), names.end(), d.only_alias) != names.end();
+      names.assign(named ? 1 : 0, d.only_alias);
     }
     if (names.empty()) continue;
     /* NOLINT takes out the names it lists; the diagnostic goes when none is left. */
@@ -592,6 +715,8 @@ void put_diag(std::string &out, const Diagnostic &d) {
   put(out, d.check);
   put(out, d.message);
   put(out, d.is_error);
+  put(out, std::string(d.not_alias ? d.not_alias : ""));
+  put(out, std::string(d.only_alias ? d.only_alias : ""));
   put(out, d.fixes.size());
   for (const auto &fix : d.fixes) {
     put(out, fix.offset);
@@ -608,6 +733,13 @@ Diagnostic get_diag(Reader &in) {
   d.check = in.str();
   d.message = in.str();
   d.is_error = in.num() != 0;
+  static std::set<std::string> aliases; /* Diagnostic keeps a pointer to the name */
+  auto alias = [&]() -> const char * {
+    const std::string name = in.str();
+    return name.empty() ? nullptr : aliases.insert(name).first->c_str();
+  };
+  d.not_alias = alias();
+  d.only_alias = alias();
   for (size_t m = in.num(), j = 0; j < m; ++j) {
     FixIt fix;
     fix.offset = in.num();
@@ -669,7 +801,7 @@ void limit_cpu_time(rlim_t seconds) {
 void run_semantic_checks(const SourceBuffer &buf, bool is_cpp, bool is_cuda, const std::vector<std::string> &flags,
                          const std::string &edg_base_dir, const CheckFilter &filter,
                          const std::vector<std::string> &headers, std::vector<Diagnostic> &diags, FileResult &res) {
-  if (!any_semantic_check(filter)) return;
+  if (!any_semantic_check(filter) && !filter.is_enabled("misc-include-cleaner")) return;
   warmup_host_toolchain(); /* once, not in every child */
   auto failed = [&](const std::string &why, const std::string &path) {
     res.errors += "edg-tidy: error: the EDG front end " + why + " while analyzing " + path +
@@ -775,7 +907,11 @@ FileResult process_single_file(const std::string &file_path,
   std::vector<Diagnostic> diags;
   /* Tier 1: fast raw-lexer checks */
   const bool any_tier1 = run_token_checks(buf, is_cpp, is_cuda, flags, check_filter, diags);
-  const bool any_tier2 = run_semantic && any_semantic_check(check_filter);
+  InactiveBranches inactive(file_path, is_cpp, flags);
+  if (!is_cuda) inactive.drop(buf, diags);
+  /* misc-include-cleaner asks the front end which function each name is. */
+  const bool any_tier2 = run_semantic && (any_semantic_check(check_filter) ||
+                                          (check_filter.is_enabled("misc-include-cleaner") && !is_cuda));
 
   /* The headers to report, the same for both tiers. */
   const bool system_headers = cfg.system_headers.value_or(false);
@@ -799,6 +935,7 @@ FileResult process_single_file(const std::string &file_path,
     if (!hbuf.load(h.path)) continue;
     header_diags.emplace_back();
     if (any_tier1) run_token_checks(hbuf, is_cpp, is_cuda, flags, check_filter, header_diags.back());
+    if (!is_cuda) inactive.drop(hbuf, header_diags.back());
     header_paths.push_back(h.path);
     header_bufs.push_back(std::move(hbuf));
   }
@@ -816,6 +953,12 @@ FileResult process_single_file(const std::string &file_path,
       if (d.message == kWithdraw) {
         to->erase(std::remove_if(to->begin(), to->end(),
                                  [&](const Diagnostic &o) {
+                                   /* use-auto's finding is at the type before the name, and only
+                                      the one about a cast is withdrawn. */
+                                   if (d.check == "modernize-use-auto") {
+                                     return o.check == d.check && o.line == d.line && o.col <= d.col &&
+                                            o.message.find(" cast ") != std::string::npos;
+                                   }
                                    return o.check == d.check && o.line == d.line && o.col == d.col;
                                  }),
                   to->end());
@@ -852,6 +995,25 @@ FileResult process_single_file(const std::string &file_path,
       if (hbuf.load(path)) finish_diags(hbuf, found, opts, check_filter, werror_filter, res);
     }
   }
+  /* The front end's notes of which function each name in the file is. */
+  std::map<std::pair<uint32_t, uint32_t>, std::string> refs;
+  /* ...and where a member of each class is first accessed. */
+  std::map<std::string, std::pair<uint32_t, uint32_t>> members;
+  diags.erase(std::remove_if(diags.begin(), diags.end(),
+                             [&](const Diagnostic &d) {
+                               if (d.check != "misc-include-cleaner") return false;
+                               const std::pair<uint32_t, uint32_t> at(d.line, d.col);
+                               if (d.message.compare(0, 4, "ref ") == 0) {
+                                 refs.emplace(at, d.message);
+                               } else if (d.message.compare(0, 4, "use ") == 0) {
+                                 const auto it = members.emplace(d.message.substr(4), at).first;
+                                 it->second = std::min(it->second, at);
+                               } else {
+                                 return false;
+                               }
+                               return true;
+                             }),
+              diags.end());
   /* misc-include-cleaner and google-upgrade-googletest-case: what each file
      declares, as the preprocessor sees it. */
   const bool cleaner = check_filter.is_enabled("misc-include-cleaner") && !is_cuda;
@@ -868,12 +1030,33 @@ FileResult process_single_file(const std::string &file_path,
         return it == cfg.options.end() ? std::string(def) : it->second;
       };
       if (cleaner) {
+        const size_t before = diags.size();
+        std::vector<IncludeRepeat> uses;
         for (Diagnostic &d : include_cleaner(file_path, buf.text, out, option("UnusedIncludes", "true") != "false",
                                              option("MissingIncludes", "true") != "false",
-                                             option("IgnoreHeaders", ""))) {
+                                             option("IgnoreHeaders", ""), &uses)) {
           d.file = buf.path;
           diags.push_back(std::move(d));
         }
+        /* The same name for another function: another report. */
+        std::set<std::pair<std::string, std::string>> named;
+        for (IncludeRepeat &u : uses) {
+          const auto ref = refs.find({u.ref_line, u.ref_col});
+          if (ref == refs.end()) continue;
+          if (named.insert({u.symbol, ref->second}).second && !u.first) {
+            u.diag.file = buf.path;
+            diags.push_back(std::move(u.diag));
+          }
+        }
+        /* A member accessed earlier has used the class up, as in clang. */
+        auto used_up = [&](const Diagnostic &d) {
+          const size_t open = d.message.find('"'), close = d.message.rfind('"');
+          if (open == std::string::npos) return false;
+          const auto it = members.find(d.message.substr(open + 1, close - open - 1));
+          return it != members.end() && it->second < std::make_pair(d.line, d.col);
+        };
+        diags.erase(std::remove_if(diags.begin() + static_cast<std::ptrdiff_t>(before), diags.end(), used_up),
+                    diags.end());
       }
       if (gtest) {
         for (Diagnostic &d : upgrade_googletest_case(file_path, buf.text, out)) {
@@ -1018,15 +1201,29 @@ void print_finding(const Finding &f, bool color) {
 /* Writes the fixes of `findings` to their files, formatting the changed text. */
 void apply_all_fixes(const std::vector<Finding> &findings, const std::string &style) {
   std::map<std::string, std::vector<FixIt>> per_file;
-  std::set<std::tuple<std::string, size_t, size_t, std::string>> seen;
+  /* The edits of one diagnostic are applied together or not at all: half of a
+     pair of braces does not compile. */
+  std::map<std::string, std::map<size_t, size_t>> taken; /* replaced ranges, begin to end */
+  std::set<std::pair<std::string, std::string>> includes;
   size_t total = 0, applied = 0;
   for (const auto &f : findings) {
+    auto &ranges = taken[f.path];
+    const bool clash = std::any_of(f.d.fixes.begin(), f.d.fixes.end(), [&](const FixIt &fix) {
+      auto it = ranges.lower_bound(fix.offset + std::max<size_t>(fix.length, 1));
+      if (fix.length == 0) it = ranges.lower_bound(fix.offset);
+      return it != ranges.begin() && std::prev(it)->second > fix.offset;
+    });
+    if (clash) continue;
     bool any = false;
     for (const auto &fix : f.d.fixes) {
-      if (seen.insert({f.path, fix.offset, fix.length, fix.replacement}).second) {
-        per_file[f.path].push_back(fix);
-        any = true;
+      /* One `#include` serves every diagnostic that asks for it. */
+      if (fix.length == 0 && fix.replacement.compare(0, 8, "#include") == 0 &&
+          !includes.insert({f.path, fix.replacement}).second) {
+        continue;
       }
+      if (fix.length > 0) ranges[fix.offset] = fix.offset + fix.length;
+      per_file[f.path].push_back(fix);
+      any = true;
     }
     total += any;
   }
@@ -1034,7 +1231,7 @@ void apply_all_fixes(const std::vector<Finding> &findings, const std::string &st
     SourceBuffer buf;
     if (!buf.load(entry.first)) continue;
     std::vector<FixIt> fixes = entry.second;
-    std::sort(fixes.begin(), fixes.end(), [](const FixIt &a, const FixIt &b) { return a.offset < b.offset; });
+    std::stable_sort(fixes.begin(), fixes.end(), [](const FixIt &a, const FixIt &b) { return a.offset < b.offset; });
     std::string fixed = buf.text;
     const size_t n = apply_fixes(fixed, fixes);
     if (n == 0) continue;

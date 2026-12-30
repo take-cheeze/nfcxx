@@ -1,0 +1,1 @@
+- nfcc: with `-mprefer-vector-width=512` and AVX-512 DQ and VL, loops with 64-bit arithmetic are vectorized with zmm registers.

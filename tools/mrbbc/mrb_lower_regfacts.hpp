@@ -12,11 +12,25 @@
 // register, not by a place in the array: `f[a] = f[b]` is safe. MRBBC_REGFACTS_PARANOID (a test build's) moves the array at
 // every insertion and removal, so that an address sanitizer sees an iterator kept across one.
 
+// One register's fact, with a pair's member names, order and equality. It is a trivial type, which a std::pair is not (its
+// assignment is its own): a copy of the array is one block copy, not a loop over the registers.
+struct RegFact {
+  std::uint32_t first;
+  int second;
+  RegFact() = default;
+  RegFact(std::uint32_t k, int v) : first(k), second(v) {}
+  operator std::pair<std::uint32_t, int>() const { return {first, second}; }
+  friend bool operator==(const RegFact &a, const RegFact &b) { return a.first == b.first && a.second == b.second; }
+  friend bool operator!=(const RegFact &a, const RegFact &b) { return !(a == b); }
+  friend bool operator<(const RegFact &a, const RegFact &b) { return a.first < b.first || (a.first == b.first && a.second < b.second); }
+};
+static_assert(std::is_trivial<RegFact>::value, "RegFact is copied as a block");
+
 class RegFacts {
  public:
   using key_type = std::uint32_t;
   using mapped_type = int;
-  using value_type = std::pair<std::uint32_t, int>;
+  using value_type = RegFact;
   using Vec = std::vector<value_type>;
   using iterator = Vec::iterator;
   using const_iterator = Vec::const_iterator;
@@ -166,14 +180,21 @@ class PcIndex {
   static constexpr std::size_t npos = static_cast<std::size_t>(-1);
   explicit PcIndex(const std::vector<mrb::Insn> &insns) {
     std::size_t top = 0;
-    for (const mrb::Insn &in : insns) top = std::max<std::size_t>(top, in.pc);
-    if (!insns.empty()) at_.assign(top + 1, kNone);
-    for (std::size_t i = 0; i < insns.size(); ++i) at_[insns[i].pc] = static_cast<std::uint32_t>(i);
+    if (!insns.empty()) base_ = insns[0].pc;
+    for (const mrb::Insn &in : insns) {
+      top = std::max<std::size_t>(top, in.pc);
+      base_ = std::min<std::size_t>(base_, in.pc);
+    }
+    if (!insns.empty()) at_.assign(top - base_ + 1, kNone);
+    for (std::size_t i = 0; i < insns.size(); ++i) at_[insns[i].pc - base_] = static_cast<std::uint32_t>(i);
   }
   // the index, or npos when no instruction starts at pc
-  std::size_t find(std::size_t pc) const { return pc < at_.size() && at_[pc] != kNone ? at_[pc] : npos; }
+  std::size_t find(std::size_t pc) const {
+    return pc >= base_ && pc - base_ < at_.size() && at_[pc - base_] != kNone ? at_[pc - base_] : npos;
+  }
 
  private:
   static constexpr std::uint32_t kNone = 0xffffffffu;
+  std::size_t base_ = 0;  // the lowest pc (a part of a body starts above 0)
   std::vector<std::uint32_t> at_;
 };

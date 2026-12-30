@@ -827,6 +827,9 @@ if grep -qw avx2 /proc/cpuinfo; then
   got=$(NFCXX_BACKEND=pathb NFCXX_PATHB_FALLBACK=error ./nfcc -std=gnu11 -O3 -mavx2 -I "$work" tests/pathb-cg/take.c -o "$work/take" 2>"$work/take.log" && "$work/take")
   if [ "$got" = ok ] && objdump -d "$work/take" | grep -q vpgatherdd; then echo "ok the gathers of byte reads"
   else echo "FAIL the gathers of byte reads: $got"; tail -5 "$work/take.log"; fail=1; fi
+  got=$(NFCXX_BACKEND=pathb NFCXX_PATHB_FALLBACK=error ./nfcc -std=gnu11 -O3 -mavx2 -I "$work" tests/pathb-cg/words.c -o "$work/words" 2>"$work/words.log" && "$work/words")
+  if [ "$got" = ok ] && objdump -d "$work/words" | grep -q vpgatherdd; then echo "ok the gathers of table reads and the choices for fmin and fmax"
+  else echo "FAIL the gathers of table reads: $got"; tail -5 "$work/words.log"; fail=1; fi
 fi
 # rint, floor, ceil and trunc as instructions, and the conversions of the image filters' generator (host_image.rb) in vector
 # loops; one that is not held in its range still ends the program

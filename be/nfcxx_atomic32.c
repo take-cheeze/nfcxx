@@ -1,25 +1,41 @@
-/* The __atomic_* and __sync_* calls of --target=rv32, rv32i (docs/notes/pathb-cg.md, "riscv32"): bare-metal RISC-V without the
-   A extension has no libatomic. One hart is assumed, so an operation is made atomic by turning the machine's interrupts off
-   (mstatus.MIE, machine mode). A program that runs elsewhere (user mode, a kernel with its own lock, more harts) defines
-   __nfcxx_atomic_lock and __nfcxx_atomic_unlock itself; these are weak. Loads and stores of up to a word are single
-   instructions and take no lock. The memory orders are not looked at: every operation is sequentially consistent.
+/* The __atomic_* and __sync_* calls of --target=rv32, rv32i (docs/notes/pathb-cg.md, "riscv32"): bare-metal RISC-V has no
+   libatomic. An operation is made atomic by __nfcxx_atomic_lock and __nfcxx_atomic_unlock, between full fences. Without the A
+   extension one hart is assumed and the lock turns the machine's interrupts off (mstatus.MIE, machine mode). With it
+   (-march=...a...) the lock is also a word that the harts take in turn. Both are weak: a program that runs elsewhere (user mode,
+   a kernel with its own lock, harts that share memory without the A extension) defines them itself. Loads and stores of up to a
+   word are single instructions and take no lock. The memory orders are not looked at: every operation is sequentially
+   consistent, and only a relaxed load of up to a word is compiled without a call here.
    scripts/nfcxx-rv32.rb compiles this into the archive that every link gets. */
 #include <stddef.h>
 #include <stdint.h>
 
+#ifdef __riscv_atomic
+/* one word for all objects: amoswap, so that it needs no more than the Zaamo part of A */
+static unsigned nfcxx_lock_word;
+#endif
+
 __attribute__((weak)) unsigned __nfcxx_atomic_lock(void)
 {
   unsigned s;
-  __asm__ volatile("csrrci %0, mstatus, 8" : "=r"(s) : : "memory");
+  __asm__ volatile("csrrci %0, mstatus, 8" : "=r"(s) : : "memory"); /* first: no handler of this hart may want the word */
+#ifdef __riscv_atomic
+  unsigned held;
+  do __asm__ volatile("amoswap.w.aq %0, %2, (%1)" : "=r"(held) : "r"(&nfcxx_lock_word), "r"(1u) : "memory"); while (held);
+#endif
   return s & 8;
 }
 __attribute__((weak)) void __nfcxx_atomic_unlock(unsigned s)
 {
+#ifdef __riscv_atomic
+  __asm__ volatile("amoswap.w.rl zero, zero, (%0)" : : "r"(&nfcxx_lock_word) : "memory");
+#endif
   __asm__ volatile("csrs mstatus, %0" : : "r"(s) : "memory");
 }
 
-#define LOCKED(body) do { unsigned s_ = __nfcxx_atomic_lock(); body; __nfcxx_atomic_unlock(s_); } while (0)
 #define FENCE() __asm__ volatile("fence rw, rw" : : : "memory")
+/* the fences: a program's own lock need not have them, and std::atomic_thread_fence comes here too (as an operation on a word
+   of its own) */
+#define LOCKED(body) do { FENCE(); unsigned s_ = __nfcxx_atomic_lock(); body; __nfcxx_atomic_unlock(s_); FENCE(); } while (0)
 /* the builtins' own names cannot be defined in C: each function has its name from an asm label */
 #define DEF(ret, fn, sym, ...) ret fn(__VA_ARGS__) __asm__(sym); ret fn(__VA_ARGS__)
 

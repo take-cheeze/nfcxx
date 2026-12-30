@@ -40,7 +40,7 @@
 # NAME.want next to a program (lower/NAME.rb or lower/rterr/NAME.rb) is its expected output (for a value program, its stdout;
 # for an uncaught error, its last stderr line after the "file:line: " prefix) instead of the pinned mruby's run: for a program
 # that mruby cannot run or answers differently. WANT.md, next to this script, says why each one has it.
-# NAME.flags next to a program holds more mrbbc_lower options for it (prune_uncalled*: --prune-uncalled);
+# NAME.flags next to a program holds more mrbbc_lower options for it (prune_uncalled*: --prune-uncalled; @dir@ is its directory);
 # MRBBC_LOWER_FLAGS=--prune-uncalled checks that pruning changes no program's result.
 # Exit 77 (skip) when mrbc, the mruby interpreter or QBE is missing.
 set -u
@@ -229,12 +229,20 @@ build() {
   # precompiled (mrbc_rb_batch), or compiled here: a program the batch did not compile gets mrbc_rb's own run and message
   [ -s "$work/$base.rite" ] || mrbc -o "$work/$base.rite" "$rb" > /dev/null 2>&1 || { echo "mrbc refused the program"; return 1; }
   local flags=$LOWER_FLAGS
-  [ -f "${rb%.rb}.flags" ] && flags="$flags $(cat "${rb%.rb}.flags")"
+  # (@dir@ in a .flags file: the program's directory, for an option that names a file next to it)
+  [ -f "${rb%.rb}.flags" ] && flags="$flags $(sed "s|@dir@|$(dirname "$rb")|g" "${rb%.rb}.flags")"
   # a moving collector (MRBBC_GC_MMTK) keeps no global that holds an object: the constant slots and closed constants are left out
   case "$RT_CFLAGS" in *MRBBC_GC_MMTK=1*) flags="$(printf '%s\n' "$flags" | sed -E 's/--(static-const|closed-consts)( |$)//g; s/--(static-const-only|closed-native|closed-host)=[^ ]*//g') --no-closed-consts --no-static-const" ;; esac
   # shellcheck disable=SC2086
   "$work/lower" --value="$VALUE" --pointer="$POINTER" $flags "$work/$base.rite" > "$work/$base.ir" 2> "$work/$base.err" \
     || { echo "lowering: $(cat "$work/$base.err")"; return 1; }
+  # ALLOC_ORDER: the IR is the same under a malloc whose addresses go the other way (alloc_so, below)
+  if [ -n "$alloc_so" ]; then
+    # shellcheck disable=SC2086
+    LD_PRELOAD=$alloc_so "$work/lower" --value="$VALUE" --pointer="$POINTER" $flags "$work/$base.rite" > "$work/$base.ir2" 2> /dev/null
+    cmp -s "$work/$base.ir" "$work/$base.ir2" || { echo "lowering: the IR depends on the allocator (another under alloc_reverse.c)"; return 1; }
+    rm -f "$work/$base.ir2"
+  fi
   # a line begins with "(" only where a top-level form does: the emitters' --stream splits the IR there
   if grep -nvE '^([^(]|$|\((ir-module|producer|abi-type|global|data|function)[ )])' "$work/$base.ir" > "$work/$base.err"; then
     echo "a form inside a function begins a line: $(head -n 1 "$work/$base.err" | cut -c1-200)"; return 1
@@ -464,6 +472,16 @@ if [ -n "$mrbc_batch" ]; then
   wait "${batch_pids[@]}"
 fi
 wait "$lower_pid" || exit 1
+# ALLOC_ORDER: the lowering's output is a function of the program: not of where the allocator puts things (the ireps are one
+# array in the file's order, mrb_rite.hpp's Module, so the many containers keyed by an irep's address iterate in program
+# order). Each program is lowered a second time under alloc_reverse.c, a malloc that hands out addresses in the opposite
+# order (LD_PRELOAD), and the two IRs are compared (build); lower/alloc_order.rb is a program whose instance variable
+# layout differed that way. Not checked where the library cannot be built or loaded (alloc_so stays empty).
+alloc_so=
+if cc -O1 -shared -fPIC -o "$work/alloc_reverse.so" "$dir/alloc_reverse.c" 2> /dev/null &&
+   LD_PRELOAD=$work/alloc_reverse.so ALLOC_REVERSE_SAY=1 "$work/lower" 2>&1 | grep -q '^alloc_reverse: in use$'; then
+  alloc_so=$work/alloc_reverse.so
+fi
 [ -z "$nfcast_pid" ] || wait "$nfcast_pid" || exit 1
 
 fail=0
@@ -674,6 +692,43 @@ RUBY
   done
   if [ "$got" != "3 0 0 0 0" ]; then
     echo "FAIL word store: [$got], expected 3 0 0 0 0"
+    fail=$((fail + 1))
+  fi
+  # WORD_LOAD: byteslice and unpack1 of one little-endian Integer is a read in place (--big-endian: byte by byte, the fourth
+  # one shifted by 24), for the formats of 4 and 8 bytes; not in a size build, nor when the program has an unpack1 or a
+  # byteslice of its own
+  load_uses() { "$work/lower" --value=8 --pointer=8 --big-endian "$@" "$work/wload.rite" 2> /dev/null | grep -c 'wshl long %[0-9]* (const long 24)'; }
+  cat > "$work/wload.rb" << 'RUBY'
+def get(s, i) = s.byteslice(i, 4).unpack1("V")
+def get8(s, i) = s.byteslice(i, 8).unpack1("q<")
+def other(s, i) = s.byteslice(i, 4).unpack1("N")
+def two(s, i) = s.byteslice(i, 4).unpack("V")
+def kept(s, i)
+  part = s.byteslice(i, 4)
+  [part, part.unpack1("V")]
+end
+def looped(s)
+  i = 0
+  f = 0.5
+  while i < 2
+    f = f * 1.5 + s.byteslice(i * 4, 4).unpack1("l<")
+    i += 1
+  end
+  f
+end
+looped("a".b * 8)
+get("a".b * 4, 0); get8("a".b * 8, 0); other("a".b * 4, 0); two("a".b * 4, 0); kept("a".b * 4, 0)
+RUBY
+  "$MRBC" -o "$work/wload.rite" "$work/wload.rb" > /dev/null 2>&1
+  got="$(load_uses) $(load_uses --compact) $(load_uses --module=0,0)"
+  for own in 'class String; def unpack1(f) = "mine"; end' 'class String; alias byteslice slice; end' 'String.define_method(:byteslice) { |*a| a }' \
+    'module Kernel; def unpack1(f) = 1; end' '[:unpack1].each { |n| String.define_method(n) { |f| 1 } }'; do
+    { echo "$own"; cat "$work/wload.rb"; } > "$work/wload2.rb"
+    "$MRBC" -o "$work/wload.rite" "$work/wload2.rb" > /dev/null 2>&1
+    got="$got $(load_uses)"
+  done
+  if [ "$got" != "3 0 0 0 0 0 0 0" ]; then
+    echo "FAIL word load: [$got], expected 3 0 0 0 0 0 0 0"
     fail=$((fail + 1))
   fi
   # String#setbyte writes in place (the test of the frozen and static bits, 34), not in a size build
@@ -1479,6 +1534,16 @@ fi
 # lower/body_notes.rb one frozen Array's Strings are changed nowhere, so it is a static object, and one instance is kept by
 # no callee, so it is made on the stack; the Arrays whose Strings a far body changes and the kept instance are the heap's,
 # and with a const_get (body_notes_dyn.rb) no Array is static.
+# crs_static IR: the constants whose node (mrbbc_crom) points at a static object (mrbbc_cobjN)
+crs_static() { grep '^(global "mrbbc_crom" ' "$1" | grep -o '@"mrbbc_cobj[0-9]*"' | sort -u | wc -l | tr -d ' '; }
+# crs_orphans IR: the static objects (mrbbc_cobjN, mrbbc_cobjN_M) that nothing but themselves points at
+crs_orphans() {
+  local g n=0
+  for g in $(grep -o '^(global "mrbbc_cobj[0-9_]*"' "$1" | cut -d'"' -f2); do
+    grep -v "^(global \"$g\" " "$1" | grep -q "@\"$g\"" || n=$((n + 1))
+  done
+  echo "$n"
+}
 if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ body_notes == $MRBBC_LOWER_ONLY ]]; then
   for t in body_notes body_notes_dyn; do
     mrbc -o "$work/bn_$t.rite" "$dir/$t.rb" > /dev/null 2>&1
@@ -1496,13 +1561,112 @@ if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ body_notes == $MRBBC_LOWER_ONLY ]]; then
   if [ "$VALUE" = 8 ] && [ "$TARGET" = host ]; then
     "$work/lower" --value="$VALUE" "$work/bn_body_notes.rite" > "$work/bn_body_notes.ir" 2> /dev/null
     "$work/lower" --value="$VALUE" "$work/bn_body_notes_dyn.rite" > "$work/bn_body_notes_dyn.ir" 2> /dev/null
-    static=$(grep -c '^(global "mrbbc_cobj[0-9]*" ' "$work/bn_body_notes.ir")
-    dyn=$(grep -c '^(global "mrbbc_cobj[0-9]*" ' "$work/bn_body_notes_dyn.ir")
+    static=$(crs_static "$work/bn_body_notes.ir")
+    dyn=$(grep -c 'mrbbc_cobj[0-9]' "$work/bn_body_notes_dyn.ir")
     stack=$(grep -c 'mrbbc_new_stack' "$work/bn_body_notes.ir")
     if [ "$static" != 1 ] || [ "$dyn" != 0 ] || [ "$stack" != 1 ]; then
       echo "FAIL body_notes: $static static Arrays (1 expected: KEPT), $dyn with a const_get (0 expected), $stack instances on the stack (1 expected: NotePen#near's)"
       fail=1
     fi
+  fi
+fi
+# CONST_ROM's Strings (const_rom_strings_kept): in lower/const_rom_strings.rb three frozen literals hold Strings the program
+# only reads (EXTS and DIRS through `first` and `last` too), so their constants' nodes (mrbbc_crom) point at static objects
+# (mrbbc_cobjN), and seven hold Strings it changes (two of them through what `first` and `last` give), so they are the
+# heap's. With one more line that changes a String of EXTS, two are static; with --no-const-rom or
+# as a module, none is (a count of 0 by default would mean the test no longer reaches the static path). --no-def-rom leaves
+# the constants static and takes the static method tables (mrbbc_dromN) away. Each static object is made once: a constant
+# set outside a literal run (lower/const_rom_objects.rb has such ones) used to leave copies that nothing pointed at.
+if { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ const_rom_strings == $MRBBC_LOWER_ONLY ]]; } && [ "$VALUE" = 8 ] && [ "$TARGET" = host ]; then
+  { sed '$d' "$dir/const_rom_strings.rb"; echo 'Audio.grow(Audio::EXTS[0])'; tail -n 1 "$dir/const_rom_strings.rb"; } > "$work/crs_changed.rb"
+  mrbc -o "$work/crs.rite" "$dir/const_rom_strings.rb" > /dev/null 2>&1
+  mrbc -o "$work/crs_changed.rite" "$work/crs_changed.rb" > /dev/null 2>&1
+  "$work/lower" --value="$VALUE" "$work/crs.rite" > "$work/crs.ir" 2> /dev/null
+  "$work/lower" --value="$VALUE" "$work/crs_changed.rite" > "$work/crs_changed.ir" 2> /dev/null
+  "$work/lower" --value="$VALUE" --no-const-rom "$work/crs.rite" > "$work/crs_off.ir" 2> /dev/null
+  "$work/lower" --value="$VALUE" --module=100,100 "$work/crs.rite" > "$work/crs_mod.ir" 2> /dev/null
+  "$work/lower" --value="$VALUE" --no-def-rom "$work/crs.rite" > "$work/crs_nodef.ir" 2> /dev/null
+  mrbc -o "$work/crs_objs.rite" "$dir/const_rom_objects.rb" > /dev/null 2>&1
+  "$work/lower" --value="$VALUE" "$work/crs_objs.rite" > "$work/crs_objs.ir" 2> /dev/null
+  objs=$(crs_static "$work/crs_objs.ir")
+  orphans=$(( $(crs_orphans "$work/crs_objs.ir") + $(crs_orphans "$work/crs.ir") ))
+  kept=$(crs_static "$work/crs.ir")
+  nodef=$(crs_static "$work/crs_nodef.ir")
+  drom=$(grep -c 'mrbbc_drom' "$work/crs.ir")
+  drom_off=$(grep -c 'mrbbc_drom' "$work/crs_nodef.ir")
+  changed=$(crs_static "$work/crs_changed.ir")
+  off=$(grep -c 'mrbbc_cobj\|mrbbc_crom' "$work/crs_off.ir")
+  mod=$(grep -c 'mrbbc_cobj\|mrbbc_crom' "$work/crs_mod.ir")
+  if [ "$kept" != 3 ] || [ "$changed" != 2 ] || [ "$off" != 0 ] || [ "$mod" != 0 ] || [ ! -s "$work/crs_off.ir" ] || [ ! -s "$work/crs_mod.ir" ] ||
+     [ "$nodef" != 3 ] || [ "$drom" = 0 ] || [ "$drom_off" != 0 ] || [ "$objs" = 0 ] || [ "$orphans" != 0 ]; then
+    echo "FAIL const_rom_strings: $kept constants are static objects (3 expected: DIRS, EXTS, NAMES), $changed with a String of EXTS changed (2 expected), $off lines of static constants with --no-const-rom and $mod as a module (0 expected); $drom lines of static method tables (more than 0 expected), $drom_off with --no-def-rom (0 expected, and $nodef static constants, 3 expected); $orphans static objects that nothing points at (0 expected; const_rom_objects.rb has $objs static constants, more than 0 expected)"
+    fail=1
+  fi
+fi
+# The nested values of const_rom_strings_kept: in lower/const_rom_strings_nested.rb six constants are only read through values that
+# hold their Strings (a slice, a partition, an Array that holds the constant, pairs), so they are static; a String of each
+# of the others is changed through such a value (the test's output shows the change: a static one would be written in
+# read-only memory). With one more line that changes a String of K_PART through its partition, five are static; with
+# --no-const-rom or as a module, none is.
+if { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ const_rom_strings_nested == $MRBBC_LOWER_ONLY ]]; } && [ "$VALUE" = 8 ] && [ "$TARGET" = host ]; then
+  { sed '$d' "$dir/const_rom_strings_nested.rb"; echo 'Nest::K_PART.partition { |s| s.size > 1 }[0][0] << "?"'; tail -n 1 "$dir/const_rom_strings_nested.rb"; } > "$work/crn_changed.rb"
+  mrbc -o "$work/crn.rite" "$dir/const_rom_strings_nested.rb" > /dev/null 2>&1
+  mrbc -o "$work/crn_changed.rite" "$work/crn_changed.rb" > /dev/null 2>&1
+  "$work/lower" --value="$VALUE" "$work/crn.rite" > "$work/crn.ir" 2> /dev/null
+  "$work/lower" --value="$VALUE" "$work/crn_changed.rite" > "$work/crn_changed.ir" 2> /dev/null
+  "$work/lower" --value="$VALUE" --no-const-rom "$work/crn.rite" > "$work/crn_off.ir" 2> /dev/null
+  "$work/lower" --value="$VALUE" --module=100,100 "$work/crn.rite" > "$work/crn_mod.ir" 2> /dev/null
+  kept=$(crs_static "$work/crn.ir")
+  changed=$(crs_static "$work/crn_changed.ir")
+  off=$(grep -c 'mrbbc_cobj\|mrbbc_crom' "$work/crn_off.ir")
+  mod=$(grep -c 'mrbbc_cobj\|mrbbc_crom' "$work/crn_mod.ir")
+  if [ "$kept" != 6 ] || [ "$changed" != 5 ] || [ "$off" != 0 ] || [ "$mod" != 0 ] || [ ! -s "$work/crn_off.ir" ] || [ ! -s "$work/crn_mod.ir" ]; then
+    echo "FAIL const_rom_strings_nested: $kept constants are static objects (6 expected: the K_ ones), $changed with a String of K_PART changed through its partition (5 expected), $off lines of static constants with --no-const-rom and $mod as a module (0 expected)"
+    fail=1
+  fi
+fi
+# The core classes under const_rom_strings_kept (core_methods_changed): lower/const_rom_strings_core.rb changes only its own
+# classes (mixins, aliases, a class_eval, a method of a new name on String), so KEPT, NAMES and UNITS are static; SORTED
+# and ASKED are compared with an object whose <=> and === change the String they are given, so they are the heap's, and
+# with one more line that asks KEPT so, two are static. Each lower/const_rom_strings_core_*.rb changes a core class in a
+# way the rule does not read (a prepend to String, Array or Hash, a class_eval or module_eval block, define_method, an
+# alias, alias_method, a path or another name for String, an include at the top level): none of their constants is
+# static (their runs show the Strings changed; all but the include's wrote into read-only memory before).
+if { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ const_rom_strings_core == $MRBBC_LOWER_ONLY ]]; } && [ "$VALUE" = 8 ] && [ "$TARGET" = host ]; then
+  { sed '$d' "$dir/const_rom_strings_core.rb"; echo 'Tbl::KEPT.any?(Probe.new)'; tail -n 1 "$dir/const_rom_strings_core.rb"; } > "$work/crc_changed.rb"
+  mrbc -o "$work/crc.rite" "$dir/const_rom_strings_core.rb" > /dev/null 2>&1
+  mrbc -o "$work/crc_changed.rite" "$work/crc_changed.rb" > /dev/null 2>&1
+  "$work/lower" --value="$VALUE" "$work/crc.rite" > "$work/crc.ir" 2> /dev/null
+  "$work/lower" --value="$VALUE" "$work/crc_changed.rite" > "$work/crc_changed.ir" 2> /dev/null
+  "$work/lower" --value="$VALUE" --no-const-rom "$work/crc.rite" > "$work/crc_off.ir" 2> /dev/null
+  "$work/lower" --value="$VALUE" --module=100,100 "$work/crc.rite" > "$work/crc_mod.ir" 2> /dev/null
+  kept=$(crs_static "$work/crc.ir")
+  changed=$(crs_static "$work/crc_changed.ir")
+  off=$(grep -c 'mrbbc_cobj\|mrbbc_crom' "$work/crc_off.ir")
+  mod=$(grep -c 'mrbbc_cobj\|mrbbc_crom' "$work/crc_mod.ir")
+  broken=""
+  for f in "$dir"/const_rom_strings_core_*.rb; do
+    t=$(basename "$f" .rb)
+    mrbc -o "$work/crc_one.rite" "$f" > /dev/null 2>&1
+    "$work/lower" --value="$VALUE" "$work/crc_one.rite" > "$work/crc_one.ir" 2> /dev/null
+    if [ ! -s "$work/crc_one.ir" ] || [ "$(crs_static "$work/crc_one.ir")" != 0 ]; then broken="$broken ${t#const_rom_strings_core_}"; fi
+  done
+  if [ "$kept" != 3 ] || [ "$changed" != 2 ] || [ "$off" != 0 ] || [ "$mod" != 0 ] || [ ! -s "$work/crc_off.ir" ] || [ ! -s "$work/crc_mod.ir" ] || [ -n "$broken" ]; then
+    echo "FAIL const_rom_strings_core: $kept constants are static objects (3 expected: KEPT, NAMES, UNITS), $changed with KEPT asked by Probe#=== (2 expected), $off lines of static constants with --no-const-rom and $mod as a module (0 expected); static constants in a program that changes a core class:${broken:- none} (none expected)"
+    fail=1
+  fi
+fi
+
+# SPLAT_COUNTS under const_rom_strings_kept: a builtin called with a splat (`K.first(*n)`) gives the constant's Strings out as
+# the call written with its arguments does. In lower/const_rom_strings_splat_first.rb one constant is static (KEPT, only read
+# through such calls); K and L, whose Strings are changed through one, are not (the test's output shows the changes).
+if { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ const_rom_strings_splat_first == $MRBBC_LOWER_ONLY ]]; } && [ "$VALUE" = 8 ] && [ "$TARGET" = host ]; then
+  mrbc -o "$work/crsf.rite" "$dir/const_rom_strings_splat_first.rb" > /dev/null 2>&1
+  "$work/lower" --value="$VALUE" "$work/crsf.rite" > "$work/crsf.ir" 2> /dev/null
+  kept=$(crs_static "$work/crsf.ir")
+  if [ "$kept" != 1 ] || [ ! -s "$work/crsf.ir" ]; then
+    echo "FAIL const_rom_strings_splat_first: $kept constants are static objects (1 expected: KEPT)"
+    fail=1
   fi
 fi
 
@@ -1530,6 +1694,38 @@ if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ verified_direct_count == $MRBBC_LOWER_ON
   if [ "$on" != 8 ] || [ "$off" != 0 ]; then
     echo "FAIL verified_direct_count: $on self calls behind a check (8 expected), $off with --no-direct-static-sends"
     fail=1
+  fi
+fi
+
+# UM_PLAIN and ATTR_LINK (lower/attr_link.rb, which runs each way a prediction is wrong): the program calls mrbbc_um_plain,
+# and with the link its self calls of the linked attributes are predicted (stderr's count); --no-um-plain and a --module image
+# have neither, and no link predicts nothing. When the program runs, predicted calls both find their method and miss.
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ attr_link_count == $MRBBC_LOWER_ONLY ]]; then
+  mrbc -o "$work/attr_link_count.rite" "$dir/attr_link.rb" > /dev/null 2>&1
+  al() { "$work/lower" --value="$VALUE" --compact "$@" "$work/attr_link_count.rite" 2> "$work/attr_link_count.err" | grep -c '&"mrbbc_um_plain"'; }
+  al_sites() { sed -n 's/^attr_link: \([0-9]*\) of them.*/\1/p' "$work/attr_link_count.err"; }
+  link=--attr-link=$dir/attr_link.link
+  on=$(al "$link") sites=$(al_sites)
+  plain=$(al) none=$(al_sites)
+  off=$(al "$link" --no-um-plain) off_sites=$(al_sites)
+  module=$(al "$link" --module=100,100) module_sites=$(al_sites)
+  if [ "$on" != 1 ] || [ "$sites" != 16 ] || [ "$plain" != 1 ] || [ -n "$none" ] || [ "$off" != 0 ] || [ -n "$off_sites" ] ||
+     [ "$module" != 0 ] || [ -n "$module_sites" ]; then
+    echo "FAIL attr_link_count: $on calls of mrbbc_um_plain and $sites predicted calls with the link (1 and 16 expected), $plain and [$none] without it (1 and none expected), $off and [$off_sites] with --no-um-plain, $module and [$module_sites] with --module (0 and none expected)"
+    fail=1
+  fi
+  # (--no-ic has no VERIFIED_DIRECT, so nothing is predicted)
+  if [ "$BACKEND" != nfcast-rb ] && [[ " $LOWER_FLAGS " != *" --no-ic "* ]]; then
+    if msg=$(build "$dir/attr_link.rb" attr_link_count); then
+      stats=$(MRBBC_ATTR_LINK_STATS=1 $RUN "$work/attr_link_count" 2>&1 > /dev/null | sed -n 's/^attr_link: \([0-9]*\) predicted calls found their method, \([0-9]*\) did not$/\1 \2/p')
+      if [ "$stats" != "17 6" ]; then
+        echo "FAIL attr_link_count: [$stats] predicted calls that found their method and that did not (17 6 expected)"
+        fail=1
+      fi
+    else
+      echo "FAIL attr_link_count: $msg"
+      fail=1
+    fi
   fi
 fi
 

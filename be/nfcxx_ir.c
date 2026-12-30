@@ -4818,6 +4818,22 @@ static unsigned long long ir_vh_hash(const char *s, unsigned long long h)
 
 static char *ir_vh_unit_target(void);
 
+/* What the next helper computes, when it is a plain operation on 16-byte vectors of integers: "eq1", "or4", ... (the
+   operation and the bytes of a lane). It goes behind the helper's name, where tools/pathb-cg reads it and makes the
+   operation an instruction (vval.cpp). The helper is written all the same, for the targets that call it. */
+static const char *ir_vh_sem;
+
+/* The bytes of a lane of the 16-byte vector type t of integers (sg: whether they are signed), or 0. */
+static int ir_vh_lane(a_type_ptr t, int *sg)
+{
+  a_type_ptr s = t != NULL ? skip_typerefs(t) : NULL, el;
+  if (s == NULL || s->kind != tk_vector || ir_size_of(s) != 16) return 0;
+  el = skip_typerefs(s->variant.vector.element_type);
+  if (el->kind != tk_integer || is_bool_type(el)) return 0;
+  *sg = is_signed_integral_type(el);
+  return (int)ir_size_of(el);
+}
+
 /* A call of a helper whose body is BODY (a C++ expression over a0..aN-1, with the vector operands written *aK), for the
    operand values ops of the types tys (NULL: the operand's own type), with a result of type rt. Returns the result
    (a fresh vector object, a scalar, or void), or a gap. cst[k], when not NULL, is the text of a constant operand that the
@@ -4829,6 +4845,8 @@ static ir_val ir_vh_call(a_type_ptr rt, const char *body, ir_val *ops, int n, co
   int k, vres = ir_is_vec(rt), vd = rt == NULL || ir_is_void(rt);
   unsigned long long h;
   ir_val d;
+  const char *sem = ir_vh_sem;
+  ir_vh_sem = NULL;
   if (f == NULL) return ir_gap(rt, ir_fmt("%s (vector helper: no NFCXX_IR_VEC_HELPERS file)", why), 0, (int)eok_call);
   rct = vd ? (char *)"void" : ir_vh_ctype(rt);
   if (rct == NULL) return ir_gap(rt, ir_fmt("%s (vector helper: result type)", why), 0, (int)eok_call);
@@ -4845,7 +4863,7 @@ static ir_val ir_vh_call(a_type_ptr rt, const char *body, ir_val *ops, int n, co
   }
   h = ir_vh_hash(tgt, 1469598103934665603ULL);
   h = ir_vh_hash(rct, h); h = ir_vh_hash(params, h); h = ir_vh_hash(body, h);
-  name = ir_fmt("__nfcxx_vh_%016llx", h);
+  name = ir_fmt("__nfcxx_vh_%016llx%s%s", h, sem != NULL ? "_v16" : "", sem != NULL ? sem : "");
   proto = ir_fmt("%s %s(%s)", vres ? "void" : rct, name, params);
   if (ir_vh_first(name))
     fprintf(f, "H\t%s\t%s\t%s\t%s%s;\n", name, tgt, proto, vres ? "*d = " : vd ? "" : "return ", body);
@@ -4907,6 +4925,27 @@ static ir_val ir_vec_arith(an_expr_operator_kind k, a_type_ptr rt, ir_val a, ir_
   ops[0] = a;
   ops[1] = b;
   if (op == NULL) return ir_gap(rt, ir_fmt("vector op %s", nfcxx_eok_name(k) != NULL ? nfcxx_eok_name(k) : "?"), 0, (int)k);
+  {
+    const char *sem = NULL;
+    int sa = 0, sb = 0, sr = 0, la = ir_vh_lane(a.t, &sa), lb = unary ? la : ir_vh_lane(b.t, &sb), lr = ir_vh_lane(rt, &sr);
+    switch (k) {
+      case eok_add: sem = "add"; break;
+      case eok_subtract: sem = "sub"; break;
+      case eok_and: sem = "and"; break;
+      case eok_or: sem = "or"; break;
+      case eok_xor: sem = "xor"; break;
+      case eok_complement: sem = "not"; break;
+      case eok_negate: sem = "neg"; break;
+      case eok_vector_eq: sem = "eq"; break;
+      case eok_vector_ne: sem = "ne"; break;
+      case eok_vector_gt: if (sa && sb) sem = "gt"; break;
+      case eok_vector_lt: if (sa && sb) sem = "lt"; break;
+      case eok_vector_ge: if (sa && sb) sem = "ge"; break;
+      case eok_vector_le: if (sa && sb) sem = "le"; break;
+      default: break;
+    }
+    ir_vh_sem = sem != NULL && la != 0 && la == lb && la == lr ? ir_fmt("%s%d", sem, la) : NULL;
+  }
   if (unary) return ir_vh_call(rt, ir_fmt("%s%s", op, ir_vh_opnd(ops, 0)), ops, 1, NULL, "vector op");
   return ir_vh_call(rt, ir_fmt("%s %s %s", ir_vh_opnd(ops, 0), op, ir_vh_opnd(ops, 1)), ops, 2, NULL, "vector op");
 }

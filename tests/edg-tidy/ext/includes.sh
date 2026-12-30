@@ -30,3 +30,89 @@ out=$("$BIN" --config="{Checks: '$C', CheckOptions: {misc-header-include-cycle.I
   "$D/m.cc" -- -I"$D" 2>&1) || true
 assert_not_contains "includes: ignored files" "$out" "circular"
 assert_contains "includes: others stay" "$out" "c.h:7:10: warning: direct self-inclusion"
+
+# One report per declaration: another overload or specialization of a name
+# that was already reported is reported again, the same one is not.
+mkdir -p "$TMP/once"
+cat > "$TMP/once/decls.h" <<'END'
+#pragma once
+namespace n {
+template <class T> T id(T x) { return x; }
+void o(int);
+void o(double);
+struct S { static void make(int); static void make(double); };
+}
+END
+cat > "$TMP/once/mid.h" <<'END'
+#pragma once
+#include <string>
+#include <utility>
+#include "decls.h"
+END
+cat > "$TMP/once/once.cpp" <<'END'
+#include "mid.h"
+void f(int x, double d) {
+  n::id(x);
+  n::id(x);
+  n::id(d);
+  n::o(x);
+  n::o(x);
+  n::o(d);
+  n::S::make(x);
+  n::S::make(d);
+  auto a = std::to_string(x);
+  auto b = std::to_string(x);
+  auto c = std::to_string(d);
+  auto m1 = std::move(x);
+  auto m2 = std::move(a);
+  auto m3 = std::move(x);
+}
+END
+echo "=== includes: one report per declaration ==="
+out="$("$BIN" --checks='-*,misc-include-cleaner' "$TMP/once/once.cpp" -- -std=c++17 |
+  sed -n 's#^.*/once.cpp:\([0-9]*:[0-9]*\): warning: \(.*\) is directly.*#\1 \2#p' | LC_ALL=C sort -t: -k1n -k2n)"
+want='3:6 no header providing "n::id"
+5:6 no header providing "n::id"
+6:6 no header providing "n::o"
+8:6 no header providing "n::o"
+9:6 no header providing "n::S"
+11:17 no header providing "std::to_string"
+13:17 no header providing "std::to_string"
+14:18 no header providing "std::move"
+15:18 no header providing "std::move"'
+assert_eq "includes once per declaration" "$out" "$want"
+
+# What clang-tidy 23 says of these: a member access uses a class up for the
+# rest of the file, a `#define x x` name is never reported, `a && f()` and
+# `a > X` declare nothing, and <fstream> does not provide std::ios.
+{
+  d="$TMP/inc7"
+  mkdir -p "$d"
+  cat >"$d/x.h" <<'X'
+#pragma once
+#include <cctype>
+#include <cstdint>
+#include <cstring>
+#include <string>
+namespace a { struct T { int x; }; }
+extern int q1;
+#define q1 q1
+struct N { std::string s; a::T t; };
+X
+  cat >"$d/m.cpp" <<'X'
+#include <fstream>
+
+#include "x.h"
+void g(N &n) { n.t.x = static_cast<int>(n.s.size()) + q1; }
+void h() { a::T t; std::string w; }
+bool k(unsigned long v, const char *s) { return v > UINT32_MAX || (v && strchr(s, 1)) || v > INT32_MAX; }
+void o(const char *p) { std::ifstream in(p, std::ios::binary); }
+X
+  out=$("$BIN" --semantic --checks='-*,misc-include-cleaner' "$d/m.cpp" -- -std=c++17 2>&1 |
+    grep -o '[0-9]*:[0-9]*: warning: no header providing "[^"]*"' | sed 's/: warning: no header providing//')
+  assert_eq "include-cleaner: used-up classes, self macros, operators" "$out" \
+    '6:53 "UINT32_MAX"
+6:73 "strchr"
+6:94 "INT32_MAX"
+7:50 "std::ios"'
+}

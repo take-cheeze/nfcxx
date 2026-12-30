@@ -35,6 +35,10 @@ size_t find_matching(const std::vector<Tok> &toks, size_t open_idx);
 /* Index of the last token of the statement starting at `start`, or npos. */
 size_t find_statement_end(const std::vector<Tok> &toks, size_t start);
 bool is_header_path(const std::string &path);
+/* Where clang-tidy puts the closing brace of a body that ends at `p`. */
+size_t closing_brace_position(const std::string &s, size_t p, bool ended);
+/* The code tokens of `buf`: no newlines, comments or directives. */
+std::vector<Tok> code_tokens(const SourceBuffer &buf, bool is_cpp);
 
 /* The code tokens of the primary file: no newlines, comments or directives. */
 struct TokenPass {

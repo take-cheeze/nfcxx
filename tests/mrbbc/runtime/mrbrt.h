@@ -1233,6 +1233,12 @@ void mrbbc_def_hooks(void);
 void mrbbc_const_hooks(void);
 /* a super in an aliased method starts from the class that defines the method, as in CRuby, and not from the alias's, as in mruby */
 void mrbbc_alias_supers(void);
+/* UM_PLAIN: define_method of an UnboundMethod of a plain def makes an entry of the def's own number (the lowering calls whatever
+ * number a lookup gives: mrb_lower.cpp um_plain) */
+void mrbbc_um_plain(void);
+/* mrbbc_lower --attr-link-count: a call ATTR_LINK predicted, and whether the lookup found the predicted method. With
+ * MRBBC_ATTR_LINK_STATS set the totals are written to stderr when the program exits. */
+void mrbbc_attr_link_count(int hit);
 void mrbbc_const_added(void);
 void mrbbc_inherit_hooks(void);
 void mrbbc_inherited(const MV *cls);
@@ -1248,6 +1254,9 @@ int mrbbc_send_splat(MV *ret, const MV *recv, const MV *ary, MV *blk, int pub);
 /* The name of a splat send (ary[0], into *name) and its first argument (ary[1], into *arg1, when there is one); the count of
  * the arguments after the name. An empty splat is mruby's ArgumentError (given 0, expected 1+). */
 long mrbbc_splat_shift(MV *name, MV *arg1, const MV *ary);
+/* SPLAT_COUNTS (a builtin called with a splat): the Array's elements into regs[0..], when there are no more than max;
+ * the count. */
+long mrbbc_splat_spread(MV *regs, long max);
 /* new with a splat: the instance of cls in *dst (mrbbc_alloc), refusing the builtin classes whose new takes arguments the
  * lowering runs only with a fixed count (Class, Hash, Array). */
 void mrbbc_alloc_splat(MV *dst, const MV *cls);
@@ -1530,6 +1539,7 @@ void mrbbc_autoload_note(MV *dst, const MV *recv, const MV *name, const MV *path
 void mrbbc_autoload_path(MV *dst, const MV *recv, const MV *name);
 void mrbbc_consts_final(void);
 void mrbbc_freeze_constants(MV *dst, const MV *recv);
+void mrbbc_end_boot(MV *dst, const MV *recv);
 /* Float#finite? (which 0), nan? (1) and infinite? (2) */
 void mrbbc_flt_pred(MV *dst, const MV *recv, int which);
 /* Integer#times with a block: the block gets each integer below the receiver */

@@ -373,7 +373,119 @@ def _owdenoise(g, planes, a):
     return [(low.to(f64) + dither * (1. / 64) + 1. / 128).byte()]
 
 
+# --- dctdnoiz (vf_dctdnoiz.c), blocks of 8 at every place
+
+_D = tuple(f32(v) for v in (0.353553390593274, 0.461939766255643, 0.191341716182545, 0.707106781186547, 1.38703984532215, 0.275899379282943,
+                            1.17587560241936, 0.785694958387102, 1.4142135623731, 1.30656296487638, 0.541196100146197))
+
+
+def _fdct8(s):
+    a, b, c, d, e, f, g, h, _, _, _ = _D
+    x00, x01, x02, x03 = s[0] + s[7], s[1] + s[6], s[2] + s[5], s[3] + s[4]
+    x04, x05, x06, x07 = s[0] - s[7], s[1] - s[6], s[2] - s[5], s[3] - s[4]
+    x08, x09, x0a, x0b = x00 + x03, x01 + x02, x00 - x03, x01 - x02
+    x0c = x04 * e + x07 * f
+    x0d = x05 * g + x06 * h
+    x0e = x05 * -h + x06 * g
+    x0f = x04 * f - x07 * e
+    x10, x11 = (x0c - x0d) * a, (x0e - x0f) * a
+    return [(x08 + x09) * a, (x0c + x0d) * a, x0a * b + x0b * c, (x10 - x11) * d, (x08 - x09) * a, (x10 + x11) * d,
+            x0a * c - x0b * b, (x0e + x0f) * a]
+
+
+def _idct8(s):
+    """For each place of the eight, the terms that the C adds to what is there, one after the other (the sign with the term)."""
+    a, _, _, d, e, f, g, h, i, j, k = _D
+    x00 = s[0] * i
+    x01 = s[1] * e + s[7] * f
+    x02 = s[2] * j + s[6] * k
+    x03 = s[3] * g + s[5] * h
+    x04 = s[4] * i
+    x05 = s[3] * -h + s[5] * g
+    x06 = s[2] * k - s[6] * j
+    x07 = s[1] * -f + s[7] * e
+    x09, x0a, x0b, x0c, x0d = x00 + x04, x01 + x03, x02 * i, x00 - x04, x01 - x03
+    x0e, x0f, x10 = (x09 - x0b) * a, (x0c + x0d) * a, (x0c - x0d) * a
+    x11, x12, x13 = x06 * i, x05 + x07, x05 - x07
+    x14, x15, x16 = (x11 + x12) * a, (x11 - x12) * a, x13 * f32(0.5)
+    top, side = (x09 + x0b) * f32(0.25), x0a * a
+    return [[(1, top), (1, side)], [(1, (x0f + x15) * d)], [(1, (x0f - x15) * d)], [(1, (x0e + x16) * d)],
+            [(1, (x0e - x16) * d)], [(1, (x10 - x14) * d)], [(1, (x10 + x14) * d)], [(1, top), (-1, side)]]
+
+
+def _dctdnoiz(g, planes, a):
+    """Red, green and blue (in that order) through a transform of their three values, then every block of 8x8 pixels through its
+    DCT, its small coefficients made 0, and back: a pixel is the mean of what its blocks say of it, added in the order of the
+    blocks, which is that of one thread, and of any number of them."""
+    th = f32(int(f32(float(f32(a["sigma"])) * 3.)))
+    r, gr, b = (g.real(v) for v in planes)
+    c3 = [f32(v) for v in (0.5773502691896258, 0.7071067811865475, -0.7071067811865475, 0.4082482904638631, -0.8164965809277261)]
+    mixed = [r * c3[0] + gr * c3[0] + b * c3[0], r * c3[1] + b * c3[2], r * c3[3] + gr * c3[4] + b * c3[3]]
+    h, w = planes[0].h, planes[0].w
+    bh, bw = h - 7, w - 7
+    rows, cols = np.arange(h), np.arange(w)
+    # how many blocks cover a pixel, down and across
+    ny = np.minimum(rows, bh - 1) - np.maximum(rows - 7, 0) + 1
+    nx = np.minimum(cols, bw - 1) - np.maximum(cols - 7, 0) + 1
+    weight = g.real_plane((1. / (np.outer(ny, nx))).astype(f32))
+    inside = [(g.real_rows(((rows >= k) & (rows - k < bh)).astype(f32), w, f32), g.real_cols(((cols >= k) & (cols - k < bw)).astype(f32), h, f32))
+              for k in range(8)]
+    zero = g.real_plane(np.zeros((h, w), f32))
+    done = []
+    for p in mixed:
+        across = _fdct8([g.pick(p, 3, range(k, bw + k)) for k in range(8)])
+        freq = [_fdct8([g.pick(across[k], 2, range(j, bh + j)) for j in range(8)]) for k in range(8)]  # freq[k][j]: column k, row j
+        def small(t):  # 0 where |t| < th
+            inner = g.op("Where", g.op("Greater", t.name, g.const(-th, f32)), g.const(f32(0), f32), t.name)
+            return t._made(g.op("Where", g.op("Greater", g.const(th, f32), t.name), inner, t.name), t.lo, t.hi)
+        kept = [[small(t) for t in col] for col in freq]
+        # rows: kept[k][j] for the 8 k of a row j, then the columns of what that makes
+        half = [[None] * 8 for _ in range(8)]
+        for j in range(8):
+            for c, terms in enumerate(_idct8([kept[k][j] for k in range(8)])):
+                got = terms[0][1]
+                for sign, t in terms[1:]:
+                    got = got + t if sign > 0 else got - t
+                half[c][j] = got
+        back = [_idct8(half[c]) for c in range(8)]  # back[c][r]: the terms for the pixel in column c and row r of the block
+        total = zero
+        for r_ in range(7, -1, -1):  # the block above comes first, then the block to the left
+            for c in range(7, -1, -1):
+                for sign, t in back[c][r_]:
+                    t = g.pick(g.pick(t, 2, np.clip(rows - r_, 0, bh - 1)), 3, np.clip(cols - c, 0, bw - 1))
+                    t = t * inside[r_][0] * inside[c][1]
+                    total = total + t if sign > 0 else total - t
+        done.append(total * weight)
+    x, y, z = done
+    out = [x * c3[0] + y * c3[1] + z * c3[3], x * c3[0] + z * c3[4], x * c3[0] + y * c3[2] + z * c3[3]]
+    return [g.clamp(v.int()) for v in out]
+
+
+def _hqdn3d(g, planes, a):
+    """vf_hqdn3d.c. A pixel is byte * 256 + 127, and lowpass(before, now) is now + table[(before - now) >> 4]. Along each row,
+    then down the columns (but not from LOAD(0) of the first pixel of a row, which only row 0 puts through the filter), then
+    from the frame before. A plane, then the state of its pixels as low and high bytes; those are answered again behind the result."""
+    p, low, high = planes
+    spatial, temporal = a["spatial"], a["temporal"]
+    cur = g.add(g.mul(p, 256), 127)
+    # the first pixel of the first row, which alone at its place has been through the filter once before the row's recursion
+    corner = g.striped([1] + [0] * (p.h - 1), 1)
+    if p.w > 1:
+        corner = g.beside(corner, g.flat(p.h, p.w - 1, 0))
+    at = g.where("Greater", corner, 0, g.add(cur, spatial[4096]), cur)
+    line = g.recur(g.recur(at, 3, spatial), 2, spatial)
+    before = g.add(low, g.mul(high, 256))
+    before = g.where("Greater", g.add(low, high), 0, before, cur)
+    d = g.shr(g.add(g.add(before, g.mul(line, -1)), 65536), 4)
+    made = g.add(line, g.table(temporal, d))
+    made = g.clamp(made, 0, 65535)
+    top = g.shr(made, 8)
+    return [top, g.clamp(g.sub(made, g.mul(top, 256))), top]
+
+
 WRITTEN = {
+    "hqdn3d": (("spatial", "temporal"), _hqdn3d),
+    "dctdnoiz": (("sigma",), _dctdnoiz),
     "bitplanenoise": (("bit",), _bitplanenoise),
     "pp7": (("qp", "mode"), _pp7),
     "smartblur": (("radius", "strength", "threshold"), _smartblur),

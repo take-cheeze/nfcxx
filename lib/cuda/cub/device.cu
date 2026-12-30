@@ -258,20 +258,25 @@ static __global__ void cub_tile_select(const unsigned char *flags, long long fir
 static const int kDigits = 16;
 
 // counts[d * blocks + b]: the keys of block b with digit d
-static __global__ void cub_radix_count(const unsigned *keys, unsigned *counts, long long n, long long tile, int shift,
-                                       unsigned mask) {
+// (a key's digit is taken from key ^ flip: all ones for a descending sort, which stays stable)
+template <typename K>
+static __global__ void cub_radix_count(const K *keys, unsigned *counts, long long n, long long tile, int shift,
+                                       unsigned mask, K flip) {
   __shared__ unsigned hist[kDigits];
   const long long begin = blockIdx.x * tile, end = begin + tile < n ? begin + tile : n;
   if (threadIdx.x < kDigits) hist[threadIdx.x] = 0u;
   __syncthreads();
-  for (long long i = begin + threadIdx.x; i < end; i += kTileThreads) atomicAdd(&hist[(keys[i] >> shift) & mask], 1u);
+  for (long long i = begin + threadIdx.x; i < end; i += kTileThreads) atomicAdd(&hist[(unsigned)((keys[i] ^ flip) >> shift) & mask], 1u);
   __syncthreads();
   if (threadIdx.x < kDigits) counts[(long long)threadIdx.x * gridDim.x + blockIdx.x] = hist[threadIdx.x];
 }
 
 // places: the scanned counts, so places[d * blocks + b] is where the first key of block b with digit d goes
-static __global__ void cub_radix_scatter(const unsigned *keys, const unsigned *vals, unsigned *okeys, unsigned *ovals,
-                                         const unsigned *places, long long n, long long tile, int shift, unsigned mask) {
+// vals and ovals are null for a sort of keys alone
+template <typename K>
+static __global__ void cub_radix_scatter(const K *keys, const unsigned *vals, K *okeys, unsigned *ovals,
+                                         const unsigned *places, long long n, long long tile, int shift, unsigned mask,
+                                         K flip) {
   const int warps = kTileThreads / 32;
   __shared__ unsigned place[kDigits];
   __shared__ unsigned warp_count[kTileThreads / 32 * kDigits];
@@ -283,8 +288,8 @@ static __global__ void cub_radix_scatter(const unsigned *keys, const unsigned *v
     __syncthreads();
     const long long i = base + tid;
     const bool valid = i < end;
-    const unsigned key = valid ? keys[i] : 0u;
-    const unsigned d = (key >> shift) & mask;
+    const K key = valid ? keys[i] : K(0);
+    const unsigned d = (unsigned)((key ^ flip) >> shift) & mask;
     unsigned same = __ballot_sync(0xffffffffu, valid);  // the lanes with this lane's digit
     for (int b = 0; b < 4; b++) {
       const unsigned ones = __ballot_sync(0xffffffffu, (d >> b) & 1u);
@@ -297,7 +302,7 @@ static __global__ void cub_radix_scatter(const unsigned *keys, const unsigned *v
       unsigned at = place[d] + rank;
       for (int w = 0; w < warp; w++) at += warp_count[w * kDigits + d];
       okeys[at] = key;
-      ovals[at] = vals[i];
+      if (vals != nullptr) ovals[at] = vals[i];
     }
     __syncthreads();
     if (tid < kDigits) {
@@ -309,11 +314,12 @@ static __global__ void cub_radix_scatter(const unsigned *keys, const unsigned *v
   }
 }
 
-static __global__ void cub_copy_pairs(const unsigned *keys, const unsigned *vals, unsigned *okeys, unsigned *ovals, long long n) {
+template <typename K>
+static __global__ void cub_copy_pairs(const K *keys, const unsigned *vals, K *okeys, unsigned *ovals, long long n) {
   const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n) return;
   okeys[i] = keys[i];
-  ovals[i] = vals[i];
+  if (vals != nullptr) ovals[i] = vals[i];
 }
 
 static long long blocks_for(long long n) { return (n + 255) / 256; }
@@ -371,39 +377,92 @@ extern "C" cudaError_t __nfcxx_cub_select_index(void *tmp, size_t *bytes, long l
   return cudaGetLastError();
 }
 
-// Bits [begin_bit, end_bit) of the keys order the pairs; pairs that are equal there keep their order. The inputs are not
-// written, and do not overlap the outputs. n is below 2^32 (the places are 32 bits).
-extern "C" cudaError_t __nfcxx_cub_sort_pairs_u32_u32(void *tmp, size_t *bytes, const unsigned *kin, unsigned *kout,
-                                                      const unsigned *vin, unsigned *vout, long long n, int begin_bit,
-                                                      int end_bit, cudaStream_t stream) {
-  if (begin_bit < 0 || end_bit > 32 || begin_bit > end_bit || n >= (1ll << 32)) return cudaErrorInvalidValue;
+// Bits [begin_bit, end_bit) of the keys order the items; items that are equal there keep their order. order is 1 for
+// descending, and 2 for pairs: vin and vout are 4-byte values then (a call that asks for the size may name no arrays). The inputs are not written, and do not overlap the outputs. n is below 2^32
+// (the places are 32 bits).
+template <typename K>
+static cudaError_t radix_sort(void *tmp, size_t *bytes, const K *kin, K *kout, const unsigned *vin, unsigned *vout,
+                              long long n, int begin_bit, int end_bit, int order, cudaStream_t stream) {
+  if (begin_bit < 0 || end_bit > (int)sizeof(K) * 8 || begin_bit > end_bit || n >= (1ll << 32)) return cudaErrorInvalidValue;
+  const bool pairs = (order & 2) != 0, descending = (order & 1) != 0;
   const Tiles t = tiles_for(n);
   const size_t items = (size_t)(n > 0 ? n : 1), counts_n = (size_t)t.blocks * kDigits;
-  const size_t need = (items * 2 + counts_n + kMaxTiles) * sizeof(unsigned);
+  // the keys first (the widest alignment), then the values, the counts and their totals
+  const size_t need = items * sizeof(K) + ((pairs ? items : 0) + counts_n + kMaxTiles) * sizeof(unsigned);
   if (tmp == nullptr) {
     *bytes = need;
     return cudaSuccess;
   }
   if (*bytes < need) return cudaErrorInvalidValue;
   if (n <= 0) return cudaSuccess;
-  unsigned *kt = (unsigned *)tmp, *vt = kt + items, *counts = vt + items, *totals = counts + counts_n;
+  K *kt = (K *)tmp;
+  unsigned *vt = (unsigned *)(kt + items), *counts = vt + (pairs ? items : 0), *totals = counts + counts_n;
+  if (!pairs) vt = nullptr;
+  const K flip = descending ? (K)~K(0) : K(0);
   const int passes = (end_bit - begin_bit + 3) / 4;
-  if (passes == 0) cub_copy_pairs<<<(unsigned)blocks_for(n), 256, 0, stream>>>(kin, vin, kout, vout, n);
-  const unsigned *ks = kin, *vs = vin;
+  void (*copy)(const K *, const unsigned *, K *, unsigned *, long long) = cub_copy_pairs<K>;
+  void (*count)(const K *, unsigned *, long long, long long, int, unsigned, K) = cub_radix_count<K>;
+  void (*scatter)(const K *, const unsigned *, K *, unsigned *, const unsigned *, long long, long long, int, unsigned, K) =
+      cub_radix_scatter<K>;
+  if (passes == 0) copy<<<(unsigned)blocks_for(n), 256, 0, stream>>>(kin, vin, kout, vout, n);
+  const K *ks = kin;
+  const unsigned *vs = vin;
   for (int p = 0; p < passes; p++) {
     // the last pass writes the output, the ones before it take turns
     const bool to_out = (passes - p) % 2 == 1;
-    unsigned *kd = to_out ? kout : kt, *vd = to_out ? vout : vt;
+    K *kd = to_out ? kout : kt;
+    unsigned *vd = to_out ? vout : vt;
     const int shift = begin_bit + 4 * p;
     const unsigned mask = end_bit - shift >= 4 ? 15u : (1u << (end_bit - shift)) - 1u;
-    cub_radix_count<<<t.blocks, kTileThreads, 0, stream>>>(ks, counts, n, t.tile, shift, mask);
+    count<<<t.blocks, kTileThreads, 0, stream>>>(ks, counts, n, t.tile, shift, mask, flip);
     const cudaError_t err = scan_integers<unsigned>(totals, counts, counts, (long long)counts_n, 0, stream);
     if (err != cudaSuccess) return err;
-    cub_radix_scatter<<<t.blocks, kTileThreads, 0, stream>>>(ks, vs, kd, vd, counts, n, t.tile, shift, mask);
+    scatter<<<t.blocks, kTileThreads, 0, stream>>>(ks, vs, kd, vd, counts, n, t.tile, shift, mask, flip);
     ks = kd;
     vs = vd;
   }
   return cudaGetLastError();
+}
+
+extern "C" cudaError_t __nfcxx_cub_radix_sort_u32(void *tmp, size_t *bytes, const unsigned *kin, unsigned *kout,
+                                                  const unsigned *vin, unsigned *vout, long long n, int begin_bit,
+                                                  int end_bit, int order, cudaStream_t stream) {
+  return radix_sort<unsigned>(tmp, bytes, kin, kout, vin, vout, n, begin_bit, end_bit, order, stream);
+}
+
+extern "C" cudaError_t __nfcxx_cub_radix_sort_u64(void *tmp, size_t *bytes, const unsigned long long *kin,
+                                                  unsigned long long *kout, const unsigned *vin, unsigned *vout,
+                                                  long long n, int begin_bit, int end_bit, int order,
+                                                  cudaStream_t stream) {
+  return radix_sort<unsigned long long>(tmp, bytes, kin, kout, vin, vout, n, begin_bit, end_bit, order, stream);
+}
+
+// The sum of 4- or 8-byte integers: a total per block, then their sum.
+template <typename T>
+static cudaError_t reduce_integers(void *tmp, size_t *bytes, const T *in, T *out, long long n, cudaStream_t stream) {
+  const size_t need = kMaxTiles * sizeof(T);
+  if (tmp == nullptr) {
+    *bytes = need;
+    return cudaSuccess;
+  }
+  if (*bytes < need) return cudaErrorInvalidValue;
+  const Tiles t = tiles_for(n);
+  T *totals = (T *)tmp;
+  void (*sum)(const T *, T *, long long, long long) = cub_tile_sum<T, T>;
+  void (*scan)(T *, int, T *) = cub_totals_scan<T>;
+  if (n > 0) sum<<<t.blocks, kTileThreads, 0, stream>>>(in, totals, n, t.tile);
+  scan<<<1, kMaxTiles, 0, stream>>>(totals, n > 0 ? t.blocks : 0, out);
+  return cudaGetLastError();
+}
+
+extern "C" cudaError_t __nfcxx_cub_reduce_sum_u32(void *tmp, size_t *bytes, const unsigned *in, unsigned *out,
+                                                  long long n, cudaStream_t stream) {
+  return reduce_integers<unsigned>(tmp, bytes, in, out, n, stream);
+}
+
+extern "C" cudaError_t __nfcxx_cub_reduce_sum_u64(void *tmp, size_t *bytes, const unsigned long long *in,
+                                                  unsigned long long *out, long long n, cudaStream_t stream) {
+  return reduce_integers<unsigned long long>(tmp, bytes, in, out, n, stream);
 }
 
 extern "C" cudaError_t __nfcxx_cub_reduce_sum_f32(void *tmp, size_t *bytes, const float *in, float *out, long long n,

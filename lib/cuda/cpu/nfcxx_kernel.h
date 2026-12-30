@@ -20,8 +20,21 @@ typedef int32_t i32;
 typedef int64_t i64;
 typedef float f32;
 typedef double f64;
-// memory as device code sees it: any type at any address
+// Memory as device code sees it: any type at any address. Where a load of an address that is not the type's multiple is an error
+// and the compiler would read byte by byte instead (a DSP), device code's addresses are taken for aligned, which a GPU demands
+// of them as well; -DNFC_MEM_ALIGNED=0 has the bytes.
+#ifndef NFC_MEM_ALIGNED
+#ifdef __hexagon__
+#define NFC_MEM_ALIGNED 1
+#else
+#define NFC_MEM_ALIGNED 0
+#endif
+#endif
+#if NFC_MEM_ALIGNED
+#define NFC_MEM(T) typedef T __attribute__((may_alias)) T##_m
+#else
 #define NFC_MEM(T) typedef T __attribute__((may_alias, aligned(1))) T##_m
+#endif
 NFC_MEM(u8); NFC_MEM(u16); NFC_MEM(u32); NFC_MEM(u64); NFC_MEM(i8); NFC_MEM(i16); NFC_MEM(i32); NFC_MEM(i64); NFC_MEM(f32); NFC_MEM(f64);
 #define NFC_LD(T, p) (*(const T##_m *)(p))
 #define NFC_ST(T, p, v) (*(T##_m *)(p) = (v))
@@ -32,26 +45,32 @@ NFC_MEM(u8); NFC_MEM(u16); NFC_MEM(u32); NFC_MEM(u64); NFC_MEM(i8); NFC_MEM(i16)
 #define NFC_STP(p, v) NFC_ST(u64, p, (u64)(uintptr_t)(v))
 #define NFC_INLINE static inline __attribute__((always_inline, unused))
 
+// A thread and its warp. What an operation of the warp touches comes first and close together: on a DSP every lane's switch
+// was a few lines of the cache more, and four workers' lanes did not fit it.
 struct nfc_warp;
 typedef struct nfc_thr {
+  u32 lane;                  // the thread's place in its warp
+  struct nfc_warp *warp;
+  void *rt;
+  void *sp;                  // the fiber's stack pointer while it does not run
+  u32 state;
+  u32 x_mask, x_n;           // the lanes it waits for, and how many words it gives
+  u32 x_nz, x_group;         // after it: the lanes whose first word is not zero, and the lanes that took part
+  u32 pub[12];               // what the thread gives at an operation of the warp
   u32 tid[3], ctaid[3], ntid[3], nctaid[3];
   u8 *shared;                // the block's __shared__ memory
   u32 dyn;                   // where its dynamic part starts
-  u32 lane;                  // the thread's place in its warp
   const u8 *args;            // the kernel's arguments, packed as the module's table says
-  struct nfc_warp *warp;
-  u32 pub[8];                // what the thread gives at an operation of the warp
-  u32 x_mask, x_n;           // the lanes it waits for, and how many words it gives
-  u32 x_nz, x_group;         // after it: the lanes whose first word is not zero, and the lanes that took part
-  u32 state;
-  void *sp;                  // the fiber's stack pointer while it does not run
-  void *rt;
-} nfc_thr;
+} __attribute__((aligned(64))) nfc_thr;
 typedef struct nfc_warp {
-  u32 snap[32][8];           // the words of the lanes at the operation that was last resolved
-  nfc_thr *lane[32];
+  u32 ready, alive, waiting, nz;    // the scheduler's: lanes that can run, that have not ended, that wait at an operation, and
+                                    // of those the ones whose first word is not zero
+  u32 red_group, red_op, red_val;   // a reduction of the last operation: its lanes, which one, and its value (no lanes: none yet)
   u32 n;
-} nfc_warp;
+  nfc_thr *lane[32];
+  u32 first[32];             // the first word of each lane at the operation that was last resolved,
+  u32 snap[32][12];          // and all the words of a lane that gave more than one
+} __attribute__((aligned(64))) nfc_warp;
 
 // kernel_rt.c
 void nfc_rt_barrier(nfc_thr *T);
@@ -82,7 +101,20 @@ typedef struct nfc_launch {
   u8 *vtcm;           // the memory that the native kernel asked for
   u32 *by_hand;       // where the blocks that the native kernel did are counted, or null
   u32 worker;         // which of the threads that run the launch's blocks this is, from 0
+  const nfc_var *vars;   // the variables of the kernel's module in global memory, for a kernel written by hand (nfc_launch_var)
+  u32 nvars;
+  u8 *globals;
 } nfc_launch;
+// A variable of the launch's module by the end of its name (a static variable's name begins with a mark of its file) and its
+// size: where it is, or null. A kernel written by hand reads what the compiled kernel reads from it.
+NFC_INLINE u8 *nfc_launch_var(const nfc_launch *l, const char *tail, u32 size) {
+  const size_t n = __builtin_strlen(tail);
+  for (u32 i = 0; i < l->nvars; i++) {
+    const size_t m = __builtin_strlen(l->vars[i].name);
+    if (l->vars[i].size == size && m >= n && !__builtin_memcmp(l->vars[i].name + m - n, tail, n)) return l->globals + l->vars[i].off;
+  }
+  return 0;
+}
 // where argument i of a launch is (k->params has the offset and the size of each)
 #define NFC_ARG(l, i) ((l)->args + (l)->k->params[2 * (i)])
 typedef struct {
@@ -162,7 +194,7 @@ NFC_INLINE u32 nfc_shfl(nfc_thr *T, int kind, u32 mask, u32 v, u32 b, u32 c) {
     case NFC_SHFL_XOR: j = lane ^ bval; p = j <= maxl; break;
     default: j = minl | (bval & ~seg); p = j <= maxl; break;
   }
-  return p ? NFC_SNAP(T, j)[0] : v;
+  return p ? T->warp->first[j & 31u] : v;
 }
 NFC_INLINE u32 nfc_ballot_sync(nfc_thr *T, u32 mask, bool p) { T->pub[0] = p; nfc_x(T, mask, 1); return T->x_nz & mask; }
 NFC_INLINE u32 nfc_any_sync(nfc_thr *T, u32 mask, bool p) { return nfc_ballot_sync(T, mask, p) != 0; }
@@ -171,21 +203,25 @@ NFC_INLINE u32 nfc_match_any_sync(nfc_thr *T, u32 mask, u32 v) {
   T->pub[0] = v;
   nfc_x(T, mask, 1);
   u32 r = 0;
-  for (u32 l = 0; l < 32; l++) if ((T->x_group >> l & 1) && NFC_SNAP(T, l)[0] == v) r |= 1u << l;
+  for (u32 l = 0; l < 32; l++) if ((T->x_group >> l & 1) && T->warp->first[l] == v) r |= 1u << l;
   return r & mask;
 }
-#define NFC_REDUCE(name, TY, get, op) \
+// A reduction is the same value for every lane of its group: the first lane to go on works it out, the others take it.
+#define NFC_REDUCE(name, id, TY, get, op) \
   NFC_INLINE TY nfc_reduce_##name(nfc_thr *T, u32 mask, TY v) { \
     T->pub[0] = (u32)v; \
     nfc_x(T, mask, 1); \
+    nfc_warp *const W = T->warp; \
+    if (W->red_group == T->x_group && W->red_op == id) return (TY)W->red_val; \
     TY r = v; \
-    for (u32 l = 0; l < 32; l++) if ((T->x_group >> l & 1) && l != T->lane) { const TY o = get(NFC_SNAP(T, l)[0]); r = op; } \
+    for (u32 g = T->x_group & ~(1u << T->lane); g; g &= g - 1) { const TY o = get(W->first[__builtin_ctz(g)]); r = op; } \
+    W->red_group = T->x_group; W->red_op = id; W->red_val = (u32)r; \
     return r; \
   }
-NFC_REDUCE(add_u, u32, (u32), r + o) NFC_REDUCE(add_i, i32, (i32), (i32)((u32)r + (u32)o))
-NFC_REDUCE(max_u, u32, (u32), o > r ? o : r) NFC_REDUCE(max_i, i32, (i32), o > r ? o : r)
-NFC_REDUCE(min_u, u32, (u32), o < r ? o : r) NFC_REDUCE(min_i, i32, (i32), o < r ? o : r)
-NFC_REDUCE(and_u, u32, (u32), r & o) NFC_REDUCE(or_u, u32, (u32), r | o) NFC_REDUCE(xor_u, u32, (u32), r ^ o)
+NFC_REDUCE(add_u, 1, u32, (u32), r + o) NFC_REDUCE(add_i, 1, i32, (i32), (i32)((u32)r + (u32)o))
+NFC_REDUCE(max_u, 2, u32, (u32), o > r ? o : r) NFC_REDUCE(max_i, 3, i32, (i32), o > r ? o : r)
+NFC_REDUCE(min_u, 4, u32, (u32), o < r ? o : r) NFC_REDUCE(min_i, 5, i32, (i32), o < r ? o : r)
+NFC_REDUCE(and_u, 6, u32, (u32), r & o) NFC_REDUCE(or_u, 7, u32, (u32), r | o) NFC_REDUCE(xor_u, 8, u32, (u32), r ^ o)
 
 // ---- integers
 NFC_INLINE u32 nfc_umulhi(nfc_thr *T, u32 a, u32 b) { (void)T; return (u32)(((u64)a * b) >> 32); }
@@ -229,20 +265,40 @@ NFC_INLINE i64 nfc_f2i64(f64 x) { return !(x > -9223372036854775808.0) ? (i64)0x
 NFC_INLINE u64 nfc_f2u64(f64 x) { return x != x ? 0x8000000000000000ull : x <= 0.0 ? 0ull : x >= 18446744073709551616.0 ? ~0ull : (u64)x; }
 
 // ---- floats. The unit is compiled without contraction, so a sum or a product is rounded once.
+// 2^a. Below 2^-150 it is zero, which a library gets to slowly (an underflow); a half is zero from 2^-25 down.
+NFC_INLINE f32 nfc_exp2f(f32 a) { return a < -150.0f ? 0.0f : __builtin_exp2f(a); }
+NFC_INLINE f32 nfc_exp2f_half(f32 a) { return a <= -25.0f ? 0.0f : __builtin_exp2f(a); }
 #define NFC_F1(name, expr) NFC_INLINE f32 nfc_##name(nfc_thr *T, f32 a) { (void)T; return expr; }
 #define NFC_F2(name, expr) NFC_INLINE f32 nfc_##name(nfc_thr *T, f32 a, f32 b) { (void)T; return expr; }
-NFC_F1(fabsf, __builtin_fabsf(a)) NFC_F1(floorf, __builtin_floorf(a)) NFC_F1(ceilf, __builtin_ceilf(a)) NFC_F1(truncf, __builtin_truncf(a))
-NFC_F1(rintf, __builtin_rintf(a)) NFC_F1(sqrtf, __builtin_sqrtf(a)) NFC_F1(fsqrt_rn, __builtin_sqrtf(a)) NFC_F1(rsqrtf, 1.0f / __builtin_sqrtf(a))
+// floorf and its kin without the library (a call of 56 ns on a Hexagon V68, where a float has no such instruction): below 2^23 a
+// float goes to an integer and back, from there on it is an integer already. A zero keeps its sign and a NaN becomes quiet, as the
+// library has them (tests/cuda/cpu/rounding.c compares every float).
+NFC_INLINE f32 nfc_floor1(f32 a) {
+  if (!(__builtin_fabsf(a) < 8388608.0f)) return a + 0.0f;
+  const f32 t = (f32)(i32)a, r = t > a ? t - 1.0f : t;
+  return r == a ? a : r;
+}
+NFC_INLINE f32 nfc_trunc1(f32 a) {
+  if (!(__builtin_fabsf(a) < 8388608.0f)) return a + 0.0f;
+  return nfc_f32_of(nfc_u32_of((f32)(i32)a) | (nfc_u32_of(a) & 0x80000000u));
+}
+NFC_INLINE f32 nfc_rint1(f32 a) {   // to the nearest, ties to even
+  const f32 m = __builtin_fabsf(a);
+  if (!(m < 8388608.0f)) return a + 0.0f;
+  return nfc_f32_of(nfc_u32_of((m + 8388608.0f) - 8388608.0f) | (nfc_u32_of(a) & 0x80000000u));
+}
+NFC_F1(fabsf, __builtin_fabsf(a)) NFC_F1(floorf, nfc_floor1(a)) NFC_F1(ceilf, -nfc_floor1(-a)) NFC_F1(truncf, nfc_trunc1(a))
+NFC_F1(rintf, nfc_rint1(a)) NFC_F1(sqrtf, __builtin_sqrtf(a)) NFC_F1(fsqrt_rn, __builtin_sqrtf(a)) NFC_F1(rsqrtf, 1.0f / __builtin_sqrtf(a))
 NFC_F1(frcp_rn, 1.0f / a) NFC_F1(log2f, __builtin_log2f(a)) NFC_F1(logf, __builtin_logf(a)) NFC_F1(expf, __builtin_expf(a))
-NFC_F1(exp2_approx, __builtin_exp2f(a)) NFC_F1(sin_approx, __builtin_sinf(a)) NFC_F1(cos_approx, __builtin_cosf(a)) NFC_F1(tanh_approx, __builtin_tanhf(a))
+NFC_F1(exp2_approx, nfc_exp2f(a)) NFC_F1(sin_approx, __builtin_sinf(a)) NFC_F1(cos_approx, __builtin_cosf(a)) NFC_F1(tanh_approx, __builtin_tanhf(a))
 NFC_F1(saturatef, a != a ? 0.0f : a < 0.0f ? 0.0f : a > 1.0f ? 1.0f : a)
 NFC_F2(fmaxf, __builtin_fmaxf(a, b)) NFC_F2(fminf, __builtin_fminf(a, b)) NFC_F2(fdividef, a / b)
 NFC_F2(fadd_rn, a + b) NFC_F2(fsub_rn, a - b) NFC_F2(fmul_rn, a * b) NFC_F2(fdiv_rn, a / b)
 NFC_INLINE f32 nfc_fmaf(nfc_thr *T, f32 a, f32 b, f32 c) { (void)T; return __builtin_fmaf(a, b, c); }
 NFC_INLINE f32 nfc_ffma_rn(nfc_thr *T, f32 a, f32 b, f32 c) { (void)T; return __builtin_fmaf(a, b, c); }
 NFC_INLINE f64 nfc_sqrt(nfc_thr *T, f64 a) { (void)T; return __builtin_sqrt(a); }
-NFC_INLINE u32 nfc_rmi_u32(nfc_thr *T, f32 a) { (void)T; return nfc_f2u32((f64)__builtin_floorf(a)); }
-NFC_INLINE i32 nfc_rni_s32(nfc_thr *T, f32 a) { (void)T; return nfc_f2i32((f64)__builtin_rintf(a)); }
+NFC_INLINE u32 nfc_rmi_u32(nfc_thr *T, f32 a) { (void)T; return nfc_f2u32((f64)nfc_floor1(a)); }
+NFC_INLINE i32 nfc_rni_s32(nfc_thr *T, f32 a) { (void)T; return nfc_f2i32((f64)nfc_rint1(a)); }
 // Directed rounding: the nearest float f of the exact value d + e (d the nearest double), moved down where it is above.
 NFC_INLINE f32 nfc_next_down(f32 x) { const i32 i = (i32)nfc_u32_of(x); return x == 0.0f ? nfc_f32_of(0x80000001u) : nfc_f32_of((u32)(i > 0 ? i - 1 : i + 1)); }
 NFC_INLINE f32 nfc_round_down(f64 d, f64 e) {
@@ -250,7 +306,22 @@ NFC_INLINE f32 nfc_round_down(f64 d, f64 e) {
   if (f != f || __builtin_isinf(f)) return __builtin_isinf(d) || f != f || f < 0.0f ? f : nfc_next_down(f);
   return (f64)f > d || ((f64)f == d && e < 0.0) ? nfc_next_down(f) : f;
 }
+// a * b + c rounded down. A Hexagon DSP has the rounding of its float instructions in its status register (USR, bits 22 and 23:
+// 2 is down), so there the fused instruction gives it; measured on a V68, 28 ns with doubles. Elsewhere doubles do: the product is
+// exact in one, and what the sum with c lacks tells on which side the nearest float is.
+#ifdef __hexagon__
 NFC_INLINE f32 nfc_ffma_rm(nfc_thr *T, f32 a, f32 b, f32 c) {
+  (void)T;
+  u32 keep, down;
+  __asm__("%1 = usr\n%2 = setbit(%1, #23)\n%2 = clrbit(%2, #22)\nusr = %2\n%0 += sfmpy(%3, %4)\nusr = %1"
+          : "+r"(c), "=&r"(keep), "=&r"(down) : "r"(a), "r"(b));
+  return c;
+}
+#define NFC_FFMA_RM nfc_ffma_rm_wide
+#else
+#define NFC_FFMA_RM nfc_ffma_rm
+#endif
+NFC_INLINE f32 NFC_FFMA_RM(nfc_thr *T, f32 a, f32 b, f32 c) {
   (void)T;
   const f64 p = (f64)a * (f64)b, d = p + (f64)c;
   const bool o = __builtin_fabs(p) >= __builtin_fabs((f64)c);
@@ -271,6 +342,22 @@ NFC_INLINE f32 nfc_fsqrt_rp(nfc_thr *T, f32 x) { (void)T; const f32 s = __builti
 // ---- halves, as their bits. All in floats and integers (a DSP has slow doubles). A half is a float exactly, and so is the product
 // of two. Their sum is too when the exponents are near; when they are far, the small one is below a quarter of the result's last
 // place and the nearest half is the same whether the sum is rounded to a float first or not. So each is rounded once.
+// NFC_NATIVE_HALF: the processor converts (x86 with F16C, AArch64). It makes a signaling NaN quiet, which the code below keeps.
+#ifndef NFC_NATIVE_HALF
+#if defined(__F16C__) || defined(__aarch64__)
+#define NFC_NATIVE_HALF 1
+#else
+#define NFC_NATIVE_HALF 0
+#endif
+#endif
+#if NFC_NATIVE_HALF && defined(__F16C__)
+#include <immintrin.h>
+NFC_INLINE f32 nfc_h2f(nfc_thr *T, u16 h) { (void)T; return _cvtsh_ss(h); }
+NFC_INLINE u16 nfc_f2h_rn(nfc_thr *T, f32 x) { (void)T; return _cvtss_sh(x, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC); }
+#elif NFC_NATIVE_HALF
+NFC_INLINE f32 nfc_h2f(nfc_thr *T, u16 h) { (void)T; __fp16 v; __builtin_memcpy(&v, &h, 2); return (f32)v; }
+NFC_INLINE u16 nfc_f2h_rn(nfc_thr *T, f32 x) { (void)T; const __fp16 v = (__fp16)x; u16 h; __builtin_memcpy(&h, &v, 2); return h; }
+#else
 NFC_INLINE f32 nfc_h2f(nfc_thr *T, u16 h) {
   (void)T;
   const u32 s = (u32)(h & 0x8000u) << 16, e = (h >> 10) & 31u;
@@ -297,6 +384,47 @@ NFC_INLINE u16 nfc_f2h_rn(nfc_thr *T, f32 x) {   // to the nearest, ties to even
   if (rem > half || (rem == half && (r & 1u))) r++;
   return (u16)(s | r);
 }
+#endif
+// A half that keeps its float beside its bits (the emitter's, tools/pathb-c-emit): nfc_hr is the float of the nearest half, which
+// is nfc_h2f(nfc_f2h_rn(x)), and nfc_hpk is the bits of it, which is nfc_f2h_rn. Below 65520 both are a few operations: from
+// 2^-14 on the float's bits (a half has 11 of its 24), below it on the float (a half there is a multiple of 2^-24, which the
+// sum with 0.5 rounds to). The rest (overflow, infinities, NaN) goes the long way.
+NFC_INLINE f32 nfc_hr(f32 x) {
+#if NFC_NATIVE_HALF
+  return nfc_h2f(0, nfc_f2h_rn(0, x));
+#else
+  const u32 b = nfc_u32_of(x), a = b & 0x7fffffffu;
+  if (a - 0x38800000u < 0x477ff000u - 0x38800000u) return nfc_f32_of((b + 0xfffu + (b >> 13 & 1u)) & ~0x1fffu);
+  if (a < 0x38800000u) return nfc_f32_of(nfc_u32_of((nfc_f32_of(a) + 0.5f) - 0.5f) | (b & 0x80000000u));
+  return nfc_h2f(0, nfc_f2h_rn(0, x));
+#endif
+}
+NFC_INLINE u16 nfc_hpk(f32 x) {
+#if NFC_NATIVE_HALF
+  return nfc_f2h_rn(0, x);
+#else
+  const u32 b = nfc_u32_of(x), a = b & 0x7fffffffu;
+  if (a - 0x38800000u < 0x47800000u - 0x38800000u && !(b & 0x1fffu)) return (u16)((b >> 16 & 0x8000u) | ((a - 0x38000000u) >> 13));
+  if (a < 0x38800000u) {
+    const f32 v = nfc_f32_of(a) * 16777216.0f;
+    const u32 i = (u32)v;
+    if ((f32)i == v) return (u16)((b >> 16 & 0x8000u) | i);
+  }
+  return nfc_f2h_rn(0, x);
+#endif
+}
+// cuda_fp8.h's e4m3 (a sign, 4 bits of exponent with the bias 7, 3 of mantissa; 0x7f is a NaN) as a half: the device prelude's
+// __nv_cvt_fp8x2_to_halfraw2 on a processor. The value is exact in a half; below 2^-6 it is a multiple of 2^-9. A NaN has no sign.
+NFC_INLINE u32 nfc_e4m3_h(u32 x) {
+  const u32 a = x & 0x7fu, s = (x & 0x80u) << 8;
+  if (a == 0x7fu) return 0x7fffu;
+  if (a >= 8u) return s | (((a >> 3) + 8u) << 10) | ((a & 7u) << 7);
+  if (!a) return s;
+  const u32 k = 31u - (u32)__builtin_clz(a);
+  return s | ((k + 6u) << 10) | ((a - (1u << k)) << (10u - k));
+}
+NFC_INLINE u32 nfc_e4m3x2_h2(nfc_thr *T, u32 x) { (void)T; return nfc_e4m3_h(x) | nfc_e4m3_h(x >> 8) << 16; }
+NFC_INLINE u32 nfc_hpk2(f32 l, f32 h) { return (u32)nfc_hpk(l) | (u32)nfc_hpk(h) << 16; }
 #define NFC_HF(h) nfc_h2f(0, (u16)(h))
 #define NFC_H2(name, expr) NFC_INLINE u16 nfc_##name(nfc_thr *T, u16 a, u16 b) { return expr; }
 NFC_H2(hadd, nfc_f2h_rn(T, NFC_HF(a) + NFC_HF(b))) NFC_H2(hsub, nfc_f2h_rn(T, NFC_HF(a) - NFC_HF(b)))
@@ -307,6 +435,18 @@ NFC_INLINE u16 nfc_hfma_rn(nfc_thr *T, u16 a, u16 b, u16 c) { return nfc_f2h_rn(
 #define NFC_HC(name, op) NFC_INLINE bool nfc_##name(nfc_thr *T, u16 a, u16 b) { (void)T; return NFC_HF(a) op NFC_HF(b); }
 NFC_HC(hgt, >) NFC_HC(hlt, <) NFC_HC(hge, >=) NFC_HC(hle, <=) NFC_HC(heq, ==)
 NFC_INLINE bool nfc_hne(nfc_thr *T, u16 a, u16 b) { (void)T; return NFC_HF(a) < NFC_HF(b) || NFC_HF(a) > NFC_HF(b); }
+// the same on the floats of the halves; nfc_hmax_a and nfc_hmin_a: the first operand is the result
+NFC_INLINE f32 nfc_hadd_f(f32 a, f32 b) { return nfc_hr(a + b); }
+NFC_INLINE f32 nfc_hsub_f(f32 a, f32 b) { return nfc_hr(a - b); }
+NFC_INLINE f32 nfc_hmul_f(f32 a, f32 b) { return nfc_hr(a * b); }
+NFC_INLINE f32 nfc_hfma_f(f32 a, f32 b, f32 c) { return nfc_hr(__builtin_fmaf(a, b, c)); }
+NFC_INLINE bool nfc_hmax_a(f32 a, f32 b) { return a >= b || b != b; }
+NFC_INLINE bool nfc_hmin_a(f32 a, f32 b) { return a <= b || b != b; }
+NFC_INLINE f32 nfc_hneg_f(f32 a) { return nfc_f32_of(nfc_u32_of(a) ^ 0x80000000u); }
+NFC_INLINE f32 nfc_habs_f(f32 a) { return nfc_f32_of(nfc_u32_of(a) & 0x7fffffffu); }
+NFC_INLINE f32 nfc_hex2_f(f32 a) { return nfc_hr(nfc_exp2f_half(a)); }
+// a half of bits h and float a under mask m: the float of h & m
+NFC_INLINE f32 nfc_hand_f(f32 a, u16 h, u16 m) { return m == 0xffffu ? a : !(h & m) ? 0.0f : nfc_h2f(0, (u16)(h & m)); }
 // two halves in a word
 NFC_INLINE u32 nfc_h2neg(nfc_thr *T, u32 a) { (void)T; return a ^ 0x80008000u; }
 NFC_INLINE u32 nfc_h2abs(nfc_thr *T, u32 a) { (void)T; return a & 0x7fff7fffu; }
@@ -321,7 +461,7 @@ NFC_INLINE u32 nfc_h2fma_rn(nfc_thr *T, u32 a, u32 b, u32 c) {
 }
 #define NFC_HM(name, f) NFC_INLINE u32 nfc_##name(nfc_thr *T, u32 a, u32 b) { return (f(T, (u16)a, (u16)b) ? 0xffffu : 0u) | (f(T, (u16)(a >> 16), (u16)(b >> 16)) ? 0xffff0000u : 0u); }
 NFC_HM(hgt2_mask, nfc_hgt) NFC_HM(hlt2_mask, nfc_hlt) NFC_HM(hge2_mask, nfc_hge) NFC_HM(hle2_mask, nfc_hle) NFC_HM(heq2_mask, nfc_heq)
-NFC_INLINE u32 nfc_ex2_h2(u32 a) { return (u32)nfc_f2h_rn(0, __builtin_exp2f(NFC_HF(a))) | (u32)nfc_f2h_rn(0, __builtin_exp2f(NFC_HF(a >> 16))) << 16; }
+NFC_INLINE u32 nfc_ex2_h2(u32 a) { return (u32)nfc_f2h_rn(0, nfc_exp2f_half(NFC_HF(a))) | (u32)nfc_f2h_rn(0, nfc_exp2f_half(NFC_HF(a >> 16))) << 16; }
 
 // ---- atomics: the old value
 #define NFC_ATOMIC(sfx, TY, UT) \
@@ -349,29 +489,36 @@ NFC_INLINE f32 nfc_atomic_exch_f(nfc_thr *T, void *p, f32 v) { (void)T; return n
 
 // ---- tensor-core products (mma.sync m16n8k8 and m16n8k16, halves to floats). Lane 4g + t has A's rows g and g + 8 at columns
 // 2t, 2t + 1 (and those + 8), B's column g at rows 2t, 2t + 1 (and those + 8), and the product's rows g and g + 8 at columns 2t, 2t + 1.
-NFC_INLINE f32 nfc_dot2(u32 a, u32 b, f32 c) {
-  return nfc_h2f(0, (u16)a) * nfc_h2f(0, (u16)b) + nfc_h2f(0, (u16)(a >> 16)) * nfc_h2f(0, (u16)(b >> 16)) + c;
-}
+// The halves go to the other lanes as their floats (words 0 to 7: A's, 8 to 11: B's), so each is converted once.
+NFC_INLINE f32 nfc_dot2(f32 al, f32 ah, f32 bl, f32 bh, f32 c) { return al * bl + ah * bh + c; }
 NFC_INLINE void nfc_mma_sum(nfc_thr *T, f32 *d, int a0, int b0) {
   const u32 l = T->lane & ~3u, t = 8u * (T->lane & 3u);
   for (u32 s = 0; s < 4; s++) {
-    const u32 *x = NFC_SNAP(T, l + s), p = NFC_SNAP(T, t + s)[b0], q = NFC_SNAP(T, t + 4 + s)[b0];
-    d[0] = nfc_dot2(x[a0], p, d[0]); d[1] = nfc_dot2(x[a0], q, d[1]); d[2] = nfc_dot2(x[a0 + 1], p, d[2]); d[3] = nfc_dot2(x[a0 + 1], q, d[3]);
+    const f32 *x = (const f32 *)NFC_SNAP(T, l + s) + a0, *p = (const f32 *)NFC_SNAP(T, t + s) + b0, *q = (const f32 *)NFC_SNAP(T, t + 4 + s) + b0;
+    d[0] = nfc_dot2(x[0], x[1], p[0], p[1], d[0]); d[1] = nfc_dot2(x[0], x[1], q[0], q[1], d[1]);
+    d[2] = nfc_dot2(x[2], x[3], p[0], p[1], d[2]); d[3] = nfc_dot2(x[2], x[3], q[0], q[1], d[3]);
   }
 }
-NFC_INLINE void nfc_mma8(nfc_thr *T, f32 *d, u32 a0, u32 a1, u32 b, f32 c) {
-  T->pub[0] = a0; T->pub[1] = a1; T->pub[4] = b;
-  nfc_x(T, 0xffffffffu, 5);
+NFC_INLINE void nfc_mma8f(nfc_thr *T, f32 *d, f32 a0l, f32 a0h, f32 a1l, f32 a1h, f32 bl, f32 bh, f32 c) {
+  f32 *w = (f32 *)T->pub;
+  w[0] = a0l; w[1] = a0h; w[2] = a1l; w[3] = a1h; w[8] = bl; w[9] = bh;
+  nfc_x(T, 0xffffffffu, 10);
   f32 r[4] = {0, 0, 0, 0};
-  nfc_mma_sum(T, r, 0, 4);
+  nfc_mma_sum(T, r, 0, 8);
   for (int i = 0; i < 4; i++) d[i] = r[i] + c;
 }
-NFC_INLINE void nfc_mma16(nfc_thr *T, f32 *d, u32 a0, u32 a1, u32 a2, u32 a3, u32 b0, u32 b1, f32 c) {
-  T->pub[0] = a0; T->pub[1] = a1; T->pub[2] = a2; T->pub[3] = a3; T->pub[4] = b0; T->pub[5] = b1;
-  nfc_x(T, 0xffffffffu, 6);
+NFC_INLINE void nfc_mma16f(nfc_thr *T, f32 *d, f32 a0l, f32 a0h, f32 a1l, f32 a1h, f32 a2l, f32 a2h, f32 a3l, f32 a3h, f32 b0l, f32 b0h, f32 b1l, f32 b1h, f32 c) {
+  f32 *w = (f32 *)T->pub;
+  w[0] = a0l; w[1] = a0h; w[2] = a1l; w[3] = a1h; w[4] = a2l; w[5] = a2h; w[6] = a3l; w[7] = a3h; w[8] = b0l; w[9] = b0h; w[10] = b1l; w[11] = b1h;
+  nfc_x(T, 0xffffffffu, 12);
   f32 r[4] = {0, 0, 0, 0}, q[4] = {0, 0, 0, 0};
-  nfc_mma_sum(T, r, 0, 4);
-  nfc_mma_sum(T, q, 2, 5);
+  nfc_mma_sum(T, r, 0, 8);
+  nfc_mma_sum(T, q, 4, 10);
   for (int i = 0; i < 4; i++) d[i] = r[i] + q[i] + c;
+}
+#define NFC_HL(a) nfc_h2f(0, (u16)(a)), nfc_h2f(0, (u16)((a) >> 16))
+NFC_INLINE void nfc_mma8(nfc_thr *T, f32 *d, u32 a0, u32 a1, u32 b, f32 c) { nfc_mma8f(T, d, NFC_HL(a0), NFC_HL(a1), NFC_HL(b), c); }
+NFC_INLINE void nfc_mma16(nfc_thr *T, f32 *d, u32 a0, u32 a1, u32 a2, u32 a3, u32 b0, u32 b1, f32 c) {
+  nfc_mma16f(T, d, NFC_HL(a0), NFC_HL(a1), NFC_HL(a2), NFC_HL(a3), NFC_HL(b0), NFC_HL(b1), c);
 }
 #endif

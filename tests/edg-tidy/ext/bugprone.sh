@@ -813,3 +813,126 @@ EOF
 
 out_bp=$("$BIN" '--checks=-*,cert-ctr56-cpp' "$TMP/bp_g.cpp" -- -std=c++17 2>&1 || true)
 assert_contains "cert-ctr56-cpp" "$out_bp" "pointer arithmetic on polymorphic object of type 'Base'"
+
+# cert-flp30-c: the variable the condition tests and the increment sets is a
+# floating one; an assembler label is reported at a variable's name only.
+{
+  cat >"$TMP/flp.cpp" <<'X'
+void f(double fp, float a, int n) {
+  for (float x = 0; x < 1; x += 0.1f) {}
+  for (int i = 0; i < 52 && fp > 0; i++) {}
+  for (; fp < 1; fp = fp + 1) {}
+  for (; n < 3; a++) {}
+  for (; a < 3; n++) {}
+  for (; a < 3; a++, n++) {}
+}
+void g() __asm__("g_sym");
+extern const char c __asm__("c_sym");
+void (*p)(int) __asm__("p_sym");
+void h() { __asm__ volatile("nop"); }
+X
+  out=$("$BIN" --semantic --checks='-*,cert-flp30-c,portability-no-assembler' "$TMP/flp.cpp" -- -std=c++17 2>&1 |
+    grep -o '[0-9]*:[0-9]*: warning:' | sed 's/: warning://' | tr '\n' ' ')
+  assert_eq "flp30 and assembler labels" "$out" "2:28 4:18 7:17 10:19 11:8 12:12 "
+}
+
+# Each declaration directly in namespace std or posix, as clang-tidy 23 places it.
+{
+  cat >"$TMP/stdns.cpp" <<'X'
+namespace std {
+void a() {}
+void b(int);
+inline void c() {}
+int v;
+extern int w;
+struct S {};
+struct D;
+template <class T> struct hash;
+template <class T> void g(T) {}
+using U = int;
+typedef int V;
+enum E { X };
+namespace y { int q; }
+static_assert(true);
+using ::printf;
+}
+struct M {};
+namespace std { template <> struct hash<M> {}; void swap(M &, M &); }
+namespace std __attribute__((visibility("default"))) { int vv; }
+int std_like;
+namespace posix { int p; }
+namespace std::inner { int r; }
+X
+  out=$("$BIN" --semantic --checks='-*,cert-dcl58-cpp' "$TMP/stdns.cpp" -- -std=c++17 2>&1 |
+    grep -o '[0-9]*:[0-9]*: warning:' | sed 's/: warning://' | tr '\n' ' ')
+  assert_eq "std namespace modifications" "$out" "2:6 3:6 4:13 5:5 6:12 7:8 8:8 9:27 10:25 11:7 12:13 13:6 14:11 15:1 16:9 19:53 20:60 22:23 23:16 "
+}
+
+# What clang-tidy leaves alone: calls and casts as statements, floating self-comparisons,
+# constant arrays, declarations of macros, stores through a pointer, chained returns.
+{
+  cat >"$TMP/quiet.cpp" <<'X'
+#include <cstddef>
+#include <vector>
+#include <cstring>
+struct L { L(int); ~L(); };
+struct A { int a; ~A(); };
+L mk(int); std::vector<int> dims(int);
+void f(int n, std::size_t *size) {
+  (void)dims(n);
+  dims(n);
+  mk(n);
+  (void)L(n);
+  L(1);
+  L{2};
+  A{1};
+  A();
+
+  *size = 0;
+#define X(K, T) case K: { T v; std::memcpy(&v, size, sizeof v); break; }
+  switch (n) {
+    X(1, int)
+    X(2, char)
+  }
+  int z;
+#define Y int w;
+  Y
+
+}
+static const char *const kD[] = {"a", "b"};
+const char *const kE[] = {"a"};
+static const char *kF[] = {"a"};
+const int kG[2] = {1, 2};
+struct V { static V number(double); V(); };
+V g() { return V::number(0); }
+bool h(const int *p, const int *q);
+bool i(int a) {
+  for (int k = 0; k < a; ++k)
+    if (k == 3) return true;
+  return false;
+}
+bool j(int a) {
+  if (a == 1) return true;
+  if (a == 2) return true;
+  return false;
+}
+bool j2(int a) {
+  if (a == 1) return true;
+  return false;
+}
+bool k() {
+  auto hit = [](int p) {
+#if 1
+    for (int x = 0; x < p; ++x)
+      if (x == 2) return true;
+#endif
+    return false;
+  };
+  return hit(1);
+}
+int l(double t) { if (t != t || t > 1) return 1; return t == t; }
+X
+  out=$("$BIN" --semantic --checks='-*,bugprone-unused-raii,misc-redundant-expression,cppcoreguidelines-init-variables,cppcoreguidelines-avoid-non-const-global-variables,modernize-use-nullptr,readability-simplify-boolean-expr' "$TMP/quiet.cpp" -- -std=c++17 2>&1 |
+    grep -o '[0-9]*:[0-9]*: warning:' | sed 's/: warning://' | tr '\n' ' ')
+  assert_eq "what stays quiet" "$out" "12:3 13:3 15:3 23:7 30:20 46:22 "
+}

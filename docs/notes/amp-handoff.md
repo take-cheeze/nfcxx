@@ -2,7 +2,7 @@
 
 State of the C++ AMP work (`docs/notes/amp.md` has the design and the limits), for whoever continues it on another machine,
 in particular one with a GPU. Everything here was built and run on x86-64 Linux with Vulkan on lavapipe, a CPU
-implementation. **No GPU has run any of it.**
+implementation, and `tests/amp/run.sh` on an RTX 5050 ([amp.md](amp.md), "On a GPU").
 
 ## Where the code is
 
@@ -38,7 +38,7 @@ scripts/sycl-build.rb --amp --backend=vulkan --cxx=$PWD/nfcxx tests/amp/saxpy.cp
 
 ## To do on a GPU
 
-1. `tests/amp/run.sh` on the GPU's Vulkan driver. `members.cpp` and `math2.cpp` use `double` in kernels, so expect them to
+1. `tests/amp/run.sh` on another GPU's Vulkan driver (NVIDIA passes). `members.cpp` and `math2.cpp` use `double` in kernels, so expect them to
    fail on a device without it. `math2.cpp` holds `double` functions to a few ULP, which a driver that rewrites float
    arithmetic can break: lavapipe did until the code stopped relying on it.
 2. The other runtimes, never tried with AMP: `--backend=opencl` and `--backend=level-zero` (they need `spirv-val`, the

@@ -46,6 +46,11 @@ case " $* " in
 esac
 EOF
 chmod +x "$work"/bin/*
+# stand-ins for uname first in PATH: host-sys.rb answers from /proc only for the system's program, and must run these
+mkdir -p "$work/mac" "$work/arm"
+printf '#!/bin/sh\ncase $1 in -s) echo Darwin ;; -m) echo arm64 ;; esac\n' > "$work/mac/uname"
+printf '#!/bin/sh\ncase $1 in -s) echo Linux ;; -m) echo aarch64 ;; esac\n' > "$work/arm/uname"
+chmod +x "$work/mac/uname" "$work/arm/uname"
 
 cases=(
   "gnu | host_dialect"
@@ -68,6 +73,8 @@ cases=(
   "override | host_sys_includes"
   "override | host_sys_includes c"
   "none | host_qbe_target"
+  "mac | host_qbe_target"
+  "arm | host_qbe_target"
   "none | abs_path scripts/no-such-file.rb"
   "none | abs_path nodir/x"
   "none | abs_path $repo/tests/host-sys/../host-sys/oracle.sh"
@@ -83,6 +90,7 @@ env_of() {
     missing) echo "NFCXX_CXX=$work/bin/absent NFCXX_CC=$work/bin/absent" ;;
     override) echo "NFCXX_CXX=$work/bin/gnu NFCXX_SYS_INCLUDES=/x/one:/x/two:" ;;
     none) echo "NFCXX_CXX=$work/bin/gnu" ;;
+    mac | arm) echo "NFCXX_CXX=$work/bin/gnu PATH=$work/$1:/usr/bin:/bin:$(dirname "$(command -v ruby)")" ;;
   esac
 }
 

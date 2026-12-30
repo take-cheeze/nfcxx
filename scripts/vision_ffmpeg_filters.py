@@ -10,6 +10,7 @@ import re
 
 import numpy as np
 
+import vision_ffmpeg_sources
 import vision_filters
 from vision_ffmpeg_text import Expression, colour, number, options, switch
 
@@ -28,12 +29,19 @@ class Results(list):
 
 def pads(name, args):
     """How many inputs and outputs a filter has."""
+    if name in vision_ffmpeg_sources.SOURCES:
+        return 0, 1
     if name in ("split", "hstack", "vstack", "xstack", "xmedian", "mix"):
         o = options(name, args, ["outputs"] if name == "split" else FILTERS[name][1])
         n = int(number(o.get("outputs", o.get("inputs", "3" if name == "xmedian" else "2"))))
         if "grid" in o:
             n = math.prod(_grid(o["grid"]))
         return (1, n) if name == "split" else (n, 1)
+    if name == "concat":
+        o = options(name, args, ["n", "v", "a", "unsafe"])
+        if o.get("v", "1") != "1" or o.get("a", "0") != "0":
+            raise ValueError("concat: of one video and no sound")
+        return int(number(o.get("n", "2"))), 1
     if name == "interleave":
         o = options(name, args, ["nb_inputs/n"])
         return int(number(o.get("nb_inputs", "2"))), 1
@@ -51,8 +59,9 @@ def pads(name, args):
         return 1 + (options(name, args, FILTERS[name][1]).get("guidance", "off") in ("on", "1")), 1
     if name == "scale2ref":
         return 2, 2
-    return {"blend": 2, "lut2": 2, "overlay": 2, "maskedthreshold": 2, "maskedmin": 3, "maskedmax": 3, "maskedmerge": 3, "threshold": 4, "maskedclamp": 3,
-            "framepack": 2, "freezeframes": 2, "alphamerge": 2, "premultiply": 2, "unpremultiply": 2, "displace": 3, "haldclut": 2, "morpho": 2, "varblur": 2, "midequalizer": 2}.get(name, 1), 1
+    return {"xfade": 2, "blend": 2, "lut2": 2, "overlay": 2, "maskedthreshold": 2, "maskedmin": 3, "maskedmax": 3, "maskedmerge": 3, "threshold": 4, "maskedclamp": 3,
+            "framepack": 2, "freezeframes": 2, "alphamerge": 2, "premultiply": 2, "unpremultiply": 2, "displace": 3, "remap": 3, "haldclut": 2, "morpho": 2, "varblur": 2, "midequalizer": 2, "multiply": 2,
+            "psnr": 2, "identity": 2, "msad": 2, "ssim": 2, "corr": 2}.get(name, 1), 1
 
 
 def evaluate(name, text, env, never=()):
@@ -743,6 +752,34 @@ def _il(f, o):
         mode, swap = _choice(o, f"{k}_mode", "none", modes), switch(o.get(f"{k}_swap", "0"))
         if mode != "none" or swap:
             f.on([p], "il", mode=mode, swap=int(swap))
+
+
+_PP = {"lb": "linblenddeint", "li": "linipoldeint", "ci": "cubicipoldeint", "md": "mediandeint", "fd": "ffmpegdeint", "l5": "lowpass5"}
+
+
+def _pp(f, o):
+    """The deinterlacers of libpostproc, as in "li", "fd|y" (not on the chroma) or "md|n" (not on the luma)."""
+    text = o.get("subfilters", "de")
+    chosen = [set(), set()]  # on the luma, on the chroma
+    for token in filter(None, re.split("[,/]", text)):
+        name, *options = [t for t in re.split("[|:]", token) if t]
+        on, name = not name.startswith("-"), name.removeprefix("-")
+        kind = next((k for k, long in _PP.items() if name in (k, long)), None)
+        if kind is None or not set(options) <= {"a", "autoq", "c", "chrom", "y", "nochrom", "n", "noluma"}:
+            raise ValueError(f"subfilters={text}: of libpostproc only the deinterlacers ({', '.join(_PP)}) are supported")
+        for k, off in enumerate((("n", "noluma"), ("y", "nochrom"))):
+            chosen[k].discard(kind)
+            if on and not set(options) & set(off):
+                chosen[k].add(kind)
+    if max(map(len, chosen)) > 1:
+        raise ValueError(f"subfilters={text}: one deinterlacer at a time")
+    if f.h < 16 or f.h % (1 << f.sub[-1][1]):
+        raise ValueError(f"{f.h} rows of {f.fmt}: fewer than 16, or a last row of the chroma that is not written")
+    for p in range(len(f.sub)):
+        for kind in chosen[p > 0]:
+            if kind == "l5" and p and ((f.w + 7) // 8 * 8 >> f.sub[p][0]) % 8:
+                raise ValueError(f"lowpass5 of {f.fmt} {f.w} wide: the buffers of the chroma columns overlap")
+            f.on([p], "pp", kind=kind)
 
 
 def _drawn(f, o, name):
@@ -1450,6 +1487,7 @@ FILTERS = {
     "mergeplanes": (ALL, ["mapping", "format", *(f"map{i}{k}" for i in range(4) for k in "sp")], _mergeplanes),
     "field": (ALL, ["type"], one(_field)),
     "il": (ALL, ["luma_mode/l", "chroma_mode/c", "alpha_mode/a", "luma_swap/ls", "chroma_swap/cs", "alpha_swap/as"], one(_il)),
+    "pp": (("gray", "yuv420p", "yuv422p", "yuv444p", "yuv440p", "gbrp"), ["subfilters"], one(_pp)),
     "drawbox": ((*P4, "rgb24", "bgr24"), _DRAW, one(_draw("drawbox"))),
     "drawgrid": ((*P4, "rgb24", "bgr24"), _DRAW, one(_draw("drawgrid"))),
     "hue": (P4, ["h", "s", "H", "b"], one(_hue)),

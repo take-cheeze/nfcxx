@@ -30,9 +30,32 @@ build_native() {   # NAME OBJECTS...
   echo "ok   $n.cu builds"
 }
 "${CC:-cc}" -O2 -fno-math-errno -I"$root/lib/cuda/cpu" -c "$nat/lanes_expect.c" -o "$out/lanes_expect.o" || { echo "FAIL lanes_expect.c"; exit 1; }
-"$root/scripts/nfcxx-cuda-native.sh" cpu "$out/kernels.so" "$nat/kernels.c" && "$root/scripts/nfcxx-cuda-native.sh" cpu "$out/lanes.so" "$nat/lanes_kernel.c" ||
+"$root/scripts/nfcxx-cuda-native.sh" cpu "$out/kernels.so" "$nat/kernels.c" && "$root/scripts/nfcxx-cuda-native.sh" cpu "$out/lanes.so" "$nat/lanes_kernel.c" &&
+  "$root/scripts/nfcxx-cuda-native.sh" cpu "$out/cub.so" "$root/lib/cuda/cpu/native/cub.c" ||
   { echo "FAIL scripts/nfcxx-cuda-native.sh cpu"; exit 1; }
-build target & build fmad NFCXX_CUDA_FMAD=0 & build_native native & build_native lanes "$out/lanes_expect.o" & wait
+# Halves (halves.cu): with their floats kept beside their bits, the default; that with the conversion in software; bits only.
+build_halves() {   # TAG FLAGS...
+  local n=$1; shift
+  if ! env "$@" NFCXX_BACKEND=gcc "$root/nfcxx" -std=c++17 -I"$root/lib/vulkan" -I"$root/lib/cuda/host" "$root/tests/cuda/cpu/halves.cu" \
+      -L"$root/build" -lnfcxx_cudart_cpu -Wl,-rpath,"$root/build" -o "$out/halves-$n" > "$out/log.halves-$n" 2>&1; then
+    echo "FAIL halves.cu ($n) does not build"; tail -n 20 "$out/log.halves-$n"; return 1
+  fi
+}
+flags=(-O2 -fno-strict-aliasing -I"$root/lib/cuda/cpu")
+grep -qE '^flags\s*:.*\bf16c\b' /proc/cpuinfo 2>/dev/null && flags+=(-mf16c)
+"${CC:-cc}" "${flags[@]}" "$root/tests/cuda/cpu/half_round.c" -o "$out/half_round" -lpthread -lm || { echo "FAIL half_round.c"; exit 1; }
+# Operations of a warp (tests/cuda/cpu/warp.cu): reductions, votes, groups of lanes, lanes that leave. Rounding (rounding.cu):
+# floorf and its kin, a fused product and sum rounded down, e4m3 pairs as halves; rounding.c has the first for a sample of floats.
+build_own() {   # NAME
+  if ! NFCXX_BACKEND=gcc "$root/nfcxx" -std=c++17 -I"$root/lib/vulkan" -I"$root/lib/cuda/host" "$root/tests/cuda/cpu/$1.cu" \
+      -L"$root/build" -lnfcxx_cudart_cpu -Wl,-rpath,"$root/build" -o "$out/$1" > "$out/log.$1" 2>&1; then
+    echo "FAIL $1.cu does not build"; tail -n 20 "$out/log.$1"; return 1
+  fi
+  echo "ok   $1.cu builds"
+}
+"${CC:-cc}" -O2 -fno-math-errno -I"$root/lib/cuda/cpu" "$root/tests/cuda/cpu/rounding.c" -o "$out/rounding_c" -lm || { echo "FAIL rounding.c"; exit 1; }
+build target & build_own warp & build_own rounding & build_native cub "$root/lib/cuda/cub/device.cu" & build fmad NFCXX_CUDA_FMAD=0 & build_native native & build_native lanes "$out/lanes_expect.o" &
+build_halves floats NFCXX_UNUSED=1 & build_halves soft NFCXX_CPU_NATIVE_HALF=0 & build_halves bits NFCXX_CPU_HALF_FLOATS=0 NFCXX_CPU_NATIVE_HALF=0 & wait
 for t in target fmad; do
   [ -x "$out/$t" ] || { rc=1; continue; }
   for threads in 1 4; do
@@ -45,6 +68,41 @@ run() {   # WHAT COMMAND...
   timeout 120 "$@" > "$out/run" 2>&1; local s=$?
   [ $s = 0 ] && echo "ok   $what" || { cat "$out/run"; echo "FAIL $what: status $s"; rc=1; }
 }
+run "half_round.c: the halves that keep their floats round as the conversions do" "$out/half_round" 251
+if [ -x "$out/halves-floats" ] && [ -x "$out/halves-soft" ] && [ -x "$out/halves-bits" ]; then
+  want=$(NFCXX_CPU_THREADS=1 timeout 120 "$out/halves-bits" 2>&1)
+  case $want in "halves "*) ;; *) echo "FAIL halves.cu with bits only: $want"; rc=1 ;; esac
+  for t in "floats 1" "floats 4" "soft 1" "bits 4"; do
+    set -- $t
+    got=$(NFCXX_CPU_THREADS=$2 timeout 120 "$out/halves-$1" 2>&1)
+    [ "$got" = "$want" ] && echo "ok   halves.cu ($1, $2 threads) gives what the bits alone give" || { echo "FAIL halves.cu ($1, $2 threads): $got, not $want"; rc=1; }
+  done
+else
+  rc=1
+fi
+if [ -x "$out/warp" ]; then
+  for threads in 1 4; do run "warp.cu: every thread's values are the host's on $threads threads" env NFCXX_CPU_THREADS=$threads "$out/warp"; done
+else
+  rc=1
+fi
+run "rounding.c: floor, ceil, trunc and rint without the library are the library's" "$out/rounding_c"
+if [ -x "$out/rounding" ]; then
+  run "rounding.cu: floors, a sum rounded down and e4m3 are the host's" "$out/rounding"
+else
+  rc=1
+fi
+# The integer kernels of device-wide CUB (tests/cuda/native/cub.cu): compiled, and written by hand (lib/cuda/cpu/native/cub.c),
+# where the report of NFCXX_CPU_TRACE=1 has to name all eight of them.
+if [ -x "$out/cub" ]; then
+  run "cub.cu: sort, sums and selection are the host's, compiled" "$out/cub"
+  for threads in 1 4; do
+    got=$(NFCXX_CPU_THREADS=$threads NFCXX_CPU_TRACE=1 NFCXX_CUDA_NATIVE="$out/cub.so" timeout 120 "$out/cub" 2>&1); s=$?
+    [ $s = 0 ] && [ "$(grep -c 'by hand' <<< "$got")" = 8 ] && echo "ok   cub.cu: the same with its eight kernels written by hand on $threads threads" ||
+      { echo "$got"; echo "FAIL cub.cu with kernels written by hand on $threads threads: status $s"; rc=1; }
+  done
+else
+  rc=1
+fi
 if [ -x "$out/native" ] && [ -x "$out/lanes" ]; then
   run "native.cu runs as compiled" "$out/native"
   for threads in 1 4; do
@@ -53,5 +111,21 @@ if [ -x "$out/native" ] && [ -x "$out/lanes" ]; then
   run "lanes.cu: the vector operations are the host's" env NFCXX_CUDA_NATIVE="$out/lanes.so" "$out/lanes"
 else
   rc=1
+fi
+# Kernels with default arguments, launched with some of them left out.
+if NFCXX_BACKEND=gcc "$root/nfcxx" -std=c++17 -I"$root/lib/vulkan" -I"$root/lib/cuda/host" "$root/tests/cuda/launch/default_args.cu" \
+    -L"$root/build" -lnfcxx_cudart_cpu -Wl,-rpath,"$root/build" -o "$out/default_args" > "$out/log" 2>&1; then
+  run "default_args.cu: left-out launch arguments take the kernel's defaults" "$out/default_args"
+else
+  tail -n 20 "$out/log"; echo "FAIL default_args.cu does not build"; rc=1
+fi
+# The integer device-wide CUB algorithms (lib/cuda/cub/device.cu), their kernels run on this processor.
+if NFCXX_BACKEND=gcc "$root/nfcxx" -std=c++17 -I"$root/lib/vulkan" -I"$root/lib/cuda/host" -c "$root/lib/cuda/cub/device.cu" \
+     -o "$out/cub_device.o" > "$out/log" 2>&1 &&
+   NFCXX_BACKEND=gcc "$root/nfcxx" -std=c++17 -I"$root/lib/vulkan" -I"$root/lib/cuda/host" "$root/tests/cuda/intrinsics/cub_device_int.cu" \
+     "$out/cub_device.o" -L"$root/build" -lnfcxx_cudart_cpu -Wl,-rpath,"$root/build" -o "$out/cub_int" >> "$out/log" 2>&1; then
+  run "cub_device_int.cu: the integer device-wide CUB algorithms" "$out/cub_int"
+else
+  tail -n 20 "$out/log"; echo "FAIL cub_device_int.cu does not build"; rc=1
 fi
 exit $rc

@@ -15,9 +15,9 @@ compiler is `build/mruby-tool/out/host/mrbc/bin/mrbc`, built by the same ninja r
 | File | What it is |
 | --- | --- |
 | `tools/mrbbc/mrb_opcodes.inc` | The opcode table: `OPCODE(name, format)` for the 119 opcodes of `include/mruby/ops.h`, in enum order. |
-| `tools/mrbbc/mrb_rite.hpp`, `mrb_rite.cpp` | The RITE 04.00 reader (`read_module`) and the instruction decoder (`decode_iseq`). |
+| `tools/mrbbc/mrb_rite.hpp`, `mrb_rite.cpp` | The RITE 04.00 reader (`read_module`) and the instruction decoder (`decode_iseq`). The ireps are one array in the file's order (`Module::ireps`; an irep's `reps` is a run of it), so the lowering's containers keyed by an irep's address iterate in program order whatever the allocator: `tests/mrbbc/lower/run.sh` lowers each program again under `alloc_reverse.c` and compares. |
 | `tools/mrbbc/mrbbc_dump.cpp` | Prints the ireps, pools, symbols, locals and instructions of a RITE file. |
-| `tools/mrbbc/mrb_lower.hpp`, `mrb_lower.cpp` | The lowering of the root irep to IR text. `mrb_lower.cpp` is one translation unit that includes its four parts in place: `mrb_lower_passes.hpp` (the whole-program passes), `mrb_lower_send.hpp` (the lowering of a send), `mrb_lower_plans.hpp` (the facts and plans of one function) and `mrb_lower_insn.hpp` (`lower_insn` and `lower_irep`). |
+| `tools/mrbbc/mrb_lower.hpp`, `mrb_lower.cpp` | The lowering of the root irep to IR text. `mrb_lower.cpp` is one translation unit that includes its four parts in place: `mrb_lower_passes.hpp` (the whole-program passes), `mrb_lower_send.hpp` (the lowering of a send), `mrb_lower_plans.hpp` (the facts and plans of one function) and `mrb_lower_insn.hpp` (`lower_insn` and `lower_irep`). The IR does not depend on the compiler that built the lowerer (`EVAL_ORDER`): C++ leaves the order of a call's arguments and of the operands of `+` to the compiler, and gcc and clang take opposite ones, so two calls of the helpers that number things (`symbol_data`, `sym_cstr`, `sym_ns_arg`, `send_ic`, `Ctx::fresh` through `truthy`, `done_label`, `fast_body`'s `let`, ...) are never operands of one expression: each is made into a local first, in the order gcc had. `tests/mrbbc/lower/eval_order.sh` builds the lowerer with clang++ as well and compares the IR of programs that reach those expressions. |
 | `tools/common/pathb_text.hpp` | The string escape of IR text (`ir_escape`), shared with the other producers. |
 | `tools/mrbbc/mrbbc_lower_main.cpp` | `mrbbc_lower program.rite > program.ir`. |
 | `tests/mrbbc/runtime/mrbrt.{h,c}`, `driver.c` | The runtime: the tagged value, heap strings, arrays and symbols, the operators, indexing, the SEND0 methods, the classes and objects of the program, the blocks and breaks, the inspect printer, error exits, the program's entry point. |
@@ -1970,7 +1970,9 @@ class reads `self`'s slots itself. Each class with a layout has a family number,
 below it; a body checks once at its entry that `self` is an object whose class has a number in its class's family and has
 the slots the body uses, and each site then loads or stores the slot, for the names every layout of the family has where
 the class's has them (a subclass that sets a variable of its own before `super` orders its layout otherwise). An unset
-slot reads `nil`; an unboxed Float, the first set of a variable and a frozen object take the cell's call. The runtime
+slot reads `nil`; an unboxed Float, the first set of a variable and a frozen object take the cell's call (a first set
+there is one look at the cell's slot, with no look-up of the layout's symbol: `obj_ivar_add_at` needs it only for a
+variable without a slot). The runtime
 gives a class its number only where it is laid out as the lowered code assumes and its sites find the layout's symbols
 (`mrbbc_ivl_family`), so a guard holds whatever `self` the body is run with. `ivar_direct.rb` has each case.
 An accessor in the arm of a receiver guard (`RECV_GUARD`) does the same with the receiver, whose class the guard has found:
@@ -2279,6 +2281,18 @@ inside, with a length equal to the format's size and an Integer that is no Bignu
 which are lowered as anywhere, so an error is the calls' own. The rule holds when `pack` and `bytesplice` are the core's
 (`ary_operand_core`: no method of these names on a core class, no alias, `define_method` or name made at run time that could be one;
 never in module mode); another class may have its own `bytesplice`, as only a String is stored into. Not in size builds.
+
+**A packed Integer read in place** (WORD_LOAD, `word_load`, `emit_str_word`). In `s.byteslice(at, 4).unpack1("V")` the `byteslice`, the STRING
+and the `unpack1` are three instructions in a row whose temporaries nothing else sees. Before the `byteslice`, the code reads the
+little-endian word (`v`: 2 bytes; `V`, `L<`, `l<`: 4; `Q<`, `q<`: 8) where it is and goes past the `unpack1`: neither the piece nor the
+format is made. It reads only from a String of no program class (`MStr.sub`: a subclass may have its own `byteslice`), with an
+Integer place that is wholly inside and not negative, and a length equal to the format's size; a 64-bit word that the layout does
+not hold inline (past the small range in a word layout, an unsigned one past 2^63) is left too. Anything else is left to the three
+instructions, which are lowered as anywhere, so nil for a short piece and every error are the calls' own. The rule holds when
+`byteslice` and `unpack1` are the core's (`ary_operand_core`, as for WORD_STORE; never in module mode). Not in size builds, nor
+where a word is 4 bytes. A word of 4 or 8 bytes is one load, for a little-endian target; `--big-endian` reads byte by byte, and
+`mrbrt.c` refuses to compile for a big-endian target without `MRBBC_BIG_ENDIAN`. nfld reads a relocation's three words so: its
+writers made an Array of each piece of a table before (a tenth of their time).
 
 A large file read whole can be mapped rather than read (`-DMRBBC_MAP_READS=1`, `map_reads: true` of a helper in
 scripts/nfcxx-mrbbc.rb): the String borrows the mapping, which stays until the end. Only for a program whose inputs do not change
@@ -4473,6 +4487,88 @@ microcontroller), linked into the class's lists in place instead of being built 
   lowering proves (`const_rom_strings_kept`, a taint of the constant's reads over the closed world) that no write reaches
   them. The literal is still made; `mrbbc_setconst_rom` takes the static object only when the two are the same, and gives
   the register the static one, the literal's only other holder.
+  That taint gives each value a set of four kinds, and a value of several kinds must be allowed as each: a *flat container*
+  (the constant; an Array whose items are its Strings), an *element* (one of the Strings), a *deep container* (its items
+  may be containers of the Strings too: a `partition`, `zip`, `each_slice`, `each_cons`, `group_by` or `product`, an
+  Enumerator, a Hash's `to_a`, an Array or Hash literal that holds a tainted container, any Hash made from tainted values,
+  what a `map` whose block gives a container makes) and a *holder* (what a builtin made from a tainted argument: it may
+  be the argument or keep it). An item of a flat Array is an element, of a Hash an element or a pair, of a deep container
+  or a holder anything; an index, `fetch`, `at`, `dig`, `first`, `last`, `min`, `max`, `find`, a destructuring (refused)
+  and the block parameters of an iteration give items, so a value read out of a nested one is still followed
+  (`CONST.partition { ... }[1][0] << "!"` and `[CONST][0][0] << "!"` answer no). An index that is not a literal Integer,
+  Symbol or String may be a Range, so `CONST[i]` is an element or a part of the Array; `first(n)` likewise. A block's
+  value goes to the send that took the block (`[1].map { CONST }`, a `break`'s value, a block's `return` to its method),
+  a method's value to every send of its name, of its aliases, of a send by name and of a `&:name` block, and to a
+  `super` in a method of that name; a local a block writes is tainted at every point of its body. An element may go to
+  the String methods that make a new value (with a block `each_char`, `scan` and the like give the receiver back, and
+  `+str` is the String itself); a method only Strings have is taken on a value that may be a container too (a container
+  raises), and one only containers have on a value that may be an element. Anything the classification does not know
+  answers no: an unknown method, a store (an instance variable, a global, `[]=`, `<<`, `push`, a method ending in `!` or
+  `=`), a Range of tainted ends, a lambda's value, a block's value given to a program method, a `yield`, a `value[x]`
+  with a tainted index when the program may hold a Proc, a method object, an operator the program defines that returns
+  a tainted value. Once a tainted value is an argument of a builtin that may look it up (`h[x]`, `dig`), the block of
+  every `new` has tainted parameters (a Hash's default block takes the key); once one is an argument of a builtin that
+  may compare it with other values (`include?`, a Hash lookup), the first parameter of the program's `==`, `eql?`,
+  `<=>`, `===` and the like is tainted. A builtin that compares a container's items (`sort`, `max`, `uniq`, `any?(x)`,
+  `count(x)`, `a - b`) counts as such a comparison unless its receiver is the constant itself, read right before the
+  send, with no argument or a literal one: another container may hold an object of the program, and an argument may be
+  one (`[obj, CONST[0]].sort`, `CONST.any?(obj)`). A `to_str` that returns a tainted value is not followed (answers no),
+  like `to_ary`, `to_a`, `to_proc`, `coerce`, `call` and `each`. The answer is by name and kind (an Array
+  and a Hash of one name are asked apart). `tests/mrbbc/lower/const_rom_strings.rb` and
+  `tests/mrbbc/lower/const_rom_strings_nested.rb` have both sides.
+  *What the taint assumes about the core classes.* Every method the classification names is taken for the builtin of
+  String, Array, Hash, Symbol, Comparable, Enumerable, Kernel and Object, and a builtin is taken to call only builtins on
+  the Strings and their containers. The program's own `def` in the body of one of those classes or at the top level is
+  read: a send of such a name to a tainted value answers no. Everything else that may change those classes makes every
+  constant's answer no (`core_methods_changed`, one test of the whole program):
+  a `prepend`, `include`, `alias_method`, `remove_method`, `undef_method`, `attr*`, `define_method`, `class_eval`,
+  `module_eval`, `class_exec` or `module_exec` sent to a core class's constant, to a value that is no constant
+  (`[String].each { |c| c.prepend M }`; a String's `prepend("text")` is told apart by the argument, which must name a
+  class or module the program opens), or to self outside the scope of a class of the program
+  (the top level is Object's: `include M` there); an `alias` or `undef` there; a `send`, `__send__` or `public_send` of
+  one of those names, or any of them to a core class's constant; `instance_eval` or `instance_exec` on a core class;
+  `refine` or `using` anywhere; a core class under another name (`S = String`); a class opened through a path counts by
+  its last name (`class Object::String`). A method the program defines in a value class (String, Array, Hash, Symbol,
+  Comparable, Enumerable, Enumerator, Set, Struct, Range, Proc, MatchData, Regexp, Integer, Float, Numeric, NilClass,
+  TrueClass, FalseClass) under the name of a core method
+  (`core_method_name`: `Array#each`, `String#==`) also answers no for all: a builtin may call it on its own. So does one
+  defined on Object, Kernel, BasicObject, Module, Class or at the top level under a name builtins send to any value
+  (`to_s`, `to_str`, `to_ary`, `==`, `hash`, `eql?`, `<=>`, `each`, `coerce`, `inspect`, `dup`, `freeze` and the like).
+  A method of a new name on a core class (`String#blank?`) costs nothing but the sends of that name. Not seen: a
+  `prepend` whose class and module both come from variables, and what `--module` or the dynamic switches already turn off
+  (`define_method` and `send` of a computed name answer no through `dm_dynamic`; `method_missing` answers no).
+  `tests/mrbbc/lower/const_rom_strings_core.rb` is the static side and the `const_rom_strings_core_*.rb` programs
+  the breaking one (eleven, and `const_rom_strings_core_string_eq.rb`, below). The tests are known to detect the holes: the lowerer before the nested rule (`3f50a7c5d`) lowers
+  `const_rom_strings_nested.rb` and its binary ends with a fault (exit 139, a write into read-only memory), and the one
+  before this paragraph does the same for ten of the eleven core programs and for `const_rom_strings_core.rb`.
+
+  *Where a builtin does call the program.* Three places in the runtime call a method of the program that the paragraph
+  above would otherwise read as "only builtins", and the rule already answers no for each:
+  - `STR_OWN_OP`: once the program defines `==`, `!=`, `<`, `<=`, `>` or `>=` in String itself, the comparisons of two
+    Strings that the runtime makes in place (`mrbbc_binop`, `mrbbc_eq_strlit`, `mrbbc_case_str`, `mrbbc_strs_include`,
+    `value_eq`: `include?`, `index`, `delete`, `count`, `assoc`, `Array#==`, `Hash#==`, a `when` of a literal) call the
+    program's method, as the pinned mruby does (its VM sends `==`, `!=` and `<` of two Strings; `+` it adds itself, so
+    a program's `String#+` is still not called for two Strings). The test is one word per comparison
+    (`str_own_state`, looked up again after a change of a method table that may give String such a method), which a
+    loop of nothing but String comparisons pays as 6.5% more instructions (callgrind, 299.7M to 319.3M). Such a def is a core method's name in a value class, so `core_methods_changed` keeps
+    every constant on the heap (`const_rom_strings_core_string_eq.rb`; `string_own_ops.rb` is the dispatch, and the
+    builtin's comparisons before the def runs).
+  - `SET_SMALL`: `Array#-`, `#&`, `#|`, `difference`, `union`, `intersection`, `intersect?` and `uniq` of Arrays that
+    hold an instance of a program class with an `==` of its own ask that `==` (`#|` asks `eql?`) element by element up
+    to 32 elements, as the pinned mruby does; past that, and for an instance without one, the comparison is by `hash`
+    and `eql?` as before. A String is asked the program's `String#==` the same way. The comparison methods of the program were already readers that may change their argument
+    (`const_rom_strings_set_eq.rb` runs the write; `ary_set_ops_own.rb` is the order of the calls).
+  - `SPLAT_COUNTS` and `NAMED_MORE` add no call of the program: a builtin called with a splat (`K.first(*n)`) is lowered
+    as the call of each count the splat may have, each classified as the call written with its arguments
+    (`const_rom_strings_splat_first.rb`: one constant static, two not), and a send of a computed name answers no by
+    itself.
+
+  A program that defines `each` in Array, Hash or Range themselves is lowered, and a send of `each` calls it
+  (`tests/mrbbc/prelude/iter_guards.rb`). Different from mruby, and not refused: the pinned mruby builds `map`,
+  `select`, `inject`, `include?` and most of the rest on `each`, and the runtime's builtins iterate the value themselves,
+  so they do not run the program's each (nor that of a subclass of Array). A refusal of the redefinition was tried and
+  taken back: it broke `iter_guards.rb`. The each of a subclass or of a class of the program is the program's own
+  (`core_each_subclass.rb`).
 
 Each node's `next` is the node the lowering expects before it on the same list (the class bodies in the order the boot runs
 them). The runtime links a node only when the list's static part is that node and the list has none of the node's names,
@@ -4580,6 +4676,37 @@ removal, an alias, a `define_method`, `method_missing`) takes the ordinary send.
 the closed world's assumptions do not matter to it, and the count is apart from `direct_static_sends` (stderr:
 `verified_direct`). It saves the dispatcher's switch on a hit, not the lookup. On the Discourse world it covers 61,826
 self calls, against 2,380 sends bound direct.
+
+UM_PLAIN (`--no-um-plain` turns it off; not with `--module`): `owner.define_method(as, mod.instance_method(name))` is how
+ActiveSupport's `CodeGenerator` gives each model its attribute methods: the method is compiled once into a shared module
+and every model gets it by its UnboundMethod. The runtime used to make that a `define_method` entry (the one
+`define_method` number, a Method bound to the receiver at each call), so no lookup of the name ever gave the def's own
+number. Now, when the body is the UnboundMethod of a plain `def` that sits in a module's own table, the entry keeps the
+def's number, as an alias's does, with the owner as `alias_owner` and `DM_UM_PLAIN` in `dm_kind`
+(`mrbbc_define_method`, `um_plain_body`). What Ruby shows is the new owner's method: `Method#owner` and `name`, the
+arity, the default visibility, `method_added`, and a `super` in the body goes on after the owner (`mrbbc_find_super`
+asks `um_plain_in`). The cases kept on the old path: a class's method (it binds to its own instances only, checked at
+each call), a module that is already an ancestor of the owner, an alias, a `define_method` body, an accessor made at run
+time, a native or builtin method, a singleton target. The entry makes any method number a name's, which is what an
+`alias_method` of computed names does, so the lowering sets `singleton_alias_dyn` (every call runs whatever number its
+lookup gives, `mrbbc_user_call_kw`) and tells the runtime with `mrbbc_um_plain` at the program's start; without that
+call the runtime keeps the old path. The lowering turns it on only for a program that gives `define_method` a value as
+the body (two arguments, no literal lambda) and calls `instance_method`: a body the scan misses (a computed send) finds
+the flag unset or set by another site, and both are sound, since the flag says what the whole program's calls do.
+
+ATTR_LINK (`--attr-link=FILE`; off without the file, with `--no-um-plain` and with `--module`): VERIFIED_DIRECT's
+prediction for those shared methods. The file (`scripts/mrbbc-attr-link.rb` writes it from a `structure.sql` and the
+model directories) lists each model class with its table's columns, and the names a shared reader's and writer's body
+calls (`_read_attribute`, `_write_attribute`), which tell the shared def from another block's def of the same name. In
+a method (or its block) of a listed class that has no def of the name itself, a self call of a column (no argument) or
+of its writer (one) is predicted to be the one such def a block defines (`block_defs`: a `class_eval` or `module_eval`
+block's, which is how the recorded eval units compile the shared module). It is only a prediction: the site still asks
+the lookup and calls the def directly when the lookup gives its number, so the model's own def, a prepended or included
+module's, a redefinition, a removal or a class that never got the method take the ordinary send
+(`tests/mrbbc/lower/attr_link.rb` runs each). A wrong line costs a second lookup at that site. `--attr-link-count` makes
+each predicted call report to the runtime, which prints the hits and misses at exit under `MRBBC_ATTR_LINK_STATS`.
+Like VERIFIED_DIRECT, the sites exist only where a self call is lowered as a lookup (a program with `method_missing`,
+`--compact`, no `--no-ic`).
 
 TOP_DIRECT (`--no-top-direct` turns it off): a self call of a top-level def binds direct, as a class's own methods do
 under `direct_static_prepare`. A top-level def is Object's, so a lookup from any self finds whatever precedes Object on
@@ -6653,6 +6780,16 @@ The Discourse world does not boot under it as it is: ActiveSupport moves `Enumer
 `mime_types_implementation=`). A patch that logged instead of raising found no other site over boot and one round of the 32
 probed pages. Build that world with `BC2CPP_MRBBC_NO_CONST_FINAL=1` (`--no-const-final`); the same goes for any program that loads ActiveSupport's Enumerable.
 
+## End of boot (`Object.__end_boot`)
+
+A program that calls `Object.__end_boot` marks the point where it has booted. The lowering then leaves out the first-thing
+`mrbbc_consts_final`, so boot redefines and removes constants as ever; from the call on, reassigning or removing a constant
+raises `FrozenError`, and so does redefining, removing or undefining a method (`--no-const-final` leaves the methods rule in
+place). A redefinition is a second definition on the same method table, or a definition on a core class of a name it has a
+builtin for. New methods, overrides in a program's subclass, `include`, `prepend`, `extend` and changes of visibility still work.
+Discourse as it is would not serve under this: a probe after boot counted about 60 to 130 run-time definition events a round
+(per-object extend, class_attribute writers, a few defs and aliases).
+
 ## Constant freeze (`Object.__freeze_constants`)
 
 The closed world's rule that a booted program redefines no constant, as an opt-in call: after it, setting, reassigning or removing a
@@ -6664,3 +6801,19 @@ On the Discourse world (measured with the freeze turned on by a patch, 96 reques
 warm-up round, no constant is touched and the pages are unchanged; frozen at the end of boot, requests fail, because files are still
 required at first use (`Scheduler`, `http_accept_language` and more, about 150 constant events in the first round). A server has to
 warm up every path before it freezes, and a path it missed raises.
+
+## A faster runtime: profile-guided build and huge pages for the code
+
+Both are off by default, and neither changes what a program does.
+
+- `BC2CPP_MRBBC_PGO=generate:DIR` builds the runtime's objects (gcc) to write their counts into `DIR` when the program exits;
+  run it on a typical load, then build again with `BC2CPP_MRBBC_PGO=use:DIR`. The same `DIR` and runtime sources are needed for
+  both. The program's own C is not part of it.
+- `-DMRBBC_HUGE_TEXT=1` (in `RT_CFLAGS`, Linux) moves the program's code onto transparent huge pages before `main`, when the
+  kernel allows `madvise`. It copies the code at each start and stops sharing it between processes, and `perf` no longer
+  resolves it by file. `MRBBC_HUGE_TEXT=0` in the environment turns it off at run time.
+
+On the Discourse world (32 pages, two processes run side by side, medians of 16 warm rounds, one machine): PGO 249, 252, 255 and
+254 ms to 244, 229, 245 and 245 ms (trained on the same pages, so an upper estimate); huge pages 258 and 305 ms to 248 and 270
+(the second pair was noisy; means 2 to 3% lower); both together 264 and 252 ms to 257 and 245. With huge pages, 192 MB of the
+code was on them and the resident size was 73 MB higher.

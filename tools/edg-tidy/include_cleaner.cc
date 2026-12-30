@@ -153,6 +153,7 @@ struct Declarations {
   std::unordered_map<std::string, std::set<std::string>> by_last; /* last part -> qualified */
   std::set<int> specialising; /* files that specialise a template or declare operators */
   std::unordered_map<std::string, Names> bases; /* class name -> the names of its bases */
+  std::vector<std::pair<std::string, int>> directives; /* global `using namespace`, and its file */
 
   void add(const std::vector<std::string> &scope, const std::string &name, int file) {
     std::string q;
@@ -218,6 +219,13 @@ class Parser {
           i = skip_statement(i);
         }
       } else {
+        if (s == "using" && at(i + 1) == "namespace" && scope_.empty()) {
+          std::string name;
+          for (size_t j = i + 2; j < t_.size() && at(j) != ";"; ++j) {
+            if (plain_name(t_[j])) name += (name.empty() ? "" : "::") + at(j);
+          }
+          d_.directives.emplace_back(name, t_[i].file);
+        }
         i = declaration(i);
       }
     }
@@ -450,6 +458,7 @@ struct Unit {
   std::vector<File> files; /* 0 is the main file */
   Declarations decls;
   std::unordered_map<std::string, FileSet> macros;
+  Names self_macros; /* `#define x x`: clang reports no use of one */
   std::set<uint32_t> active; /* lines of the main file the preprocessor kept */
 };
 
@@ -524,7 +533,9 @@ Unit read_unit(const std::string &main_path, const std::string &preprocessed) {
       if (builtin) continue;
       size_t e = 8;
       while (e < l.size() && word_char(l[e])) ++e;
-      u.macros[l.substr(8, e - 8)].insert(current);
+      const std::string name = l.substr(8, e - 8);
+      u.macros[name].insert(current);
+      if (l.compare(e, std::string::npos, " " + name) == 0) u.self_macros.insert(name);
       continue;
     }
     if (l.empty() || l[0] == '#' || builtin) continue;
@@ -662,7 +673,8 @@ std::vector<std::string> header_names(const std::string &path) {
 
 std::vector<Diagnostic> include_cleaner(const std::string &path, const std::string &text, const std::string &preprocessed,
                                         bool unused_includes, bool missing_includes,
-                                        const std::string &ignore_headers) {
+                                        const std::string &ignore_headers,
+                                        std::vector<IncludeRepeat> *uses) {
   static const char *const kCheck = "misc-include-cleaner";
   std::vector<Diagnostic> out;
   if (preprocessed.empty()) return out;
@@ -832,7 +844,16 @@ std::vector<Diagnostic> include_cleaner(const std::string &path, const std::stri
                                before.text == "long" || before.text == "double" || before.text == "float" ||
                                before.text == "class" || before.text == "struct" || before.text == "enum";
       const std::string next = at(i + 1);
-      if (type_before && (next == "=" || next == ";" || next == "(" || next == "{" || next == "[" || next == ")" ||
+      /* `a && f(x)` and `a > X` declare nothing: `&&` is two tokens, and a
+         `>` ends a type only when a `<` opened it. */
+      const bool logical = before.text == "&" && i > 1 && raw[i - 2].text == "&" && (next == "(" || next == ")");
+      bool comparison = before.text == ">";
+      for (size_t k = i - 1; comparison && k > 0; --k) {
+        const std::string &s = raw[k - 1].text;
+        if (s == ";" || s == "{" || s == "}" || s == "(") break;
+        if (s == "<") comparison = false;
+      }
+      if (type_before && !logical && !comparison && (next == "=" || next == ";" || next == "(" || next == "{" || next == "[" || next == ")" ||
                           next == "," || next == ":")) {
         own.insert(t.text);
       }
@@ -840,6 +861,11 @@ std::vector<Diagnostic> include_cleaner(const std::string &path, const std::stri
         own.insert(t.text);
       }
     }
+  }
+
+  /* A header's `using namespace` is in force in the file that includes it. */
+  for (const auto &[name, file] : u.decls.directives) {
+    if (file > 0 && !u.files[file].system) used_namespaces.push_back(name);
   }
 
   /* Lines in a branch the preprocessor left out refer to nothing. */
@@ -898,7 +924,8 @@ std::vector<Diagnostic> include_cleaner(const std::string &path, const std::stri
     if (macro != u.macros.end() && !macro->second.count(0)) {
       const auto t = standard.headers.find(first.text);
       const bool provided = use(t == standard.headers.end() ? nullptr : &t->second, macro->second);
-      if (!provided && !own.count(first.text) && reported.insert(first.text).second && missing_includes) {
+      if (!provided && !own.count(first.text) && !u.self_macros.count(first.text) &&
+          reported.insert(first.text).second && missing_includes) {
         out.push_back({path, first.line, first.col, kCheck,
                        "no header providing \"" + first.text + "\" is directly included", {}, false});
       }
@@ -953,12 +980,6 @@ std::vector<Diagnostic> include_cleaner(const std::string &path, const std::stri
       }
       if (symbol.empty()) continue;
       if (within != nullptr && table == nullptr) table = within;
-      /* A member of a std type names no header of its own. */
-      if (symbol.compare(0, 5, "std::") == 0 && k + 1 < chain.size() && u.decls.symbols.count(symbol) != 0) {
-        const FileSet declared = u.decls.symbols[symbol];
-        use(table, declared);
-        break;
-      }
       /* std::move over a range is <algorithm>'s. */
       static const std::set<std::string> kAlgorithm = {"algorithm"};
       if (symbol == "std::move" && chain[k] + 1 < raw.size() && raw[chain[k] + 1].text == "(") {
@@ -979,9 +1000,18 @@ std::vector<Diagnostic> include_cleaner(const std::string &path, const std::stri
       /* A std name the table lacks could come from several headers. */
       const bool unsure = library && table == nullptr;
       if (!provided && !in_main && !local && !unsure && (table != nullptr || !files.empty()) &&
-          reported.insert(symbol).second && missing_includes) {
-        out.push_back({path, name.line, name.col, kCheck,
-                       "no header providing \"" + symbol + "\" is directly included", {}, false});
+          missing_includes) {
+        /* A specialization the library declares apart is another declaration. */
+        const bool vector_bool = symbol == "std::vector" && chain[k] + 2 < raw.size() &&
+                                 raw[chain[k] + 1].text == "<" && raw[chain[k] + 2].text == "bool";
+        const bool fresh = reported.insert(vector_bool ? "std::vector<bool>" : symbol).second;
+        Diagnostic d{path, name.line, name.col, kCheck,
+                     "no header providing \"" + symbol + "\" is directly included", {}, false};
+        if (fresh) out.push_back(d);
+        /* `T::make()` names T, not a function. */
+        if (uses != nullptr && k + 1 == chain.size()) {
+          uses->push_back({symbol, first.line, first.col, std::move(d), fresh});
+        }
       }
       break;
     }

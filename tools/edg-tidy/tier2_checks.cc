@@ -3,6 +3,7 @@
 #include "edg_tidy_bridge.h"
 
 #include <regex>
+#include <set>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -236,11 +237,21 @@ bool place_at_repeated_return_type(const SourceBuffer &buf, size_t at, Diagnosti
   while (s < buf.text.size() && isspace((unsigned char)buf.text[s])) ++s;
   size_t e = s;
   while (e < buf.text.size() && is_name(buf.text[e])) ++e;
-  if (e == s || e >= buf.text.size() || buf.text[e] != '(') return false;
+  /* Template arguments belong to the type's name. */
+  auto past_arguments = [&](size_t q) {
+    if (q >= buf.text.size() || buf.text[q] != '<') return q;
+    for (int depth = 0; q < buf.text.size() && buf.text[q] != ';'; ++q) {
+      if (buf.text[q] == '<') ++depth;
+      else if (buf.text[q] == '>' && --depth == 0) return q + 1;
+    }
+    return q;
+  };
   const std::string name = buf.text.substr(s, e - s);
+  e = past_arguments(e);
+  if (name.empty() || e >= buf.text.size() || buf.text[e] != '(') return false;
   for (size_t p = buf.text.rfind(name, at - 1); p != std::string::npos && p > 0;
        p = buf.text.rfind(name, p - 1)) {
-    size_t q = p + name.size();
+    size_t q = past_arguments(p + name.size());
     if (is_name(buf.text[p - 1]) || q >= buf.text.size() || !isspace((unsigned char)buf.text[q])) {
       continue;
     }
@@ -292,7 +303,66 @@ std::string code_only(const std::string &text) {
 }
 
 /* Where the declaration (or, with `in_list`, the parameter) holding `at` begins. */
+size_t skip_space(const std::string &code, size_t p, size_t end) {
+  while (p < end && isspace((unsigned char)code[p])) ++p;
+  return p;
+}
+
+/* Where `T a, b` begins, from a comma in it: after the `;`, `{` or closing
+   block before it, or a for statement's `(`.  npos for a parameter list. */
+size_t start_of_list(const std::string &code, size_t comma) {
+  int depth = 0;
+  size_t p = comma;
+  for (; p > 0; --p) {
+    const char c = code[p - 1];
+    if (c == ')' || c == ']') {
+      ++depth;
+    } else if (c == '}') {
+      /* A brace initializer's is followed by the list's next comma. */
+      const size_t next = skip_space(code, p, code.size());
+      if (depth == 0 && !(next < code.size() && (code[next] == ',' || code[next] == ')'))) break;
+      ++depth;
+    } else if (c == '(' || c == '[') {
+      if (depth == 0) {
+        size_t w = p - 1;
+        while (w > 0 && isspace((unsigned char)code[w - 1])) --w;
+        if (c == '(' && w >= 3 && code.compare(w - 3, 3, "for") == 0) break;
+        return std::string::npos;
+      }
+      --depth;
+    } else if (c == '{') {
+      if (depth == 0) break;
+      --depth;
+    } else if (depth == 0 && c == ';') {
+      break;
+    }
+  }
+  return skip_space(code, p, comma);
+}
+
+/* `struct X { ... } name`: where the class's head begins, or npos. */
+size_t start_of_defining_declaration(const std::string &code, size_t at) {
+  size_t p = at;
+  while (p > 0 && (isspace((unsigned char)code[p - 1]) || code[p - 1] == '*' || code[p - 1] == '&')) --p;
+  if (p == 0 || code[p - 1] != '}') return std::string::npos;
+  int depth = 0;
+  for (; p > 0; --p) {
+    if (code[p - 1] == '}') ++depth;
+    if (code[p - 1] == '{' && --depth == 0) break;
+  }
+  if (p == 0) return std::string::npos;
+  const size_t brace = p - 1;
+  for (p = brace; p > 0 && code[p - 1] != ';' && code[p - 1] != '{' && code[p - 1] != '}'; --p) {}
+  p = skip_space(code, p, brace);
+  static const std::regex key("\\b(struct|class|union|enum)\\b");
+  return std::regex_search(code.begin() + p, code.begin() + brace, key) ? p : std::string::npos;
+}
+
 size_t start_of_declaration(const std::string &code, size_t at, bool in_list) {
+  if (in_list) {
+    const size_t defining = start_of_defining_declaration(code, at);
+    if (defining != std::string::npos) return defining;
+  }
   int depth = 0;
   size_t p = at;
   for (; p > 0; --p) {
@@ -302,7 +372,11 @@ size_t start_of_declaration(const std::string &code, size_t at, bool in_list) {
     } else if (c == '(' || c == '[' || (in_list && c == '<')) {
       if (depth == 0) break;
       --depth;
-    } else if (depth == 0 && (c == ';' || c == '{' || c == '}' || (in_list && c == ','))) {
+    } else if (depth == 0 && in_list && c == ',') {
+      const size_t list = start_of_list(code, p - 1);
+      if (list != std::string::npos) return list;
+      break;
+    } else if (depth == 0 && (c == ';' || c == '{' || c == '}')) {
       break;
     } else if (depth == 0 && c == ':' && !(p > 1 && code[p - 2] == ':') && code[p] != ':') {
       break;
@@ -336,22 +410,125 @@ void qualify_as_written(const std::string &head, Diagnostic &d) {
   }
 }
 
+/* Takes the bridge's list of a type's using-declared names off the message,
+   and says whether the declaration's type is written as one of them. */
+bool written_through_using(const std::string &head, Diagnostic &d) {
+  const size_t mark = d.message.find('\x01');
+  if (mark == std::string::npos) return false;
+  const std::string names = d.message.substr(mark + 1);
+  d.message.erase(mark);
+  for (size_t b = 0, e; (e = names.find(',', b)) != std::string::npos; b = e + 1) {
+    const std::string name = names.substr(b, e - b);
+    int angles = 0;
+    for (size_t i = 0; i + name.size() <= head.size(); ++i) {
+      if (head[i] == '<') ++angles;
+      if (head[i] == '>') --angles;
+      if (angles != 0 || head.compare(i, name.size(), name) != 0) continue;
+      const char before = i > 0 ? head[i - 1] : ' ';
+      const char after = i + name.size() < head.size() ? head[i + name.size()] : ' ';
+      if (!isalnum((unsigned char)before) && before != '_' && !isalnum((unsigned char)after) && after != '_' &&
+          after != '<' && after != ':') {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/* A type written `struct X`, or declared with X's body, is spelled so. */
+void elaborate_as_written(const std::string &head, Diagnostic &d) {
+  const size_t q = d.message.find(" of type '");
+  if (q == std::string::npos) return;
+  size_t b = q + 10;
+  if (d.message.compare(b, 6, "const ") == 0) b += 6;
+  size_t n = b;
+  while (n < d.message.size() && (isalnum((unsigned char)d.message[n]) || d.message[n] == '_')) ++n;
+  const std::string name = d.message.substr(b, n - b);
+  if (name.empty() || name == "struct" || name == "class" || name == "union" || name == "enum") return;
+  std::smatch m;
+  if (std::regex_search(head, m, std::regex("\\b(struct|class|union|enum)\\s+" + name + "\\b"))) {
+    d.message.insert(b, m.str(1) + " ");
+  }
+}
+
+/* What precedes `name` on its line of the definition of the macro used at
+   `at`: the type it declares there. */
+std::string head_in_macro(const std::string &code, size_t at, const std::string &name) {
+  size_t e = at;
+  while (e < code.size() && (isalnum((unsigned char)code[e]) || code[e] == '_')) ++e;
+  const std::regex define("#[ \\t]*define[ \\t]+" + code.substr(at, e - at) + "\\(");
+  std::smatch m;
+  if (!std::regex_search(code, m, define)) return "";
+  const std::regex declared("\\b" + name + "\\s*[=;({\\[]");
+  for (size_t b = static_cast<size_t>(m.position()); b < code.size();) {
+    size_t end = code.find('\n', b);
+    if (end == std::string::npos) end = code.size();
+    const std::string line = code.substr(b, end - b);
+    std::smatch found;
+    if (std::regex_search(line, found, declared)) return line.substr(0, static_cast<size_t>(found.position()));
+    if (line.find_last_not_of(" \t\r") == std::string::npos || line[line.find_last_not_of(" \t\r")] != '\\') break;
+    b = end + 1;
+  }
+  return "";
+}
+
+/* A class without a name is placed at its `struct`, not at what follows. */
+void point_at_keywords(const SourceBuffer &buf, const std::string &code, Diagnostic &d) {
+  const size_t u = d.message.find(" (unnamed at ");
+  if (u == std::string::npos) return;
+  const size_t end = d.message.find(')', u);
+  if (end == std::string::npos) return;
+  const size_t col_at = d.message.rfind(':', end);
+  const size_t line_at = d.message.rfind(':', col_at - 1);
+  if (col_at == std::string::npos || line_at == std::string::npos || line_at < u) return;
+  size_t p = buf.offset_of(std::stoul(d.message.substr(line_at + 1, col_at - line_at - 1)),
+                           std::stoul(d.message.substr(col_at + 1, end - col_at - 1)));
+  while (p > 0 && isspace((unsigned char)code[p - 1])) --p;
+  size_t b = p;
+  while (b > 0 && isalpha((unsigned char)code[b - 1])) --b;
+  const std::string word = code.substr(b, p - b);
+  if (word != "struct" && word != "union" && word != "class") return;
+  Diagnostic at;
+  move_to(buf.text, b, at);
+  d.message.replace(line_at + 1, end - line_at - 1, std::to_string(at.line) + ":" + std::to_string(at.col));
+}
+
 /* Filters and places the diagnostics of the file in `buf`, by its text. */
 void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDiag *> &sem_diags,
                  const CheckFilter &filter, std::vector<Diagnostic> &out_diags) {
   const std::string code = code_only(buf.text);
   for (const EdgSemanticDiag *one : sem_diags) {
     const EdgSemanticDiag &sd = *one;
-    if (!sd.check || !filter.is_enabled(sd.check)) continue;
+    if (!sd.check || !filter.is_enabled(std::string(sd.check, strcspn(sd.check, "!=")))) continue;
     Diagnostic d;
     d.file = buf.path;
     d.line = sd.line;
     d.col = sd.col;
     d.check = sd.check;
+    /* `check!alias`: the alias's options leave this one out; `check=alias`: only they report it. */
+    const size_t mark = d.check.find_first_of("!=");
+    if (mark != std::string::npos) {
+      static std::set<std::string> aliases; /* Diagnostic keeps a pointer to the name */
+      const char *name = aliases.insert(d.check.substr(mark + 1)).first->c_str();
+      (d.check[mark] == '!' ? d.not_alias : d.only_alias) = name;
+      d.check.resize(mark);
+    }
     d.message = sd.message ? sd.message : "";
     size_t at = buf.offset_of(sd.line, sd.col);
+    /* A parameter a macro writes is not at its name. */
+    if (d.check == "misc-unused-parameters" && sd.entity_name &&
+        buf.text.compare(at, strlen(sd.entity_name), sd.entity_name) != 0 &&
+        option_bool(d.check, "IgnoreMacroParameters", false)) {
+      continue;
+    }
     if (d.check == "cppcoreguidelines-pro-type-static-cast-downcast" &&
         buf.text.compare(at, 11, "static_cast") != 0) {
+      continue;
+    }
+    /* Likewise the token check's `modernize-use-auto`, at the variable's name. */
+    if (d.check == "modernize-use-auto") {
+      d.message = kWithdraw;
+      out_diags.push_back(d);
       continue;
     }
     /* Not a finding: the token check's one on an enum switch is withdrawn.  The
@@ -361,10 +538,52 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
       out_diags.push_back(d);
       continue;
     }
+    /* A `goto` written here has the token check's finding, withdrawn if it is
+       exempt.  clang takes one from a macro for a backward jump. */
+    if (d.check == "cppcoreguidelines-avoid-goto" && sd.entity_name) {
+      if (buf.text.compare(at, 4, "goto") != 0 && option_bool(d.check, "IgnoreMacros", false)) continue;
+      if (buf.text.compare(at, 4, "goto") == 0) {
+        if (strcmp(sd.entity_name, "exempt") != 0) continue;
+        d.message = kWithdraw;
+      }
+      out_diags.push_back(d);
+      continue;
+    }
     if (d.check == "bugprone-parent-virtual-call") {
       const size_t paren = buf.text.find('(', at);
       if (paren == std::string::npos || buf.text.substr(at, paren - at).find("::") == std::string::npos) {
         continue;
+      }
+      /* The message quotes the callee as written; the finding is at its
+         qualifier, past any `this->`. */
+      std::string written = buf.text.substr(at, paren - at);
+      while (!written.empty() && isspace((unsigned char)written.back())) written.pop_back();
+      const size_t q = d.message.find('\'');
+      const size_t e = q == std::string::npos ? q : d.message.find('\'', q + 1);
+      if (e != std::string::npos) d.message.replace(q + 1, e - q - 1, written);
+      const size_t arrow = written.find("->"), dot = written.find('.');
+      size_t skip = arrow != std::string::npos ? arrow + 2 : dot != std::string::npos ? dot + 1 : 0;
+      while (skip < written.size() && written[skip] == ' ') ++skip;
+      d.col += static_cast<uint32_t>(skip);
+    }
+    if (d.check == "bugprone-stringview-nullptr") {
+      size_t p = at;
+      while (p > 0 && buf.text[p - 1] == ' ') --p;
+      const size_t line = buf.text.rfind('\n', at);
+      const std::string before = buf.text.substr(line == std::string::npos ? 0 : line + 1,
+                                                 p - (line == std::string::npos ? 0 : line + 1));
+      const size_t cast = before.rfind("static_cast<");
+      if (d.message.compare(0, 12, "constructing") == 0 && cast != std::string::npos &&
+          before.size() >= 2 && before.compare(before.size() - 2, 2, ">(") == 0) {
+        d.message = "casting to basic_string_view from null is undefined; replace with the empty string";
+      } else if (p > 1 && buf.text[p - 1] == '{') {
+        /* A braced argument or returned value starts at its brace. */
+        size_t q = p - 1;
+        while (q > 0 && buf.text[q - 1] == ' ') --q;
+        if ((q > 0 && (buf.text[q - 1] == '(' || buf.text[q - 1] == ',')) ||
+            (q >= 6 && buf.text.compare(q - 6, 6, "return") == 0)) {
+          d.col -= static_cast<uint32_t>(at - (p - 1));
+        }
       }
     }
     /* Reported at the variable's name: move to where its declaration starts. */
@@ -375,7 +594,8 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
       while (s < at && isspace((unsigned char)buf.text[s])) ++s;
       d.col -= static_cast<uint32_t>(at - s);
     }
-    if (d.check == "readability-implicit-bool-conversion" && sd.entity_name && sd.entity_name[0] == '(') {
+    if (d.check == "readability-implicit-bool-conversion" && sd.entity_name && sd.entity_name[0] == '(' &&
+        buf.text[at] != '(') {
       size_t p = at;
       while (p > 0 && isspace((unsigned char)buf.text[p - 1])) --p;
       if (p > 0 && buf.text[p - 1] == '(') {
@@ -392,11 +612,6 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
           (!word.empty() && std::regex_search(buf.text, std::regex("#[ \\t]*define[ \\t]+" + word + "\\b")))) {
         continue;
       }
-    }
-    if (d.check == "readability-math-missing-parentheses") {
-      size_t p = at;
-      while (p > 0 && isspace((unsigned char)buf.text[p - 1])) --p;
-      if (p > 0 && buf.text[p - 1] == '(') continue;
     }
     if (d.check == "modernize-use-trailing-return-type" && buf.text[at] == '[') {
       const size_t body = code.find('{', at);
@@ -455,7 +670,7 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
       continue;
     }
     /* What a system macro such as WIFEXITED expands to is not reported. */
-    if (d.check == "hicpp-signed-bitwise" &&
+    if ((d.check == "hicpp-signed-bitwise" || d.check == "bugprone-signed-bitwise") &&
         std::regex_search(code.substr(at, 40), std::regex("^[A-Z][A-Z_0-9]{2,}\\s*\\("))) {
       continue;
     }
@@ -465,24 +680,53 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
          d.check == "modernize-use-override") && at >= 2 && code.compare(at - 2, 2, "::") == 0) {
       continue;
     }
+    /* A written `virtual` gives way to the specifier. */
+    if (d.check == "modernize-use-override") {
+      const size_t s = start_of_declaration(code, at, false);
+      static const std::regex word("\\bvirtual\\b");
+      const size_t said = d.message.find("annotate this function with ");
+      if (said != std::string::npos && at > s && std::regex_search(code.substr(s, at - s), word)) {
+        d.message = "prefer using " + d.message.substr(said + 28) + " instead of 'virtual'";
+      }
+    }
     if (d.check == "misc-const-correctness") {
-      const size_t s = start_of_declaration(code, at, true);
+      /* One a macro declares is placed at the macro's name, which is where
+         clang-tidy reports it: what precedes it may be another invocation. */
+      const bool from_macro = sd.entity_name && code.compare(at, strlen(sd.entity_name), sd.entity_name) != 0;
+      const size_t s = from_macro ? at : start_of_declaration(code, at, true);
       if (d.message.compare(0, 8, "pointee ") == 0) {
         /* Not for `T p[]`, nor for `auto p`, which spells no pointer. */
         const size_t after = code.find_first_not_of(" \t\r\n", at + strlen(sd.entity_name));
-        const std::string head = code.substr(s, at - s);
+        const std::string head =
+          from_macro ? head_in_macro(buf.text, at, sd.entity_name) : code.substr(s, at - s);
         if ((after != std::string::npos && code[after] == '[') ||
             (head.find('*') == std::string::npos && std::regex_search(head, std::regex("\\bauto\\b")))) {
           continue;
         }
       }
+      const std::string head =
+          from_macro ? head_in_macro(buf.text, at, sd.entity_name) : code.substr(s, at - s);
+      /* A forwarding reference is left alone. */
+      static const std::regex forwarding("\\bauto\\s*&&");
+      if (written_through_using(head, d) || std::regex_search(head, forwarding)) continue;
       qualify_as_written(buf.text.substr(s, at - s), d);
+      elaborate_as_written(head, d);
+      point_at_keywords(buf, code, d);
       move_to(buf.text, s, d);
       /* One per declaration. */
       if (!out_diags.empty() && out_diags.back().file == d.file && out_diags.back().check == d.check &&
           out_diags.back().line == d.line &&
-          out_diags.back().col == d.col) {
+          out_diags.back().col == d.col && out_diags.back().message == d.message) {
         continue;
+      }
+    }
+    /* IgnoreMacros: a class a macro writes does not have its name here. */
+    if (d.check == "cppcoreguidelines-special-member-functions" && sd.entity_name &&
+        buf.text.compare(at, strlen(sd.entity_name), sd.entity_name) != 0 &&
+        option_bool(d.check, "IgnoreMacros", true)) {
+      const size_t word = buf.text.find_first_not_of(" \t", at);
+      if (word == std::string::npos || buf.text.compare(word, 6, "class ") != 0) {
+        if (buf.text.compare(word, 7, "struct ") != 0) continue;
       }
     }
     if (d.check == "bugprone-easily-swappable-parameters") {
@@ -549,7 +793,9 @@ bool any_semantic_check(const CheckFilter &filter) {
     if (ci.tier == 2 && filter.is_enabled(ci.name)) return true;
   }
   /* Token checks whose remaining cases need types. */
-  return filter.is_enabled("readability-implicit-bool-conversion");
+  return filter.is_enabled("readability-implicit-bool-conversion") || filter.is_enabled("modernize-use-auto") ||
+         filter.is_enabled("modernize-replace-auto-ptr") ||
+         filter.is_enabled("cppcoreguidelines-avoid-goto") || filter.is_enabled("cert-flp30-c");
 }
 
 bool run_tier2_checks(const SourceBuffer &buf,
@@ -561,7 +807,7 @@ bool run_tier2_checks(const SourceBuffer &buf,
                       const std::vector<std::string> &headers,
                       std::vector<Diagnostic> &out_diags,
                       std::vector<std::string> &crashed) {
-  if (!any_semantic_check(filter)) return true;
+  if (!any_semantic_check(filter) && !filter.is_enabled("misc-include-cleaner")) return true;
 
   /* Check if user specified -std= */
   std::string std_flag;
@@ -602,6 +848,8 @@ bool run_tier2_checks(const SourceBuffer &buf,
     args.push_back(std_flag.empty() ? "--c++23" : std_flag);
     args.push_back("--g++");
     args.push_back("-tused");
+    /* clang's template depth: EDG's 64 stops a std::tie of many values. */
+    args.push_back("--pending_instantiations=1024");
   } else {
     args.push_back("--c");
     args.push_back(std_flag.empty() ? "--c23" : std_flag);

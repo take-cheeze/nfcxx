@@ -176,6 +176,50 @@ backend would have the same result. A faithful `long double` and a 128-bit integ
 
 Not seen with either library: anything in `scripts/weak-symbols.rb` or the driver.
 
+## scept:re: fifth check (C++23 consteval)
+
+[scept:re](https://github.com/joedzado/sceptre) (MIT, one header, C++23) compiles a regular expression given as a
+class-type template argument (`sceptre::match<R"(\d{4}-\d{2})">(s)`) in one `consteval` pass: a parser, a Thompson
+program, a byte-class DFA and prefilter tables end up as `static constexpr` data, and one shared engine runs them,
+with 16-byte GNU vectors (`vector_size(16)`) for the prefilters. Pinned to commit `0307f236` (main of 2026-12-28; the
+project has no tags yet). `tests/realworld/run_sceptre.sh` fetches it into `build/realworld/sceptre`, builds the
+project's own `tests/test.cpp` with `-std=c++23` on the gcc backend and on Path B, and wants its one line of output
+and exit 0. A Path B build that fell back to the gcc backend fails the script. It takes about 7 seconds.
+
+- **Result**: ok on both backends. The front end's constant evaluation needed nothing: every table was right, and the
+  five `static_assert`s on the compiled metadata hold.
+- **The one fix** was in the lowering (`3rd/edg`, `lower_il.c`, `prelower_class_in_aggregate`). The value of a
+  class-type template argument is shared by the argument lists of the templates instantiated with it. With
+  `Compiled<Pat>` and `match<Pat>`, whose return type is `MatchResult<Compiled<Pat>::kCaps>`, the aggregate under the
+  argument was met twice, and the second visit failed an assertion ("internal error: assertion failed at lower_il.c").
+  A constant that is already pre-lowered is now left alone. `tests/cases/class_nttp_shared_constant.cpp` is the
+  reduced case.
+- **No host reference**: `g++` 13 refuses the header (`'this' is not a constant expression` in a lambda of
+  `Compiler::parse_class`), so the script compares nothing with the host compiler. clang 18 builds it.
+- **Warnings**: the front end prints "dynamic initialization in unreachable code" for the `slots` array after an
+  `if constexpr` chain that returned, once for each pattern, and "support for trigraphs is disabled" for a `??)`
+  inside a raw string literal. Both are noise; neither is fixed.
+- **Speed** (measured 2026-12-29, the project's `benchmarks/bench.cpp` without CTRE, `-O2`, 30 patterns on 5460
+  bytes, the best of 30 runs in turn): clang 18 12.6 us an iteration, the gcc backend 24.8 us, Path B 14.3 us. Path B
+  took 318 us at first: callgrind put 80 % of its instructions in the prefilter scanners (`find_lit_simd`,
+  `find_triples_simd`, `find_byte_simd`) and the `__nfcxx_vh_*` helpers they called, one call through memory for each
+  GNU vector operation. `tools/pathb-cg` now makes the plain operations SSE2 instructions on vectors in registers
+  (`pathb-vectors.md`, "Plain operations as instructions"), which gave 20.5 us. The rest came from profiles against
+  clang's build, one cause at a time: a vector that is passed by value was stored as two words and read as one (a load
+  that waits for both stores), `__builtin_ctzll` was a population count of 20 instructions (now `bsf`), "any byte set"
+  was two `movq` and an `or` (now `pmovmskb`), and the assignment of a capture, 17 bytes, was a call of `memcpy`.
+  1.85 billion instructions for the run became 0.46 billion; clang's build takes 0.37 billion. In the scanners Path B
+  is level with clang. What is left is spread over the matchers: clang inlines `find_byte_simd`, `try_match_at` and
+  `fill_result` into each `search<Pattern>`, and Path B's inliner refuses them for their size (`--max-callee`; a
+  larger `--max-growth` changes nothing); a tier between 40 and 150 nodes that inlined `simd_splat` and
+  `simd_first_match` gained 1 % and was not kept. A second round on a faster machine (clang 10.5 us, the gcc backend
+  21.0 us) took Path B from 12.0 us to 11.8 us: a result that is returned through two copies is copied once
+  (`forward_copies`), and the matchers' `a || (b && c)` tests, which were a `setcc`, a `movzbl` and a `test` for each
+  part, are compare-and-jump (`merge_blocks`, and jump threading through a comparison; `pathb-cg.md`). Timed one
+  pattern at a time, Path B is ahead of clang on 5 of the 30 and within 10 % on 12 more; the widest gaps (about 25 %)
+  are the patterns that run the Pike VM, where the loop of `pike_exec` reloads several values from the stack that
+  clang keeps in registers.
+
 ## C inputs and Lua 5.4
 
 `nfcxx` now takes `.c` inputs (alone or mixed with `.cpp`). A `.c` file skips EDG: with the QBE backend it

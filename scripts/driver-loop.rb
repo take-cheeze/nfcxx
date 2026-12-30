@@ -356,6 +356,7 @@ def pathb_option(state, arg)
     state.pbisa << arg
     state.pbf.delete("--avx2")
     state.pbf.delete("--avx512")
+    state.pbf.delete("--zmm")
     state.pbf.concat(PathbOptions.machine_flags(state.pbisa))
     return false unless arg.start_with?("-mprefer") || matches_any?(arg, PATHB_NO_EFFECT)
   elsif PATHB_PBF_FLAGS.include?(arg) || PATHB_TRIVIAL.include?(arg)

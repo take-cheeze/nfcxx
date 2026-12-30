@@ -116,6 +116,8 @@ void std_numbers(const TokenPass &pass) {
     return i;
   };
   const auto value_is = [&](size_t i, double v) {
+    if (i < n && t[i].is_id("M_PI")) return v == 3.141592653589793238;
+    if (i < n && t[i].is_id("M_E")) return v == 2.718281828459045235;
     if (i >= n || t[i].kind != EDG_TOK_NUMBER) return false;
     char *end = nullptr;
     const double x = strtod(t[i].text.c_str(), &end);
@@ -132,8 +134,14 @@ void std_numbers(const TokenPass &pass) {
       if (k.text == "log" && value_is(i + 2, 2)) name = "ln2";
       if (k.text == "log" && value_is(i + 2, 10)) name = "ln10";
       if (k.text == "exp" && value_is(i + 2, 1)) name = "e";
-      if (!name) continue;
+      if (k.text == "log2" && value_is(i + 2, 2.718281828459045235)) name = "log2e";
+      const bool root_pi = k.text == "sqrt" && value_is(i + 2, 3.141592653589793238);
+      if (!name && !root_pi) continue;
       size_t s = start(i);
+      if (root_pi) {
+        if (!(s >= 2 && t[s - 1].text == "/" && value_is(s - 2, 1))) continue;
+        name = "inv_sqrtpi", s -= 2;
+      }
       if (name == std::string("sqrt3") && s >= 2 && t[s - 1].text == "/" && value_is(s - 2, 1)) {
         name = "inv_sqrt3", s -= 2;
       }
@@ -255,6 +263,21 @@ void starts_ends_with(const TokenPass &pass) {
     bool hit = false;
     if (m == "find") {
       hit = (args.size() == 1 || (args.size() == 2 && text(args[1]) == "0")) && (zero_after || zero_before);
+    } else if (m == "rfind" && args.size() == 1 && close + 2 < n && t[close + 1].text == "==" ) {
+      /* against the size of the string less that of the needle */
+      std::string rest;
+      for (size_t k = close + 2; k < n && t[k].kind != EDG_TOK_SEMI && !(t[k].kind == EDG_TOK_RPAREN &&
+           (rest.empty() || rest.back() != '(')); ++k) {
+        rest += t[k].text;
+      }
+      const size_t minus = rest.find(".size()-");
+      const Tok &w = t[args[0].first];
+      if (minus != std::string::npos) {
+        const std::string tail = rest.substr(minus + 8);
+        hit = (w.kind == EDG_TOK_STRING && tail == std::to_string(w.text.size() - 2)) ||
+              tail == text(args[0]) + ".size()" || tail == text(args[0]) + ".length()";
+      }
+      with = "ends_with";
     } else if (m == "rfind") {
       hit = args.size() == 2 && text(args[1]) == "0" && (zero_after || zero_before);
     } else if (m == "compare" && args.size() == 3 && (zero_after || zero_before)) {
@@ -291,7 +314,7 @@ void transparent_functors(const TokenPass &pass) {
     else if (kind == EDG_TOK_GT_GT && angle > 0) angle = angle > 2 ? angle - 2 : 0;
     else if (kind == EDG_TOK_SEMI || kind == EDG_TOK_LBRACE || kind == EDG_TOK_RBRACE) angle = 0;
     if (!functors.count(t[i].text) || i < 2 || t[i - 1].kind != EDG_TOK_COLON_COLON || !t[i - 2].is_id("std") ||
-        i + 3 >= n || t[i + 1].kind != EDG_TOK_LT || t[i + 2].kind == EDG_TOK_GT) {
+        i + 3 >= n || t[i + 1].kind != EDG_TOK_LT || t[i + 2].kind == EDG_TOK_GT || t[i + 2].kind == EDG_TOK_GT_GT) {
       continue;
     }
     size_t k = i + 2;
@@ -305,10 +328,21 @@ void transparent_functors(const TokenPass &pass) {
     }
     if (pointer || k >= n) continue;
     /* a template argument, or a temporary: `std::plus<int>()` */
-    const bool temporary = t[k].kind == EDG_TOK_LPAREN || t[k].kind == EDG_TOK_LBRACE;
+    const bool temporary = t[k].kind == EDG_TOK_LPAREN;
     const bool base = i >= 3 && (t[i - 3].kind == EDG_TOK_COLON || t[i - 3].is_id("public"));
     /* a variable that the default constructor builds is reported at its name */
-    if (angle == 0 && k + 1 < n && is_word(t[k]) && t[k + 1].kind == EDG_TOK_SEMI &&
+    bool member = false;
+    for (size_t b = i, depth = 0; b-- > 0 && angle == 0;) {
+      if (t[b].kind == EDG_TOK_RBRACE) ++depth;
+      if (t[b].kind != EDG_TOK_LBRACE) continue;
+      if (depth > 0) { --depth; continue; }
+      for (size_t h = b; h-- > 0 && t[h].kind != EDG_TOK_SEMI && t[h].kind != EDG_TOK_RBRACE &&
+                         t[h].kind != EDG_TOK_LBRACE && t[h].kind != EDG_TOK_RPAREN;) {
+        member = member || t[h].is_id("struct") || t[h].is_id("class");
+      }
+      break;
+    }
+    if (!member && angle == 0 && k + 1 < n && is_word(t[k]) && t[k + 1].kind == EDG_TOK_SEMI &&
         (i < 3 || (!t[i - 3].is_id("typedef") && !t[i - 3].is_id("using")))) {
       pass.report(t[k], "modernize-use-transparent-functors", "prefer transparent functors '" + t[i].text + "<>'");
       continue;
@@ -749,7 +783,9 @@ void string_cstr(const TokenPass &pass, const Decls &decls) {
     } else if (is_equality(b) || b.kind == EDG_TOK_PLUS || b.kind == EDG_TOK_LT) {
       hit = from >= 2 && stringy(t[from - 2].text, 0);
     } else if (is_equality(t[to + 1]) || next == EDG_TOK_PLUS) {
-      hit = to + 2 < n && stringy(t[to + 2].text, 0);
+      /* `s.data() + s.size()` adds to a pointer: the string is not the operand. */
+      const int after = to + 3 < n ? t[to + 3].kind : EDG_TOK_SEMI;
+      hit = to + 2 < n && stringy(t[to + 2].text, 0) && after != EDG_TOK_DOT && after != EDG_TOK_LBRACKET;
     } else if (b.kind == EDG_TOK_LPAREN || b.kind == EDG_TOK_COMMA) {
       size_t p = from - 1, arg = 0;
       int depth = 0;
@@ -893,7 +929,7 @@ void redundant_casting(const TokenPass &pass, const Decls &decls) {
 
 /* ---- readability-qualified-auto ---- */
 void qualified_auto(const TokenPass &pass, const Decls &decls) {
-  if (!pass.is_cpp) return;
+  if (!pass.is_cpp || edg_tidy_semantic_run) return; /* ext/expr.inc has the types */
   const char *check = pass.filter.is_enabled("readability-qualified-auto") ? "readability-qualified-auto" : nullptr;
   if (!check && pass.filter.is_enabled("llvm-qualified-auto")) check = "readability-qualified-auto";
   if (!check) return;
@@ -942,6 +978,19 @@ void qualified_auto(const TokenPass &pass, const Decls &decls) {
       }
     }
     if (!pointer) continue;
+    /* A declaration of several names is left alone. */
+    bool more = false;
+    int depth = 0;
+    for (size_t j = v; j < n && !(depth == 0 && t[j].kind == EDG_TOK_SEMI); ++j) {
+      if (t[j].kind == EDG_TOK_LPAREN || t[j].kind == EDG_TOK_LBRACE || t[j].kind == EDG_TOK_LBRACKET) ++depth;
+      else if (t[j].kind == EDG_TOK_RPAREN || t[j].kind == EDG_TOK_RBRACE || t[j].kind == EDG_TOK_RBRACKET) {
+        if (--depth < 0) break;
+      } else if (depth == 0 && t[j].kind == EDG_TOK_COMMA) {
+        more = true;
+        break;
+      }
+    }
+    if (more) continue;
     const bool top = constant || east;
     const std::string was = std::string(top ? "const " : "") + "auto " + t[k].text;
     const std::string now = std::string(pointee_const ? "const " : "") + "auto *" + (top ? "const " : "") + t[k].text;
@@ -978,15 +1027,17 @@ void make_smart(const TokenPass &pass, const Decls &decls) {
     if (open + 2 >= n || !t[open + 1].is_id("new")) return false;
     const size_t close = find_matching(t, open);
     if (close == std::string::npos) return false;
+    /* `new int` leaves the value unset, which the factories do not. */
+    static const std::unordered_set<std::string> builtins = {"int",  "char",   "short", "long",     "float", "double",
+                                                             "bool", "unsigned", "signed", "size_t", "wchar_t"};
+    size_t last = open + 2;
+    while (last + 1 < close && (builtins.count(t[last].text) || t[last].kind == EDG_TOK_COLON_COLON)) ++last;
+    if (last + 1 == close && builtins.count(t[last].text)) return false;
     int depth = 0;
     for (size_t k = open + 2; k < close; ++k) {
       if (t[k].kind == EDG_TOK_LPAREN || t[k].kind == EDG_TOK_LBRACE || t[k].kind == EDG_TOK_LBRACKET) ++depth;
       if (t[k].kind == EDG_TOK_RPAREN || t[k].kind == EDG_TOK_RBRACE || t[k].kind == EDG_TOK_RBRACKET) --depth;
       if (depth == 0 && (t[k].kind == EDG_TOK_COMMA || t[k].kind == EDG_TOK_LBRACKET)) return false;
-      /* make_* cannot brace-initialize an aggregate */
-      if (edg_tidy_cxx_year != 0 && edg_tidy_cxx_year < 2020 && t[k].kind == EDG_TOK_LBRACE && aggregates.count(t[k - 1].text) && !constructed.count(t[k - 1].text)) {
-        return false;
-      }
     }
     return true;
   };
@@ -1044,9 +1095,12 @@ void more_nullptr(const TokenPass &pass, const Decls &decls) {
     if (!null(i)) continue;
     const Tok &b = t[i - 1];
     if (b.kind == EDG_TOK_LPAREN && i >= 2) {
-      if (is_word(t[i - 2]) && pointer(t[i - 2].text)) report(i); /* `m(0)` */
+      /* `m(0)`; a call of a member or of a qualified function is none. */
+      const bool qualified = i >= 3 && (t[i - 3].kind == EDG_TOK_DOT || t[i - 3].kind == EDG_TOK_ARROW ||
+                                        t[i - 3].kind == EDG_TOK_COLON_COLON);
+      if (is_word(t[i - 2]) && !qualified && pointer(t[i - 2].text)) report(i);
       const auto f = decls.params.find(t[i - 2].text);
-      if (f != decls.params.end() && !f->second.empty() && f->second[0].back() == '*') report(i);
+      if (!qualified && f != decls.params.end() && !f->second.empty() && f->second[0].back() == '*') report(i);
     } else if (b.kind == EDG_TOK_RPAREN && i >= 3 && t[i - 2].kind == EDG_TOK_STAR) {
       report(i); /* `(char *)0` */
     } else if (b.kind == EDG_TOK_ASSIGN && i >= 4) {
@@ -1060,7 +1114,7 @@ void more_nullptr(const TokenPass &pass, const Decls &decls) {
       }
       if (declared || (t[i - 3].kind == EDG_TOK_STAR && is_word(t[i - 2]) &&
                        (t[i - 4].kind == EDG_TOK_COLON_COLON || t[i - 4].kind == EDG_TOK_LPAREN ||
-                        t[i - 4].kind == EDG_TOK_COMMA || is_word(t[i - 4])))) {
+                        t[i - 4].kind == EDG_TOK_COMMA || (is_word(t[i - 4]) && !t[i - 4].is_id("return"))))) {
         report(i);
       }
     } else if (b.kind == EDG_TOK_LBRACE || b.kind == EDG_TOK_COMMA) {
@@ -1264,9 +1318,16 @@ void simplify_boolean(const TokenPass &pass) {
     if (close == std::string::npos || close + 1 >= n) continue;
     const Branch then = branch(close + 1);
     if (!then.at) continue;
+    /* The fall-through return pairs only with an `if` that is a statement of a
+       block, and not with the last of a chain of them. */
+    const int before = t[i - 1].kind;
+    const bool in_block = before == EDG_TOK_SEMI || before == EDG_TOK_LBRACE || before == EDG_TOK_RBRACE ||
+                          before == EDG_TOK_COLON;
+    const bool chained = before == EDG_TOK_SEMI && i >= 4 && literal(i - 2) && t[i - 3].is_id("return") &&
+                         t[i - 4].kind == EDG_TOK_RPAREN;
     Branch other;
     if (then.end + 1 < n && t[then.end + 1].is_id("else")) other = branch(then.end + 2);
-    else if (then.target == "return") other = branch(then.end + 1); /* `if (x) return true; return false;` */
+    else if (then.target == "return" && in_block && !chained) other = branch(then.end + 1); /* `if (x) return true; return false;` */
     if (!other.at || other.target != then.target || t[other.at].text == t[then.at].text) continue;
     report(then.at, then.target == "return" ? "in conditional return statement" : "in conditional assignment");
   }

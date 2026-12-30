@@ -222,7 +222,8 @@ def parse_graph(text):
 
 def link(text, pads):
     """The filters of a graph in an order in which they can run: [(name, arguments, inputs, outputs)], and the name of the
-    result. The names are of the links; None is the video. pads: (name, arguments) -> (number of inputs, of outputs)."""
+    result. The names are of the links; None is the video of the first input, "#1" that of the second, and so on.
+    pads: (name, arguments) -> (number of inputs, of outputs)."""
     steps, count = [], 0
     for chain in parse_graph(text):
         free = None  # what the filter before left without labels
@@ -241,17 +242,23 @@ def link(text, pads):
             free = outs[len(out):]
             steps.append([name, args, ins, outs])
     made = [o for s in steps for o in s[3]]
-    if any(i is None for s in steps for i in s[2]) and sum(i not in made for s in steps for i in s[2]) > 1:
-        raise ValueError(f"the graph '{text}' has an input without a label")
+    outside = [(s[2], j) for s in steps for j, i in enumerate(s[2]) if i not in made]
+    if len(outside) > 1 and any(ins[j] is None for ins, j in outside):
+        # without any label they are the videos of the inputs, one after the other, as ffmpeg hands them out
+        if not all(ins[j] is None for ins, j in outside) or len(outside) > 3:
+            raise ValueError(f"the graph '{text}' has an input without a label")
+        for k, (ins, j) in enumerate(outside[1:], 1):
+            ins[j] = f"{k}:v"
     for s in steps:
-        s[2] = [None if i not in made and (i is None or re.fullmatch(r"in|0(:v(:0)?)?", i)) else i for i in s[2]]
-    read = [i for s in steps for i in s[2] if i is not None]
+        s[2] = [i if i in made else _video(i) for i in s[2]]
+    read = [i for s in steps for i in s[2] if i is not None and not str(i).startswith("#")]
     ends = [o for o in made if o not in read]
     if len(set(made)) != len(made) or len(set(read)) != len(read) or set(read) - set(made) or len(ends) != 1:
         raise ValueError(f"the graph '{text}' does not go from the video to one result")
-    if sum(i is None for s in steps for i in s[2]) == 0:
-        raise ValueError(f"the graph '{text}' does not read the video")
-    done, order = {None}, []
+    sources = {i for s in steps for i in s[2] if i is None or str(i).startswith("#")}
+    if None not in sources and (sources or all(s[2] for s in steps)):
+        raise ValueError(f"the graph '{text}' does not read the first video")
+    done, order = set(sources), []
     while steps:
         ready = next((s for s in steps if done.issuperset(s[2])), None)
         if ready is None:
@@ -260,6 +267,14 @@ def link(text, pads):
         done.update(ready[3])
         order.append(tuple(ready))
     return order, ends[0]
+
+
+def _video(label):
+    """The name of a link that nothing in the graph makes: a video of an input file, else the label as it is."""
+    if label is None or re.fullmatch(r"in|0(:v(:0)?)?", label):
+        return None
+    m = re.fullmatch(r"([1-3])(:v(:0)?)?", label)
+    return f"#{m[1]}" if m else label
 
 
 def options(name, args, order, constants=None):

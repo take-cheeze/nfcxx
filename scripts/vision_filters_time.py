@@ -474,6 +474,351 @@ def _framerate(g, planes, a):
     return [g.above(np.float64(a["scene"]), score, mixed, y if a["factor"] > 64 else x)]
 
 
+def _minterpolate(g, planes, a):
+    """vf_minterpolate.c, mi_mode=blend: this plane of two frames, mixed by alpha / 1024. With the detection of changes of
+    scene: also the luma of the frame before them and of the two. The score is the mean difference of the two, in percent, or
+    how far it is from that mean of the two before, if that is less; in double, rounded to float. Where it is the threshold or
+    more, the nearer of the two frames is taken."""
+    x, y = planes[:2]
+    mixed = g.shr(g.sum([(x, 1024 - a["alpha"]), (y, a["alpha"])], 512), 10)
+    if len(planes) == 2:
+        return [mixed]
+    h, w = planes[2].size
+
+    def mafd(u, v):
+        sad = g.pick(g.pick(g.cumsum(g.cumsum(_distance(g, u, v), 3), 2), 2, [h - 1]), 3, [w - 1])
+        return g.real(sad, np.float64) * np.float64(100) / np.float64(w * h) / np.float64(256)
+
+    before, now = mafd(*planes[2:4]), mafd(*planes[3:5])
+    score = now.min((now - before).max(before - now)).to(np.float32).to(np.float64)
+    score = g.pick(g.pick(score, 2, [0] * x.h), 3, [0] * x.w)
+    return [g.above(np.float64(a["threshold"]), score, mixed, y if a["alpha"] > 512 else x)]
+
+
+def _fieldmatch(g, planes, a):
+    """vf_fieldmatch.c, combmatch=none: the planes of the frame before, this one and the next. The field `field` is this
+    frame's; the other one is kept or taken from the frame before (other: from the next), whichever fits worse does not get it.
+    What decides are sums over the pixels that differ between the two, with its thresholds, in float."""
+    prev, cur, after = planes[:3], planes[3:6], planes[6:]
+    field, other = a["field"], after if a["other"] else prev
+    base = 2 - field
+    totals = [None] * 6  # pc, pm, pml, nc, nm, nml
+
+    def bit(x, over):
+        return g.where("Greater", x, over, g.flat(x.h, x.w, 1), 0)
+
+    def shifted(v, k):
+        """The columns that are k further right, the edge ones again where there are none (they are not looked at)."""
+        return g.pick(v, 3, [min(max(x + k, 0), v.w - 1) for x in range(v.w)])
+
+    def inside(v, k):
+        """A mask that is 1 where the column k further right is one."""
+        return g.mul(v, g.cols(np.array([int(0 <= x + k < v.w) for x in range(v.w)]), v.h))
+
+    for p in range(a["planes"]):
+        h, w = cur[p].size
+        ys = range(2, h - 2, 2)
+        n = len(ys)
+        if not n:
+            continue
+        hsub = a["shifts"][2 * p]
+        start = base if field != 1 else base + 2  # the field rows of the differences that the map is made of
+        rows = [start - 2 + 2 * i for i in range(h // 2)]
+        d = _distance(g, g.pick(cur[p], 2, rows), g.pick(other[p], 2, rows))
+        # The rows of its differences are that far apart, which for the chroma is half a row of the luma: where a plane is
+        # wider, the end of a row is what the next one wrote there, its own start
+        apart_by = (a["width"] >> int(p > 0)) + 15 & -16
+        if w > apart_by:
+            below = g.pick(g.pick(d, 2, [min(i + 1, len(rows) - 1) for i in range(len(rows))]), 3, range(w - apart_by))
+            last = g.rows(np.array([int(i == len(rows) - 1) for i in range(len(rows))]), w - apart_by)
+            d = g.beside(g.pick(d, 3, range(apart_by)), g.where("Greater", last, 0, g.pick(d, 3, range(apart_by, w)), below))
+        # row i of the map looks at the rows i + 1 of d, one above and below, and two
+        at = lambda k: g.pick(d, 2, [min(max(i + 1 + k, 0), len(rows) - 1) for i in range(n)])
+        near = [at(-1), at(0), at(1)]
+        mid = near[1]
+        three, strong = [bit(v, 3) for v in near], [bit(v, 19) for v in near]
+
+        def around(masks):
+            col = g.add(g.add(masks[0], masks[1]), masks[2])
+            return g.sum([(col, 1), (shifted(col, -1), 1), (shifted(col, 1), 1)])
+
+        first = g.mul(bit(mid, 3), bit(around(three), 1))
+        count = around(strong)
+        wide = []
+        for k, mask in ((-2, g.rows(np.array([int(i != 0) for i in range(n)]), w)), (-1, None), (1, None),
+                        (2, g.rows(np.array([int(y != h - 4) for y in ys]), w))):
+            b = bit(at(k), 19)
+            if mask is not None:
+                b = g.mul(b, mask)
+            seen = b
+            for dx in (-4, -3, -2, -1, 1, 2, 3, 4):
+                seen = g.max(seen, inside(shifted(b, dx), dx))
+            wide.append(seen)
+        upper2, upper, lower, lower2 = wide
+        both = g.max(g.mul(upper, g.max(lower, upper2)), g.mul(lower, g.max(upper, lower2)))
+        # upper and lower of the 3x3 alone: where both are, the second bit is set at once
+        u3, l3 = (g.max(strong[i], g.max(shifted(strong[i], -1), shifted(strong[i], 1))) for i in (0, 2))
+        strongest = g.mul(g.mul(first, bit(mid, 19)), bit(count, 3))
+        second = g.mul(strongest, g.max(g.mul(u3, l3), both))
+        third = g.mul(g.mul(strongest, g.sub(g.flat(n, w, 1), g.max(g.mul(u3, l3), both))), bit(count, 5))
+        columns = np.array([int(1 <= x < w - 1) for x in range(w)])
+        maps = [g.mul(m, g.cols(columns, n)) for m in (first, second, third)]
+        # row j of the accumulation has the rows j and j + 1 of the map, whose row 0 is at `base` if the field is 0
+        zero = g.flat(1, w, 0)
+        ends = lambda m: g.stack(zero, m) if field == 1 else g.stack(m, zero)
+        any_of = [g.max(g.pick(v, 2, range(n)), g.pick(v, 2, range(1, n + 1))) for v in (ends(m) for m in maps)]
+        startx = 8 >> hsub if p else 8
+        y0, y1 = (v >> a["shifts"][2 * p + 1] if p else v for v in (a["y0"], a["y1"]))
+        area = np.outer([int(y0 == y1 or y < y0 or y > y1) for y in ys], [int(startx <= x < w - startx) for x in range(w)])
+        any_of = [g.mul(m, g.where("Greater", g.rows(area.any(1).astype(int), w), 0,
+                                   g.cols(area.any(0).astype(int), n), 0)) for m in any_of]
+
+        def row(src, first_row):
+            return g.pick(src, 2, [first_row + 2 * j for j in range(n)])
+
+        here = g.sum([(row(cur[p], base - 1), 1), (row(cur[p], base + 1), 4), (row(cur[p], base + 3), 1)])
+        for side, src in ((0, cur[p]), (3, other[p])):
+            far = _distance(g, g.mul(g.add(row(src, base), row(src, base + 2)), 3), here)
+            for k, (m, over) in enumerate(zip(any_of, (23, 42, 42))):
+                term = g.mul(g.where("Greater", far, over, far, 0), m)
+                per_row = g.pick(g.cumsum(term, 3), 3, [w - 1])
+                total = g.long(g.pick(g.cumsum(per_row, 2), 2, [n - 1]))
+                totals[side + k] = total if totals[side + k] is None else g.add(totals[side + k], total)
+    pc, pm, pml, nc, nm, nml = totals if totals[0] is not None else [g.long(g.flat(1, 1, 0))] * 6
+
+    # flags are images of one pixel that are 0 or 1: a product is "and", the greater of two is "or"
+    def over(x, y):
+        return g.where("Greater", x, y, 1, 0)
+
+    def atleast(x, v):
+        return over(x, v - 1)
+
+    def under(x, v):
+        return g.where("Greater", x, v - 1, 0, 1)
+
+    weak = g.mul(g.mul(under(pm, 500), under(nm, 500)), g.mul(g.max(atleast(pml, 500), atleast(nml, 500)),
+                                                              over(g.max(pml, nml), g.mul(g.min(pml, nml), 3))))
+    pm, nm = g.where("Greater", weak, 0, pml, pm), g.where("Greater", weak, 0, nml, nm)
+    norm1, norm2, mtn1, mtn2 = (g.long((g.real(v) / np.float32(6) + np.float32(0.5)).int()) for v in (pc, nc, pm, nm))
+    most, norms = g.max(mtn1, mtn2), g.max(norm1, norm2)
+
+    def ratio(x, y):
+        return g.real(x) / g.real(g.max(y, g.long(g.flat(1, 1, 1))))
+
+    c2, mr, c1 = ratio(most, g.min(mtn1, mtn2)), ratio(most, norms), ratio(norms, g.min(norm1, norm2))
+
+    def apart(k, j):
+        return g.max(over(g.mul(mtn2, j), g.mul(mtn1, k)), over(g.mul(mtn1, j), g.mul(mtn2, k)))
+
+    def either(v):
+        return g.max(atleast(mtn1, v), atleast(mtn2, v))
+
+    moved = g.mul(either(500), apart(2, 1))
+    for v, k, j in ((1000, 3, 2), (2000, 5, 4)):
+        moved = g.max(moved, g.mul(either(v), apart(k, j)))
+    moved = g.max(moved, g.mul(either(4000), g.above(c2, c1, 1, 0)))
+    small = g.above(mr.to(np.float64), np.float64(0.005), 1, 0)
+    moved = g.max(moved, g.mul(g.mul(small, atleast(most, 151)), apart(2, 1)))
+    weave = g.where("Greater", moved, 0, over(mtn1, mtn2), over(norm1, norm2))
+    out = []
+    for p, v in enumerate(cur):
+        # the woven frame: the rows of the parity `field` from the other frame, the others from this one
+        mine = g.rows(np.array([int(y % 2 == field) for y in range(v.h)]), v.w)
+        spread = g.pick(g.pick(weave, 2, [0] * v.h), 3, [0] * v.w)
+        out.append(g.clamp(g.where("Greater", g.mul(spread, mine), 0, other[p], v)))
+    return out
+
+
+def _cells(g, v, n, axis, skip):
+    """The sums along this axis of every skip-th pixel of each of the n-th parts of it, from the first of the part on."""
+    size = v.size[axis - 2]
+    ends = [size * k // n for k in range(n + 1)]
+    mask = np.zeros(size, int)
+    for a, b in zip(ends, ends[1:]):
+        mask[a:b:skip] = 1
+    if skip > 1:
+        v = g.mul(v, g.cols(mask, v.h) if axis == 3 else g.rows(mask, v.w))
+    sums = g.cumsum(v, axis)
+
+    def upto(places):
+        got = g.pick(sums, axis, [max(x - 1, 0) for x in places])
+        if all(places):
+            return got
+        some = [int(x > 0) for x in places]
+        return g.mul(got, g.cols(some, got.h) if axis == 3 else g.rows(some, got.w))
+    return g.sub(upto(ends[1:]), upto(ends[:-1])), [len(range(a, b, skip)) for a, b in zip(ends, ends[1:])]
+
+
+def _grid(g, v, skip):
+    """vf_photosensitivity.c: of each cell of 8x8 the mean of the pixels that it looks at, rounded down; 0 if there is none."""
+    sums, across = _cells(g, v, 8, 3, skip)
+    sums, down = _cells(g, sums, 8, 2, skip)
+    area = g.plane(np.maximum(np.outer(down, across), 1))
+    return g.over(g.clamp(sums, 0, sums.hi), area, 255)
+
+
+def _whole(g, v):
+    """The sum of an image, as one pixel."""
+    return g.pick(g.pick(g.cumsum(g.cumsum(v, 3), 2), 2, [v.h - 1]), 3, [v.w - 1])
+
+
+def _photosensitivity(g, planes, a):
+    """Three planes; the three that the last run made; how much the frame changed from the one before in each of the last
+    frames - 1 runs, the oldest first, as a low and a high byte; and whether there was a run. Those are answered again, behind
+    the result, which is also the last frame of the next run. The change is the sum of the differences of the cells of _grid. If
+    it and the changes before, weighted by their age, reach the threshold, the frame is blended into the last one only as far
+    as stays below it."""
+    new, last, (low, high, seen) = planes[:3], planes[3:6], planes[6:]
+    n, skip = a["frames"], a["skip"]
+    grids = [_grid(g, v, skip) for v in new]
+    old = [_grid(g, v, skip) for v in last]
+
+    def change(these):
+        total = None
+        for x, y in zip(these, old):
+            d = g.sub(x, y)
+            d = _whole(g, g.max(d, g.mul(d, -1)))
+            total = d if total is None else g.add(total, d)
+        return total
+
+    this = change(grids)
+    ages = g.cols(np.arange(1, n), 1)
+    parts = []
+    for byte in (low, high):
+        s = g.pick(g.cumsum(g.mul(byte, ages), 3), 3, [n - 2])
+        s.lo, s.hi = 0, min(s.hi, (191 if byte is high else 255) * n * (n - 1) // 2)
+        parts.append(s)
+    current = g.div(g.add(g.mul(parts[1], 256), parts[0]), n)
+    threshold = a["threshold"]
+    made, kept = new, this
+    if not a["bypass"]:
+        taken = g.where("Greater", g.add(current, this), threshold - 1, g.where("Greater", seen, 0, 0, 1), 1)
+        # (threshold - current) / this, of floats, times 256 and cut off; nothing if that is not above 0
+        over = g.add(g.mul(current, -1), threshold)
+        part = (g.real(over) / g.real(this).max(np.float32(1))).max(np.float32(0)).min(np.float32(1)) * np.float32(256)
+        mix = part.int()
+        mix.lo, mix.hi = 0, 256
+        mix = g.where("Greater", taken, 0, 256, mix)
+        h, w = new[0].size
+        by = g.pick(g.pick(mix, 2, [0] * h), 3, [0] * w)
+        made = [g.shr(g.add(g.mul(y, g.add(g.mul(by, -1), 256)), g.mul(x, by)), 8) for x, y in zip(new, last)]
+        made = [g.clamp(v) for v in made]
+        kept = g.where("Greater", taken, 0, this, change([_grid(g, v, skip) for v in made]))
+    kept = g.clamp(kept, 0, 48960)
+    bytes_ = [g.clamp(v) for v in (g.sub(kept, g.mul(g.shr(kept, 8), 256)), g.shr(kept, 8))]
+    shifted = [g.beside(g.pick(old_, 3, range(1, n - 1)), new_) if n > 2 else new_ for old_, new_ in zip((low, high), bytes_)]
+    return [*made, *made, *shifted, g.flat(1, 1, 1)]
+
+
+def _signalstats(g, planes, a):
+    """Y, U and V, of which the chroma is smaller by the two shifts. vf_signalstats.c marks in the colour `colour` the pixels
+    that the check `check` finds, and the chroma pixel of each. brng: a luma or chroma value beyond the range of studio video.
+    tout: inside the frame, a pixel and its two neighbours of the line that stand out from the lines above and below, one away,
+    and two away too if there are two. vrep: a line, from the fifth on, whose mean difference from the line four above is
+    below 1."""
+    luma, u, v = planes
+    sw, sh = a["shift"]
+    h, w = luma.size
+    yes, no = g.flat(h, w, 1), g.flat(h, w, 0)
+
+    def above(x, k):
+        return g.where("Greater", x, k, 1, 0)
+
+    def below(x, k):
+        return g.where("Greater", x, k - 1, 0, 1)
+    if a["check"] == 2:
+        back = [c >> sw for c in range(w)], [r >> sh for r in range(h)]
+        found = g.max(below(luma, 16), above(luma, 235))
+        for c in (u, v):
+            full = g.pick(g.pick(c, 2, back[1]), 3, back[0])
+            found = g.max(found, g.max(below(full, 16), above(full, 240)))
+    elif a["check"] == 0:
+        found = no
+        if h >= 3 and w >= 3:
+            def outlier(j):
+                up = g.pick(luma, 2, [max(r - j, 0) for r in range(h)])
+                down = g.pick(luma, 2, [min(r + j, h - 1) for r in range(h)])
+                d = [g.sub(x, y) for x, y in ((up, luma), (down, luma), (down, up))]
+                d = [g.max(x, g.mul(x, -1)) for x in d]
+                one = above(g.sub(g.shr(g.add(d[0], d[1]), 1), d[2]), 4)
+                three = one
+                for dx in (-1, 1):
+                    three = g.mul(three, g.pick(one, 3, [min(max(c + dx, 0), w - 1) for c in range(w)]))
+                return three
+            near = g.rows([int(1 <= r < h - 1) for r in range(h)], w)
+            two = g.rows([int(2 <= r < h - 2) for r in range(h)], w)
+            found = g.where("Greater", two, 0, g.mul(outlier(1), outlier(2)), outlier(1))
+            found = g.mul(g.mul(found, near), g.cols([int(1 <= c < w - 1) for c in range(w)], h))
+    else:
+        found = no
+        if h > 4:
+            d = g.sub(g.pick(luma, 2, [max(r - 4, 0) for r in range(h)]), luma)
+            total = g.pick(g.cumsum(g.max(d, g.mul(d, -1)), 3), 3, [w - 1])
+            line = g.mul(below(total, w), g.rows([int(r >= 4) for r in range(h)], 1))
+            found = g.pick(line, 3, [0] * w)
+    found = g.clamp(found, 0, 1)
+    colour = a["colour"]
+    out = [g.where("Greater", found, 0, colour[0], luma)]
+    ch, cw = u.size
+    least = found
+    if sh:
+        rows = [g.pick(least, 2, [min((r << sh) + k, h - 1) for r in range(ch)]) for k in range(1 << sh)]
+        least = g.max(rows[0], rows[1])
+    if sw:
+        cols = [g.pick(least, 3, [min((c << sw) + k, w - 1) for c in range(cw)]) for k in range(1 << sw)]
+        least = g.max(cols[0], cols[1])
+    return [*out, *(g.where("Greater", least, 0, colour[p], x) for p, x in ((1, u), (2, v)))]
+
+
+def _remap(g, planes, a):
+    """The planes of the source, then the x and the y map, of the result's size with two bytes a pixel, the low one first.
+    vf_remap.c: each pixel is the source's at (x, y) of the maps, or `fill`'s where that is outside of it."""
+    *source, xs, ys = planes
+    x, y = (g.add(g.mul(g.pick(m, 3, range(1, m.w, 2)), 256), g.pick(m, 3, range(0, m.w, 2))) for m in (xs, ys))
+    h, w = source[0].size
+    index = g.add(g.mul(g.clamp(y, 0, h - 1), w), g.clamp(x, 0, w - 1))
+    out = []
+    for p, value in zip(source, a["fill"]):
+        got = g.taken(p, index)
+        out.append(g.where("Greater", x, w - 1, value, g.where("Greater", y, h - 1, value, got)))
+    return out
+
+
+def _backgroundkey(g, planes, a):
+    """Y, U and V (or G, B and R), of which the last two are smaller by the two shifts; the three of the background, and whether
+    there is one. vf_backgroundkey.c: the alpha of a pixel is by how much it and its chroma differ from the background's: all or
+    nothing around `least`, or with a blend what (least - difference) / blend leaves of 255, in float32. Where the sum of the
+    differences is above `limit`, this frame is the background of the next one. Answered: the alpha, then the states."""
+    new, old, seen = planes[:3], planes[3:6], planes[6]
+    sw, sh = a["shift"]
+    h, w = new[0].size
+    have = _spread(g, seen, (h, w))
+    background = [g.where("Greater", g.pick(g.pick(have, 2, range(v.h)), 3, range(v.w)), 0, b, v) for v, b in zip(new, old)]
+    difference = None
+    for p, (v, b) in enumerate(zip(new, background)):
+        d = g.sub(v, b)
+        d = g.max(d, g.mul(d, -1))
+        if p:
+            d = g.pick(g.pick(d, 2, [r >> sh for r in range(h)]), 3, [c >> sw for c in range(w)])
+        difference = d if difference is None else g.add(difference, d)
+    difference = g.clamp(difference, 0, 3 * 255)
+    least, blend = a["least"], np.float32(a["blend"])
+    if blend > 0:
+        part = (g.real(g.add(g.mul(difference, -1), least)) / float(blend)).max(np.float32(0)).min(np.float32(255))
+        alpha = (part * np.float32(-1) + np.float32(255)).int()
+    else:
+        alpha = g.where("Greater", difference, least, 255, 0)
+    total = g.pick(g.pick(g.cumsum(g.cumsum(difference, 3), 2), 2, [h - 1]), 3, [w - 1])
+    changed = g.above(g.real(total), np.float32(a["limit"]), g.flat(1, 1, 1), g.flat(1, 1, 0))
+    kept = [g.where("Greater", _spread(g, changed, v.size), 0, v, b) for v, b in zip(new, background)]
+    return [g.clamp(alpha), *kept, g.flat(1, 1, 1)]
+
+
+def _spread(g, v, size):
+    """An image of one pixel as one of this size."""
+    return g.pick(g.pick(v, 2, [0] * size[0]), 3, [0] * size[1])
+
+
 _ROWS = ("made", "second")
 WRITTEN = {
     "mean": ((), _mean),
@@ -487,10 +832,16 @@ WRITTEN = {
     "amplify": (("factor", "threshold", "tolerance", "low", "high"), _amplify),
     "tmidequalizer": (("kernel",), _tmidequalizer),
     "framerate": (("factor", "scene"), _framerate),
+    "minterpolate": (("alpha", "threshold"), _minterpolate),
+    "fieldmatch": (("field", "other", "y0", "y1", "planes", "shifts", "width"), _fieldmatch),
     "atadenoise": (("thresholds", "serial"), _atadenoise),
     "dotcrawl": (("spatial", "temporal"), _dotcrawl),
     "rainbows": (("temporal", "least"), _rainbows),
     "lowpass": (("first", "complex"), _lowpass),
     "lagfun": (("decay",), _lagfun),
+    "photosensitivity": (("frames", "threshold", "skip", "bypass"), _photosensitivity),
+    "signalstats": (("check", "shift", "colour"), _signalstats),
+    "remap": (("fill",), _remap),
+    "backgroundkey": (("shift", "least", "blend", "limit"), _backgroundkey),
     "super2xsai": ((), _super2xsai),
 }

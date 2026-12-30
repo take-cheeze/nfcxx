@@ -1054,9 +1054,11 @@ struct Parser {
         if (i.op != Call) continue;
         CallInfo &c = f.calls[i.aux];
         c.eh = unwind[b].first == EhThrough && f.ehnoexc ? (uint8_t)EhTerm : unwind[b].first;
-        if (i.a < 0 && f.con[~i.a].sym >= 0 && f.con[~i.a].v == 0)
+        if (i.a < 0 && f.con[~i.a].sym >= 0 && f.con[~i.a].v == 0) {
           for (int32_t s : nothrow)
             if (s == f.con[~i.a].sym) c.eh = EhNever;
+          if (vector_helper(m.syms[f.con[~i.a].sym])) c.eh = EhNever;   // (an operation on vectors: vval.cpp)
+        }
         any = any || c.eh == EhPad;
       }
     }
@@ -1235,7 +1237,8 @@ void fields(Module &m, Lexer &lx, Type &t, uint64_t &size, uint32_t &align) {
 }
 
 // The data, as QBE writes it (emit.c emitdat).
-void data(Lexer &lx, const Link &link, std::string &o, const Options &opt) {
+// NAME and SIZE: of the variable, and its bytes (-1: not counted)
+void data(Lexer &lx, const Link &link, std::string &o, const Options &opt, std::string_view &object, int64_t &size) {
   const bool apple = opt.apple, elf = !apple && !opt.win, thread = link.thread && !opt.emutls(), common = link.common && !(link.thread && opt.emutls());
   auto num = [&](int64_t v) { o += std::to_string(v); };
   std::string_view sec = link.sec, flags = link.flags;
@@ -1243,6 +1246,7 @@ void data(Lexer &lx, const Link &link, std::string &o, const Options &opt) {
   if (link.thread && opt.win) lx.fail("a thread-local variable");   // (the emitter has them in its own way)
   lx.need('$');
   std::string_view name = lx.name();
+  object = name, size = 0;
   // csky: emulated thread-local storage: the variable is its first value, __emutls_t.NAME, and what says so, __emutls_v.NAME
   const bool emulated = link.thread && opt.emutls(), exported = link.exported && !emulated;
   std::string own(name), first, control;
@@ -1309,6 +1313,7 @@ void data(Lexer &lx, const Link &link, std::string &o, const Options &opt) {
       if (c == 'z') {
         int64_t n = lx.number();
         if (n < 0) lx.fail("invalid number of zeros");
+        if (size >= 0) size += n;
         if (zero != -1) zero += n;
         else fill(n);
         lx.lines();
@@ -1323,9 +1328,11 @@ void data(Lexer &lx, const Link &link, std::string &o, const Options &opt) {
       if (q == '"') {
         if (c != 'b') lx.fail("strings only supported for 'b'");
         o += "\t.ascii ", o += lx.quoted(), o += '\n';
+        size = -1;
         lx.lines();
         continue;
       }
+      if (size >= 0) size += c == 'b' ? 1 : c == 'h' ? 2 : c == 'w' ? 4 : 8;
       o += c == 'b' ? "\t.byte " : c == 'h' ? "\t.short " : c == 'w' ? "\t.int " : "\t.quad ";
       if (q == '$') {
         lx.p++;
@@ -1448,7 +1455,11 @@ bool next_function(Module &m, Input &in, std::string &out, Fn &f) {
     }
     if (w == "data") {
       lx.lines();
-      data(lx, k, out, m.opt);
+      std::string_view object;
+      int64_t size;
+      data(lx, k, out, m.opt, object, size);
+      // (what no other file can have a variable of its own in place of)
+      if (size > 0 && !k.exported && !k.common && !k.thread && k.sec.empty()) m.symsize.emplace(std::string(object), std::make_pair(size, m.symsize.size()));
     } else if (w == "type") type_def(m, lx);
     else if (w == "dbgfile") {   // the source files, numbered as QBE does: in the order in which they come, each once
       std::string_view s = lx.quoted();

@@ -9,17 +9,37 @@ module NfldCodec
     false
   end
 
+  # CRuby's zlib can raise BufError from a deflate that a signal interrupted (a worker process's exit, say); a new stream on
+  # the same bytes writes the same output, so the call is made again.
   def self.z_deflate(data, from, to, level)
     return nil unless library?("zlib")
-    z = Zlib::Deflate.new(level, -15)
-    out = z.deflate(data.byteslice(from, to - from), Zlib::SYNC_FLUSH)
-    z.finish # (the last block is dropped; zlib before 1.3 says an unfinished stream is damaged when it is closed)
-    z.close
-    out
+    tries = 0
+    begin
+      z = Zlib::Deflate.new(level, -15)
+      out = z.deflate(data.byteslice(from, to - from), Zlib::SYNC_FLUSH)
+      z.finish # (the last block is dropped; zlib before 1.3 says an unfinished stream is damaged when it is closed)
+      z.close
+      out
+    rescue Zlib::BufError
+      z.close
+      retry if (tries += 1) < 100
+      raise
+    end
   end
 
   def self.z_adler32(data, from, to)
     library?("zlib") ? Zlib.adler32(data.byteslice(from, to - from)) : nil
+  end
+
+  # The build ID's checksums of data[from...to]: zlib's CRC-32 and Adler-32, as eight bytes. Without CRuby's zlib they are
+  # nfld's own in Ruby, which are the same numbers much later.
+  def self.sums(data, from, to)
+    if library?("zlib")
+      piece = from == 0 && to == data.bytesize ? data : data.byteslice(from, to - from)
+      return [Zlib.crc32(piece), Zlib.adler32(piece)].pack("VV")
+    end
+    @crc_tables ||= Nfld.crc_tables
+    [Nfld.crc_of(@crc_tables, data, from, to - from), Nfld::Deflate.adler32(data, from, to)].pack("VV")
   end
 
   # [compressBound, compress, isError] of libzstd, or nil

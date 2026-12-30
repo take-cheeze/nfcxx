@@ -12,9 +12,21 @@ that assumption sound.
   and friends) and `rescue` modifiers. Each one must be refused, guarded by a receiver test, or left to the
   dynamic path, never silently assumed away.
 - The switches that turn the static paths off are `--no-direct-static-sends`, `--no-recv-guards`,
-  `--no-const-rom`, `--no-def-rom`, `--no-inline-calls`, `--no-isa-inline`, `--no-core-consts`, `--no-core-first`, `--no-case-guard`, `--no-top-direct`, `--no-fast-entry`, `--no-const-final` and the static-const flags. Module mode (`--module`)
+  `--no-const-rom`, `--no-def-rom`, `--no-inline-calls`, `--no-isa-inline`, `--no-core-consts`, `--no-core-first`, `--no-case-guard`, `--no-top-direct`, `--no-fast-entry`, `--no-const-final`, `--no-um-plain` and the static-const flags. Module mode (`--module`)
   turns the closed-world-only rules (CALL_FACTS and the others that depend on the whole program) off.
 - A new static rule needs a test that checks both the static path and a program that breaks the assumption
   (see `tests/mrbbc/lower/typed/` and `tests/mrbbc/lower/ivar_static.rb`).
 - The design notes are `docs/notes/mrbbc-pathb.md` and `docs/notes/mrbbc-unported-bc2cpp-rules.md`.
 
+
+## Locked theorem statements (lean/Spec)
+
+`lean/Spec/statements.txt` holds the statements of the theorems the proved code is trusted for, as Lean prints them,
+with the axioms under each proof; `tests/lean/statements/run.sh` fails when one differs (`lean/Spec/README.md`).
+
+- A proof may change freely. A statement may not change to make a proof go through: no added hypothesis, no weaker
+  conclusion, no `axiom`, no `sorry`. When a statement cannot be proved as it stands, say so, with a counterexample
+  if there is one, and ask.
+- `tests/lean/statements/run.sh --update` rewrites the file. Run it only for a change of statement that was asked
+  for or agreed to, and name each changed statement in the commit message.
+- A new theorem that code is trusted for is added to `lean/Spec/theorems.txt` with its statement.

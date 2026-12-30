@@ -1,5 +1,5 @@
 #!/usr/bin/env ruby
-# Prototype (docs/notes/pathb-function-patch.md): function-level rebuild of one C++ unit on Path B, x86-64 Linux.
+# Prototype (docs/notes/pathb-function-patch.md): function-level rebuild of one C++ unit on Path B, x86-64 and arm64 Linux.
 #   ruby scripts/pathb-fpatch.rb --state=DIR [-std=.. -I.. -D..] file.cpp -o out.o [--full]
 # The first build (or --full) is pathb-cc's --ir-opt=none pipeline (front end, pathb-ssa-build, assembler) and keeps the
 # front end's IR and the assembly in DIR. A later build runs the front end again, compiles only the functions whose IR
@@ -17,7 +17,8 @@ class PathbFpatch
   class Refuse < StandardError; end
 
   ROOT = File.expand_path("..", __dir__)
-  SSA_FLAGS = %w[--vectorize --null-faults].freeze   # pathb-cc's for amd64 Linux
+  A64 = RUBY_PLATFORM.match?(/\A(?:aarch64|arm64).*linux/)
+  SSA_FLAGS = (A64 ? [] : %w[--vectorize --null-faults]).freeze   # pathb-cc's for this host
   GEN = %w[scripts/pathb-fpatch.rb scripts/pathb-ssa-build scripts/pathb-ssa.rb scripts/pathb-ssa-qbe.rb
            scripts/pathb-egraph.rb scripts/pathb-nothrow.rb build/pathb-cg/pathb-cg].freeze
 
@@ -87,6 +88,11 @@ class PathbFpatch
     system({ "NFCXX_IR_VEC_HELPERS" => vec }, File.join(ROOT, "scripts", "pathb-dump.rb"), "--ir", "--ir-noinline",
            "--ir-fresh", *(@debug ? ["--ir-loc"] : []), *@opts, @src, out: ir) or exit(1)
     die("GNU vector helpers are not supported") if File.size?(vec)
+    # arm64 Linux: plain char is unsigned by the ABI, unless -fsigned-char (as pathb-cc.rb renames it)
+    if A64 && !@opts.include?("-fsigned-char")
+      text = File.binread(ir)
+      File.binwrite(ir, text.gsub(/"(?:[^"\\]|\\.)*"|(?<![\w:.$&%@])char(?!\w)/) { |m| m == "char" ? "unsigned_char" : m })
+    end
     name_constants(ir)
     ir
   end
@@ -118,7 +124,7 @@ class PathbFpatch
 
   def assemble(asm, obj)
     own = File.join(ROOT, "build", "qbe-as", "qbe-as")
-    return if File.executable?(own) && system(own, "--arch=x86_64", "--format=elf", "-o", obj, asm)
+    return if File.executable?(own) && system(own, "--arch=#{A64 ? "arm64" : "x86_64"}", "--format=elf", "-o", obj, asm)
 
     run("cc", "-c", "-x", "assembler", "-o", obj, asm)
   end
@@ -169,6 +175,8 @@ class PathbFpatch
   FILE_LINE = /^\.file (\d+) ("(?:[^"\\\n]|\\.)*")\n/
 
   # A block: [kind, names, text]; kind :function or :data. The tail is what follows the last definition.
+  # (arm64: a function with a hidden result is NAME.nfcxxhid, entered through a thunk NAME in the tail; its block is NAME's)
+  HIDDEN = ".nfcxxhid"
   def read_asm(path)
     text = File.binread(path)
     files = text.scan(FILE_LINE).to_h { |n, name| [name, n.to_i] }
@@ -178,7 +186,7 @@ class PathbFpatch
     blocks = parts[0..last].map do |text|
       names = text.scan(/^"?([^\s":]+)"?:$/).flatten
       if text.match?(%r{/\* end function \S+ \*/\z})
-        [:function, [names.first], text]
+        [:function, [names.first.delete_suffix(HIDDEN)], text]
       elsif text.end_with?("/* end data */")
         [:data, names, text]
       else
@@ -352,6 +360,7 @@ class PathbFpatch
 
     want = names.to_h { |n| [sym(n), true] }
     text = {}
+    hidden = {}
     data = []
     helpers = []
     patch.blocks.each do |kind, labels, block|
@@ -366,6 +375,7 @@ class PathbFpatch
         refuse("#{labels.first}: strings in its assembly") if block.match?(/\.(?:ascii|asciz|string)\b/)
         refuse("#{labels.first}: a section of its own") unless block.start_with?(".text\n")
         text[labels.first] = fix.call(block)
+        hidden[labels.first] = hidden_entry?(labels.first, block)
       elsif labels.any? { |l| rename[l] }
         data << fix.call(block)
       elsif labels.any? { |l| needed[l] } && labels.none? { |l| defined[l] }
@@ -376,12 +386,18 @@ class PathbFpatch
     refuse("not emitted: #{missing.first}") unless missing.empty?
 
     blocks = base.blocks.map do |kind, labels, block|
-      kind == :function && text.key?(labels.first) ? text.delete(labels.first) : block
+      next block unless kind == :function && text.key?(labels.first)
+
+      # (the thunk is in the kept tail: it would be left over, or be missing)
+      refuse("#{labels.first}: its hidden result changed") unless hidden_entry?(labels.first, block) == hidden[labels.first]
+      text.delete(labels.first)
     end
     blocks.concat(data).concat(helpers).concat(text.values)
     body = blocks.join("\n\n")
     text_of(files, blocks, merge_tail(body, base.tail, fix.call(patch.tail)))
   end
+
+  def hidden_entry?(name, block) = block.match?(/^"?#{Regexp.escape(name + HIDDEN)}"?:$/)
 
   # The tail of the kept assembly, with what only the patch's tail has: constants, weak marks, DW.ref cells.
   def merge_tail(body, base, patch)
@@ -427,8 +443,8 @@ if $PROGRAM_NAME == __FILE__
     end
   end
   abort("usage: pathb-fpatch.rb --state=DIR [-std= -I -D -U] file.cpp -o out.o [--full]") unless state && src && out
-  unless RUBY_PLATFORM.match?(/x86_64.*linux/)
-    warn "pathb-fpatch: x86-64 Linux only"
+  unless RUBY_PLATFORM.match?(/x86_64.*linux/) || PathbFpatch::A64
+    warn "pathb-fpatch: x86-64 and arm64 Linux only"
     exit 3
   end
   begin

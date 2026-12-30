@@ -34,6 +34,17 @@ threads, iostreams, thread-local variables, IFUNCs, `dlopen`.
   program of 40 files with `-g` is 3.7 MB rather than 6.9 MB, as GNU ld makes it. Debug strings stay as they are when one file has more
   than four fifths of them, as there is little to gain. A string that ends another one is not merged with it. Strings of wide characters
   and constants (`.rodata.cst16`) are merged the same way.
+  From a megabyte of strings on, several processes look at them: this one merges the first files' and the others send back, for
+  the rest, each string's place and the strings that had none yet (files of one program share most of theirs), which are added
+  in the order of the files, so the output is the one a single process writes. That took a debug link of 41 C++ files from 289
+  to 234 ms.
+- Writing: a slice's sections are joined into a String of the size they need and relocated there (one that grows is moved and
+  ends with room for twice as much). Debug information's references to functions that went with their groups, which are more
+  than a third of a C++ program's relocations, are answered from the table of addresses like the others (`DROPPED`). Together
+  that took the write of the same link from 719 to 511 ms of processor time.
+  An x86-64 relocation's three words are read from the table where they are (`relocate_words`; WORD_LOAD), not from an
+  Array of a piece's words: the same link went from 224 to 206 ms and a large one without debug information from 122 to 108.
+  CRuby keeps the Array (`IN_PLACE`), which is quicker there.
 - Thin archives, and debug sections compressed with zlib or zstd (`Nfld::Inflate`, `Nfld::Zstd` in `scripts/nfld-zstd.rb`, as
   mrbbc's runtime has neither library). Matches of the zstd text are copied in slices below 128 bytes: the runtime shares a longer
   slice of a String, and appending to the String then copies all of it, which made one link take a second more.
@@ -58,6 +69,11 @@ rustc (programs and cdylibs), Go's external linking with cgo, gcc's and clang's 
 - `--wrap`, `--defsym` (a number, or a symbol and numbers added), `-z muldefs`, `--unresolved-symbols=ignore-all`,
   `--warn-unresolved-symbols` (such a name is 0).
 - `--build-id`: the first bytes of a SHA-256 of the output, as many as the hash that was asked for has; also `uuid`, `0xHEX`.
+  With no hash named (as `gcc` passes it), and for `fast` and `tree`, the SHA-256 is of each slice's CRC-32, Adler-32 and
+  size and not of its bytes: SHA-256 was a tenth of a debug link's processor time even with the processor's instructions,
+  and the two checksums take about half of that (`NfldCodec.sums`: C in `nfld-codec.c` for the compiled linker, with
+  carry-less multiplication and vector sums on x86-64; CRuby's Zlib, or nfld's own in Ruby, under CRuby). Such an ID tells one output from another (64 bits a slice) but is not a
+  cryptographic hash of the file, as `mold`'s and `lld`'s `fast` are not either; `sha1`, `sha256` and `md5` still are.
 - `--hash-style=sysv`, `gnu` and `both`; `-Map`; `-z stack-size`; `--sysroot`.
 - `--dependency-file`: a rule of `make` for the output with every file that was read, as GNU ld writes it.
 - TLS descriptors (`-mtls-dialect=gnu2`): direct in a program, kept in a shared library.
@@ -66,6 +82,9 @@ rustc (programs and cdylibs), Go's external linking with cgo, gcc's and clang's 
   `--Bsymbolic-non-weak-functions`, `--Bno-symbolic`, `--no-icf`, `-z nodump`.
 - `--start-lib`/`--end-lib`, `--undefined-glob`, `--unique`, `--reverse-sections`, `--shuffle-sections`, `-z nocopyreloc`.
   `-C` is not taken: the native build cannot change directory.
+- `-x`, `--discard-all` (no local symbols in `.symtab`), `--hash-style=none`, `--section-align=NAME=N`, `--spare-program-headers`,
+  `--noinhibit-exec` (an undefined name is a warning), `--error-rwx-segments`, `-z start-stop-visibility=hidden`. nfld already does
+  what `-z execstack-if-needed` and `-z separate-loadable-segments` ask. `tests/nfld/mold-options.sh` has them.
 - Options about warnings, statistics and how the process ends (`-w`, `--stats`, `--perf`, `--quick-exit`, ...) are accepted.
 
 ## One object of several: `-r`
@@ -211,7 +230,29 @@ is an error.
 - An IFUNC gets a PLT entry and `R_RISCV_IRELATIVE`. `.riscv.attributes` is dropped.
 - Every PLT slot is filled when the program is loaded (no lazy binding, as with `-z now`, so no PLT header).
 - In a program that moves, the `auipc` for a weak name that nothing defines becomes a `lui` of 0, as GNU ld does.
-- `-r`, TLS descriptors and `-static-pie` (untested: the cross C library has no `rcrt1.o`) are not done.
+- TLS descriptors (`-mtls-dialect=desc`, clang) become local-exec in a program, initial-exec for a library's variable, without
+  cutting the instructions that are then no-operations. A shared library with them is left to another linker.
+- `-r` keeps the relocations, `R_RISCV_ALIGN` and `R_RISCV_RELAX` among them, for the last link, and fills the gaps in code
+  with no-operations. `--emit-relocs` keeps the `.L` labels that `%pcrel_lo` names.
+- The output's symbol table asks for a local symbol's name before the symbol (`ObjectFile#name_kind`): RISC-V code has a `.L`
+  label at every other instruction, which a link without `--emit-relocs` drops, and making an object for each was 40% of a
+  static C++ link's time.
+- `-static-pie` is untested: the cross C library has no `rcrt1.o`.
+
+**Relaxation** (one pass, only what the assembler marked `R_RISCV_RELAX`; `--no-relax` turns it off): a call becomes `c.j` or
+rv32's `c.jal` within its output section, else `jal`; with a script, a call into another section only if all the program's code
+could not push it out of reach. A thread variable within 2 KiB of `tp` needs no `lui` and `add`, and data within 2 KiB of `gp`
+no `lui` or `auipc` (not in PIE or shared libraries, with `--emit-relocs`, or with `--no-relax-gp`; `.sdata` and `.sbss` are
+placed beside each other for it). GNU ld goes over the code again and again, so it still finds a few more calls in a program
+of more than a megabyte.
+
+**rv32** (`-m elf32lriscv`, `scripts/nfld-elf32.rb`): static programs at fixed addresses. An object is widened to ELF64 as it is
+read and the output narrowed at the end, so the linking is riscv64's; a GOT slot stays 8 bytes, of which `lw` reads the low
+word. Left to another linker: shared libraries and PIE, general-dynamic TLS (`-fPIC` objects with thread-local variables),
+IFUNC, `-r`, `--emit-relocs`, `--gdb-index`, and compressed or separate debug sections.
+
+**Linker scripts** (`-T`) work for riscv64 and rv32, picolibc's `picolibc.ld` among them. Relaxation runs after the script's
+layout and lays it out again.
 
 `-z pack-relative-relocs` puts the relative relocations at even addresses in `.relr.dyn` (with the version
 `GLIBC_ABI_DT_RELR` needed of `libc.so`); a `libc.so` that does not define that version keeps them in `.rela.dyn`. The
@@ -219,7 +260,7 @@ encoding is per output section, so it needs no second layout. `--pack-dyn-relocs
 
 ## Relocations kept, unpaged and flat outputs
 
-`scripts/nfld-emit.rb`. `--emit-relocs` and `-n`/`-N` are x86-64 only; none of the three goes with `-r`.
+`scripts/nfld-emit.rb`. `--emit-relocs` and `-n`/`-N` are for x86-64 and riscv64; none of the three goes with `-r`.
 
 - `-q`, `--emit-relocs`: a `.rela` section for each output section with relocations, against the output's symbol table, which
   gets a symbol for each section. As GNU ld: a symbol the table does not have is its section's with the place in the addend,
@@ -249,6 +290,15 @@ sections, a section's address before the ones that precede it (but with `-n` or 
 
 Accepted and ignored: `-O1` and up, and
 `-z cet-report=error` (nfld does not look at the objects' CET marks).
+
+## The index for gdb
+
+`--gdb-index` (`scripts/nfld-gdb-index.rb`) appends `.gdb_index` (version 7) to the written output, as `mold` builds it: the
+compilation units, their address ranges and the names of `.debug_gnu_pubnames` and `.debug_gnu_pubtypes`, so the objects need
+`-ggnu-pubnames`. Unlike `mold` it keeps those two sections, and it writes no index, with a warning, when a unit with code has
+no names, for type units (`-fdebug-types-section`) and for 64-bit DWARF: gdb trusts an index for every name. One process builds it,
+about 95 ms for the 45,000 names of `tools/pathb-cg` where `mold` takes 7. Only the index, the new `.shstrtab` and the section
+headers are written, over the old headers at the file's end: the output's other bytes stay as they were written.
 
 ## Compressed debug sections
 
@@ -287,8 +337,8 @@ million relocations, 64 MB of output. Both are PIE.
 | GNU ld | 0.41 s | 0.046 s |
 
 The table is without `--build-id`, whose hash costs nfld another 0.02 s for the large program. Three things made it this fast (it was 0.48
-s): the inputs are mapped into memory (`map_reads` in scripts/nfcxx-mrbbc.rb), a relocation's word is one store (WORD_STORE in
-docs/notes/mrbbc-pathb.md), and the output is written by several processes.
+s): the inputs are mapped into memory (`map_reads` in scripts/nfcxx-mrbbc.rb), a relocation's word is one store and its table is read in place (WORD_STORE
+and WORD_LOAD in docs/notes/mrbbc-pathb.md), and the output is written by several processes.
 
 `scripts/nfld-bin/ld` starts the native build with `GLIBC_TUNABLES=glibc.malloc.hugetlb=1`, so that malloc asks for huge
 pages where they are given on request (`transparent_hugepage` `madvise`). The 134 MB link took 144 ms rather than 155 ms

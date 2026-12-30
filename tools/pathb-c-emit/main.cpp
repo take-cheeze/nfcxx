@@ -9,6 +9,7 @@
 // --parts writes each kernel to a file of its own (FILE.c.K.c, listed in FILE.c.parts, their objects in FILE.c.objs), so that
 // they compile at the same time; FILE.c has the module's table and its variables.
 // --kernel-ir=NAME names a kernel by its name in the IR; --kernels=FILE has one name a line.
+// --half-bits: an operation on halves takes and gives their bits only (the floats of a half are not kept beside it).
 //
 // Exit status: 0 emitted, 1 malformed IR, 3 refused (a construct the emitter does not lower; the message names it).
 //
@@ -112,10 +113,17 @@ string float_text(const string &text, const Ty &t) {
 struct Agg { ll size = 0, align = 1; };
 enum Space { Global, Shared, Const };
 struct Data { Space sp = Global; ll off = 0, size = 0, align = 1; string var; };
-struct Slot { ll size = 0, align = 1; string var; };
-struct Reg { Ty ty; string var; };
+// half: 0, or the number of halves the value has (1 or 2) when it has their floats beside it (var_l, var_h)
+struct Slot { ll size = 0, align = 1; string var; ll cell = 0; std::vector<char> own, half; };   // cell: the bytes of one; own, half: of each cell
+struct Reg { Ty ty; string var; int half = 0; };
 struct Param { string reg; Ty ty; ll off = 0, size = 0, align = 1; bool byval = false, sret = false; };
-struct Val { string e; Ty ty; };
+struct Val {
+  string e;
+  Ty ty;
+  string fl, fh;
+  Val() = default;
+  Val(string e_, Ty t_, string l = "", string h = "") : e(std::move(e_)), ty(std::move(t_)), fl(std::move(l)), fh(std::move(h)) {}
+};   // fl, fh: the floats of its halves, when it has them
 
 struct Fn;
 struct Module {
@@ -126,6 +134,7 @@ struct Module {
   std::vector<string> vars;
   ll shared_size = 0;
   bool dyn = false;
+  bool half_floats = true;  // halves keep their floats beside their bits (--half-bits: not)
   bool split = false;       // a file for each kernel: the kernels and the variables are symbols of the module then
   string gname = "nfc_globals";   // the C name of the variables in global memory
   std::set<string> known;   // the nfc_ functions of the header ("" when it was not read)
@@ -231,6 +240,7 @@ struct Fn {
       }
     }
     for (const Node *s : body) scan(*s);
+    if (m.half_floats) halves();
     frame = 64 + 8 * static_cast<ll>(regs.size());
     for (const auto &s : slots) frame += (s.second.size + 15) / 16 * 16;
   }
@@ -272,6 +282,231 @@ struct Fn {
     for (const Node &c : x.items) scan(c);
   }
 
+  // ---------------------------------------------------------------- halves
+  // A half is its bits in the IR, and an operation on halves is float -> half -> float between two of them. So a value that an
+  // operation on halves made keeps the floats of its halves beside its bits (they are the bits' value exactly, a NaN too), the
+  // next operation takes the floats, and the bits are made of the floats where something reads them; the C compiler drops what
+  // nothing reads. The values go through slots, so a cell of a slot (4 bytes; 2 in a slot of 2) keeps the floats too when it is
+  // the function's own: every use of the slot's address is a load or a store of a whole cell as an integer, a copy or a
+  // zero-fill of whole cells, or an output of inline PTX, each at a constant offset. Another use takes the cells it may touch
+  // out (all of them when the address goes somewhere else).
+  std::map<string, std::pair<string, ll>> alias;   // a register that is an address in a slot and nothing else: the slot, the offset
+  struct Cell { Slot *s = nullptr; ll i = 0; };
+  static const std::map<string, std::pair<const char *, int>> &half_arith() {   // the operations that round: their float form, operands
+    static const std::map<string, std::pair<const char *, int>> t = {
+        {"hadd", {"nfc_hadd_f", 2}}, {"hsub", {"nfc_hsub_f", 2}}, {"hmul", {"nfc_hmul_f", 2}}, {"hmul_rn", {"nfc_hmul_f", 2}}, {"hfma_rn", {"nfc_hfma_f", 3}},
+        {"h2add", {"nfc_hadd_f", 2}}, {"h2sub", {"nfc_hsub_f", 2}}, {"h2mul", {"nfc_hmul_f", 2}}, {"h2fma_rn", {"nfc_hfma_f", 3}}};
+    return t;
+  }
+  static int half_result(const string &b) {   // the halves of what device function b gives, when it gives them with their floats
+    if (half_arith().count(b)) return b[1] == '2' ? 2 : 1;
+    if (b == "h2max" || b == "h2min" || b == "h2neg" || b == "h2abs" || b == "h2pack" || b == "f22h2_rn") return 2;
+    if (b == "hmax" || b == "hmin" || b == "h2lane0" || b == "h2lane1" || b == "f2h_rn") return 1;
+    return 0;
+  }
+  bool addr_of(const Node &x, string *slot, ll *off) const {   // x as an address in a slot
+    if (is_sym(x, '$')) { *slot = x.text; *off = 0; return slots.count(x.text) != 0; }
+    if (is_reg(x)) {
+      auto it = alias.find(x.text);
+      if (it == alias.end()) return false;
+      *slot = it->second.first;
+      *off = it->second.second;
+      return true;
+    }
+    const string &h = head_of(x);
+    i128 k;
+    if (h == "offset" && literal_int(&at(x, 2), &k) && addr_of(at(x, 1), slot, off)) { *off += static_cast<ll>(k); return true; }
+    if (h == "index" && !is_reg(at(x, 3)) && literal_int(&at(x, 2), &k) && addr_of(at(x, 1), slot, off)) { *off += static_cast<ll>(k) * int_of(at(x, 3)); return true; }
+    if (h == "bitcast" && is_ptr(parse_type(&at(x, 1)))) return addr_of(at(x, 2), slot, off);
+    return false;
+  }
+  static bool half_int(const Ty &t, ll size) { return t.kind == "int" && !t.is_bool && t.size == size && (size == 2 || size == 4); }
+  void halves() {
+    std::map<string, int> defs;
+    std::function<void(const Node &)> count = [&](const Node &x) {
+      if (x.kind != Node::List) return;
+      const string &h = head_of(x);
+      if (h == "let" || h == "set") defs[at(x, 1).text]++;
+      for (const Node &c : x.items) count(c);
+    };
+    for (const Node *s : body) count(*s);
+    for (const Param &p : params) defs[p.reg]++;
+    for (bool more = true; more;) {
+      more = false;
+      std::function<void(const Node &)> find = [&](const Node &x) {
+        if (x.kind != Node::List) return;
+        if (head_of(x) == "let" && defs[at(x, 1).text] == 1 && !alias.count(at(x, 1).text) && is_ptr(parse_type(&at(x, 2)))) {
+          string sl;
+          ll off;
+          if (addr_of(at(x, 3), &sl, &off)) { alias[at(x, 1).text] = {sl, off}; more = true; }
+        }
+        for (const Node &c : x.items) find(c);
+      };
+      for (const Node *s : body) find(*s);
+    }
+    for (auto &s : slots) {
+      Slot &sl = s.second;
+      sl.cell = sl.size == 2 ? 2 : sl.size >= 4 && sl.size % 4 == 0 && sl.size <= 4096 ? 4 : 0;
+      if (s.first.compare(0, 6, "byval.") == 0) sl.cell = 0;
+      if (sl.cell) { sl.own.assign(static_cast<size_t>(sl.size / sl.cell), 1); sl.half.assign(sl.own.size(), 0); }
+    }
+    // the cells of bytes [off, off + n) of a slot are not the function's own (n < 0: all of them)
+    auto kill = [&](const string &name, ll off, ll n) {
+      Slot &sl = slots.at(name);
+      for (size_t i = 0; i < sl.own.size(); i++) {
+        const ll lo = static_cast<ll>(i) * sl.cell;
+        if (n < 0 || off < 0 || (lo < off + n && off < lo + sl.cell)) sl.own[i] = 0;
+      }
+    };
+    auto lose = [&](const Node &x) {
+      string sl;
+      ll off;
+      if (addr_of(x, &sl, &off)) kill(sl, 0, -1);
+    };
+    // an access of n bytes at x; whole: of cells as they are. false: x is not an address in a slot
+    auto touch = [&](const Node &x, ll n, bool whole) {
+      string name;
+      ll off;
+      if (!addr_of(x, &name, &off)) return false;
+      const Slot &sl = slots.at(name);
+      if (!sl.cell || !whole || off < 0 || off % sl.cell || n % sl.cell || off + n > sl.size) kill(name, off, off < 0 || off + n > sl.size ? -1 : n);
+      return true;
+    };
+    std::function<void(const Node &)> use = [&](const Node &x) {
+      if (x.kind != Node::List) { lose(x); return; }
+      const string &h = head_of(x);
+      if (h == "loc" || h == "likely" || h == "unlikely" || h == "unreachable" || h == "bounds" || h == "nonnull" || h == "barrier" || h == "decl" || h == "scope-end") return;
+      if (h == "let" && alias.count(at(x, 1).text)) return;
+      if ((h == "let" || h == "set") && head_of(at(x, h == "let" ? 3 : 2)) == "load") {
+        const Node &l = at(x, h == "let" ? 3 : 2);
+        const Ty t = parse_type(&at(l, 1));
+        string name;
+        ll off;
+        const bool in = addr_of(at(l, 2), &name, &off);
+        if (!touch(at(l, 2), size_of(t), in && half_int(t, slots.at(name).cell))) use(at(l, 2));
+        return;
+      }
+      if (h == "store") {
+        const Ty t = parse_type(&at(x, 1));
+        string name;
+        ll off;
+        const bool in = addr_of(at(x, 2), &name, &off);
+        if (!touch(at(x, 2), size_of(t), in && half_int(t, slots.at(name).cell))) use(at(x, 2));
+        use(at(x, 3));
+        return;
+      }
+      if (h == "copy" || h == "zero-fill") {
+        for (size_t i = 2; i < (h == "copy" ? 4u : 3u); i++) {
+          if (is_reg(at(x, 1))) lose(at(x, i));
+          if (is_reg(at(x, 1)) || !touch(at(x, i), int_of(at(x, 1)), true)) use(at(x, i));
+        }
+        if (is_reg(at(x, 1))) use(at(x, 1));
+        return;
+      }
+      if (h == "opnd" && at(x, 1).text == "out") {
+        const Ty t = parse_type(&at(x, 3));
+        string name;
+        ll off;
+        const bool in = addr_of(at(x, 2), &name, &off);
+        if (touch(at(x, 2), size_of(t), in && half_int(t, slots.at(name).cell))) return;
+      }
+      for (size_t i = h.empty() ? 0 : 1; i < x.items.size(); i++) use(x.items[i]);
+    };
+    for (const Node *s : body) use(*s);
+    // what has halves: the results of the operations, and what they are copied, stored and loaded to
+    for (bool more = true; more;) {
+      more = false;
+      auto reg_half = [&](const Node &x, ll size) { return is_reg(x) && regs.count(x.text) && regs.at(x.text).half == size / 2; };
+      auto set_half = [&](const Cell &c) { if (c.s && !c.s->half[static_cast<size_t>(c.i)]) { c.s->half[static_cast<size_t>(c.i)] = 1; more = true; } };
+      std::function<void(const Node &)> flow = [&](const Node &x) {
+        if (x.kind != Node::List) return;
+        const string &h = head_of(x);
+        if (h == "let" || h == "set") {
+          Reg &r = regs.at(at(x, 1).text);
+          const Node &v = at(x, h == "let" ? 3 : 2);
+          const ll size = half_int(r.ty, r.ty.size) ? r.ty.size : 0;
+          if (size && !r.half) {
+            bool is = false;
+            if (reg_half(v, size)) is = true;
+            else if (head_of(v) == "load") { const Cell c = cell_at(at(v, 2), true); is = c.s && c.s->cell == size && c.s->half[static_cast<size_t>(c.i)]; }
+            else if (head_of(v) == "call" && is_sym(at(v, 2), '&') && at(v, 2).text.compare(0, 8, "__nfcxx_") == 0) is = half_result(at(v, 2).text.substr(8)) == size / 2;
+            else if (head_of(v) == "and" && size == 4) is = reg_half(at(v, 2), 4) || reg_half(at(v, 3), 4);
+            if (is) { r.half = static_cast<int>(size / 2); more = true; }
+          }
+        } else if (h == "store") {
+          const Cell c = cell_at(at(x, 2), true);
+          if (c.s && reg_half(at(x, 3), c.s->cell)) set_half(c);
+        } else if (h == "copy" && !is_reg(at(x, 1))) {
+          const Cell d = cell_at(at(x, 2), true), f = cell_at(at(x, 3), true);
+          if (d.s && f.s && d.s->cell == f.s->cell)
+            for (ll k = 0; k < int_of(at(x, 1)) / d.s->cell; k++) {
+              const size_t di = static_cast<size_t>(d.i + k), fi = static_cast<size_t>(f.i + k);
+              if (di < d.s->own.size() && fi < f.s->own.size() && d.s->own[di] && f.s->own[fi] && f.s->half[fi]) set_half(Cell{d.s, d.i + k});
+            }
+        } else if (h == "ptx-asm" && at(x, 1).text.find("ex2.approx.f16x2") != string::npos) {
+          const Cell c = cell_at(at(at(x, 2), 2), true);
+          if (c.s && c.s->cell == 4) set_half(c);
+        }
+        for (const Node &c : x.items) flow(c);
+      };
+      for (const Node *s : body) flow(*s);
+    }
+    for (auto &s : slots) for (size_t i = 0; i < s.second.own.size(); i++) if (!s.second.own[i]) s.second.half[i] = 0;
+  }
+  // the cell at address x, when it is the function's own (any: also when it keeps no floats)
+  Cell cell_at(const Node &x, bool any = false) {
+    string name;
+    ll off;
+    if (!m.half_floats || !addr_of(x, &name, &off)) return {};
+    Slot &s = slots.at(name);
+    if (!s.cell || off < 0 || off % s.cell || off + s.cell > s.size) return {};
+    const ll i = off / s.cell;
+    if (!s.own[static_cast<size_t>(i)] || (!any && !s.half[static_cast<size_t>(i)])) return {};
+    return Cell{&s, i};
+  }
+  static string cell_var(const Cell &c, int k) { return c.s->var + "_" + num(c.i) + (k ? "h" : "l"); }
+  // the float of half k of x, a value of n halves
+  string half_f(const Node &x, int n, int k) {
+    if (is_reg(x)) {
+      auto it = regs.find(x.text);
+      if (it != regs.end() && it->second.half == n) return it->second.var + (k ? "_h" : "_l");
+    }
+    const string b = conv(operand(x), n == 2 ? kU32 : kU16);
+    return k ? "nfc_h2f(0, (u16)((" + b + ") >> 16))" : "nfc_h2f(0, (u16)(" + b + "))";
+  }
+  // the cell's floats: of x, a value that was stored to it, or of the bits that are in it now
+  void cell_floats(const Cell &c, const Node *x) {
+    const int n = static_cast<int>(c.s->cell / 2);
+    const string p = "(" + c.s->var + " + " + num(c.i * c.s->cell) + ")";
+    for (int k = 0; k < n; k++) {
+      if (x) line(cell_var(c, k) + " = " + half_f(*x, n, k) + ";");
+      else if (n == 2) line(cell_var(c, k) + " = nfc_h2f(0, (u16)(NFC_LD(u32, " + p + ")" + (k ? " >> 16" : "") + "));");
+      else line(cell_var(c, k) + " = nfc_h2f(0, NFC_LD(u16, " + p + "));");
+    }
+  }
+  // after n bytes were written at x (from address `from`, when they were copied): the floats of the cells there
+  void cells_written(const Node &x, ll n, const Node *from) {
+    string name;
+    ll off;
+    if (!m.half_floats || !addr_of(x, &name, &off)) return;
+    Slot &d = slots.at(name);
+    if (!d.cell || off < 0 || off % d.cell) return;
+    for (ll k = 0; k < n / d.cell; k++) {
+      const Cell c{&d, off / d.cell + k};
+      if (static_cast<size_t>(c.i) >= d.own.size() || !d.own[static_cast<size_t>(c.i)] || !d.half[static_cast<size_t>(c.i)]) continue;
+      Cell f;
+      string fname;
+      ll foff;
+      if (from && addr_of(*from, &fname, &foff)) {
+        Slot &fs = slots.at(fname);
+        const ll fo = foff + k * d.cell;
+        if (fs.cell == d.cell && fo >= 0 && fo % fs.cell == 0 && fo + fs.cell <= fs.size && fs.own[static_cast<size_t>(fo / fs.cell)] && fs.half[static_cast<size_t>(fo / fs.cell)]) f = Cell{&fs, fo / fs.cell};
+      }
+      if (f.s) for (int j = 0; j < d.cell / 2; j++) line(cell_var(c, j) + " = " + cell_var(f, j) + ";");
+      else cell_floats(c, nullptr);
+    }
+  }
+
   // ---------------------------------------------------------------- text
   void line(const string &s) { out << string(static_cast<size_t>(indent) * 2, ' ') << s << "\n"; }
   string temp(const string &type) {
@@ -294,6 +529,7 @@ struct Fn {
     if (is_reg(x)) {
       auto it = regs.find(x.text);
       if (it == regs.end()) throw BadIR("register " + x.text + " is used before it is set");
+      if (it->second.half) return {it->second.var, it->second.ty, it->second.var + "_l", it->second.half == 2 ? it->second.var + "_h" : ""};
       return {it->second.var, it->second.ty};
     }
     if (is_sym(x, '$')) {
@@ -353,6 +589,14 @@ struct Fn {
                                                   {"cadd", "+"}, {"csub", "-"}, {"cmul", "*"}, {"and", "&"},  {"or", "|"},   {"xor", "^"}};
     if (auto b = wrap.find(h); b != wrap.end()) {
       const Ty t = parse_type(&at(x, 1));
+      if (h == "and" && m.half_floats && half_int(t, 4) && is_reg(at(x, 2)) && is_reg(at(x, 3)) && (regs.at(at(x, 2).text).half == 2 || regs.at(at(x, 3).text).half == 2)) {
+        const bool first = regs.at(at(x, 2).text).half == 2;   // the one with the floats; the other is the mask
+        const string v = regs.at(at(x, first ? 2 : 3).text).var, k = conv(operand(at(x, first ? 3 : 2)), kU32);
+        Val r{"(" + cty(t) + ")(" + conv(operand(at(x, 2)), kU32) + " & " + conv(operand(at(x, 3)), kU32) + ")", t};
+        r.fl = "nfc_hand_f(" + v + "_l, (u16)" + v + ", (u16)(" + k + "))";
+        r.fh = "nfc_hand_f(" + v + "_h, (u16)((u32)" + v + " >> 16), (u16)((" + k + ") >> 16))";
+        return r;
+      }
       if (t.is_bool) return {"(bool)(" + val(at(x, 2), t) + " " + b->second + " " + val(at(x, 3), t) + ")", t};
       const Ty w = work(t);
       return {"(" + cty(t) + ")(" + conv({val(at(x, 2), t), t}, w) + " " + b->second + " " + conv({val(at(x, 3), t), t}, w) + ")", t};
@@ -427,6 +671,7 @@ struct Fn {
     }
     if (h == "load" || h == "load.v") {
       const Ty t = parse_type(&at(x, 1));
+      if (h == "load") if (const Cell c = cell_at(at(x, 2)); c.s) return {load_of(pval(at(x, 2)), t, false), t, cell_var(c, 0), c.s->cell == 4 ? cell_var(c, 1) : ""};
       return {load_of(pval(at(x, 2)), t, h == "load.v"), t};
     }
     if (h == "offset") return {"(" + pval(at(x, 1)) + " + " + num(int_of(at(x, 2))) + ")", kPtr};
@@ -530,6 +775,78 @@ struct Fn {
       line(t + " = nfc_match_any_sync(T, " + val(*a.at(0), kU32) + ", " + bits(1) + ");");
       return res(t, kU32);
     }
+    if (m.half_floats && (m.known.empty() || m.known.count("nfc_hr"))) {
+      const int n = b.compare(0, 2, "h2") == 0 || b == "f22h2_rn" || b.find("2_mask") != string::npos ? 2 : 1;
+      auto ftemp = [&](const string &e) { const string t = temp("f32"); line(t + " = " + e + ";"); return t; };
+      auto made = [&](const string &l, const string &h2) {   // the bits of the floats
+        Val v = res(n == 2 && !h2.empty() ? "nfc_hpk2(" + l + ", " + h2 + ")" : "nfc_hpk(" + l + ")", h2.empty() ? kU16 : kU32);
+        v.fl = l;
+        v.fh = h2;
+        return v;
+      };
+      auto word = [&](size_t i) { return conv(operand(*a.at(i)), n == 2 ? kU32 : kU16); };
+      if (auto it = half_arith().find(b); it != half_arith().end() && static_cast<int>(a.size()) == it->second.second) {
+        string t[2];
+        for (int k = 0; k < n; k++) {
+          string l;
+          for (size_t i = 0; i < a.size(); i++) l += (i ? ", " : "") + half_f(*a[i], n, k);
+          t[k] = ftemp(string(it->second.first) + "(" + l + ")");
+        }
+        return made(t[0], t[1]);
+      }
+      if ((b == "hmax" || b == "hmin" || b == "h2max" || b == "h2min") && a.size() == 2) {   // one of the two, its bits as they are
+        const string f = b.back() == 'x' ? "nfc_hmax_a(" : "nfc_hmin_a(";
+        string c[2], t[2], e;
+        for (int k = 0; k < n; k++) {
+          const string x = half_f(*a[0], n, k), y = half_f(*a[1], n, k);
+          c[k] = temp("bool");
+          line(c[k] + " = " + f + x + ", " + y + ");");
+          t[k] = ftemp(c[k] + " ? " + x + " : " + y);
+        }
+        const string x = word(0), y = word(1);
+        if (n == 1) e = "(" + c[0] + " ? " + x + " : " + y + ")";
+        else e = "(((" + c[0] + " ? " + x + " : " + y + ") & 0xffffu) | ((" + c[1] + " ? " + x + " : " + y + ") & 0xffff0000u))";
+        Val v = res(e, n == 2 ? kU32 : kU16);
+        v.fl = t[0];
+        v.fh = t[1];
+        return v;
+      }
+      if ((b == "h2neg" || b == "h2abs") && a.size() == 1) {
+        Val v = res("nfc_" + b + "(T, " + word(0) + ")", kU32);
+        const string f = b == "h2neg" ? "nfc_hneg_f(" : "nfc_habs_f(";
+        v.fl = ftemp(f + half_f(*a[0], 2, 0) + ")");
+        v.fh = ftemp(f + half_f(*a[0], 2, 1) + ")");
+        return v;
+      }
+      static const std::map<string, string> cmp = {{"hgt", ">"}, {"hlt", "<"}, {"hge", ">="}, {"hle", "<="}, {"heq", "=="}};
+      if (auto it = cmp.find(b.substr(0, 3)); it != cmp.end() && a.size() == 2 && (b.size() == 3 || b.substr(3) == "2_mask")) {
+        string c[2];
+        for (int k = 0; k < n; k++) c[k] = "(" + half_f(*a[0], n, k) + " " + it->second + " " + half_f(*a[1], n, k) + ")";
+        if (n == 1) return res(c[0], kBool);
+        return res("((" + c[0] + " ? 0xffffu : 0u) | (" + c[1] + " ? 0xffff0000u : 0u))", kU32);
+      }
+      if (b == "hne" && a.size() == 2) {
+        const string x = half_f(*a[0], 1, 0), y = half_f(*a[1], 1, 0);
+        return res("(" + x + " < " + y + " || " + x + " > " + y + ")", kBool);
+      }
+      if (b == "h2f" && a.size() == 1 && is_reg(*a[0]) && regs.at(a[0]->text).half == 1) return res(regs.at(a[0]->text).var + "_l", kF32);
+      if (b == "f2h_rn" && a.size() == 1) return made(ftemp("nfc_hr(" + val(*a[0], kF32) + ")"), "");
+      if (b == "f22h2_rn" && a.size() == 2) {
+        const string l = ftemp("nfc_hr(" + val(*a[0], kF32) + ")");
+        return made(l, ftemp("nfc_hr(" + val(*a[1], kF32) + ")"));
+      }
+      if (b == "h2pack" && a.size() == 2) {
+        Val v = res("nfc_h2pack(T, " + conv(operand(*a[0]), kU16) + ", " + conv(operand(*a[1]), kU16) + ")", kU32);
+        v.fl = ftemp(half_f(*a[0], 1, 0));
+        v.fh = ftemp(half_f(*a[1], 1, 0));
+        return v;
+      }
+      if ((b == "h2lane0" || b == "h2lane1") && a.size() == 1) {
+        Val v = res("nfc_" + b + "(T, " + conv(operand(*a[0]), kU32) + ")", kU16);
+        v.fl = ftemp(half_f(*a[0], 2, b == "h2lane1"));
+        return v;
+      }
+    }
     string f = b;
     if (b.compare(0, 7, "atomic_") == 0) {   // atomic_OP_i, atomic_uOP_i (unsigned), atomic_OP_l, atomic_OP_f
       const char suffix = b.back();
@@ -550,6 +867,24 @@ struct Fn {
     const string r = temp(cty(*ty));
     line(r + " = " + (is_ptr(*ty) ? "(u8 *)" + e : ty->is_bool ? "(" + e + " != 0)" : "(" + cty(*ty) + ")" + e) + ";");
     return {r, *ty};
+  }
+
+  // Inline PTX on halves whose result keeps its floats. false: asm_stmt's.
+  bool asm_half(const Node &s) {
+    if (!m.half_floats || (!m.known.empty() && !m.known.count("nfc_hr"))) return false;
+    string t;
+    for (char c : at(s, 1).text) if (!isspace(static_cast<unsigned char>(c))) t += c;
+    if (t != "ex2.approx.f16x2%0,%1;" || s.items.size() != 4) return false;
+    const Cell d = cell_at(at(at(s, 2), 2));
+    if (!d.s || d.s->cell != 4 || size_of(parse_type(&at(at(s, 2), 3))) != 4) return false;
+    const Node &in = at(at(s, 3), 2);
+    const string l = temp("f32"), h = temp("f32");
+    line(l + " = nfc_hex2_f(" + half_f(in, 2, 0) + ");");
+    line(h + " = nfc_hex2_f(" + half_f(in, 2, 1) + ");");
+    line("NFC_ST(u32, " + pval(at(at(s, 2), 2)) + ", nfc_hpk2(" + l + ", " + h + "));");
+    line(cell_var(d, 0) + " = " + l + ";");
+    line(cell_var(d, 1) + " = " + h + ";");
+    return true;
   }
 
   // Inline PTX: the templates below, each by its meaning.
@@ -627,8 +962,13 @@ struct Fn {
       const string r = "t" + num(nid++);
       decls.push_back("f32 " + r + "[4];");
       string l = "T, " + r;
-      for (size_t i = 4; i < (wide ? 10u : 7u); i++) l += ", " + in(i, kU32);
-      line(string(wide ? "nfc_mma16(" : "nfc_mma8(") + l + ", " + in(wide ? 10 : 7, kF32) + ");");
+      const bool fl = m.half_floats && (m.known.empty() || m.known.count("nfc_mma16f"));   // the halves' floats, where they are kept
+      for (size_t i = 4; i < (wide ? 10u : 7u); i++) {
+        if (fl && size_of(operand(at(*o.at(i), 2)).ty) == 4 && !is_float(operand(at(*o.at(i), 2)).ty)) l += ", " + half_f(at(*o.at(i), 2), 2, 0) + ", " + half_f(at(*o.at(i), 2), 2, 1);
+        else if (fl) l += ", NFC_HL(" + in(i, kU32) + ")";
+        else l += ", " + in(i, kU32);
+      }
+      line(string(wide ? "nfc_mma16" : "nfc_mma8") + (fl ? "f(" : "(") + l + ", " + in(wide ? 10 : 7, kF32) + ");");
       for (size_t i = 0; i < 4; i++) set(i, r + "[" + num(static_cast<ll>(i)) + "]", kF32);
       return;
     }
@@ -640,6 +980,16 @@ struct Fn {
     const Reg &r = regs.at(reg);
     const Val x = rval(v, r.ty);
     if (!x.e.empty()) line(r.var + " = " + conv(x, r.ty) + ";");
+    if (r.half && !x.e.empty()) {
+      const bool has = !x.fl.empty() && (r.half == 2) == !x.fh.empty() && size_of(x.ty) == r.ty.size;
+      if (has && x.fl != r.var + "_l") {
+        line(r.var + "_l = " + x.fl + ";");
+        if (r.half == 2) line(r.var + "_h = " + x.fh + ";");
+      } else if (!has) {
+        line(r.var + "_l = nfc_h2f(0, (u16)" + r.var + ");");
+        if (r.half == 2) line(r.var + "_h = nfc_h2f(0, (u16)((u32)" + r.var + " >> 16));");
+      }
+    }
   }
   static const Node *part(const Node &s, const char *h) {
     for (const Node &c : s.items) if (head_of(c) == h) return &c;
@@ -664,10 +1014,13 @@ struct Fn {
     } else if (h == "store" || h == "store.v") {
       const Ty t = parse_type(&at(s, 1));
       store_to(pval(at(s, 2)), t, val(at(s, 3), t), h == "store.v");
+      if (h == "store") if (const Cell c = cell_at(at(s, 2)); c.s) cell_floats(c, &at(s, 3));
     } else if (h == "copy") {
       line("__builtin_memmove(" + pval(at(s, 2)) + ", " + pval(at(s, 3)) + ", (size_t)(" + (is_reg(at(s, 1)) ? operand(at(s, 1)).e : num(int_of(at(s, 1)))) + "));");
+      if (!is_reg(at(s, 1))) cells_written(at(s, 2), int_of(at(s, 1)), &at(s, 3));
     } else if (h == "zero-fill") {
       line("__builtin_memset(" + pval(at(s, 2)) + ", 0, (size_t)(" + (is_reg(at(s, 1)) ? operand(at(s, 1)).e : num(int_of(at(s, 1)))) + "));");
+      if (!is_reg(at(s, 1))) cells_written(at(s, 2), int_of(at(s, 1)), nullptr);
     } else if (h == "if") {
       const Node *t = part(s, "then"), *e = part(s, "else");
       if (!t) throw BadIR("if without then");
@@ -724,7 +1077,11 @@ struct Fn {
       if (loops.empty()) throw BadIR("continue outside a loop");
       line("goto c" + num(loops.back()) + ";");
     } else if (h == "ptx-asm") {
-      asm_stmt(s);
+      if (!asm_half(s)) {
+        asm_stmt(s);
+        for (size_t i = 2; i < s.items.size(); i++)
+          if (at(s.items[i], 1).text == "out") if (const Cell c = cell_at(at(s.items[i], 2)); c.s) cell_floats(c, nullptr);
+      }
     } else if (h == "return") {
       if (!ret) line("return;");
       else line("return " + val(at(s, 1), *ret) + ";");
@@ -755,9 +1112,14 @@ struct Fn {
     nid = 0;
     for (const string &n : slot_order) {
       const Slot &s = slots[n];
-      decls.push_back("_Alignas(" + num(std::min(64LL, std::max(1LL, s.align))) + ") u8 " + s.var + "[" + num(std::max(1LL, s.size)) + "];");
+      decls.push_back("_Alignas(" + num(std::min(64LL, std::max(s.size >= 8 ? 8LL : s.size >= 4 ? 4LL : s.size >= 2 ? 2LL : 1LL, s.align))) + ") u8 " + s.var + "[" + num(std::max(1LL, s.size)) + "];");
+      for (size_t i = 0; i < s.half.size(); i++)
+        if (s.half[i]) decls.push_back("f32 " + s.var + "_" + num(static_cast<ll>(i)) + "l = 0" + (s.cell == 4 ? ", " + s.var + "_" + num(static_cast<ll>(i)) + "h = 0;" : ";"));
     }
-    for (const string &n : reg_order) decls.push_back(cty(regs[n].ty) + " " + regs[n].var + ";");
+    for (const string &n : reg_order) {
+      decls.push_back(cty(regs[n].ty) + " " + regs[n].var + ";");
+      if (regs[n].half) decls.push_back("f32 " + regs[n].var + "_l = 0" + (regs[n].half == 2 ? ", " + regs[n].var + "_h = 0;" : ";"));
+    }
     int k = 0;
     for (const Param &p : params) {
       const Reg &r = regs.at(p.reg);
@@ -771,6 +1133,10 @@ struct Fn {
       } else {
         line(r.var + " = p" + num(k) + ";");
       }
+      if (r.half) {
+        line(r.var + "_l = nfc_h2f(0, (u16)" + r.var + ");");
+        if (r.half == 2) line(r.var + "_h = nfc_h2f(0, (u16)((u32)" + r.var + " >> 16));");
+      }
       k++;
     }
     for (const Node *s : body) stmt(*s);
@@ -782,7 +1148,7 @@ struct Fn {
 };
 
 struct Input {
-  bool parts = false;
+  bool parts = false, half_bits = false;
   string src, out, header;
   std::vector<string> kernels;
   std::set<string> vars;
@@ -827,6 +1193,7 @@ string c_string(const string &s) {
 
 int run(const Input &in) {
   Module m;
+  m.half_floats = !in.half_bits;
   if (!in.header.empty()) {
     std::ifstream f(in.header);
     if (!f) throw BadIR("cannot read " + in.header);
@@ -1073,6 +1440,7 @@ int main(int argc, char **argv) {
     else if (a.rfind("--out=", 0) == 0) in.out = a.substr(6);
     else if (a.rfind("--header=", 0) == 0) in.header = a.substr(9);
     else if (a == "--parts") in.parts = true;
+    else if (a == "--half-bits") in.half_bits = true;
     else if (a.rfind("--pack=", 0) == 0) image = a.substr(7);
     else if (a.rfind("--arch=", 0) == 0) arch = a.substr(7);
     else if (a.rfind("--", 0) == 0) { std::cerr << "pathb-c-emit: unknown option " << a << "\n"; return 1; }

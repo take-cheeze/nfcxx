@@ -136,6 +136,33 @@ class Ints:
         got = self.op("CumSum", self.int(a), self.const(axis, np.int64), exclusive=int(before))
         return Val(a.h, a.w, lo, hi, i32=got)
 
+    def recur(self, v, axis, table):
+        """What goes along the rows (axis 3) or down the columns (2): r = v at the first place, then
+        r = v + table[(r before - v + 65536) // 16]. v and r are 0 to 65535 (the caller's table must keep r there), the table has
+        8192 numbers. An ONNX Scan, whose state is -1 before the first place; host_image knows this body."""
+        assert axis in (2, 3) and v.lo >= 0 and v.hi <= 65535 and len(table) == 8192
+        lo, hi = max(0, v.lo + min(table)), min(65535, v.hi + max(table))
+        x, n = self.int(v), v.size[3 - axis]  # n: the places of the state
+        self.count += 1
+        name = f"{self.prefix}s{self.count}"
+
+        def shaped(what, dims):
+            return helper.make_tensor_value_info(f"{name}_{what}", TensorProto.INT32, dims)
+
+        def node(op, ins, out):
+            return helper.make_node(op, [f"{name}_{i}" for i in ins], [f"{name}_{out}"])
+        inits = [numpy_helper.from_array(np.asarray(value, np.int32), f"{name}_{what}") for what, value in
+                 (("zero", 0), ("bias", 65536), ("step", 16), ("table", table))]
+        body = helper.make_graph(
+            [node("Less", ("r", "zero"), "first"), node("Sub", ("r", "x"), "d"), node("Add", ("d", "bias"), "e"), node("Div", ("e", "step"), "i"),
+             node("Gather", ("table", "i"), "t"), node("Add", ("x", "t"), "f"), node("Where", ("first", "x", "f"), "new"),
+             node("Identity", ("new",), "out")],
+            name, [shaped("r", [1, 1, n]), shaped("x", [1, 1, n])], [shaped("new", [1, 1, n]), shaped("out", [1, 1, n])], inits)
+        out = f"{self.prefix}n{self.count}"
+        self.nodes.append(helper.make_node("Scan", [self.const(np.full((1, 1, n), -1)), x], [f"{out}_last", out], body=body,
+                                           num_scan_inputs=1, scan_input_axes=[axis], scan_output_axes=[axis]))
+        return Val(v.h, v.w, lo, hi, i32=out)
+
     def mul(self, a, k):
         if isinstance(k, Val):
             ends = [x * y for x in (a.lo, a.hi) for y in (k.lo, k.hi)]

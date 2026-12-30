@@ -1,0 +1,1 @@
+Bare-metal RV32 on several harts: atomic loads and `std::atomic_thread_fence` fence; with the A extension the runtime's lock holds across harts and function-local statics are made once. Tested on four harts of qemu (`tests/pathb-cg/rv32/smp`).

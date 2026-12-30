@@ -1,0 +1,1 @@
+- The borrow checker does less work outside what it keeps between runs: rechecking an 89 MB IR dump with every result kept takes about 6% less time natively (11.3 to 10.6 s).

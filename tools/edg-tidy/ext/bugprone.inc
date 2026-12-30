@@ -1,5 +1,9 @@
 /* bugprone: semantic checks, included into edg_tidy_bridge.cc. */
 
+namespace tidymod {
+static std::string type_text(a_type_ptr t);
+}
+
 namespace bp {
 
 /* ---- types ---- */
@@ -264,6 +268,8 @@ struct Visitor {
   virtual void stmt(a_statement_ptr) {}
   virtual void init(a_variable_ptr, a_dynamic_init_ptr) {}
   virtual void construct(a_dynamic_init_ptr) {}
+  /* An element of a braced aggregate, before it is walked. */
+  virtual void element(a_dynamic_init_ptr) {}
   virtual void enter_try(a_try_supplement_ptr) {}
   virtual void leave_try() {}
   virtual ~Visitor() {}
@@ -278,9 +284,14 @@ struct Walker {
 
   void constant(a_constant_ptr c) {
     if (c == NULL) return;
-    if (c->expr != NULL && c->expr->kind == enk_operation) expr(c->expr);
+    if (c->expr != NULL && (c->expr->kind == enk_operation || c->expr->kind == enk_temp_init)) expr(c->expr);
+    /* A folded cast keeps what was written one constant down. */
+    if (c->expr != NULL && c->expr->kind == enk_constant && c->expr->variant.constant.ptr != c) {
+      constant(c->expr->variant.constant.ptr);
+    }
     if (c->kind == ck_aggregate) {
       for (a_constant_ptr m = c->variant.aggregate.first_constant; m != NULL; m = m->next) {
+        if (m->kind == ck_dynamic_init) v.element(m->variant.dynamic_init.ptr);
         constant(m);
       }
     } else if (c->kind == ck_dynamic_init) {
@@ -344,6 +355,8 @@ struct Walker {
         break;
       case enk_condition:
         if (e->variant.condition != NULL) {
+          statement(e->variant.condition->initialization);
+          tidy_condition_decls(e->variant.condition->initialization, [&](a_dynamic_init_ptr d) { dynamic(d); });
           dynamic(e->variant.condition->dynamic_init);
           expr(e->variant.condition->expr);
         }
@@ -673,17 +686,37 @@ static void check_exception_escape(a_routine_ptr r) {
   tidy_report(&r->source_corresp.decl_position, "bugprone-exception-escape", msg.c_str());
 }
 
+static void enum_member(a_type_ptr t, const a_source_position &name);
+static void check_captured_this(a_type_ptr t);
 #include "bugprone_types.inc"
 #include "bugprone_body.inc"
 
+/* A comparison that depends on a template argument is seen only here. */
+struct InstanceChecks : Visitor {
+  void expr(an_expr_node_ptr e) override {
+    if (e->kind == enk_operation) check_pmf_compare(e);
+  }
+};
+
 static void on_routine(a_routine_ptr r, a_type_ptr owner) {
-  if (r->compiler_generated || is_instance(r)) return;
+  if (r->compiler_generated) return;
+  if (is_instance(r)) {
+    a_line_number at_line = 0;
+    static std::unordered_set<const void *> walked;
+    if (!tidy_in_primary(&r->source_corresp.decl_position, &at_line) || !walked.insert(r).second) return;
+    InstanceChecks c;
+    Walker w(c);
+    ++g_in_instance;
+    w.body(r);
+    --g_in_instance;
+    return;
+  }
   a_line_number line = 0;
   if (!tidy_in_primary(&r->source_corresp.decl_position, &line)) return;
   static std::unordered_set<const void *> done;
   if (!done.insert(r).second) return;
   check_exception_escape(r);
-  check_captured_this(r);
+  check_enum_inits(r);
   check_setter(r);
   BodyChecks c;
   c.routine = r;
@@ -703,8 +736,55 @@ static void on_scope(a_scope_ptr s) {
   }
 }
 
+/* The floating variables `e` names, or, with `written`, those it assigns. */
+static void float_variables(an_expr_node_ptr e, bool written, std::vector<a_variable_ptr> &out) {
+  for (; e != NULL; e = e->next) {
+    if (e->kind == enk_variable && !written) {
+      a_variable_ptr v = e->variant.variable.ptr;
+      a_type_ptr t = v != NULL ? skip_typerefs(v->type) : NULL;
+      if (t != NULL && t->kind == tk_pointer && t->variant.pointer.is_reference) {
+        t = skip_typerefs(t->variant.pointer.type);
+      }
+      if (t != NULL && t->kind == tk_float) out.push_back(v);
+      continue;
+    }
+    if (e->kind != enk_operation) continue;
+    const an_expr_operator_kind op = e->variant.operation.kind;
+    an_expr_node_ptr o = e->variant.operation.operands;
+    if (written && (op == eok_post_incr || op == eok_post_decr || op == eok_pre_incr || op == eok_pre_decr ||
+                    (op >= eok_assign && op <= eok_xor_assign))) {
+      an_expr_node_ptr target = o;
+      /* Through a reference variable. */
+      if (target != NULL && target->kind == enk_operation &&
+          target->variant.operation.kind == eok_ref_indirect) {
+        target = target->variant.operation.operands;
+      }
+      if (target != NULL && target->kind == enk_variable) out.push_back(target->variant.variable.ptr);
+    }
+    float_variables(o, written, out);
+  }
+}
+
+/* A `for` whose condition names a floating variable that its increment sets. */
+static void on_float_loop(a_statement_ptr s) {
+  if (s->kind != stmk_for || s->expr == NULL || s->variant.for_loop.extra_info == NULL) return;
+  an_expr_node_ptr step = s->variant.for_loop.extra_info->increment;
+  if (step == NULL) return;
+  std::vector<a_variable_ptr> tested, set;
+  float_variables(s->expr, false, tested);
+  if (tested.empty()) return;
+  float_variables(step, true, set);
+  for (a_variable_ptr v : set) {
+    if (std::find(tested.begin(), tested.end(), v) == tested.end()) continue;
+    tidy_report(&step->expr_range.start, "cert-flp30-c",
+                "loop induction expression should not have floating-point type");
+    return;
+  }
+}
+
 static RegisterSem reg([] {
   SemExtension e;
+  e.statement = on_float_loop;
   e.routine = on_routine;
   e.scope = on_scope;
   e.type = on_type;

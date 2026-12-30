@@ -14,6 +14,7 @@
 # CHECKS=1 with TTY=: features.cpp instead, without kernels: std::atomic, long double and float arithmetic on the board's CPU.
 # CPU_TYPE is LiteX's CPU for the board then, vexriscv; CPU_TYPE=femtorv CPU_VARIANT=petitbateau has an FPU for float (NFCXX=1
 # compiles for rv32f then; LiteX downloads the CPU's Verilog into the working directory, where this leaves it).
+# HARTS=2 with CHECKS=1 and CPU_VARIANT=minimal: a second such CPU and a lock in the SoC, and harts.cpp on both.
 # MNIST=DIR with the data set, with CPU=1 or TTY=: the digit classifier of tests/veryl/onnx/mnist_model.py instead of those
 # kernels, with 8 products a cycle (LANES=4: 4), on the first IMAGES (1000 simulated, 100 on the board) of the test set. Needs
 # an $ONNX_PYTHON (default $PYTHON) with onnx, onnxruntime and numpy.
@@ -26,6 +27,7 @@
 # PAIRS=0, with CNN: each layer on its own, none in turns with the next.
 # RELAYS=0, with CONV or CNN: no groups of kernels that relieve one another (Relay in ../nvdla/driver.h).
 # If CNN has inputs.bin, labels.bin and reference.bin, those are taken, for any network (../nvdla/resnet8.py).
+# A run on the board that fails keeps what the board sent, in a file under $TMPDIR whose name it prints.
 # Skips unless scripts/setup-pathb.sh and setup-veryl.rb have run and $PYTHON (default python3) has litex (with CPU or on the board
 # also litex-boards, litedram, the VexRiscv, picolibc and compiler-rt packages, meson, ninja and a riscv64-unknown-elf-gcc in PATH).
 set -euo pipefail
@@ -42,7 +44,16 @@ tool=$([ -n "$tty" ] && echo "$loader" || echo verilator)
 command -v "$tool" >/dev/null || { echo "skip: no $tool"; exit 0; }
 [ -z "$tty${CPU:-}" ] || command -v riscv64-unknown-elf-gcc >/dev/null || { echo "skip: no riscv64-unknown-elf-gcc"; exit 0; }
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+# What the board sent is all there is to tell why a run on it failed, and it may not happen again: that is kept.
+end() {
+  local status=$?
+  if [ $status != 0 ] && [ -s "$tmp/raw" ]; then
+    local kept
+    kept=$(mktemp "${TMPDIR:-/tmp}/veryl-board-XXXXXX.log") && cp "$tmp/raw" "$kept" && echo "what the board sent: $kept"
+  fi
+  rm -rf "$tmp"
+}
+trap end EXIT
 kernels=() parts=1 run_firmware="#include \"$here/firmware.cpp\""
 if [ -n "${MNIST:-}" ]; then
   mkdir "$tmp/model"
@@ -139,7 +150,9 @@ $(for size in "${sizes[@]}"; do echo "#define ${size/=/ }"; done)
 #include \"$here/cnn.cpp\""
   fi
 fi
-if [ -n "${CHECKS:-}" ]; then run_firmware="#include \"$here/features.cpp\""; fi
+if [ -n "${CHECKS:-}" ]; then
+  run_firmware="#include \"$here/$([ "${HARTS:-1}" = 2 ] && echo harts || echo features).cpp\""
+fi
 for k in matmul:64 pipe:64 dot:32; do # 32 elements are too few for dot
   if [ -n "${MNIST:-}${CONV:-}${CHECKS:-}" ]; then break; fi
   name=${k%:*}

@@ -18,6 +18,7 @@ F cache.log
 | cwd: WORK/sb
 | out: WORK/sb/main.o
 | src: WORK/sb/main.cpp
+| NFCXX_BORROWCK=warn
 | NFCXX_CC=WORK/tree/scripts/gcc-cc.rb
 | SRCSHA  -
 | SRCSHA  -
@@ -40,6 +41,7 @@ F cache.log
 | cwd: WORK/sb
 | out: WORK/sb/main.o
 | src: WORK/sb/main.cpp
+| NFCXX_BORROWCK=warn
 | NFCXX_CC=WORK/tree/scripts/gcc-cc.rb
 | SRCSHA  -
 | SRCSHA  -

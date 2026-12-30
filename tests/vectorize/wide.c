@@ -41,6 +41,16 @@ LOOP(s63, p[i] >> 63)
 LOOP(sprod, ((int64_t)a[i] * b[i]) >> 7)
 LOOP(uprod, (int64_t)((U)u[i] * v[i]) >> 7)
 LOOP(narrow, (int32_t)(((int64_t)(a[i] + b[i]) * 950314461429ll + 2147483648ll) >> 32))
+// a signed shift that is cut to 32 bits and extended again: the lane as it is where the shift leaves 32 bits, else not
+LOOP(back32, (int64_t)(int32_t)(p[i] >> 32) * b[i])
+LOOP(back16, (int64_t)(int32_t)(p[i] >> 16) * b[i])
+LOOP(uback, (int64_t)(uint32_t)(p[i] >> 32))
+LOOP(twice, (int64_t)(int32_t)((uint32_t)(p[i] >> 32) + 1u))
+// one that is only read for its low 32 bits (a shift without a sign gives them up to 32 places), and ones read for more
+LOOP(low8, (int32_t)((uint32_t)(p[i] >> 8) + 540u))
+LOOP(low32, (int32_t)((uint32_t)(p[i] >> 32) + 540u))
+LOOP(low33, (int32_t)((uint32_t)(p[i] >> 33) + 540u))
+LOOP(both, (p[i] >> 20) + (int32_t)((uint32_t)(p[i] >> 20) + 1u))
 __attribute__((noinline)) static int64_t dot(const int32_t *a, const int32_t *b, int n) {
   U s = 0;
   for (int i = 0; i < n; i++) s += (U)(((int64_t)a[i] * b[i]) >> 3);
@@ -71,6 +81,7 @@ int main(void) {
 #define RUN(f) memset(o, 0, sizeof o), f(o, A, B, UA, VA, H, P, Q, N - r); for (int i = 0; i < N; i++) s = fold(s, (U)o[i]);
     RUN(ss) RUN(uu) RUN(su) RUN(sh) RUN(sk) RUN(big) RUN(uk) RUN(ll) RUN(ls) RUN(sum) RUN(square) RUN(wraps) RUN(wrap32)
     RUN(s0) RUN(s1) RUN(s32) RUN(s63) RUN(sprod) RUN(uprod) RUN(narrow)
+    RUN(back32) RUN(back16) RUN(uback) RUN(twice) RUN(low8) RUN(low32) RUN(low33) RUN(both)
     s = fold(s, (U)dot(A, B, N - r));
   }
   printf("%016llx\n", (unsigned long long)s);

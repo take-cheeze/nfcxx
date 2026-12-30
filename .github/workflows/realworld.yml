@@ -58,6 +58,7 @@ jobs:
             pathb: true   # run_doctest.sh builds with Path B
             run: |
               tests/realworld/run_doctest.sh
+              tests/realworld/run_sceptre.sh
               tests/realworld/run_mruby.sh
               tests/realworld/run_optcarrot.sh
 

@@ -112,3 +112,16 @@ cp "$D/m.cc" "$D/m.orig"
 robust_run --fix >/dev/null
 assert_contains "robust: fix applied in the header" "$(cat "$D/inc/own.h")" "void run(int a) override;"
 assert_eq "robust: main file untouched" "$(cat "$D/m.cc")" "$(cat "$D/m.orig")"
+
+# A std::tie of more values than EDG's default instantiation depth of 64: the
+# file has no compile error, as with clang's depth of 1024.
+{
+  printf '#include <tuple>\nvoid f(int &p) {\n'
+  for i in $(seq 0 79); do printf '  int v%s = 0;\n' "$i"; done
+  printf '  auto t = std::tie(v0'
+  for i in $(seq 1 79); do printf ', v%s' "$i"; done
+  printf ');\n  std::get<0>(t) = p;\n}\n'
+} >"$TMP/deep.cpp"
+out=$("$BIN" --semantic --checks='-*,misc-const-correctness' "$TMP/deep.cpp" -- -std=c++17 2>&1 || true)
+assert_not_contains "robust: deep template instantiation" "$out" "compiler error"
+assert_contains "robust: deep template file is checked" "$out" "misc-const-correctness"
