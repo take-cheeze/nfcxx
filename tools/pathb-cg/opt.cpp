@@ -471,6 +471,41 @@ struct Opt {
       int64_t v;
       if (eval(i, f.num(i.a), nb ? f.num(i.b) : 0, &v)) return f.number(v);
     }
+    if (na && (i.op == Sitof || i.op == Uitof)) {
+      const int64_t raw = f.num(i.a);
+      // Only fold integers represented exactly in the target float format (exact in all IEEE-754 rounding modes).
+      const uint64_t lim = i.cls == D ? (1ull << 53) : (1ull << 24);
+      if (i.op == Sitof) {
+        const int64_t a = i.acls == W ? (int64_t)(int32_t)raw : raw;
+        const uint64_t mag = a < 0 ? 0ull - (uint64_t)a : (uint64_t)a;
+        if (mag <= lim) {
+          if (i.cls == D) {
+            double d = (double)a;
+            uint64_t bits = 0;
+            memcpy(&bits, &d, 8);
+            return f.number((int64_t)bits);
+          }
+          float s = (float)a;
+          uint32_t bits = 0;
+          memcpy(&bits, &s, 4);
+          return f.number((int64_t)bits);
+        }
+      } else {
+        const uint64_t a = i.acls == W ? (uint64_t)(uint32_t)raw : (uint64_t)raw;
+        if (a <= lim) {
+          if (i.cls == D) {
+            double d = (double)a;
+            uint64_t bits = 0;
+            memcpy(&bits, &d, 8);
+            return f.number((int64_t)bits);
+          }
+          float s = (float)a;
+          uint32_t bits = 0;
+          memcpy(&bits, &s, 4);
+          return f.number((int64_t)bits);
+        }
+      }
+    }
     if (i.op != Cmp && i.op != Ext && isfp(i.cls)) return 0;
     if ((i.op == Ftosi || i.op == Ftoui) && i.acls == D)   // (a float as a double has its value)
       if (Ins *d = def(i.a); d && d->op == Exts && d->a > 0 && P == L) i.a = d->a, i.acls = S;
@@ -4061,6 +4096,73 @@ static bool forward_copies(Fn &f) {
   return any;
 }
 
+// Fold conditional branches whose condition became a constant after jump threading / block merging.
+static bool fold_const_jnz(Fn &f) {
+  bool any = false;
+  auto const_val = [&](Ref r, int64_t &v) -> bool {
+    for (int hop = 0; hop < 4; hop++) {
+      if (r < 0) {
+        if (!f.isnum(r)) return false;
+        v = f.num(r);
+        return true;
+      }
+      if (r == 0) return false;
+      const Tmp &t = f.tmp[r];
+      if (t.blk < 0) return false;
+      const Blk &db = f.blk[t.blk];
+      if (t.ins < 0) {
+        bool stepped = false;
+        for (const Phi &p : db.phi) {
+          if (p.to != r) continue;
+          if (p.arg.empty()) return false;
+          if (p.arg.size() == 1) {
+            r = p.arg[0];
+            stepped = true;
+            break;
+          }
+          int64_t first = 0;
+          if (!f.isnum(p.arg[0])) return false;
+          first = f.num(p.arg[0]);
+          for (size_t k = 1; k < p.arg.size(); k++)
+            if (!f.isnum(p.arg[k]) || f.num(p.arg[k]) != first) return false;
+          v = first;
+          return true;
+        }
+        if (stepped) continue;
+        return false;
+      }
+      if ((size_t)t.ins >= db.ins.size()) return false;
+      const Ins &di = db.ins[t.ins];
+      if (di.op == Copy && di.to == r) {
+        r = di.a;
+        continue;
+      }
+      return false;
+    }
+    return false;
+  };
+  for (int32_t bi : f.order) {
+    Blk &b = f.blk[bi];
+    if (b.jt != Jnz || b.s1 < 0 || b.s2 < 0 || b.eh >= 0) continue;
+    int64_t v = 0;
+    if (b.s1 == b.s2) {
+      b.jt = Jjmp;
+      b.jarg = 0;
+      b.s2 = -1;
+      any = true;
+      continue;
+    }
+    if (!const_val(b.jarg, v)) continue;
+    const int32_t target = (int32_t)v != 0 ? b.s1 : b.s2;
+    b.jt = Jjmp;
+    b.jarg = 0;
+    b.s1 = target;
+    b.s2 = -1;
+    any = true;
+  }
+  return any;
+}
+
 void optimize(Module &m, Fn &f) {
   {
     const auto &sizes = m.sizes ? *m.sizes : m.symsize;
@@ -4128,6 +4230,13 @@ void optimize(Module &m, Fn &f) {
       ch = true;
     }
     if (f.order.size() > 1 && merge_blocks(f)) {
+      repair(f);
+      place(f);
+      count_uses(f);
+      ch = true;
+    }
+    if (fold_const_jnz(f)) {
+      prune_edges(f);
       repair(f);
       place(f);
       count_uses(f);
