@@ -199,3 +199,49 @@ void f(const W& w, const std::vector<N>& v, std::unique_ptr<N>& u, N* p, W* q, i
 REAL_EOF
 real_case performance-unnecessary-copy-initialization "$TMP/real/copy_source_x.cc" \
   "12:15 19:39 21:37 22:22"
+
+echo "=== real: misc_use_anonymous_namespace_decls ==="
+cat > "$TMP/real/misc_use_anonymous_namespace_decls.cc" <<'REAL_EOF'
+enum { None, One } mode = None;
+enum : int { kA = 1 };
+struct S { enum { X } x; };
+void f() { enum { L1 } l = L1; (void)l; }
+typedef enum { T1 } T;
+namespace N { enum { Q }; }
+static void a(int);
+static void a(int);
+static void a(int) {}
+static void b() {}
+static void b();
+#define FN(n) static void n()
+FN(c);
+FN(c) {}
+static int v;
+extern int w;
+static int w2 = 0;
+REAL_EOF
+real_case misc-use-anonymous-namespace "$TMP/real/misc_use_anonymous_namespace_decls.cc" \
+  "7:13 8:13 9:13 10:13 11:13 13:4 14:4 15:12 17:12"
+
+echo "=== real: cppcoreguidelines_use_enum_class_decls ==="
+cat > "$TMP/real/cppcoreguidelines_use_enum_class_decls.cc" <<'REAL_EOF'
+enum { None, One } mode = None;
+enum : int { kA = 1 };
+struct S { enum { X } x; };
+void f() { enum { L1 } l = L1; (void)l; }
+typedef enum { T1 } T;
+namespace N { enum { Q }; }
+static void a(int);
+static void a(int);
+static void a(int) {}
+static void b() {}
+static void b();
+#define FN(n) static void n()
+FN(c);
+FN(c) {}
+static int v;
+extern int w;
+static int w2 = 0;
+REAL_EOF
+real_case cppcoreguidelines-use-enum-class "$TMP/real/cppcoreguidelines_use_enum_class_decls.cc" \
+  "1:1 2:1 3:12 4:12 5:9 6:15"

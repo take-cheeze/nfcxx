@@ -825,9 +825,28 @@ static void core_statics(a_scope_ptr s) {
   }
 }
 
+/* clang-tidy reports each declaration of a static function, not only its
+   definition. */
+static void core_static_redeclarations(a_scope_ptr s) {
+  if (core_in_anonymous_namespace(s)) return;
+  for (a_source_sequence_entry_ptr e = s->source_sequence_list; e != NULL; e = e->next) {
+    if (e->entity.kind != iek_src_seq_secondary_decl) continue;
+    a_src_seq_secondary_decl_ptr d = (a_src_seq_secondary_decl_ptr)e->entity.ptr;
+    if (d->entity.kind != iek_routine) continue;
+    a_routine_ptr r = (a_routine_ptr)d->entity.ptr;
+    if (r->compiler_generated || r->storage_class != sc_static || r->special_kind != sfk_none) continue;
+    const char *n = tidy_name(&r->source_corresp);
+    a_line_number line = 0;
+    if (n == NULL || r->source_corresp.is_class_member || !tidy_in_primary(&d->decl_position, &line)) continue;
+    const std::string msg = std::string("function '") + n + "' declared 'static', move to anonymous namespace instead";
+    tidy_report(&d->decl_position, "misc-use-anonymous-namespace", msg.c_str());
+  }
+}
+
 static void core_scope(a_scope_ptr s) {
   if (s->kind != sck_file && s->kind != sck_namespace) return;
   core_statics(s);
+  core_static_redeclarations(s);
   for (a_variable_ptr v = s->variables; v != NULL; v = v->next) core_check_variable(v);
   core_global_initializers(s);
 }

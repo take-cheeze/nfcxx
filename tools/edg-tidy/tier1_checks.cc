@@ -5060,9 +5060,16 @@ void check_wave7_rules(const SourceBuffer &buf, const std::vector<Tok> &toks, bo
           break;
         }
       }
-      if (do_enum_class && !scoped && name != npos && !in_class) {
-        report(toks[name], "cppcoreguidelines-use-enum-class",
-               "enum '" + toks[name].text + "' is unscoped, use 'enum class' instead");
+      if (do_enum_class && !scoped && !in_class) {
+        /* An unnamed one is at its keyword, and goes by its typedef's name. */
+        std::string shown = "(unnamed)";
+        const size_t close = find_matching(toks, j);
+        if (name == npos && i > 0 && id(i - 1, "typedef") && close != npos &&
+            kind(close + 1) == EDG_TOK_IDENTIFIER) {
+          shown = toks[close + 1].text;
+        }
+        report(toks[name != npos ? name : i], "cppcoreguidelines-use-enum-class",
+               "enum '" + (name != npos ? toks[name].text : shown) + "' is unscoped, use 'enum class' instead");
       }
       size_t count = 0, initialized = 0;
       bool first_initialized = false, sequential = true;
