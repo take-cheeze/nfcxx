@@ -314,12 +314,12 @@ edit.call("cmd_line.c", [
 # ... whose wrapper of a reference returns the address of the object it refers to (as clang's; EDG's: that of the reference)
 edit.call("lower_init.c", [
   # an initialization in part of what is no whole variable is not zeroed by anything else. An arm of ?:, `b ? A{v} : A{v, w}`: zero the object
-  ["  if (ipdp->indirect_through_variable || is_vla_type(entity_type)) {\n    /* We're partially initializing an aggregate through a pointer,\n",
-   "  if (ipdp->indirect_through_variable || dip->master_entry != NULL || is_vla_type(entity_type)) {\n    /* We're partially initializing an aggregate through a pointer,\n", 1],
+  ["  if (init_pos_is_indirect(ipdp) || is_vla_type(entity_type)) {\n    /* We're partially initializing an aggregate through a pointer,\n",
+   "  if (init_pos_is_indirect(ipdp) || dip->master_entry != NULL || is_vla_type(entity_type)) {\n    /* We're partially initializing an aggregate through a pointer,\n", 1],
   # ... and a null pointer to data member in the rest is -1, not 0
   ["    (void)recompute_partially_initialized_flag(aggr_const, aggr_type);\n  }  /* if */\n  if (!array_or_vector) {\n    ipdp->not_this_candidate = FALSE;\n",
    "    (void)recompute_partially_initialized_flag(aggr_const, aggr_type);\n  }  /* if */\n" \
-   "  if (!C_mode() && !dtor_case && !ipdp->indirect_through_variable && aggr_const->kind == (a_constant_repr_kind)ck_aggregate) {\n" \
+   "  if (!C_mode() && !dtor_case && !init_pos_is_indirect(ipdp) && aggr_const->kind == (a_constant_repr_kind)ck_aggregate) {\n" \
    "    extern void fill_out_aggregate_ptr_to_data_member_initialization(a_constant_ptr constant);\n" \
    "    a_constant_ptr nfcxx_last = aggr_const->variant.aggregate.last_constant;\n" \
    "    fill_out_aggregate_ptr_to_data_member_initialization(aggr_const);\n" \

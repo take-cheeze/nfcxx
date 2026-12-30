@@ -399,6 +399,14 @@ typedef struct UvChild {
   struct UvChild *next;
 } UvChild;
 static UvChild *uv_children;
+/* The default loop, and whether this process has asked for it: making it costs a child of fork more than the call (libuv
+ * 1.45 to 1.48 start an io_uring whose kernel thread polls on a processor of its own), and a process that never spawned
+ * has no loop for uv_loop_fork to renew. */
+static int uv_loop_asked;
+static uv_loop_t *uv_the_loop(void) {
+  uv_loop_asked = 1;
+  return uv_default_loop();
+}
 
 typedef struct {
   uv_pipe_t pipe;
@@ -476,7 +484,7 @@ static void child_unlink(UvChild *c) {
 
 /* spawn a child with the given descriptors as its 0, 1 and 2: its record (linked into uv_children), or NULL with *err set */
 static UvChild *child_start(const MrbbcUvChildOpts *o, const int fds[3], int *err) {
-  uv_loop_t *loop = uv_default_loop();
+  uv_loop_t *loop = uv_the_loop();
   uv_process_options_t opts;
   uv_stdio_container_t stdio[3];
   UvChild *c = calloc(1, sizeof *c);
@@ -613,7 +621,7 @@ static void child_reap_forked(UvChild *c, int block) {
 /* Process.wait(pid) (pid -1: any child spawned and not waited for): 0 with *done_pid and *status (the wait status), with
  * nohang *done_pid 0 when the child has not ended; 1 when there is no such child (ECHILD). */
 int mrbbc_uv_child_wait(int pid, int nohang, int *done_pid, int *status) {
-  uv_loop_t *loop = uv_default_loop();
+  uv_loop_t *loop = uv_the_loop();
   for (;;) {
     UvChild *c, *found = NULL;
     int any = 0, forked = 0, spawned = 0;
@@ -663,7 +671,7 @@ int mrbbc_uv_child_wait(int pid, int nohang, int *done_pid, int *status) {
 /* Spawn a child and wait for it, its output read from pipes as opts asks (cap->out, cap->err) and its input fed from
  * opts->in_data: 0 with *pid and *status, or a negative error code when it could not be spawned (nothing to free then). */
 int mrbbc_uv_child_run(const MrbbcUvChildOpts *o, MrbbcUvCapture *cap, int *pid, int *status) {
-  uv_loop_t *loop = uv_default_loop();
+  uv_loop_t *loop = uv_the_loop();
   int in_fds[2] = {-1, -1}, out_fds[2] = {-1, -1}, err_fds[2] = {-1, -1}, fds[3] = {o->in_fd, o->out_fd, o->err_fd}, err = 0, done;
   UvReader out, errr;
   UvWriter in;
@@ -949,7 +957,7 @@ int mrbbc_uv_fork(void) {
   if (pid == 0) {
     free(c);
     uv_children = NULL;
-    uv_loop_fork(uv_default_loop());
+    if (uv_loop_asked) uv_loop_fork(uv_default_loop());
     return 0;
   }
   c->pid = (int)pid;

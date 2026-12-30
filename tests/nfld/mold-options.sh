@@ -109,6 +109,7 @@ if nfcxx_mrbbc_fresh "$repo" "$repo/build/mrbbc-scripts/nfld"; then
   check "the compiled linker's table: the same bytes" 'NFCXX_NFLD_BACKEND=mrbbc gcc -B "$nfld" m[0-5].o mm.o w0.o w1.o -o mnat && cmp mruby mnat'
   check "the same by one thread" 'NFCXX_NFLD_BACKEND=mrbbc gcc -B "$nfld" m[0-5].o mm.o w0.o w1.o -o mnat1 -Wl,--threads=1 && cmp mruby mnat1'
   check "the same by processes" 'PARALLEL_MAP_FORK=1 NFCXX_NFLD_BACKEND=mrbbc gcc -B "$nfld" m[0-5].o mm.o w0.o w1.o -o mnatf && cmp mruby mnatf'
+  check "the same with no mapped output" 'NFCXX_NFLD_BACKEND=mrbbc gcc -B "$nfld" m[0-5].o mm.o w0.o w1.o -o mnatm -Wl,--no-mmap-output-file && cmp mruby mnatm'
 elif [ -n "${NFLD_REQUIRE_NATIVE:-}" ]; then
   failed=$((failed + 1)); echo "FAIL no fresh native build (bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=nfld)"
 fi

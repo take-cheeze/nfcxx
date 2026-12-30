@@ -18,6 +18,7 @@ struct FixIt {
   size_t offset = 0;
   size_t length = 0;
   std::string replacement;
+  std::string file = {}; /* empty: the diagnostic's own file */
 };
 
 struct Diagnostic {

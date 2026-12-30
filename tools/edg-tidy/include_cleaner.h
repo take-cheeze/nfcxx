@@ -1,7 +1,9 @@
 #ifndef EDG_TIDY_INCLUDE_CLEANER_H
 #define EDG_TIDY_INCLUDE_CLEANER_H
 
+#include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "diagnostic.h"
@@ -22,7 +24,8 @@ struct IncludeRepeat {
 std::vector<Diagnostic> include_cleaner(const std::string &path, const std::string &text, const std::string &preprocessed,
                                         bool unused_includes, bool missing_includes,
                                         const std::string &ignore_headers,
-                                        std::vector<IncludeRepeat> *uses = nullptr);
+                                        std::vector<IncludeRepeat> *uses = nullptr,
+                                        const std::map<std::pair<uint32_t, uint32_t>, std::string> *refs = nullptr);
 
 /* Whether `text` spells any of the names that check is about. */
 bool may_use_test_case(const std::string &text);

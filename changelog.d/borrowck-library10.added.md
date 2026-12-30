@@ -1,0 +1,1 @@
+- The borrow checker infers summaries of functions that take a pointer by reference (a getter, a constructor, `std::pair<T *, T *>`, `std::swap` of two pointers), and has a contract for the word read of `std::bitset` (`operator[] const`, `test`).

@@ -36,7 +36,7 @@ void ambiguous_reset(const TokenPass &pass) {
   if (!pass.is_cpp || !pass.filter.is_enabled("readability-ambiguous-smartptr-reset-call")) return;
   const std::vector<Tok> &toks = pass.toks;
   const size_t n = toks.size();
-  const auto is = [&](size_t i, const char *s) { return i < n && toks[i].text == s; };
+  const auto is = [&](size_t i, std::string_view s) { return i < n && toks[i].text == s; };
   /* classes with a `reset` callable without arguments, and smart pointers to them */
   std::unordered_set<std::string> resettable;
   for (size_t i = 0; i + 2 < n; ++i) {

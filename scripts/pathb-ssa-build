@@ -1531,20 +1531,26 @@ phase_lap("prune")
 # call (PREFIX.facts: name, risky, callees, tab-separated), and waits for PREFIX.good, the functions of the other parts
 # that let no exception out, which the caller computes from every part's facts. An empty PREFIX.good is the answer when
 # another part failed (the result is then not used).
+scan = nil
 if nothrow_exchange
   facts = Qbe.nothrow_facts(globals + fns)
   File.write("#{nothrow_exchange}.facts.tmp", facts.map { |name, risky, callees| [name, risky ? "1" : "0", *callees].join("\t") + "\n" }.join)
   File.rename("#{nothrow_exchange}.facts.tmp", "#{nothrow_exchange}.facts")
-  waited = 0
-  until File.exist?("#{nothrow_exchange}.good")
-    sleep 0.02
-    waited += 1
-    abort("pathb-ssa-build: no answer to the nothrow exchange (#{nothrow_exchange}.good)") if waited > 30_000   # 10 minutes
+  # The answer is read only for a function with exception tables (Qbe::Fn#eh_nothrow_line). A part that has none, as every
+  # part of a C unit, goes on at once: the parts' times differ, and a part that waits for the slowest one's facts is idle.
+  scan = Qbe.scan_functions(globals + fns)
+  if scan[0].any? { |_, fact| fact.exception_tables }
+    waited = 0
+    until File.exist?("#{nothrow_exchange}.good")
+      sleep 0.002
+      waited += 1
+      abort("pathb-ssa-build: no answer to the nothrow exchange (#{nothrow_exchange}.good)") if waited > 300_000   # 10 minutes
+    end
+    File.read("#{nothrow_exchange}.good").each_line { |l| Qbe.extern_nothrow[l.chomp] = true unless l.chomp.empty? }
   end
-  File.read("#{nothrow_exchange}.good").each_line { |l| Qbe.extern_nothrow[l.chomp] = true unless l.chomp.empty? }
   phase_lap("nothrow exchange")
 end
-ctx = Qbe.module_context(globals + fns)
+ctx = Qbe.module_context(globals + fns, scan)
 phase_lap("QBE module context")
 data_text = ctx[:data].join("\n\n").strip
 bodies = []

@@ -66,18 +66,23 @@ program is linked with. Every object of a program is built for one target.
   launch sends the blocks the host wrote and leaves all of them without access; the host's first read of a block brings it back
   whole, and its first write marks it. Launches in a row move nothing.
 - A loop body with a pointer to other host memory (the stack, a small allocation, a container captured by reference) runs on the
-  host: the launch looks at the body's words that can hold a pointer, which the bodies of `nfcxx_stdpar.hpp` name; of a lambda
-  with captures every word counts. Without a worker everything runs on the host.
+  host. The launch looks at the body's words that are pointers: the build reads them from the device code, where every use of a
+  member names its offset and type (`kernel_pointer_words` in `scripts/stdpar-build.rb`), so the unused bytes between members
+  count for nothing. Where the code shows nothing of a body, the host's own guess serves (`add_words` in `nfcxx_stdpar.hpp`).
+- Pointers kept in copied memory are followed: before host memory is sent, its words are looked through for addresses of other
+  copied memory and of host memory without a copy, and a loop whose body leads to the latter runs on the host. So does every
+  loop without a worker.
 - The DSP's kernels are built with its vector unit (`-mhvx -mhvx-ieee-fp -fvectorize`; `NFCXX_STDPAR_HVX=0`: without). Its
   compiler vectorizes integer loops by itself. Its cost model never takes a float loop, so the build gives the innermost loops
   that work on floats a hint with a float's 32 lanes (`hint_float_loops` in `scripts/stdpar-build.rb`). The hint also lets the
   compiler reorder a float sum that such a loop makes: a reduction's, which `std::reduce` allows, and one in a loop of the
   program's own function, whose last bits then differ from the host's. `NFCXX_STDPAR_HVX_FLOAT=0`: no hints.
 
-What is not safe on a DSP: a pointer that the DSP reads out of copied memory and that points to memory without a copy (the DSP
-would read an address of its own); a system call that reads or writes such memory directly while the DSP's copy is newer (it
-fails with `EFAULT`; the host's own reads and writes are fine); an object built for the target that is loaded after the first
-loop ran. A lambda's padding bytes can look like a pointer, and its loop then runs on the host (`NFCXX_CPU_TRACE=2` says why).
+What is not safe on a DSP: a pointer that the kernel makes itself or reads from other than a word of copied memory at a multiple
+of 8 bytes; a system call that reads or writes copied memory directly while the DSP's copy is newer (it fails with `EFAULT`; the
+host's own reads and writes are fine); an object built for the target that is loaded after the first loop ran. A number in
+copied memory that is the address of something in this process counts as a pointer to it, and the loop runs on the host
+(`NFCXX_CPU_TRACE=2` says why a loop did).
 
 Numbers, V68 cDSP of a Radxa Dragon Q8B (4 threads) against one of the board's ARM cores (`g++ -O2`), a launch over 2^20 or 2^15
 elements, kernel time on the DSP without the transfer:
@@ -91,6 +96,25 @@ elements, kernel time on the DSP without the transfer:
 Without the hint the two float loops are scalar: 13.7 ms and 4.1 ms at 2^20. A kernel's first launch costs about 4 ms once.
 From a PC, a launch costs about 13 ms on top (the worker's fixed 64 KiB each way on a 100 Mbit link), and a megabyte that
 crosses about 0.2 s.
+
+### The host side on the DSP's board
+
+The 13 ms a launch are the link between the PC and the board. The host side can run on the board instead, built there by the
+board's own compiler, since the host pass is ordinary C++ and both compilers give a loop body's type the same name:
+
+    # on the PC: the kernels, and the DSP's program as a file (any run with NFCXX_HEXAGON_PROGRAM writes it when it is not there)
+    scripts/stdpar-build.rb --target=hexagon --image-source=image.cpp prog.cpp -o prog
+    NFCXX_HEXAGON_PROGRAM=prog.dsp NFCXX_HEXAGON_WORKER=board:39520 ./prog
+    # to the board: prog.cpp, image.cpp, prog.dsp, lib/stdpar, lib/vulkan/cuda_runtime.h, lib/cuda/cpu (runtime.cpp, the headers,
+    # hexagon/hexagon_protocol.h) and 3rd/onnx-remote-transport, in the repository's layout
+    g++ -std=c++17 -O2 -fPIC -shared -pthread lib/cuda/cpu/runtime.cpp 3rd/onnx-remote-transport/remote_transport.cpp -o libnfcxx_cudart_cpu.so -ldl
+    g++ -std=c++17 -O2 -D__NFCXX_STDPAR_CPU__ -include lib/stdpar/nfcxx_stdpar.hpp -Ilib/stdpar prog.cpp image.cpp -L. -lnfcxx_cudart_cpu -Wl,-rpath,$PWD -ldl -pthread -o prog
+    NFCXX_HEXAGON_PROGRAM=prog.dsp NFCXX_HEXAGON_WORKER=127.0.0.1:39520 ./prog
+
+`NFCXX_HEXAGON_PROGRAM=FILE` makes the runtime keep the linked program in FILE and take it from there when it is there, so the
+board needs no Hexagon toolchain. Nothing checks that FILE belongs to the program's images. On the Q8B a launch then costs
+about 1 ms on top of its kernel (the worker's round trip), and a megabyte that crosses about 30 ms. That is still more than one
+of the board's ARM cores needs for the loops of the table, so the DSP frees the ARM cores but does not beat one of them there.
 
 Tests: `tests/cuda/cpu/run.sh` and `tests/cuda/hexagon/run.sh` run `tests/cuda/stdpar/algo.cpp` and `mirror.cpp` for their target.
 
