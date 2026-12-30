@@ -1062,6 +1062,51 @@ for form in aryinc_own aryinc_mod aryinc_top aryinc_single aryinc_alias aryinc_d
   fi
 done
 
+# VEC_LOOPS: a counted loop over Arrays that only computes on small integers, reads and stores at its counter has, before its
+# header, chunks that compute with no test (the "va" loop) and then store (the "vb" loop); a reduction alone has no second
+# loop, and a copy no first. Not a loop that reads another Array after a store (the two may be one), indexes off its counter,
+# compares in its body, calls, writes its bound or uses a reduction's value; not with --no-vec-loops, and not where an Array
+# is not indexed in place (a value wider or narrower than a pointer) or the stores are counted. & | ^ and size are sends:
+# not in a module of the open world (--module, which lowers f twice). vec_loops*.rb run such loops on Arrays that break what
+# the chunks assume.
+vec_count() {  # LABEL [flags]: how many loops of that label the IR of vecl.rb has
+  local label=$1
+  shift
+  "$MRBC" -o "$work/vecl.rite" "$work/vecl.rb" > /dev/null 2>&1 || { echo "not compiled"; return; }
+  # shellcheck disable=SC2086
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" $RC_COUNTS "$@" "$work/vecl.rite" 2> /dev/null > "$work/vecl.ir" || { echo "not lowered"; return; }
+  grep -c "(label \"$label" "$work/vecl.ir"
+}
+vec_on=1
+{ [ "$VALUE" != "$POINTER" ] || [ -n "$RC_COUNTS" ]; } && vec_on=0
+while IFS='|' read -r want_a want_b flags body; do
+  printf 'def f(a, b, c, n)\n  s = 0\n  i = 0\n  while i < n\n%b\n    i += 1\n  end\n  s\nend\nf([1], [2], [3], 1)\n' "$body" > "$work/vecl.rb"
+  [ "$vec_on" = 1 ] || want_a=0 want_b=0
+  # shellcheck disable=SC2086
+  got_a=$(vec_count va $flags) got_b=$(vec_count vb $flags)
+  if [ "$got_a" != "$want_a" ] || [ "$got_b" != "$want_b" ]; then
+    echo "FAIL vec loops: '$body' ${flags:+with $flags }has $got_a and $got_b loops, not $want_a and $want_b"
+    fail=1
+  fi
+done << 'VEC'
+1|1||    c[i] = a[i] + b[i]
+1|0||    s += a[i] - b[i]
+0|1||    c[i] = a[i]
+1|1||    c[i] = a[i] + 1\n    b[i] = c[i] - s
+1|1||    c[i] = (a[i] & b[i]) * 3
+1|0||    s ^= a[i] | a.size
+0|0|--no-vec-loops|    c[i] = a[i] + b[i]
+2|2|--module=100,100|    c[i] = a[i] + b[i]
+0|0|--module=100,100|    c[i] = a[i] & b[i]
+0|0||    c[i] = a[i] + 1\n    s += b[i]
+0|0||    c[i] = a[i + 1]
+0|0||    s += a[i] if a[i] < b[i]
+0|0||    s += a[i].abs
+0|0||    s += a[i]\n    n -= 1
+0|0||    s = a[i] - s
+0|0||    s = s * a[i]
+VEC
+
 # ARY_INCLUDE further away: the argument is an instance variable, a constant, a literal, a sum of Strings, or a call with a block.
 # Not one worked out across a jump.
 printf 'K = 1\nclass P\n  def initialize = @v = 1\n  def iv(a) = [a, 2].include?(@v)\nend\ndef k(a) = [a, 2].include?(K)\ndef l(a) = [a, 2].include?("x")\ndef s(x) = %%w[a bb].include?("b" + x)\ndef b(a, x) = [a, 2].include?(x.find { |y| y })\ndef j(a, x) = [a, 2].include?(x ? 1 : a)\nP.new.iv(1) && k(1) && l(1) && s("b") && b(1, [1]) && j(1, 1)\n' > "$work/aryincfar.rb"

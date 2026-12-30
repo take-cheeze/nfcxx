@@ -24,4 +24,7 @@ elif ! fresh; then
   CXX=c++ "${RUBY:-ruby}" "$root/scripts/pathb-cg.rb" --quiet >&2 || exit 1
 fi
 [ "${1:-}" = --check ] && exit 0
-exec "$exe" "$@"
+# MRBBC_CODEGEN_FLAGS: more options of the code generator, before the caller's (-V vectorizes loops, -Y with AVX2: a
+# measurement's or a test run's; the caches of the native builds do not key on it)
+# shellcheck disable=SC2086
+exec "$exe" ${MRBBC_CODEGEN_FLAGS:-} "$@"

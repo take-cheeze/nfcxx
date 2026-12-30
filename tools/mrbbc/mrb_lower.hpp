@@ -127,6 +127,9 @@ struct LowerOptions {
   // Run a small innermost loop of integer arithmetic in a second copy when its operands are small integers at its entry (mrb_lower.cpp's
   // ver_loops). --no-ver-loops keeps one copy.
   bool ver_loops = true;
+  // VEC_LOOPS: a counted loop over Arrays of Integers runs most of its iterations in code without tests, which the code
+  // generator's vectorizer takes (mrb_lower_vec.hpp). --no-vec-loops leaves the loop alone.
+  bool vec_loops = true;
   // Run a run of arithmetic in a copy when the registers it reads hold what a guard before it tests (mrb_lower.cpp's
   // ver_regions). --no-ver-regions keeps one copy.
   bool ver_regions = true;

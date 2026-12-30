@@ -1,0 +1,588 @@
+// Loops over Arrays of Integers without tests (VEC_LOOPS; docs/notes/mrbbc-pathb.md, "Integer loops over Arrays, for the
+// vectorizer"). Included by mrb_lower.cpp, after mrb_lower_plans.hpp.
+//
+// A counted `while i < n` loop whose body only reads and writes Arrays at i and computes with + - * & | ^ on small integers tests, in
+// the lowered code, the kind of each Array, the range of each index, the tag of each item and the overflow of each sum, on
+// every iteration: each is a way out of the loop, and the code generator's vectorizer (tools/pathb-cg/vec.cpp) takes loops
+// with one. vec_loops finds such a loop in the bytecode; emit_vec_loop writes, before its header, code that runs some of
+// its iterations ahead and then falls into the header, which runs the rest as it always did:
+//   - a guard, once: the counter and the bound are small integers, each Array is an Array (of no subclass with its own []
+//     or []=; not frozen where it is written; with no unboxed Float item where it is read), and the count of iterations that
+//     are in range of every Array;
+//   - then chunks of at most kVecChunk iterations. Each chunk first computes everything with no store and no test, with
+//     the tests gathered in three words (the `and` of the items read as operands: the tag bit; the `or` of each sum's
+//     overflow sign; the `or` of each reduction term's range), and looks at them after the loop. Only when they are right
+//     it runs the stores (a second loop) and commits the counter and the sums to their registers. A chunk whose tests
+//     fail changes nothing, and the header's own code runs from there on, with its Bignums and its errors.
+// Nothing here depends on the rest of the program: the guard tests at run time what the loop's own inline paths test
+// (emit_ary_get, emit_ary_set, the small-integer fast paths), so it holds in an open module too.
+//
+// The last iteration is always left to the header's code, so the registers the body writes and the loop does not read
+// first (temporaries, `x = a[i]`) hold after the loop what its last iteration gave them.
+
+// (EVAL_ORDER: two of the helpers that number registers are never operands of one expression; each is a local first.)
+
+bool g_vec_loops = true;
+constexpr long long kVecChunk = 512;    // iterations a chunk
+constexpr long long kVecMin = 8;        // fewer iterations than this are the header's
+constexpr std::size_t kVecTerms = 8;    // terms of one reduction (kVecChunk * kVecTerms * the term's range < the word's)
+
+struct VecNode {
+  enum Kind { kIn, kConst, kElem, kLen, kAdd, kSub, kMul, kAnd, kOr, kXor, kCmp, kUnknown } kind = kUnknown;
+  std::uint32_t reg = 0;  // kIn: the register read; kElem, kLen: the Array's register
+  long long k = 0;        // kConst
+  int a = -1, b = -1;     // an operator's operands
+  bool binary() const { return kind == kAdd || kind == kSub || kind == kMul || kind == kAnd || kind == kOr || kind == kXor; }
+  int op = 0;             // kCmp: the opcode
+};
+
+struct VecLoop {
+  std::size_t head = 0;                // the index of the loop's header
+  std::uint32_t ind = 0;               // the counter's register
+  bool le = false;                     // `i <= n`
+  enum Bound { kBoundReg, kBoundConst, kBoundLen } bound = kBoundReg;  // a register, a constant, an Array's length
+  long long bound_k = 0;
+  std::uint32_t bound_reg = 0;         // the register, or the Array's
+  std::vector<VecNode> nodes;
+  std::vector<std::uint32_t> arrays;   // the Arrays' registers
+  std::set<std::uint32_t> loaded, stored;
+  std::map<std::uint32_t, std::string> sized;  // an Array asked its length -> by which name (size, length)
+  std::vector<std::pair<std::uint32_t, int>> stores;  // (the Array's register, the value's node), in the body's order
+  struct Red {
+    std::uint32_t reg = 0;
+    VecNode::Kind op = VecNode::kAdd;         // kAdd (sums and differences), kAnd, kOr or kXor
+    std::vector<std::pair<bool, int>> terms;  // (subtracted, the node)
+  };
+  std::vector<Red> reds;
+  std::set<int> ints;                  // the nodes that are operands of a sum or terms of a reduction: small integers
+  std::vector<int> sums;               // every operator of the body but the counter's and the reductions' own: each is tested
+  bool mul = false;                    // a product among them
+  std::set<std::uint32_t> reads;       // every register the code before the header reads
+};
+
+// The loops of a body that emit_vec_loop takes, by their header's index.
+std::map<std::size_t, VecLoop> vec_loops(Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns) {
+  std::map<std::size_t, VecLoop> out;
+  if (!g_vec_loops || g_report != nullptr || !word_layout() || !ary_index_inline() || g_rc_heap || g_rc_counts) return out;
+  if (!irep.catches.empty() || insns.empty()) return out;
+  if (!ary_index_plain(sh, "[]") || !ary_index_plain(sh, "[]=")) return out;
+  std::map<std::size_t, std::size_t> index;
+  for (std::size_t i = 0; i < insns.size(); ++i) index[insns[i].pc] = i;
+  auto target_of = [](const mrb::Insn &in) {
+    return jump_target(in, s16(in.op == mrb::OP_JMP || in.op == mrb::OP_JMPUW ? in.args.at(0) : in.args.at(1)));
+  };
+  for (std::size_t b = 0; b < insns.size(); ++b) {
+    const mrb::Insn &bk = insns[b];
+    if (bk.op != mrb::OP_JMP) continue;
+    const std::size_t hpc = target_of(bk);
+    const auto hit = index.find(hpc);
+    if (hpc >= bk.pc || hit == index.end()) continue;
+    const std::size_t h = hit->second;
+    if (h == 0 || b - h + 1 > 64 || out.count(h) != 0) continue;
+    const mrb::Insn &prev = insns[h - 1];
+    if (is_jump_op(prev.op) || ends_op(prev.op) || prev.op == mrb::OP_ENTER || ext_prefix(prev) || prev.op == mrb::OP_ERR) continue;
+
+    VecLoop l;
+    l.head = h;
+    // MRBBC_VEC_STATS=1: each loop taken, and the instruction or the reason that leaves another out
+    static const bool stats = std::getenv("MRBBC_VEC_STATS") != nullptr;
+    auto note = [&](const std::string &why) {
+      if (stats) std::fprintf(stderr, "vec_loops: the loop at pc %zu: %s\n", hpc, why.c_str());
+    };
+    std::map<std::uint32_t, int> cur;        // a register -> the node of its value now
+    std::map<std::uint32_t, int> in_node;    // a register read before the loop wrote it -> its kIn node
+    auto node = [&](VecNode n) {
+      l.nodes.push_back(n);
+      return static_cast<int>(l.nodes.size()) - 1;
+    };
+    auto val = [&](std::uint32_t r) {
+      if (const auto it = cur.find(r); it != cur.end()) return it->second;
+      VecNode n;
+      n.kind = VecNode::kIn;
+      n.reg = r;
+      return cur[r] = in_node[r] = node(n);
+    };
+    auto unknown = [&]() { return node(VecNode{}); };
+    auto binary = [&](VecNode::Kind k, int x, int y) {
+      VecNode n;
+      n.kind = k;
+      n.a = x;
+      n.b = y;
+      return node(n);
+    };
+    auto konst = [&](long long v) {
+      VecNode n;
+      n.kind = VecNode::kConst;
+      n.k = v;
+      return node(n);
+    };
+    int cond = -1;       // the node of the loop's test
+    std::vector<int> idx_nodes;  // the nodes used as an index
+    bool ok = true;
+    std::size_t stop = SIZE_MAX;
+    for (std::size_t k = h; ok && k < b; ++k) {
+      const mrb::Insn &in = insns[k];
+      stop = k;
+      const auto &x = in.args;
+      long long v = 0;
+      if (in.ext != 0) ok = false;
+      else if (in.op == mrb::OP_NOP) continue;
+      else if (in.op == mrb::OP_MOVE) cur[x.at(0)] = val(x.at(1));
+      else if (loadi_value(in, v)) cur[x.at(0)] = konst(v);
+      else if (in.op == mrb::OP_ADD || in.op == mrb::OP_SUB) {
+        const int p = val(x.at(0)), q = val(x.at(0) + 1);
+        cur[x.at(0)] = binary(in.op == mrb::OP_ADD ? VecNode::kAdd : VecNode::kSub, p, q);
+      } else if (in.op == mrb::OP_ADDI || in.op == mrb::OP_SUBI || in.op == mrb::OP_ADDILV || in.op == mrb::OP_SUBILV) {
+        const bool lv = in.op == mrb::OP_ADDILV || in.op == mrb::OP_SUBILV;
+        const int p = val(x.at(0));
+        cur[x.at(0)] = binary(in.op == mrb::OP_ADDI || in.op == mrb::OP_ADDILV ? VecNode::kAdd : VecNode::kSub, p, konst(x.at(lv ? 2 : 1)));
+        if (lv) cur[x.at(1)] = unknown();  // (working space)
+      } else if (in.op == mrb::OP_MUL && !g_no_mul_inline) {
+        const int p = val(x.at(0)), q = val(x.at(0) + 1);
+        cur[x.at(0)] = binary(VecNode::kMul, p, q);
+      } else if (in.op == mrb::OP_SEND && x.at(2) == 1) {
+        // Integer's & | ^ where the name is the core's (a closed-world rule, ary_operand_core): the operands are tested
+        // to be small integers
+        const std::string name = sym_at(irep, x.at(1), in.pc);
+        const VecNode::Kind kd = name == "&" ? VecNode::kAnd : name == "|" ? VecNode::kOr : name == "^" ? VecNode::kXor : VecNode::kUnknown;
+        if (kd == VecNode::kUnknown || !ary_operand_core(sh, name)) { ok = false; break; }
+        const int p = val(x.at(0)), q = val(x.at(0) + 1);
+        cur[x.at(0)] = binary(kd, p, q);
+        cur[x.at(0) + 2] = unknown();  // (the call's block register)
+      } else if (in.op == mrb::OP_SEND0) {
+        // an Array's size or length where the name is the core's: the guard tests the Array
+        const std::string name = sym_at(irep, x.at(1), in.pc);
+        const int arr = val(x.at(0));
+        if ((name != "size" && name != "length") || !ary_operand_core(sh, name) || l.nodes[arr].kind != VecNode::kIn) { ok = false; break; }
+        const auto was = l.sized.find(l.nodes[arr].reg);
+        if (was != l.sized.end() && was->second != name) { ok = false; break; }
+        l.sized[l.nodes[arr].reg] = name;
+        VecNode n;
+        n.kind = VecNode::kLen;
+        n.reg = l.nodes[arr].reg;
+        cur[x.at(0)] = node(n);
+        cur[x.at(0) + 1] = unknown();  // (the call's block register)
+      } else if (in.op == mrb::OP_LT || in.op == mrb::OP_LE || in.op == mrb::OP_GT || in.op == mrb::OP_GE) {
+        const int p = val(x.at(0)), q = val(x.at(0) + 1);
+        const int n = binary(VecNode::kCmp, p, q);
+        l.nodes[n].op = in.op;
+        cur[x.at(0)] = n;
+      } else if (in.op == mrb::OP_JMPNOT) {
+        // the loop's one test, before anything is stored: out of the loop when it fails
+        const std::size_t t = target_of(in);
+        if (cond >= 0 || !l.stores.empty() || t <= bk.pc) ok = false;
+        cond = val(x.at(0));
+      } else if (in.op == mrb::OP_GETIDX) {
+        const int arr = val(x.at(0)), i = val(x.at(0) + 1);
+        if (l.nodes[arr].kind != VecNode::kIn) { ok = false; break; }
+        idx_nodes.push_back(i);
+        const std::uint32_t ar = l.nodes[arr].reg;
+        if (!l.stores.empty()) {
+          // after a store: the value stored when the last store was into this register's Array, else an Array that may be
+          // the one stored into
+          if (l.stores.back().first != ar) { ok = false; break; }
+          cur[x.at(0)] = l.stores.back().second;
+          continue;
+        }
+        VecNode n;
+        n.kind = VecNode::kElem;
+        n.reg = ar;
+        l.loaded.insert(ar);
+        cur[x.at(0)] = node(n);
+      } else if (in.op == mrb::OP_SETIDX) {
+        const int arr = val(x.at(0)), i = val(x.at(0) + 1), v2 = val(x.at(0) + 2);
+        if (l.nodes[arr].kind != VecNode::kIn) { ok = false; break; }
+        idx_nodes.push_back(i);
+        l.stored.insert(l.nodes[arr].reg);
+        l.stores.emplace_back(l.nodes[arr].reg, v2);
+        cur[x.at(0)] = unknown();  // (the store's value or the Array, by the path taken)
+      } else {
+        ok = false;
+      }
+    }
+    if (!ok || cond < 0 || l.nodes.size() > 96) {
+      note(!ok ? "an instruction the chunks do not run" + (stop != SIZE_MAX ? " (" + std::string(mrb::op_name(insns[stop].op)) + " at pc " + std::to_string(insns[stop].pc) + ")" : std::string())
+               : cond < 0 ? "no test at its start" : "too long");
+      continue;
+    }
+
+    // The counter: the register of every index, read at the header and one more after an iteration.
+    auto is_in = [&](int n, std::uint32_t r) { return l.nodes[n].kind == VecNode::kIn && l.nodes[n].reg == r; };
+    auto written = [&](std::uint32_t r) {
+      const auto i = in_node.find(r);
+      const auto c2 = cur.find(r);
+      return i == in_node.end() ? c2 != cur.end() : c2->second != i->second;
+    };
+    const VecNode &cn = l.nodes[cond];
+    if (cn.kind != VecNode::kCmp) continue;
+    int lhs = cn.a, rhs = cn.b, cop = cn.op;
+    if (cop == mrb::OP_GT || cop == mrb::OP_GE) {  // n > i
+      std::swap(lhs, rhs);
+      cop = cop == mrb::OP_GT ? mrb::OP_LT : mrb::OP_LE;
+    }
+    if (l.nodes[lhs].kind != VecNode::kIn) continue;
+    l.ind = l.nodes[lhs].reg;
+    l.le = cop == mrb::OP_LE;
+    {
+      const auto f = cur.find(l.ind);
+      const VecNode &fn = l.nodes[f->second];
+      if (fn.kind != VecNode::kAdd || !is_in(fn.a, l.ind) || l.nodes[fn.b].kind != VecNode::kConst || l.nodes[fn.b].k != 1) continue;
+    }
+    for (int i : idx_nodes) ok = ok && is_in(i, l.ind);
+    if (!ok) continue;
+    if (l.nodes[rhs].kind == VecNode::kConst) {
+      l.bound = VecLoop::kBoundConst;
+      l.bound_k = l.nodes[rhs].k;
+    } else if (l.nodes[rhs].kind == VecNode::kLen) {
+      l.bound = VecLoop::kBoundLen;
+      l.bound_reg = l.nodes[rhs].reg;
+    } else if (l.nodes[rhs].kind == VecNode::kIn && !written(l.nodes[rhs].reg) && l.nodes[rhs].reg != l.ind) {
+      l.bound_reg = l.nodes[rhs].reg;
+    } else {
+      continue;
+    }
+
+    // Whether the tree of node n reads register r as the loop found it.
+    std::function<bool(int, std::uint32_t)> reads_in = [&](int n, std::uint32_t r) {
+      const VecNode &m = l.nodes[n];
+      if (m.kind == VecNode::kIn) return m.reg == r;
+      if (m.binary() || m.kind == VecNode::kCmp) return reads_in(m.a, r) || reads_in(m.b, r);
+      return false;
+    };
+    // Whether node n is a value the code before the header can compute: sums of items, constants, the counter and
+    // registers the loop does not write. `operand`: of a sum (a small integer).
+    std::function<bool(int, bool)> plain = [&](int n, bool operand) {
+      const VecNode &m = l.nodes[n];
+      switch (m.kind) {
+        case VecNode::kConst: case VecNode::kLen: return true;
+        case VecNode::kElem: if (operand) l.ints.insert(n); return true;
+        case VecNode::kIn:
+          if (m.reg != l.ind && written(m.reg)) return false;
+          if (operand) l.ints.insert(n);
+          return true;
+        case VecNode::kAdd: case VecNode::kSub: case VecNode::kMul: case VecNode::kAnd: case VecNode::kOr: case VecNode::kXor:
+          return plain(m.a, true) && plain(m.b, true);
+        default: return false;
+      }
+    };
+    std::set<int> own = {cur.at(l.ind)};  // the sums of the counter and of the reductions' chains
+    // The registers the loop reads before it writes them: the counter, registers it does not write, and reductions
+    // (`s = s + x - y`, `s = s ^ x`: the register's own value is the leftmost operand of a chain of sums and differences, or
+    // of one of & | ^, and is read nowhere else).
+    for (const auto &rn : in_node) {
+      const std::uint32_t r = rn.first;
+      if (r == l.ind || !written(r)) continue;
+      VecLoop::Red red;
+      red.reg = r;
+      int n = cur.at(r);
+      while (ok && !is_in(n, r)) {
+        const VecNode &m = l.nodes[n];
+        own.insert(n);
+        const VecNode::Kind family = m.kind == VecNode::kSub ? VecNode::kAdd : m.kind;
+        if (!m.binary() || m.kind == VecNode::kMul || (!red.terms.empty() && family != red.op)) {
+          ok = false;
+        } else if (m.kind != VecNode::kSub && reads_in(m.b, r) && !reads_in(m.a, r)) {  // x + s
+          red.terms.emplace_back(false, m.a);
+          n = m.b;
+        } else if (!reads_in(m.b, r)) {
+          red.terms.emplace_back(m.kind == VecNode::kSub, m.b);
+          n = m.a;
+        } else {
+          ok = false;
+        }
+        red.op = family;
+      }
+      if (red.terms.empty() || red.terms.size() > kVecTerms) ok = false;
+      for (const auto &t : red.terms) ok = ok && plain(t.second, true);
+      l.reds.push_back(red);
+    }
+    for (const auto &s : l.stores) ok = ok && plain(s.second, false);
+    // (a reduction's register is read by its own chain alone)
+    for (const VecLoop::Red &red : l.reds) {
+      for (const auto &s : l.stores) ok = ok && !reads_in(s.second, red.reg);
+      for (const VecLoop::Red &o : l.reds) {
+        for (const auto &t : o.terms) ok = ok && !reads_in(t.second, red.reg);
+      }
+    }
+    // Every other operator of the body runs in the chunks too, with its tests: one the loop only computes may still
+    // raise or make a Bignum. A comparison but the loop's test is not taken.
+    for (int n = 0; ok && n < static_cast<int>(l.nodes.size()); ++n) {
+      const VecNode &m = l.nodes[n];
+      if (m.kind == VecNode::kCmp) ok = n == cond;
+      if (!m.binary() || own.count(n) != 0) continue;
+      ok = plain(n, true);
+      l.sums.push_back(n);
+      l.mul = l.mul || m.kind == VecNode::kMul;
+    }
+    if (!ok || (l.stores.empty() && l.reds.empty())) {
+      note(ok ? "nothing stored or summed" : "a value the chunks cannot compute, or a register read that the loop writes");
+      continue;
+    }
+    // the Arrays: registers the loop does not write
+    for (std::uint32_t r : l.loaded) ok = ok && !written(r) && r != l.ind;
+    for (std::uint32_t r : l.stored) ok = ok && !written(r) && r != l.ind;
+    for (const auto &z : l.sized) ok = ok && !written(z.first) && z.first != l.ind;
+    if (!ok) continue;
+    std::set<std::uint32_t> arrs = l.loaded;
+    arrs.insert(l.stored.begin(), l.stored.end());
+    for (const auto &z : l.sized) arrs.insert(z.first);
+    l.arrays.assign(arrs.begin(), arrs.end());
+    if (l.arrays.empty() || l.arrays.size() > 6 || l.reds.size() > 4) {
+      note("too many Arrays or sums");
+      continue;
+    }
+    // every register read here
+    l.reads.insert(l.ind);
+    if (l.bound != VecLoop::kBoundConst) l.reads.insert(l.bound_reg);
+    l.reads.insert(l.arrays.begin(), l.arrays.end());
+    for (const VecLoop::Red &red : l.reds) l.reads.insert(red.reg);
+    for (const VecNode &m : l.nodes) {
+      if (m.kind == VecNode::kIn && !written(m.reg)) l.reads.insert(m.reg);
+    }
+    note("taken");
+    out[h] = l;
+  }
+  return out;
+}
+
+// The code before the header of a loop of vec_loops (see the head of this file). flags: the registers that are unboxed
+// Float locals (lower_irep's flt_local), whose slot is not their value while the flag is set.
+void emit_vec_loop(Ctx &c, Shared &sh, const VecLoop &l, const std::map<std::uint32_t, std::string> &flags) {
+  const std::string wt = wty(), pt = "(ptr unsigned_char)", u = c.uniq();
+  const int bits = g_value_bytes * 8;
+  auto let = [&](const std::string &type, const std::string &expr) {
+    const std::string r = c.fresh();
+    c.line("(let " + r + " " + type + " " + expr + ")");
+    return r;
+  };
+  auto k = [&](long long v) { return wconst(v); };
+  auto op = [&](const char *name, const std::string &x, const std::string &y) { return let(wt, "(" + std::string(name) + " " + wt + " " + x + " " + y + ")"); };
+  // (the IR has lt, le, eq and ne: ge.s and gt.s are le.s and lt.s the other way round)
+  auto cmp = [&](const std::string &name, const std::string &x, const std::string &y) {
+    if (name == "ge.s") return let("bool", "(le.s " + wt + " " + y + " " + x + ")");
+    if (name == "gt.s") return let("bool", "(lt.s " + wt + " " + y + " " + x + ")");
+    return let("bool", "(" + name + " " + wt + " " + x + " " + y + ")");
+  };
+  auto set = [&](const std::string &var, const std::string &x) { c.line("(set " + var + " " + x + ")"); };
+  const std::string vx = "\"vx" + u + "\"", vc = "\"vc" + u + "\"";
+
+  // The guard. What the chunks read is set in its innermost block: the count of iterations, the counter, the registers'
+  // words and the Arrays' items.
+  const std::string count = let(wt, k(0)), first = let(wt, k(0));
+  std::map<std::uint32_t, std::string> items, words, lens;
+  for (std::uint32_t r : l.arrays) items[r] = let(pt, "(offset " + c.reg(r) + " 0)");
+  for (const auto &z : l.sized) lens[z.first] = let(wt, k(0));
+  for (const VecNode &m : l.nodes) {
+    if (m.kind == VecNode::kIn && m.reg != l.ind && l.reads.count(m.reg) != 0 && words.count(m.reg) == 0) words[m.reg] = let(wt, k(0));
+  }
+  {
+    int opened = 0;
+    const std::string go = let("bool", "(const bool 1)");
+    for (std::uint32_t r : l.reads) {
+      if (const auto f = flags.find(r); f != flags.end()) c.line("(if " + f->second + " (then (set " + go + " (const bool 0))))");
+    }
+    c.line("(if " + go + " (then");
+    ++opened;
+    const std::string i0 = open_if_index(c, c.reg(l.ind), opened);
+    c.line("(if " + cmp("ge.s", i0, k(0)) + " (then");
+    ++opened;
+    // the iterations in range of every Array
+    const std::string room = let(wt, k(small_max()));
+    std::map<std::uint32_t, std::string> got_len;
+    std::map<std::uint32_t, std::string> got_items;
+    for (std::uint32_t r : l.arrays) {
+      const std::string p = open_if_ary(c, c.reg(r), opened);
+      if (l.loaded.count(r) != 0) ary_index_core(c, sh, "[]", p, opened);
+      if (l.stored.count(r) != 0) ary_index_core(c, sh, "[]=", p, opened);
+      // not frozen where it is written (bit 1); no unboxed Float item where it is read (bit 4, the fitems bit)
+      const int mask = (l.stored.count(r) != 0 ? 2 : 0) | (l.loaded.count(r) != 0 ? 16 : 0);
+      const std::string fp = let(pt, "(offset " + p + " -" + std::to_string(kFlagsBeforeObject) + ")");
+      const std::string f = let("unsigned_char", "(load unsigned_char " + fp + ")");
+      const std::string fm = let("unsigned_char", "(and unsigned_char " + f + " (const unsigned_char " + num(mask) + "))");
+      c.line("(if " + let("bool", "(eq unsigned_char " + fm + " (const unsigned_char 0))") + " (then");
+      ++opened;
+      const std::string lp = let("(ptr " + wt + ")", "(offset " + p + " 0)"), len = let(wt, "(load " + wt + " " + lp + ")");
+      if (const auto z = l.sized.find(r); z != l.sized.end()) ary_index_core(c, sh, z->second, p, opened);
+      got_len[r] = len;
+      const std::string avail = op("wsub", len, i0);
+      c.line("(if " + cmp("lt.s", avail, room) + " (then (set " + room + " " + avail + ")))");
+      const std::string ipp = let("(ptr " + pt + ")", "(offset " + p + " " + num(2 * g_pointer_bytes) + ")");
+      got_items[r] = let(pt, "(load " + pt + " " + ipp + ")");
+    }
+    // the iterations left but the last (two values of the small range: the difference does not wrap)
+    const std::string n = l.bound == VecLoop::kBoundConst ? k(l.bound_k) : l.bound == VecLoop::kBoundLen ? got_len.at(l.bound_reg)
+                                                                         : open_if_index(c, c.reg(l.bound_reg), opened);
+    const std::string left = op("wsub", n, i0), most = op("wadd", left, k(l.le ? 0 : -1));
+    c.line("(if " + cmp("lt.s", most, room) + " (then (set " + room + " " + most + ")))");
+    // the registers that are operands: small integers
+    std::set<std::uint32_t> int_regs;
+    for (int n2 : l.ints) {
+      if (l.nodes[n2].kind == VecNode::kIn && l.nodes[n2].reg != l.ind) int_regs.insert(l.nodes[n2].reg);
+    }
+    std::map<std::uint32_t, std::string> got;
+    for (const auto &w : words) {
+      const std::string x = load_word(c, c.reg(w.first));
+      if (int_regs.count(w.first) != 0) {
+        c.line("(if " + word_is_int(c, x) + " (then");
+        ++opened;
+      }
+      got[w.first] = x;
+    }
+    for (const auto &z : l.sized) set(lens.at(z.first), got_len.at(z.first));
+    for (const auto &w : got) set(words.at(w.first), w.second);
+    for (const auto &w : got_items) set(items.at(w.first), w.second);
+    set(first, i0);
+    set(count, room);
+    close_ifs(c, opened);
+  }
+  c.line("(if " + cmp("ge.s", count, k(kVecMin)) + " (then) (else (goto " + vx + ")))");
+
+  // The chunks.
+  const std::string done = let(wt, k(0));
+  c.line("(label " + vc + ")");
+  const std::string left = op("wsub", count, done);
+  c.line("(if " + cmp("gt.s", left, k(0)) + " (then) (else (goto " + vx + ")))");
+  const std::string m = let(wt, "(wadd " + wt + " " + left + " " + k(0) + ")");
+  c.line("(if " + cmp("gt.s", left, k(kVecChunk)) + " (then (set " + m + " " + k(kVecChunk) + ")))");
+  const std::string base = op("wadd", first, done), boff = op("wmul", base, k(g_value_bytes));
+  std::map<std::uint32_t, std::string> at;  // an Array's items of this chunk
+  for (std::uint32_t r : l.arrays) at[r] = let(pt, "(offset " + items.at(r) + " " + boff + ")");
+  // a reduction's register: a small integer with room for the chunk's terms (a quarter of the word's range)
+  std::vector<std::string> red_w;
+  for (const VecLoop::Red &red : l.reds) {
+    const std::string w = load_word(c, c.reg(red.reg));
+    c.line("(if " + word_is_int(c, w) + " (then) (else (goto " + vx + ")))");
+    if (red.op == VecNode::kAdd) {
+      const std::string sh2 = op("wadd", w, k(1LL << (bits - 2)));
+      c.line("(if " + cmp("ge.s", sh2, k(0)) + " (then) (else (goto " + vx + ")))");
+    }
+    red_w.push_back(w);
+  }
+
+  // One pass over the chunk. check: the first, which gathers the tests and the reductions and stores nothing.
+  std::string t_and, t_or, t_rng, t_mul;
+  std::vector<std::string> acc;
+  auto pass = [&](bool check, const char *tag) {
+    const std::string top = "\"" + std::string(tag) + u + "\"", j = let(wt, k(0));
+    c.line("(label " + top + ")");
+    c.line("(if " + cmp("lt.s", j, m) + " (then");
+    const std::string off = op("wmul", j, k(g_value_bytes));
+    std::map<int, std::string> memo;
+    std::function<std::string(int)> value = [&](int n) -> std::string {
+      if (const auto it = memo.find(n); it != memo.end()) return it->second;
+      const VecNode &nd = l.nodes[n];
+      std::string r;
+      if (nd.kind == VecNode::kConst) {
+        r = k(small_word(nd.k));
+      } else if (nd.kind == VecNode::kIn && nd.reg == l.ind) {
+        r = op("wadd", op("wmul", op("wadd", base, j), k(2)), k(1));
+      } else if (nd.kind == VecNode::kIn) {
+        r = words.at(nd.reg);
+      } else if (nd.kind == VecNode::kLen) {
+        r = op("wadd", op("wmul", lens.at(nd.reg), k(2)), k(1));
+      } else if (nd.kind == VecNode::kElem) {
+        const std::string e = let("(ptr " + wt + ")", "(offset " + at.at(nd.reg) + " " + off + ")");
+        r = let(wt, "(load " + wt + " " + e + ")");
+        if (check && l.ints.count(n) != 0) set(t_and, op("and", t_and, r));
+      } else {
+        // words of small integers: x + y - 1 and x - y + 1; a sum overflows when its sign differs from both operands'
+        const std::string x = value(nd.a), y = value(nd.b);
+        if (nd.kind == VecNode::kAnd) {
+          r = op("and", x, y);
+        } else if (nd.kind == VecNode::kOr) {
+          r = op("or", x, y);
+        } else if (nd.kind == VecNode::kXor) {
+          r = op("or", op("xor", x, y), k(1));
+        } else if (nd.kind == VecNode::kMul) {
+          // 2a * b + 1, of factors whose words are in half the word (t_mul gathers each one's range), so the product is
+          // a small integer
+          if (check) {
+            set(t_mul, op("or", t_mul, op("wadd", x, k(1LL << (bits / 2 - 1)))));
+            set(t_mul, op("or", t_mul, op("wadd", y, k(1LL << (bits / 2 - 1)))));
+          }
+          const std::string twice = op("wsub", x, k(1)), half = op("cshr", y, k(1));
+          r = op("wadd", op("wmul", twice, half), k(1));
+        } else if (nd.kind == VecNode::kAdd) {
+          const std::string t = op("wsub", x, k(1));
+          r = op("wadd", t, y);
+          if (check) {
+            const std::string p = op("xor", t, r), q = op("xor", y, r);
+            set(t_or, op("or", t_or, op("and", p, q)));
+          }
+        } else {
+          const std::string d = op("wsub", x, y);
+          r = op("wadd", d, k(1));
+          if (check) {
+            const std::string p = op("xor", x, y), q = op("xor", x, d);
+            set(t_or, op("or", t_or, op("and", p, q)));
+          }
+        }
+      }
+      return memo[n] = r;
+    };
+    if (check) {
+      for (std::size_t q = 0; q < l.reds.size(); ++q) {
+        const VecNode::Kind rop = l.reds[q].op;
+        std::string delta;
+        for (auto t = l.reds[q].terms.rbegin(); t != l.reds[q].terms.rend(); ++t) {
+          const std::string w = value(t->second);
+          if (rop == VecNode::kAnd) {  // (the tag stays)
+            delta = delta.empty() ? w : op("and", delta, w);
+            continue;
+          }
+          const std::string e = op("wsub", w, k(1));  // (twice the term: the tag is the register's)
+          if (rop != VecNode::kAdd) {
+            delta = delta.empty() ? e : op(rop == VecNode::kOr ? "or" : "xor", delta, e);
+            continue;
+          }
+          set(t_rng, op("or", t_rng, op("wadd", w, k(1LL << (bits - 14)))));
+          delta = delta.empty() ? (t->first ? op("wsub", k(0), e) : e) : op(t->first ? "wsub" : "wadd", delta, e);
+        }
+        set(acc[q], op(rop == VecNode::kAdd ? "wadd" : rop == VecNode::kAnd ? "and" : rop == VecNode::kOr ? "or" : "xor", acc[q], delta));
+      }
+    }
+    if (check) {
+      for (int n : l.sums) value(n);
+    }
+    std::vector<std::string> vals;
+    for (const auto &s : l.stores) vals.push_back(value(s.second));
+    if (!check) {
+      for (std::size_t q = 0; q < l.stores.size(); ++q) {
+        const std::string e = let("(ptr " + wt + ")", "(offset " + at.at(l.stores[q].first) + " " + off + ")");
+        c.line("(store " + wt + " " + e + " " + vals[q] + ")");
+      }
+    }
+    set(j, op("wadd", j, k(1)));
+    c.line("(goto " + top + ")))");
+  };
+  const bool checks = !l.sums.empty() || !l.reds.empty();
+  if (checks) {
+    t_and = let(wt, k(-1));
+    t_or = let(wt, k(0));
+    t_rng = let(wt, k(0));
+    t_mul = let(wt, k(0));
+    for (std::size_t q = 0; q < l.reds.size(); ++q) acc.push_back(let(wt, k(l.reds[q].op == VecNode::kAnd ? -1 : 0)));
+    pass(true, "va");
+    const std::string tag = op("and", t_and, k(1));
+    c.line("(if " + cmp("eq", tag, k(1)) + " (then) (else (goto " + vx + ")))");
+    c.line("(if " + cmp("ge.s", t_or, k(0)) + " (then) (else (goto " + vx + ")))");
+    const std::string high = op("and", t_rng, k(-(1LL << (bits - 13))));
+    c.line("(if " + cmp("eq", high, k(0)) + " (then) (else (goto " + vx + ")))");
+    if (l.mul) {
+      const std::string wide = op("and", t_mul, k(-(1LL << (bits / 2))));
+      c.line("(if " + cmp("eq", wide, k(0)) + " (then) (else (goto " + vx + ")))");
+    }
+  }
+  if (!l.stores.empty()) pass(false, "vb");
+  // commit: the reductions, the counter
+  for (std::size_t q = 0; q < l.reds.size(); ++q) {
+    const VecNode::Kind rop = l.reds[q].op;
+    const std::string w = op(rop == VecNode::kAdd ? "wadd" : rop == VecNode::kAnd ? "and" : rop == VecNode::kOr ? "or" : "xor", red_w[q], acc[q]);
+    c.line("(store " + wt + " " + let("(ptr " + wt + ")", "(offset " + c.reg(l.reds[q].reg) + " 0)") + " " + w + ")");
+  }
+  set(done, op("wadd", done, m));
+  const std::string iw = op("wadd", op("wmul", op("wadd", first, done), k(2)), k(1));
+  c.line("(store " + wt + " " + let("(ptr " + wt + ")", "(offset " + c.reg(l.ind) + " 0)") + " " + iw + ")");
+  c.line("(goto " + vc + ")");
+  c.line("(label " + vx + ")");
+}

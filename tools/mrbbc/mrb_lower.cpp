@@ -6505,6 +6505,7 @@ bool attr_value_dead(const mrb::Irep *root, const mrb::Irep &irep, const std::ve
 bool core_module_method(const Shared &sh, const std::string &name);  // (mrb_lower_plans.hpp)
 #include "mrb_lower_send.hpp"
 #include "mrb_lower_plans.hpp"
+#include "mrb_lower_vec.hpp"
 #include "mrb_lower_type_flow.hpp"
 #include "mrb_lower_summ.hpp"
 #include "mrb_lower_insn.hpp"
@@ -6975,6 +6976,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_live_roots = options.live_roots;
   g_frame_dead = options.frame_dead;
   g_ver_loops = options.ver_loops;
+  g_vec_loops = options.vec_loops;
   g_ver_regions = options.ver_regions;
   g_shared_dispatch = options.shared_dispatch;
   g_direct_static_sends = options.direct_static_sends;
@@ -8272,6 +8274,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_live_roots = options.live_roots;
   g_frame_dead = options.frame_dead;
   g_ver_loops = options.ver_loops;
+  g_vec_loops = options.vec_loops;
   g_ver_regions = options.ver_regions;
   g_shared_dispatch = options.shared_dispatch;
   g_direct_static_sends = options.direct_static_sends;
