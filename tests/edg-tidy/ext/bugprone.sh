@@ -997,3 +997,92 @@ printf '#define NFC_IO_BYTES (64u << 10)\n' > "$TMP/bitwise/proto.h"
 printf '#include "proto.h"\nbool f(unsigned long n) { return n > NFC_IO_BYTES; }\n' > "$TMP/bitwise/m.cpp"
 out=$("$BIN" --semantic --checks='-*,bugprone-signed-bitwise' "$TMP/bitwise/m.cpp" -- -std=c++17 2>&1) || true
 assert_contains "bitwise: header macro" "$out" "m.cpp:2:38: warning"
+
+# Copies from unmodified sources, one per declaration.
+# Expected lines are clang-tidy 23's.
+echo "=== copyinit: performance-unnecessary-copy-initialization ==="
+mkdir -p "$TMP/copyinit"
+cat > "$TMP/copyinit/copyinit_a.cpp" <<'END'
+#include <string>
+#include <vector>
+using Args = std::vector<std::string>;
+struct B { std::string s; std::string &get(); const std::string &cget() const; std::string &operator[](int); Args v; };
+void use(const std::string &);
+void f1(Args &a) { const std::string url = a[1]; use(url); }
+void f2(Args &a) { std::string u2 = a[1]; use(u2); }
+void f3(Args &a) { std::string u3 = a[1]; use(u3); a[0] = "x"; }
+void f4(Args &a) { std::string u4 = a[1]; use(u4); a.clear(); }
+void f5(B &b) { std::string u5 = b.get(); use(u5); }
+void f6(B &b) { std::string u6 = b[1]; use(u6); }
+void f7(B &b) { std::string u7 = b.v[1]; use(u7); }
+void f8(Args a) { std::string u8 = a[1]; use(u8); }
+void f9() { Args a{"x"}; std::string u9 = a[0]; use(u9); }
+void f10(Args &a) { std::string x1 = a.front(); use(x1); }
+void f11(Args &a) { std::string x2 = a.at(1); use(x2); }
+void f12(Args &a) { std::string x3 = a[1]; std::string x4 = a[2]; use(x3); use(x4); }
+void f13(Args &a, int k) { std::string x5 = a[++k]; use(x5); }
+void f14(std::vector<Args> &a) { std::string x6 = a[1][0]; use(x6); }
+END
+out=$("$BIN" --semantic --checks='-*,performance-unnecessary-copy-initialization' "$TMP/copyinit/copyinit_a.cpp" -- -std=c++17 2>&1) || true
+got=$(sed -n 's/^.*\.cpp:\([0-9]*:[0-9]*\): warning:.*$/\1/p' <<<"$out" | sort -u -t: -k1,1n -k2,2n | tr '\n' ' ')
+assert_eq "copyinit: lines of copyinit_a.cpp" "$got" "6:38 7:32 13:31 14:38 15:33 16:33 17:33 17:56 18:40 "
+cat > "$TMP/copyinit/copyinit_c.cpp" <<'END'
+#include <string>
+#include <vector>
+using Args = std::vector<std::string>;
+using Shape = std::vector<long>;
+struct U { Shape shape; };
+struct T { U *u_; const Shape &shape() const { return u_->shape; } };
+void use(const std::string &); void use2(const Shape &);
+void f1(Args &a) { std::string action = a[2]; std::size_t k = 3; int n = action == "A" ? 1 : 2; use(a[k]); }
+void f2(const T &a) { const Shape s = a.shape(); use2(s); }
+void f3(T a) { const Shape s = a.shape(); use2(s); }
+void f4(const T &x, const T &i) { const Shape xs = x.shape(), is = i.shape(); use2(xs); use2(is); }
+void f5(const std::string &path) { std::string p = path; use(p); }
+void f6() { std::string now = "x"; std::string arg = now; use(arg); }
+void f7(std::string now) { std::string arg = now; use(arg); now = "y"; }
+void f8(std::string now) { std::string arg = now; arg += "1"; use(arg); }
+std::string g9; void f9() { std::string arg = g9; use(arg); }
+void f10(const std::vector<std::string> &toks, int p) { std::string tk = toks[p]; use(tk); }
+void f11(std::string &r) { std::string c = r; use(c); }
+void f12(std::string *r) { std::string c = *r; use(c); }
+struct M { std::string m; void f() { std::string c = m; use(c); } };
+void f13() { static std::string now; std::string arg = now; use(arg); }
+void f14(Args &a) { std::string x = a[0], y = a[1]; use(x); use(y); }
+void f15(int k) { std::string now = "x"; std::string arg = now; use(arg); std::string arg2 = arg; use(arg2); }
+END
+out=$("$BIN" --semantic --checks='-*,performance-unnecessary-copy-initialization' "$TMP/copyinit/copyinit_c.cpp" -- -std=c++17 2>&1) || true
+got=$(sed -n 's/^.*\.cpp:\([0-9]*:[0-9]*\): warning:.*$/\1/p' <<<"$out" | sort -u -t: -k1,1n -k2,2n | tr '\n' ' ')
+assert_eq "copyinit: lines of copyinit_c.cpp" "$got" "8:32 9:35 10:28 11:47 12:48 13:48 17:69 18:40 22:33 23:54 23:87 "
+cat > "$TMP/copyinit/copyinit_d.cpp" <<'END'
+#include <string>
+#include <vector>
+struct N { const std::string &str(const char *key) const; const std::string &at(int) const; };
+void use(const std::string &);
+void f1(const N &p) { std::string name = p.str("name"); use(name); }
+void f2(const N *p) { std::string name = p->str("name"); use(name); }
+void f3(const N &p) { std::string name = p.at(1); use(name); }
+void f4(const N *p) { std::string name = p->at(1); use(name); }
+END
+out=$("$BIN" --semantic --checks='-*,performance-unnecessary-copy-initialization' "$TMP/copyinit/copyinit_d.cpp" -- -std=c++17 2>&1) || true
+got=$(sed -n 's/^.*\.cpp:\([0-9]*:[0-9]*\): warning:.*$/\1/p' <<<"$out" | sort -u -t: -k1,1n -k2,2n | tr '\n' ' ')
+assert_eq "copyinit: lines of copyinit_d.cpp" "$got" "5:35 6:35 7:35 8:35 "
+cat > "$TMP/copyinit/copyinit_e.cpp" <<'END'
+#include <string>
+#include <vector>
+#include <set>
+#include <map>
+#include <memory>
+struct N { const std::string &str(const char *key) const; std::string kind; };
+std::shared_ptr<N> get(int); const N *Np(int);
+void use(const std::string &);
+void f1(std::set<std::string> &s) { const N &p = *Np(1); std::string name = p.str("name"); s.insert(name); }
+void f2(std::set<std::string> &s) { const N &p = *Np(1); std::string name = p.str("name"); if (p.kind == "a") { s.insert(name); } }
+void f3(std::set<std::string> &s) { for (int i = 0; i < 3; i++) { const N &p = *Np(i); std::string name = p.str("name"); use(name); } }
+void f4() { const N *cn = Np(1); if (cn) { std::string name = cn->str("name"); use(name); } }
+void f5() { const N *cn = Np(1); std::string name = cn->str("name"); use(name); }
+struct L { std::set<std::string> ub; void f(const N &p) { std::string name = p.str("name"); ub.insert(name); } };
+END
+out=$("$BIN" --semantic --checks='-*,performance-unnecessary-copy-initialization' "$TMP/copyinit/copyinit_e.cpp" -- -std=c++17 2>&1) || true
+got=$(sed -n 's/^.*\.cpp:\([0-9]*:[0-9]*\): warning:.*$/\1/p' <<<"$out" | sort -u -t: -k1,1n -k2,2n | tr '\n' ' ')
+assert_eq "copyinit: lines of copyinit_e.cpp" "$got" "14:71 "
