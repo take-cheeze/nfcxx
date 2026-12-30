@@ -267,9 +267,11 @@ struct X64Emit : Emit {
       case VHalf: t("\tvextracti128 $1, "), r(i.a, 32); break;
       case VPair: t("\tvinserti128 $1, "), r(i.b, 16), comma(), r(i.a, 32); break;
       case VMull: t("\tvpmulld "), src(i, i.b, z), comma(), r(i.a, z); break;
-      case VMovx:
-        t(i.imm & 16 ? "\tvpmovsx" : "\tvpmovzx"), t(i.size == LaneH ? "bw " : (i.imm & 15) == 1 ? "bd " : (i.imm & 15) == 2 ? "wd " : "dq "), r(i.a, z == 64 ? 32 : 16);
+      case VMovx: {
+        const int from = i.imm & 15, to = i.size == L ? 8 : i.size == LaneH ? 2 : 4;
+        t(i.imm & 16 ? "\tvpmovsx" : "\tvpmovzx"), t(i.size == LaneH ? "bw " : from == 1 ? "bd " : from == 2 ? "wd " : "dq "), r(i.a, std::max(16, z * from / to));
         break;
+      }
       case VMulh: t(i.imm ? "\tvpmulhuw " : "\tvpmulhw "), src(i, i.b, z), comma(), r(i.a, z); break;
       case VSqrt: t(i.size == S ? "\tvsqrtps " : "\tvsqrtpd "), r(i.a, z); break;
       case VRound: t(i.size == S ? "\tvroundps $" : "\tvroundpd $"), n(i.imm), comma(), r(i.a, z); break;
@@ -285,7 +287,11 @@ struct X64Emit : Emit {
         t("\tvpgatherdd "), r(mask, z), comma(), t("("), r(i.b, 8), comma(), r(i.a, z), t(",4)"), comma(), r(i.d, z);
         return nl();
       }
-      case VNarrow: t("\tvpmovqd "), r(i.a, 64), comma(), r(i.d, 32); return nl();   // (x86-64: of a Z)
+      case VNarrow: {   // (x86-64: of a Z; aux: the bytes of a lane, times 16, and those of the result's)
+        const int from = (int)(i.imm >> 4), to = (int)(i.imm & 15);
+        t(from == 8 ? "\tvpmovqd " : from == 2 ? "\tvpmovwb " : to == 2 ? "\tvpmovdw " : "\tvpmovdb "), r(i.a, 64), comma(), r(i.d, z);
+        return nl();
+      }
       case VPermq: t("\tvpermq $"), n(i.imm), comma(), r(i.a, z); break;
       case VPerm2: t("\tvperm2i128 $"), n(i.imm), comma(), src(i, i.b, z), comma(), r(i.a, z); break;
       case VShuf2: case VCmpf:
@@ -299,6 +305,7 @@ struct X64Emit : Emit {
         t(i.size == 4 ? "\tvpmaskmovd " : "\tvpmaskmovq "), r(i.a, z), comma(), r(i.b, z), comma(), mem(i.mem);
         return nl();
       default:
+        if (z == 64 && (i.cc == VEq || i.cc == VGt)) return mask_compare(i);
         t(fp ? "\tv" : "\tvp"), t(Names[i.cc]);
         if (fp) t(w ? "ps " : "pd ");
         else if (i.cc == VUnpk) t(Unpk[i.imm >> 4][i.imm & 15]);
@@ -309,6 +316,13 @@ struct X64Emit : Emit {
         src(i, i.b, z), comma(), r(i.a, z);
     }
     comma(), r(i.d, z), nl();
+  }
+
+  // A comparison of 64 bytes sets a mask register (k1, which nothing else uses): its bits are spread over the lanes again.
+  void mask_compare(const MIns &i) {
+    const char *lane = i.size == LaneB ? "b " : i.size == LaneH ? "w " : "d ";
+    t(i.cc == VEq ? "\tvpcmpeq" : "\tvpcmpgt"), t(lane);
+    src(i, i.b, i.sz), comma(), r(i.a, i.sz), t(", %k1\n\tvpmovm2"), t(lane), t("%k1, "), r(i.d, i.sz), nl();
   }
 
   void ins(const MIns &i, bool last) {
