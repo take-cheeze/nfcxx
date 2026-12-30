@@ -194,7 +194,11 @@ module PathbOptions
   def machine_flags(isa)
     return [] unless avx2?(isa)
 
-    avx512?(isa) ? ["--avx2", "--avx512"] : ["--avx2"]
+    return ["--avx2"] unless avx512?(isa)
+
+    # zmm registers only where asked for, as GCC's default for the processors that have them is 32 bytes
+    wide = isa.reverse.find { |x| x.start_with?("-mprefer-vector-width=") } == "-mprefer-vector-width=512"
+    wide ? ["--avx2", "--avx512", "--zmm"] : ["--avx2", "--avx512"]
   end
 
   REFUSED = %w[

@@ -206,6 +206,7 @@ struct Ctx {
     nl.block[0] = l.block.x; nl.block[1] = l.block.y; nl.block[2] = l.block.z;
     nl.args = l.args.data();
     nl.dyn_shared = l.smem;
+    nl.vars = l.kernel->lib->mod->vars; nl.nvars = l.kernel->lib->mod->nvars; nl.globals = l.kernel->lib->mod->globals;
     if (!natives.empty()) { auto it = natives.find(l.kernel->name); if (it != natives.end()) nl.native = it->second; }
     if (nl.native && nl.native->vtcm) {   // the memory it asked for: ordinary memory here
       const size_t want = (static_cast<size_t>(nl.native->vtcm) + 0xffff) & ~static_cast<size_t>(0xffff);

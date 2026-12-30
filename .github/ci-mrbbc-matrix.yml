@@ -28,6 +28,8 @@
 - name: lowering, GC stress, C and nfcast-rb (value 8)
   run: |
     bundle exec tests/mrbbc/lower/run.sh
+    # the lowerer built with the runner image's clang++ writes the same IR (half a minute; nothing where there is no clang++)
+    bundle exec tests/mrbbc/lower/eval_order.sh
     MRBBC_GC_THRESHOLD=1 bundle exec tests/mrbbc/lower/run.sh
     MRBBC_BACKEND=c MRBBC_LOWER_FLAGS=--compact bundle exec tests/mrbbc/lower/run.sh
     MRBBC_BACKEND=c bundle exec tests/mrbbc/lower/run.sh

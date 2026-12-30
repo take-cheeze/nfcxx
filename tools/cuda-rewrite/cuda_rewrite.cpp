@@ -6233,6 +6233,8 @@ std::pair<std::string, std::vector<std::string>> device_tu(const std::string &te
     // The shaders and AMD's back end have no PTX conversions, whatever NFCXX_SM says
     const char *target = std::getenv("NFCXX_CUDA_TARGET");
     if (target && *target && std::string(target) != "nvidia") out += "#define __NFCXX_NO_PTX_FP8 1\n";
+    // a processor decodes e4m3 itself (lib/cuda/cpu/nfcxx_kernel.h's nfc_e4m3x2_h2): halves are not its own numbers
+    if (target && (std::string(target) == "cpu" || std::string(target) == "hexagon")) out += "#define __NFCXX_CPU_FP8 1\n";
     // the kernels' __launch_bounds__ (strip_launch_bounds): the arguments, and the call the emitter reads
     if (g_launch_bounds_used)
       out += "extern \"C\" void __nfcxx_launch_bounds(unsigned int, unsigned int);\n"

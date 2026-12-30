@@ -473,6 +473,9 @@ enum __nv_saturation_t { __NV_NOSAT, __NV_SATFINITE };
 {"__nv_cvt_fp8x2_to_halfraw2", R"NFCXX(// cuda_fp8.h's conversion: cvt.f16x2.e4m3x2 from sm_89 on. Else e4m3's 7 bits placed at a half's exponent and
 // mantissa are the value over 2^8 (the biases are 15 and 7), subnormals included, so one exact packed multiply gives the
 // half. A NaN is the canonical 0x7fff, without its sign.
+#ifdef __NFCXX_CPU_FP8
+extern "C" unsigned __nfcxx_e4m3x2_h2(unsigned);
+#endif
 static inline __half2_raw __nv_cvt_fp8x2_to_halfraw2(const __nv_fp8x2_storage_t x, const __nv_fp8_interpretation_t kind) {
   unsigned lo = x & 0xffu, hi = (unsigned)x >> 8, r;
 #if __CUDA_ARCH__ >= 890 && !defined(__NFCXX_NO_PTX_FP8)
@@ -485,9 +488,13 @@ static inline __half2_raw __nv_cvt_fp8x2_to_halfraw2(const __nv_fp8x2_storage_t 
     if ((hi & 0x7fffu) > 0x7c00u) hi = 0x7fffu;
     r = lo | (hi << 16);
   } else {
+#ifdef __NFCXX_CPU_FP8
+    r = __nfcxx_e4m3x2_h2(x);
+#else
     r = __nfcxx_h2mul((((lo & 0x7fu) << 7) | ((hi & 0x7fu) << 23)), 0x5c005c00u) | ((lo & 0x80u) << 8) | ((hi & 0x80u) << 24);
     if ((lo & 0x7fu) == 0x7fu) r = (r & 0xffff0000u) | 0x7fffu;
     if ((hi & 0x7fu) == 0x7fu) r = (r & 0xffffu) | 0x7fff0000u;
+#endif
   }
 #endif
   __half2_raw h; h.x = (unsigned short)r; h.y = (unsigned short)(r >> 16);
