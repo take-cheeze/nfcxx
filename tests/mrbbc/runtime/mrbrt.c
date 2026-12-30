@@ -24260,13 +24260,24 @@ static inline void dyn_send_keep(const MV *recv, const MV *name, const char *key
 }
 #endif
 
+/* a Symbol of the program's whose text the runtime does not keep: its method is looked up by the Symbol (find_sym_override),
+ * and it is no name the checks by text know */
+static int sym_no_text(const MV *name) {
+#if !MRBBC_NO_SYMTAB
+  return tag_of(name) == MRBBC_SYM && sym_static_p(sym_index(name)) && sym_index(name) >= SYM_STATIC_BASE + symtab_n;
+#else
+  (void)name;
+  return 0;
+#endif
+}
+
 int mrbbc_find_dyn(const MV *recv, const MV *name, long argc, long kw, int pub) {
   {
     const int kept = dyn_send_hit(recv, name, argc, kw, pub);
     if (kept != -2) return kept;
   }
 #if !MRBBC_NO_SYMTAB
-  if (tag_of(name) == MRBBC_SYM && sym_static_p(sym_index(name)) && sym_index(name) >= SYM_STATIC_BASE + symtab_n) {
+  if (sym_no_text(name)) {
     int found;
     find_sym_override = sym_index(name);
     found = pub ? mrbbc_find_send(recv, NULL, argc, kw) : mrbbc_find_any(recv, NULL, argc, kw);
@@ -27332,6 +27343,10 @@ static int send_splat_rest(MV *ret, const MV *recv, const MV *ary, MV *blk, int 
   id = dyn_send_hit(recv, &a->items[0], n - kw, kw, pub); /* (DYN_SEND_CACHE) */
   key = id == -2 ? name_cstr(&a->items[0], buf, sizeof buf) : NULL;
   if (id == -2) {
+    /* (as mrbbc_find_dyn: a rebinder's name is refused before the lookup. Any other name the program does not use
+     * statically names no method here: the lookup misses, and the send is a NoMethodError or a builtin's) */
+    if (!sym_no_text(&a->items[0]) && in_sorted(rebinders, sizeof rebinders / sizeof rebinders[0], key))
+      static_dyn_check(recv, key);
     id = pub ? mrbbc_find_send(recv, key, n - kw, kw) : mrbbc_find_any(recv, key, n - kw, kw);
     if (send_guard_strict != NULL) send_guard_check(key, id); /* (COMPUTED_SEND_GUARD) */
     dyn_send_keep(recv, &a->items[0], key, n - kw, kw, pub, id);

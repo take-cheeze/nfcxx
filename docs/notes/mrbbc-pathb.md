@@ -1716,6 +1716,10 @@ A `require` turns type flow off unless the build says that every file one names 
 program says so with `closed_requires: true` (`ScriptWorldMrbbcBuild.build`): optcarrot's bundle does, as its remaining
 requires (`zlib`, `stackprof`) name no file of it and are no-ops in the lowered program.
 
+The splat form (`send(*args)`, `mrbbc_send_splat`) makes the same two tests where it looks the name up
+(`send_splat_rest`): the static test of a rebinder's name (`static_dyn_check`; a name the program does not use
+statically misses the lookup there, and is a NoMethodError or a builtin's call) and the guard's.
+
 `ALIAS_BY_NAME`: the flow reads the calls by name (`send`, `instance_variable_set`, `define_method`, `method`, `new`,
 `require` and the other guarded names of `COMPUTED_SEND_GUARD`) at the sends that spell them. An `alias` or `alias_method`
 of one of those names, or of such an alias, is that call under a name the flow does not read, so the program has no
