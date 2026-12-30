@@ -5473,8 +5473,8 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
     int exec_epoch = 0;
     std::map<std::string, int> first_body_epoch;
     std::set<std::string> visited_bodies;
-    std::function<void(const mrb::Irep *, const std::string &, bool, bool, int)> scan_reopen_order =
-        [&](const mrb::Irep *irep, const std::string &scope, bool in_loop, bool is_first_body, int body_epoch) {
+    std::function<void(const mrb::Irep *, const std::string &, bool, bool, int, bool)> scan_reopen_order =
+        [&](const mrb::Irep *irep, const std::string &scope, bool in_loop, bool is_first_body, int body_epoch, bool opening) {
           const std::vector<mrb::Insn> &insns = decode_lowered(*irep);
           bool has_backedge = false;
           for (const mrb::Insn &w : insns) {
@@ -5502,7 +5502,10 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
             const bool in_branch = in.pc < branch_end_pc;
             const bool in_first_epoch = is_first_body && !loop && !in_branch && exec_epoch == body_epoch && !scope.empty();
             if (in.op == mrb::OP_TDEF || in.op == mrb::OP_DEF) {
-              if (in_first_epoch) g_reopen_first_defs.insert({scope, sym_at(*irep, in.args.at(1), in.pc)});
+              // (REOPEN_FIRST_BODY: a def anywhere in the body that opens the class, outside a loop and a branch, is as a
+              // def of a class with one body: every later body runs after it, whatever the body ran before the def)
+              if (in_first_epoch || (opening && !loop && !in_branch && !scope.empty()))
+                g_reopen_first_defs.insert({scope, sym_at(*irep, in.args.at(1), in.pc)});
             } else if (is_send(in.op)) {
               const CallShape cs = call_shape(*irep, insns, i);
               const std::string name = cs.name.empty() ? sym_at(*irep, in.args[1], in.pc) : cs.name;
@@ -5526,7 +5529,7 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
                 chain = insns[j].op == mrb::OP_GETMCNST || insns[j].op == mrb::OP_GETCONST;
                 break;
               }
-              bool child_first = false;
+              bool child_first = false, child_opening = false;
               int child_epoch = exec_epoch;
               if (chain) {
                 ++exec_epoch;
@@ -5538,19 +5541,20 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
                 child_epoch = it->second;
                 const bool same_epoch = !inserted && it->second == exec_epoch;
                 child_first = (inserted || same_epoch) && !in_branch;
+                child_opening = inserted && !in_branch;
                 if (loop || (!inserted && !same_epoch)) g_reopened_after_call.insert(full);
                 if (loop || in_branch) g_reopened_unsafe.insert(full);
               }
               if (i + 1 < insns.size() && insns[i + 1].op == mrb::OP_EXEC) {
                 const unsigned idx = insns[i + 1].args[1];
-                if (idx < irep->reps.size()) scan_reopen_order(&irep->reps[idx], full, loop, child_first, child_epoch);
+                if (idx < irep->reps.size()) scan_reopen_order(&irep->reps[idx], full, loop, child_first, child_epoch, child_opening);
                 ++i;
               }
             }
           }
           if (has_backedge) ++exec_epoch;
         };
-    scan_reopen_order(&root, "", false, false, -1);
+    scan_reopen_order(&root, "", false, false, -1, false);
     for (const std::string &cls : g_reopened) {
       if (visited_bodies.count(cls) == 0 || kCoreSuper.count(cls) != 0 || cls == "Object" || cls == "BasicObject" ||
           cls == "Kernel") {
