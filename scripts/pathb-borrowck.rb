@@ -13514,6 +13514,78 @@ def system_effects_lookup_name(name)
 end
 
 # The templates by prefix, and the lengths that the prefixes have.
+# A non-const member of a library class whose result is only viewed as a pointer to const (`const T &x = v[i];`, `v[i] == y`): the
+# call is checked as a call of the const member of the same name (`_ZNK...` for `_ZN...`), when a template describes that one. The
+# two overloads of a library accessor (operator[], at, front, back, data, begin, find) differ in the constness of what they return
+# and in nothing they do, so the shared loan the const one states is what the caller holds: two such references into one vector
+# coexist, where two results of the non-const member are two exclusive loans (`loan-conflict`). A write through the const view is
+# reported as a write under a shared loan. Only a system function with no summary of its own is taken, and only where the result
+# register has that one use. Returns the declarations made for const members the module does not have.
+def const_view_calls!(forms, index, layouts, own)
+  functions = {}
+  forms.each { |f| functions[f[1].to_s] = f if bh(f) == 'function' && f[1].is_a?(IRStr) }
+  twins = {}
+  made = []
+  forms.each_with_index do |f, at|
+    next unless bh(f) == 'function' && f[1].is_a?(IRStr)
+    lets = {}
+    uses = Hash.new(0)
+    changed = []
+    views = {}
+    walk = lambda do |x|
+      if x.is_a?(Array)
+        if x[0] == 'let' && x.length == 4 && x[1].is_a?(String)
+          rhs = x[3]
+          if bh(rhs) == 'call' && rhs[2].is_a?(IRSym) && rhs[2].sig == SIGIL_AMP
+            lets[x[1]] = rhs
+          elsif bh(rhs) == 'bitcast' && rhs.length == 3 && rhs[2].is_a?(String) && bh(rhs[1]) == 'ptr' && bh(rhs[1][1]) == 'const'
+            views[rhs[2]] = true
+          end
+          walk.call(rhs)
+        else
+          x.each { |y| walk.call(y) }
+        end
+      elsif x.is_a?(String) && x.start_with?('%')
+        uses[x] += 1
+      end
+    end
+    f.drop(4).each { |x| walk.call(x) }
+    lets.each do |reg, call|
+      next unless views[reg] && uses[reg] == 1
+      name = call[2].name.to_s
+      next unless name.start_with?('_ZN') && !name.start_with?('_ZNK')
+      twin = twins[name]
+      if twin.nil?
+        twin = false
+        callee = functions[name]
+        tname = '_ZNK' + name[3..-1]
+        if callee && !own[name] && !own[tname] && callee.any? { |x| bh(x) == 'system' }
+          decl = functions[tname]
+          unless decl
+            decl = [callee[0], IRStr.new(tname), callee[2], callee[3], ['system'].freeze].freeze
+            decl = nil unless system_effects_instance(index, decl, layouts)
+            made << decl if decl
+          end
+          twin = IRSym.new(SIGIL_AMP, tname) if decl && decl.any? { |x| bh(x) == 'system' } && system_effects_instance(index, decl, layouts)
+        end
+        twins[name] = twin
+      end
+      changed << [call, twin] if twin
+    end
+    next if changed.empty?
+    # (the forms are frozen: the function is built again around the calls that changed)
+    rebuild = lambda do |x|
+      next x unless x.is_a?(Array)
+      hit = bh(x) == 'call' ? changed.find { |c| c[0].equal?(x) } : nil
+      next ([x[0], x[1], hit[1]] + x.drop(3).map { |y| rebuild.call(y) }).freeze if hit
+      kids = x.map { |y| rebuild.call(y) }
+      kids.each_index.all? { |i| kids[i].equal?(x[i]) } ? x : kids.freeze
+    end
+    forms[at] = rebuild.call(f)
+  end
+  made
+end
+
 def system_effects_index(templates)
   by_prefix = {}
   templates.each_with_index { |t, i| (by_prefix[t[:prefix]] ||= []) << i }
@@ -16317,6 +16389,7 @@ def main(argv)
   end
   system_effects_note_copiers(forms)
   template_index = system_effects_index(templates)
+  forms.concat(const_view_calls!(forms, template_index, struct_fields, own))
   forms.each do |f|
     next unless bh(f) == 'function' && f[1].is_a?(IRStr) && !own[f[1].to_s] && f.any? { |x| x.is_a?(Array) && bh(x) == 'system' }
     form = system_effects_instance(template_index, f, struct_fields)

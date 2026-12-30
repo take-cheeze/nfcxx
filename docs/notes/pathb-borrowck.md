@@ -3039,6 +3039,19 @@ as before: the call reads only the vector's header, which no element reference r
 The same index twice in one expression (`lines[i] = f(lines[i])`) is the same element and still conflicts. An element reference alive across a call of an element source with an
 index of another shape is still `loan-conflict`: write the two indices as one variable plus constants.
 
+#### Const views of a non-const accessor (`tests/pathb-borrow/members/const_view_*.cpp`)
+
+`const std::string &x = t[i];` on a non-const vector calls the non-const `operator[]`, whose result is an exclusive loan, of the
+whole element range when the index is not a constant. A second `t[j]` while `x` is live was then `loan-conflict`, though both
+are only read (`macro_shapes` in `tools/edg-tidy/ext/misses.cc`). Before the templates are applied, a call of a library member
+`_ZN...` whose result register has one use, a `bitcast` to a pointer to const, is renamed to the const member `_ZNK...` when a
+template describes that one (a declaration is made for it when the module has none). The two overloads of a library accessor
+(`operator[]`, `at`, `front`, `back`, `data`, `begin`, `find`) differ in the constness of what they return and in nothing they do,
+so the caller holds the shared loan the const one states. It stays a loan: a `push_back` under it, a mutable reference to an
+element beside it, and a use after the vector ended are reported as before. A first-party class keeps its own summaries (its
+non-const accessor may do what the const one does not: `const_view_own_class.cpp`), as does a library function with a
+`call-effects` form of its own.
+
 ### Header reads
 
 `v.size()`, `v.empty()` and `v.capacity()` read the container object's header (the begin, end and capacity pointers, or a
