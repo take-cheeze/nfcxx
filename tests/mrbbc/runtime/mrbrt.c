@@ -13207,15 +13207,29 @@ static MClass *ary_cls(const MV *v) {
 void mrbbc_ary_lit(MV *dst, const MV *src, long n) {
   MAry *a;
   MV v;
-  if (n > ARY_INLINE_MAX) {
-    v = new_ary_value(n);
-    a = ary_of(&v);
-  } else {
+  if (n >= 0 && n <= ARY_INLINE_MAX) {
+    MV *it;
+    long k;
     a = gc_alloc(GC_ARY, sizeof(MAry) + (size_t)n * sizeof(MV));
-    a->items = (MV *)(void *)(a + 1);
+    it = (MV *)(void *)(a + 1);
+    a->items = it;
     a->cap = n;
+    a->len = n;
+    for (k = 0; k < n; k++) {
+#if RC_COUNT_ON
+      rc_inc_value(src[k]);
+#endif
+      it[k] = src[k];
+    }
     v = ptr_value(MRBBC_ARY, a);
+#if MRBBC_VALUE != 16
+    if (sizeof(MV) == sizeof(void *)) HDR(a)->fitems = 1;
+#endif
+    rc_fput(dst, v);
+    return;
   }
+  v = new_ary_value(n);
+  a = ary_of(&v);
   if (n > 0) {
 #if RC_COUNT_ON
     long k;
@@ -14737,36 +14751,11 @@ static void env_sync(void) {
 }
 #endif
 
-void mrbbc_hash_set(MV *hash, const MV *key, const MV *value) {
+static __attribute__((noinline)) void hash_set_slow(MV *hash, const MV *key, const MV *value) {
   MHash *h;
   long k;
   MV roots[4];
   MrbbcGCFrame frame;
-#if MRBBC_VALUE != 16
-  /* Fast path for small non-frozen Hash with Symbol key and room to store without growing or building an index. */
-  if (tag_of(hash) == MRBBC_HASH && (key->w & 3) == 2) {
-    MHash *sh = hash_of(hash);
-    if (sh != env_hash && !HDR(sh)->frozen && sh->idx == NULL && sh->len < HASH_INDEX_MIN) {
-      MV *keys = sh->keys;
-      long n = sh->len;
-      for (k = 0; k < n; k++) {
-        if (keys[k].w == key->w) {
-          rc_set_item(&sh->vals[k], *value);
-          return;
-        }
-      }
-      if (n < sh->cap) {
-        sh->keys[n] = nil_value();
-        sh->vals[n] = nil_value();
-        rc_push_item(&sh->keys[n], *key);
-        rc_push_item(&sh->vals[n], *value);
-        sh->len = n + 1;
-        GC_REMEMBER(sh);
-        return;
-      }
-    }
-  }
-#endif
   hash_check(hash);
   if (hash_of(hash) == env_hash && !env_storing) {
     env_hash_set(hash, key, value);
@@ -14796,6 +14785,35 @@ void mrbbc_hash_set(MV *hash, const MV *key, const MV *value) {
     rc_set_item(&h->vals[k], roots[2]);
   }
   mrbbc_gc_leave(&frame);
+}
+
+void mrbbc_hash_set(MV *hash, const MV *key, const MV *value) {
+#if MRBBC_VALUE != 16
+  /* Fast path for small non-frozen Hash with Symbol key and room to store without growing or building an index. */
+  if (tag_of(hash) == MRBBC_HASH && (key->w & 3) == 2) {
+    MHash *sh = hash_of(hash);
+    if (sh != env_hash && !HDR(sh)->frozen && sh->idx == NULL && sh->len < HASH_INDEX_MIN) {
+      MV *keys = sh->keys;
+      long k, n = sh->len;
+      for (k = 0; k < n; k++) {
+        if (keys[k].w == key->w) {
+          rc_set_item(&sh->vals[k], *value);
+          return;
+        }
+      }
+      if (n < sh->cap) {
+        sh->keys[n] = nil_value();
+        sh->vals[n] = nil_value();
+        rc_push_item(&sh->keys[n], *key);
+        rc_push_item(&sh->vals[n], *value);
+        sh->len = n + 1;
+        GC_REMEMBER(sh);
+        return;
+      }
+    }
+  }
+#endif
+  hash_set_slow(hash, key, value);
 }
 
 /* HASHCAT (`**h` in a call): the pairs of src are set into hash, a later key taking the value (vm.c's mrb_hash_merge). A
