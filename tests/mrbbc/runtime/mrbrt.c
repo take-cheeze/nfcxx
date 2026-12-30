@@ -20117,6 +20117,15 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
     *dst = bool_value(tag_of(recv) == MRBBC_NIL || tag_of(recv) == MRBBC_FALSE);
     return;
   }
+  if (m == MRBBC_M_TO_I && tag_of(recv) == MRBBC_FLT) {
+    /* Float#to_i of a value an int64 holds with room to spare: the truncation is the conversion's own (flo_to_int rounds
+     * toward zero too); NaN, the infinities and the large values are send0_full's */
+    const double f = flt_of(recv);
+    if (f > -4.0e18 && f < 4.0e18) {
+      mv_fstore(dst, int_value((int64_t)f));
+      return;
+    }
+  }
   if (is_str(recv)) {
     switch (m) {
       case MRBBC_M_SIZE: case MRBBC_M_LENGTH: mv_fstore(dst, int_value(str_length(str_of(recv)))); return;

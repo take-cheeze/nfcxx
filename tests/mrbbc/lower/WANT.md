@@ -180,3 +180,4 @@ type_flow_send_guard and rterr/type_flow_send_guarded are the closed world's own
 refusals of a computed send of a guarded name (COMPUTED_SEND_GUARD) are the runtime's NotImplementedError.
 type_flow_ivar_set, type_flow_runtime_readers and type_flow_method_builtin are CRuby's runs (the pinned mruby has no
 instance_variable_set and no `method`).
+float_to_i_short is CRuby's run (the pinned mruby rounds a large Float's digits differently and gives nil for NaN and the infinities).

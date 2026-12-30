@@ -1802,7 +1802,10 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
        (n == 0 && mode != SendMode::kSelf && (name == "readline" || name == "gets")) ||
        (n == 0 && (name == "close_write" || name == "close_read" || name == "eof?" || name == "eof" || name == "getbyte" ||
                    name == "readbyte")) ||
-       (name == "readpartial" && n == 1));
+       (name == "readpartial" && n == 1) ||
+       // a File's seek(offset[, whence]), tell and pos= with no method of the program by that name (FILE_READ_IO's own, which a
+       // dispatch reaches by their ids): any other receiver raises NoMethodError in mrbbc_host_send
+       (name == "seek" && (n == 1 || n == 2)) || (name == "tell" && n == 0) || (name == "pos=" && n == 1));
   // a builtin of one class at a count outside its arity (String's bytesize, Array's pop, ...): mrbbc_arity_fail raises the
   // ArgumentError for the receiver's class, and NoMethodError for any other receiver (the name has no other builtin)
   if (!dispatch && !has_blk && k == 0 && n != 15 && builtin_arity_out(name, n) && !uri && !pathname_send && core_super_name(sh, name).empty()) {
