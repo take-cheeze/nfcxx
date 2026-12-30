@@ -242,8 +242,8 @@ const SendRow kSendRows[] = {
     {"transfer", 0, 0, 14, "mrbbc_fiber_transfer", "rvC", 0, ' ', "f"},
     {"yield", 0, 0, 14, "mrbbc_fiber_yield", "rvC", 0, ' ', "f"},
     {"alive?", 0, 0, 0, "mrbbc_fiber_alive", "rr", 0, ' '},
-    // Ractor.value_of(r) waits for the Ractor's thread, which runs the program beside this one: nothing of it crosses to this
-    // frame. (CRuby's r.value is not here: `value` is a name programs give their own accessors, and a row would take those sends.)
+    // ThreadRactor.value_of(r) waits for its thread, which runs the program beside this one: nothing of it crosses to this
+    // frame. (No r.value: `value` is a name programs give their own accessors, and a row would take those sends.)
     {"value_of", 0, 1, 1, "mrbbc_ractor_value_of", "rr1", 0, ' '},
     {"make_shareable", 0, 1, 1, "mrbbc_ractor_make_shareable", "rr1", 0, ' '},
     {"shareable?", 0, 1, 1, "mrbbc_ractor_shareable", "rr1", 0, ' '},

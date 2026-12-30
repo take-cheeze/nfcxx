@@ -230,7 +230,7 @@ static inline int world_held(void) { return in_worker || workers_live > 0; }
 static void world_change(const char *what) {
   if (world_held()) {
     char msg[120];
-    snprintf(msg, sizeof msg, "can't %s while a Ractor runs", what);
+    snprintf(msg, sizeof msg, "can't %s while a ThreadRactor runs", what);
     mrbbc_raise("RuntimeError", msg);
   }
 }
@@ -1559,7 +1559,7 @@ void mrbbc_flt_lit(MV *dst, MV *cell, long long bits) {
   (void)cell;
   mrbbc_flt_new(dst, bits);
 #else
-  if (cell->w == 0 && world_held()) { /* (the cell is the program's: not filled while a Ractor runs) */
+  if (cell->w == 0 && world_held()) { /* (the cell is the program's: not filled while a ThreadRactor runs) */
     mrbbc_flt_new(dst, bits);
     return;
   }
@@ -2678,7 +2678,7 @@ void mrbbc_str_new_frozen(MV *dst, const char *p, long n) {
       }
     }
   }
-  if (world_held()) { /* (the table is one process's: a literal met first while a Ractor runs is a String of its own) */
+  if (world_held()) { /* (the table is one process's: a literal met first while a ThreadRactor runs is a String of its own) */
     mrbbc_str_new(dst, p, n);
     freeze_object(dst);
     return;
@@ -7096,7 +7096,7 @@ static int core_name(const char *name) {
       "Array",     "Hash",        "Range",     "Proc",           "Exception", "StandardError", "NameError",
       "NoMethodError", "ArgumentError", "TypeError", "ZeroDivisionError", "IndexError", "RuntimeError",
       "LocalJumpError", "NotImplementedError", "SystemCallError", "Math", "Struct", "Time", "File", "IO", "Dir", "Regexp", "MatchData",
-      "EncodingError", "Fiber", "FiberError", "Complex", "UncaughtThrowError", "Random", "Ractor",
+      "EncodingError", "Fiber", "FiberError", "Complex", "UncaughtThrowError", "Random", "ThreadRactor",
       "NoMatchingPatternError", "RangeError", "FloatDomainError", "WeakRef", "WeakRef::RefError"};
   size_t i;
   for (i = 0; i < sizeof names / sizeof names[0]; i++) {
@@ -7434,7 +7434,7 @@ static MClass *core_class(const char *name) {
   if (strcmp(name, "Encoding::CompatibilityError") == 0) return builtin_cls(BC_ENC_COMPAT);
   if (strcmp(name, "Math::DomainError") == 0) return builtin_cls(BC_MATH_DOMAIN_ERROR);
   if (strcmp(name, "Fiber") == 0) return builtin_cls(BC_FIBER);
-  if (strcmp(name, "Ractor") == 0) return builtin_cls(BC_RACTOR);
+  if (strcmp(name, "ThreadRactor") == 0) return builtin_cls(BC_RACTOR);
   if (strcmp(name, "Enumerator") == 0) return builtin_cls(BC_ENUMERATOR);
   if (strcmp(name, "Enumerator::Lazy") == 0) return builtin_cls(BC_LAZY);
   if (strcmp(name, "FiberError") == 0) return builtin_cls(BC_FIBER_ERROR);
@@ -10064,7 +10064,7 @@ static MIvar *gvar_find(const char *name) {
 
 void mrbbc_setglobal(const char *name, const MV *val) {
 #if WORKERS_ON
-  if (in_worker) mrbbc_raise("RuntimeError", "can't set a global variable in a Ractor");
+  if (in_worker) mrbbc_raise("RuntimeError", "can't set a global variable in a ThreadRactor");
 #endif
   MIvar *g;
   if (strcmp(name, "$-w") == 0) name = "$VERBOSE";
@@ -19004,7 +19004,7 @@ RT_SHARED MClass *builtin_cls(int k) {
                                                 "NotImplementedError", "IOError", "EOFError", "RangeError", "WeakRef", "WeakRef::RefError",
                                                 "FloatDomainError", "Signal", "Pathname", "Thread::Queue", "Rational", "Enumerator",
                                                 "SystemExit", "UnboundMethod", "Class", "KeyError", "StopIteration", "SignalException", "Interrupt",
-                                                "ClosedQueueError", "Ractor"};
+                                                "ClosedQueueError", "ThreadRactor"};
   MClass *sup, *c;
   if (bcls[k] != NULL) return bcls[k];
   consts_of_runtime++;
@@ -44321,7 +44321,7 @@ void mrbbc_esc_bump(void) {
 /* v (owned by a frame that started at epoch e0) is dead: nothing refers to it but dead registers and argument vectors. Only
  * a plain instance with no singleton methods, extensions or freeze goes to the pool, once. */
 void mrbbc_obj_dead(const MV *v, long e0) {
-  if (world_held()) return; /* (a class's pool is one thread's: not used while a Ractor runs) */
+  if (world_held()) return; /* (a class's pool is one thread's: not used while a ThreadRactor runs) */
 #ifdef MRBBC_NO_ESC_POOL
   (void)v;
   (void)e0;
@@ -57353,19 +57353,19 @@ int mrbbc_worker_join(MrbbcWorker *w, MV *ret, MrbbcCallError *error) {
 #endif
 #endif
 
-/* Ractor: a block of the program on a worker thread ("Worker threads").
+/* ThreadRactor: a block of the program on a worker thread ("Worker threads"). (Ractor itself is the closed program's
+ * prelude, a forked process each: tests/mrbbc/runtime/ractor_prelude.rb. This one shares the starter's objects instead of
+ * copying them, and is not isolated by the build.)
  *
- *   r = Ractor.new { ... }     the block starts on a thread of its own
- *   Ractor.value_of(r)         waits for it: the block's value, or its error raised here; the same value at every call
- *                              (CRuby's r.value: the lowering does not give the name `value` to the runtime)
- *   Ractor.make_shareable(x)   x and what it refers to, frozen, and made ready for threads that only read: x
- *   Ractor.shareable?(x)       whether that is so
+ *   r = ThreadRactor.new { ... }     the block starts on a thread of its own
+ *   ThreadRactor.value_of(r)         waits for it: the block's value, or its error raised here; the same value at every call
+ *   ThreadRactor.make_shareable(x)   x and what it refers to, frozen, and made ready for threads that only read: x
+ *   ThreadRactor.shareable?(x)       whether that is so
  *
- * The block is no copy: it reads the variables of the frames it was made in (CRuby refuses such a block). What it reads
- * there, and what it reaches through constants, must be shareable, and it must not assign those variables; neither is
- * checked. What it may not do raises: define a class, a method or a constant, set a global variable, give a class an
- * instance variable no object of it had. Until every Ractor's value is taken the starting thread is held to the same, and
- * runs no collection. Without worker threads in the build, Ractor.new raises NotImplementedError. */
+ * The block is no copy: it reads the variables of the frames it was made in. What it reads there, and what it reaches through
+ * constants, must be shareable, and it must not assign those variables; neither is checked. What it may not do raises: define
+ * a class, a method or a constant, set a global variable. Until every one's value is taken the starting thread is held to the
+ * same, and runs no collection. Without worker threads in the build, ThreadRactor.new raises NotImplementedError. */
 static const char ractor_domain;
 typedef struct RactorRec {
   MV blk;
@@ -57492,7 +57492,7 @@ static void ractor_new(MV *dst, const MV *blk) {
   MrbbcGCFrame frame;
   RactorRec *rec;
   if (tag_of(blk) != MRBBC_BLK) mrbbc_raise("ArgumentError", "must be called with a block");
-  if (in_worker) mrbbc_raise("RuntimeError", "a Ractor can't start a Ractor");
+  if (in_worker) mrbbc_raise("RuntimeError", "a ThreadRactor can't start a ThreadRactor");
   mrbbc_gc_enter(&frame, roots, 3);
   rc_fput(&roots[0], *blk);
   rec = calloc(1, sizeof *rec);
@@ -57513,11 +57513,11 @@ static void ractor_new(MV *dst, const MV *blk) {
   mrbbc_gc_leave(&frame);
 #else
   (void)dst; (void)blk;
-  mrbbc_raise("NotImplementedError", "Ractor needs a runtime with worker threads (MRBBC_THREADS=1, the 8-byte layout)");
+  mrbbc_raise("NotImplementedError", "ThreadRactor needs a runtime with worker threads (MRBBC_THREADS=1, the 8-byte layout)");
 #endif
 }
 
-/* Ractor.value_of(r) */
+/* ThreadRactor.value_of(r) */
 void mrbbc_ractor_value_of(MV *dst, const MV *recv, const MV *r) {
   RactorRec *rec;
   MV roots[3];
@@ -57525,7 +57525,7 @@ void mrbbc_ractor_value_of(MV *dst, const MV *recv, const MV *r) {
   MrbbcCallError error;
   ractor_class_check(recv, "value_of");
   rec = ractor_of(r);
-  if (rec == NULL) mrbbc_raise("TypeError", "not a Ractor");
+  if (rec == NULL) mrbbc_raise("TypeError", "not a ThreadRactor");
   mrbbc_gc_enter((MrbbcGCFrame *)&frame, roots, 3);
   mrbbc_error_roots((MrbbcGCFrame *)&frame, &error, &error);
   rc_fput(&roots[0], *r);

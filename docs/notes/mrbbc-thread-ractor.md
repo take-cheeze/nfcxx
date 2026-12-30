@@ -1,0 +1,74 @@
+# ThreadRactor: worker threads in the compiled-Ruby runtime
+
+`Ractor` in a closed program is a forked process each (`mrbbc-ractor.md`): isolated by the build, its values copied through
+a pipe. `ThreadRactor` is the other trade: threads of one process that read the starter's objects in place and hand their
+results over without a copy, with nothing but the rules below between them.
+
+A program lowered by `tools/mrbbc` can run blocks on threads of their own. It is a build option of the runtime
+(`tests/mrbbc/runtime/mrbrt.c`, "Worker threads" and "ThreadRactor"): `-DMRBBC_THREADS=1 -pthread`, the 8-byte value layout, and a
+lowering with `--no-rt-direct --no-ic`. Without the option nothing changes, and `ThreadRactor.new` raises `NotImplementedError`.
+
+```ruby
+table = ThreadRactor.make_shareable(build_table)        # frozen, deep, and ready for readers
+rs = parts.map { |part| ThreadRactor.new { work(table, part) } }
+results = rs.map { |r| ThreadRactor.value_of(r) }       # waits; a ThreadRactor's error is raised here
+```
+
+## What one is
+
+- A thread with its own execution state, lookup caches and heap (`RT_TLS`). It allocates in chunks of its own and never collects.
+- `ThreadRactor.value_of(r)` joins the thread and moves its heap into the caller's: from then on the caller's collector owns what the
+  ThreadRactor made, and the value is an ordinary object. An `r.value` is not lowered: `value` is a name programs give their own
+  accessors, and a row of the lowering's send table for it takes those sends (`tests/mrbbc/lower/class_new_block.rb`).
+- The block is not a copy. It reads the variables of the frames it was made in (the build refuses such a block for `Ractor`). Those variables
+  must hold shareable values and the block must not assign them. Neither is checked.
+- `ThreadRactor.make_shareable(x)` freezes `x` and everything it refers to (Arrays, Hashes, Strings, objects of the program's classes),
+  builds each Hash's index and boxes each Array's unboxed Floats, so that reading them writes nothing. A Proc, a Regexp, a
+  MatchData or a host object is refused.
+
+## While a ThreadRactor runs
+
+Until every ThreadRactor's value is taken, the program is held as it is, in every thread:
+
+- defining a class, a method or a constant, or prepending a module, raises `RuntimeError`; a ThreadRactor cannot set a global variable
+- the starting thread runs no collection (a ThreadRactor's roots are in its own storage)
+- a class may still learn an instance variable name (a new list under a lock, published before its count), unless its layout
+  is the lowering's ROM one
+- new Symbols are made under a lock
+- the runtime writes none of its notes into objects that may be shared: a Hash's hint and a frozen Hash's index, a String's
+  ASCII count, the buffer a String slice would share, the frozen-literal table and the cells of literal sites, a class's pool
+  of dead instances, objects kept in a frame's storage
+
+The classes the runtime makes at their first use (the builtin ones, `GC`, `Process`, `Math`, `ObjectSpace`, `Thread`) are made
+before the first ThreadRactor starts. `Comparable`, `Enumerable` and the host's classes are not: use them once before starting a
+ThreadRactor that needs them, or the ThreadRactor's first use raises.
+
+## Limits
+
+- The 4-byte value layout has another allocator and no workers yet (`mrbbc_workers_available()` is 0 there).
+- The lowered code's inline caches are off (`--no-ic`) and its state is reached through calls (`--no-rt-direct`): a threaded
+  build is slower on one thread. Other cells of the lowered code (a site's Symbol, a constant's slot) are still one process's;
+  they hold the same value whoever fills them.
+- An object a ThreadRactor did not make is not protected from its writes: sharing an unfrozen object is a data race.
+- A thread's state is about 15 MB of address space, cut from its stack's mapping; a worker's stack is asked for by size
+  (`MRBBC_WORKER_STACK`, 16 MiB for the program).
+- `--no-ic` alone fails four programs of `tests/mrbbc/lower` (core_subclass_super_more, param_facts_self,
+  proven_arm_core_sub, string_subclass_sql), with or without threads.
+
+## C level
+
+`mrbbc_worker_start(fn, data)` and `mrbbc_worker_join(w, &ret, &error)` (mrbrt.h) are what it is made of.
+
+## Scaling
+
+One shared Array of 192,000 pairs, 64 passes that fill a Hash, split over n ThreadRactors (32 processors, the machine not idle):
+
+| ThreadRactors | 1 | 2 | 4 | 8 | 16 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| seconds | 1.74 | 0.87 | 0.47 | 0.29 | 0.23 |
+
+## Tests
+
+`tests/mrbbc/runtime/worker_test.c` (run.sh: plain, a small threshold, ThreadSanitizer) and
+`tests/mrbbc/lower/thread_ractor_basic.rb`, which `tests/mrbbc/lower/run.sh` runs only with
+`RT_CFLAGS="-DMRBBC_THREADS=1 -pthread" MRBBC_LOWER_FLAGS="--no-rt-direct --no-ic"`.

@@ -1488,7 +1488,7 @@ void mrbbc_fiber_resume(MV *dst, MV *argv, long argc);
 void mrbbc_fiber_transfer(MV *dst, MV *argv, long argc);
 void mrbbc_fiber_yield(MV *dst, MV *argv, long argc);
 void mrbbc_fiber_alive(MV *dst, const MV *recv);
-/* Ractor (mrbrt.c, "Ractor"): Ractor.value_of(r), Ractor.make_shareable(v) and Ractor.shareable?(v); Ractor.new { } is mrbbc_new_blk's */
+/* ThreadRactor (mrbrt.c, "ThreadRactor"): value_of(r), make_shareable(v) and shareable?(v); ThreadRactor.new { } is mrbbc_new_blk's */
 void mrbbc_ractor_value_of(MV *dst, const MV *recv, const MV *r);
 void mrbbc_ractor_make_shareable(MV *dst, const MV *recv, const MV *v);
 void mrbbc_ractor_shareable(MV *dst, const MV *recv, const MV *v);
