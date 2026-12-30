@@ -1193,11 +1193,13 @@ struct Fn {
       if (b.compare(0, 9, "shfl_sync") == 0) {
         e = lit ? "subgroupBroadcast(" + v0.e + ", " + lane + "u)" : "subgroupShuffle(" + v0.e + ", " + lane + ")";
       } else if (b.compare(0, 8, "shfl_xor") == 0) {
-        e = "subgroupShuffleXor(" + v0.e + ", " + (lit ? lane + "u" : lane) + ")";
+        // a literal is the same in every lane, which Metal's own shuffle by xor wants; it is faster than the general one
+        const string xor_call = lit ? "subgroupShuffleXorSame(" : "subgroupShuffleXor(";
+        e = xor_call + v0.e + ", " + (lit ? lane + "u" : lane) + ")";
         if (b.back() == 'w') {   // within groups of WIDTH lanes: past the end of its group a lane gets its own value
           const string v = temp(scalar(v0.ty)), w = u(3);
           line(v + " = " + v0.e + ";");   // the last argument is shfl.sync.bfly's clamp: WIDTH - 1 in its low bits
-          e = "((" + lane + (lit ? "u" : "") + " <= (" + w + " & 31u)) ? subgroupShuffleXor(" + v + ", " + lane + (lit ? "u" : "") + ") : " + v + ")";
+          e = "((" + lane + (lit ? "u" : "") + " <= (" + w + " & 31u)) ? " + xor_call + v + ", " + lane + (lit ? "u" : "") + ") : " + v + ")";
         }
       } else {
         const bool down = b.compare(0, 9, "shfl_down") == 0;
@@ -1894,6 +1896,7 @@ const char *kMembers = R"(  constant PC &pc;
   template <class T> T subgroupShuffle(T v, uint i) { return simd_shuffle(v, ushort(i & 31u)); }
   template <class T> T subgroupBroadcast(T v, uint i) { return simd_shuffle(v, ushort(i & 31u)); }
   template <class T> T subgroupShuffleXor(T v, uint i) { return simd_shuffle(v, ushort((gl_SubgroupInvocationID ^ i) & 31u)); }
+  template <class T> T subgroupShuffleXorSame(T v, uint i) { return simd_shuffle_xor(v, ushort(i)); }
   template <class T> T subgroupShuffleDown(T v, uint i) { return simd_shuffle(v, ushort((gl_SubgroupInvocationID + i) & 31u)); }
   template <class T> T subgroupShuffleUp(T v, uint i) { return simd_shuffle(v, ushort((gl_SubgroupInvocationID - i) & 31u)); }
 )";
