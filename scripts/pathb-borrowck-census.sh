@@ -60,6 +60,9 @@ export CENSUS_INC="${CENSUS_INC:--Ilib/ast -Ilib/ast/rb -Ilib/ast/cmake -Ilib/as
 extra_inc() {
   case $1 in
     lib/poly/nfcpoly_php.cpp) echo "-Itools/phpfe/runtime";;
+    lib/poly/nfcpoly_js.cpp|tools/nfcast-js-aot/*) echo "-Ilib/ast/js";;
+    tools/edg-tidy/ext/*) echo "-Itools/edg-tidy";;
+    tools/battlesim/rpg2k_bench.cpp) echo "-DBATTLESIM_XORSHIFT32";;   # the generator the benchmark's build picks
     lib/poly/nfcpoly_python.cpp) python3 -c 'import sysconfig; print("-I" + sysconfig.get_paths()["include"])' 2>/dev/null;;
     tools/onnx-remote-workers/hexagon/*) echo "-I3rd/onnx-remote-transport -Itools/onnx-remote-workers/hexagon/test/stub";;
     tools/mrbbc/mrb_lower.cpp) echo "--pending_instantiations=200";;   # a std::tuple of 64+ lambdas (std::tie): EDG's default is 64

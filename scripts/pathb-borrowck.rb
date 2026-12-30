@@ -5369,6 +5369,12 @@ class LocalLifetime
     keys = (@success_keys[flag] ||= [])
     @success_pending.each_key { |k| keys << k unless keys.include?(k) }
     guard_shadow_drop(flag, state)
+    # (the call ran again: what a register implied of its earlier run says nothing of this one)
+    %w[implies impliesz].each do |kind|
+      stale = nil
+      state.each_of(kind) { |k, a| (stale ||= []) << k if a.include?(flag) }
+      stale&.each { |k| (a = state[k] - [flag]).empty? ? state.delete(k) : state[k] = a }
+    end
     state['flag:' + flag] = ['?']
     state['guard0:' + flag] = ['on']
     state['guard1:' + flag] = ['on']
@@ -5386,14 +5392,48 @@ class LocalLifetime
   def success_implies(x, state)
     c = bh(x[-1]) == 'const' ? x[-1][2] : nil
     flags = @guard_flags.keys.select { |g| g.start_with?('succ:') && state['flag:' + g] == ['1'] }
+    own = success_implies_own(x, state)
     { 'implies:' => c && constant_count(x[-1]) == 0, 'impliesz:' => c && c =~ /\A(0x)?0*[1-9a-f]/ }.each do |pre, never|
       key = pre + x[1]
-      if never
-        state[key] = ['#false']
+      mine = own && own[pre]
+      if never || mine == FALSE_IMPLIES
+        state[key] = FALSE_IMPLIES
       else
-        flags.empty? ? state.delete(key) : state[key] = flags
+        all = mine ? flags | mine : flags
+        all.empty? ? state.delete(key) : state[key] = all
       end
     end
+  end
+
+  FALSE_IMPLIES = ['#false'].freeze
+  FLAG_ZERO = ['0'].freeze
+  FLAG_UNKNOWN = ['?'].freeze
+
+  # What the value a let or set gives says by itself, {'implies:' => flags, 'impliesz:' => flags} or nil: a test of a success
+  # call's result (`stat(b, &y) == 0`, set in an arm of an && before anything tested it) implies that call's flag where it
+  # holds; the result of a (success nonzero) call is its own test; a register handed on keeps what it implied, and its
+  # negation ((eq R 0), `!ok`) has the two sets the other way round. Only what the state holds of a register is used,
+  # never a look at its let: success_record takes a flag out of every set when its call runs again.
+  def success_implies_own(x, state)
+    v = x[-1]
+    if v.is_a?(String)
+      return { 'implies:' => state['implies:' + v], 'impliesz:' => state['impliesz:' + v] }
+    end
+    return nil unless bh(x) == 'let'
+    if @success_calls.key?(x[1])
+      return nil unless bh(v) == 'call' && state['flag:succ:' + x[1]] == ['?']
+      kind = @success_calls[x[1]][1][:kind]
+      return kind == 'nonzero' ? { 'implies:' => ['succ:' + x[1]] } : kind == 'zero' ? { 'impliesz:' => ['succ:' + x[1]] } : nil
+    end
+    return nil unless %w[eq ne].include?(bh(v)) && v.length == 4
+    if (t = success_test(x[1])) && state['flag:' + t[0]] == ['?']
+      return { (t[1] ? 'implies:' : 'impliesz:') => [t[0]] }
+    end
+    r, o = v[2].is_a?(String) ? [v[2], v[3]] : [v[3], v[2]]
+    return nil unless r.is_a?(String) && const_int(o) == 0
+    a = state['implies:' + r]
+    b = state['impliesz:' + r]
+    bh(v) == 'ne' ? { 'implies:' => a, 'impliesz:' => b } : { 'implies:' => b, 'impliesz:' => a }
   end
 
   def join_implies(old, edge, merged)
@@ -5611,7 +5651,16 @@ class LocalLifetime
         step = x.find { |p| bh(p) == 'step' }
         body = x.find { |p| bh(p) == 'body' }
         step_entry = sequence(step ? step.drop(1) : [], header, follow, header)
-        entry = sequence(body ? body.drop(1) : [], step_entry, follow, step_entry)
+        fill = body && step ? counted_fill(xs, x, body, step) : nil
+        if fill
+          # The exit of the loop's own test, after its last round: the elements are stored (counted_fill). A break
+          # anywhere else leaves at FOLLOW as before.
+          filled = node(['array-filled', fill[0], fill[1]], [follow])
+          entry = sequence(fill[3], step_entry, follow, step_entry)
+          entry = sequence(fill[2], entry, filled, step_entry)
+        else
+          entry = sequence(body ? body.drop(1) : [], step_entry, follow, step_entry)
+        end
         @nodes[header][1] = [entry]
         follow = header
       when 'switch'
@@ -5667,6 +5716,156 @@ class LocalLifetime
       end
     end
     follow
+  end
+
+  FILL_INDEX_TYPES = %w[int unsigned_int long unsigned_long long_long unsigned_long_long].freeze
+  FILL_ELEMENT_TYPES = %w[bool char signed_char unsigned_char short unsigned_short int unsigned_int long unsigned_long long_long
+                          unsigned_long_long float double].freeze
+
+  # A counted loop that stores one element of a local array in each round, `for (int i = 0; i < N; i++) a[i] = ...;`:
+  # [the array's slot, the bytes of its first N elements, the loop's test (the first statements of the body), the rest
+  # of the body], or nil. A store at a dynamic index is a weak update, so the loop alone leaves the array as it was;
+  # where the loop's own test ends it, rounds 0 to N-1 have all run and each stored its element, so those bytes are
+  # initialized there (the array-filled node that the loop's case of sequence puts on that exit only).
+  # What makes that so, each checked on the text:
+  # - `(store T $i 0)` is the statement before the loop, the test is `i < N` for a constant N with a break as its else
+  #   arm, and the step is `i = i + 1`. Nothing else stores to i, and its address is taken nowhere in the function, so
+  #   i counts the rounds.
+  # - The store `(store E (index (bitcast (ptr E) $a) (load T $i) SIZE) V)` is a statement of the body itself (or of a
+  #   block of it), nothing before it has a break, continue, goto or label, and the loop has no label or goto: every
+  #   round that reaches the step has stored a[i]. A round that leaves another way (a return, a throw, a later break)
+  #   does not take the test's exit.
+  # - The loop names the array nowhere else, and the store's registers have no other use, so nothing in a round takes
+  #   an element's value away again. The elements are scalars that are no pointers: they have no drop state.
+  def counted_fill(xs, x, body, step)
+    bs = body.drop(1).reject { |y| bh(y) == 'loc' }
+    ss = step.drop(1).reject { |y| bh(y) == 'loc' }
+    return nil unless bs.length >= 4 && ss.length == 3
+    l0, l1, test = bs
+    return nil unless bh(test) == 'if' && test.length == 4 && test[2] == ['then'] && test[3] == ['else', ['break']]
+    return nil unless bh(l0) == 'let' && l0.length == 4 && bh(l1) == 'let' && l1.length == 4 && l1[1] == test[1]
+    ld = l0[3]
+    return nil unless bh(ld) == 'load' && ld.length == 3 && FILL_INDEX_TYPES.include?(ld[1]) && ld[2].is_a?(IRSym) && ld[2].sig == '$'
+    ty = ld[1]
+    iv = ld[2].name
+    c = l1[3]
+    return nil unless %w[lt.s lt.u].include?(bh(c)) && c.length == 4 && c[1] == ty && c[2] == l0[1] && bh(c[3]) == 'const' && c[3][1] == ty
+    n = const_int(c[3])
+    return nil unless n && n > 0
+    s0, s1, s2 = ss
+    return nil unless bh(s0) == 'let' && s0.length == 4 && fill_load?(s0[3], ty, iv) && bh(s1) == 'let' && s1.length == 4 &&
+                      %w[wadd add].include?(bh(s1[3])) && s1[3].length == 4 && s1[3][1] == ty && s1[3][2] == s0[1] &&
+                      bh(s1[3][3]) == 'const' && const_int(s1[3][3]) == 1 &&
+                      bh(s2) == 'store' && s2.length == 4 && s2[1] == ty && s2[2].is_a?(IRSym) && s2[2].sig == '$' && s2[2].name == iv && s2[3] == s1[1]
+    at = xs.index { |y| y.equal?(x) }
+    init = nil
+    while at && at > 0
+      at -= 1
+      next if bh(xs[at]) == 'loc'
+      init = xs[at]
+      break
+    end
+    return nil unless bh(init) == 'store' && init.length == 4 && init[1] == ty && init[2].is_a?(IRSym) && init[2].sig == '$' &&
+                      init[2].name == iv && const_int(init[3]) == 0
+    rest = body.drop(1).drop_while { |y| !y.equal?(test) }.drop(1)
+    found = fill_store(rest, {}, iv)
+    return nil unless found
+    root, elem, size, regs = found
+    info = @slot_info[root]
+    aty = info && unconst(info[2])
+    return nil unless bh(aty) == 'array' && aty.length == 3 && unconst(aty[2]) == elem && FILL_ELEMENT_TYPES.include?(elem)
+    return nil unless size > 0 && aty[1].to_i * size == info[1] && n <= aty[1].to_i
+    return nil if form_has?(x, %w[goto label]) || fill_breaks?(rest)
+    return nil unless form_count(x, IRSym, root) == 1 && fill_counter?(iv, x)
+    return nil unless regs.all? { |r| form_count(@fn_form, String, r) == 2 }
+    [root, n * size, body.drop(1).take_while { |y| !y.equal?(test) } << test, rest]
+  end
+
+  # The store of counted_fill among the statements XS and those of their blocks: [slot, element type, element size, the
+  # registers of the store's address], false where a statement before it may leave the round, nil where there is none.
+  def fill_store(xs, lets, iv)
+    xs.each do |y|
+      case bh(y)
+      when 'loc' then next
+      when 'block'
+        r = fill_store(y.drop(1), lets, iv)
+        return r unless r.nil?
+        next
+      when 'let'
+        lets[y[1]] = y[3] if y.length == 4
+      when 'store'
+        e = y.length == 4 && y[1].is_a?(String) && y[2].is_a?(String) && lets[y[2]]
+        if e && bh(e) == 'index' && e.length == 4 && e[1].is_a?(String) && e[2].is_a?(String)
+          b = lets[e[1]]
+          j = lets[e[2]]
+          if bh(b) == 'bitcast' && b.length == 3 && b[1] == ['ptr', y[1]] && b[2].is_a?(IRSym) && b[2].sig == '$' && j && fill_load?(j, j[1], iv)
+            return [b[2].name, y[1], e[3].to_i, [y[2], e[1]]]
+          end
+        end
+      end
+      return false if form_has?(y, %w[break continue goto label])
+    end
+    nil
+  end
+
+  def fill_load?(e, ty, iv)
+    bh(e) == 'load' && e.length == 3 && e[1] == ty && e[2].is_a?(IRSym) && e[2].sig == '$' && e[2].name == iv
+  end
+
+  def form_has?(x, heads)
+    return false unless x.is_a?(Array)
+    return true if heads.include?(bh(x))
+    x.each { |y| return true if y.is_a?(Array) && form_has?(y, heads) }
+    false
+  end
+
+  # A break in XS that is the enclosing loop's: one that no loop or switch inside takes.
+  def fill_breaks?(xs)
+    xs.each do |y|
+      next unless y.is_a?(Array)
+      h = bh(y)
+      return true if h == 'break'
+      next if h == 'loop' || h == 'switch'
+      return true if fill_breaks?(h == 'let' || h == 'store' || h == 'eval' ? NO_FORMS : y)
+    end
+    false
+  end
+
+  NO_FORMS = [].freeze
+
+  # How often the form X names the slot (KIND IRSym) or the register (KIND String) NAME.
+  def form_count(x, kind, name)
+    n = 0
+    x.each do |y|
+      if y.is_a?(Array)
+        # (the end of the array's scope on a way out of the function: it leaves the bytes dead, which array-filled keeps)
+        n += form_count(y, kind, name) unless kind == IRSym && bh(y) == 'scope-end'
+      elsif kind == IRSym ? (y.is_a?(IRSym) && y.sig == '$' && y.name == name) : (y.is_a?(String) && y == name)
+        n += 1
+      end
+    end
+    n
+  end
+
+  # Whether the local IV is only loaded, and stored (once in LOOP, its step), anywhere in the function: no address of
+  # it is taken, so only those statements change it.
+  def fill_counter?(iv, loop)
+    stores = 0
+    plain = lambda do |y, inside|
+      y.each_with_index do |z, k|
+        if z.is_a?(IRSym)
+          next unless z.sig == '$' && z.name == iv
+          h = bh(y)
+          ok = k == 2 && ((h == 'load' && y.length == 3) || (h == 'store' && y.length == 4)) || (k == 1 && %w[decl scope-end].include?(h))
+          return false unless ok
+          stores += 1 if inside && h == 'store'
+        elsif z.is_a?(Array)
+          return false unless plain.call(z, inside || z.equal?(loop))
+        end
+      end
+      true
+    end
+    plain.call(@fn_form, false) && stores == 1
   end
 
   # What a test X, (if %R ...), says of pointers: those that are null in its then arm, and in its else arm, each a register or a
@@ -9333,6 +9532,12 @@ class LocalLifetime
       assume_implied_form(x, state)
     when 'assume-null'
       assume_null_form(x, state)
+    when 'array-filled'
+      # (array-filled NAME BYTES): the exit of a counted loop that stored each of the elements in those bytes (counted_fill).
+      # Only bytes that were stored or not yet set become set: one that ended, was moved or dropped stays so.
+      change_bytes(x[1], 0, x[2], state, 'loop-filled') do |old|
+        old.all? { |v| v == 'initialized' || v == 'uninitialized' } ? STORAGE_STATUS['initialized'] : old
+      end
     when 'assign-whole'
       assign_whole_form(x, state)
     when 'through-mut'
@@ -9634,7 +9839,9 @@ class LocalLifetime
       @layouts.outside_offsets(@slot_info[root][2]).each { |off| initial[pointer_key(root, off, 8)] = ['external'] }
     end
     @byval_external.each { |root, off| initial[pointer_key(root, off, 8)] = ['external'] }
-    @guard_flags.each_key { |flag| initial['flag:' + flag] = ['?'] }
+    # (a success call that has not run has not succeeded: a path that never reaches it joins as one where its flag is 0, so
+    # `stat(a, &x) == 0 && stat(b, &y) == 0 && ...` keeps the second call's states past the join of the first test's arms)
+    @guard_flags.each_key { |flag| initial['flag:' + flag] = flag.start_with?('succ:') ? FLAG_ZERO : FLAG_UNKNOWN }
     initial
   end
 
@@ -10423,7 +10630,7 @@ class PathFacts
     'long_long' => [64, true], 'unsigned_long_long' => [64, false]
   }.freeze
   PLAIN = %w[loc join eh-state enter-scopes rref-arg function-exit assume-flag assume-null assume-implied assume-implied-zero return unreachable
-             drop-live drop-state drop-state-if-live drop-vacant drop-maybe block-end condition nonnull].to_h { |k| [k, true] }.freeze
+             array-filled drop-live drop-state drop-state-if-live drop-vacant drop-maybe block-end condition nonnull].to_h { |k| [k, true] }.freeze
   OPS = %w[const null load bitcast offset index iconv eq ne lt.s lt.u le.s le.u gt.s gt.u ge.s ge.u wadd wsub and or xor not].to_h { |k| [k, true] }.freeze
   MAX_VALUES = 4
   MAX_TEXT = 160
@@ -10570,7 +10777,7 @@ class PathFacts
         when 'store'
           walk.call(e[2]) unless address(e[2])
           walk.call(e[3])
-        when 'decl', 'scope-end', 'rref-arg', 'enter-scopes', 'assume-null', 'block-end' then nil
+        when 'decl', 'scope-end', 'rref-arg', 'enter-scopes', 'assume-null', 'block-end', 'array-filled' then nil
         when 'call'
           summary = e[2].is_a?(IRSym) && e[2].sig == '&' ? @effects.lookup(e[2].name) : nil
           pointer_result = e[1] != 'void' && !SCALARS.key?(unconst(e[1])) # (it may be the address that it is given)
@@ -12115,6 +12322,8 @@ class SummaryInference
         end
         next unless desc && kind != 'sret'
         @layouts.loaded_pointers(ty).keys.sort.first(LOADED_CANDIDATES).each { |off| aliases << [i, ['loaded', off], readonly] }
+        # (a reference to a pointer, `T *&` or `T *const &`: the pointer it refers to)
+        aliases << [i, ['loaded', 0], readonly] if bh(unconst_type(ty)) == 'ptr' && unconst_type(ty).length == 2
       end
       nested_members(slots).each { |i, at, _pointee, _w| aliases << [i, ['loaded'] + at, readonly] } if @ptr_nested_pass
     elsif !(ret == 'void' || BorrowLayouts::PRIMITIVES.key?(ret))
@@ -12207,6 +12416,36 @@ class SummaryInference
           next unless j > k && desc2 && kind2 != 'readonly' && kind2 != 'byval' && kind2 != 'sret' && same_type?(ty, ty2)
           swap = offs.map { |o| [k, o, j, ['loaded', j.to_s, o.to_s]] } + offs.map { |o| [j, o, k, ['loaded', k.to_s, o.to_s]] }
           form = search_modes(f, name, ret, slots, nil, [], swap)
+          return form if form
+        end
+      end
+      # Pointers handed over by reference (`pair(T *const &, T *const &)`, `_Head_base(T *&)`, a constructor `H(N *&q) : p(q)`):
+      # each pointer member takes what the argument that refers to a pointer of its type held on entry, the members and
+      # those arguments in order, (into K OFF (loaded J 0)). And a swap of two pointers (`std::swap<char *>`).
+      slots.each_with_index do |(_r, ty, desc, kind), k|
+        next unless desc && kind != 'readonly' && kind != 'byval'
+        pointers = @layouts.loaded_pointers(ty).reject { |o, _p| @layouts.external_offsets(ty).include?(o) }
+        next if pointers.empty? || pointers.length > LOADED_CANDIDATES
+        taken = {}
+        items = pointers.sort.filter_map do |o, pointee|
+          j = slots.each_index.find do |i|
+            _r2, ty2, desc2, kind2 = slots[i]
+            i != k && !taken[i] && desc2 && kind2 != 'byval' && kind2 != 'sret' && bh(unconst_type(ty2)) == 'ptr' && unconst_type(ty2).length == 2 &&
+              same_type?(unconst_type(unconst_type(ty2)[1]), unconst_type(pointee))
+          end
+          next nil unless j
+          taken[j] = true
+          [k, o, j, ['loaded', j.to_s, '0']]
+        end
+        next if items.empty?
+        form = search_modes(f, name, ret, slots, nil, [], items)
+        return form if form
+      end
+      slots.each_with_index do |(_r, ty, desc, kind), k|
+        next unless desc && kind != 'readonly' && kind != 'byval' && kind != 'sret' && bh(unconst_type(ty)) == 'ptr'
+        slots.each_with_index do |(_r2, ty2, desc2, kind2), j|
+          next unless j > k && desc2 && kind2 != 'readonly' && kind2 != 'byval' && kind2 != 'sret' && same_type?(unconst_type(ty), unconst_type(ty2))
+          form = search_modes(f, name, ret, slots, nil, [], [[k, 0, j, ['loaded', j.to_s, '0']], [j, 0, k, ['loaded', k.to_s, '0']]])
           return form if form
         end
       end
@@ -13275,6 +13514,86 @@ def system_effects_lookup_name(name)
 end
 
 # The templates by prefix, and the lengths that the prefixes have.
+# A non-const member of a library class whose result is only viewed as a pointer to const (`const T &x = v[i];`, `v[i] == y`): the
+# call is checked as a call of the const member of the same name (`_ZNK...` for `_ZN...`), when a template describes that one. The
+# two overloads of a library accessor (operator[], at, front, back, data, begin, find) differ in the constness of what they return
+# and in nothing they do, so the shared loan the const one states is what the caller holds: two such references into one vector
+# coexist, where two results of the non-const member are two exclusive loans (`loan-conflict`). A write through the const view is
+# reported as a write under a shared loan. Only a system function with no summary of its own is taken, and only where the result
+# register has that one use. Returns the declarations made for const members the module does not have.
+def const_view_calls!(forms, index, layouts, own)
+  functions = {}
+  forms.each { |f| functions[f[1].to_s] = f if bh(f) == 'function' && f[1].is_a?(IRStr) }
+  twins = {}
+  made = []
+  forms.each_with_index do |f, at|
+    next unless bh(f) == 'function' && f[1].is_a?(IRStr)
+    lets = {}
+    uses = Hash.new(0)
+    changed = []
+    views = {}
+    walk = lambda do |x|
+      if x.is_a?(Array)
+        if x[0] == 'let' && x.length == 4 && x[1].is_a?(String)
+          rhs = x[3]
+          if bh(rhs) == 'call' && rhs[2].is_a?(IRSym) && rhs[2].sig == SIGIL_AMP
+            lets[x[1]] = rhs
+          elsif bh(rhs) == 'bitcast' && rhs.length == 3 && rhs[2].is_a?(String) && bh(rhs[1]) == 'ptr' && bh(rhs[1][1]) == 'const'
+            views[rhs[2]] = true
+          end
+          walk.call(rhs)
+        else
+          x.each { |y| walk.call(y) }
+        end
+      elsif x.is_a?(String) && x.start_with?('%')
+        uses[x] += 1
+      end
+    end
+    f.drop(4).each { |x| walk.call(x) }
+    lets.each do |reg, call|
+      next unless views[reg] && uses[reg] == 1
+      name = call[2].name.to_s
+      next unless name.start_with?('_ZN') && !name.start_with?('_ZNK')
+      twin = twins[name]
+      if twin.nil?
+        twin = false
+        callee = functions[name]
+        tname = '_ZNK' + name[3..-1]
+        if callee && !own[name] && !own[tname] && callee.any? { |x| bh(x) == 'system' }
+          decl = functions[tname]
+          unless decl
+            decl = [callee[0], IRStr.new(tname), callee[2], callee[3], ['system'].freeze].freeze
+            decl = nil unless system_effects_instance(index, decl, layouts)
+            (made << decl; functions[tname] = decl) if decl
+          end
+          twin = IRSym.new(SIGIL_AMP, tname) if decl && decl.any? { |x| bh(x) == 'system' } && system_effects_instance(index, decl, layouts)
+        end
+        twins[name] = twin
+      end
+      next unless twin
+      # the const member's own result type (a pointer to const of the same type), on the call and on its register
+      ret = functions[twin.name.to_s]
+      ret = ret && ret[2].is_a?(Array) && ret[2].length == 2 ? ret[2][1] : call[1]
+      next unless bh(ret) == 'ptr' && bh(call[1]) == 'ptr' && ret.length == 2 && call[1].length == 2 && unconst(ret[1]) == unconst(call[1][1])
+      changed << [call, twin, ret]
+    end
+    next if changed.empty?
+    # (the forms are frozen: the function is built again around the calls that changed)
+    rebuild = lambda do |x|
+      next x unless x.is_a?(Array)
+      hit = bh(x) == 'call' ? changed.find { |c| c[0].equal?(x) } : nil
+      next ([x[0], hit[2], hit[1]] + x.drop(3).map { |y| rebuild.call(y) }).freeze if hit
+      if x[0] == 'let' && x.length == 4 && (hit = changed.find { |c| c[0].equal?(x[3]) })
+        next [x[0], x[1], hit[2], rebuild.call(x[3])].freeze
+      end
+      kids = x.map { |y| rebuild.call(y) }
+      kids.each_index.all? { |i| kids[i].equal?(x[i]) } ? x : kids.freeze
+    end
+    forms[at] = rebuild.call(f)
+  end
+  made
+end
+
 def system_effects_index(templates)
   by_prefix = {}
   templates.each_with_index { |t, i| (by_prefix[t[:prefix]] ||= []) << i }
@@ -16078,6 +16397,7 @@ def main(argv)
   end
   system_effects_note_copiers(forms)
   template_index = system_effects_index(templates)
+  forms.concat(const_view_calls!(forms, template_index, struct_fields, own))
   forms.each do |f|
     next unless bh(f) == 'function' && f[1].is_a?(IRStr) && !own[f[1].to_s] && f.any? { |x| x.is_a?(Array) && bh(x) == 'system' }
     form = system_effects_instance(template_index, f, struct_fields)
