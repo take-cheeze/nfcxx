@@ -49,6 +49,64 @@ def _components(f, bits):
     return order
 
 
+def _histogram_colours(f, o, display):
+    """(foregrounds, backgrounds) of vf_histogram.c by the number of a plane, a colour being a value for each plane."""
+    names = {"whiteonblack": 0, "blackonwhite": 1, "whiteongray": 2, "blackongray": 3, "coloronblack": 4, "coloronwhite": 5, "colorongray": 6,
+             "blackoncolor": 7, "whiteoncolor": 8, "grayoncolor": 9}
+    mode = _choice(o, "colors_mode", "whiteonblack", names | {str(v): v for v in names.values()})
+    rgb = "r" in f.comps
+    # the colours of vf_histogram.c, by the number of a plane: of G B R, or Y U V
+    black, white, gray = (([0, 0, 0], [255, 255, 255]) if rgb else ([0, 127, 127], [255, 127, 127])) + ([127] * 3,)
+    red, green, blue = ([255, 0, 0], [0, 255, 0], [0, 0, 255]) if rgb else ([127, 127, 255], [255, 127, 127], [127, 255, 127])
+    by_plane = [red, green, blue] if rgb else [green, blue, red]
+    by_plane_inverted = [red, green, blue] if rgb else [[0, 127, 127], blue, red]
+    fg, bg = [white] * 3, [black] * 3
+    if display:
+        if mode in (1, 3, 5, 7):
+            fg, bg = bg, fg
+        if mode in (2, 3, 6):
+            bg = [gray] * 3
+        if mode in (4, 6):
+            fg = by_plane
+        if mode == 5:
+            fg = by_plane_inverted
+        if mode == 7:
+            bg = by_plane
+        if mode in (8, 9):
+            bg = by_plane_inverted
+        if mode == 9:
+            fg = [gray] * 3
+    return fg, bg
+
+
+def _thistogram(f, o):
+    """vf_histogram.c as thistogram: each frame writes a column into a picture that goes from frame to frame."""
+    width = _int(o, "width", 0, 0, 8192) or f.w
+    display = _choice(o, "display_mode", "stack", {"overlay": 0, "0": 0, "parade": 1, "1": 1, "stack": 2, "2": 2})
+    _choice(o, "levels_mode", "linear", {"linear": 0, "0": 0})
+    if switch(o.get("envelope", "0")):
+        raise ValueError("thistogram: envelope")
+    slides = {"frame": 0, "0": 0, "replace": 1, "1": 1, "scroll": 2, "2": 2, "rscroll": 3, "3": 3}  # picture: one frame for many
+    slide = _choice(o, "slide", "replace", slides)
+    order = _components(f, _int(o, "components", 7, 1, 15))
+    n = len(order)
+    if slide == 2 and display == 1 and n > 1:
+        raise ValueError("thistogram: scroll of a parade, which writes outside of its rows")
+    bg = [0, 0, 0] if "r" in f.comps else [0, 127, 127]  # there is no colors_mode here
+    w, h = width * (n if display == 1 else 1), 256 * (n if display == 2 else 1)
+    fmt = _out_format(f)
+    picture = [f.state((h, w)) for _ in range(3)]
+    column = [f.state((1, 1)) for _ in range(2)]  # the column of the next frame + 1, as two bytes; 0: the picture is empty
+    states = [*picture, *column]
+    f.flush()
+    outs = [f._name() for _ in range(3)]
+    f._node("thistogram", [*f.names, *(a for a, _ in states)], [*outs, *(b for _, b in states)], width=width, display=display,
+            slide=slide, order=order, bg=bg,
+            start=[0, 0, 0] if "r" in f.comps else [0, 128, 128])
+    f.names = outs
+    f._be(fmt, w, h)
+
+
 def _out_format(f):
     return "gbrp" if "r" in f.comps else "yuv444p"
 
@@ -101,32 +159,7 @@ def _histogram(f, o):
         raise ValueError("histogram: scale_height=0")
     display = _choice(o, "display_mode", "stack", {"overlay": 0, "0": 0, "parade": 1, "1": 1, "stack": 2, "2": 2})
     _choice(o, "levels_mode", "linear", {"linear": 0, "0": 0})  # logarithmic takes log2 of the C library
-    names = {"whiteonblack": 0, "blackonwhite": 1, "whiteongray": 2, "blackongray": 3, "coloronblack": 4, "coloronwhite": 5, "colorongray": 6,
-             "blackoncolor": 7, "whiteoncolor": 8, "grayoncolor": 9}
-    mode = _choice(o, "colors_mode", "whiteonblack", names | {str(v): v for v in names.values()})
-    order = _components(f, _int(o, "components", 7, 1, 15))
-    rgb = "r" in f.comps
-    # the colours of vf_histogram.c, by the number of a plane: of G B R, or Y U V
-    black, white, gray = (([0, 0, 0], [255, 255, 255]) if rgb else ([0, 127, 127], [255, 127, 127])) + ([127] * 3,)
-    red, green, blue = ([255, 0, 0], [0, 255, 0], [0, 0, 255]) if rgb else ([127, 127, 255], [255, 127, 127], [127, 255, 127])
-    by_plane = [red, green, blue] if rgb else [green, blue, red]
-    by_plane_inverted = [red, green, blue] if rgb else [[0, 127, 127], blue, red]
-    fg, bg = [white] * 3, [black] * 3
-    if display:
-        if mode in (1, 3, 5, 7):
-            fg, bg = bg, fg
-        if mode in (2, 3, 6):
-            bg = [gray] * 3
-        if mode in (4, 6):
-            fg = by_plane
-        if mode == 5:
-            fg = by_plane_inverted
-        if mode == 7:
-            bg = by_plane
-        if mode in (8, 9):
-            bg = by_plane_inverted
-        if mode == 9:
-            fg = [gray] * 3
+    fg, bg = _histogram_colours(f, o, display)
     n = len(order)
     w, h = 256 * (n if display == 1 else 1), (level + scale) * (n if display == 2 else 1)
     fmt = _out_format(f)
@@ -194,4 +227,5 @@ FILTERS = {
                      "hthreshold/h", "colorspace/c", "tint0/t0", "tint1/t1"], one(_vectorscope)),
     "histogram": (SHOWN, ["level_height", "scale_height", "display_mode/d", "levels_mode/m", "components/c", "fgopacity/f", "bgopacity/b",
                           "colors_mode/l"], one(_histogram)),
+    "thistogram": (SHOWN, ["width/w", "display_mode/d", "levels_mode/m", "components/c", "bgopacity/b", "envelope/e", "ecolor/ec", "slide"], one(_thistogram)),
 }
