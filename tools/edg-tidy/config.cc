@@ -693,12 +693,14 @@ ClangTidyConfig discover_clang_tidy_config(const std::string &file_path) {
       ss << in.rdbuf();
       ClangTidyConfig cfg;
       std::string error;
-      if (in && parse_clang_tidy_config(ss.str(), candidate, false, cfg, error)) {
-        if (!error.empty()) std::cerr << error;
+      /* As clang-tidy: a file with an unknown key is not used at all, and the
+         search goes on to the parent. */
+      if (in && parse_clang_tidy_config(ss.str(), candidate, true, cfg, error)) {
         chain.push_back(cfg);
         if (!cfg.inherit_parent) break;
       } else {
-        std::cerr << "edg-tidy: error: cannot parse " << candidate << "\n";
+        std::cerr << error << (error.empty() ? "edg-tidy: error: cannot parse " + candidate : "\nError parsing " + candidate + ": Invalid argument")
+                  << "\n";
       }
     }
     const std::string parent = dirname_of(dir);

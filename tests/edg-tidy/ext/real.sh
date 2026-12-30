@@ -214,3 +214,12 @@ void e(int w) {}
 REAL_EOF
 real_case readability-inconsistent-declaration-parameter-name "$TMP/real/qualified_decl_names.cc" \
   "1:34 3:34 4:18 5:24 7:19"
+
+echo "=== real: unknown key in a discovered .clang-tidy ==="
+mkdir -p "$TMP/real/uk"
+printf 'Checks: "-*,readability-magic-numbers"\nFooBar: 1\n' > "$TMP/real/uk/.clang-tidy"
+echo 'int* p = 0;' > "$TMP/real/uk/a.cpp"
+got=$("$BIN" '--checks=-*,modernize-use-nullptr' "$TMP/real/uk/a.cpp" -- -std=c++17 2>&1)
+assert_contains "the unknown key is an error" "$got" "error: unknown key 'FooBar'"
+assert_contains "the command line's checks still run" "$got" "[modernize-use-nullptr]"
+assert_not_contains "the file's checks are not used" "$got" "readability-magic-numbers"
