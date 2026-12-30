@@ -249,9 +249,73 @@ void internal_linkage(const Source &s, size_t i, const Diagnostic &d, Fixes &out
   out.push_back({s.begin(from), 0, "static "});
 }
 
-/* clang-tidy comments the name out, except where it can remove the parameter
-   and the arguments of every call: a function of internal linkage, left to the
-   user here. */
+/* The elements between the brackets at `open` and `close`, as [first, last]. */
+std::vector<std::pair<size_t, size_t>> elements(const Source &s, size_t open, size_t close) {
+  std::vector<std::pair<size_t, size_t>> found;
+  size_t from = open + 1;
+  for (size_t j = from; j <= close; ++j) {
+    if (j < close) {
+      size_t e = j;
+      if (s.is(j, "(") || s.is(j, "[") || s.is(j, "{")) e = s.close(j);
+      else if (s.is(j, "<") && s.angle(j) != npos) e = s.angle(j);
+      if (e == npos) return {};
+      if (e != j) {
+        j = e;
+        continue;
+      }
+      if (!s.is(j, ",")) continue;
+    }
+    if (j > from) found.emplace_back(from, j - 1);
+    from = j + 1;
+  }
+  return found;
+}
+
+/* What the braces around a token open. */
+struct Enclosing {
+  bool function = false; /* inside a body */
+  bool type = false;     /* inside a class */
+  bool anonymous = false;
+};
+
+Enclosing enclosing(const Source &s, size_t i) {
+  Enclosing found;
+  int braces = 0;
+  for (size_t j = i; j-- > 0;) {
+    if (s.is(j, "}")) ++braces;
+    else if (s.is(j, "{") && braces-- == 0) {
+      braces = 0;
+      if (j > 0 && s.is(j - 1, "namespace")) {
+        found.anonymous = true;
+        continue;
+      }
+      /* What heads the block says what it is. */
+      size_t h = j;
+      while (h > 0 && !(s.is(h - 1, ";") || s.is(h - 1, "{") || s.is(h - 1, "}"))) --h;
+      bool space = false, type = false, call = false;
+      for (size_t k = h; k < j; ++k) {
+        if (s.is(k, "namespace") || (s.is(k, "extern") && k + 2 == j)) space = true;
+        if (s.is(k, "(") || s.is(k, "=")) call = true;
+        if (s.is(k, "class") || s.is(k, "struct") || s.is(k, "union")) type = true;
+      }
+      if (space) continue;
+      if (type && !call) found.type = true;
+      else found.function = true;
+    }
+  }
+  return found;
+}
+
+/* Takes element `n` of a list, with the comma that joins it to the others. */
+void drop_element(const Source &s, const std::vector<std::pair<size_t, size_t>> &list, size_t n, Fixes &out) {
+  size_t from = s.begin(list[n].first), to = s.end(list[n].second);
+  if (n > 0) from = s.end(list[n - 1].second);
+  else if (list.size() > 1) to = s.begin(list[1].first);
+  out.push_back({from, to - from, ""});
+}
+
+/* A function that only this file calls loses the parameter, and every call its
+   argument; elsewhere the name becomes a comment. */
 void unused_parameter(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
   const auto q = quoted(d.message);
   if (q.empty() || !s.is(i, q[0].c_str())) return;
@@ -262,17 +326,6 @@ void unused_parameter(const Source &s, size_t i, const Diagnostic &d, Fixes &out
     else if (s.is(j, "(") && depth-- == 0) open = j;
   }
   if (open == npos || open == 0) return;
-  for (size_t j = s.declaration_start(open - 1); j < open; ++j) {
-    if (s.is(j, "static")) return;
-  }
-  int braces = 0;
-  for (size_t j = open; j-- > 0;) {
-    if (s.is(j, "}")) ++braces;
-    else if (s.is(j, "{") && braces-- == 0) {
-      braces = 0;
-      if (j > 0 && s.is(j - 1, "namespace")) return;
-    }
-  }
   /* A name the body still spells, unevaluated, has to stay. */
   const size_t c = s.close(open);
   const size_t body = c == npos ? npos : s.after_qualifiers(c);
@@ -280,7 +333,61 @@ void unused_parameter(const Source &s, size_t i, const Diagnostic &d, Fixes &out
   for (size_t j = body; end != npos && j < end; ++j) {
     if (s.is(j, q[0].c_str()) && !s.is(j - 1, ".") && !s.is(j - 1, "->") && !s.is(j - 1, "::")) return;
   }
-  out.push_back({s.begin(i), s.t[i].len, " /*" + q[0] + "*/"});
+  const FixIt comment = {s.begin(i), s.t[i].len, " /*" + q[0] + "*/"};
+  const size_t name = open - 1;
+  if (s.is(name, "]")) { /* a lambda */
+    out.push_back(comment);
+    return;
+  }
+  bool internal = false;
+  for (size_t j = s.declaration_start(name); j < name; ++j) internal |= s.is(j, "static");
+  const Enclosing around = enclosing(s, open);
+  if (around.type) {
+    if (!around.anonymous) out.push_back(comment);
+    return;
+  }
+  if (!internal && !around.anonymous) {
+    out.push_back(comment);
+    return;
+  }
+  if (!s.word(name) || s.is(name - 1, "::") || s.is(name, "operator")) return;
+  const auto parameters = elements(s, open, c);
+  size_t index = 0;
+  while (index < parameters.size() && !(parameters[index].first <= i && i <= parameters[index].second)) ++index;
+  if (index == parameters.size()) return;
+  /* A macro may call it, which the tokens do not show. */
+  const std::string &function = s.text(name);
+  for (size_t at = s.buf.text.find("#define"); at != npos; at = s.buf.text.find("#define", at + 1)) {
+    size_t e = at;
+    while ((e = s.buf.text.find('\n', e)) != npos && s.buf.text[e - 1] == '\\') ++e;
+    const size_t use = s.buf.text.find(function, at);
+    if (use != npos && (e == npos || use < e)) return;
+  }
+  Fixes edits;
+  size_t bodies = 0;
+  for (size_t j = 0; j < s.n; ++j) {
+    if (!s.is(j, function.c_str()) || s.is(j - 1, ".") || s.is(j - 1, "->") || (s.is(j - 1, "::") && s.is(j - 2, "std"))) {
+      continue;
+    }
+    if (!s.is(j + 1, "(")) {
+      out.push_back(comment); /* its address is used */
+      return;
+    }
+    if (s.is(j - 1, "::")) return;
+    const size_t close = s.close(j + 1);
+    if (close == npos) return;
+    const auto list = elements(s, j + 1, close);
+    const bool declaration = !enclosing(s, j).function && j > 0 &&
+                             (s.word(j - 1) || s.is(j - 1, "*") || s.is(j - 1, "&") || s.is(j - 1, ">") || s.is(j - 1, "&&") ||
+                              s.text(j - 1) == "void" || s.text(j - 1) == "bool" || s.text(j - 1) == "int" || s.text(j - 1) == "auto");
+    if (declaration) {
+      if (list.size() != parameters.size()) return; /* an overload */
+      bodies += s.is(s.after_qualifiers(close), "{") ? 1 : 0;
+    }
+    if (index < list.size()) drop_element(s, list, index, edits);
+  }
+  if (bodies != 1) return;
+  out.insert(out.end(), edits.begin(), edits.end());
 }
 
 void return_void(const Source &s, size_t i, const Diagnostic &, Fixes &out) {
@@ -1693,28 +1800,6 @@ size_t min_max_call(const Source &s, size_t i, std::string &name, bool &typed) {
     ++j;
   }
   return s.is(j, "(") ? j : npos;
-}
-
-/* The elements between the brackets at `open` and `close`, as [first, last]. */
-std::vector<std::pair<size_t, size_t>> elements(const Source &s, size_t open, size_t close) {
-  std::vector<std::pair<size_t, size_t>> found;
-  size_t from = open + 1;
-  for (size_t j = from; j <= close; ++j) {
-    if (j < close) {
-      size_t e = j;
-      if (s.is(j, "(") || s.is(j, "[") || s.is(j, "{")) e = s.close(j);
-      else if (s.is(j, "<") && s.angle(j) != npos) e = s.angle(j);
-      if (e == npos) return {};
-      if (e != j) {
-        j = e;
-        continue;
-      }
-      if (!s.is(j, ",")) continue;
-    }
-    if (j > from) found.emplace_back(from, j - 1);
-    from = j + 1;
-  }
-  return found;
 }
 
 /* `std::max(a, std::max(b, c))` becomes `std::max({a, b, c})`; a value that is
