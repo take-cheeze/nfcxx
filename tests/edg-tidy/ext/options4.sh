@@ -1216,3 +1216,113 @@ XEOF
 options4_case "s2.cc readability-trivial-switch " readability-trivial-switch s2.cc "-std=c++20" '{CheckOptions: {}}' <<'XEOF'
 1:17: switch could be better written as an if-else statement [readability-trivial-switch]
 XEOF
+cat > "$TMP/options4/em.cc" <<'XEOF'
+#include <vector>
+#include <list>
+#include <memory>
+#include <string>
+#include <utility>
+#include <tuple>
+struct W { W(int); W(); W(int, int); };
+namespace my { template <class T> struct Vec { void push_back(const T &); void push_back(T &&); void push_front(T &&); void push_front(const T &); void push(T &&); void push(const T &); template <class... A> void emplace_back(A &&...); };
+template <class T> struct Ptr { Ptr(T *); }; struct Pr { int a, b; Pr(int, int); }; Pr mk(int, int); }
+struct X { X(int, int); X(my::Pr); };
+void f(my::Vec<W> &m, std::vector<W> &v, std::vector<std::unique_ptr<int>> &u, std::vector<my::Ptr<int>> &p, std::vector<X> &x, std::vector<my::Pr> &pr) {
+  m.push_back(W(1));
+  m.push_front(W(1));
+  m.push(W(1));
+  v.push_back(W(1));
+  v.push_back(1);
+  v.push_back({1, 2});
+  v.push_back(W{1, 2});
+  p.push_back(my::Ptr<int>(new int(1)));
+  x.push_back(my::mk(1, 2));
+  pr.push_back(my::Pr(1, 2));
+  v.emplace_back(W(1));
+  v.emplace_back(W());
+  m.emplace_back(W(1, 2));
+}
+XEOF
+options4_case "em.cc modernize-use-emplace " modernize-use-emplace em.cc "-std=c++20" '{CheckOptions: {}}' <<'XEOF'
+15:5: use emplace_back instead of push_back [modernize-use-emplace]
+16:5: use emplace_back instead of push_back [modernize-use-emplace]
+17:5: use emplace_back instead of push_back [modernize-use-emplace]
+18:5: use emplace_back instead of push_back [modernize-use-emplace]
+20:5: use emplace_back instead of push_back [modernize-use-emplace]
+21:6: use emplace_back instead of push_back [modernize-use-emplace]
+22:18: unnecessary temporary object created while calling emplace_back [modernize-use-emplace]
+23:18: unnecessary temporary object created while calling emplace_back [modernize-use-emplace]
+XEOF
+options4_case "em.cc modernize-use-emplace ContainersWithPushBack: 'my::Vec'" modernize-use-emplace em.cc "-std=c++20" '{CheckOptions: {modernize-use-emplace.ContainersWithPushBack: "my::Vec"}}' <<'XEOF'
+12:5: use emplace_back instead of push_back [modernize-use-emplace]
+22:18: unnecessary temporary object created while calling emplace_back [modernize-use-emplace]
+23:18: unnecessary temporary object created while calling emplace_back [modernize-use-emplace]
+XEOF
+options4_case "em.cc modernize-use-emplace ContainersWithPushFront: 'my::Vec'" modernize-use-emplace em.cc "-std=c++20" '{CheckOptions: {modernize-use-emplace.ContainersWithPushFront: "my::Vec"}}' <<'XEOF'
+13:5: use emplace_front instead of push_front [modernize-use-emplace]
+15:5: use emplace_back instead of push_back [modernize-use-emplace]
+16:5: use emplace_back instead of push_back [modernize-use-emplace]
+17:5: use emplace_back instead of push_back [modernize-use-emplace]
+18:5: use emplace_back instead of push_back [modernize-use-emplace]
+20:5: use emplace_back instead of push_back [modernize-use-emplace]
+21:6: use emplace_back instead of push_back [modernize-use-emplace]
+22:18: unnecessary temporary object created while calling emplace_back [modernize-use-emplace]
+23:18: unnecessary temporary object created while calling emplace_back [modernize-use-emplace]
+XEOF
+options4_case "em.cc modernize-use-emplace ContainersWithPush: 'my::Vec'" modernize-use-emplace em.cc "-std=c++20" '{CheckOptions: {modernize-use-emplace.ContainersWithPush: "my::Vec"}}' <<'XEOF'
+14:5: use emplace instead of push [modernize-use-emplace]
+15:5: use emplace_back instead of push_back [modernize-use-emplace]
+16:5: use emplace_back instead of push_back [modernize-use-emplace]
+17:5: use emplace_back instead of push_back [modernize-use-emplace]
+18:5: use emplace_back instead of push_back [modernize-use-emplace]
+20:5: use emplace_back instead of push_back [modernize-use-emplace]
+21:6: use emplace_back instead of push_back [modernize-use-emplace]
+22:18: unnecessary temporary object created while calling emplace_back [modernize-use-emplace]
+23:18: unnecessary temporary object created while calling emplace_back [modernize-use-emplace]
+XEOF
+options4_case "em.cc modernize-use-emplace IgnoreImplicitConstructors: true" modernize-use-emplace em.cc "-std=c++20" '{CheckOptions: {modernize-use-emplace.IgnoreImplicitConstructors: true}}' <<'XEOF'
+15:5: use emplace_back instead of push_back [modernize-use-emplace]
+17:5: use emplace_back instead of push_back [modernize-use-emplace]
+18:5: use emplace_back instead of push_back [modernize-use-emplace]
+21:6: use emplace_back instead of push_back [modernize-use-emplace]
+22:18: unnecessary temporary object created while calling emplace_back [modernize-use-emplace]
+23:18: unnecessary temporary object created while calling emplace_back [modernize-use-emplace]
+XEOF
+options4_case "em.cc modernize-use-emplace SmartPointers: ''" modernize-use-emplace em.cc "-std=c++20" '{CheckOptions: {modernize-use-emplace.SmartPointers: ""}}' <<'XEOF'
+15:5: use emplace_back instead of push_back [modernize-use-emplace]
+16:5: use emplace_back instead of push_back [modernize-use-emplace]
+17:5: use emplace_back instead of push_back [modernize-use-emplace]
+18:5: use emplace_back instead of push_back [modernize-use-emplace]
+20:5: use emplace_back instead of push_back [modernize-use-emplace]
+21:6: use emplace_back instead of push_back [modernize-use-emplace]
+22:18: unnecessary temporary object created while calling emplace_back [modernize-use-emplace]
+23:18: unnecessary temporary object created while calling emplace_back [modernize-use-emplace]
+XEOF
+options4_case "em.cc modernize-use-emplace TupleTypes: 'my::Pr'" modernize-use-emplace em.cc "-std=c++20" '{CheckOptions: {modernize-use-emplace.TupleTypes: "my::Pr"}}' <<'XEOF'
+15:5: use emplace_back instead of push_back [modernize-use-emplace]
+16:5: use emplace_back instead of push_back [modernize-use-emplace]
+17:5: use emplace_back instead of push_back [modernize-use-emplace]
+18:5: use emplace_back instead of push_back [modernize-use-emplace]
+20:5: use emplace_back instead of push_back [modernize-use-emplace]
+21:6: use emplace_back instead of push_back [modernize-use-emplace]
+22:18: unnecessary temporary object created while calling emplace_back [modernize-use-emplace]
+23:18: unnecessary temporary object created while calling emplace_back [modernize-use-emplace]
+XEOF
+options4_case "em.cc modernize-use-emplace TupleTypes: 'my::Pr', TupleMakeFunctions: 'my::mk'" modernize-use-emplace em.cc "-std=c++20" '{CheckOptions: {modernize-use-emplace.TupleTypes: "my::Pr", modernize-use-emplace.TupleMakeFunctions: "my::mk"}}' <<'XEOF'
+15:5: use emplace_back instead of push_back [modernize-use-emplace]
+16:5: use emplace_back instead of push_back [modernize-use-emplace]
+17:5: use emplace_back instead of push_back [modernize-use-emplace]
+18:5: use emplace_back instead of push_back [modernize-use-emplace]
+20:5: use emplace_back instead of push_back [modernize-use-emplace]
+21:6: use emplace_back instead of push_back [modernize-use-emplace]
+22:18: unnecessary temporary object created while calling emplace_back [modernize-use-emplace]
+23:18: unnecessary temporary object created while calling emplace_back [modernize-use-emplace]
+XEOF
+options4_case "em.cc modernize-use-emplace EmplacyFunctions: ''" modernize-use-emplace em.cc "-std=c++20" '{CheckOptions: {modernize-use-emplace.EmplacyFunctions: ""}}' <<'XEOF'
+15:5: use emplace_back instead of push_back [modernize-use-emplace]
+16:5: use emplace_back instead of push_back [modernize-use-emplace]
+17:5: use emplace_back instead of push_back [modernize-use-emplace]
+18:5: use emplace_back instead of push_back [modernize-use-emplace]
+20:5: use emplace_back instead of push_back [modernize-use-emplace]
+21:6: use emplace_back instead of push_back [modernize-use-emplace]
+XEOF
