@@ -186,6 +186,8 @@ theorem compileVal_correct_base (ext : Ext) (prim : Prim) {m m1 : Slots} {next x
           simp [Ops.prepend, Ops.exec, set_below la, set_self, ra, hx, BinOp.eval, BinOp.evalNat]
         | ctor t fs => intro k L; simp [Ops.prepend, Ops.exec, set_below la, set_self, ra, hx, BinOp.eval]
         | str t => intro k L; simp [Ops.prepend, Ops.exec, set_below la, set_self, ra, hx, BinOp.eval]
+        | arr t => intro k L; simp [Ops.prepend, Ops.exec, set_below la, set_self, ra, hx, BinOp.eval]
+        | negSucc t => intro k L; simp [Ops.prepend, Ops.exec, set_below la, set_self, ra, hx, BinOp.eval]
         | clo f ar cs => intro k L; simp [Ops.prepend, Ops.exec, set_below la, set_self, ra, hx, BinOp.eval]
     · cases h
   | call f args =>
@@ -849,6 +851,8 @@ theorem compileCode_ok (ext : Ext) (prim : Prim) :
                 | n + 2 => simp [Arms.exec]
               | ctor t fs => rfl
               | str t => rfl
+              | arr t => rfl
+              | negSucc t => rfl
               | clo f ar cs => rfl
           · cases h
         · cases h
@@ -897,6 +901,8 @@ theorem compileCode_ok (ext : Ext) (prim : Prim) :
                   simpa only [OutOK] using h1
               | ctor t fs => rfl
               | str t => rfl
+              | arr t => rfl
+              | negSucc t => rfl
               | clo f ar cs => rfl
           · cases h
         · cases h
@@ -927,6 +933,8 @@ theorem compileCode_ok (ext : Ext) (prim : Prim) :
               | nat t => simp only [Val.asNat]; exact hA ld t _ (by rw [rd, hx])
               | ctor t fs => rfl
               | str t => rfl
+              | arr t => rfl
+              | negSucc t => rfl
               | clo f ar cs => rfl
           | true =>
             simp only [if_true, Option.some.injEq, Prod.mk.injEq] at h
@@ -962,6 +970,8 @@ theorem compileCode_ok (ext : Ext) (prim : Prim) :
               | nat t => simp only [Val.asNat]; exact hA ld t _ (by rw [rd, hx])
               | ctor t fs => rfl
               | str t => rfl
+              | arr t => rfl
+              | negSucc t => rfl
               | clo f ar cs => rfl
           | true =>
             simp only [if_true, Option.some.injEq, Prod.mk.injEq] at h

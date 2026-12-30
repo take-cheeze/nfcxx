@@ -785,8 +785,24 @@ struct X64Emit : Emit {
       default: return 255;
     }
   }
-  static bool known(MBlk &b, size_t z) {
+  bool known(MBlk &b, size_t z) const {
     const MIns &i = b.ins[z], &p = b.ins[z - 1];
+    /* Duplicate integer Cmp/Test separated only by flag-preserving instructions on x86-64 (e.g. cmp; sete; movzbl; cmp; je). */
+    if (!ia32 && (i.op == MCmp || i.op == MTest) && !i.fp && !i.afp) {
+      for (size_t k = z; k-- > 0;) {
+        const MIns &x = b.ins[k];
+        if (x.op == i.op && x.sz == i.sz && x.fp == i.fp && x.afp == i.afp &&
+            x.hasimm == i.hasimm && x.imm == i.imm && x.a == i.a && x.b == i.b &&
+            x.memfirst == i.memfirst && x.mem.on == i.mem.on &&
+            (!i.mem.on || (x.mem.slot == i.mem.slot && x.mem.base == i.mem.base && x.mem.index == i.mem.index &&
+                           x.mem.scale == i.mem.scale && x.mem.disp == i.mem.disp && x.mem.sym == i.mem.sym &&
+                           x.mem.fcon == i.mem.fcon && x.mem.out == i.mem.out)))
+          return true;
+        if (x.op != MSet && x.op != MExt && x.op != MMov && x.op != MFmov && x.op != MLoad && x.op != MStore) break;
+        if (x.op == MStore && i.mem.on) break;
+        if (x.d > 0 && (x.d == i.a || x.d == i.b || (i.mem.on && (x.d == i.mem.base || x.d == i.mem.index)))) break;
+      }
+    }
     /* Sub d, y, x followed by Cmp y, x sets identical flags (ZF, SF, OF, CF), when d is another register than both: d - x is another
        comparison (`d = a - b; if (d < b)`). */
     if (i.op == MCmp && !i.fp && !i.hasimm && !i.mem.on && i.a > 0 && i.b > 0
@@ -993,12 +1009,13 @@ struct X64Emit : Emit {
 
   void run() {
     layout();
-    begin(".balign 16\n");
+    // (-z: next to no padding between functions, as a C compiler's -Os; an even address, as bit 0 of a pointer to a member function says "virtual")
+    begin(m.opt.optsize && !ia32 ? ".balign 2\n" : ".balign 16\n");
     if (ia32) {
       auto eight = [](uint8_t &x) { if (x == 8) x = 4; };
       for (MBlk &b : f.blk)
         for (MIns &i : b.ins) eight(i.sz), eight(i.size);
-    } else if (!apple)
+    } else if (!apple && !m.opt.nocet)
       t("\tendbr64\n");
     if (win && f.f->variadic && !leaf) {   // (to where the others are)
       static const int8_t Int[4] = {RCX, RDX, R8, R9};

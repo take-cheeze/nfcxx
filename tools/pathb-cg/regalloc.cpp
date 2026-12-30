@@ -360,6 +360,10 @@ struct Alloc_ {
           if (room[c] <= 0 || remat[v] || (loops[k].call && !kept(v))) return;
         } else if (c == 1 && !kept(v) && loops[k].call && dist > 24)
           return;
+        else if (remat[v] && loops[k].call) {
+          const MIns &m = made[remat[v] - 1];
+          if (!m.fp && m.op == MLea && m.mem.slot >= 0) return;
+        }
       } else {
         if (!in) return;
         if (in < npred) {
@@ -589,15 +593,16 @@ struct Alloc_ {
           while ((int)inr[c].size() + nd > mc.count[c]) event(i, EvictAfter, farthest(c, [&](int32_t) { return true; }));
         }
         if (x.op == MCall) {
-          // mips: an address in the frame, or a small number, is one instruction wherever it is made: it takes no register over
-          // the call (which would be one that the function has to save), and is made again behind it
+          // mips / x86-64: an address in the frame (or on mips, a small number) is one instruction wherever it is made:
+          // it takes no register over the call (which would be one that the function has to save), and is made again behind it
           std::vector<int32_t> &again = sc.belady_again;
           again.clear();
           for (auto &w : inr)
             for (int32_t v : w) {
               const MIns *m = remat[v] ? &made[remat[v] - 1] : nullptr;
-              if (mc.arch == MP && m && !m->fp && v != x.d && v != x.d2 &&
-                  ((m->op == MImm && m->imm >= -32768 && m->imm < 65536) || (m->op == MLea && m->mem.slot >= 0)))
+              if (m && !m->fp && v != x.d && v != x.d2 &&
+                  ((mc.arch == MP && m->op == MImm && m->imm >= -32768 && m->imm < 65536) ||
+                   ((mc.arch == MP || mc.arch == X64) && m->op == MLea && m->mem.slot >= 0)))
                 again.push_back(v);
               else cross[v] = 1;
             }

@@ -509,7 +509,11 @@ static a_boolean lib_written_leaf(a_constant_ptr c, a_source_position *pos, int 
       return lib_written_leaf(d->variant.expression, pos, lists, depth + 1);
     }
     if (d->kind == dik_constructor) {
-      return lib_written_leaf(d->variant.constructor.args, pos, lists, depth + 1);
+      const int before = *lists;
+      if (d->is_braced_initializer) ++*lists; /* `{"x", y}` for an element */
+      if (lib_written_leaf(d->variant.constructor.args, pos, lists, depth + 1)) return TRUE;
+      *lists = before;
+      return FALSE;
     }
     if (d->kind == dik_nonconstant_aggregate || d->kind == dik_constant) {
       /* An aggregate element, with braces of its own. */
@@ -553,7 +557,13 @@ static a_boolean lib_written_leaf(an_expr_node_ptr e, a_source_position *pos, in
     return FALSE;
   }
   if (e->kind == enk_operation) {
-    return lib_written_leaf(e->variant.operation.operands, pos, lists, depth + 1);
+    if (lib_written_leaf(e->variant.operation.operands, pos, lists, depth + 1)) return TRUE;
+    /* A member named without `this->`: only the access has a position. */
+    if (e->variant.operation.kind == eok_points_to_field && e->position.seq != 0) {
+      *pos = e->position;
+      return TRUE;
+    }
+    return FALSE;
   }
   if (e->kind == enk_constant) return lib_written_leaf(e->variant.constant.ptr, pos, lists, depth + 1);
   return FALSE;
@@ -749,7 +759,7 @@ static void lib_lambda_pointer(an_expr_node_ptr expr, const LibCall &c) {
 static void lib_operator_namespace(an_expr_node_ptr expr, const LibCall &c) {
   a_routine_ptr r = c.routine;
   lib_instantiation(r); /* a generic lambda's `operator()` */
-  if (r->special_kind != sfk_operator || expr->compiler_generated) return;
+  if (r->special_kind != sfk_operator || expr->compiler_generated || lib_instance_skip.count(expr)) return;
   a_boolean in_class = FALSE;
   if (lib_outer_namespace_is_libc(&r->source_corresp, &in_class)) return;
   const char *n = tidy_name(&r->source_corresp);
@@ -812,6 +822,14 @@ static void lib_range_for_namespace(a_statement_ptr s) {
                               ? x->iterator->initializer.dynamic : NULL;
   if (di != NULL && di->kind == dik_expression) parts[2] = di->variant.expression;
   if (di != NULL && di->kind == dik_constructor) parts[2] = di->variant.constructor.args;
+  /* `*__begin` is walked as an expression too, at the range. */
+  if (parts[2] != NULL) {
+    lib_mentions(parts[2], [](an_expr_node_ptr n) {
+      const LibCall c = lib_call_at(n);
+      if (c && c.routine->special_kind == sfk_operator) lib_instance_skip.insert(n);
+      return (a_boolean)FALSE;
+    });
+  }
   for (an_expr_node_ptr part : parts) {
     if (part == NULL) continue;
     lib_mentions(part, [&](an_expr_node_ptr n) {
@@ -1020,8 +1038,33 @@ static void lib_id_loop(a_statement_ptr s) {
 
 /* ---- hooks ---- */
 
+/* `&L::f` and a function's address that was folded into a constant: no
+   expression names the function. */
+static void lib_constant_reference(an_expr_node_ptr expr) {
+  if (expr->kind != enk_constant || expr->compiler_generated || expr->expr_range.start.seq == 0) return;
+  a_constant_ptr c = expr->variant.constant.ptr;
+  if (c == NULL) return;
+  a_routine_ptr r = NULL;
+  if (c->kind == ck_address && c->variant.address.kind == abk_routine) r = c->variant.address.variant.routine;
+  else if (c->kind == ck_ptr_to_member && c->variant.ptr_to_member.is_function_ptr) {
+    r = c->variant.ptr_to_member.variant.routine;
+  }
+  if (r == NULL || r->compiler_generated || r->special_kind != sfk_none) return;
+  const char *n = tidy_name(&r->source_corresp);
+  a_boolean in_class = FALSE;
+  if (n == NULL || lib_is_builtin(&r->source_corresp) ||
+      lib_outer_namespace_is_libc(&r->source_corresp, &in_class) || (in_class && c->kind != ck_ptr_to_member)) {
+    return;
+  }
+  lib_report(expr->expr_range.start, "llvmlibc-callee-namespace",
+             std::string("'") + lib_instance_name(r, n) +
+                 "' must resolve to a function declared within the namespace defined by the 'LIBC_NAMESPACE' macro",
+             "constref");
+}
+
 static void lib_expr(an_expr_node_ptr expr) {
   lib_callee_namespace(expr);
+  lib_constant_reference(expr);
   if (expr->kind == enk_temp_init) {
     lib_default_ctor(expr->variant.init.dynamic_init, expr->expr_range.start);
     return;
@@ -1097,12 +1140,15 @@ static void lib_expr(an_expr_node_ptr expr) {
 
 /* The functions a local's constant initializer names, which no expression
    holds: `void (*f)() = run;`.  tier2 moves each from the variable to the name. */
-static void lib_constant_callees(a_variable_ptr v, a_constant_ptr c, int depth) {
+static void lib_constant_callees(a_variable_ptr v, a_constant_ptr c, int depth,
+                                 std::map<std::string, int> *seen) {
+  std::map<std::string, int> first;
+  if (seen == NULL) seen = &first;
   if (c == NULL || depth > 8) return;
   a_routine_ptr r = NULL;
   if (c->kind == ck_aggregate) {
     for (a_constant_ptr e = c->variant.aggregate.first_constant; e != NULL; e = e->next) {
-      lib_constant_callees(v, e, depth + 1);
+      lib_constant_callees(v, e, depth + 1, seen);
     }
   } else if (c->kind == ck_address && c->variant.address.kind == abk_routine) {
     r = c->variant.address.variant.routine;
@@ -1116,10 +1162,14 @@ static void lib_constant_callees(a_variable_ptr v, a_constant_ptr c, int depth) 
       (in_class && c->kind != ck_ptr_to_member)) {
     return;
   }
-  lib_report(v->source_corresp.decl_position, "llvmlibc-callee-namespace",
+  /* One column apart, so that two mentions of a name are two diagnostics. */
+  const int nth = (*seen)[n]++;
+  a_source_position at = v->source_corresp.decl_position;
+  at.column += nth;
+  lib_report(at, "llvmlibc-callee-namespace",
              std::string("'") + n +
                  "' must resolve to a function declared within the namespace defined by the 'LIBC_NAMESPACE' macro",
-             "funcref");
+             "funcref " + std::to_string(nth));
 }
 
 static void lib_statement(a_statement_ptr s) {
@@ -1127,7 +1177,7 @@ static void lib_statement(a_statement_ptr s) {
     for (an_il_entity_list_entry_ptr en = s->variant.decl.entities; en != NULL; en = en->next) {
       if (en->entity.kind != iek_variable || en->entity.ptr == NULL) continue;
       a_variable_ptr v = (a_variable_ptr)en->entity.ptr;
-      if (v->init_kind == initk_static) lib_constant_callees(v, v->initializer.constant, 0);
+      if (v->init_kind == initk_static) lib_constant_callees(v, v->initializer.constant, 0, NULL);
     }
   }
   if (s->kind == stmk_range_based_for && !s->compiler_generated) lib_range_for_namespace(s);
@@ -1142,7 +1192,7 @@ static void lib_statement(a_statement_ptr s) {
     a_dynamic_init_ptr di = s->variant.dynamic_init;
     lib_id_init(di->variable, di, NULL);
     if (di->variable != NULL && (di->kind == dik_constant || di->kind == dik_nonconstant_aggregate)) {
-      lib_constant_callees(di->variable, di->variant.constant.ptr, 0);
+      lib_constant_callees(di->variable, di->variant.constant.ptr, 0, NULL);
     }
     if (di->variable != NULL && !di->variable->compiler_generated) {
       lib_default_ctor(di, di->variable->source_corresp.decl_position);
@@ -1178,6 +1228,7 @@ static void lib_scope(a_scope_ptr scope) {
     if (v->init_kind == initk_dynamic) {
       lib_default_ctor(v->initializer.dynamic, v->source_corresp.decl_position);
     }
+    if (v->init_kind == initk_static) lib_constant_callees(v, v->initializer.constant, 0, NULL);
   }
   if (scope->kind != sck_file) return;
   g_lib_linkage_blocks.clear();
@@ -1392,6 +1443,20 @@ static void lib_member_use(an_expr_node_ptr e) {
   }
 }
 
+/* A local static's constant initializer is kept on the function's or block's
+   scope, not on the variable. */
+static void lib_local_statics(a_scope_ptr scope) {
+  if (scope == NULL) return;
+  for (a_local_static_variable_init_ptr i = scope->local_static_variable_inits; i != NULL; i = i->next) {
+    if (i->init_kind == initk_static && i->variable != NULL && !i->variable->compiler_generated) {
+      lib_constant_callees(i->variable, i->initializer.constant, 0, NULL);
+    }
+  }
+  for (a_scope_ptr s = scope->scopes; s != NULL; s = s->next) {
+    if (s->kind == sck_block) lib_local_statics(s);
+  }
+}
+
 static RegisterSem lib_reg([] {
   SemExtension e;
   e.expr = [](an_expr_node_ptr x) {
@@ -1402,6 +1467,9 @@ static RegisterSem lib_reg([] {
   e.routine = [](a_routine_ptr r, a_type_ptr owner) {
     lib_routine(r, owner);
     lib_default_members(r);
+    if (!r->compiler_generated && r->defined && r->function_def_number != NULL_function_def_number) {
+      lib_local_statics(scope_for_routine_or_null(r));
+    }
   };
   e.type = lib_type;
   e.scope = lib_scope;

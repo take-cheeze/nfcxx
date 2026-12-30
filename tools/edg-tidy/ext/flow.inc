@@ -1453,9 +1453,16 @@ static an_expr_node_ptr casts_off(an_expr_node_ptr e) {
 
 static bool creates(an_expr_node_ptr e);
 
-static bool is_global_c(a_routine_ptr r) {
-  a_scope_ptr p = r->source_corresp.parent_scope;
-  return p == NULL || p->kind == sck_file;
+/* Whether `r` is one of the functions the option names. */
+static bool listed(a_routine_ptr r, const char *option, const char *def) {
+  const std::string name = tidy_qualified_name(&r->source_corresp);
+  for (const std::string &n : tidy_option_items(check, option, def)) {
+    if (n.compare(0, 2, "::") == 0 ? name == n
+        : name.size() >= n.size() + 2 && name.compare(name.size() - n.size() - 2, std::string::npos, "::" + n) == 0) {
+      return true;
+    }
+  }
+  return false;
 }
 
 static bool creates(an_expr_node_ptr e) {
@@ -1468,9 +1475,8 @@ static bool creates(an_expr_node_ptr e) {
   }
   flow::Call c;
   if (!flow::call_of(e, c)) return false;
-  if (is_global_c(c.routine) && (c.name == "malloc" || c.name == "aligned_alloc" || c.name == "realloc" ||
-                                 c.name == "calloc" || c.name == "fopen" || c.name == "freopen" ||
-                                 c.name == "tmpfile")) {
+  if (listed(c.routine, "LegacyResourceProducers",
+             "::malloc;::aligned_alloc;::realloc;::calloc;::fopen;::freopen;::tmpfile")) {
     return true;
   }
   a_type_ptr f = skip_typerefs(c.routine->type);
@@ -1651,8 +1657,7 @@ static void expression(an_expr_node_ptr e) {
   flow::Call c;
   if (!flow::call_of(e, c)) return;
   arguments(c.routine, c.args);
-  if (is_global_c(c.routine) &&
-      (c.name == "free" || c.name == "realloc" || c.name == "freopen" || c.name == "fclose")) {
+  if (listed(c.routine, "LegacyResourceConsumers", "::free;::realloc;::freopen;::fclose")) {
     for (an_expr_node_ptr arg : c.args) {
       an_expr_node_ptr x = implicit_off(arg);
       if (x == NULL || x->type == NULL || skip_typerefs(x->type)->kind != tk_pointer || owner_expr(x)) continue;
@@ -2192,6 +2197,10 @@ static void statement_hook(a_statement_ptr s) {
   if (it == g_regions.end()) return;
   Escape e;
   e.one(s, Thrown());
+  static const std::set<std::string> ignored = bp::name_set("openmp-exception-escape", "IgnoredExceptions", "");
+  for (Thrown::iterator t = e.out.begin(); t != e.out.end();) {
+    t = bp::ignored_exception(ignored, *t) ? e.out.erase(t) : std::next(t);
+  }
   if (e.out.empty()) return;
   for (const Region &r : it->second) {
     a_source_position at = s->position;

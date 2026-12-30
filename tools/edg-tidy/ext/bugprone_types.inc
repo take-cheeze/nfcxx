@@ -134,12 +134,28 @@ static void check_tagged_union(a_type_ptr t) {
   }
   size_t tags = values.size();
   /* A trailing `Count` enumerator only counts the others. */
+  const char *const check = "bugprone-tagged-union-member-count";
   for (char &ch : last) ch = (char)tolower((unsigned char)ch);
-  if (tags > 0 && last.size() >= 5 && last.compare(last.size() - 5, 5, "count") == 0) --tags;
-  if (members <= tags) return;
+  bool counter = false;
+  if (edg_tidy_option_bool(check, "EnableCountingEnumHeuristic", TRUE)) {
+    for (std::string p : tidy_option_items(check, "CountingEnumPrefixes", "")) {
+      for (char &ch : p) ch = (char)tolower((unsigned char)ch);
+      counter = counter || (!p.empty() && last.compare(0, p.size(), p) == 0);
+    }
+    for (std::string p : tidy_option_items(check, "CountingEnumSuffixes", "count")) {
+      for (char &ch : p) ch = (char)tolower((unsigned char)ch);
+      counter = counter || (!p.empty() && last.size() >= p.size() &&
+                            last.compare(last.size() - p.size(), p.size(), p) == 0);
+    }
+  }
+  if (tags > 0 && counter) --tags;
+  if (members == tags ||
+      (members < tags && !edg_tidy_option_bool(check, "StrictMode", FALSE))) {
+    return;
+  }
   char msg[160];
-  snprintf(msg, sizeof(msg), "tagged union has more data members (%zu) than tags (%zu)!", members,
-           tags);
+  snprintf(msg, sizeof(msg), "tagged union has %s data members (%zu) than tags (%zu)!",
+           members > tags ? "more" : "fewer", members, tags);
   tidy_report(&t->source_corresp.decl_position, "bugprone-tagged-union-member-count", msg);
 }
 

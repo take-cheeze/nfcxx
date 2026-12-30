@@ -76,6 +76,17 @@ bool option_bool(const std::string &check, const std::string &name, bool def);
 std::vector<std::string> option_list(const std::string &check, const std::string &name,
                                      const std::string &def);
 
+/* A `;`-separated value of `,`-separated records; the fields are trimmed. */
+std::vector<std::vector<std::string>> option_records(const std::string &check, const std::string &name);
+
+/* hasAnyName over a `;`-separated option: `::a::b` is the whole name, `b` any
+   `b`. `qualified` has no leading `::`. */
+bool names_any(const std::vector<std::string> &names, const std::string &qualified);
+
+/* Whether a class written as `simple` is one of a StringLikeClasses-style list:
+   the last part of an entry, or an alias of a standard string it names. */
+bool names_class(const std::vector<std::string> &classes, const std::string &simple);
+
 /* `name.option` as written, with no fallback between a check and its aliases:
    for an alias whose default differs from its check's. */
 bool option_exact(const std::string &name, const std::string &option, bool def);

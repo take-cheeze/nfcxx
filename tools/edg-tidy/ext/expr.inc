@@ -242,9 +242,16 @@ static void qualified_auto(a_variable_ptr v) {
     --i;
   }
   const bool east = word_before(i, "const");
-  if (!word_before(i, "auto")) return; /* `auto *x` and the rest are qualified */
+  bool starred = false; /* `auto *x`: only its pointee's const may be missing */
+  if (!word_before(i, "auto")) {
+    if (reference || i == 0 || g_text[i - 1] != '*') return;
+    --i;
+    if (!word_before(i, "auto")) return;
+    starred = true;
+  }
   const bool west = word_before(i, "const");
   const bool constant = west || east;
+  const bool loose = !constant && !starred && word_before(i, "volatile");
 
   a_type_ptr t = skip_typerefs(v->type);
   a_boolean pointee_const = FALSE;
@@ -252,23 +259,44 @@ static void qualified_auto(a_variable_ptr v) {
   a_type_ptr to = t->variant.pointer.type;
   pointee_const = (f_get_type_qualifiers(to, FALSE) & TQ_CONST) != 0;
   if (tidy_type_allowed("readability-qualified-auto", to)) return;
+  a_type_ptr as_said = v->type; /* past the `const` of `const auto` */
+  while (as_said->kind == tk_typeref && as_said->source_corresp.name == NULL) as_said = as_said->variant.typeref.type;
+  if (as_said->kind == tk_typeref &&
+      !edg_tidy_option_bool("readability-qualified-auto", "IgnoreAliasing", TRUE)) {
+    return;
+  }
+  const char *check = "readability-qualified-auto";
   std::string was, now;
   const std::string written = a1::word_at(&v->source_corresp.decl_position);
-  if (reference) {
-    if (constant || !pointee_const || skip_typerefs(to)->kind == tk_pointer) return;
+  if (starred) {
+    if (west || !pointee_const || skip_typerefs(to)->kind == tk_routine) return;
+    const a_boolean mine = edg_tidy_option_exact(check, "AddConstToQualified", TRUE);
+    const a_boolean theirs = edg_tidy_option_exact("llvm-qualified-auto", "AddConstToQualified", FALSE);
+    if (!mine && !theirs) return;
+    check = tidy_split_name(check, mine, "llvm-qualified-auto", theirs);
+    was = std::string("auto *") + (east ? "const " : "") + written;
+    now = "const " + was;
+  } else if (reference) {
+    if (constant || !pointee_const) return;
+    /* Only `const` to add, which llvm-qualified-auto leaves by default. */
+    const a_boolean mine = edg_tidy_option_exact(check, "AddConstToQualified", TRUE);
+    const a_boolean theirs = edg_tidy_option_exact("llvm-qualified-auto", "AddConstToQualified", FALSE);
+    if (!mine && !theirs) return;
+    check = tidy_split_name(check, mine, "llvm-qualified-auto", theirs);
     was = "auto &" + written;
     now = "const auto &" + written;
   } else {
     if (skip_typerefs(to)->kind == tk_routine) return;
-    was = std::string(constant ? "const " : "") + "auto " + written;
-    now = std::string(pointee_const ? "const " : "") + "auto *" + (constant ? "const " : "") + written;
+    was = std::string(constant ? "const " : loose ? "volatile " : "") + "auto " + written;
+    now = std::string(pointee_const ? "const " : "") + "auto *" + (constant ? "const " : loose ? "volatile " : "") +
+          written;
   }
   if (declares_more(name)) return;
   a_source_position at = v->source_corresp.decl_position;
   a_line_number line = 0;
   if (!tidy_in_primary(&at, &line) || i < g_line_starts[line - 1]) return;
   at.column -= (a_column_number)(name - i);
-  tidy_report(&at, "readability-qualified-auto", ("'" + was + "' can be declared as '" + now + "'").c_str());
+  tidy_report(&at, check, ("'" + was + "' can be declared as '" + now + "'").c_str());
 }
 
 struct Locals : bp::Visitor {
@@ -348,6 +376,11 @@ static bool signed_type(a_type_ptr t) {
 static an_expr_node_ptr written_operand(an_expr_node_ptr e) {
   while (e != NULL && e->expr_range.start.seq == 0 && e->kind == enk_operation) {
     an_expr_node_ptr in = e->variant.operation.operands;
+    /* A member named without `this->` starts at its name. */
+    if (e->variant.operation.kind == eok_points_to_field && e->position.seq != 0 && in != NULL &&
+        in->expr_range.start.seq == 0) {
+      break;
+    }
     e = a1::is_call(e) && in != NULL ? in->next : in;
   }
   return e;
@@ -367,9 +400,18 @@ static void signed_bitwise(an_expr_node_ptr e) {
   for (an_expr_node_ptr o = e->variant.operation.operands; o != NULL; o = o->next) {
     an_expr_node_ptr w = unconverted(o);
     if (w == NULL || !signed_type(w->type)) continue;
+    {
+      long long v;
+      an_expr_node_ptr lit = bp::unfold(w);
+      if (lit->kind == enk_constant && lit->variant.constant.ptr->source_corresp.name == NULL &&
+          bp::const_int(lit, &v) && v >= 0 &&
+          edg_tidy_option_bool("bugprone-signed-bitwise", "IgnorePositiveIntegerLiterals", FALSE)) {
+        continue;
+      }
+    }
     an_expr_node_ptr spelled = written_operand(w);
     if (spelled == NULL) return;
-    const a_source_position at = a1::begin_of(spelled);
+    const a_source_position at = spelled->expr_range.start.seq == 0 ? spelled->position : a1::begin_of(spelled);
     if (system_macro(at, w)) return;
     a1::report(&at, "hicpp-signed-bitwise",
                unary ? "use of a signed integer operand with a unary bitwise operator"
@@ -430,12 +472,21 @@ static an_expr_node_ptr bound_value(an_expr_node_ptr e) {
   return e;
 }
 
+/* Whether the list `option` of modernize-use-emplace names `sc`. */
+static bool emplace_lists(const a_source_correspondence *sc, const char *option, const char *def) {
+  return bp::tidy_has_name(tidy_option_items("modernize-use-emplace", option, def), tidy_qualified_name(sc));
+}
+
+static bool is_tuple_type(a_type_ptr t) {
+  return t != NULL && bp::is_class(bp::skip(t)) &&
+         emplace_lists(&bp::skip(t)->source_corresp, "TupleTypes", "::std::pair;::std::tuple");
+}
+
 static bool made_by_make(an_expr_node_ptr e) {
   if (!a1::is_call(e)) return false;
   a_routine_ptr f = bp::callee_of(e);
-  if (f == NULL || f->source_corresp.is_class_member || !bp::in_std(&f->source_corresp)) return false;
-  const std::string name = bp::name_of(&f->source_corresp);
-  return name == "make_pair" || name == "make_tuple";
+  return f != NULL && !f->source_corresp.is_class_member &&
+         emplace_lists(&f->source_corresp, "TupleMakeFunctions", "::std::make_pair;::std::make_tuple");
 }
 
 /* Whether `arg` is an element built only to be copied or moved into place,
@@ -452,7 +503,7 @@ static bool temporary_element(an_expr_node_ptr arg, int depth) {
   /* A constexpr constructor's result is folded. An aggregate is one too, but
      a pair or a tuple never is. */
   if (d->kind == dik_constant) {
-    return bp::std_class(e->type, "pair") || bp::std_class(e->type, "tuple");
+    return is_tuple_type(e->type);
   }
   if (d->kind != dik_constructor || d->variant.constructor.ptr == NULL) return false;
   a_routine_ptr ctor = d->variant.constructor.ptr;
@@ -475,6 +526,39 @@ static bool temporary_element(an_expr_node_ptr arg, int depth) {
   return true;
 }
 
+/* Whether `arg` spells the construction out: `{...}`, `T(...)`, `T{...}`. */
+static bool written_construction(an_expr_node_ptr arg, a_type_ptr element) {
+  const a_source_position at = a1::begin_of(arg);
+  size_t i = a1::offset_of(&at);
+  if (i == std::string::npos || g_text[i] == '{') return true;
+  size_t end = i;
+  while (end < g_text.size() && (a1::word_char(g_text[end]) || g_text[end] == ':')) ++end;
+  const std::string word = g_text.substr(i, end - i);
+  const std::string last = word.substr(word.rfind(':') + 1);
+  if (last == "make_pair" || last == "make_tuple") return true;
+  a_type_ptr t = bp::skip(element);
+  return bp::is_class(t) && bp::name_of(&t->source_corresp) == last;
+}
+
+/* `v.emplace_back(T(...))` builds the temporary `emplace_back` would save. */
+static void emplaced_temporary(a_routine_ptr f, a_type_ptr element, an_expr_node_ptr arg) {
+  static const char *const kEmplacy =
+      "vector::emplace_back;vector::emplace;deque::emplace;deque::emplace_front;deque::emplace_back;"
+      "forward_list::emplace_after;forward_list::emplace_front;list::emplace;list::emplace_back;"
+      "list::emplace_front;stack::emplace;queue::emplace;priority_queue::emplace";
+  if (element == NULL || !bp::is_class(bp::skip(element))) return;
+  if (!emplace_lists(&f->source_corresp, "EmplacyFunctions", kEmplacy)) return;
+  an_expr_node_ptr v = bound_value(arg);
+  if (v == NULL || v->kind != enk_temp_init || bp::skip(v->type) != bp::skip(element) ||
+      !written_construction(v, element) || !temporary_element(arg, 0)) {
+    return;
+  }
+  const a_source_position at = a1::begin_of(v);
+  if (a1::offset_of(&at) == std::string::npos || g_text[a1::offset_of(&at)] == '{') return;
+  a1::report(&at, "modernize-use-emplace",
+             std::string("unnecessary temporary object created while calling ") + bp::name_of(&f->source_corresp));
+}
+
 static void use_emplace(an_expr_node_ptr e) {
   if (!a1::is_call(e)) return;
   a_routine_ptr f = bp::callee_of(e);
@@ -482,22 +566,30 @@ static void use_emplace(an_expr_node_ptr e) {
   a_type_ptr owner = bp::owner_of(f);
   if (owner == NULL) return;
   const std::string name = bp::name_of(&f->source_corresp);
-  const auto in = [&](std::initializer_list<const char *> classes) {
-    for (const char *c : classes) {
-      if (bp::std_class(owner, c)) return true;
-    }
-    return false;
-  };
-  if (!(name == "push_back" ? in({"vector", "list", "deque"})
-        : name == "push_front" ? in({"list", "deque", "forward_list"})
-        : name == "push" && in({"stack", "queue", "priority_queue"}))) {
-    return;
-  }
+  const a_source_correspondence *cls = &bp::skip(owner)->source_corresp;
+  const bool push =
+      name == "push_back" ? emplace_lists(cls, "ContainersWithPushBack", "::std::vector;::std::list;::std::deque")
+      : name == "push_front"
+          ? emplace_lists(cls, "ContainersWithPushFront", "::std::forward_list;::std::list;::std::deque")
+          : name == "push" &&
+                emplace_lists(cls, "ContainersWithPush", "::std::stack;::std::queue;::std::priority_queue");
   const std::vector<an_expr_node_ptr> args = a1::call_args(e);
   if (args.size() != 1) return;
   a_type_ptr element = bp::first_type_arg(owner);
-  if (element != NULL && (bp::std_class(element, "unique_ptr") || bp::std_class(element, "shared_ptr"))) return;
+  if (!push) {
+    emplaced_temporary(f, element, args[0]);
+    return;
+  }
+  if (element != NULL && bp::is_class(bp::skip(element)) &&
+      emplace_lists(&bp::skip(element)->source_corresp, "SmartPointers",
+                    "::std::shared_ptr;::std::unique_ptr;::std::auto_ptr;::std::weak_ptr")) {
+    return;
+  }
   if (!temporary_element(args[0], 0)) return;
+  if (edg_tidy_option_bool("modernize-use-emplace", "IgnoreImplicitConstructors", FALSE) && element != NULL &&
+      !written_construction(bound_value(args[0]), element)) {
+    return;
+  }
   const std::string to = name == "push" ? "emplace" : "emplace" + name.substr(4);
   /* The call's position is its `(`; clang-tidy points at the name. */
   a_source_position at = e->position;

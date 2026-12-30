@@ -90,4 +90,35 @@ Dir.mktmpdir('mrbbc-ractor') do |dir|
     checks += 1
   end
 end
+# ThreadRactor's block (thread_ractor_check.rb): what the build refuses, and what it takes
+THREAD_REFUSED = {
+  "n = 0\nThreadRactor.new { n = 1 }\n" => 'assigns the outer local variable n',
+  "n = 0\nThreadRactor.new { [1].each { n += 1 } }\n" => 'assigns the outer local variable n',
+  "ThreadRactor.new { $g = 1 }\n" => 'cannot set the global variable $g',
+  "i = 0\nwhile i < 3\n  from = i\n  ThreadRactor.new { from + 1 }\n  i += 1\nend\n" => 'which the loop around it assigns',
+  "for k in [1, 2]\n  ThreadRactor.new { k }\nend\n" => 'which the loop around it assigns'
+}.freeze
+THREAD_TAKEN = [
+  "base = [1]\n3.times { |k| from = k; ThreadRactor.new { base.map { |x| x + from } } }\n",
+  "i = 0\nwhile i < 3\n  [i].each { |k| ThreadRactor.new { k } }\n  i += 1\nend\n",
+  "x = 1\nThreadRactor.new { y = x; y += 1; y }\n"
+].freeze
+Dir.mktmpdir('mrbbc-thread-ractor') do |dir|
+  check = File.join(root, 'bc2cpp/tools/script_world/thread_ractor_check.rb')
+  run_check = lambda do |source, i|
+    path = File.join(dir, "#{i}.rb")
+    File.write(path, source)
+    Open3.capture3(RbConfig.ruby, '-e', 'require ARGV[0]; ThreadRactorCheck.check!([ARGV[1]])', check, path)
+  end
+  THREAD_REFUSED.each_with_index do |(source, words), i|
+    _, err, status = run_check.call(source, i)
+    raise "not refused: #{source.inspect} (#{err})" if status.success? || !err.include?(words)
+    checks += 1
+  end
+  THREAD_TAKEN.each_with_index do |source, i|
+    _, err, status = run_check.call(source, "ok#{i}")
+    raise "refused: #{source.inspect} (#{err})" unless status.success?
+    checks += 1
+  end
+end
 puts "host I/O: #{checks} checks passed (#{programs.size} programs)"

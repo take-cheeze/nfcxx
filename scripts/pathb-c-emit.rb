@@ -16,7 +16,7 @@
 # The emitter covers the subset of the Path B IR the mrbbc lowering produces (it is not a general Path B back end): data
 # items that are char arrays, zeroed static globals (the inline-cache cells), static tables of data items' addresses, functions of scalar and pointer parameters, slots, and the statements let, set, store, eval,
 # if/then/else, label, goto and return over the operations offset (by a constant or an integer register), load, call, const, and, or, eq, ne, lt.s, le.s, lt.u,
-# le.u, wadd, wsub, wmul, wshl, cadd, csub, cmul, cdiv, crem and cshr, iconv of an unsigned char to a wider type, and on doubles fadd, fsub, fmul, fdiv, lt.f, le.f
+# le.u, wadd, wsub, wmul, wshl, cadd, csub, cmul, cdiv, crem and cshr, iconv of an unsigned char to a wider type, i2p of a word, and on doubles fadd, fsub, fmul, fdiv, lt.f, le.f
 # and i2f (from an integer). Anything else is refused, never guessed.
 #
 # The data model. The C keeps the IR's types: int is int, long is C long, long_long is long long, a pointer is void *.
@@ -1138,6 +1138,12 @@ class CEmit
       else
         out << "#{ind}return #{operand(s[1], @ret_ty)};"
       end
+    when "likely", "unlikely"
+      # (a hint about what follows it, which the C compiler is left to find out)
+    when "own"
+      # (what tools/pathb-cg may do with the stores to a slot: nothing C can say)
+    when "dead"
+      out << "#{ind}(void)#{pointer(s[1])};"   # (the address may have no other use)
     else
       raise Refused, "statement (#{s[0]} ...)"
     end
@@ -1184,6 +1190,12 @@ class CEmit
       xt = reg?(x) ? reg_type(x) : (x.is_a?(Array) && x[0] == "const" ? x[1] : nil)
       raise Refused, "i2f of #{text_of(x)}" unless %w[int long long_long].include?(xt)
       "((double)#{operand(x, xt)})"
+    when "i2p" # a word that holds an object's address, made the pointer it is
+      xt = reg?(e[2]) ? reg_type(e[2]) : nil
+      unless e[1] == t && t.is_a?(Array) && t[0] == "ptr" && %w[long long_long].include?(xt)
+        raise Refused, "i2p of #{text_of(e[2])} into #{text_of(t)}"
+      end
+      "((void *)(uintptr_t)#{operand(e[2], xt)})"
     when "iconv" # an integer widened (its value is kept), or a word's low bytes; no other conversion
       xt = reg?(e[2]) ? reg_type(e[2]) : nil
       wide = %w[int long long_long].include?(t) && xt == "unsigned_char"

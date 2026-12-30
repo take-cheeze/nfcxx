@@ -660,6 +660,10 @@ static void string_ctor(a_dynamic_init_ptr d, const a_source_position *pos) {
   }
   if (a.empty()) return;
   const char *msg = NULL;
+  const char *const limit = edg_tidy_option("bugprone-string-constructor", "LargeLengthThreshold");
+  const long long large =
+      !edg_tidy_option_bool("bugprone-string-constructor", "WarnOnLargeLength", TRUE) ? LLONG_MAX
+      : limit != NULL ? atoll(limit) : 0x800000;
   a_type_ptr first = skip(a[0]->type);
   long long v = 0;
   size_t len = 0;
@@ -674,7 +678,7 @@ static void string_ctor(a_dynamic_init_ptr d, const a_source_position *pos) {
       msg = "constructor creating an empty string";
     } else if (int_value(a[0], &v) && v < 0) {
       msg = "negative value used as length parameter";
-    } else if (int_value(a[0], &v) && v > 0x800000) {
+    } else if (int_value(a[0], &v) && v > large) {
       msg = "suspicious large length parameter";
     }
   } else if (a.size() >= 1 && is_null(a[0]) && f->type != NULL && a.size() == 1) {
@@ -686,7 +690,7 @@ static void string_ctor(a_dynamic_init_ptr d, const a_source_position *pos) {
         msg = "constructor creating an empty string";
       } else if (v < 0) {
         msg = "negative value used as length parameter";
-      } else if (v > 0x800000) {
+      } else if (v > large) {
         msg = "suspicious large length parameter";
       } else if (string_constant(a[0], &len) && (size_t)v >= len) {
         msg = "length is bigger than string literal size";
@@ -1299,6 +1303,18 @@ static bool is_engine(a_type_ptr t) {
   return false;
 }
 
+/* Whether `t` is written as one of the DisallowedSeedTypes. */
+static bool disallowed_seed_type(a_type_ptr t) {
+  if (t == NULL) return false;
+  const std::string written = tidy_qualified_name(&t->source_corresp);
+  if (written.size() <= 2) return false;
+  const std::string name = written.substr(2);
+  const char *given = edg_tidy_option("cert-msc51-cpp", "DisallowedSeedTypes");
+  std::string list = given != NULL ? given : "time_t,std::time_t";
+  list = "," + list + ",";
+  return list.find("," + name + ",") != std::string::npos;
+}
+
 static void seed(const a_source_position &pos, an_expr_node_ptr arg) {
   const char *what = NULL;
   if (arg == NULL || arg->generated_default_arg) {
@@ -1308,10 +1324,10 @@ static void seed(const a_source_position &pos, an_expr_node_ptr arg) {
     while (e != NULL && (implicit_conversion(e) || explicit_cast(e))) e = bp::unfold(operands(e));
     long long v;
     if (e == NULL) return;
-    if (is_call(e) && plain_name(callee_of(e)) == "time" && global_or_std(callee_of(e))) {
-      what = "a disallowed source of seed value";
-    } else if (e->kind == enk_constant || bp::const_int(e, &v)) {
+    if (e->kind == enk_constant || bp::const_int(e, &v)) {
       what = "a constant value";
+    } else if (disallowed_seed_type(e->type)) {
+      what = "a disallowed source of seed value";
     } else {
       return;
     }
@@ -1389,7 +1405,7 @@ static void unused_result(an_expr_node_ptr e) {
 /* ---- sizes scaled twice by pointer arithmetic ---- */
 
 /* `sizeof`, `alignof` or `offsetof` in the operand written after the operator. */
-static const char *scaled_by(const a_source_position &op) {
+static const char *scaled_by(const a_source_position &op, const char *check = "bugprone-sizeof-expression") {
   size_t i = offset_of(&op);
   if (i == std::string::npos) return NULL;
   while (i < g_text.size() && strchr("+-=/", g_text[i]) != NULL) ++i;
@@ -1401,7 +1417,13 @@ static const char *scaled_by(const a_source_position &op) {
     if (g_text[j] == ',' && depth == 0) break;
   }
   const std::string text = g_text.substr(i, j - i);
-  if (text.find('/') != std::string::npos) return NULL;
+  /* A parenthesized offset is its own; a quotient counts only with the option. */
+  const size_t first = text.find_first_not_of(" \t\n"), last = text.find_last_not_of(" \t\n");
+  if (first != std::string::npos && text[first] == '(' && text[last] == ')' && text.find('/') != std::string::npos) return NULL;
+  if (text.find('/') != std::string::npos &&
+      !edg_tidy_option_bool(check, "WarnOnOffsetDividedBySizeOf", TRUE)) {
+    return NULL;
+  }
   if (text.find("offsetof") != std::string::npos) return "offsetof";
   if (text.find("sizeof") != std::string::npos) return "sizeof";
   if (text.find("alignof") != std::string::npos) return "alignof";
@@ -1418,8 +1440,11 @@ static void scaled_twice(an_expr_node_ptr e) {
     case eok_psubtract_assign: op = "-="; break;
     case eok_divide: {
       an_expr_node_ptr l = condition_of(operands(e));
-      while (l != NULL && (is_op(l, eok_parens) || explicit_cast(l))) l = condition_of(operands(l));
-      if (l != NULL && is_op(l, eok_pdiff) && scaled_by(e->position) != NULL) {
+      while (l != NULL && is_op(l, eok_parens)) l = condition_of(operands(l));
+      a_type_ptr of = l != NULL && is_op(l, eok_pdiff) && operands(l) != NULL ? bp::pointee(operands(l)->type) : NULL;
+      an_expr_node_ptr by = operands(e) != NULL ? operands(e)->next : NULL;
+      a_type_ptr measured = by != NULL && bp::as_sizeof(by) != NULL ? bp::sizeof_type(bp::as_sizeof(by)) : NULL;
+      if (of != NULL && (measured == NULL || measured->size == skip(of)->size) && scaled_by(e->position) != NULL) {
         a_source_position at = e->position;
         const size_t from = offset_of(&at);
         const size_t word = from == std::string::npos ? from : g_text.find(scaled_by(e->position), from);
@@ -1439,6 +1464,7 @@ static void scaled_twice(an_expr_node_ptr e) {
   const an_integer_kind k = skip(pt)->kind == tk_integer ? skip(pt)->variant.integer.int_kind : ik_int;
   if (skip(pt)->kind == tk_integer && (k == ik_char || k == ik_signed_char || k == ik_unsigned_char)) return;
   for (const char *check : {"bugprone-sizeof-expression", "cert-arr39-c"}) {
+    if (scaled_by(e->position, check) == NULL) continue;
     report(&e->position, check,
            std::string("suspicious usage of '") + what + "(...)' in pointer arithmetic; this scaled value will be " +
                "scaled again by the '" + op + "' operator");

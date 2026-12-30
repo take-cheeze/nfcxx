@@ -8,17 +8,19 @@ require_relative '../../scripts/nfcxx-mrbbc'
 
 root = File.expand_path('../..', __dir__)
 # the lowering of SOURCES as the build asks for it, with the flow's count of rounds (on) or its reason (off)
-lowering = lambda do |sources, table, scope, flags: []|
+lowering = lambda do |sources, table, scope, flags: [], threads: false|
   code = <<~RUBY
     require 'tmpdir'
     require ARGV.shift
-    scope, table, flags = ARGV.shift(3)
+    scope, table, flags, threads = ARGV.shift(4)
     Dir.mktmpdir do |dir|
-      ScriptWorldMrbbcBuild.lower_ir(sources: ARGV, dir: dir, module_natives: table, type_flow_in: scope, flags: flags.split)
+      ScriptWorldMrbbcBuild.lower_ir(sources: ARGV, dir: dir, module_natives: table, type_flow_in: scope, flags: flags.split,
+                                     threads: threads == 'threads')
     end
   RUBY
   _, err, status = Open3.capture3({ 'MRBBC_FLOW_STATS' => '1' }, RbConfig.ruby, '-e', code,
-                                  File.join(root, 'bc2cpp/tools/script_world/mrbbc_build'), scope, table, flags.join(' '), *sources)
+                                  File.join(root, 'bc2cpp/tools/script_world/mrbbc_build'), scope, table, flags.join(' '),
+                                  threads ? 'threads' : '', *sources)
   abort "typeflow: the lowering failed:\n#{err}" unless status.success?
   err[/^type_flow: (off \(.*\)|\d+ rounds)/, 1].to_s.sub(/\A\d+ rounds\z/, 'on')
 end
@@ -33,7 +35,8 @@ end
 
 helper = NfcxxMrbbc::BUILDS.fetch('nfld')
 table = File.join(root, "#{helper.natives}.natives")
-says.call('nfld', 'on', lowering.call(helper.build.map { |path| File.join(root, path) }, table, helper.type_flow))
+# (as the build lowers it: scripts/nfcxx-mrbbc.rb's threads)
+says.call('nfld', 'on', lowering.call(helper.build.map { |path| File.join(root, path) }, table, helper.type_flow, threads: helper.threads))
 
 Dir.mktmpdir do |dir|
   program = File.join(dir, 'program.rb')

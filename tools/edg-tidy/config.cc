@@ -693,12 +693,14 @@ ClangTidyConfig discover_clang_tidy_config(const std::string &file_path) {
       ss << in.rdbuf();
       ClangTidyConfig cfg;
       std::string error;
-      if (in && parse_clang_tidy_config(ss.str(), candidate, false, cfg, error)) {
-        if (!error.empty()) std::cerr << error;
+      /* As clang-tidy: a file with an unknown key is not used at all, and the
+         search goes on to the parent. */
+      if (in && parse_clang_tidy_config(ss.str(), candidate, true, cfg, error)) {
         chain.push_back(cfg);
         if (!cfg.inherit_parent) break;
       } else {
-        std::cerr << "edg-tidy: error: cannot parse " << candidate << "\n";
+        std::cerr << error << (error.empty() ? "edg-tidy: error: cannot parse " + candidate : "\nError parsing " + candidate + ": Invalid argument")
+                  << "\n";
       }
     }
     const std::string parent = dirname_of(dir);
@@ -737,6 +739,57 @@ const std::string *find_option(const std::string &check, const std::string &name
     }
   }
   return nullptr;
+}
+
+std::vector<std::vector<std::string>> option_records(const std::string &check, const std::string &name) {
+  std::vector<std::vector<std::string>> out;
+  const std::string *value = find_option(check, name);
+  if (value == nullptr) return out;
+  std::vector<std::string> record(1);
+  auto finish = [&]() {
+    for (std::string &f : record) {
+      const size_t a = f.find_first_not_of(" \t\r\n"), b = f.find_last_not_of(" \t\r\n");
+      f = a == std::string::npos ? "" : f.substr(a, b - a + 1);
+    }
+    if (!record[0].empty()) out.push_back(record);
+    record.assign(1, "");
+  };
+  for (const char c : *value) {
+    if (c == ';') finish();
+    else if (c == ',') record.emplace_back();
+    else record.back() += c;
+  }
+  finish();
+  return out;
+}
+
+bool names_any(const std::vector<std::string> &names, const std::string &qualified) {
+  const std::string full = "::" + qualified;
+  for (const std::string &n : names) {
+    if (n.compare(0, 2, "::") == 0 ? full == n
+        : full.size() > n.size() + 1 && full.compare(full.size() - n.size() - 2, std::string::npos, "::" + n) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool names_class(const std::vector<std::string> &classes, const std::string &simple) {
+  for (const std::string &c : classes) {
+    const size_t at = c.rfind("::");
+    const std::string last = at == std::string::npos ? c : c.substr(at + 2);
+    if (last == simple) return true;
+    if (last == "basic_string" && (simple == "string" || simple == "wstring" || simple == "u8string" ||
+                                   simple == "u16string" || simple == "u32string")) {
+      return true;
+    }
+    if (last == "basic_string_view" && (simple == "string_view" || simple == "wstring_view" ||
+                                        simple == "u8string_view" || simple == "u16string_view" ||
+                                        simple == "u32string_view")) {
+      return true;
+    }
+  }
+  return false;
 }
 
 bool option_exact(const std::string &name, const std::string &option, bool def) {
@@ -843,6 +896,69 @@ const std::vector<KnownOption> &known_options() {
       {"bugprone-argument-comment", "CommentNullPtrs", "0"},
       {"bugprone-argument-comment", "CommentStringLiterals", "0"},
       {"bugprone-argument-comment", "CommentTypedInitLists", "0"},
+      {"modernize-use-emplace", "ContainersWithPushBack", "::std::vector;::std::list;::std::deque"},
+      {"modernize-use-emplace", "ContainersWithPushFront", "::std::forward_list;::std::list;::std::deque"},
+      {"modernize-use-emplace", "ContainersWithPush", "::std::stack;::std::queue;::std::priority_queue"},
+      {"modernize-use-emplace", "SmartPointers", "::std::shared_ptr;::std::unique_ptr;::std::auto_ptr;::std::weak_ptr"},
+      {"modernize-use-emplace", "TupleTypes", "::std::pair;::std::tuple"},
+      {"modernize-use-emplace", "TupleMakeFunctions", "::std::make_pair;::std::make_tuple"},
+      {"modernize-use-emplace", "IgnoreImplicitConstructors", "false"},
+      {"modernize-use-emplace", "EmplacyFunctions", "vector::emplace_back;vector::emplace;deque::emplace;deque::emplace_front;deque::emplace_back;forward_list::emplace_after;forward_list::emplace_front;list::emplace;list::emplace_back;list::emplace_front;stack::emplace;queue::emplace;priority_queue::emplace"},
+      {"readability-trailing-comma", "SingleLineCommaPolicy", "Remove"},
+      {"readability-trailing-comma", "MultiLineCommaPolicy", "Append"},
+      {"modernize-replace-disallow-copy-and-assign-macro", "MacroName", "DISALLOW_COPY_AND_ASSIGN"},
+      {"modernize-raw-string-literal", "DelimiterStem", "lit"},
+      {"modernize-use-scoped-lock", "WarnOnSingleLocks", "true"},
+      {"modernize-use-scoped-lock", "WarnOnUsingAndTypedef", "true"},
+      {"bugprone-signed-bitwise", "IgnorePositiveIntegerLiterals", "false"},
+      {"hicpp-signed-bitwise", "IgnorePositiveIntegerLiterals", "false"},
+      {"bugprone-random-generator-seed", "DisallowedSeedTypes", "time_t,std::time_t"},
+      {"cert-msc32-c", "DisallowedSeedTypes", "time_t,std::time_t"},
+      {"cert-msc51-cpp", "DisallowedSeedTypes", "time_t,std::time_t"},
+      {"misc-use-internal-linkage", "AnalyzeFunctions", "true"},
+      {"misc-use-internal-linkage", "AnalyzeTypes", "true"},
+      {"misc-use-internal-linkage", "AnalyzeVariables", "true"},
+      {"misc-use-internal-linkage", "FixMode", "UseStatic"},
+      {"misc-override-with-different-visibility", "CheckDestructors", "false"},
+      {"misc-override-with-different-visibility", "CheckOperators", "false"},
+      {"misc-override-with-different-visibility", "DisallowedVisibilityChange", "any"},
+      {"misc-override-with-different-visibility", "IgnoredFunctions", ""},
+      {"bugprone-exception-escape", "CheckDestructors", "true"},
+      {"bugprone-exception-escape", "CheckMain", "true"},
+      {"bugprone-exception-escape", "CheckMoveMemberFunctions", "true"},
+      {"bugprone-exception-escape", "CheckNothrowFunctions", "true"},
+      {"bugprone-exception-escape", "CheckedSwapFunctions", "swap,iter_swap,iter_move"},
+      {"bugprone-exception-escape", "FunctionsThatShouldNotThrow", ""},
+      {"bugprone-exception-escape", "IgnoredExceptions", ""},
+      {"bugprone-exception-escape", "TreatFunctionsWithoutSpecificationAsThrowing", "None"},
+      {"bugprone-unsafe-to-allow-exceptions", "CheckedSwapFunctions", "swap;iter_swap;iter_move"},
+      {"openmp-exception-escape", "IgnoredExceptions", ""},
+      {"bugprone-sizeof-expression", "WarnOnSizeOfIntegerExpression", "false"},
+      {"bugprone-sizeof-expression", "WarnOnSizeOfThis", "true"},
+      {"bugprone-sizeof-expression", "WarnOnSizeOfCompareToConstant", "true"},
+      {"bugprone-sizeof-expression", "WarnOnSizeOfInLoopTermination", "true"},
+      {"bugprone-sizeof-expression", "WarnOnSizeOfPointerToAggregate", "true"},
+      {"bugprone-sizeof-expression", "WarnOnSizeOfPointer", "false"},
+      {"bugprone-sizeof-expression", "WarnOnOffsetDividedBySizeOf", "true"},
+      {"cert-arr39-c", "WarnOnSizeOfConstant", "false"},
+      {"cert-arr39-c", "WarnOnSizeOfIntegerExpression", "false"},
+      {"cert-arr39-c", "WarnOnSizeOfThis", "false"},
+      {"cert-arr39-c", "WarnOnSizeOfCompareToConstant", "false"},
+      {"cert-arr39-c", "WarnOnSizeOfInLoopTermination", "true"},
+      {"cert-arr39-c", "WarnOnSizeOfPointerToAggregate", "false"},
+      {"cert-arr39-c", "WarnOnSizeOfPointer", "false"},
+      {"cert-arr39-c", "WarnOnOffsetDividedBySizeOf", "true"},
+      {"bugprone-invalid-enum-default-initialization", "IgnoredEnums", "::std::errc"},
+      {"bugprone-misplaced-widening-cast", "CheckImplicitCasts", "false"},
+      {"bugprone-missing-end-comparison", "ExtraAlgorithms", ""},
+      {"bugprone-pointer-arithmetic-on-polymorphic-object", "IgnoreInheritedVirtualFunctions", "false"},
+      {"bugprone-suspicious-stringview-data-usage", "StringViewTypes", "::std::basic_string_view;::llvm::StringRef"},
+      {"bugprone-suspicious-stringview-data-usage", "AllowedCallees", ""},
+      {"bugprone-optional-value-conversion", "OptionalTypes", "::std::optional;::absl::optional;::boost::optional"},
+      {"bugprone-optional-value-conversion", "ValueMethods", "::value$;::get$"},
+      {"bugprone-multi-level-implicit-pointer-conversion", "EnableInC", "true"},
+      {"bugprone-argument-comment", "CommentAnonymousInitLists", "0"},
+      {"bugprone-argument-comment", "CommentParenthesizedTemporaries", "0"},
       {"bugprone-argument-comment", "CommentUserDefinedLiterals", "0"},
       {"bugprone-argument-comment", "IgnoreSingleArgument", "0"},
       {"bugprone-argument-comment", "StrictMode", "0"},

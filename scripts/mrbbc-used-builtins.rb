@@ -42,6 +42,7 @@ FORWARDS = [
   %w[mrbbc_send0 rat_send0 m], # mrbbc_send0's own m (Rational's parts)
   %w[mrbbc_send0 send0_more m], # mrbbc_send0's own m (compact of an Enumerator or a Range)
   %w[mrbbc_send_more mrbbc_send_more which],
+  %w[mrbbc_send_more send_more_rest which], # mrbbc_send_more's own which (the general body behind its short way)
   %w[mrbbc_send1_more mrbbc_send1_more which],
   %w[mrbbc_blk_misc mrbbc_blk_misc which],
   %w[mrbbc_iter mrbbc_iter method],
@@ -274,6 +275,9 @@ puts "#define MRBBC_USED_TIME #{time_used ? 1 : 0}"
 # mrbrt.c's ENUM_MIXIN and ENUM_CONST
 puts "#define MRBBC_USED_ENUM_MIXIN #{ir.include?('"mrbbc_enum_wrap') ? 1 : 0}"
 puts "#define MRBBC_USED_ENUM_CONST #{ir.include?('"Enumerator\\000"') ? 1 : 0}"
+# mrbrt.c's CORE_ARITY table (mrbbc_core_arity.inc) answers a builtin called with a count known only at run time: a splat
+# and a send of a computed name. A program with neither links none of it.
+puts '#define MRBBC_NO_CORE_ARITY 1' unless ir =~ /&"mrbbc_(?:send_fail_n|send_fail_dyn_n|send_fail_dyn|send_core\w*|find_dyn\w*|send_splat\w*)"/
 puts '#define MRBBC_USED_BY_NAME 1'
 by_name.sort.each { |id, kept| puts "#define MRBBC_USED_BY_NAME_#{id} #{kept ? 1 : 0}" }
 # mrbbc_core_methods.inc's table, each list cut down to the program's symbols (a class keeps its line and its ancestors).

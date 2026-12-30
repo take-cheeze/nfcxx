@@ -40,18 +40,22 @@ module NfcxxMrbbc
   # bytes were allocated instead of 300; gc_first: N, none before N MiB were allocated instead of 16 (for a helper that mostly
   # ends before it would need one: the memory goes with the process); gc_max: N, one after N MiB at the latest; small_values: true, values of 4 bytes where the runtime has them;
   # map_reads: true, a large file read whole is mapped into memory (for a helper whose inputs do not change while it runs).
+  # threads: true, a runtime with worker threads (ThreadRactor, docs/notes/mrbbc-thread-ractor.md), which has 8-byte values on x86-64 Linux
+  # (small_values then says nothing there); elsewhere the helper is built without them and its ThreadRactor.new raises.
   # natives: NAME, the module functions that C does: NAME.c, linked in, and NAME.natives, its --module-natives table.
   # float_inline: false, no Float fast paths and no Floats held unboxed (--no-flt-inline): for a helper that computes with
   # Integers, whose code then tests for no Float; a Float it does meet goes the runtime's way.
   # type_flow: SCOPE, mrbbc's whole-program type flow for the classes under SCOPE (--type-flow-in). With natives, their C
   # functions must only read their arguments and write their result: they call no method and touch no instance variable.
+  # threads: true, the runtime with worker threads and the lowering's --thread-state (docs/notes/mrbbc-thread-ractor.md), where
+  # the build allows it (NfcxxMrbbcBuild.threads?): the helper has ThreadRactor.
   # (a class, not a keyword_init Struct: the compiled helpers that choose another helper load this file, and mrbbc lowers the
   # class)
   class Helper
-    attr_reader :name, :var, :build, :stale, :status, :script, :gc_growth, :gc_first, :gc_max, :small_values, :map_reads, :natives, :type_flow, :float_inline
+    attr_reader :name, :var, :build, :stale, :status, :script, :gc_growth, :gc_first, :gc_max, :small_values, :map_reads, :natives, :type_flow, :float_inline, :threads
 
     def initialize(name:, var:, build:, stale:, status:, script: nil, gc_growth: nil, gc_first: nil, gc_max: nil, small_values: false,
-                   map_reads: false, natives: nil, type_flow: nil, float_inline: true)
+                   map_reads: false, natives: nil, type_flow: nil, float_inline: true, threads: false)
       @name = name
       @var = var
       @build = build
@@ -66,6 +70,7 @@ module NfcxxMrbbc
       @natives = natives
       @type_flow = type_flow
       @float_inline = float_inline
+      @threads = threads
     end
   end
 
@@ -115,7 +120,7 @@ module NfcxxMrbbc
     # scripts/pathb-ir-flat.rb, the IR passes scripts/pathb-cc.rb runs on every Path B unit, whatever its size
     # (docs/notes/pathb-ir-flat.md); what it does not take (status 3) goes to pathb-ir-opt
     Helper.new(name: "pathb-ir-flat", var: "NFCXX_PATHB_IR_FLAT_BACKEND", build: %w[scripts/pathb-ir-flat.rb], stale: [],
-               status: false, script: "pathb-ir-flat.rb", gc_growth: 50, small_values: true),
+               status: false, script: "pathb-ir-flat.rb", gc_growth: 50, small_values: true, threads: true),
     # scripts/pathb-ir-opt.rb, the same passes and more on nested Arrays: pathb-cc.rb runs the executable for an IR of up to NFCXX_IR_OPT_MRBBC_MAX bytes (default 2.5 MiB; docs/notes/mrbbc-pathb-speed.md: faster than CRuby there,
     # startup included, and slower, with a much larger heap, on a real library's units)
     Helper.new(name: "pathb-ir-opt", var: "NFCXX_PATHB_IR_OPT_BACKEND", build: %w[scripts/pathb-ir-opt.rb], stale: [],
@@ -200,7 +205,7 @@ module NfcxxMrbbc
     # the linker (docs/notes/nfld.md), which scripts/nfld-bin/ld runs when the build is fresh
     Helper.new(name: "nfld", var: "NFCXX_NFLD_BACKEND", build: %w[scripts/parallel_map.rb scripts/nfld.rb scripts/nfld-lto.rb scripts/nfld-aarch64.rb scripts/nfld-macho.rb scripts/nfld-macho-link.rb scripts/nfld-macho-partial.rb scripts/nfld-script.rb scripts/nfld-zstd.rb scripts/nfld-riscv.rb scripts/nfld-deflate.rb scripts/nfld-zstd-out.rb scripts/nfld-emit.rb scripts/nfld-debugfile.rb scripts/nfld-gdb-index.rb scripts/nfld-elf32.rb scripts/nfld-main.rb], stale: [], status: true,
                script: "nfld.rb", gc_first: 256, map_reads: true,
-               natives: "scripts/nfld-codec", type_flow: "Nfld", float_inline: false),
+               natives: "scripts/nfld-codec", type_flow: "Nfld", float_inline: false, threads: true),
   ].freeze
 
   HELPERS = HELPER_LIST.to_h { |h| [h.name, h] }.freeze

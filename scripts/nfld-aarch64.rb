@@ -496,7 +496,7 @@ module Nfld
         info = rels[i + 1]
         addend = rels[i + 2]
         if info == strings_info && !strings.nil?
-          put32(out, base + off, strings[addend] + strings_addr)
+          put32(out, base + off, strings.merged_at(addend) + strings_addr)
           i += 3
           next
         end

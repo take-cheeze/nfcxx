@@ -147,7 +147,9 @@ module Nfld
       @to << to
     end
 
-    def [](at)
+    # Where the input's byte `at` is in the merged section. (A method with a name: mrbbc binds a send of it to this
+    # method, where `[]` goes the way of every index, which looks the method up by name at each call.)
+    def merged_at(at)
       unpack unless @packed.nil?
       i = @near[at >> 5] || @from.size - 1
       last = @from.size - 1
@@ -654,7 +656,7 @@ module Nfld
                   :interp, :no_interp, :export, :soname, :runpaths, :old_rpath, :symbolic, :symbolic_functions, :defs, :flags1, :gc, :print_gc, :build_id, :gnu_hash, :sysv_hash, :map, :defsyms, :wraps, :version_script, :required, :init_name, :fini_name, :traced, :retain_file, :retained, :auxiliaries, :filter, :audits, :depaudits, :spare_tags,
                   :package_metadata, :undefined_globs, :reverse, :shuffle, :unique, :nocopyreloc, :nonweak, :nonweak_functions, :dynamic_data,
                   :dynamic_lists, :list_binds, :excluded, :unresolved, :muldefs, :relocatable, :stack_size, :sysroot, :keep_boundaries,
-                  :now, :textrel, :page, :image_base, :starts, :check_shlibs, :link_paths, :machine, :dependency_file, :option_files, :icf, :print_icf, :fix_843419, :fix_835769, :pack_relative,
+                  :now, :textrel, :page, :image_base, :starts, :check_shlibs, :link_paths, :machine, :dependency_file, :option_files, :icf, :print_icf, :perf, :fix_843419, :fix_835769, :pack_relative,
                   :scripts, :entry_given, :check_sections
     attr_accessor :relax_gp, :elf32, :discard_all, :error_rwx, :spare_headers, :section_align, :start_stop_visibility
 
@@ -1018,9 +1020,10 @@ module Nfld
       when /\A-color-diagnostics/, /\A-sort-section=/ then nil
       # (they ask for nothing that nfld does otherwise: warnings about other things, statistics, how the process ends)
       when "-w", "-no-warnings", "-warn-once", "-no-warn-common", "-warn-textrel", "-warn-shared-textrel", "-sort-section",
-           "-dc", "-dp", "-no-color-diagnostics", "-perf", "-stats", "-quick-exit", "-no-quick-exit", "-detach", "-no-detach",
+           "-dc", "-dp", "-no-color-diagnostics", "-stats", "-quick-exit", "-no-quick-exit", "-detach", "-no-detach",
            "-no-fat-lto-objects", "-apply-dynamic-relocs", "-discard-none", "-no-error-rwx-segments"
         nil
+      when "-perf" then o.perf = true
       when "-no-icf" then o.icf = nil
       when "-start-lib" then o.inputs << [:lazy, true]
       when "-end-lib" then o.inputs << [:lazy, false]
@@ -1496,6 +1499,8 @@ module Nfld
       @named = nil
       @build_id = nil
       @build_id_sums = false
+      @laps = @o.perf ? [] : nil
+      @lap_from = 0.0
       @trees = []        # the objects of link-time optimization, in the first link
       @translated = nil
       @placed = false
@@ -1538,7 +1543,9 @@ module Nfld
     def tls_module_base = @shared ? @tls_start : @tls_end
 
     def link
+      lap(nil)
       read_all
+      lap("read")
       return optimize unless @trees.empty?
       make_common
       assign_defsyms
@@ -1546,23 +1553,51 @@ module Nfld
       other = @libraries.find { |f| (f.machine == 243) != @riscv }
       raise Error, "#{other.name}: a shared library for another machine" unless other.nil?
       name_versions
+      lap("names")
       collect_garbage if @o.gc
+      lap("gc")
       fold_identical unless @o.icf.nil? || !@o.scripts.empty? # (a linker script says where each section goes)
+      lap("icf")
       assign
+      lap("assign")
       merge_strings if @o.merge
+      lap("merge")
       scan
+      lap("scan")
       synthesize
+      lap("synthesize")
       layout
       place_islands
+      lap("layout")
       if @riscv
         riscv_relax
         layout # (with the code's new sizes)
+        lap("relax")
       end
       define_linker_symbols
       check
       write
+      lap("write")
       write_map unless @o.map.nil?
       write_dependencies unless @o.dependency_file.nil?
+      lap("rest")
+      print_laps
+    end
+
+    # --perf: the time of each stage of the link, on stderr (name: where the time since the last call went; nil starts)
+    def lap(name)
+      return if @laps.nil?
+      now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      @laps << [name, now - @lap_from] unless name.nil?
+      @lap_from = now
+    end
+
+    def print_laps
+      return if @laps.nil?
+      total = 0.0
+      @laps.each { |_, t| total += t }
+      @laps.each { |name, t| $stderr.puts format("nfld: %-10s %7.1f ms", name, t * 1000) }
+      $stderr.puts format("nfld: %-10s %7.1f ms", "all", total * 1000)
     end
 
     # --dependency-file: a rule of make for the output with every file that was read, and an empty one for each, so that
@@ -2513,7 +2548,11 @@ module Nfld
         raise Error, "#{s.obj.name}: #{s.name} is not made of strings" unless constants || s.obj.bytes(s).getbyte(-1) == 0
       end
       jobs = merge_jobs(list)
-      if jobs > 1
+      size = list.sum(&:size)
+      table = size >= MERGE_APART && size < StringPlaces::NEW ? NfldCodec.strs_new(align, unit, constants ? 1 : 0, 0) : nil
+      if !table.nil?
+        data = merge_native(list, jobs, table, unit, constants)
+      elsif jobs > 1
         merge_apart(list, jobs, unit, constants, data, taken)
       else
         list.each { |s| merge_section(s, unit, constants, align, data, taken) }
@@ -2523,6 +2562,72 @@ module Nfld
       merged.sources = list
       merged.out = first.out
       merged
+    end
+
+    # merge and merge_apart with the table of nfld-codec.c in the Hash's place (the compiled linker's; NfldCodec.strs_new
+    # gives nil under CRuby): the same strings at the same places, with no String made for a string of the input. A
+    # section's places are the words that the table gives (StringPlaces#packed).
+    def merge_native(list, jobs, table, unit, constants)
+      from = 0
+      runs = []
+      if jobs > 1
+        share = list.sum(&:size) / (4 * jobs) + 1
+        size = 0
+        while from < list.size && size < share
+          size += list[from].size
+          from += 1
+        end
+        size = 0
+        first = from
+        at = from
+        while at < list.size
+          size += list[at].size
+          at += 1
+          next if size < share && at < list.size
+          runs << [first, at]
+          first = at
+          size = 0
+        end
+      else
+        from = list.size
+      end
+      none = []
+      (0...from).each do |i|
+        s = list[i]
+        s.strings = StringPlaces.new.packed(s, unit, constants, string_words(table, nil, s), none)
+      end
+      found = ParallelMap.map(runs, jobs) { |run| new_words(list, run[0], run[1], table, unit, constants) }
+      found.each_with_index do |(strings, parts), n|
+        places = NfldCodec.strs_add(table, strings, 0, strings.bytesize).b.unpack("V*")
+        parts.each_with_index do |words, i|
+          section = list[runs[n][0] + i]
+          section.strings = StringPlaces.new.packed(section, unit, constants, words, places)
+        end
+      end
+      NfldCodec.strs_take(table).b
+    end
+
+    # The words of a section's strings: their places in `table`, which takes those it lacks, or with `others` their numbers
+    # there (and StringPlaces::NEW), `table` being only read. (.b: a String from C is UTF-8 to the program.)
+    def string_words(table, others, s)
+      if s.packed == 0
+        data = s.obj.data
+        words = others.nil? ? NfldCodec.strs_add(table, data, s.pos, s.pos + s.size) : NfldCodec.strs_find(table, others, data, s.pos, s.pos + s.size)
+        return words.b
+      end
+      text = s.obj.bytes(s)
+      (others.nil? ? NfldCodec.strs_add(table, text, 0, text.bytesize) : NfldCodec.strs_find(table, others, text, 0, text.bytesize)).b
+    end
+
+    # new_strings by the table: [the strings that it lacks, one after another; each section's words]
+    def new_words(list, from, to, table, unit, constants)
+      others = NfldCodec.strs_new(1, unit, constants ? 1 : 0, 1)
+      parts = []
+      while from < to
+        parts << string_words(table, others, list[from])
+        from += 1
+      end
+      [NfldCodec.strs_take(others).b, parts]
     end
 
     # Puts a string that is not yet in the merged section at its end; gives its place
@@ -2631,13 +2736,13 @@ module Nfld
         s = obj.sections[obj.section_index(i, w)]
         if !s.nil? && !s.strings.nil? && w >> 32 & 15 != STT_SECTION
           sym = obj.symbol(i)
-          sym.value = s.strings[obj.symtab[3 * i + 1]] if sym.section.equal?(s)
+          sym.value = s.strings.merged_at(obj.symtab[3 * i + 1]) if sym.section.equal?(s)
         end
         i += 1
       end
     end
 
-    def string_addend(sym, addend) = sym.section.strings[sym.value + addend] - sym.value
+    def string_addend(sym, addend) = sym.section.strings.merged_at(sym.value + addend) - sym.value
 
     # Whether the relocations against the symbol are to have string_addend's
     def merged?(sym) = sym.type == STT_SECTION && !sym.section.nil? && !sym.section.strings.nil?
@@ -2715,28 +2820,99 @@ module Nfld
 
     # What each relocation needs beside its own word.
     def scan
-      @objects.each do |obj|
-        obj.sections.each do |s|
-          next if s.nil? || s.out.nil? || s.rela.nil? || s.flags & SHF_ALLOC == 0
-          rels = relocations(s)
-          i = 1
-          n = rels.size
-          while i < n
+      places = scan_objects
+      return @objects.each { |obj| scan_object(obj) } if places.nil?
+      @objects.each_with_index do |obj, n|
+        found = places[n]
+        raise found if found.is_a?(StandardError)
+        s = nil
+        rels = nil
+        after = -1 # the relocation that goes with the one before it (scan_one)
+        k = 0
+        while k < found.size
+          i = found[k + 1]
+          if i < 0 # (the section of those that follow)
+            s = obj.sections[found[k]]
+            rels = relocations(s)
+            after = -1
+          elsif i != after
             info = rels[i]
             type = info & 0xffffffff
             sym = obj.symbol(info >> 32)
-            gone = false
-            if type == 4 && sym.plt >= 0 # (one more call of a library's function)
-              i += 3
-              next
-            end
-            if type > 8 || (@pic && type == (@riscv ? 2 : 1)) || sym.type == STT_IFUNC || sym.kind < WEAK || (@shared && !sym.name.nil?)
-              gone = scan_one(obj, s, rels[i - 1], type, sym, rels[i + 1])
-            end
-            i += gone ? 6 : 3
+            # (type 4 with a PLT entry: one more call of a library's function)
+            after = i + 3 if !(type == 4 && sym.plt >= 0) && scan_one(obj, s, rels[i - 1], type, sym, rels[i + 1])
           end
+          k += 2
         end
       end
+    end
+
+    # One object's relocations in one pass: what scan does with scan_places' list
+    def scan_object(obj)
+      obj.sections.each do |s|
+        next if s.nil? || s.out.nil? || s.rela.nil? || s.flags & SHF_ALLOC == 0
+        rels = relocations(s)
+        i = 1
+        n = rels.size
+        while i < n
+          info = rels[i]
+          type = info & 0xffffffff
+          sym = obj.symbol(info >> 32)
+          gone = false
+          if type == 4 && sym.plt >= 0 # (one more call of a library's function)
+            i += 3
+            next
+          end
+          if type > 8 || (@pic && type == (@riscv ? 2 : 1)) || sym.type == STT_IFUNC || sym.kind < WEAK || (@shared && !sym.name.nil?)
+            gone = scan_one(obj, s, rels[i - 1], type, sym, rels[i + 1])
+          end
+          i += gone ? 6 : 3
+        end
+      end
+    end
+
+    SCAN_APART = 16 # (objects from which several threads pay for themselves)
+
+    # By object: scan_places, or the error that it raised; nil when the objects are better scanned one after the other.
+    # Nearly every relocation needs nothing, and finding that out reads of the other files only what nothing writes meanwhile
+    # (the global symbols) and writes only the object's own local symbols, so the objects are dealt out to threads where the
+    # runtime has them (ParallelMap.threads?). Only for RISC-V, whose objects have several relocations an instruction
+    # (62 ms to 38 for a program of 3 MB); x86-64's are scanned in 6 ms, less than the threads take to start.
+    def scan_objects
+      jobs = [@o.jobs || Nfld.processors, @objects.size].min
+      return nil if !@riscv || jobs < 2 || @objects.size < SCAN_APART || !ParallelMap.threads?
+      ParallelMap.map(@objects, jobs) { |obj| scan_places(obj) }
+    end
+
+    # The relocations of obj that may need something beside their own word: [a section's number, -1] and then, for each of
+    # them, [the section's number, where the relocation's symbol and type are in relocations(section)].
+    def scan_places(obj)
+      found = []
+      quiet = riscv_quiet
+      obj.sections.each_with_index do |s, k|
+        next if s.nil? || s.out.nil? || s.rela.nil? || s.flags & SHF_ALLOC == 0
+        rels = relocations(s)
+        first = true
+        i = 1
+        n = rels.size
+        while i < n
+          info = rels[i]
+          type = info & 0xffffffff
+          sym = obj.symbol(info >> 32)
+          needs = type > 8 || (@pic && type == (@riscv ? 2 : 1)) || sym.type == STT_IFUNC || sym.kind < WEAK || (@shared && !sym.name.nil?)
+          # (RISC-V's types are nearly all above 8: those that need nothing of a symbol the program defines for itself)
+          needs = false if needs && quiet[type] && sym.kind >= WEAK && sym.type != STT_IFUNC && (!@shared || sym.name.nil?)
+          if needs
+            found << k << -1 if first
+            first = false
+            found << k << i
+          end
+          i += 3
+        end
+      end
+      found
+    rescue StandardError => e
+      e
     end
 
     # Gives true when the relocation after it goes too: a TLSGD or TLSLD sequence's call of __tls_get_addr.
@@ -3562,8 +3738,11 @@ module Nfld
       o.name.start_with?(".debug_") && o.size >= STREAM_LEAST && o.inputs.all? { |s| !s.obj.nil? || !s.sources.nil? || s.size == 0 }
     end
     RELOCATION_COST = 60 # (as many bytes)
+    # RISC-V's are applied one by one from an Array of the table's words (relocate_piece), not read in place: a program of
+    # 2.5 MB with 12 MB of them was written by two processes in 70 ms, and is by four in 45.
+    RISCV_RELOCATION_COST = 240
 
-    def cost(bytes, relocations) = bytes + relocations / 24 * RELOCATION_COST
+    def cost(bytes, relocations) = bytes + relocations / 24 * (@riscv ? RISCV_RELOCATION_COST : RELOCATION_COST)
 
     def slices(split)
       all = []
@@ -3915,7 +4094,7 @@ module Nfld
           last = off
         end
         if info == strings_info && !strings.nil?
-          put32(out, base + off, strings[addend] + strings_addr)
+          put32(out, base + off, strings.merged_at(addend) + strings_addr)
           at += 24
           next
         end

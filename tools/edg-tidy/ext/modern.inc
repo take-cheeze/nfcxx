@@ -668,7 +668,11 @@ static void use_internal_linkage(Unit &u) {
   const std::string tail = C_mode() ? " can be made static to enforce internal linkage"
                                     : " can be made static or moved into an anonymous namespace to enforce "
                                       "internal linkage";
+  auto analyze = [](const char *what) {
+    return edg_tidy_option_bool("misc-use-internal-linkage", what, TRUE);
+  };
   for (const Fn &f : u.fns) {
+    if (!analyze("AnalyzeFunctions")) break;
     a_routine_ptr r = f.r;
     a_source_correspondence *sc = &r->source_corresp;
     if (f.owner != NULL || f.body == NULL || !linkage_candidate(sc)) continue;
@@ -691,6 +695,7 @@ static void use_internal_linkage(Unit &u) {
     tidy_report(&at, "misc-use-internal-linkage", ("function '" + shown + "'" + tail).c_str());
   }
   for (const Var &vv : u.vars) {
+    if (!analyze("AnalyzeVariables")) break;
     a_variable_ptr v = vv.v;
     a_source_correspondence *sc = &v->source_corresp;
     if (vv.owner != NULL || !linkage_candidate(sc) || v->compiler_generated) continue;
@@ -709,7 +714,7 @@ static void use_internal_linkage(Unit &u) {
     }
     tidy_report(&sc->decl_position, "misc-use-internal-linkage", ("variable '" + n + "'" + tail).c_str());
   }
-  if (C_mode()) return;
+  if (C_mode() || !analyze("AnalyzeTypes")) return;
   for (a_type_ptr t : u.types) {
     a_source_correspondence *sc = &t->source_corresp;
     if (!linkage_candidate(sc) || !here(&sc->decl_position)) continue;
@@ -1943,28 +1948,51 @@ static std::string lower(const std::string &s) {
   return o;
 }
 
+enum Heuristic { hEquality, hAbbreviation, hPrefix, hSuffix, hSubstring, hLevenshtein, hJaroWinkler, hDice };
+
+/* The check's options: which heuristics run and their bounds. */
+struct Likeness {
+  bool on[8];
+  int bounds[8][2] = {{-1, -1}, {-1, -1}, {25, 30}, {25, 30}, {40, 50}, {50, 66}, {75, 85}, {60, 70}};
+  size_t shortest;
+  std::vector<std::string> abbreviations; /* `short=long` */
+  Likeness() {
+    static const char *const kName[8] = {"Equality", "Abbreviation", "Prefix", "Suffix",
+                                         "Substring", "Levenshtein", "JaroWinkler", "Dice"};
+    const char *check = "readability-suspicious-call-argument";
+    for (int h = 0; h < 8; ++h) {
+      on[h] = edg_tidy_option_bool(check, kName[h], TRUE) != 0;
+      if (h < hPrefix) continue;
+      const std::string name = kName[h];
+      bounds[h][0] = (int)edg_tidy_option_int(check, (name + "DissimilarBelow").c_str(), bounds[h][0]);
+      bounds[h][1] = (int)edg_tidy_option_int(check, (name + "SimilarAbove").c_str(), bounds[h][1]);
+    }
+    shortest = (size_t)edg_tidy_option_int(check, "MinimumIdentifierNameLength", 3);
+    abbreviations = tidy_option_items(check, "Abbreviations",
+        "addr=address;arr=array;attr=attribute;buf=buffer;cl=client;cnt=count;col=column;cpy=copy;"
+        "dest=destination;dist=distancedst=distance;elem=element;hght=height;i=index;idx=index;len=length;"
+        "ln=line;lst=list;nr=number;num=number;pos=position;ptr=pointer;ref=reference;src=source;srv=server;"
+        "stmt=statement;str=string;val=value;var=variable;vec=vector;wdth=width");
+  }
+};
+
+static const Likeness &likeness() {
+  static const Likeness l;
+  return l;
+}
+
 static bool abbreviated(const std::string &a, const std::string &b) {
-  static const char *const kTable[][2] = {
-      {"addr", "address"},   {"arr", "array"},      {"attr", "attribute"}, {"buf", "buffer"},
-      {"cl", "client"},      {"cnt", "count"},      {"col", "column"},     {"cpy", "copy"},
-      {"dest", "destination"}, {"dist", "distancedst=distance"}, {"elem", "element"},
-      {"hght", "height"},    {"i", "index"},        {"idx", "index"},      {"len", "length"},
-      {"ln", "line"},        {"lst", "list"},       {"nr", "number"},      {"num", "number"},
-      {"pos", "position"},   {"ptr", "pointer"},    {"ref", "reference"},  {"src", "source"},
-      {"srv", "server"},     {"stmt", "statement"}, {"str", "string"},     {"val", "value"},
-      {"var", "variable"},   {"vec", "vector"},     {"wdth", "width"}};
-  for (const auto &row : kTable) {
-    if ((a == row[0] && b == row[1]) || (b == row[0] && a == row[1])) return true;
+  for (const std::string &row : likeness().abbreviations) {
+    const size_t eq = row.find('=');
+    if (eq == std::string::npos) continue;
+    const std::string key = row.substr(0, eq), value = row.substr(eq + 1);
+    if ((a == key && b == value) || (b == key && a == value)) return true;
   }
   return false;
 }
 
-enum Heuristic { hEquality, hAbbreviation, hPrefix, hSuffix, hSubstring, hLevenshtein, hJaroWinkler, hDice };
-
 static bool similar(const std::string &arg, const std::string &param, int h, bool above) {
-  static const int kBounds[8][2] = {{-1, -1}, {-1, -1}, {25, 30}, {25, 30},
-                                    {40, 50}, {50, 66}, {75, 85}, {60, 70}};
-  const int threshold = kBounds[h][above ? 1 : 0];
+  const int threshold = likeness().bounds[h][above ? 1 : 0];
   auto percentage = [](double x, double y) { return x / y * 100.0; };
   const std::string la = lower(arg), lp = lower(param);
   switch (h) {
@@ -2161,10 +2189,16 @@ static void suspicious_call(const Fn &f, an_expr_node_ptr e) {
   for (size_t i = 0; i < ptypes.size(); ++i) {
     for (size_t j = i + 1; j < ptypes.size(); ++j) {
       if (j >= anames.size()) continue;
-      if (anames[i].size() < 3 || anames[j].size() < 3 || pnames[i].size() < 3 || pnames[j].size() < 3) continue;
+      const size_t shortest = likeness().shortest;
+      if (anames[i].size() < shortest || anames[j].size() < shortest || pnames[i].size() < shortest ||
+          pnames[j].size() < shortest) {
+        continue;
+      }
+      if (anames[i].empty() || anames[j].empty() || pnames[i].empty() || pnames[j].empty()) continue;
       if (!types_compatible(atypes[i], ptypes[j]) || !types_compatible(atypes[j], ptypes[i])) continue;
       bool swapped = false;
       for (int h = 0; h < 8 && !swapped; ++h) {
+        if (!likeness().on[h]) continue;
         const bool a1p2 = similar(anames[j], pnames[i], h, true);
         const bool a2p1 = similar(anames[i], pnames[j], h, true);
         swapped = (a1p2 || a2p1) && !similar(anames[i], pnames[i], h, false) &&

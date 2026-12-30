@@ -169,6 +169,8 @@ struct OsrGen {
       const Sx& x = xs[i];
       const std::string& h = x.head();
       if (h == "slot") continue;
+      // (FRAME_DEAD's statements: the slots here are the interpreter's, which reads them, so no store to one is dead)
+      if (h == "own" || h == "dead") continue;
       if (h == "let" && x.kids.size() == 4) {
         auto it = loaded.find(x.kids[1].text);
         if (it != loaded.end() && !it->second) continue;  // folded: the entry declares it
