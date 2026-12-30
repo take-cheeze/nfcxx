@@ -37,7 +37,7 @@ CASES = [(f, c) for fs, cs in (
     # they hand on frames that they write again: a filter behind them that makes new ones reads them before that
     ((*FORMATS, "rgb24"), ("detelecine,negate", "detelecine=bottom:32,negate", "detelecine=pattern=2332,negate", "detelecine=pattern=8,negate")),
     (("gray", "yuv420p", "yuv422p", "gbrp"), ("thistogram,negate", "thistogram=w=5,negate", "thistogram=w=8:slide=frame,negate", "thistogram=w=8:slide=scroll:c=5,negate",
-                                              "thistogram=w=7:slide=rscroll:d=parade,negate", "thistogram=w=9:d=overlay,negate", "thistogram=w=1,negate")),
+                                              "thistogram=w=7:slide=rscroll:d=parade,negate", "thistogram=w=9:d=overlay,negate", "thistogram=w=1,negate", "thistogram=w=9:d=parade:slide=scroll:c=1,negate")),
     # with others
     (("yuv420p", "gbrp"), (
         "yadif,tblend=all_mode=average", "tblend=all_mode=average,tmedian", "hflip,tmix,framestep=2", "yadif=1,negate,crop=30:20", "setfield=bff,yadif=1:auto:interlaced",
@@ -118,7 +118,7 @@ REFUSED = ["tmix,tmix", "framestep=2,tmix", "yadif=1,tmedian", "split[a][b];[a]f
            "split[a][b];[b]hflip[c];[a][c]freezeframes", "setpts=2*PTS", "setpts=N/FRAME_RATE/TB", "setpts=PTS/TB", "select='not(mod(n,2))',setpts=PTS-STARTPTS", "tmix,setpts=PTS-STARTPTS",
            "tmix,reverse", "framestep=2,trim=start_frame=1", "yadif,tpad=stop=1:stop_mode=clone", "split[a][b];[a]reverse[c];[b][c]hstack", "streamselect=map=2", "streamselect=map=1 0",
            "detelecine=pattern=203", "detelecine=pattern=1", "detelecine=start_frame=1", "detelecine,tmix", "thistogram,tmix", "thistogram=envelope=1",
-           "thistogram=slide=picture", "thistogram=d=parade:slide=scroll"]
+           "thistogram=slide=picture"]
 
 
 # frames kept by what is in them: longer videos, with frames that are there more than once
@@ -275,6 +275,8 @@ def main():
     if not only:
         for text in REFUSED:
             front.refused(f"the filters {text}", lambda t=text: vision_ffmpeg.to_model(front.command("gray", 56, 64, t), like=like, timing=TIMING))
+        front.refused("a scrolled parade of several components", lambda: vision_ffmpeg.to_model(
+            front.command("yuv444p", 56, 64, "thistogram=d=parade:slide=scroll"), like=like, timing=TIMING))
         front.refused("frames whose field order is not known", lambda: vision_ffmpeg.filters("yadif", 56, 64, "gray", field="?"))
         model = vision_ffmpeg.to_model(front.command("gray", 56, 64, "tile=2x2"), like=like)
         front.refused("a rest of the video", lambda: list(vision_ffmpeg.groups(model, 7)))
