@@ -128,6 +128,9 @@ module Bc2cppBackend
     if rt_cflags.include?('MRBBC_RC_DEFERRED=1') then lower_args << '--rc-heap-counts'
     elsif rt_cflags.match?(/MRBBC_RC_VERIFY|MRBBC_RC=1/) then lower_args << '--rc-counts'
     end
+    # a runtime with worker threads (RT_CFLAGS=-DMRBBC_THREADS=1, docs/notes/mrbbc-thread-ractor.md): its state is each thread's
+    # own, and so are the cache cells of the lowered code's sites
+    lower_args << '--thread-state' if rt_cflags.include?('MRBBC_THREADS=1')
     # a moving collector keeps no global that holds an object: no constant slots, no closed constants
     lower_args.push('--no-static-const', '--no-closed-consts') if rt_cflags.include?('MRBBC_GC_MMTK=1')
     # a runtime with source positions (RT_CFLAGS=-DMRBBC_SOURCE_POSITIONS=1) needs the lowering's: each frame keeps the file and

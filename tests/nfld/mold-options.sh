@@ -90,6 +90,28 @@ gcc -O1 -c m0.c m1.c m2.c m3.c m4.c m5.c mm.c && gcc m[0-5].o mm.o -o mref || ex
 check "merged strings by several processes" 'gcc -B "$nfld" m[0-5].o mm.o -o mpar -Wl,--threads=4 && [ "$(./mpar)" = "$(./mref)" ]'
 check "the same output by one process" 'gcc -B "$nfld" m[0-5].o mm.o -o mone -Wl,--threads=1 && cmp mpar mone'
 check "equal strings of different files are one" './mpar > r && grep -q " 6$" r'
+# The compiled linker merges a megabyte of strings or more with the table of scripts/nfld-codec.c, CRuby's with a Hash: the
+# same bytes, of strings (the m files' are 1.4 MB), of wide strings and of constants, by threads, processes and one of them.
+for i in 0 1; do
+  {
+    echo '.section .rodata.str4.4,"aMS",@progbits,4'
+    for n in $(seq $((i * 9000)) $((i * 9000 + 17999))); do echo ".string32 \"wide string number $n\""; done
+    echo '.section .rodata.cst8,"aM",@progbits,8'
+    for n in $(seq $((i * 40000)) $((i * 40000 + 79999))); do echo ".quad $n"; done
+  } > w$i.s
+done
+gcc -c w0.s w1.s || exit 1
+repo=$here/../..
+. "$repo/scripts/nfcxx-mrbbc-fresh.sh"
+if nfcxx_mrbbc_fresh "$repo" "$repo/build/mrbbc-scripts/nfld"; then
+  check "CRuby merges them" 'NFCXX_NFLD_BACKEND=ruby gcc -B "$nfld" m[0-5].o mm.o w0.o w1.o -o mruby && [ "$(./mruby)" = "$(./mref)" ]'
+  check "the constants and wide strings of two files are there once" 'gcc -B "$nfld" mm.o m[0-5].o -o mwithout && d=$(($(stat -c%s mruby) - $(stat -c%s mwithout))) && [ "$d" -gt 3400000 ] && [ "$d" -lt 3900000 ]'
+  check "the compiled linker's table: the same bytes" 'NFCXX_NFLD_BACKEND=mrbbc gcc -B "$nfld" m[0-5].o mm.o w0.o w1.o -o mnat && cmp mruby mnat'
+  check "the same by one thread" 'NFCXX_NFLD_BACKEND=mrbbc gcc -B "$nfld" m[0-5].o mm.o w0.o w1.o -o mnat1 -Wl,--threads=1 && cmp mruby mnat1'
+  check "the same by processes" 'PARALLEL_MAP_FORK=1 NFCXX_NFLD_BACKEND=mrbbc gcc -B "$nfld" m[0-5].o mm.o w0.o w1.o -o mnatf && cmp mruby mnatf'
+elif [ -n "${NFLD_REQUIRE_NATIVE:-}" ]; then
+  failed=$((failed + 1)); echo "FAIL no fresh native build (bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=nfld)"
+fi
 # Debug information about a function that went with its group (an inline function that two files have): its address is 0,
 # as the two units' own are (GNU ld gives it the address of the copy that stayed), and the units' range lists end where
 # GNU ld's do.

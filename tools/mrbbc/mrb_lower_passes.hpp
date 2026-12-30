@@ -6546,7 +6546,7 @@ std::string sym_word(Ctx &c, Shared &sh, const std::string &name, const std::str
   const std::string bytes = std::to_string(g_value_bytes), w = wty(), cell = "@\"" + it->second + "\"";
   if (sh.sym_cells_made.insert(name).second)
     sh.data << "(global \"" << it->second << "\" (array " << bytes << " char) " << bytes << " " << bytes
-            << " (static) (init (zero 0 " << bytes << ")))\n";
+            << " (static)" << cache_cell_tls() << " (init (zero 0 " << bytes << ")))\n";
   const std::string cp = c.fresh(), v = c.fresh(), z = c.fresh();
   c.line("(let " + cp + " (ptr " + w + ") (offset " + cell + " 0))");
   c.line("(let " + v + " " + w + " (load " + w + " " + cp + "))");
@@ -8255,7 +8255,7 @@ void class_cells_data(Shared &sh) {
   if (!sh.packed_index.empty() && ivar_direct_on()) {  // (PACKED_DIRECT: the class each site made last, mrbbc_struct_pack_cell)
     const std::string bytes = std::to_string(sh.packed_index.size() * g_pointer_bytes);
     sh.data << "(global \"mrbbc_pkcls\" (array " << bytes << " char) " << bytes << " " << g_pointer_bytes
-            << " (static) (init (zero 0 " << bytes << ")))\n";
+            << " (static)" << cache_cell_tls() << " (init (zero 0 " << bytes << ")))\n";
   }
   if (g_binding.cells.empty()) return;
   const std::string bytes = std::to_string(g_binding.cells.size() * g_pointer_bytes);
