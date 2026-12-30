@@ -15,6 +15,7 @@ struct IncludeBlock {
     std::string name; /* with its quotes or brackets */
     size_t begin = 0, end = 0;
     int priority = 0;
+    bool tail = false; /* "emit.h" in x64-emit.cpp: the main header to IncludeInserter */
   };
   std::vector<Line> lines;
   size_t first = 0; /* where an include goes when there is none */
@@ -86,6 +87,9 @@ struct IncludeBlock {
             const std::string base = std::filesystem::path(l.name.substr(1, l.name.size() - 2)).stem().string();
             const bool own = l.name[0] == '"' && (stem == base || stem == base + "_test");
             l.priority = own ? 0 : priority_of(l.name);
+            l.tail = l.name[0] == '"' && stem.size() > base.size() &&
+                     stem.compare(stem.size() - base.size(), base.size(), base) == 0 &&
+                     (stem[stem.size() - base.size() - 1] == '-' || stem[stem.size() - base.size() - 1] == '_');
             lines.push_back(std::move(l));
           }
         }
@@ -112,13 +116,13 @@ struct IncludeBlock {
     const std::string line = "#include " + name + "\n";
     size_t after = std::string::npos;
     for (const Line &l : lines) {
-      if (l.priority == 0 || kind(l.name) != wanted) continue;
+      if (l.priority == 0 || l.tail || kind(l.name) != wanted) continue;
       if (name < l.name) return {l.begin, line};
       after = l.end;
     }
     if (after != std::string::npos) return {after, line};
     for (const Line &l : lines) {
-      if (l.priority != 0 && kind(l.name) < wanted) after = l.end;
+      if (l.priority == 0 || l.tail || kind(l.name) < wanted) after = l.end; /* 0: the main header */
     }
     if (after != std::string::npos) return {after, "\n" + line};
     for (const Line &l : lines) {

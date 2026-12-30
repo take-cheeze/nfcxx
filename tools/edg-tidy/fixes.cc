@@ -1354,6 +1354,20 @@ void boost_ranges(const Source &s, size_t i, const Diagnostic &, Fixes &out) {
   }
   out.push_back({s.begin(i), s.end(i + 2) - s.begin(i), space + name});
   out.push_back({s.begin(i + 4), s.end(second - 1) - s.begin(i + 4), range});
+  /* `merge` and the like take a second range. */
+  for (size_t from = second + 1; s.is(second, ",") && from < close;) {
+    size_t mid = 0, to = 0;
+    if (!argument(from, mid) || !s.is(mid, ",") || !argument(mid + 1, to)) break;
+    const std::string other = range_of(from, mid, "begin");
+    if (!other.empty() && other == range_of(mid + 1, to, "end")) {
+      out.push_back({s.begin(from), s.end(to - 1) - s.begin(from), other});
+      from = to + 1;
+      second = to;
+    } else {
+      from = mid + 1;
+      second = mid;
+    }
+  }
 }
 
 /* `v.push_back(T(a, b))` -> `v.emplace_back(a, b)`, `{a, b}` and make_pair alike. */
