@@ -110,7 +110,94 @@ IR
 # parts of the inliner that are not there
 printf '(function "f" (ret void) (params) (eh-spec 1) (return))\n' > "$work/unsupported.ir"
 printf '' > "$work/empty.ir"
-files=("$work/forms.ir" "$work/inline.ir" "$work/unsupported.ir" "$work/empty.ir" "$@")
+# the front end's layout (a form of the module starts a line, its children are indented), which FlatPrefilter reads the unused
+# definitions out of before the module is parsed: a static and a weak function that nothing names, one that only an unused one
+# names, a (static) that is not the function's own child, a name that only a string of bytes spells, a parenthesis and a quote in
+# a string, a global and a data on one line, a vtable, an alias, an x87 thunk, two forms of one name
+cat > "$work/layout.ir" <<'IR'
+(ir-module "m.cpp" (layout (int 4)))
+(function "main"
+  (ret int)
+  (params)
+  (eval (call void &"used_static"))
+  (eval (call (ptr char) &"puts" $"text"))
+  (return (const int 0)))
+(function "used_static"
+  (ret void)
+  (params)
+  (static)
+  (store int @"glob" (const int 1))
+  (eval (call void &"reached_weak")))
+(function "reached_weak"
+  (ret void)
+  (params)
+  (weak)
+  (return))
+(function "unused_static"
+  (ret void)
+  (params)
+  (static)
+  (eval (call void &"only_from_unused")))
+(function "only_from_unused"
+  (ret void)
+  (params)
+  (weak)
+  (return))
+(function "external_with_inner_static"
+  (ret void)
+  (params)
+  (block
+    (static)
+    (return)))
+(function "ctor"
+  (ret void)
+  (params)
+  (static)
+  (constructor 100)
+  (return))
+(function "weak_attr"
+  (ret void)
+  (params)
+  (weak attr)
+  (return))
+(function "target"
+  (ret void)
+  (params)
+  (static)
+  (return))
+(alias "name" "target" alias)
+(global "glob" int 4 4 (static) (init (zero 0 4)))
+(global "nobody" int 4 4 (static) (init (zero 0 4)))
+(data "text" (const (array 16 (const char))) (string "unused_static \"(\" \\"))
+(data "unused_text" (const (array 2 (const char))) (string ")"))
+(function "_ZN3Foo3barEv"
+  (ret void)
+  (params)
+  (return))
+(global "_ZTV3Foo" (array 3 (ptr void)) 24 8 (weak) (init (addr 0 (ptr void) &"virt")))
+(function "virt"
+  (ret void)
+  (params)
+  (weak)
+  (return))
+(global "_ZTV3Bar" (array 3 (ptr void)) 24 8 (weak) (init (zero 0 24)))
+(function "__nfcxx_ldr_ld"
+  (ret long_double)
+  (params)
+  (static)
+  (return))
+(x87-thunk entry "ld" long_double)
+(function "twice"
+  (ret void)
+  (params)
+  (static)
+  (return))
+(function "twice"
+  (ret void)
+  (params)
+  (return))
+IR
+files=("$work/forms.ir" "$work/inline.ir" "$work/unsupported.ir" "$work/empty.ir" "$work/layout.ir" "$@")
 while IFS= read -r f; do files+=("$f"); done < <(find tests -name '*.ir' -type f | sort)
 flat=(ruby scripts/pathb-ir-flat.rb)
 [ -n "${PATHB_IR_FLAT_BIN:-}" ] && flat=("$PATHB_IR_FLAT_BIN")
@@ -174,6 +261,29 @@ if grep -q '^FAIL' "$work"/*.res; then
   exit 1
 fi
 grep -q 'function "unused"' "$work/0.got" && { echo "FAIL: an unused function was kept"; exit 1; }
+# FlatPrefilter leaves out what it may and nothing else, and reads all of a text that is not laid out as it knows
+cat > "$work/prefilter.rb" <<'RB'
+$pathb_ir_flat_lib = true
+load "scripts/pathb-ir-flat.rb"
+text = File.read(ARGV[0])
+kept = FlatPrefilter.new.run(text)
+abort("layout.ir: nothing was left out") if kept.nil?
+gone = %w[unused_static only_from_unused nobody unused_text _ZTV3Bar].reject { |n| kept.include?("\"#{n}\"") || n == "unused_static" }
+abort("layout.ir: left out #{gone.join(" ")}") unless gone.length == 4 && !kept.include?("(function \"unused_static\"")
+%w[main used_static reached_weak external_with_inner_static ctor weak_attr target glob text _ZN3Foo3barEv _ZTV3Foo virt
+   __nfcxx_ldr_ld twice].each do |n|
+  abort("layout.ir: #{n} was left out") unless kept.include?("(function \"#{n}\"") || kept.include?("(global \"#{n}\"") || kept.include?("(data \"#{n}\"")
+end
+abort("layout.ir: one twice") unless kept.scan("(function \"twice\"").length == 2
+# another layout is read whole: a child that starts a line, a word that starts a line, a quote that is not closed
+["(function \"a\"\n(ret void)\n  (static))\n(function \"b\"\n  (static))\n", "(function \"a\"\n  (static))\n; note\n(function \"b\"\n  (static))\n",
+ "(function \"a\"\n  (static)\n  (x \"))\n(function \"b\"\n  (static))\n"].each do |t|
+  abort("read in part: #{t.inspect}") unless FlatPrefilter.new.run(t).nil?
+end
+RB
+ruby "$work/prefilter.rb" "$work/layout.ir" || { echo "FAIL: FlatPrefilter"; exit 1; }
+NFCXX_IR_FLAT_PREFILTER=0 "${flat[@]}" --prune-unused "$work/layout.ir" | cmp -s - "$work/4.got" ||
+  { echo "FAIL: NFCXX_IR_FLAT_PREFILTER=0 changes the output"; exit 1; }
 # the hand-written callees are inlined
 grep -q '"r.i[0-9]*"' "$work/1.a.got" && grep -q 'eh-resume-outer' "$work/1.a.got" && grep -q '"inl.done.i' "$work/1.a.got" ||
   { echo "FAIL: inline.ir was not inlined"; exit 1; }

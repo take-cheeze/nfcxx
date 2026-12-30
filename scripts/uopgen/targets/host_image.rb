@@ -60,7 +60,7 @@ module UopGen
     # Of rows, in place of expr: stack, Stages one above the other, or [part, its row] for each row in at; beside, Stages next to each other; pack, the Expr of
     # each colour of [1, H, W, C]; fir, a Fir. All of them have w numbers in a row
     class Stage
-      attr_accessor :id, :kind, :expr, :src, :h, :w, :lo, :hi, :full, :ring, :out, :stack, :at, :beside, :pack, :fir, :wide, :flat, :before
+      attr_accessor :id, :kind, :expr, :src, :h, :w, :lo, :hi, :full, :ring, :out, :stack, :at, :beside, :pack, :fir, :wide, :flat, :before, :table
 
       def initialize(id, kind, h, w, expr: nil, src: nil, stack: nil, beside: nil, pack: nil, fir: nil, lo: 0, hi: 255)
         @id, @kind, @h, @w, @expr, @src, @stack, @beside, @pack, @fir = id, kind, h, w, expr, src, stack, beside, pack, fir
@@ -906,6 +906,45 @@ module UopGen
         Value.new(v.shape, whole(sums))
       end
 
+      # The one ONNX Scan that there is (vision_ints.recur): along the rows (axis 3) or down the columns (2), r = x at the first
+      # place, then r = x + table[(r before - x + 65536) / 16], x and r in 0 to 65535. The state is -1 before the first place
+      def on_Scan(n)
+        start = list(n.inputs[0])
+        v = value(n.inputs[1])
+        body = n["body"]
+        axis = n["scan_input_axes"]&.first
+        ok = [2, 3].include?(axis) && n["scan_output_axes"] == [axis] && n["num_scan_inputs"] == 1 && n.inputs.size == 2 &&
+             body.nodes.map(&:op_type) == %w[Less Sub Add Div Gather Add Where Identity] && recurrence?(body) &&
+             start.all?(-1) && v.shape.size == 4 && plane?(v.shape) && !v.long && image(v) && !v.flat &&
+             !HostImage.float?(v.expr)
+        raise Error, "Scan of another kind" unless ok
+
+        table = body.initializers.values.find { |t| t.dims == [8192] }.data.unpack("l<*")
+        lo, hi = v.expr.lo + table.min, v.expr.hi + table.max
+        lo, hi = [lo, 0].max, [hi, 65_535].min
+        raise Error, "a recursion outside of 0 to 65535" unless v.expr.lo >= 0 && v.expr.hi <= 65_535
+
+        h, w = v.shape[2, 2]
+        l = v.expr.op == :load && v.expr.arg
+        s = l && [l.stage.h, l.stage.w] == [h, w] && l.rows == (0...h).to_a && l.cols == (0...w).to_a ? l.stage : rows_of(v.expr, h, w)
+        s.full = true
+        made = add(axis == 3 ? :recur_along : :recur_down, h, w, src: s, lo: lo, hi: hi)
+        made.table = table
+        [nil, Value.new(v.shape, whole(made))]
+      end
+
+      # the names of the body's nodes: state, x -> the new state, twice
+      def recurrence?(body)
+        state, x = body.inputs.map(&:name)
+        less, sub, add, div, gather, sum, where, same = body.nodes
+        of = ->(name) { (t = body.initializers[name]) && t.dtype == OM::INT32 && t.data.unpack("l<*") }
+        state && x && less.inputs[0] == state && of.(less.inputs[1]) == [0] && sub.inputs == [state, x] &&
+          add.inputs[0] == sub.outputs[0] && of.(add.inputs[1]) == [65_536] && div.inputs[0] == add.outputs[0] && of.(div.inputs[1]) == [16] &&
+          gather.inputs[1] == div.outputs[0] && of.(gather.inputs[0])&.size == 8192 && sum.inputs == [x, gather.outputs[0]] &&
+          where.inputs == [less.outputs[0], x, sum.outputs[0]] && same.inputs == where.outputs &&
+          body.outputs.map(&:name) == [where.outputs[0], same.outputs[0]]
+      end
+
       # the type of the result must hold it, or the operator wraps
       def int32(v)
         n = v.long ? 63 : 31
@@ -1548,8 +1587,12 @@ module UopGen
               [loads.each_index.map { |i| "p#{of[i]}[#{at(cols[i], a, slope[i], x)}]" } + coefs.each_with_index.map { |c, i| c.axis == 2 ? "k#{i}" : "x#{i}[#{k}]" } +
                  ats.map { |g| "a#{g.id}" }, s.pack ? "#{exprs.size} * (#{x})" : x]
             end
-            apart = !pairs && (split(s, id, exprs, loads, coefs, ats, params, a, b, &args) || looked(s, id, exprs, loads, coefs, ats, params, a, b, &args) || mixed(s, id, exprs, loads, coefs, ats, params, a, b, &args))
-            body << (apart ? "#ifdef __EDG__\n#{apart}\n#else\n#{loop}\n#endif" : loop)
+            apart = !pairs && split(s, id, exprs, loads, coefs, ats, params, a, b, &args)
+            tables = !pairs && !apart && looked(s, id, exprs, loads, coefs, ats, params, a, b, &args)
+            apart ||= tables || (!pairs && mixed(s, id, exprs, loads, coefs, ats, params, a, b, &args))
+            # (with AVX2, nfcc makes gathers of the reads of tables in one loop, as gcc does)
+            when_apart = tables ? "#if defined(__EDG__) && !defined(IMAGE_TAKE)" : "#ifdef __EDG__"
+            body << (apart ? "#{when_apart}\n#{apart}\n#else\n#{loop}\n#endif" : loop)
           end
         end
         @c.insert(top, *@helpers.shift(@helpers.size)) if @helpers
@@ -2008,7 +2051,7 @@ module UopGen
         when :trunc
           wide = e.lo < -2**31 || e.hi >= 2**31
           from = e.args[0] # (in range: lo and hi are those of the float; image_held_* says so to the compiler)
-          "((#{wide ? "int64_t" : "int32_t"})#{wide || !HostImage.float?(from) ? a[0] : "image_held_#{from.wide ? "double" : "float"}(#{a[0]})"})"
+          "((#{wide ? "int64_t" : "int32_t"})#{wide || !HostImage.float?(from) || clamped?(from) ? a[0] : "image_held_#{from.wide ? "double" : "float"}(#{a[0]})"})"
         when :fsqrt, :ffloor, :fround then "__builtin_#{{ fsqrt: "sqrt", ffloor: "floor", fround: "rint" }[e.op]}#{"f" unless e.wide}(#{a[0]})"
         when :fmin, :fmax # (the builtin where one is a constant: nfcc makes an instruction of that one, and a call of the others)
           e.args.any? { |x| x.op == :const } ? "__builtin_#{e.op}#{"f" unless e.wide}(#{a.join(", ")})" : "image_#{e.op.to_s[1..]}_#{e.wide ? "double" : "float"}(#{a.join(", ")})"
@@ -2022,12 +2065,19 @@ module UopGen
           elsif (n % 4).zero? then "image_at(a#{e.arg.id}, #{a[0]})"
           else "image_near(a#{e.arg.id}, #{a[0]}, #{n - 4})"
           end
-        when :table then "#{@luts[e.arg]}[#{a[0]}]"
+        when :table then "IMAGE_LUT(#{@luts[e.arg]})[#{a[0]}]" # (PRELUDE)
         when :mulh then "((int16_t)(((int32_t)(int16_t)#{a[0]} * (int16_t)#{a[1]}) >> 16))"
         when :sel then chosen(e, a)
         when :high then "((uint16_t)(((uint32_t)(uint16_t)#{a[0]} * #{e.arg}u) >> 16))"
         else "((#{t})(#{%w[int32_t int64_t].include?(t) ? a.map { |x| "(#{t})#{x}" }.join(" #{SIGN[e.op]} ") : a.join(" #{SIGN[e.op]} ")}))"
         end
+      end
+
+      # Is E a clamp by numbers of int32_t's range, min(max(x, low), high)? nfcc sees the range of that itself: held again it is
+      # two instructions more in each lane
+      def clamped?(e)
+        bound = ->(x) { x.args.any? { |y| y.op == :const && y.lo.to_f.between?(-2.0**31, 2.0**30) } }
+        e.op == :fmin && bound.(e) && e.args.any? { |y| y.op == :fmax && bound.(y) }
       end
 
       # gcc makes branches of a choice in a choice, and then no vectors. So the outer one is made with bits
@@ -2062,6 +2112,11 @@ module UopGen
             group.each { |s| down(s) }
           elsif group[0].kind == :counts
             group.each { |s| counts(s) }
+          elsif group[0].kind == :recur_along
+            @c << "  const int from = (int)((int64_t)#{h} * t / n), to = (int)((int64_t)#{h} * (t + 1) / n);"
+            group.each { |s| recur_along(s) }
+          elsif group[0].kind == :recur_down
+            group.each { |s| recur_down(s) }
           else
             @c << if (k = Plan.starts(h)) == 1 then "  const int from = (int)((int64_t)#{h} * t / n), to = (int)((int64_t)#{h} * (t + 1) / n);"
                   else "  const int from = (int)((int64_t)#{h} * t / n) / #{k} * #{k}, to = t + 1 < n ? (int)((int64_t)#{h} * (t + 1) / n) / #{k} * #{k} : #{h};"
@@ -2105,6 +2160,38 @@ module UopGen
         @c << "  }"
       end
 
+      def recur_table(s) = "  static const int16_t table#{s.id}[8192] = { #{s.table.join(",")} };"
+
+      # each row on its own, a pixel from the one before it
+      def recur_along(s)
+        @c << recur_table(s)
+        @c << "  for (int y = from; y < to; y++) {"
+        @c << "    const #{s.src.type} *restrict q = #{row(s.src, "y")};"
+        @c << "    #{s.type} *restrict d = #{row(s, "y")};"
+        @c << "    int32_t a = q[0];"
+        @c << "    d[0] = a;"
+        @c << "    for (int x = 1; x < #{s.w}; x++) { const int32_t v = q[x]; a = v + table#{s.id}[(a - v + 65536) >> 4]; d[x] = a; }"
+        @c << "  }"
+      end
+
+      # a row from the one above it, the columns divided among the threads
+      def recur_down(s)
+        blocks = (s.w + 15) / 16
+        @c << "  {"
+        @c << recur_table(s)
+        @c << "    const int from = (int)((int64_t)#{blocks} * t / n) * 16, end = (int)((int64_t)#{blocks} * (t + 1) / n) * 16, to = end < #{s.w} ? end : #{s.w};"
+        @c << "    #{s.type} *restrict d = #{row(s, "0")};"
+        @c << "    const #{s.src.type} *restrict s = #{row(s.src, "0")};"
+        @c << "    for (int x = from; x < to; x++) d[x] = s[x];"
+        @c << "    for (int y = 1; y < #{s.h}; y++) {"
+        @c << "      #{s.type} *restrict e = #{row(s, "y")};"
+        @c << "      const #{s.type} *restrict p = #{row(s, "y - 1")};"
+        @c << "      const #{s.src.type} *restrict q = #{row(s.src, "y")};"
+        @c << "      for (int x = from; x < to; x++) { const int32_t v = q[x]; e[x] = v + table#{s.id}[((int32_t)p[x] - v + 65536) >> 4]; }"
+        @c << "    }"
+        @c << "  }"
+      end
+
       # how often each number is in the plane src: one thread, as each adds to any of them
       def counts(s)
         @c << "  if (t == 0) {"
@@ -2141,6 +2228,14 @@ module UopGen
       // themselves, are far faster (a 5x5 box blur was 200 times). So the intrinsics below are left out for them
       #if defined(__EDG__) && defined(__x86_64__) && defined(__AVX2__) && !defined(NFCXX_NO_GATHER)
       #define IMAGE_TAKE 1 // the byte reads at computed places are gathers (below)
+      #endif
+      // A table that is read at computed places. nfcc tests a subscript of an array against its length, and such a test keeps
+      // a loop from being a vector loop, so for it the read is through a pointer (the places are within the table, as the
+      // graph says). Not for gcc, whose loops of such reads were half as fast
+      #ifdef __EDG__
+      #define IMAGE_LUT(t) ((t) + 0)
+      #else
+      #define IMAGE_LUT(t) t
       #endif
       // the loops that resample a row are in asm for them: their instructions (permutations of bytes, vpmaddwd) are none that
       // the vectorizer makes. The value: the bits of a register

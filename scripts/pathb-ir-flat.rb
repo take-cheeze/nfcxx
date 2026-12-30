@@ -489,6 +489,190 @@ def flat_external_root?(f)
   !local
 end
 
+# Before the module is read: the text of the definitions that --prune-unused would drop is left out, so that it is not made
+# atoms and forms first (a unit of <regex> or of a compile-time library is a few used functions among thousands of inline ones:
+# reading them was most of this script's time). It works on the text as the front end lays it out (be/nfcxx_ir.c: a form of the
+# module starts a line, what is in it is on that line or on indented ones) and keeps at least what FlatPrune keeps, which
+# runs after it as before: a name counts as used wherever a kept form has it in quotes, a definition is a root unless its
+# own children say `(static)` or `(weak)` and nothing in it says constructor, destructor, thread, used or a weak
+# attribute, and what an x87 thunk names stays. Any other layout (a hand-written file, the one-line forms of
+# pathb-ir-opt.rb where a definition's linkage is not found) is read whole. NFCXX_IR_FLAT_PREFILTER=0 turns it off.
+class FlatPrefilter
+  # The text with the unused definitions left out, or nil when all of it is to be read.
+  def run(whole)
+    text = whole.b   # (bytes: a name may be in any encoding, and the places are bytes)
+    n = text.bytesize
+    starts = []
+    i = 0
+    while i < n
+      b = text.getbyte(i)
+      if b == 40
+        starts << i
+      elsif b != 32 && b != 10 && b != 9 && b != 13
+        return nil   # something else starts a line: not the layout this knows
+      end
+      nl = text.index("\n", i)
+      break if nil == nl
+
+      i = nl + 1
+    end
+    return nil if starts.length < 2
+    return nil unless text.byteslice(0, starts[0]).strip.empty?
+
+    count = starts.length
+    starts << n
+    name = []       # of the chunk k: the name it defines, or nil (it stays)
+    root = []
+    defs = {}       # a name -> the chunks that define it
+    queue = []
+    k = 0
+    while k < count
+      c = text.byteslice(starts[k], starts[k + 1] - starts[k])
+      if c.count("(") != c.count(")") || c.count("\"") % 2 != 0 || c.include?("\\")
+        inside = strings(c)
+        return nil if nil == inside
+
+        depth = c.count("(") - c.count(")")
+        inside.each { |x| depth -= x.count("(") - x.count(")") }
+        return nil if depth != 0
+      end
+      kind = c.start_with?("(function \"") ? 1 : (c.start_with?("(global \"") ? 2 : (c.start_with?("(data \"") ? 3 : 0))
+      nm = kind == 0 ? nil : defined_name(c, kind == 1 ? 11 : (kind == 2 ? 9 : 7))
+      if nil == nm
+        inside = strings(c)
+        return nil if nil == inside
+
+        inside.each { |x| queue << x }
+        inside.each { |x| queue << "__nfcxx_ldr_" + x } if c.start_with?("(x87-thunk ")
+      else
+        name[k] = nm
+        (defs[nm] ||= []) << k
+        if kind != 3 && !local?(c)
+          root[k] = true
+          queue << nm
+        end
+      end
+      k += 1
+    end
+    # (vtable_root? of FlatPrune, with the functions that are roots here)
+    prefixes = []
+    k = 0
+    while k < count
+      prefixes << name[k] if root[k] && text.getbyte(starts[k] + 1) == 102   # (function
+      k += 1
+    end
+    defs.each_key do |nm|
+      next unless nm.start_with?("_ZTV") && !nm.start_with?("_ZTVZ")
+
+      inner = nm.byteslice(4, nm.bytesize - 4)
+      inner = inner.byteslice(1, inner.bytesize - 2) if inner.start_with?("N") && inner.end_with?("E")
+      a = "_ZN" + inner
+      b = "_ZNK" + inner
+      queue << nm if prefixes.any? { |fn| fn.start_with?(a) || fn.start_with?(b) }
+    end
+    seen = {}
+    keep = []
+    until queue.empty?
+      nm = queue.pop
+      next if seen[nm]
+
+      seen[nm] = true
+      of = defs[nm]
+      next if nil == of
+
+      of.each do |d|
+        next if keep[d]
+
+        keep[d] = true
+        inside = strings(text.byteslice(starts[d], starts[d + 1] - starts[d]))
+        return nil if nil == inside
+
+        inside.each { |x| queue << x unless seen[x] }
+      end
+    end
+    out = whole.byteslice(0, 0)
+    dropped = 0
+    k = 0
+    while k < count
+      if nil == name[k] || keep[k]
+        out << whole.byteslice(starts[k], starts[k + 1] - starts[k])
+      else
+        dropped += 1
+      end
+      k += 1
+    end
+    dropped == 0 ? nil : out
+  end
+
+  # What is in quotes in c, each without its quotes (the names: "x", $"x", &"x", @"x"), or nil when a quote is not closed.
+  def strings(c)
+    out = []
+    p = c.index("\"")
+    until nil == p
+      q = p + 1
+      while true
+        q = c.index("\"", q)
+        return nil if nil == q
+
+        back = q - 1
+        back -= 1 while back > p && c.getbyte(back) == 92
+        break if (q - 1 - back) % 2 == 0
+
+        q += 1
+      end
+      out << c.byteslice(p + 1, q - p - 1)
+      p = c.index("\"", q + 1)
+    end
+    out
+  end
+
+  # The name that the definition c gives, which starts at at; nil unless it is a plain one that a space or the line's end follows
+  # and the chunk is the one form (it ends where its last parenthesis closes).
+  def defined_name(c, at)
+    q = c.index("\"", at)
+    return nil if nil == q || q == at
+
+    nm = c.byteslice(at, q - at)
+    return nil if nm.include?("\\")
+
+    after = c.getbyte(q + 1)
+    return nil unless after == 32 || after == 10
+    return nil unless c.rstrip.end_with?(")")
+
+    nm
+  end
+
+  # Whether flat_external_root? says no to the definition c: one of its own children is (static ...) or (weak), and nothing in it
+  # is one of the heads that make a root whatever else it says.
+  def local?(c)
+    return false if c.include?("(constructor") || c.include?("(destructor") || c.include?("(thread") || c.include?("(used") ||
+                    c.include?("(weak ")
+
+    ["(static)", "(static ", "(weak)"].each do |mark|
+      at = c.index(mark)
+      tries = 0
+      until nil == at || tries == 4
+        return true if depth_at(c, at) == 1
+
+        tries += 1
+        at = c.index(mark, at + 1)
+      end
+    end
+    false
+  end
+
+  # How many forms are open in c before the byte at stop, or -1 when that is inside quotes.
+  def depth_at(c, stop)
+    head = c.byteslice(0, stop)
+    inside = strings(head)
+    return -1 if nil == inside
+
+    depth = head.count("(") - head.count(")")
+    inside.each { |x| depth -= x.count("(") - x.count(")") }
+    depth
+  end
+end
+
 # --prune-unused (prune_pass of pathb-ir-opt.rb with UNUSED_ROOTS): the functions, globals and data that a definition of external
 # linkage reaches by name.
 class FlatPrune
@@ -3907,6 +4091,10 @@ def flat_main(argv)
     end
     raise FlatUnsupported, "a device module" if inline && !prune && text.include?("__nfcxx_sycl_entry_")
 
+    if prune && ENV["NFCXX_IR_FLAT_PREFILTER"] != "0"
+      used = FlatPrefilter.new.run(text)
+      text = used unless nil == used
+    end
     forms = ir.read_lanes(text, split.jobs).forms
     text = nil
     # the order of pathb-ir-opt.rb's main, which says why

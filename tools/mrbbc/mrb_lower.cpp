@@ -1338,10 +1338,20 @@ int gc_frame_words(bool tail = true) { return g_gc_split && !tail ? gc_header_wo
 // Whether a function's body (root_frame's output) uses the record's tail: a heap frame keeps its owner there, an open frame its
 // closures, a rescue its errors.
 bool frame_needs_tail(const std::string &body) {
-  for (const char *call : {"mrbbc_gc_enter_heap", "mrbbc_gc_enter_block", "mrbbc_error_roots", "mrbbc_gc_tail", "mrbbc_gc_leave_open"}) {
-    if (body.find(call) != std::string::npos) return true;
+  // the names are mrbbc_gc_enter_heap, mrbbc_gc_enter_block, mrbbc_gc_tail, mrbbc_gc_leave_open and mrbbc_error_roots: the
+  // body is searched twice, for the four names' common start and for the fifth, and not once for each (a search that skips
+  // by the last character's place in the name, where find stops at every 'm' of a body that calls mrbbc_ functions on each line)
+  static const std::string_view gc = "mrbbc_gc_", roots = "mrbbc_error_roots";
+  static const std::boyer_moore_horspool_searcher<const char *> find_gc(gc.data(), gc.data() + gc.size()),
+      find_roots(roots.data(), roots.data() + roots.size());
+  const char *const end = body.data() + body.size();
+  for (const char *at = body.data(); (at = std::search(at, end, find_gc)) != end; ++at) {
+    const std::string_view rest(at + gc.size(), static_cast<std::size_t>(end - at) - gc.size());
+    for (const std::string_view name : {std::string_view("enter_heap"), std::string_view("enter_block"), std::string_view("tail"), std::string_view("leave_open")}) {
+      if (rest.compare(0, name.size(), name) == 0) return true;
+    }
   }
-  return false;
+  return std::search(body.data(), end, find_roots) != end;
 }
 std::string gc_frame_slot(std::size_t frame_bytes = 0, bool tail = true) {
   if (frame_bytes != 0) {
@@ -1460,6 +1470,9 @@ std::string i64ty() { return g_pointer_bytes == 8 ? "long" : "long_long"; }
 std::string wty() { return g_value_bytes == 4 ? "int" : i64ty(); }
 long long small_max() { return (1LL << (g_value_bytes * 8 - 2)) - 1; }
 long long small_min() { return -(1LL << (g_value_bytes * 8 - 2)); }
+// The word of a small Integer, (v << 1) | 1: shifted as unsigned (the shift of a negative value is undefined before C++20,
+// and the sanitizer's shift check reports it)
+long long small_word(long long v) { return static_cast<long long>((static_cast<unsigned long long>(v) << 1) | 1); }
 // The word of nil, false and true.
 long long word_of_tag(int tag) { return tag == kTagFalse ? 0 : tag == kTagNil ? 4 : 20; }
 std::string wconst(long long v) { return "(const " + wty() + " " + num(v) + ")"; }
@@ -6695,9 +6708,9 @@ bool attr_value_dead(const mrb::Irep *root, const mrb::Irep &irep, const std::ve
 // The method bodies --prune-uncalled leaves out (PRUNE_UNCALLED), or none, with the reason on stderr, when that is unsound.
 std::set<const mrb::Irep *> prune_uncalled_bodies(const mrb::Module &module, const LowerOptions &options) {
   prune::Scan scan;
-  scan.root = &module.root;
-  scan.walk(module.root);
-  scan.scan(module.root);
+  scan.root = &module.root();
+  scan.walk(module.root());
+  scan.scan(module.root());
   std::set<std::string> live(prune::implicit_call_names().begin(), prune::implicit_call_names().end());
   live.insert(options.native_methods.begin(), options.native_methods.end());
   live.insert(options.keep_names.begin(), options.keep_names.end());
@@ -6708,7 +6721,7 @@ std::set<const mrb::Irep *> prune_uncalled_bodies(const mrb::Module &module, con
   }
   std::set<const mrb::Irep *> reached;
   std::map<std::string, std::vector<const mrb::Irep *>> waiting;  // a name not live yet -> the bodies its defs give
-  std::vector<const mrb::Irep *> work{&module.root};
+  std::vector<const mrb::Irep *> work{&module.root()};
   std::function<void(const std::string &)> name_live = [&](const std::string &name) {
     if (!live.insert(name).second) return;
     // (a super or an alias of a core method reaches its __super__ method, core_super_aliases)
@@ -6768,7 +6781,7 @@ void setup_gems(Shared &sh, const mrb::Module &module, const LowerOptions &optio
     sh.program_syms.insert(irep.syms.begin(), irep.syms.end());
     for (const auto &child : irep.reps) walk(child);
   };
-  walk(module.root);
+  walk(module.root());
 }
 
 }  // namespace
@@ -6825,7 +6838,7 @@ std::vector<std::string> unused_gems(const mrb::Module &module, const LowerOptio
     }
     for (const auto &child : irep.reps) walk(child);
   };
-  walk(module.root);
+  walk(module.root());
   std::vector<std::string> out;
   if (options.module_mode) {
     if (why != nullptr) *why = "an open-world module (--module): the other modules may name any gem's methods";
@@ -7007,8 +7020,8 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   if (g_module_mode) sh.native_names.insert("initialize");  // an earlier or later module's initialize is looked up too
   if (options.prune_uncalled) sh.pruned = prune_uncalled_bodies(module, options);
   setup_gems(sh, module, options);
-  sh.scope_bodies = !g_module_mode && names_anywhere(module.root, "remove_const");
-  collect(sh, module.root, Kind::Main, true, true, nullptr);
+  sh.scope_bodies = !g_module_mode && names_anywhere(module.root(), "remove_const");
+  collect(sh, module.root(), Kind::Main, true, true, nullptr);
   populate_block_ireps(sh);
   after_collect(sh);
   core_super_aliases(sh);
@@ -7017,16 +7030,16 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   hint_const_attr_names(sh);
   sh.static_mixins = options.static_mixins;
   mark("collect");
-  const_scope_prepare(sh, module.root);
+  const_scope_prepare(sh, module.root());
   mark("const_scope_prepare");
-  block_self_prepare(sh, module.root);
+  block_self_prepare(sh, module.root());
   mark("block_self_prepare");
-  if (options.direct_static_sends) direct_static_prepare(sh, module.root);
-  else shape_proof_prepare(module.root);
+  if (options.direct_static_sends) direct_static_prepare(sh, module.root());
+  else shape_proof_prepare(module.root());
   mark("direct_static_prepare");
-  type_class_prepare(sh, module.root);
+  type_class_prepare(sh, module.root());
   mark("type_class_prepare");
-  ivar_layout_prepare(sh, module.root);
+  ivar_layout_prepare(sh, module.root());
   mark("ivar_layout_prepare");
   std::vector<std::string> owner_rows;
   std::vector<std::string> *owner_out = owners != nullptr ? owners : (options.world_methods.empty() ? nullptr : &owner_rows);
@@ -7077,7 +7090,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
       out.push_back(fname + ": stopped: " + e.what());
     }
   };
-  scan(module.root, "mrb_irep_0", Kind::Main);
+  scan(module.root(), "mrb_irep_0", Kind::Main);
   mark("scan_main");
   for (std::size_t m = 0; m < sh.methods.size(); ++m) {
     if (sh.methods[m] != nullptr && sh.pruned.count(sh.methods[m]) == 0)
@@ -7155,26 +7168,26 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   if (g_module_mode) sh.native_names.insert("initialize");
   if (options.prune_uncalled) sh.pruned = prune_uncalled_bodies(module, options);
   setup_gems(sh, module, options);
-  sh.scope_bodies = !g_module_mode && names_anywhere(module.root, "remove_const");
-  collect(sh, module.root, Kind::Main, true, true, nullptr);
+  sh.scope_bodies = !g_module_mode && names_anywhere(module.root(), "remove_const");
+  collect(sh, module.root(), Kind::Main, true, true, nullptr);
   after_collect(sh);
   core_super_aliases(sh);
   collect_define_methods(sh);
   prune_singleton_pairs(sh);
   hint_const_attr_names(sh);
   sh.static_mixins = options.static_mixins;
-  const_scope_prepare(sh, module.root);
-  block_self_prepare(sh, module.root);
-  if (options.direct_static_sends) direct_static_prepare(sh, module.root);
-  else shape_proof_prepare(module.root);
-  type_class_prepare(sh, module.root);
+  const_scope_prepare(sh, module.root());
+  block_self_prepare(sh, module.root());
+  if (options.direct_static_sends) direct_static_prepare(sh, module.root());
+  else shape_proof_prepare(module.root());
+  type_class_prepare(sh, module.root());
   g_binding = SendBinding{};
-  singleton_walk(module.root, "", false);
-  ivar_layout_prepare(sh, module.root);
+  singleton_walk(module.root(), "", false);
+  ivar_layout_prepare(sh, module.root());
   name_methods(sh);
-  if (options.call_facts) call_facts_prepare(sh, module.root);
-  class_pools_prepare(sh, module.root);
-  type_flow_prepare(sh, module.root, options);
+  if (options.call_facts) call_facts_prepare(sh, module.root());
+  class_pools_prepare(sh, module.root());
+  type_flow_prepare(sh, module.root(), options);
   bool no_complex = false;
   if (sh.gems != nullptr) {
     for (const std::string &h : sh.gems->hidden_classes()) no_complex = no_complex || h == "Complex";
@@ -7221,7 +7234,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
       walk(irep.reps[r], label + "/" + (mn == sh.method_names.end() ? std::to_string(r) : mn->second));
     }
   };
-  walk(module.root, "main");
+  walk(module.root(), "main");
   return out;
 }
 
@@ -8208,9 +8221,9 @@ bool irep_names(const mrb::Irep &irep, const std::string &name) {
 
 std::string lower_module(const mrb::Module &module, const std::string &source_name, const LowerOptions &given) {
   LowerOptions options = given;
-  g_utf8_strings = irep_names(module.root, "__utf8_strings");
+  g_utf8_strings = irep_names(module.root(), "__utf8_strings");
   g_big_endian = options.big_endian;
-  g_compact = !options.module_mode && (options.compact < 0 ? irep_count(module.root) >= kCompactIreps : options.compact != 0);
+  g_compact = !options.module_mode && (options.compact < 0 ? irep_count(module.root()) >= kCompactIreps : options.compact != 0);
   if (g_compact) {
     options.no_enter_inline = options.no_send_ic_inline = options.no_inline_calls = true;
     options.no_flt_inline = options.no_mul_inline = options.no_ivar_direct = true;
@@ -8279,7 +8292,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_const_rom = !options.no_const_rom;
   set_module_options(options);
   DecodeCacheGuard decode_cache_guard;
-  const mrb::Irep &root = module.root;
+  const mrb::Irep &root = module.root();
   Shared sh;
   sh.root = &root;
   load_world(sh, options);
@@ -8302,15 +8315,15 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   prune_singleton_pairs(sh);
   hint_const_attr_names(sh);
   sh.static_mixins = options.static_mixins;
-  const_scope_prepare(sh, module.root);
-  block_self_prepare(sh, module.root);
-  if (options.direct_static_sends) direct_static_prepare(sh, module.root);
-  else shape_proof_prepare(module.root);
-  type_class_prepare(sh, module.root);
+  const_scope_prepare(sh, module.root());
+  block_self_prepare(sh, module.root());
+  if (options.direct_static_sends) direct_static_prepare(sh, module.root());
+  else shape_proof_prepare(module.root());
+  type_class_prepare(sh, module.root());
   g_recv_guards = options.recv_guards;
   g_binding = SendBinding{};
-  singleton_walk(module.root, "", false);
-  ivar_layout_prepare(sh, module.root);
+  singleton_walk(module.root(), "", false);
+  ivar_layout_prepare(sh, module.root());
   name_methods(sh);
   if (g_source_positions) {
     for (const char *l : {"<main>", "<class>", "block"}) sh.bt_index.emplace(l, 0);
@@ -8321,9 +8334,9 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   recv_guards_prepare(sh, options.recv_guards_in);
   g_int_inline_all = options.int_inline_in.empty();
   g_int_inline = named_bodies(sh, options.int_inline_in);
-  if (options.call_facts) call_facts_prepare(sh, module.root);
-  class_pools_prepare(sh, module.root);
-  type_flow_prepare(sh, module.root, options);
+  if (options.call_facts) call_facts_prepare(sh, module.root());
+  class_pools_prepare(sh, module.root());
+  type_flow_prepare(sh, module.root(), options);
   if (options.trace_reflection) trace_reflection_sites(sh);
   esc_prepare(sh);
   stk_prepare(sh, root);
@@ -8687,8 +8700,8 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   if (!g_binding.native_cells.empty()) init_native_class_words(sh);
   // ObjectSpace.each_object: every object goes on the runtime's list from the start (mrbbc_list_all_objects)
   if (sh.functions.find("&\"mrbbc_each_object\"") != std::string::npos) list_all_objects(sh);
-  if (g_strip_symtab && g_no_sym_names) keep_listed_method_names(sh, module.root);
-  if (g_strip_symtab && g_no_sym_names) keep_runtime_names(sh, module.root);
+  if (g_strip_symtab && g_no_sym_names) keep_listed_method_names(sh, module.root());
+  if (g_strip_symtab && g_no_sym_names) keep_runtime_names(sh, module.root());
   if (!sh.sym_id_items.empty()) number_sym_ids(sh);
   sym_cells_fill(sh);
   if (!options.sym_map.empty()) {
@@ -8928,7 +8941,7 @@ void scope_singleton_constants(mrb::Irep &irep, unsigned &site) {
 
 void scope_object_singleton_constants(mrb::Module &module) {
   unsigned site = 0;
-  scope_singleton_constants(module.root, site);
+  scope_singleton_constants(module.root(), site);
 }
 
 namespace {
@@ -8996,15 +9009,15 @@ void keep_zsuper_blocks(mrb::Irep &irep) {
 }  // namespace
 
 void repair_super_blocks(mrb::Module &module) {
-  reserve_block_register(module.root);
-  keep_zsuper_blocks(module.root);
+  reserve_block_register(module.root());
+  keep_zsuper_blocks(module.root());
 }
 
 std::size_t kernel_calls_as_self_calls(mrb::Module &module) {
   std::set<std::string> defined;
   bool kernel_made = false;
-  kernel_scan(module.root, defined, kernel_made);
-  return kernel_made ? 0 : kernel_rewrite(module.root, defined);
+  kernel_scan(module.root(), defined, kernel_made);
+  return kernel_made ? 0 : kernel_rewrite(module.root(), defined);
 }
 
 }  // namespace mrbbc

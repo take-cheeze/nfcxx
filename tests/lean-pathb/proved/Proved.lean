@@ -387,6 +387,16 @@ theorem entry_emitted (hp : Helpers prim) (fuel : Nat) (h : 11 < fuel) :
 end
 end Fx
 
+/-! The same statements for the simplest functions (numbers and booleans in and out, no call), stated and proved
+by the command (`pathb_proved_theorem`, lean/LeanPathB/ProvedCmd.lean). -/
+pathb_proved_theorem Fx.twoIfs in Fx.prog as Fx.twoIfs_auto
+pathb_proved_theorem Fx.pick in Fx.prog as Fx.pick_auto
+pathb_proved_theorem Fx.band in Fx.prog as Fx.band_auto
+pathb_proved_theorem Fx.eqn in Fx.prog as Fx.eqn_auto
+pathb_proved_theorem Fx.isSmall in Fx.prog as Fx.isSmall_auto
+pathb_proved_theorem Fx.clampAdd in Fx.prog as Fx.clampAdd_auto
+pathb_proved_theorem Fx.poly in Fx.prog as Fx.poly_auto
+
 -- run.sh reads what follows.
 #print axioms PathBProved.compileProg_correct
 #print axioms Fx.entry_emitted
@@ -408,6 +418,13 @@ end Fx
 #print axioms Fx.atMost_emitted
 #print axioms Fx.greet_emitted
 #print axioms Fx.twoIfs_emitted
+#print axioms Fx.twoIfs_auto
+#print axioms Fx.pick_auto
+#print axioms Fx.band_auto
+#print axioms Fx.eqn_auto
+#print axioms Fx.isSmall_auto
+#print axioms Fx.clampAdd_auto
+#print axioms Fx.poly_auto
 #eval IO.println s!"entry {Fx.entry}"
 #eval Fx.prog.forM fun (i, f) => do
   match compileFun f with

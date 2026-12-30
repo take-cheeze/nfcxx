@@ -47,7 +47,8 @@ ROOT = File.expand_path("..", __dir__)
 KEY_ENV_LEFT_OUT = %w[NFCXX_CACHE_LOG NFCXX_CACHE_REMOTE NFCXX_TIME_LOG NFCXX_TRACE NFCXX_TRACE_OWNER NFCXX_TRACE_UNIT
                       NFCXX_TRACE_PENDING NFCXX_TMP_OWNED NFCXX_FALLBACK_MARKER NFCXX_OWNED_CUDATMP NFCXX_OWNED_TMP
                       NFCXX_OWNED_CTMP NFCXX_OWNED_PTMP NFCXX_OWNED_ECCP NFCXX_LOOP_STATUS NFCXX_LOOP_STATE
-                      NFCXX_BORROWCK_CACHE NFCXX_BORROWCK_JOBS].freeze
+                      NFCXX_BORROWCK_CACHE NFCXX_BORROWCK_JOBS
+                      NFCXX_BORROWCK_HEAP_CACHE].freeze
 # the handoff prefixes: the setup records the Ruby driver passes the body (NFCXX_SETUP_*), unset by the body when it reads them
 KEY_ENV_LEFT_OUT_PREFIXES = %w[NFCXX_SETUP_].freeze
 

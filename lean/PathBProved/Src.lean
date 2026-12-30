@@ -42,6 +42,19 @@ inductive LetVal where
   /-- A helper of the runtime on values: `a ++ b` on strings and lists, `a = b` on strings, `a ≤ b` on numbers and
   the like. What it computes is the parameter `prim`. -/
   | extern (name : String) (args : List Nat)
+  /-- A variable that is applied: the closure `f` on `args`; `none` is an erased argument. -/
+  | apply (f : Nat) (args : List (Option Nat))
+  /-- `instBEqOfDecidableEq _ inst a b` with `inst` a value: `a == b` through the instance. -/
+  | beqVia (inst a b : Nat)
+  /-- `Unit.unit`. -/
+  | unit
+  /-- `instDecidableNot a`: 1 when `a` is 0, else 0. -/
+  | isZero (a : Nat)
+  /-- `bne`: 1 minus the comparison `v` (0 or 1). `v` is not itself a `neg`. -/
+  | neg (v : LetVal)
+  /-- A function of the module on more arguments than it takes: the closure of it over the first `arity`, applied
+  to the rest. -/
+  | over (f arity : Nat) (caps rest : List (Option Nat))
   deriving Repr, Inhabited
 
 /-- A function body. The arms of a `cases` on an inductive type are a chain of `alt`s that ends in `altEnd` or
@@ -106,6 +119,10 @@ def Env.bindFields (e : Env) (v : Val) : List Nat → Nat → Option Env
     | some fv => Env.bindFields (e.set p (some fv)) v ps (j + 1)
     | none => none
 
+def LetVal.isNeg : LetVal → Bool
+  | .neg _ => true
+  | _ => false
+
 /-- The value bound by a `let`: `none` when it cannot be computed, `some none` when it binds nothing (an alias of a
 variable that holds nothing). -/
 def LetVal.eval (ext : Nat → List (Option Val) → Option Val) (prim : Prim) (e : Env) : LetVal → Option (Option Val)
@@ -153,6 +170,42 @@ def LetVal.eval (ext : Nat → List (Option Val) → Option Val) (prim : Prim) (
       | some v => some (some v)
       | none => none
     | none => none
+  | .apply f args =>
+    match e f, e.readArgs args with
+    | some fv, some vs =>
+      match Val.apply ext (vs.length + 1) fv vs with
+      | some v => some (some v)
+      | none => none
+    | _, _ => none
+  | .beqVia i a b =>
+    match e i, e a, e b with
+    | some iv, some x, some y =>
+      match Val.beqVia ext prim iv x y with
+      | some v => some (some v)
+      | none => none
+    | _, _, _ => none
+  | .unit => some (some (.nat 0))
+  | .isZero a =>
+    match e a with
+    | some x =>
+      match BinOp.eq.eval x (.nat 0) with
+      | some v => some (some v)
+      | none => none
+    | none => none
+  | .neg v =>
+    match LetVal.eval ext prim e v with
+    | some (some iv) =>
+      match BinOp.sub.eval (.nat 1) iv with
+      | some w => some (some w)
+      | none => none
+    | _ => none
+  | .over f arity caps rest =>
+    match e.readArgs caps, e.readArgs rest with
+    | some cvs, some rvs =>
+      match Val.apply ext (rvs.length + 1) (.clo f arity cvs) rvs with
+      | some v => some (some v)
+      | none => none
+    | _, _ => none
 
 /-- Bind `ps` to `vs`, one after the other. -/
 def Env.bindAll (e : Env) : List Nat → List Val → Env

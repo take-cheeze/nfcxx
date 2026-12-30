@@ -64,7 +64,7 @@ struct Sel {
   static MIns make(uint8_t op, uint8_t c, int32_t d = 0) {
     MIns i;
     i.op = op;
-    i.sz = c == L || c == D ? 8 : c == X ? 16 : c == Y ? 32 : 4;
+    i.sz = c == L || c == D ? 8 : c == X ? 16 : c == Y ? 32 : c == Z ? 64 : 4;
     i.fp = isfp(c);
     i.d = d;
     return i;

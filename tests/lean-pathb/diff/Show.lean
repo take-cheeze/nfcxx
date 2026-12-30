@@ -5,8 +5,12 @@ and compares what they print. The types are those whose values are the same mach
 Unit, Char, an enumeration, `none`, a non-negative Int), and the containers that hold them.
 
 `repr` is here too: the route lowers Lean's own `Std.Format` and its pretty printer, so the text, its escapes and the
-places where a line is broken at width 120 (or at the width given to `Format.pretty`) are compared as well. `repr` of
-a `Float` is not: the route refuses `UInt64.toFloat` at export.
+places where a line is broken at width 120 (or at the width given to `Format.pretty`) are compared as well. So is the
+text of a `Float` (`toString` and `repr`: Lean writes six digits after the point, `NaN`, `inf`), over the powers of two
+down to the smallest subnormal and up to the overflow, signed zeros, ties in the last digit and scrambled values.
+
+A function that is generic in its monad is run in `Id` (the caller builds `Id.instMonad` as a value for it), and
+`floats`, `floatPowers` and `floatScrambled` are IO actions that call themselves: each line must be written once.
 -/
 
 inductive Color where
@@ -127,6 +131,89 @@ inductive Tree where
   IO.println ((repr (pts n 4)).pretty 40)
   IO.println (Std.Format.pretty (repr (words 12)) 30)
 
+/-! `Float`: every value is made with operations that are exact in IEEE arithmetic, so the two sides hold the same
+bits and only the text is compared. -/
+
+structure Reading where
+  name : String
+  value : Float
+  spread : Option Float
+  deriving Repr
+
+@[noinline] def scale2 (x : Float) : Nat → Bool → Float
+  | 0, _ => x
+  | k + 1, up => scale2 (if up then x * Float.ofNat 2 else x / Float.ofNat 2) k up
+
+@[noinline] def showFloat (x : Float) : IO Unit := do
+  IO.println (toString x)
+  IO.println (repr x)
+  IO.println (repr (some x))
+  IO.println (repr [x, -x])
+  IO.println s!"{x} {reprPrec x 1024} {reprArg (-x)} {repr (Reading.mk "r" x (some (-x)))}"
+
+/-- `m * 2^k` and `m / 2^k` for every `k` below the count: past the overflow on one side, through the subnormals to
+zero on the other. An IO action that calls itself. -/
+@[noinline] def floatPowers (m : Nat) : Nat → IO Unit
+  | 0 => pure ()
+  | k + 1 => do
+    showFloat (scale2 (Float.ofNat m) k true)
+    showFloat (scale2 (Float.ofNat m) k false)
+    floatPowers m k
+
+/-- Scrambled 53-bit numbers at scrambled exponents, decimal fractions, and ties in the sixth digit (`j / 128` and
+odd `j / 2000000` are halfway between two texts as often as not). -/
+@[noinline] def floatScrambled (s : Nat) : Nat → IO Unit
+  | 0 => pure ()
+  | k + 1 => do
+    let s := (s * 1103515245 + 12345) % 2147483648
+    let t := (s * 1103515245 + 12345) % 2147483648
+    let m := (s * 4194304 + t) % 9007199254740992
+    showFloat (scale2 (Float.ofNat m) (t % 1100) (s / 4096 % 2 == 0))
+    showFloat (Float.ofNat (m % 100000000) / Float.ofNat 1000000)
+    showFloat (Float.ofNat (m % 1000) / Float.ofNat 128)
+    showFloat (Float.ofNat (2 * (m % 100000) + 1) / Float.ofNat 2000000)
+    floatScrambled t k
+
+@[noinline] def floats (n : Nat) : IO Unit := do
+  let z := Float.ofNat 0
+  let one := Float.ofNat 1
+  showFloat z
+  showFloat (-z)
+  showFloat (one / z)
+  showFloat (-one / z)
+  showFloat (z / z)
+  showFloat (-(z / z))
+  showFloat (Float.ofNat n / Float.ofNat 7)
+  showFloat (2.5 : Float)
+  showFloat (-1234.5e3 : Float)
+  floatPowers 1 1100
+  floatPowers 3 40
+  floatPowers 12345678901 1100
+  floatScrambled n 60
+  IO.println (repr [Reading.mk "a" (Float.ofNat n / Float.ofNat 3) none, Reading.mk "b" (-one) (some z)])
+
+/-! A function that is generic in its monad, run in `Id`: it reads the `Monad` dictionary it is handed (`bind`, `pure`,
+`<$>`, `<*>`, `<*`, `*>`), and one caller takes `pure` out of the dictionary itself. `@[nospecialize]` keeps the
+compiler from making a copy for `Id`, which would need no dictionary. -/
+
+@[noinline, nospecialize] def genStep {m : Type → Type} [Monad m] (f : Nat → m Nat) (k : Nat) : m Nat := do
+  let a ← f k
+  let b ← (· * 3) <$> f (a + 1)
+  let c ← (fun x y => x * 5 + y) <$> f b <*> f (b + 2)
+  let d ← f c <* f 1
+  let e ← f 2 *> f d
+  pure (a + b + c + d + e)
+
+@[noinline, nospecialize] def genLoop {m : Type → Type} [Monad m] (f : Nat → m Nat) : Nat → Nat → m Nat
+  | 0, acc => pure acc
+  | n + 1, acc => do
+    let v ← genStep f n
+    genLoop f n ((acc * 31 + v) % 1000003)
+
+@[noinline] def inId (n : Nat) : Nat := Id.run (genLoop (fun x => (x * 2 + n : Nat)) 6 n)
+
+@[noinline] def inIdPure (n : Nat) : Nat := Id.run (genLoop (fun x => pure (x * 7 + n % 5)) 5 1)
+
 /-- Printing through an instance the function is handed. -/
 @[noinline] def shout {α : Type} [ToString α] (x : α) : IO Unit := IO.println x
 
@@ -195,3 +282,8 @@ def main (args : List String) : IO Unit := do
   reprBasics n i
   reprDerived n i
   IO.println (repr (n + 1, [pick n], "in main"))
+  -- a generic monadic function in `Id`
+  IO.println (inId n)
+  IO.println (inIdPure n)
+  -- Float
+  floats n

@@ -12,7 +12,8 @@ void emit_send_ic(Ctx &c, const std::string &id, int finder, int miss, bool pub,
   Shared &sh = c.sh;
   sh.user_call_kw = true;
   const long meta = finder | (miss << 2) | (pub ? 16 : 0) | (mm << 5) | (k != 0 ? 128 : 0) | (static_cast<long>(n) << 8);
-  const std::string tail = " @\"" + symbol_data(sh, name) + "\" " + send_ic(sh) + "))";
+  const std::string ic = send_ic(sh);  // (before the name: EVAL_ORDER)
+  const std::string tail = " @\"" + symbol_data(sh, name) + "\" " + ic + "))";
   if (blk.empty() && k == 0 && ca.argv == ret) {
     c.line("(let " + id + " int (call int &\"mrbbc_send_ic\" (const long " + num(meta) + ") " + c.reg(0) + " " + ret + tail);
     return;
@@ -621,8 +622,10 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.line("(eval (call void &\"mrbbc_struct_new\" " + c.reg(a) + " " + c.reg(a) + "))");
     const auto &members = sh.struct_sites.at({&c.irep, in.pc});
     for (std::size_t m = 0; m < members.size(); ++m) {
-      c.line("(eval (call void &\"mrbbc_struct_member\" " + c.reg(a) + " " + sym_cstr(sh, std::get<0>(members[m])) + " " +
-             sym_cstr(sh, std::get<0>(members[m]) + "=") + " " + sym_cstr(sh, "@" + std::get<0>(members[m])) + " (const long " +
+      // (in this order: EVAL_ORDER)
+      const std::string iv = sym_cstr(sh, "@" + std::get<0>(members[m])), set = sym_cstr(sh, std::get<0>(members[m]) + "="),
+                        get = sym_cstr(sh, std::get<0>(members[m]));
+      c.line("(eval (call void &\"mrbbc_struct_member\" " + c.reg(a) + " " + get + " " + set + " " + iv + " (const long " +
              num(std::get<1>(members[m])) + ") (const long " + num(std::get<2>(members[m])) + ")))");
       c.line("(eval (call void &\"mrbbc_struct_pack\" " + c.reg(a) + " (const int " + num(pk->second[m]) + ")))");
     }
@@ -730,9 +733,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.core_first = false;
     c.no_recv_guard = guard;
     if (ok) return;
-    const std::string all = c.body.str();
-    c.body.str(all.substr(0, static_cast<std::size_t>(mark)));
-    c.body.seekp(0, std::ios::end);
+    c.body.cut(static_cast<std::size_t>(mark), false);
   }
   // (not at a send whose arguments another rule keeps out of their registers: a literal Array argument left virtual for
   // the callee, a stack site with arguments, a specialized site that may hold a Float unboxed. A site that asks a program
@@ -789,6 +790,61 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     throw Refused("refused: " + std::string(in.name) + " of method '" + name + "' " + why + " (pc " +
                   std::to_string(in.pc) + ")");
   };
+  // SPLAT_COUNTS: a builtin's call with a splat that no form below takes (`a.first(*n)`, `s.center(*args)`): the call of each
+  // count from none to four, chosen by the Array's length at run time. mrbbc_splat_spread puts the elements in R[a+1] and
+  // the registers after it, which are the call's own (the frame keeps kRegSlack past the irep's); a count whose form is
+  // refused, or one past four, is mrbbc_send_fail's NotImplementedError when it runs. False (the refusal stands) when no
+  // count has a form or the registers do not reach.
+  auto splat_counts = [&]() {
+    static int depth = 0;
+    const unsigned regs = c.regmap != nullptr ? static_cast<unsigned>(c.regmap->size()) : c.nregs;
+    if (depth != 0 || n != 15 || k != 0 || has_blk || g_module_mode || sh.defined.count(name) != 0 || !core_method_name(name) ||
+        a + 3 >= regs)
+      return false;
+    const std::string fail = "(eval (call void &\"mrbbc_send_fail\" " + c.reg(a) + " " + sym_cstr(sh, name) + " (const int 0)))";
+    if (c.vrest_x != 0 && a + 1 == c.vrest_x) {
+      // a rest parameter that is not made: R[a+1] is its count. This text does not take it through vrest_call_args, so
+      // the call is lowered again with the Array made (vrest_send_ok), and this is dropped
+      c.line(fail);
+      return true;
+    }
+    const unsigned most = std::min(4u, regs - (a + 3));
+    std::vector<std::string> forms(most + 1);
+    std::vector<bool> has(most + 1, false);
+    bool any = false;
+    IrText saved;
+    std::swap(c.body, saved);
+    ++depth;
+    for (unsigned i = 0; i <= most; ++i) {
+      c.body.take();
+      try {
+        lower_send(c, sh, in, name, a, i, 0, false, mode, sfx + "s" + std::to_string(i), false);
+        forms[i] = c.body.take();
+        // (a count outside the builtin's arity is its ArgumentError, which is a form, but alone it shows no builtin)
+        has[i] = true;
+        any = any || forms[i].find("mrbbc_arity_fail") == std::string::npos;
+      } catch (const Refused &) {
+        has[i] = false;
+      }
+    }
+    --depth;
+    std::swap(c.body, saved);
+    if (!any) return false;
+    const std::string cnt = c.fresh();
+    c.line("(let " + cnt + " long (call long &\"mrbbc_splat_spread\" " + c.reg(a + 1) + " (const long " + num(most) + ")))");
+    for (unsigned i = 0; i <= most; ++i) {
+      const std::string is = c.fresh();
+      c.line("(let " + is + " bool (eq long " + cnt + " (const long " + num(i) + ")))");
+      c.line("(if " + is + " (then");
+      if (has[i]) c.body << forms[i];
+      else c.line(fail);
+      c.line(") (else");
+    }
+    c.line(fail);
+    for (unsigned i = 0; i <= most; ++i) c.line("))");
+    emit_unwind_check(c);
+    return true;
+  };
   if (c.typed_pc == in.pc && mode == SendMode::kDirect && !has_blk) {
     if (c.typed_guard.empty()) {
       emit_typed_direct(c, in, a);
@@ -841,16 +897,24 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     g_direct_sites.insert({&c.irep, in.pc});
     return;
   }
-  if (plain_site && (ty_is_mod(c.send_fact) || ty_is_cls(c.send_fact))) {
+  const bool singleton_site = mode == SendMode::kDirect && k < 15 && n < 15 && c.vcall == nullptr && !stk_has_site(c) &&
+                              (c.spec_name != name || std::count(c.spec_tys.begin(), c.spec_tys.end(), kTyFlt) == 0) &&
+                              !c.no_recv_guard && (in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0 || in.op == mrb::OP_SENDB) &&
+                              (c.kind == Kind::Method || c.kind == Kind::Block || c.kind == Kind::Main) &&
+                              c.recv_pc != in.pc && !c.fret_meth && !c.fret_acc && ((!has_blk && k == 0) || !esc_has_site(c));
+  if (singleton_site && (ty_is_mod(c.send_fact) || ty_is_cls(c.send_fact))) {
     const bool is_class = ty_is_cls(c.send_fact);
     const std::size_t id = static_cast<std::size_t>(is_class ? (c.send_fact - kTyObj - 1) / 2 : c.send_fact - kTyModBase);
-    const int m = singleton_target(sh, g_fact_classes.at(id), name, n, is_class, c.kind == Kind::Main);
-    if (m >= 0) {
-      esc_send_hook(c, "", name, a, n, m);
-      const CallArgs ca = emit_call_args(c, "sgargv" + std::to_string(in.pc) + sfx, c.reg(a), a, n, 0, true);
-      const std::string blk = nil_block(c, "sgnil" + std::to_string(in.pc) + sfx);
+    const bool main_like = c.kind == Kind::Main || (c.kind == Kind::Block && sh.block_method.count(&c.irep) == 0);
+    const long arity_n = k == 0 ? static_cast<long>(n) : -1L;
+    const int m = singleton_target(sh, g_fact_classes.at(id), name, arity_n, is_class, main_like);
+    if (m >= 0 && method_takes_kw(sh, m, n, k)) {
+      if (!has_blk && k == 0) esc_send_hook(c, "", name, a, n, m);
+      const CallArgs ca = emit_call_args(c, "sgargv" + std::to_string(in.pc) + sfx, c.reg(a), a, n, k, !has_blk && k == 0);
+      const std::string blk = has_blk ? c.reg(block_reg(a, n, k)) : nil_block(c, "sgnil" + std::to_string(in.pc) + sfx);
       c.line(method_call(sh, m, ca.argv, c.reg(a) + " " + ca.argv + " " + blk + " " + ca.argc + " " + ca.kw));
-      if (!method_cannot_unwind(sh, m)) emit_unwind_check(c);
+      if (has_blk) emit_block_site(c, c.reg(a), in.pc + in.len);
+      else if (!method_cannot_unwind(sh, m)) emit_unwind_check(c);
       g_direct_sites.insert({&c.irep, in.pc});
       return;
     }
@@ -1291,8 +1355,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     if (site != sh.struct_sites.end() && (site->second.size() == n || site->second.size() + 1 == n)) {
       c.line("(eval (call void &\"mrbbc_struct_new\" " + c.reg(a) + " " + c.reg(a) + "))");
       for (const auto &m : site->second) {
-        c.line("(eval (call void &\"mrbbc_struct_member\" " + c.reg(a) + " " + sym_cstr(sh, std::get<0>(m)) + " " +
-               sym_cstr(sh, std::get<0>(m) + "=") + " " + sym_cstr(sh, "@" + std::get<0>(m)) + " (const long " +
+        // (in this order: EVAL_ORDER)
+        const std::string iv = sym_cstr(sh, "@" + std::get<0>(m)), set = sym_cstr(sh, std::get<0>(m) + "="), get = sym_cstr(sh, std::get<0>(m));
+        c.line("(eval (call void &\"mrbbc_struct_member\" " + c.reg(a) + " " + get + " " + set + " " + iv + " (const long " +
                num(std::get<1>(m)) + ") (const long " + num(std::get<2>(m)) + ")))");
       }
       struct_options();
@@ -1757,8 +1822,10 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
              std::getenv("MRBBC_LOWER_UNKNOWN_SENDS") == nullptr &&
              // a __core__ call of a form no builtin entry has (min(n) { }): the runtime's by name, or its NoMethodError
              // (nor of a core method that only the prelude has: its __super__ method, found at run time)
-             !g_in_core_call && name.rfind("__super__", 0) != 0 && core_super_name(sh, name).empty())
+             !g_in_core_call && name.rfind("__super__", 0) != 0 && core_super_name(sh, name).empty()) {
+      if (splat_counts()) return;
       refuse(has_blk ? "with a block is not lowered yet" : "is not lowered yet");
+    }
     dispatch = true;
   }
   // a builtin call of a name the program does not define never looks at the program's methods: no run-time accessor may
@@ -1771,8 +1838,10 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // (the child process calls take a splat's elements as their arguments, its keyword hash as their options)
   if (!dispatch && n == 15 && row == nullptr && send_more != kXUnshiftSplat && !splat_more && !is_new && !include_call && !proc_send &&
       core_more < 0 && !bind_call_n && !(core_extra == kCxRegexpUnion && n == 15) &&
-      !(mode == SendMode::kSelf && (name == "puts" || name == "print" || name == "warn")))
+      !(mode == SendMode::kSelf && (name == "puts" || name == "print" || name == "warn"))) {
+    if (splat_counts()) return;
     refuse("with a splat of arguments is not lowered yet");
+  }
   if (!dispatch && !is_new && n == 15 && k != 0 && !proc_send && !bind_call_n && !core_kw && core_more != kCmException) refuse("with a splat and keyword arguments is not lowered yet");
 
   const std::string pc = std::to_string(in.pc) + sfx;
@@ -1805,7 +1874,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
              symbol_data(sh, ocls) + "\"))");
       c.line("(let " + hit + " bool (ne int " + is_a + " (const int 0)))");
       c.line("(if " + hit + " (then");
-      c.line("  " + sret_ask(c, om, name) + method_call(sh, om, ca.argv, c.reg(a) + " " + ca.argv + " " + blk + " " + ca.argc + " " + ca.kw));
+      const std::string call = method_call(sh, om, ca.argv, c.reg(a) + " " + ca.argv + " " + blk + " " + ca.argc + " " + ca.kw);  // (before the ask: EVAL_ORDER)
+      c.line("  " + sret_ask(c, om, name) + call);
       c.line(") (else");
     }
     if (method_missing_forwards(sh, n)) method_missing_line(c, sh, name, c.reg(a), ca, blk, k);  // (NoMethodError without one)
@@ -1821,13 +1891,15 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     if (const int m = predicted_self_target(sh, c, name, n); m >= 0) {
       const bool linked = g_attr_link_pick;
       const std::string done = done_label(c), found = c.fresh(), hit = c.fresh();
-      emit_find_ic(c, found, c.reg(a), sym_ns_arg(sh, name), "(const long " + num(n) + ")", "(const long 0)", send_ic(sh));
+      const std::string ic = send_ic(sh), sym = sym_ns_arg(sh, name);  // (in this order: EVAL_ORDER)
+      emit_find_ic(c, found, c.reg(a), sym, "(const long " + num(n) + ")", "(const long 0)", ic);
       c.line("(let " + hit + " bool (eq int " + found + " (const int " + num(m) + ")))");
       c.line("(if " + hit + " (then");
       if (linked && g_attr_link_count) c.line("(eval (call void &\"mrbbc_attr_link_count\" (const int 1)))");
       const CallArgs ca = emit_call_args(c, "vargv" + pc, c.reg(a), a, n, 0, true);
       const std::string blk = nil_block(c, "vnil" + pc);
-      c.line(sret_ask(c, m, name) + method_call(sh, m, ca.argv, c.reg(a) + " " + ca.argv + " " + blk + " " + ca.argc + " " + ca.kw));
+      const std::string call = method_call(sh, m, ca.argv, c.reg(a) + " " + ca.argv + " " + blk + " " + ca.argc + " " + ca.kw);  // (before the ask: EVAL_ORDER)
+      c.line(sret_ask(c, m, name) + call);
       if (!method_cannot_unwind(sh, m)) emit_unwind_check(c);
       c.line("(goto " + done + ")");
       c.line("))");
@@ -1885,11 +1957,12 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       } else {
         // the finder (mrbbc_find_ic): 2 is mrbbc_find_any (send and self calls), 1 mrbbc_find_send
         // an explicit receiver's lookup also takes the caller's self (R0), which a protected method is checked against
+        const std::string ic = send_ic(sh), sym = sym_ns_arg(sh, name);  // (in this order: EVAL_ORDER)
         if (mode == SendMode::kSend || mode == SendMode::kSelf) {
-          emit_find_ic(c, id, c.reg(a), sym_ns_arg(sh, name), ca.argc, ca.kw, send_ic(sh));
+          emit_find_ic(c, id, c.reg(a), sym, ca.argc, ca.kw, ic);
         } else {
           c.line("(let " + id + " int (call int &\"" + sym_ns_fn("mrbbc_find_ic_self") + "\" " + c.reg(0) + " " + c.reg(a) +
-                 " " + sym_ns_arg(sh, name) + " " + ca.argc + " " + ca.kw + " " + send_ic(sh) + "))");
+                 " " + sym + " " + ca.argc + " " + ca.kw + " " + ic + "))");
         }
       }
       esc_send_hook(c, id, name, a, n);
@@ -1963,8 +2036,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       // Struct.new of the literal members: the class, then each member's reader and writer (mrbbc_struct_member)
       c.line("(eval (call void &\"mrbbc_struct_new\" " + c.reg(a) + " " + c.reg(a) + "))");
       for (const auto &m : site->second) {
-        c.line("(eval (call void &\"mrbbc_struct_member\" " + c.reg(a) + " " + sym_cstr(sh, std::get<0>(m)) + " " +
-               sym_cstr(sh, std::get<0>(m) + "=") + " " + sym_cstr(sh, "@" + std::get<0>(m)) + " (const long " +
+        // (in this order: EVAL_ORDER)
+        const std::string iv = sym_cstr(sh, "@" + std::get<0>(m)), set = sym_cstr(sh, std::get<0>(m) + "="), get = sym_cstr(sh, std::get<0>(m));
+        c.line("(eval (call void &\"mrbbc_struct_member\" " + c.reg(a) + " " + get + " " + set + " " + iv + " (const long " +
                num(std::get<1>(m)) + ") (const long " + num(std::get<2>(m)) + ")))");
       }
       struct_options();

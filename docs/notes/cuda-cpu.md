@@ -62,6 +62,13 @@ How the model of CUDA maps:
   instruction (the forms of x86's fused product and sum differ), so two builds may differ in a NaN's sign and nothing else.
 - **A product and a sum may be fused**, as nvcc does it; `NFCXX_CUDA_FMAD=0` rounds each (`-ffp-contract=off`). `-fno-math-errno` makes
   `fmaf` the processor's instruction: on Hexagon it was a call of the library, and a tenth of a kernel's time.
+- **Rounding without the library or doubles.** `floorf`, `ceilf`, `truncf` and `rintf` are a conversion to an integer and back
+  (below 2^23; from there a float is an integer): on a Hexagon V68 `floorf` was a call of 56 ns. A fused product and sum rounded
+  down (`__fmaf_rd`, which InstantGS's stochastic rounding uses) is the DSP's fused instruction with the status register's
+  rounding set to down for it, 10 ns; with doubles it was 28 ns. Elsewhere it is doubles. `cuda_fp8.h`'s e4m3 pair to halves is
+  a function of the header (`nfc_e4m3x2_h2`, which the device prelude calls on these targets) and not a packed product of
+  halves: 14 ns a pair on the DSP, 34 ns before. The results are the same bits (InstantGS's Gaussians after 8 steps on one
+  thread, both ways).
 - **A module is compiled a kernel a file** (`pathb-c-emit --parts`), `NFCXX_CPU_CC_JOBS` at a time (default 8): one file of a module
   with twelve large kernels took the Hexagon compiler more than 40 minutes.
 - **The checks of the IR** emit nothing. A division by zero and a shift by the width or more give a value and go on, as on a GPU; a
@@ -192,8 +199,31 @@ its 14 device files give 152 kernels, and none is refused.
   votes, matches and shuffles, 80 operations of the warp for a thread; by hand the 32 pairs of a warp are arrays and a vote is a
   loop, step for step the kernel's (the same bits after 8 steps, where 11,416 pairs change places; a wrong order shows at once).
 - `lib/cuda/cpu/native/cub.c` is not InstantGS's: the integer kernels of `lib/cuda/cub/device.cu` (the sums and scans of
-  `cub::DeviceScan`, `DeviceSelect::Flagged`, the passes of `DeviceRadixSort`) as loops over a tile. `tests/cuda/native/cub.cu`
+  `cub::DeviceScan`, `DeviceSelect::Flagged`, the passes of `DeviceRadixSort` on 4-byte keys, ascending or descending, with or without values) as loops over a tile. `tests/cuda/native/cub.cu`
   runs them compiled and by hand against the host.
+
+- `lib/cuda/cpu/native/instantgs_step.c` is the optimizer's step (`preprocessAndStepCUDA` of `rasterizer/backward_step.cu` with
+  `training/adam.cuh`, one to four views). A thread has a Gaussian: the gradients of its mean, scale, rotation, opacity and
+  colours from those of its projections, and an Adam step for each, with the moments kept in 8 bits and an exponent for every 32
+  Gaussians. The 32 are a warp and an exponent is a maximum over it, so a thread waits for its warp 72 times at the third
+  degree of the colours. By hand a warp's 32 Gaussians are arrays, a maximum is a loop, and every float operation is one of the
+  kernel's in the kernel's order. So the results are the compiled kernel's where products and sums are not fused
+  (`NFCXX_CUDA_FMAD=0` for both: the same bits after 27 steps on this processor, with the steps of two views, the third degree
+  and the pruning, and after 12 steps on one thread of the DSP); where they are fused, the two compilations fuse different pairs
+  and the results differ in the last place. The kernel tests its module's flag of too many pairs first: a kernel by hand finds a
+  module's variable by the end of its name (`nfc_launch_var`). The DSP runs the step 2.5 times as fast (4 threads: 4.9 s to
+  1.9 s for the 24 launches with four views), this processor too (one thread: 1.85 s to 0.74 s). On the DSP the sums of a
+  colour coefficient's gradient over the views are in the vector unit, 32 Gaussians a vector (products, sums and differences of
+  floats, which round as the processor's: the same bits again): 1.9 s to 1.77 s. The rest of the step does not go there with the
+  same results: fused products, square roots, reciprocals and the rounding down of the stochastic rounding have no vector form.
+
+- `lib/cuda/cpu/native/instantgs_project.c` is the projection (`preprocessCUDA` of `rasterizer/forward.cu` with
+  `rasterizer/tile_walk.cuh`, its four variants: with and without the keys of the tiles, for a batch of views and for one). A
+  thread projects a Gaussian for a view; most are off the image after a few operations, but every thread votes and shuffles a
+  dozen times with its warp for the words of the visible ones and for the places of the keys. By hand a block is three loops over
+  its 64 threads. The same bits as the compiled kernel with `NFCXX_CUDA_FMAD=0` (27 steps and the test renders' SSIM and PSNR to
+  every digit on this processor, 12 steps on one thread of the DSP), and 2.4 times as fast on the DSP (2.9 s to 1.2 s). The
+  kernel's argument is a struct that the host fills: in it a `float2` is aligned to 8 bytes and a `float4` to 16, as CUDA has them.
 
 What the DSP's time was after the renders, and what became of it (the 30 steps, 4 threads, kernels by hand as named):
 
@@ -208,6 +238,10 @@ What the DSP's time was after the renders, and what became of it (the 30 steps, 
 
 - With the tile ranges and CUB's integer kernels by hand as well (1.5 s of kernels that were mostly operations of a warp): 18.2 s
   in kernels and 19.4 s for the 30 steps.
+- With the rounding without the library (above) the optimizer's step went from 5.7 s to 4.9 s, and by hand to 1.9 s: 13.9 s in
+  kernels and 15.0 s for the 30 steps (SSIM 0.5639, PSNR 15.51). With the projection by hand too: 12.0 s in kernels and 13.4 s
+  for the 30 steps. What is left: the forward render's split tiles (1.9 s), the optimizer's step (2.0 s, mostly scalar code), the
+  nearest neighbours of the first step (`boxMeanDist`, 1.5 s), the gathers of a densification (1.2 s), the SSIM loss (1.1 s).
 - The run had 210 million operations of a warp (72 for each thread of the optimizer's step, 700 for each of the SSIM loss's).
   Those that are left are still about a quarter of the DSP's time; the rest of the optimizer's step is its own code, a thread after the other.
   On this processor, one thread, compiled kernels only: 19.0 s in kernels became 13.0 s, and the Gaussians after 8 steps are the
@@ -233,4 +267,6 @@ the operations on halves over values of every kind, built with the floats kept, 
 in software: the three print the same hash. `tests/cuda/cpu/warp.cu` checks the operations of a warp against the host's values for
 every thread: reductions over the warp, the same one again with other values, two groups of lanes at once, votes, lanes that
 leave while the rest go on, and a last warp of 16 lanes, on one thread and on four. `tests/cuda/cpu/half_round.c` checks `nfc_hr` and `nfc_hpk` against the conversions
-(every 251st float in the suite; `half_round 1` does all 2^32).
+(every 251st float in the suite; `half_round 1` does all 2^32). `tests/cuda/cpu/rounding.c` does the same for `floorf`, `ceilf`,
+`truncf` and `rintf` against the library (`rounding all`: every float), and `tests/cuda/cpu/rounding.cu` runs them, `__fmaf_rd`
+and the e4m3 pairs in a kernel against the host's (its `fmaf` in the mode that rounds down), on the DSP too.

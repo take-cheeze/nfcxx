@@ -226,6 +226,7 @@ static u32 command(u32 op, rd_t *r, wr_t *w, int threads) {
       const u32 n = rd32(r);
       if (m >= modules() || ki >= __start_nfc_modules[m]->nkernels || r->p + n > r->end) return AEE_EBADPARM;
       l.k = &__start_nfc_modules[m]->kernels[ki];
+      l.vars = __start_nfc_modules[m]->vars; l.nvars = __start_nfc_modules[m]->nvars; l.globals = __start_nfc_modules[m]->globals;
       if (n < l.k->args_size) return AEE_EBADPARM;
       static u8 args[4096] __attribute__((aligned(8)));
       if (n > sizeof args) return AEE_EBADPARM;

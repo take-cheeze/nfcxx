@@ -96,6 +96,9 @@ class Fn : public FnCtx {
   // Whether a call of callee stays a call because the callee is big and this function calls it more than once.
   bool keep_big_call(const Fn *callee) const;
   mutable std::map<const Fn *, bool> big_call_;  // keep_big_call's answers
+  // Whether callee inlines past the depth limit: a small function (--inline-small, g_inline_small).
+  bool small_callee(const Fn *callee) const;
+  mutable std::map<const Fn *, bool> small_call_;  // small_callee's answers
   // Whether x writes memory only through the function's own slots, directly or in the module functions it calls (to a
   // depth). body_writes_only_slots: the same for a whole function body.
   bool writes_only_slots(const Node &x, int depth) const;

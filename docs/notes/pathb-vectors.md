@@ -24,7 +24,9 @@ A vector is an N-byte memory object, like `long double`, `__int128` and `_Float1
 
 ## Operations: helpers compiled by GNU C++
 
-Every other operation is a call of a small helper, compiled by the host's GNU C++ (`c++`). This covers arithmetic,
+Every other operation is a call of a small helper, compiled by the host's GNU C++ (`c++`), or, when the IL is for
+another machine's Linux (`PATHB_QBE_TARGET=arm64` or `rv64`), by that machine's (`aarch64-linux-gnu-g++`,
+`riscv64-linux-gnu-g++`; `scripts/pathb-cc.rb`). This covers arithmetic,
 comparisons, `?:`, the `__builtin_shuffle` builtins, `__builtin_convertvector`, and every `__builtin_ia32_*` builtin
 or builtin with a vector operand. The back end does not need to know any instruction: GCC already does.
 

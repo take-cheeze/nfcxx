@@ -1,8 +1,9 @@
 // InstantGS's radix_sort.h (common/radix_sort.cu of github.com/jonggul2/InstantGS at e2a14b9) without CUB's onesweep agents and
 // without a lookback, for a GPU that promises no forward progress between blocks (docs/notes/cuda-metal.md). A stable LSD sort
-// of 8-bit digits in three launches a pass: each block counts its tile, one block scans the counts, each block sorts its tile
-// by digit and writes it out. The counts of a pass are where the header's layout has that pass's lookback words, one word per
-// digit and tile, so the header's TempStorage, sizes and ClearPlan are used as they are (nothing here needs the clear).
+// of 8-bit digits in three launches a pass: each block counts its tile, one block scans the counts, each block writes its
+// tile's keys out, a warp ranking 32 of them at a time among themselves. The counts of a pass are where the header's layout has
+// that pass's lookback words, one word per digit and tile, so the header's TempStorage, sizes and ClearPlan are used as they
+// are (nothing here needs the clear).
 #include "common/radix_sort.h"
 #include <cuda_runtime.h>
 
@@ -36,6 +37,8 @@ countKernel(unsigned int* d_table, const KeyT* d_keys, const unsigned int* d_cou
 	__shared__ int hist[kRadixDigits];
 	const unsigned int n = clampedCount(d_count, cap), first = blockIdx.x * kTileItems;
 	const unsigned int mask = (1u << num_bits) - 1u;
+	if (first >= n)
+		return;   // the scan reads the tiles with keys only
 	hist[threadIdx.x] = 0;
 	__syncthreads();
 	#pragma unroll
@@ -49,17 +52,19 @@ countKernel(unsigned int* d_table, const KeyT* d_keys, const unsigned int* d_cou
 	d_table[threadIdx.x * gridDim.x + blockIdx.x] = (unsigned int)hist[threadIdx.x];
 }
 
-// one block; thread d has digit d: the counts of the tiles become where each tile's keys of that digit go
+// one block; thread d has digit d: the counts of the tiles become where each tile's keys of that digit go. The table has a
+// column for each of the capacity's tiles (blocks); the ones past the last key are not read
 __global__ void __launch_bounds__(kThreads)
-scanKernel(unsigned int* d_table, unsigned int blocks)
+scanKernel(unsigned int* d_table, unsigned int blocks, const unsigned int* d_count, unsigned int cap)
 {
 	__shared__ int warp_total[kThreads / 32];
 	unsigned int* const row = d_table + (size_t)threadIdx.x * blocks;
+	const unsigned int used = (clampedCount(d_count, cap) + kTileItems - 1u) / kTileItems;
 	int sum = 0, all;
-	for (unsigned int b = 0; b < blocks; ++b)
+	for (unsigned int b = 0; b < used; ++b)
 		sum += (int)row[b];
 	unsigned int run = (unsigned int)blockExclusive(sum, warp_total, all);
-	for (unsigned int b = 0; b < blocks; ++b)
+	for (unsigned int b = 0; b < used; ++b)
 	{
 		const unsigned int count = row[b];
 		row[b] = run;
@@ -67,90 +72,65 @@ scanKernel(unsigned int* d_table, unsigned int blocks)
 	}
 }
 
-struct ScatterShared
-{
-	unsigned short order[2][kTileItems];
-	unsigned char digit[kTileItems];
-	int start[kRadixDigits];
-	int warp_total[kThreads / 32];
-};
+constexpr int kWarps = kThreads / 32;
+constexpr int kWarpItems = kTileItems / kWarps;
 
+// A warp has 512 keys of the tile in their order, 32 a round. where[w][d] is first how many keys of digit d warp w has, then
+// how many the warps before it have, and from there on where in the tile's keys of digit d the warp's next one goes.
 __global__ void __launch_bounds__(kThreads)
 scatterKernel(const unsigned int* d_table, KeyT* d_keys_out, const KeyT* d_keys_in, const unsigned int* d_count,
 	unsigned int cap, int current_bit, int num_bits)
 {
-	__shared__ ScatterShared sh;
+	__shared__ unsigned int where[kWarps][kRadixDigits];
 	const unsigned int n = clampedCount(d_count, cap), first = blockIdx.x * kTileItems;
 	if (first >= n)
 		return;
-	const int members = (int)min(n - first, (unsigned int)kTileItems);
+	const unsigned int members = min(n - first, (unsigned int)kTileItems);
 	const unsigned int mask = (1u << num_bits) - 1u;
+	const unsigned int lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
 	#pragma unroll
-	for (int u = 0; u < kItems; ++u)
+	for (int w = 0; w < kWarps; ++w)
+		where[w][threadIdx.x] = 0u;
+	__syncthreads();
+	for (int r = 0; r < kWarpItems / 32; ++r)
 	{
-		const int p = threadIdx.x * kItems + u;
-		sh.order[0][p] = (unsigned short)p;
+		const unsigned int p = warp * kWarpItems + r * 32 + lane;
 		if (p < members)
-			sh.digit[p] = (unsigned char)((unsigned int)(d_keys_in[first + p] >> current_bit) & mask);
+			atomicAdd(&where[warp][(unsigned int)(d_keys_in[first + p] >> current_bit) & mask], 1u);
 	}
 	__syncthreads();
-	// the tile's keys in the order of their digits: a stable split by each bit
-	for (int b = 0; b < num_bits; ++b)
-	{
-		const unsigned short* const from = sh.order[b & 1];
-		unsigned short* const to = sh.order[(b & 1) ^ 1];
-		unsigned short item[kItems];
-		unsigned int ones = 0u;
-		int zeros = 0, all;
-		#pragma unroll
-		for (int u = 0; u < kItems; ++u)
-		{
-			const int p = threadIdx.x * kItems + u;
-			if (p < members)
-			{
-				item[u] = from[p];
-				const unsigned int one = (sh.digit[item[u]] >> b) & 1u;
-				ones |= one << u;
-				zeros += (int)(one ^ 1u);
-			}
-		}
-		int before = blockExclusive(zeros, sh.warp_total, all);
-		int total;
-		__syncthreads();
-		total = all;
-		#pragma unroll
-		for (int u = 0; u < kItems; ++u)
-		{
-			const int p = threadIdx.x * kItems + u;
-			if (p < members)
-			{
-				if ((ones >> u) & 1u)
-					to[total + p - before] = item[u];
-				else
-					to[before++] = item[u];
-			}
-		}
-		__syncthreads();
-	}
-	const unsigned short* const order = sh.order[num_bits & 1];
+	unsigned int run = d_table[(size_t)threadIdx.x * gridDim.x + blockIdx.x];
 	#pragma unroll
-	for (int u = 0; u < kItems; ++u)
+	for (int w = 0; w < kWarps; ++w)
 	{
-		const int p = threadIdx.x * kItems + u;
-		if (p < members && (p == 0 || sh.digit[order[p]] != sh.digit[order[p - 1]]))
-			sh.start[sh.digit[order[p]]] = p;
+		const unsigned int count = where[w][threadIdx.x];
+		where[w][threadIdx.x] = run;
+		run += count;
 	}
 	__syncthreads();
-	#pragma unroll
-	for (int u = 0; u < kItems; ++u)
+	for (int r = 0; r < kWarpItems / 32; ++r)
 	{
-		const int p = threadIdx.x * kItems + u;
-		if (p < members)
+		const unsigned int p = warp * kWarpItems + r * 32 + lane;
+		const bool valid = p < members;
+		const KeyT key = valid ? d_keys_in[first + p] : KeyT(0);
+		const unsigned int d = (unsigned int)(key >> current_bit) & mask;
+		unsigned int same = __ballot_sync(kFullMask, valid);   // the lanes with this lane's digit
+		#pragma unroll
+		for (int b = 0; b < kRadixBits; ++b)
 		{
-			const int at = order[p];
-			const int d = sh.digit[at];
-			d_keys_out[d_table[(size_t)d * gridDim.x + blockIdx.x] + (unsigned int)(p - sh.start[d])] = d_keys_in[first + at];
+			const unsigned int ones = __ballot_sync(kFullMask, (d >> b) & 1u);
+			same &= ((d >> b) & 1u) != 0u ? ones : ~ones;
 		}
+		const unsigned int rank = __popc(same & ((1u << lane) - 1u));
+		const unsigned int at = where[warp][d];
+		__syncwarp();
+		if (valid)
+		{
+			d_keys_out[at + rank] = key;
+			if (rank == 0u)
+				where[warp][d] = at + __popc(same);
+		}
+		__syncwarp();
 	}
 }
 
@@ -170,7 +150,7 @@ static void sortKeysWith(Launch&& launch, const SortScratch& scratch, const KeyT
 		unsigned int* const table = reinterpret_cast<unsigned int*>(
 			reinterpret_cast<char*>(storage.lookback) + (size_t)pass * L.lookback_bytes);
 		launch(countKernel, dim3(blocks), dim3(kThreads), 0u, table, kin, d_count, cap, bit, num_bits);
-		launch(scanKernel, dim3(1u), dim3(kThreads), 0u, table, blocks);
+		launch(scanKernel, dim3(1u), dim3(kThreads), 0u, table, blocks, d_count, cap);
 		launch(scatterKernel, dim3(blocks), dim3(kThreads), 0u, table, kout, kin, d_count, cap, bit, num_bits);
 		kin = kout;
 	}
