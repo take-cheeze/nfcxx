@@ -1151,4 +1151,53 @@ static RegisterSem bool_literal_reg([] {
   return e;
 }());
 
+/* readability-make-member-function-const: reading a private or protected
+   member keeps a method non-const unless what is read is a number; its
+   pointers, arrays and objects are the object's own state. */
+static void const_member_expr(an_expr_node_ptr e) {
+  static std::unordered_set<an_expr_node_ptr> inner; /* a longer chain judges it */
+  if (g_curr_routine == NULL || e->kind != enk_operation) return;
+  const an_expr_operator_kind op = e->variant.operation.kind;
+  if (op != eok_dot_field && op != eok_points_to_field) return;
+  an_expr_node_ptr o = e->variant.operation.operands;
+  if (o == NULL || o->next == NULL || o->next->kind != enk_field) return;
+  an_expr_node_ptr base = o;
+  an_expr_operator_kind from = op;
+  a_boolean hidden = o->next->variant.field.ptr->source_corresp.access != as_public;
+  while (base != NULL && base->kind == enk_operation) {
+    const an_expr_operator_kind b = base->variant.operation.kind;
+    if (b == eok_dot_field || b == eok_points_to_field) {
+      /* What `->` goes through is a pointer read, judged on its own. */
+      if (from == eok_dot_field) {
+        inner.insert(base);
+        an_expr_node_ptr bo = base->variant.operation.operands;
+        if (bo != NULL && bo->next != NULL && bo->next->kind == enk_field &&
+            bo->next->variant.field.ptr->source_corresp.access != as_public) {
+          hidden = TRUE;
+        }
+      }
+      from = b;
+    } else if (b != eok_indirect && b != eok_ref_indirect && b != eok_cast) {
+      return; /* through a call or a subscript: judged where the member is */
+    }
+    base = base->variant.operation.operands;
+  }
+  if (inner.count(e) || base == NULL || base->kind != enk_variable ||
+      !base->variant.variable.ptr->is_this_parameter) {
+    return;
+  }
+  a_field_ptr f = o->next->variant.field.ptr;
+  /* An array decays, which is no read, when anything on the way is hidden. */
+  if (f->source_corresp.access == as_public && (!hidden || skip_typerefs(f->type)->kind != tk_array)) return;
+  a_type_ptr t = skip_typerefs(f->type);
+  if (t->kind == tk_pointer && t->variant.pointer.is_reference) t = skip_typerefs(t->variant.pointer.type);
+  const a_boolean number = t->kind == tk_float || (t->kind == tk_integer && !t->variant.integer.enum_type);
+  if (!number) g_body_mutates_this = TRUE;
+}
+static RegisterSem const_member_reg([] {
+  SemExtension e;
+  e.expr = const_member_expr;
+  return e;
+}());
+
 static RegisterSem core_reg({core_expr, core_statement, core_routine, core_type, core_scope});

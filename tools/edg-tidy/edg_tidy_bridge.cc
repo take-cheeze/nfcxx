@@ -1710,7 +1710,9 @@ static void tidy_check_wave6_operation(an_expr_node_ptr expr) {
   /* `obj.static_member`, data or function.  In a template the member may be
      anything yet. */
   if ((op == eok_dot_static || op == eok_points_to_static) && ops != NULL && ops->next != NULL &&
-      (ops->next->kind == enk_variable || ops->next->kind == enk_constant ||
+      (ops->next->kind == enk_variable ||
+       (ops->next->kind == enk_constant && ops->next->variant.constant.ptr != NULL &&
+        ops->next->variant.constant.ptr->kind != ck_template_param) ||
        (ops->next->kind == enk_routine && ops->next->variant.routine.ptr != NULL)) &&
       ops->type != NULL && skip_typerefs(ops->type)->kind != tk_template_param) {
     /* At the object; a call's expression starts at the member name. */

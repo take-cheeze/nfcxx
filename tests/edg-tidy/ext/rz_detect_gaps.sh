@@ -322,3 +322,45 @@ static int Four[4], Eight[4]; int g(bool w, int i) { return (w ? Four : Eight)[i
 REAL_EOF
 real_case cppcoreguidelines-pro-bounds-array-to-pointer-decay "$TMP/real/decay_static_array.cc" \
   "2:38 2:56 2:146 2:176 2:195 2:216"
+
+echo "=== real: const_private_state ==="
+cat > "$TMP/real/const_private_state.cc" <<'REAL_EOF'
+#include <memory>
+#include <vector>
+struct I { int slice; bool ok() const; }; template<class T> struct V { T* d; T get() const; T* data() const; };
+class S {
+  std::unique_ptr<I> u; int* q; int n; I o2; int a2[2]; int& r; V<int> v; V<I*> vp; std::vector<int*> ps; const I* ci; void (*fp)(); const char* cs;
+public:
+  int f1() { return u->slice; }
+  bool f2() { return u != nullptr; }
+  I* f3() { return u.get(); }
+  int f4() { return a2[0]; }
+  int f5() { return r; }
+  int f6() { return v.get(); }
+  int f7() { return o2.slice; }
+  int f8() { return ci->slice; }
+  void f9() { fp(); }
+  char f10() { return cs[0]; }
+  bool f11() { return ps.empty(); }
+  int* f12() { return ps[0]; }
+  bool f13() { return !q; }
+  int f14() { return n + (q ? 1 : 0); }
+  int* f15() { return &a2[0]; }
+  int f16() { int* p = q; return p ? 1 : 0; }
+};
+REAL_EOF
+real_case readability-make-member-function-const "$TMP/real/const_private_state.cc" \
+  "11:7 13:7"
+
+echo "=== real: const_private_arrow ==="
+cat > "$TMP/real/const_private_arrow.cc" <<'REAL_EOF'
+struct I { int slice; void run(); };
+struct A { I* impl_; void a() { impl_->slice = 1; } void b() { impl_->run(); } };
+class B { I* impl_; public: void a() { impl_->slice = 1; } void b() { impl_->run(); } };
+struct C { I* impl_; private: int z; public: void a() { impl_->slice = 1; } };
+class D { public: I* impl_; void a() { impl_->slice = 1; } };
+struct E { void a() { impl_->slice = 1; } private: I* impl_; };
+struct F { protected: I* impl_; public: void a() { impl_->slice = 1; } };
+REAL_EOF
+real_case readability-make-member-function-const "$TMP/real/const_private_arrow.cc" \
+  "2:27 2:58 4:51 5:34"
