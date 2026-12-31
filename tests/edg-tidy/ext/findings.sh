@@ -58,10 +58,10 @@ template <int O> int apply(int y) {
   else return 0;
 }
 template <class F> void uses(F fn) {
-  for (int t : {1, 2}) fn(t);
+  int a[2] = {1, 2}; for (int t : a) fn(t);
   int d = 1; fn(d, 0);
 }
 void z() { apply<0>(1); uses([](auto...) {}); }
 SRC
 assert_eq "const-correctness: if constexpr, and calls an instantiation resolves" \
-  "$(findings_run misc-const-correctness findings_const.cc)" "2:27 6:8 7:3 "
+  "$(findings_run misc-const-correctness findings_const.cc)" "2:27 6:3 6:27 7:3 "
