@@ -974,11 +974,11 @@ module UopGen
                         zi = 2 * zr * zi + ci
                       end
                       if cyclic && k.odd? && (zyklus_r[i >> 1] - nr).abs + (zyklus_i[i >> 1] - zi).abs <= epsilon
-                      left = true
-                      break
-                    end
-                    zyklus_r[i] = nr
-                    zyklus_i[i] = zi
+                        left = true
+                        break
+                      end
+                      zyklus_r[i] = nr
+                      zyklus_i[i] = zi
                     zr = nr unless k.odd? # the odd steps go on from the real part that the even ones leave
                       k += 1
                       i += 1 if k < 8
