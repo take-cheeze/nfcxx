@@ -660,8 +660,8 @@ if $PROGRAM_NAME == __FILE__
       exit
     end
     frames, seconds, model = job.run(threads)
-    job.said.each { |line| warn line }
-    warn format("%d frames in %.2f s (%.1f per second), %.2f s of all threads in the model", frames, seconds, frames / seconds, model) if verbose
+    job.said.each { |line| $stderr.puts line }
+    $stderr.puts format("%d frames in %.2f s (%.1f per second), %.2f s of all threads in the model", frames, seconds, frames / seconds, model) if verbose
   rescue UopGen::Vision::Error, Errno::ENOENT => e
     abort "vision_run: #{e.message}"
   end
