@@ -113,6 +113,8 @@ structure FunSt where
   exceptPures : Std.HashSet FVarId := {}
   listForInPrimes : Std.HashSet FVarId := {}
   arrayForInPrimes : Std.HashSet FVarId := {}
+  /-- The Monad instance a `ForIn'` instance of List/Array was made with (`forIn` itself no longer takes it). -/
+  forInMonad : Std.HashMap FVarId FVarId := {}
   exceptMonadExcepts : Std.HashSet FVarId := {}
   exceptThrows : Std.HashSet FVarId := {}
   stateTMonads : Std.HashSet FVarId := {}
@@ -446,6 +448,10 @@ private def rtExternOf : Name → Option (String × Nat)
   -- a valid position and the character there: the string, the byte offset (the proof is erased)
   | ``String.Pos.next => some ("leanrt_string_next", 2)
   | ``String.decodeChar => some ("leanrt_string_get", 2)
+  -- the bytes of a string: both strings, both byte offsets, the length (the proofs are erased)
+  | ``String.Slice.Pattern.Internal.memcmpStr => some ("leanrt_string_memcmp", 5)
+  | ``String.getUTF8Byte => some ("leanrt_string_getbyte", 2)
+  | ``UInt8.land => some ("leanrt_u8_land", 2)
   | _ => none
 
 /-- Names mapped to runtime primitives at emission (never compiled, so the
@@ -1495,10 +1501,12 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
     return #[]
   else if n == ``List.instForIn'InferInstanceMembershipOfMonad then
     modify fun s => { s with listForInPrimes := s.listForInPrimes.insert fvar }
+    if let some m := fvarArgs.back? then modify fun s => { s with forInMonad := s.forInMonad.insert fvar m }
     markErased fvar
     return #[]
   else if n == ``Array.instForIn'InferInstanceMembershipOfMonad then
     modify fun s => { s with arrayForInPrimes := s.arrayForInPrimes.insert fvar }
+    if let some m := fvarArgs.back? then modify fun s => { s with forInMonad := s.forInMonad.insert fvar m }
     markErased fvar
     return #[]
   else if n == ``instMonadExceptOfExcept || n == ``instMonadExceptOfMonadExceptOf then
@@ -1507,7 +1515,8 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
     return #[]
   else if n == ``instForInOfForIn' then
     match fvarArgs with
-    | #[_mem, fi, m, xs, init, step] =>
+    | #[_mem, fi, xs, init, step] =>
+      let m := (← get).forInMonad.getD fi fi
       let isArr := (← get).arrayForInPrimes.contains fi
       if !(← get).listForInPrimes.contains fi && !isArr then
         throwError "refused: instForInOfForIn' outside List/Array not lowered yet"
@@ -1525,7 +1534,7 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
         match calls wn with
         | some (wi, wa) => return #[s!"(pap {d} {wi} {wa} {sxs} {sinit} {sstep})"]
         | none => throwError s!"refused: internal error (missing {wn} wrapper)"
-    | #[_mem, fi, _m, xs, init, step, world] =>
+    | #[_mem, fi, xs, init, step, world] =>
       let isArr := (← get).arrayForInPrimes.contains fi
       if !(← get).listForInPrimes.contains fi && !isArr then
         throwError "refused: instForInOfForIn' in IO with unexpected instance not lowered yet"
@@ -2772,7 +2781,14 @@ private partial def emitCases (calls : Name → Option (Nat × Nat)) (c : Cases)
     let mut fOps : Option (Array String) := none
     let mut tOps : Option (Array String) := none
     let mut dOps : Option (Array String) := none
-    for alt in c.alts do
+    -- The arm of `false` (or the default that stands for it) is emitted first, whatever the order of the arms: Lean
+    -- 4.37 writes `true` first for a `Decidable` test, and the slots are numbered as the arms are emitted (the
+    -- proved lowering, `LeanPathB.Proved`, numbers them false first too).
+    let rank (a : Alt) : Nat := match a with
+      | .alt n _ _ => if n == ``Bool.false then 0 else 2
+      | .default _ => if c.alts.any (fun | .alt n _ _ => n == ``Bool.false | _ => false) then 2 else 1
+    let ordered := (c.alts.filter (rank · == 0)) ++ (c.alts.filter (rank · == 1)) ++ (c.alts.filter (rank · == 2))
+    for alt in ordered do
       match alt with
       | .alt n ps k =>
         if ps.size != 0 then throwError "refused: constructor arm with binders not lowered yet"
@@ -3314,12 +3330,22 @@ private def aliasOf : Name → Option Name
   | ``String.Internal.atEnd | ``String.atEnd => some ``String.Pos.Raw.atEnd
   | ``String.Internal.extract => some ``String.Pos.Raw.extract
   | ``String.prev => some ``String.Pos.Raw.prev
+  -- `String.extract {s} b e` on valid positions (byte offsets): the same bytes as the checked one
+  | ``String.extract => some ``String.Pos.Raw.extract
   | _ => none
 
 private def csimpDecls (decls : Array Decl) : CoreM (Array Decl) := do
   let map := (Lean.Compiler.CSimp.ext.getState (← getEnv)).map
   let decls := if (← IO.getEnv "LEAN_PATHB_NOCSIMP").isSome then decls
-    else decls.map fun d => d.withCode (csimpCode (fun n => (map.find? n).map (·.toDeclName)) (csimpCode aliasOf d.code))
+    else
+      -- Not for a name the exporter lowers itself: `String.toList` is one C helper, and its `@[csimp]` replacement in
+      -- Lean 4.37 (`String.toListImpl`) is a fold over the positions of a slice. Lean's compiler has made these
+      -- replacements already when it reads a definition, so for such a name the replacement is turned back.
+      let back : Std.HashMap Name Name := map.fold (init := {}) fun acc n e =>
+        if isMappedPrimitive n then acc.insert e.toDeclName n else acc
+      decls.map fun d => d.withCode (csimpCode
+        (fun n => if isMappedPrimitive n then none else (map.find? n).map (·.toDeclName))
+        (csimpCode (fun n => (aliasOf n).orElse fun _ => back[n]?) d.code))
   -- Every declaration of the unit comes through here, so this is also where its projections are grouped.
   if (← IO.getEnv "LEAN_PATHB_NOHOIST").isSome then return decls
   return decls.map fun d => d.withCode (hoistProjs d.code)

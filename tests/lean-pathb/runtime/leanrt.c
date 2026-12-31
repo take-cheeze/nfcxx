@@ -1167,6 +1167,30 @@ void leanrt_string_oflist(LO *dst, LO *argv) {
   *dst = acc;
 }
 
+/* String.Slice.Pattern.Internal.memcmpStr lhs rhs lstart rstart len: the len bytes from each offset are the same
+ * (`lean_string_memcmp`; the caller proved both ranges inside their strings, checked here all the same). */
+void leanrt_string_memcmp(LO *dst, LO *argv) {
+  if (!is_kind(argv[0], LEANRT_STRING) || !is_kind(argv[1], LEANRT_STRING))
+    leanrt_panic("String memcmp of a non-String value");
+  int64_t l = 0, r = 0, len = 0;
+  if (!small_nat(&argv[2], &l) || !small_nat(&argv[3], &r) || !small_nat(&argv[4], &len) ||
+      l + len > (int64_t)str_len(argv[0]) || r + len > (int64_t)str_len(argv[1]))
+    leanrt_panic("String memcmp outside its strings");
+  set_small(dst, memcmp(str_chars(argv[0]) + l, str_chars(argv[1]) + r, (size_t)len) == 0);
+}
+
+/* String.getUTF8Byte s p: the byte at a byte offset inside the string (`lean_string_get_byte_fast`). */
+void leanrt_string_getbyte(LO *dst, LO *argv) {
+  if (!is_kind(argv[0], LEANRT_STRING)) leanrt_panic("String.getUTF8Byte of a non-String value");
+  int64_t i = 0;
+  if (!small_nat(&argv[1], &i) || i >= (int64_t)str_len(argv[0])) leanrt_panic("String.getUTF8Byte outside its string");
+  set_small(dst, (unsigned char)str_chars(argv[0])[i]);
+}
+
+void leanrt_u8_land(LO *dst, LO *argv) {
+  set_small(dst, LEANRT_UNBOX(argv[0]) & LEANRT_UNBOX(argv[1]) & 0xff);
+}
+
 void leanrt_list_reverse(LO *dst, LO *argv) {
   LO xs = argv[0], cur = LEANRT_BOX(0);
   while (is_kind(xs, LEANRT_CTOR)) {

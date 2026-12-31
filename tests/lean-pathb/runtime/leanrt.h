@@ -288,6 +288,9 @@ void leanrt_string_any(LO *dst, LO *argv);
 void leanrt_string_foldl(LO *dst, LO *argv);
 void leanrt_string_contains(LO *dst, LO *argv);
 void leanrt_string_oflist(LO *dst, LO *argv);
+void leanrt_string_memcmp(LO *dst, LO *argv);
+void leanrt_string_getbyte(LO *dst, LO *argv);
+void leanrt_u8_land(LO *dst, LO *argv);
 void leanrt_usize_repr(LO *dst, LO *argv);
 
 void leanrt_beq_via(LO *dst, LO *argv);
