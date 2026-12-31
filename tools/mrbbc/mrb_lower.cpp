@@ -1420,6 +1420,7 @@ bool g_top_direct = true;   // TOP_DIRECT (top_direct_target)
 bool g_enter_inline = true;
 // SEND_IC_INLINE (emit_find_ic): a send site takes its inline cache's hit in place
 bool g_send_ic_inline = true;
+bool g_num_short = true;  // NUM_SHORT (LowerOptions::no_num_short)
 bool g_attr_site = true;  // ATTR_SITE (LowerOptions::no_attr_site)
 bool g_fe_self_site = true;  // FE_SELF_SITE (LowerOptions::no_fe_self_site)
 bool g_attr_self_site = true;  // ATTR_SELF_SITE (LowerOptions::no_attr_self_site)
@@ -2390,6 +2391,46 @@ bool emit_flt_op(Ctx &c, int op, const std::string &dst, const std::string &lhs,
   c.line("(goto " + done + ")");
   if (!always) c.line("))");
   return always;
+}
+
+// NUM_SHORT: the short ways of numeric builtins in the lowered code, for the 8-byte word layout without counts. Each is the
+// runtime builtin's own answer for the receivers it tests for, and any other receiver takes the call that follows.
+// --no-num-short turns them off.
+bool num_short() { return g_num_short && word_layout() && g_value_bytes == 8 && g_pointer_bytes == 8 && !g_rc_counts && !g_compact; }
+
+// to_i of the value at r, in place, where the send is the builtin's for every receiver (lower_send's `zero`): a small Integer
+// is its own answer, and a Float well inside the small Integers (a NaN fails both tests) is truncated here, as mrbbc_send0
+// does (cf2i's trap cannot fire). Anything else falls to the code after, the runtime's call.
+void emit_to_i_short(Ctx &c, const std::string &r, const std::string &done) {
+  const std::string wt = wty(), w = load_word(c, r), is = word_is_int(c, w);
+  c.line("(if " + is + " (then (goto " + done + ")))");
+  const std::string m = c.fresh(), al = c.fresh(), nz = c.fresh(), pp = c.fresh(), o = c.fresh(), kp = c.fresh(), k = c.fresh(),
+                    isf = c.fresh(), dp = c.fresh(), d = c.fresh(), lo = c.fresh(), hi = c.fresh(), a = c.fresh(), b = c.fresh(),
+                    v = c.fresh(), sw = c.fresh(), t = c.fresh(), q = c.fresh();
+  c.line("(let " + m + " " + wt + " (and " + wt + " " + w + " " + wconst(7) + "))");
+  c.line("(let " + al + " bool (eq " + wt + " " + m + " " + wconst(0) + "))");
+  c.line("(let " + nz + " bool (ne " + wt + " " + w + " " + wconst(0) + "))");
+  c.line("(if " + al + " (then (if " + nz + " (then");
+  c.line("(let " + pp + " (ptr (ptr unsigned_char)) (offset " + r + " 0))");
+  c.line("(let " + o + " (ptr unsigned_char) (load (ptr unsigned_char) " + pp + "))");
+  c.line("(let " + kp + " (ptr unsigned_char) (offset " + o + " -" + std::to_string(kKindBeforeObject) + "))");
+  c.line("(let " + k + " unsigned_char (load unsigned_char " + kp + "))");
+  c.line("(let " + isf + " bool (eq unsigned_char " + k + " (const unsigned_char " + num(kGcFlt) + ")))");
+  c.line("(if " + isf + " (then");
+  c.line("(let " + dp + " (ptr double) (offset " + o + " 0))");
+  c.line("(let " + d + " double (load double " + dp + "))");
+  c.line("(let " + lo + " double (i2f double (const long -4000000000000000000)))");
+  c.line("(let " + hi + " double (i2f double (const long 4000000000000000000)))");
+  c.line("(let " + a + " bool (lt.f double " + lo + " " + d + "))");
+  c.line("(let " + b + " bool (lt.f double " + d + " " + hi + "))");
+  c.line("(if " + a + " (then (if " + b + " (then");
+  c.line("(let " + v + " long (cf2i long " + d + "))");
+  c.line("(let " + sw + " long (wshl long " + v + " (const long 1)))");
+  c.line("(let " + t + " long (or long " + sw + " (const long 1)))");
+  c.line("(let " + q + " (ptr long) (offset " + r + " 0))");
+  c.line("(store long " + q + " " + t + ")");
+  c.line("(goto " + done + ")))))");
+  c.line("))))))");
 }
 
 // Arrays in the lowered code: Array#[] and Array#[]= of an Integer index (GETIDX, GETIDX0, SETIDX) and Array#size and
@@ -7349,6 +7390,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_attr_site = !options.no_attr_site;
   g_fe_self_site = !options.no_fe_self_site;
   g_attr_self_site = !options.no_attr_self_site;
+  g_num_short = !options.no_num_short;
   g_inline_calls = !options.no_inline_calls;
   g_jump_thread = options.jump_thread;
   g_cmp_direct = options.cmp_direct && !g_compact;
@@ -8687,6 +8729,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_attr_site = !options.no_attr_site;
   g_fe_self_site = !options.no_fe_self_site;
   g_attr_self_site = !options.no_attr_self_site;
+  g_num_short = !options.no_num_short;
   g_inline_calls = !options.no_inline_calls;
   g_jump_thread = options.jump_thread;
   g_cmp_direct = options.cmp_direct && !g_compact;

@@ -2229,6 +2229,10 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       c.line("(store long " + p + " " + r + ")");
       c.line("(goto " + done + ")))))");
     }
+    if (code == kMToI && num_short()) {
+      if (done.empty()) done = done_label(c);
+      emit_to_i_short(c, c.reg(a), done);
+    }
     c.line("(eval (call void &\"mrbbc_send0\" " + c.reg(a) + " " + c.reg(a) + " (const int " + num(code) + ")))");
     if (!done.empty()) c.line("(label " + done + ")");
     if (code == kMJoin) emit_unwind_check(c);
