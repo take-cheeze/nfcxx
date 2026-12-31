@@ -4,6 +4,8 @@
 /* Checks added from their own files under ext/: each file registers its names
    and, if it has them, a token pass and a filter for semantic diagnostics. */
 
+#include <regex>
+#include <unordered_set>
 #include <initializer_list>
 #include <regex>
 #include <string>
@@ -40,6 +42,30 @@ bool is_header_path(const std::string &path);
 size_t closing_brace_position(const std::string &s, size_t p, bool ended);
 /* The code tokens of `buf`: no newlines, comments or directives. */
 std::vector<Tok> code_tokens(const SourceBuffer &buf, bool is_cpp);
+
+/* Which tokens stand in the arguments of one of the file's function-like
+   macros. */
+inline std::vector<bool> macro_argument_tokens(const SourceBuffer &buf, const std::vector<Tok> &toks) {
+  std::unordered_set<std::string> names;
+  static const std::regex define("(^|\\n)[ \\t]*#[ \\t]*define[ \\t]+([A-Za-z_]\\w*)\\(");
+  for (std::sregex_iterator m(buf.text.begin(), buf.text.end(), define), end; m != end; ++m) names.insert((*m)[2]);
+  std::vector<bool> inside(toks.size(), false);
+  if (names.empty()) return inside;
+  int depth = 0; /* parentheses since the outermost invocation's */
+  for (size_t i = 0; i < toks.size(); ++i) {
+    if (depth == 0) {
+      if (i + 1 < toks.size() && toks[i + 1].kind == EDG_TOK_LPAREN && names.count(toks[i].text)) {
+        depth = 1;
+        ++i;
+      }
+      continue;
+    }
+    inside[i] = true;
+    if (toks[i].kind == EDG_TOK_LPAREN) ++depth;
+    else if (toks[i].kind == EDG_TOK_RPAREN) --depth;
+  }
+  return inside;
+}
 
 /* The code tokens of the primary file: no newlines, comments or directives. */
 struct TokenPass {

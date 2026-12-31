@@ -811,6 +811,7 @@ void check_control_flow(const SourceBuffer &buf,
                         std::vector<Diagnostic> &out) {
   const size_t n = toks.size();
   std::set<size_t> forced_primary, forced_google; /* bodies an earlier branch forces */
+  const std::vector<bool> in_argument = do_braces ? macro_argument_tokens(buf, toks) : std::vector<bool>(n, false);
   for (size_t i = 0; i < n; ++i) {
     bool is_if = toks[i].is_id("if");
     bool is_for = toks[i].is_id("for");
@@ -890,8 +891,10 @@ void check_control_flow(const SourceBuffer &buf,
       keep_google = wanted(
           option_int("google-readability-braces-around-statements", "ShortStatementLines", 1), forced_google);
     }
+    /* In a macro's argument clang-tidy cannot find where an `if` or a `while`
+       head ends, and says nothing; a `for` it places by its body. */
     if (do_braces && toks[body_start].kind != EDG_TOK_LBRACE && shape != '{' &&
-        toks[body_start].kind != EDG_TOK_SEMI && keep_primary) {
+        toks[body_start].kind != EDG_TOK_SEMI && keep_primary && (is_for || !in_argument[i])) {
       size_t body_end = find_statement_end(toks, body_start);
       Diagnostic d;
       d.file = buf.path;
@@ -5616,6 +5619,7 @@ static std::string qualified_at(const std::vector<Tok> &toks, size_t at) {
 static bool word_char(char c) { return c == '_' || isalnum(static_cast<unsigned char>(c)); }
 
 /* One `#define` in a file's text: std::regex over a whole file costs too much. */
+
 struct Define {
   std::string name, params, body; /* the body keeps its continuations */
   bool function_like = false;

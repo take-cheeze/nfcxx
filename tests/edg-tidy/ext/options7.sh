@@ -266,3 +266,40 @@ options7_fix nesting-3 readability-static-accessed-through-instance "readability
 void g(a::S s) { s.x = 1; }' \
   'namespace a { struct S { static int x; }; }
 void g(a::S s) { a::S::x = 1; }'
+cat > "$TMP/options7/br.cc" <<'XEOF'
+#define ID(x) x
+void g();
+void f(int a) { ID(if (a) g();) ID(for (;;) g();) ID(if (a) { g(); } else g();) }
+XEOF
+options7_case "braces in macro argument" readability-braces-around-statements br.cc c++20 "" <<'XEOF'
+3:44: statement should be inside braces
+XEOF
+cat > "$TMP/options7/db2.cc" <<'XEOF'
+void f() { bool b = 1.0; }
+void g(bool); void h() { g(2.5); bool c; c = 0.5f; }
+XEOF
+options7_case "constant to bool" bugprone-narrowing-conversions db2.cc c++20 "" <<'XEOF'
+1:21: narrowing conversion from constant 'double' to 'bool'
+2:28: narrowing conversion from constant 'double' to 'bool'
+2:46: narrowing conversion from constant 'float' to 'bool'
+XEOF
+cat > "$TMP/options7/sm3.cc" <<'XEOF'
+#define ID(x) x
+bool f(bool a, bool b) {
+bool c = ID(a == true);
+c = ID(a) == true;
+c = a == ID(true);
+c = ID(true && a);
+if (ID(true)) {}
+c = ID(a != false && b);
+return ID(a ? true : false); }
+XEOF
+options7_case "literal in macro argument" readability-simplify-boolean-expr sm3.cc c++20 "" <<'XEOF'
+4:14: redundant boolean literal supplied to boolean operator
+9:15: redundant boolean literal in ternary expression result
+XEOF
+cat > "$TMP/options7/es.cc" <<'XEOF'
+XEOF
+options7_case "qualified convertible pair" bugprone-easily-swappable-parameters es.cc c++20 "" <<'XEOF'
+
+XEOF

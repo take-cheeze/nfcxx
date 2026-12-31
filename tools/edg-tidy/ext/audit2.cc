@@ -1353,13 +1353,15 @@ void simplify_boolean(const TokenPass &pass) {
     }
     return b;
   };
+  const std::vector<bool> in_argument = macro_argument_tokens(pass.buf, t);
   for (size_t i = 1; i + 1 < n; ++i) {
     if (literal(i)) {
       const Tok &b = t[i - 1], &a = t[i + 1];
       const auto joins = [](const Tok &k) {
         return is_equality(k) || k.kind == EDG_TOK_AMP_AMP || k.kind == EDG_TOK_PIPE_PIPE;
       };
-      if (joins(b) || joins(a)) report(i, "supplied to boolean operator");
+      /* One a macro's argument spells is that macro's business. */
+      if ((joins(b) || joins(a)) && !in_argument[i]) report(i, "supplied to boolean operator");
       if (b.kind == EDG_TOK_QUESTION && a.kind == EDG_TOK_COLON && literal(i + 2)) {
         report(i, "in ternary expression result");
       }

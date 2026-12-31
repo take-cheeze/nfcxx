@@ -3015,8 +3015,8 @@ static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
         skip_typerefs(ops->type)->kind == tk_float) {
       a_line_number line = 0;
       if (ops->expr_range.start.seq != 0 && tidy_in_primary(&ops->expr_range.start, &line)) {
-        tidy_report_narrowing(skip_typerefs(expr->type), skip_typerefs(ops->type), expr->type, ops->type, FALSE,
-                              (uint32_t)line, (uint32_t)ops->expr_range.start.column);
+        tidy_report_narrowing(skip_typerefs(expr->type), skip_typerefs(ops->type), expr->type, ops->type,
+                              ops->kind == enk_constant, (uint32_t)line, (uint32_t)ops->expr_range.start.column);
       }
     }
 
@@ -4165,6 +4165,12 @@ static int tidy_mix(a_type_ptr a, a_type_ptr b) {
   if (lref(ca) && lref(cb)) {
     a_type_ptr x = skip_typerefs(ca->variant.pointer.type), y = skip_typerefs(cb->variant.pointer.type);
     return tidy_arithmetic(x) && tidy_arithmetic(y) && x != y ? 3 : 0;
+  }
+  /* `int` and `const long` convert, but their qualifiers do not mix. */
+  if (!edg_tidy_option_bool("bugprone-easily-swappable-parameters", "QualifiersMix", FALSE) &&
+      ca->kind != tk_pointer && cb->kind != tk_pointer &&
+      f_get_type_qualifiers(a, TRUE) != f_get_type_qualifiers(b, TRUE)) {
+    return 0;
   }
   a_type_ptr ua = ca, ub = cb;
   const bool ra = by_cref(ca, &ua), rb = by_cref(cb, &ub);
