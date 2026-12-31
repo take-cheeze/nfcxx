@@ -197,6 +197,19 @@ for o in many mixed; do
     "$repo/build/mrbbc-scripts/nfld" -o four $o.o --build-id --threads=4; if cmp one four; then ok; else bad "$o: the native build's processes write other bytes"; fi
   fi
 done
+# Sections that the native build copies, relocates and sums a run at a time (write_mapped): the build ID is CRuby's, whose
+# sums are of the slice at once, with one process and with several
+printf '.globl _start\n.text\n_start: ret\n' | as -o run0.o
+for i in 1 2 3 4 5 6 7 8 9; do
+  printf '.section .debug_runs,"",@progbits\n.rept %d\n.quad _start + %d\n.byte %d\n.endr\n' $((9000 * i)) $i $i | as -o run$i.o
+done
+ruby "$repo/scripts/nfld.rb" -o runs1 run?.o --build-id --threads=1
+if [ -n "$native" ]; then
+  for t in 1 4; do
+    "$repo/build/mrbbc-scripts/nfld" -o runs2 run?.o --build-id --threads=$t; if cmp runs1 runs2; then ok; else bad "runs: the native build's sums ($t)"; fi
+  done
+  "$repo/build/mrbbc-scripts/nfld" -o runs2 run?.o --build-id --no-mmap-output-file; if cmp runs1 runs2; then ok; else bad "runs: the native build's sums (not mapped)"; fi
+fi
 says "the relocations of a split section" "same" ruby -e 'at = ->(f) { `nm #{f}`[/^(\h+) T _start/, 1].hex }
 want = [at.("four") + 1, at.("four") + 2].pack("Q<V") * 200000
 s = File.binread("four"); puts s.include?(want) ? "same" : "other"'

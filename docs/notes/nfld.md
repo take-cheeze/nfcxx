@@ -87,7 +87,8 @@ rustc (programs and cdylibs), Go's external linking with cgo, gcc's and clang's 
   With no hash named (as `gcc` passes it), and for `fast` and `tree`, the SHA-256 is of each slice's CRC-32, Adler-32 and
   size and not of its bytes: SHA-256 was a tenth of a debug link's processor time even with the processor's instructions,
   and the two checksums take about half of that (`NfldCodec.sums`: C in `nfld-codec.c` for the compiled linker, with
-  carry-less multiplication and vector sums on x86-64; CRuby's Zlib, or nfld's own in Ruby, under CRuby). Such an ID tells one output from another (64 bits a slice) but is not a
+  carry-less multiplication and vector sums on x86-64, in 512-bit registers where the processor has AVX-512 and VPCLMULQDQ:
+  the same numbers, 30 GB/s in place of 14 over bytes in the cache; CRuby's Zlib, or nfld's own in Ruby, under CRuby). Such an ID tells one output from another (64 bits a slice) but is not a
   cryptographic hash of the file, as `mold`'s and `lld`'s `fast` are not either; `sha1`, `sha256` and `md5` still are.
 - `--hash-style=sysv`, `gnu` and `both`; `-Map`; `-z stack-size`; `--sysroot`.
 - `--dependency-file`: a rule of `make` for the output with every file that was read, as GNU ld writes it.
@@ -421,6 +422,15 @@ machine whose relocation moves bytes (RISC-V) or patches (AArch64), with compres
 twice), `--oformat=binary`, or `--no-mmap-output-file`; the bytes are the same either way (`tests/nfld/mold-options.sh`).
 Debug link 103 to 99 ms, PIE 75 to 68 ms; in plain C the same change is 22 to 17.5 ms for 64 MB by four processes, and a
 mapping without `posix_fallocate` is slower than `pwrite`.
+
+A slice is 8 MB and is gone over three times: copied, relocated, summed for the build ID. `write_mapped` does the three for
+a run of sections at a time (`RUN`, 256 KB of sections or one larger section; the parts of a section that was cut stay in
+one run), so the second and third find the bytes in the processor's cache, and `NfldCodec.sums` takes the sums of the
+bytes before a run and goes on from them: the slice's sums, and so the build ID, are what they were. With the 512-bit
+sums a debug link of 70 MB spends 155 samples of 5000 in the checksums where it spent 335, and 605 in
+`NfldCodec.relocs` where it spent 685; its processor time went from 160 to 153 ms and the write from 89 to 81 ms (medians
+of 41 alternating runs on a machine that other jobs were using). A PIE link without `--build-id` has the relocations' part
+only (650 samples to 520).
 
 **No libuv loop in the writers.** `mrbbc_uv_fork` renewed libuv's default loop in every child, which made one in a
 process that had none. libuv 1.45 to 1.48 start an io_uring with a polling kernel thread per loop (`iou-sqp-PID` in a

@@ -17,6 +17,9 @@
 #include <cpuid.h>
 #include <immintrin.h>
 #define ZCK_VECTORS 1
+#if defined(__clang__) ? __clang_major__ >= 10 : __GNUC__ >= 9
+#define ZCK_WIDE 1 /* (the 512-bit intrinsics and __builtin_cpu_supports("vpclmulqdq")) */
+#endif
 #endif
 
 /* zlib's z_stream (its ABI has been this since 1.0) */
@@ -146,7 +149,8 @@ int nfcx_modfn_nfld_zstd(MV *ret, MV *data, MV *from, MV *to, MV *level) {
 }
 
 /* The build ID's checksums of data[from...to] (Linker#digest): zlib's CRC-32 and Adler-32 (RFC 1952, RFC 1950), which
- * CRuby's Zlib gives nfld-codec-ruby.rb, as eight bytes. Not through the system's zlib, which may not be there: with
+ * CRuby's Zlib gives nfld-codec-ruby.rb, as eight bytes; `before` is "" or the eight of the bytes that these follow, and
+ * the sums are then of both (Linker#write_mapped, which sums a slice as it goes). Not through the system's zlib, which may not be there: with
  * carry-less multiplication and byte sums in vectors where the compiler and the processor have them, several times as fast
  * as SHA-256 is with the processor's instructions, and both over a piece that stays in the cache. */
 static uint32_t zck_crc_table[8][256];
@@ -248,20 +252,108 @@ __attribute__((target("ssse3"))) static uint32_t zck_adler_vec(uint32_t a, const
   }
   return s2 << 16 | s1;
 }
+#ifdef ZCK_WIDE
+/* The same numbers with 512-bit registers, where the processor has them (AVX-512 and VPCLMULQDQ) and the system keeps
+ * them: about twice as fast over bytes that are in the cache, and the build ID is what it was.
+ * n is a multiple of 64, 256 or more: zck_crc_fold's four parts are one register, four registers are folded onto the
+ * next 256 bytes (x^2080 and x^2016 mod the polynomial, as k12 is x^544 and x^480), and then onto one, whose parts end
+ * as zck_crc_fold's do */
+__attribute__((target("avx512f,avx512vl,vpclmulqdq,pclmul,sse4.1"))) static uint32_t zck_crc_fold512(uint32_t c, const unsigned char *p, size_t n) {
+  const __m512i far = _mm512_broadcast_i32x4(_mm_set_epi64x(0x01322d1430LL, 0x011542778aLL));
+  const __m512i k12 = _mm512_broadcast_i32x4(_mm_set_epi64x(0x01c6e41596LL, 0x0154442bd4LL));
+  const __m128i k34 = _mm_set_epi64x(0x00ccaa009eLL, 0x01751997d0LL);
+  __m512i z1 = _mm512_loadu_si512((const void *)p), z2 = _mm512_loadu_si512((const void *)(p + 64));
+  __m512i z3 = _mm512_loadu_si512((const void *)(p + 128)), z4 = _mm512_loadu_si512((const void *)(p + 192));
+  __m128i x1;
+  unsigned char last[16];
+  z1 = _mm512_xor_si512(z1, _mm512_zextsi128_si512(_mm_cvtsi32_si128((int)c)));
+#define ZCK_FOLD512(z, k, next) \
+  z = _mm512_ternarylogic_epi64(_mm512_clmulepi64_epi128(z, k, 0x00), _mm512_clmulepi64_epi128(z, k, 0x11), next, 0x96)
+  for (p += 256, n -= 256; n >= 256; p += 256, n -= 256) {
+    ZCK_FOLD512(z1, far, _mm512_loadu_si512((const void *)p));
+    ZCK_FOLD512(z2, far, _mm512_loadu_si512((const void *)(p + 64)));
+    ZCK_FOLD512(z3, far, _mm512_loadu_si512((const void *)(p + 128)));
+    ZCK_FOLD512(z4, far, _mm512_loadu_si512((const void *)(p + 192)));
+  }
+  ZCK_FOLD512(z1, k12, z2);
+  ZCK_FOLD512(z1, k12, z3);
+  ZCK_FOLD512(z1, k12, z4);
+  for (; n >= 64; p += 64, n -= 64) ZCK_FOLD512(z1, k12, _mm512_loadu_si512((const void *)p));
+#undef ZCK_FOLD512
+#define ZCK_FOLD(x, k, next) \
+  x = _mm_xor_si128(_mm_xor_si128(_mm_clmulepi64_si128(x, k, 0x00), _mm_clmulepi64_si128(x, k, 0x11)), next)
+  x1 = _mm512_castsi512_si128(z1);
+  ZCK_FOLD(x1, k34, _mm512_extracti32x4_epi32(z1, 1));
+  ZCK_FOLD(x1, k34, _mm512_extracti32x4_epi32(z1, 2));
+  ZCK_FOLD(x1, k34, _mm512_extracti32x4_epi32(z1, 3));
+#undef ZCK_FOLD
+  _mm_storeu_si128((__m128i *)(void *)last, x1);
+  return zck_crc_bytes(0, last, 16);
+}
+/* n is a multiple of 64: zck_adler_vec with 64 bytes at a time (4096 at most between the remainders: the sums of the
+ * register's parts fit in 32 bits) */
+__attribute__((target("avx512f,avx512bw"))) static uint32_t zck_adler_vec512(uint32_t a, const unsigned char *p, size_t n) {
+  const __m512i tap = _mm512_set_epi8(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
+                                      33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64);
+  const __m512i zero = _mm512_setzero_si512(), ones = _mm512_set1_epi16(1);
+  uint32_t s1 = a & 0xffff, s2 = a >> 16;
+  while (n > 0) {
+    size_t k = n < 4096 ? n / 64 : 4096 / 64;
+    __m512i v1 = zero, v2 = zero, before = zero;
+    const uint32_t head = s1 * (uint32_t)(64 * k);
+    n -= 64 * k;
+    for (; k > 0; k--, p += 64) {
+      const __m512i b = _mm512_loadu_si512((const void *)p);
+      before = _mm512_add_epi32(before, v1);
+      v1 = _mm512_add_epi32(v1, _mm512_sad_epu8(b, zero));
+      v2 = _mm512_add_epi32(v2, _mm512_madd_epi16(_mm512_maddubs_epi16(b, tap), ones));
+    }
+    v2 = _mm512_add_epi32(v2, _mm512_slli_epi32(before, 6));
+    s1 = (s1 + (uint32_t)_mm512_reduce_add_epi32(v1)) % 65521;
+    s2 = (uint32_t)(((uint64_t)s2 + head + (uint32_t)_mm512_reduce_add_epi32(v2)) % 65521);
+  }
+  return s2 << 16 | s1;
+}
+static int zck_wide;
+static void zck_find_wide(void) {
+  __builtin_cpu_init();
+  zck_wide = __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("avx512vl") &&
+             __builtin_cpu_supports("vpclmulqdq") && __builtin_cpu_supports("pclmul");
+}
+static int zck_has_wide(void) {
+  static pthread_once_t once = PTHREAD_ONCE_INIT;
+  pthread_once(&once, zck_find_wide);
+  return zck_wide;
+}
 #endif
-int nfcx_modfn_nfld_sums(MV *ret, MV *data, MV *from, MV *to) {
-  const char *s;
-  long size;
+#endif
+int nfcx_modfn_nfld_sums(MV *ret, MV *data, MV *from, MV *to, MV *before) {
+  const char *s, *was;
+  long size, had;
   int64_t a, b;
   const unsigned char *p;
   size_t n;
   uint32_t c = 0xffffffffu, adler = 1;
   unsigned char out[8];
   if (!mrbbc_str_view(data, &s, &size) || !mrbbc_int_read(from, &a) || !mrbbc_int_read(to, &b)) return 0;
-  if (a < 0 || b < a || b > size) return 0;
+  if (a < 0 || b < a || b > size || !mrbbc_str_view(before, &was, &had) || (had != 0 && had != 8)) return 0;
+  if (had == 8) { /* (the sums of the bytes before these) */
+    const unsigned char *w = (const unsigned char *)was;
+    c = ~((uint32_t)w[0] | (uint32_t)w[1] << 8 | (uint32_t)w[2] << 16 | (uint32_t)w[3] << 24);
+    adler = (uint32_t)w[4] | (uint32_t)w[5] << 8 | (uint32_t)w[6] << 16 | (uint32_t)w[7] << 24;
+  }
   p = (const unsigned char *)s + a;
   n = (size_t)(b - a);
 #ifdef ZCK_VECTORS
+#ifdef ZCK_WIDE
+  while (n >= 256 && zck_has_wide()) {
+    const size_t piece = n < 32768 ? n & ~(size_t)63 : 32768;
+    c = zck_crc_fold512(c, p, piece);
+    adler = zck_adler_vec512(adler, p, piece);
+    p += piece;
+    n -= piece;
+  }
+#endif
   while (n >= 64 && zck_has_vectors()) {
     const size_t piece = n < 32768 ? n & ~(size_t)15 : 32768;
     c = zck_crc_fold(c, p, piece);

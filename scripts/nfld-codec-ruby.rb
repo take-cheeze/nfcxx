@@ -32,14 +32,18 @@ module NfldCodec
   end
 
   # The build ID's checksums of data[from...to]: zlib's CRC-32 and Adler-32, as eight bytes. Without CRuby's zlib they are
-  # nfld's own in Ruby, which are the same numbers much later.
-  def self.sums(data, from, to)
+  # nfld's own in Ruby, which are the same numbers much later. `before` is "" or the eight bytes of what these bytes follow:
+  # the sums are then of both.
+  def self.sums(data, from, to, before)
+    crc, adler = before.empty? ? [0, 1] : before.unpack("VV")
     if library?("zlib")
       piece = from == 0 && to == data.bytesize ? data : data.byteslice(from, to - from)
-      return [Zlib.crc32(piece), Zlib.adler32(piece)].pack("VV")
+      return [Zlib.crc32(piece, crc), Zlib.adler32(piece, adler)].pack("VV")
     end
     @crc_tables ||= Nfld.crc_tables
-    [Nfld.crc_of(@crc_tables, data, from, to - from), Nfld::Deflate.adler32(data, from, to)].pack("VV")
+    more = [Nfld.crc_of(@crc_tables, data, from, to - from), Nfld::Deflate.adler32(data, from, to)]
+    return more.pack("VV") if before.empty?
+    [Nfld.crc_join(crc, more[0], to - from), Nfld::Deflate.adler32_join(adler, more[1], to - from)].pack("VV")
   end
 
   # [compressBound, compress, isError] of libzstd, or nil

@@ -3863,7 +3863,7 @@ module Nfld
     def digest(bytes)
       return "" unless build_id_hash?
       return Digest::SHA256.digest(bytes) unless @build_id_sums
-      NfldCodec.sums(bytes, 0, bytes.bytesize).b + [bytes.bytesize].pack("Q<") # (the compiled call's String is not binary)
+      NfldCodec.sums(bytes, 0, bytes.bytesize, "").b + [bytes.bytesize].pack("Q<") # (the compiled call's String is not binary)
     end
 
     # parts: [section, its bytes from, to, its relocations from, to (bytes of its table)]
@@ -3999,36 +3999,58 @@ module Nfld
       slice.data.nil? ? digest(out) : ""
     end
 
-    # slice_bytes into the mapped output: the file is new, so what no section has is zeros already.
+    # slice_bytes into the mapped output: the file is new, so what no section has is zeros already. A slice is some megabytes
+    # and is gone over three times (copied, relocated, summed for the build ID), so it is done a run of sections at a time
+    # (RUN): the later passes then find the bytes in the processor's cache, and the sums go on from one run to the next.
+    # A section that was cut (parts_of) is in one run with its other parts, as in_order has it.
     def write_mapped(slice)
       out = @mapped
+      parts = slice.parts
+      sums = build_id_hash? && @build_id_sums ? "" : nil
+      summed = slice.pos
       stop = slice.pos
-      slice.parts.each do |s, low, high, _from, _to|
-        at = file_pos(s) + low
-        if !s.records.nil?
-          stop = at + s.size
-        elsif s.packed == 0
-          NfldCodec.out_copy(out, at, s.obj.data, s.pos + low, high - low)
-          stop = at + high - low
-        else
-          piece = s.obj.bytes(s)
-          NfldCodec.out_copy(out, at, piece, 0, piece.bytesize)
-          stop = at + piece.bytesize
+      first = 0
+      while first < parts.size
+        after = first
+        size = 0
+        while after < parts.size && (size < RUN || parts[after][0].equal?(parts[after - 1][0]))
+          s, low, high, = parts[after]
+          at = file_pos(s) + low
+          if !s.records.nil?
+            stop = at + s.size
+          elsif s.packed == 0
+            NfldCodec.out_copy(out, at, s.obj.data, s.pos + low, high - low)
+            stop = at + high - low
+          else
+            piece = s.obj.bytes(s)
+            NfldCodec.out_copy(out, at, piece, 0, piece.bytesize)
+            stop = at + piece.bytesize
+          end
+          size += high - low
+          after += 1
         end
-      end
-      slice.parts.each do |s, low, _high, from, to|
-        at = file_pos(s) + low
-        if !s.records.nil?
-          write_eh_frame(out, at, s)
-          next
+        while first < after
+          s, low, _high, from, to = parts[first]
+          first += 1
+          at = file_pos(s) + low
+          if !s.records.nil?
+            write_eh_frame(out, at, s)
+            next
+          end
+          relocate(out, at - low, s, from, to) if to > from
+          patch(out, at, s) unless @patches.empty?
         end
-        relocate(out, at - low, s, from, to) if to > from
-        patch(out, at, s) unless @patches.empty?
+        next if sums.nil? || stop <= summed
+        sums = NfldCodec.sums(out, summed, stop, sums)
+        summed = stop
       end
       return "" unless build_id_hash?
-      return digest(out.byteslice(slice.pos, stop - slice.pos)) unless @build_id_sums
-      NfldCodec.sums(out, slice.pos, stop).b + [stop - slice.pos].pack("Q<")
+      return digest(out.byteslice(slice.pos, stop - slice.pos)) if sums.nil?
+      sums = NfldCodec.sums(out, slice.pos, slice.pos, "") if sums.empty? # (no bytes)
+      sums.b + [stop - slice.pos].pack("Q<") # (the compiled call's String is not binary)
     end
+
+    RUN = 256 << 10 # bytes of sections that are copied before they are relocated and summed
 
     # The slice's bytes: its sections' are joined into one String of the size that they need (one that grows as they are added
     # is moved, and has room for twice as much at the end), and then relocated there.
