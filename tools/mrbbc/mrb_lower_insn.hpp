@@ -337,6 +337,17 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
   auto &word_load = std::get<138>(plans);
   auto &word_loads = std::get<139>(plans);
     const mrb::Insn &in = insns[idx];
+    // VER_KERNEL: the unboxed body of a loop stands for all the instructions of its copy, at the copy's header
+    for (const VerLoop &l : ver.loops) {
+      if (!l.kernel || idx < l.copy || idx >= l.copy + l.len) continue;
+      if (idx == l.copy) {
+        oc.pc = in.pc;
+        oc.line("");
+        oc.body << "  (label " << lbl(in.pc) << ")\n";
+        if (ver_kernel_valid(sh, irep, insns, l, ver, tyf)) emit_ver_kernel(oc, sh, irep, insns, l, ver, tyf, flt_local);
+      }
+      return;
+    }
     // CASE_LIT: the kind of the literal of a `when` at i (its load, a MOVE of the subject and the send of ===, one straight run
     // of the same function or region), or kCaseNone
     auto case_lit = [&](std::size_t i) -> int {
@@ -401,6 +412,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
     for (const VerLoop &l : ver.loops) {
       const VerLoop *vl = l.head == idx ? &l : nullptr;  // (a loop's or a region's guards, in their order)
       if (vl == nullptr || here != nullptr || idx < lit_run_end || idx < def_run_end || (vl->region && !unboxed.empty())) continue;
+      if (vl->kernel && (!unboxed.empty() || !ver_kernel_valid(sh, irep, insns, *vl, ver, tyf))) continue;
       std::map<std::uint32_t, std::string> flags;  // (unboxed Float locals)
       for (const auto &g : vl->guard) {
         if (const auto f = flt_local.find(g.first); f != flt_local.end()) flags[g.first] = f->second.flag;

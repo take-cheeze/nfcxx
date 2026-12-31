@@ -130,6 +130,9 @@ struct LowerOptions {
   // Run a run of arithmetic in a copy when the registers it reads hold what a guard before it tests (mrb_lower.cpp's
   // ver_regions). --no-ver-regions keeps one copy.
   bool ver_regions = true;
+  // Give a small innermost loop that indexes Arrays an unboxed body (mrb_lower_plans.hpp's ver_kernel_plan). --no-ver-kernel
+  // leaves such a loop as it is.
+  bool ver_kernel = true;
   // Route multi-target sends through mrbbc_user_call_kw instead of inlining a dispatch tree at every call site.
   bool shared_dispatch = false;
   // Direct static sends (on by default; --no-direct-static-sends turns it off): a self call of a name the program defines

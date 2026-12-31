@@ -6049,6 +6049,49 @@ The block-taking builtins rpg-maker-clone's engine uses (CRuby's semantics):
   (CRuby's, as the pinned mruby has no `chomp:` and keeps every newline of a paragraph), `rterr/each_line_sep_type.rb`,
   `tests/bc2cpp/mrbbc_uv.rb`.
 
+### An unboxed body for a loop with indexing (VER_KERNEL)
+
+"Loops versioned on their operands' types" does not take a loop with a `GETIDX`, a `SETIDX` or a send, so the pixel
+loops of a renderer (`dst[off + x] = cmap[src[(py - ray * xs[x]).to_i & 63]]`) ran the generic code: each operation
+tested its operands' kinds, each Float local was read through its box. `ver_kernel_plan` (`mrb_lower_plans.hpp`) takes
+such a loop (up to 96 instructions) when every instruction is one of: the versioned loop's opcodes, `GETIDX`, `SETIDX`,
+`to_i` and `truncate` (FLT_CONV's condition: the program defines no method of the name), `& | ^ >> %` (`inline_binary`'s
+condition: the name is not the program's, a native's or a top-level method, and not in module mode), and a `GETCONST`
+that `--closed-consts` resolves to a small Integer's immediate. The layout must be the plain one (value 8, pointer 8,
+no reference counts, not compact, `flt_inline` on, `[]` and `[]=` of an Array not the program's: `ary_index_plain`).
+
+The plan gives each register that is live into the loop a guess (an Array, a small Integer, a Float; a register that
+meets a Float in an operator or is truncated is guessed a Float), runs the type facts over a copy of the loop with those
+as seeds and with a guess for each read's result (`VerFacts::results`), and repeats until the guesses hold around the
+back edge. The guard at the loop's entry tests every guess once (an Array: its kind byte; a Float: a boxed Float or
+the function's unboxed local; a register that is no input: that no unboxed local's flag is set). The body
+(`emit_ver_kernel`) is emitted by its own emitter with one IR variable per register and form (an untagged Integer, a
+double, a word, an Array's pointer), so nothing is boxed and no kind is tested again except where the body cannot know:
+
+- an Array read tests the index against the length (a negative index is added to the length first), then the item: an
+  Integer guess needs the tag bit, a Float guess the item word 8 with the double in the Floats' buffer, or a boxed Float;
+- an Array write tests the frozen bit and the index, and a Float is stored only into an Array that keeps its Floats in
+  the buffer;
+- `+ - *` test for leaving the small range (the factors of a `*` must fit 32 bits), `/` and `%` a zero or −1 divisor,
+  `to_i` that the Float is inside ±4e18 (so not an infinity and not a NaN).
+
+Whatever fails leaves **before** the instruction: the live registers are written back (Integers tagged, Floats to their
+unboxed local or boxed) and control goes to the same instruction of the loop's generic copy, whose facts at that
+landing are the original loop's restricted to the live registers. So the generic code raises the errors, makes the
+Bignums, calls a subclass's `[]`, grows the Array on a write past its end; the body never does. Nothing in the body
+calls, allocates or runs program code, so an Array's length and buffer are read again at each access and no other
+state can change under it. `--no-ver-kernel` (`BC2CPP_MRBBC_NO_VER_KERNEL=1` through bc2cpp) turns it off.
+
+`ver_kernel.rb` runs the static path and gives the guard and the middle of the body what they do not expect: Integers
+for Floats and Floats for Integers, a Float bound, items that are `nil`, a Bignum, a String, `false`; indices past the
+end (read and write), negative ones; Floats outside the Integer range, infinities and NaN; a frozen Array, a subclass
+with its own `[]`, another class with `[]` and `[]=`, a Hash, a String, `nil`; the same Array read and written; overflow
+of the counter and of a product; `break` and `next`; a Float local unboxed before the loop and used after it; a loop in
+a block. `ver_kernel_redef.rb` redefines `Integer#&`, `Integer#%` and `Float#to_i`: the loop gets no body.
+
+Not done: a loop with a send that stays a call, an instance variable or an upvalue; hoisting the tests that do not
+change (an Array's length when the loop does not write it, the bounds of `to_i`, which `cf2i` tests once more).
+
 ### DOOM Ruby's render benchmark
 
 `tests/bc2cpp/run_doom.sh` builds [DOOM Ruby](https://github.com/khasinski/doom)'s headless benchmark (`bin/doom --bench`:
@@ -6073,7 +6116,10 @@ the process, the same bundle on every runtime; medians):
 | TruffleRuby 40.1.1 (native) | 160.6 | 259.3 |
 | monoruby 0.3.0 | 283.3 | 293.3 |
 
-(The day before, with other suites running: mrbbc 68.5, YJIT 79.8.) TruffleRuby's picture differs from the others' in
+(The day before, with other suites running: mrbbc 68.5, YJIT 79.8. With VER_KERNEL, later the same day on a busier
+machine, three interleaved runs of the build before it and the build with it: 117.4 and 134.8 frames a second over the
+3000 frames, 118.1 and 143.0 in the second half; the same runs gave YJIT 74.9, ZJIT 82.5, TruffleRuby 131.2 and 238.5
+in the second half, monoruby 238.4.) TruffleRuby's picture differs from the others' in
 38 of 76,800 pixels (the others agree to the byte), so its checksum is its own. Instructions a frame in the steady state
 (callgrind, a 60-frame run less a 20-frame one), by change:
 
@@ -6085,18 +6131,16 @@ the process, the same bundle on every runtime; medians):
 | LITERAL_SEND, wide Structs static, `__method__`: type flow on | 101.1M | 59.0M | 42.1M |
 | short ways for `[a, b].min`, `clamp`, a Range's `each` | 95.2M | 59.0M | 36.2M |
 | FLT_CONV in the lowered code | 94.6M | 61.6M | 33.0M |
+| VER_KERNEL (`draw_span`'s loop: 24.0M to 10.3M) | 80.9M | 47.9M | 33.0M |
+| VER_KERNEL with closed constants in the body (`draw_wall_column_ex`: 7.4M to 3.9M) | 77.5M | 44.5M | 33.0M |
 
 What is left, by size:
 
-- `draw_span` (the floor and ceiling loop) is 24M, a quarter of the frame, and `draw_wall_column_ex` 7.4M: 50,500
-  pixels at about 475 instructions each, all in lowered code (no call is left in the loop; `mrbbc_binop_at` and
-  `mrbbc_getidx_at` run once a span). The loop has about twenty operations (three Float Array reads, four Float
-  operators, two `to_i`, two `&`, two Integer operators, two more reads, a write, the counter), and each tests its
-  operands' kinds: the locals `perp_dist`, `player_x`, `neg_player_y` are boxed Floats read through their boxes, `x` and
-  `row_offset` are Integers whose tag is tested, and each Array is tested for being an Array with the item's kind.
-  "Loops versioned on their operands' types" does not take a loop with a `GETIDX`, a `SETIDX` or a send; taking those
-  (the Arrays' kinds in the guard, the Float locals unboxed in the fast copy, FLT_CONV's sends allowed) is the next step
-  and the largest one. monoruby and TruffleRuby compile such a loop from the types they saw.
+- `draw_span` is 10.3M and `draw_wall_column_ex` 3.9M after VER_KERNEL: about 190 instructions a pixel of the span
+  loop. Its Float tables (`xs[x]`) are Arrays of boxed Floats, so each read tests the item's kind and loads through the
+  box; each Array's length is read again at each access; `to_i` tests its range twice (the body's test and `cf2i`'s) with
+  the bounds made again each time; and pathb-cg spills several of the body's values. monoruby and TruffleRuby compile
+  such a loop from the types they saw, with the invariant tests hoisted.
 - The blocks of the seg and column loops (`mrb_b93` 5.1M, `mrb_b77` 3.8M, `mrb_b80` 3.6M, `mrb_b87` 2.8M, `mrb_b95`
   2.3M) and `draw_two_sided_seg_column` 3.3M: Struct readers through ATTR_SITE's cell (a class and an epoch test each) and `mrbbc_getiv_ic` where the object's class is not known.
 - The runtime's iteration (`mrbbc_it_next` 2.8M, `mrbbc_yield` 2.7M for `reverse_each`, `mrbbc_user_yield` 1.3M), the
