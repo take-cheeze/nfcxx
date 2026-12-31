@@ -103,6 +103,9 @@ module UopGen
           bad unless @s.empty?
         end
 
+        # What `work` or the variables make, which need not be a number.
+        def value(env) = @f.call(env)
+
         def call(env = {})
           Float(@f.call(env))
         rescue Undefined, FloatDomainError
