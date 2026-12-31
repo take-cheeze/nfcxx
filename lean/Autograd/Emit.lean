@@ -524,9 +524,9 @@ def emitOp (c : EmCtx) (e : Em) (k : Nat) (op : Op) : Except String Em :=
   | .sumTo pre sa t a => .ok (emSumTo e out (nm a) pre sa t)
   | .konst id _ =>
     let desc := constDesc c id
-    if desc.startsWith "recip:" && !isDigits (desc.drop 6) then
+    if desc.startsWith "recip:" && !isDigits (desc.drop 6).copy then
       -- 1 over a count with a symbolic size in it: the count, from the sizes at run time.
-      let m := monoOfText c.p ((desc.drop 6).splitOn "*") (1, [])
+      let m := monoOfText c.p ((desc.drop 6).copy.splitOn "*") (1, [])
       let (e1, start) := e.scalar ("float:" ++ toString m.1)
       match symCount c.p c.srcs e1 start m.2 with
       | .error x => .error x
@@ -582,7 +582,7 @@ def emitOp (c : EmCtx) (e : Em) (k : Nat) (op : Op) : Except String Em :=
       .ok (e6.node "Div" out [equal, count] "")
   | .scale kid a =>
     let desc := constDesc c kid
-    if desc.startsWith "cast:" then .ok (e.node "Cast" out [nm a] ("to=" ++ desc.drop 5))
+    if desc.startsWith "cast:" then .ok (e.node "Cast" out [nm a] ("to=" ++ (desc.drop 5).copy))
     else
       let (e1, k1) := e.scalar desc
       .ok (e1.node "Mul" out [nm a, k1] "")
@@ -634,9 +634,9 @@ def checkDeclared (p : Parsed) : List (List String) → Except String Parsed
 
 def analyzeOnce (lines : List String) (subst : List (String × String)) : Except String Diff :=
   match parseLines
-      { names := #[], shapes := #[], nin := 0, ops := #[], index := mkArray nameBuckets [],
+      { names := #[], shapes := #[], nin := 0, ops := #[], index := Array.replicate nameBuckets [],
         syms := #[], monos := #[], out := none, pfx := "grad_", consts := [], aliases := [], emit := none, wants := [], declared := [],
-        ox := { tens := mkArray nameBuckets [], ints := [], nodes := [], fresh := "pvin_",
+        ox := { tens := Array.replicate nameBuckets [], ints := [], nodes := [], fresh := "pvin_",
                 count := 0, prelude := [] },
         subst := subst }
       lines with

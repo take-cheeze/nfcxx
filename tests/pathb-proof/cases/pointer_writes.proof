@@ -1,0 +1,39 @@
+fn true_ref -> int {
+    ensures { result == 5 }
+}
+fn false_ref -> int {
+    ensures { result == 1 }
+}
+fn true_ptr -> int {
+    ensures { result == 5 }
+}
+fn false_ptr -> int {
+    ensures { result == 1 }
+}
+fn true_member -> int {
+    ensures { result == 7 }
+}
+fn false_member -> int {
+    ensures { result == 1 }
+}
+fn true_other_member -> int {
+    ensures { result == 1 }
+}
+fn false_either (c : bool) -> int {
+    ensures { result == 1 }
+}
+fn false_indirect -> int {
+    ensures { result == 1 }
+}
+fn false_alias (p : int*) (q : int*) -> int {
+    requires { p != nullptr && q != nullptr }
+    ensures { result == 1 }
+}
+fn true_one_param (p : int*) -> int {
+    requires { p != nullptr }
+    modifies { p }
+    ensures { result == 1 }
+}
+fn false_copy -> int {
+    ensures { result == 1 }
+}

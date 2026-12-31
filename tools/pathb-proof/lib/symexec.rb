@@ -95,6 +95,7 @@ module PathbProof
       @default_unroll = default_unroll
       @ptr_width = env.target.pointer_width
       @fresh_counter = 0
+      @address_taken = {}
       @obligations = []
       @lock_edges = []
       @trusted_externs = []
@@ -462,7 +463,11 @@ module PathbProof
           ty = st.regs.key?(reg) ? st.regs[reg][0] : Types::IntType.new(true, 32)
           val, meta = eval_op(stmt[2], st)
           st.regs[reg] = [ty, val]
-          st.addr_meta["reg:#{reg}"] = meta if meta
+          if meta
+            st.addr_meta["reg:#{reg}"] = meta
+          else
+            st.addr_meta.delete("reg:#{reg}")
+          end
         end
         [st]
       when "store"
@@ -473,8 +478,15 @@ module PathbProof
         end
         [st]
       when "copy"
-        if stmt.length >= 4 && stmt[2].is_a?(Sym) && stmt[2].sigil == "$"
-          st.slot_init[stmt[2].name] = true
+        if stmt.length >= 4
+          meta = stmt[2].is_a?(Sym) ? resolve_addr_meta(stmt[2], st) : eval_op(stmt[2], st)[1]
+          if meta
+            forget_param_cells(st, except: meta.base_id) unless meta.base_id.start_with?("slot:")
+            havoc_base(meta.base_id, st)
+          else
+            forget_reachable(st)
+          end
+          st.slot_init[stmt[2].name] = true if stmt[2].is_a?(Sym) && stmt[2].sigil == "$"
         end
         [st]
       when "eval"
@@ -801,7 +813,11 @@ module PathbProof
           sname = addr_op.name
           st.slots[sname] = [ty, val]
           st.slot_init[sname] = true
-          st.addr_meta["slot:#{sname}"] = val_meta if val_meta
+          if val_meta
+            st.addr_meta["slot:#{sname}"] = val_meta
+          else
+            st.addr_meta.delete("slot:#{sname}")
+          end
           return
         elsif addr_op.sigil == "@"
           gname = addr_op.name
@@ -814,13 +830,19 @@ module PathbProof
             end
           end
           st.globals_val[gname] = [ty, val]
+          forget_param_cells(st)
           return
         end
       end
       meta = resolve_addr_meta(addr_op, st)
-      return unless meta
+      return forget_reachable(st) unless meta
 
       check_ptr_alive(meta, "write", st)
+      forget_param_cells(st, except: meta.base_id) unless meta.base_id.start_with?("slot:")
+      if (direct = direct_name(meta, ty, st))
+        return do_store(ty, direct, val, val_meta, st)
+      end
+
       if st.mem_arrays.key?(meta.base_id) && meta.offset
         elem_w, arr = st.mem_arrays[meta.base_id]
         idx = offset_to_index(meta.offset, meta.elem_size)
@@ -828,7 +850,57 @@ module PathbProof
         st.mem_arrays[meta.base_id] = [elem_w, SymExpr::SArrayStore.new(arr, idx, v_adj)]
         return
       end
-      st.scalar_mem[meta.base_id] = val
+      key = cell_key(meta)
+      return havoc_base(meta.base_id, st) unless key
+
+      st.scalar_mem[key] = val
+    end
+
+    # The variable a pointer names, when it points at the start of a local or a global that is not an array and the
+    # access has its width: a write or read through it is one of that variable.
+    def direct_name(meta, ty, st)
+      return nil unless meta.offset.is_a?(SymExpr::SBVVal) && meta.offset.value.zero?
+
+      kind, name = meta.base_id.split(":", 2)
+      return nil if !%w[slot global].include?(kind) || st.mem_arrays.key?(meta.base_id)
+
+      if kind == "slot"
+        declared = @cur_func.slots[name]&.ty
+        return nil unless declared
+        return nil unless declared.is_a?(Types::StructType) || Types.type_size(declared, @mod.layout) == Types.type_size(ty, @mod.layout)
+
+        Sym.new("$", name)
+      else
+        Sym.new("@", name)
+      end
+    end
+
+    # The cell of a scalar that is not a variable: its base, and the byte offset when that is not zero. nil when the
+    # offset is not a number.
+    def cell_key(meta)
+      return meta.base_id if meta.offset.nil?
+      return nil unless meta.offset.is_a?(SymExpr::SBVVal)
+
+      meta.offset.value.zero? ? meta.base_id : "#{meta.base_id}+#{meta.offset.value}"
+    end
+
+    # A write through a parameter or a global may change what another parameter points to: they may alias.
+    def forget_param_cells(st, except: nil)
+      other = ->(k) { k.start_with?("param:") && k.split("+").first != except }
+      st.scalar_mem.delete_if { |k, _| other.call(k) }
+      st.mem_arrays.keys.select { |k| other.call(k) }.each { |k| havoc_base(k, st) }
+      return unless except&.start_with?("param:")
+
+      st.globals_val.each { |k, (ty, _)| st.globals_val[k] = [ty, fresh("alias_g_#{k}", ty)] }
+    end
+
+    # A write through a pointer of unknown origin: it may reach any global, any cell, and any local whose address was
+    # taken.
+    def forget_reachable(st)
+      @address_taken.each_key { |base| havoc_base(base, st) }
+      st.scalar_mem.clear
+      st.mem_arrays.keys.reject { |k| k.start_with?("slot:") }.each { |k| havoc_base(k, st) }
+      st.globals_val.each { |k, (ty, _)| st.globals_val[k] = [ty, fresh("unknown_g_#{k}", ty)] }
     end
 
     def offset_to_index(off, elem_size)
@@ -862,6 +934,7 @@ module PathbProof
           slot = @cur_func.slots[sname]
           cnt = slot && slot.ty.is_a?(Types::ArrayType) ? slot.ty.count : nil
           esz = slot && slot.ty.is_a?(Types::ArrayType) ? Types.type_size(slot.ty.element, @mod.layout) : 1
+          @address_taken["slot:#{sname}"] = true
           bv = base_addr_bv("slot:#{sname}")
           st.path_cond << SymExpr::SBinOp.new("ne", bv, SymExpr::SBVVal.new(0, @ptr_width), 1)
           return [bv, PtrMeta.new("slot:#{sname}", SymExpr::SBVVal.new(0, @ptr_width), esz, cnt, true, false, true)]
@@ -935,12 +1008,16 @@ module PathbProof
         meta = resolve_addr_meta(addr_op, st)
         if meta
           check_ptr_alive(meta, "read", st)
+          if (direct = direct_name(meta, lty, st))
+            return eval_rval([expr[0], expr[1], direct], ty, st)
+          end
           if st.mem_arrays.key?(meta.base_id) && meta.offset
             _, arr = st.mem_arrays[meta.base_id]
             idx = offset_to_index(meta.offset, meta.elem_size)
             return [SymExpr::SArraySelect.new(arr, idx), nil]
           end
-          return [st.scalar_mem[meta.base_id], nil] if st.scalar_mem.key?(meta.base_id)
+          key = cell_key(meta)
+          return [st.scalar_mem[key], nil] if key && st.scalar_mem.key?(key)
         end
         return [fresh("mem", lty), nil]
       end
@@ -1396,6 +1473,14 @@ module PathbProof
         st.mem_arrays[base_id] = [elem_w, SymExpr::SArrayVar.new("mod_arr_#{@fresh_counter}", elem_w)]
       end
       st.scalar_mem[base_id] = fresh_bv("mod_mem", SymExpr.s_width(st.scalar_mem[base_id])) if st.scalar_mem.key?(base_id)
+      st.scalar_mem.delete_if { |k, _| k.start_with?("#{base_id}+") }
+      return unless base_id.start_with?("global:")
+
+      name = base_id.delete_prefix("global:")
+      return unless st.globals_val.key?(name)
+
+      ty = st.globals_val[name][0]
+      st.globals_val[name] = [ty, fresh("mod_g_#{name}", ty)]
     end
 
     def apply_modifies(expr, arg_vals, st, callee_spec: nil)

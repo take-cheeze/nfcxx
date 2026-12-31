@@ -79,13 +79,13 @@ theorem through_length (idx l : List Nat) : (through idx l).length = l.length :=
 
 theorem through_getD (idx l : List Nat) (i : Nat) (hi : i < l.length) :
     (through idx l).getD i 0 = idx.getD (l.getD i 0) 0 := by
-  simp [through, arrayOf_eq, List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_eq_getElem hi, Array.getD_eq_get?]
+  simp [through, arrayOf_eq, List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_eq_getElem hi, Array.getD_eq_getD_getElem?]
 
 theorem pair_correct {x : Img} {h w : Nat} {a b : Op} {new : List Op} (hx : x.Is h w) (ha : okOp h w a = true)
     (hb : okOp (outH h w a) (outW h w a) b = true) (e : pair h w a b = some new) :
     evalOps new x = evalOp b (evalOp a x) := by
   have at_lt : ∀ {n m : Nat} {f : Nat → Nat → Int} {i j : Nat}, i < n → j < m → (img n m f).at' i j = f i j :=
-    fun hi hj => if_pos ⟨hi, hj⟩
+    fun hi hj => ite_eq_left ⟨hi, hj⟩
   unfold pair at e
   split at e
   · next t t' =>
