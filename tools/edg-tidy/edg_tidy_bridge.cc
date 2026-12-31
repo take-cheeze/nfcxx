@@ -2808,13 +2808,17 @@ static a_boolean tidy_small_bit_field(an_expr_node_ptr e) {
   return f != NULL && f->is_bit_field && f->bit_size < targ_sizeof_int * 8;
 }
 
+/* Narrowing in a template instantiation is reported only when asked for. */
+static a_boolean tidy_skips_instantiation(void) {
+  return g_curr_routine != NULL && g_curr_routine->is_template_function && !g_curr_routine->is_specialized &&
+         !g_curr_routine->is_prototype_instantiation &&
+         !edg_tidy_option_bool("bugprone-narrowing-conversions", "WarnWithinTemplateInstantiation", FALSE);
+}
+
 /* bugprone-narrowing-conversions: `src` is implicitly converted to `dst`. */
 static void tidy_report_narrowing(a_type_ptr dst, a_type_ptr src, a_type_ptr dst_written, a_type_ptr src_written,
                                   a_boolean constant, uint32_t line, uint32_t col) {
-  if (g_curr_routine != NULL && g_curr_routine->is_template_function && !g_curr_routine->is_specialized &&
-      !g_curr_routine->is_prototype_instantiation) {
-    return;
-  }
+  if (tidy_skips_instantiation()) return;
   const a_boolean src_int = src->kind == tk_integer && !src->variant.integer.bool_type;
   const a_boolean dst_int = dst->kind == tk_integer && !dst->variant.integer.bool_type;
   a_boolean narrows = FALSE, to_signed = FALSE;
@@ -2864,10 +2868,7 @@ static void tidy_report_pedantic_constant(a_type_ptr dst_written, a_type_ptr src
       !edg_tidy_option_bool("bugprone-narrowing-conversions", "PedanticMode", FALSE)) {
     return;
   }
-  if (g_curr_routine != NULL && g_curr_routine->is_template_function && !g_curr_routine->is_specialized &&
-      !g_curr_routine->is_prototype_instantiation) {
-    return;
-  }
+  if (tidy_skips_instantiation()) return;
   const std::string msg = "constant value should be of type of type " + tidy_quoted_type(dst_written) +
                           " instead of " + tidy_quoted_type(src_written);
   push_sem_diag(EDG_SEM_NARROWING_CONVERSION, "bugprone-narrowing-conversions", line, col, msg.c_str(), NULL);
