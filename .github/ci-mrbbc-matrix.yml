@@ -34,6 +34,12 @@
     MRBBC_BACKEND=c MRBBC_LOWER_FLAGS=--compact bundle exec tests/mrbbc/lower/run.sh
     MRBBC_BACKEND=c bundle exec tests/mrbbc/lower/run.sh
     RT_CFLAGS=-DMRBBC_GC_SPLIT=1 MRBBC_LOWER_FLAGS=--gc-split bundle exec tests/mrbbc/lower/run.sh
+    # worker threads (thread_ractor_*, which the runs above skip): as built, and under ThreadSanitizer where the compiler has
+    # it, where a report ends the program with a status of its own
+    RT_CFLAGS='-DMRBBC_THREADS=1 -pthread' MRBBC_LOWER_FLAGS=--thread-state MRBBC_LOWER_ONLY='thread_ractor_*' bundle exec tests/mrbbc/lower/run.sh
+    if echo 'int main(void){return 0;}' | cc -x c -fsanitize=thread -o "$RUNNER_TEMP/tsan_probe" - 2> /dev/null && "$RUNNER_TEMP/tsan_probe"; then
+      RT_CFLAGS='-DMRBBC_THREADS=1 -pthread -fsanitize=thread -g' MRBBC_LOWER_FLAGS=--thread-state MRBBC_LOWER_ONLY='thread_ractor_*' bundle exec tests/mrbbc/lower/run.sh
+    fi
     bundle exec tests/mrbbc/source_positions/run.sh
     bundle exec tests/mrbbc/rerun/run.sh
     bundle exec tests/mrbbc/backtrace/run.sh

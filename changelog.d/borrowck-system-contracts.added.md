@@ -1,0 +1,1 @@
+- Borrow checker contracts for `std::chrono::steady_clock::now()`, `system_clock::now()`, `std::thread::hardware_concurrency()`, `flock`, `sysconf`, `pipe2` and directory streams (`opendir`, `fdopendir`, `readdir`, `closedir`, `dirfd`).

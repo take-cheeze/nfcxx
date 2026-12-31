@@ -355,4 +355,15 @@ mkdir "$work/partsj"
 for g in "$work"/partsa/b*; do
   cmp -s "$g" "$work/partsj/${g##*/}" || { echo "FAIL: --jobs=3: ${g##*/} differs"; exit 1; }
 done
+# The lanes (FlatLanes, read_lanes: a compiled helper with worker threads; anything else reads and measures in one go): every
+# file read in pieces of any size by 4 lanes (its unused definitions left out by them first, FlatPrefilter), and its parts
+# measured by them, gives what one reader gives. (The parts written by lanes are the --jobs=3 ones above.) So do the
+# inliner's first walk of the functions and the tables of --hoist-pure, which lanes make for a file of any size here.
+lanes_bad=0
+for f in "$work/parts.ir" "$work/forms.ir" tests/pathb-ir/*.ir; do
+  "${flat[@]}" --prune-unused --inline --hoist-pure "$f" > "$work/one.out" 2> /dev/null; a=$?
+  "${flat[@]}" --prune-unused --inline --hoist-pure --jobs=4 --lanes-min=1 "$f" > "$work/lanes.out" 2> /dev/null; b=$?
+  if [ "$a" != "$b" ] || ! cmp -s "$work/one.out" "$work/lanes.out"; then echo "FAIL $f: --jobs=4 --lanes-min=1 ($a, $b)"; lanes_bad=1; fi
+done
+[ "$lanes_bad" = 0 ] || exit 1
 echo "pathb-ir-flat: $n files, the same output as pathb-ir-opt.rb"

@@ -23,7 +23,7 @@ static const struct {
     {"cmath", "abs acos asin atan atan2 ceil cos cosh exp exp2 fabs floor fmod frexp ldexp log log10 log2 log1p "
               "modf pow sin sinh sqrt cbrt tan tanh round lround llround trunc fmin fmax isnan isinf isfinite "
               "signbit hypot copysign nearbyint rint lrint fma remainder expm1 NAN INFINITY HUGE_VAL float_t "
-              "double_t isnormal fpclassify fdim nextafter ceilf floorf sqrtf fabsf powf sinf cosf"},
+              "double_t isnormal fpclassify asinh acosh atanh erf erfc tgamma lgamma logb ilogb scalbn fdim nextafter ceilf floorf sqrtf fabsf powf sinf cosf"},
     {"csetjmp", "setjmp longjmp jmp_buf"},
     {"csignal", "signal raise sig_atomic_t SIGABRT SIGFPE SIGILL SIGINT SIGSEGV SIGTERM SIG_DFL SIG_IGN SIG_ERR"},
     {"cstdarg", "va_list va_start va_arg va_end va_copy"},
@@ -71,7 +71,7 @@ static const struct {
                   "lexicographical_compare lexicographical_compare_three_way next_permutation prev_permutation "
                   "shift_left shift_right swap"},
     {"any", "any any_cast bad_any_cast make_any"},
-    {"array", "array to_array begin end rbegin rend size empty data swap get tuple_size tuple_element"},
+    {"array", "array to_array begin end rbegin rend size empty data get tuple_size tuple_element"},
     {"atomic", "atomic atomic_ref atomic_flag memory_order memory_order_relaxed memory_order_acquire "
                "memory_order_release memory_order_acq_rel memory_order_seq_cst atomic_bool atomic_int "
                "atomic_size_t atomic_uint atomic_long atomic_uint64_t atomic_thread_fence atomic_load "
@@ -86,13 +86,13 @@ static const struct {
     {"concepts", "same_as derived_from convertible_to integral floating_point signed_integral unsigned_integral "
                  "invocable predicate movable copyable regular semiregular equality_comparable totally_ordered"},
     {"condition_variable", "condition_variable condition_variable_any cv_status notify_all_at_thread_exit"},
-    {"deque", "deque erase erase_if begin end rbegin rend size empty data swap"},
+    {"deque", "deque erase erase_if begin end rbegin rend size empty data "},
     {"exception", "exception exception_ptr bad_exception nested_exception current_exception rethrow_exception "
                   "make_exception_ptr terminate set_terminate uncaught_exception uncaught_exceptions "
                   "throw_with_nested rethrow_if_nested"},
     {"execution", "execution"},
     {"filesystem", "filesystem hash"},
-    {"forward_list", "forward_list erase erase_if begin end size empty data swap"},
+    {"forward_list", "forward_list erase erase_if begin end size empty data "},
     {"fstream", "fstream ifstream ofstream filebuf wfstream wifstream wofstream basic_fstream basic_ifstream "
               "basic_ofstream basic_filebuf"},
     {"functional", "function bind bind_front ref cref reference_wrapper plus minus multiplies divides modulus "
@@ -121,10 +121,10 @@ static const struct {
                  "output_iterator_tag forward_iterator_tag bidirectional_iterator_tag random_access_iterator_tag "
                  "contiguous_iterator_tag"},
     {"limits", "numeric_limits float_round_style float_denorm_style"},
-    {"list", "list erase erase_if begin end rbegin rend size empty data swap"},
+    {"list", "list erase erase_if begin end rbegin rend size empty data "},
     {"locale", "locale use_facet has_facet isspace isprint iscntrl isupper islower isalpha isdigit ispunct "
                "isxdigit isalnum isgraph toupper tolower ctype codecvt numpunct wstring_convert"},
-    {"map", "map multimap erase_if begin end rbegin rend size empty swap"},
+    {"map", "map multimap erase_if begin end rbegin rend size empty "},
     {"memory", "unique_ptr shared_ptr weak_ptr make_unique make_shared allocate_shared make_unique_for_overwrite "
                "static_pointer_cast dynamic_pointer_cast const_pointer_cast reinterpret_pointer_cast "
                "enable_shared_from_this default_delete allocator allocator_traits pointer_traits addressof align "
@@ -152,7 +152,7 @@ static const struct {
     {"regex", "regex wregex basic_regex smatch cmatch wsmatch ssub_match csub_match sub_match match_results "
               "regex_match regex_search regex_replace regex_iterator sregex_iterator cregex_iterator "
               "sregex_token_iterator regex_token_iterator regex_error regex_constants regex_traits"},
-    {"set", "set multiset erase_if begin end rbegin rend size empty swap"},
+    {"set", "set multiset erase_if begin end rbegin rend size empty "},
     {"shared_mutex", "shared_mutex shared_timed_mutex shared_lock"},
     {"source_location", "source_location"},
     {"span", "span as_bytes as_writable_bytes dynamic_extent"},
@@ -164,9 +164,9 @@ static const struct {
     {"streambuf", "streambuf wstreambuf basic_streambuf"},
     {"string", "string_view string wstring u8string u16string u32string basic_string char_traits to_string to_wstring stoi "
                "stol stoll stoul stoull stof stod stold getline erase erase_if begin end rbegin rend size empty "
-               "data swap hash literals string_literals pmr"},
+               "data hash literals string_literals pmr"},
     {"string_view", "string_view wstring_view u16string_view u32string_view u8string_view basic_string_view hash "
-                    "literals string_view_literals"},
+                    "literals string_view_literals swap"},
     {"system_error", "error_code error_condition error_category system_error errc system_category "
                      "generic_category make_error_code make_error_condition is_error_code_enum hash"},
     {"thread", "thread jthread this_thread hash"},
@@ -190,8 +190,8 @@ static const struct {
                     "underlying_type_t is_lvalue_reference_v is_rvalue_reference_v extent remove_extent_t hash"},
     {"typeindex", "type_index hash"},
     {"typeinfo", "type_info bad_cast bad_typeid"},
-    {"unordered_map", "unordered_map unordered_multimap erase_if begin end size empty swap"},
-    {"unordered_set", "unordered_set unordered_multiset erase_if begin end size empty swap"},
+    {"unordered_map", "unordered_map unordered_multimap erase_if begin end size empty "},
+    {"unordered_set", "unordered_set unordered_multiset erase_if begin end size empty "},
     {"utility", "pair make_pair swap exchange forward move move_if_noexcept declval as_const to_underlying "
                 "in_place in_place_t in_place_type in_place_type_t in_place_index in_place_index_t "
                 "piecewise_construct piecewise_construct_t integer_sequence index_sequence make_index_sequence "
@@ -200,6 +200,6 @@ static const struct {
     {"valarray", "valarray slice gslice"},
     {"variant", "variant visit get get_if holds_alternative monostate bad_variant_access variant_size "
                 "variant_size_v variant_alternative variant_alternative_t variant_npos hash"},
-    {"vector", "vector erase erase_if begin end rbegin rend size empty data swap hash"},
+    {"vector", "vector erase erase_if begin end rbegin rend size empty data hash"},
     {"version", ""},
 };

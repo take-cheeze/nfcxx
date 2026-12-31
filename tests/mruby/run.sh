@@ -168,6 +168,9 @@ emit_cmp() {
   # the oracle called the IR malformed (1)
   if [ $rcp = 1 ] && [ $rcr = 3 ] && grep -qE '^error: abi-type .*: alignment (32|64)$' "$tmp/em.orc.err" &&
      grep -qE '^refused: abi-type .*: alignment (32|64) \(a class with an AVX vector\)$' "$tmp/em.rb.err"; then emit_rc=3; return; fi
+  # known difference: the conversion of a small Integer constant to a float is the float itself (a copy of d_N or s_N); the
+  # oracle converts at run time
+  sed -E -i 's/^(\t%[A-Za-z0-9_.]+ =([sd])) s[wl]tof (-?[0-9]{1,9})$/\1 copy \2_\3/; s/^(\t%[A-Za-z0-9_.]+ =([sd])) u[wl]tof ([0-9]{1,9})$/\1 copy \2_\3/' "$tmp/em.orc.out"
   if [ $rcp -ne $rcr ]; then report fail "pathb-qbe-emit $label: exit status oracle=$rcp rb=$rcr"; head -2 "$tmp/em.orc.err" "$tmp/em.rb.err"; emit_rc=-1
   elif ! cmp -s "$tmp/em.orc.out" "$tmp/em.rb.out"; then report fail "pathb-qbe-emit $label: output differs"; diff "$tmp/em.orc.out" "$tmp/em.rb.out" | head -5; emit_rc=-1
   elif ! cmp -s "$tmp/em.orc.err" "$tmp/em.rb.err"; then report fail "pathb-qbe-emit $label: stderr differs"; head -2 "$tmp/em.orc.err" "$tmp/em.rb.err"; emit_rc=-1

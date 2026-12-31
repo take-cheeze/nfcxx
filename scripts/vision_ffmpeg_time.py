@@ -387,6 +387,59 @@ def _telecine(f, o):
     return out if len(out) > 1 else out[0]
 
 
+def _detelecine(f, o):
+    """vf_detelecine.c, run on the numbers of the frames: each result is a whole frame, or a field of one frame and the other
+    field of the frame before it. What it keeps goes round with the pattern, which then repeats."""
+    first, pattern = _choice(o, "first_field", "top", _TOP), o.get("pattern", "23")
+    if not pattern.isdigit() or not pattern.isascii() or "0" in pattern:  # a 0 takes no frame, but ffmpeg's rate counts it
+        raise ValueError(f"the pattern {pattern}")
+    if _int(o, "start_frame", 0, 0, 13):
+        raise ValueError("start_frame")
+    results = []  # (the frame for one field, that for the other, the frame that they come with)
+    pos, skip, kept, n = 0, 0, None, 0
+
+    def length():
+        nonlocal pos
+        got = 0
+        while not got and pos < len(pattern):
+            got, pos = int(pattern[pos]), pos + 1
+        pos %= len(pattern)
+        return got
+
+    while not n or pos or skip or kept is not None:
+        if n >= 64:
+            raise ValueError(f"the pattern {pattern}")
+        if skip >= 2:
+            skip -= 2
+        elif skip:
+            kept, skip = n, 0
+        else:
+            count = length()
+            if count == 1 and kept is not None:
+                results.append((kept, kept, n))
+                count, kept = length(), None
+            if count and kept is not None:
+                results.append((n, kept, n))
+                kept = n if count <= 2 else None
+                count = max(count - 3, 0)
+            elif count:
+                results.append((n, n, n))
+                if count == 1:
+                    kept = n
+                count = count - 2 if count >= 2 else 0
+            if count == 1 and kept is not None:
+                count, kept = 0, None
+            skip = count
+        n += 1
+    if not results:
+        raise ValueError(f"the pattern {pattern}")
+    out = Results()
+    for a, b, after in results:
+        fs = f.times([a, b], False, step=n, after=after)
+        out.append(fs[0] if a == b else _fields(fs, not first))
+    return out if len(out) > 1 else out[0]
+
+
 # --- other numbers of frames
 
 def _setpts(f, o):
@@ -1139,6 +1192,7 @@ FILTERS = {
     "tinterlace": (("gray", *P4), ["mode", "flags"], one(_tinterlace)),
     "interlace": (("gray", *P4), ["scan", "lowpass"], one(_interlace)),
     "telecine": (ALL, ["first_field", "pattern"], one(_telecine)),
+    "detelecine": (ALL, ["first_field", "pattern", "start_frame"], one(_detelecine)),
     "framestep": (ALL, ["step"], one(_framestep)),
     "setpts": (ALL, ["expr"], one(_setpts)),
     "fps": (ALL, ["fps", "start_time", "round", "eof_action"], one(_fps)),

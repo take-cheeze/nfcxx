@@ -163,6 +163,69 @@ class Ints:
                                            num_scan_inputs=1, scan_input_axes=[axis], scan_output_axes=[axis]))
         return Val(v.h, v.w, lo, hi, i32=out)
 
+    def _float_body(self, what, dims):
+        return helper.make_tensor_value_info(what, TensorProto.FLOAT, dims)
+
+    def lrec(self, u, a, axis, back=False):
+        """What goes along the rows (axis 3) or down the columns (2), or backwards (back): r = u at the first place, then
+        r = u + a * r, in float32 rounded in that order. u and a are Reals, a from 0 to below 1 and 0 at the first place.
+        An ONNX Scan from a state of zeros; host_image knows this body."""
+        assert axis in (2, 3) and u.dtype is np.float32 and a.dtype is np.float32 and 0 <= a.lo and a.hi < 1
+        n = [u.w, u.h][axis - 2]  # the places of the state
+        self.count += 1
+        name = f"{self.prefix}s{self.count}"
+
+        def node(op, ins, out):
+            return helper.make_node(op, [f"{name}_{i}" for i in ins], [f"{name}_{out}"])
+        state = [1, 1, n]
+        body = helper.make_graph(
+            [node("Mul", ("a", "r"), "m"), node("Add", ("u", "m"), "new"), node("Identity", ("new",), "out")],
+            name, [self._float_body(f"{name}_{i}", state) for i in ("r", "u", "a")],
+            [self._float_body(f"{name}_{i}", state) for i in ("new", "out")])
+        out = f"{self.prefix}n{self.count}"
+        way = [int(back)]
+        self.nodes.append(helper.make_node(
+            "Scan", [self.const(np.zeros(state, np.float32), np.float32), u.name, a.name], [f"{out}_last", out], body=body,
+            num_scan_inputs=2, scan_input_axes=[axis, axis], scan_input_directions=way * 2, scan_output_axes=[axis],
+            scan_output_directions=way))
+        return Real(self, u.h, u.w, out, u.lo if u.lo >= 0 else -1e30, max(u.hi, 0) / (1 - a.hi) * 1.01)
+
+    def dblur_rows(self, s, first, b0, b1, q, c, xback, yback):
+        """vf_dblur.c's recursion over the rows s, down (up: yback) from the row `first` before them, each along x (backwards:
+        xback): f = b0 s + b1 p + g and g = q f + c p, with p the row before; at the first place g = q s + c s. A Scan over
+        the rows whose body is a Scan along a row; host_image knows these bodies."""
+        assert first.h == 1 and first.w == s.w and s.dtype is np.float32
+        w = s.w
+        self.count += 1
+        name = f"{self.prefix}s{self.count}"
+
+        def node(op, ins, out, **attrs):
+            return helper.make_node(op, [f"{name}_{i}" for i in ins], [f"{name}_{out}"], **attrs)
+        inits = [numpy_helper.from_array(np.asarray(value, dtype), f"{name}_{what}") for what, value, dtype in
+                 (("b0", b0, np.float32), ("b1", b1, np.float32), ("q", q, np.float32), ("c", c, np.float32),
+                  ("shift", [w + x if x == (w - 1 if xback else 0) else x + (1 if xback else -1) for x in range(w)], np.int64),
+                  ("at", w - 1 if xback else 0, np.int64))]
+        inner = helper.make_graph(
+            [node("Mul", ("q", "f_"), "h"), node("Add", ("h", "Bx"), "g"), node("Add", ("Ax", "g"), "f"), node("Identity", ("f",), "fo")],
+            f"{name}_in", [self._float_body(f"{name}_{i}", [1, 1]) for i in ("f_", "Ax", "Bx")],
+            [self._float_body(f"{name}_{i}", [1, 1]) for i in ("f", "fo")])
+        body = helper.make_graph(
+            [node("Mul", ("b0", "s"), "m0"), node("Mul", ("b1", "p"), "m1"), node("Add", ("m0", "m1"), "A"),
+             node("Concat", ("p", "s"), "both", axis=2), node("Gather", ("both", "shift"), "left", axis=2), node("Mul", ("c", "left"), "B"),
+             node("Gather", ("s", "at"), "start", axis=2),
+             helper.make_node("Scan", [f"{name}_start", f"{name}_A", f"{name}_B"], [f"{name}_end", f"{name}_row"], body=inner,
+                              num_scan_inputs=2, scan_input_axes=[2, 2], scan_input_directions=[int(xback)] * 2,
+                              scan_output_axes=[2], scan_output_directions=[int(xback)]),
+             node("Identity", ("row",), "out")],
+            name, [self._float_body(f"{name}_{i}", [1, 1, w]) for i in ("p", "s")],
+            [self._float_body(f"{name}_{i}", [1, 1, w]) for i in ("row", "out")], inits)
+        out = f"{self.prefix}n{self.count}"
+        start = self.op("Reshape", first.name, self.const([1, 1, w], np.int64))
+        self.nodes.append(helper.make_node(
+            "Scan", [start, s.name], [f"{out}_last", out], body=body, num_scan_inputs=1, scan_input_axes=[2],
+            scan_input_directions=[int(yback)], scan_output_axes=[2], scan_output_directions=[int(yback)]))
+        return Real(self, s.h, w, out, -1e30, 1e30)
+
     def mul(self, a, k):
         if isinstance(k, Val):
             ends = [x * y for x in (a.lo, a.hi) for y in (k.lo, k.hi)]

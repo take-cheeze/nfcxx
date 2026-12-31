@@ -293,6 +293,9 @@ long mrbbc_method_enter_bind4(MrbbcGCFrame *f, const MV *argv, long argc_kw, lon
 /* The same for a block (mrbbc_gc_enter, self, mrbbc_bind with no keywords) */
 long mrbbc_block_enter_bind4(MrbbcGCFrame *f, const MV *argv, long argc, long desc);
 void mrbbc_frame_link(MrbbcGCFrame *f, MV *frame, long n);
+/* FAST_ENTRY: takes back the writes a method's fast code logged before it left, last first (the log: a count, then an
+ * address and the word it held for each write), for a caller that then makes the call as it was (fe_wrap). */
+void mrbbc_fe_undo(void *log);
 /* The runtime's state that the lowered code reads and writes by name (the lowering's RT_DIRECT, mrb_lower.cpp), so that its
  * commonest steps are loads and stores instead of calls: the innermost registered frame (mrbbc_frame_link, mrbbc_gc_leave),
  * the alias owner a lookup leaves for the next frame, the pending exit (mrbbc_unwinding), and the epochs the inline caches
@@ -314,6 +317,8 @@ extern RT_TLS struct MClass *mrbbc_rt_alias_owner;
 extern struct MClass *mrbbc_rt_pkarr;
 extern RT_TLS int mrbbc_rt_unwind_pending;
 extern unsigned long mrbbc_rt_ivar_epoch, mrbbc_rt_meth_epoch;
+/* IVAR_DIRECT: the object of a failed guard, frozen and with every slot unset (mrbrt.c) */
+extern unsigned char *mrbbc_rt_iv_poison;
 /* CASE_GUARD: 0 while the == and the === of a Symbol, String, Integer, nil, true and false are the core's, 1 when a method table
  * changed since that was last looked up, 2 when the program has one of its own. Lowered code tests a literal in place only at 0. */
 extern int mrbbc_rt_case_eq;
@@ -565,6 +570,8 @@ void mrbbc_object_class(MV *dst);
 void mrbbc_getconst(MV *dst, const char *name);
 /* A constant read in a lexical scope ("Outer::Inner", "" at the top level), innermost first, then as mrbbc_getconst. */
 void mrbbc_getconst_lex(MV *dst, const char *scope, const char *name);
+/* CONST_SITE: the same read with the site's cell (32 zero bytes), which the lowered code tests before it calls */
+void mrbbc_getconst_lex_c(MV *dst, const char *scope, const char *name, void *cell);
 /* SCOPE_BODY: the class body number id of the program opens the class (a scope "Outer::Item#3,1" reads the classes of the
  * bodies 3 and 1 by them, whatever class has the name now; "^3" is the singleton class of body 3's) */
 void mrbbc_scope_body(const MV *cls, int id);
@@ -942,6 +949,8 @@ void mrbbc_str_modify(const MV *v);
 /* v's bytes as a C string: NUL-terminated in place when its buffer has room, else NULL */
 const char *mrbbc_str_cstr_inplace(const MV *v);
 int mrbbc_str_view(const MV *value, const char **data, long *size);
+/* path, made size bytes long and mapped for writing, as a binary String in dst that cannot grow; 0 where it cannot be */
+int mrbbc_str_map_file(MV *dst, const char *path, long long size);
 /* a String's encoding (MRBBC_ENC_UTF8 0, BINARY 1, US-ASCII 2), -1 for another value; and its change (a byte-level relabel, as
  * force_encoding) */
 int mrbbc_str_enc(const MV *value);
@@ -990,6 +999,9 @@ void mrbbc_symtab_extra(long total);
 void mrbbc_static_mixins(void);
 void mrbbc_core_first_name(const char *name);
 void mrbbc_static_names_init(const char *const *names, long n);
+/* COMPUTED_SEND_GUARD: the names a computed send may not select, each between spaces: strict whatever the receiver's
+ * method is, own when the receiver has no method of the program's of the name (the lowering's flow_guard_names) */
+void mrbbc_send_guard_init(const char *strict, const char *own);
 int mrbbc_find_shared_i(long finder, const MV *self, const MV *recv, int sym, long argc, long kw);
 int mrbbc_find_any_i(const MV *self, int sym, long argc, long kw);
 int mrbbc_find_send_self_i(const MV *self, const MV *recv, int sym, long argc, long kw);
@@ -1012,6 +1024,7 @@ void mrbbc_ivl_static(const MV *cls, const char *const *names, long n);
 void mrbbc_ivl_static_k(const MV *cls, const unsigned char *keys, long n);
 void mrbbc_getconst_i(MV *dst, int name);
 void mrbbc_getconst_lex_i(MV *dst, int scope, int name);
+void mrbbc_getconst_lex_c_i(MV *dst, int scope, int name, void *cell);
 void mrbbc_getconst_ds_i(MV *dst, int slot, int scope, int name);
 void mrbbc_getconst_ds0_i(MV *dst, int slot, int name);
 void mrbbc_getmcnst_ds_i(MV *dst, int slot, int name);
@@ -1506,6 +1519,7 @@ void mrbbc_fiber_yield(MV *dst, MV *argv, long argc);
 void mrbbc_fiber_alive(MV *dst, const MV *recv);
 /* ThreadRactor (mrbrt.c, "ThreadRactor"): value_of(r), make_shareable(v) and shareable?(v); ThreadRactor.new { } is mrbbc_new_blk's */
 void mrbbc_ractor_value_of(MV *dst, const MV *recv, const MV *r);
+void mrbbc_ractor_value(MV *dst, const MV *recv); /* r.value: dst may be recv; NoMethodError for any other receiver */
 void mrbbc_ractor_make_shareable(MV *dst, const MV *recv, const MV *v);
 void mrbbc_ractor_shareable(MV *dst, const MV *recv, const MV *v);
 void mrbbc_array_new_blk(MV *dst, const MV *cls, const MV *count, const MV *blk);
@@ -1624,6 +1638,8 @@ void mrbbc_require(MV *dst, const MV *feature);
 typedef int (*MrbbcRequireFn)(MV *dst, const MV *feature);
 extern MrbbcRequireFn mrbbc_require_hook;
 int mrbbc_find_dyn(const MV *recv, const MV *name, long argc, long kw, int pub);
+/* the same, with a zeroed cell of MRBBC_SEND_IC_BYTES the site owns (DYN_SEND_CELL) */
+int mrbbc_find_dyn_c(const MV *recv, const MV *name, long argc, long kw, int pub, void *cell);
 /* Math.name(x) for the one-argument functions of Math (sqrt, cbrt, exp, log, log2, log10, the trigonometric ones) */
 void mrbbc_math1(MV *dst, const MV *recv, const char *name, const MV *arg);
 void mrbbc_math2(MV *dst, const MV *recv, const char *name, const MV *a, const MV *b);

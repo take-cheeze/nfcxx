@@ -107,6 +107,7 @@ require "open3"
 require "pathname"
 require "shellwords"
 require_relative "driver-state"
+require_relative "host-sys"
 require_relative "nfcxx-objname"
 require_relative "nfcxx-isa-macros"
 require_relative "nfcxx-mrbbc"
@@ -1102,7 +1103,9 @@ class LiveFacts < Facts
 
   def probe(key)
     case key
-    when "host" then `uname -s`.chomp == "Linux" && `uname -m`.chomp == "x86_64" ? "linux-x86_64" : "other"
+    when "host"
+      # (from /proc where HostSys.uname would read it there: no process for either)
+      (HostSys.uname_proc("-s") || `uname -s`.chomp) == "Linux" && (HostSys.uname_proc("-m") || `uname -m`.chomp) == "x86_64" ? "linux-x86_64" : "other"
     when "eccp" then File.executable?(File.join(@root, "build/edg/bin/eccp")) ? "1" : "0"
     when "libc-a" then File.file?(File.join(@root, "build/edg/lib/libC.a")) ? "1" : "0"
     when "pathb-ldrt" then script_output("scripts/pathb-ldrt.rb", require_success: true)

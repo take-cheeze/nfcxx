@@ -48,7 +48,10 @@ Dir.mktmpdir do |dir|
   says.call('a native of unknown calls', 'off (natives of unknown calls)',
             lowering.call([program], natives, 'K', flags: ['--mrbbc-native=other']))
   File.write(program, "#{source}p K::Box.new(1).send(ARGV[0].to_sym)\n")
-  says.call('a computed send', 'off (send)', lowering.call([program], natives, 'K'))
+  # (COMPUTED_SEND_GUARD: the flow stays on, and the runtime refuses the names its facts depend on; tests/mrbbc/lower/run.sh checks --no-send-guard)
+  says.call('a computed send', 'on', lowering.call([program], natives, 'K'))
+  File.write(program, "#{source}K::Box.define_method(ARGV[0].to_sym) { 1 }\n")
+  says.call('a method defined by a computed name', 'off (a rebinding of methods)', lowering.call([program], natives, 'K'))
 end
 abort "typeflow: #{failed} failed" unless failed.zero?
-puts 'typeflow: 4 passed'
+puts 'typeflow: 5 passed'

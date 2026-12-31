@@ -1,9 +1,13 @@
 #include "fixes.h"
 #include "include_block.h"
+#include "config.h"
 
 #include <algorithm>
+#include <numeric>
 #include <cctype>
 #include <cstring>
+#include <functional>
+#include <regex>
 #include <set>
 #include <unordered_set>
 
@@ -84,6 +88,7 @@ struct Source {
   std::vector<size_t> casts;
   IncludeBlock block;
   mutable std::set<std::string> includes; /* added by a fix already */
+  mutable std::set<size_t> lists = {};    /* constructor bodies given an initializer list */
   bool known_cast(size_t i) const { return std::binary_search(casts.begin(), casts.end(), begin(i)) && close(i) != npos; }
 
   /* The last token of the unary expression starting at `i`. */
@@ -238,6 +243,7 @@ void nodiscard(const Source &s, size_t i, const Diagnostic &, Fixes &out) {
 
 void internal_linkage(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
   if (!starts(d.message, "function ") && !starts(d.message, "variable ")) return;
+  if (option_string("misc-use-internal-linkage", "FixMode", "UseStatic") == "None") return;
   const size_t from = s.declaration_start(i);
   for (size_t j = from; j < i; ++j) {
     if (s.is(j, "extern") || s.is(j, ",")) return;
@@ -245,9 +251,73 @@ void internal_linkage(const Source &s, size_t i, const Diagnostic &d, Fixes &out
   out.push_back({s.begin(from), 0, "static "});
 }
 
-/* clang-tidy comments the name out, except where it can remove the parameter
-   and the arguments of every call: a function of internal linkage, left to the
-   user here. */
+/* The elements between the brackets at `open` and `close`, as [first, last]. */
+std::vector<std::pair<size_t, size_t>> elements(const Source &s, size_t open, size_t close) {
+  std::vector<std::pair<size_t, size_t>> found;
+  size_t from = open + 1;
+  for (size_t j = from; j <= close; ++j) {
+    if (j < close) {
+      size_t e = j;
+      if (s.is(j, "(") || s.is(j, "[") || s.is(j, "{")) e = s.close(j);
+      else if (s.is(j, "<") && s.angle(j) != npos) e = s.angle(j);
+      if (e == npos) return {};
+      if (e != j) {
+        j = e;
+        continue;
+      }
+      if (!s.is(j, ",")) continue;
+    }
+    if (j > from) found.emplace_back(from, j - 1);
+    from = j + 1;
+  }
+  return found;
+}
+
+/* What the braces around a token open. */
+struct Enclosing {
+  bool function = false; /* inside a body */
+  bool type = false;     /* inside a class */
+  bool anonymous = false;
+};
+
+Enclosing enclosing(const Source &s, size_t i) {
+  Enclosing found;
+  int braces = 0;
+  for (size_t j = i; j-- > 0;) {
+    if (s.is(j, "}")) ++braces;
+    else if (s.is(j, "{") && braces-- == 0) {
+      braces = 0;
+      if (j > 0 && s.is(j - 1, "namespace")) {
+        found.anonymous = true;
+        continue;
+      }
+      /* What heads the block says what it is. */
+      size_t h = j;
+      while (h > 0 && !(s.is(h - 1, ";") || s.is(h - 1, "{") || s.is(h - 1, "}"))) --h;
+      bool space = false, type = false, call = false;
+      for (size_t k = h; k < j; ++k) {
+        if (s.is(k, "namespace") || (s.is(k, "extern") && k + 2 == j)) space = true;
+        if (s.is(k, "(") || s.is(k, "=")) call = true;
+        if (s.is(k, "class") || s.is(k, "struct") || s.is(k, "union")) type = true;
+      }
+      if (space) continue;
+      if (type && !call) found.type = true;
+      else found.function = true;
+    }
+  }
+  return found;
+}
+
+/* Takes element `n` of a list, with the comma that joins it to the others. */
+void drop_element(const Source &s, const std::vector<std::pair<size_t, size_t>> &list, size_t n, Fixes &out) {
+  size_t from = s.begin(list[n].first), to = s.end(list[n].second);
+  if (n > 0) from = s.end(list[n - 1].second);
+  else if (list.size() > 1) to = s.begin(list[1].first);
+  out.push_back({from, to - from, ""});
+}
+
+/* A function that only this file calls loses the parameter, and every call its
+   argument; elsewhere the name becomes a comment. */
 void unused_parameter(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
   const auto q = quoted(d.message);
   if (q.empty() || !s.is(i, q[0].c_str())) return;
@@ -258,17 +328,6 @@ void unused_parameter(const Source &s, size_t i, const Diagnostic &d, Fixes &out
     else if (s.is(j, "(") && depth-- == 0) open = j;
   }
   if (open == npos || open == 0) return;
-  for (size_t j = s.declaration_start(open - 1); j < open; ++j) {
-    if (s.is(j, "static")) return;
-  }
-  int braces = 0;
-  for (size_t j = open; j-- > 0;) {
-    if (s.is(j, "}")) ++braces;
-    else if (s.is(j, "{") && braces-- == 0) {
-      braces = 0;
-      if (j > 0 && s.is(j - 1, "namespace")) return;
-    }
-  }
   /* A name the body still spells, unevaluated, has to stay. */
   const size_t c = s.close(open);
   const size_t body = c == npos ? npos : s.after_qualifiers(c);
@@ -276,7 +335,61 @@ void unused_parameter(const Source &s, size_t i, const Diagnostic &d, Fixes &out
   for (size_t j = body; end != npos && j < end; ++j) {
     if (s.is(j, q[0].c_str()) && !s.is(j - 1, ".") && !s.is(j - 1, "->") && !s.is(j - 1, "::")) return;
   }
-  out.push_back({s.begin(i), s.t[i].len, " /*" + q[0] + "*/"});
+  const FixIt comment = {s.begin(i), s.t[i].len, " /*" + q[0] + "*/"};
+  const size_t name = open - 1;
+  if (s.is(name, "]")) { /* a lambda */
+    out.push_back(comment);
+    return;
+  }
+  bool internal = false;
+  for (size_t j = s.declaration_start(name); j < name; ++j) internal |= s.is(j, "static");
+  const Enclosing around = enclosing(s, open);
+  if (around.type) {
+    if (!around.anonymous) out.push_back(comment);
+    return;
+  }
+  if (!internal && !around.anonymous) {
+    out.push_back(comment);
+    return;
+  }
+  if (!s.word(name) || s.is(name - 1, "::") || s.is(name, "operator")) return;
+  const auto parameters = elements(s, open, c);
+  size_t index = 0;
+  while (index < parameters.size() && !(parameters[index].first <= i && i <= parameters[index].second)) ++index;
+  if (index == parameters.size()) return;
+  /* A macro may call it, which the tokens do not show. */
+  const std::string &function = s.text(name);
+  for (size_t at = s.buf.text.find("#define"); at != npos; at = s.buf.text.find("#define", at + 1)) {
+    size_t e = at;
+    while ((e = s.buf.text.find('\n', e)) != npos && s.buf.text[e - 1] == '\\') ++e;
+    const size_t use = s.buf.text.find(function, at);
+    if (use != npos && (e == npos || use < e)) return;
+  }
+  Fixes edits;
+  size_t bodies = 0;
+  for (size_t j = 0; j < s.n; ++j) {
+    if (!s.is(j, function.c_str()) || s.is(j - 1, ".") || s.is(j - 1, "->") || (s.is(j - 1, "::") && s.is(j - 2, "std"))) {
+      continue;
+    }
+    if (!s.is(j + 1, "(")) {
+      out.push_back(comment); /* its address is used */
+      return;
+    }
+    if (s.is(j - 1, "::")) return;
+    const size_t close = s.close(j + 1);
+    if (close == npos) return;
+    const auto list = elements(s, j + 1, close);
+    const bool declaration = !enclosing(s, j).function && j > 0 &&
+                             (s.word(j - 1) || s.is(j - 1, "*") || s.is(j - 1, "&") || s.is(j - 1, ">") || s.is(j - 1, "&&") ||
+                              s.text(j - 1) == "void" || s.text(j - 1) == "bool" || s.text(j - 1) == "int" || s.text(j - 1) == "auto");
+    if (declaration) {
+      if (list.size() != parameters.size()) return; /* an overload */
+      bodies += s.is(s.after_qualifiers(close), "{") ? 1 : 0;
+    }
+    if (index < list.size()) drop_element(s, list, index, edits);
+  }
+  if (bodies != 1) return;
+  out.insert(out.end(), edits.begin(), edits.end());
 }
 
 void return_void(const Source &s, size_t i, const Diagnostic &, Fixes &out) {
@@ -349,7 +462,11 @@ void trailing_comma(const Source &s, size_t, const Diagnostic &d, Fixes &out) {
       if (s.is(j, ")")) ++depth;
       else if (s.is(j, "(") && --depth == 0) break;
     }
-    if (j > 0 && j != npos && (s.is(j - 2, "{") || s.is(j - 2, ","))) return;
+    if (j > 1 && j != npos && (s.is(j - 2, "{") || s.is(j - 2, ","))) {
+      const std::string &name = s.text(j - 1);
+      const bool upper = std::none_of(name.begin(), name.end(), [](unsigned char c) { return std::islower(c) != 0; });
+      if (upper || s.buf.text.find("#define " + name + "(") != npos) return;
+    }
   }
   if (d.message.find("should have") != npos) out.push_back({at, 0, ","});
 }
@@ -466,6 +583,7 @@ void value_param(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
     out.push_back({s.end(i), 0, ")"});
     return;
   }
+  if (d.hint == "std") return;
   size_t j = i;
   int depth = 0;
   bool is_const = false;
@@ -507,6 +625,14 @@ bool sole_declarator(const Source &s, size_t i) {
   depth = 0;
   for (size_t j = i + 1; j < s.n; ++j) {
     const std::string &w = s.text(j);
+    /* `= std::chrono::duration<double, std::milli>(...)` */
+    if (w == "<" && s.word(j - 1)) {
+      const size_t c = s.angle(j);
+      if (c != npos) {
+        j = c;
+        continue;
+      }
+    }
     if (w == "(" || w == "[" || w == "{") ++depth;
     else if (w == ")" || w == "]" || w == "}") {
       if (--depth < 0) return true;
@@ -519,6 +645,7 @@ bool sole_declarator(const Source &s, size_t i) {
   for (size_t j = i; j-- > 0;) {
     const std::string &w = s.text(j);
     if (w == ">" || w == ")" || w == "]" || w == "}") ++depth;
+    else if (w == ">>") depth += 2; /* `vector<pair<a, b>> v` */
     else if (w == "<" || w == "(" || w == "[" || w == "{") {
       if (--depth < 0) return true;
     } else if (depth == 0 && w == ",") {
@@ -543,7 +670,7 @@ void const_correctness(const Source &s, size_t i, const Diagnostic &d, Fixes &ou
   if (q.size() < 2) return;
   const size_t at = named(s, i, q[0]);
   if (at == npos || at == 0 || !sole_declarator(s, at)) return;
-  if (!(s.word(at - 1) || s.is(at - 1, "*") || s.is(at - 1, "&") || s.is(at - 1, "&&") || s.is(at - 1, ">"))) return;
+  if (!(s.word(at - 1) || s.is(at - 1, "*") || s.is(at - 1, "&") || s.is(at - 1, "&&") || s.is(at - 1, ">") || s.is(at - 1, ">>"))) return;
   /* Reported before the body: a parameter a macro declares. */
   for (size_t k = i; k < at; ++k) {
     if (s.is(k, "{")) return;
@@ -552,8 +679,27 @@ void const_correctness(const Source &s, size_t i, const Diagnostic &d, Fixes &ou
   if (s.is(at + 1, ")") && s.is(at + 2, "(")) return;
   size_t j = at;
   const bool pointee = starts(d.message, "pointee ") || (!q[1].empty() && q[1].back() == '&');
+  const char *transform = starts(d.message, "pointee ")          ? "TransformPointersAsPointers"
+                          : !q[1].empty() && q[1].back() == '&' ? "TransformReferences"
+                          : !q[1].empty() && q[1].back() == '*' ? "TransformPointersAsValues"
+                                                                : "TransformValues";
+  if (!option_bool(d.check, transform, std::strcmp(transform, "TransformPointersAsValues") != 0)) return;
   /* `static_cast<T *>(name)` further on: const would not survive it. */
-  for (size_t k = at + 1; pointee && k + 2 < s.n; ++k) {
+  bool in_for = false;
+  for (size_t k = at, depth = 0; pointee && k-- > 0 && !s.is(k, "{") && !s.is(k, "}");) {
+    if (s.is(k, ")")) ++depth;
+    else if (s.is(k, "(") && depth-- == 0) {
+      in_for = k > 0 && s.is(k - 1, "for");
+      break;
+    }
+  }
+  for (size_t k = at + 1, depth = 0; pointee && k + 2 < s.n; ++k) {
+    /* Only where the variable lives: another of its name may follow. */
+    if (s.is(k, "{")) {
+      ++depth;
+    } else if (s.is(k, "}")) {
+      if (depth == 0 || (--depth == 0 && in_for)) break;
+    }
     if (!(s.is(k, ">") && s.is(k - 1, "*") && s.is(k + 1, "(") && s.is(k + 2, q[0].c_str()) && s.is(k + 3, ")"))) continue;
     size_t open = k;
     while (open > at && !s.is(open, "<")) --open;
@@ -568,33 +714,153 @@ void const_correctness(const Source &s, size_t i, const Diagnostic &d, Fixes &ou
   }
 }
 
-void init_variables(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
-  const auto q = quoted(d.message);
-  if (q.empty() || !s.is(i, q[0].c_str()) || i == 0) return;
-  std::string value;
-  const std::string &before = s.text(i - 1);
-  if (before == "*") {
-    value = " = nullptr";
-  } else if (before == "bool") {
-    value = " = false";
-  } else {
-    const size_t from = s.declaration_start(i);
-    for (size_t j = from; j < i; ++j) {
-      const std::string &w = s.text(j);
-      if (w == "bool") value = " = false";
-      if (w == "float" || w == "double") value = " = NAN";
-      if (w == "int" || w == "char" || w == "long" || w == "short" || w == "unsigned" || w == "signed" ||
-          w == "wchar_t" || w == "size_t" || w == "ptrdiff_t" || ends(w, "int8_t") || ends(w, "int16_t") ||
-          ends(w, "int32_t") || ends(w, "int64_t") || ends(w, "intptr_t")) {
-        value = " = 0";
-      }
+/* The name of the parameter that starts at `i`, npos where it has none. */
+size_t parameter_name(const Source &s, size_t i) {
+  int depth = 0;
+  for (size_t j = i; j < s.n; ++j) {
+    if (s.is(j, "<") || s.is(j, "(") || s.is(j, "[")) ++depth;
+    else if (s.is(j, ">") || s.is(j, "]") || (s.is(j, ")") && depth > 0)) --depth;
+    else if (s.is(j, ">>")) depth -= 2;
+    else if (depth == 0 && (s.is(j, ",") || s.is(j, ")") || s.is(j, "="))) {
+      return j > i + 1 && s.word(j - 1) && !s.is(j - 2, "::") ? j - 1 : npos;
     }
   }
-  if (value == " = NAN" && !s.block.has("<math.h>") && s.includes.insert("math.h").second) {
-    const auto at = s.block.inserted("<math.h>");
+  return npos;
+}
+
+/* `const T &p` -> `T p`, for the parameter at `i` named at `name`. */
+void by_value_type(const Source &s, size_t i, size_t name, Fixes &out) {
+  if (!s.is(name - 1, "&")) return;
+  size_t from = i, to = name - 1;
+  if (s.is(from, "const")) ++from;
+  else if (s.is(to - 1, "const")) --to;
+  else return;
+  if (from < to) out.push_back({s.begin(i), s.begin(name) - s.begin(i), s.slice(from, to - 1) + " "});
+}
+
+/* A constructor's `const T &p` that only initializes a member: taken by value
+   and moved.  An out-of-line definition needs its declaration here too. */
+void pass_by_value(const Source &s, size_t i, const Diagnostic &, Fixes &out) {
+  const size_t name = parameter_name(s, i);
+  if (name == npos || s.is(name - 1, "&&")) return;
+  size_t open = i;
+  for (int depth = 0; open > 0; --open) {
+    if (s.is(open - 1, ")")) ++depth;
+    else if (s.is(open - 1, "(") && depth-- == 0) break;
+  }
+  if (open < 2) return;
+  --open;
+  const size_t c = s.close(open);
+  if (c == npos) return;
+  size_t index = 0;
+  {
+    int depth = 0;
+    for (size_t j = open + 1; j < i; ++j) {
+      if (s.is(j, "<") || s.is(j, "(")) ++depth;
+      else if (s.is(j, ">") || s.is(j, ")")) --depth;
+      else if (s.is(j, ">>")) depth -= 2;
+      else if (depth == 0 && s.is(j, ",")) ++index;
+    }
+  }
+  size_t colon = c + 1;
+  while (s.is(colon, "noexcept")) ++colon;
+  if (!s.is(colon, ":")) return;
+  size_t used = npos;
+  for (size_t j = colon + 1; j + 1 < s.n && !s.is(j, ";"); ++j) {
+    if (s.is(j, "(") || s.is(j, "{")) {
+      const size_t e = s.close(j);
+      if (e == npos) return;
+      /* clang-tidy does not see a braced initializer as a copy. */
+      if (s.is(j, "(") && e == j + 2 && s.is(j + 1, s.text(name).c_str())) used = j + 1;
+      j = e;
+      if (!s.is(j + 1, ",")) break;
+    }
+  }
+  if (used == npos) return;
+  Fixes edits;
+  if (s.is(open - 2, "::")) {
+    /* The declaration in the class: the same parameter of a `Class(` there. */
+    const std::string cls = s.text(open - 1);
+    size_t found = npos;
+    for (size_t k = 0; k + 1 < s.n && found == npos; ++k) {
+      if (!(s.is(k, "struct") || s.is(k, "class")) || !s.is(k + 1, cls.c_str())) continue;
+      size_t brace = k + 2;
+      while (brace < s.n && !s.is(brace, "{") && !s.is(brace, ";")) ++brace;
+      const size_t end = s.is(brace, "{") ? s.close(brace) : npos;
+      for (size_t m = brace + 1; end != npos && m + 1 < end; ++m) {
+        if (!s.is(m, cls.c_str()) || !s.is(m + 1, "(") || s.is(m - 1, "~")) continue;
+        size_t p = m + 2, n = 0;
+        int depth = 0;
+        const size_t stop = s.close(m + 1);
+        for (; p < stop && n < index; ++p) {
+          if (s.is(p, "<") || s.is(p, "(")) ++depth;
+          else if (s.is(p, ">") || s.is(p, ")")) --depth;
+          else if (s.is(p, ">>")) depth -= 2;
+          else if (depth == 0 && s.is(p, ",")) ++n;
+        }
+        /* The same type, as the definition writes it. */
+        size_t q = 0;
+        while (i + q < name && p + q < stop && s.text(p + q) == s.text(i + q)) ++q;
+        if (i + q == name) {
+          found = p;
+          break;
+        }
+      }
+    }
+    if (found == npos) return;
+    by_value_type(s, found, found + (name - i), edits);
+  }
+  by_value_type(s, i, name, edits);
+  out.insert(out.end(), edits.begin(), edits.end());
+  out.push_back({s.begin(used), 0, "std::move("});
+  out.push_back({s.end(used), 0, ")"});
+  if (!s.block.has("<utility>") && s.includes.insert("utility").second) {
+    const auto at = s.block.inserted("<utility>");
     out.push_back({at.first, 0, at.second});
   }
-  if (!value.empty()) out.push_back({s.end(i), 0, value});
+}
+
+/* `T copy = f();` -> `const T &copy = f();` */
+void copy_initialization(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
+  const auto q = quoted(d.message);
+  if (q.empty()) return;
+  const size_t at = named(s, i, q[0]);
+  if (at == npos || at == 0 || !sole_declarator(s, at)) return;
+  if (!(s.word(at - 1) || s.is(at - 1, ">") || s.is(at - 1, ">>"))) return;
+  size_t from = s.declaration_start(at);
+  /* The declaration of an `if (...; ...)` or `for (...; ...)`. */
+  for (size_t k = at, depth = 0; k-- > from;) {
+    if (s.is(k, ")")) ++depth;
+    else if (s.is(k, "(") && depth-- == 0) {
+      from = k + 1;
+      break;
+    }
+  }
+  while (from < at && (s.is(from, "static") || s.is(from, "constexpr"))) ++from;
+  if (from >= at) return;
+  bool constant = starts(d.message, "the const qualified");
+  int angles = 0;
+  for (size_t k = from; k < at; ++k) {
+    angles += s.is(k, "<") ? 1 : s.is(k, ">") ? -1 : s.is(k, ">>") ? -2 : 0;
+    constant |= angles == 0 && s.is(k, "const");
+  }
+  if (!constant) out.push_back({s.begin(from), 0, "const "});
+  out.push_back({s.end(at - 1), 0, "&"});
+}
+void include(const Source &s, const char *name, Fixes &out);
+
+/* The semantic pass says what the variable's type takes. */
+void init_variables(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
+  const auto q = quoted(d.message);
+  if (q.empty() || !s.is(i, q[0].c_str()) || i == 0 || d.hint.empty()) return;
+  if (d.hint == " = NAN") {
+    std::string header = option_string(d.check, "MathHeader", "<math.h>");
+    if (!header.empty()) {
+      if (header[0] != '<') header = "\"" + header + "\"";
+      include(s, header.c_str(), out);
+    }
+  }
+  out.push_back({s.end(i), 0, d.hint});
 }
 
 void math_parentheses(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
@@ -606,10 +872,24 @@ void math_parentheses(const Source &s, size_t i, const Diagnostic &d, Fixes &out
   out.push_back({s.end(e), 0, ")"});
 }
 
+/* The `(` of the functional cast `ns::T<U>(x)` starting at `i`. */
+size_t paren_after_type(const Source &s, size_t i) {
+  size_t j = i;
+  while (j < s.n && j < i + 12 && (s.word(j) || s.is(j, "::"))) {
+    ++j;
+    if (s.is(j, "<")) {
+      const size_t c = s.angle(j);
+      if (c == npos) return npos;
+      j = c + 1;
+    }
+  }
+  return s.is(j, "(") ? j : npos;
+}
+
 /* The token check reads some declarators as casts: none of those is edited. */
 bool declarator_here(const Source &s, size_t i) {
   if (i > 0 && (s.is(i - 1, "operator") || (i > 1 && s.is(i - 2, "operator")))) return true;
-  const size_t open = s.is(i, "(") ? i : i + 1;
+  const size_t open = s.is(i, "(") ? i : paren_after_type(s, i);
   const size_t c = s.close(open);
   if (c == npos) return true;
   if (s.is(open + 1, "void") && s.is(open + 2, ")")) return !s.is(open, "(") || open != i;
@@ -619,6 +899,15 @@ bool declarator_here(const Source &s, size_t i) {
     return true;
   }
   return s.is(c + 1, "const") || s.is(c + 1, ")") || s.is(c + 1, ",") || s.is(c + 1, ";") || s.is(c + 1, "{");
+}
+
+/* Whether the name at `i` is a macro that writes its own parentheses: the
+   limits of <cstdint>, or one of this file's. */
+bool parenthesized_macro(const Source &s, size_t i) {
+  static const std::regex limit("(U?INT(8|16|32|64|MAX|PTR)_(MAX|MIN))|SIZE_MAX");
+  if (!s.word(i)) return false;
+  if (std::regex_match(s.text(i), limit)) return true;
+  return std::regex_search(s.buf.text, std::regex("#\\s*define\\s+" + s.text(i) + "[ \t]+\\(.*\\)[ \t]*\n"));
 }
 
 void google_casting(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
@@ -634,17 +923,18 @@ void google_casting(const Source &s, size_t i, const Diagnostic &d, Fixes &out) 
       const std::string type = s.slice(i + 1, c - 1);
       /* Without the types: nearly always from a pointer, which takes reinterpret_cast. */
       if (named == "static_cast" && !d.typed && ends(type, "intptr_t")) return;
+      /* A type-generic builtin's result is not what the front end says. */
+      if (starts(s.text(c + 1), "__atomic_") || starts(s.text(c + 1), "__sync_")) return;
       const std::string cast = named + "<" + type + ">";
-      if (s.is(c + 1, "(") && s.close(c + 1) == e) {
+      if ((s.is(c + 1, "(") && s.close(c + 1) == e) || (e == c + 1 && parenthesized_macro(s, e))) {
         out.push_back({s.begin(i), s.begin(c + 1) - s.begin(i), cast});
       } else {
         out.push_back({s.begin(i), s.begin(c + 1) - s.begin(i), cast + "("});
         out.push_back({s.end(e), 0, ")"});
       }
     } else {
-      size_t open = i;
-      while (open < s.n && open < i + 6 && !s.is(open, "(")) ++open;
-      if (s.is(open, "(")) out.push_back({s.begin(i), s.begin(open) - s.begin(i), named + "<" + s.slice(i, open - 1) + ">"});
+      const size_t open = paren_after_type(s, i);
+      if (open != npos) out.push_back({s.begin(i), s.begin(open) - s.begin(i), named + "<" + s.slice(i, open - 1) + ">"});
     }
   } else if (d.message.find("redundant cast to the same type") != npos && s.is(i, "(")) {
     const size_t c = s.close(i);
@@ -753,6 +1043,15 @@ std::string std_spelling(const Source &s, const std::string &type) {
   return written ? "std::" + type : type;
 }
 
+/* `0u` and `1.0f` as `UseUpperCaseLiteralSuffix` has them written. */
+std::string literal_suffix(const Diagnostic &d, std::string literal) {
+  if (option_bool(d.check, "UseUpperCaseLiteralSuffix", false) && !literal.empty() &&
+      std::isalpha(static_cast<unsigned char>(literal.back()))) {
+    literal.back() = static_cast<char>(std::toupper(static_cast<unsigned char>(literal.back())));
+  }
+  return literal;
+}
+
 void implicit_bool(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
   const auto q = quoted(d.message);
   if (q.size() < 2) return;
@@ -768,6 +1067,8 @@ void implicit_bool(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
     if (e == npos) return;
     bool compound = !s.word(i) && !s.is(i, "(") && s.t[i].kind != EDG_TOK_NUMBER;
     compound |= s.is(e, "++") || s.is(e, "--");
+    if (s.is(i, "::")) compound = false;
+    compound |= s.is(i, "(") && (s.known_cast(i) || s.cast_at(i));
     /* The operand is the whole of an arithmetic or assignment expression that starts here. */
     const std::string prior = i > 0 ? s.text(i - 1) : std::string();
     const int before = Source::precedence(prior);
@@ -785,6 +1086,11 @@ void implicit_bool(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
     }
     bool compared = false;
     for (size_t j = i; question != npos && j < question; ++j) {
+      if (s.is(j, "[")) { /* what an index compares is not the value */
+        j = s.close(j);
+        if (j == npos) break;
+        continue;
+      }
       /* `static_cast<T>`: no comparison. */
       if (s.is(j, "<") && s.angle(j) != npos && s.angle(j) < question) {
         j = s.angle(j);
@@ -794,6 +1100,7 @@ void implicit_bool(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
       compared |= level == 5 || level == 6;
     }
     /* `p && x == y ? a : b`: `p` is the operand of the `&&`, not the value. */
+    if (d.hint == "?" && !negated && whole != npos) compared = true; /* the conditional itself */
     if (!negated && compared && !s.is(e + 1, "&&") && !s.is(e + 1, "||")) {
       e = whole;
       compound = true;
@@ -820,8 +1127,15 @@ void implicit_bool(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
     else if (from == "double") zero = "0.0";
     else if (from == "long double") zero = "0.0l";
     else if (unsigned_type(from) || !signed_type(from)) zero = "0u";
+    if (!pointer) zero = literal_suffix(d, zero);
     const size_t outer = negated ? i - 1 : i;
-    const bool wrap = operator_before(s, outer) || operator_after(s, e + 1);
+    const std::string lead_in = outer > 0 ? s.text(outer - 1) : std::string();
+    bool arm = false; /* the last arm of a conditional */
+    for (size_t j = outer; lead_in == ":" && !arm && j-- > 0 && !s.is(j, ";") && !s.is(j, "{") && !s.is(j, "}");) {
+      arm = s.is(j, "?");
+    }
+    const bool updates = assignment_at(s, outer - 1) && lead_in != "=";
+    const bool wrap = arm || (!updates && operator_before(s, outer)) || operator_after(s, e + 1);
     std::string open = wrap ? "(" : "", close = wrap ? ")" : "";
     if (compound) {
       open += "(";
@@ -833,7 +1147,8 @@ void implicit_bool(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
     else if (!open.empty()) out.push_back({s.begin(i), 0, open});
     out.push_back({s.end(e), 0, close});
   } else if (from == "bool" || (q.size() > 2 && q[1] == "bool")) {
-    const size_t e = bool_expression_end(s, i);
+    /* A parenthesized operand is the whole of what is converted. */
+    const size_t e = d.hint == "(" && s.is(i, "(") ? s.close(i) : bool_expression_end(s, i);
     if (e == npos) return;
     /* The type as the code names it, not what it stands for. */
     const size_t arrow = d.message.find(" -> '");
@@ -851,6 +1166,7 @@ void implicit_bool(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
       else if (to == "double") v += ".0";
       else if (to == "long double") v += ".0l";
       else if (unsigned_type(to)) v += "u";
+      v = literal_suffix(d, v);
       out.push_back({s.begin(i), s.t[i].len, v});
       return;
     }
@@ -906,7 +1222,9 @@ void isolate_declaration(const Source &s, size_t i, const Diagnostic &d, Fixes &
     if (w == "(" || w == "[" || w == "{") ++depth;
     else if (w == ")" || w == "]" || w == "}") --depth;
     else if (depth == 0 && w == ";") break;
-    else if (depth == 0 && w == "<" && s.word(e - 1) && s.angle(e) != npos) e = s.angle(e);
+    /* `a.n < v.size()` compares. */
+    else if (depth == 0 && w == "<" && s.word(e - 1) && !(e >= 2 && (s.is(e - 2, ".") || s.is(e - 2, "->"))) &&
+             s.angle(e) != npos) e = s.angle(e);
     else if (depth == 0 && w == ",") commas.push_back(e);
     else if (depth == 0 && first == npos && e > i &&
              (w == "=" || w == "," )) first = e;
@@ -942,11 +1260,26 @@ void isolate_declaration(const Source &s, size_t i, const Diagnostic &d, Fixes &
 void qualified_auto(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
   const auto q = quoted(d.message);
   if (q.size() < 2) return;
+  /* A structured binding has no one name to stop at. */
+  if ((ends(q[1], "&") || ends(q[1], "*")) && starts(q[1], "const ") && s.is(i, "auto")) {
+    out.push_back({s.begin(i), 0, "const "});
+    return;
+  }
   size_t cut = q[1].size();
   while (cut > 0 && (std::isalnum(static_cast<unsigned char>(q[1][cut - 1])) || q[1][cut - 1] == '_')) --cut;
   const size_t at = named(s, i, q[1].substr(cut));
   if (at == npos || at <= i) return;
-  out.push_back({s.begin(i), s.begin(at) - s.begin(i), q[1].substr(0, cut)});
+  /* Where only `const` is new, the `auto &` the code wrote stays. */
+  auto squeezed = [](std::string t) {
+    t.erase(std::remove_if(t.begin(), t.end(), [](char c) { return std::isspace(static_cast<unsigned char>(c)); }), t.end());
+    return t;
+  };
+  const std::string type = q[1].substr(0, cut);
+  if (squeezed("const " + s.buf.text.substr(s.begin(i), s.begin(at) - s.begin(i))) == squeezed(type)) {
+    out.push_back({s.begin(i), 0, "const "});
+    return;
+  }
+  out.push_back({s.begin(i), s.begin(at) - s.begin(i), type});
 }
 
 void use_auto(const Source &s, size_t i, const Diagnostic &, Fixes &out) {
@@ -964,6 +1297,10 @@ void use_auto(const Source &s, size_t i, const Diagnostic &, Fixes &out) {
     e = j;
   }
   if (e < s.n && angles == 0) out.push_back({s.begin(i), s.end(e) - s.begin(i), "auto"});
+  if (e >= s.n || angles != 0 || !option_bool("modernize-use-auto", "RemoveStars", false)) return;
+  for (size_t j = e + 1; j < s.n && (s.is(j, "*") || s.is(j, "const")); ++j) {
+    if (s.is(j, "*")) out.push_back({s.begin(j), 1, ""});
+  }
 }
 
 /* The names of a type with the qualifiers the body from `open` writes them
@@ -995,9 +1332,43 @@ std::string qualified_as_body(const Source &s, size_t open, std::string type) {
   return type;
 }
 
+/* The return type the front end does not deduce, in a generic lambda, where
+   the text shows it: of the lambda at `i` with its body at `open`, `void`, or
+   the written type of the parameter every `return` gives back. */
+std::string returned_as_written(const Source &s, size_t i, size_t open) {
+  const size_t body = s.close(open);
+  if (body == npos) return std::string();
+  std::string name;
+  bool none = false;
+  for (size_t k = open + 1; k < body; ++k) {
+    if (s.is(k, "[") && !s.word(k - 1) && !s.is(k - 1, ")") && !s.is(k - 1, "]")) {
+      /* A lambda in the body returns for itself. */
+      size_t j = k;
+      while (j < body && !s.is(j, "{")) ++j;
+      if (j < body && s.close(j) != npos) k = s.close(j);
+    } else if (s.is(k, "return")) {
+      if (s.is(k + 1, ";")) none = true;
+      else if (s.word(k + 1) && s.is(k + 2, ";") && (name.empty() || name == s.text(k + 1))) name = s.text(k + 1);
+      else return std::string();
+    }
+  }
+  if (name.empty()) return "void";
+  const size_t bracket = s.close(i);
+  if (none || bracket == npos || !s.is(bracket + 1, "(")) return std::string();
+  const size_t c = s.close(bracket + 1);
+  for (size_t k = bracket + 3; c != npos && k <= c; ++k) {
+    if (!s.is(k, name.c_str()) || !(s.is(k + 1, ",") || k + 1 == c)) continue;
+    size_t from = k;
+    while (from > bracket + 2 && !s.is(from - 1, ",")) --from;
+    if (s.is(from, "const")) ++from; /* deduction drops it */
+    if (from >= k || s.is(k - 1, "&") || s.is(k - 1, "*") || s.is(k - 1, "auto")) return std::string();
+    return s.slice(from, k - 1);
+  }
+  return std::string();
+}
+
 /* `[c](p) mutable noexcept -> T`: after the last thing before the body. */
 void lambda_return(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
-  if (d.hint.empty()) return;
   size_t last = s.close(i);
   if (last == npos) return;
   size_t j = last + 1;
@@ -1024,7 +1395,10 @@ void lambda_return(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
     }
   }
   if (!s.is(j, "{")) return; /* a return type, attribute or constraint is written */
-  const std::string type = qualified_as_body(s, j, d.hint);
+  std::string hint = d.hint;
+  if (hint.empty()) hint = returned_as_written(s, i, j);
+  if (hint.empty()) return;
+  const std::string type = qualified_as_body(s, j, hint);
   out.push_back({s.end(last), 0, " -> " + type});
 }
 
@@ -1144,7 +1518,12 @@ bool negate_range(const Source &s, size_t l, size_t r, const std::string &parent
   } else if (s.is(l, "!")) {
     out.push_back({s.begin(l), s.t[l].len, ""});
   } else if (s.is(l, "(") && s.close(l) == r && !s.cast_at(l)) {
-    return negate_range(s, l + 1, r - 1, "", out);
+    const size_t before = out.size();
+    if (!negate_range(s, l + 1, r - 1, "", out)) {
+      /* `(c ? x : y)` takes the `!` whole. */
+      out.resize(before);
+      out.push_back({s.begin(l), 0, "!"});
+    }
   } else if (l == r && (s.is(l, "true") || s.is(l, "false"))) {
     out.push_back({s.begin(l), s.t[l].len, s.is(l, "true") ? "false" : "true"});
   } else {
@@ -1153,9 +1532,142 @@ bool negate_range(const Source &s, size_t l, size_t r, const std::string &parent
   return true;
 }
 
+/* The condition in [l, r] as a `bool`, negated if `negated`: a comparison or a
+   logical expression as it stands, else by how the file declares the name it
+   ends in.  Empty where that does not show. */
+std::string as_bool(const Source &s, size_t l, size_t r, bool negated) {
+  const std::string text = s.slice(l, r);
+  const std::vector<size_t> ops = operators_in(s, l, r);
+  int loosest = 99;
+  size_t at = npos;
+  for (size_t j : ops) {
+    const int p = Source::precedence(s.text(j));
+    if (p < loosest) loosest = p, at = j;
+  }
+  if (ops.empty() && s.unary_end(l) != r) return std::string();
+  if (loosest <= 1) return negated ? "!(" + text + ")" : text;
+  if (loosest == 5 || loosest == 6) {
+    if (!negated) return text;
+    static const std::pair<const char *, const char *> opposite[] = {{"==", "!="}, {"!=", "=="}, {"<", ">="},
+                                                                    {">=", "<"},  {">", "<="},  {"<=", ">"}};
+    for (const auto &o : opposite) {
+      if (s.is(at, o.first)) return s.buf.text.substr(s.begin(l), s.begin(at) - s.begin(l)) + o.second +
+                                    s.buf.text.substr(s.end(at), s.end(r) - s.end(at));
+    }
+    return std::string();
+  }
+  if (at != npos) return "(" + text + (negated ? ") == 0" : ") != 0");
+  const bool inverted = s.is(l, "!");
+  const size_t from = inverted ? l + 1 : l;
+  /* The name the operand's value is that of: a variable, or what is called. */
+  size_t name = r;
+  if (s.is(r, ")")) {
+    for (name = from; name < r && !s.is(name, "("); ++name) {}
+    if (name == from || name >= r || s.close(name) != r) return std::string();
+    --name;
+  }
+  if (!s.word(name)) return std::string();
+  const bool call = name != r;
+  std::string zero;
+  bool boolean = false;
+  /* The nearest declaration above, or, for a function, the first one. */
+  auto declares = [&](size_t k) {
+    if (k == 0 || k + 1 >= s.n || !s.is(k, s.text(name).c_str()) || s.is(k + 1, "(") != call) return false;
+    if (s.is(k - 1, "bool")) boolean = true;
+    else if (s.is(k - 1, "int") || s.is(k - 1, "long") || s.is(k - 1, "unsigned") || s.is(k - 1, "size_t")) zero = "0";
+    else if (s.is(k - 1, "*")) zero = "nullptr";
+    return boolean || !zero.empty();
+  };
+  bool found = false;
+  for (size_t k = name; k-- > 0 && !found;) found = declares(k);
+  for (size_t k = r + 1; k < s.n && !found && call; ++k) found = declares(k);
+  if (boolean && zero.empty()) return negated == inverted ? s.slice(from, r) : "!" + s.slice(from, r);
+  if (!boolean && !zero.empty()) return s.slice(from, r) + (negated == inverted ? " != " : " == ") + zero;
+  return std::string();
+}
+
+/* `if (c) return true; return false;` -> `return c;`, the same for one
+   assigned variable, and `c ? true : false` -> `c`.  `i` is the first literal. */
+void conditional_literal(const Source &s, size_t i, Fixes &out) {
+  const auto replace = [&](size_t from, size_t to, const std::string &with) {
+    const std::string old = s.slice(from, to);
+    if (old.find("//") != npos || old.find("/*") != npos || old.find('#') != npos) return;
+    out.push_back({s.begin(from), s.end(to) - s.begin(from), with});
+  };
+  const bool negated = s.is(i, "false");
+  if (s.is(i - 1, "?")) {
+    size_t from = i - 1;
+    for (int depth = 0; from > 0; --from) {
+      const std::string &w = s.text(from - 1);
+      if (w == ")" || w == "]") ++depth;
+      else if (w == "(" || w == "[") { if (depth-- == 0) break; }
+      else if (depth == 0 && (w == "=" || w == "return" || w == "," || w == "{" || w == ";")) break;
+    }
+    const std::string c = from < i - 1 ? as_bool(s, from, i - 2, negated) : std::string();
+    if (!c.empty()) replace(from, i + 2, c);
+    return;
+  }
+  std::string head;
+  size_t j = i - 1; /* before the branch */
+  if (s.is(j, "return")) head = "return ";
+  else if (s.is(j, "=") && s.word(j - 1)) head = s.text(j - 1) + " = ", --j;
+  else return;
+  const bool braced = s.is(j - 1, "{");
+  const size_t close = j - (braced ? 2 : 1);
+  if (!s.is(close, ")")) return;
+  size_t open = close;
+  for (int depth = 0; open > 0; --open) {
+    if (s.is(open, ")")) ++depth;
+    else if (s.is(open, "(") && --depth == 0) break;
+  }
+  if (open == 0 || !s.is(open - 1, "if") || open + 1 >= close) return;
+  size_t end = i + 1; /* the `;` */
+  if (braced) ++end;
+  size_t k = end + 1;
+  if (s.is(k, "else")) ++k;
+  const bool block = s.is(k, "{");
+  if (block) ++k;
+  if (head == "return ") {
+    if (!s.is(k, "return")) return;
+    k += 1;
+  } else {
+    if (s.text(k) != s.text(j) || !s.is(k + 1, "=")) return;
+    k += 2;
+  }
+  size_t last = k + 1;
+  if (block) ++last;
+  const std::string c = as_bool(s, open + 1, close - 1, negated);
+  if (!c.empty()) replace(open - 1, last, head + c + ";");
+}
+
+/* `x && true` -> `x`, `x || true` -> `true`: the literal at `i` ends the
+   expression or begins it. */
+void literal_operand(const Source &s, size_t i, Fixes &out) {
+  const bool truth = s.is(i, "true");
+  const std::string &before = s.text(i - 1);
+  if (before == "&&" || before == "||") {
+    if (Source::precedence(s.text(i + 1)) > Source::precedence(before)) return;
+    size_t from = i - 1;
+    for (int depth = 0; from > 0; --from) {
+      const std::string &w = s.text(from - 1);
+      if (w == ")" || w == "]") ++depth;
+      else if (w == "(" || w == "[") { if (depth-- == 0) break; }
+      else if (depth == 0 && (w == "=" || w == "return" || w == "," || w == "{" || w == ";" || w == "?" || w == ":" ||
+                              (before == "&&" && w == "||"))) break;
+    }
+    if (truth == (before == "&&")) out.push_back({s.end(i - 2), s.end(i) - s.end(i - 2), ""});
+    else out.push_back({s.begin(from), s.end(i) - s.begin(from), s.text(i)});
+  }
+}
+
 /* `!(a != 1 || !b)` -> `a == 1 && b`, and `b == true` -> `b`. */
 void simplify_boolean(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
+  if (d.message.find("in conditional ") != npos || d.message.find("in ternary ") != npos) {
+    if (i > 2) conditional_literal(s, i, out);
+    return;
+  }
   if (d.message.find("supplied to boolean operator") != npos) {
+    if (i > 1 && (s.is(i - 1, "&&") || s.is(i - 1, "||"))) return literal_operand(s, i, out);
     /* At the literal of `b == true`, `b != false` (keeps b) and the like. */
     if (i < 2 || !(s.is(i - 1, "==") || s.is(i - 1, "!=")) || s.unary_end(i - 2) != i - 2) return;
     if (i >= 3 && (s.is(i - 3, "!") || s.is(i - 3, ".") || s.is(i - 3, "->") || s.is(i - 3, "::"))) return;
@@ -1168,7 +1680,17 @@ void simplify_boolean(const Source &s, size_t i, const Diagnostic &d, Fixes &out
   if (c == npos || c < i + 3) return;
   /* The literal's own fix goes first. */
   for (size_t j = i + 2; j < c; ++j) {
-    if (s.is(j, "true") || s.is(j, "false")) return;
+    if (!(s.is(j, "true") || s.is(j, "false"))) continue;
+    for (size_t k : {j - 1, j + 1}) {
+      if (s.is(k, "==") || s.is(k, "!=") || s.is(k, "&&") || s.is(k, "||") || s.is(k, "!")) return;
+    }
+  }
+  /* Within another such negation, only the outer one is rewritten. */
+  for (size_t k = i; k-- > 1 && !s.is(k, ";") && !s.is(k, "{") && !s.is(k, "}");) {
+    if (!s.is(k, "(") || !s.is(k - 1, "!") || s.close(k) == npos || s.close(k) < c) continue;
+    for (size_t j : operators_in(s, k + 1, s.close(k) - 1)) {
+      if (s.is(j, "&&") || s.is(j, "||")) return;
+    }
   }
   const std::vector<size_t> ops = operators_in(s, i + 2, c - 1);
   std::string result;
@@ -1496,41 +2018,898 @@ std::vector<size_t> member_declarations(const Source &s, size_t i) {
   return found;
 }
 
-/* The declaration in the class is in a header, which is not edited. */
-bool declared_elsewhere(const Source &s, size_t i, const std::vector<size_t> &found) {
-  return found.size() == 1 && i > 0 && s.is(i - 1, "::");
-}
-
-void member_const(const Source &s, size_t i, const Diagnostic &, Fixes &out) {
-  const auto found = member_declarations(s, i);
-  if (declared_elsewhere(s, i, found)) return;
-  for (size_t d : found) {
-    if (!s.is(d + 1, "(")) return;
-    const size_t close = s.close(d + 1);
-    if (close != npos && !s.is(close + 1, "const")) out.push_back({s.end(close), 0, " const"});
-  }
-}
-
-void member_static(const Source &s, size_t i, const Diagnostic &, Fixes &out) {
-  const auto found = member_declarations(s, i);
-  if (declared_elsewhere(s, i, found)) return;
-  for (size_t d : found) {
-    if (!s.is(d + 1, "(")) return;
-    const size_t close = s.close(d + 1);
-    if (close != npos && s.is(close + 1, "const")) {
-      size_t to = s.end(close + 1);
-      while (to < s.buf.text.size() && (s.buf.text[to] == ' ' || s.buf.text[to] == '\t')) ++to;
-      out.push_back({s.begin(close + 1), to - s.begin(close + 1), ""});
+/* The in-class declaration in the header that `hint` names, as
+   `path<TAB>line<TAB>name`; `then` edits it.  False where the hint names one
+   that is not found, so that the definition is left as it is. */
+template <class Edit>
+bool declaration_elsewhere(const Diagnostic &d, Fixes &out, Edit then) {
+  const size_t a = d.hint.find('\t'), b = a == npos ? a : d.hint.find('\t', a + 1);
+  if (b == npos) return true;
+  SourceBuffer header;
+  if (!header.load(d.hint.substr(0, a))) return false;
+  const uint32_t line = static_cast<uint32_t>(std::strtoul(d.hint.c_str() + a + 1, nullptr, 10));
+  const std::string name = d.hint.substr(b + 1);
+  const std::vector<Tok> code = code_tokens(header, true);
+  const Source h{header, code, code.size(), {}, IncludeBlock(header.path, header.text), {}};
+  size_t found = npos;
+  for (size_t j = 0; j < h.n; ++j) {
+    if (!h.is(j, name.c_str()) || !h.is(j + 1, "(") || header.offset_of(line, 1) > h.begin(j) ||
+        h.begin(j) >= header.offset_of(line + 1, 1)) {
+      continue;
     }
+    if (found != npos) return false;
+    found = j;
   }
-  /* `static` goes on the declaration inside the class. */
-  const size_t d = found.back();
+  if (found == npos || h.close(found + 1) == npos) return false;
+  const size_t first = out.size();
+  then(h, found);
+  for (size_t k = first; k < out.size(); ++k) out[k].file = header.path;
+  return true;
+}
+
+void add_const(const Source &s, size_t d, Fixes &out) {
+  const size_t close = s.close(d + 1);
+  if (close != npos && !s.is(close + 1, "const")) out.push_back({s.end(close), 0, " const"});
+}
+
+void drop_const(const Source &s, size_t d, Fixes &out) {
+  const size_t close = s.close(d + 1);
+  if (close == npos || !s.is(close + 1, "const")) return;
+  size_t to = s.end(close + 1);
+  while (to < s.buf.text.size() && (s.buf.text[to] == ' ' || s.buf.text[to] == '\t')) ++to;
+  out.push_back({s.begin(close + 1), to - s.begin(close + 1), ""});
+}
+
+/* `static` goes on the declaration inside the class. */
+void add_static(const Source &s, size_t d, Fixes &out) {
   size_t from = s.declaration_start(d);
   while (from > 1 && s.is(from - 1, "]") && s.is(from - 2, "]")) {
     while (from > 1 && !(s.is(from - 2, "[") && s.is(from - 1, "["))) --from;
     from = from > 1 ? from - 2 : 0;
   }
   if (from < s.n) out.push_back({s.begin(from), 0, "static "});
+}
+
+/* The declaration in the class is in a header. */
+bool declared_elsewhere(const Source &s, size_t i, const std::vector<size_t> &found) {
+  return found.size() == 1 && i > 0 && s.is(i - 1, "::");
+}
+
+/* `member = value;` in a constructor's body becomes `member(value)` in its
+   initializer list, among the others in the order of the fields. */
+void prefer_initializer(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
+  const auto q = quoted(d.message);
+  if (q.empty() || d.hint.empty()) return;
+  std::vector<std::string> order;
+  for (size_t at = 0, comma; (comma = d.hint.find(',', at)) != npos; at = comma + 1) {
+    order.push_back(d.hint.substr(at, comma - at));
+  }
+  const auto rank = [&](const std::string &name) {
+    return static_cast<size_t>(std::find(order.begin(), order.end(), name) - order.begin());
+  };
+  const size_t field = rank(q[0]);
+  if (field == order.size()) return;
+  size_t name = i;
+  if (s.is(name, "this") && s.is(name + 1, "->")) name += 2;
+  if (!s.is(name, q[0].c_str()) || !s.is(name + 1, "=") || s.is(name + 2, "{")) return;
+  size_t semi = name + 2;
+  while (semi < s.n && !s.is(semi, ";")) {
+    if (s.is(semi, "(") || s.is(semi, "[") || s.is(semi, "{")) semi = s.close(semi);
+    if (semi != npos) ++semi;
+  }
+  if (semi >= s.n || semi == name + 2) return;
+  /* The `{` of the body the statement is directly in. */
+  size_t body = i;
+  for (int depth = 0; body > 0;) {
+    --body;
+    if (s.is(body, "}")) ++depth;
+    else if (s.is(body, "{") && depth-- == 0) break;
+  }
+  if (body == 0 || !s.is(body, "{")) return;
+  /* The initializers as written, last first: (name, opening bracket). */
+  std::vector<std::pair<size_t, size_t>> written;
+  size_t j = body - 1;
+  while (j > 0 && (s.is(j, ")") || s.is(j, "}"))) {
+    size_t open = j;
+    for (int depth = 0;; --open) {
+      if (s.is(open, ")") || s.is(open, "}")) ++depth;
+      else if ((s.is(open, "(") || s.is(open, "{")) && --depth == 0) break;
+      if (open == 0) return;
+    }
+    if (open < 2 || !s.word(open - 1) || !(s.is(open - 2, ",") || s.is(open - 2, ":"))) break;
+    written.emplace_back(open - 1, open);
+    if (s.is(open - 2, ":")) break;
+    j = open - 3;
+  }
+  if (!written.empty() && !s.is(written.back().first - 1, ":")) return;
+  /* Where there is no list, `{` follows the parameters or their qualifiers. */
+  if (written.empty() && !(s.is(body - 1, ")") || s.is(body - 1, "noexcept"))) return;
+  const std::string value = s.slice(name + 2, semi - 1);
+  const std::string init = q[0] + "(" + value + ")";
+  FixIt add;
+  if (written.empty()) {
+    add = {s.end(body - 1), 0, (s.lists.insert(body).second ? " : " : ", ") + init};
+  } else {
+    const auto same = std::find_if(written.begin(), written.end(),
+                                   [&](const auto &w) { return s.is(w.first, q[0].c_str()); });
+    if (same != written.end()) {
+      const size_t end = s.close(same->second);
+      if (end == npos) return;
+      add = {s.end(same->second), s.begin(end) - s.end(same->second), value};
+    } else {
+      /* Before the first of a later field. */
+      auto later = written.rbegin();
+      while (later != written.rend() && rank(s.text(later->first)) <= field) ++later;
+      if (later != written.rend() && rank(s.text(later->first)) < order.size()) {
+        add = {s.begin(later->first), 0, init + ", "};
+      } else {
+        const size_t end = s.close(written.front().second);
+        if (end == npos) return;
+        add = {s.end(end), 0, ", " + init};
+      }
+    }
+  }
+  out.push_back(add);
+  out.push_back({s.begin(i), s.end(semi) - s.begin(i), ""});
+}
+
+/* `for (i = 0; i < v.size(); ++i) v[i]` becomes `for (T x : v) x`, where the
+   front end saw every `v[i]` and said how to declare `x`. */
+void loop_convert(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
+  const size_t bar = d.hint.find('|');
+  if (bar == npos || bar == 0 || !s.is(i, "for") || !s.is(i + 1, "(")) return;
+  const std::string type = d.hint.substr(0, bar);
+  const size_t accesses = std::strtoul(d.hint.c_str() + bar + 1, nullptr, 10);
+  const size_t close = s.close(i + 1);
+  if (close == npos) return;
+  std::vector<size_t> semis;
+  for (size_t j = i + 2; j < close; ++j) {
+    if (s.is(j, ";")) semis.push_back(j);
+  }
+  if (semis.size() != 2) return;
+  size_t eq = i + 2;
+  while (eq < semis[0] && !s.is(eq, "=")) ++eq;
+  /* The index is the loop's own: one variable, declared here. */
+  if (eq >= semis[0] || eq < i + 4 || !s.word(eq - 1)) return;
+  for (size_t j = i + 2; j < eq; ++j) {
+    if (s.is(j, ",")) return;
+  }
+  const std::string &index = s.text(eq - 1);
+  /* `i < c.size()`, `i != c.size()` or `i < N` */
+  const size_t first = semis[0] + 3, last = semis[1] - 1;
+  if (first > last) return;
+  size_t from = npos, to = npos; /* the container's tokens */
+  std::string container, size;
+  if (last >= first + 3 && s.is(last, ")") && s.is(last - 1, "(") && s.is(last - 2, "size") && s.is(last - 3, ".")) {
+    from = first, to = last - 4;
+    container = s.slice(from, to);
+  } else if (first == last) {
+    size = s.text(first);
+  } else {
+    return;
+  }
+  const size_t open = close + 1;
+  size_t end = s.is(open, "{") ? s.close(open) : open;
+  if (!s.is(open, "{")) {
+    while (end < s.n && !s.is(end, ";")) {
+      if (s.is(end, "{")) return;
+      if (s.is(end, "(") || s.is(end, "[")) end = s.close(end);
+      if (end != npos) ++end;
+    }
+  }
+  if (end >= s.n) return;
+  std::vector<std::pair<size_t, size_t>> uses; /* first and last token of each `c[i]` */
+  for (size_t j = open; j <= end; ++j) {
+    if (!s.is(j, index.c_str()) || s.is(j - 1, ".") || s.is(j - 1, "->") || s.is(j - 1, "::")) continue;
+    if (!s.is(j - 1, "[") || !s.is(j + 1, "]")) return;
+    size_t b = j - 2;
+    if (b < open) return;
+    while (b >= 2 && (s.is(b - 1, ".") || s.is(b - 1, "->") || s.is(b - 1, "::"))) b -= 2;
+    const std::string base = s.slice(b, j - 2);
+    if (container.empty()) {
+      container = base;
+      from = b, to = j - 2;
+    } else if (base != container) {
+      return;
+    }
+    uses.emplace_back(b, j + 1);
+  }
+  if (uses.empty() || uses.size() != accesses || container.empty()) return;
+  /* A first statement that only names the element: clang-tidy takes its name. */
+  std::string alias;
+  if (s.is(open, "{") && uses.front().first >= open + 3) {
+    const size_t at = uses.front().first;
+    bool declares = s.is(at - 1, "=") && s.is(uses.front().second + 1, ";") && s.word(at - 2);
+    for (size_t j = open + 1; declares && j < at - 2; ++j) declares = !(s.is(j, ";") || s.is(j, "(") || s.is(j, "="));
+    if (declares && at - 2 > open + 1) alias = s.text(at - 2);
+  }
+  /* The name: the singular of the container's, else the index's. */
+  const std::string &last_word = s.text(size.empty() ? to : from);
+  std::string name = index;
+  size_t head = i;
+  while (head > 0 && !(enclosing(s, head).function && !enclosing(s, head - 1).function)) --head;
+  const size_t top = head > 0 ? s.declaration_start(head > 1 ? head - 2 : 0) : 0;
+  size_t stop = i;
+  while (stop < s.n && enclosing(s, stop + 1).function) ++stop;
+  const auto taken = [&](const std::string &candidate) {
+    static const std::set<std::string> keywords = {"int", "char", "bool", "auto", "this", "case", "class", "new", "for",
+                                                   "do", "if", "long", "short", "float", "double", "default", "operator"};
+    if (keywords.count(candidate) != 0) return true;
+    for (size_t j = top; j <= stop && j < s.n; ++j) {
+      if (s.is(j, candidate.c_str()) && !s.is(j - 1, ".") && !s.is(j - 1, "->")) return true;
+    }
+    return false;
+  };
+  for (const std::string suffix : {"s", "s_"}) {
+    if (last_word.size() > suffix.size() && ends(last_word, suffix.c_str())) {
+      const std::string one = last_word.substr(0, last_word.size() - suffix.size());
+      if (one == index || !taken(one)) {
+        name = one;
+        break;
+      }
+    }
+  }
+  std::string declared = type;
+  if (!alias.empty()) {
+    name = alias;
+    if (!s.is(uses.front().first - 3, "&") && !s.is(uses.front().first - 3, "&&")) { /* a copy of the element */
+      if (declared == "const auto & ") declared = "auto ";
+      else if (declared.find('&') != npos) return;
+    }
+    if (!s.is(uses.front().first - 3, "&") && !s.is(uses.front().first - 3, "&&") && declared.find("auto") == npos) {
+      declared = s.slice(open + 1, uses.front().first - 3) + " "; /* as the variable had it */
+    }
+    size_t rest = s.end(uses.front().second + 1);
+    while (rest < s.buf.text.size() && std::isspace(static_cast<unsigned char>(s.buf.text[rest]))) ++rest;
+    out.push_back({s.begin(open + 1), rest - s.begin(open + 1), ""});
+    uses.erase(uses.begin());
+  }
+  out.push_back({s.begin(i + 1), s.end(close) - s.begin(i + 1), "(" + declared + name + " : " + container + ")"});
+  for (const auto &use : uses) out.push_back({s.begin(use.first), s.end(use.second) - s.begin(use.first), name});
+}
+
+void member_const(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
+  const auto found = member_declarations(s, i);
+  for (size_t f : found) {
+    if (!s.is(f + 1, "(")) return;
+  }
+  if (declared_elsewhere(s, i, found) &&
+      (d.hint.find('\t') == npos ||
+       !declaration_elsewhere(d, out, [&](const Source &h, size_t j) { add_const(h, j, out); }))) {
+    return;
+  }
+  for (size_t f : found) add_const(s, f, out);
+}
+
+void member_static(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
+  const auto found = member_declarations(s, i);
+  for (size_t f : found) {
+    if (!s.is(f + 1, "(")) return;
+  }
+  if (declared_elsewhere(s, i, found)) {
+    if (d.hint.find('\t') == npos || !declaration_elsewhere(d, out, [&](const Source &h, size_t j) {
+          drop_const(h, j, out);
+          add_static(h, j, out);
+        })) {
+      return;
+    }
+    for (size_t f : found) drop_const(s, f, out);
+    return;
+  }
+  for (size_t f : found) drop_const(s, f, out);
+  add_static(s, found.back(), out);
+}
+
+std::string literal_type(const std::string &text);
+
+/* The `(` of the `std::min` or `std::max` call written from `i`, its name, and
+   whether it has template arguments; npos where there is none. */
+size_t min_max_call(const Source &s, size_t i, std::string &name, bool &typed) {
+  if (s.is(i, "::")) ++i;
+  if (!s.is(i, "std") || !s.is(i + 1, "::") || !(s.is(i + 2, "min") || s.is(i + 2, "max"))) return npos;
+  name = s.text(i + 2);
+  size_t j = i + 3;
+  typed = s.is(j, "<");
+  if (typed) {
+    j = s.angle(j);
+    if (j == npos) return npos;
+    ++j;
+  }
+  return s.is(j, "(") ? j : npos;
+}
+
+/* `std::max(a, std::max(b, c))` becomes `std::max({a, b, c})`; a value that is
+   not of the type the calls compare in is cast to it. */
+void min_max_list(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
+  std::string name;
+  bool typed = false;
+  const size_t open = min_max_call(s, i, name, typed);
+  const size_t close = open == npos ? npos : s.close(open);
+  if (close == npos) return;
+  Fixes edits;
+  std::vector<std::pair<size_t, size_t>> leaves;
+  bool casts = typed, sound = true;
+  const auto drop = [&](size_t from, size_t to) { edits.push_back({s.begin(from), s.end(to) - s.begin(from), ""}); };
+  std::function<void(size_t, size_t, int)> flatten = [&](size_t from, size_t to, int depth) {
+    std::string inner;
+    bool explicit_type = false;
+    const size_t at = min_max_call(s, from, inner, explicit_type);
+    if (at == npos || inner != name || s.close(at) != to || depth > 8) {
+      leaves.emplace_back(from, to);
+      return;
+    }
+    const auto args = elements(s, at, to);
+    const bool list = args.size() == 1 && s.is(args[0].first, "{") && s.close(args[0].first) == args[0].second;
+    if (!list && args.size() != 2) {
+      sound = false; /* a comparator */
+      return;
+    }
+    casts |= explicit_type;
+    drop(from, at);
+    drop(to, to);
+    if (list) {
+      drop(args[0].first, args[0].first);
+      drop(args[0].second, args[0].second);
+      for (const auto &e : elements(s, args[0].first, args[0].second)) flatten(e.first, e.second, depth + 1);
+    } else {
+      for (const auto &a : args) flatten(a.first, a.second, depth + 1);
+    }
+  };
+  auto args = elements(s, open, close);
+  const bool list = args.size() == 1 && s.is(args[0].first, "{") && s.close(args[0].first) == args[0].second;
+  if (list) {
+    args = elements(s, args[0].first, args[0].second);
+  } else if (args.size() != 2) {
+    return;
+  }
+  for (const auto &a : args) flatten(a.first, a.second, 0);
+  if (!sound || leaves.empty()) return;
+  if (casts) {
+    const size_t bar = d.hint.find('|');
+    if (bar == npos || d.hint.size() - bar - 1 != leaves.size()) return;
+    const std::string type = d.hint.substr(0, bar);
+    for (size_t k = 0; k < leaves.size(); ++k) {
+      const auto [from, to] = leaves[k];
+      const bool number = from == to && s.t[from].kind == EDG_TOK_NUMBER;
+      if (number ? literal_type(s.text(from)) == type : d.hint[bar + 1 + k] == '0') continue;
+      edits.push_back({s.begin(from), 0, "static_cast<" + type + ">("});
+      edits.push_back({s.end(to), 0, ")"});
+    }
+  }
+  if (!list) {
+    out.push_back({s.begin(args.front().first), 0, "{"});
+    out.push_back({s.begin(close), 0, "}"});
+  }
+  out.insert(out.end(), edits.begin(), edits.end());
+}
+
+/* The canonical type of the number written as `text`. */
+std::string literal_type(const std::string &text) {
+  const bool hex = text.size() > 1 && text[0] == '0' && (text[1] == 'x' || text[1] == 'X');
+  const char last = static_cast<char>(std::tolower(static_cast<unsigned char>(text.back())));
+  if (text.find('.') != npos || (!hex && text.find_first_of("eE") != npos)) {
+    return last == 'f' ? "float" : last == 'l' ? "long double" : "double";
+  }
+  std::string suffix;
+  for (size_t j = text.size(); j > 0 && std::strchr("uUlLzZ", text[j - 1]) != nullptr; --j) {
+    suffix += static_cast<char>(std::tolower(static_cast<unsigned char>(text[j - 1])));
+  }
+  if (suffix.empty()) return "int";
+  const size_t longs = std::count(suffix.begin(), suffix.end(), 'l');
+  const std::string base = suffix.find('z') != npos || longs == 1 ? "long" : longs == 2 ? "long long" : "int";
+  return suffix.find('u') != npos ? "unsigned " + base : base;
+}
+
+/* The template argument `std::min` needs for the operands [i + 2, op) and
+   (op, close); false where it cannot be told. */
+bool min_max_type(const Source &s, size_t i, size_t op, size_t close, const std::string &hint, std::string &type) {
+  type.clear();
+  if (hint == "=") return true;
+  const size_t bar = hint.find('|');
+  if (bar == npos) {
+    type = hint;
+    return true;
+  }
+  const bool first = hint[bar + 1] == '1';
+  size_t k = first ? i + 2 : op + 1;
+  const size_t end = first ? op : close;
+  if (s.is(k, "-")) ++k;
+  if (k + 1 != end) return false;
+  if (s.t[k].kind == EDG_TOK_NUMBER) {
+    if (literal_type(s.text(k)) != hint.substr(bar + 3)) type = hint.substr(0, bar);
+    return true;
+  }
+  if (!s.word(k)) return false;
+  /* A named constant: no argument where its declaration writes the other
+     operand's type, `const std::size_t n = 45;`. */
+  type = hint.substr(0, bar);
+  std::string other = type.substr(1, type.size() - 2);
+  other = other.substr(other.find_last_of(": ") + 1);
+  for (size_t d = i; d-- > 1;) {
+    if (s.text(d) != s.text(k) || !(s.is(d + 1, "=") || s.is(d + 1, "{"))) continue;
+    if (s.text(d - 1) == other) type.clear();
+    break;
+  }
+  return true;
+}
+
+void std_min_max(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
+  if (d.hint.empty() || !s.is(i + 1, "(")) return;
+  const size_t close = s.close(i + 1);
+  if (close == npos) return;
+  const bool braced = s.is(close + 1, "{");
+  const size_t body = close + (braced ? 2 : 1);
+  const auto spells = [&](size_t at, size_t from, size_t to) {
+    for (size_t k = 0; k < to - from; ++k) {
+      if (s.text(at + k) != s.text(from + k)) return false;
+    }
+    return true;
+  };
+  for (size_t op = i + 3; op + 1 < close; ++op) {
+    if (!(s.is(op, "<") || s.is(op, ">") || s.is(op, "<=") || s.is(op, ">="))) continue;
+    for (int side = 1; side <= 2; ++side) {
+      const size_t lf = side == 1 ? i + 2 : op + 1, lt = side == 1 ? op : close;
+      const size_t rf = side == 1 ? op + 1 : i + 2, rt = side == 1 ? close : op;
+      const size_t eq = body + (lt - lf), semi = eq + 1 + (rt - rf);
+      if (!(spells(body, lf, lt) && s.is(eq, "=") && spells(eq + 1, rf, rt) && s.is(semi, ";"))) continue;
+      if (braced && !s.is(semi + 1, "}")) return;
+      const size_t end = semi + (braced ? 1 : 0);
+      const std::string left = s.slice(i + 2, op - 1), right = s.slice(op + 1, close - 1);
+      const bool max = (s.text(op)[0] == '<') == (side == 1);
+      std::string type;
+      if (!min_max_type(s, i, op, close, d.hint, type)) return;
+      if (!type.empty()) type = "<" + std_spelling(s, type.substr(1, type.size() - 2)) + ">";
+      out.push_back({s.begin(i), s.end(end) - s.begin(i),
+                     (side == 1 ? left : right) + " = std::" + (max ? "max" : "min") + type + "(" + left + ", " + right +
+                         ");"});
+      if (!s.block.has("<algorithm>") && s.includes.insert("algorithm").second) {
+        const auto at = s.block.inserted("<algorithm>");
+        out.push_back({at.first, 0, at.second});
+      }
+      return;
+    }
+  }
+}
+
+/* The opening bracket the closing one at `c` matches. */
+size_t opening(const Source &s, size_t c) {
+  int depth = 0;
+  for (size_t j = c + 1; j-- > 0;) {
+    if (s.is(j, ")") || s.is(j, "]") || s.is(j, "}")) {
+      ++depth;
+    } else if (s.is(j, "(") || s.is(j, "[") || s.is(j, "{")) {
+      if (--depth == 0) return j;
+    }
+  }
+  return npos;
+}
+
+/* `reserve` before the loop that fills the vector named at `i`. */
+void reserve_vector(const Source &s, size_t i, const Diagnostic &, Fixes &out) {
+  if (i == 0) return;
+  const size_t close = s.is(i - 1, "{") && i > 1 ? i - 2 : i - 1;
+  if (!s.is(close, ")")) return;
+  const size_t open = opening(s, close);
+  if (open == npos || open == 0 || !s.is(open - 1, "for")) return;
+  const size_t loop = open - 1;
+  if (loop == 0 || !(s.is(loop - 1, ";") || s.is(loop - 1, "{") || s.is(loop - 1, "}"))) return;
+  size_t first = npos, second = npos, colon = npos;
+  int depth = 0;
+  for (size_t k = open + 1; k < close; ++k) {
+    if (s.is(k, "(") || s.is(k, "{") || s.is(k, "[")) ++depth;
+    else if (s.is(k, ")") || s.is(k, "}") || s.is(k, "]")) --depth;
+    else if (depth == 0 && s.is(k, ";")) (first == npos ? first : second) = k;
+    else if (depth == 0 && s.is(k, ":")) colon = k;
+  }
+  std::string size;
+  if (second != npos) {
+    if (!(s.is(first + 2, "<") && first + 3 < second)) return;
+    /* `v < n && ...` has no one bound. */
+    int nested = 0;
+    for (size_t k = first + 3; k < second; ++k) {
+      if (s.is(k, "(") || s.is(k, "[")) ++nested;
+      else if (s.is(k, ")") || s.is(k, "]")) --nested;
+      if (nested == 0 && (s.is(k, "&&") || s.is(k, "||") || s.is(k, "?") || s.is(k, ","))) return;
+      if (s.is(k, s.text(first + 1).c_str())) return;
+    }
+    size = s.slice(first + 3, second - 1);
+  } else {
+    /* Only a range that is a name: a call's result may have no `size`. */
+    if (colon == npos) return;
+    for (size_t k = colon + 1; k < close; k += 2) {
+      if (!s.word(k) || !(k + 1 == close || s.is(k + 1, ".") || s.is(k + 1, "->") || s.is(k + 1, "::"))) return;
+    }
+    size = s.slice(colon + 1, close - 1) + ".size()";
+  }
+  out.push_back({s.begin(loop), 0, s.text(i) + ".reserve(" + size + ");\n"});
+}
+
+/* `if (a) { if (b) x; }` as one `if ((a) && (b)) x;`. */
+void merge_nested_if(const Source &s, size_t i, const Diagnostic &, Fixes &out) {
+  if (!s.is(i + 1, "(")) return;
+  /* A condition that declares, or has an init-statement, cannot be joined. */
+  const auto plain = [&](size_t open, size_t close) {
+    int depth = 0;
+    for (size_t k = open + 1; k < close; ++k) {
+      if (s.is(k, "(") || s.is(k, "[")) ++depth;
+      else if (s.is(k, ")") || s.is(k, "]")) --depth;
+      else if (s.is(k, ";") || (depth == 0 && (s.is(k, "=") || s.is(k, "{") || (s.word(k) && s.word(k + 1))))) return false;
+    }
+    return true;
+  };
+  const size_t first = s.close(i + 1);
+  if (first == npos) return;
+  /* `if (T v = x) if (y)` keeps the declaration and tests `v` after it. */
+  std::string declared;
+  if (!plain(i + 1, first)) {
+    int depth = 0;
+    for (size_t k = i + 2; k < first; ++k) {
+      if (s.is(k, "(") || s.is(k, "[") || s.is(k, "{")) ++depth;
+      else if (s.is(k, ")") || s.is(k, "]") || s.is(k, "}")) --depth;
+      else if (depth == 0 && s.is(k, ";")) return;
+      else if (depth == 0 && declared.empty() && s.is(k, "=") && k > i + 3 && s.word(k - 1)) declared = s.text(k - 1);
+    }
+    if (declared.empty()) return;
+  }
+  std::string joined = declared.empty() ? "(" + s.slice(i + 2, first - 1) + ")"
+                                        : s.slice(i + 2, first - 1) + "; " + declared + " && ";
+  Fixes removed;
+  size_t close = first;
+  for (;;) {
+    const bool braced = s.is(close + 1, "{");
+    const size_t inner = close + (braced ? 2 : 1);
+    if (!s.is(inner, "if") || !s.is(inner + 1, "(")) break;
+    const size_t c = s.close(inner + 1);
+    if (c == npos || c + 1 >= s.n || !plain(inner + 1, c)) break;
+    const size_t end = s.is(c + 1, "{") ? s.close(c + 1) : find_statement_end(s.t, c + 1);
+    if (end == npos || s.is(end + 1, "else")) break;
+    if (braced) {
+      const size_t brace = s.close(close + 1);
+      if (brace == npos || brace != end + 1) break;
+      removed.push_back({s.begin(close + 1), 1, ""});
+      removed.push_back({s.begin(brace), 1, ""});
+    }
+    removed.push_back({s.begin(inner), s.begin(c + 1) - s.begin(inner), ""});
+    joined += (declared.empty() || close != first ? " && (" : "(") + s.slice(inner + 2, c - 1) + ")";
+    close = c;
+  }
+  if (close == first) return;
+  out.push_back({s.begin(i + 2), s.begin(first) - s.begin(i + 2), joined});
+  out.insert(out.end(), removed.begin(), removed.end());
+}
+
+/* `using V = ns::V;` -> `using ns::V;` */
+void qualified_alias(const Source &s, size_t i, const Diagnostic &, Fixes &out) {
+  if (!s.is(i + 1, "=")) return;
+  out.push_back({s.begin(i), s.begin(i + 1) - s.begin(i), ""});
+  out.push_back({s.begin(i + 1), s.begin(i + 2) - s.begin(i + 1), ""});
+}
+
+/* `T x{};` for a record, `{}` on the members a constructor leaves out. */
+void member_init(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
+  /* The `{}` goes behind the declarator that names `at`. */
+  const auto initialize = [&](size_t at) {
+    size_t e = at;
+    while (s.is(e + 1, "[")) {
+      e = s.close(e + 1);
+      if (e == npos) return;
+    }
+    if (s.is(e + 1, ";") || s.is(e + 1, ",")) out.push_back({s.end(e), 0, "{}"});
+  };
+  if (starts(d.message, "uninitialized record type: ")) {
+    const auto q = quoted(d.message);
+    const size_t at = q.empty() ? npos : named(s, i, q[0]);
+    if (at != npos) initialize(at);
+    return;
+  }
+  const size_t list = d.message.find("these fields: ");
+  size_t keyword = i;
+  while (keyword > 1 && s.is(keyword - 1, "::")) keyword -= 2;
+  if (list == npos || keyword == 0 || !(s.is(keyword - 1, "struct") || s.is(keyword - 1, "class"))) return;
+  /* clang-tidy leaves an enumeration as it is. */
+  std::unordered_set<std::string> enums;
+  for (size_t k = 0; k + 2 < s.n; ++k) {
+    if (s.is(k, "enum")) enums.insert(s.text(s.is(k + 1, "class") || s.is(k + 1, "struct") ? k + 2 : k + 1));
+  }
+  size_t open = i + 1;
+  while (open < s.n && !s.is(open, "{") && !s.is(open, ";")) ++open;
+  const size_t close = s.is(open, "{") ? s.close(open) : npos;
+  if (close == npos) return;
+  std::unordered_set<std::string> fields;
+  for (size_t from = list + 14; from < d.message.size();) {
+    const size_t to = std::min(d.message.find(", ", from), d.message.size());
+    fields.insert(d.message.substr(from, to - from));
+    from = to + 2;
+  }
+  int parens = 0;
+  for (size_t k = open + 1; k < close; ++k) {
+    if (s.is(k, "{")) {
+      /* A function's body, or a class declared inside. */
+      const size_t e = s.close(k);
+      if (e == npos) return;
+      k = e;
+    } else if (parens == 0 && s.is(k, "(") && s.is(k + 1, "*") && s.word(k + 2) && fields.count(s.text(k + 2)) &&
+               s.is(k + 3, ")") && s.is(k + 4, "(")) {
+      const size_t e = s.close(k + 4);
+      if (e != npos && s.is(e + 1, ";")) out.push_back({s.end(e), 0, "{}"});
+      k = k + 3;
+    } else if (s.is(k, "(")) {
+      ++parens;
+    } else if (s.is(k, ")")) {
+      --parens;
+    } else if (parens == 0 && s.word(k) && fields.count(s.text(k)) &&
+               (s.is(k + 1, ";") || s.is(k + 1, ",") || s.is(k + 1, "["))) {
+      /* The type heads the declaration. */
+      size_t from = k;
+      while (from > open + 1 && !(s.is(from - 1, ";") || s.is(from - 1, "{") || s.is(from - 1, "}") || s.is(from - 1, ":"))) --from;
+      if (!enums.count(s.text(from))) initialize(k);
+    }
+  }
+}
+
+/* `obj.member` as `Class::member`. */
+void static_through_instance(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
+  const size_t bar = d.hint.find('|');
+  if (bar == std::string::npos) return;
+  const std::string member = d.hint.substr(bar + 1);
+  /* A longer qualifier than NameSpecifierNestingThreshold is not written. */
+  long long levels = 0;
+  for (size_t k = 0, angles = 0; k + 1 < bar; ++k) {
+    if (d.hint[k] == '<') ++angles;
+    else if (d.hint[k] == '>' && angles > 0) --angles;
+    else if (angles == 0 && d.hint[k] == ':' && d.hint[k + 1] == ':') ++levels, ++k;
+  }
+  if (levels > option_int("readability-static-accessed-through-instance", "NameSpecifierNestingThreshold", 3)) return;
+  int depth = 0;
+  for (size_t k = i; k + 1 < s.n; ++k) {
+    if (s.is(k, "(") || s.is(k, "[")) {
+      /* A call may do something: that object is not dropped. */
+      if (s.is(k, "(") && k > i && (s.word(k - 1) || s.is(k - 1, ">") || s.is(k - 1, ")"))) return;
+      ++depth;
+    } else if (s.is(k, ")") || s.is(k, "]")) {
+      --depth;
+    } else if (s.is(k, "++") || s.is(k, "--") || s.is(k, "=") || s.is(k, ";")) {
+      return;
+    } else if ((s.is(k, ".") || s.is(k, "->")) && s.is(k + 1, member.c_str())) {
+      out.push_back({s.begin(i), s.begin(k + 1) - s.begin(i), d.hint.substr(0, bar)});
+      return;
+    }
+  }
+}
+
+/* The identifiers of `text` outside comments and literals, directives included. */
+std::vector<std::pair<size_t, size_t>> identifiers(const std::string &text) {
+  std::vector<std::pair<size_t, size_t>> out;
+  const size_t n = text.size();
+  const auto part = [](char c) { return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_'; };
+  for (size_t p = 0; p < n;) {
+    const char c = text[p];
+    if (text.compare(p, 2, "//") == 0) {
+      p = std::min(text.find('\n', p), n);
+    } else if (text.compare(p, 2, "/*") == 0) {
+      const size_t e = text.find("*/", p + 2);
+      p = e == npos ? n : e + 2;
+    } else if (c == '"' && p > 0 && text[p - 1] == 'R') {
+      const size_t open = text.find('(', p);
+      if (open == npos) break;
+      const size_t e = text.find(")" + text.substr(p + 1, open - p - 1) + "\"", open);
+      p = e == npos ? n : e + (open - p) + 1;
+    } else if (c == '"' || c == '\'') {
+      for (++p; p < n && text[p] != c && text[p] != '\n'; ++p) {
+        if (text[p] == '\\') ++p;
+      }
+      ++p;
+    } else if (std::isdigit(static_cast<unsigned char>(c))) {
+      while (p < n && (part(text[p]) || text[p] == '.' || text[p] == '\'')) ++p;
+    } else if (part(c)) {
+      const size_t from = p;
+      while (p < n && part(text[p])) ++p;
+      out.push_back({from, p - from});
+    } else {
+      ++p;
+    }
+  }
+  return out;
+}
+
+/* Renames a reserved identifier the way clang-tidy does, where every use of the
+   name can be taken for the declaration's. */
+void reserved_name(const Source &s, size_t, const Diagnostic &d, Fixes &out) {
+  const auto q = quoted(d.message);
+  if (q.empty() || d.message.find("cannot be fixed") != npos) return;
+  const std::string &old = q[0];
+  const size_t at = s.buf.offset_of(d.line, d.col);
+  std::string name;
+  for (char c : old) {
+    if (c != '_' || name.empty() || name.back() != '_') name += c;
+  }
+  const auto strip = [&]() { name.erase(0, name.find_first_not_of('_')); };
+  if (name.size() > 1 && name[0] == '_' && std::isupper(static_cast<unsigned char>(name[1]))) strip();
+  /* Where it is declared: a macro's name, and what no brace encloses, is global. */
+  const size_t i = s.at(at);
+  bool global = true, member = false;
+  if (i != npos) {
+    if (i > 0 && s.is(i - 1, "::")) return; /* declared elsewhere too */
+    std::vector<size_t> open;
+    int parens = 0;
+    for (size_t k = 0; k < i; ++k) {
+      if (s.is(k, "{")) open.push_back(k);
+      else if (s.is(k, "}") && !open.empty()) open.pop_back();
+      else if (s.is(k, "(")) ++parens;
+      else if (s.is(k, ")")) --parens;
+    }
+    global = open.empty() && parens == 0;
+    /* What `std` declares is the library's, and so its users'. */
+    for (size_t k : open) {
+      if (k > 1 && s.is(k - 1, "std") && s.is(k - 2, "namespace")) return;
+    }
+    for (size_t k = open.empty() ? 0 : open.back(); !open.empty() && k-- > 0;) {
+      if (s.is(k, ";") || s.is(k, "{") || s.is(k, "}")) break;
+      if (s.is(k, "class") || s.is(k, "struct") || s.is(k, "union")) member = true;
+    }
+    /* A use before the declaration names one a header made. */
+    for (size_t k = 0; !member && k < i; ++k) {
+      if (s.is(k, old.c_str())) return;
+    }
+  }
+  if (global && !name.empty() && name[0] == '_') strip();
+  if (name.empty() || name == old || std::isdigit(static_cast<unsigned char>(name[0]))) return;
+  static const std::unordered_set<std::string> keywords = {
+      "alignas", "alignof", "and", "asm", "auto", "bool", "break", "case", "catch", "char", "class", "compl", "concept",
+      "const", "continue", "decltype", "default", "delete", "do", "double", "else", "enum", "explicit", "export",
+      "extern", "false", "float", "for", "friend", "goto", "if", "inline", "int", "long", "mutable", "namespace", "new",
+      "noexcept", "not", "nullptr", "operator", "or", "private", "protected", "public", "register", "requires",
+      "restrict", "return", "short", "signed", "sizeof", "static", "struct", "switch", "template", "this", "throw",
+      "true", "try", "typedef", "typeid", "typename", "union", "unsigned", "using", "virtual", "void", "volatile",
+      "while", "xor", "NULL", "EOF", "errno", "assert", "offsetof", "stdin", "stdout", "stderr"};
+  if (keywords.count(name)) return;
+  Fixes renamed;
+  for (const auto &id : identifiers(s.buf.text)) {
+    if (s.buf.text.compare(id.first, id.second, name) == 0) return; /* taken */
+    if (s.buf.text.compare(id.first, id.second, old) != 0) continue;
+    /* `x.name` is some class's member. */
+    const size_t k = s.at(id.first);
+    if (!member && k != npos && k > 0 && (s.is(k - 1, ".") || s.is(k - 1, "->"))) continue;
+    renamed.push_back({id.first, id.second, name});
+  }
+  out.insert(out.end(), renamed.begin(), renamed.end());
+}
+
+/* `#include <name>` once, unless the file has it. */
+void include(const Source &s, const char *name, Fixes &out) {
+  if (s.block.has(name) || !s.includes.insert(name).second) return;
+  const auto at = s.block.inserted(name);
+  out.push_back({at.first, 0, at.second});
+}
+
+/* `fopen(p, "r")` with the close-on-exec mode. */
+void cloexec_mode(const Source &s, size_t i, const Diagnostic &, Fixes &out) {
+  if (s.t[i].kind != EDG_TOK_STRING) return;
+  const std::string &mode = s.text(i);
+  if (mode.size() < 2 || mode.back() != '"') return;
+  out.push_back({s.begin(i), mode.size(), mode.substr(0, mode.size() - 1) + "e\""});
+}
+
+/* The finding is just past the flags. */
+void cloexec_flag(const Source &s, size_t i, const Diagnostic &, Fixes &out) {
+  if (s.is(i, ",") || s.is(i, ")")) out.push_back({s.begin(i), 0, " | O_CLOEXEC"});
+}
+
+void cloexec_pipe(const Source &s, size_t i, const Diagnostic &, Fixes &out) {
+  if (!s.is(i, "pipe") || !s.is(i + 1, "(")) return;
+  const size_t c = s.close(i + 1);
+  if (c == npos || c == i + 2) return;
+  out.push_back({s.begin(i), s.end(c) - s.begin(i), "pipe2(" + s.slice(i + 2, c - 1) + ", O_CLOEXEC)"});
+}
+
+void string_compare(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
+  if (d.message.find("without explicitly comparing") == npos) return;
+  size_t open = i;
+  while (open < s.n && open < i + 3 && !s.is(open, "(")) ++open;
+  const size_t c = s.is(open, "(") ? s.close(open) : npos;
+  if (c == npos) return;
+  if (i > 0 && s.is(i - 1, "!")) {
+    out.push_back({s.begin(i - 1), 1, ""});
+    out.push_back({s.end(c), 0, " == 0"});
+  } else {
+    out.push_back({s.end(c), 0, " != 0"});
+  }
+}
+
+/* A declaration of its own that only repeats an earlier one. */
+void redundant_declaration(const Source &s, size_t i, const Diagnostic &, Fixes &out) {
+  const size_t from = s.declaration_start(i);
+  if (from >= s.n || (from > 0 && !(s.is(from - 1, ";") || s.is(from - 1, "{") || s.is(from - 1, "}")))) return;
+  int depth = 0;
+  for (size_t k = from; k < s.n; ++k) {
+    if (s.is(k, "(") || s.is(k, "[") || s.is(k, "<")) ++depth;
+    else if (s.is(k, ")") || s.is(k, "]") || s.is(k, ">")) --depth;
+    else if (s.is(k, ">>")) depth -= 2;
+    else if (s.is(k, "{") || (depth == 0 && s.is(k, ","))) return;
+    else if (s.is(k, ";")) {
+      out.push_back({s.begin(from), s.end(k) - s.begin(from), ""});
+      return;
+    }
+  }
+}
+
+/* The variable at `i` handed on for the last time. */
+void use_std_move(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
+  const auto q = quoted(d.message);
+  if (q.empty() || !s.is(i, q[0].c_str()) || s.is(i + 1, ".") || s.is(i + 1, "->") || s.is(i + 1, "[") ||
+      s.is(i + 1, "(")) {
+    return;
+  }
+  out.push_back({s.begin(i), s.t[i].len, "std::move(" + s.text(i) + ")"});
+}
+
+/* `unique_ptr<T> p(new T(args))` and `p.reset(new T(args))`. */
+void make_unique(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
+  if (d.check != "modernize-make-unique") return;
+  /* The finding is at `reset`, or at the declared name. */
+  const bool reset = i > 0 && s.is(i, "reset") && s.is(i - 1, ".");
+  const size_t open = i + 1;
+  if (!s.is(open, "(") || !s.is(open + 1, "new")) return;
+  const size_t end = s.close(open);
+  /* The type `new` makes: a name, with its template arguments. */
+  size_t k = open + 2;
+  while (k < s.n && (s.word(k) || s.is(k, "::"))) {
+    ++k;
+    if (s.is(k, "<")) {
+      const size_t c = s.angle(k);
+      if (c == npos) return;
+      k = c + 1;
+    }
+  }
+  if (end == npos || k == open + 2 || !(k == end || (s.is(k, "(") && s.close(k) == end - 1))) return;
+  const std::string type = s.slice(open + 2, k - 1);
+  if (!reset) {
+    /* The pointer's own type has to be the one made. */
+    if (!(i > 2 && s.is(i - 1, ">"))) return;
+    size_t less = i - 2;
+    for (int depth = 1; less > 0; --less) {
+      if (s.is(less, ">")) ++depth;
+      else if (s.is(less, "<") && --depth == 0) break;
+    }
+    if (less == 0 || !s.is(less - 1, "unique_ptr") || s.slice(less + 1, i - 2) != type) return;
+  }
+  const std::string made = option_string(d.check, "MakeSmartPtrFunction", "std::make_unique") + "<" + type + ">";
+  if (reset) {
+    out.push_back({s.begin(i - 1), s.end(i) - s.begin(i - 1), " = " + made});
+  } else {
+    out.push_back({s.begin(i), s.t[i].len, s.text(i) + " = " + made});
+  }
+  if (k == end || k + 1 == s.close(k)) {
+    /* `new T` and `new T()` leave nothing between the parentheses. */
+    out.push_back({s.begin(open + 1), s.end(end - 1) - s.begin(open + 1), ""});
+  } else {
+    out.push_back({s.begin(open + 1), s.end(k) - s.begin(open + 1), ""});
+    out.push_back({s.begin(end - 1), s.t[end - 1].len, ""});
+  }
+  std::string header = option_string(d.check, "MakeSmartPtrFunctionHeader", "<memory>");
+  if (header.empty()) return;
+  if (header[0] != '<') header = "\"" + header + "\"";
+  include(s, header.c_str(), out);
+}
+
+/* `} else if` after a branch that leaves: the `else` goes. */
+void else_after_return(const Source &s, size_t i, const Diagnostic &, Fixes &out) {
+  if (!s.is(i, "else") || !s.is(i + 1, "if") || i == 0 || !s.is(i - 1, "}")) return;
+  /* A condition may declare a name the later branches use. */
+  int depth = 0;
+  for (size_t k = i; k-- > 0;) {
+    if (s.is(k, "}")) {
+      ++depth;
+    } else if (s.is(k, "{")) {
+      if (depth-- == 0) break;
+    } else if (depth == 0 && s.is(k, "if") && s.is(k + 1, "(")) {
+      const size_t c = s.close(k + 1);
+      for (size_t j = k + 2; c != npos && j < c; ++j) {
+        if (s.is(j, "=") || s.is(j, ";") || s.is(j, "{") || (s.word(j) && s.word(j + 1))) return;
+      }
+    }
+  }
+  out.push_back({s.begin(i), s.begin(i + 1) - s.begin(i), ""});
 }
 
 struct Rule {
@@ -1540,9 +2919,12 @@ struct Rule {
 
 const Rule rules[] = {
     {"cppcoreguidelines-init-variables", init_variables},
+    {"cppcoreguidelines-prefer-member-initializer", prefer_initializer},
     {"google-explicit-constructor", explicit_constructor},
     {"google-readability-casting", google_casting},
     {"misc-const-correctness", const_correctness},
+    {"performance-unnecessary-copy-initialization", copy_initialization},
+    {"modernize-pass-by-value", pass_by_value},
     {"misc-unused-parameters", unused_parameter},
     {"misc-use-internal-linkage", internal_linkage},
     {"modernize-use-auto", use_auto},
@@ -1564,6 +2946,8 @@ const Rule rules[] = {
     {"readability-simplify-boolean-expr", simplify_boolean},
     {"boost-use-ranges", boost_ranges},
     {"modernize-use-emplace", use_emplace},
+    {"modernize-loop-convert", loop_convert},
+    {"modernize-min-max-use-initializer-list", min_max_list},
     {"modernize-return-braced-init-list", return_braced},
     {"readability-make-member-function-const", member_const},
     {"readability-convert-member-functions-to-static", member_static},
@@ -1573,12 +2957,42 @@ const Rule rules[] = {
     {"readability-redundant-string-init", string_init},
     {"modernize-use-scoped-lock", scoped_lock},
     {"modernize-concat-nested-namespaces", concat_namespace},
+    {"bugprone-reserved-identifier", reserved_name},
+    {"android-cloexec-fopen", cloexec_mode},
+    {"android-cloexec-open", cloexec_flag},
+    {"android-cloexec-pipe", cloexec_pipe},
+    {"bugprone-suspicious-string-compare", string_compare},
+    {"readability-redundant-declaration", redundant_declaration},
+    {"performance-use-std-move", use_std_move},
+    {"modernize-make-unique", make_unique},
+    {"readability-else-after-return", else_after_return},
+    {"readability-use-std-min-max", std_min_max},
+    {"performance-inefficient-vector-operation", reserve_vector},
+    {"readability-redundant-nested-if", merge_nested_if},
+    {"readability-redundant-qualified-alias", qualified_alias},
+    {"cppcoreguidelines-pro-type-member-init", member_init},
+    {"readability-static-accessed-through-instance", static_through_instance},
 };
+
+/* A TODO that names nobody gets `unknown`, written as Style says. */
+void todo_owner(const SourceBuffer &buf, Diagnostic &d) {
+  const size_t at = buf.offset_of(d.line, d.col);
+  if (at >= buf.text.size() || buf.text.compare(at, 2, "//") != 0) return;
+  size_t eol = buf.text.find('\n', at);
+  eol = eol == std::string::npos ? buf.text.size() : eol;
+  size_t i = buf.text.find("TODO", at);
+  if (i == std::string::npos || i >= eol) return;
+  for (i += 4; i < eol && (buf.text[i] == ' ' || buf.text[i] == ':'); ++i) {}
+  const bool parentheses = option_string("google-readability-todo", "Style", "Hyphen") == "Parentheses";
+  d.fixes.push_back({at, eol - at, std::string(parentheses ? "// TODO(unknown): " : "// TODO: unknown - ") +
+                                       buf.text.substr(i, eol - i)});
+}
 
 }  // namespace
 
 bool wants_synthesized_fix(const std::string &check) {
-  return check == "misc-include-cleaner" || check == "readability-use-concise-preprocessor-directives" || std::any_of(std::begin(rules), std::end(rules), [&](const Rule &r) { return check == r.check; });
+  return check == "misc-include-cleaner" || check == "readability-use-concise-preprocessor-directives" ||
+         check == "google-readability-todo" || std::any_of(std::begin(rules), std::end(rules), [&](const Rule &r) { return check == r.check; });
 }
 
 void synthesize_fixes(const SourceBuffer &buf, const std::vector<Tok> &code, std::vector<Diagnostic> &diags) {
@@ -1589,7 +3003,14 @@ void synthesize_fixes(const SourceBuffer &buf, const std::vector<Tok> &code, std
   std::sort(s.casts.begin(), s.casts.end());
   /* What these write is C++. */
   const bool c_file = ends(buf.path, ".c");
-  for (Diagnostic &d : diags) {
+  /* In source order: an added `#include` goes with the first that needs it. */
+  std::vector<size_t> order(diags.size());
+  std::iota(order.begin(), order.end(), size_t{0});
+  std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+    return std::make_pair(diags[a].line, diags[a].col) < std::make_pair(diags[b].line, diags[b].col);
+  });
+  for (const size_t index : order) {
+    Diagnostic &d = diags[index];
     if (d.is_error) continue;
     if (!d.fixes.empty() && d.check != "readability-container-size-empty") continue;
     /* An unused include goes with its line. */
@@ -1602,12 +3023,14 @@ void synthesize_fixes(const SourceBuffer &buf, const std::vector<Tok> &code, std
       }
     }
     if (d.check == "readability-use-concise-preprocessor-directives") concise_directive(buf, d);
+    if (d.check == "google-readability-todo") todo_owner(buf, d);
     for (const Rule &r : rules) {
       if (d.check != r.check) continue;
       size_t i = s.at(buf.offset_of(d.line, d.col));
       /* Reported between tokens. */
       if (i == npos && (d.check == "readability-trailing-comma" ||
-                        d.check == "readability-inconsistent-ifelse-braces")) {
+                        d.check == "readability-inconsistent-ifelse-braces" ||
+                        d.check == "bugprone-reserved-identifier")) {
         i = 0;
       }
       if (i != npos && !(c_file && (starts(r.check, "modernize-") || starts(r.check, "google-")))) {

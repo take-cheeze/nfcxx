@@ -94,7 +94,8 @@ static void tokfix_casting(an_expr_node_ptr e) {
   }
   /* The operand as written, behind what the front end added. */
   while (in->kind == enk_operation && in->variant.operation.operands != NULL &&
-         in->variant.operation.kind != eok_ref_indirect && (in->compiler_generated || in->variant.operation.kind == eok_array_to_pointer ||
+         in->variant.operation.kind != eok_ref_indirect &&
+         in->variant.operation.kind != eok_points_to_field && in->variant.operation.kind != eok_dot_field && (in->compiler_generated || in->variant.operation.kind == eok_array_to_pointer ||
           (tidy_is_conversion(in->variant.operation.kind) &&
            in->expr_range.start.seq == in->variant.operation.operands->expr_range.start.seq &&
            in->expr_range.start.column == in->variant.operation.operands->expr_range.start.column))) {
@@ -126,7 +127,8 @@ static void tokfix_casting(an_expr_node_ptr e) {
         (tokfix_function_like(s) && tokfix_function_like(d))) {
       use = "static_cast";
     } else if (identical_types(s, d)) {
-      /* a different spelling of one type: clang-tidy names no cast */
+      /* a different spelling of one type: clang-tidy names a cast for numbers only */
+      if (tokfix_arithmetic(s)) use = "static_cast";
     } else if (drops && same_unqualified) {
       use = "const_cast";
     } else if (op == eok_derived_class_cast) {
@@ -146,6 +148,99 @@ static void tokfix_casting(an_expr_node_ptr e) {
   const std::string message = std::string("C-style casts are discouraged; use ") + use;
   tidy_report(&e->expr_range.start, "google-readability-casting", message.c_str());
 }
+
+/* readability-use-std-min-max: the fix names the type where the compared
+   operands, as written, are not of one type. */
+static void tokfix_min_max(a_statement_ptr s) {
+  if (s->kind != stmk_if || s->expr == NULL) return;
+  an_expr_node_ptr c = s->expr;
+  while (c->kind == enk_operation && c->compiler_generated && c->variant.operation.operands != NULL &&
+         c->variant.operation.operands->next == NULL) {
+    c = c->variant.operation.operands;
+  }
+  if (c->kind != enk_operation || (c->variant.operation.kind != eok_lt && c->variant.operation.kind != eok_gt &&
+                                   c->variant.operation.kind != eok_le && c->variant.operation.kind != eok_ge)) {
+    return;
+  }
+  a_type_ptr written[2], converted = NULL;
+  int i = 0, constants = 0;
+  for (an_expr_node_ptr o = c->variant.operation.operands; o != NULL && i < 2; o = o->next, ++i) {
+    an_expr_node_ptr in = o;
+    while (in->kind == enk_operation && in->compiler_generated && in->variant.operation.operands != NULL &&
+           in->variant.operation.kind != eok_ref_indirect && tidy_is_conversion(in->variant.operation.kind)) {
+      in = in->variant.operation.operands;
+    }
+    if (in->kind == enk_constant) constants |= 1 << i;
+    if (o->type == NULL || in->type == NULL) return;
+    written[i] = in->type;
+    if (skip_typerefs(written[i])->kind == tk_pointer && skip_typerefs(written[i])->variant.pointer.is_reference) {
+      written[i] = skip_typerefs(written[i])->variant.pointer.type;
+    }
+    written[i] = make_unqualified_type(written[i]);
+    converted = o->type;
+  }
+  if (i != 2 || is_template_dependent_type(written[0]) || is_template_dependent_type(written[1])) return;
+  /* A folded literal carries the converted type: fixes.cc reads it from the
+     text, and needs the other operand's. */
+  if (constants == 3) return;
+  converted = skip_typerefs(converted);
+  a_type_ptr named = converted;
+  for (int k = 1; k >= 0; --k) {
+    if ((constants & (1 << k)) == 0 && identical_types(skip_typerefs(written[k]), converted)) named = written[k];
+  }
+  a_boolean sugared = FALSE;
+  /* `std::int64_t`, as the file may only know it that way. */
+  const a_boolean qualify = g_qualify_types;
+  g_qualify_types = TRUE;
+  std::string type = "<" + tidy_type_str(named, FALSE, &sugared) + ">";
+  g_qualify_types = qualify;
+  if (constants != 0) {
+    type += "|" + std::to_string(constants) + "|" +
+            tidy_type_str(skip_typerefs(written[constants == 1 ? 1 : 0]), TRUE, NULL);
+  } else if (identical_types(skip_typerefs(written[0]), skip_typerefs(written[1]))) {
+    type = "=";
+  }
+  tidy_report(&s->position, "readability-use-std-min-max", "<hint>", type.c_str());
+}
+static RegisterSem tokfix_min_max_sem({NULL, tokfix_min_max, NULL, NULL, NULL});
+
+/* readability-named-parameter: the names the fix takes, from the method
+   overridden or from the other declarations; `,` separated by position. */
+static a_routine_ptr tokfix_overridden(a_routine_ptr m, a_type_ptr cls, int depth) {
+  a_class_type_supplement_ptr supp = class_type_supp(skip_typerefs(cls));
+  for (a_base_class_ptr bc = supp ? supp->base_classes : NULL; bc != NULL && depth < 8; bc = bc->next) {
+    if (!bc->direct) continue;
+    a_class_type_supplement_ptr bs = class_type_supp(skip_typerefs(bc->type));
+    a_scope_ptr sc = bs ? bs->assoc_scope : NULL;
+    for (a_routine_ptr b = sc ? sc->routines : NULL; b != NULL; b = b->next) {
+      if (!b->is_virtual || b->source_corresp.name == NULL || m->source_corresp.name == NULL ||
+          strcmp(b->source_corresp.name, m->source_corresp.name) != 0) continue;
+      a_param_type_ptr p = skip_typerefs(b->type)->variant.routine.extra_info->param_type_list;
+      a_param_type_ptr q = skip_typerefs(m->type)->variant.routine.extra_info->param_type_list;
+      while (p != NULL && q != NULL && identical_types(p->type, q->type)) p = p->next, q = q->next;
+      if (p == NULL && q == NULL) return b;
+    }
+    if (a_routine_ptr b = tokfix_overridden(m, bc->type, depth + 1)) return b;
+  }
+  return NULL;
+}
+static void tokfix_parameter_names(a_routine_ptr r, a_type_ptr owner) {
+  if (r->compiler_generated || !r->defined) return;
+  if (owner == NULL && r->source_corresp.is_class_member) owner = parent_class_of(r);
+  a_routine_ptr from = r;
+  if (owner != NULL && r->is_virtual) {
+    if (a_routine_ptr base = tokfix_overridden(r, owner, 0)) from = base;
+  }
+  std::string names;
+  bool any = false;
+  for (a_param_type_ptr p = skip_typerefs(from->type)->variant.routine.extra_info->param_type_list; p != NULL;
+       p = p->next) {
+    if (p->name != NULL) names += p->name, any = true;
+    names += ',';
+  }
+  if (any) tidy_report(&r->source_corresp.decl_position, "readability-named-parameter", "<hint>", names.c_str());
+}
+static RegisterSem tokfix_names_sem({NULL, NULL, tokfix_parameter_names, NULL, NULL});
 
 static RegisterSem tokfix_casting_sem({tokfix_casting, NULL, NULL, NULL, NULL});
 static RegisterSem tokfix_sem({tokfix_throw_copy, NULL, tokfix_copy_constructor_init, NULL, NULL});

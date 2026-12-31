@@ -298,7 +298,7 @@ bool iterator_of(const std::vector<Tok> &t, size_t from, size_t to, const char *
   if (t[to - 2].kind == EDG_TOK_LPAREN) { /* x.begin() */
     if (to < from + 5 || !name_is(to - 3) || (!is(t[to - 4], ".") && !is(t[to - 4], "->"))) return false;
     object = object_name(t, from, to - 4);
-    return !object.empty();
+    return !object.empty() && plain_range(t, from, is(t[to - 4], "->") ? to - 3 : to - 4);
   }
   size_t i = from; /* std::begin(x) */
   if (is(t[i], "std") && is(t[i + 1], "::")) i += 2;

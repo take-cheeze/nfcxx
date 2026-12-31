@@ -1234,7 +1234,7 @@ UB_KIND = { trap: 0, overflow: 1, divzero: 2, shift: 3, bounds: 4, null: 5, unre
 class Fn
   attr_accessor :mod, :name, :ret_ty, :body, :allocs, :inits, :returns_twice, :dead, :regs, :slots, :nslot,
                 :breaks, :conts, :case_labels, :abort_used, :nvla, :sret_buf, :loc, :escaped, :slot_sizes,
-                :sp_safe, :cur_let, :sp_extra
+                :sp_safe, :cur_let, :sp_extra, :all_forms
 
   def initialize(mod, name, ret_ty)
     @mod = mod
@@ -1276,6 +1276,9 @@ class Fn
     @ntmp += 1
     "%t#{@ntmp}"
   end
+
+  # (unlikely) as a statement of its own starts a block that tools/pathb-cg takes for cold (the IL's `rare`)
+  def rare_blocks? = true
 
   def newlab
     @nlab += 1
@@ -1797,7 +1800,132 @@ class Fn
   end
 
   def stmts(xs)
-    xs.each { |s| stmt(s) }
+    i = 0
+    while i < xs.length
+      n = dispatch_arm?(xs, i).nil? ? 0 : dispatch_run(xs, i)
+      if n.zero?
+        stmt(xs[i])
+        i += 1
+      else
+        i += n
+      end
+    end
+  end
+
+  # A dispatch on a number: a run of `(let %n bool (eq T V (const T K))) (if %n (then BODY... (return ...)))`, or halves of
+  # one behind `(let %n bool (lt.s T V (const T P))) (if %n (then LOW...) (else HIGH...))` (mrbbc_lower's dispatchers of
+  # methods and blocks by their numbers, a tree of comparisons). Where the numbers are dense it is a jump table (the IL's
+  # jtab): the index V - lowest below the span jumps to the arm, any other value goes on behind the run, as a number no
+  # arm has does. Each test's register is read by its `if` alone (reg_counts), each arm leaves the function, the low
+  # half's numbers are below P and the high half's are not, and no number is there twice.
+  DISPATCH_MIN = 8
+
+  # [kind, type, operand, constant] where xs[i], xs[i + 1] are a test of the forms above and its `if`
+  def dispatch_arm?(xs, i)
+    l = xs[i]
+    return nil unless l.is_a?(Array) && l.length == 4 && l[0] == "let" && l[2] == "bool" && l[1].is_a?(String)
+    t = l[3]
+    return nil unless t.is_a?(Array) && t.length == 4 && (t[0] == "eq" || t[0] == "lt.s") && (t[1] == "int" || t[1] == "long")
+    return nil unless t[2].is_a?(String) && reg?(t[2]) && t[3].is_a?(Array) && t[3].length == 3 && t[3][0] == "const" && t[3][1] == t[1]
+    k = as_int(t[3][2])
+    b = xs[i + 1]
+    return nil if k.nil? || !b.is_a?(Array) || b[0] != "if" || b[1] != l[1] || head_of(b[2]) != "then"
+    if t[0] == "eq"
+      return nil unless b.length == 3 && b[2].length >= 2 && head_of(b[2][-1]) == "return"
+    else
+      return nil unless b.length == 4 && head_of(b[3]) == "else"
+    end
+    [t[0], t[1], t[2], k]
+  end
+
+  # The arms of the run at xs[i] onward as [number, body], or nil where a statement is no part of one; with tests, the
+  # registers of the tests. lo..hi: the numbers the tests before allow (nil: any).
+  def dispatch_arms(xs, ty, v, lo, hi, arms, tests)
+    i = 0
+    while i < xs.length
+      a = dispatch_arm?(xs, i)
+      return false if a.nil? || a[1] != ty || a[2] != v
+      tests << xs[i][1]
+      b = xs[i + 1]
+      k = a[3]
+      if a[0] == "eq"
+        return false if (!lo.nil? && k < lo) || (!hi.nil? && k > hi)
+        arms << [k, b[2].drop(1)]
+      else
+        return false if (!lo.nil? && k <= lo) || (!hi.nil? && k > hi)
+        return false unless dispatch_arms(b[2].drop(1), ty, v, lo, k - 1, arms, tests)
+        return false unless dispatch_arms(b[3].drop(1), ty, v, k, hi, arms, tests)
+      end
+      i += 2
+    end
+    true
+  end
+
+  # How often each register is named in the function (once where it is made).
+  def reg_counts
+    return @reg_counts unless @reg_counts.nil?
+    counts = Hash.new(0)
+    work = [@all_forms]
+    until work.empty?
+      x = work.pop
+      if x.is_a?(Array)
+        x.each { |y| work << y if y.is_a?(Array) || y.is_a?(String) }
+      elsif reg?(x)
+        counts[x] += 1
+      end
+    end
+    @reg_counts = counts
+  end
+
+  # The statements of xs from i that are one dispatch, written as a jump table; 0 where they are none.
+  def dispatch_run(xs, i)
+    return 0 if @all_forms.nil?
+    first = dispatch_arm?(xs, i)
+    n = 0
+    n += 2 while (a = dispatch_arm?(xs, i + n)) && a[1] == first[1] && a[2] == first[2]
+    arms = []
+    tests = []
+    return 0 unless dispatch_arms(xs[i, n], first[1], first[2], nil, nil, arms, tests)
+    return 0 if arms.length < DISPATCH_MIN
+    keys = arms.map { |k, _| k }
+    lo = keys.min
+    span = keys.max - lo + 1
+    bits = first[1] == "int" ? 31 : 63
+    return 0 if keys.uniq.length != keys.length || span > 4 * arms.length || span > 16384 || lo < -(1 << bits) || keys.max >= (1 << bits)
+    counts = reg_counts
+    return 0 unless tests.all? { |r| counts[r] == 2 }
+    val = opnd(first[2])
+    return 0 if val.cls != "w" && val.cls != "l"
+    miss = newlab
+    idx = tmp
+    if val.cls == "l"
+      # (the range test in 64 bits, unsigned: a value below the lowest is out of range too; then 32 bits index the table)
+      wide = tmp
+      inside = tmp
+      tab = newlab
+      emit("#{wide} =l sub #{val.t}, #{lo}")
+      emit("#{inside} =w cultl #{wide}, #{span}")
+      jnz(inside, tab, miss)
+      label(tab)
+      emit("#{idx} =w copy #{wide}")
+    else
+      emit("#{idx} =w sub #{val.t}, #{lo}")
+    end
+    slots = Array.new(span) { newlab }
+    eh_edge(miss)
+    slots.each { |lab| eh_edge(lab) }
+    put("jtab #{idx}, #{miss}, #{slots.join(", ")}")
+    @dead = true
+    by_key = {}
+    arms.each { |k, body| by_key[k - lo] = body }
+    slots.each_with_index do |lab, k|
+      label(lab)
+      body = by_key[k]
+      stmts(body) unless body.nil?
+      jmp(miss) unless @dead
+    end
+    label(miss)
+    n
   end
 end
 
@@ -2104,6 +2232,12 @@ def r_i2f(fn, x)
   src = v.ty
   raise Refused, "i2f from #{tyrepr(src)}" if src.nil? || src[0] != "int"
   signed = int_is_signed(src) && !src[3]
+  # (a small constant is the float it converts to, with no conversion at run time)
+  if v.t.is_a?(String) && v.t.match?(/\A-?\d{1,9}\z/) && (signed || !v.t.start_with?("-"))
+    t = fn.tmp
+    fn.emit("#{t} =#{qcls(dst)} copy #{qcls(dst)}_#{v.t}")
+    return Val.new(t, qcls(dst), dst)
+  end
   op = { ["w", true] => "swtof", ["l", true] => "sltof", ["w", false] => "uwtof", ["l", false] => "ultof" }[[v.cls, signed]]
   t = fn.tmp
   fn.emit("#{t} =#{qcls(dst)} #{op} #{v.t}")
@@ -2970,11 +3104,11 @@ def s_if(fn, x)
     fn.jnz(c.t, lt, other)
   end
   fn.label(lt)
-  fn.stmts(then_)
+  fn.stmts(hint.(then_, "likely") || hint.(then_, "unlikely") ? then_.drop(1) : then_)
   fn.jmp(lend)
   unless els.nil?
     fn.label(le)
-    fn.stmts(els)
+    fn.stmts(hint.(els, "likely") || hint.(els, "unlikely") ? els.drop(1) : els)
     fn.jmp(lend)
   end
   fn.label(lend)
@@ -3195,6 +3329,27 @@ end
 # and for the other consumers of the IR, it is a note.
 def s_hint(fn, x)
   raise BadIR, "branch hint form" if x.length != 1
+  return unless x[0] == "unlikely" && fn.rare_blocks?
+  fn.label(fn.newlab)
+  fn.emit("rare")
+end
+
+# (own "SLOT"): the slot's memory is read and written, between two calls, only through addresses made from the slot in this
+# function (what a callee does with an address it was given is the call's). tools/pathb-cg lets the stores to it wait for
+# what may read them (the IL's `own`).
+def s_own(fn, x)
+  raise BadIR, "own form" if x.length != 2
+  q, = fn.slots[pstr(x[1])]
+  raise BadIR, "own of #{pstr(x[1])}, which is no slot" if q.nil?
+  fn.emit("own #{q}") if fn.rare_blocks?
+end
+
+# (dead ADDR BYTES VALUE): the BYTES (1, 2, 4 or 8) at ADDR are read by nothing until they are stored again, and may hold the
+# integer VALUE or anything that was stored there before (the IL's `dead`).
+def s_dead(fn, x)
+  raise BadIR, "dead form" if x.length != 4 || ![1, 2, 4, 8].include?(as_int(x[2]))
+  addr = fn.opnd(x[1])
+  fn.emit("dead #{addr.t}, #{as_int(x[2])}, #{as_int(x[3])}") if fn.rare_blocks?
 end
 
 # (barrier): a compiler barrier, from an empty asm statement with a "memory" clobber. A call of an empty function
@@ -3224,6 +3379,7 @@ STMT = {
   "eh-state-outer" => ->(fn, x) { s_eh_inline(fn, x) }, "eh-resume-outer" => ->(fn, x) { s_eh_resume_outer(fn, x) },
   "return" => ->(fn, x) { s_return(fn, x) }, "unreachable" => ->(fn, x) { s_unreachable(fn, x) },
   "loc" => ->(fn, x) { s_loc(fn, x) }, "likely" => ->(fn, x) { s_hint(fn, x) }, "unlikely" => ->(fn, x) { s_hint(fn, x) },
+  "own" => ->(fn, x) { s_own(fn, x) }, "dead" => ->(fn, x) { s_dead(fn, x) },
   "barrier" => ->(fn, x) { s_barrier(fn, x) }, "trap" => ->(fn, x) { s_trap(fn, x) }, "fence" => ->(fn, x) { s_fence(fn, x) },
   "decl" => ->(fn, x) { s_decl(fn, x) }, "scope-end" => ->(fn, x) { s_scope_end(fn, x) },
   "rref-arg" => ->(fn, x) { s_rref_arg(fn, x) },
@@ -3974,6 +4130,7 @@ def emit_function(mod, f)
   end
   fn.sp_safe = sp_safe_regs(fn, body_forms) if $safe
   fn.eh_init unless eh_header.empty? && eh_pads.empty?
+  fn.all_forms = body_forms
   fn.stmts(body_forms)
   unless fn.dead
     if ret == VOID

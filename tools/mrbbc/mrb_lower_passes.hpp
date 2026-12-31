@@ -361,6 +361,7 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
     // an attr_* whose names are known only at run time (dyn_attr_site): the run-time reader and writer bodies it needs
     if (dyn_attr_site(sh, irep, kind, insns, i)) {
       if (kind == Kind::Class) sh.dyn_attr_calls.emplace_back(&irep, i);
+      sh.dyn_attr_ireps.insert(&irep);
       if (kind == Kind::Method) sh.dyn_any_scope = true;  // (self is any class or module)
       const auto scope = sh.lexical.find(&irep);
       if (scope != sh.lexical.end() && !scope->second.empty()) sh.dyn_scopes.insert(scope->second);
@@ -381,7 +382,7 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
       const CallShape acs = call_shape(irep, insns, i);
       const std::string &call = acs.name;
       if (acs.n >= 1 && (call == "attr_reader" || call == "attr_writer" || call == "attr_accessor")) {
-        sh.dyn_any_scope = true;
+        sh.dyn_any_scope = sh.dyn_other_scope = true;
         if (call != "attr_writer" && sh.dyn_reader < 0) {
           sh.dyn_reader = next_method_id(sh);
           sh.methods.push_back(nullptr);
@@ -394,7 +395,7 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
     }
     // a computed send in code that has a String of "attr_..." (`public_send("attr_#{type}", name)`: ActiveSupport's attr_internal)
     if (attr_send_site(irep, insns, i)) {
-      sh.dyn_any_scope = sh.dyn_attr_send = true;
+      sh.dyn_any_scope = sh.dyn_other_scope = sh.dyn_attr_send = true;
       for (int *id : {&sh.dyn_reader, &sh.dyn_writer}) {
         if (*id >= 0) continue;
         *id = next_method_id(sh);
@@ -509,7 +510,7 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
       // (member names known at run time: the run-time reader and writer are theirs)
       if (struct_dyn_site(irep, insns, i)) {
         sh.struct_dyn_sites.insert({&irep, in.pc});
-        sh.dyn_any_scope = true;
+        sh.dyn_any_scope = sh.dyn_other_scope = true;
         if (sh.dyn_reader < 0) {
           sh.dyn_reader = next_method_id(sh);
           sh.methods.push_back(nullptr);
@@ -916,10 +917,7 @@ void emit_kwargs(Ctx &c, const std::string &argv, unsigned n, unsigned kidx, uns
   const std::string h = "kwhash" + std::to_string(c.pc);
   const std::size_t kw_at = static_cast<std::size_t>(c.body.tellp());
   c.add_slot(h, kV());
-  c.line("(eval (call void &\"mrbbc_hash_new\" $\"" + h + "\" (const long " + num(k) + ")))");
-  for (unsigned i = 0; i < k; ++i) {
-    c.line("(eval (call void &\"mrbbc_hash_set\" $\"" + h + "\" " + c.reg(kidx + 2 * i) + " " + c.reg(kidx + 2 * i + 1) + "))");
-  }
+  c.line("(eval (call void &\"mrbbc_hash_lit\" $\"" + h + "\" $\"" + h + "\" " + c.reg(kidx) + " (const long " + num(k) + ")))");
   std::string p = c.fresh();
   c.line("(let " + p + " (ptr unsigned_char) (offset $\"" + argv + "\" " + num(kV() * (static_cast<long long>(n) + 1)) + "))");
   c.line("(copy " + vsize() + " " + p + " $\"" + h + "\")");
@@ -975,6 +973,7 @@ std::string attr_fn(const Shared &sh, int m) {
 constexpr int kPkF32 = 8, kPkF64 = 9, kPkRefPtr = 40;
 constexpr int kGcObj = 5, kObjIv = 8, kObjSlots = 24, kObjSlotBytes = 16, kObjNslot = 16, kObjHi = 17, kObjOrdered = 18,
               kClsFam = 68;
+constexpr long kIvPoisonSlots = 255;  // the slots of mrbbc_rt_iv_poison (mrbrt.c)
 bool ivar_direct_on();
 bool packed_direct(const Shared &sh, int m) {
   const auto it = sh.packed_acc.find(m);
@@ -1263,8 +1262,17 @@ bool fret_reader(Shared &sh, int m) {
 // in f's and that has `need` slots or more: slot j of self is then the variable the family's layouts name there, set or
 // not (a class's layout only grows, and a variable with a slot is never on the object's list). The offsets are those
 // mrbrt.c's IVL_DIRECT_OK checks before it gives any class a number. self does not change while the body runs.
-std::string ivar_direct_guard(Ctx &c, const IvarFam &f, long need) {
+// obj (RT_DIRECT): the object where the guard holds, else the runtime's mrbbc_rt_iv_poison, an object that is frozen and
+// whose slots all read 12, so a site that reads or writes a slot of obj needs no test of the guard: its own tests of the
+// slot's word and of the frozen flag send it to the runtime's call, which takes self.
+std::string ivar_direct_guard(Ctx &c, const IvarFam &f, long need, std::string *obj = nullptr) {
   const std::string ok = c.fresh(), sw = load_word(c, c.reg(0)), w = wty();
+  if (obj != nullptr) {
+    *obj = c.fresh();
+    const std::string none = c.fresh();
+    c.line("(let " + none + " long (const long 0))");
+    c.line("(let " + *obj + " (ptr unsigned_char) (i2p (ptr unsigned_char) " + none + "))");
+  }
   const std::string m = c.fresh(), al = c.fresh(), nz = c.fresh(), pp = c.fresh(), o = c.fresh(), kp = c.fresh(), k = c.fresh(),
                     isobj = c.fresh(), cp = c.fresh(), cl = c.fresh(), fp = c.fresh(), fam = c.fresh(), lo = c.fresh(),
                     hi = c.fresh(), np = c.fresh(), ns = c.fresh(), few = c.fresh();
@@ -1283,22 +1291,84 @@ std::string ivar_direct_guard(Ctx &c, const IvarFam &f, long need) {
   c.line("(let " + cl + " (ptr unsigned_char) (load (ptr unsigned_char) " + cp + "))");
   c.line("(let " + fp + " (ptr int) (offset " + cl + " " + num(kClsFam) + "))");
   c.line("(let " + fam + " int (load int " + fp + "))");
-  c.line("(let " + lo + " bool (lt.s int " + fam + " (const int " + num(f.id) + ")))");
-  c.line("(let " + hi + " bool (lt.s int (const int " + num(f.hi) + ") " + fam + "))");
+  // (outside the family's numbers: one test, of the one number or of the distance from the first)
+  if (f.id == f.hi) {
+    c.line("(let " + lo + " bool (ne int " + fam + " (const int " + num(f.id) + ")))");
+  } else {
+    c.line("(let " + hi + " int (wsub int " + fam + " (const int " + num(f.id) + ")))");
+    c.line("(let " + lo + " bool (lt.u int (const int " + num(f.hi - f.id) + ") " + hi + "))");
+  }
   c.line("(let " + np + " (ptr unsigned_char) (offset " + o + " " + num(kObjNslot) + "))");
   c.line("(let " + ns + " unsigned_char (load unsigned_char " + np + "))");
   c.line("(let " + few + " bool (lt.u unsigned_char " + ns + " (const unsigned_char " + num(need) + ")))");
-  c.line("(if " + lo + " (then) (else (if " + hi + " (then) (else (if " + few + " (then) (else (set " + ok +
-         " (const bool 1))))))))");
+  c.line("(if " + lo + " (then) (else (if " + few + " (then) (else (set " + ok + " (const bool 1))" +
+         (obj != nullptr ? " (set " + *obj + " " + o + ")" : std::string()) + "))))");
   c.line("))))))");
+  if (obj != nullptr) {
+    const std::string ps = c.fresh();
+    c.line("(if " + ok + " (then) (else (unlikely) (let " + ps + " (ptr unsigned_char) (load (ptr unsigned_char) " +
+           rt_sym("mrbbc_rt_iv_poison") + ")) (set " + *obj + " " + ps + ")))");
+  }
   return ok;
 }
 
+// CONST_SITE: a constant read in a lexical scope (mrbbc_getconst_lex) with a cell of the site: the runtime's table entry
+// that answered the read last, taken here while the method epoch is the cell's and the entry still has the cell's keys
+// (mrbbc_getconst_lex_c fills the cell; every change of a constant moves the epoch, as the table itself needs).
+int g_const_sites = 0;
+void emit_getconst_lex(Ctx &c, Shared &sh, const std::string &dst, const std::string &scope, const std::string &name) {
+  if (!g_rt_direct || !word_layout() || g_value_bytes != 8 || g_pointer_bytes != 8 || g_rc_counts || g_rc_heap) {
+    c.line("(eval (call void &\"" + sym_str_fn("mrbbc_getconst_lex") + "\" " + dst + " " + scope + " " + name + "))");
+    return;
+  }
+  const std::string item = "mrbbc_csite" + std::to_string(g_const_sites++), cell = "@\"" + item + "\"";
+  sh.data << "(global \"" << item << "\" (array 32 char) 32 8 (static)" << cache_cell_tls() << " (init (zero 0 32)))\n";
+  const std::string done = done_label(c), ep = c.fresh(), cur = c.fresh(), now = c.fresh(), epp = c.fresh(), e = c.fresh(), ee = c.fresh(),
+                    ks = c.fresh(), ksp = c.fresh(), es = c.fresh(), esp = c.fresh(), same_s = c.fresh(), kn = c.fresh(), knp = c.fresh(),
+                    en = c.fresh(), enp = c.fresh(), same_n = c.fresh(), vp = c.fresh(), v = c.fresh(), dp = c.fresh();
+  c.line("(let " + epp + " (ptr long) (offset " + cell + " 0))");
+  c.line("(let " + ep + " long (load long " + epp + "))");
+  c.line("(let " + cur + " long (load long @\"mrbbc_rt_meth_epoch\"))");
+  c.line("(let " + now + " bool (eq long " + ep + " " + cur + "))");
+  c.line("(if " + now + " (then");
+  c.line("  (let " + ee + " (ptr (ptr unsigned_char)) (offset " + cell + " 8))");
+  c.line("  (let " + e + " (ptr unsigned_char) (load (ptr unsigned_char) " + ee + "))");
+  c.line("  (let " + esp + " (ptr long) (offset " + e + " 0))");
+  c.line("  (let " + es + " long (load long " + esp + "))");
+  c.line("  (let " + ksp + " (ptr long) (offset " + cell + " 16))");
+  c.line("  (let " + ks + " long (load long " + ksp + "))");
+  c.line("  (let " + same_s + " bool (eq long " + es + " " + ks + "))");
+  c.line("  (if " + same_s + " (then");
+  c.line("    (let " + enp + " (ptr long) (offset " + e + " 8))");
+  c.line("    (let " + en + " long (load long " + enp + "))");
+  c.line("    (let " + knp + " (ptr long) (offset " + cell + " 24))");
+  c.line("    (let " + kn + " long (load long " + knp + "))");
+  c.line("    (let " + same_n + " bool (eq long " + en + " " + kn + "))");
+  c.line("    (if " + same_n + " (then");
+  c.line("      (let " + vp + " (ptr long) (offset " + e + " 16))");
+  c.line("      (let " + v + " long (load long " + vp + "))");
+  c.line("      (let " + dp + " (ptr long) (offset " + dst + " 0))");
+  c.line("      (store long " + dp + " " + v + ")");
+  c.line("      (goto " + done + ")))))))");
+  c.line("(eval (call void &\"" + sym_str_fn("mrbbc_getconst_lex_c") + "\" " + dst + " " + scope + " " + name + " " + cell + "))");
+  c.line("(label " + done + ")");
+}
+
+void fe_place_done(Ctx &c) {
+  for (const std::string &l : c.fe_done) c.line("(label " + l + ")");
+  c.fe_done.clear();
+}
 std::string fe_wrap(Ctx &c, int m, const std::string &ret, const std::string &argv, const std::string &argc, const std::string &kw,
                     const std::string &call);  // (FAST_ENTRY, mrb_lower_plans.hpp)
 // IVAR_DIRECT: a pointer to slot j of the object at self, under a guard.
-std::string ivar_direct_slot(Ctx &c, long j, const std::string &self, std::string &o) {
+// (base: the object the body's guard found, ivar_direct_guard's Ctx::ivar_obj, in place of the one read from self)
+std::string ivar_direct_slot(Ctx &c, long j, const std::string &self, std::string &o, const std::string &base = std::string()) {
   const std::string pp = c.fresh(), vp = c.fresh();
+  if (!base.empty()) {
+    o = base;
+    c.line("(let " + vp + " (ptr " + wty() + ") (offset " + o + " " + num(kObjSlots + kObjSlotBytes * j) + "))");
+    return vp;
+  }
   o = c.fresh();
   c.line("(let " + pp + " (ptr (ptr unsigned_char)) (offset " + self + " 0))");
   c.line("(let " + o + " (ptr unsigned_char) (load (ptr unsigned_char) " + pp + "))");
@@ -1308,38 +1378,71 @@ std::string ivar_direct_slot(Ctx &c, long j, const std::string &self, std::strin
 
 // IVAR_DIRECT's GETIV of slot j of self into dst, under the guard ok: the slot's word, nil for an unset one; an unboxed Float
 // is given to a Float reader (give), else left to `call`, which boxes it.
-void emit_getiv_direct(Ctx &c, const std::string &ok, const std::string &self, long j, const std::string &dst,
-                       const std::string &call, bool give) {
+// (getiv_direct_open: the slot's read alone; the caller puts the slow read and the label it returns after it)
+// (local: the site's own pair for the Float, which the read sets itself: the runtime's state is for calls)
+std::string getiv_direct_open(Ctx &c, const std::string &ok, const std::string &self, long j, const std::string &dst,
+                              bool give, const Unboxed *local = nullptr, const std::string &base = std::string()) {
   const std::string done = done_label(c), w = wty();
   std::string o;
-  c.line("(if " + ok + " (then");
-  const std::string vp = ivar_direct_slot(c, j, self, o), v = c.fresh(), isf = c.fresh(), un = c.fresh(), dp = c.fresh();
+  // (base: the guard's object, which is one whose slots all read 12 where the guard failed, so the slot's test is the guard's)
+  if (base.empty()) c.line("(if " + ok + " (then");
+  const std::string vp = ivar_direct_slot(c, j, self, o, base), v = c.fresh(), isf = c.fresh(), un = c.fresh(), dp = c.fresh();
   c.line("(let " + v + " " + w + " (load " + w + " " + vp + "))");
-  c.line("(let " + isf + " bool (eq " + w + " " + v + " " + wconst(8) + "))");
   if (give) {
+    c.line("(let " + isf + " bool (eq " + w + " " + v + " " + wconst(8) + "))");
     const std::string fp = c.fresh(), fd = c.fresh();
     c.line("(if " + isf + " (then (let " + fp + " (ptr double) (offset " + o + " " + num(kObjSlots + kObjSlotBytes * j + 8) +
-           ")) (let " + fd + " double (load double " + fp + ")) " + fret_give_ir(fd) + " (goto " + done + ")))");
+           ")) (let " + fd + " double (load double " + fp + ")) " +
+           (local != nullptr ? "(set " + local->d + " " + fd + ") (set " + local->flag + " (const bool 1))" : fret_give_ir(fd)) +
+           " (goto " + done + ")))");
   }
-  c.line("(if " + isf + " (then) (else");
-  c.line("(let " + un + " bool (eq " + w + " " + v + " " + wconst(12) + "))");
+  // (the words 8, an unboxed Float, and 12, unset, are one test: both go to the slow read, which gives nil for an unset one)
+  // (the word less 8 has no bit but the 4 then; behind the Float's own test above, only 12 is left)
+  if (give) {
+    c.line("(let " + un + " bool (eq " + w + " " + v + " " + wconst(12) + "))");
+  } else {
+    const std::string v8 = c.fresh(), v4 = c.fresh();
+    c.line("(let " + v8 + " " + w + " (wsub " + w + " " + v + " " + wconst(8) + "))");
+    c.line("(let " + v4 + " " + w + " (and " + w + " " + v8 + " " + wconst(-5) + "))");
+    c.line("(let " + un + " bool (eq " + w + " " + v4 + " " + wconst(0) + "))");
+  }
+  c.line("(if " + un + " (then) (else");
   c.line("(let " + dp + " (ptr " + w + ") (offset " + dst + " 0))");
-  c.line("(if " + un + " (then (store " + w + " " + dp + " " + wconst(word_of_tag(kTagNil)) + ")) (else (store " + w + " " + dp +
-         " " + v + ")))");
-  c.line("(goto " + done + ")))))");
+  c.line("(store " + w + " " + dp + " " + v + ")");
+  c.line("(goto " + done + ")))" + (base.empty() ? "))" : ""));
+  c.line("(unlikely)");
+  return done;
+}
+// (local: `call` may give its Float through the runtime's state, which is taken into the pair right behind it, so the
+// ways that called nothing read no state: emit_fret_got's steps)
+void emit_getiv_direct(Ctx &c, const std::string &ok, const std::string &self, long j, const std::string &dst,
+                       const std::string &call, bool give, const Unboxed *local = nullptr,
+                       const std::string &base = std::string()) {
+  const std::string done = getiv_direct_open(c, ok, self, j, dst, give, local, base);
   c.line(call);
+  if (local != nullptr) {
+    const std::string g = c.fresh(), gv = rt_sym("mrbbc_rt_fret_given"), dp = rt_sym("mrbbc_rt_fret_d");
+    c.line("(let " + g + " long (load long " + gv + "))");
+    c.line("(store long " + gv + " (const long 0))");
+    const std::string gb = c.fresh(), gd = c.fresh();
+    c.line("(let " + gb + " bool (ne long " + g + " (const long 0)))");
+    c.line("(let " + gd + " double (load double " + dp + "))");
+    c.line("(set " + local->flag + " " + gb + ")");
+    c.line("(set " + local->d + " " + gd + ")");
+  }
   c.line("(label " + done + ")");
 }
 
 // IVAR_DIRECT's SETIV of val into slot j of self, under the guard ok: stored when self is not frozen and either the slot is
 // set already, or (first set in layout order) self is not stack-allocated/tenured, has no overflow IvList, is not ordered,
 // and hi <= j (matching mrbbc_setiv_ic's fast path).
-void emit_setiv_direct(Ctx &c, const std::string &ok, const std::string &self, long j, const std::string &val,
-                       const std::string &call) {
+// (base: the guard's object; the one of a failed guard is frozen, so the test of that is the guard's)
+std::string setiv_direct_open(Ctx &c, const std::string &ok, const std::string &self, long j, const std::string &val,
+                              const std::string &base = std::string()) {
   const std::string done = done_label(c), w = wty();
   std::string o;
-  c.line("(if " + ok + " (then");
-  const std::string vp = ivar_direct_slot(c, j, self, o), fp = c.fresh(), f = c.fresh(), fm = c.fresh(), frozen = c.fresh(),
+  if (base.empty()) c.line("(if " + ok + " (then");
+  const std::string vp = ivar_direct_slot(c, j, self, o, base), fp = c.fresh(), f = c.fresh(), fm = c.fresh(), frozen = c.fresh(),
                     old = c.fresh(), un = c.fresh();
   c.line("(let " + fp + " (ptr unsigned_char) (offset " + o + " -" + std::to_string(kFlagsBeforeObject) + "))");
   c.line("(let " + f + " unsigned_char (load unsigned_char " + fp + "))");
@@ -1376,7 +1479,13 @@ void emit_setiv_direct(Ctx &c, const std::string &ok, const std::string &self, l
   c.line(") (else");
   const std::string vw = load_word(c, val);
   c.line("(store " + w + " " + vp + " " + vw + ")");
-  c.line("(goto " + done + ")))))))");
+  c.line("(goto " + done + ")))))" + (base.empty() ? "))" : ""));
+  c.line("(unlikely)");
+  return done;
+}
+void emit_setiv_direct(Ctx &c, const std::string &ok, const std::string &self, long j, const std::string &val,
+                       const std::string &call, const std::string &base = std::string()) {
+  const std::string done = setiv_direct_open(c, ok, self, j, val, base);
   c.line(call);
   c.line("(label " + done + ")");
 }
@@ -1448,6 +1557,17 @@ bool emit_method_branches(Ctx &c, Shared &sh, const std::string &name, const std
         std::string hit = c.fresh();
         c.line("(let " + hit + " bool (eq int " + id + " (const int " + num(m) + ")))");
         std::string call = method_call(sh, m, argv, ret + " " + argv + " " + blk + " " + argc + " " + kw);
+        const std::string whole = call;
+        // (a run-time accessor's body is two calls of the runtime, lower_dyn_accessor's: they are made here, with no function between)
+        const auto dyn_attr = [&](const std::string &made) {
+          if (made != whole || (m != sh.dyn_reader && m != sh.dyn_writer) || made.find("\"mrb_m" + std::to_string(m) + "\"") == std::string::npos)
+            return made;
+          // (mrbbc_method_frame of no frame: the alias's owner is taken)
+          return std::string(g_rt_direct ? "(store long @\"mrbbc_rt_alias_owner\" (const long 0))"
+                                         : "(eval (call void &\"mrbbc_method_frame\" (const long 0)))") +
+                 " (eval (call void &\"mrbbc_dyn_attr_call\" " + ret + " " + argv +
+                 " (const int " + (m == sh.dyn_writer ? "1" : "0") + ")))";
+        };
         call = pblk_call(pb, m, ret + " " + argv + " " + blk + " " + argc + " " + kw, call);
         const std::string plain = call;
         if (pb == nullptr && va == nullptr) call = spec_call(c, m, name, argc, ret + " " + argv + " " + blk + " " + argc + " " + kw, call);
@@ -1469,13 +1589,21 @@ bool emit_method_branches(Ctx &c, Shared &sh, const std::string &name, const std
             c.line(") (else");
             closes.push_back(1);
           }
-        } else if (i + 1 == hi) {
-          if (fe_site) call = fe_wrap(c, m, ret, argv, argc, kw, call);
-          c.line("(if " + hit + " (then " + call + "))");
         } else {
+          // (a call with no fast code is one line, which fold_direct_unwind reads; fast code's results go behind the call, or
+          // behind the site's test for an unwinding where the site places them, fe_defer)
+          const std::size_t pending = c.fe_done.size();
           if (fe_site) call = fe_wrap(c, m, ret, argv, argc, kw, call);
-          c.line("(if " + hit + " (then " + call + ") (else");
-          closes.push_back(1);
+          call = dyn_attr(call);
+          const char *close = i + 1 == hi ? "))" : ") (else";
+          if (c.fe_done.size() == pending) {
+            c.line("(if " + hit + " (then " + call + close);
+          } else {
+            c.line("(if " + hit + " (then " + call);
+            if (!c.fe_defer) fe_place_done(c);
+            c.line(close);
+          }
+          if (i + 1 != hi) closes.push_back(1);
         }
       }
       for (std::size_t i = 0; i < closes.size(); ++i) c.line("))");
@@ -1538,10 +1666,7 @@ CallArgs emit_call_args(Ctx &c, const std::string &key, const std::string &self,
     if (k != 15) {
       const std::string h = key + "_kw";
       c.add_slot(h, kV());
-      c.line("(eval (call void &\"mrbbc_hash_new\" $\"" + h + "\" (const long " + num(k) + ")))");
-      for (unsigned i = 0; i < k; ++i) {
-        c.line("(eval (call void &\"mrbbc_hash_set\" $\"" + h + "\" " + c.reg(a + 2 + 2 * i) + " " + c.reg(a + 3 + 2 * i) + "))");
-      }
+      c.line("(eval (call void &\"mrbbc_hash_lit\" $\"" + h + "\" $\"" + h + "\" " + c.reg(a + 2) + " (const long " + num(k) + ")))");
       kw = "$\"" + h + "\"";
     }
     r.kw = kw_flag(c, k, a + 2);
@@ -1594,10 +1719,7 @@ CallArgs vrest_call_args(Ctx &c, const std::string &key, const std::string &self
     if (k != 15) {
       const std::string h = key + "_kw";
       c.add_slot(h, kV());
-      c.line("(eval (call void &\"mrbbc_hash_new\" $\"" + h + "\" (const long " + num(k) + ")))");
-      for (unsigned i = 0; i < k; ++i) {
-        c.line("(eval (call void &\"mrbbc_hash_set\" $\"" + h + "\" " + c.reg(a + 2 + 2 * i) + " " + c.reg(a + 3 + 2 * i) + "))");
-      }
+      c.line("(eval (call void &\"mrbbc_hash_lit\" $\"" + h + "\" $\"" + h + "\" " + c.reg(a + 2) + " (const long " + num(k) + ")))");
       kw = "$\"" + h + "\"";
     }
     r.kw = kw_flag(c, k, a + 2);
@@ -3610,7 +3732,8 @@ bool class_apart(const Shared &sh, const mrb::Irep &irep, std::size_t pc, const 
 // reaches the inline test only in its builtin branch.
 ClassTest class_test(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
                      const std::set<std::size_t> &landing, std::size_t idx) {
-  static const std::map<std::string, int> cores = {{"Array", kGcAry}, {"String", kGcStr}, {"Hash", kGcHash}, {"Integer", kGcSmallInt}};
+  static const std::map<std::string, int> cores = {{"Array", kGcAry}, {"String", kGcStr}, {"Hash", kGcHash}, {"Integer", kGcSmallInt},
+                                                   {"Symbol", kGcSym}};
   ClassTest t;
   if (!g_isa_inline || !sh.closed_world_consts || !word_layout() || g_value_bytes != g_pointer_bytes || idx == 0) return t;
   const mrb::Insn &in = insns[idx];
@@ -5362,8 +5485,8 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
     int exec_epoch = 0;
     std::map<std::string, int> first_body_epoch;
     std::set<std::string> visited_bodies;
-    std::function<void(const mrb::Irep *, const std::string &, bool, bool, int)> scan_reopen_order =
-        [&](const mrb::Irep *irep, const std::string &scope, bool in_loop, bool is_first_body, int body_epoch) {
+    std::function<void(const mrb::Irep *, const std::string &, bool, bool, int, bool)> scan_reopen_order =
+        [&](const mrb::Irep *irep, const std::string &scope, bool in_loop, bool is_first_body, int body_epoch, bool opening) {
           const std::vector<mrb::Insn> &insns = decode_lowered(*irep);
           bool has_backedge = false;
           for (const mrb::Insn &w : insns) {
@@ -5391,7 +5514,10 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
             const bool in_branch = in.pc < branch_end_pc;
             const bool in_first_epoch = is_first_body && !loop && !in_branch && exec_epoch == body_epoch && !scope.empty();
             if (in.op == mrb::OP_TDEF || in.op == mrb::OP_DEF) {
-              if (in_first_epoch) g_reopen_first_defs.insert({scope, sym_at(*irep, in.args.at(1), in.pc)});
+              // (REOPEN_FIRST_BODY: a def anywhere in the body that opens the class, outside a loop and a branch, is as a
+              // def of a class with one body: every later body runs after it, whatever the body ran before the def)
+              if (in_first_epoch || (opening && !loop && !in_branch && !scope.empty()))
+                g_reopen_first_defs.insert({scope, sym_at(*irep, in.args.at(1), in.pc)});
             } else if (is_send(in.op)) {
               const CallShape cs = call_shape(*irep, insns, i);
               const std::string name = cs.name.empty() ? sym_at(*irep, in.args[1], in.pc) : cs.name;
@@ -5415,7 +5541,7 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
                 chain = insns[j].op == mrb::OP_GETMCNST || insns[j].op == mrb::OP_GETCONST;
                 break;
               }
-              bool child_first = false;
+              bool child_first = false, child_opening = false;
               int child_epoch = exec_epoch;
               if (chain) {
                 ++exec_epoch;
@@ -5427,19 +5553,20 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
                 child_epoch = it->second;
                 const bool same_epoch = !inserted && it->second == exec_epoch;
                 child_first = (inserted || same_epoch) && !in_branch;
+                child_opening = inserted && !in_branch;
                 if (loop || (!inserted && !same_epoch)) g_reopened_after_call.insert(full);
                 if (loop || in_branch) g_reopened_unsafe.insert(full);
               }
               if (i + 1 < insns.size() && insns[i + 1].op == mrb::OP_EXEC) {
                 const unsigned idx = insns[i + 1].args[1];
-                if (idx < irep->reps.size()) scan_reopen_order(&irep->reps[idx], full, loop, child_first, child_epoch);
+                if (idx < irep->reps.size()) scan_reopen_order(&irep->reps[idx], full, loop, child_first, child_epoch, child_opening);
                 ++i;
               }
             }
           }
           if (has_backedge) ++exec_epoch;
         };
-    scan_reopen_order(&root, "", false, false, -1);
+    scan_reopen_order(&root, "", false, false, -1, false);
     for (const std::string &cls : g_reopened) {
       if (visited_bodies.count(cls) == 0 || kCoreSuper.count(cls) != 0 || cls == "Object" || cls == "BasicObject" ||
           cls == "Kernel") {
@@ -7493,6 +7620,71 @@ const Shared::InlCallee *inline_callee(Shared &sh, int m) {
   return &at->second;
 }
 
+// WORD_STORE_CALL: the method m is nothing but a WORD_STORE of its parameters, `def put32(out, at, v) =
+// out.bytesplice(at, 4, [v].pack("V"))`: which parameter (1..) is the String, the place and the value, and the word's size in
+// bytes (0: m is no such method). A self call bound direct to m asks the runtime for the store before it makes the call
+// (lower_insn's SSEND): the method's frame was most of what a put cost a linker's relocation. pack and bytesplice are the core's
+// (ary_operand_core, a closed-world rule), as for WORD_STORE.
+struct WordStoreCallee {
+  int size = 0;
+  unsigned params = 0, str = 0, at = 0, value = 0;
+};
+const WordStoreCallee &word_store_callee(Shared &sh, int m) {
+  static std::map<std::pair<const Shared *, int>, WordStoreCallee> known;
+  const auto found = known.find({&sh, m});
+  if (found != known.end()) return found->second;
+  WordStoreCallee &w = known[{&sh, m}];
+  const mrb::Irep *body = method_body(sh, m);
+  if (g_compact || body == nullptr || !body->catches.empty() || !body->reps.empty()) return w;
+  if (sh.method_ids.count(body) == 0 && sh.dm_bodies.count(body) == 0) return w;
+  std::vector<mrb::Insn> insns;
+  try {
+    insns = decode_lowered(*body);
+  } catch (const std::exception &) {
+    return w;
+  }
+  Params lp;
+  if (insns.size() < 6 || insns[0].op != mrb::OP_ENTER || !body_params(*body, lp)) return w;
+  if (lp.opt != 0 || lp.rest != 0 || lp.kd != 0 || lp.kdict || lp.blk || lp.noblock || lp.len() != 3) return w;
+  const std::size_t n = insns.size();
+  const mrb::Insn &ary = insns[n - 5], &lit = insns[n - 4], &pack = insns[n - 3], &splice = insns[n - 2], &ret = insns[n - 1];
+  if (ary.op != mrb::OP_ARRAY || ary.args.at(1) != 1 || ary.args.at(0) < 3) return w;
+  const unsigned a = ary.args.at(0);
+  if (a - 3 < body->nlocals) return w;
+  if ((lit.op != mrb::OP_STRING && lit.op != mrb::OP_FSTRING) || lit.args.at(0) != a + 1 || pack.op != mrb::OP_SEND ||
+      pack.args.at(0) != a || pack.args.at(2) != 1 || splice.op != mrb::OP_SEND || splice.args.at(0) != a - 3 ||
+      splice.args.at(2) != 3 || ret.op != mrb::OP_RETURN || ret.args.at(0) != a - 3)
+    return w;
+  if (sym_at(*body, pack.args.at(1), pack.pc) != "pack" || sym_at(*body, splice.args.at(1), splice.pc) != "bytesplice" ||
+      !ary_operand_core(sh, "pack") || !ary_operand_core(sh, "bytesplice"))
+    return w;
+  const std::string format = pool_at(*body, lit.args.at(1), lit.pc).s;
+  const int size = format == "V" || format == "L<" || format == "l<" ? 4 : format == "Q<" || format == "q<" ? 8 : 0;
+  // what the four temporaries hold at the ARRAY: a parameter each, and the constant length
+  unsigned from[4] = {0, 0, 0, 0};
+  long long len = -1;
+  for (std::size_t i = 1; i + 5 < n; ++i) {
+    const mrb::Insn &in = insns[i];
+    const unsigned dst = in.args.empty() ? 0 : in.args.at(0);
+    long long k = 0;
+    if (dst + 3 < a || dst > a) return w;
+    if (in.op == mrb::OP_MOVE && in.args.at(1) >= 1 && in.args.at(1) <= 3 && dst != a - 1) {
+      from[dst - (a - 3)] = in.args.at(1);
+    } else if (loadi_value(in, k) && dst == a - 1) {
+      len = k;
+    } else {
+      return w;
+    }
+  }
+  if (size == 0 || len != size || from[0] == 0 || from[1] == 0 || from[3] == 0) return w;
+  w.params = 3;
+  w.str = from[0];
+  w.at = from[1];
+  w.value = from[3];
+  w.size = size;
+  return w;
+}
+
 // CMP_DIRECT: a comparison whose operands were loaded just for it (`c >= 9`: MOVE, LOADI, GE), with the conditional jump
 // after it. Two small integers are compared where they are, and jump: no copy of an operand is stored, as nothing reads those
 // registers later (liveness), and the boolean only on an edge where something does (the last `b` of `return a && b`). Any
@@ -7702,9 +7894,14 @@ bool emit_inline_call(Ctx &c, Shared &sh, int m, const std::string &name, unsign
             c.line("(eval (call void &\"" + sym_iv_fn(sh, raw, "mrbbc_getiv") + "\" " + c.reg(x[0]) + " " + c.reg(0) + " " +
                    sym_iv_arg(sh, raw) + "))");
         } else {
-          const std::string sym = sym_ns_arg(sh, sym_at(body, x[1], q.pc));
+          const std::string raw = sym_at(body, x[1], q.pc);
+          const std::string sym = sym_ns_arg(sh, raw);
           const std::string ic = ivar_ic(sh);
+          // IVAR_DIRECT in an inlined body whose self is the caller's: the caller's guard is about that object
+          const long dj = map[0] == 0 && !c.ivar_ok.empty() ? ivar_family_slot(c.ivar_cref, raw) : -1;
+          const std::string direct = dj >= 0 && dj < c.ivar_need ? getiv_direct_open(c, c.ivar_ok, c.reg(0), dj, c.reg(x[0]), false, nullptr, c.ivar_obj) : "";
           emit_getiv(c, ic, c.reg(x[0]), c.reg(0), sym);
+          if (!direct.empty()) c.line("(label " + direct + ")");
         }
         break;
       }
@@ -7725,8 +7922,12 @@ bool emit_inline_call(Ctx &c, Shared &sh, int m, const std::string &name, unsign
             c.line("(eval (call void &\"" + sym_iv_fn(sh, raw, "mrbbc_setiv") + "\" " + c.reg(0) + " " +
                    sym_iv_arg(sh, raw) + " " + c.reg(x[0]) + "))");
         } else {
-          const std::string sym = sym_ns_arg(sh, sym_at(body, x[1], q.pc));
+          const std::string raw = sym_at(body, x[1], q.pc);
+          const std::string sym = sym_ns_arg(sh, raw);
+          const long dj = map[0] == 0 && !c.ivar_ok.empty() ? ivar_family_slot(c.ivar_cref, raw) : -1;
+          const std::string direct = dj >= 0 && dj < c.ivar_need ? setiv_direct_open(c, c.ivar_ok, c.reg(0), dj, c.reg(x[0]), c.ivar_obj) : "";
           emit_setiv(c, ivar_ic(sh), c.reg(0), sym, c.reg(x[0]));
+          if (!direct.empty()) c.line("(label " + direct + ")");
         }
         break;
       }
@@ -7945,9 +8146,11 @@ void singleton_walk(const mrb::Irep &irep, const std::string &scope, bool body) 
 }
 
 // The gates both rules share: a name with one meaning at run time.
-bool bindable_name(const Shared &sh, const std::string &name, bool natives_ok = false) {
+// (readers_ok: the caller allows for the readers made at run time itself, flow_result's RUNTIME_READERS)
+bool bindable_name(const Shared &sh, const std::string &name, bool natives_ok = false, bool readers_ok = false) {
   const bool mixin_ok = sh.direct_pure_mixin_only && sh.module_defined_names.count(name) == 0 && !mruby_builtin_name(name);
-  if (!g_direct_static_sends || (sh.direct_disabled && !mixin_ok) || sh.dm_id >= 0 || sh.dyn_reader >= 0 || sh.dyn_writer >= 0 || g_module_mode)
+  if (!g_direct_static_sends || (sh.direct_disabled && !mixin_ok) || sh.dm_id >= 0 || (sh.dyn_reader >= 0 && !readers_ok) ||
+      (sh.dyn_writer >= 0 && !readers_ok) || g_module_mode)
     return false;
   if (sh.direct_no_bind.count(name) != 0 || (!natives_ok && sh.native_names.count(name) != 0) || sh.top.count(name) != 0) return false;
   if (name == "new" || name == "call" || name == "method_missing" || name == "respond_to_missing?" ||

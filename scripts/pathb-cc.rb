@@ -11,7 +11,7 @@
 #   --keep=DIR, --timeout=SEC (NFCXX_PATHB_TIMEOUT, default 300; 0: no limit; a stage over it is stopped with status 124),
 #   --safe-pointers, --asan, --sanitize=LIST, --ir-opt=LIST, --ir-opt-max=BYTES, --emitter=ssa|mruby, --i386, --regparm=3,
 #   --lto (NFCXX_LTO=1), --lto-slim (NFCXX_LTO_SLIM=1), --lto-ir=FILE (link-time optimization, docs/notes/pathb-lto.md),
-#   --m16, --target=mingw64 (Windows x64), --pic, --no-pie, --long-double=trap, --trap-checks, --no-fp, --as-opt=OPT, --vectorize-assoc, --no-unwind, --no-sibling-calls, --vectorize (default on amd64 Linux with the SSA emitter), --no-vectorize, --avx2, --avx512, --zmm, --no-null-faults.
+#   --m16, --target=mingw64 (Windows x64), --pic, --no-pie, --long-double=trap, --trap-checks, --no-fp, --as-opt=OPT, --vectorize-assoc, --no-unwind, --no-sibling-calls, --vectorize (default on amd64 Linux with the SSA emitter), --no-vectorize, --avx2, --avx512, --zmm, --zmmbw, --no-null-faults.
 # Exit status: 0 done; 3 the IR has a node, type or marker the emitter refuses (reason on stderr); 98 nothing here compiles the IL (no
 # code generator, or IL that tools/pathb-cg does not take): the drivers end the build then, not with gcc; anything else failed.
 # x86-64, i386 and arm64 Linux objects are assembled by tools/qbe-as (docs/notes/pathb-qbe-as.md); NFCXX_PATHB_AS=gas: by GNU as.
@@ -181,7 +181,7 @@ LTO = { on: false, ir: nil, flags: [], off: nil, slim: false, emit: nil, part: n
 # under which the IR is not stored sets LTO[:off] to it: the other targets have no section to carry the IR, and a .cu host
 # unit belongs to its device unit.
 LTO_SAME = ["--target=mingw64", "--target=csky", "--target=rv32", "--target=rv32i", "--target=rv32f", "--target=rv32d", "--no-pie", "--i386", "--target=linux_i686", "--regparm=3", "--m16", "--pic", "--long-double=trap", "--trap-checks",
-            "--no-fp", "--no-unwind", "--no-sibling-calls", "--vectorize", "--no-vectorize", "--vectorize-assoc", "--avx2", "--avx512", "--zmm", "--math=lib", "--math=noerrno", "--optsize", "-Os", "-Oz", "--no-null-faults", "-ffunction-sections",
+            "--no-fp", "--no-unwind", "--no-sibling-calls", "--vectorize", "--no-vectorize", "--vectorize-assoc", "--avx2", "--avx512", "--zmm", "--zmmbw", "--math=lib", "--math=noerrno", "--optsize", "-Os", "-Oz", "--no-null-faults", "-ffunction-sections",
             "-fno-function-sections", "-fdata-sections", "-fno-data-sections", "-nostdinc", "-ffreestanding", "--asan",
             "--safe-pointers", "--profile"].freeze
 LTO_SAME_PREFIX = ["--sanitize=", "--csky-cpu=", "--csky-float-abi=", "--stack-protector=", "--ir-opt=", "--ir-opt-max=", "--emitter=", "--as-opt=", "--timeout=", "--profile-ir"].freeze
@@ -295,7 +295,9 @@ def unit_jobs
 end
 
 # How many parts the code of a large unit is generated in, side by side (scripts/pathb-lto.rb --parts), or 0 on one processor. A
-# build runs several compiles at once: fewer parts than a link's module gets.
+# build runs several compiles at once: fewer parts than a link's module gets, 8, and 16 from 16 processors (sqlite3.c with 32:
+# 2.15 s in 8 parts, 1.96 s in 16 for 3% more processor time, and no slower beside 16 busy processes; 24 parts take a fifth
+# more processor time).
 def unit_parts
   return 0 if ENV["NFCXX_LTO_PARTITIONS"] == "0"
 
@@ -303,7 +305,7 @@ def unit_parts
   jobs = processors if ENV["NFCXX_LTO_JOBS"].to_s.empty?
   return 0 if jobs < 2
 
-  ENV["NFCXX_LTO_PARTITIONS"].to_s.empty? ? [2 * jobs, 8].min : ENV["NFCXX_LTO_PARTITIONS"].to_i
+  ENV["NFCXX_LTO_PARTITIONS"].to_s.empty? ? (jobs >= 16 ? 16 : [2 * jobs, 8].min) : ENV["NFCXX_LTO_PARTITIONS"].to_i
 end
 
 # The processors this process may use, as Etc.nprocessors, which a compiled build does not have; 0 where it cannot be told.
@@ -555,6 +557,7 @@ assoc = 0   # --vectorize-assoc: float reductions are vectorized (reassociated),
 avx2 = 0
 avx512 = 0
 zmm = 0
+zmmbw = 0
 math = nil
 vec_report = nil
 trapchk = 0
@@ -646,6 +649,7 @@ while !args.empty?
   when "--avx2" then avx2 = 1
   when "--avx512" then avx512 = 1
   when "--zmm" then zmm = 1
+  when "--zmmbw" then zmmbw = 1
   when "--math=lib", "--math=noerrno" then math = x   # sqrt, fmin, fmax: calls; instructions that set no errno (without one: where no errno is due)
   when /\A--vec-report=(optimized|missed|all)\z/ then vec_report = x
   when "-ffunction-sections" then fsections = 1   # a section per function, per object: the last of the two forms wins
@@ -889,7 +893,17 @@ if borrow_gate == 1
   end
   die("pathb-cc: #{src}: borrow check: the front end with the borrow facts failed (status #{brc})", 1) unless brc == 0
   checker_out = File.join(tmp, "borrowck.out")
-  checker = [File.join(ROOT, "scripts", "mrb.rb"), File.join(ROOT, "scripts", "pathb-borrowck.rb"),
+  # The checker's native build is started here when scripts/mrb.rb would start it (its default mode, where NfcxxMrbbc.mrb_exe
+  # asks NfcxxMrbbc.exe for this checkout's own script): that launcher is a Ruby start of its own, which was half of the
+  # check's time for a small unit. Anything else (NFCXX_MRB_BACKEND, $MRB, a build that is asked for and is not there) is
+  # the launcher's to run or to refuse.
+  checker_script = File.join(ROOT, "scripts", "pathb-borrowck.rb")
+  checker_exe = begin
+    ENV["MRB"].to_s.empty? && ["", "auto"].include?(ENV["NFCXX_MRB_BACKEND"].to_s) ? NfcxxMrbbc.exe("pathb-borrowck") : nil
+  rescue NfcxxMrbbc::Unavailable
+    nil
+  end
+  checker = [*(checker_exe ? [checker_exe] : [File.join(ROOT, "scripts", "mrb.rb"), checker_script]),
              "--infer-loan-ends", "--infer-summaries",
              "--effects", File.join(ROOT, "scripts", "pathb-runtime.effects"),
              "--effects", File.join(ROOT, "scripts", "pathb-libc.effects"),
@@ -900,19 +914,20 @@ if borrow_gate == 1
              "--effects", File.join(ROOT, "scripts", "pathb-stdio.effects"),
              "--effects", File.join(ROOT, "scripts", "pathb-sqlite.effects"),
              "--emitted-only", bir]
-  checker.insert(2, "--heap-use")
-  checker.insert(2, "--jobs", borrowck_jobs(File.size(bir)).to_s)
-  kept = borrowck_cache(checker[1])
-  checker.insert(2, "--cache", kept) if kept
+  opts_at = checker_exe ? 1 : 2
+  checker.insert(opts_at, "--heap-use")
+  checker.insert(opts_at, "--jobs", borrowck_jobs(File.size(bir)).to_s)
+  kept = borrowck_cache(checker_script)
+  checker.insert(opts_at, "--cache", kept) if kept
   # (off unless asked for: it saves little, and a question HeapUse's kept walks did not record would hide an error)
-  checker.insert(2, "--cache-heap") if kept && ENV["NFCXX_BORROWCK_HEAP_CACHE"] == "1"
+  checker.insert(opts_at, "--cache-heap") if kept && ENV["NFCXX_BORROWCK_HEAP_CACHE"] == "1"
   # -fborrowck-init: a local that may be uninitialized where it is read is an error too, not only one that is on every path
-  checker.insert(2, "--lenient-init") unless ENV["NFCXX_BORROWCK_INIT"] == "1"
+  checker.insert(opts_at, "--lenient-init") unless ENV["NFCXX_BORROWCK_INIT"] == "1"
   # A call without a contract is taken as opaque, and the rest of the function is checked. NFCXX_BORROWCK_ASSUME=0: such a function is
   # refused, and named (what the checker's own census does).
   # (An empty std::optional read is not refused either: pathb-optional.effects.)
   unless ENV["NFCXX_BORROWCK_ASSUME"] == "0"
-    checker.insert(2, "--assume-calls", "--effects", File.join(ROOT, "scripts", "pathb-optional.effects"))
+    checker.insert(opts_at, "--assume-calls", "--effects", File.join(ROOT, "scripts", "pathb-optional.effects"))
   end
   checker_err = File.join(tmp, "borrowck.err")
   began = Time.now
@@ -922,7 +937,7 @@ if borrow_gate == 1
   cruby = ENV["NFCXX_MRB_BACKEND"].to_s != "ruby" && ENV["NFCXX_PATHB_BORROWCK_BACKEND"].to_s != "ruby" && ENV["MRB"].to_s.empty?
   if cruby && (ENV["NFCXX_BORROWCK_NOTES"] == "1" || (!warn_only && Time.now - began >= 10))
     native = begin
-      NfcxxMrbbc.mrb_exe(checker.find { |a| a.end_with?("pathb-borrowck.rb") })
+      checker_exe || NfcxxMrbbc.exe("pathb-borrowck")   # (mrb_exe's answer for this script, without its File.identical?, which the compiled driver lacks)
     rescue NfcxxMrbbc::Unavailable
       nil
     end
@@ -1145,6 +1160,7 @@ end
 ldopt << "--avx2" if avx2 != 0 && vectorize != 0
 ldopt << "--avx512" if avx512 != 0 && vectorize != 0
 ldopt << "--zmm" if zmm != 0 && vectorize != 0
+ldopt << "--zmmbw" if zmmbw != 0 && vectorize != 0
 math = "--math=lib" if opts.include?("-ffreestanding")
 ldopt << math if math && emitter == "ssa"
 ldopt << vec_report if vec_report && vectorize != 0
@@ -1189,6 +1205,7 @@ if il_only
   ldopt.delete("--avx2")
   ldopt.delete("--avx512")
   ldopt.delete("--zmm")
+  ldopt.delete("--zmmbw")
   ldopt.delete(math)
   ldopt.delete(vec_report)
   ldopt.delete("--null-faults")
@@ -1207,7 +1224,8 @@ ssa_args = ["-o", s_path, *il_opts, *i386opt, *pic, *nopie, *ldopt, *safe, *asan
 # (A unit of a -flto=thin link, --lto-ir with its .imported list, is a unit like any other here; a merged module is cut
 # by the link step itself.)
 if in_parts && (cut > 1 || (cutter.empty? && File.size(ir) >= parts_min))
-  LTO[:parted] = system(RUBY, File.join(ROOT, "scripts", "pathb-lto.rb"), "--parts=#{ir}", "--obj=#{out}", "--dir=#{File.join(tmp, "parts")}", *(cut > 1 ? ["--cut=#{cut}"] : []),
+  # (--disable-gems: the script needs none, and RubyGems is half of its start, 20 ms)
+  LTO[:parted] = system(RUBY, "--disable-gems", File.join(ROOT, "scripts", "pathb-lto.rb"), "--parts=#{ir}", "--obj=#{out}", "--dir=#{File.join(tmp, "parts")}", *(cut > 1 ? ["--cut=#{cut}"] : []),
                         "--", *(LTO[:flags] + lto_extra(safe_on, asan_on, prof_on, src, ld_trap)).uniq) == true
 end
 if cut > 1 && !LTO[:parted]   # a part did not compile: the unit whole, whose IR the passes have not written yet

@@ -76,6 +76,7 @@ typedef struct nfc_warp {
 void nfc_rt_barrier(nfc_thr *T);
 void nfc_rt_exchange(nfc_thr *T);
 void nfc_rt_trap(nfc_thr *T);
+int nfc_rt_printf(nfc_thr *T, const char *format, ...);   // a kernel's printf
 
 // A module: its kernels, its variables in global memory, and its scheduler (kernel_rt.c is part of every module).
 typedef struct { const char *name; void (*fn)(nfc_thr *); u32 args_size, shared_size, flags, stack, nparams; const u32 *params; } nfc_kernel;
@@ -297,6 +298,54 @@ NFC_F2(fadd_rn, a + b) NFC_F2(fsub_rn, a - b) NFC_F2(fmul_rn, a * b) NFC_F2(fdiv
 NFC_INLINE f32 nfc_fmaf(nfc_thr *T, f32 a, f32 b, f32 c) { (void)T; return __builtin_fmaf(a, b, c); }
 NFC_INLINE f32 nfc_ffma_rn(nfc_thr *T, f32 a, f32 b, f32 c) { (void)T; return __builtin_fmaf(a, b, c); }
 NFC_INLINE f64 nfc_sqrt(nfc_thr *T, f64 a) { (void)T; return __builtin_sqrt(a); }
+// the rest of double precision that a loop of lib/stdpar may call (the C library's, by the device's names)
+#define NFC_D1(name, expr) NFC_INLINE f64 nfc_##name(nfc_thr *T, f64 a) { (void)T; return expr; }
+#define NFC_D2(name, expr) NFC_INLINE f64 nfc_##name(nfc_thr *T, f64 a, f64 b) { (void)T; return expr; }
+NFC_D1(fabs, __builtin_fabs(a)) NFC_D1(floor, __builtin_floor(a)) NFC_D1(ceil, __builtin_ceil(a)) NFC_D1(trunc, __builtin_trunc(a))
+NFC_D1(rint, __builtin_rint(a)) NFC_D2(fmin, __builtin_fmin(a, b)) NFC_D2(fmax, __builtin_fmax(a, b))
+NFC_INLINE f64 nfc_fma(nfc_thr *T, f64 a, f64 b, f64 c) { (void)T; return __builtin_fma(a, b, c); }
+// and the rest of the C library's math, which a processor has (lib/stdpar's loops on it; a GPU's kernels have their own)
+NFC_D1(exp, __builtin_exp(a)) NFC_D1(exp2, __builtin_exp2(a)) NFC_D1(expm1, __builtin_expm1(a)) NFC_D1(log, __builtin_log(a))
+NFC_D1(log2, __builtin_log2(a)) NFC_D1(log10, __builtin_log10(a)) NFC_D1(log1p, __builtin_log1p(a)) NFC_D1(sin, __builtin_sin(a))
+NFC_D1(cos, __builtin_cos(a)) NFC_D1(tan, __builtin_tan(a)) NFC_D1(asin, __builtin_asin(a)) NFC_D1(acos, __builtin_acos(a))
+NFC_D1(atan, __builtin_atan(a)) NFC_D1(sinh, __builtin_sinh(a)) NFC_D1(cosh, __builtin_cosh(a)) NFC_D1(tanh, __builtin_tanh(a))
+NFC_D1(cbrt, __builtin_cbrt(a)) NFC_D1(erf, __builtin_erf(a)) NFC_D1(erfc, __builtin_erfc(a)) NFC_D1(round, __builtin_round(a))
+NFC_D2(pow, __builtin_pow(a, b)) NFC_D2(atan2, __builtin_atan2(a, b)) NFC_D2(hypot, __builtin_hypot(a, b)) NFC_D2(fmod, __builtin_fmod(a, b))
+NFC_D2(copysign, __builtin_copysign(a, b))
+NFC_F1(sinf, __builtin_sinf(a)) NFC_F1(cosf, __builtin_cosf(a)) NFC_F1(tanf, __builtin_tanf(a)) NFC_F1(asinf, __builtin_asinf(a))
+NFC_F1(acosf, __builtin_acosf(a)) NFC_F1(atanf, __builtin_atanf(a)) NFC_F1(sinhf, __builtin_sinhf(a)) NFC_F1(coshf, __builtin_coshf(a))
+NFC_F1(tanhf, __builtin_tanhf(a)) NFC_F1(c_exp2f, __builtin_exp2f(a)) NFC_F1(expm1f, __builtin_expm1f(a)) NFC_F1(log10f, __builtin_log10f(a))
+NFC_F1(log1pf, __builtin_log1pf(a)) NFC_F1(cbrtf, __builtin_cbrtf(a)) NFC_F1(erff, __builtin_erff(a)) NFC_F1(erfcf, __builtin_erfcf(a))
+NFC_F1(roundf, __builtin_roundf(a))
+NFC_F2(powf, __builtin_powf(a, b)) NFC_F2(atan2f, __builtin_atan2f(a, b)) NFC_F2(hypotf, __builtin_hypotf(a, b)) NFC_F2(fmodf, __builtin_fmodf(a, b))
+NFC_F2(copysignf, __builtin_copysignf(a, b))
+// and what a kernel may call of it besides (cuda-rewrite's builtins under __NFCXX_CPU__)
+NFC_D1(asinh, __builtin_asinh(a)) NFC_D1(acosh, __builtin_acosh(a)) NFC_D1(atanh, __builtin_atanh(a)) NFC_D1(lgamma, __builtin_lgamma(a))
+NFC_D1(tgamma, __builtin_tgamma(a)) NFC_D1(logb, __builtin_logb(a)) NFC_D1(nearbyint, __builtin_nearbyint(a))
+NFC_D2(fdim, __builtin_fdim(a, b)) NFC_D2(remainder, __builtin_remainder(a, b)) NFC_D2(nextafter, __builtin_nextafter(a, b))
+NFC_F1(asinhf, __builtin_asinhf(a)) NFC_F1(acoshf, __builtin_acoshf(a)) NFC_F1(atanhf, __builtin_atanhf(a)) NFC_F1(lgammaf, __builtin_lgammaf(a))
+NFC_F1(tgammaf, __builtin_tgammaf(a)) NFC_F1(logbf, __builtin_logbf(a))
+NFC_F2(fdimf, __builtin_fdimf(a, b)) NFC_F2(remainderf, __builtin_remainderf(a, b)) NFC_F2(nextafterf, __builtin_nextafterf(a, b))
+NFC_F1(c_expf, __builtin_expf(a)) NFC_F1(c_logf, __builtin_logf(a)) NFC_F1(c_log2f, __builtin_log2f(a)) NFC_F1(c_fabsf, __builtin_fabsf(a))
+NFC_F1(c_floorf, __builtin_floorf(a)) NFC_F1(c_ceilf, __builtin_ceilf(a)) NFC_F1(c_rintf, __builtin_rintf(a))
+NFC_F2(c_fminf, __builtin_fminf(a, b)) NFC_F2(c_fmaxf, __builtin_fmaxf(a, b))
+// (the Bessel functions are no builtins of every compiler: the C library's, by their symbols)
+extern double nfc_libm_j0(double) __asm__("j0");
+extern double nfc_libm_j1(double) __asm__("j1");
+extern double nfc_libm_y0(double) __asm__("y0");
+extern double nfc_libm_y1(double) __asm__("y1");
+extern double nfc_libm_jn(int, double) __asm__("jn");
+extern double nfc_libm_yn(int, double) __asm__("yn");
+NFC_D1(j0, nfc_libm_j0(a)) NFC_D1(j1, nfc_libm_j1(a)) NFC_D1(y0, nfc_libm_y0(a)) NFC_D1(y1, nfc_libm_y1(a))
+NFC_INLINE f64 nfc_jn(nfc_thr *T, i32 n, f64 a) { (void)T; return nfc_libm_jn(n, a); }
+NFC_INLINE f64 nfc_yn(nfc_thr *T, i32 n, f64 a) { (void)T; return nfc_libm_yn(n, a); }
+NFC_INLINE i32 nfc_ilogb(nfc_thr *T, f64 a) { (void)T; return __builtin_ilogb(a); }
+NFC_INLINE i32 nfc_ilogbf(nfc_thr *T, f32 a) { (void)T; return __builtin_ilogbf(a); }
+NFC_INLINE f64 nfc_scalbn(nfc_thr *T, f64 a, i32 n) { (void)T; return __builtin_scalbn(a, n); }
+NFC_INLINE f32 nfc_scalbnf(nfc_thr *T, f32 a, i32 n) { (void)T; return __builtin_scalbnf(a, n); }
+// the C library's heap: a kernel's malloc and free, new and delete (on a DSP the DSP's)
+NFC_INLINE void *nfc_malloc(nfc_thr *T, u64 n) { (void)T; return __builtin_malloc((__SIZE_TYPE__)n); }
+NFC_INLINE void nfc_free(nfc_thr *T, void *p) { (void)T; __builtin_free(p); }
 NFC_INLINE u32 nfc_rmi_u32(nfc_thr *T, f32 a) { (void)T; return nfc_f2u32((f64)nfc_floor1(a)); }
 NFC_INLINE i32 nfc_rni_s32(nfc_thr *T, f32 a) { (void)T; return nfc_f2i32((f64)nfc_rint1(a)); }
 // Directed rounding: the nearest float f of the exact value d + e (d the nearest double), moved down where it is above.

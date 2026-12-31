@@ -42,9 +42,11 @@ FORWARDS = [
   %w[mrbbc_send0 rat_send0 m], # mrbbc_send0's own m (Rational's parts)
   %w[mrbbc_send0 send0_more m], # mrbbc_send0's own m (compact of an Enumerator or a Range)
   %w[mrbbc_send_more mrbbc_send_more which],
+  %w[mrbbc_send_more send_more_rest which], # mrbbc_send_more's own which (the general body behind its short way)
   %w[mrbbc_send1_more mrbbc_send1_more which],
   %w[mrbbc_blk_misc mrbbc_blk_misc which],
   %w[mrbbc_iter mrbbc_iter method],
+  %w[mrbbc_iter iter_slow method], # mrbbc_iter's own method (the general body behind its Array/Set#each fast path)
   %w[mrbbc_core_more mrbbc_core_more which],
   %w[mrbbc_reflect mrbbc_reflect_u which]
 ].freeze

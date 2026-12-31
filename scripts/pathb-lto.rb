@@ -637,7 +637,7 @@ module PathbLto
         break
       end
       break if n.times.any? { |k| done[k] && !File.exist?("#{part.(k)}.facts") }   # a part ended before its facts
-      sleep 0.02
+      sleep 0.002
     end
     n.times do |k|
       File.write("#{part.(k)}.good.tmp", good ? good.map { |name| "#{name}\n" }.join : "")
@@ -669,10 +669,11 @@ module PathbLto
   def join(parts, fl, obj, prefix)
     return join_coff(parts, obj, prefix) if fl.include?(MINGW_FLAG)
     return join_macho(parts, obj) if @apple
-    parts.each do |p|
-      next unless File.size?("#{p}.globalize")
-      return "objcopy failed" unless system(tool("objcopy"), "--globalize-symbols=#{p}.globalize", "#{p}.o", err: File::NULL)
+    # (each part's objcopy is its own file's: side by side)
+    copies = parts.select { |p| File.size?("#{p}.globalize") }.map do |p|
+      Process.spawn(tool("objcopy"), "--globalize-symbols=#{p}.globalize", "#{p}.o", err: File::NULL)
     end
+    return "objcopy failed" unless copies.map { |pid| Process.wait2(pid)[1].success? }.all?
     emulation = fl.include?("--i386") || fl.include?("--target=linux_i686") ? ["-m", "elf_i386"] : []
     emulation << "--no-warn-mismatch" if fl.any? { |f| f.match?(/\A--csky-cpu=ck803ef?\z/) }   # (scripts/nfcxx-csky.rb)
     return "ld -r failed" unless system(tool("ld"), "-r", *emulation, "-o", obj, *parts.map { |p| "#{p}.o" }, err: File::NULL)
@@ -1149,8 +1150,8 @@ module PathbLto
       jobs = (ENV["NFCXX_LTO_JOBS"] || Etc.nprocessors).to_i
       return 3 if jobs < 2 || ENV["NFCXX_LTO_PARTITIONS"] == "0"
       FileUtils.mkdir_p(dir)
-      # (a build runs several compiles at once: fewer parts than a link's module gets)
-      ENV["NFCXX_LTO_PARTITIONS"] ||= [2 * jobs, 8].min.to_s
+      # (a build runs several compiles at once: fewer parts than a link's module gets; unit_parts of scripts/pathb-cc.rb)
+      ENV["NFCXX_LTO_PARTITIONS"] ||= (jobs >= 16 ? 16 : [2 * jobs, 8].min).to_s
       # The least IR text of a unit that is cut (the functions' text without -g's locations, which the splitter measures)
       least = ENV["NFCXX_PARTS_MIN_IR"].to_s.empty? ? 1024 * 1024 : ENV["NFCXX_PARTS_MIN_IR"].to_i
       why = parts_of(opt, args, obj, File.join(dir, "u"), jobs, least, cut)

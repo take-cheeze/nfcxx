@@ -2623,7 +2623,7 @@ end
       when "fence" then fence_lines
       # A branch-likelihood hint (likely/unlikely) changes only the layout the optimiser would choose, never the
       # meaning of the code; QBE has no such hint, so the hint emits nothing.
-      when "likely", "unlikely" then nil
+      when "likely", "unlikely", "own", "dead" then nil
       # (vastart ADDR): the va_list at ADDR starts reading the variadic arguments (the function has an ellipsis).
       when "vastart" then @lines << "  vastart #{op(item[1])}"
       # An `unsupported` statement carries the lowering's reason, which is reported as the form itself (as pathb-qbe-emit.rb does).
@@ -5451,8 +5451,9 @@ end
     out
   end
 
-  def module_context(forms)
-    facts, mod = scan_functions(forms)
+  # scan: scan_functions of forms, when the caller has it already
+  def module_context(forms, scan = nil)
+    facts, mod = scan || scan_functions(forms)
     self.nothrow = nothrow_callees(forms, facts)
     gs = forms.select { |g| head(g) == "global" }
     self.module_has_data = forms.any? { |f| %w[global data].include?(head(f)) }

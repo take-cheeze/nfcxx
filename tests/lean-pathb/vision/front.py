@@ -166,7 +166,23 @@ MIXED = [(f, c) for f, c in (
     ("yuv420p", "[0:v]format=yuv420p[v];rgbtestsrc=s=48x40,format=rgb24,format=yuv420p[c];[v][c]blend=all_mode=difference:shortest=1[out]"),
     ("yuv420p", "smptehdbars=s=48x40,format=yuv420p[c];[0:v][c]hstack=shortest=1[out]"),
     ("yuv444p", "color=0x123456:s=48x40,format=yuv444p[a];zoneplate=s=48x40:kx2=40:ky2=40,format=yuv444p[b];[0:v][a]blend=all_mode=screen:shortest=1[m];[m][b]blend=all_mode=average:shortest=1[out]"),
-    ("gbrp", "haldclutsrc=4,format=gbrp[h];[0:v][h]haldclut=shortest=1[out]"))]
+    ("gbrp", "haldclutsrc=4,format=gbrp[h];[0:v][h]haldclut=shortest=1[out]"),
+    ("yuv420p", "testsrc2=s=64x64,format=yuva420p[c];[0:v]format=yuv420p[v];[v][c]overlay=4:2:shortest=1[out]"),
+    ("yuv420p", "testsrc=s=48x40,format=yuv420p[c];[0:v][c]blend=all_mode=average:shortest=1[out]"),
+    ("rgb24", "gradients=s=48x40:c0=red:c1=blue:seed=1,format=rgba,format=rgb24[c];[0:v][c]hstack=shortest=1[out]"))]
+# Sources whose picture changes with time (vision_ffmpeg_moving), alone: graphs of which the first frames are taken. Their
+# frames are drawn in Python and are inputs of the model; what follows them is the model's work
+MOVING = [(n, frames) for frames, names in (
+    (12, ("testsrc=s=161x75:r=30000/1001:n=2", "testsrc=s=7x5", "testsrc,format=yuv420p,negate",
+          "testsrc2=s=199x101:alpha=128,format=yuva420p", "testsrc2=s=130x72:r=3,format=yuv422p", "testsrc2=s=82x78,format=gbrp", "testsrc2=s=66x65,format=bgra",
+          "testsrc2=s=9x9,format=rgb24", "testsrc2,format=gray,hflip",
+          "cellauto=s=64x40:seed=5,format=gray", "cellauto=p='@ @@':s=33x20:full=0:rule=90,format=gray", "cellauto=p=@@.@:scroll=0:stitch=0:start_full=0,format=gray",
+          "life=s=40x30:seed=7,format=gray", "life=s=40x30:seed=7:stitch=0:rule=B36/S23,format=gray", "life=s=40x30:seed=7:mold=10:death_color=red:mold_color=0x008000,format=rgb24",
+          "sierpinski=s=81x60:seed=3,format=rgb24", "sierpinski=s=81x60:seed=3:type=triangle:jump=7,format=rgb24",
+          "gradients=s=64x48:c0=red:c1=blue:seed=1:speed=0.3", "gradients=s=64x48:c0=red:c1=0x00ff0080:c2=blue:n=3:x0=0:y0=0:x1=60:y1=40:type=radial:speed=1",
+          "gradients=s=64x48:c0=red:c1=blue:seed=4:t=circular:speed=0.2", "gradients=s=64x48:c0=white:c1=blue:c2=black:n=3:seed=9:t=spiral,format=rgb24", "mptestsrc=m=1",
+          *(f"mptestsrc=t={t}" for t in "dc_luma dc_chroma freq_luma freq_chroma amp_luma amp_chroma cbp mv ring1 ring2".split()))),
+    (1, ("allrgb", "allyuv,format=yuv444p", "allyuv,format=gbrp"))) for n in names]
 
 WRITTEN = [(f, c) for fs, cs in (
     (("gray", "yuv420p", "yuv422p", "yuv444p"), (
@@ -253,6 +269,16 @@ WARPED = [(f, c) for fs, cs in (
         "geq='sgn(p(X,Y)-p(X+1,Y))*40+max(p(X,Y),p(X,Y+1))-min(p(X,Y),p(X+1,Y))'", "geq='if(gte(p(X,Y),p(X+1,Y)),eq(p(X,Y),p(X,Y+1))*99,lte(p(X,Y),p(X,Y+1))*7+not(p(X+1,Y))*3)'", "geq='pow(p(X,Y),1.1)'")),
     (("gbrp", "gbrap"), ("geq=r='b(X,Y)':g='(r(X,Y)+b(X,Y))/2':b='hypot(X-W/2,Y-H/2)'", "geq=g='255-g(X,Y)'", "geq=b='g(X/2,Y/2)':i=n")),
     (("gray", "yuv420p", "rgb24", "bgra"), ("perms=random,hflip", "fifo,perms=ro:3,fifo"))) for f in fs for c in cs]
+# Blocks' edges smoothed (scripts/vision_filters_spatial.py): widths that leave the last edge all of its pixels
+WARPED += [(f, c) for fs, cs in (
+    (("gray", "yuv444p", "gbrp", "gbrap"), ("deblock", "deblock=weak:block=4:alpha=.6:beta=.4:gamma=.4", "deblock=block=7:alpha=1:beta=.2:gamma=.2:delta=.2", "deblock=block=16:alpha=.5:beta=.3:gamma=.3:delta=.3:planes=5",
+                                            "crop=48:12,deblock=alpha=.5", "crop=8:40,deblock=alpha=.5:beta=.5:gamma=.5:delta=.5")),
+    (("yuv420p", "yuva422p"), ("deblock=weak:alpha=.3:beta=.2:gamma=.2", "crop=48:40,deblock=block=12:alpha=.5:beta=.3:gamma=.3:delta=.3"))) for f in fs for c in cs]
+# Recursive filters (the Scans of scripts/vision_ints.py, lrec and dblur_rows)
+WARPED += [(f, c) for fs, cs in (
+    (("gray", "gbrp"), ("bilateral", "bilateral=sigmaS=20:sigmaR=.3:planes=7", "bilateral=sigmaS=512:sigmaR=1", "bilateral=sigmaS=0", "crop=1:9,bilateral=sigmaS=3", "crop=9:1,bilateral=sigmaS=3",
+                        "dblur", "dblur=angle=135:radius=12", "dblur=angle=0:radius=3", "dblur=angle=270:radius=300", "crop=1:9,dblur", "crop=9:1,dblur=angle=100", "crop=9:2,dblur=radius=8")),
+    (("yuv420p", "yuva422p", "gbrap"), ("bilateral=sigmaS=4:sigmaR=.2:planes=15", "bilateral=sigmaS=9:planes=2", "dblur=angle=200:radius=7:planes=5"))) for f in fs for c in cs]
 # Noise taken away (scripts/vision_filters_denoise.py), and pictures of a sphere (scripts/vision_filters_360.py)
 KINDS = "e he c3x2 c6x1 c1x6 flat sg fisheye dfisheye cylindrical mercator ball".split()
 WARPED += [(f, c) for fs, cs in (
@@ -470,6 +496,8 @@ def random_filters(r):
         "geq": lambda: "{}:i={}".format(r.choice([f"'{t}'" if fmt[0] != "g" or fmt == "gray" else f"r='{t}':g='{t}+9'" for t in (
             f"p(X+{x(-9, 9)},Y*{x(.3, 2)})", f"p(X,Y)*{x(0, 2)}+X*{x(-1, 1)}", f"p(X+p(X,Y)/{n(9, 99)},Y)", f"if(gt(p(X,Y),p({n(0, 40)},Y)),p(Y,X),p(X,Y)*{x(0, 1)})", f"mod(p(X,Y)*X,{n(2, 300)})",
             f"abs(p(X-{x(0, 3)},Y)-p(X,Y+{x(0, 3)}))*{x(0, 2)}", f"p(X,Y)*gauss((X-W/2)/{n(9, 30)})*{x(1, 3)}")]), n(0, 1)),
+        "bilateral": lambda: f"{x(0, 60)}:{x(.001, 1)}:{n(0, 15)}", "dblur": lambda: f"{x(0, 360)}:{x(0, 40)}:{n(0, 15)}",
+        "deblock": lambda: f"{n(0, 1)}:{8 * n(1, 3)}:{x(0, 1)}:{x(0, .5)}:{x(0, .5)}:{x(0, .5)}:{n(0, 15)}",
         "bitplanenoise": lambda: f"{n(1, 8)}:1", "pp7": lambda: f"{n(1, 64)}:{n(0, 2)}", "nlmeans": lambda: f"{x(1, 30)}:{n(0, 9)}:{n(0, 9)}:{n(0, 7)}:{n(0, 7)}",
         "vaguedenoiser": lambda: f"{x(.1, 60)}:{n(0, 2)}:{n(1, 6)}:{x(0, 100)}:{n(0, 15)}", "owdenoise": lambda: f"{n(8, 16)}:{x(0, 40)}:{x(0, 40)}",
         "v360": lambda: f"{r.choice(KINDS)}:{r.choice(KINDS)}:{r.choice('near line lagrange9 cubic sp16'.split())}:{n(9, 90)}:{n(9, 70)}:" + ":".join(filter(None, (
@@ -487,6 +515,21 @@ def random_filters(r):
                                                                    f"mix=weights={x(-1, 2)} {x(.2, 2)}:scale={x(0, 1)}", f"limitdiff={x(0, 1)}:{x(0, 5)}", "framepack=" + r.choice(["tab", "sbs", "lines", "columns"]),
                                                                    f"overlay={place()}:{place()}:format={fmt[:-1]}"])
         yield fmt, text, "-filter_complex", "", (n(16, 90), n(16, 70))
+
+
+# (format, graph, size, the share of pixels that may be off by 1): the filters on spectra. An impulse of one pixel is the worst
+# for convolve, which cuts off what is then near a whole number
+IMPULSE = "split[a][b];[b]geq=lum='if(eq(X,32)*eq(Y,20),200,0)'[c];[a][c]convolve"
+NEAR = [
+    ("gray", "fftdnoiz", (64, 40), .05), ("gray", "fftdnoiz=sigma=30:block=8:overlap=0.25", (64, 40), .01),
+    ("yuv420p", "fftdnoiz=sigma=20:block=16:method=hard:amount=0.7", (80, 72), .01), ("yuva444p", "fftdnoiz=sigma=15:planes=9", (64, 48), .01),
+    ("gbrp", "fftdnoiz=sigma=50:overlap=0.6", (64, 40), .01), ("gray", "fftfilt", (64, 40), .02),
+    ("gray", "fftfilt=dc_Y=3:weight_Y='squish((Y+X)/100-1)'", (64, 40), .01), ("yuv420p", "fftfilt=weight_Y='lt(X,20)':weight_U=2", (60, 46), .01),
+    ("yuv422p", "fftfilt=weight_Y='1+squish(1-(Y+X)/100)':dc_U=5", (53, 37), .01), ("gray", "split[a][b];[b]avgblur=3[c];[a][c]convolve", (64, 48), .01),
+    ("yuv420p", "split[a][b];[b]vflip,avgblur=2[c];[a][c]convolve=planes=1:noise=0.1", (64, 48), .01),
+    ("gbrp", "split[a][b];[b]negate[c];[a][c]convolve=planes=5", (32, 32), .01), ("gray", IMPULSE, (64, 40), .4),
+    ("gray", "split[a][b];[b]crop=40:32,hflip[c];[a][c]xcorrelate", (64, 48), .01), ("gray", "split[a][b];[b]crop=16:12:20:30[c];[a][c]xcorrelate", (100, 75), .01),
+    ("yuv420p", "split[a][b];[b]crop=64:48:10:20[c];[a][c]xcorrelate", (128, 96), .01)]
 
 
 def command(fmt, w, h, graph, option="-vf", after=""):
@@ -514,6 +557,13 @@ def commands():
                   "colorlevels=bimin=0.261:romin=0.338:gimax=0.774", "-vf", "", (39, 45)))
     # one row of colours has the shape of a plane of 3 or 4 columns: the generated code once took it for that
     cases += [(f, c, "-vf", "", (40, 1)) for f, c in (("rgb24", "negate"), ("rgb24", "histeq"), ("rgba", "hflip"), ("bgr24", "datascope=s=40x1"))]
+    # pixscope: a frame of 640x480 and more, the scope in the middle, at the edges and under its window
+    cases += [(f, "pixscope" + o, "-vf", "", s) for f, o, s in (
+        ("yuv420p", "", (640, 480)), ("yuv420p", "=x=0:y=0:w=80:h=80:o=1", (641, 481)), ("yuv420p", "=x=1:y=1:wx=.5:wy=1:w=1:h=3", (650, 490)),
+        ("yuv422p", "=x=.3:y=.7:w=13:h=5:o=0", (643, 483)), ("yuv444p", "=x=.9:y=.1:w=14:h=20:o=.8", (640, 480)),
+        ("yuv440p", "=x=.11:w=9:h=9:wx=.333", (645, 481)), ("gray", "=w=3:h=2", (640, 480)), ("gbrp", "=x=.7:y=.4", (641, 480)),
+        ("rgb24", "=x=.2:w=8", (640, 480)), ("bgr0", "=y=.8", (640, 480)), ("rgba", "=x=.6:y=.6:w=11:h=11", (640, 481)),
+        ("argb", "=wx=0:wy=0", (642, 480)), ("yuva420p", "=x=.25:y=.25:wx=.25:wy=.25", (640, 480)), ("gbrap", "=w=33:h=40", (640, 480)))]
     # one pixel: all operands of an addition had one element, and the result the shape of the number. A waveform of rows that have
     # at most one or two pixels of a value: a count that its range did not say, and no model had a cast from it
     cases += [("gray", "negate", "-vf", "", (1, 1)), ("rgb24", "negate", "-vf", "", (1, 1)), ("gray", "waveform", "-vf", "", (40, 1)), ("gray", "waveform=display=overlay", "-vf", "", (40, 2))]
@@ -559,7 +609,7 @@ def commands():
                 return f"ffmpeg, ONNX Runtime and the code differ: {run.stderr[-200:]}"
             return ""
         x = [rng.integers(0, 256, s, dtype=np.uint8) for s in vision_ffmpeg.Frame(fmt, w, h).shape()]
-        x = x if model.graph.input else []  # sources alone read no video
+        x = x if any(i.name.startswith("x") for i in model.graph.input) else []  # sources alone read no video
         if (h, w) == (256, 256):
             x = [np.tile(np.arange(256, dtype=np.uint8), (256, 1))] * len(x)
         if (fmt, graph) in FEW:  # nine colours, of which some are near others
@@ -569,12 +619,62 @@ def commands():
         if w % 2 and case in maybe:  # the greatest differences between neighbours
             x = [np.where(p < 128, 0, 255).astype(np.uint8) for p in x]
         run = subprocess.run([FFMPEG, *cmd[1:]], input=b"".join(p.tobytes() for p in x), capture_output=True)
+        x += [p for frames in vision_ffmpeg.drawn(model) for p in next(frames)]  # the models of moving sources read their frames too
         want, got = np.frombuffer(run.stdout, np.uint8), by_ort(model, x)
         flat = np.concatenate([g.ravel() for g in got])
         if run.returncode or not np.array_equal(flat, want):
             return f"{flat.size} pixels against {want.size}, {run.stderr[-200:]}"
         return "" if standard(model) and same(by_code(model, x), got) and same(by_ort(custom, x), got) else "code, or custom operators"
+    def moving(case):
+        graph, frames = case
+        try:
+            cmd = command("gray", 16, 16, graph + "[out]", "-filter_complex", f"-frames:v {frames}")
+            model = vision_ffmpeg.to_model(cmd, like=like)
+            custom = vision_ffmpeg.to_model(cmd, like=like, custom=True)
+            run = subprocess.run([FFMPEG, *cmd[1:]], input=bytes(256), capture_output=True)
+            out, sources = b"", vision_ffmpeg.drawn(model)
+            for k in range(frames):
+                x = [p for source in sources for p in next(source)]
+                got = by_ort(model, x)
+                if k in (0, frames - 1) and not (same(by_code(model, x), got) and same(by_ort(custom, x), got)):
+                    return case, f"code, or custom operators, at frame {k}"
+                out += b"".join(g.tobytes() for g in got)
+            return case, "" if not run.returncode and out == run.stdout and standard(model) else f"{len(out)} bytes against {len(run.stdout)}, {run.stderr[-200:]}"
+        except Exception as e:
+            return case, f"{type(e).__name__}: {e}"
+
+    # The filters of scripts/vision_filters_freq.py, whose Fourier transforms are not av_tx's: within 1 of ffmpeg, on pictures of
+    # noise and of waves; the compiled code and the custom operators make what ONNX Runtime makes of the model, to the bit
+    def near(case):
+        fmt, graph, (w, h), most = case
+        try:
+            cmd = command(fmt, w, h, graph, "-filter_complex" if "[" in graph else "-vf")
+            model = vision_ffmpeg.to_model(cmd, like=like)
+            custom = vision_ffmpeg.to_model(cmd, like=like, custom=True)
+            rng = np.random.default_rng(w * h)
+            shapes = vision_ffmpeg.Frame(fmt, w, h).shape()
+            waves = [np.clip(128 + 100 * np.sin(np.arange(s[1]) / 7) * np.cos(np.arange(s[0]) / 5)[:, None] + rng.integers(-8, 9, s), 0, 255).astype(np.uint8) for s in shapes]
+            for x in ([rng.integers(0, 256, s, dtype=np.uint8) for s in shapes], waves):
+                run = subprocess.run([FFMPEG, *cmd[1:]], input=b"".join(p.tobytes() for p in x), capture_output=True)
+                got = by_ort(model, x)
+                flat, want = np.concatenate([g.ravel() for g in got]), np.frombuffer(run.stdout, np.uint8)
+                if run.returncode or flat.size != want.size:
+                    return case, f"{flat.size} pixels against {want.size}, {run.stderr[-200:]}"
+                off = np.abs(flat.astype(int) - want.astype(int))
+                if off.max() > 1 or (off > 0).mean() > most:
+                    return case, f"off by up to {off.max()}, {(off > 0).mean():.4f} of the pixels"
+                if not (standard(model) and same(by_code(model, x), got) and same(by_ort(custom, x), got)):
+                    return case, "code, or custom operators"
+            return case, ""
+        except Exception as e:
+            return case, f"{type(e).__name__}: {e}"
+
     with ThreadPoolExecutor(os.cpu_count()) as pool:
+        for (graph, frames), why in pool.map(moving, [c for c in MOVING if c[0].split("=")[0].split(",")[0] in have and (not only or re.search(only, c[0]))]):
+            expect(f"{graph}, {frames} frames", not why, why)
+        for (fmt, graph, size, _), why in pool.map(near, [c for c in NEAR if all(f[0] in have for chain in vision_ffmpeg_text.parse_graph(c[1]) for f in chain)
+                                                          and (not only or re.search(only, c[1]))]):
+            expect(f"{fmt} {size} {graph}, within 1", not why, why)
         no = 0
         for (fmt, graph, _, after, size), why in pool.map(one, cases):
             if why is None:
@@ -588,7 +688,7 @@ def commands():
                  "format=rgb24,limiter=9", "format=nv12", "noformat=gray|yuv420p", "scale=out_color_matrix=bt709,format=yuv444p", "format=yuv420p,scale=in_color_matrix=bt601:out_color_matrix=bt709", "negate=enable='gt(t,3)'",
                  "transpose=1:passthrough=portrait", "split[a][b];[a][b]blend=all_mode=interpolate", "sobel=delta=-1", "eq=contrast=t", "median=2", "drawbox=w=t*10", "split[a][b];[b]transpose[c];[a][c]hstack", "format=yuv420p,format=yuva420p,split[a][b];[a][b]hstack", "format=yuv420p,format=yuva420p,split[a][b];[a][b]vstack", "boxblur=99", "shufflepixels", "shufflepixels=2:s=1", "shufflepixels=1:h=5:s=1", "pseudocolor=preset=viridis", "pseudocolor=i=1", "lut1d=none.cube", "format=yuv420p,setfield=tff,fieldorder=bff", "curves=vintage", "split[a][b];[a][b]blend=all_expr=X", "scroll=h=0.1", "swaprect=30:30:0:0:9:9", "swaprect=x1=n",
                  "huesaturation", "split[a][b];[a][b]mix=weights=1 -1", "split[a][b];[a][b]framepack=frameseq", "split=3[a][b][c];[a][b][c]maskedclamp=300", "format=yuv422p,split[a][b];[a][b]premultiply", "removegrain=25", "format=rgb24,selectivecolor=reds=2",
-                 "datascope=s=5000x20", "datascope=s=12x8:axis=1", "datascope=s=0x20", "datascope=mode=3", "pad=20:20", "split[a][b];[a][b]overlay=format=rgb", "split[a][b];[a]hflip", "[a]negate[a]", "overlay", "lut=c0=random(0)", "lut=c0=2k", "lut=c0=val+", "hflip=1", "crop=c=3",
+                 "pixscope", "scale=700:500,pixscope=x=1:y=1:w=50", "datascope=s=5000x20", "datascope=s=12x8:axis=1", "datascope=s=0x20", "datascope=mode=3", "pad=20:20", "split[a][b];[a][b]overlay=format=rgb", "split[a][b];[a]hflip", "[a]negate[a]", "overlay", "lut=c0=random(0)", "lut=c0=2k", "lut=c0=val+", "hflip=1", "crop=c=3",
                  "convolution=0m='1 2 1':0mode=row", "convolution=0m='-1 0 0 0 0 0 0 0 0'", "lutyuv=y=val", "lut=c0=st(0\\,1)",
                  "format=rgb24,colorkey", "alphaextract", "alphamerge", "split[a][b];[a][b]alphamerge", "format=bgra,format=yuva420p", "format=bgra,scale=20:20", "format=bgra,format=gbrap", "hqx=5",
                  "format=bgra,hqx=5", "delogo", "delogo=0:5:9:9", "delogo=9:9:44:9", "delogo=t:5:9:9", "setsar=2,delogo=9:9:9:9", "edgedetect=low=.5:high=.4", "stereo3d", "format=rgb24,stereo3d", "format=yuv444p,stereo3d=sbsl:abl",
@@ -596,14 +696,17 @@ def commands():
                  "format=yuv444p,chromanr=threy=9", "rotate=t", "rotate=.1:c=none", "rotate=.1:ow=0", "shear=.1:c=none", "shear=3", "perspective=0:0:9:9:9:9:9:9",                  "perspective=0:0:W:0:0:H:W/4:H/4", "perspective=eval=frame", "displace", "vignette", "vignette=dither=0:eval=frame", "vignette=dither=0:aspect=2", "deband=c=1", "noise=alls=9:allf=t", "noise=alls=101", "gradfun=60", "guided=eps=0", "guided=9",
                  "format=yuv444p,chromakey", "format=yuv444p,colorspace=bt709", "format=yuv444p,colorspace=all=bt709:iall=bt709:dither=fsb", "format=yuv420p,colorspace=all=bt709:iall=bt2020", "colorspace=all=bt709:iall=bt2020",
                  "geq", "geq=r=1", "geq=T", "geq=lum=9:r=9", "geq='sin(p(X,Y)*X)'", "geq='p(X,Y)/(p(X+1,Y)-9)'", "geq='sqrt(p(X,Y)-p(X+1,Y))'", "geq='lumsum(X,Y)'", "geq='pow(p(X,Y),X)'", "geq='p(0/0,Y)'", "geq=9:i=cubic",
-                 "format=rgb24,geq=r=1", "format=rgb24,split[a][b];[a][b]haldclut", "scale2ref", "deblock",
+                 "format=rgb24,geq=r=1", "format=rgb24,split[a][b];[a][b]haldclut", "scale2ref", "deblock=block=4", "crop=49:40,deblock", "bilateral=sigmaR=0", "format=rgb24,bilateral", "format=rgb24,dblur",
                  "bitplanenoise", "bitplanenoise=1:1,crop=1:1,bitplanenoise=1:1", "pp7", "crop=7:9,pp7=5", "crop=9:9,nlmeans=r=19", "nlmeans=r=19", "vaguedenoiser=type=bayes", "vaguedenoiser=0", "crop=4:4,vaguedenoiser",
-                 "owdenoise", "format=yuv420p,owdenoise=cs=0", "format=rgb24,dctdnoiz=overlap=3", "format=rgb24,dctdnoiz=n=4", "format=rgb24,dctdnoiz=e=1", "dctdnoiz", "hqdn3d=1:2:3:4:5", "split[a][b];[a][b]morpho", "crop=1:9,split[a][b];[a][b]varblur", "split[a][b];[b]crop=3:3[c];[a][c]morpho=structure=first", "split[a][b];[b]crop=12:11[c];[a][c]morpho", "v360=e:eac", "v360=tetrahedron:e", "v360=out_stereo=sbs", "v360=alpha_mask=1", "v360=interp=lanczos", "v360=w=20", "v360=in_forder=rrudfb"):
+                 "owdenoise", "format=yuv420p,owdenoise=cs=0", "fftdnoiz=block=24", "fftdnoiz=prev=1", "fftdnoiz=window=hamming", "crop=36:40,fftdnoiz", "fftfilt=eval=frame", "fftfilt=weight_Y=N", "fftfilt=weight_Y='weight_Y(X,Y)'", "split[a][b];[a][b]convolve", "crop=64:48,split[a][b];[a][b]convolve=impulse=first", "split[a][b];[a][b]xcorrelate", "split[a][b];[a][b]deconvolve", "spp=3", "bm3d", "uspp", "format=rgb24,dctdnoiz=overlap=3", "format=rgb24,dctdnoiz=n=4", "format=rgb24,dctdnoiz=e=1", "dctdnoiz", "hqdn3d=1:2:3:4:5", "split[a][b];[a][b]morpho", "crop=1:9,split[a][b];[a][b]varblur", "split[a][b];[b]crop=3:3[c];[a][c]morpho=structure=first", "split[a][b];[b]crop=12:11[c];[a][c]morpho", "v360=e:eac", "v360=tetrahedron:e", "v360=out_stereo=sbs", "v360=alpha_mask=1", "v360=interp=lanczos", "v360=w=20", "v360=in_forder=rrudfb"):
         refused(f"the filters {text}", lambda t=text: vision_ffmpeg.to_model(command("gray", 53, 67, t)))
     for fmt, text in (("gray", "exposure"), ("gbrp", "split[a][b];[a][b]multiply"), ("gbrp", "tonemap"), ("gbrpf32le", "negate"), ("gbrpf32le", "hflip"), ("gbrpf32le", "format=gbrp"), ("gbrp", "format=gbrpf32le"),
                       ("gbrpf32le", "scale=20:20"), ("gbrpf32le", "tonemap=gamma"), ("gbrpf32le", "setparams=colorspace=bt709,tonemap"), ("gbrpf32le", "colorchannelmixer=pc=lum")):
         refused(f"{fmt}: {text}", lambda f=fmt, t=text: vision_ffmpeg.to_model(command(f, 53, 67, t)))
-    for text in ("nullsrc,format=gray[out]", "testsrc2,format=yuv420p[out]", "color[out]", "color,format=gray,fade=in:0:5[out]", "zoneplate=kt=1,format=yuv444p[out]",
+    for text in ("nullsrc,format=gray[out]", "mandelbrot,format=gray[out]", "testsrc2[out]", "testsrc2,format=nv12[out]", "cellauto=s=8x8,format=gray[out]", "life=s=8x8,format=gray[out]",
+                 "life=s=8x8:seed=1:mold=3,format=gray[out]", "sierpinski,format=rgb24[out]", "gradients=c0=red:c1=blue[out]", "gradients=seed=1[out]", "testsrc,tmix[out]", "testsrc,fade=in:0:5[out]",
+                 "testsrc=s=48x40,format=yuv420p[c];[0:v][c]overlay[out]", "testsrc=s=48x40:r=30,format=yuv420p[c];[0:v][c]overlay=shortest=1[out]",
+                 "[0:v]tmix[t];testsrc=s=48x40,format=yuv420p[c];[t][c]overlay=shortest=1[out]", "color[out]", "color,format=gray,fade=in:0:5[out]", "zoneplate=kt=1,format=yuv444p[out]",
                  "color=s=20x20,format=yuv420p[c];[0:v][c]overlay[out]", "color=s=20x20:r=30,format=yuv420p[c];[0:v][c]overlay=shortest=1[out]",
                  "color=s=20x20:d=1,format=yuv420p[c];[0:v][c]overlay=shortest=1[out]", "[0:v]tmix[t];color=s=20x20,format=yuv420p[c];[t][c]overlay=shortest=1[out]"):
         refused(f"the graph {text}", lambda t=text: vision_ffmpeg.to_model(command("yuv420p", 48, 40, t, "-filter_complex")))
@@ -820,6 +923,12 @@ def code():
         f = vision_host.load(model, 1, [*vision_host.FLAGS, "-D__EDG__"])
         for p in (check.rng.integers(0, 256, (40, 640), dtype=np.uint8), np.where(check.rng.random((40, 640)) < .5, 0, 255).astype(np.uint8)):
             expect(f"{text} in parts", np.array_equal(f(p), by_ort(model, [p])[0]))
+
+    # Asm with 32- or 64-byte registers ends with vzeroupper: nfcc's scalar code is SSE's own, at half speed while the
+    # upper halves are in use (shear's gathers were)
+    asm = re.findall(r"__asm__ volatile\((.*?)\);", vision_host.render(vision_ffmpeg.to_model("ffmpeg -s 640x40 -pix_fmt gray -i a -vf deband b")), re.S)
+    wide = [a for a in asm if "ymm" in a or "zmm" in a]
+    expect("asm ends with vzeroupper", wide and all("vzeroupper" in a for a in wide), "one does not")
 
     # chromanr's mask rows: sums of 16 bits, cut off from their end in floats
     model = vision_ffmpeg.to_model("ffmpeg -s 640x40 -pix_fmt yuv420p -i a -vf chromanr -f rawvideo b")

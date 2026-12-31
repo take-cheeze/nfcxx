@@ -4,7 +4,11 @@
 #include <cctype>
 #include <cstdlib>
 #include <cstring>
+#include <map>
+#include <regex>
+#include <sstream>
 
+#include "config.h"
 #include "ext.h"
 #include "tier1_checks.h"
 
@@ -116,6 +120,7 @@ bool is_header_file(const std::string &path) {
 
 /* The value `name` is #defined to in this file, or "". */
 std::string macro_value(const std::string &text, const char *name) {
+  if (text.find(name) == std::string::npos) return std::string();
   std::smatch m;
   const std::regex re(std::string("(^|\\n)[ \\t]*#[ \\t]*define[ \\t]+") + name + "[ \\t]+([^\\r\\n]*)");
   return std::regex_search(text, m, re) ? m[2].str() : std::string();
@@ -340,14 +345,23 @@ bool post(const SourceBuffer &buf, size_t at, const char *entity, Diagnostic &d)
     }
     return true;
   }
-  if (c == "llvmlibc-callee-namespace" && e == "funcref") {
+  if (c == "llvmlibc-callee-namespace" && e.compare(0, 8, "funcref ") == 0) {
     /* From the variable's name to the function's, after its `=` or `{`. */
     const size_t quote = d.message.find('\'', 1);
     const std::string name = d.message.substr(1, quote - 1);
-    for (size_t i = buf.text.find_first_of("={", at); i != std::string::npos;
+    int skip = atoi(e.c_str() + 8);
+    /* Only within this declaration: its `;` outside any bracket. */
+    size_t end = at;
+    for (int depth = 0; end < buf.text.size(); ++end) {
+      const char ch = buf.text[end];
+      if (ch == '(' || ch == '{' || ch == '[') ++depth;
+      else if (ch == ')' || ch == '}' || ch == ']') --depth;
+      else if (ch == ';' && depth <= 0) break;
+    }
+    for (size_t i = buf.text.find_first_of("={", at - skip); i < end;
          i = buf.text.find(name, i + 1)) {
       if (buf.text.compare(i, name.size(), name) == 0 && !ident_char(buf.text[i - 1]) &&
-          (i + name.size() >= buf.text.size() || !ident_char(buf.text[i + name.size()]))) {
+          (i + name.size() >= buf.text.size() || !ident_char(buf.text[i + name.size()])) && skip-- == 0) {
         /* A qualified name starts at its first part. */
         while (i > 0 && (ident_char(buf.text[i - 1]) || buf.text[i - 1] == ':')) --i;
         move_to(buf, i, d);
@@ -355,6 +369,19 @@ bool post(const SourceBuffer &buf, size_t at, const char *entity, Diagnostic &d)
       }
     }
     return false;
+  }
+  if (c == "llvmlibc-callee-namespace" && e == "constref") {
+    /* A constant holds the function: only when its name is written here. */
+    const std::string name = d.message.substr(1, d.message.find('\'', 1) - 1);
+    size_t i = at;
+    while (i < buf.text.size() && (buf.text[i] == '&' || buf.text[i] == '(' || isspace((unsigned char)buf.text[i]))) ++i;
+    size_t q = i;
+    while (q < buf.text.size() && (ident_char(buf.text[q]) || buf.text[q] == ':')) ++q;
+    const std::string written = buf.text.substr(i, q - i);
+    if (written.size() < name.size() || written.compare(written.size() - name.size(), name.size(), name) != 0 ||
+        (written.size() > name.size() && written[written.size() - name.size() - 1] != ':')) return false;
+    move_to(buf, i, d);
+    return true;
   }
   if (c == "llvmlibc-callee-namespace" && e == "udl") {
     /* From the literal to its suffix, where clang has the call. */
@@ -374,8 +401,11 @@ bool post(const SourceBuffer &buf, size_t at, const char *entity, Diagnostic &d)
   }
   if (c == "llvmlibc-callee-namespace" && e == "callee") {
     /* `errno` and the like: a system macro's own call, which clang leaves. */
-    if (d.message.compare(1, 2, "__") == 0 && d.message.compare(1, 9, "__invoke'") != 0 &&
-        buf.text.compare(at, 2, "__") != 0) return false;
+    if (d.message.compare(1, 2, "__") == 0 && d.message.compare(1, 9, "__invoke'") != 0) {
+      size_t q = at; /* `abi::__cxa_get_globals` writes it */
+      while (q < buf.text.size() && (ident_char(buf.text[q]) || buf.text[q] == ':')) ++q;
+      if (buf.text.substr(at, q - at).find("__") == std::string::npos) return false;
+    }
     /* A namespace the file itself names as LIBC_NAMESPACE is fine. */
     /* Cached: this runs once per call in the file. */
     static std::string seen, ns;
@@ -631,7 +661,7 @@ void check_loops(const TokenPass &pass, const std::vector<Directive> &dirs) {
     if (count < 0) {
       pass.report(t, "altera-unroll-loops",
                   "full unrolling requested, but loop bounds are not known; to partially unroll this loop, use the '#pragma unroll <num>' directive");
-    } else if (count > 100) {
+    } else if (count > option_int("altera-unroll-loops", "MaxLoopIterations", 100)) {
       pass.report(t, "altera-unroll-loops",
                   "loop likely has a large number of iterations and thus cannot be fully unrolled; to partially unroll this loop, use the '#pragma unroll <num>' directive");
     }
@@ -846,6 +876,22 @@ void check_tokens(const TokenPass &pass) {
   const bool internal = f.is_enabled("abseil-no-internal-dependencies");
   const bool ctad = f.is_enabled("abseil-cleanup-ctad");
   const bool retry = f.is_enabled("android-comparison-in-temp-failure-retry");
+  /* The macros that retry, and the ones this file defines in terms of them. */
+  std::map<std::string, std::string> retriers;
+  if (retry) {
+    for (const std::string &m : option_list("android-comparison-in-temp-failure-retry", "RetryMacros",
+                                            "TEMP_FAILURE_RETRY")) {
+      retriers[m] = m;
+    }
+    static const std::regex define("^[ \t]*#[ \t]*define[ \t]+(\\w+)\\([^)]*\\)[ \t]*(\\w+)[ \t]*\\(");
+    std::istringstream lines(pass.buf.text);
+    std::smatch m;
+    for (std::string line; std::getline(lines, line);) {
+      if (!std::regex_search(line, m, define)) continue;
+      const auto to = retriers.find(m[2]);
+      if (to != retriers.end()) retriers.emplace(m[1], to->second);
+    }
+  }
   for (size_t i = 0; i < k.size(); ++i) {
     const std::string &w = k[i].text;
     if (trailing && w == "auto") {
@@ -891,7 +937,7 @@ void check_tokens(const TokenPass &pass) {
         pass.report(k[i], "abseil-cleanup-ctad",
                     "prefer absl::Cleanup's class template argument deduction pattern in C++17 and higher");
       }
-    } else if (retry && w == "TEMP_FAILURE_RETRY" && i + 1 < k.size() && k[i + 1].kind == EDG_TOK_LPAREN) {
+    } else if (retry && retriers.count(w) && i + 1 < k.size() && k[i + 1].kind == EDG_TOK_LPAREN) {
       size_t a = i + 1, b = find_matching(k, a);
       if (b == std::string::npos) continue;
       /* through redundant parentheses */
@@ -907,7 +953,7 @@ void check_tokens(const TokenPass &pass) {
         if (depth == 0 && (t == EDG_TOK_EQ_EQ || t == EDG_TOK_EXCLAIM_EQ || t == EDG_TOK_LE ||
                            t == EDG_TOK_GE || t == EDG_TOK_LT || t == EDG_TOK_GT)) {
           pass.report(k[j], "android-comparison-in-temp-failure-retry",
-                      "top-level comparison in TEMP_FAILURE_RETRY");
+                      "top-level comparison in " + retriers.at(w));
           break;
         }
       }

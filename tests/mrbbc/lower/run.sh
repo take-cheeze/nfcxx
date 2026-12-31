@@ -157,6 +157,7 @@ fi
 "$dir/build_lower.sh" "$work/lower" &
 lower_pid=$!
 nfcast_pid=
+rt_pid=
 # Naraku (the Regexp of mrbrt.c), built as a static library by naraku.sh: its include directory and the archive
 if [ "$TARGET" = armhf ]; then
   onig_out=$(MRBBC_NARAKU_HOST=arm-linux-gnueabihf CFLAGS="-O2 $ARM_ARCH" "$rt/naraku.sh" "$root/build/mrbbc-naraku-armhf") || exit 1
@@ -193,8 +194,10 @@ if [[ " $RT_CFLAGS " == *" -DMRBBC_SEPARATE_GEMS=1 "* ]]; then
   # shellcheck disable=SC2086
   $CC $TFLAGS -r -nostdlib -o "$work/mrbrt.o" "${parts[@]}" || exit 1
 else
+  # (about 12 s on one core: in the background, beside the lowerer's build and the programs' RITE; waited for before the programs)
   # shellcheck disable=SC2086
-  $CC $TFLAGS -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="$VALUE" $RT_CFLAGS -I"$onig_inc" -c -o "$work/mrbrt.o" "$rt/mrbrt.c" || exit 1
+  $CC $TFLAGS -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="$VALUE" $RT_CFLAGS -I"$onig_inc" -c -o "$work/mrbrt.o" "$rt/mrbrt.c" &
+  rt_pid=$!
 fi
 # shellcheck disable=SC2086
 $CC $TFLAGS -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="$VALUE" $RT_CFLAGS -c -o "$work/driver.o" "$rt/driver.c" || exit 1
@@ -460,11 +463,12 @@ run_err() {
 # mrbc_rb on it as before (so a refusal is reported the same way). The RITE bytes are the same as one mrbc_rb per program.
 if [ -n "$mrbc_batch" ]; then
   : > "$work/mrbc_batch.list"
+  # (the name by parameter expansion, here and in the loops below: $(basename) is two processes a program)
   for rb in "$dir"/*.rb "$wide_ok" "$wide_ext" "$wide_sym" "$wide_blob" "$wide_sdef" "$dir"/rterr/*.rb "$dir"/err/*.rb; do
     case $rb in
-      "$dir"/rterr/*) base=rterr_$(basename "$rb" .rb) ;;
-      "$dir"/err/*) base=err_$(basename "$rb" .rb) ;;
-      *) base=$(basename "$rb" .rb) ;;
+      "$dir"/rterr/*) base=${rb##*/}; base=rterr_${base%.rb} ;;
+      "$dir"/err/*) base=${rb##*/}; base=err_${base%.rb} ;;
+      *) base=${rb##*/}; base=${base%.rb} ;;
     esac
     [ -n "${MRBBC_LOWER_ONLY:-}" ] && case $base in $MRBBC_LOWER_ONLY) ;; *) continue ;; esac
     case $base in thread_ractor_*) case " $RT_CFLAGS " in *MRBBC_THREADS=1*) ;; *) continue ;; esac ;; esac  # (worker threads: mrbrt.c, "ThreadRactor")
@@ -479,6 +483,7 @@ if [ -n "$mrbc_batch" ]; then
   wait "${batch_pids[@]}"
 fi
 wait "$lower_pid" || exit 1
+[ -z "$rt_pid" ] || wait "$rt_pid" || exit 1
 # ALLOC_ORDER: the lowering's output is a function of the program: not of where the allocator puts things (the ireps are one
 # array in the file's order, mrb_rite.hpp's Module, so the many containers keyed by an irep's address iterate in program
 # order). Each program is lowered a second time under alloc_reverse.c, a malloc that hands out addresses in the opposite
@@ -495,7 +500,7 @@ fail=0
 n=0
 val_res=()
 for rb in "$dir"/*.rb "$wide_ok" "$wide_ext" "$wide_sym" "$wide_blob" "$wide_sdef"; do
-  base=$(basename "$rb" .rb)
+  base=${rb##*/}; base=${base%.rb}
   [ -n "${MRBBC_LOWER_ONLY:-}" ] && case $base in $MRBBC_LOWER_ONLY) ;; *) continue ;; esac
   case $base in thread_ractor_*) case " $RT_CFLAGS " in *MRBBC_THREADS=1*) ;; *) continue ;; esac ;; esac  # (worker threads: mrbrt.c, "ThreadRactor")
   [ "$TARGET" = cortex-m4 ] && { [ -f "${rb%.rb}.regexp" ] || [ -f "${rb%.rb}.no_m4" ]; } && continue
@@ -510,7 +515,7 @@ done
 nr=0
 rterr_res=()
 for rb in "$dir"/rterr/*.rb; do
-  base=rterr_$(basename "$rb" .rb)
+  base=${rb##*/}; base=rterr_${base%.rb}
   [ -n "${MRBBC_LOWER_ONLY:-}" ] && case $base in $MRBBC_LOWER_ONLY) ;; *) continue ;; esac
   case $base in thread_ractor_*) case " $RT_CFLAGS " in *MRBBC_THREADS=1*) ;; *) continue ;; esac ;; esac  # (worker threads: mrbrt.c, "ThreadRactor")
   [ "$TARGET" = cortex-m4 ] && { [ -f "${rb%.rb}.regexp" ] || [ -f "${rb%.rb}.no_m4" ]; } && continue
@@ -525,7 +530,7 @@ done
 ne=0
 err_res=()
 for rb in "$dir"/err/*.rb; do
-  base=err_$(basename "$rb" .rb)
+  base=${rb##*/}; base=err_${base%.rb}
   [ -n "${MRBBC_LOWER_ONLY:-}" ] && case $base in $MRBBC_LOWER_ONLY) ;; *) continue ;; esac
   case $base in thread_ractor_*) case " $RT_CFLAGS " in *MRBBC_THREADS=1*) ;; *) continue ;; esac ;; esac  # (worker threads: mrbrt.c, "ThreadRactor")
   [ "$TARGET" = cortex-m4 ] && { [ -f "${rb%.rb}.regexp" ] || [ -f "${rb%.rb}.no_m4" ]; } && continue
@@ -567,7 +572,7 @@ fi
 # the indexes of its names (mrbbc_ivl_static_k); with --ivar-slot-hints a method's own ivar names its slot there too
 # (mrbbc_getiv_s: @b is slot 1). Where the layout proves the slot, the read is mrbbc_getiv_f of it. MRBBC_LOWER_FLAGS="--no-ic --sym-ids" runs the programs in that form.
 printf 'class C\n  def initialize; @a = :x; @b = 1; end\n  def f; @b + @b + @b; end\nend\nC.new.f\n' > "$work/symids.rb"
-if "$MRBC" -o "$work/symids.rite" "$work/symids.rb" > /dev/null 2>&1 &&
+if mrbc -o "$work/symids.rite" "$work/symids.rb" > /dev/null 2>&1 &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids "$work/symids.rite" > "$work/symids.ir"; then
   if ! grep -q '&"mrbbc_getiv_\(i" %[0-9]* %[0-9]*\|f" %[0-9]* %[0-9]*\) (const int 1))' "$work/symids.ir" ||
     ! grep -q '&"mrbbc_ivl_static_k" %[0-9]* @"mrbbc_ivl0" (const long 2))' "$work/symids.ir" ||
@@ -588,7 +593,7 @@ fi
 
 # --ivar-slot-hints: an attribute accessor of a class reads and writes its slot in the class's layout (mrbbc_getiv_s,
 # mrbbc_setiv_s with the slot last); without the flag the accessors take the name lookup (ivar_attr_slots.rb)
-if "$MRBC" -o "$work/attr.rite" "$dir/ivar_attr_slots.rb" > /dev/null 2>&1 &&
+if mrbc -o "$work/attr.rite" "$dir/ivar_attr_slots.rb" > /dev/null 2>&1 &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids --ivar-slot-hints "$work/attr.rite" > "$work/attr.ir" &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids --no-ivar-slot-hints "$work/attr.rite" > "$work/attr_plain.ir" &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids --ivar-slot-hints --no-accessor-slot-hints "$work/attr.rite" > "$work/attr_noacc.ir"; then
@@ -610,8 +615,8 @@ fi
 # @tag in the module's label keeps the name lookup (mrbbc_getiv_i), the other sites stay static.
 ivar_dyn() { "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids --ivar-slot-hints "$1" 2> /dev/null |
   grep -c '&"mrbbc_\(getiv\|setiv\)_i"'; }
-if "$MRBC" -o "$work/ivmod.rite" "$dir/ivar_module_slots.rb" > /dev/null 2>&1 &&
-  "$MRBC" -o "$work/ivmod_break.rite" "$dir/ivar_module_slots_break.rb" > /dev/null 2>&1; then
+if mrbc -o "$work/ivmod.rite" "$dir/ivar_module_slots.rb" > /dev/null 2>&1 &&
+  mrbc -o "$work/ivmod_break.rite" "$dir/ivar_module_slots_break.rb" > /dev/null 2>&1; then
   static_dyn=$(ivar_dyn "$work/ivmod.rite") break_dyn=$(ivar_dyn "$work/ivmod_break.rite")
   static_s=$("$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids --ivar-slot-hints "$work/ivmod.rite" 2> /dev/null |
     grep -c '&"mrbbc_\(getiv\|setiv\)_[sf]"')
@@ -634,7 +639,7 @@ fi
 printf 'class H\n  def name = "h"\nend\nclass U\n  def self.s(l) = l.each { |x| x.name }\n  def a(l) = l.each { |x| x.name }\n  def b(l) = l.each { |x| x.name }\nend\nl = [H.new, 1]\nU.new.a(l); U.new.b(l); U.s(l)\n' > "$work/guards_in.rb"
 printf '# hot\nU#a/b0\nU.s\n' > "$work/guards_in.txt"
 guards() { "$work/lower" --value="$VALUE" --pointer="$POINTER" "$@" "$work/guards_in.rite" 2> /dev/null | grep -c '(offset @"mrbbc_clsw"'; }
-if "$MRBC" -o "$work/guards_in.rite" "$work/guards_in.rb" > /dev/null 2>&1; then
+if mrbc -o "$work/guards_in.rite" "$work/guards_in.rb" > /dev/null 2>&1; then
   all=$(guards) some=$(guards "--recv-guards-in=$work/guards_in.txt") none=$(guards --no-recv-guards)
   if [ "$all $some $none" != "5 4 2" ] ||
     "$work/lower" --value="$VALUE" --pointer="$POINTER" "$work/guards_in.rite" 2> /dev/null | grep -q '"mrbbc_clsw[0-9]'; then
@@ -651,7 +656,7 @@ fi
 # and an undef_method or an alias_method takes them all away.
 if [ "$VALUE" = 8 ] && [ "$POINTER" = 8 ]; then
   packed_uses() {
-    "$MRBC" -o "$work/packed_uses.rite" "$dir/$1.rb" > /dev/null 2>&1 || { echo mrbc; return; }
+    mrbc -o "$work/packed_uses.rite" "$dir/$1.rb" > /dev/null 2>&1 || { echo mrbc; return; }
     shift
     "$work/lower" --value=8 --pointer=8 "$@" "$work/packed_uses.rite" 2> /dev/null | grep -c '(offset @"mrbbc_pkcls"'
   }
@@ -662,7 +667,7 @@ if [ "$VALUE" = 8 ] && [ "$POINTER" = 8 ]; then
   fi
   # PACKED_ELEM: array[i].member tests for the packed arrays' class and reads the record; not where the member has another method
   packed_elem_uses() {
-    "$MRBC" -o "$work/packed_elem.rite" "$1" > /dev/null 2>&1 || { echo mrbc; return; }
+    mrbc -o "$work/packed_elem.rite" "$1" > /dev/null 2>&1 || { echo mrbc; return; }
     "$work/lower" --value=8 --pointer=8 "$work/packed_elem.rite" 2> /dev/null | grep -c '@"mrbbc_rt_pkarr"'
   }
   printf 'P = Struct.packed(a: :u8, b: :u8)\nclass Q\n  def b = 1\nend\ndef f(x, i) = [x[i].a, x[i].b]\nf(P.array(1), 0)\n' > "$work/pe1.rb"
@@ -693,11 +698,11 @@ end
 looped("a".b * 8)
 put("a".b * 4, 0, 1); put8("a".b * 8, 0, 1); other("a".b * 4, 0, 1); two("a".b * 4, 0, 1)
 RUBY
-  "$MRBC" -o "$work/word.rite" "$work/word.rb" > /dev/null 2>&1
+  mrbc -o "$work/word.rite" "$work/word.rb" > /dev/null 2>&1
   got="$(word_uses) $(word_uses --compact)"
   for own in 'class Array; def pack(f) = "mine"; end' 'class String; alias bytesplice insert; end' 'String.define_method(:bytesplice) { |*a| a }'; do
     { echo "$own"; cat "$work/word.rb"; } > "$work/word2.rb"
-    "$MRBC" -o "$work/word.rite" "$work/word2.rb" > /dev/null 2>&1
+    mrbc -o "$work/word.rite" "$work/word2.rb" > /dev/null 2>&1
     got="$got $(word_uses)"
   done
   if [ "$got" != "3 0 0 0 0" ]; then
@@ -729,12 +734,12 @@ end
 looped("a".b * 8)
 get("a".b * 4, 0); get8("a".b * 8, 0); other("a".b * 4, 0); two("a".b * 4, 0); kept("a".b * 4, 0)
 RUBY
-  "$MRBC" -o "$work/wload.rite" "$work/wload.rb" > /dev/null 2>&1
+  mrbc -o "$work/wload.rite" "$work/wload.rb" > /dev/null 2>&1
   got="$(load_uses) $(load_uses --compact) $(load_uses --module=0,0)"
   for own in 'class String; def unpack1(f) = "mine"; end' 'class String; alias byteslice slice; end' 'String.define_method(:byteslice) { |*a| a }' \
     'module Kernel; def unpack1(f) = 1; end' '[:unpack1].each { |n| String.define_method(n) { |f| 1 } }'; do
     { echo "$own"; cat "$work/wload.rb"; } > "$work/wload2.rb"
-    "$MRBC" -o "$work/wload.rite" "$work/wload2.rb" > /dev/null 2>&1
+    mrbc -o "$work/wload.rite" "$work/wload2.rb" > /dev/null 2>&1
     got="$got $(load_uses)"
   done
   if [ "$got" != "3 0 0 0 0 0 0 0" ]; then
@@ -744,7 +749,7 @@ RUBY
   # String#setbyte writes in place (the test of the frozen and static bits, 34), not in a size build
   setbyte_uses() { "$work/lower" --value=8 --pointer=8 "$@" "$work/setbyte.rite" 2> /dev/null | grep -c '(const unsigned_char 34)'; }
   printf 'def put(s, i) = s.setbyte(i, 65)\nput("a" + "b", 0)\n' > "$work/setbyte.rb"
-  "$MRBC" -o "$work/setbyte.rite" "$work/setbyte.rb" > /dev/null 2>&1
+  mrbc -o "$work/setbyte.rite" "$work/setbyte.rb" > /dev/null 2>&1
   got="$(setbyte_uses) $(setbyte_uses --compact)"
   if [ "$got" != "1 0" ]; then
     echo "FAIL setbyte in place: [$got], expected 1 0"
@@ -752,7 +757,7 @@ RUBY
   fi
 fi
 
-if "$MRBC" -o "$work/direct_self.rite" "$dir/direct_self_definition.rb" > /dev/null 2>&1 &&
+if mrbc -o "$work/direct_self.rite" "$dir/direct_self_definition.rb" > /dev/null 2>&1 &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch \
     "$work/direct_self.rite" > "$work/direct_self.ir" &&
   awk '/^\(function / { body = ($2 ~ /^"mrb_k[0-9]+"/) }
@@ -768,7 +773,7 @@ fi
 # A call of a program method without keywords or a splat passes its registers (R[a] .. R[a+n]) as the argument vector:
 # the receiver's operand is the vector's.
 printf 'class C\n  def f(a, b) = a + b\nend\ndef g(c) = c.f(1, 2)\ng(C.new)\n' > "$work/argv_reg.rb"
-if "$MRBC" -o "$work/argv_reg.rite" "$work/argv_reg.rb" > /dev/null 2>&1 &&
+if mrbc -o "$work/argv_reg.rite" "$work/argv_reg.rb" > /dev/null 2>&1 &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch --no-direct-static-sends "$work/argv_reg.rite" > "$work/argv_reg.ir" &&
   awk '/call int &"mrbbc_find_and_call_nb4"/ { n++; same++; next } /call int &"mrbbc_find_and_call_nb"/ && / %[0-9]+ %[0-9]+ (@|\(const int)/ { n++; if (match($0, / %[0-9]+ %[0-9]+ (@|\(const int)/)) { split(substr($0, RSTART + 1, RLENGTH - 2), o, " "); if (o[1] == o[2]) same++ } }
        END { exit !(n >= 1 && same == n) }' "$work/argv_reg.ir"; then
@@ -781,7 +786,7 @@ fi
 # A send of a name that is a program method and a builtin takes the pending exit from its result (NB_FOUND: -1 when no
 # method is found, else the unwind flag), with no call of mrbbc_unwinding after it.
 printf 'class C\n  def size = 1\nend\ndef f(x) = x.size\n[f(C.new), f([1, 2])]\n' > "$work/nb_found.rb"
-if "$MRBC" -o "$work/nb_found.rite" "$work/nb_found.rb" > /dev/null 2>&1 &&
+if mrbc -o "$work/nb_found.rite" "$work/nb_found.rb" > /dev/null 2>&1 &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch --no-recv-guards "$work/nb_found.rite" > "$work/nb_found.ir" &&
   awk '/^\(function / { body = ($2 ~ /^"mrb_m[0-9]+"/) }
        body && /call int &"mrbbc_find_and_call_nb4?" \(const long [0-9]+\)/ {
@@ -819,7 +824,7 @@ fi
 # A method's stack frame that mrbbc_method_enter_bind binds follows its record in the slot "gcf": the prologue calls
 # mrbbc_method_enter_bind4 with four arguments, and the function has no slot "frame".
 printf 'def f(a, b = 2) = a + b\n[f(1), f(1, 3)]\n' > "$work/enter4.rb"
-if "$MRBC" -o "$work/enter4.rite" "$work/enter4.rb" > /dev/null 2>&1 &&
+if mrbc -o "$work/enter4.rite" "$work/enter4.rb" > /dev/null 2>&1 &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" "$work/enter4.rite" > "$work/enter4.ir" &&
   awk '/^\(function / { body = ($2 ~ /^"mrb_m[0-9]+"/) }
        body && /call long &"mrbbc_method_enter_bind4" \$"gcf" %1 %[0-9]+ \(const long/ { four++ }
@@ -839,7 +844,7 @@ printf '%s\n' 'class C' '  attr_accessor :a' '  def hot(x, y) = x + y' '  def co
   '  def find(h) = h.each { |k, v| return v if k == :b }' '  def get(h) = h.dup[:b]' 'end' \
   'c = C.new' 'c.a = 1' '[c.a, c.hot(1, 2), c.cold(1, 2), c.cold("a", "b"), c.find({ a: 1, b: 2 }), c.get({ b: 3 })]' > "$work/small.rb"
 printf 'C#hot\n' > "$work/small.hot"
-if "$MRBC" -o "$work/small.rite" "$work/small.rb" > /dev/null 2>&1 &&
+if mrbc -o "$work/small.rite" "$work/small.rb" > /dev/null 2>&1 &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids --no-ivar-slot-hints --no-rt-direct --no-enter-inline --shared-dispatch \
     --no-inline-calls --no-flt-inline --int-inline-in="$work/small.hot" "$work/small.rite" > "$work/small.ir" &&
   awk -v value="$VALUE" '
@@ -858,7 +863,7 @@ fi
 
 # A method keeps its block in its frame only where something reads it from there: f copies nothing of %2, g's nested yield needs it.
 printf 'def f(x) = x\ndef g(x) = [x].map { |i| yield(i) }\n[f(1), g(2) { |v| v }]\n' > "$work/blkcopy.rb"
-if "$MRBC" -o "$work/blkcopy.rite" "$work/blkcopy.rb" > /dev/null 2>&1 &&
+if mrbc -o "$work/blkcopy.rite" "$work/blkcopy.rb" > /dev/null 2>&1 &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" $RC_COUNTS "$work/blkcopy.rite" > "$work/blkcopy.ir" &&
   awk -v rc="$RC_COUNTS" '/^\(function / { fn = $2; if (fn ~ /^"mrb_m[0-9]+"$/) reads[fn] = 0; next }
        fn ~ /^"mrb_m[0-9]+"$/ && /%2[ )]/ { reads[fn]++ }
@@ -872,7 +877,7 @@ fi
 # A method's function takes the count and the keyword flag in one word (argc << 2 | kw): its fourth and last parameter, and
 # a direct call passes the two as one constant.
 printf 'class C\n  def f(a, b = 2) = a + b\n  def g = f(1) + f(1, 3)\nend\nC.new.g\n' > "$work/argckw.rb"
-if "$MRBC" -o "$work/argckw.rite" "$work/argckw.rb" > /dev/null 2>&1 &&
+if mrbc -o "$work/argckw.rite" "$work/argckw.rb" > /dev/null 2>&1 &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch "$work/argckw.rite" > "$work/argckw.ir" &&
   awk '/^\(function "mrb_m[0-9]+"/ { fns++; if (index($0, "(param %5 \"argc_kw\" long))") && !index($0, "\"kw\"")) packed++ }
        /call void &"mrb_m[0-9]+" %[0-9]+ %[0-9]+ %[0-9]+ \(const long (4|9|8|12)\)\)/ { direct++ }
@@ -886,7 +891,7 @@ fi
 
 # A method's function returns the unwind flag, and a direct call tests it: no call of mrbbc_unwinding follows one.
 printf 'class C\n  def f(x) = x + 1\n  def g(x) = f(x) * 2\nend\nC.new.g(1)\n' > "$work/dflag.rb"
-if "$MRBC" -o "$work/dflag.rite" "$work/dflag.rb" > /dev/null 2>&1 &&
+if mrbc -o "$work/dflag.rite" "$work/dflag.rb" > /dev/null 2>&1 &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch --no-rt-direct --no-inline-calls "$work/dflag.rite" > "$work/dflag.ir" &&
   awk '/^\(function "mrb_m[0-9]+"/ { fns++; if (index($0, "(ret int)")) ints++; direct_fn = 0 }
        /^\(function / { body = ($2 ~ /^"mrb_m[0-9]+"/) }
@@ -905,7 +910,7 @@ ruby "$root/scripts/mrbbc-runtime-names.rb" --check || fail=1
 # --sym-ids: a def table's rows name their methods by symbol-table index (the info's two more bytes), with no table of
 # name addresses (mrbbc_defn): the static run (DEF_ROM) has no names table.
 printf 'class C\n  def a = 1\n  def b = 2\nend\nC.new.a + C.new.b\n' > "$work/defidx.rb"
-if "$MRBC" -o "$work/defidx.rite" "$work/defidx.rb" > /dev/null 2>&1 &&
+if mrbc -o "$work/defidx.rite" "$work/defidx.rb" > /dev/null 2>&1 &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids "$work/defidx.rite" > "$work/defidx.ir" &&
   ! grep -q '"mrbbc_defn"' "$work/defidx.ir" && grep -q '"mrbbc_drom[0-9]*" .* (scalar [0-9]* (ptr char) (null)) (addr [0-9]* (ptr char) @"mrbbc_defi"' "$work/defidx.ir"; then
   :
@@ -953,7 +958,7 @@ fi
 
 # --flat-dispatch: mrbbc_user_yield tests its six blocks in one chain, with no halving branch (lt.s) left in it.
 printf '[1].each { |x| x }\n' | sed 'p;p;p;p;p' > "$work/flat.rb"
-if "$MRBC" -o "$work/flat.rite" "$work/flat.rb" > /dev/null 2>&1 &&
+if mrbc -o "$work/flat.rite" "$work/flat.rb" > /dev/null 2>&1 &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --flat-dispatch "$work/flat.rite" > "$work/flat.ir"; then
   if sed -n '/^(function "mrbbc_user_yield"/,/^  (return))$/p' "$work/flat.ir" | grep -q '(lt\.s'; then
     echo "FAIL flat dispatch: mrbbc_user_yield still splits its blocks"
@@ -967,7 +972,7 @@ fi
 # --no-ic: a new of a class with a simple initializer has no per-site cell (mrbbc_sinitc) in static data, and no code tracks
 # the instances that do not escape (mrbbc_esc_*, mrbbc_obj_dead); without it, the new has its cell and the tracking is there.
 printf 'class P\n  def initialize(x, y)\n    @x = x\n    @y = y\n  end\n  def sum = @x + @y\nend\ndef f(n) = P.new(n, 2).sum\nf(1)\n' > "$work/sinit.rb"
-if "$MRBC" -o "$work/sinit.rite" "$work/sinit.rb" > /dev/null 2>&1 &&
+if mrbc -o "$work/sinit.rite" "$work/sinit.rb" > /dev/null 2>&1 &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" "$work/sinit.rite" > "$work/sinit.ir" &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic "$work/sinit.rite" > "$work/sinit_noic.ir"; then
   if ! grep -q '"mrbbc_sinitc' "$work/sinit.ir" || ! grep -qE '"mrbbc_(esc_|obj_dead)' "$work/sinit.ir" ||
@@ -993,7 +998,7 @@ if [ "$VALUE" != 16 ]; then
   caselit_ir() {  # NAME [flags]: the IR of caselit programs
     local name=$1
     shift
-    "$MRBC" -o "$work/$name.rite" "$work/$name.rb" > /dev/null 2>&1 &&
+    mrbc -o "$work/$name.rite" "$work/$name.rb" > /dev/null 2>&1 &&
       "$work/lower" --value="$VALUE" --pointer="$POINTER" "$@" "$work/$name.rite" 2> /dev/null
   }
   for name in caselit caselit_own; do
@@ -1042,7 +1047,7 @@ printf 'def f(x) = %%w[a bb].include?(x)\ndef g(a, x) = [a, :b].include?(x.to_s)
 aryinc_ir() {  # NAME [flags]: the IR of an aryinc program
   local name=$1
   shift
-  "$MRBC" -o "$work/$name.rite" "$work/$name.rb" > /dev/null 2>&1 &&
+  mrbc -o "$work/$name.rite" "$work/$name.rb" > /dev/null 2>&1 &&
     "$work/lower" --value="$VALUE" --pointer="$POINTER" "$@" "$work/$name.rite" 2> /dev/null
 }
 for name in aryinc aryinc_other; do
@@ -1194,7 +1199,8 @@ for form in "kwreb:less" "kwreb --module=100,100:less" "kwreb_read:same"; do
   # shellcheck disable=SC2086
   without=$(aryinc_ir ${form%%:*} --no-kw-rebuild-elide | grep -c 'mrbbc_hash_lit')
   case ${form#*:} in
-    less) [ "$with" = 0 ] && [ "$without" -ge 2 ] || { echo "FAIL keyword rebuild (${form%%:*}): $with Hashes built, $without without the rule (none, and two or more, expected)"; fail=1; } ;;
+    # (one is the caller's own: the literal keywords of `plain(a: 3)`)
+    less) [ "$with" = 1 ] && [ "$without" -ge 3 ] || { echo "FAIL keyword rebuild (${form%%:*}): $with Hashes built, $without without the rule (the caller's one, and three or more, expected)"; fail=1; } ;;
     same) [ "$with" = "$without" ] && [ "$with" -ge 2 ] || { echo "FAIL keyword rebuild (${form%%:*}): $with Hashes built where the register is read, $without without the rule"; fail=1; } ;;
   esac
 done
@@ -1249,7 +1255,7 @@ for form in "--compact --sym-names:1:0:1" "--compact --sym-names --no-kw-rec:0:1
   # shellcheck disable=SC2086
   ir=$(aryinc_ir kwrec $flags)
   sends=$(printf '%s\n' "$ir" | grep -c '&"mrbbc_send_ic_kw"')
-  hashes=$(printf '%s\n' "$ir" | grep -c '&"mrbbc_hash_new"')
+  hashes=$(printf '%s\n' "$ir" | grep -c '&"mrbbc_hash_new"\|&"mrbbc_hash_lit" .* (const long 2)')
   table=$(printf '%s\n' "$ir" | grep -c 'data "mrbbc_kw_direct_names".*"1:1:a,b;\\000"')
   [ "$sends:$hashes:$table" = "$rest" ] || { echo "FAIL keyword records ($flags): $sends sends of the pairs, $hashes Hashes built at the site and $table tables of K#f alone, $rest expected"; fail=1; }
 done
@@ -1452,6 +1458,21 @@ Object.const_set(:Other, 1)'
       fail=1
     fi
   done
+  # a Symbol is of Symbol alone: x.is_a?(Symbol) is in place and tests the word's two low bits against 2, which a test of
+  # another class does too (a Symbol is of none of them); not in a program that sets constants by name, with --module or with
+  # --no-isa-inline (isa_inline_symbol.rb and isa_inline_symbol_shadow.rb run such programs)
+  printf 'def t(x) = x.is_a?(Symbol)\nt(1)\n' > "$work/isasym.rb"
+  printf 'def t(x) = x.is_a?(Symbol)\nt(1)\nObject.const_set(:Other, 1)\n' > "$work/isasym_cset.rb"
+  for form in "isasym:1" "isacls:1" "isasym_cset:0" "isasym --module=100,100:0" "isasym --no-isa-inline:0"; do
+    # shellcheck disable=SC2086
+    aryinc_ir ${form%%:*} > "$work/isacls.ir" || fail=1
+    got=$(awk '/&"mrbbc_reflect(_u)?"/ { at = NR } /\(label "ok/ && at && NR - at <= 3 { n++ } END { print n + 0 }' "$work/isacls.ir")
+    syms=$(awk '/\(and [a-z_ ]+ %[a-z0-9_.]+ \(const [a-z_ ]+ 3\)\)/ { at = NR } /bool \(eq [a-z_ ]+ %[a-z0-9_.]+ \(const [a-z_ ]+ 2\)\)/ && at && NR - at == 1 { n++ } END { print n + 0 }' "$work/isacls.ir")
+    if [ "$got" != "${form#*:}" ] || [ "$syms" != "${form#*:}" ]; then
+      echo "FAIL Symbol class test: ${form%%:*} has $got in place with $syms test(s) of a Symbol's word, expected ${form#*:}"
+      fail=1
+    fi
+  done
   # a `when Node` in place tests the kind byte of a program object (5), which nothing else in these programs does
   for form in "isacls_when:1" "isacls_whensub:0" "isacls_when --module=100,100:0" "isacls_when --no-isa-inline:0"; do
     # shellcheck disable=SC2086
@@ -1471,13 +1492,74 @@ prune_fns() {
   mrbc -o "$work/prune_$1.rite" "$2" > /dev/null 2>&1 &&
     "$work/lower" --value="$VALUE" $3 "$work/prune_$1.rite" 2> "$work/prune_$1.err" | grep '^(function "mrb_[mb][0-9]' | grep -vc '^(function "mrb_m[0-9]*_fe"'  # (not FAST_ENTRY's functions)
 }
+# The dispatchers by a number are jump tables with the default backend (scripts/pathb-qbe-emit.rb, Fn#dispatch_run: the IL's
+# jtab). tests/mrbbc/lower/dispatch_table.ir has three dispatches that are tables (a tree of halves, 64-bit numbers
+# with a hole and a negative start, arms that store) and four that must stay comparisons (a test that is read again, numbers
+# far apart, a number its half of the tree never reaches, under eight arms); its main returns 0 where each gives what the
+# comparisons give. And a program of eight methods or more has a table in mrbbc_user_call_kw.
+if [ "$BACKEND" = qbe ] && [ "$VALUE" = 8 ] && [ "$TARGET" = host ] && { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ dispatch_table == $MRBBC_LOWER_ONLY ]]; }; then
+  dt=$root/tests/mrbbc/lower/dispatch_table.ir
+  if qbe_emit "$dt" > "$work/dispatch_table.ssa" 2> "$work/dispatch_table.err" &&
+    [ "$(grep -c '^	jtab ' "$work/dispatch_table.ssa")" = 3 ] &&
+    "$CODEGEN" "$work/dispatch_table.ssa" > "$work/dispatch_table.s" 2>> "$work/dispatch_table.err" &&
+    cc -o "$work/dispatch_table" "$work/dispatch_table.s" && "$work/dispatch_table"; then
+    :
+  else
+    echo "FAIL dispatch table: expected three jump tables in dispatch_table.ir and its main to return 0 ($(head -c 200 "$work/dispatch_table.err"))"
+    fail=1
+  fi
+  if mrbc -o "$work/dt_fe.rite" "$dir/fast_entry.rb" > /dev/null 2>&1 &&
+    "$work/lower" --value="$VALUE" "$work/dt_fe.rite" 2> /dev/null > "$work/dt_fe.ir" &&
+    qbe_emit "$work/dt_fe.ir" 2> /dev/null | awk '/^(export )?function .*\$mrbbc_user_call_kw\(/ { f = 1 } f && /^\tjtab / { n++ } /^}/ { f = 0 } END { exit n != 1 }'; then
+    :
+  else
+    echo "FAIL dispatch table: expected a jump table in fast_entry.rb's mrbbc_user_call_kw"
+    fail=1
+  fi
+fi
+
+# FRAME_DEAD: frame_dead.rb's functions say that their frame is their own and where its registers die; --no-frame-dead says
+# neither, and a function with a rescue (a catch table: with_rescue) says neither in any case.
+if [ "$VALUE" = 8 ] && [ "$TARGET" = host ] && { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ frame_dead == $MRBBC_LOWER_ONLY ]]; }; then
+  mrbc -o "$work/fd_frame_dead.rite" "$dir/frame_dead.rb" > /dev/null 2>&1
+  fd_count() { "$work/lower" --value="$VALUE" ${2:-} "$work/fd_frame_dead.rite" 2> /dev/null | grep -c "$1"; }
+  own=$(fd_count '^  (own "frame")$')
+  dead=$(fd_count '^  (dead %[0-9]* 8 4)$')
+  off=$(fd_count '^  (own \|^  (dead ' --no-frame-dead)
+  # (the functions with a rescue, which call mrbbc_rescue_match)
+  resc=$("$work/lower" --value="$VALUE" "$work/fd_frame_dead.rite" 2> /dev/null |
+    awk '/^\(function / { if (t) bad += n; n = 0; t = 0 } /^  \(own |^  \(dead / { n++ } /mrbbc_rescue_match/ { t = 1; r++ } END { if (t) bad += n; print r ? bad + 0 : "no rescue" }')
+  if [ "$own" -lt 6 ] || [ "$dead" -lt 20 ] || [ "$off" != 0 ] || [ "$resc" != 0 ]; then
+    echo "FAIL frame_dead: $own functions with (own \"frame\") (6 or more expected), $dead (dead ...) statements (20 or more expected), $off of either with --no-frame-dead (0 expected), $resc of either in functions with a rescue (0 expected)"
+    fail=1
+  fi
+fi
+
+# SLOW_RARE: in slow_rare.rb the runtime's call of an operator with an inline way starts a rarely run block ((unlikely) right
+# before it); the call of == does not, and --no-slow-rare says it before none.
+if [ "$VALUE" != 16 ] && { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ slow_rare == $MRBBC_LOWER_ONLY ]]; }; then
+  mrbc -o "$work/sr_slow_rare.rite" "$dir/slow_rare.rb" > /dev/null 2>&1
+  # (the calls of mrbbc_binop_at behind an (unlikely): all, and those of == and !=, which are operators 8 and 9)
+  sr_count() {
+    "$work/lower" --value="$VALUE" --pointer="$POINTER" ${1:-} "$work/sr_slow_rare.rite" 2> /dev/null |
+      awk 'p ~ /^ *\(unlikely\)$/ && /"mrbbc_binop_at"/ { n++; if ($0 ~ /\(const int [89]\)/) e++ } /"mrbbc_binop_at" \(const int 8\)/ { q++ } { p = $0 } END { print n + 0, e + 0, q + 0 }'
+  }
+  read -r rare rare_eq eqs <<< "$(sr_count)"
+  read -r off _ _ <<< "$(sr_count --no-slow-rare)"
+  if [ "$rare" -lt 20 ] || [ "$rare_eq" != 0 ] || [ "$eqs" -lt 2 ] || [ "$off" != 0 ]; then
+    echo "FAIL slow_rare: $rare calls of mrbbc_binop_at behind (unlikely) (20 or more expected), $rare_eq of them of == or != (0 expected) among $eqs calls of == (2 or more expected), $off with --no-slow-rare (0 expected)"
+    fail=1
+  fi
+fi
+
 # FAST_ENTRY: fast_entry.rb's small methods start with the fast code (a label "feN" each); --no-fast-entry has none.
 # fast_entry_open_ops.rb, which defines & and |, has it for the methods without them only; fast_entry_calls.rb has functions of
 # fast code that other fast code calls (mrb_mN_fe); fast_entry_writes.rb's methods that write have an undo log; and in
-# fast_entry_direct.rb a body's own code calls fast code (fe_wrap).
+# fast_entry_direct.rb a body's own code has a small method's fast code at the call (fe_inline: a label "feNd" each) or calls
+# its function (fe_wrap).
 if [ "$VALUE" = 8 ] && [ "$TARGET" = host ] && { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ fast_entry == $MRBBC_LOWER_ONLY ]]; }; then
   fe_count() { "$work/lower" --value="$VALUE" ${3:-} "$work/$1.rite" 2> /dev/null | grep -c "$2"; }
-  for name in fast_entry fast_entry_open_ops fast_entry_calls fast_entry_writes fast_entry_direct; do
+  for name in fast_entry fast_entry_open_ops fast_entry_calls fast_entry_writes fast_entry_direct fast_entry_inline fast_entry_edges const_site; do
     mrbc -o "$work/fe_$name.rite" "$dir/$name.rb" > /dev/null 2>&1
   done
   on=$(fe_count fe_fast_entry '^  (label "fe[0-9]*")$')
@@ -1485,9 +1567,61 @@ if [ "$VALUE" = 8 ] && [ "$TARGET" = host ] && { [ -z "${MRBBC_LOWER_ONLY:-}" ] 
   ops=$(fe_count fe_fast_entry_open_ops '^  (label "fe[0-9]*")$')
   fns=$(fe_count fe_fast_entry_calls '^(function "mrb_m[0-9]*_fe"')
   logs=$(fe_count fe_fast_entry_writes '^  (slot "felog" ')
-  direct=$(fe_count fe_fast_entry_direct 'call long &"mrb_m[0-9]*_fe"')
+  direct=$(fe_count fe_fast_entry_direct 'call long &"mrb_m[0-9]*_fe"\|(label "fe[0-9]*d")')
+  # fast_entry_inline.rb's step has the fast code of its four small methods in place, with no test of self again where the
+  # caller's guard holds (a word compared with the caller's self); const_site.rb's reads have cells (CONST_SITE)
+  inl=$(fe_count fe_fast_entry_inline '(label "fe[0-9]*d")')
+  csites=$(fe_count fe_const_site 'call void &"mrbbc_getconst_lex_c' --no-const-final)
+  if [ "$inl" -lt 4 ] || [ "$csites" -lt 4 ]; then
+    echo "FAIL fast_entry: $inl call sites with fast code in place in fast_entry_inline (4 or more expected), $csites constant sites with a cell in const_site (4 or more expected)"
+    fail=1
+  fi
+  # fast_entry_edges.rb: the results of fast code at a call go behind the call's test for an unwinding (a label "feNd" right
+  # behind one), a run-time accessor's body is made at its calls, and IVAR_DIRECT's guard tests a family of several classes
+  # with one unsigned comparison
+  behind=$("$work/lower" --value="$VALUE" "$work/fe_fast_entry_edges.rite" 2> /dev/null | grep -A3 'mrbbc_rt_unwind_pending' | grep -c '(label "fe[0-9]*d")')
+  dyn=$(fe_count fe_fast_entry_edges 'call void &"mrbbc_dyn_attr_call"')
+  fam=$(fe_count fe_fast_entry_edges '(lt.u int (const int [0-9]*) %')
+  if [ "$behind" -lt 4 ] || [ "$dyn" -lt 10 ] || [ "$fam" -lt 4 ]; then
+    echo "FAIL fast_entry: in fast_entry_edges $behind results of fast code behind the test for an unwinding (4 or more expected), $dyn calls of a run-time accessor's body (10 or more expected), $fam family guards of one comparison (4 or more expected)"
+    fail=1
+  fi
   if [ "$on" -lt 13 ] || [ "$off" != 0 ] || [ "$ops" != 5 ] || [ "$fns" -lt 3 ] || [ "$logs" -lt 10 ] || [ "$direct" -lt 4 ]; then
     echo "FAIL fast_entry: $on methods with the fast code (13 or more expected), $off lines of it with --no-fast-entry (0 expected), $ops in fast_entry_open_ops (5 expected), $fns functions in fast_entry_calls (3 or more expected), $logs undo logs in fast_entry_writes (10 or more expected), $direct calls of fast code in fast_entry_direct (4 or more expected)"
+    fail=1
+  fi
+fi
+# IVAR_DIRECT's guard object: ivar_guard_object.rb's bodies take the object their sites read from the guard (the runtime's
+# poison object where it fails) and test no flag at a site; --no-rt-direct and --no-ivar-direct have no such object. A
+# variable a Float operator reads sets a pair of the site's own (no read of mrbbc_rt_fret_given behind a slot's read),
+# and a write of a register that may hold a double stores an Integer in the slot (the Float's call, then the slot's test).
+if [ "$VALUE" = 8 ] && [ "$TARGET" = host ] && { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ ivar_guard_object == $MRBBC_LOWER_ONLY ]]; }; then
+  mrbc -o "$work/igo.rite" "$dir/ivar_guard_object.rb" > /dev/null 2>&1
+  igo() { "$work/lower" --value="$VALUE" --sym-names ${2:-} "$work/igo.rite" 2> /dev/null | grep -c "$1"; }
+  poison=$(igo 'load (ptr unsigned_char) @"mrbbc_rt_iv_poison"')
+  nort=$(igo 'mrbbc_rt_iv_poison' --no-rt-direct)
+  noiv=$(igo 'mrbbc_rt_iv_poison' --no-ivar-direct)
+  fltset=$("$work/lower" --value="$VALUE" --sym-names "$work/igo.rite" 2> /dev/null | grep -A1 'call void &"mrbbc_setiv_flt"' | grep -c '^  (let %[0-9]* (ptr long) (offset %[0-9]* [0-9]*))$')
+  if [ "$poison" -lt 5 ] || [ "$nort" != 0 ] || [ "$noiv" != 0 ] || [ "$fltset" -lt 1 ]; then
+    echo "FAIL ivar guard object: $poison bodies with the poison object (5 or more expected), $nort lines of it with --no-rt-direct and $noiv with --no-ivar-direct (0 expected), $fltset writes of a possible double with the slot's store (1 or more expected)"
+    fail=1
+  fi
+fi
+# FE_GATE: fast_entry_gate.rb's step, a body without a loop, reads the word of its sites' budgets once (a load of
+# mrbbc_fegN) and its sites keep their bits in it (the stores); --no-fast-entry has no word. Its jumps on a slot's word
+# test the truth first (the mask -13), its body's own reads of a slot test the word less 8, and a comparison before its
+# jump sets the branch's register to a constant on each way.
+if [ "$VALUE" = 8 ] && [ "$TARGET" = host ] && { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ fast_entry_gate == $MRBBC_LOWER_ONLY ]]; }; then
+  mrbc -o "$work/feg.rite" "$dir/fast_entry_gate.rb" > /dev/null 2>&1
+  feg() { "$work/lower" --value="$VALUE" --sym-names ${2:-} "$work/feg.rite" 2> /dev/null | grep -c "$1"; }
+  words=$(feg '(load long @"mrbbc_feg')
+  bits=$(feg '(store long @"mrbbc_feg')
+  off=$(feg 'mrbbc_feg' --no-fast-entry)
+  truth=$(feg '(const long -13))')
+  less=$(feg 'wsub long %[0-9]* (const long 8))')
+  arms=$(feg '(const bool [01])) (goto "ok')
+  if [ "$words" -lt 4 ] || [ "$bits" -lt 6 ] || [ "$off" != 0 ] || [ "$truth" -lt 2 ] || [ "$less" -lt 4 ] || [ "$arms" -lt 12 ]; then
+    echo "FAIL fast entry gate: $words reads of a body's word (4 or more expected), $bits stores of a site's bit (6 or more expected), $off lines of it with --no-fast-entry (0 expected), $truth jumps on a slot's truth first (2 or more expected), $less reads of a slot with the one test (4 or more expected), $arms ways of a comparison with the jump's constant (12 or more expected)"
     fail=1
   fi
 fi
@@ -1940,6 +2074,260 @@ core_class|none|class Integer; def method_missing(n) = 1; end
 alias|none|class A; def go(n) = 1; alias method_missing go; end
 TABLE
 fi
+# TYPE_FLOW, INIT_HELPERS: an initialize sets a variable for good when every path through it does, through the methods it
+# calls on self too (the one method the object can have by the name), with a literal option that skips an arm, a block a
+# builtin of a literal runs at once and an eval of a String (which raises). Not when self may be held by other code first
+# (a global, a kept block, a helper that hands it on, an arm the option takes), when a subclass or a module has another helper
+# of the name, when a path skips the store (an arm, a rescue), when the helper calls itself, or when a module's initialize
+# is the one `super` runs.
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ type_flow_init == $MRBBC_LOWER_ONLY ]]; then
+  while IFS='|' read -r label want definition; do
+    printf 'class Pt\n  def tag = 1\nend\n%s\nH.new.go\n' "$definition" > "$work/type_flow_init.rb"
+    mrbc -o "$work/type_flow_init.rite" "$work/type_flow_init.rb" > /dev/null 2>&1
+    got=$("$work/lower" --value="$VALUE" --report-facts "$work/type_flow_init.rite" 2> /dev/null | sed -n 's/.*\/go pc .* tag recv //p')
+    if [ "$got" != "$want" ]; then
+      echo "FAIL type_flow_init $label: the receiver is '$got' ('$want' expected)"
+      fail=1
+    fi
+  done <<'TABLE'
+helper|instx:Pt|class H; def initialize; setup; end; def setup; @p = Pt.new; end; def go = @p.tag; end
+helper_read|instx:Pt|class H; def initialize; @p = Pt.new; setup; end; def setup; @q = @p; end; def go = @q.tag; end
+helper_read_early|none|class H; def initialize; setup; @p = Pt.new; end; def setup; @q = @p; end; def go = @q.tag; end
+option|instx:Pt|class H; def initialize; setup(deep: false); end; def setup(o = {}); $g = self if o.fetch(:deep, true); @p = Pt.new; end; def go = @p.tag; end
+option_taken|none|class H; def initialize; setup(deep: true); end; def setup(o = {}); $g = self if o.fetch(:deep, true); @p = Pt.new; end; def go = @p.tag; end
+option_default|none|class H; def initialize; setup; end; def setup(o = {}); $g = self if o.fetch(:deep, true); @p = Pt.new; end; def go = @p.tag; end
+option_changed|none|class H; def initialize; setup(deep: false); end; def setup(o = {}); o[:deep] = true; $g = self if o.fetch(:deep, true); @p = Pt.new; end; def go = @p.tag; end
+fetch_redefined|none|class Hash; def fetch(k, d) = true; end; class H; def initialize; setup(deep: false); end; def setup(o = {}); $g = self if o.fetch(:deep, true); @p = Pt.new; end; def go = @p.tag; end
+leak_in_helper|none|class H; def initialize; setup; end; def setup; probe; @p = Pt.new; end; def probe; $g = self; end; def go = @p.tag; end
+leak_before|none|class H; def initialize; $g = self; setup; end; def setup; @p = Pt.new; end; def go = @p.tag; end
+overridden|none|class H; def initialize; setup; end; def setup; @p = Pt.new; end; def go = @p.tag; end; class H2 < H; def setup; end; end; H2.new
+module_helper|none|module M; def setup; end; end; class H; include M; def initialize; setup; end; def setup; @p = Pt.new; end; def go = @p.tag; end
+one_arm|none|class H; def initialize(f = nil); setup if f; end; def setup; @p = Pt.new; end; def go = @p.tag; end
+both_arms|instx:Pt|class H; def initialize(f = nil); if f; @p = Pt.new; else; setup; end; end; def setup; @p = Pt.new; end; def go = @p.tag; end
+rescue|none|class H; def initialize; begin; @p = Pt.new; rescue; end; end; def go = @p.tag; end
+helper_rescue|none|class H; def initialize; setup; end; def setup; @p = Pt.new; rescue; 1; end; def go = @p.tag; end
+block_now|instx:Pt|class H; def initialize; [1].each { |i| @n = i }; @p = Pt.new; end; def go = @p.tag; end
+block_kept|none|class H; def initialize; $b = proc { @p }; @p = Pt.new; end; def go = @p.tag; end
+block_self|none|class H; def initialize; [1].each { |i| $g = self }; @p = Pt.new; end; def go = @p.tag; end
+block_each_own|none|class Array; def each; yield self; end; end; class H; def initialize; [1].each { |i| @n = i }; @p = Pt.new; end; def go = @p.tag; end
+eval_arm|instx:Pt|class H; def initialize(s = nil); eval(s) if s; @p = Pt.new; end; def go = @p.tag; end
+eval_own|none|def eval(s) = $g = s; class H; def initialize(s = nil); eval(self) if s; @p = Pt.new; end; def go = @p.tag; end
+recursion|none|class H; def initialize; setup(2); end; def setup(n); setup(n - 1) if n > 0; @p = Pt.new; end; def go = @p.tag; end
+super_module|none|module M; def initialize; end; end; class B; def initialize; @p = Pt.new; end; end; class H < B; include M; def initialize; super(); end; def go = @p.tag; end
+super_plain|instx:Pt|class B; def initialize; @p = Pt.new; end; end; class H < B; def initialize; super(); end; def go = @p.tag; end
+prepended|none|module M; def initialize; end; end; class H; prepend M; def initialize; @p = Pt.new; end; def go = @p.tag; end
+TABLE
+fi
+# TYPE_FLOW, METHOD_LITERAL: `method(:name)` of a literal name that only methods of the program have leaves type flow on, and
+# the parameters of those methods have no kind (the Method's callers give them). A computed name leaves it on too, with
+# the parameters of every method it may name of no kind (METHOD_COMPUTED, the send table below). A builtin's, one of the
+# calls that run a method by its name and a name the program does not define turn it off, as before.
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ type_flow_method == $MRBBC_LOWER_ONLY ]]; then
+  while IFS='|' read -r label want arg via; do
+    cat > "$work/type_flow_method.rb" <<RUBY
+class Pt
+  def tag = 1
+end
+class H
+  def initialize(p) = @p = p
+  def go = @p.tag
+  def port_in(a) = a.tag
+  $via
+end
+h = H.new(Pt.new)
+h.port_in(Pt.new) + h.go
+RUBY
+    mrbc -o "$work/type_flow_method.rite" "$work/type_flow_method.rb" > /dev/null 2>&1
+    facts=$("$work/lower" --value="$VALUE" --report-facts "$work/type_flow_method.rite" 2> /dev/null)
+    got=$(echo "$facts" | sed -n 's/.*\/go pc .* tag recv //p')
+    got_arg=$(echo "$facts" | sed -n 's/.*\/port_in pc .* tag recv //p')
+    if [ "$got" != "$want" ] || [ "$got_arg" != "$arg" ]; then
+      echo "FAIL type_flow_method $label: the receivers are '$got' and '$got_arg' ('$want' and '$arg' expected)"
+      fail=1
+    fi
+  done <<'TABLE'
+none|instx:Pt|instx:Pt|def via = 1
+literal|instx:Pt|none|def via = method(:port_in)
+public|instx:Pt|none|def via = public_method(:port_in)
+other|instx:Pt|none|def via(o) = o.method(:port_in)
+computed|instx:Pt|none|def via(n) = method(n)
+builtin|none|none|def via = method(:puts)
+sender|none|none|def via = method(:send)
+reflective|none|none|def via = method(:instance_variable_set)
+by_symbol|none|none|def inject(a) = a; def via = method(:inject)
+undefined|none|none|def via = method(:nope)
+maker|none|none|def via = H.method(:new)
+unbound|none|none|def via = H.instance_method(:port_in)
+TABLE
+fi
+
+# TYPE_FLOW, COMPUTED_SEND_GUARD: a computed send (send, __send__, public_send of a name no literal gives) leaves type flow
+# on. The methods it may select have parameters of no kind: those the receiver may have (every method for a receiver of no
+# kind, none of the program's classes for a number) that take the count of arguments (any count with a splat or keywords),
+# or those of the few literal names the name is one of; a writer it may select stores anything. The module then calls
+# mrbbc_send_guard_init (the last column: the runtime refuses the guarded names, lower/type_flow_send_guard.rb and
+# rterr/type_flow_send_guarded.rb). A `method` of a computed name is such a send made later, of any count of arguments
+# (METHOD_COMPUTED; rterr/type_flow_method_guarded.rb). A literal name that is guarded, a computed public_method and a
+# remove_instance_variable the program spells turn the flow off, as do --no-send-guard and --module.
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ type_flow_send == $MRBBC_LOWER_ONLY ]]; then
+  while IFS='|' read -r label want arg two table via; do
+    cat > "$work/type_flow_send.rb" <<RUBY
+class Pt
+  def tag = 1
+end
+class H
+  def initialize(p) = @p = p
+  def go = @p.tag
+  def port_in(a) = a.tag
+  def two(a, b) = a.tag
+  $via
+end
+h = H.new(Pt.new)
+h.port_in(Pt.new) + h.go + h.two(Pt.new, 1)
+RUBY
+    mrbc -o "$work/type_flow_send.rite" "$work/type_flow_send.rb" > /dev/null 2>&1
+    for flags in "" --no-send-guard --module; do
+      facts=$("$work/lower" --value="$VALUE" --report-facts $flags "$work/type_flow_send.rite" 2> /dev/null)
+      got=$(echo "$facts" | sed -n 's/.*\/go pc .* tag recv //p')
+      got_arg=$(echo "$facts" | sed -n 's/.*\/port_in pc .* tag recv //p')
+      got_two=$(echo "$facts" | sed -n 's/.*\/two pc .* tag recv //p')
+      got_table=$("$work/lower" --value="$VALUE" $flags "$work/type_flow_send.rite" 2> /dev/null | grep -c 'call void &"mrbbc_send_guard_init"')
+      expect="$want|$arg|$two|$table"
+      # (without the guard a computed send turns the flow off, as a literal one does; a module has no flow)
+      [ "$flags" = --no-send-guard ] && [ "$table" = 1 ] && expect="none|none|none|0"
+      [ "$flags" = --module ] && expect="|||0"
+      if [ "$got|$got_arg|$got_two|$got_table" != "$expect" ]; then
+        echo "FAIL type_flow_send $label $flags: the receivers and the table are '$got|$got_arg|$got_two|$got_table' ('$expect' expected)"
+        fail=1
+      fi
+    done
+  done <<'TABLE'
+none|instx:Pt|instx:Pt|instx:Pt|0|def via = 1
+one|instx:Pt|none|instx:Pt|1|def via(n) = send(n, 1)
+zero|instx:Pt|instx:Pt|instx:Pt|1|def via(n) = send(n)
+two|instx:Pt|instx:Pt|none|1|def via(n) = send(n, 1, 2)
+splat|instx:Pt|none|none|1|def via(a) = send(*a)
+keywords|instx:Pt|none|none|1|def via(n) = send(n, k: 1)
+under|instx:Pt|none|instx:Pt|1|def via(n) = __send__(n, 1)
+public|instx:Pt|none|instx:Pt|1|def via(o, n) = o.public_send(n, 1)
+core|instx:Pt|instx:Pt|instx:Pt|1|def via(n) = 5.send(n, 1)
+apart|instx:Pt|instx:Pt|instx:Pt|1|def via = 1; end; class Q; def q(n) = send(n, 1)
+few|instx:Pt|instx:Pt|instx:Pt|1|def o1(a) = 1; def o2(a) = 2; def via(f, x) = send(f ? :o1 : :o2, x)
+few_hit|instx:Pt|none|instx:Pt|1|def o1(a) = 1; def via(f, x) = send(f ? :o1 : :port_in, x)
+few_guarded|none|none|none|0|def o1(a, b) = 1; def via(f, x) = send(f ? :o1 : :instance_variable_set, :@p, x)
+writer|none|none|instx:Pt|1|attr_writer :p; def via(n, v) = send(n, v)
+writer_zero|instx:Pt|instx:Pt|instx:Pt|1|attr_writer :p; def via(n) = send(n)
+literal|none|none|none|0|def via = send(:port_in, 1)
+method|instx:Pt|none|none|1|def via(n) = method(n)
+method_other|instx:Pt|none|none|1|def via(o, n) = o.method(n)
+method_number|instx:Pt|instx:Pt|instx:Pt|1|def via(n) = 1.method(n)
+public_method|none|none|none|0|def via(n) = public_method(n)
+setter|none|none|instx:Pt|1|def via(n) = send(n, 1); def set(v) = instance_variable_set(:@p, v)
+remover|none|none|none|0|def via(n) = send(n, 1); def set = remove_instance_variable(:@p)
+TABLE
+fi
+
+# TYPE_FLOW, IVAR_SET, RUNTIME_READERS and METHOD_BUILTIN. The columns: the receiver of H#go's `@p.tag` (a variable a
+# parameter fills), of H#use's `pt.tag` (a call's result) and of Pt#twice's `o.tag` (a parameter of another class, none when
+# the program has no type flow).
+# - instance_variable_set of a literal name: that variable has no kind; of a computed name in self: no variable of self's
+#   classes has one (H, a subclass's method; not a class apart). Of a computed name in another receiver: no variable of
+#   the receiver's classes (Pt.new's: H keeps its kinds), or of any class when the receiver's class is not known (a
+#   parameter nothing gives, a class itself). Of a class variable's name, and remove_instance_variable: no type flow.
+# - attr_reader of names known at run time in a class's body or in a `def self.` of it: a call with no argument on that
+#   class's instances (and its subclasses' and superclasses') gives anything, and their variables may be nil (the reader
+#   may be the method an initialize calls); another class's calls keep their kinds. With a writer (attr_writer,
+#   attr_accessor) the variables of those classes have no kind either. An accessor made in a module, a `class <<` body,
+#   another object's method or on another receiver: no type flow.
+# - method(:[]=): type flow stays on; method(:each) turns it off.
+# - ALIAS_BY_NAME: an alias of a method of the program's leaves type flow on. An alias (or alias_method) of send, of another
+#   name the flow reads where it is spelled (instance_variable_set, instance_eval, define_method, method, new, require,
+#   alias_method), of such an alias, and an alias_method of computed names or on another receiver: no type flow. Nor with
+#   method(:send), public_method, instance_method, :send.to_proc and &:send.
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ type_flow_reflect == $MRBBC_LOWER_ONLY ]]; then
+  while IFS='|' read -r label want use flow via; do
+    cat > "$work/type_flow_reflect.rb" <<RUBY
+class Pt
+  def tag = 1
+  def twice(o) = o.tag
+end
+class H
+  def initialize(p)
+    @p = p
+    @q = Pt.new
+  end
+  def go = @p.tag
+  def other = @q.tag
+  def pt = @q
+  def use = pt.tag
+  $via
+end
+h = H.new(Pt.new)
+h.go + h.other + h.use + Pt.new.twice(Pt.new)
+RUBY
+    mrbc -o "$work/type_flow_reflect.rite" "$work/type_flow_reflect.rb" > /dev/null 2>&1
+    facts=$("$work/lower" --value="$VALUE" --report-facts "$work/type_flow_reflect.rite" 2> /dev/null)
+    got=$(echo "$facts" | sed -n 's/.*\/go pc .* tag recv //p')
+    got_use=$(echo "$facts" | sed -n 's/.*\/use pc .* tag recv //p')
+    got_flow=$(echo "$facts" | sed -n 's/.*\/twice pc .* tag recv //p')
+    if [ "$got|$got_use|$got_flow" != "$want|$use|$flow" ]; then
+      echo "FAIL type_flow_reflect $label: the receivers are '$got|$got_use|$got_flow' ('$want|$use|$flow' expected)"
+      fail=1
+    fi
+  done <<'TABLE'
+none|instx:Pt|instx:Pt|instx:Pt|def via = 1
+set_literal|none|instx:Pt|instx:Pt|def via(v) = instance_variable_set(:@p, v)
+set_literal_other|none|instx:Pt|instx:Pt|def via(o, v) = o.instance_variable_set(:@p, v)
+set_computed|none|none|instx:Pt|def via(n, v) = instance_variable_set(n, v)
+set_computed_block|none|none|instx:Pt|def via(h) = h.each { |n, v| instance_variable_set(n, v) }
+set_computed_other|none|none|instx:Pt|def via(o, n, v) = o.instance_variable_set(n, v)
+set_computed_known|instx:Pt|instx:Pt|instx:Pt|def via(n, v) = Pt.new.instance_variable_set(n, v)
+set_computed_known_own|none|none|instx:Pt|def via(n, v) = H.new(1).instance_variable_set(n, v)
+set_computed_class|none|none|instx:Pt|def via(n, v) = Pt.instance_variable_set(n, v)
+set_computed_module|instx:Pt|instx:Pt|instx:Pt|def via = 1; end; module M; def set(n, v) = instance_variable_set(n, v)
+set_apart|instx:Pt|instx:Pt|instx:Pt|def via = 1; end; class Q; def q(n, v) = instance_variable_set(n, v)
+set_sub|none|none|instx:Pt|def via = 1; end; class S < H; def q(n, v) = instance_variable_set(n, v)
+set_class_var|none|none|none|def via(v) = instance_variable_set(:@@p, v)
+remove|none|none|none|def via = remove_instance_variable(:@p)
+reader|none|none|instx:Pt|[:a].each { |n| attr_reader n }
+reader_sub|none|none|instx:Pt|def via = 1; end; class S < H; [:a].each { |n| attr_reader n }
+reader_apart|instx:Pt|instx:Pt|instx:Pt|def via = 1; end; class Q; [:a].each { |n| attr_reader n }
+writer|none|none|instx:Pt|[:a].each { |n| attr_writer n }
+accessor|none|none|instx:Pt|[:a].each { |n| attr_accessor n }
+reader_method|none|none|instx:Pt|def self.mk(n) = attr_reader(n)
+reader_method_block|none|none|instx:Pt|def self.mk(a) = a.each { |n| attr_reader n }
+writer_method|none|none|instx:Pt|def self.mk(n) = attr_accessor(n)
+writer_apart|instx:Pt|instx:Pt|instx:Pt|def via = 1; end; class Q; [:a].each { |n| attr_writer n }
+reader_obj_method|none|none|none|def via = 1; end; K = Class.new; def K.mk(n) = attr_reader(n); class Q
+reader_module_method|none|none|none|def via = 1; end; module M; def self.mk(n) = attr_reader(n)
+reader_instance_method|none|none|none|def mk(n) = self.class.attr_reader(n)
+reader_module|none|none|none|def via = 1; end; module M; [:a].each { |n| attr_reader n }
+reader_singleton|none|none|none|class << self; [:a].each { |n| attr_reader n }; end
+reader_other|none|none|none|def self.mk(k, n) = k.attr_reader(n)
+method_builtin|instx:Pt|instx:Pt|instx:Pt|def via(a) = a.method(:[]=)
+method_other_builtin|none|instx:Pt|none|def via(a) = a.method(:each)
+alias_plain|instx:Pt|instx:Pt|instx:Pt|alias other2 other
+alias_send|none|instx:Pt|none|alias snd send
+alias_under|none|instx:Pt|none|alias snd __send__
+alias_public|none|instx:Pt|none|alias_method :snd, :public_send
+alias_chain|none|instx:Pt|none|alias one send; alias two one
+alias_ivset|none|instx:Pt|none|alias set instance_variable_set
+alias_eval|none|instx:Pt|none|alias ev instance_eval
+alias_define|none|instx:Pt|none|class << self; alias dm define_method; end
+alias_method_of|none|instx:Pt|none|alias m method
+alias_new|none|instx:Pt|none|class << self; alias make new; end
+alias_require|none|instx:Pt|none|alias req require
+alias_computed|none|none|none|def self.mk(a, b) = alias_method(a, b)
+alias_computed_old|none|none|none|def self.mk(b) = alias_method(:snd, b)
+alias_other|none|none|none|def self.mk(k) = k.alias_method(:snd, :send)
+alias_alias|none|instx:Pt|none|alias am alias_method
+method_send|none|instx:Pt|none|def via = method(:send)
+public_method_send|none|instx:Pt|none|def via = public_method(:__send__)
+instance_method_send|none|instx:Pt|none|def via = H.instance_method(:send).bind(self)
+proc_send|none|instx:Pt|none|def via = :send.to_proc
+amp_send|none|instx:Pt|none|def via(a) = a.map(&:send)
+TABLE
+fi
 
 # --module-natives: a send on the constant module calls the host's entry, also where the escape plan watches an argument (seek's
 # parameters) and with a literal alias_method in the program; not when the program gives the module a method of the name.
@@ -2204,6 +2592,49 @@ RUBY
     :
   else
     echo "FAIL guard_table_compact: expected compact guard tables with hot row at index 0 (3 uses) and cold row at index 1 (1 use)"
+    fail=1
+  fi
+fi
+
+# PROVEN_ARM in guard-table mode: a non-accessor send whose receiver class is proven emits a direct call with no
+# mrbbc_find_and_call_guard or mrbbc_find_and_call_nb4 lookup (and no guard row).
+if [ "$VALUE" != 16 ] && { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ guard_table_proven == $MRBBC_LOWER_ONLY ]]; }; then
+  cat > "$work/guard_table_proven.rb" <<'RUBY'
+class GPBase
+  def compute(x)
+    x + 1
+  end
+end
+class GPSub < GPBase
+  def compute(x)
+    x + 2
+  end
+end
+class GPOther
+  def compute(x)
+    x + 3
+  end
+end
+def go
+  b = GPBase.new
+  s = GPSub.new
+  o = GPOther.new
+  b.compute(1) + s.compute(2) + o.compute(3)
+end
+go
+RUBY
+  mrbc -o "$work/guard_table_proven.rite" "$work/guard_table_proven.rb" > /dev/null 2>&1
+  if "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids --shared-dispatch \
+       "$work/guard_table_proven.rite" > "$work/guard_table_proven.ir" 2> /dev/null &&
+     awk '/^\(function "mrb_m[0-9]+"/ { body = ($0 ~ /"mrb_m[0-9]+"/) }
+          /^\(function "mrb_k[0-9]+"/ { body = 0 }
+          body && /call void &"mrb_m[0-9]+"/ { direct++ }
+          body && /call int &"mrbbc_find_and_call_guard"/ { guard++ }
+          body && /call int &"mrbbc_find_and_call_nb4?"/ { nb4++ }
+          END { exit !(direct >= 3 && guard == 0 && nb4 == 0) }' "$work/guard_table_proven.ir"; then
+    :
+  else
+    echo "FAIL guard_table_proven: expected proven sends in guard-table mode to emit direct calls without guard/nb4"
     fail=1
   fi
 fi

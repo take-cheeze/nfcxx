@@ -681,6 +681,10 @@ struct Shared {
   // an attr_* of an explicit receiver (a singleton class value's, `singleton_class.attr_accessor :x`, or a class's) defines a
   // run-time accessor on a class the lowering cannot name: any scope may have one
   bool dyn_any_scope = false;
+  // dyn_any_scope for another reason than an attr_* of self in a method: one of another receiver, by a computed send, a
+  // Struct's members known at run time, a program's own attr_* (RUNTIME_ACCESSORS refuses these)
+  bool dyn_other_scope = false;
+  std::set<const mrb::Irep *> dyn_attr_ireps;  // the bodies and blocks with an attr_* of names known at run time (dyn_attr_site)
   bool dyn_attr_send = false;  // a computed send may name attr_reader, attr_writer or attr_accessor (attr_send_site)
   std::set<std::string> shadow;
   std::map<const mrb::Irep *, int> block_ids;    // a block body -> its number (the function mrb_b<number>)
@@ -1088,7 +1092,7 @@ inline long reg_after(long &reg, long limit, long late) {
 }
 // ISA_INLINE: a test of a value's class, x.is_a?(C) or C === x, whose C is known (class_test). kind is the GC kind of the values of
 // a core C, kGcSmallInt for Integer, or kClassApart for a class of the program that no String, Array, Hash or Integer is of.
-constexpr int kGcHash = 3, kGcSmallInt = -1, kClassApart = 0;
+constexpr int kGcHash = 3, kGcSmallInt = -1, kGcSym = -2, kClassApart = 0;
 struct ClassTest {
   std::size_t pc = SIZE_MAX;  // the send, SIZE_MAX for none
   int kind = kClassApart;
@@ -1138,6 +1142,16 @@ struct Ctx {
   bool packed_tested = false;  // PACKED_DIRECT: this send's code has tried the packed member's bytes already
   // IVAR_DIRECT: the bool the body's guard set (ivar_direct_guard), and the class its family is of; empty for no guard
   std::string ivar_ok, ivar_cref;
+  std::string ivar_obj;  // the guard's object, or the runtime's poison object (ivar_direct_guard); empty: sites test ivar_ok
+  int fe_inlines = 0;  // the call sites that have a method's fast code as their own (fe_inline)
+  // FE_GATE: the budgets of the function's first call sites with fast code as one word, a bit a site, read once at the
+  // function's entry (fe_gate; fe_gate_ok: every bit set where the guard ivar_ok failed), and its cell
+  std::string fe_gate, fe_gate_ok, fe_gate_cell;
+  long ivar_need = 0;  // the slots the guard ivar_ok found self to have
+  // FAST_ENTRY at a call (fe_wrap, fe_inline): the labels the fast code's results go to, which the call's site places behind
+  // the call and its test for an unwinding (fe_place_done)
+  std::vector<std::string> fe_done;
+  bool fe_defer = false;  // (the site places them itself, behind its own test: emit_method_branches leaves them)
   bool heap = false;  // the frame is on the heap (mrbbc_gc_enter_heap, see root_frame): the closures it makes own it
   bool owns = false;  // the function's frame is on the heap: heap of the function itself, and the same in its regions, which run on its frame
   bool frame_in_gcf = false;  // the stack frame is in the slot "gcf", after the record (root_frame's mrbbc_method_enter_bind4)
@@ -1244,6 +1258,11 @@ struct Ctx {
   std::map<unsigned, std::string> spec_leave;
   std::set<unsigned> spec_boxed;
   IrText body;
+  // FRAME_DEAD: the instruction whose label was written last and where the body ended then, and the instructions that
+  // wrote nothing behind their label (their code is the next one's: a fused pair)
+  std::size_t dead_idx = SIZE_MAX;
+  std::streamoff dead_pos = -1;
+  std::set<std::size_t> dead_silent;
   std::vector<std::pair<std::string, std::size_t>> slots;
   // slots of the function that the collector does not read, by name and size (iter_inline's disp, pblk's block records)
   std::vector<std::pair<std::string, std::size_t>> raw_slots;
@@ -1420,12 +1439,13 @@ extern std::set<int> g_fe_open;
 extern std::set<int> g_fe_writes;
 extern std::map<int, unsigned> g_fe_args;
 extern std::string g_fe_text;
-extern bool g_fe_null;
 // the largest frame it unrolls (one store a register); a larger one calls mrbbc_method_enter_bind
 constexpr unsigned long kEnterInlineMax = 64;
 // MRBBC_SYMTAB_HEAD (mrbrt.h): the indexes a two-byte Thumb movs loads
 constexpr std::size_t kSymtabHead = 256;
 bool g_no_mul_inline = false;
+// --no-slow-rare: no (unlikely) before an operator's call of the runtime (SLOW_RARE)
+bool g_slow_rare = true;
 // LowerOptions::int_inline_in: the bodies whose operators test for small integers in place
 bool g_int_inline_all = true;
 std::set<const mrb::Irep *> g_int_inline;
@@ -1609,7 +1629,25 @@ struct TypeFlow {
   std::map<const mrb::Irep *, std::vector<int>> params;        // a method body -> its required parameters' kinds
   std::map<const mrb::Irep *, std::map<std::string, int>> kw;  // a method body -> its keyword parameters' kinds, as calls give them
   std::map<const mrb::Irep *, int> block_self;                 // a block of an instance method -> its self
-  std::set<const mrb::Irep *> init;                            // the initialize bodies and their blocks
+  std::set<const mrb::Irep *> init;                            // the initialize bodies, the methods they call on self, their blocks
+  // INIT_HELPERS: a body of init whose reads the walk followed -> the pcs of the GETIVs that may read nil (flow_assured)
+  std::map<const mrb::Irep *, std::set<std::size_t>> init_read;
+  // COMPUTED_SEND_GUARD: the computed sends (a body, the send's pc) the facts allow for, each with the names its name
+  // may be when every load of it is a literal ("" alone: any name), and the methods one of them may select
+  std::map<std::pair<const mrb::Irep *, std::size_t>, std::set<std::string>> send_sites;
+  std::set<int> sent;
+  // (the send_sites that are a `method` of a computed name: the Method takes arguments of any count)
+  std::set<std::pair<const mrb::Irep *, std::size_t>> method_sites;
+  // RUNTIME_READERS: the classes whose bodies define readers of names known at run time (flow_dyn_readers), and
+  // whether writers too (RUNTIME_WRITERS)
+  std::set<int> dyn_classes;
+  bool dyn_writers = false;
+  // IVAR_SET: the classes whose methods store an instance variable of a computed name in self (instance_variable_set)
+  std::set<int> ivar_any;
+  // (and the sites of one in another receiver, whose classes the fixpoint adds to ivar_any; ivar_all: a receiver of no
+  // known class, so no variable of any class has a kind)
+  std::set<std::pair<const mrb::Irep *, std::size_t>> ivar_sites;
+  bool ivar_all = false;
   std::map<int, int> ret;                                      // a method number -> its result's kind
   std::map<std::string, std::map<int, int>> writes;            // an ivar -> (class id -> what its methods store there)
   std::set<std::string> ivar_none;                             // the ivars that code without a known self stores
@@ -1652,6 +1690,7 @@ bool g_private_names = true;  // LowerOptions::private_names
 bool g_literal_respond_to = false;  // LowerOptions::literal_respond_to
 bool g_enumerable_mixin = true;     // LowerOptions::enumerable_mixin
 bool g_static_dyn_sends = false;  // static_dyn_computed and the static names table (the runtime's check)
+bool g_send_guard = false;       // LowerOptions::send_guard (COMPUTED_SEND_GUARD)
 std::map<std::string, int> g_cf_answer;           // m1 -> the ty_inst of its one class K
 std::map<int, std::set<std::string>> g_cf_chain;  // a ty_inst -> the crefs on K's chain, K first
 std::set<std::string> g_cf_classes;               // the crefs of the program's classes (not modules)
@@ -1966,6 +2005,19 @@ void store_tag(Ctx &c, const std::string &dst, int tag) {
   c.line("(store unsigned_char " + p + " (const unsigned_char " + num(tag) + "))");
 }
 
+// A comparison's truth r goes to dst, then to done. Where the next instruction is the jump on it (cmp, the branch's
+// register), each arm sets cmp to its constant and goes to done itself: the jump behind done then has one way from each.
+void cmp_give(Ctx &c, const std::string &r, const std::string &dst, const std::string &cmp, const std::string &done) {
+  c.line("(if " + r + " (then");
+  store_tag(c, dst, kTagTrue);
+  if (!cmp.empty()) c.line("(set " + cmp + " (const bool 1)) (goto " + done + ")");
+  c.line(") (else");
+  store_tag(c, dst, kTagFalse);
+  if (!cmp.empty()) c.line("(set " + cmp + " (const bool 0)) (goto " + done + ")");
+  c.line("))");
+  if (cmp.empty()) c.line("(goto " + done + ")");
+}
+
 // The stores of nil into the registers regs (live_clears), as statements to put in a (then ...) or on lines of their own.
 std::string nil_stores(Ctx &c, const std::vector<unsigned> &regs) {
   std::string s;
@@ -2047,6 +2099,19 @@ bool emit_closed(Ctx &c, Shared &sh, const ClosedRes &cr, std::uint32_t reg) {
     return true;
   }
   return false;
+}
+
+// SLOW_RARE: the slow path of an operator whose inline way was written from `from` of the body on is rarely run. The
+// statement starts a block of its own, which the code generator takes for cold: it is placed behind the function's other
+// blocks, and a store to a register of the frame that only its call reads is made there (FRAME_DEAD). Only behind a test
+// (an inline way always ends in a jump past the call, so the call is one arm of a test then): a call that every way
+// runs would make the code before it cold as well. == and != are left as they are: Strings, Symbols and nil are
+// compared as often as Integers, and their call is no rare way. The statement changes no value and no order of the
+// program's effects.
+void slow_rare(Ctx &c, int op, std::size_t from) {
+  if (!g_slow_rare || !word_layout() || op == kOpEq || op == kOpNeq) return;
+  if (c.body.text().find("(if ", from) == std::string::npos) return;
+  c.line("(unlikely)");
 }
 
 // The slow path: the runtime does the whole operation.
@@ -2147,13 +2212,7 @@ bool emit_word_op(Ctx &c, int op, const std::string &dst, const std::string &lhs
     const char *cop = (op == kOpLt || op == kOpGt) ? "lt.s" : "le.s";
     std::string r = c.fresh();
     c.line("(let " + r + " bool (" + cop + " " + w + " " + (swap ? y : va) + " " + (swap ? va : y) + "))");
-    c.line("(if " + r + " (then");
-    store_tag(c, dst, kTagTrue);
-    c.line(") (else");
-    store_tag(c, dst, kTagFalse);
-    c.line("))");
-    if (!cmp.empty()) c.line("(set " + cmp + " " + r + ")");
-    c.line("(goto " + done + ")");
+    cmp_give(c, r, dst, cmp, done);
     if (!open) return true;
   }
   if (open) c.line("))");
@@ -2563,9 +2622,13 @@ void emit_str_setbyte(Ctx &c, const std::string &dst, const std::string &recv, c
 // is a memcpy), on a little-endian target; `--big-endian` reads the bytes one by one, as the 2 of a short one always are. An
 // Integer that the layout does not hold inline (a 64-bit one past the small range, an unsigned one past 2^63) is the calls'
 // to make, as every other case and every error is.
-void emit_str_word(Ctx &c, const std::string &dst, const std::string &recv, const std::string &at, const std::string &n, int size,
-                   bool sign, const std::string &jump) {
-  int opened = 0;
+// WORD_LOADS: the same for the words of `recv.byteslice(at, n).unpack(format)`, one after the other from `at`, each into its
+// own register: words[k] is a word's size in bytes, plus 0x100 for a signed one, and n is their sum. Every test comes before
+// the first store (a register of dsts may be the one that `at` was read from), and `before` between the tests and the stores.
+void emit_str_words(Ctx &c, const std::vector<std::string> &dsts, const std::string &recv, const std::string &at,
+                    const std::string &n, const std::vector<int> &words, const std::string &before, const std::string &jump) {
+  int opened = 0, total = 0;
+  for (int word : words) total += word & 0xff;
   const std::string it = ary_ity(), p = open_if_kind(c, recv, kGcStr, kTagStr, opened);
   auto k = [&](long long v) { return "(const " + it + " " + num(v) + ")"; };
   auto test = [&](const std::string &cond) {
@@ -2581,65 +2644,85 @@ void emit_str_word(Ctx &c, const std::string &dst, const std::string &recv, cons
   c.line("(let " + sub + " unsigned_char (load unsigned_char " + sp + "))");
   test("(eq unsigned_char " + sub + " (const unsigned_char 0))");
   const std::string count = open_if_index(c, n, opened);
-  test("(eq " + it + " " + count + " " + k(size) + ")");
+  test("(eq " + it + " " + count + " " + k(total) + ")");
   const std::string i = open_if_index(c, at, opened);
-  // 0 <= at <= len - size
+  // 0 <= at <= len - total
   const std::string lp = c.fresh(), len = c.fresh(), room = c.fresh();
   c.line("(let " + lp + " (ptr " + it + ") (offset " + p + " 0))");
   c.line("(let " + len + " " + it + " (load " + it + " " + lp + "))");
-  c.line("(let " + room + " " + it + " (wsub " + it + " " + len + " " + k(size) + "))");
+  c.line("(let " + room + " " + it + " (wsub " + it + " " + len + " " + k(total) + "))");
   test("(le.s " + it + " " + k(0) + " " + room + ")");
   test("(le.u " + it + " " + i + " " + room + ")");
-  const std::string bpp = c.fresh(), bytes = c.fresh(), e = c.fresh();
+  const std::string bpp = c.fresh(), bytes = c.fresh(), e0 = c.fresh();
   c.line("(let " + bpp + " (ptr (ptr unsigned_char)) (offset " + p + " " + num(2 * g_pointer_bytes) + "))");
   c.line("(let " + bytes + " (ptr unsigned_char) (load (ptr unsigned_char) " + bpp + "))");
-  c.line("(let " + e + " (ptr unsigned_char) (offset " + bytes + " " + i + "))");
-  std::string v;
-  const bool whole = size > 2 && !g_big_endian;
-  if (whole) {
-    const std::string wt = size == 8 ? it : "int", wp = c.fresh(), w = c.fresh();
-    c.line("(let " + wp + " (ptr " + wt + ") (offset " + e + " 0))");
-    c.line("(let " + w + " " + wt + " (load " + wt + " " + wp + "))");
-    v = w;
-    if (size == 4) {  // (widened with its sign, which goes: the unsigned word, as the bytes give it)
-      const std::string wide = c.fresh(), low = c.fresh();
-      c.line("(let " + wide + " " + it + " (iconv " + it + " " + w + "))");
-      c.line("(let " + low + " " + it + " (and " + it + " " + wide + " " + k(0xffffffffLL) + "))");
-      v = low;
+  c.line("(let " + e0 + " (ptr unsigned_char) (offset " + bytes + " " + i + "))");
+  std::vector<std::string> values;
+  int from = 0;
+  for (int word : words) {
+    const int size = word & 0xff;
+    const bool sign = (word & 0x100) != 0;
+    std::string e = e0;
+    if (from != 0) {
+      e = c.fresh();
+      c.line("(let " + e + " (ptr unsigned_char) (offset " + e0 + " " + num(from) + "))");
     }
-  }
-  for (int b = 0; !whole && b < size; ++b) {
-    const std::string bp = c.fresh(), byte = c.fresh(), w = c.fresh();
-    c.line("(let " + bp + " (ptr unsigned_char) (offset " + e + " " + num(b) + "))");
-    c.line("(let " + byte + " unsigned_char (load unsigned_char " + bp + "))");
-    c.line("(let " + w + " " + it + " (iconv " + it + " " + byte + "))");
-    if (b == 0) {
+    from += size;
+    std::string v;
+    const bool whole = size > 2 && !g_big_endian;
+    if (whole) {
+      const std::string wt = size == 8 ? it : "int", wp = c.fresh(), w = c.fresh();
+      c.line("(let " + wp + " (ptr " + wt + ") (offset " + e + " 0))");
+      c.line("(let " + w + " " + wt + " (load " + wt + " " + wp + "))");
       v = w;
-      continue;
+      if (size == 4) {  // (widened with its sign, which goes: the unsigned word, as the bytes give it)
+        const std::string wide = c.fresh(), low = c.fresh();
+        c.line("(let " + wide + " " + it + " (iconv " + it + " " + w + "))");
+        c.line("(let " + low + " " + it + " (and " + it + " " + wide + " " + k(0xffffffffLL) + "))");
+        v = low;
+      }
     }
-    const std::string sh = c.fresh(), acc = c.fresh();
-    c.line("(let " + sh + " " + it + " (wshl " + it + " " + w + " " + k(8 * b) + "))");
-    c.line("(let " + acc + " " + it + " (or " + it + " " + v + " " + sh + "))");
-    v = acc;
-  }
-  if (size == 8) {
-    if (!sign) test("(le.s " + it + " " + k(0) + " " + v + ")");
-    if (word_layout()) {
-      const std::string up = c.fresh();
-      c.line("(let " + up + " " + it + " (wadd " + it + " " + v + " " + k(small_max() + 1) + "))");
-      test("(le.u " + it + " " + up + " " + k(2 * small_max() + 1) + ")");
+    for (int b = 0; !whole && b < size; ++b) {
+      const std::string bp = c.fresh(), byte = c.fresh(), w = c.fresh();
+      c.line("(let " + bp + " (ptr unsigned_char) (offset " + e + " " + num(b) + "))");
+      c.line("(let " + byte + " unsigned_char (load unsigned_char " + bp + "))");
+      c.line("(let " + w + " " + it + " (iconv " + it + " " + byte + "))");
+      if (b == 0) {
+        v = w;
+        continue;
+      }
+      const std::string sh = c.fresh(), acc = c.fresh();
+      c.line("(let " + sh + " " + it + " (wshl " + it + " " + w + " " + k(8 * b) + "))");
+      c.line("(let " + acc + " " + it + " (or " + it + " " + v + " " + sh + "))");
+      v = acc;
     }
-  } else if (sign) {
-    // (the sign bit's weight taken twice off: x ^ m - m)
-    const std::string x = c.fresh(), r = c.fresh();
-    c.line("(let " + x + " " + it + " (xor " + it + " " + v + " " + k(1LL << (8 * size - 1)) + "))");
-    c.line("(let " + r + " " + it + " (wsub " + it + " " + x + " " + k(1LL << (8 * size - 1)) + "))");
-    v = r;
+    if (size == 8) {
+      if (!sign) test("(le.s " + it + " " + k(0) + " " + v + ")");
+      if (word_layout()) {
+        const std::string up = c.fresh();
+        c.line("(let " + up + " " + it + " (wadd " + it + " " + v + " " + k(small_max() + 1) + "))");
+        test("(le.u " + it + " " + up + " " + k(2 * small_max() + 1) + ")");
+      }
+    } else if (sign) {
+      // (the sign bit's weight taken twice off: x ^ m - m)
+      const std::string x = c.fresh(), r = c.fresh();
+      c.line("(let " + x + " " + it + " (xor " + it + " " + v + " " + k(1LL << (8 * size - 1)) + "))");
+      c.line("(let " + r + " " + it + " (wsub " + it + " " + x + " " + k(1LL << (8 * size - 1)) + "))");
+      v = r;
+    }
+    values.push_back(v);
   }
-  if (word_layout()) store_small(c, dst, v);
-  else store_int(c, dst, v);
+  if (const std::size_t end = before.find_last_not_of(" \n"); end != std::string::npos) c.line(before.substr(0, end + 1));
+  for (std::size_t w = 0; w < words.size(); ++w) {
+    if (word_layout()) store_small(c, dsts[w], values[w]);
+    else store_int(c, dsts[w], values[w]);
+  }
   c.line(jump);
   close_ifs(c, opened);
+}
+void emit_str_word(Ctx &c, const std::string &dst, const std::string &recv, const std::string &at, const std::string &n, int size,
+                   bool sign, const std::string &jump) {
+  emit_str_words(c, {dst}, recv, at, n, {size | (sign ? 0x100 : 0)}, std::string(), jump);
 }
 
 // The int register of mrbbc_chr_at(recv, idx) (idx empty: 0), or with enc of mrbbc_chr_enc_at: the byte of a String of no
@@ -2699,7 +2782,8 @@ void emit_ary_size(Ctx &c, const std::string &dst, const std::string &recv, cons
 
 // ISA_INLINE: the answer of a class test (class_test) at R[a], x.is_a?(C) or C === x, to R[a], then a jump to `done`, when x
 // is a value that the kind byte or the word decides. An Array, a String or a Hash (an instance of a program subclass has the kind
-// too) is of a core C when its kind is C's, and a small Integer is of Integer alone. Any other value falls through to the
+// too) is of a core C when its kind is C's, a small Integer is of Integer alone and a Symbol of Symbol alone (the s-expression
+// code's `x.is_a?(Integer)` of a Symbol or an Integer, which was a call for every Symbol). Any other value falls through to the
 // caller's runtime call (an instance may be a BasicObject, which has no is_a?).
 constexpr int kGcClo = 10;
 constexpr int kGcObjKind = 5;  // (GC_OBJ: a program object)
@@ -2744,6 +2828,14 @@ void emit_class_test(Ctx &c, const ClassTest &t, unsigned a, const std::string &
   const std::string small = word_is_int(c, w);
   c.line("(if " + small + " (then");
   store_tag(c, dst, t.kind == kGcSmallInt ? kTagTrue : kTagFalse);
+  c.line("(goto " + done + ")");
+  c.line("))");
+  // a Symbol's word, (index << 2) | 2: of Symbol alone (the class has no instance of another form and no subclass's)
+  const std::string sm = c.fresh(), sym = c.fresh();
+  c.line("(let " + sm + " " + wt + " (and " + wt + " " + w + " " + wconst(3) + "))");
+  c.line("(let " + sym + " bool (eq " + wt + " " + sm + " " + wconst(2) + "))");
+  c.line("(if " + sym + " (then");
+  store_tag(c, dst, t.kind == kGcSym ? kTagTrue : kTagFalse);
   c.line("(goto " + done + ")");
   c.line("))");
 }
@@ -2977,6 +3069,7 @@ void emit_int_op(Ctx &c, int op, const std::string &dst, const std::string &lhs,
     rhs_addr = imm_slot;
   }
   bool slot_made = false;
+  const std::size_t from = c.body.size();
   // the immediate as a value, in its slot, for the slow path
   auto imm_value = [&] {
     if (imm_slot.empty()) return;
@@ -2998,6 +3091,7 @@ void emit_int_op(Ctx &c, int op, const std::string &dst, const std::string &lhs,
         !c.ints_done && (int_inline_here(c) || (A == kTySmall && B == kTySmall)))
       always = emit_word_op(c, op, dst, lhs, rhs_reg, imm, done, cmp);
     if (!always) always = emit_flt_op(c, op, dst, lhs, is_imm ? std::string() : rhs_reg, imm, done, cmp);
+    if (!always) slow_rare(c, op, from);
     if (!always) slow();
     if (!always && !c.ver_exit.empty()) c.line(c.ver_exit);
     c.line("(label " + done + ")");
@@ -3068,6 +3162,107 @@ void emit_int_op(Ctx &c, int op, const std::string &dst, const std::string &lhs,
   c.line("))");
 }
 
+bool ary_operand_core(Shared &sh, const std::string &name);
+
+// STR_EQ_INLINE: fast path for String#== and String#!= of two Strings in a word layout when closed-world analysis proves
+// String#== (and String#!= for !=) is the core's own (ary_operand_core). For a plain String receiver (!MStr.sub):
+// pointer equality (va == vb) is always true; length mismatch, first-byte mismatch or last-byte mismatch is always false;
+// empty, 1-byte and 2-byte matches are always true. Longer strings whose first and last bytes match fall through to
+// mrbbc_binop.
+void emit_str_eq_fast(Ctx &c, int op, const std::string &dst, const std::string &lhs, const std::string &rhs,
+                      std::string va, std::string vb, const std::string &done, const std::string &cmp) {
+  const std::string w = wty();
+  if (va.empty()) va = load_word(c, lhs);
+  if (vb.empty()) vb = load_word(c, rhs);
+  auto give_bool = [&](bool eq) {
+    const bool res = op == kOpEq ? eq : !eq;
+    store_tag(c, dst, res ? kTagTrue : kTagFalse);
+    if (!cmp.empty()) c.line("(set " + cmp + " (const bool " + num(res ? 1 : 0) + "))");
+    c.line("(goto " + done + ")");
+  };
+  const std::string orab = c.fresh(), m = c.fresh(), al = c.fresh(), nza = c.fresh();
+  c.line("(let " + orab + " " + w + " (or " + w + " " + va + " " + vb + "))");
+  c.line("(let " + m + " " + w + " (and " + w + " " + orab + " " + wconst(7) + "))");
+  c.line("(let " + al + " bool (eq " + w + " " + m + " " + wconst(0) + "))");
+  c.line("(if " + al + " (then");
+  c.line("(let " + nza + " bool (ne " + w + " " + va + " " + wconst(0) + "))");
+  c.line("(if " + nza + " (then");
+  const std::string ppa = c.fresh(), pa = c.fresh(), kpa = c.fresh(), ka = c.fresh(), isa = c.fresh();
+  c.line("(let " + ppa + " (ptr (ptr unsigned_char)) (offset " + lhs + " 0))");
+  c.line("(let " + pa + " (ptr unsigned_char) (load (ptr unsigned_char) " + ppa + "))");
+  c.line("(let " + kpa + " (ptr unsigned_char) (offset " + pa + " -" + std::to_string(kKindBeforeObject) + "))");
+  c.line("(let " + ka + " unsigned_char (load unsigned_char " + kpa + "))");
+  c.line("(let " + isa + " bool (eq unsigned_char " + ka + " (const unsigned_char " + num(kGcStr) + ")))");
+  c.line("(if " + isa + " (then");
+  const std::string spa = c.fresh(), suba = c.fresh(), plain = c.fresh();
+  c.line("(let " + spa + " (ptr unsigned_char) (offset " + pa + " " + num(3 * g_pointer_bytes + 1) + "))");
+  c.line("(let " + suba + " unsigned_char (load unsigned_char " + spa + "))");
+  c.line("(let " + plain + " bool (eq unsigned_char " + suba + " (const unsigned_char 0)))");
+  c.line("(if " + plain + " (then");
+  const std::string same = c.fresh();
+  c.line("(let " + same + " bool (eq " + w + " " + va + " " + vb + "))");
+  c.line("(if " + same + " (then");
+  give_bool(true);
+  c.line("))");
+  const std::string nzb = c.fresh();
+  c.line("(let " + nzb + " bool (ne " + w + " " + vb + " " + wconst(0) + "))");
+  c.line("(if " + nzb + " (then");
+  const std::string ppb = c.fresh(), pb = c.fresh(), kpb = c.fresh(), kb = c.fresh(), isb = c.fresh();
+  c.line("(let " + ppb + " (ptr (ptr unsigned_char)) (offset " + rhs + " 0))");
+  c.line("(let " + pb + " (ptr unsigned_char) (load (ptr unsigned_char) " + ppb + "))");
+  c.line("(let " + kpb + " (ptr unsigned_char) (offset " + pb + " -" + std::to_string(kKindBeforeObject) + "))");
+  c.line("(let " + kb + " unsigned_char (load unsigned_char " + kpb + "))");
+  c.line("(let " + isb + " bool (eq unsigned_char " + kb + " (const unsigned_char " + num(kGcStr) + ")))");
+  c.line("(if " + isb + " (then");
+  const std::string lpa = c.fresh(), la = c.fresh(), lpb = c.fresh(), lb = c.fresh(), lneq = c.fresh();
+  c.line("(let " + lpa + " (ptr " + w + ") (offset " + pa + " 0))");
+  c.line("(let " + la + " " + w + " (load " + w + " " + lpa + "))");
+  c.line("(let " + lpb + " (ptr " + w + ") (offset " + pb + " 0))");
+  c.line("(let " + lb + " " + w + " (load " + w + " " + lpb + "))");
+  c.line("(let " + lneq + " bool (ne " + w + " " + la + " " + lb + "))");
+  c.line("(if " + lneq + " (then");
+  give_bool(false);
+  c.line("))");
+  const std::string lzero = c.fresh();
+  c.line("(let " + lzero + " bool (eq " + w + " " + la + " " + wconst(0) + "))");
+  c.line("(if " + lzero + " (then");
+  give_bool(true);
+  c.line("))");
+  const std::string dpa = c.fresh(), da = c.fresh(), dpb = c.fresh(), db = c.fresh();
+  c.line("(let " + dpa + " (ptr (ptr unsigned_char)) (offset " + pa + " " + num(2 * g_pointer_bytes) + "))");
+  c.line("(let " + da + " (ptr unsigned_char) (load (ptr unsigned_char) " + dpa + "))");
+  c.line("(let " + dpb + " (ptr (ptr unsigned_char)) (offset " + pb + " " + num(2 * g_pointer_bytes) + "))");
+  c.line("(let " + db + " (ptr unsigned_char) (load (ptr unsigned_char) " + dpb + "))");
+  const std::string b0a = c.fresh(), b0b = c.fresh(), b0neq = c.fresh();
+  c.line("(let " + b0a + " unsigned_char (load unsigned_char " + da + "))");
+  c.line("(let " + b0b + " unsigned_char (load unsigned_char " + db + "))");
+  c.line("(let " + b0neq + " bool (ne unsigned_char " + b0a + " " + b0b + "))");
+  c.line("(if " + b0neq + " (then");
+  give_bool(false);
+  c.line("))");
+  const std::string lone = c.fresh();
+  c.line("(let " + lone + " bool (eq " + w + " " + la + " " + wconst(1) + "))");
+  c.line("(if " + lone + " (then");
+  give_bool(true);
+  c.line("))");
+  const std::string last = c.fresh(), epa = c.fresh(), epb = c.fresh(), bla = c.fresh(), blb = c.fresh(), blneq = c.fresh();
+  c.line("(let " + last + " " + w + " (wsub " + w + " " + la + " " + wconst(1) + "))");
+  c.line("(let " + epa + " (ptr unsigned_char) (offset " + da + " " + last + "))");
+  c.line("(let " + epb + " (ptr unsigned_char) (offset " + db + " " + last + "))");
+  c.line("(let " + bla + " unsigned_char (load unsigned_char " + epa + "))");
+  c.line("(let " + blb + " unsigned_char (load unsigned_char " + epb + "))");
+  c.line("(let " + blneq + " bool (ne unsigned_char " + bla + " " + blb + "))");
+  c.line("(if " + blneq + " (then");
+  give_bool(false);
+  c.line("))");
+  const std::string ltwo = c.fresh();
+  c.line("(let " + ltwo + " bool (eq " + w + " " + la + " " + wconst(2) + "))");
+  c.line("(if " + ltwo + " (then");
+  give_bool(true);
+  c.line("))");
+  close_ifs(c, 6);
+}
+
 // R[a] = R[a] OP R[b]. + - * and the four comparisons have the integer fast path of emit_int_op; the others always call
 // the runtime (EQ and NEQ are identity or content equality there, DIV floors and raises ZeroDivisionError).
 // A binary operator of two registers, with the integer fast paths: emit_int_op's (+ - * and the orderings) and, in a word
@@ -3095,15 +3290,16 @@ void emit_binop_fast(Ctx &c, int op, const std::string &dst, const std::string &
   const std::string w = wty();
   const bool k = known != nullptr;
   const std::string done = done_label(c);
+  const std::size_t from = c.body.size();
   // the type facts: an operand proved a Float leaves out the integer path, one proved a small integer its test; with both
   // proved, ==, !=, &, | and ^ always take the inline path (`always`: no slow path)
   const bool test_a = c.ty_a != kTySmall, test_b = !k && c.ty_b != kTySmall;
   const bool open = test_a || test_b;
   bool always = false;
+  std::string va, vb;
   if (c.ty_a != kTyFlt && (k || c.ty_b != kTyFlt) && !c.ints_done && (!open || int_inline_here(c))) {
-    const std::string va = load_word(c, lhs);
-    const std::string vb =
-        k ? wconst(static_cast<long long>(static_cast<unsigned long long>(*known) << 1) | 1) : load_word(c, rhs);
+    va = load_word(c, lhs);
+    vb = k ? wconst(static_cast<long long>(static_cast<unsigned long long>(*known) << 1) | 1) : load_word(c, rhs);
     // one test for the operands not proved small integers: the low bit of va & vb (of va alone for a known constant)
     std::string both = test_a ? va : vb;
     if (test_a && test_b) {
@@ -3115,13 +3311,7 @@ void emit_binop_fast(Ctx &c, int op, const std::string &dst, const std::string &
     if (op == kOpEq || op == kOpNeq) {
       std::string r = c.fresh();
       c.line("(let " + r + " bool (" + (op == kOpEq ? "eq " : "ne ") + w + " " + va + " " + vb + "))");
-      c.line("(if " + r + " (then");
-      store_tag(c, dst, kTagTrue);
-      c.line(") (else");
-      store_tag(c, dst, kTagFalse);
-      c.line("))");
-      if (!cmp.empty()) c.line("(set " + cmp + " " + r + ")");
-      c.line("(goto " + done + ")");
+      cmp_give(c, r, dst, cmp, done);
     } else if (op == kOpDiv || op == kOpMod) {
       // Integer#/ and #% floor (mruby's): the truncating quotient and remainder, moved down when the remainder's sign is
       // not the divisor's. A divisor of 0 (ZeroDivisionError) or -1 (the quotient of the smallest integer leaves the
@@ -3173,11 +3363,18 @@ void emit_binop_fast(Ctx &c, int op, const std::string &dst, const std::string &
     }
     if (open) c.line("))");
   }
+  if (!always && (op == kOpEq || op == kOpNeq) && !k && !g_compact && !g_rc_counts &&
+      g_value_bytes == g_pointer_bytes && c.ty_a != kTySmall && c.ty_b != kTySmall &&
+      c.ty_a != kTyFlt && c.ty_b != kTyFlt &&
+      ary_operand_core(c.sh, "==") && (op == kOpEq || ary_operand_core(c.sh, "!="))) {
+    emit_str_eq_fast(c, op, dst, lhs, rhs, va, vb, done, cmp);
+  }
   if (op == kOpDiv && !always) {
     if (k) always = emit_flt_op(c, op, dst, lhs, std::string(), *known, done, cmp);
     else always = emit_flt_op(c, op, dst, lhs, rhs, 0, done, cmp);
   }
   if (!always) {
+    slow_rare(c, op, from);
     call_binop(c, op, dst, lhs, rhs);
     set_cmp_from(c, cmp, dst);
   }
@@ -5981,7 +6178,7 @@ bool own_attr_call(const Shared &sh) {
 void own_attr_prepare(Shared &sh) {
   if (!own_attr_call(sh)) return;
   sh.acc_owners.clear();
-  sh.dyn_any_scope = true;
+  sh.dyn_any_scope = sh.dyn_other_scope = true;
   for (int *id : {&sh.dyn_reader, &sh.dyn_writer}) {
     if (*id >= 0) continue;
     *id = next_method_id(sh);
@@ -7100,6 +7297,8 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_rc_counts = options.rc_counts;
   g_rc_heap = options.rc_counts || options.rc_heap_counts;
   g_live_roots = options.live_roots;
+  g_frame_dead = options.frame_dead;
+  g_slow_rare = options.slow_rare;
   g_ver_loops = options.ver_loops;
   g_ver_regions = options.ver_regions;
   g_shared_dispatch = options.shared_dispatch;
@@ -7114,8 +7313,8 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_fe_writes.clear();
   g_fe_args.clear();
   g_fe_text.clear();
-  g_fe_null = false;
   g_static_dyn_sends = options.static_dynamic_sends;
+  g_send_guard = options.send_guard;
   g_literal_respond_to = options.literal_respond_to;
   g_enumerable_mixin = options.enumerable_mixin;
   g_private_names = options.private_names;
@@ -7289,8 +7488,8 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   g_fe_writes.clear();
   g_fe_args.clear();
   g_fe_text.clear();
-  g_fe_null = false;
   g_static_dyn_sends = options.static_dynamic_sends;
+  g_send_guard = options.send_guard;
   g_literal_respond_to = options.literal_respond_to;
   g_enumerable_mixin = options.enumerable_mixin;
   g_private_names = options.private_names;
@@ -7717,6 +7916,29 @@ void static_names_table(Shared &sh) {
   const std::string symtab_init = "  (eval (call void &\"mrbbc_symtab_init";
   if (text.compare(body, symtab_init.size(), symtab_init) == 0) body = text.find('\n', body) + 1;
   text.insert(body, "  (eval (call void &\"mrbbc_static_names_init\" @\"mrbbc_static_names\" (const long " + std::to_string(n) + ")))\n");
+}
+
+// COMPUTED_SEND_GUARD: the names a computed send may not select (flow_guard_names), for the runtime's lookups of a computed
+// name (mrbbc_send_guard_init, called in mrb_irep_0 as mrbbc_static_names_init is): two texts of names, each between
+// spaces: the strict names, and the ones refused when the receiver has no method of the program's of the name.
+std::vector<std::string> flow_guard_names(bool strict);
+void send_guard_table(Shared &sh) {
+  std::string call = "  (eval (call void &\"mrbbc_send_guard_init\"";
+  for (const bool strict : {true, false}) {
+    const std::string global = strict ? "mrbbc_send_guard_strict" : "mrbbc_send_guard_own";
+    std::string text = " ";
+    for (const std::string &name : flow_guard_names(strict)) text += name + " ";
+    add_data(sh, global, text);
+    call += " @\"" + global + "\"";
+  }
+  std::string &text = sh.functions;
+  std::size_t body = text.find("(function \"mrb_irep_0\" ");
+  if (body == std::string::npos) throw std::runtime_error("send guard: the module has no mrb_irep_0");
+  body = text.find('\n', body) + 1;
+  while (text.compare(body, 8, "  (slot ") == 0) body = text.find('\n', body) + 1;
+  const std::string symtab_init = "  (eval (call void &\"mrbbc_symtab_init";
+  if (text.compare(body, symtab_init.size(), symtab_init) == 0) body = text.find('\n', body) + 1;
+  text.insert(body, call + "))\n");
 }
 
 // A closed-world program says its constants are final, first thing (mrbbc_consts_final in mrbrt.c; --no-const-final leaves it
@@ -8403,6 +8625,8 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_rc_counts = options.rc_counts;
   g_rc_heap = options.rc_counts || options.rc_heap_counts;
   g_live_roots = options.live_roots;
+  g_frame_dead = options.frame_dead;
+  g_slow_rare = options.slow_rare;
   g_ver_loops = options.ver_loops;
   g_ver_regions = options.ver_regions;
   g_shared_dispatch = options.shared_dispatch;
@@ -8417,8 +8641,8 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_fe_writes.clear();
   g_fe_args.clear();
   g_fe_text.clear();
-  g_fe_null = false;
   g_static_dyn_sends = options.static_dynamic_sends;
+  g_send_guard = options.send_guard;
   g_literal_respond_to = options.literal_respond_to;
   g_enumerable_mixin = options.enumerable_mixin;
   g_private_names = options.private_names;
@@ -8858,8 +9082,10 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   }
   // (static names first: the def names it adds become ROM symbols too; number_sym_ids's call still goes first in mrb_irep_0)
   // only mrbbc_find_dyn reads mrbbc_static_names (static_dyn_check in mrbrt.c)
-  if (g_static_dyn_sends && !g_no_sym_names && sh.functions.find("&\"mrbbc_find_dyn\"") != std::string::npos)
+  if (g_static_dyn_sends && !g_no_sym_names && sh.functions.find("&\"mrbbc_find_dyn") != std::string::npos)
     static_names_table(sh);
+  // (the facts of a program with computed sends rely on the runtime's refusals: flow_refusal)
+  if (g_flow.on && !g_flow.send_sites.empty()) send_guard_table(sh);
   if (!options.module_mode && !options.no_const_final && sh.functions.find("&\"mrbbc_end_boot\"") == std::string::npos)
     consts_final_call(sh);
   if (sh.static_mixins) forbid_dynamic_mixins(sh);

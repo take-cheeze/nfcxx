@@ -368,6 +368,10 @@ int main(int argc, char** argv) {
       options.rc_heap_counts = true;
     } else if (arg == "--no-live-roots") {
       options.live_roots = false;
+    } else if (arg == "--no-frame-dead") {
+      options.frame_dead = false;
+    } else if (arg == "--no-slow-rare") {
+      options.slow_rare = false;
     } else if (arg == "--no-jump-thread") {
       options.jump_thread = false;
     } else if (arg == "--no-kw-rebuild-elide") {
@@ -438,6 +442,8 @@ int main(int argc, char** argv) {
       options.type_flow = false;
     } else if (arg == "--no-static-dynamic-sends") {
       options.static_dynamic_sends = false;
+    } else if (arg == "--no-send-guard") {
+      options.send_guard = false;
     } else if (arg == "--static-mixins") {
       options.static_mixins = true;  // (the default; kept so existing command lines still work)
     } else if (arg == "--no-static-mixins") {
@@ -668,7 +674,7 @@ int main(int argc, char** argv) {
   if (!dump_layer.empty() && !usage)
     return dump_gem_layer(dump_layer);
   if (usage || path == nullptr) {
-    std::fprintf(stderr, "usage: %s [--value=8|4|16] [--pointer=8|4] [--no-ic] [--literal-respond-to] [--no-private-names] [--no-static-const] [--static-const-only=FILE] [--static-const-list=FILE] [--static-const-report] [--call-error-bytes=N] [--no-live-roots] [--no-jump-thread] [--no-kw-rebuild-elide] [--no-cmp-direct] [--no-ver-loops] [--no-ver-regions] [--shared-dispatch] [--flat-dispatch] [--no-direct-static-sends] [--no-closed-consts] [--no-recv-guards] [--no-static-mixins] [--recv-guards-in=FILE] [--int-inline-in=FILE] [--no-flt-inline] [--no-enter-inline] [--no-send-ic-inline] [--no-inline-calls] [--no-def-rom] [--no-const-rom] [--no-const-final] [--no-um-plain] [--attr-link=FILE] [--attr-link-count] [--no-rt-direct] [--no-frame-reuse] [--no-blk-rec-dyn] [--no-blk-rec-wide] [--no-kw-rec] [--thread-state] [--no-mul-inline] [--compact|--no-compact] [--big-endian] [--ivar-slot-hints] [--no-ivar-direct] [--no-isa-inline] [--no-core-consts] [--no-core-first] [--no-case-guard] [--no-top-direct] [--no-accessor-slot-hints] [--def-rows3] [--sym-ids|--strip-symtab|--sym-names|--no-sym-names|--no-symtab] [--world-enter] [--export-i64=NAME ...] [--native-method=NAME ...] [--native-methods=FILE] [--module-natives=FILE] [--native-owners=FILE] [--native-names=FILE] [--no-type-flow] [--no-array-elems] [--type-flow-in=SCOPE ...] [--type-flow-apart=SCOPE ...] [--typed-natives=FILE] [--untyped-natives=FILE] [--module=METHOD_BASE,BLOCK_BASE] [--prune-uncalled[=strict]|--no-prune-uncalled] [--entry-point=OWNER#METHOD[/ARGC] ...] [--keep-name=NAME ...] [--keep-names=FILE] [--gems=GEM,...] [--without-gem=GEM ...] [--without-unused-gems] [--trace-reflection] [--report-all|--report-owners] [--world-methods=FILE] program.rite\n"
+    std::fprintf(stderr, "usage: %s [--value=8|4|16] [--pointer=8|4] [--no-ic] [--literal-respond-to] [--no-private-names] [--no-static-const] [--static-const-only=FILE] [--static-const-list=FILE] [--static-const-report] [--call-error-bytes=N] [--no-live-roots] [--no-jump-thread] [--no-kw-rebuild-elide] [--no-cmp-direct] [--no-ver-loops] [--no-ver-regions] [--shared-dispatch] [--flat-dispatch] [--no-direct-static-sends] [--no-closed-consts] [--no-recv-guards] [--no-static-mixins] [--recv-guards-in=FILE] [--int-inline-in=FILE] [--no-flt-inline] [--no-enter-inline] [--no-send-ic-inline] [--no-inline-calls] [--no-def-rom] [--no-const-rom] [--no-const-final] [--no-um-plain] [--attr-link=FILE] [--attr-link-count] [--no-rt-direct] [--no-frame-reuse] [--no-blk-rec-dyn] [--no-blk-rec-wide] [--no-kw-rec] [--thread-state] [--no-mul-inline] [--compact|--no-compact] [--big-endian] [--ivar-slot-hints] [--no-ivar-direct] [--no-isa-inline] [--no-core-consts] [--no-core-first] [--no-case-guard] [--no-top-direct] [--no-accessor-slot-hints] [--def-rows3] [--sym-ids|--strip-symtab|--sym-names|--no-sym-names|--no-symtab] [--world-enter] [--export-i64=NAME ...] [--native-method=NAME ...] [--native-methods=FILE] [--module-natives=FILE] [--native-owners=FILE] [--native-names=FILE] [--no-type-flow] [--no-array-elems] [--type-flow-in=SCOPE ...] [--type-flow-apart=SCOPE ...] [--typed-natives=FILE] [--untyped-natives=FILE] [--module=METHOD_BASE,BLOCK_BASE] [--prune-uncalled[=strict]|--no-prune-uncalled] [--entry-point=OWNER#METHOD[/ARGC] ...] [--no-frame-dead] [--no-slow-rare] [--no-send-guard] [--keep-name=NAME ...] [--keep-names=FILE] [--gems=GEM,...] [--without-gem=GEM ...] [--without-unused-gems] [--trace-reflection] [--report-all|--report-owners] [--world-methods=FILE] program.rite\n"
                  "       %s [--gems=GEM,...] [--without-gem=GEM ...] --list-gems\n"
                  "       %s [--gems=GEM,...] [--without-gem=GEM ...] (--unused-gems | --without-unused-gems --list-gems) program.rite\n"
                  "       %s --dump-layer=core|GEM\n", argv[0], argv[0], argv[0], argv[0]);

@@ -155,7 +155,7 @@ module Nfld
         return tree ? "RESOLVED_IR" : "RESOLVED_EXEC"
       end
       return s.kind < WEAK || tree ? "PREEMPTED_IR" : "PREEMPTED_REG" unless s.kind >= WEAK && s.obj.equal?(obj)
-      return "PREVAILING_DEF" if used.key?(t.name) || @wanted.key?(t.name)
+      return "PREVAILING_DEF" if used.key?(t.name) || wanted?(t.name)
       seen_outside?(s) ? "PREVAILING_DEF_IRONLY_EXP" : "PREVAILING_DEF_IRONLY"
     end
 

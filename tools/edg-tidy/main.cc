@@ -24,11 +24,11 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <tuple>
-#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -284,15 +284,21 @@ struct Header {
   bool system = false;
 };
 
-/* Stdout of `argv`, or false if it did not run or failed. */
-bool capture(const std::vector<std::string> &args, std::string &out) {
-  int fd[2];
-  if (pipe(fd) != 0) return false;
+/* A command running with its stdout in a memory file, so that it can run
+   while we do something else. */
+struct Running {
+  pid_t pid = -1;
+  int fd = -1;
+};
+
+Running start(const std::vector<std::string> &args) {
+  Running r;
+  r.fd = memfd_create("edg-tidy", MFD_CLOEXEC);
+  if (r.fd < 0) return r;
   std::cout.flush();
-  const pid_t pid = fork();
-  if (pid == 0) {
-    close(fd[0]);
-    dup2(fd[1], 1);
+  r.pid = fork();
+  if (r.pid == 0) {
+    dup2(r.fd, 1);
     if (FILE *null = std::fopen("/dev/null", "w")) dup2(fileno(null), 2);
     std::vector<char *> argv;
     for (const auto &a : args) argv.push_back(const_cast<char *>(a.c_str()));
@@ -300,13 +306,57 @@ bool capture(const std::vector<std::string> &args, std::string &out) {
     execvp(argv[0], argv.data());
     _exit(127);
   }
-  close(fd[1]);
-  char buf[4096];
-  ssize_t n;
-  while (pid > 0 && (n = read(fd[0], buf, sizeof(buf))) > 0) out.append(buf, static_cast<size_t>(n));
-  close(fd[0]);
+  return r;
+}
+
+bool finish(const Running &r, std::string &out) {
   int status = 0;
-  return pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+  const bool ok = r.pid > 0 && waitpid(r.pid, &status, 0) == r.pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+  struct stat st;
+  if (r.fd >= 0 && fstat(r.fd, &st) == 0 && st.st_size > 0) {
+    const size_t had = out.size();
+    out.resize(had + static_cast<size_t>(st.st_size));
+    size_t got = 0;
+    ssize_t n;
+    while (got < static_cast<size_t>(st.st_size) &&
+           (n = pread(r.fd, &out[had + got], static_cast<size_t>(st.st_size) - got, static_cast<off_t>(got))) > 0) {
+      got += static_cast<size_t>(n);
+    }
+    out.resize(had + got);
+  }
+  if (r.fd >= 0) close(r.fd);
+  return ok;
+}
+
+/* The commands started ahead, and what each command gave: a file's
+   preprocessed text is wanted by several checks. */
+std::map<std::vector<std::string>, Running> started;
+std::map<std::vector<std::string>, std::pair<bool, std::string>> captured;
+
+void prefetch(const std::vector<std::string> &args) {
+  if (captured.count(args) == 0 && started.count(args) == 0) started.emplace(args, start(args));
+}
+
+/* Stdout of `args`, or false if it did not run or failed. */
+bool capture(const std::vector<std::string> &args, std::string &out) {
+  auto had = captured.find(args);
+  if (had == captured.end()) {
+    prefetch(args);
+    std::pair<bool, std::string> result;
+    result.first = finish(started[args], result.second);
+    started.erase(args);
+    had = captured.emplace(args, std::move(result)).first;
+  }
+  out += had->second.second;
+  return had->second.first;
+}
+
+/* Forgets what was captured; the files may have changed. */
+void drop_captures() {
+  std::string unused;
+  for (const auto &[args, r] : started) finish(r, unused);
+  started.clear();
+  captured.clear();
 }
 
 /* The -I and the system directories of the flags, and the --preinclude files. */
@@ -432,18 +482,47 @@ class InactiveBranches {
     const auto dead = [&](const Diagnostic &d) {
       /* It reads comments, which the preprocessor does not remove from dead branches. */
       if (d.check == "misc-misleading-bidirectional") return false;
-      for (const auto &[first, last] : found) {
-        if (d.line < first || d.line > last || !load()) continue;
-        const std::set<uint32_t> &live = active_[path];
-        const auto it = live.lower_bound(first);
-        if (it == live.end() || *it > last) return true;
-      }
-      return false;
+      return dead_line(found, path, d.line);
     };
     diags.erase(std::remove_if(diags.begin(), diags.end(), dead), diags.end());
   }
 
+  /* Whether `name` is in what another file contributes to this translation
+     unit: renaming it in this one would part the two. */
+  bool used_elsewhere(const std::string &name) {
+    if (!load()) return true;
+    const auto part = [](char c) { return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_'; };
+    for (size_t p = others_.find(name); p != std::string::npos; p = others_.find(name, p + 1)) {
+      if ((p == 0 || !part(others_[p - 1])) && !part(others_[p + name.size()])) return true;
+    }
+    return false;
+  }
+
+  /* A fix's edits in such a branch: clang-tidy has nothing to edit there. */
+  void drop_edits(const SourceBuffer &buf, std::vector<FixIt> &fixes) {
+    const std::vector<std::pair<uint32_t, uint32_t>> found = branches(buf.text);
+    if (found.empty()) return;
+    const std::string path = absolute_path(buf.path);
+    fixes.erase(std::remove_if(fixes.begin(), fixes.end(),
+                               [&](const FixIt &f) {
+                                 if (!f.file.empty()) return false;
+                                 const auto next = std::upper_bound(buf.line_offsets.begin(), buf.line_offsets.end(), f.offset);
+                                 return dead_line(found, path, static_cast<uint32_t>(next - buf.line_offsets.begin()));
+                               }),
+                fixes.end());
+  }
+
  private:
+  bool dead_line(const std::vector<std::pair<uint32_t, uint32_t>> &found, const std::string &path, uint32_t line) {
+    for (const auto &[first, last] : found) {
+      if (line < first || line > last || !load()) continue;
+      const std::set<uint32_t> &live = active_[path];
+      const auto it = live.lower_bound(first);
+      if (it == live.end() || *it > last) return true;
+    }
+    return false;
+  }
+
   /* The first and last lines of each branch of a conditional. */
   static std::vector<std::pair<uint32_t, uint32_t>> branches(const std::string &text) {
     std::vector<std::pair<uint32_t, uint32_t>> found;
@@ -500,6 +579,7 @@ class InactiveBranches {
         }
       } else {
         if (lines != nullptr && out.find_first_not_of(" \t\r", p) < e) lines->insert(line);
+        if (lines != nullptr && lines != &active_[absolute_path(file_)]) others_.append(out, p, e - p + 1);
         ++line;
       }
       p = e + 1;
@@ -512,6 +592,7 @@ class InactiveBranches {
   const std::vector<std::string> flags_;
   bool loaded_ = false, ok_ = false;
   std::map<std::string, std::set<uint32_t>> active_;
+  std::string others_; /* the preprocessed text of the files included */
 };
 
 bool regex_found(const std::optional<std::string> &pattern, const std::string &path, bool def) {
@@ -539,12 +620,51 @@ bool line_passes(const std::vector<LineFilterEntry> &filter, const std::string &
   return false;
 }
 
+/* Writes the parameter's own name in place of `unused` in the finding that
+   follows the routine `hint` names, where the name is known elsewhere. */
+void use_parameter_names(const SourceBuffer &buf, const Diagnostic &hint, std::vector<Diagnostic> &diags) {
+  std::vector<std::string> names;
+  for (size_t at = 0, comma; (comma = hint.hint.find(',', at)) != std::string::npos; at = comma + 1) {
+    names.push_back(hint.hint.substr(at, comma - at));
+  }
+  const size_t from = buf.offset_of(hint.line, hint.col);
+  const size_t open = buf.text.find('(', from);
+  if (open == std::string::npos || buf.text.find_first_of(";{", from) < open) return;
+  size_t index = 0, p = open + 1;
+  int depth = 0;
+  for (Diagnostic &d : diags) {
+    if (d.check != "readability-named-parameter") continue;
+    for (FixIt &f : d.fixes) {
+      for (; p < f.offset && depth >= 0; ++p) {
+        const char c = buf.text[p];
+        if (c == '(' || c == '<' || c == '[' || c == '{') ++depth;
+        else if (c == ')' || c == '>' || c == ']' || c == '}') --depth;
+        else if (c == ',' && depth == 0) ++index;
+      }
+      /* Past the list's end: another routine's finding. */
+      if (p == f.offset && depth == 0 && index < names.size() && !names[index].empty()) {
+        f.replacement = " /*" + names[index] + "*/";
+      }
+    }
+  }
+}
+
 /* Applies NOLINT, renaming, WarningsAsErrors and --line-filter to one file's diagnostics. */
 void finish_diags(const SourceBuffer &buf, std::vector<Diagnostic> &diags, const CliOptions &opts,
-                  const CheckFilter &check_filter, const CheckFilter &werror_filter, FileResult &res) {
+                  const CheckFilter &check_filter, const CheckFilter &werror_filter, FileResult &res,
+                InactiveBranches *inactive = nullptr) {
   if ((opts.fix || !opts.export_fixes.empty()) &&
       std::any_of(diags.begin(), diags.end(), [](const Diagnostic &d) { return wants_synthesized_fix(d.check); })) {
     synthesize_fixes(buf, code_tokens(buf, true), diags);
+    for (Diagnostic &d : diags) {
+      if (d.check != "bugprone-reserved-identifier" || d.fixes.empty()) continue;
+      const size_t a = d.message.find('\''), b = a == std::string::npos ? a : d.message.find('\'', a + 1);
+      if (inactive == nullptr || b == std::string::npos || inactive->used_elsewhere(d.message.substr(a + 1, b - a - 1))) {
+        d.fixes.clear();
+      } else {
+        inactive->drop_edits(buf, d.fixes);
+      }
+    }
   }
   ignore_macros(buf, diags);
   const std::string path = absolute_path(buf.path);
@@ -663,7 +783,8 @@ bool run_token_checks(const SourceBuffer &buf, bool is_cpp, bool is_cuda,
   }
   any |= filter.is_enabled("readability-identifier-length") ||
          filter.is_enabled("modernize-use-trailing-return-type") ||
-         filter.is_enabled("bugprone-switch-missing-default-case") || filter.is_enabled("bugprone-sizeof-expression");
+         filter.is_enabled("bugprone-switch-missing-default-case") || filter.is_enabled("bugprone-sizeof-expression") ||
+         filter.is_enabled("cert-arr39-c");
   any |= token_fallback(filter);
   if (!any) return false;
   /* The language level decides which token checks apply. */
@@ -725,6 +846,7 @@ void put_diag(std::string &out, const Diagnostic &d) {
     put(out, fix.offset);
     put(out, fix.length);
     put(out, fix.replacement);
+    put(out, fix.file);
   }
 }
 
@@ -749,6 +871,7 @@ Diagnostic get_diag(Reader &in) {
     fix.offset = in.num();
     fix.length = in.num();
     fix.replacement = in.str();
+    fix.file = in.str();
     d.fixes.push_back(fix);
   }
   return d;
@@ -871,6 +994,55 @@ void run_semantic_checks(const SourceBuffer &buf, bool is_cpp, bool is_cuda, con
   for (size_t n = in.num(), i = 0; i < n; ++i) diags.push_back(get_diag(in));
 }
 
+/* The checks again over the file's macros expanded, for the checks told
+   to look into them. */
+void check_macro_bodies(const SourceBuffer &buf, bool is_cpp, bool is_cuda, const std::vector<std::string> &flags,
+                        const std::string &edg_base_dir, bool semantic, const CheckFilter &filter,
+                        std::vector<Diagnostic> &diags) {
+  bool wanted = false;
+  for (const auto &ci : all_checks()) wanted |= filter.is_enabled(ci.name) && wants_macro_bodies(ci.name);
+  if (!wanted || buf.text.find("define") == std::string::npos) return;
+  const Expansion x = expand_file_macros(buf);
+  const size_t dot = buf.path.rfind('.');
+  const std::string suffix = dot == std::string::npos ? "" : buf.path.substr(dot);
+  const char *dir = getenv("TMPDIR");
+  std::string path = std::string(dir ? dir : "/tmp") + "/edg-tidy-XXXXXX" + suffix;
+  const int fd = mkstemps(&path[0], static_cast<int>(suffix.size()));
+  if (fd < 0) return;
+  const bool written = write(fd, x.text.data(), x.text.size()) == static_cast<ssize_t>(x.text.size());
+  close(fd);
+  SourceBuffer expanded;
+  std::vector<Diagnostic> found;
+  if (written && expanded.load(path)) {
+    run_token_checks(expanded, is_cpp, is_cuda, flags, filter, found);
+    if (semantic) {
+      /* The copy still finds what the file includes beside itself. */
+      std::vector<std::string> with = flags;
+      const size_t slash = buf.path.rfind('/');
+      with.push_back("-I" + (slash == std::string::npos ? std::string(".") : buf.path.substr(0, slash)));
+      FileResult unused;
+      run_semantic_checks(expanded, is_cpp, is_cuda, with, edg_base_dir, filter, {}, found, unused);
+    }
+  }
+  unlink(path.c_str());
+  for (Diagnostic &d : found) {
+    if (d.file != path || d.message == kWithdraw || !wants_macro_bodies(d.check)) continue;
+    const size_t at = expanded.offset_of(d.line, d.col);
+    if (at >= x.expanded.size() || !x.expanded[at]) continue;
+    const size_t from = x.origin[at];
+    const auto next = std::upper_bound(buf.line_offsets.begin(), buf.line_offsets.end(), from);
+    d.file = buf.path;
+    d.line = static_cast<uint32_t>(next - buf.line_offsets.begin());
+    d.col = static_cast<uint32_t>(from - *(next - 1)) + 1;
+    d.fixes.clear();
+    if (std::none_of(diags.begin(), diags.end(), [&](const Diagnostic &o) {
+          return o.check == d.check && o.line == d.line && o.col == d.col;
+        })) {
+      diags.push_back(std::move(d));
+    }
+  }
+}
+
 FileResult process_single_file(const std::string &file_path,
                                const CliOptions &opts,
                                const CompileDatabase &cdb,
@@ -908,6 +1080,16 @@ FileResult process_single_file(const std::string &file_path,
   }
 
   edg_tidy_semantic_run = run_semantic;
+  /* The preprocessor runs that will be asked for later start now, beside the
+     checks. */
+  if (!is_cuda) {
+    if (check_filter.is_enabled("misc-include-cleaner")) {
+      prefetch(host_preprocessor({"-E", "-dD", "-dI"}, file_path, is_cpp, flags));
+    }
+    if (check_filter.is_enabled("misc-header-include-cycle")) {
+      prefetch(host_preprocessor({"-E", "-dI"}, file_path, is_cpp, flags));
+    }
+  }
   std::vector<Diagnostic> diags;
   /* Tier 1: fast raw-lexer checks */
   const bool any_tier1 = run_token_checks(buf, is_cpp, is_cuda, flags, check_filter, diags);
@@ -949,18 +1131,35 @@ FileResult process_single_file(const std::string &file_path,
   if (any_tier2) {
     std::vector<Diagnostic> found;
     run_semantic_checks(buf, is_cpp, is_cuda, flags, edg_base_dir, check_filter, header_paths, found, res);
+    /* The lines each list has had a finding on: most of what follows names one
+       line, and looking through every finding for it is quadratic. */
+    std::map<const std::vector<Diagnostic> *, std::unordered_set<uint32_t>> lines;
     for (Diagnostic &d : found) {
       std::vector<Diagnostic> *to = &diags;
       for (size_t i = 0; i < header_paths.size(); ++i) {
         if (d.file == header_paths[i]) to = &header_diags[i];
       }
-      if (d.check == "google-readability-casting") {
+      const auto had = lines.try_emplace(to);
+      if (had.second) {
+        for (const Diagnostic &o : *to) had.first->second.insert(o.line);
+      }
+      const bool none_on_line = had.first->second.count(d.line) == 0;
+      if (none_on_line && (d.check == "google-readability-casting" || d.message == kWithdraw ||
+                           (d.message == kHint && d.check != "readability-named-parameter"))) {
+        /* Nothing for it to change. */
+      } else if (d.check == "google-readability-casting") {
         /* The types decide which cast is named; the finding is the token check's. */
         for (Diagnostic &o : *to) {
           if (o.check == d.check && o.line == d.line && o.col == d.col) {
             o.message = d.message;
             o.typed = true;
           }
+        }
+      } else if (d.message == kHint && d.check == "readability-named-parameter") {
+        use_parameter_names(buf, d, *to);
+      } else if (d.message == kHint) {
+        for (Diagnostic &o : *to) {
+          if (o.check == d.check && o.line == d.line && o.col == d.col) o.hint = d.hint;
         }
       } else if (!d.hint.empty() && std::any_of(to->begin(), to->end(), [&](const Diagnostic &o) {
                    return o.check == d.check && o.line == d.line && o.col == d.col;
@@ -982,10 +1181,12 @@ FileResult process_single_file(const std::string &file_path,
                                  }),
                   to->end());
       } else {
+        had.first->second.insert(d.line);
         to->push_back(std::move(d));
       }
     }
   }
+  if (!is_cuda) check_macro_bodies(buf, is_cpp, is_cuda, flags, edg_base_dir, run_semantic, check_filter, diags);
   /* misc-header-include-cycle: it needs the order the files are read in. */
   if (check_filter.is_enabled("misc-header-include-cycle") && !is_cuda) {
     std::vector<std::string> user_dirs, sys_dirs, preincludes;
@@ -1053,7 +1254,7 @@ FileResult process_single_file(const std::string &file_path,
         std::vector<IncludeRepeat> uses;
         for (Diagnostic &d : include_cleaner(file_path, buf.text, out, option("UnusedIncludes", "true") != "false",
                                              option("MissingIncludes", "true") != "false",
-                                             option("IgnoreHeaders", ""), &uses)) {
+                                             option("IgnoreHeaders", ""), &uses, &refs)) {
           d.file = buf.path;
           diags.push_back(std::move(d));
         }
@@ -1090,11 +1291,11 @@ FileResult process_single_file(const std::string &file_path,
       }
     }
   }
-  finish_diags(buf, diags, opts, check_filter, werror_filter, res);
+  finish_diags(buf, diags, opts, check_filter, werror_filter, res, is_cuda ? nullptr : &inactive);
   for (size_t i = 0; i < header_bufs.size(); ++i) {
     header_diags[i].erase(std::remove_if(header_diags[i].begin(), header_diags[i].end(), main_file_only),
                           header_diags[i].end());
-    finish_diags(header_bufs[i], header_diags[i], opts, check_filter, werror_filter, res);
+    finish_diags(header_bufs[i], header_diags[i], opts, check_filter, werror_filter, res, is_cuda ? nullptr : &inactive);
   }
 
   std::stable_sort(res.findings.begin(), res.findings.end(), [](const Finding &a, const Finding &b) {
@@ -1103,6 +1304,7 @@ FileResult process_single_file(const std::string &file_path,
     if (a.d.col != b.d.col) return a.d.col < b.d.col;
     return a.d.check < b.d.check;
   });
+  drop_captures();
   return res;
 }
 
@@ -1193,7 +1395,7 @@ std::string export_yaml(const std::string &main_file, const std::vector<Finding>
     } else {
       y << "      Replacements:\n";
       for (const auto &fix : f.d.fixes) {
-        y << "        - FilePath:        " << yaml_scalar(f.path) << "\n"
+        y << "        - FilePath:        " << yaml_scalar(fix.file.empty() ? f.path : fix.file) << "\n"
           << "          Offset:          " << fix.offset << "\n"
           << "          Length:          " << fix.length << "\n"
           << "          ReplacementText: " << yaml_scalar(fix.replacement) << "\n";
@@ -1226,8 +1428,9 @@ void apply_all_fixes(const std::vector<Finding> &findings, const std::string &st
   std::set<std::pair<std::string, std::string>> includes;
   size_t total = 0, applied = 0;
   for (const auto &f : findings) {
-    auto &ranges = taken[f.path];
+    const auto target = [&](const FixIt &fix) -> const std::string & { return fix.file.empty() ? f.path : fix.file; };
     const bool clash = std::any_of(f.d.fixes.begin(), f.d.fixes.end(), [&](const FixIt &fix) {
+      auto &ranges = taken[target(fix)];
       auto it = ranges.lower_bound(fix.offset + std::max<size_t>(fix.length, 1));
       if (fix.length == 0) it = ranges.lower_bound(fix.offset);
       return it != ranges.begin() && std::prev(it)->second > fix.offset;
@@ -1237,11 +1440,11 @@ void apply_all_fixes(const std::vector<Finding> &findings, const std::string &st
     for (const auto &fix : f.d.fixes) {
       /* One `#include` serves every diagnostic that asks for it. */
       if (fix.length == 0 && fix.replacement.compare(0, 8, "#include") == 0 &&
-          !includes.insert({f.path, fix.replacement}).second) {
+          !includes.insert({target(fix), fix.replacement}).second) {
         continue;
       }
-      if (fix.length > 0) ranges[fix.offset] = fix.offset + fix.length;
-      per_file[f.path].push_back(fix);
+      if (fix.length > 0) taken[target(fix)][fix.offset] = fix.offset + fix.length;
+      per_file[target(fix)].push_back(fix);
       any = true;
     }
     total += any;
@@ -1272,7 +1475,7 @@ void apply_all_fixes(const std::vector<Finding> &findings, const std::string &st
     }
     args.push_back(entry.first);
     std::string out;
-    if (!capture(args, out)) std::cerr << "edg-tidy: warning: clang-format failed; fixes left unformatted\n";
+    if (!finish(start(args), out)) std::cerr << "edg-tidy: warning: clang-format failed; fixes left unformatted\n";
   }
   if (total > 0) {
     size_t edits = 0;
@@ -1567,6 +1770,35 @@ std::string find_database(const std::string &file) {
 
 }  // namespace
 
+/* The front end builds hundreds of megabytes of tables, and faulting them in
+   4 KiB at a time is a good part of the run.  Where transparent huge pages are
+   given only on request (`madvise`), glibc asks for them when told to, and it
+   reads that only at startup: so start again, once, with the tunable set.  A
+   GLIBC_TUNABLES of the user's own stands. */
+void use_huge_pages(char **argv) {
+  if (std::getenv("EDG_TIDY_HUGE_PAGES") != nullptr) {
+    /* The second start: glibc has read it, and the compilers run from here need not. */
+    unsetenv("EDG_TIDY_HUGE_PAGES");
+    unsetenv("GLIBC_TUNABLES");
+    return;
+  }
+  if (std::getenv("GLIBC_TUNABLES") != nullptr) return;
+  std::ifstream thp("/sys/kernel/mm/transparent_hugepage/enabled");
+  std::string modes;
+  if (!std::getline(thp, modes) || modes.find("[madvise]") == std::string::npos) return;
+  /* By its path, so that the process keeps its name. */
+  char self[4096];
+  const ssize_t length = readlink("/proc/self/exe", self, sizeof(self) - 1);
+  if (length <= 0) return;
+  self[length] = '\0';
+  setenv("GLIBC_TUNABLES", "glibc.malloc.hugetlb=1", 1);
+  setenv("EDG_TIDY_HUGE_PAGES", "1", 1);
+  execv(self, argv);
+  /* Not started again: go on as we are. */
+  unsetenv("EDG_TIDY_HUGE_PAGES");
+  unsetenv("GLIBC_TUNABLES");
+}
+
 int main(int argc, char **argv) {
   CliOptions opts;
   if (const int status = parse_args(expand_args(argc, argv), opts)) return status - 1;
@@ -1574,6 +1806,7 @@ int main(int argc, char **argv) {
   if (opts.dump_config) return dump_config(opts);
   if (opts.verify_config) return verify_config(opts);
   if (opts.explain_config) return explain_config(opts);
+  use_huge_pages(argv);
 
   ClangTidyConfig cfg;
   std::string config_error;

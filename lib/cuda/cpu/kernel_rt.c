@@ -7,6 +7,8 @@
 #include "kernel_rt.h"
 
 #include <setjmp.h>
+#include <stdarg.h>
+#include <stdio.h>
 #include <string.h>
 
 #if defined(__x86_64__) && defined(__F16C__)
@@ -292,3 +294,35 @@ int nfc_run_blocks(const nfc_launch *l, u64 first, u64 last, void *work) {
   }
   return S->trapped;
 }
+
+// ---- a kernel's printf: the C library's on a host. A DSP has no output of its own: the text is kept in a ring, and a launch's
+// answer says where its part is (lib/cuda/cpu/hexagon/skel.c), which the host's runtime then prints.
+#ifdef __hexagon__
+#include "hexagon/hexagon_protocol.h"
+u8 nfc_print_text[NFC_PRINT_BYTES];
+u32 nfc_print_total;
+int nfc_rt_printf(nfc_thr *T, const char *format, ...) {
+  (void)T;
+  char b[1024];
+  va_list ap;
+  va_start(ap, format);
+  int n = vsnprintf(b, sizeof b, format, ap);
+  va_end(ap);
+  if (n <= 0) return n;
+  if (n >= (int)sizeof b) n = (int)sizeof b - 1;
+  const u32 at = __sync_fetch_and_add(&nfc_print_total, (u32)n) % NFC_PRINT_BYTES;
+  const u32 first = (u32)n < NFC_PRINT_BYTES - at ? (u32)n : NFC_PRINT_BYTES - at;
+  memcpy(nfc_print_text + at, b, first);
+  memcpy(nfc_print_text, b + first, (u32)n - first);
+  return n;
+}
+#else
+int nfc_rt_printf(nfc_thr *T, const char *format, ...) {
+  (void)T;
+  va_list ap;
+  va_start(ap, format);
+  const int n = vprintf(format, ap);
+  va_end(ap);
+  return n;
+}
+#endif

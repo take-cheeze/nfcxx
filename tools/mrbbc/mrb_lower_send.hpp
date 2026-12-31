@@ -284,7 +284,8 @@ const SendRow kSendRows[] = {
     {"yield", 0, 0, 14, "mrbbc_fiber_yield", "rvC", 0, ' ', "f"},
     {"alive?", 0, 0, 0, "mrbbc_fiber_alive", "rr", 0, ' '},
     // ThreadRactor.value_of(r) waits for its thread, which runs the program beside this one: nothing of it crosses to this
-    // frame. (No r.value: `value` is a name programs give their own accessors, and a row would take those sends.)
+    // frame. (r.value is not a row: `value` is a name programs give their own accessors, and a row would take those sends. It is
+    // the last resort of that name, below.)
     {"value_of", 0, 1, 1, "mrbbc_ractor_value_of", "rr1", 0, ' '},
     {"make_shareable", 0, 1, 1, "mrbbc_ractor_make_shareable", "rr1", 0, ' '},
     {"shareable?", 0, 1, 1, "mrbbc_ractor_shareable", "rr1", 0, ' '},
@@ -425,7 +426,7 @@ bool native_owners_core_free(const Shared &sh, bool exact) {
   return true;
 }
 bool core_program_free(const Shared &sh, const std::string &name, bool native, bool exact = false, const char *site = nullptr,
-                       bool native_free = false, bool skip_mixins = false);
+                       bool native_free = false, bool skip_mixins = false, bool readers_ok = false);
 bool core_first_send(const Shared &sh, const std::string &name, unsigned n, unsigned k, bool has_blk) {
   if (!g_core_first || !g_direct_static_sends || g_module_mode || !word_layout() || g_value_bytes != g_pointer_bytes) return false;
   if (k != 0 || n == 15 || has_blk) return false;
@@ -440,9 +441,13 @@ bool core_first_send(const Shared &sh, const std::string &name, unsigned n, unsi
 // of the program is never above; else also on an instance of a subclass, which has the core class's kind byte.
 // site ("Array" or "Hash"): on one the flow follows (ARRAY_ELEMS), which no `def value.name` was given: the receiver of one is
 // lost.
+// readers_ok (the type flow's question, arrs_core_name): the readers made at run time are those of classes of the program's
+// (g_flow.dyn_classes), which a value of the core class itself is no instance of. (A send lowered as the builtin with no
+// lookup does not ask so: the runtime refuses a run-time accessor of such a name, Shared::shadow.)
 bool core_program_free(const Shared &sh, const std::string &name, bool native, bool exact, const char *site, bool native_free,
-                       bool skip_mixins) {
-  if (sh.direct_disabled || sh.dm_id >= 0 || sh.dyn_reader >= 0 || sh.dyn_writer >= 0 || g_chain_unknown_global) return false;
+                       bool skip_mixins, bool readers_ok) {
+  const bool readers = (sh.dyn_reader >= 0 || sh.dyn_writer >= 0) && !(readers_ok && exact && !g_flow.dyn_classes.empty());
+  if (sh.direct_disabled || sh.dm_id >= 0 || readers || g_chain_unknown_global) return false;
   // site: what is above the class, and so may give its value a method: Object, Kernel, BasicObject and the modules any of
   // them includes or prepends
   std::set<std::string> above;
@@ -1022,18 +1027,22 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     // (FAST_ENTRY: the method's fast code first, for the plain call)
     c.line(spec == plain && c.spec_name != name ? fe_wrap(c, m, c.reg(a), ca.argv, ca.argc, ca.kw, call) : call);
     if (!method_cannot_unwind(sh, m)) emit_unwind_check(c);
+    fe_place_done(c);
   };
-  // PROVEN_ARM: the facts name the receiver's class, so the arm needs no test
-  if (arm_site && !guard_table_mode() && (c.recv_pc != in.pc || sh.accessors.count(c.recv_m) != 0)) {
+  // PROVEN_ARM: the facts name the receiver's class, so the arm needs no test. In guard_table_mode(), only non-accessor
+  // targets are taken (and not inlined) so no class words or accessor-inline changes are needed.
+  if (arm_site && (c.recv_pc != in.pc || sh.accessors.count(c.recv_m) != 0)) {
     std::vector<std::string> classes;
-    if (const int m = proven_arm(sh, c.send_fact, name, n, classes, c.kind == Kind::Main); m >= 0) {
-      emit_arm(m, classes, sfx, true);
+    if (const int m = proven_arm(sh, c.send_fact, name, n, classes, c.kind == Kind::Main);
+        m >= 0 && (!guard_table_mode() || sh.accessors.count(m) == 0)) {
+      emit_arm(m, classes, sfx, !guard_table_mode());
       g_direct_sites.insert({&c.irep, in.pc});
       return;
     }
     std::string core_cls;
-    if (const int m = core_proven_arm(sh, c.send_fact, name, n, core_cls, c.kind == Kind::Main); m >= 0) {
-      emit_arm(m, {core_cls}, sfx, true);
+    if (const int m = core_proven_arm(sh, c.send_fact, name, n, core_cls, c.kind == Kind::Main);
+        m >= 0 && (!guard_table_mode() || sh.accessors.count(m) == 0)) {
+      emit_arm(m, {core_cls}, sfx, !guard_table_mode());
       g_direct_sites.insert({&c.irep, in.pc});
       return;
     }
@@ -1833,7 +1842,10 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
        (n == 0 && mode != SendMode::kSelf && (name == "readline" || name == "gets")) ||
        (n == 0 && (name == "close_write" || name == "close_read" || name == "eof?" || name == "eof" || name == "getbyte" ||
                    name == "readbyte")) ||
-       (name == "readpartial" && n == 1));
+       (name == "readpartial" && n == 1) ||
+       // a File's seek(offset[, whence]), tell and pos= with no method of the program by that name (FILE_READ_IO's own, which a
+       // dispatch reaches by their ids): any other receiver raises NoMethodError in mrbbc_host_send
+       (name == "seek" && (n == 1 || n == 2)) || (name == "tell" && n == 0) || (name == "pos=" && n == 1));
   // a builtin of one class at a count outside its arity (String's bytesize, Array's pop, ...): mrbbc_arity_fail raises the
   // ArgumentError for the receiver's class, and NoMethodError for any other receiver (the name has no other builtin)
   if (!dispatch && !has_blk && k == 0 && n != 15 && builtin_arity_out(name, n) && !uri && !pathname_send && core_super_name(sh, name).empty()) {
@@ -1849,6 +1861,14 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       send1_more < 0 && blk_misc < 0 && core_more < 0 && core_extra < 0 && random_fn < 0 && !merge_bang_kw && !unbind_call && !bind_call1 && !bind_call_n && !allocate_call && proc_query < 0 && !curry && send_more < 0 &&
       !weakref_getobj && !weakref_alive && !include_call && wi_kind < 0 && !with_index_enum && !with_object && !time_send && !stat_send && !proc_send && !uri && !set_send && !pathname_send)
   {
+    // r.value of a ThreadRactor: the last use of that name, which is no row of the table (a program's own `value`, a method or
+    // an accessor made at run time, is found before this or looked up below). Any other receiver: NoMethodError.
+    if (!g_module_mode && name == "value" && n == 0 && k == 0 && !has_blk && !is_new && sh.defined.count(name) == 0 &&
+        !dyn_attr_call(sh, name, n, k, has_blk) && !dyn_dm_call(sh, name, n, k, has_blk) && !method_missing_call(sh, k, has_blk) &&
+        core_super_name(sh, name).empty()) {
+      c.line("(eval (call void &\"mrbbc_ractor_value\" " + c.reg(a) + " " + c.reg(a) + "))");
+      return;
+    }
     // (a name that a define_singleton_method may have made on such an object is looked up instead)
     if (sh.unknown_const_recv == in.pc && !g_module_mode && !dyn_dm_call(sh, name, n, k, has_blk) && core_super_name(sh, name).empty()) {
       // the receiver's GETCONST raised NameError already, unless the runtime has the constant: then it refuses at run time
@@ -2025,8 +2045,12 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
         direct_only.insert(direct_m);
         only = &direct_only;
       }
+      // (FAST_ENTRY: a call without a block that fast code answered has nothing to unwind and no native method to run, so its
+      // results go behind both)
+      c.fe_defer = !has_blk;
       const bool shared_handled = emit_method_branches(c, sh, name, id, c.reg(a), ca.argv, blk, ca.argc, ca.kw, nullptr, "", va,
                                                        only);
+      c.fe_defer = false;
       // a native method's id is not a program method's: the hook runs it (it ignores the program's ids, as the branches above do)
       if ((native || runtime_id(sh, name) || g_module_mode) && !shared_handled) emit_native_call(c, id, c.reg(a), ca.argv, blk, ca.argc, ca.kw, k);
       if (has_blk) {
@@ -2035,6 +2059,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
                    method_cannot_unwind(sh, direct_m))) {
         emit_unwind_check(c);
       }
+      fe_place_done(c);
       const std::string neg = c.fresh();
       c.line("(let " + neg + " bool (lt.s int " + id + " (const int 0)))");
       c.line("(if " + neg + " (then");
@@ -2878,8 +2903,9 @@ void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep 
   // the program's methods first: the receiver's method of the name, called by its number
   const CallArgs pa = emit_call_args(c, "dynpargv" + c.uniq(), c.reg(a), a, n - 1, 0);
   const std::string pid = c.fresh(), phit = c.fresh();
-  c.line("(let " + pid + " int (call int &\"mrbbc_find_dyn\" " + c.reg(a) + " $\"" + slot + "\" " + pa.argc + " " + pa.kw +
-         " (const int " + num(mode == SendMode::kPublic ? 1 : 0) + ")))");
+  // (DYN_SEND_CELL: the site's cell keeps the last answer the runtime's table kept)
+  c.line("(let " + pid + " int (call int &\"mrbbc_find_dyn_c\" " + c.reg(a) + " $\"" + slot + "\" " + pa.argc + " " + pa.kw +
+         " (const int " + num(mode == SendMode::kPublic ? 1 : 0) + ") " + send_ic(sh) + "))");
   const std::string pnil = nil_block(c, "dynpnil" + c.uniq());
   c.line("(let " + phit + " bool (lt.s int " + pid + " (const int 0)))");
   c.line("(if " + phit + " (then");

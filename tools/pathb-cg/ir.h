@@ -94,7 +94,7 @@ struct Ins {
   uint8_t cc = 0;        // Cmp
   uint8_t acls = W;      // the class of the arguments, where it is not cls
   uint8_t size = 0;      // bytes of a load, store or extension; Alloc: the alignment
-  bool sign = false;     // Blit: as Arg::parts
+  bool sign = false;     // Blit: as Arg::parts; Store: a marker (the IL's `dead`): nothing reads the memory before its next store, and Opt::delay drops this one
   Ref to = 0, a = 0, b = 0;
   int32_t aux = 0;       // Call: Fn::calls, Blit: the size
   int32_t loc = 0;       // the source line (Fn::locs), or 0
@@ -215,6 +215,7 @@ struct Fn {
   int file = 0;                  // the number of its source file
   bool leaf = true;
   std::vector<Ref> again;        // temporaries with more than one definition (until make_ssa)
+  std::vector<Ref> own;          // allocs whose memory is read and written, between two calls, only through addresses made from them here (the IL's `own`)
   std::unordered_map<int32_t, int64_t> symsize;   // of the symbols that have one (Module::symsize)
 
   bool isnum(Ref r) const { return r < 0 && con[~r].sym < 0; }
@@ -258,6 +259,7 @@ struct Options {
   bool avx = false;              // -Y: with vectors of 32 bytes (AVX2)
   bool avx512 = false;           // -Yq: and products and signed shifts of l lanes (AVX-512 DQ and VL: vpmullq, vpsraq)
   bool zmm = false;              // -Yz: loops with 64-bit lanes have vectors of 64 bytes for them (AVX-512, -mprefer-vector-width=512)
+  bool zmmbw = false;            // -Yw: and loops of smaller lanes have all their vectors of 64 bytes (AVX-512 BW too)
   bool rvv = false;              // -Y on riscv64: the V extension, 16 bytes of its registers
   bool report = false;           // -R: say which loops are vectorized, and why the others are not
   bool math = false;             // -M: fmin, fmax and sqrt are the C library's functions

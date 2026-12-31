@@ -1,4 +1,5 @@
 /* audit2: token checks rewritten after the per-check audit against clang-tidy; see ext.h. */
+#include <regex>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -179,11 +180,33 @@ void std_print(const TokenPass &pass) {
   if (!pass.is_cpp || !pass.filter.is_enabled("modernize-use-std-print")) return;
   if (edg_tidy_cxx_year != 0 && edg_tidy_cxx_year < 2023) return;
   const Toks &t = pass.toks;
+  const char *check = "modernize-use-std-print";
+  const std::vector<std::string> plain = option_list(check, "PrintfLikeFunctions", "::printf;absl::PrintF");
+  const std::vector<std::string> to_file = option_list(check, "FprintfLikeFunctions", "::fprintf;absl::FPrintF");
+  const std::string print = option_string(check, "ReplacementPrintFunction", "std::print");
+  const std::string println = option_string(check, "ReplacementPrintlnFunction", "std::println");
   for (size_t i = 0; i + 2 < t.size(); ++i) {
-    const bool file = t[i].is_id("fprintf");
-    if ((!file && !t[i].is_id("printf")) || t[i + 1].kind != EDG_TOK_LPAREN) continue;
+    if (t[i].kind != EDG_TOK_IDENTIFIER || t[i + 1].kind != EDG_TOK_LPAREN) continue;
+    /* What qualifies the name as written, `std::` being the C library's `::`. */
     size_t s = i;
-    if (s >= 1 && t[s - 1].kind == EDG_TOK_COLON_COLON) s -= s >= 2 && t[s - 2].is_id("std") ? 2 : 1;
+    std::string scope;
+    for (; s >= 2 && t[s - 1].kind == EDG_TOK_COLON_COLON && t[s - 2].kind == EDG_TOK_IDENTIFIER; s -= 2) {
+      scope = t[s - 2].text + "::" + scope;
+    }
+    if (s >= 1 && t[s - 1].kind == EDG_TOK_COLON_COLON) --s;
+    const std::string written = "::" + (scope == "std::" ? "" : scope) + t[i].text;
+    auto listed = [&](const std::vector<std::string> &names) {
+      for (const std::string &name : names) {
+        const std::string tail = name.compare(0, 2, "::") == 0 ? name : "::" + name;
+        if (tail.size() >= written.size() &&
+            tail.compare(tail.size() - written.size(), written.size(), written) == 0) {
+          return true;
+        }
+      }
+      return false;
+    };
+    const bool file = listed(to_file);
+    if (!file && !listed(plain)) continue;
     if (s > 0) {
       const Tok &p = t[s - 1];
       /* only a call whose value is not used */
@@ -208,7 +231,7 @@ void std_print(const TokenPass &pass) {
     const std::string &f = t[fmt].text;
     const bool line = f.size() >= 3 && f.compare(f.size() - 3, 3, "\\n\"") == 0;
     pass.report(t[s], "modernize-use-std-print",
-                std::string("use '") + (line ? "std::println" : "std::print") + "' instead of '" + t[i].text + "'");
+                "use '" + (line ? println : print) + "' instead of '" + t[i].text + "'");
   }
 }
 
@@ -348,6 +371,8 @@ void transparent_functors(const TokenPass &pass) {
       continue;
     }
     if (angle == 0 && (!temporary || base)) continue;
+    /* SafeMode: a temporary's `<>` could pick another overload. */
+    if (angle == 0 && option_bool("modernize-use-transparent-functors", "SafeMode", false)) continue;
     pass.report(t[i - 2], "modernize-use-transparent-functors", "prefer transparent functors '" + t[i].text + "<>'");
   }
 }
@@ -865,6 +890,25 @@ void redundant_casting(const TokenPass &pass, const Decls &decls) {
   const auto spelled = [](const Decl &d, int extra) {
     return d.full + (d.stars + extra ? " " + std::string(d.stars + extra, '*') : "");
   };
+  /* `using I = int;`, `typedef long L;`: what the file's own aliases of the
+     built-in types stand for, which IgnoreTypeAliases sees through. */
+  std::unordered_map<std::string, std::string> aliases;
+  if (option_bool(check, "IgnoreTypeAliases", false)) {
+    for (size_t i = 0; i + 3 < n; ++i) {
+      const bool use = t[i].is_id("using") && t[i + 2].kind == EDG_TOK_ASSIGN;
+      if (!use && !t[i].is_id("typedef")) continue;
+      std::string type;
+      size_t j = i + (use ? 3 : 1);
+      while (j < n && builtin.count(t[j].text)) type += (type.empty() ? "" : " ") + t[j++].text;
+      if (type.empty() || j >= n) continue;
+      if (use && t[j].kind == EDG_TOK_SEMI) aliases[t[i + 1].text] = type;
+      if (!use && j + 1 < n && t[j + 1].kind == EDG_TOK_SEMI) aliases[t[j].text] = type;
+    }
+  }
+  const auto meant = [&](const std::string &type) {
+    const auto it = aliases.find(type);
+    return it == aliases.end() ? type : it->second;
+  };
   for (size_t i = 0; i + 3 < n; ++i) {
     decls.at = i;
     Decl to;
@@ -908,7 +952,7 @@ void redundant_casting(const TokenPass &pass, const Decls &decls) {
         same = k > first && to.type == "int" && t[k].text.find_first_not_of("0123456789") == std::string::npos;
       } else {
         const Decl *x = is_word(t[k]) ? decls.var(t[k].text) : nullptr;
-        same = x && !x->array && (!d || d->full == x->full);
+        same = x && !x->array && (!d || meant(d->full) == meant(x->full));
         d = x;
       }
     }
@@ -920,14 +964,16 @@ void redundant_casting(const TokenPass &pass, const Decls &decls) {
       const size_t e = read_type(t, first + 2, inner);
       literal = e != first + 2 && t[e].kind == EDG_TOK_GT && inner.full == to.full && inner.stars == to.stars;
     }
-    if (!literal && (!same || !d || d->full != to.full || d->stars + address != to.stars || d->constant)) {
+    if (!literal && (!same || !d || meant(d->full) != meant(to.full) || d->stars + address != to.stars ||
+                     d->constant)) {
       continue;
     }
     static const std::unordered_set<std::string> classes = {"string", "vector", "map", "set", "unique_ptr"};
-    if (to.stars == 0 && !builtin.count(to.type)) continue;
+    if (to.stars == 0 && !builtin.count(meant(to.type))) continue;
+    const std::string aka = aliases.count(to.full) != 0 && to.stars == 0 ? " (aka '" + meant(to.full) + "')" : "";
     report_once(pass, t[start].line, t[start].col, check,
-                "redundant explicit casting to the same type '" + spelled(to, 0) +
-                    "' as the sub-expression, remove this casting");
+                "redundant explicit casting to the same type '" + spelled(to, 0) + "'" + aka +
+                    " as the sub-expression, remove this casting");
   }
 }
 
@@ -1023,11 +1069,15 @@ void make_smart(const TokenPass &pass, const Decls &decls) {
   const auto report = [&](const Tok &at, const std::string &pointer) {
     const bool u = pointer == "unique_ptr";
     if (!(u ? unique : shared)) return;
-    report_once(pass, at.line, at.col, u ? "modernize-make-unique" : "modernize-make-shared",
-                u ? "use std::make_unique instead" : "use std::make_shared instead");
+    const char *const check = u ? "modernize-make-unique" : "modernize-make-shared";
+    report_once(pass, at.line, at.col, check,
+                "use " + option_string(check, "MakeSmartPtrFunction", u ? "std::make_unique" : "std::make_shared") +
+                    " instead");
   };
-  /* `new T...` as the only argument of t[open] */
-  const auto plain_new = [&](size_t open) {
+  const bool unique_keeps = option_bool("modernize-make-unique", "IgnoreDefaultInitialization", true);
+  const bool shared_keeps = option_bool("modernize-make-shared", "IgnoreDefaultInitialization", true);
+  /* `new T...` as the only argument of t[open], for a pointer of the kind `u` */
+  const auto plain_new = [&](size_t open, bool u) {
     if (open + 2 >= n || !t[open + 1].is_id("new")) return false;
     const size_t close = find_matching(t, open);
     if (close == std::string::npos) return false;
@@ -1036,12 +1086,13 @@ void make_smart(const TokenPass &pass, const Decls &decls) {
                                                              "bool", "unsigned", "signed", "size_t", "wchar_t"};
     size_t last = open + 2;
     while (last + 1 < close && (builtins.count(t[last].text) || t[last].kind == EDG_TOK_COLON_COLON)) ++last;
-    if (last + 1 == close && builtins.count(t[last].text)) return false;
+    if ((u ? unique_keeps : shared_keeps) && last + 1 == close && builtins.count(t[last].text)) return false;
     int depth = 0;
     for (size_t k = open + 2; k < close; ++k) {
+      if (depth == 0 && t[k].kind == EDG_TOK_LBRACKET) return false; /* an array */
       if (t[k].kind == EDG_TOK_LPAREN || t[k].kind == EDG_TOK_LBRACE || t[k].kind == EDG_TOK_LBRACKET) ++depth;
       if (t[k].kind == EDG_TOK_RPAREN || t[k].kind == EDG_TOK_RBRACE || t[k].kind == EDG_TOK_RBRACKET) --depth;
-      if (depth == 0 && (t[k].kind == EDG_TOK_COMMA || t[k].kind == EDG_TOK_LBRACKET)) return false;
+      if (depth == 0 && t[k].kind == EDG_TOK_COMMA) return false;
     }
     return true;
   };
@@ -1053,13 +1104,13 @@ void make_smart(const TokenPass &pass, const Decls &decls) {
       const size_t e = read_type(t, start, d);
       if (e == start || e + 1 >= n || d.stars || d.full.find("[]") != std::string::npos) continue;
       if (is_word(t[e]) && (t[e + 1].kind == EDG_TOK_LPAREN || t[e + 1].kind == EDG_TOK_LBRACE)) {
-        if (plain_new(e + 1)) report(t[e], t[i].text);
-      } else if ((t[e].kind == EDG_TOK_LPAREN || t[e].kind == EDG_TOK_LBRACE) && plain_new(e)) {
+        if (plain_new(e + 1, t[i].text == "unique_ptr")) report(t[e], t[i].text);
+      } else if ((t[e].kind == EDG_TOK_LPAREN || t[e].kind == EDG_TOK_LBRACE) && plain_new(e, t[i].text == "unique_ptr")) {
         report(t[start], t[i].text);
       }
     } else if (t[i].is_id("reset") && i >= 2 && t[i - 1].kind == EDG_TOK_DOT && t[i + 1].kind == EDG_TOK_LPAREN) {
       const Decl *d = decls.var(t[i - 2].text);
-      if (d && (d->type == "unique_ptr" || d->type == "shared_ptr") && plain_new(i + 1)) report(t[i], d->type);
+      if (d && (d->type == "unique_ptr" || d->type == "shared_ptr") && plain_new(i + 1, d->type == "unique_ptr")) report(t[i], d->type);
     }
   }
 }
@@ -1302,13 +1353,15 @@ void simplify_boolean(const TokenPass &pass) {
     }
     return b;
   };
+  const std::vector<bool> in_argument = macro_argument_tokens(pass.buf, t);
   for (size_t i = 1; i + 1 < n; ++i) {
     if (literal(i)) {
       const Tok &b = t[i - 1], &a = t[i + 1];
       const auto joins = [](const Tok &k) {
         return is_equality(k) || k.kind == EDG_TOK_AMP_AMP || k.kind == EDG_TOK_PIPE_PIPE;
       };
-      if (joins(b) || joins(a)) report(i, "supplied to boolean operator");
+      /* One a macro's argument spells is that macro's business. */
+      if ((joins(b) || joins(a)) && !in_argument[i]) report(i, "supplied to boolean operator");
       if (b.kind == EDG_TOK_QUESTION && a.kind == EDG_TOK_COLON && literal(i + 2)) {
         report(i, "in ternary expression result");
       }
@@ -1333,6 +1386,12 @@ void simplify_boolean(const TokenPass &pass) {
     if (then.end + 1 < n && t[then.end + 1].is_id("else")) other = branch(then.end + 2);
     else if (then.target == "return" && in_block && !chained) other = branch(then.end + 1); /* `if (x) return true; return false;` */
     if (!other.at || other.target != then.target || t[other.at].text == t[then.at].text) continue;
+    /* An `else if` at the end of a chain is left alone unless asked for. */
+    if (t[i - 1].is_id("else") &&
+        !option_bool("readability-simplify-boolean-expr",
+                     then.target == "return" ? "ChainedConditionalReturn" : "ChainedConditionalAssignment", false)) {
+      continue;
+    }
     report(then.at, then.target == "return" ? "in conditional return statement" : "in conditional assignment");
   }
 }
@@ -1493,7 +1552,15 @@ bool audit2_post(const SourceBuffer &buf, size_t at, const char *, Diagnostic &d
     while (p != std::string::npos && p > 0 && text[p] == ':' && (text[p - 1] == ':' || text[p + 1] == ':')) {
       p = text.find_last_of(";{}:\n", p - 2);
     }
-    move_to(after_spaces(p == std::string::npos ? 0 : p + 1));
+    const size_t start = after_spaces(p == std::string::npos ? 0 : p + 1);
+    move_to(start);
+    /* IgnoreMacros: a `const` that only a macro writes is left alone. */
+    if (d.check == "readability-const-return-type" &&
+        option_bool("readability-const-return-type", "IgnoreMacros", true)) {
+      const size_t end = std::min(text.find_first_of(";{", start), text.size());
+      static const std::regex written("\\bconst\\b");
+      if (!std::regex_search(text.substr(start, end - start), written)) return false;
+    }
   } else if (d.check == "misc-throw-by-value-catch-by-reference" && text.compare(at, 5, "catch") == 0) {
     const size_t open = text.find('(', at);
     if (open != std::string::npos) {

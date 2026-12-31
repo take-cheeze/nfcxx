@@ -668,7 +668,11 @@ static void use_internal_linkage(Unit &u) {
   const std::string tail = C_mode() ? " can be made static to enforce internal linkage"
                                     : " can be made static or moved into an anonymous namespace to enforce "
                                       "internal linkage";
+  auto analyze = [](const char *what) {
+    return edg_tidy_option_bool("misc-use-internal-linkage", what, TRUE);
+  };
   for (const Fn &f : u.fns) {
+    if (!analyze("AnalyzeFunctions")) break;
     a_routine_ptr r = f.r;
     a_source_correspondence *sc = &r->source_corresp;
     if (f.owner != NULL || f.body == NULL || !linkage_candidate(sc)) continue;
@@ -691,6 +695,7 @@ static void use_internal_linkage(Unit &u) {
     tidy_report(&at, "misc-use-internal-linkage", ("function '" + shown + "'" + tail).c_str());
   }
   for (const Var &vv : u.vars) {
+    if (!analyze("AnalyzeVariables")) break;
     a_variable_ptr v = vv.v;
     a_source_correspondence *sc = &v->source_corresp;
     if (vv.owner != NULL || !linkage_candidate(sc) || v->compiler_generated) continue;
@@ -709,7 +714,7 @@ static void use_internal_linkage(Unit &u) {
     }
     tidy_report(&sc->decl_position, "misc-use-internal-linkage", ("variable '" + n + "'" + tail).c_str());
   }
-  if (C_mode()) return;
+  if (C_mode() || !analyze("AnalyzeTypes")) return;
   for (a_type_ptr t : u.types) {
     a_source_correspondence *sc = &t->source_corresp;
     if (!linkage_candidate(sc) || !here(&sc->decl_position)) continue;
@@ -1215,15 +1220,17 @@ static void std_bit_expr(an_expr_node_ptr e) {
 
 static void std_format_expr(an_expr_node_ptr e) {
   Call c;
-  if (!as_call(e, c) || c.callee == NULL || c.args.empty() ||
-      name_of(&c.callee->source_corresp) != "StrFormat") {
-    return;
+  if (!as_call(e, c) || c.callee == NULL || c.args.empty()) return;
+  const std::string name = name_of(&c.callee->source_corresp);
+  const std::string qualified = tidy_qualified_name(&c.callee->source_corresp);
+  bool listed = false;
+  for (const std::string &p :
+       tidy_option_items("modernize-use-std-format", "StrFormatLikeFunctions", "absl::StrFormat")) {
+    listed = listed || qualified == (p.compare(0, 2, "::") == 0 ? p : "::" + p);
   }
-  a_namespace_ptr ns = namespace_of(&c.callee->source_corresp);
-  while (ns != NULL && ns->is_inline) ns = namespace_of(&ns->source_corresp);
-  if (ns == NULL || name_of(&ns->source_corresp) != "absl" || namespace_of(&ns->source_corresp) != NULL) {
-    return;
-  }
+  if (!listed) return;
+  const char *replacement = edg_tidy_option("modernize-use-std-format", "ReplacementFormatFunction");
+  const std::string with = replacement != NULL ? replacement : "std::format";
   /* the format must be a literal */
   size_t at = offset_of(&e->expr_range.start);
   if (at == std::string::npos) return;
@@ -1241,14 +1248,15 @@ static void std_format_expr(an_expr_node_ptr e) {
     /* positional and written-count conversions cannot be rewritten */
     if (r < t.size() && t[r] == 'n') {
       tidy_report(&e->expr_range.start, "modernize-use-std-format",
-                  "unable to use 'std::format' instead of 'StrFormat' because '%n' is not supported in format "
-                  "string");
+                  ("unable to use '" + with + "' instead of '" + name +
+                   "' because '%n' is not supported in format string").c_str());
       return;
     }
     if (r < t.size() && (t[r] == 'm' || t[r] == '$')) return;
     q = r;
   }
-  tidy_report(&e->expr_range.start, "modernize-use-std-format", "use 'std::format' instead of 'StrFormat'");
+  tidy_report(&e->expr_range.start, "modernize-use-std-format",
+              ("use '" + with + "' instead of '" + name + "'").c_str());
 }
 
 /* ---- performance-string-view-conversions -------------------------------- */
@@ -1706,6 +1714,22 @@ static void coroutine_block(a_statement_ptr body) {
     bool lockable;
   };
   std::vector<Hostile> open;
+  /* RAIITypesList: the types that persist across a suspension. */
+  const std::vector<std::string> raii =
+      tidy_option_items("misc-coroutine-hostile-raii", "RAIITypesList", "std::lock_guard;std::scoped_lock");
+  auto listed = [&](a_type_ptr t) {
+    t = bare(t);
+    if (!is_class(t)) return false;
+    std::string qualified = tidy_qualified_name(&t->source_corresp);
+    for (const std::string &p : raii) {
+      const std::string tail = p.compare(0, 2, "::") == 0 ? p : "::" + p;
+      if (qualified.size() >= tail.size() &&
+          qualified.compare(qualified.size() - tail.size(), tail.size(), tail) == 0) {
+        return true;
+      }
+    }
+    return false;
+  };
   std::function<void(a_statement_ptr)> visit = [&](a_statement_ptr s) {
     if (s == NULL) return;
     auto suspends = [&](a_statement_ptr in) {
@@ -1739,7 +1763,7 @@ static void coroutine_block(a_statement_ptr body) {
               if (a->name != NULL && strcmp(a->name, "scoped_lockable") == 0) lockable = true;
             }
           }
-          if (lockable || std_record(t, "lock_guard") || std_record(t, "scoped_lock")) {
+          if (lockable || listed(t)) {
             open.push_back({lv, lockable});
           }
         }
@@ -2635,6 +2659,10 @@ static void qualified_alias(a_type_ptr alias) {
     return;
   }
   if (tc->is_local_to_function) return;
+  if ((sc->is_class_member || sc->is_local_to_function) &&
+      edg_tidy_option_bool("readability-redundant-qualified-alias", "OnlyNamespaceScope", FALSE)) {
+    return;
+  }
   tidy_report(&sc->decl_position, "readability-redundant-qualified-alias",
               "type alias is redundant; use a using-declaration instead");
 }

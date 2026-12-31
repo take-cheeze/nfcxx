@@ -51,7 +51,7 @@ build_own() {   # NAME
   fi
   echo "ok   $1.cu builds"
 }
-build target & build_own warp & build_own rounding & build_native cub "$root/lib/cuda/cub/device.cu" & build fmad NFCXX_CUDA_FMAD=0 & build_native native & build_native lanes "$out/lanes_expect.o" &
+build target & build_own warp & build_own rounding & build_own language & build_own library & build_own stdlib & build_native cub "$root/lib/cuda/cub/device.cu" & build fmad NFCXX_CUDA_FMAD=0 & build_native native & build_native lanes "$out/lanes_expect.o" &
 build_halves floats NFCXX_UNUSED=1 & build_halves bits NFCXX_CPU_HALF_FLOATS=0 & wait
 [ -x "$out/target" ] && [ -x "$out/fmad" ] && [ -x "$out/native" ] && [ -x "$out/lanes" ] && [ -x "$out/halves-floats" ] && [ -x "$out/halves-bits" ] && [ -x "$out/warp" ] && [ -x "$out/rounding" ] && [ -x "$out/cub" ] || exit 1
 [ -n "${NFCXX_HEXAGON_WORKER:-}" ] || { echo "SKIP: cuda hexagon: no NFCXX_HEXAGON_WORKER for the runs"; exit 0; }
@@ -73,6 +73,36 @@ for threads in 1 4; do
 done
 for threads in 1 4; do run "warp.cu: every thread's values are the host's on $threads threads of the DSP" env NFCXX_HEXAGON_THREADS=$threads "$out/warp"; done
 for threads in 1 4; do run "rounding.cu: floors, a sum rounded down and e4m3 are the host's on $threads threads of the DSP" env NFCXX_HEXAGON_THREADS=$threads "$out/rounding"; done
+# What a processor's kernels may use beyond a GPU's (tests/cuda/cpu/language.cu): printf (the DSP's text comes back with the
+# launch's answer), calls through pointers, variable-length arrays, bit-fields.
+want_language=$'thread 0 value 1.50 big 5000000000   str|7   |x 100%\nthread 1 value 1.50 big 5000000001   str|7   |x 100%\nthread 2 value 1.50 big 5000000002   str|7   |x 100%\nlanguage: 0 wrong'
+if [ -x "$out/language" ]; then
+  for threads in 1 4; do
+    got=$(NFCXX_HEXAGON_THREADS=$threads timeout 120 "$out/language" 2>&1)
+    [ "$got" = "$want_language" ] && echo "ok   language.cu: printf, function pointers and tables of them, virtual calls, variable-length arrays, alloca, structs through function pointers and bit-fields on $threads threads of the DSP" ||
+      { echo "$got" | tail -n 5; echo "FAIL language.cu on $threads threads of the DSP"; rc=1; }
+  done
+else
+  echo "FAIL language.cu does not build for hexagon"; rc=1
+fi
+# The C library in kernels (tests/cuda/cpu/library.cu): math in both precisions, strings and memory, the heap, more atomics.
+if [ -x "$out/library" ]; then
+  for threads in 1 4; do
+    got=$(NFCXX_HEXAGON_THREADS=$threads timeout 120 "$out/library" 2>&1)
+    [ "$got" = "library: 0 wrong" ] && echo "ok   library.cu: the C library's math, strings and heap, CUDA's integer and atomic functions on $threads threads of the DSP" ||
+      { echo "$got" | tail -n 5; echo "FAIL library.cu on $threads threads of the DSP"; rc=1; }
+  done
+else
+  echo "FAIL library.cu does not build"; rc=1
+fi
+# The standard library's names in kernels (tests/cuda/cpu/stdlib.cu): min, max, swap, abs, the math's overloads, limits, pair, array, traits.
+if [ -x "$out/stdlib" ]; then
+  got=$(NFCXX_HEXAGON_THREADS=4 timeout 120 "$out/stdlib" cpu 2>&1)
+  [ "$got" = "stdlib: 0 wrong" ] && echo "ok   stdlib.cu: the standard library's functions, limits, pair, array and traits in a kernel of the DSP" ||
+    { echo "$got" | tail -n 5; echo "FAIL stdlib.cu of the DSP"; rc=1; }
+else
+  echo "FAIL stdlib.cu does not build"; rc=1
+fi
 run "cub.cu: sort, sums and selection are the host's, compiled, on the DSP" "$out/cub"
 for threads in 1 4; do   # written by hand (lib/cuda/cpu/native/cub.c): the report has to name all eight kernels
   got=$(NFCXX_HEXAGON_THREADS=$threads NFCXX_CPU_TRACE=1 NFCXX_CUDA_NATIVE="$out/cub.o" timeout 120 "$out/cub" 2>&1); s=$?
@@ -84,4 +114,26 @@ for threads in 1 4; do
   run "native.cu runs with its kernel written by hand on $threads threads of the DSP" env NFCXX_HEXAGON_THREADS=$threads NFCXX_CUDA_NATIVE="$out/kernels.o" "$out/native" native
 done
 run "lanes.cu: the DSP's vector operations are the host's" env NFCXX_CUDA_NATIVE="$out/lanes.o" "$out/lanes"
+# std::execution::par_unseq (scripts/stdpar-build.rb --target=hexagon, docs/notes/stdpar.md): the algorithms' results, and what
+# the host and the device see of each other's writes. Loops must have run on the DSP, and with NFCXX_STDPAR=0 all on the host.
+sp=$root/tests/cuda/stdpar
+# (exec.cpp: the same through stdexec's bulk on nfcxx_stdexec::device_scheduler, with NFCXX_STDEXEC_INCLUDE=stdexec's include directory)
+tests="algo mirror math"
+[ -n "${NFCXX_STDEXEC_INCLUDE:-}" ] && tests="$tests exec" || echo "SKIP: stdpar exec.cpp: needs NFCXX_STDEXEC_INCLUDE"
+for t in $tests; do
+  "$root/scripts/stdpar-build.rb" --target=hexagon $([ $t = exec ] && echo "-std=c++20 -I$NFCXX_STDEXEC_INCLUDE") "$sp/$t.cpp" -o "$out/stdpar_$t" > "$out/log.stdpar_$t" 2>&1 &
+done
+wait
+for t in $tests; do
+  if [ -x "$out/stdpar_$t" ]; then
+    got=$(NFCXX_STDPAR_TRACE=1 timeout 120 "$out/stdpar_$t" 2> "$out/trace"); s=$?
+    [ $s = 0 ] && [ "$got" = "stdpar $t: 0 wrong" ] && grep -q "stdpar: device" "$out/trace" && echo "ok   stdpar $t.cpp on the DSP ($(grep -c 'stdpar: device' "$out/trace") loops, $(grep -c 'stdpar: host' "$out/trace") on the host)" ||
+      { tail -n 5 "$out/trace"; echo "FAIL stdpar $t.cpp on the DSP: status $s, $got"; rc=1; }
+    got=$(NFCXX_STDPAR=0 NFCXX_STDPAR_TRACE=1 timeout 120 "$out/stdpar_$t" 2> "$out/trace"); s=$?
+    [ $s = 0 ] && [ "$got" = "stdpar $t: 0 wrong" ] && ! grep -q "stdpar: device" "$out/trace" && echo "ok   stdpar $t.cpp with NFCXX_STDPAR=0" ||
+      { tail -n 5 "$out/trace"; echo "FAIL stdpar $t.cpp with NFCXX_STDPAR=0: status $s, $got"; rc=1; }
+  else
+    grep -v '^ *$' "$out/log.stdpar_$t" | tail -n 20; echo "FAIL stdpar $t.cpp does not build for hexagon"; rc=1
+  fi
+done
 exit $rc

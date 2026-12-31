@@ -355,6 +355,20 @@ struct Piece {
 std::vector<Piece> top_pieces(const std::string &text);
 std::string member_qualifier_placeholder();  // replaced by the real member_qualifier below
 
+// The `std::name`s a text has, each once.
+static std::vector<std::string> std_names_of(const std::string &s) {
+  std::vector<std::string> v;
+  for (size_t p = s.find("std::"); p != std::string::npos; p = s.find("std::", p + 5)) {
+    if (p > 0 && (ident_c((unsigned char)s[p - 1]) || s[p - 1] == ':')) continue;
+    size_t e = p + 5;
+    while (e < s.size() && ident_c((unsigned char)s[e])) e++;
+    if (e == p + 5) continue;
+    const std::string n = s.substr(p, e - p);
+    if (std::find(v.begin(), v.end(), n) == v.end()) v.push_back(n);
+  }
+  return v;
+}
+
 // The minimal std::initializer_list the device unit needs for a range-for over a braced list (see the needed block).
 static const char *const INIT_LIST_DEF =
     "namespace std {\n"
@@ -2115,6 +2129,23 @@ static bool scalar_device_const(const std::string &text) {
   }
   return is_const && scalar;
 }
+// A device constant of another type with an initializer (`__device__ const Op ops[2] = {{f, 1}, {g, 2}};`, a table of pointers
+// to functions): kept as the scalar ones are. An emitter that has no such table refuses it by its name.
+static bool device_const(const std::string &text) {
+  if (scalar_device_const(text)) return true;
+  const std::string t = blank_comments(text);
+  const size_t eq = t.find('=');
+  if (eq == std::string::npos) return false;
+  const std::string head = t.substr(0, eq);
+  // const applies to the object: no pointer declarator, or `*const`
+  const size_t star = head.rfind('*');
+  const std::vector<std::string> toks = tokens_of(head);
+  if (std::find(toks.begin(), toks.end(), "const") == toks.end()) return false;
+  if (star == std::string::npos) return true;
+  size_t k = star + 1;
+  while (k < head.size() && isspace((unsigned char)head[k])) k++;
+  return head.compare(k, 5, "const") == 0;
+}
 
 // The declaration of a mutable `__device__` or `__constant__` variable (`static __device__ float t[4] = {...};`,
 // `extern __constant__ P p;`), which the host reaches by its symbol (cudaMemcpyToSymbol): its names and its storage words.
@@ -3793,7 +3824,10 @@ bool code_only(const std::string &s) {
 
 // Ruby brace_is_initializer? (line 1991): a depth-0 `{` after `=` in its piece is an initializer list, not a body.
 bool brace_is_initializer(const std::string &chunk) {
-  if (str_index(chunk, "(", 0) >= 0) return false;
+  // (a brace right after `=` is one also where the declarator has parentheses: `int (*const table[3])(int) = {f, g, h};`)
+  const std::string head = strip(blank_comments(chunk));
+  const bool after_eq = head.size() > 1 && head.back() == '=' && std::string("=!<>+-*/%&|^").find(head[head.size() - 2]) == std::string::npos;
+  if (!after_eq && str_index(chunk, "(", 0) >= 0) return false;
   std::vector<std::string> toks = tokens_of(chunk);
   if (toks.empty()) return false;
   static const std::vector<std::string> kw = {"struct", "class", "union", "enum", "namespace", "template", "operator"};
@@ -4405,6 +4439,29 @@ std::string resolve_conditionals(const std::string &text, Defs &defs) {
   return joined;
 }
 
+// The text with the parameter lists of its leading `template <...>` heads blanked: what a declaration declares is after them.
+std::string blank_template_params(std::string t) {
+  long i = 0;
+  for (;;) {
+    while (i < (long)t.size() && white_c(ch(t, i))) i += 1;
+    if (sl_n(t, i, 8) != "template" || ident_c(ch(t, i + 8))) return t;
+    long k = i + 8;
+    while (k < (long)t.size() && white_c(ch(t, k))) k += 1;
+    if (ch(t, k) != '<') return t;
+    long depth = 0, paren = 0, e = k;
+    for (; e < (long)t.size(); e++) {
+      const int c = ch(t, e);
+      if (c == '(' || c == '[' || c == '{') paren += 1;
+      else if (c == ')' || c == ']' || c == '}') paren -= 1;
+      else if (paren == 0 && c == '<') depth += 1;
+      else if (paren == 0 && c == '>' && --depth == 0) break;
+    }
+    if (e >= (long)t.size()) return t;
+    for (long x = k + 1; x < e; x++)
+      if (t[x] != '\n') t[x] = ' ';
+    i = e + 1;
+  }
+}
 // Ruby tag_after (line 2498): the identifier written right after the first whole-word occurrence of kw, or "" (nil).
 std::string tag_after_plain(const std::string &t, const std::string &kw);
 // `struct a::b {` names b (a definition, or an explicit specialization, of a member of a).
@@ -5892,7 +5949,7 @@ std::pair<std::string, std::vector<std::string>> device_tu(const std::string &te
       continue;
     }
     if (str_index(pc.text, "__device__", 0) >= 0 && !pc.body && str_index(pc.text, "(", 0) < 0 &&
-        !scalar_device_const(pc.text))
+        !device_const(pc.text))
       refuse("device variable: " + sl(strip(pc.text), 0, 60));
     if (pc.body) {
       bool has_g = std::find(pc.toks.begin(), pc.toks.end(), "__global__") != pc.toks.end();
@@ -5930,11 +5987,13 @@ std::pair<std::string, std::vector<std::string>> device_tu(const std::string &te
       }
       bool fn = !kernel && !has_tag(pc.toks) && !name.empty() && name != "operator" && str_index(pc.text, "(", 0) >= 0;
       // A class or enum with device code is kept when its tag is needed (a type is named to be used), with its members.
+      // (the parameters of a template are not the tag: `template <class T> struct A` names A)
+      const std::string no_params = blank_template_params(blank_comments(pc.text));
       std::string tag_kw;
-      for (const auto &tk : pc.toks)
+      for (const auto &tk : tokens_of(no_params))
         if (tk == "struct" || tk == "class" || tk == "union" || tk == "enum") { tag_kw = tk; break; }
       if (!kernel && !fn && !tag_kw.empty() && !function_head(blank_comments(pc.text))) {
-        std::string t = blank_comments(pc.text);
+        std::string t = no_params;
         std::string tag = tag_after(t, tag_kw);
         if (tag_kw == "enum" && (tag == "class" || tag == "struct")) tag = tag_after(t, tag);
         if (!tag.empty()) {
@@ -5991,7 +6050,7 @@ std::pair<std::string, std::vector<std::string>> device_tu(const std::string &te
         pc.keep = true;
         seeds.insert(seeds.end(), pc.toks.begin(), pc.toks.end());
       }
-    } else if (scalar_device_const(pc.text)) {
+    } else if (device_const(pc.text)) {
       // a const table (`static __device__ __constant__ const uint8_t t[256] = {...};`): the prelude has no __constant__
       pc.text = remove_words(pc.text, {"__constant__"});
     }
@@ -6158,12 +6217,19 @@ std::pair<std::string, std::vector<std::string>> device_tu(const std::string &te
     for (const auto &x : tokens_of(COOP_DEF)) needed[x] = true;
   if (needed["this_grid"] || needed["grid_group"])
     for (const auto &x : tokens_of(GRID_DEF)) needed[x] = true;
+  // The standard library's names that device code may use are builtins under their qualified names (`std::min`: the device
+  // unit has no host headers), which the kept pieces name.
+  for (const auto &pc : pieces)
+    if (pc.keep)
+      for (const auto &x : std_names_of(pc.text)) needed[x] = true;
   // A builtin that is emitted names the builtins its own text uses (the cooperative-groups tile uses threadIdx).
   for (bool grew = true; grew;) {
     grew = false;
     for (const auto &kv : builtin_defs_table()) {
       if (!needed[kv.first]) continue;
       for (const auto &x : tokens_of(kv.second))
+        if (!needed[x]) { needed[x] = true; grew = true; }
+      for (const auto &x : std_names_of(kv.second))
         if (!needed[x]) { needed[x] = true; grew = true; }
     }
   }

@@ -875,6 +875,28 @@ struct Parser {
         q.tab = std::move(t);
         return;
       }
+      case "rare"_k:   // the block is run rarely: cold (build_cfg)
+        f.blk[cur].rare = true;
+        return;
+      case "own"_k: {   // the alloc's memory is the function's own between two calls (Opt::delay)
+        Ref r = ref(ptr());
+        if (r <= 0) lx.fail("own of what is not a temporary");
+        f.own.push_back(r);
+        return;
+      }
+      case "dead"_k: {   // N bytes at an address are dead until they are stored again: a store of V that Opt::delay may drop
+        Ref p = ref(ptr());
+        lx.need(',');
+        int64_t n = lx.number(), v = 0;
+        if (n != 1 && n != 2 && n != 4 && n != 8) lx.fail("dead of a size that is not 1, 2, 4 or 8");
+        if (lx.eat(',')) v = lx.number();
+        Ins &i = add(Store, n == 8 ? L : W, 0);
+        i.a = f.number(v);
+        i.b = p;
+        i.size = (uint8_t)n;
+        i.sign = true;
+        return;
+      }
       case "dbgloc"_k: {
         dirs = true;
         auto place = [&]() {

@@ -60,9 +60,10 @@ else bad "call without a contract did not build"; cat "$tmp/err"; fi
 printf 'int g(int);\nint *h(int);\nint main(int c, char **) { return *h(g(c)); }\n' >"$tmp/apart.cpp"
 if ! $nfcxx -fborrowck -c "$tmp/apart.cpp" -o "$tmp/apart.o" 2>"$tmp/err"; then bad "calls that reach no local did not build"; cat "$tmp/err"
 elif grep -q 'partly checked' "$tmp/err"; then bad "calls that reach no local: a note"; cat "$tmp/err"; else ok "calls that reach no local leave the function checked whole"; fi
-# A checker that the kernel kills for lack of memory: a note, and the build goes on.
+# A checker that the kernel kills for lack of memory: a note, and the build goes on. (The checker's command names its script
+# under scripts/mrb.rb and its native build when the driver starts that itself.)
 mkdir -p "$tmp/shim"
-printf '#!/bin/sh\ncase "$*" in *pathb-borrowck.rb*) kill -9 $$;; esac\nexec "%s" "$@"\n' "$(command -v timeout)" >"$tmp/shim/timeout"
+printf '#!/bin/sh\ncase "$*" in *pathb-borrowck*) kill -9 $$;; esac\nexec "%s" "$@"\n' "$(command -v timeout)" >"$tmp/shim/timeout"
 chmod +x "$tmp/shim/timeout"
 if PATH="$tmp/shim:$PATH" $nfcxx -fborrowck -c "$cases/ok.cpp" -o "$tmp/killed.o" 2>"$tmp/err" && grep -q 'borrow check not run: the checker was killed' "$tmp/err"
 then ok "a checker that is killed is a note and the program builds"; else bad "a killed checker"; cat "$tmp/err"; fi
@@ -174,6 +175,17 @@ else bad "vector_ok.cpp did not build and run"; cat "$tmp/err"; fi
 if $nfcxx -fborrowck "$cases/vector_invalidate.cpp" -o "$tmp/vinv" 2>"$tmp/err"; then bad "an invalidated element pointer was built"
 elif grep -q 'loan-conflict: xs' "$tmp/err"; then ok "an element pointer used after push_back fails the build"
 else bad "vector_invalidate.cpp: no diagnostic"; cat "$tmp/err"; fi
+# 14b. The same where a function of the program does the push_back (ElementMoves; docs/notes/pathb-borrowck.md, "A callee that
+#      gives a container a new array"): each caller of regrow_bad.cpp is reported, and none of regrow_ok.cpp, which runs.
+if $nfcxx -fborrowck "$cases/regrow_bad.cpp" -o "$tmp/regrow" 2>"$tmp/err"; then bad "a pointer used after a callee's push_back was built"
+else
+  for want in '_Z6directi: loan-conflict: v ' '_Z6nestedi: loan-conflict: v ' '_Z6memberi: loan-conflict: b ' '_Z4texti: loan-conflict: s ' '_Z6secondi: loan-conflict: v '; do
+    grep -q "^$want" "$tmp/err" && ok "regrow_bad.cpp: ${want%%:*}" || { bad "regrow_bad.cpp: no $want"; cat "$tmp/err"; }
+  done
+fi
+if $nfcxx -fborrowck "$cases/regrow_ok.cpp" -o "$tmp/regrow_ok" 2>"$tmp/err" && "$tmp/regrow_ok"; then
+  if grep -q 'borrow check' "$tmp/err"; then bad "regrow_ok.cpp: a note or an error"; cat "$tmp/err"; else ok "regrow_ok.cpp is checked in full and runs"; fi
+else bad "regrow_ok.cpp did not build and run"; cat "$tmp/err"; fi
 
 # 15. std::map, std::set and std::runtime_error through scripts/pathb-stdlib.effects; a pointer to a mapped value used
 #     after clear() (which frees the node) fails the build.
@@ -357,6 +369,41 @@ NFCXX_BORROWCK_CACHE=$kept $nfcxx -fborrowck -c "$tmp/keep_ok.cpp" -o "$tmp/keep
 # (a damaged entry is not used)
 find "$kept" -type f -exec sh -c 'for f; do tail -c +2 "$f" > "$f.x"; mv "$f.x" "$f"; done' sh {} +
 NFCXX_BORROWCK_CACHE=$kept $nfcxx -fborrowck -c "$tmp/keep_bad.cpp" -o "$tmp/keep.o" 2>"$tmp/err" && bad "cache: damaged entries hide an error" || ok "cache: damaged entries are not used"
+
+# What a callee does with the elements of a container is no part of its summary (TakesBuffer finds it in the bodies): the caller's text
+# and the summary of hand are the same in both programs, so the key of the caller has that fact too. Each program gets the answer it
+# gets with nothing kept, whichever of them filled the directory.
+takes="$tmp/takes"
+hand='#include <vector>\n__attribute__((noinline)) void hand(std::vector<int> &to, std::vector<int> &from, int n) { if (n > 100) throw 1; %s }\nint caller(int n) { std::vector<int> v(3, n); std::vector<int> k; int *q = v.data(); hand(k, v, n); return *q; }\n'
+printf "$hand" 'to = std::move(from);' > "$tmp/take_mv.cpp"
+printf "$hand" 'to = from; from.clear(); from.shrink_to_fit();' > "$tmp/take_cp.cpp"
+for name in take_mv take_cp; do NFCXX_BORROWCK_CACHE=0 $nfcxx -fborrowck -c "$tmp/$name.cpp" -o "$tmp/take.o" 2>"$tmp/$name.plain" || true; done
+for round in cold kept; do
+  for name in take_mv take_cp; do
+    NFCXX_BORROWCK_CACHE=$takes $nfcxx -fborrowck -c "$tmp/$name.cpp" -o "$tmp/take.o" 2>"$tmp/err" || true
+    if cmp -s "$tmp/$name.plain" "$tmp/err"; then ok "cache ($round): $name is judged by what its own callee moves"
+    else bad "cache ($round): $name got another program's answer"; diff "$tmp/$name.plain" "$tmp/err"; fi
+  done
+done
+
+# And whether a callee gives a container a new array (ElementMoves) is no part of its summary either.
+regrows="$tmp/regrows"
+fill='#include <vector>\n__attribute__((noinline)) void fill(std::vector<int> &v, int n) { if (n > 100) throw 1; %s }\nint caller(int n) { std::vector<int> v(3, n); int *q = v.data(); fill(v, n); return *q; }\n'
+printf "$fill" 'v.push_back(n);' > "$tmp/fill_push.cpp"
+printf "$fill" 'v.back() = n;' > "$tmp/fill_set.cpp"
+for name in fill_push fill_set; do NFCXX_BORROWCK_CACHE=0 $nfcxx -fborrowck -c "$tmp/$name.cpp" -o "$tmp/fill.o" 2>"$tmp/$name.plain" || true; done
+grep -q 'loan-conflict: v' "$tmp/fill_push.plain" && ! grep -q 'borrow check' "$tmp/fill_set.plain" && ok "cache: the two callees differ with nothing kept" \
+  || { bad "cache: fill_push and fill_set"; cat "$tmp/fill_push.plain" "$tmp/fill_set.plain"; }
+for order in "fill_set fill_push" "fill_push fill_set"; do
+  rm -rf "$regrows"
+  for round in cold kept; do
+    for name in $order; do
+      NFCXX_BORROWCK_CACHE=$regrows $nfcxx -fborrowck -c "$tmp/$name.cpp" -o "$tmp/fill.o" 2>"$tmp/err" || true
+      if cmp -s "$tmp/$name.plain" "$tmp/err"; then ok "cache ($round, $order): $name is judged by what its own callee does to the vector"
+      else bad "cache ($round, $order): $name got another program's answer"; diff "$tmp/$name.plain" "$tmp/err"; fi
+    done
+  done
+done
 
 # The same for the walk that looks for released memory (HeapUse): the caller's text does not change, what its callee releases does.
 heapcache="$tmp/heapkept"

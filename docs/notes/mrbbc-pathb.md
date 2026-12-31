@@ -1610,7 +1610,7 @@ does not hide a kind. A send to a proved class then takes the method or the vari
 It is right only while the program's own code is all that calls its methods and stores its variables, so:
 
 - a name also in a Symbol, an alias, a builtin, a hook or a native gives its parameters no kind;
-- a program that computes a call (`send`, `define_method`, `instance_variable_set`, `inject(sym)` of an unknown Symbol, ...)
+- a program that computes a call (`send`, `method(x)`, `define_method`, `instance_variable_set`, `inject(sym)` of an unknown Symbol, ...)
   or loads code has no type flow at all. Loading code is Kernel's `load`, and, without `--closed-requires`,
   `require`, `require_relative` and `autoload`, which may name a file the program lacks;
 - a `method_missing` that an instance method of a class or module declares (`METHOD_MISSING`) costs only what may reach it: a
@@ -1622,6 +1622,129 @@ It is right only while the program's own code is all that calls its methods and 
   `@name` for a variable they set), `--native-owners=FILE`, and `--type-flow-in=SCOPE` for each module or class whose instances
   no native, other image or `Marshal.load` makes or changes. `--type-flow-apart=SCOPE` names the program's other modules whose code
   never holds an object of those. The lowerer cannot check the last two. A wrong one is a miscompile.
+
+`INIT_HELPERS` decides "every `initialize` sets it before self can be read". The walk (`flow_assured`) follows the jumps of
+the body, so a variable counts when every path to a return has stored it, and three things that hold self without handing it
+on:
+
+- a call on self to the one method the object can have by the name (a method of a class on the chain that no subclass,
+  module or singleton has another of, called with plain arguments): the callee's body is walked with the arguments the call
+  passes when they are literals (`true`, `false`, `nil`, a Symbol, a `key: literal` Hash), so `opt.fetch(:key, default)` of
+  such a Hash has its value and a jump on it goes one way (`reset(mapping: false)` skips the arm that hands self on);
+- a block given at once to a builtin that runs it before it returns, on a literal Array, Hash, Range or Integer
+  (`0x20.times { ... }`), when the block's body has no self as a value, no call on self, no closure and no `return`;
+- `eval` of a String, which raises (`mrbbc_eval_string`): the path ends there.
+
+Anything else that holds self ends the count (a `self` value, any other call on self, a kept block, `super`, which first adds
+what the superclass's `initialize` sets): what is stored after it is not counted. Nothing is counted from a body with a
+`rescue` or an `ensure` (a store may be skipped), from a walk that meets a recursion, or from above when a module has an
+`initialize` (it may be the one `super` runs). A body the walk covers (an `initialize`, a helper, a block run at once) may run
+before the variable is set, so a read there is nil-or-kind unless every path of every walk to it has stored the variable
+(`g_flow.init_read`). `MRBBC_FLOW_INIT=Class` says where self escapes in that class's `initialize`.
+
+`METHOD_LITERAL`: `method(:name)` and `public_method(:name)` of a literal name that only methods of the program have (not a
+builtin's, a native's or one of the calls that run a method by name) do not turn type flow off. The Method object runs a
+method of the name on a receiver and with arguments the facts do not follow, as a `&:name` does: the name's methods have
+parameters of no kind, an Array they return is out of the flow, and the call of the Method gives anything. A computed name
+(`method(x)`) still turns type flow off.
+
+`COMPUTED_SEND_GUARD` (`--no-send-guard` turns it off; not with `--no-static-dynamic-sends` or `--module`): a computed
+send (`send`, `__send__` or `public_send` of a name no literal gives) does not turn type flow off. Two things make that
+sound.
+
+- The methods of the program it may select take anything (`flow_send_names`, in the fixpoint, so the receiver's kind is
+  used): every method the receiver may have (`flow_targets`: its class's family for an instance of a known class, none of
+  the program's own classes for a number or a boolean, every method for a receiver of no kind) that takes the send's count
+  of arguments (any count with a splat or keywords). Their parameters and keywords have no kind, a writer among them stores
+  anything, an Array they return or a reader hands out is out of the flow, and so are the Arrays the send passes and its
+  receiver. The send's own result has no kind. A name that is one of a few literals (`send(flag ? :a : :b)`,
+  `reaching_names`) selects the methods of those names only.
+- The names the flow reads at the sends that spell them are refused by the runtime when a computed send selects one
+  (`flow_guard_names`, emitted as two texts and given to `mrbbc_send_guard_init` first thing in `mrb_irep_0`, only when
+  the flow is on and the program has such a send). Strict, whatever the receiver's method is: the names `flow_refusal`
+  refuses or checks by their spelling alone (`kFlowComputed`: the send family, `method` and the other Method makers,
+  `define_method`, `instance_variable_set`, `remove_instance_variable`, `allocate`, `each_object`, the evals, `binding`,
+  `callcc`; `inject`, `reduce`, `to_enum`, `enum_for` and `to_proc`, which call a method by a Symbol), and `initialize`,
+  whose parameters have the kinds the `new` sites give. Refused when the receiver has no method of the program's of the
+  name (the builtin would answer; a method of the program's is selected as any other): `require`, `require_relative`,
+  `load`, `autoload`, `new`, `include`, `extend`, `prepend`, the `attr` family and `instance_variable_get`. The error is a
+  NotImplementedError that names `--no-send-guard`.
+
+The check runs where the runtime looks a computed name up (`mrbbc_find_dyn`, also for a name with an id past the symbol
+table, and `mrbbc_send_splat`'s lookup), after the lookup and before the answer is kept: a refused name is never in
+DYN_SEND_CACHE, DYN_SEND_CELL or SPLAT_KEPT's answers, so a kept hit needs no check and costs what it did. A send whose
+name is one of a few literals may be bound without the runtime's lookup, so a guarded name among them turns the flow off
+at build time instead. The rebinders stay `static_dyn_check`'s.
+
+`METHOD_BUILTIN`: `method(:name)` of a literal name of a builtin that reads or stores an element, compares or counts
+(`[]`, `[]=`, `<<`, `push`, `fetch`, `key?`, `include?`, `size`, `length`, the arithmetic and comparison operators, `to_s`,
+`to_i`, `inspect`) leaves type flow on too. The Method runs the builtin on the receiver with arguments the flow does not
+see: the receiver's Array or Hash is out of the flow at the `method` call (as at any call the flow does not know), and a
+method of the program's of the name takes anything. Any other builtin's name still turns type flow off.
+
+`IVAR_SET`: `instance_variable_set` does not turn type flow off where the variables it may store are known.
+
+- A literal name (`x.instance_variable_set(:@v, y)`, any receiver): the variables of that name have no kind, in every
+  class (`g_flow.ivar_none`).
+- A computed name in self, in a method (or a block that runs with the method's self) of a class: no variable of the
+  classes self may be of has a kind (`g_flow.ivar_any`: the class, and by `flow_ivar` every class above or below it). In
+  a method of a module: of every class that has the module among its ancestors or a mixin the lowering could not name;
+  not in a program that names `extend` (an object's own class is then not known).
+- A computed name in any other receiver (`g_flow.ivar_sites`): the fixpoint adds the receiver's class to
+  `g_flow.ivar_any` where it has a kind; a receiver of no known class, or a class or module itself, leaves no variable
+  of any class with a kind (`g_flow.ivar_all`): the parameters, results and Array elements keep theirs. The value
+  stored is out of the Array flow.
+- A class variable's name and `remove_instance_variable` turn type flow off, as before. A computed send of
+  `instance_variable_set` is the guard's (`COMPUTED_SEND_GUARD`).
+
+`RUNTIME_READERS`: an `attr_reader` (or `attr`) of names known at run time does not turn type flow off when every one is
+made in the body of a class of the program's, or in a block of that body that runs with the class as self
+(`flow_dyn_readers`; `g_flow.dyn_classes` has the classes). Such a reader is a method of that class or of a subclass, so a
+receiver that may be an instance of one of the classes, of one above or of one below (`flow_dyn_reach`: any receiver but a
+number, a boolean, nil, a class or a module itself, or an instance of a class apart) may run it:
+
+- a call with no argument on such a receiver gives anything (`flow_result`, which the lowering gives the count of
+  arguments), whatever the program's methods of the name return;
+- an Array stored in an instance variable of such a class, by a store or a writer, is out of the flow (the reader hands
+  it out);
+- no variable of such a class counts as set by `initialize` (INIT_HELPERS): the reader may be the method a call in an
+  `initialize` runs.
+
+The variables keep their kinds (a reader stores nothing). A site in a `def self.name` of such a class's body (or in a
+`class << self` def) counts as one of the class's: self there is the class or a subclass, never a singleton class.
+
+`RUNTIME_WRITERS`: with an `attr_writer` or `attr_accessor` among those sites, the classes also get stores of no known
+kind: no variable of theirs has a kind (`g_flow.ivar_any`, as IVAR_SET's computed name in self), a call of a `name=`
+with one argument on a receiver that may reach one gives anything, and an Array given to such a call is out of the flow.
+
+An accessor made in a module's body or method, in a `class <<` body, in another object's method, on a receiver other
+than self or by a computed send, a Struct of members known at run time, a program's own `attr_*` and `define_method`
+still turn type flow off (`Shared::dyn_other_scope`): self there may be a singleton class or any class, and the calls on
+classes and `new` would lose their facts too. With the classes known, the flow takes a send to an Array or a Hash of a literal
+as the builtin's (`arrs_core_name`), as in a program without such readers; the lowering of that send is not changed.
+
+A `require` turns type flow off unless the build says that every file one names is compiled in (`--closed-requires`,
+`MRBBC_CLOSED_REQUIRES`, which a build of several sources sets). A build of one source that is a bundle of the whole
+program says so with `closed_requires: true` (`ScriptWorldMrbbcBuild.build`): optcarrot's bundle does, as its remaining
+requires (`zlib`, `stackprof`) name no file of it and are no-ops in the lowered program.
+
+`METHOD_COMPUTED`: `method(name)` of a name no literal gives is a computed send its Method's callers make later. The site
+is one of the guard's (`g_flow.send_sites`, `method_sites`): every method the receiver may have, of any count of
+parameters, takes anything, an Array the receiver is leaves the flow, and the runtime makes the guard's test where it
+makes the Method (`mrbbc_method_new`: "a computed method of 'name' is not supported ..."). `public_method` of a computed
+name, and a Method given as a block argument (`&m`, "a computed block argument"), still turn type flow off.
+
+The splat form (`send(*args)`, `mrbbc_send_splat`) makes the same two tests where it looks the name up
+(`send_splat_rest`): the static test of a rebinder's name (`static_dyn_check`; a name the program does not use
+statically misses the lookup there, and is a NoMethodError or a builtin's call) and the guard's.
+
+`ALIAS_BY_NAME`: the flow reads the calls by name (`send`, `instance_variable_set`, `define_method`, `method`, `new`,
+`require` and the other guarded names of `COMPUTED_SEND_GUARD`) at the sends that spell them. An `alias` or `alias_method`
+of one of those names, or of such an alias, is that call under a name the flow does not read, so the program has no
+type flow ("an alias of a call by name"); nor with an `alias_method` whose two names the lowering does not read (computed
+names, another receiver: "an alias of a computed name"), which may be one and names a body no send was read under. A
+computed send may not select `alias_method` (the guard's strict names). `method(:send)`, `public_method`,
+`instance_method`, `:send.to_proc` and `&:send` turn type flow off by the rules above.
 
 With `--type-flow-in`, a note says why there is no type flow. `--no-type-flow` turns it off, and `--report-facts` lists the kinds.
 
@@ -2289,6 +2412,25 @@ which are lowered as anywhere, so an error is the calls' own. The rule holds whe
 (`ary_operand_core`: no method of these names on a core class, no alias, `define_method` or name made at run time that could be one;
 never in module mode); another class may have its own `bytesplice`, as only a String is stored into. Not in size builds.
 
+**The store at the call of a method that is only the store** (WORD_STORE_CALL, `word_store_callee`). A method of three parameters
+whose body is one WORD_STORE of them, `def put32(out, at, v) = out.bytesplice(at, 4, [v].pack("V"))`, is what a program writes
+once and calls from every loop. A self call that is bound direct to such a method copies the String, the place, the length and
+the value to four slots and asks `mrbbc_str_store` first; when it stored, the call's value is the String and no call is made
+(no frame, no arguments' vector). When it did not, the call is made as anywhere, so every error is the method's own. The
+arguments are read from the frame, so a site with one held unboxed is left. It is part of CALL_INLINE (`--no-inline-calls`
+turns it off) and rests on the same proof as any direct-bound self call, plus WORD_STORE's `ary_operand_core`.
+`tests/mrbbc/lower/word_store_call.rb` has the store, each case that takes the call, a subclass with a put of its own and a
+method that is more than the store. It reaches scripts/nfld.rb's `put32` and `put64` through REOPEN_FIRST_BODY, below.
+
+**A reopened class's opening body** (REOPEN_FIRST_BODY, `scan_reopen_order`, `g_reopen_first_defs`). A class that code reopens
+after something ran (`g_reopened_after_call`) binds a self call direct only to a method its first body is known to define. That
+was a def before the body ran anything; a class body that makes a constant first (`DIRS = %w[...].freeze`) lost every method
+after it, and with them every direct self call of the class (scripts/nfld.rb's `Nfld::Linker`, which a dozen files reopen: 628
+sends). Now a def anywhere in the body that opens the class counts, outside a loop and a branch: every later body runs after
+it, so the class is to that method what a class with one body is. A later body's def of the name is a second def (`def_at`
+refuses), a def only in a later body stays on the lookup (`direct_reopen_order.rb`), and so does a def under a condition.
+`tests/mrbbc/lower/reopen_first_body.rb` has each. It rests on `--no-direct-static-sends` as the bindings it feeds do.
+
 **A packed Integer read in place** (WORD_LOAD, `word_load`, `emit_str_word`). In `s.byteslice(at, 4).unpack1("V")` the `byteslice`, the STRING
 and the `unpack1` are three instructions in a row whose temporaries nothing else sees. Before the `byteslice`, the code reads the
 little-endian word (`v`: 2 bytes; `V`, `L<`, `l<`: 4; `Q<`, `q<`: 8) where it is and goes past the `unpack1`: neither the piece nor the
@@ -2301,9 +2443,23 @@ where a word is 4 bytes. A word of 4 or 8 bytes is one load, for a little-endian
 `mrbrt.c` refuses to compile for a big-endian target without `MRBBC_BIG_ENDIAN`. nfld reads a relocation's three words so: its
 writers made an Array of each piece of a table before (a tenth of their time).
 
+**Several packed Integers read in place** (WORD_LOADS, `word_loads`, `emit_str_words`). `a, b, c = s.byteslice(at, 24).unpack("q<q<q<")`
+is WORD_LOAD's three instructions with `unpack`, then one AREF for each word. When the format is two to eight of WORD_LOAD's
+words and the AREFs follow in order, the code before the `byteslice` reads every word where it is, with one test of the String
+and one of the place for all of them, stores them in the AREFs' registers and goes past the last AREF: no piece, no format and
+no Array. The tests are WORD_LOAD's, with the words' sizes added up for the length, and they all come before the first store,
+so the instructions that run when one fails find the registers as they were. The Array is not made, so nothing else may read
+it: its register is a temporary that is written again before it is read on every way from the last AREF (`reg_dead_after`
+follows the jumps; an irep with a catch table is left alone). So `x = (a, b = s.byteslice(...).unpack(...))` and a method that
+ends with the assignment keep the calls. The rule holds when `byteslice` and `unpack` are the core's (`ary_operand_core`;
+never in module mode), and is off where WORD_LOAD is. `tests/mrbbc/lower/word_loads.rb` has the forms, and
+`word_loads_redefined.rb`, `word_loads_own_slice.rb` and `word_loads_subclass.rb` the programs that have their own methods.
+
 A large file read whole can be mapped rather than read (`-DMRBBC_MAP_READS=1`, `map_reads: true` of a helper in
 scripts/nfcxx-mrbbc.rb): the String borrows the mapping, which stays until the end. Only for a program whose inputs do not change
-while it runs, as a mapping would show the change (or fault past the end of a file that was cut).
+while it runs, as a mapping would show the change (or fault past the end of a file that was cut). The pages are not asked
+for ahead (no `MAP_POPULATE`): a forked process gets none of the mapping's pages from its maker, so a program that leaves
+the reading to such processes, as nfld does, would pay for them twice (`docs/notes/nfld.md`, "Reading").
 
 `size` and `length` test for an Array or a String at once (their kinds are 1 and 2, and both objects start with the length), and
 `!` is the nil or false test for every receiver of the builtin.
@@ -4875,7 +5031,11 @@ see), in a closed program with a word layout as wide as a pointer. The lowered c
 heap value, its kind byte: an Array, String or Hash is of the class when its kind is the class's (an instance of a
 program subclass has the kind too), and a small Integer is of none. Every other receiver calls `mrbbc_reflect` as
 before, since an instance may be a `BasicObject` or need the full answer. The test sits in the branch of the send that is
-the builtin's: a program `is_a?` or `kind_of?` is found by the lookup before it. `tests/mrbbc/lower/isa_inline.rb` has the
+the builtin's: a program `is_a?` or `kind_of?` is found by the lookup before it. `Symbol` is a fourth such class and a
+Symbol a fourth such receiver: its word, `(index << 2) | 2`, is of Symbol alone, so `x.is_a?(Symbol)` and
+`x.is_a?(Integer)` of a Symbol are decided in place (`pathb-ir-flat`'s arrays hold Symbols and Integers, and a tenth of
+its time on `sqlite3.c` was these calls); `isa_inline_symbol.rb` and `isa_inline_symbol_shadow.rb` are its programs, and
+`run.sh` checks the test in the IR. `tests/mrbbc/lower/isa_inline.rb` has the
 receivers and `isa_inline_shadow.rb` the programs that break each assumption (a constant of the name in a module, a
 class with its own `is_a?`, a reopened core class). An instance of a program class is of none of the three, which the
 test also decides inline while no class sits under BasicObject alone (such an instance has no `is_a?`, and
@@ -5942,6 +6102,45 @@ The block-taking builtins rpg-maker-clone's engine uses (CRuby's semantics):
   (CRuby's, as the pinned mruby has no `chomp:` and keeps every newline of a paragraph), `rterr/each_line_sep_type.rb`,
   `tests/bc2cpp/mrbbc_uv.rb`.
 
+### DOOM Ruby's render benchmark
+
+`tests/bc2cpp/run_doom.sh` builds [DOOM Ruby](https://github.com/khasinski/doom)'s headless benchmark (`bin/doom --bench`:
+E1M1 of Freedoom drawn from the player's start, frame after frame) as a closed program: `bc2cpp/tools/doom_probe` bundles
+the eleven files the benchmark requires with a tail that prints the frames per second and a checksum of the pictures, and
+the native program's checksum must be CRuby's. The engine (GPL-2.0) and the levels are fetched, not checked in, and the
+script is not in CI. What the route needed: a File's `seek`, `tell` and `pos=` in a program that defines no method of
+those names (the lowering's host send; before, only a dispatch reached FILE_READ_IO's methods, so a program without the
+prelude and without a `seek` of its own was refused), and `MRBBC_LOWER_UNKNOWN_SENDS=1`, since the renderer names
+methods of objects the benchmark never gives it. The closed world prelude is left out: its rebinding turns the static
+rules off (190M instructions a frame with it, 170M without).
+
+Measured 2026-12-30 (a 4-core container with other suites running; three interleaved runs of 3000 frames from the
+start of the process, the same bundle on every runtime; medians):
+
+| runtime | frames/s, all 3000 | second half |
+| --- | --- | --- |
+| mrbbc (pathb-cg) | 68.5 | 73.4 |
+| Ruby 4.1 `--yjit` | 79.8 | 80.1 |
+| Ruby 4.1 `--zjit` | 75.9 | 67.6 |
+| Ruby 4.1 interpreter | 31.6 | 31.5 |
+| TruffleRuby 40.1.1 (native) | 148.3 | 223.3 |
+
+TruffleRuby's picture differs from the others' in 38 of 76,800 pixels (the others agree to the byte), so its checksum is
+its own. The native program takes 150M instructions a frame in the steady state (callgrind, a 60-frame run less a
+20-frame one), 65M of them lowered code and 85M the runtime's:
+
+- The engine's records are `Struct.new(...)` classes, whose readers are run-time accessors: 296,000 lookups a frame
+  (`mrbbc_find_ic_self`, `find_ic_from`, `ic_hit`, `mrbbc_dyn_attr_call`, `mrbbc_getiv_ic`), about 170 instructions for
+  one `seg.v1`, some 35M a frame. A Struct of literal member names made in a class body or bound to a constant could
+  have static readers and slots.
+- `draw_span`, the floor and ceiling loop, is 25M: about 300 instructions a pixel, with two `Float#to_i` calls
+  (`mrbbc_send0`, 42 each after its short way; the full conversion was 160) whose receivers are boxed for the call
+  (`mrbbc_flt_box`, 104,000 a frame). An inline `to_i` of an unboxed Float would drop both.
+- Type flow is off: the renderer's four `@sprites.send(:load_sprite_frame, ...)` count as a rebinding of methods (a
+  literal `send` is not read as the call it is there), and behind that "methods defined at run time" (the Structs'
+  accessors).
+
+
 ### Complex
 
 Complex values are a runtime type (tag `MRBBC_CPX`, the class `Complex` < `Numeric`, frozen) of Integer or Float parts,
@@ -6607,7 +6806,7 @@ What a body may hold (`fast_body`; at most 200 instructions, required parameters
   function of its own, `mrb_mN_fe(self, arguments)`, that returns the value, or the word 8, which no value is, where it would have left; the caller leaves too.
   That keeps the restart sound: a callee's fast code is as free of effects as the caller's.
 
-A word becomes a pointer by adding it to a null pointer loaded from `mrbbc_fe_null` (the IR has no conversion; gcc folds the load of a static that nothing writes).
+A word becomes a pointer by `i2p` (the C backend writes a cast).
 A method that takes a request for an unboxed Float result still has fast code: the request is taken before it, and a word returned without a Float given is the
 body's own answer for a value that is no Float local. A method that takes an array argument not made, or an object made in its caller's slot, has none.
 
@@ -6647,6 +6846,250 @@ The tests are `fast_entry.rb`, `fast_entry_calls.rb` and `fast_entry_writes.rb` 
 `fast_entry_open_ops.rb` and `fast_entry_open_calls.rb` (programs that define the operators, override a callee or a reader in a subclass or on one object, or give an
 Array subclass its own `[]`), and the counts in `run.sh`.
 
+
+### Fast code at the call, and what else optcarrot's frame needed
+
+optcarrot's native build (see "Lookup speed") ran 109 million instructions a frame in the steady state (callgrind, a 60-frame
+run less a 20-frame one), about 110 fps on the hot-path figure. The steps below bring it to 55 million with pathb-cg (the default backend, `MRBBC_BACKEND=qbe`: the IL is QBE's, the code generator is `tools/pathb-cg`) and
+48 million with the C backend. Measured interleaved on one machine, 600 frames of `Lan_Master.nes`, median of five runs:
+native with pathb-cg 206 fps, native with the C backend 251, Ruby 4.1 `--yjit` 175, `--zjit` 210, the interpreter 47, TruffleRuby 34 167 (it
+reaches 207 to 232 once warm, at 3000 frames, where the native builds give 197 and 241). Each step was taken from a profile of the one before; none uses a fact of the
+program that `FAST_ENTRY` and `IVAR_DIRECT` did not already use, and each has a program that breaks its assumption.
+
+- **A body with an instruction the fast code has not** keeps its fast code: that instruction leaves, as a failed test does,
+  so `Fiber.yield if @target <= @clock` is fast on the way that does not yield. A body is refused only when no return is
+  reached past such an instruction.
+- **A budget per fast body** (`mrbbc_febN`): a leave adds one and a return takes one off; past 256 the fast code is not tried,
+  so a body that leaves more often than it returns stops paying for both copies.
+- **More instructions**: `%` of small integers, `ary << v` onto an Array with room (not frozen, boxed items; the length is in
+  the undo log), `AREF` (an item of the Array of a multiple assignment), and calls from a body's own code of fast code that
+  writes (`fe_wrap` passes the caller's undo log, and `mrbbc_fe_undo` takes the writes back before the ordinary call).
+- **`FE_INLINE`**: a call of a small method (100 instructions at most, 32 sites a function) from a body's own code has the
+  method's fast code in place (`fe_inline`), on the words of the call's vector, with the call as it was where it leaves.
+  Where the receiver is the caller's self (the words are compared) and the caller's `IVAR_DIRECT` guard holds for a family
+  inside the callee's, the copy tests self no further than its count of slots.
+- **`IVAR_DIRECT` in a body `CALL_INLINE` lowers** at a self call: the reads and writes use the caller's guard, whose count of
+  slots covers the variables of the methods the caller's sends may inline.
+- **`RAW_SLOT`**: fast code keeps a slot's word as it read it (8: a Float kept unboxed, 12: unset) while the uses are tests that
+  leave on both anyway (a small integer's, an object's kind) or the truth of a word nothing reads again. Any other use, a
+  jump and a label settle the word first (`settle`: 8 leaves, 12 becomes nil); the liveness is `arrs_liveness`'s.
+- **`CONST_SITE`**: a constant read in a lexical scope (`mrbbc_getconst_lex`) has a 32-byte cell that names the entry of the
+  runtime's constant cache that answered it and the method epoch then. The lowered code takes the entry's value while the
+  epoch is the cell's and the entry still has the cell's keys; `mrbbc_getconst_lex_c` fills the cell. Every definition and
+  removal of a constant moves the epoch, which the table itself relies on. (optcarrot's constants are not static: the
+  program calls `const_get`.)
+- **`DYN_SEND_CACHE`**: `send(*DISPATCH[op])` and `send(mode, ...)` looked the name up through its text at every call. The
+  answers are kept by the receiver's class, the Symbol's word and the call, for one method epoch, only for an object with
+  no singleton methods and no extended modules whose class's method is the one found and needs no entry state.
+- **`DYN_ATTR_IC`**: a reader made at run time (`attr_reader id` in a loop, optcarrot's `@conf.loglevel` at every CPU
+  instruction) reads through an inline cache cell of its name (`mrbbc_dyn_attr_call`).
+- `rotate!(n)` of an Array of 32 items or fewer goes round by one copy on the stack (the PPU's sixteen pixels a tile).
+
+Tests: `fast_entry_inline.rb`, `const_site.rb`, `dyn_attr_ic.rb`, `dyn_send_cache.rb`, `ary_rotate_short.rb`, and the counts of
+`run.sh`'s `fast_entry` check. What is left, by the last profile: the PPU's scanline block is 40 % of a frame (its tests of
+tags, kinds and bounds, and pathb-cg's traffic through the frame), the CPU's `send(*DISPATCH[op])` and its handlers about 20 %.
+
+### pathb-cg against the C backend on optcarrot
+
+The default backend ran optcarrot's frame in 55.4 million instructions where the C backend (gcc -O2 on `pathb-c-emit.rb`'s C)
+ran it in 48.0 million, 15 % apart. The steps below, each from an instruction profile of the two builds side by side
+(callgrind with `--dump-instr=yes`, the instructions of one function counted by kind and by how often they run), leave
+48.8 million against 46.4 million, 5 % apart: most of them are in the lowering, so the C backend gains from them too.
+
+In the lowering:
+
+- **The slow ways are marked.** `(unlikely)` as a statement of its own says that what follows it, up to the next label, is
+  rarely run: the runtime's read of a variable `IVAR_DIRECT` could not take from its slot, and the call that fast code at a
+  call site left for (`fe_wrap`, `fe_inline`). pathb-cg puts those blocks behind the function's others and keeps no
+  register for them (the IL's `rare`); the C emitter drops the hint.
+- **A slot's read tests unset and an unboxed Float at once** (`(v | 4) == 12`: the words 8 and 12), and both go to the
+  runtime's read, which gives nil for the one and the Float for the other.
+- **Fast code branches on the comparison itself.** A `JMPIF`/`JMPNOT` right behind `EQ`/`LT`/`LE`/`GT`/`GE` on the same
+  register, with no label between, takes the comparison's condition and makes no true or false of it first.
+- **`x + 1` and `x - 1` in fast code** test the overflow with one comparison of the result with the operand (the
+  immediate is not negative), where the general form takes two exclusive-ors.
+- **An index of an Array in fast code** is tested against the length once; only an index that fails is counted from the end
+  and tested again.
+- **A result of fast code goes behind the call's test for an unwinding** (`Ctx::fe_done`, `fe_place_done`): fast code calls
+  nothing that could leave an exit pending, so only the call it left for is followed by the test. The sites that test
+  after several arms place the labels themselves (`Ctx::fe_defer`: `lower_send`'s dispatch and the self sends).
+- **`IVAR_DIRECT`'s guard and fast code test a class's family with one comparison**: the one number where the family is
+  one class, else the unsigned distance from its first number.
+- **The word a logged store replaces is read before the log is written**, so the read is the one of the test before it.
+- **A run-time accessor's body is made at its call** (`lower_dyn_accessor`'s two calls of the runtime, in the arm of
+  `emit_method_branches` that would call its function; `mrbbc_user_call_kw` still calls the function).
+
+In `scripts/pathb-qbe-emit.rb`: `i2f` of a small constant is the Float itself (a typed Float register's first value was
+converted at run time).
+
+In `tools/pathb-cg` (`docs/notes/pathb-cg.md`): the `rare` directive; jump threading through one way of a conditional
+branch, and of a value that is its own test; and a load of a local's slot that only some of the ways to a block know is
+read at the ends of the others (`Opt::forward`, `PartHeld`). The last one is what the registers of a frame need: the
+slow way of each site ends in a call, which may have written any register, so every read behind the site was a read of
+memory on the fast way too.
+
+**The dispatchers are jump tables.** `mrbbc_user_call_kw` and `mrbbc_user_yield` test the number of a method or a block in
+halves down to runs of `eq` tests, which the C emitter makes a table of functions. `pathb-qbe-emit.rb` reads the same
+statements (`Fn#dispatch_run`; any dispatch of that form, not those two by name) and writes the IL's `jtab`: the number less
+the lowest one indexes a table of the arms, and each arm jumps to its function. It asks that each test's register is read
+by its `if` alone, that each arm leaves the function, that the numbers of the low half are below the half's bound and
+those of the high half are not, that none is there twice, and that there are eight arms or more over a span of at most
+four times their count; any other run stays comparisons. A call through `mrbbc_user_call_kw` is 17 instructions where it
+was about 45, and a frame 48.5 million.
+
+Wall time was closer than the counts: interleaved on a quiet machine, 600 frames, medians of five runs, pathb-cg gave
+254 fps and the C backend 252 (203 and 248 before these steps), with Ruby 4.1 `--yjit` at 182, `--zjit` at 209 and
+TruffleRuby 34 at 209 in the same rounds.
+
+A second round, again from the profiles, is in the lowering and the runtime, so both backends gain: 44.1 million
+instructions a frame with pathb-cg and 42.3 million with the C backend.
+
+- **A variable a Float operator reads sets a pair of the site's own** (`getiv_direct_open` with an `Unboxed`): the double
+  and its flag are registers of the function, where the slot's read stored `mrbbc_rt_fret_d` and `mrbbc_rt_fret_given`
+  and the operator read them back. Only the runtime's read, on the slow way, goes through the two globals.
+- **`IVAR_DIRECT`'s guard gives the object its sites read** (`ivar_direct_guard`'s `obj`, `Ctx::ivar_obj`). Where the
+  guard holds it is self's object. Where it fails it is the runtime's poison object (`mrbbc_rt_iv_poison`, `mrbrt.c`):
+  frozen, with every slot unset, so a read finds an unset slot and a write a frozen object, and each goes to the
+  runtime's call with the real self, as a failed guard's site did. The sites test no flag any more, and need no register
+  for it. The object has 512 slots and the lowering uses it for a layout of up to 255 (`kIvPoisonSlots`); a body with a
+  longer layout, a RAW_SLOT site (which reads a slot's truth without the test for unset) and `--no-rt-direct` keep the
+  flag. The closed world is not assumed further than before: the guard still decides by the receiver's class number, and
+  a singleton, a class made at run time, a subclass with another order and a frozen self all take the runtime's call.
+- **A write of a register that may hold a double** (`@level = @level - @rate`) calls `mrbbc_setiv_flt` for the double and
+  otherwise stores in the slot as any other write of `IVAR_DIRECT`; it called `mrbbc_setiv_ic` for every Integer.
+- **`FAST_ENTRY`'s budget costs a load and a test where fast code returns.** The cell (`mrbbc_febN`) is 0 until fast code
+  leaves; the entry tests it for 0 and nothing is stored on the way that returns. Only an entry that finds the cell
+  set, on a rare block, counts it down by one, and a leave adds `kFeLeave` (2): a body that leaves every other time
+  stays in fast code, one that leaves more often passes `kFeBudget` (256) and takes its own code, and after `kFeRetry`
+  (8192) more entries it tries the fast code again from `kFeAgain` (192).
+- **A kept hit that is never fast is answered at the cell's entry** (`mrbbc_find_ic_self`): a run-time accessor, an alias
+  or a `define_method` body, for the receiver and the count the cell has checked, took two more calls (`find_ic_from`,
+  `ic_hit`) at every send. optcarrot's `@conf.loglevel`, once an instruction of the CPU, is 40 instructions where it was
+  134.
+
+A third round took the items that list left, each from its own profile: 37.6 million instructions a frame with pathb-cg
+and 37.0 million with the C backend, 1.6 % apart.
+
+- **FE_GATE and the per-site tests of fast code** (lowering; 44.1 to 42.4 million by itself). A body without a loop that
+  has call sites with fast code in place reads their budgets as one word at its entry (`mrbbc_fegN`, a bit a site, the
+  first 31 sites): a site tests its bit and loads no cell, and the rarely run ways that change a budget to or from 0 keep
+  the bit in step. The word is as old as the body's entry, which only decides how soon a site follows its budget; a body
+  with a loop keeps the loads, because a reload at the loop's head cost more than it saved. Where the body's guard failed
+  the word reads as all ones, so a call on self makes no test of the guard. Three more tests are shorter: fast code's jump
+  on an instance variable's word tests its truth first (`v & ~12`) and the unboxed Float's word 8 only where it looks
+  false; a body's own read tests unset and unboxed Float as `((v - 8) & ~4) == 0`; and a comparison right before its jump
+  sets the branch's register to a constant on each way, so the back end writes one branch. None of this depends on the
+  closed world; `--no-fast-entry` removes the word. A static proof that a variable is never unset or never a Float was
+  looked for and is not there for optcarrot: its whole-program type flow is off (computed `send`, `const_get`, methods
+  defined at run time), and arithmetic can make a Float of any Integer variable.
+- **The runtime's short ways** (10.5 to 7.0 million of a frame). Each call the frame makes often has a small function in
+  front of the general one, which keeps the frame and the stack check its messages and buffers need. `mrbbc_send_splat`
+  (SPLAT_KEPT) runs `send(*DISPATCH[@opcode])` on a vector of the stack when the Array is plain, has a name and up to
+  seven arguments of which the last is no Hash, and DYN_SEND_CACHE keeps the name's answer: 147 instructions where the
+  call and its probe were 200. `mrbbc_find_dyn_c` (DYN_SEND_CELL) gives `send(instr, x)` a cell of the site with the last
+  answer the table kept, by the receiver's class, the Symbol's word, the call and the method epoch, for a receiver with
+  no singleton methods and no extended modules: 38 where `mrbbc_find_dyn` was 67. `mrbbc_ary_splice` (SPLICE_SAME)
+  copies the words of `@bg_pixels[@scroll_xfine, 8] = lut` when both are plain Arrays of boxed items, the receiver is
+  not frozen and not the value, and as many elements come as go; `mrbbc_send_more` (ROTATE_HALF) swaps the halves for
+  `rotate!(8)` of sixteen. `mrbbc_getidx` answers `Integer#[]` of two small Integers first, and `mrbbc_it_next` steps
+  `341.step(589, 8)` on the words. Anything else (a subclass of Array, unboxed Float items, a frozen receiver, other
+  counts, a Hash as the last argument, a name the table does not keep) is the general function, unchanged: a computed
+  send stays the dynamic path, and every short answer is one the lookup gave in the same method epoch.
+- **pathb-cg's branches, overflow flag and tail calls** (`docs/notes/pathb-cg.md`; 1.8 to 0.7 million apart from the C
+  backend by itself). A branch goes past a later branch on the same value (`thread_known`, also through a phi to a
+  join); an empty join gives its predecessors to the block behind it, so a guard flag cleared by several tests is
+  threaded as constants (`forward_joins`); a branch on a comparison with a number made in another block compares again;
+  the general Integer `+`/`-` overflow test (`(a ^ s) & (b ^ s) < 0`) is the instruction's own flag (`add; jo`); and a
+  function whose calls are all tail calls has no frame (`mrbbc_user_call` is a jump).
+- **FRAME_DEAD** (44.1 to 43.5 million by itself). A function whose frame is a stack slot (no heap frame, no catch
+  table, no regions, the 8-byte layout) starts with `(own "frame")`: between two calls nothing reads or writes the frame
+  but addresses made from it in this function. After the label of each instruction it says `(dead R 8 4)` for each
+  register that is dead there (the liveness of the live roots, `live_clears`) and that an instruction right before it
+  read or wrote: nothing reads R before it is stored again, and it may hold nil or any value it held before. Not for the
+  registers of instructions right before that wrote no code of their own (a fused pair, whose code is the next
+  instruction's), nor where the nil stores of the live roots are left out, nor for register 0 and the registers a block
+  can read. `tools/pathb-cg` (`Opt::delay`) then makes a store to a register only where something may read it: on a
+  rarely run way's call and not on the way that is taken, or not at all. A marker is dropped with the stores before it
+  only where the register holds a value that was stored, so the collector of a callee finds a value the register had.
+  The C emitter and nfcast-rb ignore both statements; `--no-frame-dead` says neither. The gain is small because stores
+  only move to rarely run code (looser rules cost more in register moves than the stores they saved). Marking the
+  remaining slow ways (`mrbbc_binop_at`, `mrbbc_getidx_at`, `mrbbc_flt_box`) rare leaves optcarrot's instructions as
+  they were (38.11 against 38.07 million); what it does to the time is under SLOW_RARE.
+- **SLOW_RARE** (`slow_rare`, `emit_cmp_direct`; `--no-slow-rare`). The runtime's call of an operator that has an inline
+  way in front of it (`+ - * / %`, the orderings, `& | ^ >>`: `mrbbc_binop_at` behind the test for small integers, and
+  what follows CMP_DIRECT's comparison: the copies of the operands, the call and the jump) starts a block with
+  `(unlikely)`. pathb-cg puts the block behind the function's others and makes the stores of FRAME_DEAD there, so the
+  copies of the operands into the operator's registers are no longer stored on the way that is taken. The statement is
+  written only behind a test (a call that every way runs would make the code before it cold as well), not in the
+  16-byte layout, and not for `==` and `!=`: Strings, Symbols and nil are compared as often as Integers. It changes no
+  value and no order of effects; the other emitters ignore it.
+  Measured (2026-12-31, one thread, medians of alternating runs): nfld's RISC-V link, which is mostly Ruby, 229 to 224 ms
+  of CPU time (41 runs; two builds of the same sources differed by 1 ms); optcarrot, 600 frames, 1365 to 1341 ms (15
+  runs). The instructions do not change (2.677 to 2.679 billion for the link, 37.04 million a frame for optcarrot): the
+  time is the stores and loads that left the way taken (12 million of the link's 404 million writes) and the code that
+  is no longer between the instructions that run (callgrind's model of a 32 KiB instruction cache misses 1.9 million
+  times, from 2.3 million). nfld's debug and PIE links, whose time is in the C natives, stay as they were.
+  What the stores of a frame cost there, counted by instruction on that link (callgrind, `--dump-instr=yes`): the
+  functions of Ruby code run 61% of the program's 2.68 billion instructions; 11.2% of theirs are stores to the frame's
+  memory and 6.6% loads of it. A third of the stores (3.7% of the functions' instructions, 2.3% of the program's) write
+  what no instruction that ran reads before it is written again or the function returns, counting a call as a read of
+  every register; of those about a third are the nil fill of the frame and the record of its roots at a function's
+  start. Two looser rules for `Opt::delay` were tried and not kept: a phi with a read at the end of a way that made a
+  call (not only of a cold way) took 10% of the stores and added 1.2% of instructions, in copies between registers and
+  constants kept in them; the same rule only where the store then ends in cold code changed 0.08%. Marking
+  `mrbbc_getidx_at` behind the Array's inline read the same way takes another 0.25% of the link's instructions (the
+  search loop of `riscv_place` loses a store and a load a turn) with no change of the time that these runs could show;
+  it is not done, since `[]` of a Hash or a String is no rare way.
+- **The runtime's kept answers, a fourth round** (37.3 to 35.7 million; the runtime 7.0 to 5.5). Each short way is one
+  the general function would give, behind the tests the caches already make.
+  - SPLAT_SELF: `send(*DISPATCH[op])` of a name alone (half the CPU's instructions) runs the method on the receiver's
+    own register, as a send of a literal name does, when SPLAT_KEPT's answer is kept and the answer goes to the
+    receiver's place (the lowered site: R[a] of the caller's frame). A call with arguments builds its vector in a
+    function of its own, filled before the frame is entered, so the call without them has no array on its stack and no
+    stack check. The method sees the Array in neither. 147 instructions a call to 104, and 50 more with arguments.
+  - ARYCAT_ARG_INLINE: the splat before such a send moves the Array's word in place (R[a] nil, R[a+1] an Array) and
+    calls `mrbbc_ary_cat_arg` for anything else.
+  - ACCESSOR_KEPT: `mrbbc_find_ic_self`'s kept hit (this receiver, this method epoch, this call, a public method) on a
+    run-time reader (a definition with a variable and no argument, without an alias owner) hands
+    `mrbbc_dyn_attr_call` the variable itself when the reader's cell (DYN_ATTR_IC, now by thread) has this object's for
+    this ivar epoch; any other lookup clears it (`def_pending`), and the call then reads through the name as before.
+    `@conf.loglevel` is 81 instructions where it was 105.
+  - ROTATE_HALF and SPLICE_SAME of eight elements move the words in pairs (`rotate!(8)` 92 to 52, the slice 106 to
+    80).
+  - BIND_INLINE: a block without parameters takes any count without `mrbbc_bind` (the scanline blocks: `mrbbc_bind`'s
+    second case, which gives 0 for any count), and a body whose frame `mrbbc_method_enter` makes binds its required
+    parameters in place when the count is theirs and no keywords came. `--no-enter-inline` turns both off.
+  - pathb-cg threads one way of a predecessor's own conditional branch through a block that only tests a phi, as it
+    does a jump (not where the branch's other way already goes there): 0.12 million.
+
+What is left, by the last profile (millions of instructions a frame):
+
+- Between the backends, nothing in the total: 35.70 with pathb-cg against 35.74 with the C emitter and gcc -O2 (37.31
+  and 37.21 before the fourth round). gcc still makes `mrbbc_user_call_kw` (0.28) one function with its caller, and
+  pathb-cg's lowered code is shorter elsewhere by as much.
+- In both, the PPU's scanline block is 15.3 of the 35.7 million (about 2,000 instructions for 8 pixels): about 200
+  stores to the frame's registers stay on the way that is taken, the tests of a slot for unset and an unboxed Float
+  (which only types checked at run time could spare here), the frozen test of each write (17 a call), and the three
+  tests of a receiver for a plain object (26 a call).
+- In the runtime (5.5 million): `mrbbc_send_splat` 1.28 with its vector (the tests of the Array, the receiver and the
+  kept answer are 90 of its 104 instructions: the 256 names of one site need the table), `mrbbc_find_ic_self` 0.88 (60
+  a call at the accessor's site; reading the slot in the lowered code behind the cell's hit would need a second way
+  out of the site's dispatch), `mrbbc_ary_splice` 0.63 and `mrbbc_send_more` 0.40 (the tests of two plain Arrays),
+  `mrbbc_find_dyn_c` 0.38, `mrbbc_it_next` 0.32, `mrbbc_user_call_kw` 0.28 and `mrbbc_getidx_at` 0.25.
+
+Tests: `tests/mrbbc/lower/fast_entry_edges.rb` and the counts of `run.sh`'s `fast_entry` check;
+`tests/pathb-cg/run.sh` ("partial loads and rare blocks"); `tests/mrbbc/lower/dispatch_table.ir`, which `run.sh`'s
+"dispatch table" check builds and runs; `tests/mrbbc/lower/ivar_guard_object.rb` (the guard's object where the guard
+fails, a frozen self, an unset variable, a Float where an Integer was, and bodies that leave their fast code for a
+while, every other time, and always) with `run.sh`'s "ivar guard object" counts; `tests/mrbbc/lower/send_kept_hit.rb`. The third round: `tests/mrbbc/lower/fast_entry_gate.rb`, `send_splat_kept.rb`,
+`ary_splice_rotate.rb`, `int_bit_step.rb` and `frame_dead.rb` with their counts in `run.sh`, and
+`tests/pathb-cg/run.sh` ("branches decided before, overflow flags, tail calls only", "delayed stores").
+The fourth: `tests/mrbbc/lower/send_splat_self.rb` (a method that changes the table and the entry, allocates, raises
+and sends again; no Array, a subclass's, a frozen one, a Hash at the end, a redefinition, a singleton method, a private
+name), `dyn_attr_kept.rb` (a writer's store, a removed variable, another object, a def, a singleton method, an alias, a
+private reader), `bind_any_count.rb`, and `$ja`/`$jb` in `tests/pathb-cg/run.sh` ("partial loads and rare blocks").
+SLOW_RARE: `tests/mrbbc/lower/slow_rare.rb` (every operator's slow way taken with values in registers on both sides, in one loop
+with small integers, behind allocations and where the call raises) with its counts in `run.sh`.
 
 ### Where the compiled code is behind gcc's C++ (the battle simulator)
 

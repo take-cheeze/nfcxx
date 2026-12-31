@@ -182,11 +182,15 @@ require_relative "nfcxx-iseq-cache"
 ENV["RUBYOPT"] = [*ENV["RUBYOPT"].to_s.split.reject { |opt| opt.match?(%r{\A-r\S*bundler/setup\z}) || opt == NfcxxIseqCacheOpt::RUBYOPT },
                   "--disable=gems", *NfcxxIseqCacheOpt.encoding(ENV["RUBYOPT"]), *NfcxxIseqCacheOpt::RUBYOPT].join(" ")
 
+require "rbconfig"
+require_relative "nfcxx-mrbbc"
+require_relative "nfcxx-host-probe"
+# (before the rest is loaded: the probes run while it is)
+NfcxxHostProbe.start(NfcxxMrbbc.script_command("host-sys.rb", ENV["RUBY"] || RbConfig.ruby))
 require "tempfile"
 require "tmpdir"
 require "fileutils"
 require "open3"
-require "rbconfig"
 require_relative "nfcxx-loop"
 require_relative "nfcxx-setup-args"
 require_relative "nfcxx-second-pass"

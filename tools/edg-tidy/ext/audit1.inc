@@ -567,16 +567,63 @@ static void inc_dec_condition(an_expr_node_ptr cond) {
 
 /* ---- dangling handles ---- */
 
+/* Whether `t` is one of the classes the option names in full. */
+static bool is_listed_class(const char *check, const char *option, a_type_ptr t) {
+  if (t == NULL) return false;
+  t = skip_typerefs(t);
+  if (t->source_corresp.name == NULL) return false;
+  std::string name = tidy_qualified_name(&t->source_corresp);
+  /* The inline namespace of libstdc++ is not written. */
+  const size_t abi = name.find("__cxx11::");
+  if (abi != std::string::npos) name.erase(abi, 9);
+  for (std::string item : tidy_option_items(check, option, "")) {
+    if (item.compare(0, 2, "::") != 0) item = "::" + item;
+    if (item == name) return true;
+  }
+  return false;
+}
+
 /* The variables declared in the body being walked. */
 static std::unordered_set<const void *> g_locals;
 
+/* A class that only refers to what it was made from: std::basic_string_view,
+   or what `HandleClasses` lists. */
+static bool is_handle(a_type_ptr t) {
+  if (t == NULL) return false;
+  if (edg_tidy_option("bugprone-dangling-handle", "HandleClasses") != NULL) {
+    return is_listed_class("bugprone-dangling-handle", "HandleClasses", t);
+  }
+  return bp::std_class(t, "basic_string_view");
+}
+
+static std::string dangling_msg(a_type_ptr t) {
+  std::string name = bp::std_class(t, "basic_string_view") ? "std::basic_string_view"
+                                                           : tidy_qualified_name(&skip_typerefs(t)->source_corresp).substr(2);
+  return name + " outlives its value";
+}
+
 /* `e` as the source of a view: a std::string that will not live on. */
+static bool dying_string(an_expr_node_ptr o, bool local_too, a_source_position *source);
+
 static bool from_dying_string(an_expr_node_ptr e, bool local_too, a_source_position *source = NULL) {
+  /* A listed class made from the string itself. */
+  for (an_expr_node_ptr x = strip(e); x != NULL; x = strip(operands(x))) {
+    if (x->kind == enk_temp_init && x->variant.init.dynamic_init != NULL &&
+        x->variant.init.dynamic_init->kind == dik_constructor && is_handle(x->type) &&
+        !bp::std_class(x->type, "basic_string_view")) {
+      return dying_string(x->variant.init.dynamic_init->variant.constructor.args, local_too, source);
+    }
+    if (x->kind != enk_operation) break;
+  }
   e = underlying(e);
   if (!is_call(e)) return false;
   a_routine_ptr f = callee_of(e);
-  if (f == NULL || f->special_kind != sfk_conversion || !bp::std_class(e->type, "basic_string_view")) return false;
-  an_expr_node_ptr o = object_of(e);
+  if (f == NULL || f->special_kind != sfk_conversion || !is_handle(e->type)) return false;
+  return dying_string(object_of(e), local_too, source);
+}
+
+/* `o`, a std::string, will not live on. */
+static bool dying_string(an_expr_node_ptr o, bool local_too, a_source_position *source) {
   while (o != NULL && (o->kind == enk_object_lifetime || is_op(o, eok_address_of) || is_op(o, eok_reference_to) ||
                        is_op(o, eok_lvalue_adjust) || is_op(o, eok_class_rvalue_adjust) || is_op(o, eok_ref_cast) ||
                        is_op(o, eok_lvalue_cast))) {
@@ -599,12 +646,16 @@ static bool dying_init(a_dynamic_init_ptr d, bool local_too, a_source_position *
     return from_dying_string(d->variant.expression, local_too, source);
   }
   if (d->kind == dik_constructor && d->variant.constructor.args != NULL) {
-    return from_dying_string(d->variant.constructor.args, local_too, source);
+    /* A template's code may not have chosen the constructor yet. */
+    a_routine_ptr ctor = d->variant.constructor.ptr;
+    a_type_ptr owner = ctor != NULL ? bp::owner_of(ctor) : NULL;
+    if (!is_handle(owner) || bp::std_class(owner, "basic_string_view")) {
+      return from_dying_string(d->variant.constructor.args, local_too, source);
+    }
+    return dying_string(d->variant.constructor.args, local_too, source);
   }
   return false;
 }
-
-static const char *const dangling_msg = "std::basic_string_view outlives its value";
 
 static void dangling_call(an_expr_node_ptr e) {
   if (!is_call(e)) return;
@@ -612,15 +663,19 @@ static void dangling_call(an_expr_node_ptr e) {
   if (f == NULL || !f->source_corresp.is_class_member) return;
   a_type_ptr owner = bp::owner_of(f);
   std::vector<an_expr_node_ptr> a = call_args(e);
-  if (f->special_kind == sfk_operator && owner != NULL && bp::std_class(owner, "basic_string_view")) {
-    if (a.size() == 1 && from_dying_string(a[0], false)) report(&e->expr_range.start, "bugprone-dangling-handle", dangling_msg);
+  if (f->special_kind == sfk_operator && owner != NULL && is_handle(owner)) {
+    if (a.size() == 1 && from_dying_string(a[0], false)) {
+      report(&e->expr_range.start, "bugprone-dangling-handle", dangling_msg(owner));
+    }
     return;
   }
   const std::string n = plain_name(f);
   if ((n == "push_back" || n == "insert" || n == "emplace_back" || n == "emplace") && owner != NULL &&
-      bp::std_class(owner, "vector") && bp::std_class(bp::first_type_arg(owner), "basic_string_view")) {
+      bp::std_class(owner, "vector") && is_handle(bp::first_type_arg(owner))) {
     for (an_expr_node_ptr x : a) {
-      if (from_dying_string(x, false)) report(&e->expr_range.start, "bugprone-dangling-handle", dangling_msg);
+      if (from_dying_string(x, false)) {
+        report(&e->expr_range.start, "bugprone-dangling-handle", dangling_msg(bp::first_type_arg(owner)));
+      }
     }
   }
 }
@@ -652,8 +707,19 @@ static void string_ctor(a_dynamic_init_ptr d, const a_source_position *pos) {
   a_routine_ptr f = d->variant.constructor.ptr;
   a_type_ptr owner = f != NULL ? bp::owner_of(f) : NULL;
   if (owner == NULL) return;
-  const bool is_string = bp::std_class(owner, "basic_string");
-  if (!is_string && !bp::std_class(owner, "basic_string_view")) return;
+  /* As clang-tidy matches them: the count-and-character forms in any class
+     called `basic_string`, those taking characters and a length in the
+     classes `StringNames` lists. */
+  const char *const own = tidy_name(&owner->source_corresp);
+  const bool filled = own != NULL && strcmp(own, "basic_string") == 0;
+  bool is_view = bp::std_class(owner, "basic_string_view");
+  bool is_string = bp::std_class(owner, "basic_string");
+  if (edg_tidy_option("bugprone-string-constructor", "StringNames") != NULL) {
+    const bool named = is_listed_class("bugprone-string-constructor", "StringNames", owner);
+    is_view = is_view && named;
+    is_string = named && !is_view;
+  }
+  if (!is_string && !is_view && !filled) return;
   std::vector<an_expr_node_ptr> a;
   for (an_expr_node_ptr x = d->variant.constructor.args; x != NULL; x = x->next) {
     if (!x->generated_default_arg) a.push_back(x);
@@ -671,7 +737,7 @@ static void string_ctor(a_dynamic_init_ptr d, const a_source_position *pos) {
     a_type_ptr t = skip(strip(e)->type);
     return t->kind == tk_integer && !t->variant.integer.bool_type && t->variant.integer.int_kind == ik_char;
   };
-  if (a.size() == 2 && is_string && pointee_of(first) == NULL && bp::is_plain_int(first) && bp::is_plain_int(a[1]->type)) {
+  if (a.size() == 2 && filled && pointee_of(first) == NULL && bp::is_plain_int(first) && bp::is_plain_int(a[1]->type)) {
     if (character(a[0]) && !character(a[1])) {
       msg = "string constructor parameters are probably swapped; expecting string(count, character)";
     } else if (int_value(a[0], &v) && v == 0) {
@@ -681,6 +747,7 @@ static void string_ctor(a_dynamic_init_ptr d, const a_source_position *pos) {
     } else if (int_value(a[0], &v) && v > large) {
       msg = "suspicious large length parameter";
     }
+  } else if (!is_string && !is_view) {
   } else if (a.size() >= 1 && is_null(a[0]) && f->type != NULL && a.size() == 1) {
     a_param_type_ptr p = bp::param_types(f);
     if (p != NULL && pointee_of(p->type) != NULL) msg = "constructing string from nullptr is undefined behaviour";
@@ -1078,13 +1145,46 @@ static bool is_const_type(a_type_ptr t) { return (f_get_type_qualifiers(t, TRUE)
 
 /* ---- C++ signal handlers before C++17 ---- */
 
-static const char *unsafe_in_handler(const std::string &n) {
-  static const char *const kList[] = {"printf", "fprintf", "sprintf", "snprintf", "puts", "putchar", "fputs",
-                                      "malloc", "calloc", "realloc", "free", "exit", "scanf", "fopen", "fclose"};
-  for (const char *u : kList) {
-    if (n == u) return u;
-  }
-  return NULL;
+/* AsyncSafeFunctionSet: C's four functions, or (the default) POSIX's list. */
+static bool safe_in_handler(const std::string &n) {
+  static const std::unordered_set<std::string> minimal = {"signal", "abort", "_Exit", "quick_exit"};
+  static const std::unordered_set<std::string> posix = {
+      "abort", "accept", "access", "aio_error", "aio_return", "aio_suspend", "alarm", "bind", "cfgetispeed",
+      "cfgetospeed", "cfsetispeed", "cfsetospeed", "chdir", "chmod", "chown", "clock_gettime", "close",
+      "connect", "creat", "dup", "dup2", "execl", "execle", "execv", "execve", "faccessat", "fchdir",
+      "fchmod", "fchmodat", "fchown", "fchownat", "fcntl", "fdatasync", "fexecve", "ffs", "fork", "fstat",
+      "fstatat", "fsync", "ftruncate", "futimens", "getegid", "geteuid", "getgid", "getgroups", "getpeername",
+      "getpgrp", "getpid", "getppid", "getsockname", "getsockopt", "getuid", "htonl", "htons", "kill", "link",
+      "linkat", "listen", "longjmp", "lseek", "lstat", "memccpy", "memchr", "memcmp", "memcpy", "memmove",
+      "memset", "mkdir", "mkdirat", "mkfifo", "mkfifoat", "mknod", "mknodat", "ntohl", "ntohs", "open",
+      "openat", "pause", "pipe", "poll", "posix_trace_event", "pselect", "pthread_kill", "pthread_self",
+      "pthread_sigmask", "quick_exit", "raise", "read", "readlink", "readlinkat", "recv", "recvfrom",
+      "recvmsg", "rename", "renameat", "rmdir", "select", "sem_post", "send", "sendmsg", "sendto", "setgid",
+      "setpgid", "setsid", "setsockopt", "setuid", "shutdown", "sigaction", "sigaddset", "sigdelset",
+      "sigemptyset", "sigfillset", "sigismember", "siglongjmp", "signal", "sigpause", "sigpending",
+      "sigprocmask", "sigqueue", "sigset", "sigsuspend", "sleep", "sockatmark", "socket", "socketpair",
+      "stat", "stpcpy", "stpncpy", "strcat", "strchr", "strcmp", "strcpy", "strcspn", "strlen", "strncat",
+      "strncmp", "strncpy", "strnlen", "strpbrk", "strrchr", "strspn", "strstr", "strtok_r", "symlink",
+      "symlinkat", "tcdrain", "tcflow", "tcflush", "tcgetattr", "tcgetpgrp", "tcsendbreak", "tcsetattr",
+      "tcsetpgrp", "time", "timer_getoverrun", "timer_gettime", "timer_settime", "times", "umask", "uname",
+      "unlink", "unlinkat", "utime", "utimensat", "utimes", "wait", "waitpid", "wcpcpy", "wcpncpy", "wcscat",
+      "wcschr", "wcscmp", "wcscpy", "wcscspn", "wcslen", "wcsncat", "wcsncmp", "wcsncpy", "wcsnlen",
+      "wcspbrk", "wcsrchr", "wcsspn", "wcsstr", "wcstok", "wmemchr", "wmemcmp", "wmemcpy", "wmemmove",
+      "wmemset", "write", "_Exit", "_exit",
+  };
+  const char *set = edg_tidy_option("bugprone-signal-handler", "AsyncSafeFunctionSet");
+  return (set != NULL && std::string(set) == "minimal" ? minimal : posix).count(n) != 0;
+}
+
+/* The system's own functions are named; another body that is not seen cannot be told. */
+static bool declared_by_system(a_routine_ptr f) {
+  a_const_char *file_name = NULL, *full_name = NULL;
+  a_line_number line = 0;
+  a_boolean at_end = FALSE;
+  const a_source_position &p = f->source_corresp.decl_position;
+  if (p.seq == 0) return false;
+  a_source_file_ptr file = conv_seq_to_file_and_line(p.seq, &file_name, &full_name, &line, &at_end);
+  return file != NULL && (file->from_system_include_dir || file->included_by_system_include);
 }
 
 static void handler_body(a_routine_ptr r, std::unordered_set<const void *> &seen) {
@@ -1102,12 +1202,16 @@ static void handler_body(a_routine_ptr r, std::unordered_set<const void *> &seen
       if (!is_call(e)) return;
       a_routine_ptr f = callee_of(e);
       if (f == NULL) return;
-      if (global_or_std(f) && !f->defined && unsafe_in_handler(plain_name(f)) != NULL) {
+      if (f->defined) {
+        handler_body(f, *seen);
+      } else if (!declared_by_system(f)) {
+        report(&e->expr_range.start, "bugprone-signal-handler",
+               "cannot verify that external function '" + plain_name(f) +
+                   "' is asynchronous-safe; calling it from a signal handler may be dangerous");
+      } else if (!global_or_std(f) || !safe_in_handler(plain_name(f))) {
         report(&e->expr_range.start, "bugprone-signal-handler",
                "standard function '" + plain_name(f) +
                    "' may not be asynchronous-safe; calling it from a signal handler may be dangerous");
-      } else {
-        handler_body(f, *seen);
       }
     }
   } find;
@@ -1303,6 +1407,18 @@ static bool is_engine(a_type_ptr t) {
   return false;
 }
 
+/* Whether `t` is written as one of the DisallowedSeedTypes. */
+static bool disallowed_seed_type(a_type_ptr t) {
+  if (t == NULL) return false;
+  const std::string written = tidy_qualified_name(&t->source_corresp);
+  if (written.size() <= 2) return false;
+  const std::string name = written.substr(2);
+  const char *given = edg_tidy_option("cert-msc51-cpp", "DisallowedSeedTypes");
+  std::string list = given != NULL ? given : "time_t,std::time_t";
+  list = "," + list + ",";
+  return list.find("," + name + ",") != std::string::npos;
+}
+
 static void seed(const a_source_position &pos, an_expr_node_ptr arg) {
   const char *what = NULL;
   if (arg == NULL || arg->generated_default_arg) {
@@ -1312,10 +1428,10 @@ static void seed(const a_source_position &pos, an_expr_node_ptr arg) {
     while (e != NULL && (implicit_conversion(e) || explicit_cast(e))) e = bp::unfold(operands(e));
     long long v;
     if (e == NULL) return;
-    if (is_call(e) && plain_name(callee_of(e)) == "time" && global_or_std(callee_of(e))) {
-      what = "a disallowed source of seed value";
-    } else if (e->kind == enk_constant || bp::const_int(e, &v)) {
+    if (e->kind == enk_constant || bp::const_int(e, &v)) {
       what = "a constant value";
+    } else if (disallowed_seed_type(e->type)) {
+      what = "a disallowed source of seed value";
     } else {
       return;
     }
@@ -1393,7 +1509,7 @@ static void unused_result(an_expr_node_ptr e) {
 /* ---- sizes scaled twice by pointer arithmetic ---- */
 
 /* `sizeof`, `alignof` or `offsetof` in the operand written after the operator. */
-static const char *scaled_by(const a_source_position &op) {
+static const char *scaled_by(const a_source_position &op, const char *check = "bugprone-sizeof-expression") {
   size_t i = offset_of(&op);
   if (i == std::string::npos) return NULL;
   while (i < g_text.size() && strchr("+-=/", g_text[i]) != NULL) ++i;
@@ -1405,7 +1521,13 @@ static const char *scaled_by(const a_source_position &op) {
     if (g_text[j] == ',' && depth == 0) break;
   }
   const std::string text = g_text.substr(i, j - i);
-  if (text.find('/') != std::string::npos) return NULL;
+  /* A parenthesized offset is its own; a quotient counts only with the option. */
+  const size_t first = text.find_first_not_of(" \t\n"), last = text.find_last_not_of(" \t\n");
+  if (first != std::string::npos && text[first] == '(' && text[last] == ')' && text.find('/') != std::string::npos) return NULL;
+  if (text.find('/') != std::string::npos &&
+      !edg_tidy_option_bool(check, "WarnOnOffsetDividedBySizeOf", TRUE)) {
+    return NULL;
+  }
   if (text.find("offsetof") != std::string::npos) return "offsetof";
   if (text.find("sizeof") != std::string::npos) return "sizeof";
   if (text.find("alignof") != std::string::npos) return "alignof";
@@ -1422,8 +1544,11 @@ static void scaled_twice(an_expr_node_ptr e) {
     case eok_psubtract_assign: op = "-="; break;
     case eok_divide: {
       an_expr_node_ptr l = condition_of(operands(e));
-      while (l != NULL && (is_op(l, eok_parens) || explicit_cast(l))) l = condition_of(operands(l));
-      if (l != NULL && is_op(l, eok_pdiff) && scaled_by(e->position) != NULL) {
+      while (l != NULL && is_op(l, eok_parens)) l = condition_of(operands(l));
+      a_type_ptr of = l != NULL && is_op(l, eok_pdiff) && operands(l) != NULL ? bp::pointee(operands(l)->type) : NULL;
+      an_expr_node_ptr by = operands(e) != NULL ? operands(e)->next : NULL;
+      a_type_ptr measured = by != NULL && bp::as_sizeof(by) != NULL ? bp::sizeof_type(bp::as_sizeof(by)) : NULL;
+      if (of != NULL && (measured == NULL || measured->size == skip(of)->size) && scaled_by(e->position) != NULL) {
         a_source_position at = e->position;
         const size_t from = offset_of(&at);
         const size_t word = from == std::string::npos ? from : g_text.find(scaled_by(e->position), from);
@@ -1443,6 +1568,7 @@ static void scaled_twice(an_expr_node_ptr e) {
   const an_integer_kind k = skip(pt)->kind == tk_integer ? skip(pt)->variant.integer.int_kind : ik_int;
   if (skip(pt)->kind == tk_integer && (k == ik_char || k == ik_signed_char || k == ik_unsigned_char)) return;
   for (const char *check : {"bugprone-sizeof-expression", "cert-arr39-c"}) {
+    if (scaled_by(e->position, check) == NULL) continue;
     report(&e->position, check,
            std::string("suspicious usage of '") + what + "(...)' in pointer arithmetic; this scaled value will be " +
                "scaled again by the '" + op + "' operator");
@@ -1499,9 +1625,9 @@ struct Checks : bp::Visitor {
           }
         }
         if (routine != NULL && s->expr != NULL && const_ref(bp::function_return(routine))) returned_parameter(s->expr);
-        if (routine != NULL && bp::std_class(bp::function_return(routine), "basic_string_view") &&
+        if (routine != NULL && is_handle(bp::function_return(routine)) &&
             (s->expr != NULL ? from_dying_string(s->expr, true) : dying_init(s->variant.return_dynamic_init, true))) {
-          report(&s->position, "bugprone-dangling-handle", dangling_msg);
+          report(&s->position, "bugprone-dangling-handle", dangling_msg(bp::function_return(routine)));
         }
         break;
       default: break;
@@ -1521,9 +1647,8 @@ struct Checks : bp::Visitor {
     string_integer(e);
     signal_call(e);
     dangling_call(e);
-    if (is_op(e, eok_assign) && bp::std_class(e->type, "basic_string_view") &&
-        from_dying_string(operands(e)->next, false)) {
-      report(&e->expr_range.start, "bugprone-dangling-handle", dangling_msg);
+    if (is_op(e, eok_assign) && is_handle(e->type) && from_dying_string(operands(e)->next, false)) {
+      report(&e->expr_range.start, "bugprone-dangling-handle", dangling_msg(e->type));
     }
     if (is_op(e, eok_question)) {
       inc_dec_condition(operands(e));
@@ -1570,8 +1695,8 @@ struct Checks : bp::Visitor {
     }
     if (d->kind == dik_constructor) string_ctor(d, &var->source_corresp.decl_position);
     a_source_position source = var->source_corresp.decl_position;
-    if (bp::std_class(var->type, "basic_string_view") && dying_init(d, false, &source)) {
-      report(&source, "bugprone-dangling-handle", dangling_msg);
+    if (is_handle(var->type) && dying_init(d, false, &source)) {
+      report(&source, "bugprone-dangling-handle", dangling_msg(var->type));
     }
   }
 };

@@ -46,15 +46,35 @@ loop-only passes (`hoist`, `reduce`, `heads`, `vectorize`, `hoist_syms`, `hoist_
 function has no loops, and SLP (`straight`) bails out before `count_uses` when no block has a candidate store pair.
 
 1. `parse.cpp`: the IL, one definition after another, a function as instructions over numbered temporaries. The classes of the operands are checked at the function's end. A `dbgloc` is no instruction: it becomes an attribute of the
-   instructions after it, so `-g` cannot change the code.
+   instructions after it, so `-g` cannot change the code. Neither is `rare`, which pathb-cg adds to the IL: a line of a block that says the
+   block is rarely run, as one that ends in a trap is. Such a block goes behind the function's others and no value is kept in a register for it.
+   Two more lines are promises of who made the IL (mrbbc's lowering, for a function's frame of registers). `own %s` says of the
+   `alloc` %s that between two calls its memory is read and written only through addresses that are made from %s in this function
+   (a callee may read and write all of it, and so may the collector it runs; no pointer that is loaded from memory points there).
+   `dead %p, N, V` says that the N bytes (1, 2, 4 or 8) at %p are read by nothing before they are stored again, and that they
+   may hold the integer V (0 when it is left out) or any value that was stored there before. It is a store of V that no pass
+   counts on: it hides no earlier store and gives no later load its value.
 2. `opt.cpp`: reachable blocks, dominators, loops; SSA form for temporaries with several definitions; value numbering with
-   simplifications; divisions by constants; jump threading (`jumpthread`: redirects unconditional predecessors through side-effect-free `jnz` blocks whose incoming phi or integer comparison is known along the edge, updating successor phis while preserving SSA dominance and natural loops; a predecessor that makes the comparison the phi brings takes the branch itself); a block that only one block jumps to is the end of that block, and a block of nothing but phis on the way to another block's phis is left out (`merge_blocks`, in turn with the jump threading up to three times: `a || (b && c)` is then compare-and-jump with no `setcc`; `tests/pathb-cg/cases/branch-on-joined.ssa`); what a loop computes from values made before it goes before it (`hoist`: sums, products,
+   simplifications; divisions by constants; jump threading (`jumpthread`: redirects unconditional predecessors through side-effect-free `jnz` blocks whose incoming phi or integer comparison is known along the edge, updating successor phis while preserving SSA dominance and natural loops; a predecessor that makes the comparison the phi brings takes the branch itself, and one way of a predecessor's own conditional branch is redirected as a jump is, unless the branch's other way already goes there); a block that only one block jumps to is the end of that block, and a block of nothing but phis on the way to another block's phis is left out (`merge_blocks`, in turn with the jump threading up to three times: `a || (b && c)` is then compare-and-jump with no `setcc`; `tests/pathb-cg/cases/branch-on-joined.ssa`); what a loop computes from values made before it goes before it (`hoist`: sums, products,
    shifts, extensions, conversions of ints, which cannot fail; into the one block that leads to the loop); a product of the loop's
    count gets a count of its own (`reduce`: `b + (k * 48 + j) * 8` is a pointer that 384 is added to; where the count steps by a
    number, three instructions or more go for it, three such values a loop at most).
+   Three steps before the threading take a flag that is only tested away. `thread_known`: a block that does nothing but branch on a
+   value that a block before it has branched on already (`c = a < b; if (c) x = 20; else x = 0; if (c) ...`, or the value passed by a
+   phi, read by that branch alone, to a join that tests it behind empty blocks) is left out by the block on each way of the first
+   branch, which jumps to where the second one goes for it; never into a loop from outside it. `forward_joins`: an empty block whose
+   phis are read once, by the phis of the block it jumps to, gives its predecessors to that block, so a flag that several tests
+   clear reaches the block that tests it as the constants themselves, which the threading then follows. Neither takes a loop's
+   header, a landing pad, a block of another loop or of the other kind (`rare`), or an edge that the target has already.
 3. `isel.h`: selection from the end of each block to its start, with what all targets share: calls and parameters, exceptions, copies.
    `x64-isel.cpp` and `a64-isel.cpp` say what an instruction of the machine takes in (addresses, loads, immediates, comparisons) and
    which registers the ABI gives to an argument.
+   On x86-64 a branch on a comparison with a number that another block made, or that has other readers, compares again instead of
+   testing the comparison's value. The sign of `(a ^ s) & (b ^ s)` for `s = a + b` (or of `(a ^ s) & (a ^ b)` for `s = a - b`, or the
+   same with a number taken away written as its negative added), which is how the IL asks whether a signed sum overflowed, is the
+   sum's own overflow flag when the four instructions end the block and nothing else reads the three in the middle: `add; jo`. A
+   function whose calls are all tail calls (the call ends its block and its result is returned or unread, no stack argument, no
+   `alloc`) has no frame, as one without calls: a wrapper that adds an argument is the jump alone.
 4. `regalloc.cpp`, for any `Machine` (`ir.h`: its registers, and which of them a call keeps): first which values are in registers at each point (spilling what is used furthest away, by loop depth), then
    registers in a walk over the dominator tree, with hints for calls, two-address forms and phis; moves on edges in parallel;
    slots shared by phis; constants made anew instead of spilled.
@@ -138,6 +158,10 @@ alias). Stores to an object that nothing reads go.
   the copy reads 16 is no such part: a vector that is passed by value goes to the stack whole, and its callee reads it whole (two stores
   of 8 under a load of 16 cost scept:re's scanners a fifth of their time).
 - A branch on a condition that a branch before it has decided goes (`Opt::known`).
+- A load of a local's slot that some of the ways to a block left a value in and others did not (a call on them may have written it)
+  is read at the end of each of the others, and is the phi of them all (`Opt::forward`, `PartHeld`). It stays so down the blocks
+  with one predecessor while nothing writes there. Each of the other ways must end in a jump to the block; a read on a way that
+  never comes to the load is one of the function's own slot, which is always there. Blocks of two to four predecessors.
 
 These matter beyond the instructions they save. A processor cannot forward two stores to one load: the load waits until both are in the
 cache, and with a load that misses the cache before them that is long. In `tests/mrustc/bench/hash.rs` two such loads took 5 ms of 37,
@@ -153,6 +177,25 @@ conditional moves. Only instructions that touch no memory and call nothing may f
 another store to the same bytes follows on every way on, with no load that may read them, no call and no return between,
 goes (`overwritten`): the lowering of a dynamic language writes each step of a chain to the same register of its frame.
 A back edge ends that search. (A volatile store is a call, and stays.)
+
+The stores to an `own` alloc wait (`Opt::delay`, after `overwritten`). A store to a known offset of it is taken from its
+place and made where something may read it: before a call or another instruction that is not pure, before a load that
+overlaps it (a load of all of it takes its value, and nothing is made), before a store that writes a part of it, before an
+access through an address of the alloc whose offset is not known (addresses are followed through copies, additions and
+phis; one that a call returned may be of any own alloc), and on the edge into a block that not all ways reach with the same
+store waiting, such as a loop's head. It is never made where the place is dead first: another store writes all of it, the
+function returns, or a `dead` marker follows. Where the ways to a block leave different values waiting, the value is a phi;
+a way that leaves none may be a rarely run one that goes nowhere else, which then reads the place at its end. A store is
+only taken from its place when every place it would be made at is in a rarely run block or right before a call of
+another block (the way with the call pays for it, and no way makes the store more often than before); the others stay,
+since a value that waits in a register across the function's hot code costs more than its store. So a register of a
+frame that only a slow way's call reads is stored on the slow way.
+A marker is dropped with what waits for its place only where the place holds a value that was stored: behind a call
+that follows a store to it, which the pass makes before the call at the latest, or behind the first store to it on each
+way, which then stays in its place. The collector of a callee that looks at the whole frame so finds a value the register
+had, if not its last. Other markers are taken out and change nothing. Functions with landing pads are left alone.
+On optcarrot's frames (mrbbc, 180 frames) this takes 1.5% of the instructions (44.13M to 43.48M a frame); most of a hot
+block's stores stay, as their value is read where ways meet that are not marked rare.
 
 A volatile store is a call in the IL, a volatile load an operation of its own (`vload...`, `Vload`): it is made once, in its place, also when
 nothing uses it, no other instruction takes it as its memory operand, and what is known of the memory ends at it, so a loop that waits for
@@ -541,6 +584,7 @@ What the drivers make of GCC's options, `nfcc` and `nfcxx` alike (`scripts/pathb
 | `-mavx2`, `-mavx512*`, a `-march=` with AVX2 (`haswell`, `x86-64-v3`, `znver3`, ..., and `native` where this processor has it) | `-Y` |
 | with AVX2, `-mavx512dq -mavx512vl`, or a `-march=` with them (`x86-64-v4`, `icelake-server`, `znver4`, ..., and `native`); `-mno-avx512f`, `-dq` or `-vl` against it | `-Yq` |
 | the same, with `-mprefer-vector-width=512` | `-Yz`: a loop whose largest values have 8 bytes has 8 lanes, those of 8 bytes in zmm registers (`tests/vectorize/zmm.sh`) |
+| the same, and AVX-512 BW | `-Yw`: also a loop of integers whose largest values have 1, 2 or 4 bytes, without reductions, gathers, mask loads and stores or reversed or strided elements, is built with 64, 32 or 16 lanes, all its vectors in zmm registers |
 | `-mno-avx2`, `-mno-avx`, `-mprefer-vector-width=128` | without `-Y`; the first two also against a later `-march=` |
 | `-fassociative-math` | `-F` |
 | `-ffast-math`, `-funsafe-math-optimizations` | `nfcxx`: `-F`, and the first `-Me`. `nfcc` gives such a unit to gcc |
@@ -552,7 +596,7 @@ A loop that stays scalar for want of an option says so: `root: line 14: loop not
 
 ## Checks
 
-`tests/pathb-cg/run.sh` runs the tests of the IL (`tests/il`, which are QBE's) and `cases/` through it, and random functions (`fuzz.rb`; they throw and catch as well). What those have to print,
+`tests/pathb-cg/flags/` has the branches on a value already tested, the overflow flag and the functions that only jump away, each with the forms that have to stay (a value changed or read between, a third operand, a carry, a call whose result is used or that takes an `alloc`'s address) and a C program for the values. `tests/pathb-cg/run.sh` runs the tests of the IL (`tests/il`, which are QBE's) and `cases/` through it, and random functions (`fuzz.rb`; they throw and catch as well). What those have to print,
 the C++ compiler says: `il-c.rb` writes their IL as C++, which runs on this machine, whatever the target is. It has the target's NaN and, for csky_fpu, 0 for
 a denormal float. `pads.il` has the forms of the exception tables that the emitter does not write, `swap.rb` makes
 values that change places far away in a frame, and input that is not the IL has to give the line. Random signatures (`abi.rb`) are compiled by it, twice, and by the C compiler, and each calls

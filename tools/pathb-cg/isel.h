@@ -742,6 +742,26 @@ struct Sel {
       for (const CallInfo &c : f.calls) mf.guard = mf.guard || c.rettype >= 0;
     }
     if (mf.guard || mf.nofp) f.leaf = false;   // (an exchange of slots uses the stack: they are relative to rbp)
+    // x64: a function all of whose calls are jumps to the function called (tailcall, with a result that is returned or
+    // not read) calls nothing itself and needs no frame pointer: a dispatcher is the moves of the arguments and the jump
+    if (!f.leaf && m.opt.arch == X64 && !m.opt.ia32 && !m.opt.win && !f.variadic && !f.ehtab && !allocs && !mf.guard && !mf.nofp &&
+        !mf.dynamic && !mf.twice) {
+      bool all = true, any = false;
+      for (int32_t bi : f.order) {
+        const Blk &b = f.blk[bi];
+        size_t n = b.ins.size();
+        while (n && b.ins[n - 1].op == Nop) n--;
+        for (size_t k = 0; k < n && all; k++) {
+          const Ins &i = b.ins[k];
+          if (i.op == Tlv || i.op == Vastart || i.op == Alloc) all = false;
+          if (i.op != Call) continue;
+          any = true;
+          all = k + 1 == n && (b.jarg ? b.jarg == i.to : i.to == 0 || f.tmp[i.to].nuse == 0) && tailcall(b);
+        }
+        if (!all) break;
+      }
+      if (all && any) f.leaf = true;
+    }
     if (f.variadic && !f.leaf) {
       if (rg->vasize) {
         mf.vafp = tk.ns;

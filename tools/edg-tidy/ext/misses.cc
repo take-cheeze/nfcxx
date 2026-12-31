@@ -83,12 +83,12 @@ std::unordered_map<std::string, MacroShape> macro_shapes(const std::string &text
   /* A macro that uses a looping one loops too. */
   for (bool changed = true; changed;) {
     changed = false;
-    for (auto &entry : out) {
-      for (const std::string &w : mentions[entry.first]) {
+    for (const auto &[name, words] : mentions) {
+      for (const std::string &w : words) {
         const auto used = out.find(w);
         if (used == out.end()) continue;
-        MacroShape &m = entry.second;
-        const MacroShape &u = used->second;
+        const MacroShape u = used->second; /* a copy: `out[name]` follows */
+        MacroShape &m = out[name];
         if ((u.do_loop && !m.do_loop) || (u.loop && !m.loop)) {
           m.do_loop |= u.do_loop;
           m.loop |= u.loop;
@@ -271,6 +271,8 @@ bool negatable(const std::vector<Tok> &toks, size_t from, size_t to, bool top) {
     }
   }
   if (parts.empty() && top) return false;
+  /* SimplifyDeMorganRelaxed: any negated `&&` or `||`. */
+  if (top && option_bool("readability-simplify-boolean-expr", "SimplifyDeMorganRelaxed", false)) return true;
   parts.emplace_back(begin, to);
   for (const auto &p : parts) {
     if (p.first >= p.second) return false;
@@ -477,7 +479,7 @@ void branch_chain(const TokenPass &pass) {
     if (!chained) continue;
     std::vector<bool> used(bodies.size());
     for (size_t a = 0; a < bodies.size(); ++a) {
-      if (used[a] || bodies[a].empty()) continue;
+      if (used[a]) continue;
       bool cloned = false;
       for (size_t b = a + 1; b < bodies.size(); ++b) {
         if (bodies[b] == bodies[a]) used[b] = cloned = true;
@@ -489,12 +491,95 @@ void branch_chain(const TokenPass &pass) {
   }
 }
 
+/* The end of the operand starting at `from`: the `:`, `;`, `,` or closing bracket that is not its own. */
+static size_t operand_end(const std::vector<Tok> &toks, size_t from) {
+  int depth = 0, open_questions = 0;
+  for (size_t i = from; i < toks.size(); ++i) {
+    const int k = toks[i].kind;
+    if (k == EDG_TOK_LPAREN || k == EDG_TOK_LBRACKET || k == EDG_TOK_LBRACE) ++depth;
+    else if (k == EDG_TOK_RPAREN || k == EDG_TOK_RBRACKET || k == EDG_TOK_RBRACE) {
+      if (depth-- == 0) return i;
+    } else if (depth != 0) {
+      continue;
+    } else if (k == EDG_TOK_SEMI || k == EDG_TOK_COMMA) {
+      return i;
+    } else if (k == EDG_TOK_QUESTION) {
+      ++open_questions;
+    } else if (k == EDG_TOK_COLON && open_questions-- == 0) {
+      return i;
+    }
+  }
+  return std::string::npos;
+}
+
+static std::string spelled(const std::vector<Tok> &toks, size_t from, size_t to) {
+  std::string text;
+  for (size_t k = from; k < to; ++k) text += toks[k].text + ' ';
+  return text;
+}
+
+/* bugprone-branch-clone: `c ? x : x`, and neighbouring cases of a switch with the same statements. */
+void branch_operands(const TokenPass &pass) {
+  if (!pass.filter.is_enabled("bugprone-branch-clone")) return;
+  const std::vector<Tok> &toks = pass.toks;
+  const size_t n = toks.size();
+  for (size_t i = 0; i < n; ++i) {
+    if (toks[i].kind == EDG_TOK_QUESTION) {
+      const size_t colon = operand_end(toks, i + 1);
+      if (colon >= n || toks[colon].kind != EDG_TOK_COLON) continue;
+      const size_t end = operand_end(toks, colon + 1);
+      if (end < n && spelled(toks, i + 1, colon) == spelled(toks, colon + 1, end)) {
+        pass.report(toks[i], "bugprone-branch-clone",
+                    "conditional operator with identical true and false expressions");
+      }
+      continue;
+    }
+    if (!toks[i].is_id("switch") || i + 1 >= n || toks[i + 1].kind != EDG_TOK_LPAREN) continue;
+    const size_t cond = find_matching(toks, i + 1);
+    if (cond == std::string::npos || cond + 1 >= n || toks[cond + 1].kind != EDG_TOK_LBRACE) continue;
+    const size_t close = find_matching(toks, cond + 1);
+    if (close == std::string::npos) continue;
+    struct Case { size_t label; std::string body; };
+    std::vector<Case> cases;
+    size_t label = std::string::npos; /* the first of the labels that have no statement yet */
+    int depth = 0;
+    for (size_t k = cond + 2; k < close; ++k) {
+      const int kind = toks[k].kind;
+      if (depth == 0 && (toks[k].is_id("case") || toks[k].is_id("default"))) {
+        const size_t colon = operand_end(toks, k + 1);
+        if (colon >= close) break;
+        if (label == std::string::npos) label = k;
+        k = colon;
+        if (k + 1 < close && !toks[k + 1].is_id("case") && !toks[k + 1].is_id("default")) {
+          cases.push_back({label, ""});
+          label = std::string::npos;
+        }
+        continue;
+      }
+      if (kind == EDG_TOK_LBRACE) ++depth;
+      else if (kind == EDG_TOK_RBRACE) --depth;
+      if (!cases.empty()) cases.back().body += toks[k].text + ' ';
+    }
+    for (size_t a = 0; a < cases.size();) {
+      size_t b = a + 1;
+      /* An attributed statement is equal to none. */
+      while (b < cases.size() && cases[b].body == cases[a].body && cases[a].body.find("fallthrough") == std::string::npos) ++b;
+      if (b - a > 1) {
+        pass.report(toks[cases[a].label], "bugprone-branch-clone",
+                    "switch has " + std::to_string(b - a) + " consecutive identical branches");
+      }
+      a = b;
+    }
+  }
+}
+
 void misses(const TokenPass &pass) {
   c_arrays(pass);
   de_morgan(pass);
   macro_uses(pass);
   isolate_declaration(pass);
   branch_chain(pass);
+  branch_operands(pass);
 }
 
 RegisterExtension reg({{}, {}, {}, misses});
