@@ -1,6 +1,7 @@
 import NfcxxIR
 import Std.Data.HashMap
 import Std.Data.HashSet
+import Lean.Data.Name
 
 -- Proof-carrying Lean 4 programs and theorems verified by Lean's kernel
 -- and executed end-to-end through LeanPathB -> lean_lower -> QBE.
@@ -261,13 +262,13 @@ def runListIndexPanic : Nat := ([5, 6] : List Nat)[2]! + 3
 
 def runHeadPanic : Nat := headId [] + 5 + ([] : List Nat).head!
 
--- Arithmetic on `String.Pos`, which the exporter lowers to Nat operations where the instance is applied
--- (`instHSubPos`, `instHAddPosChar`): the scans of `splitOn` (a separator of several characters steps back by
+-- Arithmetic on `String.Pos.Raw`, which the exporter lowers to Nat operations where the instance is applied
+-- (`String.Pos.Raw.unoffsetBy`, `String.instHAddRawChar`): the scans of `splitOn` (a separator of several characters steps back by
 -- `i - j` after a partial match) and `isPrefixOf`, over text with characters of 1 to 4 bytes; a difference that
 -- truncates at 0; and the subtraction inside a lambda that is passed on.
-def posDiff (a b : Nat) : Nat := ((⟨a⟩ : String.Pos) - (⟨b⟩ : String.Pos)).byteIdx
+def posDiff (a b : Nat) : Nat := ((⟨a⟩ : String.Pos.Raw).unoffsetBy (⟨b⟩ : String.Pos.Raw)).byteIdx
 
-def posFold (f : String.Pos → String.Pos → String.Pos) (l : List Nat) : Nat :=
+def posFold (f : String.Pos.Raw → String.Pos.Raw → String.Pos.Raw) (l : List Nat) : Nat :=
   (l.foldl (fun acc n => f acc ⟨n⟩) ⟨100⟩).byteIdx
 
 def runStrPos : Nat :=
@@ -275,9 +276,9 @@ def runStrPos : Nat :=
   let lens := parts.foldl (fun acc p => acc * 7 + p.length + p.utf8ByteSize) 0
   let pre := (if "é€".isPrefixOf "é€𝔸x" then 1 else 0) + (if "é€x".isPrefixOf "é€𝔸x" then 10 else 0) +
     (if "abc".isPrefixOf "ab" then 100 else 0)
-  let step := ((⟨3⟩ : String.Pos) + 'é' + '€' + '𝔸' + 'a').byteIdx
+  let step := ((⟨3⟩ : String.Pos.Raw) + 'é' + '€' + '𝔸' + 'a').byteIdx
   lens + parts.length * 1000000 + pre * 100000 + step * 1000 + posDiff 9 4 + posDiff 4 9 +
-    posFold (· - ·) [30, 50, 40]
+    posFold (·.unoffsetBy ·) [30, 50, 40]
 
 -- `++` and `+` inside lambdas, with a generic definition of this module beside them. The generic definition makes
 -- the exporter compile the entry a second time (then with it specialized); the lambdas lifted the first time come
@@ -312,9 +313,9 @@ def edgeFold (xs : List Int) : Int :=
     let acc := intMix acc (x % y)
     intMix acc ((if x < y then 1 else 0) + (if x ≤ y then 2 else 0) + (if x = y then 4 else 0))) acc) 0
 
-def scanChars (s : String) : Nat → String.Pos → Nat → Nat
+def scanChars (s : String) : Nat → String.Pos.Raw → Nat → Nat
   | 0, _, acc => acc
-  | fuel + 1, p, acc => scanChars s fuel (s.next p) ((acc * 33 + (s.get p).toNat + p.byteIdx) % 1000003)
+  | fuel + 1, p, acc => scanChars s fuel (String.Pos.Raw.next s p) ((acc * 33 + (String.Pos.Raw.get s p).toNat + p.byteIdx) % 1000003)
 
 def runIntEdges : Nat :=
   let pows := [natPow 2 62, natPow 2 63, natPow 2 64, natPow 3 39, natPow 3 40, natPow 7 22, natPow 7 23, natPow 0 0,
@@ -322,7 +323,7 @@ def runIntEdges : Nat :=
   let ph := pows.foldl (fun acc p => (acc * 31 + p) % 1000000007) 0
   (edgeFold (edgeInts 2)).toNat + ph * 3 + scanChars "a€b𝔸é-z" 9 0 0 * 7 + scanChars "a€b𝔸é-z" 3 ⟨2⟩ 0
 
--- Tables. `mkArray n v` is one allocation whose slots share `v` (a list here, so it is counted n times, and not at
+-- Tables. `Array.replicate n v` is one allocation whose slots share `v` (a list here, so it is counted n times, and not at
 -- all for n = 0); a fold whose accumulator is an array, updated by the folded function; and a structure inside a
 -- structure whose array is updated through `{ s with .. }`, where the exporter brings the projections together so
 -- that the outer structures are given up before the update. The answers are what they are with or without the
@@ -349,12 +350,12 @@ def tabAdd (cells : Array (List Nat)) (k : Nat) : Array (List Nat) :=
 
 def runTables : Nat :=
   let shared : List Nat := [7, 8]
-  let a := mkArray 5 shared
+  let a := Array.replicate 5 shared
   let b := a.set! 2 (1 :: a.getD 2 [])
-  let none : Array (List Nat) := mkArray 0 shared
-  let t0 : TabOuter := { name := "t", inner := { cells := mkArray 16 [], tag := 3, note := "n" }, count := 0 }
+  let none : Array (List Nat) := Array.replicate 0 shared
+  let t0 : TabOuter := { name := "t", inner := { cells := Array.replicate 16 [], tag := 3, note := "n" }, count := 0 }
   let t1 := (List.range 40).foldl (fun t k => tabPut t (k * 7) k) t0
-  let c := (List.range 50).foldl tabAdd (mkArray 8 [])
+  let c := (List.range 50).foldl tabAdd (Array.replicate 8 [])
   let sizes := c.toList.map List.length
   let sum (l : List (List Nat)) := l.foldl (fun acc x => acc * 3 + x.foldl (· + ·) x.length) 0
   (sum a.toList + sum b.toList * 5 + none.size + sum t1.inner.cells.toList % 1000003 + t1.count * 11 + t1.inner.tag +
@@ -390,13 +391,13 @@ def runGenericMonad : Nat :=
   let (r, s) := act 11
   r * 100003 + s
 
--- `==` and `!=` on `String.Pos` (a position is its byte index): the scan stops where two positions are equal.
-def posScan (s : String) : Nat → String.Pos → Nat → Nat
+-- `==` and `!=` on `String.Pos.Raw` (a position is its byte index): the scan stops where two positions are equal.
+def posScan (s : String) : Nat → String.Pos.Raw → Nat → Nat
   | 0, _, acc => acc
   | fuel + 1, p, acc =>
-    if p == s.endPos then acc * 2 + 1
-    else if p != s.posOf 'b' then posScan s fuel (s.next p) (acc * 3 + 1)
-    else posScan s fuel (s.next p) (acc * 5 + 2)
+    if p == s.rawEndPos then acc * 2 + 1
+    else if p != (s.find 'b').offset then posScan s fuel (String.Pos.Raw.next s p) (acc * 3 + 1)
+    else posScan s fuel (String.Pos.Raw.next s p) (acc * 5 + 2)
 
 -- `++` at an `Append` instance of the program, applied and as a function (folded over a list): the instance is
 -- its `append` function.
