@@ -2436,6 +2436,41 @@ void emit_to_i_short(Ctx &c, const std::string &r, const std::string &done) {
   c.line("))))))");
 }
 
+// NUM_SHORT: `[R[src], R[src+1]].min` (max: .max) of two small Integers into R[dst], on the words (which order as the
+// Integers do): the second only when it is strictly the smaller (max: the greater), as mrbbc_vals_minmax picks. Other
+// items fall to the code after, that call.
+void emit_minmax_short(Ctx &c, const std::string &dst, const std::string &a, const std::string &b, bool max, const std::string &done) {
+  const std::string wt = wty(), wa = load_word(c, a), wb = load_word(c, b), both = c.fresh(), bit = c.fresh(), is = c.fresh(),
+                    second = c.fresh(), p = c.fresh();
+  c.line("(let " + both + " " + wt + " (and " + wt + " " + wa + " " + wb + "))");
+  c.line("(let " + bit + " " + wt + " (and " + wt + " " + both + " " + wconst(1) + "))");
+  c.line("(let " + is + " bool (eq " + wt + " " + bit + " " + wconst(1) + "))");
+  c.line("(if " + is + " (then");
+  c.line("(let " + second + " bool (lt.s " + wt + " " + (max ? wa + " " + wb : wb + " " + wa) + "))");
+  c.line("(let " + p + " (ptr " + wt + ") (offset " + dst + " 0))");
+  c.line("(if " + second + " (then (store " + wt + " " + p + " " + wb + ")) (else (store " + wt + " " + p + " " + wa + ")))");
+  c.line("(goto " + done + ")))");
+}
+
+// NUM_SHORT: R[a] = R[a].clamp(R[a+1], R[a+2]) of three small Integers with the low bound not above the high one, on the
+// words, as core_clamp answers them. Anything else falls to the code after, the runtime's call.
+void emit_clamp_short(Ctx &c, const std::string &r, const std::string &lo, const std::string &hi, const std::string &done) {
+  const std::string wt = wty(), w = load_word(c, r), wl = load_word(c, lo), wh = load_word(c, hi), m1 = c.fresh(), m2 = c.fresh(),
+                    bit = c.fresh(), is = c.fresh(), ord = c.fresh(), below = c.fresh(), above = c.fresh(), p = c.fresh();
+  c.line("(let " + m1 + " " + wt + " (and " + wt + " " + w + " " + wl + "))");
+  c.line("(let " + m2 + " " + wt + " (and " + wt + " " + m1 + " " + wh + "))");
+  c.line("(let " + bit + " " + wt + " (and " + wt + " " + m2 + " " + wconst(1) + "))");
+  c.line("(let " + is + " bool (eq " + wt + " " + bit + " " + wconst(1) + "))");
+  c.line("(if " + is + " (then");
+  c.line("(let " + ord + " bool (le.s " + wt + " " + wl + " " + wh + "))");
+  c.line("(if " + ord + " (then");
+  c.line("(let " + below + " bool (lt.s " + wt + " " + w + " " + wl + "))");
+  c.line("(let " + above + " bool (lt.s " + wt + " " + wh + " " + w + "))");
+  c.line("(let " + p + " (ptr " + wt + ") (offset " + r + " 0))");
+  c.line("(if " + below + " (then (store " + wt + " " + p + " " + wl + ")) (else (if " + above + " (then (store " + wt + " " + p + " " + wh + ")))))");
+  c.line("(goto " + done + ")))))");
+}
+
 // Arrays in the lowered code: Array#[] and Array#[]= of an Integer index (GETIDX, GETIDX0, SETIDX) and Array#size and
 // length run inline when the receiver is an Array (emit_ary_get, emit_ary_set, emit_ary_size), as the runtime's own fast
 // paths in mrbbc_getidx, mrbbc_setidx and mrbbc_send0 do; anything else falls through to the caller's runtime call. An

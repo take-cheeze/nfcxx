@@ -1610,8 +1610,14 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           const std::string &mname = fuse.name;
           sh.shadow.insert(mname);
           if (mname == "min" || mname == "max") {
+            std::string mm_done;
+            if (n == 2 && num_short()) {
+              mm_done = done_label(c);
+              emit_minmax_short(c, c.reg(x[0]), c.reg(src), c.reg(src + 1), mname == "max", mm_done);
+            }
             c.line("(eval (call void &\"mrbbc_vals_minmax\" " + c.reg(x[0]) + " " + c.reg(src) + " (const long " + num(n) +
                    ") (const int " + num(mname == "max" ? 1 : 0) + ")))");
+            if (!mm_done.empty()) c.line("(label " + mm_done + ")");
           } else if (mname == "sum") {
             c.line("(eval (call void &\"mrbbc_vals_sum\" " + c.reg(x[0]) + " " + c.reg(src) + " (const long " + num(n) + ")))");
           } else if (mname == "first" || mname == "last") {

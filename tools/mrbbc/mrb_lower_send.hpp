@@ -2483,7 +2483,13 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   } else if (core_more >= 0) {
     // the arguments are R[a+1] .. R[a+n] (a pointer to the first; with none, R[a], not read). exception(message) clones the
     // receiver, which runs the program's initialize_copy when it defines one: the unwind check follows it
+    std::string clamp_done;
+    if (core_more == kCmClamp && n == 2 && k == 0 && !has_blk && !dispatch && !g_module_mode && num_short()) {
+      clamp_done = done_label(c);
+      emit_clamp_short(c, c.reg(a), c.reg(a + 1), c.reg(a + 2), clamp_done);
+    }
     emit_send_call(c, sh, site, {"mrbbc_core_more", "rrBonc", core_more, core_more == kCmException || core_more > kCmFilterBang ? 'U' : 'B', "cm"});
+    if (!clamp_done.empty()) c.line("(label " + clamp_done + ")");
   } else if (set_send) {
     // a program's eql? and hash may run (Set membership), and synchronize yields
     emit_send_call(c, sh, site, {"mrbbc_set_send", "rvnBs", 0, 'U', "set"});
