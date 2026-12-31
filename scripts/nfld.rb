@@ -1746,6 +1746,7 @@ module Nfld
       @patches = {}
       @eh_sections = []
       @warned = {}
+      @missed = {}
       @named = nil
       @build_id = nil
       @build_id_sums = false
@@ -2128,8 +2129,10 @@ module Nfld
         $2.split.each do |f|
           before = @as_needed
           if f.start_with?("@")
-            next if @o.static # (a shared library's)
             f = f[1..]
+            # -static: a file there is a shared library's (libc.so's ld-linux), but -lNAME is the archive, read in its
+            # place in the order as GNU ld reads it (what comes before a later archive defines the names first)
+            next if @o.static && !f.start_with?("-l")
             @as_needed = true
           end
           if f.start_with?("-l") then read_file(find_library(f[2..]), whole)
@@ -3300,7 +3303,9 @@ module Nfld
           text = "undefined symbol #{what}, used in #{obj.name}(#{s.name})"
           case @o.unresolved
           when :error
-            error(text)
+            # (one line for a name, with its first use: the twenty lines of a failed link then name twenty symbols)
+            error(text) unless @missed.key?(what)
+            @missed[what] = true
             return true
           when :warn
             $stderr.puts "nfld: warning: #{text}" unless @warned.key?(sym)
@@ -4318,12 +4323,15 @@ module Nfld
     def write_with_others(list)
       jobs = [@o.jobs || Nfld.processors, list.sum(&:cost) / SLICE + 1, list.size + 1].min
       return nil if jobs < 2 || list.size > MOST_SLICES
+      order = (0...list.size).sort_by { |i| [-list[i].cost, i] }
+      # several slices to a number, when there are more than the queue holds
+      step = (order.size + MOST_NUMBERS - 1) / MOST_NUMBERS
       queue, numbers = IO.pipe
-      numbers.write((0...list.size).sort_by { |i| [-list[i].cost, i] }.pack("V*"))
+      numbers.write((0...((order.size + step - 1) / step)).to_a.pack("V*"))
       numbers.close
       others = []
       (jobs - 1).times do
-        other = write_elsewhere(list, queue)
+        other = write_elsewhere(list, order, step, queue)
         break if other.nil? # (no more processes)
         others << other
       end
@@ -4331,7 +4339,7 @@ module Nfld
       failed = false
       begin
         digests[list.size] = write_rest
-        take_slices(list, queue) { |i, digest| digests[i] = digest }
+        take_slices(list, order, step, queue) { |i, digest| digests[i] = digest }
       rescue Error, Unsorted, SystemCallError
         failed = true
       end
@@ -4348,7 +4356,11 @@ module Nfld
       nil
     end
 
-    MOST_SLICES = 1 << 13 # (their numbers fit in a pipe, whose reader comes later)
+    MOST_SLICES = 1 << 13
+    # The numbers of the queue are all in its pipe before anything reads them: 4 KiB, which a pipe of one page holds. Linux
+    # gives a user who has many pipes open pipes of one or two pages (pipe-user-pages-soft), not the 64 KiB of the others,
+    # and a write of more than a pipe holds waits for a reader.
+    MOST_NUMBERS = 1 << 10
 
     # What another process says of each slice it took: number, the digest, and the compressed chunks
     def result(i, slice, digest)
@@ -4375,23 +4387,28 @@ module Nfld
       end
     end
 
-    def take_slices(list, queue)
+    def take_slices(list, order, step, queue)
       loop do
-        i = queue.readpartial(4).unpack("V")[0]
-        yield i, write_slice(list[i])
+        first = queue.readpartial(4).unpack("V")[0] * step
+        at = first
+        while at < first + step && at < order.size
+          i = order[at]
+          yield i, write_slice(list[i])
+          at += 1
+        end
       end
     rescue EOFError
       nil
     end
 
     # A process that takes slices from the queue: its number, and the pipe that gives theirs with the digests
-    def write_elsewhere(list, queue)
+    def write_elsewhere(list, order, step, queue)
       pipe, answer = IO.pipe
       pid = fork do
         done = false
         begin
           text = "".b
-          take_slices(list, queue) { |i, digest| text << result(i, list[i], digest) }
+          take_slices(list, order, step, queue) { |i, digest| text << result(i, list[i], digest) }
           if @errors.empty?
             answer.write(text)
             done = true
@@ -4922,6 +4939,20 @@ module Nfld
       end
     end
 
+    # The alignment of a PT_LOAD: the page's, or that of its most aligned section when that is more (an object of
+    # __attribute__((aligned(16384)))). The kernel and ld.so place a position-independent image at a multiple of the
+    # largest one, which is what keeps such a section's address aligned at run time. Only where the segment's address
+    # and file position agree for it, which is what ld.so asks of every PT_LOAD.
+    def load_align(pos, addr, memsz)
+      align = @page
+      @outs.each do |out|
+        next if out.flags & SHF_ALLOC == 0 || out.addr < addr || out.addr >= addr + memsz
+        next if out.type == SHT_NOBITS && out.flags & SHF_TLS != 0 # (.tbss: PT_TLS has its alignment)
+        align = out.align if out.align > align
+      end
+      (addr - pos) % align == 0 ? align : @page
+    end
+
     def program_headers
       heads = "".b
       ph = lambda do |type, flags, pos, addr, filesz, memsz, align|
@@ -4931,7 +4962,7 @@ module Nfld
         ph.(6, 4, 64, @base + 64, 56 * @phnum, 56 * @phnum, 8)
         ph.(3, 4, file_pos(@interp), @interp.addr, @interp.size, @interp.size, 1)
       end
-      @segments.each { |flags, pos, addr, filesz, memsz| ph.(1, flags, pos, addr, filesz, memsz, @o.magic ? @magic_align : @page) }
+      @segments.each { |flags, pos, addr, filesz, memsz| ph.(1, flags, pos, addr, filesz, memsz, @o.magic ? @magic_align : load_align(pos, addr, memsz)) }
       (@loads_max - @segments.size + @o.spare_headers).times { ph.(0, 0, 0, 0, 0, 0, 0) }
       ph.(2, 6, file_pos(@dynamic_section), @dynamic_section.addr, @dynamic_section.size, @dynamic_section.size, 8) if @dynamic
       @outs.each { |o| ph.(4, 4, o.pos, o.addr, o.size, o.size, o.align) if o.type == SHT_NOTE && o.flags & SHF_ALLOC != 0 }

@@ -1273,12 +1273,21 @@ struct Input {
 
 // The bytes of an initializer: scalars and runs of zeros. nullopt for another form. With `addrs`, the addresses it has are
 // put there (their bytes stay zero).
-std::optional<std::vector<uint8_t>> init_bytes(const Node *init, ll size, std::vector<const Node *> *addrs = nullptr) {
+std::optional<std::vector<uint8_t>> init_bytes(const Node *init, ll size, std::vector<const Node *> *addrs = nullptr,
+                                               const std::map<string, string> *strings = nullptr) {
   std::vector<uint8_t> b(static_cast<size_t>(std::max(0LL, size)), 0);
   if (!init) return b;
   for (size_t i = 1; i < init->items.size(); i++) {
     const Node &f = init->items[i];
     if (head_of(f) == "zero") continue;
+    // the bytes of a string (a literal of an inline function is a global of its own): (bytes OFF N @"data")
+    if (strings && head_of(f) == "bytes" && is_sym(at(f, 3), '@') && strings->count(at(f, 3).text)) {
+      const string &text = strings->at(at(f, 3).text);
+      const ll off = int_of(at(f, 1)), n = int_of(at(f, 2));
+      if (off < 0 || n < 0 || off + n > size) return std::nullopt;
+      for (ll k = 0; k < n && k < static_cast<ll>(text.size()); k++) b[static_cast<size_t>(off + k)] = static_cast<uint8_t>(text[static_cast<size_t>(k)]);
+      continue;
+    }
     if (addrs && head_of(f) == "addr") { addrs->push_back(&f); continue; }
     if (head_of(f) != "scalar") return std::nullopt;
     const ll off = int_of(at(f, 1));
@@ -1390,6 +1399,9 @@ int run(const Input &in) {
   int ntab = 0;
   struct AddrTable { string name, var; ll size = 0; std::vector<uint8_t> bytes; std::vector<const Node *> addrs; string decl, def; };
   std::vector<AddrTable> atabs;
+  std::map<string, string> all_strings;   // every string of the module, for the globals that are initialized from one
+  for (const Node &f : forms)
+    if (head_of(f) == "data" && f.items.size() > 3 && head_of(at(f, 3)) == "string") all_strings[at(f, 1).text] = at(at(f, 3), 1).text;
   for (const Node &f : forms) {
     const string &h = head_of(f);
     if (h == "data" && live.count(at(f, 1).text)) {
@@ -1419,7 +1431,7 @@ int run(const Input &in) {
     if (link == "extern") throw Refused("global " + name + " is extern");
     const bool cst = head_of(at(f, 2)) == "const";
     std::vector<const Node *> addrs;
-    auto b = init_bytes(init, d.size, &addrs);
+    auto b = init_bytes(init, d.size, &addrs, &all_strings);
     if (!b) throw Refused("the initializer of global " + name);
     if (!addrs.empty()) {
       // a constant table with addresses: a struct of its words, which the C compiler fills in

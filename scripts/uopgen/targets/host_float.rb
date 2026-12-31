@@ -1,10 +1,10 @@
 # frozen_string_literal: true
-# float image graphs (scripts/vision_ffmpeg_float.py) as one C program for the host, with the API of host_image.rb.
+# float image graphs (scripts/uopgen/vision/filters/float.rb) as one C program for the host, with the API of host_image.rb.
 # docs/notes/vision-onnx.md
 #
 # Every value is an image [1, 1, H, W] or a number, and every operator works on one pixel at a time, so the program is one loop
 # over the pixels with a variable for each node. Each operation is rounded on its own, as in ONNX: the C compiler must not
-# contract them, and may not assume that there are no NaNs, infinities or negative zeros (scripts/vision_host.py has the
+# contract them, and may not assume that there are no NaNs, infinities or negative zeros (scripts/uopgen/vision/host.rb has the
 # flags). What is not known here is refused.
 require_relative "onnx_model"
 

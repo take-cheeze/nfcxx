@@ -73,8 +73,9 @@
 #                  CUDA driver API through libcudart instead (default auto; scripts/wrap.rb,
 #                  docs/notes/cuda-driver.md); NFCXX_CUDA_DRIVER= for every command.
 #   -c / *.o:      separate compilation: `nfcxx -c a.cpp -o a.o`, then `nfcxx a.o b.o -o x` links objects (docs/notes/multi-tu.md).
-#   -fuse-ld=NAME (NFCXX_LD=NAME): link with that linker (mold, lld, gold, bfd; needs ld.NAME on PATH), or
-#     with nfld, this repository's (docs/notes/nfld.md). Default: the system linker.
+#   -fuse-ld=NAME (NFCXX_LD=NAME): link with that linker (mold, lld, gold, bfd; needs ld.NAME on PATH), with nfld, this
+#     repository's (docs/notes/nfld.md), or with the host compiler's own (system). Default: nfld's native build, and the
+#     system's linker when that build is missing or stale and for what nfld does not do (scripts/nfcxx-default-ld.rb).
 #   --cache=DIR (NFCXX_CACHE=DIR): keeps each -c compile in DIR and takes it back when nothing it depends on changed (docs/notes/cxx-driver.md).
 #                  For a .cu file it keeps the device images (DIR/cu-device): an unchanged device unit skips the device
 #                  front end, the PTX emitter and ptxas; the rewriter and the host compile still run.
@@ -185,6 +186,8 @@ ENV["RUBYOPT"] = [*ENV["RUBYOPT"].to_s.split.reject { |opt| opt.match?(%r{\A-r\S
 require "rbconfig"
 require_relative "nfcxx-mrbbc"
 require_relative "nfcxx-host-probe"
+require_relative "nfcxx-default-ld"
+NfcxxDefaultLd.apply(ARGV, ENV)   # (before the probes: they are answers for this environment)
 # (before the rest is loaded: the probes run while it is)
 NfcxxHostProbe.start(NfcxxMrbbc.script_command("host-sys.rb", ENV["RUBY"] || RbConfig.ruby))
 require "tempfile"
@@ -482,9 +485,23 @@ trace_route("bash")
 require_relative "nfcxx-body"
 
 keep = ENV["NFCXX_KEEP_INTERMEDIATES"] == "1" || ARGV.include?("--keep-intermediates")
+# Only the first SIGTERM or SIGHUP raises. `timeout` sends one to its child and another to the process group, and the second
+# must not cut the removal below short; nor may one that arrives while the root is being made leave it behind.
+caught = nil
+armed = false
+%w[TERM HUP].each do |name|
+  before = trap(name) do
+    next if caught
+    caught = name
+    raise SignalException, name if armed
+  end
+  trap(name, before) if before == "IGNORE" # under nohup, say
+end
 tmproot = Dir.mktmpdir("nfcxx-tmp.")
 status_code = 1
 begin
+  armed = true
+  raise SignalException, caught if caught
   ENV["NFCXX_TMP_OWNED"] = "1"
   ENV["TMPDIR"] = tmproot
   input, setup = driver_refusals
@@ -506,6 +523,10 @@ begin
     end
   end
 ensure
-  FileUtils.rm_rf(tmproot) unless keep
+  begin
+    armed = false
+  ensure
+    FileUtils.rm_rf(tmproot) unless keep
+  end
 end
 exit status_code

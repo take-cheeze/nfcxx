@@ -22,7 +22,7 @@ struct IncludeBlock {
   /* Every include the compile reaches, wherever it stands: IncludeInserter,
      unlike HeaderIncludes, looks at all of them. */
   std::vector<Line> every;
-  std::string stem;
+  std::string stem, file;
 
   static int priority_of(const std::string &name) {
     for (const char *p : {"\"llvm/", "\"llvm-c/", "\"clang/", "\"clang-c/"}) {
@@ -37,6 +37,7 @@ struct IncludeBlock {
 
   IncludeBlock(const std::string &path, const std::string &text) {
     stem = std::filesystem::path(path).stem().string();
+    file = std::filesystem::absolute(path).lexically_normal().string();
     int depth = 0, guard = 0;
     /* `over`: a directive ended the run of includes HeaderIncludes adds to. */
     bool comment = false, began = false, guarding = false, over = false;
@@ -157,7 +158,42 @@ struct IncludeBlock {
     return std::any_of(every.begin(), every.end(), [&](const Line &l) { return l.name == name; });
   }
 
-  std::pair<size_t, std::string> inserted(const std::string &name) const {
+  /* IncludeSorter's main include (which HeaderIncludes' priority 0 is not):
+     the names without their extension and test suffix, one ending the other.
+     `google` is IncludeStyle google or google-objc. */
+  static std::string canonical(std::string n, bool google) {
+    auto drop = [&n](const std::string &suffix) {
+      if (n.size() < suffix.size() || n.compare(n.size() - suffix.size(), suffix.size(), suffix) != 0) return false;
+      n.resize(n.size() - suffix.size());
+      return true;
+    };
+    for (const char *e : {".cc", ".cpp", ".c", ".h", ".hpp"}) {
+      if (drop(e)) break;
+    }
+    if (!google) {
+      drop("Test");
+    } else {
+      for (const char *e : {"_unittest", "_regtest", "_test"}) {
+        if (drop(e)) break;
+      }
+    }
+    return n;
+  }
+
+  bool is_main(const std::string &quoted, bool google) const {
+    if (quoted[0] != '"') return false;
+    const std::string self = canonical(file, google), other = canonical(quoted.substr(1, quoted.size() - 2), google);
+    auto ends = [](const std::string &a, const std::string &b) {
+      return a.size() >= b.size() && a.compare(a.size() - b.size(), b.size(), b) == 0;
+    };
+    if (ends(self, other) || ends(other, self)) return true;
+    const size_t p = google ? other.find("/public/") : std::string::npos;
+    if (p == std::string::npos) return false;
+    const std::string rest = other.substr(p + 8);
+    return ends(self, other.substr(0, p) + "/internal/" + rest) || ends(self, other.substr(0, p) + "/proto/" + rest);
+  }
+
+  std::pair<size_t, std::string> inserted(const std::string &name, bool google = false) const {
     auto kind = [](const std::string &n) {
       return n[0] != '<' ? 3 : n.size() > 3 && n.compare(n.size() - 3, 3, ".h>") == 0 ? 1 : 2;
     };
@@ -165,17 +201,17 @@ struct IncludeBlock {
     const std::string line = "#include " + name + "\n";
     size_t after = std::string::npos;
     for (const Line &l : every) {
-      if (l.priority == 0 || l.tail || kind(l.name) != wanted) continue;
+      if (is_main(l.name, google) || kind(l.name) != wanted) continue;
       if (name < l.name) return {l.begin, line};
       after = l.end;
     }
     if (after != std::string::npos) return {after, line};
     for (const Line &l : every) {
-      if (l.priority == 0 || l.tail || kind(l.name) < wanted) after = l.end; /* 0: the main header */
+      if (is_main(l.name, google) || kind(l.name) < wanted) after = l.end;
     }
     if (after != std::string::npos) return {after, "\n" + line};
     for (const Line &l : every) {
-      if (l.priority != 0) return {l.begin, line + "\n"};
+      if (!is_main(l.name, google)) return {l.begin, line + "\n"};
     }
     return {every.empty() ? first : every.back().end, line};
   }

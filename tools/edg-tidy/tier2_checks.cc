@@ -579,7 +579,9 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
          d.check == "readability-implicit-bool-conversion" ||
          d.check == "readability-convert-member-functions-to-static" ||
          d.check == "cppcoreguidelines-pro-type-static-cast-downcast" ||
-         d.check == "performance-unnecessary-value-param") && sd.entity_name) {
+         d.check == "performance-unnecessary-value-param" ||
+         d.check == "bugprone-string-integer-assignment" ||
+         d.check == "modernize-use-structured-binding") && sd.entity_name) {
       d.hint = sd.entity_name;
     }
     if (d.check == "modernize-use-trailing-return-type") {
@@ -961,7 +963,8 @@ bool any_semantic_check(const CheckFilter &filter) {
          filter.is_enabled("readability-use-std-min-max") || filter.is_enabled("readability-named-parameter") ||
          filter.is_enabled("modernize-min-max-use-initializer-list") || filter.is_enabled("modernize-loop-convert") ||
          filter.is_enabled("readability-avoid-return-with-void-value") ||
-         filter.is_enabled("modernize-make-unique") || filter.is_enabled("modernize-make-shared");
+         filter.is_enabled("modernize-make-unique") || filter.is_enabled("modernize-make-shared") ||
+         filter.is_enabled("modernize-use-std-print") || filter.is_enabled("modernize-avoid-bind");
 }
 
 bool run_tier2_checks(const SourceBuffer &buf,
@@ -1074,9 +1077,8 @@ bool run_tier2_checks(const SourceBuffer &buf,
   for (size_t i = 0; i < sem_count; ++i) {
     const size_t file = static_cast<size_t>(sem_diags[i].header + 1);
     if (sem_diags[i].check != nullptr && strcmp(sem_diags[i].check, "@macro") == 0) {
-      unsigned end_line = 0, end_col = 0;
-      sscanf(sem_diags[i].message, "%u %u", &end_line, &end_col);
-      note_macro_range(buf.path, sem_diags[i].line, sem_diags[i].col, end_line, end_col);
+      /* Carried to the parent process, which applies the IgnoreMacros options. */
+      out_diags.push_back({buf.path, sem_diags[i].line, sem_diags[i].col, "@macro", sem_diags[i].message, {}, false});
     } else if (sem_diags[i].check != nullptr && strcmp(sem_diags[i].check, "@private-new") == 0) {
       /* A marker for ignore_macros, carried with the findings out of the child process. */
       out_diags.push_back({buf.path, sem_diags[i].line, sem_diags[i].col, "@private-new", "", {}, false});

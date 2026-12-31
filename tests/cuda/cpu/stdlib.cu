@@ -1,6 +1,7 @@
 // The standard library's names that device code may use (cuda-rewrite's builtins under their qualified names: the device unit
 // has no host headers): min, max, clamp, swap, move, forward, exchange, abs, the classification of floats, the math's
-// overloads, numeric_limits, pair, array and the type traits. The same function runs on the host with the host's library.
+// overloads, numeric_limits, pair, array, the type traits, the sequential algorithms, the function objects, tuple, complex,
+// optional, bitset, span and <bit>. The same function runs on the host with the host's library.
 // Prints "stdlib: 0 wrong".
 #include <cuda_runtime.h>
 #include <algorithm>
@@ -11,6 +12,13 @@
 #include <limits>
 #include <type_traits>
 #include <utility>
+#include <complex>
+#include <functional>
+#include <iterator>
+#include <numeric>
+#include <optional>
+#include <bitset>
+#include <tuple>
 
 #define NV 28
 struct ByKey { __host__ __device__ bool operator()(const std::pair<int, float> &a, const std::pair<int, float> &b) const { return a.first < b.first; } };
@@ -63,17 +71,84 @@ __host__ __device__ inline double value(int k, int i) {
   }
 }
 
+// the algorithms (sequential, in a kernel's own arrays), the function objects, tuple, complex and optional
+#define NW 17
+struct Item { int key; int at; };
+__host__ __device__ inline std::tuple<int, float, long> triple(int i) { return std::make_tuple(i, 1.5f, 7L * i); }
+__host__ __device__ inline std::optional<int> even_half(int i) { if (i & 1) return std::nullopt; return i / 2; }
+__host__ __device__ inline double value2(int k, int i) {
+  int a[16], b[16];
+  for (int j = 0; j < 16; j++) a[j] = (i * 37 + j * 101) % 53 - 20;
+  switch (k) {
+    case 0: { std::fill(b, b + 16, 3); std::fill_n(b, 4, i); std::copy(a + 2, a + 6, b + 8); std::copy_n(a, 2, b + 14); std::reverse(b, b + 16); std::replace(b, b + 16, 3, -1);
+              long s = 0; for (int j = 0; j < 16; j++) s = s * 3 + b[j]; return (double)s; }
+    case 1: { std::sort(a, a + 16); long s = std::is_sorted(a, a + 16); for (int j = 0; j < 16; j++) s = s * 5 + a[j]; return (double)s; }
+    case 2: { std::sort(std::begin(a), std::end(a), std::greater<int>()); long s = std::is_sorted(a, a + 16, std::greater<>()); for (int j = 0; j < 16; j += 3) s = s * 7 + a[j]; return (double)s; }
+    case 3: { Item it[12]; for (int j = 0; j < 12; j++) it[j] = Item{a[j] % 4, j};
+              std::stable_sort(it, it + 12, [](const Item &x, const Item &y) { return x.key < y.key; });
+              long s = 0; for (int j = 0; j < 12; j++) s = s * 13 + it[j].at; return (double)s; }
+    case 4: { std::sort(a, a + 16); const int v = a[i % 16];
+              return (std::lower_bound(a, a + 16, v) - a) + 100 * (std::upper_bound(a, a + 16, v) - a) + 10000 * std::binary_search(a, a + 16, 5) + 20000 * std::binary_search(a, a + 16, v)
+                     + 100000.0 * (std::lower_bound(a, a + 16, v, std::less<int>()) - a); }
+    case 5: return (std::find(a, a + 16, a[i % 16]) - a) + 100 * (std::find_if(a, a + 16, [](int v) { return v > 20; }) - a) + 10000 * std::count(a, a + 16, a[3])
+                   + 100000.0 * std::count_if(a, a + 16, [](int v) { return v < 0; });
+    case 6: return std::all_of(a, a + 16, [](int v) { return v > -21; }) + 2 * std::any_of(a, a + 16, [](int v) { return v == 0; }) + 4 * std::none_of(a, a + 16, [](int v) { return v > 30; })
+                   + 8 * (std::min_element(a, a + 16) - a) + 200 * (std::max_element(a, a + 16) - a) + 5000 * *std::max_element(a, a + 16, std::less<>()) + (double)*std::min_element(a, a + 16);
+    case 7: { std::iota(b, b + 16, i); const long sum = std::accumulate(a, a + 16, 0L), prod = std::inner_product(a, a + 16, b, 0L);
+              std::partial_sum(a, a + 16, b); long s = b[15]; std::adjacent_difference(b, b + 16, b); s += std::equal(a, a + 16, b) * 1000;
+              return (double)(sum + 3 * prod + s) + std::accumulate(a, a + 4, 1.0, std::multiplies<double>()); }
+    case 8: { std::transform(a, a + 16, b, [i](int v) { return v * 2 + i; }); std::transform(a, a + 16, b, b, std::plus<int>()); long s = 0;
+              std::for_each(b, b + 16, [&s](int v) { s += v; }); int c[16]; const long kept = std::copy_if(b, b + 16, c, [](int v) { return v % 2 == 0; }) - c;
+              std::swap_ranges(a, a + 4, b); return (double)(s + 1000 * kept + a[0] + b[3]) + std::distance(a, a + 7) + *std::next(a, 2) + *std::prev(a + 16) + std::size(a); }
+    case 9: return std::gcd(i + 12, 18) + 100 * std::lcm(i % 9 + 1, 6) + 10000.0 * std::gcd(-48, i + 1);
+    case 10: { auto t = triple(i); int x; float y; long z; std::tie(x, y, z) = t; std::get<1>(t) += 1; auto [p, q, r] = triple(i + 1);
+               return x + y + z + std::get<0>(t) + std::get<1>(t) + std::get<2>(t) + p + q + r + std::tuple_size<std::tuple<int, float, long>>::value; }
+    case 11: { std::complex<float> c((float)(i - 100), 2.0f), d(0.5f, -1.0f); std::complex<float> e = c * d + c / d - d; e *= 2.0f; e += std::conj(c);
+               return e.real() + 3 * e.imag() + std::norm(d) + (c == c) + 2 * (c != d) + std::real(-c) + std::imag(2.0f * d); }
+    case 12: { std::complex<double> c(i * 0.5, 1.25), d(2.0, 0.5); const std::complex<double> e = (c + d) * (c - d) / d + 1.0; return e.real() - 2 * e.imag(); }
+    case 13: { const std::optional<int> h = even_half(i); std::optional<float> f; const float before = f.value_or(2.5f); f = 4.0f;
+               return (h ? *h : -1) + 100 * h.has_value() + h.value_or(-7) + before + *f + f.has_value(); }
+    case 14: return std::less<int>()(i, 100) + 2 * std::greater<>()(i, 100.5) + 4 * std::equal_to<int>()(i, 7) + std::plus<>()(i, 0.5) + std::minus<int>()(i, 3) + std::multiplies<>()(i, 2L)
+                    + std::negate<int>()(i) + std::logical_and<>()(i > 3, i < 9) + std::bit_xor<int>()(i, 5) + std::divides<int>()(i, 3) + std::modulus<int>()(i, 3);
+    case 15: { std::bitset<100> m, o(0xf0f0u + (unsigned)i); for (int j = 0; j < 100; j += i % 7 + 2) m.set(j); m.flip(3); m.reset(4); o.set(99); const std::bitset<100> x = (m & o) | (~m ^ o);
+               std::bitset<8> small(0xa5); small.flip();
+               return m.count() + 100 * o.count() + 10000 * x.count() + 1000000.0 * (m.test(6) + 2 * m[3] + 4 * o.any() + 8 * m.none() + 16 * (m == o) + 32 * (m != o) + 64 * small.all())
+                      + (double)(o & std::bitset<100>(0xffffu)).to_ulong() + small.to_ulong() + m.size(); }
+    default: { float f[8]; for (int j = 0; j < 8; j++) f[j] = (float)((i * 7 + j * 13) % 17) * 0.25f; std::sort(f, f + 8); std::nth_element(a, a + 8, a + 16);
+               return f[0] + 2 * f[7] + a[8] + (std::upper_bound(f, f + 8, 2.0f) - f); }
+  }
+}
+// <bit> (C++20 on the host; a kernel has it whatever its standard): against the bits counted by hand. And the absolute value
+// of a complex number, which this driver's host side does not link.
+__device__ long span_sum(unsigned x) {   // std::span (C++20 on the host too)
+  int a[6] = {1, 2, 3, 4, 5, (int)(x % 50)};
+  std::array<int, 3> r{7, 8, 9};
+  std::span<int> s(a), t(r), u(a + 1, 3);
+  long v = 0;
+  for (int e : s.subspan(2)) v += e;
+  s[0] = 10;
+  return v + (long)s.size() * 100 + t.back() + u.front() + s.first(2)[0] + s.last(1)[0] + (long)t.size_bytes() + s.empty() + a[0];
+}
+__device__ long bits_value(unsigned x, unsigned long long y) {
+  return std::popcount(x) + 100L * std::countl_zero(x) + 10000L * std::countr_zero(x) + 1000000L * std::has_single_bit(x) + 2000000L * std::bit_width(x)
+         + (long)(std::rotl(x, 5) % 1000) * 100000000L + std::popcount(y) * 7 + std::countl_zero(y) * 11 + (long)(std::rotr(y, 9) % 997) + (long)std::bit_ceil(x % 1000u) + (long)std::bit_floor(x % 1000u)
+         + span_sum(x)
+         + (long)(std::abs(std::complex<float>(3.0f, 4.0f)) + std::abs(std::complex<double>(5.0, 12.0)) + 0.5);
+}
+
 __global__ void k(double *p, int n) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n) return;
   for (int v = 0; v < NV; v++) p[v * n + i] = value(v, i);
+  for (int v = 0; v < NW; v++) p[(NV + v) * n + i] = value2(v, i);
+  p[(NV + NW) * n + i] = (double)bits_value((unsigned)i * 2654435761u + (i == 5), ((unsigned long long)i * 0x9e3779b97f4a7c15ull) >> (i % 40));
 }
 
 int main(int argc, char **argv) {
   const int n = 200;
   // which values the device has: all on a processor and a DSP (argv[1] = "cpu"), the first 22 on a GPU
   const int nv = argc > 1 ? NV : 22;
-  const size_t bytes = NV * n * sizeof(double);
+  const size_t bytes = (NV + NW + 1) * n * sizeof(double);
   double *d, *h = (double *)malloc(bytes);
   cudaMalloc(&d, bytes);
   k<<<(n + 63) / 64, 64>>>(d, n);
@@ -84,6 +159,22 @@ int main(int argc, char **argv) {
       const double got = h[v * n + i], want = value(v, i), tol = v >= 7 && v <= 11 || v >= 22 ? 4e-6 * (1 + std::fabs(want)) : 0;
       if (!(std::fabs(got - want) <= tol)) { if (wrong++ < 12) printf("wrong: value %d at %d: %.17g, expected %.17g\n", v, i, got, want); }
     }
+  for (int v = 0; v < NW; v++)
+    for (int i = 0; i < n; i++) {
+      const double got = h[(NV + v) * n + i], want = value2(v, i), tol = v == 11 || v == 12 ? 1e-4 * (1 + std::fabs(want)) : 0;
+      if (!(std::fabs(got - want) <= tol)) { if (wrong++ < 12) printf("wrong: value2 %d at %d: %.17g, expected %.17g\n", v, i, got, want); }
+    }
+  for (int i = 0; i < n; i++) {
+    const unsigned x = (unsigned)i * 2654435761u + (i == 5);
+    const unsigned long long y = ((unsigned long long)i * 0x9e3779b97f4a7c15ull) >> (i % 40);
+    const int lz = x ? __builtin_clz(x) : 32, tz = x ? __builtin_ctz(x) : 32, width = 32 - lz, m = (int)(x % 1000u);
+    long ceil2 = 1, floor2 = 0;
+    while (ceil2 < m) ceil2 *= 2;
+    for (long b = 1; b <= m; b *= 2) floor2 = b;
+    const long want = __builtin_popcount(x) + 100L * lz + 10000L * tz + 1000000L * (x && !(x & (x - 1))) + 2000000L * width + (long)(((x << 5) | (x >> 27)) % 1000) * 100000000L
+                      + __builtin_popcountll(y) * 7 + (y ? __builtin_clzll(y) : 64) * 11 + (long)(((y >> 9) | (y << 55)) % 997) + ceil2 + floor2 + 18 + (3 + 4 + 5 + (long)(x % 50) + 600 + 9 + 2 + 10 + (long)(x % 50) + 12 + 10);
+    if (h[(NV + NW) * n + i] != (double)want) { if (wrong++ < 12) printf("wrong: bits at %d: %.17g, expected %ld\n", i, h[(NV + NW) * n + i], want); }
+  }
   printf("stdlib: %d wrong\n", wrong);
   return wrong != 0;
 }

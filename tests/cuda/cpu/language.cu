@@ -2,6 +2,7 @@
 // arrays, alloca, bit-fields, virtual calls, constant tables of pointers to functions, structs through pointers to functions.
 #include <cuda_runtime.h>
 #include <stdio.h>
+#include <new>
 
 struct Bits { unsigned a : 3; unsigned b : 13; int c : 7; unsigned d : 9; };
 __device__ int twice(int x) { return 2 * x; }
@@ -59,6 +60,11 @@ template <class T, int N> struct Ring {
   T v[N];
   __device__ T sum() const { T s = 0; for (int k = 0; k < N; k++) s += v[k]; return s; }
 };
+// a class template with default parameters and no device member, a constant object initialized in braces, placement new
+template <class T = int, int N = 2> struct Plain { T v[N]; };
+struct Pt { int x, y; };
+static constexpr Pt origin{3, 4};
+struct Doubled { int v; __device__ Doubled(int x) : v(2 * x) {} };
 __global__ void k_more(long *p, int n) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n) return;
@@ -71,7 +77,10 @@ __global__ void k_more(long *p, int n) {
   Ring<int, 3> ring{{i, 2 * i, 1}};
   int *a = (int *)alloca((i % 8 + 1) * sizeof(int));
   for (int k = 0; k <= i % 8; k++) a[k] = k * i;
-  p[i] = r + (long)(sf(sm(i), i) * 4) + ring.sum() + a[i % 8];
+  Plain<> plain{{i, 1}};
+  alignas(8) char room[8];
+  const Doubled *made = new (room) Doubled(i);
+  p[i] = r + (long)(sf(sm(i), i) * 4) + ring.sum() + a[i % 8] + plain.v[0] + plain.v[1] + origin.x + origin.y + made->v;
 }
 
 __global__ void k_printf(int n, float f, long big) {
@@ -152,7 +161,7 @@ int main() {
     else r += b.v[8] * 1000L + b.sum + i;
     const Small s = (i & 2) ? Small{(float)i, 2.0f} : Small{2.0f, (float)i};
     const float f = (i & 1) ? s.x * i + s.y : s.x - s.y * i;
-    wrong += hm[i] != r + (long)(f * 4) + 3 * i + 1 + (i % 8) * i;
+    wrong += hm[i] != r + (long)(f * 4) + 3 * i + 1 + (i % 8) * i + i + 1 + 7 + 2 * i;
   }
   printf("language: %d wrong\n", wrong);
   return wrong != 0;

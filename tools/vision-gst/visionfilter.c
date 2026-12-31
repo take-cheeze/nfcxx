@@ -1,6 +1,6 @@
 // visionfilter: a GStreamer element that runs the filters of an ffmpeg command, compiled.
 //
-//     scripts/vision_ffmpeg.py -o kernel.so 'ffmpeg -s 1920x1080 -pix_fmt yuv420p -i in -vf "boxblur=2,scale=1280:720" out'
+//     scripts/uopgen/vision/cli.rb -o kernel.so 'ffmpeg -s 1920x1080 -pix_fmt yuv420p -i in -vf "boxblur=2,scale=1280:720" out'
 //     gst-launch-1.0 ... ! videoconvert ! visionfilter location=kernel.so ! ...
 //
 // The library has the format and the size of its frames in `image_video`, and these are the only caps of the element's pads.
@@ -90,7 +90,7 @@ static void load(VisionFilter *f) {
   const char *video = dlsym(f->lib, "image_video");
   char in[16], out[16];
   if (!f->create || !f->run || !f->destroy || !video)
-    f->error = g_strdup_printf("%s was not made by scripts/vision_ffmpeg.py", f->location);
+    f->error = g_strdup_printf("%s was not made by scripts/uopgen/vision/cli.rb", f->location);
   else if (dlsym(f->lib, "image_window"))
     f->error = g_strdup_printf("%s has filters over time: a frame of it is made of several, and this element gives it one", f->location);
   else if (sscanf(video, "%15s %dx%d %15s %dx%d %d %d", in, &f->in.width, &f->in.height, out, &f->out.width, &f->out.height, &f->full, &f->matrix) != 8)
@@ -153,7 +153,7 @@ static gboolean start(GstBaseTransform *base) {
   VisionFilter *f = FILTER(base);
   if (!f->lib) {
     if (f->location) GST_ELEMENT_ERROR(f, RESOURCE, OPEN_READ, ("The compiled filters cannot be used."), ("%s", f->error));
-    else GST_ELEMENT_ERROR(f, RESOURCE, NOT_FOUND, ("The property location is not set."), ("scripts/vision_ffmpeg.py -o kernel.so makes the library"));
+    else GST_ELEMENT_ERROR(f, RESOURCE, NOT_FOUND, ("The property location is not set."), ("scripts/uopgen/vision/cli.rb -o kernel.so makes the library"));
     return FALSE;
   }
   if (!(f->plan = f->create(f->threads ? (int)f->threads : (int)g_get_num_processors()))) {
@@ -246,7 +246,7 @@ static void vision_filter_class_init(VisionFilterClass *c) {
   object->get_property = get_property;
   object->finalize = finalize;
   g_object_class_install_property(object, PROP_LOCATION, g_param_spec_string(
-      "location", "Location", "The compiled filters: the library that scripts/vision_ffmpeg.py -o kernel.so writes", NULL,
+      "location", "Location", "The compiled filters: the library that scripts/uopgen/vision/cli.rb -o kernel.so writes", NULL,
       G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS | GST_PARAM_MUTABLE_READY));
   g_object_class_install_property(object, PROP_THREADS, g_param_spec_uint(
       "threads", "Threads", "The threads that share a frame (0: as many as there are processors)", 0, 1024, 0,

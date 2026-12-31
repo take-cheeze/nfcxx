@@ -580,6 +580,7 @@ jobs:
             - "scripts/nfld*"
             - "scripts/nfld-bin/**"
             - "scripts/nfld-or-ld/**"
+            - "scripts/nfld-default/**"
             - "scripts/nfcxx-mrbbc*"
             - "scripts/setup-mrbbc*"
             - "scripts/pathb-qbe-emit.rb"
@@ -1531,12 +1532,52 @@ jobs:
             gcc-arm-linux-gnueabihf libc6-dev-armhf-cross qemu-user \
             qemu-system-arm gcc-arm-none-eabi libnewlib-arm-none-eabi
 
+      # The Cortex-M4 legs compile the runtime trimmed to each fixture, 86% of a traced run's time. lower/run.sh keeps the
+      # objects in MRBBC_RT_OBJ_CACHE by a digest of the preprocessed source, the compiler's version and the flags, so an
+      # object from an earlier run is taken only for the same code: a run that changed nothing the runtime is made of
+      # compiles none. Each leg has its own cache (its fixtures' objects); a run saves it only when it compiled an object,
+      # after dropping the ones it did not use.
+      - name: Key of the trimmed runtimes
+        if: matrix.arm
+        id: rt-obj
+        env:
+          LEG: ${{ matrix.name }}
+        run: |
+          echo "leg=$(printf %s "$LEG" | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+          mkdir -p build/mrbbc/rt-obj-cache && touch "$RUNNER_TEMP/rt-obj-start"
+
+      - name: Restore the trimmed runtimes
+        if: matrix.arm
+        uses: actions/cache/restore@v6
+        with:
+          path: build/mrbbc/rt-obj-cache
+          key: mrbbc-rt-obj-${{ steps.rt-obj.outputs.leg }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: mrbbc-rt-obj-${{ steps.rt-obj.outputs.leg }}-
+
       - name: mrbbc ${{ matrix.name }}
+        env:
+          MRBBC_RT_OBJ_CACHE: ${{ matrix.arm && format('{0}/build/mrbbc/rt-obj-cache', github.workspace) || '' }}
         run: |
           set -o pipefail
           {
           ${{ matrix.run }}
           } 2>&1 | tee "$RUNNER_TEMP/mrbbc.log"
+
+      - name: Drop the trimmed runtimes this run did not use
+        if: matrix.arm
+        id: rt-obj-used
+        run: |
+          [ -f build/mrbbc/rt-obj-cache/.changed ] || exit 0
+          find build/mrbbc/rt-obj-cache -name '*.o' ! -newer "$RUNNER_TEMP/rt-obj-start" -delete
+          rm -f build/mrbbc/rt-obj-cache/.changed
+          echo "save=true" >> "$GITHUB_OUTPUT"
+
+      - name: Save the trimmed runtimes
+        if: matrix.arm && steps.rt-obj-used.outputs.save == 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: build/mrbbc/rt-obj-cache
+          key: mrbbc-rt-obj-${{ steps.rt-obj.outputs.leg }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Summary
         if: always()

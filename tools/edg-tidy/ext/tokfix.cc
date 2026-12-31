@@ -100,6 +100,7 @@ class Designated {
   const std::vector<Tok> &toks_;
   std::unordered_map<std::string, std::vector<std::string>> classes_; /* -> the fields' types */
   std::unordered_set<size_t> done_;
+  std::unordered_set<std::string> not_pod_;
 
   bool is(size_t i, const char *s) const { return i < toks_.size() && toks_[i].text == s; }
 
@@ -110,6 +111,9 @@ class Designated {
     if (end == std::string::npos) return;
     const std::string &name = toks_[i + 1].text;
     std::vector<std::string> fields;
+    /* RestrictToPODTypes: a default member initializer, a standard class or
+       such a member leaves the struct no POD. */
+    bool pod = true;
     for (size_t k = i + 3; k < end;) {
       size_t semi = k;
       std::string type;
@@ -120,6 +124,7 @@ class Designated {
             is(semi, "static") || is(semi, "using")) {
           return;
         }
+        pod &= !is(semi, "=") && !is(semi, "{") && !is(semi, "std");
         if (is(semi, "{")) {
           semi = find_matching(toks_, semi);
           if (semi == std::string::npos) return;
@@ -130,9 +135,11 @@ class Designated {
         else if (is(semi, ",") && angle == 0) ++commas;
         if (type.empty() && toks_[semi].kind == EDG_TOK_IDENTIFIER && !is(semi, "const")) type = toks_[semi].text;
       }
+      pod &= !not_pod_.count(type);
       fields.insert(fields.end(), commas + 1, type);
       k = semi + 1;
     }
+    if (!pod) not_pod_.insert(name);
     classes_[name] = std::move(fields);
   }
 
@@ -207,7 +214,8 @@ class Designated {
     if (close == std::string::npos || close == open + 1) return;
     const size_t least =
         option_bool("modernize-use-designated-initializers", "IgnoreSingleElementAggregates", true) ? 2 : 1;
-    if (fields.size() >= least && !is(open + 1, ".")) {
+    if (fields.size() >= least && !is(open + 1, ".") &&
+        !(not_pod_.count(type) && option_bool("modernize-use-designated-initializers", "RestrictToPODTypes", false))) {
       pass_.report(toks_[open], "modernize-use-designated-initializers",
                    "use designated initializer list to initialize '" + type + "'");
     }
@@ -227,7 +235,8 @@ void tokfix_tokens(const TokenPass &pass) {
   spuriously_wake_up(pass);
   ambiguous_reset(pass);
   if (pass.is_cpp && pass.filter.is_enabled("modernize-use-designated-initializers") &&
-      (edg_tidy_cxx_year == 0 || edg_tidy_cxx_year >= 2020)) {
+      (edg_tidy_cxx_year == 0 || edg_tidy_cxx_year >= 2020 ||
+       !option_bool("modernize-use-designated-initializers", "StrictCppStandardCompliance", true))) {
     Designated{pass};
   }
 }

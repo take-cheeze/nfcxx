@@ -1,0 +1,7 @@
+(ir-module "semantic" (layout (pointer 8) (int 4)))
+(borrow-layout (struct "B") 16 8 (field "p" 0 (ptr void)) (field "x" 8 int))
+(borrow-layout (struct "D") 16 8 (field "<base0>" 0 (struct "B") 12) (field "y" 12 int))
+(function "test" (ret int) (params)
+(slot "d" (struct "D") 16 8)
+(decl $"d" val) (store (ptr void) $"d" (null (ptr void))) (store int (offset $"d" 8) (const int 1)) (let %0 (ptr (struct "B")) (borrow (ptr (struct "B")) "b" exclusive $"d")) (store int (offset $"d" 12) (const int 2)) (store int (offset %0 8) (const int 3)) (loan-end "b") (let %1 (ptr (struct "D")) (borrow (ptr (struct "D")) "w" shared $"d")) (loan-end "w") (return (const int 0))
+)
