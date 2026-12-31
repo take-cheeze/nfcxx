@@ -1344,6 +1344,42 @@ static void bool_literal_expr(an_expr_node_ptr e) {
 static void bool_literal_statement(a_statement_ptr s) {
   if (s->kind == stmk_return) bool_literal_number(s->expr);
 }
+/* readability-redundant-nested-if: clang-tidy leaves two `if`s alone when a
+   condition of either goes through a conversion function. */
+static a_boolean core_converts(an_expr_node_ptr e, int depth) {
+  if (e == NULL || depth > 24) return FALSE;
+  if (e->kind == enk_object_lifetime) return core_converts(e->variant.object_lifetime.expr, depth + 1);
+  if (e->kind == enk_condition) return e->variant.condition != NULL && core_converts(e->variant.condition->expr, depth + 1);
+  if (e->kind != enk_operation) return FALSE;
+  an_expr_node_ptr o = e->variant.operation.operands;
+  if (e->variant.operation.kind == eok_dot_member_call && o != NULL && o->kind == enk_routine &&
+      o->variant.routine.ptr->special_kind == sfk_conversion) {
+    return TRUE;
+  }
+  for (; o != NULL; o = o->next) {
+    if (core_converts(o, depth + 1)) return TRUE;
+  }
+  return FALSE;
+}
+static void nested_if_statement(a_statement_ptr s) {
+  if (s->kind != stmk_if) return;
+  a_statement_ptr in = s->variant.if_stmt.then_statement;
+  while (in != NULL && in->kind == stmk_block && in->variant.block.statements != NULL &&
+         in->variant.block.statements->next == NULL) {
+    in = in->variant.block.statements;
+  }
+  if (in == NULL || in->kind != stmk_if || (!core_converts(s->expr, 0) && !core_converts(in->expr, 0))) return;
+  a_line_number line = 0;
+  if (!tidy_in_primary(&s->position, &line)) return;
+  push_sem_diag(EDG_SEM_PLAIN, "readability-redundant-nested-if", (uint32_t)line, (uint32_t)s->position.column,
+                "<withdraw>", NULL);
+}
+static RegisterSem nested_if_reg([] {
+  SemExtension e;
+  e.statement = nested_if_statement;
+  return e;
+}());
+
 static RegisterSem bool_literal_reg([] {
   SemExtension e;
   e.expr = bool_literal_expr;
