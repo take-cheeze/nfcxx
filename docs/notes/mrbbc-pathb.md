@@ -1610,7 +1610,7 @@ does not hide a kind. A send to a proved class then takes the method or the vari
 It is right only while the program's own code is all that calls its methods and stores its variables, so:
 
 - a name also in a Symbol, an alias, a builtin, a hook or a native gives its parameters no kind;
-- a program that computes a call (`send`, `define_method`, `instance_variable_set`, `inject(sym)` of an unknown Symbol, ...)
+- a program that computes a call (`send`, `method(x)`, `define_method`, `instance_variable_set`, `inject(sym)` of an unknown Symbol, ...)
   or loads code has no type flow at all. Loading code is Kernel's `load`, and, without `--closed-requires`,
   `require`, `require_relative` and `autoload`, which may name a file the program lacks;
 - a `method_missing` that an instance method of a class or module declares (`METHOD_MISSING`) costs only what may reach it: a
@@ -1622,6 +1622,129 @@ It is right only while the program's own code is all that calls its methods and 
   `@name` for a variable they set), `--native-owners=FILE`, and `--type-flow-in=SCOPE` for each module or class whose instances
   no native, other image or `Marshal.load` makes or changes. `--type-flow-apart=SCOPE` names the program's other modules whose code
   never holds an object of those. The lowerer cannot check the last two. A wrong one is a miscompile.
+
+`INIT_HELPERS` decides "every `initialize` sets it before self can be read". The walk (`flow_assured`) follows the jumps of
+the body, so a variable counts when every path to a return has stored it, and three things that hold self without handing it
+on:
+
+- a call on self to the one method the object can have by the name (a method of a class on the chain that no subclass,
+  module or singleton has another of, called with plain arguments): the callee's body is walked with the arguments the call
+  passes when they are literals (`true`, `false`, `nil`, a Symbol, a `key: literal` Hash), so `opt.fetch(:key, default)` of
+  such a Hash has its value and a jump on it goes one way (`reset(mapping: false)` skips the arm that hands self on);
+- a block given at once to a builtin that runs it before it returns, on a literal Array, Hash, Range or Integer
+  (`0x20.times { ... }`), when the block's body has no self as a value, no call on self, no closure and no `return`;
+- `eval` of a String, which raises (`mrbbc_eval_string`): the path ends there.
+
+Anything else that holds self ends the count (a `self` value, any other call on self, a kept block, `super`, which first adds
+what the superclass's `initialize` sets): what is stored after it is not counted. Nothing is counted from a body with a
+`rescue` or an `ensure` (a store may be skipped), from a walk that meets a recursion, or from above when a module has an
+`initialize` (it may be the one `super` runs). A body the walk covers (an `initialize`, a helper, a block run at once) may run
+before the variable is set, so a read there is nil-or-kind unless every path of every walk to it has stored the variable
+(`g_flow.init_read`). `MRBBC_FLOW_INIT=Class` says where self escapes in that class's `initialize`.
+
+`METHOD_LITERAL`: `method(:name)` and `public_method(:name)` of a literal name that only methods of the program have (not a
+builtin's, a native's or one of the calls that run a method by name) do not turn type flow off. The Method object runs a
+method of the name on a receiver and with arguments the facts do not follow, as a `&:name` does: the name's methods have
+parameters of no kind, an Array they return is out of the flow, and the call of the Method gives anything. A computed name
+(`method(x)`) still turns type flow off.
+
+`COMPUTED_SEND_GUARD` (`--no-send-guard` turns it off; not with `--no-static-dynamic-sends` or `--module`): a computed
+send (`send`, `__send__` or `public_send` of a name no literal gives) does not turn type flow off. Two things make that
+sound.
+
+- The methods of the program it may select take anything (`flow_send_names`, in the fixpoint, so the receiver's kind is
+  used): every method the receiver may have (`flow_targets`: its class's family for an instance of a known class, none of
+  the program's own classes for a number or a boolean, every method for a receiver of no kind) that takes the send's count
+  of arguments (any count with a splat or keywords). Their parameters and keywords have no kind, a writer among them stores
+  anything, an Array they return or a reader hands out is out of the flow, and so are the Arrays the send passes and its
+  receiver. The send's own result has no kind. A name that is one of a few literals (`send(flag ? :a : :b)`,
+  `reaching_names`) selects the methods of those names only.
+- The names the flow reads at the sends that spell them are refused by the runtime when a computed send selects one
+  (`flow_guard_names`, emitted as two texts and given to `mrbbc_send_guard_init` first thing in `mrb_irep_0`, only when
+  the flow is on and the program has such a send). Strict, whatever the receiver's method is: the names `flow_refusal`
+  refuses or checks by their spelling alone (`kFlowComputed`: the send family, `method` and the other Method makers,
+  `define_method`, `instance_variable_set`, `remove_instance_variable`, `allocate`, `each_object`, the evals, `binding`,
+  `callcc`; `inject`, `reduce`, `to_enum`, `enum_for` and `to_proc`, which call a method by a Symbol), and `initialize`,
+  whose parameters have the kinds the `new` sites give. Refused when the receiver has no method of the program's of the
+  name (the builtin would answer; a method of the program's is selected as any other): `require`, `require_relative`,
+  `load`, `autoload`, `new`, `include`, `extend`, `prepend`, the `attr` family and `instance_variable_get`. The error is a
+  NotImplementedError that names `--no-send-guard`.
+
+The check runs where the runtime looks a computed name up (`mrbbc_find_dyn`, also for a name with an id past the symbol
+table, and `mrbbc_send_splat`'s lookup), after the lookup and before the answer is kept: a refused name is never in
+DYN_SEND_CACHE, DYN_SEND_CELL or SPLAT_KEPT's answers, so a kept hit needs no check and costs what it did. A send whose
+name is one of a few literals may be bound without the runtime's lookup, so a guarded name among them turns the flow off
+at build time instead. The rebinders stay `static_dyn_check`'s.
+
+`METHOD_BUILTIN`: `method(:name)` of a literal name of a builtin that reads or stores an element, compares or counts
+(`[]`, `[]=`, `<<`, `push`, `fetch`, `key?`, `include?`, `size`, `length`, the arithmetic and comparison operators, `to_s`,
+`to_i`, `inspect`) leaves type flow on too. The Method runs the builtin on the receiver with arguments the flow does not
+see: the receiver's Array or Hash is out of the flow at the `method` call (as at any call the flow does not know), and a
+method of the program's of the name takes anything. Any other builtin's name still turns type flow off.
+
+`IVAR_SET`: `instance_variable_set` does not turn type flow off where the variables it may store are known.
+
+- A literal name (`x.instance_variable_set(:@v, y)`, any receiver): the variables of that name have no kind, in every
+  class (`g_flow.ivar_none`).
+- A computed name in self, in a method (or a block that runs with the method's self) of a class: no variable of the
+  classes self may be of has a kind (`g_flow.ivar_any`: the class, and by `flow_ivar` every class above or below it). In
+  a method of a module: of every class that has the module among its ancestors or a mixin the lowering could not name;
+  not in a program that names `extend` (an object's own class is then not known).
+- A computed name in any other receiver (`g_flow.ivar_sites`): the fixpoint adds the receiver's class to
+  `g_flow.ivar_any` where it has a kind; a receiver of no known class, or a class or module itself, leaves no variable
+  of any class with a kind (`g_flow.ivar_all`): the parameters, results and Array elements keep theirs. The value
+  stored is out of the Array flow.
+- A class variable's name and `remove_instance_variable` turn type flow off, as before. A computed send of
+  `instance_variable_set` is the guard's (`COMPUTED_SEND_GUARD`).
+
+`RUNTIME_READERS`: an `attr_reader` (or `attr`) of names known at run time does not turn type flow off when every one is
+made in the body of a class of the program's, or in a block of that body that runs with the class as self
+(`flow_dyn_readers`; `g_flow.dyn_classes` has the classes). Such a reader is a method of that class or of a subclass, so a
+receiver that may be an instance of one of the classes, of one above or of one below (`flow_dyn_reach`: any receiver but a
+number, a boolean, nil, a class or a module itself, or an instance of a class apart) may run it:
+
+- a call with no argument on such a receiver gives anything (`flow_result`, which the lowering gives the count of
+  arguments), whatever the program's methods of the name return;
+- an Array stored in an instance variable of such a class, by a store or a writer, is out of the flow (the reader hands
+  it out);
+- no variable of such a class counts as set by `initialize` (INIT_HELPERS): the reader may be the method a call in an
+  `initialize` runs.
+
+The variables keep their kinds (a reader stores nothing). A site in a `def self.name` of such a class's body (or in a
+`class << self` def) counts as one of the class's: self there is the class or a subclass, never a singleton class.
+
+`RUNTIME_WRITERS`: with an `attr_writer` or `attr_accessor` among those sites, the classes also get stores of no known
+kind: no variable of theirs has a kind (`g_flow.ivar_any`, as IVAR_SET's computed name in self), a call of a `name=`
+with one argument on a receiver that may reach one gives anything, and an Array given to such a call is out of the flow.
+
+An accessor made in a module's body or method, in a `class <<` body, in another object's method, on a receiver other
+than self or by a computed send, a Struct of members known at run time, a program's own `attr_*` and `define_method`
+still turn type flow off (`Shared::dyn_other_scope`): self there may be a singleton class or any class, and the calls on
+classes and `new` would lose their facts too. With the classes known, the flow takes a send to an Array or a Hash of a literal
+as the builtin's (`arrs_core_name`), as in a program without such readers; the lowering of that send is not changed.
+
+A `require` turns type flow off unless the build says that every file one names is compiled in (`--closed-requires`,
+`MRBBC_CLOSED_REQUIRES`, which a build of several sources sets). A build of one source that is a bundle of the whole
+program says so with `closed_requires: true` (`ScriptWorldMrbbcBuild.build`): optcarrot's bundle does, as its remaining
+requires (`zlib`, `stackprof`) name no file of it and are no-ops in the lowered program.
+
+`METHOD_COMPUTED`: `method(name)` of a name no literal gives is a computed send its Method's callers make later. The site
+is one of the guard's (`g_flow.send_sites`, `method_sites`): every method the receiver may have, of any count of
+parameters, takes anything, an Array the receiver is leaves the flow, and the runtime makes the guard's test where it
+makes the Method (`mrbbc_method_new`: "a computed method of 'name' is not supported ..."). `public_method` of a computed
+name, and a Method given as a block argument (`&m`, "a computed block argument"), still turn type flow off.
+
+The splat form (`send(*args)`, `mrbbc_send_splat`) makes the same two tests where it looks the name up
+(`send_splat_rest`): the static test of a rebinder's name (`static_dyn_check`; a name the program does not use
+statically misses the lookup there, and is a NoMethodError or a builtin's call) and the guard's.
+
+`ALIAS_BY_NAME`: the flow reads the calls by name (`send`, `instance_variable_set`, `define_method`, `method`, `new`,
+`require` and the other guarded names of `COMPUTED_SEND_GUARD`) at the sends that spell them. An `alias` or `alias_method`
+of one of those names, or of such an alias, is that call under a name the flow does not read, so the program has no
+type flow ("an alias of a call by name"); nor with an `alias_method` whose two names the lowering does not read (computed
+names, another receiver: "an alias of a computed name"), which may be one and names a body no send was read under. A
+computed send may not select `alias_method` (the guard's strict names). `method(:send)`, `public_method`,
+`instance_method`, `:send.to_proc` and `&:send` turn type flow off by the rules above.
 
 With `--type-flow-in`, a note says why there is no type flow. `--no-type-flow` turns it off, and `--report-facts` lists the kinds.
 
@@ -5873,6 +5996,45 @@ The block-taking builtins rpg-maker-clone's engine uses (CRuby's semantics):
   (CRuby's, as the pinned mruby has no `chomp:` and keeps every newline of a paragraph), `rterr/each_line_sep_type.rb`,
   `tests/bc2cpp/mrbbc_uv.rb`.
 
+### DOOM Ruby's render benchmark
+
+`tests/bc2cpp/run_doom.sh` builds [DOOM Ruby](https://github.com/khasinski/doom)'s headless benchmark (`bin/doom --bench`:
+E1M1 of Freedoom drawn from the player's start, frame after frame) as a closed program: `bc2cpp/tools/doom_probe` bundles
+the eleven files the benchmark requires with a tail that prints the frames per second and a checksum of the pictures, and
+the native program's checksum must be CRuby's. The engine (GPL-2.0) and the levels are fetched, not checked in, and the
+script is not in CI. What the route needed: a File's `seek`, `tell` and `pos=` in a program that defines no method of
+those names (the lowering's host send; before, only a dispatch reached FILE_READ_IO's methods, so a program without the
+prelude and without a `seek` of its own was refused), and `MRBBC_LOWER_UNKNOWN_SENDS=1`, since the renderer names
+methods of objects the benchmark never gives it. The closed world prelude is left out: its rebinding turns the static
+rules off (190M instructions a frame with it, 170M without).
+
+Measured 2026-12-30 (a 4-core container with other suites running; three interleaved runs of 3000 frames from the
+start of the process, the same bundle on every runtime; medians):
+
+| runtime | frames/s, all 3000 | second half |
+| --- | --- | --- |
+| mrbbc (pathb-cg) | 68.5 | 73.4 |
+| Ruby 4.1 `--yjit` | 79.8 | 80.1 |
+| Ruby 4.1 `--zjit` | 75.9 | 67.6 |
+| Ruby 4.1 interpreter | 31.6 | 31.5 |
+| TruffleRuby 40.1.1 (native) | 148.3 | 223.3 |
+
+TruffleRuby's picture differs from the others' in 38 of 76,800 pixels (the others agree to the byte), so its checksum is
+its own. The native program takes 150M instructions a frame in the steady state (callgrind, a 60-frame run less a
+20-frame one), 65M of them lowered code and 85M the runtime's:
+
+- The engine's records are `Struct.new(...)` classes, whose readers are run-time accessors: 296,000 lookups a frame
+  (`mrbbc_find_ic_self`, `find_ic_from`, `ic_hit`, `mrbbc_dyn_attr_call`, `mrbbc_getiv_ic`), about 170 instructions for
+  one `seg.v1`, some 35M a frame. A Struct of literal member names made in a class body or bound to a constant could
+  have static readers and slots.
+- `draw_span`, the floor and ceiling loop, is 25M: about 300 instructions a pixel, with two `Float#to_i` calls
+  (`mrbbc_send0`, 42 each after its short way; the full conversion was 160) whose receivers are boxed for the call
+  (`mrbbc_flt_box`, 104,000 a frame). An inline `to_i` of an unboxed Float would drop both.
+- Type flow is off: the renderer's four `@sprites.send(:load_sprite_frame, ...)` count as a rebinding of methods (a
+  literal `send` is not read as the call it is there), and behind that "methods defined at run time" (the Structs'
+  accessors).
+
+
 ### Complex
 
 Complex values are a runtime type (tag `MRBBC_CPX`, the class `Complex` < `Numeric`, frozen) of Integer or Float parts,
@@ -6712,23 +6874,45 @@ and 37.0 million with the C backend, 1.6 % apart.
   rarely run way's call and not on the way that is taken, or not at all. A marker is dropped with the stores before it
   only where the register holds a value that was stored, so the collector of a callee finds a value the register had.
   The C emitter and nfcast-rb ignore both statements; `--no-frame-dead` says neither. The gain is small because stores
-  only move to rarely run code (looser rules cost more in register moves than the stores they saved) and several slow
-  ways of the lowering are not marked `(unlikely)` yet.
+  only move to rarely run code (looser rules cost more in register moves than the stores they saved). Marking the
+  remaining slow ways (`mrbbc_binop_at`, `mrbbc_getidx_at`, `mrbbc_flt_box`) rare was measured and gains nothing
+  (38.11 against 38.07 million).
+- **The runtime's kept answers, a fourth round** (37.3 to 35.7 million; the runtime 7.0 to 5.5). Each short way is one
+  the general function would give, behind the tests the caches already make.
+  - SPLAT_SELF: `send(*DISPATCH[op])` of a name alone (half the CPU's instructions) runs the method on the receiver's
+    own register, as a send of a literal name does, when SPLAT_KEPT's answer is kept and the answer goes to the
+    receiver's place (the lowered site: R[a] of the caller's frame). A call with arguments builds its vector in a
+    function of its own, filled before the frame is entered, so the call without them has no array on its stack and no
+    stack check. The method sees the Array in neither. 147 instructions a call to 104, and 50 more with arguments.
+  - ARYCAT_ARG_INLINE: the splat before such a send moves the Array's word in place (R[a] nil, R[a+1] an Array) and
+    calls `mrbbc_ary_cat_arg` for anything else.
+  - ACCESSOR_KEPT: `mrbbc_find_ic_self`'s kept hit (this receiver, this method epoch, this call, a public method) on a
+    run-time reader (a definition with a variable and no argument, without an alias owner) hands
+    `mrbbc_dyn_attr_call` the variable itself when the reader's cell (DYN_ATTR_IC, now by thread) has this object's for
+    this ivar epoch; any other lookup clears it (`def_pending`), and the call then reads through the name as before.
+    `@conf.loglevel` is 81 instructions where it was 105.
+  - ROTATE_HALF and SPLICE_SAME of eight elements move the words in pairs (`rotate!(8)` 92 to 52, the slice 106 to
+    80).
+  - BIND_INLINE: a block without parameters takes any count without `mrbbc_bind` (the scanline blocks: `mrbbc_bind`'s
+    second case, which gives 0 for any count), and a body whose frame `mrbbc_method_enter` makes binds its required
+    parameters in place when the count is theirs and no keywords came. `--no-enter-inline` turns both off.
+  - pathb-cg threads one way of a predecessor's own conditional branch through a block that only tests a phi, as it
+    does a jump (not where the branch's other way already goes there): 0.12 million.
 
 What is left, by the last profile (millions of instructions a frame):
 
-- Between the backends, 0.6: `mrbbc_user_call_kw` 0.28 (gcc makes it one function with its caller; pathb-cg has no
-  inlining), the CPU's loop 0.17, the APU's three samplers 0.35 together (mostly the flag of an unboxed Float pair that
-  crosses blocks with side effects), the PPU's second scanline block 0.10.
-- In both, the PPU's scanline block is 15.3 of the 37.6 million (about 2,000 instructions for 8 pixels): about 200
-  stores to the frame's registers stay on the way that is taken (marking `mrbbc_binop_at`, `mrbbc_getidx_at`,
-  `mrbbc_flt_box` and the remaining `mrbbc_getiv_ic` ways `(unlikely)` is the next step for FRAME_DEAD), the tests of a
-  slot for unset and an unboxed Float (which only types checked at run time could spare here), the frozen test of each
-  write (17 a call), and the three tests of a receiver for a plain object (26 a call).
-- In the runtime (6.9 million): `mrbbc_send_splat` 1.45 (the vector's frame, the copy and the stack protector),
-  `mrbbc_ary_splice` 0.84 and `mrbbc_send_more` 0.71 (`load_tiles`), the run-time accessor `@conf.loglevel` 1.0
-  (`mrbbc_find_ic_self`, `mrbbc_dyn_attr_call`, `mrbbc_getiv_ic`; the site could read the slot behind the cell's hit),
-  and `mrbbc_ary_cat_arg` and `mrbbc_bind` at 0.28 each.
+- Between the backends, nothing in the total: 35.70 with pathb-cg against 35.74 with the C emitter and gcc -O2 (37.31
+  and 37.21 before the fourth round). gcc still makes `mrbbc_user_call_kw` (0.28) one function with its caller, and
+  pathb-cg's lowered code is shorter elsewhere by as much.
+- In both, the PPU's scanline block is 15.3 of the 35.7 million (about 2,000 instructions for 8 pixels): about 200
+  stores to the frame's registers stay on the way that is taken, the tests of a slot for unset and an unboxed Float
+  (which only types checked at run time could spare here), the frozen test of each write (17 a call), and the three
+  tests of a receiver for a plain object (26 a call).
+- In the runtime (5.5 million): `mrbbc_send_splat` 1.28 with its vector (the tests of the Array, the receiver and the
+  kept answer are 90 of its 104 instructions: the 256 names of one site need the table), `mrbbc_find_ic_self` 0.88 (60
+  a call at the accessor's site; reading the slot in the lowered code behind the cell's hit would need a second way
+  out of the site's dispatch), `mrbbc_ary_splice` 0.63 and `mrbbc_send_more` 0.40 (the tests of two plain Arrays),
+  `mrbbc_find_dyn_c` 0.38, `mrbbc_it_next` 0.32, `mrbbc_user_call_kw` 0.28 and `mrbbc_getidx_at` 0.25.
 
 Tests: `tests/mrbbc/lower/fast_entry_edges.rb` and the counts of `run.sh`'s `fast_entry` check;
 `tests/pathb-cg/run.sh` ("partial loads and rare blocks"); `tests/mrbbc/lower/dispatch_table.ir`, which `run.sh`'s
@@ -6737,6 +6921,10 @@ fails, a frozen self, an unset variable, a Float where an Integer was, and bodie
 while, every other time, and always) with `run.sh`'s "ivar guard object" counts; `tests/mrbbc/lower/send_kept_hit.rb`. The third round: `tests/mrbbc/lower/fast_entry_gate.rb`, `send_splat_kept.rb`,
 `ary_splice_rotate.rb`, `int_bit_step.rb` and `frame_dead.rb` with their counts in `run.sh`, and
 `tests/pathb-cg/run.sh` ("branches decided before, overflow flags, tail calls only", "delayed stores").
+The fourth: `tests/mrbbc/lower/send_splat_self.rb` (a method that changes the table and the entry, allocates, raises
+and sends again; no Array, a subclass's, a frozen one, a Hash at the end, a redefinition, a singleton method, a private
+name), `dyn_attr_kept.rb` (a writer's store, a removed variable, another object, a def, a singleton method, an alias, a
+private reader), `bind_any_count.rb`, and `$ja`/`$jb` in `tests/pathb-cg/run.sh` ("partial loads and rare blocks").
 
 ### Where the compiled code is behind gcc's C++ (the battle simulator)
 

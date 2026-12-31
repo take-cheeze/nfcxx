@@ -94,7 +94,7 @@ module ScriptWorldMrbbcBuild
   # Aborts (SystemExit) when the lowering fails or refuses the program.
   def self.lower_ir(sources:, dir:, value: ENV.fetch('MRBBC_VALUE', '8'), lower: ensure_lower, record: [], record_env: {}, flags: [],
                    closed_native: nil, module_natives: nil, type_flow_in: nil, float_inline: true,
-                   const_final: true, rt_cflags: nil, threads: false)
+                   const_final: true, rt_cflags: nil, threads: false, closed_requires: false)
     env = ENV.keys.grep(/\A(?:BC2CPP_|OUT_DIR\z|OUT_SYMBOL\z|ONLY_OWNERS\z|OTHER_OWNERS\z|NATIVE_SRCS\z|FOREIGN_RUBY_SRCS\z)/)
              .to_h { |key| [key, nil] }
     env.merge!('BC2CPP_NO_MRBC' => '1', 'BC2CPP_WORLD_ROOT' => dir, 'OUT_DIR' => dir,
@@ -114,8 +114,9 @@ module ScriptWorldMrbbcBuild
       base_rt = "#{base_rt} -DMRBBC_THREADS=1".strip if threads && !base_rt.include?('-DMRBBC_THREADS=1')
       env['RT_CFLAGS'] = base_rt
     end
-    # several sources are a closed list (every file a `require` names is among them): a require loads nothing the program lacks
-    env['MRBBC_CLOSED_REQUIRES'] = '1' if sources.size > 1
+    # several sources are a closed list (every file a `require` names is among them): a require loads nothing the program lacks.
+    # closed_requires says the same of one source (a bundle with its files inlined, whose other requires name no file of it)
+    env['MRBBC_CLOSED_REQUIRES'] = '1' if sources.size > 1 || closed_requires
     sources = [JSON_PRELUDE, *sources] if json?(sources)
     # (aborts on a block that changes a variable under a thread that reads it)
     ThreadRactorCheck.check!(sources)
@@ -159,7 +160,8 @@ module ScriptWorldMrbbcBuild
 
   def self.build(sources:, output:, return_status: false, value: ENV.fetch('MRBBC_VALUE', '8'), inputs: nil, ir_output: nil,
                  ir: nil, extra_c: [], rt_cflags: ENV.fetch('RT_CFLAGS', ''), closed_native: nil, emitter: nil,
-                 module_natives: nil, type_flow_in: nil, float_inline: true, const_final: true, threads: false)
+                 module_natives: nil, type_flow_in: nil, float_inline: true, const_final: true, threads: false,
+                 closed_requires: false)
     root = ROOT
     output = File.expand_path(output)
     target = File.basename(output)
@@ -181,7 +183,8 @@ module ScriptWorldMrbbcBuild
       File.binwrite(ir, lowered ? File.binread(lowered) :
                           lower_ir(sources: sources, dir: dir, value: value, lower: lower, record: record, record_env: record_env,
                                    closed_native: closed_native, module_natives: module_natives, type_flow_in: type_flow_in,
-                                   float_inline: float_inline, const_final: const_final, rt_cflags: rt_cflags, threads: threads))
+                                   float_inline: float_inline, const_final: const_final, rt_cflags: rt_cflags, threads: threads,
+                                   closed_requires: closed_requires))
       ssa = File.join(dir, 'program.ssa')
       ruby_env, ruby = self.ruby
       native = emitter

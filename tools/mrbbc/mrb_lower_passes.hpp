@@ -361,6 +361,7 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
     // an attr_* whose names are known only at run time (dyn_attr_site): the run-time reader and writer bodies it needs
     if (dyn_attr_site(sh, irep, kind, insns, i)) {
       if (kind == Kind::Class) sh.dyn_attr_calls.emplace_back(&irep, i);
+      sh.dyn_attr_ireps.insert(&irep);
       if (kind == Kind::Method) sh.dyn_any_scope = true;  // (self is any class or module)
       const auto scope = sh.lexical.find(&irep);
       if (scope != sh.lexical.end() && !scope->second.empty()) sh.dyn_scopes.insert(scope->second);
@@ -381,7 +382,7 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
       const CallShape acs = call_shape(irep, insns, i);
       const std::string &call = acs.name;
       if (acs.n >= 1 && (call == "attr_reader" || call == "attr_writer" || call == "attr_accessor")) {
-        sh.dyn_any_scope = true;
+        sh.dyn_any_scope = sh.dyn_other_scope = true;
         if (call != "attr_writer" && sh.dyn_reader < 0) {
           sh.dyn_reader = next_method_id(sh);
           sh.methods.push_back(nullptr);
@@ -394,7 +395,7 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
     }
     // a computed send in code that has a String of "attr_..." (`public_send("attr_#{type}", name)`: ActiveSupport's attr_internal)
     if (attr_send_site(irep, insns, i)) {
-      sh.dyn_any_scope = sh.dyn_attr_send = true;
+      sh.dyn_any_scope = sh.dyn_other_scope = sh.dyn_attr_send = true;
       for (int *id : {&sh.dyn_reader, &sh.dyn_writer}) {
         if (*id >= 0) continue;
         *id = next_method_id(sh);
@@ -509,7 +510,7 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
       // (member names known at run time: the run-time reader and writer are theirs)
       if (struct_dyn_site(irep, insns, i)) {
         sh.struct_dyn_sites.insert({&irep, in.pc});
-        sh.dyn_any_scope = true;
+        sh.dyn_any_scope = sh.dyn_other_scope = true;
         if (sh.dyn_reader < 0) {
           sh.dyn_reader = next_method_id(sh);
           sh.methods.push_back(nullptr);
@@ -8126,9 +8127,11 @@ void singleton_walk(const mrb::Irep &irep, const std::string &scope, bool body) 
 }
 
 // The gates both rules share: a name with one meaning at run time.
-bool bindable_name(const Shared &sh, const std::string &name, bool natives_ok = false) {
+// (readers_ok: the caller allows for the readers made at run time itself, flow_result's RUNTIME_READERS)
+bool bindable_name(const Shared &sh, const std::string &name, bool natives_ok = false, bool readers_ok = false) {
   const bool mixin_ok = sh.direct_pure_mixin_only && sh.module_defined_names.count(name) == 0 && !mruby_builtin_name(name);
-  if (!g_direct_static_sends || (sh.direct_disabled && !mixin_ok) || sh.dm_id >= 0 || sh.dyn_reader >= 0 || sh.dyn_writer >= 0 || g_module_mode)
+  if (!g_direct_static_sends || (sh.direct_disabled && !mixin_ok) || sh.dm_id >= 0 || (sh.dyn_reader >= 0 && !readers_ok) ||
+      (sh.dyn_writer >= 0 && !readers_ok) || g_module_mode)
     return false;
   if (sh.direct_no_bind.count(name) != 0 || (!natives_ok && sh.native_names.count(name) != 0) || sh.top.count(name) != 0) return false;
   if (name == "new" || name == "call" || name == "method_missing" || name == "respond_to_missing?" ||
