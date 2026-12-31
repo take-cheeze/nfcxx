@@ -253,7 +253,7 @@ class Facts
   end
 
   def ld?(name)
-    name == "nfld" || @lds.include?(name)
+    name == "nfld" || name == "system" || @lds.include?(name)
   end
 
   def module?(path)
@@ -805,7 +805,8 @@ class Plan
     o << "-shared" if @shared
     o << "-rdynamic" if @rdynamic || @profile
     # (gcc's -fuse-ld= does not know nfld: the directory has an ld, docs/notes/nfld.md)
-    o << (@ld_name == "nfld" ? "-BROOT/scripts/nfld-or-ld" : "-fuse-ld=#{@ld_name}") if @ld_name
+    # system: the host compiler's own linker, which is no option (scripts/nfcxx-default-ld.rb)
+    o << (@ld_name == "nfld" ? "-BROOT/scripts/nfld-or-ld" : "-fuse-ld=#{@ld_name}") if @ld_name && @ld_name != "system"
     o
   end
 
@@ -1069,7 +1070,7 @@ class LiveFacts < Facts
   end
 
   def ld?(name)
-    return true if name == "nfld"
+    return true if name == "nfld" || name == "system"
     ENV.fetch("PATH", "").split(":").any? do |d|
       f = File.join(d, "ld.#{name}")
       File.file?(f) && File.executable?(f)

@@ -282,7 +282,7 @@ C
   # a link that fails by itself is not compiled for: a missing file, an undefined name
   for l in "c1.o c2.o c3.o nothere.o" "c1.o c3.o"; do
     if out=$(NFCXX_LTO_VERBOSE=1 "$nfcc" -flto $l -o c-no 2>&1); then bad "C: a link that must fail ($l)" "$out"
-    elif grep -q 'the link fails without -flto too' <<<"$out" && grep -q 'nothere.o\|undefined reference to .twice' <<<"$out"; then ok "C: a link that fails by itself is reported at once ($l)"
+    elif grep -q 'the link fails without -flto too' <<<"$out" && grep -q 'nothere.o\|undefined reference to .twice\|undefined symbol twice' <<<"$out"; then ok "C: a link that fails by itself is reported at once ($l)"
     else bad "C: a failing link ($l)" "$out"; fi
   done
   # slim objects (-fno-fat-lto-objects): the IR and the unit's symbols, no code; the link compiles them, merged or alone

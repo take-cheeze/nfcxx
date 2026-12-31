@@ -23,6 +23,8 @@ require "tmpdir"
 require_relative "nfcc-args"
 require_relative "nfcxx-pch"
 require_relative "nfcxx-isa-macros"
+require_relative "nfcxx-default-ld"
+NfcxxDefaultLd.apply(ARGV, ENV, names_nfld: true) if $PROGRAM_NAME == __FILE__
 
 ROOT = File.expand_path("..", __dir__)
 

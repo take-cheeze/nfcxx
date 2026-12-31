@@ -779,7 +779,7 @@ module NfcxxBody
     if v("ld_name") == "nfld" # (gcc's -fuse-ld= takes no other linker's name; this directory has an ld: docs/notes/nfld.md)
       @a["ldopts"] << "-B#{ROOT}/scripts/nfld-or-ld"
       @a["picopts"] += ["--c_to_obj_option", "-B#{ROOT}/scripts/nfld-or-ld"]
-    elsif !v("ld_name").empty?
+    elsif !v("ld_name").empty? && v("ld_name") != "system"   # (system: the host compiler's own linker, no option)
       unless File.executable?(File.join(ENV.fetch("PATH", "").split(":").map { |d| File.join(d, "ld.#{v("ld_name")}") }.find { |p| File.executable?(p) }.to_s)) &&
              ENV.fetch("PATH", "").split(":").any? { |d| File.executable?(File.join(d, "ld.#{v("ld_name")}")) }
         fail!("nfcxx: NFCXX_LD=#{v("ld_name")}: ld.#{v("ld_name")} is not on PATH", 2)
