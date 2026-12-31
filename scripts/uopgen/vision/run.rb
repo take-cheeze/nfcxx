@@ -426,8 +426,8 @@ module UopGen
         reports = Reports.new(@model.meta["report"])
         typed = reports.typed
         unless typed.empty?
-          got = types
-          typed.each { |r| r.types = got }
+          found = types # not `got`: the threads below each have their own of that name
+          typed.each { |r| r.types = found }
         end
         sync = !@window[:sync].empty?
         sources = FFmpeg.drawn(@model) # the frames of sources that move, which are drawn one after the other
