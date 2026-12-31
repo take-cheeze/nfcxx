@@ -1552,7 +1552,11 @@ bool emit_method_branches(Ctx &c, Shared &sh, const std::string &name, const std
           if (made != whole || (m != sh.dyn_reader && m != sh.dyn_writer) || made.find("\"mrb_m" + std::to_string(m) + "\"") == std::string::npos)
             return made;
           // (mrbbc_method_frame of no frame: the alias's owner is taken)
-          return std::string(g_rt_direct ? "(store long @\"mrbbc_rt_alias_owner\" (const long 0))"
+          // (ATTR_SITE: the site's cell learns the reader of the receiver's class, before the value replaces the receiver)
+          const std::string learn = c.attr_cell.empty() || m != sh.dyn_reader ? std::string()
+              : "(eval (call void &\"mrbbc_attr_site_learn\" " + c.attr_cell + " " + c.attr_sendic + " " + argv +
+                " (const long 0) (const int " + num(m) + "))) ";
+          return learn + std::string(g_rt_direct ? "(store long @\"mrbbc_rt_alias_owner\" (const long 0))"
                                          : "(eval (call void &\"mrbbc_method_frame\" (const long 0)))") +
                  " (eval (call void &\"mrbbc_dyn_attr_call\" " + ret + " " + argv +
                  " (const int " + (m == sh.dyn_writer ? "1" : "0") + ")))";
@@ -1571,6 +1575,10 @@ bool emit_method_branches(Ctx &c, Shared &sh, const std::string &name, const std
         if (c.fret_acc && c.fret_name == name && fret_reader(sh, m)) call = fret_ask_ir() + " " + call;
         if (sh.accessors.count(m) != 0) {
           c.line("(if " + hit + " (then");
+          if (!c.attr_cell.empty() && !sh.accessors.at(m).second && sh.packed_acc.count(m) == 0) {
+            c.line("(eval (call void &\"mrbbc_attr_site_learn\" " + c.attr_cell + " " + c.attr_sendic + " " + argv + " @\"" +
+                   symbol_data(sh, sh.accessors.at(m).first) + "\" (const int " + num(m) + ")))");
+          }
           emit_accessor_inline(c, sh, m, ret, argv, c.fret_acc && c.fret_name == name);
           if (i + 1 == hi) {
             c.line("))");

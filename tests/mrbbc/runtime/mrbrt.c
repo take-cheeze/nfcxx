@@ -24268,6 +24268,41 @@ int mrbbc_find_ic_i(int finder, const MV *recv, int sym, long argc, long kw, voi
 #endif
 }
 
+/* ATTR_SITE (mrb_lower_send.hpp's emit_attr_site): the cell of a send site `recv.name` of no argument whose name the
+ * program has a reader for. Once the lookup of the site's SendIC has answered a public reader of an instance variable for
+ * a plain object (no singleton methods, no extended module, no variable outside its slots), the cell names the object's
+ * class, the method epoch and the variable's slot: until the epoch moves (any change of a method list, an include list or a
+ * superclass, and a collection, which may free the class) a plain object of that class answers the name with that reader,
+ * and has the variable in that slot if it has that many (a layout only grows: ivar_ic_kslot). The lowered code tests the
+ * class, the epoch, the object's iv (NULL) and its slot count, and reads the slot's word; an unset variable and one
+ * outside the slots take the lookup. off is the slot's offset in the object and need its number plus one (the lowering
+ * reads them: mrb_lower_send.hpp has the offsets). id is the method number the site's branch is for. */
+typedef struct AttrSite { const MClass *cls; unsigned long epoch; long off; long need; } AttrSite;
+void mrbbc_attr_site_learn(void *site, void *cell, const MV *recv, const char *ivar, int id) {
+  AttrSite *s = site;
+  SendIC *ic = cell;
+  MDef buf;
+  const MDef *d;
+  MObj *o;
+  long sym, j;
+  if (tag_of(recv) != MRBBC_OBJ || ic->epoch != meth_epoch || ic->def == NULL || !same_value(&ic->recv, recv)) return;
+  o = obj_of(recv);
+  if (ic->cls != o->cls || o->iv != NULL || o->pk_ref || o->cls->is_packed) return;
+  {
+    MHit h = {ic->def, ic->row};
+    d = hit_def(h, &buf);
+  }
+  if (d->id != id || d->visibility != 0 || d->alias_owner != NULL || d->has_proc || d->min != 0 || d->max != 0) return;
+  if (ivar == NULL) ivar = d->ivar; /* (a run-time reader's own) */
+  if (ivar == NULL || (sym = intern_lookup(ivar)) < 0) return;
+  j = ivl_find(o->cls, sym);
+  if (j < 0 || j >= o->nslot) return;
+  s->cls = o->cls;
+  s->epoch = meth_epoch;
+  s->off = (long)offsetof(MObj, slot) + j * (long)sizeof(IvSlot);
+  s->need = j + 1;
+}
+
 int mrbbc_find_ic_self_i(const MV *self, const MV *recv, int sym, long argc, long kw, void *cell) {
 #if !MRBBC_NO_SYMTAB
   if (symtab == NULL || sym >= symtab_n) {

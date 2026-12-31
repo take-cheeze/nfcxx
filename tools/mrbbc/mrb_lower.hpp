@@ -197,6 +197,8 @@ struct LowerOptions {
   // where the name has that one definition and is no builtin's, a call from a method or a method's block is direct.
   bool no_top_direct = false;
   bool no_send_ic_inline = false;  // SEND_IC_INLINE off: every send site calls mrbbc_find_ic
+  // ATTR_SITE off (--no-attr-site): a send of no argument whose name the program has a reader for always looks the method up
+  bool no_attr_site = false;
   bool no_def_rom = false;         // DEF_ROM off: a def table's run is made on the heap (mrbbc_def_table_slice)
   // Constant slots (on by default; --no-static-const turns them off): a GETCONST of a constant the program defines at a site
   // the lowering knows reads a slot that the site's CLASS, MODULE or SETCONST writes (mrbbc_getconst_ds), the lookup only while

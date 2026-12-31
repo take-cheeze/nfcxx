@@ -5872,6 +5872,18 @@ and integer fast paths:
   run-time accessor or a `define_method` body, no keyword parameters; their pending values are read only by those
   bodies, whose own lookups set them). The hit is the flag, the epoch unchanged and the same receiver word; it clears
   the alias owner. Blocks' self sends (finder 0) take it too. `--no-send-ic-inline` calls `mrbbc_find_ic` at every site.
+- ATTR_SITE: a send of no argument to an explicit receiver, of a name the program has a reader for (`attr_reader`'s or
+  a `Struct.new` member's; with a Struct whose member names are known at run time, any name), has a cell of its own
+  (the runtime's `AttrSite`) beside its SendIC. When the lookup answers a public reader for a plain object (no singleton
+  methods, no extended module, no variable outside its slots: the object's `iv` is NULL), the branch of that reader
+  teaches the cell (`mrbbc_attr_site_learn`): the class, the method epoch and the variable's slot. The site then tests
+  that the receiver is an object of that class, that the epoch is the cell's, that `iv` is NULL and that the object has
+  that many slots, and takes the slot's word as the value; an unset variable takes the lookup, and an unboxed Float is
+  given to a Float operator's site or takes the lookup. Nothing of the closed world is assumed: a method defined,
+  removed, made private or included bumps the method epoch (a collection too, which may free the class), and a
+  singleton method or an `extend` gives the object an `iv`. A Struct member read went from about 170 instructions to
+  about 20 (DOOM Ruby's frame: 146.9M to 114.4M instructions). `attr_site.rb` reads one site through each of those
+  changes. `--no-attr-site` turns it off. It needs the 8-byte word layout, RT_DIRECT and inline caches.
 - ENTER_INLINE: in the word layouts a method with only required parameters (and a frame of at most 64 values) binds its
   common call in its prologue (`root_frame`): the count and keyword flag tested, self and the arguments copied, and
   every other register made nil with one store of nil's word (4, not the zero word, which is false:

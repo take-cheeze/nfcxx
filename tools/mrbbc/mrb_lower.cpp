@@ -1135,6 +1135,11 @@ struct Ctx {
   std::string elem_flag, elem_rec;
   int elem_m = -1;
   bool packed_tested = false;  // PACKED_DIRECT: this send's code has tried the packed member's bytes already
+  // ATTR_SITE (lower_send): the send being lowered that may take a reader's slot in place, the label behind its code, and,
+  // while its lookup's branches are written, the site's cell and its SendIC (the reader branches teach the cell)
+  const mrb::Insn *attr_insn = nullptr;
+  std::string attr_done, attr_cell, attr_sendic;
+  bool attr_used = false;
   // IVAR_DIRECT: the bool the body's guard set (ivar_direct_guard), and the class its family is of; empty for no guard
   std::string ivar_ok, ivar_cref;
   std::string ivar_obj;  // the guard's object, or the runtime's poison object (ivar_direct_guard); empty: sites test ivar_ok
@@ -1411,6 +1416,7 @@ bool g_top_direct = true;   // TOP_DIRECT (top_direct_target)
 bool g_enter_inline = true;
 // SEND_IC_INLINE (emit_find_ic): a send site takes its inline cache's hit in place
 bool g_send_ic_inline = true;
+bool g_attr_site = true;  // ATTR_SITE (LowerOptions::no_attr_site)
 // CALL_INLINE (emit_inline_call; bc2cpp's tools/bc2cpp/codegen_call_inline.rb): a direct-bound call of a straight-line
 // callee is lowered as its body, in the caller's frame
 bool g_inline_calls = true;
@@ -7055,6 +7061,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_top_direct = !options.no_top_direct;
   g_enter_inline = !options.no_enter_inline;
   g_send_ic_inline = !options.no_send_ic_inline;
+  g_attr_site = !options.no_attr_site;
   g_inline_calls = !options.no_inline_calls;
   g_jump_thread = options.jump_thread;
   g_cmp_direct = options.cmp_direct && !g_compact;
@@ -8377,6 +8384,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_top_direct = !options.no_top_direct;
   g_enter_inline = !options.no_enter_inline;
   g_send_ic_inline = !options.no_send_ic_inline;
+  g_attr_site = !options.no_attr_site;
   g_inline_calls = !options.no_inline_calls;
   g_jump_thread = options.jump_thread;
   g_cmp_direct = options.cmp_direct && !g_compact;
