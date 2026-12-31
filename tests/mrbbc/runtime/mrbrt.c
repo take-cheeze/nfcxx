@@ -9380,8 +9380,12 @@ static IvList *obj_iv_room(MObj *o, long need, long oneed) {
   GC_REMEMBER(o); /* (after the allocation, which may tenure it) */
   o->iv = l;
   if (old != NULL) {
-    ivar_epoch++;
-    ivar_list_moves++; /* (the cells' own hits are dropped; what they know of a class's slots stays) */
+    /* (a list without a variable has nothing a cell could hold: one made for the order bytes, the singleton methods or the
+     * extensions of an object, which then gets its first variable or more order bytes) */
+    if (n > 0) {
+      ivar_epoch++;
+      ivar_list_moves++; /* (the cells' own hits are dropped; what they know of a class's slots stays) */
+    }
 #if RC_ZCT_ON
     rc_free_cell(HDR(old));
 #endif
@@ -51672,6 +51676,7 @@ static void location_new(MV *dst) {
   o = gc_alloc(GC_OBJ, sizeof *o);
   o->cls = cls;
   set_obj(&roots[0], MRBBC_OBJ, o);
+  obj_iv_room(o, 3, 0); /* (its path, label and line at once: a list that grows later moves, and that bumps the ivar epoch) */
   rc_fput(&roots[1], new_str_value(mrbbc_progname, (long)strlen(mrbbc_progname)));
   mrbbc_setiv(&roots[0], "@path", &roots[1]);
   rc_fput(&roots[1], new_str_value("<main>", 6));
