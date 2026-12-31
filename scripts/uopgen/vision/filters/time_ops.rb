@@ -355,7 +355,80 @@ module UopGen
         [g.where("Greater", near, a2, yes, no)]
       end
 
-      { "pick" => %w[rows cols], "field" => %w[type], "mean" => [], "yadif" => %w[made second spatial],
+      # vf_lagfun.c keeps for each pixel the float32 v = max(p, v * decay). [m and x -> v rounded; m and x -> the least byte that
+      # takes its place in the next frame], for m from 0 to the last whose values are not all of that kind.
+      def lagfun_table(decay)
+        d = f32(decay)
+        rows = [arange(256).map(&:to_f)]
+        rows << rows[-1].map { |v| f32(v * d) } while d != 1 && f32(rows[-1][255] * d) > 0.5 && rows.size <= 4096
+        [rows.map { |r| r.map { |v| v.round(half: :even) } },
+         rows.map { |r| r.map { |v| a = f32(v * d); a > 0.5 ? a.ceil : 0 } }]
+      end
+
+      # A plane, then for each of its pixels: the byte that v was made of, and how many frames ago, in one or two bytes.
+      def lagfun(g, planes, a)
+        p, x, *age = planes
+        made, least = lagfun_table(a["decay"])
+        ages = made.size
+        need = (ages > 1 ? 1 : 0) + (ages > 256 ? 1 : 0)
+        raise Error, "lagfun: #{age.size} planes of ages for #{ages} ages" if age.size != need
+
+        if ages == 1 # decay 1: the greatest so far. decay near 0: the pixel itself
+          kept = g.where("Greater", p, g.add(g.table(least[0], x), -1), p, x)
+          return [kept, kept]
+        end
+        m = age.size == 1 ? age[0] : g.add(age[0], g.mul(age[1], 256))
+        m = g.clamp(m, 0, ages - 1)
+        threshold = g.add(g.table(least.flatten, g.add(g.mul(m, 256), x)), -1)
+        x = g.where("Greater", p, threshold, p, x)
+        more = g.clamp(g.add(m, 1), 0, ages - 1)
+        m = g.where("Greater", p, threshold, 0, more)
+        out = g.table(made.flatten, g.add(g.mul(m, 256), x))
+        return [out, x, m] if age.size == 1
+
+        high = g.shr(m, 8)
+        [out, x, g.clamp(g.sub(m, g.mul(high, 256))), high]
+      end
+
+      # The mean difference of two frames' lumas, in percent.
+      def mafd(g, u, v, h, w)
+        sad = g.pick(g.pick(g.cumsum(g.cumsum(distance(g, u, v), 3), 2), 2, [h - 1]), 3, [w - 1])
+        g.real(sad, :float64) * 100.0 / (w * h).to_f / 256.0
+      end
+
+      def scene_score(g, now, before, like)
+        down = now - before
+        score = now.min(down.max(before - now)).to(:float32).to(:float64)
+        g.pick(g.pick(score, 2, [0] * like.h), 3, [0] * like.w)
+      end
+
+      # vf_framerate.c: this plane of two frames, mixed by factor / 128.
+      def framerate(g, planes, a)
+        x, y = planes[0, 2]
+        mixed = g.shr(g.sum([[x, 128 - a["factor"]], [y, a["factor"]]], 64), 7)
+        return [mixed] if planes.size == 2
+
+        h, w = planes[2].size
+        now = mafd(g, planes[2], planes[3], h, w)
+        before = mafd(g, planes[4], planes[5], h, w)
+        score = scene_score(g, now, before, x)
+        [g.above(a["scene"].to_f, score, mixed, a["factor"] > 64 ? y : x)]
+      end
+
+      # vf_minterpolate.c, mi_mode=blend: this plane of two frames, mixed by alpha / 1024.
+      def minterpolate(g, planes, a)
+        x, y = planes[0, 2]
+        mixed = g.shr(g.sum([[x, 1024 - a["alpha"]], [y, a["alpha"]]], 512), 10)
+        return [mixed] if planes.size == 2
+
+        h, w = planes[2].size
+        before = mafd(g, planes[2], planes[3], h, w)
+        now = mafd(g, planes[3], planes[4], h, w)
+        score = scene_score(g, now, before, x)
+        [g.above(a["threshold"].to_f, score, mixed, a["alpha"] > 512 ? y : x)]
+      end
+
+      { "lagfun" => %w[decay], "framerate" => %w[factor scene], "minterpolate" => %w[alpha threshold], "pick" => %w[rows cols], "field" => %w[type], "mean" => [], "yadif" => %w[made second spatial],
         "bwdif" => %w[made second intra], "w3fdif" => %w[made complex],
         "kerndeint" => %w[made threshold two_way all alone range color], "amplify" => %w[factor threshold tolerance low high],
         "fade" => %w[first done step base per over turn colour half], "deflicker" => %w[mode], "atadenoise" => %w[thresholds serial],

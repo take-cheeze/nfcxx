@@ -663,6 +663,274 @@ module UopGen
           fs[order[0].to_i].fork
         end
 
+        # --- other rates
+
+        RATES = { "ntsc" => Rational(30_000, 1001), "pal" => Rational(25), "film" => Rational(24),
+                  "ntsc_film" => Rational(24_000, 1001) }.freeze
+        ROUND = { "zero" => "down", "0" => "down", "down" => "down", "2" => "down", "inf" => "up", "1" => "up", "up" => "up",
+                  "3" => "up", "near" => "near", "5" => "near" }.freeze
+
+        def rate(text, source)
+          number = '\d+(\.\d{1,6})?'
+          r = if text == "source_fps"
+                source
+              elsif RATES.key?(text)
+                RATES[text]
+              elsif Regexp.new("\\A#{number}(/#{number})?\\z").match?(text)
+                top, _, below = text.partition("/")
+                raise Error, "the rate #{text}" if !below.empty? && Rational(below) == 0
+
+                Rational(top) / Rational(below.empty? ? "1" : below)
+              else
+                raise Error, "the rate #{text}"
+              end
+          raise Error, "the rate #{text}" unless r > 0 && r < (1 << 20) && [r.numerator, r.denominator].max < 2**31
+
+          r
+        end
+
+        def source_rate(f)
+          raise Error, "the times of the frames are not known here" if !f.timing || !f.view.empty?
+
+          step, per_second = f.timing
+          [step, Rational(per_second) / step]
+        end
+
+        def fps(f, o)
+          raise Error, "start_time" if o.key?("start_time")
+
+          rounding = choice(o, "round", "near", ROUND)
+          ends = choice(o, "eof_action", "round", { "round" => rounding, "0" => rounding, "pass" => "up", "1" => "up" })
+          _, source = source_rate(f)
+          to = rate(o.fetch("fps", "25"), source)
+          ratio = to / source
+          f.reorder("fps", ratio.numerator, ratio.denominator, rounding, ends, to.numerator, to.denominator)
+          f
+        end
+
+        # Output frame i is at i * s / r frames of the input: the frame before that, the one behind, or a mix of the two.
+        def framerate(f, o)
+          _, source = source_rate(f)
+          to = rate(o.fetch("fps", "50"), source)
+          ratio = to / source
+          r, s = ratio.numerator, ratio.denominator
+          raise Error, "from the rate #{source} to #{to}: the frames would repeat only after #{s}" if r > 64 || s > 64
+
+          first, last = int(o, "interp_start", 15, 0, 255), int(o, "interp_end", 240, 0, 255)
+          scene = float(o, "scene", 8.2, 0, 100)
+          scd = choice(o, "flags", "scd", { "scd" => true, "scene_change_detect" => true, "1" => true, "0" => false })
+          shape = f.sub.size.times.map { |p| f.size(p) }
+          if f.h % (shape.size > 1 ? f.h / shape[-1][0] : 1) != 0
+            raise Error, "an odd height, of which ffmpeg leaves the last row of chroma as it was"
+          end
+          raise Error, "a width below 32 with the scene score" if scd && f.w < 32
+
+          plan = [] # of each frame: [the frame before, 128ths of the one behind that are mixed in, or 0 or 128 for one of the two]
+          r.times do |i|
+            k, m = (i * s).divmod(r)
+            x, x8 = (2 * 128 * m + r) / (2 * r), (2 * 256 * m + r) / (2 * r)
+            mix = x < 128 && x8 <= last && x > 0 && x8 >= first
+            x, mix = 128 * (x > 64 ? 1 : 0), false if mix && !scd && scene == 0 # no score is below 0: the nearer of the two
+            plan << [k, mix ? x : (x >= 128 || x8 > last ? 128 : 0)]
+          end
+          scored = plan.select { |_, x| x > 0 && x < 128 }.map(&:first).uniq.sort
+          out = Results.new
+          plan.each do |k, x|
+            mixed = x > 0 && x < 128
+            # the pair that was scored last: before the first one there is none, and two times the first frame differ by 0
+            j = mixed ? (scored.map { |v| v - s } + scored).select { |n| n < k }.max || 0 : 0
+            fs = f.times(mixed ? [k, k + 1, j, j + 1] : [k, k + 1], step: s, after: k, least: 2)
+            unless mixed
+              out << fs[x / 128]
+              next
+            end
+            fs.each(&:flush)
+            got = fs[0].fork
+            got.sub.size.times do |p|
+              name = got.name!
+              inp = [fs[0].names[p], fs[1].names[p]] + (scd ? fs.map { |g| g.names[0] } : [])
+              got.node!("framerate", inp, [name], factor: x, scene: scene.to_f)
+              got.names[p] = name
+            end
+            out << got
+          end
+          results(out)
+        end
+
+        # mi_mode=dup or blend: made of the frame before and the one behind in 1024ths.
+        def minterpolate(f, o)
+          step, source = source_rate(f)
+          mode = choice(o, "mi_mode", "mci", { "dup" => "dup", "0" => "dup", "blend" => "blend", "1" => "blend" })
+          ratio = rate(o.fetch("fps", "60"), source) / source
+          r, s = ratio.numerator, ratio.denominator
+          raise Error, "from the rate #{source} to #{source * ratio}: the frames would repeat only after #{s}" if r > 64 || s > 64
+
+          scd = choice(o, "scd", "fdiff", { "fdiff" => true, "1" => true, "none" => false, "0" => false }) && mode == "blend"
+          threshold = float(o, "scd_threshold", 10, 0, 100)
+          raise Error, "a width below 32 with the detection of changes of scene" if scd && f.w < 32
+
+          out = Results.new
+          r.times do |i|
+            k, m = (i * s).divmod(r)
+            ticks = (2 * i * 1024 * step * s + r) / (2 * r) # av_rescale: to the nearest, halves up
+            alpha = m != 0 ? ((ticks - k * 1024 * step) / step).to_i : 0
+            after = k + 1 + (m > 0 ? 1 : 0)
+            if alpha == 0 || alpha == 1024 || mode == "dup"
+              out << f.times([k + (alpha > 512 ? 1 : 0)], step: s, after: after, least: 3)[0]
+              next
+            end
+            fs = f.times(scd ? [k, k + 1, k - 1] : [k, k + 1], step: s, after: after, least: 3)
+            fs.each(&:flush)
+            got = fs[0].fork
+            got.sub.size.times do |p|
+              name = got.name!
+              inp = [fs[0].names[p], fs[1].names[p]] + (scd ? [fs[2].names[0], fs[0].names[0], fs[1].names[0]] : [])
+              got.node!("minterpolate", inp, [name], alpha: alpha, threshold: threshold.to_f)
+              got.names[p] = name
+            end
+            out << got
+          end
+          results(out)
+        end
+
+        # The lines of the file of fieldhint: [the frame of the top field, of the bottom one, the two letters behind].
+        def hints(path)
+          begin
+            lines = File.read(path).split("\n", -1)
+          rescue SystemCallError => e
+            raise Error, "the file #{path}: #{e.message}"
+          end
+          lines.pop if lines[-1] == ""
+          lines.reject { |l| l.start_with?("#", ";") }.map do |line|
+            m = /\A\s*(-?[01]),\s*(-?[01])(?:\s+([-+=bt])(?:\s+([=bt]))?)?\s*\z/.match(line)
+            unless m && line.size <= 1000
+              raise Error, "the file #{path}: the line '#{line[0, 40]}' (frames -1, 0 or 1, a hint -=+bt and a field =bt)"
+            end
+
+            [m[1].to_i, m[2].to_i, m[3] || "=", m[4] || "="]
+          end
+        end
+
+        def fieldhint(f, o)
+          if choice(o, "mode", "absolute", { "absolute" => 0, "0" => 0, "relative" => 1, "1" => 1, "pattern" => 2, "2" => 2 }) != 2
+            raise Error, "mode=absolute and relative end the video where the file does: only mode=pattern"
+          end
+          raise Error, "no hint file" unless o.key?("hint")
+
+          list = hints(o["hint"])
+          raise Error, "#{list.size} lines of hints, not from 1 to 32" unless list.size >= 1 && list.size <= 32
+
+          heights = f.sub.size.times.map { |p| f.size(p)[0] }
+          if heights.any?(&:odd?) || f.sub.any? { |_, sh| f.h & ((1 << sh) - 1) != 0 }
+            raise Error, "an odd height of a plane, where ffmpeg reads behind the picture"
+          end
+          if list.any? { |h| h[2] == "+" }
+            raise Error, "the hint +, which marks the frame as interlaced in the field order of the input"
+          end
+
+          out = Results.new
+          list.each_with_index do |(top, bottom, hint, field), j|
+            frames, rows = [j + top, j + bottom], [0, 1] # of the frame of each field, the row that it starts at
+            [field, hint].each do |c|
+              if c == "b"
+                frames[0], rows[0] = frames[1], 1
+              elsif c == "t"
+                frames[1], rows[1] = frames[0], 0
+              end
+            end
+            same = frames[0] == frames[1]
+            fs = f.times(same ? frames[0, 1] : frames, step: list.size, after: j)
+            heights.each_with_index do |n, p|
+              straight = (0...n).map { |y| y - y % 2 + (y.even? ? rows[0] : rows[1]) }
+              take = same ? straight : straight.each_with_index.map { |t, y| y.even? ? t : t + n }
+              pick(fs, p, take) if !same || take != (0...n).to_a
+            end
+            out << (hint == "-" ? marked(fs[0], nil) : fs[0])
+          end
+          results(out)
+        end
+
+        # --- two videos
+
+        def two(fs)
+          raise Error, "two inputs" if fs.size != 2
+
+          a, b = fs
+          raise Error, "its inputs must be two videos (-i), not one that is split" if a.sources == b.sources
+
+          FFmpeg.alike(fs)
+          fs.each(&:flush)
+          [a, b]
+        end
+
+        # A frame of the second video where the model's number is not 0, else of the first.
+        def either(a, b)
+          out = a.fork
+          outs = out.names.map { out.name! }
+          out.node!("either", [*a.names, *b.names, "n"], outs)
+          out.names = outs
+          out
+        end
+
+        def concat(fs, _o)
+          a, b = two(fs)
+          a.syncs << ["concat"]
+          either(a, b)
+        end
+
+        # Frames `first` to `last` are the frame `replace` of the second input.
+        def freezeframes(fs, o)
+          first, last, replace = %w[first last replace].map { |k| int(o, k, 0, 0, 2**31 - 1) }
+          raise Error, "two inputs" if fs.size != 2
+
+          if fs[0].sources != fs[1].sources
+            a, b = two(fs)
+            a.syncs << ["freeze", first, last, replace]
+            return either(a, b)
+          end
+          fs.each(&:flush)
+          a, b = fs
+          if [a.fmt, a.w, a.h, a.names, a.full, a.matrix] != [b.fmt, b.w, b.h, b.names, b.full, b.matrix]
+            raise Error, "its inputs must be the same video (split), with no filter between"
+          end
+          out = a.fork
+          out.reorder("freeze", first, last, replace)
+          out
+        end
+
+        def lagfun(f, o)
+          decay = f32(float(o, "decay", 0.95, 0, 1))
+          bits = int(o, "planes", 15, 0, 15)
+          ages = TimeOps.lagfun_table(decay)[0].size
+          raise Error, "decay=#{decay}: more than 4096 ages of a pixel to tell apart" if ages > 4096
+
+          f.sub.size.times do |p|
+            next unless (bits >> p) & 1 == 1
+
+            states = (1 + (ages > 1 ? 1 : 0) + (ages > 256 ? 1 : 0)).times.map { f.state(f.size(p)) }
+            f.flush
+            out = f.name!
+            f.node!("lagfun", [f.names[p], *states.map(&:first)], [out, *states.map(&:last)], decay: decay)
+            f.names[p] = out
+          end
+          f
+        end
+
+        def decimate(f, o)
+          cycle = int(o, "cycle", 5, 2, 25)
+          bx, by = %w[blockx blocky].map { |k| int(o, k, 32, 4, 512) }
+          raise Error, "blockx and blocky must be powers of two" if bx & (bx - 1) != 0 || by & (by - 1) != 0
+          if T.switch(o.fetch("ppsrc", "0")) || T.switch(o.fetch("mixed", "0"))
+            raise Error, "ppsrc, or mixed (frames that are not at equal times)"
+          end
+          raise Error, "the times of the frames are not known here" unless f.timing
+
+          sw, sh = f.sub[[1, f.sub.size - 1].min] # of the chroma, not of an alpha plane
+          dup = float_text(float(o, "dupthresh", 1.1, 0, 100).to_f)
+          sc = float_text(float(o, "scthresh", 15, 0, 100).to_f)
+          by_content(f, "decimate", cycle, dup, sc, bx, by, T.switch(o.fetch("chroma", "1")) ? 1 : 0, sw, sh)
+        end
+
         # --- frames kept by what is in them: the runner chooses them
 
         # The operation is done on the frames as they come in: the filters before it must not have changed them.
@@ -725,6 +993,15 @@ module UopGen
       filter("interleave", ALL, ["nb_inputs/n"]) { |fs, o| Time_.interleave(fs, o) }
       filter("streamselect", ALL, %w[inputs map]) { |fs, o| Time_.streamselect(fs, o) }
       one_of.("mpdecimate", [*P4, "yuva420p", "yuva422p", "yuva444p", "gbrp"], %w[max keep hi lo frac])
+      one_of.("fps", ALL, %w[fps start_time round eof_action])
+      one_of.("framerate", %w[yuv420p yuv422p yuv440p yuv444p], %w[fps interp_start interp_end scene flags])
+      one_of.("minterpolate", ["gray", *P4, "yuva420p", "yuva422p", "yuva444p"], %w[fps mi_mode scd scd_threshold])
+      one_of.("fieldhint", ["gray", *P4, "rgb24", "bgr24", "gbrp", "gbrap", "yuva420p", "yuva422p", "yuva444p"], %w[hint mode])
+      one_of.("lagfun", PLANAR, %w[decay planes])
+      one_of.("decimate", ["gray", *P4, "yuva420p", "yuva422p", "yuva444p"],
+              %w[cycle dupthresh scthresh blockx blocky ppsrc chroma mixed])
+      filter("concat", ALL, %w[n v a unsafe]) { |fs, o| Time_.concat(fs, o) }
+      filter("freezeframes", ALL, %w[first last replace]) { |fs, o| Time_.freezeframes(fs, o) }
       one_of.("thumbnail", [*ALL.reject { |f| f == "gray" }, *RGBA.keys, "yuva420p", "yuva422p", "yuva444p"], ["n"])
     end
   end

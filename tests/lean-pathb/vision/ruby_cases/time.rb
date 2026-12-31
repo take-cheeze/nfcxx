@@ -26,3 +26,16 @@ CASES.concat([
   cmd("64x48", "gray", "random"), cmd("64x48", "gray", "setpts=N/FRAME_RATE/TB"), cmd("64x48", "gray", "tpad=stop=-1"),
   cmd("64x48", "gray", "select='n'"), cmd("64x48", "gray", "fade=st=1"), cmd("64x48", "gray", "trim=start=1")
 ])
+%w[yuv420p yuv444p].each do |fmt|
+  ["fps=50", "fps=ntsc:round=down", "framerate=fps=50", "framerate=60:flags=0", "framerate=fps=100:scene=0:flags=0",
+   "minterpolate=fps=50:mi_mode=blend", "minterpolate=fps=60:mi_mode=dup", "minterpolate=fps=40:mi_mode=blend:scd=none",
+   "lagfun", "lagfun=decay=1", "lagfun=decay=0.999:planes=1", "lagfun=decay=0", "decimate", "decimate=cycle=3:blockx=16",
+   "fieldhint=hint=#{__dir__}/hints.txt:mode=pattern"].each { |g| CASES << cmd("64x48", fmt, g) }
+end
+CASES.concat([
+  cmd("64x48", "gray", "split[a][b];[a][b]freezeframes=first=2:last=5:replace=0", "-filter_complex"),
+  "ffmpeg -s 64x48 -pix_fmt gray -i a.yuv -s 64x48 -pix_fmt gray -i b.yuv -filter_complex \"concat\" out.yuv",
+  "ffmpeg -s 64x48 -pix_fmt yuv420p -i a.yuv -s 64x48 -pix_fmt yuv420p -i b.yuv -filter_complex \"freezeframes=1:3:2\" out.yuv",
+  cmd("64x48", "gray", "split[a][b];[a][b]concat", "-filter_complex"), cmd("64x48", "gray", "fps=1/0"),
+  cmd("64x48", "yuv420p", "framerate=fps=1000"), cmd("64x48", "gray", "lagfun=decay=0.9999999")
+])
