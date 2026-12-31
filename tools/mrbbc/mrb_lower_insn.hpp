@@ -4187,7 +4187,7 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
           }, [&](const std::string &slot) {
             // VEC_LOOPS: the block's first iterations as chunks in this frame (mrb_lower_vec.hpp)
             if (!unboxed.empty()) return;
-            for (const VecLoop &vl : vec_block_loops(sh, irep, site, x[0])) {
+            for (const VecLoop &vl : vec_block_loops(sh, irep, site, x[0], kind == Kind::Block)) {
               std::map<std::uint32_t, std::string> flags;  // (unboxed Float locals)
               for (std::uint32_t r : vl.reads) {
                 if (const auto f = flt_local.find(r); f != flt_local.end()) flags[r] = f->second.flag;

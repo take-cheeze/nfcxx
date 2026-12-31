@@ -3995,6 +3995,17 @@ and starts at the second. A start that is no small Integer (a Float, a String) f
 guard. `a.inject(0) { |t, x| t + x }` and the dot product over a Range, 4,096 items, 20,000 times: 2.77 s to 0.07 s
 (0.14 s without AVX2).
 
+**A block in a block** (`rows.times { n.times { |i| c[i] = a[i] + b[i] } }`, `reps.times { a.each { |x| s += x } }`).
+The creator of the inner block is the outer block, and `a`, `b`, `c`, `s` are locals of the frame that one was made
+in: the inner block's `GETUPVAR` and `SETUPVAR` of level 1. Where the creator is a block they are registers of the
+loop like the others, numbered after them, whose place is the creator's `%3` (the frame its own `GETUPVAR` of level 0
+reads) at the local's offset: the guard reads the Arrays from there each time the inner loop is entered, so a local
+the outer block gave another value is seen, and a sum is a reduction that is read from and stored to that frame.
+Level 2 and further (a block three deep reading the method's locals, which the lowered code finds through
+`mrbbc_upframe`) stays the iterator's. `vec_loops_blocks.rb` has these with a local that changes between the loops, a
+frame a lambda keeps and blocks three deep.
+A store loop and a sum, each in a `times` block, 4,096 items, 20,000 times: 1.4 s to 0.09 s.
+
 Not done:
 
 - Float items (a flat buffer of doubles, in place of the word 8 and `fd`), a shift by more than a constant, `%`,
@@ -4005,7 +4016,7 @@ Not done:
   `a[i * 2]`), and a loop that starts where an index is below 0 (`a[i - 1]` from `i = 0`: the chunks are tried once,
   where the loop is entered).
 - `select`, `count`, `each_with_object`, an `inject` that is no sum and a `sum` from a value, `downto` and `step`, a block with a
-  condition, `break` or `next`, a block in a block that reads a local two frames out (`GETUPVAR` of level 1), and
+  condition, `break` or `next`, a block three deep that reads a local three frames out (`GETUPVAR` of level 2), and
   `until`.
 
 #### Float block results and Float readers
