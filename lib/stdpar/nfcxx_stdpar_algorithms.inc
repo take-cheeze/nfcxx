@@ -242,6 +242,181 @@ It max_element(NFCXX_PAR_UNSEQ p, It first, It last) {
   return std::max_element(p, first, last, less<>());
 }
 
+template <class It, class C>
+pair<It, It> minmax_element(NFCXX_PAR_UNSEQ , It first, It last, C comp) {
+  if constexpr (nfcxx_stdpar::random_access<It>) {
+    const size_t n = static_cast<size_t>(last - first);
+    if (n == 0) return {last, last};
+    const size_t lo = nfcxx_stdpar::reduce_indices(n, size_t(0), nfcxx_stdpar::index_get{}, nfcxx_stdpar::extreme_op<It, C, false>{first, comp});
+    const size_t hi = nfcxx_stdpar::reduce_indices(n, size_t(0), nfcxx_stdpar::index_get{}, nfcxx_stdpar::extreme_last_op<It, C, true>{first, comp});
+    return {first + lo, first + hi};
+  } else {
+    return std::minmax_element(first, last, comp);
+  }
+}
+template <class It>
+pair<It, It> minmax_element(NFCXX_PAR_UNSEQ p, It first, It last) {
+  return std::minmax_element(p, first, last, less<>());
+}
+template <class It, class P>
+It adjacent_find(NFCXX_PAR_UNSEQ , It first, It last, P pred) {
+  if constexpr (nfcxx_stdpar::random_access<It>) {
+    const size_t n = static_cast<size_t>(last - first);
+    if (n < 2) return last;
+    return first + nfcxx_stdpar::reduce_indices(n - 1, n, nfcxx_stdpar::adjacent_get<It, P>{first, pred, n}, nfcxx_stdpar::least{});
+  } else {
+    return std::adjacent_find(first, last, pred);
+  }
+}
+template <class It>
+It adjacent_find(NFCXX_PAR_UNSEQ p, It first, It last) {
+  return std::adjacent_find(p, first, last, equal_to<>());
+}
+template <class It1, class It2, class P>
+pair<It1, It2> mismatch(NFCXX_PAR_UNSEQ p, It1 first, It1 last, It2 second, It2 last2, P pred) {
+  if constexpr (nfcxx_stdpar::random_access<It1> && nfcxx_stdpar::random_access<It2>) {
+    const auto n = std::min<ptrdiff_t>(last - first, last2 - second);
+    return std::mismatch(p, first, first + n, second, pred);
+  } else {
+    return std::mismatch(first, last, second, last2, pred);
+  }
+}
+template <class It1, class It2>
+pair<It1, It2> mismatch(NFCXX_PAR_UNSEQ p, It1 first, It1 last, It2 second, It2 last2) {
+  return std::mismatch(p, first, last, second, last2, equal_to<>());
+}
+template <class It1, class It2, class P>
+bool equal(NFCXX_PAR_UNSEQ p, It1 first, It1 last, It2 second, It2 last2, P pred) {
+  if constexpr (nfcxx_stdpar::random_access<It1> && nfcxx_stdpar::random_access<It2>)
+    return last - first == last2 - second && std::mismatch(p, first, last, second, pred).first == last;
+  else
+    return std::equal(first, last, second, last2, pred);
+}
+template <class It1, class It2>
+bool equal(NFCXX_PAR_UNSEQ p, It1 first, It1 last, It2 second, It2 last2) {
+  return std::equal(p, first, last, second, last2, equal_to<>());
+}
+template <class It1, class It2, class C>
+bool lexicographical_compare(NFCXX_PAR_UNSEQ , It1 first, It1 last, It2 second, It2 last2, C comp) {
+  if constexpr (nfcxx_stdpar::random_access<It1> && nfcxx_stdpar::random_access<It2>) {
+    const size_t n1 = static_cast<size_t>(last - first), n2 = static_cast<size_t>(last2 - second), n = n1 < n2 ? n1 : n2;
+    // where the two differ: neither element is before the other one until there
+    const size_t at = nfcxx_stdpar::reduce_indices(n, n, nfcxx_stdpar::differ_get<It1, It2, nfcxx_stdpar::neither<C>>{first, second, {comp}, n}, nfcxx_stdpar::least{});
+    return at == n ? n1 < n2 : static_cast<bool>(comp(first[at], second[at]));
+  } else {
+    return std::lexicographical_compare(first, last, second, last2, comp);
+  }
+}
+template <class It1, class It2>
+bool lexicographical_compare(NFCXX_PAR_UNSEQ p, It1 first, It1 last, It2 second, It2 last2) {
+  return std::lexicographical_compare(p, first, last, second, last2, less<>());
+}
+template <class It, class P>
+bool is_partitioned(NFCXX_PAR_UNSEQ p, It first, It last, P pred) {
+  return std::find_if(p, std::find_if_not(p, first, last, pred), last, pred) == last;
+}
+
+// ---- the elements that are kept: two launches over pieces of the range ----
+template <class It, class Out, class P>
+Out copy_if(NFCXX_PAR_UNSEQ , It first, It last, Out out, P pred) {
+  if constexpr (nfcxx_stdpar::random_access<It> && nfcxx_stdpar::random_access<Out>)
+    return out + nfcxx_stdpar::compact_indices<It, Out, Out, nfcxx_stdpar::keep_if<It, P>, false>(first, out, out, static_cast<size_t>(last - first), {first, pred});
+  else
+    return std::copy_if(first, last, out, pred);
+}
+template <class It, class Out, class P>
+Out remove_copy_if(NFCXX_PAR_UNSEQ , It first, It last, Out out, P pred) {
+  if constexpr (nfcxx_stdpar::random_access<It> && nfcxx_stdpar::random_access<Out>)
+    return out + nfcxx_stdpar::compact_indices<It, Out, Out, nfcxx_stdpar::keep_if_not<It, P>, false>(first, out, out, static_cast<size_t>(last - first), {first, pred});
+  else
+    return std::remove_copy_if(first, last, out, pred);
+}
+template <class It, class Out, class T>
+Out remove_copy(NFCXX_PAR_UNSEQ p, It first, It last, Out out, const T &value) {
+  return std::remove_copy_if(p, first, last, out, nfcxx_stdpar::equals<T>{value});
+}
+template <class It, class Out, class P>
+Out unique_copy(NFCXX_PAR_UNSEQ , It first, It last, Out out, P pred) {
+  if constexpr (nfcxx_stdpar::random_access<It> && nfcxx_stdpar::random_access<Out>)
+    return out + nfcxx_stdpar::compact_indices<It, Out, Out, nfcxx_stdpar::keep_first_of_run<It, P>, false>(first, out, out, static_cast<size_t>(last - first), {first, pred});
+  else
+    return std::unique_copy(first, last, out, pred);
+}
+template <class It, class Out>
+Out unique_copy(NFCXX_PAR_UNSEQ p, It first, It last, Out out) {
+  return std::unique_copy(p, first, last, out, equal_to<>());
+}
+template <class It, class Out1, class Out2, class P>
+pair<Out1, Out2> partition_copy(NFCXX_PAR_UNSEQ , It first, It last, Out1 yes, Out2 no, P pred) {
+  if constexpr (nfcxx_stdpar::random_access<It> && nfcxx_stdpar::random_access<Out1> && nfcxx_stdpar::random_access<Out2>) {
+    const size_t n = static_cast<size_t>(last - first);
+    const size_t kept = nfcxx_stdpar::compact_indices<It, Out1, Out2, nfcxx_stdpar::keep_if<It, P>, true>(first, yes, no, n, {first, pred});
+    return {yes + kept, no + (n - kept)};
+  } else {
+    return std::partition_copy(first, last, yes, no, pred);
+  }
+}
+template <class It, class P>
+It remove_if(NFCXX_PAR_UNSEQ , It first, It last, P pred) {
+  if constexpr (nfcxx_stdpar::random_access<It> && is_trivially_copyable_v<typename iterator_traits<It>::value_type>) {
+    const size_t n = static_cast<size_t>(last - first);
+    if (n < 4096) return std::remove_if(first, last, pred);
+    return first + nfcxx_stdpar::compact_in_place<It, nfcxx_stdpar::keep_if_not<It, P>, false>(first, n, {first, pred});
+  } else {
+    return std::remove_if(first, last, pred);
+  }
+}
+template <class It, class T>
+It remove(NFCXX_PAR_UNSEQ p, It first, It last, const T &value) {
+  return std::remove_if(p, first, last, nfcxx_stdpar::equals<T>{value});
+}
+template <class It, class P>
+It unique(NFCXX_PAR_UNSEQ , It first, It last, P pred) {
+  if constexpr (nfcxx_stdpar::random_access<It> && is_trivially_copyable_v<typename iterator_traits<It>::value_type>) {
+    const size_t n = static_cast<size_t>(last - first);
+    if (n < 4096) return std::unique(first, last, pred);
+    return first + nfcxx_stdpar::compact_in_place<It, nfcxx_stdpar::keep_first_of_run<It, P>, false>(first, n, {first, pred});
+  } else {
+    return std::unique(first, last, pred);
+  }
+}
+template <class It>
+It unique(NFCXX_PAR_UNSEQ p, It first, It last) {
+  return std::unique(p, first, last, equal_to<>());
+}
+template <class It, class P>
+It stable_partition(NFCXX_PAR_UNSEQ , It first, It last, P pred) {
+  if constexpr (nfcxx_stdpar::random_access<It> && is_trivially_copyable_v<typename iterator_traits<It>::value_type>) {
+    const size_t n = static_cast<size_t>(last - first);
+    if (n < 4096) return std::stable_partition(first, last, pred);
+    return first + nfcxx_stdpar::compact_in_place<It, nfcxx_stdpar::keep_if<It, P>, true>(first, n, {first, pred});
+  } else {
+    return std::stable_partition(first, last, pred);
+  }
+}
+template <class It, class P>
+It partition(NFCXX_PAR_UNSEQ p, It first, It last, P pred) {
+  return std::stable_partition(p, first, last, pred);
+}
+
+// ---- two sorted ranges into one ----
+template <class It1, class It2, class Out, class C>
+Out merge(NFCXX_PAR_UNSEQ , It1 first, It1 last, It2 second, It2 last2, Out out, C comp) {
+  if constexpr (nfcxx_stdpar::random_access<It1> && nfcxx_stdpar::random_access<It2> && nfcxx_stdpar::random_access<Out>) {
+    const size_t na = static_cast<size_t>(last - first), nb = static_cast<size_t>(last2 - second), n = na + nb;
+    if (n == 0) return out;
+    const size_t tasks = nfcxx_stdpar::task_count(n, 2048);
+    nfcxx_stdpar::launch_tasks(nfcxx_stdpar::merge_body<It1, It2, Out, C>{first, second, out, comp, na, nb, (n + tasks - 1) / tasks}, tasks);
+    return out + n;
+  } else {
+    return std::merge(first, last, second, last2, out, comp);
+  }
+}
+template <class It1, class It2, class Out>
+Out merge(NFCXX_PAR_UNSEQ p, It1 first, It1 last, It2 second, It2 last2, Out out) {
+  return std::merge(p, first, last, second, last2, out, less<>());
+}
+
 // ---- loops ----
 template <class It, class P, class T>
 void replace_if(NFCXX_PAR_UNSEQ , It first, It last, P pred, const T &value) {
@@ -322,6 +497,36 @@ Out adjacent_difference(NFCXX_PAR_UNSEQ p, It first, It last, Out out) {
   return std::adjacent_difference(p, first, last, out, minus<>());
 }
 
+// (memory without objects yet: for a type that a copy of its bytes makes, the same loops)
+template <class It, class T>
+void uninitialized_fill(NFCXX_PAR_UNSEQ p, It first, It last, const T &value) {
+  if constexpr (nfcxx_stdpar::random_access<It> && is_trivially_copyable_v<typename iterator_traits<It>::value_type>)
+    std::fill(p, first, last, value);
+  else
+    std::uninitialized_fill(first, last, value);
+}
+template <class It, class Size, class T>
+It uninitialized_fill_n(NFCXX_PAR_UNSEQ p, It first, Size n, const T &value) {
+  if constexpr (nfcxx_stdpar::random_access<It> && is_trivially_copyable_v<typename iterator_traits<It>::value_type>)
+    return std::fill_n(p, first, n, value);
+  else
+    return std::uninitialized_fill_n(first, n, value);
+}
+template <class It, class Out>
+Out uninitialized_copy(NFCXX_PAR_UNSEQ p, It first, It last, Out out) {
+  if constexpr (nfcxx_stdpar::random_access<It> && nfcxx_stdpar::random_access<Out> && is_trivially_copyable_v<typename iterator_traits<Out>::value_type>)
+    return std::copy(p, first, last, out);
+  else
+    return std::uninitialized_copy(first, last, out);
+}
+template <class It, class Size, class Out>
+Out uninitialized_copy_n(NFCXX_PAR_UNSEQ p, It first, Size n, Out out) {
+  if constexpr (nfcxx_stdpar::random_access<It> && nfcxx_stdpar::random_access<Out> && is_trivially_copyable_v<typename iterator_traits<Out>::value_type>)
+    return std::copy_n(p, first, n, out);
+  else
+    return std::uninitialized_copy_n(first, n, out);
+}
+
 // ---- scans: two launches over pieces of the range ----
 template <class It, class Out, class Op, class U, class T>
 Out transform_inclusive_scan(NFCXX_PAR_UNSEQ , It first, It last, Out out, Op op, U unary, T init) {
@@ -387,6 +592,23 @@ void sort(NFCXX_PAR_UNSEQ p, It first, It last, C comp) {
 }
 template <class It>
 void sort(NFCXX_PAR_UNSEQ p, It first, It last) {
+  std::stable_sort(p, first, last, less<>());
+}
+// (the whole range sorted is what these two ask for, and more)
+template <class It, class C>
+void nth_element(NFCXX_PAR_UNSEQ p, It first, It, It last, C comp) {
+  std::stable_sort(p, first, last, comp);
+}
+template <class It>
+void nth_element(NFCXX_PAR_UNSEQ p, It first, It, It last) {
+  std::stable_sort(p, first, last, less<>());
+}
+template <class It, class C>
+void partial_sort(NFCXX_PAR_UNSEQ p, It first, It, It last, C comp) {
+  std::stable_sort(p, first, last, comp);
+}
+template <class It>
+void partial_sort(NFCXX_PAR_UNSEQ p, It first, It, It last) {
   std::stable_sort(p, first, last, less<>());
 }
 

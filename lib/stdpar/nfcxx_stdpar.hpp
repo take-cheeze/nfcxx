@@ -14,6 +14,7 @@
 #include <execution>
 #include <functional>
 #include <iterator>
+#include <memory>
 #include <new>
 #include <numeric>
 #include <type_traits>
@@ -592,9 +593,25 @@ template <class It, class C, bool Max> struct extreme_op {
     return ab ? a : ba ? b : a < b ? a : b;
   }
 };
+// (Last: of equal ones the last, as minmax_element gives its largest)
+template <class It, class C, bool Max> struct extreme_last_op {
+  mutable It first; mutable C comp;
+  std::size_t operator()(std::size_t a, std::size_t b) const {
+    const bool ab = Max ? comp(first[b], first[a]) : comp(first[a], first[b]), ba = Max ? comp(first[a], first[b]) : comp(first[b], first[a]);
+    return ab ? a : ba ? b : a > b ? a : b;
+  }
+};
+template <class It, class P> struct adjacent_get {   // where element i and the next one are a pair
+  mutable It first; mutable P pred; std::size_t none;
+  std::size_t operator()(std::size_t i) const { return pred(first[i], first[i + 1]) ? i : none; }
+};
 template <class T> struct equals {
   T value;
   template <class X> bool operator()(const X &x) const { return x == value; }
+};
+template <class C> struct neither {   // neither is before the other
+  mutable C comp;
+  template <class X, class Y> bool operator()(const X &x, const Y &y) const { return !comp(x, y) && !comp(y, x); }
 };
 template <class P> struct negate {
   mutable P pred;
@@ -694,6 +711,118 @@ Out scan_indices(It first, Out out, std::size_t n, T init, Op op, U u, bool incl
   return out + n;
 }
 
+template <class T, class It> struct copy_back_body {
+  T *t; mutable It a;
+  void operator()(std::size_t i) const { a[i] = t[i]; }
+};
+// The elements that are kept, in their order, in two launches: each piece's count, then (after the host has added the counts
+// before each piece into at[]) each piece's elements to their places. Those that are not kept go to `rest`, where Rest is set.
+template <class It, class P> struct keep_if {
+  mutable It first; mutable P pred;
+  bool operator()(std::size_t i) const { return pred(first[i]) ? true : false; }
+};
+template <class It, class P> struct keep_if_not {
+  mutable It first; mutable P pred;
+  bool operator()(std::size_t i) const { return pred(first[i]) ? false : true; }
+};
+template <class It, class P> struct keep_first_of_run {   // not equal to the element before
+  mutable It first; mutable P pred;
+  bool operator()(std::size_t i) const { return i == 0 || !pred(first[i - 1], first[i]); }
+};
+template <class It, class Out, class Out2, class Keep, bool Rest> struct compact_body {
+  mutable It first; mutable Out out; mutable Out2 rest; mutable Keep keep; std::size_t *at;
+  std::size_t n, len;
+  bool count;
+  void operator()(std::size_t k) const {
+    const std::size_t begin = k * len, end = begin + len < n ? begin + len : n;
+    if (begin >= n) return;
+    if (count) {
+      std::size_t c = 0;
+      for (std::size_t i = begin; i < end; i++) c += keep(i) ? 1 : 0;
+      at[k] = c;
+    } else {
+      std::size_t o = at[k], r = begin - o;
+      for (std::size_t i = begin; i < end; i++) {
+        if (keep(i)) out[o++] = first[i];
+        else if (Rest) rest[r++] = first[i];
+      }
+    }
+  }
+};
+// how many are kept
+template <class It, class Out, class Out2, class Keep, bool Rest>
+std::size_t compact_indices(It first, Out out, Out2 rest, std::size_t n, Keep keep) {
+  if (n == 0) return 0;
+  const std::size_t tasks = task_count(n, 2048), len = (n + tasks - 1) / tasks;
+  std::size_t *at = static_cast<std::size_t *>(scratch(tasks * sizeof(std::size_t)));
+  compact_body<It, Out, Out2, Keep, Rest> body{first, out, rest, keep, at, n, len, true};
+  launch_tasks(body, tasks);
+  std::size_t total = 0;
+#ifndef __NFCXX_STDPAR_DEVICE__
+  for (std::size_t k = 0; k < tasks && k * len < n; k++) {
+    const std::size_t c = at[k];
+    at[k] = total;
+    total += c;
+  }
+#endif
+  body.count = false;
+  launch_tasks(body, tasks);
+  return total;
+}
+// the same in place, through a second array: the kept ones first, then (Rest) the others
+template <class It, class Keep, bool Rest> std::size_t compact_in_place(It first, std::size_t n, Keep keep) {
+  using T = typename std::iterator_traits<It>::value_type;
+  const std::align_val_t al{alignof(T) > 64 ? alignof(T) : 64};
+  T *t = static_cast<T *>(::operator new(n * sizeof(T), al));
+  // (the others follow the kept ones: their place is known once the kept ones are counted, so they go to the same array's
+  // end part through a pointer that the second launch gets)
+  const std::size_t tasks = task_count(n, 2048), len = (n + tasks - 1) / tasks;
+  std::size_t *at = static_cast<std::size_t *>(scratch(tasks * sizeof(std::size_t)));
+  compact_body<It, T *, T *, Keep, Rest> body{first, t, t, keep, at, n, len, true};
+  launch_tasks(body, tasks);
+  std::size_t total = 0;
+#ifndef __NFCXX_STDPAR_DEVICE__
+  for (std::size_t k = 0; k < tasks && k * len < n; k++) {
+    const std::size_t c = at[k];
+    at[k] = total;
+    total += c;
+  }
+#endif
+  body.count = false;
+  body.rest = t + total;
+  launch_tasks(body, tasks);
+  launch(copy_back_body<T, It>{t, first}, Rest ? n : total);
+  ::operator delete(t, al);
+  return total;
+}
+
+// Two sorted ranges into one, cut into tasks as a sort's merges are.
+template <class A, class B, class C> inline std::size_t merge_cut2(A &a, std::size_t na, B &b, std::size_t nb, std::size_t k, C &comp) {
+  std::size_t lo = k > nb ? k - nb : 0, hi = k < na ? k : na;
+  while (lo < hi) {
+    const std::size_t i = lo + (hi - lo) / 2, j = k - i;
+    if (!comp(b[j - 1], a[i])) lo = i + 1;
+    else hi = i;
+  }
+  return lo;
+}
+template <class It1, class It2, class Out, class C> struct merge_body {
+  mutable It1 a; mutable It2 b; mutable Out out; mutable C comp;
+  std::size_t na, nb, len;
+  void operator()(std::size_t k) const {
+    const std::size_t n = na + nb, begin = k * len, end = begin + len < n ? begin + len : n;
+    if (begin >= n) return;
+    std::size_t i = merge_cut2(a, na, b, nb, begin, comp), j = begin - i, o = begin;
+    const std::size_t ie = merge_cut2(a, na, b, nb, end, comp), je = end - ie;
+    while (i < ie && j < je) {
+      if (comp(b[j], a[i])) out[o++] = b[j++];
+      else out[o++] = a[i++];
+    }
+    while (i < ie) out[o++] = a[i++];
+    while (j < je) out[o++] = b[j++];
+  }
+};
+
 // A stable sort: each piece is sorted by merging (runs of 16 by insertion first), then the pieces are merged pair by pair, each
 // merge cut into as many tasks as there are pieces: a task finds by bisection where its part of the output begins in both runs.
 template <class A, class B, class C>
@@ -755,10 +884,6 @@ template <class It, class T, class C> struct sort_body {
       merge_into(tmp, s + i0, s + i1, m + (k0 - i0), m + (k1 - i1), a, begin, comp);
     }
   }
-};
-template <class T, class It> struct copy_back_body {
-  T *t; mutable It a;
-  void operator()(std::size_t i) const { a[i] = t[i]; }
 };
 template <class It, class C> void sort_indices(It first, std::size_t n, C comp) {
   using T = typename std::iterator_traits<It>::value_type;

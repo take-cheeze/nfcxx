@@ -20,6 +20,7 @@
 #include <signal.h>
 #include <sys/file.h>
 #include <sys/mman.h>
+#include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
@@ -1432,6 +1433,21 @@ ssize_t recv(int fd, void *p, size_t n, int flags) { NFC_NEXT(recv); mirror_touc
 ssize_t send(int fd, const void *p, size_t n, int flags) { NFC_NEXT(send); mirror_touch(p, n, false); return next(fd, p, n, flags); }
 size_t fread(void *p, size_t size, size_t count, FILE *f) { NFC_NEXT(fread); mirror_touch(p, size * count, true); return next(p, size, count, f); }
 size_t fwrite(const void *p, size_t size, size_t count, FILE *f) { NFC_NEXT(fwrite); mirror_touch(p, size * count, false); return next(p, size, count, f); }
+size_t fread_unlocked(void *p, size_t size, size_t count, FILE *f) { NFC_NEXT(fread_unlocked); mirror_touch(p, size * count, true); return next(p, size, count, f); }
+size_t fwrite_unlocked(const void *p, size_t size, size_t count, FILE *f) { NFC_NEXT(fwrite_unlocked); mirror_touch(p, size * count, false); return next(p, size, count, f); }
+ssize_t preadv(int fd, const struct iovec *v, int count, off_t at) { NFC_NEXT(preadv); mirror_touch_all(v, count, true); return next(fd, v, count, at); }
+ssize_t pwritev(int fd, const struct iovec *v, int count, off_t at) { NFC_NEXT(pwritev); mirror_touch_all(v, count, false); return next(fd, v, count, at); }
+ssize_t preadv64(int fd, const struct iovec *v, int count, off64_t at) { NFC_NEXT(preadv64); mirror_touch_all(v, count, true); return next(fd, v, count, at); }
+ssize_t pwritev64(int fd, const struct iovec *v, int count, off64_t at) { NFC_NEXT(pwritev64); mirror_touch_all(v, count, false); return next(fd, v, count, at); }
+ssize_t recvfrom(int fd, void *p, size_t n, int flags, struct sockaddr *from, socklen_t *len) {
+  NFC_NEXT(recvfrom); mirror_touch(p, n, true); return next(fd, p, n, flags, from, len);
+}
+ssize_t sendto(int fd, const void *p, size_t n, int flags, const struct sockaddr *to, socklen_t len) {
+  NFC_NEXT(sendto); mirror_touch(p, n, false); return next(fd, p, n, flags, to, len);
+}
+ssize_t recvmsg(int fd, struct msghdr *m, int flags) { NFC_NEXT(recvmsg); if (m) mirror_touch_all(m->msg_iov, static_cast<int>(m->msg_iovlen), true); return next(fd, m, flags); }
+ssize_t sendmsg(int fd, const struct msghdr *m, int flags) { NFC_NEXT(sendmsg); if (m) mirror_touch_all(m->msg_iov, static_cast<int>(m->msg_iovlen), false); return next(fd, m, flags); }
+ssize_t getrandom(void *p, size_t n, unsigned flags) { NFC_NEXT(getrandom); mirror_touch(p, n, true); return next(p, n, flags); }
 #undef NFC_NEXT
 // (what a program built with _FORTIFY_SOURCE calls for the ones that fill memory)
 ssize_t __read_chk(int fd, void *p, size_t n, size_t room) { if (n > room) std::abort(); return read(fd, p, n); }

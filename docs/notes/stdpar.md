@@ -27,22 +27,30 @@ std::for_each(std::execution::par_unseq, v.begin(), v.end(), [a](double &x) { x 
 Algorithms:
 
 - Loops: `for_each`, `for_each_n`, `transform` (both forms), `fill`, `fill_n`, `copy`, `copy_n`, `replace`, `replace_if`,
-  `replace_copy`, `replace_copy_if`, `swap_ranges`, `reverse`, `reverse_copy`, `adjacent_difference`.
+  `replace_copy`, `replace_copy_if`, `swap_ranges`, `reverse`, `reverse_copy`, `adjacent_difference`, and for trivially copyable
+  types `uninitialized_fill`, `uninitialized_fill_n`, `uninitialized_copy`, `uninitialized_copy_n`.
 - Reductions: `reduce`, `transform_reduce`, and those that are one over the indices: `count`, `count_if`, `find`, `find_if`,
-  `find_if_not`, `all_of`, `any_of`, `none_of`, `mismatch`, `equal` (the forms with one end), `is_sorted`, `is_sorted_until`,
-  `min_element`, `max_element`. A search has no early end: the predicate is called for every element.
+  `find_if_not`, `all_of`, `any_of`, `none_of`, `mismatch`, `equal`, `lexicographical_compare`, `adjacent_find`, `is_sorted`,
+  `is_sorted_until`, `is_partitioned`, `min_element`, `max_element`, `minmax_element`. A search has no early end: the predicate
+  is called for every element.
+- The elements that are kept: `copy_if`, `remove_copy`, `remove_copy_if`, `unique_copy`, `partition_copy`, and in place (of
+  trivially copyable elements from 4096 on, through a second array) `remove`, `remove_if`, `unique`, `stable_partition`,
+  `partition`. Two launches over pieces of the range (`compact_indices`): each piece's count, then, after the host has added
+  the counts before each piece, each piece's elements to their places. The predicate is called twice for an element.
+- `merge`: cut into tasks as a sort's merges are.
 - Scans: `inclusive_scan`, `exclusive_scan`, `transform_inclusive_scan`, `transform_exclusive_scan`, also in place. Two launches
   over pieces of the range (`scan_indices`): each piece's total, then, after the host has combined the totals before each piece,
   each piece's results. The type is trivially copyable; the operation is associative, and floating-point sums differ from the
   host's in their last bits.
-- Sorts: `sort` and `stable_sort` of trivially copyable elements from 4096 on, both stable (`sort_indices`). Each piece is sorted
+- Sorts: `sort` and `stable_sort` of trivially copyable elements from 4096 on, both stable (`sort_indices`); `nth_element` and
+  `partial_sort` sort the whole range. Each piece is sorted
   by merging, then the pieces are merged pair by pair, every merge cut into as many tasks as there are pieces (a task finds by
   bisection where its part of the output begins in the two runs). It takes a second array of the range's size. 4,000,000 random
   `int`s on this processor (32 threads): 20 ms, the library's `std::sort` 333 ms; on one thread 253 ms. On a DSP behind the
   network the elements' way there and back is most of the time (6.4 s from this PC).
 
-The others that take a policy (`copy_if`, `partition`, `unique`, `generate`, `nth_element`, ...) keep the library's host
-implementation, and so does every algorithm on iterators that are not random access.
+The others that take a policy (`generate`, `search`, `find_first_of`, `rotate`, the set operations, the heap ones, ...) keep
+the library's host implementation, and so does every algorithm on iterators that are not random access.
 
 ## As a build system's compiler
 
@@ -100,8 +108,9 @@ program is linked with. Every object of a program is built for one target.
   memory until the host has its bytes again and they are looked through.
 - A system call on copied memory goes wrong where the program's own read or write would not: the kernel does not come to the
   handler that brings the bytes back. The runtime has the C library's calls that hand memory to the kernel in front of the
-  library's own (`read`, `write`, `pread`, `pwrite`, `readv`, `writev`, `recv`, `send`, `fread`, `fwrite`, which streams end
-  in too) and does there what the fault would have done.
+  library's own (`read`, `write`, `pread`, `pwrite`, `readv`, `writev`, `preadv`, `pwritev`, `recv`, `send`, `recvfrom`,
+  `sendto`, `recvmsg`, `sendmsg`, `getrandom`, `fread`, `fwrite` and their `_unlocked` forms, which streams end in too) and
+  does there what the fault would have done. Any other call that hands such memory to the kernel still fails.
 - The DSP's kernels are built with its vector unit (`-mhvx -mhvx-ieee-fp -fvectorize`; `NFCXX_STDPAR_HVX=0`: without). Its
   compiler vectorizes integer loops by itself. Its cost model never takes a float loop, so the build gives the innermost loops
   that work on floats a hint with a float's 32 lanes (`hint_float_loops` in `scripts/stdpar-build.rb`). The hint also lets the

@@ -8,6 +8,10 @@
 #include <fstream>
 #include <numeric>
 #include <string>
+#include <fcntl.h>
+#include <sys/random.h>
+#include <sys/socket.h>
+#include <sys/uio.h>
 #include <unistd.h>
 #include <vector>
 
@@ -146,6 +150,41 @@ int main(int, char **argv) {
     std::transform(par, z.begin(), z.begin() + n, y.begin(), [](int v) { return v + 1; });   // the device reads what the calls read
     for (size_t i = 0; i < n; i += 997) wrong += y[i] != (int)i * 3 + 1;
     std::remove(path.c_str());
+  }
+
+  // and the calls of sockets, of several buffers at once and for random bytes
+  {
+    const size_t m = 30000, half = m / 2 * sizeof(int);
+    std::vector<int> src(m), dst(m), out(m);
+    int *sp = src.data();
+    std::for_each(par, src.begin(), src.end(), [sp](int &e) { e = (int)(&e - sp) * 7; });   // the device has the newer ones
+    std::fill(par, dst.begin(), dst.end(), -1);
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0) {
+      wrong += sendto(sv[0], src.data(), half, 0, nullptr, 0) != (ssize_t)half;
+      wrong += recvfrom(sv[1], dst.data(), half, MSG_WAITALL, nullptr, nullptr) != (ssize_t)half;
+      struct iovec v = {src.data() + m / 2, half}, r = {dst.data() + m / 2, half};
+      struct msghdr mo = {}, mi = {};
+      mo.msg_iov = &v, mo.msg_iovlen = 1, mi.msg_iov = &r, mi.msg_iovlen = 1;
+      wrong += sendmsg(sv[0], &mo, 0) != (ssize_t)half;
+      wrong += recvmsg(sv[1], &mi, MSG_WAITALL) != (ssize_t)half;
+      close(sv[0]), close(sv[1]);
+    } else {
+      wrong++;
+    }
+    std::transform(par, dst.begin(), dst.end(), out.begin(), [](int v) { return v + 1; });
+    for (size_t i = 0; i < m; i += 499) wrong += out[i] != (int)i * 7 + 1;
+    const std::string path = std::string(argv[0]) + ".vec";
+    const int fd = open(path.c_str(), O_CREAT | O_RDWR | O_TRUNC, 0600);
+    struct iovec two[2] = {{out.data(), half}, {out.data() + m / 2, half}}, back[2] = {{dst.data(), half}, {dst.data() + m / 2, half}};
+    std::fill(par, dst.begin(), dst.end(), -1);
+    wrong += fd < 0 || pwritev(fd, two, 2, 0) != (ssize_t)(2 * half) || preadv(fd, back, 2, 0) != (ssize_t)(2 * half);
+    if (fd >= 0) close(fd);
+    std::remove(path.c_str());
+    wrong += !std::equal(par, dst.begin(), dst.end(), out.begin());
+    std::fill(par, dst.begin(), dst.end(), 5);
+    wrong += getrandom(dst.data(), 256, 0) != 256;
+    wrong += std::count(par, dst.begin() + 64, dst.end(), 5) != (long)(m - 64);
   }
 
   // calls through pointers to the host's code (a virtual function of a host object, a pointer to a function): on the host

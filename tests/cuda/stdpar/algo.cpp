@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <execution>
+#include <memory>
 #include <numeric>
 #include <vector>
 
@@ -218,6 +219,93 @@ int main() {
       for (std::size_t i = 0; i < m; i++) same = same && ra[i].key == rb[i].key && ra[i].at == rb[i].at;
       CHECK(same);
     }
+    // the elements that are kept: copies, and in place
+    {
+      const auto odd = [](int v) { return v % 2 != 0; };
+      std::vector<int> w(n), w2(n), y1(n), n1(n), y2(n), n2(n);
+      auto e1 = std::copy_if(q.begin(), q.end(), w.begin(), odd);
+      auto e2 = std::copy_if(par, q.begin(), q.end(), w2.begin(), odd);
+      CHECK(e1 - w.begin() == e2 - w2.begin() && std::equal(w.begin(), e1, w2.begin()));
+      e1 = std::remove_copy(q.begin(), q.end(), w.begin(), 7);
+      e2 = std::remove_copy(par, q.begin(), q.end(), w2.begin(), 7);
+      CHECK(e1 - w.begin() == e2 - w2.begin() && std::equal(w.begin(), e1, w2.begin()));
+      e1 = std::remove_copy_if(q.begin(), q.end(), w.begin(), odd);
+      e2 = std::remove_copy_if(par, q.begin(), q.end(), w2.begin(), odd);
+      CHECK(e1 - w.begin() == e2 - w2.begin() && std::equal(w.begin(), e1, w2.begin()));
+      std::vector<int> runs(n);
+      for (std::size_t i = 0; i < n; i++) runs[i] = (int)(i / 3 + (i % 5000 == 0));
+      e1 = std::unique_copy(runs.begin(), runs.end(), w.begin());
+      e2 = std::unique_copy(par, runs.begin(), runs.end(), w2.begin());
+      CHECK(e1 - w.begin() == e2 - w2.begin() && std::equal(w.begin(), e1, w2.begin()));
+      auto p1 = std::partition_copy(q.begin(), q.end(), y1.begin(), n1.begin(), odd);
+      auto p2 = std::partition_copy(par, q.begin(), q.end(), y2.begin(), n2.begin(), odd);
+      CHECK(p1.first - y1.begin() == p2.first - y2.begin() && p1.second - n1.begin() == p2.second - n2.begin() &&
+            std::equal(y1.begin(), p1.first, y2.begin()) && std::equal(n1.begin(), p1.second, n2.begin()));
+      w = q, w2 = q;
+      e1 = std::remove_if(w.begin(), w.end(), odd);
+      e2 = std::remove_if(par, w2.begin(), w2.end(), odd);
+      CHECK(e1 - w.begin() == e2 - w2.begin() && std::equal(w.begin(), e1, w2.begin()));
+      w = q, w2 = q;
+      e1 = std::remove(w.begin(), w.end(), 7);
+      e2 = std::remove(par, w2.begin(), w2.end(), 7);
+      CHECK(e1 - w.begin() == e2 - w2.begin() && std::equal(w.begin(), e1, w2.begin()));
+      w = runs, w2 = runs;
+      e1 = std::unique(w.begin(), w.end());
+      e2 = std::unique(par, w2.begin(), w2.end());
+      CHECK(e1 - w.begin() == e2 - w2.begin() && std::equal(w.begin(), e1, w2.begin()));
+      w = q, w2 = q;
+      e1 = std::stable_partition(w.begin(), w.end(), odd);
+      e2 = std::stable_partition(par, w2.begin(), w2.end(), odd);
+      CHECK(e1 - w.begin() == e2 - w2.begin() && w == w2 && std::is_partitioned(par, w2.begin(), w2.end(), odd) && !std::is_partitioned(par, q.begin(), q.end(), odd));
+      w2 = q;
+      e2 = std::partition(par, w2.begin(), w2.end(), odd);
+      CHECK(e1 - w.begin() == e2 - w2.begin() && std::all_of(w2.begin(), e2, odd) && std::none_of(e2, w2.end(), odd));
+
+      // two sorted ranges into one, of unequal lengths, and the order of equal elements
+      std::vector<int> s1(q.begin(), q.begin() + 60001), s2(q.begin() + 60001, q.end()), mg(n), mg2(n);
+      std::sort(s1.begin(), s1.end());
+      std::sort(s2.begin(), s2.end());
+      std::merge(s1.begin(), s1.end(), s2.begin(), s2.end(), mg.begin());
+      CHECK(std::merge(par, s1.begin(), s1.end(), s2.begin(), s2.end(), mg2.begin()) == mg2.end() && mg == mg2);
+      struct Tag { int key, from; };
+      std::vector<Tag> t1(30000), t2(20000), tm(50000), tm2(50000);
+      for (std::size_t i = 0; i < t1.size(); i++) t1[i] = Tag{(int)(i / 40), 1};
+      for (std::size_t i = 0; i < t2.size(); i++) t2[i] = Tag{(int)(i / 25), 2};
+      const auto by_key = [](const Tag &l, const Tag &r) { return l.key < r.key; };
+      std::merge(t1.begin(), t1.end(), t2.begin(), t2.end(), tm.begin(), by_key);
+      std::merge(par, t1.begin(), t1.end(), t2.begin(), t2.end(), tm2.begin(), by_key);
+      bool same = true;
+      for (std::size_t i = 0; i < tm.size(); i++) same = same && tm[i].key == tm2[i].key && tm[i].from == tm2[i].from;
+      CHECK(same);
+
+      // memory without objects yet
+      int *raw = static_cast<int *>(::operator new(n * sizeof(int)));
+      std::uninitialized_fill(par, raw, raw + n, 4);
+      CHECK(raw[0] == 4 && raw[n - 1] == 4 && std::uninitialized_fill_n(par, raw, 100, 6) == raw + 100 && raw[99] == 6 && raw[100] == 4);
+      CHECK(std::uninitialized_copy(par, q.begin(), q.end(), raw) == raw + n && std::equal(q.begin(), q.end(), raw));
+      CHECK(std::uninitialized_copy_n(par, mg.begin(), 1000, raw) == raw + 1000 && raw[999] == mg[999] && raw[1000] == q[1000]);
+      ::operator delete(raw);
+
+      // more searches and comparisons
+      CHECK(std::minmax_element(par, q.begin(), q.end()) == std::minmax_element(q.begin(), q.end()));
+      CHECK(std::adjacent_find(par, runs.begin(), runs.end()) == std::adjacent_find(runs.begin(), runs.end()));
+      CHECK(std::adjacent_find(par, mg.begin(), mg.end(), std::greater<>()) == mg.end());
+      std::vector<int> q2(q);
+      CHECK(std::equal(par, q.begin(), q.end(), q2.begin(), q2.end()) && !std::equal(par, q.begin(), q.end(), q2.begin(), q2.end() - 1));
+      CHECK(std::mismatch(par, q.begin(), q.end(), q2.begin(), q2.end() - 9).first == q.end() - 9);
+      CHECK(!std::lexicographical_compare(par, q.begin(), q.end(), q2.begin(), q2.end()) && std::lexicographical_compare(par, q.begin(), q.end() - 1, q2.begin(), q2.end()));
+      q2[n - 3] += 1;
+      CHECK(std::lexicographical_compare(par, q.begin(), q.end(), q2.begin(), q2.end()) && !std::lexicographical_compare(par, q2.begin(), q2.end(), q.begin(), q.end()));
+      w2 = q;
+      std::nth_element(par, w2.begin(), w2.begin() + n / 2, w2.end());
+      w = q;
+      std::sort(w.begin(), w.end());
+      CHECK(w2[n / 2] == w[n / 2]);
+      w2 = q;
+      std::partial_sort(par, w2.begin(), w2.begin() + 100, w2.end());
+      CHECK(std::equal(w.begin(), w.begin() + 100, w2.begin()));
+    }
+
     std::vector<double> ds(n);
     for (std::size_t i = 0; i < n; i++) ds[i] = std::sqrt((double)q[i]) - 10;
     std::vector<double> dw(ds);
