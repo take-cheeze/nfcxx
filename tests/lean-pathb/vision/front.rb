@@ -344,7 +344,8 @@ COMMANDS.concat(["yuv420p", "yuv444p", "gbrp"].flat_map { |f| ["hflip,negate", "
     "erosion=threshold1=0,dilation", "limiter=30:90:planes=5"].map { |c| [f, c] } })
 COMMANDS.concat([["yuv420p", "negate=components=y"], ["yuv422p", "negate=components=u+v,vflip"], ["gbrp", "negate=components=r,lutrgb=g=val/3:b=17"], ["yuv444p", "lutyuv=u=128:v=128"],
   ["yuv422p", "crop=30:21:7:7,hflip"], ["yuv440p", "crop=33:20,negate"]])
-GRAPHS = [["gray", "[0:v]negate,hflip[a];[a]vflip[out]"], ["gray", "[0]negate"], ["yuv420p", "[a]vflip;[0:v]hflip[a]"]]
+GRAPHS = [["gray", "[0:v]negate,hflip[a];[a]vflip[out]"], ["gray", "[0]negate"], ["yuv420p", "[a]vflip;[0:v]hflip[a]"],
+  ["gray", "[0:v]split[a][b];[b]hflip,nullsink;[a]negate[out]"], ["yuv420p", "split[a][b];[a]nullsink;[b]vflip"]]
 # The operators of vision/filters/near.rb, places.rb and others: formats, filters. SIZE are frames whose planes have no odd size.
 SIZE = [56, 68]
 YUV = ["yuv420p", "yuv422p", "yuv444p", "yuv440p"]
@@ -354,7 +355,10 @@ GREY = ["gray", "gbrp", "yuv420p", "yuv422p"]
 SOURCED = ["64x48", "63x47", "17x9"].flat_map { |s| [["color=c=0x3a9fd1@0.4", ["gray", "yuv420p", "yuv422p", "yuv440p", "yuv444p", "yuva420p", "rgb24", "bgra", "argb", "gbrap"]], ["smptebars", YUV], ["smptehdbars", YUV], ["pal75bars", YUV],
     ["pal100bars", YUV], ["rgbtestsrc", ["rgba", "bgr24", "gbrp"]], ["yuvtestsrc", ["yuv444p"]],
     ["zoneplate=kx=300:ky=17:kxy=5:kx2=9:ky2=-7:k0=13:ku=100:kv=-40:xo=3:yo=-5:precision=12", ["yuv444p"]]].flat_map { |n, fs| fs.map { |f| ["gray", "#{n}#{(n.include?("=") ? ":" : "=")}s=#{s},format=#{f}[out]"] } } } + [2, 3, 6].flat_map { |n| ["rgb24", "abgr", "gbrap"].map { |f| ["gray", "haldclutsrc=#{n},format=#{f}[out]"] } } + ["reference", "skintones"].flat_map { |p| ["64x64", "9x9"].map { |s| ["gray", "colorchart=preset=#{p}:patch_size=#{s}[out]"] } } + [["gray", "colorchart,format=rgb24[out]"], ["gray", "rgbtestsrc=s=30x20:complement=1,format=rgb24[out]"], ["gray", "smptebars,format=yuv420p,negate,hflip[out]"],
-  ["gray", "color=red:s=20x20,format=gray[a];color=blue:s=20x20,format=gray[b];[a][b]hstack[out]"]]
+  ["gray", "color=red:s=20x20,format=gray[a];color=blue:s=20x20,format=gray[b];[a][b]hstack[out]"]] +
+  ["colorspectrum=s=64x48", "colorspectrum=s=63x47:type=white", "colorspectrum=s=17x9:type=all", "colorspectrum=s=5x2:type=2"].map { |n| ["gray", "#{n}[out]"] } +
+  [["gray", "nullsrc=s=40x30,format=gray,geq=lum=X*Y+3[out]"], ["gray", "nullsrc=s=40x30,format=yuv420p,geq=X+Y:128:Y[out]"],
+   ["gray", "nullsrc=s=33x21,format=gbrp,geq=r=X*7:g=Y*11:b=X+Y,negate[out]"]]
 MIXED = [["yuv420p", "color=red@0.5:s=20x20,format=yuva420p[c];[0:v][c]overlay=4:6:shortest=1[out]"], ["yuv420p", "color=navy:s=48x40,format=yuv420p[c];[c][0:v]overlay=W-w:2:shortest=1[out]"],
     ["yuv420p", "smptebars=s=48x40,format=yuv420p[c];[0:v]format=yuv420p[v];[c][v]overlay=10:10:shortest=1[out]"],
     ["yuv420p", "[0:v]format=yuv420p[v];rgbtestsrc=s=48x40,format=rgb24,format=yuv420p[c];[v][c]blend=all_mode=difference:shortest=1[out]"],
@@ -375,7 +379,12 @@ MOVING = [[12,
         "gradients=s=64x48:c0=red:c1=0x00ff0080:c2=blue:n=3:x0=0:y0=0:x1=60:y1=40:type=radial:speed=1", "gradients=s=64x48:c0=red:c1=blue:seed=4:t=circular:speed=0.2",
         "gradients=s=64x48:c0=white:c1=blue:c2=black:n=3:seed=9:t=spiral,format=rgb24", "mptestsrc=m=1",
         *"dc_luma dc_chroma freq_luma freq_chroma amp_luma amp_chroma cbp mv ring1 ring2".split.map { |t| "mptestsrc=t=#{t}" }]],
-    [1, ["allrgb", "allyuv,format=yuv444p", "allyuv,format=gbrp"]]].flat_map { |frames, names| names.map { |n| [n, frames] } }
+    [1, ["allrgb", "allyuv,format=yuv444p", "allyuv,format=gbrp"]],
+    [3, ["mandelbrot=s=64x48,format=rgb24", "mandelbrot=s=47x33:maxiter=100:inner=black,format=rgb24",
+         "mandelbrot=s=40x30:maxiter=500:inner=period:outer=iteration_count,format=rgb24",
+         "mandelbrot=s=40x30:maxiter=60:inner=convergence:outer=outz,format=rgb24",
+         "mandelbrot=s=32x24:outer=white:start_x=-0.5:start_y=0:end_pts=2:end_scale=1,format=rgb24",
+         "mandelbrot=s=40x30:maxiter=200:morphamp=0.1,format=rgb24"]]].flat_map { |frames, names| names.map { |n| [n, frames] } }
 WRITTEN = [[["gray", "yuv420p", "yuv422p", "yuv444p"],
       ["eq", "eq=contrast=1.5:brightness=-0.1", "eq=contrast=-3:saturation=2.5", "eq=gamma=1.7:gamma_r=0.6:gamma_b=1.3", "eq=contrast=9:gamma=0.4:gamma_weight=0.3"]],
     [["gbrp", "rgb24", "bgr24"],
@@ -614,7 +623,8 @@ REFUSED = ["crop=10:10:n:0", "pp", "pp=hb", "pp=li/md", "pp=fd|x", "crop=100:10"
   "split[a][b];[b]crop=12:11[c];[a][c]morpho", "v360=e:eac", "v360=tetrahedron:e", "v360=out_stereo=sbs", "v360=alpha_mask=1", "v360=interp=lanczos", "v360=w=20", "v360=in_forder=rrudfb"]
 REFUSED_FORMATS = [["gray", "exposure"], ["gbrp", "split[a][b];[a][b]multiply"], ["gbrp", "tonemap"], ["gbrpf32le", "negate"], ["gbrpf32le", "hflip"], ["gbrpf32le", "format=gbrp"], ["gbrp", "format=gbrpf32le"],
   ["gbrpf32le", "scale=20:20"], ["gbrpf32le", "tonemap=gamma"], ["gbrpf32le", "setparams=colorspace=bt709,tonemap"], ["gbrpf32le", "colorchannelmixer=pc=lum"]]
-REFUSED_GRAPHS = ["nullsrc,format=gray[out]", "mandelbrot,format=gray[out]", "testsrc2[out]", "testsrc2,format=nv12[out]", "cellauto=s=8x8,format=gray[out]", "life=s=8x8,format=gray[out]",
+REFUSED_GRAPHS = ["nullsrc,format=gray[out]", "nullsrc,format=gray,negate[out]", "nullsrc,format=gray,geq=lum='p(X,Y)'[out]",
+  "nullsrc,format=gbrp,geq=r=1:g=2[out]", "mandelbrot,format=gray[out]", "mandelbrot=maxiter=8,format=rgb24[out]", "colorspectrum=s=1x1[out]", "testsrc2[out]", "testsrc2,format=nv12[out]", "cellauto=s=8x8,format=gray[out]", "life=s=8x8,format=gray[out]",
   "life=s=8x8:seed=1:mold=3,format=gray[out]", "sierpinski,format=rgb24[out]", "gradients=c0=red:c1=blue[out]", "gradients=seed=1[out]", "testsrc,tmix[out]", "testsrc,fade=in:0:5[out]",
   "testsrc=s=48x40,format=yuv420p[c];[0:v][c]overlay[out]", "testsrc=s=48x40:r=30,format=yuv420p[c];[0:v][c]overlay=shortest=1[out]",
   "[0:v]tmix[t];testsrc=s=48x40,format=yuv420p[c];[t][c]overlay=shortest=1[out]", "color[out]", "color,format=gray,fade=in:0:5[out]", "zoneplate=kt=1,format=yuv444p[out]",
