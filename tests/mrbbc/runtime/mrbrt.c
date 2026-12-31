@@ -39406,6 +39406,16 @@ __attribute__((constructor)) static void pathb_avx2_first(void) {
   if (__get_cpuid_count(7, 0, &a, &b, &c, &d) && (b >> 5 & 1)) __pathb_avx2 = 1;
 }
 #endif
+/* The same for riscv64 (pathb-cg -t rv64 -V -Yd): not 0 where the kernel says that the processor has the V extension.
+ * MRBBC_NO_RVV in the environment leaves it 0. */
+#if defined(__riscv) && __riscv_xlen == 64 && defined(__linux__)
+#include <sys/auxv.h>
+int __pathb_rvv;
+__attribute__((constructor)) static void pathb_rvv_first(void) {
+  if (getenv("MRBBC_NO_RVV") != NULL) return;
+  if (getauxval(AT_HWCAP) >> ('V' - 'A') & 1) __pathb_rvv = 1;
+}
+#endif
 
 /* Digest::SHA256.hexdigest(string) and .digest(string) (CRuby's digest library): FIPS 180-4, no host needed. With the
  * processor's SHA instructions where the compiler and the processor have them, which is several times as fast. */

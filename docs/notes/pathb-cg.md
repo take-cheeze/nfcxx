@@ -533,7 +533,11 @@ block `E`, with the phis of all that comes from the wide loop). A loop that has 
 of AVX is in the wide loop's own blocks, behind the test; `fpmath.cpp`'s instructions of `-Y` (`roundsd`) are not used.
 The object defines `__pathb_avx2` itself, weak and 0, so a program without a runtime links and runs the vectors of 16 bytes; mrbbc's
 runtime has the strong one, set before `main` from `cpuid` and `xgetbv` (`mrbrt.c`; `MRBBC_NO_AVX2` in the environment leaves it 0).
-x86-64 ELF only: elsewhere `-Yd` is nothing, and with `-Y` too. `scripts/mrbbc-codegen` passes `-V -Yd`. `tests/pathb-cg/run.sh`
+On riscv64 `-V -Yd` is the V extension where the processor has it: every loop that `-V -Y` gives vectors tests `__pathb_rvv`
+before them and is the scalar loop where it is 0 (there are no other vectors to fall back to), straight code gets none, and no
+instruction of the extension is outside the tested loops. mrbbc's runtime sets the flag from the kernel's `AT_HWCAP` (`MRBBC_NO_RVV`
+leaves it 0). `tests/pathb-cg/cross.sh rv64` runs random loops with the flag 0 on a processor without the extension and with 1 on
+registers of 128 and 256 bits. On x86-64 it is ELF only; on the other targets `-Yd` is nothing, and with `-Y` too. `scripts/mrbbc-codegen` passes `-V -Yd`. `tests/pathb-cg/run.sh`
 runs random loops with the flag 1 and 0.
 
 On riscv64 `-V -Y` (`--vectorize --avx2`) is the V extension, RVV 1.0; `-V` alone does nothing there. The vectorizers are the same, with vectors of 16 bytes

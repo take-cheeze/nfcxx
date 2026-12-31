@@ -1958,6 +1958,15 @@ struct Vectorizer {
     const size_t ntmp = f.tmp.size();
     why = nullptr;
     bool ok;
+    if (opt.dispatch && opt.arch == R64) {
+      // riscv64: the V extension behind a test of __pathb_rvv, and the scalar loop without it
+      opt.avx = opt.rvv = gate = true;
+      ok = find(H);
+      if (opt.report) report(H, ok);
+      if (ok) make(H);
+      else f.tmp.resize(ntmp);
+      return ok;
+    }
     if (opt.dispatch) {
       // with AVX2, when that gives vectors of 32 bytes (make puts the test before them); else as without
       opt.avx = gate = true;
@@ -2136,7 +2145,7 @@ struct Vectorizer {
       if (opt.rvv && narrow != 4 ? narrow != z : !narrows(narrow)) continue;
       for (int bytes : {64, 32, 16}) {
         if (bytes >= 32 && (!opt.avx || opt.rvv)) continue;
-        if (bytes < 32 && gate) continue;
+        if (bytes < 32 && gate && !opt.rvv) continue;
         nb = narrow;
         for (size_t q = 0; q < acc.size(); q++) acc[q].g = was[q];
         if (plan(bytes)) return true;

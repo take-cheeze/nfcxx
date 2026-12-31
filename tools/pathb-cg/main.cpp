@@ -76,7 +76,8 @@ void usage(FILE *f) {
         "  -U           no unwind tables, but for functions with exception tables\n"
         "  -V           vectorize loops; -F: also sums of floats\n"
         "  -Y           with -V: vectors of 32 bytes (AVX2)\n"
-        "  -Yd          with -V: those only where __pathb_avx2 is not 0 when the loop is entered (x86-64 ELF)\n"
+        "  -Yd          with -V: those only where __pathb_avx2 is not 0 when the loop is entered (x86-64 ELF);\n"
+        "               riscv64: the V extension's, where __pathb_rvv is not 0\n"
         "  -Yz          with -V: and of 64 bytes for 64-bit lanes (AVX-512 DQ and VL)\n"
         "  -R           with -V: say which loops are vectorized, and why the others are not\n"
         "  -M           fmin, fmax and sqrt are the C library's; -Me: and nothing reads errno\n"
@@ -317,12 +318,13 @@ int main(int argc, char **argv) {
   if (emit_obj && (m.opt.csky || m.opt.mips))
     return fprintf(stderr, "pathb-cg: --obj is not supported for target '%s'\n", tname.c_str()), 1;
   // (-Y says that every processor has them: nothing is left to test)
-  m.opt.dispatch = m.opt.dispatch && m.opt.vec && !m.opt.avx && m.opt.arch == X64 && !m.opt.ia32 && !m.opt.apple && !m.opt.win;
+  m.opt.dispatch = m.opt.dispatch && m.opt.vec && !m.opt.avx &&
+                   ((m.opt.arch == X64 && !m.opt.ia32 && !m.opt.apple && !m.opt.win) || (m.opt.arch == R64 && !m.opt.rv32));
   m.opt.avx = m.opt.avx && (m.opt.arch == X64 || (m.opt.arch == R64 && !m.opt.rv32));
   m.opt.avx512 = m.opt.avx && m.opt.avx512 && m.opt.arch == X64;
   m.opt.zmm = m.opt.zmm && m.opt.avx512;
   m.opt.rvv = m.opt.avx && m.opt.arch == R64;
-  if (m.opt.arch != X64) m.opt.vec = m.opt.vec && m.opt.rvv, m.opt.abs = false;
+  if (m.opt.arch != X64) m.opt.vec = m.opt.vec && (m.opt.rvv || m.opt.dispatch), m.opt.abs = false;   // (riscv64 -Yd: the loops only, each behind its test)
   if (m.opt.apple || m.opt.win) m.opt.guard = 0, m.opt.pic = false;   // (as QBE: no guard; what is elsewhere says so itself)
   if (m.opt.csky || m.opt.mips || m.opt.rv32) m.opt.guard = 0, m.opt.pic = m.opt.assoc = false, m.opt.nosib = true, m.opt.nofp = false;   // (as QBE's)
   if (m.opt.ia32) m.opt.guard = 0, m.opt.pic = m.opt.vec = m.opt.unwind = false, m.opt.nofp = m.opt.abs = true;   // (as QBE's code)
@@ -493,8 +495,10 @@ int main(int argc, char **argv) {
   for (size_t k = 0; k < src.files.size(); k++) out += ".file " + std::to_string(k + 1) + " " + src.files[k] + "\n";
   for (const std::string &r : refs) emit_ref(r, code, m.opt);
   // -Yd: a definition of its own, 0, for a program without a runtime that has one (the runtime's is strong)
-  if (m.opt.dispatch)
-    code += "\t.weak __pathb_avx2\n\t.bss\n\t.p2align 2\n\t.type __pathb_avx2, @object\n\t.size __pathb_avx2, 4\n__pathb_avx2:\n\t.zero 4\n\t.text\n";
+  if (m.opt.dispatch) {
+    const std::string n = m.opt.arch == R64 ? "__pathb_rvv" : "__pathb_avx2";
+    code += "\t.weak " + n + "\n\t.bss\n\t.p2align 2\n\t.type " + n + ", @object\n\t.size " + n + ", 4\n" + n + ":\n\t.zero 4\n\t.text\n";
+  }
   out += data;
   out += code;
   if (!m.opt.apple && !m.opt.win) out += ".section .note.GNU-stack,\"\",@progbits\n";

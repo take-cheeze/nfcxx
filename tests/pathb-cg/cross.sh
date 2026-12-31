@@ -112,6 +112,24 @@ loops() {
   if [ "$n" -lt "$least" ]; then echo "FAIL seed $1: only $n vector stores and sums"; else echo "ok seed $1"; fi
   rm -f "$p".*
 }
+# The same loops with -V -Yd: a loop tests __pathb_rvv before its vectors. With the flag 0 (the object's own, weak) on a processor
+# without the V extension, and with a strong 1 on those with it; no instruction of the extension is outside the loops.
+dloops() {
+  local p=$work/d$1 opt="-V -Yd" kind= n r
+  case $(($1 % 4)) in 0) opt="-V -Yd -F" ;; 1) kind=exact ;; 2) kind=mixed ;; 3) kind=straight ;; esac
+  ruby tests/pathb-cg/loops.rb "$1" 40 $kind > "$p.il" && reference "$p" "$arch" && $cg $opt -o "$p.x.s" "$p.il" || { echo "FAIL seed $1"; return; }
+  if [ -n "$as" ]; then "$as" --arch=riscv64 -o "$p.o" "$p.x.s"; else $cc -c -o "$p.o" "$p.x.s"; fi && $cc -o "$p.x" "$p.o" && $cc -o "$p.y" "$p.o" "$work/rvv1.o" ||
+    { echo "FAIL seed $1: the assembler"; return; }
+  [ "$kind" = straight ] || grep -q '__pathb_rvv' "$p.x.s" || { echo "FAIL seed $1: no loop tests __pathb_rvv"; return; }
+  timeout 60 $plain "$p.x" > "$p.xo" 2> /dev/null < /dev/null; echo "status $?" >> "$p.xo"
+  if ! cmp -s "$p.ro" "$p.xo"; then echo "FAIL seed $1: the flag 0, without the extension"; diff "$p.ro" "$p.xo" | head -6; return; fi
+  while read -r -d ';' r; do
+    timeout 60 $r "$p.y" > "$p.xo" 2> /dev/null < /dev/null; echo "status $?" >> "$p.xo"
+    if ! cmp -s "$p.ro" "$p.xo"; then echo "FAIL seed $1: the flag 1, $r"; diff "$p.ro" "$p.xo" | head -6; return; fi
+  done <<< "$vector"
+  echo "ok seed $1"
+  rm -f "$p".*
+}
 fuzz() {
   local p=$work/f$1 opt st
   case $(($1 % 8)) in 1) opt="-G strong" ;; 3) opt="-G all" ;; 5) opt=-n ;; 7) opt=-F ;; *) opt= ;; esac
@@ -130,7 +148,7 @@ abi() {
     timeout 60 $run "$p" > "$p.o" && echo "ok seed $1" || { echo "FAIL seed $1"; head -5 "$p.o"; }
   rm -f "$p" "$p".*
 }
-export -f part ssa loops fuzz abi
+export -f part ssa loops dloops fuzz abi
 
 case $arch in csky*)
   { echo "#!/bin/sh"; echo "exec $tool \"\$@\""; } > "$work/cg"; chmod +x "$work/cg"
@@ -170,6 +188,11 @@ if [ -n "$vector" ]; then
   cat "$work"/vec.* > "$work/vec"; result "tests/il's loops, vectorized" "$work/vec"
   seq "$from" $((from + n / 5 - 1)) | xargs -P "$jobs" -I{} bash -c 'loops "$1" > "$work/loops.$1" 2>&1' _ {}
   cat "$work"/loops.* > "$work/loops"; result "random loops" "$work/loops"
+  # (qemu's rv64 without v: an instruction of the extension outside the test is an illegal one there; on a real machine, the machine)
+  plain=${run:+$run -cpu rv64,v=false}; export plain
+  echo 'int __pathb_rvv = 1;' > "$work/rvv1.c" && $cc -c -o "$work/rvv1.o" "$work/rvv1.c"
+  seq "$from" $((from + n / 5 - 1)) | xargs -P "$jobs" -I{} bash -c 'dloops "$1" > "$work/dloops.$1" 2>&1' _ {}
+  cat "$work"/dloops.* > "$work/dloops"; result "random loops with -Yd" "$work/dloops"
 fi
 seq "$from" $((from + n - 1)) | xargs -P "$jobs" -I{} bash -c 'fuzz "$1" > "$work/fuzz.$1" 2>&1' _ {}
 cat "$work"/fuzz.* > "$work/fuzz"; result "random functions" "$work/fuzz"
