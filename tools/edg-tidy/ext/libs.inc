@@ -396,9 +396,21 @@ static void lib_string_find(an_expr_node_ptr expr) {
   if (!c || c.object == NULL || c.args == NULL) return;
   const char *fname = tidy_name(&c.routine->source_corresp);
   if (fname == NULL || (strcmp(fname, "find") != 0 && strcmp(fname, "rfind") != 0)) return;
-  a_type_ptr owner = c.routine->source_corresp.is_class_member ? parent_class_of(c.routine) : NULL;
-  const char *cls = owner != NULL ? tidy_name(&owner->source_corresp) : NULL;
-  if (cls == NULL || (strncmp(cls, "basic_string", 12) != 0 && strcmp(cls, "string_view") != 0)) return;
+  /* The type of the object, written before a `.`: `p->find` and an inherited
+     or implicit `this->find` are not matched. */
+  if (c.node->variant.operation.kind != eok_dot_member_call) return;
+  an_expr_node_ptr object = lib_strip(c.object);
+  if (object == NULL) return;
+  std::string cls = lib_type_name(object->type);
+  cls = "::" + cls.substr(0, cls.find('<'));
+  const a_boolean starts = bp::tidy_has_name(tidy_option_items("abseil-string-find-startswith", "StringLikeClasses",
+                                                           "::std::basic_string;::std::basic_string_view"),
+                                         cls);
+  const a_boolean contains = bp::tidy_has_name(
+      tidy_option_items("abseil-string-find-str-contains", "StringLikeClasses",
+                        "::std::basic_string;::std::basic_string_view;::absl::string_view"),
+      cls);
+  if (!starts && !contains) return;
   an_expr_node_ptr value = lib_strip(other);
   if (value == NULL) return;
   const a_boolean reverse = fname[0] == 'r';
@@ -409,15 +421,15 @@ static void lib_string_find(an_expr_node_ptr expr) {
   const std::string spec = lib_at(value->expr_range.start) + ";" +
                            (pos_const ? lib_at(pos_value->expr_range.start) : std::string("0:0"));
   const std::string cmp = op == eok_eq ? "==" : "!=";
-  /* The npos of the class searched, not of another one. */
+  /* A class's npos, of the class searched or another. */
   a_boolean npos = FALSE;
   if (value->kind == enk_variable && value->variant.variable.ptr != NULL) {
     a_variable_ptr v = value->variant.variable.ptr;
     const char *vn = tidy_name(&v->source_corresp);
-    npos = vn != NULL && strcmp(vn, "npos") == 0 && v->source_corresp.is_class_member &&
-           parent_class_of(v) == owner;
+    npos = vn != NULL && strcmp(vn, "npos") == 0 && v->source_corresp.is_class_member;
   }
-  if (reverse ? pos_const : (pos_default || pos_const)) {
+  /* C++20 has starts_with of its own: the check is off there. */
+  if (starts && std_version < 202002 && (reverse ? pos_const : (pos_default || pos_const))) {
     if (value->kind == enk_constant) {
       lib_report(expr->expr_range.start, "abseil-string-find-startswith",
                  std::string("use ") + (op == eok_eq ? "" : "!") + "absl::StartsWith instead of " + fname +
@@ -431,8 +443,12 @@ static void lib_string_find(an_expr_node_ptr expr) {
   a_param_type_ptr first = ft->kind == tk_routine && ft->variant.routine.extra_info != NULL
                                ? ft->variant.routine.extra_info->param_type_list : NULL;
   a_type_ptr needle = first != NULL ? skip_typerefs(first->type) : NULL;
-  if (!reverse && (pos_default || pos_const) && (npos || value->kind == enk_constant) && needle != NULL &&
-      (needle->kind == tk_integer ||
+  /* find(s, pos, n) is not matched, nor a lone wide character. */
+  const a_boolean counted = pos != NULL && pos->next != NULL && !pos->next->generated_default_arg;
+  if (contains && !reverse && !counted && (pos_default || pos_const) && (npos || value->kind == enk_constant) &&
+      needle != NULL &&
+      ((needle->kind == tk_integer && !needle->variant.integer.wchar_t_type && !needle->variant.integer.char8_t_type &&
+        !needle->variant.integer.char16_t_type && !needle->variant.integer.char32_t_type) ||
        (needle->kind == tk_pointer && !needle->variant.pointer.is_reference &&
         !needle->variant.pointer.is_rvalue_reference))) {
     lib_report(expr->expr_range.start, "abseil-string-find-str-contains",

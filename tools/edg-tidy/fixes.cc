@@ -3552,12 +3552,61 @@ void else_after_return(const Source &s, size_t i, const Diagnostic &, Fixes &out
   out.push_back({s.begin(i), s.begin(i + 1) - s.begin(i), ""});
 }
 
+/* `s.find(x) == 0` as `absl::StartsWith(s, x)`, `!= npos` as StrContains. */
+void abseil_find(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
+  const size_t e = s.binary_end(i, Source::precedence("=="));
+  if (e == npos) return;
+  /* The two sides of the comparison. */
+  size_t op = npos;
+  for (size_t k = i; k <= e && op == npos; ++k) {
+    if (s.is(k, "(") || s.is(k, "[") || s.is(k, "{")) {
+      k = s.close(k);
+      if (k == npos) return;
+    } else if (s.is(k, "==") || s.is(k, "!=")) {
+      op = k;
+    }
+  }
+  if (op == npos || op == i || op == e) return;
+  for (std::pair<size_t, size_t> side : {std::make_pair(i, op - 1), std::make_pair(op + 1, e)}) {
+    size_t a = side.first, b = side.second;
+    while (a < b && s.is(a, "(") && s.close(a) == b) ++a, --b;
+    if (!s.is(b, ")")) continue;
+    for (size_t open = a + 2; open < b; ++open) {
+      if (!s.is(open, "(") || s.close(open) != b || !(s.is(open - 1, "find") || s.is(open - 1, "rfind")) ||
+          !s.is(open - 2, ".") || open < a + 3) {
+        continue;
+      }
+      size_t first = open + 1, last = first;
+      while (last < b && !s.is(last, ",")) {
+        if (s.is(last, "(") || s.is(last, "[") || s.is(last, "{")) {
+          last = s.close(last);
+          if (last == npos) return;
+        }
+        ++last;
+      }
+      if (last == first) return;
+      --last;
+      while (first < last && s.is(first, "(") && s.close(first) == last) ++first, --last;
+      std::string text = starts(d.message, "use !") ? "!" : "";
+      text += d.check == "abseil-string-find-startswith" ? "absl::StartsWith(" : "absl::StrContains(";
+      text += s.slice(a, open - 3) + ", " + s.slice(first, last) + ")";
+      out.push_back({s.begin(i), s.end(e) - s.begin(i), text});
+      std::string header = option_string(d.check, "AbseilStringsMatchHeader", "absl/strings/match.h");
+      if (header.empty() || header[0] != '<') header = "\"" + header + "\"";
+      include(s, header.c_str(), out);
+      return;
+    }
+  }
+}
+
 struct Rule {
   const char *check;
   void (*make)(const Source &, size_t, const Diagnostic &, Fixes &);
 };
 
 const Rule rules[] = {
+    {"abseil-string-find-startswith", abseil_find},
+    {"abseil-string-find-str-contains", abseil_find},
     {"cppcoreguidelines-init-variables", init_variables},
     {"cppcoreguidelines-prefer-member-initializer", prefer_initializer},
     {"google-explicit-constructor", explicit_constructor},
