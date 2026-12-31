@@ -32,14 +32,18 @@ module NfldCodec
   end
 
   # The build ID's checksums of data[from...to]: zlib's CRC-32 and Adler-32, as eight bytes. Without CRuby's zlib they are
-  # nfld's own in Ruby, which are the same numbers much later.
-  def self.sums(data, from, to)
+  # nfld's own in Ruby, which are the same numbers much later. `before` is "" or the eight bytes of what these bytes follow:
+  # the sums are then of both.
+  def self.sums(data, from, to, before)
+    crc, adler = before.empty? ? [0, 1] : before.unpack("VV")
     if library?("zlib")
       piece = from == 0 && to == data.bytesize ? data : data.byteslice(from, to - from)
-      return [Zlib.crc32(piece), Zlib.adler32(piece)].pack("VV")
+      return [Zlib.crc32(piece, crc), Zlib.adler32(piece, adler)].pack("VV")
     end
     @crc_tables ||= Nfld.crc_tables
-    [Nfld.crc_of(@crc_tables, data, from, to - from), Nfld::Deflate.adler32(data, from, to)].pack("VV")
+    more = [Nfld.crc_of(@crc_tables, data, from, to - from), Nfld::Deflate.adler32(data, from, to)]
+    return more.pack("VV") if before.empty?
+    [Nfld.crc_join(crc, more[0], to - from), Nfld::Deflate.adler32_join(adler, more[1], to - from)].pack("VV")
   end
 
   # [compressBound, compress, isError] of libzstd, or nil
@@ -69,6 +73,19 @@ module NfldCodec
   # The compiled linker's table of a merged section's strings (nfld-codec.c): CRuby's linker has the Hash of Linker#merge.
   def self.strs_new(_align, _unit, _constants, _own) = nil
 
+  # (CRuby's linker looks at each symbol of a file for those in a merged section, Linker#move_symbols)
+  def self.syms_in(_data, _first, _count, _marks) = nil
+
+  # (CRuby's linker lists a shared library's names in a Hash, SharedFile#list: no look in the library's own table)
+  def self.dso_split(_data, _hash, _syms, _count) = nil
+  def self.dso_find(_files, _places, from, _name) = -2 - from
+
+  # (CRuby's linker looks a symbol's name up in its Hashes: no table of names)
+  def self.names_new = nil
+
+  # (nor an input that is one)
+  def self.read_ahead(_data) = nil
+
   # CRuby has no String that is a mapped file: the output is written slice by slice (Linker#write_slice).
   def self.out_map(_path, _size) = nil
 
@@ -84,6 +101,27 @@ module NfldCodec
 
   # (CRuby's Linker#relocate_words reads an Array of a piece's words and never asks: none is applied here)
   def self.relocs(_out, _base, _data, at, *_rest) = at
+
+  # Where the byte at `at` of a section went (ObjectFile#riscv_place): `places` are where bytes were taken out, in order, and
+  # `gone` how many had gone in all after each
+  def self.riscv_place(places, gone, at)
+    low = 0
+    high = places.size
+    while low < high # (the first cut at or behind it)
+      mid = (low + high) / 2
+      if places[mid] < at then low = mid + 1
+      else high = mid
+      end
+    end
+    return at if low == 0
+    before = low == 1 ? 0 : gone[low - 2]
+    went = gone[low - 1] - before
+    inside = at - places[low - 1]
+    at - before - (inside < went ? inside : went)
+  end
+
+  # (nor does its riscv_relocate)
+  def self.riscv_relocs(_out, _base, _data, at, *_rest) = at
 
   # (and so no words of that table's to look a place up in: what nfld-codec.c does with them, for the record)
   def self.strs_place(places, news, at)

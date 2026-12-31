@@ -37658,11 +37658,14 @@ static void host_put_bytes(int fd, const char *p, long len) {
 #if defined(MRBBC_MAP_READS) && defined(__linux__)
 /* -DMRBBC_MAP_READS=1, for a program whose large input files do not change while it runs (a linker): the String of a whole
  * file of 1 MiB or more is the file mapped into memory, which is neither copied nor unmapped before the end. The bytes of the
- * last page after the file are 0, the NUL that a String has; a file that ends with its page is read as any other. */
+ * last page after the file are 0, the NUL that a String has; a file that ends with its page is read as any other.
+ * The pages come as they are read (no MAP_POPULATE): a process forked later has to ask for each page again whatever this
+ * one did, so asking for them all here is lost on a program that leaves most of the reading to such processes. A program
+ * that reads a whole file itself may ask (madvise MADV_POPULATE_READ, as nfld does: NfldCodec.read_ahead). */
 static int host_map(MV *dst, int fd, long long size) {
   void *m;
   if (size < 1048576 || size > (long long)(UINT32_MAX - sizeof(MStr) - 1) || size % sysconf(_SC_PAGESIZE) == 0) return 0;
-  m = mmap(NULL, (size_t)size, PROT_READ, MAP_PRIVATE | MAP_POPULATE, fd, 0);
+  m = mmap(NULL, (size_t)size, PROT_READ, MAP_PRIVATE, fd, 0);
   if (m == MAP_FAILED) return 0;
   rc_fput(dst, new_str_static_value((const char *)m, (long)size));
   return 1;
@@ -58477,6 +58480,20 @@ static size_t worker_guard(void) {
   const long page = sysconf(_SC_PAGESIZE);
   return page > 0 ? (size_t)page : 4096;
 }
+/* The memory of a new stack where pthread_create will clear the thread's own state is asked for in large pages, where the
+ * kernel gives them on request: the clearing then takes two faults and not one for each 4 KiB (the first start of three
+ * workers of nfld, whose state is 3.3 MB each: 3.4 ms to 2.4 ms in the starting thread). worker_stack_take puts the
+ * stack's end at a multiple of the large page's size for that. Elsewhere the pages come one by one, as before. */
+#if defined(__linux__) && defined(MADV_HUGEPAGE) && !defined(MRBBC_NO_WORKER_LARGE_PAGES)
+#define WORKER_LARGE_PAGE ((size_t)2 << 20)
+static void worker_state_ahead(void *m) {
+  const size_t all = worker_guard() + WORKER_STACK + WORKER_STATE;
+  if (((uintptr_t)m + all) % WORKER_LARGE_PAGE == 0) (void)madvise((char *)m + all - WORKER_STATE, WORKER_STATE, MADV_HUGEPAGE);
+}
+#else
+#define WORKER_LARGE_PAGE ((size_t)0)
+static void worker_state_ahead(void *m) { (void)m; }
+#endif
 /* the mapping of a stack (its guard page first), or NULL when there is none to be had */
 static void *worker_stack_take(void) {
   void *m = NULL;
@@ -58497,12 +58514,24 @@ static void *worker_stack_take(void) {
 #ifdef MAP_STACK
     flags |= MAP_STACK;
 #endif
-    m = mmap(NULL, worker_guard() + WORKER_STACK + WORKER_STATE, PROT_READ | PROT_WRITE, flags, -1, 0);
-    if (m == MAP_FAILED) return NULL;
+    {
+      /* (the stack's end at a multiple of a large page's size: worker_state_ahead) */
+      const size_t all = worker_guard() + WORKER_STACK + WORKER_STATE, big = WORKER_LARGE_PAGE;
+      char *wide = mmap(NULL, all + big, PROT_READ | PROT_WRITE, flags, -1, 0);
+      size_t before = 0;
+      if (wide == MAP_FAILED) return NULL;
+      if (big > 0) {
+        before = (big - ((uintptr_t)wide + all) % big) % big;
+        if (before > 0) (void)munmap(wide, before);
+        if (before < big) (void)munmap(wide + before + all, big - before);
+      }
+      m = wide + before;
+    }
     if (mprotect(m, worker_guard(), PROT_NONE) != 0) {
       (void)munmap(m, worker_guard() + WORKER_STACK + WORKER_STATE);
       return NULL;
     }
+    worker_state_ahead(m);
     return m;
   }
 }

@@ -57,9 +57,46 @@ threads, iostreams, thread-local variables, IFUNCs, `dlopen`.
   to 80 ms (the write from 37 to 29) and the PIE link from 61 to 57, with the same output.
 - Reading: an object's section headers, symbol table and COMDAT groups, and a shared library's symbols, are read where
   they are in the file too (`SYMBOLS_IN_PLACE`), not unpacked into Arrays: a C++ object with debug information has more
-  sections than symbols, and most of its groups are dropped. A library's default definitions wait in `@exports` only
-  (`wanted?`). The read of a 46-object debug link went from 33 to 27 ms. RISC-V objects keep the Array of symbols, as
-  their relocations name nearly every symbol and relaxation changes the table. CRuby keeps the Arrays.
+  sections than symbols, and most of its groups are dropped. The read of a 46-object debug link went from 33 to 27 ms.
+  RISC-V objects keep the Array of symbols, as their relocations name nearly every symbol and relaxation changes the
+  table. CRuby keeps the Arrays.
+- A shared library's names are not listed when it is read. libstdc++, libm, libc and the others of a C++ link define
+  10,500 names, of which the link's 1,300 global symbols use a few hundred; a String for each, and an entry for each in
+  a Hash of the linker's, were a quarter of the time of reading the files. A name is now looked up in the library's own
+  table, `DT_GNU_HASH`, as the loader does (`SharedFile#find`, `NfldCodec.dso_find`): when a global symbol is made
+  (`Linker#global`, one call for all the libraries read so far, in their order: `definer`), for the undefined ones when a
+  library is read (`add_library`), and for `wanted?`. Only the names that a library leaves undefined are listed, which
+  that table puts before the others (`NfldCodec.dso_split` checks that the library is so). The names with a version that
+  is not the default one (`name@VERSION`), those at an address (a copy relocation's aliases, `names_at`:
+  `NfldCodec.dso_at` looks through the symbols) and all of them for `-y`, or when a library needs a name that nothing
+  has (`check_libraries`), are made when they are asked for. A library without the table (`--hash-style=sysv`), and every library under CRuby,
+  has its names listed and looked up in a Hash of its own (`list`, `find_listed`); `tests/nfld/options.sh` has both, and
+  each link that the native build and Ruby are compared on has the two ways. Processor time of the stages, medians of
+  30 alternating runs: the debug link's read from 19.6 to 15.7 ms and its scan from 4.1 to 2.6 ms (the Hash of a
+  library's names by address is not made either), the PIE link's read from 11.6 to 7.6 ms and its scan from 8.3 to
+  6.9 ms.
+- The names of the global symbols and of the COMDAT groups that the objects have are kept in two tables of
+  `scripts/nfld-codec.c` (`NfldCodec.names_find`, `names_add`), beside `@globals`. The 46 objects of the debug link name
+  13,000 global symbols, 1,300 different ones, and as many groups, nearly all of which an earlier object had: each name
+  was made a String and looked up in a Hash. A name is now looked up where it is in the file, and the symbol that the
+  table's number stands for is taken from an Array (`@met_symbols`); a name that is new goes the old way, through
+  `Linker#global`, and into the table. Not for a name with a version (`name@VERSION` is one symbol where it is defined
+  and another where it is not), nor with `--wrap` or `-y`, which look at each name. CRuby keeps the Hashes. The debug
+  link's read went from 13.4 to 11.5 ms of processor time (30 alternating runs, three times over; its scan takes 0.5 ms
+  more, the symbols being met there first); the PIE link's, 8 objects, is as it was. The table's hash is not
+  `strs_hash` of the merged strings, nor the same instructions: the compiler made one function of the two, out of the
+  loop over a section's strings that it was part of, and the merge was 10% slower.
+- The mapped inputs' pages come as they are read. The runtime mapped a file with `MAP_POPULATE`, which put all of its
+  pages into the linker's page table at once: 45,000 for the debug link's 185 MB, a fifth of the read stage. But the
+  processes that write the output are forked, and a forked process starts without the pages of a file's mapping,
+  whatever its maker had: they ask for each again, and the linker itself reads little more than the tables at the end
+  of each object, the relocations of the code and the strings that it merges. The mapping is now made without them;
+  a link that writes by itself (`--threads=1`, one processor, `-r`) asks for an object's at once
+  (`NfldCodec.read_ahead`, `madvise(MADV_POPULATE_READ)`), which costs less than a fault for every sixteen. The debug
+  link's read went from 16.0 to 13.5 ms of processor time and the PIE link's from 7.8 to 5.8 ms; the later stages of
+  the linker's own process take 0.3 ms more each for the faults. Whole links, medians of 40 alternating runs on a busy
+  machine, three times over: the debug link 3 to 4 ms less wall time (139 to 135, 88 to 85) and 2 ms less processor
+  time of all its processes, the PIE link 2 to 3 ms less (63 to 60), `--threads=1` 3 ms less (131 to 128).
 - Thin archives, and debug sections compressed with zlib or zstd (`Nfld::Inflate`, `Nfld::Zstd` in `scripts/nfld-zstd.rb`, as
   mrbbc's runtime has neither library). Matches of the zstd text are copied in slices below 128 bytes: the runtime shares a longer
   slice of a String, and appending to the String then copies all of it, which made one link take a second more.
@@ -87,7 +124,8 @@ rustc (programs and cdylibs), Go's external linking with cgo, gcc's and clang's 
   With no hash named (as `gcc` passes it), and for `fast` and `tree`, the SHA-256 is of each slice's CRC-32, Adler-32 and
   size and not of its bytes: SHA-256 was a tenth of a debug link's processor time even with the processor's instructions,
   and the two checksums take about half of that (`NfldCodec.sums`: C in `nfld-codec.c` for the compiled linker, with
-  carry-less multiplication and vector sums on x86-64; CRuby's Zlib, or nfld's own in Ruby, under CRuby). Such an ID tells one output from another (64 bits a slice) but is not a
+  carry-less multiplication and vector sums on x86-64, in 512-bit registers where the processor has AVX-512 and VPCLMULQDQ:
+  the same numbers, 30 GB/s in place of 14 over bytes in the cache; CRuby's Zlib, or nfld's own in Ruby, under CRuby). Such an ID tells one output from another (64 bits a slice) but is not a
   cryptographic hash of the file, as `mold`'s and `lld`'s `fast` are not either; `sha1`, `sha256` and `md5` still are.
 - `--hash-style=sysv`, `gnu` and `both`; `-Map`; `-z stack-size`; `--sysroot`.
 - `--dependency-file`: a rule of `make` for the output with every file that was read, as GNU ld writes it.
@@ -261,6 +299,30 @@ no `lui` or `auipc` (not in PIE or shared libraries, with `--emit-relocs`, or wi
 placed beside each other for it). GNU ld goes over the code again and again, so it still finds a few more calls in a program
 of more than a megabyte.
 
+Where a byte went once others were cut (`ObjectFile#riscv_place`, a search among the section's cuts) is asked for every
+relocation of the code, every symbol in it (an object of libstdc++ has thousands of `.L` labels) and every addend against its
+section symbols: 720 000 times for a static C++ program of 2.5 MB, a quarter of the relaxation, which is the longest stage of
+that link. The compiled linker's search is a function of `scripts/nfld-codec.c` (`NfldCodec.riscv_place`); a symbol of no size,
+as a label is, is asked for once and not for its end too (290 000 fewer); the relocations of a section, which are in the order
+of their places as the cuts are, are moved by one walk along both; and the local symbols that exist as objects (few of the
+labels) are gone through by number, the section's cut looked up when the section changes. That link's processor time went
+from 297 to 273 ms on four processors and from 239 to 213 ms on one (alternating runs on a busy machine, so the times are
+about twice a quiet one's), with the same output.
+
+The compiled linker reads a RISC-V table where it is, as x86-64's, and has the plain relocations applied in runs by a function
+of `scripts/nfld-codec.c` (`Linker#riscv_relocate_words`, `NfldCodec.riscv_relocs`): those that write nothing (`RELAX`, `ALIGN`,
+`TPREL_ADD`, `NONE`, and `SET_ULEB128`, which waits for its `SUB_ULEB128`), and `32`, `64`, `BRANCH`, `JAL`, `RVC_BRANCH`,
+`RVC_JUMP`, `ADD8` to `SUB64`, `SUB6`, `SET6` to `SET32` and `32_PCREL` against a symbol whose address the object's table has.
+The Ruby loop puts an address there the first time, and only when it is what a word and a jump both take: the symbol is
+defined, is no merged string and has no PLT entry that is not its address. The function stops at any other relocation, at a
+distance that does not fit and at a place outside the bytes, and the Ruby code does that one as before (`riscv_apply`, with
+its errors); they come in the table's order either way, so an `ADD32` and its `SUB32` on the same word do too. What is left
+to Ruby are the relocations that need another one or the GOT: `PCREL_LO12` and `SUB_ULEB128` (their pair), `GOT_HI20`,
+`PCREL_HI20`, calls, TLS. Of the static C++ program's 161 000 relocations the function takes 118 000 (50 000 of them `RELAX`);
+that program has no debug information, whose `32` against merged strings would stay in Ruby. The write's samples on one processor went from 1 870 to 1 470 and
+the link's processor time from 202 to 197 ms (272 to 263 on four), with the same output; CRuby keeps the Array of a piece's
+words. An instruction's bits are read and written as one word (`riscv_bits`), not byte by byte.
+
 **rv32** (`-m elf32lriscv`, `scripts/nfld-elf32.rb`): static programs at fixed addresses. An object is widened to ELF64 as it is
 read and the output narrowed at the end, so the linking is riscv64's; a GOT slot stays 8 bytes, of which `lw` reads the low
 word. Left to another linker: shared libraries and PIE, general-dynamic TLS (`-fPIC` objects with thread-local variables),
@@ -398,6 +460,28 @@ twice), `--oformat=binary`, or `--no-mmap-output-file`; the bytes are the same e
 Debug link 103 to 99 ms, PIE 75 to 68 ms; in plain C the same change is 22 to 17.5 ms for 64 MB by four processes, and a
 mapping without `posix_fallocate` is slower than `pwrite`.
 
+A slice is 8 MB and is gone over three times: copied, relocated, summed for the build ID. `write_mapped` does the three for
+a run of sections at a time (`RUN`, 256 KB of sections or one larger section; the parts of a section that was cut stay in
+one run), so the second and third find the bytes in the processor's cache, and `NfldCodec.sums` takes the sums of the
+bytes before a run and goes on from them: the slice's sums, and so the build ID, are what they were. With the 512-bit
+sums a debug link of 70 MB spends 155 samples of 5000 in the checksums where it spent 335, and 605 in
+`NfldCodec.relocs` where it spent 685; its processor time went from 160 to 153 ms and the write from 89 to 81 ms (medians
+of 41 alternating runs on a machine that other jobs were using). A PIE link without `--build-id` has the relocations' part
+only (650 samples to 520).
+
+**No `Symbol_` for a dropped function.** A C++ object has an `.eh_frame` record and debug information for each inline
+function, and the linker keeps one file's copy of each: in a debug link of 43 objects 7200 of 7500 records are about a
+function that went with its group. Whether a record stays was asked of `obj.symbol(i).kind`, which made a `Symbol_` (some 30
+instance variables) for a section symbol that nothing else names; that was a third of the `assign` stage, most of which is `split_eh_frame`. `ObjectFile#dropped?`
+answers from the symbol's word and its section with no `Symbol_`, and the three places that met such a symbol ask it
+first: `split_eh_frame`, `scan_object` (x86-64's PC32 in `.eh_frame`, for which `scan_one` does nothing) and
+`relocate_words` (a debug section's 64- and 32-bit word, which becomes `DROPPED` in the object's table of addresses).
+All three are needed: with the first alone the symbols were made in `scan`, and with the first two in the write's
+processes, each on pages of its own, which cost more than was saved (processor time 158 to 166 ms). With the three,
+the first process makes 4123 symbols where it made 13659, `assign` went from 5.7 to 3.7 ms, `scan` from 4.2 to 3.3 ms and the processor time from 163 to
+158 ms (medians of 61 and 41 alternating runs, other jobs on the machine); the output is the same. A PIE link with few
+such records is as it was.
+
 **No libuv loop in the writers.** `mrbbc_uv_fork` renewed libuv's default loop in every child, which made one in a
 process that had none. libuv 1.45 to 1.48 start an io_uring with a polling kernel thread per loop (`iou-sqp-PID` in a
 profile, 4% of a debug link's samples), so each writer took a processor from another. A child now renews the loop only
@@ -436,9 +520,10 @@ once in three runs.
 
 ### Merging strings
 
-A megabyte of mergeable strings or more (a debug link's `.debug_str`) is merged by the compiled linker with a table of
-`scripts/nfld-codec.c` (`Linker#merge_native`, `NfldCodec.strs_new` and its three calls), CRuby's with a Hash (`merge`,
-`merge_apart`). Both put the same strings at the same places, in the same order of sections and runs.
+Mergeable strings are merged by the compiled linker with a table of `scripts/nfld-codec.c` (`Linker#merge_native`,
+`NfldCodec.strs_new` and its three calls), by several threads from a megabyte of them on (a debug link's `.debug_str`);
+CRuby's linker merges with a Hash (`merge`, `merge_apart`). Both put the same strings at the same places, in the same order
+of sections and runs.
 
 - The Hash took a String for each string of the input, and a lookup missed the cache three times (the Hash's index, its keys,
   the key's String): the lookup alone was 5% of a debug link's samples, and the new Strings' pages another share.
@@ -453,12 +538,35 @@ A megabyte of mergeable strings or more (a debug link's `.debug_str`) is merged 
   93 ms in two sets of 25 alternating runs; the merge is 2 ms to 4 ms slower for the larger words).
 - The debug link of "Speed": the merge 42 ms to 19 ms, the link 162 ms to 143 ms, processor time 391 ms to 345 ms (15
   alternating runs). With `--threads=1` the merge is 25 ms.
+- Where the stage's time was (2026-12-31, the debug link, 41 objects with 23 MB of `.debug_str` that merge to 0.57 MB: 17 ms
+  of 67): the threads' lookups 6.4 ms, the first start of the three threads 3.4 ms, this thread's first share 2.1 ms,
+  `move_symbols` 2.0 ms, and the small sections (`.debug_line_str`, `.rodata.str*`, `.comment`), which went through the
+  Hash, 2.8 ms. On one thread the lookups take 19 ms, 55 ns a string of 68 bytes on average.
+  - The small sections use the table too, on this thread alone.
+  - `move_symbols` asks `NfldCodec.syms_in` which symbols of a file can be in a merged section (not a section's own
+    symbol, and in a section that was merged): for a compiler's objects that is none, since the labels of its strings are
+    not in the symbol table. It looked at every symbol of every such file.
+  - The hash takes 16 bytes a multiplication (a 128-bit product, its halves folded), and the index of each 32 bytes is
+    written as the strings are found, not in a second walk over them: together 1 ms of the 19 on one thread. What is left
+    there is mostly the branches that depend on a string's length (where it ends, how long the hash and the comparison
+    run), which the processor cannot foresee.
+  - A thread's start is the clearing of its own state, 3.3 MB for nfld, most of it the caches of the instance variable
+    sites: the runtime now asks for that part of a new stack in large pages (`worker_state_ahead` in mrbrt.c), two faults
+    for the clearing and not 800, and the first start of three threads is 2.4 ms. Asking for the 4 KiB pages at once
+    (`MADV_POPULATE_WRITE`) gained nothing: the time is the pages' clearing and accounting, not the faults' entry.
+
+  The stage is 13 ms after these (16 to 13 in alternating runs of 21; the link 64 to 61 ms). A smaller state of a
+  thread is what would gain more: the start is still a fifth of the stage.
 
 ### What threads did not help
 
 - Parsing the objects of the command line ahead of their turn (sections and symbol table, which are a file's own): the
   read went from 32 ms to 37 ms for 46 objects. Most of the parse is new memory (the symbol table's words), and threads of one
   process take turns at the kernel for pages.
+  Tried again when the symbol table was no longer unpacked (the files opened and their sections read by `ParallelMap`,
+  the groups and the global symbols left for each file's turn): the first thread's samples in the read went from 26.6 to
+  22.9 ms and the others added 14.2 ms; the read's processor time went from 15.7 to 23.4 ms, and it took longer on a busy
+  machine (22 to 33 ms). Starting the threads costs the first thread what the others save it.
 - Making the files' own symbols before the scan: no gain for RISC-V, slower for a debug link.
 - The keys of `--icf` (each candidate's bytes, relocations and unwind records) by threads: 88 ms to 70 ms for one large object
   split into runs of candidates, 12 ms to 18 ms for 46 objects, and the keys then have to name symbols and sections by

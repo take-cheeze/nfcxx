@@ -263,6 +263,7 @@ module Nfld
   # An object file: bytes [base, base + size) of data, which is the whole archive for a member of one.
   class ObjectFile
     attr_reader :name, :data, :base, :machine, :sections, :symtab, :symtab_at, :nsyms, :symbols, :first_global, :addresses, :debug_addresses, :groups
+    attr_reader :strtab # (where the symbols' names are in data)
     attr_accessor :exec_stack, :archive, :features, :from_path # (a thin archive's member's file)
     attr_reader :elf_flags, :rv32
 
@@ -340,8 +341,9 @@ module Nfld
     def script_name = @archive.nil? ? @name : @name[/\((.*)\)\z/m, 1]
     def script_archive = @archive.nil? ? "" : @name[/\A(.*)\(.*\)\z/m, 1]
 
-    # The sections and symbols; groups: the names of the COMDAT groups taken so far.
-    def read(groups)
+    # The sections and symbols; groups: the names of the COMDAT groups taken so far, which are in `table` instead when the
+    # compiled linker has one (NfldCodec.names_new).
+    def read(groups, table = nil)
       shoff = @data.byteslice(@base + 40, 8).unpack1("Q<")
       num = u16(60)
       strings = u16(62)
@@ -432,7 +434,7 @@ module Nfld
       end
       return @symbols = [] unless @tables.nil? || @tables.empty? # (gcc makes its code: nfld-lto.rb)
       @symbols = Array.new(@nsyms)
-      take_groups(group_heads, groups)
+      take_groups(group_heads, groups, table)
       k = 0
       while k < relas.size
         s = @sections[relas[k]]
@@ -482,7 +484,8 @@ module Nfld
 
     # A COMDAT group whose name another file's group had is dropped with its sections.
     # (a group's words, a flag and its sections' numbers, are read where they are: most groups of a C++ program are dropped)
-    def take_groups(heads, groups)
+    # (with a table the name is looked up, and put there, where it is in the file: no String is made of it)
+    def take_groups(heads, groups, table)
       n = 0
       while n < heads.size
         at = heads[n]
@@ -491,19 +494,25 @@ module Nfld
         n += 3
         next if word_at(at) & 1 == 0
         at += 4
-        name = symbol_name(sym)
-        if name.empty? # (a section symbol names the group by its section)
-          sec = @sections[section_index(sym, sym_word(sym))]
-          name = sec.nil? ? "" : sec.name
+        place = @strtab + (sym_word(sym) & 0xffffffff)
+        if !table.nil? && @data.getbyte(place) != 0
+          taken = NfldCodec.names_add(table, @data, place) < 0
+        else
+          name = symbol_name(sym)
+          if name.empty? # (a section symbol names the group by its section)
+            sec = @sections[section_index(sym, sym_word(sym))]
+            name = sec.nil? ? "" : sec.name
+          end
+          taken = table.nil? ? groups.key?(name) : NfldCodec.names_add(table, name, 0) < 0
+          groups[name] = true if table.nil? && !taken
         end
-        if groups.key?(name)
+        if taken
           while at < stop
             s = @sections[word_at(at)]
             s.live = false unless s.nil?
             at += 4
           end
         else
-          groups[name] = true
           members = []
           while at < stop
             s = @sections[word_at(at)]
@@ -514,6 +523,18 @@ module Nfld
           @groups << [sym, members]
         end
       end
+    end
+
+    # Whether the file's own symbol i is of a section that was dropped (symbol(i).kind is then UNDEF) and no Symbol_ was made
+    # for it yet: .eh_frame has a record for each function, and most of those of a C++ file are in groups of which another
+    # file's was kept, so nothing but that record names them (split_eh_frame, scan_object).
+    def dropped?(i)
+      return false unless @symbols[i].nil?
+      w = sym_word(i)
+      shndx = w >> 48
+      return false if shndx == 0 || shndx == SHN_ABS
+      section = @sections[section_index(i, w)]
+      section.nil? || !section.live
     end
 
     # The file's own symbol i (a global's is put in symbols when the file is read)
@@ -549,9 +570,14 @@ module Nfld
     end
   end
 
-  # A shared library: the names it defines and the ones it leaves undefined
+  # A shared library: the names it defines and the ones it leaves undefined.
+  # A link uses few of a library's names (a tenth of libstdc++'s 6000 is many), so the names it defines are not listed when
+  # it is read: one is looked up in the library's own table, DT_GNU_HASH, as the loader does (find, NfldCodec.dso_find), and
+  # only what it leaves undefined is listed, which that table puts before the rest. A library without the table, or with one
+  # that does not split its symbols so, has its names listed and looked up in a Hash, as every library has under CRuby
+  # (list). (Listing them all, and telling the linker of each, was a quarter of the time of reading a C++ link's files.)
   class SharedFile
-    attr_reader :name, :machine, :soname, :names, :versions, :defined, :undefined, :hidden, :needed, :runpath, :required
+    attr_reader :name, :machine, :soname, :defined, :undefined, :needed, :runpath, :required, :data, :place
     attr_accessor :as_needed, :used, :version_ids
 
     def initialize(name, data)
@@ -559,15 +585,16 @@ module Nfld
       @soname = File.basename(name)
       @as_needed = false
       @used = false
-      @names = []       # by symbol: its name, nil for one that is no default definition
-      @versions = []    # by symbol: its version's name or nil
+      @names = nil      # by symbol: its name, nil for one that is no default definition (names)
       @undefined = []   # names,
       @required = []    # and those that are no weak ones
       @needed = []      # the libraries it needs, and where it says they are
       @runpath = ""
-      @hidden = []      # [name@version, symbol] of the definitions that are not the default ones
+      @hidden = nil     # [name@version, symbol] of the definitions that are not the default ones (hidden)
       @version_ids = {} # version name -> its number in the output's .gnu.version_r
       @by_value = nil
+      @by_name = nil    # without DT_GNU_HASH: name -> the symbol of its default definition
+      @hidden_by_name = nil # name@version -> symbol
       @machine = data.getbyte(4) == 2 && data.getbyte(5) == 1 ? data.byteslice(18, 2).unpack1("v") : 0
       return if @machine == 0
       shoff = data.byteslice(40, 8).unpack1("Q<")
@@ -578,8 +605,10 @@ module Nfld
       num.times { |i| part[heads[8 * i] >> 32] = 8 * i }
       bytes = ->(h) { data.byteslice(heads[h + 3], heads[h + 4]) }
       raise Error, "#{name}: a shared library without .dynsym" if part[11].nil?
+      @strings_at = heads[8 * (heads[part[11] + 5] & 0xffffffff) + 3]
       strings = bytes.(8 * (heads[part[11] + 5] & 0xffffffff))
       string = ->(at) { strings.byteslice(at, strings.index("\0", at) - at) }
+      @strings = strings
       unless part[6].nil?
         bytes.(part[6]).unpack("q<*").each_slice(2) do |tag, v|
           case tag
@@ -595,34 +624,121 @@ module Nfld
       size = heads[part[11] + 4]
       size = data.bytesize - @syms_at if @syms_at + size > data.bytesize
       @syms = SYMBOLS_IN_PLACE ? nil : data.byteslice(@syms_at, size).unpack("Q<*")
-      versym = part[0x6fffffff].nil? ? nil : bytes.(part[0x6fffffff]).unpack("v*")
+      @versym_at = part[0x6fffffff].nil? ? -1 : heads[part[0x6fffffff] + 3]
+      @versym_size = part[0x6fffffff].nil? ? 0 : heads[part[0x6fffffff] + 4]
       defs = []
       read_verdef(bytes.(part[0x6ffffffd]), string, defs) unless part[0x6ffffffd].nil?
+      @defs = defs      # by a version's number: its name
       @defined = defs.compact
-      n = size / 24
-      table = @syms
+      @count = size / 24
+      # (the symbols before `first` are the undefined ones, the rest are in the table: dso_split says whether that holds)
+      @hash_at = part[0x6ffffff6].nil? ? -1 : heads[part[0x6ffffff6] + 3]
+      first = @hash_at < 0 ? nil : NfldCodec.dso_split(data, @hash_at, @syms_at, @count)
+      if first.nil? || first < 0
+        @hash_at = -1
+        list
+      else
+        list_undefined(first)
+      end
+      # (what NfldCodec.dso_find reads of the library: five words, the first -1 without the table)
+      @place = [@hash_at, @syms_at, @count, @strings_at, @versym_at].pack("q<5")
+      @datas = [data]
+    end
+
+    # The names of the symbols before `stop` that the library leaves undefined
+    def list_undefined(stop)
       i = 1
-      while i < n
-        w = table.nil? ? data.byteslice(@syms_at + 24 * i, 8).unpack1("Q<") : table[3 * i]
+      while i < stop
+        w = sym_word(i)
+        if w >> 36 & 15 != 0 && w >> 48 == 0
+          text = string(w & 0xffffffff)
+          @undefined << text
+          @required << text if w >> 36 & 15 == 1
+        end
+        i += 1
+      end
+    end
+
+    def string(at) = @strings.byteslice(at, @strings.index("\0", at) - at)
+
+    # The number of symbol i's version (1: the library has none, and the symbol is seen)
+    def versym(i) = @versym_at < 0 || 2 * i + 2 > @versym_size ? (@versym_at < 0 ? 1 : nil) : @data.byteslice(@versym_at + 2 * i, 2).unpack1("v")
+
+    # Every symbol's name: names and hidden, and with no table to look a name up in, undefined and required too
+    def list
+      @names = []
+      @hidden = []
+      all = @hash_at < 0
+      i = 1
+      while i < @count
+        w = sym_word(i)
         if w >> 36 & 15 != 0
-          text = string.(w & 0xffffffff)
           if w >> 48 == 0
-            @undefined << text
-            @required << text if w >> 36 & 15 == 1
+            if all
+              text = string(w & 0xffffffff)
+              @undefined << text
+              @required << text if w >> 36 & 15 == 1
+            end
           else
-            v = versym.nil? ? 1 : versym[i]
-            version = defs[v & 0x7fff]
-            @versions[i] = version
-            if v & 0x8000 != 0
-              @hidden << ["#{text}@#{version}", i]
-            # (old linkers' libraries have an _end of their own; most names are too long to be looked up)
-            elsif v != 0 && !(text.bytesize <= Linker::LINKER_SYMBOL_BYTES && Linker::LINKER_SYMBOLS.key?(text))
-              @names[i] = text
+            v = versym(i)
+            if v & 0x8000 != 0 then @hidden << ["#{string(w & 0xffffffff)}@#{@defs[v & 0x7fff]}", i]
+            else @names[i] = default_name(i)
             end
           end
         end
         i += 1
       end
+    end
+
+    # The name of symbol i when it is a default definition of the library, or nil
+    def default_name(i)
+      w = sym_word(i)
+      return nil if w >> 36 & 15 == 0 || w >> 48 == 0
+      v = versym(i)
+      return nil if v & 0x8000 != 0 || v == 0
+      text = string(w & 0xffffffff)
+      # (old linkers' libraries have an _end of their own; most names are too long to be looked up)
+      text.bytesize <= Linker::LINKER_SYMBOL_BYTES && Linker::LINKER_SYMBOLS.key?(text) ? nil : text
+    end
+
+    # By symbol: its name, nil for one that is no default definition
+    def names
+      list if @names.nil?
+      @names
+    end
+
+    # [name@version, symbol] of the definitions that are not the default ones
+    def hidden
+      list if @hidden.nil?
+      @hidden
+    end
+
+    # The name of symbol i's version, or nil
+    def version(i) = @defs[versym(i) & 0x7fff]
+
+    # The symbol that is the default definition of a name, or -1: the first of them
+    def find(name)
+      return find_listed(name) if @hash_at < 0
+      return -1 if name.bytesize <= Linker::LINKER_SYMBOL_BYTES && Linker::LINKER_SYMBOLS.key?(name)
+      NfldCodec.dso_find(@datas, @place, 0, name)
+    end
+
+    # The same from the list of the names, for a library without the table
+    def find_listed(name)
+      if @by_name.nil?
+        @by_name = {}
+        names.each_with_index { |text, i| @by_name[text] ||= i unless text.nil? }
+      end
+      @by_name[name] || -1
+    end
+
+    # The symbol that defines name@version and is not the default one, or -1 (few files ask for one: the names are listed then)
+    def find_hidden(name)
+      if @hidden_by_name.nil?
+        @hidden_by_name = {}
+        hidden.each { |text, i| @hidden_by_name[text] ||= i }
+      end
+      @hidden_by_name[name] || -1
     end
 
     def read_verdef(data, string, defs)
@@ -656,9 +772,18 @@ module Nfld
 
     # The names of the data at an address (environ, __environ and _environ)
     def names_at(value)
+      if @hash_at >= 0 && value >> 63 == 0 # (the symbols are looked through where they are: few addresses are asked for)
+        found = []
+        i = 0
+        while (i = NfldCodec.dso_at(@data, @syms_at, @count, value, i + 1)) >= 0
+          name = default_name(i)
+          found << name if !name.nil? && type(i) != STT_TLS
+        end
+        return found
+      end
       if @by_value.nil?
         @by_value = {}
-        @names.each_with_index { |name, i| (@by_value[value(i)] ||= []) << name if !name.nil? && type(i) != STT_TLS }
+        names.each_with_index { |name, i| (@by_value[value(i)] ||= []) << name if !name.nil? && type(i) != STT_TLS }
       end
       @by_value[value] || []
     end
@@ -1589,10 +1714,15 @@ module Nfld
       @plt_section = nil
       @copies = nil    # the section of the shared libraries' data that the program has a copy of
       @libraries = []
-      @exports = {}    # a shared library's name that no file has asked for yet -> [library, symbol], and true after them for
-                       # one that is no default definition (name@version)
-      @wanted = {}     # the names that a shared library uses or defines: the program's own definition is given to it
-                       # (wanted?: with the default definitions in @exports, which are not put here too)
+      @met = NfldCodec.names_new         # the compiled linker's table of the global symbols' names (add_object),
+      @met_symbols = []                  # their symbols by their numbers there,
+      @group_names = NfldCodec.names_new # and its table of the COMDAT groups' names, in place of @groups
+      @added = []      # every shared library that was read, in their order: a name is looked up in them (exporter),
+      @found = -1      # and the symbol that the last look found
+      @added_data = []
+      @added_places = "".b
+      @wanted = {}     # the names that a shared library uses: the program's own definition is given to it
+                       # (wanted?: with those that one defines)
       @rels = []       # the dynamic linker's relocations: [section, offset, type, symbol, addend]
       @imports = []
       @exported = []
@@ -1770,15 +1900,57 @@ module Nfld
       return s unless s.nil?
       s = Symbol_.new(name)
       @globals[name] = s
-      from = @exports[name]
-      take_shared(s, from[0], from[1]) unless from.nil?
+      file = @added.empty? ? nil : exporter(name)
+      take_shared(s, file, @found) unless file.nil?
       s
+    end
+
+    # The shared library that has a name for a file that asks for it, with the symbol in @found: the first library that
+    # defines it, by its default definition, or by another when the name is one with its version (name@version).
+    def exporter(name)
+      return definer(name) unless name.include?("@")
+      k = 0
+      while k < @added.size
+        file = @added[k]
+        i = file.find(name)
+        i = file.find_hidden(name) if i < 0
+        if i >= 0
+          @found = i
+          return file
+        end
+        k += 1
+      end
+      nil
+    end
+
+    # The first shared library with a default definition of the name, and the symbol in @found. One call looks in the
+    # tables of all the libraries (@added_data and @added_places are theirs); it stops at a library that has none (-2 - k
+    # for library k), which is asked by itself.
+    def definer(name)
+      return nil if name.bytesize <= LINKER_SYMBOL_BYTES && LINKER_SYMBOLS.key?(name)
+      k = 0
+      while k < @added.size
+        found = NfldCodec.dso_find(@added_data, @added_places, k, name)
+        return nil if found == -1
+        if found >= 0
+          @found = found & 0xffffffff
+          return @added[found >> 32]
+        end
+        k = -2 - found
+        i = @added[k].find_listed(name)
+        if i >= 0
+          @found = i
+          return @added[k]
+        end
+        k += 1
+      end
+      nil
     end
 
     def take_shared(s, file, i)
       s.kind = SHARED
       s.file = file
-      s.version = file.versions[i]
+      s.version = file.version(i)
       s.value = file.value(i)
       s.size = file.size(i)
       s.type = file.type(i)
@@ -1791,6 +1963,7 @@ module Nfld
       @static = false
       @as_needed = false
       saved = []
+      @alone = @o.relocatable || (@o.jobs || Nfld.processors) < 2 # (no other process writes the output)
       @o.inputs.each do |kind, what|
         case kind
         when :whole then whole = what
@@ -1836,6 +2009,9 @@ module Nfld
         elsif @lazy && !whole
           add_archive(LazyObject.new(path, data), false)
         else
+          # (the compiled linker's large inputs are mapped, and their pages come when they are read: the processes that
+          # write the output ask for their own, so only a link that writes by itself asks for an object's here)
+          NfldCodec.read_ahead(data) if @alone
           add_object(ObjectFile.new(path, data, 0, data.bytesize))
         end
       else
@@ -1851,13 +2027,10 @@ module Nfld
     end
 
     # Whether a shared library uses the name or has a default definition of it
-    def wanted?(name)
-      return true if @wanted.key?(name)
-      from = @exports[name]
-      !from.nil? && from.size == 2
-    end
+    def wanted?(name) = @wanted.key?(name) || !definer(name).nil?
 
-    # The library's names: those that are undefined are now its, the others wait in @exports.
+    # The library's names: those that are undefined so far are now its, the others are looked up in it when a file asks
+    # (global).
     def add_library(file)
       same = @libraries.find { |f| f.soname == file.soname }
       unless same.nil?
@@ -1867,29 +2040,16 @@ module Nfld
       file.as_needed = @as_needed
       puts file.name if @o.trace
       @libraries << file
-      traced = @o.traced.empty? ? nil : @o.traced
-      file.names.each_with_index do |name, i|
-        next if name.nil?
-        puts "#{file.name}: symbol #{name}" if !traced.nil? && traced.key?(name)
-        s = @globals[name]
-        if s.nil?
-          from = @exports[name]
-          if from.nil? then @exports[name] = [file, i]
-          elsif from.size == 3 then @wanted[name] = true
-          end
-        else
-          @wanted[name] = true
-          take_shared(s, file, i) if s.kind < SHARED
-        end
+      file.names.each { |name| puts "#{file.name}: symbol #{name}" if !name.nil? && @o.traced.key?(name) } unless @o.traced.empty?
+      @globals.each_value do |s|
+        next unless s.kind < SHARED
+        i = file.find(s.name)
+        i = file.find_hidden(s.name) if i < 0 && s.name.include?("@")
+        take_shared(s, file, i) if i >= 0
       end
-      file.hidden.each do |name, i|
-        s = @globals[name]
-        if s.nil?
-          @exports[name] ||= [file, i, true]
-        elsif s.kind < SHARED
-          take_shared(s, file, i)
-        end
-      end
+      @added << file
+      @added_data << file.data
+      @added_places << file.place
       file.undefined.each do |name|
         @wanted[name] = true
         s = global(name)
@@ -2059,7 +2219,7 @@ module Nfld
       @read_files[obj.from_path] = true unless obj.from_path.nil?
       check_machine(obj)
       obj.tables = [] unless @o.wrapper.nil? || @o.relocatable
-      obj.read(@groups)
+      obj.read(@groups, @group_names)
       take_machine(obj)
       return add_trees(obj) unless obj.tables.nil? || obj.tables.empty?
       @objects << obj
@@ -2068,21 +2228,36 @@ module Nfld
       table = obj.symtab # (nil when the words are read where they are: SYMBOLS_IN_PLACE)
       data = obj.data
       first = obj.symtab_at
+      # The compiled linker has a table of the names that it has met in objects, each with its symbol's number in @met_symbols: a
+      # name is looked up there where it is in the file, and most are found (a C++ program's objects name the same
+      # symbols over and over), with no String made and no look in @globals. Only for a name that is its symbol's: not one
+      # with a version (name@VERSION is another symbol defined than undefined), not with --wrap, and -y prints each.
+      names = traced.nil? && @o.wraps.empty? ? @met : nil
+      strtab = obj.strtab
       i = obj.first_global
       while i < obj.nsyms
         w = table.nil? ? data.byteslice(first + 24 * i, 8).unpack1("Q<") : table[3 * i]
-        name = obj.name_at(w)
-        version = nil
-        if @o.relocatable && w >> 48 != 0 then nil # (its name as it is)
-        elsif w >> 48 != 0 && name.include?("@") # (.symver: name@VERSION, or name@@VERSION for the one that `name` means)
-          name, version = name.split(/@+/, 2) if name.include?("@@")
-          version ||= name[/@(.*)/, 1]
-        elsif w >> 48 == 0 && !@o.wraps.empty?
-          name = wrapped(name)
+        known = names.nil? ? -1 : NfldCodec.names_find(names, data, strtab + (w & 0xffffffff))
+        if known >= 0
+          s = @met_symbols[known]
+        else
+          name = obj.name_at(w)
+          version = nil
+          if @o.relocatable && w >> 48 != 0 then nil # (its name as it is)
+          elsif w >> 48 != 0 && name.include?("@") # (.symver: name@VERSION, or name@@VERSION for the one that `name` means)
+            name, version = name.split(/@+/, 2) if name.include?("@@")
+            version ||= name[/@(.*)/, 1]
+          elsif w >> 48 == 0 && !@o.wraps.empty?
+            name = wrapped(name)
+          end
+          s = global(name)
+          puts "#{obj.name}: #{w >> 48 == 0 ? "reference to" : "definition of"} #{name}" if !traced.nil? && traced.key?(name)
+          s.defined_version = version unless version.nil?
+          unless names.nil? || version || name.include?("@")
+            known = NfldCodec.names_add(names, name, 0)
+            @met_symbols[known < 0 ? -1 - known : known] = s
+          end
         end
-        s = global(name)
-        puts "#{obj.name}: #{w >> 48 == 0 ? "reference to" : "definition of"} #{name}" if !traced.nil? && traced.key?(name)
-        s.defined_version = version unless version.nil?
         obj.symbols[i] = s
         weak = w >> 36 & 15 == 2
         s.unique = true if w >> 36 & 15 == 10
@@ -2686,7 +2861,7 @@ module Nfld
       end
       jobs = merge_jobs(list)
       size = list.sum(&:size)
-      table = size >= MERGE_APART && size < StringPlaces::NEW ? NfldCodec.strs_new(align, unit, constants ? 1 : 0, 0) : nil
+      table = size < StringPlaces::NEW ? NfldCodec.strs_new(align, unit, constants ? 1 : 0, 0) : nil # (nil: CRuby's linker)
       if !table.nil?
         data = merge_native(list, jobs, table, unit, constants)
       elsif jobs > 1
@@ -2864,16 +3039,32 @@ module Nfld
       table = obj.symtab
       data = obj.data
       first = obj.symtab_at
+      if table.nil?
+        marks = "\0".b * obj.sections.size
+        obj.sections.each_with_index { |s, k| marks.setbyte(k, 1) if !s.nil? && !s.strings.nil? }
+        some = NfldCodec.syms_in(data, first, obj.nsyms, marks) # (nil: CRuby's linker looks at every symbol)
+        unless some.nil?
+          k = 0
+          while k < some.bytesize
+            move_symbol(obj, some.byteslice(k, 4).unpack1("V"), table, data, first)
+            k += 4
+          end
+          return
+        end
+      end
       i = 1
       while i < obj.nsyms
-        w = table.nil? ? data.byteslice(first + 24 * i, 8).unpack1("Q<") : table[3 * i]
-        s = obj.sections[obj.section_index(i, w)]
-        if !s.nil? && !s.strings.nil? && w >> 32 & 15 != STT_SECTION
-          sym = obj.symbol(i)
-          sym.value = s.strings.merged_at(obj.sym_value(i)) if sym.section.equal?(s)
-        end
+        move_symbol(obj, i, table, data, first)
         i += 1
       end
+    end
+
+    def move_symbol(obj, i, table, data, first)
+      w = table.nil? ? data.byteslice(first + 24 * i, 8).unpack1("Q<") : table[3 * i]
+      s = obj.sections[obj.section_index(i, w)]
+      return if s.nil? || s.strings.nil? || w >> 32 & 15 == STT_SECTION
+      sym = obj.symbol(i)
+      sym.value = s.strings.merged_at(obj.sym_value(i)) if sym.section.equal?(s)
     end
 
     def string_addend(sym, addend) = sym.section.strings.merged_at(sym.value + addend) - sym.value
@@ -2911,9 +3102,12 @@ module Nfld
           rec.rel_from = r
           r += 3 while r < rels.size && rels[r] < pos + size + 4
           rec.rel_to = r
-          if id != 0 && rec.rel_from < r && s.obj.symbol(rels[rec.rel_from + 1] >> 32).kind >= WEAK
-            rec.live = true
-            rec.cie.live = true
+          if id != 0 && rec.rel_from < r
+            number = rels[rec.rel_from + 1] >> 32
+            if !s.obj.dropped?(number) && s.obj.symbol(number).kind >= WEAK
+              rec.live = true
+              rec.cie.live = true
+            end
           end
         end
         records << rec
@@ -2988,9 +3182,15 @@ module Nfld
         rels = relocations(s)
         i = 1
         n = rels.size
+        # (.eh_frame's PC32 against a function that was dropped: scan_one has nothing to do, so no Symbol_ is made for it)
+        dropped = !s.records.nil? && @machine == X86_64
         while i < n
           info = rels[i]
           type = info & 0xffffffff
+          if dropped && type == 2 && obj.dropped?(info >> 32)
+            i += 3
+            next
+          end
           sym = obj.symbol(info >> 32)
           gone = false
           if type == 4 && sym.plt >= 0 # (one more call of a library's function)
@@ -3863,7 +4063,7 @@ module Nfld
     def digest(bytes)
       return "" unless build_id_hash?
       return Digest::SHA256.digest(bytes) unless @build_id_sums
-      NfldCodec.sums(bytes, 0, bytes.bytesize).b + [bytes.bytesize].pack("Q<") # (the compiled call's String is not binary)
+      NfldCodec.sums(bytes, 0, bytes.bytesize, "").b + [bytes.bytesize].pack("Q<") # (the compiled call's String is not binary)
     end
 
     # parts: [section, its bytes from, to, its relocations from, to (bytes of its table)]
@@ -3999,36 +4199,58 @@ module Nfld
       slice.data.nil? ? digest(out) : ""
     end
 
-    # slice_bytes into the mapped output: the file is new, so what no section has is zeros already.
+    # slice_bytes into the mapped output: the file is new, so what no section has is zeros already. A slice is some megabytes
+    # and is gone over three times (copied, relocated, summed for the build ID), so it is done a run of sections at a time
+    # (RUN): the later passes then find the bytes in the processor's cache, and the sums go on from one run to the next.
+    # A section that was cut (parts_of) is in one run with its other parts, as in_order has it.
     def write_mapped(slice)
       out = @mapped
+      parts = slice.parts
+      sums = build_id_hash? && @build_id_sums ? "" : nil
+      summed = slice.pos
       stop = slice.pos
-      slice.parts.each do |s, low, high, _from, _to|
-        at = file_pos(s) + low
-        if !s.records.nil?
-          stop = at + s.size
-        elsif s.packed == 0
-          NfldCodec.out_copy(out, at, s.obj.data, s.pos + low, high - low)
-          stop = at + high - low
-        else
-          piece = s.obj.bytes(s)
-          NfldCodec.out_copy(out, at, piece, 0, piece.bytesize)
-          stop = at + piece.bytesize
+      first = 0
+      while first < parts.size
+        after = first
+        size = 0
+        while after < parts.size && (size < RUN || parts[after][0].equal?(parts[after - 1][0]))
+          s, low, high, = parts[after]
+          at = file_pos(s) + low
+          if !s.records.nil?
+            stop = at + s.size
+          elsif s.packed == 0
+            NfldCodec.out_copy(out, at, s.obj.data, s.pos + low, high - low)
+            stop = at + high - low
+          else
+            piece = s.obj.bytes(s)
+            NfldCodec.out_copy(out, at, piece, 0, piece.bytesize)
+            stop = at + piece.bytesize
+          end
+          size += high - low
+          after += 1
         end
-      end
-      slice.parts.each do |s, low, _high, from, to|
-        at = file_pos(s) + low
-        if !s.records.nil?
-          write_eh_frame(out, at, s)
-          next
+        while first < after
+          s, low, _high, from, to = parts[first]
+          first += 1
+          at = file_pos(s) + low
+          if !s.records.nil?
+            write_eh_frame(out, at, s)
+            next
+          end
+          relocate(out, at - low, s, from, to) if to > from
+          patch(out, at, s) unless @patches.empty?
         end
-        relocate(out, at - low, s, from, to) if to > from
-        patch(out, at, s) unless @patches.empty?
+        next if sums.nil? || stop <= summed
+        sums = NfldCodec.sums(out, summed, stop, sums)
+        summed = stop
       end
       return "" unless build_id_hash?
-      return digest(out.byteslice(slice.pos, stop - slice.pos)) unless @build_id_sums
-      NfldCodec.sums(out, slice.pos, stop).b + [stop - slice.pos].pack("Q<")
+      return digest(out.byteslice(slice.pos, stop - slice.pos)) if sums.nil?
+      sums = NfldCodec.sums(out, slice.pos, slice.pos, "") if sums.empty? # (no bytes)
+      sums.b + [stop - slice.pos].pack("Q<") # (the compiled call's String is not binary)
     end
+
+    RUN = 256 << 10 # bytes of sections that are copied before they are relocated and summed
 
     # The slice's bytes: its sections' are joined into one String of the size that they need (one that grows as they are added
     # is moved, and has room for twice as much at the end), and then relocated there.
@@ -4206,6 +4428,7 @@ module Nfld
     # Applies s's relocations from ... to (bytes of its table) to its copy, whose start is or would be out[base]
     def relocate(out, base, s, from, to)
       return relocate_words(out, base, s, from, to) if words_in_place?
+      return riscv_relocate_words(out, base, s, from, to) if IN_PLACE && @riscv
       data = s.obj.data
       at = s.rela[0] + from
       stop = s.rela[0] + to
@@ -4317,6 +4540,10 @@ module Nfld
               put32(out, base + off, v)
             end
             at += 24
+            next
+          end
+          if !alloc && obj.dropped?(info >> 32) # (as below, with no Symbol_ made for it: each process would make its own)
+            addresses[info >> 32] = DROPPED
             next
           end
         end

@@ -1435,6 +1435,8 @@ constexpr unsigned long kEnterInlineMax = 64;
 // MRBBC_SYMTAB_HEAD (mrbrt.h): the indexes a two-byte Thumb movs loads
 constexpr std::size_t kSymtabHead = 256;
 bool g_no_mul_inline = false;
+// --no-slow-rare: no (unlikely) before an operator's call of the runtime (SLOW_RARE)
+bool g_slow_rare = true;
 // LowerOptions::int_inline_in: the bodies whose operators test for small integers in place
 bool g_int_inline_all = true;
 std::set<const mrb::Irep *> g_int_inline;
@@ -2086,6 +2088,19 @@ bool emit_closed(Ctx &c, Shared &sh, const ClosedRes &cr, std::uint32_t reg) {
     return true;
   }
   return false;
+}
+
+// SLOW_RARE: the slow path of an operator whose inline way was written from `from` of the body on is rarely run. The
+// statement starts a block of its own, which the code generator takes for cold: it is placed behind the function's other
+// blocks, and a store to a register of the frame that only its call reads is made there (FRAME_DEAD). Only behind a test
+// (an inline way always ends in a jump past the call, so the call is one arm of a test then): a call that every way
+// runs would make the code before it cold as well. == and != are left as they are: Strings, Symbols and nil are
+// compared as often as Integers, and their call is no rare way. The statement changes no value and no order of the
+// program's effects.
+void slow_rare(Ctx &c, int op, std::size_t from) {
+  if (!g_slow_rare || !word_layout() || op == kOpEq || op == kOpNeq) return;
+  if (c.body.text().find("(if ", from) == std::string::npos) return;
+  c.line("(unlikely)");
 }
 
 // The slow path: the runtime does the whole operation.
@@ -3043,6 +3058,7 @@ void emit_int_op(Ctx &c, int op, const std::string &dst, const std::string &lhs,
     rhs_addr = imm_slot;
   }
   bool slot_made = false;
+  const std::size_t from = c.body.size();
   // the immediate as a value, in its slot, for the slow path
   auto imm_value = [&] {
     if (imm_slot.empty()) return;
@@ -3064,6 +3080,7 @@ void emit_int_op(Ctx &c, int op, const std::string &dst, const std::string &lhs,
         !c.ints_done && (int_inline_here(c) || (A == kTySmall && B == kTySmall)))
       always = emit_word_op(c, op, dst, lhs, rhs_reg, imm, done, cmp);
     if (!always) always = emit_flt_op(c, op, dst, lhs, is_imm ? std::string() : rhs_reg, imm, done, cmp);
+    if (!always) slow_rare(c, op, from);
     if (!always) slow();
     if (!always && !c.ver_exit.empty()) c.line(c.ver_exit);
     c.line("(label " + done + ")");
@@ -3262,6 +3279,7 @@ void emit_binop_fast(Ctx &c, int op, const std::string &dst, const std::string &
   const std::string w = wty();
   const bool k = known != nullptr;
   const std::string done = done_label(c);
+  const std::size_t from = c.body.size();
   // the type facts: an operand proved a Float leaves out the integer path, one proved a small integer its test; with both
   // proved, ==, !=, &, | and ^ always take the inline path (`always`: no slow path)
   const bool test_a = c.ty_a != kTySmall, test_b = !k && c.ty_b != kTySmall;
@@ -3345,6 +3363,7 @@ void emit_binop_fast(Ctx &c, int op, const std::string &dst, const std::string &
     else always = emit_flt_op(c, op, dst, lhs, rhs, 0, done, cmp);
   }
   if (!always) {
+    slow_rare(c, op, from);
     call_binop(c, op, dst, lhs, rhs);
     set_cmp_from(c, cmp, dst);
   }
@@ -7128,6 +7147,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_rc_heap = options.rc_counts || options.rc_heap_counts;
   g_live_roots = options.live_roots;
   g_frame_dead = options.frame_dead;
+  g_slow_rare = options.slow_rare;
   g_ver_loops = options.ver_loops;
   g_ver_regions = options.ver_regions;
   g_shared_dispatch = options.shared_dispatch;
@@ -8450,6 +8470,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_rc_heap = options.rc_counts || options.rc_heap_counts;
   g_live_roots = options.live_roots;
   g_frame_dead = options.frame_dead;
+  g_slow_rare = options.slow_rare;
   g_ver_loops = options.ver_loops;
   g_ver_regions = options.ver_regions;
   g_shared_dispatch = options.shared_dispatch;
