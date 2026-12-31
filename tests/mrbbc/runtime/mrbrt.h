@@ -523,6 +523,8 @@ void mrbbc_blk_promote_iter(MV *blk, const MV *recv, int method);
 void mrbbc_block_rec_nested(MV *dst, void *rec, long id, const MV *self, MV *frame, MV *home, MV *outer, const MV *pdisp,
                             long nd, int own);
 void mrbbc_blk_rec_drop(MV *reg);
+void mrbbc_kw_direct(const char *table);
+int mrbbc_send_ic_kw(long meta, const MV *self, MV *ret, MV *argv, MV *blk, const char *name, void *cell, const MV *pairs, long k);
 void mrbbc_clo_own(const MV *blk, void *frame_o, void *home_o, void *const *disp_o, long nd);
 void mrbbc_lambda(MV *dst, void *clo, long id, const MV *self, long min, long max);
 void mrbbc_call_block(MV *ret, const MV *blk, MV *argv, long argc);

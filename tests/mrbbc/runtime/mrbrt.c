@@ -13966,6 +13966,13 @@ long mrbbc_ary_len(const MV *ary) {
  * when two or more parameters take it. A count short of the required ones leaves nil (a block) or is checked by the caller
  * (a method). The optional parameters that are given are the first ones after the required; the rest takes the middle, and
  * the post parameters the last m2 of the arguments. */
+/* KW_REC (see mrbbc_key_p): on in the 8-byte word layout of a 64-bit target, without counted references */
+#if MRBBC_VALUE == 8 && !RC_COUNT_ON && !MRBBC_GC_MMTK && !MRBBC_SMALL_SYMBOLS
+#define KWREC_ON 1
+#else
+#define KWREC_ON 0
+#endif
+#define KWREC_MAX 7
 static long bind_full(MV *r1, const MV *argv, long argc, long kw, long m1, long o, long r, long m2, long kd, long strict) __attribute__((noinline));
 /* the common case here (a small frame): required parameters only, as many arguments (so no Array argument is spread: that
  * needs one argument and two parameters), no keywords */
@@ -13984,6 +13991,9 @@ long mrbbc_bind(MV *r1, const MV *argv, long argc, long kw, long shape) {
   long r = (long)((us >> 18) & 1UL);
   long kd = (long)((us >> 19) & 1UL);
   long strict = (long)((us >> 20) & 1UL);
+  /* KW_REC: bit 21 of a body with keyword parameters (the fast bit of one without) says its keyword register may be a
+   * record, so a call without keywords leaves the empty record there, not a new Hash (bind_full's kdv 3) */
+  const long kvirt = KWREC_ON ? (long)((us >> 21) & 1UL) & kd : 0;
   /* a block without parameters, given any (`3.times { ... }`) */
   if (((us >> 18) & 3UL) == 0 && (m1 | o | m2) == 0 && kw == 0) return 0;
   if (argc == m1 && (o | r | m2 | kd | kw) == 0) {
@@ -14008,10 +14018,11 @@ long mrbbc_bind(MV *r1, const MV *argv, long argc, long kw, long shape) {
       return n - m1;
     }
   }
-  return bind_full(r1, argv, argc, kw, m1, o, r, m2, kd, strict);
+  return bind_full(r1, argv, argc, kw, m1, o, r, m2, kd | (kvirt << 1), strict);
 }
 
-static long bind_full(MV *r1, const MV *argv, long argc, long kw, long m1, long o, long r, long m2, long kd, long strict) {
+static long bind_full(MV *r1, const MV *argv, long argc, long kw, long m1, long o, long r, long m2, long kdv, long strict) {
+  const long kd = kdv & 1, kvirt = kdv >> 1;  /* (KW_REC: kdv 3) */
   const long len = m1 + o + (r & 1) + m2;
   const MV *src = argv + 1;
   long n = argc, k, mlen, g;
@@ -14052,8 +14063,9 @@ static long bind_full(MV *r1, const MV *argv, long argc, long kw, long m1, long 
   if (g < 0) g = 0;
   if (g > o) g = o;
   if (kd) {
-    /* the keyword hash: the call's, or a new empty one */
+    /* the keyword hash: the call's, or a new empty one (KW_REC: the empty record) */
     if (kw) mv_fstore(&r1[len], src[argc]);
+    else if (kvirt) mv_fstore(&r1[len], int_value(0));
     else mrbbc_hash_new(&r1[len], 0);
   }
   keep_alive(argv);  /* src points into argv (or into the array argv[1]), and the rest arrays above may collect */
@@ -14754,8 +14766,51 @@ static inline long kw_index(const MHash *h, const MV *key) {
   return -1;
 }
 
+/* KW_REC (docs/notes/mrbbc-pathb.md, "Keywords without a Hash"): the keywords of a call as a record, not a Hash. The
+ * keyword register of a body that reads it only by KEY_P, KARG and KEYEND (the lowering's mrbbc_kw_direct lists those
+ * methods, with their keywords' names) may hold an Integer: the address of the call's pairs (key, value, key, value, ... in
+ * the caller's registers, which live as long as the call) with their count in its low three bits, or 0 for a call
+ * without keywords. Only mrbbc_send_ic_kw makes one, for a method of that list and pairs it has checked against the
+ * method's names (every key a keyword of the method, once, and every required keyword given), so a body never finds an
+ * error in a record: any other call gets the Hash, and its errors, as before. A Hash never is an Integer, so the three
+ * read either. */
+#if KWREC_ON
+typedef char kwrec_word[sizeof(MV) == 8 && sizeof(void *) == 8 ? 1 : -1];
+static inline int kwrec_is(const MV *kdict) { return tag_of(kdict) == MRBBC_INT; }
+static inline const MV *kwrec_pairs(const MV *kdict, long *k) {
+  const uintptr_t w = (uintptr_t)int_of(kdict);
+  *k = (long)(w & 7);
+  return (const MV *)(w & ~(uintptr_t)7);
+}
+static inline MV kwrec_value(const MV *pairs, long k) { return int_value((int64_t)((uintptr_t)pairs | (uintptr_t)k)); }
+static inline long kwrec_index(const MV *kdict, const MV *key) {
+  long k, i;
+  const MV *pairs = kwrec_pairs(kdict, &k);
+  for (i = 0; i < k; i++)
+    if (same_value(&pairs[2 * i], key)) return i;
+  return -1;
+}
+/* the Hash of a record, for the errors a body reports (none after mrbbc_send_ic_kw's check; a record of no pairs is a call
+ * without keywords, whose required keywords are missing) */
+static void kwrec_hash(MV *dst, const MV *kdict) {
+  long k, i;
+  const MV *pairs = kwrec_pairs(kdict, &k);
+  mrbbc_hash_new(dst, k);
+  for (i = 0; i < k; i++) mrbbc_hash_set(dst, &pairs[2 * i], &pairs[2 * i + 1]);
+}
+#else
+static inline int kwrec_is(const MV *kdict) { (void)kdict; return 0; }
+#endif
+
 void mrbbc_key_p(MV *dst, const MV *kdict, const char *name) {
   MV key;
+#if KWREC_ON
+  if (kwrec_is(kdict)) {
+    key = sym_value(kw_sym(name));
+    rc_fput(dst, bool_value(kwrec_index(kdict, &key) >= 0));
+    return;
+  }
+#endif
   hash_check(kdict);
   key = sym_value(kw_sym(name));
   rc_fput(dst, bool_value(kw_index(hash_of(kdict), &key) >= 0));
@@ -14797,6 +14852,20 @@ void mrbbc_karg_req(MV *dst, const MV *kdict, const char *name, long body) {
   MHash *h;
   MV key;
   long k;
+#if KWREC_ON
+  if (kwrec_is(kdict)) {
+    long n;
+    const MV *pairs = kwrec_pairs(kdict, &n);
+    key = sym_value(kw_sym(name));
+    k = kwrec_index(kdict, &key);
+    if (k < 0) {  /* (the Hash in the keyword's own register, which the collector sees) */
+      kwrec_hash(dst, kdict);
+      karg_missing(hash_of(dst), name, body);
+    }
+    rc_fput(dst, pairs[2 * k + 1]);
+    return;
+  }
+#endif
   hash_check(kdict);
   check_mutable(kdict);
   h = hash_of(kdict);
@@ -14821,6 +14890,7 @@ void mrbbc_matcherr(const MV *v) {
 void mrbbc_keyend(const MV *kdict) {
   const MHash *h;
   char msg[160];
+  if (kwrec_is(kdict)) return;  /* (KW_REC: checked before the call) */
   hash_check(kdict);
   h = hash_of(kdict);
   if (h->len == 0) return;
@@ -27200,15 +27270,116 @@ static int yield_only(int id) {
   if (n < 0) n = (long)strlen(mrbbc_yield_only);
   return id >= 0 && id < n && mrbbc_yield_only[id] == '1';
 }
+static inline int send_ic_find(long meta, const MV *self, MV *argv, const char *name, void *cell) {
+  const long argc = meta >> 8, kw = (meta >> 7) & 1;
+  switch (meta & 3) {
+    case 0: return mrbbc_find_ic(2, argv, name, argc, kw, cell);
+    case 1: return mrbbc_find_ic_self(self, argv, name, argc, kw, cell);
+    default: return mrbbc_find_ic(0, argv, name, argc, kw, cell);
+  }
+}
+static int send_ic_found(int id, long meta, MV *ret, MV *argv, MV *blk, const char *name);
 int mrbbc_send_ic_blk(long meta, const MV *self, MV *ret, MV *argv, MV *blk, const char *name, void *cell) {
+  return send_ic_found(send_ic_find(meta, self, argv, name, cell), meta, ret, argv, blk, name);
+}
+
+/* KW_REC: the methods whose keyword register may be a record, from the table the main program gives ("ID:R:a,b,c;" for
+ * each: the method's number, the count of its required keywords, and its keywords' names, the required ones first). The
+ * names are made Symbols at the first call. One table: only a closed program has one. */
+static const char *kw_direct_text;
+void mrbbc_kw_direct(const char *table) {
+  if (kw_direct_text == NULL) kw_direct_text = table;
+}
+#if KWREC_ON
+typedef struct { MV *syms; unsigned char nreq, nall; } KwDirect;
+static KwDirect *kw_direct;
+static long kw_direct_n = -1;
+static void kw_direct_load(void) {
+  const char *p;
+  long top = -1;
+  kw_direct_n = 0;
+  if (kw_direct_text == NULL) return;
+  for (p = kw_direct_text; *p != '\0'; p = strchr(p, ';') + 1) {
+    const long id = strtol(p, NULL, 10);
+    if (id > top) top = id;
+  }
+  if (top < 0) return;
+  kw_direct = calloc((size_t)top + 1, sizeof *kw_direct);
+  if (kw_direct == NULL) return;
+  for (p = kw_direct_text; *p != '\0';) {
+    char *q;
+    const long id = strtol(p, &q, 10), nreq = strtol(q + 1, &q, 10);
+    const char *end = strchr(q, ';');
+    long n = 1, i;
+    const char *c;
+    for (c = q + 1; c < end; c++) n += *c == ',';
+    if (n <= 255 && nreq <= n) {
+      MV *syms = malloc((size_t)n * sizeof *syms);
+      if (syms != NULL) {
+        c = q + 1;
+        for (i = 0; i < n; i++) {
+          char one[256];
+          const char *e = memchr(c, ',', (size_t)(end - c));
+          if (e == NULL) e = end;
+          snprintf(one, sizeof one, "%.*s", (int)(e - c), c);
+          syms[i] = sym_value(intern(one));
+          c = e + 1;
+        }
+        kw_direct[id].syms = syms;
+        kw_direct[id].nreq = (unsigned char)nreq;
+        kw_direct[id].nall = (unsigned char)n;
+      }
+    }
+    p = end + 1;
+  }
+  kw_direct_n = top + 1;
+}
+/* whether the k pairs are keywords the method id binds without an error: Symbols of its names, each once, with every
+ * required one among them */
+static inline int kw_direct_takes(int id, const MV *pairs, long k) {
+  const KwDirect *d;
+  unsigned long seen = 0;
+  long i, j, req = 0;
+  if (kw_direct_n < 0) kw_direct_load();
+  if (id < 0 || id >= kw_direct_n || (d = &kw_direct[id])->syms == NULL) return 0;
+  if (d->nall > 64) return 0;
+  for (i = 0; i < k; i++) {
+    for (j = 0; j < d->nall; j++)
+      if (same_value(&pairs[2 * i], &d->syms[j])) break;
+    if (j == d->nall || (seen >> j & 1)) return 0;
+    seen |= 1UL << j;
+    req += j < d->nreq;
+  }
+  return req == d->nreq;
+}
+#endif
+
+/* A compact send with literal keywords (k pairs in the caller's registers at pairs; argv[argc + 1] is theirs to fill): a
+ * method that binds them from a record gets the record, any other callee the Hash of the pairs, made here as the site made
+ * it before (so the site's own builtins, when nothing answers, read a Hash too). */
+int mrbbc_send_ic_kw(long meta, const MV *self, MV *ret, MV *argv, MV *blk, const char *name, void *cell, const MV *pairs,
+                     long k) {
+  const long argc = meta >> 8;
+  const int id = send_ic_find(meta, self, argv, name, cell);
+  long i;
+#if KWREC_ON
+  if (id >= 0 && k <= KWREC_MAX && ((uintptr_t)pairs & 7) == 0 && !unwind_pending && kw_direct_takes(id, pairs, k)) {
+    argv[argc + 1] = kwrec_value(pairs, k);
+    if (!yield_only(id)) mrbbc_blk_promote(blk);
+    mrbbc_user_call_kw(id, ret, argv, blk, argc, 1);
+    argv[argc + 1] = nil_value();  /* (the record ends with the call: nothing may read it from the vector afterwards) */
+    return unwind_pending ? SEND_IC_UNWIND : id;
+  }
+#endif
+  if (id < 0 && unwind_pending) return SEND_IC_UNWIND;
+  mrbbc_hash_new(&argv[argc + 1], k);
+  for (i = 0; i < k; i++) mrbbc_hash_set(&argv[argc + 1], &pairs[2 * i], &pairs[2 * i + 1]);
+  return send_ic_found(id, meta, ret, argv, blk, name);
+}
+
+static int send_ic_found(int id, long meta, MV *ret, MV *argv, MV *blk, const char *name) {
   const long argc = meta >> 8, kw = (meta >> 7) & 1;
   const int miss = (int)(meta >> 2) & 3, mm = (int)(meta >> 5) & 3;
-  int id;
-  switch (meta & 3) {
-    case 0: id = mrbbc_find_ic(2, argv, name, argc, kw, cell); break;
-    case 1: id = mrbbc_find_ic_self(self, argv, name, argc, kw, cell); break;
-    default: id = mrbbc_find_ic(0, argv, name, argc, kw, cell); break;
-  }
   /* (a record stays one for a method that only yields, and for the site's own builtins when nothing here answers: the
    * site moves it to the heap before any of them that may keep it) */
   if (id >= 0) {

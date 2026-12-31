@@ -5199,7 +5199,10 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
                                 (static_cast<unsigned long>(pr.rest & 1) << 18) |
                                 (static_cast<unsigned long>(pr.kd & 1) << 19) |
                                 (strict_f << 20) |
-                                (fast_f << 21);
+                                (fast_f << 21) |
+                                // KW_REC: of a body with keyword parameters, which has no fast bit: its keyword register
+                                // may be a record, so a call without keywords needs no Hash (mrbbc_bind)
+                                ((method && kw_rec_on() && kw_direct_body(irep) ? 1UL : 0UL) << 21);
     if (vrest.on) {
       // a rest parameter that is not made (vrest_plan): its count, and its elements in the extra registers
       c.line("(let " + c.given + " long (call long &\"mrbbc_vrest_bind\" " + c.reg(1) + " " + c.reg(vrest.ext) + " %1 %3 " +
@@ -5266,6 +5269,11 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     if (!reqkw.empty()) {
       add_data(sh, "mrbbc_reqkw_names", reqkw);
       c.line("(eval (call void &\"mrbbc_reqkw\" @\"mrbbc_reqkw_names\"))");
+    }
+    const std::string kwd = kw_direct_table(sh);  // KW_REC: the methods that take their keywords from a record
+    if (!kwd.empty()) {
+      add_data(sh, "mrbbc_kw_direct_names", kwd);
+      c.line("(eval (call void &\"mrbbc_kw_direct\" @\"mrbbc_kw_direct_names\"))");
     }
     if (!sh.cslot_id.empty()) {
       // STATIC_CONST: the slots of the constants (mrbbc_getconst_ds), zeroed: nothing is defined yet

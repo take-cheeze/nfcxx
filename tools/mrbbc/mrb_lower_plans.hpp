@@ -9243,6 +9243,28 @@ void yield_only_data(Shared &sh) {
   add_data(sh, "mrbbc_yield_only", bits);
 }
 
+// The data item mrbbc_kw_direct_names (KW_REC): "ID:R:a,b,c;" for each method whose body takes its keywords from a record
+// (kw_direct_body): its number, the count of its required keywords, and its keywords' names with the required ones first.
+// The main program hands it to the runtime (mrbbc_kw_direct, as mrbbc_reqkw its table), whose compact send of literal
+// keywords (mrbbc_send_ic_kw) gives such a method the record when the call's keys are names of that list, and the Hash to
+// any other callee.
+std::string kw_direct_table(const Shared &sh) {
+  std::string t;
+  if (!kw_rec_on()) return t;
+  for (std::size_t m = 0; m < sh.methods.size(); ++m) {
+    const int id = g_method_base + static_cast<int>(m);
+    if (sh.methods[m] == nullptr || id == sh.dm_id || id == sh.dyn_reader || id == sh.dyn_writer) continue;
+    if (sh.pruned.count(sh.methods[m]) != 0 || sh.dm_bodies.count(sh.methods[m]) != 0) continue;
+    std::vector<std::string> names;
+    std::size_t nreq = 0;
+    if (!kw_direct_body(*sh.methods[m], &names, &nreq)) continue;
+    t += std::to_string(id) + ":" + std::to_string(nreq) + ":";
+    for (std::size_t i = 0; i < names.size(); ++i) t += (i != 0 ? "," : "") + names[i];
+    t += ";";
+  }
+  return t;
+}
+
 // After the instruction at mark: a site whose call another path lowered (a builtin of the name, send, the shared dispatcher's
 // find_and_call, ...) moves its record to the heap at the start of the call's code.
 void pblk_fallback(Ctx &c, std::streamoff mark) {

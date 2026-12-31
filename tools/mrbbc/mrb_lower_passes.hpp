@@ -914,6 +914,7 @@ void emit_kwargs(Ctx &c, const std::string &argv, unsigned n, unsigned kidx, uns
     return;
   }
   const std::string h = "kwhash" + std::to_string(c.pc);
+  const std::size_t kw_at = static_cast<std::size_t>(c.body.tellp());
   c.add_slot(h, kV());
   c.line("(eval (call void &\"mrbbc_hash_new\" $\"" + h + "\" (const long " + num(k) + ")))");
   for (unsigned i = 0; i < k; ++i) {
@@ -922,6 +923,16 @@ void emit_kwargs(Ctx &c, const std::string &argv, unsigned n, unsigned kidx, uns
   std::string p = c.fresh();
   c.line("(let " + p + " (ptr unsigned_char) (offset $\"" + argv + "\" " + num(kV() * (static_cast<long long>(n) + 1)) + "))");
   c.line("(copy " + vsize() + " " + p + " $\"" + h + "\")");
+  // KW_REC: where this code is, for a compact send that takes the pairs themselves (kw_rec_send)
+  c.kw_pc = SIZE_MAX;
+  if (g_report == nullptr && kw_at <= c.body.size() && static_cast<std::size_t>(c.body.tellp()) == c.body.size()) {
+    c.kw_pc = c.pc;
+    c.kw_at = kw_at;
+    c.kw_code = c.body.text().substr(kw_at);
+    c.kw_argv = argv;
+    c.kw_idx = kidx;
+    c.kw_k = k;
+  }
 }
 
 // IVAR_MODULE (module_slot_hint, defined with the layouts): the slot a module's instance method or accessor reads its

@@ -1125,6 +1125,11 @@ struct Ctx {
   int vis_guess = 0;   // the value store_int_const last gave $"visibility" (a def_rom site's guess)
   std::string given;   // the IR name of the count of optional parameters a method or a block was given (empty for the others)
   unsigned kdict = 0; // the register of the keyword hash (R(len+1)) of a body with keyword parameters, 0 for none
+  // KW_REC: the keyword Hash that emit_kwargs last built: its instruction, where its code is in the body and that code, the
+  // argument vector it went to, the register of the first pair and the count of pairs (kw_rec_send)
+  std::size_t kw_pc = SIZE_MAX, kw_at = 0;
+  std::string kw_code, kw_argv;
+  unsigned kw_idx = 0, kw_k = 0;
   // PACKED_ELEM: the send (its pc) whose receiver the GETIDX before it left as the packed array and the index, when the flag
   // is set: the record's address, and the member's accessor (lower_send's prologue)
   std::size_t elem_pc = SIZE_MAX;
@@ -1400,6 +1405,7 @@ bool g_inline_calls = true;
 // ivar and send cells compare the epoch itself, which starts at 1 so that a zeroed cell never matches
 bool g_rt_direct = true;
 bool g_blk_rec_wide = true;  // LowerOptions::no_blk_rec_wide off: records at sites in block bodies and in bodies with a catch table (BLK_REC_WIDE)
+bool g_kw_rec = true;  // LowerOptions::no_kw_rec off: literal keywords of a compact send are a record (KW_REC)
 bool g_blk_rec_dyn = true;  // LowerOptions::no_blk_rec_dyn off: a literal block of a compact send is a record (BLK_REC_DYN)
 bool g_frame_reuse = true;  // LowerOptions::no_frame_reuse off: a heap frame is handed back at the function's exit (FRAME_REUSE)
 bool g_thread_state = false;  // --thread-state
@@ -6483,6 +6489,9 @@ void hint_const_attr_names(Shared &sh) {
 bool attr_value_dead(const mrb::Irep *root, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t i);
 
 // The rest of the lowering, in the order it is defined: one translation unit, so a part sees everything above it.
+bool kw_rec_on();  // KW_REC (defined with KW_REBUILD below)
+std::string kw_direct_table(const Shared &sh);
+bool kw_direct_body(const mrb::Irep &body, std::vector<std::string> *names = nullptr, std::size_t *nreq = nullptr);
 #include "mrb_lower_passes.hpp"
 bool core_module_method(const Shared &sh, const std::string &name);  // (mrb_lower_plans.hpp)
 #include "mrb_lower_send.hpp"
@@ -6567,6 +6576,63 @@ void elide_kw_rebuild(const mrb::Irep &irep, std::vector<mrb::Insn> &insns) {
     insns[i].args.clear();
   }
 }
+// KW_REC (docs/notes/mrbbc-pathb.md, "Keywords without a Hash"). Whether a method's body reads its keyword register only by
+// KEY_P, KARG and KEYEND: named keywords, no `**` parameter, and no other read of the register in the body (by each
+// opcode's reads, as KW_REBUILD asks: the rebuild after KEYEND is gone, or nothing reads what it wrote) nor from a block
+// below it. Such a body takes the keywords of a call as a record of the caller's registers (mrbrt.c's kwrec_*), and an
+// empty record for a call without keywords, where bind made a Hash. This is a property of the body's own bytecode. names
+// gets the keywords, the required ones first, and nreq their count.
+bool kw_rec_on() {
+  return g_kw_rec && compact_sends() && g_value_bytes == 8 && g_pointer_bytes == 8 && !g_rc_counts;
+}
+bool kw_direct_body(const mrb::Irep &body, std::vector<std::string> *names, std::size_t *nreq) {
+  Params p;
+  if (!body_params(body, p) || p.kd == 0 || p.kdict || nokey_body(body)) return false;
+  const unsigned dict = static_cast<unsigned>(p.len() + 1);
+  bool keyend = false;
+  std::vector<std::string> opt;
+  for (const mrb::Insn &in : decode_lowered(body)) {
+    switch (in.op) {
+      case mrb::OP_KEYEND:
+        keyend = true;
+        continue;
+      case mrb::OP_KEY_P: {
+        const std::string &name = sym_at(body, in.args[1], in.pc);
+        if (std::find(opt.begin(), opt.end(), name) == opt.end()) opt.push_back(name);
+        continue;
+      }
+      case mrb::OP_KARG: case mrb::OP_BLKPUSH: case mrb::OP_DEBUG:
+        continue;
+      case mrb::OP_EXCEPT: case mrb::OP_RAISEIF:
+        if (in.args.at(0) == dict) return false;
+        continue;
+      case mrb::OP_RESCUE:
+        if (in.args.at(0) == dict || in.args.at(1) == dict) return false;
+        continue;
+      default: break;
+    }
+    if (is_send(in.op) && in.args.size() >= 2 && (in.args[1] >= body.syms.size() || body.syms[in.args[1]] == "binding")) return false;
+    const RegUse u = reg_use(in);
+    if (u.all) return false;
+    for (unsigned r : u.use) {
+      if (r == dict) return false;
+    }
+  }
+  if (!keyend || kw_rebuild_reached_below(body, dict)) return false;
+  std::vector<std::string> all = required_keywords(body);
+  const std::size_t req = all.size();
+  all.insert(all.end(), opt.begin(), opt.end());
+  if (all.empty() || all.size() > 64) return false;
+  std::set<std::string> once(all.begin(), all.end());
+  if (once.size() != all.size()) return false;
+  for (const std::string &n : all) {
+    if (n.empty() || n.size() > 200 || n.find_first_of(",;:") != std::string::npos) return false;
+  }
+  if (names != nullptr) *names = all;
+  if (nreq != nullptr) *nreq = req;
+  return true;
+}
+
 #include "mrb_lower_summ.hpp"
 #include "mrb_lower_insn.hpp"
 
@@ -7076,6 +7142,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_frame_reuse = !options.no_frame_reuse;
   g_blk_rec_dyn = !options.no_blk_rec_dyn;
   g_blk_rec_wide = !options.no_blk_rec_wide;
+  g_kw_rec = !options.no_kw_rec;
   g_thread_state = options.thread_state;
   g_no_mul_inline = options.no_mul_inline;
   g_sym_ids = options.sym_ids && !options.module_mode;
@@ -8378,6 +8445,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_frame_reuse = !options.no_frame_reuse;
   g_blk_rec_dyn = !options.no_blk_rec_dyn;
   g_blk_rec_wide = !options.no_blk_rec_wide;
+  g_kw_rec = !options.no_kw_rec;
   g_thread_state = options.thread_state;
   g_no_mul_inline = options.no_mul_inline;
   g_sym_ids = options.sym_ids && !options.module_mode;

@@ -234,6 +234,9 @@ struct LowerOptions {
   // --no-blk-rec-wide: BLK_REC_WIDE off; a literal block is a record only at a site of a method's or the main program's
   // body without a catch table, not in a block body or a body with rescue or ensure
   bool no_blk_rec_wide = false;
+  // --no-kw-rec: KW_REC off; a compact send with literal keywords builds their Hash at the site as before, and a body that
+  // only binds its keywords gets a new empty Hash for a call without any
+  bool no_kw_rec = false;
   // --thread-state: the runtime's state of one thread of execution is thread-local (a runtime built with MRBBC_THREADS=1): the
   // lowered code declares the names it reaches so (the frame chain, the alias owner, the pending exit, the Float return's
   // request), and keeps reaching them by name. The epochs stay the process's.

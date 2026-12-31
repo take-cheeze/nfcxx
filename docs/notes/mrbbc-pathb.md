@@ -3368,6 +3368,33 @@ own frame is on the heap, the owners `mrbbc_clo_own_nested` gives (`mrbbc_block_
 for the disp of `--max-depth`). A promotion copies all of it (`clo_copy`). The bodies of `define_method` are left out.
 
 `--no-blk-rec-wide` turns both off, and so does `--module`.
+#### Keywords without a Hash (KW_REC)
+
+A call with literal keywords, `o.f(x, a: 1, b: y)`, built a Hash of the pairs at the site, which the callee's prologue
+took apart again (KARG removes each key, KEYEND reports what is left), and a method with keyword parameters called without
+any got a new empty Hash from the bind. With compact sends, in the 8-byte word layout:
+
+- The lowering lists the methods whose body reads its keyword register only by KEY_P, KARG and KEYEND
+  (`kw_direct_body`: named keywords, no `**` parameter, no other read of the register in the body or from a block below
+  it, as KW_REBUILD asks). The main program hands the list to the runtime (`mrbbc_kw_direct`, "ID:R:names;": the method's
+  number, the count of required keywords, the names with the required ones first). Such a body's shape has bit 21 set
+  (the fast bit of a body without keyword parameters), and `mrbbc_bind` leaves the empty record, the Integer 0, in its
+  keyword register for a call without keywords.
+- A compact send whose Hash this instruction's `emit_kwargs` built, with nothing between that code and the send that
+  calls, branches or names the vector, takes the code out and becomes `mrbbc_send_ic_kw`, which gets the address of the
+  pairs in the caller's registers and their count (up to 7). The runtime looks the method up first. For a method of the
+  list whose names hold every key of the call, once, with every required one given, argv[n + 1] is a record: an Integer
+  holding the pairs' address and count. KEY_P and KARG find a key in the pairs, and KEYEND has nothing to report. For
+  any other callee (a `**rest` body, a method without keyword parameters, method_missing, a define_method body, a
+  native, the site's own builtins when nothing answers) and any call the check refuses (an unknown or a missing
+  keyword, a key that is no Symbol), the runtime builds the Hash as the site did and goes on as `mrbbc_send_ic_blk`
+  does, so every error reads as before.
+
+The record is sound because only a listed body ever sees one and such a body cannot hand its keyword register to
+anything; the pairs are the call's own registers, above the locals, which nothing writes while the callee runs; and a
+method defined at run time is not in the list. A Hash is never an Integer, so the three readers tell the two apart, and a
+listed body called any other way (a static call, `send`, a splat) still gets a Hash. `--no-kw-rec` turns the rule off;
+the runtime keeps to the Hash with counted references, a moving collector or small symbols.
 
 #### Floats across calls
 

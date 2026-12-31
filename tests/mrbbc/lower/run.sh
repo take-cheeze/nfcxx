@@ -1238,6 +1238,22 @@ for form in "--compact --sym-names:1:1:1" "--compact --sym-names --no-blk-rec-wi
   [ "$nested:$recs:$drops" = "$rest" ] || { echo "FAIL wide block records ($flags): $nested nested records, $recs records in a body with a rescue and $drops registers dropped after a protect call (as nested:records:drops), $rest expected"; fail=1; }
 done
 
+# KW_REC: the literal keywords of a compact send are the pairs in the caller's registers (kw_rec_rounds.rb runs one site
+# against callees that bind keywords, take `**rest`, take the Hash as an argument, are method_missing and are redefined):
+# the site calls mrbbc_send_ic_kw and builds no Hash, and the main program gives the runtime the methods that only bind
+# their keywords, K#f here and not H#f with its `**rest` (method numbers 1 and 2). Not with --no-kw-rec, and not without
+# compact sends.
+printf 'class K\n  def f(x, a:, b: 2) = x + a + b\nend\nclass H\n  def f(x, **o) = o.size\nend\ndef site(o, n)\n  o.f(n, a: 1, b: n)\nend\nsite(K.new, 2) + site(H.new, 1)\n' > "$work/kwrec.rb"
+for form in "--compact --sym-names:1:0:1" "--compact --sym-names --no-kw-rec:0:1:0" ":0:1:0"; do
+  flags=${form%%:*}; rest=${form#*:}
+  # shellcheck disable=SC2086
+  ir=$(aryinc_ir kwrec $flags)
+  sends=$(printf '%s\n' "$ir" | grep -c '&"mrbbc_send_ic_kw"')
+  hashes=$(printf '%s\n' "$ir" | grep -c '&"mrbbc_hash_new"')
+  table=$(printf '%s\n' "$ir" | grep -c 'data "mrbbc_kw_direct_names".*"1:1:a,b;\\000"')
+  [ "$sends:$hashes:$table" = "$rest" ] || { echo "FAIL keyword records ($flags): $sends sends of the pairs, $hashes Hashes built at the site and $table tables of K#f alone, $rest expected"; fail=1; }
+done
+
 # CHR_SET: include? of a constant that is always one frozen literal is a bit test. Not for a literal that is not frozen, a
 # constant with two values or one set on one side of a jump, a program with a const_set, a core include? of the program's, or
 # with --module (chr_set*.rb run such programs). The byte of s[i] is read with no call.
