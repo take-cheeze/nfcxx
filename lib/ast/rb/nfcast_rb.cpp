@@ -791,6 +791,16 @@ struct I2F final : Expr {  // (i2f double X): X is an integer, kept sign-extende
   u64 eval(Frame& f) override { return bits_of_f64(static_cast<double>(static_cast<i64>(x->eval(f)))); }
 };
 
+struct F2I final : Expr {  // (cf2i long X): the truncation of a double that fits a long; any other aborts, as the IR's trap
+  std::unique_ptr<Expr> x;
+  explicit F2I(std::unique_ptr<Expr> e) : x(std::move(e)) {}
+  u64 eval(Frame& f) override {
+    double d = f64_of(x->eval(f));
+    if (!(d >= -9223372036854775808.0 && d < 9223372036854775808.0)) std::abort();
+    return static_cast<u64>(static_cast<i64>(d));
+  }
+};
+
 constexpr int kMaxArgs = 16;
 
 struct CallMod final : Expr {  // a call of a module function
@@ -1515,6 +1525,11 @@ struct Builder {
       if (auto* c = dynamic_cast<Const*>(e.get()))
         return std::make_unique<Const>(bits_of_f64(static_cast<double>(static_cast<i64>(c->v))));
       return std::make_unique<I2F>(std::move(e));
+    }
+    if (h == "cf2i" && x.kids.size() == 3) {
+      if (Ty t = type(x.kids[1]); t.rep != Rep::W64 || t.size != 8) fail("cf2i into a type other than a 64-bit integer");
+      if (!is_double(x.kids[2])) fail("cf2i of an operand that is not a double");
+      return std::make_unique<F2I>(expr(x.kids[2]));
     }
     static const std::map<std::string, FOp> fops = {{"fadd", FOp::Add}, {"fsub", FOp::Sub}, {"fmul", FOp::Mul},
                                                      {"fdiv", FOp::Div}, {"lt.f", FOp::Lt}, {"le.f", FOp::Le}};
