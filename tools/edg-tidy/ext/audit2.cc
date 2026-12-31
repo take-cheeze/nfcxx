@@ -1125,7 +1125,10 @@ void more_nullptr(const TokenPass &pass, const Decls &decls) {
   const auto report = [&](size_t i) {
     report_once(pass, t[i].line, t[i].col, check, "use nullptr", {{t[i].offset, t[i].len, "nullptr"}});
   };
-  const auto zero = [&](size_t i) { return i < n && t[i].kind == EDG_TOK_NUMBER && t[i].text == "0"; };
+  const auto zero = [&](size_t i) {
+    return i < n && t[i].kind == EDG_TOK_NUMBER && t[i].text[0] == '0' &&
+           t[i].text.find_first_not_of("uUlL", 1) == std::string::npos;
+  };
   const auto null = [&](size_t i) { return zero(i) || (i < n && t[i].is_id("NULL")); };
   const auto pointer = [&](const std::string &name) {
     const Decl *d = decls.var(name);

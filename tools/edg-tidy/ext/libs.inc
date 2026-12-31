@@ -913,7 +913,20 @@ static void lib_outside(a_source_correspondence *sc) {
         (sc->decl_position.seq != b->position.seq || sc->decl_position.column > b->position.column) &&
         (sc->decl_position.seq != b->end_position.seq || sc->decl_position.column < b->end_position.column)) return;
   }
-  lib_report(sc->decl_position, "llvmlibc-implementation-in-namespace",
+  /* An unnamed `struct` or `union` is where its keyword is, not its `{`. */
+  a_source_position pos = sc->decl_position;
+  if (line > 0 && (size_t)line <= g_line_starts.size()) {
+    const size_t at = g_line_starts[line - 1] + g_columns.byte_col((uint32_t)line, (uint32_t)pos.column) - 1;
+    if (at < g_text.size() && g_text[at] == '{') {
+      size_t end = g_text.find_last_not_of(" \t", at == 0 ? 0 : at - 1), from = end;
+      while (from != std::string::npos && from > 0 && isalpha((unsigned char)g_text[from - 1])) --from;
+      const std::string word = from == std::string::npos ? std::string() : g_text.substr(from, end - from + 1);
+      if (from >= g_line_starts[line - 1] && (word == "struct" || word == "union" || word == "class")) {
+        pos.column -= (a_column_number)(at - from);
+      }
+    }
+  }
+  lib_report(pos, "llvmlibc-implementation-in-namespace",
              "declaration must be enclosed within the 'LIBC_NAMESPACE_DECL' namespace", "outside");
 }
 
@@ -1586,6 +1599,26 @@ static void lib_local_statics(a_scope_ptr scope) {
   }
 }
 
+/* A default member initializer calls its constructor whether or not one is
+   ever run; `s = ""` is reported at the `""`, the braced forms where they start. */
+static void lib_field_initializers(a_type_ptr t) {
+  t = t != NULL ? skip_typerefs(t) : NULL;
+  if (t == NULL || !tidy_is_class(t)) return;
+  for (a_field_ptr f = t->variant.class_struct_union.field_list; f != NULL; f = f->next) {
+    a_dynamic_init_ptr d = f->has_initializer ? f->initializer : NULL;
+    if (d == NULL || d->kind != dik_constructor || !lib_has_default(d->variant.constructor.args)) continue;
+    a_source_position pos = f->initializer_range.start;
+    a_line_number line = 0;
+    if (pos.seq == 0 || !tidy_in_primary(&pos, &line) || line <= 0 || (size_t)line > g_line_starts.size()) continue;
+    size_t at = g_line_starts[line - 1] + g_columns.byte_col((uint32_t)line, (uint32_t)pos.column) - 1;
+    if (at < g_text.size() && g_text[at] == '=') {
+      size_t next = g_text.find_first_not_of(" \t", at + 1);
+      if (next != std::string::npos && g_text[next] != '{') pos.column += (a_column_number)(next - at);
+    }
+    lib_default_ctor(d, pos);
+  }
+}
+
 static RegisterSem lib_reg([] {
   SemExtension e;
   e.expr = [](an_expr_node_ptr x) {
@@ -1604,6 +1637,7 @@ static RegisterSem lib_reg([] {
     lib_field_callees(t);
     lib_class_instantiations(t);
     lib_type(t);
+    lib_field_initializers(t);
   };
   e.scope = lib_scope;
   e.ctor = lib_default_element;
