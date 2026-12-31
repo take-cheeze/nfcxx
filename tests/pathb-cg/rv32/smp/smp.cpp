@@ -8,6 +8,13 @@
 
 static void put(const char *s) { while (*s) *(volatile char *)0x10000000 = *s++; }
 static std::atomic<int> failed;
+static void put_num(uint32_t n) {
+  char buf[11];
+  int at = 10;
+  buf[at] = 0;
+  do buf[--at] = (char)('0' + n % 10); while ((n /= 10) != 0);
+  put(buf + at);
+}
 static void check(const char *what, bool ok) {
   put(ok ? "ok: " : "FAIL: ");
   put(what);
@@ -15,7 +22,11 @@ static void check(const char *what, bool ok) {
   if (!ok) failed = 1;
 }
 
-static volatile uint32_t plain; // the control: harts that run at once lose updates of it
+// The control. Every hart waits halfway through its rounds until all are there (`half`), so all are inside the loop at once:
+// that is certain. That updates of a plain counter are then lost is likely but a matter of how the emulator's threads are
+// scheduled, so the count is printed and is no check.
+static volatile uint32_t plain;
+static std::atomic<int> half;
 static std::atomic<uint32_t> a32;
 static std::atomic<uint64_t> a64;
 struct Three { uint32_t a, b, c; };
@@ -48,6 +59,10 @@ extern "C" void hart_main(int hart) {
   while (arrived.load() < HARTS) {}
   if (once() == 42) seen_once.fetch_add(1);
   for (int i = 0; i < ROUNDS; i++) {
+    if (i == ROUNDS / 2) {
+      half.fetch_add(1);
+      while (half.load() < HARTS) {}
+    }
     plain = plain + 1;
     a32.fetch_add(1, std::memory_order_relaxed);
     a64.fetch_add(0x100000001ull);
@@ -67,7 +82,10 @@ extern "C" void hart_main(int hart) {
   while (done.load() < HARTS) {}
   const uint32_t all = HARTS * ROUNDS;
   const Three t = a3.load();
-  check("the harts race (a plain counter loses updates)", plain < all);
+  put("ok: the plain counter lost ");
+  put_num(all - plain);
+  put(" updates\n");
+  check("the harts run at once (all met halfway through the rounds)", half.load() == HARTS);
   check("atomic<uint32_t>", a32.load() == all);
   check("atomic<uint64_t>", a64.load() == all * 0x100000001ull);
   check("atomic of 12 bytes", t.a == all && t.b == 2 * all && t.c == 3 * all);

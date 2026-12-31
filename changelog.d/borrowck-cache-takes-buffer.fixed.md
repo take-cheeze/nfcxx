@@ -1,0 +1,1 @@
+- The borrow checker's `--cache` key now covers whether a callee moves a container's buffer away (`--lenient-init`): two programs with the same caller text and callee summary but different callee bodies could get each other's kept result.

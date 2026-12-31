@@ -461,7 +461,8 @@ else echo "FAIL jump threading"; fail=1; fi
 
 # a slot that one way to a block wrote and a call on the other way may have written is read at the end of the call's way only
 # (Opt::forward, PartHeld: the read behind the block's branch is a phi); a block marked `rare` goes behind the function's
-# others; a branch one of whose ways gives a phi its constant goes where that decides (jumpthread)
+# others; a branch one of whose ways gives a phi its constant goes where that decides (jumpthread: no constant is made for
+# the test), but not where its other way already goes
 cat > "$work/partial.il" <<'EOF'
 export function l $pl(l %c, l %v, l %g) {
 @start
@@ -527,6 +528,22 @@ export function w $ja(w %x, w %y) {
 @no
 	ret 20
 }
+export function w $jb(w %x, w %y) {
+@start
+	jnz %y, @s, @q
+@q
+	%t =w call $rr_slow(w %y)
+	jmp @j
+@s
+	jnz %x, @j, @no
+@j
+	%p =w phi @s 0, @q %t
+	jnz %p, @yes, @no
+@yes
+	ret 10
+@no
+	ret 20
+}
 EOF
 cat > "$work/partial.c" <<'EOF'
 long *kept;
@@ -535,18 +552,21 @@ void pl_set(long *p) { *p = 77; }
 void pl_bump(void) { *kept += 1; }
 int rr_slow(int x) { return x - 9; }
 long pl(long, long, long), pc(long, long, long);
-int rr(int), ja(int, int);
+int rr(int), ja(int, int), jb(int, int);
 int main(void) {
   if (pl(1, 30, 1) != 30 || pl(0, 30, 2) != 77 || pl(1, 30, 0) != 0 || pl(0, 30, 0) != 0 || *kept != 77) return 1;
   if (pc(1, 30, 1) != 31 || pc(0, 30, 2) != 78 || pc(1, 30, 0) != 0) return 2;   /* (a call between: the slot is read behind it) */
   if (rr(4) != 5 || rr(0) != -9) return 3;
   if (ja(1, 9) != 10 || ja(0, 9) != 20 || ja(0, 12) != 10) return 4;
+  /* (the way that knows the phi goes where the branch's other way already goes: both stay) */
+  if (jb(1, 3) != 20 || jb(0, 3) != 20 || jb(1, 0) != 10 || jb(0, 0) != 10) return 5;
   return 0;
 }
 EOF
 if "$cg" -o "$work/partial.s" "$work/partial.il" && cc -o "$work/partial" "$work/partial.c" "$work/partial.s" && "$work/partial" &&
    [ "$(awk '/^pl:/ { f = 1 } /^pc:/ { f = 0 } f && /callq pl_set/ { s = 1; next } f && /movq -[0-9]+\(%rbp\), %r/ { n++; if (s) a++ } { s = 0 } END { print n + 0, a + 0 }' "$work/partial.s")" = "1 1" ] &&
-   [ "$(awk '/^rr:/ { f = 1 } /^ja:/ { f = 0 } f && /ret$/ && !r { r = NR } f && /rr_slow/ { c = NR } END { print (r && c > r) ? "last" : "first" }' "$work/partial.s")" = last ]; then
+   [ "$(awk '/^rr:/ { f = 1 } /^ja:/ { f = 0 } f && /ret$/ && !r { r = NR } f && /rr_slow/ { c = NR } END { print (r && c > r) ? "last" : "first" }' "$work/partial.s")" = last ] &&
+   [ "$(awk '/^ja:/ { f = 1 } /^jb:/ { f = 0 } f && /movl \$1, %e/ { n++ } END { print n + 0 }' "$work/partial.s")" = 0 ]; then
   echo "ok partial loads and rare blocks"
 else echo "FAIL partial loads and rare blocks"; fail=1; fi
 

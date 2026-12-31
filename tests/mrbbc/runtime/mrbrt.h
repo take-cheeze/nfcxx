@@ -990,6 +990,9 @@ void mrbbc_symtab_extra(long total);
 void mrbbc_static_mixins(void);
 void mrbbc_core_first_name(const char *name);
 void mrbbc_static_names_init(const char *const *names, long n);
+/* COMPUTED_SEND_GUARD: the names a computed send may not select, each between spaces: strict whatever the receiver's
+ * method is, own when the receiver has no method of the program's of the name (the lowering's flow_guard_names) */
+void mrbbc_send_guard_init(const char *strict, const char *own);
 int mrbbc_find_shared_i(long finder, const MV *self, const MV *recv, int sym, long argc, long kw);
 int mrbbc_find_any_i(const MV *self, int sym, long argc, long kw);
 int mrbbc_find_send_self_i(const MV *self, const MV *recv, int sym, long argc, long kw);

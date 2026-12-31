@@ -101,41 +101,90 @@ def octal?(c)
   c >= 48 && c <= 55
 end
 
-# The name in the (struct "N") at I, and the index after it, or nil for another form or a name with an escape.
-def struct_name_at(text, i)
-  return nil unless text.byteslice(i, 9) == '(struct "'
-  j = text.index('"', i + 9)
-  return nil unless j && text.getbyte(j + 1) == 41
-  s = text.byteslice(i + 9, j - i - 9)
-  s.include?('\\') ? nil : [s.b, j + 2]
-end
+# Whether a byte ends an atom: a space, a parenthesis or a quote.
+ATOM_END_BYTE = SPACE_BYTE.dup.tap do |a|
+  a[34] = true
+  a[40] = true
+  a[41] = true
+end.freeze
+
+# Whether a byte starts an atom whatever follows it: any but a space, a parenthesis, a quote and a sigil.
+ATOM_START_BYTE = ATOM_END_BYTE.map { |x| !x }.tap do |a|
+  a[36] = false
+  a[38] = false
+  a[64] = false
+end.freeze
 
 # The list of top-level forms of TEXT. A form is an Array, or an atom (String, IRStr, IRSym). Equal atoms and equal names are one
 # String: a module says the names of its functions and types, hundreds of bytes each, over and over. A (struct "N"), and a (ptr T) or a
 # (const T) of a type, is one Array wherever it is said (nearly a third of the forms are types, and few differ), so no code may
 # change a type in place, or tell two places by it.
+# The names of the union objects that TEXT has a record of: (borrow-layout (union "N") SIZE ALIGN (field "<union0>" 0 (union-of ...))),
+# as the C++ front end prints it for a union that a slot holds or points to. NAME, as the text has it => true; nil for none.
+UNION_RECORD = '(borrow-layout (union "'.freeze
+UNION_OBJECT = {} # the names of the modules read so far (the lookup of a template's `addr` argument)
+UNION_FIELD = ' (field "<union0>" 0 (union-of '.freeze
+def union_objects(text)
+  out = nil
+  at = text.index(UNION_RECORD)
+  while at
+    from = at + UNION_RECORD.length
+    q = text.index('"', from)
+    break unless q
+    # (after the name: `) SIZE ALIGN`, then the one field)
+    f = text.index(' (', q)
+    (out ||= {})[text.byteslice(from, q - from)] = true if f && text.byteslice(f, UNION_FIELD.length) == UNION_FIELD && !text.byteslice(q, f - q).include?("\n")
+    at = text.index(UNION_RECORD, q)
+  end
+  out
+end
+
 def parse_forms(text)
+  unions = union_objects(text)
+  unions.each_key { |k| UNION_OBJECT[k] = true } if unions
   # The items of the forms that are open, one after the other, and where each form starts. A form is made when it ends, of the size
   # that it has: one that grew item by item would keep room for eight.
   cur = []
   open = []
   known = {}
-  structs = {} # NAME => (struct "NAME")
+  # The bytes between two quotes, as TEXT has them and without an escape => the String of them in KNOWN. (Nearly every string of a
+  # module was said before: one found here costs its slice, not a binary copy and a pair from read_string as well.)
+  quoted = {}
+  structs = {} # NAME, as TEXT has it => (struct "NAME")
   pointers = {} # the object_id of a T => (ptr T)
   consts = {}
   i = 0
   n = text.bytesize
+  pad = text + ' ' # (an atom ends in it, so the scan for its end needs no bound)
   sp = SPACE_BYTE
+  ends = ATOM_END_BYTE
+  plain = ATOM_START_BYTE
+  short = {} # 256 ** L + the bytes of an atom of L < 7 bytes, as the digits of a number => the atom
   while i < n
     c = text.getbyte(i)
-    if sp[c]
+    if plain[c]
+      # An atom. One of a few bytes is found by them as a number, without a String of it.
+      j = i + 1
+      k = 256 + c
+      stop = i + 6
+      while j < stop && !ends[d = pad.getbyte(j)]
+        k = k * 256 + d
+        j += 1
+      end
+      if ends[d = pad.getbyte(j)]
+        cur << (short[k] ||= (s = text.byteslice(i, j - i); known[s] ||= s.freeze))
+      else
+        j += 1
+        j += 1 until ends[d = pad.getbyte(j)]
+        s = text.byteslice(i, j - i)
+        cur << (known[s] ||= s.freeze)
+      end
+      i = d == 32 ? j + 1 : j
+    elsif c == 32
       i += 1
-    elsif c == 40 && text.getbyte(i + 1) == 115 && text.getbyte(i + 8) == 34 && text.getbyte(i + 6) == 116 && (s, j = struct_name_at(text, i)) && s
-      cur << (structs[s] ||= [STRUCT_HEAD, IRStr.new(known[s] ||= s.freeze)].freeze)
-      i = j
-    elsif c == 40
-      open << cur.length
+    elsif c == 10
       i += 1
+      i += 1 while text.getbyte(i) == 32
     elsif c == 41
       raise BadIR, "unbalanced ')' in IR" if open.empty?
       # (Not pop(n): CRuby's result shares CUR's buffer, so the next item would copy all of it, for each form of a module.)
@@ -150,20 +199,52 @@ def parse_forms(text)
       end
       cur << done
       i += 1
-    elsif c == 34
-      s, i = read_string(text, i)
-      cur << IRStr.new(known[s] ||= s.freeze)
-    elsif (c == 36 || c == 64 || c == 38) && i + 1 < n && text.getbyte(i + 1) == 34
-      s, i = read_string(text, i + 1)
-      sig = c == 36 ? SIGIL_DOLLAR : (c == 64 ? SIGIL_AT : SIGIL_AMP)
-      cur << IRSym.new(sig, known[s] ||= s.freeze)
-    else
-      j = i + 1
-      while j < n
-        d = text.getbyte(j)
-        break if sp[d] || d == 40 || d == 41 || d == 34
-        j += 1
+    elsif c == 40
+      # (struct "N") with no escape in N
+      if text.getbyte(i + 1) == 115 && text.getbyte(i + 8) == 34 && text.getbyte(i + 6) == 116 && text.getbyte(i + 2) == 116 &&
+         text.getbyte(i + 3) == 114 && text.getbyte(i + 4) == 117 && text.getbyte(i + 5) == 99 && text.getbyte(i + 7) == 32 &&
+         (j = text.index('"', i + 9)) && text.getbyte(j + 1) == 41 &&
+         (done = structs[raw = text.byteslice(i + 9, j - i - 9)] || new_struct_form(raw, structs, known))
+        cur << done
+        i = j + 2
+      elsif unions && text.getbyte(i + 1) == 117 && text.getbyte(i + 7) == 34 && text.getbyte(i + 6) == 32 && text.getbyte(i + 2) == 110 &&
+            text.getbyte(i + 3) == 105 && text.getbyte(i + 4) == 111 && text.getbyte(i + 5) == 110 &&
+            (j = text.index('"', i + 8)) && text.getbyte(j + 1) == 41 && unions[raw = text.byteslice(i + 8, j - i - 8)] &&
+            (done = structs[raw] || new_struct_form(raw, structs, known))
+        # (union "N") of a union object that has a record (union_objects) is read as (struct "N"): a struct whose one field is the
+        # (union-of ...) of the members ("Union objects" in the note). Any other (union "N") stays what it was.
+        cur << done
+        i = j + 2
+      else
+        open << cur.length
+        i += 1
       end
+    elsif c == 34
+      q = text.index('"', i + 1)
+      if q && (s = quoted[raw = text.byteslice(i + 1, q - i - 1)])
+        i = q + 1
+      else
+        s, i = read_string(text, i)
+        s = known[s] ||= s.freeze
+        quoted[raw] = s if q && i == q + 1 && !raw.include?('\\')
+      end
+      cur << IRStr.new(s)
+    elsif sp[c]
+      i += 1
+    elsif i + 1 < n && text.getbyte(i + 1) == 34 # (a sigil, as no other byte is left)
+      q = text.index('"', i + 2)
+      if q && (s = quoted[raw = text.byteslice(i + 2, q - i - 2)])
+        i = q + 1
+      else
+        s, i = read_string(text, i + 1)
+        s = known[s] ||= s.freeze
+        quoted[raw] = s if q && i == q + 1 && !raw.include?('\\')
+      end
+      cur << IRSym.new(c == 36 ? SIGIL_DOLLAR : (c == 64 ? SIGIL_AT : SIGIL_AMP), s)
+    else
+      # an atom that starts with a sigil
+      j = i + 1
+      j += 1 until ends[pad.getbyte(j)]
       s = text.byteslice(i, j - i)
       cur << (known[s] ||= s.freeze)
       i = j
@@ -171,6 +252,13 @@ def parse_forms(text)
   end
   raise BadIR, "unbalanced '(' in IR" unless open.empty?
   cur
+end
+
+# The (struct "NAME") of the name that the text says as RAW, kept in STRUCTS, or nil for a name with an escape.
+def new_struct_form(raw, structs, known)
+  return nil if raw.include?('\\')
+  s = raw.b
+  structs[raw] = [STRUCT_HEAD, IRStr.new(known[s] ||= s.freeze)].freeze
 end
 
 # --emitted-only: the text without the library functions that nothing kept refers to, which are most of a module that includes a few
@@ -2306,7 +2394,12 @@ module TakesBuffer
     @bodies = {}
     @known = {}
     @calls = {}
+    @settled = {}
     forms.each { |f| @bodies[f[1].to_s] = f if bh(f) == 'function' && f[1].is_a?(IRStr) }
+  end
+
+  def self.body?(name)
+    @bodies.key?(name)
   end
 
   # 'take' (the move constructor), 'assign' (the move assignment), 'swap', or nil.
@@ -2371,6 +2464,57 @@ module TakesBuffer
     @known[name]
   end
 
+  # What `of` gives for NAME whatever it was asked before, as a text ('' for nothing), for BorrowCache: the answer is a fact of the
+  # bodies that NAME reaches, which no summary states. nil where NAME reaches more than MAX_REACHED bodies: there `of` gives up or
+  # not by what it already knows, so its answer is not one of the module alone. (Kept apart from @known, which this must not fill:
+  # that would change where `of` gives up.)
+  def self.settled(name)
+    @settled ||= {}
+    return @settled[name] if @settled.key?(name)
+    k = kind(name)
+    return @settled[name] = k == 'swap' ? '0,1' : '1' if k
+    return @settled[name] = '' unless @bodies && @bodies.key?(name)
+    reached = { name => true }
+    work = [name]
+    until work.empty?
+      calls(work.pop).each do |callee, _args|
+        next if reached[callee] || kind(callee) || !@bodies.key?(callee)
+        if @settled.key?(callee)
+          return @settled[name] = nil if @settled[callee].nil?
+          next
+        end
+        reached[callee] = true
+        work << callee
+      end
+      return @settled[name] = nil if reached.length > MAX_REACHED
+    end
+    at = lambda do |n|
+      k = kind(n)
+      s = k ? (k == 'swap' ? '0,1' : '1') : @settled[n]
+      s ? s.split(',').map { |i| i.to_i } : []
+    end
+    found = {}
+    reached.each_key { |n| found[n] = {} }
+    changed = true
+    while changed
+      changed = false
+      reached.each_key do |n|
+        own = n.match?(CONTAINERS)
+        calls(n).each do |callee, args|
+          (found[callee] ? found[callee].keys : at.call(callee)).each do |i|
+            (args[i] || []).each do |p|
+              next if found[n][p] || (own && p == 0)
+              found[n][p] = true
+              changed = true
+            end
+          end
+        end
+      end
+    end
+    found.each { |n, f| @settled[n] = f.keys.sort.join(',') }
+    @settled[name]
+  end
+
   # The calls in the body of NAME, [callee, for each argument the parameters that it may be reached from].
   def self.calls(name)
     @calls[name] ||= begin
@@ -2425,6 +2569,66 @@ module TakesBuffer
       end
     end
     out.uniq
+  end
+end
+
+# The parameters of a function of the program whose containers it may give a new array, or clear: it calls a member of
+# LocalLifetime::MOVES_ELEMENTS on one, itself or in what it calls (`void grow(std::vector<int> &v) { v.push_back(0); }`). A pointer to
+# an element that the caller holds is dead after the call, as after the member itself (LocalLifetime#moves_elements?, --lenient-init).
+# The bodies of the standard containers are not read: their members are judged by name, as in the caller.
+module ElementMoves
+  NONE = {}.freeze
+  LEAF = /\A_ZNK?(St6vectorI|St7__cxx1112basic_stringI|Ss)/.freeze
+
+  def self.build
+    @known = {}
+  end
+
+  # {INDEX => true}, or nil where NAME reaches more bodies than TakesBuffer::MAX_REACHED (no answer: the caller is not told, and
+  # nothing of it is kept by BorrowCache).
+  def self.of(name)
+    return @known[name] if @known.key?(name)
+    return @known[name] = NONE unless TakesBuffer.body?(name) && !name.match?(LEAF)
+    reached = { name => true }
+    work = [name]
+    until work.empty?
+      TakesBuffer.calls(work.pop).each do |callee, _args|
+        next if reached[callee] || !TakesBuffer.body?(callee) || callee.match?(LEAF)
+        if @known.key?(callee)
+          return @known[name] = nil if @known[callee].nil?
+          next
+        end
+        reached[callee] = true
+        work << callee
+      end
+      return @known[name] = nil if reached.length > TakesBuffer::MAX_REACHED
+    end
+    found = {}
+    reached.each_key { |n| found[n] = {} }
+    changed = true
+    while changed
+      changed = false
+      reached.each_key do |n|
+        calls = TakesBuffer.calls(n)
+        # (a function that calls reserve or pop_back may push without a move, as in LocalLifetime#moves_elements?)
+        room = calls.count { |callee, _args| callee.match?(LocalLifetime::KEEPS_ROOM) }
+        calls.each do |callee, args|
+          at = found[callee] || @known[callee]
+          if !at && callee.match?(LocalLifetime::MOVES_ELEMENTS)
+            at = { 0 => true } if room == 0 || (room == 1 && callee.include?('7reserve'))
+          end
+          (at || NONE).each_key do |i|
+            (args[i] || []).each do |p|
+              next if found[n][p]
+              found[n][p] = true
+              changed = true
+            end
+          end
+        end
+      end
+    end
+    found.each { |n, at| @known[n] = at }
+    @known[name]
   end
 end
 
@@ -2861,11 +3065,21 @@ class SlotKeys
     list = @storage[status] ||= []
     r = list[slot]
     return r if r && r.length == size
+    # (a table takes the shared record the first time it is asked for a slot's only: one it makes anew stays an object of its own)
+    shared = r.nil? && size <= MAX_SLOT ? ((STORAGE[status] ||= [])[slot] ||= {}) : nil
+    kept = shared && shared[size]
+    return list[slot] = kept if kept
     value = LocalLifetime::STORAGE_STATUS[status]
     r = {}
     size.times { |i| r[byte(slot, i)] = value }
-    list[slot] = r.freeze
+    r.freeze
+    shared[size] = r if shared
+    list[slot] = r
   end
+
+  # The records that storage makes, by status, slot and size: they depend on nothing but those (their keys are BYTES', their value
+  # the status's one list), and making them for each function was 2% of the time.
+  STORAGE = {}
 
   # The state of all the bytes of the slot, where their record ENTRIES is one that storage gave, or nil.
   def whole(slot, entries)
@@ -2924,6 +3138,21 @@ class LocalLifetime
   # The summaries of other functions may have changed: what was made with them is not of use any more.
   def self.forget_callees
     LAST_FACTS[2] = LAST_FACTS[4] = nil
+  end
+
+  # The facts of F (text_facts), when it is the last function looked at: they say what its text says and nothing else, so they may be
+  # given back (recall_facts) when the function is looked at again after others, in place of reading its text again.
+  def self.facts_of(f)
+    LAST_FACTS[0].equal?(f) ? LAST_FACTS[1] : nil
+  end
+
+  # F is the last function looked at from now on, with FACTS that facts_of gave for it: all is as after text_facts.
+  def self.recall_facts(f, facts)
+    return if LAST_FACTS[0].equal?(f)
+    LAST_FACTS[0] = f
+    LAST_FACTS[1] = facts
+    LAST_FACTS[2] = LAST_FACTS[4] = nil
+    LAST_FACTS[3] = SlotKeys.new
   end
   # The callee without a contract that a call was refused for, or nil.
   attr_reader :no_contract
@@ -3412,7 +3641,7 @@ class LocalLifetime
     located = false
     scan = lambda do |x|
       @symbols[x.name] = true if x.is_a?(IRSym) && x.sig == '$'
-      return unless x.is_a?(Array)
+      next unless x.is_a?(Array)
       case bh(x)
       when 'loc'
         located = true
@@ -4421,16 +4650,25 @@ class LocalLifetime
   # region's loan, so the returned pointer still names the stored pointer's object; the region is address-only, so any
   # access through the view is contract-address-only (see access).
   def loaded_view?(base)
-    base.start_with?('loan:') && @loans[base[5..-1]] && @regions.values.any? { |r| r[:loaded] && r[:name] == @loans[base[5..-1]][0] } &&
-      @loans[base[5..-1]][0] == base[5..-1]
+    return false unless base.start_with?('loan:')
+    id = base[5..-1]
+    loan = @loans[id]
+    # (the loan's own root first: no region is asked for a loan of another's)
+    return false unless loan && loan[0] == id
+    @regions.each_value { |r| return true if r[:loaded] && r[:name] == id }
+    false
   end
 
   # The pointer of a (span T) argument, moved by a dynamic index or past its declared element (`s[i]`, `s + 1`, `p++`
   # in a loop): the rest of the object it points into, where the caller's contract puts the read. Only the region's own
   # loan, which lasts the whole call: a pointer that went through another loan keeps its own bounds.
   def span_view?(base)
-    base.start_with?('loan:') && @loans[base[5..-1]] && base[5..-1] == @loans[base[5..-1]][0] &&
-      @regions.values.any? { |r| r[:span] && r[:name] == base[5..-1] }
+    return false unless base.start_with?('loan:')
+    id = base[5..-1]
+    loan = @loans[id]
+    return false unless loan && id == loan[0]
+    @regions.each_value { |r| return true if r[:span] && r[:name] == id }
+    false
   end
 
   # A refusal for pointer arithmetic on a scalar argument's pointer: summary inference then tries (span T) for that
@@ -6312,7 +6550,7 @@ class LocalLifetime
   # iterator is held), not a read of that object, another pointer into it, or a write of an object that a reference names.
   def loan_conflict(label, id, state, changes)
     if @layouts.lenient_init && !@layouts.rust
-      return unless changes && !@creating_loan && @owned_src_loans[id] && (@nested_loans[id] ? releases_all? : moves_elements?)
+      return unless changes && !@creating_loan && @owned_src_loans[id] && (@nested_loans[id] ? releases_all? : (moves_elements? || callee_moves_elements?(id, state)))
       return if @report && !loan_held?(id, state)
     end
     diagnostic('loan-conflict', label + ' (' + id + ')', id)
@@ -6376,6 +6614,26 @@ class LocalLifetime
     @keeps_room ||= @nodes.each_index.select { |i| (g = direct_callee(call_in(@nodes[i][0]))) && g.match?(KEEPS_ROOM) }
     # (the function's one reserve is itself what moves the elements)
     @keeps_room.empty? || (f.include?('7reserve') && @keeps_room.all? { |i| @nodes[i][0].equal?(@nodes[@at][0]) })
+  end
+
+  # Whether the statement calls a function of the program that may give the container of the loan ID a new array (ElementMoves): the
+  # container is, or is in, the local that an argument of the call names at a parameter the callee does that to.
+  def callee_moves_elements?(id, state)
+    x = @at && call_in(@nodes[@at][0])
+    f = direct_callee(x)
+    return false unless f && bh(x) == 'call'
+    at = ElementMoves.of(f)
+    return false if at.nil? || at.empty?
+    @keeps_room ||= @nodes.each_index.select { |i| (g = direct_callee(call_in(@nodes[i][0]))) && g.match?(KEEPS_ROOM) }
+    return false unless @keeps_room.empty?
+    args = x.drop(3).reject { |a| bh(a) == 'variadic' }
+    at.each_key do |i|
+      a = args[i]
+      next unless a
+      a = a[2] if %w[sret byval].include?(bh(a))
+      return true if named_values(a, state).any? { |v| value_root(v) == @loans[id][0] }
+    end
+    false
   end
 
   def loan_held?(id, state)
@@ -8980,16 +9238,19 @@ class LocalLifetime
   def purge_token(tok, state)
     sym_pre = 'v,' + tok + ','
     tag_pre = 's|' + tok + ','
-    %w[sym sval elem value pointer].flat_map { |kind| state.keys_of(kind) }.each do |k|
-      if k.start_with?('sym:') || k.start_with?('sval:')
-        state.delete(k) if state[k].any? { |v| v.start_with?(sym_pre) }
-      elsif k.start_with?('elem:')
-        state.delete(k) if state[k].any? { |v| v.start_with?(tag_pre) }
-      elsif k.start_with?('value:') || k.start_with?('pointer:')
-        next unless state[k].any? { |v| v.include?(' #' + tag_pre) }
-        state[k] = state[k].map { |v| v.include?(' #' + tag_pre) ? elem_strip(v) : v }.uniq.sort
-      end
-    end
+    tag_in = ' #' + tag_pre
+    # The entries that name the token, found before any is changed (an entry's test reads nothing but the entry), in the order of
+    # the kinds and of the keys in each: a key's kind is the kind of its bucket (BorrowKeys#add).
+    gone = nil
+    state.each_of('sym') { |k, values| (gone ||= []) << k if values.any? { |v| v.start_with?(sym_pre) } }
+    state.each_of('sval') { |k, values| (gone ||= []) << k if values.any? { |v| v.start_with?(sym_pre) } }
+    state.each_of('elem') { |k, values| (gone ||= []) << k if values.any? { |v| v.start_with?(tag_pre) } }
+    stripped = nil
+    state.each_of('value') { |k, values| (stripped ||= []) << k if values.any? { |v| v.include?(tag_in) } }
+    state.each_of('pointer') { |k, values| (stripped ||= []) << k if values.any? { |v| v.include?(tag_in) } }
+    gone.each { |k| state.delete(k) } if gone
+    return unless stripped
+    stripped.each { |k| state[k] = state[k].map { |v| v.include?(tag_in) ? elem_strip(v) : v }.uniq.sort }
   end
 
   # The state an edge brings to the head of a loop: the integer value of each local is a new token there, named by the
@@ -11238,10 +11499,13 @@ class BorrowCache
   SEEN = %w[borrow-layout borrow-external borrow-held interior-mutable abi-type call-effects].freeze
 
   # DIR is one version of the checker's (the driver names it by a digest of this file); OPTIONS are those that change a result.
-  def initialize(dir, options, forms, effects)
+  # TAKES: the checks ask TakesBuffer (LocalLifetime#take_buffers), so what it says of a name is in the key.
+  def initialize(dir, options, forms, effects, takes = false)
     @dir = dir
     @options = options
     @effects = effects
+    @takes = takes
+    @unsettled = {} # NAME => true, of each that TakesBuffer has no answer of the module alone for (TakesBuffer.settled)
     @forms = {} # NAME => the module's forms about it
     @functions = {} # NAME => true, of each function that is not the library's
     forms.each do |f|
@@ -11308,6 +11572,24 @@ class BorrowCache
     out << ' same ' << SYSTEM_SAME[name].join(',') if SYSTEM_SAME.key?(name)
     pure = PureReads.kind(name)
     out << ' pure ' << pure.to_s if pure
+    if @takes
+      # Whose elements a call of NAME moves away is found in the bodies it reaches, and the container it moves in its parameters.
+      takes = TakesBuffer.settled(name)
+      @unsettled[name] = true if takes.nil?
+      out << ' takes ' << takes if takes && !takes.empty?
+      # (and whose elements it moves to a new array: ElementMoves)
+      moves = ElementMoves.of(name)
+      @unsettled[name] = true if moves.nil?
+      out << ' regrows ' << moves.keys.sort.join(',') if moves && !moves.empty?
+      if TakesBuffer.kind(name) || TakesBuffer.holder?(name) || TakesBuffer::NEST_PUSH.match?(name)
+        [0, 1].each do |i|
+          ty = TakesBuffer.object_type(name, i)
+          next unless ty
+          out << ' moved ' << i.to_s
+          spell(ty, out, names)
+        end
+      end
+    end
     { 'ops' => CLOSURE_OPS[name], 'virtual' => VIRTUAL_CALLS[name] }.each do |what, list|
       next unless list
       out << ' ' << what
@@ -11320,7 +11602,7 @@ class BorrowCache
     @records[name] = out.empty? ? nil : [Digest::SHA256.hexdigest(out), names.keys]
   end
 
-  # [digest, names reached] of F: what of its key no summary changes.
+  # [digest, names reached, whether a result may be kept] of F: what of its key no summary changes.
   def scope(f)
     own = bname(f[1])
     @scopes[own] ||= begin
@@ -11330,11 +11612,13 @@ class BorrowCache
       seen = {}
       names.each { |n| seen[n] = true }
       queue = seen.keys
+      open = false
       at = 0
       while at < queue.length
         name = queue[at]
         at += 1
         r = record(name)
+        open = true if @unsettled[name]
         next unless r
         out << "\n" << name << ' ' << r[0]
         r[1].each do |n|
@@ -11343,13 +11627,14 @@ class BorrowCache
           queue << n
         end
       end
-      [Digest::SHA256.hexdigest(out), queue]
+      [Digest::SHA256.hexdigest(out), queue, !open]
     end
   end
 
-  # The key of WHAT ('search' or 'check') of F, with the summaries INFERRED (name => text).
+  # The key of WHAT ('search' or 'check') of F, with the summaries INFERRED (name => text). nil where nothing of F is kept.
   def key(what, f, inferred)
-    digest, names = scope(f)
+    digest, names, kept = scope(f)
+    return nil unless kept
     out = "#{what} #{@options} #{digest}"
     names.each do |n|
       text = inferred[n]
@@ -11368,6 +11653,7 @@ class BorrowCache
 
   # The kept text of KEY, or nil.
   def read(key)
+    return nil unless key
     path = "#{@dir}/#{key}"
     @misses += 1
     return nil unless File.file?(path)
@@ -11385,6 +11671,7 @@ class BorrowCache
 
   # An entry is whole or not there: a file of this process's own, renamed. Nothing when the directory cannot be written.
   def write(key, body)
+    return nil unless key
     path = "#{@dir}/#{key}"
     staged = "#{path}.#{Process.pid}"
     File.write(staged, Digest::SHA256.hexdigest(key + body) + "\n" + body)
@@ -11565,6 +11852,7 @@ class SummaryInference
     @infer_loan_ends = infer_loan_ends
     @inferred = []
     @clean = {} # NAME => for each run that found nothing, the callees that had no summary then (clean?)
+    @facts = {} # NAME => what the text of the function says (LocalLifetime.facts_of), from its search until its check
     @reasons = {}
     @whys = []
     @unsummarized = {} # NAME => the callee without a contract that its body calls
@@ -11677,6 +11965,9 @@ class SummaryInference
         errors << "#{name}: lifetime-signature: #{f[3].drop(1)[g[1].to_i][1]}"
       end
     end
+    # (the check of the function, after the searches of the others, reads the same text: check_text)
+    facts = LocalLifetime.facts_of(f)
+    @facts[name] = facts if facts
     out = "summary #{form ? form_text(form) : '-'}\nstopped #{@hopeless || '-'}\n"
     @whys.uniq.first(WHYS).each { |why| out << "why #{why}\n" } if form.nil? && !@hopeless
     clean_runs(name, form).each { |names| out << "clean #{names.join(' ')}\n" }
@@ -11862,6 +12153,8 @@ class SummaryInference
   # The checks of FUNCTIONS with the summaries found, as check_text has them, name => text: those kept, and with several processes
   # the others too.
   def check_all(functions)
+    # (a function that needs no check is not looked at again)
+    @facts.keys.each { |name| @facts.delete(name) if clean?(name) }
     names = functions.map { |f| bname(f[1]) }.reject { |name| clean?(name) || (@assume_calls && SYSTEM_FUNCTIONS.key?(name)) }
     names = names.reject { |name| @unsummarized[name] && !@effects.lookup(@unsummarized[name]) } unless @assume_calls
     keys = {}
@@ -11911,6 +12204,8 @@ class SummaryInference
     # that are checked whole; a call of any other is one without a contract.
     @layouts.assume_calls = @assume_calls
     out = +''
+    facts = @facts.delete(name)
+    LocalLifetime.recall_facts(f, facts) if facts
     begin
       # (a refused type of a local, `volatile`, is raised where the checker is made)
       checker = LocalLifetime.new(f, @infer_loan_ends, @layouts, @effects, @abi_sizes)
@@ -13749,7 +14044,7 @@ def system_effects_instance(index, f, layouts = {})
       first_pointee = pointee if i == first
       # `addr` takes the object's address only: a union, or a struct the module has no layout for (a node's raw storage), is named
       # as `void`, which has no bytes to describe. A struct with a layout keeps its type (the (owned K ...) sources need it).
-      if mode == 'addr' && kind.nil? && (bh(pointee) == 'union' || bh(pointee) == 'array' || (bh(pointee) == 'struct' && !layouts.key?(pointee[1].to_s)))
+      if mode == 'addr' && kind.nil? && (bh(pointee) == 'union' || bh(pointee) == 'array' || (bh(pointee) == 'struct' && (!layouts.key?(pointee[1].to_s) || UNION_OBJECT.key?(pointee[1].to_s))))
         next ['addr', 'void']
       end
       # An address-only argument after the object keeps nothing of what it points to (an empty allocator): no copy to bound.
@@ -16456,6 +16751,7 @@ def main(argv)
   end
   MayFree.build(forms, SYSTEM_FUNCTIONS)
   TakesBuffer.build(forms)
+  ElementMoves.build
   PureReads.build(forms)
   functions = emitted_only ? emitted_functions(forms, trusted) : forms.select { |f| bh(f) == 'function' }
   functions = functions.reject { |f| f[1].is_a?(IRStr) && trusted.key?(bname(f[1])) }
@@ -16480,7 +16776,7 @@ def main(argv)
     cache = nil
     if cache_dir
       options = "1 #{infer} #{lenient_init} #{assume_calls} #{semantic_layouts.rust}"
-      cache = BorrowCache.new(cache_dir, options, forms + extra, call_effects)
+      cache = BorrowCache.new(cache_dir, options, forms + extra, call_effects, lenient_init && !semantic_layouts.rust)
     end
     inference = SummaryInference.new(functions, semantic_layouts, call_effects, infer, abi_sizes, assume_calls, cache, jobs)
     call_effects = inference.effects

@@ -1621,8 +1621,24 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
             arg_only = send_family(nn, mode) && sh.defined.count(nn) == 0;
           }
         }
+        std::string cat_done;
+        if (arg_only && word_layout() && ary_index_inline() && !g_rc_counts && !g_rc_heap) {
+          // ARYCAT_ARG_INLINE: mrbbc_ary_cat_arg's first case in place (R[a] nil, R[a+1] an Array: its word moves)
+          cat_done = "\"ok" + c.fresh().substr(1) + "\"";
+          const std::string w = load_word(c, c.reg(x[0])), isnil = c.fresh();
+          int opened = 1;
+          c.line("(let " + isnil + " bool (eq " + wty() + " " + w + " " + wconst(word_of_tag(kTagNil)) + "))");
+          c.line("(if " + isnil + " (then");
+          (void)open_if_ary(c, c.reg(x[0] + 1), opened);
+          const std::string sw = load_word(c, c.reg(x[0] + 1)), dp = c.fresh();
+          c.line("(let " + dp + " (ptr " + wty() + ") (offset " + c.reg(x[0]) + " 0))");
+          c.line("(store " + wty() + " " + dp + " " + sw + ")");
+          c.line("(goto " + cat_done + ")");
+          close_ifs(c, opened);
+        }
         c.line("(eval (call void &\"" + std::string(arg_only ? "mrbbc_ary_cat_arg" : "mrbbc_ary_cat") + "\" " +
                c.reg(x[0]) + " " + c.reg(x[0] + 1) + "))");
+        if (!cat_done.empty()) c.line("(label " + cat_done + ")");
         break;
       }
       case mrb::OP_ARYSPLAT:
@@ -5320,7 +5336,9 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       // is given as many copies them; any other count (an Array to spread, a short yield) calls the runtime
       const std::string same = c.fresh(), full = c.fresh();
       c.line("(let " + c.given + " long (const long 0))");
-      c.line("(let " + same + " bool (eq long %2 (const long " + std::to_string(req) + ")))");
+      // (a block without parameters takes any count: mrbbc_bind's second case, `240.times { ... }`)
+      if (req == 0) c.line("(let " + same + " bool (const bool 1))");
+      else c.line("(let " + same + " bool (eq long %2 (const long " + std::to_string(req) + ")))");
       c.line("(if " + same + " (then");
       for (unsigned i = 1; i <= static_cast<unsigned>(req); ++i) {
         const std::string sp = c.fresh();
