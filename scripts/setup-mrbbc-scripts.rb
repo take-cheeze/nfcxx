@@ -11,6 +11,7 @@
 #   --force rebuilds regardless. --cache-key prints a digest of every file the helpers can be built from (CI cache keys).
 #   --jobs=N builds up to N helpers at once, each in a process of its own (default: MRBBC_SCRIPTS_JOBS, else the number of
 #   processors): a build runs its steps one after another, each on one core. The paths are printed in the order given.
+#   MRBBC_KEEP_IR=1 keeps each built helper's Path B IR next to it (NAME.ir), for reading what a rule made of the code.
 require 'etc'
 require 'optparse'
 require_relative 'nfcxx-mrbbc-build'
@@ -94,7 +95,8 @@ build = lambda do |exe, helper|
                         extra_c: helper.natives ? [File.join(root, "#{helper.natives}.c")] : [],
                         module_natives: helper.natives && File.join(root, "#{helper.natives}.natives"),
                         type_flow_in: helper.type_flow, float_inline: helper.float_inline,
-                        threads: NfcxxMrbbcBuild.threads?(helper))
+                        threads: NfcxxMrbbcBuild.threads?(helper),
+                        ir_output: ("#{exe}.ir" if ENV['MRBBC_KEEP_IR']))
 end
 
 if [jobs, builds.count { |_, helper| helper }].min <= 1
