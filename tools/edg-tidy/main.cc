@@ -1303,6 +1303,12 @@ FileResult process_single_file(const std::string &file_path,
   }
   finish_diags(buf, diags, opts, check_filter, werror_filter, res, is_cuda ? nullptr : &inactive);
   for (size_t i = 0; i < header_bufs.size(); ++i) {
+    /* CheckHeaderFile: off, a header's own includes are not looked at. */
+    if (!option_bool("modernize-deprecated-headers", "CheckHeaderFile", false)) {
+      header_diags[i].erase(std::remove_if(header_diags[i].begin(), header_diags[i].end(),
+                                           [](const Diagnostic &d) { return d.check == "modernize-deprecated-headers"; }),
+                            header_diags[i].end());
+    }
     header_diags[i].erase(std::remove_if(header_diags[i].begin(), header_diags[i].end(), main_file_only),
                           header_diags[i].end());
     finish_diags(header_bufs[i], header_diags[i], opts, check_filter, werror_filter, res, is_cuda ? nullptr : &inactive);

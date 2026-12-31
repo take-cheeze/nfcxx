@@ -1,4 +1,5 @@
 /* core: see ext.h. */
+#include "../tier1_checks.h"
 #include "ext.h"
 
 #include <algorithm>
@@ -872,8 +873,18 @@ void check_simd(const TokenPass &pass, const Toks &k) {
                       (k.id(start - 1) && !k.is(start - 1, "return")))) {
       continue;
     }
-    pass.report(k.t[start], "portability-simd-intrinsics",
-                "'" + name + "' is a non-portable x86_64 intrinsic function");
+    std::string message = "'" + name + "' is a non-portable x86_64 intrinsic function";
+    if (option_bool("portability-simd-intrinsics", "Suggest", false)) {
+      std::string std_name = option_string("portability-simd-intrinsics", "Std", "");
+      if (std_name.empty()) std_name = edg_tidy_cxx_year >= 2020 ? "std" : "std::experimental";
+      std_name += "::simd";
+      const std::string by = op == "add_"   ? "operator+ on " + std_name + " objects"
+                             : op == "sub_" ? "operator- on " + std_name + " objects"
+                             : op == "mul_" ? "operator* on " + std_name + " objects"
+                                            : std_name + "::" + op.substr(0, 3);
+      message = "'" + name + "' can be replaced by " + by;
+    }
+    pass.report(k.t[start], "portability-simd-intrinsics", message);
   }
 }
 
