@@ -4575,7 +4575,7 @@ static void tidy_check_copies(const TidyMutation &m, a_scope_ptr fscope) {
       tidy_report(&v->source_corresp.decl_position, "performance-unnecessary-copy-initialization", msg.c_str(), name);
       continue;
     }
-    if (e == NULL || e->kind != enk_operation || e->variant.operation.operands == NULL) continue;
+    if (e == NULL || e->kind != enk_operation || e->variant.operation.operands == NULL || m.mutated.count(v)) continue;
     const an_expr_operator_kind op = e->variant.operation.kind;
     an_expr_node_ptr f = e->variant.operation.operands;
     if ((op != eok_call && op != eok_dot_member_call && op != eok_points_to_member_call) ||

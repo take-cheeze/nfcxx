@@ -1652,6 +1652,12 @@ class PointerNames {
         derefs = 0;
       }
     }
+    /* The `*` of `T *p = 0` declares: nothing is dereferenced. */
+    if (derefs > 0 && j > 0 && i + 1 < toks_.size() && toks_[i + 1].kind == EDG_TOK_ASSIGN &&
+        (toks_[j - 1].kind == EDG_TOK_IDENTIFIER || toks_[j - 1].kind == EDG_TOK_GT) && toks_[j - 1].text != "else" &&
+        toks_[j - 1].text != "do") {
+      derefs = 0;
+    }
     const bool member = i > 0 && (toks_[i - 1].kind == EDG_TOK_DOT || toks_[i - 1].kind == EDG_TOK_ARROW);
     if (!member) {
       for (auto s = scopes_.rbegin(); s != scopes_.rend(); ++s) {
@@ -6871,7 +6877,13 @@ void check_declared_type_rules(const SourceBuffer &buf, const std::vector<Tok> &
           continue;
         }
         only_elements = false;
-        const bool at = is(k - 1, "(") && is(k - 2, "at") && is(k - 3, ".") && is(k + 1, ")");
+        /* `v.at(i)` of a standard container; another class's `at` says nothing. */
+        bool at = is(k - 1, "(") && is(k - 2, "at") && is(k - 3, ".") && is(k + 1, ")") && ident(k - 4);
+        if (at) {
+          const Declarations::Decl *d = decls.find(toks[k - 4].text, k - 4);
+          const std::string type = d != nullptr ? decls.type_name(*d) : std::string();
+          at = type == "vector" || type == "array" || type == "deque" || type == "string" || type == "span";
+        }
         if (!at && (!is(k - 1, "[") || !is(k + 1, "]"))) continue;
         /* the chain before `[` or `.at(` */
         const size_t last = at ? k - 4 : k - 2;
@@ -7944,12 +7956,20 @@ void check_wave8_rules(const SourceBuffer &buf, const std::vector<Tok> &toks, co
       }
       int depth = 0;
       size_t start = i + 1;
+      /* `T (*name)(...)` */
+      const auto ident_type_then_pointer = [&](size_t b, size_t e) {
+        return b + 3 < e && kind(b) == EDG_TOK_IDENTIFIER && kind(b + 1) == EDG_TOK_LPAREN &&
+               kind(b + 2) == EDG_TOK_STAR;
+      };
       for (size_t j = i + 1; j < close; ++j) {
         if (id(j, "(") || id(j, "<") || id(j, "{")) ++depth;
         else if (id(j, ")") || id(j, ">") || id(j, "}")) --depth;
         else if (depth == 0 && id(j, ",")) start = j + 1;
         else if (depth == 0 && kind(j) == EDG_TOK_ASSIGN && j >= start + 2 &&
-                 (kind(j - 1) == EDG_TOK_IDENTIFIER || kind(j - 1) == EDG_TOK_RBRACKET || kind(j - 1) == EDG_TOK_RPAREN)) {
+                 (kind(j - 1) == EDG_TOK_IDENTIFIER ||
+                  /* `int a[] = {0}` and `void (*f)(int) = 0` */
+                  (kind(j - 1) == EDG_TOK_RBRACKET && kind(j + 1) == EDG_TOK_LBRACE) ||
+                  (kind(j - 1) == EDG_TOK_RPAREN && ident_type_then_pointer(start, j)))) {
           report(toks[start], "fuchsia-default-arguments-declarations",
                  "declaring a parameter with a default argument is disallowed");
         }
