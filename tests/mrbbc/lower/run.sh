@@ -1081,16 +1081,21 @@ vec_count() {  # LABEL [flags]: how many loops of that label the IR of vecl.rb h
 }
 vec_on=1
 { [ "$VALUE" != "$POINTER" ] || [ -n "$RC_COUNTS" ]; } && vec_on=0
-while IFS='|' read -r want_a want_b flags body; do
-  printf 'def f(a, b, c, n)\n  s = 0\n  i = 0\n  while i < n\n%b\n    i += 1\n  end\n  s\nend\nf([1], [2], [3], 1)\n' "$body" > "$work/vecl.rb"
-  [ "$vec_on" = 1 ] || want_a=0 want_b=0
-  # shellcheck disable=SC2086
-  got_a=$(vec_count va $flags) got_b=$(vec_count vb $flags)
-  if [ "$got_a" != "$want_a" ] || [ "$got_b" != "$want_b" ]; then
-    echo "FAIL vec loops: '$body' ${flags:+with $flags }has $got_a and $got_b loops, not $want_a and $want_b"
-    fail=1
-  fi
-done << 'VEC'
+vec_table() {  # TEMPLATE: each line of stdin is the counts of "va" and "vb" loops, flags, and the body the template takes
+  local template=$1 want_a want_b flags body got_a got_b
+  while IFS='|' read -r want_a want_b flags body; do
+    # shellcheck disable=SC2059
+    printf "$template" "$body" > "$work/vecl.rb"
+    [ "$vec_on" = 1 ] || want_a=0 want_b=0
+    # shellcheck disable=SC2086
+    got_a=$(vec_count va $flags) got_b=$(vec_count vb $flags)
+    if [ "$got_a" != "$want_a" ] || [ "$got_b" != "$want_b" ]; then
+      echo "FAIL vec loops: '$body' ${flags:+with $flags }has $got_a and $got_b loops, not $want_a and $want_b"
+      fail=1
+    fi
+  done
+}
+vec_table 'def f(a, b, c, n)\n  s = 0\n  i = 0\n  while i < n\n%b\n    i += 1\n  end\n  s\nend\nf([1], [2], [3], 1)\n' << 'VEC'
 1|1||    c[i] = a[i] + b[i]
 1|0||    s += a[i] - b[i]
 0|1||    c[i] = a[i]
@@ -1133,6 +1138,31 @@ done << 'VEC'
 0|1||    c.setbyte(i, a.getbyte(i + 2) + 1)
 0|0||    a.setbyte(i, a.getbyte(i - 1))
 0|1||    c.setbyte(i, (a.getbyte(i) >> 4) | (a.getbyte(i) << 4))
+VEC
+# The block of an inline iterator (times, upto, each, each_with_index, each_index) whose body is such a loop's: the chunks
+# come after mrbbc_it_begin, start at the slot's index and leave it for the iterator, which calls the block for the rest.
+# each has the chunks of an Array's (the parameter is the item) and of a Range's (the counter) where both read as loops.
+# Not a block with a jump (a condition, break, next), a call, self, a local of a frame further out, or map.
+# vec_loops_blocks*.rb run them with other receivers and with a times and an each_with_index of the program's.
+vec_table 'def f(a, b, c, n)\n  s = 0\n%b\n  s\nend\nf([1], [2], [3], 1)\n' << 'VEC'
+1|1||  n.times { |i| c[i] = a[i] + b[i] }
+1|0||  a.each_with_index { |x, i| s += x * b[i] }
+1|0||  a.each { |x| s += x }
+2|0||  a.each { |x| s += x & c.size }
+1|1||  a.each { |x| s += x; c[x] = 1 }
+1|1||  (0...n).each { |i| c[i] = a[i] + b[i] }
+1|1||  a.each_index { |i| c[i] = a[i] >> 1 }
+1|1||  1.upto(n) { |i| c[i] = a[i - 1] + 1 }
+1|1||  a.each_with_index { |x, i| a[i] = x * 3 }
+0|1||  n.times { |i| c.setbyte(i, a.getbyte(i) ^ 90) }
+0|0|--no-vec-loops|  n.times { |i| c[i] = a[i] + b[i] }
+0|0||  n.times { |i| c[i] = a[i] + b[i] if i > 2 }
+0|0||  n.times { |i| c[i] = a[i] + g(i) }
+0|0||  n.times { |i| a[i + 1] = a[i] }
+0|0||  a.each { |x| s = x - s }
+0|0||  n.times { |i| [1].each { |y| c[i] = a[i] + y } }
+0|0||  c = a.map { |x| x + 1 }
+0|0||  n.downto(1) { |i| c[i] = a[i] }
 VEC
 
 # ARY_INCLUDE further away: the argument is an instance variable, a constant, a literal, a sum of Strings, or a call with a block.

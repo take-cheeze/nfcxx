@@ -3915,6 +3915,23 @@ in the items and with an Array as the left operand; `vec_loops_own.rb` has an `I
 `c[i] = (a[i] + b[i]) >> 1` over 4,096 items, 50,000 times: 1.60 s with the loop's own code (the shift is a call
 there), 0.13 s with the chunks and `-V -Yd`, 0.26 s where the processor has no AVX2.
 
+**Blocks** (`n.times { |i| c[i] = a[i] + b[i] }`, `a.each_with_index { |x, i| s += x * b[i] }`, `a.each { |x| s += x }`,
+`a.each_index`, `m.upto(n)`, `(m...n).each { |i| }`). An inline iterator's block (`iter_inline_sites`) is a function of
+its own that the creator's loop calls; where its body is one run of instructions up to its `RETURN`, `vec_block_loops`
+reads it as a loop's body: the block's registers are numbered after the creator's, a `GETUPVAR` or `SETUPVAR` of
+level 0 is a move from or to the creator's register (so a sum into a local of the creator is a reduction, as in a
+`while` loop), the counter is a register of neither, and the block's parameters start as the counter and as the
+receiver's item at it. The chunks are written after `mrbbc_it_begin` took the receiver, so a `times` or an
+`each_with_index` of the program's own, a subclass with its `each`, a Hash, a Float never reach them. They test the
+kind the slot holds (each of an Array and each of a Range are two loops for one call), start at the slot's next index
+(value 2) and store there how far they came; the iterator goes on from it and calls the block for the rest, the last
+iteration always. A store through a local above the item the iterator gives (`a.each_with_index { |x, i| b[i + 1] = x
+}`) is of two registers, so the guard tests that they hold two Arrays. `vec_loops_blocks.rb` runs these with other
+receivers, items that are no small integers, a creator that is a block and one whose frame a lambda keeps;
+`vec_loops_blocks_own.rb` has a `times` and an `each_with_index` of the program's.
+`add` (times), `dot` (each_with_index) and `total` (each) over 4,096 items, 20,000 times: 2.7 s with the block called
+for each item, 0.13 s with the chunks and `-V -Yd`, 0.21 s where the processor has no AVX2.
+
 Not done:
 
 - Float items (a flat buffer of doubles, in place of the word 8 and `fd`), a shift by more than a constant, `%`,
@@ -3924,8 +3941,9 @@ Not done:
 - A step other than 1, a loop that counts down, an index that is more than the counter and a constant (`a[n - i]`,
   `a[i * 2]`), and a loop that starts where an index is below 0 (`a[i - 1]` from `i = 0`: the chunks are tried once,
   where the loop is entered).
-- `each`, `each_with_index`, `times`, `map` and the other block forms, and `until`: the block is a function of its own
-  that the caller's loop calls (`mrbbc_it_begin`), so its body would have to be read as the loop's.
+- `map`, `select`, `inject`, `sum` and the other block forms that make a value (the result is the iterator's, in its
+  slot), `downto` and `step`, a block with a condition, `break` or `next`, a block in a block that reads a local two
+  frames out (`GETUPVAR` of level 1), and `until`.
 
 #### Float block results and Float readers
 

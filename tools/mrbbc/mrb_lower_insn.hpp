@@ -4142,9 +4142,20 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
           }
         }
         if (const auto it = iter_sites.find(in.pc); it != iter_sites.end()) {
-          emit_iter_inline(c, sh, vrest_iter(c, vrest, it->second, in.pc), x[0], in.pc + in.len, [&] {
+          const IterSite site = vrest_iter(c, vrest, it->second, in.pc);
+          emit_iter_inline(c, sh, site, x[0], in.pc + in.len, [&] {
             emit_iter_closure(c, sh, it->second, block_reg(x[0], n, k));
             lower_send(c, sh, in, name, x[0], n, k, true, self_receiver(insns, idx, x[0]) ? SendMode::kSelf : SendMode::kDirect);
+          }, [&](const std::string &slot) {
+            // VEC_LOOPS: the block's first iterations as chunks in this frame (mrb_lower_vec.hpp)
+            if (!unboxed.empty()) return;
+            for (const VecLoop &vl : vec_block_loops(sh, irep, site, x[0])) {
+              std::map<std::uint32_t, std::string> flags;  // (unboxed Float locals)
+              for (std::uint32_t r : vl.reads) {
+                if (const auto f = flt_local.find(r); f != flt_local.end()) flags[r] = f->second.flag;
+              }
+              emit_vec_loop(c, sh, vl, flags, slot);
+            }
           });
           break;
         }
