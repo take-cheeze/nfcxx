@@ -1,5 +1,6 @@
 // Structs with members a (borrow-layout ...) record does not describe get none:
-// a virtual base, a bit-field, and a long double. A direct base is a <baseN> field and a union a (union-of ...) field.
+// a virtual base and a bit-field. A direct base is a <baseN> field and a union a (union-of ...) field, and a long double
+// is the 16-byte object the IR holds it as.
 struct Base { int x; };
 struct Der : Base { int y; };
 struct Bits { int a : 3; int b; };

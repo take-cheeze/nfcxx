@@ -1707,7 +1707,7 @@ static int ir_scopes = 0;               /* NFCXX_IR_SCOPES=1: print only (decl $
 /* (borrow-layout (struct "N") SIZE ALIGN (field "F" OFF TYPE)...): which bytes of a struct are fields, so a borrow of
    the whole struct does not require its padding initialized (docs/notes/pathb-borrowck.md, "Semantic struct layouts").
    Printed at the end of the module for each struct a slot holds or points to or a function's result points to, and for the structs among its fields. A
-   struct with a field the checker does not describe (a bit-field, a virtual base, a long double, ...) gets no
+   struct with a field the checker does not describe (a bit-field, a virtual base, a _Float16, ...) gets no
    record, and the checker then requires all of its bytes, as for any struct without one. Direct bases and union members
    are described as ir_layout_record says: a union is a (union-of ...) field, whose bytes are padding to the checker. */
 static ir_tab ir_layout_tab;
@@ -1747,7 +1747,7 @@ static char *ir_layout_field_type(a_type_ptr t)
   if (s->kind == tk_union) {
     /* (union-of SIZE ALIGN ALT...): the members' types, overlapping at the union's offset. The checker requires none
        of its bytes (the active member is not known statically), but each member's subobjects may be borrowed there.
-       A member the checker does not describe (a bit-field, an __int128, a struct without a record) is left out: an
+       A member the checker does not describe (a bit-field, a _Float16, a struct without a record) is left out: an
        alternative only permits borrows of its subobjects, so a borrow of that member is refused, not accepted. */
     unsigned long long usz = ir_size_of(s), ual = ir_align_of(s);
     a_field_ptr m;
@@ -1764,6 +1764,11 @@ static char *ir_layout_field_type(a_type_ptr t)
   }
   if (s->kind != tk_integer && s->kind != tk_float) return NULL;
   txt = ir_capture_type(s, 1);
+  /* A scalar the IR holds as an object of 16 bytes (an __int128, an x87 long double, a _Float128: docs/notes/pathb-int128.md,
+     pathb-longdouble.md, pathb-float128.md) is the field (array 16 unsigned_char), the type every slot and copy of it has.
+     Each store of one is a copy of the 16 bytes (the helpers zero a long double's six bytes of padding), so the checker
+     requires them all, and no pointer field lies in them, as in a `long`. */
+  if (strcmp(txt, "(array 16 unsigned_char)") == 0 && ir_size_of(s) == 16) return txt;
   for (i = 0; ir_layout_prims[i] != NULL; i++)
     if (strcmp(txt, ir_layout_prims[i]) == 0) return txt;
   return NULL;
@@ -1828,7 +1833,8 @@ static char *ir_layout_marks(const char *name, a_type_ptr ft, unsigned long long
    <baseN> at its offset, with its own record, as any struct field; an empty base takes no bytes and is not listed. A
    union is a (union-of ...) field (ir_layout_field_type), named <unionN> when it is anonymous: the checker requires
    none of its bytes, as for padding, since the active member is not known statically, and a member's subobjects may be
-   borrowed at the union's offset (a member the checker does not describe is left out of it). Refused: a virtual base,
+   borrowed at the union's offset (a member the checker does not describe is left out of it). A flexible array member is
+   not listed (it has no byte in the object). Refused: a virtual base,
    a bit-field, another member without a name, and a base whose tail padding a derived member reuses (EDG's copy of a
    non-POD base without it, which is not the base's own type). */
 static int ir_layout_record(a_type_ptr s);
@@ -1916,6 +1922,10 @@ static int ir_layout_record(a_type_ptr s)
     int is_this = 0;
     if (f->is_bit_field) return IR_NO(__LINE__);
     if (f->is_optimized_empty_class) continue;
+    /* A flexible array member (`T v[];`, `T v[0]`, the last member) takes no byte of the object: the record is of the members
+       before it, and what the checker knows of the struct is those sizeof bytes. An access to an element lies outside them,
+       which the checker refuses for a place it tracks, so only functions that keep to the header get a summary. */
+    if (fs->kind == tk_array && f->next == NULL && ir_size_of(fs) == 0 && f->source_corresp.name != NULL && f->source_corresp.name[0] != '\0') continue;
     if (ir_is_base_storage(extra, f)) {
       a_base_class_ptr b;
       a_type_ptr real = NULL;
@@ -1950,7 +1960,13 @@ static int ir_layout_record(a_type_ptr s)
     for (i = 0; i < nents; i++)
       if (strcmp(ents[i].name, fname) == 0) return IR_NO(__LINE__);
     if (nents >= 256) return IR_NO(__LINE__);
-    if ((ft = ir_layout_field_type(ftype)) == NULL) return IR_NO(__LINE__);
+    if ((ft = ir_layout_field_type(ftype)) == NULL) {
+      /* NFCXX_LAYOUT_DEBUG also names the field and the type that is not described (the element type of an array) */
+      if (getenv("NFCXX_LAYOUT_DEBUG"))
+        fprintf(stderr, "layout-field %s field \"%s\" size %llu type %s\n", name, fname, (unsigned long long)ir_size_of(ftype),
+                ir_capture_type(ir_layout_base(ftype), 1));
+      return IR_NO(__LINE__);
+    }
     fa = ir_align_of(ftype);
     fsz = ir_size_of(ftype);
     ents[nents].off = off;

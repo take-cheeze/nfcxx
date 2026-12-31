@@ -392,6 +392,7 @@ grep '^(borrow-layout ' "$tmp/nolay.ir" > "$tmp/nolay.layouts" || true
 printf '%s\n' '(borrow-layout (struct "Base") 4 4 (field "x" 0 int))' \
   '(borrow-layout (struct "Der") 8 4 (field "<base0>" 0 (struct "Base")) (field "y" 4 int))' \
   '(borrow-layout (struct "HasU") 4 4 (field "u" 0 (union-of 4 4 int float)))' \
+  '(borrow-layout (struct "Ld") 16 16 (field "x" 0 (array 16 unsigned_char)))' \
   '(borrow-layout (struct "Plain") 16 8 (field "z" 0 int) (field "next" 8 (ptr (const (struct "Plain")))))' |
   cmp - "$tmp/nolay.layouts" || { echo "FAIL nolayouts.cpp records"; cat "$tmp/nolay.layouts"; exit 1; }
 scripts/mrb.rb scripts/pathb-qbe-emit.rb --no-prune "$tmp/nolay.ir" > "$tmp/nolay.qbe"

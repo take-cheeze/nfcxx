@@ -3182,6 +3182,11 @@ class LocalLifetime
   attr_reader :ret_external, :ret_source
   # The argument whose reference member a store was refused for: only a constructor binds one, whose object is an init argument.
   attr_reader :bound_region
+
+  # The argument regions that a copy took unset bytes out of (copy_memory).
+  def uninit_copied
+    @uninit_copied || {}
+  end
   attr_reader :escapes, :loaded_at, :held_used, :held_written, :into_mismatch, :span_hint, :rebound, :into_used, :unset
 
   def initialize(f, infer_loan_ends = false, semantic_layouts = nil, call_effects = nil, abi_sizes = {}, probe = false)
@@ -7166,6 +7171,9 @@ class LocalLifetime
       bytes = (0...n).map { |i| (state[byte_key(root, off + i)] || ['dead']).map { |b| b == 'dead' ? 'uninitialized' : b }.uniq.sort }
       # (code that is not checked may have set any byte of a leaked local)
       bytes = bytes.map { |b| b.map { |v| v == 'uninitialized' ? 'initialized' : v }.uniq } if @assume && leaked?(root, state)
+      # A copy takes unset bytes without a diagnostic (the use of the copy has it, and names the copy): summary inference is told
+      # that they came out of an argument's memory, which is then no init argument (SummaryInference#search_modes).
+      (@uninit_copied ||= {})[root] = true if bytes.any? { |b| b.include?('uninitialized') } && @regions.values.any? { |r| r[:name] == root }
       prefix = 'pointer:' + @slot_info[root][0].to_s + ':'
       state.each_in(prefix) do |key, v|
         parts = key.split(':')
@@ -11781,6 +11789,7 @@ end
 # (SummaryInference#search_members, #search_outside), which would say the same.
 class FailedRun
   attr_reader :errors, :returned_sources, :ret_external, :ret_source, :into_mismatch, :unset, :closed, :refusal, :no_contract, :span_hint, :bound_region
+  attr_reader :uninit_copied
 
   # CLOSED: 'open' or 'closed', the candidate that the errors are of in the end. REFUSAL: what the run raised, or nil; CHECKER is nil
   # where that was before there was one.
@@ -11790,6 +11799,7 @@ class FailedRun
     @no_contract = checker.no_contract
     @span_hint = checker.span_hint
     @bound_region = checker.bound_region
+    @uninit_copied = checker.uninit_copied
     @errors = checker.errors
     @returned_sources = checker.returned_sources
     @ret_external = checker.ret_external
@@ -13410,6 +13420,15 @@ class SummaryInference
         # A callee reaches a member that this candidate says nothing of, or the body stores a pointer into the object that a
         # member refers to (a closure's captured `&mut Vec<&T>`): search_members tries it with the member.
         @last_refusal = 'provenance of a held member' if @no_external && (kind == 'held-member' || (kind == 'contract-escape' && place.to_s.include?('@')))
+        if i.nil? && kind == 'uninitialized'
+          # A value the body copied out of an init argument before it wrote there, used unset (`a.total += v` of an __int128 member,
+          # `T t = a.m; ...; a.m = t;`): the diagnostic names the copy, and the argument is not init. Its next mode is tried.
+          from = slots.each_index.select { |k| choices[k][index[k]][0] == 'init' && checker.uninit_copied['*' + slots[k][0]] }
+          unless from.empty?
+            from.each { |k| blamed << k unless blamed.include?(k) }
+            next
+          end
+        end
         return no_mode(e) unless i
         blamed << i unless blamed.include?(i)
         next unless kind == 'external-argument'

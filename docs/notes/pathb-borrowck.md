@@ -538,7 +538,7 @@ its bytes are required as a scalar field's are (`union_of_scalar*.ir`). If the f
 out (below), the rule sees only the listed ones. Each alternative's struct subobjects are declared at the union's offset, so a borrow of
 one of them matches, and requires that alternative's own fields
 (`tests/pathb-borrow/layouts/union_of_*.ir`). The list may be empty: the C++ frontend leaves out a
-member it does not describe (a bit-field, an `__int128`, a struct without a record), so a borrow of
+member it does not describe (a bit-field, a `_Float16`, a struct without a record), so a borrow of
 that member there is refused (`union_of_omitted.ir`).
 
 **Union objects.** A union that a slot holds or points to (a parameter `std::_Any_data &`, a local `union Cell`) has a record
@@ -552,6 +552,32 @@ type. A template's `addr` argument still names a union object as `void` (the con
 `_M_get_pointer` say only whose address the result is). `tests/pathb-borrow/members/union_object_*.cpp`. What it does not give:
 a read of a member through the reference needs the bytes, so with an array or a struct among the alternatives the argument can
 only be external memory, as for a union member of a struct.
+
+**Sixteen-byte scalar members.** A member of type `__int128`, `unsigned __int128`, `long double` (the x87 format) or `_Float128` is
+the field `(array 16 unsigned_char)`: the IR holds such a value as an object of 16 bytes (`docs/notes/pathb-int128.md`,
+`pathb-longdouble.md`), every slot and copy of one has that type, and the validators accept the field as it is (no new primitive).
+The 16 bytes are required when the struct is borrowed whole. That is what the IR writes: a store of one is a 16-byte copy, and the
+runtime helpers write all 16 bytes of their result (a `long double`'s six bytes of padding as zero, see `scripts/pathb-runtime.effects`).
+No pointer field lies in them, as in a `long`. A union member of such a type is now an alternative of its `(union-of ...)` (an
+array, so the union's bytes stay unrequired). In the census this was the reason behind 24 of the 31 structs refused for a field's
+type (14 with an `__int128` member, 10 that hold one of those by value: `std::pair<std::string, GlobalRec>`), 187 functions.
+`_Float16` and `std::bfloat16_t` members are still refused (their IR type is no primitive of the layout validators; no first-party
+struct has one). `tests/pathb-borrow/members/int128_field_*.cpp`, `longdouble_field_*.cpp`.
+
+The IR reads and writes such a member by copies (`a.total += v` is a copy out, a helper call, a copy back), which summary
+inference did not handle: with the argument tried as `init`, the copy out takes unset bytes without a diagnostic, and the use of
+the copy is reported under the local's name (`uninitialized: tmp.1`), which blames no argument, so the search ended there. The
+checker now records the argument regions a copy took unset bytes out of (`LocalLifetime#uninit_copied`), and the search moves
+such an `init` argument on to its next mode (`write`). The same holds for a struct member copied out and back
+(`P t = a.sum; ...; a.sum = t;`). The candidate is verified like any other. `members/copy_update_ok.cpp`, `copy_update_uninit.cpp`.
+
+**Flexible array members.** A last member `T v[];` (or `T v[0]`) has no byte in the object, so the record lists the members
+before it and nothing for the array: `struct Str { size_t len; char c[]; }` is `(borrow-layout (struct "Str") 8 8 (field "len" 0
+unsigned_long))`. What the checker knows of the struct is its `sizeof` bytes. An element lies outside them: a constant index is
+`local access is outside its storage range` and a computed one `pointer arithmetic requires a local array object`, both refusals,
+so a function that touches an element still has no summary and only those that keep to the header get one (four structs of
+`lib/ast/nix`, 59 functions named them). `members/flexible_array_header_ok.cpp`, `flexible_array_ret_local.cpp`,
+`flexible_array_element_refused.cpp`.
 
 A slot using a known layout must match its size and provide sufficient alignment. Known aggregate
 borrows must identify the root object or a declared nested subobject of the requested type at the
@@ -588,7 +614,7 @@ offset, with its own record, as the record of the struct that derives from it. A
 takes no bytes and is not listed. A union member is a `(union-of ...)` field of its members' types,
 named `<unionN>` when the union is anonymous; this is how `std::string`'s inline buffer and
 `std::vector<T>::_Temporary_value`'s storage for a `T` are described. A struct with a virtual base, a
-bit-field, a `long double` member, an unnamed member other than a union, or two members of one name
+bit-field, a `_Float16` member, an unnamed member other than a union, or two members of one name
 (a lambda's captured pack) gets none, and the checker keeps
 requiring all of its bytes. A class from a system header with a virtual base, directly or through a
 base (`std::ostream`, `std::ostringstream`), gets an opaque record instead: one field `<bytes>`, an
@@ -611,7 +637,8 @@ refusal, because the inferred summaries of its members take the object as an ext
 cannot pass (`external-only call argument may name local storage`); a contract for `std::optional` is separate work.
 What the layout buys is that every contract naming a struct that holds an optional can be stated, so a
 `std::vector<S>`'s construction, destruction, `operator[]` and `resize` check. `NFCXX_LAYOUT_DEBUG=1` prints, on standard
-error, the source line of `ir_layout_record` that rejected each struct (`layout-reject (struct "N") line L`). Distinct types that
+error, the source line of `ir_layout_record` that rejected each struct (`layout-reject (struct "N") line L`), and for a field whose
+type is not described the field and the type (`layout-field (struct "N") field "F" size S type T`). Distinct types that
 print under one name, such as a local struct in each instance of a function template, share a
 record when their records agree. Otherwise neither gets one, and neither does any struct that
 holds one. A record the frontend prints therefore never makes the checker refuse. Before bases and
