@@ -10,7 +10,9 @@ module NfldCodec
   end
 
   # CRuby's zlib can raise BufError from a deflate that a signal interrupted (a worker process's exit, say); a new stream on
-  # the same bytes writes the same output, so the call is made again.
+  # the same bytes writes the same output, so the call is made again. The stream that failed is unfinished, and zlib
+  # before 1.3 (ubuntu-22.04's) says so when it is closed (DataError): that error took the place of the retry, and a link
+  # with -gz failed about once in many runs there. Its close's error is dropped; the collector frees what is left.
   def self.z_deflate(data, from, to, level)
     return nil unless library?("zlib")
     tries = 0
@@ -21,7 +23,11 @@ module NfldCodec
       z.close
       out
     rescue Zlib::BufError
-      z.close
+      begin
+        z.close
+      rescue Zlib::Error
+        nil
+      end
       retry if (tries += 1) < 100
       raise
     end
