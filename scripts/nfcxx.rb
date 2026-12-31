@@ -73,8 +73,9 @@
 #                  CUDA driver API through libcudart instead (default auto; scripts/wrap.rb,
 #                  docs/notes/cuda-driver.md); NFCXX_CUDA_DRIVER= for every command.
 #   -c / *.o:      separate compilation: `nfcxx -c a.cpp -o a.o`, then `nfcxx a.o b.o -o x` links objects (docs/notes/multi-tu.md).
-#   -fuse-ld=NAME (NFCXX_LD=NAME): link with that linker (mold, lld, gold, bfd; needs ld.NAME on PATH), or
-#     with nfld, this repository's (docs/notes/nfld.md). Default: the system linker.
+#   -fuse-ld=NAME (NFCXX_LD=NAME): link with that linker (mold, lld, gold, bfd; needs ld.NAME on PATH), with nfld, this
+#     repository's (docs/notes/nfld.md), or with the host compiler's own (system). Default: nfld's native build, and the
+#     system's linker when that build is missing or stale and for what nfld does not do (scripts/nfcxx-default-ld.rb).
 #   --cache=DIR (NFCXX_CACHE=DIR): keeps each -c compile in DIR and takes it back when nothing it depends on changed (docs/notes/cxx-driver.md).
 #                  For a .cu file it keeps the device images (DIR/cu-device): an unchanged device unit skips the device
 #                  front end, the PTX emitter and ptxas; the rewriter and the host compile still run.
@@ -185,6 +186,8 @@ ENV["RUBYOPT"] = [*ENV["RUBYOPT"].to_s.split.reject { |opt| opt.match?(%r{\A-r\S
 require "rbconfig"
 require_relative "nfcxx-mrbbc"
 require_relative "nfcxx-host-probe"
+require_relative "nfcxx-default-ld"
+NfcxxDefaultLd.apply(ARGV, ENV)   # (before the probes: they are answers for this environment)
 # (before the rest is loaded: the probes run while it is)
 NfcxxHostProbe.start(NfcxxMrbbc.script_command("host-sys.rb", ENV["RUBY"] || RbConfig.ruby))
 require "tempfile"
