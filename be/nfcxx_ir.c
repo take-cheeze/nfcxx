@@ -1804,7 +1804,7 @@ static int ir_layout_deps(a_type_ptr t, char **deps, int *ndeps)
 /* One field of a record being built: its offset, size and alignment, its name and type text. A bit-field has bits != 0:
    its bits are [bit, bit + bits) counted from the start of the struct, off and size are the bytes that hold them. */
 typedef struct ir_layout_ent {
-  unsigned long long off, size, align, bit, bits;
+  unsigned long long off, size, align, bit, bits, data; /* data: a base's size without its tail padding, or 0 for any other field */
   const char *name;
   char *type;
 } ir_layout_ent;
@@ -1838,9 +1838,11 @@ static char *ir_layout_marks(const char *name, a_type_ptr ft, unsigned long long
    not listed (it has no byte in the object). A named bit-field is a
    field of type (bits BIT WIDTH) at the byte that holds its first bit (BIT is 0 to 7, the least significant bit first):
    its own bits, whatever storage unit an access reads and writes around them; an unnamed one is padding and is not
-   listed. Refused: a virtual base, a bit-field of more than 64 bits or of a 128-bit type (not read with bfload),
-   another member without a name, and a base whose tail padding a derived member reuses (EDG's copy of a non-POD base
-   without it, which is not the base's own type). */
+   listed. A base whose tail padding a later field reuses (the Itanium ABI places a derived member in the padding of a
+   non-POD base) is the five-element (field "<baseN>" OFF (struct "B") DATA): the base's own type, of which this object
+   holds the first DATA bytes only, the size of EDG's copy of the base without its tail padding. Refused: a virtual base,
+   a bit-field of more than 64 bits or of a 128-bit type (not read with bfload) or in a base's tail padding, another
+   member without a name, and any other overlap (a [[no_unique_address]] member's padding). */
 static int ir_layout_record(a_type_ptr s);
 
 static int ir_bf_layout(a_field_ptr f, unsigned long long parent_size, unsigned long long *uoff, unsigned *unit, unsigned *boff);
@@ -1922,7 +1924,7 @@ static int ir_layout_record(a_type_ptr s)
   }
   if (ir_layout_has_virtual_base(s)) return ir_layout_opaque(s, name, size, align);
   for (f = s->variant.class_struct_union.field_list; f != NULL; f = f->next) {
-    unsigned long long off = (unsigned long long)f->offset, fa, fsz;
+    unsigned long long off = (unsigned long long)f->offset, fa, fsz, data = 0;
     a_type_ptr fs = skip_typerefs(f->type);
     const char *fname;
     a_type_ptr ftype = f->type;
@@ -1942,6 +1944,7 @@ static int ir_layout_record(a_type_ptr s)
       ents[nents].align = 1;
       ents[nents].bit = start;
       ents[nents].bits = w;
+      ents[nents].data = 0;
       ents[nents].name = f->source_corresp.name;
       ents[nents].type = ir_fmt("(bits %llu %llu)", start % 8ULL, w);
       nents++;
@@ -1961,9 +1964,10 @@ static int ir_layout_record(a_type_ptr s)
             real = fs;
           } else if (ir_size_of(fs) < ir_size_of(b->type)) {
             /* EDG's copy of a non-POD base "without its tail padding" (__b_N). The base's own object is described, as
-               it is the same storage; if a derived member reuses the padding it overlaps the field, which the check
-               below refuses. */
+               it is the same storage; if a later field reuses the padding, the field says how many bytes are the
+               base's (below). */
             real = skip_typerefs(b->type);
+            data = ir_size_of(fs);
           }
         }
       if (real == NULL) return IR_NO(__LINE__);
@@ -2000,6 +2004,7 @@ static int ir_layout_record(a_type_ptr s)
     ents[nents].align = fa;
     ents[nents].bit = off * 8ULL;
     ents[nents].bits = 0;
+    ents[nents].data = data;
     ents[nents].name = fname;
     ents[nents].type = ft;
     nents++;
@@ -2017,15 +2022,23 @@ static int ir_layout_record(a_type_ptr s)
   /* No two fields share a byte, but bit-fields, which share no bit (bitend: where the bits of the last one end). */
   for (i = 0; i < nents; i++) {
     unsigned long long off = ents[i].off, fa = ents[i].align;
+    unsigned long long fsz = ents[i].size;
     if (ents[i].bits != 0) {
       if (off < end || ents[i].bit < bitend || off + ents[i].size > size) return IR_NO(__LINE__);
       bitend = ents[i].bit + ents[i].bits;
       fields = ir_fmt("%s (field \"%s\" %llu %s)", fields, ents[i].name, off, ents[i].type);
       continue;
     }
-    if (off < end || off < (bitend + 7ULL) / 8ULL || off % fa != 0 || align < fa || off + ents[i].size > size) return IR_NO(__LINE__);
-    end = off + ents[i].size;
-    fields = ir_fmt("%s (field \"%s\" %llu %s)", fields, ents[i].name, off, ents[i].type);
+    if (off < end || off < (bitend + 7ULL) / 8ULL || off % fa != 0 || align < fa || off + fsz > size) return IR_NO(__LINE__);
+    /* The next field lies in this base's tail padding: the base takes its data size here (a bit-field there stays refused). */
+    if (i + 1 < nents && ents[i + 1].off < off + fsz && ents[i + 1].bits == 0 && ents[i].data > 0 && ents[i].data < fsz &&
+        ents[i + 1].off >= off + ents[i].data) {
+      fsz = ents[i].data;
+      fields = ir_fmt("%s (field \"%s\" %llu %s %llu)", fields, ents[i].name, off, ents[i].type, fsz);
+    } else {
+      fields = ir_fmt("%s (field \"%s\" %llu %s)", fields, ents[i].name, off, ents[i].type);
+    }
+    end = off + fsz;
   }
   if (ir_layout_n >= ir_layout_cap) {
     ir_layout_cap = ir_layout_cap ? ir_layout_cap * 2 : 64;

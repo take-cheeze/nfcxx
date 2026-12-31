@@ -570,11 +570,12 @@ class BorrowLayouts
     names = {}
     ranges = []
     bits = {} # byte => the mask of its bits that are a bit-field's
+    ends = 0 # where the last field ends: the least data size of the struct as a base
     used = []
     pointers = []
     objects = [[0, k]]
     f.drop(4).each do |field|
-      unless head(field) == 'field' && field.length == 4 && field[1].is_a?(IRStr) && !field[1].to_s.empty?
+      unless head(field) == 'field' && (field.length == 4 || field.length == 5) && field[1].is_a?(IRStr) && !field[1].to_s.empty?
         raise @bad, 'semantic field form'
       end
       name = field[1].to_s
@@ -584,7 +585,7 @@ class BorrowLayouts
       if head(field[3]) == 'bits'
         # (bits BIT WIDTH): a bit-field, WIDTH bits from bit BIT (0 to 7, the least significant first) of the byte at the field's
         # offset. Bit-fields may share a byte but no bit; no other field lies in a byte that holds a bit of one.
-        raise @bad, 'semantic bit-field type' unless field[3].length == 3
+        raise @bad, 'semantic bit-field type' unless field[3].length == 3 && field.length == 4
         bit = number(field[3][1])
         width = number(field[3][2])
         raise @bad, "invalid semantic bit-field #{name}" unless bit < 8 && width > 0 && width <= 64
@@ -603,12 +604,33 @@ class BorrowLayouts
           used << off + i if have == 0
           bits[off + i] = have | mask
         end
+        ends = off + n if off + n > ends
         next
       end
       desc = field_type(field[3], visiting + [k])
       n = desc[:size]
       raise @bad, "semantic field #{name} exceeds its object" if off + n > size
       raise @refused, 'unaligned semantic fields are unsupported' if off % desc[:align] != 0 || align < desc[:align]
+      # The least size of this struct as a base whose tail padding is reused: where its last value ends, a struct field
+      # counting as far as its own values go.
+      last = key(field[3]) ? desc[:data] : n
+      if field.length == 5
+        # (field "<base0>" OFF (struct "B") DATA): a base class whose tail padding a later field reuses (the Itanium ABI
+        # does so for a non-POD base). The object holds the first DATA bytes of a B only: every value of B ends within
+        # them, so what is cut off is padding of B, and the bytes after them are the later fields'.
+        data = number(field[4])
+        unless key(field[3]) && data > 0 && data < n && data >= desc[:data]
+          raise @bad, "semantic field #{name} has a data size that is not its type's"
+        end
+        n = data
+        last = data
+        desc[:objects].each do |o, kk|
+          next unless o + @resolved[kk][:size] > n
+          # An object of T that lies wholly in what is cut off holds nothing (an empty class), and is not described.
+          raise @refused, 'overlapping semantic fields are unsupported' if o >= n
+        end
+      end
+      ends = off + last if off + last > ends
       if ranges.any? { |o, len| off < o + len && o < off + n } || (off...off + n).any? { |i| bits.key?(i) }
         raise @refused, 'overlapping semantic fields are unsupported'
       end
@@ -617,7 +639,7 @@ class BorrowLayouts
       pointers.concat(desc[:pointers].map { |i| off + i })
       objects.concat(desc[:objects].map { |o, ty| [off + o, ty] })
     end
-    @resolved[k] = {size: size, align: align, used: used.sort, objects: objects, pointers: pointers.sort}
+    @resolved[k] = {size: size, align: align, used: used.sort, objects: objects, pointers: pointers.sort, data: ends}
   end
 end
 

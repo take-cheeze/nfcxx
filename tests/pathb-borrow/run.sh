@@ -129,6 +129,23 @@ for emitter in scripts/pathb-borrowck.rb scripts/pathb-qbe-emit.rb tests/mruby/o
   echo "ok   $emitter parses held and open contracts"
   pass=$((pass + 1))
 done
+# A base whose tail padding a later field reuses, (field "<base0>" OFF (struct "B") DATA) (docs/notes/pathb-borrowck.md, "Tail
+# padding of a base"): the checker, the QBE emitter and its oracle accept the same records and reject the same ones (a data
+# size that cuts a value of the base, one on a scalar, a field inside the base's data).
+for emitter in scripts/pathb-borrowck.rb scripts/pathb-qbe-emit.rb tests/mruby/oracle/pathb-qbe-emit.rb; do
+  opt=--no-prune; [ "$emitter" != scripts/pathb-borrowck.rb ] || opt=--infer-loan-ends
+  for good in tail_base tail_base_nested; do
+    rc=0; scripts/mrb.rb "$emitter" $opt tests/pathb-borrow/layouts/$good.ir > "$tmp/out" 2>&1 || rc=$?
+    [ "$rc" = 0 ] || { echo "FAIL $emitter rejected layouts/$good.ir"; cat "$tmp/out"; exit 1; }
+  done
+  for bad in "tail_base_data;has a data size that is not its type's" "tail_base_scalar;has a data size that is not its type's" \
+             'tail_base_overlap;overlapping semantic fields are unsupported'; do
+    rc=0; scripts/mrb.rb "$emitter" $opt "tests/pathb-borrow/layouts/${bad%%;*}.ir" > "$tmp/out" 2>&1 || rc=$?
+    [ "$rc" != 0 ] && grep -Fq "${bad#*;}" "$tmp/out" || { echo "FAIL $emitter accepted layouts/${bad%%;*}.ir"; cat "$tmp/out"; exit 1; }
+  done
+  echo "ok   $emitter reads a base cut to its data size"
+  pass=$((pass + 1))
+done
 # Variadic calls: the printf contract (--effects scripts/pathb-stdio.effects) checks each tail argument. Lowered C++;
 # EXIT is the checker's status (3 is a refusal, 1 an error), DIAG a substring of its message.
 for src in tests/pathb-borrow/variadic/*.cpp; do

@@ -527,7 +527,8 @@ as struct fields. The
 same types describe call-effect arguments, such as `(read (array 16 unsigned_char))`. Pointers do not recursively embed their pointee, so self-referential pointer
 types are valid. By-value cycles, missing nested layouts, duplicate fields/layouts, and out-of-bounds
 fields are errors. Overlapping or unaligned fields, empty arrays, and union descriptors are refused.
-This excludes packed layouts and overlapping empty subobjects for now.
+This excludes packed layouts and overlapping empty subobjects for now. The one overlap that is described is a base
+whose tail padding a later field reuses ("Tail padding of a base" below).
 
 A union is a field type of its own, `(union-of SIZE ALIGN ALT...)`: its alternatives overlap at the
 union's offset (an alternative larger than the union is an error). No byte of it is required, so a
@@ -606,11 +607,47 @@ m.kind = 1; *t = 'y';` is no conflict. With `--lenient-init` a `bfload` is an er
 path, as other reads are. What stays refused: a bit-field access to a local without a record or to bits its record does not give
 to a bit-field (a bit-field member of a union, which `(union-of ...)` leaves out; `layouts/bits_field_undescribed.ir`), a
 `bfload` through a dynamic index (`a[i].flag` of a local array; the store is taken as a store at a dynamic index is, and a local
-array of such structs has no record of its own so far), a derived class whose bit-field lies in its base's tail padding (as any
-member there), the volatile forms, and in the frontend a bit-field wider than 64 bits or of a 128-bit type (they are not read with `bfload`) and one
+array of such structs has no record of its own so far), a derived class whose bit-field lies in its base's tail padding
+("Tail padding of a base" below is for other members), the volatile forms, and in the frontend a bit-field wider than 64 bits or of a 128-bit type (they are not read with `bfload`) and one
 that EDG lays out where `ir_bf_layout` finds no unit. Before, a struct with a bit-field had no record: `nfcast::js::PropList` and
 `nfcast::js::Object` (`lib/ast/js/nfcast_js_impl.hpp`) kept every function with such a parameter without a summary.
 `tests/pathb-borrow/members/bit_field_*.cpp`, `tests/pathb-borrow/layouts/bits_field*.ir`.
+
+**Tail padding of a base.** The Itanium ABI places a derived class's member in the tail padding of a non-POD base:
+`struct Expr { virtual ~Expr(); uint32_t pos; }` has size 16 and 12 bytes of data, and `struct ExprVar : Expr { uint32_t name; }`
+has `name` at offset 12, inside the 16 bytes of its `Expr`. Such a base is a field of five elements,
+`(field "<base0>" 0 (struct "Expr") 12)`: the base's own type, of which this object holds the first 12 bytes (its data size, the
+size of EDG's `__b_N` copy of the base). The front end writes it only where a later field does start inside the base's size, and
+only for a base (a `[[no_unique_address]]` member's padding stays refused). The validator (the same in the checker and both
+emitters) accepts the form for a struct type whose values all end within the data size (every scalar, pointer, array and union of
+the base, at any depth; a wrong size is malformed IR), counts the field as that many bytes, and refuses every other overlap as before
+(`layouts/overlap.ir`, `layouts/tail_base*.ir`). So the bytes cut off are padding of the base and nothing else, and they belong to the
+later fields.
+What changes is what a base object *is*. A class that is cut somewhere in the module, and every base of it that ends where
+it ends, has an **extent** (`BorrowLayouts#extent`, the least data size it is cut to), and wherever such a type is reached by its
+type it is its extent, not its size: a parameter's region `*%N` is 12 bytes, so is a loan of `(struct "Expr")`, a `read`, `write`
+or `init` argument of a call, a returned alias of the whole argument, and the receiver of a virtual call's join. A slot of the type
+keeps its 16 bytes; the other 4 are padding no typed access reaches. This is the object model of C++ itself (a base subobject
+is potentially overlapping, and `*a = *b` through `Expr *` is lowered to a `memcpy` of 12 bytes), and it is what keeps both
+directions right: the base constructor's `init` leaves `name` unset and a derived constructor's store sets it
+(`members/tail_padding_uninit.cpp`: a read of it before is still `uninitialized`), a reference to `name` may be held across a call of a
+base method (`members/tail_padding_ok.cpp`, `tail_padding_virtual_ok.cpp`), while a reference to a member of the base still
+conflicts with it (`tail_padding_conflict.cpp`) and a pointer into an ended object is still reported
+(`tail_padding_dangling.cpp`). It is sound for the callee because its region is 12 bytes: a body that touches the bytes after
+them through a pointer to the base (`memset(this, 0, sizeof *this)`, a cast down to the derived class) is outside its storage
+range and refused (`tail_padding_downcast_refused.cpp`), so a summary of it never claims less than it does. Two copies do pass the data size, because the front end
+copies `sizeof` bytes out of an lvalue (`Expr t = *p;`) and into a return slot (`return t;`): the first reads the region's 12
+bytes and leaves the 4 it puts in `t`'s padding unset, the second writes the region's 12 bytes, and a call whose return slot is
+not a complete object (a later field of its root has a value in those 4 bytes) is refused (`result written into a base whose
+tail padding is reused`; EDG itself builds such a base in a temporary and copies its data size). A copy reads no more than it
+writes, and a copy of `sizeof` bytes into a whole object of such a class (`Expr t = v;`, an `ExprVar` sliced) reads the class's
+own bytes only: the rest lands in `t`'s padding and is left unset, so a live reference to `v.name` is no conflict
+(`members/tail_padding_copy_ok.cpp`). Where the destination is not a described local (`new Expr(v)`: heap memory), the IR does
+not tell that slice from a copy of the whole `ExprVar`, so with a live exclusive loan of nothing but `v.name` the copy is refused
+(`copy of a class or of its base, whose tail padding holds a borrowed member`, `tail_padding_slice_heap_refused.cpp`), not
+reported as a conflict that may be false. A counted argument (`(counted T K)`) of such a class is refused, since array elements
+are whole objects at their size apart. Extents are per module: a
+class no record of the module cuts is its whole size, as before, so a module without such a class is checked exactly as it was.
 
 A slot using a known layout must match its size and provide sufficient alignment. Known aggregate
 borrows must identify the root object or a declared nested subobject of the requested type at the
@@ -654,12 +691,12 @@ base (`std::ostream`, `std::ostringstream`), gets an opaque record instead: one 
 `unsigned_char` array over the whole object. The checker treats such a record as it treats a struct
 without one (its bytes are untyped, so its `std::ostream` base may be borrowed at offset 0 as its own
 type), but the struct now has a size, so a contract may name it (`scripts/pathb-stdio.effects`, "C++
-output streams"). A first-party class with a virtual base still gets no record. So does a class whose own member reuses the tail padding of a non-POD base. A non-POD
+output streams"). A first-party class with a virtual base still gets no record. A non-POD
 base (one with a user-provided constructor or destructor, such as `std::_Optional_payload_base<T>`) is stored by EDG as a
 field of a copy of the base "without its tail padding" (`__b_N`), a type of its own and smaller than the base. When no
 member of the derived class reuses that padding, the base's real object fits in its place, so the record lists the real
-base type at that offset (`<baseN>`); if a member does reuse it, that member overlaps the base's field and the class gets
-no record (`tests/pathb-ir/borrow/optional_layout.cpp`, `Reuse`). This is what gives `std::optional<T>`, its bases
+base type at that offset (`<baseN>`); if a member does reuse it, the base's field says how many bytes are the base's
+(`(field "<base0>" 0 (struct "B") 12)`, see "Tail padding of a base" above; `tests/pathb-ir/borrow/optional_layout.cpp`, `Reuse`). This is what gives `std::optional<T>`, its bases
 `_Optional_base` and `_Optional_payload`, and any struct that holds one a record: `_Optional_payload_base<T>` is
 `(field "_M_payload" 0 (union-of ...)) (field "_M_engaged" N bool)`. The union's alternatives are an empty struct and `T`, so
 it is never the scalar-only union whose bytes are required: the payload is padding to a whole-object borrow, and the
