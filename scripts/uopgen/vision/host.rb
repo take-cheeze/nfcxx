@@ -19,7 +19,7 @@ module UopGen
 
       # The C program for a Onnx::Model, or Error with what is not supported.
       def render(model)
-        backend = model.graph.inputs.any? { |v| v.dtype == Onnx::FLOAT } ? UopGen::HostFloat : UopGen::HostImage
+        backend = [*model.graph.inputs, *model.graph.outputs].any? { |v| v.dtype == Onnx::FLOAT } ? UopGen::HostFloat : UopGen::HostImage
         source = backend.render(UopGen::OnnxModel.parse(Onnx.serialize(model)))
         source + model.meta.select { |k, _| %w[video window].include?(k) }
                       .map { |k, v| "\nconst char image_#{k}[] = \"#{v}\";\n" }.join

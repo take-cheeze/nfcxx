@@ -1916,7 +1916,12 @@ static int ir_layout_record(a_type_ptr s)
     r->skip = 0;
     return 1;
   }
-  if (strncmp(name, "(struct \"", 9) != 0 || size == 0 || size > 4096 || align == 0 || size % align != 0) return IR_NO(__LINE__);
+  if (strncmp(name, "(struct \"", 9) != 0 || size == 0 || size > 4096 || align == 0 || size % align != 0) {
+    /* NFCXX_LAYOUT_DEBUG also says the size: 0 is a class that is only declared in this file (a pimpl's Impl, sqlite3), which
+       is far more often the reason than a class of over 4096 bytes */
+    if (getenv("NFCXX_LAYOUT_DEBUG")) fprintf(stderr, "layout-size %s size %llu align %llu\n", name, size, align);
+    return IR_NO(__LINE__);
+  }
   if (extra != NULL) {
     a_base_class_ptr b;
     for (b = extra->direct_base_classes; b != NULL; b = b->next_direct)
@@ -4226,6 +4231,21 @@ static ir_val ir_rval(an_expr_node_ptr e)
   }
 }
 
+/* The operand of an aggregate eok_lvalue_adjust, as the adjusted type T. The address is the operand's. When only the
+   qualifiers change, so is the type. When the class changes (`k(d)` for `int k(B)` and a variable d of a class derived
+   from B, whose B is at offset 0 and as large as the whole object: the front end adjusts the lvalue instead of casting
+   to the base), the object named is the T at that address: a by-value argument is then a T, copied and classified
+   for the call as the parameter is. Typed as the operand it was passed as the derived class, which the ABI may pass
+   in other registers than the base (struct B : A { float f; } with a double in A, and D : B { int y; } in B's tail
+   padding: the second eightbyte is SSE for B and INTEGER for D). */
+static ir_val ir_adjusted_agg(ir_val base, a_type_ptr t)
+{
+  if (base.s == NULL || base.t == NULL || t == NULL || base.bf_unit != 0) return base;
+  if (skip_typerefs(base.t) == skip_typerefs(t)) return base;
+  base.t = t; /* (the operand keeps its IR pointer type, base.ty: a use as another pointer type is cast where it is used, as before) */
+  return base;
+}
+
 /* The address of an lvalue (or of an aggregate value). */
 static ir_val ir_lval(an_expr_node_ptr e)
 {
@@ -4762,7 +4782,7 @@ static ir_val ir_lval_op(an_expr_node_ptr e)
          lvalue of c), so the address is the operand's. */
       ir_note(0, k, 1);
       if (addr_only && ir_is_ptr_member_lval(a0)) ir_addr_only = 1; /* `&(adjusted p->base)`: still no read */
-      if (ir_is_aggregate(e->type)) return ir_lval(a0);
+      if (ir_is_aggregate(e->type)) return ir_adjusted_agg(ir_lval(a0), e->type);
       {
         ir_val base = ir_lval(a0);
         return ir_mk_addr(base.s, e->type, vol);
@@ -5149,7 +5169,7 @@ static ir_val ir_rval_op(an_expr_node_ptr e)
     case eok_lvalue_adjust: {
       if (ir_is_aggregate(e->type)) {
         ir_note(0, k, 1);
-        return ir_lval(a0);
+        return ir_adjusted_agg(ir_lval(a0), e->type);
       }
       ir_note(0, k, 1);
       {

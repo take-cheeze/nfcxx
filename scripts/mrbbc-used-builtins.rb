@@ -31,7 +31,7 @@ DISPATCHERS = {
 }.freeze
 
 # a dispatcher's other entries in the IR (the same arguments)
-ENTRIES = { 'mrbbc_reflect_u' => 'mrbbc_reflect' }.freeze
+ENTRIES = { 'mrbbc_reflect_u' => 'mrbbc_reflect', 'mrbbc_flt_send0' => 'mrbbc_send0' }.freeze
 
 # [dispatcher, the function the call is in, the code's expression]: calls that pass on a code the dispatcher (or the
 # function that called this one with it) was given, so the code is already one of the dispatcher's
@@ -41,6 +41,7 @@ FORWARDS = [
   %w[mrbbc_send0 cpx_send0 m], # mrbbc_send0's own m (Complex's parts)
   %w[mrbbc_send0 rat_send0 m], # mrbbc_send0's own m (Rational's parts)
   %w[mrbbc_send0 send0_more m], # mrbbc_send0's own m (compact of an Enumerator or a Range)
+  %w[mrbbc_send0 mrbbc_flt_send0 m], # mrbbc_flt_send0's own m (FLT_CONV: the IR's entry for an unboxed Float)
   %w[mrbbc_send_more mrbbc_send_more which],
   %w[mrbbc_send_more send_more_rest which], # mrbbc_send_more's own which (the general body behind its short way)
   %w[mrbbc_send1_more mrbbc_send1_more which],

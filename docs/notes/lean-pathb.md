@@ -1221,6 +1221,35 @@ is by induction (a meaning without fuel, or a fuel that only has to be large eno
 closures, and at recursive and polymorphic types (an `Enc` instance by structural recursion, and a statement for
 every instance of a type parameter). A proved reader of the dump on the C++ side is separate work.
 
+**Under Lean 4.37.1 (2026-12-31).** What changed for this section when `lean/` moved from 4.14.0, and what
+`tests/lean-pathb/proved` now holds (the indices and statements quoted above are those of 4.14):
+
+- The compiler returns the declarations of a batch in an order of its own (it looks like by size), so the indices
+  of the functions in a dump changed; the fixtures name the new ones.
+- A `cases` on a `Bool` comes with its arms in either order, or with one of them as a `default`. The slots are
+  numbered in the order the arms are lowered, and `compileCode` fixes that order as `false`, `true`: the exporter
+  now brings every such `cases` to that form first (`boolCasesCode` in `Export.lean`), which changes slot numbers
+  in a dump and nothing else.
+- A `match` on a `Nat` (`0`, `n + 1`) is compiled to `Nat.decEq x 0`, a `cases` on the `Bool` and `Nat.sub x 1`;
+  `cases` on `Nat` with `zero` and `succ` is no longer met. `Nat.decEq` is the helper `leanrt_nat_deceq`, so the
+  theorems of `fact`, `sumTo` and `upTo` in `Proved.lean` have the hypothesis `Helpers prim` (its field `natEq`),
+  which they did not have.
+- `decide (a = b)` on strings is `String.decEq` in place (the wrapper `instDecidableEqString` is not in the dump of
+  `Proved.lean`: 19 functions, not 20). The `BEq String` instance comes inlined out of
+  `String.instLinearOrderPackage` as `instBEqOfDecidableEq._redArg._lam_0 inst`; the exporter reads that name as
+  `instBEqOfDecidableEq` (`aliasOf`), so `==` and `!=` on strings are the helper as before, not two closure calls.
+- `a[i]?` and `a[i]!` on an array are inlined to `Array.size`, `<` and `Array.getInternal`, and to
+  `Array.get!Internal`: the five library functions the dump of `Arrays.lean` had for them are gone (26 functions,
+  not 31). The generated theorem of `opt` uses `Helpers.arr_get`, a consequence of the field `arrGet` for an index
+  in range.
+- `String.startsWith` is generic over a pattern and is compiled to code over `String.Slice`; what it was on two
+  strings is `String.Internal.isPrefixOf p s`, a function of Lean's runtime without a definition. The reifier
+  reads that as `leanrt_string_startswith`; `Wider.lean` uses it, and states what the helper computes in terms of
+  it in its own hypotheses. `Helpers.strStartsWith` in `Enc.lean` still speaks of `a.startsWith b`, so
+  `pathb_proved_theorem` proves nothing about a function that uses `isPrefixOf`.
+- In `Wider.lean`, `konst` and `useMix` are functions of the dump (they were inlined into the entry), and `eqVia`
+  is called with the instance as an argument (it was specialized): 22 functions, not 19.
+
 ## Where a call into the libraries spends its instructions (2026-12-29)
 
 The exporter had been found to emit `String.Pos` arithmetic as a closure built and applied per character (fixed for

@@ -22,7 +22,7 @@ def pushLen (a : Array Nat) (x : Nat) : Nat := (a.push x).size + a.size
 def toL (a : Array Nat) : List Nat := a.toList
 def bang (a : Array Nat) (i : Nat) : Nat := a[i]!
 def opt (a : Array Nat) (i : Nat) : Option Nat := a[i]?
-def fill (n x : Nat) : Array Nat := mkArray n x
+def fill (n x : Nat) : Array Nat := Array.replicate n x
 def setAt (a : Array Nat) (i x : Nat) : Array Nat := a.set! i x
 def sumL : List Nat → Nat
   | [] => 0
@@ -79,8 +79,8 @@ open PathBProved.Src
 theorem prog_lowered : prog.all (fun p => (compileFun p.2).isSome) = true := by decide
 
 /-- The indices used below. When the export orders the functions differently, this fails first. -/
-example : (prog.filter (fun p => p.1 == 4 || p.1 == 11 || p.1 == 17 || p.1 == 19)).map (fun p => (p.1, p.2.name)) =
-    [(4, "Ax.at1"), (11, "Ax.score"), (17, "Ax.sumL"), (19, "Ax.pushLen")] := by decide
+example : (prog.filter (fun p => p.1 == 6 || p.1 == 12 || p.1 == 15 || p.1 == 17)).map (fun p => (p.1, p.2.name)) =
+    [(6, "Ax.at1"), (12, "Ax.pushLen"), (15, "Ax.sumL"), (17, "Ax.score")] := by decide
 
 end Ax
 
@@ -107,19 +107,19 @@ pathb_proved_theorem Ax.score in Ax.prog as Ax.score_emitted
 /-! What the statements are. -/
 example : ∀ (ext : Nat → List (Option Val) → Option Val) (prim : Prim) (_ : Helpers prim) (x1 : Array Nat) (x2 : Nat)
     (fuel : Nat) (_ : 0 < fuel),
-    IR.Prog.run ext prim (compileProg Ax.prog) fuel 4
+    IR.Prog.run ext prim (compileProg Ax.prog) fuel 6
       [some (Enc.enc x1), some (.nat x2)] = some (.nat (Ax.at1 x1 x2)) := @Ax.at1_emitted
 example : ∀ (ext : Nat → List (Option Val) → Option Val) (prim : Prim) (_ : Helpers prim) (x1 : Array Nat) (x2 : Nat)
     (fuel : Nat) (_ : 0 < fuel),
-    IR.Prog.run ext prim (compileProg Ax.prog) fuel 19
+    IR.Prog.run ext prim (compileProg Ax.prog) fuel 12
       [some (Enc.enc x1), some (.nat x2)] = some (.nat (Ax.pushLen x1 x2)) := @Ax.pushLen_emitted
 example : ∀ (ext : Nat → List (Option Val) → Option Val) (prim : Prim) (x1 : Ax.Box) (x2 : Option Nat)
     (fuel : Nat) (_ : 1 < fuel),
-    IR.Prog.run ext prim (compileProg Ax.prog) fuel 11
+    IR.Prog.run ext prim (compileProg Ax.prog) fuel 17
       [some (Enc.enc x1), some (Enc.enc x2)] = some (.nat (Ax.score x1 x2)) := @Ax.score_emitted
 example : ∀ (ext : Nat → List (Option Val) → Option Val) (prim : Prim) (x1 : List Nat)
     (fuel : Nat) (_ : x1.length < fuel),
-    IR.Prog.run ext prim (compileProg Ax.prog) fuel 17
+    IR.Prog.run ext prim (compileProg Ax.prog) fuel 15
       [some (Enc.enc x1)] = some (.nat (Ax.sumL x1)) := @Ax.sumL_emitted
 example (b : Ax.Box) : Enc.enc b = .ctor 0 [.nat b.lo, .nat b.hi] := by cases b; rfl
 example : Enc.enc Ax.Shade.light = .nat 2 := rfl

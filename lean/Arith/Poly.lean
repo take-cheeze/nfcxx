@@ -333,7 +333,7 @@ theorem pos_revOnto : ∀ {acc p : Poly}, Pos acc → Pos p → Pos (revOnto acc
     apply pos_revOnto (acc := acc) (fun u hu => ha u (List.mem_cons_of_mem _ hu))
     intro u hu
     cases hu with
-    | head => exact ha t (List.mem_cons_self _ _)
+    | head => exact ha t (List.mem_cons_self)
     | tail _ h => exact hp u h
 
 omit hρ in
@@ -346,7 +346,7 @@ theorem pos_cons {t : Mono × Int} {p : Poly} (h : 0 ≤ t.2) (hp : Pos p) : Pos
 theorem evalP_nonneg : ∀ {p : Poly}, Pos p → 0 ≤ evalP ρ p
   | [], _ => Int.le_refl 0
   | t :: p, h => by
-    have h1 := Int.mul_nonneg (h t (List.mem_cons_self _ _)) (show 0 ≤ evalM ρ t.1 by have := evalM_pos hρ t.1; omega)
+    have h1 := Int.mul_nonneg (h t (List.mem_cons_self)) (show 0 ≤ evalM ρ t.1 by have := evalM_pos hρ t.1; omega)
     have h2 := evalP_nonneg (p := p) (fun u hu => h u (List.mem_cons_of_mem _ hu))
     simp only [evalP]; omega
 
@@ -357,7 +357,7 @@ theorem cover_spec (m : Mono) : ∀ (p : Poly) (need : Int) (acc : Poly), 0 ≤ 
     refine ⟨hn, pos_revOnto ha (fun _ h => by cases h), ?_⟩
     simp [cover, eval_revOnto, evalP]
   | (n, h) :: p, need, acc, hn, ha, hp => by
-    have hh : 0 ≤ h := hp (n, h) (List.mem_cons_self _ _)
+    have hh : 0 ≤ h := hp (n, h) (List.mem_cons_self)
     have hp' : Pos p := fun u hu => hp u (List.mem_cons_of_mem _ hu)
     unfold cover
     split
@@ -390,7 +390,7 @@ theorem coverAll_spec : ∀ (neg pos : Poly), Pos neg → Pos pos → coverAll p
     evalP ρ neg ≤ evalP ρ pos
   | [], pos, _, hp, _ => evalP_nonneg hρ hp
   | (m, need) :: neg, pos, hn, hp, h => by
-    have hs := cover_spec hρ m pos need [] (hn (m, need) (List.mem_cons_self _ _)) (fun _ h => by cases h) hp
+    have hs := cover_spec hρ m pos need [] (hn (m, need) (List.mem_cons_self)) (fun _ h => by cases h) hp
     unfold coverAll at h
     generalize cover m need [] pos = r at h hs
     obtain ⟨r, pos'⟩ := r
@@ -419,7 +419,7 @@ theorem pos_insertDeg {t : Mono × Int} (ht : 0 ≤ t.2) : ∀ {p : Poly}, Pos p
     unfold insertDeg
     split
     · exact pos_cons ht h
-    · exact pos_cons (h u (List.mem_cons_self _ _)) (pos_insertDeg ht (fun v hv => h v (List.mem_cons_of_mem _ hv)))
+    · exact pos_cons (h u (List.mem_cons_self)) (pos_insertDeg ht (fun v hv => h v (List.mem_cons_of_mem _ hv)))
 
 omit hρ in
 theorem split_spec : ∀ (p pos neg : Poly), Pos pos → Pos neg →

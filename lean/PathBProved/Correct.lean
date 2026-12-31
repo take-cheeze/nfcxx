@@ -22,10 +22,10 @@ theorem Inv.bind {m : Slots} {next : Nat} {e : Src.Env} {r r' : Regs} {x d n' : 
   intro y s h
   simp only [Slots.find] at h
   by_cases hy : y = x
-  · simp only [hy, if_true, Option.some.injEq] at h
+  · simp only [hy, ite_true, Option.some.injEq] at h
     subst h
     exact ⟨hn, by simp [Src.Env.set, hy, hv]⟩
-  · simp only [hy, if_false] at h
+  · simp only [hy, ite_false] at h
     have ⟨h1, h2⟩ := inv y s h
     exact ⟨by omega, by simp [Src.Env.set, hy, hr s h1, h2]⟩
 
@@ -34,11 +34,11 @@ theorem Inv.alias {m : Slots} {next : Nat} {e : Src.Env} {r : Regs} {x y s : Nat
   intro z t h
   simp only [Slots.find] at h
   by_cases hz : z = x
-  · simp only [hz, if_true, Option.some.injEq] at h
+  · simp only [hz, ite_true, Option.some.injEq] at h
     subst h
     have ⟨h1, h2⟩ := inv y s hs
     exact ⟨h1, by simp [Src.Env.set, hz, h2]⟩
-  · simp only [hz, if_false] at h
+  · simp only [hz, ite_false] at h
     have ⟨h1, h2⟩ := inv z t h
     exact ⟨h1, by simp [Src.Env.set, hz, h2]⟩
 
@@ -846,8 +846,8 @@ theorem compileCode_ok (ext : Ext) (prim : Prim) :
               cases v with
               | nat n =>
                 match n with
-                | 0 => simp only [Arms.exec, if_true]; exact h0
-                | 1 => simp only [Arms.exec, if_true, Nat.succ_ne_zero, if_false]; exact h1
+                | 0 => simp only [Arms.exec, ite_true]; exact h0
+                | 1 => simp only [Arms.exec, ite_true, Nat.succ_ne_zero, ite_false]; exact h1
                 | n + 2 => simp [Arms.exec]
               | ctor t fs => rfl
               | str t => rfl
@@ -883,10 +883,10 @@ theorem compileCode_ok (ext : Ext) (prim : Prim) :
               cases v with
               | nat n =>
                 match n with
-                | 0 => simp only [Arms.exec, if_true]; exact h0
+                | 0 => simp only [Arms.exec, ite_true]; exact h0
                 | k + 1 =>
                   have hd2 : d < n2 := by omega
-                  simp only [Arms.exec, Nat.succ_ne_zero, if_false, set_self, set_below hd2, rd, hx, BinOp.eval,
+                  simp only [Arms.exec, Nat.succ_ne_zero, ite_false, set_self, set_below hd2, rd, hx, BinOp.eval,
                     BinOp.evalNat, Nat.add_sub_cancel]
                   have h1 := ihs _ _ _ _ (e.set p (some (.nat k)))
                     (((r.set n2 (some (.nat 1))).set n1 (some (.nat k)))) _ _ _ _ hs
@@ -921,11 +921,11 @@ theorem compileCode_ok (ext : Ext) (prim : Prim) :
           have ln := compileCode_next _ _ _ _ _ _ _ ha
           cases tagged with
           | false =>
-            simp only [Bool.false_eq_true, if_false, Option.some.injEq, Prod.mk.injEq] at h
+            simp only [Bool.false_eq_true, ite_false, Option.some.injEq, Prod.mk.injEq] at h
             obtain ⟨rfl, rfl⟩ := h
             have hA := ih _ _ _ _ _ _ _ _ _ _ ha inv jinv
             simp only [OutOK] at hA ⊢
-            simp only [Ops.exec, Src.Code.eval, rd, Bool.false_eq_true, if_false]
+            simp only [Ops.exec, Src.Code.eval, rd, Bool.false_eq_true, ite_false]
             cases hx : e x with
             | none => rfl
             | some v =>
@@ -937,9 +937,9 @@ theorem compileCode_ok (ext : Ext) (prim : Prim) :
               | negSucc t => rfl
               | clo f ar cs => rfl
           | true =>
-            simp only [if_true, Option.some.injEq, Prod.mk.injEq] at h
+            simp only [ite_true, Option.some.injEq, Prod.mk.injEq] at h
             obtain ⟨rfl, rfl⟩ := h
-            simp only [OutOK, Ops.exec, Src.Code.eval, rd, if_true]
+            simp only [OutOK, Ops.exec, Src.Code.eval, rd, ite_true]
             cases hx : e x with
             | none => rfl
             | some v =>
@@ -958,11 +958,11 @@ theorem compileCode_ok (ext : Ext) (prim : Prim) :
           have ln := compileCode_next _ _ _ _ _ _ _ ha
           cases tagged with
           | false =>
-            simp only [Bool.false_eq_true, if_false, Option.some.injEq, Prod.mk.injEq] at h
+            simp only [Bool.false_eq_true, ite_false, Option.some.injEq, Prod.mk.injEq] at h
             obtain ⟨rfl, rfl⟩ := h
             have hA := ih _ _ _ _ _ _ _ _ _ _ ha inv jinv
             simp only [OutOK] at hA ⊢
-            simp only [Ops.exec, Src.Code.eval, rd, Bool.false_eq_true, if_false]
+            simp only [Ops.exec, Src.Code.eval, rd, Bool.false_eq_true, ite_false]
             cases hx : e x with
             | none => rfl
             | some v =>
@@ -974,9 +974,9 @@ theorem compileCode_ok (ext : Ext) (prim : Prim) :
               | negSucc t => rfl
               | clo f ar cs => rfl
           | true =>
-            simp only [if_true, Option.some.injEq, Prod.mk.injEq] at h
+            simp only [ite_true, Option.some.injEq, Prod.mk.injEq] at h
             obtain ⟨rfl, rfl⟩ := h
-            simp only [OutOK, Ops.exec, Src.Code.eval, rd, if_true]
+            simp only [OutOK, Ops.exec, Src.Code.eval, rd, ite_true]
             cases hx : e x with
             | none => rfl
             | some v =>
@@ -1017,7 +1017,7 @@ theorem compileCode_ok (ext : Ext) (prim : Prim) :
               intro hd t v hv
               simp only [Arms.exec, Src.Code.eval]
               by_cases htt : t = tag
-              · simp only [htt, if_true]
+              · simp only [htt, ite_true]
                 have hf := bindFields_correct ext prim d v ps 0 m next e r pops m1 n1 hbf inv hd hv
                 cases hbe : Src.Env.bindFields e v ps 0 with
                 | none => rw [hbe] at hf; exact hf bops L
@@ -1027,7 +1027,7 @@ theorem compileCode_ok (ext : Ext) (prim : Prim) :
                   rw [hk bops L]
                   have := ihb _ _ _ _ _ _ _ _ _ _ hb inv' (jinv.mono l1 hfr)
                   simpa only [OutOK] using this
-              · simp only [htt, if_false]
+              · simp only [htt, ite_false]
                 have := ihr _ _ _ _ _ _ _ _ _ _ hr (inv.mono (by omega : next ≤ n2) (fun _ _ => rfl))
                   (jinv.mono (by omega : next ≤ n2) (fun _ _ => rfl))
                 simp only [OutOK] at this
@@ -1098,7 +1098,7 @@ theorem compileCode_ok (ext : Ext) (prim : Prim) :
             · intro j' ps' hj'
               simp only [JSlots.find] at hj'
               by_cases hjj : j' = j
-              · simp only [hjj, if_true, Option.some.injEq] at hj'
+              · simp only [hjj, ite_true, Option.some.injEq] at hj'
                 subst hj'
                 refine ⟨fun vs => body.eval ext prim none J (e.bindAll ps vs), fun r' => bops.exec ext prim L r', next,
                   by simp [Src.Jps.set, hjj], by simp [IR.Labels.set, hjj], Nat.le_add_right _ _,
@@ -1108,7 +1108,7 @@ theorem compileCode_ok (ext : Ext) (prim : Prim) :
                 have hb' := ihb _ _ _ _ _ r' J L _ _ hb (inv1.mono l1 (fun _ _ => rfl))
                   (jinv.mono (by omega) hfr)
                 simpa only [OutOK] using hb'
-              · simp only [hjj, if_false] at hj'
+              · simp only [hjj, ite_false] at hj'
                 obtain ⟨f, g, nJ, hf, hg, hle, hps, hrel⟩ := jinv j' ps' hj'
                 exact ⟨f, g, nJ, by simp [Src.Jps.set, hjj, hf], by simp [IR.Labels.set, hjj, hg], by omega, hps,
                   hrel⟩
@@ -1154,9 +1154,9 @@ theorem paramSlots_find : ∀ (p x s : Nat), (paramSlots p).find x = some s → 
     intro x s h
     simp only [paramSlots, Slots.find] at h
     by_cases hx : x = n
-    · simp only [hx, if_true, Option.some.injEq] at h
+    · simp only [hx, ite_true, Option.some.injEq] at h
       omega
-    · simp only [hx, if_false] at h
+    · simp only [hx, ite_false] at h
       have := ih x s h
       omega
 
@@ -1222,10 +1222,10 @@ theorem compiled_ofList (l : List (Nat × Src.Fun)) (h : l.all (fun p => (compil
         simp only [List.all_cons, Bool.and_eq_true] at h
         simp only [Src.Prog.ofList] at hs
         by_cases hi : i = j
-        · simp only [hi, if_true, Option.some.injEq] at hs
+        · simp only [hi, ite_true, Option.some.injEq] at hs
           subst hs
           exact h.1
-        · simp only [hi, if_false] at hs
+        · simp only [hi, ite_false] at hs
           exact ih h.2 hs
     cases hg : compileFun f with
     | none => rw [hg] at hf; cases hf

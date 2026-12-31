@@ -2308,7 +2308,9 @@ fi
 # mrbbc_send_guard_init (the last column: the runtime refuses the guarded names, lower/type_flow_send_guard.rb and
 # rterr/type_flow_send_guarded.rb). A `method` of a computed name is such a send made later, of any count of arguments
 # (METHOD_COMPUTED; rterr/type_flow_method_guarded.rb). A literal name that is guarded, a computed public_method and a
-# remove_instance_variable the program spells turn the flow off, as do --no-send-guard and --module.
+# remove_instance_variable the program spells turn the flow off, as do --no-send-guard and --module. A literal name that is
+# not guarded is the one name its send selects (LITERAL_SEND): the method takes anything there, and the flow stays on.
+# `__method__` is the literal the lowering makes of it (method_name).
 if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ type_flow_send == $MRBBC_LOWER_ONLY ]]; then
   while IFS='|' read -r label want arg two table via; do
     cat > "$work/type_flow_send.rb" <<RUBY
@@ -2333,7 +2335,7 @@ RUBY
       got_two=$(echo "$facts" | sed -n 's/.*\/two pc .* tag recv //p')
       got_table=$("$work/lower" --value="$VALUE" $flags "$work/type_flow_send.rite" 2> /dev/null | grep -c 'call void &"mrbbc_send_guard_init"')
       expect="$want|$arg|$two|$table"
-      # (without the guard a computed send turns the flow off, as a literal one does; a module has no flow)
+      # (without the guard a send of the family turns the flow off; a module has no flow)
       [ "$flags" = --no-send-guard ] && [ "$table" = 1 ] && expect="none|none|none|0"
       [ "$flags" = --module ] && expect="|||0"
       if [ "$got|$got_arg|$got_two|$got_table" != "$expect" ]; then
@@ -2357,7 +2359,13 @@ few_hit|instx:Pt|none|instx:Pt|1|def o1(a) = 1; def via(f, x) = send(f ? :o1 : :
 few_guarded|none|none|none|0|def o1(a, b) = 1; def via(f, x) = send(f ? :o1 : :instance_variable_set, :@p, x)
 writer|none|none|instx:Pt|1|attr_writer :p; def via(n, v) = send(n, v)
 writer_zero|instx:Pt|instx:Pt|instx:Pt|1|attr_writer :p; def via(n) = send(n)
-literal|none|none|none|0|def via = send(:port_in, 1)
+literal|instx:Pt|none|instx:Pt|1|def via = send(:port_in, 1)
+literal_public|instx:Pt|none|instx:Pt|1|def via(o) = o.public_send(:port_in, 1)
+literal_block|instx:Pt|none|instx:Pt|1|def via = __send__(:port_in, 1) { 2 }
+literal_guarded|none|none|none|0|def via = send(:instance_variable_set, :@p, 1)
+literal_rebinder|none|none|none|0|def via = send(:extend, Comparable)
+literal_nested|none|none|none|0|def via(n) = send(:send, n, 1); def set = remove_instance_variable(:@p)
+method_name|instx:Pt|instx:Pt|instx:Pt|0|def via = enum_for(__method__)
 method|instx:Pt|none|none|1|def via(n) = method(n)
 method_other|instx:Pt|none|none|1|def via(o, n) = o.method(n)
 method_number|instx:Pt|instx:Pt|instx:Pt|1|def via(n) = 1.method(n)

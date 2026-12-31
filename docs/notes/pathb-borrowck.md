@@ -649,6 +649,49 @@ reported as a conflict that may be false. A counted argument (`(counted T K)`) o
 are whole objects at their size apart. Extents are per module: a
 class no record of the module cuts is its whole size, as before, so a module without such a class is checked exactly as it was.
 
+**Arguments without a record (large and undefined classes).** A struct has no record when the front end does not describe it: a
+class that is only declared in the file (`sizeof` 0: a pimpl's `nfcpoly::detail::Impl`, `sqlite3`, `MV`), a class of
+over 4096 bytes (`nfcast::js::StateImpl`, 11904 bytes with `int_atoms[1024]`; `nfcast::nix::Heap`, 10928), or one with a member
+that is not described. Before, summary inference gave a function with a pointer or reference to one no summary at all
+(`no layout of (struct "N")`, 285 functions of the census, 13 structs). Of those 13, 10 are only declared where the function is and
+2 are over 4096 bytes; `NFCXX_LAYOUT_DEBUG=1` now prints `layout-size (struct "N") size S align A` beside the `layout-reject` line of
+the size check, so the two are told apart. Such an argument is now the one thing it can be, **external memory**: the search gives
+it the single mode `(external T)` (`SummaryInference#search_plain`, the slot kind `outside` that `--assume-calls` already tries
+for it in `search_outside`), and the candidate is verified as any other. It is sound by the rules `external` has everywhere
+("Open summaries", "Helpers that reach external memory only"): in the body the pointer is external memory, as it is to a body
+checked without a summary, so reads and writes through it are not followed and make the summary `(open)`; a caller may pass
+external memory only (the heap, a global, what an external pointer reaches, null), and a local's address under that type is
+`external-only call argument may name local storage`, a refusal; a caller that has a summary itself passes its own argument on
+only as external memory in turn; and a pointer stored there must be external (the escape rule), so a function that stores its
+pointer argument into such an object has no summary and the caller whose local would dangle there is refused. A function with a
+by-value parameter or a result slot of such a type has no summary, and a local of one is refused, as before.
+
+The limit of 4096 bytes itself stays, for records as for locals (`MAX_SLOT`). What it protects is the cost of the state: the
+checker keeps one entry for each byte of every local and of every argument region (`SlotKeys#storage`, a hash of the object's
+size), copies it when a byte changes, and asks every required byte at each return (`check_contract_exit`). Raising the limit of
+records, arrays and unions to 65536 while locals stay at 4096 was measured on the 12 files with such a struct: on top of the
+external rule one function gained a summary (the destructor of a nested class) and three lost theirs (the modes are `read`/`write` and the summaries `(closed)` instead of
+`external` and `(open)`, which changes nothing for a caller, since a local of the type is refused either way),
+and the checker took 44 s instead of 24 s (`nfcast_nix_gc.cpp` 1.6 s to 12.6 s, 56 MB to 113 MB, half of it in
+`check_contract_exit` and the byte keys past `MAX_SLOT`). So a large struct is described by no record, and what a function does
+to one is not followed, as for a global. In the census (267 files, gate view): inferred 27813 to 27895, checked 31801 to 31835,
+refused 20031 to 19997, no error, no file worse; the checker's time on the 34 files that named such a struct 95.1 s to 97.9 s.
+`tests/pathb-borrow/members/no_record_arg_ok.cpp`, `no_record_arg_local.cpp`, `big_record_arg_ok.cpp`,
+`big_record_local_refused.cpp`, `big_record_store_local.cpp`.
+
+**A derived object passed by value to a parameter of its base.** `int k(B b); D d; k(d);` copies the `B` of `d`. When `B` is at
+offset 0 and as large as the whole `D` (the member `D` adds is in `B`'s tail padding), the front end does not cast the lvalue to the
+base, it adjusts it (`eok_lvalue_adjust`, the node that otherwise changes qualifiers only), and `be/nfcxx_ir.c` gave the operand's
+type on: the temporary was `(slot "tmp" (struct "D"))` and the argument `(byval (struct "D") $"tmp")` for a parameter
+`(byval (struct "B"))`. The checker compares the two types and stopped the whole module (`by-value call argument disagrees with
+its effect contract`, exit 2), which is right for IR that disagrees with itself: the IR was wrong, and not only for the checker.
+The code generators classify a by-value argument by its type, so `struct C { double d; }; struct E : C { float f; };
+struct F : E { int y; };` passed an `F` (second eightbyte: a float and an int, an integer register) where the callee reads an `E`
+(a float, an SSE register), and `ke(f)` returned another value (`tests/cases/byval_base_slice.cpp`). The adjusted lvalue of a class
+is now of the adjusted type when the class differs (`ir_adjusted_agg`), so the temporary is a `B` built by the copy of `sizeof(B)`
+bytes described above, and the call is checked as any by-value call: `members/byval_base_ok.cpp` (a reference to `d.y` is held
+across the call), `members/byval_base_dangling.cpp` (a `D` whose scope ended is `use-after-scope` at the copy).
+
 A slot using a known layout must match its size and provide sufficient alignment. Known aggregate
 borrows must identify the root object or a declared nested subobject of the requested type at the
 correct offset. An arbitrary same-size byte range cannot claim a different struct's initialization
@@ -1952,8 +1995,10 @@ allocation. Template modes (the checker only: `system-effects` is never seen by 
   stateful allocator is copied into the vector and may hold a local address: `allocator_*_refused.cpp`), and the element must be the
   vector's own type T, a scalar that is not a pointer (a `span`), a `std::string`, a plain struct or a `std::vector` of those. A pointer
   element, a `std::string_view`, and a source of another type (a `reference_wrapper<const long>` built from a `const long *`) get no
-  contract (`vector_ptr_ilist_refused.cpp`, `vector_ptr_range_refused.cpp`, `vector_string_view_range_refused.cpp`,
-  `vector_refwrapper_range_refused.cpp`). A struct is plain when its members are, **and** no copy or move constructor or assignment
+  contract (`vector_ptr_range_refused.cpp`, `vector_string_view_range_refused.cpp`,
+  `vector_refwrapper_range_refused.cpp`; a pointer element of an initializer list is taken as `push_back` takes one since
+  "Locales, hashing and the smaller library callees", and `vector_ptr_ilist_refused.cpp`, a list with the address of a local, is
+  refused at the call). A struct is plain when its members are, **and** no copy or move constructor or assignment
   defined in the module does more than copy members (`SYSTEM_EFFECTS_BAD_COPIERS`, for any constructor or assignment of the module that takes the struct itself first, by reference or by value, with any further parameters: `S(const S &, int = 0)`, `S(S &&, int = 0)`, `operator=(S)`; `copyctor_defarg_refused.cpp`, `copyctor_defarg_n_refused.cpp`, `movector_defarg_refused.cpp`, `assign_byval_refused.cpp`; the harmless `copyctor_defarg_ok.cpp` stays accepted: a body that refers to global data, or calls a
   function that is not a copy/move/assignment/destructor that is itself such, makes the struct non-plain), since the library copies
   through it unseen (`copyctor_leak_refused.cpp`, `copyctor_ilist_refused.cpp`, and `copyctor_pushback_refused.cpp`, which `push_back`
@@ -2619,8 +2664,56 @@ first-party function calls): `std::chrono::steady_clock::now()` and `system_cloc
 whole), `std::thread::hardware_concurrency()`, `flock`, `sysconf`, `pipe2` (as `pipe`: the descriptors are written where it returns
 zero), and a directory stream (`opendir`, `fdopendir`, `readdir`, `closedir`, `dirfd`), which is external memory as a `FILE` is: a
 use of the stream or of an entry after `closedir` is not found. Still without one: `fcntl` and `ioctl` (variadic, the third argument
-is a pointer or an integer by request) and `std::ctype<char>::tolower` (an inline virtual call). `library10/system_ok.cpp`,
+is a pointer or an integer by request); `std::ctype<char>::tolower` (an inline virtual call) has one since the next paragraph. `library10/system_ok.cpp`,
 `pipe2_unchecked.cpp`, `dirent_dangling.cpp`.
+
+**Locales, hashing and the smaller library callees** (from the same list of a later census, `c14`: 267 first-party files).
+- *A vector of pointers built from an initializer list* (`std::vector<const UOp *>{x, y}`, 32 callers in `lib/uop`). The `ilist` mode
+  took elements whose copy keeps no address, and so no pointer. A pointer element is now taken as `push_back` takes one (`keep`): the
+  constructor copies the list's pointers into storage the checker does not track, so each pointer of the list's array must be external
+  or null at the call (`check_kept_list`: the array is the local the list's pointer points into, every one of its bytes must be a
+  pointer the state knows, and a list's pointer of unknown provenance is refused). That is all the vector machinery can say: the
+  vector's elements are external memory when they are read back, so a list with the address of a local is refused (`a pointer kept
+  by a call may hold a local address`), not followed. A function that puts its own pointer parameters in the list is checked, and
+  gets no summary in the gate view (a summary's pointer argument is the caller's memory, which may be a local), as with `push_back`.
+  `library10/ilist_ptr_ok.cpp`, `ilist_ptr_dangling.cpp`, `library5/vector_ptr_ilist_refused.cpp`.
+- *Arrays of a class with a destructor.* `__cxa_vec_ctor(array, N, size, ctor, dtor)` was N calls of the constructor only where
+  `dtor` was null. The helper runs `dtor` only when a constructor throws, and the constructor must not, so a destructor argument is
+  accepted. `__cxa_vec_dtor(array, N, size, dtor)` at the array's end, and `__cxa_vec_cleanup` on the unwinding path, are N calls
+  of the destructor (`element_destructor`: N and the size constant, N at most 64, a destructor with a summary of one argument that
+  does not throw), each applied with the destructor's own summary as a call the program wrote would be: a destructor that writes
+  through a pointer the element holds is checked against what the pointer names at the array's end. An array has no drop
+  obligation, so nothing is asked of the order of the calls. A count that is not a constant (`new T[n]`: `__cxa_vec_new`), a
+  destructor without a summary or one that may throw stay refused. `library10/array_dtor_ok.cpp`, `array_dtor_dangling.cpp`,
+  `array_dtor_element_dangling.cpp`.
+- *Locales.* `std::locale`'s copy constructor (it shares the implementation and counts the reference), `std::locale::id::_M_id()`,
+  `std::use_facet` of `std::ctype<char>` and `std::collate<char>`, and the ctype facet's `tolower`, `toupper`, `narrow`, `widen` (of one character: an inline call of the
+  virtual `do_*`, so may-throw and open) and `is`. A facet is a reference counted object of the locale's
+  implementation, external memory as what a `shared_ptr`'s `get()` gives is: the members take it as external memory only, and a use
+  of a facet after the last locale that holds it ended is not found. `library10/locale_ok.cpp`, `locale_dangling.cpp`,
+  `locale_copy_dangling.cpp`, `locale_id_local_refused.cpp`.
+- *Others.* `std::_Hash_bytes` and `std::_Hash_impl::hash` (a counted read: `std::hash<std::string>`; `hash_dangling.cpp`),
+  `_Prime_rehash_policy::_M_need_rehash` and `_M_next_bkt` (libstdc++.so; they set the policy's threshold through a const object, so
+  the policy is written; `rehash_dangling.cpp`), `std::thread::join` (`thread_join_dangling.cpp`), `__assert_fail`, `__signbit`
+  and `__signbitf`, `__cxa_throw_bad_array_new_length` and `std::__throw_regex_error` (`regex_error_ok.cpp`).
+
+Not described. `std::_Optional_base_impl<T, ...>::_M_get` is the body of `operator*`, `operator->` and `emplace`: it casts the
+(empty) base down to the optional that holds it, which no body check follows (`local access is outside its storage range`), and a
+contract for it would be the one `scripts/pathb-optional.effects` gives `operator*`: the address of the payload, with nothing said
+of the engaged flag. The gate view claims that each read is of an initialized object and leaves that file out for this reason
+("Spans, optionals and erased iterators"); the driver view has the file, where `operator*` and the others are trusted and `_M_get`
+is not reached. `fcntl` and `ioctl` stay out (variadic, the argument's meaning depends on the request). `__dynamic_cast` returns a
+pointer into its argument at an offset the contract language cannot state, `std::_Rb_tree_rebalance_for_erase` relinks nodes
+through pointers no argument names, and `__cxa_vec_new`/`__cxa_vec_delete` allocate and release the array as well (with a count
+that is seldom a constant). Most of the
+frequent callees without a contract are not library functions at all but functions of the program, or inline library templates
+(`<regex>`'s `_State`, `_Compiler` and `_Executor`), whose own body got no summary for another reason.
+
+**Census** (`scripts/pathb-borrowck-census.sh -j 4 -t 300`, CRuby, the gate view, the same 267 first-party files before and after;
+249 lower): inferred 27813 -> 28395, checked 31801 -> 32572, refused 20031 -> 18838, errors 0 -> 0. No file gained a refusal or an
+error or changed its exit status, and 47 files have fewer refusals. Of the callees a function was refused for, the list's
+`std::vector<const UOp *>` constructor (32), `__cxa_vec_dtor` (21), the locale and facet functions (about 370 lines of `<regex>`'s
+instantiations name one of them) and the others above are gone; `_Optional_base_impl<std::string, ...>::_M_get` (39) stays.
 
 ### Library contracts, ninth batch (`tests/pathb-borrow/library9/`)
 
@@ -4555,7 +4648,9 @@ Calls and places that need no contract, in the same mode:
   external pointers.
 - A null constant for an argument that an inferred summary reads or writes. The body was checked for an argument that is there, which
   is all that it can touch.
-- `__cxa_vec_ctor` of at most 64 elements, with a constructor that has a summary, does not throw, and no destructor: that many calls of it.
+- `__cxa_vec_ctor` of at most 64 elements, with a constructor that has a summary and does not throw: that many calls of it (in both
+  views; with a destructor too, and `__cxa_vec_dtor` as that many calls of the destructor, since "Locales, hashing and the smaller
+  library callees").
 - A bit-field of external memory. (One of a local was refused then, since the layout did not describe it; it is checked since
   "Bit-fields" in "Semantic struct layouts".)
 

@@ -311,25 +311,21 @@ theorem tabPad_get (n : Nat) (t : Array (Option Nat)) (j : Nat) : (tabPad n t).g
   | zero => rfl
   | succ n ih =>
     show (tabPad n (t.push none)).getD j none = t.getD j none
-    rw [ih, Array.getD_eq_get?, Array.getD_eq_get?, Array.getElem?_push]
+    rw [ih, Array.getD_eq_getD_getElem?, Array.getD_eq_getD_getElem?, Array.getElem?_push]
     by_cases h : j = t.size
-    · rw [if_pos h, h, Array.getElem?_eq_none_iff.mpr (Nat.le_refl _)]
+    · rw [ite_eq_left h, h, Array.getElem?_eq_none_iff.mpr (Nat.le_refl _)]
       rfl
-    · rw [if_neg h]
+    · rw [ite_eq_right h]
 
 theorem tabSet_get (t : Array (Option Nat)) (a : Nat) (x : Option Nat) (j : Nat) :
     (tabSet t a x).getD j none = if j = a then x else t.getD j none := by
   have hsz : a < (tabPad (a + 1 - t.size) t).size := by
     rw [tabPad_size]; omega
-  have e : tabSet t a x = (tabPad (a + 1 - t.size) t).set ⟨a, hsz⟩ x := by
-    show (tabPad (a + 1 - t.size) t).setD a x = _
-    unfold Array.setD
-    rw [dif_pos hsz]
-  rw [e, Array.getD_eq_get?, Array.get?_set]
+  show ((tabPad (a + 1 - t.size) t).set! a x).getD j none = _
+  rw [Array.getD_eq_getD_getElem?, Array.set!_eq_setIfInBounds, Array.getElem?_setIfInBounds]
   by_cases h : j = a
-  · rw [if_pos h, if_pos h.symm]
-    rfl
-  · rw [if_neg h, if_neg (fun h' => h h'.symm), ← Array.getD_eq_get?, tabPad_get]
+  · subst h; simp [hsz]
+  · rw [ite_eq_right h, ite_eq_right (fun h' => h h'.symm), ← Array.getD_eq_getD_getElem?, tabPad_get]
 
 structure St where
   next : Nat
@@ -360,7 +356,7 @@ def initSt (N out : Nat) : St :=
 
 theorem push_adj (st : St) (op : Op) : (push st op).adj = st.adj := rfl
 
-theorem push_code (st : St) (op : Op) : (push st op).code = st.code ++ [op] := List.reverse_cons _ _
+theorem push_code (st : St) (op : Op) : (push st op).code = st.code ++ [op] := List.reverse_cons
 
 theorem setAdj_adj (st : St) (a v : Nat) : (setAdj st a v).adj = upd st.adj a (some v) := by
   funext j

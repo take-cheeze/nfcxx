@@ -46,7 +46,7 @@ def getOk (r : Except String Nat) : Nat := match r with
 /-- `()` given to a closure. -/
 def force (f : Unit → Nat) : Nat := f ()
 def konst (k : Nat) (_ : Unit) : Nat := k
-def lenPlus (s : String) : Nat := s.length + (if s.startsWith "0" then 1 else 0)
+def lenPlus (s : String) : Nat := s.length + (if String.Internal.isPrefixOf "0" s then 1 else 0)
 /-- An instance that is a function of the module without parameters: `Mix.mix a b` at it is that function on more
 arguments than it takes (none), so the closure it returns is applied to the two. -/
 class Mix (α : Type) where
@@ -79,14 +79,13 @@ open PathBProved.Src
 /-- Every function of `prog` is lowered by the proved function. -/
 theorem prog_lowered : prog.all (fun p => (compileFun p.2).isSome) = true := by decide
 
-/-- The indices used below. When the export orders the functions differently, this fails first. (`useMix` is
-inlined into `entry`.) -/
+/-- The indices used below. When the export orders the functions differently, this fails first. -/
 example : prog.map (fun p => (p.1, p.2.name)) =
-    [(0, "Wx.entry"), (1, "Wx.entry._lam_0"), (2, "Wx.instMixNat"), (3, "Wx.force"), (4, "Wx.lenPlus"),
-     (5, "Wx.getOk"), (6, "Wx.safeDiv"), (7, "Wx.pick"), (8, "Wx.notLt"), (9, "Wx.strNe"),
-     (10, "Wx.eqVia._at_.Wx.samePt.spec_0"), (11, "Wx.samePt"), (12, "Wx.sumWith"), (13, "Wx.addK"),
-     (14, "Wx.useTwice"), (15, "Wx.applyTwice"), (16, "Wx.instDecidableEqPt"), (37, "instDecidableEqString"),
-     (18, "Wx.mixNat")] := by decide
+    [(0, "Wx.entry"), (1, "Wx.konst"), (2, "Wx.konst._redArg"), (3, "Wx.useMix"), (4, "Wx.addK"), (5, "Wx.force"),
+     (6, "Wx.notLt"), (7, "Wx.samePt"), (8, "Wx.useTwice"), (9, "Wx.pick"), (10, "Wx.strNe"), (11, "Wx.getOk"),
+     (12, "Wx.sumWith"), (13, "Wx.lenPlus"), (14, "Wx.safeDiv"), (15, "Wx.eqVia"),
+     (16, "Wx.eqVia._redArg"), (17, "Wx.instMixNat"), (40, "instDecidableEqString"), (19, "Wx.applyTwice"),
+     (20, "Wx.instDecidableEqPt"), (21, "Wx.mixNat")] := by decide
 
 /-! How the Lean values are values of the dump, as in Proved.lean; an `Except` is constructor 0 (`error`) or 1
 (`ok`) with its value. -/
@@ -107,7 +106,10 @@ structure Helpers (prim : Prim) : Prop where
   natEq : ∀ a b, prim "leanrt_nat_deceq" [.nat a, .nat b] = some (.nat (if a = b then 1 else 0))
   strEq : ∀ a b, prim "leanrt_string_eq" [.str a, .str b] = some (.nat (decide (a = b)).toNat)
   strLength : ∀ a, prim "leanrt_string_length" [.str a] = some (.nat a.length)
-  strStartsWith : ∀ a p, prim "leanrt_string_startswith" [.str a, .str p] = some (.nat (a.startsWith p).toNat)
+  /-- `String.Internal.isPrefixOf p a` is what `a.startsWith p` was for two strings: Lean's runtime function
+  `lean_string_isprefixof`, which has no definition to unfold. -/
+  strStartsWith : ∀ a p, prim "leanrt_string_startswith" [.str a, .str p] =
+    some (.nat (String.Internal.isPrefixOf p a).toNat)
 
 local macro "eval_src" " [" ls:Lean.Parser.Tactic.simpLemma,* "]" : tactic =>
   `(tactic| simp [prog, Prog.ofList, Fun.run, Code.eval, LetVal.eval, Env.set, Env.init, Env.read, Env.readArgs,
@@ -123,18 +125,18 @@ def Closes (fv : Val) (f : Nat → Nat) (c : Nat) : Prop :=
   ∀ fuel, c ≤ fuel → ∀ n, Val.apply (Prog.run ext prim (Prog.ofList prog) fuel) 2 fv [some (.nat n)] = some (.nat (f n))
 
 theorem pick_src (c : Bool) (a b fuel : Nat) (h : 0 < fuel) :
-    Prog.run ext prim (Prog.ofList prog) fuel 7 [some (.nat c.toNat), some (.nat a), some (.nat b)] =
+    Prog.run ext prim (Prog.ofList prog) fuel 9 [some (.nat c.toNat), some (.nat a), some (.nat b)] =
       some (.nat (pick c a b)) := by
   enter fuel
   cases c <;> eval_src [pick]
 
 theorem addK_src (k x fuel : Nat) (h : 0 < fuel) :
-    Prog.run ext prim (Prog.ofList prog) fuel 13 [some (.nat k), some (.nat x)] = some (.nat (addK k x)) := by
+    Prog.run ext prim (Prog.ofList prog) fuel 4 [some (.nat k), some (.nat x)] = some (.nat (addK k x)) := by
   enter fuel
   eval_src [addK]
 
 /-- The closure of `addK` over `k` is a closure for `addK k`. -/
-theorem addK_closes (k : Nat) : Closes ext prim (.clo 13 2 [some (.nat k)]) (addK k) 1 := by
+theorem addK_closes (k : Nat) : Closes ext prim (.clo 4 2 [some (.nat k)]) (addK k) 1 := by
   intro fuel h n
   simp [Val.apply, addK_src ext prim k n fuel (by omega)]
 
@@ -142,14 +144,14 @@ theorem addK_closes (k : Nat) : Closes ext prim (.clo 13 2 [some (.nat k)]) (add
 
 theorem applyTwice_src (f : Nat → Nat) (fv : Val) (c : Nat) (hf : Closes ext prim fv f c) (x fuel : Nat)
     (h : c < fuel) :
-    Prog.run ext prim (Prog.ofList prog) fuel 15 [some fv, some (.nat x)] = some (.nat (applyTwice f x)) := by
+    Prog.run ext prim (Prog.ofList prog) fuel 19 [some fv, some (.nat x)] = some (.nat (applyTwice f x)) := by
   enter fuel
   have hf' := hf fuel (by omega)
   generalize Prog.run ext prim (Prog.ofList prog) fuel = callee at hf' ⊢
   eval_src [applyTwice, hf']
 
 theorem useTwice_src (k x fuel : Nat) (h : 2 < fuel) :
-    Prog.run ext prim (Prog.ofList prog) fuel 14 [some (.nat k), some (.nat x)] = some (.nat (useTwice k x)) := by
+    Prog.run ext prim (Prog.ofList prog) fuel 8 [some (.nat k), some (.nat x)] = some (.nat (useTwice k x)) := by
   enter fuel
   have h1 := applyTwice_src ext prim (addK k) _ 1 (addK_closes ext prim k) x fuel (by omega)
   generalize Prog.run ext prim (Prog.ofList prog) fuel = callee at h1 ⊢
@@ -164,16 +166,16 @@ theorem sumWith_src (f : Nat → Nat) (fv : Val) (c : Nat) (hf : Closes ext prim
     eval_src [sumWith]
   | cons x xs ih =>
     enter fuel
-    have rec := ih fuel (by simp only [List.length_cons] at h; omega)
+    have hrec := ih fuel (by simp only [List.length_cons] at h; omega)
     have hf' := hf fuel (by omega)
-    generalize Prog.run ext prim (Prog.ofList prog) fuel = callee at rec hf' ⊢
-    eval_src [sumWith, rec, hf']
+    generalize Prog.run ext prim (Prog.ofList prog) fuel = callee at hrec hf' ⊢
+    eval_src [sumWith, hrec, hf']
 
-/-! `==` through an instance that is a value: the `DecidableEq Pt` above (function 16), given as a closure to
-the comparison (function 10). -/
+/-! `==` through an instance that is a value: the `DecidableEq Pt` above (function 20), given as a closure to
+`eqVia` (function 15; its first argument is the type, which is erased). -/
 
 theorem instDecEqPt_src (hp : Helpers prim) (p q : Pt) (fuel : Nat) (h : 0 < fuel) :
-    Prog.run ext prim (Prog.ofList prog) fuel 16 [some (encPt p), some (encPt q)] =
+    Prog.run ext prim (Prog.ofList prog) fuel 20 [some (encPt p), some (encPt q)] =
       some (.nat (decide (p = q)).toNat) := by
   enter fuel
   obtain ⟨px, py⟩ := p
@@ -182,7 +184,7 @@ theorem instDecEqPt_src (hp : Helpers prim) (p q : Pt) (fuel : Nat) (h : 0 < fue
   by_cases hx : px = qx <;> by_cases hy : py = qy <;> simp [hx, hy]
 
 theorem eqViaPt_src (hp : Helpers prim) (p q : Pt) (fuel : Nat) (h : 1 < fuel) :
-    Prog.run ext prim (Prog.ofList prog) fuel 10 [some (encPt p), some (encPt q)] =
+    Prog.run ext prim (Prog.ofList prog) fuel 15 [none, some (.clo 20 2 []), some (encPt p), some (encPt q)] =
       some (.nat (decide (p = q)).toNat) := by
   enter fuel
   have h1 := instDecEqPt_src ext prim hp p q fuel (by omega)
@@ -191,7 +193,7 @@ theorem eqViaPt_src (hp : Helpers prim) (p q : Pt) (fuel : Nat) (h : 1 < fuel) :
   eval_src [h1]
 
 theorem samePt_src (hp : Helpers prim) (p q : Pt) (fuel : Nat) (h : 2 < fuel) :
-    Prog.run ext prim (Prog.ofList prog) fuel 11 [some (encPt p), some (encPt q)] =
+    Prog.run ext prim (Prog.ofList prog) fuel 7 [some (encPt p), some (encPt q)] =
       some (.nat (samePt p q).toNat) := by
   enter fuel
   have h1 := eqViaPt_src ext prim hp p q fuel (by omega)
@@ -203,7 +205,7 @@ theorem samePt_src (hp : Helpers prim) (p q : Pt) (fuel : Nat) (h : 2 < fuel) :
 /-! `!=` and `¬`. -/
 
 theorem strNe_src (hp : Helpers prim) (a b : String) (fuel : Nat) (h : 0 < fuel) :
-    Prog.run ext prim (Prog.ofList prog) fuel 9 [some (.str a), some (.str b)] = some (.nat (strNe a b).toNat) := by
+    Prog.run ext prim (Prog.ofList prog) fuel 10 [some (.str a), some (.str b)] = some (.nat (strNe a b).toNat) := by
   enter fuel
   eval_src [strNe, hp.strEq]
   by_cases hab : a = b
@@ -212,7 +214,7 @@ theorem strNe_src (hp : Helpers prim) (a b : String) (fuel : Nat) (h : 0 < fuel)
     simp [hab, bne, hf]
 
 theorem notLt_src (a b fuel : Nat) (h : 0 < fuel) :
-    Prog.run ext prim (Prog.ofList prog) fuel 8 [some (.nat a), some (.nat b)] = some (.nat (notLt a b).toNat) := by
+    Prog.run ext prim (Prog.ofList prog) fuel 6 [some (.nat a), some (.nat b)] = some (.nat (notLt a b).toNat) := by
   enter fuel
   eval_src [notLt]
   by_cases hab : b ≤ a <;> simp [hab]
@@ -220,13 +222,13 @@ theorem notLt_src (a b fuel : Nat) (h : 0 < fuel) :
 /-! `throw` and `pure` of `Except`. -/
 
 theorem safeDiv_src (a b fuel : Nat) (h : 0 < fuel) :
-    Prog.run ext prim (Prog.ofList prog) fuel 6 [some (.nat a), some (.nat b)] = some (encExcept (safeDiv a b)) := by
+    Prog.run ext prim (Prog.ofList prog) fuel 14 [some (.nat a), some (.nat b)] = some (encExcept (safeDiv a b)) := by
   enter fuel
   eval_src [safeDiv]
   by_cases hb : b = 0 <;> simp [hb, encExcept, throw, throwThe, MonadExceptOf.throw, pure, Except.pure]
 
 theorem getOk_src (r : Except String Nat) (fuel : Nat) (h : 0 < fuel) :
-    Prog.run ext prim (Prog.ofList prog) fuel 5 [some (encExcept r)] = some (.nat (getOk r)) := by
+    Prog.run ext prim (Prog.ofList prog) fuel 11 [some (encExcept r)] = some (.nat (getOk r)) := by
   enter fuel
   cases r <;> eval_src [getOk]
 
@@ -236,33 +238,41 @@ theorem force_src (f : Unit → Nat) (fv : Val) (c : Nat)
     (hf : ∀ fuel, c ≤ fuel →
       Val.apply (Prog.run ext prim (Prog.ofList prog) fuel) 2 fv [some (.nat 0)] = some (.nat (f ())))
     (fuel : Nat) (h : c < fuel) :
-    Prog.run ext prim (Prog.ofList prog) fuel 3 [some fv] = some (.nat (force f)) := by
+    Prog.run ext prim (Prog.ofList prog) fuel 5 [some fv] = some (.nat (force f)) := by
   enter fuel
   have hf' := hf fuel (by omega)
   generalize Prog.run ext prim (Prog.ofList prog) fuel = callee at hf' ⊢
   eval_src [force, hf']
 
 theorem lenPlus_src (hp : Helpers prim) (s : String) (fuel : Nat) (h : 0 < fuel) :
-    Prog.run ext prim (Prog.ofList prog) fuel 4 [some (.str s)] = some (.nat (lenPlus s)) := by
+    Prog.run ext prim (Prog.ofList prog) fuel 13 [some (.str s)] = some (.nat (lenPlus s)) := by
   enter fuel
   eval_src [lenPlus, hp.strLength, hp.strStartsWith]
-  cases hs : s.startsWith "0" <;> simp [hs]
+  cases hs : String.Internal.isPrefixOf "0" s <;> simp [hs]
 
-/-! A function on more arguments than it takes: the instance `instMixNat` (function 2) takes none and returns
-the closure of `mixNat` (function 18), which `entry` applies to the two operands of `Mix.mix`. -/
+/-! A function on more arguments than it takes: the instance `instMixNat` (function 17) takes none and returns
+the closure of `mixNat` (function 21), which `useMix` (function 3) applies to the two operands of `Mix.mix`. -/
 
 theorem mixNat_src (a b fuel : Nat) (h : 0 < fuel) :
-    Prog.run ext prim (Prog.ofList prog) fuel 18 [some (.nat a), some (.nat b)] = some (.nat (mixNat a b)) := by
+    Prog.run ext prim (Prog.ofList prog) fuel 21 [some (.nat a), some (.nat b)] = some (.nat (mixNat a b)) := by
   enter fuel
   eval_src [mixNat]
 
 theorem instMixNat_src (fuel : Nat) (h : 0 < fuel) :
-    Prog.run ext prim (Prog.ofList prog) fuel 2 [] = some (.clo 18 2 []) := by
+    Prog.run ext prim (Prog.ofList prog) fuel 17 [] = some (.clo 21 2 []) := by
   enter fuel
   eval_src []
 
-/-- The lambda `fun _ => k` that `entry` gives to `force`, lifted (function 1). -/
-theorem lam0_src (k fuel : Nat) (h : 0 < fuel) :
+theorem useMix_src (a b fuel : Nat) (h : 1 < fuel) :
+    Prog.run ext prim (Prog.ofList prog) fuel 3 [some (.nat a), some (.nat b)] = some (.nat (useMix a b)) := by
+  enter fuel
+  have h1 := instMixNat_src ext prim fuel (by omega)
+  have h2 := mixNat_src ext prim a b fuel (by omega)
+  generalize Prog.run ext prim (Prog.ofList prog) fuel = callee at h1 h2 ⊢
+  eval_src [useMix, Mix.mix, instMixNat, h1, h2]
+
+/-- `konst` (function 1), whose closure over `k` `entry` gives to `force`: the `()` it is applied to is 0. -/
+theorem konst_src (k fuel : Nat) (h : 0 < fuel) :
     Prog.run ext prim (Prog.ofList prog) fuel 1 [some (.nat k), some (.nat 0)] = some (.nat k) := by
   enter fuel
   eval_src []
@@ -282,14 +292,13 @@ theorem entry_src (hp : Helpers prim) (fuel : Nat) (h : 5 < fuel) :
   have h10 := getOk_src ext prim (safeDiv 100 5) fuel (by omega)
   have h11 := lenPlus_src ext prim hp "012" fuel (by omega)
   have h12 := force_src ext prim (konst 5) (.clo 1 2 [some (.nat 5)]) 1
-    (fun fu hfu => by simp [Val.apply, lam0_src ext prim 5 fu (by omega), konst]) fuel (by omega)
-  have h13 := instMixNat_src ext prim fuel (by omega)
-  have h14 := mixNat_src ext prim 3 4 fuel (by omega)
+    (fun fu hfu => by simp [Val.apply, konst_src ext prim 5 fu (by omega), konst]) fuel (by omega)
+  have h13 := useMix_src ext prim 3 4 fuel (by omega)
   simp only [encPt, encList] at h2 h3
-  generalize Prog.run ext prim (Prog.ofList prog) fuel = callee at h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 ⊢
+  generalize Prog.run ext prim (Prog.ofList prog) fuel = callee at h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 ⊢
   simp [prog, Prog.ofList, Fun.run, Code.eval, LetVal.eval, Env.set, Env.init, Env.read, Env.readArgs,
-    Env.bindAll, Jps.set, BinOp.eval, BinOp.evalNat, Val.apply, entry, useMix, Mix.mix, instMixNat,
-    h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14]
+    Env.bindAll, Jps.set, BinOp.eval, BinOp.evalNat, Val.apply, entry,
+    h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13]
 
 /-! The dump side: the same statements about `compileProg prog`, the module the dump holds. A hypothesis about a
 closure is about the lowered module there; it is the same hypothesis, since the two modules run alike. -/
@@ -307,7 +316,7 @@ local macro "emitted" t:term : tactic =>
 /-- A closure that is called: for every value that is a closure for `f`, the dump computes `applyTwice f`. -/
 theorem applyTwice_emitted (f : Nat → Nat) (fv : Val) (c : Nat) (hf : ClosesEmitted ext prim fv f c) (x fuel : Nat)
     (h : c < fuel) :
-    IR.Prog.run ext prim (compileProg prog) fuel 15 [some fv, some (.nat x)] = some (.nat (applyTwice f x)) := by
+    IR.Prog.run ext prim (compileProg prog) fuel 19 [some fv, some (.nat x)] = some (.nat (applyTwice f x)) := by
   have hf' : Closes ext prim fv f c := by
     intro fu hfu n
     have := hf fu hfu n
@@ -324,45 +333,45 @@ theorem sumWith_emitted (f : Nat → Nat) (fv : Val) (c : Nat) (hf : ClosesEmitt
   emitted sumWith_src ext prim f fv c hf' l fuel h
 
 /-- The closure of `addK` over `k`, as `useTwice` and `entry` make it, is a closure for `addK k`. -/
-theorem addK_closes_emitted (k : Nat) : ClosesEmitted ext prim (.clo 13 2 [some (.nat k)]) (addK k) 1 := by
+theorem addK_closes_emitted (k : Nat) : ClosesEmitted ext prim (.clo 4 2 [some (.nat k)]) (addK k) 1 := by
   intro fu hfu n
   rw [run_eq ext prim]
   exact addK_closes ext prim k fu hfu n
 
 theorem useTwice_emitted (k x fuel : Nat) (h : 2 < fuel) :
-    IR.Prog.run ext prim (compileProg prog) fuel 14 [some (.nat k), some (.nat x)] = some (.nat (useTwice k x)) := by
+    IR.Prog.run ext prim (compileProg prog) fuel 8 [some (.nat k), some (.nat x)] = some (.nat (useTwice k x)) := by
   emitted useTwice_src ext prim k x fuel h
 
 /-- `==` on `Pt` through its `DecidableEq`, a closure. -/
 theorem samePt_emitted (hp : Helpers prim) (p q : Pt) (fuel : Nat) (h : 2 < fuel) :
-    IR.Prog.run ext prim (compileProg prog) fuel 11 [some (encPt p), some (encPt q)] =
+    IR.Prog.run ext prim (compileProg prog) fuel 7 [some (encPt p), some (encPt q)] =
       some (.nat (samePt p q).toNat) := by
   emitted samePt_src ext prim hp p q fuel h
 
 theorem strNe_emitted (hp : Helpers prim) (a b : String) (fuel : Nat) (h : 0 < fuel) :
-    IR.Prog.run ext prim (compileProg prog) fuel 9 [some (.str a), some (.str b)] =
+    IR.Prog.run ext prim (compileProg prog) fuel 10 [some (.str a), some (.str b)] =
       some (.nat (strNe a b).toNat) := by
   emitted strNe_src ext prim hp a b fuel h
 
 theorem notLt_emitted (a b fuel : Nat) (h : 0 < fuel) :
-    IR.Prog.run ext prim (compileProg prog) fuel 8 [some (.nat a), some (.nat b)] =
+    IR.Prog.run ext prim (compileProg prog) fuel 6 [some (.nat a), some (.nat b)] =
       some (.nat (notLt a b).toNat) := by
   emitted notLt_src ext prim a b fuel h
 
 theorem safeDiv_emitted (a b fuel : Nat) (h : 0 < fuel) :
-    IR.Prog.run ext prim (compileProg prog) fuel 6 [some (.nat a), some (.nat b)] =
+    IR.Prog.run ext prim (compileProg prog) fuel 14 [some (.nat a), some (.nat b)] =
       some (encExcept (safeDiv a b)) := by
   emitted safeDiv_src ext prim a b fuel h
 
 theorem getOk_emitted (r : Except String Nat) (fuel : Nat) (h : 0 < fuel) :
-    IR.Prog.run ext prim (compileProg prog) fuel 5 [some (encExcept r)] = some (.nat (getOk r)) := by
+    IR.Prog.run ext prim (compileProg prog) fuel 11 [some (encExcept r)] = some (.nat (getOk r)) := by
   emitted getOk_src ext prim r fuel h
 
 theorem force_emitted (f : Unit → Nat) (fv : Val) (c : Nat)
     (hf : ∀ fuel, c ≤ fuel →
       Val.apply (IR.Prog.run ext prim (compileProg prog) fuel) 2 fv [some (.nat 0)] = some (.nat (f ())))
     (fuel : Nat) (h : c < fuel) :
-    IR.Prog.run ext prim (compileProg prog) fuel 3 [some fv] = some (.nat (force f)) := by
+    IR.Prog.run ext prim (compileProg prog) fuel 5 [some fv] = some (.nat (force f)) := by
   have hf' : ∀ fuel, c ≤ fuel →
       Val.apply (Prog.run ext prim (Prog.ofList prog) fuel) 2 fv [some (.nat 0)] = some (.nat (f ())) := by
     intro fu hfu
@@ -371,7 +380,7 @@ theorem force_emitted (f : Unit → Nat) (fv : Val) (c : Nat)
   emitted force_src ext prim f fv c hf' fuel h
 
 theorem lenPlus_emitted (hp : Helpers prim) (s : String) (fuel : Nat) (h : 0 < fuel) :
-    IR.Prog.run ext prim (compileProg prog) fuel 4 [some (.str s)] = some (.nat (lenPlus s)) := by
+    IR.Prog.run ext prim (compileProg prog) fuel 13 [some (.str s)] = some (.nat (lenPlus s)) := by
   emitted lenPlus_src ext prim hp s fuel h
 
 /-- The whole program: the entry of the dump returns `entry`. -/

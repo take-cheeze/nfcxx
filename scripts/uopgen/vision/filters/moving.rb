@@ -25,7 +25,9 @@ module UopGen
         "sierpinski" => [["size/s", "rate/r", "seed", "jump", "type"], ["rgb24"], true],
         "gradients" => [["size/s", "rate/r", *(0...8).map { |i| "c#{i}" }, "x0", "y0", "x1", "y1", "nb_colors/n", "seed",
                          "duration/d", "speed", "type/t"], ["rgba"], false],
-        "mptestsrc" => [["rate/r", "duration/d", "test/t", "max_frames/m"], ["yuv420p"], false]
+        "mptestsrc" => [["rate/r", "duration/d", "test/t", "max_frames/m"], ["yuv420p"], false],
+        "mandelbrot" => [["size/s", "rate/r", "maxiter", "start_x", "start_y", "start_scale", "end_scale", "end_pts", "bailout",
+                          "morphxf", "morphyf", "morphamp", "outer", "inner"], ["rgb24"], true]
       }.freeze
       # the most pixels of a picture
       MOST = 1 << 24
@@ -861,6 +863,228 @@ module UopGen
 
       def read(name, args) = T.options(name, args, MOVING.fetch(name)[0])
 
+      # --- mandelbrot (vsrc_mandelbrot.c), in double as it is: the points of the frame before are kept and drawn again, and
+      # pixels whose neighbours agree are not computed
+
+      OUTER = { "iteration_count" => 0, "normalized_iteration_count" => 1, "white" => 2, "outz" => 3 }.freeze
+      INNER = { "black" => 0, "period" => 1, "convergence" => 2, "mincol" => 3 }.freeze
+
+      def libm(name, type)
+        (@libm ||= {})[name] ||= begin
+          lib = Fiddle.dlopen("libm.so.6")
+          Fiddle::Function.new(lib[name], [type], name == "lrintf" || name == "lrint" ? Fiddle::TYPE_LONG : type)
+        end
+      end
+
+      def mandelbrot(o, w, h)
+        maxiter = Sources.int(o, "maxiter", 7189, 16, 1 << 20) # below 16 ffmpeg reads memory it did not write
+        start_x = number(o, "start_x", -0.743643887037158704752191506114774, -100, 100)
+        start_y = number(o, "start_y", -0.131825904205311970493132056385139, -100, 100)
+        start_scale = number(o, "start_scale", 3.0, 0, 3.4028234663852886e38) / h
+        end_scale = number(o, "end_scale", 0.3, 0, 3.4028234663852886e38) / h
+        end_pts = number(o, "end_pts", 400.0, 0, 9.2e18)
+        bailout = number(o, "bailout", 10.0, 0, 3.4028234663852886e38)**2
+        xf = number(o, "morphxf", 0.01, -3.4e38, 3.4e38)
+        yf = number(o, "morphyf", 0.0123, -3.4e38, 3.4e38)
+        amp = number(o, "morphamp", 0.0, -3.4e38, 3.4e38)
+        outer, inner = [["outer", OUTER, 1], ["inner", INNER, 3]].map do |key, names, default|
+          text = o.fetch(key, default.to_s)
+          v = names[text] || (text.match?(/\A\d\z/) && names.value?(text.to_i) ? text.to_i : nil)
+          raise Error, "#{key}=#{text}" if v.nil?
+
+          v
+        end
+        raise Error, "a source of #{w}x#{h} pixels" if w * h > 1 << 20
+        raise Error, "start_scale=0 or end_scale=0" unless start_scale > 0 && end_scale > 0 && end_pts > 0
+
+        sinf = libm("sinf", Fiddle::TYPE_FLOAT)
+        lrintf = libm("lrintf", Fiddle::TYPE_FLOAT)
+        lrint = libm("lrint", Fiddle::TYPE_DOUBLE)
+        room = w * h * 3
+        lambda do
+          Enumerator.new do |out|
+            color = Array.new(w * h, 0)
+            cache = [] # [x, y, colour], y ascending
+            zyklus_r = Array.new(maxiter + 16, 0.0)
+            zyklus_i = Array.new(maxiter + 16, 0.0)
+            dither = 0
+            (0..).each do |pts|
+              scale = start_scale * (end_scale / start_scale)**(pts / end_pts)
+              nxt = []
+              # fill_from_cache: the cached points down to py, drawn into row y of color and/or kept for the next frame
+              fill = lambda do |at, row, keep, py|
+                return at unless amp == 0
+
+                while at < cache.size
+                  point = cache[at]
+                  break if point[1] > py
+
+                  at += 1
+                  x = lrint.call((point[0] - start_x) / scale + w / 2)
+                  next if x < 0 || x >= w
+
+                  color[row * w + x] = point[2] if row
+                  nxt << point if keep && nxt.size < room
+                end
+                at
+              end
+              in_at = fill.call(0, nil, false, start_y + scale * (-(h / 2) - 0.5))
+              tmp_at = in_at
+              color.fill(0, 0, w)
+              h.times do |y|
+                ci = start_y + scale * (y - h / 2)
+                in_at = fill.call(in_at, nil, true, ci)
+                if y + 1 < h
+                  color.fill(0, w * (y + 1), w)
+                  tmp_at = fill.call(tmp_at, y + 1, false, ci + 3 * scale / 2)
+                end
+                w.times do |x|
+                  cr = start_x + scale * (x - w / 2)
+                  zr = cr
+                  zi = ci
+                  c = 0
+                  dv = dither / 4_294_967_296.0
+                  dither = (dither * 1_664_525 + 1_013_904_223) & U32
+                  here = x + y * w
+                  next if color[here] & 0xff000000 != 0
+
+                  if amp == 0
+                    if interpol(color, x, y, w, h)
+                      nxt << [cr, ci, color[here]] if nxt.size < room
+                      next
+                    end
+                  else
+                    zr += Math.cos(pts * xf) * amp
+                    zi += Math.sin(pts * yf) * amp
+                  end
+                  cyclic = x == 0 || inner != 0 || color[here - 1] == 0xff000000
+                  epsilon = cyclic ? Vision.f32(scale * ((x - w / 2).abs + (y - h / 2).abs) / w) : 0.0
+                  i = 0
+                  while i < maxiter - 8
+                    k = 0
+                    left = false
+                    while k < 8
+                      if k.odd?
+                        t = zr
+                        zr = t * t - zi * zi + cr
+                        zi = 2 * t * zi + ci
+                        nr = zr
+                      else
+                        nr = zr * zr - zi * zi + cr
+                        zi = 2 * zr * zi + ci
+                      end
+                      if cyclic && k.odd? && (zyklus_r[i >> 1] - nr).abs + (zyklus_i[i >> 1] - zi).abs <= epsilon
+                        left = true
+                        break
+                      end
+                      zyklus_r[i] = nr
+                      zyklus_i[i] = zi
+                    zr = nr unless k.odd? # the odd steps go on from the real part that the even ones leave
+                      k += 1
+                      i += 1 if k < 8
+                    end
+                    break if left
+
+                    if zr * zr + zi * zi > bailout
+                      i -= 7 < i ? 7 : i
+                      while i < maxiter
+                        zr = zyklus_r[i]
+                        zi = zyklus_i[i]
+                        if zr * zr + zi * zi > bailout
+                          case outer
+                          when 0, 1
+                            v = outer == 0 ? i.to_f : i + Math.log2(Math.log(bailout) / Math.log(zr * zr + zi * zi))
+                            zr = v
+                            a = lrintf.call(Vision.f32(Vision.f32(sinf.call(Vision.f32(v)) + 1) * 127))
+                            b = lrintf.call(Vision.f32(Vision.f32(sinf.call(Vision.f32(v / 1.234)) + 1) * 127))
+                            g = lrintf.call(Vision.f32(Vision.f32(sinf.call(Vision.f32(v / 100)) + 1) * 127))
+                            c = (a + b * 65536 + g * 256) & U32
+                          when 2 then c = 0xffffff
+                          else
+                            zr /= bailout
+                            zi /= bailout
+                            c = (((zr * 128 + 128).to_i & 0xff) * 256 + ((zi * 128 + 128).to_i & 0xff)) & U32
+                          end
+                          break
+                        end
+                        i += 1
+                      end
+                      break
+                    end
+                    i += 1
+                  end
+                  c = inside(inner, i, zr, zi, zyklus_r, zyklus_i, epsilon, dv, maxiter, lrintf) if c == 0
+                  c |= 0xff000000
+                  color[here] = c
+                  nxt << [cr, ci, c] if nxt.size < room
+                end
+                in_at = fill.call(in_at, nil, true, ci + scale / 2)
+              end
+              cache = nxt
+              out << [0, 8, 16].map { |s| color.map { |v| (v >> s) & 0xff }.pack("C*") }
+            end
+          end
+        end
+      end
+
+      # A pixel of the set: what `inner` colours it with.
+      def inside(inner, i, zr, zi, zyklus_r, zyklus_i, epsilon, dv, maxiter, lrintf)
+        case inner
+        when 1
+          j = i - 1
+          near = Vision.f32(Vision.f32(epsilon * epsilon) * 10)
+          j -= 1 while j > 0 && !((zyklus_r[j] - zr)**2 + (zyklus_i[j] - zi)**2 < near)
+          return 0 unless j > 0
+
+          c = i - j
+          (((c << 5) & 0xe0) + ((c << 10) & 0xe000) + ((c << 15) & 0xe00000)) & U32
+        when 2 then ((i * 255.0 / maxiter + dv).floor * 0x010101) & U32
+        when 3
+          closest = 9999.0
+          at = 0
+          (i - 1).downto(0) do |j|
+            d = zyklus_r[j] * zyklus_r[j] + zyklus_i[j] * zyklus_i[j]
+            next unless d < closest
+
+            closest = d
+            at = j
+          end
+          closest = Math.sqrt(closest)
+          (lrintf.call(Vision.f32((zyklus_r[at] / closest + 1) * 127 + dv)) +
+           lrintf.call(Vision.f32((zyklus_i[at] / closest + 1) * 127 + dv)) * 256) & U32
+        else 0
+        end
+      end
+
+      # The pixel as the mean of neighbours that agree -> whether it was set
+      def interpol(color, x, y, w, h)
+        return false if x == 0 || y == 0 || x + 1 == w || y + 1 == h
+        return false if [(x - (w >> 1)).abs * h, (y - (h >> 1)).abs * w].max < (w * h >> 3)
+
+        at = x + y * w
+        a, b, c, d = color[at + 1], color[at + w - 1], color[at + w], color[at + w + 1]
+        if a != 0 && c != 0
+          b, d = color[at - 1], color[at - w]
+        elsif b != 0 && d != 0
+          a, c = color[at - w + 1], color[at - w - 1]
+        elsif c != 0
+          d, a, b = color[at - w], color[at - 1], color[at - w + 1]
+        elsif d != 0
+          c, a, b = color[at - w - 1], color[at - 1], color[at - w + 1]
+        else
+          return false
+        end
+        mean = 0xff000000
+        [0, 8, 16].each do |s|
+          ac, bc, cc, dc = (a >> s) & 0xff, (b >> s) & 0xff, (c >> s) & 0xff, (d >> s) & 0xff
+          return false if (ac + bc - cc - dc).abs > 5 || (ac - bc).abs + (cc - dc).abs > 20
+
+          mean |= (ac + bc + cc + dc + 2) / 4 << s
+        end
+        color[at] = mean
+        true
+      end
+
       def picture(name, args, fmt, layout)
         o = read(name, args)
         Sources.rate(o)
@@ -875,7 +1099,7 @@ module UopGen
         w, h = case name
                when "allrgb", "allyuv" then [4096, 4096]
                when "mptestsrc" then [512, 512]
-               else FFmpeg.parse_size(o.fetch("size", %w[sierpinski gradients].include?(name) ? "640x480" : "320x240"))
+               else FFmpeg.parse_size(o.fetch("size", %w[sierpinski gradients mandelbrot].include?(name) ? "640x480" : "320x240"))
                end
         if name == "testsrc2"
           sw = sub.map { |s| s[0] }.max
@@ -891,6 +1115,7 @@ module UopGen
                when "allrgb", "allyuv" then all(name)
                when "sierpinski" then sierpinski(o, w, h)
                when "gradients" then gradients(o, w, h)
+               when "mandelbrot" then mandelbrot(o, w, h)
                else mptestsrc(o)
                end
         [[w, h], full, matrix, Sources.seconds(o), draw]

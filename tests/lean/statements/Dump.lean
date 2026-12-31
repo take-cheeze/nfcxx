@@ -14,8 +14,8 @@ output with `lean/Spec/statements.txt`.
 open Lean Elab Command Meta
 
 private def hex (n : UInt64) : String :=
-  let s := String.mk (Nat.toDigits 16 n.toNat)
-  String.mk (List.replicate (16 - s.length) '0') ++ s
+  let s := String.ofList (Nat.toDigits 16 n.toNat)
+  String.ofList (List.replicate (16 - s.length) '0') ++ s
 
 private def entry (name : Name) : CommandElabM String := do
   let env ← getEnv
@@ -26,13 +26,13 @@ private def entry (name : Name) : CommandElabM String := do
     | .opaqueInfo _ => "OPAQUE"
     | _ => "NOT-A-THEOREM"
   let readable ← liftTermElabM do
-    let f ← withOptions (fun o => (o.setBool `pp.fullNames true).setNat `format.width 118) do
+    let f ← withOptions (fun o => (o.setBool `pp.fullNames true).set `format.width (118 : Nat)) do
       PrettyPrinter.ppSignature name
     return (f.fmt.pretty 118)
   let exact ← liftTermElabM do
     let f ← withOptions (fun o => ((o.setBool `pp.explicit true).setBool `pp.universes true).setBool `pp.fullNames true
-        |>.setBool `pp.proofs true |>.setBool `pp.numericTypes true |>.setNat `pp.maxSteps 1000000
-        |>.setNat `pp.deepTerms.threshold 100000 |>.setBool `pp.deepTerms true) do
+        |>.setBool `pp.proofs true |>.setBool `pp.numericTypes true |>.set `pp.maxSteps (1000000 : Nat)
+        |>.set `pp.deepTerms.threshold (100000 : Nat) |>.setBool `pp.deepTerms true) do
       ppExpr info.type
     return f.pretty 100000
   let axioms := (← liftCoreM (collectAxioms name)).qsort Name.lt
@@ -44,7 +44,7 @@ elab "#dump_statements" : command => do
   let some out ← IO.getEnv "NFCXX_SPEC_OUT" | throwError "NFCXX_SPEC_OUT is not set"
   let mut text := ""
   for line in (← IO.FS.lines list) do
-    let line := line.trim
+    let line := line.trimAscii.copy
     if line.isEmpty || line.startsWith "#" then continue
     text := text ++ (← entry line.toName) ++ "\n"
   IO.FS.writeFile out text

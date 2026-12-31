@@ -184,3 +184,10 @@ type_flow_method_computed are CRuby's runs
 type_flow_alias_send is CRuby's run (the pinned mruby has no `send`).
 rterr/type_flow_method_guarded is the runtime's NotImplementedError, as rterr/type_flow_send_guarded.
 float_to_i_short is CRuby's run (the pinned mruby rounds a large Float's digits differently and gives nil for NaN and the infinities).
+attr_site is CRuby's run (the pinned mruby has no Struct).
+flt_conv is CRuby's run (the pinned mruby rounds a large Float's digits differently and gives nil for NaN and the infinities).
+type_flow_literal_send is CRuby's run (the pinned mruby has no `send`).
+struct_wide is CRuby's run (the pinned mruby has no Struct).
+int_short_ways is CRuby's run (the pinned mruby has no clamp).
+ret_fact_builtin is written by hand (Struct.packed is this runtime's; the values are the ones the layout gives).
+attr_site_rest is CRuby's run (kept beside attr_site's).

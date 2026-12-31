@@ -466,3 +466,28 @@
 (call-effects "_ZNSt6chrono3_V212steady_clock3nowEv" (returns void) (nothrow) (noescape) (closed) (args (init (struct "_ZNSt6chrono10time_pointINS_3_V212steady_clockENS_8durationIlSt5ratioILl1ELl1000000000EEEEEE"))))
 (call-effects "_ZNSt6chrono3_V212system_clock3nowEv" (returns void) (nothrow) (noescape) (closed) (args (init (struct "_ZNSt6chrono10time_pointINS_3_V212system_clockENS_8durationIlSt5ratioILl1ELl1000000000EEEEEE"))))
 (call-effects "_ZNSt6thread20hardware_concurrencyEv" (returns unsigned_int) (nothrow) (noescape) (closed) (args))
+; Library callees that a first-party function calls and that had no contract (docs/notes/pathb-borrowck.md, "Locales, hashing and the
+; smaller library callees").
+; A locale's facets. A facet is a reference counted object of the locale's implementation, memory the checker does not track (as what a
+; shared_ptr's get() gives): std::use_facet's result is external memory, so a use of the facet after the last locale that holds it ended
+; is not found. The members take the facet as external memory only (a facet in a local is refused). tolower, toupper, narrow and widen
+; of one character call the facet's virtual do_* (the library's, or a derived facet's of the program, which gets the character and its
+; own object only), and narrow and widen fill the facet's own cache: may-throw, open. is() reads the classification table.
+(call-effects "_ZSt9use_facetISt5ctypeIcEERKT_RKSt6locale" (returns (ptr (const (struct "_ZSt5ctypeIcE"))) (external)) (may-throw) (noescape) (open) (args (read (struct "_ZSt6locale"))))
+(call-effects "_ZSt9use_facetINSt7__cxx117collateIcEEERKT_RKSt6locale" (returns (ptr (const (struct "_ZNSt7__cxx117collateIcEE"))) (external)) (may-throw) (noescape) (open) (args (read (struct "_ZSt6locale"))))
+(call-effects "_ZNKSt5ctypeIcE7tolowerEc" (returns char) (may-throw) (noescape) (open) (args (external (struct "_ZSt5ctypeIcE")) (value char)))
+(call-effects "_ZNKSt5ctypeIcE7toupperEc" (returns char) (may-throw) (noescape) (open) (args (external (struct "_ZSt5ctypeIcE")) (value char)))
+(call-effects "_ZNKSt5ctypeIcE6narrowEcc" (returns char) (may-throw) (noescape) (open) (args (external (struct "_ZSt5ctypeIcE")) (value char) (value char)))
+(call-effects "_ZNKSt5ctypeIcE5widenEc" (returns char) (may-throw) (noescape) (open) (args (external (struct "_ZSt5ctypeIcE")) (value char)))
+(call-effects "_ZNKSt5ctypeIcE2isEtc" (returns bool) (nothrow) (noescape) (open) (args (external (struct "_ZSt5ctypeIcE")) (value unsigned_short) (value char)))
+; A facet's id gives its index, assigned at the first call: the id is a static object (a local one is refused).
+(call-effects "_ZNKSt6locale2id5_M_idEv" (returns unsigned_long) (nothrow) (noescape) (open) (args (external (struct "_ZNSt6locale2idE"))))
+; The hash of a range of bytes (std::hash of a string), and the inline static member that only passes its arguments on: a counted read.
+(call-effects "_ZNSt10_Hash_impl4hashEPKvmm" (returns unsigned_long) (nothrow) (noescape) (closed) (args (counted unsigned_char 1) (value unsigned_long) (value unsigned_long)))
+(call-effects "_ZSt11_Hash_bytesPKvmm" (returns unsigned_long) (nothrow) (noescape) (closed) (args (counted unsigned_char 1) (value unsigned_long) (value unsigned_long)))
+; An unordered container's rehash policy (libstdc++.so): both read the table of primes and set the policy's next resize threshold, through
+; a const object (the member is mutable), so the policy is written. _M_need_rehash returns a pair<bool, size_t> in the caller's buffer.
+(call-effects "_ZNKSt8__detail20_Prime_rehash_policy14_M_need_rehashEmmm" (returns void) (nothrow) (noescape) (open) (args (init (struct "_ZSt4pairIbmE")) (write (struct "_ZNSt8__detail20_Prime_rehash_policyE")) (value unsigned_long) (value unsigned_long) (value unsigned_long)))
+(call-effects "_ZNKSt8__detail20_Prime_rehash_policy11_M_next_bktEm" (returns unsigned_long) (nothrow) (noescape) (open) (args (write (struct "_ZNSt8__detail20_Prime_rehash_policyE")) (value unsigned_long)))
+; std::thread::join waits for the thread and clears the id (it throws when the thread is not joinable).
+(call-effects "_ZNSt6thread4joinEv" (returns void) (may-throw) (noescape) (open) (args (write (struct "_ZSt6thread"))))

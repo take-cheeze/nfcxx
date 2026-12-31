@@ -1192,7 +1192,7 @@ def addNode (p : Parsed) (name opName : String) (args : List Nat) : Except Strin
 /-- A signed integer; one too long for a machine word is a very large one (an "until the end" in a `Slice`). -/
 def zParse (w : String) : Option Z :=
   let neg := w.startsWith "-"
-  let digits := if neg then w.drop 1 else w
+  let digits := if neg then (w.drop 1).copy else w
   match digits.toNat? with
   | none => none
   | some n => if digits.length > 15 then some (neg, 1000000000000000) else some (neg, n)
