@@ -132,8 +132,7 @@ module UopGen
         def sum
           f = term
           while @s.start_with?("+", "-") # the sign belongs to the next term
-            a, b = f, term
-            f = fn { |e| sign("add", a.call(e), b.call(e)) }
+            f = binary("add", f, term) # in binary, so that the node holds this step's two, not the variables of the loop
           end
           f
         end
