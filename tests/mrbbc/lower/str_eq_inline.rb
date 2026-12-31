@@ -50,10 +50,10 @@ pairs = [
   [1.0, 1.0],
   [1.0, 2.0],
   [sub, "abc"],
-  [sub, sub],
+  [sub, MyStr.new("abc")],
   ["abc", sub],
   ["abd", sub],
-  [nev, nev],
+  [nev, NeverEq.new],
 ]
 
 p pairs.map { |a, b| [eq(a, b), ne(a, b), eq_branch(a, b), ne_branch(a, b)] }
