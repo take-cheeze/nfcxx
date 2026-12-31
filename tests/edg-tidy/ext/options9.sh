@@ -92,6 +92,20 @@ XEOF
 cat > "$TMP/options9/src/my.h" <<'XEOF'
 
 XEOF
+cat > "$TMP/options9/src/format.cc" <<'XEOF'
+#include <string>
+#include <cstddef>
+namespace absl { std::string StrFormat(const char*, ...); }
+namespace my { std::string fmt(const char*, ...); std::string fmt2(int, const char*, ...); }
+std::string f(const char* n, std::string s, int i, unsigned u, const unsigned char* p) {
+  auto a = absl::StrFormat("hi %s %d\n", n, 1);
+  auto b = absl::StrFormat("%s|%5.2f|{}", s.c_str(), 1.0);
+  auto c = absl::StrFormat("plain");
+  auto d = absl::StrFormat("%u %d %s %p", i, u, p, p);
+  auto e = my::fmt("%c %-4d %+d", 65, i, i);
+  return absl::StrFormat("%*d", 3, i);
+}
+XEOF
 options9_case "startswith" abseil-string-find-startswith find.cc c++17 "" "" "1" <<'XEOF'
 find.cc:10:7: warning: use absl::StartsWith instead of find() == 0
 find.cc:11:7: warning: use !absl::StartsWith instead of find() != 0
@@ -313,5 +327,85 @@ void f(const char* n, std::string s) {
   std::print("x");
   int r = printf("y\n");
   std::println("{:{}}|{}|{:x}", 4, 3, 'a', 5u);
+}
+XEOF
+options9_case "format" modernize-use-std-format format.cc c++20 "" "" "1" <<'XEOF'
+format.cc:11:10: warning: use 'std::format' instead of 'StrFormat'
+format.cc:6:12: warning: use 'std::format' instead of 'StrFormat'
+format.cc:7:12: warning: use 'std::format' instead of 'StrFormat'
+format.cc:8:12: warning: use 'std::format' instead of 'StrFormat'
+format.cc:9:12: warning: use 'std::format' instead of 'StrFormat'
+--- fixed
+#include <format>
+#include <string>
+#include <cstddef>
+namespace absl { std::string StrFormat(const char*, ...); }
+namespace my { std::string fmt(const char*, ...); std::string fmt2(int, const char*, ...); }
+std::string f(const char* n, std::string s, int i, unsigned u, const unsigned char* p) {
+  auto a = std::format("hi {} {}\n", n, 1);
+  auto b = std::format("{}|{:5.2f}|{{}}", s, 1.0);
+  auto c = std::format("plain");
+  auto d = std::format("{} {} {} {}", i, u, reinterpret_cast<const char *>(p), static_cast<const void *>(p));
+  auto e = my::fmt("%c %-4d %+d", 65, i, i);
+  return std::format("{:{}}", i, 3);
+}
+XEOF
+options9_case "format strict" modernize-use-std-format format.cc c++20 "modernize-use-std-format.StrictMode: true" "" "1" <<'XEOF'
+format.cc:11:10: warning: use 'std::format' instead of 'StrFormat'
+format.cc:6:12: warning: use 'std::format' instead of 'StrFormat'
+format.cc:7:12: warning: use 'std::format' instead of 'StrFormat'
+format.cc:8:12: warning: use 'std::format' instead of 'StrFormat'
+format.cc:9:12: warning: use 'std::format' instead of 'StrFormat'
+--- fixed
+#include <format>
+#include <string>
+#include <cstddef>
+namespace absl { std::string StrFormat(const char*, ...); }
+namespace my { std::string fmt(const char*, ...); std::string fmt2(int, const char*, ...); }
+std::string f(const char* n, std::string s, int i, unsigned u, const unsigned char* p) {
+  auto a = std::format("hi {} {}\n", n, 1);
+  auto b = std::format("{}|{:5.2f}|{{}}", s, 1.0);
+  auto c = std::format("plain");
+  auto d = std::format("{} {} {} {}", static_cast<unsigned int>(i), static_cast<int>(u), reinterpret_cast<const char *>(p), static_cast<const void *>(p));
+  auto e = my::fmt("%c %-4d %+d", 65, i, i);
+  return std::format("{:{}}", i, 3);
+}
+XEOF
+options9_case "format header" modernize-use-std-format format.cc c++20 "modernize-use-std-format.FormatHeader: 'my.h', modernize-use-std-format.IncludeStyle: google" "" "1" <<'XEOF'
+format.cc:11:10: warning: use 'std::format' instead of 'StrFormat'
+format.cc:6:12: warning: use 'std::format' instead of 'StrFormat'
+format.cc:7:12: warning: use 'std::format' instead of 'StrFormat'
+format.cc:8:12: warning: use 'std::format' instead of 'StrFormat'
+format.cc:9:12: warning: use 'std::format' instead of 'StrFormat'
+--- fixed
+#include <string>
+#include <cstddef>
+
+#include "my.h"
+namespace absl { std::string StrFormat(const char*, ...); }
+namespace my { std::string fmt(const char*, ...); std::string fmt2(int, const char*, ...); }
+std::string f(const char* n, std::string s, int i, unsigned u, const unsigned char* p) {
+  auto a = std::format("hi {} {}\n", n, 1);
+  auto b = std::format("{}|{:5.2f}|{{}}", s, 1.0);
+  auto c = std::format("plain");
+  auto d = std::format("{} {} {} {}", i, u, reinterpret_cast<const char *>(p), static_cast<const void *>(p));
+  auto e = my::fmt("%c %-4d %+d", 65, i, i);
+  return std::format("{:{}}", i, 3);
+}
+XEOF
+options9_case "format custom" modernize-use-std-format format.cc c++20 "modernize-use-std-format.StrFormatLikeFunctions: 'my::fmt', modernize-use-std-format.ReplacementFormatFunction: 'fmt::format'" "" "1" <<'XEOF'
+format.cc:10:12: warning: use 'fmt::format' instead of 'fmt'
+--- fixed
+#include <string>
+#include <cstddef>
+namespace absl { std::string StrFormat(const char*, ...); }
+namespace my { std::string fmt(const char*, ...); std::string fmt2(int, const char*, ...); }
+std::string f(const char* n, std::string s, int i, unsigned u, const unsigned char* p) {
+  auto a = absl::StrFormat("hi %s %d\n", n, 1);
+  auto b = absl::StrFormat("%s|%5.2f|{}", s.c_str(), 1.0);
+  auto c = absl::StrFormat("plain");
+  auto d = absl::StrFormat("%u %d %s %p", i, u, p, p);
+  auto e = fmt::format("{:c} {:<4} {:+}", 65, i, i);
+  return absl::StrFormat("%*d", 3, i);
 }
 XEOF

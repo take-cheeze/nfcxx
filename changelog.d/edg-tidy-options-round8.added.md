@@ -4,3 +4,6 @@
 - `modernize-use-integer-sign-comparison` honours `IncludeStyle` and `EnableQtSupport`, and looks through a
   written cast as clang-tidy does. An include added to a file with none goes on its first line.
 - `modernize-use-std-print` honours `IncludeStyle`, `PrintHeader` and `StrictMode`.
+- `modernize-use-std-format` now has `--fix` edits and honours `IncludeStyle`, `FormatHeader` and
+  `StrictMode`. Neither it nor `modernize-use-std-print` adds the standard header for replacement
+  functions of another library.

@@ -1955,7 +1955,9 @@ void std_print(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
     }
   }
   if (args.size() != kinds.size()) return;
-  const size_t format = q[1] == "fprintf" ? 1 : 0;
+  /* std-format keeps the format's last newline: there is no std::formatln. */
+  const bool formats = d.check == "modernize-use-std-format";
+  const size_t format = !formats && q[1] == "fprintf" ? 1 : 0;
   if (format >= args.size()) return;
   /* The format: literals, with <inttypes.h>'s macros among them. */
   std::string text;
@@ -2067,12 +2069,13 @@ void std_print(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
     const size_t n = std::strlen(x);
     return result.size() >= n && result.compare(result.size() - n, n, x) == 0;
   };
-  if (ends_with("\\n") && !ends_with("\\\\n") && !ends_with("\\r\\n")) {
+  if (!formats && ends_with("\\n") && !ends_with("\\\\n") && !ends_with("\\r\\n")) {
     result.resize(result.size() - 2);
     line = rewrite = true;
   }
   result += '"';
-  const std::string function = line ? option_string(d.check, "ReplacementPrintlnFunction", "std::println")
+  const std::string function = formats ? option_string(d.check, "ReplacementFormatFunction", "std::format")
+                               : line ? option_string(d.check, "ReplacementPrintlnFunction", "std::println")
                                     : option_string(d.check, "ReplacementPrintFunction", "std::print");
   out.push_back({s.begin(i), s.end(name - 1) - s.begin(i), function});
   for (size_t k = 0; k < args.size(); ++k) {
@@ -2092,7 +2095,12 @@ void std_print(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
     }
     out.push_back({s.begin(args[k].first), s.end(args[k].second) - s.begin(args[k].first), value});
   }
-  std::string header = option_string(d.check, "PrintHeader", "<print>");
+  /* The standard header goes with the standard names only. */
+  const bool standard = formats ? function == "std::format"
+                                : option_string(d.check, "ReplacementPrintFunction", "std::print") == "std::print" ||
+                                      option_string(d.check, "ReplacementPrintlnFunction", "std::println") == "std::println";
+  std::string header = option_string(d.check, formats ? "FormatHeader" : "PrintHeader",
+                                     !standard ? "" : formats ? "<format>" : "<print>");
   if (header.empty()) return;
   if (header[0] != '<') header = "\"" + header + "\"";
   include(s, header.c_str(), out);
@@ -3663,6 +3671,7 @@ const Rule rules[] = {
     {"bugprone-suspicious-string-compare", string_compare},
     {"bugprone-string-integer-assignment", string_integer},
     {"modernize-use-std-print", std_print},
+    {"modernize-use-std-format", std_print},
     {"modernize-avoid-bind", avoid_bind},
     {"modernize-use-integer-sign-comparison", integer_sign_comparison},
     {"modernize-use-structured-binding", structured_binding},

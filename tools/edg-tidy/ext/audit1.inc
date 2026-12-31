@@ -1088,11 +1088,22 @@ static std::string printed_argument(an_expr_node_ptr arg) {
 static void print_arguments(an_expr_node_ptr e) {
   if (!is_call(e)) return;
   a_routine_ptr f = callee_of(e);
-  if (f == NULL || (plain_name(f) != "printf" && plain_name(f) != "fprintf")) return;
+  if (f == NULL) return;
+  const char *check = NULL;
+  if (plain_name(f) == "printf" || plain_name(f) == "fprintf") {
+    check = "modernize-use-std-print";
+  } else {
+    const std::string qualified = tidy_qualified_name(&f->source_corresp);
+    for (const std::string &p :
+         tidy_option_items("modernize-use-std-format", "StrFormatLikeFunctions", "absl::StrFormat")) {
+      if (qualified == (p.compare(0, 2, "::") == 0 ? p : "::" + p)) check = "modernize-use-std-format";
+    }
+  }
+  if (check == NULL) return;
   std::string hint;
   for (an_expr_node_ptr a : call_args(e)) hint += printed_argument(a) + ";";
   a_source_position pos = e->expr_range.start;
-  tidy_report(&pos, "modernize-use-std-print", "<hint>", hint.c_str());
+  tidy_report(&pos, check, "<hint>", hint.c_str());
 }
 
 /* ---- modernize-avoid-bind: what the call binds, for the fix ---- */
