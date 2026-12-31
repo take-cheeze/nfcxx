@@ -1,0 +1,1 @@
+- `-fborrowck` reports a pointer to an element of a `std::vector` or `std::string` that is used after a call of a function of the program that may give the container a new array (`void grow(std::vector<int> &v) { v.push_back(0); }`); before, only the caller's own `push_back` ended the pointer.

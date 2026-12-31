@@ -1880,6 +1880,27 @@ static int ir_layout_record(a_type_ptr s)
   unsigned long long size = ir_size_of(s), align = ir_align_of(s), end = 0;
   a_field_ptr f;
   ir_layout_rec *r;
+  if (s->kind == tk_union) {
+    /* A union object (a slot's type, or what a parameter points to: std::function's _Any_data): one field, the
+       (union-of ...) that a union member of a struct is. The checker reads (union "N") as a struct of that name. */
+    if (strncmp(name, "(union \"", 8) != 0 || (ft = ir_layout_field_type(s)) == NULL) return IR_NO(__LINE__);
+    if (!ir_layout_deps(s, deps, &ndeps)) return IR_NO(__LINE__);
+    marks = ir_layout_marks(name, s, 0, 0, marks);
+    if (ir_layout_n >= ir_layout_cap) {
+      ir_layout_cap = ir_layout_cap ? ir_layout_cap * 2 : 64;
+      ir_layout_recs = (ir_layout_rec *)realloc(ir_layout_recs, (size_t)ir_layout_cap * sizeof *ir_layout_recs);
+      if (ir_layout_recs == NULL) abort();
+    }
+    r = &ir_layout_recs[ir_layout_n++];
+    r->name = name;
+    r->text = ir_fmt("(borrow-layout %s %llu %llu (field \"<union0>\" 0 %s))\n%s", name, size, align, ft, marks);
+    r->ndeps = ndeps;
+    r->deps = (char **)malloc((size_t)(ndeps ? ndeps : 1) * sizeof *r->deps);
+    if (r->deps == NULL) abort();
+    memcpy(r->deps, deps, (size_t)ndeps * sizeof *deps);
+    r->skip = 0;
+    return 1;
+  }
   if (strncmp(name, "(struct \"", 9) != 0 || size == 0 || size > 4096 || align == 0 || size % align != 0) return IR_NO(__LINE__);
   if (extra != NULL) {
     a_base_class_ptr b;
@@ -2037,7 +2058,7 @@ static void ir_layout_note(a_type_ptr t)
   if (!ir_borrow || t == NULL) return;
   s = skip_typerefs(t);
   if (s->kind == tk_pointer) s = skip_typerefs(s->variant.pointer.type);
-  if (s->kind == tk_class || s->kind == tk_struct) (void)ir_layout_struct(s);
+  if (s->kind == tk_class || s->kind == tk_struct || s->kind == tk_union) (void)ir_layout_struct(s);
 }
 
 /* The locals declared so far and still open, most recent first. A block end closes the ones declared inside it; a return
