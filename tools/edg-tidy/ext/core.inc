@@ -1300,7 +1300,44 @@ static void bool_literal_number(an_expr_node_ptr o) {
   push_sem_diag(EDG_SEM_PLAIN, "modernize-use-bool-literals", (uint32_t)line, (uint32_t)o->expr_range.start.column,
                 "<withdraw>", NULL);
 }
+/* A cast, written or not, of an integer literal to `bool` or to a pointer:
+   what modernize-use-bool-literals and modernize-use-nullptr replace. */
+static void literal_cast_of(an_expr_node_ptr cast, an_expr_node_ptr o, a_boolean to_bool) {
+  if (o != NULL && o->kind == enk_operation && o->variant.operation.kind == eok_question) {
+    for (an_expr_node_ptr side = o->variant.operation.operands->next; side != NULL; side = side->next) {
+      literal_cast_of(cast, side, to_bool);
+    }
+    return;
+  }
+  if (o == NULL || o->kind != enk_constant || o->type == NULL || skip_typerefs(o->type)->kind != tk_integer) return;
+  a_line_number line = 0;
+  a_source_position pos = o->expr_range.start;
+  if (pos.seq == 0 || !tidy_in_primary(&pos, &line) || line <= 0 || (size_t)line > g_line_starts.size()) return;
+  const size_t at = g_line_starts[line - 1] + g_columns.byte_col((uint32_t)line, (uint32_t)pos.column) - 1;
+  if (at >= g_text.size() || !isdigit((unsigned char)g_text[at])) return;
+  if (!to_bool && g_text[at] != '0') return;
+  /* A written cast is reported where it starts. */
+  if (to_bool && !cast->compiler_generated) {
+    a_line_number first = 0;
+    a_source_position start = cast->expr_range.start;
+    if (start.seq != 0 && tidy_in_primary(&start, &first) && first == line) pos = start;
+  }
+  push_sem_diag(EDG_SEM_PLAIN, to_bool ? "modernize-use-bool-literals" : "modernize-use-nullptr", (uint32_t)line,
+                (uint32_t)pos.column,
+                to_bool ? "converting integer literal to bool, use bool literal instead" : "use nullptr", NULL);
+}
+static void literal_cast(an_expr_node_ptr e) {
+  if (e->kind != enk_operation || e->type == NULL) return;
+  const an_expr_operator_kind op = e->variant.operation.kind;
+  if (op != eok_cast && op != eok_bool_cast) return;
+  a_type_ptr t = skip_typerefs(e->type);
+  const a_boolean to_bool = core_is_bool(e->type);
+  if (to_bool || t->kind == tk_pointer || t->kind == tk_ptr_to_member) {
+    literal_cast_of(e, e->variant.operation.operands, to_bool);
+  }
+}
 static void bool_literal_expr(an_expr_node_ptr e) {
+  literal_cast(e);
   if (e->kind != enk_operation || e->variant.operation.kind == eok_bool_cast || tidy_is_conversion(e->variant.operation.kind)) return;
   for (an_expr_node_ptr o = e->variant.operation.operands; o != NULL; o = o->next) bool_literal_number(o);
 }
