@@ -1329,6 +1329,9 @@ jobs:
       - name: Rust functions as Lean definitions
         run: tests/mrustc-lean/run.sh
 
+      - name: The Lean translator's own loan check, on the borrow checker's cases
+        run: tests/mrustc-lean/loans.sh
+
   # The linker (scripts/nfld.rb, docs/notes/nfld.md): its options and refusals, programs of gcc, clang, rustc and go, and real programs
   # (pathb-cg, Lua), each against the system's linker. On Ubuntu 24.04 with the native build, which must write what Ruby
   # writes; on 22.04 in Ruby alone, for its older compilers, C library and binutils. On arm64 (its own relocations, tests/nfld/aarch64.sh)

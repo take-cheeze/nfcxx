@@ -10,6 +10,7 @@ and the borrow checker is nfcxx's own ([mrustc-borrowck.md](mrustc-borrowck.md))
 scripts/mrustc-to-lean.rb prog.rs -o Prog.lean [--namespace Prog]   # 0 written, 1 borrow error, 3 refused, 4 tool failure
 scripts/mrustc-to-lean.rb --mir prog.mir                            # a dump that was checked already
 tests/mrustc-lean/run.sh                                            # needs scripts/setup-mrustc.sh and Lean
+tests/mrustc-lean/loans.sh                                          # the second check, on the borrow cases
 ```
 
 ## What is written
@@ -61,6 +62,17 @@ theorem sum_to_spec (n : UInt32) : sum_to n = Rust.ok (UInt32.ofNat (n.toNat * (
 ```
 
 so the function always returns, with n (n + 1) / 2 modulo 2^32.
+
+## The second check
+
+Treating a reference local as the place it points to is right only if nothing else gets at that place while the
+reference is still to be used. `scripts/pathb-borrowck.rb` shows that, and the translator checks it again itself
+(`scripts/mrustc-lean-loans.rb`), without the checker's analysis: from the liveness of the reference locals, a write
+of a borrowed place, a read of one borrowed `&mut`, a move or an end of storage of it, or two overlapping arguments of
+a call with one of them `&mut`, leaves the function out. It is stricter than a borrow checker and covers only what the
+translator handles. `tests/mrustc-lean/loans.sh` runs the translator on the MIR of every borrow-checking case with no
+checker in front: none of the rejected programs comes out whole, and the accepted ones inside the subset do. Where the
+two disagree, one of them is wrong.
 
 ## What is trusted
 

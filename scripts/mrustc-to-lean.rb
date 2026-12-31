@@ -9,6 +9,7 @@
 
 require "set"
 require "tmpdir"
+require_relative "mrustc-lean-loans"
 
 module MrustcLean
   INTS = {
@@ -51,7 +52,7 @@ module MrustcLean
 
   # The dump: type records, the path of each symbol, and the functions of the program itself.
   class Dump
-    attr_reader :types, :paths, :fns, :field_names
+    attr_reader :types, :paths, :fns, :field_names, :copy
 
     # `hir` is mrustc's dump of the crate's HIR, or nil: the names of the fields of its structs come from there.
     def initialize(text, hir = nil)
@@ -60,6 +61,7 @@ module MrustcLean
         @field_names[name] = body.lines.map { |l| l[/(\w+): /, 1] }
       end
       @types = {}
+      @copy = Set.new
       @paths = {}
       @fns = []
       lines = text.lines.map(&:chomp)
@@ -75,6 +77,8 @@ module MrustcLean
             body = lines[i].strip
             if (f = body.match(/\A(\d+) = (.+);\z/))
               fields << f[2]
+            elsif body == "COPY;"
+              @copy << m[1]
             elsif !body.match?(/\A(SIZE \d+, ALIGN \d+|COPY);\z/)
               enum = true
             end
@@ -157,9 +161,8 @@ module MrustcLean
         fields = @dump.types[ty] or MrustcLean.refuse("the type #{type_path(ty)} is an enum or a union")
         path = type_path(ty)
         if path.start_with?("bin::") && !fields.empty?
-          name = (@structs[ty] ||= path.sub("bin::", "").gsub("::", "."))
           fields.each { |f| lean_type(f) }
-          return name
+          return (@structs[ty] ||= path.sub("bin::", "").gsub("::", "."))
         end
       end
       MrustcLean.refuse("the type #{ty} is outside the subset")
@@ -179,6 +182,13 @@ module MrustcLean
         break if rest.start_with?("0g") || parts.size > 8
       end
       parts.join("::")
+    end
+
+    # Whether reading a value of this type by value moves it out of its place.
+    def moves?(ty)
+      return false if INTS[ty] || ty == "bool" || unit?(ty) || ref_parts(ty)&.first == :shared
+      return field_types(ty).any? { |f| moves?(f) } if tuple_type?(ty)
+      !@dump.copy.include?(ty)
     end
 
     # Whether dropping a value of this type runs code of the program: an `impl Drop` for it or for a field.
@@ -767,6 +777,8 @@ module MrustcLean
         end
       end
       find_aliases
+      two_phase = @fn.blocks.values.flat_map { |b| b.stmts.filter_map { |s| s[/\ATWOPHASE (var\d+);\z/, 1] } }
+      Loans.new(self, @fn, @alias, two_phase).check
       analyse
       units = {}
       @joins.each do |id|
