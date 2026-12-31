@@ -2403,8 +2403,10 @@ mark bit and an object's cover bits are set in one atomic step, so each object h
 is written. A foreign object's mark callback (a C extension's) is set aside and run by the program's thread when the walk
 is over. There is one helper per processor beyond the first, two at most; `MRBBC_GC_THREADS=n` asks for `n` at any size of
 heap (`0`: none), and `-DMRBBC_NO_GC_THREADS` builds without it. On the Discourse world (about one million live objects,
-134 MB) the walk of a collection fell from about 74 ms to about 39 ms with one helper and 29 ms with two; the sweep (about
-35 ms) is not shared: most of it is `free` of the dead objects' buffers, which one allocator lock serializes.
+134 MB) the walk of a collection fell from about 74 ms to about 39 ms with one helper and 29 ms with two. The sweep is not
+shared, but half of it was `free` of the dead Strings', Arrays' and Hashes' buffers (about 190,000 objects a collection
+there): with helpers the sweep lists those buffers and one helper frees them while the program runs on (the next collection
+waits for it first), which took the sweep from about 38 ms to about 27 ms.
 `tests/mrbbc/runtime/cruby_compat/test/run.sh` runs every extension's program a second time with
 `MRBBC_GC_THREADS=2 MRBBC_GC_THRESHOLD=100000`.
 

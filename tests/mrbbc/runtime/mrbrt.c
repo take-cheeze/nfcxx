@@ -43831,8 +43831,11 @@ static struct {
   int setup;                /* 0: not decided; 1: decided (helpers may be 0) */
   int forced;               /* MRBBC_GC_THREADS: at any size of heap */
   size_t live, kinds[GC_KIND_LIMIT + 1]; /* what the helpers found */
+  void **frees;             /* the buffers of a sweep's dead objects, for a helper to free ("The dead objects' buffers") */
+  size_t frees_n;
+  int freeing;              /* a helper has not finished them */
 } mark_par = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, PTHREAD_COND_INITIALIZER,
-              PTHREAD_COND_INITIALIZER, NULL, 0, 0, NULL, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, {0}};
+              PTHREAD_COND_INITIALIZER, NULL, 0, 0, NULL, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, {0}, NULL, 0, 0};
 static void mark_big_enter(void) { (void)pthread_mutex_lock(&mark_par.big); }
 static void mark_big_leave(void) { (void)pthread_mutex_unlock(&mark_par.big); }
 
@@ -43914,7 +43917,19 @@ static void *mark_par_helper(void *arg) {
   (void)pthread_mutex_lock(&mark_par.lock);
   for (;;) {
     size_t k;
-    while (mark_par.gen == seen) (void)pthread_cond_wait(&mark_par.start, &mark_par.lock);
+    while (mark_par.gen == seen && mark_par.frees == NULL) (void)pthread_cond_wait(&mark_par.start, &mark_par.lock);
+    if (mark_par.frees != NULL) { /* (between two collections: no walk starts before these are freed) */
+      void **list = mark_par.frees;
+      const size_t n = mark_par.frees_n;
+      mark_par.frees = NULL;
+      (void)pthread_mutex_unlock(&mark_par.lock);
+      for (k = 0; k < n; k++) free(list[k]);
+      free(list);
+      (void)pthread_mutex_lock(&mark_par.lock);
+      mark_par.freeing = 0;
+      (void)pthread_cond_broadcast(&mark_par.finished);
+      continue;
+    }
     seen = mark_par.gen;
     (void)pthread_mutex_unlock(&mark_par.lock);
     mark_live = 0;
@@ -43935,6 +43950,8 @@ static void mark_par_child(void) {
   mark_par.lock = mark_par.big = mutex;
   mark_par.start = mark_par.work = mark_par.finished = cond;
   mark_par.helpers = mark_par.running = mark_par.idle = 0;
+  mark_par.frees = NULL; /* (the parent's helper frees its copy; the child's is left) */
+  mark_par.freeing = 0;
   if (mark_par.setup) mark_par.setup = 2; /* (its helpers are made again at its first large collection) */
 }
 
@@ -44011,6 +44028,52 @@ static void mark_par_phase(void) {
   (void)pthread_mutex_unlock(&mark_par.lock);
 }
 
+/* ---- The dead objects' buffers ----
+ * Half of a sweep of a large heap is free() of the buffers that dead Strings, Arrays and Hashes own. With helpers, the sweep
+ * only lists those buffers, and a helper frees them while the program runs on (the allocator is the C library's, which any
+ * thread may call). The next collection waits for the helper first, so at most one list is out. */
+static void **sweep_frees;
+static size_t sweep_frees_n, sweep_frees_cap;
+static int sweep_defers; /* a sweep with helpers is running */
+static void sweep_free(void *p) {
+  if (!sweep_defers) {
+    free(p);
+    return;
+  }
+  if (sweep_frees_n == sweep_frees_cap) {
+    const size_t cap = sweep_frees_cap == 0 ? 65536 : sweep_frees_cap * 2;
+    void **q = realloc(sweep_frees, cap * sizeof(void *));
+    if (q == NULL) { /* (no room for the list: freed here) */
+      free(p);
+      return;
+    }
+    sweep_frees = q;
+    sweep_frees_cap = cap;
+  }
+  sweep_frees[sweep_frees_n++] = p;
+}
+/* before a collection: the last sweep's buffers are freed */
+static void sweep_frees_wait(void) {
+  if (mark_par.helpers == 0) return;
+  (void)pthread_mutex_lock(&mark_par.lock);
+  while (mark_par.freeing) (void)pthread_cond_wait(&mark_par.finished, &mark_par.lock);
+  (void)pthread_mutex_unlock(&mark_par.lock);
+}
+static void sweep_frees_begin(void) { sweep_defers = mark_par.helpers > 0; }
+/* after the sweep: its list goes to a helper */
+static void sweep_frees_end(void) {
+  sweep_defers = 0;
+  if (sweep_frees_n == 0) return;
+  (void)pthread_mutex_lock(&mark_par.lock);
+  mark_par.frees = sweep_frees;
+  mark_par.frees_n = sweep_frees_n;
+  mark_par.freeing = 1;
+  (void)pthread_cond_signal(&mark_par.start);
+  (void)pthread_mutex_unlock(&mark_par.lock);
+  sweep_frees = NULL;
+  sweep_frees_n = sweep_frees_cap = 0;
+}
+
 /* The callbacks of the foreign objects the walk set aside, on the program's thread alone; the number of them */
 static size_t mark_par_foreign(void) {
   const size_t n = mark_par.foreign_n;
@@ -44019,6 +44082,8 @@ static size_t mark_par_foreign(void) {
   mark_par.foreign_n = 0;
   return n;
 }
+#else
+#define sweep_free(p) free(p)
 #endif
 
 #if MRBBC_GC_CONSERVATIVE
@@ -44356,19 +44421,19 @@ static inline void free_owned(GCHdr *h) {
       if (foreign->release) foreign->release(foreign->data);
       break;
     }
-    case GC_STR: if (((MStr *)p)->p != ((MStr *)p)->inline_buf && ((MStr *)p)->cap != 0) free(((MStr *)p)->p); break;
+    case GC_STR: if (((MStr *)p)->p != ((MStr *)p)->inline_buf && ((MStr *)p)->cap != 0) sweep_free(((MStr *)p)->p); break;
 #if RC_DEFERRED_ON
     case GC_VEC:
       if (h->multi) rc_frame_forget(p);
       break;
 #endif
     case GC_ARY:
-      if (((MAry *)p)->items != NULL && !ary_inline(p)) free(((MAry *)p)->items);
-      if (((MAry *)p)->fd != NULL) free(((MAry *)p)->fd);
+      if (((MAry *)p)->items != NULL && !ary_inline(p)) sweep_free(((MAry *)p)->items);
+      if (((MAry *)p)->fd != NULL) sweep_free(((MAry *)p)->fd);
       break;
     case GC_HASH:
-      if (((MHash *)p)->keys != NULL && !hash_inline(p)) free(((MHash *)p)->keys); /* (and vals) */
-      if (((MHash *)p)->idx != NULL) free(((MHash *)p)->idx);
+      if (((MHash *)p)->keys != NULL && !hash_inline(p)) sweep_free(((MHash *)p)->keys); /* (and vals) */
+      if (((MHash *)p)->idx != NULL) sweep_free(((MHash *)p)->idx);
       break;
     case GC_BIG: free(((MBig *)p)->d); break;
     case GC_CLS:
@@ -45562,6 +45627,9 @@ static void gc_collect(void) {
   gc_busy = 1;
   gc_runs++;
   gc_account();
+#if MARK_PAR
+  sweep_frees_wait();
+#endif
 #if MRBBC_STABLE_LOOKUP
   stable_freed = kind_freed[GC_CLS] + kind_freed[GC_DEF] + kind_freed[GC_RUN] + kind_freed[GC_NRUN];
 #else
@@ -45613,7 +45681,13 @@ static void gc_collect(void) {
 #if GC_TENURE
   gc_sweeping = 1;
 #endif
+#if MARK_PAR
+  sweep_frees_begin();
+#endif
   sweep();
+#if MARK_PAR
+  sweep_frees_end();
+#endif
 #if GC_TENURE
   gc_sweeping = 0;
   if (tenure_full) gc_tenure_due = gc_live * 2 > GC_MIN_THRESHOLD / 2 ? gc_live * 2 : GC_MIN_THRESHOLD / 2;
