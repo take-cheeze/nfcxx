@@ -2785,6 +2785,8 @@ void check_wave3_rules(const SourceBuffer &buf,
   const bool do_not_null = filter.is_enabled("bugprone-not-null-terminated-result");
   const bool do_posix_ret = by_token(filter, "bugprone-posix-return");
   const bool do_reserved = filter.is_enabled("bugprone-reserved-identifier");
+  /* Invert: the names that are not reserved are the findings. */
+  const bool invert_reserved = do_reserved && option_bool("bugprone-reserved-identifier", "Invert", false);
   const bool do_stand_empty = is_cpp && by_token(filter, "bugprone-standalone-empty");
   const bool do_susp_strcmp = filter.is_enabled("bugprone-suspicious-string-compare");
   const bool compare_implicit = option_bool("bugprone-suspicious-string-compare", "WarnOnImplicitComparison", true);
@@ -2965,18 +2967,20 @@ void check_wave3_rules(const SourceBuffer &buf,
     }
 
     /* 12. bugprone-reserved-identifier: a declared `_Upper` or `a__b` name, or `_lower` at global scope */
-    if (do_reserved && t.kind == EDG_TOK_IDENTIFIER && is_reserved_spelling(t.text) &&
+    if (do_reserved && t.kind == EDG_TOK_IDENTIFIER && (invert_reserved || is_reserved_spelling(t.text)) &&
         declares_name(toks, i)) {
-      const bool everywhere = t.text.find("__") != std::string::npos ||
-                              (t.text.size() > 1 && t.text[0] == '_' && t.text[1] >= 'A' && t.text[1] <= 'Z');
+      const bool everywhere = is_reserved_spelling(t.text) &&
+                              (t.text.find("__") != std::string::npos ||
+                               (t.text.size() > 1 && t.text[0] == '_' && t.text[1] >= 'A' && t.text[1] <= 'Z'));
       const bool global_only = !everywhere && t.text[0] == '_' && brace_depth == 0 && i + 1 < n &&
                                (toks[i + 1].kind == EDG_TOK_SEMI || toks[i + 1].kind == EDG_TOK_ASSIGN ||
                                 toks[i + 1].kind == EDG_TOK_LPAREN || toks[i + 1].kind == EDG_TOK_LBRACKET);
-      if ((everywhere || global_only) && reported_reserved.insert(t.text).second) {
+      if ((everywhere || global_only) != invert_reserved && t.text != "main" && reported_reserved.insert(t.text).second) {
         out.push_back({buf.path, t.line, t.col, "bugprone-reserved-identifier",
                        "declaration uses identifier '" + t.text +
-                           (everywhere ? "', which is a reserved identifier"
-                                       : "', which is reserved in the global namespace"),
+                           (invert_reserved ? "', which is not a reserved identifier"
+                            : everywhere    ? "', which is a reserved identifier"
+                                            : "', which is reserved in the global namespace"),
                        {}, false});
       }
     }

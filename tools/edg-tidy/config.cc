@@ -129,7 +129,7 @@ static const std::vector<CheckInfo> &builtin_checks() {
       {"google-build-explicit-make-pair", 1, false, nullptr},
       {"google-build-namespaces", 1, false, nullptr},
       {"google-runtime-int", 1, false, nullptr},
-      {"google-readability-todo", 1, false, nullptr},
+      {"google-readability-todo", 1, true, nullptr},
       {"misc-uniqueptr-reset-release", 1, false, nullptr},
       {"misc-new-delete-overloads", 1, false, nullptr},
       {"misc-use-anonymous-namespace", 2, false, nullptr},

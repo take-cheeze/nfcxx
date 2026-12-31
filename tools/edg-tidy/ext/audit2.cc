@@ -1381,6 +1381,12 @@ void simplify_boolean(const TokenPass &pass) {
     if (then.end + 1 < n && t[then.end + 1].is_id("else")) other = branch(then.end + 2);
     else if (then.target == "return" && in_block && !chained) other = branch(then.end + 1); /* `if (x) return true; return false;` */
     if (!other.at || other.target != then.target || t[other.at].text == t[then.at].text) continue;
+    /* An `else if` at the end of a chain is left alone unless asked for. */
+    if (t[i - 1].is_id("else") &&
+        !option_bool("readability-simplify-boolean-expr",
+                     then.target == "return" ? "ChainedConditionalReturn" : "ChainedConditionalAssignment", false)) {
+      continue;
+    }
     report(then.at, then.target == "return" ? "in conditional return statement" : "in conditional assignment");
   }
 }
