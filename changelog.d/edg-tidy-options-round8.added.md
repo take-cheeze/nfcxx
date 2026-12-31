@@ -7,3 +7,6 @@
 - `modernize-use-std-format` now has `--fix` edits and honours `IncludeStyle`, `FormatHeader` and
   `StrictMode`. Neither it nor `modernize-use-std-print` adds the standard header for replacement
   functions of another library.
+- `--fix` edits for `modernize-replace-auto-ptr`'s `std::move`, `modernize-replace-random-shuffle`,
+  `misc-uniqueptr-reset-release` and `cppcoreguidelines-pro-bounds-constant-array-index`, with their
+  `IncludeStyle` and `GslHeader` options. The array check now reports `std::array` subscripts.

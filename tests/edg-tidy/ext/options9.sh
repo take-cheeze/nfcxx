@@ -106,6 +106,50 @@ std::string f(const char* n, std::string s, int i, unsigned u, const unsigned ch
   return absl::StrFormat("%*d", 3, i);
 }
 XEOF
+cat > "$TMP/options9/src/autoptr.cc" <<'XEOF'
+#include <memory>
+struct S { std::auto_ptr<int> p; S(std::auto_ptr<int> q) : p(q) {} };
+std::auto_ptr<int> make();
+void g(std::auto_ptr<int>);
+void f(std::auto_ptr<int> a, S *s) { std::auto_ptr<int> b = a; b = a; g(b); std::auto_ptr<int> c(b); g(make()); c = make(); b = s->p; g(std::auto_ptr<int>(new int)); std::auto_ptr<int> d(new int); d = std::auto_ptr<int>(); }
+std::auto_ptr<int> h(std::auto_ptr<int> x) { return x; }
+XEOF
+cat > "$TMP/options9/src/shuffle.cc" <<'XEOF'
+#include <algorithm>
+#include <vector>
+#include <cstdlib>
+int rng(int n);
+void f(std::vector<int> v, int *a) {
+  std::random_shuffle(v.begin(), v.end());
+  std::random_shuffle(a, a + 3, rng);
+}
+XEOF
+cat > "$TMP/options9/src/release.cc" <<'XEOF'
+#include <memory>
+struct S { std::unique_ptr<int> p; std::unique_ptr<int> get(); };
+void f(std::unique_ptr<int>& a, std::unique_ptr<int>& b, S *s, S t, std::unique_ptr<int>* pp) {
+  a.reset(b.release());
+  s->p.reset(t.p.release());
+  pp->reset(a.release());
+  a.reset(pp->release());
+  a.reset(t.get().release());
+}
+XEOF
+cat > "$TMP/options9/src/index.cc" <<'XEOF'
+#include <array>
+void f(int i, int *p) {
+  int a[10]; int m[2][3];
+  a[i] = 1; a[i + 1] += a[i]; m[i][i] = 2; p[i] = 3;
+  std::array<int,3> b; b[i] = 2;
+}
+XEOF
+cat > "$TMP/options9/src/array.cc" <<'XEOF'
+#include <array>
+void f(int i, std::array<int,3> &b, const std::array<int,3> c) {
+  constexpr int k = 1;
+  b[i] = c[i + 1] + b[0] + c[k];
+}
+XEOF
 options9_case "startswith" abseil-string-find-startswith find.cc c++17 "" "" "1" <<'XEOF'
 find.cc:10:7: warning: use absl::StartsWith instead of find() == 0
 find.cc:11:7: warning: use !absl::StartsWith instead of find() != 0
@@ -407,5 +451,106 @@ std::string f(const char* n, std::string s, int i, unsigned u, const unsigned ch
   auto d = absl::StrFormat("%u %d %s %p", i, u, p, p);
   auto e = fmt::format("{:c} {:<4} {:+}", 65, i, i);
   return absl::StrFormat("%*d", 3, i);
+}
+XEOF
+options9_case "auto_ptr" modernize-replace-auto-ptr autoptr.cc c++14 "" "" "1" <<'XEOF'
+autoptr.cc:2:17: warning: auto_ptr is deprecated, use unique_ptr instead
+autoptr.cc:2:41: warning: auto_ptr is deprecated, use unique_ptr instead
+autoptr.cc:2:62: warning: use std::move to transfer ownership
+autoptr.cc:3:6: warning: auto_ptr is deprecated, use unique_ptr instead
+autoptr.cc:4:13: warning: auto_ptr is deprecated, use unique_ptr instead
+autoptr.cc:5:129: warning: use std::move to transfer ownership
+autoptr.cc:5:13: warning: auto_ptr is deprecated, use unique_ptr instead
+autoptr.cc:5:142: warning: auto_ptr is deprecated, use unique_ptr instead
+autoptr.cc:5:172: warning: auto_ptr is deprecated, use unique_ptr instead
+autoptr.cc:5:207: warning: auto_ptr is deprecated, use unique_ptr instead
+autoptr.cc:5:43: warning: auto_ptr is deprecated, use unique_ptr instead
+autoptr.cc:5:61: warning: use std::move to transfer ownership
+autoptr.cc:5:68: warning: use std::move to transfer ownership
+autoptr.cc:5:73: warning: use std::move to transfer ownership
+autoptr.cc:5:82: warning: auto_ptr is deprecated, use unique_ptr instead
+autoptr.cc:5:98: warning: use std::move to transfer ownership
+autoptr.cc:6:27: warning: auto_ptr is deprecated, use unique_ptr instead
+autoptr.cc:6:6: warning: auto_ptr is deprecated, use unique_ptr instead
+--- fixed
+#include <memory>
+#include <utility>
+struct S { std::unique_ptr<int> p; S(std::unique_ptr<int> q) : p(std::move(q)) {} };
+std::unique_ptr<int> make();
+void g(std::unique_ptr<int>);
+void f(std::unique_ptr<int> a, S *s) { std::unique_ptr<int> b = std::move(a); b = std::move(a); g(std::move(b)); std::unique_ptr<int> c(std::move(b)); g(make()); c = make(); b = std::move(s->p); g(std::unique_ptr<int>(new int)); std::unique_ptr<int> d(new int); d = std::unique_ptr<int>(); }
+std::unique_ptr<int> h(std::unique_ptr<int> x) { return x; }
+XEOF
+options9_case "random_shuffle" modernize-replace-random-shuffle shuffle.cc c++14 "" "" "1" <<'XEOF'
+shuffle.cc:6:3: warning: 'std::random_shuffle' has been removed in C++17; use 'std::shuffle' instead
+shuffle.cc:7:3: warning: 'std::random_shuffle' has been removed in C++17; use 'std::shuffle' and an alternative random mechanism instead
+--- fixed
+#include <algorithm>
+#include <random>
+#include <vector>
+#include <cstdlib>
+int rng(int n);
+void f(std::vector<int> v, int *a) {
+  std::shuffle(v.begin(), v.end(), std::mt19937(std::random_device()()));
+  std::shuffle(a, a + 3, std::mt19937(std::random_device()()));
+}
+XEOF
+options9_case "reset release" misc-uniqueptr-reset-release release.cc c++14 "" "" "1" <<'XEOF'
+release.cc:4:5: warning: prefer 'unique_ptr<>' assignment over 'release' and 'reset'
+release.cc:5:8: warning: prefer 'unique_ptr<>' assignment over 'release' and 'reset'
+release.cc:6:7: warning: prefer 'unique_ptr<>' assignment over 'release' and 'reset'
+release.cc:7:5: warning: prefer 'unique_ptr<>' assignment over 'release' and 'reset'
+release.cc:8:5: warning: prefer 'unique_ptr<>' assignment over 'release' and 'reset'
+--- fixed
+#include <memory>
+#include <utility>
+struct S { std::unique_ptr<int> p; std::unique_ptr<int> get(); };
+void f(std::unique_ptr<int>& a, std::unique_ptr<int>& b, S *s, S t, std::unique_ptr<int>* pp) {
+  a = std::move(b);
+  s->p = std::move(t.p);
+  *pp = std::move(a);
+  a = std::move(*pp);
+  a = t.get();
+}
+XEOF
+options9_case "array index no header" cppcoreguidelines-pro-bounds-constant-array-index index.cc c++17 "" "" "1" <<'XEOF'
+index.cc:4:13: warning: do not use array subscript when the index is not an integer constant expression
+index.cc:4:25: warning: do not use array subscript when the index is not an integer constant expression
+index.cc:4:31: warning: do not use array subscript when the index is not an integer constant expression
+index.cc:4:3: warning: do not use array subscript when the index is not an integer constant expression
+index.cc:5:24: warning: do not use array subscript when the index is not an integer constant expression
+--- fixed
+#include <array>
+void f(int i, int *p) {
+  int a[10]; int m[2][3];
+  a[i] = 1; a[i + 1] += a[i]; m[i][i] = 2; p[i] = 3;
+  std::array<int,3> b; b[i] = 2;
+}
+XEOF
+options9_case "gsl::at index.cc" cppcoreguidelines-pro-bounds-constant-array-index index.cc c++17 "cppcoreguidelines-pro-bounds-constant-array-index.GslHeader: 'gsl/gsl'" "" "1" <<'XEOF'
+index.cc:4:13: warning: do not use array subscript when the index is not an integer constant expression
+index.cc:4:25: warning: do not use array subscript when the index is not an integer constant expression
+index.cc:4:31: warning: do not use array subscript when the index is not an integer constant expression
+index.cc:4:3: warning: do not use array subscript when the index is not an integer constant expression
+index.cc:5:24: warning: do not use array subscript when the index is not an integer constant expression
+--- fixed
+#include <array>
+
+#include "gsl/gsl"
+void f(int i, int *p) {
+  int a[10]; int m[2][3];
+  gsl::at(a, i) = 1; gsl::at(a, i + 1) += gsl::at(a, i); gsl::at(m[i], i) = 2; p[i] = 3;
+  std::array<int,3> b; gsl::at(b, i) = 2;
+}
+XEOF
+options9_case "gsl::at array.cc" cppcoreguidelines-pro-bounds-constant-array-index array.cc c++17 "cppcoreguidelines-pro-bounds-constant-array-index.GslHeader: '<gsl/gsl>'" "" "1" <<'XEOF'
+array.cc:4:10: warning: do not use array subscript when the index is not an integer constant expression
+array.cc:4:3: warning: do not use array subscript when the index is not an integer constant expression
+--- fixed
+#include <array>
+#include <gsl/gsl>
+void f(int i, std::array<int,3> &b, const std::array<int,3> c) {
+  constexpr int k = 1;
+  gsl::at(b, i) = gsl::at(c, i + 1) + b[0] + c[k];
 }
 XEOF

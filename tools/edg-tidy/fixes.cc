@@ -3617,12 +3617,126 @@ void abseil_find(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
   }
 }
 
+/* An auto_ptr copied from: `std::move` around it. */
+void move_from_auto_ptr(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
+  if (!starts(d.message, "use std::move")) return;
+  const size_t e = s.unary_end(i);
+  if (e == npos) return;
+  out.push_back({s.begin(i), 0, "std::move("});
+  out.push_back({s.end(e), 0, ")"});
+  include(s, "<utility>", out);
+}
+
+/* `std::random_shuffle(a, b[, rng])` as std::shuffle with a std::mt19937. */
+void random_shuffle(const Source &s, size_t i, const Diagnostic &, Fixes &out) {
+  size_t name = i;
+  while (name < s.n && name < i + 4 && !s.is(name, "random_shuffle")) ++name;
+  if (!s.is(name, "random_shuffle") || !s.is(name + 1, "(")) return;
+  const size_t close = s.close(name + 1);
+  if (close == npos) return;
+  std::vector<size_t> commas;
+  for (size_t k = name + 2; k < close; ++k) {
+    if (s.is(k, "(") || s.is(k, "[") || s.is(k, "{")) {
+      k = s.close(k);
+      if (k == npos) return;
+    } else if (s.is(k, "<") && s.angle(k) != npos && s.angle(k) < close) {
+      k = s.angle(k);
+    } else if (s.is(k, ",")) {
+      commas.push_back(k);
+    }
+  }
+  if (commas.empty() || commas.size() > 2) return;
+  const std::string engine = "std::mt19937(std::random_device()())";
+  out.push_back({s.begin(name), s.t[name].len, "shuffle"});
+  if (commas.size() == 1) {
+    out.push_back({s.begin(close), 0, ", " + engine});
+  } else {
+    const size_t from = s.begin(commas[1] + 1);
+    out.push_back({from, s.end(close - 1) - from, engine});
+  }
+  include(s, "<random>", out);
+}
+
+/* `a.reset(b.release())` as `a = std::move(b)`. */
+void reset_release(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
+  if (!s.is(i, "reset") || !s.is(i + 1, "(") || i < 2 || !(s.is(i - 1, ".") || s.is(i - 1, "->"))) return;
+  const size_t close = s.close(i + 1);
+  if (close == npos || close < i + 6 || !s.is(close - 1, ")") || !s.is(close - 2, "(") || !s.is(close - 3, "release") ||
+      !(s.is(close - 4, ".") || s.is(close - 4, "->"))) {
+    return;
+  }
+  /* The object before the `.` or `->`, back over its subscripts, calls and members. */
+  size_t from = i - 2;
+  for (;;) {
+    if (s.is(from, ")") || s.is(from, "]")) {
+      size_t open = from;
+      while (open > 0 && s.close(--open) != from) {
+      }
+      if (s.close(open) != from) return;
+      from = open;
+      if (from > 0 && (s.word(from - 1) || s.is(from - 1, "]") || s.is(from - 1, ")"))) {
+        --from;
+        continue;
+      }
+    }
+    if (from > 1 && (s.is(from - 1, ".") || s.is(from - 1, "->") || s.is(from - 1, "::"))) {
+      from -= 2;
+      continue;
+    }
+    break;
+  }
+  const size_t first = i + 2, last = close - 5;
+  if (last < first) return;
+  std::string target = s.slice(from, i - 2), source = s.slice(first, last);
+  if (s.is(i - 1, "->")) target = "*" + target;
+  const bool arrow = s.is(close - 4, "->");
+  if (arrow) source = "*" + source;
+  /* A call's result is moved from as it is. */
+  bool temporary = false;
+  if (!arrow && s.is(last, ")")) {
+    for (size_t open = first + 1; open < last; ++open) temporary |= s.is(open, "(") && s.close(open) == last && s.word(open - 1);
+  }
+  if (!temporary) {
+    source = "std::move(" + source + ")";
+    include(s, "<utility>", out);
+  }
+  out.push_back({s.begin(from), s.end(close) - s.begin(from), target + " = " + source});
+}
+
+/* `a[i]` as `gsl::at(a, i)`, where a GslHeader is named. */
+void constant_index(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
+  std::string header = option_string(d.check, "GslHeader", "");
+  if (header.empty()) return;
+  const size_t e = s.unary_end(i);
+  size_t open = i;
+  while (open < s.n && e != npos && open <= e && !s.is(open, "[")) {
+    if (s.is(open, "(") && s.close(open) != npos) open = s.close(open);
+    ++open;
+  }
+  if (e == npos || !s.is(open, "[") || open == i) return;
+  size_t close = s.close(open);
+  while (close != npos && s.is(close + 1, "[")) {
+    open = close + 1;
+    close = s.close(open);
+  }
+  if (close == npos) return;
+  out.push_back({s.begin(i), 0, "gsl::at("});
+  out.push_back({s.begin(open), s.begin(open + 1) - s.begin(open), ", "});
+  out.push_back({s.begin(close), s.t[close].len, ")"});
+  if (header[0] != '<') header = "\"" + header + "\"";
+  include(s, header.c_str(), out);
+}
+
 struct Rule {
   const char *check;
   void (*make)(const Source &, size_t, const Diagnostic &, Fixes &);
 };
 
 const Rule rules[] = {
+    {"modernize-replace-auto-ptr", move_from_auto_ptr},
+    {"modernize-replace-random-shuffle", random_shuffle},
+    {"misc-uniqueptr-reset-release", reset_release},
+    {"cppcoreguidelines-pro-bounds-constant-array-index", constant_index},
     {"abseil-string-find-startswith", abseil_find},
     {"abseil-string-find-str-contains", abseil_find},
     {"cppcoreguidelines-init-variables", init_variables},

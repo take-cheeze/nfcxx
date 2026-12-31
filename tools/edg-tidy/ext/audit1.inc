@@ -1085,6 +1085,22 @@ static std::string printed_argument(an_expr_node_ptr arg) {
   return "p";
 }
 
+/* cppcoreguidelines-pro-bounds-constant-array-index on std::array, whose
+   subscript is a call. */
+static void array_index(an_expr_node_ptr e) {
+  if (!is_call(e)) return;
+  a_routine_ptr f = callee_of(e);
+  if (f == NULL || f->special_kind != sfk_operator || f->variant.opname_kind != onk_subscript) return;
+  a_type_ptr owner = f->source_corresp.is_class_member ? bp::owner_of(f) : NULL;
+  if (owner == NULL || !bp::std_class(owner, "array")) return;
+  const std::vector<an_expr_node_ptr> args = call_args(e);
+  long long v = 0;
+  if (args.empty() || bp::const_int(args.back(), &v)) return;
+  a_source_position pos = e->expr_range.start;
+  tidy_report(&pos, "cppcoreguidelines-pro-bounds-constant-array-index",
+              "do not use array subscript when the index is not an integer constant expression");
+}
+
 static void print_arguments(an_expr_node_ptr e) {
   if (!is_call(e)) return;
   a_routine_ptr f = callee_of(e);
@@ -1861,6 +1877,7 @@ struct Checks : bp::Visitor {
     cloexec(e);
     string_integer(e);
     print_arguments(e);
+    array_index(e);
     bind_arguments(e);
     signal_call(e);
     dangling_call(e);
