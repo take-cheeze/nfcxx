@@ -887,6 +887,7 @@ const std::vector<KnownOption> &known_options() {
       {"boost-use-ranges", "IncludeStyle", "llvm"},
       {"readability-use-std-min-max", "IncludeStyle", "llvm"},
       {"readability-function-size", "IgnoreMacros", "true"},
+      {"bugprone-suspicious-enum-usage", "StrictMode", "false"},
       {"altera-struct-pack-align", "MaxConfiguredAlignment", "128"},
       {"android-comparison-in-temp-failure-retry", "RetryMacros", "TEMP_FAILURE_RETRY"},
       {"bugprone-dangling-handle", "HandleClasses", "std::basic_string_view;std::experimental::basic_string_view;std::span"},
