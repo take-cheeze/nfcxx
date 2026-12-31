@@ -145,8 +145,8 @@ module UopGen
         end
 
         # The video that the filters behind see is this one with its frames taken out, again or in another order.
-        # keeping: the names of the filters that keep frames by what is in them (vision_filters_content, not ported)
-        def reorder(*op, keeping: [])
+        # keeping: the names of the filters that keep frames by what is in them (vision_filters_content.NAMES)
+        def reorder(*op, keeping: %w[mpdecimate decimate thumbnail])
           raise Error, "behind another filter over time" if timed || several
           raise Error, "behind a filter that goes from frame to frame" unless states.empty?
           raise Error, "behind fps" if view.any? { |v| v.start_with?("fps:") }
