@@ -3785,12 +3785,15 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           esc_send_hook(c, id, name, x[0], n);
           stk_send_hook(c, id, name, x[0], n, ca.argv);
           c.fe_defer = nv == 0 && in.op != mrb::OP_SSENDB;  // (FAST_ENTRY: its results go behind the test below)
+          c.fe_recv_self = true;  // (FE_SELF_SITE: the vector's receiver is R(0), emit_call_args above)
           const bool shared_handled =
               emit_method_branches(c, sh, name, id, c.reg(x[0]), ca.argv, blk, ca.argc, ca.kw, nv != 0 ? &mret_ids : nullptr,
                                    spread, vtaken ? &vcall->second : nullptr);
+          c.fe_recv_self = false;
           c.fe_defer = false;
           // a module: self's method of the name may be another module's (a subclass's override defined later)
           if (g_module_mode && !shared_handled) emit_native_call(c, id, c.reg(x[0]), ca.argv, blk, ca.argc, ca.kw, k);
+          // (the value the cell's read gave is a value as the call's: what destructures or tests it comes after)
           if (nv != 0) {
             emit_unwind_check(c);
             c.line("(if " + spread + " (then) (else (eval (call void &\"mrbbc_aref_spread\" " + c.reg(x[0]) + " (const long " +
@@ -5432,6 +5435,33 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
             for (const mrb::Insn &q : e->insns) {
               if (q.op != mrb::OP_GETIV && q.op != mrb::OP_SETIV) continue;
               need = std::max(need, ivar_family_slot(self_cls->second, sym_at(*e->body, q.args[1], q.pc)) + 1);
+            }
+          }
+        }
+      }
+      // FE_SELF_SITE: and those of the small methods whose fast code its calls on self may have in place (fe_inline), which
+      // then count no slots themselves. Only a body that has a guard anyway: a slot every layout of the family has.
+      if (need > 0 && g_fe_self_site && g_fast_entry && g_fe_inline_on && g_fe_calls) {
+        for (const mrb::Insn &in : insns) {
+          if (in.op != mrb::OP_SSEND && in.op != mrb::OP_SSEND0) continue;
+          const auto named = sh.methods_named.find(sym_at(irep, in.args[1], in.pc));
+          if (named == sh.methods_named.end()) continue;
+          for (const int m : named->second) {
+            if (m < g_method_base || static_cast<std::size_t>(m - g_method_base) >= sh.methods.size()) continue;
+            const mrb::Irep *callee = method_body(sh, m);
+            if (callee == nullptr || sh.pruned.count(callee) != 0 || sh.instance_defs.count(callee) == 0 ||
+                g_ivar_self.count(callee) == 0)
+              continue;
+            std::vector<mrb::Insn> qs;
+            try {
+              qs = decode_lowered(*callee);
+            } catch (const std::exception &) {
+              continue;
+            }
+            if (static_cast<int>(qs.size()) > kFeInlineInsns) continue;
+            for (const mrb::Insn &q : qs) {
+              if (q.op != mrb::OP_GETIV && q.op != mrb::OP_SETIV) continue;
+              need = std::max(need, ivar_family_slot(self_cls->second, sym_at(*callee, q.args[1], q.pc)) + 1);
             }
           }
         }

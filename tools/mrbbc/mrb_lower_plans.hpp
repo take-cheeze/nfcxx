@@ -3584,6 +3584,7 @@ bool g_fe_counted = false;  // the entry being made needs no test of the count (
 struct FeInline {
   std::string argv, ret, done, ok, self, cref;
   long need = 0;
+  bool recv_self = false;  // FE_SELF_SITE: the call's receiver is that self (a call on self of the function's own code)
   std::string gate, gate_ok, gate_cell;  // (FE_GATE: the function's registers and cell, and this site's bit)
   int bit = -1;
 };
@@ -3833,10 +3834,14 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
   // word that has every bit set when that guard failed, and makes no test of the guard either.
   const std::string budget = "@\"mrbbc_feb" + std::to_string(g_fe_budgets++) + "\"";
   const bool gated = inl != nullptr && inl->bit >= 0;
-  bool via_guard = false;
+  // FE_SELF_SITE: the receiver is the caller's self by the call's form (a call on self), so the caller's guard is this
+  // code's with no test that the two are one object; a body whose self the type flow knows (fe_self_object) has it too.
+  bool via_guard = false, via_self = false;
   if (need > 0 && inl != nullptr && !inl->ok.empty() && g_ivar_fam.count(inl->cref) != 0) {
     const IvarFam &f = g_ivar_fam.at(self_cls->second);
-    via_guard = f.id <= g_ivar_fam.at(inl->cref).id && g_ivar_fam.at(inl->cref).hi <= f.hi && !fe_self_object(irep);
+    const bool inside = f.id <= g_ivar_fam.at(inl->cref).id && g_ivar_fam.at(inl->cref).hi <= f.hi;
+    via_self = inside && inl->recv_self;
+    via_guard = inside && (via_self || !fe_self_object(irep));
   }
   std::string spent;
   if (gated) {
@@ -3872,35 +3877,43 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
     // (a call site's own copy, FE_INLINE: where the receiver is the caller's self and the caller's guard holds for a family
     // inside this one's and as many slots, the tests below have been made)
     std::string tested;
-    if (via_guard) {
+    const bool no_tests = via_self && gated;  // (FE_SELF_SITE past its bit: the guard held, of this very object)
+    if (via_guard && !no_tests) {
       tested = new_label();
-      const std::string same = let("bool", "(eq long " + reg(0) + " " + inl->self + ")");
-      // (FE_GATE: a site that came past its bit has the guard)
-      if (gated) o << "  (if " << same << " (then (goto " << tested << ")))\n";
-      else o << "  (if " << inl->ok << " (then (if " << same << " (then (goto " << tested << ")))))\n";
+      if (via_self) {
+        o << "  (if " << inl->ok << " (then (goto " << tested << ")))\n";
+      } else {
+        const std::string same = let("bool", "(eq long " + reg(0) + " " + inl->self + ")");
+        // (FE_GATE: a site that came past its bit has the guard)
+        if (gated) o << "  (if " << same << " (then (goto " << tested << ")))\n";
+        else o << "  (if " << inl->ok << " (then (if " << same << " (then (goto " << tested << ")))))\n";
+      }
     }
-    if (!tested.empty()) {
-      obj(reg(0), kGcObj);
-      self = deref(reg(0));
-    } else {
-      self = fe_self_object(irep) ? deref(reg(0)) : obj(reg(0), kGcObj);
-    }
-    const std::string cl = let(P, "(load " + P + " " + let("(ptr " + P + ")", "(offset " + self + " 0)") + ")");
-    const std::string fam = let("int", "(load int " + let("(ptr int)", "(offset " + cl + " " + num(kClsFam) + ")") + ")");
-    if (f.id == f.hi) {
-      to_bail(let("bool", "(eq int " + fam + " (const int " + num(f.id) + "))"));
-    } else {  // (one test: the distance from the family's first number)
-      const std::string d = let("int", "(wsub int " + fam + " (const int " + num(f.id) + "))");
-      to_bail(let("bool", "(le.u int " + d + " (const int " + num(f.hi - f.id) + "))"));
-    }
-    const std::string ns = let("unsigned_char", "(load unsigned_char " + let(P, "(offset " + self + " " + num(kObjNslot) + ")") + ")");
-    to_bail(let("bool", "(le.u unsigned_char (const unsigned_char " + num(need) + ") " + ns + ")"));
-    if (!tested.empty()) {
-      o << "  (label " << tested << ")\n";
+    if (no_tests) {
       self = deref(reg(0));
       if (inl->need < need) {  // (more slots than the caller's guard counted)
         const std::string ns2 = let("unsigned_char", "(load unsigned_char " + let(P, "(offset " + self + " " + num(kObjNslot) + ")") + ")");
         to_bail(let("bool", "(le.u unsigned_char (const unsigned_char " + num(need) + ") " + ns2 + ")"));
+      }
+    } else {
+      self = fe_self_object(irep) ? deref(reg(0)) : obj(reg(0), kGcObj);
+      const std::string cl = let(P, "(load " + P + " " + let("(ptr " + P + ")", "(offset " + self + " 0)") + ")");
+      const std::string fam = let("int", "(load int " + let("(ptr int)", "(offset " + cl + " " + num(kClsFam) + ")") + ")");
+      if (f.id == f.hi) {
+        to_bail(let("bool", "(eq int " + fam + " (const int " + num(f.id) + "))"));
+      } else {  // (one test: the distance from the family's first number)
+        const std::string d = let("int", "(wsub int " + fam + " (const int " + num(f.id) + "))");
+        to_bail(let("bool", "(le.u int " + d + " (const int " + num(f.hi - f.id) + "))"));
+      }
+      const std::string ns = let("unsigned_char", "(load unsigned_char " + let(P, "(offset " + self + " " + num(kObjNslot) + ")") + ")");
+      to_bail(let("bool", "(le.u unsigned_char (const unsigned_char " + num(need) + ") " + ns + ")"));
+      if (!tested.empty()) {
+        o << "  (label " << tested << ")\n";
+        self = deref(reg(0));
+        if (inl->need < need) {  // (more slots than the caller's guard counted)
+          const std::string ns2 = let("unsigned_char", "(load unsigned_char " + let(P, "(offset " + self + " " + num(kObjNslot) + ")") + ")");
+          to_bail(let("bool", "(le.u unsigned_char (const unsigned_char " + num(need) + ") " + ns2 + ")"));
+        }
       }
     }
   }
@@ -4639,6 +4652,7 @@ std::string fe_inline(Ctx &c, int m, const std::string &ret, const std::string &
     fi.self = sw;
     fi.cref = c.ivar_cref;
     fi.need = c.ivar_need;
+    fi.recv_self = g_fe_self_site && c.fe_recv_self;
     if (!c.fe_gate.empty() && c.fe_inlines < kFeGateBits) {
       fi.gate = c.fe_gate, fi.gate_ok = c.fe_gate_ok, fi.gate_cell = c.fe_gate_cell;
       fi.bit = c.fe_inlines;

@@ -6112,6 +6112,9 @@ and integer fast paths:
   since its last success rests: the cell's fifth word jumps, the lowered code counts it down a lookup and makes no
   call, and the site tries again after 1024 lookups (`attr_site_rest.rb`; optcarrot's `CPU#run` has such a site, which
   cost 45 instructions a call).
+- FE_SELF_SITE (`--no-fe-self-site`): a method's fast code in place at a call on self (FE_INLINE) tests neither the class
+  nor the slot count of its receiver where the body's IVAR_DIRECT guard has tested that object; the body's guard counts the
+  slots of those callees too. A receiver given by any other form keeps the tests. `fe_self_site.rb`.
 - ENTER_INLINE: in the word layouts a method with only required parameters (and a frame of at most 64 values) binds its
   common call in its prologue (`root_frame`): the count and keyword flag tested, self and the arguments copied, and
   every other register made nil with one store of nil's word (4, not the zero word, which is false:

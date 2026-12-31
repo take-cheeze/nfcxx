@@ -1729,6 +1729,18 @@ if [ "$VALUE" = 8 ] && [ "$TARGET" = host ] && { [ -z "${MRBBC_LOWER_ONLY:-}" ] 
     fail=1
   fi
 fi
+# FE_SELF_SITE: fe_self_site.rb's fast code in place at a call on self reads no class's family number (a load at 68 of
+# the class) where the body's guard has tested the object; --no-fe-self-site has the tests at every site.
+if [ "$VALUE" = 8 ] && [ "$TARGET" = host ] && { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ fe_self_site == $MRBBC_LOWER_ONLY ]]; }; then
+  mrbc -o "$work/fess.rite" "$dir/fe_self_site.rb" > /dev/null 2>&1
+  fess() { "$work/lower" --value="$VALUE" --sym-names ${2:-} "$work/$3.rite" 2> /dev/null | grep -c "$1"; }
+  fam_on=$(fess '(ptr int) (offset %[0-9]* 68))' "" fess)
+  fam_off=$(fess '(ptr int) (offset %[0-9]* 68))' --no-fe-self-site fess)
+  if [ "$fam_on" -lt 1 ] || [ $((fam_off - fam_on)) -lt 4 ]; then
+    echo "FAIL fe_self_site: $fam_on reads of a class's family number in fe_self_site, $fam_off with --no-fe-self-site (4 or more above expected)"
+    fail=1
+  fi
+fi
 if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ prune_uncalled == $MRBBC_LOWER_ONLY ]]; then
   kept=$(prune_fns all "$dir/prune_uncalled.rb" "") pruned=$(prune_fns some "$dir/prune_uncalled.rb" --prune-uncalled)
   strict=$(prune_fns strict "$dir/rterr/prune_uncalled_computed.rb" --prune-uncalled=strict)

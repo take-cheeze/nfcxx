@@ -1,0 +1,1 @@
+- mrbbc: a method's fast code in place at a call on `self` no longer tests the receiver again (`FE_SELF_SITE`).

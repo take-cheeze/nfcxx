@@ -1145,6 +1145,8 @@ struct Ctx {
   std::string ivar_ok, ivar_cref;
   std::string ivar_obj;  // the guard's object, or the runtime's poison object (ivar_direct_guard); empty: sites test ivar_ok
   int fe_inlines = 0;  // the call sites that have a method's fast code as their own (fe_inline)
+  // FE_SELF_SITE: the call being lowered has the function's own self, R(0), as its receiver (the plain call on self)
+  bool fe_recv_self = false;
   // FE_GATE: the budgets of the function's first call sites with fast code as one word, a bit a site, read once at the
   // function's entry (fe_gate; fe_gate_ok: every bit set where the guard ivar_ok failed), and its cell
   std::string fe_gate, fe_gate_ok, fe_gate_cell;
@@ -1419,6 +1421,7 @@ bool g_enter_inline = true;
 // SEND_IC_INLINE (emit_find_ic): a send site takes its inline cache's hit in place
 bool g_send_ic_inline = true;
 bool g_attr_site = true;  // ATTR_SITE (LowerOptions::no_attr_site)
+bool g_fe_self_site = true;  // FE_SELF_SITE (LowerOptions::no_fe_self_site)
 // CALL_INLINE (emit_inline_call; bc2cpp's tools/bc2cpp/codegen_call_inline.rb): a direct-bound call of a straight-line
 // callee is lowered as its body, in the caller's frame
 bool g_inline_calls = true;
@@ -7222,6 +7225,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_enter_inline = !options.no_enter_inline;
   g_send_ic_inline = !options.no_send_ic_inline;
   g_attr_site = !options.no_attr_site;
+  g_fe_self_site = !options.no_fe_self_site;
   g_inline_calls = !options.no_inline_calls;
   g_jump_thread = options.jump_thread;
   g_cmp_direct = options.cmp_direct && !g_compact;
@@ -8551,6 +8555,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_enter_inline = !options.no_enter_inline;
   g_send_ic_inline = !options.no_send_ic_inline;
   g_attr_site = !options.no_attr_site;
+  g_fe_self_site = !options.no_fe_self_site;
   g_inline_calls = !options.no_inline_calls;
   g_jump_thread = options.jump_thread;
   g_cmp_direct = options.cmp_direct && !g_compact;
