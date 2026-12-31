@@ -2892,45 +2892,52 @@ private partial def emitCases (calls : Name → Option (Nat × Nat)) (c : Cases)
 
 end
 
+/-- A type the compiler knows nothing of: `lcErased` (a type argument, and until Lean 4.22 also a value of a type
+that is a variable) or `lcAny` (such a value since). -/
+private def isOpaqueType : Expr → Bool
+  | .const ``lcErased _ | .const ``lcAny _ => true
+  | _ => false
+
 private def isStateMProd (e : Expr) : Bool :=
   match e with
-  | .app (.app (.const ``Prod _) (.const ``lcErased _)) _ => true
+  | .app (.app (.const ``Prod _) a) _ => isOpaqueType a
   | _ => false
 
 /-- True when `t` is the LCNF-unboxed type of `Pure.pure` for `StateM σ`
-(`lcErased → lcErased → σ → Prod lcErased σ`). -/
+(`lcErased → lcAny → σ → Prod lcAny σ`). -/
 private def isStateMPureType : Expr → Bool
   | .forallE _ (.const ``lcErased _)
-      (.forallE _ (.const ``lcErased _)
-        (.forallE _ _ ret _) _) _ => isStateMProd ret
+      (.forallE _ a
+        (.forallE _ _ ret _) _) _ => isOpaqueType a && isStateMProd ret
   | _ => false
 
 /-- True when `t` is the LCNF-unboxed type of `Bind.bind` for `StateM σ`
-(`lcErased → lcErased → (σ → Prod lcErased σ) → (lcErased → σ → Prod lcErased σ) → σ → Prod lcErased σ`). -/
+(`lcErased → lcErased → (σ → Prod lcAny σ) → (lcAny → σ → Prod lcAny σ) → σ → Prod lcAny σ`). -/
 private def isStateMBindType : Expr → Bool
   | .forallE _ (.const ``lcErased _)
       (.forallE _ (.const ``lcErased _)
         (.forallE _ (.forallE _ _ maRet _)
-          (.forallE _ (.forallE _ (.const ``lcErased _) (.forallE _ _ contRet _) _)
+          (.forallE _ (.forallE _ a (.forallE _ _ contRet _) _)
             (.forallE _ _ ret _) _) _) _) _ =>
-      isStateMProd maRet && isStateMProd contRet && isStateMProd ret
+      isOpaqueType a && isStateMProd maRet && isStateMProd contRet && isStateMProd ret
   | _ => false
 
 /-- True when `t` is the type `Bind.bind` of `Except ε` has once a function is lifted out of a `do` block and its
-monad arrives as parameters: `lcErased → lcErased → Except ε lcErased → (lcErased → Except ε lcErased) → Except ε lcErased`.
+monad arrives as parameters: `lcErased → lcErased → Except ε lcAny → (lcAny → Except ε lcAny) → Except ε lcAny`.
 In the function it was lifted from, the bind was a constant and is lowered directly (`exceptBinds`); here only the
 type says what the parameter is. -/
 private def isExceptBindType : Expr → Bool
   | .forallE _ (.const ``lcErased _)
       (.forallE _ (.const ``lcErased _)
         (.forallE _ ma
-          (.forallE _ (.forallE _ (.const ``lcErased _) contRet _) ret _) _) _) _ =>
+          (.forallE _ (.forallE _ a contRet _) ret _) _) _) _ =>
+      isOpaqueType a &&
       ma.getAppFn.isConstOf ``Except && contRet.getAppFn.isConstOf ``Except && ret.getAppFn.isConstOf ``Except
   | _ => false
 
-/-- The same for `Pure.pure` of `Except ε`: `lcErased → lcErased → Except ε lcErased`. -/
+/-- The same for `Pure.pure` of `Except ε`: `lcErased → lcAny → Except ε lcAny`. -/
 private def isExceptPureType : Expr → Bool
-  | .forallE _ (.const ``lcErased _) (.forallE _ (.const ``lcErased _) ret _) _ => ret.getAppFn.isConstOf ``Except
+  | .forallE _ (.const ``lcErased _) (.forallE _ a ret _) _ => isOpaqueType a && ret.getAppFn.isConstOf ``Except
   | _ => false
 
 /-- Is a parameter of this type a `StateT`/`StateM` dictionary that `emitFun` tracks, and so never reads? -/
@@ -3335,6 +3342,8 @@ private def aliasOf : Name → Option Name
   -- The one field of `instBEqOfDecidableEq inst`, as the library's instances come with it inlined (the `BEq String`
   -- inside `String.instLinearOrderPackage`): `fun a b => decide (a = b)` over `inst`, which is the dictionary.
   | `instBEqOfDecidableEq._redArg._lam_0 => some ``instBEqOfDecidableEq
+  -- `String.toList` as the library compiles it (`@[csimp]`): an iterator over the characters, read as the list
+  | ``String.toListImpl => some ``String.toList
   | _ => none
 
 /-- A `cases` on a `Bool` with its two arms named, `false` first. The compiler gives them in either order, and one of

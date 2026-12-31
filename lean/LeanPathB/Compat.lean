@@ -114,6 +114,8 @@ def compileMono (names : Array Name) (keepInst : Bool := false) : CoreM (Array D
     IO.eprintln s!"-- batch {names}{if keepInst then " (instances kept)" else ""}"
     for d in out do
       IO.eprintln s!"{← LCNF.ppDecl' d .mono}"
+      if (← IO.getEnv "LEAN_PATHB_PP") == some "types" then
+        IO.eprintln s!"-- params of {d.name}: {d.params.map fun p => toString p.type}"
   return out
 
 end LeanPathB
