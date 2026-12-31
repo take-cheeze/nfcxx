@@ -6948,6 +6948,127 @@ bool attr_value_dead(const mrb::Irep *root, const mrb::Irep &irep, const std::ve
 }
 
 // The method bodies --prune-uncalled leaves out (PRUNE_UNCALLED), or none, with the reason on stderr, when that is unsound.
+// CORE_REDEF (LowerOptions::refuse_core_redef, --refuse-core-redef; off by default): the closed world refuses a program that
+// defines again a method the core already has. The redefinitions seen, as "Class#name":
+//   - a `def` (or a define_method of a literal name, static_dm_body) directly in the body of a reopened core class or module, of a
+//     name that class answers in CRuby: the classes of mrbbc_core_shapes.inc (their public methods and initialize, the inherited
+//     ones of Comparable and Enumerable included), the exception classes of the core (Exception's methods), Numeric, Comparable
+//     and Enumerable (their own), and Object, Kernel and BasicObject (mrbbc_object_names.inc: every object's methods, the private
+//     functions of Kernel included);
+//   - an `alias` or an alias_method of two literal names there whose new name is such a method;
+//   - an attr_reader, attr_writer or attr_accessor of literal names there that makes such a method.
+// A `def` or an `alias` of the main program is not one, though it is a method of Object: it reopens nothing, and the names of
+// Kernel's functions (test, load, select, open, format) are ordinary names of a program's own methods.
+// The scope is the class body's own (Shared::lexical is exactly the core name): `module M; class Array` is M::Array, another
+// class, and a subclass (`class Stack < Array`) overrides, which is no redefinition. A name the class does not answer
+// (Array#second) is a new method. The runtime's own Ruby sources (the closed world prelude and the others next to mrbrt.c) are
+// the core, written in Ruby: a body whose file the DBG table places under tests/mrbbc/runtime/ is not looked at.
+// Not seen (left to the rules that were there: core_methods_changed, iter_core_overridden, the receiver tests): a singleton
+// method of a core class (def self.name, class << self), define_method, alias_method and attr_* of a computed name, attr, a mixin into a
+// core class (include, prepend, extend, refine), class_eval and instance_eval blocks, remove_method and undef.
+const std::set<std::string> *core_redef_names(const std::string &scope) {
+  static const std::map<std::string, std::set<std::string>> table = [] {
+    std::map<std::string, std::set<std::string>> all;
+    for (const auto &cls : core_shapes) {
+      for (const char *const *p = cls.shapes; *p != nullptr; p += 2) all[cls.cls].insert(p[0]);
+    }
+    // (ruby --disable-gems -e 'p Comparable.instance_methods(false), Enumerable.instance_methods(false),
+    //  Numeric.public_instance_methods - Object.public_instance_methods', CRuby 4.0)
+    all["Comparable"] = {"<", "<=", "==", ">", ">=", "between?", "clamp"};
+    all["Enumerable"] = {
+        "all?", "any?", "chain", "chunk", "chunk_while", "collect", "collect_concat", "compact", "count", "cycle",
+        "detect", "drop", "drop_while", "each_cons", "each_entry", "each_slice", "each_with_index", "each_with_object", "entries",
+        "filter", "filter_map", "find", "find_all", "find_index", "first", "flat_map", "grep", "grep_v", "group_by", "include?",
+        "inject", "lazy", "map", "max", "max_by", "member?", "min", "min_by", "minmax", "minmax_by",
+        "none?", "one?", "partition", "reduce", "reject", "reverse_each", "select", "slice_after", "slice_before", "slice_when",
+        "sort", "sort_by", "sum", "take", "take_while", "tally", "to_a", "to_h", "to_set", "uniq", "zip"};
+    all["Numeric"] = {
+        "%", "+@", "-@", "<", "<=", ">", ">=", "abs", "abs2", "angle",
+        "arg", "between?", "ceil", "clamp", "coerce", "conj", "conjugate", "denominator", "div", "divmod",
+        "fdiv", "finite?", "floor", "i", "imag", "imaginary", "infinite?", "integer?", "magnitude", "modulo",
+        "negative?", "nonzero?", "numerator", "phase", "polar", "positive?", "quo", "real", "real?", "rect",
+        "rectangular", "remainder", "round", "step", "to_c", "to_int", "truncate", "zero?"};
+    for (const char *e : {"ScriptError", "LoadError", "NotImplementedError", "SyntaxError", "StandardError", "ArgumentError",
+                          "EncodingError", "FiberError", "IOError", "EOFError", "IndexError", "LocalJumpError", "RangeError",
+                          "FloatDomainError", "RegexpError", "RuntimeError", "ThreadError", "TypeError", "ZeroDivisionError",
+                          "NoMemoryError", "SecurityError", "SignalException", "Interrupt", "SystemStackError"})
+      all[e] = all["Exception"];
+    return all;
+  }();
+  const auto it = table.find(scope);
+  return it == table.end() ? nullptr : &it->second;
+}
+bool core_redef_name(const std::string &scope, const std::string &name) {
+  if (scope == "Object" || scope == "Kernel" || scope == "BasicObject") return mruby_object_method_name(name);
+  const std::set<std::string> *names = core_redef_names(scope);
+  return names != nullptr && names->count(name) != 0;
+}
+// the file of a body by the DBG table ("" without one)
+std::string body_file(const Shared &sh, const mrb::Irep &irep) {
+  if (!irep.has_dbg || irep.dbg_files.empty() || sh.dbg_filenames == nullptr) return std::string();
+  const std::uint16_t idx = irep.dbg_files.front().name_idx;
+  return idx < sh.dbg_filenames->size() ? (*sh.dbg_filenames)[idx] : std::string();
+}
+// The redefinitions of the program, each once, in the order of the bodies.
+std::vector<std::string> core_redefinitions(const Shared &sh) {
+  std::vector<std::string> found;
+  std::set<std::string> seen;
+  auto runtime_source = [&](const mrb::Irep &irep) { return body_file(sh, irep).find("tests/mrbbc/runtime/") != std::string::npos; };
+  auto note = [&](const mrb::Irep &at, const std::string &scope, const std::string &name) {
+    if (!core_redef_name(scope, name) || runtime_source(at)) return;
+    const std::string what = scope + "#" + name;
+    if (seen.insert(what).second) found.push_back(what);
+  };
+  auto scope_of = [&](const mrb::Irep *b) {
+    const auto lx = sh.lexical.find(b);
+    return lx == sh.lexical.end() ? std::string() : lx->second;
+  };
+  // (in the order of the method numbers: the order of the program)
+  for (const mrb::Irep *body : sh.methods) {
+    if (body == nullptr) continue;
+    const auto mn = sh.method_names.find(body);
+    if (mn == sh.method_names.end() || sh.singleton_bodies.count(body) != 0) continue;
+    if (sh.instance_defs.count(body) == 0) continue;
+    const std::string scope = scope_of(body);
+    if (!scope.empty()) note(*body, scope, mn->second);
+  }
+  auto body_calls = [&](const mrb::Irep &irep, const std::string &scope) {
+    const std::vector<mrb::Insn> &insns = decode_lowered(irep);
+    for (std::size_t i = 0; i < insns.size(); ++i) {
+      const mrb::Insn &in = insns[i];
+      std::string fresh, old;
+      if (in.op == mrb::OP_ALIAS && in.args.size() >= 2) note(irep, scope, sym_at(irep, in.args[0], in.pc));
+      else if (in.op == mrb::OP_SSEND && in.args.size() >= 3 && in.args[2] == 2 && sh.defined.count("alias_method") == 0 &&
+               alias_method_names(irep, insns, i, fresh, old))
+        note(irep, scope, fresh);
+      else if (in.op == mrb::OP_SSEND) {
+        const std::string call = attr_call_name(irep, insns, i);
+        if (call.empty() || sh.defined.count(call) != 0) continue;
+        for (const std::string &attr : attr_names(irep, insns, i)) {
+          if (call != "attr_writer") note(irep, scope, attr);
+          if (call != "attr_reader") note(irep, scope, attr + "=");
+        }
+      }
+    }
+  };
+  for (const mrb::Irep *k : sh.classes) {
+    if (k == nullptr || sh.sclass_bodies.count(k) != 0 || sh.sclass_self.count(k) != 0) continue;
+    const std::string scope = scope_of(k);
+    if (!scope.empty()) body_calls(*k, scope);
+  }
+  return found;
+}
+void core_redef_refuse(const Shared &sh) {
+  const std::vector<std::string> found = core_redefinitions(sh);
+  if (found.empty()) return;
+  std::string list;
+  for (std::size_t i = 0; i < found.size() && i < 8; ++i) list += (i == 0 ? "" : ", ") + found[i];
+  if (found.size() > 8) list += " and " + std::to_string(found.size() - 8) + " more";
+  throw Refused("refused: the closed world refuses the redefinition of a core method: " + list +
+                " (the core already has " + (found.size() == 1 ? "it" : "them") +
+                "; the refusal is --refuse-core-redef's)");
+}
+
 std::set<const mrb::Irep *> prune_uncalled_bodies(const mrb::Module &module, const LowerOptions &options) {
   prune::Scan scan;
   scan.root = &module.root();
@@ -7275,6 +7396,13 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   collect(sh, module.root(), Kind::Main, true, true, nullptr);
   populate_block_ireps(sh);
   after_collect(sh);
+  if (!g_module_mode && options.refuse_core_redef) {  // CORE_REDEF
+    try {
+      core_redef_refuse(sh);
+    } catch (const Refused &r) {
+      refuse_or_record("mrb_irep_0", "", r.what());
+    }
+  }
   core_super_aliases(sh);
   collect_define_methods(sh);
   prune_singleton_pairs(sh);
@@ -8594,6 +8722,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   collect(sh, root, Kind::Main, true, true, nullptr);
   populate_block_ireps(sh);
   after_collect(sh);
+  if (!g_module_mode && options.refuse_core_redef) core_redef_refuse(sh);  // CORE_REDEF
   core_super_aliases(sh);
   collect_define_methods(sh);
   prune_singleton_pairs(sh);

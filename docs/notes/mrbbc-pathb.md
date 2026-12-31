@@ -7532,6 +7532,90 @@ warm-up round, no constant is touched and the pages are unchanged; frozen at the
 required at first use (`Scheduler`, `http_accept_language` and more, about 150 constant events in the first round). A server has to
 warm up every path before it freezes, and a path it missed raises.
 
+## Refusing a redefined core method (`CORE_REDEF`, `--refuse-core-redef`; off by default)
+
+The closed world's rule that a program does not define a core method again, as a refusal at build time. With
+`--refuse-core-redef` (`BC2CPP_MRBBC_REFUSE_CORE_REDEF=1` through bc2cpp's backend) the lowering exits 3 with
+
+    refused: the closed world refuses the redefinition of a core method: Array#[] (the core already has it; the refusal is --refuse-core-redef's)
+
+naming every redefinition once, in the program's order (eight at most, then a count). `--module` never refuses: a module of
+the open world is not the whole program.
+
+**What is a redefinition** (`core_redefinitions`, mrb_lower.cpp): in the body of a class or module whose lexical scope is
+exactly a core name,
+
+- a `def`, or a `define_method` of a literal name with a literal block (`static_dm_body`),
+- an `alias`, or an `alias_method` of two literal names, by its new name,
+- an `attr_reader`, `attr_writer` or `attr_accessor` of literal names, by the methods it makes,
+
+of a name that class has in CRuby 4.0. The names are per class: the tables of `mrbbc_core_shapes.inc` (the public methods and
+`initialize` of Symbol, Integer, Float, Rational, Complex, Range, Regexp, MatchData, Set, Struct, Enumerator,
+Enumerator::Lazy, Random, Encoding, Fiber, Thread::Mutex, Thread::Queue, NilClass, TrueClass, FalseClass, Exception and
+eight of its subclasses, IO, File, File::Stat, Dir, Time, Proc, Method, UnboundMethod, Array, Hash, String, Module and Class,
+with what they inherit from Comparable and Enumerable); Exception's for the other exception classes of the core
+(StandardError, RuntimeError, ArgumentError and the like); their own methods for Numeric, Comparable and Enumerable; and
+`mrbbc_object_names.inc` for Object, Kernel and BasicObject (every object's methods, Kernel's private functions and
+`method_missing` included).
+
+**What is not one**, and is lowered with the switch (`lower/core_redef_new.rb`):
+
+- a method of a name the class does not have (`Array#second`, `Enumerable#index_with`), and an alias to a new name;
+- a subclass's method (`class Stack < Array; def first`): an override;
+- a class of a core name inside the program's own module (`module Own; class Array`): another class;
+- a `def` or an `alias` of the main program. It is a method of Object, but it reopens nothing, and Kernel's functions have the
+  names a program gives its own methods (`test`, `load`, `select`, `open`, `format`). Eight programs of the suite have one
+  (`def ==`, `def to_s`, `def itself`, `def fork`, `def load`, `def test`, `def Array`).
+
+**Not seen** (left to the rules that were there): a singleton method of a core class (`def self.name`, `class << self`),
+`define_method`, `alias_method` and `attr_*` of a computed name (and `attr`), `define_method` or `alias_method` sent to a constant (`String.define_method(...)`), a mixin into a
+core class (`include`, `prepend`, `extend`, `refine`), `class_eval` and `instance_eval` blocks, `remove_method` and `undef`.
+
+**The runtime's own Ruby is the core.** `closed_world_prelude.rb` defines 314 of these names (it is where the closed world
+has `Enumerable#to_a`, `Array#assoc`, `Hash#store`), and `json_prelude.rb`, `ractor_prelude.rb`, `closed_world_pathname.rb`
+and `closed_world_bundler.rb` sit next to it. A body whose file the RITE's DBG table places under `tests/mrbbc/runtime/` is not
+looked at; bc2cpp's builds carry that table. A build without it that compiles the prelude would be refused for the prelude's
+own methods.
+
+**Why it is off by default.** Measured on this tree with a temporary listing of every redefinition:
+
+- `tests/mrbbc/lower`: 64 of the 1633 programs that are not
+  this rule's own tests redefine a core method (63 value programs and `err/sym_to_proc_own.rb`), each to
+  show that a guard keeps the program's method the one that runs (`*_own`, `*_redef*`, `ary_include_*`, `case_literal_*`,
+  `const_rom_strings_core_*`, `word_*`, `vec_loops_*own`, `elem_facts_open_array`, `reopen_ary_index_call`,
+  `iter_reverse_each_redef`, `ver_kernel_redef` and the like), and about forty of the programs `run.sh` writes for its IR
+  checks do the same.
+- Outside the suite, 13 programs: `tests/mrbbc/prelude/` (`core_operator_overrides`, `enumerable_reopened`, `iter_guards`,
+  `own_core_names`, `require_alias`, `self_alias`, `site_answers`, `time_plus_alias_chain`), `tests/mrbbc/discourse/`
+  (`batch3_fixtures`: a `Hash#except` behind `unless {}.respond_to?(:except)`; `batch6_fixtures`: an Enumerable stand-in;
+  `support`: `Array#to_set`), `tests/mrbbc/autoload/main.rb` and `tests/mrbbc/gem_layers/app.rb`.
+- Those prelude programs are the shapes of real gems: Zeitwerk and Bootsnap wrap `Kernel#require`
+  (`alias_method :original_require, :require; def require`), and Active Support keeps `Time#+` under another name and defines
+  it again. So the Discourse world, and any program that loads Zeitwerk or Active Support, is refused with the switch; no
+  definition of the closed world's own can be dropped to change that. (The Discourse world was not built for this count.)
+- optcarrot's native bundle and DOOM Ruby's define no core method again (the VM bundle's shims, `Integer#[]`,
+  `Hash#compare_by_identity` and `String#sum`, are not in the native one), and neither do the scripts this repository
+  compiles with mrbbc.
+
+Turning it on by default takes the switch's opposite (`--allow-core-redef`) in the `NAME.flags` of those 64 programs and in
+the checks of `run.sh` that write such programs, the same for the 13 outside, and the Discourse world built with it.
+
+**Guards the refusal makes unreachable** (follow-up; none is removed). With the switch on and outside module mode, a `def`
+or `alias` in a reopened core class cannot be what these test for; with the switch off, and in a module, all of them are
+needed as before. Their other arms stay needed either way (a def of the main program, a mixin, a singleton or a subclass's
+method, a computed `define_method`, a native method):
+
+- `iter_core_overridden`'s scan of the scopes Array, Hash, Range, Integer, Numeric, Object, BasicObject, Kernel, Comparable
+  and Enumerable, and the `MRBBC_IT_GUARD` sites it leaves for a name the program defines there;
+- `core_methods_changed`'s "method of a builtin's name defined in a value class" (CONST_ROM's kept Strings);
+- `ary_index_plain` under `--shared-dispatch`, and the call a reopened `Array#[]` gets for an index that is no Integer;
+- the own-method tests of the literal rules: CASE_LIT and CASE_GUARD (`===`, `==`), ARY_INCLUDE, the array operands and
+  appends, the character compares, locals and sets, the join and argument-use rules, the appends over jumps, the range
+  index, the pieces, OWN_SUM (`sh.defined` of `include?`, `==`, `[]`, `+`, `<<`, `join`, `split`, `chr` and the others);
+- the word loads and stores (`unpack1`, `unpack`, `byteslice`, `bytesplice`, `pack`, `setbyte`), the Float conversions,
+  VER_KERNEL's and VEC_LOOPS' operators, FAST_ENTRY's open operators, the `to_s` of core values in interpolation, and the
+  self facts of methods of reopened core classes.
+
 ## A faster runtime: profile-guided build and huge pages for the code
 
 Both are off by default, and neither changes what a program does.

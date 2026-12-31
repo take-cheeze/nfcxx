@@ -220,6 +220,10 @@ struct LowerOptions {
   bool no_attr_self_site = false;
   // ATTR_SITE off (--no-attr-site): a send of no argument whose name the program has a reader for always looks the method up
   bool no_attr_site = false;
+  // CORE_REDEF (--refuse-core-redef; off by default): a program that defines again a method the core already has (a def or an
+  // alias of a core method's name in the body of a reopened core class or module) is refused instead of lowered. Module mode
+  // never refuses it (the modules of an open world are not the whole program).
+  bool refuse_core_redef = false;
   bool no_def_rom = false;         // DEF_ROM off: a def table's run is made on the heap (mrbbc_def_table_slice)
   // Constant slots (on by default; --no-static-const turns them off): a GETCONST of a constant the program defines at a site
   // the lowering knows reads a slot that the site's CLASS, MODULE or SETCONST writes (mrbbc_getconst_ds), the lookup only while

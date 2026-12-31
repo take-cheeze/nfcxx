@@ -102,7 +102,8 @@ module ScriptWorldMrbbcBuild
     # the build's gems reach the lowering, as they choose the runtime's gem parts the build links (gem_args)
     env.merge!(ENV.slice('BC2CPP_MRBBC_GEMS', 'BC2CPP_MRBBC_WITHOUT_GEMS', 'BC2CPP_MRBBC_UNUSED_GEMS', 'BC2CPP_MRBBC_NO_CONST_FINAL',
                          'BC2CPP_MRBBC_ATTR_LINK', 'BC2CPP_MRBBC_NO_ATTR_LINK', 'BC2CPP_MRBBC_NO_VER_KERNEL', 'BC2CPP_MRBBC_NO_VER_HOIST',
-                         'BC2CPP_MRBBC_NO_ITER_RANGE_STEP'))
+                         'BC2CPP_MRBBC_NO_ITER_RANGE_STEP',
+                         'BC2CPP_MRBBC_REFUSE_CORE_REDEF'))
     env['BC2CPP_MRBBC_NO_CONST_FINAL'] = '1' unless const_final
     env['BC2CPP_MRBBC_CLOSED_NATIVE'] = closed_native if closed_native
     env['BC2CPP_MRBBC_MODULE_NATIVES'] = module_natives if module_natives

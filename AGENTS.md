@@ -14,6 +14,9 @@ that assumption sound.
 - The switches that turn the static paths off are `--no-direct-static-sends`, `--no-recv-guards`,
   `--no-const-rom`, `--no-def-rom`, `--no-inline-calls`, `--no-isa-inline`, `--no-core-consts`, `--no-core-first`, `--no-case-guard`, `--no-top-direct`, `--no-fast-entry`, `--no-const-final`, `--no-um-plain`, `--no-send-guard`, `--no-attr-site` and the static-const flags. Module mode (`--module`)
   turns the closed-world-only rules (CALL_FACTS and the others that depend on the whole program) off.
+- `--refuse-core-redef` (off by default) refuses a program that defines a core class's method again in the class's reopened
+  body (CORE_REDEF in `docs/notes/mrbbc-pathb.md`). Without it such a program is lowered, so a rule that reads a core method
+  still needs its own-method test.
 - A new static rule needs a test that checks both the static path and a program that breaks the assumption
   (see `tests/mrbbc/lower/typed/` and `tests/mrbbc/lower/ivar_static.rb`).
 - The design notes are `docs/notes/mrbbc-pathb.md` and `docs/notes/mrbbc-unported-bc2cpp-rules.md`.

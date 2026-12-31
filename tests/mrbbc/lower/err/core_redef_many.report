@@ -1,0 +1,1 @@
+mrb_irep_0: refused: the closed world refuses the redefinition of a core method: Enumerable#map, Kernel#puts, Object#to_s, Enumerator::Lazy#first, RuntimeError#message (the core already has them; the refusal is --refuse-core-redef's)

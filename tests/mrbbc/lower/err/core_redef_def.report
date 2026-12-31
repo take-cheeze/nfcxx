@@ -1,0 +1,1 @@
+mrb_irep_0: refused: the closed world refuses the redefinition of a core method: Array#[] (the core already has it; the refusal is --refuse-core-redef's)

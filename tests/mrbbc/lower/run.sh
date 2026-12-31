@@ -41,6 +41,7 @@
 # for an uncaught error, its last stderr line after the "file:line: " prefix) instead of the pinned mruby's run: for a program
 # that mruby cannot run or answers differently. WANT.md, next to this script, says why each one has it.
 # NAME.flags next to a program holds more mrbbc_lower options for it (prune_uncalled*: --prune-uncalled; @dir@ is its directory);
+# err/NAME.flags is the same for a refused program (--refuse-core-redef: the refusal is asked for, CORE_REDEF below);
 # MRBBC_LOWER_FLAGS=--prune-uncalled checks that pruning changes no program's result.
 # Exit 77 (skip) when mrbc, the mruby interpreter or QBE is missing.
 set -u
@@ -451,12 +452,17 @@ run_err() {
   base=err_$(basename "$rb" .rb)
   [ -s "$work/$base.rite" ] || mrbc -o "$work/$base.rite" "$rb" > /dev/null 2>&1 ||
     { printf 'FAIL %s: mrbc refused the program\n' "$base" > "$res"; return 0; }
-  "$work/lower" "$work/$base.rite" > "$work/$base.out" 2> "$work/$base.err"; status=$?
+  # (err/NAME.flags: more options, as for a value program: the refusal an option asks for, --refuse-core-redef's)
+  local flags=
+  [ -f "${rb%.rb}.flags" ] && flags=$(cat "${rb%.rb}.flags")
+  # shellcheck disable=SC2086
+  "$work/lower" $flags "$work/$base.rite" > "$work/$base.out" 2> "$work/$base.err"; status=$?
   if [ "$status" -ne 3 ] || ! grep -q '^refused: ' "$work/$base.err" || [ -s "$work/$base.out" ]; then
     printf 'FAIL %s: status %s, stderr [%s]\n' "$base" "$status" "$(head -n 1 "$work/$base.err")" > "$res"
     return 0
   fi
-  "$work/lower" --report-all "$work/$base.rite" > "$work/$base.report" 2> /dev/null; status=$?
+  # shellcheck disable=SC2086
+  "$work/lower" $flags --report-all "$work/$base.rite" > "$work/$base.report" 2> /dev/null; status=$?
   first=$(head -n 1 "$work/$base.report" | sed -E 's/^[^:]*: //')
   if [ "$status" -ne 3 ] || [ "$first" != "$(head -n 1 "$work/$base.err")" ]; then
     printf 'FAIL %s: --report-all status %s, first [%s]\n' "$base" "$status" "$first" > "$res"
@@ -2731,6 +2737,39 @@ RUBY
     :
   else
     echo "FAIL guard_table_proven: expected proven sends in guard-table mode to emit direct calls without guard/nb4"
+    fail=1
+  fi
+fi
+
+# CORE_REDEF (--refuse-core-redef; off by default): a program that defines a core class's method again is then refused, with
+# the class and the method named (err/core_redef_*.rb, whose NAME.flags ask for it). Without the switch it is lowered, and so
+# is a module of the open world (--module), which is not the whole program, with it. A program whose methods on core classes
+# are all of new names is lowered with the switch (lower/core_redef_new.rb), and the same program with one more def, of a
+# core name, is not.
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ core_redef == $MRBBC_LOWER_ONLY ]]; then
+  mrbc -o "$work/core_redef.rite" "$dir/err/core_redef_def.rb" > /dev/null 2>&1
+  { printf 'class Array\n  def first = 0\nend\n'; cat "$dir/core_redef_new.rb"; } > "$work/core_redef_one.rb"
+  mrbc -o "$work/core_redef_one.rite" "$work/core_redef_one.rb" > /dev/null 2>&1
+  mrbc -o "$work/core_redef_new.rite" "$dir/core_redef_new.rb" > /dev/null 2>&1
+  cr_lower() { "$work/lower" --value="$VALUE" --pointer="$POINTER" "$@"; }
+  cr_lower --refuse-core-redef "$work/core_redef.rite" > "$work/core_redef.ir" 2> "$work/core_redef.err"; cr_status=$?
+  cr_lower --refuse-core-redef "$work/core_redef_one.rite" > /dev/null 2> "$work/core_redef_one.err"; cr_one=$?
+  if [ "$cr_status" != 3 ] || [ -s "$work/core_redef.ir" ] ||
+    ! grep -q '^refused: .*redefinition of a core method: Array#\[\] (.*--refuse-core-redef' "$work/core_redef.err" ||
+    grep -q 'Array#second' "$work/core_redef.err" || [ "$cr_one" != 3 ] ||
+    ! grep -q '^refused: .*redefinition of a core method: Array#first (' "$work/core_redef_one.err"; then
+    echo "FAIL core_redef: a redefined Array#[] or Array#first is not refused by name (status $cr_status and $cr_one): $(head -n 1 "$work/core_redef.err")"
+    fail=1
+  fi
+  for flags in "" "--refuse-core-redef --module=100,100"; do
+    # shellcheck disable=SC2086
+    if ! cr_lower $flags "$work/core_redef.rite" > "$work/core_redef.ir" 2> /dev/null || [ ! -s "$work/core_redef.ir" ]; then
+      echo "FAIL core_redef: a program that defines Array#[] again is not lowered (flags: ${flags:-none})"
+      fail=1
+    fi
+  done
+  if ! cr_lower --refuse-core-redef "$work/core_redef_new.rite" > "$work/core_redef.ir" 2> /dev/null || [ ! -s "$work/core_redef.ir" ]; then
+    echo "FAIL core_redef: a program with new methods on core classes is not lowered with --refuse-core-redef"
     fail=1
   fi
 fi
