@@ -2127,20 +2127,30 @@ def r_divrem(op)
     cls = arith_cls(ty, x)
     a = fn.opnd(x[2], cls)
     b = fn.opnd(x[3], cls)
-    c = fn.tmp
-    fn.emit("#{c} =w ceq#{cls} #{b.t}, 0")
-    fn.trap_if(c, :divzero)
     if int_is_signed(ty)
-      lo = int_range(ty)[0]
-      c2 = fn.tmp
-      c3 = fn.tmp
-      c4 = fn.tmp
-      fn.emit("#{c2} =w ceq#{cls} #{a.t}, #{lo}")
-      fn.emit("#{c3} =w ceq#{cls} #{b.t}, -1")
-      fn.emit("#{c4} =w and #{c2}, #{c3}")
-      fn.trap_if(c4, :div_overflow)
+      # One compare on the way through: b + 1 is above 1 (unsigned) exactly when b is neither 0 nor -1, the only two
+      # divisors a signed division checks more for.
+      rare = fn.newlab
+      ok = fn.newlab
+      n = fn.tmp
+      c = fn.tmp
+      fn.emit("#{n} =#{cls} add #{b.t}, 1")
+      fn.emit("#{c} =w cule#{cls} #{n}, 1")
+      fn.jnz(c, rare, ok)
+      fn.label(rare)
+      z = fn.tmp
+      fn.emit("#{z} =w ceq#{cls} #{b.t}, 0")
+      fn.trap_if(z, :divzero)
+      o = fn.tmp
+      fn.emit("#{o} =w ceq#{cls} #{a.t}, #{int_range(ty)[0]}")
+      fn.trap_if(o, :div_overflow) # b is -1 here
+      fn.jmp(ok)
+      fn.label(ok)
       qop = op == "div" ? "div" : "rem"
     else
+      c = fn.tmp
+      fn.emit("#{c} =w ceq#{cls} #{b.t}, 0")
+      fn.trap_if(c, :divzero)
       qop = op == "div" ? "udiv" : "urem"
     end
     t = fn.tmp

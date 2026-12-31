@@ -1,0 +1,7 @@
+(ir-module "t.cpp" (layout (short 2) (int 4) (long 8) (long_long 8) (pointer 8) (float 4) (double 8) (long_double 16)))
+(function "cdiv_long" (ret long) (params (param %0 "a" long) (param %1 "b" long)) (block (let %2 long (cdiv long %0 %1)) (return %2)))
+(function "crem_long" (ret long) (params (param %0 "a" long) (param %1 "b" long)) (block (let %2 long (crem long %0 %1)) (return %2)))
+(function "cdiv_int" (ret int) (params (param %0 "a" int) (param %1 "b" int)) (block (let %2 int (cdiv int %0 %1)) (return %2)))
+(function "crem_int" (ret int) (params (param %0 "a" int) (param %1 "b" int)) (block (let %2 int (crem int %0 %1)) (return %2)))
+(function "cdiv_short" (ret short) (params (param %0 "a" short) (param %1 "b" short)) (block (let %2 short (cdiv short %0 %1)) (return %2)))
+(function "crem_short" (ret short) (params (param %0 "a" short) (param %1 "b" short)) (block (let %2 short (crem short %0 %1)) (return %2)))

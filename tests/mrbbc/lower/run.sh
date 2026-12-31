@@ -1609,6 +1609,19 @@ if [ "$BACKEND" = qbe ] && [ "$VALUE" = 8 ] && [ "$TARGET" = host ] && { [ -z "$
   fi
 fi
 
+# The QBE emitter's cdiv and crem (scripts/pathb-qbe-emit.rb's r_divrem): divrem_guard.ir's functions give C's result for
+# every pair of edge values, and abort for a zero divisor and for the most negative value by -1.
+if [ "$BACKEND" = qbe ] && [ "$VALUE" = 8 ] && [ "$TARGET" = host ] && { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ divrem_guard == $MRBBC_LOWER_ONLY ]]; }; then
+  if qbe_emit "$dir/divrem_guard.ir" > "$work/divrem.ssa" 2> "$work/divrem.err" &&
+    "$CODEGEN" "$work/divrem.ssa" > "$work/divrem.s" 2>> "$work/divrem.err" &&
+    cc -O1 -o "$work/divrem" "$dir/divrem_guard_main.c" "$work/divrem.s" 2>> "$work/divrem.err" && "$work/divrem" > "$work/divrem.out"; then
+    :
+  else
+    echo "FAIL divrem guard: $(head -c 300 "$work/divrem.err" "$work/divrem.out" 2> /dev/null)"
+    fail=1
+  fi
+fi
+
 # FRAME_DEAD: frame_dead.rb's functions say that their frame is their own and where its registers die; --no-frame-dead says
 # neither, and a function with a rescue (a catch table: with_rescue) says neither in any case.
 if [ "$VALUE" = 8 ] && [ "$TARGET" = host ] && { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ frame_dead == $MRBBC_LOWER_ONLY ]]; }; then
