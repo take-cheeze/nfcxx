@@ -2111,7 +2111,7 @@ void std_print(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
    what is bound: the callable's kind, whether it returns, its parameters, and each argument. */
 void avoid_bind(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
   const size_t semi = d.hint.find(';');
-  if (semi == npos || semi < 3 || option_bool(d.check, "PermissiveParameterList", false)) return;
+  if (semi == npos || semi < 3) return;
   const char kind = d.hint[0];
   const bool returns = d.hint[1] == '1';
   const size_t params = std::strtoul(d.hint.c_str() + 2, nullptr, 10);
@@ -2187,6 +2187,9 @@ void avoid_bind(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
   std::string lambda = "[";
   for (size_t k = 0; k < captures.size(); ++k) lambda += (k ? ", " : "") + captures[k];
   lambda += "]";
+  /* PermissiveParameterList takes, and drops, whatever else is passed. */
+  const bool permissive = option_bool(d.check, "PermissiveParameterList", false);
+  if (permissive) placeholders.push_back("auto && ...");
   if (!placeholders.empty()) {
     lambda += "(";
     for (size_t k = 0; k < placeholders.size(); ++k) {

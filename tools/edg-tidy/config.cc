@@ -886,6 +886,7 @@ const std::vector<KnownOption> &known_options() {
       {"modernize-make-shared", "IncludeStyle", "llvm"},
       {"boost-use-ranges", "IncludeStyle", "llvm"},
       {"readability-use-std-min-max", "IncludeStyle", "llvm"},
+      {"modernize-avoid-bind", "PermissiveParameterList", "false"},
       {"modernize-use-std-numbers", "IncludeStyle", "llvm"},
       {"modernize-replace-auto-ptr", "IncludeStyle", "llvm"},
       {"modernize-replace-random-shuffle", "IncludeStyle", "llvm"},

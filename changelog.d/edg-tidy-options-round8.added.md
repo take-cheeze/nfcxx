@@ -13,3 +13,4 @@
 - `--fix` edits for `modernize-use-std-numbers`, with its `IncludeStyle`.
 - `cppcoreguidelines-pro-type-member-init` honours `UseAssignment` and now fixes the members a
   constructor leaves out.
+- `modernize-avoid-bind` honours `PermissiveParameterList`.

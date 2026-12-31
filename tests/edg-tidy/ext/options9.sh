@@ -176,6 +176,14 @@ void h() { Y y; int z; }
 struct Z { int a; bool b; virtual void v(); };
 void i() { Z z; }
 XEOF
+cat > "$TMP/options9/src/bind.cc" <<'XEOF'
+#include <functional>
+int g(int a,int b);
+void k(){
+  auto d = std::bind(g, std::placeholders::_1, std::placeholders::_2);
+  auto e = std::bind(g, std::placeholders::_2, std::placeholders::_1);
+}
+XEOF
 options9_case "startswith" abseil-string-find-startswith find.cc c++17 "" "" "1" <<'XEOF'
 find.cc:10:7: warning: use absl::StartsWith instead of find() == 0
 find.cc:11:7: warning: use !absl::StartsWith instead of find() != 0
@@ -646,4 +654,15 @@ struct Y { int a; double b; };
 void h() { Y y{}; int z; }
 struct Z { int a = 0; bool b = false; virtual void v(); };
 void i() { Z z; }
+XEOF
+options9_case "bind permissive" modernize-avoid-bind bind.cc c++17 "modernize-avoid-bind.PermissiveParameterList: true" "" "1" <<'XEOF'
+bind.cc:4:12: warning: prefer a lambda to std::bind
+bind.cc:5:12: warning: prefer a lambda to std::bind
+--- fixed
+#include <functional>
+int g(int a,int b);
+void k(){
+  auto d = [](auto && PH1, auto && PH2, auto && ...) { return g(std::forward<decltype(PH1)>(PH1), std::forward<decltype(PH2)>(PH2)); };
+  auto e = [](auto && PH1, auto && PH2, auto && ...) { return g(std::forward<decltype(PH2)>(PH2), std::forward<decltype(PH1)>(PH1)); };
+}
 XEOF
