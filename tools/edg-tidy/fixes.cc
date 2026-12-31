@@ -1221,7 +1221,9 @@ void isolate_declaration(const Source &s, size_t i, const Diagnostic &d, Fixes &
     if (w == "(" || w == "[" || w == "{") ++depth;
     else if (w == ")" || w == "]" || w == "}") --depth;
     else if (depth == 0 && w == ";") break;
-    else if (depth == 0 && w == "<" && s.word(e - 1) && s.angle(e) != npos) e = s.angle(e);
+    /* `a.n < v.size()` compares. */
+    else if (depth == 0 && w == "<" && s.word(e - 1) && !(e >= 2 && (s.is(e - 2, ".") || s.is(e - 2, "->"))) &&
+             s.angle(e) != npos) e = s.angle(e);
     else if (depth == 0 && w == ",") commas.push_back(e);
     else if (depth == 0 && first == npos && e > i &&
              (w == "=" || w == "," )) first = e;
@@ -1257,11 +1259,26 @@ void isolate_declaration(const Source &s, size_t i, const Diagnostic &d, Fixes &
 void qualified_auto(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
   const auto q = quoted(d.message);
   if (q.size() < 2) return;
+  /* A structured binding has no one name to stop at. */
+  if ((ends(q[1], "&") || ends(q[1], "*")) && starts(q[1], "const ") && s.is(i, "auto")) {
+    out.push_back({s.begin(i), 0, "const "});
+    return;
+  }
   size_t cut = q[1].size();
   while (cut > 0 && (std::isalnum(static_cast<unsigned char>(q[1][cut - 1])) || q[1][cut - 1] == '_')) --cut;
   const size_t at = named(s, i, q[1].substr(cut));
   if (at == npos || at <= i) return;
-  out.push_back({s.begin(i), s.begin(at) - s.begin(i), q[1].substr(0, cut)});
+  /* Where only `const` is new, the `auto &` the code wrote stays. */
+  auto squeezed = [](std::string t) {
+    t.erase(std::remove_if(t.begin(), t.end(), [](char c) { return std::isspace(static_cast<unsigned char>(c)); }), t.end());
+    return t;
+  };
+  const std::string type = q[1].substr(0, cut);
+  if (squeezed("const " + s.buf.text.substr(s.begin(i), s.begin(at) - s.begin(i))) == squeezed(type)) {
+    out.push_back({s.begin(i), 0, "const "});
+    return;
+  }
+  out.push_back({s.begin(i), s.begin(at) - s.begin(i), type});
 }
 
 void use_auto(const Source &s, size_t i, const Diagnostic &, Fixes &out) {
@@ -1310,9 +1327,43 @@ std::string qualified_as_body(const Source &s, size_t open, std::string type) {
   return type;
 }
 
+/* The return type the front end does not deduce, in a generic lambda, where
+   the text shows it: of the lambda at `i` with its body at `open`, `void`, or
+   the written type of the parameter every `return` gives back. */
+std::string returned_as_written(const Source &s, size_t i, size_t open) {
+  const size_t body = s.close(open);
+  if (body == npos) return std::string();
+  std::string name;
+  bool none = false;
+  for (size_t k = open + 1; k < body; ++k) {
+    if (s.is(k, "[") && !s.word(k - 1) && !s.is(k - 1, ")") && !s.is(k - 1, "]")) {
+      /* A lambda in the body returns for itself. */
+      size_t j = k;
+      while (j < body && !s.is(j, "{")) ++j;
+      if (j < body && s.close(j) != npos) k = s.close(j);
+    } else if (s.is(k, "return")) {
+      if (s.is(k + 1, ";")) none = true;
+      else if (s.word(k + 1) && s.is(k + 2, ";") && (name.empty() || name == s.text(k + 1))) name = s.text(k + 1);
+      else return std::string();
+    }
+  }
+  if (name.empty()) return "void";
+  const size_t bracket = s.close(i);
+  if (none || bracket == npos || !s.is(bracket + 1, "(")) return std::string();
+  const size_t c = s.close(bracket + 1);
+  for (size_t k = bracket + 3; c != npos && k <= c; ++k) {
+    if (!s.is(k, name.c_str()) || !(s.is(k + 1, ",") || k + 1 == c)) continue;
+    size_t from = k;
+    while (from > bracket + 2 && !s.is(from - 1, ",")) --from;
+    if (s.is(from, "const")) ++from; /* deduction drops it */
+    if (from >= k || s.is(k - 1, "&") || s.is(k - 1, "*") || s.is(k - 1, "auto")) return std::string();
+    return s.slice(from, k - 1);
+  }
+  return std::string();
+}
+
 /* `[c](p) mutable noexcept -> T`: after the last thing before the body. */
 void lambda_return(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
-  if (d.hint.empty()) return;
   size_t last = s.close(i);
   if (last == npos) return;
   size_t j = last + 1;
@@ -1339,7 +1390,10 @@ void lambda_return(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
     }
   }
   if (!s.is(j, "{")) return; /* a return type, attribute or constraint is written */
-  const std::string type = qualified_as_body(s, j, d.hint);
+  std::string hint = d.hint;
+  if (hint.empty()) hint = returned_as_written(s, i, j);
+  if (hint.empty()) return;
+  const std::string type = qualified_as_body(s, j, hint);
   out.push_back({s.end(last), 0, " -> " + type});
 }
 
@@ -2331,8 +2385,21 @@ void merge_nested_if(const Source &s, size_t i, const Diagnostic &, Fixes &out) 
     return true;
   };
   const size_t first = s.close(i + 1);
-  if (first == npos || !plain(i + 1, first)) return;
-  std::string joined = "(" + s.slice(i + 2, first - 1) + ")";
+  if (first == npos) return;
+  /* `if (T v = x) if (y)` keeps the declaration and tests `v` after it. */
+  std::string declared;
+  if (!plain(i + 1, first)) {
+    int depth = 0;
+    for (size_t k = i + 2; k < first; ++k) {
+      if (s.is(k, "(") || s.is(k, "[") || s.is(k, "{")) ++depth;
+      else if (s.is(k, ")") || s.is(k, "]") || s.is(k, "}")) --depth;
+      else if (depth == 0 && s.is(k, ";")) return;
+      else if (depth == 0 && declared.empty() && s.is(k, "=") && k > i + 3 && s.word(k - 1)) declared = s.text(k - 1);
+    }
+    if (declared.empty()) return;
+  }
+  std::string joined = declared.empty() ? "(" + s.slice(i + 2, first - 1) + ")"
+                                        : s.slice(i + 2, first - 1) + "; " + declared + " && ";
   Fixes removed;
   size_t close = first;
   for (;;) {
@@ -2350,12 +2417,19 @@ void merge_nested_if(const Source &s, size_t i, const Diagnostic &, Fixes &out) 
       removed.push_back({s.begin(brace), 1, ""});
     }
     removed.push_back({s.begin(inner), s.begin(c + 1) - s.begin(inner), ""});
-    joined += " && (" + s.slice(inner + 2, c - 1) + ")";
+    joined += (declared.empty() || close != first ? " && (" : "(") + s.slice(inner + 2, c - 1) + ")";
     close = c;
   }
   if (close == first) return;
   out.push_back({s.begin(i + 2), s.begin(first) - s.begin(i + 2), joined});
   out.insert(out.end(), removed.begin(), removed.end());
+}
+
+/* `using V = ns::V;` -> `using ns::V;` */
+void qualified_alias(const Source &s, size_t i, const Diagnostic &, Fixes &out) {
+  if (!s.is(i + 1, "=")) return;
+  out.push_back({s.begin(i), s.begin(i + 1) - s.begin(i), ""});
+  out.push_back({s.begin(i + 1), s.begin(i + 2) - s.begin(i + 1), ""});
 }
 
 /* `T x{};` for a record, `{}` on the members a constructor leaves out. */
@@ -2734,6 +2808,7 @@ const Rule rules[] = {
     {"readability-use-std-min-max", std_min_max},
     {"performance-inefficient-vector-operation", reserve_vector},
     {"readability-redundant-nested-if", merge_nested_if},
+    {"readability-redundant-qualified-alias", qualified_alias},
     {"cppcoreguidelines-pro-type-member-init", member_init},
     {"readability-static-accessed-through-instance", static_through_instance},
 };
