@@ -23,6 +23,7 @@ Ruby side runs too.
 | `filters/basic.rb` | `vision_ffmpeg.py` | `negate lut lutyuv lutrgb limiter hflip vflip transpose crop convolution null copy pixdesctest realtime cue` |
 | `filters/tables.rb`, `window.rb`, `multi.rb` | `vision_ffmpeg_filters.py`, `vision_filters.py` | `eq boxblur avgblur unsharp median split hstack vstack` |
 | `filters/counts.rb`, `scope.rb`, `measure.rb`, `reports.rb` | `vision_ffmpeg_measure.py`, `_counts.py`, `vision_filters_measure.py`, `_counts.py`, `_scope.py` | measures, counts, scopes and what the measures print (`ruby_parity_measure.rb`) |
+| `filters/denoise.rb`, `freq.rb`, `spatial.rb` | `vision_ffmpeg_denoise.py`, `_freq.py`, `_spatial.py`, their `vision_filters_*` | `hqdn3d bitplanenoise pp7 removelogo nlmeans vaguedenoiser dctdnoiz owdenoise fftdnoiz fftfilt convolve xcorrelate deblock bilateral dblur` (`smartblur sab` wait for scale) |
 | `host.rb` | `vision_host.py` | render and compile (not `load`: nothing runs a kernel from Ruby yet) |
 
 Not ported, and refused by name where a command asks: `scale` and a `format` that converts, sources, float frames,
@@ -55,7 +56,7 @@ Each line can be done by itself, in new files; only the first is needed by other
 | places and several inputs | `pad overlay blend xstack lut2 masked* draw*` ... of the same two files; `pads` of `mergeplanes` | |
 | over time | `vision_ffmpeg_time.py`, `vision_filters_time.py`, `vision_filters_content.py` | |
 | warps | `vision_ffmpeg_warp.py`, `vision_filters_warp.py`, `_geq.py`, `_360.py` | |
-| noise, spectra, spatial | `vision_ffmpeg_denoise.py`, `_freq.py`, `_spatial.py` and their operators | |
+| noise | `smartblur sab` (`blurred` of `vision_swscale.py`) | scale |
 | keys, transitions | `vision_ffmpeg_key.py`, `vision_filters_key.py`, `_xfade.py` | |
 | sources and floats | `vision_ffmpeg_sources.py`, `_moving.py`, `_float.py`; `_source` in `graph.rb`, `host_float.rb` in `host.rb` | |
 | running | `vision_run.py`, `vision_cv.py`, `vision_host.load` (Fiddle), `define`, `probe` | scale |

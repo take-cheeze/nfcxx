@@ -63,6 +63,9 @@ cases = ENV["ONLY"] ? CASES.grep(Regexp.new(ENV["ONLY"])) : CASES
 build = ARGV.include?("--build")
 bad = 0
 Dir.mktmpdir do |dir|
+  logo = (0...32).flat_map { |y| (0...40).map { |x| (y - 16)**2 + (x - 20)**2 < 60 ? 255 : 0 } }
+  File.binwrite("#{dir}/logo.pgm", "P5\n40 32\n255\n".b + logo.pack("C*"))
+  cases = cases.map { |c| c.sub("LOGO", "#{dir}/logo.pgm") }
   File.write("#{dir}/cases.json", JSON.generate(cases))
   out, status = Open3.capture2e({ "PYTHONDONTWRITEBYTECODE" => "1" }, "python3", "-c", PY, ROOT, "#{dir}/cases.json", dir)
   abort "python: #{out}" unless status.success?
