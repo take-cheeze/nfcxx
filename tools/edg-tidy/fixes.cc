@@ -1146,7 +1146,8 @@ void implicit_bool(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
     else if (!open.empty()) out.push_back({s.begin(i), 0, open});
     out.push_back({s.end(e), 0, close});
   } else if (from == "bool" || (q.size() > 2 && q[1] == "bool")) {
-    const size_t e = bool_expression_end(s, i);
+    /* A parenthesized operand is the whole of what is converted. */
+    const size_t e = d.hint == "(" && s.is(i, "(") ? s.close(i) : bool_expression_end(s, i);
     if (e == npos) return;
     /* The type as the code names it, not what it stands for. */
     const size_t arrow = d.message.find(" -> '");

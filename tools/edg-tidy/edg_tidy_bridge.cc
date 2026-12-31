@@ -5216,28 +5216,62 @@ static void tidy_check_routine(a_routine_ptr rout, a_type_ptr owner) {
   }
 }
 
-/* The typedef name that arithmetic of type `t` took from one of its operands:
-   the front end gives the result the canonical type. */
-static a_type_ptr tidy_operand_sugar(an_expr_node_ptr e, a_type_ptr t, int depth) {
+/* Gathers into `found` the `_t` name of the operands of `e` that are of type
+   `t` as written.  False when they do not share one: clang then has no common
+   sugar to keep. */
+static bool tidy_same_arithmetic(a_type_ptr a, a_type_ptr b) {
+  a = skip_typerefs(a), b = skip_typerefs(b);
+  /* `long` has more than one node. */
+  return a == b || (a->kind == tk_integer && b->kind == tk_integer && !a->variant.integer.enum_type &&
+                    !b->variant.integer.enum_type && !a->variant.integer.bool_type && !b->variant.integer.bool_type &&
+                    !a->variant.integer.wchar_t_type && !b->variant.integer.wchar_t_type &&
+                    a->variant.integer.int_kind == b->variant.integer.int_kind);
+}
+
+static bool tidy_shared_sugar(an_expr_node_ptr e, a_type_ptr t, int depth, a_type_ptr *found) {
   e = e != NULL ? tidy_as_written(e) : NULL;
-  if (e == NULL || e->type == NULL || depth > 6 || skip_typerefs(e->type) != skip_typerefs(t)) return NULL;
+  /* A converted operand does not count. */
+  if (e == NULL || e->type == NULL || depth > 6 || !tidy_same_arithmetic(e->type, t)) return true;
   for (a_type_ptr named = e->type; named->kind == tk_typeref; named = named->variant.typeref.type) {
     const char *name = tidy_name(&named->source_corresp);
     const size_t n = name != NULL ? strlen(name) : 0;
-    if (n > 2 && strcmp(name + n - 2, "_t") == 0) return named;
+    if (n > 2 && strcmp(name + n - 2, "_t") == 0) {
+      if (*found != NULL && strcmp(tidy_name(&(*found)->source_corresp), name) != 0) return false;
+      *found = named;
+      return true;
+    }
   }
-  if (e->kind != enk_operation) return NULL;
+  /* A literal with no suffix is an `int`, converted to any other type. */
+  a_line_number line = 0;
+  if (e->kind == enk_constant && e->expr_range.start.seq != 0 && tidy_in_primary(&e->expr_range.start, &line) &&
+      line > 0 && line <= g_line_starts.size()) {
+    size_t i = g_line_starts[line - 1] + g_columns.byte_col(line, (uint32_t)e->expr_range.start.column) - 1;
+    if (i >= g_text.size() || !isdigit((unsigned char)g_text[i])) return false;
+    for (; i < g_text.size() && isalnum((unsigned char)g_text[i]); ++i) {
+      if (strchr("uUlL", g_text[i]) != NULL) return false;
+    }
+    const a_type_ptr base = skip_typerefs(t);
+    return base->kind == tk_integer && base->variant.integer.int_kind != ik_int;
+  }
+  if (e->kind != enk_operation) return false;
   const an_expr_operator_kind k = e->variant.operation.kind;
   an_expr_node_ptr o = e->variant.operation.operands;
+  /* A shift has its left operand's type. */
+  if (k == eok_shiftl || k == eok_shiftr) return tidy_shared_sugar(o, t, depth + 1, found);
   if (k == eok_question && o != NULL) o = o->next;
   else if (k != eok_add && k != eok_subtract && k != eok_multiply && k != eok_divide && k != eok_remainder &&
            k != eok_and && k != eok_or && k != eok_xor && k != eok_parens) {
-    return NULL;
+    return false;
   }
   for (; o != NULL; o = o->next) {
-    if (a_type_ptr found = tidy_operand_sugar(o, t, depth + 1)) return found;
+    if (!tidy_shared_sugar(o, t, depth + 1, found)) return false;
   }
-  return NULL;
+  return true;
+}
+
+static a_type_ptr tidy_operand_sugar(an_expr_node_ptr e, a_type_ptr t, int depth) {
+  a_type_ptr found = NULL;
+  return tidy_shared_sugar(e, t, depth, &found) ? found : NULL;
 }
 
 static an_expr_node_ptr tidy_first_returned(a_statement_ptr s, int depth) {
