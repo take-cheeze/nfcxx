@@ -19005,6 +19005,7 @@ void mrbbc_setidx(const MV *recv, const MV *idx, const MV *v) {
  * CRuby's interpolation (rb_str_buf_append) picks it, the receiver's unless the operand has non-ASCII bytes in another
  * encoding, which an ASCII-only receiver takes and one with non-ASCII bytes of its own refuses */
 static void strcat_bytes(MStr *s, const char *p, long n, unsigned char penc, int ascii) {
+  int self = (p == s->p);
   if (penc != s->enc && !ascii) {
     long k;
     for (k = 0; k < n; k++)
@@ -19016,7 +19017,10 @@ static void strcat_bytes(MStr *s, const char *p, long n, unsigned char penc, int
   }
   s->ascii_len = 0; /* the String changes (str_ascii_only) */
   if (n > LONG_MAX - s->len) mrbbc_raise("ArgumentError", "argument too big");
-  if ((size_t)(s->len + n) >= s->cap) str_reserve(s, (size_t)(s->len + n) + 1); /* (a borrowed String's cap is 0) */
+  if ((size_t)(s->len + n) >= s->cap) {
+    str_reserve(s, (size_t)(s->len + n) + 1); /* (a borrowed String's cap is 0) */
+    if (self) p = s->p;
+  }
   if (n) memcpy(s->p + s->len, p, (size_t)n);
   s->len += n;
   s->p[s->len] = '\0';
@@ -19031,18 +19035,22 @@ static void strcat_bytes(MStr *s, const char *p, long n, unsigned char penc, int
  * of the lowered programs makes one) would get a new String instead. */
 static RT_TLS unsigned long bool_to_s_epoch = 0;
 static RT_TLS int bool_to_s_own = 0;
+static int bool_to_s_refresh(void) __attribute__((noinline));
+static int bool_to_s_refresh(void) {
+  MV fv = bool_value(0), tv = bool_value(1), nv = nil_value();
+  MDef dbuf;
+  bool_to_s_own = core_override(&fv, "to_s", &dbuf) != NULL || core_override(&tv, "to_s", &dbuf) != NULL ||
+                  core_override(&nv, "to_s", &dbuf) != NULL;
+  bool_to_s_epoch = meth_epoch;
+  return bool_to_s_own;
+}
 static inline int bool_to_s_overridden(void) {
-  if (bool_to_s_epoch != meth_epoch) {
-    MV fv = bool_value(0), tv = bool_value(1), nv = nil_value();
-    MDef dbuf;
-    bool_to_s_own = core_override(&fv, "to_s", &dbuf) != NULL || core_override(&tv, "to_s", &dbuf) != NULL ||
-                    core_override(&nv, "to_s", &dbuf) != NULL;
-    bool_to_s_epoch = meth_epoch;
-  }
+  if (__builtin_expect(bool_to_s_epoch != meth_epoch, 0)) return bool_to_s_refresh();
   return bool_to_s_own;
 }
 
-void mrbbc_strcat(MV *dst, const MV *src) {
+static void strcat_slow(MV *dst, const MV *src) __attribute__((noinline));
+static void strcat_slow(MV *dst, const MV *src) {
   unsigned char enc;
   MV roots[3];
   MrbbcGCFrame frame;
@@ -19051,13 +19059,6 @@ void mrbbc_strcat(MV *dst, const MV *src) {
     MStr *s = str_of(dst);
     if (is_str(src)) {
       const MStr *o = str_of(src);
-      if (o->enc == s->enc && (size_t)(s->len + o->len) < s->cap) {
-        s->ascii_len = 0;
-        if (o->len) memcpy(s->p + s->len, o->p, (size_t)o->len);
-        s->len += o->len;
-        s->p[s->len] = '\0';
-        return;
-      }
       strcat_bytes(s, o->p, o->len, o->enc, o->enc == s->enc || (o->len > 0 && !str_is_view(o) && o->ascii_len == o->len));
       return;
     }
@@ -19065,7 +19066,7 @@ void mrbbc_strcat(MV *dst, const MV *src) {
       case MRBBC_INT: {
         char buf[24], *p = int_digits(buf + sizeof buf, int_of(src));
         long n = (long)(buf + sizeof buf - p);
-        if ((size_t)(s->len + n) < s->cap) {
+        if ((size_t)s->len + (size_t)n < s->cap) {
           s->ascii_len = 0;
           memcpy(s->p + s->len, p, (size_t)n);
           s->len += n;
@@ -19084,12 +19085,6 @@ void mrbbc_strcat(MV *dst, const MV *src) {
       case MRBBC_FALSE: {
         MDef dbuf;
         if (!bool_to_s_overridden() || core_override(src, "to_s", &dbuf) == NULL) {
-          if ((size_t)(s->len + 5) < s->cap) {
-            s->ascii_len = 0;
-            memcpy(s->p + s->len, "false", 6);
-            s->len += 5;
-            return;
-          }
           strcat_bytes(s, "false", 5, s->enc, 1);
           return;
         }
@@ -19098,12 +19093,6 @@ void mrbbc_strcat(MV *dst, const MV *src) {
       case MRBBC_TRUE: {
         MDef dbuf;
         if (!bool_to_s_overridden() || core_override(src, "to_s", &dbuf) == NULL) {
-          if ((size_t)(s->len + 4) < s->cap) {
-            s->ascii_len = 0;
-            memcpy(s->p + s->len, "true", 5);
-            s->len += 4;
-            return;
-          }
           strcat_bytes(s, "true", 4, s->enc, 1);
           return;
         }
@@ -19142,6 +19131,69 @@ void mrbbc_strcat(MV *dst, const MV *src) {
     buf_release(&b);
   }
   mrbbc_gc_leave(&frame);
+}
+
+void mrbbc_strcat(MV *dst, const MV *src) {
+  if (__builtin_expect(is_str(dst), 1)) {
+    MStr *s = str_of(dst);
+    if (__builtin_expect(!HDR(s)->frozen, 1)) {
+      if (is_str(src)) {
+        const MStr *o = str_of(src);
+        if (__builtin_expect(o->enc == s->enc, 1)) {
+          long on = o->len;
+          if (__builtin_expect((unsigned long)on - 1 < 16, 1)) {
+            size_t len = (size_t)s->len;
+            size_t un = (size_t)on;
+            if (__builtin_expect(len + un < s->cap, 1)) {
+              char *d = s->p + len;
+              str_copy_tiny(d, o->p, un);
+              d[un] = '\0';
+              s->len = (long)(len + un);
+              s->ascii_len = 0;
+              return;
+            }
+          } else if (on == 0) {
+            return;
+          }
+        }
+      } else if (__builtin_expect(bool_to_s_epoch == meth_epoch && !bool_to_s_own, 1)) {
+#if MRBBC_VALUE != 16
+        MRBBC_WORD w = src->w;
+        if (w == MRBBC_W_FALSE) {
+#else
+        int tag = tag_of(src);
+        if (tag == MRBBC_FALSE) {
+#endif
+          size_t len = (size_t)s->len;
+          if (__builtin_expect(len + 5 < s->cap, 1)) {
+            memcpy(s->p + len, "false", 6);
+            s->len = (long)(len + 5);
+            s->ascii_len = 0;
+            return;
+          }
+#if MRBBC_VALUE != 16
+        } else if (w == MRBBC_W_TRUE) {
+#else
+        } else if (tag == MRBBC_TRUE) {
+#endif
+          size_t len = (size_t)s->len;
+          if (__builtin_expect(len + 4 < s->cap, 1)) {
+            memcpy(s->p + len, "true", 5);
+            s->len = (long)(len + 4);
+            s->ascii_len = 0;
+            return;
+          }
+#if MRBBC_VALUE != 16
+        } else if (w == MRBBC_W_NIL) {
+#else
+        } else if (tag == MRBBC_NIL) {
+#endif
+          return;
+        }
+      }
+    }
+  }
+  strcat_slow(dst, src);
 }
 
 /* The builtin classes of the values that are not program objects or classes, and BasicObject. They are made on first use
@@ -36810,27 +36862,40 @@ int mrbbc_append_chr(MV *a) {
   strcat_bytes(str_of(a), &ch, 1, MRBBC_ENC_USASCII, 1);
   return 1;
 }
-void mrbbc_strcat_lit(MV *dst, const char *p, long n) {
+static void strcat_lit_slow(MV *dst, const char *p, long n) __attribute__((noinline));
+static void strcat_lit_slow(MV *dst, const char *p, long n) {
   MV lit[1];
   MrbbcGCFrame frame;
   if (is_str(dst) && !HDR(ptr_of(dst))->frozen) {
-    if (n > 0) {
-      MStr *s = str_of(dst);
-      if (s->enc == MRBBC_ENC_UTF8 && (size_t)(s->len + n) < s->cap) {
-        s->ascii_len = 0;
-        memcpy(s->p + s->len, p, (size_t)n);
-        s->len += n;
-        s->p[s->len] = '\0';
-        return;
-      }
-      strcat_bytes(s, p, n, MRBBC_ENC_UTF8, 0);
-    }
+    if (n > 0) strcat_bytes(str_of(dst), p, n, MRBBC_ENC_UTF8, 0);
     return;
   }
   mrbbc_gc_enter(&frame, lit, 1);
   mrbbc_str_new(&lit[0], p, n);
   mrbbc_strcat(dst, &lit[0]);
   mrbbc_gc_leave(&frame);
+}
+void mrbbc_strcat_lit(MV *dst, const char *p, long n) {
+  if (__builtin_expect(is_str(dst), 1)) {
+    MStr *s = str_of(dst);
+    if (__builtin_expect(!HDR(s)->frozen && s->enc == MRBBC_ENC_UTF8, 1)) {
+      if (__builtin_expect((unsigned long)n - 1 < 16, 1)) {
+        size_t len = (size_t)s->len;
+        size_t un = (size_t)n;
+        if (__builtin_expect(len + un < s->cap, 1)) {
+          char *d = s->p + len;
+          str_copy_tiny(d, p, un);
+          d[un] = '\0';
+          s->len = (long)(len + un);
+          s->ascii_len = 0;
+          return;
+        }
+      } else if (n <= 0) {
+        return;
+      }
+    }
+  }
+  strcat_lit_slow(dst, p, n);
 }
 int mrbbc_add_lit(MV *a, const char *p, long n) {
   const MStr *s;
