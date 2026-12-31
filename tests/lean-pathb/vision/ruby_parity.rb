@@ -59,6 +59,8 @@ PY = <<~'P'
           open(f"{sys.argv[3]}/{i}.no", "w").write(str(e))
 P
 
+Dir[File.join(__dir__, "ruby_cases/*.rb")].sort.each { |f| instance_eval(File.read(f), f) }
+
 cases = ENV["ONLY"] ? CASES.grep(Regexp.new(ENV["ONLY"])) : CASES
 build = ARGV.include?("--build")
 bad = 0
