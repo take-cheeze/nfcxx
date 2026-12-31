@@ -1602,6 +1602,7 @@ int mrbbc_it_run(MV *st, MV *dst, long desc, MrbbcItBlock fn, MV *frame, const M
 int mrbbc_it_ary(MV *st);
 int mrbbc_it_next(MV *st);
 int mrbbc_it_each(MV *st);
+int mrbbc_it_rev(MV *st);
 int mrbbc_it_int(MV *st, int kind);
 void mrbbc_it_push(MV *st);
 int mrbbc_it_post(MV *st);

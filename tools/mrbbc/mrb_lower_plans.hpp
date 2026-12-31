@@ -2331,7 +2331,7 @@ void emit_iter_inline(Ctx &c, Shared &sh, const IterSite &s, unsigned a, std::si
       c.line("(goto " + l_have + ")");
       c.line("(label " + l_call + ")");
     }
-    const std::string step = ary1 ? "mrbbc_it_ary" : s.kind == kItEach ? "mrbbc_it_each" : "mrbbc_it_next";
+    const std::string step = ary1 ? "mrbbc_it_ary" : s.kind == kItEach ? "mrbbc_it_each" : s.kind == kItReverseEach ? "mrbbc_it_rev" : "mrbbc_it_next";
     c.line("(let " + more + " int (call int &\"" + step + "\" " + st + "))");
   }
   c.line("(let " + done + " bool (eq int " + more + " (const int 0)))");

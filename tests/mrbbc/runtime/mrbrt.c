@@ -34318,6 +34318,22 @@ int mrbbc_it_int(MV *st, int kind) {
   return 1;
 }
 
+/* reverse_each's step (the site's own: mrbbc_it_next's case, on the words): the item at st[2], going down; one the block
+ * removed reads as nil (mrbbc_reverse_each) */
+int mrbbc_it_rev(MV *st) {
+#if MRBBC_VALUE != 16
+  if (st[2].w & 1) {
+    const MAry *a = ptr_of(&st[0]);  /* (read through ary_of by mrbbc_it_begin, as for it_ary_step) */
+    const SWord at = (SWord)st[2].w >> 1;
+    if (at < 0) return 0;
+    rc_fset(&st[4], at < a->len ? a->items[at] : nil_value());
+    st[2].w -= 2;
+    return 1;
+  }
+#endif
+  return mrbbc_it_next(st);
+}
+
 /* The next arguments into st[4] and st[5]: 0 when the loop is done. */
 static __attribute__((noinline)) int it_next_rest(MV *st);
 int mrbbc_it_next(MV *st) {
@@ -34332,15 +34348,6 @@ int mrbbc_it_next(MV *st) {
       st[2] = int_value(at + 1);
       return 1;
     }
-  }
-  if (st[9].w == (((MRBBC_WORD)MRBBC_IT_REVERSE_EACH << 1) | 1) && (st[2].w & 1)) {
-    /* reverse_each's item (the case below, on the words: DOOM Ruby's `@drawsegs.reverse_each`) */
-    const MAry *a = ptr_of(&st[0]);
-    const SWord at = (SWord)st[2].w >> 1;
-    if (at < 0) return 0;
-    rc_fset(&st[4], at < a->len ? a->items[at] : nil_value());
-    st[2].w -= 2;
-    return 1;
   }
   /* step's Integers when the kind, the value, the limit and the step are small Integers and the next one is too (the case
    * below, on the words: optcarrot's `341.step(589, 8)` in the PPU's loop) */
