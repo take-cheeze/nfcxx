@@ -158,6 +158,8 @@ module Bc2cppBackend
     lower_args << '--no-ver-hoist' if ENV['BC2CPP_MRBBC_NO_VER_HOIST'] == '1'
     # BC2CPP_MRBBC_NO_ITER_RANGE_STEP=1: the lowerer's --no-iter-range-step (each's Range step is always the runtime's)
     lower_args << '--no-iter-range-step' if ENV['BC2CPP_MRBBC_NO_ITER_RANGE_STEP'] == '1'
+    # BC2CPP_MRBBC_NO_ITER_RANGE_TEMP=1: the lowerer's --no-iter-range-temp (the Range of `(a..b).each { }` is always made)
+    lower_args << '--no-iter-range-temp' if ENV['BC2CPP_MRBBC_NO_ITER_RANGE_TEMP'] == '1'
     # BC2CPP_MRBBC_NO_NUM_SHORT=1: the lowerer's --no-num-short (to_i and a two-item literal min/max always call the runtime)
     lower_args << '--no-num-short' if ENV['BC2CPP_MRBBC_NO_NUM_SHORT'] == '1'
     lower_args.concat(type_flow_args(ENV['BC2CPP_MRBBC_TYPE_FLOW_IN'].to_s, table, natives))

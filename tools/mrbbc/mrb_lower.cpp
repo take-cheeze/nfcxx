@@ -1136,6 +1136,8 @@ struct Ctx {
   std::string elem_flag, elem_rec;
   int elem_m = -1;
   bool packed_tested = false;  // PACKED_DIRECT: this send's code has tried the packed member's bytes already
+  // ITER_RANGE_TEMP: by the pc after a site's SENDB, the register its RANGE left mrbbc_it_begin_range's answer in
+  std::map<std::size_t, std::string> range_temp_argc;
   // ATTR_SITE (lower_send): the send being lowered that may take a reader's slot in place, the label behind its code, and,
   // while its lookup's branches are written, the site's cell and its SendIC (the reader branches teach the cell)
   const mrb::Insn *attr_insn = nullptr;
@@ -1420,6 +1422,7 @@ bool g_top_direct = true;   // TOP_DIRECT (top_direct_target)
 bool g_enter_inline = true;
 // SEND_IC_INLINE (emit_find_ic): a send site takes its inline cache's hit in place
 bool g_send_ic_inline = true;
+bool g_iter_range_temp = true;  // ITER_RANGE_TEMP (iter_range_temp)
 bool g_num_short = true;  // NUM_SHORT (LowerOptions::no_num_short)
 bool g_attr_site = true;  // ATTR_SITE (LowerOptions::no_attr_site)
 bool g_fe_self_site = true;  // FE_SELF_SITE (LowerOptions::no_fe_self_site)
@@ -7379,6 +7382,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_no_flt_inline = options.no_flt_inline;
   g_isa_inline = !options.no_isa_inline;
   g_iter_range_step = !options.no_iter_range_step;
+  g_iter_range_temp = !options.no_iter_range_temp;
   g_core_consts = !options.no_core_consts;
   g_core_first = !options.no_core_first;
   g_case_guard = !options.no_case_guard;
@@ -7561,6 +7565,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   g_no_flt_inline = options.no_flt_inline;
   g_isa_inline = !options.no_isa_inline;
   g_iter_range_step = !options.no_iter_range_step;
+  g_iter_range_temp = !options.no_iter_range_temp;
   g_core_consts = !options.no_core_consts;
   g_core_first = !options.no_core_first;
   g_case_guard = !options.no_case_guard;
@@ -8718,6 +8723,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_no_flt_inline = options.no_flt_inline;
   g_isa_inline = !options.no_isa_inline;
   g_iter_range_step = !options.no_iter_range_step;
+  g_iter_range_temp = !options.no_iter_range_temp;
   g_core_consts = !options.no_core_consts;
   g_core_first = !options.no_core_first;
   g_case_guard = !options.no_case_guard;

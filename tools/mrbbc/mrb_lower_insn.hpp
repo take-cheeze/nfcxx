@@ -397,6 +397,8 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
     }
     Region *here = region_at(in.pc);
     Ctx &c = here != nullptr ? *here->ctx : oc;
+    // (ITER_RANGE_TEMP: the site after a RANGE that began its loop took the answer)
+    if (c.range_temp_argc.count(in.pc) != 0) throw std::runtime_error("internal: a Range that was not made has no loop");
     // (PACKED_ELEM: the read must take the record at once, in the same function: R[a] holds the array until it does)
     if (c.elem_pc != SIZE_MAX ? in.pc != c.elem_pc : oc.elem_pc != SIZE_MAX)
       throw Refused("refused: internal: a packed record's read was not lowered as one");
@@ -1507,8 +1509,24 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           c.line("(let " + none + " bool (eq int " + got + " (const int 0)))");
           c.line("(if " + none + " (then");
         }
+        // ITER_RANGE_TEMP: the loop of the each two instructions on begins here, from the bounds; bounds it does not take
+        // (not two Integers, or too many values) make the Range for that site's other path
+        std::string temp_no;
+        if (idx + 2 < insns.size()) {
+          const auto ts = iter_sites.find(insns[idx + 2].pc);
+          if (ts != iter_sites.end() && ts->second.range_temp && !sliced) {
+            const std::string slot = "it" + std::to_string(ts->second.block_pc), argc = c.fresh();
+            temp_no = c.fresh();
+            c.line("(let " + argc + " long (call long &\"mrbbc_it_begin_range\" $\"" + slot + "\" " + c.reg(x[0]) + " " +
+                   c.reg(x[0] + 1) + " " + c.reg(0) + " (const int " + num(in.op == mrb::OP_RANGE_EXC ? 1 : 0) + ")))");
+            c.line("(let " + temp_no + " bool (eq long " + argc + " (const long 0)))");
+            c.range_temp_argc[insns[idx + 2].pc + insns[idx + 2].len] = argc;
+            c.line("(if " + temp_no + " (then");
+          }
+        }
         c.line("(eval (call void &\"mrbbc_range_new\" " + c.reg(x[0]) + " " + c.reg(x[0]) + " " + c.reg(x[0] + 1) +
                " (const int " + num(in.op == mrb::OP_RANGE_EXC ? 1 : 0) + ")))");
+        if (!temp_no.empty()) c.line("))");
         if (sliced) c.line("))");
         break;
       }

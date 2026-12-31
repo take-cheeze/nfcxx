@@ -1642,8 +1642,12 @@ struct IterSite {
   // of R(rest), and whether the call's value (each's receiver) is read
   std::string vext, vrest;
   bool vval = false;
+  // ITER_RANGE_TEMP: the receiver is the Range the instruction before the block made, a temporary nothing else reads: the
+  // loop's slots are set from the bounds (mrbbc_it_begin_range, at the RANGE) and the Range is made for the other path only
+  bool range_temp = false;
 };
 
+bool iter_range_temp();
 // The kind of a builtin iterator call of n arguments with a block, -1 for none.
 int iter_kind_of(const std::string &name, unsigned n) {
   if (n == 0) {
@@ -1842,6 +1846,11 @@ std::map<std::size_t, IterSite> iter_inline_sites(const Shared &sh, const mrb::I
     s.pairs2 = (ik == kItEach || ik == kItEachPair || ik == kItMap || ik == kItSelect || ik == kItReject || ik == kItSum ||
                 ik == kItCount || ik == kItAny || ik == kItAll) && body_params(body, lp) && lp.req == 2 && lp.opt == 0 && lp.rest == 0 &&
                lp.post == 0;
+    // ITER_RANGE_TEMP: `(a..b).each { }` whose Range is R[a] of the RANGE just before the block, a temporary that is dead
+    // after the call (each's value, the Range, is not read). The site runs the builtin with no lookup already (no guard).
+    s.range_temp = iter_range_temp() && ik == kItEach && !guard && n == 0 && j >= 2 && landing.count(prev.pc) == 0 &&
+                   (insns[j - 2].op == mrb::OP_RANGE_INC || insns[j - 2].op == mrb::OP_RANGE_EXC) && insns[j - 2].ext == 0 &&
+                   insns[j - 2].args.at(0) == a && a >= irep.nlocals && def_value_dead(insns, j + 1, a, irep.nlocals);
     out[in.pc] = s;
   }
   return out;
@@ -2231,6 +2240,10 @@ bool iter_range_step() {
   return g_iter_range_step && word_layout() && g_value_bytes == g_pointer_bytes && !g_rc_counts && !g_rc_heap && !g_compact && !g_shared_dispatch;
 }
 
+// ITER_RANGE_TEMP: whether the Range of `(a..b).each { }` that nothing else reads is not made (IterSite::range_temp).
+// --no-iter-range-temp makes every Range.
+bool iter_range_temp() { return g_iter_range_temp && iter_range_step(); }
+
 // The site's loop, then `slow` (the closure and lower_send's call) for a receiver that is not the builtin's. A break out of
 // the block, and any other pending exit, leave the loop for the call's block site (emit_block_site), as they leave the
 // runtime's iterator.
@@ -2270,9 +2283,15 @@ void emit_iter_inline(Ctx &c, Shared &sh, const IterSite &s, unsigned a, std::si
   }
   const std::string l_slow = done_label(c), l_loop = done_label(c), l_end = done_label(c), l_site = done_label(c),
                     l_after = done_label(c);
-  const std::string argc = c.fresh(), no = c.fresh();
-  c.line("(let " + argc + " long (call long &\"" + (s.vext.empty() ? "mrbbc_it_begin" : "mrbbc_it_vbegin") + "\" " + st + " " +
-         c.reg(a) + " " + args + " " + c.reg(0) + " " + begin_kind + (s.vext.empty() ? "" : " " + s.vext) + "))");
+  std::string argc = c.fresh();
+  const std::string no = c.fresh();
+  if (const auto rt = c.range_temp_argc.find(next_pc); s.range_temp && rt != c.range_temp_argc.end()) {
+    argc = rt->second;  // (ITER_RANGE_TEMP: the RANGE began the loop, or made the Range for the other path)
+    c.range_temp_argc.erase(rt);
+  } else {
+    c.line("(let " + argc + " long (call long &\"" + (s.vext.empty() ? "mrbbc_it_begin" : "mrbbc_it_vbegin") + "\" " + st + " " +
+           c.reg(a) + " " + args + " " + c.reg(0) + " " + begin_kind + (s.vext.empty() ? "" : " " + s.vext) + "))");
+  }
   c.line("(let " + no + " bool (eq long " + argc + " (const long 0)))");
   c.line("(if " + no + " (then (goto " + l_slow + ")))");
   // the frames the closure would give the block: this frame, and the home (a method's or the main program's frame, or the

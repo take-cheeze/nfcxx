@@ -34286,6 +34286,23 @@ static long it_begin_any(MV *st, const MV *recv, const MV *args, const MV *self,
   return argc;
 }
 
+/* ITER_RANGE_TEMP (mrb_lower's IterSite::range_temp): each's loop over first..last (exclude: first...last) with no Range made,
+ * the slots as it_begin_any sets them for one (MRBBC_IT_RANGE_EACH) but for st[0], the receiver, which is nil: the site
+ * reads each's value nowhere. 0, with no slot written, for the bounds it_begin_any refuses. */
+long mrbbc_it_begin_range(MV *st, const MV *first, const MV *last, const MV *self, int exclude) {
+  int64_t from, to;
+  if (tag_of(first) != MRBBC_INT || tag_of(last) != MRBBC_INT) return 0;
+  from = int_of(first);
+  to = int_of(last) - (exclude ? 1 : 0);
+  if (to >= from && to - from >= (1LL << 20)) return 0;
+  rc_fset(&st[0], nil_value());
+  rc_fset(&st[1], int_value(to));
+  rc_fset(&st[2], int_value(from));
+  rc_fset(&st[3], *self);
+  rc_fset(&st[9], int_value(MRBBC_IT_RANGE_EACH));
+  return 1;
+}
+
 /* The next item of an Array into st[4], 0 when the loop is done (the index is below the Array's length, a small Integer) */
 static inline int it_ary_step(MV *st) {
   const MAry *a = ptr_of(&st[0]);  /* mrbbc_it_begin read it through ary_of, and its fitems bit never comes back */

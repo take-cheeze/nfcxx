@@ -1597,6 +1597,9 @@ enum {
   MRBBC_IT_GUARD = 2048 /* (mrbbc_it_begin) the program may define the name on the receiver's class: look first */
 };
 long mrbbc_it_begin(MV *st, const MV *recv, const MV *args, const MV *self, int kind);
+/* ITER_RANGE_TEMP: mrbbc_it_begin of each for the Range first..last (exclude: first...last) that is not made; 0 for bounds
+ * that Range's loop is not the site's for (the caller then makes the Range and takes the other path) */
+long mrbbc_it_begin_range(MV *st, const MV *first, const MV *last, const MV *self, int exclude);
 typedef void (*MrbbcItBlock)(MV *ret, MV *argv, long argc, MV *frame, MV *home, MV *disp);
 int mrbbc_it_run(MV *st, MV *dst, long desc, MrbbcItBlock fn, MV *frame, const MV *self, MV *home);
 int mrbbc_it_ary(MV *st);
