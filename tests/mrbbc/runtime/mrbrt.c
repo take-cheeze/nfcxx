@@ -18798,10 +18798,19 @@ static void getidx_full(MV *dst, const MV *recv, const MV *idx) {
     thread_aref(dst, recv, idx);
     return;
   }
-  /* a program's own [] on an object (the receiver's class, or a superclass of it) */
+  /* a program's own [] on an object (the receiver's class, or a superclass of it), and one of a reopened Array when the index
+   * is no Integer (an Integer index is the builtin's before any program method, as the VM's GETIDX has it and as the lowered
+   * code reads in place; `a[1..2]`, `a[1.0]` and `a[x, n]` are calls) */
   if ((tag_of(recv) == MRBBC_OBJ || value_core(recv) != NULL) && (id = user_method(recv, "[]", 1)) >= 0) {
     call_user(dst, id, recv, idx);
     return;
+  }
+  if (tag_of(recv) == MRBBC_ARY && tag_of(idx) != MRBBC_INT) {
+    const MDef *d = core_override(recv, "[]", &buf);
+    if (d != NULL) {
+      call_user(dst, check_arity(d, 1, 0), recv, idx);
+      return;
+    }
   }
   /* a program class's own self.[] (TrustLevel[level]), or one it inherits */
   if (tag_of(recv) == MRBBC_CLS) {
