@@ -392,21 +392,29 @@ typedef struct {
   int constants, own;
 } Strs;
 
+/* (16 bytes a multiplication, whose two halves are folded: a string of debug information has 70 on average, and the
+ * hash was a third of the time of looking one up when it took a multiplication for each 8) */
+static uint64_t strs_fold(uint64_t a, uint64_t b) {
+  const unsigned __int128 m = (unsigned __int128)a * b;
+  return (uint64_t)m ^ (uint64_t)(m >> 64);
+}
 static uint32_t strs_hash(const unsigned char *p, size_t n) {
-  uint64_t c = UINT64_C(0x9E3779B97F4A7C15) ^ n, w;
-  for (; n >= 8; p += 8, n -= 8) {
-    memcpy(&w, p, 8);
-    c = (c ^ w) * UINT64_C(0xff51afd7ed558ccd);
-    c ^= c >> 29;
+  uint64_t c = UINT64_C(0x9E3779B97F4A7C15) ^ n, a, b;
+  for (; n >= 16; p += 16, n -= 16) {
+    memcpy(&a, p, 8);
+    memcpy(&b, p + 8, 8);
+    c = strs_fold(a ^ UINT64_C(0xff51afd7ed558ccd), b ^ c);
   }
-  if (n > 0) {
-    w = 0;
-    memcpy(&w, p, n);
-    c = (c ^ w) * UINT64_C(0xff51afd7ed558ccd);
+  a = b = 0;
+  if (n >= 8) {
+    memcpy(&a, p, 8);
+    memcpy(&b, p + 8, n - 8);
+  } else {
+    memcpy(&a, p, n);
   }
+  c = strs_fold(a ^ UINT64_C(0xc4ceb9fe1a85ec53), b ^ c);
   c ^= c >> 32;
-  c *= UINT64_C(0xc4ceb9fe1a85ec53);
-  return (uint32_t)(c >> 32);
+  return (uint32_t)(c * UINT64_C(0x9E3779B97F4A7C15) >> 32);
 }
 
 /* the end of the string at p + at (its terminator included), or 0 when it has none before n */
@@ -531,14 +539,19 @@ static int strs_words(MV *ret, Strs *t, Strs *others, const MV *data, const MV *
   long size;
   int64_t a, b;
   const unsigned char *p;
-  size_t n, at = 0, count = 0, room = 1024, blocks, k, i;
-  uint32_t *words;
+  size_t n, at = 0, count = 0, room, blocks, k = 0;
+  uint32_t *words, *near;
   if (t == NULL || !mrbbc_str_view(data, &s, &size) || !mrbbc_int_read(from, &a) || !mrbbc_int_read(to, &b)) return 0;
   if (a < 0 || b < a || b > size) return 0;
   p = (const unsigned char *)s + a;
   n = (size_t)(b - a);
   blocks = (n + 31) / 32;
+  room = n / 64 + 1024; /* (a string of debug information has 70 bytes on average: seldom more room is asked for) */
   if (n >= STRS_NEW || (words = malloc((2 + 2 * room) * sizeof *words)) == NULL) return 0;
+  if ((near = malloc((blocks ? blocks : 1) * sizeof *near)) == NULL) {
+    free(words);
+    return 0;
+  }
   while (at < n) {
     const size_t stop = strs_end(t, p, at, n);
     uint32_t h;
@@ -562,6 +575,7 @@ static int strs_words(MV *ret, Strs *t, Strs *others, const MV *data, const MV *
     }
     words[2 + 2 * count] = (uint32_t)at; /* (the hosts of a native build are little-endian) */
     words[3 + 2 * count] = (uint32_t)v;
+    for (; 32 * k < stop && k < blocks; k++) near[k] = (uint32_t)count; /* (no later string starts before 32 * k) */
     count++;
     at = stop;
   }
@@ -572,14 +586,13 @@ static int strs_words(MV *ret, Strs *t, Strs *others, const MV *data, const MV *
   }
   if (at < n) {
     free(words);
+    free(near);
     return 0;
   }
   words[0] = (uint32_t)count;
   words[1] = 0;
-  for (k = 0, i = 0; k < blocks; k++) {
-    while (i + 1 < count && words[2 + 2 * (i + 1)] <= 32 * k) i++;
-    words[2 + 2 * count + k] = (uint32_t)i;
-  }
+  memcpy(words + 2 + 2 * count, near, blocks * sizeof *near);
+  free(near);
   mrbbc_str_new(ret, (const char *)words, (long)((2 + 2 * count + blocks) * sizeof *words));
   free(words);
   return 1;
@@ -592,6 +605,31 @@ int nfcx_modfn_nfld_strs_add(MV *ret, MV *table, MV *data, MV *from, MV *to) {
 int nfcx_modfn_nfld_strs_find(MV *ret, MV *table, MV *others, MV *data, MV *from, MV *to) {
   Strs *o = strs_of(others);
   return o != NULL && o->own && strs_words(ret, strs_of(table), o, data, from, to);
+}
+
+/* The symbols of a file that may be in a merged section (Linker#move_symbols): of the `count` symbols at data[first...],
+ * 24 bytes each, the numbers, 32 bits each, of those that are no section's own symbol and whose section has a byte that is
+ * not 0 in `marks`, or is told elsewhere (SHN_XINDEX). The first symbol is none. nil when the table is not all in `data`. */
+int nfcx_modfn_nfld_syms_in(MV *ret, MV *data, MV *first, MV *count, MV *marks) {
+  const char *d, *m;
+  long size, sections;
+  int64_t a, n, i;
+  uint32_t *found;
+  size_t k = 0;
+  if (!mrbbc_str_view(data, &d, &size) || !mrbbc_int_read(first, &a) || !mrbbc_int_read(count, &n)) return 0;
+  if (!mrbbc_str_view(marks, &m, &sections)) return 0;
+  mrbbc_set_nil(ret);
+  if (a < 0 || n < 0 || a > size || n > (size - a) / 24) return 1;
+  if ((found = malloc((size_t)(n > 0 ? n : 1) * sizeof *found)) == NULL) return 1;
+  for (i = 1; i < n; i++) {
+    const unsigned char *p = (const unsigned char *)d + a + 24 * i;
+    const unsigned shndx = (unsigned)p[6] | (unsigned)p[7] << 8;
+    if ((p[4] & 15) == 3) continue; /* STT_SECTION */
+    if (shndx == 0xffff || ((long)shndx < sections && m[shndx] != 0)) found[k++] = (uint32_t)i;
+  }
+  mrbbc_str_new(ret, (const char *)found, (long)(k * sizeof *found));
+  free(found);
+  return 1;
 }
 
 /* The table's bytes: the merged section, or an own table's strings in their order. The table is no more. */

@@ -9,6 +9,7 @@ NfldCodec strs_add nfld_strs_add 4
 NfldCodec strs_find nfld_strs_find 5
 NfldCodec strs_take nfld_strs_take 1
 NfldCodec strs_place nfld_strs_place 3
+NfldCodec syms_in nfld_syms_in 4
 NfldCodec relocs nfld_relocs 13
 NfldCodec riscv_place nfld_riscv_place 3
 NfldCodec riscv_relocs nfld_riscv_relocs 9

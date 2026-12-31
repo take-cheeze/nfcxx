@@ -2861,7 +2861,7 @@ module Nfld
       end
       jobs = merge_jobs(list)
       size = list.sum(&:size)
-      table = size >= MERGE_APART && size < StringPlaces::NEW ? NfldCodec.strs_new(align, unit, constants ? 1 : 0, 0) : nil
+      table = size < StringPlaces::NEW ? NfldCodec.strs_new(align, unit, constants ? 1 : 0, 0) : nil # (nil: CRuby's linker)
       if !table.nil?
         data = merge_native(list, jobs, table, unit, constants)
       elsif jobs > 1
@@ -3039,16 +3039,32 @@ module Nfld
       table = obj.symtab
       data = obj.data
       first = obj.symtab_at
+      if table.nil?
+        marks = "\0".b * obj.sections.size
+        obj.sections.each_with_index { |s, k| marks.setbyte(k, 1) if !s.nil? && !s.strings.nil? }
+        some = NfldCodec.syms_in(data, first, obj.nsyms, marks) # (nil: CRuby's linker looks at every symbol)
+        unless some.nil?
+          k = 0
+          while k < some.bytesize
+            move_symbol(obj, some.byteslice(k, 4).unpack1("V"), table, data, first)
+            k += 4
+          end
+          return
+        end
+      end
       i = 1
       while i < obj.nsyms
-        w = table.nil? ? data.byteslice(first + 24 * i, 8).unpack1("Q<") : table[3 * i]
-        s = obj.sections[obj.section_index(i, w)]
-        if !s.nil? && !s.strings.nil? && w >> 32 & 15 != STT_SECTION
-          sym = obj.symbol(i)
-          sym.value = s.strings.merged_at(obj.sym_value(i)) if sym.section.equal?(s)
-        end
+        move_symbol(obj, i, table, data, first)
         i += 1
       end
+    end
+
+    def move_symbol(obj, i, table, data, first)
+      w = table.nil? ? data.byteslice(first + 24 * i, 8).unpack1("Q<") : table[3 * i]
+      s = obj.sections[obj.section_index(i, w)]
+      return if s.nil? || s.strings.nil? || w >> 32 & 15 == STT_SECTION
+      sym = obj.symbol(i)
+      sym.value = s.strings.merged_at(obj.sym_value(i)) if sym.section.equal?(s)
     end
 
     def string_addend(sym, addend) = sym.section.strings.merged_at(sym.value + addend) - sym.value
