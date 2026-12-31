@@ -1086,6 +1086,8 @@ vec_table() {  # TEMPLATE: each line of stdin is the counts of "va" and "vb" loo
   while IFS='|' read -r want_a want_b flags body; do
     # shellcheck disable=SC2059
     printf "$template" "$body" > "$work/vecl.rb"
+    # (x: a byte stored from bytes alone needs no first loop where a word is 64 bits; a narrower word tests the tree)
+    [ "$want_a" != x ] || { [ "$VALUE" = 8 ] && want_a=0 || want_a=1; }
     [ "$vec_on" = 1 ] || want_a=0 want_b=0
     # shellcheck disable=SC2086
     got_a=$(vec_count va $flags) got_b=$(vec_count vb $flags)
@@ -1128,16 +1130,16 @@ vec_table 'def f(a, b, c, n)\n  s = 0\n  i = 0\n  while i < n\n%b\n    i += 1\n 
 0|0||    s = a[i] - s
 0|0||    s = s * a[i]
 1|0||    s += a.getbyte(i)
-0|1||    c.setbyte(i, a.getbyte(i) + n)
+x|1||    c.setbyte(i, a.getbyte(i) + n)
 1|1||    c.setbyte(i, b[i])
 1|0||    s ^= a.getbyte(i) * 3
 0|0|--module=100,100|    s += a.getbyte(i)
 0|0||    c.setbyte(i, 1)\n    s += a.getbyte(i)
 0|0||    s += a.getbyte(i) + a[i]
 1|0||    s += a.getbyte(i + 1)
-0|1||    c.setbyte(i, a.getbyte(i + 2) + 1)
+x|1||    c.setbyte(i, a.getbyte(i + 2) + 1)
 0|0||    a.setbyte(i, a.getbyte(i - 1))
-0|1||    c.setbyte(i, (a.getbyte(i) >> 4) | (a.getbyte(i) << 4))
+x|1||    c.setbyte(i, (a.getbyte(i) >> 4) | (a.getbyte(i) << 4))
 VEC
 # The block of an inline iterator (times, upto, each, each_with_index, each_index) whose body is such a loop's: the chunks
 # come after mrbbc_it_begin, start at the slot's index and leave it for the iterator, which calls the block for the rest.
@@ -1154,7 +1156,7 @@ vec_table 'def f(a, b, c, n)\n  s = 0\n%b\n  s\nend\nf([1], [2], [3], 1)\n' << '
 1|1||  a.each_index { |i| c[i] = a[i] >> 1 }
 1|1||  1.upto(n) { |i| c[i] = a[i - 1] + 1 }
 1|1||  a.each_with_index { |x, i| a[i] = x * 3 }
-0|1||  n.times { |i| c.setbyte(i, a.getbyte(i) ^ 90) }
+x|1||  n.times { |i| c.setbyte(i, a.getbyte(i) ^ 90) }
 0|0|--no-vec-loops|  n.times { |i| c[i] = a[i] + b[i] }
 0|0||  n.times { |i| c[i] = a[i] + b[i] if i > 2 }
 0|0||  n.times { |i| c[i] = a[i] + g(i) }
