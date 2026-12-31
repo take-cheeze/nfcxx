@@ -49,8 +49,20 @@ Algorithms:
   `int`s on this processor (32 threads): 20 ms, the library's `std::sort` 333 ms; on one thread 253 ms. On a DSP behind the
   network the elements' way there and back is most of the time (6.4 s from this PC).
 
-The others that take a policy (`generate`, `search`, `find_first_of`, `rotate`, the set operations, the heap ones, ...) keep
-the library's host implementation, and so does every algorithm on iterators that are not random access.
+- Searches for a sequence: `search`, `find_end`, `search_n`, `find_first_of`. A reduction over the places where the sequence
+  may begin; each place compares the whole sequence, so a long sequence that nearly matches at many places is slow.
+- `is_heap`, `is_heap_until`: a reduction over the elements that are above their parent.
+- `rotate` (three reversals, no second array), `rotate_copy`, and `move`, `uninitialized_move`, `uninitialized_move_n` of
+  trivially copyable elements (the copies).
+- The set operations on sorted ranges: `includes`, `set_intersection`, `set_difference`, `set_union`,
+  `set_symmetric_difference`. An element of a run of equal ones is kept by its place in the run and the other range's number
+  of equal ones (`set_keep`: two bisections an element), then the kept ones are compacted as `copy_if`'s are. `set_union` and
+  `set_symmetric_difference` (trivially copyable elements, from 4096 on) compact into second arrays and merge those.
+- `inplace_merge` of trivially copyable elements from 4096 on, through a second array.
+
+The others that take a policy (`generate`, the heap's `push`, `pop` and `sort`, `shift_left`, ...) keep the library's host
+implementation, and so does every algorithm on iterators that are not random access. (`generate` calls its function in
+order on the host; a generator usually keeps a state.)
 
 ## As a build system's compiler
 

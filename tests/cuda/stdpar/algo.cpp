@@ -278,6 +278,92 @@ int main() {
       for (std::size_t i = 0; i < tm.size(); i++) same = same && tm[i].key == tm2[i].key && tm[i].from == tm2[i].from;
       CHECK(same);
 
+      // searches for a sequence
+      std::vector<int> nd(20000, -1);   // (the sequences are in a large block: a DSP has no copy of a small one)
+      std::copy(q.begin() + 50000, q.begin() + 50007, nd.begin());
+      nd[101] = -2, nd[200] = -5, nd[201] = q[70000], nd[202] = -7, nd[203] = q[69000];
+      const struct Seq { int *b, *e; int *begin() const { return b; } int *end() const { return e; } }
+        pat{nd.data(), nd.data() + 7}, none{nd.data() + 100, nd.data() + 102}, some{nd.data() + 200, nd.data() + 204};
+      CHECK(std::search(par, q.begin(), q.end(), pat.begin(), pat.end()) == std::search(q.begin(), q.end(), pat.begin(), pat.end()));
+      CHECK(std::search(par, q.begin(), q.end(), none.begin(), none.end()) == q.end() && std::search(par, q.begin(), q.end(), pat.begin(), pat.begin()) == q.begin());
+      CHECK(std::search(par, q.begin(), q.begin() + 3, pat.begin(), pat.end()) == q.begin() + 3);
+      CHECK(std::search(par, q.end() - 7, q.end(), q.end() - 7, q.end()) == q.end() - 7);
+      CHECK(std::find_end(par, runs.begin(), runs.end(), runs.begin() + 9, runs.begin() + 12) == std::find_end(runs.begin(), runs.end(), runs.begin() + 9, runs.begin() + 12));
+      CHECK(std::find_end(par, q.begin(), q.end(), none.begin(), none.end()) == q.end() && std::find_end(par, q.begin(), q.end(), none.begin(), none.begin()) == q.end());
+      CHECK(std::search_n(par, runs.begin(), runs.end(), 3, runs[n / 2]) == std::search_n(runs.begin(), runs.end(), 3, runs[n / 2]));
+      CHECK(std::search_n(par, runs.begin(), runs.end(), 2, 5, std::greater<>()) == std::search_n(runs.begin(), runs.end(), 2, 5, std::greater<>()));
+      CHECK(std::search_n(par, q.begin(), q.end(), n + 1, 0) == q.end() && std::search_n(par, q.begin(), q.end(), 0, 0) == q.begin());
+      CHECK(std::find_first_of(par, q.begin(), q.end(), some.begin(), some.end()) == std::find_first_of(q.begin(), q.end(), some.begin(), some.end()));
+      CHECK(std::find_first_of(par, q.begin(), q.end(), none.begin(), none.end()) == q.end());
+
+      // heaps
+      w = q;
+      std::make_heap(w.begin(), w.end());
+      CHECK(std::is_heap(par, w.begin(), w.end()) && std::is_heap_until(par, w.begin(), w.end()) == w.end());
+      w[n - 5] = w[0] + 1;
+      CHECK(!std::is_heap(par, w.begin(), w.end()) && std::is_heap_until(par, w.begin(), w.end()) == std::is_heap_until(w.begin(), w.end()));
+      CHECK(std::is_heap_until(par, q.begin(), q.end(), std::greater<>()) == std::is_heap_until(q.begin(), q.end(), std::greater<>()));
+
+      // rotations and moves
+      w = q, w2 = q;
+      CHECK(std::rotate(par, w2.begin(), w2.begin() + 12345, w2.end()) - w2.begin() == std::rotate(w.begin(), w.begin() + 12345, w.end()) - w.begin() && w == w2);
+      CHECK(std::rotate(par, w2.begin(), w2.begin(), w2.end()) == w2.end() && std::rotate(par, w2.begin(), w2.end(), w2.end()) == w2.begin() && w == w2);
+      CHECK(std::rotate_copy(par, q.begin(), q.begin() + 12345, q.end(), w2.begin()) == w2.end() && w == w2);
+      std::fill(w2.begin(), w2.end(), 0);
+      CHECK(std::move(par, q.begin(), q.end(), w2.begin()) == w2.end() && w2 == q);
+      int *raw2 = static_cast<int *>(::operator new(n * sizeof(int)));
+      CHECK(std::uninitialized_move(par, q.begin(), q.end(), raw2) == raw2 + n && std::equal(q.begin(), q.end(), raw2));
+      auto um = std::uninitialized_move_n(par, w.begin(), 5000, raw2);
+      CHECK(um.first == w.begin() + 5000 && um.second == raw2 + 5000 && raw2[4999] == w[4999] && raw2[5000] == q[5000]);
+      ::operator delete(raw2);
+
+      // the set operations: ranges with repeated elements, some in one range only and in different numbers
+      std::vector<int> sa(60000), sb(45000);
+      for (std::size_t i = 0; i < sa.size(); i++) sa[i] = q[i] % 20000;
+      for (std::size_t i = 0; i < sb.size(); i++) sb[i] = q[n - 1 - i] % 25000 - 2000;
+      std::sort(sa.begin(), sa.end());
+      std::sort(sb.begin(), sb.end());
+      std::vector<int> so(sa.size() + sb.size()), so2(so.size());
+      e1 = std::set_union(sa.begin(), sa.end(), sb.begin(), sb.end(), so.begin());
+      e2 = std::set_union(par, sa.begin(), sa.end(), sb.begin(), sb.end(), so2.begin());
+      CHECK(e1 - so.begin() == e2 - so2.begin() && std::equal(so.begin(), e1, so2.begin()));
+      CHECK(std::includes(par, so2.begin(), e2, sa.begin(), sa.end()) && std::includes(par, so2.begin(), e2, sb.begin(), sb.end()) &&
+            !std::includes(par, sa.begin(), sa.end(), sb.begin(), sb.end()) && std::includes(par, sa.begin(), sa.end(), sb.begin(), sb.begin()));
+      CHECK(std::includes(par, sa.begin(), sa.end(), sa.begin() + 7, sa.end() - 9) == std::includes(sa.begin(), sa.end(), sa.begin() + 7, sa.end() - 9));
+      e1 = std::set_intersection(sa.begin(), sa.end(), sb.begin(), sb.end(), so.begin());
+      e2 = std::set_intersection(par, sa.begin(), sa.end(), sb.begin(), sb.end(), so2.begin());
+      CHECK(e1 - so.begin() == e2 - so2.begin() && std::equal(so.begin(), e1, so2.begin()));
+      CHECK(!std::includes(par, sa.begin(), sa.end(), so2.begin(), e2) == !std::includes(sa.begin(), sa.end(), so2.begin(), e2));
+      e1 = std::set_difference(sa.begin(), sa.end(), sb.begin(), sb.end(), so.begin());
+      e2 = std::set_difference(par, sa.begin(), sa.end(), sb.begin(), sb.end(), so2.begin());
+      CHECK(e1 - so.begin() == e2 - so2.begin() && std::equal(so.begin(), e1, so2.begin()));
+      e1 = std::set_difference(sb.begin(), sb.end(), sa.begin(), sa.end(), so.begin(), std::less<>());
+      e2 = std::set_difference(par, sb.begin(), sb.end(), sa.begin(), sa.end(), so2.begin(), std::less<>());
+      CHECK(e1 - so.begin() == e2 - so2.begin() && std::equal(so.begin(), e1, so2.begin()));
+      e1 = std::set_symmetric_difference(sa.begin(), sa.end(), sb.begin(), sb.end(), so.begin());
+      e2 = std::set_symmetric_difference(par, sa.begin(), sa.end(), sb.begin(), sb.end(), so2.begin());
+      CHECK(e1 - so.begin() == e2 - so2.begin() && std::equal(so.begin(), e1, so2.begin()));
+      // (which range an element of the result comes from)
+      std::vector<Tag> tu(50000), tu2(50000);
+      auto u1 = std::set_union(t1.begin(), t1.end(), t2.begin(), t2.end(), tu.begin(), by_key);
+      auto u2 = std::set_union(par, t1.begin(), t1.end(), t2.begin(), t2.end(), tu2.begin(), by_key);
+      same = u1 - tu.begin() == u2 - tu2.begin();
+      for (std::size_t i = 0; same && i < static_cast<std::size_t>(u1 - tu.begin()); i++) same = tu[i].key == tu2[i].key && tu[i].from == tu2[i].from;
+      CHECK(same);
+      u1 = std::set_intersection(t1.begin(), t1.end(), t2.begin(), t2.end(), tu.begin(), by_key);
+      u2 = std::set_intersection(par, t1.begin(), t1.end(), t2.begin(), t2.end(), tu2.begin(), by_key);
+      same = u1 - tu.begin() == u2 - tu2.begin();
+      for (std::size_t i = 0; same && i < static_cast<std::size_t>(u1 - tu.begin()); i++) same = tu[i].key == tu2[i].key && tu[i].from == tu2[i].from;
+      CHECK(same);
+      // the two runs of a range into one
+      w = q, w2 = q;
+      std::sort(w.begin(), w.begin() + 30011);
+      std::sort(w.begin() + 30011, w.end());
+      w2 = w;
+      std::inplace_merge(w.begin(), w.begin() + 30011, w.end());
+      std::inplace_merge(par, w2.begin(), w2.begin() + 30011, w2.end());
+      CHECK(w == w2);
+
       // memory without objects yet
       int *raw = static_cast<int *>(::operator new(n * sizeof(int)));
       std::uninitialized_fill(par, raw, raw + n, 4);

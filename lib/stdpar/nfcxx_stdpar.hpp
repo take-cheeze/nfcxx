@@ -823,6 +823,112 @@ template <class It1, class It2, class Out, class C> struct merge_body {
   }
 };
 
+// ---- searches for a sequence, and the tests of a heap ----
+template <class It, class It2, class P> struct match_get {   // where the sequence s begins
+  mutable It first; mutable It2 s; mutable P pred; std::size_t m, none;
+  std::size_t operator()(std::size_t i) const {
+    for (std::size_t j = 0; j < m; j++) if (!pred(first[i + j], s[j])) return none;
+    return i;
+  }
+};
+template <class It, class It2, class P> struct last_match_get {   // the same, one more than the index (0: not here), for the last one
+  mutable It first; mutable It2 s; mutable P pred; std::size_t m;
+  std::size_t operator()(std::size_t i) const {
+    for (std::size_t j = 0; j < m; j++) if (!pred(first[i + j], s[j])) return 0;
+    return i + 1;
+  }
+};
+struct greatest {
+  std::size_t operator()(std::size_t a, std::size_t b) const { return a > b ? a : b; }
+};
+template <class It, class T, class P> struct run_get {   // where m elements in a row match the value
+  mutable It first; T value; mutable P pred; std::size_t m, none;
+  std::size_t operator()(std::size_t i) const {
+    for (std::size_t j = 0; j < m; j++) if (!pred(first[i + j], value)) return none;
+    return i;
+  }
+};
+template <class It, class It2, class P> struct any_of_get {   // where an element matches one of s
+  mutable It first; mutable It2 s; mutable P pred; std::size_t m, none;
+  std::size_t operator()(std::size_t i) const {
+    for (std::size_t j = 0; j < m; j++) if (pred(first[i], s[j])) return i;
+    return none;
+  }
+};
+template <class It, class C> struct not_heap_get {   // where element i + 1 is above its parent
+  mutable It first; mutable C comp; std::size_t none;
+  std::size_t operator()(std::size_t i) const { return comp(first[i / 2], first[i + 1]) ? i + 1 : none; }
+};
+template <class It, class Out> struct rotate_copy_body {
+  mutable It first; mutable Out out; std::size_t mid, n;
+  void operator()(std::size_t i) const { out[i] = first[i + mid < n ? i + mid : i + mid - n]; }
+};
+
+// ---- the set operations on sorted ranges ----
+template <class A, class V, class C> inline std::size_t lower_of(A &a, std::size_t n, const V &v, C &comp) {
+  std::size_t lo = 0, hi = n;
+  while (lo < hi) {
+    const std::size_t mid = lo + (hi - lo) / 2;
+    if (comp(a[mid], v)) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+// Element i of a has r equal ones before it in a. In: it is kept when b has more than r equal ones (the intersection); otherwise
+// when b has not (the difference). b's element r after its first one that is not before a[i] is an equal one or a later one.
+template <class It, class It2, class C, bool In> struct set_keep {
+  mutable It a; mutable It2 b; mutable C comp; std::size_t nb;
+  bool operator()(std::size_t i) const {
+    const std::size_t r = i - lower_of(a, i, a[i], comp), at = lower_of(b, nb, a[i], comp) + r;
+    const bool more = at < nb && !comp(a[i], b[at]);
+    return In ? more : !more;
+  }
+};
+template <class Keep> struct not_kept_get {
+  mutable Keep keep; std::size_t none;
+  std::size_t operator()(std::size_t i) const { return keep(i) ? none : i; }
+};
+template <class T> inline T *temporary(std::size_t n) {
+  return static_cast<T *>(::operator new((n ? n : 1) * sizeof(T), std::align_val_t(alignof(T) > 64 ? alignof(T) : 64)));
+}
+template <class T> inline void release(T *t) { ::operator delete(t, std::align_val_t(alignof(T) > 64 ? alignof(T) : 64)); }
+template <class It1, class It2, class Out, class C> inline void merge_indices(It1 a, std::size_t na, It2 b, std::size_t nb, Out out, C comp) {
+  const std::size_t n = na + nb;
+  if (n == 0) return;
+  const std::size_t tasks = task_count(n, 2048);
+  launch_tasks(merge_body<It1, It2, Out, C>{a, b, out, comp, na, nb, (n + tasks - 1) / tasks}, tasks);
+}
+// a's elements, then of each run of equal ones those that b has more of: a merge of a with what is left of b
+template <class It1, class It2, class Out, class C> std::size_t union_indices(It1 a, std::size_t na, It2 b, std::size_t nb, Out out, C comp) {
+  using T = typename std::iterator_traits<It2>::value_type;
+  T *t = temporary<T>(nb);
+  const std::size_t kept = compact_indices<It2, T *, T *, set_keep<It2, It1, C, false>, false>(b, t, t, nb, {b, a, comp, na});
+  merge_indices(a, na, t, kept, out, comp);
+  release(t);
+  return na + kept;
+}
+// what is left of each range without the other's
+template <class It1, class It2, class Out, class C> std::size_t symmetric_indices(It1 a, std::size_t na, It2 b, std::size_t nb, Out out, C comp) {
+  using T1 = typename std::iterator_traits<It1>::value_type;
+  using T2 = typename std::iterator_traits<It2>::value_type;
+  T1 *ta = temporary<T1>(na);
+  T2 *tb = temporary<T2>(nb);
+  const std::size_t ka = compact_indices<It1, T1 *, T1 *, set_keep<It1, It2, C, false>, false>(a, ta, ta, na, {a, b, comp, nb});
+  const std::size_t kb = compact_indices<It2, T2 *, T2 *, set_keep<It2, It1, C, false>, false>(b, tb, tb, nb, {b, a, comp, na});
+  merge_indices(ta, ka, tb, kb, out, comp);
+  release(ta);
+  release(tb);
+  return ka + kb;
+}
+// the two runs of a range into one, through a second array
+template <class It, class C> void merge_in_place(It first, std::size_t na, std::size_t nb, C comp) {
+  using T = typename std::iterator_traits<It>::value_type;
+  T *t = temporary<T>(na + nb);
+  merge_indices(first, na, first + na, nb, t, comp);
+  launch(copy_back_body<T, It>{t, first}, na + nb);
+  release(t);
+}
+
 // A stable sort: each piece is sorted by merging (runs of 16 by insertion first), then the pieces are merged pair by pair, each
 // merge cut into as many tasks as there are pieces: a task finds by bisection where its part of the output begins in both runs.
 template <class A, class B, class C>

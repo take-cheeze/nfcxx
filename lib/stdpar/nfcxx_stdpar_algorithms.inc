@@ -571,6 +571,230 @@ Out exclusive_scan(NFCXX_PAR_UNSEQ p, It first, It last, Out out, T init) {
   return std::transform_exclusive_scan(p, first, last, out, init, plus<>(), nfcxx_stdpar::same{});
 }
 
+// ---- searches for a sequence ----
+template <class It, class It2, class P>
+It search(NFCXX_PAR_UNSEQ , It first, It last, It2 s, It2 s_last, P pred) {
+  if constexpr (nfcxx_stdpar::random_access<It> && nfcxx_stdpar::random_access<It2>) {
+    const size_t n = static_cast<size_t>(last - first), m = static_cast<size_t>(s_last - s);
+    if (m == 0) return first;
+    if (m > n) return last;
+    const size_t at = nfcxx_stdpar::reduce_indices(n - m + 1, n, nfcxx_stdpar::match_get<It, It2, P>{first, s, pred, m, n}, nfcxx_stdpar::least{});
+    return first + at;
+  } else {
+    return std::search(first, last, s, s_last, pred);
+  }
+}
+template <class It, class It2>
+It search(NFCXX_PAR_UNSEQ p, It first, It last, It2 s, It2 s_last) {
+  return std::search(p, first, last, s, s_last, equal_to<>());
+}
+template <class It, class It2, class P>
+It find_end(NFCXX_PAR_UNSEQ , It first, It last, It2 s, It2 s_last, P pred) {
+  if constexpr (nfcxx_stdpar::random_access<It> && nfcxx_stdpar::random_access<It2>) {
+    const size_t n = static_cast<size_t>(last - first), m = static_cast<size_t>(s_last - s);
+    if (m == 0 || m > n) return last;
+    const size_t at = nfcxx_stdpar::reduce_indices(n - m + 1, size_t(0), nfcxx_stdpar::last_match_get<It, It2, P>{first, s, pred, m}, nfcxx_stdpar::greatest{});
+    return at ? first + (at - 1) : last;
+  } else {
+    return std::find_end(first, last, s, s_last, pred);
+  }
+}
+template <class It, class It2>
+It find_end(NFCXX_PAR_UNSEQ p, It first, It last, It2 s, It2 s_last) {
+  return std::find_end(p, first, last, s, s_last, equal_to<>());
+}
+template <class It, class Size, class T, class P>
+It search_n(NFCXX_PAR_UNSEQ , It first, It last, Size count, const T &value, P pred) {
+  if constexpr (nfcxx_stdpar::random_access<It>) {
+    const size_t n = static_cast<size_t>(last - first);
+    if (count <= 0) return first;
+    const size_t m = static_cast<size_t>(count);
+    if (m > n) return last;
+    return first + nfcxx_stdpar::reduce_indices(n - m + 1, n, nfcxx_stdpar::run_get<It, T, P>{first, value, pred, m, n}, nfcxx_stdpar::least{});
+  } else {
+    return std::search_n(first, last, count, value, pred);
+  }
+}
+template <class It, class Size, class T>
+It search_n(NFCXX_PAR_UNSEQ p, It first, It last, Size count, const T &value) {
+  return std::search_n(p, first, last, count, value, equal_to<>());
+}
+template <class It, class It2, class P>
+It find_first_of(NFCXX_PAR_UNSEQ , It first, It last, It2 s, It2 s_last, P pred) {
+  if constexpr (nfcxx_stdpar::random_access<It> && nfcxx_stdpar::random_access<It2>) {
+    const size_t n = static_cast<size_t>(last - first), m = static_cast<size_t>(s_last - s);
+    if (n == 0 || m == 0) return last;
+    return first + nfcxx_stdpar::reduce_indices(n, n, nfcxx_stdpar::any_of_get<It, It2, P>{first, s, pred, m, n}, nfcxx_stdpar::least{});
+  } else {
+    return std::find_first_of(first, last, s, s_last, pred);
+  }
+}
+template <class It, class It2>
+It find_first_of(NFCXX_PAR_UNSEQ p, It first, It last, It2 s, It2 s_last) {
+  return std::find_first_of(p, first, last, s, s_last, equal_to<>());
+}
+
+// ---- the tests of a heap ----
+template <class It, class C>
+It is_heap_until(NFCXX_PAR_UNSEQ , It first, It last, C comp) {
+  if constexpr (nfcxx_stdpar::random_access<It>) {
+    const size_t n = static_cast<size_t>(last - first);
+    if (n < 2) return last;
+    return first + nfcxx_stdpar::reduce_indices(n - 1, n, nfcxx_stdpar::not_heap_get<It, C>{first, comp, n}, nfcxx_stdpar::least{});
+  } else {
+    return std::is_heap_until(first, last, comp);
+  }
+}
+template <class It>
+It is_heap_until(NFCXX_PAR_UNSEQ p, It first, It last) {
+  return std::is_heap_until(p, first, last, less<>());
+}
+template <class It, class C>
+bool is_heap(NFCXX_PAR_UNSEQ p, It first, It last, C comp) {
+  return std::is_heap_until(p, first, last, comp) == last;
+}
+template <class It>
+bool is_heap(NFCXX_PAR_UNSEQ p, It first, It last) {
+  return std::is_heap_until(p, first, last, less<>()) == last;
+}
+
+// ---- rotations: in place as three reversals ----
+template <class It>
+It rotate(NFCXX_PAR_UNSEQ p, It first, It middle, It last) {
+  if constexpr (nfcxx_stdpar::random_access<It>) {
+    if (first == middle) return last;
+    if (middle == last) return first;
+    std::reverse(p, first, middle);
+    std::reverse(p, middle, last);
+    std::reverse(p, first, last);
+    return first + (last - middle);
+  } else {
+    return std::rotate(first, middle, last);
+  }
+}
+template <class It, class Out>
+Out rotate_copy(NFCXX_PAR_UNSEQ , It first, It middle, It last, Out out) {
+  if constexpr (nfcxx_stdpar::random_access<It> && nfcxx_stdpar::random_access<Out>) {
+    const size_t n = static_cast<size_t>(last - first);
+    nfcxx_stdpar::launch(nfcxx_stdpar::rotate_copy_body<It, Out>{first, out, static_cast<size_t>(middle - first), n}, n);
+    return out + n;
+  } else {
+    return std::rotate_copy(first, middle, last, out);
+  }
+}
+
+// ---- moves: for a type that a copy of its bytes makes, the copies ----
+template <class It, class Out>
+Out move(NFCXX_PAR_UNSEQ p, It first, It last, Out out) {
+  if constexpr (nfcxx_stdpar::random_access<It> && nfcxx_stdpar::random_access<Out> && is_trivially_copyable_v<typename iterator_traits<It>::value_type>)
+    return std::copy(p, first, last, out);
+  else
+    return std::move(first, last, out);
+}
+template <class It, class Out>
+Out uninitialized_move(NFCXX_PAR_UNSEQ p, It first, It last, Out out) {
+  if constexpr (nfcxx_stdpar::random_access<It> && nfcxx_stdpar::random_access<Out> && is_trivially_copyable_v<typename iterator_traits<Out>::value_type>)
+    return std::copy(p, first, last, out);
+  else
+    return std::uninitialized_move(first, last, out);
+}
+template <class It, class Size, class Out>
+pair<It, Out> uninitialized_move_n(NFCXX_PAR_UNSEQ p, It first, Size n, Out out) {
+  if constexpr (nfcxx_stdpar::random_access<It> && nfcxx_stdpar::random_access<Out> && is_trivially_copyable_v<typename iterator_traits<Out>::value_type>) {
+    if (n <= 0) return {first, out};
+    return {first + n, std::copy_n(p, first, n, out)};
+  } else {
+    return std::uninitialized_move_n(first, n, out);
+  }
+}
+
+// ---- the set operations on sorted ranges ----
+template <class It1, class It2, class C>
+bool includes(NFCXX_PAR_UNSEQ , It1 first, It1 last, It2 second, It2 last2, C comp) {
+  if constexpr (nfcxx_stdpar::random_access<It1> && nfcxx_stdpar::random_access<It2>) {
+    const size_t na = static_cast<size_t>(last - first), nb = static_cast<size_t>(last2 - second);
+    if (nb == 0) return true;
+    if (nb > na) return false;
+    using Keep = nfcxx_stdpar::set_keep<It2, It1, C, true>;
+    return nfcxx_stdpar::reduce_indices(nb, nb, nfcxx_stdpar::not_kept_get<Keep>{Keep{second, first, comp, na}, nb}, nfcxx_stdpar::least{}) == nb;
+  } else {
+    return std::includes(first, last, second, last2, comp);
+  }
+}
+template <class It1, class It2>
+bool includes(NFCXX_PAR_UNSEQ p, It1 first, It1 last, It2 second, It2 last2) {
+  return std::includes(p, first, last, second, last2, less<>());
+}
+template <class It1, class It2, class Out, class C>
+Out set_intersection(NFCXX_PAR_UNSEQ , It1 first, It1 last, It2 second, It2 last2, Out out, C comp) {
+  if constexpr (nfcxx_stdpar::random_access<It1> && nfcxx_stdpar::random_access<It2> && nfcxx_stdpar::random_access<Out>)
+    return out + nfcxx_stdpar::compact_indices<It1, Out, Out, nfcxx_stdpar::set_keep<It1, It2, C, true>, false>(
+        first, out, out, static_cast<size_t>(last - first), {first, second, comp, static_cast<size_t>(last2 - second)});
+  else
+    return std::set_intersection(first, last, second, last2, out, comp);
+}
+template <class It1, class It2, class Out>
+Out set_intersection(NFCXX_PAR_UNSEQ p, It1 first, It1 last, It2 second, It2 last2, Out out) {
+  return std::set_intersection(p, first, last, second, last2, out, less<>());
+}
+template <class It1, class It2, class Out, class C>
+Out set_difference(NFCXX_PAR_UNSEQ , It1 first, It1 last, It2 second, It2 last2, Out out, C comp) {
+  if constexpr (nfcxx_stdpar::random_access<It1> && nfcxx_stdpar::random_access<It2> && nfcxx_stdpar::random_access<Out>)
+    return out + nfcxx_stdpar::compact_indices<It1, Out, Out, nfcxx_stdpar::set_keep<It1, It2, C, false>, false>(
+        first, out, out, static_cast<size_t>(last - first), {first, second, comp, static_cast<size_t>(last2 - second)});
+  else
+    return std::set_difference(first, last, second, last2, out, comp);
+}
+template <class It1, class It2, class Out>
+Out set_difference(NFCXX_PAR_UNSEQ p, It1 first, It1 last, It2 second, It2 last2, Out out) {
+  return std::set_difference(p, first, last, second, last2, out, less<>());
+}
+// (these two go through a second array)
+template <class It1, class It2, class Out, class C>
+Out set_union(NFCXX_PAR_UNSEQ , It1 first, It1 last, It2 second, It2 last2, Out out, C comp) {
+  if constexpr (nfcxx_stdpar::random_access<It1> && nfcxx_stdpar::random_access<It2> && nfcxx_stdpar::random_access<Out> &&
+                is_trivially_copyable_v<typename iterator_traits<It2>::value_type>) {
+    const size_t na = static_cast<size_t>(last - first), nb = static_cast<size_t>(last2 - second);
+    if (na + nb < 4096) return std::set_union(first, last, second, last2, out, comp);
+    return out + nfcxx_stdpar::union_indices(first, na, second, nb, out, comp);
+  } else {
+    return std::set_union(first, last, second, last2, out, comp);
+  }
+}
+template <class It1, class It2, class Out>
+Out set_union(NFCXX_PAR_UNSEQ p, It1 first, It1 last, It2 second, It2 last2, Out out) {
+  return std::set_union(p, first, last, second, last2, out, less<>());
+}
+template <class It1, class It2, class Out, class C>
+Out set_symmetric_difference(NFCXX_PAR_UNSEQ , It1 first, It1 last, It2 second, It2 last2, Out out, C comp) {
+  if constexpr (nfcxx_stdpar::random_access<It1> && nfcxx_stdpar::random_access<It2> && nfcxx_stdpar::random_access<Out> &&
+                is_trivially_copyable_v<typename iterator_traits<It1>::value_type> && is_trivially_copyable_v<typename iterator_traits<It2>::value_type>) {
+    const size_t na = static_cast<size_t>(last - first), nb = static_cast<size_t>(last2 - second);
+    if (na + nb < 4096) return std::set_symmetric_difference(first, last, second, last2, out, comp);
+    return out + nfcxx_stdpar::symmetric_indices(first, na, second, nb, out, comp);
+  } else {
+    return std::set_symmetric_difference(first, last, second, last2, out, comp);
+  }
+}
+template <class It1, class It2, class Out>
+Out set_symmetric_difference(NFCXX_PAR_UNSEQ p, It1 first, It1 last, It2 second, It2 last2, Out out) {
+  return std::set_symmetric_difference(p, first, last, second, last2, out, less<>());
+}
+template <class It, class C>
+void inplace_merge(NFCXX_PAR_UNSEQ , It first, It middle, It last, C comp) {
+  if constexpr (nfcxx_stdpar::random_access<It> && is_trivially_copyable_v<typename iterator_traits<It>::value_type>) {
+    const size_t na = static_cast<size_t>(middle - first), nb = static_cast<size_t>(last - middle);
+    if (na + nb < 4096) std::inplace_merge(first, middle, last, comp);
+    else nfcxx_stdpar::merge_in_place(first, na, nb, comp);
+  } else {
+    std::inplace_merge(first, middle, last, comp);
+  }
+}
+template <class It>
+void inplace_merge(NFCXX_PAR_UNSEQ p, It first, It middle, It last) {
+  std::inplace_merge(p, first, middle, last, less<>());
+}
+
 // ---- sorts: both are the stable one ----
 template <class It, class C>
 void stable_sort(NFCXX_PAR_UNSEQ , It first, It last, C comp) {
