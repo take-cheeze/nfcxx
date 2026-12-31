@@ -1978,7 +1978,8 @@ prepended|none|module M; def initialize; end; end; class H; prepend M; def initi
 TABLE
 fi
 # TYPE_FLOW, METHOD_LITERAL: `method(:name)` of a literal name that only methods of the program have leaves type flow on, and
-# the parameters of those methods have no kind (the Method's callers give them). A computed name, a builtin's, one of the
+# the parameters of those methods have no kind (the Method's callers give them). A computed name leaves it on too, with
+# the parameters of every method it may name of no kind (METHOD_COMPUTED, the send table below). A builtin's, one of the
 # calls that run a method by its name and a name the program does not define turn it off, as before.
 if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ type_flow_method == $MRBBC_LOWER_ONLY ]]; then
   while IFS='|' read -r label want arg via; do
@@ -2008,7 +2009,7 @@ none|instx:Pt|instx:Pt|def via = 1
 literal|instx:Pt|none|def via = method(:port_in)
 public|instx:Pt|none|def via = public_method(:port_in)
 other|instx:Pt|none|def via(o) = o.method(:port_in)
-computed|none|none|def via(n) = method(n)
+computed|instx:Pt|none|def via(n) = method(n)
 builtin|none|none|def via = method(:puts)
 sender|none|none|def via = method(:send)
 reflective|none|none|def via = method(:instance_variable_set)
@@ -2024,8 +2025,9 @@ fi
 # kind, none of the program's classes for a number) that take the count of arguments (any count with a splat or keywords),
 # or those of the few literal names the name is one of; a writer it may select stores anything. The module then calls
 # mrbbc_send_guard_init (the last column: the runtime refuses the guarded names, lower/type_flow_send_guard.rb and
-# rterr/type_flow_send_guarded.rb). A literal name that is guarded, a computed `method` and a remove_instance_variable the
-# program spells turn the flow off, as do --no-send-guard and --module.
+# rterr/type_flow_send_guarded.rb). A `method` of a computed name is such a send made later, of any count of arguments
+# (METHOD_COMPUTED; rterr/type_flow_method_guarded.rb). A literal name that is guarded, a computed public_method and a
+# remove_instance_variable the program spells turn the flow off, as do --no-send-guard and --module.
 if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ type_flow_send == $MRBBC_LOWER_ONLY ]]; then
   while IFS='|' read -r label want arg two table via; do
     cat > "$work/type_flow_send.rb" <<RUBY
@@ -2075,7 +2077,10 @@ few_guarded|none|none|none|0|def o1(a, b) = 1; def via(f, x) = send(f ? :o1 : :i
 writer|none|none|instx:Pt|1|attr_writer :p; def via(n, v) = send(n, v)
 writer_zero|instx:Pt|instx:Pt|instx:Pt|1|attr_writer :p; def via(n) = send(n)
 literal|none|none|none|0|def via = send(:port_in, 1)
-method|none|none|none|0|def via(n) = method(n)
+method|instx:Pt|none|none|1|def via(n) = method(n)
+method_other|instx:Pt|none|none|1|def via(o, n) = o.method(n)
+method_number|instx:Pt|instx:Pt|instx:Pt|1|def via(n) = 1.method(n)
+public_method|none|none|none|0|def via(n) = public_method(n)
 setter|none|none|instx:Pt|1|def via(n) = send(n, 1); def set(v) = instance_variable_set(:@p, v)
 remover|none|none|none|0|def via(n) = send(n, 1); def set = remove_instance_variable(:@p)
 TABLE
@@ -2085,13 +2090,19 @@ fi
 # parameter fills), of H#use's `pt.tag` (a call's result) and of Pt#twice's `o.tag` (a parameter of another class, none when
 # the program has no type flow).
 # - instance_variable_set of a literal name: that variable has no kind; of a computed name in self: no variable of self's
-#   classes has one (H, a subclass's method; not a class apart). Of a computed name in another receiver, of a class
-#   variable's name, and remove_instance_variable: no type flow.
-# - attr_reader of names known at run time in a class's body: a call with no argument on that class's instances (and its
-#   subclasses' and superclasses') gives anything, and their variables may be nil (the reader may be the method an
-#   initialize calls); another class's calls keep their kinds. A writer, and a reader made in a method, a module, a
-#   `class <<` body or on another receiver: no type flow.
+#   classes has one (H, a subclass's method; not a class apart). Of a computed name in another receiver: no variable of
+#   the receiver's classes (Pt.new's: H keeps its kinds), or of any class when the receiver's class is not known (a
+#   parameter nothing gives, a class itself). Of a class variable's name, and remove_instance_variable: no type flow.
+# - attr_reader of names known at run time in a class's body or in a `def self.` of it: a call with no argument on that
+#   class's instances (and its subclasses' and superclasses') gives anything, and their variables may be nil (the reader
+#   may be the method an initialize calls); another class's calls keep their kinds. With a writer (attr_writer,
+#   attr_accessor) the variables of those classes have no kind either. An accessor made in a module, a `class <<` body,
+#   another object's method or on another receiver: no type flow.
 # - method(:[]=): type flow stays on; method(:each) turns it off.
+# - ALIAS_BY_NAME: an alias of a method of the program's leaves type flow on. An alias (or alias_method) of send, of another
+#   name the flow reads where it is spelled (instance_variable_set, instance_eval, define_method, method, new, require,
+#   alias_method), of such an alias, and an alias_method of computed names or on another receiver: no type flow. Nor with
+#   method(:send), public_method, instance_method, :send.to_proc and &:send.
 if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ type_flow_reflect == $MRBBC_LOWER_ONLY ]]; then
   while IFS='|' read -r label want use flow via; do
     cat > "$work/type_flow_reflect.rb" <<RUBY
@@ -2128,7 +2139,11 @@ set_literal|none|instx:Pt|instx:Pt|def via(v) = instance_variable_set(:@p, v)
 set_literal_other|none|instx:Pt|instx:Pt|def via(o, v) = o.instance_variable_set(:@p, v)
 set_computed|none|none|instx:Pt|def via(n, v) = instance_variable_set(n, v)
 set_computed_block|none|none|instx:Pt|def via(h) = h.each { |n, v| instance_variable_set(n, v) }
-set_computed_other|none|none|none|def via(o, n, v) = o.instance_variable_set(n, v)
+set_computed_other|none|none|instx:Pt|def via(o, n, v) = o.instance_variable_set(n, v)
+set_computed_known|instx:Pt|instx:Pt|instx:Pt|def via(n, v) = Pt.new.instance_variable_set(n, v)
+set_computed_known_own|none|none|instx:Pt|def via(n, v) = H.new(1).instance_variable_set(n, v)
+set_computed_class|none|none|instx:Pt|def via(n, v) = Pt.instance_variable_set(n, v)
+set_computed_module|instx:Pt|instx:Pt|instx:Pt|def via = 1; end; module M; def set(n, v) = instance_variable_set(n, v)
 set_apart|instx:Pt|instx:Pt|instx:Pt|def via = 1; end; class Q; def q(n, v) = instance_variable_set(n, v)
 set_sub|none|none|instx:Pt|def via = 1; end; class S < H; def q(n, v) = instance_variable_set(n, v)
 set_class_var|none|none|none|def via(v) = instance_variable_set(:@@p, v)
@@ -2136,14 +2151,40 @@ remove|none|none|none|def via = remove_instance_variable(:@p)
 reader|none|none|instx:Pt|[:a].each { |n| attr_reader n }
 reader_sub|none|none|instx:Pt|def via = 1; end; class S < H; [:a].each { |n| attr_reader n }
 reader_apart|instx:Pt|instx:Pt|instx:Pt|def via = 1; end; class Q; [:a].each { |n| attr_reader n }
-writer|none|none|none|[:a].each { |n| attr_writer n }
-accessor|none|none|none|[:a].each { |n| attr_accessor n }
-reader_method|none|none|none|def self.mk(n) = attr_reader(n)
+writer|none|none|instx:Pt|[:a].each { |n| attr_writer n }
+accessor|none|none|instx:Pt|[:a].each { |n| attr_accessor n }
+reader_method|none|none|instx:Pt|def self.mk(n) = attr_reader(n)
+reader_method_block|none|none|instx:Pt|def self.mk(a) = a.each { |n| attr_reader n }
+writer_method|none|none|instx:Pt|def self.mk(n) = attr_accessor(n)
+writer_apart|instx:Pt|instx:Pt|instx:Pt|def via = 1; end; class Q; [:a].each { |n| attr_writer n }
+reader_obj_method|none|none|none|def via = 1; end; K = Class.new; def K.mk(n) = attr_reader(n); class Q
+reader_module_method|none|none|none|def via = 1; end; module M; def self.mk(n) = attr_reader(n)
+reader_instance_method|none|none|none|def mk(n) = self.class.attr_reader(n)
 reader_module|none|none|none|def via = 1; end; module M; [:a].each { |n| attr_reader n }
 reader_singleton|none|none|none|class << self; [:a].each { |n| attr_reader n }; end
 reader_other|none|none|none|def self.mk(k, n) = k.attr_reader(n)
 method_builtin|instx:Pt|instx:Pt|instx:Pt|def via(a) = a.method(:[]=)
 method_other_builtin|none|instx:Pt|none|def via(a) = a.method(:each)
+alias_plain|instx:Pt|instx:Pt|instx:Pt|alias other2 other
+alias_send|none|instx:Pt|none|alias snd send
+alias_under|none|instx:Pt|none|alias snd __send__
+alias_public|none|instx:Pt|none|alias_method :snd, :public_send
+alias_chain|none|instx:Pt|none|alias one send; alias two one
+alias_ivset|none|instx:Pt|none|alias set instance_variable_set
+alias_eval|none|instx:Pt|none|alias ev instance_eval
+alias_define|none|instx:Pt|none|class << self; alias dm define_method; end
+alias_method_of|none|instx:Pt|none|alias m method
+alias_new|none|instx:Pt|none|class << self; alias make new; end
+alias_require|none|instx:Pt|none|alias req require
+alias_computed|none|none|none|def self.mk(a, b) = alias_method(a, b)
+alias_computed_old|none|none|none|def self.mk(b) = alias_method(:snd, b)
+alias_other|none|none|none|def self.mk(k) = k.alias_method(:snd, :send)
+alias_alias|none|instx:Pt|none|alias am alias_method
+method_send|none|instx:Pt|none|def via = method(:send)
+public_method_send|none|instx:Pt|none|def via = public_method(:__send__)
+instance_method_send|none|instx:Pt|none|def via = H.instance_method(:send).bind(self)
+proc_send|none|instx:Pt|none|def via = :send.to_proc
+amp_send|none|instx:Pt|none|def via(a) = a.map(&:send)
 TABLE
 fi
 

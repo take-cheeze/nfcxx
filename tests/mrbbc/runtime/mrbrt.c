@@ -24066,14 +24066,16 @@ static int send_guard_has(const char *names, const char *key) {
   }
   return 0;
 }
-static __attribute__((noinline)) void send_guard_check(const char *key, int id) {
+static __attribute__((noinline)) void send_guard_check_of(const char *what, const char *key, int id) {
   if (send_guard_has(send_guard_strict, key) || (id < 0 && send_guard_has(send_guard_own, key))) {
     char msg[320];
     snprintf(msg, sizeof msg,
-             "a computed send of '%s' is not supported in a program with type flow (--no-send-guard lowers it without the flow)", key);
+             "a computed %s of '%s' is not supported in a program with type flow (--no-send-guard lowers it without the flow)",
+             what, key);
     mrbbc_raise("NotImplementedError", msg);
   }
 }
+static void send_guard_check(const char *key, int id) { send_guard_check_of("send", key, id); }
 
 static int static_mixins; /* (--static-mixins) */
 void mrbbc_static_mixins(void) { static_mixins = 1; }
@@ -24269,13 +24271,24 @@ static inline void dyn_send_keep(const MV *recv, const MV *name, const char *key
 }
 #endif
 
+/* a Symbol of the program's whose text the runtime does not keep: its method is looked up by the Symbol (find_sym_override),
+ * and it is no name the checks by text know */
+static int sym_no_text(const MV *name) {
+#if !MRBBC_NO_SYMTAB
+  return tag_of(name) == MRBBC_SYM && sym_static_p(sym_index(name)) && sym_index(name) >= SYM_STATIC_BASE + symtab_n;
+#else
+  (void)name;
+  return 0;
+#endif
+}
+
 int mrbbc_find_dyn(const MV *recv, const MV *name, long argc, long kw, int pub) {
   {
     const int kept = dyn_send_hit(recv, name, argc, kw, pub);
     if (kept != -2) return kept;
   }
 #if !MRBBC_NO_SYMTAB
-  if (tag_of(name) == MRBBC_SYM && sym_static_p(sym_index(name)) && sym_index(name) >= SYM_STATIC_BASE + symtab_n) {
+  if (sym_no_text(name)) {
     int found;
     find_sym_override = sym_index(name);
     found = pub ? mrbbc_find_send(recv, NULL, argc, kw) : mrbbc_find_any(recv, NULL, argc, kw);
@@ -27341,6 +27354,10 @@ static int send_splat_rest(MV *ret, const MV *recv, const MV *ary, MV *blk, int 
   id = dyn_send_hit(recv, &a->items[0], n - kw, kw, pub); /* (DYN_SEND_CACHE) */
   key = id == -2 ? name_cstr(&a->items[0], buf, sizeof buf) : NULL;
   if (id == -2) {
+    /* (as mrbbc_find_dyn: a rebinder's name is refused before the lookup. Any other name the program does not use
+     * statically names no method here: the lookup misses, and the send is a NoMethodError or a builtin's) */
+    if (!sym_no_text(&a->items[0]) && in_sorted(rebinders, sizeof rebinders / sizeof rebinders[0], key))
+      static_dyn_check(recv, key);
     id = pub ? mrbbc_find_send(recv, key, n - kw, kw) : mrbbc_find_any(recv, key, n - kw, kw);
     if (send_guard_strict != NULL) send_guard_check(key, id); /* (COMPUTED_SEND_GUARD) */
     dyn_send_keep(recv, &a->items[0], key, n - kw, kw, pub, id);
@@ -31304,6 +31321,10 @@ void mrbbc_method_new(MV *dst, const MV *recv, const MV *name) {
   if (d == NULL && builtin < 0 && tag_of(&roots[0]) != MRBBC_CLS && host_stream_fd(&roots[0]) < 0 &&
       (method_kernel_call(NULL, key, NULL, 0) || (builtin_name(key) && !core_lacks_method(CORE_LISTS_CUT, &roots[0], key))))
     builtin = METHOD_BY_NAME;
+  /* COMPUTED_SEND_GUARD: the Method runs what a computed send of the name would (the lowering's type flow allows for a
+   * `method` of a computed name as for that send): a guarded name is refused here, an own name unless the receiver has
+   * a method of the program's of it. (A literal name the flow reads is never a guarded one in a program with the table.) */
+  if (send_guard_strict != NULL) send_guard_check_of("method", key, d != NULL && d->id >= 0 ? d->id : -1);
   if (d == NULL && builtin < 0) {
     /* a core method the prelude has as __super__NAME (`constants.map(&method(:const_get))`) */
     MClass *start = tag_of(&roots[0]) == MRBBC_CLS ? class_value_start(&roots[0]) : class_of_value(&roots[0]);

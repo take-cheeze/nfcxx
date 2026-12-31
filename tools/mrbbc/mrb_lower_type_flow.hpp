@@ -20,7 +20,7 @@ int flow_ivar(int id, const std::string &iv) {
     Quiet() { ++g_arrs.quiet; }
     ~Quiet() { --g_arrs.quiet; }
   } quiet;
-  if (g_flow.ivar_none.count(iv) != 0 || g_flow.covered.count(id) == 0) return kTyNone;
+  if (g_flow.ivar_none.count(iv) != 0 || g_flow.covered.count(id) == 0 || g_flow.ivar_all) return kTyNone;
   // (IVAR_SET: a method of a class the object may be of stores variables of names it computes)
   for (const int d : g_flow.related[static_cast<std::size_t>(id)]) {
     if (g_flow.ivar_any.count(d) != 0) return kTyNone;
@@ -183,7 +183,9 @@ int flow_result(const Shared &sh, int recv, const std::string &name, long argc) 
   } quiet;
   if (recv == kTyBot) return kTyBot;
   // RUNTIME_READERS: a call with no argument (argc -1: of a count not known) may be a reader's made at run time
-  if (argc <= 0 && flow_dyn_reach(recv)) return kTyNone;
+  // (RUNTIME_WRITERS: and one of a name= with an argument a writer's)
+  if ((argc <= 0 || (g_flow.dyn_writers && argc == 1 && !name.empty() && name.back() == '=')) && flow_dyn_reach(recv))
+    return kTyNone;
   if (sh.methods_named.count(name) == 0 || flow_mm_reach(sh, recv, name)) return kTyNone;
   auto known = g_flow.bindable.find(name);
   if (known == g_flow.bindable.end())
@@ -822,7 +824,7 @@ std::vector<std::string> flow_guard_names(bool strict) {
   if (strict) {
     out = kFlowComputed;
     out.insert(kFlowBySymbol.begin(), kFlowBySymbol.end());
-    out.insert({"to_proc", "initialize"});
+    out.insert({"to_proc", "initialize", "alias_method"});
   } else {
     out = {"require", "require_relative", "load", "autoload", "new", "include", "extend", "prepend", "attr", "attr_reader",
            "attr_writer", "attr_accessor", "instance_variable_get"};
@@ -879,22 +881,36 @@ std::vector<int> flow_send_names(const Shared &sh, int recv, const std::set<std:
 // class of the program's (or in a block of the body that runs with the class as self): g_flow.dyn_classes gets the classes.
 // A reader made anywhere else (a method's or a module's body, a `class <<` body, a receiver other than self, a computed
 // send of attr_reader) is on a class the lowering does not know.
+// A site in a `def self.name` of such a class's body (or a block of it with the method's self) is one too: self there is
+// the class or a subclass of it, never a singleton class.
+// RUNTIME_WRITERS: with a writer among them (attr_writer, attr_accessor), a store of no known kind to any variable of
+// those classes (g_flow.ivar_any, as an instance_variable_set of a computed name in self).
 bool flow_dyn_readers(const Shared &sh) {
-  if (sh.dyn_any_scope || sh.dyn_attr_send || sh.dyn_attr_ireps.empty()) return false;
+  if (sh.dyn_other_scope || sh.dyn_attr_send || sh.dyn_attr_ireps.empty()) return false;
+  std::map<const mrb::Irep *, std::string> self_defs;
+  for (const auto &entry : g_binding.singletons) {
+    for (const mrb::Irep *body : entry.second) self_defs.emplace(body, entry.first.first);
+  }
   std::set<int> classes;
   for (const mrb::Irep *irep : sh.dyn_attr_ireps) {
     const auto home = sh.frame_owner.find(irep);
     const mrb::Irep *top = home == sh.frame_owner.end() ? irep : home->second;
-    if (std::count(sh.classes.begin(), sh.classes.end(), top) == 0 || sh.sclass_bodies.count(top) != 0) return false;
     if (top != irep && (sh.block_unsafe_all || sh.block_unsafe.count(irep) != 0)) return false;
-    const auto lex = sh.lexical.find(top);
-    if (lex == sh.lexical.end() || lex->second.empty()) return false;
     std::string name;
-    for (char ch : lex->second) name += ch == '|' ? ':' : ch;
+    if (const auto def = self_defs.find(top); def != self_defs.end()) {
+      name = def->second;
+    } else {
+      if (std::count(sh.classes.begin(), sh.classes.end(), top) == 0 || sh.sclass_bodies.count(top) != 0) return false;
+      const auto lex = sh.lexical.find(top);
+      if (lex == sh.lexical.end() || lex->second.empty()) return false;
+      for (char ch : lex->second) name += ch == '|' ? ':' : ch;
+    }
     if (g_class_chain.count(name) == 0 || kCoreSuper.count(name) != 0) return false;
     classes.insert(fact_class(name));
   }
   g_flow.dyn_classes = classes;
+  g_flow.dyn_writers = sh.dyn_writer >= 0;
+  if (g_flow.dyn_writers) g_flow.ivar_any.insert(classes.begin(), classes.end());
   return true;
 }
 
@@ -938,7 +954,24 @@ const char *flow_refusal(const Shared &sh, const std::vector<const mrb::Irep *> 
   if (!g_type_flow || g_module_mode || !g_direct_static_sends) return "off";
   if (sh.direct_disabled || g_self_fact.empty()) return "a rebinding of methods";
   if (g_subclass_unknown || g_chain_unknown_global) return "a class not known";
-  if (sh.dm_id >= 0 || sh.dyn_writer >= 0 || (sh.dyn_reader >= 0 && !flow_dyn_readers(sh))) return "methods defined at run time";
+  if (sh.dm_id >= 0 || ((sh.dyn_reader >= 0 || sh.dyn_writer >= 0) && !flow_dyn_readers(sh))) return "methods defined at run time";
+  // ALIAS_BY_NAME: an alias of a name the flow reads at the sends that spell it (the guarded names, and the loads) is that
+  // call under a name the flow does not read; so is an alias of such an alias. An alias_method the lowering does not read
+  // the two names of (computed names, another receiver's) may be one, and gives a body a name no send of it was read under.
+  auto by_name = [&](const std::string &old) {
+    return flow_guarded_name(old) || old == "require" || old == "require_relative" || old == "load" || old == "autoload" ||
+           old == "alias_method";
+  };
+  {
+    std::set<std::string> bad;
+    for (bool more = true; more;) {
+      more = false;
+      for (const auto &al : sh.aliases) {
+        if ((by_name(al.second) || bad.count(al.second) != 0) && bad.insert(al.first).second) more = true;
+      }
+    }
+    if (!bad.empty()) return "an alias of a call by name";
+  }
   if ((sh.defined.count("method_missing") != 0 || sh.native_names.count("method_missing") != 0) && !flow_mm_local(sh))
     return "method_missing";
   const bool named = options.native_names_given && !sh.native_owners.empty() && !options.type_flow_in.empty();
@@ -960,14 +993,22 @@ const char *flow_refusal(const Shared &sh, const std::vector<const mrb::Irep *> 
       if ((in.op == mrb::OP_SSEND || in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB) &&
           loads.count(sym_at(*irep, in.args.at(1), in.pc)) != 0)
         return "code loaded at run time";
+      if (in.op == mrb::OP_ALIAS && by_name(sym_at(*irep, in.args.at(1), in.pc))) return "an alias of a call by name";
       if (is_send(in.op)) {
         const std::string name = sym_at(*irep, in.args.at(1), in.pc);
+        if (name == "alias_method") {
+          std::string fresh, old;
+          const bool read = in.op == mrb::OP_SSEND && (in.args.at(2) & 0x0f) == 2 && ((in.args[2] >> 4) & 0x0f) == 0 &&
+                            alias_method_names(*irep, insns, i, fresh, old);
+          if (!read) return "an alias of a computed name";
+          if (by_name(old)) return "an alias of a call by name";
+        }
         // (type_class_prepare's blockless_raising_eval: an eval with no block runs no Ruby)
         const bool raises = in.op != mrb::OP_SENDB && in.op != mrb::OP_SSENDB &&
                             (name == "eval" || name == "instance_eval" || name == "class_eval" || name == "module_eval");
         // IVAR_SET: instance_variable_set of a literal name leaves the variables of that name with no kind, in every
-        // class; of a computed name in self, every variable of the classes self may be of. (Any other receiver's class
-        // is not known here: refused below.)
+        // class; of a computed name in self, every variable of the classes self may be of. Any other receiver's class
+        // is the fixpoint's to find (g_flow.ivar_sites).
         if (name == "instance_variable_set" && (in.op == mrb::OP_SEND || in.op == mrb::OP_SSEND) && in.args.at(2) == 2) {
           std::string lit;
           if (literal_name(*irep, insns, i, in.args[0] + 1, lit)) {
@@ -975,7 +1016,8 @@ const char *flow_refusal(const Shared &sh, const std::vector<const mrb::Irep *> 
               g_flow.ivar_none.insert(lit);
               continue;
             }
-          } else if (in.op == mrb::OP_SSEND && flow_ivar_set_self(sh, all, irep)) {
+          } else {
+            if (in.op != mrb::OP_SSEND || !flow_ivar_set_self(sh, all, irep)) g_flow.ivar_sites.insert({irep, in.pc});
             continue;
           }
         }
@@ -995,6 +1037,14 @@ const char *flow_refusal(const Shared &sh, const std::vector<const mrb::Irep *> 
               sh.native_names.count(lit) == 0 && computed.count(lit) == 0 && kFlowBySymbol.count(lit) == 0 && lit != "to_proc" &&
               lit != "new" && lit != "initialize") {
             names.insert(lit);
+            continue;
+          }
+          // METHOD_COMPUTED: `method(name)` of a name no literal gives is a computed send made later, by the Method's
+          // callers: the methods the name may select take anything (the fixpoint's send_sites) and the runtime refuses
+          // a guarded name where it makes the Method (mrbbc_method_new).
+          if (guard && name == "method" && !literal_name(*irep, insns, i, in.args[0] + 1, lit)) {
+            g_flow.send_sites[{irep, in.pc}] = {std::string()};
+            g_flow.method_sites.insert({irep, in.pc});
             continue;
           }
         }
@@ -2036,6 +2086,19 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
             }
             continue;
           }
+          // IVAR_SET: instance_variable_set of a computed name in a receiver that is not a method's self: the variables of
+          // the receiver's class (and by flow_ivar of the classes above and below it) have no kind; of a receiver of no
+          // known class, or a class or module itself, no variable has one.
+          if (!sup && recv != kTyBot && fl.ivar_sites.count({&irep, in.pc}) != 0) {
+            const int rk = ty_strip_nil(recv);
+            const int id = ty_is_cls(rk) || ty_is_cls_sub(rk) || ty_is_mod(rk) ? -1 : flow_class(recv);
+            if (id >= 0 && static_cast<std::size_t>(id) < fl.related.size() ? fl.ivar_any.insert(id).second
+                                                                           : !std::exchange(fl.ivar_all, true)) {
+              changed = true;
+              ++edits;
+            }
+            if (g_arrs.on) arrs_lose(kind(in.args[0] + 2));
+          }
           // COMPUTED_SEND_GUARD: the methods the send may select get arguments the flow does not follow, and their results
           // go to this send, which has no kind. (The send itself is the builtin's, or the program's own send: below.)
           if (const auto site = sup ? fl.send_sites.end() : fl.send_sites.find({&irep, in.pc}); site != fl.send_sites.end()) {
@@ -2044,7 +2107,7 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
                 if (r >= in.args[0]) arrs_lose(kind(r));
               }
             }
-            const long argc = positional && !kw ? static_cast<long>(n) - 1 : -1;
+            const long argc = positional && !kw && fl.method_sites.count({&irep, in.pc}) == 0 ? static_cast<long>(n) - 1 : -1;
             const std::vector<std::pair<std::string, int>> held = kws;
             const bool held_splat = kw_splat;
             kws.clear();
@@ -2059,6 +2122,10 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
             kws = held;
             kw_splat = held_splat;
           }
+          // (RUNTIME_WRITERS: a writer made at run time keeps its argument in a variable the flow gives no kind)
+          if (g_arrs.on && fl.dyn_writers && !sup && positional && !kw && n == 1 && !name.empty() && name.back() == '=' &&
+              flow_dyn_reach(recv))
+            arrs_lose(kind(in.args[0] + 1));
           const std::size_t passed = passes;
           bool arrs_args_kept = false;  // (the arguments are in parameters with kinds, or the builtin keeps none)
           if (g_arrs.on) {
@@ -2220,7 +2287,8 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
     for (std::size_t q = 0; q < g_arrs.parent.size(); ++q) kept += g_arrs.elem[static_cast<std::size_t>(arrs_find(static_cast<int>(q)))] != kTyNone;
     std::fprintf(stderr, "type_flow: %d rounds; array sites %zu, with elements known %zu\n", g_flow_rounds, g_arrs.parent.size(), kept);
     for (const int c : g_flow.ivar_any)
-      std::fprintf(stderr, "type_flow: %s: an instance_variable_set of a computed name\n", g_fact_classes[static_cast<std::size_t>(c)].c_str());
+      std::fprintf(stderr, "type_flow: %s: stores of computed names (instance_variable_set, writers made at run time)\n", g_fact_classes[static_cast<std::size_t>(c)].c_str());
+    if (g_flow.ivar_all) std::fprintf(stderr, "type_flow: an instance_variable_set of a computed name in a receiver of no known class\n");
     for (const int c : g_flow.dyn_classes)
       std::fprintf(stderr, "type_flow: %s: readers made at run time\n", g_fact_classes[static_cast<std::size_t>(c)].c_str());
     // the instance variables of each class: how many have a kind, and how many of those may be nil

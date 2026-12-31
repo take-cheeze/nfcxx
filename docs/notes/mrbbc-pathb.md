@@ -1690,8 +1690,12 @@ method of the program's of the name takes anything. Any other builtin's name sti
   classes self may be of has a kind (`g_flow.ivar_any`: the class, and by `flow_ivar` every class above or below it). In
   a method of a module: of every class that has the module among its ancestors or a mixin the lowering could not name;
   not in a program that names `extend` (an object's own class is then not known).
-- A computed name in any other receiver, a class variable's name and `remove_instance_variable` turn type flow off, as
-  before. A computed send of `instance_variable_set` is the guard's (`COMPUTED_SEND_GUARD`).
+- A computed name in any other receiver (`g_flow.ivar_sites`): the fixpoint adds the receiver's class to
+  `g_flow.ivar_any` where it has a kind; a receiver of no known class, or a class or module itself, leaves no variable
+  of any class with a kind (`g_flow.ivar_all`): the parameters, results and Array elements keep theirs. The value
+  stored is out of the Array flow.
+- A class variable's name and `remove_instance_variable` turn type flow off, as before. A computed send of
+  `instance_variable_set` is the guard's (`COMPUTED_SEND_GUARD`).
 
 `RUNTIME_READERS`: an `attr_reader` (or `attr`) of names known at run time does not turn type flow off when every one is
 made in the body of a class of the program's, or in a block of that body that runs with the class as self
@@ -1706,15 +1710,41 @@ number, a boolean, nil, a class or a module itself, or an instance of a class ap
 - no variable of such a class counts as set by `initialize` (INIT_HELPERS): the reader may be the method a call in an
   `initialize` runs.
 
-The variables keep their kinds (a reader stores nothing). A writer made at run time (`attr_writer`, `attr_accessor`), a
-reader made in a method, a module, a `class <<` body, on a receiver other than self or by a computed send, and
-`define_method` still turn type flow off. With the classes known, the flow takes a send to an Array or a Hash of a literal
+The variables keep their kinds (a reader stores nothing). A site in a `def self.name` of such a class's body (or in a
+`class << self` def) counts as one of the class's: self there is the class or a subclass, never a singleton class.
+
+`RUNTIME_WRITERS`: with an `attr_writer` or `attr_accessor` among those sites, the classes also get stores of no known
+kind: no variable of theirs has a kind (`g_flow.ivar_any`, as IVAR_SET's computed name in self), a call of a `name=`
+with one argument on a receiver that may reach one gives anything, and an Array given to such a call is out of the flow.
+
+An accessor made in a module's body or method, in a `class <<` body, in another object's method, on a receiver other
+than self or by a computed send, a Struct of members known at run time, a program's own `attr_*` and `define_method`
+still turn type flow off (`Shared::dyn_other_scope`): self there may be a singleton class or any class, and the calls on
+classes and `new` would lose their facts too. With the classes known, the flow takes a send to an Array or a Hash of a literal
 as the builtin's (`arrs_core_name`), as in a program without such readers; the lowering of that send is not changed.
 
 A `require` turns type flow off unless the build says that every file one names is compiled in (`--closed-requires`,
 `MRBBC_CLOSED_REQUIRES`, which a build of several sources sets). A build of one source that is a bundle of the whole
 program says so with `closed_requires: true` (`ScriptWorldMrbbcBuild.build`): optcarrot's bundle does, as its remaining
 requires (`zlib`, `stackprof`) name no file of it and are no-ops in the lowered program.
+
+`METHOD_COMPUTED`: `method(name)` of a name no literal gives is a computed send its Method's callers make later. The site
+is one of the guard's (`g_flow.send_sites`, `method_sites`): every method the receiver may have, of any count of
+parameters, takes anything, an Array the receiver is leaves the flow, and the runtime makes the guard's test where it
+makes the Method (`mrbbc_method_new`: "a computed method of 'name' is not supported ..."). `public_method` of a computed
+name, and a Method given as a block argument (`&m`, "a computed block argument"), still turn type flow off.
+
+The splat form (`send(*args)`, `mrbbc_send_splat`) makes the same two tests where it looks the name up
+(`send_splat_rest`): the static test of a rebinder's name (`static_dyn_check`; a name the program does not use
+statically misses the lookup there, and is a NoMethodError or a builtin's call) and the guard's.
+
+`ALIAS_BY_NAME`: the flow reads the calls by name (`send`, `instance_variable_set`, `define_method`, `method`, `new`,
+`require` and the other guarded names of `COMPUTED_SEND_GUARD`) at the sends that spell them. An `alias` or `alias_method`
+of one of those names, or of such an alias, is that call under a name the flow does not read, so the program has no
+type flow ("an alias of a call by name"); nor with an `alias_method` whose two names the lowering does not read (computed
+names, another receiver: "an alias of a computed name"), which may be one and names a body no send was read under. A
+computed send may not select `alias_method` (the guard's strict names). `method(:send)`, `public_method`,
+`instance_method`, `:send.to_proc` and `&:send` turn type flow off by the rules above.
 
 With `--type-flow-in`, a note says why there is no type flow. `--no-type-flow` turns it off, and `--report-facts` lists the kinds.
 

@@ -406,8 +406,8 @@ bool core_first_send(const Shared &sh, const std::string &name, unsigned n, unsi
 // lookup does not ask so: the runtime refuses a run-time accessor of such a name, Shared::shadow.)
 bool core_program_free(const Shared &sh, const std::string &name, bool native, bool exact, const char *site, bool native_free,
                        bool skip_mixins, bool readers_ok) {
-  const bool readers = sh.dyn_reader >= 0 && !(readers_ok && exact && !g_flow.dyn_classes.empty());
-  if (sh.direct_disabled || sh.dm_id >= 0 || readers || sh.dyn_writer >= 0 || g_chain_unknown_global) return false;
+  const bool readers = (sh.dyn_reader >= 0 || sh.dyn_writer >= 0) && !(readers_ok && exact && !g_flow.dyn_classes.empty());
+  if (sh.direct_disabled || sh.dm_id >= 0 || readers || g_chain_unknown_global) return false;
   // site: what is above the class, and so may give its value a method: Object, Kernel, BasicObject and the modules any of
   // them includes or prepends
   std::set<std::string> above;

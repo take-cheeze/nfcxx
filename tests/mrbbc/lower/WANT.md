@@ -178,6 +178,9 @@ attr_link is CRuby's run (the pinned mruby has no `instance_method`).
 type_flow_method_literal is CRuby's run (the pinned mruby has no `method`).
 type_flow_send_guard and rterr/type_flow_send_guarded are the closed world's own answers: the values are CRuby's, and the
 refusals of a computed send of a guarded name (COMPUTED_SEND_GUARD) are the runtime's NotImplementedError.
-type_flow_ivar_set, type_flow_runtime_readers and type_flow_method_builtin are CRuby's runs (the pinned mruby has no
-instance_variable_set and no `method`).
+type_flow_ivar_set, type_flow_ivar_set_other, type_flow_runtime_readers, type_flow_method_builtin and
+type_flow_method_computed are CRuby's runs
+(the pinned mruby has no instance_variable_set and no `method`).
+type_flow_alias_send is CRuby's run (the pinned mruby has no `send`).
+rterr/type_flow_method_guarded is the runtime's NotImplementedError, as rterr/type_flow_send_guarded.
 float_to_i_short is CRuby's run (the pinned mruby rounds a large Float's digits differently and gives nil for NaN and the infinities).
