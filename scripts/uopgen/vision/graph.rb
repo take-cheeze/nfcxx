@@ -1,0 +1,336 @@
+# frozen_string_literal: true
+# The registry of filters, the command line and the graph building of scripts/vision_ffmpeg.py in Ruby.
+require "json"
+require "shellwords"
+require_relative "frame"
+
+module UopGen
+  module Vision
+    module FFmpeg
+      T = Text
+
+      # A list of frames that a filter makes one after the other, not for outputs of its own.
+      class Results < Array; end
+
+      # name => [pixel formats or nil for all, options' order, ->(frames, options) { frame or frames }]: vision_ffmpeg_filters
+      FILTERS = {}
+      # name => ->(frame, arguments as text, like) {}: FILTERS of vision_ffmpeg.py, which parse their own options
+      BASIC = {}
+
+      module_function
+
+      def filter(name, formats, order, &run) = FILTERS[name] = [formats, order, run]
+
+      def basic(name, &run) = BASIC[name] = run
+
+      # For a filter with one input: the frame that is changed is the result.
+      def one(&f)
+        ->(fs, o) { f.call(fs[0], o) || fs[0] }
+      end
+
+      def grid(text)
+        m = /\A(\d+)x(\d+)\z/.match(text)
+        raise Error, "the grid #{text}" unless m
+
+        [m[1].to_i, m[2].to_i]
+      end
+
+      TWO = %w[xfade blend lut2 overlay maskedthreshold].freeze
+      INPUTS = { "maskedmin" => 3, "maskedmax" => 3, "maskedmerge" => 3, "threshold" => 4, "maskedclamp" => 3, "framepack" => 2,
+                 "freezeframes" => 2, "alphamerge" => 2, "premultiply" => 2, "unpremultiply" => 2, "displace" => 3, "remap" => 3,
+                 "haldclut" => 2, "morpho" => 2, "varblur" => 2, "midequalizer" => 2, "multiply" => 2, "psnr" => 2,
+                 "identity" => 2, "msad" => 2, "ssim" => 2, "corr" => 2, "vif" => 2, "convolve" => 2, "xcorrelate" => 2 }
+               .merge(TWO.to_h { |n| [n, 2] }).freeze
+
+      # How many inputs and outputs a filter has. (The sources, which have none, are not ported.)
+      def pads(name, args)
+        order = ->(fallback) { FILTERS[name]&.fetch(1) || fallback }
+        case name
+        when "split", "hstack", "vstack", "xstack", "xmedian", "mix"
+          o = T.options(name, args, name == "split" ? ["outputs"] : order.(%w[inputs]))
+          n = T.number(o.fetch("outputs", o.fetch("inputs", name == "xmedian" ? "3" : "2"))).to_i
+          n = grid(o["grid"]).inject(:*) if o.key?("grid")
+          name == "split" ? [1, n] : [n, 1]
+        when "concat"
+          o = T.options(name, args, %w[n v a unsafe])
+          raise Error, "concat: of one video and no sound" unless o.fetch("v", "1") == "1" && o.fetch("a", "0") == "0"
+
+          [T.number(o.fetch("n", "2")).to_i, 1]
+        when "interleave" then [T.number(T.options(name, args, ["nb_inputs/n"]).fetch("nb_inputs", "2")).to_i, 1]
+        when "streamselect"
+          o = T.options(name, args, %w[inputs map])
+          [T.number(o.fetch("inputs", "2")).to_i, o.fetch("map", "").split.size]
+        when "extractplanes" then [1, T.options(name, args, ["planes"]).fetch("planes", "r").split("+").size]
+        when "limitdiff" then [2 + (T.switch(T.options(name, args, order.([])).fetch("reference", "0")) ? 1 : 0), 1]
+        when "guided" then [1 + (%w[on 1].include?(T.options(name, args, order.([])).fetch("guidance", "off")) ? 1 : 0), 1]
+        when "scale2ref" then [2, 2]
+        when "mergeplanes" then raise Error, "mergeplanes is not ported to Ruby"
+        else [INPUTS.fetch(name, 1), 1]
+        end
+      end
+
+      # The pixel format that a `format` leaves frames of the format `now` in.
+      def format(name, args, now)
+        o = T.options(name, args, ["pix_fmts"])
+        fmts = o.fetch("pix_fmts", "").split("|", -1).map { |v| ALIAS.fetch(v, v) }
+        fmts = [""] if fmts.empty?
+        return now if name == "noformat" && now && !fmts.include?(now)
+        if name == "noformat" || (!fmts.include?(now) && fmts.size != 1)
+          raise Error, "#{name}=#{args} chooses what to convert #{now || 'the frames'} to"
+        end
+
+        fmt = fmts.include?(now) ? now : fmts[0]
+        raise Error, "the pixel format #{fmt} is not supported (there are #{FORMATS.keys.join(', ')})" unless FORMATS.key?(fmt)
+
+        fmt
+      end
+
+      def known = [*BASIC.keys, *FILTERS.keys, "format", "noformat"]
+
+      # The names of the planes of the second, third and fourth input
+      PREFIX = "uvw"
+      # Filters of several videos, and which frames go together (framesync.c)
+      SYNC = %w[overlay blend hstack vstack xstack xmedian mix lut2 maskedmin maskedmax maskedmerge maskedclamp maskedthreshold limitdiff
+                alphamerge midequalizer haldclut morpho varblur multiply psnr identity msad ssim corr]
+             .to_h { |n| [n, "longest"] }
+             .merge("mergeplanes" => "shortest", "vif" => "shortest", "threshold" => "shortest", "displace" => "first",
+                    "premultiply" => "main", "unpremultiply" => "main", "remap" => "first", "streamselect" => "shortest").freeze
+      OWN_SYNC = %w[xfade concat freezeframes scale2ref].freeze
+
+      # For a filter whose inputs are different videos: [which frames go together, its arguments without that].
+      def across(name, args)
+        return [nil, args] if OWN_SYNC.include?(name)
+        raise Error, "#{name}: of two videos" unless SYNC.key?(name)
+        raise Error, "vif: has no options" if name == "vif" && !args.empty?
+
+        rule = SYNC[name]
+        kept = []
+        (args.empty? ? [] : args.split(":", -1)).each do |part|
+          key, _, value = part.partition("=").map(&:strip)
+          if key == "shortest" && %w[1 true 0 false].include?(value)
+            rule = "shortest" if %w[1 true].include?(value)
+          elsif key == "eof_action" && %w[repeat 0 endall 1].include?(value)
+            rule = "shortest" if %w[endall 1].include?(value)
+          elsif key == "repeatlast" && %w[1 true].include?(value)
+            next
+          elsif key == "duration" && name == "mix" && %w[longest 0 shortest 1 first 2].include?(value)
+            rule = { "0" => "longest", "1" => "shortest", "2" => "first" }.fetch(value, value)
+          elsif %w[shortest eof_action repeatlast ts_sync_mode].include?(key)
+            raise Error, "#{name}: #{part} with two videos"
+          else
+            kept << part
+          end
+        end
+        [rule, kept.join(":")]
+      end
+
+      # A filter graph's text -> the Frame it answers, or if it makes several of one, an Array of them. after: more filters
+      # [name, arguments]; others: for the second input and those behind it, {w:, h:, fmt:, full:, matrix:, field:} or nil.
+      # The sources (`color`, `testsrc`, ...) are not ported.
+      def filters(text, w = nil, h = nil, fmt = nil, like: STOCK, after: [], flags: "", full: nil, matrix: nil, field: nil, edge: [],
+                  timing: nil, others: [])
+        steps, last = text && !text.strip.empty? ? T.link(text, method(:pads)) : [[], nil]
+        after.each_with_index do |(name, args), i|
+          steps << [name, args, [last], [["after", i]]]
+          last = ["after", i]
+        end
+        frames = {}
+        second = ->(k) { k.nil? || k.to_s.start_with?("#") }
+        steps.each_with_index do |(name, args, ins, outs), i|
+          fmt = format(name, args, nil) if fmt.nil? && %w[format noformat].include?(name) && steps.count { |s| s[2].include?(nil) } == 1
+          if !frames.key?(nil) && ins.any? { |k| second.(k) }
+            frames.merge!(inputs(steps, others, fmt, w, h, full, matrix, like, field, edge, timing))
+          end
+          raise Error, "the filter #{name} is not supported (there are #{known.sort.join(', ')})" unless known.include?(name)
+
+          got = ins.map { |k| second.(k) ? Results[*frames.fetch(k).map(&:fork)] : frames.delete(k) }
+          rule = nil
+          sources = got.flat_map { |g| g.map(&:sources) }.inject(Set.new, :|)
+          kinds = got.flat_map { |g| g.map(&:sources) }.uniq
+          rule, args = across(name, args) if kinds.size > 1
+          if got.map { |g| g.map { |f| [f.window, f.view] } }.uniq.size > 1
+            raise Error, "#{name}: its inputs have frames at different times"
+          end
+
+          made = got[0].zip(*got[1..]).map { |mine| run(name, args, mine, steps[(i + 1)..], outs, like, flags) }
+          made.each { |m| m.each_with_index { |f, j| f.sources = name == "scale2ref" ? got[j][0].sources : sources } }
+          made[0][0].syncs << [rule] if rule
+          if made.any? { |m| m.is_a?(Results) }
+            raise Error, "#{name}: behind another filter over time" if made.size > 1
+
+            made[0].each { |f| f.several = true }
+            frames[outs[0]] = made[0]
+          else
+            outs.each_with_index { |o, j| frames[o] = Results[*made.map { |m| m[j] }] }
+          end
+        end
+        got = steps.empty? ? Results[frame(fmt, w, h, full, matrix, like, field, edge, timing: timing)] : frames.fetch(last)
+        together(got) if got[0].inputs.size > 1
+        got.size > 1 ? got : got[0]
+      end
+
+      # The frames of the videos that the graph reads, by the name of their link
+      def inputs(steps, others, fmt, w, h, full, matrix, like, field, edge, timing)
+        first = frame(fmt, w, h, full, matrix, like, field, edge, timing: timing)
+        links = steps.flat_map { |s| s[2] }.select { |k| k.to_s.start_with?("#") }.uniq.sort
+        extra = {}
+        links.each do |name|
+          k = name[1..].to_i
+          o = k <= others.size ? others[k - 1] : nil
+          raise Error, "the graph reads the video of input #{k}, and there is none" unless o
+
+          f = frame(o[:fmt], o[:w], o[:h], o[:full], o[:matrix], like, o[:field], edge, timing: timing)
+          %i[nodes count states edges syncs inputs reports drawn].each { |a| f.public_send("#{a}=", first.public_send(a)) }
+          f.names = FFmpeg.names(PREFIX[k - 1], f.sub.size)
+          f.sources = Set[k]
+          first.inputs << [PREFIX[k - 1], f.first]
+          extra[name] = Results[f]
+        end
+        { nil => Results[first] }.merge(extra)
+      end
+
+      # What a graph of several videos may not have
+      def together(got)
+        f = got[0]
+        rules = f.syncs.uniq
+        # (Python allows the states of the measuring filters of pairs here; they are not ported)
+        if got.size > 1 || f.window != Window.new || !f.view.empty? || !f.states.empty? || !f.edges.empty? || f.several || f.timed
+          raise Error, "a filter over time, and several videos"
+        end
+        if rules.size != 1 || (!%w[longest shortest first main].include?(f.syncs[0][0]) && f.syncs.size != 1)
+          raise Error, "the videos are put together in two ways: #{f.syncs.map { |r| r.join(':') }.sort.join(', ')}"
+        end
+
+        f.flush
+        if f.nodes.any? { |n| !%w[xfade either].include?(n.op_type) && n.inputs.any? { |i| i.split("@", 2)[0] == NUMBER } }
+          raise Error, "a filter that counts the frames, and several videos"
+        end
+      end
+
+      # What a filter makes of the frames of its inputs: a list with a frame for each output, or Results.
+      def run(name, args, mine, _steps, outs, like, flags)
+        f = mine[0]
+        raise Error, "#{name} of gray16le frames: they are only the maps of remap" if name != "remap" && mine.any? { |g| g.fmt == "gray16le" }
+
+        begin
+          if mine.any? { |g| FLOAT_FORMATS.include?(g.fmt) }
+            raise Error, "#{name} of float frames is not ported to Ruby"
+          elsif %w[format noformat].include?(name)
+            f.scale(format(name, args, f.fmt), f.w, f.h, flags)
+          elsif BASIC.key?(name)
+            if name == { "yuv" => "lutrgb", "rgb" => "lutyuv" }[RGB.include?(f.fmt) ? "rgb" : "yuv"] || (name == "lutyuv" && f.fmt == "gray")
+              raise Error, "#{name} would convert #{f.fmt}"
+            end
+
+            BASIC[name].call(f, args, like)
+          else
+            fmts, order, work = FILTERS.fetch(name)
+            mine.each { |g| raise Error, "#{name} would convert #{g.fmt}" unless fmts.include?(g.fmt) }
+            f = work.call(mine, T.options(name, args, order))
+          end
+        rescue Error, RangeLeft, ZeroDivisionError => e
+          raise Error, e.message.include?(name) ? e.message : "#{name}=#{args}: #{e.message}"
+        end
+        f.is_a?(Array) ? f : [f]
+      end
+
+      def frame(fmt, w, h, *marks, timing: nil)
+        if fmt.nil?
+          raise Error, "the pixel format of the frames is not known: begin the filters with format=..., or give -pix_fmt before -i"
+        end
+        raise Error, "the pixel format #{fmt} is not supported (there are #{FORMATS.keys.join(', ')})" unless FORMATS.key?(fmt)
+        raise Error, "the size of the frames is not known: give --size WxH, or -s before -i" if w.nil? || w == 0
+
+        f = Frame.new(fmt, w, h, *marks)
+        f.timing = timing
+        f
+      end
+
+      # --- The command line.
+
+      # Options that do not change what a frame looks like, up to what the encoder does: without and with a value
+      SWITCHES = %w[y n hide_banner nostdin stats nostats an sn dn shortest re noautorotate].freeze
+      VALUES = %w[v loglevel c codec c:v codec:v vcodec c:a codec:a acodec b b:v b:a crf q q:v qp preset tune profile:v level g bf
+                  threads filter_threads filter_complex_threads f r framerate ss t to frames frames:v vframes loop stream_loop
+                  movflags map metadata benchmark_format fps_mode vsync].freeze
+      MARKS = %w[color_range colorspace color_primaries color_trc].freeze # of the output: they are written, not applied
+      SIZES = { "qcif" => "176x144", "cif" => "352x288", "vga" => "640x480", "svga" => "800x600", "xga" => "1024x768",
+                "hd480" => "852x480", "hd720" => "1280x720", "hd1080" => "1920x1080", "uhd2160" => "3840x2160" }.freeze
+
+      def parse_size(text)
+        m = /\A(\d+)x(\d+)\z/.match(SIZES.fetch(text, text))
+        raise Error, "the size #{text}" unless m && m[1].to_i > 0 && m[2].to_i > 0
+
+        [m[1].to_i, m[2].to_i]
+      end
+
+      # An ffmpeg command, as text or as arguments -> {graph:, size:, pix_fmt:, flags:, inputs:, after:}
+      def parse_command(command)
+        args = command.is_a?(String) ? Shellwords.split(command) : command.to_a
+        args = args.drop(1) if !args.empty? && %r{(^|/)ffmpeg[^/]*$}.match?(args[0]) && !args[0].start_with?("-")
+        got = { graph: "", size: nil, pix_fmt: nil, flags: "", inputs: 0 }
+        before = true
+        inp = nil
+        outs = 0
+        last = args.each_index.select { |i| args[i] == "-i" }.max || 0 # what is before it is for an input
+        out_fmt = out_size = simple = nil
+        i = 0
+        while i < args.size
+          a = args[i]
+          if !a.start_with?("-") || a == "-"
+            outs += 1
+            i += 1
+            next
+          end
+          name = a[1..]
+          if SWITCHES.include?(name)
+            i += 1
+            next
+          end
+          raise Error, "no value for #{a}" if i + 1 >= args.size
+
+          value = args[i + 1]
+          i += 2
+          before = i - 2 <= last
+          if name == "i"
+            got[:inputs] += 1
+            inp ||= value
+          elsif %w[vf filter:v filter:v:0 filter_complex lavfi].include?(name)
+            raise Error, "#{a} is not for the output" if before || outs > 0
+            raise Error, "filters given twice" unless got[:graph].empty?
+
+            got[:graph] = value
+            simple = name.start_with?("vf", "filter:")
+          elsif %w[s video_size s:v].include?(name)
+            if before
+              got[:size] = parse_size(value) if got[:inputs] == 0
+            else
+              out_size = parse_size(value)
+            end
+          elsif name == "sws_flags" && !before
+            got[:flags] = value
+          elsif MARKS.include?(name) && !before
+            next
+          elsif %w[pix_fmt pixel_format].include?(name)
+            if before
+              got[:pix_fmt] = ALIAS.fetch(value, value) if got[:inputs] == 0
+            else
+              out_fmt = ALIAS.fetch(value, value)
+            end
+          elsif !VALUES.include?(name)
+            raise Error, "the option #{a} is not known here, and may change the frames"
+          end
+        end
+        raise Error, "no input (-i)" unless inp
+        raise Error, "#{outs} outputs instead of one" unless outs == 1
+
+        m = /(?:^|[=:])(?:s|size)=(\w+)/.match(inp)
+        got[:size] = parse_size(m[1]) if got[:size].nil? && m && inp.include?("=") # a source of lavfi
+        raise Error, "-sws_flags with -filter_complex" if !got[:flags].empty? && !got[:graph].empty? && !simple
+
+        after = out_size ? [["scale", "#{out_size[0]}:#{out_size[1]}"]] : []
+        got.merge(after: after + (out_fmt ? [["format", out_fmt]] : []))
+      end
+    end
+  end
+end
