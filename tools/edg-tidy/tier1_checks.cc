@@ -390,6 +390,16 @@ size_t find_statement_end(const std::vector<Tok> &toks, size_t start) {
       }
     }
   }
+  if (toks[start].is_id("try") && start + 1 < toks.size() && toks[start + 1].kind == EDG_TOK_LBRACE) {
+    size_t end = find_matching(toks, start + 1);
+    while (end != std::string::npos && end + 2 < toks.size() && toks[end + 1].is_id("catch") &&
+           toks[end + 2].kind == EDG_TOK_LPAREN) {
+      const size_t rp = find_matching(toks, end + 2);
+      if (rp == std::string::npos || rp + 1 >= toks.size() || toks[rp + 1].kind != EDG_TOK_LBRACE) break;
+      end = find_matching(toks, rp + 1);
+    }
+    return end;
+  }
   if (toks[start].is_id("do") && start + 1 < toks.size()) {
     size_t body_end = find_statement_end(toks, start + 1);
     if (body_end != std::string::npos && body_end + 1 < toks.size() &&

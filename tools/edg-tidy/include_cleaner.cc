@@ -786,14 +786,22 @@ std::string standard_header(const std::string &symbol, const std::set<std::strin
 
 /* How an `#include` of `u.files[f]` is written from the main file.  A C
    library header that may not be included itself is named by its includer. */
-std::string include_name(const Unit &u, int f, const std::string &main_path) {
+std::string include_name(const Unit &u, int f, const std::string &main_path,
+                         const std::function<bool(int)> &self_contained) {
   for (int hops = 0; hops < 8; ++hops) {
     const std::filesystem::path at(u.files[f].path);
     if (!u.files[f].system && at.parent_path() == std::filesystem::path(normal(main_path)).parent_path()) {
       return "\"" + at.filename().string() + "\"";
     }
-    const bool closed = u.files[f].system && u.files[f].path.find("/bits/") != std::string::npos &&
-                        read_file(u.files[f].path).find(" directly") != std::string::npos;
+    /* As clang, which keeps a guarded header whatever its comment says. */
+    bool closed = u.files[f].system && u.files[f].path.find("/bits/") != std::string::npos;
+    if (closed) {
+      const std::string body = read_file(u.files[f].path);
+      /* As clang, which keeps a guarded header whatever its comment says,
+         unless it refuses to be included. */
+      static const std::regex refuses("#[ \t]*error");
+      closed = body.find(" directly") != std::string::npos && (!self_contained(f) || std::regex_search(body, refuses));
+    }
     int includer = -1;
     for (size_t from = 0; from < u.files.size(); ++from) {
       for (const Include &inc : u.files[from].includes) {
@@ -1071,9 +1079,15 @@ std::vector<Diagnostic> include_cleaner(const std::string &path, const std::stri
   }
 
   const IncludeBlock block(path, text);
-  std::set<std::string> added; /* clang-tidy adds a header at its first use */
-  auto add_include = [&](Diagnostic &d, const std::string &symbol, const std::set<std::string> *table,
-                         const FileSet &files) {
+  /* clang-tidy adds a header at the first use it walks to: those of the
+     declarations, then those of the macros. */
+  struct Want {
+    size_t diagnostic, at; /* the finding, and where in `order` it is */
+    std::string name;
+  };
+  std::vector<Want> wants, macro_wants;
+  auto add_include = [&](std::vector<Want> &to, size_t at, const std::string &symbol,
+                         const std::set<std::string> *table, const FileSet &files) {
     std::string name;
     if (table != nullptr) {
       const std::string h = standard_header(symbol, *table);
@@ -1084,11 +1098,11 @@ std::vector<Diagnostic> include_cleaner(const std::string &path, const std::stri
         if (f == 0 || (u.files[f].path.size() > 4 && u.files[f].path.compare(u.files[f].path.size() - 4, 4, ".inc") == 0)) {
           continue;
         }
-        name = include_name(u, f, path);
+        name = include_name(u, f, path, self_contained);
         break;
       }
     }
-    if (!name.empty() && added.insert(name).second) d.fixes.push_back({block.offset_for(name), 0, "#include " + name + "\n"});
+    if (!name.empty()) to.push_back({out.size() - 1, at, name});
   };
   Names reported;
   /* The providers that have one of `files`, or are a header of `symbol`; returns whether any does. */
@@ -1200,7 +1214,8 @@ std::vector<Diagnostic> include_cleaner(const std::string &path, const std::stri
 
   size_t chain_end = 0; /* past the qualified name last looked at */
   size_t chain_start = 0;
-  for (const size_t i : order) {
+  for (size_t n = 0; n < order.size(); ++n) {
+    const size_t i = order[n];
     const Token &first = raw[i];
     if (i > chain_start && i < chain_end) continue;
     if (!plain_name(first) || skipped.count(first.line)) continue;
@@ -1234,7 +1249,7 @@ std::vector<Diagnostic> include_cleaner(const std::string &path, const std::stri
           reported.insert(first.text).second && missing_includes) {
         out.push_back({path, first.line, first.col, kCheck,
                        "no header providing \"" + first.text + "\" is directly included", {}, false});
-        add_include(out.back(), first.text, t == standard.headers.end() ? nullptr : &t->second, macro->second);
+        add_include(macro_wants, 2 * n, first.text, t == standard.headers.end() ? nullptr : &t->second, macro->second);
       }
       continue;
     }
@@ -1326,8 +1341,19 @@ std::vector<Diagnostic> include_cleaner(const std::string &path, const std::stri
         Diagnostic d{path, name.line, name.col, kCheck,
                      "no header providing \"" + symbol + "\" is directly included", {}, false};
         if (fresh) {
-          add_include(d, symbol, table, files);
           out.push_back(d);
+          /* A qualified declarator is walked before the return type it follows. */
+          size_t at = n, early = 0;
+          const size_t last = chain.back();
+          if (chain.size() > 1 && i > 0 && last + 1 < raw.size() && raw[last + 1].text == "(" &&
+              (raw[i - 1].id || before == "*" || before == "&" || before == "&&" || before == ">")) {
+            while (at > 0 && order[at - 1] + 1 == order[at] && raw[order[at - 1]].text != ";" &&
+                   raw[order[at - 1]].text != "{" && raw[order[at - 1]].text != "}" && !raw[order[at - 1]].directive) {
+              --at;
+            }
+            early = at > 0;
+          }
+          add_include(wants, 2 * at - early, symbol, table, files);
         }
         /* `T::make()` names T, not a function. */
         if (uses != nullptr && k + 1 == chain.size()) {
@@ -1338,6 +1364,15 @@ std::vector<Diagnostic> include_cleaner(const std::string &path, const std::stri
     }
     chain_start = i;
     chain_end = chain.back() + 1;
+  }
+
+  std::stable_sort(wants.begin(), wants.end(), [](const Want &a, const Want &b) { return a.at < b.at; });
+  wants.insert(wants.end(), macro_wants.begin(), macro_wants.end());
+  std::set<std::string> added;
+  for (const Want &w : wants) {
+    if (added.insert(w.name).second) {
+      out[w.diagnostic].fixes.push_back({block.offset_for(w.name), 0, "#include " + w.name + "\n"});
+    }
   }
 
   if (!unused_includes) return out;
