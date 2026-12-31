@@ -57,9 +57,24 @@ threads, iostreams, thread-local variables, IFUNCs, `dlopen`.
   to 80 ms (the write from 37 to 29) and the PIE link from 61 to 57, with the same output.
 - Reading: an object's section headers, symbol table and COMDAT groups, and a shared library's symbols, are read where
   they are in the file too (`SYMBOLS_IN_PLACE`), not unpacked into Arrays: a C++ object with debug information has more
-  sections than symbols, and most of its groups are dropped. A library's default definitions wait in `@exports` only
-  (`wanted?`). The read of a 46-object debug link went from 33 to 27 ms. RISC-V objects keep the Array of symbols, as
-  their relocations name nearly every symbol and relaxation changes the table. CRuby keeps the Arrays.
+  sections than symbols, and most of its groups are dropped. The read of a 46-object debug link went from 33 to 27 ms.
+  RISC-V objects keep the Array of symbols, as their relocations name nearly every symbol and relaxation changes the
+  table. CRuby keeps the Arrays.
+- A shared library's names are not listed when it is read. libstdc++, libm, libc and the others of a C++ link define
+  10,500 names, of which the link's 1,300 global symbols use a few hundred; a String for each, and an entry for each in
+  a Hash of the linker's, were a quarter of the time of reading the files. A name is now looked up in the library's own
+  table, `DT_GNU_HASH`, as the loader does (`SharedFile#find`, `NfldCodec.dso_find`): when a global symbol is made
+  (`Linker#global`, one call for all the libraries read so far, in their order: `definer`), for the undefined ones when a
+  library is read (`add_library`), and for `wanted?`. Only the names that a library leaves undefined are listed, which
+  that table puts before the others (`NfldCodec.dso_split` checks that the library is so). The names with a version that
+  is not the default one (`name@VERSION`), those at an address (a copy relocation's aliases, `names_at`:
+  `NfldCodec.dso_at` looks through the symbols) and all of them for `-y`, or when a library needs a name that nothing
+  has (`check_libraries`), are made when they are asked for. A library without the table (`--hash-style=sysv`), and every library under CRuby,
+  has its names listed and looked up in a Hash of its own (`list`, `find_listed`); `tests/nfld/options.sh` has both, and
+  each link that the native build and Ruby are compared on has the two ways. Processor time of the stages, medians of
+  30 alternating runs: the debug link's read from 19.6 to 15.7 ms and its scan from 4.1 to 2.6 ms (the Hash of a
+  library's names by address is not made either), the PIE link's read from 11.6 to 7.6 ms and its scan from 8.3 to
+  6.9 ms.
 - Thin archives, and debug sections compressed with zlib or zstd (`Nfld::Inflate`, `Nfld::Zstd` in `scripts/nfld-zstd.rb`, as
   mrbbc's runtime has neither library). Matches of the zstd text are copied in slices below 128 bytes: the runtime shares a longer
   slice of a String, and appending to the String then copies all of it, which made one link take a second more.

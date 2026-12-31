@@ -911,5 +911,139 @@ int nfcx_modfn_nfld_riscv_relocs(MV *ret, MV *out, MV *base, MV *data, MV *at, M
     prev = off;
   }
   mrbbc_int_new(ret, (long long)a);
+/* A shared library's own table of the names it defines, DT_GNU_HASH (SharedFile#find): `hash` is where the section is in the
+ * file, `syms` where its symbols are, `count` of them, 24 bytes each. The table has the symbols from `first` on, those of one
+ * bucket one after another, and a word for each: its name's hash, with the lowest bit set on a bucket's last. */
+typedef struct {
+  const unsigned char *d;
+  size_t size, syms, count, bloom, buckets, chain;
+  uint32_t nbuckets, first, words, shift;
+} Dso;
+static uint32_t dso_u32(const unsigned char *p) {
+  uint32_t v;
+  memcpy(&v, p, 4);
+  return v;
+}
+static int dso_open(Dso *t, const char *d, long size, int64_t h, int64_t s, int64_t n) {
+  if (h < 0 || s < 0 || n < 0 || h > size - 16 || s > size || n > (size - s) / 24) return 0;
+  t->d = (const unsigned char *)d;
+  t->size = (size_t)size;
+  t->syms = (size_t)s;
+  t->count = (size_t)n;
+  t->nbuckets = dso_u32(t->d + h);
+  t->first = dso_u32(t->d + h + 4);
+  t->words = dso_u32(t->d + h + 8);
+  t->shift = dso_u32(t->d + h + 12);
+  t->bloom = (size_t)h + 16;
+  t->buckets = t->bloom + 8 * (size_t)t->words;
+  t->chain = t->buckets + 4 * (size_t)t->nbuckets;
+  /* (a word of the chain for each symbol of the table) */
+  if (t->nbuckets == 0 || t->words == 0 || t->shift > 31 || t->first > t->count || t->chain > t->size ||
+      (t->size - t->chain) / 4 < t->count - t->first)
+    return 0;
+  return 1;
+}
+
+/* Where the table's symbols start, when every symbol before is undefined or local and every one from there on is defined
+ * or local: then the names that the library leaves undefined are those before, and a name it defines is found by
+ * nfld_dso_find. -1 for a library that is not so, or whose table is not within the file. */
+int nfcx_modfn_nfld_dso_split(MV *ret, MV *data, MV *hash, MV *syms, MV *count) {
+  Dso t;
+  const char *d;
+  long size;
+  int64_t h, s, n;
+  size_t i;
+  if (!mrbbc_str_view(data, &d, &size) || !mrbbc_int_read(hash, &h) || !mrbbc_int_read(syms, &s) || !mrbbc_int_read(count, &n)) return 0;
+  mrbbc_int_new(ret, -1);
+  if (!dso_open(&t, d, size, h, s, n)) return 1;
+  for (i = 1; i < t.count; i++) {
+    const unsigned char *sym = t.d + t.syms + 24 * i;
+    const int local = sym[4] >> 4 == 0, undefined = sym[6] == 0 && sym[7] == 0;
+    if (!local && undefined != (i < t.first)) return 1;
+  }
+  mrbbc_int_new(ret, (long long)t.first);
+  return 1;
+}
+
+/* The first symbol of the library that defines a name, whose hash is h, for whoever asks without a version, or -1: one that
+ * is not local, and whose version (`versions`: where the symbols' version numbers are, -1 for none) is neither 0, the
+ * library's own, nor hidden (bit 15, name@VERSION). `names` is where the symbols' names are. */
+static long dso_find(const Dso *t, int64_t names, int64_t versions, const char *text, size_t length, uint32_t h) {
+  uint64_t word;
+  size_t i;
+  if (names < 0 || (size_t)names > t->size || (versions >= 0 && (size_t)versions > t->size)) return -1;
+  memcpy(&word, t->d + t->bloom + 8 * ((h / 64) % t->words), 8);
+  if ((word >> (h % 64) & word >> ((h >> t->shift) % 64) & 1) == 0) return -1;
+  i = dso_u32(t->d + t->buckets + 4 * (h % t->nbuckets));
+  if (i < t->first) return -1; /* (0: an empty bucket) */
+  for (; i < t->count; i++) {
+    const uint32_t c = dso_u32(t->d + t->chain + 4 * (i - t->first));
+    if ((c | 1) == (h | 1)) {
+      const unsigned char *sym = t->d + t->syms + 24 * i;
+      const size_t at = (size_t)names + dso_u32(sym);
+      if (sym[4] >> 4 != 0 && (sym[6] != 0 || sym[7] != 0) && at < t->size && length < t->size - at &&
+          memcmp(t->d + at, text, length) == 0 && t->d[at + length] == 0) {
+        unsigned v = 1;
+        if (versions >= 0) {
+          if ((size_t)versions + 2 * i + 2 > t->size) return -1;
+          v = t->d[(size_t)versions + 2 * i] | (unsigned)t->d[(size_t)versions + 2 * i + 1] << 8;
+        }
+        if (v != 0 && (v & 0x8000) == 0) return (long)i;
+      }
+    }
+    if (c & 1) break;
+  }
+  return -1;
+}
+
+/* The first of the libraries from number `from` on that has such a definition of `name`, and the symbol: the library's
+ * number in the high 32 bits and the symbol's in the low ones, or -1 when none has. `files` are the libraries' bytes and
+ * `places` five words of 64 bits for each: where its table, its symbols, their names and their versions (or -1) are, and
+ * how many symbols it has (SharedFile#place). A library whose first word is -1 has no table to look in: the answer is
+ * then -2 - its number, for the caller to look in its own list and to ask again from the next. */
+int nfcx_modfn_nfld_dso_find(MV *ret, MV *files, MV *places, MV *from, MV *name) {
+  const MV *items;
+  const char *text, *p, *d;
+  long count, length, room, size, i;
+  int64_t k, w[5];
+  uint32_t h = 5381;
+  if (!mrbbc_str_view(places, &p, &room) || !mrbbc_str_view(name, &text, &length) || !mrbbc_int_read(from, &k)) return 0;
+  mrbbc_ary_items(files, &items, &count);
+  for (i = 0; i < length; i++) h = h * 33 + (unsigned char)text[i];
+  mrbbc_int_new(ret, -1);
+  for (; k >= 0 && k < count && 40 * (k + 1) <= room; k++) {
+    Dso t;
+    long at;
+    memcpy(w, p + 40 * k, 40);
+    if (w[0] < 0 || !mrbbc_str_view(&items[k], &d, &size) || !dso_open(&t, d, size, w[0], w[1], w[2])) {
+      mrbbc_int_new(ret, (long long)(-2 - k));
+      return 1;
+    }
+    at = dso_find(&t, w[3], w[4], text, (size_t)length, h);
+    if (at >= 0) {
+      mrbbc_int_new(ret, (long long)((uint64_t)k << 32 | (uint64_t)at));
+      return 1;
+    }
+  }
+  return 1;
+}
+
+/* The first symbol from number `from` on whose value is `value`, or -1 (SharedFile#names_at) */
+int nfcx_modfn_nfld_dso_at(MV *ret, MV *data, MV *syms, MV *count, MV *value, MV *from) {
+  const char *d;
+  long size;
+  int64_t s, n, v, i, x;
+  if (!mrbbc_str_view(data, &d, &size) || !mrbbc_int_read(syms, &s) || !mrbbc_int_read(count, &n) || !mrbbc_int_read(value, &v) ||
+      !mrbbc_int_read(from, &i))
+    return 0;
+  mrbbc_int_new(ret, -1);
+  if (s < 0 || n < 0 || i < 0 || s > size || n > (size - s) / 24) return 1;
+  for (; i < n; i++) {
+    memcpy(&x, d + s + 24 * i + 8, 8);
+    if (x == v) {
+      mrbbc_int_new(ret, (long long)i);
+      return 1;
+    }
+  }
   return 1;
 }

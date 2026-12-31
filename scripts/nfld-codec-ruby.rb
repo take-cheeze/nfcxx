@@ -73,6 +73,10 @@ module NfldCodec
   # The compiled linker's table of a merged section's strings (nfld-codec.c): CRuby's linker has the Hash of Linker#merge.
   def self.strs_new(_align, _unit, _constants, _own) = nil
 
+  # (CRuby's linker lists a shared library's names in a Hash, SharedFile#list: no look in the library's own table)
+  def self.dso_split(_data, _hash, _syms, _count) = nil
+  def self.dso_find(_files, _places, from, _name) = -2 - from
+
   # CRuby has no String that is a mapped file: the output is written slice by slice (Linker#write_slice).
   def self.out_map(_path, _size) = nil
 

@@ -73,6 +73,22 @@ for first in sys new; do
   gcc -o veruse2 veruse.o -Lv -lv -Wl,-rpath,'$ORIGIN/v' && says "a new program" "1001 1001" ./veruse2
 done
 says "the versions' names" "calc@@LIB_2 calc@LIB_1 helper_a@@LIB_1" sh -c "nm -D --defined-only --with-symbol-versions v/libv.so | grep -v ' A ' | sed 's/.* //' | sort | tr '\n' ' ' | sed 's/ \$//'"
+# A library's names are looked up in its own table by the native build and listed by Ruby (SharedFile#find): the same
+# bytes for a name with its version, which is not the default one, and with a library that has no such table (--hash-style=sysv)
+cat > verold.c <<'END'
+#include <stdio.h>
+__asm__(".symver calc_first, calc@LIB_1");
+int calc_first(int), calc(int), helper_a(int); int main(void) { printf("%d %d %d\n", calc_first(1), calc(1), helper_a(1)); return 0; }
+END
+gcc -c verold.c || bad "compile verold.c"
+gcc "${nfld[@]}" -o verold verold.o -Lv -lv -Wl,-rpath,'$ORIGIN/v' && says "a name with a version that is not the default" "2 1001 1001" ./verold
+same_bytes verold.o -Lv -lv
+says "--trace-symbol, a library's" "1" sh -c "gcc ${nfld[*]} -o verold verold.o -Lv -lv -Wl,-y,calc | grep -c 'libv.so: symbol calc'"
+[ -z "$native" ] || says "--trace-symbol, a library's, by the native build" "1" sh -c "NFCXX_NFLD_BACKEND=mrbbc gcc ${nfld[*]} -o verold verold.o -Lv -lv -Wl,-y,calc | grep -c 'libv.so: symbol calc'"
+gcc -shared -Wl,--hash-style=sysv -Wl,-soname,libsysv.so -Wl,--version-script=ver2.map -o v/libsysv.so ver2.o || bad "libsysv.so"
+says "a library without .gnu.hash" "" sh -c "readelf -SW v/libsysv.so | grep -o '\.gnu\.hash'"
+gcc "${nfld[@]}" -o versysv verold.o v/libsysv.so -Wl,-rpath,'$ORIGIN/v' && says "a library without .gnu.hash: run" "2 1001 1001" ./versysv
+same_bytes verold.o v/libsysv.so
 says "readelf's warnings about versions" "" sh -c 'readelf -aW v/libv.so 2>&1 > /dev/null'
 echo '{ calc; local: *; };' > anon.map
 gcc "${nfld[@]}" -shared -Wl,--version-script=anon.map -o anon.so ver1.o && says "a version script with no version" "calc" sh -c "nm -D --defined-only anon.so | sed 's/.* //'"

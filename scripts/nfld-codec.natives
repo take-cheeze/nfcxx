@@ -15,3 +15,6 @@ NfldCodec riscv_relocs nfld_riscv_relocs 9
 NfldCodec out_map nfld_out_map 2
 NfldCodec out_copy nfld_out_copy 5
 NfldCodec out_cut nfld_out_cut 2
+NfldCodec dso_split nfld_dso_split 4
+NfldCodec dso_find nfld_dso_find 4
+NfldCodec dso_at nfld_dso_at 5
