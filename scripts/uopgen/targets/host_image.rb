@@ -841,7 +841,7 @@ module UopGen
       # Whether what v reads is read by others too, so that it cannot become a part of its own
       def shared?(v)
         v.expr.op == :load &&
-          (read?(v.expr.arg.stage) || @values.sum { |name, x| x.equal?(v) || x.expr == v.expr ? @uses[name] : 0 } > 1)
+          (read?(v.expr.arg.stage) || @values.sum { |name, x| x && (x.equal?(v) || x.expr == v.expr) ? @uses[name] : 0 } > 1)
       end
 
       def beside(vs)
