@@ -147,11 +147,19 @@ module NfcxxSetupArgs
 
   # the host probes the setup reads: uname, and host-sys.rb's answers
   def uname(flag)
+    # (from /proc where HostSys.uname would read it there, when the driver has loaded it: no process then)
+    known = defined?(HostSys) ? HostSys.uname_proc(flag) : nil
+    return known if known
+
     Open3.capture2("uname", flag, err: File::NULL).first.to_s.chomp
   end
 
   def host_sys(ruby, command)
-    Open3.capture2(*NfcxxMrbbc.script_command("host-sys.rb", ruby), command, err: File::NULL).first.to_s.chomp
+    cmd = NfcxxMrbbc.script_command("host-sys.rb", ruby)
+    ahead = defined?(NfcxxHostProbe) ? NfcxxHostProbe.take(cmd, command, ENV.to_h) : nil   # (scripts/nfcxx-host-probe.rb)
+    return ahead.chomp if ahead
+
+    Open3.capture2(*cmd, command, err: File::NULL).first.to_s.chomp
   end
 
   # the setup options of the loop's state for ARGV, memoized per process (the refusals and the planned state both read them);

@@ -1,1 +1,1 @@
-- `-fborrowck` costs less: the check and the compile share one front-end run, the checker tries fewer candidate summaries, and `scripts/setup-mrbbc-scripts.rb --all` builds the native checker.
+- The borrow checker reads its IR and keeps its dataflow state with fewer allocations (about 16% less time on a sample of 41 first-party files, same output), and `scripts/pathb-borrowck-census.sh` takes `CENSUS_CACHE=DIR` to use the checker's `--cache`.

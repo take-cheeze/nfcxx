@@ -461,3 +461,8 @@
 ; unchanged: tests/pathb-borrow/fstreams/ifstream_extract_uninit.cpp). The function reads and writes nothing but its scalar arguments and the
 ; (empty) traits object, so it is described as such.
 (system-effects "_ZNKSt7__cxx1112regex_traitsIcE" "5valueEci" (returns) (may-throw) (args addr value value))
+; The clocks and the processor count: library functions that read the system and write only their result (a time_point is one
+; integer, written whole).
+(call-effects "_ZNSt6chrono3_V212steady_clock3nowEv" (returns void) (nothrow) (noescape) (closed) (args (init (struct "_ZNSt6chrono10time_pointINS_3_V212steady_clockENS_8durationIlSt5ratioILl1ELl1000000000EEEEEE"))))
+(call-effects "_ZNSt6chrono3_V212system_clock3nowEv" (returns void) (nothrow) (noescape) (closed) (args (init (struct "_ZNSt6chrono10time_pointINS_3_V212system_clockENS_8durationIlSt5ratioILl1ELl1000000000EEEEEE"))))
+(call-effects "_ZNSt6thread20hardware_concurrencyEv" (returns unsigned_int) (nothrow) (noescape) (closed) (args))

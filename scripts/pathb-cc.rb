@@ -891,7 +891,17 @@ if borrow_gate == 1
   end
   die("pathb-cc: #{src}: borrow check: the front end with the borrow facts failed (status #{brc})", 1) unless brc == 0
   checker_out = File.join(tmp, "borrowck.out")
-  checker = [File.join(ROOT, "scripts", "mrb.rb"), File.join(ROOT, "scripts", "pathb-borrowck.rb"),
+  # The checker's native build is started here when scripts/mrb.rb would start it (its default mode, where NfcxxMrbbc.mrb_exe
+  # asks NfcxxMrbbc.exe for this checkout's own script): that launcher is a Ruby start of its own, which was half of the
+  # check's time for a small unit. Anything else (NFCXX_MRB_BACKEND, $MRB, a build that is asked for and is not there) is
+  # the launcher's to run or to refuse.
+  checker_script = File.join(ROOT, "scripts", "pathb-borrowck.rb")
+  checker_exe = begin
+    ENV["MRB"].to_s.empty? && ["", "auto"].include?(ENV["NFCXX_MRB_BACKEND"].to_s) ? NfcxxMrbbc.exe("pathb-borrowck") : nil
+  rescue NfcxxMrbbc::Unavailable
+    nil
+  end
+  checker = [*(checker_exe ? [checker_exe] : [File.join(ROOT, "scripts", "mrb.rb"), checker_script]),
              "--infer-loan-ends", "--infer-summaries",
              "--effects", File.join(ROOT, "scripts", "pathb-runtime.effects"),
              "--effects", File.join(ROOT, "scripts", "pathb-libc.effects"),
@@ -902,19 +912,20 @@ if borrow_gate == 1
              "--effects", File.join(ROOT, "scripts", "pathb-stdio.effects"),
              "--effects", File.join(ROOT, "scripts", "pathb-sqlite.effects"),
              "--emitted-only", bir]
-  checker.insert(2, "--heap-use")
-  checker.insert(2, "--jobs", borrowck_jobs(File.size(bir)).to_s)
-  kept = borrowck_cache(checker[1])
-  checker.insert(2, "--cache", kept) if kept
+  opts_at = checker_exe ? 1 : 2
+  checker.insert(opts_at, "--heap-use")
+  checker.insert(opts_at, "--jobs", borrowck_jobs(File.size(bir)).to_s)
+  kept = borrowck_cache(checker_script)
+  checker.insert(opts_at, "--cache", kept) if kept
   # (off unless asked for: it saves little, and a question HeapUse's kept walks did not record would hide an error)
-  checker.insert(2, "--cache-heap") if kept && ENV["NFCXX_BORROWCK_HEAP_CACHE"] == "1"
+  checker.insert(opts_at, "--cache-heap") if kept && ENV["NFCXX_BORROWCK_HEAP_CACHE"] == "1"
   # -fborrowck-init: a local that may be uninitialized where it is read is an error too, not only one that is on every path
-  checker.insert(2, "--lenient-init") unless ENV["NFCXX_BORROWCK_INIT"] == "1"
+  checker.insert(opts_at, "--lenient-init") unless ENV["NFCXX_BORROWCK_INIT"] == "1"
   # A call without a contract is taken as opaque, and the rest of the function is checked. NFCXX_BORROWCK_ASSUME=0: such a function is
   # refused, and named (what the checker's own census does).
   # (An empty std::optional read is not refused either: pathb-optional.effects.)
   unless ENV["NFCXX_BORROWCK_ASSUME"] == "0"
-    checker.insert(2, "--assume-calls", "--effects", File.join(ROOT, "scripts", "pathb-optional.effects"))
+    checker.insert(opts_at, "--assume-calls", "--effects", File.join(ROOT, "scripts", "pathb-optional.effects"))
   end
   checker_err = File.join(tmp, "borrowck.err")
   began = Time.now
@@ -924,7 +935,7 @@ if borrow_gate == 1
   cruby = ENV["NFCXX_MRB_BACKEND"].to_s != "ruby" && ENV["NFCXX_PATHB_BORROWCK_BACKEND"].to_s != "ruby" && ENV["MRB"].to_s.empty?
   if cruby && (ENV["NFCXX_BORROWCK_NOTES"] == "1" || (!warn_only && Time.now - began >= 10))
     native = begin
-      NfcxxMrbbc.mrb_exe(checker.find { |a| a.end_with?("pathb-borrowck.rb") })
+      checker_exe || NfcxxMrbbc.exe("pathb-borrowck")   # (mrb_exe's answer for this script, without its File.identical?, which the compiled driver lacks)
     rescue NfcxxMrbbc::Unavailable
       nil
     end

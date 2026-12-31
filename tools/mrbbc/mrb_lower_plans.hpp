@@ -1089,9 +1089,39 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
       }
       if (!c.enter_given.empty()) {
         const std::string r1 = c.fresh();
-        out << "  (let " << r1 << " (ptr unsigned_char) (offset $\"frame\" " << kV() << "))\n"
-            << "  (let " << c.enter_given << " long (call long &\"mrbbc_bind\" " << r1 << " %1 %3 %4 (const long "
-            << c.enter_shape << ")))\n";
+        const std::string w = wty();
+        out << "  (let " << r1 << " (ptr unsigned_char) (offset $\"frame\" " << kV() << "))\n";
+        if (g_enter_inline && word_layout() && !g_rc_counts && !g_rc_heap && ((c.enter_shape >> 6) & 0x3fffUL) == 0 && req <= 8) {
+          // BIND_INLINE: mrbbc_bind's two first cases in place, for a body whose frame mrbbc_method_enter makes (one with
+          // a rescue or an ensure): only required parameters and no keywords given. As many arguments are copied; a body
+          // of no parameters takes any count. Any other call is the runtime's.
+          const std::string ok = c.fresh(), full = c.fresh();
+          out << "  (let " << c.enter_given << " long (const long 0))\n";
+          if (req != 0) {
+            // (one test: the keyword flag and the count's difference are both zero)
+            const std::string diff = c.fresh(), any = c.fresh();
+            out << "  (let " << diff << " long (wsub long %3 (const long " << req << ")))\n"
+                << "  (let " << any << " long (or long %4 " << diff << "))\n"
+                << "  (let " << ok << " bool (eq long " << any << " (const long 0)))\n";
+          } else {
+            out << "  (let " << ok << " bool (eq long %4 (const long 0)))\n";
+          }
+          out << "  (if " << ok << " (then\n";
+          for (unsigned long i = 1; i <= req; ++i) {
+            const std::string sp = c.fresh(), v = c.fresh(), dp = c.fresh();
+            out << "    (let " << sp << " (ptr " << w << ") (offset %1 " << i * g_value_bytes << "))\n"
+                << "    (let " << v << " " << w << " (load " << w << " " << sp << "))\n"
+                << "    (let " << dp << " (ptr " << w << ") (offset $\"frame\" " << i * g_value_bytes << "))\n"
+                << "    (store " << w << " " << dp << " " << v << ")\n";
+          }
+          out << "  ) (else\n"
+              << "    (let " << full << " long (call long &\"mrbbc_bind\" " << r1 << " %1 %3 %4 (const long " << c.enter_shape
+              << ")))\n"
+              << "    (set " << c.enter_given << " " << full << ")))\n";
+        } else {
+          out << "  (let " << c.enter_given << " long (call long &\"mrbbc_bind\" " << r1 << " %1 %3 %4 (const long "
+              << c.enter_shape << ")))\n";
+        }
       }
     }
   } else if (block_bind && c.frame_in_gcf) {
@@ -2756,7 +2786,7 @@ struct VerFacts {
 // seed: the facts of the parameters after the ENTER of a body with required parameters only (a specialized entry, spec_call):
 // that ENTER's next instruction is then reached from it alone.
 int flow_ivar(int id, const std::string &iv);
-int flow_result(const Shared &sh, int recv, const std::string &name);
+int flow_result(const Shared &sh, int recv, const std::string &name, long argc = -1);
 bool flow_mm_reach(const Shared &sh, int recv, const std::string &name);
 const Shared *g_flow_sh = nullptr;
 
@@ -2766,7 +2796,7 @@ bool arrs_core_name(const Shared &sh, const std::string &name, bool hash = false
   const bool native = sh.native_names.count(name) != 0;
   if (!native && sh.defined.count(name) == 0) return true;
   if (native && (!g_no_core_natives || g_no_sym_names)) return false;
-  return core_program_free(sh, name, native, true, hash ? "Hash" : "Array");
+  return core_program_free(sh, name, native, true, hash ? "Hash" : "Array", false, false, true);
 }
 // What Array's builtin of a name does with its receiver, an Array of a site. n: the count of arguments; index: the first
 // one is a number.
@@ -3133,7 +3163,11 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
       if (g_flow.on && f.count(a) == 0 && ty_is_inst(self_kind) && in.args.at(1) < irep.syms.size()) {
         const int k = flow_ivar((self_kind - kTyObj) / 2, sym_at(irep, in.args.at(1), in.pc));
         // (initialize reads it before it is set, too)
-        if (k != kTyNone) f[a] = g_flow.init.count(&irep) != 0 ? ty_maybe(k) : k;
+        // (a body an initialize runs reads nil until the variable is set: INIT_HELPERS knows where it is)
+        bool unset = g_flow.init.count(&irep) != 0;
+        if (const auto walked = g_flow.init_read.find(&irep); unset && walked != g_flow.init_read.end())
+          unset = walked->second.count(in.pc) != 0;
+        if (k != kTyNone) f[a] = unset ? ty_maybe(k) : k;
       }
     } else if (in.op == mrb::OP_STRING || in.op == mrb::OP_FSTRING) {
       f[a] = kTyStr;
@@ -3178,6 +3212,10 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
               ? sym_at(irep, in.args.at(1), in.pc)
               : std::string();
       const int index_k = kind_of(f, a + 1);
+      // (the count of positional arguments, -1 with a splat or keywords: flow_result's RUNTIME_READERS)
+      const bool send0 = in.op == mrb::OP_SEND0 || in.op == mrb::OP_SSEND0;
+      const long flow_argc = !is_send(in.op) ? -1 : send0 ? 0
+                             : (in.args.at(2) >> 4) != 0 || (in.args[2] & 0x0f) == 15 ? -1 : static_cast<long>(in.args[2] & 0x0f);
       forget_captured();
       forget_from(a);
       // x.m1 with x copied from the local L just before (MOVE): when m1 returns, L holds an instance of m1's one class
@@ -3199,11 +3237,11 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
           if (ur != g_unique_ret_fact.end() && ur->second != kTyNone) f[a] = ur->second;
         }
         if (g_flow.on && f.count(a) == 0) {
-          const int k = flow_result(*g_flow_sh, recv_k, sname);
+          const int k = flow_result(*g_flow_sh, recv_k, sname, flow_argc);
           if (k != kTyNone) f[a] = k;
         } else if (g_flow.on && g_arrs.on && (kind_of(f, a) == kTyArr || kind_of(f, a) == kTyHsh)) {
           // (ARRAY_ELEMS: a pool proves an Array or a Hash and never nil; the flow has its site)
-          const int fk = flow_result(*g_flow_sh, recv_k, sname);
+          const int fk = flow_result(*g_flow_sh, recv_k, sname, flow_argc);
           if (const int c = arrs_class(fk); c >= 0 && arrs_plain(fk) == kind_of(f, a)) f[a] = kTyArrS + c;
           else if (ty_strip_nil(fk) == kTyBot) f[a] = kTyBot;
         }
@@ -4737,6 +4775,8 @@ void class_pools_prepare(Shared &sh, const mrb::Irep &root) {
       const int cid = (g_self_fact.at(init) - kTyObj) / 2;
       const std::string &scope = g_fact_classes.at(static_cast<std::size_t>(cid));
       if (has_subclass.count(scope) != 0 || g_class_chain.count(scope) == 0) continue;
+      // (a store that a rescue or an ensure of the body may skip is not assured)
+      if (!init->catches.empty()) continue;
       std::set<std::string> seen_get;
       for (const mrb::Insn &in : decode_lowered(*init)) {
         if (in.op == mrb::OP_ENTER || in.op == mrb::OP_NOP || in.op == mrb::OP_MOVE || in.op == mrb::OP_LOADNIL ||

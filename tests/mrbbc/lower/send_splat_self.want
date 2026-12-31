@@ -1,0 +1,19 @@
+[1, 200, 2, 400, 3, 600, true, :swapped, :nop, 800, [:grow], "boom 800", ArgumentError, [4, 3, 2, 1], "ab50", "changedb50", [{k: 1}, 0]]
+true
+"xy50"
+"pq50"
+1000
+1200
+:nop
+ArgumentError
+ArgumentError
+NoMethodError
+ArgumentError
+:regrown
+:regrown
+:single
+:regrown
+true
+true
+NoMethodError
+0

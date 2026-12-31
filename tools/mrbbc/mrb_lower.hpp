@@ -164,6 +164,10 @@ struct LowerOptions {
   // A computed send of a name the program does not use statically (send, __send__ or public_send) is not a rebinding site for the
   // facts: the runtime (mrbbc_find_dyn) refuses such a name before its lookup. --no-static-dynamic-sends disables it.
   bool static_dynamic_sends = true;
+  // COMPUTED_SEND_GUARD (on by default; --no-send-guard turns it off): a computed send does not turn the type flow off. The
+  // methods it may select take anything (flow_send_names), and the runtime refuses the names the facts rely on never
+  // being sent (mrbbc_send_guard_init). Needs static_dynamic_sends.
+  bool send_guard = true;
   // Static mixins (on by default; --no-static-mixins turns it off): the program's computed sends (`x.send(name, arg)`)
   // never include, extend or prepend -- the runtime raises NotImplementedError if one does -- so they do not turn off
   // direct binding of static sends or ancestor constant resolution.

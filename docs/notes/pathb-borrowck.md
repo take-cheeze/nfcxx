@@ -541,6 +541,18 @@ one of them matches, and requires that alternative's own fields
 member it does not describe (a bit-field, an `__int128`, a struct without a record), so a borrow of
 that member there is refused (`union_of_omitted.ir`).
 
+**Union objects.** A union that a slot holds or points to (a parameter `std::_Any_data &`, a local `union Cell`) has a record
+too: `(borrow-layout (union "N") SIZE ALIGN (field "<union0>" 0 (union-of ...)))`, one field that is the `(union-of ...)` a union
+member of a struct is, with the marks of its pointer members. The checker reads `(union "N")` of such a name as `(struct "N")`
+wherever the module says it (`union_objects`, before the forms are read), so the object is a struct of one field and every rule
+above holds as it is: no byte is required unless the alternatives are scalars or pointers that fill it. Before, a function with
+such a parameter had no summary (`no layout of (union "_ZSt9_Any_data")`, the most frequent reason in the census: 1744 of 26913).
+A record with `(union "N")` of any other shape is refused as before (`layouts/union_layout.ir`), and so is a `(union "U")` field
+type. A template's `addr` argument still names a union object as `void` (the contracts of `_Any_data::_M_access` and
+`_M_get_pointer` say only whose address the result is). `tests/pathb-borrow/members/union_object_*.cpp`. What it does not give:
+a read of a member through the reference needs the bytes, so with an array or a struct among the alternatives the argument can
+only be external memory, as for a union member of a struct.
+
 A slot using a known layout must match its size and provide sufficient alignment. Known aggregate
 borrows must identify the root object or a declared nested subobject of the requested type at the
 correct offset. An arbitrary same-size byte range cannot claim a different struct's initialization
@@ -2490,7 +2502,7 @@ vector's elements check, but it accepts what the fifth batch refused on purpose:
 small or freed (`library5/uninit_copy_heap_refused.cpp` then stops at another diagnostic only because its source is a
 local). It was taken out again; the sound form is still a count taken from `last - first` (the ninth batch's note).
 Also open: `vector::insert` of a range, `std::u16string` (the `char_traits<char16_t>` bodies are defined, and a counted
-contract is not checked against a defined function), and `std::function` (`no layout of (union "_ZSt9_Any_data")`).
+contract is not checked against a defined function), and `std::function` (`no layout of (union "_ZSt9_Any_data")`; the layout is there since "Union objects", the callables' managers still call functions without contracts).
 
 **Census** (`scripts/pathb-borrowck-census.sh -j 4 -t 300`, CRuby, the gate view; the 267 first-party files under 60 KB, before and
 after the changes of this branch: success through an `&&` chain, arrays filled by a counted loop, the pointers handed over by reference
@@ -2504,6 +2516,14 @@ unchanged). The one on `out` stays: `out.find(w)` while the loop's mutable itera
 body then holds (`entry.second` written, `used->second` read) are the same object when a macro mentions itself.
 `tests/pathb-borrow/run.sh` passes 2562, and `tests/borrowck/run.sh`, `tests/pathb-ir/run.sh`, `tests/pathb/run.sh` and `tests/run.sh`
 (Path B, 104 cases) pass.
+
+**System calls and clocks** (added after the batch, from the census's list of library callees without a contract that a
+first-party function calls): `std::chrono::steady_clock::now()` and `system_clock::now()` (the result is one integer, written
+whole), `std::thread::hardware_concurrency()`, `flock`, `sysconf`, `pipe2` (as `pipe`: the descriptors are written where it returns
+zero), and a directory stream (`opendir`, `fdopendir`, `readdir`, `closedir`, `dirfd`), which is external memory as a `FILE` is: a
+use of the stream or of an entry after `closedir` is not found. Still without one: `fcntl` and `ioctl` (variadic, the third argument
+is a pointer or an integer by request) and `std::ctype<char>::tolower` (an inline virtual call). `library10/system_ok.cpp`,
+`pipe2_unchecked.cpp`, `dirent_dangling.cpp`.
 
 ### Library contracts, ninth batch (`tests/pathb-borrow/library9/`)
 
@@ -4556,7 +4576,11 @@ gives back needs no check at all; this is for a file that was edited, whose othe
 The key of a function (`BorrowCache`) is a digest of all that its search and check read: its text, what the module says of each name
 that the text reaches (layouts, marks, contracts, the facts of a library function, the call operators of a closure type, the targets of
 a virtual call), and the summaries of the functions among them. A callee's body is not in it: a change that leaves the callee's summary
-as it was leaves its callers' results too. The `(loc ...)` statements are not in it either, so lines may move. Therefore a result with a
+as it was leaves its callers' results too. One fact of a callee's body is no part of its summary and is in the key by itself: the
+arguments whose containers' elements a call of it moves to another owner (`TakesBuffer`, asked with `--lenient-init`; with one cache,
+`hand(k, v)` that does `k = std::move(v)` and one that copies had the same summary, and the caller of the second got the answer kept
+of the first). Where that fact rests on more than 3000 bodies, so that the checker may give up on it, nothing of the caller is kept.
+The `(loc ...)` statements are not in it either, so lines may move. Therefore a result with a
 diagnostic, which names a line, is not kept and is found again each time. Neither is one that asked `MayFree`, which looks at the whole
 module. Anything new that the checker reads must be in the key: `tests/borrowck/run.sh` runs programs that use the same names for
 different things on one cache.
@@ -4729,6 +4753,20 @@ given (`TakesBuffer.holder?`; `reset()`, `emplace` and `= std::nullopt` end the 
 containers that a container is pushed into (`NEST_PUSH`), whose `clear()` and end release them while growth does not. The
 latter only where the function does nothing with the outer vector that hands out an element (`NEST_USES`), so that none was
 moved out again. Elsewhere, as for a callee's move or an element of a container of containers that is used, the new owner is not known. `std::string` is left out, as the characters of a short string are in the string itself, and so are `std::pmr` containers.
+
+**A callee that gives a container a new array** (`ElementMoves`). With `--lenient-init` a pointer to an element ends at a call of a
+member that may move the elements (`MOVES_ELEMENTS`: `push_back`, `insert`, `reserve`, `assign`, `clear` and the like of a `vector` or
+a `std::string`), and until now only where the function itself made that call: `void grow(std::vector<int> &v) { v.push_back(0); }`
+followed by a read through a pointer taken before `grow(v)` was built without a word, and so was a callee that copies a vector and then
+does `clear()` and `shrink_to_fit()` on it. Now the parameters of a function of the program whose containers it may do that to are found
+over the bodies in the module, as for `TakesBuffer` and with its map from a callee's arguments to the caller's parameters: a parameter
+that is the container, or that the container is loaded or reached through (a class with a vector member). A call that hands a local
+at such a parameter ends the pointers into that local's containers, as the member itself would; a pointer that is not used again, or
+is taken again, is no error, as before. The bodies of `vector` and `std::string` members are not read (they are judged by name), and
+the rule about `reserve` and `pop_back` holds on both sides: a body that calls one of them is taken to push without a move, and so
+is a caller that does. A name that reaches more than 3000 bodies has no answer and its callers are not told.
+`tests/borrowck/cases/regrow_bad.cpp` (five callers, each reported) and `regrow_ok.cpp` (a callee that writes elements, reads, grows
+another vector; a pointer taken again or not used). The fact is in the key of a kept result, next to `TakesBuffer`'s.
 
 ### What a vector's elements point to
 

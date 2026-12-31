@@ -386,7 +386,7 @@ bool native_owners_core_free(const Shared &sh, bool exact) {
   return true;
 }
 bool core_program_free(const Shared &sh, const std::string &name, bool native, bool exact = false, const char *site = nullptr,
-                       bool native_free = false, bool skip_mixins = false);
+                       bool native_free = false, bool skip_mixins = false, bool readers_ok = false);
 bool core_first_send(const Shared &sh, const std::string &name, unsigned n, unsigned k, bool has_blk) {
   if (!g_core_first || !g_direct_static_sends || g_module_mode || !word_layout() || g_value_bytes != g_pointer_bytes) return false;
   if (k != 0 || n == 15 || has_blk) return false;
@@ -401,9 +401,13 @@ bool core_first_send(const Shared &sh, const std::string &name, unsigned n, unsi
 // of the program is never above; else also on an instance of a subclass, which has the core class's kind byte.
 // site ("Array" or "Hash"): on one the flow follows (ARRAY_ELEMS), which no `def value.name` was given: the receiver of one is
 // lost.
+// readers_ok (the type flow's question, arrs_core_name): the readers made at run time are those of classes of the program's
+// (g_flow.dyn_classes), which a value of the core class itself is no instance of. (A send lowered as the builtin with no
+// lookup does not ask so: the runtime refuses a run-time accessor of such a name, Shared::shadow.)
 bool core_program_free(const Shared &sh, const std::string &name, bool native, bool exact, const char *site, bool native_free,
-                       bool skip_mixins) {
-  if (sh.direct_disabled || sh.dm_id >= 0 || sh.dyn_reader >= 0 || sh.dyn_writer >= 0 || g_chain_unknown_global) return false;
+                       bool skip_mixins, bool readers_ok) {
+  const bool readers = (sh.dyn_reader >= 0 || sh.dyn_writer >= 0) && !(readers_ok && exact && !g_flow.dyn_classes.empty());
+  if (sh.direct_disabled || sh.dm_id >= 0 || readers || g_chain_unknown_global) return false;
   // site: what is above the class, and so may give its value a method: Object, Kernel, BasicObject and the modules any of
   // them includes or prepends
   std::set<std::string> above;
@@ -1798,7 +1802,10 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
        (n == 0 && mode != SendMode::kSelf && (name == "readline" || name == "gets")) ||
        (n == 0 && (name == "close_write" || name == "close_read" || name == "eof?" || name == "eof" || name == "getbyte" ||
                    name == "readbyte")) ||
-       (name == "readpartial" && n == 1));
+       (name == "readpartial" && n == 1) ||
+       // a File's seek(offset[, whence]), tell and pos= with no method of the program by that name (FILE_READ_IO's own, which a
+       // dispatch reaches by their ids): any other receiver raises NoMethodError in mrbbc_host_send
+       (name == "seek" && (n == 1 || n == 2)) || (name == "tell" && n == 0) || (name == "pos=" && n == 1));
   // a builtin of one class at a count outside its arity (String's bytesize, Array's pop, ...): mrbbc_arity_fail raises the
   // ArgumentError for the receiver's class, and NoMethodError for any other receiver (the name has no other builtin)
   if (!dispatch && !has_blk && k == 0 && n != 15 && builtin_arity_out(name, n) && !uri && !pathname_send && core_super_name(sh, name).empty()) {
