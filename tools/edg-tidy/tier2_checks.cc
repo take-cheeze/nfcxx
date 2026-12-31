@@ -964,7 +964,8 @@ bool any_semantic_check(const CheckFilter &filter) {
          filter.is_enabled("modernize-min-max-use-initializer-list") || filter.is_enabled("modernize-loop-convert") ||
          filter.is_enabled("readability-avoid-return-with-void-value") ||
          filter.is_enabled("modernize-make-unique") || filter.is_enabled("modernize-make-shared") ||
-         filter.is_enabled("modernize-use-std-print") || filter.is_enabled("modernize-avoid-bind");
+         filter.is_enabled("modernize-use-std-print") || filter.is_enabled("modernize-avoid-bind") ||
+         filter.is_enabled("readability-redundant-nested-if");
 }
 
 bool run_tier2_checks(const SourceBuffer &buf,

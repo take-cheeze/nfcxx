@@ -6195,6 +6195,8 @@ class Declarations {
         d.pointer |= toks[j].text == "*";
         --j;
       }
+      /* `T (&a)[n]` */
+      if (j > 0 && j + 1 < i && toks[j].text == "(" && next == ")" && i + 2 < toks.size() && toks[i + 2].text == "[") --j;
       if (toks[j].kind == EDG_TOK_GT || toks[j].kind == EDG_TOK_GT_GT) {
         const auto open = open_of.find(j);
         if (open == open_of.end() || open->second == 0) continue;
