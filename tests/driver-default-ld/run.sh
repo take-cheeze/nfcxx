@@ -13,7 +13,7 @@ apply() {  # apply NAME EXPECTED RUBY-CODE (the code sets argv and env, and may 
   local got
   got=$(ruby -r "$repo/scripts/nfcxx-default-ld.rb" -e "d = NfcxxDefaultLd::DEFAULT_DIR; o = NfcxxDefaultLd::OR_LD_DIR
     $3
-    puts [argv.join(' '), env['COMPILER_PATH'].to_s.gsub(d, 'DEFAULT').gsub(o, 'OR-LD'), env['NFCXX_LD'].inspect].join(' | ')" 2>&1)
+    puts [argv.join(' '), env['COMPILER_PATH'].to_s.gsub(d, 'DEFAULT').gsub(o, 'OR-LD'), (env['NFCXX_LD_ASKED'] || env['NFCXX_LD']).inspect].join(' | ')" 2>&1)
   if [ "$got" = "$2" ]; then ok; else bad "$1" "$got"; fi
 }
 apply "no linker named" "a.o -o a | DEFAULT | nil" 'argv = %w[a.o -o a]; env = {}; NfcxxDefaultLd.apply(argv, env)'
@@ -22,6 +22,8 @@ apply "an empty NFCXX_LD names none" "a.o | DEFAULT | \"\"" 'argv = %w[a.o]; env
 apply "-fuse-ld=system" "a.o -fuse-ld=system |  | \"system\"" 'argv = %w[a.o -fuse-ld=system]; env = {}; NfcxxDefaultLd.apply(argv, env)'
 apply "NFCXX_LD=system" "a.o |  | \"system\"" 'argv = %w[a.o]; env = { "NFCXX_LD" => "system" }; NfcxxDefaultLd.apply(argv, env)'
 apply "-fuse-ld=mold" "-fuse-ld=mold a.o |  | \"mold\"" 'argv = %w[-fuse-ld=mold a.o]; env = {}; NfcxxDefaultLd.apply(argv, env)'
+apply "a name of the command is not NFCXX_LD (the drivers check that one before they compile)" "a.o -fuse-ld=nosuch |  | nil" 'argv = %w[a.o -fuse-ld=nosuch]; env = {}; NfcxxDefaultLd.apply(argv, env); env = { "NFCXX_LD_ASKED" => env["NFCXX_LD"] }'
+apply "a driver that this one started keeps the name" "a.o |  | \"system\"" 'argv = %w[a.o]; env = { "NFCXX_LD_ASKED" => "system" }; NfcxxDefaultLd.apply(argv, env)'
 apply "the command before the environment" "a.o -fuse-ld=bfd |  | \"bfd\"" 'argv = %w[a.o -fuse-ld=bfd]; env = { "NFCXX_LD" => "system" }; NfcxxDefaultLd.apply(argv, env)'
 apply "the last -fuse-ld=" "-fuse-ld=mold a.o -fuse-ld=system |  | \"system\"" 'argv = %w[-fuse-ld=mold a.o -fuse-ld=system]; env = {}; NfcxxDefaultLd.apply(argv, env)'
 apply "-fuse-ld=nfld is the planners'" "a.o -fuse-ld=nfld |  | \"nfld\"" 'argv = %w[a.o -fuse-ld=nfld]; env = {}; NfcxxDefaultLd.apply(argv, env)'

@@ -703,9 +703,11 @@ if [ "$(uname -sm)" = "Linux x86_64" ]; then
 fi
 # no linker named: nfld's native build, and the system's linker when that build is not fresh and for what nfld leaves (the log
 # says which of the two reasons); system is the host compiler's own, which the log never sees
+if [ "$(uname -s)" = Linux ]; then   # the option is GNU ld's; nfld is no linker for macOS programs
 : > "$f16/default.log"
 check "flags: no linker named, an option that nfld leaves" sh -c "NFLD_FALLBACK_LOG='$f16/default.log' '$nfcxx' '$f16/m.cpp' -Wl,--accept-unknown-input-arch -o '$f16/m7' && '$f16/m7' &&
   grep -q 'accept-unknown-input-arch\|the native build of nfld is missing or stale' '$f16/default.log'"
+fi
 : > "$f16/system.log"
 check "flags: -fuse-ld=system, NFCXX_LD=system" sh -c "export NFLD_FALLBACK_LOG='$f16/system.log'
   '$nfcxx' -fuse-ld=system '$f16/m.cpp' -o '$f16/m8' && '$f16/m8' && NFCXX_LD=system '$nfcxx' --backend=gcc '$f16/m.cpp' -o '$f16/m9' && '$f16/m9' &&

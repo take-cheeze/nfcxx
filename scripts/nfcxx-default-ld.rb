@@ -20,6 +20,7 @@ module NfcxxDefaultLd
   # The linker's name as the command and the environment give it ("" when neither does).
   def self.asked(argv, env)
     name = env["NFCXX_LD"].to_s
+    name = env["NFCXX_LD_ASKED"].to_s if name.empty?
     argv.each { |a| name = a[9..] if a.start_with?("-fuse-ld=") }
     name
   end
@@ -32,8 +33,9 @@ module NfcxxDefaultLd
     env["COMPILER_PATH"] = [dir, *dirs].join(":")
   end
 
-  # ARGV and ENV as the driver goes on with them; returns the name asked for. The name is NFCXX_LD from here on, so
-  # that a driver this one starts links the same way. names_nfld: the driver passes -fuse-ld= to the host compiler as
+  # ARGV and ENV as the driver goes on with them; returns the name asked for. The name is NFCXX_LD_ASKED from here
+  # on, so that a driver this one starts links the same way (not NFCXX_LD: the drivers check that one before they compile,
+  # and a name of the command only at the link). names_nfld: the driver passes -fuse-ld= to the host compiler as
   # it is (nfcc), which knows neither nfld nor system; nfcxx's planners take those names themselves.
   def self.apply(argv, env, names_nfld: false)
     name = asked(argv, env)
@@ -41,7 +43,7 @@ module NfcxxDefaultLd
       search_first(env, DEFAULT_DIR)
       return name
     end
-    env["NFCXX_LD"] = name
+    env["NFCXX_LD_ASKED"] = name
     if names_nfld && (name == "system" || name == "nfld")
       argv.reject! { |a| a.start_with?("-fuse-ld=") }
       search_first(env, OR_LD_DIR) if name == "nfld"
