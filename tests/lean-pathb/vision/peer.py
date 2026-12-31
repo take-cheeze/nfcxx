@@ -12,6 +12,8 @@ One request a line on stdin, one answer a line on stdout, both JSON. An array is
     {"op": "cvprog", "inputs": [array], "steps": [[fn, args, kwargs]], "outputs": [ref], "n": times, "threads": N, "dir": DIR}
         -> {"outputs": [...], "ms": the median of n runs of all steps, or null if n is 0}
         A ref is {"ref": i, "pick": j or null}: the i-th of the inputs followed by the steps' results (the j-th of a tuple).
+    {"op": "video", "kind": "video" or "telecined", "shapes": [a plane's shape, ...], "n": N, "seed": S, "repeats": bool, "dir": DIR}
+        -> {"outputs": [array, ...]}  (one for each plane, [N, *shape]; the frames of frames.py, by NumPy's generator)
 A failure is {"error": text}. No model or OpenCV function is judged here: the comparison is the test's.
 """
 import functools
@@ -109,9 +111,56 @@ def program(q):
     return {"outputs": [save(x, q["dir"]) for x in got], "ms": ms}
 
 
+def repeats(frames, seed):
+    """The same video with frames that are there twice or more, and ones that differ by little from the one before."""
+    r = np.random.default_rng(seed)
+    out = []
+    for f in frames:
+        out.append(f)
+        while r.random() < .5:
+            out.append([np.clip(p + (r.integers(0, 40, p.shape) == 0) * r.integers(-9, 10, p.shape), 0, 255).astype(np.uint8) for p in out[-1]] if r.random() < .6 else out[-1])
+    return out[:len(frames)]
+
+
+def telecined(shapes, n, seed):
+    """Frames of which the fields are of two times of a picture that moves, three and two in turn, with a little noise."""
+    r = np.random.default_rng(seed)
+    pictures = [r.integers(0, 4, (s[0], s[1] // 3 + 1) if len(s) == 2 else s).repeat(3, 1)[:, :s[1]] * 60 + 30 for s in shapes]
+    at = lambda k: [np.clip(np.roll(p, 5 * k, 1) + r.integers(-2, 3, p.shape), 0, 255).astype(np.uint8) for p in pictures]
+    moments = [at(k) for k in range(n + 2)]
+    out = []
+    for i in range(n):
+        a, b = divmod(i, 5)
+        top, bottom = [(0, 0), (1, 1), (1, 2), (2, 3), (3, 3)][b]
+        out.append([np.where(np.arange(p.shape[0])[:, None] % 2 == 0, p, q) for p, q in zip(moments[4 * a + top], moments[4 * a + bottom])])
+    return out
+
+
+def video(shapes, n, seed):
+    """Frames with noise, still parts and parts that move or change by little, so that the filters take all their ways."""
+    r = np.random.default_rng(seed)
+    out = []
+    base = [r.integers(0, 256, s, dtype=np.int64) for s in shapes]
+    soft = [np.cumsum(r.integers(-6, 7, s), axis=1) + 128 for s in shapes]
+    for i in range(n):
+        planes = []
+        for b, s in zip(base, soft):
+            p = np.where(np.arange(s.shape[0]).reshape((-1,) + (1,) * (s.ndim - 1)) % 16 < 8, np.roll(s, i, axis=1), b)
+            p = p + r.integers(-1, 2, p.shape) * r.integers(0, (1, 4, 13)[i % 3] + 1, p.shape)
+            planes.append(np.clip(p, 0, 255).astype(np.uint8))
+        out.append(planes)
+    return out
+
+
 def answer(q):
     if q["op"] == "have":
         return {"have": importlib.util.find_spec(q["module"]) is not None}
+    if q["op"] == "video":
+        shapes = [tuple(s) for s in q["shapes"]]
+        frames = {"video": video, "telecined": telecined}[q["kind"]](shapes, q["n"], q["seed"])
+        if q.get("repeats"):
+            frames = repeats(frames, q["seed"])
+        return {"outputs": [save(np.stack([f[p] for f in frames]), q["dir"]) for p in range(len(shapes))]}
     if q["op"] in ("run", "time_run"):
         s = session(q["model"], q.get("library"), q.get("threads", 0))
         feeds = {k: load(v) for k, v in q["feeds"].items()}

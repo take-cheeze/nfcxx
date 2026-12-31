@@ -81,6 +81,16 @@ class Peer
     [said["outputs"].map { |a| take(a) }, said["ms"]]
   end
 
+  # The frames of a video for frames.rb: [plane, ...] for each frame. kind: "video" or "telecined".
+  def video(kind, shapes, n, seed, repeats: false)
+    planes = ask(op: "video", kind:, shapes:, n:, seed:, repeats:, dir: @dir)["outputs"].map { |a| take(a) }
+    split = planes.map do |a|
+      size = a.bytes.bytesize / a.shape[0]
+      Array.new(a.shape[0]) { |i| Array_.new(a.dtype, a.shape[1..], a.bytes.byteslice(i * size, size)) }
+    end
+    split[0].zip(*split[1..])
+  end
+
   private
 
   def put_bytes(bytes)
