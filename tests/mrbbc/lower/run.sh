@@ -1214,6 +1214,8 @@ without=$(aryinc_ir frreuse --no-frame-reuse | grep -c 'mrbbc_frame_done')
 heaps=$(aryinc_ir frreuse | grep -c 'mrbbc_gc_enter_heap')
 [ "$with" -ge 1 ] && [ "$with" -le "$heaps" ] && [ "$without" = 0 ] || { echo "FAIL frame reuse: $with exits hand a frame back for $heaps heap frames, $without with --no-frame-reuse (one or more, at most one a heap frame, and none, expected)"; fail=1; }
 
+# (a 4-byte value of a 64-bit target holds no record address: pblk_prepare)
+if [ "$VALUE" != 4 ] || [ "$POINTER" != 8 ]; then
 # BLK_REC_DYN: a literal block of a compact send is a record that the runtime's send keeps or moves to the heap
 # (blk_rec_dyn_rounds.rb runs one site against callees that yield, keep the block, pass it on and are method_missing): the
 # site has no promotion of its own and the program has the table of the methods that only yield, one '1' for K#run here.
@@ -1243,7 +1245,10 @@ for form in "--compact --sym-names:1:1:1" "--compact --sym-names --no-blk-rec-wi
   drops=$(printf '%s\n' "$ir" | grep -c 'mrbbc_blk_rec_drop')
   [ "$nested:$recs:$drops" = "$rest" ] || { echo "FAIL wide block records ($flags): $nested nested records, $recs records in a body with a rescue and $drops registers dropped after a protect call (as nested:records:drops), $rest expected"; fail=1; }
 done
+fi
 
+# (the 8-byte word layout of a 64-bit target only: kw_rec_on)
+if [ "$VALUE" = 8 ] && [ "$POINTER" = 8 ]; then
 # KW_REC: the literal keywords of a compact send are the pairs in the caller's registers (kw_rec_rounds.rb runs one site
 # against callees that bind keywords, take `**rest`, take the Hash as an argument, are method_missing and are redefined):
 # the site calls mrbbc_send_ic_kw and builds no Hash, and the main program gives the runtime the methods that only bind
@@ -1259,6 +1264,7 @@ for form in "--compact --sym-names:1:0:1" "--compact --sym-names --no-kw-rec:0:1
   table=$(printf '%s\n' "$ir" | grep -c 'data "mrbbc_kw_direct_names".*"1:1:a,b;\\000"')
   [ "$sends:$hashes:$table" = "$rest" ] || { echo "FAIL keyword records ($flags): $sends sends of the pairs, $hashes Hashes built at the site and $table tables of K#f alone, $rest expected"; fail=1; }
 done
+fi
 
 # CHR_SET: include? of a constant that is always one frozen literal is a bit test. Not for a literal that is not frozen, a
 # constant with two values or one set on one side of a jump, a program with a const_set, a core include? of the program's, or
