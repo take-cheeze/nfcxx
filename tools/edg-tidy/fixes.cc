@@ -1513,7 +1513,12 @@ bool negate_range(const Source &s, size_t l, size_t r, const std::string &parent
   } else if (s.is(l, "!")) {
     out.push_back({s.begin(l), s.t[l].len, ""});
   } else if (s.is(l, "(") && s.close(l) == r && !s.cast_at(l)) {
-    return negate_range(s, l + 1, r - 1, "", out);
+    const size_t before = out.size();
+    if (!negate_range(s, l + 1, r - 1, "", out)) {
+      /* `(c ? x : y)` takes the `!` whole. */
+      out.resize(before);
+      out.push_back({s.begin(l), 0, "!"});
+    }
   } else if (l == r && (s.is(l, "true") || s.is(l, "false"))) {
     out.push_back({s.begin(l), s.t[l].len, s.is(l, "true") ? "false" : "true"});
   } else {
@@ -1522,9 +1527,142 @@ bool negate_range(const Source &s, size_t l, size_t r, const std::string &parent
   return true;
 }
 
+/* The condition in [l, r] as a `bool`, negated if `negated`: a comparison or a
+   logical expression as it stands, else by how the file declares the name it
+   ends in.  Empty where that does not show. */
+std::string as_bool(const Source &s, size_t l, size_t r, bool negated) {
+  const std::string text = s.slice(l, r);
+  const std::vector<size_t> ops = operators_in(s, l, r);
+  int loosest = 99;
+  size_t at = npos;
+  for (size_t j : ops) {
+    const int p = Source::precedence(s.text(j));
+    if (p < loosest) loosest = p, at = j;
+  }
+  if (ops.empty() && s.unary_end(l) != r) return std::string();
+  if (loosest <= 1) return negated ? "!(" + text + ")" : text;
+  if (loosest == 5 || loosest == 6) {
+    if (!negated) return text;
+    static const std::pair<const char *, const char *> opposite[] = {{"==", "!="}, {"!=", "=="}, {"<", ">="},
+                                                                    {">=", "<"},  {">", "<="},  {"<=", ">"}};
+    for (const auto &o : opposite) {
+      if (s.is(at, o.first)) return s.buf.text.substr(s.begin(l), s.begin(at) - s.begin(l)) + o.second +
+                                    s.buf.text.substr(s.end(at), s.end(r) - s.end(at));
+    }
+    return std::string();
+  }
+  if (at != npos) return "(" + text + (negated ? ") == 0" : ") != 0");
+  const bool inverted = s.is(l, "!");
+  const size_t from = inverted ? l + 1 : l;
+  /* The name the operand's value is that of: a variable, or what is called. */
+  size_t name = r;
+  if (s.is(r, ")")) {
+    for (name = from; name < r && !s.is(name, "("); ++name) {}
+    if (name == from || name >= r || s.close(name) != r) return std::string();
+    --name;
+  }
+  if (!s.word(name)) return std::string();
+  const bool call = name != r;
+  std::string zero;
+  bool boolean = false;
+  /* The nearest declaration above, or, for a function, the first one. */
+  auto declares = [&](size_t k) {
+    if (k == 0 || k + 1 >= s.n || !s.is(k, s.text(name).c_str()) || s.is(k + 1, "(") != call) return false;
+    if (s.is(k - 1, "bool")) boolean = true;
+    else if (s.is(k - 1, "int") || s.is(k - 1, "long") || s.is(k - 1, "unsigned") || s.is(k - 1, "size_t")) zero = "0";
+    else if (s.is(k - 1, "*")) zero = "nullptr";
+    return boolean || !zero.empty();
+  };
+  bool found = false;
+  for (size_t k = name; k-- > 0 && !found;) found = declares(k);
+  for (size_t k = r + 1; k < s.n && !found && call; ++k) found = declares(k);
+  if (boolean && zero.empty()) return negated == inverted ? s.slice(from, r) : "!" + s.slice(from, r);
+  if (!boolean && !zero.empty()) return s.slice(from, r) + (negated == inverted ? " != " : " == ") + zero;
+  return std::string();
+}
+
+/* `if (c) return true; return false;` -> `return c;`, the same for one
+   assigned variable, and `c ? true : false` -> `c`.  `i` is the first literal. */
+void conditional_literal(const Source &s, size_t i, Fixes &out) {
+  const auto replace = [&](size_t from, size_t to, const std::string &with) {
+    const std::string old = s.slice(from, to);
+    if (old.find("//") != npos || old.find("/*") != npos || old.find('#') != npos) return;
+    out.push_back({s.begin(from), s.end(to) - s.begin(from), with});
+  };
+  const bool negated = s.is(i, "false");
+  if (s.is(i - 1, "?")) {
+    size_t from = i - 1;
+    for (int depth = 0; from > 0; --from) {
+      const std::string &w = s.text(from - 1);
+      if (w == ")" || w == "]") ++depth;
+      else if (w == "(" || w == "[") { if (depth-- == 0) break; }
+      else if (depth == 0 && (w == "=" || w == "return" || w == "," || w == "{" || w == ";")) break;
+    }
+    const std::string c = from < i - 1 ? as_bool(s, from, i - 2, negated) : std::string();
+    if (!c.empty()) replace(from, i + 2, c);
+    return;
+  }
+  std::string head;
+  size_t j = i - 1; /* before the branch */
+  if (s.is(j, "return")) head = "return ";
+  else if (s.is(j, "=") && s.word(j - 1)) head = s.text(j - 1) + " = ", --j;
+  else return;
+  const bool braced = s.is(j - 1, "{");
+  const size_t close = j - (braced ? 2 : 1);
+  if (!s.is(close, ")")) return;
+  size_t open = close;
+  for (int depth = 0; open > 0; --open) {
+    if (s.is(open, ")")) ++depth;
+    else if (s.is(open, "(") && --depth == 0) break;
+  }
+  if (open == 0 || !s.is(open - 1, "if") || open + 1 >= close) return;
+  size_t end = i + 1; /* the `;` */
+  if (braced) ++end;
+  size_t k = end + 1;
+  if (s.is(k, "else")) ++k;
+  const bool block = s.is(k, "{");
+  if (block) ++k;
+  if (head == "return ") {
+    if (!s.is(k, "return")) return;
+    k += 1;
+  } else {
+    if (s.text(k) != s.text(j) || !s.is(k + 1, "=")) return;
+    k += 2;
+  }
+  size_t last = k + 1;
+  if (block) ++last;
+  const std::string c = as_bool(s, open + 1, close - 1, negated);
+  if (!c.empty()) replace(open - 1, last, head + c + ";");
+}
+
+/* `x && true` -> `x`, `x || true` -> `true`: the literal at `i` ends the
+   expression or begins it. */
+void literal_operand(const Source &s, size_t i, Fixes &out) {
+  const bool truth = s.is(i, "true");
+  const std::string &before = s.text(i - 1);
+  if (before == "&&" || before == "||") {
+    if (Source::precedence(s.text(i + 1)) > Source::precedence(before)) return;
+    size_t from = i - 1;
+    for (int depth = 0; from > 0; --from) {
+      const std::string &w = s.text(from - 1);
+      if (w == ")" || w == "]") ++depth;
+      else if (w == "(" || w == "[") { if (depth-- == 0) break; }
+      else if (depth == 0 && (w == "=" || w == "return" || w == "," || w == "{" || w == ";" || w == "?" || w == ":" ||
+                              (before == "&&" && w == "||"))) break;
+    }
+    if (truth == (before == "&&")) out.push_back({s.end(i - 2), s.end(i) - s.end(i - 2), ""});
+    else out.push_back({s.begin(from), s.end(i) - s.begin(from), s.text(i)});
+  }
+}
+
 /* `!(a != 1 || !b)` -> `a == 1 && b`, and `b == true` -> `b`. */
 void simplify_boolean(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
+  if (d.message.find("in conditional ") != npos || d.message.find("in ternary ") != npos) {
+    if (i > 2) conditional_literal(s, i, out);
+    return;
+  }
   if (d.message.find("supplied to boolean operator") != npos) {
+    if (i > 1 && (s.is(i - 1, "&&") || s.is(i - 1, "||"))) return literal_operand(s, i, out);
     /* At the literal of `b == true`, `b != false` (keeps b) and the like. */
     if (i < 2 || !(s.is(i - 1, "==") || s.is(i - 1, "!=")) || s.unary_end(i - 2) != i - 2) return;
     if (i >= 3 && (s.is(i - 3, "!") || s.is(i - 3, ".") || s.is(i - 3, "->") || s.is(i - 3, "::"))) return;
@@ -1537,7 +1675,17 @@ void simplify_boolean(const Source &s, size_t i, const Diagnostic &d, Fixes &out
   if (c == npos || c < i + 3) return;
   /* The literal's own fix goes first. */
   for (size_t j = i + 2; j < c; ++j) {
-    if (s.is(j, "true") || s.is(j, "false")) return;
+    if (!(s.is(j, "true") || s.is(j, "false"))) continue;
+    for (size_t k : {j - 1, j + 1}) {
+      if (s.is(k, "==") || s.is(k, "!=") || s.is(k, "&&") || s.is(k, "||") || s.is(k, "!")) return;
+    }
+  }
+  /* Within another such negation, only the outer one is rewritten. */
+  for (size_t k = i; k-- > 1 && !s.is(k, ";") && !s.is(k, "{") && !s.is(k, "}");) {
+    if (!s.is(k, "(") || !s.is(k - 1, "!") || s.close(k) == npos || s.close(k) < c) continue;
+    for (size_t j : operators_in(s, k + 1, s.close(k) - 1)) {
+      if (s.is(j, "&&") || s.is(j, "||")) return;
+    }
   }
   const std::vector<size_t> ops = operators_in(s, i + 2, c - 1);
   std::string result;
