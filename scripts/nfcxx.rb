@@ -482,9 +482,23 @@ trace_route("bash")
 require_relative "nfcxx-body"
 
 keep = ENV["NFCXX_KEEP_INTERMEDIATES"] == "1" || ARGV.include?("--keep-intermediates")
+# Only the first SIGTERM or SIGHUP raises. `timeout` sends one to its child and another to the process group, and the second
+# must not cut the removal below short; nor may one that arrives while the root is being made leave it behind.
+caught = nil
+armed = false
+%w[TERM HUP].each do |name|
+  before = trap(name) do
+    next if caught
+    caught = name
+    raise SignalException, name if armed
+  end
+  trap(name, before) if before == "IGNORE" # under nohup, say
+end
 tmproot = Dir.mktmpdir("nfcxx-tmp.")
 status_code = 1
 begin
+  armed = true
+  raise SignalException, caught if caught
   ENV["NFCXX_TMP_OWNED"] = "1"
   ENV["TMPDIR"] = tmproot
   input, setup = driver_refusals
@@ -506,6 +520,10 @@ begin
     end
   end
 ensure
-  FileUtils.rm_rf(tmproot) unless keep
+  begin
+    armed = false
+  ensure
+    FileUtils.rm_rf(tmproot) unless keep
+  end
 end
 exit status_code

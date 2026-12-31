@@ -991,7 +991,16 @@ void run_semantic_checks(const SourceBuffer &buf, bool is_cpp, bool is_cuda, con
   res.compile_error = in.num() == 0;
   if (res.compile_error) res.failed = true;
   for (size_t n = in.num(), i = 0; i < n; ++i) failed("crashed", in.str());
-  for (size_t n = in.num(), i = 0; i < n; ++i) diags.push_back(get_diag(in));
+  for (size_t n = in.num(), i = 0; i < n; ++i) {
+    Diagnostic d = get_diag(in);
+    if (d.check == "@macro") {
+      unsigned end_line = 0, end_col = 0;
+      sscanf(d.message.c_str(), "%u %u", &end_line, &end_col);
+      note_macro_range(d.file, d.line, d.col, end_line, end_col);
+    } else {
+      diags.push_back(std::move(d));
+    }
+  }
 }
 
 /* The checks again over the file's macros expanded, for the checks told
@@ -1025,10 +1034,20 @@ void check_macro_bodies(const SourceBuffer &buf, bool is_cpp, bool is_cuda, cons
     }
   }
   unlink(path.c_str());
+  /* What a function's size is counted over includes its macros, so those
+     findings are the expansion's alone; they sit at the name, not in a macro. */
+  const bool sizes = filter.is_enabled("readability-function-size") && wants_macro_bodies("readability-function-size");
+  if (sizes) {
+    diags.erase(std::remove_if(diags.begin(), diags.end(),
+                               [&](const Diagnostic &d) {
+                                 return d.file == buf.path && d.check == "readability-function-size";
+                               }),
+                diags.end());
+  }
   for (Diagnostic &d : found) {
     if (d.file != path || d.message == kWithdraw || !wants_macro_bodies(d.check)) continue;
     const size_t at = expanded.offset_of(d.line, d.col);
-    if (at >= x.expanded.size() || !x.expanded[at]) continue;
+    if (at >= x.expanded.size() || (!x.expanded[at] && d.check != "readability-function-size")) continue;
     const size_t from = x.origin[at];
     const auto next = std::upper_bound(buf.line_offsets.begin(), buf.line_offsets.end(), from);
     d.file = buf.path;
@@ -1293,6 +1312,12 @@ FileResult process_single_file(const std::string &file_path,
   }
   finish_diags(buf, diags, opts, check_filter, werror_filter, res, is_cuda ? nullptr : &inactive);
   for (size_t i = 0; i < header_bufs.size(); ++i) {
+    /* CheckHeaderFile: off, a header's own includes are not looked at. */
+    if (!option_bool("modernize-deprecated-headers", "CheckHeaderFile", false)) {
+      header_diags[i].erase(std::remove_if(header_diags[i].begin(), header_diags[i].end(),
+                                           [](const Diagnostic &d) { return d.check == "modernize-deprecated-headers"; }),
+                            header_diags[i].end());
+    }
     header_diags[i].erase(std::remove_if(header_diags[i].begin(), header_diags[i].end(), main_file_only),
                           header_diags[i].end());
     finish_diags(header_bufs[i], header_diags[i], opts, check_filter, werror_filter, res, is_cuda ? nullptr : &inactive);
