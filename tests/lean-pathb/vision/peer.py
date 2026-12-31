@@ -117,7 +117,7 @@ def answer(q):
         feeds = {k: load(v) for k, v in q["feeds"].items()}
         said = {"outputs": [save(x, q["dir"]) for x in s.run(None, feeds)]}
         if q["op"] == "time_run":
-            said["ms"] = median_ms(lambda: s.run(None, feeds), q["n"])
+            said["ms"] = median_ms(lambda: s.run(None, feeds), q["n"]) if q["n"] else None
         return said
     if q["op"] == "cvprog":
         return program(q)
