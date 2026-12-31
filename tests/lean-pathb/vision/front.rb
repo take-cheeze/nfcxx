@@ -544,6 +544,10 @@ BRANCHES.concat([["gray", "split[a][b];[b]crop=11:11:5:6[c];[a][c]morpho=open"]]
 BRANCHES.concat(["0", "127", "128"].map { |c| ["gray", "split[a][b];[b]crop=3:3,lut=" + c + "[d];[a][d]morpho=blackhat"] })
 # varblur: the radius of every pixel from the second input, noise or a picture, with the radii between whole ones
 BRANCHES.concat(["gray", "yuv420p", "gbrp"].flat_map { |f| ["negate", "hflip", "lut=val/16"].flat_map { |second| ["", "=max_r=3", "=min_r=2:max_r=20", "=min_r=7:max_r=2:planes=1", "=max_r=255"].map { |c| [f, "split[a][b];[b]" + second + "[c];[a][c]varblur" + c] } } })
+# hysteresis, floodfill and estdif: a flood fill and a slope that each pixel gets from the one before it (loop_kernels.rb)
+BRANCHES.concat(["gray", "yuv420p", "yuv444p", "gbrp"].flat_map { |f| ["", "=threshold=60", "=threshold=200", "=planes=1:threshold=100"].map { |o| [f, "split[a][b];[b]hflip[c];[a][c]hysteresis" + o] } })
+BRANCHES.concat(["gray", "yuv444p", "gbrp"].flat_map { |f| ["=d0=5:d1=6:d2=7", "=x=9:y=4:s0=-1:s1=-1:s2=-1:d0=250", "=x=3:y=2:s0=255:s1=255:s2=255:d0=1", "=x=500:d0=9"].map { |o| [f, "lut=c0=gt(val\\,100)*255:c1=gt(val\\,90)*255:c2=gt(val\\,80)*255,floodfill" + o] } })
+BRANCHES.concat(["gray", "yuv420p", "yuv422p", "gbrp"].flat_map { |f| ["=mode=frame", "=mode=frame:parity=bff:interp=2p", "=mode=frame:rslope=5:redge=4:interp=6p", "=mode=frame:rslope=15:redge=0:ecost=50:mcost=20:dcost=0"].map { |o| [f, "estdif" + o] } })
 # The filters that count pixels
 BRANCHES.concat(["rgb24", "bgr24", "argb", "rgba", "abgr", "bgra"].flat_map { |f| ["", "=strength=1:intensity=1", "=.6:.02", "=strength=0:intensity=.5", "=.9:.9"].map { |o| [f, "histeq" + o] } })
 BRANCHES.concat(["gray", "yuv420p", "yuv444p", "gbrp"].flat_map { |f| ["negate", "lut=val/3", "hflip"].flat_map { |second| ["", "=planes=1"].map { |o| [f, "split[a][b];[b]" + second + "[c];[a][c]midequalizer" + o] } } })

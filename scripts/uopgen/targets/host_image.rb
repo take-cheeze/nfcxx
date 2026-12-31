@@ -16,6 +16,7 @@
 # one rounding for each operation, as in ONNX: the C compiler must not contract them (scripts/uopgen/vision/host.rb has the flags).
 # What is not known here is refused.
 require_relative "onnx_graph"
+require_relative "loop_kernels"
 
 module UopGen
   module HostImage
@@ -937,6 +938,7 @@ module UopGen
       # place, then r = x + table[(r before - x + 65536) / 16], x and r in 0 to 65535. The state is -1 before the first place
       def on_Scan(n)
         ops = n["body"].nodes.map(&:op_type)
+        return estdif_scan(n) if n["body"].initializers.key?("#{n["body"].name}_params")
         return float_recursion(n) if ops == %w[Mul Add Identity]
         return rows_recursion(n) if ops == %w[Mul Mul Add Concat Gather Mul Gather Scan Identity]
 
@@ -962,6 +964,65 @@ module UopGen
         made = add(axis == 3 ? :recur_along : :recur_down, h, w, src: s, lo: lo, hi: hi)
         made.table = table
         [nil, Value.new(v.shape, whole(made))]
+      end
+
+      # A plane of whole numbers as a whole stage
+      def int_plane(v, h, w)
+        l = v.expr.op == :load && v.expr.arg
+        s = l && [l.stage.h, l.stage.w] == [h, w] && l.rows == (0...h).to_a && l.cols == (0...w).to_a ? l.stage : rows_of(v.expr, h, w)
+        s.full = true
+        s
+      end
+
+      # Ints.reach: an ONNX Loop that grows a mask within another until it stays (targets/loop_kernels.rb), which is a flood fill
+      def on_Loop(n)
+        body = n["body"]
+        ok = n.inputs.size == 3 && n.inputs[0] == "" && body && body.nodes.size >= 7
+        cand = ok && body.nodes[0].inputs[1]
+        go = ok && value(n.inputs[1]).expr
+        init = ok && value(n.inputs[2])
+        ok &&= go&.op == :const && go.arg != 0 && init.shape.size == 4 && plane?(init.shape)
+        h, w = ok ? init.shape[2, 2] : nil
+        eight = ok && body.nodes.count { |x| x.op_type == "MaxPool" } == 1
+        ok &&= LoopKernels.said(body) == LoopKernels.said(LoopKernels.reach(body.name, cand, eight, h, w))
+        c = ok && value(cand)
+        ok &&= c.shape == init.shape && c.expr && init.expr && [c.expr, init.expr].all? { |e| !HostImage.float?(e) && e.lo >= 0 && e.hi <= 1 }
+        raise Error, "Loop of another kind" unless ok
+
+        s, m = int_plane(init, h, w), int_plane(c, h, w)
+        made = add(:reach, h, w, src: s, lo: 0, hi: 1)
+        made.also = [m]
+        made.at = eight
+        Value.new(init.shape, whole(made))
+      end
+
+      # Ints.estdif: a Scan over the columns whose state is each line's edge slope
+      def estdif_scan(n)
+        body = n["body"]
+        params = body.initializers["#{body.name}_params"].data
+        params = params.unpack("l<*") if params.is_a?(String)
+        # prev, next, prev2, next2, prev3 and next3 as the body first reads them
+        lines = body.nodes.select { |x| x.op_type == "GatherElements" }.map { |x| x.inputs[0] }
+                    .reject { |x| x.start_with?("#{body.name}_") }.values_at(0, 1, 2, 5, 14, 15)
+        start = list(n.inputs[0])
+        xs = list(n.inputs[1])
+        w = xs.size
+        h = start.size
+        ok = n.inputs.size == 2 && params.size == LoopKernels::ESTDIF.size && lines.size == 6 && start.all?(0) && xs == (0...w).to_a &&
+             n["num_scan_inputs"] == 1 && n["scan_input_axes"] == [3] && n["scan_output_axes"] == [3] &&
+             !n["scan_input_directions"] && !n["scan_output_directions"] &&
+             LoopKernels.said(body) == LoopKernels.said(LoopKernels.estdif(body.name, lines, h, w, params))
+        rslope, redge, *, interp = params
+        ok &&= rslope.between?(1, 15) && redge.between?(0, 15) && interp.between?(0, 2) && params[2, 3].all? { |v| v.between?(0, 50) }
+        vals = ok && lines.map { |x| value(x) }
+        ok &&= vals.all? { |v| v.shape == [1, 1, h, w] && v.expr && !HostImage.float?(v.expr) && v.expr.lo >= 0 && v.expr.hi <= 255 }
+        raise Error, "Scan of another kind" unless ok
+
+        src = vals.map { |v| int_plane(v, h, w) }
+        made = add(:estdif, h, w, src: src[0], lo: 0, hi: 255)
+        made.also = src.drop(1)
+        made.table = params
+        [nil, Value.new([1, 1, h, w], whole(made))]
       end
 
       # A float32 plane as a whole stage
@@ -2245,6 +2306,11 @@ module UopGen
             group.each { |s| lrec_down(s) }
           elsif group[0].kind == :recur_rows
             group.each { |s| recur_rows(s) }
+          elsif group[0].kind == :reach
+            group.each { |s| reach(s) }
+          elsif group[0].kind == :estdif
+            @c << "  const int from = (int)((int64_t)#{h} * t / n), to = (int)((int64_t)#{h} * (t + 1) / n);"
+            group.each { |s| estdif(s) }
           else
             @c << if (k = Plan.starts(h)) == 1 then "  const int from = (int)((int64_t)#{h} * t / n), to = (int)((int64_t)#{h} * (t + 1) / n);"
                   else "  const int from = (int)((int64_t)#{h} * t / n) / #{k} * #{k}, to = t + 1 < n ? (int)((int64_t)#{h} * (t + 1) / n) / #{k} * #{k} : #{h};"
@@ -2370,6 +2436,78 @@ module UopGen
         @c << "        g = #{q} * f + #{cc} * p[x];"
         @c << "      }"
         @c << "      p = d;"
+        @c << "    }"
+        @c << "  }"
+      end
+
+      # src grown within also[0]: a stack of the places that are in, each looked at once. One thread
+      def reach(s)
+        steps = [[-1, 0], [1, 0], [0, -1], [0, 1]]
+        steps += [[-1, -1], [-1, 1], [1, -1], [1, 1]] if s.at
+        @c << "  if (t == 0) {"
+        @c << "    int32_t *stack = (int32_t *)malloc(#{s.h * s.w} * sizeof(int32_t));"
+        @c << "    int top = 0;"
+        @c << "    for (int y = 0; y < #{s.h}; y++) {"
+        @c << "      const #{s.src.type} *restrict q = #{row(s.src, "y")};"
+        @c << "      const #{s.also[0].type} *restrict m = #{row(s.also[0], "y")};"
+        @c << "      #{s.type} *restrict d = #{row(s, "y")};"
+        @c << "      for (int x = 0; x < #{s.w}; x++) { d[x] = q[x] && m[x]; if (d[x]) stack[top++] = y * #{s.w} + x; }"
+        @c << "    }"
+        @c << "    while (top) {"
+        @c << "      const int32_t p = stack[--top];"
+        @c << "      const int py = p / #{s.w}, px = p % #{s.w};"
+        steps.each do |dy, dx|
+          @c << "      { const int y = py + (#{dy}), x = px + (#{dx});"
+          @c << "        if (y >= 0 && y < #{s.h} && x >= 0 && x < #{s.w}) {"
+          @c << "          #{s.type} *d = #{row(s, "y")};"
+          @c << "          if (!d[x] && (#{row(s.also[0], "y")})[x]) { d[x] = 1; stack[top++] = y * #{s.w} + x; }"
+          @c << "        }"
+          @c << "      }"
+        end
+        @c << "    }"
+        @c << "    free(stack);"
+        @c << "  }"
+      end
+
+      # vf_estdif.c's interpolate, line by line: the slope found for a pixel is where the next one looks
+      def estdif(s)
+        rslope, redge, ecost, mcost, dcost, interp = s.table
+        lines = [s.src, *s.also]
+        names = %w[pv nx pv2 nx2 pv3 nx3]
+        clip = ->(e) { "(#{e} < 0 ? 0 : #{e} > #{s.w - 1} ? #{s.w - 1} : #{e})" }
+        @c << "  for (int y = from; y < to; y++) {"
+        lines.zip(names).each { |l, name| @c << "    const #{l.type} *restrict #{name} = #{row(l, "y")};" }
+        @c << "    #{s.type} *restrict d = #{row(s, "y")};"
+        @c << "    int k = 0;"
+        @c << "    for (int x = 0; x < #{s.w}; x++) {"
+        @c << "      int best = 1 << 30, pick = 0;"
+        @c << "      for (int half = abs(k) > #{rslope} ? 0 : 1; half < 2; half++) {"
+        @c << "        const int base = half ? k : 0;"
+        @c << "        for (int i = -#{rslope}; i <= #{rslope}; i++) {"
+        @c << "          const int sl = base + i;"
+        @c << "          int sum = 0;"
+        @c << "          for (int j = -#{redge}; j <= #{redge}; j++) {"
+        @c << "            const int a = x + sl + j, b = x - sl + j, xx = #{clip.("a")}, yy = #{clip.("b")};"
+        @c << "            sum += abs(pv[xx] - nx[yy]) + abs(pv2[xx] - pv[yy]) + abs(nx[xx] - nx2[yy]);"
+        @c << "          }"
+        @c << "          const int u = x + sl, v = x - sl, m = (pv[#{clip.("u")}] + nx[#{clip.("v")}] + 1) >> 1;"
+        @c << "          const int cost = #{ecost} * sum + #{mcost} * (abs(pv[x] - m) + abs(nx[x] - m)) + #{dcost} * abs(sl);"
+        @c << "          if (best > cost) { best = cost; pick = sl; }"
+        @c << "        }"
+        @c << "      }"
+        @c << "      k = pick;"
+        take = lambda do |up, down, times|
+          "(#{up}[#{clip.("(x + k * #{times})")}] + #{down}[#{clip.("(x - k * #{times})")}])"
+        end
+        case interp
+        when 0 then @c << "      d[x] = (#{take.("pv", "nx", 1)} + 1) >> 1;"
+        when 1
+          @c << "      const int v = (9 * #{take.("pv", "nx", 1)} - #{take.("pv2", "nx2", 3)} + 8) >> 4;"
+          @c << "      d[x] = v < 0 ? 0 : v > 255 ? 255 : v;"
+        else
+          @c << "      const int v = (20 * #{take.("pv", "nx", 1)} - 5 * #{take.("pv2", "nx2", 3)} + #{take.("pv3", "nx3", 5)} + 16) >> 5;"
+          @c << "      d[x] = v < 0 ? 0 : v > 255 ? 255 : v;"
+        end
         @c << "    }"
         @c << "  }"
       end

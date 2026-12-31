@@ -38,7 +38,7 @@ module UopGen
       TWO = %w[xfade blend lut2 overlay maskedthreshold].freeze
       INPUTS = { "maskedmin" => 3, "maskedmax" => 3, "maskedmerge" => 3, "threshold" => 4, "maskedclamp" => 3, "framepack" => 2,
                  "freezeframes" => 2, "alphamerge" => 2, "premultiply" => 2, "unpremultiply" => 2, "displace" => 3, "remap" => 3,
-                 "haldclut" => 2, "morpho" => 2, "varblur" => 2, "midequalizer" => 2, "multiply" => 2, "psnr" => 2,
+                 "haldclut" => 2, "hysteresis" => 2, "morpho" => 2, "varblur" => 2, "midequalizer" => 2, "multiply" => 2, "psnr" => 2,
                  "identity" => 2, "msad" => 2, "ssim" => 2, "corr" => 2, "vif" => 2, "convolve" => 2, "xcorrelate" => 2 }
                .merge(TWO.to_h { |n| [n, 2] }).freeze
 
@@ -98,7 +98,7 @@ module UopGen
       PREFIX = "uvw"
       # Filters of several videos, and which frames go together (framesync.c)
       SYNC = %w[overlay blend hstack vstack xstack xmedian mix lut2 maskedmin maskedmax maskedmerge maskedclamp maskedthreshold limitdiff
-                alphamerge midequalizer haldclut morpho varblur multiply psnr identity msad ssim corr]
+                alphamerge midequalizer haldclut hysteresis morpho varblur multiply psnr identity msad ssim corr]
              .to_h { |n| [n, "longest"] }
              .merge("mergeplanes" => "shortest", "vif" => "shortest", "threshold" => "shortest", "displace" => "first",
                     "premultiply" => "main", "unpremultiply" => "main", "remap" => "first", "streamselect" => "shortest").freeze
