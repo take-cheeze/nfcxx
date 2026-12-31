@@ -9704,6 +9704,21 @@ bool pblk_direct(Ctx &c, std::size_t pc, unsigned a, unsigned n, bool call) {
 // arguments in args that an operator left unboxed staged as doubles (mrbbc_flt_stage) for their instance variables to keep
 // (mrbbc_new_simple_flt). When it applies, the code jumps to the returned label, past the call's lowering; otherwise those
 // arguments are boxed into their registers and the call's own lowering follows.
+// FLT_CONV: the code (zero_arg_method's) of a send of no argument that takes its receiver, an operator's result, as an
+// unboxed Float (mrbbc_flt_send0), or -1: to_i or truncate, in a program that defines no method of the name (a `def to_i`
+// anywhere, Float's included, makes the send a lookup of the boxed value, as before). The send is then the builtin's for
+// every receiver (lower_send's `zero`), and a register whose flag is set holds a Float. --no-flt-inline turns it off.
+int fconv_code(const Shared &sh, const mrb::Irep &irep, const mrb::Insn &in) {
+  if (!flt_inline() || g_module_mode || (in.op != mrb::OP_SEND && in.op != mrb::OP_SEND0)) return -1;
+  if (in.op == mrb::OP_SEND && in.args.at(2) != 0) return -1;
+  if (in.args.at(1) >= irep.syms.size()) return -1;
+  const std::string name = sym_at(irep, in.args.at(1), in.pc);
+  if ((name != "to_i" && name != "truncate") || sh.defined.count(name) != 0 || sh.native_names.count(name) != 0 ||
+      sh.methods_named.count(name) != 0)
+    return -1;
+  return name == "to_i" ? kMToI : kMTruncate;
+}
+
 std::string emit_fnew_fast(Ctx &c, unsigned a, unsigned n, const std::vector<std::pair<unsigned, Unboxed>> &args) {
   Shared &sh = c.sh;
   sh.sinit_used = true;

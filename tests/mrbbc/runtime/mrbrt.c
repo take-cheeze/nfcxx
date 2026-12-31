@@ -24303,6 +24303,18 @@ void mrbbc_attr_site_learn(void *site, void *cell, const MV *recv, const char *i
   s->need = j + 1;
 }
 
+/* FLT_CONV (mrb_lower_insn.hpp's fconv_code): the builtin of no argument m on the Float d that an operator of the lowered
+ * code left unboxed. to_i and truncate of a value an Integer word holds are that Integer, with no box; anything else is
+ * the box and mrbbc_send0 (a NaN's FloatDomainError, a Bignum). */
+void mrbbc_flt_send0(MV *dst, double d, int m) {
+  if ((m == MRBBC_M_TO_I || m == MRBBC_M_TRUNCATE) && d > -4.0e18 && d < 4.0e18) {
+    rc_fput(dst, int_value((int64_t)d));
+    return;
+  }
+  mrbbc_flt_box(dst, d);
+  mrbbc_send0(dst, dst, m);
+}
+
 int mrbbc_find_ic_self_i(const MV *self, const MV *recv, int sym, long argc, long kw, void *cell) {
 #if !MRBBC_NO_SYMTAB
   if (symtab == NULL || sym >= symtab_n) {

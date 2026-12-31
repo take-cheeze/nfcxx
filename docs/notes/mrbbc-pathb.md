@@ -3521,6 +3521,18 @@ instance variable to a local (that would need the variable's box to be made late
 free list of dead boxes, and the layouts whose value word is not a pointer (layout 4 on a 64-bit host, layout 8 on a 32-bit one), where
 the lowered code does not read Floats.
 
+#### Float conversions of an operator's result (FLT_CONV)
+
+`(a * b).to_i` and `(a + b).truncate` are readers of the operator's unboxed result, as a Float operator is
+(`unboxed_reader`, `fconv_code`): when the pair's flag is set the send is `mrbbc_flt_send0(dst, d, code)`, which stores
+the Integer of a value an Integer word holds (|d| < 4e18) with no box and no lookup, and boxes anything else for
+`mrbbc_send0` (a Bignum, NaN's and the infinities' FloatDomainError). When the flag is not set the register holds a
+value and the send is lowered as before. The rule holds only in a program that defines no method of the name anywhere
+(a `def to_i` on Float or on any class makes the send a lookup of the boxed value; `flt_conv_redef.rb`), which is when
+the send is the builtin's for every receiver; module mode and `--no-flt-inline` turn it off. DOOM Ruby's floor loop has
+two of them a pixel: 114.4M to 102.0M instructions a frame (`mrbbc_send0` 7.6M and `mrbbc_flt_box` 5.7M become
+`mrbbc_flt_send0` 3.3M, and the collector's sweep of the boxes goes).
+
 #### Float items of Arrays
 
 In `w[j] += 0.01 * err * row[j]`, a Float that an
