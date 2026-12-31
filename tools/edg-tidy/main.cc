@@ -789,9 +789,13 @@ bool run_token_checks(const SourceBuffer &buf, bool is_cpp, bool is_cuda,
   if (!any) return false;
   /* The language level decides which token checks apply. */
   edg_tidy_cxx_year = 0;
+  edg_tidy_cxx_pre17 = false;
   for (const std::string &f : flags) {
     if (f.rfind("-std=", 0) != 0) continue;
     edg_tidy_cxx_year = 2017;
+    for (const char *earlier : {"++98", "++03", "++0x", "++11", "++1y", "++14"}) {
+      edg_tidy_cxx_pre17 = edg_tidy_cxx_pre17 || f.find(earlier) != std::string::npos;
+    }
     for (const char *later : {"2a", "20", "2b", "23", "2c", "26"}) {
       if (f.find(std::string("++") + later) != std::string::npos) edg_tidy_cxx_year = 2020;
     }
