@@ -275,7 +275,8 @@ case $arch in *_apple | arm64 | rv64) if [ -x build/pathb/cmake/bin/cpfe ]; then
   { case $arch in *_apple) drv own abi tests/pathb-cg/apple/abi.c ;; esac
     drv own unit; hasnt own "__atomic_\(load\|store\|fetch_add\|compare\)"; has own '^[.]*[lL]xjt'
     case $arch in amd64*) ;; *) has own "__pathb_fence:" ;; esac
-    if [ -n "$vector" ]; then
+    # (--avx2 is the V extension here; arm64's vectors are in the rounds above, not asked of the driver)
+    if [ -n "$vector" ] && [ "$arch" = rv64 ]; then
       printf 'extern "C" int printf(const char *, ...);\nint a[99], b[99];\n__attribute__((noinline)) void f(int *a, int *b, int n) { for (int i = 0; i < n; i++) a[i] += b[i] * 3; }\nint main() { int s = 0; for (int i = 0; i < 99; i++) a[i] = i, b[i] = i * i; f(a, b, 99); for (int i = 0; i < 99; i++) s += a[i]; printf("%%d\\n", s); }\n' > "$work/v.cpp"
       PATHB_QBE_TARGET=$arch scripts/pathb-cc.rb --vectorize --avx2 --keep="$work/v" -c "$work/v.cpp" -o "$work/v.o" && grep -q '	vmul.vv' "$work"/v/*.s &&
         $cc "$work/v.o" -o "$work/vx" && [ "$(${vector%%;*} "$work/vx")" = 960498 ] && echo "ok --avx2" || echo "FAIL --avx2"
