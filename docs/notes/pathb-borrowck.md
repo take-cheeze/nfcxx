@@ -2517,6 +2517,14 @@ body then holds (`entry.second` written, `used->second` read) are the same objec
 `tests/pathb-borrow/run.sh` passes 2562, and `tests/borrowck/run.sh`, `tests/pathb-ir/run.sh`, `tests/pathb/run.sh` and `tests/run.sh`
 (Path B, 104 cases) pass.
 
+**System calls and clocks** (added after the batch, from the census's list of library callees without a contract that a
+first-party function calls): `std::chrono::steady_clock::now()` and `system_clock::now()` (the result is one integer, written
+whole), `std::thread::hardware_concurrency()`, `flock`, `sysconf`, `pipe2` (as `pipe`: the descriptors are written where it returns
+zero), and a directory stream (`opendir`, `fdopendir`, `readdir`, `closedir`, `dirfd`), which is external memory as a `FILE` is: a
+use of the stream or of an entry after `closedir` is not found. Still without one: `fcntl` and `ioctl` (variadic, the third argument
+is a pointer or an integer by request) and `std::ctype<char>::tolower` (an inline virtual call). `library10/system_ok.cpp`,
+`pipe2_unchecked.cpp`, `dirent_dangling.cpp`.
+
 ### Library contracts, ninth batch (`tests/pathb-borrow/library9/`)
 
 Chosen from the candidates the eighth batch left open (`std::array`, `std::optional`, `std::minmax`, `vector<pair<..>>::emplace_back(a, b)`, by-value `std::string_view`,
