@@ -602,6 +602,8 @@ jobs:
             mrustc:
             - "tests/mrustc/**"
             - "tests/mrustc-borrow/**"
+            - "tests/mrustc-lean/**"
+            - "lean/lean-toolchain"
             - "tests/rb-migration/setup-fetch/**"
             - "scripts/mrustc-*"
             - "scripts/monomir-*"
@@ -1315,6 +1317,15 @@ jobs:
 
       - name: Suites of the Rust route
         run: tests/mrustc/run-all.sh
+
+      - name: Install Lean (elan, the toolchain of lean/lean-toolchain)
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o elan-init.sh
+          sh elan-init.sh -y --default-toolchain "$(cat lean/lean-toolchain)"
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Rust functions as Lean definitions
+        run: tests/mrustc-lean/run.sh
 
   # The linker (scripts/nfld.rb, docs/notes/nfld.md): its options and refusals, programs of gcc, clang, rustc and go, and real programs
   # (pathb-cg, Lua), each against the system's linker. On Ubuntu 24.04 with the native build, which must write what Ruby

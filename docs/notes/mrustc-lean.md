@@ -1,0 +1,61 @@
+# Rust functions as Lean definitions
+
+`scripts/mrustc-to-lean.rb` writes the functions of a Rust program as pure Lean definitions, so that a property of
+the Rust code can be stated and proved in Lean about a definition nobody transcribed by hand. The idea is that of
+[Aeneas](https://github.com/AeneasVerif/aeneas): a program the borrow checker accepts has no aliasing that matters,
+so a `&mut` can be compiled away into values passed in and handed back. Here the input is mrustc's monomorphised MIR
+and the borrow checker is nfcxx's own ([mrustc-borrowck.md](mrustc-borrowck.md)).
+
+```sh
+scripts/mrustc-to-lean.rb prog.rs -o Prog.lean [--namespace Prog]   # 0 written, 1 borrow error, 3 refused, 4 tool failure
+scripts/mrustc-to-lean.rb --mir prog.mir                            # a dump that was checked already
+tests/mrustc-lean/run.sh                                            # needs scripts/setup-mrustc.sh and Lean
+```
+
+## What is written
+
+- **A function** `fn f(a: T, r: &mut U, s: &V) -> R` is `def f (arg0 : T) (arg1 : U) (arg2 : V) : Option (R × U)`:
+  a reference parameter is the value it points to, and the last value of each `&mut` parameter comes back after
+  the result, in parameter order. `none` is a panic or a run that does not end.
+- **Types**: the integers are Lean's fixed-width ones (`u32` is `UInt32`, `i64` is `Int64`, `usize` is `USize`),
+  `bool` is `Bool`, tuples are products, and a struct of the program is a `structure` with the Rust field names
+  (read from mrustc's HIR dump; `f0`, `f1`, ... without it).
+- **Arithmetic** wraps, as mrustc compiles it (it emits no overflow checks: the semantics of a release build of
+  rustc, not of a debug build). `/` and `%` are `none` for a zero divisor and for `MIN / -1`. `as` between integers
+  is the conversion of the same name in Lean (`x.toUInt64`, `x.toInt32.toUInt32`).
+- **Control flow**: a block of the MIR that is entered from one place is written inline. One that is entered from
+  several (the end of an `if`, a loop header) is a definition of its own, `f.joinN` or `f.loopN`, over the locals
+  that are live there. A loop is a recursive definition by `partial_fixpoint`, which needs no termination proof and
+  still gives the equation `f.loopN = body` to reason with; nested loops are a `mutual` block.
+- **References inside a function**: a reference local that is assigned once (`&mut x.f`, a reborrow `&mut *r`, a
+  copy of another reference) is the place it points to. A call `g(&mut p.a, &mut p.b)` reads the two places,
+  calls `g` on the values, and writes the two values `g` hands back. That is only right because the borrow checker
+  has shown the two places to be disjoint and untouched while the references live: the translator runs
+  `scripts/mrustc-borrowck.rb` first and writes nothing for a program it does not accept.
+- **Calls** of the program's own functions that were translated, `wrapping_add`/`wrapping_sub`/`wrapping_mul`, and
+  the panic functions of `core` (`none`).
+
+A function outside this is left out with a comment that says why (`-- not translated: pick (...)`), and so is each
+function that calls it. Outside for now: a reference as a result or inside a value (this is where Aeneas's backward
+functions come in), a reference that is assigned more than once, enums and `match`, arrays, slices and indexing,
+shifts, closures, traits, recursion between functions, anything of the standard library but the calls above. `main`
+is usually left out (`println!`).
+
+## What a proof looks like
+
+`tests/mrustc-lean/cases/sum.rs` has a loop that adds 1 to n; `sum.proof.lean` proves about the translation
+
+```lean
+theorem sum_to_spec (n : UInt32) : sum_to n = some (UInt32.ofNat (n.toNat * (n.toNat + 1) / 2))
+```
+
+so the function always returns, with n (n + 1) / 2 modulo 2^32. `refs.proof.lean` has the specifications of
+functions that take `&mut` (`swap a b = some ((), b, a)`) and of a function that borrows two fields of a struct and
+passes them on; `misc.proof.lean` that a division by zero is `none`.
+
+## What is trusted
+
+The translator is not proved: the theorems are about the Lean definitions, and the definitions are the Rust
+functions only as far as `scripts/mrustc-to-lean.rb`, mrustc's MIR and the borrow checker are right. The test
+holds them to the compiled program: the `#eval` lines of each proof file must print what the Rust program prints
+when built by `scripts/mrustc-monomir.sh`. A proof file may use nothing but Lean's own three axioms.
