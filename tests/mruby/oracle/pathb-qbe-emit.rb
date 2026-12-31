@@ -1193,6 +1193,13 @@ end
 
 LEAF_SIZE = { "b" => 1, "h" => 2, "w" => 4, "l" => 8, "s" => 4, "d" => 8 }
 
+# The padding from FROM to TO of the class F, the second half of an eightbyte that has a float in the first: it is declared as a
+# float, because bytes there would make the eightbyte INTEGER, not SSE (System V). The same as scripts/pathb-qbe-emit.rb's sse_pad?.
+def sse_pad?(f, from, to)
+  from % 8 == 4 && to == from + 4 &&
+    f.drop(4).none? { |lf| as_int(lf[1]) / 8 == from / 8 && lf[2] != "s" && lf[2] != "d" }
+end
+
 # Read an (abi-type ...) form, add it to the module and write the QBE type declaration.
 def declare_abi_type(mod, f)
   raise BadIR, "abi-type form" if f.length < 5
@@ -1223,12 +1230,12 @@ def declare_abi_type(mod, f)
       ks = LEAF_SIZE[k]
       raise BadIR, "abi-type #{name}: leaf at #{off} out of order or overlapping" if off < cur
       raise Refused, "abi-type #{name}: member at offset #{off} is not naturally aligned" if off % ks != 0
-      parts << "b #{off - cur}" if off > cur
+      parts << (sse_pad?(f, cur, off) ? "s" : "b #{off - cur}") if off > cur
       parts << k
       cur = off + ks
     end
     raise BadIR, "abi-type #{name}: leaves exceed the size" if cur > size
-    parts << "b #{size - cur}" if size > cur
+    parts << (sse_pad?(f, cur, size) ? "s" : "b #{size - cur}") if size > cur
     fields = parts.join(", ")
     shape = "leaves"
   else

@@ -167,6 +167,11 @@
 (call-effects "_exit" (returns void) (nothrow noreturn) (noescape) (closed) (args (value int)))
 ; abort and _Exit end the process at once; quick_exit runs the at_quick_exit handlers first (global state only, open).
 (call-effects "abort" (returns void) (nothrow noreturn) (noescape) (closed) (args))
+; assert's failure: it prints the expression, the file, the line and the function (three strings, read to their NUL) and aborts.
+(call-effects "__assert_fail" (returns void) (nothrow noreturn) (noescape) (open) (args (cstr char) (cstr char) (value unsigned_int) (cstr char)))
+; glibc's sign tests behind std::signbit: pure.
+(call-effects "__signbit" (returns int) (nothrow) (noescape) (closed) (args (value double)))
+(call-effects "__signbitf" (returns int) (nothrow) (noescape) (closed) (args (value float)))
 (call-effects "_Exit" (returns void) (nothrow noreturn) (noescape) (closed) (args (value int)))
 (call-effects "quick_exit" (returns void) (nothrow noreturn) (noescape) (open) (args (value int)))
 ; GCC's sized atomic builtins on a counter in memory the caller does not keep as a local: libstdc++'s reference counts and

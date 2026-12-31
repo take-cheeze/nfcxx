@@ -1604,6 +1604,8 @@ for src in tests/pathb-borrow/library9/*.cpp; do
   pass=$((pass + 1))
 done
 # Library contracts of the tenth batch (docs/notes/pathb-borrowck.md, "Library contracts, tenth batch"): the word read of std::bitset.
+# Also the system calls and clocks, and "Locales, hashing and the smaller library callees": a vector of pointers from an initializer list,
+# arrays of a class with a destructor (__cxa_vec_dtor), locales and facets, the hash of bytes, the rehash policy, std::thread::join.
 # library10/*.cpp: lowered C++ checked as the gate checks it (// EXIT: the exit status, // DIAG: a line of the output).
 for src in tests/pathb-borrow/library10/*.cpp; do
   mine || continue
