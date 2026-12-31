@@ -1,0 +1,1 @@
+- `tests/mrbbc/runtime/mrbrt.c`: gate `scope_memo` and `scope_memo_epoch` behind `!MRBBC_SMALL_SYMBOLS` in `scope_find`, saving 112 B `.text` and 196 B `.bss` (−308 B total) on Cortex-M4 (`-Os -DMRBBC_VALUE=4 -DMRBBC_SMALL_SYMBOLS=1 -DMRBBC_GC_CONSERVATIVE=1 -DMRBBC_NO_REGEXP=1 -DMRBBC_NO_CORE_ARITY=1`).

@@ -8422,31 +8422,38 @@ void mrbbc_setconst_lex(const char *scope, const char *name, const MV *val) {
 /* The class named scope[0..n) (a lexical scope: a static string, which keys the memo), as find_joined finds it. A walk asks for
  * the same few scopes at every miss, and each find_joined is a pass over the class registry; the memo (dropped when the epoch
  * moves, which a class made or named does) holds the last SCOPE_MEMO of them. */
+#if !MRBBC_SMALL_SYMBOLS
 #define SCOPE_MEMO 16
 typedef struct ScopeMemo { const char *path; size_t n; MClass *cls; } ScopeMemo;
 static RT_TLS ScopeMemo scope_memo[SCOPE_MEMO];
 static RT_TLS unsigned long scope_memo_epoch;
+#endif
 static MClass *scope_find(const char *scope, size_t n) {
+  MClass *c;
+#if !MRBBC_SMALL_SYMBOLS
   ScopeMemo *m;
   if (scope_memo_epoch != meth_epoch) {
     memset(scope_memo, 0, sizeof scope_memo);
     scope_memo_epoch = meth_epoch;
   }
   m = &scope_memo[(((uintptr_t)scope >> 2) + n * 7) & (SCOPE_MEMO - 1)];
-  if (m->path != scope || m->n != n) {
-    m->cls = find_joined(scope, n, NULL, 0);
-    /* a reopened core class (`class String; LIMIT = 3; def m; LIMIT; end; end`) is not in the registry */
-    if (m->cls == NULL && n < 32) {
-      char core_buf[32];
-      memcpy(core_buf, scope, n);
-      core_buf[n] = '\0';
-      m->cls = core_class(core_buf);
-    }
-    if (m->cls == NULL) m->cls = find_removed(scope, n);
-    m->path = scope;
-    m->n = n;
+  if (m->path == scope && m->n == n) return m->cls;
+#endif
+  c = find_joined(scope, n, NULL, 0);
+  /* a reopened core class (`class String; LIMIT = 3; def m; LIMIT; end; end`) is not in the registry */
+  if (c == NULL && n < 32) {
+    char core_buf[32];
+    memcpy(core_buf, scope, n);
+    core_buf[n] = '\0';
+    c = core_class(core_buf);
   }
-  return m->cls;
+  if (c == NULL) c = find_removed(scope, n);
+#if !MRBBC_SMALL_SYMBOLS
+  m->cls = c;
+  m->path = scope;
+  m->n = n;
+#endif
+  return c;
 }
 
 /* The lexical scopes of path[0..n), innermost first ("A::B", then "A"): a constant of each, or a class or module defined in
