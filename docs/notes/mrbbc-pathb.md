@@ -6320,6 +6320,40 @@ in the second half, monoruby 238.4.) TruffleRuby's picture differs from the othe
 | FLT_CONV in the lowered code | 94.6M | 61.6M | 33.0M |
 | VER_KERNEL (`draw_span`'s loop: 24.0M to 10.3M) | 80.9M | 47.9M | 33.0M |
 | VER_KERNEL with closed constants in the body (`draw_wall_column_ex`: 7.4M to 3.9M) | 77.5M | 44.5M | 33.0M |
+| `reverse_each` as a loop in the caller (iter_inline, `mrbbc_it_rev`) | 71.6M | 44.8M | 26.8M |
+| ITER_RANGE_STEP (a Range's `each` steps in the lowered code) | 69.6M | 45.7M | 23.8M |
+| the emitter's range facts (`cf2i` without its trap test, exact `i2f` constants) | 67.9M | 44.1M | 23.8M |
+| short ways for `[a, b].max` and `clamp` of Floats | 66.1M | 44.1M | 22.0M |
+
+**`reverse_each`.** `a.reverse_each { }` is a kind of iter_inline (`MRBBC_IT_REVERSE_EACH`, an Array only): the step
+`mrbbc_it_rev` reads the items from the last down (one the block removed reads as nil, as `mrbbc_reverse_each` has it)
+and the block's function is called directly. Before, each item cost a yield (`mrbbc_yield`, `mrbbc_user_yield` and the
+block's frame calls, about 260 instructions in the drawseg scans). A Hash, a Set and a class of the program take the
+call; a program's own `Array#reverse_each` is asked for first (`MRBBC_IT_GUARD`; `iter_reverse_each.rb`,
+`iter_reverse_each_redef.rb`).
+
+**ITER_RANGE_STEP** (`iter_range_step`, `--no-iter-range-step`, `BC2CPP_MRBBC_NO_ITER_RANGE_STEP=1` through bc2cpp).
+The loop of `(a..b).each { }` called `mrbbc_it_each` and `mrbbc_it_next` for every value. When the loop's slots say it
+is a Range's each (`st[9]` is `MRBBC_IT_RANGE_EACH`) and the value and the last are small Integers with the value below
+the last, the lowered code stores the argument and the next value itself; the last value, the end and every other
+receiver are the runtime's step. The slots are the runtime's own (written by `mrbbc_it_begin` only), so no program can
+break the test; it is off for counting runtimes, the 16-byte layout and the size builds (`iter_range_step.rb`).
+
+**Range facts of doubles in `pathb-qbe-emit.rb`.** `to_i` tests the double against ±4e18 and then converts with `cf2i`,
+whose own trap test can never fire there. The emitter keeps, within a run of statements without a label, a loop or a
+`(set ...)`: the registers that are an exact constant double (`i2f` of a constant, now a copy of the double), the bool
+registers that are `lt.f` of a register and such a constant, and the tests that hold in a then-arm or after
+`(if c (then) (else ... (goto L)))`. A `cf2i` into a long of a register those keep inside (−2^63, 2^63) is the
+conversion alone (`draw_span` 10.3M to 9.2M). Every other `cf2i` keeps its trap. The C emitter needs none of it (the C
+compiler does the same).
+
+**optcarrot's `mrb_b64` and VER_KERNEL.** `MRBBC_VER_WHY=1` prints, for each loop that gets no copy, the first
+instruction that rules it out. optcarrot has eight backward loops in all and none is in `mrb_b64`: that block is the
+body of `main_loop`'s `step` calls, 1957 instructions a call of straight-line code with its callees inlined (46
+`mrbbc_getiv_ic` sites, 14 `mrbbc_setiv_ic`, 27 `mrbbc_dyn_attr_call`), run 7680 times a frame by the iterator's loop
+in the caller. VER_KERNEL versions loops, so it has nothing to take there. What repeats in the block is the test of
+self's class and of the ivar epoch at each instance variable site, and the kind test of each operand; hoisting them
+needs a body versioned on self's layout (one class test at entry, the epoch again after each call), which is not done.
 
 What is left, by size:
 
