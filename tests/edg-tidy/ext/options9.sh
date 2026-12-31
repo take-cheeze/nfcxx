@@ -150,6 +150,17 @@ void f(int i, std::array<int,3> &b, const std::array<int,3> c) {
   b[i] = c[i + 1] + b[0] + c[k];
 }
 XEOF
+cat > "$TMP/options9/src/numbers.cc" <<'XEOF'
+#include <cmath>
+#include <vector>
+double f(double x, float y) {
+  double a = 3.14159265 + x;
+  float b = 3.14159265f * y;
+  a += 1 / std::sqrt(2) + std::sqrt(3) + std::log(2) + std::exp(1);
+  a += 1 / std::sqrt(3) + 2.718281828L;
+  return a + b + ::sqrt(2.0);
+}
+XEOF
 options9_case "startswith" abseil-string-find-startswith find.cc c++17 "" "" "1" <<'XEOF'
 find.cc:10:7: warning: use absl::StartsWith instead of find() == 0
 find.cc:11:7: warning: use !absl::StartsWith instead of find() != 0
@@ -552,5 +563,28 @@ array.cc:4:3: warning: do not use array subscript when the index is not an integ
 void f(int i, std::array<int,3> &b, const std::array<int,3> c) {
   constexpr int k = 1;
   gsl::at(b, i) = gsl::at(c, i + 1) + b[0] + c[k];
+}
+XEOF
+options9_case "std numbers" modernize-use-std-numbers numbers.cc c++20 "modernize-use-std-numbers.IncludeStyle: llvm" "" "1" <<'XEOF'
+numbers.cc:4:14: warning: prefer 'std::numbers::pi' to this literal, differs by '3.59e-09'
+numbers.cc:5:13: warning: prefer 'std::numbers::pi_v<float>' to this literal, differs by '8.74e-08'
+numbers.cc:6:12: warning: prefer 'std::numbers::sqrt2' to this formula
+numbers.cc:6:27: warning: prefer 'std::numbers::sqrt3' to this formula
+numbers.cc:6:42: warning: prefer 'std::numbers::ln2' to this formula
+numbers.cc:6:56: warning: prefer 'std::numbers::e' to this formula
+numbers.cc:7:12: warning: prefer 'std::numbers::sqrt3' to this formula
+numbers.cc:7:27: warning: prefer 'std::numbers::e_v<long double>' to this literal, differs by '4.59e-10'
+numbers.cc:7:8: warning: prefer 'std::numbers::inv_sqrt3' to this formula
+numbers.cc:8:18: warning: prefer 'std::numbers::sqrt2' to this formula
+--- fixed
+#include <cmath>
+#include <numbers>
+#include <vector>
+double f(double x, float y) {
+  double a = std::numbers::pi + x;
+  float b = std::numbers::pi_v<float> * y;
+  a += 1 / std::numbers::sqrt2 + std::numbers::sqrt3 + std::numbers::ln2 + std::numbers::e;
+  a += std::numbers::inv_sqrt3 + std::numbers::e_v<long double>;
+  return a + b + std::numbers::sqrt2;
 }
 XEOF

@@ -3727,12 +3727,28 @@ void constant_index(const Source &s, size_t i, const Diagnostic &d, Fixes &out) 
   include(s, header.c_str(), out);
 }
 
+/* A constant's literal or formula as the std::numbers name the message gives. */
+void std_numbers(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
+  const auto q = quoted(d.message);
+  if (q.empty() || !starts(q[0], "std::numbers::")) return;
+  size_t e = i;
+  /* 1/sqrt(3) is replaced as a whole, so its root is not. */
+  if (q[0] == "std::numbers::sqrt3" && i >= 2 && s.is(i - 1, "/") && s.is(i - 2, "1")) return;
+  if (d.message.find("to this formula") != npos) {
+    e = s.is(i + 1, "/") ? s.unary_end(i + 2) : s.unary_end(i);
+    if (e == npos) return;
+  }
+  out.push_back({s.begin(i), s.end(e) - s.begin(i), q[0]});
+  include(s, "<numbers>", out);
+}
+
 struct Rule {
   const char *check;
   void (*make)(const Source &, size_t, const Diagnostic &, Fixes &);
 };
 
 const Rule rules[] = {
+    {"modernize-use-std-numbers", std_numbers},
     {"modernize-replace-auto-ptr", move_from_auto_ptr},
     {"modernize-replace-random-shuffle", random_shuffle},
     {"misc-uniqueptr-reset-release", reset_release},

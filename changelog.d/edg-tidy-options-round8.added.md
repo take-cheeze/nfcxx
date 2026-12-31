@@ -10,3 +10,4 @@
 - `--fix` edits for `modernize-replace-auto-ptr`'s `std::move`, `modernize-replace-random-shuffle`,
   `misc-uniqueptr-reset-release` and `cppcoreguidelines-pro-bounds-constant-array-index`, with their
   `IncludeStyle` and `GslHeader` options. The array check now reports `std::array` subscripts.
+- `--fix` edits for `modernize-use-std-numbers`, with its `IncludeStyle`.
