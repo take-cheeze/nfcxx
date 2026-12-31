@@ -2,3 +2,4 @@
   and `cppcoreguidelines-interfaces-global-init` leaves variables in a linkage specification.
   `misc-const-correctness` reports the lambdas of function templates and takes `v.p->x` through a `unique_ptr`
   to write `v`.
+  It also looks into `if constexpr` and into instantiations.

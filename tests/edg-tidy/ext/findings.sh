@@ -51,3 +51,17 @@ void f(H *hs) {
 SRC
 assert_eq "const-correctness: ->  through a unique_ptr member" \
   "$(findings_run misc-const-correctness findings_arrow.cc)" "7:3 "
+
+cat > "$TMP/findings_const.cc" <<'SRC'
+template <int O> int apply(int y) {
+  if constexpr (O == 0) { unsigned n = y & 63; return n; }
+  else return 0;
+}
+template <class F> void uses(F fn) {
+  for (int t : {1, 2}) fn(t);
+  int d = 1; fn(d, 0);
+}
+void z() { apply<0>(1); uses([](auto...) {}); }
+SRC
+assert_eq "const-correctness: if constexpr, and calls an instantiation resolves" \
+  "$(findings_run misc-const-correctness findings_const.cc)" "2:27 6:8 7:3 "

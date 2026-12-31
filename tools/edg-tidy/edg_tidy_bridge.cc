@@ -417,12 +417,13 @@ static void tidy_check_stmt(a_statement_ptr stmt);
 /* Above 0 while a template's instantiation is walked: only the checks that
    clang-tidy also matches there report, the first message at a place winning. */
 static int g_in_instance = 0;
+static std::vector<a_routine_ptr> g_instances;
 static bool tidy_reports_in_instance(const char *check) {
   static const char *const checks[] = {
       "bugprone-signed-bitwise", "hicpp-signed-bitwise", "cppcoreguidelines-pro-bounds-avoid-unchecked-container-access",
       "fuchsia-default-arguments-calls", "llvmlibc-callee-namespace", "readability-identifier-length",
       "cppcoreguidelines-pro-bounds-array-to-pointer-decay",
-      "bugprone-parent-virtual-call", "bugprone-compare-pointer-to-member-virtual-function"};
+      "bugprone-parent-virtual-call", "bugprone-compare-pointer-to-member-virtual-function", "misc-const-correctness"};
   for (const char *c : checks) {
     if (strcmp(c, check) == 0) return true;
   }
@@ -1133,6 +1134,13 @@ struct TidyMutation {
         expr(s->expr, TRUE);
         stmt(s->variant.if_stmt.then_statement);
         stmt(s->variant.if_stmt.else_statement);
+        break;
+      case stmk_constexpr_if:
+        expr(s->expr, TRUE);
+        if (s->variant.constexpr_if != NULL) {
+          stmt(s->variant.constexpr_if->then_statement);
+          stmt(s->variant.constexpr_if->else_statement);
+        }
         break;
       case stmk_while:
       case stmk_end_test_while:
@@ -5036,6 +5044,30 @@ static std::string tidy_declaration_elsewhere(a_routine_ptr r, const char *name)
   return std::string(sfp->full_name) + "\t" + std::to_string((unsigned long)line) + "\t" + name;
 }
 
+/* misc-const-correctness again over the instantiations: a call that is
+   dependent in the definition is resolved there, and clang-tidy reports what
+   either shows. */
+static void tidy_const_instances() {
+  for (a_routine_ptr r : g_instances) {
+    a_line_number line = 0;
+    if (!tidy_in_primary(&r->source_corresp.decl_position, &line)) continue;
+    a_scope_ptr f = r->defined && r->function_def_number != NULL_function_def_number
+                        ? scope_for_routine_or_null(r) : NULL;
+    if (f == NULL) continue;
+    const a_boolean this_was = g_body_mutates_this;
+    TidyMutation m;
+    if (f->assoc_block != NULL) m.stmt(f->assoc_block);
+    for (a_constructor_init_ptr ci = f->variant.routine.constructor_inits; ci != NULL; ci = ci->next) {
+      m.dinit(ci->initializer);
+    }
+    m.settle();
+    g_body_mutates_this = this_was;
+    ++g_in_instance;
+    tidy_check_const_locals(m);
+    --g_in_instance;
+  }
+}
+
 static void tidy_check_routine(a_routine_ptr rout, a_type_ptr owner) {
   for (const SemExtension &e : sem_extensions()) {
     if (e.routine != NULL && rout != NULL) e.routine(rout, owner);
@@ -5046,6 +5078,7 @@ static void tidy_check_routine(a_routine_ptr rout, a_type_ptr owner) {
 
   /* Skip non-prototype template instantiations to avoid duplicate diagnostics. */
   if (rout->is_template_function && !rout->is_specialized && !rout->is_prototype_instantiation) {
+    g_instances.push_back(rout);
     return;
   }
 
@@ -6153,7 +6186,9 @@ static void tidy_run_pass(void) {
   std::unordered_map<const void *, std::vector<a_routine_ptr>> graph;
   g_graph_order = &order;
   g_graph = &graph;
+  g_instances.clear();
   tidy_check_scope(il_header.primary_scope);
+  tidy_const_instances();
   tidy_report_recursion();
   g_graph = NULL;
   g_graph_order = NULL;
