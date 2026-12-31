@@ -144,6 +144,14 @@ run_one() {
     echo "FAIL cruby-compat $name" >&2
     failed=1
   fi
+  # again with the collector's marking on helper threads (MARK_PAR), at a threshold that collects often: the same output
+  if [ -z "${MRBBC_GC_THRESHOLD:-}" ]; then
+    MRBBC_GC_THREADS=2 MRBBC_GC_THRESHOLD=100000 "$w/mrbbc/app" > "$w/out_par.txt" 2>&1 || true
+    if ! diff -u "$w/expected.txt" "$w/out_par.txt"; then
+      echo "FAIL cruby-compat $name (MRBBC_GC_THREADS=2)" >&2
+      failed=1
+    fi
+  fi
 }
 
 run_one cxtest "$here/cxtest" "$here/cxtest/app.rb" cxtest

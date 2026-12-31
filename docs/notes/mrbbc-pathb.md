@@ -2393,6 +2393,21 @@ singleton, an alias, `define_method`, and `--module`).
 `MRBBC_GC_STATS=2` adds a line of the objects allocated by kind (`str`, `ary`, `obj`, `ivar`, `clo`, `flt`, ...; `vec`
 is a heap frame or a buffer of values) to `MRBBC_GC_STATS=1`'s report. It shows which allocations a change removes.
 
+### Marking on several threads (MARK_PAR)
+
+A build with the conservative collector on Linux or macOS (the pool's bit maps: a program with C extensions, the Discourse
+world) shares the walk from the gray objects among the program's thread and helper threads once the heap has 32 MB of live
+objects. The program is stopped as before and the roots are marked by its own thread; each thread then walks from a list
+of its own, gives half of a long list to a common pool when that is empty, and takes from the pool when it has nothing. A
+mark bit and an object's cover bits are set in one atomic step, so each object has one thread, and nothing else of the heap
+is written. A foreign object's mark callback (a C extension's) is set aside and run by the program's thread when the walk
+is over. There is one helper per processor beyond the first, two at most; `MRBBC_GC_THREADS=n` asks for `n` at any size of
+heap (`0`: none), and `-DMRBBC_NO_GC_THREADS` builds without it. On the Discourse world (about one million live objects,
+134 MB) the walk of a collection fell from about 74 ms to about 39 ms with one helper and 29 ms with two; the sweep (about
+35 ms) is not shared: most of it is `free` of the dead objects' buffers, which one allocator lock serializes.
+`tests/mrbbc/runtime/cruby_compat/test/run.sh` runs every extension's program a second time with
+`MRBBC_GC_THREADS=2 MRBBC_GC_THRESHOLD=100000`.
+
 #### Array arguments read by index
 
 `dist([i, 1], [2, i])` passes two arrays that `dist` only reads as `p[0]` and `q[1]`. Such arguments are passed as

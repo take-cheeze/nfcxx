@@ -43258,8 +43258,23 @@ static void gc_grow(const void *p, size_t n) {
   gc_allocated += n;
 }
 
-static RT_TLS void **gray = NULL;     /* the marked objects not yet traversed */
-static RT_TLS size_t gray_n = 0, gray_cap = 0;
+/* MARK_PAR: the marking of a large heap runs on a few threads ("Marking on several threads", below propagate). Each thread
+ * has its own list of gray objects and its own references that wait (MARK_TLS). */
+#if POOL_RUNS && GC_TRACE_ON && !RC_ZCT_ON && !RC_VERIFY_ON && !MRBBC_GC_MMTK && !MRBBC_THREADS && \
+    !defined(MRBBC_NO_GC_THREADS) && (defined(__linux__) || defined(__APPLE__))
+#define MARK_PAR 1
+#define MARK_TLS __thread
+#else
+#define MARK_PAR 0
+#define MARK_TLS
+#endif
+static RT_TLS MARK_TLS void **gray = NULL;     /* the marked objects not yet traversed */
+static RT_TLS MARK_TLS size_t gray_n = 0, gray_cap = 0;
+#if MARK_PAR
+static int mark_par_on;          /* the threads are marking: a bit of the maps is set in one step, a big object under mark_big */
+static void mark_big_enter(void);
+static void mark_big_leave(void);
+#endif
 
 #if RC_VERIFY_ON
 /* 1 while propagate traverses an Array's items: a mark made then is an edge the verifier counts (not a root). */
@@ -43376,8 +43391,8 @@ static void rc_pin(const void *p);
 /* MARK_AHEAD: a reference waits here while its object's header comes from memory (a live heap is far larger than the processor's
  * caches): mark_obj marks the one that has waited longest. */
 #define MARK_AHEAD 16
-static struct { const void *p; uint32_t *used; } mark_ahead[MARK_AHEAD]; /* (used: the maps of its chunk; NULL: not the pool's) */
-static size_t mark_live, mark_kinds[GC_KIND_LIMIT + 1]; /* the bytes and the objects of each kind that this collection found */
+static MARK_TLS struct { const void *p; uint32_t *used; } mark_ahead[MARK_AHEAD]; /* (used: the maps of its chunk; NULL: not the pool's) */
+static MARK_TLS size_t mark_live, mark_kinds[GC_KIND_LIMIT + 1]; /* the bytes and the objects of each kind that this collection found */
 /* p's place in the maps of its chunk (used), or NULL: a big object, or no object */
 static inline uint32_t *mark_maps(const void *p, size_t *granule) {
   const uintptr_t at = (uintptr_t)p - sizeof(GCHdr);
@@ -43391,8 +43406,8 @@ static int gc_found(const void *p) { /* whether the marks reached the object */
   const uint32_t *used = mark_maps(p, &g);
   return used != NULL ? (used[POOL_MARK(g / 32)] >> (g % 32) & 1) != 0 : HDR(p)->marked;
 }
-static unsigned mark_ahead_at;
-static int mark_flush; /* propagate has nothing else left: a mark of NULL takes one of those that wait */
+static MARK_TLS unsigned mark_ahead_at;
+static MARK_TLS int mark_flush; /* propagate has nothing else left: a mark of NULL takes one of those that wait */
 #else
 #define MARK_AHEAD 0
 #endif
@@ -43424,6 +43439,11 @@ static void mark_obj(const void *p) {
         /* a cell of the pool: once is enough, and its header is not read before it has arrived */
         const uint32_t bit = (uint32_t)1 << (g % 32);
         if ((used[POOL_USED(g / 32)] & bit) == 0 || (used[POOL_MARK(g / 32)] & bit) != 0) return;
+#if MARK_PAR
+        if (mark_par_on) { /* (the thread that sets the bit has the object) */
+          if ((__atomic_fetch_or(&used[POOL_MARK(g / 32)], bit, __ATOMIC_RELAXED) & bit) != 0) return;
+        } else
+#endif
         used[POOL_MARK(g / 32)] |= bit;
       } else if (!set_has(p)) {
         return;
@@ -43448,11 +43468,29 @@ static void mark_obj(const void *p) {
       uint64_t cover;
       g = (size_t)((const char *)h - ((const char *)used - POOL_CHUNK)) / POOL_G;
       cover = (((uint64_t)1 << hdr_block(h)) - 1) << (g % 32);
-      used[POOL_COVER(g / 32)] |= (uint32_t)cover;
-      if (cover >> 32 != 0) used[POOL_COVER(g / 32 + 1)] |= (uint32_t)(cover >> 32);
+#if MARK_PAR
+      if (mark_par_on) {
+        (void)__atomic_fetch_or(&used[POOL_COVER(g / 32)], (uint32_t)cover, __ATOMIC_RELAXED);
+        if (cover >> 32 != 0) (void)__atomic_fetch_or(&used[POOL_COVER(g / 32 + 1)], (uint32_t)(cover >> 32), __ATOMIC_RELAXED);
+      } else
+#endif
+      {
+        used[POOL_COVER(g / 32)] |= (uint32_t)cover;
+        if (cover >> 32 != 0) used[POOL_COVER(g / 32 + 1)] |= (uint32_t)(cover >> 32);
+      }
       if (h->stack) return; /* (a Float literal's box or a native block: no references) */
     } else {
       if (HDR(p)->marked || HDR(p)->stack) return;
+#if MARK_PAR
+      if (mark_par_on) { /* (a big object: its mark is the header's, and one thread has it) */
+        int was;
+        mark_big_enter();
+        was = HDR(p)->marked;
+        HDR(p)->marked = 1;
+        mark_big_leave();
+        if (was) return;
+      } else
+#endif
       HDR(p)->marked = 1;
     }
     mark_live += obj_live_bytes(HDR(p));
@@ -43570,7 +43608,12 @@ static void traverse(const void *p) {
         if (o->cls == pkarr_cls && pk_ref(o)->elem != NULL) {
           mark_obj(pk_ref(o)->elem);
 #if !MRBBC_GC_MMTK
+#if MARK_PAR
+          if (tag_of(pk_owner(o)) == MRBBC_STR)
+            (void)__atomic_fetch_add(&pk_live, (size_t)pk_ref(o)->n * cls_xr(pk_ref(o)->elem)->pk->size, __ATOMIC_RELAXED);
+#else
           if (tag_of(pk_owner(o)) == MRBBC_STR) pk_live += (size_t)pk_ref(o)->n * cls_xr(pk_ref(o)->elem)->pk->size;
+#endif
 #endif
         }
       }
@@ -43684,7 +43727,25 @@ static void traverse(const void *p) {
   }
 }
 
+#if MARK_PAR
+static int mark_par_begin(void);
+static void mark_par_phase(void);
+static size_t mark_par_foreign(void);
+static void propagate_seq(void);
+/* Above this many gray objects the threads share the marking again after the foreign objects' callbacks */
+#define MARK_PAR_AGAIN 4096
 static void propagate(void) {
+  if (mark_par_begin()) {
+    do {
+      mark_par_phase();
+    } while (mark_par_foreign() != 0 && gray_n >= MARK_PAR_AGAIN);
+  }
+  propagate_seq();
+}
+static void propagate_seq(void) {
+#else
+static void propagate(void) {
+#endif
 #if MARK_AHEAD
   int k;
   mark_flush = 1;
@@ -43714,6 +43775,235 @@ static void propagate(void) {
     }
 #endif
   }
+}
+#endif
+
+#if MARK_PAR
+/* ---- Marking on several threads (MARK_PAR) ----
+ * The marking of a large heap waits for memory, one object's header after the other, and a machine with idle processors can
+ * wait for several at once. The collection itself stays where it is: the program is stopped, the roots are marked by the
+ * program's thread, and only the walk from the gray objects (propagate) is shared. Each thread walks from a list of its own;
+ * a thread whose list is long while the common pool is empty gives half of it to the pool, and one whose list is empty
+ * takes from the pool, or waits. The walk is over when every thread waits. A mark bit and the bits that cover an object are
+ * set in one step (mark_obj), so that exactly one thread has each object; nothing else of the heap is written: traverse
+ * only reads. The one exception is a foreign object's callback (a C extension's mark function, which may also box the
+ * Floats of an Array it reads): the threads set such an object aside, and the program's thread runs the callbacks alone
+ * when the walk is over, then walks on from what they marked (shared again if that is much).
+ *
+ * The helpers are made at the first collection of a heap of MARK_PAR_MIN live bytes: one per processor the process may use
+ * beyond the first, two at most (the walk is bound by memory: a third adds little). MRBBC_GC_THREADS=n in the environment asks for n of them at any size of heap (0: none).
+ * They sleep between the collections, with every signal blocked. A forked child has none and makes its own when it needs
+ * them. */
+#include <pthread.h>
+#include <signal.h>
+#if defined(__linux__)
+#include <sched.h>
+#endif
+#ifndef MARK_PAR_MIN
+#define MARK_PAR_MIN ((size_t)32 << 20)
+#endif
+#define MARK_PAR_MAX 7      /* helpers */
+#define MARK_PAR_GIVE 512   /* a list this long gives half to an empty pool */
+#define MARK_PAR_TAKE 256   /* objects a thread takes from the pool at once */
+static struct {
+  pthread_mutex_t lock, big;
+  pthread_cond_t start, work, finished;
+  void **pool;              /* gray objects any thread may take */
+  size_t pool_n, pool_cap;
+  void **foreign;           /* foreign objects whose callbacks the program's thread runs after the walk */
+  size_t foreign_n, foreign_cap;
+  unsigned long gen;        /* a walk starts: the helpers wake */
+  int helpers, running, idle, done;
+  int setup;                /* 0: not decided; 1: decided (helpers may be 0) */
+  int forced;               /* MRBBC_GC_THREADS: at any size of heap */
+  size_t live, kinds[GC_KIND_LIMIT + 1]; /* what the helpers found */
+} mark_par = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, PTHREAD_COND_INITIALIZER,
+              PTHREAD_COND_INITIALIZER, NULL, 0, 0, NULL, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, {0}};
+static void mark_big_enter(void) { (void)pthread_mutex_lock(&mark_par.big); }
+static void mark_big_leave(void) { (void)pthread_mutex_unlock(&mark_par.big); }
+
+/* (the lock is held) */
+static void mark_par_push(void ***list, size_t *n, size_t *cap, void *const *from, size_t count) {
+  if (*n + count > *cap) {
+    size_t c = *cap == 0 ? 4096 : *cap;
+    void **q;
+    while (c < *n + count) c *= 2;
+    q = realloc(*list, c * sizeof(void *));
+    if (q == NULL) abort(); /* (no raise from a helper, and none with the lock held) */
+    *list = q;
+    *cap = c;
+  }
+  memcpy(*list + *n, from, count * sizeof(void *));
+  *n += count;
+}
+
+/* One thread's part of a walk: until every thread has nothing left */
+static void mark_par_work(void) {
+  for (;;) {
+    int k;
+    while (gray_n > 0) {
+      void *p = gray[--gray_n];
+      if (HDR(p)->kind == GC_FOREIGN) {
+        (void)pthread_mutex_lock(&mark_par.lock);
+        mark_par_push(&mark_par.foreign, &mark_par.foreign_n, &mark_par.foreign_cap, &p, 1);
+        (void)pthread_mutex_unlock(&mark_par.lock);
+        continue;
+      }
+      traverse(p);
+      if (gray_n >= MARK_PAR_GIVE && __atomic_load_n(&mark_par.pool_n, __ATOMIC_RELAXED) == 0) {
+        const size_t give = gray_n / 2;
+        (void)pthread_mutex_lock(&mark_par.lock);
+        mark_par_push(&mark_par.pool, &mark_par.pool_n, &mark_par.pool_cap, gray + (gray_n - give), give);
+        gray_n -= give;
+        if (mark_par.idle > 0) (void)pthread_cond_broadcast(&mark_par.work);
+        (void)pthread_mutex_unlock(&mark_par.lock);
+      }
+    }
+    mark_flush = 1; /* (those that wait for their headers) */
+    for (k = 0; k < MARK_AHEAD; k++) mark_obj(NULL);
+    mark_flush = 0;
+    if (gray_n > 0) continue;
+    (void)pthread_mutex_lock(&mark_par.lock);
+    while (mark_par.pool_n == 0) {
+      if (mark_par.done || ++mark_par.idle == mark_par.helpers + 1) {
+        mark_par.done = 1;
+        (void)pthread_cond_broadcast(&mark_par.work);
+        (void)pthread_mutex_unlock(&mark_par.lock);
+        return;
+      }
+      while (mark_par.pool_n == 0 && !mark_par.done) (void)pthread_cond_wait(&mark_par.work, &mark_par.lock);
+      if (mark_par.done) {
+        (void)pthread_mutex_unlock(&mark_par.lock);
+        return;
+      }
+      mark_par.idle--;
+    }
+    {
+      size_t take = mark_par.pool_n / (size_t)(mark_par.helpers + 1);
+      if (take < MARK_PAR_TAKE) take = mark_par.pool_n < MARK_PAR_TAKE ? mark_par.pool_n : MARK_PAR_TAKE;
+      if (gray_cap < take) {
+        void **q = realloc(gray, take * 2 * sizeof(void *));
+        if (q == NULL) abort();
+        gray = q;
+        gray_cap = take * 2;
+      }
+      memcpy(gray, mark_par.pool + (mark_par.pool_n - take), take * sizeof(void *));
+      gray_n = take;
+      __atomic_store_n(&mark_par.pool_n, mark_par.pool_n - take, __ATOMIC_RELAXED);
+    }
+    (void)pthread_mutex_unlock(&mark_par.lock);
+  }
+}
+
+static void *mark_par_helper(void *arg) {
+  unsigned long seen = (unsigned long)(uintptr_t)arg;
+  (void)pthread_mutex_lock(&mark_par.lock);
+  for (;;) {
+    size_t k;
+    while (mark_par.gen == seen) (void)pthread_cond_wait(&mark_par.start, &mark_par.lock);
+    seen = mark_par.gen;
+    (void)pthread_mutex_unlock(&mark_par.lock);
+    mark_live = 0;
+    memset(mark_kinds, 0, sizeof mark_kinds);
+    mark_par_work();
+    (void)pthread_mutex_lock(&mark_par.lock);
+    mark_par.live += mark_live;
+    for (k = 0; k <= GC_KIND_LIMIT; k++) mark_par.kinds[k] += mark_kinds[k];
+    if (--mark_par.running == 0) (void)pthread_cond_signal(&mark_par.finished);
+  }
+  return NULL;
+}
+
+/* a forked child has the program's thread only */
+static void mark_par_child(void) {
+  static const pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+  static const pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
+  mark_par.lock = mark_par.big = mutex;
+  mark_par.start = mark_par.work = mark_par.finished = cond;
+  mark_par.helpers = mark_par.running = mark_par.idle = 0;
+  if (mark_par.setup) mark_par.setup = 2; /* (its helpers are made again at its first large collection) */
+}
+
+/* the helpers this process may have */
+static int mark_par_wanted(void) {
+  const char *env = getenv("MRBBC_GC_THREADS");
+  long n = 1;
+  if (env != NULL && *env != '\0') {
+    n = strtol(env, NULL, 10);
+    mark_par.forced = 1;
+    return n < 0 ? 0 : n > MARK_PAR_MAX ? MARK_PAR_MAX : (int)n;
+  }
+#if defined(__linux__) && defined(CPU_COUNT)
+  {
+    cpu_set_t set;
+    if (sched_getaffinity(0, sizeof set, &set) == 0) n = CPU_COUNT(&set);
+  }
+#else
+  n = sysconf(_SC_NPROCESSORS_ONLN);
+#endif
+  return n <= 1 ? 0 : n == 2 ? 1 : 2;
+}
+
+/* whether this collection's walk is shared; the helpers are made at the first one that is */
+static int mark_par_begin(void) {
+  static int wanted = -1, hooked;
+  if (wanted < 0) wanted = mark_par_wanted();
+  if (wanted == 0) return 0;
+  if (!mark_par.forced && gc_live < MARK_PAR_MIN) return 0;
+  if (mark_par.setup != 1) {
+    sigset_t all, old;
+    int k;
+    if (!hooked) {
+      hooked = 1;
+      (void)pthread_atfork(NULL, NULL, mark_par_child);
+    }
+    mark_par.setup = 1;
+    sigfillset(&all);
+    if (pthread_sigmask(SIG_BLOCK, &all, &old) != 0) return 0;
+    for (k = 0; k < wanted; k++) {
+      pthread_t t;
+      if (pthread_create(&t, NULL, mark_par_helper, (void *)(uintptr_t)mark_par.gen) != 0) break;
+      (void)pthread_detach(t);
+      mark_par.helpers++;
+    }
+    (void)pthread_sigmask(SIG_SETMASK, &old, NULL);
+  }
+  return mark_par.helpers > 0;
+}
+
+/* One shared walk from the program's thread's gray objects; at its end no thread has a gray object */
+static void mark_par_phase(void) {
+  size_t k;
+  (void)pthread_mutex_lock(&mark_par.lock);
+  mark_par.done = 0;
+  mark_par.idle = 0;
+  mark_par.running = mark_par.helpers;
+  mark_par.live = 0;
+  memset(mark_par.kinds, 0, sizeof mark_par.kinds);
+  if (gray_n > MARK_PAR_TAKE) { /* (the roots: for all) */
+    mark_par_push(&mark_par.pool, &mark_par.pool_n, &mark_par.pool_cap, gray + MARK_PAR_TAKE, gray_n - MARK_PAR_TAKE);
+    gray_n = MARK_PAR_TAKE;
+  }
+  mark_par_on = 1;
+  mark_par.gen++;
+  (void)pthread_cond_broadcast(&mark_par.start);
+  (void)pthread_mutex_unlock(&mark_par.lock);
+  mark_par_work();
+  (void)pthread_mutex_lock(&mark_par.lock);
+  while (mark_par.running > 0) (void)pthread_cond_wait(&mark_par.finished, &mark_par.lock);
+  mark_par_on = 0;
+  mark_live += mark_par.live;
+  for (k = 0; k <= GC_KIND_LIMIT; k++) mark_kinds[k] += mark_par.kinds[k];
+  (void)pthread_mutex_unlock(&mark_par.lock);
+}
+
+/* The callbacks of the foreign objects the walk set aside, on the program's thread alone; the number of them */
+static size_t mark_par_foreign(void) {
+  const size_t n = mark_par.foreign_n;
+  size_t k;
+  for (k = 0; k < n; k++) traverse(mark_par.foreign[k]); /* (what they mark is gray here: nothing joins the list) */
+  mark_par.foreign_n = 0;
+  return n;
 }
 #endif
 
