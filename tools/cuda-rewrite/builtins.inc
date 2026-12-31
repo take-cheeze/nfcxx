@@ -1389,3 +1389,642 @@ extern "C" float __nfcxx_c_ceilf(float);
 static inline int __float2int_ru(float x) { return (int)__nfcxx_c_ceilf(x); }
 #endif
 )NFCXX"},
+{"alloca", R"NFCXX(#ifdef __NFCXX_CPU__   // on the thread's stack until the function returns (a macro: a function's would end with it)
+extern "C" void *__nfcxx_alloca(unsigned long long);
+#define alloca(n) __nfcxx_alloca((unsigned long long)(n))
+#endif
+)NFCXX"},
+{"j0", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_j0(double);
+static inline double j0(double x) { return __nfcxx_j0(x); }
+#endif
+)NFCXX"},
+{"j0f", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_j0(double);
+static inline float j0f(float x) { return (float)__nfcxx_j0((double)x); }
+#endif
+)NFCXX"},
+{"j1", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_j1(double);
+static inline double j1(double x) { return __nfcxx_j1(x); }
+#endif
+)NFCXX"},
+{"j1f", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_j1(double);
+static inline float j1f(float x) { return (float)__nfcxx_j1((double)x); }
+#endif
+)NFCXX"},
+{"y0", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_y0(double);
+static inline double y0(double x) { return __nfcxx_y0(x); }
+#endif
+)NFCXX"},
+{"y0f", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_y0(double);
+static inline float y0f(float x) { return (float)__nfcxx_y0((double)x); }
+#endif
+)NFCXX"},
+{"y1", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_y1(double);
+static inline double y1(double x) { return __nfcxx_y1(x); }
+#endif
+)NFCXX"},
+{"y1f", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_y1(double);
+static inline float y1f(float x) { return (float)__nfcxx_y1((double)x); }
+#endif
+)NFCXX"},
+{"jn", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_jn(int, double);
+static inline double jn(int n, double x) { return __nfcxx_jn(n, x); }
+#endif
+)NFCXX"},
+{"jnf", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_jn(int, double);
+static inline float jnf(int n, float x) { return (float)__nfcxx_jn(n, (double)x); }
+#endif
+)NFCXX"},
+{"yn", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_yn(int, double);
+static inline double yn(int n, double x) { return __nfcxx_yn(n, x); }
+#endif
+)NFCXX"},
+{"ynf", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_yn(int, double);
+static inline float ynf(int n, float x) { return (float)__nfcxx_yn(n, (double)x); }
+#endif
+)NFCXX"},
+{"erfcinv", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_erfc(double);
+extern "C" double __nfcxx_exp(double);
+extern "C" double __nfcxx_log(double);
+extern "C" double __nfcxx_sqrt(double);
+// erfc(x) = q: a first value from Winitzki's formula, then Halley's steps on erfc (which keeps a small q's digits)
+static inline double erfcinv(double q) {
+  if (q != q || q < 0.0 || q > 2.0) return 0.0 / 0.0;
+  if (q == 0.0) return 1.0 / 0.0;
+  if (q == 2.0) return -1.0 / 0.0;
+  if (q > 1.0) return -erfcinv(2.0 - q);
+  const double l = __nfcxx_log(q * (2.0 - q)), a = 0.147, b = 2.0 / (3.14159265358979323846 * a) + 0.5 * l;
+  double x = __nfcxx_sqrt(__nfcxx_sqrt(b * b - l / a) - b);
+  for (int k = 0; k < 4; k++) {
+    const double g = __nfcxx_erfc(x) - q, d = -1.12837916709551257390 * __nfcxx_exp(-x * x);
+    x -= g / (d + x * g);
+  }
+  return x;
+}
+#endif
+)NFCXX"},
+{"erfinv", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_erf(double);
+extern "C" double __nfcxx_exp(double);
+// erf(x) = y: by erfcinv's start, then Halley's steps on erf below one half and on erfc above
+static inline double erfinv(double y) {
+  if (y != y || y < -1.0 || y > 1.0) return 0.0 / 0.0;
+  if (y < 0.0) return -erfinv(-y);
+  if (y > 0.5) return erfcinv(1.0 - y);
+  double x = erfcinv(1.0 - y);
+  for (int k = 0; k < 2; k++) {
+    const double f = __nfcxx_erf(x) - y, d = 1.12837916709551257390 * __nfcxx_exp(-x * x);
+    x -= f / (d + x * f);
+  }
+  return x;
+}
+#endif
+)NFCXX"},
+{"erfinvf", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+static inline float erfinvf(float y) { return (float)erfinv((double)y); }
+#endif
+)NFCXX"},
+{"erfcinvf", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+static inline float erfcinvf(float q) { return (float)erfcinv((double)q); }
+#endif
+)NFCXX"},
+{"normcdfinv", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+static inline double normcdfinv(double p) { return -1.41421356237309504880 * erfcinv(2.0 * p); }
+#endif
+)NFCXX"},
+{"normcdfinvf", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+static inline float normcdfinvf(float p) { return (float)normcdfinv((double)p); }
+#endif
+)NFCXX"},
+{"erfcx", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_erfc(double);
+extern "C" double __nfcxx_exp(double);
+// exp(x^2) erfc(x): the product while both factors are numbers, then the series in 1 / x^2
+static inline double erfcx(double x) {
+  if (x < 25.0) return __nfcxx_exp(x * x) * __nfcxx_erfc(x);
+  const double r = 1.0 / (x * x);
+  return 0.56418958354775628695 / x * (1.0 + r * (-0.5 + r * (0.75 + r * (-1.875 + r * 6.5625))));
+}
+#endif
+)NFCXX"},
+{"erfcxf", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+static inline float erfcxf(float x) { return (float)erfcx((double)x); }
+#endif
+)NFCXX"},
+{"std::min", R"NFCXX(namespace std {
+template <class T> constexpr const T &min(const T &a, const T &b) { return b < a ? b : a; }
+template <class T, class C> constexpr const T &min(const T &a, const T &b, C c) { return c(b, a) ? b : a; }
+}
+)NFCXX"},
+{"std::max", R"NFCXX(namespace std {
+template <class T> constexpr const T &max(const T &a, const T &b) { return a < b ? b : a; }
+template <class T, class C> constexpr const T &max(const T &a, const T &b, C c) { return c(a, b) ? b : a; }
+}
+)NFCXX"},
+{"std::clamp", R"NFCXX(namespace std {
+template <class T> constexpr const T &clamp(const T &v, const T &lo, const T &hi) { return v < lo ? lo : hi < v ? hi : v; }
+}
+)NFCXX"},
+{"std::remove_reference std::remove_reference_t", R"NFCXX(namespace std {
+template <class T> struct remove_reference { typedef T type; };
+template <class T> struct remove_reference<T &> { typedef T type; };
+template <class T> struct remove_reference<T &&> { typedef T type; };
+template <class T> using remove_reference_t = typename remove_reference<T>::type;
+}
+)NFCXX"},
+{"std::move", R"NFCXX(namespace std {
+template <class T> constexpr typename std::remove_reference<T>::type &&move(T &&t) { return static_cast<typename std::remove_reference<T>::type &&>(t); }
+}
+)NFCXX"},
+{"std::forward", R"NFCXX(namespace std {
+template <class T> constexpr T &&forward(typename std::remove_reference<T>::type &t) { return static_cast<T &&>(t); }
+template <class T> constexpr T &&forward(typename std::remove_reference<T>::type &&t) { return static_cast<T &&>(t); }
+}
+)NFCXX"},
+{"std::swap", R"NFCXX(namespace std {
+template <class T> constexpr void swap(T &a, T &b) { T t = std::move(a); a = std::move(b); b = std::move(t); }
+}
+)NFCXX"},
+{"std::exchange", R"NFCXX(namespace std {
+template <class T, class U = T> constexpr T exchange(T &obj, U &&value) { T old = std::move(obj); obj = std::forward<U>(value); return old; }
+}
+)NFCXX"},
+{"std::abs", R"NFCXX(namespace std {
+constexpr int abs(int x) { return x < 0 ? -x : x; }
+constexpr long abs(long x) { return x < 0 ? -x : x; }
+constexpr long long abs(long long x) { return x < 0 ? -x : x; }
+inline float abs(float x) { return ::fabsf(x); }
+inline double abs(double x) { union { double d; unsigned long long u; } v; v.d = x; v.u &= 0x7fffffffffffffffull; return v.d; }
+}
+)NFCXX"},
+{"std::isnan", R"NFCXX(namespace std {
+constexpr bool isnan(float x) { return x != x; }
+constexpr bool isnan(double x) { return x != x; }
+}
+)NFCXX"},
+{"std::isinf", R"NFCXX(namespace std {
+constexpr bool isinf(float x) { return x == x && x - x != 0.0f; }
+constexpr bool isinf(double x) { return x == x && x - x != 0.0; }
+}
+)NFCXX"},
+{"std::isfinite", R"NFCXX(namespace std {
+constexpr bool isfinite(float x) { return x - x == 0.0f; }
+constexpr bool isfinite(double x) { return x - x == 0.0; }
+}
+)NFCXX"},
+{"std::signbit", R"NFCXX(namespace std {
+inline bool signbit(float x) { union { float f; unsigned u; } v; v.f = x; return (v.u >> 31) != 0; }
+inline bool signbit(double x) { union { double d; unsigned long long u; } v; v.d = x; return (v.u >> 63) != 0; }
+}
+)NFCXX"},
+{"std::sqrt", R"NFCXX(namespace std {
+inline float sqrt(float x) { return ::sqrtf(x); }
+inline double sqrt(double x) { return ::sqrt(x); }
+}
+)NFCXX"},
+{"std::fabs", R"NFCXX(namespace std {
+inline float fabs(float x) { return ::fabsf(x); }
+#ifdef __NFCXX_CPU__
+inline double fabs(double x) { return ::fabs(x); }
+#endif
+}
+)NFCXX"},
+{"std::floor", R"NFCXX(namespace std {
+inline float floor(float x) { return ::floorf(x); }
+#ifdef __NFCXX_CPU__
+inline double floor(double x) { return ::floor(x); }
+#endif
+}
+)NFCXX"},
+{"std::ceil", R"NFCXX(namespace std {
+inline float ceil(float x) { return ::ceilf(x); }
+#ifdef __NFCXX_CPU__
+inline double ceil(double x) { return ::ceil(x); }
+#endif
+}
+)NFCXX"},
+{"std::trunc", R"NFCXX(namespace std {
+inline float trunc(float x) { return ::truncf(x); }
+inline double trunc(double x) { return ::trunc(x); }
+}
+)NFCXX"},
+{"std::round", R"NFCXX(namespace std {
+inline float round(float x) { return ::roundf(x); }
+inline double round(double x) { return ::round(x); }
+}
+)NFCXX"},
+{"std::rint", R"NFCXX(namespace std {
+inline float rint(float x) { return ::rintf(x); }
+#ifdef __NFCXX_CPU__
+inline double rint(double x) { return ::rint(x); }
+#endif
+}
+)NFCXX"},
+{"std::exp", R"NFCXX(namespace std {
+inline float exp(float x) { return ::expf(x); }
+#ifdef __NFCXX_CPU__
+inline double exp(double x) { return ::exp(x); }
+#endif
+}
+)NFCXX"},
+{"std::log", R"NFCXX(namespace std {
+inline float log(float x) { return ::logf(x); }
+#ifdef __NFCXX_CPU__
+inline double log(double x) { return ::log(x); }
+#endif
+}
+)NFCXX"},
+{"std::log2", R"NFCXX(namespace std {
+inline float log2(float x) { return ::log2f(x); }
+#ifdef __NFCXX_CPU__
+inline double log2(double x) { return ::log2(x); }
+#endif
+}
+)NFCXX"},
+{"std::pow", R"NFCXX(namespace std {
+inline float pow(float x, float y) { return ::powf(x, y); }
+inline double pow(double x, double y) { return ::pow(x, y); }
+}
+)NFCXX"},
+{"std::sin", R"NFCXX(namespace std {
+inline float sin(float x) { return ::sinf(x); }
+#ifdef __NFCXX_CPU__
+inline double sin(double x) { return ::sin(x); }
+#endif
+}
+)NFCXX"},
+{"std::cos", R"NFCXX(namespace std {
+inline float cos(float x) { return ::cosf(x); }
+#ifdef __NFCXX_CPU__
+inline double cos(double x) { return ::cos(x); }
+#endif
+}
+)NFCXX"},
+{"std::tanh", R"NFCXX(namespace std {
+inline float tanh(float x) { return ::tanhf(x); }
+#ifdef __NFCXX_CPU__
+inline double tanh(double x) { return ::tanh(x); }
+#endif
+}
+)NFCXX"},
+{"std::erf", R"NFCXX(namespace std {
+inline float erf(float x) { return ::erff(x); }
+#ifdef __NFCXX_CPU__
+inline double erf(double x) { return ::erf(x); }
+#endif
+}
+)NFCXX"},
+{"std::expm1", R"NFCXX(namespace std {
+inline float expm1(float x) { return ::expm1f(x); }
+#ifdef __NFCXX_CPU__
+inline double expm1(double x) { return ::expm1(x); }
+#endif
+}
+)NFCXX"},
+{"std::log1p", R"NFCXX(namespace std {
+inline float log1p(float x) { return ::log1pf(x); }
+#ifdef __NFCXX_CPU__
+inline double log1p(double x) { return ::log1p(x); }
+#endif
+}
+)NFCXX"},
+{"std::fmin", R"NFCXX(namespace std {
+inline float fmin(float x, float y) { return ::fminf(x, y); }
+#ifdef __NFCXX_CPU__
+inline double fmin(double x, double y) { return ::fmin(x, y); }
+#endif
+}
+)NFCXX"},
+{"std::fmax", R"NFCXX(namespace std {
+inline float fmax(float x, float y) { return ::fmaxf(x, y); }
+#ifdef __NFCXX_CPU__
+inline double fmax(double x, double y) { return ::fmax(x, y); }
+#endif
+}
+)NFCXX"},
+{"std::fma", R"NFCXX(namespace std {
+inline float fma(float x, float y, float z) { return ::fmaf(x, y, z); }
+#ifdef __NFCXX_CPU__
+inline double fma(double x, double y, double z) { return ::fma(x, y, z); }
+#endif
+}
+)NFCXX"},
+{"std::exp2", R"NFCXX(#ifdef __NFCXX_CPU__
+namespace std {
+inline float exp2(float x) { return ::exp2f(x); }
+inline double exp2(double x) { return ::exp2(x); }
+}
+#endif
+)NFCXX"},
+{"std::log10", R"NFCXX(#ifdef __NFCXX_CPU__
+namespace std {
+inline float log10(float x) { return ::log10f(x); }
+inline double log10(double x) { return ::log10(x); }
+}
+#endif
+)NFCXX"},
+{"std::tan", R"NFCXX(#ifdef __NFCXX_CPU__
+namespace std {
+inline float tan(float x) { return ::tanf(x); }
+inline double tan(double x) { return ::tan(x); }
+}
+#endif
+)NFCXX"},
+{"std::asin", R"NFCXX(#ifdef __NFCXX_CPU__
+namespace std {
+inline float asin(float x) { return ::asinf(x); }
+inline double asin(double x) { return ::asin(x); }
+}
+#endif
+)NFCXX"},
+{"std::acos", R"NFCXX(#ifdef __NFCXX_CPU__
+namespace std {
+inline float acos(float x) { return ::acosf(x); }
+inline double acos(double x) { return ::acos(x); }
+}
+#endif
+)NFCXX"},
+{"std::atan", R"NFCXX(#ifdef __NFCXX_CPU__
+namespace std {
+inline float atan(float x) { return ::atanf(x); }
+inline double atan(double x) { return ::atan(x); }
+}
+#endif
+)NFCXX"},
+{"std::sinh", R"NFCXX(#ifdef __NFCXX_CPU__
+namespace std {
+inline float sinh(float x) { return ::sinhf(x); }
+inline double sinh(double x) { return ::sinh(x); }
+}
+#endif
+)NFCXX"},
+{"std::cosh", R"NFCXX(#ifdef __NFCXX_CPU__
+namespace std {
+inline float cosh(float x) { return ::coshf(x); }
+inline double cosh(double x) { return ::cosh(x); }
+}
+#endif
+)NFCXX"},
+{"std::asinh", R"NFCXX(#ifdef __NFCXX_CPU__
+namespace std {
+inline float asinh(float x) { return ::asinhf(x); }
+inline double asinh(double x) { return ::asinh(x); }
+}
+#endif
+)NFCXX"},
+{"std::acosh", R"NFCXX(#ifdef __NFCXX_CPU__
+namespace std {
+inline float acosh(float x) { return ::acoshf(x); }
+inline double acosh(double x) { return ::acosh(x); }
+}
+#endif
+)NFCXX"},
+{"std::atanh", R"NFCXX(#ifdef __NFCXX_CPU__
+namespace std {
+inline float atanh(float x) { return ::atanhf(x); }
+inline double atanh(double x) { return ::atanh(x); }
+}
+#endif
+)NFCXX"},
+{"std::cbrt", R"NFCXX(#ifdef __NFCXX_CPU__
+namespace std {
+inline float cbrt(float x) { return ::cbrtf(x); }
+inline double cbrt(double x) { return ::cbrt(x); }
+}
+#endif
+)NFCXX"},
+{"std::erfc", R"NFCXX(#ifdef __NFCXX_CPU__
+namespace std {
+inline float erfc(float x) { return ::erfcf(x); }
+inline double erfc(double x) { return ::erfc(x); }
+}
+#endif
+)NFCXX"},
+{"std::lgamma", R"NFCXX(#ifdef __NFCXX_CPU__
+namespace std {
+inline float lgamma(float x) { return ::lgammaf(x); }
+inline double lgamma(double x) { return ::lgamma(x); }
+}
+#endif
+)NFCXX"},
+{"std::tgamma", R"NFCXX(#ifdef __NFCXX_CPU__
+namespace std {
+inline float tgamma(float x) { return ::tgammaf(x); }
+inline double tgamma(double x) { return ::tgamma(x); }
+}
+#endif
+)NFCXX"},
+{"std::nearbyint", R"NFCXX(#ifdef __NFCXX_CPU__
+namespace std {
+inline float nearbyint(float x) { return ::nearbyintf(x); }
+inline double nearbyint(double x) { return ::nearbyint(x); }
+}
+#endif
+)NFCXX"},
+{"std::logb", R"NFCXX(#ifdef __NFCXX_CPU__
+namespace std {
+inline float logb(float x) { return ::logbf(x); }
+inline double logb(double x) { return ::logb(x); }
+}
+#endif
+)NFCXX"},
+{"std::atan2", R"NFCXX(#ifdef __NFCXX_CPU__
+namespace std {
+inline float atan2(float x, float y) { return ::atan2f(x, y); }
+inline double atan2(double x, double y) { return ::atan2(x, y); }
+}
+#endif
+)NFCXX"},
+{"std::hypot", R"NFCXX(#ifdef __NFCXX_CPU__
+namespace std {
+inline float hypot(float x, float y) { return ::hypotf(x, y); }
+inline double hypot(double x, double y) { return ::hypot(x, y); }
+}
+#endif
+)NFCXX"},
+{"std::fmod", R"NFCXX(#ifdef __NFCXX_CPU__
+namespace std {
+inline float fmod(float x, float y) { return ::fmodf(x, y); }
+inline double fmod(double x, double y) { return ::fmod(x, y); }
+}
+#endif
+)NFCXX"},
+{"std::copysign", R"NFCXX(#ifdef __NFCXX_CPU__
+namespace std {
+inline float copysign(float x, float y) { return ::copysignf(x, y); }
+inline double copysign(double x, double y) { return ::copysign(x, y); }
+}
+#endif
+)NFCXX"},
+{"std::fdim", R"NFCXX(#ifdef __NFCXX_CPU__
+namespace std {
+inline float fdim(float x, float y) { return ::fdimf(x, y); }
+inline double fdim(double x, double y) { return ::fdim(x, y); }
+}
+#endif
+)NFCXX"},
+{"std::remainder", R"NFCXX(#ifdef __NFCXX_CPU__
+namespace std {
+inline float remainder(float x, float y) { return ::remainderf(x, y); }
+inline double remainder(double x, double y) { return ::remainder(x, y); }
+}
+#endif
+)NFCXX"},
+{"std::nextafter", R"NFCXX(#ifdef __NFCXX_CPU__
+namespace std {
+inline float nextafter(float x, float y) { return ::nextafterf(x, y); }
+inline double nextafter(double x, double y) { return ::nextafter(x, y); }
+}
+#endif
+)NFCXX"},
+{"std::lround", R"NFCXX(#ifdef __NFCXX_CPU__
+namespace std {
+inline long lround(float x) { return ::lroundf(x); }
+inline long lround(double x) { return ::lround(x); }
+}
+#endif
+)NFCXX"},
+{"std::numeric_limits", R"NFCXX(namespace std {
+template <class T> struct numeric_limits { static constexpr bool is_specialized = false; };
+#define __NFCXX_INT_LIMITS(T, SIGNED, MIN, MAX, DIGITS) \
+  template <> struct numeric_limits<T> { \
+    static constexpr bool is_specialized = true, is_integer = true, is_signed = SIGNED, is_exact = true, has_infinity = false, has_quiet_NaN = false; \
+    static constexpr int digits = DIGITS; \
+    static constexpr T min() { return MIN; } \
+    static constexpr T max() { return MAX; } \
+    static constexpr T lowest() { return MIN; } \
+    static constexpr T epsilon() { return 0; } \
+    static constexpr T infinity() { return 0; } \
+    static constexpr T quiet_NaN() { return 0; } \
+  };
+__NFCXX_INT_LIMITS(bool, false, false, true, 1)
+__NFCXX_INT_LIMITS(char, true, -128, 127, 7)
+__NFCXX_INT_LIMITS(signed char, true, -128, 127, 7)
+__NFCXX_INT_LIMITS(unsigned char, false, 0, 255, 8)
+__NFCXX_INT_LIMITS(short, true, -32768, 32767, 15)
+__NFCXX_INT_LIMITS(unsigned short, false, 0, 65535, 16)
+__NFCXX_INT_LIMITS(int, true, -2147483647 - 1, 2147483647, 31)
+__NFCXX_INT_LIMITS(unsigned, false, 0u, 4294967295u, 32)
+__NFCXX_INT_LIMITS(long, true, -9223372036854775807L - 1, 9223372036854775807L, 63)
+__NFCXX_INT_LIMITS(unsigned long, false, 0ul, 18446744073709551615ul, 64)
+__NFCXX_INT_LIMITS(long long, true, -9223372036854775807LL - 1, 9223372036854775807LL, 63)
+__NFCXX_INT_LIMITS(unsigned long long, false, 0ull, 18446744073709551615ull, 64)
+#undef __NFCXX_INT_LIMITS
+template <> struct numeric_limits<float> {
+  static constexpr bool is_specialized = true, is_integer = false, is_signed = true, is_exact = false, has_infinity = true, has_quiet_NaN = true;
+  static constexpr int digits = 24;
+  static constexpr float min() { return 1.17549435e-38F; }
+  static constexpr float max() { return 3.40282347e+38F; }
+  static constexpr float lowest() { return -3.40282347e+38F; }
+  static constexpr float epsilon() { return 1.19209290e-7F; }
+  static constexpr float denorm_min() { return 1.40129846e-45F; }
+  static constexpr float infinity() { return __builtin_huge_valf(); }
+  static constexpr float quiet_NaN() { return __builtin_nanf(""); }
+};
+template <> struct numeric_limits<double> {
+  static constexpr bool is_specialized = true, is_integer = false, is_signed = true, is_exact = false, has_infinity = true, has_quiet_NaN = true;
+  static constexpr int digits = 53;
+  static constexpr double min() { return 2.2250738585072014e-308; }
+  static constexpr double max() { return 1.7976931348623157e+308; }
+  static constexpr double lowest() { return -1.7976931348623157e+308; }
+  static constexpr double epsilon() { return 2.2204460492503131e-16; }
+  static constexpr double denorm_min() { return 4.9406564584124654e-324; }
+  static constexpr double infinity() { return __builtin_huge_val(); }
+  static constexpr double quiet_NaN() { return __builtin_nan(""); }
+};
+}
+)NFCXX"},
+{"std::pair std::make_pair", R"NFCXX(namespace std {
+template <class A, class B> struct pair {
+  A first; B second;
+  typedef A first_type; typedef B second_type;
+  constexpr pair() : first(), second() {}
+  constexpr pair(const A &a, const B &b) : first(a), second(b) {}
+  template <class C, class D> constexpr pair(const pair<C, D> &o) : first(o.first), second(o.second) {}
+};
+template <class A, class B> constexpr bool operator==(const pair<A, B> &x, const pair<A, B> &y) { return x.first == y.first && x.second == y.second; }
+template <class A, class B> constexpr bool operator!=(const pair<A, B> &x, const pair<A, B> &y) { return !(x == y); }
+template <class A, class B> constexpr bool operator<(const pair<A, B> &x, const pair<A, B> &y) { return x.first < y.first || (!(y.first < x.first) && x.second < y.second); }
+template <class A, class B> constexpr pair<A, B> make_pair(A a, B b) { return pair<A, B>(a, b); }
+}
+)NFCXX"},
+{"std::array", R"NFCXX(namespace std {
+template <class T, unsigned long N> struct array {
+  T _v[N ? N : 1];
+  typedef T value_type; typedef unsigned long size_type; typedef T *iterator; typedef const T *const_iterator;
+  constexpr T &operator[](unsigned long i) { return _v[i]; }
+  constexpr const T &operator[](unsigned long i) const { return _v[i]; }
+  constexpr T &front() { return _v[0]; }
+  constexpr const T &front() const { return _v[0]; }
+  constexpr T &back() { return _v[N - 1]; }
+  constexpr const T &back() const { return _v[N - 1]; }
+  constexpr T *data() { return _v; }
+  constexpr const T *data() const { return _v; }
+  constexpr T *begin() { return _v; }
+  constexpr const T *begin() const { return _v; }
+  constexpr T *end() { return _v + N; }
+  constexpr const T *end() const { return _v + N; }
+  constexpr unsigned long size() const { return N; }
+  constexpr bool empty() const { return N == 0; }
+  constexpr void fill(const T &x) { for (unsigned long i = 0; i < N; i++) _v[i] = x; }
+};
+}
+)NFCXX"},
+{"std::enable_if std::enable_if_t", R"NFCXX(namespace std {
+template <bool B, class T = void> struct enable_if {};
+template <class T> struct enable_if<true, T> { typedef T type; };
+template <bool B, class T = void> using enable_if_t = typename enable_if<B, T>::type;
+}
+)NFCXX"},
+{"std::remove_const std::remove_const_t std::remove_volatile std::remove_cv std::remove_cv_t std::decay std::decay_t", R"NFCXX(namespace std {
+template <class T> struct remove_const { typedef T type; };
+template <class T> struct remove_const<const T> { typedef T type; };
+template <class T> struct remove_volatile { typedef T type; };
+template <class T> struct remove_volatile<volatile T> { typedef T type; };
+template <class T> struct remove_cv { typedef typename remove_volatile<typename remove_const<T>::type>::type type; };
+template <class T> using remove_const_t = typename remove_const<T>::type;
+template <class T> using remove_cv_t = typename remove_cv<T>::type;
+// (decay without the array and function cases: of a value, a reference or a qualified type)
+template <class T> struct decay { typedef typename remove_cv<typename std::remove_reference<T>::type>::type type; };
+template <class T> using decay_t = typename decay<T>::type;
+}
+)NFCXX"},
+{"std::is_integral std::is_integral_v std::is_floating_point std::is_floating_point_v std::is_arithmetic std::is_arithmetic_v std::is_signed std::is_signed_v std::is_unsigned std::is_unsigned_v", R"NFCXX(namespace std {
+template <class T> struct __nfcxx_is_int { static constexpr bool value = false; };
+#define __NFCXX_IS_INT(T) template <> struct __nfcxx_is_int<T> { static constexpr bool value = true; };
+__NFCXX_IS_INT(bool) __NFCXX_IS_INT(char) __NFCXX_IS_INT(signed char) __NFCXX_IS_INT(unsigned char) __NFCXX_IS_INT(short) __NFCXX_IS_INT(unsigned short)
+__NFCXX_IS_INT(int) __NFCXX_IS_INT(unsigned) __NFCXX_IS_INT(long) __NFCXX_IS_INT(unsigned long) __NFCXX_IS_INT(long long) __NFCXX_IS_INT(unsigned long long)
+#undef __NFCXX_IS_INT
+template <class T> struct __nfcxx_is_fp { static constexpr bool value = false; };
+template <> struct __nfcxx_is_fp<float> { static constexpr bool value = true; };
+template <> struct __nfcxx_is_fp<double> { static constexpr bool value = true; };
+template <class T> struct __nfcxx_bare { typedef T type; };
+template <class T> struct __nfcxx_bare<const T> { typedef T type; };
+template <class T> struct __nfcxx_bare<volatile T> { typedef T type; };
+template <class T> struct __nfcxx_bare<const volatile T> { typedef T type; };
+template <class T> struct is_integral { static constexpr bool value = __nfcxx_is_int<typename __nfcxx_bare<T>::type>::value; constexpr operator bool() const { return value; } };
+template <class T> struct is_floating_point { static constexpr bool value = __nfcxx_is_fp<typename __nfcxx_bare<T>::type>::value; constexpr operator bool() const { return value; } };
+template <class T> struct is_arithmetic { static constexpr bool value = is_integral<T>::value || is_floating_point<T>::value; constexpr operator bool() const { return value; } };
+template <class T, bool = is_arithmetic<T>::value> struct is_signed { static constexpr bool value = false; };
+template <class T> struct is_signed<T, true> { static constexpr bool value = T(-1) < T(0); };
+template <class T, bool = is_arithmetic<T>::value> struct is_unsigned { static constexpr bool value = false; };
+template <class T> struct is_unsigned<T, true> { static constexpr bool value = T(0) < T(-1); };
+template <class T> constexpr bool is_integral_v = is_integral<T>::value;
+template <class T> constexpr bool is_floating_point_v = is_floating_point<T>::value;
+template <class T> constexpr bool is_arithmetic_v = is_arithmetic<T>::value;
+template <class T> constexpr bool is_signed_v = is_signed<T>::value;
+template <class T> constexpr bool is_unsigned_v = is_unsigned<T>::value;
+}
+)NFCXX"},

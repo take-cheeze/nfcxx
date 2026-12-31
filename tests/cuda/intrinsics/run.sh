@@ -22,6 +22,7 @@
 #            const tables), against host results.
 #   pass:    portable_fns.cu (the functions that are C++ in the device unit: strings and memory, __brev, __mulhi, __umul64hi,
 #            the conversions of doubles, atomicXor, atomicInc, atomicAdd of doubles, 64-bit atomicMin and atomicMax), with a mutant.
+#   pass:    ../cpu/stdlib.cu (the standard library's names in a kernel: min, max, swap, abs, limits, pair, array, traits).
 #   pass:    cub_scan_op.cu (DeviceScan::ExclusiveScan with the program's operator), pointer_tables.cu (constant tables of
 #            string pointers) and pow_double.cu (double pow), each with a mutant.
 #   pass:    zero_temporary.cu (`return {0, false};` after a kernel that filled the block's shared memory), with a mutant.
@@ -80,6 +81,7 @@ pass int.cu "intrinsics: no error, 0 mismatches"
 pass wide_bits.cu "wide bits: no error, 0 mismatches"
 pass portable_fns.cu "portable functions: no error, 0 mismatches"
 mutant portable_fns.cu "mismatches"
+pass ../cpu/stdlib.cu "stdlib: 0 wrong"
 pass half.cu "half: no error, 0 mismatches"
 pass half_arith.cu "half arith: no error, 0 mismatches"
 pass half_native.cu "half native: no error, 0 mismatches"

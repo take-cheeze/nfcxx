@@ -1,5 +1,5 @@
 // What device code may use on a processor besides a GPU's subset: printf, calls through pointers to functions, variable-length
-// arrays, bit-fields, virtual calls, constant tables of pointers to functions.
+// arrays, alloca, bit-fields, virtual calls, constant tables of pointers to functions, structs through pointers to functions.
 #include <cuda_runtime.h>
 #include <stdio.h>
 
@@ -43,6 +43,37 @@ __global__ void k_table(int *p, int n) {
   if (i < n) p[i] = table[i % 3](i) + ops[i & 1].f(i) + ops[i & 1].bias + table2[(i >> 1) & 1](i);
 }
 
+// structs passed and returned through a pointer to a function (a small one, and one that goes in memory), a class template
+// whose parameter is written `class`, and alloca
+struct Small { float x, y; };
+struct Big { int v[9]; long sum; };
+__device__ float small_dot(Small a, int i) { return a.x * i + a.y; }
+__device__ float small_sub(Small a, int i) { return a.x - a.y * i; }
+__device__ Small small_make(int i) { return Small{(float)i, 2.0f}; }
+__device__ Small small_swap(int i) { return Small{2.0f, (float)i}; }
+__device__ long big_sum(Big b, int i) { long s = b.sum; for (int k = 0; k < 9; k++) s += b.v[k] * (i + k); b.v[0] = -1; return s; }
+__device__ long big_last(Big b, int i) { return b.v[8] * 1000L + b.sum + i; }
+__device__ Big big_make(int i) { Big b; for (int k = 0; k < 9; k++) b.v[k] = i + k; b.sum = 9L * i + 36; return b; }
+__device__ Big big_rev(int i) { Big b; for (int k = 0; k < 9; k++) b.v[k] = i - k; b.sum = 9L * i - 36; return b; }
+template <class T, int N> struct Ring {
+  T v[N];
+  __device__ T sum() const { T s = 0; for (int k = 0; k < N; k++) s += v[k]; return s; }
+};
+__global__ void k_more(long *p, int n) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  float (*sf)(Small, int) = (i & 1) ? small_dot : small_sub;
+  Small (*sm)(int) = (i & 2) ? small_make : small_swap;
+  long (*bf)(Big, int) = (i & 1) ? big_sum : big_last;
+  Big (*bm)(int) = (i & 2) ? big_make : big_rev;
+  Big b = bm(i);
+  const long r = bf(b, i) + b.v[0];   // (the callee's copy is its own)
+  Ring<int, 3> ring{{i, 2 * i, 1}};
+  int *a = (int *)alloca((i % 8 + 1) * sizeof(int));
+  for (int k = 0; k <= i % 8; k++) a[k] = k * i;
+  p[i] = r + (long)(sf(sm(i), i) * 4) + ring.sum() + a[i % 8];
+}
+
 __global__ void k_printf(int n, float f, long big) {
   if (threadIdx.x < n) printf("thread %d value %.2f big %ld %5s|%-4u|%c 100%%\n", (int)threadIdx.x, f, big + threadIdx.x, "str", 7u, 'x');
 }
@@ -65,6 +96,8 @@ __global__ void k_vla(int *p, int n, int m) {
   if (i < n) p[i] = s;
 }
 
+static Big big_make_host(int i) { Big b; for (int k = 0; k < 9; k++) b.v[k] = i + k; b.sum = 9L * i + 36; return b; }
+static Big big_rev_host(int i) { Big b; for (int k = 0; k < 9; k++) b.v[k] = i - k; b.sum = 9L * i - 36; return b; }
 int main() {
   const int n = 1000;
   int wrong = 0;
@@ -107,6 +140,19 @@ int main() {
   for (int i = 0; i < n; i++) {
     const int t = i % 3 == 0 ? i + 7 : i % 3 == 1 ? 2 * i : i - 9, o = (i & 1) ? i - 9 - 5 : 2 * i + 5, u = ((i >> 1) & 1) ? 2 * i : i - 9;
     wrong += hv[i] != t + o + u;
+  }
+  long *m, hm[n];
+  cudaMalloc(&m, sizeof hm);
+  k_more<<<(n + 63) / 64, 64>>>(m, n);
+  cudaMemcpy(hm, m, sizeof hm, cudaMemcpyDeviceToHost);
+  for (int i = 0; i < n; i++) {
+    Big b = (i & 2) ? big_make_host(i) : big_rev_host(i);
+    long r = b.v[0];
+    if (i & 1) { r += b.sum; for (int k = 0; k < 9; k++) r += b.v[k] * (i + k); }
+    else r += b.v[8] * 1000L + b.sum + i;
+    const Small s = (i & 2) ? Small{(float)i, 2.0f} : Small{2.0f, (float)i};
+    const float f = (i & 1) ? s.x * i + s.y : s.x - s.y * i;
+    wrong += hm[i] != r + (long)(f * 4) + 3 * i + 1 + (i % 8) * i;
   }
   printf("language: %d wrong\n", wrong);
   return wrong != 0;

@@ -51,7 +51,7 @@ build_own() {   # NAME
   fi
   echo "ok   $1.cu builds"
 }
-build target & build_own warp & build_own rounding & build_own language & build_own library & build_native cub "$root/lib/cuda/cub/device.cu" & build fmad NFCXX_CUDA_FMAD=0 & build_native native & build_native lanes "$out/lanes_expect.o" &
+build target & build_own warp & build_own rounding & build_own language & build_own library & build_own stdlib & build_native cub "$root/lib/cuda/cub/device.cu" & build fmad NFCXX_CUDA_FMAD=0 & build_native native & build_native lanes "$out/lanes_expect.o" &
 build_halves floats NFCXX_UNUSED=1 & build_halves bits NFCXX_CPU_HALF_FLOATS=0 & wait
 [ -x "$out/target" ] && [ -x "$out/fmad" ] && [ -x "$out/native" ] && [ -x "$out/lanes" ] && [ -x "$out/halves-floats" ] && [ -x "$out/halves-bits" ] && [ -x "$out/warp" ] && [ -x "$out/rounding" ] && [ -x "$out/cub" ] || exit 1
 [ -n "${NFCXX_HEXAGON_WORKER:-}" ] || { echo "SKIP: cuda hexagon: no NFCXX_HEXAGON_WORKER for the runs"; exit 0; }
@@ -79,7 +79,7 @@ want_language=$'thread 0 value 1.50 big 5000000000   str|7   |x 100%\nthread 1 v
 if [ -x "$out/language" ]; then
   for threads in 1 4; do
     got=$(NFCXX_HEXAGON_THREADS=$threads timeout 120 "$out/language" 2>&1)
-    [ "$got" = "$want_language" ] && echo "ok   language.cu: printf, function pointers and tables of them, virtual calls, variable-length arrays and bit-fields on $threads threads of the DSP" ||
+    [ "$got" = "$want_language" ] && echo "ok   language.cu: printf, function pointers and tables of them, virtual calls, variable-length arrays, alloca, structs through function pointers and bit-fields on $threads threads of the DSP" ||
       { echo "$got" | tail -n 5; echo "FAIL language.cu on $threads threads of the DSP"; rc=1; }
   done
 else
@@ -94,6 +94,14 @@ if [ -x "$out/library" ]; then
   done
 else
   echo "FAIL library.cu does not build"; rc=1
+fi
+# The standard library's names in kernels (tests/cuda/cpu/stdlib.cu): min, max, swap, abs, the math's overloads, limits, pair, array, traits.
+if [ -x "$out/stdlib" ]; then
+  got=$(NFCXX_HEXAGON_THREADS=4 timeout 120 "$out/stdlib" cpu 2>&1)
+  [ "$got" = "stdlib: 0 wrong" ] && echo "ok   stdlib.cu: the standard library's functions, limits, pair, array and traits in a kernel of the DSP" ||
+    { echo "$got" | tail -n 5; echo "FAIL stdlib.cu of the DSP"; rc=1; }
+else
+  echo "FAIL stdlib.cu does not build"; rc=1
 fi
 run "cub.cu: sort, sums and selection are the host's, compiled, on the DSP" "$out/cub"
 for threads in 1 4; do   # written by hand (lib/cuda/cpu/native/cub.c): the report has to name all eight kernels

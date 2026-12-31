@@ -250,7 +250,7 @@ struct Fn {
     if (m.half_floats) halves();
     frame = 64 + 8 * static_cast<ll>(regs.size());
     for (const auto &s : slots) frame += (s.second.size + 15) / 16 * 16;
-    if (callees.count("__vla_alloc")) frame += kVlaBytes;
+    if (callees.count("__vla_alloc") || callees.count("__nfcxx_alloca")) frame += kVlaBytes;
     if (callees.count("printf")) frame += 16384;   // (the C library's formatting, on the thread's stack)
   }
   void add_slot(const string &n, Slot s) {
@@ -733,8 +733,10 @@ struct Fn {
       const Ty r = none ? kU32 : parse_type(&rt);
       string type = (none ? string("void") : cty(r)) + " (*)(nfc_thr *", list = "T";
       for (const Node *v : a) {
-        if (v->kind == Node::List && (head_of(*v) == "byval" || head_of(*v) == "sret" || head_of(*v) == "variadic")) throw Refused("call through a pointer with a " + head_of(*v) + " argument");
-        const Val o = operand(*v);
+        if (v->kind == Node::List && head_of(*v) == "variadic") throw Refused("call through a pointer with a variadic argument");
+        // a struct that is passed or returned in memory: its address, as a call by name passes it (the callee copies an argument)
+        const bool mem = v->kind == Node::List && (head_of(*v) == "byval" || head_of(*v) == "sret");
+        const Val o = mem ? Val{val(at(*v, 2), kPtr), kPtr} : operand(*v);
         type += ", " + cty(o.ty);
         list += ", " + o.e;
       }
@@ -749,6 +751,16 @@ struct Fn {
     // a variable-length array: on the thread's stack until the function returns, kVlaBytes of them at most (a thread that
     // waits for others has a stack of the size that its kernel's frames need)
     if (n == "__vla_dealloc") return {"", kU32};
+    if (n == "__nfcxx_alloca") {   // alloca: the same stack and the same bound
+      if (a.size() != 1) throw Refused(n + " with " + num(static_cast<ll>(a.size())) + " arguments");
+      if (std::find(decls.begin(), decls.end(), "size_t nfc_vla = 0;") == decls.end()) decls.push_back("size_t nfc_vla = 0;");
+      const string t = temp("size_t"), r = temp("u8 *");
+      line(t + " = ((size_t)(" + operand(*a[0]).e + ") + 15) & ~(size_t)15;");
+      line("if (" + t + " > " + num(kVlaBytes) + " - nfc_vla) __builtin_trap();");
+      line("nfc_vla += " + t + ";");
+      line(r + " = (u8 *)__builtin_alloca(" + t + ");");
+      return {r, kPtr};
+    }
     if (n == "__vla_alloc") {
       if (a.size() != 2) throw Refused(n + " with " + num(static_cast<ll>(a.size())) + " arguments");
       if (std::find(decls.begin(), decls.end(), "size_t nfc_vla = 0;") == decls.end()) decls.push_back("size_t nfc_vla = 0;");

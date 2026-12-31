@@ -133,7 +133,7 @@ __global__ void k_cuda(double *d, int *q, int n) {
   const float xf = (float)x;
   double s, c;
   float sf, cf;
-  double *r = d + 24 * i;
+  double *r = d + 32 * i;
   r[0] = rsqrt(x), r[1] = rcbrt(x), r[2] = sinpi(x), r[3] = cospi(x), r[4] = exp10(x / 4), r[5] = fdivide(x, 3.0), r[6] = normcdf(x - 3);
   sincos(x, &s, &c), r[7] = s + 2 * c;
   sincospi(x, &s, &c), r[8] = s + 2 * c;
@@ -145,7 +145,15 @@ __global__ void k_cuda(double *d, int *q, int n) {
   r[19] = __double2float_rn(x) + __int2double_rn(i) + __uint2double_rn((unsigned)i) + __ll2double_rn(-(long long)i) + __ull2double_rn((unsigned long long)i << 40);
   r[20] = __int2float_rn(i) + __uint2float_rn((unsigned)i) + __ll2float_rn(-(long long)i) + __ull2float_rn((unsigned long long)i);
   r[21] = sinpi((double)(i - 100)) + cospi(i * 0.5);   // exact at whole and half numbers
-  r[22] = r[23] = 0;
+  // the inverses, by what their functions make of them, and the rest of CUDA's math
+  const double y = (i - 100) / 101.0, qq = exp(-0.3 * i), pp = (i + 0.5) / 200;
+  r[22] = erf(erfinv(y)) - y, r[23] = erfc(erfcinv(qq)) / qq - 1, r[24] = normcdf(normcdfinv(pp)) - pp;
+  r[25] = erfcx(x), r[26] = erfcx(30.0 + i) * (30.0 + i);
+  r[27] = j0(x) + 2 * j1(x) + 3 * y0(x) + 4 * y1(x) + 5 * jn(3, x) + 6 * yn(2, x);
+  r[28] = erf((double)erfinvf((float)y)) - (float)y + erfc((double)erfcinvf((float)pp)) - (float)pp + normcdf((double)normcdfinvf((float)pp)) - (float)pp;
+  r[29] = erfcxf(xf) + j0f(xf) + j1f(xf) + y0f(xf) + y1f(xf) + jnf(2, xf) + ynf(3, xf);
+  r[30] = erfinv(0.0) + erfcinv(1.0) + normcdfinv(0.5) + (erfinv(1.0) > 1e300) + (erfcinv(2.0) < -1e300) + (erfinv(2.0) != erfinv(2.0));
+  r[31] = 0;
   int *t = q + NI * i;
   const int a = i * 2654435 - 77777, b = 12345 - i * 7919;
   const unsigned ua = (unsigned)a, ub = (unsigned)b;
@@ -233,18 +241,18 @@ int main(int argc, char **argv) {
     close_to("float overloads", 0, i, hf[NF * n + i], sinf(xf) + expf(xf / 8) + logf(xf) + floorf(xf) + fabsf(-xf) + atan2f(xf, 2.0f) + fminf(xf, 1.0f) + cbrtf(xf), 4 * ftol);
   }
 
-  double *c, *hc = (double *)malloc(24 * n * sizeof(double));
+  double *c, *hc = (double *)malloc(32 * n * sizeof(double));
   int *q, *hq = (int *)malloc(NI * n * sizeof(int));
-  cudaMalloc(&c, 24 * n * sizeof(double));
+  cudaMalloc(&c, 32 * n * sizeof(double));
   cudaMalloc(&q, NI * n * sizeof(int));
   k_cuda<<<(n + 63) / 64, 64>>>(c, q, n);
-  cudaMemcpy(hc, c, 24 * n * sizeof(double), cudaMemcpyDeviceToHost);
+  cudaMemcpy(hc, c, 32 * n * sizeof(double), cudaMemcpyDeviceToHost);
   cudaMemcpy(hq, q, NI * n * sizeof(int), cudaMemcpyDeviceToHost);
   const double pi = 3.14159265358979323846;
   for (int i = 0; i < n; i++) {
     const double x = 0.05 * i + 0.3;
     const float xf = (float)x;
-    const double *r = hc + 24 * i;
+    const double *r = hc + 32 * i;
     const double want[22] = {
         1 / sqrt(x), 1 / cbrt(x), sin(pi * x), cos(pi * x), pow(10.0, x / 4), x / 3.0, 0.5 * erfc(-(x - 3) / sqrt(2.0)), sin(x) + 2 * cos(x),
         sin(pi * x) + 2 * cos(pi * x), 1 / cbrtf(xf), sin(pi * xf), cos(pi * xf), pow(10.0, xf / 4), xf / 3.0f, 0.5 * erfc(-((double)xf - 3) / sqrt(2.0)),
@@ -257,6 +265,16 @@ int main(int argc, char **argv) {
       if (zero ? !(err <= (f32 ? 4e-6 : 1e-12)) : !(err <= tol * fabs(want[k]) + tol)) {
         if (wrong++ < 12) printf("wrong: cuda math %d at %d: %.17g, expected %.17g\n", k, i, r[k], want[k]);
       }
+    }
+    {
+      const double big = 30.0 + i, series = (1 - 0.5 / (big * big)) / sqrt(pi);
+      const float j = (float)j0((double)xf) + (float)j1((double)xf) + (float)y0((double)xf) + (float)y1((double)xf) + (float)jn(2, (double)xf) + (float)yn(3, (double)xf);
+      const double got[9] = {r[22], r[23], r[24], r[25], r[26], r[27], r[28], r[29], r[30]};
+      const double exp_[9] = {0, 0, 0, exp(x * x) * erfc(x), series, j0(x) + 2 * j1(x) + 3 * y0(x) + 4 * y1(x) + 5 * jn(3, x) + 6 * yn(2, x), 0,
+                              (float)(exp((double)xf * xf) * erfc((double)xf)) + j, 3.0};
+      const double lim[9] = {1e-14, 1e-11, 1e-14, 1e-12 * exp_[3], 2e-6, 1e-9 * (1 + fabs(exp_[5])), 1e-6, 2e-5 * (1 + fabs(exp_[7])), 0};
+      for (int k = 0; k < 9; k++)
+        if (!(fabs(got[k] - exp_[k]) <= lim[k])) { if (wrong++ < 12) printf("wrong: inverse or Bessel %d at %d: %.17g, expected %.17g\n", k, i, got[k], exp_[k]); }
     }
     const int *t = hq + NI * i;
     const int a = i * 2654435 - 77777, b = 12345 - i * 7919;

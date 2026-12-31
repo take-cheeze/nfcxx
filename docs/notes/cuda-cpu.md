@@ -281,9 +281,19 @@ What the DSP's time was after the renders, and what became of it (the 30 steps, 
   halved sums, `__sad`, `__usad`, `__umul24`, `umin` and its kin, `__activemask`, and the conversions between doubles,
   floats and integers (`__double2int_rz`, `__hiloint2double`, ...). Those are C++ in the device unit, so a GPU has them too
   (not run on one here).
-- Not supported: addresses in a table that is not constant, inline PTX other than the Vulkan target's, struct arguments or
-  results in a call through a pointer, `__int128` and `long double`, `alloca`, the Bessel functions, `erfinv`, `erfcx`,
-  `normcdfinv`, the standard library's headers (`std::array`, `std::complex`, ...) and class templates in device code.
+- More of the language in kernels: structs passed and returned through a pointer to a function, `alloca` (the stack and
+  the bound of variable-length arrays), a class template whose parameters are written `class` (the rewriter took the
+  parameter for the class's name). More of CUDA's math: `erfinv`, `erfcinv`, `normcdfinv` (Halley's steps on the C library's
+  `erf` and `erfc`), `erfcx`, and the Bessel functions `j0`, `j1`, `jn`, `y0`, `y1`, `yn`.
+- The standard library in device code (every target; `tests/cuda/cpu/stdlib.cu`). The device unit has no host headers, so
+  the names a kernel may use are builtins of `cuda-rewrite` under their qualified names (`std::min`): `min`, `max`, `clamp`,
+  `swap`, `move`, `forward`, `exchange`, `abs`, `isnan`, `isinf`, `isfinite`, `signbit`, the math's float overloads (and the
+  double ones a target has), `numeric_limits`, `pair`, `make_pair`, `array`, and the traits `is_integral`,
+  `is_floating_point`, `is_arithmetic`, `is_signed`, `is_unsigned`, `enable_if`, `remove_const`, `remove_reference`,
+  `remove_cv`, `decay` (besides `is_same` and `conditional`). Not `tuple`, `complex`, `optional`, the containers or the
+  algorithms.
+- Not supported: addresses in a table that is not constant, inline PTX other than the Vulkan target's, variadic calls through
+  a pointer, `__int128` and `long double`, `typeid` and `dynamic_cast`.
 - An `hfma` of three halves is rounded twice where its exact value needs more than a float's 24 bits.
 
 ## Tests

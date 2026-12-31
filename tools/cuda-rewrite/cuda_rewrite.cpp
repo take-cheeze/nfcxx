@@ -355,6 +355,20 @@ struct Piece {
 std::vector<Piece> top_pieces(const std::string &text);
 std::string member_qualifier_placeholder();  // replaced by the real member_qualifier below
 
+// The `std::name`s a text has, each once.
+static std::vector<std::string> std_names_of(const std::string &s) {
+  std::vector<std::string> v;
+  for (size_t p = s.find("std::"); p != std::string::npos; p = s.find("std::", p + 5)) {
+    if (p > 0 && (ident_c((unsigned char)s[p - 1]) || s[p - 1] == ':')) continue;
+    size_t e = p + 5;
+    while (e < s.size() && ident_c((unsigned char)s[e])) e++;
+    if (e == p + 5) continue;
+    const std::string n = s.substr(p, e - p);
+    if (std::find(v.begin(), v.end(), n) == v.end()) v.push_back(n);
+  }
+  return v;
+}
+
 // The minimal std::initializer_list the device unit needs for a range-for over a braced list (see the needed block).
 static const char *const INIT_LIST_DEF =
     "namespace std {\n"
@@ -4425,6 +4439,29 @@ std::string resolve_conditionals(const std::string &text, Defs &defs) {
   return joined;
 }
 
+// The text with the parameter lists of its leading `template <...>` heads blanked: what a declaration declares is after them.
+std::string blank_template_params(std::string t) {
+  long i = 0;
+  for (;;) {
+    while (i < (long)t.size() && white_c(ch(t, i))) i += 1;
+    if (sl_n(t, i, 8) != "template" || ident_c(ch(t, i + 8))) return t;
+    long k = i + 8;
+    while (k < (long)t.size() && white_c(ch(t, k))) k += 1;
+    if (ch(t, k) != '<') return t;
+    long depth = 0, paren = 0, e = k;
+    for (; e < (long)t.size(); e++) {
+      const int c = ch(t, e);
+      if (c == '(' || c == '[' || c == '{') paren += 1;
+      else if (c == ')' || c == ']' || c == '}') paren -= 1;
+      else if (paren == 0 && c == '<') depth += 1;
+      else if (paren == 0 && c == '>' && --depth == 0) break;
+    }
+    if (e >= (long)t.size()) return t;
+    for (long x = k + 1; x < e; x++)
+      if (t[x] != '\n') t[x] = ' ';
+    i = e + 1;
+  }
+}
 // Ruby tag_after (line 2498): the identifier written right after the first whole-word occurrence of kw, or "" (nil).
 std::string tag_after_plain(const std::string &t, const std::string &kw);
 // `struct a::b {` names b (a definition, or an explicit specialization, of a member of a).
@@ -5950,11 +5987,13 @@ std::pair<std::string, std::vector<std::string>> device_tu(const std::string &te
       }
       bool fn = !kernel && !has_tag(pc.toks) && !name.empty() && name != "operator" && str_index(pc.text, "(", 0) >= 0;
       // A class or enum with device code is kept when its tag is needed (a type is named to be used), with its members.
+      // (the parameters of a template are not the tag: `template <class T> struct A` names A)
+      const std::string no_params = blank_template_params(blank_comments(pc.text));
       std::string tag_kw;
-      for (const auto &tk : pc.toks)
+      for (const auto &tk : tokens_of(no_params))
         if (tk == "struct" || tk == "class" || tk == "union" || tk == "enum") { tag_kw = tk; break; }
       if (!kernel && !fn && !tag_kw.empty() && !function_head(blank_comments(pc.text))) {
-        std::string t = blank_comments(pc.text);
+        std::string t = no_params;
         std::string tag = tag_after(t, tag_kw);
         if (tag_kw == "enum" && (tag == "class" || tag == "struct")) tag = tag_after(t, tag);
         if (!tag.empty()) {
@@ -6178,12 +6217,19 @@ std::pair<std::string, std::vector<std::string>> device_tu(const std::string &te
     for (const auto &x : tokens_of(COOP_DEF)) needed[x] = true;
   if (needed["this_grid"] || needed["grid_group"])
     for (const auto &x : tokens_of(GRID_DEF)) needed[x] = true;
+  // The standard library's names that device code may use are builtins under their qualified names (`std::min`: the device
+  // unit has no host headers), which the kept pieces name.
+  for (const auto &pc : pieces)
+    if (pc.keep)
+      for (const auto &x : std_names_of(pc.text)) needed[x] = true;
   // A builtin that is emitted names the builtins its own text uses (the cooperative-groups tile uses threadIdx).
   for (bool grew = true; grew;) {
     grew = false;
     for (const auto &kv : builtin_defs_table()) {
       if (!needed[kv.first]) continue;
       for (const auto &x : tokens_of(kv.second))
+        if (!needed[x]) { needed[x] = true; grew = true; }
+      for (const auto &x : std_names_of(kv.second))
         if (!needed[x]) { needed[x] = true; grew = true; }
     }
   }

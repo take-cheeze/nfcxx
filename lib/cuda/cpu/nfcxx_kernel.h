@@ -329,6 +329,16 @@ NFC_F2(fdimf, __builtin_fdimf(a, b)) NFC_F2(remainderf, __builtin_remainderf(a, 
 NFC_F1(c_expf, __builtin_expf(a)) NFC_F1(c_logf, __builtin_logf(a)) NFC_F1(c_log2f, __builtin_log2f(a)) NFC_F1(c_fabsf, __builtin_fabsf(a))
 NFC_F1(c_floorf, __builtin_floorf(a)) NFC_F1(c_ceilf, __builtin_ceilf(a)) NFC_F1(c_rintf, __builtin_rintf(a))
 NFC_F2(c_fminf, __builtin_fminf(a, b)) NFC_F2(c_fmaxf, __builtin_fmaxf(a, b))
+// (the Bessel functions are no builtins of every compiler: the C library's, by their symbols)
+extern double nfc_libm_j0(double) __asm__("j0");
+extern double nfc_libm_j1(double) __asm__("j1");
+extern double nfc_libm_y0(double) __asm__("y0");
+extern double nfc_libm_y1(double) __asm__("y1");
+extern double nfc_libm_jn(int, double) __asm__("jn");
+extern double nfc_libm_yn(int, double) __asm__("yn");
+NFC_D1(j0, nfc_libm_j0(a)) NFC_D1(j1, nfc_libm_j1(a)) NFC_D1(y0, nfc_libm_y0(a)) NFC_D1(y1, nfc_libm_y1(a))
+NFC_INLINE f64 nfc_jn(nfc_thr *T, i32 n, f64 a) { (void)T; return nfc_libm_jn(n, a); }
+NFC_INLINE f64 nfc_yn(nfc_thr *T, i32 n, f64 a) { (void)T; return nfc_libm_yn(n, a); }
 NFC_INLINE i32 nfc_ilogb(nfc_thr *T, f64 a) { (void)T; return __builtin_ilogb(a); }
 NFC_INLINE i32 nfc_ilogbf(nfc_thr *T, f32 a) { (void)T; return __builtin_ilogbf(a); }
 NFC_INLINE f64 nfc_scalbn(nfc_thr *T, f64 a, i32 n) { (void)T; return __builtin_scalbn(a, n); }
