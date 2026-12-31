@@ -9,7 +9,7 @@
 
 namespace edgtidy {
 
-/* A macro invocation of `path` as the front end saw it, ends included. */
+/* A macro's use in `path`, as the front end saw it. */
 void note_macro_range(const std::string &path, uint32_t line, uint32_t col, uint32_t end_line, uint32_t end_col);
 
 /* Drops the findings of `buf` that a check's IgnoreMacros option leaves out. */

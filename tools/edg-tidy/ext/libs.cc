@@ -661,7 +661,7 @@ void check_loops(const TokenPass &pass, const std::vector<Directive> &dirs) {
     if (count < 0) {
       pass.report(t, "altera-unroll-loops",
                   "full unrolling requested, but loop bounds are not known; to partially unroll this loop, use the '#pragma unroll <num>' directive");
-    } else if (count > 100) {
+    } else if (count > option_int("altera-unroll-loops", "MaxLoopIterations", 100)) {
       pass.report(t, "altera-unroll-loops",
                   "loop likely has a large number of iterations and thus cannot be fully unrolled; to partially unroll this loop, use the '#pragma unroll <num>' directive");
     }

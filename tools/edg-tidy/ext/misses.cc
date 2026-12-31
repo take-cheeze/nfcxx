@@ -271,6 +271,8 @@ bool negatable(const std::vector<Tok> &toks, size_t from, size_t to, bool top) {
     }
   }
   if (parts.empty() && top) return false;
+  /* SimplifyDeMorganRelaxed: any negated `&&` or `||`. */
+  if (top && option_bool("readability-simplify-boolean-expr", "SimplifyDeMorganRelaxed", false)) return true;
   parts.emplace_back(begin, to);
   for (const auto &p : parts) {
     if (p.first >= p.second) return false;

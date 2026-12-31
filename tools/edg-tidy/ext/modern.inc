@@ -2659,6 +2659,10 @@ static void qualified_alias(a_type_ptr alias) {
     return;
   }
   if (tc->is_local_to_function) return;
+  if ((sc->is_class_member || sc->is_local_to_function) &&
+      edg_tidy_option_bool("readability-redundant-qualified-alias", "OnlyNamespaceScope", FALSE)) {
+    return;
+  }
   tidy_report(&sc->decl_position, "readability-redundant-qualified-alias",
               "type alias is redundant; use a using-declaration instead");
 }

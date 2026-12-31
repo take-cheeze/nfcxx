@@ -1077,6 +1077,9 @@ bool run_tier2_checks(const SourceBuffer &buf,
       unsigned end_line = 0, end_col = 0;
       sscanf(sem_diags[i].message, "%u %u", &end_line, &end_col);
       note_macro_range(buf.path, sem_diags[i].line, sem_diags[i].col, end_line, end_col);
+    } else if (sem_diags[i].check != nullptr && strcmp(sem_diags[i].check, "@private-new") == 0) {
+      /* A marker for ignore_macros, carried with the findings out of the child process. */
+      out_diags.push_back({buf.path, sem_diags[i].line, sem_diags[i].col, "@private-new", "", {}, false});
     } else if (sem_diags[i].check == nullptr) {
       crashed.push_back(headers[file - 1]);
     } else {
