@@ -1164,13 +1164,18 @@ VEC
 # each has the chunks of an Array's (the parameter is the item) and of a Range's (the counter) where both read as loops.
 # map's items go into the slot's Array and sum's into its accumulator, which is inject's too (a sum of the block's first
 # parameter); of a Range, where the counter is the parameter, too.
-# Not a block with a jump (a condition, break, next), a call, self, a local of a frame further out, select, an inject that is no sum or a
+# A block in a block takes the locals of the frame two out (the creator's own upvars); not those three out.
+# Not a block with a jump (a condition, break, next), a call, self, select, an inject that is no sum or a
 # sum from a value.
 # vec_loops_blocks*.rb run them with other receivers and with a times and an each_with_index of the program's.
 vec_table 'def f(a, b, c, n)\n  s = 0\n%b\n  s\nend\nf([1], [2], [3], 1)\n' << 'VEC'
 1|1||  n.times { |i| c[i] = a[i] + b[i] }
 1|0||  a.each_with_index { |x, i| s += x * b[i] }
 1|0||  a.each { |x| s += x }
+1|1||  2.times { n.times { |i| c[i] = a[i] + b[i] } }
+1|0||  2.times { a.each { |x| s += x } }
+1|1||  2.times { |k| a.each_with_index { |x, i| c[i] = x + k } }
+0|0||  2.times { 2.times { a.each { |x| s += x } } }
 2|0||  a.each { |x| s += x & c.size }
 1|1||  a.each { |x| s += x; c[x] = 1 }
 1|1||  (0...n).each { |i| c[i] = a[i] + b[i] }

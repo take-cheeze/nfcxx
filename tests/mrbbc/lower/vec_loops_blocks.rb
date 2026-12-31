@@ -1,5 +1,6 @@
 # VEC_LOOPS of a block: the first iterations of times, upto, each, each_with_index, each_index, map, sum and inject run as chunks
-# in the creator's frame (map's items go into the iterator's Array, sum's into its accumulator), and the iterator calls the block for the rest. The chunks run where the receiver is the iterator's own
+# in the creator's frame (map's items go into the iterator's Array, sum's into its accumulator; where the creator is a
+# block, the locals of the frame it was made in are read and written there), and the iterator calls the block for the rest. The chunks run where the receiver is the iterator's own
 # (an Array, an Integer, a Range of Integers) and what a `while` loop's chunks assume holds.
 
 def add(a, b, c, n)
@@ -122,6 +123,40 @@ def in_block(n)   # the creator is a block
   out
 end
 
+def outer_locals(a, b, c, reps, n)   # the creator is a block, and the Arrays are locals of the frame it was made in
+  reps.times { n.times { |i| c[i] = a[i] + b[i] + 1 } }
+  c
+end
+
+def outer_sum(a, reps)   # a sum into a local two frames out
+  s = 0
+  reps.times { a.each { |x| s += x } }
+  s
+end
+
+def outer_changes(a, c, others)   # the outer block gives the local another value between the loops
+  out = []
+  others.each do |o|
+    a.each_with_index { |x, i| c[i] = x + 3 }
+    out << c[0] << c[-1]
+    c = o
+  end
+  out << c.class
+end
+
+def outer_kept(a, c, reps)   # the frame two out is a closure's too
+  f = -> { c[1] }
+  reps.times { a.each_with_index { |x, i| c[i] = x ^ 6 } }
+  [f.call, c[-1]]
+end
+
+def three_deep(a, c, reps)   # a local three frames out: the iterator's
+  s = 0
+  reps.times { 2.times { a.each { |x| s += x } } }
+  1.times { reps.times { |k| a.each_with_index { |x, i| c[i] = x + k } } }
+  [s, c[0], c[-1]]
+end
+
 def kept(a, c)   # the creator's frame is a closure's too
   f = -> { a.size + c.size }
   a.each_with_index { |x, i| c[i] = x + 2 }
@@ -178,6 +213,15 @@ try("two sums") { two_sums(base) }
 try("last seen") { last_seen(base, Array.new(N, 0)) }
 try("in block") { in_block(N) }
 try("kept") { kept(base, Array.new(N, 0)) }
+try("outer locals") { outer_locals(base, other, Array.new(N, 0), 3, N) }
+try("outer locals, one Array") { z = Array.new(N, 1); outer_locals(z, z, z, 2, N) }
+try("outer locals, frozen") { outer_locals(base, other, Array.new(N, 0).freeze, 2, N) }
+try("outer locals, a String") { outer_locals(base, other, "x" * N, 1, 3) }
+try("outer locals, short") { outer_locals(base, other, [], 2, N).size }
+try("outer sum") { [outer_sum(base, 3), outer_sum(1..10, 2), outer_sum([], 2), outer_sum(base, 0)] }
+try("outer changes") { outer_changes(base, Array.new(N, 0), [Array.new(N, 0), {}, Array.new(N, 0), nil]) }
+try("outer kept") { outer_kept(base, Array.new(N, 0), 2) }
+try("three deep") { three_deep(base, Array.new(N, 0), 2) }
 try("with break") { with_break(base) }
 try("with self") { with_self(base, Array.new(N, 0)) }
 try("twice") { twice(base) }
@@ -246,6 +290,8 @@ try("one Array") { one = base.dup; add(one, one, one, N) }
     try("range map #{at} #{bad.inspect}") { r = range_map(a, other, 0, N); [r.size, r[at], r[-1]] }
     try("range squares #{at} #{bad.inspect}") { range_squares(a, 0, N - 1) }
     try("inject #{at} #{bad.inspect}") { inject_from(a) }
+    try("outer locals #{at} #{bad.inspect}") { r = outer_locals(a, other, Array.new(N, 0), 2, N); [r[at], r[-1]] }
+    try("outer sum #{at} #{bad.inspect}") { outer_sum(a, 2) }
     try("inject first #{at} #{bad.inspect}") { inject_first(a) }
     try("inject dot #{at} #{bad.inspect}") { inject_dot(a, other, N) }
   end
