@@ -534,7 +534,16 @@ module UopGen
         image(v)
         return packed?(v.expr) ? Value.new(v.shape, line(v.expr), long: v.long) : v if v.expr.op == :load
 
-        Value.new(v.shape, whole(rows_of(v.expr, v.rows, v.cols)), long: v.long)
+        Value.new(v.shape, whole(plane_of(v.expr, v.rows, v.cols)), long: v.long)
+      end
+
+      # rows_of for a reader of the whole plane, made once for all of them: a rotation reads it at four places
+      def plane_of(e, h, w)
+        @made ||= {}.compare_by_identity
+        s = @made[e]
+        return s if s && s.h == h && s.w == w && @stages.any? { |x| x.equal?(s) }
+
+        @made[e] = rows_of(e, h, w)
       end
 
       # one colour of an image of three
@@ -764,7 +773,7 @@ module UopGen
           s = l.stage
           i = HostImage.alu(:add, HostImage.alu(:mul, i, HostImage.const(step)), HostImage.const(l.cols[0])) unless step == 1
         else
-          s = rows_of(v.expr, h, w)
+          s = plane_of(v.expr, h, w)
         end
         s.full = s.flat = true
         Value.new(index.shape, Expr.new(:at, [i], s, s.lo, s.hi, wide: s.wide))
