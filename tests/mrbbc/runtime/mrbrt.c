@@ -10620,36 +10620,73 @@ static RT_TLS Clo *entering_clo = NULL;
 static RT_TLS MV *clo_recycle_slot = NULL;
 void mrbbc_clo_recycle(MV *slot) { clo_recycle_slot = slot; }
 
+/* Initialize every field of a freshly allocated non-Method Clo (from gc_alloc_dirty). */
+static inline void clo_init_fresh(Clo *c, long id, const MV *self, MV *frame, MV *home, int nd) {
+  c->id = id;
+  rc_push_item(&c->self, *self);
+  c->frame = frame;
+  c->home = home;
+  c->frame_o = NULL;
+  c->home_o = NULL;
+  c->lambda = 0;
+  c->lam_min = 0;
+  c->lam_max = 0;
+  c->returns_here = 0;
+  c->r2k = 0;
+  c->nd = nd;
+  c->collect = 0;
+  c->collect_single = 0;
+  c->spread = 0;
+  c->stack = 0;
+  c->meth = 0;
+  c->munbound = 0;
+  c->cfun = NULL;
+  c->cdata = nil_value();
+}
+
 /* The closure at dst, with room for nd enclosing frames, or of a Method (meth) */
 static void block_new(MV *dst, long id, const MV *self, MV *frame, MV *home, long nd, int meth) {
   MV *keep = clo_recycle_slot;
   Clo *c;
   long k;
-  clo_recycle_slot = NULL;
+  if (__builtin_expect(keep != NULL, 0)) clo_recycle_slot = NULL;
   if (keep != NULL && tag_of(keep) == MRBBC_BLK && clo_of(keep)->nd == nd && !clo_of(keep)->meth && !meth) {
     c = clo_of(keep);
+    c->id = id;
+    rc_set_item(&c->self, *self);
+    c->frame = frame;
+    c->home = home;
+    c->frame_o = NULL;
+    c->home_o = NULL;
+    c->collect = 0;
+  } else if (!meth) {
+    c = gc_alloc_dirty(GC_CLO, clo_bytes(0, nd));
+    clo_init_fresh(c, id, self, frame, home, (int)nd);
   } else {
-    c = gc_alloc(GC_CLO, clo_bytes(meth, nd));
+    c = gc_alloc(GC_CLO, sizeof(Clo));
     c->nd = (int)nd;
     c->meth = meth;
+    c->id = id;
+    rc_push_item(&c->self, *self);
+    c->frame = frame;
+    c->home = home;
   }
-  c->id = id;
-  rc_set_item(&c->self, *self);
-  c->frame = frame;
-  c->home = home;
-  c->frame_o = NULL;
-  c->home_o = NULL;
-  c->collect = 0;
   for (k = 0; k < nd; k++) clo_disp_o(c)[k] = NULL;
   set_obj(dst, MRBBC_BLK, c);
   /* a recycled slot holds c already (counted with its old value); a new closure is a new edge of the slot */
-  if (keep != NULL) {
+  if (__builtin_expect(keep != NULL, 0)) {
     if (tag_of(keep) == MRBBC_BLK && clo_of(keep) == c) *keep = *dst;
     else rc_fput(keep, *dst);
   }
 }
 void mrbbc_block(MV *dst, void *clo, long id, const MV *self, MV *frame, MV *home) {
   (void)clo;
+  if (__builtin_expect(clo_recycle_slot == NULL, 1)) {
+    Clo *c = gc_alloc_dirty(GC_CLO, CLO_HEAD);
+    clo_init_fresh(c, id, self, frame, home, 0);
+    set_obj(dst, MRBBC_BLK, c);
+    return;
+  }
   block_new(dst, id, self, frame, home, 0, 0);
 }
 static void method_block(MV *dst, const MV *self) { block_new(dst, -1, self, NULL, NULL, 0, 1); }
@@ -10737,8 +10774,9 @@ static void clo_rc_copy(Clo *c) {
 }
 /* A closure of the heap with what from (a rooted closure or a record) has */
 static Clo *clo_copy(const Clo *from) {
-  Clo *c = gc_alloc(GC_CLO, clo_size(from));
-  memcpy(c, from, clo_size(from));
+  size_t sz = clo_size(from);
+  Clo *c = gc_alloc_dirty(GC_CLO, sz);
+  memcpy(c, from, sz);
   clo_rc_copy(c);
   return c;
 }
@@ -46058,25 +46096,32 @@ static __attribute__((noinline)) int protect_run(void (*body)(void *), void *dat
   const char *previous_core_name = core_call_name;
   const void *previous_core_recv = core_call_recv;
   int previous_protect = protect_n, previous_inspect = inspect_depth, previous_eq = eq_depth;
-  int previous_pending = unwind_pending, previous_break = unwind_break;
-  MV *previous_home = unwind_home;
+  int previous_pending = unwind_pending;
+  volatile int previous_break = 0;
+  MV *volatile previous_home = NULL;
   volatile long previous_errinfo_n;
 #if !RC_COUNT_ON && !MRBBC_GC_CONSERVATIVE
   volatile long previous_arena = rc_arena_n;
 #endif
   int failed;
-  if (!body) return 0;
+  volatile int rooted;
+  if (__builtin_expect(!body, 0)) return 0;
   {
     MrbbcCallError *old = error != NULL ? error : slot != NULL ? *slot : NULL;
-    if (old != NULL) {
+    if (old != NULL && __builtin_expect(old->kind[0] != '\0', 0)) {
       old->kind[0] = old->message[0] = '\0';
       old->exception = nil_value();
     }
   }
-  errinfo_setup();
-  mrbbc_gc_enter(&saved_frame, saved_value, 2);
-  rc_fput(&saved_value[0], unwind_value);
-  rc_fput(&saved_value[1], errinfo_cur);
+  if (__builtin_expect(!errinfo_ready, 0)) errinfo_setup();
+  rooted = previous_pending || tag_of(&errinfo_cur) != MRBBC_NIL;
+  if (__builtin_expect(rooted, 0)) {
+    previous_break = unwind_break;
+    previous_home = unwind_home;
+    rc_fput(&saved_value[0], unwind_value);
+    rc_fput(&saved_value[1], errinfo_cur);
+    gc_enter_set(&saved_frame, saved_value, 2);
+  }
   previous_errinfo_n = errinfo_n;
   guard.error = slot != NULL ? NULL : error;
   guard.slot = slot;
@@ -46084,9 +46129,25 @@ static __attribute__((noinline)) int protect_run(void (*body)(void *), void *dat
   guard.gc = gc_top;
   runtime_guard = &guard;
   failed = MRBBC_SETJMP(guard.jump);
-  if (!failed) {
+  if (__builtin_expect(!failed, 1)) {
     body(data);
-    while (guard.buffers) buf_release(guard.buffers);
+    if (__builtin_expect(guard.buffers != NULL, 0)) {
+      while (guard.buffers) buf_release(guard.buffers);
+    }
+    runtime_guard = previous;
+    if (__builtin_expect(rooted, 0)) {
+      gc_top = previous_gc;
+      unwind_pending = previous_pending;
+      unwind_break = previous_break;
+      unwind_home = previous_home;
+      unwind_value = saved_value[0];
+    } else if (__builtin_expect(unwind_pending != 0, 0)) {
+      unwind_pending = 0;
+      unwind_break = 0;
+      unwind_home = NULL;
+      unwind_value = nil_value();
+    }
+    return 1;
   }
   runtime_guard = previous;
   /* Frames/protections in abandoned generated functions must never be scanned again. */
@@ -46094,34 +46155,40 @@ static __attribute__((noinline)) int protect_run(void (*body)(void *), void *dat
   pending_alias_owner = previous_alias_owner;
   alias_skip_name = previous_skip_name; /* (a raise left alias_builtin_call without its own restore) */
   alias_skip_recv = previous_skip_recv;
-  if (failed) { /* (a raise left a __core__ call without its mrbbc_core_leave) */
-    core_call_name = previous_core_name;
-    core_call_recv = previous_core_recv;
-  }
+  core_call_name = previous_core_name; /* (a raise left a __core__ call without its mrbbc_core_leave) */
+  core_call_recv = previous_core_recv;
   protect_n = previous_protect;
   inspect_depth = previous_inspect;
   eq_depth = previous_eq;
-  unwind_pending = previous_pending;
-  unwind_break = previous_break;
-  unwind_home = previous_home;
-  unwind_value = saved_value[0];
+  if (rooted) {
+    unwind_pending = previous_pending;
+    unwind_break = previous_break;
+    unwind_home = previous_home;
+    unwind_value = saved_value[0];
+    errinfo_cur = saved_value[1];
+  } else {
+    unwind_pending = 0;
+    unwind_break = 0;
+    unwind_home = NULL;
+    unwind_value = nil_value();
+    errinfo_cur = nil_value();
+  }
   /* a raise out of a rescue clause leaves it without its pops: $! is the value the region started with. A region that
    * completes (a return or a jump out of it) keeps what its body left: a body inside an enclosing clause pops that clause's
    * $! on its own exit edges (mrb_lower.cpp's pops), and restoring the start value here would undo those pops. */
-  if (failed) {
 #if !RC_COUNT_ON && !MRBBC_GC_CONSERVATIVE
-    rc_arena_n = previous_arena; /* the native frames the raise left were the arena's users */
+  rc_arena_n = previous_arena; /* the native frames the raise left were the arena's users */
 #endif
-    errinfo_n = previous_errinfo_n;
-    errinfo_cur = saved_value[1];
-    /* exit! in a run of mrbbc_run_status: each region inside the run passes it on at once, before its rescue or ensure code
-     * runs (a fiber's outermost region, whose previous is NULL, hands it to the resume, which raises it on in the resumer) */
+  errinfo_n = previous_errinfo_n;
+  /* exit! in a run of mrbbc_run_status: each region inside the run passes it on at once, before its rescue or ensure code
+   * runs (a fiber's outermost region, whose previous is NULL, hands it to the resume, which raises it on in the resumer) */
+  {
     MrbbcCallError *raised = slot != NULL ? *slot : error;
     if (exit_bang && run_status_depth > 0 && previous != NULL && previous != run_status_guard && raised != NULL &&
         strcmp(raised->kind, "SystemExit") == 0)
       mrbbc_reraise(raised);
   }
-  return !failed;
+  return 0;
 }
 
 int mrbbc_protect(void (*body)(void *), void *data, MrbbcCallError *error) {
