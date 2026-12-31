@@ -23,6 +23,8 @@ bool edg_tidy_threadsafe_statics = true;
 #include "edg_utf8_column.h"
 
 #include <fcntl.h>
+#include <poll.h>
+#include <sched.h>
 #include <signal.h>
 #include <sys/wait.h>
 #include <stdio.h>
@@ -1574,6 +1576,22 @@ static an_expr_node_ptr tidy_as_written(an_expr_node_ptr e) {
   return e;
 }
 
+/* The multiplication `e` is, also one folded to a constant, when its type is an integer narrower than `bytes`. */
+static a_boolean tidy_narrow_multiplication(an_expr_node_ptr e, a_targ_size_t bytes) {
+  for (int guard = 0; e != NULL && guard < 8; ++guard) {
+    if (e->kind == enk_constant) {
+      e = e->variant.constant.ptr != NULL ? e->variant.constant.ptr->expr : NULL;
+    } else if (e->kind == enk_operation && e->variant.operation.kind == eok_parens) {
+      e = e->variant.operation.operands;
+    } else {
+      break;
+    }
+  }
+  if (e == NULL || e->kind != enk_operation || e->variant.operation.kind != eok_multiply || e->type == NULL) return FALSE;
+  a_type_ptr t = skip_typerefs(e->type);
+  return t->kind == tk_integer && t->size < bytes;
+}
+
 static a_boolean tidy_is_std_exception(a_type_ptr t) {
   if (t == NULL) return FALSE;
   t = skip_typerefs(t);
@@ -1725,6 +1743,17 @@ static void tidy_check_wave6_operation(an_expr_node_ptr expr) {
 
   const a_boolean on_pointer = first != NULL && first->kind == tk_pointer &&
                                !first->variant.pointer.is_reference;
+  /* `p + a * b`, `p[a * b]`: the offset is widened to ptrdiff_t. */
+  if ((op == eok_padd || op == eok_psubtract || op == eok_subscript || op == eok_padd_assign ||
+       op == eok_psubtract_assign) && ops != NULL && ops->next != NULL) {
+    an_expr_node_ptr index = ops->next;
+    if (index->type != NULL && skip_typerefs(index->type)->kind == tk_pointer) index = ops;
+    if (tidy_narrow_multiplication(tidy_as_written(index), targ_sizeof_pointer)) {
+      tidy_report(&expr->expr_range.start, "bugprone-implicit-widening-of-multiplication-result",
+                  "result of multiplication is used as a pointer offset after an implicit widening conversion to "
+                  "type 'ptrdiff_t'");
+    }
+  }
   const char *arith = "do not use pointer arithmetic";
   if (op == eok_padd || op == eok_psubtract || op == eok_padd_assign ||
       op == eok_psubtract_assign) {
@@ -2485,9 +2514,46 @@ static void tidy_report_static_throw(a_variable_ptr v) {
   tidy_report(&start, "bugprone-throwing-static-initialization", msg);
 }
 
+/* Whether building `d` runs a constructor that is not constexpr, or leaves an object with a destructor:
+   clang's initializer is then not a constant one. */
+static a_boolean tidy_static_needs_ctor(a_dynamic_init_ptr d, int depth);
+static a_boolean tidy_aggregate_needs_ctor(a_constant_ptr c, int depth) {
+  if (c == NULL || depth > 24) return FALSE;
+  if (c->kind == ck_dynamic_init) return tidy_static_needs_ctor(c->variant.dynamic_init.ptr, depth + 1);
+  if (c->kind != ck_aggregate) return FALSE;
+  for (a_constant_ptr e = c->variant.aggregate.first_constant; e != NULL; e = e->next) {
+    if (tidy_aggregate_needs_ctor(e, depth + 1)) return TRUE;
+  }
+  return FALSE;
+}
+static a_boolean tidy_static_needs_ctor(a_dynamic_init_ptr d, int depth) {
+  if (d == NULL || depth > 24) return FALSE;
+  if (d->kind == dik_constructor) {
+    a_routine_ptr ctor = d->variant.constructor.ptr;
+    return ctor != NULL && (!ctor->is_declared_constexpr || d->destructor != NULL);
+  }
+  return d->kind == dik_nonconstant_aggregate && tidy_aggregate_needs_ctor(d->variant.constant.ptr, depth + 1);
+}
+
+/* `P p;` with a trivial default constructor, which is not constexpr once there is a member to leave unset. */
+static a_boolean tidy_default_initialized_members(a_variable_ptr v) {
+  if (v->has_explicit_initializer || (v->init_kind != initk_none && v->init_kind != initk_zero)) return FALSE;
+  a_type_ptr t = skip_typerefs(v->type);
+  while (t->kind == tk_array) t = skip_typerefs(t->variant.array.element_type);
+  if (t->kind != tk_class && t->kind != tk_struct) return FALSE;
+  for (int guard = 0; guard < 8; ++guard) {
+    if (t->variant.class_struct_union.field_list != NULL) return TRUE;
+    a_class_type_supplement_ptr ct = t->variant.class_struct_union.extra_info;
+    if (ct == NULL || ct->base_classes == NULL) break;
+    t = skip_typerefs(ct->base_classes->type);
+  }
+  return FALSE;
+}
+
 /* A namespace-scope object built by a constructor at run time. */
 static void tidy_check_static_object(a_variable_ptr v) {
   if (v->compiler_generated || v->storage_class == sc_extern || v->is_constexpr) return;
+  a_boolean thrown = FALSE;
   if (v->init_kind == initk_dynamic && v->initializer.dynamic != NULL &&
       v->initializer.dynamic->kind == dik_expression &&
       tidy_initializer_may_throw(v->initializer.dynamic->variant.expression, 0)) {
@@ -2498,19 +2564,23 @@ static void tidy_check_static_object(a_variable_ptr v) {
       v->initializer.dynamic->kind == dik_nonconstant_aggregate &&
       tidy_aggregate_may_throw(v->initializer.dynamic->variant.constant.ptr, 0)) {
     tidy_report_static_throw(v);
-    return;
+    thrown = TRUE;
   }
-  a_type_ptr t = skip_typerefs(v->type);
-  if (t->kind != tk_class && t->kind != tk_struct) return;
-  if (v->init_kind != initk_dynamic || v->initializer.dynamic == NULL ||
-      v->initializer.dynamic->kind != dik_constructor) return;
-  a_routine_ptr ctor = v->initializer.dynamic->variant.constructor.ptr;
-  if (ctor == NULL || ctor->is_declared_constexpr) return;
   a_source_position start = v->source_corresp.decl_position;
+  a_boolean built = tidy_default_initialized_members(v);
+  a_routine_ptr ctor = NULL;
+  if (v->init_kind == initk_dynamic && v->initializer.dynamic != NULL) {
+    built = tidy_static_needs_ctor(v->initializer.dynamic, 0);
+    if (v->initializer.dynamic->kind == dik_constructor) ctor = v->initializer.dynamic->variant.constructor.ptr;
+  }
+  /* `std::shared_ptr<T> p;`: the constexpr constructor was folded, the destructor stays. */
+  built |= v->init_kind == initk_dynamic && v->initializer.dynamic != NULL && !v->has_explicit_initializer &&
+           v->initializer.dynamic->kind == dik_constant && v->initializer.dynamic->destructor != NULL;
+  if (!built) return;
   /* tier2_checks.cc moves this one to the start of the declaration. */
   tidy_report(&start, "fuchsia-statically-constructed-objects",
               "static objects are disallowed; if possible, use a constexpr constructor instead");
-  if (tidy_ctor_may_throw(ctor)) tidy_report_static_throw(v);
+  if (!thrown && ctor != NULL && !ctor->is_declared_constexpr && tidy_ctor_may_throw(ctor)) tidy_report_static_throw(v);
 }
 
 /* Semantic hooks of the ext/ files: each registers what it looks at. */
@@ -2711,8 +2781,56 @@ static void tidy_report_narrowing(a_type_ptr dst, a_type_ptr src, a_type_ptr dst
   push_sem_diag(EDG_SEM_NARROWING_CONVERSION, "bugprone-narrowing-conversions", line, col, msg.c_str(), NULL);
 }
 
+/* A floating constant that a whole number holds, given to an integer: only
+   PedanticMode asks for the integer. */
+static void tidy_report_pedantic_constant(a_type_ptr dst_written, a_type_ptr src_written, a_type_ptr dst,
+                                          uint32_t line, uint32_t col) {
+  if (dst->kind != tk_integer || dst->variant.integer.bool_type ||
+      !edg_tidy_option_bool("bugprone-narrowing-conversions", "PedanticMode", FALSE)) {
+    return;
+  }
+  if (g_curr_routine != NULL && g_curr_routine->is_template_function && !g_curr_routine->is_specialized &&
+      !g_curr_routine->is_prototype_instantiation) {
+    return;
+  }
+  const std::string msg = "constant value should be of type of type " + tidy_quoted_type(dst_written) +
+                          " instead of " + tidy_quoted_type(src_written);
+  push_sem_diag(EDG_SEM_NARROWING_CONVERSION, "bugprone-narrowing-conversions", line, col, msg.c_str(), NULL);
+}
+
 /* `s += wide`: the right operand, as the usual promotions leave it, is what is
    narrowed to the left one. */
+/* `member.reset(new T)`: the token pass only knows the pointers the file itself declares. */
+static void tidy_check_reset_new(an_expr_node_ptr expr) {
+  if (expr->kind != enk_operation || (expr->variant.operation.kind != eok_dot_member_call &&
+                                      expr->variant.operation.kind != eok_points_to_member_call)) return;
+  an_expr_node_ptr ops = expr->variant.operation.operands;
+  if (ops == NULL || ops->kind != enk_routine || ops->next == NULL || ops->next->next == NULL) return;
+  a_routine_ptr r = ops->variant.routine.ptr;
+  if (r == NULL || !r->source_corresp.is_class_member || !tidy_in_std(&parent_class_of(r)->source_corresp)) return;
+  const char *fn = tidy_name(&r->source_corresp);
+  const char *cls = tidy_name(&parent_class_of(r)->source_corresp);
+  if (fn == NULL || cls == NULL || strcmp(fn, "reset") != 0) return;
+  const a_boolean unique = strcmp(cls, "unique_ptr") == 0;
+  if (!unique && strcmp(cls, "__shared_ptr") != 0 && strcmp(cls, "shared_ptr") != 0) return;
+  an_expr_node_ptr arg = tidy_as_written(ops->next->next);
+  if (arg == NULL || arg->kind != enk_new_delete) return;
+  a_new_delete_supplement_ptr nd = arg->variant.new_delete;
+  if (nd == NULL || !nd->is_new || nd->placement_new || nd->type == NULL) return;
+  a_type_ptr made = skip_typerefs(nd->type);
+  /* `unique_ptr<T[]>::reset` is not offered a factory. */
+  a_class_type_supplement_ptr supp = class_type_supp(skip_typerefs(parent_class_of(r)));
+  a_template_arg_ptr held = supp != NULL ? supp->template_arg_list : NULL;
+  if (held != NULL && held->kind == tak_type && skip_typerefs(held->variant.type)->kind == tk_array) return;
+  /* An array has no factory here, and `new int` leaves a value the factory would set. */
+  if (made->kind == tk_array || (made->kind != tk_class && made->kind != tk_struct && !nd->has_new_initializer)) return;
+  const char *check = unique ? "modernize-make-unique" : "modernize-make-shared";
+  const char *named = edg_tidy_option(check, "MakeSmartPtrFunction");
+  const std::string message = "use " + std::string(named != NULL && *named != '\0' ? named
+                                                   : unique ? "std::make_unique" : "std::make_shared") + " instead";
+  tidy_report(&expr->position, check, message.c_str(), "reset");
+}
+
 static void tidy_check_compound_narrowing(an_expr_node_ptr expr) {
   if (expr->kind != enk_operation) return;
   const an_expr_operator_kind op = expr->variant.operation.kind;
@@ -2733,7 +2851,14 @@ static void tidy_check_compound_narrowing(an_expr_node_ptr expr) {
   if (src->kind == tk_integer && src->size < 4) src = written = integer_type(ik_int);
   if (rhs->kind == enk_constant) {
     a_constant_ptr c = rhs->variant.constant.ptr;
-    if (c == NULL || c->kind != ck_float || dst->kind == tk_float || tidy_fits_integer(c, src, dst)) return;
+    if (c == NULL || c->kind != ck_float || dst->kind == tk_float) return;
+    if (tidy_fits_integer(c, src, dst)) {
+      a_line_number at = 0;
+      if (rhs->expr_range.start.seq != 0 && tidy_in_primary(&rhs->expr_range.start, &at)) {
+        tidy_report_pedantic_constant(lhs->type, written, dst, (uint32_t)at, (uint32_t)rhs->expr_range.start.column);
+      }
+      return;
+    }
   }
   a_line_number line = 0;
   if (rhs->expr_range.start.seq == 0 || !tidy_in_primary(&rhs->expr_range.start, &line)) return;
@@ -2842,6 +2967,7 @@ static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
     an_expr_operator_kind op = expr->variant.operation.kind;
     an_expr_node_ptr ops = expr->variant.operation.operands;
     tidy_check_wave6_operation(expr);
+    tidy_check_reset_new(expr);
     tidy_check_wave7_operation(expr);
     tidy_check_wave8_operation(expr);
     tidy_check_compound_narrowing(expr);
@@ -2888,6 +3014,10 @@ static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
           if (!tidy_narrowing_skip.count(expr) &&
               !(dst->kind == tk_integer && tidy_small_bit_field(ops) && dst->size >= targ_sizeof_int)) {
             const a_boolean constant = ops->kind == enk_constant && ops->variant.constant.ptr != NULL;
+            if (constant && ops->variant.constant.ptr->kind == ck_float && dst->kind == tk_integer &&
+                tidy_fits_integer(ops->variant.constant.ptr, src, dst)) {
+              tidy_report_pedantic_constant(expr->type, ops->type, dst, (uint32_t)nline, ncol);
+            }
             /* Constant integers are checked by value, which is not done here. */
             if (!constant || (ops->variant.constant.ptr->kind == ck_float && dst->kind != tk_float &&
                               !tidy_fits_integer(ops->variant.constant.ptr, src, dst))) {
@@ -2915,8 +3045,7 @@ static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
           /* bugprone-implicit-widening-of-multiplication-result */
           if (dst->kind == tk_integer && !dst->variant.integer.bool_type &&
               src->kind == tk_integer && !src->variant.integer.bool_type &&
-              dst->size > src->size &&
-              ops->kind == enk_operation && ops->variant.operation.kind == eok_multiply) {
+              dst->size > src->size && tidy_narrow_multiplication(ops, dst->size)) {
             push_sem_diag(EDG_SEM_IMPLICIT_WIDENING_MUL,
                           "bugprone-implicit-widening-of-multiplication-result",
                           (uint32_t)nline, ncol,
@@ -3263,6 +3392,66 @@ static void tidy_check_goto(a_statement_ptr s) {
               forward && loops >= 2 ? "exempt" : "goto");
 }
 
+/* Whether a `return` in `s` and what follows it gives something other than the local `v`: clang then
+   constructs `v` where it stands, not in the caller's object, and its constness costs a copy. */
+static a_boolean tidy_returns_other(a_statement_ptr s, a_variable_ptr v, int depth) {
+  for (; s != NULL && depth < 64; s = s->next) {
+    switch (s->kind) {
+      case stmk_return: {
+        an_expr_node_ptr rv = s->expr;
+        a_dynamic_init_ptr d = s->variant.return_dynamic_init;
+        if (rv == NULL && d != NULL) {
+          if (d->kind == dik_expression || d->kind == dik_class_result_via_ctor) rv = d->variant.expression;
+          else if (d->kind == dik_constructor) rv = d->variant.constructor.args;
+        }
+        if (!s->compiler_generated && tidy_variable_of(rv) != v) return TRUE;
+        break;
+      }
+      case stmk_block:
+        if (tidy_returns_other(s->variant.block.statements, v, depth + 1)) return TRUE;
+        break;
+      case stmk_if:
+        if (tidy_returns_other(s->variant.if_stmt.then_statement, v, depth + 1) ||
+            tidy_returns_other(s->variant.if_stmt.else_statement, v, depth + 1)) return TRUE;
+        break;
+      case stmk_while:
+      case stmk_end_test_while:
+        if (tidy_returns_other(s->variant.loop_statement, v, depth + 1)) return TRUE;
+        break;
+      case stmk_for:
+        if (tidy_returns_other(s->variant.for_loop.statement, v, depth + 1)) return TRUE;
+        break;
+      case stmk_range_based_for:
+        if (tidy_returns_other(s->variant.range_based_for_loop.statement, v, depth + 1)) return TRUE;
+        break;
+      case stmk_switch:
+        if (tidy_returns_other(s->variant.switch_stmt.body_statement, v, depth + 1)) return TRUE;
+        break;
+      default:
+        break;
+    }
+  }
+  return FALSE;
+}
+
+/* The same, from the declaration of `v` to the end of the block it is declared in. */
+static a_boolean tidy_not_returned_in_place(a_statement_ptr ret, a_variable_ptr v) {
+  for (a_statement_ptr p = ret->parent; p != NULL; p = p->parent) {
+    if (p->kind != stmk_block) continue;
+    for (a_statement_ptr s = p->variant.block.statements; s != NULL; s = s->next) {
+      a_boolean declares = s->kind == stmk_init && s->variant.dynamic_init != NULL &&
+                           s->variant.dynamic_init->variable == v;
+      if (s->kind == stmk_decl) {
+        for (an_il_entity_list_entry_ptr en = s->variant.decl.entities; en != NULL; en = en->next) {
+          declares |= en->entity.kind == iek_variable && (a_variable_ptr)en->entity.ptr == v;
+        }
+      }
+      if (declares) return tidy_returns_other(s, v, 0);
+    }
+  }
+  return FALSE;
+}
+
 static void tidy_check_stmt(a_statement_ptr stmt) {
   for (a_statement_ptr s = stmt; s != NULL; s = s->next) {
     for (const SemExtension &e : sem_extensions()) {
@@ -3356,7 +3545,8 @@ static void tidy_check_stmt(a_statement_ptr stmt) {
             a_type_ptr lbase = skip_typerefs(lv->type);
             a_type_ptr result = g_curr_routine != NULL
                                     ? skip_typerefs(g_curr_routine->type)->variant.routine.return_type : NULL;
-            if ((lq & TQ_CONST) != 0 && lbase != NULL && (lv->is_parameter || result == NULL || skip_typerefs(result) != lbase) &&
+            if ((lq & TQ_CONST) != 0 && lbase != NULL &&
+                (lv->is_parameter || result == NULL || skip_typerefs(result) != lbase || tidy_not_returned_in_place(s, lv)) &&
                 (lbase->kind == tk_class || lbase->kind == tk_struct) &&
                 !tidy_trivially_copyable(lbase) && !tidy_type_allowed("performance-no-automatic-move", lv->type)) {
               a_line_number rline = 0;
@@ -3415,6 +3605,14 @@ static void tidy_check_stmt(a_statement_ptr stmt) {
                             tidy_sized_std_container(rret, rctor) ? "<sized>" : tidy_name(&rret->source_corresp));
             }
           }
+        }
+        /* Lambdas and `auto` functions that return void, which the token pass does not see. */
+        if (s->expr != NULL && s->expr->type != NULL && skip_typerefs(s->expr->type)->kind == tk_void &&
+            !s->compiler_generated && g_curr_routine != NULL &&
+            skip_typerefs(skip_typerefs(g_curr_routine->type)->variant.routine.return_type)->kind == tk_void &&
+            edg_tidy_option_bool("readability-avoid-return-with-void-value", "StrictMode", TRUE)) {
+          tidy_report(&s->position, "readability-avoid-return-with-void-value",
+                      "return statement within a void function should not have a specified return value");
         }
         tidy_report_decay(s->expr);
         if (s->expr) tidy_check_expr(s->expr, FALSE);
@@ -3888,11 +4086,32 @@ static bool tidy_swap_ignored(a_variable_ptr p) {
   return false;
 }
 
+/* The type as written out, with no `const`, `volatile` or `__restrict` at any
+   level, and no spaces. */
+static std::string tidy_without_qualifiers(a_type_ptr t) {
+  const std::string s = tidy_type_str(t, TRUE, NULL);
+  std::string out, word;
+  for (size_t i = 0; i <= s.size(); ++i) {
+    if (i < s.size() && (isalnum((unsigned char)s[i]) || s[i] == '_')) {
+      word += s[i];
+      continue;
+    }
+    if (word != "const" && word != "volatile" && word != "__restrict") out += word;
+    word.clear();
+    if (i < s.size() && s[i] != ' ') out += s[i];
+  }
+  return out;
+}
+
 /* 0 not mixable, 1 the same type as written, 2 the same kind of values, 3 convertible. */
 static int tidy_mix(a_type_ptr a, a_type_ptr b) {
   const std::string wa = tidy_type_str(a, FALSE, NULL), wb = tidy_type_str(b, FALSE, NULL);
   if (wa == wb) return 1;
   if (tidy_type_str(a, TRUE, NULL) == tidy_type_str(b, TRUE, NULL)) return 2;
+  if (edg_tidy_option_bool("bugprone-easily-swappable-parameters", "QualifiersMix", FALSE) &&
+      tidy_without_qualifiers(a) == tidy_without_qualifiers(b)) {
+    return 2;
+  }
   a_type_ptr ca = skip_typerefs(a), cb = skip_typerefs(b);
   auto by_cref = [](a_type_ptr t, a_type_ptr *under) {
     if (t->kind != tk_pointer || !t->variant.pointer.is_reference) return false;
@@ -5069,6 +5288,23 @@ static void tidy_check_lambda_swappable(a_type_ptr closure, a_boolean invoker) {
   }
 }
 
+/* The return type of a generic lambda, which only its prototype has: `auto`
+   unless it does not depend on the parameters. */
+static void tidy_generic_lambda_return(a_type_ptr closure) {
+  /* all_except_auto leaves a generic lambda's deduced type alone. */
+  const char *lambdas = edg_tidy_option("modernize-use-trailing-return-type", "TransformLambdas");
+  if (lambdas != NULL && strcmp(lambdas, "all_except_auto") == 0) return;
+  a_class_type_supplement_ptr supp = class_type_supp(closure);
+  if (supp == NULL || supp->assoc_scope == NULL) return;
+  for (a_routine_ptr r = supp->assoc_scope->routines; r != NULL; r = r->next) {
+    if (r->special_kind != sfk_operator || r->variant.opname_kind != onk_function_call ||
+        !r->is_prototype_instantiation) continue;
+    tidy_report(&closure->source_corresp.decl_position, "modernize-use-trailing-return-type",
+                "use a trailing return type for this lambda", "auto");
+    return;
+  }
+}
+
 static void tidy_check_lambda(a_type_ptr closure) {
   a_class_type_supplement_ptr supp = class_type_supp(closure);
   if (g_visited->count(closure)) return;
@@ -5081,7 +5317,10 @@ static void tidy_check_lambda(a_type_ptr closure) {
     a_routine_ptr m = (a_routine_ptr)e->entity.ptr;
     if (m != NULL && m->special_kind == sfk_operator && m->variant.opname_kind == onk_function_call) r = m;
   }
-  if (r == NULL || r->function_def_number == NULL_function_def_number) return;
+  if (r == NULL || r->function_def_number == NULL_function_def_number) {
+    tidy_generic_lambda_return(closure);
+    return;
+  }
   a_scope_ptr fscope = scope_for_routine_or_null(r);
   if (fscope == NULL) return;
   /* tier2_checks.cc drops it where a return type is written. */
@@ -5101,11 +5340,20 @@ static void tidy_check_lambda(a_type_ptr closure) {
   /* A generic lambda's deduced type waits for the instantiation. */
   if (r->is_template_function && (rt == NULL || is_template_dependent_type(rt))) written = "auto";
   if (rt != NULL && skip_typerefs(rt)->kind == tk_nullptr) written = "std::nullptr_t";
+  /* clang writes a type of an unnamed namespace without it. */
+  for (size_t at; (at = written.find("(anonymous namespace)::")) != std::string::npos;) written.erase(at, 23);
   const bool nameable = !written.empty() && written.find_first_of("?(") == std::string::npos &&
                         written.find("lambda") == std::string::npos && written.find("unnamed") == std::string::npos &&
                         written.find("anonymous") == std::string::npos;
-  tidy_report(&closure->source_corresp.decl_position, "modernize-use-trailing-return-type",
-              "use a trailing return type for this lambda", nameable ? written.c_str() : NULL);
+  /* all_except_auto leaves alone a lambda whose type waits for instantiation:
+     a generic one, or one inside a template. */
+  const char *lambdas = edg_tidy_option("modernize-use-trailing-return-type", "TransformLambdas");
+  if (lambdas == NULL || strcmp(lambdas, "all_except_auto") != 0 ||
+      !(r->is_template_function || closure->variant.class_struct_union.is_prototype_instantiation ||
+        closure->variant.class_struct_union.is_nonreal_class)) {
+    tidy_report(&closure->source_corresp.decl_position, "modernize-use-trailing-return-type",
+                "use a trailing return type for this lambda", nameable ? written.c_str() : NULL);
+  }
   for (a_variable_ptr p = fscope->variant.routine.parameters; p != NULL; p = p->next) {
     const char *name = tidy_name(&p->source_corresp);
     if (p->is_this_parameter || p->compiler_generated || name == NULL || !name[0]) continue;
@@ -5213,6 +5461,57 @@ static a_boolean tidy_all_members_public(a_class_type_supplement_ptr supp) {
     if (f != NULL && !f->compiler_generated && f->source_corresp.access != as_public) return FALSE;
   }
   return TRUE;
+}
+
+/* Whether the copy constructor (or, `assign`, the copy assignment) the
+   compiler declares for `type` is deleted: what a base or member cannot be
+   copied by, and for assignment a reference or `const` member. */
+static a_boolean tidy_implicit_copy_deleted(a_type_ptr type, a_boolean assign, int depth = 0);
+
+static a_boolean tidy_copy_unavailable(a_type_ptr t, a_boolean assign, int depth) {
+  t = skip_typerefs(t);
+  while (t->kind == tk_array) t = skip_typerefs(t->variant.array.element_type);
+  if ((t->kind != tk_class && t->kind != tk_struct && t->kind != tk_union) || depth > 16) return FALSE;
+  a_class_type_supplement_ptr supp = class_type_supp(t);
+  a_boolean declared = FALSE, move = FALSE;
+  for (an_il_entity_list_entry_ptr e = supp != NULL ? supp->member_declarations : NULL; e != NULL; e = e->next) {
+    if (e->entity.kind != iek_routine) continue;
+    a_routine_ptr r = (a_routine_ptr)e->entity.ptr;
+    if (r == NULL || r->compiler_generated) continue;
+    if (assign ? r->special_kind != sfk_operator || r->variant.opname_kind != onk_assign
+               : r->special_kind != sfk_constructor) {
+      continue;
+    }
+    a_type_ptr rt = skip_typerefs(r->type);
+    a_param_type_ptr p = rt->kind == tk_routine && rt->variant.routine.extra_info != NULL
+                             ? rt->variant.routine.extra_info->param_type_list : NULL;
+    if (p == NULL || (p->next != NULL && !p->next->has_default_arg)) continue;
+    a_type_ptr pt = skip_typerefs(p->type);
+    if (pt->kind != tk_pointer || skip_typerefs(pt->variant.pointer.type) != t) continue;
+    if (pt->variant.pointer.is_rvalue_reference) move = TRUE;
+    else if (pt->variant.pointer.is_reference) {
+      declared = TRUE;
+      if (r->is_deleted || r->source_corresp.access == as_private) return TRUE;
+    }
+  }
+  if (declared) return FALSE;
+  return move || tidy_implicit_copy_deleted(t, assign, depth + 1);
+}
+
+static a_boolean tidy_implicit_copy_deleted(a_type_ptr type, a_boolean assign, int depth) {
+  a_class_type_supplement_ptr supp = class_type_supp(type);
+  for (a_base_class_ptr b = supp != NULL ? supp->base_classes : NULL; b != NULL; b = b->next) {
+    if (b->direct && tidy_copy_unavailable(b->type, assign, depth)) return TRUE;
+  }
+  for (a_field_ptr f = type->variant.class_struct_union.field_list; f != NULL; f = f->next) {
+    a_type_ptr ft = skip_typerefs(f->type);
+    const a_boolean reference = ft->kind == tk_pointer && (ft->variant.pointer.is_reference ||
+                                                           ft->variant.pointer.is_rvalue_reference);
+    if (assign && (reference || (f_get_type_qualifiers(f->type, TRUE) & TQ_CONST) != 0)) return TRUE;
+    if (!assign && reference && ft->variant.pointer.is_rvalue_reference) return TRUE;
+    if (!reference && tidy_copy_unavailable(f->type, assign, depth)) return TRUE;
+  }
+  return FALSE;
 }
 
 static void tidy_check_type(a_type_ptr type) {
@@ -5412,7 +5711,18 @@ static void tidy_check_type(a_type_ptr type) {
       (rule_of_3 && no_moves && edg_tidy_option_bool(smf, "AllowMissingMoveFunctions", FALSE)) ||
       (rule_of_3 && no_moves && copy_is_deleted &&
        edg_tidy_option_bool(smf, "AllowMissingMoveFunctionsWhenCopyIsDeleted", FALSE));
-  if (special_count > 0 && special_count < 5 && !allowed) {
+  /* A copy the compiler deletes need not be declared, nor then a move that was
+     not declared either. */
+  a_boolean no_copy_wanted = FALSE, no_move_wanted = FALSE;
+  if (!user_copy_ctor && !user_copy_assign &&
+      edg_tidy_option_bool(smf, "AllowImplicitlyDeletedCopyOrMove", FALSE) &&
+      (user_move_ctor || user_move_assign ||
+       (tidy_implicit_copy_deleted(type, FALSE) && tidy_implicit_copy_deleted(type, TRUE)))) {
+    no_copy_wanted = TRUE;
+    no_move_wanted = no_moves;
+  }
+  const int unwanted = (no_copy_wanted ? 2 : 0) + (no_move_wanted ? 2 : 0);
+  if (special_count > 0 && special_count < 5 - unwanted && !allowed) {
     const char *dtor = "a destructor";
     for (an_il_entity_list_entry_ptr e = supp->member_declarations; e != NULL; e = e->next) {
       if (e->entity.kind != iek_routine) continue;
@@ -5428,7 +5738,10 @@ static void tidy_check_type(a_type_ptr type) {
         {user_move_ctor, "a move constructor", "a move constructor"},
         {user_move_assign, "a move assignment operator", "a move assignment operator"}};
     std::vector<const char *> have, lack;
-    for (const auto &m : all) (m.have ? have : lack).push_back(m.have ? m.is : m.isnt);
+    for (size_t i = 0; i < 5; ++i) {
+      if (!all[i].have && ((no_copy_wanted && (i == 1 || i == 2)) || (no_move_wanted && i >= 3))) continue;
+      (all[i].have ? have : lack).push_back(all[i].have ? all[i].is : all[i].isnt);
+    }
     auto join = [](const std::vector<const char *> &v, const char *last) {
       std::string out;
       for (size_t i = 0; i < v.size(); ++i) {
@@ -5685,37 +5998,92 @@ static void tidy_write_string(int fd, const char *s) {
   if (s != NULL) tidy_write_all(fd, s, n);
 }
 
-/* The pass for header `index`, in a child of its own: the checks keep state in
-   statics, which a fresh copy of the process starts without.  The findings come
-   back through a pipe. */
-static void tidy_run_header_pass(size_t index) {
-  int fd[2];
-  FILE *in = NULL;
-  pid_t pid = -1;
-  if (pipe(fd) == 0) {
-    pid = fork();
-    if (pid == 0) {
-      close(fd[0]);
-      g_target = g_headers[index];
-      load_source(g_target);
-      g_diag_count = 0; /* the parent's findings so far are not this header's */
-      tidy_forget_diag_index();
-      tidy_run_pass();
-      for (size_t i = 0; i < g_diag_count; ++i) {
-        const EdgSemanticDiag &d = g_diags[i];
-        tidy_write_all(fd[1], &d, sizeof(d));
-        tidy_write_string(fd[1], d.check);
-        tidy_write_string(fd[1], d.message);
-        tidy_write_string(fd[1], d.entity_name);
-      }
-      const EdgSemanticDiag end = {};
-      tidy_write_all(fd[1], &end, sizeof(end));
-      _exit(0);
-    }
-    close(fd[1]);
-    in = fdopen(fd[0], "rb");
-    if (in == NULL) close(fd[0]);
+/* The pass for header `index`, in a process of its own: the checks keep state
+   in statics, which a fresh copy of the process starts without.  The findings
+   are written to `fd`. */
+static void tidy_header_child(size_t index, int fd) {
+  g_target = g_headers[index];
+  load_source(g_target);
+  g_diag_count = 0; /* the parent's findings so far are not this header's */
+  tidy_forget_diag_index();
+  tidy_run_pass();
+  for (size_t i = 0; i < g_diag_count; ++i) {
+    const EdgSemanticDiag &d = g_diags[i];
+    tidy_write_all(fd, &d, sizeof(d));
+    tidy_write_string(fd, d.check);
+    tidy_write_string(fd, d.message);
+    tidy_write_string(fd, d.entity_name);
   }
+  const EdgSemanticDiag end = {};
+  tidy_write_all(fd, &end, sizeof(end));
+  _exit(0);
+}
+
+static size_t tidy_cpu_count(void) {
+  cpu_set_t set;
+  if (sched_getaffinity(0, sizeof(set), &set) == 0 && CPU_COUNT(&set) > 0) {
+    return (size_t)CPU_COUNT(&set);
+  }
+  return 1;
+}
+
+/* Runs every header's pass, as many at once as there are processors, and
+   writes each one's output, after its length, to `out`. */
+static void tidy_dispatch_header_passes(int out) {
+  struct Job {
+    size_t index;
+    pid_t pid;
+    int fd;
+  };
+  std::vector<std::string> results(g_header_count);
+  std::vector<Job> running;
+  std::vector<struct pollfd> polled;
+  const size_t slots = tidy_cpu_count();
+  size_t next = 0;
+  while (next < g_header_count || !running.empty()) {
+    while (next < g_header_count && running.size() < slots) {
+      const size_t index = next++;
+      int fd[2];
+      if (pipe(fd) != 0) continue;
+      const pid_t pid = fork();
+      if (pid == 0) {
+        close(out);
+        close(fd[0]);
+        for (const Job &job : running) close(job.fd);
+        tidy_header_child(index, fd[1]);
+      }
+      close(fd[1]);
+      if (pid < 0) {
+        close(fd[0]);
+        continue;
+      }
+      running.push_back(Job{index, pid, fd[0]});
+    }
+    if (running.empty()) continue;
+    polled.clear();
+    for (const Job &job : running) polled.push_back({job.fd, POLLIN, 0});
+    if (poll(polled.data(), polled.size(), -1) < 0) continue;
+    for (size_t i = running.size(); i-- > 0;) {
+      if (polled[i].revents == 0) continue;
+      char buf[1 << 16];
+      const ssize_t n = read(running[i].fd, buf, sizeof(buf));
+      if (n > 0) {
+        results[running[i].index].append(buf, (size_t)n);
+        continue;
+      }
+      close(running[i].fd);
+      waitpid(running[i].pid, NULL, 0);
+      running.erase(running.begin() + (std::ptrdiff_t)i);
+    }
+  }
+  for (const std::string &result : results) {
+    const size_t n = result.size();
+    if (!tidy_write_all(out, &n, sizeof(n)) || !tidy_write_all(out, result.data(), n)) return;
+  }
+}
+
+/* The findings of one header's pass, as its process wrote them. */
+static void tidy_take_header_findings(size_t index, FILE *in) {
   static std::unordered_set<std::string> names; /* check names outlive the diags */
   bool complete = false;
   EdgSemanticDiag d;
@@ -5736,22 +6104,54 @@ static void tidy_run_header_pass(size_t index) {
     free(message);
     free(entity);
   }
-  if (in != NULL) fclose(in);
-  if (pid > 0) waitpid(pid, NULL, 0);
   if (!complete) {
     push_sem_diag(EDG_SEM_PLAIN, NULL, 0, 1, "", NULL);
     g_diags[g_diag_count - 1].header = (int)index;
   }
 }
 
-void back_end(void) {
-  if (!g_semantic_active) return;
-  /* Before the primary file's pass, so that the children start clean. */
-  for (size_t i = 0; i < g_header_count; ++i) tidy_run_header_pass(i);
+/* The primary file's pass, and beside it the headers'.  The process that hands
+   these out is forked first, so that each of them starts clean.  The headers'
+   findings are put ahead of the primary file's. */
+static void tidy_run_passes(void) {
+  int fd[2] = {-1, -1};
+  pid_t pid = -1;
+  if (g_header_count > 0 && pipe(fd) == 0) {
+    pid = fork();
+    if (pid == 0) {
+      close(fd[0]);
+      tidy_dispatch_header_passes(fd[1]);
+      _exit(0);
+    }
+    close(fd[1]);
+  }
   tidy_run_pass();
 #if RECORD_MACRO_INVOCATIONS
   tidy_note_macros(il_header.root_macro_invocation_record_block);
 #endif
+  const size_t primary = g_diag_count;
+  FILE *in = pid > 0 ? fdopen(fd[0], "rb") : NULL;
+  std::string data;
+  for (size_t i = 0; i < g_header_count; ++i) {
+    size_t n = 0;
+    FILE *one = NULL;
+    if (in != NULL && tidy_read_all(in, &n, sizeof(n)) && n > 0) {
+      data.resize(n);
+      if (tidy_read_all(in, &data[0], n)) one = fmemopen(&data[0], n, "rb");
+    }
+    tidy_take_header_findings(i, one);
+    if (one != NULL) fclose(one);
+  }
+  if (in != NULL) fclose(in);
+  else if (pid > 0) close(fd[0]);
+  if (pid > 0) waitpid(pid, NULL, 0);
+  if (g_diag_count > primary) std::rotate(g_diags, g_diags + primary, g_diags + g_diag_count);
+  tidy_forget_diag_index();
+}
+
+void back_end(void) {
+  if (!g_semantic_active) return;
+  tidy_run_passes();
 }
 
 END_EDG_NAMESPACE
