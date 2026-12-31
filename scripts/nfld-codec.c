@@ -1061,7 +1061,8 @@ int nfcx_modfn_nfld_read_ahead(MV *ret, MV *data) {
 #ifndef MADV_POPULATE_READ
 #define MADV_POPULATE_READ 22
 #endif
-  if (size >= 1048576 && ((uintptr_t)d & (uintptr_t)(sysconf(_SC_PAGESIZE) - 1)) == 0) (void)madvise((void *)(uintptr_t)d, (size_t)size, MADV_POPULATE_READ);
+  if (size >= 1048576 && ((uintptr_t)d & (uintptr_t)(sysconf(_SC_PAGESIZE) - 1)) == 0)
+    (void)madvise((void *)(uintptr_t)d, (size_t)size, MADV_POPULATE_READ);
 #endif
   return 1;
 }

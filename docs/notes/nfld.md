@@ -543,6 +543,10 @@ A megabyte of mergeable strings or more (a debug link's `.debug_str`) is merged 
 - Parsing the objects of the command line ahead of their turn (sections and symbol table, which are a file's own): the
   read went from 32 ms to 37 ms for 46 objects. Most of the parse is new memory (the symbol table's words), and threads of one
   process take turns at the kernel for pages.
+  Tried again when the symbol table was no longer unpacked (the files opened and their sections read by `ParallelMap`,
+  the groups and the global symbols left for each file's turn): the first thread's samples in the read went from 26.6 to
+  22.9 ms and the others added 14.2 ms; the read's processor time went from 15.7 to 23.4 ms, and it took longer on a busy
+  machine (22 to 33 ms). Starting the threads costs the first thread what the others save it.
 - Making the files' own symbols before the scan: no gain for RISC-V, slower for a debug link.
 - The keys of `--icf` (each candidate's bytes, relocations and unwind records) by threads: 88 ms to 70 ms for one large object
   split into runs of candidates, 12 ms to 18 ms for 46 objects, and the keys then have to name symbols and sections by
