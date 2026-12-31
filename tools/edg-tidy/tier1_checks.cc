@@ -6256,11 +6256,17 @@ void check_declared_type_rules(const SourceBuffer &buf, const std::vector<Tok> &
       for (size_t k = colon + 2; ranged && k < close; k += 2) {
         ranged = (is(k, ".") || is(k, "->")) && ident(k + 1) && k + 1 < close;
       }
-      if (ranged) {
+      /* A member's type is often declared elsewhere, so only a name of its own
+         is held to the containers. */
+      if (ranged && colon + 2 == close) {
         static const std::unordered_set<std::string> kSized = {
             "vector", "set", "unordered_set", "map", "unordered_map", "array", "deque", "auto"};
         const Declarations::Decl *d = decls.find(toks[close - 1].text, colon);
-        ranged = (d == nullptr || kSized.count(decls.type_name(*d)) != 0) && plain_range(toks, colon + 1, close);
+        ranged = d == nullptr || kSized.count(decls.type_name(*d)) != 0;
+      } else if (ranged && is(colon + 2, "->")) {
+        /* Not through a smart pointer's operator->. */
+        const Declarations::Decl *d = decls.find(toks[colon + 1].text, colon);
+        ranged = d == nullptr || d->pointer || decls.type_name(*d).find("_ptr") == std::string::npos;
       }
       if (!counting && !ranged) return;
       const bool braced = kind(close + 1) == EDG_TOK_LBRACE;
