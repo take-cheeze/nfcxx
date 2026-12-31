@@ -398,8 +398,10 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
                                              idx >= def_run_end && elided_pc != in.pc && fused_pc != in.pc) {
       c.body << nil_stores(c, lv->second) << "\n";
     }
-    // VEC_LOOPS: iterations of a loop over Arrays of Integers run ahead, before its header (the fall-through into it)
-    if (const auto vl = vec.find(idx); vl != vec.end() && here == nullptr && idx >= lit_run_end && idx >= def_run_end && unboxed.empty()) {
+    // VEC_LOOPS: iterations of a loop over Arrays of Integers run ahead, before its header (the fall-through into it). Not
+    // where the instruction before left its work to this one's code: the registers are read here
+    if (const auto vl = vec.find(idx); vl != vec.end() && here == nullptr && idx >= lit_run_end && idx >= def_run_end && unboxed.empty() &&
+        elided_pc != in.pc && fused_pc != in.pc) {
       std::map<std::uint32_t, std::string> flags;  // (unboxed Float locals)
       for (std::uint32_t r : vl->second.reads) {
         if (const auto f = flt_local.find(r); f != flt_local.end()) flags[r] = f->second.flag;
