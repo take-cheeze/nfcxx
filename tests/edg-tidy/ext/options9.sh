@@ -49,6 +49,19 @@ mkdir -p "$TMP/options9/src/absl/strings"
 cat > "$TMP/options9/src/absl/strings/match.h" <<'XEOF'
 
 XEOF
+cat > "$TMP/options9/src/cmp.cc" <<'XEOF'
+bool f(int a, unsigned b, int c, long d, unsigned short us) {
+  bool r = a < b;
+  r |= static_cast<unsigned>(a) == b;
+  r |= (unsigned)a == b || unsigned(a) == b;
+  r |= static_cast<int>(b) == a;
+  r |= static_cast<unsigned>(a) < 5u;
+  r |= static_cast<unsigned>(a) == static_cast<unsigned>(c);
+  r |= static_cast<unsigned long>(d) > b;
+  r |= static_cast<unsigned>(us) == b || a < static_cast<unsigned>(c);
+  return r || static_cast<int>(b) == c;
+}
+XEOF
 options9_case "startswith" abseil-string-find-startswith find.cc c++17 "" "" "1" <<'XEOF'
 find.cc:10:7: warning: use absl::StartsWith instead of find() == 0
 find.cc:11:7: warning: use !absl::StartsWith instead of find() != 0
@@ -178,5 +191,54 @@ str.cc:6:7: warning: use absl::StrContains instead of find() != npos
 str.cc:8:7: warning: use !absl::StrContains instead of find() == npos
 XEOF
 options9_case "startswith c++20" abseil-string-find-startswith find.cc c++20 "" "" "" <<'XEOF'
+
+XEOF
+options9_case "sign casts" modernize-use-integer-sign-comparison cmp.cc c++20 "" "" "1" <<'XEOF'
+cmp.cc:10:15: warning: comparison between 'signed' and 'unsigned' integers
+cmp.cc:2:12: warning: comparison between 'signed' and 'unsigned' integers
+cmp.cc:3:8: warning: comparison between 'signed' and 'unsigned' integers
+cmp.cc:4:28: warning: comparison between 'signed' and 'unsigned' integers
+cmp.cc:4:8: warning: comparison between 'signed' and 'unsigned' integers
+cmp.cc:5:8: warning: comparison between 'signed' and 'unsigned' integers
+cmp.cc:8:8: warning: comparison between 'signed' and 'unsigned' integers
+--- fixed
+#include <utility>
+
+bool f(int a, unsigned b, int c, long d, unsigned short us) {
+  bool r = std::cmp_less(a , b);
+  r |= std::cmp_equal(a, b);
+  r |= std::cmp_equal(a, b) || std::cmp_equal(a, b);
+  r |= std::cmp_equal(b, a);
+  r |= static_cast<unsigned>(a) < 5u;
+  r |= static_cast<unsigned>(a) == static_cast<unsigned>(c);
+  r |= std::cmp_greater(d, b);
+  r |= static_cast<unsigned>(us) == b || a < static_cast<unsigned>(c);
+  return r || std::cmp_equal(b, c);
+}
+XEOF
+options9_case "sign Qt c++17" modernize-use-integer-sign-comparison cmp.cc c++17 "modernize-use-integer-sign-comparison.EnableQtSupport: true" "" "1" <<'XEOF'
+cmp.cc:10:15: warning: comparison between 'signed' and 'unsigned' integers
+cmp.cc:2:12: warning: comparison between 'signed' and 'unsigned' integers
+cmp.cc:3:8: warning: comparison between 'signed' and 'unsigned' integers
+cmp.cc:4:28: warning: comparison between 'signed' and 'unsigned' integers
+cmp.cc:4:8: warning: comparison between 'signed' and 'unsigned' integers
+cmp.cc:5:8: warning: comparison between 'signed' and 'unsigned' integers
+cmp.cc:8:8: warning: comparison between 'signed' and 'unsigned' integers
+--- fixed
+#include <QtCore/q20utility.h>
+
+bool f(int a, unsigned b, int c, long d, unsigned short us) {
+  bool r = q20::cmp_less(a , b);
+  r |= q20::cmp_equal(a, b);
+  r |= q20::cmp_equal(a, b) || q20::cmp_equal(a, b);
+  r |= q20::cmp_equal(b, a);
+  r |= static_cast<unsigned>(a) < 5u;
+  r |= static_cast<unsigned>(a) == static_cast<unsigned>(c);
+  r |= q20::cmp_greater(d, b);
+  r |= static_cast<unsigned>(us) == b || a < static_cast<unsigned>(c);
+  return r || q20::cmp_equal(b, c);
+}
+XEOF
+options9_case "sign no Qt c++17" modernize-use-integer-sign-comparison cmp.cc c++17 "" "" "" <<'XEOF'
 
 XEOF

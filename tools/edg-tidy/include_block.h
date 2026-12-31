@@ -213,7 +213,9 @@ struct IncludeBlock {
     for (const Line &l : every) {
       if (!is_main(l.name, google)) return {l.begin, line + "\n"};
     }
-    return {every.empty() ? first : every.back().end, line};
+    /* A file with no include gets one on its first line, set off by a blank one. */
+    if (every.empty()) return {0, line + "\n"};
+    return {every.back().end, line};
   }
 
   size_t offset_for(const std::string &name) const {

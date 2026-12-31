@@ -2250,7 +2250,8 @@ void integer_sign_comparison(const Source &s, size_t i, const Diagnostic &d, Fix
   }
   const size_t right_end = how != nullptr ? compared_end(s, op + 1) : npos;
   if (right_end == npos) return;
-  const std::string call = std::string("std::cmp_") + how + "(";
+  const bool qt = d.hint == "q20";
+  const std::string call = std::string(qt ? "q20" : "std") + "::cmp_" + how + "(";
   size_t from = 0, to = 0;
   if (cast_operand(s, i, left_end, from, to)) {
     out.push_back({s.begin(i), s.begin(from) - s.begin(i), call});
@@ -2266,7 +2267,7 @@ void integer_sign_comparison(const Source &s, size_t i, const Diagnostic &d, Fix
     out.push_back({comma, s.end(op) - comma, ","});
     out.push_back({s.end(right_end), 0, ")"});
   }
-  include(s, "<utility>", out);
+  include(s, qt ? "<QtCore/q20utility.h>" : "<utility>", out);
 }
 
 /* `[] () {` -> `[] {` */

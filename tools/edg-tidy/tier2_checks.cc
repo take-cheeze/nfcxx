@@ -581,7 +581,8 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
          d.check == "cppcoreguidelines-pro-type-static-cast-downcast" ||
          d.check == "performance-unnecessary-value-param" ||
          d.check == "bugprone-string-integer-assignment" ||
-         d.check == "modernize-use-structured-binding") && sd.entity_name) {
+         d.check == "modernize-use-structured-binding" ||
+         d.check == "modernize-use-integer-sign-comparison") && sd.entity_name) {
       d.hint = sd.entity_name;
     }
     if (d.check == "modernize-use-trailing-return-type") {

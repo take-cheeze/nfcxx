@@ -2216,11 +2216,20 @@ static void tidy_check_wave7_operation(an_expr_node_ptr expr) {
   if (ops == NULL) return;
   if ((op == eok_lt || op == eok_gt || op == eok_le || op == eok_ge || op == eok_eq || op == eok_ne) &&
       ops->next != NULL) {
-    /* std::cmp_less and the rest are C++20. */
-    if (il_header.std_version < 202002) return;
+    /* std::cmp_less and the rest are C++20; Qt has them for C++17. */
+    const a_boolean qt = il_header.std_version < 202002;
+    if (qt && (il_header.std_version < 201703 ||
+               !edg_tidy_option_bool("modernize-use-integer-sign-comparison", "EnableQtSupport", FALSE))) {
+      return;
+    }
     int sides = 0;
     for (an_expr_node_ptr o = ops; o != NULL; o = o->next) {
       an_expr_node_ptr w = tidy_as_written(o);
+      /* A written cast does not hide the signedness of what it converts. */
+      if (w != NULL && w->kind == enk_operation && w->variant.operation.kind == eok_cast && !w->compiler_generated &&
+          w->variant.operation.operands != NULL) {
+        w = tidy_as_written(w->variant.operation.operands);
+      }
       a_type_ptr t = w && w->type ? skip_typerefs(w->type) : NULL;
       a_type_ptr to = o->type ? skip_typerefs(o->type) : NULL;
       if (t == NULL || to == NULL || t->kind != tk_integer || to->kind != tk_integer || t->variant.integer.bool_type ||
@@ -2234,7 +2243,7 @@ static void tidy_check_wave7_operation(an_expr_node_ptr expr) {
     }
     if (sides == 3) {
       tidy_report(&expr->expr_range.start, "modernize-use-integer-sign-comparison",
-                  "comparison between 'signed' and 'unsigned' integers");
+                  "comparison between 'signed' and 'unsigned' integers", qt ? "q20" : NULL);
     }
   }
 }

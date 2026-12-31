@@ -886,6 +886,8 @@ const std::vector<KnownOption> &known_options() {
       {"modernize-make-shared", "IncludeStyle", "llvm"},
       {"boost-use-ranges", "IncludeStyle", "llvm"},
       {"readability-use-std-min-max", "IncludeStyle", "llvm"},
+      {"modernize-use-integer-sign-comparison", "IncludeStyle", "llvm"},
+      {"modernize-use-integer-sign-comparison", "EnableQtSupport", "false"},
       {"abseil-string-find-startswith", "StringLikeClasses", "::std::basic_string;::std::basic_string_view"},
       {"abseil-string-find-startswith", "IncludeStyle", "llvm"},
       {"abseil-string-find-startswith", "AbseilStringsMatchHeader", "absl/strings/match.h"},
