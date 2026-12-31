@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 # The frames of a graph as a model: to_model and frame_model of scripts/vision_ffmpeg.py in Ruby (without --custom).
 require_relative "graph"
+require_relative "reports"
 
 module UopGen
   module Vision
@@ -119,7 +120,7 @@ module UopGen
           text += " sync=#{frame.syncs[0].join(':')}" if videos.size > 1
           model.meta["window"] = text
         end
-        model.meta["report"] = JSON.generate(frame.reports) unless frame.reports.empty?
+        model.meta["report"] = Reports.json(frame.reports) unless frame.reports.empty?
       end
     end
   end

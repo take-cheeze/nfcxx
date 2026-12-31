@@ -193,8 +193,8 @@ module UopGen
       def together(got)
         f = got[0]
         rules = f.syncs.uniq
-        # (Python allows the states of the measuring filters of pairs here; they are not ported)
-        if got.size > 1 || f.window != Window.new || !f.view.empty? || !f.states.empty? || !f.edges.empty? || f.several || f.timed
+        kept = f.reports.sum { |r| defined?(PAIRS) && PAIRS.include?(r["kind"]) ? r["n"] : 0 } # what the measures of pairs keep
+        if got.size > 1 || f.window != Window.new || !f.view.empty? || f.states.size != kept || !f.edges.empty? || f.several || f.timed
           raise Error, "a filter over time, and several videos"
         end
         if rules.size != 1 || (!%w[longest shortest first main].include?(f.syncs[0][0]) && f.syncs.size != 1)
