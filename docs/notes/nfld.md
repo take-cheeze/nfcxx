@@ -520,9 +520,10 @@ once in three runs.
 
 ### Merging strings
 
-A megabyte of mergeable strings or more (a debug link's `.debug_str`) is merged by the compiled linker with a table of
-`scripts/nfld-codec.c` (`Linker#merge_native`, `NfldCodec.strs_new` and its three calls), CRuby's with a Hash (`merge`,
-`merge_apart`). Both put the same strings at the same places, in the same order of sections and runs.
+Mergeable strings are merged by the compiled linker with a table of `scripts/nfld-codec.c` (`Linker#merge_native`,
+`NfldCodec.strs_new` and its three calls), by several threads from a megabyte of them on (a debug link's `.debug_str`);
+CRuby's linker merges with a Hash (`merge`, `merge_apart`). Both put the same strings at the same places, in the same order
+of sections and runs.
 
 - The Hash took a String for each string of the input, and a lookup missed the cache three times (the Hash's index, its keys,
   the key's String): the lookup alone was 5% of a debug link's samples, and the new Strings' pages another share.
@@ -537,6 +538,25 @@ A megabyte of mergeable strings or more (a debug link's `.debug_str`) is merged 
   93 ms in two sets of 25 alternating runs; the merge is 2 ms to 4 ms slower for the larger words).
 - The debug link of "Speed": the merge 42 ms to 19 ms, the link 162 ms to 143 ms, processor time 391 ms to 345 ms (15
   alternating runs). With `--threads=1` the merge is 25 ms.
+- Where the stage's time was (2026-12-31, the debug link, 41 objects with 23 MB of `.debug_str` that merge to 0.57 MB: 17 ms
+  of 67): the threads' lookups 6.4 ms, the first start of the three threads 3.4 ms, this thread's first share 2.1 ms,
+  `move_symbols` 2.0 ms, and the small sections (`.debug_line_str`, `.rodata.str*`, `.comment`), which went through the
+  Hash, 2.8 ms. On one thread the lookups take 19 ms, 55 ns a string of 68 bytes on average.
+  - The small sections use the table too, on this thread alone.
+  - `move_symbols` asks `NfldCodec.syms_in` which symbols of a file can be in a merged section (not a section's own
+    symbol, and in a section that was merged): for a compiler's objects that is none, since the labels of its strings are
+    not in the symbol table. It looked at every symbol of every such file.
+  - The hash takes 16 bytes a multiplication (a 128-bit product, its halves folded), and the index of each 32 bytes is
+    written as the strings are found, not in a second walk over them: together 1 ms of the 19 on one thread. What is left
+    there is mostly the branches that depend on a string's length (where it ends, how long the hash and the comparison
+    run), which the processor cannot foresee.
+  - A thread's start is the clearing of its own state, 3.3 MB for nfld, most of it the caches of the instance variable
+    sites: the runtime now asks for that part of a new stack in large pages (`worker_state_ahead` in mrbrt.c), two faults
+    for the clearing and not 800, and the first start of three threads is 2.4 ms. Asking for the 4 KiB pages at once
+    (`MADV_POPULATE_WRITE`) gained nothing: the time is the pages' clearing and accounting, not the faults' entry.
+
+  The stage is 13 ms after these (16 to 13 in alternating runs of 21; the link 64 to 61 ms). A smaller state of a
+  thread is what would gain more: the start is still a fifth of the stage.
 
 ### What threads did not help
 
