@@ -263,6 +263,7 @@ struct Options {
   bool avx512 = false;           // -Yq: and products and signed shifts of l lanes (AVX-512 DQ and VL: vpmullq, vpsraq)
   bool zmm = false;              // -Yz: loops with 64-bit lanes have vectors of 64 bytes for them (AVX-512, -mprefer-vector-width=512)
   bool rvv = false;              // -Y on riscv64: the V extension, 16 bytes of its registers
+  bool neon = false;             // -V on arm64: Advanced SIMD, which every processor has; the vectorizer's operations are RVV's
   bool report = false;           // -R: say which loops are vectorized, and why the others are not
   bool math = false;             // -M: fmin, fmax and sqrt are the C library's functions
   bool noerrno = false;          // -Me: and nothing reads the errno that sqrt sets
@@ -409,6 +410,8 @@ constexpr Machine Mw64{X64, {Mx64.regs[0], bits(FP0, FP0 + 15) & ~bit(FP0 + 5)},
 constexpr Machine Mi32{X64, {bits(0, 7) & ~(bit(RSP) | bit(RBP)), 0}, {6, 0}, bit(RBX) | bit(RSI) | bit(RDI), 31, 31, true, 0, 4, bits(0, 3)};
 // (x16 is the moves', x17 the emitter's, x18 the platform's)
 constexpr Machine Ma64{A64, {bits(0, 15) | bits(19, 28), bits(FP0, FP0 + 30)}, {26, 31}, bits(19, 28) | bits(FP0 + 8, FP0 + 15), 16, FP0 + 31, false};
+// (with vectors: v29 and v30 are the emitter's)
+constexpr Machine Ma64v{A64, {Ma64.regs[0], bits(FP0, FP0 + 28)}, {26, 29}, Ma64.saved, 16, FP0 + 31, false};
 // (the numbers are the machine's: t4 is the moves', t6 the emitter's, s0 the frame's when sp moves)
 constexpr Machine Mr64{R64, {bits(5, 7) | bit(9) | bits(10, 27) | bit(28) | bit(30), bits(FP0, FP0 + 30)}, {24, 31},
                        bit(9) | bits(18, 27) | bits(FP0 + 8, FP0 + 9) | bits(FP0 + 18, FP0 + 27), 29, FP0 + 31, false, bits(8, 15) | bits(FP0 + 8, FP0 + 15)};

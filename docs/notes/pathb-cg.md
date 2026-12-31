@@ -537,7 +537,17 @@ On riscv64 `-V -Yd` is the V extension where the processor has it: every loop th
 before them and is the scalar loop where it is 0 (there are no other vectors to fall back to), straight code gets none, and no
 instruction of the extension is outside the tested loops. mrbbc's runtime sets the flag from the kernel's `AT_HWCAP` (`MRBBC_NO_RVV`
 leaves it 0). `tests/pathb-cg/cross.sh rv64` runs random loops with the flag 0 on a processor without the extension and with 1 on
-registers of 128 and 256 bits. On x86-64 it is ELF only; on the other targets `-Yd` is nothing, and with `-Y` too. `scripts/mrbbc-codegen` passes `-V -Yd`. `tests/pathb-cg/run.sh`
+registers of 128 and 256 bits. On x86-64 it is ELF only; on the other targets `-Yd` is nothing, and with `-Y` too.
+
+**arm64 (`-t arm64 -V`).** Advanced SIMD is part of every arm64 processor, so there `-V` alone vectorizes and nothing is tested
+when the program runs. The vectorizer writes the operations it has for RVV (16 bytes of a register, `VMovx`, `VNarrow`, `VTurn`,
+`VSlide`, `VMinmax`), and `a64-emit.cpp` has an instruction or two for each; a vector with fewer lanes is the low bytes of the
+register, loaded and stored as `h`, `s` or `d`. A function with vectors keeps v29 and v30 for the emitter (`Ma64v`). What Advanced
+SIMD has no instruction for is refused in `plan`: a load or store of each second element or under a mask (RVV's `vlse` and masked
+`vle`), and a product of 64-bit lanes. Straight code (`slp.cpp`) gets no vectors on arm64, and Mach-O gets none at all (not run
+by a test). `tools/qbe-as` has the encodings (`tests/qbe-as/cases-arm64/simd.s`), so `--obj` works. `tests/pathb-cg/cross.sh arm64`
+runs the random loops: of 320 in each kind, 298 of the plain and 301 of the exact ones are vectorized (the same as with RVV), 137
+of the mixed ones (RVV: 191). `scripts/mrbbc-codegen` passes `-V -Yd`. `tests/pathb-cg/run.sh`
 runs random loops with the flag 1 and 0.
 
 On riscv64 `-V -Y` (`--vectorize --avx2`) is the V extension, RVV 1.0; `-V` alone does nothing there. The vectorizers are the same, with vectors of 16 bytes

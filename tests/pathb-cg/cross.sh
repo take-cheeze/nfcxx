@@ -84,7 +84,9 @@ if [ "$arch" = rv64 ]; then
   elif grep -q '^isa.*rv64[a-z]*v' /proc/cpuinfo; then vector="env;"
   else echo "skipped: loops of vectors (needs the V extension)"; fi
 fi
-export arch repo work cg cc cxx run vector
+# arm64 (Linux) with -V: Advanced SIMD, which every processor has
+[ "$arch" != arm64 ] || vector="${run:-env};"
+export arch cpu repo work cg cc cxx run vector
 
 part() { # the text of a test between "# >>> NAME" and "# <<<"
   sed -n "/^# >>> $1/,/^# <<</p" "$2" | sed -e '1d;$d' -e 's/^# //' -e 's/#$//'
@@ -102,9 +104,12 @@ ssa() { # FILE [OPTIONS]
 loops() {
   local p=$work/l$1 opt="-V -Y" kind= least=15 n r
   case $(($1 % 4)) in 0) opt="-V -Y -F" ;; 1) kind=exact ;; 2) kind=mixed least=10 ;; 3) kind=straight ;; esac
-  ruby tests/pathb-cg/loops.rb "$1" 40 $kind > "$p.il" && reference "$p" "$arch" && $cg $opt -o "$p.x.s" "$p.il" || { echo "FAIL seed $1"; return; }
-  if [ -n "$as" ]; then "$as" --arch=riscv64 -o "$p.o" "$p.x.s"; else $cc -c -o "$p.o" "$p.x.s"; fi && $cc -o "$p.x" "$p.o" || { echo "FAIL seed $1: the assembler"; return; }
-  n=$(grep -c '	vse\|	vsse\|	vslidedown' "$p.x.s")
+  # (arm64: no loads and stores of each second element or under a mask, and no vectors in straight code; what is counted
+  # is the loops of the 40 that -R says are vectorized, as scalar floats are stored from the same registers)
+  [ "$arch" != arm64 ] || { opt="$opt -R"; case $kind in mixed) least=8 ;; straight) least=0 ;; *) least=24 ;; esac; }
+  ruby tests/pathb-cg/loops.rb "$1" 40 $kind > "$p.il" && reference "$p" "$arch" && $cg $opt -o "$p.x.s" "$p.il" 2> "$p.report" || { echo "FAIL seed $1"; return; }
+  if [ -n "$as" ]; then "$as" --arch=${cpu/aarch64/arm64} -o "$p.o" "$p.x.s"; else $cc -c -o "$p.o" "$p.x.s"; fi && $cc -o "$p.x" "$p.o" || { echo "FAIL seed $1: the assembler"; return; }
+  if [ "$arch" = arm64 ]; then n=$(grep -c 'loop vectorized' "$p.report"); else n=$(grep -c '	vse\|	vsse\|	vslidedown' "$p.x.s"); fi
   while read -r -d ';' r; do
     timeout 60 $r "$p.x" > "$p.xo" 2> /dev/null < /dev/null; echo "status $?" >> "$p.xo"
     if ! cmp -s "$p.ro" "$p.xo"; then echo "FAIL seed $1: $r"; diff "$p.ro" "$p.xo" | head -6; return; fi
@@ -189,10 +194,12 @@ if [ -n "$vector" ]; then
   seq "$from" $((from + n / 5 - 1)) | xargs -P "$jobs" -I{} bash -c 'loops "$1" > "$work/loops.$1" 2>&1' _ {}
   cat "$work"/loops.* > "$work/loops"; result "random loops" "$work/loops"
   # (qemu's rv64 without v: an instruction of the extension outside the test is an illegal one there; on a real machine, the machine)
+  if [ "$arch" = rv64 ]; then
   plain=${run:+$run -cpu rv64,v=false}; export plain
   echo 'int __pathb_rvv = 1;' > "$work/rvv1.c" && $cc -c -o "$work/rvv1.o" "$work/rvv1.c"
   seq "$from" $((from + n / 5 - 1)) | xargs -P "$jobs" -I{} bash -c 'dloops "$1" > "$work/dloops.$1" 2>&1' _ {}
   cat "$work"/dloops.* > "$work/dloops"; result "random loops with -Yd" "$work/dloops"
+  fi
 fi
 seq "$from" $((from + n - 1)) | xargs -P "$jobs" -I{} bash -c 'fuzz "$1" > "$work/fuzz.$1" 2>&1' _ {}
 cat "$work"/fuzz.* > "$work/fuzz"; result "random functions" "$work/fuzz"

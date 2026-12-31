@@ -5263,6 +5263,7 @@ void optimize(Module &m, Fn &f) {
   }
   Options sopt = opt;
   if (opt.dispatch && opt.arch == R64) sopt.vec = false;   // (riscv64 -Yd: straight code has no test of the flag before it)
+  if (opt.neon) sopt.vec = false;   // (arm64: the loops only)
   if (straight(f, sopt)) {
     repair(f);
     place(f);

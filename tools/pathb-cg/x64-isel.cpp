@@ -957,6 +957,7 @@ MFn select(Module &m, Fn &f, Pool &pool) {
   s->run();
   if (m.opt.arch == X64 && !m.opt.ia32 && !m.opt.nofp) coalesce_imm_stores(s->mf, pool);
   if (s->mf.mc->arch == R64 && std::find(s->mf.cls.begin(), s->mf.cls.end(), X) != s->mf.cls.end()) s->mf.mc = &Mr64v, s->mf.vector = true;
+  if (s->mf.mc->arch == A64 && std::find(s->mf.cls.begin(), s->mf.cls.end(), X) != s->mf.cls.end()) s->mf.mc = &Ma64v;
   if (s->mf.mc->arch == CK && s->mf.dynamic) s->mf.mc = &Mcskyfp;
   if (s->mf.mc->arch == MP && s->mf.dynamic) s->mf.mc = &Mmipsfp;
   s->mf.locals = s->mf.objs.size();

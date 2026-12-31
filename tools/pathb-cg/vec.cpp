@@ -47,7 +47,9 @@ struct Vectorizer {
   Fn &f;
   Options opt;         // (a copy: -Yd tries a loop with AVX2 and then without)
   bool gate = false;   // -Yd: the loop being made has vectors of 32 bytes, behind a test of __pathb_avx2
-  explicit Vectorizer(Fn &fn, const Options &o) : f(fn), opt(o) {}
+  explicit Vectorizer(Fn &fn, const Options &o) : f(fn), opt(o) {
+    if (opt.neon) opt.avx = opt.rvv = true;   // (the operations are RVV's; what Advanced SIMD has none for is refused, see plan)
+  }
 
   enum Kind : uint8_t { Out, Lin, Lane, Mask, Red };   // outside of the loop; steps by coef; an element; a comparison's; a reduction
   struct Info {
@@ -1230,6 +1232,15 @@ struct Vectorizer {
       for (const Acc &b : acc) known = known || (!b.g && samelane(a, b));
       if (known && !a.store) a.g = -1;   // (a load like others)
       else if (!avx || (a.size != 4 && a.size != 8) || strided(a)) return no(a.store ? "a store under a condition (4 and 8 bytes: with -mavx2)" : "a load under a condition (4 and 8 bytes: with -mavx2)");
+    }
+    if (opt.neon) {
+      // Advanced SIMD has no load or store of each second element or under a mask, and no product of 64-bit lanes
+      for (const Acc &a : acc) {
+        if (strided(a)) return no("an address that goes on by more than an element");
+        if (a.g > 0) return no(a.store ? "a store under a condition" : "a load under a condition");
+      }
+      for (const Item &t : items)
+        if (t.i.op == Mul && t.i.cls == L && t.i.to > 0 && info[t.i.to].k == Lane) return no("a product of 64-bit integers", t.i.loc);
     }
     if (!gatherable()) return false;
     if (!group()) return false;

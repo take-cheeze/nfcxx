@@ -78,6 +78,7 @@ void usage(FILE *f) {
         "  -Y           with -V: vectors of 32 bytes (AVX2)\n"
         "  -Yd          with -V: those only where __pathb_avx2 is not 0 when the loop is entered (x86-64 ELF);\n"
         "               riscv64: the V extension's, where __pathb_rvv is not 0\n"
+        "               (arm64 Linux: -V is Advanced SIMD, which needs no test)\n"
         "  -Yz          with -V: and of 64 bytes for 64-bit lanes (AVX-512 DQ and VL)\n"
         "  -R           with -V: say which loops are vectorized, and why the others are not\n"
         "  -M           fmin, fmax and sqrt are the C library's; -Me: and nothing reads errno\n"
@@ -324,7 +325,8 @@ int main(int argc, char **argv) {
   m.opt.avx512 = m.opt.avx && m.opt.avx512 && m.opt.arch == X64;
   m.opt.zmm = m.opt.zmm && m.opt.avx512;
   m.opt.rvv = m.opt.avx && m.opt.arch == R64;
-  if (m.opt.arch != X64) m.opt.vec = m.opt.vec && (m.opt.rvv || m.opt.dispatch), m.opt.abs = false;   // (riscv64 -Yd: the loops only, each behind its test)
+  m.opt.neon = m.opt.vec && m.opt.arch == A64 && !m.opt.apple;   // (Linux: what the tests run)
+  if (m.opt.arch != X64) m.opt.vec = m.opt.vec && (m.opt.rvv || m.opt.dispatch || m.opt.neon), m.opt.abs = false;   // (riscv64 -Yd: the loops only, each behind its test)
   if (m.opt.apple || m.opt.win) m.opt.guard = 0, m.opt.pic = false;   // (as QBE: no guard; what is elsewhere says so itself)
   if (m.opt.csky || m.opt.mips || m.opt.rv32) m.opt.guard = 0, m.opt.pic = m.opt.assoc = false, m.opt.nosib = true, m.opt.nofp = false;   // (as QBE's)
   if (m.opt.ia32) m.opt.guard = 0, m.opt.pic = m.opt.vec = m.opt.unwind = false, m.opt.nofp = m.opt.abs = true;   // (as QBE's code)
