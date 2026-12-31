@@ -1064,7 +1064,7 @@ done
 
 # VEC_LOOPS: a counted loop over Arrays that only computes on small integers, reads and stores at its counter has, before its
 # header, chunks that compute with no test (the "va" loop) and then store (the "vb" loop); a reduction alone has no second
-# loop, and a copy no first. Not a loop that reads another Array after a store (the two may be one), indexes off its counter,
+# loop, and a copy no first. Not a loop that reads another Array after a store (the two may be one), indexes by more than its counter and a constant, reads below a store of the same register (what an earlier iteration stored),
 # compares in its body, calls, writes its bound or uses a reduction's value; not with --no-vec-loops, and not where an Array
 # is not indexed in place (a value wider or narrower than a pointer) or the stores are counted. & | ^ and size are sends:
 # not in a module of the open world (--module, which lowers f twice). vec_loops*.rb run such loops on Arrays that break what
@@ -1100,7 +1100,14 @@ done << 'VEC'
 2|2|--module=100,100|    c[i] = a[i] + b[i]
 0|0|--module=100,100|    c[i] = a[i] & b[i]
 0|0||    c[i] = a[i] + 1\n    s += b[i]
-0|0||    c[i] = a[i + 1]
+0|1||    c[i] = a[i + 1]
+1|1||    c[i] = a[i - 1] + a[i + 1]
+0|1||    a[i] = a[i + 1]
+1|1||    c[i + 1] = a[i] * 2
+0|0||    a[i] = a[i - 1] + 1
+0|0||    a[i + 1] = a[i]
+0|0||    c[i] = a[n - i]
+0|0||    c[i] = a[i * 2]
 0|0||    s += a[i] if a[i] < b[i]
 0|0||    s += a[i].abs
 0|0||    s += a[i]\n    n -= 1
@@ -1113,7 +1120,9 @@ done << 'VEC'
 0|0|--module=100,100|    s += a.getbyte(i)
 0|0||    c.setbyte(i, 1)\n    s += a.getbyte(i)
 0|0||    s += a.getbyte(i) + a[i]
-0|0||    s += a.getbyte(i + 1)
+1|0||    s += a.getbyte(i + 1)
+0|1||    c.setbyte(i, a.getbyte(i + 2) + 1)
+0|0||    a.setbyte(i, a.getbyte(i - 1))
 VEC
 
 # ARY_INCLUDE further away: the argument is an instance variable, a constant, a literal, a sum of Strings, or a call with a block.

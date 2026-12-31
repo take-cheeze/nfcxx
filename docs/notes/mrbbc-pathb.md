@@ -3892,16 +3892,29 @@ which the vectorizer does not do.
 the same String on both sides, values that are no small integers at the chunks' edges, an Array or `nil` in the
 String's place, a String that grows.
 
+**An index off the counter** (`a[i + 1]`, `a[i - 1]`, `s.getbyte(i + 2)`; a constant of at most 1024 either way). The
+guard counts the iterations for which every index of an Array is inside it (`len - i - hi`, and none where `i + lo` is
+below 0, which would count from the end), so the sums that make the indexes are not tested. What matters is a read below
+a store of one object: `a[i] = a[i - 1] + 1` reads what the iteration before stored, and the first loop of a chunk, which
+tests before anything is stored, would test other values than the second stores. With one register such a loop is not
+taken; with two (`b[i] = a[i - 1] + 1`) the guard tests that they hold two objects. A read above a store
+(`a[i] = a[i + 1]`) or at it (`a[i] = a[i] * 3`, which the vectorizer takes as well) reads what no iteration of the
+chunk has stored yet, in both loops. `vec_loops_off.rb` runs these, with one Array in both registers, items that are
+no small integers at the offsets, indexes past the end and below 0, and stores that grow the Array.
+A stencil `c[i] = a[i - 1] + a[i] * 2 + a[i + 1]` over 4,094 items, 50,000 times: 2.48 s with the loop's own code, 0.20 s
+with the chunks and `-V -Yd`, 0.36 s where the processor has no AVX2.
+
 Not done:
 
 - Float items (a flat buffer of doubles, in place of the word 8 and `fd`), shifts, `%`, comparisons and a condition in
   the body, `min` and `max`.
 - Bytes and words in one vector (a byte widened to 64 bits), `getbyte` after a `setbyte` of the same String, and the
   other readers of bytes (`unpack1` of a word, `byteslice`).
-- An index off the counter (`a[i + 1]`, `a[i - 1]`), a step other than 1, a loop that counts down.
-- `each`, `each_with_index`, `times`, `map` and the other block forms, and `until`.
-- The vectors for the same Array on both sides (the indexes are equal, so no overlap
-  can hurt).
+- A step other than 1, a loop that counts down, an index that is more than the counter and a constant (`a[n - i]`,
+  `a[i * 2]`), and a loop that starts where an index is below 0 (`a[i - 1]` from `i = 0`: the chunks are tried once,
+  where the loop is entered).
+- `each`, `each_with_index`, `times`, `map` and the other block forms, and `until`: the block is a function of its own
+  that the caller's loop calls (`mrbbc_it_begin`), so its body would have to be read as the loop's.
 
 #### Float block results and Float readers
 
