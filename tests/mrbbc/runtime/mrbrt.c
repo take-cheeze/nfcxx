@@ -6179,7 +6179,11 @@ static const MDef *super_def_cached(const MV *self, MClass *owner, int kind, con
   SuperCache *e;
   size_t n;
   if (tag == MRBBC_CLS) cls = cls_of(self);
-  else if (tag == MRBBC_OBJ) cls = obj_sdefs(obj_of(self)) == NULL && obj_ext(obj_of(self)) == NULL ? obj_of(self)->cls : NULL;
+  /* (an object that extends modules and has no methods of its own: by the class of its extensions, which is this
+   * object's, or a clone's of its class, until the next extend, and that bumps the epoch. A logger, its formatter and a
+   * view of the Discourse world are such objects, and each super in their modules listed a hundred ancestors) */
+  else if (tag == MRBBC_OBJ)
+    cls = obj_sdefs(obj_of(self)) != NULL ? NULL : obj_ext(obj_of(self)) != NULL ? obj_ext(obj_of(self)) : obj_of(self)->cls;
   else if (tag == MRBBC_STR || tag == MRBBC_ARY || tag == MRBBC_HASH) cls = class_of_value(self);
   if (cls == NULL || name == NULL) return super_def(self, owner, kind, name, buf);
   e = &super_cache[lookup_slot((const char *)cls + (tag == MRBBC_CLS), (const char *)owner + name_start(name) * 16, 2048)];
