@@ -20,7 +20,10 @@
 #include <signal.h>
 #include <sys/file.h>
 #include <sys/mman.h>
+#include <sys/random.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <unistd.h>
 #include <algorithm>
 #include <atomic>
@@ -257,6 +260,7 @@ struct sigaction g_old_fault;
 // The runtime's own allocations while it talks to the DSP are not mirrors (a program of lib/stdpar gives its `new` to
 // nfcxx_cpu_mirror_alloc, the runtime's too): a request for one in the middle of another would mix the two.
 thread_local int g_talking = 0;
+std::atomic<size_t> g_mirrored{0};   // bytes of host memory that the DSP has a copy of
 struct Talking {
   Talking() { g_talking++; }
   ~Talking() { g_talking--; }
@@ -277,8 +281,10 @@ struct Remote {
   // host's pages without access, and the host's first read after it brings the DSP's bytes back, its first write marks it.
   // state: 0 the host's is newer (read and write), 3 the same but looked through (read), 1 both the same (read), 2 the DSP's is
   // newer (no access). Looked through: its words that are addresses are known, of other such memory (refs) and of host memory
-  // that the DSP has no copy of (foreign, the first one).
-  struct Mirror { uint32_t raw; size_t n; int state; uintptr_t foreign; std::vector<uintptr_t> refs; };
+  // that the DSP has no copy of (foreign, the first one), at every multiple of `step` bytes. Wide: a kernel that stores
+  // addresses may have written it since, so it may lead to any other such memory.
+  struct Mirror { uint32_t raw; size_t n; int state; uintptr_t foreign; std::vector<uintptr_t> refs; unsigned step; bool wide; };
+  unsigned scan_step = 8;   // the smallest step that a launched kernel asked for
   std::map<uintptr_t, Mirror> mirrors;
   bool dead = false;                                 // no worker: said once
   size_t used = 0;
@@ -680,7 +686,7 @@ struct Remote {
       put(q, l->smem);
       put(q, static_cast<uint32_t>(l->args.size()));
       q.append(reinterpret_cast<const char *>(l->args.data()), l->args.size());
-      cmds.push_back({NFC_OP_LAUNCH, q, 16});
+      cmds.push_back({NFC_OP_LAUNCH, q, 32});
     }
     const size_t reads = cmds.size();
     std::vector<Pin *> watched;
@@ -706,6 +712,17 @@ struct Remote {
         h.second += static_cast<uint64_t>(l.grid.x) * l.grid.y * l.grid.z;
       }
       if (g_trace > 1) std::fprintf(stderr, "nfcxx-cpu: %s %.3f ms on the DSP%s\n", ls[i - first]->kernel->name.c_str(), static_cast<double>(us) / 1e3, out[i].status ? " FAILED" : "");
+      // what its threads printed: the DSP keeps the last NFC_PRINT_BYTES in a ring
+      if (out[i].body.size() >= 28 && get(out[i].body, 20) != get(out[i].body, 16)) {
+        const uint32_t end = get(out[i].body, 20), ring = get(out[i].body, 24);
+        const uint32_t n = std::min<uint32_t>(end - get(out[i].body, 16), NFC_PRINT_BYTES), at = (end - n) % NFC_PRINT_BYTES;
+        const uint32_t head = std::min(n, NFC_PRINT_BYTES - at);
+        std::string text(n, 0);
+        if (read(&text[0], ring + at, head) == cudaSuccess && (n == head || read(&text[head], ring, n - head) == cudaSuccess)) {
+          std::fwrite(text.data(), 1, n, stdout);
+          std::fflush(stdout);
+        }
+      }
     }
     for (size_t i = reads; i < out.size(); i++) {
       Pin &p = *watched[i - reads];
@@ -760,8 +777,9 @@ struct Remote {
       one(NFC_OP_FREE, f, 0);
     }
     if (m == MAP_FAILED) return nullptr;
-    mirrors[at] = Mirror{raw, n, 0, 0, {}};
+    mirrors[at] = Mirror{raw, n, 0, 0, {}, 8, false};
     used += n;
+    g_mirrored += n;
     return m;
   }
   bool mirror_free(void *p) {
@@ -769,6 +787,7 @@ struct Remote {
     if (it == mirrors.end()) return false;
     munmap(p, it->second.n);
     used -= it->second.n;
+    g_mirrored -= it->second.n;
     std::string q;
     put(q, it->second.raw);
     mirrors.erase(it);
@@ -795,6 +814,18 @@ struct Remote {
     }
     return true;
   }
+  // Before a system call reads (or with `write` fills) n bytes at a: the kernel does not come to the handler of faults as the
+  // program's own reads and writes do, so what they would have done to such memory in that range is done here.
+  void touch(uintptr_t a, size_t n, bool write) {
+    if (n == 0 || mirrors.empty()) return;
+    auto it = mirrors.upper_bound(a);
+    if (it != mirrors.begin()) --it;
+    for (; it != mirrors.end() && it->first < a + n; ++it) {
+      if (it->first + it->second.n <= a) continue;
+      if (it->second.state == 2) mirror_fault(it->first);            // the DSP's bytes
+      if (write && it->second.state != 0) mirror_fault(it->first);   // the host's are the newer ones from here on
+    }
+  }
   // The ranges of this process's memory (/proc/self/maps), in order: for the words of copied memory that may be addresses.
   static std::vector<std::pair<uintptr_t, uintptr_t>> host_ranges() {
     std::vector<std::pair<uintptr_t, uintptr_t>> r;
@@ -814,11 +845,14 @@ struct Remote {
   void look_through(uintptr_t base, Mirror &m, std::vector<std::pair<uintptr_t, uintptr_t>> &ranges) {
     m.foreign = 0;
     m.refs.clear();
+    m.step = scan_step;
+    m.wide = false;
     const uintptr_t lowest = mirrors.begin()->first, highest = mirrors.rbegin()->first + mirrors.rbegin()->second.n;
     uintptr_t last_ref = 0;
-    const uint64_t *w = reinterpret_cast<const uint64_t *>(base);
-    for (size_t i = 0, n = m.n / 8; i < n; i++) {
-      const uint64_t v = w[i];
+    const char *w = reinterpret_cast<const char *>(base);
+    for (size_t i = 0, n = m.n - 8, step = scan_step; i <= n; i += step) {
+      uint64_t v;
+      std::memcpy(&v, w + i, 8);
       if (v < (1ull << 32)) {
         if (v < lowest || v > highest) continue;
         uintptr_t at = 0;
@@ -835,7 +869,16 @@ struct Remote {
   }
   // A launch whose argument (a loop body) is `size` bytes at f, with what may be a pointer at the offsets `words`: 1 when one
   // of them is to host memory that the DSP has no copy of, or leads to such memory through the words of copied memory.
-  int mirror_launch(Launch &l, const void *f, size_t size, const unsigned *words, size_t count) {
+  // `flags` are what the build read from the kernel's code: in the low byte the step of the addresses that it reads from
+  // copied memory (8, or less for packed structs; 0: it makes addresses from numbers, so nothing is known and the loop is
+  // the host's), and 0x100 when it stores addresses.
+  int mirror_launch(Launch &l, const void *f, size_t size, const unsigned *words, size_t count, unsigned flags) {
+    const unsigned step = flags & 0xff;
+    if (step == 0) {
+      if (g_trace > 1) std::fprintf(stderr, "nfcxx-cpu: %s: it makes an address from a number, which may be one of host memory that the DSP has no copy of\n", l.kernel->name.c_str());
+      return 1;
+    }
+    if (step < scan_step) scan_step = step;
     std::vector<uintptr_t> reach;
     for (size_t i = 0; i < count; i++) {
       const size_t o = words[i];
@@ -856,13 +899,22 @@ struct Remote {
     std::vector<std::pair<uintptr_t, uintptr_t>> ranges;
     for (auto &mm : mirrors) {
       Mirror &m = mm.second;
-      if (m.state != 0) continue;
+      if (m.state != 0) {
+        // looked through with a larger step, or written by a kernel since: again, where the host has the bytes. Without them
+        // (the DSP's copy is newer) a larger step needs them back; what a kernel wrote is covered below.
+        if (m.step > scan_step && m.state == 2) mirror_fault(mm.first);
+        if (m.state != 2 && (m.wide || m.step > scan_step)) look_through(mm.first, m, ranges);
+        continue;
+      }
       look_through(mm.first, m, ranges);
       mprotect(reinterpret_cast<void *>(mm.first), m.n, PROT_READ);   // (a write from here on makes it 0 again)
       m.state = 3;
     }
     for (size_t i = 0; i < reach.size(); i++) {   // what the body's pointers lead to
       const Mirror &m = mirrors.at(reach[i]);
+      if (m.wide)   // a kernel may have stored the address of any other one in it
+        for (auto &mm : mirrors)
+          if (std::find(reach.begin(), reach.end(), mm.first) == reach.end()) reach.push_back(mm.first);
       if (m.foreign) {
         if (g_trace > 1) std::fprintf(stderr, "nfcxx-cpu: %s: host memory at %p, which the DSP has a copy of, has the address %p of host memory that it has no copy of\n", l.kernel->name.c_str(), reinterpret_cast<void *>(reach[i]), reinterpret_cast<void *>(m.foreign));
         return 1;
@@ -882,6 +934,8 @@ struct Remote {
       mprotect(reinterpret_cast<void *>(mm.first), mm.second.n, PROT_NONE);
       mm.second.state = 2;
     }
+    if (flags & 0x100)
+      for (uintptr_t r : reach) mirrors.at(r).wide = true;
     return e;
   }
 };
@@ -1267,7 +1321,7 @@ int nfcxx_cpu_mirror_free(void *p) {
   Talking t;
   return g_remote && g_remote->mirror_free(p);
 }
-int nfcxx_cpu_mirror_launch(const void *kernel, unsigned blocks, void *f, size_t size, size_t n, const unsigned *words, size_t count) {
+int nfcxx_cpu_mirror_launch2(const void *kernel, unsigned blocks, void *f, size_t size, size_t n, const unsigned *words, size_t count, unsigned flags) {
   Launch l;
   {
     Lock g(g_lock);
@@ -1275,6 +1329,11 @@ int nfcxx_cpu_mirror_launch(const void *kernel, unsigned blocks, void *f, size_t
     Talking t;
     l.kernel = kernel_of(kernel);
     if (!l.kernel) return cudaErrorInvalidDeviceFunction;
+    if (flags & 0x200) {
+      // (a function of the host is not one of the module's: it has no thread argument, and a DSP has none of the host's code)
+      if (g_trace > 1) std::fprintf(stderr, "nfcxx-cpu: %s: it calls through a pointer, which may lead to a function of the host\n", l.kernel->name.c_str());
+      return 1;
+    }
     if (l.kernel->lib->remote) {
       if (g_remote->dead) return 1;
       if (g_remote->connect() != cudaSuccess) { g_remote->dead = true; return 1; }
@@ -1284,9 +1343,13 @@ int nfcxx_cpu_mirror_launch(const void *kernel, unsigned blocks, void *f, size_t
     l.block = dim3{1, 1, 1};
     void *args[2] = {f, &n};
     pack(l, args);
-    if (g_remote) return g_remote->mirror_launch(l, f, size, words, count);
+    if (g_remote) return g_remote->mirror_launch(l, f, size, words, count, flags);
   }
   return ctx()->launch(l);
+}
+// (a program built before the flags: addresses at multiples of 8 bytes, and a kernel that may store them)
+int nfcxx_cpu_mirror_launch(const void *kernel, unsigned blocks, void *f, size_t size, size_t n, const unsigned *words, size_t count) {
+  return nfcxx_cpu_mirror_launch2(kernel, blocks, f, size, n, words, count, 8 | 0x100);
 }
 cudaError_t cudaLaunchCooperativeKernel(const void *, dim3, dim3, void **, size_t, cudaStream_t) { return fail(cudaErrorNotSupported); }
 
@@ -1341,5 +1404,59 @@ cudaError_t cudaGraphLaunch(cudaGraphExec_t exec, cudaStream_t) {
   return cudaSuccess;
 }
 cudaError_t cudaGraphExecDestroy(cudaGraphExec_t exec) { delete exec; return cudaSuccess; }
+
+
+// The C library's calls that hand memory to the kernel, in front of the library's own (this runtime is linked before it): a
+// system call on host memory that a DSP has a copy of fails with EFAULT where the program's own read or write would have
+// brought the bytes back, or made the host's the newer ones. With no such memory they only pass on.
+static void mirror_touch(const void *p, size_t n, bool write) {
+  if (g_mirrored.load(std::memory_order_relaxed) == 0 || g_talking || !p) return;
+  Lock g(g_lock);
+  Talking t;
+  if (g_remote && !g_ended) g_remote->touch(reinterpret_cast<uintptr_t>(p), n, write);
+}
+static void mirror_touch_all(const struct iovec *v, int count, bool write) {
+  if (g_mirrored.load(std::memory_order_relaxed) == 0 || g_talking || !v) return;
+  for (int i = 0; i < count; i++) mirror_touch(v[i].iov_base, v[i].iov_len, write);
+}
+#define NFC_NEXT(name) \
+  static decltype(&name) next = reinterpret_cast<decltype(&name)>(dlsym(RTLD_NEXT, #name))
+ssize_t read(int fd, void *p, size_t n) { NFC_NEXT(read); mirror_touch(p, n, true); return next(fd, p, n); }
+ssize_t write(int fd, const void *p, size_t n) { NFC_NEXT(write); mirror_touch(p, n, false); return next(fd, p, n); }
+ssize_t pread(int fd, void *p, size_t n, off_t at) { NFC_NEXT(pread); mirror_touch(p, n, true); return next(fd, p, n, at); }
+ssize_t pwrite(int fd, const void *p, size_t n, off_t at) { NFC_NEXT(pwrite); mirror_touch(p, n, false); return next(fd, p, n, at); }
+ssize_t pread64(int fd, void *p, size_t n, off64_t at) { NFC_NEXT(pread64); mirror_touch(p, n, true); return next(fd, p, n, at); }
+ssize_t pwrite64(int fd, const void *p, size_t n, off64_t at) { NFC_NEXT(pwrite64); mirror_touch(p, n, false); return next(fd, p, n, at); }
+ssize_t readv(int fd, const struct iovec *v, int count) { NFC_NEXT(readv); mirror_touch_all(v, count, true); return next(fd, v, count); }
+ssize_t writev(int fd, const struct iovec *v, int count) { NFC_NEXT(writev); mirror_touch_all(v, count, false); return next(fd, v, count); }
+ssize_t recv(int fd, void *p, size_t n, int flags) { NFC_NEXT(recv); mirror_touch(p, n, true); return next(fd, p, n, flags); }
+ssize_t send(int fd, const void *p, size_t n, int flags) { NFC_NEXT(send); mirror_touch(p, n, false); return next(fd, p, n, flags); }
+size_t fread(void *p, size_t size, size_t count, FILE *f) { NFC_NEXT(fread); mirror_touch(p, size * count, true); return next(p, size, count, f); }
+size_t fwrite(const void *p, size_t size, size_t count, FILE *f) { NFC_NEXT(fwrite); mirror_touch(p, size * count, false); return next(p, size, count, f); }
+size_t fread_unlocked(void *p, size_t size, size_t count, FILE *f) { NFC_NEXT(fread_unlocked); mirror_touch(p, size * count, true); return next(p, size, count, f); }
+size_t fwrite_unlocked(const void *p, size_t size, size_t count, FILE *f) { NFC_NEXT(fwrite_unlocked); mirror_touch(p, size * count, false); return next(p, size, count, f); }
+ssize_t preadv(int fd, const struct iovec *v, int count, off_t at) { NFC_NEXT(preadv); mirror_touch_all(v, count, true); return next(fd, v, count, at); }
+ssize_t pwritev(int fd, const struct iovec *v, int count, off_t at) { NFC_NEXT(pwritev); mirror_touch_all(v, count, false); return next(fd, v, count, at); }
+ssize_t preadv64(int fd, const struct iovec *v, int count, off64_t at) { NFC_NEXT(preadv64); mirror_touch_all(v, count, true); return next(fd, v, count, at); }
+ssize_t pwritev64(int fd, const struct iovec *v, int count, off64_t at) { NFC_NEXT(pwritev64); mirror_touch_all(v, count, false); return next(fd, v, count, at); }
+ssize_t recvfrom(int fd, void *p, size_t n, int flags, struct sockaddr *from, socklen_t *len) {
+  NFC_NEXT(recvfrom); mirror_touch(p, n, true); return next(fd, p, n, flags, from, len);
+}
+ssize_t sendto(int fd, const void *p, size_t n, int flags, const struct sockaddr *to, socklen_t len) {
+  NFC_NEXT(sendto); mirror_touch(p, n, false); return next(fd, p, n, flags, to, len);
+}
+ssize_t recvmsg(int fd, struct msghdr *m, int flags) { NFC_NEXT(recvmsg); if (m) mirror_touch_all(m->msg_iov, static_cast<int>(m->msg_iovlen), true); return next(fd, m, flags); }
+ssize_t sendmsg(int fd, const struct msghdr *m, int flags) { NFC_NEXT(sendmsg); if (m) mirror_touch_all(m->msg_iov, static_cast<int>(m->msg_iovlen), false); return next(fd, m, flags); }
+ssize_t getrandom(void *p, size_t n, unsigned flags) { NFC_NEXT(getrandom); mirror_touch(p, n, true); return next(p, n, flags); }
+#undef NFC_NEXT
+// (what a program built with _FORTIFY_SOURCE calls for the ones that fill memory)
+ssize_t __read_chk(int fd, void *p, size_t n, size_t room) { if (n > room) std::abort(); return read(fd, p, n); }
+ssize_t __pread_chk(int fd, void *p, size_t n, off_t at, size_t room) { if (n > room) std::abort(); return pread(fd, p, n, at); }
+ssize_t __pread64_chk(int fd, void *p, size_t n, off64_t at, size_t room) { if (n > room) std::abort(); return pread64(fd, p, n, at); }
+ssize_t __recv_chk(int fd, void *p, size_t n, size_t room, int flags) { if (n > room) std::abort(); return recv(fd, p, n, flags); }
+size_t __fread_chk(void *p, size_t room, size_t size, size_t count, FILE *f) {
+  if (size != 0 && count > room / size) std::abort();
+  return fread(p, size, count, f);
+}
 
 }  // extern "C"
