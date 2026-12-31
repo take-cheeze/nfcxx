@@ -1503,8 +1503,10 @@ jobs:
         run: |
           # pathb-c-emit first: its build (re)builds build/mrbbc/mrbbc_lower when the restored one is older than the checkout's
           # sources, which would leave a pathb-qbe-emit checked before it stale; checked after, it is refreshed (or rebuilt)
+          # libuv's development files: the emitters' build links them, and so do suites of these legs (mrbrt_uv.c), which had
+          # them only because the C emitter was built in every run
+          sudo apt-get install -y -qq libuv1-dev pkg-config
           ruby scripts/setup-mrbbc-scripts.rb --script=pathb-c-emit --script=pathb-qbe-emit --check || {
-            sudo apt-get install -y -qq libuv1-dev pkg-config
             bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=pathb-c-emit --script=pathb-qbe-emit
           }
           test -n "$(scripts/mrb.rb --which scripts/pathb-qbe-emit.rb)"
