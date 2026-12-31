@@ -14181,7 +14181,7 @@ long mrbbc_ary_len(const MV *ary) {
  * (a method). The optional parameters that are given are the first ones after the required; the rest takes the middle, and
  * the post parameters the last m2 of the arguments. */
 /* KW_REC (see mrbbc_key_p): on in the 8-byte word layout of a 64-bit target, without counted references */
-#if MRBBC_VALUE == 8 && !RC_COUNT_ON && !MRBBC_GC_MMTK && !MRBBC_SMALL_SYMBOLS
+#if MRBBC_VALUE == 8 && UINTPTR_MAX > 0xffffffffu && !RC_COUNT_ON && !MRBBC_GC_MMTK && !MRBBC_SMALL_SYMBOLS
 #define KWREC_ON 1
 #else
 #define KWREC_ON 0
