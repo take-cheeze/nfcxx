@@ -10203,18 +10203,73 @@ static MIvar *cvar_node(MClass *from, const char *name) {
   return v;
 }
 
+#if !MRBBC_SMALL_SYMBOLS
+static unsigned long cvar_epoch = 1;
+#define CVAR_EPOCH() (meth_epoch + ivar_epoch + cvar_epoch)
+#define CVAR_CHANGED() ((void)(cvar_epoch++))
+#define CVAR_CACHE_SIZE 64
+typedef struct CvarScopeCache { const char *scope; MClass *cls; unsigned long epoch; } CvarScopeCache;
+typedef struct CvarCache { const MClass *cls; const char *name; MIvar *node; unsigned long epoch; } CvarCache;
+typedef struct CvarSymCache { const MClass *cls; long sym; MIvar *node; unsigned long epoch; } CvarSymCache;
+static RT_TLS CvarScopeCache cvar_scope_cache[CVAR_CACHE_SIZE];
+static RT_TLS CvarCache cvar_cache[CVAR_CACHE_SIZE];
+static RT_TLS CvarSymCache cvar_sym_cache[CVAR_CACHE_SIZE];
+static size_t cvar_scope_slot(const char *scope) {
+#if UINTPTR_MAX <= 0xffffffffu
+  return (size_t)(((uint32_t)(uintptr_t)scope * 0x9E3779B1u) >> 16) & (CVAR_CACHE_SIZE - 1);
+#else
+  return (size_t)(((uint64_t)(uintptr_t)scope * UINT64_C(0x9E3779B97F4A7C15)) >> 40) & (CVAR_CACHE_SIZE - 1);
+#endif
+}
+#else
+#define CVAR_CHANGED() ((void)0)
+#endif
+
+static MIvar *cvar_node_cached(MClass *from, const char *name) {
+#if !MRBBC_SMALL_SYMBOLS
+  const unsigned long epoch = CVAR_EPOCH();
+  CvarCache *e = &cvar_cache[lookup_slot(from, name, CVAR_CACHE_SIZE)];
+  MIvar *v;
+  if (__builtin_expect(e->cls == from && e->name == name && e->epoch == epoch, 1)) return e->node;
+  v = cvar_node(from, name);
+  e->cls = from;
+  e->name = name;
+  e->node = v;
+  e->epoch = CVAR_EPOCH();
+  return v;
+#else
+  return cvar_node(from, name);
+#endif
+}
+
 /* dst: the class or module of the lexical scope, or self when no class has the name (a body of a class renamed at run time) */
 static MClass *scope_find(const char *scope, size_t n);
 void mrbbc_cvar_scope(MV *dst, const MV *self, const char *scope) {
-  const size_t n = strlen(scope);
-  MClass *c = (memchr(scope, '<', n) != NULL && strstr(scope, "::<<") != NULL) ? scope_class(scope, n) : scope_find(scope, n);
+  MClass *c;
+#if !MRBBC_SMALL_SYMBOLS
+  CvarScopeCache *e = &cvar_scope_cache[cvar_scope_slot(scope)];
+  if (__builtin_expect(e->scope == scope && e->epoch == meth_epoch, 1)) {
+    c = e->cls;
+    rc_fput(dst, c != NULL ? ptr_value(MRBBC_CLS, c) : *self);
+    return;
+  }
+#endif
+  {
+    const size_t n = strlen(scope);
+    c = (memchr(scope, '<', n) != NULL && strstr(scope, "::<<") != NULL) ? scope_class(scope, n) : scope_find(scope, n);
+  }
+#if !MRBBC_SMALL_SYMBOLS
+  e->scope = scope;
+  e->cls = c;
+  e->epoch = meth_epoch;
+#endif
   rc_fput(dst, c != NULL ? ptr_value(MRBBC_CLS, c) : *self);
 }
-void mrbbc_cvar_scope_i(MV *dst, const MV *self, int scope) { mrbbc_cvar_scope(dst, self, sym_at(scope)); }
+void mrbbc_cvar_scope_i(MV *dst, const MV *self, int scope) { mrbbc_cvar_scope(dst, self, sym_at_hot(scope)); }
 
 void mrbbc_getcv(MV *dst, const MV *self, const char *name) {
   MClass *c = cvar_scope(self);
-  MIvar *v = cvar_node(c, name);
+  MIvar *v = cvar_node_cached(c, name);
   if (v == NULL) {
     char msg[400];
     snprintf(msg, sizeof msg, "uninitialized class variable %s in %s", name, c->name);
@@ -10224,7 +10279,7 @@ void mrbbc_getcv(MV *dst, const MV *self, const char *name) {
 }
 void mrbbc_setcv(const MV *self, const char *name, const MV *val) {
   MClass *c = cvar_scope(self);
-  MIvar *v = cvar_node(c, name);
+  MIvar *v = cvar_node_cached(c, name);
   if (v != NULL) {
     rc_set_item(&v->val, *val);
   } else {
@@ -10235,8 +10290,8 @@ void mrbbc_setcv(const MV *self, const char *name, const MV *val) {
 
 void mrbbc_cvar_defined(MV *dst, const MV *scope, const MV *name) {
   MClass *c;
-  int found;
-  if (tag_of(name) != MRBBC_SYM) {
+  MIvar *v;
+  if (__builtin_expect(tag_of(name) != MRBBC_SYM, 0)) {
     /* a String name (class_variable_defined?("@@x")) and the errors are mrbbc_cvar_call's */
     MV args[2];
     rc_push_item(&args[0], *scope);
@@ -10245,8 +10300,25 @@ void mrbbc_cvar_defined(MV *dst, const MV *scope, const MV *name) {
     return;
   }
   c = cvar_scope(scope);
-  found = cvar_node(c, sym_of(name)) != NULL;
-  mrbbc_set_bool(dst, found);
+#if !MRBBC_SMALL_SYMBOLS
+  {
+    const long sym = sym_index(name);
+    const unsigned long epoch = CVAR_EPOCH();
+    CvarSymCache *e = &cvar_sym_cache[lookup_slot(c, (const char *)(uintptr_t)sym, CVAR_CACHE_SIZE)];
+    if (__builtin_expect(e->cls == c && e->sym == sym && e->epoch == epoch, 1)) {
+      mrbbc_set_bool(dst, e->node != NULL);
+      return;
+    }
+    v = cvar_node(c, sym_of(name));
+    e->cls = c;
+    e->sym = sym;
+    e->node = v;
+    e->epoch = CVAR_EPOCH();
+  }
+#else
+  v = cvar_node(c, sym_of(name));
+#endif
+  mrbbc_set_bool(dst, v != NULL);
 }
 
 /* The program's globals ($name): a list of MIvar nodes keyed by the name (the lowering's C string), rooted by mark_roots. A
@@ -10371,6 +10443,7 @@ static void ivar_set(const MV *self, const char *name, long sym, const MV *val) 
     n->sym = sym >= 0 ? sym : intern(name);
     n->next = cls_xr(c)->ivars;
     cls_x(c)->ivars = n;
+    CVAR_CHANGED();
     v = &n->val;
   } else if (ivholder(self, 1) != NULL) {
     ivar_set(ivholder(self, 1), name, sym, val);
