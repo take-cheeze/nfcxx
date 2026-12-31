@@ -19750,7 +19750,17 @@ static MV vals_minmax(const MV *items, long n, int max, int lit) {
 /* `[src[0], ..., src[n-1]].min` (max 0) or `.max` (max 1) of a literal array that does not escape: the builtin's result,
  * with no array made. dst may be one of the sources. */
 void mrbbc_vals_minmax(MV *dst, const MV *src, long n, int max) {
-  MV r = vals_minmax(src, n, max, 1);
+  MV r;
+#if MRBBC_VALUE != 16
+  /* `[a, b].min` of two small Integers, on the words (which order as the Integers do): the second only when it is
+   * strictly the smaller (max: the greater), as the loop's */
+  if (n == 2 && (src[0].w & src[1].w & 1)) {
+    const int second = max ? (SWord)src[1].w > (SWord)src[0].w : (SWord)src[1].w < (SWord)src[0].w;
+    rc_fput(dst, src[second]);
+    return;
+  }
+#endif
+  r = vals_minmax(src, n, max, 1);
   rc_fput(dst, r);
 }
 
@@ -34006,6 +34016,17 @@ int mrbbc_it_int(MV *st, int kind) {
 static __attribute__((noinline)) int it_next_rest(MV *st);
 int mrbbc_it_next(MV *st) {
 #if MRBBC_VALUE != 16
+  /* a Range's each, upto and each_index of small Integers (the case below, on the words: DOOM Ruby's `(x1..x2).each`) */
+  if (st[9].w & st[2].w & st[1].w & 1) {
+    const int k = (int)((SWord)st[9].w >> 1);
+    if (k == MRBBC_IT_RANGE_EACH || k == MRBBC_IT_UPTO || k == MRBBC_IT_EACH_INDEX) {
+      const int64_t at = (int64_t)((SWord)st[2].w >> 1);
+      if (at > (int64_t)((SWord)st[1].w >> 1)) return 0;
+      rc_fset(&st[4], st[2]);
+      st[2] = int_value(at + 1);
+      return 1;
+    }
+  }
   /* step's Integers when the kind, the value, the limit and the step are small Integers and the next one is too (the case
    * below, on the words: optcarrot's `341.step(589, 8)` in the PPU's loop) */
   if (st[9].w & st[2].w & st[1].w & st[8].w & 1) {
@@ -50082,6 +50103,13 @@ static int clamp_cmp(const MV *a, const MV *b) {
 static void core_clamp(MV *dst, const MV *recv, const MV *args, long nargs) {
   MV lo, hi;
   int c;
+#if MRBBC_VALUE != 16
+  /* Integer#clamp(lo, hi) of small Integers with lo <= hi, on the words */
+  if (nargs == 2 && (recv->w & args[0].w & args[1].w & 1) && (SWord)args[0].w <= (SWord)args[1].w) {
+    rc_fput(dst, (SWord)recv->w < (SWord)args[0].w ? args[0] : (SWord)recv->w > (SWord)args[1].w ? args[1] : *recv);
+    return;
+  }
+#endif
   if (tag_of(recv) == MRBBC_OBJ) {
     /* Comparable#clamp of an object that includes Comparable (the program's or a native class's) */
     if (comparable_mod == NULL || !has_ancestor(obj_of(recv)->cls, comparable_mod) || user_method(recv, "<=>", 1) < 0)

@@ -188,3 +188,4 @@ attr_site is CRuby's run (the pinned mruby has no Struct).
 flt_conv is CRuby's run (the pinned mruby rounds a large Float's digits differently and gives nil for NaN and the infinities).
 type_flow_literal_send is CRuby's run (the pinned mruby has no `send`).
 struct_wide is CRuby's run (the pinned mruby has no Struct).
+int_short_ways is CRuby's run (the pinned mruby has no clamp).
