@@ -185,6 +185,7 @@ def main():
             total += 1
             if why is None:
                 skipped += 1
+                print(f"SKIP {name}")
             elif why:
                 bad += 1
                 print(f"FAIL {name}: {why}")
