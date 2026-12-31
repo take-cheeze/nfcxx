@@ -140,6 +140,7 @@ struct Vectorizer {
     int c, round, sh;
     bool uns, half, less;  // half: 0x8000 is added as well
     Ref y = 0;
+    bool add = false;      // an inverse of 17 bits: (((x - h) >> 1) + h) >> sh, h the high half of x * c
   };
   std::vector<High> highs;
   struct Rng {             // the signed numbers that a w value can be
@@ -661,6 +662,22 @@ struct Vectorizer {
       rng[i.to] = less ? Rng{-x.hi, 0} : Rng{lo, hi};
       return true;
     }
+    // one of 17 bits (x / 49 of all x): its upper bit is added
+    for (int s = 0; !less && s < 16; s++) {
+      const uint64_t c = (uint64_t)((((unsigned __int128)m << (17 + s)) + ((unsigned __int128)1 << k) - 1) >> k);
+      if (c >= 131072) break;
+      if (c < 65536) continue;
+      bool same = true;
+      for (uint64_t v = (uint64_t)x.lo; same && v <= (uint64_t)x.hi; v++) {
+        const uint64_t h = v * (c - 65536) >> 16;
+        same = (((v - h) >> 1) + h) >> s == v * m >> k;
+      }
+      if (!same) continue;
+      t.high = (int)highs.size();
+      highs.push_back({of, (int)(c - 65536), 0, s, true, false, false, 0, true});
+      rng[i.to] = Rng{(int64_t)((uint64_t)x.lo * m >> k), (int64_t)((uint64_t)x.hi * m >> k)};
+      return true;
+    }
     return false;
   }
   // Is a lane of w an operand of an operation of l that stays one? (There is no vector of 8 bytes made of it; the two bytes of `divided` need none.)
@@ -712,6 +729,10 @@ struct Vectorizer {
         case Shr: case Sar:
           if (z != 2) return false;
           if ((f.num(i.b) & 31) < 16 && (within(a, 2, false) || (i.op == Sar && within(a, 2, true)))) break;
+          // every value is shifted out (the sign bit of x / c): a lane shifted by 16 places or more is 0 too
+          if ((f.num(i.b) & 31) >= 16 && within(a, 2, false) && f.num(i.b) >= 0) break;
+          // every value is shifted out (the sign bit of x / c): a lane shifted by 16 places or more is 0 too
+          if ((f.num(i.b) & 31) >= 16 && within(a, 2, false) && f.num(i.b) >= 0) break;
           if (!rounded(t)) return false;
           break;
         case Ext: break;
@@ -1823,6 +1844,7 @@ struct Vectorizer {
     if (t.high >= 0) {
       const High h = highs[(size_t)t.high];
       Ref x = value(h.x, W), c = h.y ? value(h.y, W) : fixed(2, (uint64_t)h.c), v = vec(VMulh, W, x, c, h.uns);
+      if (h.add) v = vec(VAdd, W, v, vec(VShr, W, vec(VSub, W, x, v), 0, 1));
       if (h.half) v = vec(VAdd, W, v, vec(VShr, W, vec(VMul, W, x, c), 0, 15));
       if (h.round) v = vec(VAdd, W, v, fixed(2, (uint64_t)(int64_t)h.round));
       if (h.sh) v = vec(h.half || h.round || !h.uns ? VSar : VShr, W, v, 0, h.sh);
