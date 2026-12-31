@@ -312,7 +312,6 @@ static void core_check_member_init(a_routine_ptr rout) {
       case stmk_for:
       case stmk_while:
       case stmk_end_test_while:
-      case stmk_range_based_for:
       case stmk_goto:
       case stmk_try_block:
       case stmk_return:
@@ -322,7 +321,12 @@ static void core_check_member_init(a_routine_ptr rout) {
     }
     if (s->kind != stmk_expr || s->expr == NULL) continue;
     an_expr_node_ptr e = s->expr;
-    if (e->kind == enk_object_lifetime) e = e->variant.object_lifetime.expr;
+    /* clang-tidy leaves alone a statement that makes a temporary (its
+       ExprWithCleanups), which a lambda does too. */
+    if (e->kind == enk_object_lifetime) continue;
+    bool lambda = false;
+    core_walk(e, [&](an_expr_node_ptr x) { lambda = lambda || x->kind == enk_lambda; });
+    if (lambda) continue;
     /* `s = "x";` with a class operator= returns a reference that is then dropped. */
     if (e != NULL && e->kind == enk_operation && core_callee(e) == NULL &&
         e->variant.operation.kind != eok_assign && e->variant.operation.operands != NULL &&
