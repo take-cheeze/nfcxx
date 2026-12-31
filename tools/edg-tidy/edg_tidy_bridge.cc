@@ -489,6 +489,19 @@ static a_boolean tidy_moves_implicitly(a_type_ptr type);
 
 static a_boolean tidy_is_lambda_class(a_type_ptr t);
 
+/* make_shared and make_unique cannot call a constructor that is not public. */
+static void tidy_note_private_new(an_expr_node_ptr expr) {
+  a_new_delete_supplement_ptr nd = expr->variant.new_delete;
+  a_dynamic_init_ptr di = nd->is_new ? nd->dynamic_init : NULL;
+  a_line_number line = 0;
+  if (di != NULL && di->kind == dik_constructor && di->variant.constructor.ptr != NULL &&
+      (di->variant.constructor.ptr->source_corresp.access == as_private ||
+       di->variant.constructor.ptr->source_corresp.access == as_protected) &&
+      tidy_in_primary(&expr->expr_range.start, &line)) {
+    push_sem_diag(EDG_SEM_PLAIN, "@private-new", (uint32_t)line, (uint32_t)expr->expr_range.start.column, "", NULL);
+  }
+}
+
 struct TidyMutation {
   std::unordered_set<const void *> mutated;
   std::unordered_set<const void *> referenced; /* every variable named */
@@ -782,6 +795,7 @@ struct TidyMutation {
       case enk_new_delete: {
         a_new_delete_supplement_ptr nd = e->variant.new_delete;
         if (nd == NULL) return;
+        tidy_note_private_new(e);
         for (an_expr_node_ptr a = nd->arg; a != NULL; a = a->next) expr(a, nd->is_new);
         dinit(nd->dynamic_init);
         expr(nd->number_of_elements, FALSE);

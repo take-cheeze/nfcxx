@@ -96,3 +96,11 @@ SRC
 assert_eq "inefficient-vector-operation: a member range" \
   "$(real3_run performance-inefficient-vector-operation real3_member.cc)" "5:57 "
 assert_eq "use-ranges: *x as an argument is no pointer declaration" "$(real3_run llvm-use-ranges real3_member.cc)" ""
+
+cat > "$TMP/real3_make.cc" <<'SRC'
+#include <memory>
+class Y { Y() {} public: static std::shared_ptr<Y> mk() { std::shared_ptr<Y> m(new Y()); return m; } };
+struct X { X(); };
+void f() { std::shared_ptr<X> a(new X()); }
+SRC
+assert_eq "make-shared: not for a constructor that is not public" "$(real3_run modernize-make-shared real3_make.cc)" "4:31 "
