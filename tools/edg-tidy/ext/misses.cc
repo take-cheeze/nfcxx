@@ -151,14 +151,55 @@ void c_arrays(const TokenPass &pass) {
                            : "do not declare C-style arrays, use 'std::array' instead");
   };
   const bool strings = option_bool("modernize-avoid-c-arrays", "AllowStringArrays", false);
+  /* Where the type that ends before `end` starts. */
+  auto type_start = [&](size_t end) {
+    size_t k = end;
+    while (k > 0) {
+      const int before = toks[k - 1].kind;
+      if (before == EDG_TOK_GT) {
+        const size_t o = opener(toks, k - 1, EDG_TOK_LT);
+        if (o == npos) break;
+        k = o;
+      } else if (is_word(toks[k - 1]) || before == EDG_TOK_COLON_COLON || before == EDG_TOK_STAR ||
+                 before == EDG_TOK_AMP) {
+        --k;
+      } else {
+        break;
+      }
+    }
+    while (k < end && one_of(toks[k].text, {"static", "const", "constexpr", "extern", "inline", "mutable",
+                                            "volatile", "typedef"})) {
+      ++k;
+    }
+    return k;
+  };
   for (size_t i = 2; i + 1 < n; ++i) {
-    if (toks[i].kind != EDG_TOK_LBRACKET || !is_word(toks[i - 1])) continue;
+    if (toks[i].kind != EDG_TOK_LBRACKET) continue;
+    /* `T (&name)[n]` and `T (*name)[n]`. */
+    if (toks[i - 1].kind == EDG_TOK_RPAREN && i >= 5 && is_word(toks[i - 2]) && toks[i - 4].kind == EDG_TOK_LPAREN &&
+        (toks[i - 3].kind == EDG_TOK_AMP || toks[i - 3].kind == EDG_TOK_STAR) &&
+        (is_word(toks[i - 5]) || toks[i - 5].kind == EDG_TOK_GT)) {
+      const size_t start = type_start(i - 4);
+      if (start < i - 4 && !one_of(toks[start].text, {"return", "new", "delete", "sizeof", "throw"})) {
+        report(start, false);
+      }
+      continue;
+    }
+    if (!is_word(toks[i - 1])) continue;
+    /* `std::unique_ptr<unsigned char[]>`: the array type is a template argument. */
+    if (toks[i + 1].kind == EDG_TOK_RBRACKET && i + 2 < n && !toks[i + 2].text.empty() && toks[i + 2].text[0] == '>') {
+      const size_t start = type_start(i);
+      if (start < i && start > 0 && (toks[start - 1].kind == EDG_TOK_LT || toks[start - 1].kind == EDG_TOK_COMMA)) {
+        report(start, false);
+        continue;
+      }
+    }
     /* `char s[] = "...";`: the literal sizes it. */
     if (strings && i + 3 < n && toks[i + 1].kind == EDG_TOK_RBRACKET && toks[i + 2].kind == EDG_TOK_ASSIGN &&
         toks[i + 3].kind == EDG_TOK_STRING) {
       continue;
     }
-    if (toks[i - 2].is_id("new") || toks[i - 1].is_id("operator") || toks[i - 1].is_id("delete") ||
+    if (toks[i - 2].is_id("operator") || toks[i - 2].is_id("new") || toks[i - 1].is_id("operator") || toks[i - 1].is_id("delete") ||
         toks[i - 1].is_id("return") || toks[i + 1].kind == EDG_TOK_LBRACKET) {
       continue;
     }
@@ -216,6 +257,12 @@ void c_arrays(const TokenPass &pass) {
     }
     for (size_t c : commas) walked[c] = {start, paren};
     if (expression) continue;
+    /* `return {a, b[i]};` declares nothing. */
+    if (passed_comma && start >= 2 && toks[start - 1].kind == EDG_TOK_LBRACE &&
+        (toks[start - 2].is_id("return") || toks[start - 2].kind == EDG_TOK_ASSIGN ||
+         toks[start - 2].kind == EDG_TOK_LPAREN || toks[start - 2].kind == EDG_TOK_COMMA)) {
+      continue;
+    }
     while (start < i && (one_of(toks[start].text, {"static", "const", "constexpr", "constinit", "extern",
                                                    "inline", "mutable", "volatile", "thread_local",
                                                    "register", "typedef", "public", "private",
@@ -232,8 +279,11 @@ void c_arrays(const TokenPass &pass) {
     bool type_like = true;
     for (size_t j = start; j < i && type_like; ++j) {
       const int k = toks[j].kind;
+      if (toks[j].is_id("sizeof")) type_like = false;
       if (k == EDG_TOK_LT || k == EDG_TOK_LBRACE) {
         j = find_matching(toks, j);
+        /* A `<` that nothing closes is a comparison. */
+        if (j == npos && k == EDG_TOK_LT) type_like = false;
         if (j == npos) break;
         continue;
       }

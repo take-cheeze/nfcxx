@@ -5,3 +5,5 @@
   It also looks into `if constexpr` and into instantiations.
 - `misc-include-cleaner` takes `<ctime>` to provide `gmtime_r` and `localtime_r`, knows more `PRI` macros, and leaves
   the later names of `int a, b, c;`.
+- `modernize-avoid-c-arrays` reports `T (&a)[n]` and `unique_ptr<T[]>` where clang-tidy does, and no longer braced
+  `return`s, `operator new[]` or subscripts after `sizeof` or `<`.

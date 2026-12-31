@@ -72,3 +72,18 @@ assert_eq "include-cleaner: a later declarator is the file's own" "$(findings_ru
 
 printf '#include <ctime>\nvoid f(time_t n, struct tm *t) { gmtime_r(&n, t); localtime_r(&n, t); }\n' > "$TMP/findings_time.cc"
 assert_eq "include-cleaner: <ctime> provides gmtime_r" "$(findings_run misc-include-cleaner findings_time.cc)" ""
+
+cat > "$TMP/findings_arr.cc" <<'SRC'
+#include <memory>
+struct Loc { int k, n; };
+void *operator new[](std::size_t);
+Loc f(int *reg, int v, int *ws) {
+  for (int k = 0; k < sizeof reg / sizeof reg[0]; k++) {}
+  for (int o = 0; o < ws[0] * ws[1]; o++) {}
+  auto m = std::make_unique<unsigned char[]>(16);
+  return {1, reg[v]};
+}
+template <int N> bool same(const char (&word)[N], int (&inr)[2]);
+SRC
+assert_eq "avoid-c-arrays: references to arrays, template arguments, braced returns" \
+  "$(findings_run modernize-avoid-c-arrays findings_arr.cc)" "7:29 10:34 10:51 "
