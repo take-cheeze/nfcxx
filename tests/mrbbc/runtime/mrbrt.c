@@ -34025,6 +34025,17 @@ int mrbbc_it_int(MV *st, int kind) {
 static __attribute__((noinline)) int it_next_rest(MV *st);
 int mrbbc_it_next(MV *st) {
 #if MRBBC_VALUE != 16
+  /* a Range's each, upto and each_index of small Integers (the case below, on the words: DOOM Ruby's `(x1..x2).each`) */
+  if (st[9].w & st[2].w & st[1].w & 1) {
+    const int k = (int)((SWord)st[9].w >> 1);
+    if (k == MRBBC_IT_RANGE_EACH || k == MRBBC_IT_UPTO || k == MRBBC_IT_EACH_INDEX) {
+      const int64_t at = (int64_t)((SWord)st[2].w >> 1);
+      if (at > (int64_t)((SWord)st[1].w >> 1)) return 0;
+      rc_fset(&st[4], st[2]);
+      st[2] = int_value(at + 1);
+      return 1;
+    }
+  }
   /* step's Integers when the kind, the value, the limit and the step are small Integers and the next one is too (the case
    * below, on the words: optcarrot's `341.step(589, 8)` in the PPU's loop) */
   if (st[9].w & st[2].w & st[1].w & st[8].w & 1) {
@@ -34038,17 +34049,6 @@ int mrbbc_it_next(MV *st) {
         st[2] = word_value(((MRBBC_WORD)nx << 1) | 1);
         return 1;
       }
-    }
-  }
-  /* a Range's each, upto and each_index of small Integers (it_next_rest's case, on the words, after step's so that step pays nothing for it: DOOM Ruby's `(x1..x2).each`) */
-  if (st[9].w & st[2].w & st[1].w & 1) {
-    const int k = (int)((SWord)st[9].w >> 1);
-    if (k == MRBBC_IT_RANGE_EACH || k == MRBBC_IT_UPTO || k == MRBBC_IT_EACH_INDEX) {
-      const int64_t at = (int64_t)((SWord)st[2].w >> 1);
-      if (at > (int64_t)((SWord)st[1].w >> 1)) return 0;
-      rc_fset(&st[4], st[2]);
-      st[2] = int_value(at + 1);
-      return 1;
     }
   }
 #endif
