@@ -887,6 +887,7 @@ class BorrowLayouts
     pointers = []
     unions = [] # the bytes of unions, set or not by which member is active
     objects = [[0, k]]
+    bases = [] # the base classes at offset 0, at any depth: the keys of their types (SummaryInference#base_views)
     f.drop(4).each do |field|
       unless head(field) == 'field' && (field.length == 4 || field.length == 5) && field[1].is_a?(IRStr) && !field[1].to_s.empty?
         raise @bad, 'semantic field form'
@@ -957,13 +958,17 @@ class BorrowLayouts
       pointers.concat(desc[:pointers].map { |i| off + i })
       unions.concat(desc[:unions].map { |i| off + i })
       objects.concat(desc[:objects].map { |o, ty| [off + o, ty] })
+      if off == 0 && name.start_with?('<base') && key(field[3])
+        bases << key(field[3])
+        bases.concat(desc[:bases]) if desc[:bases]
+      end
     end
     # An opaque record, one field <bytes> of unsigned_char over the whole object (be/nfcxx_ir.c ir_layout_opaque: a
     # library class with a virtual base, std::ostream): its size is known, its bytes untyped, as for a root without a
     # record (semantic_bytes), so a base class at its offset 0 may be borrowed as its own type.
     fields = f.drop(4)
     opaque = fields.length == 1 && fields[0][1].to_s == '<bytes>' && fields[0][2] == '0' && fields[0][3] == ['array', size.to_s, 'unsigned_char']
-    @resolved[k] = {size: size, align: align, used: used.sort, objects: objects, pointers: pointers.sort, unions: unions, opaque: opaque, bits: bits.empty? ? nil : bits, data: ends}
+    @resolved[k] = {size: size, align: align, used: used.sort, objects: objects, pointers: pointers.sort, unions: unions, opaque: opaque, bits: bits.empty? ? nil : bits, data: ends, bases: bases}
   end
 end
 
@@ -8322,10 +8327,15 @@ class LocalLifetime
   end
 
   # Whether this function makes a closure over this (a local or temporary of a closure type with the captured this, which a std::function
-  # made of it holds a copy of).
+  # made of it holds a copy of; a by-value parameter is the function's own copy). The region of a pointer argument of such a type (`*%N`
+  # under a summary: the closure of a call operator, which is its `this`) is not one: that closure is a local of the frame that made it,
+  # which is guarded for as long as the closure lives and judges this function by the call graph (MayFree) at every call that can reach
+  # it. In the operator's own body the object is what `this` is to a member function. (The check of the body without a summary has no
+  # such region and never took the operator for such a frame; only the search for its summary did.)
   def this_closure_frame?
     return @this_closure_frame unless @this_closure_frame.nil?
-    @this_closure_frame = @slot_info.values.any? { |si| !@layouts.this_offsets(si[2]).empty? }
+    copies = @byval.values
+    @this_closure_frame = @slot_info.any? { |name, si| (!name.start_with?('*') || copies.include?(name)) && !@layouts.this_offsets(si[2]).empty? }
   end
 
   # A constructor or destructor by its Itanium name (C1E, C2E, C3E, D0Ev, D1Ev, D2Ev): a name that has one of them as part
@@ -12849,10 +12859,31 @@ class SummaryInference
   # A Rust reference argument is only external memory for a body that no other summary fits: a caller's local would not
   # do. So such a function is searched without that choice first, the pointer members it reaches included.
   def search(f)
+    views = f.any? { |x| bh(x) == 'infer-intact' } || SPECIAL_MEMBERS.any? { |t| bname(f[1]).include?(t) } ? NO_VIEWS : base_views(f)
+    unless views.empty?
+      # First with each such argument as the base object the body casts it to (see base_views). Only the plain search and its
+      # members: an argument is never made external memory because its base's bytes did not do.
+      @hopeless = nil
+      @passed_on = {}
+      @outside = @holding = NOTHING_OUTSIDE
+      @arg_views = views
+      @base_view = true
+      @view_ended = false
+      begin
+        form = search_members(f)
+      ensure
+        @arg_views = nil
+        @base_view = false
+        @view_ended = false
+      end
+      return form if form && base_view_form?(form, views)
+      @unset = {}
+      @stuck = false
+    end
     @hopeless = nil
     @passed_on = {} # the arguments that a run found passed on as external memory
     @outside = @holding = NOTHING_OUTSIDE
-    return search_members(f) || (@assume_calls ? search_outside(f) : nil) unless f.any? { |x| bh(x) == 'infer-intact' }
+    return search_members(f) || search_derived(f) || (@assume_calls ? search_outside(f) : nil) unless f.any? { |x| bh(x) == 'infer-intact' }
     @no_external = true
     begin
       form = search_members(f)
@@ -12864,6 +12895,149 @@ class SummaryInference
 
   NOTHING_OUTSIDE = [].freeze
   OUTSIDE_CANDIDATES = 8
+  NO_VIEWS = {}.freeze
+  # A constructor or destructor by its Itanium name (a name that has one of these inside an identifier matches too, which only
+  # keeps the whole type). It makes or ends its whole object, whatever bytes its body touches, so it is not tried as a base: a
+  # destructor that only runs the base's still ends the members a caller may hold a reference to, and a constructor that only runs
+  # the base's would leave a caller that copies the object with an `uninitialized` where it is refused today ("Objects with
+  # uninitialized members").
+  SPECIAL_MEMBERS = %w[C1E C2E C3E D0Ev D1Ev D2Ev].freeze
+  OUTSIDE_RANGE = 'local access is outside its storage range'.freeze # (LocalLifetime#check_range)
+
+  # The pointer arguments of F whose body names a base class that lies at their offset 0 and is less than the whole object:
+  # I => that type, the largest of them (a first member is not tried: the search costs runs, and it is the conversion to a base
+  # that passes the object where less is taken). `int f(D &r) { return k(r); }` with `k(B)` copies the B of `*r` and
+  # nothing else, so what f needs of its argument is a B: the summary `(read (struct "B"))`, which asks a caller for the B's bytes
+  # only (a D whose own members are unset is no `uninitialized`). The candidate is verified as any other, with the region `*%I` the
+  # B's bytes: a body that reaches a byte after them is `outside its storage range`, and the search goes on with the whole type.
+  def base_views(f)
+    out = NO_VIEWS
+    f[3].drop(1).each_with_index do |p, i|
+      next unless bh(p) == 'param'
+      ty = unconst(p[3])
+      next unless bh(ty) == 'ptr' && ty.length == 2
+      pointee = unconst(ty[1])
+      next unless bh(pointee) == 'struct'
+      desc = @layouts.lookup(pointee)
+      next unless desc && !desc[:opaque] && desc[:bases]
+      whole = @layouts.extent(pointee)
+      best = nil
+      named = nil
+      desc[:bases].each do |k|
+        t = ['struct', IRStr.new(k[1])]
+        e = @layouts.extent(t)
+        next unless e > 0 && e < whole && (best.nil? || e > @layouts.extent(best))
+        if named.nil?
+          named = {}
+          f.drop(4).each { |x| named_structs(x, named, true) }
+        end
+        best = t if named[k[1]]
+      end
+      next unless best
+      out = {} if out.equal?(NO_VIEWS)
+      out[i] = best
+    end
+    out
+  end
+
+  # Then, for a body that the argument's own type gave no summary (it reached past the bytes of the type, or returns a pointer to
+  # more than them), with each such argument as the larger class that the body casts it down to (derived_views).
+  def search_derived(f)
+    return nil if @hopeless
+    views = derived_views(f)
+    return nil if views.empty?
+    @arg_views = views
+    form = search_members(f)
+    @hopeless = nil unless form
+    form
+  ensure
+    @arg_views = nil
+  end
+
+  # The pointer arguments of F that its body may cast down: I => the largest struct type that the body casts a pointer to, where
+  # the argument's own type is an empty class (a CRTP base) or a base at offset 0 of that type (`std::_Rb_tree_node_base *` to `_Rb_tree_node<T> *`,
+  # `static_cast<Derived *>(this)`). The summary then names the larger type, `(read (struct "D"))` for a parameter `B *`, and each
+  # side is checked against it as against any summary: the body with the region `*%I` the D's bytes, and a caller as for a callee
+  # that takes a `D *`. So the cast is not trusted: a caller whose pointer names a B alone, a B in an object of another class, or the
+  # B that a region or loan of its own covers has no D there, and is refused (`outside its storage range`, `does not match a declared
+  # subobject`).
+  def derived_views(f)
+    out = NO_VIEWS
+    casts = nil
+    f[3].drop(1).each_with_index do |p, i|
+      next unless bh(p) == 'param'
+      ty = unconst(p[3])
+      next unless bh(ty) == 'ptr' && ty.length == 2
+      pointee = unconst(ty[1])
+      next unless bh(pointee) == 'struct'
+      desc = @layouts.lookup(pointee)
+      next unless desc && !desc[:opaque] && desc[:objects]
+      own = @layouts.key(pointee)
+      empty = desc[:used].empty? && desc[:objects] == [[0, own]]
+      whole = @layouts.extent(pointee)
+      if casts.nil?
+        casts = {}
+        f.drop(4).each { |x| cast_structs(x, casts) }
+      end
+      best = nil
+      casts.each_key do |name|
+        t = ['struct', IRStr.new(name)]
+        d = @layouts.lookup(t)
+        next unless d && !d[:opaque] && d[:objects] && @layouts.extent(t) > (empty ? 0 : whole)
+        # Not a class with a union whose active member is unknown (std::optional's payload): no byte of it is required or
+        # followed, so a pointer into it that the view's summary returned would make a read of a value nobody set pass.
+        next unless d[:unions].empty?
+        next unless empty || d[:objects].include?([0, own])
+        best = t if best.nil? || @layouts.extent(t) > @layouts.extent(best)
+      end
+      next unless best
+      out = {} if out.equal?(NO_VIEWS)
+      out[i] = best
+    end
+    out
+  end
+
+  # The struct types that X casts a pointer to, into OUT.
+  def cast_structs(x, out)
+    return unless x.is_a?(Array)
+    if x[0] == 'bitcast' && x.length == 3 && bh(x[1]) == 'ptr' && x[1].length == 2
+      t = unconst(x[1][1])
+      out[t[1].to_s] = true if bh(t) == 'struct' && t.length == 2 && t[1].is_a?(IRStr)
+    end
+    x.each { |y| cast_structs(y, out) }
+  end
+
+  # Whether FORM, found with the arguments VIEWS as their bases, says of each that the body reads or writes the base: only that is
+  # what the view is for. An argument that is only addressed needs no byte of either type, and one that is external memory is so
+  # for the whole type's search to say, so those keep the summary they had. Nor may the result be memory that such an argument
+  # `owned`: a pointer past the base's bytes (`&p.second` with the argument seen as its `first`) is not checked against an owned
+  # source, and what lies there is the rest of the caller's object, which the whole type names by its offset.
+  def base_view_form?(form, views)
+    views.keys.all? { |i| %w[read write init].include?(form[6][i + 1][0]) && !owned_source?(form[2], i.to_s) }
+  end
+
+  # Whether the result part X of a summary names memory that argument K (a text) owns, as a source of the result or of an into effect.
+  def owned_source?(x, k)
+    return false unless x.is_a?(Array)
+    return true if x[0] == 'owned' && x[1] == k
+    x.any? { |y| owned_source?(y, k) }
+  end
+
+  # The struct types that X names, into OUT (a cast to one, a temporary of one, a by-value argument), and those that the functions
+  # of this module which it calls take a pointer to (a derived object is passed to a base's function without a cast).
+  def named_structs(x, out, calls)
+    if x.is_a?(IRSym)
+      g = calls && x.sig == '&' ? @functions[x.name] : nil
+      g[3].each { |p| named_structs(p, out, false) } if g
+      return
+    end
+    return unless x.is_a?(Array)
+    if x.length == 2 && x[0] == 'struct' && x[1].is_a?(IRStr)
+      out[x[1].to_s] = true
+      return
+    end
+    x.each { |y| named_structs(y, out, calls) }
+  end
 
   # Then with some of the pointer arguments external memory, which is all that their pointers reach (a walk along `f->parent`, an
   # object of a type without a layout, a callee without a contract), or with arguments that hold external pointers only (@holding). The
@@ -13208,6 +13382,8 @@ class SummaryInference
       elsif bh(ty) == 'ptr'
         pointee = unconst(ty[1])
         next slots << [p[1], pointee, nil, 'outside'] if @outside.include?(i)
+        # (the class that the argument is tried as: base_views, derived_views)
+        pointee = @arg_views[i] if @arg_views && @arg_views[i]
         desc = memory_type(pointee)
         # A struct without a record (a class that is only declared here, a pimpl's Impl or sqlite3; one of over 4096 bytes; one
         # with a member the front end does not describe): nothing can be said of its bytes, so the one thing the argument can be
@@ -13793,7 +13969,7 @@ class SummaryInference
   # no other is tried, and @unsummarized names that callee.
   def search_modes(f, name, ret, slots, sources, returned, intos = [])
     @returns_external = false
-    return nil if @hopeless || @stuck
+    return nil if @hopeless || @stuck || @view_ended
     unless intos.empty? || @unset.empty?
       # A run found that the body puts no pointer there, so none of the sources is what it puts there.
       intos = intos.reject { |k, o, _j, _src| @unset[into_place(slots, k, o)] }
@@ -13951,6 +14127,11 @@ class SummaryInference
         @failed[key] ||= FailedRun.new(checker, form[5][0], e)
         if e.is_a?(BorrowRefused) && checker && checker.no_contract
           @hopeless = checker.no_contract
+          return nil
+        end
+        # The body reaches past the base that an argument is tried as (base_views): so it does under every other candidate of that view.
+        if @base_view && e.is_a?(BorrowRefused) && e.message == OUTSIDE_RANGE
+          @view_ended = true
           return nil
         end
         # A candidate the checker refuses blames no argument. One that makes an init argument of a struct with reference

@@ -635,7 +635,8 @@ base method (`members/tail_padding_ok.cpp`, `tail_padding_virtual_ok.cpp`), whil
 conflicts with it (`tail_padding_conflict.cpp`) and a pointer into an ended object is still reported
 (`tail_padding_dangling.cpp`). It is sound for the callee because its region is 12 bytes: a body that touches the bytes after
 them through a pointer to the base (`memset(this, 0, sizeof *this)`, a cast down to the derived class) is outside its storage
-range and refused (`tail_padding_downcast_refused.cpp`), so a summary of it never claims less than it does. Two copies do pass the data size, because the front end
+range, so a summary of the base's bytes is never given to it and never claims less than it does (a cast down has the summary of the derived class since "A summary of the
+class a body casts its argument down to": `tail_padding_downcast_ok.cpp`, `tail_padding_downcast_conflict.cpp`). Two copies do pass the data size, because the front end
 copies `sizeof` bytes out of an lvalue (`Expr t = *p;`) and into a return slot (`return t;`): the first reads the region's 12
 bytes and leaves the 4 it puts in `t`'s padding unset, the second writes the region's 12 bytes, and a call whose return slot is
 not a complete object (a later field of its root has a value in those 4 bytes) is refused (`result written into a base whose
@@ -691,6 +692,71 @@ struct F : E { int y; };` passed an `F` (second eightbyte: a float and an int, a
 is now of the adjusted type when the class differs (`ir_adjusted_agg`), so the temporary is a `B` built by the copy of `sizeof(B)`
 bytes described above, and the call is checked as any by-value call: `members/byval_base_ok.cpp` (a reference to `d.y` is held
 across the call), `members/byval_base_dangling.cpp` (a `D` whose scope ended is `use-after-scope` at the copy).
+
+**A summary of a base of the argument.** `int f(D &r) { return k(r); }` with `k(B)` uses nothing of `*r` but its `B`, yet the
+summary of `f` was `(read (struct "D"))`: a mode names the whole argument, so a caller whose `d.y` was unset got a false
+`uninitialized: d`, and a reference to `d.y` held across a function that writes the base only was a false `loan-conflict`. The copy
+itself was already right (it reads the `B`'s bytes, see "Tail padding of a base"); the over-read was the search, which had no
+candidate smaller than the parameter's type. It now first tries each pointer argument as the largest base class at its offset 0
+(the layout's `<baseN>` fields, at any depth; a first member is not tried) that
+is less than the whole object and that the body names (`SummaryInference#base_views`: a cast to it, a temporary or by-value
+argument of it, or a function of the module that takes a pointer to it, since a derived object is passed to a base's function
+without a cast): `(read (struct "B"))` for a parameter `D &`. Only the plain search and its members run with that view, never the
+external one. It is sound because the candidate is verified like any other, with the region `*%N` the `B`'s bytes (its extent):
+a body that reaches a byte of the derived class is `outside its storage range`, the view gives no summary, and the search goes on
+with the whole type as before; and a caller checks `(read (struct "B"))` as for a callee that takes a `B *`, so the base's bytes
+are still required, borrowed and alive (`members/base_view_ok.cpp`; `base_view_uninit.cpp`: a body that also reads `d.y` keeps
+the whole `D`; `base_view_base_uninit.cpp`, `base_view_dangling.cpp`, `base_view_conflict.cpp`). The variants: a base whose tail
+padding holds the member, a base smaller than the object, a base without a virtual function, the base of a base, and a base
+passed on by reference (`k(const B &)`). Not covered: a base at another offset than 0 (the pointer would have to move), and a
+virtual base. The view's summary is taken only where it says that the body reads, writes or initializes the base
+(`base_view_form?`): an argument that is only addressed, or that is external memory, keeps the summary of its whole type (a
+getter of a member's address needs no byte of either), and so does a result that is memory the argument `owned`, since a pointer
+just past the base's bytes is not checked against an owned source and names the
+rest of the caller's object, which only the whole type can name by its offset. Constructors and destructors are not tried
+(`SPECIAL_MEMBERS`): they make or end the whole object whatever their body touches. So the summaries that change are those of
+ordinary functions that read or write a base only (`std::__detail::_Scanner<char>::_M_get_token() const` reads its
+`_ScannerBase`; 1 of 1058 summaries in two first-party files), and the search costs one more pass for a function whose body names
+such a base, which ends at the first access past it (`tests/borrowck/run.sh` bounds the runs of three searches, whose
+arguments have no base: unchanged).
+
+**A summary of the class a body casts its argument down to.** `std::_Rb_tree<...>::_S_key(const _Rb_tree_node_base *)` casts
+its argument to `_Rb_tree_node<T>`, a CRTP base (an empty class: one byte, no record of its own in the derived class's layout)
+casts `this` to the class that derives from it, and a first-party base's method may `static_cast<Derived *>(this)`. The body
+reaches past the bytes of the parameter's type, so it had no summary (`local access is outside its storage range`; 62 lines of
+the census for `_S_key`).
+When the plain search gives nothing, the search now tries each such argument as the largest struct that the body casts a
+pointer to, where the parameter's type is an empty class or lies at offset 0 of that struct (`SummaryInference#search_derived`,
+`derived_views`), before any external candidate: `(read (struct "Leaf"))` for a parameter `const Node *`. The cast is **not
+trusted**. The summary is the one the function would have with the parameter declared `Leaf *`, and both sides are checked
+against it as against any summary: the body with the region `*%N` the `Leaf`'s bytes, and each caller as for a callee that takes
+a `Leaf *` (which is what a caller that wrote the cast itself would be checked as). So a caller whose object is the base alone
+is `outside its storage range` (`members/derived_view_base_refused.cpp`, `derived_view_empty_refused.cpp`,
+`derived_view_addr_refused.cpp`: a function that only returns a reference into the derived class), a base inside an object of
+another class is `semantic aggregate borrow does not match a declared subobject` (`derived_view_other_refused.cpp`), and a
+function that has only a `Node &` itself and passes it on has no summary, since its own region is the `Node`'s bytes
+(`derived_view_relay_refused.cpp`). All three are refusals. A caller that does have the derived object is checked for it:
+`derived_view_ok.cpp`, `derived_view_uninit.cpp` (the member the callee reads is unset), `derived_view_dangling.cpp` (the
+returned reference outlives the object). `members/tail_padding_downcast_refused.cpp` became `tail_padding_downcast_ok.cpp`: the
+base's `clear()` that writes the derived member is a write of the `D`, and a borrow of that member live across the call is a
+`loan-conflict` (`tail_padding_downcast_conflict.cpp`). A class that holds a union whose active member is not known is never
+the view (`derived_views`, `desc[:unions]`): no byte of such a union is required or followed, so the pointer into it that the
+summary returned would read as set a value that nobody stored. That is `std::optional`: `_Optional_base_impl<T, D>::_M_get`
+(89 lines of the census) is this cast, and with a summary for it `*o` of an empty optional passed, which
+`library4/optional_disengaged_deref_refused.cpp` and `functions/optional_refused.cpp` keep refused until the engaged flag is a
+fact the check follows (`members/derived_view_union_refused.cpp` is the shape without the library). A root without a record of its own (an array of the base, raw bytes) is untyped,
+as for any typed argument: `a[0].key()` on `Node a[2]` reads initialized, live bytes of `a[1]` as the `Leaf`'s member, a wrong
+cast in C++ but no lifetime error. Not done: a `void *` parameter cast to a struct (a callback's context; the same argument
+would hold), a node pointer that is loaded from a member rather than passed (`_Hashtable::begin`), and a flexible array member
+(`nfcast::nix::StrData::sv`), which stays refused. What else has the reason `local access is outside its storage range` in the
+census (1037 lines, 532 functions): loops over a pointer range (`std::__copy_move`, `__do_uninit_copy`, the sorts and heaps: 246
+functions, a pointer moved past the one element its region is), a range `for` over a reference to an array, and virtual calls
+that the module cannot resolve (the load of the table's slot is past the 8 bytes a vtable pointer's object is known to have:
+`nfcpoly::detail::handle_unref`, `Callable::min_arity`); these stay refused. Census with the two views and the call
+operator's rule below (267 files, 249 dumped, the gate view): inferred 28504 to 28627, checked 32638 to 32665, refused 18855 to
+18828, errors 0 and 0; no file has more refusals, and no function that had a summary is without one. Lines with this reason go
+from 1037 to 1117 although none of `_S_key`'s 62 remain: `_Rb_tree::_M_get_insert_hint_unique_pos`, `_M_insert_node` and the
+others that stopped at the call of `_S_key` now get as far as their own access past a node base.
 
 A slot using a known layout must match its size and provide sufficient alignment. Known aggregate
 borrows must identify the root object or a declared nested subobject of the requested type at the
@@ -2451,6 +2517,18 @@ Limits: the list of standard identifiers is fixed, and a plain standard containe
 this is not guarded at all (`this_*` closures only: a `std::function` over a reference parameter has the plain-reference gap, and the fixtures of `closures/` keep their
 library calls). Not covered: an explicit destructor
 call of a class whose destructor is trivial (no call is emitted, nothing is freed), and an object freed through a global owner by a callee the module cannot see.
+
+**The call operator is not a frame that makes the closure.** The guard is for a frame that owns a closure object: a local or
+temporary of the closure type, or its own copy of a by-value parameter. `this_closure_frame?` also counted the region of a pointer
+argument (`*%N`), which is what the closure is to its own call operator (and to a library wrapper that takes it by reference), but
+only while a summary candidate was verified: the check of the same body without a summary has no region and never applied the
+guard. So a call operator that calls anything not provably free-free (`v.push_back(x)`, `s + "x"`, `vector<MBlk>::size`) had no
+summary for the guard's reason, and its maker was refused for `a call of ...clE..., which has no contract`. The region no longer
+counts. Nothing is accepted that was not: the closure is a local of the frame that made it, which is guarded for as long as the
+closure lives and judges the operator by the call graph (`MayFree`) at each call that can reach it, so the maker is refused by
+its own guard (`closures2/this_operator_body_called_refused.cpp` pins that message), and in the operator's own body the object
+is what `this` is to a member function (the plain-reference gap, as before). What changes is that the operator has a summary and
+the maker's refusal names the guard.
 
 **Not covered, still refused.** The common first-party shape `S->def_command("x", [this](Call& c) { ... })` hands the closure to a function that
 stores it: refused, correctly. `[*this]` (a copy of the object, an unnamed field of class type) keeps no layout. A lambda with a captured
