@@ -441,6 +441,13 @@ module UopGen
         end
       end
 
+      # The planes of the second video where the number is not 0, else those of the first.
+      Nodes.written("either") do |g, planes, _a|
+        half = (planes.size - 1) / 2
+        flag = Xfade.number(g, planes[-1])
+        planes[0, half].zip(planes[half...-1]).map { |v, w| g.where("Greater", Xfade.spread(g, flag, v.size), 0, w, v) }
+      end
+
       # progress: that of each frame from `first` to `last`; rgb: whether the planes are G B R (A), else Y U V (A).
       Nodes.written("xfade", %w[transition first last progress rgb]) do |g, planes, a|
         half = (planes.size - 1) / 2
