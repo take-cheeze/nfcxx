@@ -24,10 +24,15 @@ Ruby side runs too.
 | `filters/tables.rb`, `window.rb`, `multi.rb` | `vision_ffmpeg_filters.py`, `vision_filters.py` | `eq boxblur avgblur unsharp median split hstack vstack` |
 | `filters/counts.rb`, `scope.rb`, `measure.rb`, `reports.rb` | `vision_ffmpeg_measure.py`, `_counts.py`, `vision_filters_measure.py`, `_counts.py`, `_scope.py` | measures, counts, scopes and what the measures print (`ruby_parity_measure.rb`) |
 | `filters/denoise.rb`, `freq.rb`, `spatial.rb` | `vision_ffmpeg_denoise.py`, `_freq.py`, `_spatial.py`, their `vision_filters_*` | `hqdn3d bitplanenoise pp7 removelogo nlmeans vaguedenoiser dctdnoiz owdenoise fftdnoiz fftfilt convolve xcorrelate deblock bilateral dblur` (`smartblur sab` wait for scale) |
-| `host.rb` | `vision_host.py` | render and compile (not `load`: nothing runs a kernel from Ruby yet) |
+| `host.rb`, `load.rb` | `vision_host.py` | render and compile; `load` through Fiddle |
+| `run.rb`, `view.rb`, `probe.rb` | `vision_run.py`, `vision_ffmpeg.py`, `vision_filters_content.py` | the runner, the frames a run takes, `mpdecimate decimate thumbnail`, `probe` |
+| `define.rb`, `cv.rb` | `vision_onnx.py`, `vision_cv.py` | `define`, `--custom`, `--lower`; OpenCV's functions (`UopGen::Vision::OpenCV`) |
+
+`tests/lean-pathb/vision/ruby_run.py` runs the commands of `video.py` through both runners and ffmpeg (the two runners' files
+must be the same bytes), and compares the models of `define.rb` and `cv.rb` with Python's.
 
 Not ported, and refused by name where a command asks: `scale` and a `format` that converts, sources, float frames,
-`mergeplanes`, `--custom` (`define`), `--like` (`probe`), `--lower` on a model from a file, the runner, the OpenCV binding.
+`mergeplanes`.
 
 ## Conventions
 
@@ -59,5 +64,4 @@ Each line can be done by itself, in new files; only the first is needed by other
 | noise | `smartblur sab` (`blurred` of `vision_swscale.py`) | scale |
 | keys, transitions | `vision_ffmpeg_key.py`, `vision_filters_key.py`, `_xfade.py` | |
 | sources and floats | `vision_ffmpeg_sources.py`, `_moving.py`, `_float.py`; `_source` in `graph.rb`, `host_float.rb` in `host.rb` | |
-| running | `vision_run.py`, `vision_cv.py`, `vision_host.load` (Fiddle), `define`, `probe` | scale |
 | tests | `tests/lean-pathb/vision/{front,frames,video}.py` | running |

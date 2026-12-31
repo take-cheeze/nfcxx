@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 # The operators of the custom domains and their lowering to ai.onnx: the core of scripts/vision_onnx.py in Ruby.
 # A filter that the proved compiler (lean/Vision) has is a line of its text interface (OPS); one that is written on planes with
-# Ints is registered with `written`. Python's `define` and `build_custom` (the --custom route) are not ported.
+# Ints is registered with `written`. `define` and `build_custom` (the --custom route) are define.rb.
 require "open3"
 require_relative "ints"
 
@@ -88,12 +88,15 @@ module UopGen
       # A node of the operator; its attributes are all given. inp, out: a name, or the names of the planes. Floats are rounded
       # to float32, as protobuf's attribute holds them.
       def custom_node(domain, name, inp, out, **attrs)
-        want = (WRITTEN[[domain, name]] || OPS.fetch([domain, name]))[0]
+        want = (WRITTEN[[domain, name]] || OPS.fetch([domain, name]) { raise unsupported(name) })[0]
         attrs = attrs.to_h { |k, v| [k.to_s, v.is_a?(Float) ? Vision.f32(v) : v == true ? 1 : v == false ? 0 : v] }
         raise Error, "#{domain}::#{name} has the attributes #{want.empty? ? 'none' : want.join(', ')}" unless attrs.keys.sort == want.sort
 
-        OnnxModel::Node.new(name, domain, "", Array(inp).dup, Array(out).dup, attrs)
+        OnnxModel::Node.new(name, domain, "", Array(inp).dup, Array(out).dup, attrs.sort.to_h) # as helper.make_node writes them
       end
+
+      # an operator of a module that is not ported
+      def unsupported(name) = Error.new("the operator #{name} is not supported (there are #{WRITTEN.keys.map(&:last).sort.join(', ')})")
 
       def written?(node) = WRITTEN.key?([node.domain, node.op_type])
 
@@ -188,7 +191,7 @@ module UopGen
 
       # [sizes of the results, nodes, initializers] of a node of WRITTEN for inputs of these sizes.
       def write(node, sizes, prefix = "")
-        want, f = WRITTEN.fetch([node.domain, node.op_type])
+        want, f = WRITTEN.fetch([node.domain, node.op_type]) { raise unsupported(node.op_type) }
         raise Error, "#{node.domain}::#{node.op_type} has the attributes #{want.join(', ')}" unless node.attrs.keys.sort == want.sort
 
         g = Ints.new(prefix)
@@ -211,7 +214,9 @@ module UopGen
         def initialize(model)
           @nodes = model.graph.nodes
           @known = {}
-          model.graph.inputs.each { |v| @known[v.name] = [v.dtype, v.dims] if v.dims }
+          [*model.graph.inputs, *model.graph.value_info.values, *model.graph.outputs].each do |v|
+            @known[v.name] ||= [v.dtype, v.dims] if v.dims && !v.dims.empty? && v.dims.all?(Integer)
+          end
           @made = {}
           @nodes.each { |n| n.outputs.each { |o| @made[o] = n } }
         end
@@ -224,6 +229,11 @@ module UopGen
 
           got = case n.op_type
                 when "Identity" then shape(n.inputs[0])
+                when "Cast"
+                  _, d = shape(n.inputs[0])
+                  d && [n.attrs["to"], d]
+                when "Add", "Sub", "Max", "Min", "BitwiseAnd", "BitwiseOr", "BitwiseXor" # an image and one, or a number
+                  n.inputs.filter_map { |i| shape(i) }.first
                 when "Constant" then [n.attrs["value"].dtype, n.attrs["value"].dims]
                 when "Transpose"
                   e, d = shape(n.inputs[0])
@@ -252,13 +262,28 @@ module UopGen
         def set(name, size) = @known[name] = [Onnx::UINT8, [1, 1, *size]]
       end
 
+      # What the subgraphs of a node read or give: they may name any value.
+      def read_inside(node, into)
+        node.attrs.each_value do |a|
+          next unless a.is_a?(OnnxModel::Graph)
+
+          a.nodes.each do |m|
+            m.inputs.each { |name| into[name] = true }
+            read_inside(m, into)
+          end
+          a.outputs.each { |v| into[v.name] = true }
+        end
+      end
+
       # A model without custom nodes, in place. Filters in a row, with nothing else reading what is between them, are fused.
-      def lower(model)
+      # -> the sizes of its images
+      def lower(model, keep_imports: false)
         g = model.graph
         readers = {}
         inside = g.outputs.to_h { |v| [v.name, true] }
         g.nodes.each_with_index do |n, i|
           n.inputs.each { |name| (readers[name] ||= []) << i }
+          read_inside(n, inside)
         end
         sizes = Sizes.new(model)
         nodes = []
@@ -298,8 +323,8 @@ module UopGen
           sizes.set(last, size)
         end
         g.nodes = nodes
-        model.opsets = model.opsets.reject { |d, _| DOMAINS.include?(d) }
-        model
+        model.opsets = model.opsets.reject { |d, _| DOMAINS.include?(d) } unless keep_imports
+        sizes
       end
 
       # What a model imports whose custom nodes are not defined yet.

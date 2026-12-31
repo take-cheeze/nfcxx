@@ -1,7 +1,8 @@
 # frozen_string_literal: true
-# The frames of a graph as a model: to_model and frame_model of scripts/vision_ffmpeg.py in Ruby (without --custom).
+# The frames of a graph as a model: to_model and frame_model of scripts/vision_ffmpeg.py in Ruby .
 require_relative "graph"
 require_relative "reports"
+require_relative "define"
 
 module UopGen
   module Vision
@@ -11,13 +12,13 @@ module UopGen
       def later(name, k) = k == 0 ? name : "#{name}@#{k}"
 
       # The model of a command's filters. size: [W, H], if the command does not say. edge: see Frame.
-      def to_model(command, size: nil, like: STOCK, edge: [], timing: nil)
+      def to_model(command, size: nil, custom: false, like: STOCK, edge: [], timing: nil)
         c = parse_command(command)
         raise Error, "more than one input: scripts/vision_run.py runs those" if c[:inputs] > 1
         raise Error, "the command's size is #{c[:size][0]}x#{c[:size][1]}" if size && c[:size] && size != c[:size]
 
         w, h = c[:size] || size || [nil, nil]
-        frame_model(filters(c[:graph], w, h, c[:pix_fmt], like: like, after: c[:after], flags: c[:flags], edge: edge, timing: timing))
+        frame_model(filters(c[:graph], w, h, c[:pix_fmt], like: like, after: c[:after], flags: c[:flags], edge: edge, timing: timing), custom: custom)
       end
 
       def planes_of(f, v, times)
@@ -31,8 +32,9 @@ module UopGen
 
       def image(name, size) = Onnx.value(name, Onnx::UINT8, [1, 1, *size])
 
-      # The model that makes a Frame, or the frames of a list: a Onnx::Model without custom nodes.
-      def frame_model(frames)
+      # The model that makes a Frame, or the frames of a list: a Onnx::Model without custom nodes, or with custom: the bytes of
+      # one that keeps them and has their definitions.
+      def frame_model(frames, custom: false)
         frames = frames.is_a?(Array) ? frames : [frames]
         frame = frames[0]
         videos = frame.inputs.map { |v, made| [v, Frame.new(*made)] } # the prefix of the planes of each, and a frame of its kind
@@ -97,9 +99,9 @@ module UopGen
         images = fed.flat_map { |v, f| planes_of(f, v, times) }
         graph = Onnx.graph(nodes, "ffmpeg", images + numbers + kept_in, planes_of(frame, "y", (0...frames.size).to_a) + kept_out)
         model = Onnx.model(graph, Nodes.imports, 8)
-        Nodes.lower(model)
+        Nodes.lower(model) unless custom
         props(model, frames, frame, first, videos, times, counted, states)
-        model
+        custom ? Define.define(Onnx.serialize(model)) : model
       end
 
       # For who runs it on frames that say what they are (tools/vision-gst)
