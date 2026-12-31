@@ -4433,15 +4433,115 @@ times as many runs of a candidate, 6322 -> 6617 in all; a profile of `tools/path
 under `search_members`), which is within the noise of the elapsed time of the census (289 to 400 s for the old checker, 338 to
 421 s for the new one, four files at a time on a shared machine).
 
-Two gaps that this work found and did not change, since they are older than it and closing them refuses programs that pass today:
+Two gaps that this work found, older than it, are closed in the next section.
 
-- An argument that inference makes `(external T)` (the body stores it into an external field, say) accepts memory that a local
-  owns at the call (a vector's `data()`), and nothing ties the stored pointer to that owner: `V v; { std::vector<G> a(3); set(v,
-  a.data()); } return v.o->x;` passes. The new rules add no `external` argument.
-- A function that passes its pointer argument on to a `(span T)` or `cstr` callee, unmoved, is itself `(read T)`: the callee's
-  extent is taken as the one element of the wrapper's region, so `char b[8]; b[0] = 1; f(b, 8);` with `f` calling `hash_bytes(s,
-  n)` passes though the tail is not initialized. `(held K OFF span)` does not have this gap (the refusal names the argument, and
-  inference makes it a span).
+#### Sixth round: two soundness gaps (owned memory for an external argument, a pointer passed on to a span)
+
+`tests/pathb-borrow/members/external_owned_*.cpp`, `span_forward_*.cpp`, `string_view_cstr_*.cpp`; `tests/borrowck/cases/released_bad.cpp`
+(`kept::bad_set`), `helpers_ok.cpp` (`say`, the form on the driver's IR, which has source locations) and `released_ok.cpp` (`kept::ok_set`, `ok_alive`). Both programs below were accepted, in the gate's view and the
+driver's.
+
+**An inferred `(external T)` argument took memory that a local owns.**
+
+```cpp
+struct V { [[nfcxx::external]] G *o; };
+void set(V &v, G *g) { v.o = g; }             // inferred: (args (init V) (external G))
+V v; { std::vector<G> a(3); set(v, a.data()); } return v.o->x;
+```
+
+The store of `g` into the external field makes `g` an external argument (`external-argument`, `check_marked_store`). At a call, the
+`external` branch of `apply_call_effects` accepted memory that a place owns (`a.data()` is `owned:LOAN`) with the owner's loan live
+at the call. That rule was written for a declared contract, whose callee does not keep the pointer (printf's format, `operator
+delete`); an inferred external argument is one that the body may keep, and after the call the field holds `external`, which nothing
+ends. The direct store, `v.o = a.data()`, was already `external-field`. Now:
+
+- A call that gives owned memory to an inferred external argument is refused: `external-only call argument that the callee may keep
+  names memory a place owns`. The use may be fine (the owner still alive, `external_owned_alive_refused.cpp`): the kept pointer
+  carries no loan that could say so, so it is a refusal and not an error.
+- Unless the summary says `(passed K shared)` or `(passed K exclusive)`: the body only passes argument `K` on to callees that do
+  not keep it. Inference adds the form (`SummaryInference#tell_passed`): the body is run once more with its external arguments as
+  regions (a span for a scalar, a read for a struct with a record, address only for `void`), and where all that is reported is
+  `external-argument` for those regions, each from a call whose callee is known not to keep the pointer, the argument is passed on
+  only. A region's pointer that is stored anywhere, returned or written through is reported by that run, and a refusal ends it, so
+  what is left is passing it on. The callees known not to keep one are `operator delete` and `free` (exclusive: they end the
+  memory), a variadic callee's named pointer (shared: the format), and a function whose inferred summary says `passed` itself. Any
+  other declared external argument may keep the pointer (the constructor of a `std::unique_ptr`, `__cxa_atexit`):
+  `external_owned_kept_refused.cpp`. A function that calls itself gets the form only when every external argument is passed on
+  only: the run takes the self call as its own hypothesis, so `f(h, g)` in `f(g, h)` would hide that `g` is kept where `h` is
+  (`external_owned_recursive_refused.cpp`). With the form a caller's owned memory is checked as for those callees: the owner's loan live,
+  and exclusive where one frees (`external_owned_passed_ok.cpp`, `external_owned_freed.cpp`). Like `(outside K)`, the form is
+  written by inference and read by the checker only, not by the QBE emitter.
+- What an external argument takes otherwise is unchanged: a pointer the caller was given itself, a global's address, the heap, null
+  (`external_owned_param_ok.cpp`); a local is `external-only call argument may name local storage` as before.
+
+The same program with a `std::unique_ptr<G>` passes `a.get()`, which is external memory by its contract (the heap), so the call is
+accepted; the use after the `unique_ptr` ended is `HeapWalk`'s to find ("Heap memory after its release"), and it did not, because
+the end of a `unique_ptr` forgot every place that another name reaches (`v`, whose address `set` was given): the destructor of the
+managed object may write there. Where `default_delete<T>::operator()` in the module is one call of `operator delete` and nothing
+else (`HeapUse#plain_deleter?`: `T` has no destructor), the end or `reset()` of a local `unique_ptr<T>` writes its own
+pointer only, and nothing is forgotten: `use-after-free: a` in `kept::bad_set`. With a destructor that writes the field
+(`kept::ok_set`) the place is forgotten as before. With `new` and `delete` the error was found already.
+
+Not closed: a declared external argument still takes owned memory whatever its callee does with it (`std::unique_ptr<G> u(v.data())`
+passes; the contract is trusted), and `drop(v.data())` with a `drop` that frees is accepted as `operator delete(v.data())` is, when
+no other loan of `v` is live (the vector's own second release is not seen). These are older limits of the walk for released
+heap memory, and a pointer that an inferred external argument takes as heap memory meets them: `std::shared_ptr::get()`,
+`std::unique_ptr<T[]>::get()` and `up->data()` of a `unique_ptr<std::vector<T>>` given to `set` are accepted where the owner ends
+before the use (the first two are reported with a direct store), and so is a use after `a = nullptr` or
+`a.reset(new T)` once `v`'s address has been given away, with or without `set`.
+
+**A pointer argument passed on, unmoved, where the callee reads or writes on.**
+
+```cpp
+unsigned f(const char *s, unsigned long n) { return hash_bytes(s, n); }   // hash_bytes: (span char); f was (read char)
+char b[8]; b[0] = 1; return f(b, 8);                                       // reads b[1..7]
+```
+
+In the body of `f`, `s` is a region of one `char`, and the extent of a string, span or counted argument was taken to be the rest of
+the object the pointer names (`extent_width`), here that one element, which the caller of `f` checked. Now a string, span or
+counted argument of unknown extent (`cstr`, `span`, a count that is not a constant) that names argument memory without a `(span T)`
+contract is refused, `string or counted argument of unknown extent` (`lone_region?`), when the region is one scalar or one pointer,
+or a struct or union of which the byte is in no array member (`(const char *)s` of a `const S *s`, `memcpy(d, s, n * sizeof(S))`: the
+caller may have an array of `S`; `span_forward_struct_refused.cpp`, `span_forward_union_refused.cpp`). For a callee that only reads, the refusal names the argument
+and inference tries `(span T)` for it, as it does for pointer arithmetic, so `f` is `(span char)` and its caller must show the rest
+of the buffer initialized (`span_forward_refused.cpp`; two wrappers and one that calls itself, `span_forward_two_refused.cpp`,
+`span_forward_ok.cpp`; `strlen`, `span_forward_cstr_refused.cpp`). Kept as they were: a string or count that starts in an array
+member of a struct argument (`strlen(s->name)`: it ends in the struct, `span_forward_struct_ok.cpp`), a constant count that fits the
+region (`memcpy(d, s, sizeof(S))`), and a span argument passed on.
+
+- A wrapper of a callee that **writes** as far as a count goes (`memcpy`'s destination, `memset`, `read`) has no summary: a span is
+  read only (`span_forward_count_refused.cpp`). Before, its argument was `(write T)`, one element that the caller had to have
+  initialized: a false `uninitialized` for `char c[8]; copy(c, b, 8);`, and an overflow unseen.
+- `std::string::_S_copy`, `_S_move` and `_S_assign` have contracts (`(counted-init char K)`: exactly `n` characters, `memcpy`'s
+  form). Their inferred summaries took one `char` for `n` of them, which this rule refuses. `_S_copy_chars`, which computes its
+  count from two iterators, has no summary any more.
+- A null constant for a `(span T)` argument of an inferred summary is accepted as it is for a read one.
+- An argument that a run finds passed on as external memory after a refusal's hint made it a span becomes external (span is the
+  last choice of the search; the move back was missing).
+- `std::string_view(const char *)` has a contract now (`pathb-string.effects`: a `cstr` source, `(into 0 8 (from-arg 1 0
+  shared))`). Its inferred summary read one character (the body calls `char_traits::length`); as a wrapper it would need a span
+  source for an `into` effect, which the contract forms do not have. A string's window ends the read, as for `strlen`
+  (`string_view_cstr_ok.cpp`, `string_view_cstr_uninit_refused.cpp`). A first-party constructor of that shape (`p(s), n(strlen(s))`)
+  has no summary any more.
+- A wrapper of a string function is a span, which is stricter than the callee's own `cstr`: a local buffer that `snprintf` filled
+  must be initialized to its end to be passed to the wrapper, where the string function itself takes the string's window. A
+  `cstr` contract is trusted at calls only and not inferred.
+
+With mutual recursion neither function has a summary in the gate's view, as before; with `--assume-calls` both get `(external T)`
+and a local buffer is `external-only call argument may name local storage` (partly checked).
+
+Measured on the lowered IR of the same 249 files, the checker before and after (gate view, CRuby): no lifetime error before or
+after, and the same 18701 refused functions, none newly refused. Inferred summaries go from 28570 to 28437: 112 are of functions
+that have a contract now (84 `std::string_view(const char *)`, 23 `_S_copy`, 5 `_S_move`), 20 of `_S_copy_chars`, and one is of a
+lambda that gives a vector element to the copy constructor of a `std::optional<std::string>`, whose inferred source is external
+(a conservative refusal: that constructor keeps no pointer). Of the summaries that changed, 720 gain `(passed K ...)`, 690 have a
+`span` where they had a `read`, and 23 (all `std::string::_M_destroy`) take their string as `write`, since the deallocator they
+reach now asks for the owner's loan exclusively. On the ten files that cost the most, the runs of a candidate go from 15679 to
+16049 (454 of them `tell_passed`'s) and the checker's CPU time from 116 to 120 s.
+
+A wrapper that copies a count of bytes to a plain `char *` (`char *copy(char *d, const char *s, unsigned long n) { return (char *)
+memcpy(d, s, n); }`) had a summary and has none; `tests/pathb-borrow/provenance2/memcpy_return_{ok,dangling}.cpp` use array
+members now.
 
 ## Rust frontend boundary
 

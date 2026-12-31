@@ -112,6 +112,20 @@ int ok_cmp(int n) { X a(n); int *q = a.get(); a.set(3); return q == a.get() ? n 
 int ok_cur(int n) { std::vector<int> v(3, n); Cur c(v); { std::vector<int> w(2, 1); Cur d(w); n += d.next(); } return n + c.next(); }
 int ok_guard(int n) { int v = n; { G g(v); v = 9; n += v; } return v + n; }
 }
+// The shape of kept::bad_set of released_bad.cpp, with an object whose destructor puts another pointer where the kept one was, and
+// with a use before the unique_ptr ends.
+namespace kept {
+struct W;
+struct H { int x; W *back; H *next; ~H(); };
+struct W { H *o; };
+H::~H() { if (back) back->o = next; }
+void set(W &w, H *h) { w.o = h; }
+int ok_set(int n) { H last{n, nullptr, nullptr}; W w; { std::unique_ptr<H> a(new H{n + 1, &w, &last}); set(w, a.get()); } return w.o->x - n; }
+struct G { int x; };
+struct V { G *o; };
+void setg(V &v, G *g) { v.o = g; }
+int ok_alive(int n) { V v; std::unique_ptr<G> a(new G{n}); setg(v, a.get()); int r = v.o->x; a.reset(new G{n}); setg(v, a.get()); return r - v.o->x; }
+}
 int main() {
   int sum = 0;
   for (int i = 0; i < 4; i++) sum += 0 + opt::ok_before(i) + opt::ok_again(i) + opt::ok_refill(i) + opt::ok_refill2(i) + opt::ok_assign(i) + opt::ok_other(i)
@@ -124,6 +138,6 @@ int main() {
       + adv::ok_goto(i) + adv::ok_pick(i) + adv::ok_put(i) + adv::ok_placement(i) + adv::ok_optlam(i) + adv::ok_optptr(i)
       + adv::ok_optmove(i) + adv::ok_optmove2(i) + adv::ok_optswap(i) + adv::ok_optcond(i) + adv::ok_uptrtake(i) + adv::ok_fn(i)
       + adv::ok_tupref(i) + adv::ok_map(i) + adv::ok_throw(i) + adv::ok_arr(i) + adv::ok_steal(i) + adv::ok_cmp(i)
-      + adv::ok_cur(i) + adv::ok_guard(i);
+      + adv::ok_cur(i) + adv::ok_guard(i) + kept::ok_set(i) + kept::ok_alive(i);
   return sum == 0;
 }

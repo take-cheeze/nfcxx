@@ -1,5 +1,10 @@
 // Valid callers of helpers.h: nothing is reported, and every function is checked whole.
 #include "helpers.h"
+#include <cstdio>
+#include <string>
+// A string's characters for a wrapper that only passes its pointer on, `(passed 0 shared)`.
+NI void say(const char *m) { fprintf(stderr, m); }
+int f_say() { std::string s(""); say(s.c_str()); return 1; }
 int f_walk() { return walk(global_obj()); }
 int f_kind() { Value v; rebind(v); return is_kind(v, 1); }
 int f_local() { Value v; int z = 3; { int *p = &z; z += is_kind(v, *p); } return z; }
@@ -19,6 +24,6 @@ int main() {
 	State s{stack + 1, stack};
 	bits.k = 5;
 	bool ok = f_walk() == 3 && f_kind() == 1 && f_local() == 3 && f_guard(s) == 1 && s.sp == stack + 1 && f_move(7) == 5 && f_place(7) == 7 &&
-	          f_null() == 3 && f_array() == 2 && f_bits(&bits) == 5 && f_pair() == 10 && f_shape(&sq) == 2 && f_shape(&pt) == 3;
+	          f_null() == 3 && f_array() == 2 && f_bits(&bits) == 5 && f_pair() == 10 && f_shape(&sq) == 2 && f_shape(&pt) == 3 && f_say() == 1;
 	return ok ? 0 : 1;
 }
