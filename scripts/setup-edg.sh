@@ -92,6 +92,9 @@ DEFS
   # any ARM64 target is an int (targ_def.h). An executable links EDG's own guard functions, which agree, but a shared library
   # takes libc++abi's, which write 8 bytes: into the next guard, whose static was then taken as already constructed.
   echo '#define TARG_IA64_ABI_USE_INT_STATIC_INIT_GUARD 0' >> "$out/src/includes/cmake_defines.h"
+  # GNU vector types (__attribute__((vector_size))): EDG's Linux base has them and its macOS base does not, so the front end
+  # called the attribute unknown and took the type as its element. clang, which compiles the generated C, has the types.
+  echo '#define GNU_VECTOR_TYPES_ALLOWED 1' >> "$out/src/includes/cmake_defines.h"
   cd "$out"
   ninja bin/cpfe bin/edg_prelink lib/libC.a
   "$root/scripts/edg-complex.sh" "$([ "${NFCXX_EDG_TARGET:-}" = macos-arm64 ] && echo "${NFCXX_CC:-$root_cc}" || echo "${NFCXX_CC:-gcc}")"

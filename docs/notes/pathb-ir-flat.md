@@ -99,7 +99,7 @@ process's work, the sizes of the functions and the names each part uses.
 ## Lanes
 
 The compiled helper has worker threads (`ThreadRactor`, `mrbbc-thread-ractor.md`; x86-64 Linux, where it is built with 8-byte
-values), and with `--jobs=N` it does four things by up to 8 lanes (`FlatLanes`), each a thread that reads this process's
+values), and with `--jobs=N` it does five things by up to 8 lanes (`FlatLanes`), each a thread that reads this process's
 objects and whose results the process takes over without a copy:
 
 - **Leaving out what is unused** (`FlatPrefilter`). The text is cut as for reading, and each lane finds the chunks of its
@@ -110,6 +110,11 @@ objects and whose results the process takes over without a copy:
   one reader meets the names in, and each lane's atoms get the numbers one reader gives them: the forms are the same,
   number for number. A piece that a lane cannot read (a cut that was no boundary, a text no reader takes) sends the whole
   text to one reader.
+- **The inliner's first walk.** Before its first round the inliner needs of every function its size and cost, the calls
+  it makes, its largest register, the functions it calls directly (for the call cycles) and what in its body refuses a
+  copy: one walk of each function by a lane (`walk_range`), which writes nothing of the pass. The rounds that make the
+  copies are one thread's: a copy's number, the size limits and what a later caller sees of a callee all depend on the
+  copies made before it.
 - **Measuring.** `--parts` needs every function's size before it lays the parts out: the lanes measure, each about the same
   number of nodes, and the layout is one thread's.
 - **The parts' text.** A lane for each part collects the names it uses and writes its forms to a String; the lists that
@@ -139,9 +144,18 @@ its end. `NFCXX_IR_FLAT_TIMES=1` prints each step's time. A lane is slower than 
 cold, and the processor gives eight busy cores less than one), so a step under about 50 ms gains little, and the steps that
 are left are the ones that are one thread's by nature.
 
+With the inliner's first walk by lanes (and a rewritten caller put together in arrays of its own instead of a buffer that
+is then copied), the inliner takes 117 ms on `sqlite3.c` where it took 165, all passes 583 where they took 638 and the
+compile 1.86 s where it took 1.94; the object is the same and the passes' peak memory 442 MB where it was 421. Of those
+117 ms about 20 are the walk and 50 the copies; some 35 are the collector's, which runs as the rewritten callers are
+allocated. A collection walks every array of the module, so the passes as a whole spend 70 to 120 ms in it here. A later
+first collection (`gc_first: 128` in `scripts/nfcxx-mrbbc.rb`) takes 24 ms off this file but adds 15 to 18 MB to a
+unit of ordinary size, which no collection slows: not done. Freezing the functions' arrays (the runtime's tenured objects) was tried
+too and measured no faster.
+
 The 8-byte layout alone is a quarter faster than the 4-byte one here and a third larger; the lanes' garbage is not collected
-until they end, which is the rest of the memory. The object is the same. What is left of the passes is the inliner (0.32 s),
-which follows the module's call graph, and the hoist of pure calls (0.10 s), whose rewrite is one thread's.
+until they end, which is the rest of the memory. The object is the same. What is left of the passes is the inliner's rounds,
+which follow the module's call graph, and the hoist of pure calls (0.10 s), whose rewrite is one thread's.
 
 ## What it does not take
 

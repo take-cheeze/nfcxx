@@ -335,7 +335,8 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
   auto &dead_syms = std::get<136>(plans);
   auto &word_store = std::get<137>(plans);
   auto &word_load = std::get<138>(plans);
-  auto &vec = std::get<139>(plans);
+  auto &word_loads = std::get<139>(plans);
+  auto &vec = std::get<140>(plans);
     const mrb::Insn &in = insns[idx];
     // CASE_LIT: the kind of the literal of a `when` at i (its load, a MOVE of the subject and the send of ===, one straight run
     // of the same function or region), or kCaseNone
@@ -3756,6 +3757,18 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
       case mrb::OP_SEND:
         // WORD_LOAD: `s.byteslice(at, 4).unpack1("V")`: the word is read in place and the code goes past the unpack1, or the
         // three instructions run as anywhere
+        // WORD_LOADS: `a, b, c = s.byteslice(at, 24).unpack("q<q<q<")`: the words are read in place into the AREFs' registers
+        // and the code goes past the last AREF, or the instructions run as anywhere
+        if (const std::vector<int> words = word_loads(idx); !words.empty()) {
+          const std::size_t last = idx + 2 + words.size();
+          std::string &done = piece.far[last];
+          if (done.empty()) done = done_label(c);
+          std::vector<std::string> dsts;
+          std::string clears;
+          for (std::size_t w = 0; w < words.size(); ++w) dsts.push_back(c.reg(insns[idx + 3 + w].args.at(0)));
+          for (std::size_t j = idx + 1; j <= last; ++j) clears += piece_clear(j);
+          emit_str_words(c, dsts, c.reg(x[0]), c.reg(x[0] + 1), c.reg(x[0] + 2), words, clears, "(goto " + done + ")");
+        }
         if (const int word = word_load(idx); word != 0) {
           std::string &done = piece.far[idx + 2];
           if (done.empty()) done = done_label(c);
@@ -7221,6 +7234,97 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     const std::string format = pool_at(irep, lit.args.at(1), lit.pc).s;
     return format == "v" ? 2 : format == "V" || format == "L<" ? 4 : format == "l<" ? 0x104 : format == "Q<" ? 8 : format == "q<" ? 0x108 : 0;
   };
+  // WORD_LOADS: the SEND at idx is the byteslice of `a, b, c = s.byteslice(at, n).unpack("q<q<q<")`: the byteslice, the format
+  // and the unpack as WORD_LOAD's three instructions, the format two to eight of its words, and right after them one AREF
+  // for each word in order, into registers that are not the temporaries. Nothing else reads the Array: its register is
+  // written again before anything reads it, on every way from the last AREF (reg_dead_after). The words' sizes in bytes, each
+  // plus 0x100 for a signed one, or none.
+  std::map<std::size_t, std::size_t> wl_index;  // pc -> index, made at the first candidate
+  auto reg_dead_after = [&](std::size_t from, unsigned r) {
+    if (wl_index.empty()) {
+      for (std::size_t i = 0; i < insns.size(); ++i) wl_index[insns[i].pc] = i;
+    }
+    std::set<std::size_t> seen;
+    std::vector<std::size_t> work{from};
+    auto to_pc = [&](std::size_t pc) {
+      const auto it = wl_index.find(pc);
+      if (it == wl_index.end()) return false;
+      work.push_back(it->second);
+      return true;
+    };
+    while (!work.empty()) {
+      const std::size_t i = work.back();
+      work.pop_back();
+      if (i >= insns.size()) continue;  // (the end of the code)
+      if (!seen.insert(i).second) continue;
+      const mrb::Insn &m = insns[i];
+      const RegUse u = reg_use(m);
+      if (u.all || std::find(u.use.begin(), u.use.end(), r) != u.use.end()) return false;
+      if (std::find(u.def.begin(), u.def.end(), r) != u.def.end()) continue;
+      switch (m.op) {
+        case mrb::OP_JMP:
+          if (!to_pc(jump_target(m, s16(m.args.at(0))))) return false;
+          break;
+        case mrb::OP_JMPIF: case mrb::OP_JMPNOT: case mrb::OP_JMPNIL:
+          if (!to_pc(jump_target(m, s16(m.args.at(1))))) return false;
+          work.push_back(i + 1);
+          break;
+        case mrb::OP_RETURN: case mrb::OP_RETURN_BLK: case mrb::OP_RETSELF: case mrb::OP_RETNIL: case mrb::OP_RETTRUE:
+        case mrb::OP_RETFALSE: case mrb::OP_BREAK: case mrb::OP_ERR: case mrb::OP_STOP:
+          break;
+        case mrb::OP_ENTER: case mrb::OP_JMPUW:
+          return false;
+        default:
+          work.push_back(i + 1);
+          break;
+      }
+    }
+    return true;
+  };
+  auto word_loads = [&](std::size_t idx) {
+    std::vector<int> words;
+    const mrb::Insn &in = insns[idx];
+    if (g_compact || !ary_index_inline() || g_value_bytes == 4 || in.op != mrb::OP_SEND || in.args.at(2) != 2 ||
+        idx + 4 >= insns.size() || in.pc == pend_leave || ext_prefix(in) || !irep.catches.empty())
+      return words;
+    const unsigned a = in.args.at(0);
+    if (a < irep.nlocals || idx < def_run_end || idx < lit_run_end || vsites.calls.count(idx) != 0 || fret_site(idx) != 0) return words;
+    for (unsigned r = a; r <= a + 2; ++r) {
+      if (unboxed.count(r) != 0 || flt_local.count(r) != 0) return words;
+    }
+    for (std::size_t j = idx + 1; j <= idx + 2; ++j) {
+      if (!straight(idx, j) || vsites.calls.count(j) != 0 || fret_site(j) != 0) return words;
+    }
+    const mrb::Insn &lit = insns[idx + 1], &unpack = insns[idx + 2];
+    if ((lit.op != mrb::OP_STRING && lit.op != mrb::OP_FSTRING) || lit.args.at(0) != a + 1 || unpack.op != mrb::OP_SEND ||
+        unpack.args.at(0) != a || unpack.args.at(2) != 1)
+      return words;
+    if (sym_at(irep, in.args.at(1), in.pc) != "byteslice" || sym_at(irep, unpack.args.at(1), unpack.pc) != "unpack" ||
+        !ary_operand_core(sh, "byteslice") || !ary_operand_core(sh, "unpack"))
+      return words;
+    const std::string format = pool_at(irep, lit.args.at(1), lit.pc).s;
+    std::vector<int> found;
+    for (std::size_t at = 0; at < format.size();) {
+      const bool le = at + 1 < format.size() && format[at + 1] == '<';
+      const char d = format[at];
+      const int word = d == 'v' && !le ? 2 : d == 'V' && !le ? 4 : d == 'L' && le ? 4 : d == 'l' && le ? 0x104 : d == 'Q' && le ? 8 :
+                       d == 'q' && le ? 0x108 : 0;
+      if (word == 0) return words;
+      found.push_back(word);
+      at += le ? 2 : 1;
+    }
+    if (found.size() < 2 || found.size() > 8 || idx + 2 + found.size() >= insns.size()) return words;
+    for (std::size_t w = 0; w < found.size(); ++w) {
+      const std::size_t j = idx + 3 + w;
+      const mrb::Insn &aref = insns[j];
+      if (aref.op != mrb::OP_AREF || aref.args.at(1) != a || aref.args.at(2) != w || !straight(idx, j)) return words;
+      const unsigned d = aref.args.at(0);
+      if ((d >= a && d <= a + 2) || d == 0 || d >= irep.nregs || unboxed.count(d) != 0 || flt_local.count(d) != 0) return words;
+      if (vsites.calls.count(j) != 0 || fret_site(j) != 0) return words;
+    }
+    if (!reg_dead_after(idx + 3 + found.size(), a)) return words;
+    return found;
+  };
   // RANGE_INDEX: the RANGE at idx is only the index of the GETIDX right after, `x[a..b]` (temp_read, core_op).
   std::string range_got;
   auto range_site = [&](std::size_t idx) {
@@ -7522,7 +7626,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   } cmpd;
   IcondSite icnd;  // INLINE_COND: the last call before a jump that tests it
   // the plans lower_insn reads, tied once (lower_insn binds them in this order)
-  auto plans = std::tie(ary_fuse, base_exit_ok, blk_flow, clause_end, clause_starts_at, clo_reuse, def_run, def_run_end, dm_body, elided_pc, emit_direct_self_def, emit_pending_exit, emit_pops, emit_protect, emit_protect_nested, emit_return, ends, ens, ensure, ensure_at, ensure_end, ensure_errinfo_unknown, ensure_pops, ensure_raise, esc, far_getidx, farg_at, farg_src, fidx_site, float_operator, float_unbox, flt_local, flt_region_edge, flt_rfret, flt_rret, flt_switch, fname, fnew_site, fparams, fpin, frame_regs, fret_fold, fret_fold_emit, fret_site, fset_move, fused_ctx, fused_pc, fused_var, getiv_site, hc, host, insns, irep, iter_blocks, iter_sites, kind, known, landing, lit_code, lit_run_end, live_nil, loads, make_run_stops, materialize, mixed, mname, move_unbox, mret_arefs, mret_site, nest, ntok, oc, opt, pend_leave, pend_leave_check, pend_targets, pops, pr, pvf_expose_reads, pvf_held_until, pvf_own, pvf_return, pvf_upvar, reg2, reg_overwritten, region_at, regions, rescue, rt, run_stops, self_copy, sh, single, starts, strlit_eq_idx, strlit_frozen, strlit_item, strlit_len, two, two_pcs, ty_of, tyf, unboxed, unknown_rt, ver, vr_failed, vrest, vsites, xclause_at, lit_words, const_rom, case_site, ary_inc, inc_strs, ary_operand, ary_opnds, opnd_done, chr_site, chr, range_site, range_got, piece, piece_next, piece_clear, own_add, chrl, chr_answers, chr_make, join_own, str_arg, far_append, piece_op, own_match, match_slot, cmpd, icnd, dead_syms, word_store, word_load, vec);
+  auto plans = std::tie(ary_fuse, base_exit_ok, blk_flow, clause_end, clause_starts_at, clo_reuse, def_run, def_run_end, dm_body, elided_pc, emit_direct_self_def, emit_pending_exit, emit_pops, emit_protect, emit_protect_nested, emit_return, ends, ens, ensure, ensure_at, ensure_end, ensure_errinfo_unknown, ensure_pops, ensure_raise, esc, far_getidx, farg_at, farg_src, fidx_site, float_operator, float_unbox, flt_local, flt_region_edge, flt_rfret, flt_rret, flt_switch, fname, fnew_site, fparams, fpin, frame_regs, fret_fold, fret_fold_emit, fret_site, fset_move, fused_ctx, fused_pc, fused_var, getiv_site, hc, host, insns, irep, iter_blocks, iter_sites, kind, known, landing, lit_code, lit_run_end, live_nil, loads, make_run_stops, materialize, mixed, mname, move_unbox, mret_arefs, mret_site, nest, ntok, oc, opt, pend_leave, pend_leave_check, pend_targets, pops, pr, pvf_expose_reads, pvf_held_until, pvf_own, pvf_return, pvf_upvar, reg2, reg_overwritten, region_at, regions, rescue, rt, run_stops, self_copy, sh, single, starts, strlit_eq_idx, strlit_frozen, strlit_item, strlit_len, two, two_pcs, ty_of, tyf, unboxed, unknown_rt, ver, vr_failed, vrest, vsites, xclause_at, lit_words, const_rom, case_site, ary_inc, inc_strs, ary_operand, ary_opnds, opnd_done, chr_site, chr, range_site, range_got, piece, piece_next, piece_clear, own_add, chrl, chr_answers, chr_make, join_own, str_arg, far_append, piece_op, own_match, match_slot, cmpd, icnd, dead_syms, word_store, word_load, word_loads, vec);
   for (std::size_t idx = 0; idx < insns.size(); ++idx) {
     if (vrest.on) idx = vrest_step(idx);
     lower_insn(plans, idx);

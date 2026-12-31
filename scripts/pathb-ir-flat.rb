@@ -38,7 +38,8 @@ class FlatForm
   # What the inliner keeps of a function: sym its name's number, count and cost its size (node_count, node_cost), refs the
   # numbers of the functions it names (one entry per reference), sites its calls of the module's functions (three entries each:
   # the statement's index, the call's, the callee's number), top its largest register number
-  attr_accessor :sym, :count, :cost, :refs, :sites, :top, :head_facts, :body_facts, :info
+  # walked: what a lane found in its body for body_facts ([frame or named, returns, asm]), when a lane walked it
+  attr_accessor :sym, :count, :cost, :refs, :sites, :top, :head_facts, :body_facts, :info, :walked
 
   def initialize(op, span)
     @op = op
@@ -84,11 +85,16 @@ module FlatLanes
   MOST = 8      # lanes: past this the starts and the joins cost what the lanes save
   LEAST = 256   # items for a lane to be worth its start
 
+  # --lanes-min (the tests): lanes for as few items as n each
+  def self.least=(n)
+    @least = n
+  end
+
   # The results of the block for [from, to) of each of up to `jobs` ranges that cover [0, n), in order; nil when there are no such
   # threads here (CRuby, a helper built without them) or too few items, and the caller does the work itself. An error of a lane
   # is raised here, after every lane has ended.
   def self.run(n, jobs, &work)
-    lanes = [jobs, MOST, n / LEAST].min
+    lanes = [jobs, MOST, n / (@least || LEAST)].min
     return nil if lanes < 2
 
     cuts = []
@@ -100,7 +106,7 @@ module FlatLanes
   # same weight, so that no lane is left with the large ones.
   def self.run_by(weights, jobs, &work)
     n = weights.length
-    lanes = [jobs, MOST, n / LEAST].min
+    lanes = [jobs, MOST, n / (@least || LEAST)].min
     return nil if lanes < 2
 
     total = 0
@@ -257,7 +263,8 @@ class FlatIR
     end
   end
 
-  # A text of this size or more is read by several lanes (read_lanes); --lanes-min=BYTES sets it (the tests: small files too)
+  # A text of this size or more is read by several lanes (read_lanes); --lanes-min=BYTES sets it (the tests: small files too;
+  # under FlatLanes::LEAST it is also the items a lane of FlatLanes takes at least)
   LANES_MIN = 1 << 20
   attr_accessor :lanes_min
 
@@ -1210,9 +1217,13 @@ class FlatInline < FlatPass
   # of another unit's function, 0 for a function that several units have; nil without either. shares: the number of such a
   # function's name -> its units. budgets: the growth budget is each unit's own.
   attr_accessor :units, :shares, :budgets
+  # jobs: the lanes the functions are walked by before the first round (FlatLanes)
+  attr_accessor :jobs
 
   def initialize(ir)
     super(ir)
+    @jobs = 1
+    @acc = [0, 0]
     @max_callee = 150
     @max_growth = 2.0
     @max_plain_growth = 0.0
@@ -1245,6 +1256,16 @@ class FlatInline < FlatPass
 
   # Walks the nodes from i to stop: adds to @count and @cost, and to the references refs and the call sites sites.
   def scan(op, span, i, stop, refs, sites)
+    acc = @acc
+    acc[0] = 0
+    acc[1] = 0
+    scan_into(op, span, i, stop, refs, sites, acc)
+    @count += acc[0]
+    @cost += acc[1]
+  end
+
+  # The same, with the count and the cost added to acc[0] and acc[1]: it writes nothing of the pass, so lanes may run it.
+  def scan_into(op, span, i, stop, refs, sites, acc)
     kinds = @ir.kinds
     syms = @ir.syms
     fns = @fns
@@ -1304,8 +1325,40 @@ class FlatInline < FlatPass
       end
       i += 1
     end
-    @count += count
-    @cost += cost
+    acc[0] += count
+    acc[1] += cost
+  end
+
+  # What the first round needs of each of forms[from...to], by one walk that writes nothing shared (a lane's work): the
+  # references, the call sites, the count, the cost, the largest register, the functions it calls directly (nil for what
+  # is no function) and what body_facts reads in the body.
+  def walk_range(forms, from, to)
+    out = []
+    k = from
+    while k < to
+      f = forms[k]
+      k += 1
+      acc = [0, 0]
+      refs = []
+      sites = []
+      scan_into(f.op, f.span, 0, f.op.length, refs, sites, acc)
+      top = 0
+      callees = nil
+      walked = nil
+      if f.sym
+        top = top_register(f)
+        callees = direct_callees(f)
+        walked = walk_body(f)
+      end
+      out << [refs, sites, acc[0], acc[1], top, callees, walked]
+    end
+    out
+  end
+
+  def top_register(f)
+    low = -1    # the largest register is the smallest op
+    f.op.each { |a| low = a if a.is_a?(Integer) && a < low }
+    low == -1 ? 0 : -low - 1
   end
 
   # The facts of f, from a walk of it.
@@ -1365,33 +1418,43 @@ class FlatInline < FlatPass
     return b if b
 
     b = f.body_facts = FlatBody.new
+    w = f.walked || walk_body(f)
+    b.asm = true if w[2]
+    h = head_facts(f)
+    b.refused = w[0] || @cycles[f.sym] || h.ctor || h.weak_attr || (h.noinline && !empty_body?(f)) || signature_refused?(f, w[1])
+    b
+  end
+
+  # What body_facts reads in the body of f: whether it asks for its frame or names printf or itself, its returns, and whether an
+  # asm operand needs a constant.
+  def walk_body(f)
     op = f.op
     span = f.span
     syms = @ir.syms
     kinds = @ir.kinds
-    frame = false
-    named = false    # printf, or the function itself
+    printf = @printf
+    own = f.sym
+    flag = false     # its frame, or printf or the function itself named
+    asm = false
     rets = 0
     i = 2
     n = op.length
     while i < n
       a = op[i]
       if span[i] == 0
-        if a.is_a?(Integer) && a >= 0 && kinds[a] == FlatIR::FUNC && (syms[a] == @printf || syms[a] == f.sym)
-          named = true
+        if a.is_a?(Integer) && a >= 0 && kinds[a] == FlatIR::FUNC && (syms[a] == printf || syms[a] == own)
+          flag = true
         end
       elsif a == :return
         rets += 1
       elsif a == :retaddr || a == :frameaddr || a == :sp
-        frame = true
+        flag = true
       elsif a == :opnd
-        b.asm = true if span[i] > 1 && span[i + 1] == 0 && (op[i + 1] == :immv || op[i + 1] == :symv)
+        asm = true if span[i] > 1 && span[i + 1] == 0 && (op[i + 1] == :immv || op[i + 1] == :symv)
       end
       i += 1
     end
-    h = head_facts(f)
-    b.refused = frame || named || @cycles[f.sym] || h.ctor || h.weak_attr || (h.noinline && !empty_body?(f)) || signature_refused?(f, rets)
-    b
+    [flag, rets, asm]
   end
 
   def signature_refused?(f, rets)
@@ -1430,6 +1493,7 @@ class FlatInline < FlatPass
     span = f.span
     syms = @ir.syms
     kinds = @ir.kinds
+    fns = @fns
     found = {}
     i = 0
     n = op.length
@@ -1440,7 +1504,7 @@ class FlatInline < FlatPass
         j += span[j] == 0 ? 1 : span[j] if j < e
         if j < e && span[j] == 0
           t = op[j]
-          found[syms[t]] = true if t.is_a?(Integer) && t >= 0 && kinds[t] == FlatIR::FUNC && @fns[syms[t]]
+          found[syms[t]] = true if t.is_a?(Integer) && t >= 0 && kinds[t] == FlatIR::FUNC && fns[syms[t]]
         end
       end
       i += 1
@@ -1450,9 +1514,13 @@ class FlatInline < FlatPass
 
   # Marks in @cycles the functions that are reachable from their own callees: Tarjan's strongly connected components, with its
   # own stack (call chains are long).
-  def find_cycles(forms)
+  def find_cycles(forms, walks = nil)
     refs = []
-    forms.each { |f| refs[f.sym] = direct_callees(f) if f.sym }
+    if walks
+      forms.each_with_index { |f, k| refs[f.sym] = walks[k][5] if f.sym }
+    else
+      forms.each { |f| refs[f.sym] = direct_callees(f) if f.sym }
+    end
     index = []
     low = []
     path = []
@@ -2377,11 +2445,11 @@ class FlatInline < FlatPass
       at = 2
       out.children(0, 1).each { |c| at = c + out.span[c] if out.span[c] > 0 && FLAT_HEADER[out.op[c]] }
       n = hoist.op.length
-      b = @last_buf.reset
-      b.op.concat(out.op[0, at]).concat(hoist.op).concat(out.op[at, out.op.length - at])
-      b.span.concat(out.span[0, at]).concat(hoist.span).concat(out.span[at, out.span.length - at])
-      b.close(0)
-      out = b.form
+      # (arrays of their own from the start: no buffer to copy out of afterwards)
+      op = out.op[0, at].concat(hoist.op).concat(out.op[at, out.op.length - at])
+      span = out.span[0, at].concat(hoist.span).concat(out.span[at, out.span.length - at])
+      span[0] = op.length
+      out = FlatForm.new(op, span)
       out.sym = f.sym
       i = 0
       while i < sites.length
@@ -2482,19 +2550,35 @@ class FlatInline < FlatPass
       f.sym = @ir.syms[f.op[1]]
       fns[f.sym] = f
     end
-    find_cycles(forms)
+    # each function's walk is its own work: by lanes when there are any, and then all that a walk can find at once
+    walks = nil
+    by_lane = FlatLanes.run_by(forms.map { |f| f.op.length }, @jobs) { |from, to| walk_range(forms, from, to) }
+    if by_lane
+      walks = []
+      by_lane.each { |part| walks.concat(part) }
+    end
+    find_cycles(forms, walks)
     counts = @ref_count = Array.new(@ir.texts.length, 0)
     total = 1
-    forms.each do |f|
-      scan_form(f)
+    forms.each_with_index do |f, k|
+      refs = nil
+      if walks
+        w = walks[k]
+        refs = w[0]
+        f.sites = w[1]
+        f.count = w[2]
+        f.cost = w[3]
+        f.walked = w[6]
+      else
+        scan_form(f)
+        refs = f.refs
+      end
       total += f.count
-      f.refs.each { |r| counts[r] += 1 }
+      refs.each { |r| counts[r] += 1 }
       f.refs = nil
       next unless f.form?(0, :function)
 
-      low = -1    # the largest register is the smallest op
-      f.op.each { |a| low = a if a.is_a?(Integer) && a < low }
-      f.top = low == -1 ? 0 : -low - 1
+      f.top = walks ? walks[k][4] : top_register(f)
     end
     units = @units
     if units      # the copies of other units' functions are not this one's size
@@ -2556,7 +2640,7 @@ class FlatInline < FlatPass
       end
     end
     # the templates and the lists of calls have served
-    forms.each { |f| f.info = f.sites = nil }
+    forms.each { |f| f.info = f.sites = f.walked = nil }
     @fns = []
     @cycles = []
     $stderr.write("pathb-ir-flat: made #{inlined} copies\n") if report
@@ -4294,7 +4378,9 @@ def flat_main(argv)
     elsif a.start_with?("--min-total=") then split.least = a[12..-1].to_i
     elsif a.start_with?("--prefix=") then split.prefix = a[9..-1]
     elsif a.start_with?("--jobs=") then split.jobs = a[7..-1].to_i
-    elsif a.start_with?("--lanes-min=") then ir.lanes_min = a[12..-1].to_i
+    elsif a.start_with?("--lanes-min=")
+      ir.lanes_min = a[12..-1].to_i
+      FlatLanes.least = ir.lanes_min if ir.lanes_min > 0 && ir.lanes_min < FlatLanes::LEAST
     elsif a.start_with?("--max-depth=") then pass.max_depth = a[12..-1].to_i
     elsif a.start_with?("--max-callee=") then pass.max_callee = a[13..-1].to_i
     elsif a.start_with?("--max-caller=") then pass.max_caller = a[13..-1].to_i
@@ -4344,6 +4430,7 @@ def flat_main(argv)
     end
     forms = eh.strip(forms, report) if strip
     times.lap("strip")
+    pass.jobs = split.jobs
     forms = pass.run(forms, report) if inline
     times.lap("inline")
     forms = forms.reject { |f| f.form?(0, :function) && dropped[ir.syms[f.op[1]]] } if dropped

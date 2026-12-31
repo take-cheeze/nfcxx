@@ -2313,6 +2313,18 @@ where a word is 4 bytes. A word of 4 or 8 bytes is one load, for a little-endian
 `mrbrt.c` refuses to compile for a big-endian target without `MRBBC_BIG_ENDIAN`. nfld reads a relocation's three words so: its
 writers made an Array of each piece of a table before (a tenth of their time).
 
+**Several packed Integers read in place** (WORD_LOADS, `word_loads`, `emit_str_words`). `a, b, c = s.byteslice(at, 24).unpack("q<q<q<")`
+is WORD_LOAD's three instructions with `unpack`, then one AREF for each word. When the format is two to eight of WORD_LOAD's
+words and the AREFs follow in order, the code before the `byteslice` reads every word where it is, with one test of the String
+and one of the place for all of them, stores them in the AREFs' registers and goes past the last AREF: no piece, no format and
+no Array. The tests are WORD_LOAD's, with the words' sizes added up for the length, and they all come before the first store,
+so the instructions that run when one fails find the registers as they were. The Array is not made, so nothing else may read
+it: its register is a temporary that is written again before it is read on every way from the last AREF (`reg_dead_after`
+follows the jumps; an irep with a catch table is left alone). So `x = (a, b = s.byteslice(...).unpack(...))` and a method that
+ends with the assignment keep the calls. The rule holds when `byteslice` and `unpack` are the core's (`ary_operand_core`;
+never in module mode), and is off where WORD_LOAD is. `tests/mrbbc/lower/word_loads.rb` has the forms, and
+`word_loads_redefined.rb`, `word_loads_own_slice.rb` and `word_loads_subclass.rb` the programs that have their own methods.
+
 A large file read whole can be mapped rather than read (`-DMRBBC_MAP_READS=1`, `map_reads: true` of a helper in
 scripts/nfcxx-mrbbc.rb): the String borrows the mapping, which stays until the end. Only for a program whose inputs do not change
 while it runs, as a mapping would show the change (or fault past the end of a file that was cut).

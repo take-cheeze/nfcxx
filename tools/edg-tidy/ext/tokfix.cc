@@ -205,7 +205,9 @@ class Designated {
     const std::vector<std::string> &fields = found->second;
     const size_t close = find_matching(toks_, open);
     if (close == std::string::npos || close == open + 1) return;
-    if (fields.size() >= 2 && !is(open + 1, ".")) {
+    const size_t least =
+        option_bool("modernize-use-designated-initializers", "IgnoreSingleElementAggregates", true) ? 2 : 1;
+    if (fields.size() >= least && !is(open + 1, ".")) {
       pass_.report(toks_[open], "modernize-use-designated-initializers",
                    "use designated initializer list to initialize '" + type + "'");
     }

@@ -564,13 +564,9 @@ int nfcx_modfn_nfld_out_copy(MV *ret, MV *dst, MV *at, MV *src, MV *from, MV *le
 /* Where byte `at` of a section is in the merged one (StringPlaces#merged_at): `places` are the section's words from
  * nfld_strs_add or nfld_strs_find, and `news` those that nfld_strs_add gave for the strings its thread's own table had (a
  * word of STRS_NEW and a number is the place of that one of them). The string is the last that starts at `at` or before. */
-int nfcx_modfn_nfld_strs_place(MV *ret, MV *places, MV *news, MV *at) {
-  const char *s, *m;
-  long size, more;
-  int64_t a;
+static int strs_place_of(const char *s, long size, const char *m, long more, int64_t a, int64_t *place) {
   size_t count, i;
   uint32_t from, to, next;
-  if (!mrbbc_str_view(places, &s, &size) || !mrbbc_str_view(news, &m, &more) || !mrbbc_int_read(at, &a)) return 0;
   if (size < 16 || a < 0) return 0;
   memcpy(&from, s, 4);
   count = from;
@@ -591,6 +587,75 @@ int nfcx_modfn_nfld_strs_place(MV *ret, MV *places, MV *news, MV *at) {
     if (more < 16 || 16 + 8 * k > (size_t)more) return 0;
     memcpy(&to, m + 8 + 8 * k + 4, 4);
   }
-  mrbbc_int_new(ret, (long long)to + a - (long long)from);
+  *place = (int64_t)to + a - (int64_t)from;
+  return 1;
+}
+int nfcx_modfn_nfld_strs_place(MV *ret, MV *places, MV *news, MV *at) {
+  const char *s, *m;
+  long size, more;
+  int64_t a, place;
+  if (!mrbbc_str_view(places, &s, &size) || !mrbbc_str_view(news, &m, &more) || !mrbbc_int_read(at, &a)) return 0;
+  if (!strs_place_of(s, size, m, more, a, &place)) return 0;
+  mrbbc_int_new(ret, (long long)place);
+  return 1;
+}
+
+/* The plain relocations of an x86-64 table, applied where they are (Linker#relocate_words): from `at` of `data`, 24 bytes
+ * each, up to `stop`. One is plain when it is R_X86_64_64 or R_X86_64_32 against a symbol whose address `addresses` has (an
+ * Integer; Linker::DROPPED there stands for `dropped`, with no addend), or a 32-bit one whose info is `sinfo`, the section symbol of
+ * merged strings whose places `places` and `news` give (nfld_strs_place) and whose address is `saddr`; `places` nil is no such
+ * symbol. The word goes to out[base + offset]. The answer is where the first relocation is that is not plain, or that the
+ * caller is to look at: one before `last` when `sorted` is not 0, a place outside `out`, a value that does not fit. */
+int nfcx_modfn_nfld_relocs(MV *ret, MV *out, MV *base, MV *data, MV *at, MV *stop, MV *addresses, MV *dropped,
+                           MV *sorted, MV *last, MV *sinfo, MV *saddr, MV *places, MV *news) {
+  const char *d, *o, *sp = NULL, *sn = NULL;
+  char *to;
+  const MV *items;
+  long have, room, count, ssize = 0, smore = 0;
+  const int64_t nil_at = -((int64_t)1 << 61); /* (Linker::DROPPED) */
+  int64_t b, a, e, drop, check, prev, si, sa;
+  if (!mrbbc_str_view(out, &o, &room) || !mrbbc_str_view(data, &d, &have)) return 0;
+  if (!mrbbc_int_read(base, &b) || !mrbbc_int_read(at, &a) || !mrbbc_int_read(stop, &e) || !mrbbc_int_read(dropped, &drop) ||
+      !mrbbc_int_read(sorted, &check) || !mrbbc_int_read(last, &prev) ||
+      !mrbbc_int_read(sinfo, &si) || !mrbbc_int_read(saddr, &sa))
+    return 0;
+  mrbbc_ary_items(addresses, &items, &count);
+  if (!mrbbc_is_nil_value(places) && (!mrbbc_str_view(places, &sp, &ssize) || !mrbbc_str_view(news, &sn, &smore))) return 0;
+  mrbbc_int_new(ret, (long long)a);
+  if (a < 0 || e > have || a >= e || b < 0) return 1;
+  mrbbc_str_modify(out);
+  to = (char *)mrbbc_str_cstr_inplace(out);
+  if (to == NULL) return 1;
+  for (; a + 24 <= e; a += 24) {
+    int64_t off, info, addend, v, place;
+    uint64_t type, sym;
+    memcpy(&off, d + a, 8);
+    memcpy(&info, d + a + 8, 8);
+    memcpy(&addend, d + a + 16, 8);
+    if (off < 0 || off > (int64_t)room - b - 8 || (check != 0 && off < prev)) break;
+    if (sp != NULL && info == si) {
+      uint32_t w;
+      if (!strs_place_of(sp, ssize, sn, smore, addend, &place)) break;
+      w = (uint32_t)(uint64_t)(place + sa);
+      memcpy(to + b + off, &w, 4);
+      prev = off;
+      continue;
+    }
+    if (info < 0) break;
+    type = (uint64_t)info & 0xffffffffu;
+    sym = (uint64_t)info >> 32;
+    if ((type != 1 && type != 10) || sym >= (uint64_t)count || !mrbbc_int_read(items + sym, &v)) break;
+    if (v == nil_at) v = drop;
+    else if (__builtin_add_overflow(v, addend, &v)) break;
+    if (type == 1) {
+      memcpy(to + b + off, &v, 8);
+    } else {
+      uint32_t w = (uint32_t)v;
+      if (v < 0 || v > 0xffffffffLL) break;
+      memcpy(to + b + off, &w, 4);
+    }
+    prev = off;
+  }
+  mrbbc_int_new(ret, (long long)a);
   return 1;
 }

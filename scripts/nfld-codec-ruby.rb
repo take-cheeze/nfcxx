@@ -82,6 +82,9 @@ module NfldCodec
     len
   end
 
+  # (CRuby's Linker#relocate_words reads an Array of a piece's words and never asks: none is applied here)
+  def self.relocs(_out, _base, _data, at, *_rest) = at
+
   # (and so no words of that table's to look a place up in: what nfld-codec.c does with them, for the record)
   def self.strs_place(places, news, at)
     count = places.unpack1("V")
