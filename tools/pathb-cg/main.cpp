@@ -76,6 +76,9 @@ void usage(FILE *f) {
         "  -U           no unwind tables, but for functions with exception tables\n"
         "  -V           vectorize loops; -F: also sums of floats\n"
         "  -Y           with -V: vectors of 32 bytes (AVX2)\n"
+        "  -Yd          with -V: those only where __pathb_avx2 is not 0 when the loop is entered (x86-64 ELF);\n"
+        "               riscv64: the V extension's, where __pathb_rvv is not 0\n"
+        "               (arm64 Linux: -V is Advanced SIMD, which needs no test)\n"
         "  -Yz          with -V: and of 64 bytes for 64-bit lanes (AVX-512 DQ and VL)\n"
         "  -Yw          with -V: and for all lanes of the loops that can have them (AVX-512 BW too)\n"
         "  -R           with -V: say which loops are vectorized, and why the others are not\n"
@@ -295,6 +298,7 @@ int main(int argc, char **argv) {
     else if (a == "-p") m.opt.pic = true;
     else if (a == "-V") m.opt.vec = true;
     else if (a == "-Y") m.opt.avx = true;
+    else if (a == "-Yd") m.opt.dispatch = true;
     else if (a == "-Yq") m.opt.avx = m.opt.avx512 = true;
     else if (a == "-Yz") m.opt.avx = m.opt.avx512 = m.opt.zmm = true;
     else if (a == "-Yw") m.opt.avx = m.opt.avx512 = m.opt.zmm = m.opt.zmmbw = true;
@@ -316,12 +320,16 @@ int main(int argc, char **argv) {
   if (code16 && !m.opt.ia32) return fputs("pathb-cg: -m16 needs an i386 target\n", stderr), 1;
   if (emit_obj && (m.opt.csky || m.opt.mips))
     return fprintf(stderr, "pathb-cg: --obj is not supported for target '%s'\n", tname.c_str()), 1;
+  // (-Y says that every processor has them: nothing is left to test)
+  m.opt.dispatch = m.opt.dispatch && m.opt.vec && !m.opt.avx &&
+                   ((m.opt.arch == X64 && !m.opt.ia32 && !m.opt.apple && !m.opt.win) || (m.opt.arch == R64 && !m.opt.rv32));
   m.opt.avx = m.opt.avx && (m.opt.arch == X64 || (m.opt.arch == R64 && !m.opt.rv32));
   m.opt.avx512 = m.opt.avx && m.opt.avx512 && m.opt.arch == X64;
   m.opt.zmm = m.opt.zmm && m.opt.avx512;
   m.opt.zmmbw = m.opt.zmmbw && m.opt.zmm;
   m.opt.rvv = m.opt.avx && m.opt.arch == R64;
-  if (m.opt.arch != X64) m.opt.vec = m.opt.vec && m.opt.rvv, m.opt.abs = false;
+  m.opt.neon = m.opt.vec && m.opt.arch == A64 && !m.opt.apple;   // (Linux: what the tests run)
+  if (m.opt.arch != X64) m.opt.vec = m.opt.vec && (m.opt.rvv || m.opt.dispatch || m.opt.neon), m.opt.abs = false;   // (riscv64 -Yd: the loops only, each behind its test)
   if (m.opt.apple || m.opt.win) m.opt.guard = 0, m.opt.pic = false;   // (as QBE: no guard; what is elsewhere says so itself)
   if (m.opt.csky || m.opt.mips || m.opt.rv32) m.opt.guard = 0, m.opt.pic = m.opt.assoc = false, m.opt.nosib = true, m.opt.nofp = false;   // (as QBE's)
   if (m.opt.ia32) m.opt.guard = 0, m.opt.pic = m.opt.vec = m.opt.unwind = false, m.opt.nofp = m.opt.abs = true;   // (as QBE's code)
@@ -491,6 +499,11 @@ int main(int argc, char **argv) {
   if (vectors) out = ".option arch, +v\n";
   for (size_t k = 0; k < src.files.size(); k++) out += ".file " + std::to_string(k + 1) + " " + src.files[k] + "\n";
   for (const std::string &r : refs) emit_ref(r, code, m.opt);
+  // -Yd: a definition of its own, 0, for a program without a runtime that has one (the runtime's is strong)
+  if (m.opt.dispatch) {
+    const std::string n = m.opt.arch == R64 ? "__pathb_rvv" : "__pathb_avx2";
+    code += "\t.weak " + n + "\n\t.bss\n\t.p2align 2\n\t.type " + n + ", @object\n\t.size " + n + ", 4\n" + n + ":\n\t.zero 4\n\t.text\n";
+  }
   out += data;
   out += code;
   if (!m.opt.apple && !m.opt.win) out += ".section .note.GNU-stack,\"\",@progbits\n";

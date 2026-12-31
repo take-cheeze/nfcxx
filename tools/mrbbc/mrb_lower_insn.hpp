@@ -336,6 +336,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
   auto &word_store = std::get<137>(plans);
   auto &word_load = std::get<138>(plans);
   auto &word_loads = std::get<139>(plans);
+  auto &vec = std::get<140>(plans);
     const mrb::Insn &in = insns[idx];
     // CASE_LIT: the kind of the literal of a `when` at i (its load, a MOVE of the subject and the send of ===, one straight run
     // of the same function or region), or kCaseNone
@@ -397,6 +398,16 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
     if (auto lv = live_nil.fall.find(in.pc); lv != live_nil.fall.end() && here == nullptr && idx >= lit_run_end &&
                                              idx >= def_run_end && elided_pc != in.pc && fused_pc != in.pc) {
       c.body << nil_stores(c, lv->second) << "\n";
+    }
+    // VEC_LOOPS: iterations of a loop over Arrays of Integers run ahead, before its header (the fall-through into it). Not
+    // where the instruction before left its work to this one's code: the registers are read here
+    if (const auto vl = vec.find(idx); vl != vec.end() && here == nullptr && idx >= lit_run_end && idx >= def_run_end && unboxed.empty() &&
+        elided_pc != in.pc && fused_pc != in.pc) {
+      std::map<std::uint32_t, std::string> flags;  // (unboxed Float locals)
+      for (std::uint32_t r : vl->second.reads) {
+        if (const auto f = flt_local.find(r); f != flt_local.end()) flags[r] = f->second.flag;
+      }
+      emit_vec_loop(c, sh, vl->second, flags);
     }
     for (const VerLoop &l : ver.loops) {
       const VerLoop *vl = l.head == idx ? &l : nullptr;  // (a loop's or a region's guards, in their order)
@@ -4131,9 +4142,20 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
           }
         }
         if (const auto it = iter_sites.find(in.pc); it != iter_sites.end()) {
-          emit_iter_inline(c, sh, vrest_iter(c, vrest, it->second, in.pc), x[0], in.pc + in.len, [&] {
+          const IterSite site = vrest_iter(c, vrest, it->second, in.pc);
+          emit_iter_inline(c, sh, site, x[0], in.pc + in.len, [&] {
             emit_iter_closure(c, sh, it->second, block_reg(x[0], n, k));
             lower_send(c, sh, in, name, x[0], n, k, true, self_receiver(insns, idx, x[0]) ? SendMode::kSelf : SendMode::kDirect);
+          }, [&](const std::string &slot) {
+            // VEC_LOOPS: the block's first iterations as chunks in this frame (mrb_lower_vec.hpp)
+            if (!unboxed.empty()) return;
+            for (const VecLoop &vl : vec_block_loops(sh, irep, site, x[0])) {
+              std::map<std::uint32_t, std::string> flags;  // (unboxed Float locals)
+              for (std::uint32_t r : vl.reads) {
+                if (const auto f = flt_local.find(r); f != flt_local.end()) flags[r] = f->second.flag;
+              }
+              emit_vec_loop(c, sh, vl, flags, slot);
+            }
           });
           break;
         }
@@ -5021,6 +5043,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   std::vector<mrb::Insn> insns = decode_lowered(irep);
   // loops and runs of arithmetic versioned on their operands' types (copies appended)
   const VerLoops ver = g_report != nullptr ? VerLoops{} : ver_regions(sh, irep, insns, ver_loops(sh, irep, insns));
+  const std::map<std::size_t, VecLoop> vec = vec_loops(sh, irep, insns);  // (VEC_LOOPS)
 
   // A `class << obj` body defines singleton methods of self, and its calls on self (sclass_call: attr_* of literal symbols,
   // private, public and protected with no arguments, alias_method of literal names) are lowered as such. Its self (R0) is
@@ -7642,7 +7665,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   } cmpd;
   IcondSite icnd;  // INLINE_COND: the last call before a jump that tests it
   // the plans lower_insn reads, tied once (lower_insn binds them in this order)
-  auto plans = std::tie(ary_fuse, base_exit_ok, blk_flow, clause_end, clause_starts_at, clo_reuse, def_run, def_run_end, dm_body, elided_pc, emit_direct_self_def, emit_pending_exit, emit_pops, emit_protect, emit_protect_nested, emit_return, ends, ens, ensure, ensure_at, ensure_end, ensure_errinfo_unknown, ensure_pops, ensure_raise, esc, far_getidx, farg_at, farg_src, fidx_site, float_operator, float_unbox, flt_local, flt_region_edge, flt_rfret, flt_rret, flt_switch, fname, fnew_site, fparams, fpin, frame_regs, fret_fold, fret_fold_emit, fret_site, fset_move, fused_ctx, fused_pc, fused_var, getiv_site, hc, host, insns, irep, iter_blocks, iter_sites, kind, known, landing, lit_code, lit_run_end, live_nil, loads, make_run_stops, materialize, mixed, mname, move_unbox, mret_arefs, mret_site, nest, ntok, oc, opt, pend_leave, pend_leave_check, pend_targets, pops, pr, pvf_expose_reads, pvf_held_until, pvf_own, pvf_return, pvf_upvar, reg2, reg_overwritten, region_at, regions, rescue, rt, run_stops, self_copy, sh, single, starts, strlit_eq_idx, strlit_frozen, strlit_item, strlit_len, two, two_pcs, ty_of, tyf, unboxed, unknown_rt, ver, vr_failed, vrest, vsites, xclause_at, lit_words, const_rom, case_site, ary_inc, inc_strs, ary_operand, ary_opnds, opnd_done, chr_site, chr, range_site, range_got, piece, piece_next, piece_clear, own_add, chrl, chr_answers, chr_make, join_own, str_arg, far_append, piece_op, own_match, match_slot, cmpd, icnd, dead_syms, word_store, word_load, word_loads);
+  auto plans = std::tie(ary_fuse, base_exit_ok, blk_flow, clause_end, clause_starts_at, clo_reuse, def_run, def_run_end, dm_body, elided_pc, emit_direct_self_def, emit_pending_exit, emit_pops, emit_protect, emit_protect_nested, emit_return, ends, ens, ensure, ensure_at, ensure_end, ensure_errinfo_unknown, ensure_pops, ensure_raise, esc, far_getidx, farg_at, farg_src, fidx_site, float_operator, float_unbox, flt_local, flt_region_edge, flt_rfret, flt_rret, flt_switch, fname, fnew_site, fparams, fpin, frame_regs, fret_fold, fret_fold_emit, fret_site, fset_move, fused_ctx, fused_pc, fused_var, getiv_site, hc, host, insns, irep, iter_blocks, iter_sites, kind, known, landing, lit_code, lit_run_end, live_nil, loads, make_run_stops, materialize, mixed, mname, move_unbox, mret_arefs, mret_site, nest, ntok, oc, opt, pend_leave, pend_leave_check, pend_targets, pops, pr, pvf_expose_reads, pvf_held_until, pvf_own, pvf_return, pvf_upvar, reg2, reg_overwritten, region_at, regions, rescue, rt, run_stops, self_copy, sh, single, starts, strlit_eq_idx, strlit_frozen, strlit_item, strlit_len, two, two_pcs, ty_of, tyf, unboxed, unknown_rt, ver, vr_failed, vrest, vsites, xclause_at, lit_words, const_rom, case_site, ary_inc, inc_strs, ary_operand, ary_opnds, opnd_done, chr_site, chr, range_site, range_got, piece, piece_next, piece_clear, own_add, chrl, chr_answers, chr_make, join_own, str_arg, far_append, piece_op, own_match, match_slot, cmpd, icnd, dead_syms, word_store, word_load, word_loads, vec);
   for (std::size_t idx = 0; idx < insns.size(); ++idx) {
     if (vrest.on) idx = vrest_step(idx);
     lower_insn(plans, idx);

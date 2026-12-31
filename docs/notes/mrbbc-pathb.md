@@ -17,7 +17,7 @@ compiler is `build/mruby-tool/out/host/mrbc/bin/mrbc`, built by the same ninja r
 | `tools/mrbbc/mrb_opcodes.inc` | The opcode table: `OPCODE(name, format)` for the 119 opcodes of `include/mruby/ops.h`, in enum order. |
 | `tools/mrbbc/mrb_rite.hpp`, `mrb_rite.cpp` | The RITE 04.00 reader (`read_module`) and the instruction decoder (`decode_iseq`). The ireps are one array in the file's order (`Module::ireps`; an irep's `reps` is a run of it), so the lowering's containers keyed by an irep's address iterate in program order whatever the allocator: `tests/mrbbc/lower/run.sh` lowers each program again under `alloc_reverse.c` and compares. |
 | `tools/mrbbc/mrbbc_dump.cpp` | Prints the ireps, pools, symbols, locals and instructions of a RITE file. |
-| `tools/mrbbc/mrb_lower.hpp`, `mrb_lower.cpp` | The lowering of the root irep to IR text. `mrb_lower.cpp` is one translation unit that includes its four parts in place: `mrb_lower_passes.hpp` (the whole-program passes), `mrb_lower_send.hpp` (the lowering of a send), `mrb_lower_plans.hpp` (the facts and plans of one function) and `mrb_lower_insn.hpp` (`lower_insn` and `lower_irep`). The IR does not depend on the compiler that built the lowerer (`EVAL_ORDER`): C++ leaves the order of a call's arguments and of the operands of `+` to the compiler, and gcc and clang take opposite ones, so two calls of the helpers that number things (`symbol_data`, `sym_cstr`, `sym_ns_arg`, `send_ic`, `Ctx::fresh` through `truthy`, `done_label`, `fast_body`'s `let`, ...) are never operands of one expression: each is made into a local first, in the order gcc had. `tests/mrbbc/lower/eval_order.sh` builds the lowerer with clang++ as well and compares the IR of programs that reach those expressions. |
+| `tools/mrbbc/mrb_lower.hpp`, `mrb_lower.cpp` | The lowering of the root irep to IR text. `mrb_lower.cpp` is one translation unit that includes its parts in place: `mrb_lower_passes.hpp` (the whole-program passes), `mrb_lower_send.hpp` (the lowering of a send), `mrb_lower_plans.hpp` (the facts and plans of one function), `mrb_lower_vec.hpp` (VEC_LOOPS) and `mrb_lower_insn.hpp` (`lower_insn` and `lower_irep`). The IR does not depend on the compiler that built the lowerer (`EVAL_ORDER`): C++ leaves the order of a call's arguments and of the operands of `+` to the compiler, and gcc and clang take opposite ones, so two calls of the helpers that number things (`symbol_data`, `sym_cstr`, `sym_ns_arg`, `send_ic`, `Ctx::fresh` through `truthy`, `done_label`, `fast_body`'s `let`, ...) are never operands of one expression: each is made into a local first, in the order gcc had. `tests/mrbbc/lower/eval_order.sh` builds the lowerer with clang++ as well and compares the IR of programs that reach those expressions. |
 | `tools/common/pathb_text.hpp` | The string escape of IR text (`ir_escape`), shared with the other producers. |
 | `tools/mrbbc/mrbbc_lower_main.cpp` | `mrbbc_lower program.rite > program.ir`. |
 | `tests/mrbbc/runtime/mrbrt.{h,c}`, `driver.c` | The runtime: the tagged value, heap strings, arrays and symbols, the operators, indexing, the SEND0 methods, the classes and objects of the program, the blocks and breaks, the inspect printer, error exits, the program's entry point. |
@@ -3889,6 +3889,191 @@ Not done:
   operator's work depends on them yet;
 - outer loops and loops with sends or blocks;
 - a second guess for a region (see above), and a third for a loop.
+
+#### Integer loops over Arrays, for the vectorizer (`VEC_LOOPS`, `--no-vec-loops`)
+
+`c[i] = a[i] + b[i]` in a `while i < n` loop tests, on every iteration, the kind of each Array, the range of each index,
+the tag of each item and the overflow of the sum. Each test is a way out of the loop, and the code generator's vectorizer
+(`tools/pathb-cg/vec.cpp`, `-V`) takes loops with one. `vec_loops` (`mrb_lower_vec.hpp`) finds such a loop in the
+bytecode and `emit_vec_loop` writes code before its header that runs most of its iterations with no test inside the
+loop. The header, the body and every fact about them are untouched: the new code is entered only by the fall-through
+into the header, and what it leaves is what the loop's own code leaves after as many iterations.
+
+**The loop.** A back `JMP` to a header that the code before it falls into, in a function with no catch table, of at most
+64 instructions and none with a jump but the test: `MOVE`, the integer loads, `GETIDX`, `SETIDX`, `+ - *` and their
+immediate forms, `& | ^` (a `SEND`), `size` and `length` (a `SEND0`), the three sends of a String's bytes (below), and one comparison with its `JMPNOT` out of the
+loop, before any store. The lowering runs the body once on names (`VecNode`): what a register holds is a constant, a
+register as the loop found it, an item `a[i]`, an Array's length or an operator on two of those. Then:
+
+- the test is `i < n`, `i <= n` (or `n > i`, `n >= i`), where `i` is a register that is `i + 1` after an iteration (the
+  counter) and `n` a constant, a register the loop does not write, or the length of an Array in such a register;
+- every index is the counter as the iteration found it, and every Array a register the loop does not write;
+- a register the loop reads before it writes it is the counter, a register it does not write, or a **reduction**:
+  `s = s + x - y` or `s = s ^ x` (one of `& | ^`), with `s` read nowhere else in the loop;
+- every other operator's operands are computable (no comparison, no value of a reduction), and each such operator is
+  run with its tests, also one whose result the loop does not use: it may raise, or make a Bignum;
+- a `GETIDX` after a `SETIDX` is the value stored when that store was into the same register's Array, and is refused
+  otherwise (the two registers may hold one Array).
+
+`& | ^`, `size` and `length` are sends, so they are taken only where the name is the core's (`ary_operand_core`, the
+closed-world rule of ARY_OPERAND: no def of the name in a core class, a module or a singleton, no alias, native or
+computed name; not in `--module`). The operators with an opcode and the index are the runtime's own for a small integer
+and an Array, as the inline paths take them, so the rest holds in an open module too.
+
+**The guard**, once, before the chunks. The counter is a small integer and not negative. Each Array is an Array, of no
+program subclass with its own `[]`, `[]=`, `size` or `length` (`ary_index_core`), not frozen where the loop stores
+into it, and with no unboxed Float item where the loop reads it (the header's `fitems` bit). A register that is an
+operand is a small integer, and none that is read is an unboxed Float local whose flag is set. The count is the
+iterations left less the last, cut to the shortest Array. With fewer than `kVecMin` (8) the header takes the loop.
+
+**The chunks**, of at most `kVecChunk` (512) iterations. A chunk is two loops over the same indexes:
+
+1. `va`: everything is computed, nothing is stored and nothing is tested. The tests are gathered in words that the code
+   looks at after the loop: the `and` of every item that is an operand (the tag bit), the `or` of each sum's overflow
+   sign (`(t ^ s) & (y ^ s)`), the `or` of each reduction term plus 2^50 (a term past 50 bits fails, so that 512
+   iterations of 8 terms cannot leave the word from a register within a quarter of it) and the `or` of each factor plus
+   2^31 (a factor past 32 bits fails, so a product is a small integer). The reductions go to words of the chunk.
+2. `vb`: the stores, with the values computed again.
+
+When a test fails nothing was stored and no register was written: the code jumps to the header, whose code runs the
+rest, with its Bignums and its errors, from the last chunk that passed. A chunk that passes commits the reductions and the
+counter to their registers. A loop with nothing to test (a copy, a fill) has only `vb`, and one with nothing to store
+only `va`.
+
+Two passes are right whatever Arrays the registers hold, the same one too: every read and write of an iteration is at
+its own index, and the reads of a chunk's first loop see what its second loop sees, as no store of the chunk came before
+them at that index. The last iteration is never run ahead, so a register that the body only writes (a temporary, the
+`x` of `x = a[i]`) has after the loop what the last iteration gave it.
+
+Nothing in the chunks allocates or calls, so no collection runs and no length or item buffer changes under them. A store
+is a plain word (the collector has no write barrier in the lowered code; with counted stores, `--rc-counts`, the rule
+is off). It is also off where an Array is not indexed in place (a value wider or narrower than a pointer).
+
+**What the code generator makes of it.** The two loops are counted loops with one test and no call, which `pathb-cg`
+keeps in registers. With `-V` they are vectors of two words (SSE2), with `-V -Y` of four (AVX2); a product, or the
+shift of its factor, needs `-Y`. Where the stores may overlap the loads (the same Array on both sides), the vectorizer's
+own test leaves that chunk to the scalar loop. `scripts/mrbbc-codegen` passes `-V -Yd` unless `MRBBC_CODEGEN_FLAGS` says
+otherwise (empty: none; `-V`: SSE2 alone; `-V -Y`: AVX2 without a test): a loop that gains from vectors of 32 bytes has
+them behind a test of what the runtime found the processor to have (`__pathb_avx2`, `docs/notes/pathb-cg.md`), and the
+vectors of 16 bytes behind those. `MRBBC_NO_AVX2=1` in a program's environment runs it without.
+
+4,096 items, 50,000 times `c[i] = a[i] + b[i]` and then `s += c[i]`, one core, seconds:
+
+| the loop's own code | the chunks | with `-V` | with `-V -Y` | `-V -Yd` (the default) | the same, `MRBBC_NO_AVX2` |
+| --- | --- | --- | --- | --- | --- |
+| 2.30 | 0.44 | 0.23 | 0.15 | 0.14 | 0.25 |
+
+`vec_loops.rb` and `vec_loops_ops.rb` run such loops against Arrays that break what the chunks assume at the first, a
+middle and the last item, and at a chunk's edge (a Float, `nil`, a Bignum, a sum or a product that leaves the small range
+and one that comes back, a frozen Array, a short one that the store grows, the same Array on both sides, a subclass with
+its own `[]`, a String and a Hash, unboxed Float items); `vec_loops_own.rb` is a program with its own `Integer#&`
+and `Array#size` and a subclass with its own `length`. `run.sh` counts the two loops in the IR of each shape, and
+that the shapes above that are refused have none. `MRBBC_VEC_STATS=1` says, for each loop, that it was taken or what
+kept it out.
+
+**Bytes of Strings.** `s.getbyte(i)`, `d.setbyte(i, x)` and `s.bytesize` are taken as an Array's item, store and
+length are, where the names are the core's (they are sends: `ary_operand_core`, so not in `--module`). The guard takes
+a String of no program subclass (`MStr.sub`), and for one that is written what `emit_str_setbyte` takes: not frozen,
+not static, owning its bytes; it clears the String's cached answer about its bytes (`ascii_len`) as `check_mutable`
+does. A register is a String or an Array in one loop, not both; a byte read after any store is refused. A byte stored
+is the low 8 bits of a small integer, so the value is tested as an operand is.
+
+A byte is 0..255, which the lowering knows without a test. `emit_vec_loop` bounds each node (a byte: 255; a constant;
+a register in the tree of a byte stored: 32 bits, which the guard tests; a sum, a product, `& | ^` of bounded nodes),
+and a node below 2^60 is **exact**: a small integer whatever its operands, with no overflow or range test, computed
+without its tag. A byte stored from an exact tree, and a reduction whose terms are exact and below 2^18, are computed
+in 32 bits (the low bits are all a byte stored keeps; 512 iterations of 8 such terms stay below 2^30), which is the
+width the code generator narrows from: `d.setbyte(i, s.getbyte(i) + k)` has only the `vb` loop, of 16 bytes a vector
+(32 with `-Y`), and `t += s.getbyte(i)` 4 (8) sums of 32 bits. A loop with bytes and items of Arrays in one tree
+(`a[i] = s.getbyte(i)`, `d.setbyte(i, a[i])`) has the chunks, in words; its vectors need a byte widened to 64 bits,
+which the vectorizer does not do.
+
+4,096 bytes, 50,000 times `d.setbyte(i, s.getbyte(i) + k)` and then `t += d.getbyte(i)`, seconds:
+
+| the loop's own code | the chunks | with `-V` | with `-V -Y` | `-V -Yd` (the default) | the same, `MRBBC_NO_AVX2` |
+| --- | --- | --- | --- | --- | --- |
+| 3.29 | 0.20 | 0.034 | 0.022 | 0.021 | 0.034 |
+
+`vec_loops_bytes.rb` is the test: frozen Strings, a literal, a subclass with its own `getbyte`, counts past the end,
+the same String on both sides, values that are no small integers at the chunks' edges, an Array or `nil` in the
+String's place, a String that grows.
+
+**An index off the counter** (`a[i + 1]`, `a[i - 1]`, `s.getbyte(i + 2)`; a constant of at most 1024 either way). The
+guard counts the iterations for which every index of an Array is inside it (`len - i - hi`, and none where `i + lo` is
+below 0, which would count from the end), so the sums that make the indexes are not tested. What matters is a read below
+a store of one object: `a[i] = a[i - 1] + 1` reads what the iteration before stored, and the first loop of a chunk, which
+tests before anything is stored, would test other values than the second stores. With one register such a loop is not
+taken; with two (`b[i] = a[i - 1] + 1`) the guard tests that they hold two objects. A read above a store
+(`a[i] = a[i + 1]`) or at it (`a[i] = a[i] * 3`, which the vectorizer takes as well) reads what no iteration of the
+chunk has stored yet, in both loops. `vec_loops_off.rb` runs these, with one Array in both registers, items that are
+no small integers at the offsets, indexes past the end and below 0, and stores that grow the Array.
+A stencil `c[i] = a[i - 1] + a[i] * 2 + a[i + 1]` over 4,094 items, 50,000 times: 2.48 s with the loop's own code, 0.20 s
+with the chunks and `-V -Yd`, 0.36 s where the processor has no AVX2.
+
+**Shifts by a constant** (`x >> k` and `x << k`, `k` a literal of 0 to 30; sends, so where the names are the core's,
+as `&` `|` `^` are). The left operand is tested to be a small integer as any operand is, so an Array's or a String's
+`<<` is the loop's own code. A right shift of the word with the tag put back is the floor Ruby gives and needs no
+test; a left shift is tested by shifting back (the difference `d` is 0 when nothing was lost, and `d | -d` joins the
+word of overflow signs), so one that would make a Bignum leaves the chunk to the loop's code. On bytes a left shift
+multiplies the bound, and a right shift in 32 bits is taken only of a value below 2^31 (it is done in the word
+otherwise). `vec_loops_shift.rb` runs these with operands at the edges of what `<< 30` keeps small, with other objects
+in the items and with an Array as the left operand; `vec_loops_own.rb` has an `Integer#>>` of the program's.
+`c[i] = (a[i] + b[i]) >> 1` over 4,096 items, 50,000 times: 1.60 s with the loop's own code (the shift is a call
+there), 0.13 s with the chunks and `-V -Yd`, 0.26 s where the processor has no AVX2.
+
+**Blocks** (`n.times { |i| c[i] = a[i] + b[i] }`, `a.each_with_index { |x, i| s += x * b[i] }`, `a.each { |x| s += x }`,
+`a.each_index`, `m.upto(n)`, `(m...n).each { |i| }`). An inline iterator's block (`iter_inline_sites`) is a function of
+its own that the creator's loop calls; where its body is one run of instructions up to its `RETURN`, `vec_block_loops`
+reads it as a loop's body: the block's registers are numbered after the creator's, a `GETUPVAR` or `SETUPVAR` of
+level 0 is a move from or to the creator's register (so a sum into a local of the creator is a reduction, as in a
+`while` loop), the counter is a register of neither, and the block's parameters start as the counter and as the
+receiver's item at it. The chunks are written after `mrbbc_it_begin` took the receiver, so a `times` or an
+`each_with_index` of the program's own, a subclass with its `each`, a Hash, a Float never reach them. They test the
+kind the slot holds (each of an Array and each of a Range are two loops for one call), start at the slot's next index
+(value 2) and store there how far they came; the iterator goes on from it and calls the block for the rest, the last
+iteration always. A store through a local above the item the iterator gives (`a.each_with_index { |x, i| b[i + 1] = x
+}`) is of two registers, so the guard tests that they hold two Arrays. `vec_loops_blocks.rb` runs these with other
+receivers, items that are no small integers, a creator that is a block and one whose frame a lambda keeps;
+`vec_loops_blocks_own.rb` has a `times` and an `each_with_index` of the program's.
+`add` (times), `dot` (each_with_index) and `total` (each) over 4,096 items, 20,000 times: 2.7 s with the block called
+for each item, 0.13 s with the chunks and `-V -Yd`, 0.21 s where the processor has no AVX2.
+
+**Blocks that make a value** (`a.map { |x| x * 2 + 1 }`, `a.sum { |x| x * x }`, `(0...n).map { |i| a[i] + b[i] }`,
+`(m..n).sum { |i| a[i] * b[i] }`). The value of the block is the tree its `RETURN` gives. For `map` the chunks store
+it at the counter in the Array the iterator is filling (the slot's value 7, which `mrbbc_it_begin` made with room for
+every item): the guard tests that this Array is as long as the counter (so the Array's item at the counter is the next
+one `mrbbc_it_push` would write; a Range that does not start at 0 leaves the chunks out), and that it has room; the
+first pass tests each value as for a store, and the commit writes the Array's new length. For `sum` the slot's
+accumulator (value 7 too) is a register of the body that the block's value is added to: a reduction, which leaves the
+chunks where the total is no small Integer (a Float, a total past the small range), so the compensation the runtime
+keeps for Floats is never theirs to update. Of a Range the slot's kind carries the runtime's `IT_SRC_RANGE`, the
+block's parameter is the counter and the limit is the slot's value 1, as for `each`. A `sum` from a value
+(`a.sum(1) { }`) is the runtime's. `vec_loops_blocks.rb` runs these as it runs the others, and with a block that both
+sums into a local and gives a value; `vec_loops_blocks_own.rb` has a `map` and a `sum` of the program's.
+`a.map { |x| x * 2 + 1 }` and `a.sum { |x| x * x }` over 4,096 items, 20,000 times: 1.84 s with the block called for
+each item, 0.11 s with the chunks and `-V -Yd`, 0.18 s where the processor has no AVX2.
+
+`inject` and `reduce` with a block of two parameters (`a.inject(0) { |t, x| t + x }`, `a.inject { |t, x| t ^ x }`,
+`(0...n).inject(0) { |t, i| t + a[i] * b[i] }`) are the same reduction: the block's first parameter starts each
+iteration as the slot's accumulator and the block's value is moved back into it, so the body is taken where that is a
+sum the chunks know (`+`, `-`, `^`, `|`, `&` of the accumulator and a tree) and left to the iterator otherwise
+(`{ |t, x| x }`, `{ |t, x| t * 3 + x }`). Without a start value the iterator has made the first item the accumulator
+and starts at the second. A start that is no small Integer (a Float, a String) fails the reduction's test at the
+guard. `a.inject(0) { |t, x| t + x }` and the dot product over a Range, 4,096 items, 20,000 times: 2.77 s to 0.07 s
+(0.14 s without AVX2).
+
+Not done:
+
+- Float items (a flat buffer of doubles, in place of the word 8 and `fd`), a shift by more than a constant, `%`,
+  comparisons and a condition in the body, `min` and `max`.
+- Bytes and words in one vector (a byte widened to 64 bits), `getbyte` after a `setbyte` of the same String, and the
+  other readers of bytes (`unpack1` of a word, `byteslice`).
+- A step other than 1, a loop that counts down, an index that is more than the counter and a constant (`a[n - i]`,
+  `a[i * 2]`), and a loop that starts where an index is below 0 (`a[i - 1]` from `i = 0`: the chunks are tried once,
+  where the loop is entered).
+- `select`, `count`, `each_with_object`, an `inject` that is no sum and a `sum` from a value, `downto` and `step`, a block with a
+  condition, `break` or `next`, a block in a block that reads a local two frames out (`GETUPVAR` of level 1), and
+  `until`.
 
 #### Float block results and Float readers
 

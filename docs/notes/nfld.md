@@ -17,6 +17,46 @@ status 3; an error in the program is an error, with status 1. `NFLD_FALLBACK_LOG
 `NFCXX_LD=nfld` and `-fuse-ld=nfld` give the compiler this directory, in nfcxx and in the Rust route (`scripts/mrustc-monomir.sh`): gcc's
 own `-fuse-ld=` takes a fixed list of names.
 
+## The default linker
+
+A link by `nfcc` or `nfcxx` that names no linker is nfld's (`scripts/nfcxx-default-ld.rb`). The drivers put
+`scripts/nfld-default` first in `COMPILER_PATH`, where the host compiler (gcc, clang) looks for its `ld` before its own
+directories. That `ld` runs nfld's native build. The system's linker makes the link instead when
+
+- the native build is missing or stale (the linker in Ruby takes a tenth of a second to start, which a default must not
+  cost: `scripts/setup-mrbbc-scripts.rb --all` builds it with the driver's helpers), or
+- nfld says the link is not one it does (exit status 3, below), or
+- the compiler only asks which linker it has (`--version`, `-v`, `--help`).
+
+`NFLD_FALLBACK_LOG=FILE` gets a line for each such link, with the reason.
+
+| | |
+|---|---|
+| nothing | nfld's native build, else the system's linker |
+| `-fuse-ld=system`, `NFCXX_LD=system` | the host compiler's own linker, as before nfld was the default |
+| `-fuse-ld=nfld`, `NFCXX_LD=nfld` | nfld with either build (`scripts/nfld-or-ld`: in Ruby when the native build is not fresh) |
+| `-fuse-ld=NAME`, `NFCXX_LD=NAME` | `ld.NAME` (the host compiler does not find one in `scripts/nfld-default`) |
+| `-B DIR` with an `ld` | that one: `-B` is read before `COMPILER_PATH` |
+
+The last `-fuse-ld=` of a command decides, and the command before `NFCXX_LD`. The choice is `NFCXX_LD` for a driver that
+the driver starts. A compiler that is given its linker another way keeps it: one built with `--with-ld`, or a wrapper that
+passes its own `-B` (nixpkgs' cc-wrapper).
+
+The three `ld` programs (`scripts/nfld-bin`, `scripts/nfld-or-ld`, `scripts/nfld-default`) are one bash each over
+`scripts/nfld-launch.sh` and start nothing but the linker; the launcher is about 3 ms of a link. With it, the linker
+alone (medians of 31 alternating runs, x86-64, gcc 15, GNU ld 2.46):
+
+| | nfld by default | the system's linker |
+|---|---|---|
+| a C program of one object, the linker | 10.5 ms | 8.0 ms |
+| a C++ program of one object, the linker | 14.2 ms | 26.3 ms |
+| `nfcc main.o -o main` | 57 ms | 60 ms |
+| `nfcxx main.o -o main` | 63 ms | 72 ms |
+| `nfcc sqlite3.o main.o -o sqlite` | 64 ms | 70 ms |
+
+nfld's messages are its own: `undefined symbol NAME` and `duplicate symbol NAME` where GNU ld says `undefined reference to`
+and `multiple definition of`.
+
 ## What it links
 
 Programs against glibc, libstdc++ and libgcc, by `-pie`, `-no-pie`, `-static` and `-static-pie`, and shared libraries: exceptions,

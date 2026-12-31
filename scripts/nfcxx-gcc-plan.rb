@@ -224,7 +224,7 @@ class Facts
 
   # ld.NAME is on PATH (the -fuse-ld= names)
   def ld_available?(name)
-    name == "nfld" || @ld.include?(name)
+    name == "nfld" || name == "system" || @ld.include?(name)
   end
 
   # the facts' sources that declare or import a module (the port does not plan those)
@@ -337,7 +337,7 @@ class LiveFacts < Facts
   end
 
   def ld_available?(name)
-    return true if name == "nfld"
+    return true if name == "nfld" || name == "system"
     ENV.fetch("PATH", "").split(":").any? do |d|
       f = File.join(d, "ld.#{name}")
       File.file?(f) && File.executable?(f)
@@ -962,7 +962,7 @@ class Plan
     asan_c.each { |o| picopts.push("--c_to_obj_option", o) }
     ldopts = ["-shared"] if @shared
     ldopts << "-rdynamic" if @rdynamic
-    unless @ld_name.empty?
+    unless @ld_name.empty? || @ld_name == "system"   # (system: the host compiler's own linker, no option)
       unless @facts.ld_available?(@ld_name)
         raise NfcxxExit.new("nfcxx: NFCXX_LD=#{@ld_name}: ld.#{@ld_name} is not on PATH", 2)
       end

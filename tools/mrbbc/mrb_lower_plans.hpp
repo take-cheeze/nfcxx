@@ -1619,6 +1619,7 @@ enum IterKind : int {
   kItInjectInit = 8, kItInject = 9, kItSum = 10, kItCount = 11, kItAny = 12, kItAll = 13, kItEachWithObject = 14,
   kItStep1 = 15, kItStep2 = 16, kItEachPair = 17, kItEachKey = 18, kItEachValue = 19, kItEachIndex = 22
 };
+constexpr int kItRangeEach = 21;      // the runtime's MRBBC_IT_RANGE_EACH: the kind a Range's each gives the slot
 constexpr int kItPairs2 = 256;        // the runtime's MRBBC_IT_PAIRS2
 constexpr int kItArgs = 512, kItDrops = 1024;  // mrbbc_it_run: an argument in R[a+1], and pvf_drops of a pvf_ret block
 constexpr int kItGuard = 2048;        // the runtime's MRBBC_IT_GUARD
@@ -2225,8 +2226,9 @@ std::string iter_site_call(Ctx &c, Shared &sh, const std::string &slow, const st
 // The site's loop, then `slow` (the closure and lower_send's call) for a receiver that is not the builtin's. A break out of
 // the block, and any other pending exit, leave the loop for the call's block site (emit_block_site), as they leave the
 // runtime's iterator.
+// ahead: code for the loop's first iterations (VEC_LOOPS of a block), which leaves the slot where the loop goes on.
 void emit_iter_inline(Ctx &c, Shared &sh, const IterSite &s, unsigned a, std::size_t next_pc,
-                      const std::function<void()> &slow) {
+                      const std::function<void()> &slow, const std::function<void(const std::string &)> &ahead = nullptr) {
   const std::string slot = "it" + std::to_string(s.block_pc), st = "$\"" + slot + "\"";
   c.add_slot(slot, kV() * kItSlots);
   const std::string kind = "(const int " + num(s.kind | (s.pairs2 ? kItPairs2 : 0)) + ")";
@@ -2277,6 +2279,7 @@ void emit_iter_inline(Ctx &c, Shared &sh, const IterSite &s, unsigned a, std::si
     disp = "$\"" + d + "\"";
     c.line("(eval (call void &\"mrbbc_it_disp\" " + disp + " %3 %5 (const long " + num(sh.depth.at(&c.irep) - 1) + ")))");
   }
+  if (ahead) ahead(st);
   emit_flt_iter_loop(c, sh, s, st, kind, argc, home, disp, l_loop, l_end);  // (Float block results)
   c.line("(label " + l_loop + ")");
   const std::string more = c.fresh(), done = c.fresh();

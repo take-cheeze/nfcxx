@@ -192,7 +192,11 @@ module NfcxxMrbbc
   # Those of them that the driver runs through scripts/mrb.rb, which --all builds with its helpers: -fborrowck's checker.
   DRIVER_SCRIPTS = %w[pathb-borrowck].freeze
 
-  # Multi-file opt-in native builds (setup-mrbbc-scripts.rb --script=NAME) that are not part of --all or MRB_SCRIPT_LIST
+  # The linker of a link that names none (scripts/nfcxx-default-ld.rb), which --all builds too: it is one of
+  # OPT_IN_SCRIPT_LIST, and without its native build such a link is the system linker's.
+  DEFAULT_LINKER = "nfld"
+
+  # Multi-file opt-in native builds (setup-mrbbc-scripts.rb --script=NAME) that are not part of --all (but DEFAULT_LINKER) or MRB_SCRIPT_LIST
   # (which tests/mrb-mrbbc checks for single-file scripts listed on worlds-mrbbc.list).
   OPT_IN_SCRIPT_LIST = [
     Helper.new(name: "monomir-to-pathb", var: "NFCXX_MONOMIR_TO_PATHB_BACKEND",
@@ -202,7 +206,7 @@ module NfcxxMrbbc
                          scripts/monomir-copies.rb scripts/monomir-loads.rb scripts/monomir-bytes.rb scripts/monomir-asm.rb
                          scripts/monomir-to-pathb.rb],
                stale: [], status: false, script: "monomir-to-pathb.rb", gc_first: 128),
-    # the linker (docs/notes/nfld.md), which scripts/nfld-bin/ld runs when the build is fresh
+    # the linker (docs/notes/nfld.md), which scripts/nfld-launch.sh runs when the build is fresh (--all builds it: DEFAULT_LINKER)
     Helper.new(name: "nfld", var: "NFCXX_NFLD_BACKEND", build: %w[scripts/parallel_map.rb scripts/nfld.rb scripts/nfld-lto.rb scripts/nfld-aarch64.rb scripts/nfld-macho.rb scripts/nfld-macho-link.rb scripts/nfld-macho-partial.rb scripts/nfld-script.rb scripts/nfld-zstd.rb scripts/nfld-riscv.rb scripts/nfld-deflate.rb scripts/nfld-zstd-out.rb scripts/nfld-emit.rb scripts/nfld-debugfile.rb scripts/nfld-gdb-index.rb scripts/nfld-elf32.rb scripts/nfld-main.rb], stale: [], status: true,
                script: "nfld.rb", gc_first: 256, map_reads: true,
                natives: "scripts/nfld-codec", type_flow: "Nfld", float_inline: false, threads: true),

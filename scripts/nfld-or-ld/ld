@@ -2,29 +2,5 @@
 # nfld as the linker of a compiler driver, and the system's linker for what nfld does not do (its exit status 3: -r with -T,
 # clang's link-time optimization, other machines, ...; on macOS Apple's ld): gcc -B scripts/nfld-or-ld ..., which is what NFCXX_LD=nfld gives gcc.
 # NFLD_FALLBACK_LOG=FILE: a line is added to FILE for each link that the system's linker made, with nfld's reason.
-here=$(cd "$(dirname "$0")" && pwd -P) || exit 1
-case " $* " in
-  *" --version "* | *" -v "* | *" -V "* | *" --help "*) reason="$*" ;;
-  *)
-    { reason=$("$here/../nfld-bin/ld" "$@" 2>&1 >&3 3>&-); } 3>&1
-    status=$?
-    if [ "$status" != 3 ]; then
-      [ -z "$reason" ] || printf '%s\n' "$reason" >&2
-      exit "$status"
-    fi ;;
-esac
-[ -z "${NFLD_FALLBACK_LOG:-}" ] || printf '%s\n' "${reason%%$'\n'*}" >> "$NFLD_FALLBACK_LOG"
-# the linker beside the compiler that asks (aarch64-linux-gnu-gcc: aarch64-linux-gnu-ld), else ld; never this file
-driver=${COLLECT_GCC##*/}
-names=(ld)
-case $driver in *-*-gcc* | *-*-g++* | *-*-c++*) names=("${driver%-g[c+]*}-ld" "${driver%-c++*}-ld" ld) ;; esac
-IFS=:
-for name in "${names[@]}"; do
-  for dir in $PATH /usr/bin; do
-    [ -x "$dir/$name" ] && [ ! "$dir/$name" -ef "$0" ] && [ ! "$dir/$name" -ef "$here/../nfld-bin/ld" ] || continue
-    unset IFS
-    exec "$dir/$name" "$@"
-  done
-done
-echo "nfld: ${reason%%$'\n'*}; and there is no other linker on PATH" >&2
-exit 1
+. "${0%/*}/../nfld-launch.sh" || exit 1
+nfld_launch or-ld "$@"

@@ -13,7 +13,9 @@
 # and ParallelMap.map runs them in this process, where an error of the block is raised as itself. So a block may run twice
 # for an item, and what it does outside memory has to bear that.
 module ParallelMap
-  MOST_NUMBERS = 4096 # (the numbers of the queue are all in its pipe before anything reads them: 16 KiB fit every system's)
+  # The numbers of the queue are all in its pipe before anything reads them: 4 KiB, which a pipe of one page holds (Linux
+  # gives a user who has many pipes open pipes of one or two pages, and a write of more than a pipe holds waits for a reader)
+  MOST_NUMBERS = 1024
 
   # The block's results for items, in their order
   def self.map(items, jobs, here: true, gc: true, &work)

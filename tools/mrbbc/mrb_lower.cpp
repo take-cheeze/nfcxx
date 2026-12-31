@@ -6695,6 +6695,7 @@ bool kw_direct_body(const mrb::Irep &body, std::vector<std::string> *names = nul
 bool core_module_method(const Shared &sh, const std::string &name);  // (mrb_lower_plans.hpp)
 #include "mrb_lower_send.hpp"
 #include "mrb_lower_plans.hpp"
+#include "mrb_lower_vec.hpp"
 #include "mrb_lower_type_flow.hpp"
 
 // KW_REBUILD. A body with named keywords and no `**` parameter ends its keyword prologue, after KEYEND, by building a Hash
@@ -7302,6 +7303,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_frame_dead = options.frame_dead;
   g_slow_rare = options.slow_rare;
   g_ver_loops = options.ver_loops;
+  g_vec_loops = options.vec_loops;
   g_ver_regions = options.ver_regions;
   g_shared_dispatch = options.shared_dispatch;
   g_direct_static_sends = options.direct_static_sends;
@@ -8630,6 +8632,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_frame_dead = options.frame_dead;
   g_slow_rare = options.slow_rare;
   g_ver_loops = options.ver_loops;
+  g_vec_loops = options.vec_loops;
   g_ver_regions = options.ver_regions;
   g_shared_dispatch = options.shared_dispatch;
   g_direct_static_sends = options.direct_static_sends;

@@ -84,7 +84,9 @@ if [ "$arch" = rv64 ]; then
   elif grep -q '^isa.*rv64[a-z]*v' /proc/cpuinfo; then vector="env;"
   else echo "skipped: loops of vectors (needs the V extension)"; fi
 fi
-export arch repo work cg cc cxx run vector
+# arm64 (Linux) with -V: Advanced SIMD, which every processor has
+[ "$arch" != arm64 ] || vector="${run:-env};"
+export arch cpu repo work cg cc cxx run vector
 
 part() { # the text of a test between "# >>> NAME" and "# <<<"
   sed -n "/^# >>> $1/,/^# <<</p" "$2" | sed -e '1d;$d' -e 's/^# //' -e 's/#$//'
@@ -102,14 +104,35 @@ ssa() { # FILE [OPTIONS]
 loops() {
   local p=$work/l$1 opt="-V -Y" kind= least=15 n r
   case $(($1 % 4)) in 0) opt="-V -Y -F" ;; 1) kind=exact ;; 2) kind=mixed least=10 ;; 3) kind=straight ;; esac
-  ruby tests/pathb-cg/loops.rb "$1" 40 $kind > "$p.il" && reference "$p" "$arch" && $cg $opt -o "$p.x.s" "$p.il" || { echo "FAIL seed $1"; return; }
-  if [ -n "$as" ]; then "$as" --arch=riscv64 -o "$p.o" "$p.x.s"; else $cc -c -o "$p.o" "$p.x.s"; fi && $cc -o "$p.x" "$p.o" || { echo "FAIL seed $1: the assembler"; return; }
-  n=$(grep -c '	vse\|	vsse\|	vslidedown' "$p.x.s")
+  # (arm64: no loads and stores of each second element or under a mask, and no vectors in straight code; what is counted
+  # is the loops of the 40 that -R says are vectorized, as scalar floats are stored from the same registers)
+  [ "$arch" != arm64 ] || { opt="$opt -R"; case $kind in mixed) least=8 ;; straight) least=0 ;; *) least=24 ;; esac; }
+  ruby tests/pathb-cg/loops.rb "$1" 40 $kind > "$p.il" && reference "$p" "$arch" && $cg $opt -o "$p.x.s" "$p.il" 2> "$p.report" || { echo "FAIL seed $1"; return; }
+  if [ -n "$as" ]; then "$as" --arch=${cpu/aarch64/arm64} -o "$p.o" "$p.x.s"; else $cc -c -o "$p.o" "$p.x.s"; fi && $cc -o "$p.x" "$p.o" || { echo "FAIL seed $1: the assembler"; return; }
+  if [ "$arch" = arm64 ]; then n=$(grep -c 'loop vectorized' "$p.report"); else n=$(grep -c '	vse\|	vsse\|	vslidedown' "$p.x.s"); fi
   while read -r -d ';' r; do
     timeout 60 $r "$p.x" > "$p.xo" 2> /dev/null < /dev/null; echo "status $?" >> "$p.xo"
     if ! cmp -s "$p.ro" "$p.xo"; then echo "FAIL seed $1: $r"; diff "$p.ro" "$p.xo" | head -6; return; fi
   done <<< "$vector"
   if [ "$n" -lt "$least" ]; then echo "FAIL seed $1: only $n vector stores and sums"; else echo "ok seed $1"; fi
+  rm -f "$p".*
+}
+# The same loops with -V -Yd: a loop tests __pathb_rvv before its vectors. With the flag 0 (the object's own, weak) on a processor
+# without the V extension, and with a strong 1 on those with it; no instruction of the extension is outside the loops.
+dloops() {
+  local p=$work/d$1 opt="-V -Yd" kind= n r
+  case $(($1 % 4)) in 0) opt="-V -Yd -F" ;; 1) kind=exact ;; 2) kind=mixed ;; 3) kind=straight ;; esac
+  ruby tests/pathb-cg/loops.rb "$1" 40 $kind > "$p.il" && reference "$p" "$arch" && $cg $opt -o "$p.x.s" "$p.il" || { echo "FAIL seed $1"; return; }
+  if [ -n "$as" ]; then "$as" --arch=riscv64 -o "$p.o" "$p.x.s"; else $cc -c -o "$p.o" "$p.x.s"; fi && $cc -o "$p.x" "$p.o" && $cc -o "$p.y" "$p.o" "$work/rvv1.o" ||
+    { echo "FAIL seed $1: the assembler"; return; }
+  [ "$kind" = straight ] || grep -q '__pathb_rvv' "$p.x.s" || { echo "FAIL seed $1: no loop tests __pathb_rvv"; return; }
+  timeout 60 $plain "$p.x" > "$p.xo" 2> /dev/null < /dev/null; echo "status $?" >> "$p.xo"
+  if ! cmp -s "$p.ro" "$p.xo"; then echo "FAIL seed $1: the flag 0, without the extension"; diff "$p.ro" "$p.xo" | head -6; return; fi
+  while read -r -d ';' r; do
+    timeout 60 $r "$p.y" > "$p.xo" 2> /dev/null < /dev/null; echo "status $?" >> "$p.xo"
+    if ! cmp -s "$p.ro" "$p.xo"; then echo "FAIL seed $1: the flag 1, $r"; diff "$p.ro" "$p.xo" | head -6; return; fi
+  done <<< "$vector"
+  echo "ok seed $1"
   rm -f "$p".*
 }
 fuzz() {
@@ -130,7 +153,7 @@ abi() {
     timeout 60 $run "$p" > "$p.o" && echo "ok seed $1" || { echo "FAIL seed $1"; head -5 "$p.o"; }
   rm -f "$p" "$p".*
 }
-export -f part ssa loops fuzz abi
+export -f part ssa loops dloops fuzz abi
 
 case $arch in csky*)
   { echo "#!/bin/sh"; echo "exec $tool \"\$@\""; } > "$work/cg"; chmod +x "$work/cg"
@@ -170,6 +193,13 @@ if [ -n "$vector" ]; then
   cat "$work"/vec.* > "$work/vec"; result "tests/il's loops, vectorized" "$work/vec"
   seq "$from" $((from + n / 5 - 1)) | xargs -P "$jobs" -I{} bash -c 'loops "$1" > "$work/loops.$1" 2>&1' _ {}
   cat "$work"/loops.* > "$work/loops"; result "random loops" "$work/loops"
+  # (qemu's rv64 without v: an instruction of the extension outside the test is an illegal one there; on a real machine, the machine)
+  if [ "$arch" = rv64 ]; then
+  plain=${run:+$run -cpu rv64,v=false}; export plain
+  echo 'int __pathb_rvv = 1;' > "$work/rvv1.c" && $cc -c -o "$work/rvv1.o" "$work/rvv1.c"
+  seq "$from" $((from + n / 5 - 1)) | xargs -P "$jobs" -I{} bash -c 'dloops "$1" > "$work/dloops.$1" 2>&1' _ {}
+  cat "$work"/dloops.* > "$work/dloops"; result "random loops with -Yd" "$work/dloops"
+  fi
 fi
 seq "$from" $((from + n - 1)) | xargs -P "$jobs" -I{} bash -c 'fuzz "$1" > "$work/fuzz.$1" 2>&1' _ {}
 cat "$work"/fuzz.* > "$work/fuzz"; result "random functions" "$work/fuzz"
@@ -245,7 +275,8 @@ case $arch in *_apple | arm64 | rv64) if [ -x build/pathb/cmake/bin/cpfe ]; then
   { case $arch in *_apple) drv own abi tests/pathb-cg/apple/abi.c ;; esac
     drv own unit; hasnt own "__atomic_\(load\|store\|fetch_add\|compare\)"; has own '^[.]*[lL]xjt'
     case $arch in amd64*) ;; *) has own "__pathb_fence:" ;; esac
-    if [ -n "$vector" ]; then
+    # (--avx2 is the V extension here; arm64's vectors are in the rounds above, not asked of the driver)
+    if [ -n "$vector" ] && [ "$arch" = rv64 ]; then
       printf 'extern "C" int printf(const char *, ...);\nint a[99], b[99];\n__attribute__((noinline)) void f(int *a, int *b, int n) { for (int i = 0; i < n; i++) a[i] += b[i] * 3; }\nint main() { int s = 0; for (int i = 0; i < 99; i++) a[i] = i, b[i] = i * i; f(a, b, 99); for (int i = 0; i < 99; i++) s += a[i]; printf("%%d\\n", s); }\n' > "$work/v.cpp"
       PATHB_QBE_TARGET=$arch scripts/pathb-cc.rb --vectorize --avx2 --keep="$work/v" -c "$work/v.cpp" -o "$work/v.o" && grep -q '	vmul.vv' "$work"/v/*.s &&
         $cc "$work/v.o" -o "$work/vx" && [ "$(${vector%%;*} "$work/vx")" = 960498 ] && echo "ok --avx2" || echo "FAIL --avx2"

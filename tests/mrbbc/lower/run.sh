@@ -1080,6 +1080,127 @@ for form in aryinc_own aryinc_mod aryinc_top aryinc_single aryinc_alias aryinc_d
   fi
 done
 
+# VEC_LOOPS: a counted loop over Arrays that only computes on small integers, reads and stores at its counter has, before its
+# header, chunks that compute with no test (the "va" loop) and then store (the "vb" loop); a reduction alone has no second
+# loop, and a copy no first. Not a loop that reads another Array after a store (the two may be one), indexes by more than its counter and a constant, reads below a store of the same register (what an earlier iteration stored),
+# compares in its body, calls, writes its bound or uses a reduction's value; not with --no-vec-loops, and not where an Array
+# is not indexed in place (a value wider or narrower than a pointer) or the stores are counted. & | ^, << and >> (by a
+# constant of at most 30) and size are sends:
+# not in a module of the open world (--module, which lowers f twice). vec_loops*.rb run such loops on Arrays that break what
+# the chunks assume. The bytes of a String (getbyte, setbyte, bytesize: sends too) are taken as an Array's items are; a
+# byte stored from bytes alone needs no first loop. Not a byte read after a store, or a register that is both.
+vec_count() {  # LABEL [flags]: how many loops of that label the IR of vecl.rb has
+  local label=$1
+  shift
+  "$MRBC" -o "$work/vecl.rite" "$work/vecl.rb" > /dev/null 2>&1 || { echo "not compiled"; return; }
+  # shellcheck disable=SC2086
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" $RC_COUNTS "$@" "$work/vecl.rite" 2> /dev/null > "$work/vecl.ir" || { echo "not lowered"; return; }
+  grep -c "(label \"$label" "$work/vecl.ir"
+}
+vec_on=1
+{ [ "$VALUE" != "$POINTER" ] || [ -n "$RC_COUNTS" ]; } && vec_on=0
+vec_table() {  # TEMPLATE: each line of stdin is the counts of "va" and "vb" loops, flags, and the body the template takes
+  local template=$1 want_a want_b flags body got_a got_b
+  while IFS='|' read -r want_a want_b flags body; do
+    # shellcheck disable=SC2059
+    printf "$template" "$body" > "$work/vecl.rb"
+    # (x: a byte stored from bytes alone needs no first loop where a word is 64 bits; a narrower word tests the tree)
+    [ "$want_a" != x ] || { [ "$VALUE" = 8 ] && want_a=0 || want_a=1; }
+    [ "$vec_on" = 1 ] || want_a=0 want_b=0
+    # shellcheck disable=SC2086
+    got_a=$(vec_count va $flags) got_b=$(vec_count vb $flags)
+    if [ "$got_a" != "$want_a" ] || [ "$got_b" != "$want_b" ]; then
+      echo "FAIL vec loops: '$body' ${flags:+with $flags }has $got_a and $got_b loops, not $want_a and $want_b"
+      fail=1
+    fi
+  done
+}
+vec_table 'def f(a, b, c, n)\n  s = 0\n  i = 0\n  while i < n\n%b\n    i += 1\n  end\n  s\nend\nf([1], [2], [3], 1)\n' << 'VEC'
+1|1||    c[i] = a[i] + b[i]
+1|0||    s += a[i] - b[i]
+0|1||    c[i] = a[i]
+1|1||    c[i] = a[i] + 1\n    b[i] = c[i] - s
+1|1||    c[i] = (a[i] & b[i]) * 3
+1|0||    s ^= a[i] | a.size
+0|0|--no-vec-loops|    c[i] = a[i] + b[i]
+2|2|--module=100,100|    c[i] = a[i] + b[i]
+0|0|--module=100,100|    c[i] = a[i] & b[i]
+0|0||    c[i] = a[i] + 1\n    s += b[i]
+0|1||    c[i] = a[i + 1]
+1|1||    c[i] = a[i - 1] + a[i + 1]
+0|1||    a[i] = a[i + 1]
+1|1||    c[i + 1] = a[i] * 2
+0|0||    a[i] = a[i - 1] + 1
+0|0||    a[i + 1] = a[i]
+0|0||    c[i] = a[n - i]
+0|0||    c[i] = a[i * 2]
+1|1||    c[i] = (a[i] + b[i]) >> 1
+1|1||    c[i] = a[i] << 2
+1|0||    s += (a[i] << 4) ^ (a[i] >> 3)
+0|0||    c[i] = a[i] >> n
+0|0||    c[i] = a[i] << 31
+0|0||    c[i] = 1 << a[i]
+0|0||    s = s << 1
+0|0|--module=100,100|    c[i] = a[i] >> 1
+0|0||    s += a[i] if a[i] < b[i]
+0|0||    s += a[i].abs
+0|0||    s += a[i]\n    n -= 1
+0|0||    s = a[i] - s
+0|0||    s = s * a[i]
+1|0||    s += a.getbyte(i)
+x|1||    c.setbyte(i, a.getbyte(i) + n)
+1|1||    c.setbyte(i, b[i])
+1|0||    s ^= a.getbyte(i) * 3
+0|0|--module=100,100|    s += a.getbyte(i)
+0|0||    c.setbyte(i, 1)\n    s += a.getbyte(i)
+0|0||    s += a.getbyte(i) + a[i]
+1|0||    s += a.getbyte(i + 1)
+x|1||    c.setbyte(i, a.getbyte(i + 2) + 1)
+0|0||    a.setbyte(i, a.getbyte(i - 1))
+x|1||    c.setbyte(i, (a.getbyte(i) >> 4) | (a.getbyte(i) << 4))
+VEC
+# The block of an inline iterator (times, upto, each, each_with_index, each_index, map, sum, inject) whose body is such a loop's: the chunks
+# come after mrbbc_it_begin, start at the slot's index and leave it for the iterator, which calls the block for the rest.
+# each has the chunks of an Array's (the parameter is the item) and of a Range's (the counter) where both read as loops.
+# map's items go into the slot's Array and sum's into its accumulator, which is inject's too (a sum of the block's first
+# parameter); of a Range, where the counter is the parameter, too.
+# Not a block with a jump (a condition, break, next), a call, self, a local of a frame further out, select, an inject that is no sum or a
+# sum from a value.
+# vec_loops_blocks*.rb run them with other receivers and with a times and an each_with_index of the program's.
+vec_table 'def f(a, b, c, n)\n  s = 0\n%b\n  s\nend\nf([1], [2], [3], 1)\n' << 'VEC'
+1|1||  n.times { |i| c[i] = a[i] + b[i] }
+1|0||  a.each_with_index { |x, i| s += x * b[i] }
+1|0||  a.each { |x| s += x }
+2|0||  a.each { |x| s += x & c.size }
+1|1||  a.each { |x| s += x; c[x] = 1 }
+1|1||  (0...n).each { |i| c[i] = a[i] + b[i] }
+1|1||  a.each_index { |i| c[i] = a[i] >> 1 }
+1|1||  1.upto(n) { |i| c[i] = a[i - 1] + 1 }
+1|1||  a.each_with_index { |x, i| a[i] = x * 3 }
+x|1||  n.times { |i| c.setbyte(i, a.getbyte(i) ^ 90) }
+1|1||  c = a.map { |x| x * 2 + 1 }
+0|1||  c = a.map { |x| x }
+1|1||  c = (0...n).map { |i| a[i] + b[i] }
+1|0||  s = a.sum { |x| x * x }
+1|0||  s = (0...n).sum { |i| a[i] * b[i] }
+1|1||  c = a.map { |x| s += x; x >> 1 }
+0|0|--no-vec-loops|  n.times { |i| c[i] = a[i] + b[i] }
+0|0||  n.times { |i| c[i] = a[i] + b[i] if i > 2 }
+0|0||  n.times { |i| c[i] = a[i] + g(i) }
+0|0||  n.times { |i| a[i + 1] = a[i] }
+0|0||  a.each { |x| s = x - s }
+0|0||  n.times { |i| [1].each { |y| c[i] = a[i] + y } }
+0|0||  n.downto(1) { |i| c[i] = a[i] }
+0|0||  c = a.map { |x| x > 2 ? x : 0 }
+0|0||  c = a.select { |x| x }
+0|0||  s = a.sum(1) { |x| x * x }
+1|0||  s = a.inject(0) { |t, x| t + x }
+1|0||  s = a.inject { |t, x| t ^ x }
+1|0||  s = (0...n).inject(0) { |t, i| t + a[i] * b[i] }
+0|0||  s = a.inject(0) { |t, x| x }
+0|0||  s = a.inject(1) { |t, x| t * 3 + x }
+VEC
+
 # ARY_INCLUDE further away: the argument is an instance variable, a constant, a literal, a sum of Strings, or a call with a block.
 # Not one worked out across a jump.
 printf 'K = 1\nclass P\n  def initialize = @v = 1\n  def iv(a) = [a, 2].include?(@v)\nend\ndef k(a) = [a, 2].include?(K)\ndef l(a) = [a, 2].include?("x")\ndef s(x) = %%w[a bb].include?("b" + x)\ndef b(a, x) = [a, 2].include?(x.find { |y| y })\ndef j(a, x) = [a, 2].include?(x ? 1 : a)\nP.new.iv(1) && k(1) && l(1) && s("b") && b(1, [1]) && j(1, 1)\n' > "$work/aryincfar.rb"
