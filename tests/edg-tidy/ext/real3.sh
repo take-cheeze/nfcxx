@@ -39,3 +39,21 @@ void h(const std::vector<int> &q) { const auto &v = q; std::vector<int> ws; for 
 SRC
 assert_eq "inefficient-vector-operation: a sized range or a plain bound" \
   "$(real3_run performance-inefficient-vector-operation real3_reserve.cc)" "7:74 8:84 14:93 "
+
+cat > "$TMP/real3_rec.cc" <<'SRC'
+#include <algorithm>
+#include <vector>
+template <class F> void run(F f) { f(); }
+struct C {
+  template <class F> void for_await(F body) { body(); }
+  void stmt(int d) { if (d) for_await([&] { stmt(d - 1); }); }
+};
+void top(int n) { run([&] { if (n) top(n - 1); }); }
+struct N { std::vector<N> kids; };
+bool names(const N &n) {
+  return std::any_of(n.kids.begin(), n.kids.end(), [&](const N &r) { return names(r); });
+}
+void flat(int n) { run([&] { (void)n; }); }
+SRC
+assert_eq "no-recursion: through templates and lambdas" "$(real3_run misc-no-recursion real3_rec.cc)" \
+  "3:25 5:27 6:8 6:39 8:6 8:23 10:6 11:52 "

@@ -4760,7 +4760,28 @@ struct TidyCycles {
   }
 };
 
+/* The call graph goes on through template instantiations, `run<lambda>` or
+   std::any_of's predicate, whose bodies no other check reads. */
+static void tidy_add_instantiations() {
+  for (size_t i = 0; i < g_graph_order->size(); ++i) {
+    const std::vector<a_routine_ptr> callees = (*g_graph)[(*g_graph_order)[i]];
+    for (a_routine_ptr c : callees) {
+      if (c->is_prototype_instantiation || g_graph->find(c) != g_graph->end()) continue;
+      a_scope_ptr fscope = scope_for_routine_or_null(c);
+      if (fscope == NULL) continue;
+      TidyMutation m;
+      if (fscope->assoc_block != NULL) m.stmt(fscope->assoc_block);
+      for (a_constructor_init_ptr ci = fscope->variant.routine.constructor_inits; ci != NULL; ci = ci->next) {
+        m.dinit(ci->initializer);
+      }
+      (*g_graph)[c] = m.callees;
+      g_graph_order->push_back(c);
+    }
+  }
+}
+
 static void tidy_report_recursion() {
+  tidy_add_instantiations();
   TidyCycles t;
   for (a_routine_ptr r : *g_graph_order) {
     if (!t.index.count(r)) t.visit(r);
