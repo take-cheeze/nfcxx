@@ -46,6 +46,18 @@ check_case() {
 }
 
 # 1. Integer arithmetic & C++17 vs C++20 shift
+check_case "pointer_true_ref" 0 "proved" "$cases/pointer_writes.cpp" --only=true_ref
+check_case "pointer_false_ref" 1 "postcondition" "$cases/pointer_writes.cpp" --only=false_ref
+check_case "pointer_true_ptr" 0 "proved" "$cases/pointer_writes.cpp" --only=true_ptr
+check_case "pointer_false_ptr" 1 "postcondition" "$cases/pointer_writes.cpp" --only=false_ptr
+check_case "pointer_true_member" 0 "proved" "$cases/pointer_writes.cpp" --only=true_member
+check_case "pointer_false_member" 1 "postcondition" "$cases/pointer_writes.cpp" --only=false_member
+check_case "pointer_true_other_member" 0 "proved" "$cases/pointer_writes.cpp" --only=true_other_member
+check_case "pointer_false_either" 1 "postcondition" "$cases/pointer_writes.cpp" --only=false_either
+check_case "pointer_false_indirect" 1 "postcondition" "$cases/pointer_writes.cpp" --only=false_indirect
+check_case "pointer_false_alias" 1 "postcondition" "$cases/pointer_writes.cpp" --only=false_alias
+check_case "pointer_true_one_param" 0 "proved" "$cases/pointer_writes.cpp" --only=true_one_param
+check_case "pointer_false_copy" 1 "postcondition" "$cases/pointer_writes.cpp" --only=false_copy
 check_case "midpoint_safe" 0 "proved" "$cases/integer.cpp" --only=midpoint_safe
 check_case "midpoint_naive" 1 "signed integer overflow" "$cases/integer.cpp" --only=midpoint_naive
 check_case "shift_cpp17" 1 "left shift of negative value" "$cases/integer.cpp" --only=shift_left --std=c++17

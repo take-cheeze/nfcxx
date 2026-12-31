@@ -23,6 +23,15 @@ C++ source ──cpfe (--ir --proof)──▶ Path B IR ──▶ [ pathb-proof 
                                              proved / counterexample
 ```
 
+## Pointers and references
+
+A local's value is kept by name. A write or read through a pointer or reference to the start of a local or a global is
+one of that variable; other constant offsets (fields) are cells of their own. What may alias is forgotten: a write
+through a parameter or a global forgets what the other parameters point to, and a write through a pointer whose target
+is not known forgets every global, every pointed-to value and every local whose address was taken. An aggregate copy
+forgets its destination. So a claim that needs two pointers to be distinct is not provable.
+`tests/pathb-proof/cases/pointer_writes.cpp` holds the claims that must and must not be proved.
+
 ## Setup
 
 ```sh
