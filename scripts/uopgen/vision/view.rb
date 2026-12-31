@@ -8,7 +8,7 @@ require_relative "frame"
 
 module UopGen
   module Vision
-    module Content
+    module Chosen
       NAMES = %w[mpdecimate decimate thumbnail].freeze
 
       module_function
@@ -364,7 +364,7 @@ module UopGen
       end
 
       def content(name, args, video)
-        made = Enumerator.new { |out| Content.chosen(name, video, args) { |j| out << j } }
+        made = Enumerator.new { |out| Chosen.chosen(name, video, args) { |j| out << j } }
         kept = []
         lambda do |i|
           while kept.size <= i
@@ -392,7 +392,7 @@ module UopGen
         end
         ops.each_with_index do |op, k|
           name, *args = op.split(":", -1)
-          if Content::NAMES.include?(name)
+          if Chosen::NAMES.include?(name)
             raise Error, "#{name}: it needs the frames, which are not here" if k > 0 || frames.nil?
 
             get = content(name, args, Source.new(get, frames, release))
@@ -420,7 +420,7 @@ module UopGen
             a = args[0].to_i
             b = args[1].to_i
             i = [0, fps_source(a, b, args[2], i) - b / a - 2].max # the last frame may be taken again
-          when "select", "setpts", *Content::NAMES then nil # a frame that select keeps does not come before its number there
+          when "select", "setpts", *Chosen::NAMES then nil # a frame that select keeps does not come before its number there
           else return 0 # they go back: all are kept
           end
         end

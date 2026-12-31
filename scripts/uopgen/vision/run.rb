@@ -505,7 +505,7 @@ module UopGen
             w = @window
             needed = w[:first][0] + m * w[:step][0] + w[:frames].min
             # what keeps frames by their content is first, and its choices only go forward
-            by_content = w[:view].any? { |v| Content::NAMES.include?(v.split(":")[0]) }
+            by_content = w[:view].any? { |v| Chosen::NAMES.include?(v.split(":")[0]) }
             below = by_content ? numbers.min : FFmpeg.keeps(w[:view], [0, needed].max)
             store.drop([below, seen + 1 - w[:end][0]].min)
             true
