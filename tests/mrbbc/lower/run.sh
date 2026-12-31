@@ -1068,7 +1068,8 @@ done
 # compares in its body, calls, writes its bound or uses a reduction's value; not with --no-vec-loops, and not where an Array
 # is not indexed in place (a value wider or narrower than a pointer) or the stores are counted. & | ^ and size are sends:
 # not in a module of the open world (--module, which lowers f twice). vec_loops*.rb run such loops on Arrays that break what
-# the chunks assume.
+# the chunks assume. The bytes of a String (getbyte, setbyte, bytesize: sends too) are taken as an Array's items are; a
+# byte stored from bytes alone needs no first loop. Not a byte read after a store, or a register that is both.
 vec_count() {  # LABEL [flags]: how many loops of that label the IR of vecl.rb has
   local label=$1
   shift
@@ -1105,6 +1106,14 @@ done << 'VEC'
 0|0||    s += a[i]\n    n -= 1
 0|0||    s = a[i] - s
 0|0||    s = s * a[i]
+1|0||    s += a.getbyte(i)
+0|1||    c.setbyte(i, a.getbyte(i) + n)
+1|1||    c.setbyte(i, b[i])
+1|0||    s ^= a.getbyte(i) * 3
+0|0|--module=100,100|    s += a.getbyte(i)
+0|0||    c.setbyte(i, 1)\n    s += a.getbyte(i)
+0|0||    s += a.getbyte(i) + a[i]
+0|0||    s += a.getbyte(i + 1)
 VEC
 
 # ARY_INCLUDE further away: the argument is an instance variable, a constant, a literal, a sum of Strings, or a call with a block.

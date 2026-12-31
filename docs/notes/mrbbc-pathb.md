@@ -3660,7 +3660,7 @@ into the header, and what it leaves is what the loop's own code leaves after as 
 
 **The loop.** A back `JMP` to a header that the code before it falls into, in a function with no catch table, of at most
 64 instructions and none with a jump but the test: `MOVE`, the integer loads, `GETIDX`, `SETIDX`, `+ - *` and their
-immediate forms, `& | ^` (a `SEND`), `size` and `length` (a `SEND0`), and one comparison with its `JMPNOT` out of the
+immediate forms, `& | ^` (a `SEND`), `size` and `length` (a `SEND0`), the three sends of a String's bytes (below), and one comparison with its `JMPNOT` out of the
 loop, before any store. The lowering runs the body once on names (`VecNode`): what a register holds is a constant, a
 register as the loop found it, an item `a[i]`, an Array's length or an operator on two of those. Then:
 
@@ -3711,8 +3711,8 @@ is off). It is also off where an Array is not indexed in place (a value wider or
 **What the code generator makes of it.** The two loops are counted loops with one test and no call, which `pathb-cg`
 keeps in registers. With `-V` they are vectors of two words (SSE2), with `-V -Y` of four (AVX2); a product, or the
 shift of its factor, needs `-Y`. Where the stores may overlap the loads (the same Array on both sides), the vectorizer's
-own test leaves that chunk to the scalar loop. mrbbc's builds do not pass `-V` yet: `MRBBC_CODEGEN_FLAGS=-V` gives it to
-`scripts/mrbbc-codegen` for a measurement or a run of the suite.
+own test leaves that chunk to the scalar loop. `scripts/mrbbc-codegen` passes `-V` unless `MRBBC_CODEGEN_FLAGS` says
+otherwise (empty: none; `-V -Y`: AVX2, for a program that only runs on such a machine).
 
 4,096 items, 50,000 times `c[i] = a[i] + b[i]` and then `s += c[i]`, one core, seconds:
 
@@ -3728,14 +3728,42 @@ and `Array#size` and a subclass with its own `length`. `run.sh` counts the two l
 that the shapes above that are refused have none. `MRBBC_VEC_STATS=1` says, for each loop, that it was taken or what
 kept it out.
 
+**Bytes of Strings.** `s.getbyte(i)`, `d.setbyte(i, x)` and `s.bytesize` are taken as an Array's item, store and
+length are, where the names are the core's (they are sends: `ary_operand_core`, so not in `--module`). The guard takes
+a String of no program subclass (`MStr.sub`), and for one that is written what `emit_str_setbyte` takes: not frozen,
+not static, owning its bytes; it clears the String's cached answer about its bytes (`ascii_len`) as `check_mutable`
+does. A register is a String or an Array in one loop, not both; a byte read after any store is refused. A byte stored
+is the low 8 bits of a small integer, so the value is tested as an operand is.
+
+A byte is 0..255, which the lowering knows without a test. `emit_vec_loop` bounds each node (a byte: 255; a constant;
+a register in the tree of a byte stored: 32 bits, which the guard tests; a sum, a product, `& | ^` of bounded nodes),
+and a node below 2^60 is **exact**: a small integer whatever its operands, with no overflow or range test, computed
+without its tag. A byte stored from an exact tree, and a reduction whose terms are exact and below 2^18, are computed
+in 32 bits (the low bits are all a byte stored keeps; 512 iterations of 8 such terms stay below 2^30), which is the
+width the code generator narrows from: `d.setbyte(i, s.getbyte(i) + k)` has only the `vb` loop, of 16 bytes a vector
+(32 with `-Y`), and `t += s.getbyte(i)` 4 (8) sums of 32 bits. A loop with bytes and items of Arrays in one tree
+(`a[i] = s.getbyte(i)`, `d.setbyte(i, a[i])`) has the chunks, in words; its vectors need a byte widened to 64 bits,
+which the vectorizer does not do.
+
+4,096 bytes, 50,000 times `d.setbyte(i, s.getbyte(i) + k)` and then `t += d.getbyte(i)`, seconds:
+
+| the loop's own code | the chunks | with `-V` | with `-V -Y` |
+| --- | --- | --- | --- |
+| 3.29 | 0.20 | 0.034 | 0.022 |
+
+`vec_loops_bytes.rb` is the test: frozen Strings, a literal, a subclass with its own `getbyte`, counts past the end,
+the same String on both sides, values that are no small integers at the chunks' edges, an Array or `nil` in the
+String's place, a String that grows.
+
 Not done:
 
 - Float items (a flat buffer of doubles, in place of the word 8 and `fd`), shifts, `%`, comparisons and a condition in
   the body, `min` and `max`.
+- Bytes and words in one vector (a byte widened to 64 bits), `getbyte` after a `setbyte` of the same String, and the
+  other readers of bytes (`unpack1` of a word, `byteslice`).
 - An index off the counter (`a[i + 1]`, `a[i - 1]`), a step other than 1, a loop that counts down.
 - `each`, `each_with_index`, `times`, `map` and the other block forms, and `until`.
-- Strings (`getbyte`, `setbyte`).
-- `-V` in mrbbc's own builds, and the vectors for the same Array on both sides (the indexes are equal, so no overlap
+- The vectors for the same Array on both sides (the indexes are equal, so no overlap
   can hurt).
 
 #### Float block results and Float readers

@@ -24,7 +24,12 @@ elif ! fresh; then
   CXX=c++ "${RUBY:-ruby}" "$root/scripts/pathb-cg.rb" --quiet >&2 || exit 1
 fi
 [ "${1:-}" = --check ] && exit 0
-# MRBBC_CODEGEN_FLAGS: more options of the code generator, before the caller's (-V vectorizes loops, -Y with AVX2: a
-# measurement's or a test run's; the caches of the native builds do not key on it)
+# MRBBC_CODEGEN_FLAGS: the options of the code generator that come before the caller's. Unset, they are -V: loops are
+# vectorized (SSE2 on x86-64; docs/notes/pathb-cg.md), which is what the chunks of mrbbc's VEC_LOOPS are written for. Set
+# to nothing for none, or to "-V -Y" for AVX2 where the program only runs on such a machine. (The caches of the native
+# builds do not key on it.) Another code generator (QBE=) gets none.
+if [ -n "${QBE:-}" ]; then
+  exec "$exe" "$@"
+fi
 # shellcheck disable=SC2086
-exec "$exe" ${MRBBC_CODEGEN_FLAGS:-} "$@"
+exec "$exe" ${MRBBC_CODEGEN_FLAGS--V} "$@"
