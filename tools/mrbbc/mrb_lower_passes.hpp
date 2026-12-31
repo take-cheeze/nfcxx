@@ -5281,6 +5281,9 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
     if (scope.empty() || class_full.count(scope) == 0 || module_full.count(scope) != 0) continue;
     // (a module of the same last name in another scope is no other class of this full name)
     if (g_const_set_names.count(last(scope)) != 0 || g_class_chain.count(scope) == 0) continue;
+    // (a method of Object or of another core class the program reopens runs with nil, a number, a String... as self,
+    // which are no instances in the facts' sense: `nil?` and `is_a?` of such a self are not folded; self_fact_core.rb)
+    if (core_root_class(scope) || core_value_class(scope)) continue;
     g_self_fact[body] = ty_inst(fact_class(scope));
   }
   // the constants: a name with exactly one definition in the program (by last segment, over class_full and

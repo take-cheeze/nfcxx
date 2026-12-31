@@ -6054,32 +6054,56 @@ prelude and without a `seek` of its own was refused), and `MRBBC_LOWER_UNKNOWN_S
 methods of objects the benchmark never gives it. The closed world prelude is left out: its rebinding turns the static
 rules off (190M instructions a frame with it, 170M without).
 
-Measured 2026-12-30 (a 4-core container with other suites running; three interleaved runs of 3000 frames from the
-start of the process, the same bundle on every runtime; medians):
+Measured 2026-12-31 (a 4-core container, nothing else running; three interleaved runs of 3000 frames from the start of
+the process, the same bundle on every runtime; medians):
 
 | runtime | frames/s, all 3000 | second half |
 | --- | --- | --- |
-| mrbbc (pathb-cg) | 68.5 | 73.4 |
-| Ruby 4.1 `--yjit` | 79.8 | 80.1 |
-| Ruby 4.1 `--zjit` | 75.9 | 67.6 |
-| Ruby 4.1 interpreter | 31.6 | 31.5 |
-| TruffleRuby 40.1.1 (native) | 148.3 | 223.3 |
+| mrbbc (pathb-cg) | 144.0 | 146.6 |
+| Ruby 4.1 `--yjit` | 89.2 | 88.5 |
+| Ruby 4.1 `--zjit` | 89.6 | 89.8 |
+| Ruby 4.1 interpreter | 39.3 | 38.9 |
+| TruffleRuby 40.1.1 (native) | 160.6 | 259.3 |
+| monoruby 0.3.0 | 283.3 | 293.3 |
 
-TruffleRuby's picture differs from the others' in 38 of 76,800 pixels (the others agree to the byte), so its checksum is
-its own. The native program takes 150M instructions a frame in the steady state (callgrind, a 60-frame run less a
-20-frame one), 65M of them lowered code and 85M the runtime's:
+(The day before, with other suites running: mrbbc 68.5, YJIT 79.8.) TruffleRuby's picture differs from the others' in
+38 of 76,800 pixels (the others agree to the byte), so its checksum is its own. Instructions a frame in the steady state
+(callgrind, a 60-frame run less a 20-frame one), by change:
 
-- The engine's records are `Struct.new(...)` classes, whose readers are run-time accessors: 296,000 lookups a frame
-  (`mrbbc_find_ic_self`, `find_ic_from`, `ic_hit`, `mrbbc_dyn_attr_call`, `mrbbc_getiv_ic`), about 170 instructions for
-  one `seg.v1`, some 35M a frame. A Struct of literal member names made in a class body or bound to a constant could
-  have static readers and slots.
-- `draw_span`, the floor and ceiling loop, is 25M: about 300 instructions a pixel, with two `Float#to_i` calls
-  (`mrbbc_send0`, 42 each after its short way; the full conversion was 160) whose receivers are boxed for the call
-  (`mrbbc_flt_box`, 104,000 a frame). An inline `to_i` of an unboxed Float would drop both.
-- Type flow is off: the renderer's four `@sprites.send(:load_sprite_frame, ...)` count as a rebinding of methods (a
-  literal `send` is not read as the call it is there), and behind that "methods defined at run time" (the Structs'
-  accessors).
+| change | total | lowered | runtime |
+| --- | --- | --- | --- |
+| before | 146.9M | 62.3M | 84.6M |
+| ATTR_SITE (a Struct's reader is a slot read at the site) | 114.4M | 60.7M | 53.7M |
+| FLT_CONV (`to_i` of an unboxed Float) | 102.0M | 60.3M | 41.7M |
+| LITERAL_SEND, wide Structs static, `__method__`: type flow on | 101.1M | 59.0M | 42.1M |
+| short ways for `[a, b].min`, `clamp`, a Range's `each` | 95.2M | 59.0M | 36.2M |
+| FLT_CONV in the lowered code | 94.6M | 61.6M | 33.0M |
 
+What is left, by size:
+
+- `draw_span` (the floor and ceiling loop) is 24M, a quarter of the frame, and `draw_wall_column_ex` 7.4M: 50,500
+  pixels at about 475 instructions each, all in lowered code (no call is left in the loop; `mrbbc_binop_at` and
+  `mrbbc_getidx_at` run once a span). The loop has about twenty operations (three Float Array reads, four Float
+  operators, two `to_i`, two `&`, two Integer operators, two more reads, a write, the counter), and each tests its
+  operands' kinds: the locals `perp_dist`, `player_x`, `neg_player_y` are boxed Floats read through their boxes, `x` and
+  `row_offset` are Integers whose tag is tested, and each Array is tested for being an Array with the item's kind.
+  "Loops versioned on their operands' types" does not take a loop with a `GETIDX`, a `SETIDX` or a send; taking those
+  (the Arrays' kinds in the guard, the Float locals unboxed in the fast copy, FLT_CONV's sends allowed) is the next step
+  and the largest one. monoruby and TruffleRuby compile such a loop from the types they saw.
+- The blocks of the seg and column loops (`mrb_b93` 5.1M, `mrb_b77` 3.8M, `mrb_b80` 3.6M, `mrb_b87` 2.8M, `mrb_b95`
+  2.3M) and `draw_two_sided_seg_column` 3.3M: Struct readers through ATTR_SITE's cell (a class and an epoch test each) and `mrbbc_getiv_ic` where the object's class is not known.
+- The runtime's iteration (`mrbbc_it_next` 2.8M, `mrbbc_yield` 2.7M for `reverse_each`, `mrbbc_user_yield` 1.3M), the
+  collector (`sweep` 1.1M, `mark` 1.1M) and `mrbbc_flt_box` 1.0M (Floats passed to a block or stored in an Array).
+
+`MRBBC_LOWER_UNKNOWN_SENDS=1` is needed for 27 sends of 23 names that no class of the bundle defines
+(`platform_start`, `door_open`, `wall_depth`, `momx`, `projectiles`, `puffs`, `explosions`, `render_at`, `death_sprite`,
+`floor_clip`, ...): they are calls on the game objects (monsters, combat, doors) whose files the render benchmark does
+not load. There is nothing to bind: no method of the name exists in the program.
+
+
+Known defect, older than this work and no longer masked: with the facts on, `Loud.from_bytes(bytes).name` of a subclass
+of a `Struct.packed` class whose `name` calls `super` raises NoMethodError (six lines reproduce it on the commit before
+this series). `packed_struct_mixed.rb` used to pass because its literal `public_send` turned the facts off; it fails now.
 
 ### Complex
 
