@@ -516,6 +516,18 @@ module Nfld
       end
     end
 
+    # Whether the file's own symbol i is of a section that was dropped (symbol(i).kind is then UNDEF) and no Symbol_ was made
+    # for it yet: .eh_frame has a record for each function, and most of those of a C++ file are in groups of which another
+    # file's was kept, so nothing but that record names them (split_eh_frame, scan_object).
+    def dropped?(i)
+      return false unless @symbols[i].nil?
+      w = sym_word(i)
+      shndx = w >> 48
+      return false if shndx == 0 || shndx == SHN_ABS
+      section = @sections[section_index(i, w)]
+      section.nil? || !section.live
+    end
+
     # The file's own symbol i (a global's is put in symbols when the file is read)
     def symbol(i)
       s = @symbols[i]
@@ -2911,9 +2923,12 @@ module Nfld
           rec.rel_from = r
           r += 3 while r < rels.size && rels[r] < pos + size + 4
           rec.rel_to = r
-          if id != 0 && rec.rel_from < r && s.obj.symbol(rels[rec.rel_from + 1] >> 32).kind >= WEAK
-            rec.live = true
-            rec.cie.live = true
+          if id != 0 && rec.rel_from < r
+            number = rels[rec.rel_from + 1] >> 32
+            if !s.obj.dropped?(number) && s.obj.symbol(number).kind >= WEAK
+              rec.live = true
+              rec.cie.live = true
+            end
           end
         end
         records << rec
@@ -2988,9 +3003,15 @@ module Nfld
         rels = relocations(s)
         i = 1
         n = rels.size
+        # (.eh_frame's PC32 against a function that was dropped: scan_one has nothing to do, so no Symbol_ is made for it)
+        dropped = !s.records.nil? && @machine == X86_64
         while i < n
           info = rels[i]
           type = info & 0xffffffff
+          if dropped && type == 2 && obj.dropped?(info >> 32)
+            i += 3
+            next
+          end
           sym = obj.symbol(info >> 32)
           gone = false
           if type == 4 && sym.plt >= 0 # (one more call of a library's function)
@@ -4340,6 +4361,10 @@ module Nfld
               put32(out, base + off, v)
             end
             at += 24
+            next
+          end
+          if !alloc && obj.dropped?(info >> 32) # (as below, with no Symbol_ made for it: each process would make its own)
+            addresses[info >> 32] = DROPPED
             next
           end
         end

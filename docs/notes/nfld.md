@@ -432,6 +432,19 @@ sums a debug link of 70 MB spends 155 samples of 5000 in the checksums where it 
 of 41 alternating runs on a machine that other jobs were using). A PIE link without `--build-id` has the relocations' part
 only (650 samples to 520).
 
+**No `Symbol_` for a dropped function.** A C++ object has an `.eh_frame` record and debug information for each inline
+function, and the linker keeps one file's copy of each: in a debug link of 43 objects 7200 of 7500 records are about a
+function that went with its group. Whether a record stays was asked of `obj.symbol(i).kind`, which made a `Symbol_` (some 30
+instance variables) for a section symbol that nothing else names; that was a third of the `assign` stage, most of which is `split_eh_frame`. `ObjectFile#dropped?`
+answers from the symbol's word and its section with no `Symbol_`, and the three places that met such a symbol ask it
+first: `split_eh_frame`, `scan_object` (x86-64's PC32 in `.eh_frame`, for which `scan_one` does nothing) and
+`relocate_words` (a debug section's 64- and 32-bit word, which becomes `DROPPED` in the object's table of addresses).
+All three are needed: with the first alone the symbols were made in `scan`, and with the first two in the write's
+processes, each on pages of its own, which cost more than was saved (processor time 158 to 166 ms). With the three,
+the first process makes 4123 symbols where it made 13659, `assign` went from 5.7 to 3.7 ms, `scan` from 4.2 to 3.3 ms and the processor time from 163 to
+158 ms (medians of 61 and 41 alternating runs, other jobs on the machine); the output is the same. A PIE link with few
+such records is as it was.
+
 **No libuv loop in the writers.** `mrbbc_uv_fork` renewed libuv's default loop in every child, which made one in a
 process that had none. libuv 1.45 to 1.48 start an io_uring with a polling kernel thread per loop (`iou-sqp-PID` in a
 profile, 4% of a debug link's samples), so each writer took a processor from another. A child now renews the loop only
