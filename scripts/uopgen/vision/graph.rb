@@ -68,7 +68,7 @@ module UopGen
         when "limitdiff" then [2 + (T.switch(T.options(name, args, order.([])).fetch("reference", "0")) ? 1 : 0), 1]
         when "guided" then [1 + (%w[on 1].include?(T.options(name, args, order.([])).fetch("guidance", "off")) ? 1 : 0), 1]
         when "scale2ref" then [2, 2]
-        when "mergeplanes" then raise Error, "mergeplanes is not ported to Ruby"
+        when "mergeplanes" then [Last.mapping(T.options(name, args, order.([]))).map(&:first).max + 1, 1]
         else [INPUTS.fetch(name, 1), 1]
         end
       end

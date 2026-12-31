@@ -13,13 +13,14 @@
  ["yuv420p", "tmix=frames=40"], ["yuv420p", "tmedian=radius=9"], ["yuv420p", "signalstats"], ["yuv420p", "fieldmatch"],
  ["yuv420p", "tile=2x2:nb_frames=3"], ["yuv420p", "tile=2x2:margin=1"], ["yuv420p", "zoompan=d=2:s=64x48"],
  ["yuv420p", "zoompan=d=1:z=in"]].each { |fmt, g| CASES << cmd("48x32", fmt, g) }
+# The command line does not say the times of the frames, so these are refused; content_timing below compares what is made.
 [["yuv420p", "zoompan=d=1:s=64x48"], ["yuv420p", "zoompan=z=1.5:x='iw/2-(iw/zoom/2)':y=3:d=1:s=qcif:fps=25"],
  ["gray", "zoompan=z=2:x=10:y=4:d=1:s=40x30"], ["gbrp", "zoompan=d=1:s=96x64:fps=30"]].each do |fmt, g|
   CASES << "ffmpeg -s 48x32 -pix_fmt #{fmt} -r 25 -f rawvideo -i in.yuv -vf \"#{g}\" out.yuv"
 end
 %w[rgb24 bgr24 rgba gbrp yuv444p gray].each do |fmt|
   extra = fmt == "gray" ? ":format=gray" : ""
-  CASES << cmd("48x32", fmt, "split=3[s][a][b];[a]scale=format=gray16le[x];[b]scale=format=gray16le[y];[s][x][y]remap#{extra}", "-filter_complex")
+  CASES << cmd("48x32", fmt, "split=3[s][a][b];[a]format=gray16le[x];[b]format=gray16le[y];[s][x][y]remap#{extra}", "-filter_complex")
 end
 CASES << "ffmpeg -s 48x32 -pix_fmt yuv444p -f rawvideo -i a.yuv -s 40x24 -pix_fmt gray16le -f rawvideo -i x.yuv " \
          "-s 40x24 -pix_fmt gray16le -f rawvideo -i y.yuv -filter_complex \"[0:v][1:v][2:v]remap=fill=green\" out.yuv"
