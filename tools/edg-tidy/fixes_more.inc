@@ -304,6 +304,9 @@ void array_pointer(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
   const char *name = d.check == "bugprone-shared-ptr-array-mismatch" ? "shared_ptr" : "unique_ptr";
   size_t from = i;
   while (from > 0 && !(s.is(from - 1, ";") || s.is(from - 1, "{") || s.is(from - 1, "}"))) --from;
+  size_t ids = 0;
+  for (size_t j = from; j < s.n && !s.is(j, ";"); ++j) ids += s.is(j, name) && s.is(j + 1, "<") ? 1 : 0;
+  if (ids != 1) return;
   for (size_t j = from; j < s.n && !s.is(j, ";"); ++j) {
     if (!s.is(j, name) || !s.is(j + 1, "<")) continue;
     const size_t a = s.angle(j + 1);
@@ -370,9 +373,11 @@ void null_view(const Source &s, size_t i, const Diagnostic &, Fixes &out) {
   auto null = [&](size_t k) { return s.is(k, "nullptr") || s.is(k, "NULL") || s.is(k, "0"); };
   while (j < s.n && j < i + 8 && !null(j) && !s.is(j, ";")) ++j;
   if (!null(j)) return;
-  if (s.is(j - 1, "=") && (s.is(j + 1, ";") || s.is(j + 1, ",") || s.is(j + 1, ")"))) {
+  if (s.is(j - 1, "{") && s.is(j + 1, "}")) {
+    replace_tokens(s, j, j, "", out);
+  } else if (s.is(j - 1, "=") && (s.is(j + 1, ";") || s.is(j + 1, ",") || s.is(j + 1, ")"))) {
     replace_tokens(s, j, j, "{}", out);
-  } else if ((s.is(j - 1, "(") || s.is(j - 1, "{")) && s.close(j - 1) == j + 1 && s.word(j - 2) && s.word(j - 3) &&
+  } else if (s.is(j - 1, "(") && s.close(j - 1) == j + 1 && s.word(j - 2) && s.word(j - 3) &&
              (s.is(j + 2, ";") || s.is(j + 2, ","))) {
     out.push_back({s.end(j - 2), s.end(j + 1) - s.end(j - 2), ""});
   }
@@ -419,28 +424,33 @@ void capture_this(const Source &s, size_t i, const Diagnostic &, Fixes &out) {
   if (close == npos) return;
   /* A local of the function around it would have to be captured as well. */
   std::set<std::string> locals;
-  size_t from = i;
+  size_t from = npos; /* the `{` of the function */
   int braces = 0;
-  while (from > 0 && !(s.is(from - 1, "{") && braces == 0 && from >= 2 &&
-                       (s.is(from - 2, ")") || s.is(from - 2, "const") || s.is(from - 2, "noexcept")))) {
-    --from;
-    if (s.is(from, "}")) ++braces;
-    else if (s.is(from, "{")) --braces;
+  for (size_t k = i; k-- > 1 && from == npos;) {
+    if (s.is(k, "}")) {
+      ++braces;
+    } else if (s.is(k, "{")) {
+      if (braces > 0) --braces;
+      else if (s.is(k - 1, ")") || s.is(k - 1, "const") || s.is(k - 1, "noexcept")) from = k;
+    }
   }
-  if (from == 0) return;
-  size_t params = from - 2;
+  if (from == npos || from < 2) return;
+  size_t params = from - 1;
   while (params > 0 && !s.is(params, "(")) --params;
   for (size_t k = params + 1; k < i; ++k) {
-    if (s.word(k) && (s.word(k - 1) || s.is(k - 1, "*") || s.is(k - 1, "&") || s.is(k - 1, ">")) &&
+    if (s.word(k) && !s.is(k - 1, "return") && (s.word(k - 1) || s.is(k - 1, "*") || s.is(k - 1, "&") || s.is(k - 1, ">")) &&
         (s.is(k + 1, "=") || s.is(k + 1, ";") || s.is(k + 1, ",") || s.is(k + 1, ")") || s.is(k + 1, "[") ||
          s.is(k + 1, "{") || s.is(k + 1, "("))) {
       locals.insert(s.text(k));
     }
   }
+  std::string captures = "this";
   for (size_t k = open + 1; k < close; ++k) {
-    if (s.word(k) && locals.count(s.text(k)) && !s.is(k - 1, ".") && !s.is(k - 1, "->")) return;
+    if (s.word(k) && !s.is(k - 1, ".") && !s.is(k - 1, "->") && !s.is(k - 1, "::") && locals.erase(s.text(k))) {
+      captures += ", " + s.text(k);
+    }
   }
-  replace_tokens(s, i, i, "this", out);
+  replace_tokens(s, i, i, captures, out);
 }
 
 void prefer_isa(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
@@ -536,8 +546,9 @@ void shrink_to_fit(const Source &s, size_t i, const Diagnostic &, Fixes &out) {
     const std::string object = between(s, open, close);
     if (object.empty() || !s.is(j - 2, ")")) return;
     const size_t from = object_start(s, i);
-    if (from != npos) replace_tokens(s, i, close, object + (object[0] == '*' ? "" : ".") + "shrink_to_fit()", out);
-    if (object[0] == '*') out.clear();
+    if (from == npos) return;
+    const std::string through = object[0] == '*' ? object.substr(1) + "->" : object + ".";
+    replace_tokens(s, i, close, through + "shrink_to_fit()", out);
     return;
   }
 }
@@ -559,17 +570,49 @@ void type_trait(const Source &s, size_t i, const Diagnostic &, Fixes &out) {
   out.push_back({s.begin(a + 1), s.end(a + 2) - s.begin(a + 1), ""});
 }
 
+/* The `>` or `>>` closing the template arguments at `i`, whatever operators
+   they hold; only where `i` is known to open some. */
+size_t arguments_end(const Source &s, size_t i) {
+  int depth = 0;
+  for (size_t j = i; j < s.n && !s.is(j, ";") && !s.is(j, "{"); ++j) {
+    if (s.is(j, "(") || s.is(j, "[")) {
+      j = s.close(j);
+      if (j == npos) break;
+    } else if (s.is(j, "<")) {
+      ++depth;
+    } else if (s.is(j, ">") || s.is(j, ">>")) {
+      depth -= s.is(j, ">") ? 1 : 2;
+      if (depth <= 0) return j;
+    }
+  }
+  return npos;
+}
+
 /* `template <class T, enable_if_t<C, int> = 0>` and a return type of
    `enable_if<C, T>::type` as a requires clause. */
 void use_requires(const Source &s, size_t i, const Diagnostic &, Fixes &out) {
   size_t j = i;
-  while (j < s.n && j < i + 6 && !s.is(j, "enable_if") && !s.is(j, "enable_if_t")) ++j;
+  while (j < s.n && j < i + 8 && !s.is(j, "enable_if") && !s.is(j, "enable_if_t")) ++j;
   if (!(s.is(j, "enable_if") || s.is(j, "enable_if_t")) || !s.is(j + 1, "<")) return;
-  const size_t a = s.angle(j + 1);
+  const size_t a = arguments_end(s, j + 1);
   if (a == npos) return;
-  const auto args = elements(s, j + 1, a);
-  if (args.empty() || args.size() > 2) return;
-  const std::string condition = s.slice(args[0].first, args[0].second);
+  /* The condition, up to the comma of its own level. */
+  size_t comma = npos;
+  for (size_t k = j + 2; k < a; ++k) {
+    if (s.is(k, "(")) k = s.close(k);
+    else if (s.is(k, "<") && arguments_end(s, k) != npos && arguments_end(s, k) < a) k = arguments_end(s, k);
+    else if (s.is(k, ",")) comma = k;
+    if (comma != npos || k == npos) break;
+  }
+  if (comma == j + 2) return;
+  std::string condition = s.slice(j + 2, comma == npos ? a - 1 : comma - 1);
+  /* `>>` closes the condition's arguments along with these. */
+  if (comma == npos && s.is(a, ">>")) condition += ">";
+  std::string result = "void";
+  if (comma != npos) {
+    result = s.slice(comma + 1, a - 1);
+    if (s.is(a, ">>")) result += ">";
+  }
   size_t type = object_start(s, j);
   if (type == npos) return;
   if (s.is(type - 1, "typename")) --type;
@@ -578,26 +621,31 @@ void use_requires(const Source &s, size_t i, const Diagnostic &, Fixes &out) {
     if (!s.is(a + 1, "::") || !s.is(a + 2, "type")) return;
     last = a + 2;
   }
+  /* `X<T>::value` stands alone; anything else gets parentheses. */
+  bool plain = condition.size() > 7 && condition.compare(condition.size() - 7, 7, "::value") == 0;
+  for (const char *op : {"&&", "||", "==", "!=", "!", "+"}) plain = plain && condition.find(op) == std::string::npos;
+  const std::string requirement = plain ? "requires " + condition + " " : "requires (" + condition + ") ";
   /* Where the clause goes: before the body, or the `;`. */
   auto clause = [&](size_t from) {
     size_t k = from;
-    while (k < s.n && !s.is(k, "(")) ++k;
-    const size_t c = k < s.n ? s.close(k) : npos;
+    while (k < s.n && !s.is(k, "(") && !s.is(k, ";") && !s.is(k, "{")) ++k;
+    const size_t c = s.is(k, "(") ? s.close(k) : npos;
     if (c == npos) return size_t(npos);
     size_t after = s.after_qualifiers(c);
     return s.is(after, "{") || s.is(after, ";") ? after : size_t(npos);
   };
-  if (s.is(last + 1, "=") && s.is(last + 2, "0") && s.is(last + 3, ">") && s.is(type - 1, ",")) {
+  if (s.is(last + 1, "=") && (s.is(last + 2, "0") || s.is(last + 2, "true") || s.is(last + 2, "false")) &&
+      s.is(last + 3, ">") && s.is(type - 1, ",")) {
     const size_t at = clause(last + 4);
     if (at == npos) return;
     out.push_back({s.begin(type - 1), s.begin(last + 3) - s.begin(type - 1), ""});
-    out.push_back({s.begin(at), 0, "requires (" + condition + ") "});
-  } else if (s.is(type - 1, ">") && s.word(last + 1) && s.is(last + 2, "(")) {
+    out.push_back({s.begin(at), 0, requirement});
+  } else if ((s.is(type - 1, ">") || s.is(type - 1, "static") || s.is(type - 1, "inline") || s.is(type - 1, "constexpr")) &&
+             s.word(last + 1) && s.is(last + 2, "(")) {
     const size_t at = clause(last + 2);
     if (at == npos) return;
-    const std::string result = args.size() == 2 ? s.slice(args[1].first, args[1].second) : "void";
     replace_tokens(s, type, last, result, out);
-    out.push_back({s.begin(at), 0, "requires (" + condition + ") "});
+    out.push_back({s.begin(at), 0, requirement});
   }
 }
 
@@ -982,6 +1030,9 @@ void redundant_cast(const Source &s, size_t i, const Diagnostic &, Fixes &out) {
     const bool simple = s.unary_end(a + 2) == c - 1;
     out.push_back({s.begin(i), s.begin(simple ? a + 2 : a + 1) - s.begin(i), ""});
     if (simple) out.push_back({s.begin(c), s.t[c].len, ""});
+  } else if (s.word(i) && s.is(i + 1, "(") && s.close(i + 1) != npos && s.unary_end(i + 2) == s.close(i + 1) - 1) {
+    out.push_back({s.begin(i), s.begin(i + 2) - s.begin(i), ""});
+    out.push_back({s.begin(s.close(i + 1)), 1, ""});
   } else if (s.known_cast(i) || s.cast_at(i)) {
     const size_t c = s.close(i);
     out.push_back({s.begin(i), s.begin(c + 1) - s.begin(i), ""});
@@ -1044,7 +1095,9 @@ void string_equality(const Source &s, size_t i, const Diagnostic &, Fixes &out) 
   if (from == npos) return;
   std::string left = s.slice(from, j - 2), right = between(s, open, close);
   if (s.is(j - 1, "->")) left = "*" + left;
-  if (s.binary_end(open + 1, 6) != close - 1) right = "(" + right + ")";
+  bool strings = true;
+  for (size_t k = open + 1; k < close; ++k) strings = strings && s.t[k].kind == EDG_TOK_STRING;
+  if (!strings && s.binary_end(open + 1, 6) != close - 1) right = "(" + right + ")";
   if (s.is(close + 1, "==") && s.is(close + 2, "0")) {
     replace_tokens(s, from, close + 2, left + " == " + right, out);
   } else if (s.is(close + 1, "!=") && s.is(close + 2, "0")) {

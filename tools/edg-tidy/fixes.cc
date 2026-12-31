@@ -3606,7 +3606,20 @@ void make_unique(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
 
 /* `} else if` after a branch that leaves: the `else` goes. */
 void else_after_return(const Source &s, size_t i, const Diagnostic &, Fixes &out) {
-  if (!s.is(i, "else") || !s.is(i + 1, "if") || i == 0 || !s.is(i - 1, "}")) return;
+  if (!s.is(i, "else") || i == 0) return;
+  /* `if (c) continue; else x++;` in a block: the word goes. */
+  if (s.is(i - 1, ";") && !s.is(i + 1, "{") && !s.is(i + 1, "if")) {
+    for (size_t k = i - 1; k-- > 1;) {
+      if (!s.is(k, "if")) continue;
+      if ((s.is(k - 1, "{") || s.is(k - 1, ";") || s.is(k - 1, "}")) && find_statement_end(s.t, i + 1) != npos &&
+          !(s.word(i + 1) && s.word(i + 2))) {
+        out.push_back({s.begin(i), s.begin(i + 1) - s.begin(i), ""});
+      }
+      return;
+    }
+    return;
+  }
+  if (!s.is(i + 1, "if") || !s.is(i - 1, "}")) return;
   /* A condition may declare a name the later branches use. */
   int depth = 0;
   for (size_t k = i; k-- > 0;) {
