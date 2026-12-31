@@ -122,11 +122,14 @@ module UopGen
                when OM::Graph
                  message(out, 6) { |m| write_graph(m, v) }
                  5
-               when Array
-                 if v.first.is_a?(Float)
+               when Array # as onnx.helper types it: strings; floats, if one of the numbers is; else ints
+                 if !v.empty? && v.all?(String)
+                   v.each { |x| bytes(out, 9, x) }
+                   8
+                 elsif v.any?(Float)
                    v.each do |x|
                      key(out, 7, 5)
-                     out << [x].pack("e")
+                     out << [x.to_f].pack("e")
                    end
                    6
                  else

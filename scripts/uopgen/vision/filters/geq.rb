@@ -155,7 +155,7 @@ module UopGen
               end
             end
           end
-          g.real_plane(known)
+          g.real_plane(known, :float64) # doubles, as the values that are known are
         end
 
         # The value, a whole number that is not negative, as an image.
