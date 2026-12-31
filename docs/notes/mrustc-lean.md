@@ -4,7 +4,8 @@
 the Rust code can be stated and proved in Lean about a definition nobody transcribed by hand. The idea is that of
 [Aeneas](https://github.com/AeneasVerif/aeneas): a program the borrow checker accepts has no aliasing that matters,
 so a `&mut` can be compiled away into values passed in and handed back. Here the input is mrustc's monomorphised MIR
-and the borrow checker is nfcxx's own ([mrustc-borrowck.md](mrustc-borrowck.md)).
+and the borrow checker is nfcxx's own ([mrustc-borrowck.md](mrustc-borrowck.md)). What the dump holds is in
+[mrustc-mir-format.md](mrustc-mir-format.md).
 
 ```sh
 scripts/mrustc-to-lean.rb prog.rs -o Prog.lean [--namespace Prog]   # 0 written, 1 borrow error, 3 refused, 4 tool failure

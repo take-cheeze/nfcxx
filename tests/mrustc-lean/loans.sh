@@ -38,6 +38,13 @@ done
 for name in $whole; do
   [ -f "$tmp/$name/prog.mir" ] || { echo "FAIL $name: no dump"; fail=1; }
 done
+# Every line of the program's own functions in those dumps is a form the reader knows (docs/notes/mrustc-mir-format.md).
+if ! ruby -e 'require "./scripts/mrustc-mir"
+  bad = Dir["#{ARGV[0]}/*/prog.mir"].flat_map { |f| MrustcLean::Dump.new(File.read(f)).unknown }.uniq
+  bad.first(10).each { |l| puts "  #{l[0, 120]}" }
+  exit(bad.empty? ? 0 : 1)' "$tmp"; then
+  echo "FAIL: statements the dump reader does not know"; fail=1
+fi
 [ "$rejected" -gt 200 ] || { echo "FAIL: only $rejected rejected programs were dumped"; fail=1; }
 [ "$fail" = 0 ] && echo "PASS tests/mrustc-lean/loans: $dumps dumps, $rejected rejected programs, none translated whole"
 exit "$fail"
