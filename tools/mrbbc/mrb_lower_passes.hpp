@@ -1137,11 +1137,11 @@ void emit_accessor_inline(Ctx &c, Shared &sh, int m, const std::string &ret, con
   if (acc.second) {
     const std::string v = c.fresh();
     c.line("(let " + v + " (ptr unsigned_char) (offset " + argv + " " + std::to_string(kV()) + "))");
-    c.line("(eval (call void &\"" + sym_ns_fn("mrbbc_setiv_ic") + "\" " + argv + " " + sym + " " + v + " " + ivar_ic(sh) + "))");
+    c.line("(eval (call void &\"" + sym_ns_fn("mrbbc_setiv_ic") + "\" " + argv + " " + sym + " " + v + " " + accessor_ic(sh, m) + "))");
     c.line("(copy " + vsize() + " " + ret + " " + v + ")");
     return;
   }
-  emit_getiv(c, ivar_ic(sh), ret, argv, sym, give);
+  emit_getiv(c, accessor_ic(sh, m), ret, argv, sym, give);
 }
 
 // Returns whether the shared dispatcher ran the id (mrbbc_user_call_kw), which runs a native method's id too: the caller
