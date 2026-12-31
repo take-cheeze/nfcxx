@@ -6238,13 +6238,6 @@ std::pair<std::string, std::vector<std::string>> device_tu(const std::string &te
   for (const auto &pc : pieces)
     if (pc.keep)
       for (const auto &x : std_names_of(pc.text)) needed[x] = true;
-  // Placement new is <new>'s, which the device unit does not have: its two functions, unless the unit has its own.
-  if (needed.count("new")) {
-    bool own = false;
-    for (const auto &pc : pieces)
-      if (pc.keep && has_tok(pc.toks, "operator") && has_tok(pc.toks, "new") && pc.text.find("operator new") != std::string::npos) own = true;
-    if (!own) needed["__nfcxx_placement_new"] = true;
-  }
   // A builtin that is emitted names the builtins its own text uses (the cooperative-groups tile uses threadIdx).
   for (bool grew = true; grew;) {
     grew = false;
@@ -6255,6 +6248,13 @@ std::pair<std::string, std::vector<std::string>> device_tu(const std::string &te
       for (const auto &x : std_names_of(kv.second))
         if (!needed[x]) { needed[x] = true; grew = true; }
     }
+  }
+  // Placement new is <new>'s, which the device unit does not have: its two functions, unless the unit has its own.
+  if (needed.count("new")) {
+    bool own = false;
+    for (const auto &pc : pieces)
+      if (pc.keep && has_tok(pc.toks, "operator") && has_tok(pc.toks, "new") && pc.text.find("operator new") != std::string::npos) own = true;
+    if (!own) needed["__nfcxx_placement_new"] = true;
   }
   // A `using namespace n;` is kept when the unit keeps a piece of n (ggml-cuda's mmq-vec-dot.cuh uses tile that way).
   for (auto &pc : pieces) {
@@ -6359,7 +6359,7 @@ std::pair<std::string, std::vector<std::string>> device_tu(const std::string &te
       if (has_tok(pc.defined, "initializer_list")) defined_il = true;
       if (!braced_for && has_braced_range_for(pc.text)) braced_for = true;
     }
-    if (braced_for && !defined_il) out += INIT_LIST_DEF;
+    if ((braced_for || needed["std::initializer_list"]) && !defined_il) out += INIT_LIST_DEF;
   }
   if (needed["half2"] || needed["__half2"]) {
     needed["__nfcxx_half2_ops"] = true;

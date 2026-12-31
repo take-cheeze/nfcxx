@@ -2267,3 +2267,241 @@ template <class T> struct optional {
 };
 }
 )NFCXX"},
+{"std::vector", R"NFCXX(#ifdef __NFCXX_CPU__   // on the C library's heap, which a processor and a DSP have
+namespace std {
+template <class T> class vector {
+  T *_b; unsigned long _n, _cap;
+  void _room(unsigned long want) {
+    if (want <= _cap) return;
+    unsigned long c = _cap ? _cap * 2 : 4;
+    if (c < want) c = want;
+    T *nb = (T *)::malloc(c * sizeof(T));
+    for (unsigned long i = 0; i < _n; i++) { new (nb + i) T(std::move(_b[i])); _b[i].~T(); }
+    ::free(_b);
+    _b = nb; _cap = c;
+  }
+public:
+  typedef T value_type; typedef unsigned long size_type; typedef T *iterator; typedef const T *const_iterator; typedef T &reference; typedef const T &const_reference;
+  vector() : _b(0), _n(0), _cap(0) {}
+  explicit vector(unsigned long n) : _b(0), _n(0), _cap(0) { resize(n); }
+  vector(unsigned long n, const T &v) : _b(0), _n(0), _cap(0) { resize(n, v); }
+  vector(std::initializer_list<T> l) : _b(0), _n(0), _cap(0) { _room(l.size()); for (const T &v : l) push_back(v); }
+  vector(const vector &o) : _b(0), _n(0), _cap(0) { _room(o._n); for (unsigned long i = 0; i < o._n; i++) push_back(o._b[i]); }
+  vector(vector &&o) : _b(o._b), _n(o._n), _cap(o._cap) { o._b = 0; o._n = o._cap = 0; }
+  ~vector() { clear(); ::free(_b); }
+  vector &operator=(const vector &o) { if (this != &o) { clear(); _room(o._n); for (unsigned long i = 0; i < o._n; i++) push_back(o._b[i]); } return *this; }
+  vector &operator=(vector &&o) { if (this != &o) { clear(); ::free(_b); _b = o._b; _n = o._n; _cap = o._cap; o._b = 0; o._n = o._cap = 0; } return *this; }
+  unsigned long size() const { return _n; }
+  unsigned long capacity() const { return _cap; }
+  bool empty() const { return _n == 0; }
+  T *data() { return _b; }
+  const T *data() const { return _b; }
+  T *begin() { return _b; }
+  const T *begin() const { return _b; }
+  T *end() { return _b + _n; }
+  const T *end() const { return _b + _n; }
+  T &operator[](unsigned long i) { return _b[i]; }
+  const T &operator[](unsigned long i) const { return _b[i]; }
+  T &at(unsigned long i) { return _b[i]; }
+  const T &at(unsigned long i) const { return _b[i]; }
+  T &front() { return _b[0]; }
+  const T &front() const { return _b[0]; }
+  T &back() { return _b[_n - 1]; }
+  const T &back() const { return _b[_n - 1]; }
+  void reserve(unsigned long n) { _room(n); }
+  void clear() { for (unsigned long i = 0; i < _n; i++) _b[i].~T(); _n = 0; }
+  void push_back(const T &v) { if (_n == _cap) { T copy(v); _room(_n + 1); new (_b + _n++) T(std::move(copy)); } else new (_b + _n++) T(v); }
+  void push_back(T &&v) { if (_n == _cap) { T moved(std::move(v)); _room(_n + 1); new (_b + _n++) T(std::move(moved)); } else new (_b + _n++) T(std::move(v)); }
+  template <class... A> T &emplace_back(A &&...a) { T made(std::forward<A>(a)...); _room(_n + 1); new (_b + _n) T(std::move(made)); return _b[_n++]; }
+  void pop_back() { _b[--_n].~T(); }
+  void resize(unsigned long n) { _room(n); while (_n > n) pop_back(); while (_n < n) new (_b + _n++) T(); }
+  void resize(unsigned long n, const T &v) { _room(n); while (_n > n) pop_back(); while (_n < n) new (_b + _n++) T(v); }
+  void assign(unsigned long n, const T &v) { clear(); resize(n, v); }
+  T *insert(const T *pos, const T &v) {
+    const unsigned long at = (unsigned long)(pos - _b);
+    T copy(v);
+    _room(_n + 1);
+    if (at == _n) { new (_b + _n++) T(std::move(copy)); return _b + at; }
+    new (_b + _n) T(std::move(_b[_n - 1]));
+    for (unsigned long i = _n - 1; i > at; i--) _b[i] = std::move(_b[i - 1]);
+    _b[at] = std::move(copy);
+    _n++;
+    return _b + at;
+  }
+  T *erase(const T *first, const T *last) {
+    const unsigned long at = (unsigned long)(first - _b), cut = (unsigned long)(last - first);
+    for (unsigned long i = at; i + cut < _n; i++) _b[i] = std::move(_b[i + cut]);
+    for (unsigned long i = 0; i < cut; i++) pop_back();
+    return _b + at;
+  }
+  T *erase(const T *pos) { return erase(pos, pos + 1); }
+  void swap(vector &o) { T *b = _b; _b = o._b; o._b = b; unsigned long t = _n; _n = o._n; o._n = t; t = _cap; _cap = o._cap; o._cap = t; }
+};
+template <class T> bool operator==(const vector<T> &a, const vector<T> &b) { if (a.size() != b.size()) return false; for (unsigned long i = 0; i < a.size(); i++) if (!(a[i] == b[i])) return false; return true; }
+template <class T> bool operator!=(const vector<T> &a, const vector<T> &b) { return !(a == b); }
+}
+#endif
+)NFCXX"},
+{"std::string std::to_string", R"NFCXX(#ifdef __NFCXX_CPU__   // on the C library's heap, which a processor and a DSP have
+namespace std {
+class string {
+  char *_b; unsigned long _n, _cap;
+  void _room(unsigned long want) {
+    if (want < _cap) return;
+    unsigned long c = _cap ? _cap * 2 : 16;
+    if (c <= want) c = want + 1;
+    char *nb = (char *)::malloc(c);
+    for (unsigned long i = 0; i < _n; i++) nb[i] = _b[i];
+    nb[_n] = 0;
+    ::free(_b);
+    _b = nb; _cap = c;
+  }
+public:
+  static constexpr unsigned long npos = ~0ul;
+  string() : _b(0), _n(0), _cap(0) { _room(0); }
+  string(const char *s) : _b(0), _n(0), _cap(0) { _room(0); append(s); }
+  string(const char *s, unsigned long n) : _b(0), _n(0), _cap(0) { _room(n); for (unsigned long i = 0; i < n; i++) _b[i] = s[i]; _n = n; _b[n] = 0; }
+  string(unsigned long n, char c) : _b(0), _n(0), _cap(0) { _room(n); for (unsigned long i = 0; i < n; i++) _b[i] = c; _n = n; _b[n] = 0; }
+  string(const string &o) : _b(0), _n(0), _cap(0) { _room(o._n); append(o); }
+  string(string &&o) : _b(o._b), _n(o._n), _cap(o._cap) { o._b = 0; o._n = o._cap = 0; o._room(0); }
+  ~string() { ::free(_b); }
+  string &operator=(const string &o) { if (this != &o) { _n = 0; _b[0] = 0; append(o); } return *this; }
+  string &operator=(const char *s) { _n = 0; _b[0] = 0; return append(s); }
+  string &operator=(string &&o) { if (this != &o) { char *b = _b; _b = o._b; o._b = b; unsigned long t = _n; _n = o._n; o._n = t; t = _cap; _cap = o._cap; o._cap = t; } return *this; }
+  unsigned long size() const { return _n; }
+  unsigned long length() const { return _n; }
+  bool empty() const { return _n == 0; }
+  const char *c_str() const { return _b; }
+  const char *data() const { return _b; }
+  char *begin() { return _b; }
+  const char *begin() const { return _b; }
+  char *end() { return _b + _n; }
+  const char *end() const { return _b + _n; }
+  char &operator[](unsigned long i) { return _b[i]; }
+  const char &operator[](unsigned long i) const { return _b[i]; }
+  char &front() { return _b[0]; }
+  char &back() { return _b[_n - 1]; }
+  void clear() { _n = 0; _b[0] = 0; }
+  void push_back(char c) { _room(_n + 1); _b[_n++] = c; _b[_n] = 0; }
+  void pop_back() { _b[--_n] = 0; }
+  string &append(const char *s) { unsigned long m = 0; while (s[m]) m++; _room(_n + m); for (unsigned long i = 0; i < m; i++) _b[_n + i] = s[i]; _n += m; _b[_n] = 0; return *this; }
+  string &append(const string &o) { const unsigned long m = o._n; _room(_n + m); for (unsigned long i = 0; i < m; i++) _b[_n + i] = o._b[i]; _n += m; _b[_n] = 0; return *this; }
+  string &operator+=(const char *s) { return append(s); }
+  string &operator+=(const string &o) { return append(o); }
+  string &operator+=(char c) { push_back(c); return *this; }
+  int compare(const string &o) const { for (unsigned long i = 0;; i++) { const unsigned char x = (unsigned char)_b[i], y = (unsigned char)o._b[i]; if (i == _n || i == o._n) return _n < o._n ? -1 : _n > o._n ? 1 : 0; if (x != y) return x < y ? -1 : 1; } }
+  unsigned long find(char c, unsigned long from = 0) const { for (unsigned long i = from; i < _n; i++) if (_b[i] == c) return i; return npos; }
+  unsigned long find(const char *s, unsigned long from = 0) const {
+    unsigned long m = 0; while (s[m]) m++;
+    for (unsigned long i = from; i + m <= _n; i++) { unsigned long j = 0; while (j < m && _b[i + j] == s[j]) j++; if (j == m) return i; }
+    return npos;
+  }
+  string substr(unsigned long pos = 0, unsigned long n = npos) const { if (pos > _n) pos = _n; if (n > _n - pos) n = _n - pos; return string(_b + pos, n); }
+};
+inline string operator+(const string &a, const string &b) { string r(a); r += b; return r; }
+inline string operator+(const string &a, const char *b) { string r(a); r += b; return r; }
+inline string operator+(const char *a, const string &b) { string r(a); r += b; return r; }
+inline string operator+(const string &a, char b) { string r(a); r += b; return r; }
+inline bool operator==(const string &a, const string &b) { return a.compare(b) == 0; }
+inline bool operator!=(const string &a, const string &b) { return a.compare(b) != 0; }
+inline bool operator<(const string &a, const string &b) { return a.compare(b) < 0; }
+inline bool operator==(const string &a, const char *b) { return a.compare(string(b)) == 0; }
+inline bool operator!=(const string &a, const char *b) { return a.compare(string(b)) != 0; }
+inline string to_string(long long v) {
+  char t[24]; int n = 0;
+  unsigned long long u = v < 0 ? 0ull - (unsigned long long)v : (unsigned long long)v;
+  do { t[n++] = (char)('0' + u % 10); u /= 10; } while (u);
+  string r;
+  if (v < 0) r.push_back('-');
+  while (n) r.push_back(t[--n]);
+  return r;
+}
+inline string to_string(int v) { return to_string((long long)v); }
+inline string to_string(long v) { return to_string((long long)v); }
+inline string to_string(unsigned v) { return to_string((long long)v); }
+}
+#endif
+)NFCXX"},
+{"std::unique_ptr std::make_unique", R"NFCXX(#ifdef __NFCXX_CPU__   // on the C library's heap, which a processor and a DSP have
+namespace std {
+template <class T> class unique_ptr {
+  T *_p;
+public:
+  constexpr unique_ptr() : _p(0) {}
+  explicit unique_ptr(T *p) : _p(p) {}
+  unique_ptr(unique_ptr &&o) : _p(o._p) { o._p = 0; }
+  unique_ptr(const unique_ptr &) = delete;
+  ~unique_ptr() { delete _p; }
+  unique_ptr &operator=(unique_ptr &&o) { if (this != &o) { delete _p; _p = o._p; o._p = 0; } return *this; }
+  unique_ptr &operator=(const unique_ptr &) = delete;
+  T *get() const { return _p; }
+  T &operator*() const { return *_p; }
+  T *operator->() const { return _p; }
+  explicit operator bool() const { return _p != 0; }
+  T *release() { T *p = _p; _p = 0; return p; }
+  void reset(T *p = 0) { delete _p; _p = p; }
+};
+template <class T, class... A> unique_ptr<T> make_unique(A &&...a) { return unique_ptr<T>(new T(std::forward<A>(a)...)); }
+}
+#endif
+)NFCXX"},
+{"std::bitset", R"NFCXX(namespace std {
+template <unsigned long N> class bitset {
+  unsigned long long _w[(N + 63) / 64 ? (N + 63) / 64 : 1];
+  static constexpr unsigned long _words = (N + 63) / 64 ? (N + 63) / 64 : 1;
+  constexpr void _trim() { if (N % 64) _w[_words - 1] &= ~0ull >> (64 - N % 64); }
+public:
+  constexpr bitset() : _w() {}
+  constexpr bitset(unsigned long long v) : _w() { _w[0] = v; _trim(); }
+  constexpr bool test(unsigned long i) const { return (_w[i / 64] >> (i % 64)) & 1; }
+  constexpr bool operator[](unsigned long i) const { return test(i); }
+  constexpr bitset &set(unsigned long i, bool v = true) { if (v) _w[i / 64] |= 1ull << (i % 64); else _w[i / 64] &= ~(1ull << (i % 64)); return *this; }
+  constexpr bitset &set() { for (unsigned long k = 0; k < _words; k++) _w[k] = ~0ull; _trim(); return *this; }
+  constexpr bitset &reset(unsigned long i) { return set(i, false); }
+  constexpr bitset &reset() { for (unsigned long k = 0; k < _words; k++) _w[k] = 0; return *this; }
+  constexpr bitset &flip(unsigned long i) { _w[i / 64] ^= 1ull << (i % 64); return *this; }
+  constexpr bitset &flip() { for (unsigned long k = 0; k < _words; k++) _w[k] = ~_w[k]; _trim(); return *this; }
+  constexpr unsigned long count() const { unsigned long n = 0; for (unsigned long k = 0; k < _words; k++) for (unsigned long long x = _w[k]; x; x &= x - 1) n++; return n; }
+  constexpr unsigned long size() const { return N; }
+  constexpr bool any() const { for (unsigned long k = 0; k < _words; k++) if (_w[k]) return true; return false; }
+  constexpr bool none() const { return !any(); }
+  constexpr bool all() const { return count() == N; }
+  constexpr unsigned long to_ulong() const { return (unsigned long)_w[0]; }
+  constexpr unsigned long long to_ullong() const { return _w[0]; }
+  constexpr bitset &operator&=(const bitset &o) { for (unsigned long k = 0; k < _words; k++) _w[k] &= o._w[k]; return *this; }
+  constexpr bitset &operator|=(const bitset &o) { for (unsigned long k = 0; k < _words; k++) _w[k] |= o._w[k]; return *this; }
+  constexpr bitset &operator^=(const bitset &o) { for (unsigned long k = 0; k < _words; k++) _w[k] ^= o._w[k]; return *this; }
+  constexpr bitset operator~() const { bitset r(*this); r.flip(); return r; }
+  constexpr bool operator==(const bitset &o) const { for (unsigned long k = 0; k < _words; k++) if (_w[k] != o._w[k]) return false; return true; }
+  constexpr bool operator!=(const bitset &o) const { return !(*this == o); }
+};
+template <unsigned long N> constexpr bitset<N> operator&(bitset<N> a, const bitset<N> &b) { return a &= b; }
+template <unsigned long N> constexpr bitset<N> operator|(bitset<N> a, const bitset<N> &b) { return a |= b; }
+template <unsigned long N> constexpr bitset<N> operator^(bitset<N> a, const bitset<N> &b) { return a ^= b; }
+}
+)NFCXX"},
+{"std::span", R"NFCXX(namespace std {
+template <class T> class span {
+  T *_p; unsigned long _n;
+public:
+  typedef T element_type; typedef unsigned long size_type; typedef T *iterator;
+  constexpr span() : _p(0), _n(0) {}
+  constexpr span(T *p, unsigned long n) : _p(p), _n(n) {}
+  constexpr span(T *first, T *last) : _p(first), _n((unsigned long)(last - first)) {}
+  template <unsigned long N> constexpr span(T (&a)[N]) : _p(a), _n(N) {}
+  template <class C, class = decltype(((C *)0)->data())> constexpr span(C &c) : _p(c.data()), _n(c.size()) {}
+  constexpr T *data() const { return _p; }
+  constexpr unsigned long size() const { return _n; }
+  constexpr unsigned long size_bytes() const { return _n * sizeof(T); }
+  constexpr bool empty() const { return _n == 0; }
+  constexpr T &operator[](unsigned long i) const { return _p[i]; }
+  constexpr T &front() const { return _p[0]; }
+  constexpr T &back() const { return _p[_n - 1]; }
+  constexpr T *begin() const { return _p; }
+  constexpr T *end() const { return _p + _n; }
+  constexpr span first(unsigned long n) const { return span(_p, n); }
+  constexpr span last(unsigned long n) const { return span(_p + (_n - n), n); }
+  constexpr span subspan(unsigned long at, unsigned long n = ~0ul) const { return span(_p + at, n == ~0ul ? _n - at : n); }
+};
+}
+)NFCXX"},

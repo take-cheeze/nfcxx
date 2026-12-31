@@ -298,8 +298,19 @@ What the DSP's time was after the renders, and what became of it (the 30 steps, 
   Not the containers, strings or streams. The rewriter also keeps a constant object initialized in braces without `=`
   (`static constexpr Pt origin{3, 4};`), a class template with default parameters written `class`, and gives the unit
   placement `new`.
+- `__int128` and `long double` in kernels (`tests/cuda/cpu/wide.cu`). The front end makes every operation on them a call
+  with pointers to 16-byte objects (`be/nfcxx_ldrt.c` on the host); `nfcxx_kernel.h` has those functions. A 128-bit integer
+  is two words, since a DSP's compiler has no 128-bit type: division is a bit of the quotient a step, and a zero divisor, a
+  shift count outside 0 .. 127 or a conversion that does not fit traps. A `long double` is x87's 80 bits in memory (the
+  front end's constants are those bits); an x86 processor computes in it, and a DSP converts to a double, computes and
+  converts back, so there it has a double's precision. Bit-fields of 128 bits and the long double math are not there.
+- Containers on the C library's heap, for these two targets only: `std::vector` (elements are constructed, moved and
+  destroyed; no exceptions, `at` does not check), `std::string` with `std::to_string` of integers, `std::unique_ptr` and
+  `std::make_unique`. For every target: `std::bitset` and `std::span`. A string literal of an inline function, which the
+  front end makes a global initialized from the string's bytes, is a constant table now.
 - Not supported: addresses in a table that is not constant, inline PTX other than the Vulkan target's, variadic calls through
-  a pointer, `__int128` and `long double`, `typeid` and `dynamic_cast`.
+  a pointer, `typeid` and `dynamic_cast` (a class's type information names the C++ runtime's own tables), `std::map` and
+  the other node containers, streams.
 - An `hfma` of three halves is rounded twice where its exact value needs more than a float's 24 bits.
 
 ## Tests

@@ -54,7 +54,7 @@ build_own() {   # NAME
   echo "ok   $1.cu builds"
 }
 "${CC:-cc}" -O2 -fno-math-errno -I"$root/lib/cuda/cpu" "$root/tests/cuda/cpu/rounding.c" -o "$out/rounding_c" -lm || { echo "FAIL rounding.c"; exit 1; }
-build target & build_own warp & build_own rounding & build_own language & build_own library & build_own stdlib & build_native cub "$root/lib/cuda/cub/device.cu" & build fmad NFCXX_CUDA_FMAD=0 & build_native native & build_native lanes "$out/lanes_expect.o" &
+build target & build_own warp & build_own rounding & build_own language & build_own library & build_own stdlib & build_own wide & build_native cub "$root/lib/cuda/cub/device.cu" & build fmad NFCXX_CUDA_FMAD=0 & build_native native & build_native lanes "$out/lanes_expect.o" &
 build_halves floats NFCXX_UNUSED=1 & build_halves soft NFCXX_CPU_NATIVE_HALF=0 & build_halves bits NFCXX_CPU_HALF_FLOATS=0 NFCXX_CPU_NATIVE_HALF=0 & wait
 for t in target fmad; do
   [ -x "$out/$t" ] || { rc=1; continue; }
@@ -114,6 +114,16 @@ if [ -x "$out/stdlib" ]; then
     { echo "$got" | tail -n 5; echo "FAIL stdlib.cu"; rc=1; }
 else
   echo "FAIL stdlib.cu does not build"; rc=1
+fi
+# __int128, long double and the containers on the heap in a kernel (tests/cuda/cpu/wide.cu).
+if [ -x "$out/wide" ]; then
+  for threads in 1 4; do
+    got=$(NFCXX_CPU_THREADS=$threads timeout 200 "$out/wide" 2>&1)
+    [ "$got" = "wide: 0 wrong" ] && echo "ok   wide.cu: __int128, long double, std::vector, std::string and std::unique_ptr in a kernel on $threads threads" ||
+      { echo "$got" | tail -n 5; echo "FAIL wide.cu on $threads threads"; rc=1; }
+  done
+else
+  echo "FAIL wide.cu does not build"; rc=1
 fi
 if [ -x "$out/rounding" ]; then
   run "rounding.cu: floors, a sum rounded down and e4m3 are the host's" "$out/rounding"

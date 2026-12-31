@@ -1,7 +1,7 @@
 // The standard library's names that device code may use (cuda-rewrite's builtins under their qualified names: the device unit
 // has no host headers): min, max, clamp, swap, move, forward, exchange, abs, the classification of floats, the math's
 // overloads, numeric_limits, pair, array, the type traits, the sequential algorithms, the function objects, tuple, complex,
-// optional and <bit>. The same function runs on the host with the host's library.
+// optional, bitset, span and <bit>. The same function runs on the host with the host's library.
 // Prints "stdlib: 0 wrong".
 #include <cuda_runtime.h>
 #include <algorithm>
@@ -17,6 +17,7 @@
 #include <iterator>
 #include <numeric>
 #include <optional>
+#include <bitset>
 #include <tuple>
 
 #define NV 28
@@ -71,7 +72,7 @@ __host__ __device__ inline double value(int k, int i) {
 }
 
 // the algorithms (sequential, in a kernel's own arrays), the function objects, tuple, complex and optional
-#define NW 16
+#define NW 17
 struct Item { int key; int at; };
 __host__ __device__ inline std::tuple<int, float, long> triple(int i) { return std::make_tuple(i, 1.5f, 7L * i); }
 __host__ __device__ inline std::optional<int> even_half(int i) { if (i & 1) return std::nullopt; return i / 2; }
@@ -109,15 +110,29 @@ __host__ __device__ inline double value2(int k, int i) {
                return (h ? *h : -1) + 100 * h.has_value() + h.value_or(-7) + before + *f + f.has_value(); }
     case 14: return std::less<int>()(i, 100) + 2 * std::greater<>()(i, 100.5) + 4 * std::equal_to<int>()(i, 7) + std::plus<>()(i, 0.5) + std::minus<int>()(i, 3) + std::multiplies<>()(i, 2L)
                     + std::negate<int>()(i) + std::logical_and<>()(i > 3, i < 9) + std::bit_xor<int>()(i, 5) + std::divides<int>()(i, 3) + std::modulus<int>()(i, 3);
+    case 15: { std::bitset<100> m, o(0xf0f0u + (unsigned)i); for (int j = 0; j < 100; j += i % 7 + 2) m.set(j); m.flip(3); m.reset(4); o.set(99); const std::bitset<100> x = (m & o) | (~m ^ o);
+               std::bitset<8> small(0xa5); small.flip();
+               return m.count() + 100 * o.count() + 10000 * x.count() + 1000000.0 * (m.test(6) + 2 * m[3] + 4 * o.any() + 8 * m.none() + 16 * (m == o) + 32 * (m != o) + 64 * small.all())
+                      + (double)(o & std::bitset<100>(0xffffu)).to_ulong() + small.to_ulong() + m.size(); }
     default: { float f[8]; for (int j = 0; j < 8; j++) f[j] = (float)((i * 7 + j * 13) % 17) * 0.25f; std::sort(f, f + 8); std::nth_element(a, a + 8, a + 16);
                return f[0] + 2 * f[7] + a[8] + (std::upper_bound(f, f + 8, 2.0f) - f); }
   }
 }
 // <bit> (C++20 on the host; a kernel has it whatever its standard): against the bits counted by hand. And the absolute value
 // of a complex number, which this driver's host side does not link.
+__device__ long span_sum(unsigned x) {   // std::span (C++20 on the host too)
+  int a[6] = {1, 2, 3, 4, 5, (int)(x % 50)};
+  std::array<int, 3> r{7, 8, 9};
+  std::span<int> s(a), t(r), u(a + 1, 3);
+  long v = 0;
+  for (int e : s.subspan(2)) v += e;
+  s[0] = 10;
+  return v + (long)s.size() * 100 + t.back() + u.front() + s.first(2)[0] + s.last(1)[0] + (long)t.size_bytes() + s.empty() + a[0];
+}
 __device__ long bits_value(unsigned x, unsigned long long y) {
   return std::popcount(x) + 100L * std::countl_zero(x) + 10000L * std::countr_zero(x) + 1000000L * std::has_single_bit(x) + 2000000L * std::bit_width(x)
          + (long)(std::rotl(x, 5) % 1000) * 100000000L + std::popcount(y) * 7 + std::countl_zero(y) * 11 + (long)(std::rotr(y, 9) % 997) + (long)std::bit_ceil(x % 1000u) + (long)std::bit_floor(x % 1000u)
+         + span_sum(x)
          + (long)(std::abs(std::complex<float>(3.0f, 4.0f)) + std::abs(std::complex<double>(5.0, 12.0)) + 0.5);
 }
 
@@ -157,7 +172,7 @@ int main(int argc, char **argv) {
     while (ceil2 < m) ceil2 *= 2;
     for (long b = 1; b <= m; b *= 2) floor2 = b;
     const long want = __builtin_popcount(x) + 100L * lz + 10000L * tz + 1000000L * (x && !(x & (x - 1))) + 2000000L * width + (long)(((x << 5) | (x >> 27)) % 1000) * 100000000L
-                      + __builtin_popcountll(y) * 7 + (y ? __builtin_clzll(y) : 64) * 11 + (long)(((y >> 9) | (y << 55)) % 997) + ceil2 + floor2 + 18;
+                      + __builtin_popcountll(y) * 7 + (y ? __builtin_clzll(y) : 64) * 11 + (long)(((y >> 9) | (y << 55)) % 997) + ceil2 + floor2 + 18 + (3 + 4 + 5 + (long)(x % 50) + 600 + 9 + 2 + 10 + (long)(x % 50) + 12 + 10);
     if (h[(NV + NW) * n + i] != (double)want) { if (wrong++ < 12) printf("wrong: bits at %d: %.17g, expected %ld\n", i, h[(NV + NW) * n + i], want); }
   }
   printf("stdlib: %d wrong\n", wrong);
