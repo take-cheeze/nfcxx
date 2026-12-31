@@ -912,6 +912,9 @@ int nfcx_modfn_nfld_riscv_relocs(MV *ret, MV *out, MV *base, MV *data, MV *at, M
     prev = off;
   }
   mrbbc_int_new(ret, (long long)a);
+  return 1;
+}
+
 /* A shared library's own table of the names it defines, DT_GNU_HASH (SharedFile#find): `hash` is where the section is in the
  * file, `syms` where its symbols are, `count` of them, 24 bytes each. The table has the symbols from `first` on, those of one
  * bucket one after another, and a word for each: its name's hash, with the lowest bit set on a bucket's last. */
