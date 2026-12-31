@@ -1433,7 +1433,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // the class as self and its argument (mrbbc_class_new_blk, mrbbc_class_exec); a break out of the block is the call's value
   auto struct_options = [&] {
     // the class's name (struct_names): R[a+1]
-    if (sh.struct_sites.at({&c.irep, in.pc}).size() < n) c.line("(eval (call void &\"mrbbc_struct_named\" " + c.reg(a) + " " + c.reg(a + 1) + "))");
+    if (n != 15 && sh.struct_sites.at({&c.irep, in.pc}).size() < n) c.line("(eval (call void &\"mrbbc_struct_named\" " + c.reg(a) + " " + c.reg(a + 1) + "))");
     emit_struct_kwinit(c, sh, a);
   };
   // Struct.new of member names known at run time (struct_dyn_site)
@@ -2164,8 +2164,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   } else if (is_new && !(new_blk_args && array_new_blk)) {
     if (is_compile) c.line("(eval (call void &\"mrbbc_regexp_compile_check\" " + c.reg(a) + "))");
     const auto site = sh.struct_sites.find({&c.irep, in.pc});
-    if (site != sh.struct_sites.end() && !has_blk && (site->second.size() == n || site->second.size() + 1 == n)) {
+    if (site != sh.struct_sites.end() && !has_blk && (site->second.size() == n || site->second.size() + 1 == n || n == 15)) {
       // Struct.new of the literal members: the class, then each member's reader and writer (mrbbc_struct_member)
+      // (n == 15: the members are the literal Array's, struct_names)
       c.line("(eval (call void &\"mrbbc_struct_new\" " + c.reg(a) + " " + c.reg(a) + "))");
       for (const auto &m : site->second) {
         // (in this order: EVAL_ORDER)
@@ -2702,6 +2703,9 @@ void lower_send_family_kw(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Ir
   if (n != 15 && literal_name(irep, insns, idx, a + 1, literal) && (sh.defined.count(literal) != 0 || !sh.dyn_names || mruby_builtin_name(literal))) {
     for (unsigned r = a + 2; r <= a + n + kregs + (has_blk ? 1 : 0); ++r)
       c.line("(copy " + vsize() + " " + c.reg(r - 1) + " " + c.reg(r) + ")");
+    // (the site's facts are of the registers before the move: R[a+1] was the name)
+    c.site_facts = nullptr;
+    c.send_maybe = kTyNone;
     lower_send(c, sh, in, literal, a, n - 1, k, has_blk, mode);
     return;
   }

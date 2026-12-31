@@ -186,3 +186,5 @@ rterr/type_flow_method_guarded is the runtime's NotImplementedError, as rterr/ty
 float_to_i_short is CRuby's run (the pinned mruby rounds a large Float's digits differently and gives nil for NaN and the infinities).
 attr_site is CRuby's run (the pinned mruby has no Struct).
 flt_conv is CRuby's run (the pinned mruby rounds a large Float's digits differently and gives nil for NaN and the infinities).
+type_flow_literal_send is CRuby's run (the pinned mruby has no `send`).
+struct_wide is CRuby's run (the pinned mruby has no Struct).

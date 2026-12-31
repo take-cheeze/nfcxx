@@ -5430,7 +5430,31 @@ std::vector<std::string> struct_names(const mrb::Irep &irep, const std::vector<m
   if ((in.op != mrb::OP_SEND && in.op != mrb::OP_SENDB) || sym_at(irep, in.args[1], in.pc) != "new") return {};
   const unsigned n = in.args[2] & 0x0f;
   const unsigned kws = in.args[2] >> 4;
-  if (kws > 1 || n == 0 || n == 15) return {};
+  if (kws > 1 || n == 0) return {};
+  if (n == 15) {
+    // more than fourteen arguments: the literal names are an Array made right before the call (ARRAY R[a+1] count, after
+    // the LOADSYMs of R[a+1]..R[a+count]); no block, no keywords, no String name first
+    if (kws != 0 || in.op != mrb::OP_SEND || i == 0) return {};
+    std::size_t j = i;
+    if (ext_prefix(insns[j - 1]) && --j == 0) return {};
+    const mrb::Insn &ary = insns[--j];
+    if (ary.op != mrb::OP_ARRAY || ary.args.at(0) != in.args[0] + 1 || ary.args.at(1) == 0) return {};
+    const unsigned count = ary.args.at(1);
+    std::vector<std::string> names(count);
+    for (unsigned k = count; k > 0; --k) {
+      if (j > 0 && ext_prefix(insns[j - 1])) --j;
+      if (j == 0) return {};
+      const mrb::Insn &ld = insns[--j];
+      if (ld.op != mrb::OP_LOADSYM || ld.args[0] != in.args[0] + k) return {};
+      names[k - 1] = sym_at(irep, ld.args[1], ld.pc);
+      if (!plain_symbol(names[k - 1])) return {};
+    }
+    if (j > 0 && ext_prefix(insns[j - 1])) --j;
+    if (j == 0) return {};
+    const mrb::Insn &recv = insns[--j];
+    if (recv.args.empty() || recv.args[0] != in.args[0] || !struct_factory(irep, recv)) return {};
+    return names;
+  }
   std::vector<std::string> names(n);
   std::size_t j = i;
   // with a literal block (SENDB): the BLOCK into the block register is right before the call

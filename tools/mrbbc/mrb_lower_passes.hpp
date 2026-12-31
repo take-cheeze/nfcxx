@@ -4970,6 +4970,21 @@ bool static_dyn_computed(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
   return !literal_name(irep, insns, i, insns[i].args.at(0) + 1, literal);
 }
 
+// LITERAL_SEND: a send, __send__ or public_send of a literal name is the call of that name (call_shape; it is lowered as
+// one, lower_send_family). It is no rebinding site for the facts when a computed send is none (static_dyn_computed) and
+// the name is neither a rebinder's (`rebinding`: send(:define_method, ...) is that define_method) nor one the facts read
+// at the sends that spell it (flow_guarded_name: new, instance_variable_set, a require...): a computed send may select
+// any other name of the program, with any receiver and arguments, so the facts already hold with such a call in the
+// program; its arguments have no kinds for the type flow (flow_refusal's send_sites).
+bool flow_guarded_name(const std::string &name);  // (mrb_lower_type_flow.hpp)
+bool static_literal_send(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t i, const std::string &op,
+                         const std::set<std::string> &rebinding) {
+  if (!g_static_dyn_sends || !g_send_guard || (op != "send" && op != "__send__" && op != "public_send")) return false;
+  const CallShape cs = call_shape(irep, insns, i);
+  if (cs.name == "send" || cs.name == "__send__" || cs.name == "public_send") return false;  // (no literal name)
+  return rebinding.count(cs.name) == 0 && !flow_guarded_name(cs.name);
+}
+
 // Whether the program names ruby2_keywords or Hash.ruby2_keywords_hash (g_r2k), called or sent
 bool r2k_program(const mrb::Irep &root) {
   for (const mrb::Irep *irep : irep_tree(root)) {
@@ -5077,7 +5092,7 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
                                  alias_method_names(*irep, insns, i, fresh, old);
         const bool pure_mixin = sh.direct_pure_mixin_only && (name == "prepend" || name == "extend");
         if (rebinding.count(name) != 0 && !blockless_raising_eval && !plain_alias && !pure_mixin &&
-            !static_dyn_computed(*irep, insns, i, name))
+            !static_dyn_computed(*irep, insns, i, name) && !static_literal_send(*irep, insns, i, name, rebinding))
           return;
       }
       // (class << x; self; end): the singleton class as a value, as a singleton_class call (rebinding)

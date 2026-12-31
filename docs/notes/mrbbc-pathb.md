@@ -1670,6 +1670,24 @@ sound.
   `load`, `autoload`, `new`, `include`, `extend`, `prepend`, the `attr` family and `instance_variable_get`. The error is a
   NotImplementedError that names `--no-send-guard`.
 
+`LITERAL_SEND`: a send of the family with a literal name (`send(:load_frame, x)`, `o.public_send(:m)`) is the call of that
+name, and is lowered as one (`call_shape`, `lower_send_family`). It used to turn the facts off as a rebinding of methods
+(`type_class_prepare`) although a computed send did not. Now it is no rebinding site when a computed send is none and
+the name is neither a rebinder's (`send(:define_method, ...)`, `send(:extend, M)`: still off) nor one of the guard's
+names (`send(:new)`, `send(:instance_variable_set, ...)`, a nested `send(:send, n)`: still off, as there is no runtime
+check on a literal). What makes it sound is what makes a computed send sound, which may select the same name with any
+receiver and arguments: in the fixpoint the site is a `send_sites` entry of the one name, so the methods of that name the
+receiver may have take anything (also a private one, which a plain call could not reach) and the result has no kind. The
+site's register facts are dropped for its lowering, since the operands move down a register over the name. `__method__`
+given to `enum_for` or `to_enum` is read as the literal the lowering makes of it (the method's name, or nil).
+`run.sh`'s `type_flow_send` table has the rows (`literal`, `literal_public`, `literal_block`, `literal_guarded`,
+`literal_rebinder`, `literal_nested`, `method_name`); `type_flow_literal_send.rb` runs one.
+
+`Struct.new` of more than fourteen literal members passes the names in an Array (`ARRAY`, then a send of n = 15):
+`struct_names` reads that form too, so the class has static readers and writers and no run-time accessor
+(`struct_wide.rb`; an Array the program computes is still the run-time kind). DOOM Ruby's `Drawseg` has nineteen, and
+with it the program had "methods defined at run time".
+
 The check runs where the runtime looks a computed name up (`mrbbc_find_dyn`, also for a name with an id past the symbol
 table, and `mrbbc_send_splat`'s lookup), after the lookup and before the answer is kept: a refused name is never in
 DYN_SEND_CACHE, DYN_SEND_CELL or SPLAT_KEPT's answers, so a kept hit needs no check and costs what it did. A send whose
