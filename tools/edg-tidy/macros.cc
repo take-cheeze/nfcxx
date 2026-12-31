@@ -51,6 +51,7 @@ const IgnoresMacros kChecks[] = {
     {"modernize-use-equals-default", true, false},
     {"modernize-use-equals-delete", true, false},
     {"modernize-use-using", true, false},
+    {"readability-function-size", true, false},
     {"readability-avoid-const-params-in-decls", true, false},
     {"readability-avoid-return-with-void-value", true, false},
     {"readability-inconsistent-declaration-parameter-name", true, false},

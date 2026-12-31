@@ -609,7 +609,8 @@ class CudaDevicePlan
 
   # The variables that the unit's code names and another unit defines
   def missing_variables(ir)
-    ir.scan(/^\(global "((?:[^"\\]|\\.)*)"[^\n]* \(extern\)/).flatten.select { |n| ir.include?("@\"#{n}\"") }
+    # (the C++ runtime's tables of type information are no variables of a unit: a class's type information names them)
+    ir.scan(/^\(global "((?:[^"\\]|\\.)*)"[^\n]* \(extern\)/).flatten.select { |n| ir.include?("@\"#{n}\"") && !n.start_with?("_ZTVN10__cxxabiv1") }
   end
 
   def image_ext = vulkan? ? "nvk" : metal? ? "nmt" : cpu? ? "nck" : amd? ? "hsaco" : @ext

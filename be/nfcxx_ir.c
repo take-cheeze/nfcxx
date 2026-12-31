@@ -1707,7 +1707,7 @@ static int ir_scopes = 0;               /* NFCXX_IR_SCOPES=1: print only (decl $
 /* (borrow-layout (struct "N") SIZE ALIGN (field "F" OFF TYPE)...): which bytes of a struct are fields, so a borrow of
    the whole struct does not require its padding initialized (docs/notes/pathb-borrowck.md, "Semantic struct layouts").
    Printed at the end of the module for each struct a slot holds or points to or a function's result points to, and for the structs among its fields. A
-   struct with a field the checker does not describe (a bit-field, a virtual base, a long double, ...) gets no
+   struct with a field the checker does not describe (a virtual base, a _Float16, ...) gets no
    record, and the checker then requires all of its bytes, as for any struct without one. Direct bases and union members
    are described as ir_layout_record says: a union is a (union-of ...) field, whose bytes are padding to the checker. */
 static ir_tab ir_layout_tab;
@@ -1747,7 +1747,7 @@ static char *ir_layout_field_type(a_type_ptr t)
   if (s->kind == tk_union) {
     /* (union-of SIZE ALIGN ALT...): the members' types, overlapping at the union's offset. The checker requires none
        of its bytes (the active member is not known statically), but each member's subobjects may be borrowed there.
-       A member the checker does not describe (a bit-field, an __int128, a struct without a record) is left out: an
+       A member the checker does not describe (a bit-field, a _Float16, a struct without a record) is left out: an
        alternative only permits borrows of its subobjects, so a borrow of that member is refused, not accepted. */
     unsigned long long usz = ir_size_of(s), ual = ir_align_of(s);
     a_field_ptr m;
@@ -1764,6 +1764,11 @@ static char *ir_layout_field_type(a_type_ptr t)
   }
   if (s->kind != tk_integer && s->kind != tk_float) return NULL;
   txt = ir_capture_type(s, 1);
+  /* A scalar the IR holds as an object of 16 bytes (an __int128, an x87 long double, a _Float128: docs/notes/pathb-int128.md,
+     pathb-longdouble.md, pathb-float128.md) is the field (array 16 unsigned_char), the type every slot and copy of it has.
+     Each store of one is a copy of the 16 bytes (the helpers zero a long double's six bytes of padding), so the checker
+     requires them all, and no pointer field lies in them, as in a `long`. */
+  if (strcmp(txt, "(array 16 unsigned_char)") == 0 && ir_size_of(s) == 16) return txt;
   for (i = 0; ir_layout_prims[i] != NULL; i++)
     if (strcmp(txt, ir_layout_prims[i]) == 0) return txt;
   return NULL;
@@ -1796,9 +1801,10 @@ static int ir_layout_deps(a_type_ptr t, char **deps, int *ndeps)
   return 1;
 }
 
-/* One field of a record being built: its offset, size and alignment, its name and type text. */
+/* One field of a record being built: its offset, size and alignment, its name and type text. A bit-field has bits != 0:
+   its bits are [bit, bit + bits) counted from the start of the struct, off and size are the bytes that hold them. */
 typedef struct ir_layout_ent {
-  unsigned long long off, size, align;
+  unsigned long long off, size, align, bit, bits, data; /* data: a base's size without its tail padding, or 0 for any other field */
   const char *name;
   char *type;
 } ir_layout_ent;
@@ -1828,10 +1834,19 @@ static char *ir_layout_marks(const char *name, a_type_ptr ft, unsigned long long
    <baseN> at its offset, with its own record, as any struct field; an empty base takes no bytes and is not listed. A
    union is a (union-of ...) field (ir_layout_field_type), named <unionN> when it is anonymous: the checker requires
    none of its bytes, as for padding, since the active member is not known statically, and a member's subobjects may be
-   borrowed at the union's offset (a member the checker does not describe is left out of it). Refused: a virtual base,
-   a bit-field, another member without a name, and a base whose tail padding a derived member reuses (EDG's copy of a
-   non-POD base without it, which is not the base's own type). */
+   borrowed at the union's offset (a member the checker does not describe is left out of it). A flexible array member is
+   not listed (it has no byte in the object). A named bit-field is a
+   field of type (bits BIT WIDTH) at the byte that holds its first bit (BIT is 0 to 7, the least significant bit first):
+   its own bits, whatever storage unit an access reads and writes around them; an unnamed one is padding and is not
+   listed. A base whose tail padding a later field reuses (the Itanium ABI places a derived member in the padding of a
+   non-POD base) is the five-element (field "<baseN>" OFF (struct "B") DATA): the base's own type, of which this object
+   holds the first DATA bytes only, the size of EDG's copy of the base without its tail padding. Refused: a virtual base,
+   a bit-field of more than 64 bits or of a 128-bit type (not read with bfload) or in a base's tail padding, another
+   member without a name, and any other overlap (a [[no_unique_address]] member's padding). */
 static int ir_layout_record(a_type_ptr s);
+
+static int ir_bf_layout(a_field_ptr f, unsigned long long parent_size, unsigned long long *uoff, unsigned *unit, unsigned *boff);
+static char *ir_bf_type(a_type_ptr t, int want_signed);
 
 /* 1 when class s has a virtual base, directly or through a base. */
 static int ir_layout_has_virtual_base(a_type_ptr s)
@@ -1877,7 +1892,7 @@ static int ir_layout_record(a_type_ptr s)
   char *deps[256];
   ir_layout_ent ents[256];
   int ndeps = 0, nents = 0, nbase = 0, nunion = 0, this_cap = 0, i, j;
-  unsigned long long size = ir_size_of(s), align = ir_align_of(s), end = 0;
+  unsigned long long size = ir_size_of(s), align = ir_align_of(s), end = 0, bitend = 0;
   a_field_ptr f;
   ir_layout_rec *r;
   if (s->kind == tk_union) {
@@ -1909,13 +1924,37 @@ static int ir_layout_record(a_type_ptr s)
   }
   if (ir_layout_has_virtual_base(s)) return ir_layout_opaque(s, name, size, align);
   for (f = s->variant.class_struct_union.field_list; f != NULL; f = f->next) {
-    unsigned long long off = (unsigned long long)f->offset, fa, fsz;
+    unsigned long long off = (unsigned long long)f->offset, fa, fsz, data = 0;
     a_type_ptr fs = skip_typerefs(f->type);
     const char *fname;
     a_type_ptr ftype = f->type;
     int is_this = 0;
-    if (f->is_bit_field) return IR_NO(__LINE__);
+    if (f->is_bit_field) {
+      /* The bits a bfload or bfstore of this member names (ir_bf_lval), which must be ones it can form. */
+      unsigned long long start = off * 8ULL + (unsigned long long)f->offset_bit_remainder, w = (unsigned long long)f->bit_size, uoff = 0;
+      unsigned unit = 0, boff = 0;
+      if (f->source_corresp.name == NULL || f->source_corresp.name[0] == '\0' || w == 0) continue; /* padding */
+      if (ir_is_i128(f->type) || ir_bf_type(f->type, f->bit_field_is_signed != 0) == NULL) return IR_NO(__LINE__);
+      if (!ir_bf_layout(f, size, &uoff, &unit, &boff) || uoff * 8ULL + boff != start || start + w > size * 8ULL) return IR_NO(__LINE__);
+      for (i = 0; i < nents; i++)
+        if (strcmp(ents[i].name, f->source_corresp.name) == 0) return IR_NO(__LINE__);
+      if (nents >= 256) return IR_NO(__LINE__);
+      ents[nents].off = start / 8ULL;
+      ents[nents].size = (start + w + 7ULL) / 8ULL - start / 8ULL;
+      ents[nents].align = 1;
+      ents[nents].bit = start;
+      ents[nents].bits = w;
+      ents[nents].data = 0;
+      ents[nents].name = f->source_corresp.name;
+      ents[nents].type = ir_fmt("(bits %llu %llu)", start % 8ULL, w);
+      nents++;
+      continue;
+    }
     if (f->is_optimized_empty_class) continue;
+    /* A flexible array member (`T v[];`, `T v[0]`, the last member) takes no byte of the object: the record is of the members
+       before it, and what the checker knows of the struct is those sizeof bytes. An access to an element lies outside them,
+       which the checker refuses for a place it tracks, so only functions that keep to the header get a summary. */
+    if (fs->kind == tk_array && f->next == NULL && ir_size_of(fs) == 0 && f->source_corresp.name != NULL && f->source_corresp.name[0] != '\0') continue;
     if (ir_is_base_storage(extra, f)) {
       a_base_class_ptr b;
       a_type_ptr real = NULL;
@@ -1925,9 +1964,10 @@ static int ir_layout_record(a_type_ptr s)
             real = fs;
           } else if (ir_size_of(fs) < ir_size_of(b->type)) {
             /* EDG's copy of a non-POD base "without its tail padding" (__b_N). The base's own object is described, as
-               it is the same storage; if a derived member reuses the padding it overlaps the field, which the check
-               below refuses. */
+               it is the same storage; if a later field reuses the padding, the field says how many bytes are the
+               base's (below). */
             real = skip_typerefs(b->type);
+            data = ir_size_of(fs);
           }
         }
       if (real == NULL) return IR_NO(__LINE__);
@@ -1950,12 +1990,21 @@ static int ir_layout_record(a_type_ptr s)
     for (i = 0; i < nents; i++)
       if (strcmp(ents[i].name, fname) == 0) return IR_NO(__LINE__);
     if (nents >= 256) return IR_NO(__LINE__);
-    if ((ft = ir_layout_field_type(ftype)) == NULL) return IR_NO(__LINE__);
+    if ((ft = ir_layout_field_type(ftype)) == NULL) {
+      /* NFCXX_LAYOUT_DEBUG also names the field and the type that is not described (the element type of an array) */
+      if (getenv("NFCXX_LAYOUT_DEBUG"))
+        fprintf(stderr, "layout-field %s field \"%s\" size %llu type %s\n", name, fname, (unsigned long long)ir_size_of(ftype),
+                ir_capture_type(ir_layout_base(ftype), 1));
+      return IR_NO(__LINE__);
+    }
     fa = ir_align_of(ftype);
     fsz = ir_size_of(ftype);
     ents[nents].off = off;
     ents[nents].size = fsz;
     ents[nents].align = fa;
+    ents[nents].bit = off * 8ULL;
+    ents[nents].bits = 0;
+    ents[nents].data = data;
     ents[nents].name = fname;
     ents[nents].type = ft;
     nents++;
@@ -1965,16 +2014,31 @@ static int ir_layout_record(a_type_ptr s)
   }
   /* Base storage comes out of declaration order: the fields are listed by offset. */
   for (i = 1; i < nents; i++)
-    for (j = i; j > 0 && ents[j - 1].off > ents[j].off; j--) {
+    for (j = i; j > 0 && ents[j - 1].bit > ents[j].bit; j--) {
       ir_layout_ent t = ents[j];
       ents[j] = ents[j - 1];
       ents[j - 1] = t;
     }
+  /* No two fields share a byte, but bit-fields, which share no bit (bitend: where the bits of the last one end). */
   for (i = 0; i < nents; i++) {
     unsigned long long off = ents[i].off, fa = ents[i].align;
-    if (off < end || off % fa != 0 || align < fa || off + ents[i].size > size) return IR_NO(__LINE__);
-    end = off + ents[i].size;
-    fields = ir_fmt("%s (field \"%s\" %llu %s)", fields, ents[i].name, off, ents[i].type);
+    unsigned long long fsz = ents[i].size;
+    if (ents[i].bits != 0) {
+      if (off < end || ents[i].bit < bitend || off + ents[i].size > size) return IR_NO(__LINE__);
+      bitend = ents[i].bit + ents[i].bits;
+      fields = ir_fmt("%s (field \"%s\" %llu %s)", fields, ents[i].name, off, ents[i].type);
+      continue;
+    }
+    if (off < end || off < (bitend + 7ULL) / 8ULL || off % fa != 0 || align < fa || off + fsz > size) return IR_NO(__LINE__);
+    /* The next field lies in this base's tail padding: the base takes its data size here (a bit-field there stays refused). */
+    if (i + 1 < nents && ents[i + 1].off < off + fsz && ents[i + 1].bits == 0 && ents[i].data > 0 && ents[i].data < fsz &&
+        ents[i + 1].off >= off + ents[i].data) {
+      fsz = ents[i].data;
+      fields = ir_fmt("%s (field \"%s\" %llu %s %llu)", fields, ents[i].name, off, ents[i].type, fsz);
+    } else {
+      fields = ir_fmt("%s (field \"%s\" %llu %s)", fields, ents[i].name, off, ents[i].type);
+    }
+    end = off + fsz;
   }
   if (ir_layout_n >= ir_layout_cap) {
     ir_layout_cap = ir_layout_cap ? ir_layout_cap * 2 : 64;

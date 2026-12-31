@@ -1001,10 +1001,190 @@ static void string_integer(an_expr_node_ptr e) {
   } else if (t->variant.integer.wchar_t_type) {
     return;
   }
-  report(&pos, "bugprone-string-integer-assignment",
-         "an integer is interpreted as a character code when assigning it to a string; if this is intended, cast "
-         "the integer to the appropriate character type; if you want a string representation, use the appropriate "
-         "conversion facility");
+  /* The hint says which string the fix converts to. */
+  a_type_ptr element = skip(p->type);
+  const an_integer_kind ek = element->variant.integer.int_kind;
+  const char *wide = element->variant.integer.wchar_t_type ? "w"
+                     : ek == ik_char || ek == ik_signed_char || ek == ik_unsigned_char ? "c"
+                                                                                      : "";
+  tidy_report(&pos, "bugprone-string-integer-assignment",
+              "an integer is interpreted as a character code when assigning it to a string; if this is intended, "
+              "cast the integer to the appropriate character type; if you want a string representation, use the "
+              "appropriate conversion facility", wide);
+}
+
+/* ---- modernize-use-std-print: what each argument is, for the fix ---- */
+
+static std::string printed_argument(an_expr_node_ptr arg) {
+  arg = bp::unfold(unwrap(arg));
+  while (arg != NULL && implicit_conversion(arg)) arg = bp::unfold(operands(arg));
+  if (arg == NULL || arg->type == NULL) return "x";
+  if (is_call(arg)) {
+    a_routine_ptr f = callee_of(arg);
+    if (f != NULL && f->source_corresp.is_class_member && (plain_name(f) == "c_str" || plain_name(f) == "data")) {
+      a_type_ptr owner = bp::owner_of(f), p = pointee_of(arg->type);
+      if (owner != NULL && bp::std_class(owner, "basic_string") && p != NULL && skip(p)->kind == tk_integer &&
+          skip(p)->variant.integer.int_kind == ik_char) {
+        return "S";
+      }
+    }
+  }
+  a_type_ptr t = skip(arg->type);
+  if (t->kind == tk_integer) {
+    const an_integer_kind k = t->variant.integer.int_kind;
+    if (t->variant.integer.bool_type) return "b";
+    if (t->variant.integer.enum_type) {
+      const char *names[] = {"signed char", "unsigned char", "short", "unsigned short", "int", "unsigned int",
+                             "long", "unsigned long", "long long", "unsigned long long"};
+      const an_integer_kind kinds[] = {ik_signed_char, ik_unsigned_char, ik_short, ik_unsigned_short, ik_int,
+                                       ik_unsigned_int, ik_long, ik_unsigned_long, ik_long_long,
+                                       ik_unsigned_long_long};
+      for (int n = 0; n < 10; ++n) {
+        if (kinds[n] == k) return std::string("e") + names[n & ~1] + "/" + names[n | 1];
+      }
+      return "x";
+    }
+    return k == ik_char && !t->variant.integer.wchar_t_type ? "c" : "i";
+  }
+  if (t->kind == tk_float) return "n";
+  if (t->kind == tk_nullptr) return "v";
+  a_type_ptr to = t->kind == tk_pointer ? pointee_of(arg->type)
+                  : t->kind == tk_array ? t->variant.array.element_type
+                                        : NULL;
+  if (to == NULL) return t->kind == tk_pointer ? "p" : "x";
+  to = skip(to);
+  if (to->kind == tk_void) return "v";
+  if (to->kind == tk_integer && !to->variant.integer.bool_type &&
+      (to->variant.integer.int_kind == ik_signed_char || to->variant.integer.int_kind == ik_unsigned_char)) {
+    return "u";
+  }
+  return "p";
+}
+
+static void print_arguments(an_expr_node_ptr e) {
+  if (!is_call(e)) return;
+  a_routine_ptr f = callee_of(e);
+  if (f == NULL || (plain_name(f) != "printf" && plain_name(f) != "fprintf")) return;
+  std::string hint;
+  for (an_expr_node_ptr a : call_args(e)) hint += printed_argument(a) + ";";
+  a_source_position pos = e->expr_range.start;
+  tidy_report(&pos, "modernize-use-std-print", "<hint>", hint.c_str());
+}
+
+/* ---- modernize-avoid-bind: what the call binds, for the fix ---- */
+
+static an_expr_node_ptr bound_value(an_expr_node_ptr e) {
+  for (int n = 0; e != NULL && n < 16; ++n) {
+    e = bp::unfold(unwrap(e));
+    if (e == NULL) break;
+    if (implicit_conversion(e) || is_op(e, eok_reference_to) || is_op(e, eok_ref_indirect) ||
+        is_op(e, eok_address_of) || is_op(e, eok_lvalue_adjust) || is_op(e, eok_parens)) {
+      e = operands(e);
+    } else if (e->kind == enk_temp_init && e->variant.init.dynamic_init != NULL &&
+               (e->variant.init.dynamic_init->kind == dik_expression ||
+                e->variant.init.dynamic_init->kind == dik_class_result_via_ctor)) {
+      e = e->variant.init.dynamic_init->variant.expression;
+    } else {
+      break;
+    }
+  }
+  return e;
+}
+
+static bool local_variable(an_expr_node_ptr e) {
+  if (e == NULL || e->kind != enk_variable) return false;
+  a_variable_ptr v = e->variant.variable.ptr;
+  if (v->source_corresp.is_class_member) return false;
+  return v->is_parameter || (v->source_corresp.parent_scope != NULL &&
+                             v->source_corresp.parent_scope->kind != sck_file &&
+                             v->source_corresp.parent_scope->kind != sck_namespace);
+}
+
+static bool member_of_this(an_expr_node_ptr e) {
+  if (!is_op(e, eok_points_to_field)) return false;
+  an_expr_node_ptr o = bound_value(operands(e));
+  return o != NULL && o->kind == enk_variable && o->variant.variable.ptr->is_this_parameter;
+}
+
+static char bound_argument(an_expr_node_ptr arg) {
+  /* A copy of a class object is made by its constructor. */
+  an_expr_node_ptr e = bound_value(arg);
+  if (e != NULL && e->kind == enk_temp_init && e->variant.init.dynamic_init != NULL &&
+      e->variant.init.dynamic_init->kind == dik_constructor) {
+    a_dynamic_init_ptr d = e->variant.init.dynamic_init;
+    an_expr_node_ptr a = d->variant.constructor.args;
+    if (a == NULL || a->next != NULL) return 'X';
+    e = bound_value(a);
+  }
+  if (e == NULL) return 'X';
+  if (e->kind == enk_variable && e->variant.variable.ptr->is_this_parameter) return 'T';
+  if (local_variable(e)) return 'L';
+  if (member_of_this(e)) return 'M';
+  if (is_call(e)) {
+    a_routine_ptr f = callee_of(e);
+    const std::string n = plain_name(f);
+    if (f != NULL && (n == "ref" || n == "cref") && bp::in_std(&f->source_corresp)) {
+      const std::vector<an_expr_node_ptr> a = call_args(e);
+      return a.size() == 1 && local_variable(bound_value(a[0])) ? 'R' : '?';
+    }
+    return 'C';
+  }
+  bool local = false;
+  core_walk(e, [&](an_expr_node_ptr x) {
+    local = local || local_variable(x) || (x->kind == enk_variable && x->variant.variable.ptr->is_this_parameter);
+  });
+  return local ? 'X' : 'O';
+}
+
+static void bind_arguments(an_expr_node_ptr e) {
+  if (!is_call(e)) return;
+  a_routine_ptr f = callee_of(e);
+  if (f == NULL || plain_name(f) != "bind" || !bp::in_std(&f->source_corresp)) return;
+  const std::vector<an_expr_node_ptr> args = call_args(e);
+  if (args.empty()) return;
+  an_expr_node_ptr callable = bound_value(args[0]);
+  if (callable == NULL) return;
+  a_routine_ptr target = NULL;
+  char kind = 0;
+  if (callable->kind == enk_routine) {
+    kind = 'f';
+    target = callable->variant.routine.ptr;
+  } else if (callable->kind == enk_constant && callable->variant.constant.ptr != NULL &&
+             callable->variant.constant.ptr->kind == ck_ptr_to_member &&
+             callable->variant.constant.ptr->variant.ptr_to_member.is_function_ptr) {
+    kind = 'm';
+    target = callable->variant.constant.ptr->variant.ptr_to_member.variant.routine;
+  } else {
+    a_type_ptr t = callable->type != NULL ? skip(callable->type) : NULL;
+    if (t == NULL || !bp::is_class(t)) return;
+    int calls = 0;
+    a_scope_ptr scope = class_type_supp(t) != NULL ? class_type_supp(t)->assoc_scope : NULL;
+    for (a_routine_ptr r = scope != NULL ? scope->routines : NULL; r != NULL; r = r->next) {
+      if (r->special_kind == sfk_operator && r->variant.opname_kind == onk_function_call) {
+        ++calls;
+        target = r;
+      }
+    }
+    if (calls != 1) return;
+    kind = local_variable(callable) ? 'v' : callable->kind == enk_temp_init ? 't' : 0;
+  }
+  if (kind == 0 || target == NULL) return;
+  int params = 0;
+  for (a_param_type_ptr p = bp::param_types(target); p != NULL; p = p->next) ++params;
+  a_type_ptr result = bp::function_return(target);
+  std::string hint = std::string(1, kind) + (result != NULL && skip(result)->kind == tk_void ? "0" : "1") +
+                     std::to_string(params) + ";";
+  for (size_t i = 1; i < args.size(); ++i) {
+    char how = bound_argument(args[i]);
+    /* The object of a member pointer is called through `->`. */
+    if (kind == 'm' && i == 1 && how != 'T') {
+      an_expr_node_ptr o = bound_value(args[i]);
+      if (o == NULL || o->type == NULL || skip(o->type)->kind != tk_pointer) return;
+    }
+    hint += how;
+  }
+  a_source_position pos = e->expr_range.start;
+  tidy_report(&pos, "modernize-avoid-bind", "<hint>", hint.c_str());
 }
 
 /* ---- near misses of virtual functions ---- */
@@ -1645,6 +1825,8 @@ struct Checks : bp::Visitor {
     inaccurate_erase(e);
     cloexec(e);
     string_integer(e);
+    print_arguments(e);
+    bind_arguments(e);
     signal_call(e);
     dangling_call(e);
     if (is_op(e, eok_assign) && is_handle(e->type) && from_dying_string(operands(e)->next, false)) {

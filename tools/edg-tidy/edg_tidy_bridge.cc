@@ -417,12 +417,13 @@ static void tidy_check_stmt(a_statement_ptr stmt);
 /* Above 0 while a template's instantiation is walked: only the checks that
    clang-tidy also matches there report, the first message at a place winning. */
 static int g_in_instance = 0;
+static std::vector<a_routine_ptr> g_instances;
 static bool tidy_reports_in_instance(const char *check) {
   static const char *const checks[] = {
       "bugprone-signed-bitwise", "hicpp-signed-bitwise", "cppcoreguidelines-pro-bounds-avoid-unchecked-container-access",
       "fuchsia-default-arguments-calls", "llvmlibc-callee-namespace", "readability-identifier-length",
       "cppcoreguidelines-pro-bounds-array-to-pointer-decay",
-      "bugprone-parent-virtual-call", "bugprone-compare-pointer-to-member-virtual-function"};
+      "bugprone-parent-virtual-call", "bugprone-compare-pointer-to-member-virtual-function", "misc-const-correctness"};
   for (const char *c : checks) {
     if (strcmp(c, check) == 0) return true;
   }
@@ -500,6 +501,30 @@ static void tidy_note_private_new(an_expr_node_ptr expr) {
       tidy_in_primary(&expr->expr_range.start, &line)) {
     push_sem_diag(EDG_SEM_PLAIN, "@private-new", (uint32_t)line, (uint32_t)expr->expr_range.start.column, "", NULL);
   }
+}
+
+/* The lambda an `auto` variable of a template's definition holds: EDG leaves
+   the variable's type to the instantiations. */
+static a_lambda_ptr tidy_lambda_of(a_variable_ptr v, int depth = 0) {
+  if (v == NULL || depth > 8 || v->init_kind != initk_dynamic || v->initializer.dynamic == NULL ||
+      v->initializer.dynamic->kind != dik_expression) {
+    return NULL;
+  }
+  a_type_ptr t = skip_typerefs(v->type);
+  if (t->kind == tk_pointer && (t->variant.pointer.is_reference || t->variant.pointer.is_rvalue_reference)) {
+    t = skip_typerefs(t->variant.pointer.type);
+  }
+  if (t->kind != tk_template_param) return NULL;
+  an_expr_node_ptr x = v->initializer.dynamic->variant.expression;
+  while (x != NULL && x->kind == enk_operation && x->variant.operation.operands != NULL &&
+         x->variant.operation.operands->next == NULL &&
+         (tidy_is_conversion(x->variant.operation.kind) || x->variant.operation.kind == eok_reference_to ||
+          x->variant.operation.kind == eok_address_of)) {
+    x = x->variant.operation.operands;
+  }
+  if (x == NULL) return NULL;
+  if (x->kind == enk_lambda) return x->variant.init.source.lambda;
+  return x->kind == enk_variable ? tidy_lambda_of(x->variant.variable.ptr, depth + 1) : NULL;
 }
 
 struct TidyMutation {
@@ -843,7 +868,9 @@ struct TidyMutation {
         an_expr_node_ptr o = ops->next;
         while (o != NULL && o->kind == enk_operation && o->variant.operation.operands != NULL &&
                (tidy_is_conversion(o->variant.operation.kind) || o->variant.operation.kind == eok_address_of ||
-                o->variant.operation.kind == eok_reference_to || o->variant.operation.kind == eok_ref_indirect)) {
+                o->variant.operation.kind == eok_reference_to || o->variant.operation.kind == eok_ref_indirect ||
+                /* `v.p->x` writes `v` too. */
+                o->variant.operation.kind == eok_dot_field)) {
           o = o->variant.operation.operands;
         }
         if (cls != NULL && strcmp(cls, "unique_ptr") == 0 && o != NULL && o->kind == enk_variable) {
@@ -994,6 +1021,13 @@ struct TidyMutation {
         for (an_expr_node_ptr o = ops->next; o != NULL; o = o->next) expr(o, w);
         return;
       default:
+        /* Calling a lambda of a template's definition does not write it, as in
+           clang-tidy. */
+        if (op == eok_call && tidy_lambda_of(tidy_variable_of(ops)) != NULL) {
+          expr(ops, FALSE);
+          for (an_expr_node_ptr o = ops->next; o != NULL; o = o->next) expr(o, TRUE);
+          return;
+        }
         for (an_expr_node_ptr o = ops; o != NULL; o = o->next) expr(o, TRUE);
         return;
     }
@@ -1100,6 +1134,13 @@ struct TidyMutation {
         expr(s->expr, TRUE);
         stmt(s->variant.if_stmt.then_statement);
         stmt(s->variant.if_stmt.else_statement);
+        break;
+      case stmk_constexpr_if:
+        expr(s->expr, TRUE);
+        if (s->variant.constexpr_if != NULL) {
+          stmt(s->variant.constexpr_if->then_statement);
+          stmt(s->variant.constexpr_if->else_statement);
+        }
         break;
       case stmk_while:
       case stmk_end_test_while:
@@ -2808,13 +2849,17 @@ static a_boolean tidy_small_bit_field(an_expr_node_ptr e) {
   return f != NULL && f->is_bit_field && f->bit_size < targ_sizeof_int * 8;
 }
 
+/* Narrowing in a template instantiation is reported only when asked for. */
+static a_boolean tidy_skips_instantiation(void) {
+  return g_curr_routine != NULL && g_curr_routine->is_template_function && !g_curr_routine->is_specialized &&
+         !g_curr_routine->is_prototype_instantiation &&
+         !edg_tidy_option_bool("bugprone-narrowing-conversions", "WarnWithinTemplateInstantiation", FALSE);
+}
+
 /* bugprone-narrowing-conversions: `src` is implicitly converted to `dst`. */
 static void tidy_report_narrowing(a_type_ptr dst, a_type_ptr src, a_type_ptr dst_written, a_type_ptr src_written,
                                   a_boolean constant, uint32_t line, uint32_t col) {
-  if (g_curr_routine != NULL && g_curr_routine->is_template_function && !g_curr_routine->is_specialized &&
-      !g_curr_routine->is_prototype_instantiation) {
-    return;
-  }
+  if (tidy_skips_instantiation()) return;
   const a_boolean src_int = src->kind == tk_integer && !src->variant.integer.bool_type;
   const a_boolean dst_int = dst->kind == tk_integer && !dst->variant.integer.bool_type;
   a_boolean narrows = FALSE, to_signed = FALSE;
@@ -2864,10 +2909,7 @@ static void tidy_report_pedantic_constant(a_type_ptr dst_written, a_type_ptr src
       !edg_tidy_option_bool("bugprone-narrowing-conversions", "PedanticMode", FALSE)) {
     return;
   }
-  if (g_curr_routine != NULL && g_curr_routine->is_template_function && !g_curr_routine->is_specialized &&
-      !g_curr_routine->is_prototype_instantiation) {
-    return;
-  }
+  if (tidy_skips_instantiation()) return;
   const std::string msg = "constant value should be of type of type " + tidy_quoted_type(dst_written) +
                           " instead of " + tidy_quoted_type(src_written);
   push_sem_diag(EDG_SEM_NARROWING_CONVERSION, "bugprone-narrowing-conversions", line, col, msg.c_str(), NULL);
@@ -4571,6 +4613,10 @@ static std::string tidy_const_type_text(a_variable_ptr v, a_type_ptr u) {
              g_columns.byte_col((uint32_t)l, (uint32_t)u->source_corresp.decl_position.column));
     free(real);
     type_text = buf;
+    a_type_ptr r = skip_typerefs(v->type);
+    if (r->kind == tk_pointer && (r->variant.pointer.is_reference || r->variant.pointer.is_rvalue_reference)) {
+      type_text.insert(type_text.size() - 1, r->variant.pointer.is_reference ? " &" : " &&");
+    }
   } else {
     type_text = tidy_quoted_type(v->type);
     a_type_ptr e = u;
@@ -4669,6 +4715,10 @@ static void tidy_check_const_value(a_variable_ptr v, const TidyMutation &m) {
     }
     /* Left uninitialized (a class without a constructor to run). */
     if (v->init_kind == initk_none && !v->is_parameter && !m.initialized.count(v)) return;
+  }
+  if (u->kind == tk_template_param) {
+    a_lambda_ptr l = tidy_lambda_of(v);
+    if (l != NULL && l->closure_class != NULL) u = l->closure_class;
   }
   if (u->kind == tk_template_param || u->kind == tk_unknown || u->kind == tk_error) return;
   if (v->is_parameter && u->kind == tk_array) return; /* spelled `T (&)[n]` */
@@ -4995,6 +5045,59 @@ static std::string tidy_declaration_elsewhere(a_routine_ptr r, const char *name)
   return std::string(sfp->full_name) + "\t" + std::to_string((unsigned long)line) + "\t" + name;
 }
 
+/* modernize-use-override on a member at `line`:`col`. */
+static void tidy_check_override(a_routine_ptr rout, uint32_t line, uint32_t col) {
+  if (!rout->is_virtual || !rout->overrides_base_member || rout->override || rout->final ||
+      (rout->special_kind == sfk_destructor &&
+       edg_tidy_option_bool("modernize-use-override", "IgnoreDestructors", FALSE))) {
+    return;
+  }
+  const char *over = edg_tidy_option("modernize-use-override", "OverrideSpelling");
+  const char *fin = edg_tidy_option("modernize-use-override", "FinalSpelling");
+  const std::string said = std::string("annotate this function with '") + (over ? over : "override") +
+                           "' or (rarely) '" + (fin ? fin : "final") + "'";
+  push_sem_diag(EDG_SEM_USE_OVERRIDE, "modernize-use-override", line, col, said.c_str(),
+                tidy_name(&rout->source_corresp));
+}
+
+/* A class template's instantiation may override what its pattern cannot say it
+   does (the base is a parameter); clang-tidy reports that unless told not to. */
+static void tidy_instantiated_overrides(a_type_ptr type) {
+  if (edg_tidy_option_bool("modernize-use-override", "IgnoreTemplateInstantiations", FALSE)) return;
+  a_class_type_supplement_ptr supp = class_type_supp(type);
+  for (an_il_entity_list_entry_ptr e = supp ? supp->member_declarations : NULL; e != NULL; e = e->next) {
+    if (e->entity.kind != iek_routine) continue;
+    a_routine_ptr r = (a_routine_ptr)e->entity.ptr;
+    a_line_number line = 0;
+    if (r == NULL || r->compiler_generated || !tidy_in_primary(&r->source_corresp.decl_position, &line)) continue;
+    tidy_check_override(r, (uint32_t)line, (uint32_t)r->source_corresp.decl_position.column);
+  }
+}
+
+/* misc-const-correctness again over the instantiations: a call that is
+   dependent in the definition is resolved there, and clang-tidy reports what
+   either shows. */
+static void tidy_const_instances() {
+  for (a_routine_ptr r : g_instances) {
+    a_line_number line = 0;
+    if (!tidy_in_primary(&r->source_corresp.decl_position, &line)) continue;
+    a_scope_ptr f = r->defined && r->function_def_number != NULL_function_def_number
+                        ? scope_for_routine_or_null(r) : NULL;
+    if (f == NULL) continue;
+    const a_boolean this_was = g_body_mutates_this;
+    TidyMutation m;
+    if (f->assoc_block != NULL) m.stmt(f->assoc_block);
+    for (a_constructor_init_ptr ci = f->variant.routine.constructor_inits; ci != NULL; ci = ci->next) {
+      m.dinit(ci->initializer);
+    }
+    m.settle();
+    g_body_mutates_this = this_was;
+    ++g_in_instance;
+    tidy_check_const_locals(m);
+    --g_in_instance;
+  }
+}
+
 static void tidy_check_routine(a_routine_ptr rout, a_type_ptr owner) {
   for (const SemExtension &e : sem_extensions()) {
     if (e.routine != NULL && rout != NULL) e.routine(rout, owner);
@@ -5005,6 +5108,7 @@ static void tidy_check_routine(a_routine_ptr rout, a_type_ptr owner) {
 
   /* Skip non-prototype template instantiations to avoid duplicate diagnostics. */
   if (rout->is_template_function && !rout->is_specialized && !rout->is_prototype_instantiation) {
+    g_instances.push_back(rout);
     return;
   }
 
@@ -5043,19 +5147,7 @@ static void tidy_check_routine(a_routine_ptr rout, a_type_ptr owner) {
   col = (uint32_t)declared->column;
 
   /* 1. modernize-use-override */
-  if (rout->is_virtual && rout->overrides_base_member &&
-      !rout->override && !rout->final &&
-      !(rout->special_kind == sfk_destructor &&
-        edg_tidy_option_bool("modernize-use-override", "IgnoreDestructors", FALSE))) {
-    const char *over = edg_tidy_option("modernize-use-override", "OverrideSpelling");
-    const char *fin = edg_tidy_option("modernize-use-override", "FinalSpelling");
-    const std::string said = std::string("annotate this function with '") + (over ? over : "override") +
-                             "' or (rarely) '" + (fin ? fin : "final") + "'";
-    push_sem_diag(EDG_SEM_USE_OVERRIDE, "modernize-use-override",
-                  (uint32_t)line, col,
-                  said.c_str(),
-                  rname);
-  }
+  tidy_check_override(rout, (uint32_t)line, col);
   /* Keywords that say again what another says: tier2_checks.cc sees whether
      `virtual` is written. */
   if (rout->is_virtual && (rout->override || rout->final) &&
@@ -5683,6 +5775,7 @@ static void tidy_check_type(a_type_ptr type) {
   }
   if (type->variant.class_struct_union.is_template_class &&
       !type->variant.class_struct_union.is_prototype_instantiation) {
+    tidy_instantiated_overrides(type);
     return;
   }
   if (g_visited->count(type)) return;
@@ -6112,7 +6205,9 @@ static void tidy_run_pass(void) {
   std::unordered_map<const void *, std::vector<a_routine_ptr>> graph;
   g_graph_order = &order;
   g_graph = &graph;
+  g_instances.clear();
   tidy_check_scope(il_header.primary_scope);
+  tidy_const_instances();
   tidy_report_recursion();
   g_graph = NULL;
   g_graph_order = NULL;

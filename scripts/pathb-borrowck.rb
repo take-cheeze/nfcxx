@@ -384,6 +384,7 @@ class BorrowLayouts
     @refused = refused
     @raw = {}
     @resolved = {}
+    @extent = {}
     forms.each do |f|
       next unless head(f) == 'borrow-layout'
       raise @bad, 'borrow-layout form' unless f.length >= 4
@@ -431,6 +432,50 @@ class BorrowLayouts
     k ? @resolved[k] : nil
   end
 
+  # The bytes of an object of the struct type TY (which has a record) that a pointer to it reaches. They are all of them, but
+  # for a class that is a base whose tail padding a derived class of this module reuses (the five-element field of
+  # resolve): there the bytes after the data size may be the derived object's members, so a T is its first bytes only
+  # wherever it is reached by its type (a parameter's region, a typed borrow or copy, an argument of a call). A slot of
+  # the type still has its whole size, the rest being padding that no typed access reaches.
+  def extent(ty)
+    k = key(ty)
+    @extent[k] || @resolved[k][:size]
+  end
+
+  # Whether a base of some record is cut to its data size: only then do extents differ from sizes.
+  def cut?
+    !@extent.empty?
+  end
+
+  # The extent of the object of N bytes at byte OFF of a value of TY, when it is less than N, and whether the bytes after
+  # it hold nothing of the value: then it is a whole object of such a class, whose last bytes are padding; if not, a base
+  # whose tail padding the value reuses. Or nil.
+  def cut_at(ty, off, n)
+    return nil if @extent.empty?
+    desc = lookup(ty)
+    return nil unless desc && !desc[:opaque]
+    e = nil
+    desc[:objects].each do |o, k|
+      next unless o == off && @extent[k] && @resolved[k][:size] == n
+      e = @extent[k] if e.nil? || @extent[k] > e
+    end
+    return nil unless e
+    rest = (off + e...off + n).to_a
+    [e, (rest & desc[:used]).empty? && (rest & desc[:unions]).empty?]
+  end
+
+  # That extent for a whole object (see cut_at), or nil.
+  def cut_object(ty, off, n)
+    c = cut_at(ty, off, n)
+    c && c[1] ? c[0] : nil
+  end
+
+  # The same for any described type: a scalar, a pointer or an array has its size.
+  def reach(ty)
+    k = key(ty)
+    k && @extent[k] && @resolved[k] ? @extent[k] : field_type(ty, [])[:size]
+  end
+
   # The bytes of an array of records that hold a value (not padding), or nil for another type.
   def array_bytes(ty)
     return nil unless head(ty) == 'array' && ty.length == 3
@@ -445,6 +490,7 @@ class BorrowLayouts
   attr_writer :interior
   attr_reader :rust
   attr_accessor :lenient_init # see LocalLifetime#unset?
+  attr_reader :any_bits # whether a record has a bit-field
   attr_accessor :assume_calls # see LocalLifetime#step
   attr_accessor :apart_calls # the same option, for the bodies that are checked against a summary: see LocalLifetime#apart_call?
 
@@ -748,7 +794,8 @@ class BorrowLayouts
               used: (0...count).flat_map { |i| elem[:used].map { |b| i * n + b } },
               objects: (0...count).flat_map { |i| elem[:objects].map { |o, t| [i * n + o, t] } },
               pointers: (0...count).flat_map { |i| elem[:pointers].map { |o| i * n + o } },
-              unions: elem[:unions].empty? ? [] : (0...count).flat_map { |i| elem[:unions].map { |o| i * n + o } }}
+              unions: elem[:unions].empty? ? [] : (0...count).flat_map { |i| elem[:unions].map { |o| i * n + o } },
+              bits: elem[:bits] ? array_bits(elem[:bits], count, n) : nil}
     end
     if head(ty) == 'union-of'
       # (union-of SIZE ALIGN ALT...): zero or more alternatives overlapping at offset 0. No byte is required (the active member
@@ -778,6 +825,25 @@ class BorrowLayouts
     resolve(k, visiting)
   end
 
+  def array_bits(bits, count, n)
+    out = {}
+    (0...count).each { |i| bits.each { |o, m| out[i * n + o] = m } }
+    out
+  end
+
+  # The bits of a value of TY that are a bit-field's, at any depth but in a union, as {byte offset => mask of the byte}; nil for a
+  # type that has no layout.
+  NO_BITS = {}.freeze
+
+  def bit_masks(ty)
+    desc = begin
+      field_type(ty, [])
+    rescue @bad, @refused
+      nil
+    end
+    desc ? desc[:bits] || NO_BITS : nil
+  end
+
   def resolve(k, visiting)
     raise @bad, "cyclic semantic layout #{k[1]}" if visiting.include?(k)
     return @resolved[k] if @resolved.key?(k)
@@ -790,26 +856,78 @@ class BorrowLayouts
     end
     names = {}
     ranges = []
+    bits = {} # byte => the mask of its bits that are a bit-field's
+    ends = 0 # where the last field ends: the least data size of the struct as a base
     used = []
     pointers = []
     unions = [] # the bytes of unions, set or not by which member is active
     objects = [[0, k]]
     f.drop(4).each do |field|
-      unless head(field) == 'field' && field.length == 4 && field[1].is_a?(IRStr) && !field[1].to_s.empty?
+      unless head(field) == 'field' && (field.length == 4 || field.length == 5) && field[1].is_a?(IRStr) && !field[1].to_s.empty?
         raise @bad, 'semantic field form'
       end
       name = field[1].to_s
       raise @bad, "duplicate semantic field #{name}" if names[name]
       names[name] = true
       off = number(field[2])
+      if head(field[3]) == 'bits'
+        # (bits BIT WIDTH): a bit-field, WIDTH bits from bit BIT (0 to 7, the least significant first) of the byte at the field's
+        # offset. Bit-fields may share a byte but no bit; no other field lies in a byte that holds a bit of one.
+        raise @bad, 'semantic bit-field type' unless field[3].length == 3 && field.length == 4
+        @any_bits = true
+        bit = number(field[3][1])
+        width = number(field[3][2])
+        raise @bad, "invalid semantic bit-field #{name}" unless bit < 8 && width > 0 && width <= 64
+        n = (bit + width + 7) / 8
+        raise @bad, "semantic field #{name} exceeds its object" if off + n > size
+        if ranges.any? { |o, len| off < o + len && o < off + n }
+          raise @refused, 'overlapping semantic fields are unsupported'
+        end
+        (0...n).each do |i|
+          lo = i == 0 ? bit : 0
+          hi = bit + width - 8 * i
+          hi = 8 if hi > 8
+          mask = ((1 << hi) - 1) & ~((1 << lo) - 1)
+          have = bits[off + i] || 0
+          raise @refused, 'overlapping semantic fields are unsupported' if have & mask != 0
+          used << off + i if have == 0
+          bits[off + i] = have | mask
+        end
+        ends = off + n if off + n > ends
+        next
+      end
       desc = field_type(field[3], visiting + [k])
       n = desc[:size]
       raise @bad, "semantic field #{name} exceeds its object" if off + n > size
       raise @refused, 'unaligned semantic fields are unsupported' if off % desc[:align] != 0 || align < desc[:align]
-      if ranges.any? { |o, len| off < o + len && o < off + n }
+      # The least size of this struct as a base whose tail padding is reused: where its last value ends, a struct field
+      # counting as far as its own values go.
+      last = key(field[3]) ? desc[:data] : n
+      if field.length == 5
+        # (field "<base0>" OFF (struct "B") DATA): a base class whose tail padding a later field reuses (the Itanium ABI
+        # does so for a non-POD base). The object holds the first DATA bytes of a B only: every value of B ends within
+        # them, so what is cut off is padding of B, and the bytes after them are the later fields'.
+        data = number(field[4])
+        unless key(field[3]) && data > 0 && data < n && data >= desc[:data]
+          raise @bad, "semantic field #{name} has a data size that is not its type's"
+        end
+        n = data
+        last = data
+        desc[:objects].each do |o, kk|
+          next unless o + @resolved[kk][:size] > n
+          # An object of T that lies wholly in what is cut off holds nothing (an empty class), and is not described.
+          raise @refused, 'overlapping semantic fields are unsupported' if o >= n
+          # Whatever of T reaches past the data size (T itself, and a base of it that ends there) is an object of fewer
+          # bytes wherever the module speaks of its type: see extent.
+          @extent[kk] = n - o if (@extent[kk] || @resolved[kk][:size]) > n - o
+        end
+      end
+      ends = off + last if off + last > ends
+      if ranges.any? { |o, len| off < o + len && o < off + n } || (off...off + n).any? { |i| bits.key?(i) }
         raise @refused, 'overlapping semantic fields are unsupported'
       end
       ranges << [off, n]
+      desc[:bits].each { |i, m| bits[off + i] = m } if desc[:bits]
       used.concat(desc[:used].map { |i| off + i })
       pointers.concat(desc[:pointers].map { |i| off + i })
       unions.concat(desc[:unions].map { |i| off + i })
@@ -820,7 +938,7 @@ class BorrowLayouts
     # record (semantic_bytes), so a base class at its offset 0 may be borrowed as its own type.
     fields = f.drop(4)
     opaque = fields.length == 1 && fields[0][1].to_s == '<bytes>' && fields[0][2] == '0' && fields[0][3] == ['array', size.to_s, 'unsigned_char']
-    @resolved[k] = {size: size, align: align, used: used.sort, objects: objects, pointers: pointers.sort, unions: unions, opaque: opaque}
+    @resolved[k] = {size: size, align: align, used: used.sort, objects: objects, pointers: pointers.sort, unions: unions, opaque: opaque, bits: bits.empty? ? nil : bits, data: ends}
   end
 end
 
@@ -1107,13 +1225,13 @@ class BorrowCallEffects
         # result keeps the whole argument borrowed, and accesses through it are not tracked, as for external memory.
         # An address-only void source (an opaque object: a union, raw node storage) has no extent to check the range against.
         width = if owned
-          source[1] == 'void' ? 0 : layouts.field_type(source[1], [])[:size]
+          source[1] == 'void' ? 0 : layouts.reach(source[1])
         elsif source == ['addr', 'void']
           0
         else
-          pointee == 'void' ? 0 : layouts.field_type(pointee, [])[:size]
+          pointee == 'void' ? 0 : layouts.reach(pointee)
         end
-        if offset + width > (source[1] == 'void' ? 0 : layouts.field_type(source[1], [])[:size])
+        if offset + width > (source[1] == 'void' ? 0 : layouts.reach(source[1]))
           raise refused, 'returned alias range escapes its source argument'
         end
         picked = {}
@@ -1183,8 +1301,8 @@ class BorrowCallEffects
         raise refused, 'exclusive returned aliases require an addr or write source argument' if src[3] == 'exclusive' && %w[read cstr].include?(arg[0])
         pointee = layouts.out_pointer_type(target[1], at_member)
         raise refused, 'into effects require a pointer held by an init, write or advance argument' unless pointee
-        width = pointee == 'void' ? 0 : layouts.field_type(pointee, [])[:size]
-        if arg[1] == 'void' || at + width > layouts.field_type(arg[1], [])[:size]
+        width = pointee == 'void' ? 0 : layouts.reach(pointee)
+        if arg[1] == 'void' || at + width > layouts.reach(arg[1])
           raise refused, 'returned alias range escapes its source argument'
         end
         source = {arg: index, offset: at, kind: src[3], width: width, owned: false, pointee: pointee}
@@ -1194,7 +1312,7 @@ class BorrowCallEffects
         arg = args[index]
         raise refused, 'returned aliases require an addr, read or write source argument' unless arg && %w[addr read write].include?(arg[0])
         raise refused, 'exclusive returned aliases require an addr or write source argument' if src[2] == 'exclusive' && arg[0] == 'read'
-        source = {arg: index, offset: 0, kind: src[2], width: (arg[1] == 'void' ? 0 : layouts.field_type(arg[1], [])[:size]), owned: true}
+        source = {arg: index, offset: 0, kind: src[2], width: (arg[1] == 'void' ? 0 : layouts.reach(arg[1])), owned: true}
       end
       # (a Rust function may swap two references of one argument: loaded sources are read before the call's effects)
       raise refused, 'into effects take their source from another argument' if source[:arg] == dest && !(@rust && source[:loaded])
@@ -1428,7 +1546,7 @@ class BorrowCallEffects
   end
 
   def struct_size(ty)
-    @layouts.field_type(ty, [])[:size]
+    @layouts.reach(ty)
   rescue BorrowRefused, BadIR
     nil
   end
@@ -3182,6 +3300,11 @@ class LocalLifetime
   attr_reader :ret_external, :ret_source
   # The argument whose reference member a store was refused for: only a constructor binds one, whose object is an init argument.
   attr_reader :bound_region
+
+  # The argument regions that a copy took unset bytes out of (copy_memory).
+  def uninit_copied
+    @uninit_copied || {}
+  end
   attr_reader :escapes, :loaded_at, :held_used, :held_written, :into_mismatch, :span_hint, :rebound, :into_used, :unset
 
   def initialize(f, infer_loan_ends = false, semantic_layouts = nil, call_effects = nil, abi_sizes = {}, probe = false)
@@ -3206,6 +3329,7 @@ class LocalLifetime
     @views = []
     @view_ids = {}
     @params = []
+    @sret_region = nil # the region of the result's buffer (*%0), see cut_copy
     @nodes = []
     @labels = {}
     @errors = []
@@ -3364,6 +3488,7 @@ class LocalLifetime
         # The caller's buffer for an aggregate result: a pointer the callee must initialize (summary mode init).
         raise BadIR, 'sret form' unless p.length == 3 && p[1].is_a?(String)
         @params << [p[1], nil, true, ['ptr', p[2]]]
+        @sret_region = '*' + p[1]
         next
       end
       if bh(p) == 'ellipsis'
@@ -4476,7 +4601,7 @@ class LocalLifetime
   def type_width(ty, root = nil, off = 0)
     return 0 if ty == 'void' # an addr or external argument's pointee: no bytes
     desc = @layouts.lookup(ty)
-    return desc[:size] if desc
+    return @layouts.extent(ty) if desc
     return 8 if bh(ty) == 'ptr'
     return @layouts.field_type(ty, [])[:size] if bh(ty) == 'array'
     widths = {'bool'=>1, 'char'=>1, 'signed_char'=>1, 'unsigned_char'=>1,
@@ -6804,7 +6929,7 @@ class LocalLifetime
     if required
       status = byte_statuses(name, off, width, required, state)
     end
-    if read && !copying && !@bytes_unchecked && !@maybe_out && status.include?('uninitialized') && unset_struct?(name, required || (0...width).to_a, off, state)
+    if read && !copying && !@bytes_unchecked && !@maybe_out && (status.include?('uninitialized') || (@layouts.any_bits && partial_bits?(status))) && unset_struct?(name, required || (0...width).to_a, off, state)
       raise BorrowRefused, 'read of bytes a string write may not have initialized' if str_window_cover?(name, off, width, state)
       diagnostic('uninitialized', label)
     end
@@ -6897,7 +7022,7 @@ class LocalLifetime
     status = byte_statuses(name, lo, n, nil, state)
     diagnostic('use-after-scope', label) if status.include?('dead')
     refuse_destroyed_write(name) if !read && status.include?('dropped')
-    if read && status.include?('uninitialized') && unset_array?(name, lo, n, state)
+    if read && (status.include?('uninitialized') || (@layouts.any_bits && partial_bits?(status))) && unset_array?(name, lo, n, state)
       raise BorrowRefused, 'read of bytes a string write may not have initialized' if str_window_cover?(name, lo, n, state)
       diagnostic('uninitialized', label)
     end
@@ -7137,53 +7262,69 @@ class LocalLifetime
     raise BorrowRefused, 'copy through a dynamic index' if ranged?(src[0]) || (dst && ranged?(dst[0]))
     bytes = Array.new(n) { ['initialized'] }
     pointers = []
+    # A copy of a whole T out of, or into, a T that is its first bytes only (see cut_copy): NS bytes are read, ND written.
+    ns = cut_copy(src[0], n, false)
+    nd = dst ? cut_copy(dst[0], n, true) : n
+    ns = nd if nd < ns
+    if dst && ns == n && @layouts.cut? && (a = address(dst[0])) && @slot_info[a[0]] && a[1] + n <= @slot_info[a[0]][1]
+      # `B t = d;`, a D sliced: what the copy puts after the B's own bytes is t's padding, and what it reads there (a
+      # member of the D) is not read as a value. A reference to that member may be live.
+      e = @layouts.cut_object(@slot_info[a[0]][2], a[1], n)
+      ns = e if e
+    end
+    refuse_sliced_read(src[0], n, dst && dst[0], state) if ns == n && @layouts.cut?
     src_at = nil # the source's local place; nil for memory the checker does not track
     if %w[external eh].include?(base_origin(src[0])) || owned_loan(base_origin(src[0]))
       raise BorrowRefused, 'moves require a local source place' if moving
       access(src[0], state, true, nil, n)
     else
       raise BorrowRefused, 'moves require a local source place' if moving && address(src[0]) && address(src[0])[2]
-      a = access(src[0], state, true, moving ? 'exclusive' : nil, n, nil, true)
+      a = access(src[0], state, true, moving ? 'exclusive' : nil, ns, nil, true)
       return unless a
       root, off, = a
       # A C++ object is never moved as a Rust value is: its destructor still runs.
-      raise BorrowRefused, 'move of a C++ object' if moving && drops_at(root).values.any? { |d| d[:object] && d[:root] == root && overlaps(off, n, d[:off], d[:width]) }
+      raise BorrowRefused, 'move of a C++ object' if moving && drops_at(root).values.any? { |d| d[:object] && d[:root] == root && overlaps(off, ns, d[:off], d[:width]) }
       if moving
-        move_drop_obligations(root, off, n, state)
-      elsif drops_at(root).values.any? { |d| !d[:object] && d[:root] == root && overlaps(off, n, d[:off], d[:width]) && !(@deep_borrows && d[:variants]) }
+        move_drop_obligations(root, off, ns, state)
+      elsif drops_at(root).values.any? { |d| !d[:object] && d[:root] == root && overlaps(off, ns, d[:off], d[:width]) && !(@deep_borrows && d[:variants]) }
         # (A copy out of an enum's variant takes no value that owes a drop: those of the other variants are not there.)
         raise BorrowRefused, 'copy of drop-obligated storage requires a copy contract'
       end
-      record_memory_loan_values(root, off, n, state)
-      deep_borrow(root, off, n, true, state) if moving
+      record_memory_loan_values(root, off, ns, state)
+      deep_borrow(root, off, ns, true, state) if moving
       src_at = [root, off]
       # A reference member of an argument region holds its held region's loan, which the copy keeps.
       @held_regions.each do |(r, o), name|
-        next unless r == root && o >= off && o + 8 <= off + n && !state[pointer_key(root, o, 8)]
+        next unless r == root && o >= off && o + 8 <= off + ns && !state[pointer_key(root, o, 8)]
         @held_used[name] = true
         pointers << [o - off, 8, ['loan:' + name]]
       end
-      bytes = (0...n).map { |i| (state[byte_key(root, off + i)] || ['dead']).map { |b| b == 'dead' ? 'uninitialized' : b }.uniq.sort }
+      bytes = (0...ns).map { |i| (state[byte_key(root, off + i)] || ['dead']).map { |b| b == 'dead' ? 'uninitialized' : b }.uniq.sort }
+      # What the copy reads after the T's own bytes is its padding, or a derived object's member: nothing that is known.
+      bytes.concat(Array.new(n - ns) { ['uninitialized'] }) if ns < n
       # (code that is not checked may have set any byte of a leaked local)
       bytes = bytes.map { |b| b.map { |v| v == 'uninitialized' ? 'initialized' : v }.uniq } if @assume && leaked?(root, state)
+      # A copy takes unset bytes without a diagnostic (the use of the copy has it, and names the copy): summary inference is told
+      # that they came out of an argument's memory, which is then no init argument (SummaryInference#search_modes).
+      (@uninit_copied ||= {})[root] = true if bytes.any? { |b| b.include?('uninitialized') } && @regions.values.any? { |r| r[:name] == root }
       prefix = 'pointer:' + @slot_info[root][0].to_s + ':'
       state.each_in(prefix) do |key, v|
         parts = key.split(':')
         o, w = parts[2].to_i, parts[3].to_i
-        pointers << [o - off, w, v] if o >= off && o + w <= off + n
+        pointers << [o - off, w, v] if o >= off && o + w <= off + ns
       end
       # The pointers an argument's pointee (or a by-value parameter's copy) holds on entry are the caller's, and no state
       # names them unless a loaded source does: a copy out of it carries them, with a provenance the body does not know.
       # Without this a swap of two arguments' pointees moved a caller's pointer into another argument's memory unseen.
       if @regions.values.any? { |r| r[:name] == root } || @byval.values.include?(root)
         initialized_pointers(@slot_info[root][2]).each do |o|
-          next unless o >= off && o + 8 <= off + n && !pointers.any? { |po, pw, _v| po == o - off && pw == 8 }
+          next unless o >= off && o + 8 <= off + ns && !pointers.any? { |po, pw, _v| po == o - off && pw == 8 }
           pointers << [o - off, 8, ['unknown']]
         end
       end
       if moving
-        drop_str_windows(root, off, n, state)
-        change_bytes(root, off, n, state, 'move') { |old| old.map { |s| s == 'initialized' ? 'moved' : s }.uniq.sort }
+        drop_str_windows(root, off, ns, state)
+        change_bytes(root, off, ns, state, 'move') { |old| old.map { |s| s == 'initialized' ? 'moved' : s }.uniq.sort }
       end
     end
     return unless dst
@@ -7197,16 +7338,16 @@ class LocalLifetime
       end
       return
     end
-    a = access(dst[0], state, false, nil, n)
+    a = access(dst[0], state, false, nil, nd)
     return unless a
     root, off, = a
-    raise BorrowRefused, 'copy over a reference member of argument memory' if bound_region?(root) && marked_overlap?(root, off, n)
+    raise BorrowRefused, 'copy over a reference member of argument memory' if bound_region?(root) && marked_overlap?(root, off, nd)
     # An external field takes external memory only: a pointer the copy carries there must be one, and bytes without a
     # known pointer qualify when they come from memory the checker does not track (which holds no local address) or
     # from an external field of the source's own type.
     @layouts.external_offsets(@slot_info[root][2]).each do |e|
-      next unless overlaps(off, n, e, 8)
-      raise BorrowRefused, 'copy over part of an external field' unless e >= off && e + 8 <= off + n
+      next unless overlaps(off, nd, e, 8)
+      raise BorrowRefused, 'copy over part of an external field' unless e >= off && e + 8 <= off + nd
       next if src_at && external_field?(src_at[0], src_at[1] + e - off)
       carried = pointers.find { |o, w, _v| o == e - off && w == 8 }
       if carried
@@ -7216,21 +7357,21 @@ class LocalLifetime
         raise BorrowRefused, 'copy into an external field from memory without one'
       end
     end
-    raise BorrowRefused, 'move into a C++ object' if moving && drops_at(root).values.any? { |d| d[:object] && d[:root] == root && overlaps(off, n, d[:off], d[:width]) }
-    over = drops_at(root).values.select { |d| overlaps(off, n, d[:off], d[:width]) && d[:root] == root } if @deep_borrows && !moving
+    raise BorrowRefused, 'move into a C++ object' if moving && drops_at(root).values.any? { |d| d[:object] && d[:root] == root && overlaps(off, nd, d[:off], d[:width]) }
+    over = drops_at(root).values.select { |d| overlaps(off, nd, d[:off], d[:width]) && d[:root] == root } if @deep_borrows && !moving
     if moving || (over && over.all? { |d| d[:variants] })
       # (A copy into an enum builds a variant there, as a store does.)
-      track_drop_write(root, off, n, state, nil, dst[0])
-    elsif drops_at(root).values.any? { |d| !d[:object] && d[:root] == root && overlaps(off, n, d[:off], d[:width]) }
+      track_drop_write(root, off, nd, state, nil, dst[0])
+    elsif drops_at(root).values.any? { |d| !d[:object] && d[:root] == root && overlaps(off, nd, d[:off], d[:width]) }
       raise BorrowRefused, 'copy into drop-obligated storage requires a copy contract'
     end
     if @regions.values.any? { |r| r[:name] == root }
       raise BorrowRefused, 'copy of unknown pointer provenance into argument memory' if pointers.any? { |_o, _w, v| v.include?('unknown') }
       pointers.each { |o, _w, v| check_escape(root, off + o, pointer_transfer(v)) }
     end
-    forget_pointer_values(root, off, n, state)
-    drop_str_windows(root, off, n, state)
-    n.times do |i|
+    forget_pointer_values(root, off, nd, state)
+    drop_str_windows(root, off, nd, state)
+    nd.times do |i|
       key = byte_key(root, off + i)
       state[key] = bytes[i] unless (state[key] || ['dead']).include?('dead')
     end
@@ -7239,11 +7380,50 @@ class LocalLifetime
       prefix = "pointer:#{@slot_info[root][0]}:"
       state.keys_in(prefix).each do |key|
         parts = key.split(':')
-        state.delete(key) if parts[2].to_i >= off && parts[2].to_i + parts[3].to_i <= off + n && !@regions.values.any? { |x| x[:name] == root }
+        state.delete(key) if parts[2].to_i >= off && parts[2].to_i + parts[3].to_i <= off + nd && !@regions.values.any? { |x| x[:name] == root }
       end
     end
     pointers.each { |o, w, v| state[pointer_key(root, off + o, w)] = v }
     linger(root, state[linger_key(src_at[0])] || [], state) if @deep_borrows && src_at && src_at[0] != root && !pointers.empty?
+  end
+
+  # The bytes that (copy N ...) reads from PLACE, or writes there. A class T that is a base whose tail padding is reused is
+  # its first bytes only behind a pointer (BorrowLayouts#extent), and so is a loan of it or an argument's region, but the
+  # front end copies sizeof(T) bytes out of an lvalue of T (`T t = *p;`: what it reads after T's data it puts in t's
+  # padding) and into the return slot (`return t;`, a complete object: apply_call_effects refuses a caller whose return
+  # slot is not). Those two read and write the T's own bytes; any other copy past a loan or a region is refused as before.
+  # (copy_memory also reads no more than it writes, nor more than the T's own bytes into a T whose tail is padding.)
+  def cut_copy(place, n, writing)
+    return n unless @layouts.cut?
+    a = address(place)
+    return n unless a && a[2]
+    loan = @loans[a[2]]
+    return n unless a[1] == loan[3] && loan[4].is_a?(Integer) && n > loan[4]
+    desc = @layouts.lookup(loan[5])
+    return n unless desc && desc[:size] == n && @layouts.extent(loan[5]) == loan[4]
+    return n if writing && a[0] != @sret_region
+    loan[4]
+  end
+
+  # (copy N DST SRC) of a D whose base B has D's member in its tail padding, where B is N bytes too: the whole D, or the
+  # B sliced off it (`new B(d)`)? Into a described local the answer is known (copy_memory). Elsewhere it is not, and a
+  # copy of the B reads that member's bytes without reading the member: with a live exclusive loan of nothing but those
+  # bytes, the conflict that a read of them would be reported as may be false, so it is refused.
+  def refuse_sliced_read(place, n, dst, state)
+    a = address(place)
+    return unless a && @slot_info[a[0]]
+    root, off, own = a
+    c = @layouts.cut_at(@slot_info[root][2], off, n)
+    return unless c && !c[1]
+    d = dst && address(dst)
+    to = d && @slot_info[d[0]] && @layouts.lookup(@slot_info[d[0]][2])
+    return if to && !to[:opaque]
+    e = c[0]
+    loans_at(root).each do |id, loan|
+      next if id == own || (own && @ancestors[own].include?(id)) || loan[0] != root || !(state['loan:' + id] || []).include?('active')
+      next unless overlaps(off + e, n - e, loan[3], loan[4]) && !overlaps(off, e, loan[3], loan[4])
+      raise BorrowRefused, 'copy of a class or of its base, whose tail padding holds a borrowed member' if loan_kind(id, state) == 'exclusive'
+    end
   end
 
   def invalidate_pointers(state, from, to)
@@ -8179,11 +8359,13 @@ class LocalLifetime
       end
       mode, ty = summary[:args][i]
       deep = false
+      result_slot = false
       if bh(arg) == 'sret'
         # (sret T PLACE): the caller's buffer for an aggregate result, which the callee initializes.
         raise BadIR, 'sret argument form' unless arg.length == 3
         raise BadIR, 'sret argument disagrees with its effect contract' unless mode == 'init' && same_type?(arg[1], ty)
         arg = arg[2]
+        result_slot = true
       elsif bh(arg) == 'byval'
         # (byval T PLACE): the callee gets its own copy, a read of the caller's object.
         raise BadIR, 'byval argument form' unless arg.length == 3
@@ -8339,12 +8521,21 @@ class LocalLifetime
         width = if mode == 'cstr' || unknown_extent
                   extent_width(root, off, own)
                 elsif counted
+                  # (The elements of an array are whole objects, at their size apart: not what a pointer to one reaches.)
+                  raise BorrowRefused, 'counted argument of a class whose tail padding is reused' if @layouts.lookup(ty) && @layouts.extent(ty) != @layouts.lookup(ty)[:size]
                   count * type_width(ty, root, off)
                 else
                   type_width(ty, root, off)
                 end
         check_range(root, off, width)
         semantic_bytes(root, off, ty)
+        # A callee writes the whole of its result, padding too (cut_copy): the return slot must be a complete object, not
+        # a base whose tail padding holds a member of the derived object.
+        if result_slot && (whole = @layouts.lookup(ty)) && whole[:size] > width && !(root == @sret_region && off == 0)
+          unless off + whole[:size] <= @slot_info[root][1] && @layouts.cut_object(@slot_info[root][2], off, whole[:size])
+            raise BorrowRefused, 'result written into a base whose tail padding is reused'
+          end
+        end
         # A byte write over an owner's bytes would replace or tear the value the obligation later releases. It is
         # refused, as a store through a dynamic index into one is. A C++ object's bytes take it as they take a store
         # (EDG zeroes a member before its constructor runs); one already destroyed is refused in access.
@@ -9366,6 +9557,155 @@ class LocalLifetime
     end
   end
 
+  # The bytes that hold the WIDTH bits from bit BOFF of a storage unit of UNIT bytes (the least significant bit of the unit's first
+  # byte is bit 0), as [[byte of the unit, mask of the bits in it], ...]: what (bfload T UNIT PTR BOFF WIDTH) reads of the object,
+  # and what a bfstore sets. The unit's other bits are not the access's: a store writes them back as they were.
+  def bit_field_bytes(unit, boff, width)
+    ok = [unit, boff, width].all? { |v| v.is_a?(String) && v.to_i.to_s == v }
+    raise BadIR, 'bit-field form' unless ok && width.to_i > 0 && boff.to_i >= 0 && boff.to_i + width.to_i <= 8 * unit.to_i
+    lo = boff.to_i
+    hi = lo + width.to_i
+    out = []
+    i = lo / 8
+    while i * 8 < hi
+      from = lo > i * 8 ? lo - i * 8 : 0
+      to = hi - i * 8 > 8 ? 8 : hi - i * 8
+      out << [i, ((1 << to) - 1) & ~((1 << from) - 1)]
+      i += 1
+    end
+    out
+  end
+
+  # The status of a byte none of whose bits is set but those of the mask M: a bit-field's storage in part ("bits:M"). It is neither
+  # initialized nor uninitialized: a read of the whole byte takes it as uninitialized (partial_bits?), a bfload asks for its own bits.
+  BIT_STATUSES = []
+
+  def bit_status(m)
+    BIT_STATUSES[m] ||= ('bits:' + m.to_s).freeze
+  end
+
+  def partial_bits?(status)
+    status.any? { |s| s.start_with?('bits:') }
+  end
+
+  # The mask of the bits of the byte OFF of ROOT that are bit-fields', which must hold all of MASK: an access of bits that the layout
+  # of the local does not describe (a root without a record, a bit-field in a union, bits of another member) is refused.
+  def described_bits(root, off, mask)
+    masks = @layouts.bit_masks(@slot_info[root][2])
+    raise BorrowRefused, 'bit-field of a local without a semantic layout' unless masks
+    d = masks[off] || 0
+    raise BorrowRefused, 'bit-field access outside the bit-fields of the semantic layout' unless d & mask == mask
+    d
+  end
+
+  # What a store of the bits M makes of a byte's statuses OLD, where D is the mask of the byte's bits that are bit-fields': the bits
+  # join those set before, and the byte is initialized once all of D is (its other bits are padding).
+  def bits_written(old, m, d)
+    out = old.map do |s|
+      if s == 'initialized' || s == 'dead'
+        s
+      else
+        have = s.start_with?('bits:') ? s[5..-1].to_i | m : m
+        have & d == d ? 'initialized' : bit_status(have)
+      end
+    end.uniq.sort
+    out.length == 1 && STORAGE_STATUS[out[0]] ? STORAGE_STATUS[out[0]] : out
+  end
+
+  # `value` of (bfload T UNIT PTR BOFF WIDTH): a read of the bit-field's own bits. Each must have been set: by a store of the bytes,
+  # or by a bfstore of a bit-field that holds the bit.
+  def bit_field_load(x, state)
+    places = value(x[3], state)
+    raise BorrowRefused, 'unknown pointer provenance' if places.empty?
+    parts = bit_field_bytes(x[2], x[4], x[5])
+    first = parts[0][0]
+    with_alternatives(places) do
+      places.each do |pl|
+        p = first == 0 ? pl : project(pl, first)
+        raise BorrowRefused, 'bit-field read through a dynamic index' if ranged?(p)
+        # (the bytes' states are judged bit by bit below)
+        unchecked = @bytes_unchecked
+        @bytes_unchecked = true
+        begin
+          access(p, state, true, nil, parts.length)
+        ensure
+          @bytes_unchecked = unchecked
+        end
+        a = base_origin(p) == 'external' || base_origin(p) == 'eh' || owned_loan(base_origin(p)) ? nil : address(p)
+        next unless a
+        root = a[0]
+        scalar_read_of_pointer(p, parts.length, state)
+        # The bits may be unset (some), or are on every path (all), in one of the bytes.
+        some = all = false
+        parts.each do |i, m|
+          off = a[1] + i - first
+          described_bits(root, off, m)
+          lacking = (state[byte_key(root, off)] || STORAGE_STATUS['dead']).map do |st|
+            st == 'uninitialized' || (st.start_with?('bits:') && st[5..-1].to_i & m != m)
+          end
+          some = true if lacking.include?(true)
+          all = true unless lacking.include?(false)
+        end
+        next unless some
+        next if @assume && leaked?(root, state)
+        # (with --lenient-init, as unset?: an error only where a byte's bits are unset on every path)
+        next if !all && lenient_init?(root)
+        raise BorrowRefused, 'read of bytes a string write may not have initialized' if str_window_cover?(root, a[1], parts.length, state)
+        diagnostic('uninitialized', root + '[' + a[1].to_s + '..' + (a[1] + parts.length).to_s + ']')
+      end
+    end
+    []
+  end
+
+  # (bfstore T UNIT PTR BOFF WIDTH VALUE): a write of the bit-field's own bits, which sets them whatever the unit's other bits are
+  # (the read of the unit that the machine code makes is of bits it writes back unchanged, so it is no read of the program's).
+  def bit_field_store(x, state)
+    borrow_scalar_type!(x[1])
+    raise BorrowRefused, 'pointer stored into a bit-field' unless value(x[6], state).empty?
+    dest = value(x[3], state)
+    raise BorrowRefused, 'store through an aliased destination' if dest.empty?
+    parts = bit_field_bytes(x[2], x[4], x[5])
+    first = parts[0][0]
+    n = parts.length
+    dest = dest.map { |pl| project(pl, first) }.uniq unless first == 0
+    with_alternatives(dest) { dest.each { |p| access(p, state, false, nil, n) } }
+    return state if dest.all? { |p| p == 'external' || owned_loan(p) } || dest == ['eh']
+    raise BorrowRefused, 'store through external storage may escape a local address' if dest.any? { |p| %w[external eh].include?(base_origin(p)) || owned_loan(base_origin(p)) }
+    if dest.any? { |p| ranged?(p) }
+      # An element at a dynamic index: as a store there (store_form), it may have set bits of any element.
+      raise BorrowRefused, 'store through an aliased destination' if dest.length > 1
+      raise BorrowRefused, 'store through a dynamic index into memory of unknown extent' unless array_range(base_origin(dest[0]))
+      root, lo, len, = array_range(base_origin(dest[0]))
+      raise BorrowRefused, 'store through a dynamic index into drop-obligated storage' if drops_at(root).values.any? { |d| !d[:object] && d[:root] == root }
+      raise BorrowRefused, 'bit-field of a local without a semantic layout' unless @layouts.bit_masks(@slot_info[root][2])
+      forget_pointer_values(root, lo, len, state)
+      maybe_set(root, lo, len, state)
+      if lenient_init?(root)
+        change_bytes(root, lo, len, state, 'maybe-set-bits') { |old| partial_bits?(old) ? (old + ['initialized']).uniq.sort : old }
+      end
+      return state
+    end
+    weak = dest.length > 1
+    dest.each do |p|
+      a = address(p)
+      next unless a # ended storage or an expired loan, already diagnosed
+      root = a[0]
+      masks = parts.map { |i, m| [a[1] + i - first, m, described_bits(root, a[1] + i - first, m)] }
+      check_marked_store(root, a[1], n, nil)
+      raise BorrowRefused, 'store through an aliased destination into drop-obligated storage' if weak && drops_at(root).values.any? { |d| !d[:object] && d[:root] == root }
+      track_drop_write(root, a[1], n, state, nil, p) unless weak
+      drop_str_windows(root, a[1], n, state)
+      forget_pointer_values(root, a[1], n, state)
+      masks.each do |off, m, d|
+        change_bytes(root, off, 1, state, "bits:#{m}:#{d}:#{weak}") do |old|
+          now = bits_written(old, m, d)
+          weak ? (old + now).uniq.sort : now
+        end
+      end
+    end
+    state
+  end
+
   def form_value(x, state)
     case bh(x)
     when 'const'
@@ -9489,11 +9829,9 @@ class LocalLifetime
         end
         return []
       end
-      if bh(x) == 'bfload' && x.length == 6 && external_only?(value(x[3], state))
-        # A bit-field of external memory: a scalar that no layout is needed for, since nothing of that memory is tracked.
-        access('external', state, true)
-        return []
-      end
+      # A bit-field: of external memory, a scalar that no layout is needed for, since nothing of that memory is tracked;
+      # of a local or an argument, the bits its layout describes (bit_field_load).
+      return bit_field_load(x, state) if bh(x) == 'bfload' && x.length == 6
       raise BorrowRefused, "expression #{bh(x)}"
     end
   end
@@ -9852,11 +10190,7 @@ class LocalLifetime
       # to the source, which stays a live object that its destructor still ends. It is not an ownership move.
     else
       return state if @assume && %w[likely unlikely].include?(bh(x))
-      if bh(x) == 'bfstore' && x.length == 7 && external_only?(value(x[3], state)) # (as bfload)
-        access('external', state, false)
-        value(x[6], state)
-        return state
-      end
+      return bit_field_store(x, state) if bh(x) == 'bfstore' && x.length == 7 # (as bfload)
       raise BorrowRefused, "statement #{bh(x)}"
     end
     state
@@ -11781,6 +12115,7 @@ end
 # (SummaryInference#search_members, #search_outside), which would say the same.
 class FailedRun
   attr_reader :errors, :returned_sources, :ret_external, :ret_source, :into_mismatch, :unset, :closed, :refusal, :no_contract, :span_hint, :bound_region
+  attr_reader :uninit_copied
 
   # CLOSED: 'open' or 'closed', the candidate that the errors are of in the end. REFUSAL: what the run raised, or nil; CHECKER is nil
   # where that was before there was one.
@@ -11790,6 +12125,7 @@ class FailedRun
     @no_contract = checker.no_contract
     @span_hint = checker.span_hint
     @bound_region = checker.bound_region
+    @uninit_copied = checker.uninit_copied
     @errors = checker.errors
     @returned_sources = checker.returned_sources
     @ret_external = checker.ret_external
@@ -13410,6 +13746,15 @@ class SummaryInference
         # A callee reaches a member that this candidate says nothing of, or the body stores a pointer into the object that a
         # member refers to (a closure's captured `&mut Vec<&T>`): search_members tries it with the member.
         @last_refusal = 'provenance of a held member' if @no_external && (kind == 'held-member' || (kind == 'contract-escape' && place.to_s.include?('@')))
+        if i.nil? && kind == 'uninitialized'
+          # A value the body copied out of an init argument before it wrote there, used unset (`a.total += v` of an __int128 member,
+          # `T t = a.m; ...; a.m = t;`): the diagnostic names the copy, and the argument is not init. Its next mode is tried.
+          from = slots.each_index.select { |k| choices[k][index[k]][0] == 'init' && checker.uninit_copied['*' + slots[k][0]] }
+          unless from.empty?
+            from.each { |k| blamed << k unless blamed.include?(k) }
+            next
+          end
+        end
         return no_mode(e) unless i
         blamed << i unless blamed.include?(i)
         next unless kind == 'external-argument'

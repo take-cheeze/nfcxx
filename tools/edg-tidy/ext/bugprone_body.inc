@@ -143,16 +143,70 @@ static bool enum_range(a_type_ptr t, long long *lo, long long *hi) {
   return any;
 }
 
+/* StrictMode: an operand of `+`, `|`, `+=` or `|=` whose enum looks like a
+   bitmask (not a plain sequence, one or two literals, fewer than half, that are
+   no power of two). */
+static void check_enum_bitmask(an_expr_node_ptr side) {
+  if (side == NULL || !is_enum(side->type)) return;
+  /* A typedef's name is not the enum's to the matcher. */
+  if (side->type->kind == tk_typeref && side->type->source_corresp.name != NULL) return;
+  a_type_ptr t = skip(side->type);
+  long long lo = 0, hi = 0;
+  if (!enum_range(t, &lo, &hi)) return;
+  long long length = 0, odd = 0;
+  auto power_of_two = [](a_constant_ptr c) {
+    a_host_large_integer v = 0;
+    a_boolean err = FALSE;
+    conv_integer_value_to_host_large_integer(
+        &c->variant.integer_value, int_kind_is_signed[(int)skip(c->type)->variant.integer.int_kind], &v, &err);
+    return !err && (v & (v - 1)) == 0;
+  };
+  a_constant_ptr used = NULL;
+  const char *name = side->kind == enk_constant ? tidy_name(&side->variant.constant.ptr->source_corresp) : NULL;
+  for (a_constant_ptr c = enumerators(t); c != NULL; c = c->next) {
+    ++length;
+    odd += !power_of_two(c);
+    const char *n = tidy_name(&c->source_corresp);
+    if (name != NULL && n != NULL && strcmp(name, n) == 0) used = c;
+  }
+  if (hi - lo == length - 1 || odd < 1 || odd > 2 || odd >= length / 2) return;
+  if (used != NULL) {
+    if (!power_of_two(used)) {
+      tidy_report(&used->source_corresp.decl_position, "bugprone-suspicious-enum-usage",
+                  "enum type seems like a bitmask (contains mostly power-of-2 literals), but this literal is not a "
+                  "power-of-2");
+    }
+    return;
+  }
+  a_decl_position_supplement_ptr d = t->source_corresp.decl_pos_info;
+  tidy_report(d != NULL && d->specifiers_range.start.seq != 0 ? &d->specifiers_range.start
+                                                              : &t->source_corresp.decl_position,
+              "bugprone-suspicious-enum-usage",
+              odd == 1 ? "enum type seems like a bitmask (contains mostly power-of-2 literals) but a literal is not "
+                         "power-of-2"
+                       : "enum type seems like a bitmask (contains mostly power-of-2 literals) but some literals are "
+                         "not power-of-2");
+}
+
 static void check_enum_or(an_expr_node_ptr e) {
-  if (!is_op(e, eok_or)) return;
+  if (e == NULL || e->kind != enk_operation) return;
+  const an_expr_operator_kind k = e->variant.operation.kind;
+  const bool assign = k == eok_or_assign || k == eok_add_assign;
+  if (!assign && k != eok_or && k != eok_add) return;
   an_expr_node_ptr l = strip(operands(e)), r = operands(e) ? strip(operands(e)->next) : NULL;
-  if (l == NULL || r == NULL || !is_enum(l->type) || !is_enum(r->type)) return;
-  if (skip(l->type) == skip(r->type)) return;
-  long long a = 0, b = 0, c = 0, d = 0;
-  if (!enum_range(l->type, &a, &b) || !enum_range(r->type, &c, &d)) return;
-  if (b < c || d < a) return;
-  tidy_report(&e->position, "bugprone-suspicious-enum-usage",
-              "enum values are from different enum types");
+  if (l == NULL || r == NULL) return;
+  /* Operands of two enum types are only compared with each other. */
+  if (!assign && is_enum(l->type) && is_enum(r->type) && skip(l->type) != skip(r->type)) {
+    if (k != eok_or) return;
+    long long a = 0, b = 0, c = 0, d = 0;
+    if (!enum_range(l->type, &a, &b) || !enum_range(r->type, &c, &d) || b < c || d < a) return;
+    tidy_report(&e->position, "bugprone-suspicious-enum-usage", "enum values are from different enum types");
+    return;
+  }
+  static const bool strict = edg_tidy_option_bool("bugprone-suspicious-enum-usage", "StrictMode", FALSE);
+  if (!strict) return;
+  if (!assign) check_enum_bitmask(l);
+  check_enum_bitmask(r);
 }
 
 /* ---- multi-level-implicit-pointer-conversion ---- */

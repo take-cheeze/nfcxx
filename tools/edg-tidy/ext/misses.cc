@@ -151,14 +151,55 @@ void c_arrays(const TokenPass &pass) {
                            : "do not declare C-style arrays, use 'std::array' instead");
   };
   const bool strings = option_bool("modernize-avoid-c-arrays", "AllowStringArrays", false);
+  /* Where the type that ends before `end` starts. */
+  auto type_start = [&](size_t end) {
+    size_t k = end;
+    while (k > 0) {
+      const int before = toks[k - 1].kind;
+      if (before == EDG_TOK_GT) {
+        const size_t o = opener(toks, k - 1, EDG_TOK_LT);
+        if (o == npos) break;
+        k = o;
+      } else if (is_word(toks[k - 1]) || before == EDG_TOK_COLON_COLON || before == EDG_TOK_STAR ||
+                 before == EDG_TOK_AMP) {
+        --k;
+      } else {
+        break;
+      }
+    }
+    while (k < end && one_of(toks[k].text, {"static", "const", "constexpr", "extern", "inline", "mutable",
+                                            "volatile", "typedef"})) {
+      ++k;
+    }
+    return k;
+  };
   for (size_t i = 2; i + 1 < n; ++i) {
-    if (toks[i].kind != EDG_TOK_LBRACKET || !is_word(toks[i - 1])) continue;
+    if (toks[i].kind != EDG_TOK_LBRACKET) continue;
+    /* `T (&name)[n]` and `T (*name)[n]`. */
+    if (toks[i - 1].kind == EDG_TOK_RPAREN && i >= 5 && is_word(toks[i - 2]) && toks[i - 4].kind == EDG_TOK_LPAREN &&
+        (toks[i - 3].kind == EDG_TOK_AMP || toks[i - 3].kind == EDG_TOK_STAR) &&
+        (is_word(toks[i - 5]) || toks[i - 5].kind == EDG_TOK_GT)) {
+      const size_t start = type_start(i - 4);
+      if (start < i - 4 && !one_of(toks[start].text, {"return", "new", "delete", "sizeof", "throw"})) {
+        report(start, false);
+      }
+      continue;
+    }
+    if (!is_word(toks[i - 1])) continue;
+    /* `std::unique_ptr<unsigned char[]>`: the array type is a template argument. */
+    if (toks[i + 1].kind == EDG_TOK_RBRACKET && i + 2 < n && !toks[i + 2].text.empty() && toks[i + 2].text[0] == '>') {
+      const size_t start = type_start(i);
+      if (start < i && start > 0 && (toks[start - 1].kind == EDG_TOK_LT || toks[start - 1].kind == EDG_TOK_COMMA)) {
+        report(start, false);
+        continue;
+      }
+    }
     /* `char s[] = "...";`: the literal sizes it. */
     if (strings && i + 3 < n && toks[i + 1].kind == EDG_TOK_RBRACKET && toks[i + 2].kind == EDG_TOK_ASSIGN &&
         toks[i + 3].kind == EDG_TOK_STRING) {
       continue;
     }
-    if (toks[i - 2].is_id("new") || toks[i - 1].is_id("operator") || toks[i - 1].is_id("delete") ||
+    if (toks[i - 2].is_id("operator") || toks[i - 2].is_id("new") || toks[i - 1].is_id("operator") || toks[i - 1].is_id("delete") ||
         toks[i - 1].is_id("return") || toks[i + 1].kind == EDG_TOK_LBRACKET) {
       continue;
     }
@@ -216,6 +257,12 @@ void c_arrays(const TokenPass &pass) {
     }
     for (size_t c : commas) walked[c] = {start, paren};
     if (expression) continue;
+    /* `return {a, b[i]};` declares nothing. */
+    if (passed_comma && start >= 2 && toks[start - 1].kind == EDG_TOK_LBRACE &&
+        (toks[start - 2].is_id("return") || toks[start - 2].kind == EDG_TOK_ASSIGN ||
+         toks[start - 2].kind == EDG_TOK_LPAREN || toks[start - 2].kind == EDG_TOK_COMMA)) {
+      continue;
+    }
     while (start < i && (one_of(toks[start].text, {"static", "const", "constexpr", "constinit", "extern",
                                                    "inline", "mutable", "volatile", "thread_local",
                                                    "register", "typedef", "public", "private",
@@ -232,8 +279,11 @@ void c_arrays(const TokenPass &pass) {
     bool type_like = true;
     for (size_t j = start; j < i && type_like; ++j) {
       const int k = toks[j].kind;
+      if (toks[j].is_id("sizeof")) type_like = false;
       if (k == EDG_TOK_LT || k == EDG_TOK_LBRACE) {
         j = find_matching(toks, j);
+        /* A `<` that nothing closes is a comparison. */
+        if (j == npos && k == EDG_TOK_LT) type_like = false;
         if (j == npos) break;
         continue;
       }
@@ -255,51 +305,79 @@ void c_arrays(const TokenPass &pass) {
 
 /* readability-simplify-boolean-expr: `!(a == b || !c)`. clang-tidy wants a comparison or a negation
    among the operands, so that applying DeMorgan's theorem does not only add negations. */
-bool negatable(const std::vector<Tok> &toks, size_t from, size_t to, bool top) {
-  std::vector<std::pair<size_t, size_t>> parts;
-  size_t begin = from;
+struct Operand {
+  enum Kind { kOther, kNot, kCompare, kLogical } kind = kOther;
+  bool parenthesized = false;
+  size_t split = 0; /* the `&&` or `||` */
+  size_t from = 0, to = 0;
+};
+
+/* What [from, to) is at its top, parentheses aside. */
+Operand operand_shape(const std::vector<Tok> &toks, size_t from, size_t to) {
+  Operand o;
+  while (from + 1 < to && toks[from].kind == EDG_TOK_LPAREN && find_matching(toks, from) == to - 1) {
+    o.parenthesized = true;
+    ++from, --to;
+  }
+  o.from = from, o.to = to;
+  if (from >= to) return o;
   int depth = 0;
+  size_t either = 0, both = 0;
+  bool compares = false, less = false, greater = false, other = false, joined = false;
   for (size_t i = from; i < to; ++i) {
     const int k = toks[i].kind;
     if (k == EDG_TOK_LPAREN || k == EDG_TOK_LBRACKET || k == EDG_TOK_LBRACE) ++depth;
     if (k == EDG_TOK_RPAREN || k == EDG_TOK_RBRACKET || k == EDG_TOK_RBRACE) --depth;
     if (depth != 0) continue;
-    if (k == EDG_TOK_QUESTION || k == EDG_TOK_ASSIGN || k == EDG_TOK_COMMA) return false;
-    if (k == EDG_TOK_AMP_AMP || k == EDG_TOK_PIPE_PIPE) {
-      parts.emplace_back(begin, i);
-      begin = i + 1;
-    }
+    if (k == EDG_TOK_QUESTION || k == EDG_TOK_ASSIGN || k == EDG_TOK_COMMA) return o;
+    if (k == EDG_TOK_PIPE_PIPE) either = i;
+    if (k == EDG_TOK_AMP_AMP) both = i;
+    other |= toks[i].text == "|" || toks[i].text == "^";
+    joined |= toks[i].text == "+" || toks[i].text == "*" || toks[i].text == "/" || toks[i].text == "%";
+    /* A comparison with a string literal or with an iterator is an overloaded operator, which does not count. */
+    const bool string = i > from && i + 1 < to &&
+                        (toks[i - 1].kind == EDG_TOK_STRING || toks[i + 1].kind == EDG_TOK_STRING);
+    const auto iterator = [&](size_t end) {
+      return end > from + 3 && toks[end - 1].kind == EDG_TOK_RPAREN && toks[end - 2].kind == EDG_TOK_LPAREN &&
+             (toks[end - 3].text == "end" || toks[end - 3].text == "begin") &&
+             (toks[end - 4].text == "." || toks[end - 4].text == "->");
+    };
+    if (k == EDG_TOK_EQ_EQ || k == EDG_TOK_EXCLAIM_EQ) compares |= !string && !iterator(i) && !iterator(to);
+    if (k == EDG_TOK_LE || k == EDG_TOK_GE) compares |= !string;
+    less |= k == EDG_TOK_LT;
+    greater |= k == EDG_TOK_GT;
   }
-  if (parts.empty() && top) return false;
+  if (either != 0 || both != 0) {
+    o.kind = Operand::kLogical;
+    o.split = either != 0 ? either : both;
+    return o;
+  }
+  if (other) return o;
+  compares |= less != greater; /* both: template arguments */
+  if (compares) o.kind = Operand::kCompare;
+  else if (toks[from].kind == EDG_TOK_EXCLAIM && !joined) o.kind = Operand::kNot;
+  return o;
+}
+
+/* A `!` as it stands: clang-tidy does not look for one through parentheses. */
+bool bare_not(const Operand &o) { return o.kind == Operand::kNot && !o.parenthesized; }
+
+/* clang-tidy's nestedDemorgan: a comparison, or `&&`/`||` over a negation or, `levels` deeper, over one of these. */
+bool nested_negatable(const std::vector<Tok> &toks, const Operand &o, int levels) {
+  if (o.kind == Operand::kCompare) return true;
+  if (o.kind != Operand::kLogical) return false;
+  const Operand l = operand_shape(toks, o.from, o.split), r = operand_shape(toks, o.split + 1, o.to);
+  return bare_not(l) || bare_not(r) ||
+         (levels > 0 && (nested_negatable(toks, l, levels - 1) || nested_negatable(toks, r, levels - 1)));
+}
+
+bool negatable(const std::vector<Tok> &toks, size_t from, size_t to) {
+  const Operand o = operand_shape(toks, from, to);
+  if (o.kind != Operand::kLogical) return false;
   /* SimplifyDeMorganRelaxed: any negated `&&` or `||`. */
-  if (top && option_bool("readability-simplify-boolean-expr", "SimplifyDeMorganRelaxed", false)) return true;
-  parts.emplace_back(begin, to);
-  for (const auto &p : parts) {
-    if (p.first >= p.second) return false;
-    if (toks[p.first].kind == EDG_TOK_EXCLAIM) return true;
-    if (toks[p.first].kind == EDG_TOK_LPAREN && find_matching(toks, p.first) == p.second - 1) {
-      if (negatable(toks, p.first + 1, p.second - 1, false)) return true;
-      continue;
-    }
-    int inner = 0;
-    bool less = false, greater = false;
-    for (size_t i = p.first; i < p.second; ++i) {
-      const int k = toks[i].kind;
-      if (k == EDG_TOK_LPAREN || k == EDG_TOK_LBRACKET || k == EDG_TOK_LBRACE) ++inner;
-      if (k == EDG_TOK_RPAREN || k == EDG_TOK_RBRACKET || k == EDG_TOK_RBRACE) --inner;
-      if (inner != 0) continue;
-      /* A comparison with a string literal is an overloaded operator, which does not count. */
-      if (i > p.first && i + 1 < p.second &&
-          (toks[i - 1].kind == EDG_TOK_STRING || toks[i + 1].kind == EDG_TOK_STRING)) {
-        continue;
-      }
-      if (k == EDG_TOK_EQ_EQ || k == EDG_TOK_EXCLAIM_EQ || k == EDG_TOK_LE || k == EDG_TOK_GE) return true;
-      less |= k == EDG_TOK_LT;
-      greater |= k == EDG_TOK_GT;
-    }
-    if (less != greater) return true; /* both: template arguments */
-  }
-  return false;
+  if (option_bool("readability-simplify-boolean-expr", "SimplifyDeMorganRelaxed", false)) return true;
+  const Operand l = operand_shape(toks, o.from, o.split), r = operand_shape(toks, o.split + 1, o.to);
+  return bare_not(l) || bare_not(r) || nested_negatable(toks, l, 1) || nested_negatable(toks, r, 1);
 }
 
 /* Loops and `!(x)` that come out of the file's own macros, reported where the
@@ -324,7 +402,7 @@ void macro_uses(const TokenPass &pass) {
       const int k = toks[j].kind;
       if (j == close || (depth == 0 && k == EDG_TOK_COMMA)) {
         if (param++ == m->second.negated) {
-          if (negatable(toks, from, j, true)) {
+          if (negatable(toks, from, j)) {
             pass.report(toks[i], "readability-simplify-boolean-expr",
                         "boolean expression can be simplified by DeMorgan's theorem");
           }
@@ -347,7 +425,7 @@ void de_morgan(const TokenPass &pass) {
   for (size_t i = 0; i + 1 < toks.size(); ++i) {
     if (toks[i].kind != EDG_TOK_EXCLAIM || toks[i + 1].kind != EDG_TOK_LPAREN) continue;
     const size_t end = find_matching(toks, i + 1);
-    if (end != std::string::npos && negatable(toks, i + 2, end, true)) {
+    if (end != std::string::npos && negatable(toks, i + 2, end)) {
       pass.report(toks[i], "readability-simplify-boolean-expr",
                   "boolean expression can be simplified by DeMorgan's theorem");
     }

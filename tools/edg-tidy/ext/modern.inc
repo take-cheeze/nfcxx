@@ -1717,16 +1717,44 @@ static void coroutine_block(a_statement_ptr body) {
   /* RAIITypesList: the types that persist across a suspension. */
   const std::vector<std::string> raii =
       tidy_option_items("misc-coroutine-hostile-raii", "RAIITypesList", "std::lock_guard;std::scoped_lock");
-  auto listed = [&](a_type_ptr t) {
-    t = bare(t);
-    if (!is_class(t)) return false;
-    std::string qualified = tidy_qualified_name(&t->source_corresp);
-    for (const std::string &p : raii) {
+  auto names = [](const std::vector<std::string> &list, const std::string &qualified) {
+    for (const std::string &p : list) {
       const std::string tail = p.compare(0, 2, "::") == 0 ? p : "::" + p;
       if (qualified.size() >= tail.size() &&
           qualified.compare(qualified.size() - tail.size(), tail.size(), tail) == 0) {
         return true;
       }
+    }
+    return false;
+  };
+  auto listed = [&](a_type_ptr t) {
+    t = bare(t);
+    return is_class(t) && names(raii, tidy_qualified_name(&t->source_corresp));
+  };
+  /* AllowedAwaitablesList and AllowedCallees: awaiting these is safe. */
+  const std::vector<std::string> awaitables =
+      tidy_option_items("misc-coroutine-hostile-raii", "AllowedAwaitablesList", "");
+  const std::vector<std::string> callees = tidy_option_items("misc-coroutine-hostile-raii", "AllowedCallees", "");
+  auto allowed = [&](an_expr_node_ptr e) {
+    an_expr_node_ptr o = e->variant.await_info.operand;
+    if (o == NULL) return false;
+    a_type_ptr t = o->type != NULL ? bare(o->type) : NULL;
+    if (t != NULL && is_class(t) && names(awaitables, tidy_qualified_name(&t->source_corresp))) return true;
+    /* The call, behind the temporaries and conversions around it. */
+    for (int depth = 0; depth < 8 && o != NULL; ++depth) {
+      if (o->kind == enk_temp_init && o->variant.init.dynamic_init != NULL &&
+          o->variant.init.dynamic_init->kind == dik_expression) {
+        o = o->variant.init.dynamic_init->variant.expression;
+        continue;
+      }
+      if (o->kind != enk_operation) return false;
+      const an_expr_operator_kind k = o->variant.operation.kind;
+      an_expr_node_ptr f = o->variant.operation.operands;
+      if ((k == eok_call || k == eok_dot_member_call || k == eok_points_to_member_call) && f != NULL &&
+          f->kind == enk_routine) {
+        return names(callees, tidy_qualified_name(&f->variant.routine.ptr->source_corresp));
+      }
+      o = f;
     }
     return false;
   };
@@ -1738,7 +1766,10 @@ static void coroutine_block(a_statement_ptr body) {
         Visit v;
         v.into_lambdas = false;
         v.expr = [&](an_expr_node_ptr e) {
-          if ((e->kind == enk_await || e->kind == enk_yield) && !e->compiler_generated) found = true;
+          if ((e->kind == enk_await || e->kind == enk_yield) && !e->compiler_generated &&
+              !(e->kind == enk_await && allowed(e))) {
+            found = true;
+          }
         };
         walk_stmt(in, v);
       }
@@ -2352,9 +2383,12 @@ static int count_uses(a_statement_ptr s, a_variable_ptr var) {
   return n;
 }
 
-static void binding_report(a_source_position *pos) {
-  tidy_report(pos, "modernize-use-structured-binding", "use a structured binding to decompose a pair");
+/* The hint is the declaration the fix writes, by transfer(). */
+static void binding_report(a_source_position *pos, const char *how) {
+  tidy_report(pos, "modernize-use-structured-binding", "use a structured binding to decompose a pair", how);
 }
+
+static const char *const binding_hints[] = {"auto", "const auto", "auto&", "const auto&"};
 
 static void structured_binding(a_statement_ptr block) {
   if (!cpp17_mode) return;
@@ -2388,7 +2422,7 @@ static void structured_binding(a_statement_ptr block) {
     }
     const size_t ls = t.rfind('\n', p);
     push_sem_diag(EDG_SEM_PLAIN, "modernize-use-structured-binding", line, 1,
-                  "use a structured binding to decompose a pair", NULL);
+                  "use a structured binding to decompose a pair", binding_hints[c1]);
     g_diags[g_diag_count - 1].col = (uint32_t)(p - (ls == std::string::npos ? 0 : ls + 1) + 1);
     return;
   }
@@ -2419,7 +2453,8 @@ static void structured_binding(a_statement_ptr block) {
       if (c1 < 0 || c1 != c2 || c != c1 || count_uses(block, pair) != 2) continue;
       a_decl_position_supplement_ptr d = pair->source_corresp.decl_pos_info;
       binding_report(d != NULL && d->specifiers_range.start.seq != 0 ? &d->specifiers_range.start
-                                                                     : &pair->source_corresp.decl_position);
+                                                                     : &pair->source_corresp.decl_position,
+                     binding_hints[c1]);
       continue;
     }
     /* X x; Y y; std::tie(x, y) = pair; */
@@ -2456,7 +2491,7 @@ static void structured_binding(a_statement_ptr block) {
     }
     if (before.size() != 2) continue;
     if (variable_of(tie.args[0]) != before[0] || variable_of(tie.args[1]) != before[1]) continue;
-    binding_report(&e->expr_range.start);
+    binding_report(&e->expr_range.start, "tie");
   }
 }
 

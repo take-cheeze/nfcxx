@@ -747,6 +747,11 @@ const std::string *find_option(const std::string &check, const std::string &name
       if (const std::string *v = look(ci.name)) return v;
     }
   }
+  /* clang-tidy also reads this one without a check's name. */
+  if (name == "IncludeStyle") {
+    const auto it = g_options.find(name);
+    if (it != g_options.end()) return &it->second;
+  }
   return nullptr;
 }
 
@@ -870,6 +875,32 @@ std::vector<KnownOption> with_naming_options(std::vector<KnownOption> options) {
 
 const std::vector<KnownOption> &known_options() {
   static const std::vector<KnownOption> kOptions = with_naming_options({
+      {"bugprone-raw-memory-call-on-non-trivial-type", "MemCmpNames", ""},
+      {"misc-coroutine-hostile-raii", "AllowedAwaitablesList", ""},
+      {"misc-coroutine-hostile-raii", "AllowedCallees", ""},
+      {"performance-unnecessary-value-param", "IncludeStyle", "llvm"},
+      {"modernize-pass-by-value", "IncludeStyle", "llvm"},
+      {"cppcoreguidelines-init-variables", "IncludeStyle", "llvm"},
+      {"modernize-min-max-use-initializer-list", "IncludeStyle", "llvm"},
+      {"modernize-make-unique", "IncludeStyle", "llvm"},
+      {"modernize-make-shared", "IncludeStyle", "llvm"},
+      {"boost-use-ranges", "IncludeStyle", "llvm"},
+      {"readability-use-std-min-max", "IncludeStyle", "llvm"},
+      {"readability-function-size", "IgnoreMacros", "true"},
+      {"bugprone-suspicious-enum-usage", "StrictMode", "false"},
+      {"modernize-use-override", "IgnoreTemplateInstantiations", "false"},
+      {"cppcoreguidelines-pro-bounds-avoid-unchecked-container-access", "ExcludeClasses", "::std::map;::std::unordered_map;::std::flat_map"},
+      {"cppcoreguidelines-pro-bounds-avoid-unchecked-container-access", "FixMode", "none"},
+      {"cppcoreguidelines-pro-bounds-avoid-unchecked-container-access", "FixFunction", "gsl::at"},
+      {"cppcoreguidelines-pro-bounds-avoid-unchecked-container-access", "FixFunctionEmptyArgs", "gsl::at"},
+      {"modernize-use-designated-initializers", "RestrictToPODTypes", "false"},
+      {"modernize-use-designated-initializers", "StrictCppStandardCompliance", "true"},
+      {"portability-simd-intrinsics", "Suggest", "false"},
+      {"portability-simd-intrinsics", "Std", ""},
+      {"modernize-deprecated-headers", "CheckHeaderFile", "false"},
+      {"bugprone-raw-memory-call-on-non-trivial-type", "MemCpyNames", ""},
+      {"bugprone-raw-memory-call-on-non-trivial-type", "MemSetNames", ""},
+      {"bugprone-narrowing-conversions", "WarnWithinTemplateInstantiation", "false"},
       {"altera-struct-pack-align", "MaxConfiguredAlignment", "128"},
       {"android-comparison-in-temp-failure-retry", "RetryMacros", "TEMP_FAILURE_RETRY"},
       {"bugprone-dangling-handle", "HandleClasses", "std::basic_string_view;std::experimental::basic_string_view;std::span"},

@@ -1,0 +1,6 @@
+(ir-module "semantic" (layout (pointer 8) (int 4)))
+(borrow-layout (struct "Bits") 16 8 (field "p" 0 (ptr int)) (field "n" 8 unsigned_int) (field "cap" 12 (bits 0 31)) (field "inside" 15 (bits 7 1)))
+(function "test" (ret int) (params)
+(slot "s" (struct "Bits") 16 8)
+(decl $"s" val) (store (ptr int) $"s" (null (ptr int))) (store unsigned_int (offset $"s" 8) (const unsigned_int 0)) (let %1 (ptr unsigned_int) (offset $"s" 12)) (bfstore unsigned_int 4 %1 0 31 (const unsigned_int 5)) (bfstore unsigned_int 4 %1 31 1 (const unsigned_int 1)) (let %2 unsigned_int (bfload unsigned_int 4 %1 0 31)) (let %3 unsigned_int (bfload unsigned_int 4 %1 31 1)) (bfstore unsigned_int 4 %1 0 31 %2) (let %0 (ptr (struct "Bits")) (borrow (ptr (struct "Bits")) "p" shared $"s")) (loan-end "p") (let %4 unsigned_int (load unsigned_int %1)) (return (const int 0))
+)
