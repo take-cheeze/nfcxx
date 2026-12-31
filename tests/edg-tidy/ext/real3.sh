@@ -71,3 +71,13 @@ assert_eq "sign comparison: both sides converted or read" \
   "$("$BIN" --semantic --checks='-*,modernize-use-integer-sign-comparison' "$TMP/real3_sign.cc" -- -std=c++20 2>/dev/null |
      sed -n 's/^[^:]*:\([0-9]*:[0-9]*\): warning: .*/\1/p' | tr '\n' ' ')" "2:30 3:30 6:47 7:52 "
 assert_eq "sign comparison: nothing before C++20" "$(real3_run modernize-use-integer-sign-comparison real3_sign.cc)" ""
+
+cat > "$TMP/real3_bool.cc" <<'SRC'
+template <int O> void t2(int a, int *p) { if (p) {} if (a) {} bool z = a; }
+void u() { t2<1>(2, nullptr); }
+template <class T> struct W { void f(int *p, int a) { if (p) {} if (a) {} } };
+struct S { template <class T> void g(int *p) { if (p) {} } };
+void t4(int *p) { if (p) {} }
+SRC
+assert_eq "implicit bool: not in a function template" "$(real3_run readability-implicit-bool-conversion real3_bool.cc)" \
+  "3:59 3:69 5:23 "

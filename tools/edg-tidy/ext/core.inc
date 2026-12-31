@@ -720,6 +720,10 @@ static void core_implicit_bool(an_expr_node_ptr e) {
   /* Each instantiation of a template is left alone. */
   if (g_curr_routine != NULL && g_curr_routine->is_template_function &&
       !g_curr_routine->is_specialized && !g_curr_routine->is_prototype_instantiation) return;
+  /* Nor in a function template itself, where a class template's members are
+     looked at. */
+  if (g_curr_routine != NULL && g_curr_routine->is_prototype_instantiation &&
+      g_curr_routine->template_arg_list != NULL) return;
   /* Nor does clang-tidy look inside a lambda. */
   if (g_curr_routine != NULL && g_curr_routine->source_corresp.is_class_member) {
     a_class_type_supplement_ptr owner = class_type_supp(parent_class_of(g_curr_routine));
