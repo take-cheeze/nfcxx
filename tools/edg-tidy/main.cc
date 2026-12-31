@@ -991,7 +991,16 @@ void run_semantic_checks(const SourceBuffer &buf, bool is_cpp, bool is_cuda, con
   res.compile_error = in.num() == 0;
   if (res.compile_error) res.failed = true;
   for (size_t n = in.num(), i = 0; i < n; ++i) failed("crashed", in.str());
-  for (size_t n = in.num(), i = 0; i < n; ++i) diags.push_back(get_diag(in));
+  for (size_t n = in.num(), i = 0; i < n; ++i) {
+    Diagnostic d = get_diag(in);
+    if (d.check == "@macro") {
+      unsigned end_line = 0, end_col = 0;
+      sscanf(d.message.c_str(), "%u %u", &end_line, &end_col);
+      note_macro_range(d.file, d.line, d.col, end_line, end_col);
+    } else {
+      diags.push_back(std::move(d));
+    }
+  }
 }
 
 /* The checks again over the file's macros expanded, for the checks told

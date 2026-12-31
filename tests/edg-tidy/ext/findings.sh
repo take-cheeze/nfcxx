@@ -1,0 +1,23 @@
+# Differences from clang-tidy found on this repository's own sources.
+
+findings_run() {
+  "$BIN" --semantic --checks="-*,$1" "$TMP/$2" -- -std=c++17 2>/dev/null |
+    sed -n 's/^[^:]*:\([0-9]*:[0-9]*\): warning: .*/\1/p' | sort -t: -k1,1n -k2,2n | tr '\n' ' '
+}
+
+printf '#define TD typedef int two\n#define ST(n) struct n { ~n() {} }\n#define VOIDRET return f()\n' > "$TMP/findings_m.h"
+printf '#include "findings_m.h"\nTD;\nST(S);\nvoid f();\nvoid g() { VOIDRET; }\ntypedef int three;\n' > "$TMP/findings_m.cc"
+assert_eq "IgnoreMacros: a macro of a header" \
+  "$(findings_run modernize-use-using,modernize-use-equals-default,readability-avoid-return-with-void-value findings_m.cc)" "6:1 "
+
+cat > "$TMP/findings_init.cc" <<'SRC'
+extern int ext_a;
+extern "C" {
+int in_block = ext_a;
+}
+extern "C" int single = ext_a;
+namespace m { extern "C" { int nested = ext_a; } }
+int plain = ext_a;
+SRC
+assert_eq "interfaces-global-init: not in a linkage specification" \
+  "$(findings_run cppcoreguidelines-interfaces-global-init findings_init.cc)" "7:5 "
