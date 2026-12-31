@@ -58598,19 +58598,18 @@ int mrbbc_worker_join(MrbbcWorker *w, MV *ret, MrbbcCallError *error) {
  * constants, must be shareable, and it must not assign those variables; neither is checked. What it may not do raises: define
  * a class, a method or a constant, set a global variable. Until every one's value is taken the starting thread is held to the
  * same, and runs no collection. Without worker threads in the build, ThreadRactor.new raises NotImplementedError. */
+#if WORKERS_ON
 static const char ractor_domain;
 typedef struct RactorRec {
   MV blk;
-#if WORKERS_ON
   MrbbcWorker *w;
-#endif
   int done, failed;
   char kind[MRBBC_ERROR_KIND_BYTES], message[MRBBC_ERROR_MESSAGE_BYTES];
 } RactorRec;
-#if WORKERS_ON
 static void ractor_release(void *data) { free(data); }
 #endif
 
+#if WORKERS_ON || !MRBBC_SMALL_SYMBOLS
 #define RACTOR_DEPTH 10000
 /* v, and every object it refers to, is frozen and ready to be read by several threads: a Hash has its index, an Array its
  * Floats as objects, a String its count of ASCII bytes. make 0 only asks. */
@@ -58673,22 +58672,36 @@ static int ractor_share(const MV *v, int make, int depth) {
       return 0;
   }
 }
+#endif
 
 static void ractor_class_check(const MV *recv, const char *name) {
   if (tag_of(recv) != MRBBC_CLS || cls_of(recv) != builtin_cls(BC_RACTOR)) no_method(name, recv);
 }
 void mrbbc_ractor_make_shareable(MV *dst, const MV *recv, const MV *v) {
+#if WORKERS_ON || !MRBBC_SMALL_SYMBOLS
   MV kept = *v;
   ractor_class_check(recv, "make_shareable");
   (void)ractor_share(&kept, 1, 0);
   rc_fput(dst, kept);
+#else
+  (void)dst; (void)v;
+  ractor_class_check(recv, "make_shareable");
+  mrbbc_raise("NotImplementedError", "ThreadRactor needs a runtime with worker threads (MRBBC_THREADS=1, the 8-byte layout)");
+#endif
 }
 void mrbbc_ractor_shareable(MV *dst, const MV *recv, const MV *v) {
+#if WORKERS_ON || !MRBBC_SMALL_SYMBOLS
   MV kept = *v;
   ractor_class_check(recv, "shareable?");
   rc_fput(dst, bool_value(ractor_share(&kept, 0, 0)));
+#else
+  (void)dst; (void)v;
+  ractor_class_check(recv, "shareable?");
+  mrbbc_raise("NotImplementedError", "ThreadRactor needs a runtime with worker threads (MRBBC_THREADS=1, the 8-byte layout)");
+#endif
 }
 
+#if WORKERS_ON
 static RactorRec *ractor_of(const MV *v) {
   if (tag_of(v) == MRBBC_OBJ && obj_of(v)->cls == builtin_cls(BC_RACTOR)) {
     MV rec;
@@ -58698,7 +58711,6 @@ static RactorRec *ractor_of(const MV *v) {
   return NULL;
 }
 
-#if WORKERS_ON
 /* the worker: the block's value (as a fiber's body takes it) */
 static void ractor_run(MV *ret, void *data) {
   RactorRec *rec = data;
@@ -58749,21 +58761,35 @@ static void ractor_new(MV *dst, const MV *blk) {
 #endif
 }
 
+#if WORKERS_ON
 static void ractor_take(MV *dst, const MV *r, RactorRec *rec);
+#endif
 /* ThreadRactor.value_of(r) */
 void mrbbc_ractor_value_of(MV *dst, const MV *recv, const MV *r) {
+#if WORKERS_ON
   RactorRec *rec;
   ractor_class_check(recv, "value_of");
   rec = ractor_of(r);
   if (rec == NULL) mrbbc_raise("TypeError", "not a ThreadRactor");
   ractor_take(dst, r, rec);
+#else
+  (void)dst; (void)r;
+  ractor_class_check(recv, "value_of");
+  mrbbc_raise("TypeError", "not a ThreadRactor");
+#endif
 }
 /* r.value, where the program has no `value` of its own (mrb_lower_send.hpp) */
 void mrbbc_ractor_value(MV *dst, const MV *recv) {
+#if WORKERS_ON
   RactorRec *rec = ractor_of(recv);
   if (rec == NULL) no_method("value", recv);
   ractor_take(dst, recv, rec);
+#else
+  (void)dst;
+  no_method("value", recv);
+#endif
 }
+#if WORKERS_ON
 static void ractor_take(MV *dst, const MV *r, RactorRec *rec) {
   MV roots[3];
   MrbbcGCFrameFull frame;
@@ -58771,7 +58797,6 @@ static void ractor_take(MV *dst, const MV *r, RactorRec *rec) {
   mrbbc_gc_enter((MrbbcGCFrame *)&frame, roots, 3);
   mrbbc_error_roots((MrbbcGCFrame *)&frame, &error, &error);
   rc_fput(&roots[0], *r);
-#if WORKERS_ON
   if (!rec->done) {
     MrbbcWorker *w = rec->w;
     rec->w = NULL;
@@ -58785,7 +58810,6 @@ static void ractor_take(MV *dst, const MV *r, RactorRec *rec) {
       mrbbc_setiv(&roots[0], "value", &roots[1]);
     }
   }
-#endif
   if (rec->failed) {
     memcpy(error.kind, rec->kind, sizeof error.kind);
     memcpy(error.message, rec->message, sizeof error.message);
@@ -58796,3 +58820,4 @@ static void ractor_take(MV *dst, const MV *r, RactorRec *rec) {
   rc_fput(dst, roots[1]);
   mrbbc_gc_leave((MrbbcGCFrame *)&frame);
 }
+#endif
