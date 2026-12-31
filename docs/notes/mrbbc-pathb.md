@@ -3349,6 +3349,26 @@ before. A method defined at run time has no '1', and a redefinition replaces the
 In the pinned Discourse world a round of 32 pages made about 51,000 closures and 60,000 heap frames before the rule and
 33,000 and 45,000 with it (44 MB allocated in place of 48.5 MB).
 
+#### Records in block bodies and beside rescue (BLK_REC_WIDE)
+
+Two kinds of site made no record. A body with a catch table had none because the code of a protected region is a function
+of its own (`mrb_m<n>_r...`), which had no slot for the record, and because the block register, which is in the body's
+frame and a root, would still name that slot after the region's function returned or a raise left it by `longjmp`. Now a
+region's function declares the slots its code asked for, and after every `mrbbc_protect` call of such a body the block
+registers of its sites are made nil when they hold a record (`pblk_region_drop`, `mrbbc_blk_rec_drop`). That is before
+anything can allocate: `protect_run` allocates nothing after the jump lands. No record of the body is live at a protect
+call, since a site's BLOCK is the instruction before its call and a region's edge at either makes it no site
+(`landing_pcs`), and no register of a body with sites holds another function's record (a body that is handed a record as
+its block has no block literal, `pblk_body`).
+
+A block body had no sites because a second entry calls its block with the caller's frame as frame, home and disp, which is
+a block of depth 1 only. A site in a block body is therefore a compact send's site only (BLK_REC_DYN, no methods of its
+own), and its record is filled as `mrbbc_block_nested` fills a closure: the creator's frame and disp, and, when the block's
+own frame is on the heap, the owners `mrbbc_clo_own_nested` gives (`mrbbc_block_rec_nested`; the record's slot has room
+for the disp of `--max-depth`). A promotion copies all of it (`clo_copy`). The bodies of `define_method` are left out.
+
+`--no-blk-rec-wide` turns both off, and so does `--module`.
+
 #### Floats across calls
 
 Which layouts box a Float: layout 16 never does (the tag byte says Float and the int64 holds the double's bits, so a Float

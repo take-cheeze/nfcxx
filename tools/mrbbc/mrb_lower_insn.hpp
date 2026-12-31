@@ -5758,6 +5758,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     oc.line("(let " + pd + " (ptr unsigned_char) (offset $\"rdata\" 0))");
     oc.line("(let " + pe + " (ptr unsigned_char) (offset $\"rerr\" 0))");
     oc.line("(let " + ps + " int (call int &\"mrbbc_protect\" &\"" + r.fn + "\" " + pd + " " + pe + "))");
+    pblk_region_drop(oc);  // (a record of the region's function is gone)
     // mrbbc_protect returns 1 when the region completed and 0 when it raised (its error is in rerr)
     oc.line("(let " + okf + " bool (eq int " + ps + " (const int 1)))");
     oc.line("(if " + okf + " (then (goto " + r.dispatch + ")))");
@@ -5838,6 +5839,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     pc.line("(let " + eword + " (ptr unsigned_char) (offset $\"" + r.rec + "\" " + std::to_string(errw) + "))");
     pc.line("(store (ptr unsigned_char) " + eword + " " + pe + ")");
     pc.line("(let " + ps + " int (call int &\"mrbbc_protect\" &\"" + r.fn + "\" " + pd + " " + pe + "))");
+    pblk_region_drop(pc);
     pc.line("(let " + okf + " bool (eq int " + ps + " (const int 1)))");
     pc.line("(if " + okf + " (then (goto " + r.dispatch + ")))");
     if (r.ens) {
@@ -7673,6 +7675,8 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     rfn << "(function \"" << r->fn << "\" (ret void) (params (param " << kData << " \"data\" (ptr unsigned_char)))\n";
     rfn << "  (slot \"frame\" (struct \"MV\") " << kV() * std::max<std::size_t>(region_values, 1) << " " << kAlign() << ")\n";
     rfn << "  (slot \"gcf\" (struct \"MV\") @@GCF@@ " << g_pointer_bytes << ")\n";
+    // (a site's record in this region's code, pblk_block)
+    for (const auto &rs : rc.raw_slots) rfn << "  (slot \"" << rs.first << "\" (struct \"MV\") " << rs.second << " 8)\n";
     if (nest || mixed) {
       for (const Region *ch : regions) {
         if (ch->parent == r && !ch->rec.empty()) rfn << "  (slot \"" << ch->rec << "\" (struct \"MV\") " << (carriers.count(ch) != 0 ? carrier_size : rec_size) << " 8)\n";

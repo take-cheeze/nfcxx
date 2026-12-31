@@ -520,6 +520,9 @@ void *mrbbc_frame_alloc(long n);
  * frame that no closure took goes to the next heap frame of its size. */
 void mrbbc_frame_done(MrbbcGCFrame *f);
 void mrbbc_blk_promote_iter(MV *blk, const MV *recv, int method);
+void mrbbc_block_rec_nested(MV *dst, void *rec, long id, const MV *self, MV *frame, MV *home, MV *outer, const MV *pdisp,
+                            long nd, int own);
+void mrbbc_blk_rec_drop(MV *reg);
 void mrbbc_clo_own(const MV *blk, void *frame_o, void *home_o, void *const *disp_o, long nd);
 void mrbbc_lambda(MV *dst, void *clo, long id, const MV *self, long min, long max);
 void mrbbc_call_block(MV *ret, const MV *blk, MV *argv, long argc);

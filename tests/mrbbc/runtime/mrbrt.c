@@ -10741,6 +10741,49 @@ void mrbbc_block_rec(MV *dst, void *rec, long id, const MV *self, MV *frame, MV 
   set_obj(dst, MRBBC_BLK, c);
 }
 
+/* BLK_REC_WIDE: the record of a block made by a block (mrbbc_block_nested's closure as a record): outer is the creator's %3
+ * and pdisp its disp of nd entries. With own (the creator's frame is on the heap) the owners are those mrbbc_clo_own_nested
+ * gives a closure, not stored through own_store, as mrbbc_block_rec's: a promotion's copy keeps them (clo_copy). */
+void mrbbc_block_rec_nested(MV *dst, void *rec, long id, const MV *self, MV *frame, MV *home, MV *outer, const MV *pdisp,
+                            long nd, int own) {
+  GCHdr *h = rec;
+  Clo *c = (Clo *)(h + 1);
+  long k;
+  if (nd < 0 || nd + 1 > MRBBC_MAX_DEPTH) mrbbc_raise("NotImplementedError", "a block nested too deep is not lowered yet");
+  memset(h, 0, sizeof(GCHdr) + CLO_HEAD + 2 * (size_t)(nd + 1) * sizeof(void *));
+  h->kind = GC_CLO;
+  h->marked = 1;
+#if RC_ZCT_ON
+  h->stack = 1;
+#endif
+  HDR_SIZE_SET(h, CLO_HEAD + 2 * (size_t)(nd + 1) * sizeof(void *));
+  c->id = id;
+  c->nd = (int)(nd + 1);
+  c->self = *self;
+  c->frame = frame;
+  c->home = home;
+  c->stack = 1;
+  clo_disp(c)[0] = outer;
+  for (k = 0; k < nd; k++) clo_disp(c)[k + 1] = ((MV *const *)pdisp)[k];
+  if (own) {
+    MrbbcGCFrame *f = own_record(frame);
+    if (f != NULL && GCF_TAIL(f)->clo != NULL) {
+      const Clo *run = (const Clo *)GCF_TAIL(f)->clo;
+      c->frame_o = GCF_TAIL(f)->own;
+      c->home_o = run->home_o;
+      clo_disp_o(c)[0] = run->frame_o;
+      for (k = 0; k < nd && k < run->nd && k + 1 < c->nd; k++) clo_disp_o(c)[k + 1] = clo_disp_o(run)[k];
+    }
+  }
+  set_obj(dst, MRBBC_BLK, c);
+}
+
+/* BLK_REC_WIDE: after a protect call, a register that held a site's record is made nil: the record may have been a slot of
+ * the region's function, whose C frame is gone, and the register is a root. (No count: a record is not counted.) */
+void mrbbc_blk_rec_drop(MV *reg) {
+  if (tag_of(reg) == MRBBC_BLK && clo_of(reg)->stack) *reg = nil_value();
+}
+
 /* A record (mrbbc_block_rec) about to be passed to a call that may keep it: the closure moves to the heap, as mrbbc_block and
  * mrbbc_clo_own_top make it at the BLOCK (with the owner of the caller's heap frame the record took). Any other value is
  * left. */

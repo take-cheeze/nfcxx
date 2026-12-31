@@ -1223,6 +1223,21 @@ for form in "--compact --sym-names:0:1" "--compact --sym-names --no-blk-rec-dyn:
   [ "$table" = "${rest#*:}" ] || { echo "FAIL dynamic block records ($flags): $table tables of the methods that only yield with one such method, ${rest#*:} expected"; fail=1; }
 done
 
+# BLK_REC_WIDE: a site inside a block body makes a nested record, and a site in a body with a rescue makes its record in the
+# region's function, with the block register made nil after the protect call (blk_rec_wide_rounds.rb runs such sites
+# against callees that keep the block). Not with --no-blk-rec-wide, in module mode, or (the nested record) without
+# compact sends.
+printf 'class K\n  def run(x) = yield(x)\nend\ndef inner(o, n)\n  [n].each do |i|\n    a = i\n    o.run(n) { |x| x + a }\n  end\nend\ndef guarded(o, n)\n  a = n\n  begin\n    o.run(n) { |x| x + a }\n  rescue IOError\n    0\n  end\nend\ninner(K.new, 2).size + guarded(K.new, 1)\n' > "$work/brwide.rb"
+for form in "--compact --sym-names:1:1:1" "--compact --sym-names --no-blk-rec-wide:0:0:0" "--compact --sym-names --module:0:0:0" ":0:1:1"; do
+  flags=${form%%:*}; rest=${form#*:}
+  # shellcheck disable=SC2086
+  ir=$(aryinc_ir brwide $flags)
+  nested=$(printf '%s\n' "$ir" | grep -c 'mrbbc_block_rec_nested')
+  recs=$(printf '%s\n' "$ir" | grep -c '"mrbbc_block_rec"')
+  drops=$(printf '%s\n' "$ir" | grep -c 'mrbbc_blk_rec_drop')
+  [ "$nested:$recs:$drops" = "$rest" ] || { echo "FAIL wide block records ($flags): $nested nested records, $recs records in a body with a rescue and $drops registers dropped after a protect call (as nested:records:drops), $rest expected"; fail=1; }
+done
+
 # CHR_SET: include? of a constant that is always one frozen literal is a bit test. Not for a literal that is not frozen, a
 # constant with two values or one set on one side of a jump, a program with a const_set, a core include? of the program's, or
 # with --module (chr_set*.rb run such programs). The byte of s[i] is read with no call.

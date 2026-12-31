@@ -8996,8 +8996,15 @@ const PblkBody &pblk_body(Shared &sh, const mrb::Irep &body) {
 // arguments and no keywords, right after the BLOCK that writes its block register (a temporary), that no jump lands on,
 // whose block the second entry can call as mrbbc_yield would (iter_block_ok: depth 1, no closure of its own, no &b), and
 // whose name has a method that pblk_body accepts. Each such method's second entry calls the site's block directly.
-void pblk_sites(Shared &sh, const mrb::Irep &irep) {
-  if (!irep.catches.empty()) return;
+// BLK_REC_WIDE adds two kinds of site. In a body with a catch table the record is a slot of the function the site's code is
+// in, which may be a region's: the block register is made nil after every protect call of the body (pblk_region_drop), since
+// the region's C frame is gone then and the register is still a root. In a block body (nested) the record is filled as
+// mrbbc_block_nested fills a closure (mrbbc_block_rec_nested); a second entry calls a block as a method's own (pblk_direct),
+// so such a site has no methods of its own and is a compact send's (BLK_REC_DYN) or none.
+void pblk_sites(Shared &sh, const mrb::Irep &irep, bool nested = false) {
+  const bool wide = g_blk_rec_wide && !g_module_mode;
+  if (!irep.catches.empty() && !wide) return;
+  if (nested && !(wide && g_blk_rec_dyn && compact_sends())) return;
   const std::vector<mrb::Insn> &insns = decode_lowered(irep);
   const std::set<std::size_t> landing = landing_pcs(irep, insns);
   std::map<std::size_t, PblkSite> out;
@@ -9022,6 +9029,7 @@ void pblk_sites(Shared &sh, const mrb::Irep &irep) {
     }
     // BLK_REC_DYN: with none, the site still makes a record when its call may be a compact send, whose runtime call keeps
     // the record for a callee of mrbbc_yield_only and moves it to the heap for any other (pblk_fallback, yield_only_data)
+    if (nested) s.ids.clear();
     if (s.ids.empty() && !(g_blk_rec_dyn && compact_sends())) continue;
     s.block_pc = prev.pc;
     s.call_pc = in.pc;
@@ -9043,6 +9051,20 @@ void pblk_prepare(Shared &sh, const mrb::Irep &root) {
     if (sh.methods[m] != nullptr && sh.pruned.count(sh.methods[m]) == 0 && static_cast<int>(m) != sh.dm_id)
       pblk_sites(sh, *sh.methods[m]);
   }
+  for (const mrb::Irep *b : sh.blocks) {
+    if (b != nullptr && sh.pruned.count(b) == 0 && sh.dm_bodies.count(b) == 0) pblk_sites(sh, *b, true);
+  }
+}
+
+// After a protect call of the function being lowered (BLK_REC_WIDE): the block registers of the body's sites are made nil
+// when they hold a record, which may be a slot of the region function that has just returned or was left by a raise. No
+// record of the body is live here: a site's BLOCK is the instruction before its call, and neither is a region's edge.
+void pblk_region_drop(Ctx &c) {
+  const auto it = c.sh.pb.sites.find(&c.irep);
+  if (it == c.sh.pb.sites.end()) return;
+  std::set<unsigned> regs;
+  for (const auto &e : it->second) regs.insert(e.second.reg);
+  for (unsigned r : regs) c.line("(eval (call void &\"mrbbc_blk_rec_drop\" " + c.reg(r) + "))");
 }
 
 // The instruction at pc of the function being lowered: its site, which the call's emit_method_branches takes.
@@ -9073,6 +9095,14 @@ bool pblk_block(Ctx &c, std::size_t pc, unsigned dst) {
     const std::string rec = "pbrec";
     if (std::find_if(c.raw_slots.begin(), c.raw_slots.end(), [&](const auto &r) { return r.first == rec; }) == c.raw_slots.end())
       c.raw_slots.emplace_back(rec, blk_rec_bytes());
+    if (c.kind == Kind::Block) {
+      // a block's site: the record's level 1 is this block's creator (%3) and its disp that and this block's (%5), as
+      // mrbbc_block_nested's closure; its owners are the running closure's when this frame is on the heap
+      c.line("(eval (call void &\"mrbbc_block_rec_nested\" " + c.reg(dst) + " $\"" + rec + "\" (const long " + num(s.bid) + ") " +
+             c.reg(0) + " $\"frame\" %4 %3 %5 (const long " + num(c.sh.depth.at(&c.irep) - 1) + ") (const int " +
+             (c.owns ? "1" : "0") + ")))");
+      return true;
+    }
     c.line("(eval (call void &\"mrbbc_block_rec\" " + c.reg(dst) + " $\"" + rec + "\" (const long " + num(s.bid) + ") " +
            c.reg(0) + " $\"frame\" $\"frame\"))");
     return true;

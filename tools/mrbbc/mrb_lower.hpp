@@ -231,6 +231,9 @@ struct LowerOptions {
   // --no-blk-rec-dyn: BLK_REC_DYN off; a literal block given to a compact send whose name has no method that the lowering
   // proved to only yield is a closure of the heap at once, not a record the runtime's send may keep on the stack
   bool no_blk_rec_dyn = false;
+  // --no-blk-rec-wide: BLK_REC_WIDE off; a literal block is a record only at a site of a method's or the main program's
+  // body without a catch table, not in a block body or a body with rescue or ensure
+  bool no_blk_rec_wide = false;
   // --thread-state: the runtime's state of one thread of execution is thread-local (a runtime built with MRBBC_THREADS=1): the
   // lowered code declares the names it reaches so (the frame chain, the alias owner, the pending exit, the Float return's
   // request), and keeps reaching them by name. The epochs stay the process's.
