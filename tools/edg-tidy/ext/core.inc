@@ -1092,7 +1092,7 @@ static void core_implicit_ctor(a_type_ptr t) {
       if (!r->is_defaulted || params != NULL) return;
       /* `T() = default;` is a definition, unless it is trivial: then each
          object is judged where it is declared. */
-      if (symbol_for(t) != NULL && has_trivial_default_constructor(symbol_supplement_for_class(t))) return;
+      if (tidy_trivially_constructed(t)) return;
       always = TRUE;
     }
     if (r->defined && skip_typerefs(r->type)->variant.routine.extra_info->param_type_list == NULL) used = TRUE;

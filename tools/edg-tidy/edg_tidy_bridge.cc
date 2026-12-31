@@ -2083,6 +2083,13 @@ static a_boolean tidy_same_value(a_dynamic_init_ptr a, a_dynamic_init_ptr b) {
   return value(a) != NULL && value(b) != NULL && compare_constants(value(a), value(b), 0);
 }
 
+static a_boolean tidy_trivially_constructed(a_type_ptr t) {
+  a_symbol_ptr sym = symbol_for(t);
+  if (sym == NULL || (sym->kind != sk_class_or_struct_tag && sym->kind != sk_union_tag)) return FALSE;
+  a_class_symbol_supplement_ptr cssp = class_symbol_supp(sym);
+  return cssp != NULL && has_trivial_default_constructor(cssp);
+}
+
 /* Whether a default-initialized object of type `t` is left with an
    indeterminate value: a number, a pointer, or a class with a trivial default
    constructor that holds one. */
@@ -2090,10 +2097,7 @@ static a_boolean tidy_needs_init(a_type_ptr t, int depth = 0) {
   t = skip_typerefs(t);
   if (t->kind == tk_integer || t->kind == tk_float) return TRUE;
   if (t->kind == tk_pointer) return !t->variant.pointer.is_reference;
-  if ((t->kind != tk_class && t->kind != tk_struct) || depth > 8 || symbol_for(t) == NULL) {
-    return FALSE;
-  }
-  if (!has_trivial_default_constructor(symbol_supplement_for_class(t))) return FALSE;
+  if ((t->kind != tk_class && t->kind != tk_struct) || depth > 8 || !tidy_trivially_constructed(t)) return FALSE;
   for (a_field_ptr f = t->variant.class_struct_union.field_list; f != NULL; f = f->next) {
     a_type_ptr ft = skip_typerefs(f->type);
     while (ft->kind == tk_array) ft = skip_typerefs(ft->variant.array.element_type);
@@ -4031,7 +4035,9 @@ static void tidy_check_local_var_list(const std::vector<a_variable_ptr> &locals)
 
     /* cppcoreguidelines-pro-type-member-init: a record left uninitialized */
     if (lv->init_kind == initk_none && (lvt->kind == tk_class || lvt->kind == tk_struct)) {
-      if (tidy_needs_init(lvt)) {
+      /* clang-tidy passes over `typedef struct { ... } T;`. */
+      if (tidy_needs_init(lvt) &&
+          !(lvt->source_corresp.name != NULL && symbol_for(lvt) != NULL && is_unnamed_tag_symbol(symbol_for(lvt)))) {
         char msg[256];
         snprintf(msg, sizeof(msg), "uninitialized record type: '%s'", lvname ? lvname : "?");
         push_sem_diag(EDG_SEM_PLAIN, "cppcoreguidelines-pro-type-member-init",
