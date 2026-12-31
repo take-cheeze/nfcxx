@@ -1,0 +1,5 @@
+(ir-module "semantic" (layout (pointer 8) (int 4)))
+(borrow-layout (struct "Few") 4 4 (field "a" 0 (bits 8 3)))
+(function "test" (ret int) (params)
+(return (const int 0))
+)

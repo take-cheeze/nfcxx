@@ -129,6 +129,23 @@ for emitter in scripts/pathb-borrowck.rb scripts/pathb-qbe-emit.rb tests/mruby/o
   echo "ok   $emitter parses held and open contracts"
   pass=$((pass + 1))
 done
+# A base whose tail padding a later field reuses, (field "<base0>" OFF (struct "B") DATA) (docs/notes/pathb-borrowck.md, "Tail
+# padding of a base"): the checker, the QBE emitter and its oracle accept the same records and reject the same ones (a data
+# size that cuts a value of the base, one on a scalar, a field inside the base's data).
+for emitter in scripts/pathb-borrowck.rb scripts/pathb-qbe-emit.rb tests/mruby/oracle/pathb-qbe-emit.rb; do
+  opt=--no-prune; [ "$emitter" != scripts/pathb-borrowck.rb ] || opt=--infer-loan-ends
+  for good in tail_base tail_base_nested; do
+    rc=0; scripts/mrb.rb "$emitter" $opt tests/pathb-borrow/layouts/$good.ir > "$tmp/out" 2>&1 || rc=$?
+    [ "$rc" = 0 ] || { echo "FAIL $emitter rejected layouts/$good.ir"; cat "$tmp/out"; exit 1; }
+  done
+  for bad in "tail_base_data;has a data size that is not its type's" "tail_base_scalar;has a data size that is not its type's" \
+             'tail_base_overlap;overlapping semantic fields are unsupported'; do
+    rc=0; scripts/mrb.rb "$emitter" $opt "tests/pathb-borrow/layouts/${bad%%;*}.ir" > "$tmp/out" 2>&1 || rc=$?
+    [ "$rc" != 0 ] && grep -Fq "${bad#*;}" "$tmp/out" || { echo "FAIL $emitter accepted layouts/${bad%%;*}.ir"; cat "$tmp/out"; exit 1; }
+  done
+  echo "ok   $emitter reads a base cut to its data size"
+  pass=$((pass + 1))
+done
 # Variadic calls: the printf contract (--effects scripts/pathb-stdio.effects) checks each tail argument. Lowered C++;
 # EXIT is the checker's status (3 is a refusal, 1 an error), DIAG a substring of its message.
 for src in tests/pathb-borrow/variadic/*.cpp; do
@@ -391,11 +408,13 @@ NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir tests/pathb-borrow/contracts/nol
 grep '^(borrow-layout ' "$tmp/nolay.ir" > "$tmp/nolay.layouts" || true
 printf '%s\n' '(borrow-layout (struct "Base") 4 4 (field "x" 0 int))' \
   '(borrow-layout (struct "Der") 8 4 (field "<base0>" 0 (struct "Base")) (field "y" 4 int))' \
+  '(borrow-layout (struct "Bits") 8 4 (field "a" 0 (bits 0 3)) (field "b" 4 int))' \
   '(borrow-layout (struct "HasU") 4 4 (field "u" 0 (union-of 4 4 int float)))' \
+  '(borrow-layout (struct "Ld") 16 16 (field "x" 0 (array 16 unsigned_char)))' \
   '(borrow-layout (struct "Plain") 16 8 (field "z" 0 int) (field "next" 8 (ptr (const (struct "Plain")))))' |
   cmp - "$tmp/nolay.layouts" || { echo "FAIL nolayouts.cpp records"; cat "$tmp/nolay.layouts"; exit 1; }
 scripts/mrb.rb scripts/pathb-qbe-emit.rb --no-prune "$tmp/nolay.ir" > "$tmp/nolay.qbe"
-# The emitter and its oracle validate the <baseN> and (union-of ...) records alike.
+# The emitter and its oracle validate the <baseN>, (union-of ...) and (bits ...) records alike.
 scripts/mrb.rb tests/mruby/oracle/pathb-qbe-emit.rb --no-prune "$tmp/nolay.ir" > "$tmp/nolay-oracle.qbe"
 cmp "$tmp/nolay.qbe" "$tmp/nolay-oracle.qbe" || { echo "FAIL nolayouts.cpp: emitter and oracle differ"; exit 1; }
 echo "ok   frontend borrow-layout records, record-less mutant, unsupported structs, and native execution"
