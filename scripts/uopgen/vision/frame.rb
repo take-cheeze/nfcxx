@@ -53,7 +53,7 @@ module UopGen
 
       class Frame
         attr_accessor :fmt, :w, :h, :sub, :comps, :limited, :lines, :names, :window, :around, :several, :view, :timed, :field, :edge,
-                      :edges, :square, :states, :reports, :sources, :syncs, :inputs, :timing, :drawn, :nodes, :count, :full, :matrix,
+                      :edges, :junk, :square, :states, :reports, :sources, :syncs, :inputs, :timing, :drawn, :nodes, :count, :full, :matrix,
                       :like
         attr_reader :first
 

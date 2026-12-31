@@ -140,9 +140,10 @@ not see a file's metadata: a rotation, or a mark that the frames have the full r
 | counts of the pixels of each value | `histeq midequalizer histogram waveform vectorscope thistogram` |
 | the pixels' values written out | `datascope pixscope` |
 | deinterlacing down each column | `pp`, its deinterlacers only (see below) |
+| a flood fill (below) | `hysteresis floodfill` |
 | several images | `split hstack vstack xstack overlay blend lut2 maskedmin maskedmax maskedmerge maskedthreshold maskedclamp threshold limitdiff mix xmedian premultiply unpremultiply framepack remap` (maps in gray16le) |
 | one video into another | `xfade` (and `concat` of video, not counted) |
-| frames around each one | `tmix tmedian tblend tlut2 amplify atadenoise dedot tmidequalizer`, and for interlaced video `yadif bwdif w3fdif kerndeint phase` |
+| frames around each one | `tmix tmedian tblend tlut2 amplify atadenoise dedot tmidequalizer`, and for interlaced video `yadif bwdif w3fdif kerndeint phase estdif` (below) |
 | other numbers of frames | `framestep shuffleframes tile untile weave doubleweave separatefields tinterlace interlace telecine detelecine framerate minterpolate` (`mi_mode` `dup` and `blend`) |
 | fields of the frames around | `fieldhint` (`mode=pattern`) `fieldmatch` (`combmatch=none`) |
 | frames taken out, again or in another order | `trim` (by frame numbers) `tpad` (copies of the first or last frame) `loop reverse random` (with a seed) `select` (expressions of `n` that repeat) `interleave streamselect freezeframes` |
@@ -151,8 +152,9 @@ not see a file's metadata: a rotation, or a mark that the frames have the full r
 | what a measuring filter marks on the picture | `signalstats` with `out=` |
 | frames kept by what is in them | `mpdecimate decimate thumbnail` |
 | measured and printed, the picture going through (below) | `psnr identity msad ssim blackdetect bbox cropdetect scdet freezedetect vmafmotion corr idet siti blurdetect blockdetect blackframe vif` |
-| sources inside a graph (below) | `color smptebars smptehdbars pal75bars pal100bars rgbtestsrc yuvtestsrc haldclutsrc colorchart zoneplate` |
-| sources that move, drawn in Ruby (below) | `testsrc testsrc2 cellauto life sierpinski gradients mptestsrc allrgb allyuv` |
+| sources inside a graph (below) | `color smptebars smptehdbars pal75bars pal100bars rgbtestsrc yuvtestsrc haldclutsrc colorchart zoneplate colorspectrum nullsrc` |
+| sources that move, drawn in Ruby (below) | `testsrc testsrc2 cellauto life sierpinski gradients mptestsrc allrgb allyuv mandelbrot` |
+| a sink | `nullsink` |
 
 **Sources** are of two kinds. Those whose picture does not change with time are constants of the model
 (`filters/sources.rb` of `scripts/uopgen/vision/`, as are the files named below). A graph may consist of sources alone, or put them and one video together. A source never ends, so next
@@ -169,10 +171,15 @@ one thread and can be the slowest step: per 1920x1080 frame it took NumPy (in th
 (`seed=`, `c0=`, ...). `cellauto` and `life` draw one bit a pixel, which `format=gray` behind them makes 0 and 255 of (`life` with
 mold or colours: `format=rgb24`); they take no file.
 
-Refused: `nullsrc` (memory that was not written), `mandelbrot`, `zoneplate` with a phase that changes with time, `colorspectrum`, a
+`mandelbrot` moves too (say `format=rgb24` behind it; `maxiter` below 16 and a picture above 2^20 pixels are refused; its
+default 640x480 takes this interpreted code a while). `colorspectrum` is a picture of floats, a constant of the model (nothing but
+`gbrpf32le` comes of it). `nullsrc` gives memory that was not written, so only a `geq` that reads no pixel may follow it (and
+`format=`). `nullsink` drops what goes in.
+
+Refused: `zoneplate` with a phase that changes with time, a
 constant picture over 2^20 pixels (a moving one over 2^24), and patches of `colorchart` that are not square.
 
-That is 248 of the 301 video filters of ffmpeg 6.1.1 that run on the CPU (another 67 need a GPU or a device): 82%, on 18 of its pixel
+That is 255 of the 301 video filters of ffmpeg 6.1.1 that run on the CPU (another 67 need a GPU or a device): 85%, on 18 of its pixel
 formats. Some options are refused by name. All but the first row are written in Ruby after ffmpeg's C and assembly (`scripts/uopgen/vision/filters/*.rb`), in exact integers, or in float32 or double with the same operations in the same order: tested, not proved. The filters that count pixels are in `counts.rb`; their
 counts come from `ScatterElements` that adds. Refused: `histeq`'s antibanding (it draws numbers one pixel after the other); `histogram`'s
 logarithmic levels; `waveform`'s other filters than lowpass, its envelope, graticule and tints; `vectorscope`'s mode `color4`, envelope,
@@ -198,14 +205,11 @@ leaving branches (`opt.cpp`, `jumpthread`), 1080p gray on one thread of a busy 4
 scalar, where gcc takes about 6: the first converts `rint` of a quotient of doubles to an integer, which is checked and may
 abort, and the second multiplies 64-bit integers, and the vectorizer takes neither.
 
-With `-mavx2` the reads of bytes in between are gathers that the C holds as asm (`image_take`; `-DNFCXX_NO_GATHER` turns them
-off). It is not the vectorizer's work: 8 places fill a vector of 32-bit words, so it would store 8 bytes at a time, which the
-loop behind does not get forwarded, and that was slower than the scalar reads (deband 8.19 ms against 7.27 at 1080p). Gathering
-32 bytes and storing them at once takes `deband` from 7.33 to 6.38 ms and `rotate` from 8.62 to 7.91 on one thread of a
-Sapphire Rapids Xeon. Where gathers are microcode (Intel before it, with the Downfall mitigation) they may well lose.
-A row whose places take a division has none (`image_pick`, the reads one at a time): the divider is what it waits for, and
-gathers in a loop of their own only add to that. `perspective`, 1080p gray on one thread: 8.7 ms with them, 5.4 without
-(gcc 5.3 with `-mavx2`, 4.6 with `-march=native`).
+The reads of bytes in between are scalar (`image_pick`). `-DNFCXX_GATHER` makes them gathers that the C holds as asm
+(`image_take`, with `-mavx2`; 32 bytes gathered and stored at once, since 8 at a time does not get forwarded to the loop
+behind). They took `deband` from 7.33 to 6.38 ms and `rotate` from 8.62 to 7.91 on one thread of a Sapphire Rapids Xeon, but
+on another Xeon (gather much slower) they lost by 2x: 1080p gray, `deband` 11.3 against 4.6 ms, `rotate` 11.9 against 5.9,
+`lenscorrection` 6.1 against 4.8, `xfade` pixelize 23 against 13.6. A row whose places take a division never had them.
 
 The loops that resample a row (`scale`, `smartblur`) bring the pixels from a window of the row with a permutation of bytes and
 multiply them with `vpmaddwd`, which the vectorizer makes neither of. With `-mavx2` (or AVX-512 VBMI) `nfcc` gets them as asm over
@@ -285,10 +289,11 @@ levels, `slide=picture` and a parade that scrolls. `zoompan` takes `d=1`, expres
 video's. `vibrance` and `colorlevels` of 6.1.1 step through rows wrongly on several threads when they cannot work in place;
 the models are what one thread gives. Parts of `pseudocolor` on subsampled formats start at a row of the
 other plane that is not theirs when the number of threads does not divide the height. Not there: what depends on
-what the filter made before in a way that needs a loop over the pixels (but for `hqdn3d`, below; `estdif`, which carries the slope that it found along each line), modes that choose by looking at the picture (`phase=A`), recursive float filters that are not `bilateral` or `dblur` (`gblur`, whose x86 passes of 6.1.1 use fused multiply-add and, with SSE4, another order of
+what the filter made before in a way that needs a loop over the pixels (but for `hqdn3d`, `estdif`, `hysteresis` and `floodfill`, below), modes that choose by looking at the picture (`phase=A`), recursive float filters that are not `bilateral` or `dblur` (`gblur`, whose x86 passes of 6.1.1 use fused multiply-add and, with SSE4, another order of
 the arithmetic, so they do not give what the C gives), and `deblock`: where one
-row of an edge does not fit its limits, 6.1.1 looks at that row again and again and leaves the rows below it, so each block depends on all above it. `grayworld` is not there: it takes the logarithm and the exponential of every pixel by the maths library, which ONNX Runtime's are not. `greyedge` is not there: 6.1.1 writes its result as if the rows had no gaps between them, and with its default `minknorm=1` adds floats in an order that depends on the threads.
+row of an edge does not fit its limits, 6.1.1 looks at that row again and again and leaves the rows below it, so each block depends on all above it. `spp` and `fspp` are not there: they change pixels only with `qp` (or the decoder's), and then their C and SIMD transforms give different pictures, so matching means transcribing the x86 assembly. `bm3d` is not there: its transforms are libavutil's float ones, which would have to be ported bit for bit. `colormap` is not there: it takes float frames only and solves a linear system from two pictures of patches at run time. `grayworld` is not there: it takes the logarithm and the exponential of every pixel by the maths library, which ONNX Runtime's are not. `greyedge` is not there: 6.1.1 writes its result as if the rows had no gaps between them, and with its default `minknorm=1` adds floats in an order that depends on the threads.
 `hqdn3d` denoises along each row, then down the columns, then from frame to frame. The first two are each an ONNX `Scan` whose body is one step, `r = x + table[(r before - x) >> 4]`; the C generator knows that one body (`Ints.recur`) and makes a loop of it, the rows divided among the threads in the first pass and the columns in the second. Of other `Scan`s only those of `bilateral` and `dblur` are compiled. What a pixel keeps for the next frame is 16 bits, two planes of bytes, so the frames must come one after the other, as for the other filters here. A strength whose table does not fit 16 bits is refused.
+`hysteresis`, `floodfill` and `estdif` need a loop over the pixels. The first two are one ONNX `Loop` whose body grows a mask by a pixel within another (by `MaxPool`, sides and corners for `hysteresis`, sides for `floodfill`) until it stays as it is, and `estdif`'s is an ONNX `Scan` along the columns whose state is the slope of each line. The C generator makes a stack of places of the first and a loop of `vf_estdif.c`'s of the second, and takes only the body that `targets/loop_kernels.rb` writes. Only 8 bits: 6.1.1's `hysteresis` clears half of each row of a deeper frame. `estdif=deint=interlaced` of a frame without a mark is refused with `mode=field`, which sends it once at twice the rate.
 `chromakey` is, like `pseudocolor`, what one filter thread gives: behind the frame's edge it takes what its thread had last.
 `overlay` takes an overlay with alpha (yuva420p, yuva422p, yuva444p or gbrap; with `format=rgb` rgba, bgra, argb or abgr over rgb24 or bgr24) on a main image without, straight or premultiplied;
 not a main image with alpha, or `format=auto`, which may choose a format of its own for the output.

@@ -44,7 +44,7 @@ module UopGen
                     nodes.select { |n| turned.(n, [0, 2, 3, 1]) }.map { |n| n.outputs[0] }
           size = ->(v) { v.dims[1] == 1 && !(colours.include?(v.name) && [3, 4].include?(v.dims[3])) ? v.dims[2..] : v.dims[1..] }
           fed = model.graph.inputs.reject { |v| model.graph.initializers.key?(v.name) }
-          [fed.map(&size), model.graph.outputs.map(&size), model.graph.inputs.any? { |v| v.dtype == Onnx::FLOAT }]
+          [fed.map(&size), model.graph.outputs.map(&size), [*model.graph.inputs, *model.graph.outputs].any? { |v| v.dtype == Onnx::FLOAT }]
         end
 
         # bytes of an image of this size

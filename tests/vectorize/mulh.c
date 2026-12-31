@@ -26,6 +26,13 @@ LOOP(widek, ((int32_t)a[i] * w) >> 16)
 LOOP(su, ((int32_t)a[i] * u[i]) >> 16)
 LOOP(grown, ((int32_t)(a[i] + b[i]) * c[i]) >> 16)
 
+// divisions of values of 16 bits by constants, some of whose inverses have 17 bits (the upper one is added)
+LOOP(d3, u[i] / 3)
+LOOP(d7, u[i] / 7)
+LOOP(d49, (uint16_t)(u[i] + v[i]) / 49)
+LOOP(d49u, (uint32_t)u[i] / 49u)
+LOOP(d641, u[i] / 641 + v[i] / 19)
+
 static uint64_t fold(uint64_t s, int16_t x) { return (s ^ (uint16_t)x) * 1099511628211u; }
 
 int main(void) {
@@ -39,7 +46,7 @@ int main(void) {
     P[i] = x[6] % 46340, Q[i] = x[7] % 46340;
   }
   typedef void (*loop)(int16_t *restrict, ARRAYS, int16_t, int32_t, int);
-  static const loop f[] = {ss, sk, ks, sum, uu, wide, widek, su, grown};
+  static const loop f[] = {ss, sk, ks, sum, uu, wide, widek, su, grown, d3, d7, d49, d49u, d641};
   uint64_t s = 1;
   for (size_t j = 0; j < sizeof f / sizeof *f; j++)
     for (int n = N - 40; n <= N; n += 13) {
@@ -48,6 +55,15 @@ int main(void) {
       f[j](o, A, B, C, D, U, V, P, Q, 23170, -40000, n);
       for (int i = 0; i < n; i++) s = fold(s, o[i]);
     }
+  // every x of 16 bits
+  static uint16_t all[65536];
+  static int16_t q[65536];
+  for (int i = 0; i < 65536; i++) all[i] = (uint16_t)i;
+  static const loop g[] = {d3, d7, d49, d49u, d641};
+  for (size_t j = 0; j < sizeof g / sizeof *g; j++) {
+    g[j](q, A, B, C, D, all, all + 0, P, Q, 0, 0, 65536);
+    for (int i = 0; i < 65536; i++) s = fold(s, q[i]);
+  }
   printf("%llu\n", (unsigned long long)s);
   return 0;
 }
