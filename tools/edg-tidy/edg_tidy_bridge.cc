@@ -1606,6 +1606,19 @@ static a_boolean tidy_narrow_multiplication(an_expr_node_ptr e, a_targ_size_t by
   return t->kind == tk_integer && t->size < bytes;
 }
 
+/* Whether both factors of the multiplication `e` are literal constants. */
+static a_boolean tidy_constant_product(an_expr_node_ptr e) {
+  while (e != NULL && ((e->kind == enk_constant && e->variant.constant.ptr != NULL && e->variant.constant.ptr->expr != NULL) ||
+                       (e->kind == enk_operation && e->variant.operation.kind == eok_parens))) {
+    e = e->kind == enk_constant ? e->variant.constant.ptr->expr : e->variant.operation.operands;
+  }
+  if (e == NULL) return FALSE;
+  if (e->kind == enk_constant) return TRUE;
+  if (e->kind != enk_operation || e->variant.operation.kind != eok_multiply) return FALSE;
+  an_expr_node_ptr l = e->variant.operation.operands;
+  return l != NULL && l->next != NULL && l->kind == enk_constant && l->next->kind == enk_constant;
+}
+
 static a_boolean tidy_is_std_exception(a_type_ptr t) {
   if (t == NULL) return FALSE;
   t = skip_typerefs(t);
@@ -1707,6 +1720,31 @@ static void tidy_withdraw_size_empty(an_expr_node_ptr expr) {
                 (uint32_t)expr->expr_range.start.column, "<withdraw>", NULL);
 }
 
+static a_boolean tidy_in_namespace_std(const a_source_correspondence *sc);
+
+/* modernize-min-max-use-initializer-list: an initializer list copies its
+   elements, so some types are left alone; only the types say which. */
+static void tidy_withdraw_min_max(an_expr_node_ptr expr) {
+  an_expr_node_ptr f = expr->variant.operation.operands;
+  if (f == NULL || f->kind != enk_routine || f->variant.routine.ptr == NULL) return;
+  a_routine_ptr r = f->variant.routine.ptr;
+  const char *n = tidy_name(&r->source_corresp);
+  if (n == NULL || (strcmp(n, "max") != 0 && strcmp(n, "min") != 0) || !tidy_in_namespace_std(&r->source_corresp) ||
+      f->next == NULL || f->next->type == NULL) {
+    return;
+  }
+  a_type_ptr t = skip_typerefs(f->next->type);
+  if (t->kind == tk_pointer && t->variant.pointer.is_reference) t = skip_typerefs(t->variant.pointer.type);
+  const a_boolean left = tidy_trivially_copyable(t)
+      ? (long long)t->size > edg_tidy_option_int("modernize-min-max-use-initializer-list",
+                                                 "IgnoreTrivialTypesOfSizeAbove", 32)
+      : edg_tidy_option_bool("modernize-min-max-use-initializer-list", "IgnoreNonTrivialTypes", TRUE);
+  a_line_number line = 0;
+  if (!left || !tidy_in_primary(&expr->expr_range.start, &line)) return;
+  push_sem_diag(EDG_SEM_PLAIN, "modernize-min-max-use-initializer-list", (uint32_t)line,
+                (uint32_t)expr->expr_range.start.column, "<withdraw>", NULL);
+}
+
 static void tidy_check_wave6_operation(an_expr_node_ptr expr) {
   const an_expr_operator_kind op = expr->variant.operation.kind;
   an_expr_node_ptr ops = expr->variant.operation.operands;
@@ -1716,6 +1754,7 @@ static void tidy_check_wave6_operation(an_expr_node_ptr expr) {
   if (op == eok_assign && ops->next != NULL) tidy_check_signed_char_store(ops->next);
   if ((op == eok_assign || op == eok_eq || op == eok_ne) && ops->next != NULL) tidy_withdraw_number_zero(expr);
   if (op == eok_dot_member_call || op == eok_points_to_member_call) tidy_withdraw_size_empty(expr);
+  if (op == eok_call) tidy_withdraw_min_max(expr);
   if ((op == eok_eq || op == eok_ne) && ops->next != NULL &&
       edg_tidy_option_bool("bugprone-signed-char-misuse", "DiagnoseSignedUnsignedCharComparisons", TRUE)) {
     an_expr_node_ptr l = tidy_as_written(ops), r = tidy_as_written(ops->next);
@@ -3012,8 +3051,8 @@ static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
         skip_typerefs(ops->type)->kind == tk_float) {
       a_line_number line = 0;
       if (ops->expr_range.start.seq != 0 && tidy_in_primary(&ops->expr_range.start, &line)) {
-        tidy_report_narrowing(skip_typerefs(expr->type), skip_typerefs(ops->type), expr->type, ops->type, FALSE,
-                              (uint32_t)line, (uint32_t)ops->expr_range.start.column);
+        tidy_report_narrowing(skip_typerefs(expr->type), skip_typerefs(ops->type), expr->type, ops->type,
+                              ops->kind == enk_constant, (uint32_t)line, (uint32_t)ops->expr_range.start.column);
       }
     }
 
@@ -3081,7 +3120,9 @@ static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
           /* bugprone-implicit-widening-of-multiplication-result */
           if (dst->kind == tk_integer && !dst->variant.integer.bool_type &&
               src->kind == tk_integer && !src->variant.integer.bool_type &&
-              dst->size > src->size && tidy_narrow_multiplication(ops, dst->size)) {
+              dst->size > src->size && tidy_narrow_multiplication(ops, dst->size) &&
+              !(tidy_constant_product(ops) &&
+                edg_tidy_option_bool("bugprone-implicit-widening-of-multiplication-result", "IgnoreConstantIntExpr", FALSE))) {
             push_sem_diag(EDG_SEM_IMPLICIT_WIDENING_MUL,
                           "bugprone-implicit-widening-of-multiplication-result",
                           (uint32_t)nline, ncol,
@@ -4161,6 +4202,12 @@ static int tidy_mix(a_type_ptr a, a_type_ptr b) {
     a_type_ptr x = skip_typerefs(ca->variant.pointer.type), y = skip_typerefs(cb->variant.pointer.type);
     return tidy_arithmetic(x) && tidy_arithmetic(y) && x != y ? 3 : 0;
   }
+  /* `int` and `const long` convert, but their qualifiers do not mix. */
+  if (!edg_tidy_option_bool("bugprone-easily-swappable-parameters", "QualifiersMix", FALSE) &&
+      ca->kind != tk_pointer && cb->kind != tk_pointer &&
+      f_get_type_qualifiers(a, TRUE) != f_get_type_qualifiers(b, TRUE)) {
+    return 0;
+  }
   a_type_ptr ua = ca, ub = cb;
   const bool ra = by_cref(ca, &ua), rb = by_cref(cb, &ub);
   if (ra != rb && ua == ub) return 2;
@@ -4323,6 +4370,7 @@ static void tidy_check_value_params(a_routine_ptr rout, a_type_ptr owner, a_scop
                   tidy_in_namespace_std(&rout->source_corresp) ? "std" : NULL);
       continue;
     }
+    if (edg_tidy_option_bool("modernize-pass-by-value", "ValuesOnly", FALSE)) continue;
     if (rout->special_kind != sfk_constructor || owner == NULL || t->kind != tk_pointer ||
         !t->variant.pointer.is_reference || t->variant.pointer.is_rvalue_reference ||
         uses == m.uses.end() || uses->second != 1) {

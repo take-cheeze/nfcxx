@@ -2,6 +2,9 @@
 # setup-edg-tidy.sh: build libedgtidy-fe.a (EDG front end supporting BOTH
 # Tier 1 raw-lexer checks via cpp_driver() and Tier 2 semantic IL checks via
 # back_end() in tools/edg-tidy/edg_tidy_bridge.cc).
+# EDG_TIDY_PGO=1 also builds the edg-tidy binary, with profile-guided
+# optimization: an instrumented build is trained on some of the tools' own
+# sources and everything is built again with that profile.
 # Uses the symlink-overlay pattern from setup-libclang-edg.rb; 3rd/edg is never modified.
 set -euo pipefail
 
@@ -100,22 +103,73 @@ cp -r "$SRC/bases/docker/dev-env/gcc" "$BASE"
 rm -rf "$BASE/include"
 ln -s "$SRC/include_c++" "$BASE/include"
 
-(
-  cd "$TREE"
-  EDG_BASE="$BASE" cmake -G Ninja -S "$TREE" -B "$OUT/cmake" \
-    -DCMAKE_BUILD_TYPE=Release \
-    -DEDG_MACRO_CONF=nfcxx-tidy \
-    -DCMAKE_C_COMPILER=gcc \
-    -DCMAKE_CXX_COMPILER=g++ \
-    > "$OUT/configure.log" 2>&1 || { tail -30 "$OUT/configure.log" >&2; exit 1; }
-)
+# Configures and builds the front-end archive; $1: more compiler flags.
+build_front_end() {
+  (
+    cd "$TREE"
+    EDG_BASE="$BASE" cmake -G Ninja -S "$TREE" -B "$OUT/cmake" \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DEDG_MACRO_CONF=nfcxx-tidy \
+      -DCMAKE_C_COMPILER=gcc \
+      -DCMAKE_CXX_COMPILER=g++ \
+      -DCMAKE_CXX_FLAGS="$1" \
+      > "$OUT/configure.log" 2>&1 || { tail -30 "$OUT/configure.log" >&2; exit 1; }
+  )
+  (
+    cd "$OUT/cmake"
+    ninja edgtidy-fe > "$OUT/build.log" 2>&1 || {
+      grep -m20 -B2 -A8 'error' "$OUT/build.log" >&2 || tail -30 "$OUT/build.log" >&2
+      exit 1
+    }
+  )
+}
 
-(
-  cd "$OUT/cmake"
-  ninja edgtidy-fe > "$OUT/build.log" 2>&1 || {
-    grep -m20 -B2 -A8 'error' "$OUT/build.log" >&2 || tail -30 "$OUT/build.log" >&2
-    exit 1
-  }
-)
+# The edg-tidy binary; $1: more compiler flags, $2: more to link.
+build_tool() {
+  make -C "$ROOT/tools/edg-tidy" -j"$(nproc)" EDG_OUT="$OUT" CXX="g++ -flto=auto $1" \
+    EDG_TIDY_LDFLAGS="$2" > "$OUT/make.log" 2>&1 || { tail -30 "$OUT/make.log" >&2; exit 1; }
+}
+
+# What a PGO build makes under $OUT, and a later build must not reuse.
+forget_build() {
+  rm -rf -- "${OUT:?}/cmake" "${OUT:?}/obj"
+  rm -f -- "${OUT:?}/edg-tidy"
+}
+
+if [ "${EDG_TIDY_PGO:-0}" != 1 ]; then
+  build_front_end ""
+else
+  PROFILE="${OUT:?}/pgo-data"
+  rm -rf -- "${PROFILE:?}"
+  forget_build
+  generate="-fprofile-generate=$PROFILE"
+  build_front_end "$generate"
+  # The front end runs in forked processes that leave with _exit(), which
+  # would drop their counts.
+  cat > "$OUT/pgo_exit.c" <<'EOF'
+void __gcov_dump(void);
+void __real__exit(int) __attribute__((noreturn));
+void __wrap__exit(int status) {
+  __gcov_dump();
+  __real__exit(status);
+}
+EOF
+  gcc -O2 -c "$OUT/pgo_exit.c" -o "$OUT/pgo_exit.o"
+  build_tool "$generate" "-Wl,--wrap=_exit $OUT/pgo_exit.o"
+  echo "edg-tidy: training the instrumented build"
+  for f in fixes include_cleaner macros include_cycle; do
+    # Findings make the exit status non-zero.
+    "$OUT/edg-tidy" --semantic --checks='*,-clang-analyzer-*' "$ROOT/tools/edg-tidy/$f.cc" -- \
+      -std=c++17 -I"$ROOT/tools/edg-tidy" -I"$ROOT/tools" > /dev/null 2>&1 || true
+  done
+  compgen -G "$PROFILE/*.gcda" > /dev/null || { echo "edg-tidy: training left no profile" >&2; exit 1; }
+  forget_build
+  # -fprofile-partial-training: what the training did not reach is still
+  # optimized for speed, as without a profile.
+  use="-fprofile-use=$PROFILE -fprofile-partial-training -Wno-missing-profile -Wno-coverage-mismatch"
+  build_front_end "$use"
+  build_tool "$use" ""
+  echo "edg-tidy built with PGO: $OUT/edg-tidy"
+fi
 
 echo "edg-tidy front-end archive built: $OUT/cmake/src/edg-tidy-fe/libedgtidy-fe.a"

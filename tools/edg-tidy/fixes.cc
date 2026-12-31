@@ -1,5 +1,6 @@
 #include "fixes.h"
 #include "include_block.h"
+#include "config.h"
 
 #include <algorithm>
 #include <numeric>
@@ -1296,6 +1297,10 @@ void use_auto(const Source &s, size_t i, const Diagnostic &, Fixes &out) {
     e = j;
   }
   if (e < s.n && angles == 0) out.push_back({s.begin(i), s.end(e) - s.begin(i), "auto"});
+  if (e >= s.n || angles != 0 || !option_bool("modernize-use-auto", "RemoveStars", false)) return;
+  for (size_t j = e + 1; j < s.n && (s.is(j, "*") || s.is(j, "const")); ++j) {
+    if (s.is(j, "*")) out.push_back({s.begin(j), 1, ""});
+  }
 }
 
 /* The names of a type with the qualifiers the body from `open` writes them
@@ -2647,6 +2652,14 @@ void static_through_instance(const Source &s, size_t i, const Diagnostic &d, Fix
   const size_t bar = d.hint.find('|');
   if (bar == std::string::npos) return;
   const std::string member = d.hint.substr(bar + 1);
+  /* A longer qualifier than NameSpecifierNestingThreshold is not written. */
+  long long levels = 0;
+  for (size_t k = 0, angles = 0; k + 1 < bar; ++k) {
+    if (d.hint[k] == '<') ++angles;
+    else if (d.hint[k] == '>' && angles > 0) --angles;
+    else if (angles == 0 && d.hint[k] == ':' && d.hint[k + 1] == ':') ++levels, ++k;
+  }
+  if (levels > option_int("readability-static-accessed-through-instance", "NameSpecifierNestingThreshold", 3)) return;
   int depth = 0;
   for (size_t k = i; k + 1 < s.n; ++k) {
     if (s.is(k, "(") || s.is(k, "[")) {
@@ -2961,10 +2974,25 @@ const Rule rules[] = {
     {"readability-static-accessed-through-instance", static_through_instance},
 };
 
+/* A TODO that names nobody gets `unknown`, written as Style says. */
+void todo_owner(const SourceBuffer &buf, Diagnostic &d) {
+  const size_t at = buf.offset_of(d.line, d.col);
+  if (at >= buf.text.size() || buf.text.compare(at, 2, "//") != 0) return;
+  size_t eol = buf.text.find('\n', at);
+  eol = eol == std::string::npos ? buf.text.size() : eol;
+  size_t i = buf.text.find("TODO", at);
+  if (i == std::string::npos || i >= eol) return;
+  for (i += 4; i < eol && (buf.text[i] == ' ' || buf.text[i] == ':'); ++i) {}
+  const bool parentheses = option_string("google-readability-todo", "Style", "Hyphen") == "Parentheses";
+  d.fixes.push_back({at, eol - at, std::string(parentheses ? "// TODO(unknown): " : "// TODO: unknown - ") +
+                                       buf.text.substr(i, eol - i)});
+}
+
 }  // namespace
 
 bool wants_synthesized_fix(const std::string &check) {
-  return check == "misc-include-cleaner" || check == "readability-use-concise-preprocessor-directives" || std::any_of(std::begin(rules), std::end(rules), [&](const Rule &r) { return check == r.check; });
+  return check == "misc-include-cleaner" || check == "readability-use-concise-preprocessor-directives" ||
+         check == "google-readability-todo" || std::any_of(std::begin(rules), std::end(rules), [&](const Rule &r) { return check == r.check; });
 }
 
 void synthesize_fixes(const SourceBuffer &buf, const std::vector<Tok> &code, std::vector<Diagnostic> &diags) {
@@ -2995,6 +3023,7 @@ void synthesize_fixes(const SourceBuffer &buf, const std::vector<Tok> &code, std
       }
     }
     if (d.check == "readability-use-concise-preprocessor-directives") concise_directive(buf, d);
+    if (d.check == "google-readability-todo") todo_owner(buf, d);
     for (const Rule &r : rules) {
       if (d.check != r.check) continue;
       size_t i = s.at(buf.offset_of(d.line, d.col));
