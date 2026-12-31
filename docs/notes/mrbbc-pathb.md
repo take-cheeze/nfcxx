@@ -6716,6 +6716,31 @@ and 37.0 million with the C backend, 1.6 % apart.
   The C emitter and nfcast-rb ignore both statements; `--no-frame-dead` says neither. The gain is small because stores
   only move to rarely run code (looser rules cost more in register moves than the stores they saved) and several slow
   ways of the lowering are not marked `(unlikely)` yet.
+- **SLOW_RARE** (`slow_rare`, `emit_cmp_direct`; `--no-slow-rare`). The runtime's call of an operator that has an inline
+  way in front of it (`+ - * / %`, the orderings, `& | ^ >>`: `mrbbc_binop_at` behind the test for small integers, and
+  what follows CMP_DIRECT's comparison: the copies of the operands, the call and the jump) starts a block with
+  `(unlikely)`. pathb-cg puts the block behind the function's others and makes the stores of FRAME_DEAD there, so the
+  copies of the operands into the operator's registers are no longer stored on the way that is taken. The statement is
+  written only behind a test (a call that every way runs would make the code before it cold as well), not in the
+  16-byte layout, and not for `==` and `!=`: Strings, Symbols and nil are compared as often as Integers. It changes no
+  value and no order of effects; the other emitters ignore it.
+  Measured (2026-12-31, one thread, medians of alternating runs): nfld's RISC-V link, which is mostly Ruby, 229 to 224 ms
+  of CPU time (41 runs; two builds of the same sources differed by 1 ms); optcarrot, 600 frames, 1365 to 1341 ms (15
+  runs). The instructions do not change (2.677 to 2.679 billion for the link, 37.04 million a frame for optcarrot): the
+  time is the stores and loads that left the way taken (12 million of the link's 404 million writes) and the code that
+  is no longer between the instructions that run (callgrind's model of a 32 KiB instruction cache misses 1.9 million
+  times, from 2.3 million). nfld's debug and PIE links, whose time is in the C natives, stay as they were.
+  What the stores of a frame cost there, counted by instruction on that link (callgrind, `--dump-instr=yes`): the
+  functions of Ruby code run 61% of the program's 2.68 billion instructions; 11.2% of theirs are stores to the frame's
+  memory and 6.6% loads of it. A third of the stores (3.7% of the functions' instructions, 2.3% of the program's) write
+  what no instruction that ran reads before it is written again or the function returns, counting a call as a read of
+  every register; of those about a third are the nil fill of the frame and the record of its roots at a function's
+  start. Two looser rules for `Opt::delay` were tried and not kept: a phi with a read at the end of a way that made a
+  call (not only of a cold way) took 10% of the stores and added 1.2% of instructions, in copies between registers and
+  constants kept in them; the same rule only where the store then ends in cold code changed 0.08%. Marking
+  `mrbbc_getidx_at` behind the Array's inline read the same way takes another 0.25% of the link's instructions (the
+  search loop of `riscv_place` loses a store and a load a turn) with no change of the time that these runs could show;
+  it is not done, since `[]` of a Hash or a String is no rare way.
 
 What is left, by the last profile (millions of instructions a frame):
 
@@ -6738,7 +6763,9 @@ Tests: `tests/mrbbc/lower/fast_entry_edges.rb` and the counts of `run.sh`'s `fas
 fails, a frozen self, an unset variable, a Float where an Integer was, and bodies that leave their fast code for a
 while, every other time, and always) with `run.sh`'s "ivar guard object" counts; `tests/mrbbc/lower/send_kept_hit.rb`. The third round: `tests/mrbbc/lower/fast_entry_gate.rb`, `send_splat_kept.rb`,
 `ary_splice_rotate.rb`, `int_bit_step.rb` and `frame_dead.rb` with their counts in `run.sh`, and
-`tests/pathb-cg/run.sh` ("branches decided before, overflow flags, tail calls only", "delayed stores").
+`tests/pathb-cg/run.sh` ("branches decided before, overflow flags, tail calls only", "delayed stores"). SLOW_RARE:
+`tests/mrbbc/lower/slow_rare.rb` (every operator's slow way taken with values in registers on both sides, in one loop
+with small integers, behind allocations and where the call raises) with its counts in `run.sh`.
 
 ### Where the compiled code is behind gcc's C++ (the battle simulator)
 

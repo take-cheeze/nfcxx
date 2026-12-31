@@ -5372,6 +5372,8 @@ void emit_cmp_direct(Ctx &c, const CmpDirect &d, const std::function<void(bool)>
   c.line("))");
   edge(false);
   if (test_a || test_b) c.line("))");
+  // SLOW_RARE: what follows is the way of operands that are no small integers (their copies, the runtime's call, the jump)
+  if ((test_a || test_b) && d.op != kOpEq && g_slow_rare) c.line("(unlikely)");
 }
 
 // CMP_DIRECT in a body CALL_INLINE lowers (emit_inline_call): the group that starts at qi, if one does.

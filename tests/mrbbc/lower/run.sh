@@ -1459,6 +1459,23 @@ if [ "$VALUE" = 8 ] && [ "$TARGET" = host ] && { [ -z "${MRBBC_LOWER_ONLY:-}" ] 
   fi
 fi
 
+# SLOW_RARE: in slow_rare.rb the runtime's call of an operator with an inline way starts a rarely run block ((unlikely) right
+# before it); the call of == does not, and --no-slow-rare says it before none.
+if [ "$VALUE" != 16 ] && { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ slow_rare == $MRBBC_LOWER_ONLY ]]; }; then
+  mrbc -o "$work/sr_slow_rare.rite" "$dir/slow_rare.rb" > /dev/null 2>&1
+  # (the calls of mrbbc_binop_at behind an (unlikely): all, and those of == and !=, which are operators 8 and 9)
+  sr_count() {
+    "$work/lower" --value="$VALUE" --pointer="$POINTER" ${1:-} "$work/sr_slow_rare.rite" 2> /dev/null |
+      awk 'p ~ /^ *\(unlikely\)$/ && /"mrbbc_binop_at"/ { n++; if ($0 ~ /\(const int [89]\)/) e++ } /"mrbbc_binop_at" \(const int 8\)/ { q++ } { p = $0 } END { print n + 0, e + 0, q + 0 }'
+  }
+  read -r rare rare_eq eqs <<< "$(sr_count)"
+  read -r off _ _ <<< "$(sr_count --no-slow-rare)"
+  if [ "$rare" -lt 20 ] || [ "$rare_eq" != 0 ] || [ "$eqs" -lt 2 ] || [ "$off" != 0 ]; then
+    echo "FAIL slow_rare: $rare calls of mrbbc_binop_at behind (unlikely) (20 or more expected), $rare_eq of them of == or != (0 expected) among $eqs calls of == (2 or more expected), $off with --no-slow-rare (0 expected)"
+    fail=1
+  fi
+fi
+
 # FAST_ENTRY: fast_entry.rb's small methods start with the fast code (a label "feN" each); --no-fast-entry has none.
 # fast_entry_open_ops.rb, which defines & and |, has it for the methods without them only; fast_entry_calls.rb has functions of
 # fast code that other fast code calls (mrb_mN_fe); fast_entry_writes.rb's methods that write have an undo log; and in
