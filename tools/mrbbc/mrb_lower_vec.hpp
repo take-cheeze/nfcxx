@@ -621,6 +621,8 @@ void emit_vec_loop(Ctx &c, Shared &sh, const VecLoop &l, const std::map<std::uin
   };
   auto set = [&](const std::string &var, const std::string &x) { c.line("(set " + var + " " + x + ")"); };
   const std::string vx = "\"vx" + u + "\"", vc = "\"vc" + u + "\"";
+  // a word as an int (which a word is where it has 32 bits: the IR has no conversion of a type into itself)
+  auto word_int = [&](const std::string &x) { return wt == "int" ? x : let("int", "(iconv int " + x + ")"); };
   auto slot_at = [&](int q) { return let(pt, "(offset " + slot + " " + num(static_cast<long long>(kV()) * q) + ")"); };
 
   // Ranges. A byte is 0..255, so an operator on bytes, constants, the counter and registers of 32 bits (those in the tree
@@ -758,7 +760,7 @@ void emit_vec_loop(Ctx &c, Shared &sh, const VecLoop &l, const std::map<std::uin
         c.line("(if " + word_is_int(c, x) + " (then");
         ++opened;
       }
-      if (narrow_regs.count(w.first) != 0) {  // (a word of 32 bits and the tag)
+      if (bits == 64 && narrow_regs.count(w.first) != 0) {  // (a word of 32 bits and the tag; a narrower word is one)
         const std::string up = op("wadd", x, k(1LL << 33));
         c.line("(if " + let("bool", "(lt.u " + wt + " " + up + " " + k(1LL << 34) + ")") + " (then");
         ++opened;
@@ -830,7 +832,7 @@ void emit_vec_loop(Ctx &c, Shared &sh, const VecLoop &l, const std::map<std::uin
       std::map<int, std::string> &mm = narrow ? nmemo : rmemo;
       if (const auto it = mm.find(n); it != mm.end()) return it->second;
       const std::string ty = narrow ? "int" : wt;
-      auto cast = [&](const std::string &x) { return narrow ? let("int", "(iconv int " + x + ")") : x; };
+      auto cast = [&](const std::string &x) { return narrow ? word_int(x) : x; };
       const VecNode &nd = l.nodes[n];
       std::string r;
       if (nd.kind == VecNode::kConst) {
@@ -981,7 +983,7 @@ void emit_vec_loop(Ctx &c, Shared &sh, const VecLoop &l, const std::map<std::uin
     std::vector<std::string> bvals;
     for (const auto &s : l.bstores) {
       const bool ex = exact(s.second) || l.nodes[s.second].kind == VecNode::kConst;
-      bvals.push_back(ex ? (check ? std::string() : raw_as(s.second, true)) : let("int", "(iconv int " + op("cshr", value(s.second), k(1)) + ")"));
+      bvals.push_back(ex ? (check ? std::string() : raw_as(s.second, true)) : word_int(op("cshr", value(s.second), k(1))));
     }
     if (!check) {
       for (std::size_t q = 0; q < l.bstores.size(); ++q) {
@@ -1027,7 +1029,7 @@ void emit_vec_loop(Ctx &c, Shared &sh, const VecLoop &l, const std::map<std::uin
     const VecNode::Kind rop = l.reds[q].op;
     std::string a2 = acc[q];
     if (red_raw[q]) {
-      a2 = let(wt, "(iconv " + wt + " " + a2 + ")");
+      if (wt != "int") a2 = let(wt, "(iconv " + wt + " " + a2 + ")");
       a2 = op("wadd", a2, a2);
       if (rop == VecNode::kAnd) a2 = op("or", a2, k(1));  // (the tag stays)
     }
