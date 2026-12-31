@@ -2835,6 +2835,74 @@ void redundant_declaration(const Source &s, size_t i, const Diagnostic &, Fixes 
   }
 }
 
+/* FixMode: `v[i]`, `p->operator[](i)` as `v.at(i)` or `gsl::at(v, i)`. */
+size_t opening(const Source &s, size_t c);
+
+void unchecked_access(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
+  const bool at = d.message.find("alternative 'at()'") != npos;
+  const bool function = d.message.find("use safe function '") != npos;
+  if (!at && !function) return;
+  std::string name;
+  if (function) {
+    const size_t from = d.message.find("use safe function '") + 19;
+    name = d.message.substr(from, d.message.find("()", from) - from);
+  }
+  size_t first = i, open = i, close = npos; /* the object, the bracket or parenthesis, its match */
+  std::string object;
+  if (s.is(i, "[")) {
+    /* Back over the object: names, members, and the brackets after them. */
+    while (first > 0) {
+      const size_t j = first - 1;
+      if (s.is(j, "]") || s.is(j, ")")) {
+        const size_t o = opening(s, j);
+        if (o == npos) return;
+        first = o;
+        /* `(*p)` is the whole object; a call or a subscript goes on. */
+        if (first == 0 || !(s.word(first - 1) || s.is(first - 1, "]") || s.is(first - 1, ")"))) break;
+      } else if (s.word(j)) {
+        first = j;
+        if (first == 0 || !(s.is(first - 1, ".") || s.is(first - 1, "->") || s.is(first - 1, "::"))) break;
+        --first;
+      } else {
+        break;
+      }
+    }
+    if (first == i) return;
+    close = s.close(i);
+    if (close == npos) return;
+    if (at) {
+      out.push_back({s.begin(i), 1, ".at("});
+    } else {
+      out.push_back({s.begin(first), 0, name + "("});
+      out.push_back({s.begin(i), 1, close == i + 1 ? "" : ", "});
+    }
+  } else {
+    size_t word = i;
+    while (word + 3 < s.n && !(s.is(word, "operator") && s.is(word + 1, "[") && s.is(word + 2, "]"))) ++word;
+    if (word + 3 >= s.n || word < i + 2 || !s.is(word + 3, "(") || (!s.is(word - 1, ".") && !s.is(word - 1, "->"))) return;
+    open = word + 3;
+    close = s.close(open);
+    if (close == npos) return;
+    if (at) {
+      out.push_back({s.begin(word), s.end(word + 2) - s.begin(word), "at"});
+      return;
+    }
+    out.push_back({s.begin(i), 0, name + "(" + (s.is(word - 1, "->") ? "*" : "")});
+    out.push_back({s.begin(word - 1), s.end(open) - s.begin(word - 1), close == open + 1 ? "" : ", "});
+  }
+  /* More than one argument is left as it is. */
+  for (size_t j = open + 1; j < close; ++j) {
+    if (s.is(j, "(") || s.is(j, "[") || s.is(j, "{")) {
+      j = s.close(j);
+      if (j == npos) break;
+    } else if (s.is(j, ",")) {
+      out.clear();
+      return;
+    }
+  }
+  out.push_back({s.begin(close), 1, ")"});
+}
+
 /* The variable at `i` handed on for the last time. */
 void use_std_move(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
   const auto q = quoted(d.message);
@@ -2987,6 +3055,7 @@ const Rule rules[] = {
     {"performance-use-std-move", use_std_move},
     {"modernize-make-unique", make_unique},
     {"modernize-make-shared", make_unique},
+    {"cppcoreguidelines-pro-bounds-avoid-unchecked-container-access", unchecked_access},
     {"readability-else-after-return", else_after_return},
     {"readability-use-std-min-max", std_min_max},
     {"performance-inefficient-vector-operation", reserve_vector},
