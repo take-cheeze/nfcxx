@@ -16,7 +16,7 @@ from vision_ffmpeg_text import number
 PLANAR = ("gray", "gbrp", *P4, "gbrap", *YUVA)
 PACKED = ("rgb24", "bgr24", "rgba", "bgra", "argb", "abgr")
 # the filters of two videos, whose states may be those of a graph of several ("more": their further planes)
-PAIRS = ("psnr", "identity", "msad", "ssim", "corr", "more")
+PAIRS = ("psnr", "identity", "msad", "ssim", "corr", "vif", "more")
 _TAPS = [round(float(np.float32(v)) * 32768) for v in (0.054488685, 0.244201342, 0.402619947, 0.244201342, 0.054488685)]
 
 
@@ -179,7 +179,7 @@ def _vmafmotion(f, o):
 
 
 def _hand(f, name, planes, info):
-    """The planes of the frame, by their numbers, handed to the report: its arithmetic is in Python (numpy)."""
+    """The planes of the frame, by their numbers, handed to the report: its arithmetic (float sums) is in Python (numpy)."""
     f.flush()
     sizes = [f.size(p) for p in planes]
     _measure(f, name, sizes, "hand", [f.names[p] for p in planes], {"planes": sizes, **info})
@@ -191,7 +191,16 @@ def _idet(f, o):
         raise ValueError("idet: analyze_interlaced_flag changes which frames are marked")
     info = {k: _float(o, k, d, -1, 3.4e38) for k, d in (("intl_thres", 1.04), ("prog_thres", 1.5), ("rep_thres", 3.0))}
     _float(o, "half_life", 0, -1, 2 ** 31 - 1)  # only of the metadata
-    _hand(f, "idet", range(len(f.sub)), info)
+    f.flush()
+    sizes = [f.size(p) for p in range(len(f.sub))]
+    at = len(f.states)
+    sums = [f.state((h - 4, 7 * 4)) for h, _ in sizes if h >= 5]
+    last = [f.state(size) for size in sizes]
+    before = [f.state(size) for size in sizes]
+    count = f.state((1, 1))
+    f._node("idet", [*f.names, *(a for a, _ in last), *(a for a, _ in before), count[0]],
+            [b for _, b in (*sums, *last, *before, count)])
+    f.reports.append({"kind": "idet", "at": at, "n": len(sums), "heights": [h for h, _ in sizes if h >= 5], **info})
     f.field = "?"  # the frames are marked from here on, each by what is in it
 
 
@@ -202,7 +211,8 @@ def _siti(f, o):
     h, w = f.size(0)
     if w < 3 or h < 3:
         raise ValueError(f"siti: {w}x{h}")
-    _hand(f, "siti", [0], {"full": bool(f.full)})
+    f.flush()
+    _measure(f, "siti", [(h, w), (h - 2, 3 * (w - 2))], "siti", [f.names[0]], {"size": [h, w]}, full=int(bool(f.full)))
 
 
 def _blurdetect(f, o):
@@ -216,8 +226,10 @@ def _blurdetect(f, o):
         bw, bh = w, h
     if w < 3 or h < 3 or bw > w or bh > h:
         raise ValueError(f"blurdetect: blocks of {bw}x{bh} in {w}x{h}")
-    _hand(f, "blurdetect", [0], {"low": int(low * 255 + .5), "high": int(high * 255 + .5), "radius": _int(o, "radius", 50, 1, 100),
-                                  "pct": _int(o, "block_pct", 80, 1, 100), "bw": bw, "bh": bh})
+    f.flush()
+    _measure(f, "blurdetect", [(h, w)] * 3, "blur", [f.names[0]],
+             {"size": [h, w], "radius": _int(o, "radius", 50, 1, 100), "pct": _int(o, "block_pct", 80, 1, 100), "bw": bw, "bh": bh},
+             low=int(low * 255 + .5), high=int(high * 255 + .5))
 
 
 def _blockdetect(f, o):
@@ -250,6 +262,19 @@ def _corr(fs, _):
     return a
 
 
+def _vif(fs, _):
+    a, b = fs[0], fs[1]
+    _whole(a, "vif")
+    if (a.fmt, a.w, a.h) != (b.fmt, b.w, b.h):
+        raise ValueError("vif: of two videos of one size and format")
+    a.flush()
+    b.flush()
+    if min(a.size(0)) < 40:  # the filters of the smaller scales reflect at the sides only once
+        raise ValueError(f"vif: of {a.w}x{a.h}: at least 40 each way")
+    _measure(a, "vif", [a.size(0)] * 2, "hand", [a.names[0], b.names[0]], {"planes": [a.size(0)]})
+    return a
+
+
 def _two(f):
     return lambda fs, o: f(fs, o)
 
@@ -273,6 +298,7 @@ FILTERS = {
     "freezedetect": (_ALL, ["noise/n", "duration/d"], _one(_freezedetect)),
     "vmafmotion": (_YUV, [], _one(_vmafmotion)),
     "corr": (("gray", *P4, *YUVA, "gbrp", "gbrap"), [], _two(_corr)),
+    "vif": (("gray", *P4), [], _two(_vif)),
     "idet": (_YUV, ["intl_thres", "prog_thres", "rep_thres", "half_life", "analyze_interlaced_flag"], _one(_idet)),
     "siti": (("yuv420p", "yuv422p"), ["print_summary"], _one(_siti)),
     "blurdetect": (("gray", "gbrp", *P4, "gbrap", *YUVA), ["high", "low", "radius", "block_pct", "block_width", "block_height", "planes"], _one(_blurdetect)),
@@ -568,26 +594,21 @@ class _Idet(_Report):
 
     def __init__(self, info):
         super().__init__(info)
-        self.before, self.last = None, None
+        self.end_sums = None
         self.history, self.kind = [3] * 4, 3
         self.repeats, self.single, self.multi = [0] * 3, [0] * 4, [0] * 4
 
-    def compare(self, prev, cur, after):
+    def compare(self, sums):
+        """sums: of each plane (rows 2..h-3 of the current frame) the sums of rows against the frame before, the one after and
+        itself, and of its change from the one before (halved)."""
         alpha, gamma, delta = [0, 0], [0, 0], 0
-        for p, c, n in zip(prev, cur, after):
-            p, c, n = p.astype(np.int32), c.astype(np.int32), n.astype(np.int32)
-            if c.shape[0] < 5:
-                continue
-            around = c[1:-3] + c[3:-1]
-            own, mid = c[2:-2], np.arange(2, c.shape[0] - 2) & 1
-            for k, other in enumerate((p, n)):
-                rows = np.abs(around - 2 * other[2:-2]).sum(1, dtype=np.int64)
-                for y in (0, 1):
-                    alpha[y ^ k] += int(rows[mid == y].sum())
-            delta += int(np.abs(around - 2 * own).sum(dtype=np.int64))
-            rows = np.abs(2 * own - 2 * p[2:-2]).sum(1, dtype=np.int64)
+        for prev, after, own, change in sums:
+            mid = np.arange(2, 2 + len(own)) & 1
             for y in (0, 1):
-                gamma[y ^ 1] += int(rows[mid == y].sum())
+                alpha[y] += int(prev[mid == y].sum())
+                alpha[y ^ 1] += int(after[mid == y].sum())
+                gamma[y ^ 1] += 2 * int(change[mid == y].sum())
+            delta += int(own.sum())
         f = np.float32
         intl, prog, rep = (f(self.info[k]) for k in ("intl_thres", "prog_thres", "rep_thres"))
         if f(alpha[0]) > intl * f(alpha[1]):
@@ -620,13 +641,14 @@ class _Idet(_Report):
         self.multi[self.kind] += 1
 
     def take(self, got, n):
-        planes = [_plane(v, s) for v, s in zip(got, self.info["planes"])]
+        rows = [_int32(v).reshape(h - 4, 7).T for v, h in zip(got, self.info["heights"])]
         if n:
-            self.compare(self.before or self.last, self.last, planes)
-        self.before, self.last = self.last, planes
+            self.compare([r[:4] for r in rows])
+        # the frame after which there is none: it is its own frame after
+        self.end_sums = [(r[4], r[5], r[5], r[6]) for r in rows]
 
     def summary(self):
-        self.compare(self.before or self.last, self.last, self.last)
+        self.compare(self.end_sums)
         self.say("Repeated Fields: Neither:%6d Top:%6d Bottom:%6d" % tuple(self.repeats))
         for name, c in (("Single", self.single), ("Multi", self.multi)):
             self.say("%s frame detection: TFF:%6d BFF:%6d Progressive:%6d Undetermined:%6d" % (name, *c))
@@ -646,14 +668,10 @@ class _Siti(_Report):
         return np.float32(math.sqrt(np.cumsum((off * off).astype(np.float64))[-1] / v.size))
 
     def take(self, got, n):
-        v = _plane(got[0], self.info["planes"][0]).astype(np.int32)
-        if not self.info["full"]:
-            v = 255 * np.clip(v - 16, 0, 219) // 219
-        x = v[:-2] + 2 * v[1:-1] + v[2:]
-        x = x[:, :-2] - x[:, 2:]
-        y = v[:, :-2] + 2 * v[:, 1:-1] + v[:, 2:]
-        y = y[:-2] - y[2:]
-        si = self.deviation(np.sqrt((x * x + y * y).astype(np.float64)))
+        h, w = self.info["size"]
+        v = _plane(got[0], (h, w)).astype(np.int32)
+        low, mid, high = _plane(got[1], (h - 2, 3, w - 2)).transpose(1, 0, 2).astype(np.int32)
+        si = self.deviation(np.sqrt((low | mid << 8 | high << 16).astype(np.float64)))
         ti = self.deviation(v - self.before if n else np.zeros_like(v))
         self.before = v
         for k, one in enumerate((si, ti)):
@@ -710,42 +728,9 @@ class _Blurdetect(_Report):
         self.total = 0.0
 
     def take(self, got, n):
-        src = _plane(got[0], self.info["planes"][0]).astype(np.int32)
-        h, w = src.shape
-        soft = src.copy()
-        if h > 4 and w > 4:
-            total = 0
-            for dy, weights in enumerate(((15, 12, 5), (12, 9, 4), (5, 4, 2))):
-                for sy in {dy, -dy}:
-                    row = src[2 + sy:h - 2 + sy]
-                    total = total + sum(weights[abs(dx)] * row[:, 2 + dx:w - 2 + dx] for dx in (-2, -1, 0, 1, 2))
-            soft[2:-2, 2:-2] = total // 159
-        x = soft[:-2] + 2 * soft[1:-1] + soft[2:]
-        gx = (x[:, 2:] - x[:, :-2]).astype(np.int64)
-        y = soft[:, :-2] + 2 * soft[:, 1:-1] + soft[:, 2:]
-        gy = (y[2:] - y[:-2]).astype(np.int64)
-        strength = np.zeros((h, w), np.int64)
-        strength[1:-1, 1:-1] = np.abs(gx) + np.abs(gy)
-        ax, ay = np.abs(gx), np.where(gx < 0, -gy, gy) * 65536
-        low, high = 27146 * ax, 158218 * ax
-        way = np.full((h, w), 3)
-        inner = way[1:-1, 1:-1]
-        inner[(gx != 0) & (ay > -high) & (ay < -low)] = 0
-        inner[(gx != 0) & (ay > -low) & (ay < low)] = 2
-        inner[(gx != 0) & (ay > low) & (ay < high)] = 1
-        edges = np.zeros((h, w), np.int64)
-        s = strength
-        mid = s[1:-1, 1:-1]
-        for k, (a, b) in enumerate((((2, 0), (0, 2)), ((0, 0), (2, 2)), ((1, 0), (1, 2)), ((0, 1), (2, 1)))):
-            keep = (inner == k) & (mid > s[a[0]:a[0] + h - 2, a[1]:a[1] + w - 2]) & (mid > s[b[0]:b[0] + h - 2, b[1]:b[1] + w - 2])
-            edges[1:-1, 1:-1][keep] = np.minimum(mid[keep], 255)
-        strong = edges > self.info["high"]
-        near = np.zeros((h, w), bool)
-        for dy in (0, 1, 2):
-            for dx in (0, 1, 2):
-                if (dy, dx) != (1, 1):
-                    near[1:-1, 1:-1] |= strong[dy:dy + h - 2, dx:dx + w - 2]
-        edges = np.where(strong | (edges > self.info["low"]) & near, edges, 0)
+        h, w = self.info["size"]
+        soft, edges, way = (_plane(v, (h, w)) for v in got)
+        soft = soft.astype(np.int32)
         bw, bh = self.info["bw"], self.info["bh"]
         at_y, at_x = np.nonzero(edges[:h // bh * bh, :w // bw * bw])
         widths = _widths(soft, at_y, at_x, way[at_y, at_x], self.info["radius"])
@@ -790,7 +775,8 @@ class _Blockdetect(_Report):
     def measure(v, axis):
         """Of each place along `axis` that has 3 before and 4 behind it: the step to the next over the steps around."""
         d = np.abs(np.diff(v, axis=axis))
-        take = lambda k: np.take(d, np.arange(3 + k, v.shape[axis] - 4 + k), axis=axis)
+        n = v.shape[axis]
+        take = lambda k: d[:, 3 + k:n - 4 + k] if axis else d[3 + k:n - 4 + k]
         around = sum(take(k) for k in (1, 2, 3, -1, -2, -3))
         return take(0).astype(np.float32) / np.maximum(around, 1).astype(np.float32)
 
@@ -799,13 +785,13 @@ class _Blockdetect(_Report):
         g, ret = self.grad, np.float32(0)
         if w > 7 and h > 1:
             got = self.measure(src[1:], 1)
-            g[(np.arange(1, h)[:, None] * w + np.arange(3, w - 4)).ravel()] = got.ravel()
+            g[:h * w].reshape(h, w)[1:, 3:w - 4] = got
             g[3:w - 4] = _running(got, g[3:w - 4][None], axis=0)[-1]
             ret = self.periods(np.arange(3, w - 4), lambda i: g[i], ret)
         if h > 7 and w > 1:
             got = self.measure(src[:, 1:], 0)
             rows = np.arange(3, h - 4)
-            g[(rows[:, None] * w + np.arange(1, w)).ravel()] = got.ravel()
+            g[:h * w].reshape(h, w)[3:h - 4, 1:] = got
             g[rows * w] = _running(got, g[rows * w][:, None], axis=1)[:, -1]
             ret = self.periods(rows, lambda j: g[j * w], ret)
         return ret
@@ -866,9 +852,97 @@ class _Corr(_Report):
         self.say("corr%s average:%f min:%f max:%f" % (each, self.total / self.n, self.least, self.most))
 
 
+# vf_vif.c's four filters
+_VIF = [np.array(v.split(), np.float64).astype(np.float32) for v in (
+    "0.00745626912 0.0142655009 0.0250313189 0.0402820669 0.0594526194 0.0804751068 0.0999041125 0.113746084 0.118773937 "
+    "0.113746084 0.0999041125 0.0804751068 0.0594526194 0.0402820669 0.0250313189 0.0142655009 0.00745626912",
+    "0.0189780835 0.0558981746 0.120920904 0.192116052 0.224173605 0.192116052 0.120920904 0.0558981746 0.0189780835",
+    "0.054488685 0.244201347 0.402619958 0.244201347 0.054488685",
+    "0.166378498 0.667243004 0.166378498")]
+# glibc's log2f (e_log2f.c, its table and polynomial): numpy's own log2 is not the same to the last bit
+_INVC = np.array([float.fromhex(v) for v in (
+    "0x1.661ec79f8f3bep+0 0x1.571ed4aaf883dp+0 0x1.49539f0f010bp+0 0x1.3c995b0b80385p+0 0x1.30d190c8864a5p+0 0x1.25e227b0b8eap+0 "
+    "0x1.1bb4a4a1a343fp+0 0x1.12358f08ae5bap+0 0x1.0953f419900a7p+0 0x1p+0 0x1.e608cfd9a47acp-1 0x1.ca4b31f026aap-1 "
+    "0x1.b2036576afce6p-1 0x1.9c2d163a1aa2dp-1 0x1.886e6037841edp-1 0x1.767dcf5534862p-1").split()])
+_LOGC = np.array([float.fromhex(v) for v in (
+    "-0x1.efec65b963019p-2 -0x1.b0b6832d4fca4p-2 -0x1.7418b0a1fb77bp-2 -0x1.39de91a6dcf7bp-2 -0x1.01d9bf3f2b631p-2 "
+    "-0x1.97c1d1b3b7afp-3 -0x1.2f9e393af3c9fp-3 -0x1.960cbbf788d5cp-4 -0x1.a6f9db6475fcep-5 0x0p+0 0x1.338ca9f24f53dp-4 "
+    "0x1.476a9543891bap-3 0x1.e840b4ac4e4d2p-3 0x1.40645f0c6651cp-2 0x1.88e9c2c1b9ff8p-2 0x1.ce0a44eb17bccp-2").split()])
+_POLY = [float.fromhex(v) for v in "-0x1.712b6f70a7e4dp-2 0x1.ecabf496832ep-2 -0x1.715479ffae3dep-1 0x1.715475f35c8b8p0".split()]
+
+
+def _log2f(x):
+    """Of float32 numbers that are normal and above 0."""
+    ix = x.view(np.uint32).astype(np.int64)
+    tmp = ix - 0x3f330000
+    i = (tmp >> 19) & 15
+    r = (ix - (tmp & ~0x7fffff)).astype(np.uint32).view(np.float32).astype(np.float64) * _INVC[i] - 1
+    r2 = r * r
+    y = _POLY[0] * r2 + (_POLY[1] * r + _POLY[2])
+    y = y * r2 + (_POLY[3] * r + (_LOGC[i] + (tmp >> 23)))
+    return np.where(ix == 0x3f800000, 0.0, y).astype(np.float32)
+
+
+def _blurred(x, taps):
+    """vif_filter1d: along the columns, then along the rows, each sum from the first tap on."""
+    for axis in (0, 1):
+        n, half = x.shape[axis], len(taps) // 2
+        at = np.abs(np.arange(-half, n + half))
+        at = np.where(at >= n, 2 * n - at - 1, at)
+        total = np.zeros_like(x)
+        for k, c in enumerate(taps):
+            total += c * np.take(x, at[k:k + n], axis)
+        x = total
+    return x
+
+
+def _vif_scores(ref, main):
+    """compute_vif2 on two planes of float32."""
+    f, scores = np.float32, []
+    eps, two, one, zero = f(1e-10), f(2), f(1), f(0)
+    for scale, taps in enumerate(_VIF):
+        if scale:
+            h, w = ref.shape
+            ref, main = (_blurred(v, taps)[:h // 2 * 2:2, :w // 2 * 2:2] for v in (ref, main))
+        mu1, mu2 = _blurred(ref, taps), _blurred(main, taps)
+        s1 = np.maximum(_blurred(ref * ref, taps) - mu1 * mu1, zero)
+        s2 = np.maximum(_blurred(main * main, taps) - mu2 * mu2, zero)
+        s12 = np.maximum(_blurred(ref * main, taps) - mu1 * mu2, zero)
+        g = s12 / (s1 + eps)
+        sv = s2 - g * s12
+        flat = s1 < eps
+        g, sv, s1 = np.where(flat, zero, g), np.where(flat, s2, sv), np.where(flat, zero, s1)
+        still = s2 < eps
+        g, sv = np.where(still, zero, g), np.where(still, zero, sv)
+        sv, g = np.where(g < 0, s2, sv), np.where(g < 0, zero, g)
+        sv, g = np.maximum(sv, eps), np.minimum(g, f(100))
+        num = _log2f(one + g * g * s1 / (sv + two))
+        den = _log2f(one + s1 / two)
+        num, den = (np.add.accumulate(np.add.accumulate(v, axis=1, dtype=f)[:, -1], dtype=f)[-1] for v in (num, den))
+        scores.append(float(one if den <= np.finfo(f).eps else num / den))
+    return scores
+
+
+class _Vif(_Report):
+    def __init__(self, info):
+        super().__init__(info)
+        self.total, self.least, self.most = [0.0] * 4, [math.inf] * 4, [-math.inf] * 4
+
+    def take(self, got, n):
+        size = self.info["planes"][0]
+        main, ref = (_plane(got[i], size).astype(np.float32) - np.float32(128) for i in (0, 1))
+        for i, score in enumerate(_vif_scores(ref, main)):
+            self.total[i] += score
+            self.least[i], self.most[i] = min(self.least[i], score), max(self.most[i], score)
+
+    def summary(self):
+        for i in range(4):
+            self.say("VIF scale=%d average:%f min:%f: max:%f" % (i, self.total[i] / self.n, self.least[i], self.most[i]))
+
+
 _REPORTS = {"psnr": _Psnr, "identity": _Identity, "msad": _Identity, "ssim": _Ssim, "blackdetect": _Blackdetect, "bbox": _Bbox,
             "cropdetect": _Cropdetect, "scdet": _Scdet, "freezedetect": _Freezedetect, "vmafmotion": _Vmafmotion,
-            "corr": _Corr, "idet": _Idet, "siti": _Siti, "blurdetect": _Blurdetect, "blockdetect": _Blockdetect, "blackframe": _Blackframe}
+            "corr": _Corr, "vif": _Vif, "idet": _Idet, "siti": _Siti, "blurdetect": _Blurdetect, "blockdetect": _Blockdetect, "blackframe": _Blackframe}
 
 
 class Reports:
