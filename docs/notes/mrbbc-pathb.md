@@ -6879,6 +6879,18 @@ and 37.0 million with the C backend, 1.6 % apart.
   only move to rarely run code (looser rules cost more in register moves than the stores they saved). Marking the
   remaining slow ways (`mrbbc_binop_at`, `mrbbc_getidx_at`, `mrbbc_flt_box`) rare leaves optcarrot's instructions as
   they were (38.11 against 38.07 million); what it does to the time is under SLOW_RARE.
+- **ACCESSOR_CELL** (`accessor_ic`; `--no-accessor-cell`). With `--thread-state` the inlined sites of one accessor share
+  one cache cell (IvarIC), where each had its own. A send that the readers of several classes can answer is a chain of
+  tests with a site for each reader, so a program has many times more such sites than sends: nfld had 46 447 cells of
+  instance variables, 39 305 of them at accessors' sites of 554 names, and they were 2.2 MB of the 3.35 MB that the C
+  library clears for every new thread (the first start of three workers: 3.4 ms). A cell answers for itself whatever
+  site filled it (the object and the epoch of its short way, the class and slot of the next), so sharing is no
+  assumption about the program; what the sites share is which object's read is the shortest. The state is 1.36 MB.
+  Without `--thread-state` the cells are the program's and cost nothing to start, and each site keeps its own.
+  Measured (2026-12-31, 21 alternating runs): nfld's debug link 66 to 63 ms, its RISC-V link 120 to 113 ms; on one thread
+  109 and 109 ms, 190 and 185 ms. Test: `tests/mrbbc/lower/thread_ractor_accessor_cell.rb` (the same names on classes
+  with other layouts, objects in turn at one site, subclasses, a variable not yet set, in eight Ractors at once) and
+  its count of cells in `run.sh`.
 - **SLOW_RARE** (`slow_rare`, `emit_cmp_direct`; `--no-slow-rare`). The runtime's call of an operator that has an inline
   way in front of it (`+ - * / %`, the orderings, `& | ^ >>`: `mrbbc_binop_at` behind the test for small integers, and
   what follows CMP_DIRECT's comparison: the copies of the operands, the call and the jump) starts a block with

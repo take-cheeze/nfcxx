@@ -524,6 +524,7 @@ struct Shared {
   std::map<std::string, int> sym_ids;            // LowerOptions::sym_ids: a name -> its number of first use (sym_arg)
   std::vector<std::string> sym_id_items;          // the data items by number of first use
   int ivar_ics = 0;                              // the inline-cache cells of the ivar sites (ivar_ic)
+  std::map<int, std::string> accessor_cells;     // ACCESSOR_CELL: the one cell of each accessor's inlined sites (accessor_ic)
   std::map<const mrb::Irep *, int> method_ids;   // a method body -> its number (the function mrb_m<number>)
   std::vector<const mrb::Irep *> methods;        // the method bodies by number
   std::map<const mrb::Irep *, unsigned> multi_ret;  // multi_ret's answers (0: not such a body)
@@ -4575,6 +4576,20 @@ std::string ivar_ic(Shared &sh) {
   return "@\"" + item + "\"";
 }
 
+// ACCESSOR_CELL (--no-accessor-cell): the cell of an inlined accessor's site. Where the cells are a thread's own
+// (--thread-state) every site of one accessor has the same cell: a send that several classes' readers can answer is a
+// chain of tests with a site for each, so a program has many times more of these sites than of sends (nfld: 39 000 of
+// its 46 000 cells), and a new thread's state, which the C library clears at its start, was mostly these cells (2.2 of
+// 3.3 MB). A cell answers for itself whatever site filled it (the object, the epoch, the class's slot), so what the
+// sites share is only which object's read is the shortest.
+bool g_accessor_cell = true;
+std::string accessor_ic(Shared &sh, int m) {
+  if (!g_accessor_cell || !g_thread_state) return ivar_ic(sh);
+  const auto at = sh.accessor_cells.find(m);
+  if (at != sh.accessor_cells.end()) return at->second;
+  return sh.accessor_cells.emplace(m, ivar_ic(sh)).first->second;
+}
+
 // The epoch half of an ivar cell's hit (emit_getiv, emit_setiv), inside the branch of self's match: now is true when the
 // cell's epoch (snap) is the runtime's. RT_DIRECT reads the epoch itself (mrbbc_rt_ivar_epoch, never 0, so a zeroed cell
 // fails here); otherwise a zero snap (an empty cell, whose epoch pointer is null) is tested first, in a branch of its own
@@ -7148,6 +7163,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_live_roots = options.live_roots;
   g_frame_dead = options.frame_dead;
   g_slow_rare = options.slow_rare;
+  g_accessor_cell = options.accessor_cell;
   g_ver_loops = options.ver_loops;
   g_ver_regions = options.ver_regions;
   g_shared_dispatch = options.shared_dispatch;
@@ -8471,6 +8487,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_live_roots = options.live_roots;
   g_frame_dead = options.frame_dead;
   g_slow_rare = options.slow_rare;
+  g_accessor_cell = options.accessor_cell;
   g_ver_loops = options.ver_loops;
   g_ver_regions = options.ver_regions;
   g_shared_dispatch = options.shared_dispatch;

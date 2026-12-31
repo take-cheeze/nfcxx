@@ -1481,6 +1481,19 @@ if [ "$VALUE" != 16 ] && { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ slow_rare == $MR
   fi
 fi
 
+# ACCESSOR_CELL: with --thread-state the inlined sites of one accessor share a cell, so thread_ractor_accessor_cell.rb has
+# far fewer cells of instance variables than sites; --no-accessor-cell, and a lowering without --thread-state, give each site
+# its own.
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ thread_ractor_accessor_cell == $MRBBC_LOWER_ONLY ]]; then
+  mrbc -o "$work/ac_cells.rite" "$dir/thread_ractor_accessor_cell.rb" > /dev/null 2>&1
+  ac_count() { "$work/lower" --value="$VALUE" --pointer="$POINTER" "$@" "$work/ac_cells.rite" 2> /dev/null | grep -c '^(global "mrbbc_ivic'; }
+  ac_shared=$(ac_count --thread-state); ac_own=$(ac_count --thread-state --no-accessor-cell); ac_plain=$(ac_count)
+  if [ "$ac_own" -lt 100 ] || [ $((3 * ac_shared)) -gt "$ac_own" ] || [ "$ac_plain" != "$ac_own" ]; then
+    echo "FAIL accessor_cell: $ac_shared cells with --thread-state (a third or less of the sites' expected), $ac_own with --no-accessor-cell (100 or more expected), $ac_plain without --thread-state (as many expected)"
+    fail=1
+  fi
+fi
+
 # FAST_ENTRY: fast_entry.rb's small methods start with the fast code (a label "feN" each); --no-fast-entry has none.
 # fast_entry_open_ops.rb, which defines & and |, has it for the methods without them only; fast_entry_calls.rb has functions of
 # fast code that other fast code calls (mrb_mN_fe); fast_entry_writes.rb's methods that write have an undo log; and in
