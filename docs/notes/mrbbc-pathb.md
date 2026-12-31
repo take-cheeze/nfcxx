@@ -1888,7 +1888,10 @@ runtime, and both nfcast-rb tiers need nothing. Only `spec_call` calls an entry,
 `spec_farg_call`, which works as follows:
 
 - The branch passes, as the entry's block, a raw slot of the caller's frame (`farg<pc>_<m>`, which the collector does
-  not scan).
+  not scan). A call lowered into a protected region's function (the body, a clause or the ensure of a `begin`; seen for a
+  `begin` inside a block) has the slot in that function, which declares it next to its `felog`: the entry is the slot's
+  only reader, so it need not outlive the call. The region function used to leave it out, and the emitter refused the
+  IR ("slot farg... not declared"); `spec_float_args_rescue.rb` covers it.
 - Word 0 of the slot is nil's word. The entry copies it into its block register, as it would for a blockless call.
 - The double of each parameter the entry takes goes at `8 * position`.
 - An argument the caller holds unboxed gives its double, and its place in the argument vector is set to 0.

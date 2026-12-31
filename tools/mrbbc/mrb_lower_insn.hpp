@@ -7949,9 +7949,12 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     rfn << "(function \"" << r->fn << "\" (ret void) (params (param " << kData << " \"data\" (ptr unsigned_char)))\n";
     rfn << "  (slot \"frame\" (struct \"MV\") " << kV() * std::max<std::size_t>(region_values, 1) << " " << kAlign() << ")\n";
     rfn << "  (slot \"gcf\" (struct \"MV\") @@GCF@@ " << g_pointer_bytes << ")\n";
-    // (a region's calls take the fast code of methods that write too: an undo log of its own, fe_wrap)
+    // (a region's calls take the fast code of methods that write too: an undo log of its own, fe_wrap; and a call of the
+    // region that passes Float arguments unboxed gives them in a slot of the region's function, spec_farg_call: the slot is
+    // read by the callee's entry only, so it lives as long as that call)
     for (const auto &s : rc.raw_slots) {
-      if (s.first == "felog") rfn << "  (slot \"" << s.first << "\" (struct \"MV\") " << s.second << " 8)\n";
+      if (s.first == "felog" || s.first.compare(0, 4, "farg") == 0)
+        rfn << "  (slot \"" << s.first << "\" (struct \"MV\") " << s.second << " 8)\n";
     }
     if (nest || mixed) {
       for (const Region *ch : regions) {
