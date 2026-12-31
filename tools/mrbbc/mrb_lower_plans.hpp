@@ -10959,6 +10959,64 @@ int fconv_code(const Shared &sh, const mrb::Irep &irep, const mrb::Insn &in) {
   return name == "to_i" ? kMToI : kMTruncate;
 }
 
+// FLT_ROUND: abs (1), ceil (2) or floor (3) with no argument, a send that takes its receiver, an operator's result, as an
+// unboxed Float, or 0; under FLT_CONV's conditions (no method of the name anywhere in the program, not module mode), in the
+// 8-byte word layout without counts. abs is the double's (its result stays unboxed for a reader that takes it so, else it
+// is boxed once); ceil and floor of a value well inside the small Integers are the Integer. A register whose flag is not
+// set, and a value out of that range (boxed first), take the send as before. --no-flt-round turns it off.
+int fround_kind(const Shared &sh, const mrb::Irep &irep, const mrb::Insn &in) {
+  if (!g_flt_round || !flt_inline() || !num_short() || g_module_mode || (in.op != mrb::OP_SEND && in.op != mrb::OP_SEND0)) return 0;
+  if (in.ext != 0 || (in.op == mrb::OP_SEND && in.args.at(2) != 0)) return 0;
+  if (in.args.at(1) >= irep.syms.size()) return 0;
+  const std::string name = sym_at(irep, in.args.at(1), in.pc);
+  const int kind = name == "abs" ? 1 : name == "ceil" ? 2 : name == "floor" ? 3 : 0;
+  if (kind == 0 || sh.defined.count(name) != 0 || sh.native_names.count(name) != 0 || sh.methods_named.count(name) != 0) return 0;
+  return kind;
+}
+
+// FLT_ROUND's code for the unboxed receiver u of R[a] (inside the test of its flag): abs into `keep` (the result stays
+// unboxed) or a box in R[a]; ceil and floor in range as the Integer in R[a]. Each of these ends at `done`; a ceil or floor
+// out of range (or of a NaN) leaves the box in R[a] for the send's code, which follows.
+void emit_fround(Ctx &c, int kind, unsigned a, const Unboxed &u, const Unboxed *keep, const std::string &done) {
+  c.line("(if " + u.flag + " (then");
+  if (kind == 1) {
+    // |d|: 0.0 - d below zero, else d + 0.0 (which makes -0.0 the 0.0 that fabs gives, and leaves a NaN one)
+    const std::string z = c.fresh(), neg = c.fresh(), r = c.fresh(), n = c.fresh();
+    c.line("(let " + z + " double (i2f double (const long 0)))");
+    c.line("(let " + neg + " bool (lt.f double " + u.d + " " + z + "))");
+    c.line("(let " + r + " double (fadd double " + u.d + " " + z + "))");
+    c.line("(if " + neg + " (then (let " + n + " double (fsub double " + z + " " + u.d + ")) (set " + r + " " + n + ")))");
+    if (keep != nullptr) {
+      c.line("(set " + keep->d + " " + r + ")");
+      c.line("(set " + keep->flag + " (const bool 1))");
+    } else {
+      c.line("(eval (call void &\"mrbbc_flt_box\" " + c.reg(a) + " " + r + "))");
+    }
+    c.line("(goto " + done + ")))");
+    return;
+  }
+  const std::string lo = c.fresh(), hi = c.fresh(), x = c.fresh(), y = c.fresh(), t = c.fresh(), f = c.fresh(), off = c.fresh(),
+                    v = c.fresh(), w = c.fresh(), tg = c.fresh(), q = c.fresh(), adj = c.fresh();
+  c.line("(let " + lo + " double (i2f double (const long -4000000000000000000)))");
+  c.line("(let " + hi + " double (i2f double (const long 4000000000000000000)))");
+  c.line("(let " + x + " bool (lt.f double " + lo + " " + u.d + "))");
+  c.line("(let " + y + " bool (lt.f double " + u.d + " " + hi + "))");
+  c.line("(if " + x + " (then (if " + y + " (then");
+  // the truncation, then one more away from it when it is on the wrong side of the value
+  c.line("(let " + t + " long (cf2i long " + u.d + "))");
+  c.line("(let " + f + " double (i2f double " + t + "))");
+  c.line("(let " + off + " bool (lt.f double " + (kind == 2 ? f + " " + u.d : u.d + " " + f) + "))");
+  c.line("(let " + v + " long (wadd long " + t + " (const long 0)))");
+  c.line("(if " + off + " (then (let " + adj + " long (" + (kind == 2 ? "wadd" : "wsub") + " long " + t + " (const long 1))) (set " + v +
+         " " + adj + ")))");
+  c.line("(let " + w + " long (wshl long " + v + " (const long 1)))");
+  c.line("(let " + tg + " long (or long " + w + " (const long 1)))");
+  c.line("(let " + q + " (ptr long) (offset " + c.reg(a) + " 0))");
+  c.line("(store long " + q + " " + tg + ")");
+  c.line("(goto " + done + ")))))");
+  c.line("(eval (call void &\"mrbbc_flt_box\" " + c.reg(a) + " " + u.d + "))))");
+}
+
 std::string emit_fnew_fast(Ctx &c, unsigned a, unsigned n, const std::vector<std::pair<unsigned, Unboxed>> &args) {
   Shared &sh = c.sh;
   sh.sinit_used = true;

@@ -704,6 +704,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
     // Call facts run second: recv_direct binds the one method with no lookup, and facts only narrow a candidate set.
     if (c.recv_pc == SIZE_MAX && c.new_pc == SIZE_MAX) call_facts_send_prepare(c, sh, in, tyf[idx]);
     std::string fnew_done;
+    Unboxed fround_keep;  // (FLT_ROUND: abs's result, when its reader takes it unboxed)
     if (const auto u = unboxed.find(x[0]); u != unboxed.end() && in.pc != pend_leave) {
       if (const int code = fconv_code(sh, irep, in); code >= 0) {  // (FLT_CONV)
         fnew_done = done_label(c);
@@ -727,6 +728,16 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         }
         c.line("(eval (call void &\"mrbbc_flt_send0\" " + c.reg(x[0]) + " " + u->second.d + " (const int " + num(code) +
                "))) (goto " + fnew_done + ")))");
+        unboxed.erase(u);
+      } else if (const int rk = fround_kind(sh, irep, in); rk != 0) {  // (FLT_ROUND)
+        fnew_done = done_label(c);
+        if (rk == 1 && float_unbox(idx)) {
+          fround_keep = Unboxed{c.fresh(), c.fresh()};
+          c.line("(let " + fround_keep.d + " double (i2f double (const " + wty() + " 0)))");
+          c.line("(let " + fround_keep.flag + " bool (const bool 0))");
+        }
+        const Unboxed from = u->second;
+        emit_fround(c, rk, x[0], from, fround_keep.d.empty() ? nullptr : &fround_keep, fnew_done);
         unboxed.erase(u);
       }
     }
@@ -5010,6 +5021,7 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
     }
     if (!lit_skip) definition_hook_calls(c, sh, irep, insns, idx);
     if (!fnew_done.empty()) c.line("(label " + fnew_done + ")");
+    if (!fround_keep.d.empty()) unboxed[x[0]] = fround_keep;
     emit_vargs_fallback(c, vsites, idx, vmark, vtaken);  // a fused call another path lowered (vargs_sites)
     spec_farg_fallback(c, vmark);  // and unboxed arguments no branch took (Float arguments passed unboxed)
     pblk_fallback(c, vmark);  // and a site's call (pblk_sites)
@@ -6968,6 +6980,8 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         return j;  // (Float items of Arrays)
       } else if (!ops_only && a == R && in.pc != pend_leave && fconv_code(sh, irep, in) >= 0) {
         return j;  // (FLT_CONV: the send writes R too)
+      } else if (!ops_only && a == R && in.pc != pend_leave && fround_kind(sh, irep, in) != 0) {
+        return j;  // (FLT_ROUND: the send writes R too)
       } else if (!ops_only && fnew_site(j) && R > a && R <= a + (in.args.at(2) & 0x0f)) {
         return dead_from(p.pc, j + 1, R) ? j : SIZE_MAX;
       } else if (!ops_only && in.op == mrb::OP_SETUPVAR && a == R && kind == Kind::Block &&

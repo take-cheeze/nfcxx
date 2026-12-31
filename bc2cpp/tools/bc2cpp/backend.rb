@@ -162,6 +162,8 @@ module Bc2cppBackend
     lower_args << '--no-iter-range-temp' if ENV['BC2CPP_MRBBC_NO_ITER_RANGE_TEMP'] == '1'
     # BC2CPP_MRBBC_NO_NUM_SHORT=1: the lowerer's --no-num-short (to_i and a two-item literal min/max always call the runtime)
     lower_args << '--no-num-short' if ENV['BC2CPP_MRBBC_NO_NUM_SHORT'] == '1'
+    # BC2CPP_MRBBC_NO_FLT_ROUND=1: the lowerer's --no-flt-round (abs, ceil and floor of an unboxed Float box it and send)
+    lower_args << '--no-flt-round' if ENV['BC2CPP_MRBBC_NO_FLT_ROUND'] == '1'
     lower_args.concat(type_flow_args(ENV['BC2CPP_MRBBC_TYPE_FLOW_IN'].to_s, table, natives))
     lower_args.concat(ENV.fetch('BC2CPP_MRBBC_WITHOUT_GEMS', '').split(',').reject(&:empty?).map { |g| "--without-gem=#{g}" })
     # BC2CPP_MRBBC_UNUSED_GEMS=1: the gems the program cannot name are taken out too (the lowerer's --without-unused-gems)

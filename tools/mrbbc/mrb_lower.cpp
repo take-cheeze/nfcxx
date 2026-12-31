@@ -1423,6 +1423,7 @@ bool g_enter_inline = true;
 // SEND_IC_INLINE (emit_find_ic): a send site takes its inline cache's hit in place
 bool g_send_ic_inline = true;
 bool g_iter_range_temp = true;  // ITER_RANGE_TEMP (iter_range_temp)
+bool g_flt_round = true;  // FLT_ROUND (fround_kind)
 bool g_num_short = true;  // NUM_SHORT (LowerOptions::no_num_short)
 bool g_attr_site = true;  // ATTR_SITE (LowerOptions::no_attr_site)
 bool g_fe_self_site = true;  // FE_SELF_SITE (LowerOptions::no_fe_self_site)
@@ -7430,6 +7431,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_fe_self_site = !options.no_fe_self_site;
   g_attr_self_site = !options.no_attr_self_site;
   g_num_short = !options.no_num_short;
+  g_flt_round = !options.no_flt_round;
   g_inline_calls = !options.no_inline_calls;
   g_jump_thread = options.jump_thread;
   g_cmp_direct = options.cmp_direct && !g_compact;
@@ -8771,6 +8773,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_fe_self_site = !options.no_fe_self_site;
   g_attr_self_site = !options.no_attr_self_site;
   g_num_short = !options.no_num_short;
+  g_flt_round = !options.no_flt_round;
   g_inline_calls = !options.no_inline_calls;
   g_jump_thread = options.jump_thread;
   g_cmp_direct = options.cmp_direct && !g_compact;

@@ -228,6 +228,8 @@ struct LowerOptions {
   bool refuse_core_redef = false;
   // NUM_SHORT off (--no-num-short): to_i and a two-item literal min/max always call the runtime
   bool no_num_short = false;
+  // FLT_ROUND off (--no-flt-round): abs, ceil and floor of an unboxed Float box it and send
+  bool no_flt_round = false;
   bool no_def_rom = false;         // DEF_ROM off: a def table's run is made on the heap (mrbbc_def_table_slice)
   // Constant slots (on by default; --no-static-const turns them off): a GETCONST of a constant the program defines at a site
   // the lowering knows reads a slot that the site's CLASS, MODULE or SETCONST writes (mrbbc_getconst_ds), the lookup only while
