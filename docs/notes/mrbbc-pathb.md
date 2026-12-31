@@ -6276,8 +6276,60 @@ with its own `[]`, another class with `[]` and `[]=`, a Hash, a String, `nil`; t
 of the counter and of a product; `break` and `next`; a Float local unboxed before the loop and used after it; a loop in
 a block. `ver_kernel_redef.rb` redefines `Integer#&`, `Integer#%` and `Float#to_i`: the loop gets no body.
 
-Not done: a loop with a send that stays a call, an instance variable or an upvalue; hoisting the tests that do not
-change (an Array's length when the loop does not write it, the bounds of `to_i`, which `cf2i` tests once more).
+Not done: a loop with a send that stays a call, an instance variable or an upvalue.
+
+#### Tests a loop's unboxed body makes once (VER_HOIST, `--no-ver-hoist`)
+
+The body above tests, at every access, the index against the Array's length (with the length and the items' address
+read again, and a negative index turned around first), and at every sum and product of Integers the small range. In
+`dst[off + x] = cmap[src[ty * 64 + tx]]` most of that is known before the loop runs. `vk_hoist_plan`
+(`mrb_lower_plans.hpp`) walks the body once and names what an Integer register holds as
+`m * ctr + s * inv + [lo, hi]`:
+
+- `ctr` is the loop's **counter**: the body starts with `MOVE t ctr; MOVE t+1 lim; LE|LT t; JMPNOT t` (out of the
+  loop), ends with `ADDI|ADDILV ctr step; JMP` (the header), `step >= 1`, nothing else writes `ctr` or `lim`, and no
+  jump goes into the header's four instructions. Between the test and the step `ctr0 <= ctr <= lim` (`lim - 1` for
+  `<`), where `ctr0` is the counter's value when the body is entered;
+- `inv` is a register no instruction of the body writes (at most one in a value, with `s` of 1 or -1);
+- `[lo, hi]` is a range of constants: a literal, a closed constant, `x & mask` (0 .. mask), `x % literal`, `x >> k`
+  and `| ^` of ranges that are not negative, and sums and products of those.
+
+`+ -` add values, `*` takes a constant factor (`m <= 2^20`, the constants within 2^40). A jump target forgets the
+registers the body writes; the counter, the registers it does not write and the Arrays keep their names (a temporary
+that is a `MOVE` of an Array register the body does not write is that Array).
+
+A value with no counter and no register in it (`ty * 64 + tx` after two `& 63`) holds wherever the body runs: its
+product and its sum are not tested, and its index is not turned around. Everything else holds in a **second copy** of
+the body (labels `vkNh`), which the body's preamble enters when, once:
+
+- the counter, the bound and every register that is part of a value are within +-2^31 (so no value leaves the small
+  range, and the tests below cannot overflow);
+- each index that is such a value is inside its Array at the counter's first and last value
+  (`m * ctr0 + s * inv + lo >= 0`, `m * last + s * inv + hi < length`), or, for a range of constants, `hi < length`;
+- an Array that is stored into with such an index is not frozen.
+
+The second copy then reads the item at the index from the items' address read before the loop, with no test of the
+index, of the frozen bit or of the sums the values are made of; the item's kind is still tested at each read (a table of
+Floats may hold anything). When a test fails at the entry the first copy runs, with every test where it was, so a loop
+whose Array is too short still runs unboxed up to the index that leaves it. The tests are made again each time the
+body is entered (the guard is at the loop's header, and an exit comes back to it after one iteration of the generic
+code).
+
+Why the lengths hold: nothing in a body changes an Array's length, its items' address or its frozen bit. A store is
+into an index inside the Array (one past the end leaves the body before it, and the generic code grows the Array; the
+tests are then made again, against the new length), and the body calls nothing but `mrbbc_flt_box` (where a Float and
+another kind meet in one register): after that call, which may collect, the second copy jumps to the first copy's same
+instruction. Two registers that hold the same Array are no problem, as neither's length can change. The address of an
+Array's unboxed Floats (`fd`) is not kept: a read loads it each time.
+
+`ver_hoist.rb` runs such loops with Arrays that are too short at the first and at the last index, a bound below the
+start, bounds, starts and offsets past 32 bits and past the small range, a negative offset, a frozen destination, a
+destination that is the Array read (also one that the loop grows), items of other kinds, Floats no Integer holds, a
+step of 3, an index `6 * y + x` and `i - base`, a `next` before the step and a bound the loop writes (no counter).
+`run.sh` counts the second copy in the IR of the shapes that have one and of those that do not.
+
+Measured on DOOM Ruby (instructions a frame, callgrind): `draw_span` 8.84M to 5.51M (about 150 to 93 instructions a
+pixel), `draw_wall_column_ex` 3.58M to 2.80M, the frame 64.4M to 60.3M.
 
 ### DOOM Ruby's render benchmark
 

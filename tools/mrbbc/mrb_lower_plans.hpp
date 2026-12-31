@@ -6355,6 +6355,205 @@ bool ver_kernel_valid(const Shared &sh, const mrb::Irep &irep, const std::vector
   return true;
 }
 
+// VER_HOIST (docs/notes/mrbbc-pathb.md, "Tests a loop's unboxed body makes once"): what emit_ver_kernel may know of the
+// Integers of an unboxed body without testing them at each use. A value is `m * ctr + s * inv + [lo, hi]`: ctr is the loop's
+// counter (a loop that starts `ctr <= lim` or `ctr < lim` and ends `ctr += step`, nothing else writing either), inv a
+// register the body does not write, and the rest a range of constants (a literal, the result of `& mask`, of `% literal`).
+// A value with no counter and no register in it holds wherever the body runs; the others hold in the body's second copy,
+// which is entered when the tests of vk_hoist's users pass once, before the loop (emit_ver_kernel). Nothing in a body
+// changes an Array's length, its items' address or its frozen bit (it calls nothing but the box of a Float, after which
+// the second copy is left), so a test of an index against a length that held at the entry holds for the run.
+// --no-ver-hoist turns it off.
+bool g_ver_hoist = true;
+struct VkSym {
+  bool known = false;
+  long long m = 0;       // the counter's factor (0 <= m <= kVkMMax)
+  int s = 0;             // the invariant register's sign (0: none)
+  unsigned inv = 0;
+  long long lo = 0, hi = 0;  // (within +-kVkCMax)
+  bool pure() const { return known && m == 0 && s == 0; }
+};
+constexpr long long kVkMMax = 1LL << 20, kVkCMax = 1LL << 40, kVkBase = 1LL << 31;
+struct VkAt {
+  VkSym a, b, res;       // the operands (registers a and a + 1) before the instruction, and its Integer result
+  unsigned arr = ~0u;    // a GETIDX's or a SETIDX's Array: the register the body does not write that it was copied from
+};
+struct VkHoist {
+  bool counter = false;  // the loop has the counter's shape
+  bool strict = false;   // `ctr < lim`
+  unsigned ctr = 0, lim = 0;
+  std::map<std::size_t, VkAt> at;
+};
+VkSym vk_sym_range(long long lo, long long hi) {
+  VkSym o;
+  if (lo > hi || lo < -kVkCMax || hi > kVkCMax) return o;
+  o.known = true;
+  o.lo = lo;
+  o.hi = hi;
+  return o;
+}
+// p + sign * q
+VkSym vk_sym_add(const VkSym &p, const VkSym &q, int sign) {
+  VkSym o;
+  if (!p.known || !q.known) return o;
+  o.m = p.m + sign * q.m;
+  o.lo = p.lo + (sign > 0 ? q.lo : -q.hi);
+  o.hi = p.hi + (sign > 0 ? q.hi : -q.lo);
+  const int qs = sign * q.s;
+  if (p.s != 0 && qs != 0) {
+    if (p.inv != q.inv || p.s == qs) return o;  // (two registers, or one twice)
+  } else if (p.s != 0) {
+    o.s = p.s, o.inv = p.inv;
+  } else if (qs != 0) {
+    o.s = qs, o.inv = q.inv;
+  }
+  o.known = o.m >= 0 && o.m <= kVkMMax && o.lo >= -kVkCMax && o.hi <= kVkCMax;
+  return o;
+}
+VkSym vk_sym_mul(const VkSym &p, const VkSym &q) {
+  VkSym o;
+  if (!p.known || !q.known) return o;
+  if (p.pure() && q.pure()) {
+    if (p.lo < -kVkMMax || p.hi > kVkMMax || q.lo < -kVkMMax || q.hi > kVkMMax) return o;
+    const long long c[4] = {p.lo * q.lo, p.lo * q.hi, p.hi * q.lo, p.hi * q.hi};
+    return vk_sym_range(*std::min_element(c, c + 4), *std::max_element(c, c + 4));
+  }
+  const VkSym &k = p.pure() ? p : q, &x = p.pure() ? q : p;
+  if (!k.pure() || k.lo != k.hi || k.lo < 0 || k.lo > kVkMMax || (x.s != 0 && k.lo != 1)) return o;
+  o = x;
+  o.m = x.m * k.lo;
+  o.lo = x.lo * k.lo;
+  o.hi = x.hi * k.lo;
+  if (k.lo == 0) o.s = 0;
+  o.known = o.m <= kVkMMax && o.lo >= -kVkCMax && o.hi <= kVkCMax;
+  return o;
+}
+VkHoist vk_hoist_plan(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, const VerLoop &l,
+                      const TypeFacts &tyf, const std::set<std::size_t> &targets) {
+  VkHoist h;
+  if (!g_ver_hoist) return h;
+  const std::size_t c0 = l.copy, n = l.len, last = c0 + n - 1;
+  auto K = [&](std::size_t idx, unsigned r) {
+    const auto it = tyf[idx].find(r);
+    return vk_kind(it == tyf[idx].end() ? static_cast<int>(kTyNone) : it->second);
+  };
+  auto target_of = [&](const mrb::Insn &in) { return jump_target(in, s16(in.op == mrb::OP_JMP ? in.args.at(0) : in.args.at(1))); };
+  std::map<unsigned, int> defs;  // the registers the body writes, and how many instructions do
+  for (std::size_t i = c0; i <= last; ++i) {
+    for (unsigned r : reg_use(insns[i]).def) ++defs[r];
+    if (ver_kop(sh, irep, insns[l.head + (i - c0)]) == kVkSet) ++defs[insns[i].args.at(0)];  // (the assignment's value)
+  }
+  auto fixed = [&](unsigned r) { return defs.count(r) == 0; };
+  // the counter's shape: MOVE t ctr; MOVE t+1 lim; LE|LT t; JMPNOT t (out) ... ADDI|ADDILV ctr step; JMP (the header)
+  if (n >= 7) {
+    const mrb::Insn &m0 = insns[c0], &m1 = insns[c0 + 1], &cmp = insns[c0 + 2], &br = insns[c0 + 3], &inc = insns[last - 1], &back = insns[last];
+    bool ok = m0.op == mrb::OP_MOVE && m1.op == mrb::OP_MOVE && (cmp.op == mrb::OP_LE || cmp.op == mrb::OP_LT) &&
+              br.op == mrb::OP_JMPNOT && back.op == mrb::OP_JMP && (inc.op == mrb::OP_ADDI || inc.op == mrb::OP_ADDILV);
+    if (ok) {
+      const unsigned t = m0.args.at(0), ctr = m0.args.at(1), lim = m1.args.at(1);
+      const long long step = inc.op == mrb::OP_ADDI ? inc.args.at(1) : inc.args.at(2);
+      ok = m1.args.at(0) == t + 1 && cmp.args.at(0) == t && br.args.at(0) == t && inc.args.at(0) == ctr && ctr != lim && step >= 1 &&
+           target_of(back) == insns[c0].pc && fixed(lim) && defs.count(ctr) != 0 && defs[ctr] == 1 && K(c0, ctr) == kVS &&
+           K(c0, lim) == kVS && K(c0 + 2, t) == kVS && K(c0 + 2, t + 1) == kVS && K(last - 1, ctr) == kVS;
+      const std::size_t out = target_of(br);
+      ok = ok && (out < insns[c0].pc || out > insns[last].pc);
+      // the header runs once an iteration, first: no jump goes into it, and only the last instruction goes to its start
+      for (std::size_t i = c0; ok && i < last; ++i) {
+        if (!is_jump_op(insns[i].op)) continue;
+        const std::size_t to = target_of(insns[i]);
+        if (to >= insns[c0].pc && to <= insns[c0 + 3].pc) ok = false;
+      }
+      if (ok) h.counter = true, h.ctr = ctr, h.lim = lim, h.strict = cmp.op == mrb::OP_LT;
+    }
+  }
+  std::map<unsigned, VkSym> T;      // the registers the body writes whose value it knows
+  std::map<unsigned, unsigned> A;   // those that are a copy of an Array register it does not write
+  for (std::size_t idx = c0; idx <= last; ++idx) {
+    const mrb::Insn &in = insns[idx];
+    const auto &x = in.args;
+    const unsigned a = x.empty() ? 0 : x[0];
+    if (idx == c0 || targets.count(idx) != 0) T.clear(), A.clear();
+    auto sym = [&](unsigned r) {
+      VkSym o;
+      if (K(idx, r) != kVS) return o;
+      if (h.counter && r == h.ctr) {
+        // (between the header's test and the step: ctr <= lim there)
+        if (idx <= c0 + 3 || idx >= last) return o;
+        o.known = true;
+        o.m = 1;
+        return o;
+      }
+      if (fixed(r)) {
+        o.known = K(c0, r) == kVS;  // (a register's range is tested with the counter's, before the loop)
+        o.s = 1;
+        o.inv = r;
+        return o;
+      }
+      const auto it = T.find(r);
+      return it == T.end() ? o : it->second;
+    };
+    auto arr = [&](unsigned r) {
+      if (K(idx, r) != kVA) return ~0u;
+      if (fixed(r)) return K(c0, r) == kVA ? r : ~0u;
+      const auto it = A.find(r);
+      return it == A.end() ? ~0u : it->second;
+    };
+    VkAt e;
+    int bin = 0;
+    long long konst = 0, imm = 0;
+    unsigned copy_arr = ~0u;
+    const int kop = ver_kop(sh, irep, insns[l.head + (idx - c0)], &bin, &konst);
+    if (kop == kVkGet || kop == kVkSet) {
+      e.arr = arr(a);
+      e.b = sym(a + 1);
+    } else if (kop == kVkBin) {
+      e.a = sym(a), e.b = sym(a + 1);
+      const VkSym &p = e.a, &q = e.b;
+      const bool pn = p.pure() && p.lo >= 0, qn = q.pure() && q.lo >= 0;
+      if (bin == kOpAnd && (pn || qn)) {
+        e.res = vk_sym_range(0, pn && qn ? std::min(p.hi, q.hi) : pn ? p.hi : q.hi);
+      } else if ((bin == kOpOr || bin == kOpXor) && pn && qn) {
+        long long top = 1;
+        while (top <= std::max(p.hi, q.hi)) top <<= 1;
+        e.res = vk_sym_range(0, top - 1);
+      } else if (bin == kOpShr && pn) {
+        e.res = vk_sym_range(0, p.hi);
+      } else if (bin == kOpMod && q.pure() && q.lo >= 1) {
+        e.res = vk_sym_range(0, q.hi - 1);
+      }
+    } else if (kop == kVkConst) {
+      e.res = vk_sym_range(konst, konst);
+    } else if (kop == kVkConv) {
+      if (K(idx, a) == kVS) e.res = sym(a);
+    } else if (in.op == mrb::OP_MOVE) {
+      e.res = sym(x.at(1));
+      copy_arr = arr(x[1]);
+    } else if (loadi_value(in, imm)) {
+      e.res = vk_sym_range(imm, imm);
+    } else if (in.op == mrb::OP_LOADL) {
+      if (x.at(1) < irep.pool.size() && irep.pool[x[1]].kind == mrb::Pool::Kind::Int) e.res = vk_sym_range(irep.pool[x[1]].i, irep.pool[x[1]].i);
+    } else if (in.op == mrb::OP_ADD || in.op == mrb::OP_SUB) {
+      e.a = sym(a), e.b = sym(a + 1);
+      e.res = vk_sym_add(e.a, e.b, in.op == mrb::OP_ADD ? 1 : -1);
+    } else if (in.op == mrb::OP_MUL) {
+      e.a = sym(a), e.b = sym(a + 1);
+      e.res = vk_sym_mul(e.a, e.b);
+    } else if (in.op == mrb::OP_ADDI || in.op == mrb::OP_SUBI || in.op == mrb::OP_ADDILV || in.op == mrb::OP_SUBILV) {
+      const long long iv = in.op == mrb::OP_ADDI || in.op == mrb::OP_SUBI ? x.at(1) : x.at(2);
+      const bool add = in.op == mrb::OP_ADDI || in.op == mrb::OP_ADDILV;
+      e.a = sym(a);
+      if (h.counter && a == h.ctr && idx == last - 1) e.a.known = true, e.a.m = 1;  // (the step itself)
+      e.res = vk_sym_add(e.a, vk_sym_range(iv, iv), add ? 1 : -1);
+    }
+    for (unsigned r : reg_use(in).def) T.erase(r), A.erase(r);
+    if (kop == kVkSet) T.erase(a), A.erase(a);
+    if (e.res.known && !fixed(a) && !(h.counter && a == h.ctr)) T[a] = e.res;
+    if (copy_arr != ~0u && !fixed(a)) A[a] = copy_arr;
+    h.at[idx] = e;
+  }
+  return h;
+}
+
 // VER_KERNEL: the unboxed body of a loop (see ver_kernel_plan), at the copy's header, which only the guard jumps to.
 void emit_ver_kernel(Ctx &c, const Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, const VerLoop &l,
                      const VerLoops &ver, const TypeFacts &tyf, const std::map<std::uint32_t, Unboxed> &flt_local) {
@@ -6367,7 +6566,9 @@ void emit_ver_kernel(Ctx &c, const Shared &sh, const mrb::Irep &irep, const std:
     return vk_kind(it == tyf[idx].end() ? static_cast<int>(kTyNone) : it->second);
   };
   auto alive = [&](std::size_t idx, unsigned r) { return idx < live.size() && r < live[idx].size() && live[idx][r]; };
-  auto klbl = [&](std::size_t idx) { return "\"vk" + std::to_string(insns[idx].pc) + "\""; };
+  int variant = 0;  // VER_HOIST: 1 while the body's second copy is emitted
+  auto klblv = [&](std::size_t idx, int var) { return "\"vk" + std::to_string(insns[idx].pc) + (var != 0 ? "h" : "") + "\""; };
+  auto klbl = [&](std::size_t idx) { return klblv(idx, variant); };
   auto xlbl = [&](std::size_t idx) { return "\"vx" + std::to_string(insns[idx].pc) + "\""; };
   auto L = [&](long long v) { return "(const long " + num(v) + ")"; };
   auto let = [&](const std::string &ty, const std::string &expr) {
@@ -6455,10 +6656,114 @@ void emit_ver_kernel(Ctx &c, const Shared &sh, const mrb::Irep &irep, const std:
     }
   };
   std::set<std::size_t> exits;  // the instructions the body leaves before
-  c.line("(label " + klbl(c0) + ")");
+  // VER_HOIST: what the body knows of its Integers (vk_hoist_plan), and the second copy's tests, made here once: each
+  // counter and register a value is made of within +-2^31 (so no value leaves the small range), each index that is such a
+  // value inside its Array for the counter's first and last value, an Array that is written not frozen.
+  const VkHoist hoist = vk_hoist_plan(sh, irep, insns, l, tyf, targets);
+  auto hat = [&](std::size_t idx) -> const VkAt & {
+    static const VkAt none;
+    const auto it = hoist.at.find(idx);
+    return it == hoist.at.end() ? none : it->second;
+  };
+  // an index: 2 when the second copy needs no test of it, 1 when it is known not to be negative
+  auto access = [&](std::size_t idx) {
+    const VkAt &e = hat(idx);
+    if (!e.b.known) return 0;
+    if (e.arr != ~0u && (!e.b.pure() || e.b.lo >= 0)) return 2;
+    return e.b.pure() && e.b.lo >= 0 ? 1 : 0;
+  };
+  auto plain_set = [&](std::size_t idx) { return K(idx, insns[idx].args.at(0) + 2) != kVF; };
+  std::map<unsigned, std::pair<std::string, std::string>> harr;  // an Array register -> its length and its items' address
+  bool two = false;
+  {
+    std::set<unsigned> base;
+    std::vector<std::size_t> acc;
+    auto needs = [&](const VkSym &y) {
+      if (!y.known || y.pure()) return;
+      two = true;
+      if (y.m != 0) base.insert(hoist.ctr), base.insert(hoist.lim);
+      if (y.s != 0) base.insert(y.inv);
+    };
+    for (std::size_t idx = c0; idx < c0 + n; ++idx) {
+      const int kop = ver_kop(sh, irep, insns[l.head + (idx - c0)]);
+      if (kop == kVkGet || kop == kVkSet) {
+        if (access(idx) != 2 || (kop == kVkSet && !plain_set(idx) && !sh.fitems)) continue;
+        two = true;
+        acc.push_back(idx);
+        needs(hat(idx).b);
+      } else if (kop == kVkPlain && (arith_op(insns[idx].op) || ver_math(insns[idx].op))) {
+        needs(hat(idx).res);  // (a sum or a product whose test the second copy leaves out)
+      }
+    }
+    if (two) {
+      const std::string pre = let("bool", "(const bool 1)");
+      auto must = [&](const std::string &ok) { c.line("(if " + ok + " (then) (else (set " + pre + " (const bool 0))))"); };
+      std::map<unsigned, std::string> bv;  // (the values as the loop is entered with them)
+      for (unsigned r : base) {
+        bv[r] = let("long", v.at(r).i);
+        const std::string t = let("long", "(wadd long " + bv[r] + " " + L(kVkBase) + ")");
+        must(let("bool", "(lt.u long " + t + " " + L(2 * kVkBase) + ")"));
+      }
+      // m * ctr + s * inv + k at the counter's value `at`
+      auto lin = [&](const VkSym &y, const std::string &at, long long k) {
+        std::string t = L(k);
+        if (y.m != 0) t = let("long", "(wadd long " + let("long", "(wmul long " + at + " " + L(y.m) + ")") + " " + t + ")");
+        if (y.s != 0) t = let("long", std::string(y.s > 0 ? "(wadd" : "(wsub") + " long " + t + " " + bv.at(y.inv) + ")");
+        return t;
+      };
+      std::string top;  // the counter's last value
+      if (base.count(hoist.lim) != 0 && hoist.counter)
+        top = hoist.strict ? let("long", "(wsub long " + bv.at(hoist.lim) + " " + L(1) + ")") : bv.at(hoist.lim);
+      std::set<std::string> seen;
+      for (std::size_t idx : acc) {
+        const VkAt &e = hat(idx);
+        if (harr.count(e.arr) == 0) {
+          const std::string p = v.at(e.arr).p, lp = let("(ptr long)", "(offset " + p + " 0)"), len = let("long", "(load long " + lp + ")"),
+                            ip = let("(ptr (ptr unsigned_char))", "(offset " + p + " " + num(2 * g_pointer_bytes) + ")"),
+                            items = let("(ptr unsigned_char)", "(load (ptr unsigned_char) " + ip + ")");
+          harr[e.arr] = {len, items};
+        }
+        const bool set = ver_kop(sh, irep, insns[l.head + (idx - c0)]) == kVkSet && plain_set(idx);
+        const std::string key = std::to_string(e.arr) + "/" + std::to_string(e.b.m) + "/" + std::to_string(e.b.s * static_cast<int>(e.b.inv + 1)) +
+                                "/" + std::to_string(e.b.lo) + "/" + std::to_string(e.b.hi);
+        if (set && seen.insert("f" + std::to_string(e.arr)).second) {
+          const std::string fp = let("(ptr unsigned_char)", "(offset " + v.at(e.arr).p + " -" + std::to_string(kFlagsBeforeObject) + ")"),
+                            f = let("unsigned_char", "(load unsigned_char " + fp + ")"),
+                            fm = let("unsigned_char", "(and unsigned_char " + f + " (const unsigned_char 2))");
+          must(let("bool", "(eq unsigned_char " + fm + " (const unsigned_char 0))"));
+        }
+        if (!seen.insert(key).second) continue;
+        const std::string &len = harr.at(e.arr).first;
+        if (e.b.pure()) {
+          must(let("bool", "(lt.s long " + L(e.b.hi) + " " + len + ")"));
+        } else {
+          const std::string first = e.b.m != 0 ? bv.at(hoist.ctr) : L(0), lastv = e.b.m != 0 ? top : L(0);
+          must(let("bool", "(le.s long " + L(0) + " " + lin(e.b, first, e.b.lo) + ")"));
+          must(let("bool", "(lt.s long " + lin(e.b, lastv, e.b.hi) + " " + len + ")"));
+        }
+      }
+      c.line("(if " + pre + " (then (goto " + klblv(c0, 1) + ")))");
+    }
+  }
+  // whether the instruction's Integer result is known to be a small one (so its tests are left out)
+  auto res_known = [&](std::size_t idx) { return variant == 1 ? hat(idx).res.known : hat(idx).res.pure(); };
+  // The address of item i of the Array p (open_if_element), without the tests the plan has made
+  auto element = [&](std::size_t idx, const std::string &p, const std::string &i, int &opened, std::string *off) {
+    const int a = access(idx);
+    if (variant == 1 && a == 2 && harr.count(hat(idx).arr) != 0) {
+      const std::string o = let("long", "(wmul long " + i + " " + L(8) + ")"),
+                        e = let("(ptr unsigned_char)", "(offset " + harr.at(hat(idx).arr).second + " " + o + ")");
+      if (off != nullptr) *off = o;
+      return e;
+    }
+    return open_if_element(c, p, i, a >= 1 && hat(idx).b.pure(), opened, off);
+  };
   std::size_t cmp_at = SIZE_MAX;  // a comparison's answer for the jump right after it
   unsigned cmp_reg = 0;
   std::string cmp_bool;
+  for (variant = 0; variant < (two ? 2 : 1); ++variant) {
+  c.line("(label " + klbl(c0) + ")");
+  cmp_at = SIZE_MAX;
   for (std::size_t idx = c0; idx < c0 + n; ++idx) {
     const mrb::Insn &in = insns[idx];
     const auto &x = in.args;
@@ -6541,6 +6846,7 @@ void emit_ver_kernel(Ctx &c, const Shared &sh, const mrb::Irep &irep, const std:
           throw std::runtime_error("internal: an unboxed loop body's register changes its form on an edge");
         }
       }
+      return boxed;  // (a call: the second copy's tests hold no more, VER_HOIST)
     };
     // The code on the edge to insns[to]: inside the body, a live register whose form the facts lose there (a join, a
     // register the facts forget) is put in its word; outside it, the live registers are written back.
@@ -6550,8 +6856,8 @@ void emit_ver_kernel(Ctx &c, const Shared &sh, const mrb::Irep &irep, const std:
         c.line("(goto " + lbl(insns[to].pc) + ")");
         return;
       }
-      convert(to);
-      c.line("(goto " + klbl(to) + ")");
+      const bool boxed = convert(to);
+      c.line("(goto " + klblv(to, boxed ? 0 : variant) + ")");
     };
     auto target = [&]() {
       return index.find(jump_target(in, s16(in.op == mrb::OP_JMP ? in.args.at(0) : in.args.at(1))));
@@ -6568,7 +6874,7 @@ void emit_ver_kernel(Ctx &c, const Shared &sh, const mrb::Irep &irep, const std:
       int opened = 0;
       ary_index_core(c, sh, "[]", p, opened);
       std::string off;
-      const std::string e = open_if_element(c, p, i, false, opened, &off), w = load_word(c, e);
+      const std::string e = element(idx, p, i, opened, &off), w = load_word(c, e);
       const std::string isf = let("bool", "(eq long " + w + " " + L(8) + ")");
       if (expect == kTyFlt) {
         // a Float item: unboxed in the Array (the word 8), or a box
@@ -6603,7 +6909,7 @@ void emit_ver_kernel(Ctx &c, const Shared &sh, const mrb::Irep &irep, const std:
         c.line("(if " + fok + " (then");
         ++opened;
         std::string off;
-        const std::string e = open_if_element(c, p, i, false, opened, &off);
+        const std::string e = element(idx, p, i, opened, &off);
         const std::string fwp = let("(ptr long)", "(offset " + p + " " + num(3 * g_pointer_bytes) + ")"),
                           fw = let("long", "(load long " + fwp + ")"), have = let("bool", "(ne long " + fw + " " + L(0) + ")");
         c.line("(if " + have + " (then");
@@ -6614,9 +6920,12 @@ void emit_ver_kernel(Ctx &c, const Shared &sh, const mrb::Irep &irep, const std:
       } else if (kv != kVF) {
         const std::string fm = let("unsigned_char", "(and unsigned_char " + f + " (const unsigned_char 2))"),
                           fok = let("bool", "(eq unsigned_char " + fm + " (const unsigned_char 0))");
-        c.line("(if " + fok + " (then");
-        ++opened;
-        const std::string e = open_if_element(c, p, i, false, opened), ep = let("(ptr long)", "(offset " + e + " 0)");
+        // (VER_HOIST: the second copy tested the frozen bit before the loop)
+        if (!(variant == 1 && access(idx) == 2 && harr.count(hat(idx).arr) != 0)) {
+          c.line("(if " + fok + " (then");
+          ++opened;
+        }
+        const std::string e = element(idx, p, i, opened, nullptr), ep = let("(ptr long)", "(offset " + e + " 0)");
         const std::string w = kv == kVS ? tagged(v.at(a + 2).i) : v.at(a + 2).w;
         c.line("(store long " + ep + " " + w + ")");
         c.line("(goto " + ok + ")");
@@ -6685,11 +6994,12 @@ void emit_ver_kernel(Ctx &c, const Shared &sh, const mrb::Irep &irep, const std:
         if (op == kOpAdd || op == kOpSub) {
           // (two small integers: the sum is in the word's range)
           const std::string r = let("long", std::string(op == kOpAdd ? "(wadd" : "(wsub") + " long " + p + " " + q + ")");
-          small_or_leave(r);
+          if (!res_known(idx)) small_or_leave(r);
           def_int(a, r);
         } else if (op == kOpMul) {
           // (factors within 32 bits: the product is a small integer)
           for (const std::string &t : {p, q}) {
+            if (res_known(idx)) break;
             const std::string s = let("long", "(wadd long " + t + " " + L(2147483648LL) + ")"),
                               ok = let("bool", "(lt.u long " + s + " " + L(4294967296LL) + ")");
             c.line("(if " + ok + " (then) (else " + leave() + "))");
@@ -6765,8 +7075,10 @@ void emit_ver_kernel(Ctx &c, const Shared &sh, const mrb::Irep &irep, const std:
     }
     if (!jumped) {
       if (idx + 1 >= c0 + n) throw std::runtime_error("internal: an unboxed loop body does not end in its back edge");
-      convert(idx + 1);  // (the fall-through: the next instruction's label follows)
+      // (the fall-through: the next instruction's label follows)
+      if (convert(idx + 1) && variant == 1) c.line("(goto " + klblv(idx + 1, 0) + ")");
     }
+  }
   }
   // the exits: the live registers as the instruction's facts have them, then the slow copy's same instruction
   for (std::size_t idx : exits) {

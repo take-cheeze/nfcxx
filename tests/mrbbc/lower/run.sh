@@ -1215,6 +1215,34 @@ for form in "aryincfar:4 1" "aryincfar_own:0 0" "aryincfar --module=100,100:0 0"
   fi
 done
 
+# VER_HOIST: an unboxed loop body (VER_KERNEL) has a second copy, whose labels end in "h", when an index or a sum is made of
+# the loop's counter, of registers the loop does not write and of constants, or is a range of constants; its tests are made
+# once before the loop. Not when the bound or the counter is written elsewhere in the loop and nothing else is known, not
+# with --no-ver-hoist or --no-ver-kernel, and not where no loop gets an unboxed body (a value that is no 8-byte word,
+# counted stores). ver_hoist.rb runs such loops on Arrays, bounds and offsets that fail the tests.
+hoist_on=1
+{ [ "$VALUE" != 8 ] || [ "$POINTER" != 8 ] || [ -n "$RC_COUNTS" ]; } && hoist_on=0
+while IFS='|' read -r want flags body; do
+  printf 'def f(a, b, k, n)\n  s = 0\n  i = 0\n  while i < n\n%b\n    i += 1\n  end\n  s\nend\nf([1.5], [2], 0, 1)\n' "$body" > "$work/vecl.rb"
+  [ "$hoist_on" = 1 ] || want=0
+  # shellcheck disable=SC2086
+  got=$(vec_count 'vk[0-9]*h"' $flags)
+  [ "$got" = 0 ] || got=1
+  if [ "$got" != "$want" ]; then
+    echo "FAIL ver hoist: '$body' ${flags:+with $flags }has $got second copies of its unboxed body, not $want"
+    fail=1
+  fi
+done << 'HOIST'
+1||    s += (a[i] * 0.5).to_i + b[k]
+0|--no-ver-hoist|    s += (a[i] * 0.5).to_i + b[k]
+0|--no-ver-kernel|    s += (a[i] * 0.5).to_i + b[k]
+1||    b[k + i] = (a[i * 3 + 1] * 0.5).to_i
+0||    s += (a[i] * 0.5).to_i\n    n -= 1
+0||    s += (a[i] * 0.5).to_i\n    i += 2
+1||    s += (a[s & 3] * 0.5).to_i\n    n -= 1
+0||    s += (a[s] * 0.5).to_i\n    n -= 1
+HOIST
+
 # ARY_OPERAND: a literal array that is only the right operand of == or !=, the index of a [], or the argument of key? or
 # include? is tried where its items are (mrbbc_vals_eq, mrbbc_strs_eq, mrbbc_vals_key_aref, mrbbc_vals_key_p) and is made only
 # after a try that does not answer: each literal has one try. A program that gives a core class the name (a def, define_method,

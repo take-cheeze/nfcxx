@@ -140,6 +140,9 @@ struct LowerOptions {
   // Give a small innermost loop that indexes Arrays an unboxed body (mrb_lower_plans.hpp's ver_kernel_plan). --no-ver-kernel
   // leaves such a loop as it is.
   bool ver_kernel = true;
+  // Let an unboxed loop body test once, before the loop, what its counter's range proves (mrb_lower_plans.hpp's vk_hoist_plan).
+  // --no-ver-hoist
+  bool ver_hoist = true;
   // Route multi-target sends through mrbbc_user_call_kw instead of inlining a dispatch tree at every call site.
   bool shared_dispatch = false;
   // Direct static sends (on by default; --no-direct-static-sends turns it off): a self call of a name the program defines

@@ -154,6 +154,8 @@ module Bc2cppBackend
     lower_args << '--no-flt-inline' if ENV['BC2CPP_MRBBC_NO_FLT_INLINE'] == '1'
     # BC2CPP_MRBBC_NO_VER_KERNEL=1: the lowerer's --no-ver-kernel (no unboxed loop bodies)
     lower_args << '--no-ver-kernel' if ENV['BC2CPP_MRBBC_NO_VER_KERNEL'] == '1'
+    # BC2CPP_MRBBC_NO_VER_HOIST=1: the lowerer's --no-ver-hoist (an unboxed loop body tests each index and sum where it is used)
+    lower_args << '--no-ver-hoist' if ENV['BC2CPP_MRBBC_NO_VER_HOIST'] == '1'
     # BC2CPP_MRBBC_NO_ITER_RANGE_STEP=1: the lowerer's --no-iter-range-step (each's Range step is always the runtime's)
     lower_args << '--no-iter-range-step' if ENV['BC2CPP_MRBBC_NO_ITER_RANGE_STEP'] == '1'
     lower_args.concat(type_flow_args(ENV['BC2CPP_MRBBC_TYPE_FLOW_IN'].to_s, table, natives))

@@ -7187,6 +7187,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_vec_loops = options.vec_loops;
   g_ver_regions = options.ver_regions;
   g_ver_kernel = options.ver_kernel;
+  g_ver_hoist = options.ver_hoist;
   g_shared_dispatch = options.shared_dispatch;
   g_direct_static_sends = options.direct_static_sends;
   g_call_facts = options.call_facts;
@@ -8515,6 +8516,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_vec_loops = options.vec_loops;
   g_ver_regions = options.ver_regions;
   g_ver_kernel = options.ver_kernel;
+  g_ver_hoist = options.ver_hoist;
   g_shared_dispatch = options.shared_dispatch;
   g_direct_static_sends = options.direct_static_sends;
   g_call_facts = options.call_facts;
