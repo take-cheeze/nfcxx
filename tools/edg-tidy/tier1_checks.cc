@@ -6222,7 +6222,34 @@ void check_declared_type_rules(const SourceBuffer &buf, const std::vector<Tok> &
                    ((is(semi2 + 1, "++") && toks[semi2 + 2].text == v) ||
                     (toks[semi2 + 1].text == v && is(semi2 + 2, "++")));
       }
-      if (!counting && !(semi1 == npos && colon != npos && kind(colon + 1) != EDG_TOK_LBRACE)) return;
+      /* The bound is the whole right side of the `<`, and holds no temporary
+         of the kind `std::min(n, 3)` or `std::min({a, b})` makes. */
+      if (counting) {
+        int inner = 0;
+        for (size_t k = semi1 + 3; k < semi2; ++k) {
+          const int kk = kind(k);
+          if (kk == EDG_TOK_LPAREN) ++inner;
+          else if (kk == EDG_TOK_RPAREN) --inner;
+          if (inner == 0 && (is(k, "&&") || is(k, "||") || is(k, "?"))) return;
+          if ((is(k, "min") || is(k, "max")) && is(k - 1, "::")) {
+            size_t open = k + 1;
+            while (open < semi2 && kind(open) != EDG_TOK_LPAREN) ++open;
+            const size_t end = open < semi2 ? find_matching(toks, open) : npos;
+            for (size_t a = open; end != npos && a < end; ++a) {
+              if (kind(a) == EDG_TOK_NUMBER || kind(a) == EDG_TOK_LBRACE) return;
+            }
+          }
+        }
+      }
+      /* A range-based `for` counts when its range is a container, by name. */
+      bool ranged = semi1 == npos && colon != npos && ident(colon + 1) && colon + 2 == close;
+      if (ranged) {
+        static const std::unordered_set<std::string> kSized = {
+            "vector", "set", "unordered_set", "map", "unordered_map", "array", "deque", "auto"};
+        const Declarations::Decl *d = decls.find(toks[colon + 1].text, colon);
+        ranged = d == nullptr || kSized.count(decls.type_name(*d)) != 0;
+      }
+      if (!counting && !ranged) return;
       const bool braced = kind(close + 1) == EDG_TOK_LBRACE;
       const size_t s = close + (braced ? 2 : 1);
       if (!(ident(s) && kind(s + 1) == EDG_TOK_DOT && (is(s + 2, "push_back") || is(s + 2, "emplace_back")) &&
