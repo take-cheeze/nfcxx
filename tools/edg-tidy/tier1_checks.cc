@@ -1655,7 +1655,8 @@ class PointerNames {
     /* The `*` of `T *p = 0` declares: nothing is dereferenced. */
     if (derefs > 0 && j > 0 && i + 1 < toks_.size() && toks_[i + 1].kind == EDG_TOK_ASSIGN &&
         (toks_[j - 1].kind == EDG_TOK_IDENTIFIER || toks_[j - 1].kind == EDG_TOK_GT) && toks_[j - 1].text != "else" &&
-        toks_[j - 1].text != "do") {
+        toks_[j - 1].text != "do" &&
+        toks_[j - 1].text != "return" && toks_[j - 1].text != "co_return") {
       derefs = 0;
     }
     const bool member = i > 0 && (toks_[i - 1].kind == EDG_TOK_DOT || toks_[i - 1].kind == EDG_TOK_ARROW);
