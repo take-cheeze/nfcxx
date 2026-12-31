@@ -31,8 +31,8 @@ Ruby side runs too.
 `tests/lean-pathb/vision/ruby_run.py` runs the commands of `video.py` through both runners and ffmpeg (the two runners' files
 must be the same bytes), and compares the models of `define.rb` and `cv.rb` with Python's.
 
-Not ported, and refused by name where a command asks: `scale` and a `format` that converts, sources, float frames,
-`mergeplanes`.
+Every ffmpeg filter that `vision_ffmpeg.py` takes is ported. The files of `filters/` that the table does not name hold the rest,
+one or two for each group: scaling and formats, sources, floats, colours, places, several inputs, time, warps, keys and `xfade`.
 
 ## Conventions
 
@@ -50,18 +50,8 @@ Not ported, and refused by name where a command asks: `scale` and a `format` tha
 - `number - real` is `real.rsub(number)`; `number * real` works.
 - Attributes that are floats are rounded to float32 by `custom_node`, as protobuf did.
 
-## What is left, by module
+## What is left
 
-Each line can be done by itself, in new files; only the first is needed by others.
-
-| part | Python | needs |
-|---|---|---|
-| scale, resize | `vision_swscale.py`, `vision_resize.py`, `_scale` and `Frame.scale` of `vision_ffmpeg.py` | |
-| colours and tables | the rest of those in `vision_ffmpeg_filters.py` and `vision_filters.py` (`curves colorlevels hue colorbalance` ...) | |
-| places and several inputs | `pad overlay blend xstack lut2 masked* draw*` ... of the same two files; `pads` of `mergeplanes` | |
-| over time | `vision_ffmpeg_time.py`, `vision_filters_time.py`, `vision_filters_content.py` | |
-| warps | `vision_ffmpeg_warp.py`, `vision_filters_warp.py`, `_geq.py`, `_360.py` | |
-| noise | `smartblur sab` (`blurred` of `vision_swscale.py`) | scale |
-| keys, transitions | `vision_ffmpeg_key.py`, `vision_filters_key.py`, `_xfade.py` | |
-| sources and floats | `vision_ffmpeg_sources.py`, `_moving.py`, `_float.py`; `_source` in `graph.rb`, `host_float.rb` in `host.rb` | |
-| tests | `tests/lean-pathb/vision/{front,frames,video}.py` | running |
+The test scripts `tests/lean-pathb/vision/{front,frames,video}.py` are still Python, and check the Python front end against ffmpeg
+and OpenCV. The Ruby one is checked against the Python one (`ruby_parity*.rb`, `ruby_scale_parity.rb`, `ruby_run.py`), so the
+Python stays for as long as those tests are the oracle. None of the Ruby tests runs in CI.
