@@ -59,3 +59,4 @@ begin
 rescue TypeError
   p :type_error
 end
+p sum(1, 3)
