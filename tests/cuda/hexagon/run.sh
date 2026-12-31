@@ -98,7 +98,7 @@ fi
 # The standard library's names in kernels (tests/cuda/cpu/stdlib.cu): min, max, swap, abs, the math's overloads, limits, pair, array, traits.
 if [ -x "$out/stdlib" ]; then
   got=$(NFCXX_HEXAGON_THREADS=4 timeout 120 "$out/stdlib" cpu 2>&1)
-  [ "$got" = "stdlib: 0 wrong" ] && echo "ok   stdlib.cu: the standard library's functions, limits, pair, array and traits in a kernel of the DSP" ||
+  [ "$got" = "stdlib: 0 wrong" ] && echo "ok   stdlib.cu: the standard library's functions, algorithms, tuple, complex, optional, limits and traits in a kernel of the DSP" ||
     { echo "$got" | tail -n 5; echo "FAIL stdlib.cu of the DSP"; rc=1; }
 else
   echo "FAIL stdlib.cu does not build"; rc=1

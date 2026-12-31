@@ -6103,8 +6103,10 @@ std::pair<std::string, std::vector<std::string>> device_tu(const std::string &te
       if (str_index(t, "=", 0) < 0 && str_index(t, "::", 0) >= 0 && toks[(size_t)u + 1] != "namespace")
         pc.defined = {toks.back()};
     } else {
+      // (the parameters of a template are not the tag: `template <class T = int> struct A` names A)
+      const std::string no_params = blank_template_params(t);
       std::string kw;
-      for (const auto &tk : toks)
+      for (const auto &tk : tokens_of(no_params))
         if (tk == "struct" || tk == "class" || tk == "union" || tk == "enum") {
           kw = tk;
           break;
@@ -6112,13 +6114,27 @@ std::pair<std::string, std::vector<std::string>> device_tu(const std::string &te
       if (!kw.empty() && !function_head(t)) {
         // The tag is the identifier written right after the keyword; an anonymous one names nothing.
         // `enum class E` and `enum struct E` name E: the tag follows the scoped-enum keyword.
-        std::string tag = tag_after(t, kw);
-        if (kw == "enum" && (tag == "class" || tag == "struct")) tag = tag_after(t, tag);
+        std::string tag = tag_after(no_params, kw);
+        if (kw == "enum" && (tag == "class" || tag == "struct")) tag = tag_after(no_params, tag);
         pc.defined.clear();
         if (!tag.empty()) pc.defined.push_back(tag);
         if (kw == "enum")
           for (const auto &en : enum_enumerators(t)) pc.defined.push_back(en);
       } else if (pc.body) {
+        // a constant with its initializer in braces and no `=` (`static constexpr Pt origin{0, 0};`): device code may read it
+        const long lb = str_index(t, "{", 0);
+        const std::string head = lb >= 0 ? sl(t, 0, lb) : std::string();
+        const std::vector<std::string> ht = tokens_of(head);
+        static const std::vector<std::string> not_a_value = {"namespace", "extern", "template", "operator", "typedef", "using", "return"};
+        bool value = (has_tok(ht, "const") || has_tok(ht, "constexpr")) && ht.size() >= 3 && !strip(head).empty() && ident_c(strip(head).back());
+        for (const char c : head)
+          if (c == '(' || c == '=' || c == '&' || c == '*' || c == '[') value = false;
+        for (const auto &w : not_a_value)
+          if (has_tok(ht, w)) value = false;
+        if (value && strip(sl(t, matching_brace(t, lb) + 1, (long)t.size())) == ";") {
+          pc.defined.clear();
+          pc.defined.push_back(ht.back());
+        }
         continue;
       } else if ((has_tok(toks, "const") || has_tok(toks, "constexpr")) && device_constant_decl(t, has_tok(toks, "constexpr"))) {
         // a constant: device code may read it; other host variables are not reachable from device code.
@@ -6222,6 +6238,13 @@ std::pair<std::string, std::vector<std::string>> device_tu(const std::string &te
   for (const auto &pc : pieces)
     if (pc.keep)
       for (const auto &x : std_names_of(pc.text)) needed[x] = true;
+  // Placement new is <new>'s, which the device unit does not have: its two functions, unless the unit has its own.
+  if (needed.count("new")) {
+    bool own = false;
+    for (const auto &pc : pieces)
+      if (pc.keep && has_tok(pc.toks, "operator") && has_tok(pc.toks, "new") && pc.text.find("operator new") != std::string::npos) own = true;
+    if (!own) needed["__nfcxx_placement_new"] = true;
+  }
   // A builtin that is emitted names the builtins its own text uses (the cooperative-groups tile uses threadIdx).
   for (bool grew = true; grew;) {
     grew = false;

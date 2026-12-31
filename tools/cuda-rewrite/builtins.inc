@@ -2028,3 +2028,242 @@ template <class T> constexpr bool is_signed_v = is_signed<T>::value;
 template <class T> constexpr bool is_unsigned_v = is_unsigned<T>::value;
 }
 )NFCXX"},
+{"__nfcxx_placement_new", R"NFCXX(inline void *operator new(unsigned long, void *p) noexcept { return p; }
+inline void *operator new[](unsigned long, void *p) noexcept { return p; }
+)NFCXX"},
+{"std::less std::greater std::less_equal std::greater_equal std::equal_to std::not_equal_to std::plus std::minus std::multiplies std::divides std::modulus std::negate std::logical_and std::logical_or std::bit_and std::bit_or std::bit_xor", R"NFCXX(namespace std {
+#define __NFCXX_BINARY(NAME, OP) \
+  template <class T = void> struct NAME { constexpr auto operator()(const T &a, const T &b) const -> decltype(a OP b) { return a OP b; } }; \
+  template <> struct NAME<void> { template <class A, class B> constexpr auto operator()(const A &a, const B &b) const -> decltype(a OP b) { return a OP b; } };
+__NFCXX_BINARY(less, <) __NFCXX_BINARY(greater, >) __NFCXX_BINARY(less_equal, <=) __NFCXX_BINARY(greater_equal, >=) __NFCXX_BINARY(equal_to, ==)
+__NFCXX_BINARY(not_equal_to, !=) __NFCXX_BINARY(plus, +) __NFCXX_BINARY(minus, -) __NFCXX_BINARY(multiplies, *) __NFCXX_BINARY(divides, /)
+__NFCXX_BINARY(modulus, %) __NFCXX_BINARY(logical_and, &&) __NFCXX_BINARY(logical_or, ||) __NFCXX_BINARY(bit_and, &) __NFCXX_BINARY(bit_or, |) __NFCXX_BINARY(bit_xor, ^)
+#undef __NFCXX_BINARY
+template <class T = void> struct negate { constexpr T operator()(const T &a) const { return -a; } };
+template <> struct negate<void> { template <class A> constexpr auto operator()(const A &a) const -> decltype(-a) { return -a; } };
+}
+)NFCXX"},
+{"std::begin std::end std::size std::data std::distance std::advance std::next std::prev", R"NFCXX(namespace std {
+template <class T, unsigned long N> constexpr T *begin(T (&a)[N]) { return a; }
+template <class T, unsigned long N> constexpr T *end(T (&a)[N]) { return a + N; }
+template <class C> constexpr auto begin(C &c) -> decltype(c.begin()) { return c.begin(); }
+template <class C> constexpr auto end(C &c) -> decltype(c.end()) { return c.end(); }
+template <class C> constexpr auto begin(const C &c) -> decltype(c.begin()) { return c.begin(); }
+template <class C> constexpr auto end(const C &c) -> decltype(c.end()) { return c.end(); }
+template <class T, unsigned long N> constexpr unsigned long size(const T (&)[N]) { return N; }
+template <class C> constexpr auto size(const C &c) -> decltype(c.size()) { return c.size(); }
+template <class T, unsigned long N> constexpr T *data(T (&a)[N]) { return a; }
+template <class C> constexpr auto data(C &c) -> decltype(c.data()) { return c.data(); }
+template <class It> constexpr long distance(It a, It b) { return b - a; }
+template <class It, class D> constexpr void advance(It &it, D n) { it += n; }
+template <class It> constexpr It next(It it, long n = 1) { return it + n; }
+template <class It> constexpr It prev(It it, long n = 1) { return it - n; }
+}
+)NFCXX"},
+{"std::fill std::fill_n std::copy std::copy_n std::copy_if std::copy_backward std::for_each std::transform std::generate std::iota std::swap_ranges std::reverse std::replace", R"NFCXX(namespace std {
+template <class It, class T> constexpr void fill(It first, It last, const T &v) { for (; first != last; ++first) *first = v; }
+template <class It, class N, class T> constexpr It fill_n(It first, N n, const T &v) { for (; n > 0; --n, ++first) *first = v; return first; }
+template <class In, class Out> constexpr Out copy(In first, In last, Out out) { for (; first != last; ++first, ++out) *out = *first; return out; }
+template <class In, class N, class Out> constexpr Out copy_n(In first, N n, Out out) { for (; n > 0; --n, ++first, ++out) *out = *first; return out; }
+template <class In, class Out, class P> constexpr Out copy_if(In first, In last, Out out, P pred) { for (; first != last; ++first) if (pred(*first)) { *out = *first; ++out; } return out; }
+template <class In, class Out> constexpr Out copy_backward(In first, In last, Out out) { while (first != last) *--out = *--last; return out; }
+template <class It, class F> constexpr F for_each(It first, It last, F f) { for (; first != last; ++first) f(*first); return f; }
+template <class In, class Out, class F> constexpr Out transform(In first, In last, Out out, F f) { for (; first != last; ++first, ++out) *out = f(*first); return out; }
+template <class In, class In2, class Out, class F> constexpr Out transform(In first, In last, In2 second, Out out, F f) { for (; first != last; ++first, ++second, ++out) *out = f(*first, *second); return out; }
+template <class It, class G> constexpr void generate(It first, It last, G g) { for (; first != last; ++first) *first = g(); }
+template <class It, class T> constexpr void iota(It first, It last, T v) { for (; first != last; ++first, ++v) *first = v; }
+template <class A, class B> constexpr B swap_ranges(A first, A last, B second) { for (; first != last; ++first, ++second) { auto t = *first; *first = *second; *second = t; } return second; }
+template <class It> constexpr void reverse(It first, It last) { while (first != last && first != --last) { auto t = *first; *first = *last; *last = t; ++first; } }
+template <class It, class T> constexpr void replace(It first, It last, const T &old, const T &v) { for (; first != last; ++first) if (*first == old) *first = v; }
+}
+)NFCXX"},
+{"std::find std::find_if std::find_if_not std::count std::count_if std::all_of std::any_of std::none_of std::equal std::min_element std::max_element std::is_sorted std::adjacent_find", R"NFCXX(namespace std {
+template <class It, class T> constexpr It find(It first, It last, const T &v) { for (; first != last; ++first) if (*first == v) return first; return last; }
+template <class It, class P> constexpr It find_if(It first, It last, P pred) { for (; first != last; ++first) if (pred(*first)) return first; return last; }
+template <class It, class P> constexpr It find_if_not(It first, It last, P pred) { for (; first != last; ++first) if (!pred(*first)) return first; return last; }
+template <class It, class T> constexpr long count(It first, It last, const T &v) { long n = 0; for (; first != last; ++first) if (*first == v) n++; return n; }
+template <class It, class P> constexpr long count_if(It first, It last, P pred) { long n = 0; for (; first != last; ++first) if (pred(*first)) n++; return n; }
+template <class It, class P> constexpr bool all_of(It first, It last, P pred) { for (; first != last; ++first) if (!pred(*first)) return false; return true; }
+template <class It, class P> constexpr bool any_of(It first, It last, P pred) { for (; first != last; ++first) if (pred(*first)) return true; return false; }
+template <class It, class P> constexpr bool none_of(It first, It last, P pred) { for (; first != last; ++first) if (pred(*first)) return false; return true; }
+template <class A, class B> constexpr bool equal(A first, A last, B second) { for (; first != last; ++first, ++second) if (!(*first == *second)) return false; return true; }
+template <class It> constexpr It min_element(It first, It last) { It m = first; if (first != last) for (++first; first != last; ++first) if (*first < *m) m = first; return m; }
+template <class It, class C> constexpr It min_element(It first, It last, C c) { It m = first; if (first != last) for (++first; first != last; ++first) if (c(*first, *m)) m = first; return m; }
+template <class It> constexpr It max_element(It first, It last) { It m = first; if (first != last) for (++first; first != last; ++first) if (*m < *first) m = first; return m; }
+template <class It, class C> constexpr It max_element(It first, It last, C c) { It m = first; if (first != last) for (++first; first != last; ++first) if (c(*m, *first)) m = first; return m; }
+template <class It> constexpr bool is_sorted(It first, It last) { if (first != last) for (It n = first; ++n != last; first = n) if (*n < *first) return false; return true; }
+template <class It, class C> constexpr bool is_sorted(It first, It last, C c) { if (first != last) for (It n = first; ++n != last; first = n) if (c(*n, *first)) return false; return true; }
+template <class It> constexpr It adjacent_find(It first, It last) { if (first != last) for (It n = first; ++n != last; first = n) if (*first == *n) return first; return last; }
+}
+)NFCXX"},
+{"std::lower_bound std::upper_bound std::binary_search std::equal_range", R"NFCXX(namespace std {
+template <class It, class T, class C> constexpr It lower_bound(It first, It last, const T &v, C c) { long n = last - first; while (n > 0) { const long h = n / 2; if (c(first[h], v)) { first += h + 1; n -= h + 1; } else n = h; } return first; }
+template <class It, class T> constexpr It lower_bound(It first, It last, const T &v) { long n = last - first; while (n > 0) { const long h = n / 2; if (first[h] < v) { first += h + 1; n -= h + 1; } else n = h; } return first; }
+template <class It, class T, class C> constexpr It upper_bound(It first, It last, const T &v, C c) { long n = last - first; while (n > 0) { const long h = n / 2; if (!c(v, first[h])) { first += h + 1; n -= h + 1; } else n = h; } return first; }
+template <class It, class T> constexpr It upper_bound(It first, It last, const T &v) { long n = last - first; while (n > 0) { const long h = n / 2; if (!(v < first[h])) { first += h + 1; n -= h + 1; } else n = h; } return first; }
+template <class It, class T> constexpr bool binary_search(It first, It last, const T &v) { first = std::lower_bound(first, last, v); return first != last && !(v < *first); }
+}
+)NFCXX"},
+{"std::sort std::stable_sort std::nth_element std::partial_sort", R"NFCXX(namespace std {
+// (a heap sort: no recursion and no second array; stable_sort is by insertion, for the short ranges of a kernel)
+template <class It, class C> constexpr void __nfcxx_sift(It a, long n, long i, C &c) {
+  for (;;) {
+    long m = i;
+    const long l = 2 * i + 1, r = l + 1;
+    if (l < n && c(a[m], a[l])) m = l;
+    if (r < n && c(a[m], a[r])) m = r;
+    if (m == i) return;
+    auto t = a[i]; a[i] = a[m]; a[m] = t;
+    i = m;
+  }
+}
+template <class It, class C> constexpr void sort(It first, It last, C c) {
+  const long n = last - first;
+  for (long i = n / 2 - 1; i >= 0; i--) __nfcxx_sift(first, n, i, c);
+  for (long e = n - 1; e > 0; e--) { auto t = first[0]; first[0] = first[e]; first[e] = t; __nfcxx_sift(first, e, 0, c); }
+}
+template <class It> constexpr void sort(It first, It last) { std::sort(first, last, [](const auto &x, const auto &y) { return x < y; }); }
+template <class It, class C> constexpr void stable_sort(It first, It last, C c) {
+  const long n = last - first;
+  for (long i = 1; i < n; i++) { auto v = first[i]; long j = i; for (; j > 0 && c(v, first[j - 1]); j--) first[j] = first[j - 1]; first[j] = v; }
+}
+template <class It> constexpr void stable_sort(It first, It last) { std::stable_sort(first, last, [](const auto &x, const auto &y) { return x < y; }); }
+template <class It> constexpr void nth_element(It first, It, It last) { std::sort(first, last); }
+template <class It, class C> constexpr void nth_element(It first, It, It last, C c) { std::sort(first, last, c); }
+template <class It> constexpr void partial_sort(It first, It, It last) { std::sort(first, last); }
+}
+)NFCXX"},
+{"std::accumulate std::inner_product std::partial_sum std::adjacent_difference std::reduce", R"NFCXX(namespace std {
+template <class It, class T> constexpr T accumulate(It first, It last, T init) { for (; first != last; ++first) init = init + *first; return init; }
+template <class It, class T, class Op> constexpr T accumulate(It first, It last, T init, Op op) { for (; first != last; ++first) init = op(init, *first); return init; }
+template <class It, class T> constexpr T reduce(It first, It last, T init) { for (; first != last; ++first) init = init + *first; return init; }
+template <class A, class B, class T> constexpr T inner_product(A first, A last, B second, T init) { for (; first != last; ++first, ++second) init = init + *first * *second; return init; }
+template <class In, class Out> constexpr Out partial_sum(In first, In last, Out out) { if (first == last) return out; auto s = *first; *out = s; for (++first, ++out; first != last; ++first, ++out) { s = s + *first; *out = s; } return out; }
+template <class In, class Out> constexpr Out adjacent_difference(In first, In last, Out out) { if (first == last) return out; auto p = *first; *out = p; for (++first, ++out; first != last; ++first, ++out) { auto v = *first; *out = v - p; p = v; } return out; }
+}
+)NFCXX"},
+{"std::gcd std::lcm std::midpoint std::lerp", R"NFCXX(namespace std {
+template <class T> constexpr T gcd(T a, T b) { if (a < 0) a = -a; if (b < 0) b = -b; while (b) { const T t = a % b; a = b; b = t; } return a; }
+template <class T> constexpr T lcm(T a, T b) { return a && b ? (a / std::gcd(a, b)) * b : 0; }
+constexpr int midpoint(int a, int b) { return (int)(((long long)a + b - (a > b)) >> 1) + (a > b); }
+constexpr float midpoint(float a, float b) { return a * 0.5f + b * 0.5f; }
+constexpr double midpoint(double a, double b) { return a * 0.5 + b * 0.5; }
+constexpr float lerp(float a, float b, float t) { return a + t * (b - a); }
+constexpr double lerp(double a, double b, double t) { return a + t * (b - a); }
+}
+)NFCXX"},
+{"std::popcount std::countl_zero std::countr_zero std::has_single_bit std::bit_width std::rotl std::rotr std::bit_floor std::bit_ceil", R"NFCXX(namespace std {
+// (<bit> on the unsigned types, as loops over the bits: the optimizer and the device's instructions are another matter)
+template <class T> constexpr int popcount(T x) { int n = 0; for (; x; x &= (T)(x - 1)) n++; return n; }
+template <class T> constexpr int countl_zero(T x) { int n = 0; for (T m = (T)((T)1 << (sizeof(T) * 8 - 1)); m && !(x & m); m >>= 1) n++; return n; }
+template <class T> constexpr int countr_zero(T x) { if (!x) return (int)(sizeof(T) * 8); int n = 0; for (; !(x & 1); x >>= 1) n++; return n; }
+template <class T> constexpr bool has_single_bit(T x) { return x && !(x & (T)(x - 1)); }
+template <class T> constexpr int bit_width(T x) { return (int)(sizeof(T) * 8) - std::countl_zero(x); }
+template <class T> constexpr T rotl(T x, int s) { const int w = (int)(sizeof(T) * 8), r = ((s % w) + w) % w; return r ? (T)((x << r) | (x >> (w - r))) : x; }
+template <class T> constexpr T rotr(T x, int s) { const int w = (int)(sizeof(T) * 8), r = ((s % w) + w) % w; return r ? (T)((x >> r) | (x << (w - r))) : x; }
+template <class T> constexpr T bit_floor(T x) { return x ? (T)((T)1 << (std::bit_width(x) - 1)) : 0; }
+template <class T> constexpr T bit_ceil(T x) { return x <= 1 ? (T)1 : (T)((T)1 << std::bit_width((T)(x - 1))); }
+}
+)NFCXX"},
+{"std::tuple std::make_tuple std::get std::tie std::tuple_size std::tuple_element std::tuple_size_v std::tuple_element_t", R"NFCXX(namespace std {
+template <class... T> struct tuple;
+template <> struct tuple<> {
+  constexpr tuple() {}
+  template <class... U> constexpr tuple &operator=(const tuple<U...> &) { return *this; }
+};
+template <class H, class... R> struct tuple<H, R...> {
+  H _h; tuple<R...> _r;
+  constexpr tuple() : _h(), _r() {}
+  constexpr tuple(const H &h, const R &...r) : _h(h), _r(r...) {}
+  template <class G, class... S> constexpr tuple(const tuple<G, S...> &o) : _h(o._h), _r(o._r) {}
+  template <class G, class... S> constexpr tuple &operator=(const tuple<G, S...> &o) { _h = o._h; _r = o._r; return *this; }
+};
+template <class T> struct tuple_size;
+template <class... T> struct tuple_size<tuple<T...>> { static constexpr unsigned long value = sizeof...(T); };
+template <class T> struct tuple_size<const T> : tuple_size<T> {};
+template <class T> constexpr unsigned long tuple_size_v = tuple_size<T>::value;
+template <unsigned long I, class T> struct tuple_element;
+template <unsigned long I, class H, class... R> struct tuple_element<I, tuple<H, R...>> : tuple_element<I - 1, tuple<R...>> {};
+template <class H, class... R> struct tuple_element<0, tuple<H, R...>> { typedef H type; };
+template <unsigned long I, class T> struct tuple_element<I, const T> { typedef const typename tuple_element<I, T>::type type; };
+template <unsigned long I, class T> using tuple_element_t = typename tuple_element<I, T>::type;
+template <unsigned long I, class H, class... R> constexpr typename tuple_element<I, tuple<H, R...>>::type &get(tuple<H, R...> &t) {
+  if constexpr (I == 0) return t._h; else return std::get<I - 1>(t._r);
+}
+template <unsigned long I, class H, class... R> constexpr const typename tuple_element<I, tuple<H, R...>>::type &get(const tuple<H, R...> &t) {
+  if constexpr (I == 0) return t._h; else return std::get<I - 1>(t._r);
+}
+template <unsigned long I, class H, class... R> constexpr typename tuple_element<I, tuple<H, R...>>::type &&get(tuple<H, R...> &&t) {
+  if constexpr (I == 0) return static_cast<H &&>(t._h); else return std::get<I - 1>(static_cast<tuple<R...> &&>(t._r));
+}
+template <class... T> constexpr tuple<T...> make_tuple(T... t) { return tuple<T...>(t...); }
+template <class... T> constexpr tuple<T &...> tie(T &...t) { return tuple<T &...>(t...); }
+}
+)NFCXX"},
+{"std::complex", R"NFCXX(namespace std {
+template <class T> struct complex {
+  T _re, _im;
+  typedef T value_type;
+  constexpr complex(T r = T(), T i = T()) : _re(r), _im(i) {}
+  template <class U> constexpr complex(const complex<U> &o) : _re((T)o.real()), _im((T)o.imag()) {}
+  constexpr T real() const { return _re; }
+  constexpr T imag() const { return _im; }
+  constexpr void real(T v) { _re = v; }
+  constexpr void imag(T v) { _im = v; }
+  constexpr complex &operator+=(const complex &o) { _re += o._re; _im += o._im; return *this; }
+  constexpr complex &operator-=(const complex &o) { _re -= o._re; _im -= o._im; return *this; }
+  constexpr complex &operator*=(const complex &o) { const T r = _re * o._re - _im * o._im, i = _re * o._im + _im * o._re; _re = r; _im = i; return *this; }
+  constexpr complex &operator/=(const complex &o) { const T d = o._re * o._re + o._im * o._im, r = (_re * o._re + _im * o._im) / d, i = (_im * o._re - _re * o._im) / d; _re = r; _im = i; return *this; }
+  constexpr complex &operator+=(T v) { _re += v; return *this; }
+  constexpr complex &operator-=(T v) { _re -= v; return *this; }
+  constexpr complex &operator*=(T v) { _re *= v; _im *= v; return *this; }
+  constexpr complex &operator/=(T v) { _re /= v; _im /= v; return *this; }
+};
+template <class T> constexpr complex<T> operator+(complex<T> a, const complex<T> &b) { return a += b; }
+template <class T> constexpr complex<T> operator-(complex<T> a, const complex<T> &b) { return a -= b; }
+template <class T> constexpr complex<T> operator*(complex<T> a, const complex<T> &b) { return a *= b; }
+template <class T> constexpr complex<T> operator/(complex<T> a, const complex<T> &b) { return a /= b; }
+template <class T> constexpr complex<T> operator+(complex<T> a, T b) { return a += b; }
+template <class T> constexpr complex<T> operator-(complex<T> a, T b) { return a -= b; }
+template <class T> constexpr complex<T> operator*(complex<T> a, T b) { return a *= b; }
+template <class T> constexpr complex<T> operator/(complex<T> a, T b) { return a /= b; }
+template <class T> constexpr complex<T> operator+(T a, const complex<T> &b) { return complex<T>(a + b.real(), b.imag()); }
+template <class T> constexpr complex<T> operator-(T a, const complex<T> &b) { return complex<T>(a - b.real(), -b.imag()); }
+template <class T> constexpr complex<T> operator*(T a, const complex<T> &b) { return complex<T>(a * b.real(), a * b.imag()); }
+template <class T> constexpr complex<T> operator/(T a, const complex<T> &b) { return complex<T>(a) / b; }
+template <class T> constexpr complex<T> operator-(const complex<T> &a) { return complex<T>(-a.real(), -a.imag()); }
+template <class T> constexpr complex<T> operator+(const complex<T> &a) { return a; }
+template <class T> constexpr bool operator==(const complex<T> &a, const complex<T> &b) { return a.real() == b.real() && a.imag() == b.imag(); }
+template <class T> constexpr bool operator!=(const complex<T> &a, const complex<T> &b) { return !(a == b); }
+template <class T> constexpr T real(const complex<T> &a) { return a.real(); }
+template <class T> constexpr T imag(const complex<T> &a) { return a.imag(); }
+template <class T> constexpr T norm(const complex<T> &a) { return a.real() * a.real() + a.imag() * a.imag(); }
+template <class T> constexpr complex<T> conj(const complex<T> &a) { return complex<T>(a.real(), -a.imag()); }
+inline float abs(const complex<float> &a) { return ::sqrtf(a.real() * a.real() + a.imag() * a.imag()); }
+inline double abs(const complex<double> &a) { return ::sqrt(a.real() * a.real() + a.imag() * a.imag()); }
+}
+)NFCXX"},
+{"std::optional std::nullopt", R"NFCXX(namespace std {
+// (for the types a kernel holds by value: no destructor is run for the value)
+struct nullopt_t { constexpr explicit nullopt_t(int) {} };
+constexpr nullopt_t nullopt{0};
+template <class T> struct optional {
+  T _v; bool _has;
+  constexpr optional() : _v(), _has(false) {}
+  constexpr optional(nullopt_t) : _v(), _has(false) {}
+  constexpr optional(const T &v) : _v(v), _has(true) {}
+  constexpr bool has_value() const { return _has; }
+  constexpr explicit operator bool() const { return _has; }
+  constexpr T &value() { return _v; }
+  constexpr const T &value() const { return _v; }
+  constexpr T &operator*() { return _v; }
+  constexpr const T &operator*() const { return _v; }
+  constexpr T *operator->() { return &_v; }
+  constexpr const T *operator->() const { return &_v; }
+  constexpr T value_or(const T &d) const { return _has ? _v : d; }
+  constexpr void reset() { _has = false; }
+  constexpr optional &operator=(const T &v) { _v = v; _has = true; return *this; }
+  constexpr optional &operator=(nullopt_t) { _has = false; return *this; }
+};
+}
+)NFCXX"},
