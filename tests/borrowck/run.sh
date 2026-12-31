@@ -60,9 +60,10 @@ else bad "call without a contract did not build"; cat "$tmp/err"; fi
 printf 'int g(int);\nint *h(int);\nint main(int c, char **) { return *h(g(c)); }\n' >"$tmp/apart.cpp"
 if ! $nfcxx -fborrowck -c "$tmp/apart.cpp" -o "$tmp/apart.o" 2>"$tmp/err"; then bad "calls that reach no local did not build"; cat "$tmp/err"
 elif grep -q 'partly checked' "$tmp/err"; then bad "calls that reach no local: a note"; cat "$tmp/err"; else ok "calls that reach no local leave the function checked whole"; fi
-# A checker that the kernel kills for lack of memory: a note, and the build goes on.
+# A checker that the kernel kills for lack of memory: a note, and the build goes on. (The checker's command names its script
+# under scripts/mrb.rb and its native build when the driver starts that itself.)
 mkdir -p "$tmp/shim"
-printf '#!/bin/sh\ncase "$*" in *pathb-borrowck.rb*) kill -9 $$;; esac\nexec "%s" "$@"\n' "$(command -v timeout)" >"$tmp/shim/timeout"
+printf '#!/bin/sh\ncase "$*" in *pathb-borrowck*) kill -9 $$;; esac\nexec "%s" "$@"\n' "$(command -v timeout)" >"$tmp/shim/timeout"
 chmod +x "$tmp/shim/timeout"
 if PATH="$tmp/shim:$PATH" $nfcxx -fborrowck -c "$cases/ok.cpp" -o "$tmp/killed.o" 2>"$tmp/err" && grep -q 'borrow check not run: the checker was killed' "$tmp/err"
 then ok "a checker that is killed is a note and the program builds"; else bad "a killed checker"; cat "$tmp/err"; fi
