@@ -350,9 +350,11 @@ module MrustcLean
         [[], "#{le} #{op} #{re}", lt]
       when "/", "%"
         lean, _, signed = int_info(lt)
-        guard = ["if #{re} == 0 then none"]
-        guard << "if #{le} == #{lean}.minValue && #{re} == -1 then none" if signed
-        [guard, "#{le} #{op} #{re}", lt]
+        @fresh += 1
+        name = "q#{@fresh}"
+        fn = op == "/" ? "div" : "rem"
+        call = signed ? "Rust.s#{fn} #{lean}.minValue #{paren(le)} #{paren(re)}" : "Rust.u#{fn} #{paren(le)} #{paren(re)}"
+        [["let #{name} ← #{call}"], name, lt]
       when "&", "|", "^"
         if lt == "bool"
           lean_op = { "&" => "&&", "|" => "||", "^" => "!=" }[op]
@@ -618,7 +620,7 @@ module MrustcLean
 
     def result_type
       parts = [lean_type(@fn.ret)] + mut_params.map { |a| lean_type(root_type(a)) }
-      "Option #{parts.size == 1 ? parts[0] : "(#{parts.join(' × ')})"}"
+      "Rust.Result #{parts.size == 1 && !parts[0].include?(' ') ? parts[0] : "(#{parts.join(' × ')})"}"
     end
 
     # --- emission ----------------------------------------------------------------------------------------------
@@ -685,7 +687,7 @@ module MrustcLean
       when "RETURN"
         vals = [unit?(@fn.ret) ? "()" : "ret"] + mut_params
         ["pure #{vals.size == 1 ? vals[0] : "(#{vals.join(', ')})"}"]
-      when "DIVERGE" then ["none"]
+      when "DIVERGE" then ["Rust.fail .explicit"]
       end
     end
 
@@ -693,12 +695,17 @@ module MrustcLean
 
     def emit_call(t)
       dst, sym, args, nxt = call_parts(t)
-      return ["none"] if diverges?(sym)
+      return ["Rust.fail .explicit"] if diverges?(sym)
       pl = place(dst)
       path = callee_path(sym)
       if (m = path.match(/\A<(\w+)[^>]*>::(wrapping_add|wrapping_sub|wrapping_mul)\z/)) && INTS[m[1]]
         a, b = args.map { |x| operand(x)[0] }
         return write(pl, "#{a} #{WRAPPING[m[2]]} #{b}") + goto(nxt)
+      end
+      if (m = path.match(/\A<(\w+)[^>]*>::(saturating_add|saturating_sub)\z/)) && INTS[m[1]] && !INTS[m[1]][2]
+        a, b = args.map { |x| operand(x)[0] }
+        call = m[2] == "saturating_add" ? "Rust.satAdd (-1 : #{INTS[m[1]][0]})" : "Rust.satSub"
+        return write(pl, "#{call} #{paren(a)} #{paren(b)}") + goto(nxt)
       end
       callee = @done[sym] or MrustcLean.refuse("a call of #{path.empty? ? sym : path}")
       vals = []
@@ -846,8 +853,8 @@ module MrustcLean
       break unless progress
     end
     pending.each { |fn| skipped << "-- not translated: #{fn.lean} (#{@why[fn.sym]})" }
-    out = +"-- Written by scripts/mrustc-to-lean.rb from mrustc's MIR. Do not edit.\n"
-    out << "-- A result of `none` stands for a panic or a run that does not end; integer arithmetic wraps, as in mrustc.\n"
+    out = +"import RustModel\n\n-- Written by scripts/mrustc-to-lean.rb from mrustc's MIR. Do not edit.\n"
+    out << "-- A result is a value, a panic, or divergence (`Rust.Result`, lean/RustModel); integer arithmetic wraps, as in mrustc.\n"
     out << "-- A parameter `&mut T` is a value of type T, and its last value is returned after the result.\n\n"
     out << "namespace #{namespace}\n\n"
     helper = Translator.new(dump, nil, done, structs)

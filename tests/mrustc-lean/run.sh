@@ -9,10 +9,13 @@
 #
 # Needs scripts/setup-mrustc.sh and Lean (lean/lean-toolchain). Exit 77 (skip) without them.
 cd "$(dirname "$0")/../.."
-if [ ! -x build/mrustc/src/bin/mrustc ] || ! command -v lean >/dev/null 2>&1; then
+if [ ! -x build/mrustc/src/bin/mrustc ] || ! command -v lean >/dev/null 2>&1 || ! command -v lake >/dev/null 2>&1; then
   echo "SKIP tests/mrustc-lean: need mrustc (scripts/setup-mrustc.sh) and lean"
   exit 77
 fi
+(cd lean && lake build RustModel > /dev/null) || { echo "FAIL tests/mrustc-lean: lake build RustModel"; exit 1; }
+# A translation imports lean/RustModel.
+check() { (cd lean && lake env lean "$1"); }
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 pass=0; fail=0
 bad() { echo "FAIL $1: $2"; ok=0; }
@@ -29,7 +32,7 @@ for src in tests/mrustc-lean/cases/*.rs; do
       cat "$tmp/$name.lean" "$proof" > "$tmp/${name}_all.lean"
       # Every theorem of the proof file, for its axioms.
       sed -n 's/^theorem \([A-Za-z0-9_.]*\).*/#print axioms '"$ns"'.\1/p' "$proof" >> "$tmp/${name}_all.lean"
-      lean "$tmp/${name}_all.lean" > "$tmp/$name.check" 2>&1 || bad "$name" "Lean does not accept the translation and its proofs"
+      check "$tmp/${name}_all.lean" > "$tmp/$name.check" 2>&1 || bad "$name" "Lean does not accept the translation and its proofs"
       if grep -q 'error\|sorry' "$tmp/$name.check"; then
         bad "$name" "an error or a sorry"; grep -m5 'error\|sorry' "$tmp/$name.check" | sed 's/^/  /'
       fi
@@ -65,7 +68,7 @@ for src in tests/mrustc-lean/cases/*.rs; do
         while IFS= read -r f; do
           grep -q "^def $f " "$tmp/$name.lean" || bad "$name" "$f was not written"
         done < <(sed -n 's|^// kept: ||p' "$src")
-        lean "$tmp/$name.lean" > "$tmp/$name.check" 2>&1 || bad "$name" "Lean does not accept the translation" ;;
+        check "$tmp/$name.lean" > "$tmp/$name.check" 2>&1 || bad "$name" "Lean does not accept the translation" ;;
       *) bad "$name" "no proof file and no // lean: line" ;;
     esac
   fi

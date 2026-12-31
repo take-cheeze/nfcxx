@@ -604,6 +604,8 @@ jobs:
             - "tests/mrustc-borrow/**"
             - "tests/mrustc-lean/**"
             - "lean/lean-toolchain"
+            - "lean/RustModel/**"
+            - "lean/lakefile.lean"
             - "tests/rb-migration/setup-fetch/**"
             - "scripts/mrustc-*"
             - "scripts/monomir-*"

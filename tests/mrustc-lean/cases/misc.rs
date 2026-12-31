@@ -69,6 +69,10 @@ fn run(a: i32, b: i32, c: i32) -> (u64, i32, u32) {
     (mean(&s), s.max, ok)
 }
 
+fn clamp(x: u32, y: u32) -> u32 {
+    x.saturating_add(y).saturating_sub(1)
+}
+
 fn main() {
     println!("{}", gcd(1071, 462));
     let (q, r) = div_rem(-17, 5);
@@ -76,4 +80,5 @@ fn main() {
     println!("{}", triangle(9));
     let (m, x, k) = run(7, -3, 12);
     println!("{} {} {}", m, x, k);
+    println!("{} {}", clamp(u32::MAX, 5), clamp(0, 0));
 }

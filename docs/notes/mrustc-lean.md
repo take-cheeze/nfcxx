@@ -14,14 +14,16 @@ tests/mrustc-lean/run.sh                                            # needs scri
 
 ## What is written
 
-- **A function** `fn f(a: T, r: &mut U, s: &V) -> R` is `def f (arg0 : T) (arg1 : U) (arg2 : V) : Option (R × U)`:
+- **A function** `fn f(a: T, r: &mut U, s: &V) -> R` is `def f (arg0 : T) (arg1 : U) (arg2 : V) : Rust.Result (R × U)`:
   a reference parameter is the value it points to, and the last value of each `&mut` parameter comes back after
-  the result, in parameter order. `none` is a panic or a run that does not end.
+  the result, in parameter order. `Rust.Result` ([lean/RustModel](../../lean/RustModel/Basic.lean)) is a value, a
+  panic (`explicit`, `divByZero`, `divOverflow`) or a run that does not end: `ExceptT Panic Option`, so
+  `partial_fixpoint` works for it. Generated files import `RustModel` and are checked with `lake env lean`.
 - **Types**: the integers are Lean's fixed-width ones (`u32` is `UInt32`, `i64` is `Int64`, `usize` is `USize`),
   `bool` is `Bool`, tuples are products, and a struct of the program is a `structure` with the Rust field names
   (read from mrustc's HIR dump; `f0`, `f1`, ... without it).
 - **Arithmetic** wraps, as mrustc compiles it (it emits no overflow checks: the semantics of a release build of
-  rustc, not of a debug build). `/` and `%` are `none` for a zero divisor and for `MIN / -1`. `as` between integers
+  rustc, not of a debug build). `/` and `%` panic for a zero divisor and for `MIN / -1`. `as` between integers
   is the conversion of the same name in Lean (`x.toUInt64`, `x.toInt32.toUInt32`).
 - **Control flow**: a block of the MIR that is entered from one place is written inline. One that is entered from
   several (the end of an `if`, a loop header) is a definition of its own, `f.joinN` or `f.loopN`, over the locals
@@ -32,8 +34,8 @@ tests/mrustc-lean/run.sh                                            # needs scri
   calls `g` on the values, and writes the two values `g` hands back. That is only right because the borrow checker
   has shown the two places to be disjoint and untouched while the references live: the translator runs
   `scripts/mrustc-borrowck.rb` first and writes nothing for a program it does not accept.
-- **Calls** of the program's own functions that were translated, `wrapping_add`/`wrapping_sub`/`wrapping_mul`, and
-  the panic functions of `core` (`none`).
+- **Calls** of the program's own functions that were translated, `wrapping_add`/`wrapping_sub`/`wrapping_mul`, unsigned
+  `saturating_add`/`saturating_sub`, and the panic functions of `core` (`Rust.fail .explicit`).
 
 A function outside this is left out with a comment that says why (`-- not translated: pick (...)`), and so is each
 function that calls it. Outside for now: a reference as a result or inside a value (this is where Aeneas's backward
@@ -41,17 +43,24 @@ functions come in), a reference that is assigned more than once, enums and `matc
 shifts, closures, traits, recursion between functions, anything of the standard library but the calls above. `main`
 is usually left out (`println!`).
 
-## What a proof looks like
+## Proofs
+
+`Rust.Holds m P` says that `m` returns, without panicking, a value that satisfies `P`. The `progress` tactic takes
+one step through a goal `Rust.Holds body P`: it reduces `let`s, splits an `if` or `match`, and for a call applies a
+local hypothesis or a theorem tagged `@[rust_spec]`, then continues with the value the specification gives. What the
+specification needs and no hypothesis gives is left as goals. A specification proved for one translated function is
+what `progress` uses at its callers (`refs.proof.lean`, `twice_spec`).
+
+A loop's definition needs no termination argument; a proof about it gives one. `gcd_loop` in `misc.proof.lean` is by
+strong induction on the second value, and shows both that the loop ends and that it computes `Nat.gcd`.
 
 `tests/mrustc-lean/cases/sum.rs` has a loop that adds 1 to n; `sum.proof.lean` proves about the translation
 
 ```lean
-theorem sum_to_spec (n : UInt32) : sum_to n = some (UInt32.ofNat (n.toNat * (n.toNat + 1) / 2))
+theorem sum_to_spec (n : UInt32) : sum_to n = Rust.ok (UInt32.ofNat (n.toNat * (n.toNat + 1) / 2))
 ```
 
-so the function always returns, with n (n + 1) / 2 modulo 2^32. `refs.proof.lean` has the specifications of
-functions that take `&mut` (`swap a b = some ((), b, a)`) and of a function that borrows two fields of a struct and
-passes them on; `misc.proof.lean` that a division by zero is `none`.
+so the function always returns, with n (n + 1) / 2 modulo 2^32.
 
 ## What is trusted
 
