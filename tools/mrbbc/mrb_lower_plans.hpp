@@ -9020,7 +9020,9 @@ void pblk_sites(Shared &sh, const mrb::Irep &irep) {
         continue;
       if (pblk_body(sh, *sh.methods[m]).ok) s.ids.insert(m);
     }
-    if (s.ids.empty()) continue;
+    // BLK_REC_DYN: with none, the site still makes a record when its call may be a compact send, whose runtime call keeps
+    // the record for a callee of mrbbc_yield_only and moves it to the heap for any other (pblk_fallback, yield_only_data)
+    if (s.ids.empty() && !(g_blk_rec_dyn && compact_sends())) continue;
     s.block_pc = prev.pc;
     s.call_pc = in.pc;
     s.reg = prev.args[0];
@@ -9114,6 +9116,103 @@ std::string pblk_call(const PblkSite *s, int m, const std::string &args, std::st
   return "(eval (call void &\"mrb_m" + std::to_string(m) + "_y\" " + args + "))";
 }
 
+// BLK_REC_DYN: whether the code of a site's call, from mark on, may be handed the record. Its first use of the block
+// register reg is a compact send with a block (mrbbc_send_ic_blk), a statement of the call's own level (in no branch) that
+// no jump before it passes over; that send leaves a record only after a method that only yields ran or when no method
+// answered and the site runs the name's builtins itself, and has moved it to the heap otherwise. Every later statement that
+// names the register or calls anything (the builtins of the name) gets a promotion before it, which does nothing to a
+// closure of the heap, and must be a plain statement (eval or let) for that.
+// The code with those promotions is put in out.
+bool blk_rec_dyn_code(const std::string &s, std::size_t mark, const std::string &reg, std::string &out) {
+  auto names = [&](const std::string &line) {
+    for (std::size_t at = line.find(reg); at != std::string::npos; at = line.find(reg, at + reg.size())) {
+      const std::size_t end = at + reg.size();
+      if (end >= line.size() || std::isdigit(static_cast<unsigned char>(line[end])) == 0) return true;  // (not %12 in %123)
+    }
+    return false;
+  };
+  std::vector<std::string> lines;
+  for (std::size_t at = mark; at < s.size();) {
+    const std::size_t nl = s.find('\n', at);
+    lines.push_back(s.substr(at, (nl == std::string::npos ? s.size() : nl) - at));
+    at = nl == std::string::npos ? s.size() : nl + 1;
+  }
+  const std::string send = "&\"mrbbc_send_ic_blk\"";
+  std::size_t first = lines.size();
+  long depth = 0;
+  for (std::size_t k = 0; k < lines.size(); ++k) {
+    if (names(lines[k])) {
+      if (lines[k].find(send) == std::string::npos || depth != 0) return false;
+      first = k;
+      break;
+    }
+    bool quoted = false;
+    for (char ch : lines[k]) {
+      if (ch == '"') quoted = !quoted;
+      else if (!quoted && ch == '(') ++depth;
+      else if (!quoted && ch == ')') --depth;
+    }
+  }
+  if (first == lines.size()) return false;
+  // a jump before the send to a label after it would reach the later uses with the record
+  for (std::size_t k = first + 1; k < lines.size(); ++k) {
+    const std::size_t lab = lines[k].find("(label ");
+    if (lab == std::string::npos) continue;
+    const std::size_t q = lines[k].find(')', lab);
+    const std::string target = "(goto " + lines[k].substr(lab + 7, q - lab - 7) + ")";
+    for (std::size_t b = 0; b < first; ++b)
+      if (lines[b].find(target) != std::string::npos) return false;
+  }
+  out = s.substr(0, mark);
+  for (std::size_t k = 0; k < lines.size(); ++k) {
+    // (a call that does not name the register may still read it through the argument registers before it; the landing of
+    // a pending exit, mrbbc_block_site, reads no block)
+    const bool reads = names(lines[k]) || (lines[k].find("(call ") != std::string::npos &&
+                                           lines[k].find("&\"mrbbc_block_site\"") == std::string::npos);
+    if (k > first && reads && lines[k].find(send) == std::string::npos) {
+      const std::size_t text = lines[k].find_first_not_of(' ');
+      if (text == std::string::npos || (lines[k].compare(text, 6, "(eval ") != 0 && lines[k].compare(text, 5, "(let ") != 0))
+        return false;
+      // the runtime's iterators that only yield take the record: Integer#times and fetch's block as they are, the iter
+      // family (mrbbc_iter) for a plain Array or a Hash, which the runtime tests (mrbbc_blk_promote_iter)
+      const std::string iter = "(eval (call void &\"mrbbc_iter\" ";
+      const std::string times = "(eval (call void &\"mrbbc_int_times\" ", fetch = "(eval (call void &\"mrbbc_hash_fetch_blk\" ";
+      const bool pure = lines[k].compare(text, times.size(), times) == 0 || lines[k].compare(text, fetch.size(), fetch) == 0;
+      std::string recv, code;
+      if (lines[k].compare(text, iter.size(), iter) == 0) {
+        std::istringstream words(lines[k].substr(text + iter.size()));
+        std::string dst, blk, rest;
+        words >> dst >> recv >> blk;
+        std::getline(words, rest);
+        const std::size_t close = rest.find("))");
+        if (blk == reg && recv != reg && dst != reg && close != std::string::npos && rest.compare(0, 12, " (const int ") == 0)
+          code = rest.substr(1, close);
+      }
+      if (!code.empty()) out += "  (eval (call void &\"mrbbc_blk_promote_iter\" " + reg + " " + recv + " " + code + "))\n";
+      else if (!pure) out += "  (eval (call void &\"mrbbc_blk_promote\" " + reg + "))\n";
+    }
+    out += lines[k];
+    if (k + 1 < lines.size() || (!s.empty() && s.back() == '\n')) out += "\n";
+  }
+  return true;
+}
+
+// The data item mrbbc_yield_only (BLK_REC_DYN): a character per method number, '1' for a body that only yields its block
+// (pblk_body, and no &b parameter: the method's first entry runs with the record as its block), '0' for any other. The
+// runtime's compact send reads it for a record it is handed.
+void yield_only_data(Shared &sh) {
+  if (!(g_blk_rec_dyn && compact_sends()) || (g_value_bytes == 4 && g_pointer_bytes == 8)) return;
+  std::string bits(static_cast<std::size_t>(g_method_base) + sh.methods.size(), '0');
+  for (std::size_t m = 0; m < sh.methods.size(); ++m) {
+    const int id = g_method_base + static_cast<int>(m);
+    if (sh.methods[m] == nullptr || id == sh.dm_id || id == sh.dyn_reader || id == sh.dyn_writer) continue;
+    Params pr;
+    if (!body_params(*sh.methods[m], pr) || pr.blk) continue;
+    if (pblk_body(sh, *sh.methods[m]).ok) bits[static_cast<std::size_t>(id)] = '1';
+  }
+  add_data(sh, "mrbbc_yield_only", bits);
+}
+
 // After the instruction at mark: a site whose call another path lowered (a builtin of the name, send, the shared dispatcher's
 // find_and_call, ...) moves its record to the heap at the start of the call's code.
 void pblk_fallback(Ctx &c, std::streamoff mark) {
@@ -9122,6 +9221,15 @@ void pblk_fallback(Ctx &c, std::streamoff mark) {
     std::string s = c.body.str();
     const std::string blk = site.fwd ? std::string("%2") : c.reg(site.reg);
     std::string add = "  (eval (call void &\"mrbbc_blk_promote\" " + blk + "))\n";
+    // BLK_REC_DYN: the call is compact sends and nothing else reads the block register: mrbbc_send_ic_blk moves the record
+    // to the heap unless the method it finds only yields its block (mrbbc_yield_only), so no promotion here
+    std::string kept;
+    if (!site.fwd && g_blk_rec_dyn && compact_sends() && blk_rec_dyn_code(s, static_cast<std::size_t>(mark), blk, kept)) {
+      c.body.str("");
+      c.body << kept;
+      c.pb_site = nullptr;
+      return;
+    }
     if (site.fwd && c.sh.defined.count(site.name) == 0 && c.sh.native_names.count(site.name) == 0) {
       // a name only the runtime defines (the closed world of lower_send's builtins): its iterator, which on a plain
       // receiver keeps no reference to the block

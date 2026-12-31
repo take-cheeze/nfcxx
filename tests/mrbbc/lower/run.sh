@@ -1208,6 +1208,21 @@ without=$(aryinc_ir frreuse --no-frame-reuse | grep -c 'mrbbc_frame_done')
 heaps=$(aryinc_ir frreuse | grep -c 'mrbbc_gc_enter_heap')
 [ "$with" -ge 1 ] && [ "$with" -le "$heaps" ] && [ "$without" = 0 ] || { echo "FAIL frame reuse: $with exits hand a frame back for $heaps heap frames, $without with --no-frame-reuse (one or more, at most one a heap frame, and none, expected)"; fail=1; }
 
+# BLK_REC_DYN: a literal block of a compact send is a record that the runtime's send keeps or moves to the heap
+# (blk_rec_dyn_rounds.rb runs one site against callees that yield, keep the block, pass it on and are method_missing): the
+# site has no promotion of its own and the program has the table of the methods that only yield, one '1' for K#run here.
+# Not with --no-blk-rec-dyn, and not without compact sends.
+printf 'class K\n  def run(x) = yield(x)\nend\nclass H\n  def run(x, &b) = (@b = b; 0)\nend\ndef site(o, n)\n  a = n\n  o.run(n) { |x| x + a }\nend\nsite(K.new, 2) + site(H.new, 1)\n' > "$work/brdyn.rb"
+for form in "--compact --sym-names:0:1" "--compact --sym-names --no-blk-rec-dyn:1:0" ":x:0"; do
+  flags=${form%%:*}; rest=${form#*:}
+  # shellcheck disable=SC2086
+  ir=$(aryinc_ir brdyn $flags)
+  promotes=$(printf '%s\n' "$ir" | grep -c 'mrbbc_blk_promote')
+  table=$(printf '%s\n' "$ir" | grep -c 'data "mrbbc_yield_only".*"0*10*\\000"')
+  [ "${rest%%:*}" = x ] || [ "$promotes" = "${rest%%:*}" ] || { echo "FAIL dynamic block records ($flags): $promotes promotions at the site, ${rest%%:*} expected"; fail=1; }
+  [ "$table" = "${rest#*:}" ] || { echo "FAIL dynamic block records ($flags): $table tables of the methods that only yield with one such method, ${rest#*:} expected"; fail=1; }
+done
+
 # CHR_SET: include? of a constant that is always one frozen literal is a bit test. Not for a literal that is not frozen, a
 # constant with two values or one set on one side of a jump, a program with a const_set, a core include? of the program's, or
 # with --module (chr_set*.rb run such programs). The byte of s[i] is read with no call.

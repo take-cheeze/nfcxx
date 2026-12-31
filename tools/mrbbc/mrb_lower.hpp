@@ -228,6 +228,9 @@ struct LowerOptions {
   // --no-frame-reuse: FRAME_REUSE off; a function with a heap frame does not hand it back at its exit (mrbbc_frame_done), so
   // every heap frame waits for a collection
   bool no_frame_reuse = false;
+  // --no-blk-rec-dyn: BLK_REC_DYN off; a literal block given to a compact send whose name has no method that the lowering
+  // proved to only yield is a closure of the heap at once, not a record the runtime's send may keep on the stack
+  bool no_blk_rec_dyn = false;
   // --thread-state: the runtime's state of one thread of execution is thread-local (a runtime built with MRBBC_THREADS=1): the
   // lowered code declares the names it reaches so (the frame chain, the alias owner, the pending exit, the Float return's
   // request), and keeps reaching them by name. The epochs stay the process's.

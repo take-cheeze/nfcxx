@@ -3331,6 +3331,24 @@ run inside their function's frame. `--no-frame-reuse` leaves the call out.
 In the pinned Discourse world a round of 32 pages makes about 101,000 heap frames (13.6 MB of the 53 MB it allocates) and
 about 60,000 of them end with no closure.
 
+#### Records for callees found at run time (BLK_REC_DYN)
+
+"Blocks given to program methods" makes a record only where the lowering finds a method of the name that keeps no reference
+to its block. With compact sends the callee is found at run time, so the site makes the record whenever its call may be a
+compact send (`mrbbc_send_ic_blk`), and the runtime decides: the lowering emits `mrbbc_yield_only`, one character per method
+number, '1' for a body that only yields its block (`pblk_body`, with no `&b` parameter). The send keeps the record for such
+a method, and moves it to the heap (`mrbbc_blk_promote`) before any other method, `method_missing`, or a core method it
+calls itself. When no method answers and the site runs the name's builtins, the record is still one: the lowering puts a
+promotion before every statement of that code that names the block register or calls anything (`blk_rec_dyn_code`), except
+before `mrbbc_int_times` and `mrbbc_hash_fetch_blk`, which only yield, and before `mrbbc_iter`, where
+`mrbbc_blk_promote_iter` keeps the record for a plain Array or a Hash (not for `chunk` and `slice_when`) and promotes for
+any other receiver (a lazy Enumerator keeps the block). A site whose code has another shape promotes before its call, as
+before. A method defined at run time has no '1', and a redefinition replaces the number, so the table needs no guard.
+`--no-blk-rec-dyn` turns the rule off, and it is off without compact sends (`--module` included).
+
+In the pinned Discourse world a round of 32 pages made about 51,000 closures and 60,000 heap frames before the rule and
+33,000 and 45,000 with it (44 MB allocated in place of 48.5 MB).
+
 #### Floats across calls
 
 Which layouts box a Float: layout 16 never does (the tag byte says Float and the int64 holds the double's bits, so a Float

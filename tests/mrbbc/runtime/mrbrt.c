@@ -10788,6 +10788,16 @@ int mrbbc_blk_fwd_safe(int id, const MV *recv, int kind) {
   return tag_of(recv) == MRBBC_INT;
 }
 
+/* BLK_REC_DYN: before mrbbc_iter(dst, recv, blk, method) at a site whose block may still be a record: the iterators of a
+ * plain Array and of a Hash only yield (no Enumerator, no lazy stage), so the record goes on to them; any other receiver, and
+ * chunk and slice_when, get a closure of the heap. */
+void mrbbc_blk_promote_iter(MV *blk, const MV *recv, int method) {
+  if (method != MRBBC_I_CHUNK && method != MRBBC_I_SLICE_WHEN &&
+      ((tag_of(recv) == MRBBC_ARY && !ARY_MULTI(ptr_of(recv))) || tag_of(recv) == MRBBC_HASH))
+    return;
+  mrbbc_blk_promote(blk);
+}
+
 /* A heap frame of n values (n >= 1), nil-filled: a GC_VEC object whose data are the frame. The object is its owner (the value
  * a closure keeps, see mrbbc_clo_own), and it is traced as the values it holds. */
 void *mrbbc_frame_alloc(long n) {
@@ -27137,6 +27147,16 @@ void mrbbc_send_core_dyn(MV *ret, MV *argv, MV *blk, long argc, long kw, const M
 }
 #define SEND_IC_UNWIND (-3)
 #define SEND_IC_MISSING 0x7fffffff
+/* BLK_REC_DYN: the lowering's mrbbc_yield_only, a character per method number: '1' for a method whose body only yields its
+ * block, so a record (mrbbc_block_rec) may be its block. A compact send that is handed a record keeps it for such a method
+ * and moves it to the heap (mrbbc_blk_promote) for any other callee: another method, method_missing, a builtin. */
+extern const char mrbbc_yield_only[] __attribute__((weak));
+static int yield_only(int id) {
+  static long n = -1;
+  if (mrbbc_yield_only == NULL) return 0;
+  if (n < 0) n = (long)strlen(mrbbc_yield_only);
+  return id >= 0 && id < n && mrbbc_yield_only[id] == '1';
+}
 int mrbbc_send_ic_blk(long meta, const MV *self, MV *ret, MV *argv, MV *blk, const char *name, void *cell) {
   const long argc = meta >> 8, kw = (meta >> 7) & 1;
   const int miss = (int)(meta >> 2) & 3, mm = (int)(meta >> 5) & 3;
@@ -27146,17 +27166,23 @@ int mrbbc_send_ic_blk(long meta, const MV *self, MV *ret, MV *argv, MV *blk, con
     case 1: id = mrbbc_find_ic_self(self, argv, name, argc, kw, cell); break;
     default: id = mrbbc_find_ic(0, argv, name, argc, kw, cell); break;
   }
+  /* (a record stays one for a method that only yields, and for the site's own builtins when nothing here answers: the
+   * site moves it to the heap before any of them that may keep it) */
   if (id >= 0) {
+    if (!yield_only(id)) mrbbc_blk_promote(blk);
     mrbbc_user_call_kw(id, ret, argv, blk, argc, kw);
   } else if (unwind_pending) {
     return SEND_IC_UNWIND;
   } else if (miss == 1 || (mm == 1 && tag_of(argv) == MRBBC_OBJ && mrbbc_mm_wanted(argv, name)) || (mm == 2 && mrbbc_mm_wanted_self(argv, name))) {
+    mrbbc_blk_promote(blk);
     mrbbc_method_missing_kw(ret, argv, blk, argc, kw, name);
     id = SEND_IC_MISSING;
   } else if (miss == 2) {
+    mrbbc_blk_promote(blk);
     mrbbc_send_core(ret, argv, blk, argc, kw, name);
     id = SEND_IC_MISSING;
   } else if (miss == 3) {
+    mrbbc_blk_promote(blk);
     mrbbc_send_core_named(ret, argv, blk, argc, kw, name, (int)(meta >> 4) & 1);
   }
   return unwind_pending ? SEND_IC_UNWIND : id;
