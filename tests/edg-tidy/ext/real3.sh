@@ -106,4 +106,4 @@ SRC
 assert_eq "make-shared: not for a constructor that is not public" "$(real3_run modernize-make-shared real3_make.cc)" "4:31 "
 
 printf 'long g();\nvoid f(int x, long *p) { long a = (long)-x; long b = (long)::g(); long c = (x); *p = a + b + c; }\n' > "$TMP/real3_parens.cc"
-assert_eq "redundant parentheses: not a cast" "$(real3_run readability-redundant-parentheses real3_parens.cc)" "2:75 "
+assert_eq "redundant parentheses: not a cast" "$(real3_run readability-redundant-parentheses real3_parens.cc)" "2:76 "
