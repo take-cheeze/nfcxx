@@ -1090,7 +1090,10 @@ static void core_implicit_ctor(a_type_ptr t) {
     a_param_type_ptr params = skip_typerefs(r->type)->variant.routine.extra_info->param_type_list;
     if (!r->compiler_generated) {
       if (!r->is_defaulted || params != NULL) return;
-      always = TRUE; /* `T() = default;` is a definition */
+      /* `T() = default;` is a definition, unless it is trivial: then each
+         object is judged where it is declared. */
+      if (symbol_for(t) != NULL && has_trivial_default_constructor(symbol_supplement_for_class(t))) return;
+      always = TRUE;
     }
     if (r->defined && skip_typerefs(r->type)->variant.routine.extra_info->param_type_list == NULL) used = TRUE;
   }
@@ -1122,10 +1125,8 @@ static void core_implicit_ctor(a_type_ptr t) {
     if (!edg_tidy_option_bool("cppcoreguidelines-pro-type-member-init", "IgnoreArrays", FALSE)) {
       while (ft->kind == tk_array) ft = skip_typerefs(ft->variant.array.element_type);
     }
-    const a_boolean scalar = ft->kind == tk_integer || ft->kind == tk_float ||
-                             (ft->kind == tk_pointer && !ft->variant.pointer.is_reference);
     const char *fname = tidy_name(&f->source_corresp);
-    if (!scalar || fname == NULL || f->has_initializer) continue;
+    if (!tidy_needs_init(ft) || fname == NULL || f->has_initializer) continue;
     if (!missing.empty()) missing += ", ";
     missing += fname;
   }

@@ -2083,6 +2083,29 @@ static a_boolean tidy_same_value(a_dynamic_init_ptr a, a_dynamic_init_ptr b) {
   return value(a) != NULL && value(b) != NULL && compare_constants(value(a), value(b), 0);
 }
 
+/* Whether a default-initialized object of type `t` is left with an
+   indeterminate value: a number, a pointer, or a class with a trivial default
+   constructor that holds one. */
+static a_boolean tidy_needs_init(a_type_ptr t, int depth = 0) {
+  t = skip_typerefs(t);
+  if (t->kind == tk_integer || t->kind == tk_float) return TRUE;
+  if (t->kind == tk_pointer) return !t->variant.pointer.is_reference;
+  if ((t->kind != tk_class && t->kind != tk_struct) || depth > 8 || symbol_for(t) == NULL) {
+    return FALSE;
+  }
+  if (!has_trivial_default_constructor(symbol_supplement_for_class(t))) return FALSE;
+  for (a_field_ptr f = t->variant.class_struct_union.field_list; f != NULL; f = f->next) {
+    a_type_ptr ft = skip_typerefs(f->type);
+    while (ft->kind == tk_array) ft = skip_typerefs(ft->variant.array.element_type);
+    if (!f->has_initializer && tidy_needs_init(ft, depth + 1)) return TRUE;
+  }
+  a_class_type_supplement_ptr supp = t->variant.class_struct_union.extra_info;
+  for (a_base_class_ptr bc = supp != NULL ? supp->base_classes : NULL; bc != NULL; bc = bc->next) {
+    if (bc->direct && tidy_needs_init(bc->type, depth + 1)) return TRUE;
+  }
+  return FALSE;
+}
+
 static void tidy_check_wave6_ctor(a_routine_ptr rout, a_type_ptr owner, a_scope_ptr fscope,
                                   uint32_t line, uint32_t col) {
   if (owner == NULL || rout->special_kind != sfk_constructor) return;
@@ -2179,15 +2202,26 @@ static void tidy_check_wave6_ctor(a_routine_ptr rout, a_type_ptr owner, a_scope_
     if (!edg_tidy_option_bool("cppcoreguidelines-pro-type-member-init", "IgnoreArrays", FALSE)) {
       while (ft->kind == tk_array) ft = skip_typerefs(ft->variant.array.element_type);
     }
-    const a_boolean scalar = ft->kind == tk_integer || ft->kind == tk_float ||
-                             (ft->kind == tk_pointer && !ft->variant.pointer.is_reference);
     const char *fname = tidy_name(&f->source_corresp);
-    if (!scalar || fname == NULL || f->has_initializer || initialized.count(f)) continue;
+    if (!tidy_needs_init(ft) || fname == NULL || f->has_initializer || initialized.count(f)) continue;
     if (!missing.empty()) missing += ", ";
     missing += fname;
   }
   if (!missing.empty()) {
     const std::string msg = "constructor does not initialize these fields: " + missing;
+    push_sem_diag(EDG_SEM_PLAIN, "cppcoreguidelines-pro-type-member-init", line, col, msg.c_str(), NULL);
+  }
+  a_class_type_supplement_ptr supp = cls->variant.class_struct_union.extra_info;
+  for (a_base_class_ptr bc = supp != NULL ? supp->base_classes : NULL; bc != NULL; bc = bc->next) {
+    if (!bc->direct || !tidy_needs_init(bc->type)) continue;
+    a_boolean given = FALSE;
+    for (a_constructor_init_ptr ci = fscope->variant.routine.constructor_inits; ci != NULL; ci = ci->next) {
+      given |= (ci->kind == cik_direct_base_class || ci->kind == cik_virtual_base_class) && !ci->compiler_generated &&
+               ci->variant.base_class == bc;
+    }
+    const char *bname = tidy_name(&bc->type->source_corresp);
+    if (given || bname == NULL) continue;
+    const std::string msg = std::string("constructor does not initialize these bases: ") + bname;
     push_sem_diag(EDG_SEM_PLAIN, "cppcoreguidelines-pro-type-member-init", line, col, msg.c_str(), NULL);
   }
 }
@@ -3997,17 +4031,11 @@ static void tidy_check_local_var_list(const std::vector<a_variable_ptr> &locals)
 
     /* cppcoreguidelines-pro-type-member-init: a record left uninitialized */
     if (lv->init_kind == initk_none && (lvt->kind == tk_class || lvt->kind == tk_struct)) {
-      for (a_field_ptr f = lvt->variant.class_struct_union.field_list; f != NULL; f = f->next) {
-        a_type_ptr ft = skip_typerefs(f->type);
-        if (!f->has_initializer &&
-            (ft->kind == tk_integer || ft->kind == tk_float ||
-             (ft->kind == tk_pointer && !ft->variant.pointer.is_reference))) {
-          char msg[256];
-          snprintf(msg, sizeof(msg), "uninitialized record type: '%s'", lvname ? lvname : "?");
-          push_sem_diag(EDG_SEM_PLAIN, "cppcoreguidelines-pro-type-member-init",
-                        (uint32_t)lvline, lvcol, msg, "record");
-          break;
-        }
+      if (tidy_needs_init(lvt)) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "uninitialized record type: '%s'", lvname ? lvname : "?");
+        push_sem_diag(EDG_SEM_PLAIN, "cppcoreguidelines-pro-type-member-init",
+                      (uint32_t)lvline, lvcol, msg, "record");
       }
     }
 
@@ -4740,7 +4768,10 @@ static void tidy_check_const_value(a_variable_ptr v, const TidyMutation &m) {
       return;
     }
     /* Left uninitialized (a class without a constructor to run). */
-    if (v->init_kind == initk_none && !v->is_parameter && !m.initialized.count(v)) return;
+    if (v->init_kind == initk_none && !v->is_parameter && !m.initialized.count(v) && u->kind != tk_class &&
+        u->kind != tk_struct) {
+      return;
+    }
   }
   if (u->kind == tk_template_param) {
     a_lambda_ptr l = tidy_lambda_of(v);
