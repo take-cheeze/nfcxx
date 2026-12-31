@@ -1592,6 +1592,19 @@ static a_boolean tidy_narrow_multiplication(an_expr_node_ptr e, a_targ_size_t by
   return t->kind == tk_integer && t->size < bytes;
 }
 
+/* Whether both factors of the multiplication `e` are literal constants. */
+static a_boolean tidy_constant_product(an_expr_node_ptr e) {
+  while (e != NULL && ((e->kind == enk_constant && e->variant.constant.ptr != NULL && e->variant.constant.ptr->expr != NULL) ||
+                       (e->kind == enk_operation && e->variant.operation.kind == eok_parens))) {
+    e = e->kind == enk_constant ? e->variant.constant.ptr->expr : e->variant.operation.operands;
+  }
+  if (e == NULL) return FALSE;
+  if (e->kind == enk_constant) return TRUE;
+  if (e->kind != enk_operation || e->variant.operation.kind != eok_multiply) return FALSE;
+  an_expr_node_ptr l = e->variant.operation.operands;
+  return l != NULL && l->next != NULL && l->kind == enk_constant && l->next->kind == enk_constant;
+}
+
 static a_boolean tidy_is_std_exception(a_type_ptr t) {
   if (t == NULL) return FALSE;
   t = skip_typerefs(t);
@@ -3071,7 +3084,9 @@ static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
           /* bugprone-implicit-widening-of-multiplication-result */
           if (dst->kind == tk_integer && !dst->variant.integer.bool_type &&
               src->kind == tk_integer && !src->variant.integer.bool_type &&
-              dst->size > src->size && tidy_narrow_multiplication(ops, dst->size)) {
+              dst->size > src->size && tidy_narrow_multiplication(ops, dst->size) &&
+              !(tidy_constant_product(ops) &&
+                edg_tidy_option_bool("bugprone-implicit-widening-of-multiplication-result", "IgnoreConstantIntExpr", FALSE))) {
             push_sem_diag(EDG_SEM_IMPLICIT_WIDENING_MUL,
                           "bugprone-implicit-widening-of-multiplication-result",
                           (uint32_t)nline, ncol,

@@ -370,6 +370,8 @@ void transparent_functors(const TokenPass &pass) {
       continue;
     }
     if (angle == 0 && (!temporary || base)) continue;
+    /* SafeMode: a temporary's `<>` could pick another overload. */
+    if (angle == 0 && option_bool("modernize-use-transparent-functors", "SafeMode", false)) continue;
     pass.report(t[i - 2], "modernize-use-transparent-functors", "prefer transparent functors '" + t[i].text + "<>'");
   }
 }
