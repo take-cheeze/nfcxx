@@ -915,10 +915,7 @@ void emit_kwargs(Ctx &c, const std::string &argv, unsigned n, unsigned kidx, uns
   }
   const std::string h = "kwhash" + std::to_string(c.pc);
   c.add_slot(h, kV());
-  c.line("(eval (call void &\"mrbbc_hash_new\" $\"" + h + "\" (const long " + num(k) + ")))");
-  for (unsigned i = 0; i < k; ++i) {
-    c.line("(eval (call void &\"mrbbc_hash_set\" $\"" + h + "\" " + c.reg(kidx + 2 * i) + " " + c.reg(kidx + 2 * i + 1) + "))");
-  }
+  c.line("(eval (call void &\"mrbbc_hash_lit\" $\"" + h + "\" $\"" + h + "\" " + c.reg(kidx) + " (const long " + num(k) + ")))");
   std::string p = c.fresh();
   c.line("(let " + p + " (ptr unsigned_char) (offset $\"" + argv + "\" " + num(kV() * (static_cast<long long>(n) + 1)) + "))");
   c.line("(copy " + vsize() + " " + p + " $\"" + h + "\")");
@@ -1657,10 +1654,7 @@ CallArgs emit_call_args(Ctx &c, const std::string &key, const std::string &self,
     if (k != 15) {
       const std::string h = key + "_kw";
       c.add_slot(h, kV());
-      c.line("(eval (call void &\"mrbbc_hash_new\" $\"" + h + "\" (const long " + num(k) + ")))");
-      for (unsigned i = 0; i < k; ++i) {
-        c.line("(eval (call void &\"mrbbc_hash_set\" $\"" + h + "\" " + c.reg(a + 2 + 2 * i) + " " + c.reg(a + 3 + 2 * i) + "))");
-      }
+      c.line("(eval (call void &\"mrbbc_hash_lit\" $\"" + h + "\" $\"" + h + "\" " + c.reg(a + 2) + " (const long " + num(k) + ")))");
       kw = "$\"" + h + "\"";
     }
     r.kw = kw_flag(c, k, a + 2);
@@ -1713,10 +1707,7 @@ CallArgs vrest_call_args(Ctx &c, const std::string &key, const std::string &self
     if (k != 15) {
       const std::string h = key + "_kw";
       c.add_slot(h, kV());
-      c.line("(eval (call void &\"mrbbc_hash_new\" $\"" + h + "\" (const long " + num(k) + ")))");
-      for (unsigned i = 0; i < k; ++i) {
-        c.line("(eval (call void &\"mrbbc_hash_set\" $\"" + h + "\" " + c.reg(a + 2 + 2 * i) + " " + c.reg(a + 3 + 2 * i) + "))");
-      }
+      c.line("(eval (call void &\"mrbbc_hash_lit\" $\"" + h + "\" $\"" + h + "\" " + c.reg(a + 2) + " (const long " + num(k) + ")))");
       kw = "$\"" + h + "\"";
     }
     r.kw = kw_flag(c, k, a + 2);

@@ -236,7 +236,7 @@ static const std::vector<CheckInfo> &builtin_checks() {
       {"cert-dcl51-cpp", 1, false, "bugprone-reserved-identifier"},
       {"cert-dcl37-c", 1, false, "bugprone-reserved-identifier"},
       {"cert-pos44-c", 1, false, "bugprone-bad-signal-to-kill-thread"},
-      {"cert-oop57-cpp", 1, false, "bugprone-suspicious-memset-usage"},
+      {"cert-oop57-cpp", 1, false, "bugprone-raw-memory-call-on-non-trivial-type"},
       {"hicpp-named-parameter", 1, false, "readability-named-parameter"},
       {"hicpp-static-assert", 1, false, "misc-static-assert"},
       {"cert-dcl03-c-static-assert", 1, false, "misc-static-assert"},
@@ -481,7 +481,6 @@ static bool joins(const std::string &name) {
   if (name.compare(0, 6, "hicpp-") == 0) return false;
   static const char *const kNever[] = {
       "misc-misleading-indentation", "cert-dcl21-cpp", "cert-dcl03-c-static-assert", "cert-dcl03-c",
-      "cert-oop57-cpp",
       "cert-arr39-c", "cert-err33-c", "llvm-namespace-comment"};
   for (const char *n : kNever) {
     if (name == n) return false;

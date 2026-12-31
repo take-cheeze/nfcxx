@@ -175,6 +175,10 @@ void ignore_macros(const SourceBuffer &buf, std::vector<Diagnostic> &diags) {
                                return (leave && holds(uses, at, r->body_only)) || holds(bodies, at, false);
                              }),
               diags.end());
+  /* A `typedef` spelled in a macro's argument is reported, not rewritten. */
+  for (Diagnostic &d : diags) {
+    if (read && d.check == "modernize-use-using" && holds(uses, buf.offset_of(d.line, d.col), false)) d.fixes.clear();
+  }
 }
 
 bool wants_macro_bodies(const std::string &check) {
