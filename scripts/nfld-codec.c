@@ -1065,3 +1065,130 @@ int nfcx_modfn_nfld_read_ahead(MV *ret, MV *data) {
 #endif
   return 1;
 }
+
+/* A table of names, each with the number it got when it came (0, 1, ...): the global symbols' and the COMDAT groups' that
+ * the linker has met (Linker#add_object, ObjectFile#take_groups). A name is looked up where it is in an input file, up to
+ * its NUL, so the linker makes no String of a name that it knows. The table is never freed: it lasts as long as the link. */
+typedef struct {
+  uint64_t *slots; /* 0, or hash << 32 | number + 1 */
+  size_t cap, n;
+  char *bytes; /* the names, each with its NUL */
+  size_t size, room;
+  uint32_t *starts;
+  size_t starts_room;
+} Names;
+static Names *names_of(const MV *v) {
+  int64_t a;
+  return mrbbc_int_read(v, &a) && a != 0 ? (Names *)(uintptr_t)a : NULL;
+}
+int nfcx_modfn_nfld_names_new(MV *ret) {
+  Names *t = calloc(1, sizeof *t);
+  if (t == NULL) mrbbc_set_nil(ret);
+  else mrbbc_int_new(ret, (long long)(uintptr_t)t);
+  return 1;
+}
+/* (not strs_hash, nor the same instructions, which the compiler would make one function of: that one is part of its
+ * only caller, the loop over a section's strings) */
+static uint32_t names_hash(const char *p, size_t n) {
+  uint64_t c = UINT64_C(0xff51afd7ed558ccd) ^ n, w;
+  for (; n >= 8; p += 8, n -= 8) {
+    memcpy(&w, p, 8);
+    c = (c ^ w) * UINT64_C(0x9E3779B97F4A7C15);
+    c ^= c >> 31;
+  }
+  if (n > 0) {
+    w = 0;
+    memcpy(&w, p, n);
+    c = (c ^ w) * UINT64_C(0x9E3779B97F4A7C15);
+  }
+  c ^= c >> 33;
+  c *= UINT64_C(0xc4ceb9fe1a85ec53);
+  return (uint32_t)(c >> 32);
+}
+/* The name at data[at]: its bytes and length, and its hash */
+static int names_key(const MV *data, const MV *at, const char **p, size_t *n, uint32_t *h) {
+  const char *d, *end;
+  long size;
+  int64_t a;
+  if (!mrbbc_str_view(data, &d, &size) || !mrbbc_int_read(at, &a) || a < 0 || a > size) return 0;
+  end = memchr(d + a, 0, (size_t)(size - a));
+  *p = d + a;
+  *n = end != NULL ? (size_t)(end - (d + a)) : (size_t)(size - a);
+  *h = names_hash(*p, *n);
+  return 1;
+}
+static long names_find(const Names *t, const char *p, size_t n, uint32_t h) {
+  size_t i;
+  if (t->cap == 0) return -1;
+  for (i = h & (t->cap - 1); t->slots[i] != 0; i = (i + 1) & (t->cap - 1)) {
+    if ((uint32_t)(t->slots[i] >> 32) == h) {
+      const size_t k = (size_t)(uint32_t)t->slots[i] - 1;
+      const size_t length = (k + 1 < t->n ? t->starts[k + 1] : t->size) - t->starts[k] - 1;
+      if (length == n && memcmp(t->bytes + t->starts[k], p, n) == 0) return (long)k;
+    }
+  }
+  return -1;
+}
+/* The number of the name at data[at], or -1 */
+int nfcx_modfn_nfld_names_find(MV *ret, MV *table, MV *data, MV *at) {
+  const Names *t = names_of(table);
+  const char *p;
+  size_t n;
+  uint32_t h;
+  if (t == NULL || !names_key(data, at, &p, &n, &h)) return 0;
+  mrbbc_int_new(ret, (long long)names_find(t, p, n, h));
+  return 1;
+}
+/* The same for a name that is put into the table when it is not there: its new number then, and -1 - its number when it
+ * was there */
+int nfcx_modfn_nfld_names_add(MV *ret, MV *table, MV *data, MV *at) {
+  Names *t = names_of(table);
+  const char *p;
+  size_t n, i;
+  uint32_t h;
+  long k;
+  if (t == NULL || !names_key(data, at, &p, &n, &h)) return 0;
+  k = names_find(t, p, n, h);
+  if (k >= 0) {
+    mrbbc_int_new(ret, (long long)(-1 - k));
+    return 1;
+  }
+  if (2 * (t->n + 1) > t->cap) { /* (at most half full) */
+    const size_t cap = t->cap ? 2 * t->cap : 4096;
+    uint64_t *slots = calloc(cap, sizeof *slots);
+    if (slots == NULL) return 0;
+    for (i = 0; i < t->cap; i++) {
+      size_t j;
+      if (t->slots[i] == 0) continue;
+      for (j = (size_t)(t->slots[i] >> 32) & (cap - 1); slots[j] != 0; j = (j + 1) & (cap - 1)) {}
+      slots[j] = t->slots[i];
+    }
+    free(t->slots);
+    t->slots = slots;
+    t->cap = cap;
+  }
+  if (t->n + 1 > t->starts_room) {
+    const size_t room = t->starts_room ? 2 * t->starts_room : 2048;
+    uint32_t *starts = realloc(t->starts, room * sizeof *starts);
+    if (starts == NULL) return 0;
+    t->starts = starts;
+    t->starts_room = room;
+  }
+  if (t->size + n + 1 > t->room) {
+    size_t room = t->room ? 2 * t->room : 65536;
+    char *bytes;
+    while (room < t->size + n + 1) room *= 2;
+    if (room > UINT32_MAX || (bytes = realloc(t->bytes, room)) == NULL) return 0;
+    t->bytes = bytes;
+    t->room = room;
+  }
+  memcpy(t->bytes + t->size, p, n);
+  t->bytes[t->size + n] = 0;
+  t->starts[t->n] = (uint32_t)t->size;
+  t->size += n + 1;
+  for (i = h & (t->cap - 1); t->slots[i] != 0; i = (i + 1) & (t->cap - 1)) {}
+  t->slots[i] = (uint64_t)h << 32 | (uint64_t)(t->n + 1);
+  mrbbc_int_new(ret, (long long)t->n);
+  t->n++;
+  return 1;
+}

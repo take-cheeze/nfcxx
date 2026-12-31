@@ -263,6 +263,7 @@ module Nfld
   # An object file: bytes [base, base + size) of data, which is the whole archive for a member of one.
   class ObjectFile
     attr_reader :name, :data, :base, :machine, :sections, :symtab, :symtab_at, :nsyms, :symbols, :first_global, :addresses, :debug_addresses, :groups
+    attr_reader :strtab # (where the symbols' names are in data)
     attr_accessor :exec_stack, :archive, :features, :from_path # (a thin archive's member's file)
     attr_reader :elf_flags, :rv32
 
@@ -340,8 +341,9 @@ module Nfld
     def script_name = @archive.nil? ? @name : @name[/\((.*)\)\z/m, 1]
     def script_archive = @archive.nil? ? "" : @name[/\A(.*)\(.*\)\z/m, 1]
 
-    # The sections and symbols; groups: the names of the COMDAT groups taken so far.
-    def read(groups)
+    # The sections and symbols; groups: the names of the COMDAT groups taken so far, which are in `table` instead when the
+    # compiled linker has one (NfldCodec.names_new).
+    def read(groups, table = nil)
       shoff = @data.byteslice(@base + 40, 8).unpack1("Q<")
       num = u16(60)
       strings = u16(62)
@@ -432,7 +434,7 @@ module Nfld
       end
       return @symbols = [] unless @tables.nil? || @tables.empty? # (gcc makes its code: nfld-lto.rb)
       @symbols = Array.new(@nsyms)
-      take_groups(group_heads, groups)
+      take_groups(group_heads, groups, table)
       k = 0
       while k < relas.size
         s = @sections[relas[k]]
@@ -482,7 +484,8 @@ module Nfld
 
     # A COMDAT group whose name another file's group had is dropped with its sections.
     # (a group's words, a flag and its sections' numbers, are read where they are: most groups of a C++ program are dropped)
-    def take_groups(heads, groups)
+    # (with a table the name is looked up, and put there, where it is in the file: no String is made of it)
+    def take_groups(heads, groups, table)
       n = 0
       while n < heads.size
         at = heads[n]
@@ -491,19 +494,25 @@ module Nfld
         n += 3
         next if word_at(at) & 1 == 0
         at += 4
-        name = symbol_name(sym)
-        if name.empty? # (a section symbol names the group by its section)
-          sec = @sections[section_index(sym, sym_word(sym))]
-          name = sec.nil? ? "" : sec.name
+        place = @strtab + (sym_word(sym) & 0xffffffff)
+        if !table.nil? && @data.getbyte(place) != 0
+          taken = NfldCodec.names_add(table, @data, place) < 0
+        else
+          name = symbol_name(sym)
+          if name.empty? # (a section symbol names the group by its section)
+            sec = @sections[section_index(sym, sym_word(sym))]
+            name = sec.nil? ? "" : sec.name
+          end
+          taken = table.nil? ? groups.key?(name) : NfldCodec.names_add(table, name, 0) < 0
+          groups[name] = true if table.nil? && !taken
         end
-        if groups.key?(name)
+        if taken
           while at < stop
             s = @sections[word_at(at)]
             s.live = false unless s.nil?
             at += 4
           end
         else
-          groups[name] = true
           members = []
           while at < stop
             s = @sections[word_at(at)]
@@ -1705,6 +1714,9 @@ module Nfld
       @plt_section = nil
       @copies = nil    # the section of the shared libraries' data that the program has a copy of
       @libraries = []
+      @met = NfldCodec.names_new         # the compiled linker's table of the global symbols' names (add_object),
+      @met_symbols = []                  # their symbols by their numbers there,
+      @group_names = NfldCodec.names_new # and its table of the COMDAT groups' names, in place of @groups
       @added = []      # every shared library that was read, in their order: a name is looked up in them (exporter),
       @found = -1      # and the symbol that the last look found
       @added_data = []
@@ -2207,7 +2219,7 @@ module Nfld
       @read_files[obj.from_path] = true unless obj.from_path.nil?
       check_machine(obj)
       obj.tables = [] unless @o.wrapper.nil? || @o.relocatable
-      obj.read(@groups)
+      obj.read(@groups, @group_names)
       take_machine(obj)
       return add_trees(obj) unless obj.tables.nil? || obj.tables.empty?
       @objects << obj
@@ -2216,21 +2228,36 @@ module Nfld
       table = obj.symtab # (nil when the words are read where they are: SYMBOLS_IN_PLACE)
       data = obj.data
       first = obj.symtab_at
+      # The compiled linker has a table of the names that it has met in objects, each with its symbol's number in @met_symbols: a
+      # name is looked up there where it is in the file, and most are found (a C++ program's objects name the same
+      # symbols over and over), with no String made and no look in @globals. Only for a name that is its symbol's: not one
+      # with a version (name@VERSION is another symbol defined than undefined), not with --wrap, and -y prints each.
+      names = traced.nil? && @o.wraps.empty? ? @met : nil
+      strtab = obj.strtab
       i = obj.first_global
       while i < obj.nsyms
         w = table.nil? ? data.byteslice(first + 24 * i, 8).unpack1("Q<") : table[3 * i]
-        name = obj.name_at(w)
-        version = nil
-        if @o.relocatable && w >> 48 != 0 then nil # (its name as it is)
-        elsif w >> 48 != 0 && name.include?("@") # (.symver: name@VERSION, or name@@VERSION for the one that `name` means)
-          name, version = name.split(/@+/, 2) if name.include?("@@")
-          version ||= name[/@(.*)/, 1]
-        elsif w >> 48 == 0 && !@o.wraps.empty?
-          name = wrapped(name)
+        known = names.nil? ? -1 : NfldCodec.names_find(names, data, strtab + (w & 0xffffffff))
+        if known >= 0
+          s = @met_symbols[known]
+        else
+          name = obj.name_at(w)
+          version = nil
+          if @o.relocatable && w >> 48 != 0 then nil # (its name as it is)
+          elsif w >> 48 != 0 && name.include?("@") # (.symver: name@VERSION, or name@@VERSION for the one that `name` means)
+            name, version = name.split(/@+/, 2) if name.include?("@@")
+            version ||= name[/@(.*)/, 1]
+          elsif w >> 48 == 0 && !@o.wraps.empty?
+            name = wrapped(name)
+          end
+          s = global(name)
+          puts "#{obj.name}: #{w >> 48 == 0 ? "reference to" : "definition of"} #{name}" if !traced.nil? && traced.key?(name)
+          s.defined_version = version unless version.nil?
+          unless names.nil? || version || name.include?("@")
+            known = NfldCodec.names_add(names, name, 0)
+            @met_symbols[known < 0 ? -1 - known : known] = s
+          end
         end
-        s = global(name)
-        puts "#{obj.name}: #{w >> 48 == 0 ? "reference to" : "definition of"} #{name}" if !traced.nil? && traced.key?(name)
-        s.defined_version = version unless version.nil?
         obj.symbols[i] = s
         weak = w >> 36 & 15 == 2
         s.unique = true if w >> 36 & 15 == 10

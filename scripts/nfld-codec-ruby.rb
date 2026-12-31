@@ -77,6 +77,9 @@ module NfldCodec
   def self.dso_split(_data, _hash, _syms, _count) = nil
   def self.dso_find(_files, _places, from, _name) = -2 - from
 
+  # (CRuby's linker looks a symbol's name up in its Hashes: no table of names)
+  def self.names_new = nil
+
   # (nor an input that is one)
   def self.read_ahead(_data) = nil
 

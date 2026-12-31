@@ -75,6 +75,17 @@ threads, iostreams, thread-local variables, IFUNCs, `dlopen`.
   30 alternating runs: the debug link's read from 19.6 to 15.7 ms and its scan from 4.1 to 2.6 ms (the Hash of a
   library's names by address is not made either), the PIE link's read from 11.6 to 7.6 ms and its scan from 8.3 to
   6.9 ms.
+- The names of the global symbols and of the COMDAT groups that the objects have are kept in two tables of
+  `scripts/nfld-codec.c` (`NfldCodec.names_find`, `names_add`), beside `@globals`. The 46 objects of the debug link name
+  13,000 global symbols, 1,300 different ones, and as many groups, nearly all of which an earlier object had: each name
+  was made a String and looked up in a Hash. A name is now looked up where it is in the file, and the symbol that the
+  table's number stands for is taken from an Array (`@met_symbols`); a name that is new goes the old way, through
+  `Linker#global`, and into the table. Not for a name with a version (`name@VERSION` is one symbol where it is defined
+  and another where it is not), nor with `--wrap` or `-y`, which look at each name. CRuby keeps the Hashes. The debug
+  link's read went from 13.4 to 11.5 ms of processor time (30 alternating runs, three times over; its scan takes 0.5 ms
+  more, the symbols being met there first); the PIE link's, 8 objects, is as it was. The table's hash is not
+  `strs_hash` of the merged strings, nor the same instructions: the compiler made one function of the two, out of the
+  loop over a section's strings that it was part of, and the merge was 10% slower.
 - The mapped inputs' pages come as they are read. The runtime mapped a file with `MAP_POPULATE`, which put all of its
   pages into the linker's page table at once: 45,000 for the debug link's 185 MB, a fifth of the read stage. But the
   processes that write the output are forked, and a forked process starts without the pages of a file's mapping,
