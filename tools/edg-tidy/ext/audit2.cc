@@ -144,6 +144,7 @@ void std_numbers(const TokenPass &pass) {
         name = "inv_sqrtpi", s -= 2;
       }
       if (name == std::string("sqrt3") && s >= 2 && t[s - 1].text == "/" && value_is(s - 2, 1)) {
+        report(t[s], "prefer 'std::numbers::sqrt3' to this formula"); /* the root itself too */
         name = "inv_sqrt3", s -= 2;
       }
       report(t[s], std::string("prefer 'std::numbers::") + name + "' to this formula");
