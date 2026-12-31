@@ -116,3 +116,70 @@ X
 6:94 "INT32_MAX"
 7:50 "std::ios"'
 }
+
+# misc-include-cleaner: what a macro spells is met where the macro is first
+# used, an argument it only pastes is no reference, a braced temporary made by
+# a constructor says nothing of its class, a header with no guard is its
+# includer's, and a member function hides a global of its name.
+echo "=== includes: include-cleaner references ==="
+mkdir -p "$TMP/ic"
+cat > "$TMP/ic/base.h" <<'END'
+#pragma once
+#include <string>
+struct Thing { int v; };
+enum { E1, E2, E3 };
+enum { BIT = 4 };
+namespace n {
+struct Err { std::string why; explicit Err(const char* w) : why(w) {} };
+struct Paren { explicit Paren(const char*) {} };
+int name(int);
+void raise(int);
+}
+END
+printf 'static const int kTable[] = {1, 2};\n' > "$TMP/ic/table.inc"
+cat > "$TMP/ic/mid.h" <<'END'
+#pragma once
+#include "base.h"
+END
+cat > "$TMP/ic/m.cpp" <<'END'
+#include <deque>
+#include <string>
+#include <sys/wait.h>
+#include "mid.h"
+#include "table.inc"
+#define FN(f) static int f(const Thing& a)
+#define AS(a, b) case a: goto in_##b;
+FN(x) { return a.v; }
+int sw(int o) {
+  switch (o) {
+    AS(E1, E2)
+    AS(E2, E3)
+    case E3:
+    in_E2: return kTable[0];
+    in_E3: return 2;
+  }
+  return 0;
+}
+int late(const Thing& t, int flags) { return t.v + (flags & BIT); }
+namespace n {
+void a() { throw Err{"a"}; Err later("b"); }
+void b() { throw Paren("a"); }
+int c(const std::string& name_) { int name = 1; return n::name(name) + name; }
+struct S { void raise() {} void go() { raise(); } };
+void d(std::deque<int>& q) { std::swap(q, q); }
+}
+END
+out=$("$BIN" --semantic --checks='-*,misc-include-cleaner' "$TMP/ic/m.cpp" -- -std=c++17 2>&1) || true
+for want in '3:1: warning: included header wait.h is not used directly' \
+    '4:1: warning: included header mid.h is not used directly' \
+    '6:34: warning: no header providing "Thing"' \
+    '11:8: warning: no header providing "E1"' \
+    '12:8: warning: no header providing "E2"' \
+    '13:10: warning: no header providing "E3"' \
+    '19:61: warning: no header providing "BIT"' \
+    '22:18: warning: no header providing "n::Paren"' \
+    '23:59: warning: no header providing "n::name"' \
+    '25:35: warning: no header providing "std::swap"'; do
+  assert_contains "includes: $want" "$out" "m.cpp:$want"
+done
+assert_eq "includes: nothing else" "$(echo "$out" | grep -c 'warning:')" 10

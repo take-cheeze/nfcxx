@@ -2110,6 +2110,11 @@ static MV sym_string(const MV *v) {
 typedef char str_view_word_check[sizeof(long) >= sizeof(void *) ? 1 : -1];
 static inline int str_is_view(const MStr *s) { return STR_VIEW_ON && HDR(s)->kind == GC_STR && HDR(s)->multi == 1; }
 static inline MStr *str_view_owner(const MStr *s) { return (MStr *)(uintptr_t)s->ascii_len; }
+/* A String whose bytes are a file mapped for writing (mrbbc_str_map_file): it owns them (cap is len + 1, so every write in
+ * place is as in any String), but they are neither moved nor freed: it cannot grow, no view of it is made (a view's owner
+ * never changes), and its end unmaps them. */
+static inline int str_fixed(const MStr *s) { return HDR(s)->kind == GC_STR && HDR(s)->multi == 2; }
+static void str_fixed_release(MStr *s);
 
 /* whether every byte of the String is ASCII (the bytes of any encoding here are ASCII-compatible); a yes is cached in the
  * String (MStr.ascii_len) until it changes */
@@ -2692,6 +2697,50 @@ static inline size_t frozen_slot(const char *p, size_t mask) {
   return (size_t)(((uint64_t)(uintptr_t)p * UINT64_C(0x9E3779B97F4A7C15)) >> 32) & mask;
 }
 static void frozen_lit_add(MV *dst, const char *p, long n) __attribute__((noinline));
+#if WORKERS_ON
+/* The literals a thread met first while a ThreadRactor ran (the table above is one process's, and is left alone then): a
+ * table of the thread's own, so that a literal in a lane's loop is still one String for that thread and allocates once. No
+ * collection runs while it has an entry (a worker never collects, and the starting thread does not while a worker lives):
+ * a worker's goes with the worker, the starting thread's at the last join (held_lits_drop), and a literal met again later is
+ * the process's. */
+static RT_TLS FrozenLit *held_lits;
+static RT_TLS size_t held_lits_cap, held_lits_n;
+static void held_lit(MV *dst, const char *p, long n) __attribute__((noinline));
+static void held_lit(MV *dst, const char *p, long n) {
+  size_t mask, k;
+  if (held_lits_n * 2 >= held_lits_cap) {
+    size_t cap = held_lits_cap == 0 ? 64 : held_lits_cap * 2, i;
+    FrozenLit *table = calloc(cap, sizeof *table);
+    if (table == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+    for (i = 0; i < held_lits_cap; i++) {
+      if (held_lits[i].p == NULL) continue;
+      for (k = frozen_slot(held_lits[i].p, cap - 1); table[k].p != NULL; k = (k + 1) & (cap - 1)) {}
+      table[k] = held_lits[i];
+    }
+    free(held_lits);
+    held_lits = table;
+    held_lits_cap = cap;
+  }
+  mask = held_lits_cap - 1;
+  for (k = frozen_slot(p, mask); held_lits[k].p != NULL; k = (k + 1) & mask) {
+    if (held_lits[k].p == p && held_lits[k].n == n) {
+      rc_fput(dst, held_lits[k].v);
+      return;
+    }
+  }
+  mrbbc_str_new(dst, p, n);
+  freeze_object(dst);
+  held_lits[k].p = p;
+  held_lits[k].n = n;
+  held_lits[k].v = *dst;
+  held_lits_n++;
+}
+static void held_lits_drop(void) {
+  free(held_lits);
+  held_lits = NULL;
+  held_lits_cap = held_lits_n = 0;
+}
+#endif
 void mrbbc_str_new_frozen(MV *dst, const char *p, long n) {
   if (frozen_lits_cap != 0) {
     size_t mask = frozen_lits_cap - 1, k;
@@ -2702,11 +2751,12 @@ void mrbbc_str_new_frozen(MV *dst, const char *p, long n) {
       }
     }
   }
-  if (world_held()) { /* (the table is one process's: a literal met first while a ThreadRactor runs is a String of its own) */
-    mrbbc_str_new(dst, p, n);
-    freeze_object(dst);
+#if WORKERS_ON
+  if (world_held()) { /* (the table is one process's: a literal met first while a ThreadRactor runs is the thread's own) */
+    held_lit(dst, p, n);
     return;
   }
+#endif
   frozen_lit_add(dst, p, n);
 }
 
@@ -2888,6 +2938,10 @@ void mrbbc_str_new_arg(MV *dst, const char *p, long n, MV *cell, int ary) {
     return;
   }
   if (!is_str(cell)) {
+    if (world_held()) { /* (the cell is the program's, and what the collector keeps of it is the table's: not filled now) */
+      mrbbc_str_new_frozen(dst, p, n);
+      return;
+    }
     mrbbc_str_new_frozen(cell, p, n);
   }
   rc_fput(dst, *cell);
@@ -5767,7 +5821,8 @@ static void case_eq_settle(void) {
     own |= cls_xr(str)->npre != 0 && find_in_pres_hit(str, names[j], NULL, &sym).node != NULL;
     own |= find_own_cached(str, names[j]).node != NULL;
   }
-  mrbbc_rt_case_eq = own ? 2 : 0;
+  /* (two threads that settle it at once store the same answer) */
+  __atomic_store_n(&mrbbc_rt_case_eq, own ? 2 : 0, __ATOMIC_RELAXED);
 }
 
 /* Kernel.warn, Kernel.puts and Kernel.print: module functions, which are Kernel's own singleton methods, so a method that the
@@ -5991,8 +6046,9 @@ int mrbbc_find_super_of(const MV *self, const MV *target, int singleton, const c
  * for the builtin initialize (nil); NoMethodError when there is none. */
 static int data_builtin_name(const char *name);
 static int exception_class(MClass *c);
-static const char *super_builtin_name;
-static int super_core; /* CORE_SUPER: super_builtin_name is the core class's own builtin (mrbbc_super_core) */
+/* (each thread's own: a super in a worker thread answers through them beside another's) */
+static RT_TLS const char *super_builtin_name;
+static RT_TLS int super_core; /* CORE_SUPER: super_builtin_name is the core class's own builtin (mrbbc_super_core) */
 static int core_lacks(const MV *recv, const char *name);
 static int module_op_call(MV *ret, MV *argv, long argc, long kw, const char *name);
 /* attr_reader, attr_writer and attr_accessor: 0, 1 and 2 (attr: 0), or -1 for another name */
@@ -13155,15 +13211,29 @@ static MClass *ary_cls(const MV *v) {
 void mrbbc_ary_lit(MV *dst, const MV *src, long n) {
   MAry *a;
   MV v;
-  if (n > ARY_INLINE_MAX) {
-    v = new_ary_value(n);
-    a = ary_of(&v);
-  } else {
+  if (n >= 0 && n <= ARY_INLINE_MAX) {
+    MV *it;
+    long k;
     a = gc_alloc(GC_ARY, sizeof(MAry) + (size_t)n * sizeof(MV));
-    a->items = (MV *)(void *)(a + 1);
+    it = (MV *)(void *)(a + 1);
+    a->items = it;
     a->cap = n;
+    a->len = n;
+    for (k = 0; k < n; k++) {
+#if RC_COUNT_ON
+      rc_inc_value(src[k]);
+#endif
+      it[k] = src[k];
+    }
     v = ptr_value(MRBBC_ARY, a);
+#if MRBBC_VALUE != 16
+    if (sizeof(MV) == sizeof(void *)) HDR(a)->fitems = 1;
+#endif
+    rc_fput(dst, v);
+    return;
   }
+  v = new_ary_value(n);
+  a = ary_of(&v);
   if (n > 0) {
 #if RC_COUNT_ON
     long k;
@@ -14685,36 +14755,11 @@ static void env_sync(void) {
 }
 #endif
 
-void mrbbc_hash_set(MV *hash, const MV *key, const MV *value) {
+static __attribute__((noinline)) void hash_set_slow(MV *hash, const MV *key, const MV *value) {
   MHash *h;
   long k;
   MV roots[4];
   MrbbcGCFrame frame;
-#if MRBBC_VALUE != 16
-  /* Fast path for small non-frozen Hash with Symbol key and room to store without growing or building an index. */
-  if (tag_of(hash) == MRBBC_HASH && (key->w & 3) == 2) {
-    MHash *sh = hash_of(hash);
-    if (sh != env_hash && !HDR(sh)->frozen && sh->idx == NULL && sh->len < HASH_INDEX_MIN) {
-      MV *keys = sh->keys;
-      long n = sh->len;
-      for (k = 0; k < n; k++) {
-        if (keys[k].w == key->w) {
-          rc_set_item(&sh->vals[k], *value);
-          return;
-        }
-      }
-      if (n < sh->cap) {
-        sh->keys[n] = nil_value();
-        sh->vals[n] = nil_value();
-        rc_push_item(&sh->keys[n], *key);
-        rc_push_item(&sh->vals[n], *value);
-        sh->len = n + 1;
-        GC_REMEMBER(sh);
-        return;
-      }
-    }
-  }
-#endif
   hash_check(hash);
   if (hash_of(hash) == env_hash && !env_storing) {
     env_hash_set(hash, key, value);
@@ -14744,6 +14789,35 @@ void mrbbc_hash_set(MV *hash, const MV *key, const MV *value) {
     rc_set_item(&h->vals[k], roots[2]);
   }
   mrbbc_gc_leave(&frame);
+}
+
+void mrbbc_hash_set(MV *hash, const MV *key, const MV *value) {
+#if MRBBC_VALUE != 16
+  /* Fast path for small non-frozen Hash with Symbol key and room to store without growing or building an index. */
+  if (tag_of(hash) == MRBBC_HASH && (key->w & 3) == 2) {
+    MHash *sh = hash_of(hash);
+    if (sh != env_hash && !HDR(sh)->frozen && sh->idx == NULL && sh->len < HASH_INDEX_MIN) {
+      MV *keys = sh->keys;
+      long k, n = sh->len;
+      for (k = 0; k < n; k++) {
+        if (keys[k].w == key->w) {
+          rc_set_item(&sh->vals[k], *value);
+          return;
+        }
+      }
+      if (n < sh->cap) {
+        sh->keys[n] = nil_value();
+        sh->vals[n] = nil_value();
+        rc_push_item(&sh->keys[n], *key);
+        rc_push_item(&sh->vals[n], *value);
+        sh->len = n + 1;
+        GC_REMEMBER(sh);
+        return;
+      }
+    }
+  }
+#endif
+  hash_set_slow(hash, key, value);
 }
 
 /* HASHCAT (`**h` in a call): the pairs of src are set into hash, a later key taking the value (vm.c's mrb_hash_merge). A
@@ -23095,7 +23169,9 @@ void mrbbc_str_justify(MV *dst, const MV *recv, const MV *first, long n, const M
  * unless it is short enough for an inline String, which costs less than the borrowed one's own record */
 static MV str_part(const MStr *s, long off, long n) {
 #if STR_VIEW_ON
-  if (n >= STR_VIEW_MIN && !world_held() && (str_is_view(s) || (!str_borrowed(s) && s->p != s->inline_buf && !s->sub && !HDR(s)->stack))) {
+  /* (while a ThreadRactor runs, only of a String that is a view already: the new view then reads it and writes nothing in it;
+   * a String that would become one is another thread's to read, and is copied) */
+  if (n >= STR_VIEW_MIN && (str_is_view(s) || (!world_held() && !str_borrowed(s) && s->p != s->inline_buf && !s->sub && !HDR(s)->stack && !str_fixed(s)))) {
     MV v = new_str_static_value(s->p + off, n);  /* the view first: the owner's allocation may collect */
     int mark = gc_protect(&v);
     MStr *view = str_of(&v), *parent = (MStr *)s;
@@ -23376,7 +23452,7 @@ static int plain_program_object(const MV *v) {
 #if METH_CACHE_PRUNE
   {
     /* (a class's answer is good for one method epoch, which every include and prepend ends) */
-    static struct { const MClass *cls; unsigned long epoch; int plain; } memo[256];
+    static RT_TLS struct { const MClass *cls; unsigned long epoch; int plain; } memo[256]; /* (each thread its own) */
     const MClass *c = obj_of(v)->cls;
     const size_t at = lookup_slot(c, NULL, 256);
     if (memo[at].cls != c || memo[at].epoch != meth_epoch) {
@@ -23736,7 +23812,7 @@ static __attribute__((noinline)) int find_ic_from(int finder, const MV *caller, 
     }
     return ic_hit(ic, finder, caller, recv, name, argc, kw);
   }
-  if (mrbbc_rt_case_eq == 1) case_eq_settle();
+  if (__atomic_load_n(&mrbbc_rt_case_eq, __ATOMIC_RELAXED) == 1) case_eq_settle();
   /* (an alias of the builtin runs on this very value: the answer is for it alone) */
   if (prim && alias_skips(recv, name))
     return finder == 0 ? mrbbc_find(recv, name, argc, kw) : finder == 1 ? find_send_from(caller, recv, name, argc, kw)
@@ -28095,8 +28171,8 @@ void mrbbc_const_get2(MV *dst, const MV *mod, const MV *name, const MV *inherit)
  * recv's class chain (a top-level def is public in this mruby, so it counts). Any other name is an error, as the builtin
  * names are not listed. */
 /* respond_to?'s include_all while mrbbc_reflect answers it (the argument respond_to_missing? gets) */
-static MV respond_all = MRBBC_NIL_INIT;
-static int respond_all_on;
+static RT_TLS MV respond_all = MRBBC_NIL_INIT;
+static RT_TLS int respond_all_on;
 static void reflect_kind(MV *dst, const MV *recv, const MV *arg, int which) __attribute__((noinline));
 static void reflect_respond(MV *dst, const MV *recv, const MV *arg) __attribute__((noinline));
 /* class_of_value, with the common receivers' classes (a program object, and the builtin classes once made) read here */
@@ -34701,7 +34777,7 @@ static int64_t data_hash(const MV *v, int depth) {
 
 /* The superclass method the lookup chose for a Data's or a Struct's method (super_lookup): its builtin of the name, which
  * mrbbc_super_builtin runs; NULL when the lookup chose none (the builtin initialize, whose value is nil). */
-static const char *super_builtin_name = NULL;
+static RT_TLS const char *super_builtin_name = NULL;
 
 static int data_builtin_name(const char *name) {
   static const char *const names[] = {"to_h", "inspect", "to_s", "==", "eql?", "hash", "members"};
@@ -36395,6 +36471,7 @@ static void str_reserve(MStr *s, size_t need) {
     cap = s->cap;
   }
   if (need <= cap) return;
+  if (str_fixed(s)) mrbbc_raise("RuntimeError", "a String that is a mapped file cannot grow");
   if (need > limit) mrbbc_raise("ArgumentError", "argument too big");
   if (s->p == s->inline_buf && cap < 64) cap = 64;
   while (cap < need) cap = cap > limit / 2 ? need : cap * 2;
@@ -43740,7 +43817,10 @@ static inline void free_owned(GCHdr *h) {
       if (foreign->release) foreign->release(foreign->data);
       break;
     }
-    case GC_STR: if (((MStr *)p)->p != ((MStr *)p)->inline_buf && ((MStr *)p)->cap != 0) free(((MStr *)p)->p); break;
+    case GC_STR:
+      if (h->multi == 2) str_fixed_release(p);
+      else if (((MStr *)p)->p != ((MStr *)p)->inline_buf && ((MStr *)p)->cap != 0) free(((MStr *)p)->p);
+      break;
 #if RC_DEFERRED_ON
     case GC_VEC:
       if (h->multi) rc_frame_forget(p);
@@ -45079,8 +45159,8 @@ void mrbbc_gc_set_threshold(long bytes) {
  * (a method other than the ones it was lowered for), and an owner reuses nothing once the epoch has moved since it started.
  * A pooled instance is still an object of the collector (it is on the list, its ivars are valid); a collection empties
  * every pool (esc_gen), so the pools need no marking. */
-static long esc_epoch = 1;
-static int esc_off;            /* the epoch ran out: nothing is reused any more */
+static RT_TLS long esc_epoch = 1; /* (a thread's own, as its cell below: no pool is used while a worker thread runs) */
+static RT_TLS int esc_off;            /* the epoch ran out: nothing is reused any more */
 static unsigned long esc_reused; /* instances a new took from a pool (MRBBC_GC_STATS=2) */
 static RT_TLS MV esc_cell = MRBBC_NIL_INIT;            /* the owned instance a method returned (mrbbc_esc_ret), until its caller takes it */
 static RT_TLS int esc_cell_set;
@@ -52981,6 +53061,65 @@ int mrbbc_str_store(const MV *a, int size) {
   return 1;
 }
 
+/* The file at path, made size bytes long and then as long as its last page, and mapped for writing, as a binary String in dst
+ * (str_fixed) of all those bytes: what is written into the String is written into the file, by this process and by every
+ * child of fork. 1 when it was done; 0, with dst as it was, where there is no such mapping (another system, a file too
+ * large for a String, an error of the system): the caller writes the file as it would have. The String ends with a page
+ * so that the byte after it, which any String has and a write may set to NUL, is of a page of no file after the mapping:
+ * in the file's own last page it would be a byte of the file once the file grows. The caller cuts the file to its length.
+ * A file that is there keeps the bytes it has. */
+#if defined(__linux__) && !defined(MRBBC_NO_MAP_WRITES)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+static size_t str_fixed_pages(size_t len) {
+  const size_t page = (size_t)sysconf(_SC_PAGESIZE);
+  return (len + page - 1) / page * page;
+}
+static size_t str_fixed_room(size_t len) { return str_fixed_pages(len) + (size_t)sysconf(_SC_PAGESIZE); }
+static void str_fixed_release(MStr *s) { munmap(s->p, str_fixed_room(s->cap - 1)); }
+int mrbbc_str_map_file(MV *dst, const char *path, long long size) {
+  int fd;
+  char *room, *m;
+  MStr *s;
+  MV v;
+  if (size <= 0 || (unsigned long long)size > UINT32_MAX - sizeof(MStr) - 65536) return 0;
+  size = (long long)str_fixed_pages((size_t)size);
+  fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0666);
+  if (fd < 0) return 0;
+  if (ftruncate(fd, (off_t)size) != 0) {
+    close(fd);
+    return 0;
+  }
+  (void)posix_fallocate(fd, 0, (off_t)size);  /* (the blocks now: a page's first write does not wait for one) */
+  room = mmap(NULL, str_fixed_room((size_t)size), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (room == MAP_FAILED) {
+    close(fd);
+    return 0;
+  }
+  m = mmap(room, (size_t)size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0);
+  close(fd);
+  if (m == MAP_FAILED) {
+    munmap(room, str_fixed_room((size_t)size));
+    return 0;
+  }
+  s = gc_alloc_dirty(GC_STR, sizeof(MStr));
+  s->enc = MRBBC_ENC_BINARY;
+  s->sub = 0;
+  s->ascii_len = 0;
+  s->cap = (size_t)size + 1;
+  s->p = m;
+  s->len = (long)size;
+  HDR(s)->multi = 2;
+  v = ptr_value(MRBBC_STR, s);
+  rc_fput(dst, v);
+  return 1;
+}
+#else
+static void str_fixed_release(MStr *s) { (void)s; }
+int mrbbc_str_map_file(MV *dst, const char *path, long long size) { (void)dst; (void)path; (void)size; return 0; }
+#endif
+
 /* String#[]=(start, length, replacement), in characters */
 static void str_splice(MV *dst, const MV *recv, const MV *start, const MV *length, const MV *value) {
   int64_t at, count, end, len, replen, total;
@@ -58182,6 +58321,7 @@ struct MrbbcWorker {
   size_t rem_n;
   MV *registered;
   size_t registered_n;
+  void *stack; /* (worker_stack_take's, or NULL for one that pthread_create made) */
 };
 int mrbbc_workers_available(void) { return 1; }
 #ifndef MRBBC_WORKER_STACK
@@ -58189,6 +58329,64 @@ int mrbbc_workers_available(void) { return 1; }
 #endif
 #define WORKER_STACK ((size_t)MRBBC_WORKER_STACK)
 #define WORKER_STATE ((size_t)8 << 20)
+
+/* A worker's stack is kept after its join and given to the next worker. pthread_create clears the thread's own state at
+ * the top of every stack it is given, megabytes in a large program; on a new mapping each page of that is a fault (1.3 ms a
+ * worker for the 3.3 MB of scripts/nfld.rb, in the starting thread), on a kept one it is only a memset. The C library keeps
+ * stacks it made too, but few of this size (glibc: 40 MB of them). Below each is a page that faults, as below one of the
+ * library's. The pages a worker's calls touched stay with the stack. */
+#include <sys/mman.h>
+#include <unistd.h>
+#ifndef MRBBC_WORKER_STACKS_KEPT
+#define MRBBC_WORKER_STACKS_KEPT 64
+#endif
+static pthread_mutex_t worker_stacks_lock = PTHREAD_MUTEX_INITIALIZER;
+static void *worker_stacks[MRBBC_WORKER_STACKS_KEPT > 0 ? MRBBC_WORKER_STACKS_KEPT : 1];
+static int worker_nstacks = 0;
+static size_t worker_guard(void) {
+  const long page = sysconf(_SC_PAGESIZE);
+  return page > 0 ? (size_t)page : 4096;
+}
+/* the mapping of a stack (its guard page first), or NULL when there is none to be had */
+static void *worker_stack_take(void) {
+  void *m = NULL;
+  if (MRBBC_WORKER_STACKS_KEPT <= 0) return NULL;
+  pthread_mutex_lock(&worker_stacks_lock);
+  if (worker_nstacks > 0) m = worker_stacks[--worker_nstacks];
+  pthread_mutex_unlock(&worker_stacks_lock);
+  if (m != NULL) return m;
+  {
+    int flags = MAP_PRIVATE;
+#if defined(MAP_ANONYMOUS)
+    flags |= MAP_ANONYMOUS;
+#elif defined(MAP_ANON)
+    flags |= MAP_ANON;
+#else
+    return NULL;
+#endif
+#ifdef MAP_STACK
+    flags |= MAP_STACK;
+#endif
+    m = mmap(NULL, worker_guard() + WORKER_STACK + WORKER_STATE, PROT_READ | PROT_WRITE, flags, -1, 0);
+    if (m == MAP_FAILED) return NULL;
+    if (mprotect(m, worker_guard(), PROT_NONE) != 0) {
+      (void)munmap(m, worker_guard() + WORKER_STACK + WORKER_STATE);
+      return NULL;
+    }
+    return m;
+  }
+}
+/* (after the join of the thread that ran on it, or when none was started) */
+static void worker_stack_give(void *m) {
+  if (m == NULL) return;
+  pthread_mutex_lock(&worker_stacks_lock);
+  if (worker_nstacks < MRBBC_WORKER_STACKS_KEPT) {
+    worker_stacks[worker_nstacks++] = m;
+    m = NULL;
+  }
+  pthread_mutex_unlock(&worker_stacks_lock);
+  if (m != NULL) (void)munmap(m, worker_guard() + WORKER_STACK + WORKER_STATE);
+}
 
 typedef struct WorkerCall { MrbbcWorker *w; } WorkerCall;
 static void worker_body(void *data) {
@@ -58219,6 +58417,7 @@ static void *worker_main(void *arg) {
     cell->block = (uint16_t)j;
     pool_next += j * POOL_G;
   }
+  held_lits_drop();
   w->chunks = pool_chunks;
   w->nchunks = pool_nchunks;
   w->big = big_objects;
@@ -58253,22 +58452,34 @@ MrbbcWorker *mrbbc_worker_start(MrbbcWorkerFn fn, void *data) {
     int k;
     for (k = 0; k < BC_COUNT; k++) (void)builtin_cls(k);
     for (k = 0; k < (int)(sizeof sys_names / sizeof sys_names[0]); k++) (void)sys_class(sys_names[k]);
+#if MRBBC_LIBUV
+    /* and the methods of an open File or IO, which its first one would define: a worker may be the one that opens it */
+    file_io_define(host_class("File"));
+    file_io_define(host_class("IO"));
+#endif
   }
   workers_live++;
   /* The thread's own copy of the runtime's state (RT_TLS, and the lowered code's cells: megabytes in a large program) is cut
-   * from its stack's memory, so the stack is asked for by size: WORKER_STACK for the program, on top of room for that state.
-   * Untouched pages cost nothing. */
+   * from its stack's memory, so the stack has WORKER_STACK for the program, on top of room for that state. Untouched pages
+   * cost nothing. The stack is one that an earlier worker left, where there is one (worker_stack_take). */
   {
     pthread_attr_t attr;
     int rc;
     pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, WORKER_STACK + WORKER_STATE);
+    w->stack = worker_stack_take();
+    if (w->stack == NULL || pthread_attr_setstack(&attr, (char *)w->stack + worker_guard(), WORKER_STACK + WORKER_STATE) != 0) {
+      worker_stack_give(w->stack);
+      w->stack = NULL;
+      pthread_attr_setstacksize(&attr, WORKER_STACK + WORKER_STATE);
+    }
     rc = pthread_create(&w->thread, &attr, worker_main, w);
     pthread_attr_destroy(&attr);
     if (rc == 0) return w;
   }
   {
+    worker_stack_give(w->stack);
     workers_live--;
+    if (workers_live == 0) held_lits_drop();
     free(w);
     mrbbc_raise("ThreadError", "can't create a worker thread");
   }
@@ -58333,7 +58544,9 @@ static void worker_adopt(MrbbcWorker *w) {
 int mrbbc_worker_join(MrbbcWorker *w, MV *ret, MrbbcCallError *error) {
   int ok;
   pthread_join(w->thread, NULL);
+  worker_stack_give(w->stack); /* (the thread has left it) */
   workers_live--;
+  if (workers_live == 0) held_lits_drop(); /* (this thread collects again: its literals of the meantime are the process's to make) */
   /* (rooted before anything allocates: the registered values below can grow a table, which collects nothing while it does) */
   gc_busy++;
   rc_fput(ret, w->result);

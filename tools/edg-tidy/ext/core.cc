@@ -9,6 +9,7 @@
 #include <cstring>
 #include <map>
 #include <regex>
+#include "textscan.h"
 #include <set>
 
 namespace edgtidy {
@@ -113,6 +114,8 @@ void check_include_order(const TokenPass &pass) {
     uint32_t line, col;
     std::string file;
     bool angled, main_module;
+    uint32_t arg_col;
+    std::string spec; /* the name as written, with its quotes or brackets */
   };
   std::vector<Inc> incs;
   bool look_for_main = true;
@@ -129,7 +132,7 @@ void check_include_order(const TokenPass &pass) {
     const bool angled = d.arg[0] == '<';
     const size_t close = d.arg.find(angled ? '>' : '"', 1);
     if (close == std::string::npos) continue;
-    Inc inc{d.line, d.col, d.arg.substr(1, close - 1), angled, false};
+    Inc inc{d.line, d.col, d.arg.substr(1, close - 1), angled, false, d.arg_col, d.arg.substr(0, close + 1)};
     if (look_for_main && !angled) {
       inc.main_module = true;
       look_for_main = false;
@@ -157,6 +160,13 @@ void check_include_order(const TokenPass &pass) {
       if (order[i - begin] != i && incs[order[i - begin]].file != incs[i].file) {
         pass.report(incs[i].line, incs[i].col, "llvm-include-order",
                     "#includes are not sorted properly");
+        /* One edit for the block: each name moves to the line it sorts to. */
+        for (size_t k = i; k < end; ++k) {
+          const Inc &to = incs[k], &from = incs[order[k - begin]];
+          if (to.spec == from.spec) continue;
+          pass.out.back().fixes.push_back(
+              {pass.buf.offset_of(to.line, to.arg_col), to.spec.size(), from.spec});
+        }
         break;
       }
     }
@@ -1123,13 +1133,14 @@ bool post(const SourceBuffer &buf, size_t at, const char *entity, Diagnostic &d)
   };
   /* clang's matchers do not see through `using llvm::X;`. */
   auto by_using = [&](const char *name) {
+    if (t.find(std::string("llvm::") + name) == std::string::npos) return false;
     return std::regex_search(t.substr(0, at),
                              std::regex(std::string("\\busing\\s+(::)?llvm::") + name + "\\s*;"));
   };
   if (d.check == "llvm-twine-local") {
     const std::string h = head();
-    if (std::regex_search(h, std::regex("\\bdecltype\\b"))) return false;
-    if (by_using("Twine") && !std::regex_search(h, std::regex("llvm::Twine|\\bauto\\b"))) {
+    if (has_word(h, "decltype")) return false;
+    if (by_using("Twine") && h.find("llvm::Twine") == std::string::npos && !has_word(h, "auto")) {
       return false;
     }
   } else if (d.check == "llvm-prefer-register-over-unsigned") {
@@ -1166,11 +1177,11 @@ bool post(const SourceBuffer &buf, size_t at, const char *entity, Diagnostic &d)
     if (p != std::string::npos) {
       size_t q = p;
       while (q < before.size() && (isalnum((unsigned char)before[q]) || before[q] == '_')) ++q;
-      if (q > p && std::regex_search(t, std::regex("#[ \\t]*define[ \\t]+" + before.substr(p, q - p) + "\\b"))) {
+      if (q > p && defines_macro(t, std::string_view(before).substr(p, q - p))) {
         return false;
       }
     }
-    if (std::regex_search(head(), std::regex("\\bstatic\\b")) && entity != nullptr) {
+    if (has_word(head(), "static") && entity != nullptr) {
       d.message = std::string("place static function '") + entity +
                   "' outside of an anonymous namespace";
     }
@@ -1183,7 +1194,7 @@ bool post(const SourceBuffer &buf, size_t at, const char *entity, Diagnostic &d)
   } else if (d.check == "cppcoreguidelines-misleading-capture-default-by-value") {
     const size_t close = t.find(']', at), eq = t.find('=', at);
     if (close == std::string::npos || eq == std::string::npos || eq > close) return false;
-    if (std::regex_search(t.substr(at, close - at), std::regex("\\bthis\\b"))) {
+    if (has_word(std::string_view(t).substr(at, close - at), "this")) {
       d.message.replace(d.message.find("implicitly capture"), 18, "capture");
     }
     move_to(eq);

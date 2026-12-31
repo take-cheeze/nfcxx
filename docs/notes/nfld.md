@@ -45,6 +45,11 @@ threads, iostreams, thread-local variables, IFUNCs, `dlopen`.
   An x86-64 relocation's three words are read from the table where they are (`relocate_words`; WORD_LOAD), not from an
   Array of a piece's words: the same link went from 224 to 206 ms and a large one without debug information from 122 to 108.
   CRuby keeps the Array (`IN_PLACE`), which is quicker there.
+- Reading: an object's section headers, symbol table and COMDAT groups, and a shared library's symbols, are read where
+  they are in the file too (`SYMBOLS_IN_PLACE`), not unpacked into Arrays: a C++ object with debug information has more
+  sections than symbols, and most of its groups are dropped. A library's default definitions wait in `@exports` only
+  (`wanted?`). The read of a 46-object debug link went from 33 to 27 ms. RISC-V objects keep the Array of symbols, as
+  their relocations name nearly every symbol and relaxation changes the table. CRuby keeps the Arrays.
 - Thin archives, and debug sections compressed with zlib or zstd (`Nfld::Inflate`, `Nfld::Zstd` in `scripts/nfld-zstd.rb`, as
   mrbbc's runtime has neither library). Matches of the zstd text are copied in slices below 128 bytes: the runtime shares a longer
   slice of a String, and appending to the String then copies all of it, which made one link take a second more.
@@ -373,6 +378,21 @@ Memory that the processes share (`Klass.shared` of `mrbbc-packed-struct.md`) doe
 wrote the relocations worth a look (89 000) into such an array, for the first process to act on in order, took 18 to 22 ms
 where one process takes 12 to 13: the children alone took 14 to 16. As the slices' queue it could save about 1.4 µs a slice.
 
+**The output file is mapped.** The compiled linker maps the output for writing (`Linker#map_output`, `NfldCodec.out_map`,
+the runtime's `mrbbc_str_map_file`): a String whose bytes are the file's, which cannot grow and of which no view is made. A
+slice's sections are copied there (`NfldCodec.out_copy`) and relocated in place, by whichever process takes the slice, in
+place of a String of the slice that is then written: one copy of the output less. The String ends with a page, so that the
+byte after it is not the file's; the file is cut to its length afterwards (`NfldCodec.out_cut`). Not under CRuby, for a
+machine whose relocation moves bytes (RISC-V) or patches (AArch64), with compressed debug sections (the file is written
+twice), `--oformat=binary`, or `--no-mmap-output-file`; the bytes are the same either way (`tests/nfld/mold-options.sh`).
+Debug link 103 to 99 ms, PIE 75 to 68 ms; in plain C the same change is 22 to 17.5 ms for 64 MB by four processes, and a
+mapping without `posix_fallocate` is slower than `pwrite`.
+
+**No libuv loop in the writers.** `mrbbc_uv_fork` renewed libuv's default loop in every child, which made one in a
+process that had none. libuv 1.45 to 1.48 start an io_uring with a polling kernel thread per loop (`iou-sqp-PID` in a
+profile, 4% of a debug link's samples), so each writer took a processor from another. A child now renews the loop only
+when the process has asked for it (`uv_the_loop`): debug link 126 to 113 ms, PIE 92 to 80 ms.
+
 ## Threads
 
 On Linux the native build has the runtime's worker threads (`threads: true` in scripts/nfcxx-mrbbc.rb, `docs/notes/mrbbc-thread-ractor.md`):
@@ -384,9 +404,20 @@ another system, `PARALLEL_MAP_FORK=1`). A thread's block may write only what it 
 - RISC-V: each object is relaxed on a thread (`riscv_relax_objects`). An object's part writes its own bytes, sections and local
   symbols, and reads of the others only the sections' addresses and the global symbols, which move after all the parts. Processes
   could not do this: what they change stays theirs.
+- RISC-V: the scan of the relocations (`scan`) is split in two. Threads find, object by object, the relocations that may need
+  something beside their own word (`scan_places`: a symbol of another module, a GOT or PLT entry, an error), which writes only
+  the object's local symbols; the first thread then does what those need, in the order of the files, so the GOT and the PLT
+  are laid out as before. Its objects have several relocations an instruction, nearly all of them branches, `%pcrel_lo`s and
+  marks for relaxing against symbols of the program itself (`riscv_quiet`): the scan of a static C++ link went from 62 ms to
+  40 ms. x86-64 and AArch64 keep the single pass (`scan_object`): theirs takes 6 ms for a debug link, and 12 ms with threads.
 - The shards of a compressed debug section and the pieces of a debug file's CRC go to threads as they went to processes.
 - The output is still written by processes (`write_with_others`): a slice's relocations are applied by code that keeps notes
   in the linker's objects (an error's list, a section's unpacked strings), which processes may and threads may not.
+
+A slice's cost counts a RISC-V relocation as 240 bytes, four times x86-64's (`RISCV_RELOCATION_COST`): they are applied
+one by one from an Array of the table's words. With the lower cost a static C++ program of 2.5 MB was two slices' worth, so two
+of four processors wrote it; with all four the write went from 71 ms to 50 ms. (The build ID hashes the slices' digests, so it
+is another one for the same program than before; it does not depend on the number of jobs.)
 
 The output is the same with threads, with processes and with one of either (20 links of each of seven kinds, against the
 processes' output). The C functions of scripts/nfld-codec.c find the system's zlib and zstd with `pthread_once`: without it a thread
@@ -405,6 +436,11 @@ A megabyte of mergeable strings or more (a debug link's `.debug_str`) is merged 
   finds its string reads one slot and compares the bytes once.
 - The threads only read the table and list what it lacks in a table of their own, as `new_strings` does with a Hash; the
   first thread then takes those lists in the order of the runs.
+- What a call gives for a section is what a place is looked up in (`NfldCodec.strs_place`, `StringPlaces#merged_at`): each
+  string's start beside its place, and for each 32 bytes of the section its last string. Before, a call gave the places
+  alone, and each process that writes read its sections again to find the starts and kept them in Arrays; the lookup
+  and that were a tenth of the debug link's processor time (357 ms to 319 ms, the write 104 ms to 85 ms and 109 ms to
+  93 ms in two sets of 25 alternating runs; the merge is 2 ms to 4 ms slower for the larger words).
 - The debug link of "Speed": the merge 42 ms to 19 ms, the link 162 ms to 143 ms, processor time 391 ms to 345 ms (15
   alternating runs). With `--threads=1` the merge is 25 ms.
 
@@ -414,6 +450,15 @@ A megabyte of mergeable strings or more (a debug link's `.debug_str`) is merged 
   read went from 32 ms to 37 ms for 46 objects. Most of the parse is new memory (the symbol table's words), and threads of one
   process take turns at the kernel for pages.
 - Making the files' own symbols before the scan: no gain for RISC-V, slower for a debug link.
+- The keys of `--icf` (each candidate's bytes, relocations and unwind records) by threads: 88 ms to 70 ms for one large object
+  split into runs of candidates, 12 ms to 18 ms for 46 objects, and the keys then have to name symbols and sections by
+  numbers that do not depend on the thread. Not kept.
+- Splitting each object's `.eh_frame` for `--gc-sections` on threads: 7 ms became 9 ms or more.
+- A stage of a few milliseconds loses to the threads' start. A thread begins with its own empty caches of method lookups, so
+  its first calls all take the slow path, and the runtime clears the thread's copy of its state (3.3 MB for nfld) before it
+  runs. The runtime keeps the stacks of joined workers for the next ones (`worker_stack_take` in mrbrt.c), which saves the
+  page faults of that clearing from the second round on: 8.5 ms to 5.3 ms of thread creation in a debug link with
+  `--gc-sections`.
 
 `--perf` prints the time of each stage on stderr.
 

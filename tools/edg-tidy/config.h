@@ -4,6 +4,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -30,11 +31,15 @@ class CheckFilter {
   std::vector<std::string> reported_names(const std::string &check) const;
 
  private:
+  bool evaluate(const std::string &check_name, bool default_state) const;
+
   struct Rule {
     bool enable;
     std::string pattern;
   };
   std::vector<Rule> rules_;
+  /* is_enabled() answers, by default state: it is asked over and over. */
+  mutable std::unordered_map<std::string, bool> answers_[2];
 };
 
 using CheckOptionMap = std::map<std::string, std::string>; /* "check.Option" -> value */

@@ -44,10 +44,19 @@ Until every ThreadRactor's value is taken, the program is held as it is, in ever
 - the runtime writes none of its notes into objects that may be shared: a Hash's hint and a frozen Hash's index, a String's
   ASCII count, the buffer a String slice would share, the frozen-literal table and the cells of literal sites, a class's pool
   of dead instances, objects kept in a frame's storage
+- a frozen literal met first in that time is kept in a table of the thread's own, so a literal in a loop is still one String
+  for that thread and allocates once. (It was a new String at every evaluation: a lane that appended `"("` in a loop spent a
+  tenth of its time making them.) The starting thread's table goes at the last join, before it collects again, and a worker's
+  with the worker; a literal met again afterwards is the process's.
+- what a `super`, an escape and a `respond_to?` leave for their caller is each thread's own
+- a slice of a String shares its bytes only when that String shares its own already (it was sliced before the ThreadRactor
+  started): the slice then writes nothing in it. Any other slice is a copy. A text that lanes read in pieces is sliced once
+  first for that.
 
 The classes the runtime makes at their first use (the builtin ones, `GC`, `Process`, `Math`, `ObjectSpace`, `Thread`) are made
-before the first ThreadRactor starts. `Comparable`, `Enumerable` and the host's classes are not: use them once before starting a
-ThreadRactor that needs them, or the ThreadRactor's first use raises.
+before the first ThreadRactor starts, and so are the methods of an open `File` or `IO`, so a ThreadRactor may be the first to
+open a file. `Comparable`, `Enumerable` and the host's other classes are not: use them once before starting a ThreadRactor that
+needs them, or the ThreadRactor's first use raises.
 
 ## Limits
 
@@ -58,9 +67,12 @@ ThreadRactor that needs them, or the ThreadRactor's first use raises.
   the caches off, `--no-rt-direct --no-ic`, which also works). The cells that hold a value of the program (a literal's String
   or Float, a constant's slot) stay the process's, and are not filled while a ThreadRactor runs.
 - An object a ThreadRactor did not make is not protected from its writes: sharing an unfrozen object is a data race.
-- A thread's static storage is under 1 MB (the big lookup tables are asked for at their first use), cut from its stack's
-  mapping; a worker's stack is asked for by size (`MRBBC_WORKER_STACK`, 16 MiB for the program). Eight workers that return at
-  once take 0.7 ms.
+- A thread's static storage is under 1 MB of the runtime's (the big lookup tables are asked for at their first use) and the
+  lowered program's cells (3 MB for scripts/nfld.rb), cut from its stack's mapping, which has 8 MiB of room for it on top of
+  the program's stack (`MRBBC_WORKER_STACK`, 16 MiB). Eight workers that return at once take 0.7 ms.
+- The stack of a joined worker is kept for the next one, up to `MRBBC_WORKER_STACKS_KEPT` of them (64; 0 leaves every stack
+  to the C library): the C library clears the thread's storage at each start, and on a new mapping every page of that is a
+  fault. Each kept stack has a guard page below it.
 
 ## C level
 

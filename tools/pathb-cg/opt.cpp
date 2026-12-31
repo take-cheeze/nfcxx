@@ -4159,8 +4159,12 @@ static bool jumpthread(Fn &f, const Options &opt) {
     for (int32_t pi : b.pred) {
       if (pi == bi || f.blk[pi].rpo < 0) continue;
       const Blk &p = f.blk[pi];
-      if (p.jt == Jjmp && p.s1 == bi && p.s2 < 0 && p.tab.empty() && p.eh < 0) { has_cand_pred = true; break; }
-      if (p.jt == Jnz && (p.s1 == bi) != (p.s2 == bi) && p.tab.empty() && p.eh < 0) { has_cand_pred = true; break; }
+      if (p.tab.empty() && p.eh < 0 &&
+          ((p.jt == Jjmp && p.s1 == bi && p.s2 < 0) ||
+           (p.jt == Jnz && (p.s1 == bi) != (p.s2 == bi)))) {
+        has_cand_pred = true;
+        break;
+      }
     }
     if (!has_cand_pred) continue;
 
@@ -4173,7 +4177,15 @@ static bool jumpthread(Fn &f, const Options &opt) {
 
     // Every Phi of B must only be used in B's cmp/jarg or as the B-edge argument of s1/s2's Phis,
     // so bypassing B cannot violate SSA dominance for downstream uses of B's Phis.
-    bool phis_safe = true;
+    // For each Phi of B, check whether bypassing B to s1 and/or s2 preserves SSA dominance.
+    // A Phi used only inside B (cmp/jarg) or in s1/s2's Phis on edge bi is safe for both targets.
+    // A Phi whose only other uses are strictly dominated by a single-predecessor successor `other`
+    // is safe when threading to `target` (the opposite successor), since `other` remains reachable
+    // only through B.
+    const bool s1_single = b.s1 != bi && f.blk[b.s1].pred.size() == 1 && f.blk[b.s1].pred[0] == bi;
+    const bool s2_single = b.s2 != bi && f.blk[b.s2].pred.size() == 1 && f.blk[b.s2].pred[0] == bi;
+    bool safe_s1 = true, safe_s2 = true;
+    bool s1_must_stay_single = false, s2_must_stay_single = false;
     for (const Phi &p : b.phi) {
       int32_t allowed = 0;
       if (cmp) {
@@ -4187,12 +4199,46 @@ static bool jumpthread(Fn &f, const Options &opt) {
           for (size_t k = 0; k < q.blk.size(); k++)
             if (q.blk[k] == bi && q.arg[k] == p.to) allowed++;
       }
-      if (allowed != f.tmp[p.to].nuse) {
-        phis_safe = false;
+      if (allowed == f.tmp[p.to].nuse) continue;
+      if (!s1_single && !s2_single) {
+        safe_s1 = safe_s2 = false;
         break;
       }
+      bool in_s1 = s1_single, in_s2 = s2_single;
+      auto check_use = [&](int32_t ublk) {
+        if (in_s1 && !dom(b.s1, ublk)) in_s1 = false;
+        if (in_s2 && !dom(b.s2, ublk)) in_s2 = false;
+      };
+      for (int32_t ui : f.order) {
+        if (!in_s1 && !in_s2) break;
+        const Blk &ub = f.blk[ui];
+        for (const Phi &q : ub.phi)
+          for (size_t k = 0; k < q.blk.size(); k++)
+            if (q.arg[k] == p.to) {
+              if ((ui == b.s1 || ui == b.s2) && q.blk[k] == bi) continue;
+              check_use(q.blk[k]);
+            }
+        if (ui == bi) continue;
+        for (const Ins &ins : ub.ins) {
+          if (ins.op == Nop) continue;
+          if (ins.a == p.to || ins.b == p.to || ((ins.op == Select || ins.op == Maskstore) && ins.aux == p.to))
+            check_use(ui);
+          if (ins.op == Call) {
+            const CallInfo &ci = f.calls[ins.aux];
+            if (ci.env == p.to) check_use(ui);
+            for (const Arg &ca : ci.args)
+              if (ca.r == p.to) check_use(ui);
+          }
+        }
+        if ((ub.jt == Jnz || ub.jt == Jret || ub.jt == Jtab) && ub.jarg == p.to) check_use(ui);
+      }
+      if (in_s1) s1_must_stay_single = true;
+      else safe_s2 = false;
+      if (in_s2) s2_must_stay_single = true;
+      else safe_s1 = false;
+      if (!safe_s1 && !safe_s2) break;
     }
-    if (!phis_safe) continue;
+    if (!safe_s1 && !safe_s2) continue;
 
     auto phi_in = [](const Phi &p, int32_t pi) -> Ref {
       for (size_t k = 0; k < p.blk.size(); k++)
@@ -4204,10 +4250,9 @@ static bool jumpthread(Fn &f, const Options &opt) {
     for (int32_t pi : preds) {
       if (pi == bi || f.blk[pi].rpo < 0) continue;
       Blk &pb_blk = f.blk[pi];
-      // One way of a predecessor's own branch is threaded as its jump is, where the value is known on it (`ok = 0` and a
-      // branch whose one way goes straight to the test of ok).
-      const bool arm = pb_blk.jt == Jnz && (pb_blk.s1 == bi) != (pb_blk.s2 == bi) && pb_blk.tab.empty() && pb_blk.eh < 0;
-      if (!arm && (pb_blk.jt != Jjmp || pb_blk.s1 != bi || pb_blk.s2 >= 0 || !pb_blk.tab.empty() || pb_blk.eh >= 0)) continue;
+      const bool is_jmp = pb_blk.jt == Jjmp && pb_blk.s1 == bi && pb_blk.s2 < 0 && pb_blk.tab.empty() && pb_blk.eh < 0;
+      const bool is_jnz = pb_blk.jt == Jnz && (pb_blk.s1 == bi) != (pb_blk.s2 == bi) && pb_blk.tab.empty() && pb_blk.eh < 0;
+      if (!is_jmp && !is_jnz) continue;
 
       int cond = -1;
       if (!cmp) {
@@ -4270,8 +4315,8 @@ static bool jumpthread(Fn &f, const Options &opt) {
         }
         tb.pred.push_back(pi);
       };
-      if (cond < 0 && arm) continue;
       if (cond < 0) {
+        if (!is_jmp || !safe_s1 || !safe_s2 || s1_must_stay_single || s2_must_stay_single) continue;
         // The value is a comparison that P itself makes (`a == b` in one arm of a choice, and the choice is tested): P takes
         // B's branch, and the comparison is its jump, not a value that B tests again.
         const Ref v = cmp ? 0 : phi_in(*jp, pi);
@@ -4283,12 +4328,18 @@ static bool jumpthread(Fn &f, const Options &opt) {
         enter(b.s1), enter(b.s2);
       } else {
         const int32_t target = cond ? b.s1 : b.s2;
+        if (target == b.s1 ? !safe_s1 : !safe_s2) continue;
         if (!may(target)) continue;
-        // (a branch keeps two different ways, and the target one edge from each predecessor)
-        if (arm && (pb_blk.s1 == target || pb_blk.s2 == target)) continue;
-        if (arm && pb_blk.s2 == bi) pb_blk.s2 = target;
-        else pb_blk.s1 = target;
+        if (is_jnz && (pb_blk.s1 == target || pb_blk.s2 == target)) continue;
+        if (is_jnz) {
+          if (pb_blk.s1 == bi) pb_blk.s1 = target;
+          else pb_blk.s2 = target;
+        } else {
+          pb_blk.s1 = target;
+        }
         enter(target);
+        if (target == b.s1 && s1_must_stay_single) safe_s2 = false;
+        if (target == b.s2 && s2_must_stay_single) safe_s1 = false;
       }
 
       for (Phi &p : b.phi) {
@@ -4997,6 +5048,89 @@ static bool fold_const_jnz(Fn &f) {
   return any;
 }
 
+// Sink pure instructions that are only used in a single-predecessor successor of their defining block
+// (never sinking into deeper loops or across landing pads).
+static bool sink_pure(Fn &f) {
+  bool any = false;
+  auto is_sinkable = [](uint8_t op) {
+    switch (op) {
+      case Add: case Sub: case Neg: case Mul: case And: case Or: case Xor:
+      case Sar: case Shr: case Shl: case Ext: case Exts: case Truncd:
+      case Sitof: case Uitof: case Cast: case Copy: case Cmp: case Select:
+        return true;
+      default:
+        return false;
+    }
+  };
+  for (int pass = 0; pass < 2; pass++) {
+    std::vector<int32_t> ublk(f.tmp.size(), -1);   // -1: unused, >=0: unique use block, -2: multiple/phi
+    auto note = [&](Ref r, int32_t bi) {
+      if (r <= 0) return;
+      if (ublk[r] == -1) ublk[r] = bi;
+      else if (ublk[r] != bi) ublk[r] = -2;
+    };
+    for (int32_t bi : f.order) {
+      const Blk &b = f.blk[bi];
+      for (const Phi &p : b.phi)
+        for (Ref r : p.arg)
+          if (r > 0) ublk[r] = -2;
+      for (const Ins &i : b.ins) {
+        if (i.op == Nop) continue;
+        note(i.a, bi);
+        note(i.b, bi);
+        if (i.op == Select || i.op == Maskstore) note(i.aux, bi);
+        if (i.op == Call) {
+          note(f.calls[i.aux].env, bi);
+          for (const Arg &a : f.calls[i.aux].args) note(a.r, bi);
+        }
+      }
+      if (b.jt == Jnz || b.jt == Jret || b.jt == Jtab) note(b.jarg, bi);
+    }
+    bool moved = false;
+    for (size_t oi = f.order.size(); oi-- > 0;) {
+      const int32_t bi = f.order[oi];
+      Blk &b = f.blk[bi];
+      if (b.jt != Jnz || b.s1 < 0 || b.s2 < 0 || b.s1 == b.s2 || b.eh >= 0 || b.wide) continue;
+      auto can_sink_to = [&](int32_t s) {
+        const Blk &sb = f.blk[s];
+        return sb.rpo >= 0 && sb.pred.size() == 1 && sb.pred[0] == bi && sb.pad < 0 && sb.depth <= b.depth && !sb.wide;
+      };
+      const bool ok1 = can_sink_to(b.s1), ok2 = can_sink_to(b.s2);
+      if (!ok1 && !ok2) continue;
+      std::vector<Ins> to1, to2;
+      for (size_t k = b.ins.size(); k-- > 0;) {
+        Ins &i = b.ins[k];
+        if (!is_sinkable(i.op) || i.to <= 0 || i.cls == Y || i.cls == Z) continue;
+        const int32_t t = ublk[i.to];
+        if (t == b.s1 && ok1) {
+          to1.push_back(i);
+          i.op = Nop;
+          i.to = 0;
+          moved = any = true;
+        } else if (t == b.s2 && ok2) {
+          to2.push_back(i);
+          i.op = Nop;
+          i.to = 0;
+          moved = any = true;
+        }
+      }
+      if (!to1.empty()) {
+        std::reverse(to1.begin(), to1.end());
+        Blk &s = f.blk[b.s1];
+        s.ins.insert(s.ins.begin(), to1.begin(), to1.end());
+      }
+      if (!to2.empty()) {
+        std::reverse(to2.begin(), to2.end());
+        Blk &s = f.blk[b.s2];
+        s.ins.insert(s.ins.begin(), to2.begin(), to2.end());
+      }
+    }
+    if (!moved) break;
+    place(f);
+  }
+  return any;
+}
+
 void optimize(Module &m, Fn &f) {
   {
     const auto &sizes = m.sizes ? *m.sizes : m.symsize;
@@ -5067,7 +5201,7 @@ void optimize(Module &m, Fn &f) {
     place(f);
   }
   // (a merged block may be one that a jump can go around: `a || (b && c)` is two phis, one behind the other)
-  for (int round = 0; round < 3; round++) {
+  for (int round = 0; round < 5; round++) {
     bool ch = false;
     if (f.order.size() > 2 && jumpthread(f, opt)) {
       prune_edges(f);
@@ -5090,6 +5224,7 @@ void optimize(Module &m, Fn &f) {
     }
     if (!ch) break;
   }
+  if (f.order.size() > 1) sink_pure(f);
   bool loops = has_loops(f);
   if (loops) {
     hoist(f);

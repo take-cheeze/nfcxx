@@ -1092,7 +1092,7 @@ inline long reg_after(long &reg, long limit, long late) {
 }
 // ISA_INLINE: a test of a value's class, x.is_a?(C) or C === x, whose C is known (class_test). kind is the GC kind of the values of
 // a core C, kGcSmallInt for Integer, or kClassApart for a class of the program that no String, Array, Hash or Integer is of.
-constexpr int kGcHash = 3, kGcSmallInt = -1, kClassApart = 0;
+constexpr int kGcHash = 3, kGcSmallInt = -1, kGcSym = -2, kClassApart = 0;
 struct ClassTest {
   std::size_t pc = SIZE_MAX;  // the send, SIZE_MAX for none
   int kind = kClassApart;
@@ -2732,7 +2732,8 @@ void emit_ary_size(Ctx &c, const std::string &dst, const std::string &recv, cons
 
 // ISA_INLINE: the answer of a class test (class_test) at R[a], x.is_a?(C) or C === x, to R[a], then a jump to `done`, when x
 // is a value that the kind byte or the word decides. An Array, a String or a Hash (an instance of a program subclass has the kind
-// too) is of a core C when its kind is C's, and a small Integer is of Integer alone. Any other value falls through to the
+// too) is of a core C when its kind is C's, a small Integer is of Integer alone and a Symbol of Symbol alone (the s-expression
+// code's `x.is_a?(Integer)` of a Symbol or an Integer, which was a call for every Symbol). Any other value falls through to the
 // caller's runtime call (an instance may be a BasicObject, which has no is_a?).
 constexpr int kGcClo = 10;
 constexpr int kGcObjKind = 5;  // (GC_OBJ: a program object)
@@ -2777,6 +2778,14 @@ void emit_class_test(Ctx &c, const ClassTest &t, unsigned a, const std::string &
   const std::string small = word_is_int(c, w);
   c.line("(if " + small + " (then");
   store_tag(c, dst, t.kind == kGcSmallInt ? kTagTrue : kTagFalse);
+  c.line("(goto " + done + ")");
+  c.line("))");
+  // a Symbol's word, (index << 2) | 2: of Symbol alone (the class has no instance of another form and no subclass's)
+  const std::string sm = c.fresh(), sym = c.fresh();
+  c.line("(let " + sm + " " + wt + " (and " + wt + " " + w + " " + wconst(3) + "))");
+  c.line("(let " + sym + " bool (eq " + wt + " " + sm + " " + wconst(2) + "))");
+  c.line("(if " + sym + " (then");
+  store_tag(c, dst, t.kind == kGcSym ? kTagTrue : kTagFalse);
   c.line("(goto " + done + ")");
   c.line("))");
 }

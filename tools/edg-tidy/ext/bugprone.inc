@@ -1,7 +1,11 @@
 /* bugprone: semantic checks, included into edg_tidy_bridge.cc. */
 
+#include <algorithm>
+#include <set>
+
 namespace tidymod {
 static std::string type_text(a_type_ptr t);
+static bool declaration_says(a_source_position *pos, const char *word);
 }
 
 namespace bp {
@@ -73,6 +77,22 @@ static bool in_std(a_source_correspondence *sc) {
 static bool std_class(a_type_ptr t, const char *name) {
   t = skip(t);
   return is_class(t) && strcmp(name_of(&t->source_corresp), name) == 0 && in_std(&t->source_corresp);
+}
+
+/* hasAnyName: `::a::b` is the whole name, `b` or `a::b` its end. `qualified`
+   starts with `::`. */
+static bool tidy_has_name(const std::vector<std::string> &names, const std::string &qualified) {
+  for (const std::string &n : names) {
+    if (n.rfind("::", 0) == 0) {
+      if (qualified == n) return true;
+      continue;
+    }
+    const std::string end = "::" + n;
+    if (qualified.size() >= end.size() && qualified.compare(qualified.size() - end.size(), end.size(), end) == 0) {
+      return true;
+    }
+  }
+  return false;
 }
 
 static a_template_arg_ptr targs(a_type_ptr t) {
@@ -494,6 +514,7 @@ struct Walker {
 static bool catches(a_try_supplement_ptr t, a_type_ptr thrown) {
   for (a_handler_ptr h = t->handlers; h != NULL; h = h->next) {
     if (h->parameter == NULL) return true;
+    if (thrown == NULL) continue;
     a_type_ptr ht = skip(deref(h->parameter->type));
     a_type_ptr th = skip(deref(thrown));
     if (ht == th || (th != NULL && is_class(th) && is_class(ht) && is_derived_from(th, ht))) {
@@ -545,12 +566,66 @@ static bool is_move_member(a_routine_ptr r) {
          skip(pt->variant.pointer.type) == skip(o);
 }
 
-/* Functions that must not throw by what they are. */
+/* The names of a `,`- or `;`-separated option. */
+static std::set<std::string> name_set(const char *check, const char *option, const char *def) {
+  std::set<std::string> out;
+  for (const std::string &item : tidy_option_items(check, option, def)) {
+    for (size_t at = 0; at <= item.size();) {
+      size_t end = item.find(',', at);
+      if (end == std::string::npos) end = item.size();
+      size_t a = at, b = end;
+      while (a < b && item[a] == ' ') ++a;
+      while (b > a && item[b - 1] == ' ') --b;
+      if (b > a) out.insert(item.substr(a, b - a));
+      at = end + 1;
+    }
+  }
+  return out;
+}
+
+/* A thrown type as IgnoredExceptions names it: without its scope. */
+static bool ignored_exception(const std::set<std::string> &ignored, a_type_ptr t) {
+  if (ignored.empty() || t == NULL) return false;
+  a_type_ptr u = skip(deref(t));
+  return (is_class(u) || is_enum(u)) && ignored.count(name_of(&u->source_corresp)) != 0;
+}
+
+static bool is_main(a_routine_ptr r) {
+  return strcmp(name_of(&r->source_corresp), "main") == 0 && !r->source_corresp.is_class_member;
+}
+
+/* Functions that must not throw by what they are, for unsafe-to-allow-exceptions. */
 static bool must_not_throw(a_routine_ptr r) {
   if (r->special_kind == sfk_destructor || is_move_member(r)) return true;
-  const char *n = name_of(&r->source_corresp);
-  if (strcmp(n, "swap") == 0 || strcmp(n, "iter_swap") == 0) return true;
-  return strcmp(n, "main") == 0 && !r->source_corresp.is_class_member;
+  static const std::set<std::string> swaps =
+      name_set("bugprone-unsafe-to-allow-exceptions", "CheckedSwapFunctions", "swap;iter_swap;iter_move");
+  return (swaps.count(name_of(&r->source_corresp)) != 0 && param_types(r) != NULL) || is_main(r);
+}
+
+/* Whether exception-escape looks at `r`, given what it declares. */
+static bool checked_for_escape(a_routine_ptr r, int spec) {
+  const char *check = "bugprone-exception-escape";
+  static const bool destructors = edg_tidy_option_bool(check, "CheckDestructors", TRUE);
+  static const bool moves = edg_tidy_option_bool(check, "CheckMoveMemberFunctions", TRUE);
+  static const bool mains = edg_tidy_option_bool(check, "CheckMain", TRUE);
+  static const bool nothrows = edg_tidy_option_bool(check, "CheckNothrowFunctions", TRUE);
+  static const std::set<std::string> swaps = name_set(check, "CheckedSwapFunctions", "swap,iter_swap,iter_move");
+  static const std::set<std::string> others = name_set(check, "FunctionsThatShouldNotThrow", "");
+  const std::string n = name_of(&r->source_corresp);
+  return (destructors && r->special_kind == sfk_destructor) || (moves && is_move_member(r)) ||
+         (mains && is_main(r)) || (nothrows && (spec == 1 || r->special_kind == sfk_destructor)) ||
+         swaps.count(n) != 0 || others.count(n) != 0;
+}
+
+/* TreatFunctionsWithoutSpecificationAsThrowing: a call of `r` may throw
+   anything, as far as the option says. */
+static bool assumed_throwing(a_routine_ptr r, int spec) {
+  static const int mode = [] {
+    const char *v = edg_tidy_option("bugprone-exception-escape", "TreatFunctionsWithoutSpecificationAsThrowing");
+    return v == NULL ? 0 : strcmp(v, "All") == 0 ? 2 : strcmp(v, "OnlyUndefined") == 0 ? 1 : 0;
+  }();
+  return mode != 0 && spec == 0 && !r->compiler_generated && r->special_kind != sfk_destructor &&
+         (mode == 2 || !r->defined);
 }
 
 /* Can an exception leave the body of `r`? */
@@ -612,6 +687,7 @@ struct Escapes : Throws {
   void construct(a_dynamic_init_ptr d) override { inner(d->variant.constructor.ptr); }
   void inner(a_routine_ptr r) {
     if (r == NULL || declared_noexcept(r) == 1) return;
+    if (assumed_throwing(r, declared_noexcept(r))) note(NULL);
     for (a_type_ptr t : escaping(r, active)) note(t);
   }
 };
@@ -670,9 +746,11 @@ static void check_exception_escape(a_routine_ptr r) {
     }
     return;
   }
-  if (spec != 1 && !must_not_throw(r)) return;
+  if (!checked_for_escape(r, spec)) return;
   std::unordered_set<const void *> active;
-  if (escaping(r, active).empty()) return;
+  static const std::set<std::string> ignored = name_set("bugprone-exception-escape", "IgnoredExceptions", "");
+  const std::vector<a_type_ptr> out = escaping(r, active);
+  if (std::all_of(out.begin(), out.end(), [&](a_type_ptr t) { return ignored_exception(ignored, t); })) return;
   std::string n = r->special_kind == sfk_destructor ? "~" : "";
   if (r->special_kind == sfk_constructor || r->special_kind == sfk_destructor) {
     n += name_of(&owner_of(r)->source_corresp);

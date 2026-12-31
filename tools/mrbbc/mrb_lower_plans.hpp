@@ -1032,7 +1032,7 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
       // is one word (word_of_tag), so after self and the arguments each register is one store; mrbbc_frame_link registers the
       // frame. Any other call (another count, keywords) takes mrbbc_method_enter_bind, which binds it in full.
       const std::string w = wty();
-      const std::string ok = c.fresh(), kz = c.fresh(), same = c.fresh();
+      const std::string ok = c.fresh();
       out << "  (let " << c.enter_given << " long (const long 0))\n";
       if (spec_bind(c)) {
         // FAST_ENTRY in an entry specialized by its arguments' types, when none is a Float (which its callers may pass
@@ -1053,9 +1053,7 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
         const std::string fast = fast_entry_ir(c, req, bail);
         if (!fast.empty()) out << fast << "  (label " << bail << ")\n";
       }
-      out << "  (let " << ok << " bool (const bool 0))\n";
-      out << "  (let " << kz << " bool (eq long %4 (const long 0)))\n";
-      out << "  (if " << kz << " (then (let " << same << " bool (eq long %3 (const long " << req << "))) (set " << ok << " " << same << ")))\n";
+      out << "  (let " << ok << " bool (eq long %5 (const long " << (req << 2) << ")))\n";
       }
       out << "  (if " << ok << " (then\n";
       for (unsigned long i = 0; i < n; ++i) {

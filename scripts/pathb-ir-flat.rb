@@ -78,6 +78,71 @@ class FlatForm
   end
 end
 
+# Work on a range of items by lanes: threads of the compiled helper that read this process's objects and whose results it
+# takes over without a copy (ThreadRactor, docs/notes/mrbbc-thread-ractor.md). A lane must only read what it did not make.
+module FlatLanes
+  MOST = 8      # lanes: past this the starts and the joins cost what the lanes save
+  LEAST = 256   # items for a lane to be worth its start
+
+  # The results of the block for [from, to) of each of up to `jobs` ranges that cover [0, n), in order; nil when there are no such
+  # threads here (CRuby, a helper built without them) or too few items, and the caller does the work itself. An error of a lane
+  # is raised here, after every lane has ended.
+  def self.run(n, jobs, &work)
+    lanes = [jobs, MOST, n / LEAST].min
+    return nil if lanes < 2
+
+    cuts = []
+    (lanes + 1).times { |k| cuts << n * k / lanes }
+    ranges(cuts, &work)
+  end
+
+  # The same for items of unlike sizes: weights has each one's (the nodes of a function), and the ranges are of about the
+  # same weight, so that no lane is left with the large ones.
+  def self.run_by(weights, jobs, &work)
+    n = weights.length
+    lanes = [jobs, MOST, n / LEAST].min
+    return nil if lanes < 2
+
+    total = 0
+    weights.each { |w| total += w }
+    cuts = [0]
+    sum = 0
+    weights.each_with_index do |w, i|
+      sum += w
+      cuts << i + 1 if cuts.length < lanes && sum * lanes >= total * cuts.length
+    end
+    cuts << n if cuts[-1] != n
+    ranges(cuts, &work)
+  end
+
+  # The results of the block for [cuts[k], cuts[k + 1]) of each k, by a lane each.
+  def self.ranges(cuts, &work)
+    workers = []
+    begin
+      # (a block of its own for each lane: its bounds are that block's variables, which no later lane's start changes)
+      (cuts.length - 1).times do |k|
+        from = cuts[k]
+        to = cuts[k + 1]
+        workers << ThreadRactor.new { work.call(from, to) }
+      end
+    rescue NameError, NotImplementedError
+      return nil if workers.empty?
+    end
+    results = []
+    failed = nil
+    workers.each do |w|
+      begin
+        results << ThreadRactor.value_of(w)
+      rescue StandardError => e
+        failed ||= e
+      end
+    end
+    raise failed if failed
+
+    results
+  end
+end
+
 class FlatIR
   # the kinds of the atoms in names
   OTHER = 0
@@ -192,6 +257,81 @@ class FlatIR
     end
   end
 
+  # A text of this size or more is read by several lanes (read_lanes); --lanes-min=BYTES sets it (the tests: small files too)
+  LANES_MIN = 1 << 20
+  attr_accessor :lanes_min
+
+  # Reads a module's text in up to `lanes` pieces at once, each by a thread of its own (ThreadRactor, a compiled helper with
+  # worker threads: docs/notes/mrbbc-thread-ractor.md), and gives the atoms the numbers one reader gives them. A lane has its
+  # own table of names, so no lane waits for another; the tables are joined afterwards, lane by lane in the text's order, which
+  # is the order one reader meets the names in. Where there are no such threads (CRuby, a helper without them), or the text is
+  # not cut at the starts of lines that begin a form, one reader reads it.
+  def read_lanes(text, lanes)
+    n = text.bytesize
+    lanes = FlatLanes::MOST if lanes > FlatLanes::MOST
+    return read(text) if lanes < 2 || n < (@lanes_min || LANES_MIN)
+
+    cuts = [0]
+    k = 1
+    while k < lanes
+      i = n / lanes * k
+      i += 1 while i < n && !(text.getbyte(i) == 10 && text.getbyte(i + 1) == 40)
+      cuts << i + 1 if i + 1 < n && i + 1 > cuts[-1]
+      k += 1
+    end
+    cuts << n
+    return read(text) if cuts.length < 3
+
+    workers = []
+    begin
+      # (sliced once here: the runtime then gives a lane its piece without a copy, mrbbc-thread-ractor.md)
+      text.byteslice(0, n)
+      shared = ThreadRactor.make_shareable(text)
+      # (a block of its own for each lane: its bounds are that block's variables, which no later lane's start changes)
+      (cuts.length - 1).times do |lane_at|
+        from = cuts[lane_at]
+        to = cuts[lane_at + 1]
+        workers << ThreadRactor.new do
+          lane = FlatIR.new
+          lane.read(shared.byteslice(from, to - from))
+          lane
+        end
+      end
+    rescue NameError, NotImplementedError
+      return read(text) if workers.empty?
+    end
+    parts = []
+    failed = nil
+    workers.each do |w|
+      begin
+        parts << ThreadRactor.value_of(w)
+      rescue FlatError, FlatUnsupported => e
+        failed ||= e
+      end
+    end
+    # (a lane that could not read its piece: the cut was no boundary, or the text is one that no reader takes; one reader says)
+    return read(text) if failed || parts.length != workers.length
+
+    parts.each { |lane| join_lane(lane) }
+    self
+  end
+
+  # The forms of a lane become this module's: each of its atoms gets this module's number for its text.
+  def join_lane(lane)
+    numbers = lane.names.map { |s| atom(s) }
+    lane.forms.each do |f|
+      op = f.op
+      i = 0
+      m = op.length
+      while i < m
+        a = op[i]
+        op[i] = numbers[a] if a.is_a?(Integer) && a >= 0
+        i += 1
+      end
+      @forms << f
+    end
+  end
+
   # Reads a module's text. The atoms are looked up by their bytes: a short one (most are) makes no String.
   def read(text)
     op = []
@@ -299,7 +439,11 @@ class FlatIR
   end
 
   # The form f, appended to buf as pathb-ir-opt.rb's show_to writes it: one space between the children.
-  def show(buf, f)
+  def show(buf, f) = show_kept(buf, f, nil, nil)
+
+  # show with the text of each head and of each register kept in words and regs (the caller's own, one for many forms): a
+  # head's name and a number's digits are new Strings each time they are asked for, which a lane never collects.
+  def show_kept(buf, f, words, regs)
     op = f.op
     span = f.span
     names = @names
@@ -320,14 +464,16 @@ class FlatIR
         if a.nil?
           first = true
         else
-          buf << a.name
+          buf << (words ? (words[a] ||= a.name) : a.name)
           first = false
         end
       else
         if a.is_a?(Symbol)
-          buf << a.name
+          buf << (words ? (words[a] ||= a.name) : a.name)
         elsif a < 0
-          buf << "%" << (-a - 1).to_s
+          if regs then buf << (regs[-a - 1] ||= "%" + (-a - 1).to_s)
+          else buf << "%" << (-a - 1).to_s
+          end
         else
           buf << names[a]
         end
@@ -386,14 +532,28 @@ end
 # own children say `(static)` or `(weak)` and nothing in it says constructor, destructor, thread, used or a weak
 # attribute, and what an x87 thunk names stays. Any other layout (a hand-written file, the one-line forms of
 # pathb-ir-opt.rb where a definition's linkage is not found) is read whole. NFCXX_IR_FLAT_PREFILTER=0 turns it off.
+# What a reader of a piece of the text found: where its chunks start, the name each defines (nil: it stays), whether that
+# definition is a root, and the names that the chunks that stay have in quotes.
+class FlatChunks
+  attr_accessor :starts, :names, :roots, :seeds
+end
+
 class FlatPrefilter
-  # The text with the unused definitions left out, or nil when all of it is to be read.
-  def run(whole)
-    text = whole.b   # (bytes: a name may be in any encoding, and the places are bytes)
-    n = text.bytesize
+  # jobs: the lanes the chunks are found and told apart by, a piece of the text each (threads of the compiled helper, as
+  # FlatIR#read_lanes), for a text of lanes_min bytes or more. The search from the roots is one thread's: its rounds are too
+  # short for a lane to pay (a lane starts with cold caches). The answer is the one reader's.
+  attr_accessor :jobs, :lanes_min
+
+  def initialize
+    @jobs = 1
+    @lanes_min = FlatIR::LANES_MIN
+  end
+
+  # The chunks of text[from, to), or nil when the text is not laid out as this knows. A piece starts where a line starts.
+  def scan(text, from, to)
     starts = []
-    i = 0
-    while i < n
+    i = from
+    while i < to
       b = text.getbyte(i)
       if b == 40
         starts << i
@@ -405,15 +565,11 @@ class FlatPrefilter
 
       i = nl + 1
     end
-    return nil if starts.length < 2
-    return nil unless text.byteslice(0, starts[0]).strip.empty?
-
     count = starts.length
-    starts << n
-    name = []       # of the chunk k: the name it defines, or nil (it stays)
-    root = []
-    defs = {}       # a name -> the chunks that define it
-    queue = []
+    starts << to
+    names = []      # of the chunk k: the name it defines, or nil (it stays)
+    roots = []
+    seeds = []
     k = 0
     while k < count
       c = text.byteslice(starts[k], starts[k + 1] - starts[k])
@@ -431,15 +587,112 @@ class FlatPrefilter
         inside = strings(c)
         return nil if nil == inside
 
-        inside.each { |x| queue << x }
-        inside.each { |x| queue << "__nfcxx_ldr_" + x } if c.start_with?("(x87-thunk ")
+        inside.each { |x| seeds << x }
+        inside.each { |x| seeds << "__nfcxx_ldr_" + x } if c.start_with?("(x87-thunk ")
+        names << nil
+        roots << false
       else
-        name[k] = nm
+        names << nm
+        roots << (kind != 3 && !local?(c))
+      end
+      k += 1
+    end
+    starts.pop
+    found = FlatChunks.new
+    found.starts = starts
+    found.names = names
+    found.roots = roots
+    found.seeds = seeds
+    found
+  end
+
+  # scan of the whole text by lanes, a piece each, in the text's order; nil when one reader is to do it (no such threads, a small
+  # text, no line to cut at).
+  def scan_lanes(text)
+    n = text.bytesize
+    lanes = @jobs > FlatLanes::MOST ? FlatLanes::MOST : @jobs
+    return nil if lanes < 2 || n < @lanes_min
+
+    cuts = [0]
+    k = 1
+    while k < lanes
+      i = n / lanes * k
+      i += 1 while i < n && !(text.getbyte(i) == 10 && text.getbyte(i + 1) == 40)
+      cuts << i + 1 if i + 1 < n && i + 1 > cuts[-1]
+      k += 1
+    end
+    cuts << n
+    return nil if cuts.length < 3
+
+    workers = []
+    begin
+      # (sliced once here: the runtime then gives a lane each chunk without a copy, mrbbc-thread-ractor.md)
+      text.byteslice(0, n)
+      shared = ThreadRactor.make_shareable(text)
+      # (a block of its own for each lane: its bounds are that block's variables, which no later lane's start changes)
+      (cuts.length - 1).times do |at|
+        from = cuts[at]
+        to = cuts[at + 1]
+        workers << ThreadRactor.new { scan(shared, from, to) }
+      end
+    rescue NameError, NotImplementedError
+      return nil if workers.empty?
+    end
+    pieces = workers.map { |w| ThreadRactor.value_of(w) }
+    pieces.length == cuts.length - 1 ? pieces : nil
+  end
+
+  # The names in quotes in the chunks that seen does not have, each once; nil when a quote is not closed.
+  def names_of(text, starts, chunks, seen)
+    out = []
+    mine = {}
+    k = 0
+    to = chunks.length
+    while k < to
+      d = chunks[k]
+      inside = strings(text.byteslice(starts[d], starts[d + 1] - starts[d]))
+      return nil if nil == inside
+
+      inside.each do |x|
+        next if seen[x] || mine[x]
+
+        mine[x] = true
+        out << x
+      end
+      k += 1
+    end
+    out
+  end
+
+  # The text with the unused definitions left out, or nil when all of it is to be read.
+  def run(whole)
+    text = whole.b   # (bytes: a name may be in any encoding, and the places are bytes)
+    n = text.bytesize
+    pieces = scan_lanes(text) || [scan(text, 0, n)]
+    starts = []
+    name = []
+    root = []
+    queue = []
+    pieces.each do |found|
+      return nil if nil == found
+
+      starts.concat(found.starts)
+      name.concat(found.names)
+      root.concat(found.roots)
+      queue.concat(found.seeds)
+    end
+    return nil if starts.length < 2
+    return nil unless text.byteslice(0, starts[0]).strip.empty?
+
+    count = starts.length
+    starts << n
+    defs = {}       # a name -> the chunks that define it
+    k = 0
+    while k < count
+      nm = name[k]
+      unless nil == nm
         (defs[nm] ||= []) << k
-        if kind != 3 && !local?(c)
-          root[k] = true
-          queue << nm
-        end
+        queue << nm if root[k]
       end
       k += 1
     end
@@ -459,25 +712,28 @@ class FlatPrefilter
       b = "_ZNK" + inner
       queue << nm if prefixes.any? { |fn| fn.start_with?(a) || fn.start_with?(b) }
     end
+    # what the roots reach, a round at a time: the chunks that the names of the round before define, then the names in those
+    # (each name once a round)
     seen = {}
     keep = []
     until queue.empty?
-      nm = queue.pop
-      next if seen[nm]
+      fresh = []
+      queue.each do |nm|
+        next if seen[nm]
 
-      seen[nm] = true
-      of = defs[nm]
-      next if nil == of
+        seen[nm] = true
+        of = defs[nm]
+        next if nil == of
 
-      of.each do |d|
-        next if keep[d]
+        of.each do |d|
+          next if keep[d]
 
-        keep[d] = true
-        inside = strings(text.byteslice(starts[d], starts[d + 1] - starts[d]))
-        return nil if nil == inside
-
-        inside.each { |x| queue << x unless seen[x] }
+          keep[d] = true
+          fresh << d
+        end
       end
+      queue = names_of(text, starts, fresh, seen)
+      return nil if nil == queue
     end
     out = whole.byteslice(0, 0)
     dropped = 0
@@ -2675,8 +2931,11 @@ class FlatHoist < FlatRewrite
   RETURN = 3
   STORE = 4
 
+  attr_accessor :jobs
+
   def initialize(ir)
     super(ir)
+    @jobs = 1       # the lanes the tables and the searches are made by (FlatLanes)
     @single = {}    # a root -> the Array of it alone
     @a0 = ir.atom("0")
     @a1 = ir.atom("1")
@@ -2878,6 +3137,14 @@ class FlatHoist < FlatRewrite
     @states[g] ||= state(@defs[g])
   end
 
+  # What find finds in the function f: the calls to memoise and the loops that have them, by index; nil when there is none.
+  def search(f)
+    @found = {}
+    @count = 0
+    find(f, 0, nil, @states[@ir.syms[f.op[1]]] || state_of(@ir.syms[f.op[1]]))
+    @count > 0 ? @found : nil
+  end
+
   # The function's stores, loads and calls (hp_items), two entries each: 0 and the index of a store's address, 1 and that of a load's, 2
   # and a call's index; nil when it is opaque by itself.
   def items(f)
@@ -2932,35 +3199,64 @@ class FlatHoist < FlatRewrite
   end
 
   # The effects of the module's functions (hp_summaries)
+  # The function g by itself, before the summaries: its state, its items with the roots in place of an address, and the functions
+  # it calls; nil when it is opaque by itself. Nothing of another function is read, so the functions' tables are made side by side.
+  def table_of(g)
+    f = @defs[g]
+    list = items(f)
+    return nil if list.nil?
+
+    st = state(f)
+    own = []
+    to = []
+    j = 0
+    while j < list.length
+      k = list[j]
+      if k == 2
+        own << 2 << list[j + 1]
+        c = callee(f, list[j + 1])
+        to << c unless to.include?(c)
+      else
+        own << k << roots(f, list[j + 1], st)
+      end
+      j += 2
+    end
+    [st, own, to]
+  end
+
+  # A pass of a lane's own: this one's tables to read, and memos of its own.
+  def lane
+    pass = FlatHoist.new(@ir)
+    pass.share(@defs, @states, @summ, @pure)
+    pass
+  end
+
+  def share(defs, states, summ, pure)
+    @defs = defs
+    @states = states
+    @summ = summ
+    @pure = pure
+  end
+
   def summaries(order)
     summ = @summ
     open = []
     its = []
     calls = []
-    order.each do |g|
-      f = @defs[g]
-      list = items(f)
-      if list.nil?
+    tables = FlatLanes.run(order.length, @jobs) do |from, to|
+      pass = lane
+      (from...to).map { |k| pass.table_of(order[k]) }
+    end
+    tables = tables ? tables.flatten(1) : order.map { |g| table_of(g) }
+    order.each_with_index do |g, k|
+      t = tables[k]
+      if t.nil?
         summ[g] = FlatEffect.new(NONE, NONE, true)
         next
       end
-      st = state_of(g)
-      own = []     # as items, with the roots in place of an address
-      to = []
-      j = 0
-      while j < list.length
-        k = list[j]
-        if k == 2
-          own << 2 << list[j + 1]
-          c = callee(f, list[j + 1])
-          to << c unless to.include?(c)
-        else
-          own << k << roots(f, list[j + 1], st)
-        end
-        j += 2
-      end
-      its[g] = own
-      calls[g] = to
+      @states[g] = t[0]
+      its[g] = t[1]
+      calls[g] = t[2]
       summ[g] = FlatEffect.new(NONE, NONE, false)
       open << g
     end
@@ -3278,24 +3574,30 @@ class FlatHoist < FlatRewrite
       end
     end
     total = 0
-    i = any ? 0 : forms.length
-    while i < forms.length
+    # The search of a function reads the tables and changes only its own state: the functions are searched side by side, and
+    # those with a call to memoise are rewritten here, in the module's order (the rewrite makes names).
+    todo = []
+    if any
+      forms.each_with_index { |f, i| todo << i if f.form?(0, :function) && work?(f) }
+    end
+    hits = FlatLanes.run(todo.length, @jobs) do |from, to|
+      pass = lane
+      (from...to).map { |k| pass.search(forms[todo[k]]) }
+    end
+    hits = hits ? hits.flatten(1) : todo.map { |i| search(forms[i]) }
+    todo.each_with_index do |i, k|
+      next if hits[k].nil?
+
       f = forms[i]
-      if f.form?(0, :function) && work?(f)
-        @found = {}
-        @count = 0
-        find(f, 0, nil, state_of(syms[f.op[1]]))
-        if @count > 0
-          total += @count
-          low = -1    # the largest register is the smallest op
-          f.op.each { |a| low = a if a.is_a?(Integer) && a < low }
-          @next = -low
-          at = @found.keys.sort
-          types = at.select { |j| @found[j].is_a?(Integer) }.map { |j| f.child(j, 1) }
-          forms[i] = with_slots(rewrite(f, at), f, types)
-        end
-      end
-      i += 1
+      @found = hits[k]
+      @count = @found.count { |_, v| v.is_a?(Integer) }
+      total += @count
+      low = -1    # the largest register is the smallest op
+      f.op.each { |a| low = a if a.is_a?(Integer) && a < low }
+      @next = -low
+      at = @found.keys.sort
+      types = at.select { |j| @found[j].is_a?(Integer) }.map { |j| f.child(j, 1) }
+      forms[i] = with_slots(rewrite(f, at), f, types)
     end
     @defs = @states = @summ = nil
     $stderr.write("pathb-ir-flat: memoised #{total} pure call(s) in loops\n") if report
@@ -3683,6 +3985,67 @@ class FlatSplit
 
   # Writes the part p: the module's head and what every part has, the declarations of what it names of part 0, its forms; and the
   # list of its definitions that other parts name.
+  # What the part with the forms in list names: [whether it names the name with the number s, at s; those numbers in the
+  # order of their first use].
+  def part_names(list)
+    syms = @ir.syms
+    kinds = @ir.kinds
+    mark = []
+    order = []
+    list.each do |f|
+      f.op.each do |a|
+        next unless a.is_a?(Integer) && a >= 0
+
+        kind = kinds[a]
+        next unless kind == FlatIR::FUNC || kind == FlatIR::GLOBAL || kind == FlatIR::EH_TOP
+
+        s = syms[a]
+        next if mark[s]
+
+        mark[s] = true
+        order << s
+      end
+    end
+    [mark, order]
+  end
+
+  # part_names of each part and the text of its forms, [mark, order, text] at the part's number, by lanes (FlatLanes' threads,
+  # which read the module where it is: no process to start and no memory of it to copy), the part p by the lane p % lanes; nil
+  # where there are no such threads.
+  def part_lanes(out)
+    n = out.length
+    lanes = [@jobs, n, FlatLanes::MOST].min
+    return nil if lanes < 2
+
+    started = []
+    begin
+      # (a block of its own for each lane: w is that block's variable)
+      lanes.times do |w|
+        started << ThreadRactor.new do
+          mine = []
+          n.times do |p|
+            next unless p % lanes == w
+
+            text = +""
+            words = {}
+            regs = []
+            out[p].each { |f| @ir.show_kept(text, f, words, regs) << "\n" }
+            mine << part_names(out[p]) + [text]
+          end
+          mine
+        end
+      end
+    rescue NameError, NotImplementedError
+      return nil if started.empty?
+    end
+    results = started.map { |t| ThreadRactor.value_of(t) }
+    return nil if results.length != lanes
+
+    made = []
+    n.times { |p| made << results[p % lanes][p / lanes] }
+    made
+  end
+
   def write_part(p, head, named, decls, list, globalize)
     text = head.dup
     named.each { |s| text << decls[s] if decls[s] } if p > 0
@@ -3701,17 +4064,19 @@ class FlatSplit
 
     syms = @ir.syms
     kinds = @ir.kinds
-    sizes = []
-    total = 0
+    functions = []
     forms.each_with_index do |f, i|
       case f.op[0]
-      when :function
-        sizes << function_size(f)
-        total += sizes[-1]
+      when :function then functions << f
       when :global, :data, :declare, :"abi-type", :"x87-thunk", :alias, :contract then nil
       else return 0 if i > 0
       end
     end
+    # each function's size is its own work: measured by lanes (FlatLanes), then laid out here
+    sizes = FlatLanes.run_by(functions.map { |f| f.op.length }, @jobs) { |from, to| (from...to).map { |k| function_size(functions[k]) } }
+    sizes = sizes ? sizes.flatten(1) : functions.map { |f| function_size(f) }
+    total = 0
+    sizes.each { |size| total += size }
     n = [@parts, total / [@min, 1].max, sizes.length].min
     return 0 if total < @least || n < 2
 
@@ -3763,28 +4128,14 @@ class FlatSplit
       else out[0] << f
       end
     end
-    # what each part names: the numbers of the names, in the order of their first use
+    # what each part names: the numbers of the names, in the order of their first use. With lanes, each part's is a lane's
+    # work, and so is the text of its forms, which is most of this pass's time.
+    made = part_lanes(out)
     marks = []
     named = []
-    out.each do |list|
-      mark = []
-      order = []
-      list.each do |f|
-        f.op.each do |a|
-          next unless a.is_a?(Integer) && a >= 0
-
-          kind = kinds[a]
-          next unless kind == FlatIR::FUNC || kind == FlatIR::GLOBAL || kind == FlatIR::EH_TOP
-
-          s = syms[a]
-          next if mark[s]
-
-          mark[s] = true
-          order << s
-        end
-      end
-      marks << mark
-      named << order
+    (made || out.map { |list| part_names(list) }).each do |facts|
+      marks << facts[0]
+      named << facts[1]
     end
     decls = {}
     named.each_with_index do |order, p|
@@ -3819,9 +4170,23 @@ class FlatSplit
     end
     head = @ir.show(+"", forms[0]) << "\n"
     common.each { |f| @ir.show(head, f) << "\n" }
-    # The text of a part is its own work, and most of this pass's time: with --jobs=N, N processes write the parts side by side
-    # (each a copy of this one, so nothing is sent between them). A process that cannot be made leaves its parts to this one.
+    # Without lanes, with --jobs=N, N processes write the parts side by side (each a copy of this one, so nothing is sent
+    # between them). A process that cannot be made leaves its parts to this one.
     workers = [@jobs, n].min
+    if made
+      n.times do |p|
+        text = head.dup
+        named[p].each { |x| text << decls[x] if decls[x] } if p > 0
+        text << "\n"
+        File.open("#{@prefix}#{p}.ir", "wb") do |io|
+          io.write(text)
+          io.write(made[p][2])
+        end
+        File.write("#{@prefix}#{p}.globalize", globalized[p])
+      end
+      File.write("#{@prefix}.localize", localize)
+      return n
+    end
     pids = []
     mine = []
     n.times { |p| mine << p if workers < 2 || p % workers == 0 }
@@ -3852,6 +4217,28 @@ class FlatSplit
   end
 end
 
+# NFCXX_IR_FLAT_TIMES=1: the wall time of each step on stderr (docs/notes/pathb-ir-flat.md, "Lanes"). The output is unchanged.
+class FlatTimes
+  def initialize
+    @on = !ENV["NFCXX_IR_FLAT_TIMES"].to_s.empty?
+    @t0 = @last = now if @on
+  end
+
+  def now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+
+  def lap(name)
+    return unless @on
+
+    t = now
+    $stderr.write("pathb-ir-flat: time #{name.ljust(18)} #{((t - @last) * 1000).round} ms\n")
+    @last = t
+  end
+
+  def total
+    $stderr.write("pathb-ir-flat: time #{"total".ljust(18)} #{((now - @t0) * 1000).round} ms\n") if @on
+  end
+end
+
 def flat_main(argv)
   file = nil
   prune = false
@@ -3865,6 +4252,7 @@ def flat_main(argv)
   ir = FlatIR.new
   pass = FlatInline.new(ir)
   split = FlatSplit.new(ir)
+  times = FlatTimes.new
   argv.each do |a|
     if a == "--prune-unused" then prune = true
     elsif a == "--inline" then inline = true
@@ -3906,6 +4294,7 @@ def flat_main(argv)
     elsif a.start_with?("--min-total=") then split.least = a[12..-1].to_i
     elsif a.start_with?("--prefix=") then split.prefix = a[9..-1]
     elsif a.start_with?("--jobs=") then split.jobs = a[7..-1].to_i
+    elsif a.start_with?("--lanes-min=") then ir.lanes_min = a[12..-1].to_i
     elsif a.start_with?("--max-depth=") then pass.max_depth = a[12..-1].to_i
     elsif a.start_with?("--max-callee=") then pass.max_callee = a[13..-1].to_i
     elsif a.start_with?("--max-caller=") then pass.max_caller = a[13..-1].to_i
@@ -3931,28 +4320,48 @@ def flat_main(argv)
     end
     raise FlatUnsupported, "a device module" if inline && !prune && text.include?("__nfcxx_sycl_entry_")
 
+    times.lap("load")
     if prune && ENV["NFCXX_IR_FLAT_PREFILTER"] != "0"
-      used = FlatPrefilter.new.run(text)
+      filter = FlatPrefilter.new
+      filter.jobs = split.jobs
+      filter.lanes_min = ir.lanes_min if ir.lanes_min
+      used = filter.run(text)
       text = used unless nil == used
     end
-    forms = ir.read(text).forms
+    times.lap("prefilter")
+    forms = ir.read_lanes(text, split.jobs).forms
     text = nil
+    times.lap("read")
     # the order of pathb-ir-opt.rb's main, which says why
     eh = FlatEh.new(ir)
     forms = FlatPrune.new(ir).run(forms, report) if prune
+    times.lap("prune")
     if merge
       forms = FlatMerge.new(ir).run(forms, report)
+      times.lap("merge")
       forms = FlatPrune.new(ir).run(forms, report) if prune
+      times.lap("prune")
     end
     forms = eh.strip(forms, report) if strip
+    times.lap("strip")
     forms = pass.run(forms, report) if inline
+    times.lap("inline")
     forms = forms.reject { |f| f.form?(0, :function) && dropped[ir.syms[f.op[1]]] } if dropped
     forms = FlatPrune.new(ir).run(forms, false) if prune && inline
-    forms = FlatHoist.new(ir).run(forms, report) if hoist
+    times.lap("prune")
+    if hoist
+      hoister = FlatHoist.new(ir)
+      hoister.jobs = split.jobs
+      forms = hoister.run(forms, report)
+    end
+    times.lap("hoist")
     forms = eh.strip(forms, report) if strip && inline
     forms = eh.drop_guards(forms, report) if strip
+    times.lap("strip")
     forms = FlatPrune.new(ir).run(forms, report) if prune && inline
+    times.lap("prune")
     forms = eh.shrink(forms, report) if shrink
+    times.lap("shrink")
   rescue FlatError => e
     $stderr.write("error: #{e.message}\n")
     return 1
@@ -3962,8 +4371,10 @@ def flat_main(argv)
   end
   if split.parts > 1 && split.prefix
     n = split.run(forms)
+    times.lap("parts")
     if n > 1
       File.write("#{split.prefix}.count", "#{n}\n")
+      times.total
       return 0
     end
   end
@@ -3971,6 +4382,8 @@ def flat_main(argv)
     forms[i] = nil     # (written, it is garbage)
     $stdout.write(ir.show(+"", f) << "\n")
   end
+  times.lap("write")
+  times.total
   0
 end
 

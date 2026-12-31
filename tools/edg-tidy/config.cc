@@ -236,7 +236,7 @@ static const std::vector<CheckInfo> &builtin_checks() {
       {"cert-dcl51-cpp", 1, false, "bugprone-reserved-identifier"},
       {"cert-dcl37-c", 1, false, "bugprone-reserved-identifier"},
       {"cert-pos44-c", 1, false, "bugprone-bad-signal-to-kill-thread"},
-      {"cert-oop57-cpp", 1, false, "bugprone-suspicious-memset-usage"},
+      {"cert-oop57-cpp", 1, false, "bugprone-raw-memory-call-on-non-trivial-type"},
       {"hicpp-named-parameter", 1, false, "readability-named-parameter"},
       {"hicpp-static-assert", 1, false, "misc-static-assert"},
       {"cert-dcl03-c-static-assert", 1, false, "misc-static-assert"},
@@ -433,6 +433,8 @@ void CheckFilter::add_rules(const std::string &glob_list) {
       }
       if (!r.pattern.empty()) {
         rules_.push_back(std::move(r));
+        answers_[0].clear();
+        answers_[1].clear();
       }
     }
     if (comma == std::string::npos) break;
@@ -479,7 +481,6 @@ static bool joins(const std::string &name) {
   if (name.compare(0, 6, "hicpp-") == 0) return false;
   static const char *const kNever[] = {
       "misc-misleading-indentation", "cert-dcl21-cpp", "cert-dcl03-c-static-assert", "cert-dcl03-c",
-      "cert-oop57-cpp",
       "cert-arr39-c", "cert-err33-c", "llvm-namespace-comment"};
   for (const char *n : kNever) {
     if (name == n) return false;
@@ -532,6 +533,14 @@ std::string CheckFilter::reported_name(const std::string &check) const {
 
 bool CheckFilter::is_enabled(const std::string &check_name, bool default_state) const {
   if (is_opt_in(check_name)) default_state = false;
+  const auto known = answers_[default_state].find(check_name);
+  if (known != answers_[default_state].end()) return known->second;
+  const bool answer = evaluate(check_name, default_state);
+  answers_[default_state].emplace(check_name, answer);
+  return answer;
+}
+
+bool CheckFilter::evaluate(const std::string &check_name, bool default_state) const {
   auto eval_direct = [&](const std::string &name, bool def) {
     bool state = def;
     for (const auto &r : rules_) {
@@ -896,6 +905,69 @@ const std::vector<KnownOption> &known_options() {
       {"bugprone-argument-comment", "CommentNullPtrs", "0"},
       {"bugprone-argument-comment", "CommentStringLiterals", "0"},
       {"bugprone-argument-comment", "CommentTypedInitLists", "0"},
+      {"modernize-use-emplace", "ContainersWithPushBack", "::std::vector;::std::list;::std::deque"},
+      {"modernize-use-emplace", "ContainersWithPushFront", "::std::forward_list;::std::list;::std::deque"},
+      {"modernize-use-emplace", "ContainersWithPush", "::std::stack;::std::queue;::std::priority_queue"},
+      {"modernize-use-emplace", "SmartPointers", "::std::shared_ptr;::std::unique_ptr;::std::auto_ptr;::std::weak_ptr"},
+      {"modernize-use-emplace", "TupleTypes", "::std::pair;::std::tuple"},
+      {"modernize-use-emplace", "TupleMakeFunctions", "::std::make_pair;::std::make_tuple"},
+      {"modernize-use-emplace", "IgnoreImplicitConstructors", "false"},
+      {"modernize-use-emplace", "EmplacyFunctions", "vector::emplace_back;vector::emplace;deque::emplace;deque::emplace_front;deque::emplace_back;forward_list::emplace_after;forward_list::emplace_front;list::emplace;list::emplace_back;list::emplace_front;stack::emplace;queue::emplace;priority_queue::emplace"},
+      {"readability-trailing-comma", "SingleLineCommaPolicy", "Remove"},
+      {"readability-trailing-comma", "MultiLineCommaPolicy", "Append"},
+      {"modernize-replace-disallow-copy-and-assign-macro", "MacroName", "DISALLOW_COPY_AND_ASSIGN"},
+      {"modernize-raw-string-literal", "DelimiterStem", "lit"},
+      {"modernize-use-scoped-lock", "WarnOnSingleLocks", "true"},
+      {"modernize-use-scoped-lock", "WarnOnUsingAndTypedef", "true"},
+      {"bugprone-signed-bitwise", "IgnorePositiveIntegerLiterals", "false"},
+      {"hicpp-signed-bitwise", "IgnorePositiveIntegerLiterals", "false"},
+      {"bugprone-random-generator-seed", "DisallowedSeedTypes", "time_t,std::time_t"},
+      {"cert-msc32-c", "DisallowedSeedTypes", "time_t,std::time_t"},
+      {"cert-msc51-cpp", "DisallowedSeedTypes", "time_t,std::time_t"},
+      {"misc-use-internal-linkage", "AnalyzeFunctions", "true"},
+      {"misc-use-internal-linkage", "AnalyzeTypes", "true"},
+      {"misc-use-internal-linkage", "AnalyzeVariables", "true"},
+      {"misc-use-internal-linkage", "FixMode", "UseStatic"},
+      {"misc-override-with-different-visibility", "CheckDestructors", "false"},
+      {"misc-override-with-different-visibility", "CheckOperators", "false"},
+      {"misc-override-with-different-visibility", "DisallowedVisibilityChange", "any"},
+      {"misc-override-with-different-visibility", "IgnoredFunctions", ""},
+      {"bugprone-exception-escape", "CheckDestructors", "true"},
+      {"bugprone-exception-escape", "CheckMain", "true"},
+      {"bugprone-exception-escape", "CheckMoveMemberFunctions", "true"},
+      {"bugprone-exception-escape", "CheckNothrowFunctions", "true"},
+      {"bugprone-exception-escape", "CheckedSwapFunctions", "swap,iter_swap,iter_move"},
+      {"bugprone-exception-escape", "FunctionsThatShouldNotThrow", ""},
+      {"bugprone-exception-escape", "IgnoredExceptions", ""},
+      {"bugprone-exception-escape", "TreatFunctionsWithoutSpecificationAsThrowing", "None"},
+      {"bugprone-unsafe-to-allow-exceptions", "CheckedSwapFunctions", "swap;iter_swap;iter_move"},
+      {"openmp-exception-escape", "IgnoredExceptions", ""},
+      {"bugprone-sizeof-expression", "WarnOnSizeOfIntegerExpression", "false"},
+      {"bugprone-sizeof-expression", "WarnOnSizeOfThis", "true"},
+      {"bugprone-sizeof-expression", "WarnOnSizeOfCompareToConstant", "true"},
+      {"bugprone-sizeof-expression", "WarnOnSizeOfInLoopTermination", "true"},
+      {"bugprone-sizeof-expression", "WarnOnSizeOfPointerToAggregate", "true"},
+      {"bugprone-sizeof-expression", "WarnOnSizeOfPointer", "false"},
+      {"bugprone-sizeof-expression", "WarnOnOffsetDividedBySizeOf", "true"},
+      {"cert-arr39-c", "WarnOnSizeOfConstant", "false"},
+      {"cert-arr39-c", "WarnOnSizeOfIntegerExpression", "false"},
+      {"cert-arr39-c", "WarnOnSizeOfThis", "false"},
+      {"cert-arr39-c", "WarnOnSizeOfCompareToConstant", "false"},
+      {"cert-arr39-c", "WarnOnSizeOfInLoopTermination", "true"},
+      {"cert-arr39-c", "WarnOnSizeOfPointerToAggregate", "false"},
+      {"cert-arr39-c", "WarnOnSizeOfPointer", "false"},
+      {"cert-arr39-c", "WarnOnOffsetDividedBySizeOf", "true"},
+      {"bugprone-invalid-enum-default-initialization", "IgnoredEnums", "::std::errc"},
+      {"bugprone-misplaced-widening-cast", "CheckImplicitCasts", "false"},
+      {"bugprone-missing-end-comparison", "ExtraAlgorithms", ""},
+      {"bugprone-pointer-arithmetic-on-polymorphic-object", "IgnoreInheritedVirtualFunctions", "false"},
+      {"bugprone-suspicious-stringview-data-usage", "StringViewTypes", "::std::basic_string_view;::llvm::StringRef"},
+      {"bugprone-suspicious-stringview-data-usage", "AllowedCallees", ""},
+      {"bugprone-optional-value-conversion", "OptionalTypes", "::std::optional;::absl::optional;::boost::optional"},
+      {"bugprone-optional-value-conversion", "ValueMethods", "::value$;::get$"},
+      {"bugprone-multi-level-implicit-pointer-conversion", "EnableInC", "true"},
+      {"bugprone-argument-comment", "CommentAnonymousInitLists", "0"},
+      {"bugprone-argument-comment", "CommentParenthesizedTemporaries", "0"},
       {"bugprone-argument-comment", "CommentUserDefinedLiterals", "0"},
       {"bugprone-argument-comment", "IgnoreSingleArgument", "0"},
       {"bugprone-argument-comment", "StrictMode", "0"},

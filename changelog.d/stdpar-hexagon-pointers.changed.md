@@ -1,0 +1,1 @@
+- `par_unseq` and stdexec loops on a Hexagon DSP: the build reads from the device code where a loop body has pointers, so unused bytes in a lambda no longer send its loop to the host, and a loop whose data holds pointers to host memory that the DSP has no copy of runs on the host instead of reading a wrong address.

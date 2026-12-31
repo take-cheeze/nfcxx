@@ -1,0 +1,1 @@
+- CUDA on a processor and on a Hexagon DSP: InstantGS's loss kernel is written by hand (`lib/cuda/cpu/native/instantgs_ssim.c`), 6.9 times as fast on a V68 cDSP; the 30-step run 13.4 s to 12.4 s.

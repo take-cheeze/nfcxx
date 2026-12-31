@@ -7,6 +7,7 @@
 #include <initializer_list>
 #include <regex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -25,7 +26,7 @@ struct Tok {
   uint32_t len = 0;
   std::string text;
 
-  bool is_id(const char *s) const {
+  bool is_id(std::string_view s) const {
     return kind == EDG_TOK_IDENTIFIER && text == s;
   }
 };

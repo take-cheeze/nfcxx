@@ -538,8 +538,21 @@ static void rem_raw_memory(an_expr_node_ptr e) {
   a_routine_ptr r = fn->variant.routine.ptr;
   const char *name = tidy_name(&r->source_corresp);
   if (name == NULL || r->source_corresp.is_class_member) return;
-  const bool set = strcmp(name, "memset") == 0;
-  if (!set && strcmp(name, "memcpy") != 0 && strcmp(name, "memmove") != 0) return;
+  const std::string qualified = tidy_qualified_name(&r->source_corresp);
+  /* hasAnyName: `::a::b` is the whole name, `b` any `b`. */
+  auto listed = [&](const char *option) {
+    for (const std::string &p : tidy_option_items("bugprone-raw-memory-call-on-non-trivial-type", option, "")) {
+      const std::string tail = p.compare(0, 2, "::") == 0 ? p : "::" + p;
+      if (p.compare(0, 2, "::") == 0 ? qualified == tail
+                                     : qualified.size() >= tail.size() &&
+                                           qualified.compare(qualified.size() - tail.size(), tail.size(), tail) == 0) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const bool set = strcmp(name, "memset") == 0 || listed("MemSetNames");
+  if (!set && strcmp(name, "memcpy") != 0 && strcmp(name, "memmove") != 0 && !listed("MemCpyNames")) return;
   an_expr_node_ptr a = fn->next;
   if (a == NULL || a->next == NULL || a->next->next == NULL) return;
   a_type_ptr t = rem_address_of_variable(a);

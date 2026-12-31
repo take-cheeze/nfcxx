@@ -219,6 +219,104 @@ id<MTLComputePipelineState> pipeline(Ctx &c, nfcxx_vk_kernel &k, const dim3 &b) 
   return k.pipelines[key] = p;
 }
 
+// NFCXX_METAL_BENCH=KERNEL:N:DIR measures the Nth launch of KERNEL and ends the program: the launch as it is and with each
+// DIR/KERNEL*.metal as its source (edited dumps), 7 times each from the same contents of all buffers; the GPU's least and
+// median time of each is written. True when it ran.
+bool bench(Ctx &c, const Launch &l, size_t shared) {
+  static const char *const spec = std::getenv("NFCXX_METAL_BENCH");
+  if (!spec) return false;
+  nfcxx_vk_kernel &k = *l.kernel;
+  const std::string text = spec;
+  const size_t c1 = text.find(':'), c2 = text.find(':', c1 + 1);
+  if (c1 == std::string::npos || c2 == std::string::npos || text.substr(0, c1) != k.name) return false;
+  static long seen = 0;
+  if (++seen != std::atol(text.substr(c1 + 1, c2 - c1 - 1).c_str())) return false;
+  if (!c.sync()) return false;
+  @autoreleasepool {
+    std::vector<std::pair<std::string, std::string>> sources{{"as it is", k.source}};
+    const std::string dir = text.substr(c2 + 1);
+    for (NSString *f in [[[NSFileManager defaultManager] contentsOfDirectoryAtPath:@(dir.c_str()) error:nil] sortedArrayUsingSelector:@selector(compare:)]) {
+      const std::string name = f.UTF8String;
+      if (name.rfind(k.name.substr(0, 200), 0) != 0 || name.size() < 6 || name.substr(name.size() - 6) != ".metal") continue;
+      NSString *body = [NSString stringWithContentsOfFile:@((dir + "/" + name).c_str()) encoding:NSUTF8StringEncoding error:nil];
+      if (body) sources.push_back({name.substr(std::min(name.size(), k.name.substr(0, 200).size())), body.UTF8String});
+    }
+    std::vector<std::vector<char>> saved;
+    size_t bytes = 0;
+    for (auto &b : c.buffers) {
+      const char *at = static_cast<const char *>(b.second.buffer.contents);
+      saved.emplace_back(at, at + b.second.buffer.length);
+      bytes += b.second.buffer.length;
+    }
+    std::fprintf(stderr, "nfcxx metal bench: launch %ld of %s, %ux%ux%u blocks of %ux%ux%u threads, %zu buffers of %.0f MB\n", seen,
+                 k.name.c_str(), l.grid.x, l.grid.y, l.grid.z, l.block.x, l.block.y, l.block.z, saved.size(), bytes / 1e6);
+    std::vector<char> pc(28, 0);
+    const uint64_t globals = k.lib->globals;
+    std::memcpy(pc.data(), &globals, 8);
+    const uint32_t grid[3] = {l.grid.x, l.grid.y, l.grid.z};
+    std::memcpy(pc.data() + 16, grid, 12);
+    id<MTLBuffer> args = nil;
+    if (k.flags & 4) {
+      args = [c.device newBufferWithBytes:l.args.data() length:l.args.size() options:MTLResourceStorageModeShared];
+      const uint64_t a = args.gpuAddress;
+      std::memcpy(pc.data() + 8, &a, 8);
+    } else {
+      pc.insert(pc.end(), l.args.begin(), l.args.end());
+    }
+    pc.resize((std::max<size_t>(pc.size(), 32) + 7) / 8 * 8);
+    std::vector<id<MTLResource>> all;
+    for (auto &b : c.buffers) all.push_back(b.second.buffer);
+    if (args) all.push_back(args);
+    MTLFunctionConstantValues *values = [MTLFunctionConstantValues new];
+    [values setConstantValue:&l.block.x type:MTLDataTypeUInt atIndex:1];
+    [values setConstantValue:&l.block.y type:MTLDataTypeUInt atIndex:2];
+    [values setConstantValue:&l.block.z type:MTLDataTypeUInt atIndex:4];
+    for (auto &source : sources) {
+      NSError *error = nil;
+      MTLCompileOptions *options = [MTLCompileOptions new];
+      options.mathMode = MTLMathModeSafe;
+      id<MTLLibrary> lib = [c.device newLibraryWithSource:@(source.second.c_str()) options:options error:&error];
+      id<MTLFunction> f = lib ? [lib newFunctionWithName:@"nfc_main" constantValues:values error:&error] : nil;
+      id<MTLComputePipelineState> p = f ? [c.device newComputePipelineStateWithFunction:f error:&error] : nil;
+      if (!p) {
+        std::fprintf(stderr, "  %-28s does not compile: %s\n", source.first.c_str(), error.localizedDescription.UTF8String);
+        continue;
+      }
+      std::vector<double> times;
+      for (int run = 0; run < 8; run++) {   // the first run is not counted
+        size_t i = 0;
+        for (auto &b : c.buffers) std::memcpy(b.second.buffer.contents, saved[i].data(), saved[i].size()), i++;
+        id<MTLCommandBuffer> cb = [c.queue commandBuffer];
+        id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+        [e setComputePipelineState:p];
+        [e setBytes:pc.data() length:pc.size() atIndex:0];
+        [e setThreadgroupMemoryLength:shared atIndex:0];
+        [e useResources:all.data() count:all.size() usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+        [e dispatchThreadgroups:MTLSizeMake(l.grid.x, l.grid.y, l.grid.z) threadsPerThreadgroup:MTLSizeMake(l.block.x, l.block.y, l.block.z)];
+        [e endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+          std::fprintf(stderr, "  %-28s fails: %s\n", source.first.c_str(), cb.error.localizedDescription.UTF8String);
+          break;
+        }
+        if (run) times.push_back(cb.GPUEndTime - cb.GPUStartTime);
+      }
+      if (times.size() < 7) continue;
+      // a sum of the bytes of all buffers after the last run, to tell a source that gives other results
+      uint64_t sum = 0;
+      for (auto &b : c.buffers) {
+        const unsigned char *at = static_cast<const unsigned char *>(b.second.buffer.contents);
+        for (size_t j = 0, n = b.second.buffer.length; j < n; j++) sum = sum * 31 + at[j];
+      }
+      std::sort(times.begin(), times.end());
+      std::fprintf(stderr, "  %-28s least %8.3f ms, median %8.3f ms, contents %016llx\n", source.first.c_str(), times[0] * 1e3, times[3] * 1e3,
+                   static_cast<unsigned long long>(sum));
+    }
+  }
+  return true;
+}
+
 cudaError_t launch(Ctx &c, const Launch &l) {
   nfcxx_vk_kernel &k = *l.kernel;
   if (c.lost) return cudaErrorLaunchFailure;
@@ -233,6 +331,7 @@ cudaError_t launch(Ctx &c, const Launch &l) {
                  shared, static_cast<unsigned long>(c.device.maxThreadgroupMemoryLength));
     return cudaErrorInvalidValue;
   }
+  if (bench(c, l, shared)) std::_Exit(0);
   Profile *const prof = profile();
   const double t_launch = prof ? now() : 0;
   @autoreleasepool {

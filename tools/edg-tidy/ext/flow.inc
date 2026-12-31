@@ -195,6 +195,8 @@ class Analysis {
      are one path that does not know it. */
   /* Whether two paths are one; if so, shrink `s` by it. */
   static bool reduce_pair(State &s, State::iterator a, State::iterator b) {
+    /* A larger one is no part of a smaller, and differs from it in size. */
+    if (a->size() > b->size()) return false;
     if (std::includes(b->begin(), b->end(), a->begin(), a->end())) {
       s.erase(b);
       return true;
@@ -2197,6 +2199,10 @@ static void statement_hook(a_statement_ptr s) {
   if (it == g_regions.end()) return;
   Escape e;
   e.one(s, Thrown());
+  static const std::set<std::string> ignored = bp::name_set("openmp-exception-escape", "IgnoredExceptions", "");
+  for (Thrown::iterator t = e.out.begin(); t != e.out.end();) {
+    t = bp::ignored_exception(ignored, *t) ? e.out.erase(t) : std::next(t);
+  }
   if (e.out.empty()) return;
   for (const Region &r : it->second) {
     a_source_position at = s->position;
