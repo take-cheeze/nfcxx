@@ -489,6 +489,19 @@ static a_boolean tidy_moves_implicitly(a_type_ptr type);
 
 static a_boolean tidy_is_lambda_class(a_type_ptr t);
 
+/* make_shared and make_unique cannot call a constructor that is not public. */
+static void tidy_note_private_new(an_expr_node_ptr expr) {
+  a_new_delete_supplement_ptr nd = expr->variant.new_delete;
+  a_dynamic_init_ptr di = nd->is_new ? nd->dynamic_init : NULL;
+  a_line_number line = 0;
+  if (di != NULL && di->kind == dik_constructor && di->variant.constructor.ptr != NULL &&
+      (di->variant.constructor.ptr->source_corresp.access == as_private ||
+       di->variant.constructor.ptr->source_corresp.access == as_protected) &&
+      tidy_in_primary(&expr->expr_range.start, &line)) {
+    push_sem_diag(EDG_SEM_PLAIN, "@private-new", (uint32_t)line, (uint32_t)expr->expr_range.start.column, "", NULL);
+  }
+}
+
 struct TidyMutation {
   std::unordered_set<const void *> mutated;
   std::unordered_set<const void *> referenced; /* every variable named */
@@ -782,6 +795,7 @@ struct TidyMutation {
       case enk_new_delete: {
         a_new_delete_supplement_ptr nd = e->variant.new_delete;
         if (nd == NULL) return;
+        tidy_note_private_new(e);
         for (an_expr_node_ptr a = nd->arg; a != NULL; a = a->next) expr(a, nd->is_new);
         dinit(nd->dynamic_init);
         expr(nd->number_of_elements, FALSE);
@@ -2100,21 +2114,43 @@ static void tidy_check_wave6_ctor(a_routine_ptr rout, a_type_ptr owner, a_scope_
 
 /* ---- Wave 7 ---- */
 
+/* Whether `w` names an object, whose value a read of takes. */
+static a_boolean tidy_reads_object(an_expr_node_ptr w) {
+  if (w->kind == enk_variable || w->is_lvalue) return TRUE;
+  if (w->kind != enk_operation) return FALSE;
+  switch (w->variant.operation.kind) {
+    case eok_dot_field:
+    case eok_points_to_field:
+    case eok_subscript:
+    case eok_indirect:
+    case eok_ref_indirect:
+      return TRUE;
+    default:
+      return FALSE;
+  }
+}
+
 static void tidy_check_wave7_operation(an_expr_node_ptr expr) {
   const an_expr_operator_kind op = expr->variant.operation.kind;
   an_expr_node_ptr ops = expr->variant.operation.operands;
   if (ops == NULL) return;
   if ((op == eok_lt || op == eok_gt || op == eok_le || op == eok_ge || op == eok_eq || op == eok_ne) &&
       ops->next != NULL) {
+    /* std::cmp_less and the rest are C++20. */
+    if (il_header.std_version < 202002) return;
     int sides = 0;
     for (an_expr_node_ptr o = ops; o != NULL; o = o->next) {
       an_expr_node_ptr w = tidy_as_written(o);
       a_type_ptr t = w && w->type ? skip_typerefs(w->type) : NULL;
-      if (t == NULL || t->kind != tk_integer || t->variant.integer.bool_type ||
+      a_type_ptr to = o->type ? skip_typerefs(o->type) : NULL;
+      if (t == NULL || to == NULL || t->kind != tk_integer || to->kind != tk_integer || t->variant.integer.bool_type ||
           t->variant.integer.enum_type || w->kind == enk_constant ||
           t->variant.integer.int_kind == ik_char) return;
-      /* A narrow unsigned operand promotes to int. */
-      sides |= int_kind_is_signed[(int)t->variant.integer.int_kind] || t->size < 4 ? 1 : 2;
+      /* clang-tidy asks each side to be an implicit cast: a value read from an
+         object, or one converted for the comparison.  `n - o >= big` and a
+         call's result compared as they are do not count. */
+      if (t->variant.integer.int_kind == to->variant.integer.int_kind && !tidy_reads_object(w)) return;
+      sides |= int_kind_is_signed[(int)t->variant.integer.int_kind] ? 1 : 2;
     }
     if (sides == 3) {
       tidy_report(&expr->expr_range.start, "modernize-use-integer-sign-comparison",
@@ -4760,7 +4796,31 @@ struct TidyCycles {
   }
 };
 
+/* The call graph goes on through template instantiations, `run<lambda>` or
+   std::any_of's predicate, whose bodies no other check reads. */
+static void tidy_add_instantiations() {
+  for (size_t i = 0; i < g_graph_order->size(); ++i) {
+    const std::vector<a_routine_ptr> callees = (*g_graph)[(*g_graph_order)[i]];
+    for (a_routine_ptr c : callees) {
+      if (c->is_prototype_instantiation || c->function_def_number == NULL_function_def_number ||
+          g_graph->find(c) != g_graph->end()) {
+        continue;
+      }
+      a_scope_ptr fscope = scope_for_routine_or_null(c);
+      if (fscope == NULL) continue;
+      TidyMutation m;
+      if (fscope->assoc_block != NULL) m.stmt(fscope->assoc_block);
+      for (a_constructor_init_ptr ci = fscope->variant.routine.constructor_inits; ci != NULL; ci = ci->next) {
+        m.dinit(ci->initializer);
+      }
+      (*g_graph)[c] = m.callees;
+      g_graph_order->push_back(c);
+    }
+  }
+}
+
 static void tidy_report_recursion() {
+  tidy_add_instantiations();
   TidyCycles t;
   for (a_routine_ptr r : *g_graph_order) {
     if (!t.index.count(r)) t.visit(r);

@@ -36,6 +36,10 @@ size_t find_matching(const std::vector<Tok> &toks, size_t open_idx);
 /* Index of the last token of the statement starting at `start`, or npos. */
 size_t find_statement_end(const std::vector<Tok> &toks, size_t start);
 bool is_header_path(const std::string &path);
+/* Whether the range object named by [from, to) is reached without a call:
+   the use-ranges checks leave `v[i]`, `opt->` and `f()` alone, as their
+   begin() and end() may name different ranges. */
+bool plain_range(const std::vector<Tok> &t, size_t from, size_t to);
 /* Where clang-tidy puts the closing brace of a body that ends at `p`. */
 size_t closing_brace_position(const std::string &s, size_t p, bool ended);
 /* The code tokens of `buf`: no newlines, comments or directives. */

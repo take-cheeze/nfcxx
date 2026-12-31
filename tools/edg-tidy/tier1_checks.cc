@@ -4939,6 +4939,12 @@ void check_wave5_rules(const SourceBuffer &buf,
 
 /* ---- Wave 7: checks that need only the tokens ---- */
 
+static bool builtin_type_word(const std::string &w);
+
+static bool is_one_of(const std::string &s, std::initializer_list<const char *> set) {
+  return std::any_of(set.begin(), set.end(), [&](const char *w) { return s == w; });
+}
+
 void check_wave7_rules(const SourceBuffer &buf, const std::vector<Tok> &toks, bool is_cpp,
                        const CheckFilter &filter, std::vector<Diagnostic> &out) {
   const bool do_pragma = filter.is_enabled("portability-avoid-pragma-once");
@@ -5235,7 +5241,10 @@ void check_wave7_rules(const SourceBuffer &buf, const std::vector<Tok> &toks, bo
       bool closed = opens && is_word(j);
       for (size_t k = 1; closed && k <= depth; ++k) closed = kind(j + k) == EDG_TOK_RPAREN;
       const size_t after = j + depth + 1;
-      if (closed && !is_word(after) && kind(after) != EDG_TOK_LPAREN &&
+      /* `(uint8_t)-5` and `(long)::getpid()` are casts. */
+      const bool cast = closed && builtin_type_word(toks[j].text) && after < n &&
+                        (is_one_of(toks[after].text, {"-", "+", "!", "~", "*", "&", "::"}));
+      if (closed && !cast && !is_word(after) && kind(after) != EDG_TOK_LPAREN &&
           kind(after) != EDG_TOK_LBRACE && !names_any(parens_allowed, toks[j].text)) {
         report(t, "readability-redundant-parentheses", "redundant parentheses around expression");
       }
@@ -6222,7 +6231,44 @@ void check_declared_type_rules(const SourceBuffer &buf, const std::vector<Tok> &
                    ((is(semi2 + 1, "++") && toks[semi2 + 2].text == v) ||
                     (toks[semi2 + 1].text == v && is(semi2 + 2, "++")));
       }
-      if (!counting && !(semi1 == npos && colon != npos && kind(colon + 1) != EDG_TOK_LBRACE)) return;
+      /* The bound is the whole right side of the `<`, and holds no temporary
+         of the kind `std::min(n, 3)` or `std::min({a, b})` makes. */
+      if (counting) {
+        int inner = 0;
+        for (size_t k = semi1 + 3; k < semi2; ++k) {
+          const int kk = kind(k);
+          if (kk == EDG_TOK_LPAREN) ++inner;
+          else if (kk == EDG_TOK_RPAREN) --inner;
+          if (inner == 0 && (is(k, "&&") || is(k, "||") || is(k, "?"))) return;
+          if ((is(k, "min") || is(k, "max")) && is(k - 1, "::")) {
+            size_t open = k + 1;
+            while (open < semi2 && kind(open) != EDG_TOK_LPAREN) ++open;
+            const size_t end = open < semi2 ? find_matching(toks, open) : npos;
+            for (size_t a = open; end != npos && a < end; ++a) {
+              if (kind(a) == EDG_TOK_NUMBER || kind(a) == EDG_TOK_LBRACE) return;
+            }
+          }
+        }
+      }
+      /* A range-based `for` counts when its range names a container: `v`,
+         `a.v`, `p->v`, but not a call or an element. */
+      bool ranged = semi1 == npos && colon != npos && ident(colon + 1);
+      for (size_t k = colon + 2; ranged && k < close; k += 2) {
+        ranged = (is(k, ".") || is(k, "->")) && ident(k + 1) && k + 1 < close;
+      }
+      /* A member's type is often declared elsewhere, so only a name of its own
+         is held to the containers. */
+      if (ranged && colon + 2 == close) {
+        static const std::unordered_set<std::string> kSized = {
+            "vector", "set", "unordered_set", "map", "unordered_map", "array", "deque", "auto"};
+        const Declarations::Decl *d = decls.find(toks[close - 1].text, colon);
+        ranged = d == nullptr || kSized.count(decls.type_name(*d)) != 0;
+      } else if (ranged && is(colon + 2, "->")) {
+        /* Not through a smart pointer's operator->. */
+        const Declarations::Decl *d = decls.find(toks[colon + 1].text, colon);
+        ranged = d == nullptr || d->pointer || decls.type_name(*d).find("_ptr") == std::string::npos;
+      }
+      if (!counting && !ranged) return;
       const bool braced = kind(close + 1) == EDG_TOK_LBRACE;
       const size_t s = close + (braced ? 2 : 1);
       if (!(ident(s) && kind(s + 1) == EDG_TOK_DOT && (is(s + 2, "push_back") || is(s + 2, "emplace_back")) &&
