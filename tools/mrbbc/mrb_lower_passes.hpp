@@ -1,3 +1,4 @@
+std::string attr_site_learn_ir(Ctx &c, const std::string &args);  // (mrb_lower_send.hpp)
 // Part of mrb_lower.cpp (included there, inside its anonymous namespace): the whole-program passes that run before any
 // function is lowered (collect and the *_prepare family: constants, instance variable layouts, direct and static sends,
 // inlined callees) and the emitters they share.
@@ -1552,7 +1553,11 @@ bool emit_method_branches(Ctx &c, Shared &sh, const std::string &name, const std
           if (made != whole || (m != sh.dyn_reader && m != sh.dyn_writer) || made.find("\"mrb_m" + std::to_string(m) + "\"") == std::string::npos)
             return made;
           // (mrbbc_method_frame of no frame: the alias's owner is taken)
-          return std::string(g_rt_direct ? "(store long @\"mrbbc_rt_alias_owner\" (const long 0))"
+          // (ATTR_SITE: the site's cell learns the reader of the receiver's class, before the value replaces the receiver)
+          std::string learn;
+          if (!c.attr_cell.empty() && m == sh.dyn_reader)
+            learn = attr_site_learn_ir(c, argv + " (const long 0) (const int " + num(m) + ")") + " ";
+          return learn + std::string(g_rt_direct ? "(store long @\"mrbbc_rt_alias_owner\" (const long 0))"
                                          : "(eval (call void &\"mrbbc_method_frame\" (const long 0)))") +
                  " (eval (call void &\"mrbbc_dyn_attr_call\" " + ret + " " + argv +
                  " (const int " + (m == sh.dyn_writer ? "1" : "0") + ")))";
@@ -1571,6 +1576,9 @@ bool emit_method_branches(Ctx &c, Shared &sh, const std::string &name, const std
         if (c.fret_acc && c.fret_name == name && fret_reader(sh, m)) call = fret_ask_ir() + " " + call;
         if (sh.accessors.count(m) != 0) {
           c.line("(if " + hit + " (then");
+          if (!c.attr_cell.empty() && !sh.accessors.at(m).second && sh.packed_acc.count(m) == 0) {
+            c.line(attr_site_learn_ir(c, argv + " @\"" + symbol_data(sh, sh.accessors.at(m).first) + "\" (const int " + num(m) + ")"));
+          }
           emit_accessor_inline(c, sh, m, ret, argv, c.fret_acc && c.fret_name == name);
           if (i + 1 == hi) {
             c.line("))");
@@ -4962,6 +4970,21 @@ bool static_dyn_computed(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
   return !literal_name(irep, insns, i, insns[i].args.at(0) + 1, literal);
 }
 
+// LITERAL_SEND: a send, __send__ or public_send of a literal name is the call of that name (call_shape; it is lowered as
+// one, lower_send_family). It is no rebinding site for the facts when a computed send is none (static_dyn_computed) and
+// the name is neither a rebinder's (`rebinding`: send(:define_method, ...) is that define_method) nor one the facts read
+// at the sends that spell it (flow_guarded_name: new, instance_variable_set, a require...): a computed send may select
+// any other name of the program, with any receiver and arguments, so the facts already hold with such a call in the
+// program; its arguments have no kinds for the type flow (flow_refusal's send_sites).
+bool flow_guarded_name(const std::string &name);  // (mrb_lower_type_flow.hpp)
+bool static_literal_send(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t i, const std::string &op,
+                         const std::set<std::string> &rebinding) {
+  if (!g_static_dyn_sends || !g_send_guard || (op != "send" && op != "__send__" && op != "public_send")) return false;
+  const CallShape cs = call_shape(irep, insns, i);
+  if (cs.name == "send" || cs.name == "__send__" || cs.name == "public_send") return false;  // (no literal name)
+  return rebinding.count(cs.name) == 0 && !flow_guarded_name(cs.name);
+}
+
 // Whether the program names ruby2_keywords or Hash.ruby2_keywords_hash (g_r2k), called or sent
 bool r2k_program(const mrb::Irep &root) {
   for (const mrb::Irep *irep : irep_tree(root)) {
@@ -5069,7 +5092,7 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
                                  alias_method_names(*irep, insns, i, fresh, old);
         const bool pure_mixin = sh.direct_pure_mixin_only && (name == "prepend" || name == "extend");
         if (rebinding.count(name) != 0 && !blockless_raising_eval && !plain_alias && !pure_mixin &&
-            !static_dyn_computed(*irep, insns, i, name))
+            !static_dyn_computed(*irep, insns, i, name) && !static_literal_send(*irep, insns, i, name, rebinding))
           return;
       }
       // (class << x; self; end): the singleton class as a value, as a singleton_class call (rebinding)
@@ -5258,6 +5281,9 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
     if (scope.empty() || class_full.count(scope) == 0 || module_full.count(scope) != 0) continue;
     // (a module of the same last name in another scope is no other class of this full name)
     if (g_const_set_names.count(last(scope)) != 0 || g_class_chain.count(scope) == 0) continue;
+    // (a method of Object or of another core class the program reopens runs with nil, a number, a String... as self,
+    // which are no instances in the facts' sense: `nil?` and `is_a?` of such a self are not folded; self_fact_core.rb)
+    if (core_root_class(scope) || core_value_class(scope)) continue;
     g_self_fact[body] = ty_inst(fact_class(scope));
   }
   // the constants: a name with exactly one definition in the program (by last segment, over class_full and

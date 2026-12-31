@@ -764,6 +764,15 @@ bool flow_unknown_symbol(const Shared &sh, const mrb::Irep &irep, const std::vec
         w.op == mrb::OP_ARRAY2 || w.op == mrb::OP_HASH || w.op == mrb::OP_STRING || loadi_value(w, v))
       return false;
     if (w.op == mrb::OP_MOVE) return !flow_param_value(sh, &irep, w.args.at(1), seen, names);
+    // `__method__` of a program that defines none: the lowering's literal, the name of the method the body is of or is a
+    // block of, or nil (lower_irep's Kernel#__method__)
+    if ((w.op == mrb::OP_SSEND0 || (w.op == mrb::OP_SSEND && w.args.at(2) == 0)) && sh.defined.count("__method__") == 0 &&
+        sym_at(irep, w.args.at(1), w.pc) == "__method__") {
+      const auto blk = sh.block_method.find(&irep);
+      const mrb::Irep *home = sh.method_ids.count(&irep) != 0 ? &irep : blk != sh.block_method.end() ? blk->second : nullptr;
+      if (const auto mn = sh.method_names.find(home); home != nullptr && mn != sh.method_names.end()) names.insert(mn->second);
+      return false;
+    }
     if (w.op == mrb::OP_GETUPVAR) {
       const mrb::Irep *up = &irep;
       for (std::uint32_t level = 0; level <= w.args.at(2) && up != nullptr; ++level) {
@@ -1064,8 +1073,12 @@ const char *flow_refusal(const Shared &sh, const std::vector<const mrb::Irep *> 
             std::set<std::string> reach;
             const bool family = guard && sends.count(name) != 0 && (in.op == mrb::OP_SEND || in.op == mrb::OP_SSEND ||
                                                                     in.op == mrb::OP_SENDB || in.op == mrb::OP_SSENDB);
-            if (!family || (in.args.at(2) & 0x0f) == 0 || literal_name(*irep, insns, i, in.args[0] + 1, lit)) return at->c_str();
-            if ((in.args[2] & 0x0f) != 15 && reaching_names(*irep, insns, i, in.args[0] + 1, reach)) {
+            if (!family || (in.args.at(2) & 0x0f) == 0) return at->c_str();
+            if ((in.args[2] & 0x0f) != 15 && literal_name(*irep, insns, i, in.args[0] + 1, lit)) {
+              // LITERAL_SEND: the one name the send selects (type_class_prepare's static_literal_send)
+              if (flow_guarded_name(lit)) return at->c_str();
+              reach = {lit};
+            } else if ((in.args[2] & 0x0f) != 15 && reaching_names(*irep, insns, i, in.args[0] + 1, reach)) {
               for (const std::string &s : reach) {
                 if (flow_guarded_name(s)) return at->c_str();
               }

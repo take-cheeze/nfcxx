@@ -338,6 +338,17 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
   auto &word_loads = std::get<139>(plans);
   auto &vec = std::get<140>(plans);
     const mrb::Insn &in = insns[idx];
+    // VER_KERNEL: the unboxed body of a loop stands for all the instructions of its copy, at the copy's header
+    for (const VerLoop &l : ver.loops) {
+      if (!l.kernel || idx < l.copy || idx >= l.copy + l.len) continue;
+      if (idx == l.copy) {
+        oc.pc = in.pc;
+        oc.line("");
+        oc.body << "  (label " << lbl(in.pc) << ")\n";
+        if (ver_kernel_valid(sh, irep, insns, l, ver, tyf)) emit_ver_kernel(oc, sh, irep, insns, l, ver, tyf, flt_local);
+      }
+      return;
+    }
     // CASE_LIT: the kind of the literal of a `when` at i (its load, a MOVE of the subject and the send of ===, one straight run
     // of the same function or region), or kCaseNone
     auto case_lit = [&](std::size_t i) -> int {
@@ -412,6 +423,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
     for (const VerLoop &l : ver.loops) {
       const VerLoop *vl = l.head == idx ? &l : nullptr;  // (a loop's or a region's guards, in their order)
       if (vl == nullptr || here != nullptr || idx < lit_run_end || idx < def_run_end || (vl->region && !unboxed.empty())) continue;
+      if (vl->kernel && (!unboxed.empty() || !ver_kernel_valid(sh, irep, insns, *vl, ver, tyf))) continue;
       std::map<std::uint32_t, std::string> flags;  // (unboxed Float locals)
       for (const auto &g : vl->guard) {
         if (const auto f = flt_local.find(g.first); f != flt_local.end()) flags[g.first] = f->second.flag;
@@ -690,6 +702,32 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
     // Call facts run second: recv_direct binds the one method with no lookup, and facts only narrow a candidate set.
     if (c.recv_pc == SIZE_MAX && c.new_pc == SIZE_MAX) call_facts_send_prepare(c, sh, in, tyf[idx]);
     std::string fnew_done;
+    if (const auto u = unboxed.find(x[0]); u != unboxed.end() && in.pc != pend_leave) {
+      if (const int code = fconv_code(sh, irep, in); code >= 0) {  // (FLT_CONV)
+        fnew_done = done_label(c);
+        c.line("(if " + u->second.flag + " (then");
+        // In range (well inside the small Integers; a NaN fails both tests), the truncation is done here: cf2i's own
+        // trap cannot fire. The runtime's call has the rest: a Bignum, and the error of a NaN or an infinity.
+        if (g_value_bytes == 8 && g_pointer_bytes == 8 && !g_rc_counts && !g_compact) {
+          const std::string lo = c.fresh(), hi = c.fresh(), a = c.fresh(), b = c.fresh(), v = c.fresh(), w = c.fresh(),
+                            t = c.fresh(), q = c.fresh();
+          c.line("(let " + lo + " double (i2f double (const long -4000000000000000000)))");
+          c.line("(let " + hi + " double (i2f double (const long 4000000000000000000)))");
+          c.line("(let " + a + " bool (lt.f double " + lo + " " + u->second.d + "))");
+          c.line("(let " + b + " bool (lt.f double " + u->second.d + " " + hi + "))");
+          c.line("(if " + a + " (then (if " + b + " (then");
+          c.line("(let " + v + " long (cf2i long " + u->second.d + "))");
+          c.line("(let " + w + " long (wshl long " + v + " (const long 1)))");
+          c.line("(let " + t + " long (or long " + w + " (const long 1)))");
+          c.line("(let " + q + " (ptr long) (offset " + c.reg(x[0]) + " 0))");
+          c.line("(store long " + q + " " + t + ")");
+          c.line("(goto " + fnew_done + ")))))");
+        }
+        c.line("(eval (call void &\"mrbbc_flt_send0\" " + c.reg(x[0]) + " " + u->second.d + " (const int " + num(code) +
+               "))) (goto " + fnew_done + ")))");
+        unboxed.erase(u);
+      }
+    }
     if (fnew_site(idx)) {
       std::vector<std::pair<unsigned, Unboxed>> fargs;
       for (unsigned r = x[0] + 1; r <= x[0] + (x[2] & 0x0f); ++r) {
@@ -6859,6 +6897,8 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         return dead_from(p.pc, j + 1, R) ? j : SIZE_MAX;  // (Floats across calls)
       } else if (fset_prod && in.op == mrb::OP_SETIDX && a + 2 == R && fset_at(j)) {
         return j;  // (Float items of Arrays)
+      } else if (!ops_only && a == R && in.pc != pend_leave && fconv_code(sh, irep, in) >= 0) {
+        return j;  // (FLT_CONV: the send writes R too)
       } else if (!ops_only && fnew_site(j) && R > a && R <= a + (in.args.at(2) & 0x0f)) {
         return dead_from(p.pc, j + 1, R) ? j : SIZE_MAX;
       } else if (!ops_only && in.op == mrb::OP_SETUPVAR && a == R && kind == Kind::Block &&
@@ -7944,9 +7984,12 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     rfn << "(function \"" << r->fn << "\" (ret void) (params (param " << kData << " \"data\" (ptr unsigned_char)))\n";
     rfn << "  (slot \"frame\" (struct \"MV\") " << kV() * std::max<std::size_t>(region_values, 1) << " " << kAlign() << ")\n";
     rfn << "  (slot \"gcf\" (struct \"MV\") @@GCF@@ " << g_pointer_bytes << ")\n";
-    // (a region's calls take the fast code of methods that write too: an undo log of its own, fe_wrap)
+    // (a region's calls take the fast code of methods that write too: an undo log of its own, fe_wrap; and a call of the
+    // region that passes Float arguments unboxed gives them in a slot of the region's function, spec_farg_call: the slot is
+    // read by the callee's entry only, so it lives as long as that call)
     for (const auto &s : rc.raw_slots) {
-      if (s.first == "felog") rfn << "  (slot \"" << s.first << "\" (struct \"MV\") " << s.second << " 8)\n";
+      if (s.first == "felog" || s.first.compare(0, 4, "farg") == 0)
+        rfn << "  (slot \"" << s.first << "\" (struct \"MV\") " << s.second << " 8)\n";
     }
     if (nest || mixed) {
       for (const Region *ch : regions) {

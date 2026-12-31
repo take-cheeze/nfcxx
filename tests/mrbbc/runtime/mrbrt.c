@@ -20005,7 +20005,17 @@ static MV vals_minmax(const MV *items, long n, int max, int lit) {
 /* `[src[0], ..., src[n-1]].min` (max 0) or `.max` (max 1) of a literal array that does not escape: the builtin's result,
  * with no array made. dst may be one of the sources. */
 void mrbbc_vals_minmax(MV *dst, const MV *src, long n, int max) {
-  MV r = vals_minmax(src, n, max, 1);
+  MV r;
+#if MRBBC_VALUE != 16
+  /* `[a, b].min` of two small Integers, on the words (which order as the Integers do): the second only when it is
+   * strictly the smaller (max: the greater), as the loop's */
+  if (n == 2 && (src[0].w & src[1].w & 1)) {
+    const int second = max ? (SWord)src[1].w > (SWord)src[0].w : (SWord)src[1].w < (SWord)src[0].w;
+    rc_fput(dst, src[second]);
+    return;
+  }
+#endif
+  r = vals_minmax(src, n, max, 1);
   rc_fput(dst, r);
 }
 
@@ -24532,6 +24542,62 @@ int mrbbc_find_ic_i(int finder, const MV *recv, int sym, long argc, long kw, voi
   (void)finder; (void)recv; (void)sym; (void)argc; (void)kw; (void)cell;
   return -1;
 #endif
+}
+
+/* ATTR_SITE (mrb_lower_send.hpp's emit_attr_site): the cell of a send site `recv.name` of no argument whose name the
+ * program has a reader for. Once the lookup of the site's SendIC has answered a public reader of an instance variable for
+ * a plain object (no singleton methods, no extended module, no variable outside its slots), the cell names the object's
+ * class, the method epoch and the variable's slot: until the epoch moves (any change of a method list, an include list or a
+ * superclass, and a collection, which may free the class) a plain object of that class answers the name with that reader,
+ * and has the variable in that slot if it has that many (a layout only grows: ivar_ic_kslot). The lowered code tests the
+ * class, the epoch, the object's iv (NULL) and its slot count, and reads the slot's word; an unset variable and one
+ * outside the slots take the lookup. off is the slot's offset in the object and need its number plus one (the lowering
+ * reads them: mrb_lower_send.hpp has the offsets). id is the method number the site's branch is for. */
+typedef struct AttrSite { const MClass *cls; unsigned long epoch; long off; long need; long refused; } AttrSite;
+void mrbbc_attr_site_learn(void *site, void *cell, const MV *recv, const char *ivar, int id) {
+  AttrSite *s = site;
+  SendIC *ic = cell;
+  MDef buf;
+  const MDef *d;
+  MObj *o;
+  long sym, j;
+  /* A site whose receivers keep being refused for their shape (an object with rarer parts, a variable that has no
+   * slot) rests: after 64 refusals since its last success the count jumps, and the lowered code, which tests this word
+   * before the call, counts it down one a lookup, so the site tries again every 1024 lookups. */
+  if (s->refused > 64) return;
+  if (tag_of(recv) != MRBBC_OBJ || ic->epoch != meth_epoch || ic->def == NULL || !same_value(&ic->recv, recv)) return; /* (not this receiver's lookup: nothing is known of the site) */
+  o = obj_of(recv);
+  if (ic->cls != o->cls || o->pk_ref || o->cls->is_packed) return;
+  if (o->iv != NULL) goto refused; /* (singleton methods, an extend, or variables past its slots) */
+  {
+    MHit h = {ic->def, ic->row};
+    d = hit_def(h, &buf);
+  }
+  if (d->id != id || d->visibility != 0 || d->alias_owner != NULL || d->has_proc || d->min != 0 || d->max != 0) return;
+  if (ivar == NULL) ivar = d->ivar; /* (a run-time reader's own) */
+  if (ivar == NULL || (sym = intern_lookup(ivar)) < 0) return;
+  j = ivl_find(o->cls, sym);
+  if (j < 0 || j >= o->nslot) goto refused; /* (a variable in the object's list, not in a slot) */
+  s->cls = o->cls;
+  s->epoch = meth_epoch;
+  s->off = (long)offsetof(MObj, slot) + j * (long)sizeof(IvSlot);
+  s->need = j + 1;
+  s->refused = 0; /* (a collection moves the method epoch, so a site that reads slots must learn again) */
+  return;
+refused:
+  if (++s->refused > 64) s->refused = 64 + 1024;
+}
+
+/* FLT_CONV (mrb_lower_insn.hpp's fconv_code): the builtin of no argument m on the Float d that an operator of the lowered
+ * code left unboxed. to_i and truncate of a value an Integer word holds are that Integer, with no box; anything else is
+ * the box and mrbbc_send0 (a NaN's FloatDomainError, a Bignum). */
+void mrbbc_flt_send0(MV *dst, double d, int m) {
+  if ((m == MRBBC_M_TO_I || m == MRBBC_M_TRUNCATE) && d > -4.0e18 && d < 4.0e18) {
+    rc_fput(dst, int_value((int64_t)d));
+    return;
+  }
+  mrbbc_flt_box(dst, d);
+  mrbbc_send0(dst, dst, m);
 }
 
 int mrbbc_find_ic_self_i(const MV *self, const MV *recv, int sym, long argc, long kw, void *cell) {
@@ -34241,6 +34307,17 @@ int mrbbc_it_int(MV *st, int kind) {
 static __attribute__((noinline)) int it_next_rest(MV *st);
 int mrbbc_it_next(MV *st) {
 #if MRBBC_VALUE != 16
+  /* a Range's each, upto and each_index of small Integers (the case below, on the words: DOOM Ruby's `(x1..x2).each`) */
+  if (st[9].w & st[2].w & st[1].w & 1) {
+    const int k = (int)((SWord)st[9].w >> 1);
+    if (k == MRBBC_IT_RANGE_EACH || k == MRBBC_IT_UPTO || k == MRBBC_IT_EACH_INDEX) {
+      const int64_t at = (int64_t)((SWord)st[2].w >> 1);
+      if (at > (int64_t)((SWord)st[1].w >> 1)) return 0;
+      rc_fset(&st[4], st[2]);
+      st[2] = int_value(at + 1);
+      return 1;
+    }
+  }
   /* step's Integers when the kind, the value, the limit and the step are small Integers and the next one is too (the case
    * below, on the words: optcarrot's `341.step(589, 8)` in the PPU's loop) */
   if (st[9].w & st[2].w & st[1].w & st[8].w & 1) {
@@ -50409,6 +50486,13 @@ static int clamp_cmp(const MV *a, const MV *b) {
 static void core_clamp(MV *dst, const MV *recv, const MV *args, long nargs) {
   MV lo, hi;
   int c;
+#if MRBBC_VALUE != 16
+  /* Integer#clamp(lo, hi) of small Integers with lo <= hi, on the words */
+  if (nargs == 2 && (recv->w & args[0].w & args[1].w & 1) && (SWord)args[0].w <= (SWord)args[1].w) {
+    rc_fput(dst, (SWord)recv->w < (SWord)args[0].w ? args[0] : (SWord)recv->w > (SWord)args[1].w ? args[1] : *recv);
+    return;
+  }
+#endif
   if (tag_of(recv) == MRBBC_OBJ) {
     /* Comparable#clamp of an object that includes Comparable (the program's or a native class's) */
     if (comparable_mod == NULL || !has_ancestor(obj_of(recv)->cls, comparable_mod) || user_method(recv, "<=>", 1) < 0)
