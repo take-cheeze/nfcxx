@@ -34107,14 +34107,14 @@ static long it_begin_any(MV *st, const MV *recv, const MV *args, const MV *self,
  * find_send_from does for a core value: the class's own (core_override), else one that a class without the builtin gets from
  * above. Kept per iterator and class for the method epoch, which any def, include, prepend or alias bumps. */
 static __attribute__((noinline)) int it_program_name(int kind, const MV *recv, MClass *c) {
-  static const char *const names[23][2] = {
+  static const char *const names[24][2] = {
       {"each", NULL}, {"map", "collect"}, {"times", NULL}, {"upto", NULL}, {"downto", NULL}, {"each_with_index", NULL},
       {"select", "filter"}, {"reject", NULL}, {"inject", "reduce"}, {"inject", "reduce"}, {"sum", NULL}, {"count", NULL},
       {"any?", NULL}, {"all?", NULL}, {"each_with_object", NULL}, {"step", NULL}, {"step", NULL}, {"each_pair", NULL},
-      {"each_key", NULL}, {"each_value", NULL}, {NULL, NULL}, {NULL, NULL}, {"each_index", NULL}};
+      {"each_key", NULL}, {"each_value", NULL}, {NULL, NULL}, {NULL, NULL}, {"each_index", NULL}, {"reverse_each", NULL}};
   MDef buf;
   int i;
-  if (kind < 0 || kind >= 23 || c == NULL) return 1;
+  if (kind < 0 || kind >= 24 || c == NULL) return 1;
   for (i = 0; i < 2; i++) {
     if (names[kind][i] == NULL) continue;
     if (core_override(recv, names[kind][i], &buf) != NULL) return 1;
@@ -34123,8 +34123,8 @@ static __attribute__((noinline)) int it_program_name(int kind, const MV *recv, M
   return 0;
 }
 static int it_overridden(int kind, const MV *recv, MClass *c) {
-  static struct { const MClass *cls; unsigned long epoch; } own[23]; /* the last class each iterator was the builtin of */
-  if (kind >= 0 && kind < 23 && own[kind].cls == c && own[kind].epoch == meth_epoch) return 0;
+  static struct { const MClass *cls; unsigned long epoch; } own[24]; /* the last class each iterator was the builtin of */
+  if (kind >= 0 && kind < 24 && own[kind].cls == c && own[kind].epoch == meth_epoch) return 0;
   if (it_program_name(kind, recv, c)) return 1;
   if (alias_skip_name != NULL) return 0;  /* (an alias of a builtin is running: the answer is for that receiver only) */
   own[kind].cls = c;
@@ -34161,8 +34161,10 @@ static long it_begin_any(MV *st, const MV *recv, const MV *args, const MV *self,
   /* inject(sym) { } is the runtime's (mruby takes the Symbol as the operator) */
   if (kind == MRBBC_IT_INJECT_INIT && tag_of(&args[0]) == MRBBC_SYM) return 0;
   if (tag == MRBBC_ARY) {
-    if ((!it_ary_kind(kind) && kind != MRBBC_IT_EACH_INDEX) || ARY_MULTI(ptr_of(recv))) return 0;
+    if ((!it_ary_kind(kind) && kind != MRBBC_IT_EACH_INDEX && kind != MRBBC_IT_REVERSE_EACH) || ARY_MULTI(ptr_of(recv))) return 0;
     (void)ary_of(recv);  /* (its items boxed for good: it_ary_step reads them without ary_of) */
+  } else if (kind == MRBBC_IT_REVERSE_EACH) {
+    return 0;  /* (a Hash's, a Set's: mrbbc_reverse_each) */
   } else if (kind == MRBBC_IT_EACH && tag == MRBBC_HASH) {
     dyn = MRBBC_IT_HASH_EACH;
   } else if (kind == MRBBC_IT_EACH && tag == MRBBC_RANGE) {
@@ -34209,6 +34211,10 @@ static long it_begin_any(MV *st, const MV *recv, const MV *args, const MV *self,
     case MRBBC_IT_RANGE_EACH:
       rc_fset(&st[1], int_value(to));
       rc_fset(&st[2], int_value(from));
+      break;
+    case MRBBC_IT_REVERSE_EACH:
+      /* from the last item of the start down, as mrbbc_reverse_each goes */
+      rc_fset(&st[2], int_value((int64_t)ary_of(&st[0])->len - 1));
       break;
     case MRBBC_IT_MAP:
     case MRBBC_IT_SELECT:
@@ -34327,6 +34333,15 @@ int mrbbc_it_next(MV *st) {
       return 1;
     }
   }
+  if (st[9].w == (((MRBBC_WORD)MRBBC_IT_REVERSE_EACH << 1) | 1) && (st[2].w & 1)) {
+    /* reverse_each's item (the case below, on the words: DOOM Ruby's `@drawsegs.reverse_each`) */
+    const MAry *a = ptr_of(&st[0]);
+    const SWord at = (SWord)st[2].w >> 1;
+    if (at < 0) return 0;
+    rc_fset(&st[4], at < a->len ? a->items[at] : nil_value());
+    st[2].w -= 2;
+    return 1;
+  }
   /* step's Integers when the kind, the value, the limit and the step are small Integers and the next one is too (the case
    * below, on the words: optcarrot's `341.step(589, 8)` in the PPU's loop) */
   if (st[9].w & st[2].w & st[1].w & st[8].w & 1) {
@@ -34377,6 +34392,14 @@ static int it_next_rest(MV *st) {
         rc_fset(&st[5], kind == MRBBC_IT_EACH_WITH_INDEX ? int_value(i) : st[1]);
       }
       rc_fset(&st[2], int_value(i + 1));
+      return 1;
+    }
+    case MRBBC_IT_REVERSE_EACH: {
+      /* an item the block removed reads as nil (mrbbc_reverse_each) */
+      const MAry *a = ptr_of(&st[0]);  /* (read through ary_of by mrbbc_it_begin, as for it_ary_step) */
+      if (i < 0) return 0;
+      rc_fset(&st[4], i < a->len ? a->items[i] : nil_value());
+      rc_fset(&st[2], int_value(i - 1));
       return 1;
     }
     case MRBBC_IT_TIMES:

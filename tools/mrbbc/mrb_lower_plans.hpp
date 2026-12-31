@@ -1617,7 +1617,8 @@ bool lambda_is_strict(const mrb::Irep &body) {
 enum IterKind : int {
   kItEach = 0, kItMap = 1, kItTimes = 2, kItUpto = 3, kItDownto = 4, kItEachWithIndex = 5, kItSelect = 6, kItReject = 7,
   kItInjectInit = 8, kItInject = 9, kItSum = 10, kItCount = 11, kItAny = 12, kItAll = 13, kItEachWithObject = 14,
-  kItStep1 = 15, kItStep2 = 16, kItEachPair = 17, kItEachKey = 18, kItEachValue = 19, kItEachIndex = 22
+  kItStep1 = 15, kItStep2 = 16, kItEachPair = 17, kItEachKey = 18, kItEachValue = 19, kItEachIndex = 22,
+  kItReverseEach = 23
 };
 constexpr int kItRangeEach = 21;      // the runtime's MRBBC_IT_RANGE_EACH: the kind a Range's each gives the slot
 constexpr int kItPairs2 = 256;        // the runtime's MRBBC_IT_PAIRS2
@@ -1651,6 +1652,7 @@ int iter_kind_of(const std::string &name, unsigned n) {
     if (name == "times") return kItTimes;
     if (name == "each_with_index") return kItEachWithIndex;
     if (name == "each_index") return kItEachIndex;
+    if (name == "reverse_each") return kItReverseEach;
     if (name == "select" || name == "filter") return kItSelect;
     if (name == "reject") return kItReject;
     if (name == "inject" || name == "reduce") return kItInject;
@@ -2149,7 +2151,7 @@ void emit_flt_iter_loop(Ctx &c, Shared &sh, const IterSite &s, const std::string
 bool pvf_drops(int kind) {
   return kind == kItEach || kind == kItTimes || kind == kItUpto || kind == kItDownto || kind == kItEachWithIndex ||
          kind == kItEachWithObject || kind == kItStep1 || kind == kItStep2 || kind == kItEachPair || kind == kItEachKey ||
-         kind == kItEachValue || kind == kItEachIndex;
+         kind == kItEachValue || kind == kItEachIndex || kind == kItReverseEach;
 }
 
 // For size, the whole of an iterator site that makes its closure from this frame alone, up to and with its mrbbc_block_site,
