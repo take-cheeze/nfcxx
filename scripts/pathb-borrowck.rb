@@ -119,7 +119,29 @@ end.freeze
 # String: a module says the names of its functions and types, hundreds of bytes each, over and over. A (struct "N"), and a (ptr T) or a
 # (const T) of a type, is one Array wherever it is said (nearly a third of the forms are types, and few differ), so no code may
 # change a type in place, or tell two places by it.
+# The names of the union objects that TEXT has a record of: (borrow-layout (union "N") SIZE ALIGN (field "<union0>" 0 (union-of ...))),
+# as the C++ front end prints it for a union that a slot holds or points to. NAME, as the text has it => true; nil for none.
+UNION_RECORD = '(borrow-layout (union "'.freeze
+UNION_OBJECT = {} # the names of the modules read so far (the lookup of a template's `addr` argument)
+UNION_FIELD = ' (field "<union0>" 0 (union-of '.freeze
+def union_objects(text)
+  out = nil
+  at = text.index(UNION_RECORD)
+  while at
+    from = at + UNION_RECORD.length
+    q = text.index('"', from)
+    break unless q
+    # (after the name: `) SIZE ALIGN`, then the one field)
+    f = text.index(' (', q)
+    (out ||= {})[text.byteslice(from, q - from)] = true if f && text.byteslice(f, UNION_FIELD.length) == UNION_FIELD && !text.byteslice(q, f - q).include?("\n")
+    at = text.index(UNION_RECORD, q)
+  end
+  out
+end
+
 def parse_forms(text)
+  unions = union_objects(text)
+  unions.each_key { |k| UNION_OBJECT[k] = true } if unions
   # The items of the forms that are open, one after the other, and where each form starts. A form is made when it ends, of the size
   # that it has: one that grew item by item would keep room for eight.
   cur = []
@@ -183,6 +205,14 @@ def parse_forms(text)
          text.getbyte(i + 3) == 114 && text.getbyte(i + 4) == 117 && text.getbyte(i + 5) == 99 && text.getbyte(i + 7) == 32 &&
          (j = text.index('"', i + 9)) && text.getbyte(j + 1) == 41 &&
          (done = structs[raw = text.byteslice(i + 9, j - i - 9)] || new_struct_form(raw, structs, known))
+        cur << done
+        i = j + 2
+      elsif unions && text.getbyte(i + 1) == 117 && text.getbyte(i + 7) == 34 && text.getbyte(i + 6) == 32 && text.getbyte(i + 2) == 110 &&
+            text.getbyte(i + 3) == 105 && text.getbyte(i + 4) == 111 && text.getbyte(i + 5) == 110 &&
+            (j = text.index('"', i + 8)) && text.getbyte(j + 1) == 41 && unions[raw = text.byteslice(i + 8, j - i - 8)] &&
+            (done = structs[raw] || new_struct_form(raw, structs, known))
+        # (union "N") of a union object that has a record (union_objects) is read as (struct "N"): a struct whose one field is the
+        # (union-of ...) of the members ("Union objects" in the note). Any other (union "N") stays what it was.
         cur << done
         i = j + 2
       else
@@ -14014,7 +14044,7 @@ def system_effects_instance(index, f, layouts = {})
       first_pointee = pointee if i == first
       # `addr` takes the object's address only: a union, or a struct the module has no layout for (a node's raw storage), is named
       # as `void`, which has no bytes to describe. A struct with a layout keeps its type (the (owned K ...) sources need it).
-      if mode == 'addr' && kind.nil? && (bh(pointee) == 'union' || bh(pointee) == 'array' || (bh(pointee) == 'struct' && !layouts.key?(pointee[1].to_s)))
+      if mode == 'addr' && kind.nil? && (bh(pointee) == 'union' || bh(pointee) == 'array' || (bh(pointee) == 'struct' && (!layouts.key?(pointee[1].to_s) || UNION_OBJECT.key?(pointee[1].to_s))))
         next ['addr', 'void']
       end
       # An address-only argument after the object keeps nothing of what it points to (an empty allocator): no copy to bound.

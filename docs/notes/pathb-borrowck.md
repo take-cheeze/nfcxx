@@ -541,6 +541,18 @@ one of them matches, and requires that alternative's own fields
 member it does not describe (a bit-field, an `__int128`, a struct without a record), so a borrow of
 that member there is refused (`union_of_omitted.ir`).
 
+**Union objects.** A union that a slot holds or points to (a parameter `std::_Any_data &`, a local `union Cell`) has a record
+too: `(borrow-layout (union "N") SIZE ALIGN (field "<union0>" 0 (union-of ...)))`, one field that is the `(union-of ...)` a union
+member of a struct is, with the marks of its pointer members. The checker reads `(union "N")` of such a name as `(struct "N")`
+wherever the module says it (`union_objects`, before the forms are read), so the object is a struct of one field and every rule
+above holds as it is: no byte is required unless the alternatives are scalars or pointers that fill it. Before, a function with
+such a parameter had no summary (`no layout of (union "_ZSt9_Any_data")`, the most frequent reason in the census: 1744 of 26913).
+A record with `(union "N")` of any other shape is refused as before (`layouts/union_layout.ir`), and so is a `(union "U")` field
+type. A template's `addr` argument still names a union object as `void` (the contracts of `_Any_data::_M_access` and
+`_M_get_pointer` say only whose address the result is). `tests/pathb-borrow/members/union_object_*.cpp`. What it does not give:
+a read of a member through the reference needs the bytes, so with an array or a struct among the alternatives the argument can
+only be external memory, as for a union member of a struct.
+
 A slot using a known layout must match its size and provide sufficient alignment. Known aggregate
 borrows must identify the root object or a declared nested subobject of the requested type at the
 correct offset. An arbitrary same-size byte range cannot claim a different struct's initialization
@@ -2490,7 +2502,7 @@ vector's elements check, but it accepts what the fifth batch refused on purpose:
 small or freed (`library5/uninit_copy_heap_refused.cpp` then stops at another diagnostic only because its source is a
 local). It was taken out again; the sound form is still a count taken from `last - first` (the ninth batch's note).
 Also open: `vector::insert` of a range, `std::u16string` (the `char_traits<char16_t>` bodies are defined, and a counted
-contract is not checked against a defined function), and `std::function` (`no layout of (union "_ZSt9_Any_data")`).
+contract is not checked against a defined function), and `std::function` (`no layout of (union "_ZSt9_Any_data")`; the layout is there since "Union objects", the callables' managers still call functions without contracts).
 
 **Census** (`scripts/pathb-borrowck-census.sh -j 4 -t 300`, CRuby, the gate view; the 267 first-party files under 60 KB, before and
 after the changes of this branch: success through an `&&` chain, arrays filled by a counted loop, the pointers handed over by reference

@@ -1,0 +1,1 @@
+- The borrow checker has a layout for a union object (a local union, a parameter such as `std::_Any_data &`): functions that take one get a summary where they had none (`no layout of (union ...)`).
