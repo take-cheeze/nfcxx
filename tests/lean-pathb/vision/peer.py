@@ -13,7 +13,7 @@ One request a line on stdin, one answer a line on stdout, both JSON. An array is
         -> {"outputs": [...], "ms": the median of n runs of all steps, or null if n is 0}
         A ref is {"ref": i, "pick": j or null}: the i-th of the inputs followed by the steps' results (the j-th of a tuple).
     {"op": "video", "kind": "video" or "telecined", "shapes": [a plane's shape, ...], "n": N, "seed": S, "repeats": bool, "dir": DIR}
-        -> {"outputs": [array, ...]}  (one for each plane, [N, *shape]; the frames of frames.py, by NumPy's generator)
+        -> {"outputs": [array, ...]}  (one for each plane, [N, *shape]; frames made by NumPy's generator)
 A failure is {"error": text}. No model or OpenCV function is judged here: the comparison is the test's.
 """
 import functools

@@ -1,6 +1,6 @@
 # frozen_string_literal: true
-# scripts/vision_ffmpeg_key.py but what keys.rb has, in Ruby: the options of the operators of keyed_ops.rb. The registrations of
-# the shared tables over three colours (cube files) are also used by haldclut.
+# The options of the operators of keyed_ops.rb. The registrations of the shared tables over three colours (cube files) are
+# also used by haldclut.
 require_relative "keyed_ops"
 
 module UopGen

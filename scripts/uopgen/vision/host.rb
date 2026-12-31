@@ -1,5 +1,5 @@
 # frozen_string_literal: true
-# A lowered model as native code: render and build of scripts/vision_host.py in Ruby, with host_image.rb in this process.
+# A lowered model as native code: render and build, with host_image.rb in this process.
 require "open3"
 require "etc"
 require_relative "onnx"
@@ -10,7 +10,7 @@ module UopGen
   module Vision
     module Host
       FLAGS = %w[-O3 -march=native -mprefer-vector-width=512 -fopenmp].freeze
-      # as vision_host.py says of them
+      # as targets/host_image.rb says of them
       FLOATS = %w[-ffp-contract=off -fno-math-errno -fno-trapping-math -fno-signed-zeros -ffinite-math-only].freeze
       EXACT = %w[-ffp-contract=off -fno-math-errno -fno-trapping-math].freeze
       GATHERS = "-mtune-ctrl=use_gather_2parts,use_gather_4parts,use_gather_8parts"

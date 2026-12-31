@@ -1,6 +1,6 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
-# The filters of an ffmpeg command as a model or as native code, without Python:
+# The filters of an ffmpeg command as a model or as native code:
 #   cli.rb -o OUT.onnx|OUT.c|OUT.so [--size WxH] [--custom] [--like FFMPEG] 'ffmpeg -s 1920x1080 -pix_fmt yuv420p -i in.yuv -vf "hflip,unsharp" out.yuv'
 require "optparse"
 require_relative "../vision"

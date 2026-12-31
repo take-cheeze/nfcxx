@@ -1,5 +1,5 @@
 # frozen_string_literal: true
-# colorspace and chromakey: the rest of scripts/vision_filters_warp.py and vision_ffmpeg_warp.py but haldclut, in Ruby.
+# colorspace and chromakey.
 require_relative "warp"
 
 module UopGen

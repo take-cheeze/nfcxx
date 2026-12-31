@@ -1,8 +1,7 @@
 # frozen_string_literal: true
-# ONNX for the Ruby port of the vision front end: makes the structs of UopGen::OnnxModel (the reader) and writes them as a
-# ModelProto. The bytes are those Python's protobuf writes for the same model (fields in the order of their numbers, proto2:
-# repeated int64 unpacked, the *_data of a TensorProto packed), so that a model made here can be compared with one made by
-# scripts/vision_*.py. docs/notes/uop-vision-ruby.md
+# ONNX for the vision front end: makes the structs of UopGen::OnnxModel (the reader) and writes them as a ModelProto, as
+# protobuf writes it (fields in the order of their numbers, proto2: repeated int64 unpacked, the *_data of a TensorProto
+# packed). docs/notes/uop-vision-ruby.md
 require_relative "../targets/onnx_model"
 
 module UopGen

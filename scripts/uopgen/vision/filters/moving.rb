@@ -1,5 +1,5 @@
 # frozen_string_literal: true
-# ffmpeg's video sources whose picture changes with time, and allrgb and allyuv: scripts/vision_ffmpeg_moving.py in Ruby.
+# ffmpeg's video sources whose picture changes with time, and allrgb and allyuv.
 # Their frames are drawn here and are inputs of the model (its property `drawn`). A plane is a binary String of bytes, or
 # while it is drawn an Array, row after row.
 #   picture(name, args, fmt, layout) -> [[w, h], full, matrix, seconds or nil, draw]; draw.() is an Enumerator of the planes

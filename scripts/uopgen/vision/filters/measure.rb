@@ -1,6 +1,6 @@
 # frozen_string_literal: true
-# The filters that measure (scripts/vision_ffmpeg_measure.py and vision_filters_measure.py): the picture goes through, and the
-# model writes what it finds into states that the reports (../reports.rb) read after each frame.
+# The filters that measure: the picture goes through, and the model writes what it finds into states that the reports
+# (../reports.rb) read after each frame.
 require_relative "options"
 require_relative "../reports"
 

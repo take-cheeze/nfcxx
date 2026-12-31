@@ -1,6 +1,5 @@
 # frozen_string_literal: true
-# ffmpeg's deblock, bilateral and dblur: the operators of scripts/vision_filters_spatial.py and their options from
-# scripts/vision_ffmpeg_spatial.py. Arithmetic on numpy.float32 is Vision.f32 of each step.
+# ffmpeg's deblock, bilateral and dblur: their operators and options. Arithmetic in float32 is Vision.f32 of each step.
 require "fiddle"
 require_relative "options"
 

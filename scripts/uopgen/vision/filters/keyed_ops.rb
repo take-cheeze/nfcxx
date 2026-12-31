@@ -1,7 +1,6 @@
 # frozen_string_literal: true
-# scripts/vision_filters_key.py but the alpha and key operators of keys.rb, in Ruby: the scalers for pictures of few colours, the
-# rest of the colour, edge, box, whole-frame and stereo operators, and the tables over three colours. The same nodes in the same
-# order.
+# The scalers for pictures of few colours, the colour, edge, box, whole-frame and stereo operators that keys.rb does not
+# have, and the tables over three colours.
 require_relative "keys"
 require_relative "near"
 require_relative "measure" # Ops.distance

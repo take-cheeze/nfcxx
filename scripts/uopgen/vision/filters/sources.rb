@@ -1,6 +1,6 @@
 # frozen_string_literal: true
-# ffmpeg's video sources whose picture does not change with time, constants in the model: scripts/vision_ffmpeg_sources.py in
-# Ruby. picture(name, args, fmt, layout) -> [[w, h], planes (flat Arrays with [h, w]), full, matrix, seconds or nil]
+# ffmpeg's video sources whose picture does not change with time, constants in the model.
+# picture(name, args, fmt, layout) -> [[w, h], planes (flat Arrays with [h, w]), full, matrix, seconds or nil]
 require "fiddle"
 
 module UopGen
@@ -231,7 +231,7 @@ module UopGen
         planes.map { |d| Plane.new(d, h, w) }
       end
 
-      # What drawutils makes of a colour, for each plane (fill of vision_ffmpeg_filters).
+      # What drawutils makes of a colour, for each plane (its fill).
       def fill(comps, sub, rgba)
         r, g, b = rgba[0, 3].map { |v| v / 255.0 }
         return comps.chars.map { |c| "rgba".chars.zip(rgba).to_h.fetch(c) } if comps.include?("r")

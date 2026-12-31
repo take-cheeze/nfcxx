@@ -1,5 +1,5 @@
 # frozen_string_literal: true
-# The text of ffmpeg's filter graphs, as libavfilter 6.1.1 reads them: scripts/vision_ffmpeg_text.py in Ruby.
+# The text of ffmpeg's filter graphs, as libavfilter 6.1.1 reads them.
 require_relative "onnx"
 
 module UopGen

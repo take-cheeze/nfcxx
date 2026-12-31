@@ -1,7 +1,5 @@
 # frozen_string_literal: true
-# The filters that were left of the Python front end, in Ruby: lut1d, mergeplanes, pseudocolor, super2xsai, haldclut,
-# smartblur and sab (scripts/vision_ffmpeg_filters.py, vision_ffmpeg_warp.py, vision_ffmpeg_denoise.py and the operators of
-# vision_filters_time.py, vision_filters_warp.py and vision_filters_denoise.py).
+# lut1d, mergeplanes, pseudocolor, super2xsai, haldclut, smartblur and sab.
 require_relative "keyed"
 require_relative "content"
 require_relative "swscale"

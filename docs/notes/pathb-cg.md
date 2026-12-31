@@ -469,7 +469,7 @@ those names itself is compiled without `-M` (`scripts/pathb-ssa-build`).
 
 **Overlap.** Up to 160 pairs of arrays are compared before the loop, and a loop has up to 256 accesses (a window of 11 x 11 of two planes). Accesses to one array at several distances (`x - 3` to `x + 3`) are one range.
 
-Milliseconds for a gray 1080p frame on one thread (Ice Lake server, a shared machine), the C programs of `scripts/vision_host.py`; the pixels are the same in all columns, and gcc's options are `-O3 -march=native` with
+Milliseconds for a gray 1080p frame on one thread (Ice Lake server, a shared machine), the C programs of the vision front end's compiler (`scripts/uopgen/vision/host.rb`); the pixels are the same in all columns, and gcc's options are `-O3 -march=native` with
 vectors of 64 bytes:
 
 | filter | before | now | `-mavx2` | gcc |
@@ -490,7 +490,7 @@ in inline assembly and one for the arithmetic.
 
 Measured again on 2026-12-27 on another machine (a 2.1 GHz Xeon with AVX-512, one thread, best of 1.2 s), after two changes. `lowbits`
 (`opt.cpp`) takes away an extension of a byte or half that only extensions and stores as narrow look behind, which C's arithmetic on
-`int16_t` leaves after each operation. And `vision_host.py`'s programs leave their intrinsics out for nfcc, which makes a call of
+`int16_t` leaves after each operation. And the image programs of `host_image.rb` leave their intrinsics out for nfcc, which makes a call of
 each one ([pathb-vectors.md](pathb-vectors.md)):
 
 | filter | before | now | gcc `-march=native` | gcc `-mavx2` |

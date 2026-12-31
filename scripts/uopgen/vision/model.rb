@@ -1,5 +1,5 @@
 # frozen_string_literal: true
-# The frames of a graph as a model: to_model and frame_model of scripts/vision_ffmpeg.py in Ruby .
+# The frames of a graph as a model: to_model and frame_model.
 require_relative "graph"
 require_relative "reports"
 require_relative "define"
@@ -14,7 +14,7 @@ module UopGen
       # The model of a command's filters. size: [W, H], if the command does not say. edge: see Frame.
       def to_model(command, size: nil, custom: false, like: STOCK, edge: [], timing: nil)
         c = parse_command(command)
-        raise Error, "more than one input: scripts/vision_run.py runs those" if c[:inputs] > 1
+        raise Error, "more than one input: scripts/uopgen/vision/run.rb runs those" if c[:inputs] > 1
         raise Error, "the command's size is #{c[:size][0]}x#{c[:size][1]}" if size && c[:size] && size != c[:size]
 
         w, h = c[:size] || size || [nil, nil]

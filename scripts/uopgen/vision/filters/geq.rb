@@ -1,5 +1,5 @@
 # frozen_string_literal: true
-# ffmpeg's `geq`: scripts/vision_filters_geq.py and _geq of vision_ffmpeg_warp.py in Ruby, making the same nodes in the same order.
+# ffmpeg's `geq`: its expressions as nodes of the model.
 #
 # What the expression makes of the place alone is worked out here (a number for each pixel: an Array of rows, of one row or one
 # column where it does not depend on the other), and what it makes of one pixel, for each of the 256 values; only the rest is
@@ -15,7 +15,7 @@ module UopGen
 
       module_function
 
-      # A function of the C library on doubles, so that the values are Python's to the last bit.
+      # A function of the C library on doubles, so that the values are C's to the last bit.
       def libm(name, n = 1)
         (@libm_of ||= {})[name] ||= begin
           @libm ||= Fiddle.dlopen("libm.so.6")

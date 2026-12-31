@@ -1,5 +1,5 @@
 # frozen_string_literal: true
-# The options of the filters of warp_ops.rb: scripts/vision_ffmpeg_warp.py in Ruby (not geq, chromakey, haldclut, colorspace).
+# The options of the filters of warp_ops.rb (geq, chromakey, haldclut and colorspace are elsewhere).
 require "digest/md5"
 require_relative "warp_ops"
 

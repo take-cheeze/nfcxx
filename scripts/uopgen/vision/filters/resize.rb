@@ -1,5 +1,5 @@
 # frozen_string_literal: true
-# OpenCV's cvtColor, resize and inRange on 8-bit planes, in exact integers: scripts/vision_resize.py in Ruby.
+# OpenCV's cvtColor, resize and inRange on 8-bit planes, in exact integers.
 module UopGen
   module Vision
     module Resize

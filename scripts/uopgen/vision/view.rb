@@ -1,6 +1,6 @@
 # frozen_string_literal: true
-# How a model runs over a video: window, view_of, keeps, groups and synced of scripts/vision_ffmpeg.py, and which frames
-# mpdecimate, decimate and thumbnail keep (scripts/vision_filters_content.py).
+# How a model runs over a video: window, view_of, keeps, groups and synced, and which frames mpdecimate, decimate and
+# thumbnail keep (module Chosen).
 #
 # A frame here, where its pixels are read, is an Array of planes, each [binary String, height, width, channels].
 require "digest/md5"

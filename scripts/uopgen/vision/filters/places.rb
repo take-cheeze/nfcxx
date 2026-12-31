@@ -1,6 +1,6 @@
 # frozen_string_literal: true
-# Pixels that move, and pixels drawn on them: pad, fillborders, shifts, field, il, pp, boxes, and the operators that put images
-# next to each other (scripts/vision_filters.py, and the options of scripts/vision_ffmpeg_filters.py).
+# Pixels that move, and pixels drawn on them: pad, fillborders, shifts, field, il, pp, boxes, and the operators that put
+# images next to each other.
 require "digest"
 require_relative "options"
 

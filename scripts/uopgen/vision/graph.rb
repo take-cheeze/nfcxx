@@ -1,5 +1,5 @@
 # frozen_string_literal: true
-# The registry of filters, the command line and the graph building of scripts/vision_ffmpeg.py in Ruby.
+# The registry of filters, the command line and the building of a filter graph.
 require "json"
 require "shellwords"
 require_relative "frame"
@@ -12,9 +12,9 @@ module UopGen
       # A list of frames that a filter makes one after the other, not for outputs of its own.
       class Results < Array; end
 
-      # name => [pixel formats or nil for all, options' order, ->(frames, options) { frame or frames }]: vision_ffmpeg_filters
+      # name => [pixel formats or nil for all, options' order, ->(frames, options) { frame or frames }]
       FILTERS = {}
-      # name => ->(frame, arguments as text, like) {}: FILTERS of vision_ffmpeg.py, which parse their own options
+      # name => ->(frame, arguments as text, like) {}: the filters which parse their own options
       BASIC = {}
 
       module_function

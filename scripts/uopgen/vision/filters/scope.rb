@@ -1,5 +1,5 @@
 # frozen_string_literal: true
-# ffmpeg's datascope and pixscope (scripts/vision_filters_scope.py and their options in vision_ffmpeg_counts.py).
+# ffmpeg's datascope and pixscope.
 require_relative "options"
 
 module UopGen

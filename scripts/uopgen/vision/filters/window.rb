@@ -1,6 +1,5 @@
 # frozen_string_literal: true
-# Filters over a window of pixels: boxblur, avgblur, unsharp, median. The operators on planes (scripts/vision_filters.py) and
-# their options (scripts/vision_ffmpeg_filters.py).
+# Filters over a window of pixels: boxblur, avgblur, unsharp, median. Their operators on planes and their options.
 require_relative "options"
 
 module UopGen

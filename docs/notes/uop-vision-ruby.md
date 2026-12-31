@@ -1,57 +1,50 @@
 # The vision front end in Ruby
 
-A port of `scripts/vision_*.py` (ffmpeg filters as ONNX, `docs/notes/vision-onnx.md`) to `scripts/uopgen/vision/`, next to the
-ONNX reader and the C generators it feeds (`docs/notes/uop-host-image.md`). It runs without Python; the Python stays, and is the
-oracle of the port's test until everything is over.
+`scripts/uopgen/vision/` turns ffmpeg filters and OpenCV calls into ONNX (`docs/notes/vision-onnx.md`), next to the ONNX reader
+and the C generators it feeds (`docs/notes/uop-host-image.md`). It runs without Python. It was ported from a Python front end,
+which has since been removed.
 
-    scripts/uopgen/vision/cli.rb -o OUT.onnx|OUT.c|OUT.so [--size WxH] 'ffmpeg -s 1920x1080 -pix_fmt yuv420p -i in.yuv -vf hflip out.yuv'
-    ruby tests/lean-pathb/vision/ruby_parity.rb [--build]
+    ruby scripts/uopgen/vision/cli.rb -o OUT.onnx|OUT.c|OUT.so [--size WxH] 'ffmpeg -s 1920x1080 -pix_fmt yuv420p -i in.yuv -vf hflip out.yuv'
+    ruby scripts/uopgen/vision/run.rb -v 'ffmpeg -i in.mp4 -vf unsharp out.mp4'
 
-The test gives each command to both: both must refuse it, or make the same model to the byte and the same C. It needs python3
-with onnx and NumPy, and the compiler of `lean/Vision` (`VISION_ONNX=PATH`, or `cd lean && lake build vision_onnx`), which the
-Ruby side runs too.
+It runs the compiler of `lean/Vision` (`VISION_ONNX=PATH`, or `cd lean && lake build vision_onnx`).
 
-## Ported
+## Files
 
-| Ruby (`scripts/uopgen/vision/`) | Python | what |
-|---|---|---|
-| `onnx.rb` | `onnx.helper`, protobuf | nodes, tensors, models as the structs of `UopGen::OnnxModel`, and their bytes |
-| `ints.rb` | `vision_ints.py` | all of it |
-| `nodes.rb` | `vision_onnx.py` | custom nodes, the compiler's answers, `lower` |
-| `text.rb` | `vision_ffmpeg_text.py` | all of it |
-| `frame.rb`, `graph.rb`, `model.rb` | `vision_ffmpeg.py` | `Frame`, the filter graph, the command line, `frame_model` |
-| `filters/basic.rb` | `vision_ffmpeg.py` | `negate lut lutyuv lutrgb limiter hflip vflip transpose crop convolution null copy pixdesctest realtime cue` |
-| `filters/tables.rb`, `window.rb`, `multi.rb` | `vision_ffmpeg_filters.py`, `vision_filters.py` | `eq boxblur avgblur unsharp median split hstack vstack` |
-| `filters/counts.rb`, `scope.rb`, `measure.rb`, `reports.rb` | `vision_ffmpeg_measure.py`, `_counts.py`, `vision_filters_measure.py`, `_counts.py`, `_scope.py` | measures, counts, scopes and what the measures print (`ruby_parity_measure.rb`) |
-| `filters/denoise.rb`, `freq.rb`, `spatial.rb` | `vision_ffmpeg_denoise.py`, `_freq.py`, `_spatial.py`, their `vision_filters_*` | `hqdn3d bitplanenoise pp7 removelogo nlmeans vaguedenoiser dctdnoiz owdenoise fftdnoiz fftfilt convolve xcorrelate deblock bilateral dblur` (`smartblur sab` wait for scale) |
-| `host.rb`, `load.rb` | `vision_host.py` | render and compile; `load` through Fiddle |
-| `run.rb`, `view.rb`, `probe.rb` | `vision_run.py`, `vision_ffmpeg.py`, `vision_filters_content.py` | the runner, the frames a run takes, `mpdecimate decimate thumbnail`, `probe` |
-| `define.rb`, `cv.rb` | `vision_onnx.py`, `vision_cv.py` | `define`, `--custom`, `--lower`; OpenCV's functions (`UopGen::Vision::OpenCV`) |
+| `scripts/uopgen/vision/` | what |
+|---|---|
+| `onnx.rb` | nodes, tensors, models as the structs of `UopGen::OnnxModel`, and their bytes |
+| `ints.rb` | exact integer arithmetic as ONNX operators |
+| `nodes.rb` | custom nodes, the compiler's answers, `lower` |
+| `text.rb` | the text of ffmpeg's filter graphs |
+| `frame.rb`, `graph.rb`, `model.rb` | `Frame`, the filter graph, the command line, `frame_model` |
+| `filters/basic.rb` | `negate lut lutyuv lutrgb limiter hflip vflip transpose crop convolution null copy pixdesctest realtime cue` |
+| `filters/tables.rb`, `window.rb`, `multi.rb` | `eq boxblur avgblur unsharp median split hstack vstack` |
+| `filters/counts.rb`, `scope.rb`, `measure.rb`, `reports.rb` | counts, scopes, measures and what the measures print |
+| `filters/denoise.rb`, `freq.rb`, `spatial.rb` | `hqdn3d bitplanenoise pp7 removelogo nlmeans vaguedenoiser dctdnoiz owdenoise fftdnoiz fftfilt convolve xcorrelate deblock bilateral dblur` |
+| `host.rb`, `load.rb` | render and compile the C; `load` through Fiddle |
+| `run.rb`, `view.rb`, `probe.rb` | the runner, the frames a run takes (`mpdecimate decimate thumbnail`), `probe` |
+| `define.rb`, `cv.rb` | `define`, `--custom`, `--lower`; OpenCV's functions (`UopGen::Vision::OpenCV`) |
 
-`tests/lean-pathb/vision/ruby_run.py` runs the commands of `video.py` through both runners and ffmpeg (the two runners' files
-must be the same bytes), and compares the models of `define.rb` and `cv.rb` with Python's.
-
-Every ffmpeg filter that `vision_ffmpeg.py` takes is ported. The files of `filters/` that the table does not name hold the rest,
-one or two for each group: scaling and formats, sources, floats, colours, places, several inputs, time, warps, keys and `xfade`.
+The files of `filters/` that the table does not name hold the rest, one or two for each group: scaling and formats, sources,
+floats, colours, places, several inputs, time, warps, keys and `xfade`.
 
 ## Conventions
 
-- **Same names, same order.** A function of Python is a method of the same name, and it makes its nodes and initializers in the
-  same order: names are numbered as they are made, so the test sees any difference. `dict` order is `Hash` order.
+- **Order.** Names of nodes and initializers are numbered as they are made, and `Hash` order is kept.
 - **Filters** go in `filters/*.rb` (picked up by being there): `filter(name, formats, order) { |frames, options| }` in
   `UopGen::Vision::FFmpeg`, `one { |f, o| }` for one input; `basic(name) { |f, args, like| }` for one that reads its own text.
   A filter that returns several frames in time returns `Results`.
 - **Operators on planes** (`WRITTEN`): `Nodes.written(name, attrs) { |g, planes, a| [planes] }`, `a` keyed by String.
-- **NumPy** becomes Arrays: an image of numbers `[H, W]` is an Array of rows; `const` takes nested Arrays, or flat ones with `dims:`.
-- **Numbers.** `Vision.f32(x)` for `np.float32(x)`; `round(half: :even)` for Python's `round`; `to_i` for `int()`; `div` and
-  `Integer#/` floor as `//` does. An operation where Python's `math` raises must raise here too (`Text.pow`, `Text.domain`):
-  Ruby answers infinity or a complex number instead.
-- **Errors.** `ValueError` is `UopGen::Vision::Error`, `OverflowError` is `RangeLeft`. The messages need not be the same.
+- **Images of numbers** `[H, W]` are an Array of rows; `const` takes nested Arrays, or flat ones with `dims:`.
+- **Numbers.** `Vision.f32(x)` rounds to float32, `round(half: :even)` rounds as ffmpeg's `lrint` does, `to_i` cuts off, `div` and
+  `Integer#/` floor. What has no value (`Text.pow`, `Text.domain`) raises: Ruby would answer infinity or a complex number.
+- **Errors.** A command that is refused raises `UopGen::Vision::Error`, a value that does not fit its type `RangeLeft`.
 - `number - real` is `real.rsub(number)`; `number * real` works.
-- Attributes that are floats are rounded to float32 by `custom_node`, as protobuf did.
+- Attributes that are floats are rounded to float32 by `custom_node`.
 
-## What is left
+## Tests
 
-The test scripts `tests/lean-pathb/vision/{front,frames,video}.py` are still Python, and check the Python front end against ffmpeg
-and OpenCV. The Ruby one is checked against the Python one (`ruby_parity*.rb`, `ruby_scale_parity.rb`, `ruby_run.py`), so the
-Python stays for as long as those tests are the oracle. None of the Ruby tests runs in CI.
+`tests/lean-pathb/vision/run.sh` runs `check.rb`, `front.rb`, `custom.rb`, `video.rb`, `frames.rb` and `gst.rb` against ffmpeg,
+OpenCV and ONNX Runtime. Ruby has no bindings of the last two, so `peer.rb` talks to them through a Python process (`peer.py`),
+which holds no code of the front end.

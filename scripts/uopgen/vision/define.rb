@@ -1,7 +1,7 @@
 # frozen_string_literal: true
-# define, build, build_custom and --lower of scripts/vision_onnx.py: models with custom nodes and their functions, and model
-# files whose custom nodes are lowered. A model of a file is rewritten field by field, so that what is not touched (metadata,
-# other functions, other nodes) stays byte for byte as it was. The same command line as the Python script:
+# define, build, build_custom and --lower: models with custom nodes and their functions, and model files whose custom
+# nodes are lowered. A model of a file is rewritten field by field, so that what is not touched (metadata, other
+# functions, other nodes) stays byte for byte as it was.
 #   define.rb -o OUT.onnx [--custom] "H W" FILTER...  |  --lower IN.onnx  |  --define IN.onnx  |  --ops
 require_relative "nodes"
 
@@ -260,7 +260,7 @@ if $PROGRAM_NAME == __FILE__
               how == :custom ? v::Define.build_custom(size, ARGV.drop(1)) : v::Define.build(size, ARGV.drop(1))
             end
   rescue v::Error, UopGen::OnnxModel::Error, ArgumentError, Errno::ENOENT => e
-    abort "vision_onnx: #{e.message}"
+    abort "define.rb: #{e.message}"
   end
   File.binwrite(out, bytes)
 end

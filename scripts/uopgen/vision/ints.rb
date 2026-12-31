@@ -1,7 +1,7 @@
 # frozen_string_literal: true
-# Exact integer arithmetic on images, written as ai.onnx operators: scripts/vision_ints.py in Ruby, name for name, so that both
-# make the same nodes in the same order. A Val is an image [1, 1, H, W] of int32 whose least and greatest value are known; a Real
-# is an image of float32 or double. Where Python takes NumPy arrays, these take Ruby Arrays (of rows, for two dimensions).
+# Exact integer arithmetic on images, written as ai.onnx operators. A Val is an image [1, 1, H, W] of int32 whose least and
+# greatest value are known; a Real is an image of float32 or double. Images of numbers come as Ruby Arrays (of rows, for two
+# dimensions).
 require_relative "onnx"
 
 module UopGen

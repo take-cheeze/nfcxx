@@ -1,5 +1,5 @@
 # frozen_string_literal: true
-# Filters over time: the part of scripts/vision_ffmpeg_time.py that needs no operator of another part of the port.
+# Filters over time that need no operator of content_ops.rb.
 require "fiddle"
 require_relative "time_ops"
 

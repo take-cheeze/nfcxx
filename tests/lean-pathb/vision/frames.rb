@@ -1,9 +1,9 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 # Filters over time of the Ruby front end (scripts/uopgen/vision) against ffmpeg: short videos of raw frames, every pixel of
-# every frame. The port of frames.py.
+# every frame.
 #
-# FFMPEG, ONLY, SEED and KEEP are as in front.py; CHAINS is the number of random commands. Each model runs in ONNX Runtime, with
+# FFMPEG, ONLY, SEED and KEEP are as in front.rb; CHAINS is the number of random commands. Each model runs in ONNX Runtime, with
 # custom operators there, and as compiled code, on the frames that FFmpeg.groups names. ONNX Runtime is reached through peer.rb,
 # and so are the frames' pixels, which NumPy's generator makes.
 require "open3"
@@ -242,7 +242,7 @@ def randoms(r)
   got
 end
 
-# vision_ffmpeg's command of raw frames on stdin and stdout
+# A command of raw frames on stdin and stdout
 def command(fmt, w, h, graph, option = "-vf", after = "")
   out = graph.end_with?("[out]") ? ["-map", "[out]"] : []
   # with several threads these two read rows of another width than the frame's, if the filter makes a new frame (6.1.1)

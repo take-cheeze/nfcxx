@@ -1,5 +1,5 @@
 # frozen_string_literal: true
-# What the measuring filters print (the Report classes of scripts/vision_ffmpeg_measure.py). Who runs a model hands the values
+# What the measuring filters print (the Report classes). Who runs a model hands the values
 # of its states, after each frame, to Reports#frame: each a binary String, the image's bytes row after row.
 require "json"
 require_relative "ints"

@@ -1,5 +1,5 @@
 # frozen_string_literal: true
-# What the filters so far make of a frame: Frame, Window and the pixel formats of scripts/vision_ffmpeg.py in Ruby.
+# What the filters so far make of a frame: Frame, Window and the pixel formats.
 require "set"
 require_relative "nodes"
 require_relative "text"
@@ -28,10 +28,10 @@ module UopGen
       ALIAS = { "gray8" => "gray", "gray16" => "gray16le" }.freeze
       NUMBER = "n" # the model's input that has the number of a frame
       STATE = "s" # s0, s1, ...: inputs that have what a run on the frame before made as s0_new, ...
-      # what probe() says of the source of 6.1.1: [border, rdiv read, ...]. probe() itself is not ported
+      # what probe() says of the source of 6.1.1: [border, rdiv read, ...] (probe.rb asks a binary)
       STOCK = ["ffmpeg", false, false, false, false, false].freeze
 
-      # Of which frames of the video the results are, for an input of n frames that are numbered from 0 (see vision_ffmpeg.Window)
+      # Of which frames of the video the results are, for an input of n frames that are numbered from 0 (see Window)
       Window = Struct.new(:first, :step, :after, :late, :full, :least, :end_, keyword_init: true) do
         def initialize(first: 0, step: 1, after: 0, late: 0, full: false, least: 1, end_: 1) = super
       end
@@ -127,7 +127,7 @@ module UopGen
           f
         end
 
-        # The frames that come this much later, for a filter over time (see vision_ffmpeg.Frame.times).
+        # The frames that come this much later, for a filter over time (see Frame.times).
         def times(offsets, repeat: true, **more)
           v = window
           raise Error, "behind a filter that goes from frame to frame" unless states.empty?
@@ -145,7 +145,7 @@ module UopGen
         end
 
         # The video that the filters behind see is this one with its frames taken out, again or in another order.
-        # keeping: the names of the filters that keep frames by what is in them (vision_filters_content.NAMES)
+        # keeping: the names of the filters that keep frames by what is in them (Chosen::NAMES)
         def reorder(*op, keeping: %w[mpdecimate decimate thumbnail])
           raise Error, "behind another filter over time" if timed || several
           raise Error, "behind a filter that goes from frame to frame" unless states.empty?

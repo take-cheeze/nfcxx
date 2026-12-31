@@ -1,6 +1,6 @@
 # frozen_string_literal: true
-# Filters that work on a picture's spectrum: the operators of scripts/vision_filters_freq.py and their options from
-# scripts/vision_ffmpeg_freq.py. The Fourier transforms are radix-2 in float32 operators, a result is within 1 of ffmpeg's.
+# Filters that work on a picture's spectrum: their operators and options. The Fourier transforms are radix-2 in float32
+# operators, a result is within 1 of ffmpeg's.
 require_relative "options"
 
 module UopGen

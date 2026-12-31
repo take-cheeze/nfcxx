@@ -1,5 +1,5 @@
 # frozen_string_literal: true
-# scripts/vision_run.py in Ruby: runs an ffmpeg command with its filters as a compiled ONNX model; ffmpeg decodes and encodes,
+# Runs an ffmpeg command with its filters as a compiled ONNX model; ffmpeg decodes and encodes,
 # the model is in the middle. docs/notes/uop-vision-ruby.md
 #
 #     run.rb [--ffmpeg FFMPEG] [--threads N] [--save MODEL.onnx] [--dry-run] [-v] 'ffmpeg -i in.mp4 -vf unsharp out.mp4'
@@ -663,6 +663,6 @@ if $PROGRAM_NAME == __FILE__
     job.said.each { |line| $stderr.puts line }
     $stderr.puts format("%d frames in %.2f s (%.1f per second), %.2f s of all threads in the model", frames, seconds, frames / seconds, model) if verbose
   rescue UopGen::Vision::Error, Errno::ENOENT => e
-    abort "vision_run: #{e.message}"
+    abort "run.rb: #{e.message}"
   end
 end

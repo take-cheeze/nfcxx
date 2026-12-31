@@ -1,5 +1,5 @@
 # frozen_string_literal: true
-# What the filters of scripts/vision_ffmpeg_filters.py read their options with.
+# What filters read their options with.
 require_relative "../graph"
 
 module UopGen

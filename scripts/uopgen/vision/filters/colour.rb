@@ -1,5 +1,5 @@
 # frozen_string_literal: true
-# Colour filters: their operators on planes (scripts/vision_filters.py) and options (scripts/vision_ffmpeg_filters.py).
+# Colour filters: their operators on planes and their options.
 # A float32 of one operation on float32s is Vision.f32 of the double's result.
 require_relative "options"
 

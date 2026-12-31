@@ -1,5 +1,5 @@
 # frozen_string_literal: true
-# The filters that scripts/vision_ffmpeg.py has itself: tables, flips, crop, convolution.
+# The plainest filters: tables, flips, crop, convolution.
 require_relative "../graph"
 
 module UopGen

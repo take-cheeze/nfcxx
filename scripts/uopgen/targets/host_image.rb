@@ -1,5 +1,5 @@
 # frozen_string_literal: true
-# uint8 image graphs (what scripts/vision_onnx.py lowers filters to) as one C program for the host. docs/notes/uop-host-image.md
+# uint8 image graphs (what scripts/uopgen/vision lowers filters to) as one C program for the host. docs/notes/uop-host-image.md
 #
 # The ONNX nodes become expressions over loads of a plane, with the row and the column of each load as a function of the pixel's:
 #
@@ -13,7 +13,7 @@
 #   - rows that are made one above the other and read in turns (two fields) are made in the order in which they are read.
 #
 # Almost everything is integers, so the program's result is the model's, not an approximation. Floats are float32 or double with
-# one rounding for each operation, as in ONNX: the C compiler must not contract them (scripts/vision_host.py has the flags).
+# one rounding for each operation, as in ONNX: the C compiler must not contract them (scripts/uopgen/vision/host.rb has the flags).
 # What is not known here is refused.
 require_relative "onnx_graph"
 
@@ -933,7 +933,7 @@ module UopGen
         Value.new(v.shape, whole(sums))
       end
 
-      # The one ONNX Scan that there is (vision_ints.recur): along the rows (axis 3) or down the columns (2), r = x at the first
+      # The one ONNX Scan that there is (Ints.recur): along the rows (axis 3) or down the columns (2), r = x at the first
       # place, then r = x + table[(r before - x + 65536) / 16], x and r in 0 to 65535. The state is -1 before the first place
       def on_Scan(n)
         ops = n["body"].nodes.map(&:op_type)
@@ -974,7 +974,7 @@ module UopGen
         s
       end
 
-      # vision_ints.lrec: from a state of 0, r = u + a * r along the rows (axis 3) or down the columns (2), either way
+      # Ints.lrec: from a state of 0, r = u + a * r along the rows (axis 3) or down the columns (2), either way
       def float_recursion(n)
         body = n["body"]
         axis = n["scan_input_axes"]&.first
@@ -1000,7 +1000,7 @@ module UopGen
         [nil, Value.new([1, 1, h, w], whole(made))]
       end
 
-      # vision_ints.dblur_rows: a Scan over the rows whose state is the row before, with a Scan along each row
+      # Ints.dblur_rows: a Scan over the rows whose state is the row before, with a Scan along each row
       def rows_recursion(n)
         body = n["body"]
         p, s = body.inputs.map(&:name)
@@ -1088,7 +1088,7 @@ module UopGen
       def on_Equal(n) = two(n, :eq)
       def on_Where(n) = two(n, :sel)
 
-      # On int32, as scripts/vision_cv.py writes them: the values' types are not kept here, only their ranges
+      # On int32, as scripts/uopgen/vision/cv.rb writes them: the values' types are not kept here, only their ranges
       def on_Add(n) = int32(two(n, :add))
       def on_Sub(n) = int32(two(n, :sub))
       def on_Mul(n) = int32(two(n, :mul))

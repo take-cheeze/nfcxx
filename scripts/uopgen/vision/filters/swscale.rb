@@ -1,5 +1,5 @@
 # frozen_string_literal: true
-# libswscale 6.1 as it runs on x86-64 with AVX2, in exact integers: scripts/vision_swscale.py in Ruby, name for name.
+# libswscale 6.1 as it runs on x86-64 with AVX2, in exact integers.
 require "set"
 
 module UopGen

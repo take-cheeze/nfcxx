@@ -1,5 +1,5 @@
 # frozen_string_literal: true
-# `scale`, `scale2ref` and a `format` that converts: Frame.scale, Frame._alpha, _scale and _wanted of scripts/vision_ffmpeg.py.
+# `scale`, `scale2ref` and a `format` that converts: Frame#scale and what goes with it.
 require "set"
 
 module UopGen
@@ -10,7 +10,7 @@ module UopGen
       RANGES = %w[auto unknown 0].to_h { |k| [k, nil] }.merge(%w[full jpeg pc 2].to_h { |k| [k, 1] },
                                                               %w[limited mpeg tv 1].to_h { |k| [k, 0] }).freeze
 
-      # A plane of a fourth component that says nothing is opaque (also in vision_filters_key)
+      # A plane of a fourth component that says nothing is opaque (also in keyed_ops.rb)
       Nodes.written("opaque") { |g, planes, _a| [g.flat(planes[0].h, planes[0].w, 255)] }
 
       class Frame

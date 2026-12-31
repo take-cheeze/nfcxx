@@ -1,6 +1,6 @@
 # frozen_string_literal: true
-# Filters that read a pixel at a place they compute, and others with more than 32 bits: the operators of
-# scripts/vision_filters_warp.py (not chromakey, haldclut and colorspace) in Ruby, making the same nodes in the same order.
+# Filters that read a pixel at a place they compute, and others with more than 32 bits: their operators (chromakey,
+# haldclut and colorspace are elsewhere).
 require "fiddle"
 require_relative "options"
 
@@ -11,7 +11,7 @@ module UopGen
 
       def f32(x) = Vision.f32(x)
 
-      # sinf and cosf of the C library, as vision_filters_key.libm has them.
+      # sinf and cosf of the C library, as keyed_ops.rb's libm has them.
       def libm_f(name)
         (@libm_f ||= {})[name] ||= begin
           @libm ||= Fiddle.dlopen("libm.so.6")

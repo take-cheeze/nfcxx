@@ -1,9 +1,9 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 # Ffmpeg commands with files, run by scripts/uopgen/vision/run.rb and by ffmpeg alone: the output files must say the same.
-# The port of video.py to the Ruby runner, with the checks of ruby_run.py that need no Python front end: the runner's command
-# line, the models of define.rb and cli.rb, and cv.rb against OpenCV. ONNX Runtime and OpenCV are reached through peer.rb.
-# FFMPEG=PATH as for video.py; VISION_ONNX=PATH for the compiler.
+# Also the runner's own refusals and command line, the models of define.rb and cli.rb, and cv.rb against OpenCV. ONNX Runtime
+# and OpenCV are reached through peer.rb.
+# FFMPEG=PATH is the ffmpeg to compare with; VISION_ONNX=PATH for the compiler.
 require "open3"
 require "tmpdir"
 require "etc"
@@ -98,13 +98,13 @@ COMMANDS = [
     "-i sd.mkv -vf format=gbrp,thistogram=w=12:slide=frame:d=parade,hflip -c:v ffv1 OUT.mkv",
     # between the frames, and fields of the frames around
     "-i sd.mkv -vf minterpolate=fps=40:mi_mode=blend:scd_threshold=2 -c:v ffv1 OUT.mkv", "-i hd.mp4 -vf minterpolate=fps=60000/1001:mi_mode=dup -c:v ffv1 -an OUT.mkv",
-    # a source (vision_ffmpeg_sources) and the video
+    # a source (vision/filters/sources.rb) and the video
     "-i sd.mkv -filter_complex color=c=red@0.4:s=60x40,format=yuva420p[c];[0:v][c]overlay=8:8:shortest=1 -c:v ffv1 OUT.mkv",
     "-i sd.mkv -filter_complex smptebars=s=176x144,format=yuv420p[c];[c][0:v]hstack=shortest=1 -c:v ffv1 OUT.mkv",
     "-i sd.mkv -filter_complex smptehdbars=s=200x160,format=yuv420p[c];[c][0:v]overlay=12:8:shortest=1 -c:v ffv1 OUT.mkv",
     "-i sd.mkv -filter_complex color=gray:s=176x144,format=yuv420p[c];[c]fade=out:0:9[f];[0:v][f]overlay=shortest=1 -c:v ffv1 OUT.mkv",
     "-i rgb.mkv -filter_complex haldclutsrc=4:r=10,format=gbrp[h];[0:v]format=gbrp[v];[v][h]haldclut=shortest=1 -c:v ffv1 OUT.mkv",
-    # a source that moves (vision_ffmpeg_moving) and the video: each frame goes with the source's frame of its number
+    # a source that moves (vision/filters/moving.rb) and the video: each frame goes with the source's frame of its number
     "-i sd.mkv -filter_complex testsrc2=s=88x72:alpha=160,format=yuva420p[c];[0:v][c]overlay=8:8:shortest=1 -c:v ffv1 OUT.mkv",
     "-i sd.mkv -filter_complex testsrc=s=176x144:n=2,format=yuv420p[c];[c][0:v]hstack=shortest=1 -c:v ffv1 OUT.mkv",
     "-i sd.mkv -filter_complex cellauto=s=176x144:seed=4,format=gray,format=yuv420p[c];[0:v][c]blend=all_mode=screen:shortest=1 -c:v ffv1 OUT.mkv",
@@ -113,7 +113,7 @@ COMMANDS = [
     "-i sd.mkv -filter_complex sierpinski=s=176x144:seed=2:type=triangle,format=rgb24,format=yuv420p[c];[0:v][c]blend=all_mode=difference:shortest=1 -c:v ffv1 OUT.mkv",
     "-i sd.mkv -vf fieldhint=hint=#{HINTS}:mode=pattern -c:v ffv1 OUT.mkv", "-i tele.mkv -vf fieldmatch=order=tff:combmatch=none,realtime=speed=50,cue -c:v ffv1 OUT.mkv",
 ]
-# filters that measure: the lines that ffmpeg prints of them, by each filter, must be those that vision_run.py prints
+# filters that measure: the lines that ffmpeg prints of them, by each filter, must be those that run.rb prints
 MEASURED = "psnr identity msad ssim blackdetect bbox cropdetect scdet freezedetect vmafmotion corr idet siti blurdetect blockdetect blackframe vif".split()
 # ffmpeg first makes a graph once without frames, and these filters say so when they are freed
 EMPTY = Regexp.union(/\[(?:Parsed_)?idet\S* @ [^\]]*\] [^\n]*(?:Neither: +0 Top: +0 Bottom: +0|TFF: +0 BFF: +0 Progressive: +0 Undetermined: +0)\n/,
@@ -231,7 +231,7 @@ def refused(args)
   "is accepted"
 rescue V::Error
   _, err, status = ruby("run.rb", "--", FFMPEG, *args)
-  !status.success? && err.start_with?("vision_run:") ? "" : "run.rb accepts it #{said_of(err)}"
+  !status.success? && err.start_with?("run.rb:") ? "" : "run.rb accepts it #{said_of(err)}"
 end
 
 # --- the models of define.rb and cli.rb, run in ONNX Runtime

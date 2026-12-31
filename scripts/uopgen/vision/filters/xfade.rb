@@ -1,5 +1,5 @@
 # frozen_string_literal: true
-# `xfade` (scripts/vision_filters_xfade.py and _xfade of scripts/vision_ffmpeg_time.py): what vf_xfade.c computes for 8 bits,
+# `xfade`: what vf_xfade.c computes for 8 bits,
 # in float32 and in the order of its operations. The inputs are the planes of a frame of the first video, those of one of the
 # second, and the number of the frame.
 require "fiddle"

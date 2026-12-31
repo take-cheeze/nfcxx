@@ -1,6 +1,6 @@
 # frozen_string_literal: true
-# ffmpeg's filters that count the pixels of each value: histeq, midequalizer, histogram, waveform, vectorscope and thistogram
-# (scripts/vision_filters_counts.py and vision_ffmpeg_counts.py). The counts are Ints#counts.
+# ffmpeg's filters that count the pixels of each value: histeq, midequalizer, histogram, waveform, vectorscope and
+# thistogram. The counts are Ints#counts.
 require_relative "options"
 
 module UopGen

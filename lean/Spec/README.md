@@ -74,7 +74,7 @@ The first run left three of the six text-layer mutants uncaught, and showed that
 - `Gemm`'s `transB` read from `transA`, and `keepdims` defaulting to 0: no case of `tests/lean-pathb/autograd/cases`
   gave an ONNX node an attribute at all. Two cases do now (`onnx_gemm_transb`, `onnx_reducemean_keepdims_default`).
 - `hflip` read as `vflip`: the one case with `hflip` ran `hflip, vflip, hflip`, which is `vflip` either way.
-  `tests/lean-pathb/vision/cases.txt` has each alone now. (The comparison with ffmpeg in `check.py` was not run here.)
+  `tests/lean-pathb/vision/cases.txt` has each alone now. (The comparison with ffmpeg in `check.rb` was not run here.)
 - The arith and vision suites compared nfcxx's build with Lean's build of the same sources, so a wrong text layer
   changed both alike. Both now also compare Lean's build with answers written down (`cases.want`).
 

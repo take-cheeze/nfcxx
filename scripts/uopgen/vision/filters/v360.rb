@@ -1,5 +1,5 @@
 # frozen_string_literal: true
-# ffmpeg's v360: scripts/vision_filters_360.py and _v360 of vision_ffmpeg_denoise.py in Ruby. Which pixels each pixel of the result is
+# ffmpeg's v360. Which pixels each pixel of the result is
 # made of depends on the options and the sizes alone: it is worked out here, a pixel at a time, in float32 and with the C library's
 # functions, and the model has a place and two fractions for each pixel.
 require "fiddle"

@@ -1,6 +1,6 @@
 # frozen_string_literal: true
-# Operators over time: those of scripts/vision_filters_time.py (and `field` of vision_filters.py) that filters/time.rb needs.
-# Their inputs are the same plane of frames that come one after the other.
+# Operators over time, those that filters/time.rb needs (`field` too). Their inputs are the same plane of frames that come
+# one after the other.
 require "fiddle"
 require_relative "options"
 

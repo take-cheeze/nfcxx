@@ -1,5 +1,5 @@
 # frozen_string_literal: true
-# Filters that come to a table for each plane (scripts/vision_ffmpeg_filters.py).
+# Filters that come to a table for each plane.
 require_relative "options"
 
 module UopGen

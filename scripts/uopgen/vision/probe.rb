@@ -1,5 +1,5 @@
 # frozen_string_literal: true
-# probe of scripts/vision_ffmpeg.py: what builds of one ffmpeg version differ in (see FFmpeg::STOCK).
+# probe: what builds of one ffmpeg version differ in (see FFmpeg::STOCK).
 require "open3"
 require_relative "frame"
 

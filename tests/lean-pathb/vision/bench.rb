@@ -86,7 +86,7 @@ module Bench
 
   def columns(c, o) = format("%8.3f  %8.3f %7.3f %9.1fx", c[0], c[1], c[2], o / c[0])
 
-  # --- front.py's functions that are timed
+  # --- front.rb's functions that are timed
 
   def ones(cv, n)
     cv.equal?(CV) ? Array.new(n) { [1] * n } : Arr.new("uint8", [n, n], "\x01".b * (n * n))
@@ -165,7 +165,7 @@ module Bench
       end
 
       y = Arr.new("uint8", [H, W], (0...H).map { |r| row = x.bytes.byteslice(r * W, W); row.byteslice(-3, 3) + row.byteslice(0, W - 3) }.join)
-      printf("\n%-52s %8s %8s %8s     code  1 thread    AVX2  ONNX/code\n", "OpenCV function (front.py), traced", "", "OpenCV", "ONNX")
+      printf("\n%-52s %8s %8s %8s     code  1 thread    AVX2  ONNX/code\n", "OpenCV function (front.rb), traced", "", "OpenCV", "ONNX")
       FUNCTIONS.each do |name, f|
         images = name == "motion" ? [x, y] : [x]
         bytes = CV.trace(f.curry[CV], *images.map(&:shape))

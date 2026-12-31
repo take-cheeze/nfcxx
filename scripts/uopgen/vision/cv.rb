@@ -1,5 +1,5 @@
 # frozen_string_literal: true
-# scripts/vision_cv.py in Ruby: OpenCV's functions, on images that write down what is done with them as an ONNX model.
+# OpenCV's functions, on images that write down what is done with them as an ONNX model.
 #
 #     require "uopgen/vision/cv"
 #     CV = UopGen::Vision::OpenCV

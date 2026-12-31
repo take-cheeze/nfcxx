@@ -1,5 +1,5 @@
 # frozen_string_literal: true
-# setsar, setdar, setfield, setrange, setparams: what is said of the frames (scripts/vision_ffmpeg_filters.py).
+# setsar, setdar, setfield, setrange, setparams: what is said of the frames.
 require_relative "options"
 
 module UopGen

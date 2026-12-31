@@ -1,7 +1,6 @@
 # frozen_string_literal: true
-# Filters that take noise away: the operators of scripts/vision_filters_denoise.py and their options from
-# scripts/vision_ffmpeg_denoise.py. smartblur and sab are not here (they blur with swscale), and v360 goes with the warps.
-# Arithmetic on numpy.float32 is Vision.f32 of each step.
+# Filters that take noise away: their operators and options. smartblur and sab are not here (they blur with swscale, see
+# last.rb), and v360 goes with the warps (v360.rb). Arithmetic in float32 is Vision.f32 of each step.
 require_relative "options"
 
 module UopGen

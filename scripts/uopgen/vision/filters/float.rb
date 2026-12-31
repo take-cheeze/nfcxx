@@ -1,6 +1,6 @@
 # frozen_string_literal: true
-# The filters of ffmpeg 6.1.1 on float planar RGB (gbrpf32le) frames, as standard ONNX operators: scripts/vision_ffmpeg_float.py
-# in Ruby. scripts/uopgen/targets/host_float.rb makes C of them.
+# The filters of ffmpeg 6.1.1 on float planar RGB (gbrpf32le) frames, as standard ONNX operators.
+# scripts/uopgen/targets/host_float.rb makes C of them.
 require "fiddle"
 
 module UopGen

@@ -1,6 +1,6 @@
 # frozen_string_literal: true
-# Filters of several inputs: xstack, overlay, blend, lut2, the masked ones, xmedian, mix, limitdiff, framepack, premultiply
-# (scripts/vision_filters.py and the options of scripts/vision_ffmpeg_filters.py).
+# Filters of several inputs: xstack, overlay, blend, lut2, the masked ones, xmedian, mix, limitdiff, framepack,
+# premultiply.
 require_relative "options"
 require_relative "places"
 

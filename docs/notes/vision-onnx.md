@@ -4,11 +4,11 @@
 bit, and proves it. The definitions that are proved are the ones that run, as in `lean/Autograd` and `lean/Arith`.
 
     cd lean && lake build Vision vision_onnx
-    scripts/vision_onnx.py -o out.onnx "1080 1920" hflip "cv.gaussian 5" negate
+    ruby scripts/uopgen/vision/define.rb -o out.onnx "1080 1920" hflip "cv.gaussian 5" negate
     tests/lean-pathb/vision/run.sh       # proofs, nfcxx's build against Lean's, and every pixel against the real programs
-    tests/lean-pathb/vision/bench.py     # the table below
+    ruby tests/lean-pathb/vision/bench.rb   # the table below
 
-The filters are listed in `lean/Vision/Text.lean`. Colours and sizes are not among them: they are written in Python and tested, not
+The filters are listed in `lean/Vision/Text.lean`. Colours and sizes are not among them: they are written in Ruby (`scripts/uopgen/vision`) and tested, not
 proved ("Colours and sizes" below).
 
 ## What is proved, and what is not
@@ -21,14 +21,14 @@ proved ("Colours and sizes" below).
   holds for both ways runtimes rescale in `QLinearConv`, the exact quotient and the product with the float reciprocal.
   `compile` answers nothing for a kernel for which it finds no exact form.
 
-Not proved: that the two specifications read their sources right, the text layer and the Python that writes the protobuf.
-`check.py` is for those: 498 comparisons with ffmpeg 6.1.1 and OpenCV 5.1.0 through ONNX Runtime, equal in every pixel.
+Not proved: that the two specifications read their sources right, the text layer and the Ruby that writes the protobuf.
+`check.rb` is for those: 498 comparisons with ffmpeg 6.1.1 and OpenCV 5.1.0 through ONNX Runtime, equal in every pixel.
 
 What the comparison found that reading the source did not:
 
 - `convolution` in ffmpeg 6.1.1 mirrors the left and top edges without the edge pixel and the right and bottom ones with it
   (`2 * w - 1 - x`). ONNX's `Pad(reflect)` and OpenCV's default do not. There are builds of the "same" version that mirror
-  all four alike, so the border is an argument of `ff.convolution`, and `check.py` asks the binary which it has.
+  all four alike, so the border is an argument of `ff.convolution`, and `check.rb` asks the binary which it has.
 - 6.1.1 ignores `rdiv`: `vf_convolution.c` resets it when it reads the matrix. The caller passes the one in effect.
 
 ## The encodings
@@ -72,11 +72,11 @@ filters can run on a GPU or an NPU, in one graph with a network behind them; tha
 
 ## Custom operators
 
-A filter can also stay one node, of the domain `nfcxx.opencv` or `nfcxx.ffmpeg` (`scripts/vision_onnx.py --ops` lists them):
+A filter can also stay one node, of the domain `nfcxx.opencv` or `nfcxx.ffmpeg` (`scripts/uopgen/vision/define.rb --ops` lists them):
 
-    scripts/vision_onnx.py --custom -o m.onnx "1080 1920" hflip "cv.gaussian 5"    # a node for each filter
-    scripts/vision_onnx.py --define in.onnx -o m.onnx                              # any model with such nodes
-    scripts/vision_onnx.py --lower in.onnx -o m.onnx                               # to standard operators, fused
+    ruby scripts/uopgen/vision/define.rb --custom -o m.onnx "1080 1920" hflip "cv.gaussian 5"    # a node for each filter
+    ruby scripts/uopgen/vision/define.rb --define in.onnx -o m.onnx                              # any model with such nodes
+    ruby scripts/uopgen/vision/define.rb --lower in.onnx -o m.onnx                               # to standard operators, fused
 
 Each node has its definition in the model: a function whose body is what the proved compiler answers for that filter alone.
 A runtime that inlines functions needs nothing else. The body depends on the image's size, so there is one overload for
@@ -84,7 +84,7 @@ each operator, attributes and size (IR version 10), and the size must be fixed i
 the functions one after the other compute the filters; by `compile_correct` the fused graph then computes the same.
 
 `tools/vision-ops` has kernels for ONNX Runtime, by OpenCV, for all but `nfcxx.ffmpeg::convolution`. ONNX Runtime takes the
-kernel where there is one and the definition elsewhere. The kernels are not proved; `custom.py` compares them with the
+kernel where there is one and the definition elsewhere. The kernels are not proved; `custom.rb` compares them with the
 definitions. The library is linked with `nodelete`: ONNX Runtime unloads it with the last session, while OpenCV's threads
 still run, and the process crashed.
 
@@ -106,10 +106,10 @@ it is indexing. Nodes inside the body of an `If` or a `Loop` are refused.
 
 ## From an ffmpeg command
 
-    scripts/vision_ffmpeg.py -o m.onnx --size 1920x1080 'ffmpeg -i in.mp4 -vf "format=gray,lut=val*0.8,dilation" out.mp4'
+    scripts/uopgen/vision/cli.rb -o m.onnx --size 1920x1080 'ffmpeg -i in.mp4 -vf "format=gray,lut=val*0.8,dilation" out.mp4'
 
-reads a command (`vision_ffmpeg.to_model` from Python): options, filter graph with its quoting, and expressions, the
-last after `eval.c` and the filters after their sources; `front.py` and `frames.py` run the same commands with ffmpeg. The model takes the frames as they
+reads a command (`UopGen::Vision::FFmpeg.to_model` from Ruby): options, filter graph with its quoting, and expressions, the
+last after `eval.c` and the filters after their sources; `front.rb` and `frames.rb` run the same commands with ffmpeg. The model takes the frames as they
 are decoded, a plane an input: gray, planar YUV and planar RGB, 8 bits; rgb24 and bgr24 frames are one input `[1, H, W, 3]`, and rgba, bgra, argb, abgr and bgr0 frames one of `[1, H, W, 4]`.
 Frames with alpha (also gbrap and yuva420p, yuva422p, yuva444p) are converted where ffmpeg does the same as without alpha: not scaled, and not between RGB and YUV that both have alpha. Filters:
 those of the table below, and the output's `-s`, `-pix_fmt` and `-sws_flags`. What would change pixels and is not known is refused by name, options too: `enable`, a crop that moves, a
@@ -152,19 +152,19 @@ not see a file's metadata: a rotation, or a mark that the frames have the full r
 | frames kept by what is in them | `mpdecimate decimate thumbnail` |
 | measured and printed, the picture going through (below) | `psnr identity msad ssim blackdetect bbox cropdetect scdet freezedetect vmafmotion corr idet siti blurdetect blockdetect blackframe vif` |
 | sources inside a graph (below) | `color smptebars smptehdbars pal75bars pal100bars rgbtestsrc yuvtestsrc haldclutsrc colorchart zoneplate` |
-| sources that move, drawn in Python (below) | `testsrc testsrc2 cellauto life sierpinski gradients mptestsrc allrgb allyuv` |
+| sources that move, drawn in Ruby (below) | `testsrc testsrc2 cellauto life sierpinski gradients mptestsrc allrgb allyuv` |
 
 **Sources** are of two kinds. Those whose picture does not change with time are constants of the model
-(`vision_ffmpeg_sources.py`). A graph may consist of sources alone, or put them and one video together. A source never ends, so next
+(`filters/sources.rb` of `scripts/uopgen/vision/`, as are the files named below). A graph may consist of sources alone, or put them and one video together. A source never ends, so next
 to the video each filter that takes both must end with it (`shortest=1`, or a filter that ends with its first input), its rate must
-be the video's (`r=`), `d=` is refused, and `vision_run.py` needs a video to read. Behind a source `format=` must say what it draws
+be the video's (`r=`), `d=` is refused, and `run.rb` needs a video to read. Behind a source `format=` must say what it draws
 in, where it can draw in several formats.
 
-The **sources that move** (`vision_ffmpeg_moving.py`) are not computed by the model. Their frames are drawn in Python after ffmpeg's
-C, to the bit, and are inputs of the model (its property `drawn` says which; `vision_ffmpeg.drawn(model)` draws them);
-`vision_run.py` draws one for each frame of the video. What the graph does to them is the model's work. Result `k` is made of frame
-`k` of the source, so no filter over time and no filter that counts frames may be in such a graph, nor a second video. The drawing is
-NumPy on one thread and can be the slowest step: per 1920x1080 frame about 2 ms for `testsrc`, 20 ms for `testsrc2`, 60 ms for `life`,
+The **sources that move** (`filters/moving.rb`) are not computed by the model. Their frames are drawn in Ruby after ffmpeg's
+C, to the bit, and are inputs of the model (its property `drawn` says which; `UopGen::Vision::FFmpeg.drawn(model)` draws them);
+`run.rb` draws one for each frame of the video. What the graph does to them is the model's work. Result `k` is made of frame
+`k` of the source, so no filter over time and no filter that counts frames may be in such a graph, nor a second video. The drawing is on
+one thread and can be the slowest step: per 1920x1080 frame it took NumPy (in the Python front end that this Ruby replaced) about 2 ms for `testsrc`, 20 ms for `testsrc2`, 60 ms for `life`,
 0.2 s for `gradients`, 0.5 s for `sierpinski`'s carpet, and 0.2 s for `allrgb` (4096x4096). Random seeds and colours must be given
 (`seed=`, `c0=`, ...). `cellauto` and `life` draw one bit a pixel, which `format=gray` behind them makes 0 and 255 of (`life` with
 mold or colours: `format=rgb24`); they take no file.
@@ -173,15 +173,14 @@ Refused: `nullsrc` (memory that was not written), `mandelbrot`, `zoneplate` with
 constant picture over 2^20 pixels (a moving one over 2^24), and patches of `colorchart` that are not square.
 
 That is 248 of the 301 video filters of ffmpeg 6.1.1 that run on the CPU (another 67 need a GPU or a device): 82%, on 18 of its pixel
-formats. Some options are refused by name. All but the first row are written in Python after ffmpeg's C and assembly (`vision_filters.py`,
-`vision_ffmpeg_filters.py`; for warps, `geq` and what else is new with them `vision_filters_warp.py`, `vision_filters_geq.py`, `vision_ffmpeg_warp.py`; for noise, wavelets and `dctdnoiz` `vision_filters_denoise.py`, for `v360` `vision_filters_360.py`, their options in `vision_ffmpeg_denoise.py`; for alpha and the others of that batch `vision_filters_key.py`, `vision_ffmpeg_key.py`; for the rows over time `vision_filters_time.py`, `vision_ffmpeg_time.py`, and `vision_filters_content.py` for the choice of frames), in exact integers, or in float32 or double with the same operations in the same order: tested, not proved. The filters that count pixels are in `vision_filters_counts.py` and `vision_ffmpeg_counts.py`; their
+formats. Some options are refused by name. All but the first row are written in Ruby after ffmpeg's C and assembly (`scripts/uopgen/vision/filters/*.rb`), in exact integers, or in float32 or double with the same operations in the same order: tested, not proved. The filters that count pixels are in `counts.rb`; their
 counts come from `ScatterElements` that adds. Refused: `histeq`'s antibanding (it draws numbers one pixel after the other); `histogram`'s
 logarithmic levels; `waveform`'s other filters than lowpass, its envelope, graticule and tints; `vectorscope`'s mode `color4`, envelope,
 graticule, thresholds, tints and gray frames; `midequalizer` over 2^24 pixels. `pixscope` (the scope, its window of colours and the statistics
 under it, rounded as printf rounds them; refused: frames below 640x480, as ffmpeg refuses them, and a `w` whose cells would start
-left of the frame, where 6.1.1 writes into the row above) and `datascope` (every mode, both formats of numbers, the axes) are in `vision_filters_scope.py`: in `datascope` each number has a fixed
+left of the frame, where 6.1.1 writes into the row above) and `datascope` (every mode, both formats of numbers, the axes) are in `scope.rb`: in `datascope` each number has a fixed
 place, so a byte of the picture is a table of the pixel's value; a picture above 4096 pixels across or down is refused,
-as are axes that do not fit. `front.py`
+as are axes that do not fit. `front.rb`
 compares each with ffmpeg, those of two images on all 65536 pairs of pixels, and random chains of all of them.
 
 `maskfun` and `normalize` need the sum, the least and the largest of a whole plane. The models get them from `Add`, `Min` and `Max` of the
@@ -225,14 +224,14 @@ is the eight reads at computed places for each pixel, not the sums (about 2.5 ms
 work grows with its size: above 121 pixels it is refused, as is `structure=first`.
 
 Frames of float planar RGB (gbrpf32le) are three float32 inputs, and the models of their filters are standard operators of one
-pixel each (`vision_ffmpeg_float.py`), which `uopgen/targets/host_float.rb` makes C of; no product and sum are fused, and NaNs,
+pixel each (`filters/float.rb`), which `uopgen/targets/host_float.rb` makes C of; no product and sum are fused, and NaNs,
 infinities and negative zeros come out as ffmpeg's (where two NaNs meet in one sum or product, which one's sign stays is not
 promised). The frames must be read in this format: ffmpeg converts to and from it through YUV, which is not modelled, so `format`
 and `scale` to or from it are refused, as are all other filters of such frames but `split`. `tonemap=gamma` (the maths library's `pow`),
 `desat` on frames that have a matrix, `pc` of `colorchannelmixer`, `preserve` of `colorlevels` and levels measured from the frame are
 refused; `lut3d` of float frames too (its x86 code fuses products and sums).
 
-`fftdnoiz`, `fftfilt`, `convolve` and `xcorrelate` (`vision_filters_freq.py`) are not to the bit: their Fourier transforms are radix-2
+`fftdnoiz`, `fftfilt`, `convolve` and `xcorrelate` (`freq.rb`) are not to the bit: their Fourier transforms are radix-2
 in float32 operators, where ffmpeg's are av_tx's, whose assembly differs with the CPU. A pixel is within 1 of ffmpeg's, which the
 tests check on noise and on waves to 100x75 (by hand to 1280x720): the value that is rounded or cut off to it differs from
 ffmpeg's by far less than 1. Where many values are next to whole numbers, many pixels differ: `convolve` with an impulse of one
@@ -258,21 +257,20 @@ refused, as are `fieldhint`'s modes `absolute` and `relative` (they end the vide
 `pullup`, whose choice of fields goes from field to field with what it chose before. `realtime` and `cue` only wait. For planes of 4:4:4
 chroma `fieldmatch` compares what 6.1.1 does, whose rows of differences are shorter than the plane and overlap.
 
-The measuring filters leave the picture as it is, and `vision_run.py` prints ffmpeg's lines of them, which `video.py` compares
-(`vision_ffmpeg_measure.py`, and `vision_filters_measure.py` for their part in the model). The model reads the pixels and writes, for each
-frame, sums of each row, column or 4x4 block into images that go from one frame to the next; Python makes the text of them, in the same
+The measuring filters leave the picture as it is, and `run.rb` prints ffmpeg's lines of them, which `video.rb` compares
+(`reports.rb`, and `filters/measure.rb` for their part in the model). The model reads the pixels and writes, for each
+frame, sums of each row, column or 4x4 block into images that go from one frame to the next; `reports.rb` makes the text of them, in the same
 double and float arithmetic. Nothing of it is in the frames or in a metadata file, so `metadata`, `signature` and options such as
 `stats_file` are refused. Also refused: these filters behind one that takes frames out, adds or waits for them, `-t`, `-to` and
 `-frames:v` (ffmpeg may give the filter more frames than the output has), `scdet=sc_pass=1`, `cropdetect=mode=mvedges` (it needs the
 decoder's motion vectors) and, in a graph of several videos, all of them but `psnr identity msad ssim corr vif`. `ssim` of a yuva format is
 refused because ffmpeg leaves the alpha out before the filter.
 
-For `corr` and `vif` the model only hands the planes over, and all their arithmetic is numpy in the report: exact, in the same order
-as the C, but not compiled (`vif` with glibc's `log2f` written out; about 1 s a frame at 1080p). It does the same for `blockdetect`.
-The arithmetic of `idet`, `siti` and `blurdetect` over the pixels is in the model; their reports keep the sums, roots and widths in
-numpy. `vif` takes 8 bits, luma at least 40 each way, and no options.
+For `corr` and `vif` the model only hands the planes over, and all their arithmetic is Ruby in the report: exact, in the same order
+as the C, but not compiled (`vif` with glibc's `log2f` written out). It does the same for `blockdetect`.
+The arithmetic of `idet`, `siti` and `blurdetect` over the pixels is in the model; their reports keep the sums, roots and widths. `vif` takes 8 bits, luma at least 40 each way, and no options.
 `blackframe` also prints each picture's type, which only the decoder
-knows: `vision_run.py` decodes the video once more, with `showinfo`, to read it. `idet` marks the frames' field order, so filters behind
+knows: `run.rb` decodes the video once more, with `showinfo`, to read it. `idet` marks the frames' field order, so filters behind
 it that need one are refused, and `analyze_interlaced_flag` is refused. `blurdetect` takes `planes=1` only; `siti` prints nothing
 without `print_summary`.
 
@@ -307,7 +305,7 @@ generator knows: `Ints.lrec`, `r = u + a * r` along the rows or down the columns
 rows divided among the threads, or the columns); and `Ints.dblur_rows`, a `Scan` over the rows whose body is a `Scan` along a row,
 on one thread, as every pixel needs the one before it. In ONNX Runtime the latter is slow (a step of its own for every pixel).
 `bilateral` is refused with `sigmaR=0`, where the C code's table begins with a NaN.
-`deblock` (`vision_filters_spatial.py`) goes through the frame block by block, and ffmpeg's filter of the edges between columns stops
+`deblock` (`spatial.rb`) goes through the frame block by block, and ffmpeg's filter of the edges between columns stops
 at a block's first row of pixels whose steps are too large. What a row of blocks does to the one below is a function of one number of
 0 to 3 for each edge, so the model makes that function for all rows of blocks at once and composes them in pairs; no `Scan` is needed.
 Refused: `block` below 6 (`filter=weak`: 4), where one edge's pixels are the next one's too, and a plane whose last edge is within 2
@@ -375,7 +373,7 @@ On four threads `owdenoise` and `nlmeans` gain only a factor of two; why has not
 
 ### Pictures of a sphere
 
-For `v360` nothing about the place of a pixel depends on the picture, so `vision_filters_360.py` works it all out while the model is made: from the pixel of the result to a
+For `v360` nothing about the place of a pixel depends on the picture, so `v360.rb` works it all out while the model is made: from the pixel of the result to a
 direction, turned, and to a place in the input, in float32 and with the C library's functions, in the order of `vf_v360.c`. The model has a plane of places and two planes of
 fractions; the weights of the kernel are computed from the fractions as the picture is made. Where the 4 x 4 pixels are no block of the picture (at its edges, over a pole, from one face of a cube to the next), they
 are put together as blocks below the picture, so that all pixels are read alike. The model is large (25 MB for a 1080p gray frame to a flat view).
@@ -385,7 +383,7 @@ as are `alpha_mask` and `out_stereo`: 6.1.1 never writes the second picture of a
 
 ### An expression for each pixel
 
-`geq` is a small compiler (`vision_filters_geq.py`). What the expression makes of the place alone (`hypot(X-W/2,Y-H/2)`) is worked out while the model is
+`geq` is a small compiler (`geq.rb`). What the expression makes of the place alone (`hypot(X-W/2,Y-H/2)`) is worked out while the model is
 made, with the C library's own functions, and is a plane of numbers in the model; what it makes of one pixel is a table of 256; the rest is arithmetic
 on doubles, which rounds as in C. So a function that does not (`sin`, `pow`) may have the place or one pixel in it, and not both, or two pixels: that is
 refused, as are a division by what may be 0, sums over the frame, `st`, `random`, `T` and `N`. Pixels are read at places that are known, or computed from pixels.
@@ -397,7 +395,7 @@ lost; and `p(X,Y)` in the last column or row is the pixel before it. A build wit
 A model stays a function, without memory: what such a filter makes of frame *t* is made of the frames around it, and these are inputs,
 `x0@-1` for the first plane of the frame before. Everything in front of the filter is in the model once for each of them. A filter that
 makes several frames of one group (`yadif=1`, `telecine`) has outputs `y0`, `y0@1`. The property `window` says how a video of *n* frames is
-run, and `vision_ffmpeg.groups(model, n)` is that as code, for each run the numbers of its input frames and how many results there are:
+run, and `UopGen::Vision::FFmpeg.groups(model, n)` is that as code, for each run the numbers of its input frames and how many results there are:
 
     yadif=1          frames=-1,0,1 first=0 step=1 after=0,0 ... end=1      the first and the last frame are their own neighbours
     tmedian          frames=0,1,2 ...  after=2                             two results less than frames
@@ -408,7 +406,7 @@ run, and `vision_ffmpeg.groups(model, n)` is that as code, for each run the numb
 `yadif`) does not, because it would repeat what the other makes. `tile` with frames left over, `atadenoise` on fewer frames than it needs (6.1.1 hangs)
 and deinterlacers that ask each frame for its field order are refused; `setfield`, `setparams` or `parity=` answer that.
 
-`frames.py` compares every frame with ffmpeg, on videos of 1 to 12 frames. Milliseconds for a 1080p yuv420p frame, one run on a shared machine,
+`frames.rb` compares every frame with ffmpeg, on videos of 1 to 12 frames. Milliseconds for a 1080p yuv420p frame, one run on a shared machine,
 stock 6.1.1 less the time of `null`. `yadif`, `bwdif` and `w3fdif` have hand-written vector code there; `bwdif` is a tie, whose numbers
 move by a third from run to run:
 
@@ -428,21 +426,21 @@ move by a third from run to run:
 | `super2xsai`, rgb24 (one frame) | 12.3 | 2.7 | 16.9 | 5.1 |
 
 A filter that goes by the number of its frame (`fade`) gets it as a further input of four bytes, one for each frame that it
-is made of, so the model stays one function of its inputs. `fade` by time, and `fps`, also need the times of the frames: `vision_run.py`
+is made of, so the model stays one function of its inputs. `fade` by time, and `fps`, also need the times of the frames: `run.rb`
 says them, and without them they are refused. `fps` and `setpts` only say which frames there are and when, so they are no part of the
 model. `fps` is refused behind a filter over time or one that takes frames out, and nothing takes frames out behind it or behind `fade`.
 `setpts=N/FRAME_RATE/TB` is refused where ffmpeg's `double` cuts a frame's time short by half a frame or more, which it does for raw frames.
 
 `lagfun` keeps a float32 for each pixel from one frame to the next. Its model takes that as further inputs `s0`, `s1`, ... (zeros at
-the start) and answers their next values as `s0_new`, ... (`state=n` in the property `window`); `vision_run.py` feeds them back and
+the start) and answers their next values as `s0_new`, ... (`state=n` in the property `window`); `run.rb` feeds them back and
 filters such frames one at a time, the rows of each on several threads. The float32 is always a byte that was multiplied by `decay`
 some number of times, so the state is that byte and that number, and the model is exact integers and two tables. A decay that needs
 more than 4096 ages (above about 0.998 and below 1) is refused. Nothing that looks at several frames or takes frames out goes behind it.
 
 `freezeframes` of one video (`split`) is only another order of its frames; of two it is one of the graphs below. `mpdecimate`, `decimate` and `thumbnail`
-choose frames by their pictures, which is not part of the model: `vision_filters_content.py` does their arithmetic (block sums in
+choose frames by their pictures, which is not part of the model: module `Chosen` (`view.rb`) does their arithmetic (block sums in
 integers, histograms and their squared errors in double) and `groups(model, n, frames)` asks for the frames it looks at. So each must
-come first: filters that change the pictures go behind it. Behind `mpdecimate` and `thumbnail` the times have gaps, so `vision_run.py`
+come first: filters that change the pictures go behind it. Behind `mpdecimate` and `thumbnail` the times have gaps, so `run.rb`
 wants `setpts=N/FRAME_RATE/TB` there, except for `thumbnail` with `-frames:v 1` to a picture file. `decimate` changes the rate; its
 `ppsrc` and `mixed` are refused.
 
@@ -450,19 +448,19 @@ wants `setpts=N/FRAME_RATE/TB` there, except for `thumbnail` with `-frames:v 1` 
 
 An ONNX model has no files, no streams and no memory from frame to frame, so the codecs stay in ffmpeg and the model is between two of them:
 
-    scripts/vision_run.py -v 'ffmpeg -i in.mp4 -vf "unsharp,scale=1280:720" -c:v libx264 -crf 20 out.mp4'
+    ruby scripts/uopgen/vision/run.rb -v 'ffmpeg -i in.mp4 -vf "unsharp,scale=1280:720" -c:v libx264 -crf 20 out.mp4'
 
     ffmpeg -i in.mp4 | raw frames | the compiled model, a frame for each thread | raw frames | ffmpeg -i pipe: -i in.mp4 ... out.mp4
 
-The file is the one that the command itself makes: pixels, times, sound, title, aspect, range and matrix (`video.py` compares them; for the
+The file is the one that the command itself makes: pixels, times, sound, title, aspect, range and matrix (`video.rb` compares them; for the
 timings below the bytes are the same too). Two runs on one frame tell the formats and marks that the decoder gives and the encoder takes.
 Filters over time work too, with the output's frame rate and first time as ffmpeg has them. Refused: `-ss`, `-r`, `-map`, `untile`, `select` or `mpdecimate` without `setpts=N/FRAME_RATE/TB` behind it, `interleave`
 (ffmpeg gives each part the duration of the whole), results that are marked as interlaced only now and then (`telecine`), frames that are not at equal times, and formats that the models do not have.
 
 **Several inputs** (`-i` more than once): an input that no filter reads only lends its sound and other streams, as in ffmpeg. A graph
-may read the video of up to four inputs, `[1:v]` or without labels in their order, and `vision_run.py` runs a decoder for each. The
+may read the video of up to four inputs, `[1:v]` or without labels in their order, and `run.rb` runs a decoder for each. The
 model has the planes of each as its own inputs (`x0`..., `u0`...), and its property `window` says which frames go together (`sync=`,
-`vision_ffmpeg.synced`): what `framesync.c` makes of `overlay`, `blend`, the stacks, `lut2`, the `masked...` filters, `mix`
+`FFmpeg.synced`): what `framesync.c` makes of `overlay`, `blend`, the stacks, `lut2`, the `masked...` filters, `mix`
 and the others of that kind (as long as the longest video with the last frame of each again, or with `shortest=1` as long as the
 shortest; `mergeplanes` and `threshold` end with the first that does, `displace` with the first video, and `premultiply` is refused if
 that ends first), `streamselect` up to the end of the shortest, `remap` as long as its first input (its maps are
@@ -475,10 +473,10 @@ while it still holds the last frame of the video that ends first, or not, as its
 putting frames together in one graph. `scale2ref` of two videos puts no frames
 together: each of its two results is of one of them.
 
-1920x1080, 200 frames of H.264, 4 cores, seconds; the container's own ffmpeg 6.1.1, best of 2. The second number has the start of the
+1920x1080, 200 frames of H.264, 4 cores, seconds, measured with the Python runner that `run.rb` replaced; the container's own ffmpeg 6.1.1, best of 2. The second number has the start of the
 script, the two probes and the C compiler in it, 1 to 4 s for any length:
 
-| filters | output | ffmpeg | `vision_run.py` | with its start |
+| filters | output | ffmpeg | the runner | with its start |
 |---|---|---|---|---|
 | none (`null`) | raw | 1.8 | 2.1 | 3.2 |
 | `unsharp` | raw | 2.9 | 2.3 | 3.5 |
@@ -501,7 +499,7 @@ negotiation settles format and size (`transform_caps`, `set_info`), and `transfo
 called for each frame with the planes and their strides. `visionfilter` (`tools/vision-gst`, 300 lines of C) is one that runs a compiled model:
 
     tools/vision-gst/build.sh ~/gst/libgstvisionfilter.so        # needs libgstreamer-plugins-base1.0-dev
-    scripts/vision_ffmpeg.py -o kernel.so 'ffmpeg -s 1920x1080 -pix_fmt yuv420p -i in -vf "unsharp,scale=1280:720" out'
+    ruby scripts/uopgen/vision/cli.rb -o kernel.so 'ffmpeg -s 1920x1080 -pix_fmt yuv420p -i in -vf "unsharp,scale=1280:720" out'
     GST_PLUGIN_PATH=~/gst gst-launch-1.0 filesrc location=in.webm ! decodebin ! videoconvert ! videoscale ! \
         visionfilter location=kernel.so ! vp8enc deadline=1 ! webmmux ! filesink location=out.webm
 
@@ -512,7 +510,7 @@ filters make of it. `threads` share each frame. Planes whose rows have gaps are 
 other memory than the CPU's, filters with several inputs, filters over time (the element refuses such a library), a size that changes, and a conversion to RGB by the matrix that the caps name: the
 model has BT.601 unless the filters say another (`scale=in_color_matrix=bt709`), and HD video is mostly BT.709.
 
-`gst.py` compares 17 pipelines, one for each kind of format and also of sizes with gaps, with the models in ONNX Runtime, the times, and what is
+`gst.rb` compares 17 pipelines, one for each kind of format and also of sizes with gaps, with the models in ONNX Runtime, the times, and what is
 refused. Milliseconds a frame, 1080p I420, one picture again and again (`imagefreeze`), one run; GStreamer 1.24.2's elements do like work, not
 the same pixels:
 
@@ -529,33 +527,34 @@ GStreamer's own `onnxinference` is another thing: it passes the picture on as it
 
 ## From OpenCV code
 
-`scripts/vision_cv.py` has OpenCV's functions on images that record what is done with them:
+`scripts/uopgen/vision/cv.rb` has OpenCV's functions on images that record what is done with them:
 
-    import vision_cv as cv2
-    def edges(img): return cv2.morphologyEx(cv2.GaussianBlur(img, (5, 5), 0), cv2.MORPH_GRADIENT, None)
-    model = cv2.trace(edges, (1080, 1920))       # custom=True keeps the nodes of nfcxx.opencv
-    fast = cv2.jit(edges)                        # numpy in and out, as native code
+    require_relative "scripts/uopgen/vision/cv"
+    CV = UopGen::Vision::OpenCV
+    edges = ->(img) { CV.morphologyEx(CV.GaussianBlur(img, [5, 5], 0), CV::MORPH_GRADIENT, nil) }
+    model = CV.trace(edges, [1080, 1920])        # custom: true keeps the nodes of nfcxx.opencv
+    fast = CV.jit(edges)                         # fast.(string_of_pixels, [1080, 1920]), as native code
 
 Custom nodes are lowered by ONNX functions or by this repository's compiler. `--custom` puts the definition of each `nfcxx.*` node in the
 model as a `FunctionProto` with an overload for its size, so that any runtime can inline it. The default does not go through them:
-`vision_onnx.lower` writes the standard nodes of the whole chain at once, because a function is lowered on its own and the filters on both
-sides of its border would not be fused. `vision_host.py` compiles that.
+`Nodes.lower` writes the standard nodes of the whole chain at once, because a function is lowered on its own and the filters on both
+sides of its border would not be fused. `host.rb` compiles that.
 
 Both give `ai.onnx` operators only, unless asked for custom ones. A function of two images (`add`, `subtract`, `absdiff`,
-`max`, `min`, `bitwise_*`) is written in standard operators in `vision_cv.py`: not proved, but tested on all 65536 pairs. An image may
+`max`, `min`, `bitwise_*`) is written in standard operators in `cv.rb`: not proved, but tested on all 65536 pairs. An image may
 have three channels, `[1, H, W, 3]` in the model; filters run on each.
 
 ## Colours and sizes
 
 `nfcxx.opencv::CvtColor`, `InRange` and `Resize` and `nfcxx.ffmpeg::scale` read and write several planes. Their definitions are exact integer
-arithmetic in `ai.onnx` operators (`scripts/vision_ints.py` keeps the range of every value, and refuses what could leave int32), written
+arithmetic in `ai.onnx` operators (`scripts/uopgen/vision/ints.rb` keeps the range of every value, and refuses what could leave int32), written
 after the C and the assembly. The programs round in ways that a formula does not give:
 
-- **OpenCV** (`vision_resize.py`): `cvtColor` between BGR, RGB, gray, YCrCb and YUV, and to HSV, equal on all 2^24 colours; `resize` with
+- **OpenCV** (`filters/resize.rb`): `cvtColor` between BGR, RGB, gray, YCrCb and YUV, and to HSV, equal on all 2^24 colours; `resize` with
   `INTER_NEAREST`, `LINEAR`, `AREA`, `LINEAR_EXACT` and `NEAREST_EXACT`. `INTER_LINEAR` drops 4 bits after the columns and 16 of each
   product after the rows. `INTER_CUBIC`, `INTER_LANCZOS4`, `INTER_AREA` with broken factors, and HSV to BGR are computed in floating point, by code that
   depends on the machine: refused.
-- **ffmpeg** (`vision_swscale.py`): `initFilter`'s weights for ten algorithms (`bicubic bilinear area neighbor bicublin gauss sinc lanczos
+- **ffmpeg** (`filters/swscale.rb`): `initFilter`'s weights for ten algorithms (`bicubic bilinear area neighbor bicublin gauss sinc lanczos
   spline experimental`), the ranges, matrices and chroma positions, and the flags that choose the rounding. Without `accurate_rnd` the
   columns are the sum of the upper halves of 16-bit products, but the last two rows of the frame are done by other code that rounds
   differently, so the model does them apart. yuv420p to rgb24 of the same size is a third way (`yuv_2_rgb.asm`), and so is RGB whose sum
@@ -563,12 +562,12 @@ after the C and the assembly. The programs round in ways that a formula does not
 - Refused: `fast_bilinear`, one YUV matrix to another, RGB of an odd width to a chroma of half of it (swscale reads past the row), bgr24 where
   MMX writes it, more than 8 bits.
 
-`front.py` compares every option above with the programs, and 150 random chains of `scale` and `format` (`SCALES=n SEED=s` for others).
+`front.rb` compares every option above with the programs, and 150 random chains of `scale` and `format` (`SCALES=n SEED=s` for others).
 Two ffmpegs, stock 6.1.1 and Ubuntu's, agreed with the models and with the native code on 1289 more.
 
 ## As native code
 
-`scripts/vision_host.py` compiles such a model without a runtime, 6 to 150 times faster than ONNX Runtime runs it:
+`scripts/uopgen/vision/host.rb` compiles such a model without a runtime, 6 to 150 times faster than ONNX Runtime runs it:
 [uop-host-image.md](uop-host-image.md).
 
 ## Not there

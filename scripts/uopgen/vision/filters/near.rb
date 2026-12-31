@@ -1,6 +1,5 @@
 # frozen_string_literal: true
-# Windows of pixels: erosion and the like, the edge detectors, removegrain, cas, pixelize (scripts/vision_filters.py and the
-# options of scripts/vision_ffmpeg_filters.py).
+# Windows of pixels: erosion and the like, the edge detectors, removegrain, cas, pixelize.
 require_relative "options"
 require_relative "places"
 require_relative "several"

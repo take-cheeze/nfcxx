@@ -1,7 +1,7 @@
 # frozen_string_literal: true
-# A compiled model that is called from Ruby: `load` of scripts/vision_host.py, through Fiddle. Images are memory (Fiddle
-# pointers); Host::Kernel#run takes and fills Strings of their bytes, #call_at runs on pointers without copies.
-# The command line of vision_host.py:  load.rb MODEL.onnx -o kernel.c|kernel.so
+# A compiled model that is called from Ruby, through Fiddle. Images are memory (Fiddle pointers); Host::Kernel#run takes and
+# fills Strings of their bytes, #call_at runs on pointers without copies.
+# As a program:  load.rb MODEL.onnx -o kernel.c|kernel.so
 require "fiddle"
 require "tmpdir"
 require "etc"
@@ -102,6 +102,6 @@ if $PROGRAM_NAME == __FILE__
     source = v::Host.render(v::Define.parsed(File.binread(ARGV[0])))
     ARGV[2].end_with?(".so") ? v::Host.build(source, ARGV[2]) : File.write(ARGV[2], source)
   rescue UopGen::Vision::Error, UopGen::OnnxModel::Error, Errno::ENOENT => e
-    abort "vision_host: #{e.message}"
+    abort "load.rb: #{e.message}"
   end
 end

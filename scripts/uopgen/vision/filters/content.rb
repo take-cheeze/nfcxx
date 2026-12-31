@@ -1,6 +1,6 @@
 # frozen_string_literal: true
-# The rest of scripts/vision_ffmpeg_time.py in Ruby: tmix, tmedian, tblend, tlut2, dedot, fieldmatch, zoompan, tile,
-# backgroundkey, photosensitivity, signalstats and remap.
+# Filters over time: tmix, tmedian, tblend, tlut2, dedot, fieldmatch, zoompan, tile, backgroundkey, photosensitivity,
+# signalstats and remap.
 require_relative "content_ops"
 require_relative "several"
 require_relative "time"

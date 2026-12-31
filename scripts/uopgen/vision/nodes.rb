@@ -1,5 +1,5 @@
 # frozen_string_literal: true
-# The operators of the custom domains and their lowering to ai.onnx: the core of scripts/vision_onnx.py in Ruby.
+# The operators of the custom domains and their lowering to ai.onnx: OPS, WRITTEN and `lower`.
 # A filter that the proved compiler (lean/Vision) has is a line of its text interface (OPS); one that is written on planes with
 # Ints is registered with `written`. `define` and `build_custom` (the --custom route) are define.rb.
 require "open3"
@@ -80,7 +80,7 @@ module UopGen
       # [domain, name] -> [attributes, ->(ints, planes, attributes) { planes }]
       WRITTEN = {}
 
-      # Registers an operator on planes, as WRITTEN of a Python module has it
+      # Registers an operator on planes, in WRITTEN
       def written(name, attrs = [], domain: FF, &f)
         WRITTEN[[domain, name]] = [attrs.map(&:to_s), f]
       end
@@ -95,7 +95,7 @@ module UopGen
         OnnxModel::Node.new(name, domain, "", Array(inp).dup, Array(out).dup, attrs.sort.to_h) # as helper.make_node writes them
       end
 
-      # an operator of a module that is not ported
+      # an operator that nothing has registered
       def unsupported(name) = Error.new("the operator #{name} is not supported (there are #{WRITTEN.keys.map(&:last).sort.join(', ')})")
 
       def written?(node) = WRITTEN.key?([node.domain, node.op_type])

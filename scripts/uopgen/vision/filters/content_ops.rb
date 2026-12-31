@@ -1,6 +1,5 @@
 # frozen_string_literal: true
-# dotcrawl, rainbows, fieldmatch, photosensitivity, signalstats, remap and backgroundkey of scripts/vision_filters_time.py in Ruby,
-# making the same nodes in the same order.
+# The operators of dotcrawl, rainbows, fieldmatch, photosensitivity, signalstats, remap and backgroundkey.
 require_relative "options"
 require_relative "places"
 require_relative "several" # Ops.distance

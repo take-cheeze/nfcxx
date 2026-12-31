@@ -1,6 +1,6 @@
 # frozen_string_literal: true
-# Alpha and keys: alphaextract, alphamerge, colorkey, colorhold, lumakey, hsvkey, hsvhold, despill (scripts/vision_filters_key.py
-# and scripts/vision_ffmpeg_key.py; `chromakey` is of the warps). The rest of those two files is not here.
+# Alpha and keys: alphaextract, alphamerge, colorkey, colorhold, lumakey, hsvkey, hsvhold, despill (`chromakey` is of the
+# warps).
 require_relative "options"
 require_relative "places"
 require_relative "xfade" # Ops::Libm

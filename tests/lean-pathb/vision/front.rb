@@ -8,7 +8,7 @@
 #                                             KEEP=FOLDER keeps the compiled code for the next run, JOBS=N processes)
 #
 # commands: the model of an ffmpeg command, against ffmpeg running that command. opencv: a function traced by OpenCV, against
-# the same function with cv2. Both by ONNX Runtime and by generated code. code: every filter of check.py and random chains,
+# the same function with cv2. Both by ONNX Runtime and by generated code. code: every filter of check.rb and random chains,
 # compiled for this machine, for AVX2 and for plain x86-64 (the tables and transpositions differ), on 1 to 5 threads.
 require "digest"
 require "etc"
@@ -329,7 +329,7 @@ def outer(v) = v.flat_map { |a| v.map { |b| a * b } }.join(" ")
 
 CURVE, COLOURS = %w[curve.cube colours.cube].map { |n| File.join(HERE, n) }
 
-# The filters of scripts/vision_ffmpeg_float.py, on float planar RGB
+# The filters of scripts/uopgen/vision/filters/float.rb, on float planar RGB
 FLOAT = ["exposure=1.5:black=0.1", "exposure=-3:black=-1", "colorchannelmixer=.393:.769:.189:0:.349:.686:.168:0:.272:.534:.131", "colorchannelmixer=rr=-1.3:bg=2",
   "colorlevels=rimin=0.1:gimax=0.7:bomin=0.2:romax=0.5", "colorlevels=rimin=0.9:rimax=0.2:gomin=0.8:gomax=0.1", "tonemap", "tonemap=clip:param=0.7,tonemap=reinhard:param=0.3",
   "tonemap=hable:peak=100", "tonemap=mobius:param=0.8:peak=2", "tonemap=linear:param=2.5:peak=4,exposure", "split[a][b];[b]exposure=1[c];[a][c]multiply=scale=1.5:offset=-0.25:planes=5"]
@@ -345,11 +345,11 @@ COMMANDS.concat(["yuv420p", "yuv444p", "gbrp"].flat_map { |f| ["hflip,negate", "
 COMMANDS.concat([["yuv420p", "negate=components=y"], ["yuv422p", "negate=components=u+v,vflip"], ["gbrp", "negate=components=r,lutrgb=g=val/3:b=17"], ["yuv444p", "lutyuv=u=128:v=128"],
   ["yuv422p", "crop=30:21:7:7,hflip"], ["yuv440p", "crop=33:20,negate"]])
 GRAPHS = [["gray", "[0:v]negate,hflip[a];[a]vflip[out]"], ["gray", "[0]negate"], ["yuv420p", "[a]vflip;[0:v]hflip[a]"]]
-# The operators of scripts/vision_filters.py: formats, filters. SIZE are frames whose planes have no odd size.
+# The operators of vision/filters/near.rb, places.rb and others: formats, filters. SIZE are frames whose planes have no odd size.
 SIZE = [56, 68]
 YUV = ["yuv420p", "yuv422p", "yuv444p", "yuv440p"]
 GREY = ["gray", "gbrp", "yuv420p", "yuv422p"]
-# Sources (vision_ffmpeg_sources): graphs that draw their picture, of which one frame is taken, and graphs that put one and the
+# Sources (vision/filters/sources.rb): graphs that draw their picture, of which one frame is taken, and graphs that put one and the
 # video together. "gray" is the format of the input that they do not read
 SOURCED = ["64x48", "63x47", "17x9"].flat_map { |s| [["color=c=0x3a9fd1@0.4", ["gray", "yuv420p", "yuv422p", "yuv440p", "yuv444p", "yuva420p", "rgb24", "bgra", "argb", "gbrap"]], ["smptebars", YUV], ["smptehdbars", YUV], ["pal75bars", YUV],
     ["pal100bars", YUV], ["rgbtestsrc", ["rgba", "bgr24", "gbrp"]], ["yuvtestsrc", ["yuv444p"]],
@@ -364,7 +364,7 @@ MIXED = [["yuv420p", "color=red@0.5:s=20x20,format=yuva420p[c];[0:v][c]overlay=4
     ["gbrp", "haldclutsrc=4,format=gbrp[h];[0:v][h]haldclut=shortest=1[out]"], ["yuv420p", "testsrc2=s=64x64,format=yuva420p[c];[0:v]format=yuv420p[v];[v][c]overlay=4:2:shortest=1[out]"],
     ["yuv420p", "testsrc=s=48x40,format=yuv420p[c];[0:v][c]blend=all_mode=average:shortest=1[out]"],
     ["rgb24", "gradients=s=48x40:c0=red:c1=blue:seed=1,format=rgba,format=rgb24[c];[0:v][c]hstack=shortest=1[out]"]].map { |f, c| [f, c] }
-# Sources whose picture changes with time (vision_ffmpeg_moving), alone: graphs of which the first frames are taken. Their
+# Sources whose picture changes with time (vision/filters/moving.rb), alone: graphs of which the first frames are taken. Their
 # frames are drawn in Python and are inputs of the model; what follows them is the model's work
 MOVING = [[12,
       ["testsrc=s=161x75:r=30000/1001:n=2", "testsrc=s=7x5", "testsrc,format=yuv420p,negate", "testsrc2=s=199x101:alpha=128,format=yuva420p", "testsrc2=s=130x72:r=3,format=yuv422p",
@@ -416,7 +416,7 @@ WRITTEN = [[["gray", "yuv420p", "yuv422p", "yuv444p"],
     [["gbrp", "yuv420p", "yuv422p", "yuv444p"],
       ["pseudocolor=c0=val/2+30:c1=255-val:c2=val", "pseudocolor='if(between(val,50,200),255-val,-1):val:val*1.5:i=1:opacity=.4'", "pseudocolor=ymax-val:umin+val/2:val*2:i=2"]],
     [["gray"], ["pseudocolor='val*val/99'", "pseudocolor=opacity=.3:c0=255-val"]]].flat_map { |fs, cs| fs.flat_map { |f| cs.map { |c| [f, c] } } }
-# With alpha; stereoscopic; and other operators of scripts/vision_filters_key.py
+# With alpha; stereoscopic; and other operators of vision/filters/keyed_ops.rb
 RGBA = ["rgba", "bgra", "argb", "abgr"]
 YUVA = ["yuva420p", "yuva422p", "yuva444p"]
 WRITTEN.concat([[RGBA,
@@ -449,7 +449,7 @@ WRITTEN.concat([[RGBA,
     [["rgb24", "bgr24"],
       ["stereo3d", "hflip,stereo3d=sbsl:arcc"] + ["sbsr", "abl", "irr", "icl", "icr"].flat_map { |i| ["arbg", "argg", "arcg", "arch", "arcd", "agmg", "agmh", "agmc", "agmd", "aybg", "aybh", "aybc", "aybd"].map { |o| "stereo3d=#{i}:#{o}" } }]].flat_map { |fs, cs| fs.flat_map { |f| cs.map { |c| [f, c] } } })
 WRITTEN.concat(["sbsl", "sbsr", "abl", "ab2r", "irl", "irr", "icl", "icr"].flat_map { |i| ["sbsr", "abl", "irl", "irr", "icl", "icr", "ml", "mr", "chl", "chr"].select { |o| [i[0...2], o[0...2]] != ["ir", "ch"] }.map { |o| ["gbrp", "stereo3d=#{i}:#{o}"] } })
-# Pixels from anywhere (scripts/vision_filters_warp.py), expressions of them (scripts/vision_filters_geq.py), and what 32 bits are too few for
+# Pixels from anywhere (vision/filters/warp_ops.rb), expressions of them (vision/filters/geq.rb), and what 32 bits are too few for
 SHIFTED = ["gray", "yuv420p", "gbrp", "yuva420p"]
 ANY = ["gray", "yuv420p", "yuv422p", "yuv440p", "yuva444p", "gbrap"]
 WARPED = [[SHIFTED + ["rgb24", "bgra", "argb"],
@@ -477,17 +477,17 @@ WARPED = [[SHIFTED + ["rgb24", "bgra", "argb"],
         "geq='pow(p(X,Y),1.1)'"]],
     [["gbrp", "gbrap"], ["geq=r='b(X,Y)':g='(r(X,Y)+b(X,Y))/2':b='hypot(X-W/2,Y-H/2)'", "geq=g='255-g(X,Y)'", "geq=b='g(X/2,Y/2)':i=n"]],
     [["gray", "yuv420p", "rgb24", "bgra"], ["perms=random,hflip", "fifo,perms=ro:3,fifo"]]].flat_map { |fs, cs| fs.flat_map { |f| cs.map { |c| [f, c] } } }
-# Blocks' edges smoothed (scripts/vision_filters_spatial.py): widths that leave the last edge all of its pixels
+# Blocks' edges smoothed (vision/filters/spatial.rb): widths that leave the last edge all of its pixels
 WARPED.concat([[["gray", "yuv444p", "gbrp", "gbrap"],
       ["deblock", "deblock=weak:block=4:alpha=.6:beta=.4:gamma=.4", "deblock=block=7:alpha=1:beta=.2:gamma=.2:delta=.2", "deblock=block=16:alpha=.5:beta=.3:gamma=.3:delta=.3:planes=5",
         "crop=48:12,deblock=alpha=.5", "crop=8:40,deblock=alpha=.5:beta=.5:gamma=.5:delta=.5"]],
     [["yuv420p", "yuva422p"], ["deblock=weak:alpha=.3:beta=.2:gamma=.2", "crop=48:40,deblock=block=12:alpha=.5:beta=.3:gamma=.3:delta=.3"]]].flat_map { |fs, cs| fs.flat_map { |f| cs.map { |c| [f, c] } } })
-# Recursive filters (the Scans of scripts/vision_ints.py, lrec and dblur_rows)
+# Recursive filters (the Scans of vision/ints.rb, lrec and dblur_rows)
 WARPED.concat([[["gray", "gbrp"],
       ["bilateral", "bilateral=sigmaS=20:sigmaR=.3:planes=7", "bilateral=sigmaS=512:sigmaR=1", "bilateral=sigmaS=0", "crop=1:9,bilateral=sigmaS=3", "crop=9:1,bilateral=sigmaS=3", "dblur",
         "dblur=angle=135:radius=12", "dblur=angle=0:radius=3", "dblur=angle=270:radius=300", "crop=1:9,dblur", "crop=9:1,dblur=angle=100", "crop=9:2,dblur=radius=8"]],
     [["yuv420p", "yuva422p", "gbrap"], ["bilateral=sigmaS=4:sigmaR=.2:planes=15", "bilateral=sigmaS=9:planes=2", "dblur=angle=200:radius=7:planes=5"]]].flat_map { |fs, cs| fs.flat_map { |f| cs.map { |c| [f, c] } } })
-# Noise taken away (scripts/vision_filters_denoise.py), and pictures of a sphere (scripts/vision_filters_360.py)
+# Noise taken away (vision/filters/denoise.rb), and pictures of a sphere (vision/filters/v360.rb)
 KINDS = "e he c3x2 c6x1 c1x6 flat sg fisheye dfisheye cylindrical mercator ball".split
 WARPED.concat([[["gray", "yuv420p", "yuv440p", "gbrp"],
       ["bitplanenoise=1:1", "bitplanenoise=bitplane=6:filter=1", "pp7=5", "pp7=40:hard", "pp7=qp=9:mode=soft", "nlmeans=3:3:0:5", "nlmeans=s=9:p=5:pc=3:r=3:rc=6"]],
@@ -1201,7 +1201,7 @@ def ffmpeg_cases(h, w)
   one.map { |ours| [ours] } + [["transpose"], ["crop 3 4 #{h - 5} #{w - 9}"], ["negate", "hflip", ff_table("val*0.8+7"), "ff.erosion", "ff.dilation", "vflip", one[2]]]
 end
 
-# the filters of check.py's cases against cv2
+# the filters of check.rb's cases against cv2
 def cv_cases(rng)
   out = [["negate"]]
   [[100, 255], [0, 200], [254, 17]].each { |t, m| %w[binary binary_inv trunc tozero tozero_inv].each { |k| out << ["threshold #{k} #{t} #{m}"] } }
