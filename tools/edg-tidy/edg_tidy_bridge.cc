@@ -502,6 +502,30 @@ static void tidy_note_private_new(an_expr_node_ptr expr) {
   }
 }
 
+/* The lambda an `auto` variable of a template's definition holds: EDG leaves
+   the variable's type to the instantiations. */
+static a_lambda_ptr tidy_lambda_of(a_variable_ptr v, int depth = 0) {
+  if (v == NULL || depth > 8 || v->init_kind != initk_dynamic || v->initializer.dynamic == NULL ||
+      v->initializer.dynamic->kind != dik_expression) {
+    return NULL;
+  }
+  a_type_ptr t = skip_typerefs(v->type);
+  if (t->kind == tk_pointer && (t->variant.pointer.is_reference || t->variant.pointer.is_rvalue_reference)) {
+    t = skip_typerefs(t->variant.pointer.type);
+  }
+  if (t->kind != tk_template_param) return NULL;
+  an_expr_node_ptr x = v->initializer.dynamic->variant.expression;
+  while (x != NULL && x->kind == enk_operation && x->variant.operation.operands != NULL &&
+         x->variant.operation.operands->next == NULL &&
+         (tidy_is_conversion(x->variant.operation.kind) || x->variant.operation.kind == eok_reference_to ||
+          x->variant.operation.kind == eok_address_of)) {
+    x = x->variant.operation.operands;
+  }
+  if (x == NULL) return NULL;
+  if (x->kind == enk_lambda) return x->variant.init.source.lambda;
+  return x->kind == enk_variable ? tidy_lambda_of(x->variant.variable.ptr, depth + 1) : NULL;
+}
+
 struct TidyMutation {
   std::unordered_set<const void *> mutated;
   std::unordered_set<const void *> referenced; /* every variable named */
@@ -843,7 +867,9 @@ struct TidyMutation {
         an_expr_node_ptr o = ops->next;
         while (o != NULL && o->kind == enk_operation && o->variant.operation.operands != NULL &&
                (tidy_is_conversion(o->variant.operation.kind) || o->variant.operation.kind == eok_address_of ||
-                o->variant.operation.kind == eok_reference_to || o->variant.operation.kind == eok_ref_indirect)) {
+                o->variant.operation.kind == eok_reference_to || o->variant.operation.kind == eok_ref_indirect ||
+                /* `v.p->x` writes `v` too. */
+                o->variant.operation.kind == eok_dot_field)) {
           o = o->variant.operation.operands;
         }
         if (cls != NULL && strcmp(cls, "unique_ptr") == 0 && o != NULL && o->kind == enk_variable) {
@@ -994,6 +1020,13 @@ struct TidyMutation {
         for (an_expr_node_ptr o = ops->next; o != NULL; o = o->next) expr(o, w);
         return;
       default:
+        /* Calling a lambda of a template's definition does not write it, as in
+           clang-tidy. */
+        if (op == eok_call && tidy_lambda_of(tidy_variable_of(ops)) != NULL) {
+          expr(ops, FALSE);
+          for (an_expr_node_ptr o = ops->next; o != NULL; o = o->next) expr(o, TRUE);
+          return;
+        }
         for (an_expr_node_ptr o = ops; o != NULL; o = o->next) expr(o, TRUE);
         return;
     }
@@ -4571,6 +4604,10 @@ static std::string tidy_const_type_text(a_variable_ptr v, a_type_ptr u) {
              g_columns.byte_col((uint32_t)l, (uint32_t)u->source_corresp.decl_position.column));
     free(real);
     type_text = buf;
+    a_type_ptr r = skip_typerefs(v->type);
+    if (r->kind == tk_pointer && (r->variant.pointer.is_reference || r->variant.pointer.is_rvalue_reference)) {
+      type_text.insert(type_text.size() - 1, r->variant.pointer.is_reference ? " &" : " &&");
+    }
   } else {
     type_text = tidy_quoted_type(v->type);
     a_type_ptr e = u;
@@ -4669,6 +4706,10 @@ static void tidy_check_const_value(a_variable_ptr v, const TidyMutation &m) {
     }
     /* Left uninitialized (a class without a constructor to run). */
     if (v->init_kind == initk_none && !v->is_parameter && !m.initialized.count(v)) return;
+  }
+  if (u->kind == tk_template_param) {
+    a_lambda_ptr l = tidy_lambda_of(v);
+    if (l != NULL && l->closure_class != NULL) u = l->closure_class;
   }
   if (u->kind == tk_template_param || u->kind == tk_unknown || u->kind == tk_error) return;
   if (v->is_parameter && u->kind == tk_array) return; /* spelled `T (&)[n]` */

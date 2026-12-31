@@ -21,3 +21,33 @@ int plain = ext_a;
 SRC
 assert_eq "interfaces-global-init: not in a linkage specification" \
   "$(findings_run cppcoreguidelines-interfaces-global-init findings_init.cc)" "7:5 "
+
+cat > "$TMP/findings_lambda.cc" <<'SRC'
+template <class T> int f(T t) {
+  auto a = [&](long v) { return v + t; };
+  auto b = [&](long v) { return v + t; };
+  auto x = a(2);
+  auto w = [&]() { b(1); };
+  w();
+  auto &r = a;
+  return static_cast<int>(r(1));
+}
+void z() { f(1); }
+SRC
+assert_eq "const-correctness: a lambda of a template, called" \
+  "$("$BIN" --semantic --checks='-*,misc-const-correctness' "$TMP/findings_lambda.cc" -- -std=c++17 2>/dev/null |
+     sed -n "s/^[^:]*:\([0-9]*\):[0-9]*: warning: .*lambda at.*/\1/p" | sort -n | tr '\n' ' ')" "2 5 7 "
+
+cat > "$TMP/findings_arrow.cc" <<'SRC'
+#include <memory>
+struct S { int st; };
+struct H { std::unique_ptr<S> p; };
+void f(H *hs) {
+  H &a = hs[0];
+  (void)a.p->st;
+  H &q = hs[1];
+  if (q.p) {}
+}
+SRC
+assert_eq "const-correctness: ->  through a unique_ptr member" \
+  "$(findings_run misc-const-correctness findings_arrow.cc)" "7:3 "
