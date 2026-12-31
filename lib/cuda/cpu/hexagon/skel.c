@@ -249,6 +249,9 @@ static u32 command(u32 op, rd_t *r, wr_t *w, int threads) {
         else l.vtcm = (u8 *)p;
       }
       if (l.native && l.native->begin) l.native->begin(&l);
+      extern u8 nfc_print_text[];
+      extern u32 nfc_print_total;
+      const u32 printed = nfc_print_total;
       const unsigned long long t0 = HAP_perf_get_time_us();
       const int rc = launch(&l, threads);
       const unsigned long long us = HAP_perf_get_time_us() - t0;
@@ -256,6 +259,9 @@ static u32 command(u32 op, rd_t *r, wr_t *w, int threads) {
       wr(w, &us, 8);
       wr32(w, by_hand);
       wr32(w, l.native != 0);
+      wr32(w, printed);
+      wr32(w, nfc_print_total);
+      wr32(w, (u32)(uintptr_t)nfc_print_text);
       return (u32)rc;
     }
   }

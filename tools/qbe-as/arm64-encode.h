@@ -465,7 +465,7 @@ template <class Out> struct Encoder {
 			{"umax", 0x2e206400, 1}, {"umin", 0x2e206c00, 1}, {"zip1", 0x0e003800, 0}, {"zip2", 0x0e007800, 0}, {"uzp1", 0x0e001800, 0},
 			{"uzp2", 0x0e005800, 0}, {"trn1", 0x0e002800, 0}, {"trn2", 0x0e006800, 0}, {"fadd", 0x0e20d400, 3}, {"fsub", 0x0ea0d400, 3},
 			{"fmul", 0x2e20dc00, 3}, {"fdiv", 0x2e20fc00, 3}, {"fcmeq", 0x0e20e400, 3}, {"fcmgt", 0x2ea0e400, 3}, {"fcmge", 0x2e20e400, 3},
-			{"fmax", 0x0e20f400, 3}, {"fmin", 0x0ea0f400, 3},
+			{"fmax", 0x0e20f400, 3}, {"fmin", 0x0ea0f400, 3}, {"bsl", 0x2e601c00, 2}, {"bit", 0x2ea01c00, 2}, {"bif", 0x2ee01c00, 2},
 		};
 		if (count != 3 || o[0].k != VEC || o[1].k != VEC || o[2].k != VEC)
 			return false;
@@ -487,8 +487,10 @@ template <class Out> struct Encoder {
 		static const struct {
 			Key n;
 			uint32_t w;
-			uint8_t kind; // 0: FP; 1: sxtl's (the result is twice as wide); 2: xtn's
+			uint8_t kind; // 0: FP; 1: sxtl's (the result is twice as wide); 2: xtn's; 3: lanes of up to this many bytes, turned; 4: fcvtl; 5: fcvtn
 		} rows[] = {
+			{"rev64", 0x0e200800, 3}, {"rev32", 0x2e200800, 3}, {"rev16", 0x0e201800, 3}, {"not", 0x2e205800, 3}, {"mvn", 0x2e205800, 3},
+			{"sqxtn", 0x0e214800, 2}, {"uqxtn", 0x2e214800, 2}, {"fcvtl", 0x0e217800, 4}, {"fcvtn", 0x0e216800, 5},
 			{"fneg", 0x2ea0f800, 0}, {"fabs", 0x0ea0f800, 0}, {"fsqrt", 0x2ea1f800, 0}, {"scvtf", 0x0e21d800, 0}, {"ucvtf", 0x2e21d800, 0},
 			{"fcvtzs", 0x0ea1b800, 0}, {"fcvtzu", 0x2ea1b800, 0}, {"sxtl", 0x0f00a400, 1}, {"uxtl", 0x2f00a400, 1},
 			{"sxtl2", 0x4f00a400, 1}, {"uxtl2", 0x6f00a400, 1}, {"xtn", 0x0e212800, 2}, {"xtn2", 0x4e212800, 2},
@@ -500,7 +502,18 @@ template <class Out> struct Encoder {
 				uint8_t a = o[0].arr, b = o[1].arr;
 				bool second = n.back() == '2';
 				uint32_t w = r.w | rn(o[1]) | rd();
-				if (r.kind == 0) {
+				if (r.kind == 3) {
+					const int most = key == "rev64" ? 2 : key == "rev32" ? 1 : 0;
+					if (a != b || a == 6 || (a >> 1) > most)
+						bad();
+					word(w | (uint32_t)(a & 1) << 30 | (uint32_t)(a >> 1) << 22);
+				} else if (r.kind >= 4) {
+					if (r.kind == 5)
+						std::swap(a, b); // A: the wide one
+					if (!(a == 7 && b == 4) && !(a == 5 && b == 2))
+						bad();
+					word(w | (a == 7 ? 1u << 22 : 0));
+				} else if (r.kind == 0) {
 					if (a != b || a < 4 || a == 6)
 						bad();
 					word(w | (uint32_t)(a & 1) << 30 | (uint32_t)(a >> 1 & 1) << 22);
@@ -796,6 +809,8 @@ template <class Out> void Encoder<Out>::encode() {
 			return word(0x2a0003e0 | rm(o[1]) | rd());
 		return bitfield(sign ? 0 : 2, sign && wide(o[0]), rd(), o[1].r, 0, n[3] == 'b' ? 7 : all ? 31 : 15);
 	}
+	if (count == 2 && o[0].k == VEC && o[1].k == VEC && vector2()) // (rev16 and mvn: of a general register as well)
+		return;
 	if (simple() || atomic() || system())
 		return;
 	if (n.size() >= 3 && (n.substr(0, 2) == "ld" || n.substr(0, 2) == "st") && n[2] >= '1' && n[2] <= '4' && (n.size() == 3 || (n.size() == 4 && n[0] == 'l' && n[3] == 'r')))
@@ -807,6 +822,18 @@ template <class Out> void Encoder<Out>::encode() {
 			return vector_shift();
 		if (key == "dup")
 			return duplicate();
+		if (key == "ext") { // Vd.16b, Vn.16b, Vm.16b, #n
+			want(4);
+			if (o[1].k != VEC || o[2].k != VEC || o[3].k != IMM || o[0].arr > 1 || o[1].arr != o[0].arr || o[2].arr != o[0].arr || o[3].v < 0 || o[3].v >= (o[0].arr ? 16 : 8))
+				bad();
+			return word(0x2e000000 | (uint32_t)(o[0].arr & 1) << 30 | rm(o[2]) | (uint32_t)o[3].v << 11 | rn(o[1]) | rd());
+		}
+		if (key == "movi") { // Vd.16b, #n: a byte in each
+			want(2);
+			if (o[1].k != IMM || o[0].arr > 1 || o[1].v < 0 || o[1].v > 255)
+				bad();
+			return word(0x0f00e400 | (uint32_t)(o[0].arr & 1) << 30 | (uint32_t)(o[1].v >> 5) << 16 | (uint32_t)(o[1].v & 31) << 5 | rd());
+		}
 		if (key == "mov")
 			return move();
 		if (key == "ins")

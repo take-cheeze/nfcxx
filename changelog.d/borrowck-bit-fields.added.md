@@ -1,0 +1,1 @@
+- The Path B borrow checker describes bit-fields: a struct with one has a layout (`(bits BIT WIDTH)` fields), so functions that take such a struct by reference get summaries, and a bit-field of a local is read and written, each bit initialized by a store to its own member.

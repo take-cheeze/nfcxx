@@ -312,7 +312,6 @@ static void core_check_member_init(a_routine_ptr rout) {
       case stmk_for:
       case stmk_while:
       case stmk_end_test_while:
-      case stmk_range_based_for:
       case stmk_goto:
       case stmk_try_block:
       case stmk_return:
@@ -322,7 +321,19 @@ static void core_check_member_init(a_routine_ptr rout) {
     }
     if (s->kind != stmk_expr || s->expr == NULL) continue;
     an_expr_node_ptr e = s->expr;
-    if (e->kind == enk_object_lifetime) e = e->variant.object_lifetime.expr;
+    /* clang-tidy leaves alone a statement that makes a temporary (its
+       ExprWithCleanups), which a lambda does too. */
+    /* EDG also gives `new T[n]` a lifetime, to free it on a throw. */
+    bool lambda = false, allocates = false;
+    core_walk(e, [&](an_expr_node_ptr x) {
+      lambda = lambda || x->kind == enk_lambda;
+      allocates = allocates || x->kind == enk_new_delete;
+    });
+    if (lambda) continue;
+    if (e->kind == enk_object_lifetime) {
+      if (!allocates) continue;
+      e = e->variant.object_lifetime.expr;
+    }
     /* `s = "x";` with a class operator= returns a reference that is then dropped. */
     if (e != NULL && e->kind == enk_operation && core_callee(e) == NULL &&
         e->variant.operation.kind != eok_assign && e->variant.operation.operands != NULL &&
@@ -501,6 +512,12 @@ static void core_check_cast(an_expr_node_ptr expr, a_routine_ptr callee) {
   tidy_report(&expr->expr_range.start, "llvm-redundant-casting", msg);
 }
 
+static bool core_no_parameters(a_routine_ptr r) {
+  a_type_ptr t = skip_typerefs(r->type);
+  return t->kind == tk_routine && t->variant.routine.extra_info != NULL &&
+         t->variant.routine.extra_info->param_type_list == NULL;
+}
+
 static void core_check_call(an_expr_node_ptr expr) {
   a_routine_ptr callee = core_callee(expr);
   if (callee == NULL) return;
@@ -525,17 +542,47 @@ static void core_check_call(an_expr_node_ptr expr) {
   }
 
   if (callee->special_kind == sfk_operator && callee->variant.opname_kind == onk_subscript) {
-    if (core_is_class(cls, "std", "map") || core_is_class(cls, "std", "unordered_map") ||
-        core_is_class(cls, "std", "flat_map")) {
-      return;
+    const char *check = "cppcoreguidelines-pro-bounds-avoid-unchecked-container-access";
+    /* ExcludeClasses: whole qualified names, the template arguments aside. */
+    std::string qualified = tidy_qualified_name(&cls->source_corresp);
+    qualified = qualified.substr(0, qualified.find('<'));
+    for (const std::string &e :
+         tidy_option_items(check, "ExcludeClasses", "::std::map;::std::unordered_map;::std::flat_map")) {
+      if (qualified == (e.compare(0, 2, "::") == 0 ? e : "::" + e)) return;
+    }
+    /* `m[a, b]` is left alone. */
+    an_expr_node_ptr object = expr->variant.operation.operands->next;
+    if (object != NULL && object->next != NULL && object->next->next != NULL) return;
+    std::string message = "possibly unsafe 'operator[]', consider bounds-safe alternatives";
+    const char *mode = edg_tidy_option(check, "FixMode");
+    if (mode != NULL && strcmp(mode, "at") == 0) {
+      a_class_type_supplement_ptr supp = class_type_supp(skip_typerefs(cls));
+      for (an_il_entity_list_entry_ptr m = supp != NULL ? supp->member_declarations : NULL; m != NULL; m = m->next) {
+        const char *n = NULL;
+        if (m->entity.kind == iek_routine) n = tidy_name(&((a_routine_ptr)m->entity.ptr)->source_corresp);
+        if (m->entity.kind == iek_template) n = tidy_name(&((a_template_ptr)m->entity.ptr)->source_corresp);
+        /* One that gives what the subscript does. */
+        if (n != NULL && strcmp(n, "at") == 0 &&
+            (m->entity.kind != iek_routine ||
+             identical_types(skip_typerefs(((a_routine_ptr)m->entity.ptr)->type)->variant.routine.return_type,
+                             skip_typerefs(callee->type)->variant.routine.return_type))) {
+          message = "possibly unsafe 'operator[]', consider bounds-safe alternative 'at()'";
+          break;
+        }
+      }
+    } else if (mode != NULL && strcmp(mode, "function") == 0) {
+      const bool empty = core_no_parameters(callee);
+      const char *named = edg_tidy_option(check, empty ? "FixFunctionEmptyArgs" : "FixFunction");
+      /* clang-tidy's own message for no argument lacks the closing quote. */
+      message = std::string("possibly unsafe 'operator[]', use safe function '") + (named ? named : "gsl::at") +
+                (empty ? "() instead" : "()' instead");
     }
     /* tier2_checks.cc needs the start of `p->operator[](i)`. */
     a_line_number line = 0;
     char start[48];
     tidy_in_primary(&expr->expr_range.start, &line);
     snprintf(start, sizeof(start), "%u:%u", (unsigned)line, (unsigned)expr->expr_range.start.column);
-    tidy_report(&expr->position, "cppcoreguidelines-pro-bounds-avoid-unchecked-container-access",
-                "possibly unsafe 'operator[]', consider bounds-safe alternatives", start);
+    tidy_report(&expr->position, check, message.c_str(), start);
   }
 }
 
@@ -595,6 +642,17 @@ static void core_global_initializers(a_scope_ptr s) {
   auto candidate = [&](a_variable_ptr v) {
     if (v->compiler_generated || v->storage_class == sc_extern) return;
     if (v->init_kind == initk_none) return;
+    /* clang-tidy wants the variable directly in the translation unit, a
+       namespace or a class: not in a linkage specification. */
+    if (s->kind == sck_file && v->source_corresp.name_linkage == (a_name_linkage_kind)nlk_external) return;
+    for (a_source_sequence_entry_ptr e = s->source_sequence_list; e != NULL; e = e->next) {
+      if (e->entity.kind != iek_linkage_spec_block) continue;
+      const a_linkage_spec_block *b = (const a_linkage_spec_block *)e->entity.ptr;
+      if (v->source_corresp.decl_position.seq >= b->position.seq &&
+          v->source_corresp.decl_position.seq <= b->end_position.seq) {
+        return;
+      }
+    }
     /* tier2_checks.cc keeps it if the initializer names one of these. */
     tidy_report(&v->source_corresp.decl_position, "cppcoreguidelines-interfaces-global-init",
                 "initializing non-local variable", undefined.c_str());

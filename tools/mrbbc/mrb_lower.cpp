@@ -2712,7 +2712,9 @@ void emit_str_words(Ctx &c, const std::vector<std::string> &dsts, const std::str
 }
 void emit_str_word(Ctx &c, const std::string &dst, const std::string &recv, const std::string &at, const std::string &n, int size,
                    bool sign, const std::string &jump) {
-  emit_str_words(c, {dst}, recv, at, n, {size | (sign ? 0x100 : 0)}, std::string(), jump);
+  std::vector<std::string> dsts(1, dst);
+  std::vector<int> words(1, size | (sign ? 0x100 : 0));
+  emit_str_words(c, dsts, recv, at, n, words, std::string(), jump);
 }
 
 // The int register of mrbbc_chr_at(recv, idx) (idx empty: 0), or with enc of mrbbc_chr_enc_at: the byte of a String of no
@@ -6693,6 +6695,7 @@ bool attr_value_dead(const mrb::Irep *root, const mrb::Irep &irep, const std::ve
 bool core_module_method(const Shared &sh, const std::string &name);  // (mrb_lower_plans.hpp)
 #include "mrb_lower_send.hpp"
 #include "mrb_lower_plans.hpp"
+#include "mrb_lower_vec.hpp"
 #include "mrb_lower_type_flow.hpp"
 #include "mrb_lower_summ.hpp"
 #include "mrb_lower_insn.hpp"
@@ -7165,6 +7168,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_slow_rare = options.slow_rare;
   g_accessor_cell = options.accessor_cell;
   g_ver_loops = options.ver_loops;
+  g_vec_loops = options.vec_loops;
   g_ver_regions = options.ver_regions;
   g_shared_dispatch = options.shared_dispatch;
   g_direct_static_sends = options.direct_static_sends;
@@ -8489,6 +8493,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_slow_rare = options.slow_rare;
   g_accessor_cell = options.accessor_cell;
   g_ver_loops = options.ver_loops;
+  g_vec_loops = options.vec_loops;
   g_ver_regions = options.ver_regions;
   g_shared_dispatch = options.shared_dispatch;
   g_direct_static_sends = options.direct_static_sends;

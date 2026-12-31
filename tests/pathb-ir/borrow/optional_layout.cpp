@@ -2,7 +2,7 @@
 // beside an `engaged` flag in a base with user-provided constructors, so EDG makes a copy of that base "without its tail
 // padding" (__b_N) for the class that derives from it. The record describes the base's own object: the union is padding
 // to the checker (the active member is not known), the flag is a field. A base whose tail padding the derived class's own
-// member reuses (Reuse) still has no record.
+// member reuses (Reuse) is a field of its data size, (field "<base0>" 0 (struct "Reuse_base") 9).
 struct Empty_byte {};
 template <typename T> struct Payload_base {
   union Storage {

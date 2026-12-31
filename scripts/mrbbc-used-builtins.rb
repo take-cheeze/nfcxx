@@ -221,6 +221,11 @@ end
 puts "/* the builtin codes of #{File.basename(ARGV[0])} (scripts/mrbbc-used-builtins.rb) */"
 header = File.read(File.join(rt, 'mrbrt.h')).gsub(%r{/\*.*?\*/}m, '')
 sources = Dir[File.join(rt, '*.{c,h}')].map { |f| File.binread(f) }.join
+# the codes the runtime's sources compare or do arithmetic with, found in two passes over the sources (a match of each
+# code against them took 1.6 of this script's 1.9 s)
+ranged = {}
+sources.scan(/(?:[<>+]|[<>]=| -) ?(MRBBC_\w+)\b/) { |c,| ranged[c] = true }
+sources.scan(/\b(MRBBC_\w+) ?(?:[<>+]| - )/) { |c,| ranged[c] = true }
 # cycle without a block is an Enumerator the runtime makes, which runs cycle by its name later (enum_cycle)
 cycle_code = header[/enum \w+ \{\s*(MRBBC_CM_\w+\s*,.*?)\}/m, 1].to_s.split(',').map(&:strip).index('MRBBC_CM_CYCLE')
 by_name['CYCLE'] ||= dynamic['mrbbc_core_more'] || used['mrbbc_core_more'].include?(cycle_code)
@@ -235,7 +240,7 @@ DISPATCHERS.each do |name, (_, macro, prefix)|
   abort "mrbrt.h: no enum of the codes MRBBC_#{prefix}_* of #{name}, or one with values" if names.empty? || names.any? { |n| n !~ /\AMRBBC_#{prefix}_\w+\z/ }
   names.each_with_index do |code, n|
     next if codes.include?(code) || codes.include?(n.to_s) || codes.include?(n)
-    next if sources.match?(/(?:[<>+]|[<>]=| -) ?#{code}\b|\b#{code} ?(?:[<>+]| - )/)
+    next if ranged[code]
 
     puts "#define #{code} MRBBC_UNUSED_CODE(#{code.delete_prefix('MRBBC_')}, #{n})"
   end

@@ -263,7 +263,54 @@ What the DSP's time was after the renders, and what became of it (the 30 steps, 
 - The blocks of a launch do not run at the same time on one worker, so an algorithm that waits for another block hangs, and
   `cudaLaunchCooperativeKernel` returns `cudaErrorNotSupported`, as on Vulkan.
 - A thread that waits for another one without a barrier or an operation of the warp (a loop on a word in shared memory) never ends.
-- Not supported: `printf` in a kernel, function pointers, bit-fields, variable-length arrays, and inline PTX other than the Vulkan target's.
+- Beyond a GPU's device code: `printf` in a kernel (the C library's; a DSP keeps the text in a ring of 64 KiB, and the host
+  prints a launch's part when its answer comes; the format is a string constant, and each conversion takes the length of its
+  argument's type), calls through pointers to functions of the module (no struct arguments), variable-length arrays (on the
+  thread's stack until the function returns, 32 KiB a function, a trap beyond), bit-fields, virtual calls, and constant
+  tables with addresses (a class's virtual table, `__device__ const` arrays of pointers to functions or of structs with them):
+  such a table is a struct of its words in the generated C, which the C compiler fills in, and a call through one counts as a
+  call of every function it names. A virtual table's word for the type information is null (no `typeid`, no `dynamic_cast`).
+- The C library in kernels (`cuda-rewrite`'s builtins under `__NFCXX_CPU__`, which the driver defines for these two targets;
+  `tests/cuda/cpu/library.cu`): its math in both precisions (`exp`, `log`, `sin`, `atan2`, `lgamma`, `fmod`, `frexp`,
+  `lround` and the rest, with the float overloads of the double names), which the header's `nfc_` functions pass to the
+  compiler's builtins; CUDA's own (`rsqrt`, `sinpi`, `cospi`, `exp10`, `sincos`, `normcdf`, `__dmul_rn` and its kin) from
+  those; `malloc`, `free`, `new` and `delete` (the C library's heap, on a DSP the DSP's). A DSP's C library gave the host's
+  results within the test's bounds (1e-13 relative in double, 2e-6 in float). For every target: `memcmp`, `memmove`,
+  `strlen`, `strcmp`, `strncmp`, `labs`, `llabs`, `atomicXor`, `atomicInc`, `atomicDec`, `atomicAdd` of doubles,
+  `atomicMin` and `atomicMax` of `long long`, `atomicExch` of floats, `__brev`, `__mulhi`, `__mul64hi`, `__umul64hi`, the
+  halved sums, `__sad`, `__usad`, `__umul24`, `umin` and its kin, `__activemask`, and the conversions between doubles,
+  floats and integers (`__double2int_rz`, `__hiloint2double`, ...). Those are C++ in the device unit, so a GPU has them too
+  (not run on one here).
+- More of the language in kernels: structs passed and returned through a pointer to a function, `alloca` (the stack and
+  the bound of variable-length arrays), a class template whose parameters are written `class` (the rewriter took the
+  parameter for the class's name). More of CUDA's math: `erfinv`, `erfcinv`, `normcdfinv` (Halley's steps on the C library's
+  `erf` and `erfc`), `erfcx`, and the Bessel functions `j0`, `j1`, `jn`, `y0`, `y1`, `yn`.
+- The standard library in device code (every target; `tests/cuda/cpu/stdlib.cu`). The device unit has no host headers, so
+  the names a kernel may use are builtins of `cuda-rewrite` under their qualified names (`std::min`): `min`, `max`, `clamp`,
+  `swap`, `move`, `forward`, `exchange`, `abs`, `isnan`, `isinf`, `isfinite`, `signbit`, the math's float overloads (and the
+  double ones a target has), `numeric_limits`, `pair`, `make_pair`, `array`, and the traits `is_integral`,
+  `is_floating_point`, `is_arithmetic`, `is_signed`, `is_unsigned`, `enable_if`, `remove_const`, `remove_reference`,
+  `remove_cv`, `decay` (besides `is_same` and `conditional`), `tuple` (`make_tuple`, `get`, `tie`, structured bindings),
+  `complex`, `optional`, the function objects (`less`, `plus`, ...), `begin`, `end`, `size`, `distance`, `next`, the
+  sequential algorithms on a kernel's own arrays (`fill`, `copy`, `transform`, `find`, `count`, `all_of`, `min_element`,
+  `lower_bound`, `upper_bound`, `sort` as a heap sort, `stable_sort` by insertion, `accumulate`, `inner_product`,
+  `partial_sum`, `iota`, `reverse`, ...), `gcd`, `lcm`, and `<bit>` (`popcount`, `countl_zero`, `rotl`, `bit_ceil`, ...).
+  Not the containers, strings or streams. The rewriter also keeps a constant object initialized in braces without `=`
+  (`static constexpr Pt origin{3, 4};`), a class template with default parameters written `class`, and gives the unit
+  placement `new`.
+- `__int128` and `long double` in kernels (`tests/cuda/cpu/wide.cu`). The front end makes every operation on them a call
+  with pointers to 16-byte objects (`be/nfcxx_ldrt.c` on the host); `nfcxx_kernel.h` has those functions. A 128-bit integer
+  is two words, since a DSP's compiler has no 128-bit type: division is a bit of the quotient a step, and a zero divisor, a
+  shift count outside 0 .. 127 or a conversion that does not fit traps. A `long double` is x87's 80 bits in memory (the
+  front end's constants are those bits); an x86 processor computes in it, and a DSP converts to a double, computes and
+  converts back, so there it has a double's precision. Bit-fields of 128 bits and the long double math are not there.
+- Containers on the C library's heap, for these two targets only: `std::vector` (elements are constructed, moved and
+  destroyed; no exceptions, `at` does not check), `std::string` with `std::to_string` of integers, `std::unique_ptr` and
+  `std::make_unique`. For every target: `std::bitset` and `std::span`. A string literal of an inline function, which the
+  front end makes a global initialized from the string's bytes, is a constant table now.
+- Not supported: addresses in a table that is not constant, inline PTX other than the Vulkan target's, variadic calls through
+  a pointer, `typeid` and `dynamic_cast` (a class's type information names the C++ runtime's own tables), `std::map` and
+  the other node containers, streams.
 - An `hfma` of three halves is rounded twice where its exact value needs more than a float's 24 bits.
 
 ## Tests
@@ -279,3 +326,6 @@ leave while the rest go on, and a last warp of 16 lanes, on one thread and on fo
 (every 251st float in the suite; `half_round 1` does all 2^32). `tests/cuda/cpu/rounding.c` does the same for `floorf`, `ceilf`,
 `truncf` and `rintf` against the library (`rounding all`: every float), and `tests/cuda/cpu/rounding.cu` runs them, `__fmaf_rd`
 and the e4m3 pairs in a kernel against the host's (its `fmaf` in the mode that rounds down), on the DSP too.
+`tests/cuda/cpu/language.cu` has a kernel for each of `printf`, calls through pointers, variable-length arrays (with a barrier,
+so on the threads' own stacks), bit-fields, virtual calls and constant tables of pointers to functions (three kinds of
+declaration); the suites compare the printed text.

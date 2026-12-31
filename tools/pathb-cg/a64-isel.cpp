@@ -427,6 +427,11 @@ struct A64Sel : Sel {
   void store(const Ins &i, int32_t) override {
     MIns o = make(MStore, i.cls);
     o.size = i.size;
+    if (i.cls == X) {   // (the register's first SIZE bytes)
+      o.a = use(i.a, X);
+      o.mem = address(i.b, i.size);
+      return out(o);
+    }
     Ref v = i.a;
     if (!isfp(i.cls)) {
       // the low bytes of an extended value are those of the value
@@ -652,6 +657,27 @@ struct A64Sel : Sel {
         o.size = i.acls == L || i.acls == D ? 8 : 4;
         o.sign = i.op == Ftosi || i.op == Sitof;
         o.a = use(i.a, i.acls);
+        return out(o);
+      }
+      case Vec: {   // (the vectorizer's, with -V: the operations it has for RVV, of the 16 bytes of a v register)
+        MIns o = make(MVec, i.cls, i.to);
+        o.cc = i.cc;
+        o.size = i.acls;
+        o.mod = i.size;
+        o.imm = i.aux;
+        if (i.cc == VConst) {
+          o.imm = f.num(i.a);
+          if (int64_t hi = f.num(i.b); hi != o.imm) {
+            o.op = MLoad;
+            o.size = 16;
+            o.mod = 0;
+            o.mem.on = true;
+            o.mem.fcon = pool.get(o.imm, 16, hi);
+          }
+          return out(o);
+        }
+        if (i.b) o.b = use(i.b, X);
+        o.a = use(i.a, i.cc == VBcast ? i.acls : (uint8_t)X);
         return out(o);
       }
       case Cast: {

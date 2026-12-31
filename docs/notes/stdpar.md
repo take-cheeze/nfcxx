@@ -24,8 +24,45 @@ std::for_each(std::execution::par_unseq, v.begin(), v.end(), [a](double &x) { x 
   Memory from `malloc`, `mmap`, the stack and static arrays stays where it is, which is correct but slow.
   `NFCXX_STDPAR_MANAGED=0` turns the replacement off. A `fork`ed child must not touch the parent's managed blocks.
 
-Algorithms: `for_each`, `for_each_n`, `transform` (both forms), `fill`, `fill_n`, `copy`, `reduce`, `transform_reduce`.
-The others that take a policy (`sort`, `stable_sort`, the scans, `count_if`, ...) keep the library's host implementation.
+Algorithms:
+
+- Loops: `for_each`, `for_each_n`, `transform` (both forms), `fill`, `fill_n`, `copy`, `copy_n`, `replace`, `replace_if`,
+  `replace_copy`, `replace_copy_if`, `swap_ranges`, `reverse`, `reverse_copy`, `adjacent_difference`, and for trivially copyable
+  types `uninitialized_fill`, `uninitialized_fill_n`, `uninitialized_copy`, `uninitialized_copy_n`.
+- Reductions: `reduce`, `transform_reduce`, and those that are one over the indices: `count`, `count_if`, `find`, `find_if`,
+  `find_if_not`, `all_of`, `any_of`, `none_of`, `mismatch`, `equal`, `lexicographical_compare`, `adjacent_find`, `is_sorted`,
+  `is_sorted_until`, `is_partitioned`, `min_element`, `max_element`, `minmax_element`. A search has no early end: the predicate
+  is called for every element.
+- The elements that are kept: `copy_if`, `remove_copy`, `remove_copy_if`, `unique_copy`, `partition_copy`, and in place (of
+  trivially copyable elements from 4096 on, through a second array) `remove`, `remove_if`, `unique`, `stable_partition`,
+  `partition`. Two launches over pieces of the range (`compact_indices`): each piece's count, then, after the host has added
+  the counts before each piece, each piece's elements to their places. The predicate is called twice for an element.
+- `merge`: cut into tasks as a sort's merges are.
+- Scans: `inclusive_scan`, `exclusive_scan`, `transform_inclusive_scan`, `transform_exclusive_scan`, also in place. Two launches
+  over pieces of the range (`scan_indices`): each piece's total, then, after the host has combined the totals before each piece,
+  each piece's results. The type is trivially copyable; the operation is associative, and floating-point sums differ from the
+  host's in their last bits.
+- Sorts: `sort` and `stable_sort` of trivially copyable elements from 4096 on, both stable (`sort_indices`); `nth_element` and
+  `partial_sort` sort the whole range. Each piece is sorted
+  by merging, then the pieces are merged pair by pair, every merge cut into as many tasks as there are pieces (a task finds by
+  bisection where its part of the output begins in the two runs). It takes a second array of the range's size. 4,000,000 random
+  `int`s on this processor (32 threads): 20 ms, the library's `std::sort` 333 ms; on one thread 253 ms. On a DSP behind the
+  network the elements' way there and back is most of the time (6.4 s from this PC).
+
+- Searches for a sequence: `search`, `find_end`, `search_n`, `find_first_of`. A reduction over the places where the sequence
+  may begin; each place compares the whole sequence, so a long sequence that nearly matches at many places is slow.
+- `is_heap`, `is_heap_until`: a reduction over the elements that are above their parent.
+- `rotate` (three reversals, no second array), `rotate_copy`, and `move`, `uninitialized_move`, `uninitialized_move_n` of
+  trivially copyable elements (the copies).
+- The set operations on sorted ranges: `includes`, `set_intersection`, `set_difference`, `set_union`,
+  `set_symmetric_difference`. An element of a run of equal ones is kept by its place in the run and the other range's number
+  of equal ones (`set_keep`: two bisections an element), then the kept ones are compacted as `copy_if`'s are. `set_union` and
+  `set_symmetric_difference` (trivially copyable elements, from 4096 on) compact into second arrays and merge those.
+- `inplace_merge` of trivially copyable elements from 4096 on, through a second array.
+
+The others that take a policy (`generate`, the heap's `push`, `pop` and `sort`, `shift_left`, ...) keep the library's host
+implementation, and so does every algorithm on iterators that are not random access. (`generate` calls its function in
+order on the host; a generator usually keeps a state.)
 
 ## As a build system's compiler
 
@@ -38,9 +75,13 @@ where the plain build refuses it. A link gets `-ldl`. Only objects that launch s
 - A loop that names a host variable directly (a global, or a static local) is refused at build time, unless the variable is a
   constant with its value in the program. The kernel would have its own copy. Capture the value, or a pointer to it.
 - Math: `sqrt`, `fabs`, `floor`, `ceil`, `trunc`, `rint`, `fma`, `fmin`, `fmax` in double and float. Anything else the C library
-  provides (`exp`, `log`, `pow`, `sin`, ...) is refused: the device path has no double-precision version of them.
-- No virtual calls or calls through pointers to host functions, no allocation, no exceptions (they are stripped from the
-  kernel), no I/O other than `printf`.
+  provides (`exp`, `log`, `pow`, `sin`, ...) is refused on a GPU: the device path has no double-precision version of them. A
+  processor and a DSP have the library's (`CPU_MATH` in `scripts/stdpar-build.rb`: exponentials, logarithms, powers, the
+  trigonometric and hyperbolic functions and their inverses, `cbrt`, `hypot`, `fmod`, `erf`, `round`, `copysign`, in both
+  precisions), whose last bits may differ from the host's.
+- No virtual calls or calls through pointers to host functions on a GPU (refused); on a processor and a DSP a loop with a call
+  through a pointer runs on the host, since the address may be one of the host's code. No allocation, no exceptions (they are
+  stripped from the kernel), no I/O other than `printf`.
 - A reduction is combined block by block in shared memory, so the host adds at most 64 partial results. `reduce` and
   `transform_reduce` need a trivially copyable result type of at most 128 bytes and, as the standard says, an associative and commutative
   operation: the order differs from the host's, so floating-point sums differ in their last bits.
@@ -72,17 +113,27 @@ program is linked with. Every object of a program is built for one target.
 - Pointers kept in copied memory are followed: before host memory is sent, its words are looked through for addresses of other
   copied memory and of host memory without a copy, and a loop whose body leads to the latter runs on the host. So does every
   loop without a worker.
+- What a kernel does with addresses is read from its code after the passes (`kernel_address_flags`). The step of the words that
+  are looked at is 8 bytes, or less where the kernel's code has a struct with a pointer at another offset or of another size
+  (a packed struct). A kernel that makes an address from a number (a cast of an integer) runs on the host, since nothing says
+  where such an address leads. Memory that a kernel which stores addresses may have written counts as leading to all copied
+  memory until the host has its bytes again and they are looked through.
+- A system call on copied memory goes wrong where the program's own read or write would not: the kernel does not come to the
+  handler that brings the bytes back. The runtime has the C library's calls that hand memory to the kernel in front of the
+  library's own (`read`, `write`, `pread`, `pwrite`, `readv`, `writev`, `preadv`, `pwritev`, `recv`, `send`, `recvfrom`,
+  `sendto`, `recvmsg`, `sendmsg`, `getrandom`, `fread`, `fwrite` and their `_unlocked` forms, which streams end in too) and
+  does there what the fault would have done. Any other call that hands such memory to the kernel still fails.
 - The DSP's kernels are built with its vector unit (`-mhvx -mhvx-ieee-fp -fvectorize`; `NFCXX_STDPAR_HVX=0`: without). Its
   compiler vectorizes integer loops by itself. Its cost model never takes a float loop, so the build gives the innermost loops
   that work on floats a hint with a float's 32 lanes (`hint_float_loops` in `scripts/stdpar-build.rb`). The hint also lets the
   compiler reorder a float sum that such a loop makes: a reduction's, which `std::reduce` allows, and one in a loop of the
   program's own function, whose last bits then differ from the host's. `NFCXX_STDPAR_HVX_FLOAT=0`: no hints.
 
-What is not safe on a DSP: a pointer that the kernel makes itself or reads from other than a word of copied memory at a multiple
-of 8 bytes; a system call that reads or writes copied memory directly while the DSP's copy is newer (it fails with `EFAULT`; the
-host's own reads and writes are fine); an object built for the target that is loaded after the first loop ran. A number in
-copied memory that is the address of something in this process counts as a pointer to it, and the loop runs on the host
-(`NFCXX_CPU_TRACE=2` says why a loop did).
+What is not safe on a DSP: a system call other than those above on copied memory while the DSP's copy is newer (it fails with
+`EFAULT`), or one of them while another thread launches a loop; a pointer in memory that starts at an odd address inside its
+allocation (the steps are counted from the allocation's start); an object built for the target that is loaded after the first
+loop ran. A number in copied memory that is the address of something in this process counts as a pointer to it, and the loop
+runs on the host (`NFCXX_CPU_TRACE=2` says why a loop did).
 
 Numbers, V68 cDSP of a Radxa Dragon Q8B (4 threads) against one of the board's ARM cores (`g++ -O2`), a launch over 2^20 or 2^15
 elements, kernel time on the DSP without the transfer:
@@ -116,7 +167,7 @@ board needs no Hexagon toolchain. Nothing checks that FILE belongs to the progra
 about 1 ms on top of its kernel (the worker's round trip), and a megabyte that crosses about 30 ms. That is still more than one
 of the board's ARM cores needs for the loops of the table, so the DSP frees the ARM cores but does not beat one of them there.
 
-Tests: `tests/cuda/cpu/run.sh` and `tests/cuda/hexagon/run.sh` run `tests/cuda/stdpar/algo.cpp` and `mirror.cpp` for their target.
+Tests: `tests/cuda/cpu/run.sh` and `tests/cuda/hexagon/run.sh` run `tests/cuda/stdpar/algo.cpp`, `mirror.cpp` and `math.cpp` for their target.
 
 ## stdexec
 

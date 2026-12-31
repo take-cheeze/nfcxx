@@ -527,7 +527,8 @@ as struct fields. The
 same types describe call-effect arguments, such as `(read (array 16 unsigned_char))`. Pointers do not recursively embed their pointee, so self-referential pointer
 types are valid. By-value cycles, missing nested layouts, duplicate fields/layouts, and out-of-bounds
 fields are errors. Overlapping or unaligned fields, empty arrays, and union descriptors are refused.
-This excludes packed layouts and overlapping empty subobjects for now.
+This excludes packed layouts and overlapping empty subobjects for now. The one overlap that is described is a base
+whose tail padding a later field reuses ("Tail padding of a base" below).
 
 A union is a field type of its own, `(union-of SIZE ALIGN ALT...)`: its alternatives overlap at the
 union's offset (an alternative larger than the union is an error). No byte of it is required, so a
@@ -538,7 +539,7 @@ its bytes are required as a scalar field's are (`union_of_scalar*.ir`). If the f
 out (below), the rule sees only the listed ones. Each alternative's struct subobjects are declared at the union's offset, so a borrow of
 one of them matches, and requires that alternative's own fields
 (`tests/pathb-borrow/layouts/union_of_*.ir`). The list may be empty: the C++ frontend leaves out a
-member it does not describe (a bit-field, an `__int128`, a struct without a record), so a borrow of
+member it does not describe (a bit-field, a `_Float16`, a struct without a record), so a borrow of
 that member there is refused (`union_of_omitted.ir`).
 
 **Union objects.** A union that a slot holds or points to (a parameter `std::_Any_data &`, a local `union Cell`) has a record
@@ -552,6 +553,101 @@ type. A template's `addr` argument still names a union object as `void` (the con
 `_M_get_pointer` say only whose address the result is). `tests/pathb-borrow/members/union_object_*.cpp`. What it does not give:
 a read of a member through the reference needs the bytes, so with an array or a struct among the alternatives the argument can
 only be external memory, as for a union member of a struct.
+
+**Sixteen-byte scalar members.** A member of type `__int128`, `unsigned __int128`, `long double` (the x87 format) or `_Float128` is
+the field `(array 16 unsigned_char)`: the IR holds such a value as an object of 16 bytes (`docs/notes/pathb-int128.md`,
+`pathb-longdouble.md`), every slot and copy of one has that type, and the validators accept the field as it is (no new primitive).
+The 16 bytes are required when the struct is borrowed whole. That is what the IR writes: a store of one is a 16-byte copy, and the
+runtime helpers write all 16 bytes of their result (a `long double`'s six bytes of padding as zero, see `scripts/pathb-runtime.effects`).
+No pointer field lies in them, as in a `long`. A union member of such a type is now an alternative of its `(union-of ...)` (an
+array, so the union's bytes stay unrequired). In the census this was the reason behind 24 of the 31 structs refused for a field's
+type (14 with an `__int128` member, 10 that hold one of those by value: `std::pair<std::string, GlobalRec>`), 187 functions.
+`_Float16` and `std::bfloat16_t` members are still refused (their IR type is no primitive of the layout validators; no first-party
+struct has one). `tests/pathb-borrow/members/int128_field_*.cpp`, `longdouble_field_*.cpp`.
+
+The IR reads and writes such a member by copies (`a.total += v` is a copy out, a helper call, a copy back), which summary
+inference did not handle: with the argument tried as `init`, the copy out takes unset bytes without a diagnostic, and the use of
+the copy is reported under the local's name (`uninitialized: tmp.1`), which blames no argument, so the search ended there. The
+checker now records the argument regions a copy took unset bytes out of (`LocalLifetime#uninit_copied`), and the search moves
+such an `init` argument on to its next mode (`write`). The same holds for a struct member copied out and back
+(`P t = a.sum; ...; a.sum = t;`). The candidate is verified like any other. `members/copy_update_ok.cpp`, `copy_update_uninit.cpp`.
+
+**Flexible array members.** A last member `T v[];` (or `T v[0]`) has no byte in the object, so the record lists the members
+before it and nothing for the array: `struct Str { size_t len; char c[]; }` is `(borrow-layout (struct "Str") 8 8 (field "len" 0
+unsigned_long))`. What the checker knows of the struct is its `sizeof` bytes. An element lies outside them: a constant index is
+`local access is outside its storage range` and a computed one `pointer arithmetic requires a local array object`, both refusals,
+so a function that touches an element still has no summary and only those that keep to the header get one (four structs of
+`lib/ast/nix`, 59 functions named them). `members/flexible_array_header_ok.cpp`, `flexible_array_ret_local.cpp`,
+`flexible_array_element_refused.cpp`.
+
+**Bit-fields.** A named bit-field is a field of type `(bits BIT WIDTH)`: `WIDTH` bits (1 to 64) from bit `BIT` (0 to 7, the least
+significant first) of the byte at the field's offset, so `unsigned cap : 31; unsigned inside : 1;` at byte 12 are
+`(field "cap" 12 (bits 0 31)) (field "inside" 15 (bits 7 1))`. The record names the bits of the member, not the storage unit an
+access goes through: `(bfstore T UNIT PTR BOFF WIDTH V)` reads and writes `UNIT` bytes, which may hold other bit-fields, padding,
+or an ordinary member (`struct { unsigned kind : 8; char tag; }` on x86-64), and writes all of them back as they were but its own
+bits. So bit-fields may share a byte but no bit, no other field lies in a byte that holds a bit of one (both are refused,
+`overlapping semantic fields`), and a byte with a bit of a bit-field is one a whole-object borrow requires; its other bits are
+padding. An unnamed bit-field is padding and is not listed (a zero-width one only ends the unit). A record with a bit-field is
+the same in the three validators (`BorrowLayouts` in `scripts/pathb-borrowck.rb`, in `scripts/pathb-qbe-emit.rb` and in
+`tests/mruby/oracle/pathb-qbe-emit.rb`).
+
+The checker keeps a state for each byte, and a byte of a bit-field's has one more: `bits:M`, some of its bits set (the mask `M`)
+and the others not. A `bfstore` on a local or an argument sets its own bits: the byte goes from `uninitialized` to `bits:M`, from
+`bits:M` to the union, and to `initialized` once every bit of it that the layout gives to a bit-field is set. A `bfload` requires
+its own bits (an `initialized` byte, or a `bits:M` that holds them), and any other read of the byte (a load of the unit, a borrow
+of the struct) takes `bits:M` as uninitialized. A copy of the struct carries each byte's state over, `bits:M` too, and a join
+keeps both states, as for any byte. This is
+the precise rule, not "a `bfstore` needs its unit initialized" (the unit is read by the machine code, not by the program:
+`Bits() : cap(0), inside(0) {}` would be a false `uninitialized`) and not "a `bfstore` initializes its unit" (a read of
+`inside` after a store to `cap` alone would be missed: `members/bit_field_unset.cpp` reports it). It is sound for initialization
+because a bit is taken as set only after a store of the bytes or a `bfstore` whose range holds it, on every path. No pointer
+lies in a bit-field, so no provenance is involved: the value stored must be a scalar, and the bytes hold no pointer field.
+The loans of the object are asked about the bytes that hold the access's bits, not about the unit, so `char *t = &m.tag;
+m.kind = 1; *t = 'y';` is no conflict. With `--lenient-init` a `bfload` is an error only where a byte's bits are unset on every
+path, as other reads are. What stays refused: a bit-field access to a local without a record or to bits its record does not give
+to a bit-field (a bit-field member of a union, which `(union-of ...)` leaves out; `layouts/bits_field_undescribed.ir`), a
+`bfload` through a dynamic index (`a[i].flag` of a local array; the store is taken as a store at a dynamic index is, and a local
+array of such structs has no record of its own so far), a derived class whose bit-field lies in its base's tail padding
+("Tail padding of a base" below is for other members), the volatile forms, and in the frontend a bit-field wider than 64 bits or of a 128-bit type (they are not read with `bfload`) and one
+that EDG lays out where `ir_bf_layout` finds no unit. Before, a struct with a bit-field had no record: `nfcast::js::PropList` and
+`nfcast::js::Object` (`lib/ast/js/nfcast_js_impl.hpp`) kept every function with such a parameter without a summary.
+`tests/pathb-borrow/members/bit_field_*.cpp`, `tests/pathb-borrow/layouts/bits_field*.ir`.
+
+**Tail padding of a base.** The Itanium ABI places a derived class's member in the tail padding of a non-POD base:
+`struct Expr { virtual ~Expr(); uint32_t pos; }` has size 16 and 12 bytes of data, and `struct ExprVar : Expr { uint32_t name; }`
+has `name` at offset 12, inside the 16 bytes of its `Expr`. Such a base is a field of five elements,
+`(field "<base0>" 0 (struct "Expr") 12)`: the base's own type, of which this object holds the first 12 bytes (its data size, the
+size of EDG's `__b_N` copy of the base). The front end writes it only where a later field does start inside the base's size, and
+only for a base (a `[[no_unique_address]]` member's padding stays refused). The validator (the same in the checker and both
+emitters) accepts the form for a struct type whose values all end within the data size (every scalar, pointer, array and union of
+the base, at any depth; a wrong size is malformed IR), counts the field as that many bytes, and refuses every other overlap as before
+(`layouts/overlap.ir`, `layouts/tail_base*.ir`). So the bytes cut off are padding of the base and nothing else, and they belong to the
+later fields.
+What changes is what a base object *is*. A class that is cut somewhere in the module, and every base of it that ends where
+it ends, has an **extent** (`BorrowLayouts#extent`, the least data size it is cut to), and wherever such a type is reached by its
+type it is its extent, not its size: a parameter's region `*%N` is 12 bytes, so is a loan of `(struct "Expr")`, a `read`, `write`
+or `init` argument of a call, a returned alias of the whole argument, and the receiver of a virtual call's join. A slot of the type
+keeps its 16 bytes; the other 4 are padding no typed access reaches. This is the object model of C++ itself (a base subobject
+is potentially overlapping, and `*a = *b` through `Expr *` is lowered to a `memcpy` of 12 bytes), and it is what keeps both
+directions right: the base constructor's `init` leaves `name` unset and a derived constructor's store sets it
+(`members/tail_padding_uninit.cpp`: a read of it before is still `uninitialized`), a reference to `name` may be held across a call of a
+base method (`members/tail_padding_ok.cpp`, `tail_padding_virtual_ok.cpp`), while a reference to a member of the base still
+conflicts with it (`tail_padding_conflict.cpp`) and a pointer into an ended object is still reported
+(`tail_padding_dangling.cpp`). It is sound for the callee because its region is 12 bytes: a body that touches the bytes after
+them through a pointer to the base (`memset(this, 0, sizeof *this)`, a cast down to the derived class) is outside its storage
+range and refused (`tail_padding_downcast_refused.cpp`), so a summary of it never claims less than it does. Two copies do pass the data size, because the front end
+copies `sizeof` bytes out of an lvalue (`Expr t = *p;`) and into a return slot (`return t;`): the first reads the region's 12
+bytes and leaves the 4 it puts in `t`'s padding unset, the second writes the region's 12 bytes, and a call whose return slot is
+not a complete object (a later field of its root has a value in those 4 bytes) is refused (`result written into a base whose
+tail padding is reused`; EDG itself builds such a base in a temporary and copies its data size). A copy reads no more than it
+writes, and a copy of `sizeof` bytes into a whole object of such a class (`Expr t = v;`, an `ExprVar` sliced) reads the class's
+own bytes only: the rest lands in `t`'s padding and is left unset, so a live reference to `v.name` is no conflict
+(`members/tail_padding_copy_ok.cpp`). Where the destination is not a described local (`new Expr(v)`: heap memory), the IR does
+not tell that slice from a copy of the whole `ExprVar`, so with a live exclusive loan of nothing but `v.name` the copy is refused
+(`copy of a class or of its base, whose tail padding holds a borrowed member`, `tail_padding_slice_heap_refused.cpp`), not
+reported as a conflict that may be false. A counted argument (`(counted T K)`) of such a class is refused, since array elements
+are whole objects at their size apart. Extents are per module: a
+class no record of the module cuts is its whole size, as before, so a module without such a class is checked exactly as it was.
 
 A slot using a known layout must match its size and provide sufficient alignment. Known aggregate
 borrows must identify the root object or a declared nested subobject of the requested type at the
@@ -587,20 +683,20 @@ within its object. A direct non-virtual base is such a member: it is listed as `
 offset, with its own record, as the record of the struct that derives from it. An empty member or base
 takes no bytes and is not listed. A union member is a `(union-of ...)` field of its members' types,
 named `<unionN>` when the union is anonymous; this is how `std::string`'s inline buffer and
-`std::vector<T>::_Temporary_value`'s storage for a `T` are described. A struct with a virtual base, a
-bit-field, a `long double` member, an unnamed member other than a union, or two members of one name
+`std::vector<T>::_Temporary_value`'s storage for a `T` are described. A bit-field is a `(bits BIT WIDTH)`
+field ("Bit-fields" above). A struct with a virtual base, a `_Float16` member, an unnamed member other than a union, or two members of one name
 (a lambda's captured pack) gets none, and the checker keeps
 requiring all of its bytes. A class from a system header with a virtual base, directly or through a
 base (`std::ostream`, `std::ostringstream`), gets an opaque record instead: one field `<bytes>`, an
 `unsigned_char` array over the whole object. The checker treats such a record as it treats a struct
 without one (its bytes are untyped, so its `std::ostream` base may be borrowed at offset 0 as its own
 type), but the struct now has a size, so a contract may name it (`scripts/pathb-stdio.effects`, "C++
-output streams"). A first-party class with a virtual base still gets no record. So does a class whose own member reuses the tail padding of a non-POD base. A non-POD
+output streams"). A first-party class with a virtual base still gets no record. A non-POD
 base (one with a user-provided constructor or destructor, such as `std::_Optional_payload_base<T>`) is stored by EDG as a
 field of a copy of the base "without its tail padding" (`__b_N`), a type of its own and smaller than the base. When no
 member of the derived class reuses that padding, the base's real object fits in its place, so the record lists the real
-base type at that offset (`<baseN>`); if a member does reuse it, that member overlaps the base's field and the class gets
-no record (`tests/pathb-ir/borrow/optional_layout.cpp`, `Reuse`). This is what gives `std::optional<T>`, its bases
+base type at that offset (`<baseN>`); if a member does reuse it, the base's field says how many bytes are the base's
+(`(field "<base0>" 0 (struct "B") 12)`, see "Tail padding of a base" above; `tests/pathb-ir/borrow/optional_layout.cpp`, `Reuse`). This is what gives `std::optional<T>`, its bases
 `_Optional_base` and `_Optional_payload`, and any struct that holds one a record: `_Optional_payload_base<T>` is
 `(field "_M_payload" 0 (union-of ...)) (field "_M_engaged" N bool)`. The union's alternatives are an empty struct and `T`, so
 it is never the scalar-only union whose bytes are required: the payload is padding to a whole-object borrow, and the
@@ -611,7 +707,8 @@ refusal, because the inferred summaries of its members take the object as an ext
 cannot pass (`external-only call argument may name local storage`); a contract for `std::optional` is separate work.
 What the layout buys is that every contract naming a struct that holds an optional can be stated, so a
 `std::vector<S>`'s construction, destruction, `operator[]` and `resize` check. `NFCXX_LAYOUT_DEBUG=1` prints, on standard
-error, the source line of `ir_layout_record` that rejected each struct (`layout-reject (struct "N") line L`). Distinct types that
+error, the source line of `ir_layout_record` that rejected each struct (`layout-reject (struct "N") line L`), and for a field whose
+type is not described the field and the type (`layout-field (struct "N") field "F" size S type T`). Distinct types that
 print under one name, such as a local struct in each instance of a function template, share a
 record when their records agree. Otherwise neither gets one, and neither does any struct that
 holds one. A record the frontend prints therefore never makes the checker refuse. Before bases and
@@ -4459,7 +4556,8 @@ Calls and places that need no contract, in the same mode:
 - A null constant for an argument that an inferred summary reads or writes. The body was checked for an argument that is there, which
   is all that it can touch.
 - `__cxa_vec_ctor` of at most 64 elements, with a constructor that has a summary, does not throw, and no destructor: that many calls of it.
-- A bit-field of external memory. One of a local is still refused, since the layout does not describe it.
+- A bit-field of external memory. (One of a local was refused then, since the layout did not describe it; it is checked since
+  "Bit-fields" in "Semantic struct layouts".)
 
 A `closed` candidate whose only fault is that it touches external memory is taken as the `open` one without a second run. The search costs
 more all the same: on the 14 files below the native checker takes about 1.5 to 4.5 times as long as before (`nfcast_nodes.cpp` 21 and 86 s,
@@ -4477,7 +4575,7 @@ take 1590 s in all, two at a time, 2762 s without them, and 1019 s before this s
 
 No file has a new report. What is left, by size: external functions that are given the address of a local (a summary would have to come from
 another translation unit); classes whose destructor releases memory (a summary would have to say what it releases, and the caller to
-know which pointers came from the object); pointers of unknown value; bit-fields of locals; an object that holds a pointer into itself.
+know which pointers came from the object); pointers of unknown value; bit-fields of locals (checked since "Bit-fields" in "Semantic struct layouts"); an object that holds a pointer into itself.
 `--per-function` prints `FNNOSUMMARY`, the function and why each candidate was refused, for a function that got no summary.
 
 ### Speed

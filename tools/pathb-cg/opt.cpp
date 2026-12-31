@@ -5312,13 +5312,18 @@ void optimize(Module &m, Fn &f) {
     loops = has_loops(f);
   }
   bool vec = false;
-  if (loops && profitable(opt, {16, 120, 1}) && vectorize(f, opt)) {
+  Options vopt = opt;
+  if (opt.dispatch) vopt.avxsym = m.sym(opt.arch == R64 ? "__pathb_rvv" : "__pathb_avx2");   // (this module's: a thread of the compiler has its own)
+  if (loops && profitable(opt, {16, 120, 1}) && vectorize(f, vopt)) {
     repair(f);
     place(f);
     vec = true;
     loops = has_loops(f);
   }
-  if (straight(f, opt)) {
+  Options sopt = opt;
+  if (opt.dispatch && opt.arch == R64) sopt.vec = false;   // (riscv64 -Yd: straight code has no test of the flag before it)
+  if (opt.neon) sopt.vec = false;   // (arm64: the loops only)
+  if (straight(f, sopt)) {
     repair(f);
     place(f);
     vec = true;

@@ -76,6 +76,7 @@ typedef struct nfc_warp {
 void nfc_rt_barrier(nfc_thr *T);
 void nfc_rt_exchange(nfc_thr *T);
 void nfc_rt_trap(nfc_thr *T);
+int nfc_rt_printf(nfc_thr *T, const char *format, ...);   // a kernel's printf
 
 // A module: its kernels, its variables in global memory, and its scheduler (kernel_rt.c is part of every module).
 typedef struct { const char *name; void (*fn)(nfc_thr *); u32 args_size, shared_size, flags, stack, nparams; const u32 *params; } nfc_kernel;
@@ -303,6 +304,236 @@ NFC_INLINE f64 nfc_sqrt(nfc_thr *T, f64 a) { (void)T; return __builtin_sqrt(a); 
 NFC_D1(fabs, __builtin_fabs(a)) NFC_D1(floor, __builtin_floor(a)) NFC_D1(ceil, __builtin_ceil(a)) NFC_D1(trunc, __builtin_trunc(a))
 NFC_D1(rint, __builtin_rint(a)) NFC_D2(fmin, __builtin_fmin(a, b)) NFC_D2(fmax, __builtin_fmax(a, b))
 NFC_INLINE f64 nfc_fma(nfc_thr *T, f64 a, f64 b, f64 c) { (void)T; return __builtin_fma(a, b, c); }
+// and the rest of the C library's math, which a processor has (lib/stdpar's loops on it; a GPU's kernels have their own)
+NFC_D1(exp, __builtin_exp(a)) NFC_D1(exp2, __builtin_exp2(a)) NFC_D1(expm1, __builtin_expm1(a)) NFC_D1(log, __builtin_log(a))
+NFC_D1(log2, __builtin_log2(a)) NFC_D1(log10, __builtin_log10(a)) NFC_D1(log1p, __builtin_log1p(a)) NFC_D1(sin, __builtin_sin(a))
+NFC_D1(cos, __builtin_cos(a)) NFC_D1(tan, __builtin_tan(a)) NFC_D1(asin, __builtin_asin(a)) NFC_D1(acos, __builtin_acos(a))
+NFC_D1(atan, __builtin_atan(a)) NFC_D1(sinh, __builtin_sinh(a)) NFC_D1(cosh, __builtin_cosh(a)) NFC_D1(tanh, __builtin_tanh(a))
+NFC_D1(cbrt, __builtin_cbrt(a)) NFC_D1(erf, __builtin_erf(a)) NFC_D1(erfc, __builtin_erfc(a)) NFC_D1(round, __builtin_round(a))
+NFC_D2(pow, __builtin_pow(a, b)) NFC_D2(atan2, __builtin_atan2(a, b)) NFC_D2(hypot, __builtin_hypot(a, b)) NFC_D2(fmod, __builtin_fmod(a, b))
+NFC_D2(copysign, __builtin_copysign(a, b))
+NFC_F1(sinf, __builtin_sinf(a)) NFC_F1(cosf, __builtin_cosf(a)) NFC_F1(tanf, __builtin_tanf(a)) NFC_F1(asinf, __builtin_asinf(a))
+NFC_F1(acosf, __builtin_acosf(a)) NFC_F1(atanf, __builtin_atanf(a)) NFC_F1(sinhf, __builtin_sinhf(a)) NFC_F1(coshf, __builtin_coshf(a))
+NFC_F1(tanhf, __builtin_tanhf(a)) NFC_F1(c_exp2f, __builtin_exp2f(a)) NFC_F1(expm1f, __builtin_expm1f(a)) NFC_F1(log10f, __builtin_log10f(a))
+NFC_F1(log1pf, __builtin_log1pf(a)) NFC_F1(cbrtf, __builtin_cbrtf(a)) NFC_F1(erff, __builtin_erff(a)) NFC_F1(erfcf, __builtin_erfcf(a))
+NFC_F1(roundf, __builtin_roundf(a))
+NFC_F2(powf, __builtin_powf(a, b)) NFC_F2(atan2f, __builtin_atan2f(a, b)) NFC_F2(hypotf, __builtin_hypotf(a, b)) NFC_F2(fmodf, __builtin_fmodf(a, b))
+NFC_F2(copysignf, __builtin_copysignf(a, b))
+// and what a kernel may call of it besides (cuda-rewrite's builtins under __NFCXX_CPU__)
+NFC_D1(asinh, __builtin_asinh(a)) NFC_D1(acosh, __builtin_acosh(a)) NFC_D1(atanh, __builtin_atanh(a)) NFC_D1(lgamma, __builtin_lgamma(a))
+NFC_D1(tgamma, __builtin_tgamma(a)) NFC_D1(logb, __builtin_logb(a)) NFC_D1(nearbyint, __builtin_nearbyint(a))
+NFC_D2(fdim, __builtin_fdim(a, b)) NFC_D2(remainder, __builtin_remainder(a, b)) NFC_D2(nextafter, __builtin_nextafter(a, b))
+NFC_F1(asinhf, __builtin_asinhf(a)) NFC_F1(acoshf, __builtin_acoshf(a)) NFC_F1(atanhf, __builtin_atanhf(a)) NFC_F1(lgammaf, __builtin_lgammaf(a))
+NFC_F1(tgammaf, __builtin_tgammaf(a)) NFC_F1(logbf, __builtin_logbf(a))
+NFC_F2(fdimf, __builtin_fdimf(a, b)) NFC_F2(remainderf, __builtin_remainderf(a, b)) NFC_F2(nextafterf, __builtin_nextafterf(a, b))
+NFC_F1(c_expf, __builtin_expf(a)) NFC_F1(c_logf, __builtin_logf(a)) NFC_F1(c_log2f, __builtin_log2f(a)) NFC_F1(c_fabsf, __builtin_fabsf(a))
+NFC_F1(c_floorf, __builtin_floorf(a)) NFC_F1(c_ceilf, __builtin_ceilf(a)) NFC_F1(c_rintf, __builtin_rintf(a))
+NFC_F2(c_fminf, __builtin_fminf(a, b)) NFC_F2(c_fmaxf, __builtin_fmaxf(a, b))
+// (the Bessel functions are no builtins of every compiler: the C library's, by their symbols)
+extern double nfc_libm_j0(double) __asm__("j0");
+extern double nfc_libm_j1(double) __asm__("j1");
+extern double nfc_libm_y0(double) __asm__("y0");
+extern double nfc_libm_y1(double) __asm__("y1");
+extern double nfc_libm_jn(int, double) __asm__("jn");
+extern double nfc_libm_yn(int, double) __asm__("yn");
+NFC_D1(j0, nfc_libm_j0(a)) NFC_D1(j1, nfc_libm_j1(a)) NFC_D1(y0, nfc_libm_y0(a)) NFC_D1(y1, nfc_libm_y1(a))
+NFC_INLINE f64 nfc_jn(nfc_thr *T, i32 n, f64 a) { (void)T; return nfc_libm_jn(n, a); }
+NFC_INLINE f64 nfc_yn(nfc_thr *T, i32 n, f64 a) { (void)T; return nfc_libm_yn(n, a); }
+NFC_INLINE i32 nfc_ilogb(nfc_thr *T, f64 a) { (void)T; return __builtin_ilogb(a); }
+NFC_INLINE i32 nfc_ilogbf(nfc_thr *T, f32 a) { (void)T; return __builtin_ilogbf(a); }
+NFC_INLINE f64 nfc_scalbn(nfc_thr *T, f64 a, i32 n) { (void)T; return __builtin_scalbn(a, n); }
+NFC_INLINE f32 nfc_scalbnf(nfc_thr *T, f32 a, i32 n) { (void)T; return __builtin_scalbnf(a, n); }
+// the C library's heap: a kernel's malloc and free, new and delete (on a DSP the DSP's)
+NFC_INLINE void *nfc_malloc(nfc_thr *T, u64 n) { (void)T; return __builtin_malloc((__SIZE_TYPE__)n); }
+NFC_INLINE void nfc_free(nfc_thr *T, void *p) { (void)T; __builtin_free(p); }
+
+// ---- __int128 and long double in a kernel (the front end's calls, be/nfcxx_ldrt.c on the host): a 128-bit integer is 16 bytes
+// in memory, and every operation is a call with pointers to its operands, the result written through the first. Two words
+// here, since a DSP's compiler has no 128-bit type. A zero divisor, a shift count outside 0 .. 127 and a conversion of a value
+// that does not fit trap.
+typedef struct { u64 lo, hi; } nfc_w128;
+NFC_INLINE nfc_w128 nfc_w128_rd(const void *p) { nfc_w128 v; __builtin_memcpy(&v, p, 16); return v; }
+NFC_INLINE void nfc_w128_wr(void *p, nfc_w128 v) { __builtin_memcpy(p, &v, 16); }
+NFC_INLINE u64 nfc_mulhi64(u64 x, u64 y) {
+  const u64 a = x >> 32, b = x & 0xffffffffu, c = y >> 32, d = y & 0xffffffffu;
+  const u64 bd = b * d, ad = a * d, bc = b * c, mid = (bd >> 32) + (ad & 0xffffffffu) + (bc & 0xffffffffu);
+  return a * c + (ad >> 32) + (bc >> 32) + (mid >> 32);
+}
+NFC_INLINE nfc_w128 nfc_w128_add(nfc_w128 a, nfc_w128 b) { nfc_w128 r; r.lo = a.lo + b.lo; r.hi = a.hi + b.hi + (r.lo < a.lo); return r; }
+NFC_INLINE nfc_w128 nfc_w128_sub(nfc_w128 a, nfc_w128 b) { nfc_w128 r; r.lo = a.lo - b.lo; r.hi = a.hi - b.hi - (a.lo < b.lo); return r; }
+NFC_INLINE nfc_w128 nfc_w128_neg(nfc_w128 a) { nfc_w128 z = {0, 0}; return nfc_w128_sub(z, a); }
+NFC_INLINE nfc_w128 nfc_w128_shl(nfc_w128 a, unsigned n) {
+  nfc_w128 r;
+  if (n == 0) return a;
+  if (n >= 64) { r.hi = a.lo << (n - 64); r.lo = 0; } else { r.hi = (a.hi << n) | (a.lo >> (64 - n)); r.lo = a.lo << n; }
+  return r;
+}
+NFC_INLINE nfc_w128 nfc_w128_shr(nfc_w128 a, unsigned n) {
+  nfc_w128 r;
+  if (n == 0) return a;
+  if (n >= 64) { r.lo = a.hi >> (n - 64); r.hi = 0; } else { r.lo = (a.lo >> n) | (a.hi << (64 - n)); r.hi = a.hi >> n; }
+  return r;
+}
+NFC_INLINE int nfc_w128_ltu(nfc_w128 a, nfc_w128 b) { return a.hi < b.hi || (a.hi == b.hi && a.lo < b.lo); }
+NFC_INLINE int nfc_w128_lts(nfc_w128 a, nfc_w128 b) { return (i64)a.hi < (i64)b.hi || (a.hi == b.hi && a.lo < b.lo); }
+// the quotient, and the remainder through rem: a bit of the quotient a step
+NFC_INLINE nfc_w128 nfc_w128_divu(nfc_w128 a, nfc_w128 b, nfc_w128 *rem) {
+  nfc_w128 q = {0, 0}, r = {0, 0};
+  if (!(b.lo | b.hi)) __builtin_trap();
+  for (int k = 127; k >= 0; k--) {
+    r = nfc_w128_shl(r, 1);
+    r.lo |= (k >= 64 ? a.hi >> (k - 64) : a.lo >> k) & 1u;
+    if (!nfc_w128_ltu(r, b)) { r = nfc_w128_sub(r, b); if (k >= 64) q.hi |= (u64)1 << (k - 64); else q.lo |= (u64)1 << k; }
+  }
+  *rem = r;
+  return q;
+}
+#define NFC_I128_BIN(name, ...) NFC_INLINE void nfc_##name(nfc_thr *T, void *d, const void *pa, const void *pb) { \
+    (void)T; const nfc_w128 a = nfc_w128_rd(pa), b = nfc_w128_rd(pb); nfc_w128 r; (void)a; (void)b; __VA_ARGS__; nfc_w128_wr(d, r); }
+NFC_I128_BIN(i128_add, r = nfc_w128_add(a, b)) NFC_I128_BIN(i128_sub, r = nfc_w128_sub(a, b))
+NFC_I128_BIN(i128_mul, (r.lo = a.lo * b.lo, r.hi = nfc_mulhi64(a.lo, b.lo) + a.lo * b.hi + a.hi * b.lo))
+NFC_I128_BIN(i128_and, (r.lo = a.lo & b.lo, r.hi = a.hi & b.hi)) NFC_I128_BIN(i128_or, (r.lo = a.lo | b.lo, r.hi = a.hi | b.hi))
+NFC_I128_BIN(i128_xor, (r.lo = a.lo ^ b.lo, r.hi = a.hi ^ b.hi))
+NFC_I128_BIN(i128_div_u, { nfc_w128 m; r = nfc_w128_divu(a, b, &m); }) NFC_I128_BIN(i128_rem_u, { nfc_w128 m; (void)nfc_w128_divu(a, b, &m); r = m; })
+NFC_I128_BIN(i128_div_s, { nfc_w128 m; const int na = (i64)a.hi < 0, nb = (i64)b.hi < 0;
+                      r = nfc_w128_divu(na ? nfc_w128_neg(a) : a, nb ? nfc_w128_neg(b) : b, &m); if (na != nb) r = nfc_w128_neg(r); })
+NFC_I128_BIN(i128_rem_s, { nfc_w128 m; const int na = (i64)a.hi < 0, nb = (i64)b.hi < 0;
+                      (void)nfc_w128_divu(na ? nfc_w128_neg(a) : a, nb ? nfc_w128_neg(b) : b, &m); r = na ? nfc_w128_neg(m) : m; })
+NFC_INLINE void nfc_i128_neg(nfc_thr *T, void *d, const void *a) { (void)T; nfc_w128_wr(d, nfc_w128_neg(nfc_w128_rd(a))); }
+NFC_INLINE void nfc_i128_not(nfc_thr *T, void *d, const void *a) { (void)T; nfc_w128 v = nfc_w128_rd(a); v.lo = ~v.lo; v.hi = ~v.hi; nfc_w128_wr(d, v); }
+NFC_INLINE void nfc_i128_copy(nfc_thr *T, void *d, const void *a) { (void)T; nfc_w128_wr(d, nfc_w128_rd(a)); }
+NFC_INLINE void nfc_i128_shl(nfc_thr *T, void *d, const void *a, i64 n) { (void)T; if (n < 0 || n > 127) __builtin_trap(); nfc_w128_wr(d, nfc_w128_shl(nfc_w128_rd(a), (unsigned)n)); }
+NFC_INLINE void nfc_i128_shr_u(nfc_thr *T, void *d, const void *a, i64 n) { (void)T; if (n < 0 || n > 127) __builtin_trap(); nfc_w128_wr(d, nfc_w128_shr(nfc_w128_rd(a), (unsigned)n)); }
+NFC_INLINE void nfc_i128_shr_s(nfc_thr *T, void *d, const void *a, i64 n) {
+  (void)T;
+  if (n < 0 || n > 127) __builtin_trap();
+  const nfc_w128 v = nfc_w128_rd(a);
+  nfc_w128 r = nfc_w128_shr(v, (unsigned)n);
+  if ((i64)v.hi < 0 && n) { const nfc_w128 ones = {~(u64)0, ~(u64)0}; const nfc_w128 fill = nfc_w128_shl(ones, 128 - (unsigned)n); r.lo |= fill.lo; r.hi |= fill.hi; }
+  nfc_w128_wr(d, r);
+}
+NFC_INLINE i32 nfc_i128_clz(nfc_thr *T, const void *a) { (void)T; const nfc_w128 v = nfc_w128_rd(a); return v.hi ? __builtin_clzll(v.hi) : v.lo ? 64 + __builtin_clzll(v.lo) : 128; }
+NFC_INLINE i32 nfc_i128_ctz(nfc_thr *T, const void *a) { (void)T; const nfc_w128 v = nfc_w128_rd(a); return v.lo ? __builtin_ctzll(v.lo) : v.hi ? 64 + __builtin_ctzll(v.hi) : 128; }
+NFC_INLINE i32 nfc_i128_popcount(nfc_thr *T, const void *a) { (void)T; const nfc_w128 v = nfc_w128_rd(a); return __builtin_popcountll(v.lo) + __builtin_popcountll(v.hi); }
+NFC_INLINE i64 nfc_i128_count(nfc_thr *T, const void *a) { (void)T; const nfc_w128 v = nfc_w128_rd(a); return v.hi || (i64)v.lo < 0 ? -1 : (i64)v.lo; }
+NFC_INLINE i32 nfc_i128_eq(nfc_thr *T, const void *a, const void *b) { (void)T; const nfc_w128 x = nfc_w128_rd(a), y = nfc_w128_rd(b); return x.lo == y.lo && x.hi == y.hi; }
+NFC_INLINE i32 nfc_i128_ne(nfc_thr *T, const void *a, const void *b) { (void)T; const nfc_w128 x = nfc_w128_rd(a), y = nfc_w128_rd(b); return x.lo != y.lo || x.hi != y.hi; }
+NFC_INLINE i32 nfc_i128_lt_u(nfc_thr *T, const void *a, const void *b) { (void)T; return nfc_w128_ltu(nfc_w128_rd(a), nfc_w128_rd(b)); }
+NFC_INLINE i32 nfc_i128_le_u(nfc_thr *T, const void *a, const void *b) { (void)T; return !nfc_w128_ltu(nfc_w128_rd(b), nfc_w128_rd(a)); }
+NFC_INLINE i32 nfc_i128_lt_s(nfc_thr *T, const void *a, const void *b) { (void)T; return nfc_w128_lts(nfc_w128_rd(a), nfc_w128_rd(b)); }
+NFC_INLINE i32 nfc_i128_le_s(nfc_thr *T, const void *a, const void *b) { (void)T; return !nfc_w128_lts(nfc_w128_rd(b), nfc_w128_rd(a)); }
+NFC_INLINE i32 nfc_i128_nz(nfc_thr *T, const void *a) { (void)T; const nfc_w128 v = nfc_w128_rd(a); return (v.lo | v.hi) != 0; }
+NFC_INLINE void nfc_i128_from_s64(nfc_thr *T, void *d, i64 v) { (void)T; nfc_w128 r; r.lo = (u64)v; r.hi = v < 0 ? ~(u64)0 : 0; nfc_w128_wr(d, r); }
+NFC_INLINE void nfc_i128_from_u64(nfc_thr *T, void *d, u64 v) { (void)T; nfc_w128 r; r.lo = v; r.hi = 0; nfc_w128_wr(d, r); }
+NFC_INLINE u64 nfc_i128_lo64(nfc_thr *T, const void *a) { (void)T; return nfc_w128_rd(a).lo; }
+// to a floating type: the top 64 bits with the rest as a sticky bit, so that the conversion rounds once
+NFC_INLINE u64 nfc_w128_top(nfc_w128 v, int *shift) {
+  if (!v.hi) { *shift = 0; return v.lo; }
+  const int s = 64 - __builtin_clzll(v.hi);
+  const nfc_w128 t = nfc_w128_shr(v, (unsigned)s), back = nfc_w128_shl(t, (unsigned)s);
+  *shift = s;
+  return t.lo | (back.lo != v.lo || back.hi != v.hi);
+}
+NFC_INLINE f64 nfc_i128_to_f64_u(nfc_thr *T, const void *a) { (void)T; int s; const u64 m = nfc_w128_top(nfc_w128_rd(a), &s); return __builtin_scalbn((f64)m, s); }
+NFC_INLINE f32 nfc_i128_to_f32_u(nfc_thr *T, const void *a) { (void)T; int s; const u64 m = nfc_w128_top(nfc_w128_rd(a), &s); return __builtin_scalbnf((f32)m, s); }
+NFC_INLINE f64 nfc_i128_to_f64_s(nfc_thr *T, const void *a) {
+  (void)T; int s; const nfc_w128 v = nfc_w128_rd(a); const int neg = (i64)v.hi < 0; const u64 m = nfc_w128_top(neg ? nfc_w128_neg(v) : v, &s);
+  const f64 r = __builtin_scalbn((f64)m, s); return neg ? -r : r;
+}
+NFC_INLINE f32 nfc_i128_to_f32_s(nfc_thr *T, const void *a) {
+  (void)T; int s; const nfc_w128 v = nfc_w128_rd(a); const int neg = (i64)v.hi < 0; const u64 m = nfc_w128_top(neg ? nfc_w128_neg(v) : v, &s);
+  const f32 r = __builtin_scalbnf((f32)m, s); return neg ? -r : r;
+}
+// from a double (toward zero): its 53 bits moved to their place
+NFC_INLINE void nfc_w128_from_f64(void *d, f64 x, int sgn) {
+  int e;
+  if (x != x) __builtin_trap();
+  const int neg = x < 0;
+  const f64 t = __builtin_trunc(neg ? -x : x);
+  if ((neg && !sgn && t != 0) || t >= (sgn ? 0x1p127 : 0x1p128)) { if (!(neg && sgn && t == 0x1p127)) __builtin_trap(); }
+  nfc_w128 r = {0, 0};
+  if (t != 0) {
+    const f64 fr = __builtin_frexp(t, &e);   // t = fr 2^e, fr in [0.5, 1)
+    r.lo = (u64)__builtin_scalbn(fr, 53);
+    r = e >= 53 ? nfc_w128_shl(r, (unsigned)(e - 53)) : nfc_w128_shr(r, (unsigned)(53 - e));
+  }
+  nfc_w128_wr(d, neg ? nfc_w128_neg(r) : r);
+}
+NFC_INLINE void nfc_i128_from_f64_s(nfc_thr *T, void *d, f64 x) { (void)T; nfc_w128_from_f64(d, x, 1); }
+NFC_INLINE void nfc_i128_from_f64_u(nfc_thr *T, void *d, f64 x) { (void)T; nfc_w128_from_f64(d, x, 0); }
+NFC_INLINE void nfc_i128_from_f32_s(nfc_thr *T, void *d, f32 x) { (void)T; nfc_w128_from_f64(d, (f64)x, 1); }
+NFC_INLINE void nfc_i128_from_f32_u(nfc_thr *T, void *d, f32 x) { (void)T; nfc_w128_from_f64(d, (f64)x, 0); }
+
+// long double: the front end's is x87's 80 bits in 16 bytes, and its constants are those bits. A processor that has the
+// type computes in it; another one (a DSP) computes in double and keeps the format in memory.
+#if defined(__x86_64__) || defined(__i386__)
+typedef long double nfc_ld;
+NFC_INLINE nfc_ld nfc_ld_rd(const void *p) { nfc_ld v = 0; __builtin_memcpy(&v, p, 10); return v; }
+NFC_INLINE void nfc_ld_wr(void *p, nfc_ld v) { __builtin_memset(p, 0, 16); __builtin_memcpy(p, &v, 10); }
+#else
+typedef f64 nfc_ld;
+NFC_INLINE nfc_ld nfc_ld_rd(const void *p) {
+  u64 m; u16 se;
+  __builtin_memcpy(&m, p, 8); __builtin_memcpy(&se, (const u8 *)p + 8, 2);
+  const int e = se & 0x7fff;
+  f64 v;
+  if (e == 0x7fff) v = (m << 1) ? __builtin_nan("") : __builtin_inf();
+  else if (!m) v = 0.0;
+  else v = __builtin_scalbn((f64)m, (e ? e : 1) - 16383 - 63);
+  return (se & 0x8000) ? -v : v;
+}
+NFC_INLINE void nfc_ld_wr(void *p, nfc_ld v) {
+  u64 m = 0; u16 se = __builtin_signbit(v) ? 0x8000 : 0;
+  if (v != v) { m = 0xc000000000000000ull; se |= 0x7fff; }
+  else if (v - v != 0) { m = 0x8000000000000000ull; se |= 0x7fff; }
+  else if (v != 0) { int e; const f64 fr = __builtin_frexp(__builtin_fabs(v), &e); m = (u64)__builtin_scalbn(fr, 53) << 11; se |= (u16)(e - 1 + 16383); }
+  __builtin_memset(p, 0, 16); __builtin_memcpy(p, &m, 8); __builtin_memcpy((u8 *)p + 8, &se, 2);
+}
+#endif
+#define NFC_LD_BIN(name, op) NFC_INLINE void nfc_##name(nfc_thr *T, void *d, const void *a, const void *b) { (void)T; nfc_ld_wr(d, nfc_ld_rd(a) op nfc_ld_rd(b)); }
+#define NFC_LD_CMP(name, op) NFC_INLINE i32 nfc_##name(nfc_thr *T, const void *a, const void *b) { (void)T; return nfc_ld_rd(a) op nfc_ld_rd(b); }
+NFC_LD_BIN(ld_add, +) NFC_LD_BIN(ld_sub, -) NFC_LD_BIN(ld_mul, *) NFC_LD_BIN(ld_div, /)
+NFC_LD_CMP(ld_eq, ==) NFC_LD_CMP(ld_ne, !=) NFC_LD_CMP(ld_lt, <) NFC_LD_CMP(ld_le, <=) NFC_LD_CMP(ld_gt, >) NFC_LD_CMP(ld_ge, >=)
+NFC_INLINE void nfc_ld_neg(nfc_thr *T, void *d, const void *a) { (void)T; nfc_ld_wr(d, -nfc_ld_rd(a)); }
+NFC_INLINE i32 nfc_ld_nz(nfc_thr *T, const void *a) { (void)T; return nfc_ld_rd(a) != 0; }
+NFC_INLINE i32 nfc_ld_isunordered(nfc_thr *T, const void *a, const void *b) { (void)T; const nfc_ld x = nfc_ld_rd(a), y = nfc_ld_rd(b); return x != x || y != y; }
+NFC_INLINE void nfc_ld_from_s64(nfc_thr *T, void *d, i64 v) { (void)T; nfc_ld_wr(d, (nfc_ld)v); }
+NFC_INLINE void nfc_ld_from_u64(nfc_thr *T, void *d, u64 v) { (void)T; nfc_ld_wr(d, (nfc_ld)v); }
+NFC_INLINE void nfc_ld_from_f32(nfc_thr *T, void *d, f32 v) { (void)T; nfc_ld_wr(d, (nfc_ld)v); }
+NFC_INLINE void nfc_ld_from_f64(nfc_thr *T, void *d, f64 v) { (void)T; nfc_ld_wr(d, (nfc_ld)v); }
+NFC_INLINE f32 nfc_ld_to_f32(nfc_thr *T, const void *a) { (void)T; return (f32)nfc_ld_rd(a); }
+NFC_INLINE f64 nfc_ld_to_f64(nfc_thr *T, const void *a) { (void)T; return (f64)nfc_ld_rd(a); }
+// between the two: the words as two products by powers of two, and back by a quotient
+NFC_INLINE void nfc_i128_to_ld_u(nfc_thr *T, void *d, const void *a) { (void)T; const nfc_w128 v = nfc_w128_rd(a); nfc_ld_wr(d, (nfc_ld)v.hi * (nfc_ld)0x1p64 + (nfc_ld)v.lo); }
+NFC_INLINE void nfc_i128_to_ld_s(nfc_thr *T, void *d, const void *a) {
+  (void)T; nfc_w128 v = nfc_w128_rd(a); const int neg = (i64)v.hi < 0;
+  if (neg) v = nfc_w128_neg(v);
+  const nfc_ld r = (nfc_ld)v.hi * (nfc_ld)0x1p64 + (nfc_ld)v.lo;
+  nfc_ld_wr(d, neg ? -r : r);
+}
+NFC_INLINE void nfc_w128_from_ld(void *d, nfc_ld x, int sgn) {
+  if (x != x) __builtin_trap();
+  const int neg = x < 0;
+  nfc_ld t = neg ? -x : x;
+  if ((neg && !sgn && t >= 1) || t >= (nfc_ld)(sgn ? 0x1p127 : 0x1p128)) { if (!(neg && sgn && t == (nfc_ld)0x1p127)) __builtin_trap(); }
+  nfc_w128 r;
+  r.hi = (u64)(t * (nfc_ld)0x1p-64);
+  r.lo = (u64)(t - (nfc_ld)r.hi * (nfc_ld)0x1p64);
+  nfc_w128_wr(d, neg ? nfc_w128_neg(r) : r);
+}
+NFC_INLINE void nfc_i128_from_ld_s(nfc_thr *T, void *d, const void *a) { (void)T; nfc_w128_from_ld(d, nfc_ld_rd(a), 1); }
+NFC_INLINE void nfc_i128_from_ld_u(nfc_thr *T, void *d, const void *a) { (void)T; nfc_w128_from_ld(d, nfc_ld_rd(a), 0); }
+// (to an integer of `bits` bits, toward zero: a NaN or a value that does not fit traps)
+NFC_INLINE i64 nfc_ld_to_s(nfc_thr *T, const void *a, i32 bits) {
+  (void)T; const nfc_ld v = nfc_ld_rd(a), lim = (nfc_ld)__builtin_scalbn(1.0, bits - 1);
+  if (!(v > -lim - 1 && v < lim)) __builtin_trap();
+  return (i64)v;
+}
+NFC_INLINE u64 nfc_ld_to_u(nfc_thr *T, const void *a, i32 bits) {
+  (void)T; const nfc_ld v = nfc_ld_rd(a), lim = (nfc_ld)__builtin_scalbn(1.0, bits);
+  if (!(v > -1 && v < lim)) __builtin_trap();
+  return (u64)v;
+}
 NFC_INLINE u32 nfc_rmi_u32(nfc_thr *T, f32 a) { (void)T; return nfc_f2u32((f64)nfc_floor1(a)); }
 NFC_INLINE i32 nfc_rni_s32(nfc_thr *T, f32 a) { (void)T; return nfc_f2i32((f64)nfc_rint1(a)); }
 // Directed rounding: the nearest float f of the exact value d + e (d the nearest double), moved down where it is above.
