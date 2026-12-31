@@ -184,6 +184,20 @@ void k(){
   auto e = std::bind(g, std::placeholders::_2, std::placeholders::_1);
 }
 XEOF
+cat > "$TMP/options9/src/casts.cc" <<'XEOF'
+#include <vector>
+int h();
+void g(int a, unsigned b, std::vector<int> v, int c) {
+  bool r;
+  r = static_cast<int>(v.size()) > b;
+  r = static_cast<int>(v.size()) > c;
+  r = static_cast<int>(b) == h();
+  r = static_cast<unsigned>(h()) == b;
+  r = static_cast<unsigned>(h()) == c;
+  r = static_cast<long>(b) == c;
+  r = static_cast<unsigned long>(a) == v.size();
+}
+XEOF
 options9_case "startswith" abseil-string-find-startswith find.cc c++17 "" "" "1" <<'XEOF'
 find.cc:10:7: warning: use absl::StartsWith instead of find() == 0
 find.cc:11:7: warning: use !absl::StartsWith instead of find() != 0
@@ -664,5 +678,25 @@ int g(int a,int b);
 void k(){
   auto d = [](auto && PH1, auto && PH2, auto && ...) { return g(std::forward<decltype(PH1)>(PH1), std::forward<decltype(PH2)>(PH2)); };
   auto e = [](auto && PH1, auto && PH2, auto && ...) { return g(std::forward<decltype(PH2)>(PH2), std::forward<decltype(PH1)>(PH1)); };
+}
+XEOF
+options9_case "sign explicit casts" modernize-use-integer-sign-comparison casts.cc c++20 "" "" "1" <<'XEOF'
+casts.cc:10:7: warning: comparison between 'signed' and 'unsigned' integers
+casts.cc:5:7: warning: comparison between 'signed' and 'unsigned' integers
+casts.cc:6:7: warning: comparison between 'signed' and 'unsigned' integers
+casts.cc:8:7: warning: comparison between 'signed' and 'unsigned' integers
+--- fixed
+#include <utility>
+#include <vector>
+int h();
+void g(int a, unsigned b, std::vector<int> v, int c) {
+  bool r;
+  r = std::cmp_greater(v.size(), b);
+  r = std::cmp_greater(v.size(), c);
+  r = static_cast<int>(b) == h();
+  r = std::cmp_equal(h(), b);
+  r = static_cast<unsigned>(h()) == c;
+  r = std::cmp_equal(b, c);
+  r = static_cast<unsigned long>(a) == v.size();
 }
 XEOF

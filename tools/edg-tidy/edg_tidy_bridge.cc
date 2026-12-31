@@ -2250,10 +2250,17 @@ static void tidy_check_wave7_operation(an_expr_node_ptr expr) {
     int sides = 0;
     for (an_expr_node_ptr o = ops; o != NULL; o = o->next) {
       an_expr_node_ptr w = tidy_as_written(o);
-      /* A written cast does not hide the signedness of what it converts. */
+      /* A written cast the comparison does not convert again counts as what it
+         casts, when that is read from an object: clang-tidy wants the implicit
+         cast under it. */
       if (w != NULL && w->kind == enk_operation && w->variant.operation.kind == eok_cast && !w->compiler_generated &&
-          w->variant.operation.operands != NULL) {
-        w = tidy_as_written(w->variant.operation.operands);
+          w->variant.operation.operands != NULL && w->type != NULL && o->type != NULL &&
+          skip_typerefs(w->type) == skip_typerefs(o->type)) {
+        an_expr_node_ptr under = tidy_as_written(w->variant.operation.operands);
+        if (under != NULL && under->type != NULL &&
+            (tidy_reads_object(under) || skip_typerefs(under->type) != skip_typerefs(w->type))) {
+          w = under;
+        }
       }
       a_type_ptr t = w && w->type ? skip_typerefs(w->type) : NULL;
       a_type_ptr to = o->type ? skip_typerefs(o->type) : NULL;
