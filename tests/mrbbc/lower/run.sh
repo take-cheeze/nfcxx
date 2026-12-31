@@ -1731,13 +1731,18 @@ if [ "$VALUE" = 8 ] && [ "$TARGET" = host ] && { [ -z "${MRBBC_LOWER_ONLY:-}" ] 
 fi
 # FE_SELF_SITE: fe_self_site.rb's fast code in place at a call on self reads no class's family number (a load at 68 of
 # the class) where the body's guard has tested the object; --no-fe-self-site has the tests at every site.
+# ATTR_SELF_SITE: attr_self_site.rb's calls on self of a reader's name have a cell of ATTR_SITE each; --no-attr-self-site
+# leaves the cells of the sends with a receiver.
 if [ "$VALUE" = 8 ] && [ "$TARGET" = host ] && { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ fe_self_site == $MRBBC_LOWER_ONLY ]]; }; then
   mrbc -o "$work/fess.rite" "$dir/fe_self_site.rb" > /dev/null 2>&1
+  mrbc -o "$work/atss.rite" "$dir/attr_self_site.rb" > /dev/null 2>&1
   fess() { "$work/lower" --value="$VALUE" --sym-names ${2:-} "$work/$3.rite" 2> /dev/null | grep -c "$1"; }
   fam_on=$(fess '(ptr int) (offset %[0-9]* 68))' "" fess)
   fam_off=$(fess '(ptr int) (offset %[0-9]* 68))' --no-fe-self-site fess)
-  if [ "$fam_on" -lt 1 ] || [ $((fam_off - fam_on)) -lt 4 ]; then
-    echo "FAIL fe_self_site: $fam_on reads of a class's family number in fe_self_site, $fam_off with --no-fe-self-site (4 or more above expected)"
+  cells_on=$(fess '^(global "mrbbc_attrsite' "" atss)
+  cells_off=$(fess '^(global "mrbbc_attrsite' --no-attr-self-site atss)
+  if [ "$fam_on" -lt 1 ] || [ $((fam_off - fam_on)) -lt 4 ] || [ "$cells_off" -lt 1 ] || [ $((cells_on - cells_off)) -lt 10 ]; then
+    echo "FAIL self sites: $fam_on reads of a class's family number in fe_self_site, $fam_off with --no-fe-self-site (4 or more above expected); $cells_on ATTR_SITE cells in attr_self_site, $cells_off with --no-attr-self-site (10 or more below expected)"
     fail=1
   fi
 fi

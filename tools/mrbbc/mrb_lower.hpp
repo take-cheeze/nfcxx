@@ -215,6 +215,9 @@ struct LowerOptions {
   // FE_SELF_SITE off (--no-fe-self-site): a method's fast code in place at a call on self (FE_INLINE) tests the class and the
   // slot count of its receiver again, as at any other call, though the body's IVAR_DIRECT guard has tested that object
   bool no_fe_self_site = false;
+  // ATTR_SELF_SITE off (--no-attr-self-site): a call on self of no argument whose name the program has a reader for has
+  // no ATTR_SITE cell: it looks the method up (its inline cache is of one receiver object, not of a class)
+  bool no_attr_self_site = false;
   // ATTR_SITE off (--no-attr-site): a send of no argument whose name the program has a reader for always looks the method up
   bool no_attr_site = false;
   bool no_def_rom = false;         // DEF_ROM off: a def table's run is made on the heap (mrbbc_def_table_slice)

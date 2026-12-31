@@ -3757,6 +3757,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           const std::string id = c.fresh();
           const std::string blk =
               in.op == mrb::OP_SSENDB ? c.reg(block_reg(x[0], n, k)) : nil_block(c, "nil" + std::to_string(in.pc));
+          std::string attr_self_done;  // (ATTR_SELF_SITE: the label the cell's read goes to, behind the call's code)
           if (direct_m >= 0) {
             // (the proof of direct_static_target: the method is the one this name is, so the branches test a constant)
             c.line("(let " + id + " int (const int " + num(direct_m) + "))");
@@ -3771,6 +3772,18 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
             }
           } else {
             const std::string ic = send_ic(sh), sym = sym_ns_arg(sh, name);  // (in this order: EVAL_ORDER)
+            // ATTR_SELF_SITE: a call on self of no argument that may be a reader's has ATTR_SITE's cell and read before its
+            // lookup, as a send with a receiver has (lower_send): the lookup's own cache is of one object, so a method that
+            // runs on many objects (a Struct's own method reading its members) looked the reader up at every call. The cell
+            // learns a public reader of a plain object of the class (mrbbc_attr_site_learn), which a call on self finds too.
+            // Only SSEND0: a destructured SSEND (mret_site) reads its spread flag after the call, which the cell's read jumps over.
+            if (g_attr_self_site && in.op == mrb::OP_SSEND0 && (kind == Kind::Method || kind == Kind::Block) && c.attr_cell.empty() &&
+                ca.argv == c.reg(x[0]) && attr_site_wanted(sh, name, 0, 0, false, SendMode::kDirect)) {
+              attr_self_done = done_label(c);
+              c.attr_cell = attr_site_cell(sh);
+              c.attr_sendic = ic;
+              emit_attr_site(c, c.attr_cell, c.reg(x[0]), attr_self_done, c.fret_acc && c.fret_name == name && flt_inline());
+            }
             emit_find_ic(c, id, c.reg(0), sym, ca.argc, ca.kw, ic, 0);
           }
           // the values of a multi_ret method destructured right after (mret_site): spread tells whether the method gave
@@ -3791,9 +3804,11 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
                                    spread, vtaken ? &vcall->second : nullptr);
           c.fe_recv_self = false;
           c.fe_defer = false;
+          if (!attr_self_done.empty()) c.attr_cell.clear();
           // a module: self's method of the name may be another module's (a subclass's override defined later)
           if (g_module_mode && !shared_handled) emit_native_call(c, id, c.reg(x[0]), ca.argv, blk, ca.argc, ca.kw, k);
           // (the value the cell's read gave is a value as the call's: what destructures or tests it comes after)
+          if (!attr_self_done.empty()) c.line("(label " + attr_self_done + ")");
           if (nv != 0) {
             emit_unwind_check(c);
             c.line("(if " + spread + " (then) (else (eval (call void &\"mrbbc_aref_spread\" " + c.reg(x[0]) + " (const long " +

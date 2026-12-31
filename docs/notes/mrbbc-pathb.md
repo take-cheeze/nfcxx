@@ -6112,6 +6112,10 @@ and integer fast paths:
   since its last success rests: the cell's fifth word jumps, the lowered code counts it down a lookup and makes no
   call, and the site tries again after 1024 lookups (`attr_site_rest.rb`; optcarrot's `CPU#run` has such a site, which
   cost 45 instructions a call).
+- ATTR_SELF_SITE (`--no-attr-self-site`): a call on self of no argument whose name the program has a reader for
+  (`OP_SSEND0`, in a method or a block) has ATTR_SITE's cell and read before its lookup, as a send with a receiver has.
+  The lookup's own cache is of one receiver object, so a method that runs on many objects (a Struct's method reading its
+  members) looked the reader up at every call. `attr_self_site.rb`.
 - FE_SELF_SITE (`--no-fe-self-site`): a method's fast code in place at a call on self (FE_INLINE) tests neither the class
   nor the slot count of its receiver where the body's IVAR_DIRECT guard has tested that object; the body's guard counts the
   slots of those callees too. A receiver given by any other form keeps the tests. `fe_self_site.rb`.

@@ -1422,6 +1422,7 @@ bool g_enter_inline = true;
 bool g_send_ic_inline = true;
 bool g_attr_site = true;  // ATTR_SITE (LowerOptions::no_attr_site)
 bool g_fe_self_site = true;  // FE_SELF_SITE (LowerOptions::no_fe_self_site)
+bool g_attr_self_site = true;  // ATTR_SELF_SITE (LowerOptions::no_attr_self_site)
 // CALL_INLINE (emit_inline_call; bc2cpp's tools/bc2cpp/codegen_call_inline.rb): a direct-bound call of a straight-line
 // callee is lowered as its body, in the caller's frame
 bool g_inline_calls = true;
@@ -7226,6 +7227,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_send_ic_inline = !options.no_send_ic_inline;
   g_attr_site = !options.no_attr_site;
   g_fe_self_site = !options.no_fe_self_site;
+  g_attr_self_site = !options.no_attr_self_site;
   g_inline_calls = !options.no_inline_calls;
   g_jump_thread = options.jump_thread;
   g_cmp_direct = options.cmp_direct && !g_compact;
@@ -8556,6 +8558,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_send_ic_inline = !options.no_send_ic_inline;
   g_attr_site = !options.no_attr_site;
   g_fe_self_site = !options.no_fe_self_site;
+  g_attr_self_site = !options.no_attr_self_site;
   g_inline_calls = !options.no_inline_calls;
   g_jump_thread = options.jump_thread;
   g_cmp_direct = options.cmp_direct && !g_compact;
