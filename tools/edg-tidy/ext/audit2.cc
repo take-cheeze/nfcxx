@@ -1,4 +1,5 @@
 /* audit2: token checks rewritten after the per-check audit against clang-tidy; see ext.h. */
+#include <regex>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -370,6 +371,8 @@ void transparent_functors(const TokenPass &pass) {
       continue;
     }
     if (angle == 0 && (!temporary || base)) continue;
+    /* SafeMode: a temporary's `<>` could pick another overload. */
+    if (angle == 0 && option_bool("modernize-use-transparent-functors", "SafeMode", false)) continue;
     pass.report(t[i - 2], "modernize-use-transparent-functors", "prefer transparent functors '" + t[i].text + "<>'");
   }
 }
@@ -1350,13 +1353,15 @@ void simplify_boolean(const TokenPass &pass) {
     }
     return b;
   };
+  const std::vector<bool> in_argument = macro_argument_tokens(pass.buf, t);
   for (size_t i = 1; i + 1 < n; ++i) {
     if (literal(i)) {
       const Tok &b = t[i - 1], &a = t[i + 1];
       const auto joins = [](const Tok &k) {
         return is_equality(k) || k.kind == EDG_TOK_AMP_AMP || k.kind == EDG_TOK_PIPE_PIPE;
       };
-      if (joins(b) || joins(a)) report(i, "supplied to boolean operator");
+      /* One a macro's argument spells is that macro's business. */
+      if ((joins(b) || joins(a)) && !in_argument[i]) report(i, "supplied to boolean operator");
       if (b.kind == EDG_TOK_QUESTION && a.kind == EDG_TOK_COLON && literal(i + 2)) {
         report(i, "in ternary expression result");
       }
@@ -1381,6 +1386,12 @@ void simplify_boolean(const TokenPass &pass) {
     if (then.end + 1 < n && t[then.end + 1].is_id("else")) other = branch(then.end + 2);
     else if (then.target == "return" && in_block && !chained) other = branch(then.end + 1); /* `if (x) return true; return false;` */
     if (!other.at || other.target != then.target || t[other.at].text == t[then.at].text) continue;
+    /* An `else if` at the end of a chain is left alone unless asked for. */
+    if (t[i - 1].is_id("else") &&
+        !option_bool("readability-simplify-boolean-expr",
+                     then.target == "return" ? "ChainedConditionalReturn" : "ChainedConditionalAssignment", false)) {
+      continue;
+    }
     report(then.at, then.target == "return" ? "in conditional return statement" : "in conditional assignment");
   }
 }
@@ -1541,7 +1552,15 @@ bool audit2_post(const SourceBuffer &buf, size_t at, const char *, Diagnostic &d
     while (p != std::string::npos && p > 0 && text[p] == ':' && (text[p - 1] == ':' || text[p + 1] == ':')) {
       p = text.find_last_of(";{}:\n", p - 2);
     }
-    move_to(after_spaces(p == std::string::npos ? 0 : p + 1));
+    const size_t start = after_spaces(p == std::string::npos ? 0 : p + 1);
+    move_to(start);
+    /* IgnoreMacros: a `const` that only a macro writes is left alone. */
+    if (d.check == "readability-const-return-type" &&
+        option_bool("readability-const-return-type", "IgnoreMacros", true)) {
+      const size_t end = std::min(text.find_first_of(";{", start), text.size());
+      static const std::regex written("\\bconst\\b");
+      if (!std::regex_search(text.substr(start, end - start), written)) return false;
+    }
   } else if (d.check == "misc-throw-by-value-catch-by-reference" && text.compare(at, 5, "catch") == 0) {
     const size_t open = text.find('(', at);
     if (open != std::string::npos) {

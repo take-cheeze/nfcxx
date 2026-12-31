@@ -22,4 +22,9 @@ done
 for f in ptr cond; do
   grep -q "$f: .*loop vectorized" "$tmp/log" && { echo "FAIL $f: vectorized, though it must not be"; fail=1; }
 done
+# a gather's destination is cleared before it (or one gather waits for the last one in the same register)
+if ./nfcc -O2 -mavx2 -S "$src" -o "$tmp/p.s" 2>/dev/null; then
+  awk '/vpgatherdd/ { n++; d = $NF; sub(/^%ymm/, "%xmm", d); if (prev2 !~ /vpxor/ || index(prev2, d) == 0) bad++ } { prev2 = prev1; prev1 = $0 } END { exit !(n && !bad) }' "$tmp/p.s" ||
+    { echo "FAIL a gather's destination is not cleared"; fail=1; }
+else echo "FAIL -S"; fail=1; fi
 exit $fail

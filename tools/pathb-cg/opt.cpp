@@ -1848,8 +1848,14 @@ struct Opt {
       for (Phi &p : b.phi) {
         Ref one = 0;
         bool same = true;
-        for (Ref &r : p.arg) {
+        for (size_t k = 0; k < p.arg.size(); k++) {
+          Ref &r = p.arg[k];
           r = find(r, p.cls);
+          if (p.cls == W && r > 0) {
+            const int is = known_on_edge(r, p.blk[k], bi);
+            if (is == 0) r = f.number(0);
+            else if (is == 1 && (bits(r) & 0xffffffffull) <= 1) r = f.number(1);
+          }
           if (r == p.to) continue;
           if (one == 0) one = r;
           else if (one != r) same = false;
@@ -1958,7 +1964,15 @@ struct Opt {
     // the arguments along back edges, and of blocks reached by a jump that is now decided
     for (int32_t bi : f.order)
       for (Phi &p : f.blk[bi].phi)
-        for (Ref &r : p.arg) r = find(r, p.cls);
+        for (size_t k = 0; k < p.arg.size(); k++) {
+          Ref &r = p.arg[k];
+          r = find(r, p.cls);
+          if (p.cls == W && r > 0) {
+            const int is = known_on_edge(r, p.blk[k], bi);
+            if (is == 0) r = f.number(0);
+            else if (is == 1 && (bits(r) & 0xffffffffull) <= 1) r = f.number(1);
+          }
+        }
   }
   bool changed = false;
   // What branches decide: the blocks that only the one side of a jnz leads to, by its condition. A bounds check that is made again behind
@@ -1973,6 +1987,15 @@ struct Opt {
     if (it != went.end())
       for (const Went &w : it->second)
         if (inside(w.b, b)) return w.is;
+    return -1;
+  }
+  int known_on_edge(Ref c, int32_t pred, int32_t succ) const {
+    if (c <= 0) return -1;
+    const int is = known(c, pred);
+    if (is >= 0) return is;
+    const Blk &pb = f.blk[pred];
+    if (pb.jt == Jnz && pb.jarg == c && pb.s1 != pb.s2 && (pb.s1 == succ) != (pb.s2 == succ))
+      return pb.s1 == succ ? 1 : 0;
     return -1;
   }
   static bool pure(uint8_t op) {
@@ -2537,6 +2560,21 @@ bool ifconvert(Fn &f, bool moves, bool mm) {
       for (int32_t s : {x, y})
         if (s != j) b.ins.insert(b.ins.end(), f.blk[s].ins.begin(), f.blk[s].ins.end()), f.blk[s].ins.clear(), f.blk[s].rpo = -1;
       int32_t px = x == j ? bi : x;
+      auto is_bool = [&](Ref r) -> bool {
+        if (r <= 0 || f.tmp[r].cls != W) return false;
+        const Tmp &tt = f.tmp[r];
+        if (tt.ins >= 0) {
+          const Ins &di = f.blk[tt.blk].ins[tt.ins];
+          return di.op == Cmp || (di.op == And && f.isnum(di.b) && (uint32_t)f.num(di.b) <= 1);
+        }
+        for (const Phi &ph : f.blk[tt.blk].phi)
+          if (ph.to == r) {
+            for (Ref a : ph.arg)
+              if (!(f.isnum(a) && (uint32_t)f.num(a) <= 1)) return false;
+            return !ph.arg.empty();
+          }
+        return false;
+      };
       for (const Phi &p : to.phi) {
         size_t k = p.blk[0] == px ? 0 : 1;
         Ins i;
@@ -2548,7 +2586,19 @@ bool ifconvert(Fn &f, bool moves, bool mm) {
         i.aux = b.jarg;
         i.loc = b.loc;
         if (pick) i.op = pick, i.acls = p.cls, i.aux = 0;
-        else if (f.isnum(i.a) && f.isnum(i.b) && (f.num(i.a) | f.num(i.b)) == 1 && (f.num(i.a) & f.num(i.b)) == 0 && !(d && isfp(cond.acls))) {
+        else if (i.a == i.b) {
+          i.op = Copy;
+          i.b = 0;
+          i.acls = i.cls;
+          i.aux = 0;
+        } else if (i.cls == W && ((i.a == b.jarg && f.isnum(i.b) && f.num(i.b) == 0) ||
+                                (is_bool(b.jarg) && f.isnum(i.a) && f.num(i.a) == 1 && f.isnum(i.b) && f.num(i.b) == 0))) {
+          i.op = Copy;
+          i.a = b.jarg;
+          i.b = 0;
+          i.acls = W;
+          i.aux = 0;
+        } else if (f.isnum(i.a) && f.isnum(i.b) && (f.num(i.a) | f.num(i.b)) == 1 && (f.num(i.a) & f.num(i.b)) == 0 && !(d && isfp(cond.acls))) {
           bool no = f.num(i.a) == 0;   // 1 or 0: the condition itself
           i.op = Cmp;
           i.a = d ? cond.a : b.jarg;
@@ -5200,6 +5250,7 @@ void optimize(Module &m, Fn &f) {
     repair(f);
     place(f);
   }
+  if (f.order.size() > 1) sink_pure(f);
   // (a merged block may be one that a jump can go around: `a || (b && c)` is two phis, one behind the other)
   for (int round = 0; round < 5; round++) {
     bool ch = false;
@@ -5244,6 +5295,14 @@ void optimize(Module &m, Fn &f) {
   }
   if (f.order.size() > 1 && ifconvert(f, opt.arch != R64 && (!opt.words() || opt.mips), opt.arch == X64 && !opt.ia32 && !opt.nofp)) {
     repair(f);
+    {
+      Opt o(f, opt.ptr());
+      o.gvn();
+      if (o.changed) {
+        prune_edges(f);
+        repair(f);
+      }
+    }
     place(f);
     loops = has_loops(f);
   }

@@ -23,6 +23,9 @@ HEADER = File.join(ROOT, "lib/stdpar/nfcxx_stdpar.hpp")
 
 # The C library's math functions that have a device instruction with the same result: the host code calls them by these names.
 MATH = %w[sqrt fabs floor ceil trunc rint fma fmin fmax sqrtf fabsf floorf ceilf truncf rintf fmaf fminf fmaxf].freeze
+# and what a processor's C library has besides (lib/cuda/cpu/nfcxx_kernel.h), for --target=cpu and hexagon
+CPU_MATH = %w[exp exp2 expm1 log log2 log10 log1p sin cos tan asin acos atan sinh cosh tanh cbrt erf erfc round pow atan2 hypot fmod copysign
+              expf logf log2f sinf cosf tanf asinf acosf atanf sinhf coshf tanhf exp2f expm1f log10f log1pf cbrtf erff erfcf roundf powf atan2f hypotf fmodf copysignf].freeze
 
 # A loop body is a functor the kernel holds: every call that takes its address and stays a call keeps it in memory, and each
 # member is loaded from there at every use. So the kernels' callees are inlined whatever their size.
@@ -187,7 +190,57 @@ def kernel_pointer_words(text_of, other, kernels)
     want.each { |n| read[n] = true }
     want = members.values.flat_map { |m| m.values.flatten(1) }.filter_map { |t| ir_struct(t.is_a?(Array) && t[0] == "array" ? t[2] : t) }.uniq.reject { |n| read[n] }
   end
-  bodies.transform_values { |b| b && !members[b].empty? ? ir_pointer_words(b, members, sizes).select { |w| (w % 8).zero? }.uniq.sort : nil }
+  bodies.transform_values { |b| b && !members[b].empty? ? ir_pointer_words(b, members, sizes).uniq.sort : nil }
+end
+
+# What a kernel does with addresses, from the code that it reaches after the passes (`functions`, `refs`): in the low byte the
+# step in bytes of the places where it may read one from memory, 0x100 when it may store one, 0x200 when it calls through a
+# pointer (a processor's launch looks at this one too). A step of 0: it makes an address from a number. The step is 8 unless a struct that holds a pointer has it, or itself, at another multiple (a packed struct:
+# the offsets of such members and the sizes of such elements divide the step).
+def kernel_address_flags(functions, refs, kernels)
+  members = Hash.new { |h, k| h[k] = {} }
+  lines = functions.transform_values { |f| f.gsub(/\((?=let |store |copy )/, "\n(") }   # (a function is one line here)
+  signatures = {}
+  signature = lambda do |name|
+    signatures[name] ||= begin
+      line = lines[name].to_s[/\A[^\n]*/].to_s
+      types = []
+      line.scan(/\(param %\d+ "[^"]*" /) { types << ir_type(line, $~.end(0))[0] }
+      types
+    end
+  end
+  lines.each_value { |f| ir_members(f, members, signature) }
+  holds = {}
+  hold = lambda do |type, inside|
+    type = type[2] while type.is_a?(Array) && type[0] == "array"
+    next true if ir_pointee(type)
+
+    s = ir_struct(type)
+    next false unless s && !inside[s]
+
+    holds.fetch(s) { holds[s] = members[s].values.flatten(1).any? { |t| hold.call(t, inside.merge(s => true)) } }
+  end
+  kernels.to_h do |k|
+    step = 8
+    stores = false
+    through = false
+    reach(refs, [k]).each_key do |n|
+      next unless (f = lines[n])
+
+      step = 0 if f.include?("(i2p ")
+      # a call through a pointer (a virtual one too): the address may be one of the host's code
+      f.scan(/\(call /) { through ||= f[ir_type(f, $~.end(0))[1]..].match?(/\A\s*%/) }
+      stores ||= f.match?(/\(store \(ptr [^\n]*?\) %\d+ |\(store \((?:struct|array) |\(p2i |\(copy |&"mem(?:cpy|move)"/)
+      f.each_line do |line|
+        next unless (m = line.match(/\A\s*\(let %\d+ /))
+
+        type, stop = ir_type(line, m.end(0))
+        at = line[stop..][/\A\s*\((?:offset %\d+|index %\d+ (?:%\d+|\([^()]*\))) (\d+)\)/, 1]
+        step = step.gcd(at.to_i) if at && step.positive? && hold.call(ir_pointee(type), {})
+      end
+    end
+    [k, step | (stores ? 0x100 : 0) | (through ? 0x200 : 0)]
+  end
 end
 
 # The C compiler of a processor's kernels and its options, as scripts/nfcxx-cuda-device.rb has them for CUDA source.
@@ -287,7 +340,7 @@ def device_image(work, src, std, front, sm, fallback, target)
   named = {}   # by the host's code alone
   refs.each { |n, r| r.each { |m| named[m] = true unless m == n } unless device[n] }
   File.write("#{ir}.kernels", (other + text_of.select { |n, _| device[n] }.values).join)
-  pointer_words = target == "hexagon" ? kernel_pointer_words(text_of, other, kernels) : {}
+  pointer_words = target == "hexagon" ? { words: kernel_pointer_words(text_of, other, kernels) } : {}
   text_of = refs = nil
 
   roots = File.join(work, "kernels")
@@ -311,6 +364,7 @@ def device_image(work, src, std, front, sm, fallback, target)
   end
   opt_refs = {}
   functions.merge(globals).each { |n, f| opt_refs[n] = names_in(f) }
+  pointer_words[:flags] = kernel_address_flags(functions, opt_refs, kernels) if %w[cpu hexagon].include?(target)
 
   unusable = globals.keys.select do |n|
     next false if n.include?("nfcxx_block_partials")   # a kernel's shared memory
@@ -341,7 +395,8 @@ def device_image(work, src, std, front, sm, fallback, target)
     text = forms.select do |f|
       f.start_with?("(abi-type ", "(ir-module ") || reached[f[/\A\((?:function|global) "([^"]*)"/, 1]]
     end.join
-    MATH.each { |m| text.gsub!(%(&"#{m}"), %(&"__nfcxx_#{m}")) unless functions[m] }
+    # (nfc_exp2f is the header's own, with a GPU's result for small arguments: the library's is nfc_c_exp2f)
+    (target ? MATH + CPU_MATH : MATH).each { |m| text.gsub!(%(&"#{m}"), %(&"__nfcxx_#{m == "exp2f" ? "c_exp2f" : m}")) unless functions[m] }
     File.write("#{ptx_out}.ir", text)
     next cpu_image(target, "#{ptx_out}.ir", names, ptx_out, err) if target
 
@@ -427,12 +482,14 @@ File.open(reg, "w") do |f|
     f.puts "const unsigned char ptx[] = {#{(ptx.bytes << 0).each_slice(40).map { |s| s.join(",") }.join(",\n")}};"
     f.puts "const char *const names[] = {#{kernels.map { |k| "\"#{k}\"" }.join(", ")}};"
     lists = kernels.each_with_index.map do |k, i|
-      w = pointer_words[k]
+      w = pointer_words[:words]&.fetch(k, nil)
       f.puts "const int words#{i}[] = {#{[w.size, *w].join(", ")}};" if w
       w ? "words#{i}" : "nullptr"
     end
     f.puts "const int *const words[] = {#{lists.join(", ")}};"
-    f.puts "nfcxx_stdpar::image image = {reinterpret_cast<const char *>(ptx), names, #{kernels.size}, nullptr, nullptr, words};"
+    flags = pointer_words[:flags]
+    f.puts "const int flags[] = {#{kernels.map { |k| flags[k] }.join(", ")}};" if flags
+    f.puts "nfcxx_stdpar::image image = {reinterpret_cast<const char *>(ptx), names, #{kernels.size}, nullptr, nullptr, words, #{flags ? "flags" : "nullptr"}};"
     f.puts "nfcxx_stdpar::image_registrar registrar(&image);"
     f.puts "}"
   end

@@ -489,6 +489,19 @@ static a_boolean tidy_moves_implicitly(a_type_ptr type);
 
 static a_boolean tidy_is_lambda_class(a_type_ptr t);
 
+/* make_shared and make_unique cannot call a constructor that is not public. */
+static void tidy_note_private_new(an_expr_node_ptr expr) {
+  a_new_delete_supplement_ptr nd = expr->variant.new_delete;
+  a_dynamic_init_ptr di = nd->is_new ? nd->dynamic_init : NULL;
+  a_line_number line = 0;
+  if (di != NULL && di->kind == dik_constructor && di->variant.constructor.ptr != NULL &&
+      (di->variant.constructor.ptr->source_corresp.access == as_private ||
+       di->variant.constructor.ptr->source_corresp.access == as_protected) &&
+      tidy_in_primary(&expr->expr_range.start, &line)) {
+    push_sem_diag(EDG_SEM_PLAIN, "@private-new", (uint32_t)line, (uint32_t)expr->expr_range.start.column, "", NULL);
+  }
+}
+
 struct TidyMutation {
   std::unordered_set<const void *> mutated;
   std::unordered_set<const void *> referenced; /* every variable named */
@@ -782,6 +795,7 @@ struct TidyMutation {
       case enk_new_delete: {
         a_new_delete_supplement_ptr nd = e->variant.new_delete;
         if (nd == NULL) return;
+        tidy_note_private_new(e);
         for (an_expr_node_ptr a = nd->arg; a != NULL; a = a->next) expr(a, nd->is_new);
         dinit(nd->dynamic_init);
         expr(nd->number_of_elements, FALSE);
@@ -1592,6 +1606,19 @@ static a_boolean tidy_narrow_multiplication(an_expr_node_ptr e, a_targ_size_t by
   return t->kind == tk_integer && t->size < bytes;
 }
 
+/* Whether both factors of the multiplication `e` are literal constants. */
+static a_boolean tidy_constant_product(an_expr_node_ptr e) {
+  while (e != NULL && ((e->kind == enk_constant && e->variant.constant.ptr != NULL && e->variant.constant.ptr->expr != NULL) ||
+                       (e->kind == enk_operation && e->variant.operation.kind == eok_parens))) {
+    e = e->kind == enk_constant ? e->variant.constant.ptr->expr : e->variant.operation.operands;
+  }
+  if (e == NULL) return FALSE;
+  if (e->kind == enk_constant) return TRUE;
+  if (e->kind != enk_operation || e->variant.operation.kind != eok_multiply) return FALSE;
+  an_expr_node_ptr l = e->variant.operation.operands;
+  return l != NULL && l->next != NULL && l->kind == enk_constant && l->next->kind == enk_constant;
+}
+
 static a_boolean tidy_is_std_exception(a_type_ptr t) {
   if (t == NULL) return FALSE;
   t = skip_typerefs(t);
@@ -1693,6 +1720,31 @@ static void tidy_withdraw_size_empty(an_expr_node_ptr expr) {
                 (uint32_t)expr->expr_range.start.column, "<withdraw>", NULL);
 }
 
+static a_boolean tidy_in_namespace_std(const a_source_correspondence *sc);
+
+/* modernize-min-max-use-initializer-list: an initializer list copies its
+   elements, so some types are left alone; only the types say which. */
+static void tidy_withdraw_min_max(an_expr_node_ptr expr) {
+  an_expr_node_ptr f = expr->variant.operation.operands;
+  if (f == NULL || f->kind != enk_routine || f->variant.routine.ptr == NULL) return;
+  a_routine_ptr r = f->variant.routine.ptr;
+  const char *n = tidy_name(&r->source_corresp);
+  if (n == NULL || (strcmp(n, "max") != 0 && strcmp(n, "min") != 0) || !tidy_in_namespace_std(&r->source_corresp) ||
+      f->next == NULL || f->next->type == NULL) {
+    return;
+  }
+  a_type_ptr t = skip_typerefs(f->next->type);
+  if (t->kind == tk_pointer && t->variant.pointer.is_reference) t = skip_typerefs(t->variant.pointer.type);
+  const a_boolean left = tidy_trivially_copyable(t)
+      ? (long long)t->size > edg_tidy_option_int("modernize-min-max-use-initializer-list",
+                                                 "IgnoreTrivialTypesOfSizeAbove", 32)
+      : edg_tidy_option_bool("modernize-min-max-use-initializer-list", "IgnoreNonTrivialTypes", TRUE);
+  a_line_number line = 0;
+  if (!left || !tidy_in_primary(&expr->expr_range.start, &line)) return;
+  push_sem_diag(EDG_SEM_PLAIN, "modernize-min-max-use-initializer-list", (uint32_t)line,
+                (uint32_t)expr->expr_range.start.column, "<withdraw>", NULL);
+}
+
 static void tidy_check_wave6_operation(an_expr_node_ptr expr) {
   const an_expr_operator_kind op = expr->variant.operation.kind;
   an_expr_node_ptr ops = expr->variant.operation.operands;
@@ -1702,6 +1754,7 @@ static void tidy_check_wave6_operation(an_expr_node_ptr expr) {
   if (op == eok_assign && ops->next != NULL) tidy_check_signed_char_store(ops->next);
   if ((op == eok_assign || op == eok_eq || op == eok_ne) && ops->next != NULL) tidy_withdraw_number_zero(expr);
   if (op == eok_dot_member_call || op == eok_points_to_member_call) tidy_withdraw_size_empty(expr);
+  if (op == eok_call) tidy_withdraw_min_max(expr);
   if ((op == eok_eq || op == eok_ne) && ops->next != NULL &&
       edg_tidy_option_bool("bugprone-signed-char-misuse", "DiagnoseSignedUnsignedCharComparisons", TRUE)) {
     an_expr_node_ptr l = tidy_as_written(ops), r = tidy_as_written(ops->next);
@@ -2100,21 +2153,43 @@ static void tidy_check_wave6_ctor(a_routine_ptr rout, a_type_ptr owner, a_scope_
 
 /* ---- Wave 7 ---- */
 
+/* Whether `w` names an object, whose value a read of takes. */
+static a_boolean tidy_reads_object(an_expr_node_ptr w) {
+  if (w->kind == enk_variable || w->is_lvalue) return TRUE;
+  if (w->kind != enk_operation) return FALSE;
+  switch (w->variant.operation.kind) {
+    case eok_dot_field:
+    case eok_points_to_field:
+    case eok_subscript:
+    case eok_indirect:
+    case eok_ref_indirect:
+      return TRUE;
+    default:
+      return FALSE;
+  }
+}
+
 static void tidy_check_wave7_operation(an_expr_node_ptr expr) {
   const an_expr_operator_kind op = expr->variant.operation.kind;
   an_expr_node_ptr ops = expr->variant.operation.operands;
   if (ops == NULL) return;
   if ((op == eok_lt || op == eok_gt || op == eok_le || op == eok_ge || op == eok_eq || op == eok_ne) &&
       ops->next != NULL) {
+    /* std::cmp_less and the rest are C++20. */
+    if (il_header.std_version < 202002) return;
     int sides = 0;
     for (an_expr_node_ptr o = ops; o != NULL; o = o->next) {
       an_expr_node_ptr w = tidy_as_written(o);
       a_type_ptr t = w && w->type ? skip_typerefs(w->type) : NULL;
-      if (t == NULL || t->kind != tk_integer || t->variant.integer.bool_type ||
+      a_type_ptr to = o->type ? skip_typerefs(o->type) : NULL;
+      if (t == NULL || to == NULL || t->kind != tk_integer || to->kind != tk_integer || t->variant.integer.bool_type ||
           t->variant.integer.enum_type || w->kind == enk_constant ||
           t->variant.integer.int_kind == ik_char) return;
-      /* A narrow unsigned operand promotes to int. */
-      sides |= int_kind_is_signed[(int)t->variant.integer.int_kind] || t->size < 4 ? 1 : 2;
+      /* clang-tidy asks each side to be an implicit cast: a value read from an
+         object, or one converted for the comparison.  `n - o >= big` and a
+         call's result compared as they are do not count. */
+      if (t->variant.integer.int_kind == to->variant.integer.int_kind && !tidy_reads_object(w)) return;
+      sides |= int_kind_is_signed[(int)t->variant.integer.int_kind] ? 1 : 2;
     }
     if (sides == 3) {
       tidy_report(&expr->expr_range.start, "modernize-use-integer-sign-comparison",
@@ -2976,8 +3051,8 @@ static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
         skip_typerefs(ops->type)->kind == tk_float) {
       a_line_number line = 0;
       if (ops->expr_range.start.seq != 0 && tidy_in_primary(&ops->expr_range.start, &line)) {
-        tidy_report_narrowing(skip_typerefs(expr->type), skip_typerefs(ops->type), expr->type, ops->type, FALSE,
-                              (uint32_t)line, (uint32_t)ops->expr_range.start.column);
+        tidy_report_narrowing(skip_typerefs(expr->type), skip_typerefs(ops->type), expr->type, ops->type,
+                              ops->kind == enk_constant, (uint32_t)line, (uint32_t)ops->expr_range.start.column);
       }
     }
 
@@ -3045,7 +3120,9 @@ static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
           /* bugprone-implicit-widening-of-multiplication-result */
           if (dst->kind == tk_integer && !dst->variant.integer.bool_type &&
               src->kind == tk_integer && !src->variant.integer.bool_type &&
-              dst->size > src->size && tidy_narrow_multiplication(ops, dst->size)) {
+              dst->size > src->size && tidy_narrow_multiplication(ops, dst->size) &&
+              !(tidy_constant_product(ops) &&
+                edg_tidy_option_bool("bugprone-implicit-widening-of-multiplication-result", "IgnoreConstantIntExpr", FALSE))) {
             push_sem_diag(EDG_SEM_IMPLICIT_WIDENING_MUL,
                           "bugprone-implicit-widening-of-multiplication-result",
                           (uint32_t)nline, ncol,
@@ -4125,6 +4202,12 @@ static int tidy_mix(a_type_ptr a, a_type_ptr b) {
     a_type_ptr x = skip_typerefs(ca->variant.pointer.type), y = skip_typerefs(cb->variant.pointer.type);
     return tidy_arithmetic(x) && tidy_arithmetic(y) && x != y ? 3 : 0;
   }
+  /* `int` and `const long` convert, but their qualifiers do not mix. */
+  if (!edg_tidy_option_bool("bugprone-easily-swappable-parameters", "QualifiersMix", FALSE) &&
+      ca->kind != tk_pointer && cb->kind != tk_pointer &&
+      f_get_type_qualifiers(a, TRUE) != f_get_type_qualifiers(b, TRUE)) {
+    return 0;
+  }
   a_type_ptr ua = ca, ub = cb;
   const bool ra = by_cref(ca, &ua), rb = by_cref(cb, &ub);
   if (ra != rb && ua == ub) return 2;
@@ -4287,6 +4370,7 @@ static void tidy_check_value_params(a_routine_ptr rout, a_type_ptr owner, a_scop
                   tidy_in_namespace_std(&rout->source_corresp) ? "std" : NULL);
       continue;
     }
+    if (edg_tidy_option_bool("modernize-pass-by-value", "ValuesOnly", FALSE)) continue;
     if (rout->special_kind != sfk_constructor || owner == NULL || t->kind != tk_pointer ||
         !t->variant.pointer.is_reference || t->variant.pointer.is_rvalue_reference ||
         uses == m.uses.end() || uses->second != 1) {
@@ -4760,7 +4844,31 @@ struct TidyCycles {
   }
 };
 
+/* The call graph goes on through template instantiations, `run<lambda>` or
+   std::any_of's predicate, whose bodies no other check reads. */
+static void tidy_add_instantiations() {
+  for (size_t i = 0; i < g_graph_order->size(); ++i) {
+    const std::vector<a_routine_ptr> callees = (*g_graph)[(*g_graph_order)[i]];
+    for (a_routine_ptr c : callees) {
+      if (c->is_prototype_instantiation || c->function_def_number == NULL_function_def_number ||
+          g_graph->find(c) != g_graph->end()) {
+        continue;
+      }
+      a_scope_ptr fscope = scope_for_routine_or_null(c);
+      if (fscope == NULL) continue;
+      TidyMutation m;
+      if (fscope->assoc_block != NULL) m.stmt(fscope->assoc_block);
+      for (a_constructor_init_ptr ci = fscope->variant.routine.constructor_inits; ci != NULL; ci = ci->next) {
+        m.dinit(ci->initializer);
+      }
+      (*g_graph)[c] = m.callees;
+      g_graph_order->push_back(c);
+    }
+  }
+}
+
 static void tidy_report_recursion() {
+  tidy_add_instantiations();
   TidyCycles t;
   for (a_routine_ptr r : *g_graph_order) {
     if (!t.index.count(r)) t.visit(r);
@@ -5216,28 +5324,64 @@ static void tidy_check_routine(a_routine_ptr rout, a_type_ptr owner) {
   }
 }
 
-/* The typedef name that arithmetic of type `t` took from one of its operands:
-   the front end gives the result the canonical type. */
-static a_type_ptr tidy_operand_sugar(an_expr_node_ptr e, a_type_ptr t, int depth) {
+/* Gathers into `found` the `_t` name of the operands of `e` that are of type
+   `t` as written.  False when they do not share one: clang then has no common
+   sugar to keep. */
+static bool tidy_same_arithmetic(a_type_ptr a, a_type_ptr b) {
+  a = skip_typerefs(a), b = skip_typerefs(b);
+  /* `long` has more than one node. */
+  return a == b || (a->kind == tk_integer && b->kind == tk_integer && !a->variant.integer.enum_type &&
+                    !b->variant.integer.enum_type && !a->variant.integer.bool_type && !b->variant.integer.bool_type &&
+                    !a->variant.integer.wchar_t_type && !b->variant.integer.wchar_t_type &&
+                    a->variant.integer.int_kind == b->variant.integer.int_kind);
+}
+
+static bool tidy_shared_sugar(an_expr_node_ptr e, a_type_ptr t, int depth, a_type_ptr *found) {
   e = e != NULL ? tidy_as_written(e) : NULL;
-  if (e == NULL || e->type == NULL || depth > 6 || skip_typerefs(e->type) != skip_typerefs(t)) return NULL;
-  for (a_type_ptr named = e->type; named->kind == tk_typeref; named = named->variant.typeref.type) {
+  /* A converted operand does not count. */
+  if (e == NULL || e->type == NULL || depth > 6 || !tidy_same_arithmetic(e->type, t)) return true;
+  /* The front end gives a conditional its first operand's name. */
+  const bool conditional = e->kind == enk_operation && e->variant.operation.kind == eok_question;
+  for (a_type_ptr named = e->type; !conditional && named->kind == tk_typeref; named = named->variant.typeref.type) {
     const char *name = tidy_name(&named->source_corresp);
     const size_t n = name != NULL ? strlen(name) : 0;
-    if (n > 2 && strcmp(name + n - 2, "_t") == 0) return named;
+    if (n > 2 && strcmp(name + n - 2, "_t") == 0) {
+      if (*found != NULL && strcmp(tidy_name(&(*found)->source_corresp), name) != 0) return false;
+      *found = named;
+      return true;
+    }
   }
-  if (e->kind != enk_operation) return NULL;
+  /* A literal with no suffix is an `int`, converted to any other type. */
+  a_line_number line = 0;
+  if (e->kind == enk_constant && e->expr_range.start.seq != 0 && tidy_in_primary(&e->expr_range.start, &line) &&
+      line > 0 && line <= g_line_starts.size()) {
+    size_t i = g_line_starts[line - 1] + g_columns.byte_col(line, (uint32_t)e->expr_range.start.column) - 1;
+    if (i >= g_text.size() || !isdigit((unsigned char)g_text[i])) return false;
+    for (; i < g_text.size() && isalnum((unsigned char)g_text[i]); ++i) {
+      if (strchr("uUlL", g_text[i]) != NULL) return false;
+    }
+    const a_type_ptr base = skip_typerefs(t);
+    return base->kind == tk_integer && base->variant.integer.int_kind != ik_int;
+  }
+  if (e->kind != enk_operation) return false;
   const an_expr_operator_kind k = e->variant.operation.kind;
   an_expr_node_ptr o = e->variant.operation.operands;
+  /* A shift has its left operand's type. */
+  if (k == eok_shiftl || k == eok_shiftr) return tidy_shared_sugar(o, t, depth + 1, found);
   if (k == eok_question && o != NULL) o = o->next;
   else if (k != eok_add && k != eok_subtract && k != eok_multiply && k != eok_divide && k != eok_remainder &&
            k != eok_and && k != eok_or && k != eok_xor && k != eok_parens) {
-    return NULL;
+    return false;
   }
   for (; o != NULL; o = o->next) {
-    if (a_type_ptr found = tidy_operand_sugar(o, t, depth + 1)) return found;
+    if (!tidy_shared_sugar(o, t, depth + 1, found)) return false;
   }
-  return NULL;
+  return true;
+}
+
+static a_type_ptr tidy_operand_sugar(an_expr_node_ptr e, a_type_ptr t, int depth) {
+  a_type_ptr found = NULL;
+  return tidy_shared_sugar(e, t, depth, &found) ? found : NULL;
 }
 
 static an_expr_node_ptr tidy_first_returned(a_statement_ptr s, int depth) {
@@ -5329,9 +5473,18 @@ static void tidy_check_lambda(a_type_ptr closure) {
   a_boolean sugared = FALSE;
   std::string written = rt != NULL ? tidy_type_str(rt, FALSE, &sugared) : std::string();
   /* Deduction loses the `_t` name the returned value was declared with. */
-  if (rt != NULL && rt->kind == tk_integer && fscope->assoc_block != NULL) {
+  if (rt != NULL && skip_typerefs(rt)->kind == tk_integer && fscope->assoc_block != NULL) {
     an_expr_node_ptr value = tidy_first_returned(fscope->assoc_block, 0);
-    if (a_type_ptr sugar = tidy_operand_sugar(value, rt, 0)) written = tidy_type_str(sugar, FALSE, NULL);
+    a_type_ptr found = NULL;
+    if (!tidy_shared_sugar(value, rt, 0, &found)) {
+      /* Operands that differ leave the type itself, where one gave its name. */
+      value = tidy_as_written(value);
+      if (value->kind == enk_operation && value->variant.operation.kind == eok_question) {
+        written = tidy_type_str(rt, TRUE, NULL);
+      }
+    } else if (found != NULL && rt->kind == tk_integer) {
+      written = tidy_type_str(found, FALSE, NULL);
+    }
   }
   /* A container's member typedef means nothing outside the container. */
   for (const char *member : {"value_type", "mapped_type", "key_type", "element_type", "reference", "const_reference"}) {

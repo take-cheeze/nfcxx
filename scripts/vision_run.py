@@ -297,7 +297,9 @@ class Job:
             for r in typed:
                 r.types = types
         sync = self.window["sync"]
-        counts = [len(s) for s in self.shapes] if sync else [(len(inputs) - kept - len(self.window["numbered"])) // len(self.window["frames"])]
+        sources = vision_ffmpeg.drawn(self.model)  # the frames of sources that move, which are drawn one after the other
+        planes_drawn = sum(i.name.startswith("d") for i in self.model.graph.input)
+        counts = [len(s) for s in self.shapes] if sync else [(len(inputs) - kept - len(self.window["numbered"]) - planes_drawn) // len(self.window["frames"])]
         start, spent = time.time(), [0.0] * threads
         decs = [subprocess.Popen(d, stdout=subprocess.PIPE, bufsize=0) for d in self.decodes]
         enc = subprocess.Popen(self.encode, stdin=subprocess.PIPE, bufsize=0)
@@ -344,7 +346,8 @@ class Job:
                     room.acquire()
                     if stop.is_set():
                         break
-                    ready.put((m, (numbers, store.use(numbers), numbers.counted, count, tuple(edges))))
+                    extra = [p for s in sources for p in next(s)]  # result m is of frame m: no filter over time goes with them
+                    ready.put((m, (numbers, store.use(numbers), [*extra, *numbers.counted], count, tuple(edges))))
                     m += 1
                     if sync:  # each video only goes forward
                         for k, i in numbers:

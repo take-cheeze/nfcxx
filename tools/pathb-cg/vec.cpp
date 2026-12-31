@@ -153,7 +153,7 @@ struct Vectorizer {
   int64_t step = 1;
   int nb = 4;              // the bytes of a w lane
   int vs = 16, vf = 4;     // the bytes of a vector, its lanes
-  bool zmm = false;        // those of 8 bytes are of 64 (and vf twice as many)
+  bool zmm = false;        // there are vectors of 64 bytes: all of them (vs 64), or those of 8 bytes (vs 32, and vf twice as many)
   int dir = 1;             // -1: the last iteration of a vector is in its first lane
   Ref first = 0;           // the induction that the loop's test is of
   Ref from = 0, bound = 0;
@@ -1172,6 +1172,40 @@ struct Vectorizer {
     }
     return true;
   }
+  // -Yw: can a loop of integers whose largest values have 1, 2 or 4 bytes be built with vectors of 64 bytes? Not one with floats or values
+  // of 8 bytes, a sum or the like, a gather, a mask load or store, elements that are not next to each other in order, or a counter that is a
+  // lane's operand. (Floats measured no faster in 64 bytes, and one filter slower.)
+  bool straight() const {
+    if (!opt.zmmbw || !red.empty()) return false;
+    for (const Item &t : items) {
+      const Ins &i = t.i;
+      if (t.skip || (i.to > 0 && info[i.to].k == Lin)) continue;
+      if (t.gather) return false;
+      if (t.acc >= 0) {
+        const Acc &a = acc[(size_t)t.acc];
+        if (a.coef != a.size || a.size > 4) return false;
+        if (a.g > 0) {   // (only a load that is there whatever the condition is: a load like others, as below)
+          if (a.store) return false;
+          bool known = false;
+          for (const Acc &b : acc) known = known || (b.g <= 0 && samelane(a, b));
+          if (!known) return false;
+        }
+      }
+      if (i.op == Load) {
+        if (i.cls != W) return false;
+        continue;
+      }
+      if (i.op == Store) {
+        if (i.size > 4 || isfp(i.cls)) return false;
+      } else {
+        if (i.cls != W || (i.op == Cmp && i.acls != W)) return false;
+        if (i.op != Add && i.op != Sub && i.op != Mul && i.op != And && i.op != Or && i.op != Xor && i.op != Neg && i.op != Shl && i.op != Shr && i.op != Sar && i.op != Ext && i.op != Select && i.op != Cmp) return false;
+      }
+      for (Ref r : {i.a, i.op == Store ? 0 : i.b, i.op == Select && t.sel < 0 ? (Ref)i.aux : 0})
+        if (r > 0 && ((info[r].k == Lin && info[r].coef) || isfp(f.tmp[r].cls))) return false;
+    }
+    return true;
+  }
   // Can it be done with vectors of SIZE bytes?
   bool plan(int size) {
     vs = std::min(size, 32);
@@ -1192,10 +1226,11 @@ struct Vectorizer {
     }
     vf = vs / most;
     if (size == 64) {
-      if (most != 8 || !doubled()) return false;
-      vf *= 2;
+      if (most == 8 && doubled()) vf *= 2;
+      else if (most <= 4 && straight()) vs = 64, vf = 64 / most;
+      else return false;
     }
-    const bool avx = vs == 32 || opt.rvv;
+    const bool avx = vs >= 32 || opt.rvv;
     if (most > 8) return no("a type without vectors");
     if (f.isnum(from) && f.isnum(bound) && (step > 0 ? f.num(bound) - f.num(from) : f.num(from) - f.num(bound)) / (step > 0 ? step : -step) < vf) return no("fewer iterations than a vector has lanes");
     for (Acc &a : acc) {
@@ -1205,7 +1240,7 @@ struct Vectorizer {
     }
     dir = forward ? 1 : -1;
     for (const Acc &a : acc)
-      if (nb < 4 && a.coef * dir < 0 && (vs != 32 || opt.rvv)) return false;   // (turn: vpshufb, in blocks with VEX instructions)
+      if (nb < 4 && a.coef * dir < 0 && (vs < 32 || opt.rvv)) return false;   // (turn: vpshufb, in blocks with VEX instructions)
     if (nb < 4)
       for (const Acc &a : acc)
         if (strided(a)) return false;
@@ -1373,7 +1408,7 @@ struct Vectorizer {
   Ref widen(Ref v, int from, int to, bool sign) {
     if (from == to) return v;
     if (to == 8 && from < 4) v = widen(v, from, 4, sign), from = 4;
-    if (vs == 32 || opt.rvv) return vecx(holds(to), VMovx, to == 8 ? L : W, v, 0, from | (sign ? 16 : 0));
+    if (vs >= 32 || opt.rvv) return vecx(holds(to), VMovx, to == 8 ? L : W, v, 0, from | (sign ? 16 : 0));
     if (to == 2) return sign ? vecx(X, VSar, W, vecx(X, VUnpk, W, v, v, 1), 0, 8) : vecx(X, VUnpk, W, v, fixed(2, 0), 1);
     if (from == 4) return vecx(X, VUnpk, W, v, sign ? vecx(X, VSar, W, v, 0, 31) : fixed(4, 0), 4);
     Ref o = sign ? 0 : fixed(4, 0);
@@ -1387,7 +1422,10 @@ struct Vectorizer {
       for (; from > to; from /= 2) v = vecx(X, VNarrow, from == 8 ? (uint8_t)W : from == 4 ? LaneH : LaneB, v);
       return v;
     }
-    if (holds(from) == Z) return narrow(vecx(Y, VNarrow, W, v), 4, to, clean);   // (a Z has lanes of 8 bytes only: vpmovqd)
+    if (holds(from) == Z) {   // (vpmovqd, vpmovdw, vpmovdb, vpmovwb: the low bytes, in order)
+      if (from == 8) return narrow(vecx(Y, VNarrow, W, v, 0, 8 * 16 + 4), 4, to, clean);
+      return vecx(holds(to), VNarrow, W, v, 0, from * 16 + to);
+    }
     const bool y = holds(from) == Y;
     auto halves = [&](uint8_t o, int32_t aux, Ref v) {
       Ref a = y ? vecx(X, VHalf, L, v) : v, b = y ? vecx(X, VHalf, L, v, 0, 1) : v;
@@ -1403,7 +1441,7 @@ struct Vectorizer {
       return vecx(X, VPack, W, v, v, 0);
     }
     if (!clean) v = vecx(holds(4), VAnd, W, v, fixed(4, to == 1 ? 0xff : 0xffff));
-    v = halves(VPack, vs == 32 ? 1 : 0, v);
+    v = halves(VPack, vs >= 32 ? 1 : 0, v);
     return to == 1 ? vecx(X, VPack, W, v, v, 2) : v;
   }
   Ref shuffle(Ref v, const uint8_t *m) {   // the bytes of an X at the places M (0x80: 0)
@@ -1545,12 +1583,12 @@ struct Vectorizer {
     if (opt.rvv) l.aux = a.size;
     l.size = (uint8_t)bytes;
     l.a = address(a, more);
-    return put(l, bytes == 32 ? Y : X);
+    return put(l, bytes == 64 ? Z : bytes == 32 ? Y : X);
   }
   void store(const Acc &a, int64_t more, int bytes, Ref v) {
     Ins s;
     s.op = Store;
-    s.cls = bytes == 32 ? Y : X;
+    s.cls = bytes == 64 ? Z : bytes == 32 ? Y : X;
     s.size = (uint8_t)bytes;
     if (opt.rvv) s.aux = a.size;
     s.a = v;
@@ -1810,7 +1848,7 @@ struct Vectorizer {
           r = product64(a, b, half(i.a), half(i.b));
           break;
         }
-        if (vs == 32 || opt.rvv) {
+        if (vs >= 32 || opt.rvv) {
           r = vec(VMull, W, a, b);
           break;
         }
@@ -1893,7 +1931,7 @@ struct Vectorizer {
         if (int k = picks(t, x, y); k >= 0 && !opt.rvv) {
           if (nb < 4) k = (k & 1) | (within(range(x), nb, false) && within(range(y), nb, false) ? 2 : 0);
           if (nb == 2 && k >= 2 && within(range(x), 2, true) && within(range(y), 2, true)) k -= 2;
-          if (vs == 32 || (nb == 1 && k >= 2) || (nb == 2 && k < 2)) {   // (SSE2 has two of them)
+          if (vs >= 32 || (nb == 1 && k >= 2) || (nb == 2 && k < 2)) {   // (SSE2 has two of them)
             r = vec(VMinmax, W, value(x, W), value(y, W), k);
             break;
           }
@@ -2124,7 +2162,7 @@ struct Vectorizer {
     C = newblk();
     Q = newblk(), V = newblk();
     int32_t R = newblk();
-    if (vs == 32) f.blk[Q].wide = f.blk[V].wide = f.blk[R].wide = H + 1, f.blk[R].zero = true;
+    if (vs >= 32) f.blk[Q].wide = f.blk[V].wide = f.blk[R].wide = H + 1, f.blk[R].zero = true;
     auto to = [&](int32_t b, Ref c, int32_t s1, int32_t s2) {
       f.blk[b].jt = Jnz, f.blk[b].jarg = c, f.blk[b].s1 = s1, f.blk[b].s2 = s2;
     };

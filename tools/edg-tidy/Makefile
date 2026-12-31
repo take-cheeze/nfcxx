@@ -22,7 +22,7 @@ $(EDG_OUT)/obj/%.o: %.cc $(HDRS)
 
 $(BIN): $(OBJS) $(EDG_FE_LIB)
 	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) $(OBJS) $(EDG_FE_LIB) $(EDG_SOFTFLOAT) -lm -lpthread -o $@
+	$(CXX) $(CXXFLAGS) $(OBJS) $(EDG_FE_LIB) $(EDG_SOFTFLOAT) -lm -lpthread $(EDG_TIDY_LDFLAGS) -o $@
 
 clean:
 	rm -rf $(EDG_OUT)/obj $(BIN)

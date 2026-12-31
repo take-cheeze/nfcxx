@@ -4079,11 +4079,19 @@ end
 # device code does not throw, so on the device their stores are dropped and their loads are null or 0. The pushed entries
 # become slots that are written and never read, which the later passes remove.
 
+# The landing pads go too (libstdc++ 13's less<void> and greater<void> are noexcept functions whose pad calls
+# std::terminate): nothing unwinds into them, and the emitters have no form for a pad, its types or the state marks.
+
 EH_GLOBALS = ["@\"__curr_eh_stack_entry\"", "@\"__eh_curr_region\""].freeze
+EH_FORMS = %w[eh-pad eh-types eh-noexcept eh-spec-pad eh-state].freeze
 
 def strip_eh_list(stmts, st)
   out = []
   stmts.each do |s|
+    if s.is_a?(Array) && EH_FORMS.include?(head(s))
+      st[:n] += 1
+      next
+    end
     if head(s) == "store" && EH_GLOBALS.include?(s[2])
       st[:n] += 1
       next
