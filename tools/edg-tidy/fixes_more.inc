@@ -84,8 +84,63 @@ void cloexec_or(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
   out.push_back({s.begin(i), 0, flag});
 }
 
+/* Whether the nearest earlier declaration of the name at `i` has `type` for
+   its tokens: the finding's type is not taken on trust where a wrong one would
+   make an edit that does not compile. */
+bool declared_with(const Source &s, size_t i, const std::vector<std::string> &type) {
+  int closed = 0; /* blocks that ended before `i` */
+  for (size_t k = i; k-- > type.size();) {
+    if (s.is(k, "}")) ++closed;
+    else if (s.is(k, "{") && closed > 0) --closed;
+    if (closed > 0 || !s.is(k, s.text(i).c_str()) || s.is(k - 1, ".") || s.is(k - 1, "->") || s.is(k - 1, "::")) continue;
+    if (!(s.is(k + 1, ";") || s.is(k + 1, "=") || s.is(k + 1, ",") || s.is(k + 1, ")") || s.is(k + 1, "{") ||
+          s.is(k + 1, ":") || s.is(k + 1, "["))) {
+      continue;
+    }
+    if (!(s.word(k - 1) || s.is(k - 1, "*") || s.is(k - 1, "&") || s.is(k - 1, ">"))) continue;
+    /* A parameter of a function that ended before `i`. */
+    int depth = 0;
+    bool elsewhere = false;
+    for (size_t j = k; j-- > 0 && !s.is(j, ";") && !s.is(j, "{") && !s.is(j, "}");) {
+      if (s.is(j, ")")) ++depth;
+      else if (s.is(j, "(") && depth-- == 0) {
+        const size_t c = s.close(j);
+        size_t body = c == npos ? s.n : c + 1;
+        while (body < s.n && !s.is(body, "{") && !s.is(body, ";")) ++body;
+        elsewhere = s.is(body, ";") || (s.is(body, "{") && s.close(body) < i);
+        break;
+      }
+    }
+    if (elsewhere) continue;
+    for (size_t j = 0; j < type.size(); ++j) {
+      if (!s.is(k - type.size() + j, type[j].c_str())) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+/* Inside a template, where one instantiation's types are not all of them. */
+bool in_template(const Source &s, size_t i) {
+  int braces = 0;
+  for (size_t j = i; j-- > 0;) {
+    if (s.is(j, "}")) {
+      ++braces;
+    } else if (s.is(j, "{")) {
+      if (braces > 0) {
+        --braces;
+        continue;
+      }
+      for (size_t k = j; k-- > 0 && !s.is(k, ";") && !s.is(k, "{") && !s.is(k, "}");) {
+        if (s.is(k, "template")) return true;
+      }
+    }
+  }
+  return false;
+}
+
 void bool_pointer(const Source &s, size_t i, const Diagnostic &, Fixes &out) {
-  if (s.word(i)) out.push_back({s.begin(i), 0, "*"});
+  if (s.word(i) && declared_with(s, i, {"bool", "*"})) out.push_back({s.begin(i), 0, "*"});
 }
 
 /* The `{` of the class body that holds token `i`, and its `class` keyword. */
@@ -735,7 +790,7 @@ void drop_call(const Source &s, size_t i, const char *name, Fixes &out) {
 }
 
 void useless_move(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
-  if (d.message.find("std::move") != npos) drop_call(s, i, "move", out);
+  if (d.message.find("std::move") != npos && !in_template(s, i)) drop_call(s, i, "move", out);
 }
 
 void useless_conversion(const Source &s, size_t i, const Diagnostic &, Fixes &out) {
@@ -1020,21 +1075,47 @@ void repeated_access(const Source &s, size_t i, const Diagnostic &, Fixes &out) 
   out.push_back({s.begin(i), to - s.begin(i), ""});
 }
 
+/* Every operand in [from, to] is a name declared with `type`, or a number
+   where the type is `int`. */
+bool already(const Source &s, size_t from, size_t to, size_t type, size_t type_end) {
+  std::vector<std::string> spelled;
+  for (size_t k = type; k <= type_end; ++k) spelled.push_back(s.text(k));
+  const bool integer = spelled == std::vector<std::string>{"int"};
+  bool named = false;
+  for (size_t k = from; k <= to; ++k) {
+    if (s.word(k)) {
+      if (!declared_with(s, k, spelled)) return false;
+      named = true;
+    } else if (s.t[k].kind == EDG_TOK_NUMBER) {
+      if (!integer) return false;
+      named = true;
+    } else if (!(s.is(k, "+") || s.is(k, "-") || s.is(k, "*") || s.is(k, "/") || s.is(k, "(") || s.is(k, ")"))) {
+      return false;
+    }
+  }
+  return named;
+}
+
 /* A cast to the type the operand has goes. */
 void redundant_cast(const Source &s, size_t i, const Diagnostic &, Fixes &out) {
+  if (in_template(s, i)) return;
   if (s.is(i + 1, "<")) {
     const size_t a = s.angle(i + 1);
-    if (a == npos || !s.is(a + 1, "(") || !ends(s.text(i), "_cast")) return;
+    if (a == npos || a < i + 3 || !s.is(a + 1, "(") || s.is(i, "reinterpret_cast") || !ends(s.text(i), "_cast")) return;
     const size_t c = s.close(a + 1);
-    if (c == npos) return;
+    if (c == npos || !already(s, a + 2, c - 1, i + 2, a - 1)) return;
     const bool simple = s.unary_end(a + 2) == c - 1;
     out.push_back({s.begin(i), s.begin(simple ? a + 2 : a + 1) - s.begin(i), ""});
     if (simple) out.push_back({s.begin(c), s.t[c].len, ""});
-  } else if (s.word(i) && s.is(i + 1, "(") && s.close(i + 1) != npos && s.unary_end(i + 2) == s.close(i + 1) - 1) {
+  } else if (s.word(i) && s.is(i + 1, "(")) {
+    const size_t c = s.close(i + 1);
+    if (c == npos || c != i + 3 || !already(s, i + 2, i + 2, i, i)) return;
     out.push_back({s.begin(i), s.begin(i + 2) - s.begin(i), ""});
-    out.push_back({s.begin(s.close(i + 1)), 1, ""});
+    out.push_back({s.begin(c), 1, ""});
   } else if (s.known_cast(i) || s.cast_at(i)) {
     const size_t c = s.close(i);
+    const size_t e = s.unary_end(c + 1);
+    if (e == npos || !already(s, c + 1, e, i + 1, c - 1)) return;
     out.push_back({s.begin(i), s.begin(c + 1) - s.begin(i), ""});
   }
 }

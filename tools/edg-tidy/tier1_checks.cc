@@ -4679,7 +4679,8 @@ void check_wave5_rules(const SourceBuffer &buf,
       }
     }
 
-    if (do_index && (t.kind == EDG_TOK_NUMBER || t.kind == EDG_TOK_STRING) &&
+    /* `"abc"[i]` indexes the literal, as it should. */
+    if (do_index && t.kind == EDG_TOK_NUMBER &&
         kind(i + 1) == EDG_TOK_LBRACKET && !id(i ? i - 1 : n, "operator")) {
       report(t, "readability-misplaced-array-index",
              "confusing array subscript expression, usually the index is inside the []");
