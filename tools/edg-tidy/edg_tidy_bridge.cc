@@ -2085,9 +2085,18 @@ static a_boolean tidy_same_value(a_dynamic_init_ptr a, a_dynamic_init_ptr b) {
 
 static a_boolean tidy_trivially_constructed(a_type_ptr t) {
   a_symbol_ptr sym = symbol_for(t);
-  if (sym == NULL || (sym->kind != sk_class_or_struct_tag && sym->kind != sk_union_tag)) return FALSE;
-  a_class_symbol_supplement_ptr cssp = class_symbol_supp(sym);
-  return cssp != NULL && has_trivial_default_constructor(cssp);
+  if (sym != NULL && (sym->kind == sk_class_or_struct_tag || sym->kind == sk_union_tag)) {
+    a_class_symbol_supplement_ptr cssp = class_symbol_supp(sym);
+    if (cssp != NULL) return has_trivial_default_constructor(cssp);
+  }
+  /* A C header's struct can be left with another symbol: a class that
+     declares no constructor and has no virtual function. */
+  a_class_type_supplement_ptr supp = t->variant.class_struct_union.extra_info;
+  a_scope_ptr scope = supp != NULL ? supp->assoc_scope : NULL;
+  for (a_routine_ptr r = scope != NULL ? scope->routines : NULL; r != NULL; r = r->next) {
+    if (r->is_virtual || (r->special_kind == sfk_constructor && !r->compiler_generated)) return FALSE;
+  }
+  return supp == NULL || !supp->is_lambda_closure_class;
 }
 
 /* Whether a default-initialized object of type `t` is left with an
