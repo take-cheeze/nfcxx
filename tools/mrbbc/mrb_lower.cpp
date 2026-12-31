@@ -2711,7 +2711,9 @@ void emit_str_words(Ctx &c, const std::vector<std::string> &dsts, const std::str
 }
 void emit_str_word(Ctx &c, const std::string &dst, const std::string &recv, const std::string &at, const std::string &n, int size,
                    bool sign, const std::string &jump) {
-  emit_str_words(c, {dst}, recv, at, n, {size | (sign ? 0x100 : 0)}, std::string(), jump);
+  std::vector<std::string> dsts(1, dst);
+  std::vector<int> words(1, size | (sign ? 0x100 : 0));
+  emit_str_words(c, dsts, recv, at, n, words, std::string(), jump);
 }
 
 // The int register of mrbbc_chr_at(recv, idx) (idx empty: 0), or with enc of mrbbc_chr_enc_at: the byte of a String of no
