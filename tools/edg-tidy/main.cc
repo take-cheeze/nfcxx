@@ -1025,10 +1025,20 @@ void check_macro_bodies(const SourceBuffer &buf, bool is_cpp, bool is_cuda, cons
     }
   }
   unlink(path.c_str());
+  /* What a function's size is counted over includes its macros, so those
+     findings are the expansion's alone; they sit at the name, not in a macro. */
+  const bool sizes = filter.is_enabled("readability-function-size") && wants_macro_bodies("readability-function-size");
+  if (sizes) {
+    diags.erase(std::remove_if(diags.begin(), diags.end(),
+                               [&](const Diagnostic &d) {
+                                 return d.file == buf.path && d.check == "readability-function-size";
+                               }),
+                diags.end());
+  }
   for (Diagnostic &d : found) {
     if (d.file != path || d.message == kWithdraw || !wants_macro_bodies(d.check)) continue;
     const size_t at = expanded.offset_of(d.line, d.col);
-    if (at >= x.expanded.size() || !x.expanded[at]) continue;
+    if (at >= x.expanded.size() || (!x.expanded[at] && d.check != "readability-function-size")) continue;
     const size_t from = x.origin[at];
     const auto next = std::upper_bound(buf.line_offsets.begin(), buf.line_offsets.end(), from);
     d.file = buf.path;

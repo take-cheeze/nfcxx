@@ -875,6 +875,18 @@ std::vector<KnownOption> with_naming_options(std::vector<KnownOption> options) {
 
 const std::vector<KnownOption> &known_options() {
   static const std::vector<KnownOption> kOptions = with_naming_options({
+      {"bugprone-raw-memory-call-on-non-trivial-type", "MemCmpNames", ""},
+      {"misc-coroutine-hostile-raii", "AllowedAwaitablesList", ""},
+      {"misc-coroutine-hostile-raii", "AllowedCallees", ""},
+      {"performance-unnecessary-value-param", "IncludeStyle", "llvm"},
+      {"modernize-pass-by-value", "IncludeStyle", "llvm"},
+      {"cppcoreguidelines-init-variables", "IncludeStyle", "llvm"},
+      {"modernize-min-max-use-initializer-list", "IncludeStyle", "llvm"},
+      {"modernize-make-unique", "IncludeStyle", "llvm"},
+      {"modernize-make-shared", "IncludeStyle", "llvm"},
+      {"boost-use-ranges", "IncludeStyle", "llvm"},
+      {"readability-use-std-min-max", "IncludeStyle", "llvm"},
+      {"readability-function-size", "IgnoreMacros", "true"},
       {"altera-struct-pack-align", "MaxConfiguredAlignment", "128"},
       {"android-comparison-in-temp-failure-retry", "RetryMacros", "TEMP_FAILURE_RETRY"},
       {"bugprone-dangling-handle", "HandleClasses", "std::basic_string_view;std::experimental::basic_string_view;std::span"},
