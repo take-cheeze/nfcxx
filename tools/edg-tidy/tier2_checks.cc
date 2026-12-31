@@ -679,8 +679,15 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
         p -= 2;
         while (p > 0 && (isalnum((unsigned char)buf.text[p - 1]) || buf.text[p - 1] == '_')) --p;
       }
-      d.col -= static_cast<uint32_t>(at - p);
-      at = p;
+      /* `struct A::B` is the class's own head: its finding stays at `B`. */
+      size_t w = p;
+      while (w > 0 && isspace((unsigned char)buf.text[w - 1])) --w;
+      const bool head = (w >= 6 && buf.text.compare(w - 6, 6, "struct") == 0) ||
+                        (w >= 5 && buf.text.compare(w - 5, 5, "class") == 0);
+      if (!head) {
+        d.col -= static_cast<uint32_t>(at - p);
+        at = p;
+      }
     }
     /* Reported at the variable's name: move to where its declaration starts. */
     if (sd.entity_name && d.check == "cppcoreguidelines-pro-type-member-init" &&

@@ -700,3 +700,32 @@ void g(int a, unsigned b, std::vector<int> v, int c) {
   r = static_cast<unsigned long>(a) == v.size();
 }
 XEOF
+cat > "$TMP/options9/src/heads.cc" <<'XEOF'
+#include <vector>
+struct State { struct Impl; };
+struct State::Impl {
+  std::vector<int> v;
+  int tmname;
+};
+State::Impl g;
+struct Out { int v; Out(); };
+Out::Out() {}
+XEOF
+options9_case "qualified class head keeps its column" cppcoreguidelines-pro-type-member-init heads.cc c++17 "" "" "" <<'XEOF'
+heads.cc:3:15: warning: constructor does not initialize these fields: tmname
+heads.cc:9:1: warning: constructor does not initialize these fields: v
+XEOF
+cat > "$TMP/options9/src/null.cc" <<'XEOF'
+void g(int n, void (*d)(void *));
+void h() {
+  g(1, 0);
+}
+XEOF
+options9_case "a zero only the types make a pointer is fixed" modernize-use-nullptr null.cc c++17 "" "" "1" <<'XEOF'
+null.cc:3:8: warning: use nullptr
+--- fixed
+void g(int n, void (*d)(void *));
+void h() {
+  g(1, nullptr);
+}
+XEOF

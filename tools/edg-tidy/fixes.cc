@@ -3213,6 +3213,14 @@ void qualified_alias(const Source &s, size_t i, const Diagnostic &, Fixes &out) 
 /* `T x{};` for a record, `{}` on the members a constructor leaves out. */
 bool enclosing_class(const Source &s, size_t i, size_t &keyword, size_t &open);
 
+/* A literal zero that only the types show to be a pointer: the token pass had no fix for it. */
+void null_literal(const Source &s, size_t i, const Diagnostic &, Fixes &out) {
+  const std::string &zero = s.text(i);
+  if (!zero.empty() && zero[0] == '0' && zero.find_first_not_of("uUlL", 1) == std::string::npos) {
+    out.push_back({s.begin(i), s.t[i].len, "nullptr"});
+  }
+}
+
 void member_init(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
   const bool assign = option_bool(d.check, "UseAssignment", false);
   /* The initializer goes behind the declarator that names `at`: `{}`, or with
@@ -3981,6 +3989,7 @@ const Rule rules[] = {
     {"performance-inefficient-vector-operation", reserve_vector},
     {"readability-redundant-nested-if", merge_nested_if},
     {"readability-redundant-qualified-alias", qualified_alias},
+    {"modernize-use-nullptr", null_literal},
     {"cppcoreguidelines-pro-type-member-init", member_init},
     {"readability-static-accessed-through-instance", static_through_instance},
 };
