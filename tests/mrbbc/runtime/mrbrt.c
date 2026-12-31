@@ -2008,6 +2008,25 @@ static int name_ascii_only(const char *s) {
 
 /* The symbol of name: a BINARY one (binary) or the UTF-8/US-ASCII one. The pointer cache holds only the latter, which is
  * what every interning of a program name asks for. */
+/* SYM_ALIAS: a static symbol by an address that is not the one sym_names keeps (a literal of the runtime or of a C
+ * extension, such as the name a monitor keeps its count under; a name of the lowered code outside the symbol table). The bytes at such an address may
+ * change, so a hit also compares them with the symbol's name: one strcmp of two short strings in place of the hash and the
+ * table's probes, which the Discourse world ran 190,000 times a round of pages for instance variables read by name. */
+#if !defined(MRBBC_NO_SYM_CACHE) && !MRBBC_NO_SYMTAB && !MRBBC_SMALL_SYMBOLS
+#define SYM_ALIAS_ON 1
+static RT_TLS SymCache sym_addr_tab[SYM_CACHE_SIZE];
+static inline long sym_alias_get(const char *name) {
+  const SymCache *a = &sym_addr_tab[(((uintptr_t)name >> 3) ^ ((uintptr_t)name >> 15)) & (SYM_CACHE_SIZE - 1)];
+  return a->name == name && strcmp(SYM_NAME(a->sym), name) == 0 ? a->sym : -1;
+}
+static inline void sym_alias_put(const char *name, long sym) {
+  SymCache *a = &sym_addr_tab[(((uintptr_t)name >> 3) ^ ((uintptr_t)name >> 15)) & (SYM_CACHE_SIZE - 1)];
+  a->name = name;
+  a->sym = sym;
+}
+#else
+#define SYM_ALIAS_ON 0
+#endif
 static long intern_enc(const char *name, int binary) {
   unsigned long i;
 #ifndef MRBBC_NO_SYM_CACHE
@@ -2016,10 +2035,17 @@ static long intern_enc(const char *name, int binary) {
 #endif
 #if !MRBBC_NO_SYMTAB
   if (!binary) {
-    long k = sym_static_find(name);
+    long k;
+#if SYM_ALIAS_ON
+    if ((k = sym_alias_get(name)) >= 0) return k;
+#endif
+    k = sym_static_find(name);
     if (k >= 0) {
       k = sym_static_id(k);
       SYM_CACHE_FILL(SYM_NAME(k), k);
+#if SYM_ALIAS_ON
+      if (SYM_NAME(k) != name) sym_alias_put(name, k);
+#endif
       return k;
     }
   }
@@ -2074,8 +2100,18 @@ static long intern_lookup_enc(const char *name, int binary) {
 #endif
 #if !MRBBC_NO_SYMTAB
   if (!binary) {
-    long k = sym_static_find(name);
-    if (k >= 0) return sym_static_id(k);
+    long k;
+#if SYM_ALIAS_ON
+    if ((k = sym_alias_get(name)) >= 0) return k;
+#endif
+    k = sym_static_find(name);
+    if (k >= 0) {
+      k = sym_static_id(k);
+#if SYM_ALIAS_ON
+      sym_alias_put(name, k);
+#endif
+      return k;
+    }
   }
 #endif
   unsigned long hash = name_hash(name);
