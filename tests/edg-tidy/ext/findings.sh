@@ -87,3 +87,7 @@ template <int N> bool same(const char (&word)[N], int (&inr)[2]);
 SRC
 assert_eq "avoid-c-arrays: references to arrays, template arguments, braced returns" \
   "$(findings_run modernize-avoid-c-arrays findings_arr.cc)" "7:29 10:34 10:51 "
+
+printf 'void g(int);\nvoid f(int a) {\n  do g(a); while (--a);\n  if (a) ;\n  else a = 1;\n  for (; a < 3; a++)\n    ;\n}\n' > "$TMP/findings_br.cc"
+assert_eq "braces: do bodies and empty statements" \
+  "$(findings_run readability-braces-around-statements findings_br.cc)" "3:5 4:9 5:7 6:21 "
