@@ -14671,15 +14671,24 @@ void mrbbc_hash_new(MV *dst, long cap) {
   rc_fput(dst, v);
 }
 
-void mrbbc_hash_lit(MV *dst, MV *tmp, const MV *pairs, long n) {
+static __attribute__((noinline)) void hash_lit_slow(MV *dst, MV *tmp, const MV *pairs, long n) {
   long i;
+  mrbbc_hash_new(tmp, n);
+  for (i = 0; i < n; i++) mrbbc_hash_set(tmp, &pairs[2 * i], &pairs[2 * i + 1]);
+  rc_fput(dst, *tmp);
+}
+
+void mrbbc_hash_lit(MV *dst, MV *tmp, const MV *pairs, long n) {
 #if MRBBC_VALUE != 16
   if (n > 0 && n <= HASH_INLINE_MAX && n <= 8) {
-    int all_sym = 1;
+    long i;
     for (i = 0; i < n; i++) {
-      if ((pairs[2 * i].w & 3) != 2) { all_sym = 0; break; }
+      if ((pairs[2 * i].w & 3) != 2) {
+        hash_lit_slow(dst, tmp, pairs, n);
+        return;
+      }
     }
-    if (all_sym) {
+    {
       MHash *h = gc_alloc_dirty(GC_HASH, sizeof *h + hash_inline_bytes(n));
       MV *keys, *vals;
       long len = 0;
@@ -14692,11 +14701,13 @@ void mrbbc_hash_lit(MV *dst, MV *tmp, const MV *pairs, long n) {
       h->vals = vals;
       for (i = 0; i < n; i++) {
         MV k = pairs[2 * i], v = pairs[2 * i + 1];
-        long j;
-        for (j = 0; j < len; j++) {
-          if (keys[j].w == k.w) {
-            rc_set_item(&vals[j], v);
-            goto next_pair;
+        if (len > 0) {
+          long j;
+          for (j = 0; j < len; j++) {
+            if (keys[j].w == k.w) {
+              rc_set_item(&vals[j], v);
+              goto next_pair;
+            }
           }
         }
 #if RC_COUNT_ON
@@ -14718,9 +14729,7 @@ void mrbbc_hash_lit(MV *dst, MV *tmp, const MV *pairs, long n) {
     }
   }
 #endif
-  mrbbc_hash_new(tmp, n);
-  for (i = 0; i < n; i++) mrbbc_hash_set(tmp, &pairs[2 * i], &pairs[2 * i + 1]);
-  rc_fput(dst, *tmp);
+  hash_lit_slow(dst, tmp, pairs, n);
 }
 
 static void hash_grow(MHash *h) {
@@ -18537,6 +18546,25 @@ int mrbbc_slice_at(MV *a, int exclude) {
 static __attribute__((noinline)) void getidx_rest(MV *dst, const MV *recv, const MV *idx);
 void mrbbc_getidx(MV *dst, const MV *recv, const MV *idx) {
 #if MRBBC_VALUE != 16
+  if ((idx->w & 3) == 2 && is_hash(recv)) {
+    /* Leaf fast path for Hash#[Symbol] on a small plain Hash (avoids getidx_rest's 184-byte stack frame). */
+    const MHash *h = hash_of(recv);
+    if (h->cls == NULL && h->len < HASH_INDEX_MIN && !h->fl.ident) {
+      const MV *keys = h->keys;
+      const long n = h->len;
+      long k;
+      for (k = 0; k < n; k++) {
+        if (keys[k].w == idx->w) {
+          rc_fput(dst, h->vals[k]);
+          return;
+        }
+      }
+      if (!h->fl.has_dflt && tag_of(&h->dflt) != MRBBC_BLK) {
+        rc_fput(dst, nil_value());
+        return;
+      }
+    }
+  }
   if (recv->w & idx->w & 1) {
     /* Integer#[](n) of two small Integers (the case below, first: an emulator's `data[8]`, which the lowered code does not
      * read in place) */
@@ -43901,8 +43929,8 @@ static void mark_roots(void) {
 }
 #endif
 
-/* What an unmarked object owns, freed: its cell is the caller's to free. */
-static inline void free_owned(GCHdr *h) {
+/* Slow path of free_owned: WeakRef cleanup, external buffers, and rarer GC kinds. */
+static __attribute__((noinline)) void free_owned_rare(GCHdr *h) {
   void *p = h + 1;
   if (h->weakd) {  /* a WeakRef refers to it: those references see it gone (weak_clear) */
     h->weakd = 0;
@@ -43961,7 +43989,26 @@ static inline void free_owned(GCHdr *h) {
     case GC_MATCH: free(((MMatch *)p)->pos); free(((MMatch *)p)->names); break;
     default: break;
   }
+}
+
+/* What an unmarked object owns, freed: its cell is the caller's to free. Inline fast path skips free_owned_rare for
+ * common objects with no external heap buffers (inline String/Array/Hash, MObj, Clo, Flt, Range). */
+static inline __attribute__((always_inline)) void free_owned(GCHdr *h) {
   gc_count--;
+  if (__builtin_expect(!h->weakd, 1)) {
+    void *p = h + 1;
+    unsigned k = h->kind;
+    if (k == GC_STR) {
+      if (h->multi != 2 && (((MStr *)p)->p == ((MStr *)p)->inline_buf || ((MStr *)p)->cap == 0)) return;
+    } else if (k == GC_ARY) {
+      if ((((MAry *)p)->items == NULL || ary_inline(p)) && ((MAry *)p)->fd == NULL) return;
+    } else if (k == GC_HASH) {
+      if ((((MHash *)p)->keys == NULL || hash_inline(p)) && ((MHash *)p)->idx == NULL) return;
+    } else if (k == GC_OBJ || k == GC_CLO || k == GC_FLT || k == GC_RANGE) {
+      return;
+    }
+  }
+  free_owned_rare(h);
 }
 
 /* Frees an unmarked object and the buffers it owns. */
