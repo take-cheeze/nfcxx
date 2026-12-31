@@ -2227,7 +2227,6 @@ std::string iter_site_call(Ctx &c, Shared &sh, const std::string &slow, const st
 
 // ITER_RANGE_STEP: whether each's loop steps a Range of small Integers in the lowered code. The slots are the runtime's (a
 // word a value, no counts: mrbbc_it_next stores them the same way); --no-iter-range-step leaves every step to the runtime.
-constexpr int kItRangeEach = 21;  // the runtime's MRBBC_IT_RANGE_EACH
 bool iter_range_step() {
   return g_iter_range_step && word_layout() && g_value_bytes == g_pointer_bytes && !g_rc_counts && !g_rc_heap && !g_compact && !g_shared_dispatch;
 }
