@@ -154,7 +154,7 @@ end
 [[1, 2, 3, 4, 5, 6, 7, 8, 9, 10], nil, 12345, :abcdefghijkl].each do |x|
   out << err { bsum(x) } << err { bxor(x, 10) } << err { bcopy(mk(20), x, 10) } << err { bcopy(x, mk(20), 10) }
 end
-out << folds(s, s.reverse) << folds(s, fz) << folds("\x00\xff" * 700, s) << err { folds(s, mk(n - 1)) }
+out << folds(s, s.reverse) << folds(s, fz) << folds("\x00\xff" * 650, s) << err { folds(s, mk(n - 1)) }
 # multibyte text, and a String that grows while another loop reads it
 u = "\u3042\u3044\u3046" * 100
 out << bsum(u) << head(badd(u.dup, u, 1)).size
