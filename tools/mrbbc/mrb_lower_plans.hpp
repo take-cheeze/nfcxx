@@ -211,8 +211,11 @@ bool may_inherit(const Shared &sh, const std::string &start, const std::string &
 // top-level def), is answered only by K's instances: a receiver whose m1 returned normally is one (g_cf_answer). The rule
 // is off for the whole program when it can give an instance a singleton method or a module's methods (sclass bodies, SDEF,
 // include, prepend, extend, singleton_class sites), when it can rebind a method (direct_disabled), or method_missing.
+bool core_method_name(const std::string &name);  // (mrb_lower.cpp)
 bool cf_plain_name(const Shared &sh, const Shared &scratch, const std::string &name) {
-  if (sh.native_names.count(name) != 0 || mruby_builtin_name(name) || sh.top.count(name) != 0) return false;
+  // (core_method_name: a name a core class answers proves nothing of the receiver, and the runtime has some that mruby
+  // lacks, Array#sum: tests/mrbbc/lower/call_facts_core_name.rb)
+  if (sh.native_names.count(name) != 0 || core_method_name(name) || sh.top.count(name) != 0) return false;
   if (scratch.direct_no_bind.count(name) != 0 || sh.dyn_reader >= 0 || sh.dyn_writer >= 0) return false;
   for (const auto &al : sh.aliases) {
     if (al.first == name || al.second == name) return false;
