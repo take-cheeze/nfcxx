@@ -8975,7 +8975,8 @@ RT_SHARED MObj *obj_new(MClass *c) {
     o->cls = c;
     return o;
   }
-  o = gc_alloc(GC_OBJ, sizeof *o + n * sizeof(IvSlot));
+  o = gc_alloc_dirty(GC_OBJ, sizeof *o + n * sizeof(IvSlot));
+  memset(o, 0, sizeof *o);
   o->cls = c;
   o->nslot = (unsigned char)n;
   for (j = 0; j < n; j++) o->slot[j].val = iv_undef();
@@ -13210,9 +13211,10 @@ void mrbbc_ary_lit(MV *dst, const MV *src, long n) {
   if (n >= 0 && n <= ARY_INLINE_MAX) {
     MV *it;
     long k;
-    a = gc_alloc(GC_ARY, sizeof(MAry) + (size_t)n * sizeof(MV));
+    a = gc_alloc_dirty(GC_ARY, sizeof(MAry) + (size_t)n * sizeof(MV));
     it = (MV *)(void *)(a + 1);
     a->items = it;
+    a->fd = NULL;
     a->cap = n;
     a->len = n;
     for (k = 0; k < n; k++) {
@@ -14610,11 +14612,10 @@ void mrbbc_nokey(const MV *kdict) {
 }
 
 void mrbbc_hash_new(MV *dst, long cap) {
-  MHash *h = gc_alloc(GC_HASH, sizeof *h + hash_inline_bytes(cap));
+  MHash *h = gc_alloc_dirty(GC_HASH, sizeof *h + hash_inline_bytes(cap));
   MV v;
-  h->len = 0;
+  memset(h, 0, sizeof *h);
   h->dflt = nil_value();
-  h->fl.has_dflt = 0;
   hash_room(h, cap, 1);
   v = ptr_value(MRBBC_HASH, h);
   rc_fput(dst, v);
@@ -14622,17 +14623,23 @@ void mrbbc_hash_new(MV *dst, long cap) {
 
 void mrbbc_hash_lit(MV *dst, MV *tmp, const MV *pairs, long n) {
   long i;
-  mrbbc_hash_new(tmp, n);
 #if MRBBC_VALUE != 16
-  if (n > 0 && n <= 8) {
+  if (n > 0 && n <= HASH_INLINE_MAX && n <= 8) {
     int all_sym = 1;
     for (i = 0; i < n; i++) {
       if ((pairs[2 * i].w & 3) != 2) { all_sym = 0; break; }
     }
     if (all_sym) {
-      MHash *h = hash_of(tmp);
-      MV *keys = h->keys, *vals = h->vals;
+      MHash *h = gc_alloc_dirty(GC_HASH, sizeof *h + hash_inline_bytes(n));
+      MV *keys, *vals;
       long len = 0;
+      memset(h, 0, sizeof *h);
+      h->dflt = nil_value();
+      h->cap = n;
+      keys = (MV *)(void *)(h + 1);
+      vals = keys + n + 1;
+      h->keys = keys;
+      h->vals = vals;
       for (i = 0; i < n; i++) {
         MV k = pairs[2 * i], v = pairs[2 * i + 1];
         long j;
@@ -14642,20 +14649,26 @@ void mrbbc_hash_lit(MV *dst, MV *tmp, const MV *pairs, long n) {
             goto next_pair;
           }
         }
+#if RC_COUNT_ON
         keys[len] = nil_value();
         vals[len] = nil_value();
         rc_push_item(&keys[len], k);
         rc_push_item(&vals[len], v);
+#else
+        keys[len] = k;
+        vals[len] = v;
+#endif
         len++;
       next_pair:;
       }
       h->len = len;
       GC_REMEMBER(h);
-      rc_fput(dst, *tmp);
+      rc_fput(dst, ptr_value(MRBBC_HASH, h));
       return;
     }
   }
 #endif
+  mrbbc_hash_new(tmp, n);
   for (i = 0; i < n; i++) mrbbc_hash_set(tmp, &pairs[2 * i], &pairs[2 * i + 1]);
   rc_fput(dst, *tmp);
 }
