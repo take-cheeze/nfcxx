@@ -3134,6 +3134,107 @@ void emit_int_op(Ctx &c, int op, const std::string &dst, const std::string &lhs,
   c.line("))");
 }
 
+bool ary_operand_core(Shared &sh, const std::string &name);
+
+// STR_EQ_INLINE: fast path for String#== and String#!= of two Strings in a word layout when closed-world analysis proves
+// String#== (and String#!= for !=) is the core's own (ary_operand_core). For a plain String receiver (!MStr.sub):
+// pointer equality (va == vb) is always true; length mismatch, first-byte mismatch or last-byte mismatch is always false;
+// empty, 1-byte and 2-byte matches are always true. Longer strings whose first and last bytes match fall through to
+// mrbbc_binop.
+void emit_str_eq_fast(Ctx &c, int op, const std::string &dst, const std::string &lhs, const std::string &rhs,
+                      std::string va, std::string vb, const std::string &done, const std::string &cmp) {
+  const std::string w = wty();
+  if (va.empty()) va = load_word(c, lhs);
+  if (vb.empty()) vb = load_word(c, rhs);
+  auto give_bool = [&](bool eq) {
+    const bool res = op == kOpEq ? eq : !eq;
+    store_tag(c, dst, res ? kTagTrue : kTagFalse);
+    if (!cmp.empty()) c.line("(set " + cmp + " (const bool " + num(res ? 1 : 0) + "))");
+    c.line("(goto " + done + ")");
+  };
+  const std::string orab = c.fresh(), m = c.fresh(), al = c.fresh(), nza = c.fresh();
+  c.line("(let " + orab + " " + w + " (or " + w + " " + va + " " + vb + "))");
+  c.line("(let " + m + " " + w + " (and " + w + " " + orab + " " + wconst(7) + "))");
+  c.line("(let " + al + " bool (eq " + w + " " + m + " " + wconst(0) + "))");
+  c.line("(if " + al + " (then");
+  c.line("(let " + nza + " bool (ne " + w + " " + va + " " + wconst(0) + "))");
+  c.line("(if " + nza + " (then");
+  const std::string ppa = c.fresh(), pa = c.fresh(), kpa = c.fresh(), ka = c.fresh(), isa = c.fresh();
+  c.line("(let " + ppa + " (ptr (ptr unsigned_char)) (offset " + lhs + " 0))");
+  c.line("(let " + pa + " (ptr unsigned_char) (load (ptr unsigned_char) " + ppa + "))");
+  c.line("(let " + kpa + " (ptr unsigned_char) (offset " + pa + " -" + std::to_string(kKindBeforeObject) + "))");
+  c.line("(let " + ka + " unsigned_char (load unsigned_char " + kpa + "))");
+  c.line("(let " + isa + " bool (eq unsigned_char " + ka + " (const unsigned_char " + num(kGcStr) + ")))");
+  c.line("(if " + isa + " (then");
+  const std::string spa = c.fresh(), suba = c.fresh(), plain = c.fresh();
+  c.line("(let " + spa + " (ptr unsigned_char) (offset " + pa + " " + num(3 * g_pointer_bytes + 1) + "))");
+  c.line("(let " + suba + " unsigned_char (load unsigned_char " + spa + "))");
+  c.line("(let " + plain + " bool (eq unsigned_char " + suba + " (const unsigned_char 0)))");
+  c.line("(if " + plain + " (then");
+  const std::string same = c.fresh();
+  c.line("(let " + same + " bool (eq " + w + " " + va + " " + vb + "))");
+  c.line("(if " + same + " (then");
+  give_bool(true);
+  c.line("))");
+  const std::string nzb = c.fresh();
+  c.line("(let " + nzb + " bool (ne " + w + " " + vb + " " + wconst(0) + "))");
+  c.line("(if " + nzb + " (then");
+  const std::string ppb = c.fresh(), pb = c.fresh(), kpb = c.fresh(), kb = c.fresh(), isb = c.fresh();
+  c.line("(let " + ppb + " (ptr (ptr unsigned_char)) (offset " + rhs + " 0))");
+  c.line("(let " + pb + " (ptr unsigned_char) (load (ptr unsigned_char) " + ppb + "))");
+  c.line("(let " + kpb + " (ptr unsigned_char) (offset " + pb + " -" + std::to_string(kKindBeforeObject) + "))");
+  c.line("(let " + kb + " unsigned_char (load unsigned_char " + kpb + "))");
+  c.line("(let " + isb + " bool (eq unsigned_char " + kb + " (const unsigned_char " + num(kGcStr) + ")))");
+  c.line("(if " + isb + " (then");
+  const std::string lpa = c.fresh(), la = c.fresh(), lpb = c.fresh(), lb = c.fresh(), lneq = c.fresh();
+  c.line("(let " + lpa + " (ptr " + w + ") (offset " + pa + " 0))");
+  c.line("(let " + la + " " + w + " (load " + w + " " + lpa + "))");
+  c.line("(let " + lpb + " (ptr " + w + ") (offset " + pb + " 0))");
+  c.line("(let " + lb + " " + w + " (load " + w + " " + lpb + "))");
+  c.line("(let " + lneq + " bool (ne " + w + " " + la + " " + lb + "))");
+  c.line("(if " + lneq + " (then");
+  give_bool(false);
+  c.line("))");
+  const std::string lzero = c.fresh();
+  c.line("(let " + lzero + " bool (eq " + w + " " + la + " " + wconst(0) + "))");
+  c.line("(if " + lzero + " (then");
+  give_bool(true);
+  c.line("))");
+  const std::string dpa = c.fresh(), da = c.fresh(), dpb = c.fresh(), db = c.fresh();
+  c.line("(let " + dpa + " (ptr (ptr unsigned_char)) (offset " + pa + " " + num(2 * g_pointer_bytes) + "))");
+  c.line("(let " + da + " (ptr unsigned_char) (load (ptr unsigned_char) " + dpa + "))");
+  c.line("(let " + dpb + " (ptr (ptr unsigned_char)) (offset " + pb + " " + num(2 * g_pointer_bytes) + "))");
+  c.line("(let " + db + " (ptr unsigned_char) (load (ptr unsigned_char) " + dpb + "))");
+  const std::string b0a = c.fresh(), b0b = c.fresh(), b0neq = c.fresh();
+  c.line("(let " + b0a + " unsigned_char (load unsigned_char " + da + "))");
+  c.line("(let " + b0b + " unsigned_char (load unsigned_char " + db + "))");
+  c.line("(let " + b0neq + " bool (ne unsigned_char " + b0a + " " + b0b + "))");
+  c.line("(if " + b0neq + " (then");
+  give_bool(false);
+  c.line("))");
+  const std::string lone = c.fresh();
+  c.line("(let " + lone + " bool (eq " + w + " " + la + " " + wconst(1) + "))");
+  c.line("(if " + lone + " (then");
+  give_bool(true);
+  c.line("))");
+  const std::string last = c.fresh(), epa = c.fresh(), epb = c.fresh(), bla = c.fresh(), blb = c.fresh(), blneq = c.fresh();
+  c.line("(let " + last + " " + w + " (wsub " + w + " " + la + " " + wconst(1) + "))");
+  c.line("(let " + epa + " (ptr unsigned_char) (offset " + da + " " + last + "))");
+  c.line("(let " + epb + " (ptr unsigned_char) (offset " + db + " " + last + "))");
+  c.line("(let " + bla + " unsigned_char (load unsigned_char " + epa + "))");
+  c.line("(let " + blb + " unsigned_char (load unsigned_char " + epb + "))");
+  c.line("(let " + blneq + " bool (ne unsigned_char " + bla + " " + blb + "))");
+  c.line("(if " + blneq + " (then");
+  give_bool(false);
+  c.line("))");
+  const std::string ltwo = c.fresh();
+  c.line("(let " + ltwo + " bool (eq " + w + " " + la + " " + wconst(2) + "))");
+  c.line("(if " + ltwo + " (then");
+  give_bool(true);
+  c.line("))");
+  close_ifs(c, 6);
+}
+
 // R[a] = R[a] OP R[b]. + - * and the four comparisons have the integer fast path of emit_int_op; the others always call
 // the runtime (EQ and NEQ are identity or content equality there, DIV floors and raises ZeroDivisionError).
 // A binary operator of two registers, with the integer fast paths: emit_int_op's (+ - * and the orderings) and, in a word
@@ -3166,10 +3267,10 @@ void emit_binop_fast(Ctx &c, int op, const std::string &dst, const std::string &
   const bool test_a = c.ty_a != kTySmall, test_b = !k && c.ty_b != kTySmall;
   const bool open = test_a || test_b;
   bool always = false;
+  std::string va, vb;
   if (c.ty_a != kTyFlt && (k || c.ty_b != kTyFlt) && !c.ints_done && (!open || int_inline_here(c))) {
-    const std::string va = load_word(c, lhs);
-    const std::string vb =
-        k ? wconst(static_cast<long long>(static_cast<unsigned long long>(*known) << 1) | 1) : load_word(c, rhs);
+    va = load_word(c, lhs);
+    vb = k ? wconst(static_cast<long long>(static_cast<unsigned long long>(*known) << 1) | 1) : load_word(c, rhs);
     // one test for the operands not proved small integers: the low bit of va & vb (of va alone for a known constant)
     std::string both = test_a ? va : vb;
     if (test_a && test_b) {
@@ -3232,6 +3333,12 @@ void emit_binop_fast(Ctx &c, int op, const std::string &dst, const std::string &
       c.line("(goto " + done + ")");
     }
     if (open) c.line("))");
+  }
+  if (!always && (op == kOpEq || op == kOpNeq) && !k && !g_compact && !g_rc_counts &&
+      g_value_bytes == g_pointer_bytes && c.ty_a != kTySmall && c.ty_b != kTySmall &&
+      c.ty_a != kTyFlt && c.ty_b != kTyFlt &&
+      ary_operand_core(c.sh, "==") && (op == kOpEq || ary_operand_core(c.sh, "!="))) {
+    emit_str_eq_fast(c, op, dst, lhs, rhs, va, vb, done, cmp);
   }
   if (op == kOpDiv && !always) {
     if (k) always = emit_flt_op(c, op, dst, lhs, std::string(), *known, done, cmp);
