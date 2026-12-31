@@ -101,16 +101,16 @@ check() {
   summary="$summary $tag.lean: $nthm theorems on Lean's own axioms, $nsame functions of the dump are the text of the proved module, program output $want;"
 }
 summary=
-check "$here/Proved.lean" Fx.entry 27 20 Fx.entry Fx.sumList Fx.upTo Fx.getOr Fx.firstBig Fx.norm1 Fx.swap Fx.mkPt \
+check "$here/Proved.lean" Fx.entry 27 19 Fx.entry Fx.sumList Fx.upTo Fx.getOr Fx.firstBig Fx.norm1 Fx.swap Fx.mkPt \
   Fx.pick Fx.sumTo Fx.band Fx.eqn Fx.isSmall Fx.clampAdd Fx.fact Fx.poly Fx.atMost Fx.greet Fx.twoIfs
 # What the lowering took in second: closures that are called, `==` through an instance, the `Except` dictionary.
-check "$here/Wider.lean" Wx.entry 17 19 Wx.entry Wx.entry._lam_0 Wx.instMixNat Wx.force Wx.lenPlus Wx.getOk \
-  Wx.safeDiv Wx.pick Wx.notLt Wx.strNe Wx.samePt Wx.sumWith Wx.addK Wx.useTwice Wx.applyTwice Wx.instDecidableEqPt \
-  Wx.mixNat
+check "$here/Wider.lean" Wx.entry 17 22 Wx.entry Wx.konst Wx.useMix Wx.eqVia Wx.instMixNat Wx.force Wx.lenPlus \
+  Wx.getOk Wx.safeDiv Wx.pick Wx.notLt Wx.strNe Wx.samePt Wx.sumWith Wx.addK Wx.useTwice Wx.applyTwice \
+  Wx.instDecidableEqPt Wx.mixNat
 # What it took in third: arrays, `Int`, `UInt32`, the bit operations, `a[i]?` and `a[i]!`; every theorem of this
 # file is stated and proved by `pathb_proved_theorem`, and the file holds what the command says of the functions
 # it refuses (`#guard_msgs`: a difference is an error of step 1).
-check "$here/Arrays.lean" Ax.entry 18 31 Ax.entry Ax.two Ax.at1 Ax.pushLen Ax.toL Ax.bang Ax.opt Ax.fill Ax.setAt \
+check "$here/Arrays.lean" Ax.entry 18 26 Ax.entry Ax.two Ax.at1 Ax.pushLen Ax.toL Ax.bang Ax.opt Ax.fill Ax.setAt \
   Ax.sumL Ax.wide Ax.bits Ax.clamp Ax.dist Ax.width Ax.grow Ax.shade Ax.rank Ax.grown Ax.score Ax.total \
   Ax.usesOwn Ax.viaClosure Ax.applyTo
 grep -q '^own [0-9]* Ax.anyBig: ' "$work/Arrays.report" 2>/dev/null ||

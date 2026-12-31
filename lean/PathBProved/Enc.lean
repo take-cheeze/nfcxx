@@ -327,6 +327,12 @@ theorem int_repr (v : Val) (hv : Enc.enc (Enc.dec v : Int) = v) :
     prim "leanrt_int_tostring" [v] = some (.str (toString (Enc.dec v : Int))) := by
   have := hp.intRepr (Enc.dec v); rwa [hv] at this
 
+/-- `Array.getInternal a i` for an index in range (what `a[i]` and, under its test of the index, `a[i]?` are compiled
+to), on the array as the dump holds it: from `arrGet`. -/
+theorem arr_get [Enc α] (a : Array α) (i : Nat) (h : i < a.size) :
+    prim "leanrt_array_get" [.arr (a.toList.map Enc.enc), .nat i] = some (Enc.enc a[i]) :=
+  hp.arrGet _ _ _ (by simp [h])
+
 end Helpers
 
 end PathBProved

@@ -388,6 +388,9 @@ private def reifyLet (env : Environment) (calls : Name → Option (Nat × Nat)) 
       if fv.size == arity && allFVars then
         if boxed then notNat
         return some (.extern helper (← fv.toList.mapM use))
+    -- `String.Internal.isPrefixOf p s` (what `String.startsWith s p` was): the helper takes the string first.
+    if n == ``String.Internal.isPrefixOf && allFVars then
+      if let #[p, s] := fv then return some (.extern "leanrt_string_startswith" [← use s, ← use p])
     if let some (arity, helper, order, boxed) := valueHelperOf n then
       if fv.size != arity then throw s!"{n} that is not on {arity} values"
       if boxed then notNat
