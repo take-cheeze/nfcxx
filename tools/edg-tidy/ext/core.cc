@@ -717,7 +717,14 @@ static int declared_shape(const std::vector<Tok> &t, size_t use, const std::stri
     if (next != "=" && next != ";" && next != ")" && next != "," && next != ":" && next != "{" && next != "[") {
       return -1;
     }
-    if (prev == "*") return 1;
+    if (prev == "*") {
+      /* `T *x` declares a pointer; `f(*x, ...)` reads through one. */
+      const std::string &before = j >= 2 ? t[j - 2].text : prev;
+      const bool type = before == "*" || before == ">" ||
+                        (!before.empty() && (std::isalpha(static_cast<unsigned char>(before[0])) || before[0] == '_') &&
+                         !not_types.count(before));
+      return type ? 1 : -1;
+    }
     return next == "[" ? 2 : 0;
   };
   for (size_t j = use; j-- > 1;) {

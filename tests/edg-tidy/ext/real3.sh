@@ -81,3 +81,18 @@ void t4(int *p) { if (p) {} }
 SRC
 assert_eq "implicit bool: not in a function template" "$(real3_run readability-implicit-bool-conversion real3_bool.cc)" \
   "3:59 3:69 5:23 "
+
+cat > "$TMP/real3_member.cc" <<'SRC'
+#include <algorithm>
+#include <memory>
+#include <vector>
+struct T { std::vector<int> v, uses; };
+void f(T *t) { std::vector<int> out; for (int x : t->v) out.push_back(x); }
+void g(std::unique_ptr<T> &im, int k) { if (std::find(im->uses.begin(), im->uses.end(), k) == im->uses.end()) return; }
+void h(std::unique_ptr<T> &t) { std::vector<int> out; for (int x : t->v) out.push_back(x); }
+void use(T);
+void i(std::unique_ptr<T> &im) { use(*im); std::find(im->uses.begin(), im->uses.end(), 0); }
+SRC
+assert_eq "inefficient-vector-operation: a member range" \
+  "$(real3_run performance-inefficient-vector-operation real3_member.cc)" "5:57 "
+assert_eq "use-ranges: *x as an argument is no pointer declaration" "$(real3_run llvm-use-ranges real3_member.cc)" ""

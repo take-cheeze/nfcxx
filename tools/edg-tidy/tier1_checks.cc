@@ -6241,13 +6241,17 @@ void check_declared_type_rules(const SourceBuffer &buf, const std::vector<Tok> &
           }
         }
       }
-      /* A range-based `for` counts when its range is a container, by name. */
-      bool ranged = semi1 == npos && colon != npos && ident(colon + 1) && colon + 2 == close;
+      /* A range-based `for` counts when its range names a container: `v`,
+         `a.v`, `p->v`, but not a call or an element. */
+      bool ranged = semi1 == npos && colon != npos && ident(colon + 1);
+      for (size_t k = colon + 2; ranged && k < close; k += 2) {
+        ranged = (is(k, ".") || is(k, "->")) && ident(k + 1) && k + 1 < close;
+      }
       if (ranged) {
         static const std::unordered_set<std::string> kSized = {
             "vector", "set", "unordered_set", "map", "unordered_map", "array", "deque", "auto"};
-        const Declarations::Decl *d = decls.find(toks[colon + 1].text, colon);
-        ranged = d == nullptr || kSized.count(decls.type_name(*d)) != 0;
+        const Declarations::Decl *d = decls.find(toks[close - 1].text, colon);
+        ranged = (d == nullptr || kSized.count(decls.type_name(*d)) != 0) && plain_range(toks, colon + 1, close);
       }
       if (!counting && !ranged) return;
       const bool braced = kind(close + 1) == EDG_TOK_LBRACE;
