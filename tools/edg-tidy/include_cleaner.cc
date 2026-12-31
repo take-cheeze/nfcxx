@@ -1054,7 +1054,11 @@ std::vector<Diagnostic> include_cleaner(const std::string &path, const std::stri
       if (before.text == "," && next == ",") {
         size_t k = i - 1;
         while (k >= 4 && plain_name(raw[k - 1]) && raw[k - 2].text == ",") k -= 2;
-        if (k >= 2 && variables.count(raw[k - 1].text) != 0 && raw[k - 2].id) own.insert(t.text);
+        /* At the start of a statement: `f(int32_t v, int8_t, int)` declares no `int8_t`. */
+        static const Names kStarts = {";", "{", "}", "const", "static", "unsigned", "signed", "constexpr"};
+        if (k >= 3 && variables.count(raw[k - 1].text) != 0 && raw[k - 2].id && kStarts.count(raw[k - 3].text) != 0) {
+          own.insert(t.text);
+        }
       }
     }
   }
