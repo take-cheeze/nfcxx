@@ -2,16 +2,16 @@
    working code, not a part of any proof. Built and run by test.sh. */
 #include <stdint.h>
 #include <stdio.h>
-int leanf_10_ub(int64_t *ret, int64_t *args); /* ProvedCode.isSmall */
-int leanf_3_ub(int64_t *ret, int64_t *args);  /* ProvedCode.clampAdd */
+int leanf_6_ub(int64_t *ret, int64_t *args); /* ProvedCode.isSmall */
+int leanf_7_ub(int64_t *ret, int64_t *args);  /* ProvedCode.clampAdd */
 static int bad;
 static void small(int64_t a, int64_t want) {
   int64_t r = -1, v[1] = {a};
-  if (leanf_10_ub(&r, v) != 1 || r != want) { printf("isSmall %lld: got %lld\n", (long long)a, (long long)r); bad = 1; }
+  if (leanf_6_ub(&r, v) != 1 || r != want) { printf("isSmall %lld: got %lld\n", (long long)a, (long long)r); bad = 1; }
 }
 static void clamp(int64_t a, int64_t b, int ok, int64_t want) {
   int64_t r = -1, v[2] = {a, b};
-  int got = leanf_3_ub(&r, v);
+  int got = leanf_7_ub(&r, v);
   if (got != ok || r != want) { printf("clampAdd %lld %lld: got %d %lld\n", (long long)a, (long long)b, got, (long long)r); bad = 1; }
 }
 int main(void) {

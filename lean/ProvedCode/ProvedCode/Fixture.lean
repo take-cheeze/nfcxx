@@ -1,8 +1,8 @@
 /-!
 The Lean definitions the machine-code contracts of this directory are about.
 
-This one file is read by two toolchains: the nfcxx Lean frontend (Lean 4.14, `scripts/lean-pathb-run.sh`, see
-`../regen.sh`) compiles it to the assembly under `../asm/`, and the proofs of this directory (Lean 4.37) import it, so
+This one file is read by two toolchains: the nfcxx Lean frontend (Lean 4.37.1, `scripts/lean-pathb-run.sh`, see
+`../regen.sh`) compiles it to the assembly under `../asm/`, and the proofs of this directory (the same version, with Doppio) import it, so
 that the contract names the very definition that was compiled. Keep it to what both versions read the same way.
 -/
 
