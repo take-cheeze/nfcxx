@@ -655,7 +655,7 @@ private def proveOne (fnName progName thmName : Name) (fns : List (Nat × Src.Fu
     let isList := d.isAppOfArity ``List 1
     if !isNat && !isList then continue
     let xr := xs[r]!
-    let others := (xs.toList.enum.filter (·.1 != r)).map (·.2) |>.toArray
+    let others := (xs.toList.zipIdx.filter (·.2 != r)).map (·.1) |>.toArray
     let measure ← if isNat then `($xr) else `(List.length $xr)
     let bound ← if depth == 0 then pure measure else `($depthLit + $measure)
     -- The theorem at the smaller argument, as a rule for the other arguments as values of the dump.

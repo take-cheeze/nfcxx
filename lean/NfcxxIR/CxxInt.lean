@@ -108,7 +108,7 @@ theorem mul_small {k m : Int} (hm : 0 < m) (h1 : -m < k * m) (h2 : k * m < m) : 
 theorem cong_emod {n : Nat} {a b : Int} (h : Cong n a b) : a % 2 ^ n = b % 2 ^ n := by
   obtain ⟨k, hk⟩ := h
   have : a = b + k * 2 ^ n := by omega
-  rw [this, Int.add_mul_emod_self]
+  rw [this, Int.add_mul_emod_self_right]
 
 theorem emod_cong (n : Nat) (x : Int) : Cong n (x % 2 ^ n) x :=
   ⟨-(x / 2 ^ n), by rw [Int.emod_def, Int.neg_mul, Int.mul_comm]; omega⟩
@@ -189,8 +189,8 @@ theorem checked_agrees {t : Ty} {n : Nat} (ht : infoOf t = some (n, true)) (a b 
   refine ⟨?_, ?_, ?_⟩ <;>
   · simp only [evalBin, ht, stdSigned]
     split
-    · next h => rw [if_pos ((inRange_iff _ _ _).1 h)]; rfl
-    · next h => rw [if_neg (fun hr => h ((inRange_iff _ _ _).2 hr))]; trivial
+    · next h => rw [ite_eq_left ((inRange_iff _ _ _).1 h)]; rfl
+    · next h => rw [ite_eq_right (fun hr => h ((inRange_iff _ _ _).2 hr))]; trivial
 
 /-- [basic.fundamental]/2 for the wrapping operators on an unsigned type: arithmetic is performed modulo `2^N`. -/
 theorem wrapping_unsigned {t : Ty} {n : Nat} (ht : infoOf t = some (n, false)) (a b : Int) :
@@ -217,26 +217,26 @@ theorem wrapping_refines {t : Ty} {n : Nat} {s : Bool} (ht : infoOf t = some (n,
 theorem tdiv_eq (a b : Int) : Sem.tdiv a b = Int.tdiv a b := by
   have key : ∀ m k : Nat, Sem.tdiv (m : Int) (k : Int) = Int.tdiv m k := by
     intro m k
-    have : (0 : Int) ≤ (m : Int) * (k : Int) := Int.mul_nonneg (Int.ofNat_nonneg m) (Int.ofNat_nonneg k)
-    simp [Sem.tdiv, this, ← Int.ofNat_tdiv]
+    have : (0 : Int) ≤ (m : Int) * (k : Int) := Int.mul_nonneg (Int.natCast_nonneg m) (Int.natCast_nonneg k)
+    simp [Sem.tdiv, this]
   have hz : ∀ x : Int, Sem.tdiv 0 x = 0 := by intro x; simp [Sem.tdiv]
   have hz' : ∀ x : Int, Sem.tdiv x 0 = 0 := by intro x; simp [Sem.tdiv]
   -- a negative dividend or divisor with a nonzero partner changes the sign of the product
   have neg_l : ∀ m k : Nat, 0 < m → 0 < k → Sem.tdiv (-(m : Int)) (k : Int) = -Int.tdiv m k := by
     intro m k hm hk
     have hp : (0 : Int) < (m : Int) * (k : Int) := Int.mul_pos (by omega) (by omega)
-    simp only [Sem.tdiv, Int.neg_mul, Int.natAbs_neg, Int.natAbs_ofNat, ← Int.ofNat_tdiv]
-    rw [if_neg (by simp only [decide_eq_true_eq]; omega)]
+    simp only [Sem.tdiv, Int.neg_mul, Int.natAbs_neg, Int.natAbs_natCast, ← Int.ofNat_tdiv]
+    rw [ite_eq_right (by simp only [decide_eq_true_eq]; omega)]
   have neg_r : ∀ m k : Nat, 0 < m → 0 < k → Sem.tdiv (m : Int) (-(k : Int)) = -Int.tdiv m k := by
     intro m k hm hk
     have hp : (0 : Int) < (m : Int) * (k : Int) := Int.mul_pos (by omega) (by omega)
-    simp only [Sem.tdiv, Int.mul_neg, Int.natAbs_neg, Int.natAbs_ofNat, ← Int.ofNat_tdiv]
-    rw [if_neg (by simp only [decide_eq_true_eq]; omega)]
+    simp only [Sem.tdiv, Int.mul_neg, Int.natAbs_neg, Int.natAbs_natCast, ← Int.ofNat_tdiv]
+    rw [ite_eq_right (by simp only [decide_eq_true_eq]; omega)]
   have neg_b : ∀ m k : Nat, Sem.tdiv (-(m : Int)) (-(k : Int)) = Int.tdiv m k := by
     intro m k
-    have : (0 : Int) ≤ (m : Int) * (k : Int) := Int.mul_nonneg (Int.ofNat_nonneg m) (Int.ofNat_nonneg k)
-    simp only [Sem.tdiv, Int.neg_mul_neg, Int.natAbs_neg, Int.natAbs_ofNat, ← Int.ofNat_tdiv]
-    rw [if_pos (by simpa using this)]
+    have : (0 : Int) ≤ (m : Int) * (k : Int) := Int.mul_nonneg (Int.natCast_nonneg m) (Int.natCast_nonneg k)
+    simp only [Sem.tdiv, Int.neg_mul_neg, Int.natAbs_neg, Int.natAbs_natCast, ← Int.ofNat_tdiv]
+    rw [ite_eq_left (by simpa using this)]
   rcases Int.natAbs_eq a with ha | ha <;> rcases Int.natAbs_eq b with hb | hb <;> rw [ha, hb]
   · exact key _ _
   · rcases Nat.eq_zero_or_pos a.natAbs with h | h
@@ -264,13 +264,13 @@ theorem quot_rep_iff {n : Nat} (hn : 0 < n) {s : Bool} {a b : Int} (ha : Rep n s
   have hbpos : 0 < b.natAbs := by omega
   cases s
   · -- unsigned: both operands are nonnegative, so the quotient is between 0 and a
-    simp only [Rep, Bool.false_eq_true, if_false] at ha hb ⊢
+    simp only [Rep, Bool.false_eq_true, ite_false] at ha hb ⊢
     simp only [false_and, not_false_eq_true, iff_true]
-    have hq : Int.tdiv a b = a / b := Int.tdiv_eq_ediv ha.1 hb.1
+    have hq : Int.tdiv a b = a / b := Int.tdiv_eq_ediv_of_nonneg ha.1
     have hq0 : 0 ≤ a / b := Int.ediv_nonneg ha.1 hb.1
     rw [hq] at hle ⊢
     omega
-  · simp only [Rep, if_true] at ha hb ⊢
+  · simp only [Rep, ite_true] at ha hb ⊢
     simp only [true_and, minOf]
     constructor
     · rintro hq ⟨rfl, rfl⟩
@@ -280,9 +280,9 @@ theorem quot_rep_iff {n : Nat} (hn : 0 < n) {s : Bool} {a b : Int} (ha : Rep n s
       by_cases hb1 : b.natAbs = 1
       · -- the divisor is 1 or -1
         rcases Int.natAbs_eq b with h | h <;> rw [hb1] at h
-        · rw [h]; simp only [Int.Nat.cast_ofNat_Int, Int.tdiv_one]; omega
+        · rw [h]; simp only [Int.cast_ofNat_Int, Int.tdiv_one]; omega
         · rw [h]
-          simp only [Int.Nat.cast_ofNat_Int, Int.tdiv_neg, Int.tdiv_one]
+          simp only [Int.cast_ofNat_Int, Int.tdiv_neg, Int.tdiv_one]
           have : a ≠ -(2 ^ (n - 1)) := fun h' => hne ⟨h', by omega⟩
           omega
       · -- a divisor of size at least 2 halves the size of the dividend
@@ -299,11 +299,11 @@ theorem cdiv_agrees {t : Ty} {n : Nat} {s : Bool} (ht : infoOf t = some (n, s)) 
   by_cases hb0 : b = 0
   · simp [hb0, Agrees]
   · have hq := quot_rep_iff hn ha hb hb0
-    simp only [beq_iff_eq, hb0, if_false, Bool.and_eq_true]
+    simp only [beq_iff_eq, hb0, ite_false, Bool.and_eq_true]
     by_cases hov : s = true ∧ a = minOf n ∧ b = -1
-    · rw [if_pos (by simpa [and_assoc] using hov), if_neg (fun h => (hq.1 h) hov)]
+    · rw [ite_eq_left (by simpa [and_assoc] using hov), ite_eq_right (fun h => (hq.1 h) hov)]
       trivial
-    · rw [if_neg (by simpa [and_assoc] using hov), if_pos (hq.2 hov), tdiv_eq, wrapTo_of_rep hn (hq.2 hov)]
+    · rw [ite_eq_right (by simpa [and_assoc] using hov), ite_eq_left (hq.2 hov), tdiv_eq, wrapTo_of_rep hn (hq.2 hov)]
       rfl
 
 theorem natAbs_tmod (a b : Int) : (Int.tmod a b).natAbs = a.natAbs % b.natAbs := by
@@ -316,10 +316,10 @@ theorem tmod_rep {n : Nat} {s : Bool} {a b : Int} (ha : Rep n s a) (hb : Rep n s
     rw [natAbs_tmod]
     exact Nat.mod_lt _ (by omega)
   cases s
-  · simp only [Rep, Bool.false_eq_true, if_false] at ha hb ⊢
+  · simp only [Rep, Bool.false_eq_true, ite_false] at ha hb ⊢
     have := Int.tmod_nonneg b ha.1
     omega
-  · simp only [Rep, if_true] at ha hb ⊢
+  · simp only [Rep, ite_true] at ha hb ⊢
     omega
 
 /-- [expr.mul]/4 for `crem`: the remainder of the truncated division, with `(a/b)*b + a%b = a`
@@ -330,11 +330,11 @@ theorem crem_agrees {t : Ty} {n : Nat} {s : Bool} (ht : infoOf t = some (n, s)) 
   by_cases hb0 : b = 0
   · simp [hb0, Agrees]
   · have hq := quot_rep_iff hn ha hb hb0
-    simp only [beq_iff_eq, hb0, if_false, Bool.and_eq_true]
+    simp only [beq_iff_eq, hb0, ite_false, Bool.and_eq_true]
     by_cases hov : s = true ∧ a = minOf n ∧ b = -1
-    · rw [if_pos (by simpa [and_assoc] using hov), if_neg (fun h => (hq.1 h) hov)]
+    · rw [ite_eq_left (by simpa [and_assoc] using hov), ite_eq_right (fun h => (hq.1 h) hov)]
       trivial
-    · rw [if_neg (by simpa [and_assoc] using hov), if_pos (hq.2 hov), tdiv_eq, ← Int.tmod_def,
+    · rw [ite_eq_right (by simpa [and_assoc] using hov), ite_eq_left (hq.2 hov), tdiv_eq, ← Int.tmod_def,
         wrapTo_of_rep hn (tmod_rep ha hb hb0)]
       rfl
 
@@ -348,7 +348,7 @@ theorem shift_traps {t : Ty} {n : Nat} {s : Bool} (ht : infoOf t = some (n, s)) 
     unfold ShiftDefined at h
     simp only [Bool.or_eq_true, decide_eq_true_eq]
     omega
-  simp only [evalBin, ht, hc, if_true]
+  simp only [evalBin, ht, hc, ite_true]
   exact ⟨trivial, trivial⟩
 
 /-- [expr.shift]/2: the value of `E1 << E2` is the unique value congruent to `E1 × 2^E2` modulo `2^N`. -/
@@ -370,7 +370,7 @@ theorem cshr_spec {t : Ty} {n : Nat} {s : Bool} (ht : infoOf t = some (n, s)) (h
     simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not]
     omega
   have hp := two_pow_pos b.toNat
-  have hfd : Int.fdiv a (2 ^ b.toNat) = a / 2 ^ b.toNat := Int.fdiv_eq_ediv a (Int.le_of_lt hp)
+  have hfd : Int.fdiv a (2 ^ b.toNat) = a / 2 ^ b.toNat := Int.fdiv_eq_ediv_of_nonneg a (Int.le_of_lt hp)
   -- the quotient lies between the dividend and zero (or -1), so it is a value of the type
   have hrep : Rep n s (a / 2 ^ b.toNat) := by
     have hm := two_pow_pos n
@@ -383,17 +383,17 @@ theorem cshr_spec {t : Ty} {n : Nat} {s : Bool} (ht : infoOf t = some (n, s)) (h
     have hhi : 0 ≤ a → a / 2 ^ b.toNat ≤ a := by
       intro ha0
       exact Int.ediv_le_self _ ha0
-    have hneg : a < 0 → a / 2 ^ b.toNat < 0 := fun h' => Int.ediv_neg' h' hp
+    have hneg : a < 0 → a / 2 ^ b.toNat < 0 := fun h' => Int.ediv_neg_of_neg_of_pos h' hp
     have hnn : 0 ≤ a → 0 ≤ a / 2 ^ b.toNat := fun h' => Int.ediv_nonneg h' (Int.le_of_lt hp)
     cases s
-    · simp only [Rep, Bool.false_eq_true, if_false] at ha ⊢
+    · simp only [Rep, Bool.false_eq_true, ite_false] at ha ⊢
       have := hhi ha.1; have := hnn ha.1
       omega
-    · simp only [Rep, if_true] at ha ⊢
+    · simp only [Rep, ite_true] at ha ⊢
       by_cases h' : a < 0
       · have := hlo (by omega); have := hneg h'; omega
       · have := hhi (by omega); have := hnn (by omega); omega
-  simp only [evalBin, ht, hc, Bool.false_eq_true, if_false]
+  simp only [evalBin, ht, hc, Bool.false_eq_true, ite_false]
   rw [hfd, wrapTo_of_rep hn hrep]
 
 /-! ### Unary `-` and `~` -/
@@ -403,11 +403,11 @@ value). The front end emits `cneg` for signed types only. -/
 theorem cneg_agrees {t : Ty} {n : Nat} (ht : infoOf t = some (n, true)) (hn : 0 < n) {a : Int}
     (ha : Rep n true a) : Agrees (evalUn .cneg t a) (stdSigned n (-a)) := by
   have hs := two_pow_split hn
-  simp only [evalUn, ht, stdSigned, Bool.not_true, Bool.false_eq_true, if_false, beq_iff_eq, minOf]
-  simp only [Rep, if_true] at ha ⊢
+  simp only [evalUn, ht, stdSigned, Bool.not_true, Bool.false_eq_true, ite_false, beq_iff_eq, minOf]
+  simp only [Rep, ite_true] at ha ⊢
   by_cases h : a = -(2 ^ (n - 1))
-  · rw [if_pos h, if_neg (by omega)]; trivial
-  · rw [if_neg h, if_pos (by omega)]; rfl
+  · rw [ite_eq_left h, ite_eq_right (by omega)]; trivial
+  · rw [ite_eq_right h, ite_eq_left (by omega)]; rfl
 
 /-- [expr.unary.op]/8: the negative of an unsigned quantity is computed by subtracting its value from `2^N`. -/
 theorem wneg_unsigned {t : Ty} {n : Nat} (ht : infoOf t = some (n, false)) (a : Int) :
@@ -430,15 +430,15 @@ theorem bnot_spec {t : Ty} {n : Nat} {s : Bool} (ht : infoOf t = some (n, s)) (h
     ∃ r, evalUn .bnot t a = .ok r ∧ Rep n s r ∧ a + r = if s then -1 else 2 ^ n - 1 := by
   refine ⟨_, by simp only [evalUn, ht]; rfl, wrapTo_rep hn s _, ?_⟩
   cases s
-  · simp only [Rep, Bool.false_eq_true, if_false] at ha ⊢
+  · simp only [Rep, Bool.false_eq_true, ite_false] at ha ⊢
     have : wrapTo n false (-a - 1) = 2 ^ n - 1 - a := by
       symm
       apply converts_unique hn
-      exact ⟨by simp only [Rep, Bool.false_eq_true, if_false]; omega, ⟨1, by omega⟩⟩
+      exact ⟨by simp only [Rep, Bool.false_eq_true, ite_false]; omega, ⟨1, by omega⟩⟩
     omega
-  · simp only [Rep, if_true] at ha ⊢
+  · simp only [Rep, ite_true] at ha ⊢
     have : wrapTo n true (-a - 1) = -a - 1 :=
-      wrapTo_of_rep hn (by simp only [Rep, if_true]; omega)
+      wrapTo_of_rep hn (by simp only [Rep, ite_true]; omega)
     omega
 
 /-! ### `&`, `|`, `^` -/
@@ -460,7 +460,7 @@ theorem pattern_ofNat {n k : Nat} (h : k < 2 ^ n) : pattern n (Int.ofNat k) = k 
   unfold pattern
   have : ((2 ^ n : Nat) : Int) = 2 ^ n := by norm_cast
   show ((k : Int) % 2 ^ n).toNat = k
-  rw [Int.emod_eq_of_lt (Int.ofNat_nonneg k) (by rw [← this]; exact Int.ofNat_lt.2 h)]
+  rw [Int.emod_eq_of_lt (Int.natCast_nonneg k) (by rw [← this]; exact Int.ofNat_lt.2 h)]
   rfl
 
 /-- [expr.bit.and]/1, [expr.xor]/1, [expr.or]/1 with [basic.fundamental]/3-4: each bit of the result is the AND
@@ -476,11 +476,11 @@ theorem bitwise_spec {t : Ty} {n : Nat} {s : Bool} (ht : infoOf t = some (n, s))
   refine ⟨⟨_, by simp only [evalBin, ht]; rfl, wrapTo_rep hn s _, fun i => ?_⟩,
           ⟨_, by simp only [evalBin, ht]; rfl, wrapTo_rep hn s _, fun i => ?_⟩,
           ⟨_, by simp only [evalBin, ht]; rfl, wrapTo_rep hn s _, fun i => ?_⟩⟩
-  · simp only [hu, pattern_wrapTo, if_true, Bool.false_eq_true, if_false]
+  · simp only [hu, pattern_wrapTo, ite_true, Bool.false_eq_true, ite_false]
     rw [pattern_ofNat (Nat.and_lt_two_pow _ (pattern_lt n b)), Nat.testBit_and]
-  · simp only [hu, pattern_wrapTo, if_true, Bool.false_eq_true, if_false]
+  · simp only [hu, pattern_wrapTo, ite_true, Bool.false_eq_true, ite_false]
     rw [pattern_ofNat (Nat.or_lt_two_pow (pattern_lt n a) (pattern_lt n b)), Nat.testBit_or]
-  · simp only [hu, pattern_wrapTo, if_true, Bool.false_eq_true, if_false]
+  · simp only [hu, pattern_wrapTo, Bool.false_eq_true, ite_false]
     rw [pattern_ofNat (Nat.xor_lt_two_pow (pattern_lt n a) (pattern_lt n b)), Nat.testBit_xor]
 
 /-! ### Comparisons -/
@@ -555,11 +555,11 @@ theorem evalUn_rep {op : UnOp} {t : Ty} {n : Nat} {s : Bool} (ht : infoOf t = so
   case cneg =>
     cases s
     · simp at h
-    · simp only [Bool.not_true, Bool.false_eq_true, if_false, beq_iff_eq, minOf] at h
+    · simp only [Bool.not_true, Bool.false_eq_true, ite_false, beq_iff_eq, minOf] at h
       split at h
       · cases h
       · cases h
-        simp only [Rep, if_true] at ha ⊢
+        simp only [Rep, ite_true] at ha ⊢
         omega
   case fneg => cases h
 

@@ -195,14 +195,14 @@ theorem array_getElem? (a : Array α) (i : Nat) : a[i]? = a.toList[i]? := by
 
 theorem array_set! (a : Array α) (i : Nat) (x : α) : (a.set! i x).toList = a.toList.set i x := by
   cases a with | mk l =>
-  simp only [Array.set!, Array.setD]
+  simp only [Array.set!, Array.setIfInBounds]
   split <;> rename_i h
   · simp
   · simp at h; simp [List.set_eq_of_length_le h]
 
-theorem array_setD (a : Array α) (i : Nat) (x : α) : (a.setD i x).toList = a.toList.set i x := by
+theorem array_setD (a : Array α) (i : Nat) (x : α) : (a.setIfInBounds i x).toList = a.toList.set i x := by
   cases a with | mk l =>
-  simp only [Array.setD]
+  simp only [Array.setIfInBounds]
   split <;> rename_i h
   · simp
   · simp at h; simp [List.set_eq_of_length_le h]
@@ -238,7 +238,7 @@ structure Helpers (prim : Prim) : Prop where
     prim "leanrt_string_intercalate" [.str a, Enc.enc l] = some (.str (a.intercalate l))
   strStartsWith : ∀ a b : String,
     prim "leanrt_string_startswith" [.str a, .str b] = some (.nat (a.startsWith b).toNat)
-  strDrop : ∀ (a : String) (n : Nat), prim "leanrt_string_drop" [.str a, .nat n] = some (.str (a.drop n))
+  strDrop : ∀ (a : String) (n : Nat), prim "leanrt_string_drop" [.str a, .nat n] = some (.str (a.drop n).copy)
   strToNat : ∀ a : String, prim "leanrt_string_tonat" [.str a] = some (Enc.enc a.toNat?)
   strToInt : ∀ a : String, prim "leanrt_string_toint" [.str a] = some (Enc.enc a.toInt?)
   strPush : ∀ a (c : Char), prim "leanrt_string_push" [.str a, .nat c.toNat] = some (.str (a.push c))

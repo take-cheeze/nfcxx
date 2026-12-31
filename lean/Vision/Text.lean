@@ -117,8 +117,8 @@ def readOps : Nat → Nat → List String → List Op → Except String (List Op
   | _, _, [], out => .ok out.reverse
   | h, w, l :: ls, out => match readLine h w l with
     | some o => if okOp h w o then readOps (outH h w o) (outW h w o) ls (o :: out)
-        else .error ("does not apply to this size: " ++ l.take 60)
-    | none => .error ("not a filter: " ++ l.take 60)
+        else .error ("does not apply to this size: " ++ (l.take 60).copy)
+    | none => .error ("not a filter: " ++ (l.take 60).copy)
 
 /-! ### Printing -/
 

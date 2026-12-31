@@ -52,7 +52,7 @@ def sortNat : List Nat → List Nat → List Nat
 
 def attrFind : List String → String → Option String
   | [], _ => none
-  | w :: ws, key => if w.startsWith (key ++ "=") then some (w.drop (key.length + 1)) else attrFind ws key
+  | w :: ws, key => if w.startsWith (key ++ "=") then some ((w.drop (key.length + 1)).copy) else attrFind ws key
 
 def attrName (w : String) : String := (w.splitOn "=").headD ""
 
@@ -65,25 +65,25 @@ def attrsOk (op : String) (allowed : List String) : List String → Except Strin
 
 def attrInt (attrs : List String) (key : String) (dflt : Z) : Z :=
   match attrFind attrs key with
-  | some v => if v.startsWith "i:" then (zParse (v.drop 2)).getD dflt else dflt
+  | some v => if v.startsWith "i:" then (zParse (v.drop 2).copy).getD dflt else dflt
   | none => dflt
 
 def attrInts (attrs : List String) (key : String) : Option (List Z) :=
   match attrFind attrs key with
   | some v =>
-    if v.startsWith "is:" then zParseAll ((v.drop 3).splitOn "," |>.filter (fun w => w != "")) []
-    else if v.startsWith "i:" then zParseAll [v.drop 2] []
+    if v.startsWith "is:" then zParseAll ((v.drop 3).copy.splitOn "," |>.filter (fun w => w != "")) []
+    else if v.startsWith "i:" then zParseAll [(v.drop 2).copy] []
     else none
   | none => none
 
 def attrFloat (attrs : List String) (key dflt : String) : String :=
   match attrFind attrs key with
-  | some v => if v.startsWith "f:" then v.drop 2 else dflt
+  | some v => if v.startsWith "f:" then (v.drop 2).copy else dflt
   | none => dflt
 
 def attrStr (attrs : List String) (key dflt : String) : String :=
   match attrFind attrs key with
-  | some v => if v.startsWith "s:" then v.drop 2 else dflt
+  | some v => if v.startsWith "s:" then (v.drop 2).copy else dflt
   | none => dflt
 
 def allZeroChars : List Char → Bool
@@ -1459,11 +1459,11 @@ the uses, and each use starts by copying its 4096 buckets.
 -/
 /-- The names the nodes define. -/
 @[noinline] def madeNames (nodes : List (List String)) : Array (List String) :=
-  nodeOuts nodes (mkArray nameBuckets [])
+  nodeOuts nodes (Array.replicate nameBuckets [])
 
 /-- `findInputs` from nothing seen. -/
 @[noinline] def inputNames (items : List Item) : List String :=
-  findInputs items (mkArray nameBuckets []) []
+  findInputs items (Array.replicate nameBuckets []) []
 
 /-- The ONNX nodes of the slice as the program: inputs first (what the nodes read that none defines, and the output
 itself when no node defines it), then the instructions. -/

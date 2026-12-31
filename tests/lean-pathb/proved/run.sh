@@ -28,14 +28,20 @@ export LEANPATHB_SKIP_LAKE=1 QBE="$qbe"
 work=$(mktemp -d "${TMPDIR:-/tmp}/lean-pathb-proved-XXXXXX")
 trap 'rm -rf "$work"' EXIT
 fail=0
-lib="$root/lean/.lake/build/lib"
+lib="$root/lean/.lake/build/lib/lean"
+# The exporter's modules as Lake precompiled them, in import order (scripts/lean-pathb-run.sh loads the same).
+dynlibs=()
+for l in "$lib/../libnfcxx__lean_PathBProved.so" "$lib/nfcxx__lean_LeanPathB_Compat.so" \
+    "$lib/nfcxx__lean_LeanPathB_Proved.so" "$lib/nfcxx__lean_LeanPathB_Export.so" "$lib/nfcxx__lean_LeanPathB_ProvedCmd.so"; do
+  [ -f "$l" ] && dynlibs+=(--load-dynlib="$l")
+done
 # check FILE ENTRY NTHEOREMS NFUNCTIONS FN...: steps 1 to 4 for one file of definitions and theorems.
 check() {
   local file=$1 entry=$2 nthm=$3 nfun=$4; shift 4
   local tag; tag=$(basename "$file" .lean)
   # 1. The theorems.
-  if ! LD_LIBRARY_PATH="$lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" LEAN_PATH="$lib" \
-      lean --load-dynlib="$lib/libLeanPathB-Export-1.so" "$file" > "$work/$tag.check" 2>&1 ||
+  if ! LD_LIBRARY_PATH="$lib/..:$lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" LEAN_PATH="$lib" \
+      lean "${dynlibs[@]}" "$file" > "$work/$tag.check" 2>&1 ||
      grep -q 'error\|sorry' "$work/$tag.check"; then
     cat "$work/$tag.check"; echo "FAIL: $tag.lean does not check"; fail=1
   fi

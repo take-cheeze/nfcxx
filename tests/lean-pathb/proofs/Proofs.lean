@@ -79,7 +79,7 @@ def runOptSubEq : Nat :=
 def runArrSwap : Nat :=
   let a := #[10, 20, 30]
   if h : 2 < a.size then
-    let b := a.swap ⟨0, by omega⟩ ⟨2, h⟩
+    let b := a.swap 0 2 (by omega) h
     b[0]'(by rw [Array.size_swap]; omega) + b[2]'(by rw [Array.size_swap]; exact h)
   else 0
 

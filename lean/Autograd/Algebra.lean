@@ -411,11 +411,11 @@ theorem dot_expandA (sa t : Shape) (h : bokA sa t = true) (g x : T R) :
       · -- The axis is repeated: the adjoint sums over it.
         have hl : dot (e :: es) g (texpandA (d :: ds) x)
             = sum e (fun i => dot es (fun ix => g (i :: ix)) (texpandA ds (fun jx => x (0 :: jx)))) := by
-          simp only [dot, sumOver, texpandA, bproj, if_pos hd]
+          simp only [dot, sumOver, texpandA, bproj, ite_eq_left hd]
         have hr : dot (d :: ds) (tredA (d :: ds) (e :: es) g) x
             = sum e (fun i => dot ds (tredA ds es (fun ix => g (i :: ix))) (fun jx => x (0 :: jx))) := by
           subst hd
-          simp only [dot, sumOver, tredA, if_true]
+          simp only [dot, sumOver, tredA, ite_true]
           rw [sum_one, ← sumOver_sum_swap]
           congr 1
           funext jx
@@ -432,10 +432,10 @@ theorem dot_expandA (sa t : Shape) (h : bokA sa t = true) (g x : T R) :
         subst hde'
         have hl : dot (d :: es) g (texpandA (d :: ds) x)
             = sum d (fun i => dot es (fun ix => g (i :: ix)) (texpandA ds (fun jx => x (i :: jx)))) := by
-          simp only [dot, sumOver, texpandA, bproj, if_neg hd]
+          simp only [dot, sumOver, texpandA, bproj, ite_eq_right hd]
         have hr : dot (d :: ds) (tredA (d :: ds) (d :: es) g) x
             = sum d (fun i => dot ds (tredA ds es (fun ix => g (i :: ix))) (fun jx => x (i :: jx))) := by
-          simp only [dot, sumOver, tredA, if_neg hd]
+          simp only [dot, sumOver, tredA, ite_eq_right hd]
         rw [hl, hr]
         apply sum_congr
         intro i _
@@ -451,7 +451,6 @@ theorem dot_prefix (pre t : Shape) (g y : T R) :
     have hl : dot ((p :: ps) ++ t) g (fun ix => y (ix.drop (p :: ps).length))
         = sum p (fun i => dot (ps ++ t) (fun ix => g (i :: ix)) (fun ix => y (ix.drop ps.length))) := by
       simp only [dot, List.cons_append, sumOver, List.length_cons, List.drop_succ_cons]
-      rfl
     have hr : dot t (fun jx => sumOver (p :: ps) (fun px => g (px ++ jx))) y
         = sum p (fun i => dot t (fun jx => sumOver ps (fun px => g (i :: (px ++ jx)))) y) := by
       simp only [dot, sumOver, List.cons_append]
@@ -558,7 +557,7 @@ theorem dot_squeeze (m : List Bool) (L S : Shape) (h : sqShape m L = some S) (g 
       | true =>
         simp only [sqShape] at h
         by_cases hd : d = 1
-        · rw [if_pos hd] at h
+        · rw [ite_eq_left hd] at h
           subst hd
           have hr : dot (1 :: ds) (tunsqueeze (true :: m) g) x
               = dot ds (tunsqueeze m g) (fun ix => x (0 :: ix)) := by
@@ -568,7 +567,7 @@ theorem dot_squeeze (m : List Bool) (L S : Shape) (h : sqShape m L = some S) (g 
             simp only [dot, tsqueeze, sqIdx]
           rw [hl, hr]
           exact ih ds S h _ _
-        · rw [if_neg hd] at h
+        · rw [ite_eq_right hd] at h
           cases h
       | false =>
         simp only [sqShape] at h
@@ -627,13 +626,11 @@ theorem dot_bmatmul_left (bs : Shape) (m k n : Nat) (g x b : T R) :
         = sum d (fun i => dot (ds ++ [m, n]) (fun jx => g (i :: jx))
             (tbmatmul ds k (fun jx => x (i :: jx)) (fun jx => b (i :: jx)))) := by
       simp only [dot, List.cons_append, sumOver, tbmatmul, tbatch2]
-      rfl
     have hr : dot ((d :: ds) ++ [m, k]) (tbmatmul (d :: ds) n g (tbtranspose (d :: ds) b)) x
         = sum d (fun i => dot (ds ++ [m, k])
             (tbmatmul ds n (fun jx => g (i :: jx)) (tbtranspose ds (fun jx => b (i :: jx))))
             (fun jx => x (i :: jx))) := by
       simp only [dot, List.cons_append, sumOver, tbmatmul, tbtranspose, tbatch2, tbatch1]
-      rfl
     rw [hl, hr]
     apply sum_congr
     intro i _
@@ -649,13 +646,11 @@ theorem dot_bmatmul_right (bs : Shape) (m k n : Nat) (g a x : T R) :
         = sum d (fun i => dot (ds ++ [m, n]) (fun jx => g (i :: jx))
             (tbmatmul ds k (fun jx => a (i :: jx)) (fun jx => x (i :: jx)))) := by
       simp only [dot, List.cons_append, sumOver, tbmatmul, tbatch2]
-      rfl
     have hr : dot ((d :: ds) ++ [k, n]) (tbmatmul (d :: ds) m (tbtranspose (d :: ds) a) g) x
         = sum d (fun i => dot (ds ++ [k, n])
             (tbmatmul ds m (tbtranspose ds (fun jx => a (i :: jx))) (fun jx => g (i :: jx)))
             (fun jx => x (i :: jx))) := by
       simp only [dot, List.cons_append, sumOver, tbmatmul, tbtranspose, tbatch2, tbatch1]
-      rfl
     rw [hl, hr]
     apply sum_congr
     intro i _
@@ -669,11 +664,9 @@ theorem dot_btranspose (bs : Shape) (m n : Nat) (g x : T R) :
     have hl : dot ((d :: ds) ++ [n, m]) g (tbtranspose (d :: ds) x)
         = sum d (fun i => dot (ds ++ [n, m]) (fun jx => g (i :: jx)) (tbtranspose ds (fun jx => x (i :: jx)))) := by
       simp only [dot, List.cons_append, sumOver, tbtranspose, tbatch1]
-      rfl
     have hr : dot ((d :: ds) ++ [m, n]) (tbtranspose (d :: ds) g) x
         = sum d (fun i => dot (ds ++ [m, n]) (tbtranspose ds (fun jx => g (i :: jx))) (fun jx => x (i :: jx))) := by
       simp only [dot, List.cons_append, sumOver, tbtranspose, tbatch1]
-      rfl
     rw [hl, hr]
     apply sum_congr
     intro i _
@@ -868,9 +861,9 @@ theorem sum_pick {n i0 : Nat} (h : i0 < n) (c : R) (f : Nat → R) :
     (c := c * f i0)
     (fun j hj => by
       have : ¬ i0 = j := fun e => hj e.symm
-      simp only [if_neg this]
+      simp only [ite_eq_right this]
       exact rzero_mul _)
-    (by simp only [if_true]; exact (rzero_add _).symm)
+    (by simp only [ite_true]; exact (rzero_add _).symm)
   rw [e, sum_zero, rzero_add]
 
 theorem dot_take1 (n : Nat) (tb : List (Option Nat)) (h : tableOk n tb = true) (g x : T R) :
@@ -888,7 +881,7 @@ theorem dot_take1 (n : Nat) (tb : List (Option Nat)) (h : tableOk n tb = true) (
   intro j _
   cases hj : tb.getD j none with
   | none =>
-    simp only [reduceCtorEq, if_false]
+    simp only [reduceCtorEq, ite_false]
     have z : (fun i => (0 : R) * x [i]) = (fun _ => (0 : R)) := funext (fun i => rzero_mul _)
     rw [z, sum_zero, rmul_zero]
   | some i0 =>
@@ -905,11 +898,9 @@ theorem dot_batch1 (f f' : T R → T R) (s1 s2 : Shape)
     have hl : dot ((d :: ds) ++ s1) g (tbatch1 f (d :: ds) x)
         = sum d (fun i => dot (ds ++ s1) (fun jx => g (i :: jx)) (tbatch1 f ds (fun jx => x (i :: jx)))) := by
       simp only [dot, List.cons_append, sumOver, tbatch1]
-      rfl
     have hr : dot ((d :: ds) ++ s2) (tbatch1 f' (d :: ds) g) x
         = sum d (fun i => dot (ds ++ s2) (tbatch1 f' ds (fun jx => g (i :: jx))) (fun jx => x (i :: jx))) := by
       simp only [dot, List.cons_append, sumOver, tbatch1]
-      rfl
     rw [hl, hr]
     apply sum_congr
     intro i _
@@ -951,7 +942,7 @@ theorem dot_drop1 (b n e : Nat) (post : Shape) (g x : T R) :
     have : (fun r => tpad1 b n g (i :: r) * x (i :: r)) = fun _ => (0 : R) := by
       funext r
       simp only [tpad1]
-      rw [if_neg hi, rzero_mul]
+      rw [ite_eq_right hi, rzero_mul]
     rw [this, sumOver_zero]
   show sum n (fun i => sumOver post (fun r => g (i :: r) * x ((b + i) :: r)))
     = sum (b + n + e) (fun i => sumOver post (fun r => tpad1 b n g (i :: r) * x (i :: r)))
@@ -968,7 +959,7 @@ theorem dot_drop1 (b n e : Nat) (post : Shape) (g x : T R) :
   congr 1
   funext r
   simp only [tpad1]
-  rw [if_pos hc, hs]
+  rw [ite_eq_left hc, hs]
 
 def tdrop (bs : Shape) (b : Nat) (a : T R) : T R := tbatch1 (tdrop1 b) bs a
 def tpad (bs : Shape) (b n : Nat) (g : T R) : T R := tbatch1 (tpad1 b n) bs g
