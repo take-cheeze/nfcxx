@@ -1911,7 +1911,7 @@ module UopGen
         # add to that (perspective, 1080p: 8.7 ms with them, 5.2 with the reads one at a time)
         divided = gathers.any? { |_, _, reads| reads.any? { |r| [r.args[0], *r.args[0].leaves(:keep)].any? { |x| !x.leaves(:fdiv).empty? } } }
         if names.all? { |g| g.type == "uint8_t" }
-          takes = names.each_with_index.map { |g, n| "#{divided ? "image_pick" : "image_take"}(u#{n}, a#{g.id}, o#{n}, n);" }
+          takes = names.each_with_index.map { |g, n| "#{divided ? "image_pick" : "IMAGE_BYTES"}(u#{n}, a#{g.id}, o#{n}, n);" }
           reads = "#ifdef IMAGE_TAKE\n    #{takes.join(" ")}\n#else\n#{reads}\n#endif"
         end
         out << reads
@@ -2547,7 +2547,7 @@ module UopGen
       // nfcc and nfcxx (EDG) make a call of each intrinsic, which gcc compiled: the loops in C, which they make vectors of
       // themselves, are far faster (a 5x5 box blur was 200 times). So the intrinsics below are left out for them
       #if defined(__EDG__) && defined(__x86_64__) && defined(__AVX2__) && !defined(NFCXX_NO_GATHER)
-      #define IMAGE_TAKE 1 // the byte reads at computed places are gathers (below)
+      #define IMAGE_TAKE 1 // the reads of 32-bit numbers at computed places are gathers (below)
       #endif
       // A table that is read at computed places. nfcc tests a subscript of an array against its length, and such a test keeps
       // a loop from being a vector loop, so for it the read is through a pointer (the places are within the table, as the
@@ -2621,10 +2621,17 @@ module UopGen
         }
         for (int j = k; j < n; j++) u[j] = a[o[j]];
       }
-      // the same without gathers, for places that take a division. One table to a loop, which nfcc unrolls
+      // the same without gathers. One table to a loop, which nfcc unrolls
       static void image_pick(uint8_t *u, const uint8_t *a, const int32_t *o, int n) {
         for (int j = 0; j < n; j++) u[j] = a[o[j]];
       }
+      // What the rows call for the bytes: scalar reads. The gathers were 10% faster on one Xeon and 2x slower on another, so
+      // they are asked for with -DNFCXX_GATHER
+      #ifdef NFCXX_GATHER
+      #define IMAGE_BYTES image_take
+      #else
+      #define IMAGE_BYTES image_pick
+      #endif
       #endif
 
       // t[k] = from[o[k]] for k < n: a table of 32-bit numbers (int or float) read at computed places

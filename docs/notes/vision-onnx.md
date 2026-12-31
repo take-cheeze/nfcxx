@@ -199,14 +199,11 @@ leaving branches (`opt.cpp`, `jumpthread`), 1080p gray on one thread of a busy 4
 scalar, where gcc takes about 6: the first converts `rint` of a quotient of doubles to an integer, which is checked and may
 abort, and the second multiplies 64-bit integers, and the vectorizer takes neither.
 
-With `-mavx2` the reads of bytes in between are gathers that the C holds as asm (`image_take`; `-DNFCXX_NO_GATHER` turns them
-off). It is not the vectorizer's work: 8 places fill a vector of 32-bit words, so it would store 8 bytes at a time, which the
-loop behind does not get forwarded, and that was slower than the scalar reads (deband 8.19 ms against 7.27 at 1080p). Gathering
-32 bytes and storing them at once takes `deband` from 7.33 to 6.38 ms and `rotate` from 8.62 to 7.91 on one thread of a
-Sapphire Rapids Xeon. Where gathers are microcode (Intel before it, with the Downfall mitigation) they may well lose.
-A row whose places take a division has none (`image_pick`, the reads one at a time): the divider is what it waits for, and
-gathers in a loop of their own only add to that. `perspective`, 1080p gray on one thread: 8.7 ms with them, 5.4 without
-(gcc 5.3 with `-mavx2`, 4.6 with `-march=native`).
+The reads of bytes in between are scalar (`image_pick`). `-DNFCXX_GATHER` makes them gathers that the C holds as asm
+(`image_take`, with `-mavx2`; 32 bytes gathered and stored at once, since 8 at a time does not get forwarded to the loop
+behind). They took `deband` from 7.33 to 6.38 ms and `rotate` from 8.62 to 7.91 on one thread of a Sapphire Rapids Xeon, but
+on another Xeon (gather much slower) they lost by 2x: 1080p gray, `deband` 11.3 against 4.6 ms, `rotate` 11.9 against 5.9,
+`lenscorrection` 6.1 against 4.8, `xfade` pixelize 23 against 13.6. A row whose places take a division never had them.
 
 The loops that resample a row (`scale`, `smartblur`) bring the pixels from a window of the row with a permutation of bytes and
 multiply them with `vpmaddwd`, which the vectorizer makes neither of. With `-mavx2` (or AVX-512 VBMI) `nfcc` gets them as asm over
