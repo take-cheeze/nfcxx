@@ -1,4 +1,4 @@
-# VEC_LOOPS of a block: the first iterations of times, upto, each, each_with_index, each_index, map and sum run as chunks
+# VEC_LOOPS of a block: the first iterations of times, upto, each, each_with_index, each_index, map, sum and inject run as chunks
 # in the creator's frame (map's items go into the iterator's Array, sum's into its accumulator), and the iterator calls the block for the rest. The chunks run where the receiver is the iterator's own
 # (an Array, an Integer, a Range of Integers) and what a `while` loop's chunks assume holds.
 
@@ -85,6 +85,12 @@ def plus_size(a, b) = a.map { |x| x + b.size }
 def copy(a) = a.map { |x| x }
 def range_map(a, b, from, to) = (from...to).map { |i| a[i] + b[i] }   # the items start at the Array's 0: chunks from 0 only
 def range_squares(a, from, to) = (from..to).sum { |i| a[i] * a[i] }
+def inject_from(a) = a.inject(0) { |t, x| t + x }
+def inject_first(a) = a.inject { |t, x| t + x }
+def inject_dot(a, b, n) = (0...n).inject(0) { |t, i| t + a[i] * b[i] }
+def reduce_xor(a) = a.reduce(5) { |t, x| t ^ x }
+def inject_last(a) = a.inject(0) { |_t, x| x }             # no sum: the iterator's
+def inject_range(m, n) = (m..n).inject { |t, i| t + i }
 def map_and_sum(a)
   s = 0
   r = a.map { |x| s += x; x >> 1 }
@@ -185,6 +191,11 @@ try("range map none") { range_map(base, other, 5, 5) }
 try("range map past the end") { range_map(base, other, 0, N + 2) }
 try("range squares") { range_squares(base, 0, N - 1) }
 try("range squares part") { range_squares(base, 300, 1100) }
+try("inject") { [inject_from(base), inject_first(base), inject_dot(base, other, N), reduce_xor(base), inject_last(base)] }
+try("inject of none") { [inject_from([]), inject_first([]), inject_first([7]), inject_from([7]), inject_dot(base, other, 0)] }
+try("inject of a Range") { [inject_from(1..2000), inject_range(5, 2500), inject_range(5, 5), inject_range(6, 5)] }
+try("inject from a Float") { base.inject(0.5) { |t, x| t + x } }
+try("inject from a String") { %w[a b c].inject("") { |t, x| t + x } }
 try("twice of none") { twice([]) }
 try("twice of one") { twice([4]) }
 try("squares of none") { squares([]) }
@@ -234,6 +245,9 @@ try("one Array") { one = base.dup; add(one, one, one, N) }
     try("copy #{at} #{bad.inspect}") { r = copy(a); [r.size, r[at], r == a] }
     try("range map #{at} #{bad.inspect}") { r = range_map(a, other, 0, N); [r.size, r[at], r[-1]] }
     try("range squares #{at} #{bad.inspect}") { range_squares(a, 0, N - 1) }
+    try("inject #{at} #{bad.inspect}") { inject_from(a) }
+    try("inject first #{at} #{bad.inspect}") { inject_first(a) }
+    try("inject dot #{at} #{bad.inspect}") { inject_dot(a, other, N) }
   end
 end
 big = Array.new(N) { |i| 2**60 + i }
@@ -241,6 +255,7 @@ try("total big") { total(big) }
 try("dot big") { dot(big, big) }
 try("floats") { total(Array.new(N) { |i| i * 0.25 }) }
 try("twice big") { twice(big) }
+try("inject big") { [inject_from(big), inject_first(big)] }
 try("squares big") { squares(big) }
 try("twice floats") { twice(Array.new(N) { |i| i * 0.25 }) }
 try("squares floats") { squares(Array.new(N) { |i| i * 0.25 }) }

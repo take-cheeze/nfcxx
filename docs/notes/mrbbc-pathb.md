@@ -3949,6 +3949,15 @@ sums into a local and gives a value; `vec_loops_blocks_own.rb` has a `map` and a
 `a.map { |x| x * 2 + 1 }` and `a.sum { |x| x * x }` over 4,096 items, 20,000 times: 1.84 s with the block called for
 each item, 0.11 s with the chunks and `-V -Yd`, 0.18 s where the processor has no AVX2.
 
+`inject` and `reduce` with a block of two parameters (`a.inject(0) { |t, x| t + x }`, `a.inject { |t, x| t ^ x }`,
+`(0...n).inject(0) { |t, i| t + a[i] * b[i] }`) are the same reduction: the block's first parameter starts each
+iteration as the slot's accumulator and the block's value is moved back into it, so the body is taken where that is a
+sum the chunks know (`+`, `-`, `^`, `|`, `&` of the accumulator and a tree) and left to the iterator otherwise
+(`{ |t, x| x }`, `{ |t, x| t * 3 + x }`). Without a start value the iterator has made the first item the accumulator
+and starts at the second. A start that is no small Integer (a Float, a String) fails the reduction's test at the
+guard. `a.inject(0) { |t, x| t + x }` and the dot product over a Range, 4,096 items, 20,000 times: 2.77 s to 0.07 s
+(0.14 s without AVX2).
+
 Not done:
 
 - Float items (a flat buffer of doubles, in place of the word 8 and `fd`), a shift by more than a constant, `%`,
@@ -3958,7 +3967,7 @@ Not done:
 - A step other than 1, a loop that counts down, an index that is more than the counter and a constant (`a[n - i]`,
   `a[i * 2]`), and a loop that starts where an index is below 0 (`a[i - 1]` from `i = 0`: the chunks are tried once,
   where the loop is entered).
-- `select`, `inject`, `count`, `each_with_object` and a `sum` from a value, `downto` and `step`, a block with a
+- `select`, `count`, `each_with_object`, an `inject` that is no sum and a `sum` from a value, `downto` and `step`, a block with a
   condition, `break` or `next`, a block in a block that reads a local two frames out (`GETUPVAR` of level 1), and
   `until`.
 

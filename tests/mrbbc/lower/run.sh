@@ -1146,11 +1146,12 @@ x|1||    c.setbyte(i, a.getbyte(i + 2) + 1)
 0|0||    a.setbyte(i, a.getbyte(i - 1))
 x|1||    c.setbyte(i, (a.getbyte(i) >> 4) | (a.getbyte(i) << 4))
 VEC
-# The block of an inline iterator (times, upto, each, each_with_index, each_index, map, sum) whose body is such a loop's: the chunks
+# The block of an inline iterator (times, upto, each, each_with_index, each_index, map, sum, inject) whose body is such a loop's: the chunks
 # come after mrbbc_it_begin, start at the slot's index and leave it for the iterator, which calls the block for the rest.
 # each has the chunks of an Array's (the parameter is the item) and of a Range's (the counter) where both read as loops.
-# map's items go into the slot's Array and sum's into its accumulator; of a Range, where the counter is the parameter, too.
-# Not a block with a jump (a condition, break, next), a call, self, a local of a frame further out, select, inject or a
+# map's items go into the slot's Array and sum's into its accumulator, which is inject's too (a sum of the block's first
+# parameter); of a Range, where the counter is the parameter, too.
+# Not a block with a jump (a condition, break, next), a call, self, a local of a frame further out, select, an inject that is no sum or a
 # sum from a value.
 # vec_loops_blocks*.rb run them with other receivers and with a times and an each_with_index of the program's.
 vec_table 'def f(a, b, c, n)\n  s = 0\n%b\n  s\nend\nf([1], [2], [3], 1)\n' << 'VEC'
@@ -1180,7 +1181,11 @@ x|1||  n.times { |i| c.setbyte(i, a.getbyte(i) ^ 90) }
 0|0||  c = a.map { |x| x > 2 ? x : 0 }
 0|0||  c = a.select { |x| x }
 0|0||  s = a.sum(1) { |x| x * x }
-0|0||  s = a.inject(0) { |t, x| t + x }
+1|0||  s = a.inject(0) { |t, x| t + x }
+1|0||  s = a.inject { |t, x| t ^ x }
+1|0||  s = (0...n).inject(0) { |t, i| t + a[i] * b[i] }
+0|0||  s = a.inject(0) { |t, x| x }
+0|0||  s = a.inject(1) { |t, x| t * 3 + x }
 VEC
 
 # ARY_INCLUDE further away: the argument is an instance variable, a constant, a literal, a sum of Strings, or a call with a block.

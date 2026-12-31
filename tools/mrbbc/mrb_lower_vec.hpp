@@ -543,11 +543,12 @@ std::vector<VecLoop> vec_block_loops(Shared &sh, const mrb::Irep &irep, const It
   if (!vec_loops_on(sh, irep) || s.body == nullptr || !s.body->catches.empty() || !s.vext.empty()) return out;
   const int kind = s.kind;
   if (kind != kItTimes && kind != kItUpto && kind != kItEach && kind != kItEachWithIndex && kind != kItEachIndex && kind != kItMap &&
-      kind != kItSum) return out;
-  if (s.nargs != (kind == kItUpto ? 1U : 0U)) return out;  // (sum of a start value is the runtime's)
+      kind != kItSum && kind != kItInject && kind != kItInjectInit) return out;
+  const bool inject = kind == kItInject || kind == kItInjectInit;
+  if (s.nargs != (kind == kItUpto || kind == kItInjectInit ? 1U : 0U)) return out;  // (sum of a start value is the runtime's)
   Params lp;
   if (!body_params(*s.body, lp) || lp.opt != 0 || lp.rest != 0 || lp.post != 0 || lp.kd != 0 || lp.kdict || lp.blk) return out;
-  if (lp.req != (kind == kItEachWithIndex ? 2 : 1)) return out;
+  if (lp.req != (kind == kItEachWithIndex || inject ? 2 : 1)) return out;
   const std::vector<mrb::Insn> &body = decode_lowered(*s.body);
   if (body.size() < 2 || body.size() > 66 || body.back().op != mrb::OP_RETURN || body.back().ext != 0) return out;
   // the body with the block's registers after the creator's, and its upvars as moves
@@ -556,15 +557,17 @@ std::vector<VecLoop> vec_block_loops(Shared &sh, const mrb::Irep &irep, const It
   const std::uint32_t ret_reg = body.back().args.at(0) + own;
   // sum's accumulator (the slot's value 7) as a register, and the block's value added to it: a reduction
   const std::uint32_t acc = own + static_cast<std::uint32_t>(s.body->nregs) + 12;
+  auto synth = [&](int op, std::uint32_t x, std::uint32_t y) {
+    mrb::Insn in = body.back();
+    in.op = op;
+    in.args.clear();
+    in.args.push_back(x);
+    if (op == mrb::OP_MOVE) in.args.push_back(y);
+    ins.push_back(in);
+  };
+  // inject's accumulator is the block's first parameter at each call, and the block's value after it
+  if (inject) synth(mrb::OP_MOVE, acc, ret_reg);
   if (kind == kItSum) {
-    auto synth = [&](int op, std::uint32_t x, std::uint32_t y) {
-      mrb::Insn in = body.back();
-      in.op = op;
-      in.args.clear();
-      in.args.push_back(x);
-      if (op == mrb::OP_MOVE) in.args.push_back(y);
-      ins.push_back(in);
-    };
     synth(mrb::OP_MOVE, acc + 2, acc);
     synth(mrb::OP_MOVE, acc + 3, ret_reg);
     synth(mrb::OP_ADD, acc + 2, 0);
@@ -598,9 +601,14 @@ std::vector<VecLoop> vec_block_loops(Shared &sh, const mrb::Irep &irep, const It
       return out;
     }
   }
-  // (0: each, map or sum of an Array, where the block's parameter is the item; 1: the parameter is the counter, as
-  // for a Range, whose map and sum give the slot the kind with the runtime's IT_SRC_RANGE, 64)
-  const bool ranged = kind == kItEach || kind == kItMap || kind == kItSum;
+  if (inject) {
+    synth(mrb::OP_MOVE, own + 1, acc);
+    std::rotate(ins.begin() + 1, ins.end() - 1, ins.end());
+  }
+  // (0: each, map, sum or inject of an Array, where the block's parameter is the item; 1: the parameter is the counter,
+  // as for a Range, whose map, sum and inject give the slot the kind with the runtime's IT_SRC_RANGE, 64)
+  const bool ranged = kind == kItEach || kind == kItMap || kind == kItSum || inject;
+  const std::uint32_t par = own + (inject ? 2 : 1);  // the parameter that is the item or the counter
   for (int form = ranged ? 0 : 1; form < 2; ++form) {
     VecSeed seed;
     seed.own = own;
@@ -608,7 +616,7 @@ std::vector<VecLoop> vec_block_loops(Shared &sh, const mrb::Irep &irep, const It
     seed.recv = a;
     VecLoop l;
     if (kind == kItTimes || kind == kItUpto || (ranged && form == 1)) {
-      seed.counters.push_back(own + 1);
+      seed.counters.push_back(par);
       l.bound = VecLoop::kBoundReg;
       l.bound_reg = kind == kItUpto ? a + 1 : a;
       l.le = kind != kItTimes;
@@ -616,16 +624,16 @@ std::vector<VecLoop> vec_block_loops(Shared &sh, const mrb::Irep &irep, const It
       l.slot_kind = kind == kItEach ? kItRangeEach : ranged ? kind | 64 : kind;
       // (map's Array is as long as the counter only for a Range from 0: the guard tests it)
       if (kind == kItMap) seed.ret = true, seed.ret_reg = ret_reg;
-      if (kind == kItSum) seed.slots.insert(acc), l.slot_regs[acc] = 7;
+      if (kind == kItSum || inject) seed.slots.insert(acc), l.slot_regs[acc] = 7;
     } else {
       seed.recv_ary = true;
       l.bound = VecLoop::kBoundLen;
       l.bound_reg = a;
       l.slot_kind = kind;
       if (kind == kItMap) seed.ret = true, seed.ret_reg = ret_reg;
-      if (kind == kItSum) seed.slots.insert(acc), l.slot_regs[acc] = 7;
+      if (kind == kItSum || inject) seed.slots.insert(acc), l.slot_regs[acc] = 7;
       if (kind == kItEachIndex) seed.counters.push_back(own + 1);
-      else seed.item = true, seed.item_reg = own + 1;
+      else seed.item = true, seed.item_reg = par;
       if (kind == kItEachWithIndex) seed.counters.push_back(own + 2);
     }
     if (vec_scan(sh, l, *s.body, ins, 1, ins.size(), &seed)) out.push_back(l);
