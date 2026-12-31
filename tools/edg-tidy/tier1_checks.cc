@@ -441,10 +441,123 @@ static std::vector<FunctionSpan> function_definitions(const std::vector<Tok> &to
 
 namespace {
 
+/* clang-tidy wraps whatever it reports, a type or a statement too; the
+   fix is left out where the parentheses would not compile. */
+bool macro_text_is(const Tok &t, std::initializer_list<const char *> texts) {
+  for (const char *x : texts) {
+    if (t.text == x) return true;
+  }
+  return false;
+}
+
+void parenthesize(const SourceBuffer &buf, const Tok &first, const Tok &last, Diagnostic &d) {
+  d.fixes.push_back({buf.offset_of(first.line, first.col), 0, "("});
+  d.fixes.push_back({buf.offset_of(last.line, last.col) + last.text.size(), 0, ")"});
+}
+
+/* A constant's name: `A * B` of two of these declares nothing. */
+bool macro_constant(const Tok &t) {
+  if (t.kind == EDG_TOK_NUMBER || t.text == "(" || t.text == ")") return true;
+  if (t.kind != EDG_TOK_IDENTIFIER) return false;
+  return std::none_of(t.text.begin(), t.text.end(), [](unsigned char c) { return std::islower(c); });
+}
+
+bool macro_declaration_keyword(const Tok &t) {
+  return macro_text_is(t, {"bool", "char", "short", "int", "long", "float", "double", "const", "enum", "inline",
+                           "static", "struct", "signed", "unsigned"});
+}
+
+/* As clang-tidy guesses that a replacement list declares a variable. */
+bool macro_declares(const std::vector<Tok> &b) {
+  if (b.empty()) return false;
+  if (macro_declaration_keyword(b[0])) return true;
+  /* Keywords are not identifiers to clang-tidy. */
+  auto name = [](const Tok &t) {
+    return (t.kind == EDG_TOK_IDENTIFIER || t.text == "::") &&
+           !macro_text_is(t, {"static_cast", "reinterpret_cast", "const_cast", "dynamic_cast", "sizeof", "alignof",
+                              "decltype", "typeid", "new", "delete", "throw", "this", "return", "goto", "true",
+                              "false", "nullptr", "do", "if", "for", "while", "switch", "operator", "typename"});
+  };
+  if (!name(b[0])) return false;
+  size_t i = 0;
+  while (i < b.size() && !macro_declaration_keyword(b[i]) && b[i].text != "sizeof" &&
+         (name(b[i]) || macro_text_is(b[i], {"*", "&", "&&", "<", ">"}))) {
+    ++i;
+  }
+  return i == b.size() || macro_text_is(b[i], {"=", ";", "[", "("}) || macro_declaration_keyword(b[i]);
+}
+
+/* Whether the replacement list reads as one expression. */
+bool macro_expression(const std::vector<Tok> &b) {
+  const Tok &first = b.front(), &last = b.back();
+  const bool negative = first.text == "-" && b.size() > 1 && (b[1].kind == EDG_TOK_NUMBER || b[1].text == "(") &&
+                        b[1].line == first.line && b[1].col == first.col + 1;
+  if (!(first.kind == EDG_TOK_IDENTIFIER || first.kind == EDG_TOK_NUMBER || negative ||
+        macro_text_is(first, {"(", "!", "~", "::", "sizeof"}))) {
+    return false;
+  }
+  if (!(last.kind == EDG_TOK_IDENTIFIER || last.kind == EDG_TOK_NUMBER || macro_text_is(last, {")", "]"}))) return false;
+  int depth = 0, questions = 0;
+  for (size_t i = 0; i < b.size(); ++i) {
+    const Tok &t = b[i];
+    if (macro_text_is(t, {"goto", "return", "break", "continue", "case", "default", "static", "extern", "typedef",
+                          "namespace", "template", "typename", "using", "do", "while", "for", "if", "else",
+                          "switch", "operator", "asm", "__asm__", "#", "##", "__VA_ARGS__"})) {
+      return false;
+    }
+    if (macro_text_is(t, {"(", "[", "{"})) ++depth;
+    if (macro_text_is(t, {")", "]", "}"})) --depth;
+    if (depth != 0) continue;
+    if (macro_text_is(t, {"struct", "class", "union", "enum", "const", "volatile", "constexpr", "inline", "auto",
+                          "__attribute__", "__declspec", "noexcept", "=", "{", "}"})) {
+      return false;
+    }
+    if (t.text == "?") ++questions;
+    if (t.text == ":" && questions-- <= 0) return false;
+    if ((t.text == "*" || t.text == "&") && i > 0 && i + 1 < b.size() &&
+        !(macro_constant(b[i - 1]) || macro_constant(b[i + 1]) || macro_text_is(b[i + 1], {">", ",", "*", "&"}))) {
+      return false; /* `Type *name` */
+    }
+  }
+  return depth == 0;
+}
+
+/* Whether the parameter `b[i]` is used as a value there. */
+bool macro_value_use(const std::vector<Tok> &b, const std::unordered_set<std::string> &params, size_t i) {
+  const Tok &p = b[i - 1], &n = b[i + 1];
+  if (macro_text_is(p, {"new", "goto", "class", "struct", "union", "enum", "operator", "~", "typename"})) return false;
+  if (macro_text_is(n, {"{", "...", "##"})) return false;
+  if (n.text == "<") {
+    /* `x<T>(...)`: a template, not a comparison. */
+    int depth = 0;
+    for (size_t j = i + 1; j < b.size(); ++j) {
+      if (b[j].text == "<") ++depth;
+      else if (b[j].text == ">" || b[j].text == ">>") return false;
+      else if (macro_text_is(b[j], {";", "&&", "||"})) break;
+    }
+    return depth > 0;
+  }
+  if (n.text == "*" || n.text == "&" || n.text == "&&") {
+    if (i + 2 >= b.size() || macro_text_is(p, {"<", "{", ";", "}"})) return false;
+    const Tok &after = b[i + 2];
+    if (after.kind == EDG_TOK_NUMBER || after.text == "(") return true;
+    if (after.kind != EDG_TOK_IDENTIFIER || after.text == "const") return false;
+    /* `T *v = 0;` and `f(T &r)` declare: another name beside the parameter
+       is taken for an operand only next to another operator. */
+    if (!(params.count(after.text) || macro_constant(after) ||
+          macro_text_is(p, {"+", "-", "/", "%", "=", "==", "!=", "?", ":", "return"}))) {
+      return false;
+    }
+    return i + 3 >= b.size() || !macro_text_is(b[i + 3], {"=", ";", "[", "{", ":"});
+  }
+  return true;
+}
+
 /* The replacement list of an object-like or function-like macro: an operator outside all brackets, as
    clang-tidy's check reads the tokens. */
 void check_macro_replacement(const SourceBuffer &buf, const MacroDef &m, std::vector<Diagnostic> &out) {
   const auto &b = m.body;
+  if (macro_declares(b)) return;
   int depth = 0;
   const Tok *op = nullptr; /* the last one is the one reported */
   for (size_t i = 0; i < b.size(); ++i) {
@@ -468,6 +581,7 @@ void check_macro_replacement(const SourceBuffer &buf, const MacroDef &m, std::ve
   d.col = op->col;
   d.check = "bugprone-macro-parentheses";
   d.message = "macro replacement list should be enclosed in parentheses";
+  if (macro_expression(b)) parenthesize(buf, b.front(), b.back(), d);
   out.push_back(std::move(d));
 }
 
@@ -477,8 +591,13 @@ void check_macro_parentheses(const SourceBuffer &buf,
   for (const auto &m : macros) {
     check_macro_replacement(buf, m, out);
     const auto &b = m.body;
+    bool declaration = macro_declares(b);
     /* The first and the last token of the list are never reported. */
     for (size_t i = 1; i + 1 < b.size(); ++i) {
+      if (declaration) {
+        if (macro_text_is(b[i], {"=", ";", "[", "("})) declaration = false;
+        continue;
+      }
       if (b[i].kind != EDG_TOK_IDENTIFIER) continue;
       if (m.params.find(b[i].text) == m.params.end()) continue;
       const Tok &p = b[i - 1], &n = b[i + 1];
@@ -492,6 +611,7 @@ void check_macro_parentheses(const SourceBuffer &buf,
       if (one_of(p, {"#", "##"}) || n.text == "##") continue;
       if (one_of(p, {".", "->", "::", "->*", ".*"}) || n.text == "::") continue;
       if (p.kind == EDG_TOK_STRING || n.kind == EDG_TOK_STRING) continue;
+      if (one_of(p, {"=", "return"}) && n.text == ";") continue;
       /* A template argument, a cast to a pointer, and the name in a declaration. */
       if (one_of(p, {"<", ","}) && one_of(n, {">", ","})) continue;
       if (n.text == "*" && i + 2 < b.size() && b[i + 2].text == ")") continue;
@@ -504,6 +624,7 @@ void check_macro_parentheses(const SourceBuffer &buf,
       d.col = b[i].col;
       d.check = "bugprone-macro-parentheses";
       d.message = "macro argument should be enclosed in parentheses";
+      if (macro_value_use(b, m.params, i)) parenthesize(buf, b[i], b[i], d);
       out.push_back(std::move(d));
     }
   }

@@ -2383,9 +2383,12 @@ static int count_uses(a_statement_ptr s, a_variable_ptr var) {
   return n;
 }
 
-static void binding_report(a_source_position *pos) {
-  tidy_report(pos, "modernize-use-structured-binding", "use a structured binding to decompose a pair");
+/* The hint is the declaration the fix writes, by transfer(). */
+static void binding_report(a_source_position *pos, const char *how) {
+  tidy_report(pos, "modernize-use-structured-binding", "use a structured binding to decompose a pair", how);
 }
+
+static const char *const binding_hints[] = {"auto", "const auto", "auto&", "const auto&"};
 
 static void structured_binding(a_statement_ptr block) {
   if (!cpp17_mode) return;
@@ -2419,7 +2422,7 @@ static void structured_binding(a_statement_ptr block) {
     }
     const size_t ls = t.rfind('\n', p);
     push_sem_diag(EDG_SEM_PLAIN, "modernize-use-structured-binding", line, 1,
-                  "use a structured binding to decompose a pair", NULL);
+                  "use a structured binding to decompose a pair", binding_hints[c1]);
     g_diags[g_diag_count - 1].col = (uint32_t)(p - (ls == std::string::npos ? 0 : ls + 1) + 1);
     return;
   }
@@ -2450,7 +2453,8 @@ static void structured_binding(a_statement_ptr block) {
       if (c1 < 0 || c1 != c2 || c != c1 || count_uses(block, pair) != 2) continue;
       a_decl_position_supplement_ptr d = pair->source_corresp.decl_pos_info;
       binding_report(d != NULL && d->specifiers_range.start.seq != 0 ? &d->specifiers_range.start
-                                                                     : &pair->source_corresp.decl_position);
+                                                                     : &pair->source_corresp.decl_position,
+                     binding_hints[c1]);
       continue;
     }
     /* X x; Y y; std::tie(x, y) = pair; */
@@ -2487,7 +2491,7 @@ static void structured_binding(a_statement_ptr block) {
     }
     if (before.size() != 2) continue;
     if (variable_of(tie.args[0]) != before[0] || variable_of(tie.args[1]) != before[1]) continue;
-    binding_report(&e->expr_range.start);
+    binding_report(&e->expr_range.start, "tie");
   }
 }
 
