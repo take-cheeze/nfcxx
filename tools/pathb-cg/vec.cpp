@@ -1451,7 +1451,13 @@ struct Vectorizer {
       if (!info[r].flip) return nb == 1 ? vec(VAnd, W, v, fixed(1, 1)) : vec(VShr, W, v, 0, 8 * nb - 1);
       return vec(VAdd, W, v, steady(f.number(1), W));
     }
-    if (r > 0 && info[r].k == Lane) return e == W && f.tmp[r].cls == L && nb == 4 ? narrow(lane[r], 8, 4) : lane[r];
+    if (r > 0 && info[r].k == Lane) {
+      if (e == W && f.tmp[r].cls == L && nb == 4) return narrow(lane[r], 8, 4);
+      // A w value where an l one is read (a store of 8 bytes, an operand of an l sum): the optimizer took an extension without a sign
+      // away there, since the instruction that makes a w value clears the register's high half. A lane has no such half.
+      if (e == L && f.tmp[r].cls == W && nb == 4) return widen(lane[r], 4, 8, false);
+      return lane[r];
+    }
     if (r > 0 && info[r].k == Lin) {
       if (int64_t c = info[r].coef) return vec(VAdd, e, vec(VBcast, e, clone(r, mv)), ramp(e, (uint64_t)c));
       return vec(VBcast, e, clone(r, mv));
