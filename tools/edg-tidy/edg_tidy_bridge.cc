@@ -4788,7 +4788,10 @@ static void tidy_add_instantiations() {
   for (size_t i = 0; i < g_graph_order->size(); ++i) {
     const std::vector<a_routine_ptr> callees = (*g_graph)[(*g_graph_order)[i]];
     for (a_routine_ptr c : callees) {
-      if (c->is_prototype_instantiation || g_graph->find(c) != g_graph->end()) continue;
+      if (c->is_prototype_instantiation || c->function_def_number == NULL_function_def_number ||
+          g_graph->find(c) != g_graph->end()) {
+        continue;
+      }
       a_scope_ptr fscope = scope_for_routine_or_null(c);
       if (fscope == NULL) continue;
       TidyMutation m;
