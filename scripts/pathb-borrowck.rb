@@ -1334,7 +1334,11 @@ class BorrowCallEffects
     nested_forms = held_forms.select { |form| form.length == 5 }
     held_forms -= nested_forms
     held = held_forms.map do |form|
-      raise bad, 'held contract form' unless form.length == 4 && %w[read write].include?(form[3])
+      raise bad, 'held contract form' unless form.length == 4 && %w[read write span].include?(form[3])
+      # (held K OFF span): a plain pointer member whose pointer the callee also moves (`p[i]`): it reads the rest of the object the
+      # pointer points into, as a (span T) argument's callee does (docs/notes/pathb-borrowck.md, "Pointer members that a method indexes").
+      spanned = form[3] == 'span'
+      held_mode = spanned ? 'read' : form[3]
       k = layouts.number(form[1])
       off = layouts.number(form[2])
       arg = args[k]
@@ -1349,7 +1353,10 @@ class BorrowCallEffects
       end
       raise refused, 'held effects name a reference or pointer member of the argument' unless t
       raise refused, 'the object a const reference member refers to is only read' if t[1] && form[3] == 'write'
-      plain ? {arg: k, offset: off, mode: form[3], type: t[0], plain: true} : {arg: k, offset: off, mode: form[3], type: t[0]}
+      raise refused, 'held span effects name a pointer member with a scalar pointee' if spanned && !(plain && t[0].is_a?(String) && BorrowLayouts::PRIMITIVES.key?(t[0]))
+      h = plain ? {arg: k, offset: off, mode: held_mode, type: t[0], plain: true} : {arg: k, offset: off, mode: held_mode, type: t[0]}
+      h[:span] = true if spanned
+      h
     end
     held += nested_forms.map do |form|
       raise bad, 'held contract form' unless %w[read write].include?(form[4])
@@ -3310,6 +3317,7 @@ class LocalLifetime
     @uninit_copied || {}
   end
   attr_reader :escapes, :loaded_at, :held_used, :held_written, :into_mismatch, :span_hint, :rebound, :into_used, :unset
+  attr_reader :member_span_hint, :moved_unknown
 
   def initialize(f, infer_loan_ends = false, semantic_layouts = nil, call_effects = nil, abi_sizes = {}, probe = false)
     @probe = probe
@@ -3976,7 +3984,7 @@ class LocalLifetime
       @slot_info[name] = [@slots.length, width, ty, desc ? desc[:align] : width]
       @slots[name] = true
       required = semantic_bytes(name, 0, ty) || (0...width).to_a
-      @regions[name] = {name: name, mode: h[:mode], type: ty, width: width, required: required, held: true}
+      @regions[name] = {name: name, mode: h[:mode], type: ty, width: width, required: required, held: true, span: h[:span]}
       @loans[name] = [name, h[:mode] == 'read' ? 'shared' : 'exclusive', nil, 0, ty, ty]
       @held_regions[[r[:name], at]] = name
       if h[:plain]
@@ -4810,6 +4818,8 @@ class LocalLifetime
   def note_span_region(root)
     r = @regions.values.find { |q| q[:name] == root }
     @span_hint = root if r && !r[:loaded] && !r[:held] && !r[:span] && r[:type].is_a?(String) && BorrowLayouts::PRIMITIVES.key?(r[:type])
+    # The same for the object of a plain pointer member that the summary reaches (held K OFF MODE): inference then tries (held K OFF span).
+    @member_span_hint = root if r && r[:held] && !r[:span] && @pheld_regions[root] && r[:type].is_a?(String) && BorrowLayouts::PRIMITIVES.key?(r[:type])
   end
 
   def region_view?(base)
@@ -4858,6 +4868,8 @@ class LocalLifetime
     return elem_lose(base) if owned_loan(base)
     unless array_range(base) || region_view?(base)
       note_span_hint(base)
+      # (a pointer loaded from argument memory, which no summary of this run names: SummaryInference#search_members offers the member)
+      @moved_unknown = true if base == 'unknown'
       raise BorrowRefused, 'pointer arithmetic requires a local array object'
     end
     pair = [base, nil]
@@ -7853,6 +7865,27 @@ class LocalLifetime
     width
   end
 
+  # (held K OFF span): the callee reads any element from the member's pointer to the end of the object it points into, so the
+  # caller checks that whole rest, as it does for a (span T) argument: every byte of it initialized, else the call is refused (the
+  # callee may stop before one that is not). In this function's own argument memory the rest is known only for a (span T) argument,
+  # whose caller checked it; for any other argument the refusal names it, and inference tries (span T) for it.
+  def held_span_width(root, off, own, state)
+    width = extent_width(root, off, own)
+    r = @regions.empty? ? nil : @regions.values.find { |q| q[:name] == root }
+    if r
+      unless r[:span]
+        note_span_region(root)
+        raise BorrowRefused, 'string or counted argument of unknown extent'
+      end
+      return width
+    end
+    return width if state[byte_key(root, off)] == ['dead'] # (ended storage: the access reports it)
+    (0...width).each do |k|
+      raise BorrowRefused, 'string or counted argument may read bytes not known to be initialized' unless state[byte_key(root, off + k)] == ['initialized']
+    end
+    width
+  end
+
   # The element count of a constant count argument, or nil for any other operand.
   def constant_count(x)
     return nil unless bh(x) == 'const' && x.length == 3 && x[2].is_a?(String) && !x[2].empty?
@@ -8570,6 +8603,16 @@ class LocalLifetime
       # A string or counted argument of a local place reads (or writes) as far as its terminator or count goes, which
       # the checker does not know: it may touch any byte the object or loan has from that place on (see extent_width).
       extent = mode == 'cstr' || mode == 'span' || BorrowCallEffects::COUNTED_MODES.include?(mode)
+      # The moved pointer of a (span T) argument, or of a (held K OFF span) member, passed on to a callee that only reads (`memcpy(d,
+      # p + pos, n)`, `strlen(s + 1)`): it points into the rest of the object that the caller of this function checked as a whole (every
+      # byte initialized, the loan live for the call), and the callee's reads stay in that object, as this body's own reads through the
+      # view do. So it is read as this body reads it: the span's loan must be live, and no byte is checked again.
+      if extent && READ_MODES.include?(mode) && !origins.empty? && origins.all? { |p| ranged?(p) && span_view?(base_origin(p)) }
+        check_memory_argument_abi(arg)
+        origins.each { |p| access(p, state, true) }
+        resolved << [mode, ty, [], deep, true, origins]
+        next
+      end
       raise BorrowRefused, 'string or counted argument of unknown extent' if extent && origins.any? { |p| ranged?(p) }
       raise BorrowRefused, 'memory call arguments require known local provenance' if origins.empty? || origins.any? { |p| !address(p) }
       # What a pointer member points to is one object of its type: a string or a count that runs on past it (strlen(s) on a `char *s`
@@ -8757,7 +8800,7 @@ class LocalLifetime
           raise BorrowRefused, 'reference member of untracked memory' if b == 'eh' || ranged?(p)
           root, off, own = address(p)
           raise BorrowRefused, 'reference member of unknown pointer provenance' unless root
-          width = type_width(h[:type], root, off)
+          width = h[:span] ? held_span_width(root, off, own, state) : type_width(h[:type], root, off)
           check_range(root, off, width)
           semantic_bytes(root, off, h[:type])
           [p, root, off, width, own, false]
@@ -12201,7 +12244,7 @@ end
 # (SummaryInference#search_members, #search_outside), which would say the same.
 class FailedRun
   attr_reader :errors, :returned_sources, :ret_external, :ret_source, :into_mismatch, :unset, :closed, :refusal, :no_contract, :span_hint, :bound_region
-  attr_reader :uninit_copied
+  attr_reader :uninit_copied, :member_span_hint, :moved_unknown
 
   # CLOSED: 'open' or 'closed', the candidate that the errors are of in the end. REFUSAL: what the run raised, or nil; CHECKER is nil
   # where that was before there was one.
@@ -12210,6 +12253,8 @@ class FailedRun
     return if checker.nil?
     @no_contract = checker.no_contract
     @span_hint = checker.span_hint
+    @member_span_hint = checker.member_span_hint
+    @moved_unknown = checker.moved_unknown
     @bound_region = checker.bound_region
     @uninit_copied = checker.uninit_copied
     @errors = checker.errors
@@ -12915,9 +12960,11 @@ class SummaryInference
 
   def search_members(f)
     @last_refusal = nil
+    @member_moved = false
+    @member_spans = {} # [argument, offset] => true: the plain pointer members whose pointer the body moves, (held K OFF span)
     form = search_plain(f)
     return form if form
-    return nil unless @last_refusal && (@last_refusal.include?('provenance') || (@no_external && ['a by-value argument holds', 'outside its storage range'].any? { |t| @last_refusal.include?(t) }))
+    return nil unless @last_refusal && (@last_refusal.include?('provenance') || @member_moved || (@no_external && ['a by-value argument holds', 'outside its storage range'].any? { |t| @last_refusal.include?(t) }))
     members = []
     f[3].drop(1).each_with_index do |p, i|
       ty = p[3]
@@ -13517,7 +13564,7 @@ class SummaryInference
       region = '*' + slots[g[1].to_i][0] + '@' + g[2] + (g.length == 5 ? '@' + g[3] : '')
       # (a member that the summary also names as a loaded source has an entry, whose use the accesses show)
       next nil unless checker.held_used[region] || (checker.touched[region] && f.any? { |x| bh(x) == 'infer-intact' })
-      g[0..-2] + [checker.held_written[region] ? 'write' : 'read']
+      g[0..-2] + [checker.held_written[region] ? 'write' : g[-1] == 'span' ? 'span' : 'read']
     end.compact
     return [form, checker] if kept == held
     narrowed = form.dup
@@ -13698,7 +13745,7 @@ class SummaryInference
           next if @ptr_held_only && @ptr_held_only != [i, off]
           t = @layouts.plain_pointer_type(ty, off)
           next unless t
-          returns << ['held', i.to_s, off.to_s, t[1] ? 'read' : 'write']
+          returns << ['held', i.to_s, off.to_s, @member_spans[[i, off]] ? 'span' : t[1] ? 'read' : 'write']
           next unless @ptr_nested_pass
           @layouts.rust_pointer_offsets(t[0]).each do |inner|
             u = @layouts.plain_pointer_type(t[0], inner)
@@ -13763,6 +13810,17 @@ class SummaryInference
             next
           end
         end
+        # The same for the pointer of a plain pointer member (`p[i]` in a method, the member a held one): (held K OFF span).
+        if e.is_a?(BorrowRefused) && checker && checker.member_span_hint && @ptr_held_pass && !@no_external
+          at = checker.member_span_hint.rindex('@')
+          k = slots.index { |slot| '*' + slot[0] == checker.member_span_hint[0, at] }
+          member = k && [k, checker.member_span_hint[at + 1..-1].to_i]
+          if member && !@member_spans[member]
+            @member_spans[member] = true
+            next
+          end
+        end
+        @member_moved = true if e.is_a?(BorrowRefused) && checker && checker.moved_unknown
         k = !@no_external && checker && checker.bound_region ? slots.index { |slot| '*' + slot[0] == checker.bound_region } : nil
         if k && choices[k][index[k]] == ['read'] && (j = choices[k].index(['init']))
           index[k] = j

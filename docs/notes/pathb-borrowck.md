@@ -1230,8 +1230,11 @@ the pointer names, reads only, and keeps nothing.
   or loan from the pointer, every byte of which must be initialized (else the call is refused, `string or counted argument
   may read bytes not known to be initialized`, as for a string), and the rest is conflict-checked as any read. Unlike `cstr`,
   a string window (`counted-write-str`) does not bound it: the callee is not known to stop at a terminator. External and owned
-  memory are accepted as for `read`. Passing the callee's own moved pointer on to a `cstr`, `counted` or `span` argument is
-  refused (`string or counted argument of unknown extent`). The count does not enter the call: a count too large for a
+  memory are accepted as for `read`. The callee's own moved pointer (`memcmp(s + i, ...)`, `strlen(s + 1)`) may be passed on to
+  a `cstr`, `counted` or `span` argument, which only reads: it points into the rest that the callee's caller checked, so it is
+  read as the body's own reads through the view are (the span's loan must be live; no byte is checked again). To an argument
+  that writes (`memset(s + i, ...)`), and for a ranged view of anything else, it is refused (`string or counted argument of
+  unknown extent`; `members/span_pass_on_*.cpp`). The count does not enter the call: a count too large for a
   buffer is not reported, and neither is a buffer whose tail is uninitialized: the first is the callee's own bound, the second
   a refusal.
 - *In a body* checked against `(span T)`, the argument is the usual `read` region (a shared loan that lasts the call) and its
@@ -3376,6 +3379,17 @@ so it is not held to the rule for arguments after the first. An argument that a 
 what the function keeps of it is described. A template's `(sret %N T)` parameter takes the mode `init`, and the rule's
 first argument is then the first other parameter.
 
+**Raw pointers that the library moves.** `std::move_iterator<T *>` (a vector's reallocation, `std::make_move_iterator`) holds one
+pointer at offset 0 as `__normal_iterator` does, and `std::advance<T *, N>` with the `std::__advance<T *, long>` it calls
+(`std::next`, `std::prev`) is `__i += __n` through a reference to a raw pointer. Their bodies load a pointer from argument memory,
+move it and store it back, which no inferred summary describes (`projection requires known local pointer provenance` for `++`,
+`pointer arithmetic requires a local array object` for `+=`): 111 of the 1412 functions with those two reasons in the census of
+"Fifth round" below. `scripts/pathb-containers.effects` gives `++`, `--`, `+=` and `-=` of `move_iterator<T *>` and the two
+`advance` functions the `advance` mode: the pointer keeps its provenance and becomes what arithmetic on it gives, so one into
+a local array is a ranged view of that array, one to a single local object is refused at the call as `p + n` is, and a use
+after the array's scope is reported (`library10/ptr_advance_*.cpp`, `ptr_move_iterator_*.cpp`). A `move_iterator` over any
+other iterator type is not matched.
+
 An implicit loan needs a direct place as its source. A range-based `for` reaches the vector through its `__range`
 temporary, a pointer slot stored once with `&v`; for an owned source, a register loaded from such a slot gets the loan
 of that place, and the call checks that the source is that place, refusing the call otherwise.
@@ -3714,8 +3728,8 @@ makes a plain pointer different is checked by the body's verification:
 - The pointee is one object of its type. A string or counted argument of a call that runs on past it (`strlen(s)` or a `memcpy` of
   several bytes from a `char *s` member) reaches bytes the caller would not check: refused (`string or counted argument through a
   pointer member`; `bad_strlen.cpp`, `bad_memcpy.cpp`). The same holds for an out-of-range constant offset (`check_range`).
-- Only one level is a region. A pointer loaded from the pointee (`head->next->v`), a pointer moved by arithmetic (`p[i]`) and a
-  reference member of the pointee have no region: they are refused as before.
+- Only one level is a region. A pointer loaded from the pointee (`head->next->v`) and a reference member of the pointee have no
+  region: they are refused as before. A pointer moved by arithmetic (`p[i]`) is read under `(held K OFF span)`, below.
 
 **The caller** checks the pointee at the call exactly as for a reference member (see "Reference members"), through the pointer
 that its own state holds in the member:
@@ -3746,10 +3760,49 @@ pointer capture is not described by it.
 Fixtures: `tests/pathb-borrow/ptrmembers/` (`*_ok.cpp`, and the must-reject `bad_*.cpp`: null, uninitialized member, uninitialized and
 dangling pointee, a struct holding a local's address returned, a callee that rebinds the member (store, aggregate copy, a nested
 call before or after the read), frees it (`delete`, `free`), stores it into another argument, aliasing (the pointee as an argument,
-two members, two objects, the object itself), a second-level pointer, pointer arithmetic, a vector that grew), and `declared/`, the
+two members, two objects, the object itself), a second-level pointer, a vector that grew), and `declared/`, the
 form declared by hand: the checker verifies the body, and the QBE emitter and its oracle parse it.
 
-Not covered: a pointee reached through a second pointer, arithmetic on the member (an array member's elements), a by-value
+#### Pointer members that a method indexes (`(held K OFF span)`)
+
+`unsigned char byte() { return p[pos++]; }`, `int at(long i) const { return p[i]; }`: the member's pointer is moved by a dynamic
+index and read. A pointer loaded from argument memory had no provenance, so the index was `pointer arithmetic requires a local array
+object`, and under `(held K OFF read)` the pointee is one object, which the index leaves. This was the most frequent first-party
+shape behind that refusal (a byte reader over a buffer, a table of rows).
+
+```
+(call-effects "Reader::byte()" (returns unsigned_char (held 0 0 span)) (nothrow) (noescape) (closed) (args (write (struct "Reader"))))
+```
+
+`(held K OFF span)` is `(held K OFF read)` whose pointer may also be moved: the callee reads elements anywhere from the member's
+pointer to the end of the object it points into, reads only, keeps nothing and does not rebind the member. It is to a pointer
+member what `(span T)` is to a pointer argument, and it is for a plain pointer member with a scalar pointee only.
+
+- *The body* gets the held region with the span's rule: a pointer moved from it is a ranged view that may be read with no bound;
+  a write through it is `write-through-shared-loan` or a refusal, a returned view matches no source, and everything else that
+  holds for a held plain pointer still does (the member as it was on entry at every return, no free, no escape). So `*p++` on the
+  member itself (`bad_index_walk.cpp`) and `p[pos++] = v` (`bad_index_write.cpp`) still get no summary.
+- *The caller* checks the rest of the object from the pointer that its member holds, as for a `(span T)` argument
+  (`held_span_width`): of a local, every byte from there to the end of the object or loan must be initialized (else the call is
+  refused, `string or counted argument may read bytes not known to be initialized`: the callee may stop before it), the object
+  must be live (`use-after-scope`) and the rest is conflict-checked as a read; external and owned memory are as for any held
+  member (the owner's loan must be live: `bad_index_vector_grow.cpp`); a null or unknown member is refused. In the caller's own
+  argument memory the rest is known only for a `(span T)` argument, whose caller checked it: for any other argument the call is
+  refused, and the refusal names the argument, so inference tries `(span T)` for it (`first(const unsigned char *d, n) { Reader
+  r{d, n, 0}; return r.byte(); }` is `(span unsigned_char)`: `index_arg_ok.cpp`, `bad_index_one.cpp`). A wrapper cannot hide the
+  extent behind a `read` of one element this way.
+- *Inference* runs the second search (the one that offers `held` for plain pointer members) also when the first one's refusal
+  was arithmetic on a pointer of unknown provenance. There, arithmetic on the object of a held scalar member is retried once
+  with `span` for that member, whatever the member's constness; the candidate is verified as every one is. Nothing else
+  changes: a function that had a summary keeps it.
+
+Why this is sound: the body's reads through the view are covered by the caller's check of the whole rest, which uses the pointer
+the caller's own state holds (so a dangling, null or unknown one is caught there); the one fact that is trusted is the one every
+`span` and every pointer parameter relies on, that the callee's reads stay inside the object the pointer points into. The form is
+parsed by the checker (`span` is `read` plus the mark) and accepted by the QBE emitter and its oracle, which only validate it.
+Fixtures: `ptrmembers/index_*.cpp`, `ptrmembers/bad_index_*.cpp`, `ptrmembers/declared/declared_span.ir`.
+
+Not covered: a pointee reached through a second pointer, a write through an indexed member, an array member's elements, a by-value
 argument's pointer members, and the loop that walks a chain (`owner_proto(Frame &)`: `r = r->prev` reads `prev` of an object that
 is itself reached through `prev`); `Node::adopt(Node *&)` stores the address of its own argument into the pointee, which is
 `contract-escape`. Those callers stay refused. A pointer-result getter whose pointee has no layout (`Var::src()` returning `Lang *`)
@@ -4345,6 +4398,50 @@ unknown; a moved loaded result (`return id(c.q)`) is a ranged view, which a call
 requires a local array object"); a null pointer passed to a parameter whose inferred mode is `read` or `write`
 (`map::lower_bound(key)` on an empty hint, `Lexer::bracket(i, nullptr)`) is still `memory call arguments require known local
 provenance`; `shared_ptr`'s `_Sp_counted_ptr_inplace` allocator constructors still need a library contract.
+
+#### Fifth round: pointers that are moved (`projection requires ...`, `pointer arithmetic requires ...`)
+
+In a census of 267 first-party files (249 lower; each function on its own, the gate's flags) the two most frequent reasons for a
+function without a summary, after `local access is outside its storage range`, were `pointer arithmetic requires a local array
+object` (851 functions) and `projection requires known local pointer provenance` (561). A function is listed once for each file
+that instantiates it, so 909 of the 1412 are libstdc++ instances. Classified on 64 of them from 20 files, by the pointer that is
+moved (the checker was made to name it):
+
+| Moved pointer (sample count) | Shape | Now |
+| --- | --- | --- |
+| loaded from a member of `*this` and indexed (11) | `p[pos++]` in a byte reader, `t->data + row * w` (10, a scalar pointee, read); `argv[k]` (1, a struct pointee) | the scalar ones: `(held K OFF span)`, "Pointer members that a method indexes"; a struct pointee is left |
+| loaded from a closure's capture (11) | `[&]` or `[this]`: the capture is a pointer to a pointer, or to the enclosing object whose member is then moved | left: two levels |
+| a `T *` behind a reference or in an iterator, stored back (7) | `std::__advance`, `move_iterator::operator++`, `(*pp)++` in `read_uleb` | the two library ones have contracts ("Raw pointers that the library moves"); a first-party `T **` cursor is left |
+| the vtable pointer of an argument's object (7) | a virtual call on an argument: the slot's offset is a projection of a loaded pointer | left: the call would be refused next (`contracted calls require direct function symbols`) |
+| loaded from a pointer member, then a field of the pointee at an offset the region does not hold (5) | `s->sec->off`, a member of a class that owns memory | left |
+| a local that holds a call's result or an unknown pointer (5) | `as_obj(v)->field` | left: the provenance is not known |
+| a scalar pointer argument, moved and written through or returned (8) | `std::__copy_move::__copy_m` (`__result + n`), `out[i] = v` | left: a span is read only |
+| a struct pointer argument, indexed (3), an array member of `*this`, indexed (4) | `p[i].x`, `_M_local_buf`, `_M_w[i]` | left: `(span T)` is for a scalar `T`, and a ranged view is of a whole local array |
+| a pointer argument moved and stored or cast (2), other (1) | `end = data + size` in a constructor, `(header *)obj - 1` | left |
+
+With a moved pointer accepted, the next statement is often a call that takes it (`memcpy(dst, p + pos, n)`,
+`out.assign(p + pos, p + pos + n)`): the read-only ones are accepted now (see "Spans"); a destination, or a pair of pointers
+that a library range constructor takes, is still refused.
+
+Measured on the same lowered IR of the 249 files, the checker before and after, under CRuby: functions without a summary for
+`projection requires known local pointer provenance` 561 -> 502 and for `pointer arithmetic requires a local array object`
+851 -> 780; refused functions 18855 -> 18701 (50 of the 154 are instances of the two `advance` functions, whose bodies are no
+longer checked since they have a contract; 104 are checked whole now, 17 of them first-party and the rest libstdc++ instances
+that reach `move_iterator` or `advance`); summaries inferred 28504 -> 28570; errors 0 -> 0; 79 files have fewer refusals, none
+has more, and every file keeps its exit status. The search runs a few more candidates (eight files measured: 0.98 to 1.21
+times as many runs of a candidate, 6322 -> 6617 in all; a profile of `tools/pathb-jit/jit.cpp` has 2% more samples, all of them
+under `search_members`), which is within the noise of the elapsed time of the census (289 to 400 s for the old checker, 338 to
+421 s for the new one, four files at a time on a shared machine).
+
+Two gaps that this work found and did not change, since they are older than it and closing them refuses programs that pass today:
+
+- An argument that inference makes `(external T)` (the body stores it into an external field, say) accepts memory that a local
+  owns at the call (a vector's `data()`), and nothing ties the stored pointer to that owner: `V v; { std::vector<G> a(3); set(v,
+  a.data()); } return v.o->x;` passes. The new rules add no `external` argument.
+- A function that passes its pointer argument on to a `(span T)` or `cstr` callee, unmoved, is itself `(read T)`: the callee's
+  extent is taken as the one element of the wrapper's region, so `char b[8]; b[0] = 1; f(b, 8);` with `f` calling `hash_bytes(s,
+  n)` passes though the tail is not initialized. `(held K OFF span)` does not have this gap (the refusal names the argument, and
+  inference makes it a span).
 
 ## Rust frontend boundary
 

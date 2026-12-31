@@ -1507,6 +1507,27 @@ for bad in 's/(held 0 0 write)/(held 0 0 read)/;write-through-shared-loan' \
   echo "ok   declared pointer member contract rejected ($pattern)"
   pass=$((pass + 1))
 done
+# (held K OFF span), an indexed pointer member ("Pointer members that a method indexes"), declared by hand: the checker verifies the
+# body and the caller's array, both emitters parse the form, and the body is refused under a contract that grants one object only.
+decl=tests/pathb-borrow/ptrmembers/declared/declared_span.ir
+rc=0; scripts/mrb.rb scripts/pathb-borrowck.rb --infer-loan-ends "$decl" > "$tmp/out" 2>&1 || rc=$?
+[ "$rc" = 0 ] || { echo "FAIL $decl: the checker did not accept the declared indexed pointer member contract"; cat "$tmp/out"; exit 1; }
+for emitter in scripts/pathb-qbe-emit.rb tests/mruby/oracle/pathb-qbe-emit.rb; do
+  rc=0; scripts/mrb.rb "$emitter" --no-prune "$decl" > "$tmp/out" 2>&1 || rc=$?
+  [ "$rc" = 0 ] || { echo "FAIL $emitter rejected $decl"; cat "$tmp/out"; exit 1; }
+done
+echo "ok   $decl"
+pass=$((pass + 1))
+for bad in 's/(held 0 0 span)/(held 0 0 read)/;pointer arithmetic requires a local array object' \
+           's/(held 0 0 span)/(held 0 8 span)/;held effects name a reference or pointer member'; do
+  pattern=${bad#*;}
+  rc=0
+  sed "${bad%%;*}" "$decl" > "$tmp/held-bad.ir"
+  scripts/mrb.rb scripts/pathb-borrowck.rb --infer-loan-ends "$tmp/held-bad.ir" > "$tmp/out" 2>&1 || rc=$?
+  [ "$rc" != 0 ] && grep -Fq "$pattern" "$tmp/out" || { echo "FAIL the checker accepted a bad indexed pointer member contract ($bad)"; cat "$tmp/out"; exit 1; }
+  echo "ok   declared indexed pointer member contract rejected ($pattern)"
+  pass=$((pass + 1))
+done
 # Provenance of pointers (docs/notes/pathb-borrowck.md, "Provenance, fourth round"): the pointers a by-value argument holds,
 # a library result that is its destination, and into effects whose destination is external memory. EXIT and DIAG with
 # --emitted-only, ALL without it.
