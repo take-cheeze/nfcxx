@@ -2808,13 +2808,17 @@ static a_boolean tidy_small_bit_field(an_expr_node_ptr e) {
   return f != NULL && f->is_bit_field && f->bit_size < targ_sizeof_int * 8;
 }
 
+/* Narrowing in a template instantiation is reported only when asked for. */
+static a_boolean tidy_skips_instantiation(void) {
+  return g_curr_routine != NULL && g_curr_routine->is_template_function && !g_curr_routine->is_specialized &&
+         !g_curr_routine->is_prototype_instantiation &&
+         !edg_tidy_option_bool("bugprone-narrowing-conversions", "WarnWithinTemplateInstantiation", FALSE);
+}
+
 /* bugprone-narrowing-conversions: `src` is implicitly converted to `dst`. */
 static void tidy_report_narrowing(a_type_ptr dst, a_type_ptr src, a_type_ptr dst_written, a_type_ptr src_written,
                                   a_boolean constant, uint32_t line, uint32_t col) {
-  if (g_curr_routine != NULL && g_curr_routine->is_template_function && !g_curr_routine->is_specialized &&
-      !g_curr_routine->is_prototype_instantiation) {
-    return;
-  }
+  if (tidy_skips_instantiation()) return;
   const a_boolean src_int = src->kind == tk_integer && !src->variant.integer.bool_type;
   const a_boolean dst_int = dst->kind == tk_integer && !dst->variant.integer.bool_type;
   a_boolean narrows = FALSE, to_signed = FALSE;
@@ -2864,10 +2868,7 @@ static void tidy_report_pedantic_constant(a_type_ptr dst_written, a_type_ptr src
       !edg_tidy_option_bool("bugprone-narrowing-conversions", "PedanticMode", FALSE)) {
     return;
   }
-  if (g_curr_routine != NULL && g_curr_routine->is_template_function && !g_curr_routine->is_specialized &&
-      !g_curr_routine->is_prototype_instantiation) {
-    return;
-  }
+  if (tidy_skips_instantiation()) return;
   const std::string msg = "constant value should be of type of type " + tidy_quoted_type(dst_written) +
                           " instead of " + tidy_quoted_type(src_written);
   push_sem_diag(EDG_SEM_NARROWING_CONVERSION, "bugprone-narrowing-conversions", line, col, msg.c_str(), NULL);
@@ -4995,6 +4996,35 @@ static std::string tidy_declaration_elsewhere(a_routine_ptr r, const char *name)
   return std::string(sfp->full_name) + "\t" + std::to_string((unsigned long)line) + "\t" + name;
 }
 
+/* modernize-use-override on a member at `line`:`col`. */
+static void tidy_check_override(a_routine_ptr rout, uint32_t line, uint32_t col) {
+  if (!rout->is_virtual || !rout->overrides_base_member || rout->override || rout->final ||
+      (rout->special_kind == sfk_destructor &&
+       edg_tidy_option_bool("modernize-use-override", "IgnoreDestructors", FALSE))) {
+    return;
+  }
+  const char *over = edg_tidy_option("modernize-use-override", "OverrideSpelling");
+  const char *fin = edg_tidy_option("modernize-use-override", "FinalSpelling");
+  const std::string said = std::string("annotate this function with '") + (over ? over : "override") +
+                           "' or (rarely) '" + (fin ? fin : "final") + "'";
+  push_sem_diag(EDG_SEM_USE_OVERRIDE, "modernize-use-override", line, col, said.c_str(),
+                tidy_name(&rout->source_corresp));
+}
+
+/* A class template's instantiation may override what its pattern cannot say it
+   does (the base is a parameter); clang-tidy reports that unless told not to. */
+static void tidy_instantiated_overrides(a_type_ptr type) {
+  if (edg_tidy_option_bool("modernize-use-override", "IgnoreTemplateInstantiations", FALSE)) return;
+  a_class_type_supplement_ptr supp = class_type_supp(type);
+  for (an_il_entity_list_entry_ptr e = supp ? supp->member_declarations : NULL; e != NULL; e = e->next) {
+    if (e->entity.kind != iek_routine) continue;
+    a_routine_ptr r = (a_routine_ptr)e->entity.ptr;
+    a_line_number line = 0;
+    if (r == NULL || r->compiler_generated || !tidy_in_primary(&r->source_corresp.decl_position, &line)) continue;
+    tidy_check_override(r, (uint32_t)line, (uint32_t)r->source_corresp.decl_position.column);
+  }
+}
+
 static void tidy_check_routine(a_routine_ptr rout, a_type_ptr owner) {
   for (const SemExtension &e : sem_extensions()) {
     if (e.routine != NULL && rout != NULL) e.routine(rout, owner);
@@ -5043,19 +5073,7 @@ static void tidy_check_routine(a_routine_ptr rout, a_type_ptr owner) {
   col = (uint32_t)declared->column;
 
   /* 1. modernize-use-override */
-  if (rout->is_virtual && rout->overrides_base_member &&
-      !rout->override && !rout->final &&
-      !(rout->special_kind == sfk_destructor &&
-        edg_tidy_option_bool("modernize-use-override", "IgnoreDestructors", FALSE))) {
-    const char *over = edg_tidy_option("modernize-use-override", "OverrideSpelling");
-    const char *fin = edg_tidy_option("modernize-use-override", "FinalSpelling");
-    const std::string said = std::string("annotate this function with '") + (over ? over : "override") +
-                             "' or (rarely) '" + (fin ? fin : "final") + "'";
-    push_sem_diag(EDG_SEM_USE_OVERRIDE, "modernize-use-override",
-                  (uint32_t)line, col,
-                  said.c_str(),
-                  rname);
-  }
+  tidy_check_override(rout, (uint32_t)line, col);
   /* Keywords that say again what another says: tier2_checks.cc sees whether
      `virtual` is written. */
   if (rout->is_virtual && (rout->override || rout->final) &&
@@ -5683,6 +5701,7 @@ static void tidy_check_type(a_type_ptr type) {
   }
   if (type->variant.class_struct_union.is_template_class &&
       !type->variant.class_struct_union.is_prototype_instantiation) {
+    tidy_instantiated_overrides(type);
     return;
   }
   if (g_visited->count(type)) return;

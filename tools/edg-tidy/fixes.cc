@@ -89,6 +89,7 @@ struct Source {
   IncludeBlock block;
   mutable std::set<std::string> includes; /* added by a fix already */
   mutable std::set<size_t> lists = {};    /* constructor bodies given an initializer list */
+  mutable bool google = false;            /* IncludeStyle of the finding being fixed */
   bool known_cast(size_t i) const { return std::binary_search(casts.begin(), casts.end(), begin(i)) && close(i) != npos; }
 
   /* The last token of the unary expression starting at `i`. */
@@ -576,7 +577,7 @@ void value_param(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
     const auto q = quoted(d.message);
     if (q.empty() || !s.is(i, q[0].c_str())) return;
     if (!s.block.has("<utility>") && s.includes.insert("utility").second) {
-      const auto at = s.block.inserted("<utility>");
+      const auto at = s.block.inserted("<utility>", s.google);
       out.push_back({at.first, 0, at.second});
     }
     out.push_back({s.begin(i), 0, "std::move("});
@@ -815,7 +816,7 @@ void pass_by_value(const Source &s, size_t i, const Diagnostic &, Fixes &out) {
   out.push_back({s.begin(used), 0, "std::move("});
   out.push_back({s.end(used), 0, ")"});
   if (!s.block.has("<utility>") && s.includes.insert("utility").second) {
-    const auto at = s.block.inserted("<utility>");
+    const auto at = s.block.inserted("<utility>", s.google);
     out.push_back({at.first, 0, at.second});
   }
 }
@@ -1883,7 +1884,7 @@ void boost_ranges(const Source &s, size_t i, const Diagnostic &, Fixes &out) {
   if (numeric.count(name)) space = "boost::", header = "boost/range/numeric.hpp";
   if (name.size() > 5 && name.compare(name.size() - 5, 5, "_heap") == 0) header = "boost/range/algorithm/heap_algorithm.hpp";
   if (s.includes.insert(header).second) {
-    const auto at = s.block.inserted("<" + header + ">");
+    const auto at = s.block.inserted("<" + header + ">", s.google);
     out.push_back({at.first, 0, at.second});
   }
   out.push_back({s.begin(i), s.end(i + 2) - s.begin(i), space + name});
@@ -2381,6 +2382,7 @@ void min_max_list(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
     out.push_back({s.begin(close), 0, "}"});
   }
   out.insert(out.end(), edits.begin(), edits.end());
+  include(s, "<algorithm>", out);
 }
 
 /* The canonical type of the number written as `text`. */
@@ -2463,7 +2465,7 @@ void std_min_max(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
                      (side == 1 ? left : right) + " = std::" + (max ? "max" : "min") + type + "(" + left + ", " + right +
                          ");"});
       if (!s.block.has("<algorithm>") && s.includes.insert("algorithm").second) {
-        const auto at = s.block.inserted("<algorithm>");
+        const auto at = s.block.inserted("<algorithm>", s.google);
         out.push_back({at.first, 0, at.second});
       }
       return;
@@ -2778,7 +2780,7 @@ void reserved_name(const Source &s, size_t, const Diagnostic &d, Fixes &out) {
 /* `#include <name>` once, unless the file has it. */
 void include(const Source &s, const char *name, Fixes &out) {
   if (s.block.has(name) || !s.includes.insert(name).second) return;
-  const auto at = s.block.inserted(name);
+  const auto at = s.block.inserted(name, s.google);
   out.push_back({at.first, 0, at.second});
 }
 
@@ -2833,6 +2835,74 @@ void redundant_declaration(const Source &s, size_t i, const Diagnostic &, Fixes 
   }
 }
 
+/* FixMode: `v[i]`, `p->operator[](i)` as `v.at(i)` or `gsl::at(v, i)`. */
+size_t opening(const Source &s, size_t c);
+
+void unchecked_access(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
+  const bool at = d.message.find("alternative 'at()'") != npos;
+  const bool function = d.message.find("use safe function '") != npos;
+  if (!at && !function) return;
+  std::string name;
+  if (function) {
+    const size_t from = d.message.find("use safe function '") + 19;
+    name = d.message.substr(from, d.message.find("()", from) - from);
+  }
+  size_t first = i, open = i, close = npos; /* the object, the bracket or parenthesis, its match */
+  std::string object;
+  if (s.is(i, "[")) {
+    /* Back over the object: names, members, and the brackets after them. */
+    while (first > 0) {
+      const size_t j = first - 1;
+      if (s.is(j, "]") || s.is(j, ")")) {
+        const size_t o = opening(s, j);
+        if (o == npos) return;
+        first = o;
+        /* `(*p)` is the whole object; a call or a subscript goes on. */
+        if (first == 0 || !(s.word(first - 1) || s.is(first - 1, "]") || s.is(first - 1, ")"))) break;
+      } else if (s.word(j)) {
+        first = j;
+        if (first == 0 || !(s.is(first - 1, ".") || s.is(first - 1, "->") || s.is(first - 1, "::"))) break;
+        --first;
+      } else {
+        break;
+      }
+    }
+    if (first == i) return;
+    close = s.close(i);
+    if (close == npos) return;
+    if (at) {
+      out.push_back({s.begin(i), 1, ".at("});
+    } else {
+      out.push_back({s.begin(first), 0, name + "("});
+      out.push_back({s.begin(i), 1, close == i + 1 ? "" : ", "});
+    }
+  } else {
+    size_t word = i;
+    while (word + 3 < s.n && !(s.is(word, "operator") && s.is(word + 1, "[") && s.is(word + 2, "]"))) ++word;
+    if (word + 3 >= s.n || word < i + 2 || !s.is(word + 3, "(") || (!s.is(word - 1, ".") && !s.is(word - 1, "->"))) return;
+    open = word + 3;
+    close = s.close(open);
+    if (close == npos) return;
+    if (at) {
+      out.push_back({s.begin(word), s.end(word + 2) - s.begin(word), "at"});
+      return;
+    }
+    out.push_back({s.begin(i), 0, name + "(" + (s.is(word - 1, "->") ? "*" : "")});
+    out.push_back({s.begin(word - 1), s.end(open) - s.begin(word - 1), close == open + 1 ? "" : ", "});
+  }
+  /* More than one argument is left as it is. */
+  for (size_t j = open + 1; j < close; ++j) {
+    if (s.is(j, "(") || s.is(j, "[") || s.is(j, "{")) {
+      j = s.close(j);
+      if (j == npos) break;
+    } else if (s.is(j, ",")) {
+      out.clear();
+      return;
+    }
+  }
+  out.push_back({s.begin(close), 1, ")"});
+}
+
 /* The variable at `i` handed on for the last time. */
 void use_std_move(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
   const auto q = quoted(d.message);
@@ -2843,12 +2913,24 @@ void use_std_move(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
   out.push_back({s.begin(i), s.t[i].len, "std::move(" + s.text(i) + ")"});
 }
 
-/* `unique_ptr<T> p(new T(args))` and `p.reset(new T(args))`. */
+/* `unique_ptr<T> p(new T(args))`, `p.reset(new T(args))` and the temporary
+   `unique_ptr<T>(new T(args))`; make_shared's the same. */
 void make_unique(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
-  if (d.check != "modernize-make-unique") return;
+  const bool shared = d.check == "modernize-make-shared";
+  if (!shared && d.check != "modernize-make-unique") return;
   /* The finding is at `reset`, or at the declared name. */
   const bool reset = i > 0 && s.is(i, "reset") && s.is(i - 1, ".");
-  const size_t open = i + 1;
+  size_t open = i + 1;
+  /* A temporary: the finding is at the pointer's type. */
+  bool temporary = false;
+  if (!reset && !s.is(open, "(")) {
+    size_t j = i;
+    while (j < s.n && (s.word(j) || s.is(j, "::"))) ++j;
+    if (j > i && s.is(j, "<") && s.angle(j) != npos) {
+      open = s.angle(j) + 1;
+      temporary = s.is(open, "(") && s.is(open + 1, "new") && s.is(open + 2, s.text(j + 1).c_str());
+    }
+  }
   if (!s.is(open, "(") || !s.is(open + 1, "new")) return;
   const size_t end = s.close(open);
   /* The type `new` makes: a name, with its template arguments. */
@@ -2863,19 +2945,26 @@ void make_unique(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
   }
   if (end == npos || k == open + 2 || !(k == end || (s.is(k, "(") && s.close(k) == end - 1))) return;
   const std::string type = s.slice(open + 2, k - 1);
-  if (!reset) {
+  if (!reset && !temporary) {
     /* The pointer's own type has to be the one made. */
-    if (!(i > 2 && s.is(i - 1, ">"))) return;
-    size_t less = i - 2;
-    for (int depth = 1; less > 0; --less) {
+    if (!(i > 2 && (s.is(i - 1, ">") || s.is(i - 1, ">>")))) return;
+    size_t less = i - 1;
+    for (int depth = 0; less > 0; --less) {
       if (s.is(less, ">")) ++depth;
+      else if (s.is(less, ">>")) depth += 2;
       else if (s.is(less, "<") && --depth == 0) break;
     }
-    if (less == 0 || !s.is(less - 1, "unique_ptr") || s.slice(less + 1, i - 2) != type) return;
+    if (less == 0 || !s.is(less - 1, shared ? "shared_ptr" : "unique_ptr")) return;
+    std::string held = s.slice(less + 1, i - 1);
+    held.pop_back(); /* the pointer's own `>`, alone or half of `>>` */
+    while (!held.empty() && held.back() == ' ') held.pop_back();
+    if (held != type) return;
   }
-  const std::string made = option_string(d.check, "MakeSmartPtrFunction", "std::make_unique") + "<" + type + ">";
+  const std::string made = option_string(d.check, "MakeSmartPtrFunction", shared ? "std::make_shared" : "std::make_unique") + "<" + type + ">";
   if (reset) {
     out.push_back({s.begin(i - 1), s.end(i) - s.begin(i - 1), " = " + made});
+  } else if (temporary) {
+    out.push_back({s.begin(i), s.begin(open) - s.begin(i), made});
   } else {
     out.push_back({s.begin(i), s.t[i].len, s.text(i) + " = " + made});
   }
@@ -2965,6 +3054,8 @@ const Rule rules[] = {
     {"readability-redundant-declaration", redundant_declaration},
     {"performance-use-std-move", use_std_move},
     {"modernize-make-unique", make_unique},
+    {"modernize-make-shared", make_unique},
+    {"cppcoreguidelines-pro-bounds-avoid-unchecked-container-access", unchecked_access},
     {"readability-else-after-return", else_after_return},
     {"readability-use-std-min-max", std_min_max},
     {"performance-inefficient-vector-operation", reserve_vector},
@@ -3012,6 +3103,7 @@ void synthesize_fixes(const SourceBuffer &buf, const std::vector<Tok> &code, std
   for (const size_t index : order) {
     Diagnostic &d = diags[index];
     if (d.is_error) continue;
+    s.google = starts(option_string(d.check, "IncludeStyle", "llvm"), "google");
     if (!d.fixes.empty() && d.check != "readability-container-size-empty") continue;
     /* An unused include goes with its line. */
     if (d.check == "misc-include-cleaner" && starts(d.message, "included header ")) {
