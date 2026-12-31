@@ -34,6 +34,9 @@
   pathb: true
   mrbbc: true   # the driver as it is installed: with its compiled helpers
   run: |
+    # the compiled helpers' own suite (tests/driver-suites.sh leaves it out): in this leg only, on the helpers that every
+    # leg restores from the one cache
+    NFCXX_DRIVER_MRBBC_REQUIRE=1 bash tests/driver-mrbbc/run.sh
     tests/driver-suites.sh
     bash tests/pathb-cc/run.sh
     bash tests/pathb-omp/run.sh

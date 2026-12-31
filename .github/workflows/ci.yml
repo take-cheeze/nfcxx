@@ -276,7 +276,6 @@ jobs:
         run: |
           ldconfig -p | grep -q 'libuv\.so\.1 ' || sudo apt-get install -y -qq libuv1-dev   # the helpers link libuv
           ruby scripts/setup-mrbbc-scripts.rb --all --check
-          NFCXX_DRIVER_MRBBC_REQUIRE=1 bash tests/driver-mrbbc/run.sh
 
       - name: .NET 8 SDK (the CIL backend's test programs run with dotnet)
         if: matrix.dotnet
@@ -843,6 +842,132 @@ jobs:
           BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || github.event.before }}
           MRBBC_CROSS: ${{ steps.filter.outputs.mrbbc_cross }}
         run: ruby scripts/ci-scope.rb
+
+      # The tools that many legs share, built here once when their caches miss: Path B's code generator, the mrbbc lowerer,
+      # the driver's compiled helpers and the native C emitter. The legs restore each of them and build it themselves on a
+      # miss, and they start together: after a change to tools/mrbbc, tools/pathb-cg, bc2cpp or the runtime every leg built
+      # them at once (up to 50 runner-minutes of a run on main). Every leg waits for this job already, so it is no second
+      # wait for a runner, and when the caches hit it is two restores (a few seconds). The keys, paths and commands are those of the toolchain
+      # action, the mrbbc-lower action and the test and mrbbc jobs: change them together. Nothing here gates: a step that
+      # fails leaves the legs to build as before (continue-on-error).
+      - name: Cache keys of the shared tools
+        id: shared
+        if: >-
+          github.event_name != 'schedule' && (github.event_name == 'workflow_dispatch' || steps.paths.outputs.full_ci == 'true' ||
+          steps.filter.outputs.mrbbc == 'true' || steps.filter.outputs.bc2cpp == 'true' || steps.filter.outputs.mrustc == 'true')
+        continue-on-error: true
+        run: |
+          cxx=$(c++ --version | head -n 1 | tr -cd 'A-Za-z0-9.-')
+          echo "scripts=mrbbc-scripts-${{ runner.os }}-${{ runner.arch }}-$(ruby scripts/setup-mrbbc-scripts.rb --cache-key)-$cxx" >> "$GITHUB_OUTPUT"
+          echo "cg=pathb-cg-${{ runner.os }}-${{ runner.arch }}-$cxx-${{ hashFiles('tools/pathb-cg/**', 'scripts/pathb-cg.rb', 'scripts/pathb-ldrt.rb', 'be/nfcxx_ldrt.c') }}" >> "$GITHUB_OUTPUT"
+
+      # (restored, not looked up: what is fresh by its stamp is not built again when only one of the two missed)
+      - name: Restore the driver's compiled helpers (shared)
+        id: shared-scripts
+        if: steps.shared.outputs.scripts
+        continue-on-error: true
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            build/mrbbc-scripts
+            build/mrbbc/mrbbc_lower
+            build/mrbbc/mrbbc_lower.stamp
+            build/mrbbc-naraku/naraku/include
+            build/mrbbc-naraku/naraku/build/libnaraku.a
+          key: ${{ steps.shared.outputs.scripts }}
+
+      - name: Restore the native C emitter (shared)
+        id: shared-c-emit
+        if: steps.shared.outputs.scripts
+        continue-on-error: true
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            build/mrbbc-scripts/pathb-c-emit
+            build/mrbbc-scripts/pathb-c-emit.stamp
+          key: ${{ steps.shared.outputs.scripts }}-c-emit
+
+      - name: Whether the shared tools are built here
+        id: shared-build
+        if: steps.shared.outputs.scripts && (steps.shared-scripts.outputs.cache-hit != 'true' || steps.shared-c-emit.outputs.cache-hit != 'true')
+        run: echo "run=true" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Path B's code generator
+        id: shared-cg
+        if: steps.shared-build.outputs.run
+        continue-on-error: true
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            build/pathb-cg
+            build/pathb-ldrt
+          key: ${{ steps.shared.outputs.cg }}
+
+      - name: Build Path B's code generator
+        id: shared-cg-build
+        if: steps.shared-build.outputs.run
+        continue-on-error: true
+        timeout-minutes: 10
+        run: |
+          [ ! -f build/pathb-cg/pathb-cg ] || touch build/pathb-cg/pathb-cg
+          ruby scripts/pathb-cg.rb
+
+      - name: Save Path B's code generator
+        if: steps.shared-cg-build.outcome == 'success' && steps.shared-cg.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            build/pathb-cg
+            build/pathb-ldrt
+          key: ${{ steps.shared.outputs.cg }}
+
+      # (the helpers are built by bc2cpp, which needs the Gemfile's Prism)
+      - uses: ruby/setup-ruby@v1
+        if: steps.shared-build.outputs.run
+        continue-on-error: true
+        with:
+          ruby-version: "4.0"
+          bundler-cache: true
+
+      - uses: ./.github/actions/mrbbc-lower
+        if: steps.shared-build.outputs.run
+        continue-on-error: true
+
+      - name: Build the driver's compiled helpers and the native C emitter
+        id: shared-helpers
+        if: steps.shared-build.outputs.run
+        continue-on-error: true
+        timeout-minutes: 15
+        run: |
+          git submodule update --init --depth 1 3rd/mruby-onig-regexp 3rd/mruby-json 3rd/naraku
+          sudo apt-get install -y -qq libuv1-dev pkg-config
+          scripts/setup-mrbbc-scripts.sh --require
+          bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=pathb-c-emit
+          ruby scripts/setup-mrbbc-scripts.rb --all --script=pathb-c-emit --check
+
+      - name: Save the driver's compiled helpers
+        if: steps.shared-helpers.outcome == 'success' && steps.shared-scripts.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            build/mrbbc-scripts
+            build/mrbbc/mrbbc_lower
+            build/mrbbc/mrbbc_lower.stamp
+            build/mrbbc-naraku/naraku/include
+            build/mrbbc-naraku/naraku/build/libnaraku.a
+          key: ${{ steps.shared.outputs.scripts }}
+
+      - name: Save the native C emitter
+        if: steps.shared-helpers.outcome == 'success' && steps.shared-c-emit.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            build/mrbbc-scripts/pathb-c-emit
+            build/mrbbc-scripts/pathb-c-emit.stamp
+          key: ${{ steps.shared.outputs.scripts }}-c-emit
 
   # One suite per job. Each restores the Path B harness (build/pathb) from the cache and builds it on a miss (sccache serves
   # the unchanged EDG compiles), as the test job's Path B legs do. There is no build job before them: the harness's inputs
