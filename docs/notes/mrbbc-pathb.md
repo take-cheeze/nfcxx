@@ -2450,7 +2450,9 @@ never in module mode), and is off where WORD_LOAD is. `tests/mrbbc/lower/word_lo
 
 A large file read whole can be mapped rather than read (`-DMRBBC_MAP_READS=1`, `map_reads: true` of a helper in
 scripts/nfcxx-mrbbc.rb): the String borrows the mapping, which stays until the end. Only for a program whose inputs do not change
-while it runs, as a mapping would show the change (or fault past the end of a file that was cut).
+while it runs, as a mapping would show the change (or fault past the end of a file that was cut). The pages are not asked
+for ahead (no `MAP_POPULATE`): a forked process gets none of the mapping's pages from its maker, so a program that leaves
+the reading to such processes, as nfld does, would pay for them twice (`docs/notes/nfld.md`, "Reading").
 
 `size` and `length` test for an Array or a String at once (their kinds are 1 and 2, and both objects start with the length), and
 `!` is the nil or false test for every receiver of the builtin.
@@ -6875,8 +6877,33 @@ and 37.0 million with the C backend, 1.6 % apart.
   only where the register holds a value that was stored, so the collector of a callee finds a value the register had.
   The C emitter and nfcast-rb ignore both statements; `--no-frame-dead` says neither. The gain is small because stores
   only move to rarely run code (looser rules cost more in register moves than the stores they saved). Marking the
-  remaining slow ways (`mrbbc_binop_at`, `mrbbc_getidx_at`, `mrbbc_flt_box`) rare was measured and gains nothing
-  (38.11 against 38.07 million).
+  remaining slow ways (`mrbbc_binop_at`, `mrbbc_getidx_at`, `mrbbc_flt_box`) rare leaves optcarrot's instructions as
+  they were (38.11 against 38.07 million); what it does to the time is under SLOW_RARE.
+- **SLOW_RARE** (`slow_rare`, `emit_cmp_direct`; `--no-slow-rare`). The runtime's call of an operator that has an inline
+  way in front of it (`+ - * / %`, the orderings, `& | ^ >>`: `mrbbc_binop_at` behind the test for small integers, and
+  what follows CMP_DIRECT's comparison: the copies of the operands, the call and the jump) starts a block with
+  `(unlikely)`. pathb-cg puts the block behind the function's others and makes the stores of FRAME_DEAD there, so the
+  copies of the operands into the operator's registers are no longer stored on the way that is taken. The statement is
+  written only behind a test (a call that every way runs would make the code before it cold as well), not in the
+  16-byte layout, and not for `==` and `!=`: Strings, Symbols and nil are compared as often as Integers. It changes no
+  value and no order of effects; the other emitters ignore it.
+  Measured (2026-12-31, one thread, medians of alternating runs): nfld's RISC-V link, which is mostly Ruby, 229 to 224 ms
+  of CPU time (41 runs; two builds of the same sources differed by 1 ms); optcarrot, 600 frames, 1365 to 1341 ms (15
+  runs). The instructions do not change (2.677 to 2.679 billion for the link, 37.04 million a frame for optcarrot): the
+  time is the stores and loads that left the way taken (12 million of the link's 404 million writes) and the code that
+  is no longer between the instructions that run (callgrind's model of a 32 KiB instruction cache misses 1.9 million
+  times, from 2.3 million). nfld's debug and PIE links, whose time is in the C natives, stay as they were.
+  What the stores of a frame cost there, counted by instruction on that link (callgrind, `--dump-instr=yes`): the
+  functions of Ruby code run 61% of the program's 2.68 billion instructions; 11.2% of theirs are stores to the frame's
+  memory and 6.6% loads of it. A third of the stores (3.7% of the functions' instructions, 2.3% of the program's) write
+  what no instruction that ran reads before it is written again or the function returns, counting a call as a read of
+  every register; of those about a third are the nil fill of the frame and the record of its roots at a function's
+  start. Two looser rules for `Opt::delay` were tried and not kept: a phi with a read at the end of a way that made a
+  call (not only of a cold way) took 10% of the stores and added 1.2% of instructions, in copies between registers and
+  constants kept in them; the same rule only where the store then ends in cold code changed 0.08%. Marking
+  `mrbbc_getidx_at` behind the Array's inline read the same way takes another 0.25% of the link's instructions (the
+  search loop of `riscv_place` loses a store and a load a turn) with no change of the time that these runs could show;
+  it is not done, since `[]` of a Hash or a String is no rare way.
 - **The runtime's kept answers, a fourth round** (37.3 to 35.7 million; the runtime 7.0 to 5.5). Each short way is one
   the general function would give, behind the tests the caches already make.
   - SPLAT_SELF: `send(*DISPATCH[op])` of a name alone (half the CPU's instructions) runs the method on the receiver's
@@ -6925,6 +6952,8 @@ The fourth: `tests/mrbbc/lower/send_splat_self.rb` (a method that changes the ta
 and sends again; no Array, a subclass's, a frozen one, a Hash at the end, a redefinition, a singleton method, a private
 name), `dyn_attr_kept.rb` (a writer's store, a removed variable, another object, a def, a singleton method, an alias, a
 private reader), `bind_any_count.rb`, and `$ja`/`$jb` in `tests/pathb-cg/run.sh` ("partial loads and rare blocks").
+SLOW_RARE: `tests/mrbbc/lower/slow_rare.rb` (every operator's slow way taken with values in registers on both sides, in one loop
+with small integers, behind allocations and where the call raises) with its counts in `run.sh`.
 
 ### Where the compiled code is behind gcc's C++ (the battle simulator)
 
