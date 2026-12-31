@@ -1116,7 +1116,7 @@ static void core_implicit_ctor(a_type_ptr t) {
                                (f_get_type_qualifiers(ft, TRUE) & TQ_CONST) != 0;
     if (reference || constant) return;
   }
-  std::string missing;
+  std::string missing, zeros;
   for (a_field_ptr f = t->variant.class_struct_union.field_list; f != NULL; f = f->next) {
     a_type_ptr ft = skip_typerefs(f->type);
     if (!edg_tidy_option_bool("cppcoreguidelines-pro-type-member-init", "IgnoreArrays", FALSE)) {
@@ -1128,10 +1128,11 @@ static void core_implicit_ctor(a_type_ptr t) {
     if (!scalar || fname == NULL || f->has_initializer) continue;
     if (!missing.empty()) missing += ", ";
     missing += fname;
+    zeros += tidy_zero_literal(f->type) + ";";
   }
   if (missing.empty()) return;
   const std::string msg = "constructor does not initialize these fields: " + missing;
-  tidy_report(&t->source_corresp.decl_position, "cppcoreguidelines-pro-type-member-init", msg.c_str(), cn);
+  tidy_report(&t->source_corresp.decl_position, "cppcoreguidelines-pro-type-member-init", msg.c_str(), zeros.c_str());
 }
 
 static void core_type(a_type_ptr t) {

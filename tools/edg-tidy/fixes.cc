@@ -9,6 +9,7 @@
 #include <functional>
 #include <regex>
 #include <set>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace edgtidy {
@@ -3158,38 +3159,63 @@ void qualified_alias(const Source &s, size_t i, const Diagnostic &, Fixes &out) 
 
 /* `T x{};` for a record, `{}` on the members a constructor leaves out. */
 void member_init(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
-  /* The `{}` goes behind the declarator that names `at`. */
-  const auto initialize = [&](size_t at) {
+  const bool assign = option_bool(d.check, "UseAssignment", false);
+  /* The initializer goes behind the declarator that names `at`: `{}`, or with
+     UseAssignment `= zero` for a scalar. */
+  const auto initialize = [&](size_t at, const std::string &zero) {
     size_t e = at;
     while (s.is(e + 1, "[")) {
       e = s.close(e + 1);
       if (e == npos) return;
     }
-    if (s.is(e + 1, ";") || s.is(e + 1, ",")) out.push_back({s.end(e), 0, "{}"});
+    const bool array = e != at;
+    if (s.is(e + 1, ":") && e + 2 < s.n) e += 2; /* a bit-field's width */
+    if (s.is(e + 1, ";") || s.is(e + 1, ",")) {
+      out.push_back({s.end(e), 0, assign && !array && zero != "{}" && !zero.empty() ? " = " + zero : "{}"});
+    }
   };
   if (starts(d.message, "uninitialized record type: ")) {
     const auto q = quoted(d.message);
     const size_t at = q.empty() ? npos : named(s, i, q[0]);
-    if (at != npos) initialize(at);
+    if (at != npos) initialize(at, "{}");
     return;
   }
   const size_t list = d.message.find("these fields: ");
   size_t keyword = i;
   while (keyword > 1 && s.is(keyword - 1, "::")) keyword -= 2;
-  if (list == npos || keyword == 0 || !(s.is(keyword - 1, "struct") || s.is(keyword - 1, "class"))) return;
+  if (list == npos) return;
+  size_t open = i + 1;
+  if (starts(d.message, "constructor ")) {
+    /* The constructor's class, wherever it is written. */
+    size_t name = i;
+    while (s.is(name + 1, "::")) name += 2;
+    open = npos;
+    for (size_t k = 0; k + 1 < s.n; ++k) {
+      if ((s.is(k, "struct") || s.is(k, "class")) && s.is(k + 1, s.text(name).c_str()) &&
+          (s.is(k + 2, "{") || s.is(k + 2, ":") || s.is(k + 2, "final"))) {
+        open = k + 2;
+        break;
+      }
+    }
+    if (open == npos) return;
+  } else if (keyword == 0 || !(s.is(keyword - 1, "struct") || s.is(keyword - 1, "class"))) {
+    return;
+  }
   /* clang-tidy leaves an enumeration as it is. */
   std::unordered_set<std::string> enums;
   for (size_t k = 0; k + 2 < s.n; ++k) {
     if (s.is(k, "enum")) enums.insert(s.text(s.is(k + 1, "class") || s.is(k + 1, "struct") ? k + 2 : k + 1));
   }
-  size_t open = i + 1;
   while (open < s.n && !s.is(open, "{") && !s.is(open, ";")) ++open;
   const size_t close = s.is(open, "{") ? s.close(open) : npos;
   if (close == npos) return;
-  std::unordered_set<std::string> fields;
-  for (size_t from = list + 14; from < d.message.size();) {
+  /* The fields of the message, and the zeros of the hint in the same order. */
+  std::unordered_map<std::string, std::string> fields;
+  for (size_t from = list + 14, hint = 0; from < d.message.size();) {
     const size_t to = std::min(d.message.find(", ", from), d.message.size());
-    fields.insert(d.message.substr(from, to - from));
+    const size_t semi = d.hint.find(';', hint);
+    fields[d.message.substr(from, to - from)] = semi == npos ? "" : d.hint.substr(hint, semi - hint);
+    hint = semi == npos ? d.hint.size() : semi + 1;
     from = to + 2;
   }
   int parens = 0;
@@ -3202,18 +3228,19 @@ void member_init(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
     } else if (parens == 0 && s.is(k, "(") && s.is(k + 1, "*") && s.word(k + 2) && fields.count(s.text(k + 2)) &&
                s.is(k + 3, ")") && s.is(k + 4, "(")) {
       const size_t e = s.close(k + 4);
-      if (e != npos && s.is(e + 1, ";")) out.push_back({s.end(e), 0, "{}"});
+      const std::string zero = fields[s.text(k + 2)];
+      if (e != npos && s.is(e + 1, ";")) out.push_back({s.end(e), 0, assign && zero == "nullptr" ? " = nullptr" : "{}"});
       k = k + 3;
     } else if (s.is(k, "(")) {
       ++parens;
     } else if (s.is(k, ")")) {
       --parens;
     } else if (parens == 0 && s.word(k) && fields.count(s.text(k)) &&
-               (s.is(k + 1, ";") || s.is(k + 1, ",") || s.is(k + 1, "["))) {
+               (s.is(k + 1, ";") || s.is(k + 1, ",") || s.is(k + 1, "[") || s.is(k + 1, ":"))) {
       /* The type heads the declaration. */
       size_t from = k;
       while (from > open + 1 && !(s.is(from - 1, ";") || s.is(from - 1, "{") || s.is(from - 1, "}") || s.is(from - 1, ":"))) --from;
-      if (!enums.count(s.text(from))) initialize(k);
+      if (!enums.count(s.text(from))) initialize(k, fields[s.text(k)]);
     }
   }
 }

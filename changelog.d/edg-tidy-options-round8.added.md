@@ -11,3 +11,5 @@
   `misc-uniqueptr-reset-release` and `cppcoreguidelines-pro-bounds-constant-array-index`, with their
   `IncludeStyle` and `GslHeader` options. The array check now reports `std::array` subscripts.
 - `--fix` edits for `modernize-use-std-numbers`, with its `IncludeStyle`.
+- `cppcoreguidelines-pro-type-member-init` honours `UseAssignment` and now fixes the members a
+  constructor leaves out.

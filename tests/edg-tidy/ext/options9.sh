@@ -161,6 +161,21 @@ double f(double x, float y) {
   return a + b + ::sqrt(2.0);
 }
 XEOF
+cat > "$TMP/options9/src/member.cc" <<'XEOF'
+enum E { A };
+struct T { int x; E e; char c; bool b; int *p; float f; double d; unsigned u; long long ll; wchar_t w; char16_t c16; long l; unsigned long long ull; signed char sc; unsigned char uc; T() {} };
+struct U { int x, y; int z; U(); };
+U::U() : z(1) {}
+struct V { int x; int a[3]; unsigned short us : 3; V(int) {} };
+#include <stddef.h>
+#include <stdint.h>
+struct W { size_t n; uint32_t k; long double ld; struct X *x; void (*fp)(int); W(); };
+W::W() {}
+struct Y { int a; double b; };
+void h() { Y y; int z; }
+struct Z { int a; bool b; virtual void v(); };
+void i() { Z z; }
+XEOF
 options9_case "startswith" abseil-string-find-startswith find.cc c++17 "" "" "1" <<'XEOF'
 find.cc:10:7: warning: use absl::StartsWith instead of find() == 0
 find.cc:11:7: warning: use !absl::StartsWith instead of find() != 0
@@ -587,4 +602,48 @@ double f(double x, float y) {
   a += std::numbers::inv_sqrt3 + std::numbers::e_v<long double>;
   return a + b + std::numbers::sqrt2;
 }
+XEOF
+options9_case "member-init assign false" cppcoreguidelines-pro-type-member-init member.cc c++20 "cppcoreguidelines-pro-type-member-init.UseAssignment: false" "" "1" <<'XEOF'
+member.cc:11:12: warning: uninitialized record type: 'y'
+member.cc:12:8: warning: constructor does not initialize these fields: a, b
+member.cc:2:184: warning: constructor does not initialize these fields: x, e, c, b, p, f, d, u, ll, w, c16, l, ull, sc, uc
+member.cc:4:1: warning: constructor does not initialize these fields: x, y
+member.cc:5:52: warning: constructor does not initialize these fields: x, a, us
+member.cc:9:1: warning: constructor does not initialize these fields: n, k, ld, x, fp
+--- fixed
+enum E { A };
+struct T { int x{}; E e; char c{}; bool b{}; int *p{}; float f{}; double d{}; unsigned u{}; long long ll{}; wchar_t w{}; char16_t c16{}; long l{}; unsigned long long ull{}; signed char sc{}; unsigned char uc{}; T() {} };
+struct U { int x{}, y{}; int z; U(); };
+U::U() : z(1) {}
+struct V { int x{}; int a[3]{}; unsigned short us : 3{}; V(int) {} };
+#include <stddef.h>
+#include <stdint.h>
+struct W { size_t n{}; uint32_t k{}; long double ld{}; struct X *x{}; void (*fp)(int){}; W(); };
+W::W() {}
+struct Y { int a; double b; };
+void h() { Y y{}; int z; }
+struct Z { int a{}; bool b{}; virtual void v(); };
+void i() { Z z; }
+XEOF
+options9_case "member-init assign true" cppcoreguidelines-pro-type-member-init member.cc c++20 "cppcoreguidelines-pro-type-member-init.UseAssignment: true" "" "1" <<'XEOF'
+member.cc:11:12: warning: uninitialized record type: 'y'
+member.cc:12:8: warning: constructor does not initialize these fields: a, b
+member.cc:2:184: warning: constructor does not initialize these fields: x, e, c, b, p, f, d, u, ll, w, c16, l, ull, sc, uc
+member.cc:4:1: warning: constructor does not initialize these fields: x, y
+member.cc:5:52: warning: constructor does not initialize these fields: x, a, us
+member.cc:9:1: warning: constructor does not initialize these fields: n, k, ld, x, fp
+--- fixed
+enum E { A };
+struct T { int x = 0; E e; char c = 0; bool b = false; int *p = nullptr; float f = 0.0F; double d = 0.0; unsigned u = 0U; long long ll = 0LL; wchar_t w = 0; char16_t c16 = 0; long l = 0L; unsigned long long ull = 0ULL; signed char sc = 0; unsigned char uc = 0U; T() {} };
+struct U { int x = 0, y = 0; int z; U(); };
+U::U() : z(1) {}
+struct V { int x = 0; int a[3]{}; unsigned short us : 3 = 0U; V(int) {} };
+#include <stddef.h>
+#include <stdint.h>
+struct W { size_t n = 0UL; uint32_t k = 0U; long double ld = 0.0L; struct X *x = nullptr; void (*fp)(int) = nullptr; W(); };
+W::W() {}
+struct Y { int a; double b; };
+void h() { Y y{}; int z; }
+struct Z { int a = 0; bool b = false; virtual void v(); };
+void i() { Z z; }
 XEOF

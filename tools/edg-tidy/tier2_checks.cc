@@ -582,7 +582,9 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
          d.check == "performance-unnecessary-value-param" ||
          d.check == "bugprone-string-integer-assignment" ||
          d.check == "modernize-use-structured-binding" ||
-         d.check == "modernize-use-integer-sign-comparison") && sd.entity_name) {
+         d.check == "modernize-use-integer-sign-comparison" ||
+         d.message.compare(0, 45, "constructor does not initialize these fields:") == 0 ||
+         d.message.compare(0, 26, "uninitialized record type:") == 0) && sd.entity_name) {
       d.hint = sd.entity_name;
     }
     if (d.check == "modernize-use-trailing-return-type") {
@@ -669,6 +671,16 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
           d.col -= static_cast<uint32_t>(at - (p - 1));
         }
       }
+    }
+    /* An out-of-line constructor is reported where `T::T` starts. */
+    if (d.message.compare(0, 45, "constructor does not initialize these fields:") == 0) {
+      size_t p = at;
+      while (p >= 2 && buf.text.compare(p - 2, 2, "::") == 0) {
+        p -= 2;
+        while (p > 0 && (isalnum((unsigned char)buf.text[p - 1]) || buf.text[p - 1] == '_')) --p;
+      }
+      d.col -= static_cast<uint32_t>(at - p);
+      at = p;
     }
     /* Reported at the variable's name: move to where its declaration starts. */
     if (sd.entity_name && d.check == "cppcoreguidelines-pro-type-member-init" &&

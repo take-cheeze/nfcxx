@@ -1120,6 +1120,7 @@ const std::vector<KnownOption> &known_options() {
       {"cppcoreguidelines-non-private-member-variables-in-classes", "IgnoreClassesWithAllMemberVariablesBeingPublic", "true"},
       {"cppcoreguidelines-non-private-member-variables-in-classes", "IgnorePublicMemberVariables", "false"},
       {"cppcoreguidelines-pro-type-member-init", "IgnoreArrays", "false"},
+      {"cppcoreguidelines-pro-type-member-init", "UseAssignment", "false"},
       {"cppcoreguidelines-special-member-functions", "IgnoreMacros", "true"},
       {"google-readability-braces-around-statements", "ShortStatementLines", "1"},
       {"google-readability-function-size", "BranchThreshold", "none"},

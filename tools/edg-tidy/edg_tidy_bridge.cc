@@ -1414,6 +1414,30 @@ static const a_source_position *g_element_pos = NULL;
 /* The run-time parts of a braced initializer. */
 static std::string tidy_qualified_name(const a_source_correspondence *s);
 static void tidy_report(a_source_position *pos, const char *check, const char *msg, const char *entity = NULL);
+/* What UseAssignment writes after `=` for a field of this type; `{}` otherwise. */
+static std::string tidy_zero_literal(a_type_ptr t) {
+  t = skip_typerefs(t);
+  if (t->kind == tk_pointer) return "nullptr";
+  if (t->kind == tk_float) {
+    const a_float_kind f = t->variant.float_kind;
+    return f == fk_float ? "0.0F" : f == fk_long_double ? "0.0L" : "0.0";
+  }
+  if (t->kind != tk_integer) return "{}";
+  if (t->variant.integer.bool_type) return "false";
+  if (t->variant.integer.enum_type) return "{}";
+  if (t->variant.integer.wchar_t_type || t->variant.integer.char8_t_type || t->variant.integer.char16_t_type ||
+      t->variant.integer.char32_t_type) {
+    return "0";
+  }
+  switch (t->variant.integer.int_kind) {
+    case ik_unsigned_char: case ik_unsigned_short: case ik_unsigned_int: return "0U";
+    case ik_long: return "0L";
+    case ik_unsigned_long: return "0UL";
+    case ik_long_long: return "0LL";
+    case ik_unsigned_long_long: return "0ULL";
+    default: return "0";
+  }
+}
 /* The array size every arm of a (nested) conditional's literals has, else 0. */
 static a_targ_size_t tidy_literal_size(an_expr_node_ptr e) {
   e = tidy_as_written(e);
@@ -2173,7 +2197,7 @@ static void tidy_check_wave6_ctor(a_routine_ptr rout, a_type_ptr owner, a_scope_
 
   if (delegating || rout->is_defaulted || rout->compiler_generated) return;
   if (fscope->assoc_block != NULL) tidy_assigned_in(fscope->assoc_block, initialized);
-  std::string missing;
+  std::string missing, zeros;
   for (a_field_ptr f = cls->variant.class_struct_union.field_list; f != NULL; f = f->next) {
     a_type_ptr ft = skip_typerefs(f->type);
     if (!edg_tidy_option_bool("cppcoreguidelines-pro-type-member-init", "IgnoreArrays", FALSE)) {
@@ -2185,10 +2209,11 @@ static void tidy_check_wave6_ctor(a_routine_ptr rout, a_type_ptr owner, a_scope_
     if (!scalar || fname == NULL || f->has_initializer || initialized.count(f)) continue;
     if (!missing.empty()) missing += ", ";
     missing += fname;
+    zeros += tidy_zero_literal(f->type) + ";";
   }
   if (!missing.empty()) {
     const std::string msg = "constructor does not initialize these fields: " + missing;
-    push_sem_diag(EDG_SEM_PLAIN, "cppcoreguidelines-pro-type-member-init", line, col, msg.c_str(), NULL);
+    push_sem_diag(EDG_SEM_PLAIN, "cppcoreguidelines-pro-type-member-init", line, col, msg.c_str(), zeros.c_str());
   }
 }
 
