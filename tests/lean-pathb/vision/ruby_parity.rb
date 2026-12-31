@@ -44,6 +44,8 @@ CASES.concat([
   cmd("64x48", "gray", "split[a][b];[a][b]hstack;negate", "-filter_complex")
 ])
 
+Dir[File.join(__dir__, "ruby_cases/*.rb")].sort.each { |f| eval(File.read(f), binding, f) } # more CASES
+
 PY = <<~'P'
   import sys, json
   sys.path.insert(0, sys.argv[1] + "/scripts")

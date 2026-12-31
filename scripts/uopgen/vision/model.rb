@@ -120,6 +120,10 @@ module UopGen
           text += " sync=#{frame.syncs[0].join(':')}" if videos.size > 1
           model.meta["window"] = text
         end
+        unless frame.drawn.empty? # as json.dumps writes it
+          said = ->(v) { v.is_a?(Array) ? "[#{v.map { |x| said.(x) }.join(', ')}]" : JSON.generate(v, ascii_only: true) }
+          model.meta["drawn"] = said.(frame.drawn.map { |_, _, d| d })
+        end
         model.meta["report"] = Reports.json(frame.reports) unless frame.reports.empty?
       end
     end

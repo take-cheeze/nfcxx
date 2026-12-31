@@ -42,8 +42,12 @@ module UopGen
                  "identity" => 2, "msad" => 2, "ssim" => 2, "corr" => 2, "vif" => 2, "convolve" => 2, "xcorrelate" => 2 }
                .merge(TWO.to_h { |n| [n, 2] }).freeze
 
-      # How many inputs and outputs a filter has. (The sources, which have none, are not ported.)
+      def source?(name) = Sources::SOURCES.key?(name) || Moving::MOVING.key?(name)
+
+      # How many inputs and outputs a filter has.
       def pads(name, args)
+        return [0, 1] if source?(name)
+
         order = ->(fallback) { FILTERS[name]&.fetch(1) || fallback }
         case name
         when "split", "hstack", "vstack", "xstack", "xmedian", "mix"
@@ -85,7 +89,10 @@ module UopGen
         fmt
       end
 
-      def known = [*BASIC.keys, *FILTERS.keys, "format", "noformat"]
+      def known
+        [*BASIC.keys, *FILTERS.keys, *FLOAT_FILTERS.keys, *Sources::SOURCES.keys, *Moving::MOVING.keys, "format", "noformat",
+         "scale", "scale2ref"]
+      end
 
       # The names of the planes of the second, third and fourth input
       PREFIX = "uvw"
@@ -126,7 +133,6 @@ module UopGen
 
       # A filter graph's text -> the Frame it answers, or if it makes several of one, an Array of them. after: more filters
       # [name, arguments]; others: for the second input and those behind it, {w:, h:, fmt:, full:, matrix:, field:} or nil.
-      # The sources (`color`, `testsrc`, ...) are not ported.
       def filters(text, w = nil, h = nil, fmt = nil, like: STOCK, after: [], flags: "", full: nil, matrix: nil, field: nil, edge: [],
                   timing: nil, others: [])
         steps, last = text && !text.strip.empty? ? T.link(text, method(:pads)) : [[], nil]
@@ -136,6 +142,26 @@ module UopGen
         end
         frames = {}
         second = ->(k) { k.nil? || k.to_s.start_with?("#") }
+        video = steps.any? { |s| s[2].any? { |k| second.(k) } }
+        base = nil # what the frames of the sources share with those of the videos
+        if steps.any? { |s| source?(s[0]) }
+          if video
+            generated = Set[]
+            steps.each do |name, args, ins, outs|
+              if source?(name) || !ins.empty? && ins.all? { |k| generated.include?(k) }
+                generated.merge(outs)
+              elsif fmt.nil? && %w[format noformat].include?(name) && steps.count { |s| s[2].include?(nil) } == 1
+                fmt = format(name, args, nil)
+              end
+            end
+            frames.merge!(inputs(steps, others, fmt, w, h, full, matrix, like, field, edge, timing))
+            base = frames[nil][0]
+          else
+            base = Frame.new("gray", 1, 1, nil, nil, like)
+            base.inputs = []
+            base.timing = timing
+          end
+        end
         steps.each_with_index do |(name, args, ins, outs), i|
           fmt = format(name, args, nil) if fmt.nil? && %w[format noformat].include?(name) && steps.count { |s| s[2].include?(nil) } == 1
           if !frames.key?(nil) && ins.any? { |k| second.(k) }
@@ -143,11 +169,20 @@ module UopGen
           end
           raise Error, "the filter #{name} is not supported (there are #{known.sort.join(', ')})" unless known.include?(name)
 
+          if source?(name)
+            frames[outs[0]] = Results[source(name, args, steps[(i + 1)..], outs[0], base, video)]
+            next
+          end
+
           got = ins.map { |k| second.(k) ? Results[*frames.fetch(k).map(&:fork)] : frames.delete(k) }
           rule = nil
           sources = got.flat_map { |g| g.map(&:sources) }.inject(Set.new, :|)
           kinds = got.flat_map { |g| g.map(&:sources) }.uniq
-          rule, args = across(name, args) if kinds.size > 1
+          if kinds.size > 1 && kinds.include?(Set[])
+            args = with_source(name, args, got)
+          elsif kinds.size > 1
+            rule, args = across(name, args)
+          end
           if got.map { |g| g.map { |f| [f.window, f.view] } }.uniq.size > 1
             raise Error, "#{name}: its inputs have frames at different times"
           end
@@ -165,7 +200,15 @@ module UopGen
           end
         end
         got = steps.empty? ? Results[frame(fmt, w, h, full, matrix, like, field, edge, timing: timing)] : frames.fetch(last)
-        together(got) if got[0].inputs.size > 1
+        f = got[0]
+        if f.sources.empty? && (got.size > 1 || f.window != Window.new || !f.view.empty? || !f.states.empty? || f.numbered?)
+          raise Error, "a filter over time, or one that counts the frames, of a source alone"
+        end
+        if !f.drawn.empty? && (got.size > 1 || f.inputs.size > 1 || f.window != Window.new || !f.view.empty? || !f.states.empty? ||
+                               f.numbered? || f.timed || f.around)
+          raise Error, "a source that moves, with a filter over time, one that counts the frames, or a second video"
+        end
+        together(got) if f.inputs.size > 1
         got.size > 1 ? got : got[0]
       end
 
@@ -189,6 +232,71 @@ module UopGen
         { nil => Results[first] }.merge(extra)
       end
 
+      # The frame of a source. That of filters/sources has constants for its planes, that of filters/moving inputs of the model,
+      # which are drawn for it. video: whether the graph reads one.
+      def source(name, args, later, link, base, video)
+        moving = Moving::MOVING.key?(name)
+        layouts, named = moving ? Moving::MOVING[name][1..] : [Sources::SOURCES[name][1], false]
+        behind = later.find { |s| s[2].include?(link) }
+        if layouts.size == 1 && !named
+          fmt = layouts[0]
+        elsif behind && behind[0] == "format"
+          fmt = format(behind[0], behind[1], nil)
+          raise Error, "#{name} does not draw in #{fmt}" unless layouts.include?(fmt)
+        else
+          raise Error, layouts.size > 1 ? "#{name}: put format=... right behind it, for it draws in several formats" :
+                                          "#{name}: put format=#{layouts[0]} right behind it"
+        end
+        from = moving ? Moving : Sources
+        begin
+          planes = nil
+          if moving
+            (w, h), full, matrix, seconds, _ = from.picture(name, args, fmt, FORMATS.fetch(fmt))
+          else
+            (w, h), planes, full, matrix, seconds = from.picture(name, args, fmt, FORMATS.fetch(fmt))
+          end
+          rate = Sources.rate(from.read(name, args))
+        rescue Error, RangeLeft, ZeroDivisionError => e
+          raise Error, e.message.include?(name) ? e.message : "#{name}=#{args}: #{e.message}"
+        end
+        if video # the frames go together by their times
+          step, second = base.timing || [1, 25]
+          raise Error, "#{name}: a rate of #{rate}, which is not that of the video" if rate != Rational(second, step)
+          raise Error, "#{name}: a source that ends, next to a video" unless seconds.nil?
+        end
+        f = Frame.new(fmt, w, h, full, matrix, base.like)
+        %i[nodes count states edges syncs inputs timing drawn].each { |a| f.public_send("#{a}=", base.public_send(a)) }
+        f.sources = Set[]
+        if moving
+          v = "d#{f.drawn.size}_"
+          f.names = FFmpeg.names(v, f.sub.size)
+          f.drawn << [v, f.first, [name, args, fmt]]
+          return f
+        end
+        f.names = planes.map { f.name! }
+        f.names.zip(planes) do |out, plane|
+          f.nodes << Onnx.node("Constant", [], [out], value: Onnx.tensor(out, plane.data, :uint8, [1, 1, plane.h, plane.w]))
+        end
+        f
+      end
+
+      # For a filter of a source and the video: its arguments without what says when it ends. A source never does, so the
+      # filter must end with the video.
+      def with_source(name, args, got)
+        all = got.flat_map(&:to_a)
+        raise Error, "#{name}: of a source and two videos" if all.map(&:sources).reject(&:empty?).uniq.size > 1
+        if got.any? { |g| g.size > 1 } || all.any? { |f| f.window != Window.new || !f.view.empty? || f.timed }
+          raise Error, "#{name}: of a source and a filter over time"
+        end
+
+        rule, args = across(name, args)
+        unless rule == "shortest" || rule == "first" && !got[0][0].sources.empty?
+          raise Error, "#{name}: its source never ends, say shortest=1"
+        end
+
+        args
+      end
+
       # What a graph of several videos may not have
       def together(got)
         f = got[0]
@@ -208,15 +316,30 @@ module UopGen
       end
 
       # What a filter makes of the frames of its inputs: a list with a frame for each output, or Results.
-      def run(name, args, mine, _steps, outs, like, flags)
+      def run(name, args, mine, steps, outs, like, flags)
         f = mine[0]
         raise Error, "#{name} of gray16le frames: they are only the maps of remap" if name != "remap" && mine.any? { |g| g.fmt == "gray16le" }
 
         begin
-          if mine.any? { |g| FLOAT_FORMATS.include?(g.fmt) }
-            raise Error, "#{name} of float frames is not ported to Ruby"
+          float = mine.any? { |g| FLOAT_FORMATS.include?(g.fmt) }
+          if name == "split" && FLOAT_FORMATS.include?(f.fmt)
+            f = outs.map { f.fork }
+          elsif float && !%w[format noformat scale null copy].include?(name)
+            unless FLOAT_FILTERS.key?(name)
+              raise Error, "#{name} of float frames is not supported (there are #{FLOAT_FILTERS.keys.sort.join(', ')})"
+            end
+            raise Error, "multiply: two float videos" if name == "multiply" && mine.any? { |g| g.fmt != f.fmt }
+
+            FLOAT_FILTERS[name].call(f, args, *mine[1..])
+          elsif FLOAT_FILTERS.key?(name) && !BASIC.key?(name) && !FILTERS.key?(name)
+            raise Error, "#{name} would convert #{f.fmt}"
           elsif %w[format noformat].include?(name)
             f.scale(format(name, args, f.fmt), f.w, f.h, flags)
+          elsif name == "scale"
+            scale_filter(f, args, flags, wanted(steps, outs[0], f.fmt))
+          elsif name == "scale2ref"
+            scale_filter(f, args, flags, wanted(steps, outs[0], f.fmt), mine[1])
+            f = [f, mine[1]]
           elsif BASIC.key?(name)
             if name == { "yuv" => "lutrgb", "rgb" => "lutyuv" }[RGB.include?(f.fmt) ? "rgb" : "yuv"] || (name == "lutyuv" && f.fmt == "gray")
               raise Error, "#{name} would convert #{f.fmt}"

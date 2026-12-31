@@ -215,13 +215,6 @@ module UopGen
           end
           @lines = sub.map { [] }
         end
-
-        # `scale`, a `format` that converts: swscale (vision_swscale.py, vision_ffmpeg._scale) is not ported
-        def scale(to, width, height, _flags = "", **more)
-          return if [to, width, height] == [fmt, w, h] && !more[:out_matrix] && more[:in_range] == more[:out_range]
-
-          raise Error, "scale: #{fmt} #{w}x#{h} to #{to} #{width}x#{height} is not ported to Ruby"
-        end
       end
     end
   end

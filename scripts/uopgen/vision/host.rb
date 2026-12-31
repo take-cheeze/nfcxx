@@ -4,6 +4,7 @@ require "open3"
 require "etc"
 require_relative "onnx"
 require_relative "../targets/host_image"
+require_relative "../targets/host_float"
 
 module UopGen
   module Vision
@@ -18,14 +19,11 @@ module UopGen
 
       # The C program for a Onnx::Model, or Error with what is not supported.
       def render(model)
-        if model.graph.inputs.any? { |v| v.dtype == Onnx::FLOAT }
-          raise Error, "float frames (host_float.rb) are not ported to Ruby"
-        end
-
-        source = UopGen::HostImage.render(UopGen::OnnxModel.parse(Onnx.serialize(model)))
+        backend = model.graph.inputs.any? { |v| v.dtype == Onnx::FLOAT } ? UopGen::HostFloat : UopGen::HostImage
+        source = backend.render(UopGen::OnnxModel.parse(Onnx.serialize(model)))
         source + model.meta.select { |k, _| %w[video window].include?(k) }
                       .map { |k, v| "\nconst char image_#{k}[] = \"#{v}\";\n" }.join
-      rescue UopGen::HostImage::Error, UopGen::OnnxModel::Error => e
+      rescue UopGen::HostImage::Error, UopGen::HostFloat::Error, UopGen::OnnxModel::Error => e
         raise Error, "host_image: #{e.message}"
       end
 

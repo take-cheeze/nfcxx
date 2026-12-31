@@ -98,7 +98,7 @@ module UopGen
           end
           bytes(out, 8, t.name)
         else
-          bytes(out, 8, t.name)
+          bytes(out, 8, t.name) unless t.name.empty? # numpy_helper.from_array without a name
           bytes(out, 9, t.data)
         end
       end
