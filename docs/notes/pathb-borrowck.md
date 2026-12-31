@@ -579,6 +579,39 @@ so a function that touches an element still has no summary and only those that k
 `lib/ast/nix`, 59 functions named them). `members/flexible_array_header_ok.cpp`, `flexible_array_ret_local.cpp`,
 `flexible_array_element_refused.cpp`.
 
+**Bit-fields.** A named bit-field is a field of type `(bits BIT WIDTH)`: `WIDTH` bits (1 to 64) from bit `BIT` (0 to 7, the least
+significant first) of the byte at the field's offset, so `unsigned cap : 31; unsigned inside : 1;` at byte 12 are
+`(field "cap" 12 (bits 0 31)) (field "inside" 15 (bits 7 1))`. The record names the bits of the member, not the storage unit an
+access goes through: `(bfstore T UNIT PTR BOFF WIDTH V)` reads and writes `UNIT` bytes, which may hold other bit-fields, padding,
+or an ordinary member (`struct { unsigned kind : 8; char tag; }` on x86-64), and writes all of them back as they were but its own
+bits. So bit-fields may share a byte but no bit, no other field lies in a byte that holds a bit of one (both are refused,
+`overlapping semantic fields`), and a byte with a bit of a bit-field is one a whole-object borrow requires; its other bits are
+padding. An unnamed bit-field is padding and is not listed (a zero-width one only ends the unit). A record with a bit-field is
+the same in the three validators (`BorrowLayouts` in `scripts/pathb-borrowck.rb`, in `scripts/pathb-qbe-emit.rb` and in
+`tests/mruby/oracle/pathb-qbe-emit.rb`).
+
+The checker keeps a state for each byte, and a byte of a bit-field's has one more: `bits:M`, some of its bits set (the mask `M`)
+and the others not. A `bfstore` on a local or an argument sets its own bits: the byte goes from `uninitialized` to `bits:M`, from
+`bits:M` to the union, and to `initialized` once every bit of it that the layout gives to a bit-field is set. A `bfload` requires
+its own bits (an `initialized` byte, or a `bits:M` that holds them), and any other read of the byte (a load of the unit, a borrow
+of the struct) takes `bits:M` as uninitialized. A copy of the struct carries each byte's state over, `bits:M` too, and a join
+keeps both states, as for any byte. This is
+the precise rule, not "a `bfstore` needs its unit initialized" (the unit is read by the machine code, not by the program:
+`Bits() : cap(0), inside(0) {}` would be a false `uninitialized`) and not "a `bfstore` initializes its unit" (a read of
+`inside` after a store to `cap` alone would be missed: `members/bit_field_unset.cpp` reports it). It is sound for initialization
+because a bit is taken as set only after a store of the bytes or a `bfstore` whose range holds it, on every path. No pointer
+lies in a bit-field, so no provenance is involved: the value stored must be a scalar, and the bytes hold no pointer field.
+The loans of the object are asked about the bytes that hold the access's bits, not about the unit, so `char *t = &m.tag;
+m.kind = 1; *t = 'y';` is no conflict. With `--lenient-init` a `bfload` is an error only where a byte's bits are unset on every
+path, as other reads are. What stays refused: a bit-field access to a local without a record or to bits its record does not give
+to a bit-field (a bit-field member of a union, which `(union-of ...)` leaves out; `layouts/bits_field_undescribed.ir`), a
+`bfload` through a dynamic index (`a[i].flag` of a local array; the store is taken as a store at a dynamic index is, and a local
+array of such structs has no record of its own so far), a derived class whose bit-field lies in its base's tail padding (as any
+member there), the volatile forms, and in the frontend a bit-field wider than 64 bits or of a 128-bit type (they are not read with `bfload`) and one
+that EDG lays out where `ir_bf_layout` finds no unit. Before, a struct with a bit-field had no record: `nfcast::js::PropList` and
+`nfcast::js::Object` (`lib/ast/js/nfcast_js_impl.hpp`) kept every function with such a parameter without a summary.
+`tests/pathb-borrow/members/bit_field_*.cpp`, `tests/pathb-borrow/layouts/bits_field*.ir`.
+
 A slot using a known layout must match its size and provide sufficient alignment. Known aggregate
 borrows must identify the root object or a declared nested subobject of the requested type at the
 correct offset. An arbitrary same-size byte range cannot claim a different struct's initialization
@@ -613,8 +646,8 @@ within its object. A direct non-virtual base is such a member: it is listed as `
 offset, with its own record, as the record of the struct that derives from it. An empty member or base
 takes no bytes and is not listed. A union member is a `(union-of ...)` field of its members' types,
 named `<unionN>` when the union is anonymous; this is how `std::string`'s inline buffer and
-`std::vector<T>::_Temporary_value`'s storage for a `T` are described. A struct with a virtual base, a
-bit-field, a `_Float16` member, an unnamed member other than a union, or two members of one name
+`std::vector<T>::_Temporary_value`'s storage for a `T` are described. A bit-field is a `(bits BIT WIDTH)`
+field ("Bit-fields" above). A struct with a virtual base, a `_Float16` member, an unnamed member other than a union, or two members of one name
 (a lambda's captured pack) gets none, and the checker keeps
 requiring all of its bytes. A class from a system header with a virtual base, directly or through a
 base (`std::ostream`, `std::ostringstream`), gets an opaque record instead: one field `<bytes>`, an
@@ -4486,7 +4519,8 @@ Calls and places that need no contract, in the same mode:
 - A null constant for an argument that an inferred summary reads or writes. The body was checked for an argument that is there, which
   is all that it can touch.
 - `__cxa_vec_ctor` of at most 64 elements, with a constructor that has a summary, does not throw, and no destructor: that many calls of it.
-- A bit-field of external memory. One of a local is still refused, since the layout does not describe it.
+- A bit-field of external memory. (One of a local was refused then, since the layout did not describe it; it is checked since
+  "Bit-fields" in "Semantic struct layouts".)
 
 A `closed` candidate whose only fault is that it touches external memory is taken as the `open` one without a second run. The search costs
 more all the same: on the 14 files below the native checker takes about 1.5 to 4.5 times as long as before (`nfcast_nodes.cpp` 21 and 86 s,
@@ -4504,7 +4538,7 @@ take 1590 s in all, two at a time, 2762 s without them, and 1019 s before this s
 
 No file has a new report. What is left, by size: external functions that are given the address of a local (a summary would have to come from
 another translation unit); classes whose destructor releases memory (a summary would have to say what it releases, and the caller to
-know which pointers came from the object); pointers of unknown value; bit-fields of locals; an object that holds a pointer into itself.
+know which pointers came from the object); pointers of unknown value; bit-fields of locals (checked since "Bit-fields" in "Semantic struct layouts"); an object that holds a pointer into itself.
 `--per-function` prints `FNNOSUMMARY`, the function and why each candidate was refused, for a function that got no summary.
 
 ### Speed

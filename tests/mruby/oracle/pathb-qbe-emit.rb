@@ -603,6 +603,7 @@ class BorrowLayouts
     end
     names = {}
     ranges = []
+    bits = {} # byte => the mask of its bits that are a bit-field's
     used = []
     pointers = []
     objects = [[0, k]]
@@ -614,11 +615,35 @@ class BorrowLayouts
       raise @bad, "duplicate semantic field #{name}" if names[name]
       names[name] = true
       off = number(field[2])
+      if head(field[3]) == 'bits'
+        # (bits BIT WIDTH): a bit-field, WIDTH bits from bit BIT (0 to 7, the least significant first) of the byte at the field's
+        # offset. Bit-fields may share a byte but no bit; no other field lies in a byte that holds a bit of one.
+        raise @bad, 'semantic bit-field type' unless field[3].length == 3
+        bit = number(field[3][1])
+        width = number(field[3][2])
+        raise @bad, "invalid semantic bit-field #{name}" unless bit < 8 && width > 0 && width <= 64
+        n = (bit + width + 7) / 8
+        raise @bad, "semantic field #{name} exceeds its object" if off + n > size
+        if ranges.any? { |o, len| off < o + len && o < off + n }
+          raise @refused, 'overlapping semantic fields are unsupported'
+        end
+        (0...n).each do |i|
+          lo = i == 0 ? bit : 0
+          hi = bit + width - 8 * i
+          hi = 8 if hi > 8
+          mask = ((1 << hi) - 1) & ~((1 << lo) - 1)
+          have = bits[off + i] || 0
+          raise @refused, 'overlapping semantic fields are unsupported' if have & mask != 0
+          used << off + i if have == 0
+          bits[off + i] = have | mask
+        end
+        next
+      end
       desc = field_type(field[3], visiting + [k])
       n = desc[:size]
       raise @bad, "semantic field #{name} exceeds its object" if off + n > size
       raise @refused, 'unaligned semantic fields are unsupported' if off % desc[:align] != 0 || align < desc[:align]
-      if ranges.any? { |o, len| off < o + len && o < off + n }
+      if ranges.any? { |o, len| off < o + len && o < off + n } || (off...off + n).any? { |i| bits.key?(i) }
         raise @refused, 'overlapping semantic fields are unsupported'
       end
       ranges << [off, n]

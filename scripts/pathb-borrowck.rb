@@ -445,6 +445,7 @@ class BorrowLayouts
   attr_writer :interior
   attr_reader :rust
   attr_accessor :lenient_init # see LocalLifetime#unset?
+  attr_reader :any_bits # whether a record has a bit-field
   attr_accessor :assume_calls # see LocalLifetime#step
   attr_accessor :apart_calls # the same option, for the bodies that are checked against a summary: see LocalLifetime#apart_call?
 
@@ -748,7 +749,8 @@ class BorrowLayouts
               used: (0...count).flat_map { |i| elem[:used].map { |b| i * n + b } },
               objects: (0...count).flat_map { |i| elem[:objects].map { |o, t| [i * n + o, t] } },
               pointers: (0...count).flat_map { |i| elem[:pointers].map { |o| i * n + o } },
-              unions: elem[:unions].empty? ? [] : (0...count).flat_map { |i| elem[:unions].map { |o| i * n + o } }}
+              unions: elem[:unions].empty? ? [] : (0...count).flat_map { |i| elem[:unions].map { |o| i * n + o } },
+              bits: elem[:bits] ? array_bits(elem[:bits], count, n) : nil}
     end
     if head(ty) == 'union-of'
       # (union-of SIZE ALIGN ALT...): zero or more alternatives overlapping at offset 0. No byte is required (the active member
@@ -778,6 +780,25 @@ class BorrowLayouts
     resolve(k, visiting)
   end
 
+  def array_bits(bits, count, n)
+    out = {}
+    (0...count).each { |i| bits.each { |o, m| out[i * n + o] = m } }
+    out
+  end
+
+  # The bits of a value of TY that are a bit-field's, at any depth but in a union, as {byte offset => mask of the byte}; nil for a
+  # type that has no layout.
+  NO_BITS = {}.freeze
+
+  def bit_masks(ty)
+    desc = begin
+      field_type(ty, [])
+    rescue @bad, @refused
+      nil
+    end
+    desc ? desc[:bits] || NO_BITS : nil
+  end
+
   def resolve(k, visiting)
     raise @bad, "cyclic semantic layout #{k[1]}" if visiting.include?(k)
     return @resolved[k] if @resolved.key?(k)
@@ -790,6 +811,7 @@ class BorrowLayouts
     end
     names = {}
     ranges = []
+    bits = {} # byte => the mask of its bits that are a bit-field's
     used = []
     pointers = []
     unions = [] # the bytes of unions, set or not by which member is active
@@ -802,14 +824,40 @@ class BorrowLayouts
       raise @bad, "duplicate semantic field #{name}" if names[name]
       names[name] = true
       off = number(field[2])
+      if head(field[3]) == 'bits'
+        # (bits BIT WIDTH): a bit-field, WIDTH bits from bit BIT (0 to 7, the least significant first) of the byte at the field's
+        # offset. Bit-fields may share a byte but no bit; no other field lies in a byte that holds a bit of one.
+        raise @bad, 'semantic bit-field type' unless field[3].length == 3
+        @any_bits = true
+        bit = number(field[3][1])
+        width = number(field[3][2])
+        raise @bad, "invalid semantic bit-field #{name}" unless bit < 8 && width > 0 && width <= 64
+        n = (bit + width + 7) / 8
+        raise @bad, "semantic field #{name} exceeds its object" if off + n > size
+        if ranges.any? { |o, len| off < o + len && o < off + n }
+          raise @refused, 'overlapping semantic fields are unsupported'
+        end
+        (0...n).each do |i|
+          lo = i == 0 ? bit : 0
+          hi = bit + width - 8 * i
+          hi = 8 if hi > 8
+          mask = ((1 << hi) - 1) & ~((1 << lo) - 1)
+          have = bits[off + i] || 0
+          raise @refused, 'overlapping semantic fields are unsupported' if have & mask != 0
+          used << off + i if have == 0
+          bits[off + i] = have | mask
+        end
+        next
+      end
       desc = field_type(field[3], visiting + [k])
       n = desc[:size]
       raise @bad, "semantic field #{name} exceeds its object" if off + n > size
       raise @refused, 'unaligned semantic fields are unsupported' if off % desc[:align] != 0 || align < desc[:align]
-      if ranges.any? { |o, len| off < o + len && o < off + n }
+      if ranges.any? { |o, len| off < o + len && o < off + n } || (off...off + n).any? { |i| bits.key?(i) }
         raise @refused, 'overlapping semantic fields are unsupported'
       end
       ranges << [off, n]
+      desc[:bits].each { |i, m| bits[off + i] = m } if desc[:bits]
       used.concat(desc[:used].map { |i| off + i })
       pointers.concat(desc[:pointers].map { |i| off + i })
       unions.concat(desc[:unions].map { |i| off + i })
@@ -820,7 +868,7 @@ class BorrowLayouts
     # record (semantic_bytes), so a base class at its offset 0 may be borrowed as its own type.
     fields = f.drop(4)
     opaque = fields.length == 1 && fields[0][1].to_s == '<bytes>' && fields[0][2] == '0' && fields[0][3] == ['array', size.to_s, 'unsigned_char']
-    @resolved[k] = {size: size, align: align, used: used.sort, objects: objects, pointers: pointers.sort, unions: unions, opaque: opaque}
+    @resolved[k] = {size: size, align: align, used: used.sort, objects: objects, pointers: pointers.sort, unions: unions, opaque: opaque, bits: bits.empty? ? nil : bits}
   end
 end
 
@@ -6809,7 +6857,7 @@ class LocalLifetime
     if required
       status = byte_statuses(name, off, width, required, state)
     end
-    if read && !copying && !@bytes_unchecked && !@maybe_out && status.include?('uninitialized') && unset_struct?(name, required || (0...width).to_a, off, state)
+    if read && !copying && !@bytes_unchecked && !@maybe_out && (status.include?('uninitialized') || (@layouts.any_bits && partial_bits?(status))) && unset_struct?(name, required || (0...width).to_a, off, state)
       raise BorrowRefused, 'read of bytes a string write may not have initialized' if str_window_cover?(name, off, width, state)
       diagnostic('uninitialized', label)
     end
@@ -6902,7 +6950,7 @@ class LocalLifetime
     status = byte_statuses(name, lo, n, nil, state)
     diagnostic('use-after-scope', label) if status.include?('dead')
     refuse_destroyed_write(name) if !read && status.include?('dropped')
-    if read && status.include?('uninitialized') && unset_array?(name, lo, n, state)
+    if read && (status.include?('uninitialized') || (@layouts.any_bits && partial_bits?(status))) && unset_array?(name, lo, n, state)
       raise BorrowRefused, 'read of bytes a string write may not have initialized' if str_window_cover?(name, lo, n, state)
       diagnostic('uninitialized', label)
     end
@@ -9374,6 +9422,155 @@ class LocalLifetime
     end
   end
 
+  # The bytes that hold the WIDTH bits from bit BOFF of a storage unit of UNIT bytes (the least significant bit of the unit's first
+  # byte is bit 0), as [[byte of the unit, mask of the bits in it], ...]: what (bfload T UNIT PTR BOFF WIDTH) reads of the object,
+  # and what a bfstore sets. The unit's other bits are not the access's: a store writes them back as they were.
+  def bit_field_bytes(unit, boff, width)
+    ok = [unit, boff, width].all? { |v| v.is_a?(String) && v.to_i.to_s == v }
+    raise BadIR, 'bit-field form' unless ok && width.to_i > 0 && boff.to_i >= 0 && boff.to_i + width.to_i <= 8 * unit.to_i
+    lo = boff.to_i
+    hi = lo + width.to_i
+    out = []
+    i = lo / 8
+    while i * 8 < hi
+      from = lo > i * 8 ? lo - i * 8 : 0
+      to = hi - i * 8 > 8 ? 8 : hi - i * 8
+      out << [i, ((1 << to) - 1) & ~((1 << from) - 1)]
+      i += 1
+    end
+    out
+  end
+
+  # The status of a byte none of whose bits is set but those of the mask M: a bit-field's storage in part ("bits:M"). It is neither
+  # initialized nor uninitialized: a read of the whole byte takes it as uninitialized (partial_bits?), a bfload asks for its own bits.
+  BIT_STATUSES = []
+
+  def bit_status(m)
+    BIT_STATUSES[m] ||= ('bits:' + m.to_s).freeze
+  end
+
+  def partial_bits?(status)
+    status.any? { |s| s.start_with?('bits:') }
+  end
+
+  # The mask of the bits of the byte OFF of ROOT that are bit-fields', which must hold all of MASK: an access of bits that the layout
+  # of the local does not describe (a root without a record, a bit-field in a union, bits of another member) is refused.
+  def described_bits(root, off, mask)
+    masks = @layouts.bit_masks(@slot_info[root][2])
+    raise BorrowRefused, 'bit-field of a local without a semantic layout' unless masks
+    d = masks[off] || 0
+    raise BorrowRefused, 'bit-field access outside the bit-fields of the semantic layout' unless d & mask == mask
+    d
+  end
+
+  # What a store of the bits M makes of a byte's statuses OLD, where D is the mask of the byte's bits that are bit-fields': the bits
+  # join those set before, and the byte is initialized once all of D is (its other bits are padding).
+  def bits_written(old, m, d)
+    out = old.map do |s|
+      if s == 'initialized' || s == 'dead'
+        s
+      else
+        have = s.start_with?('bits:') ? s[5..-1].to_i | m : m
+        have & d == d ? 'initialized' : bit_status(have)
+      end
+    end.uniq.sort
+    out.length == 1 && STORAGE_STATUS[out[0]] ? STORAGE_STATUS[out[0]] : out
+  end
+
+  # `value` of (bfload T UNIT PTR BOFF WIDTH): a read of the bit-field's own bits. Each must have been set: by a store of the bytes,
+  # or by a bfstore of a bit-field that holds the bit.
+  def bit_field_load(x, state)
+    places = value(x[3], state)
+    raise BorrowRefused, 'unknown pointer provenance' if places.empty?
+    parts = bit_field_bytes(x[2], x[4], x[5])
+    first = parts[0][0]
+    with_alternatives(places) do
+      places.each do |pl|
+        p = first == 0 ? pl : project(pl, first)
+        raise BorrowRefused, 'bit-field read through a dynamic index' if ranged?(p)
+        # (the bytes' states are judged bit by bit below)
+        unchecked = @bytes_unchecked
+        @bytes_unchecked = true
+        begin
+          access(p, state, true, nil, parts.length)
+        ensure
+          @bytes_unchecked = unchecked
+        end
+        a = base_origin(p) == 'external' || base_origin(p) == 'eh' || owned_loan(base_origin(p)) ? nil : address(p)
+        next unless a
+        root = a[0]
+        scalar_read_of_pointer(p, parts.length, state)
+        # The bits may be unset (some), or are on every path (all), in one of the bytes.
+        some = all = false
+        parts.each do |i, m|
+          off = a[1] + i - first
+          described_bits(root, off, m)
+          lacking = (state[byte_key(root, off)] || STORAGE_STATUS['dead']).map do |st|
+            st == 'uninitialized' || (st.start_with?('bits:') && st[5..-1].to_i & m != m)
+          end
+          some = true if lacking.include?(true)
+          all = true unless lacking.include?(false)
+        end
+        next unless some
+        next if @assume && leaked?(root, state)
+        # (with --lenient-init, as unset?: an error only where a byte's bits are unset on every path)
+        next if !all && lenient_init?(root)
+        raise BorrowRefused, 'read of bytes a string write may not have initialized' if str_window_cover?(root, a[1], parts.length, state)
+        diagnostic('uninitialized', root + '[' + a[1].to_s + '..' + (a[1] + parts.length).to_s + ']')
+      end
+    end
+    []
+  end
+
+  # (bfstore T UNIT PTR BOFF WIDTH VALUE): a write of the bit-field's own bits, which sets them whatever the unit's other bits are
+  # (the read of the unit that the machine code makes is of bits it writes back unchanged, so it is no read of the program's).
+  def bit_field_store(x, state)
+    borrow_scalar_type!(x[1])
+    raise BorrowRefused, 'pointer stored into a bit-field' unless value(x[6], state).empty?
+    dest = value(x[3], state)
+    raise BorrowRefused, 'store through an aliased destination' if dest.empty?
+    parts = bit_field_bytes(x[2], x[4], x[5])
+    first = parts[0][0]
+    n = parts.length
+    dest = dest.map { |pl| project(pl, first) }.uniq unless first == 0
+    with_alternatives(dest) { dest.each { |p| access(p, state, false, nil, n) } }
+    return state if dest.all? { |p| p == 'external' || owned_loan(p) } || dest == ['eh']
+    raise BorrowRefused, 'store through external storage may escape a local address' if dest.any? { |p| %w[external eh].include?(base_origin(p)) || owned_loan(base_origin(p)) }
+    if dest.any? { |p| ranged?(p) }
+      # An element at a dynamic index: as a store there (store_form), it may have set bits of any element.
+      raise BorrowRefused, 'store through an aliased destination' if dest.length > 1
+      raise BorrowRefused, 'store through a dynamic index into memory of unknown extent' unless array_range(base_origin(dest[0]))
+      root, lo, len, = array_range(base_origin(dest[0]))
+      raise BorrowRefused, 'store through a dynamic index into drop-obligated storage' if drops_at(root).values.any? { |d| !d[:object] && d[:root] == root }
+      raise BorrowRefused, 'bit-field of a local without a semantic layout' unless @layouts.bit_masks(@slot_info[root][2])
+      forget_pointer_values(root, lo, len, state)
+      maybe_set(root, lo, len, state)
+      if lenient_init?(root)
+        change_bytes(root, lo, len, state, 'maybe-set-bits') { |old| partial_bits?(old) ? (old + ['initialized']).uniq.sort : old }
+      end
+      return state
+    end
+    weak = dest.length > 1
+    dest.each do |p|
+      a = address(p)
+      next unless a # ended storage or an expired loan, already diagnosed
+      root = a[0]
+      masks = parts.map { |i, m| [a[1] + i - first, m, described_bits(root, a[1] + i - first, m)] }
+      check_marked_store(root, a[1], n, nil)
+      raise BorrowRefused, 'store through an aliased destination into drop-obligated storage' if weak && drops_at(root).values.any? { |d| !d[:object] && d[:root] == root }
+      track_drop_write(root, a[1], n, state, nil, p) unless weak
+      drop_str_windows(root, a[1], n, state)
+      forget_pointer_values(root, a[1], n, state)
+      masks.each do |off, m, d|
+        change_bytes(root, off, 1, state, "bits:#{m}:#{d}:#{weak}") do |old|
+          now = bits_written(old, m, d)
+          weak ? (old + now).uniq.sort : now
+        end
+      end
+    end
+    state
+  end
+
   def form_value(x, state)
     case bh(x)
     when 'const'
@@ -9497,11 +9694,9 @@ class LocalLifetime
         end
         return []
       end
-      if bh(x) == 'bfload' && x.length == 6 && external_only?(value(x[3], state))
-        # A bit-field of external memory: a scalar that no layout is needed for, since nothing of that memory is tracked.
-        access('external', state, true)
-        return []
-      end
+      # A bit-field: of external memory, a scalar that no layout is needed for, since nothing of that memory is tracked;
+      # of a local or an argument, the bits its layout describes (bit_field_load).
+      return bit_field_load(x, state) if bh(x) == 'bfload' && x.length == 6
       raise BorrowRefused, "expression #{bh(x)}"
     end
   end
@@ -9860,11 +10055,7 @@ class LocalLifetime
       # to the source, which stays a live object that its destructor still ends. It is not an ownership move.
     else
       return state if @assume && %w[likely unlikely].include?(bh(x))
-      if bh(x) == 'bfstore' && x.length == 7 && external_only?(value(x[3], state)) # (as bfload)
-        access('external', state, false)
-        value(x[6], state)
-        return state
-      end
+      return bit_field_store(x, state) if bh(x) == 'bfstore' && x.length == 7 # (as bfload)
       raise BorrowRefused, "statement #{bh(x)}"
     end
     state
