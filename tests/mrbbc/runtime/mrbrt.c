@@ -2186,6 +2186,50 @@ static MStr *new_str_storage_big(long n) {
   return s;
 }
 
+/* Smallest inline-buffer capacity that fills one allocator granule: every String with n < STR_TINY_MAX shares one
+ * compile-time size class (k, need, cap all constant) and copies its bytes inline without calling memcpy@plt. */
+#define STR_TINY_CAP (((sizeof(GCHdr) + sizeof(MStr) + 1 + POOL_G - 1) & ~(POOL_G - 1)) - sizeof(GCHdr) - sizeof(MStr))
+#define STR_TINY_MAX (STR_TINY_CAP <= 16 ? STR_TINY_CAP : 16)
+
+static inline __attribute__((always_inline)) void str_copy_tiny(char *d, const char *p, size_t n) {
+  if (__builtin_expect(n == 1, 1)) {
+    d[0] = p[0];
+  } else if (n >= 4) {
+    if (n >= 8) {
+      memcpy(d, p, 8);
+      memcpy(d + n - 8, p + n - 8, 8);
+    } else {
+      memcpy(d, p, 4);
+      memcpy(d + n - 4, p + n - 4, 4);
+    }
+  } else if (n >= 2) {
+    memcpy(d, p, 2);
+    d[n - 1] = p[n - 1];
+  }
+}
+
+static MStr *new_str_other(const char *p, long n) __attribute__((noinline));
+static MStr *new_str_other(const char *p, long n) {
+  MStr *s = new_str_storage(n);
+  if (n > 0) memcpy(s->p, p, (size_t)n);
+  return s;
+}
+
+static inline __attribute__((always_inline)) MStr *new_str_inline(const char *p, long n) {
+  MStr *s;
+  if (__builtin_expect((unsigned long)n >= STR_TINY_MAX, 0)) return new_str_other(p, n);
+  s = gc_alloc_dirty(GC_STR, sizeof(MStr) + STR_TINY_CAP);
+  s->enc = MRBBC_ENC_UTF8;
+  s->sub = 0;
+  s->ascii_len = 0;
+  s->cap = STR_TINY_CAP;
+  s->p = s->inline_buf;
+  s->len = n;
+  str_copy_tiny(s->inline_buf, p, (size_t)n);
+  s->inline_buf[n] = '\0';
+  return s;
+}
+
 /* A String of the n bytes at p, in the object with room for cap in all (the lowering's STR_ROOM bounds it). */
 static MStr *new_str_room(const char *p, long n, long cap) {
   const size_t room = ((sizeof(GCHdr) + sizeof(MStr) + (size_t)(n > cap ? n : cap) + 1 + POOL_G - 1) & ~(POOL_G - 1)) - sizeof(GCHdr) - sizeof(MStr);
@@ -2196,8 +2240,11 @@ static MStr *new_str_room(const char *p, long n, long cap) {
   s->cap = room;
   s->p = s->inline_buf;
   s->len = n;
-  if (n > 0) memcpy(s->p, p, (size_t)n);
-  s->p[n] = '\0';
+  if (n > 0) {
+    if (__builtin_expect((unsigned long)n <= 16, 1)) str_copy_tiny(s->inline_buf, p, (size_t)n);
+    else memcpy(s->inline_buf, p, (size_t)n);
+  }
+  s->inline_buf[n] = '\0';
   return s;
 }
 
@@ -2227,11 +2274,7 @@ const char *mrbbc_str_cstr_inplace(const MV *v) {
 }
 
 RT_SHARED MV new_str_value(const char *p, long n) {
-  MStr *s = new_str_storage(n);
-  MV v;
-  if (n > 0) memcpy(s->p, p, (size_t)n);
-  v = ptr_value(MRBBC_STR, s);
-  return v;
+  return ptr_value(MRBBC_STR, new_str_inline(p, n));
 }
 
 /* A new String of the bytes, tagged enc: the derived Strings (slices, case mappings, splits) take their receiver's tag */
@@ -2675,8 +2718,7 @@ RT_SHARED void range_other_values(MV *dst, const MV *rv) {
 }
 
 void mrbbc_str_new(MV *dst, const char *p, long n) {
-  MV v = new_str_value(p, n);
-  rc_fput(dst, v);
+  rc_fput(dst, ptr_value(MRBBC_STR, new_str_inline(p, n)));
 }
 
 void mrbbc_str_new_room(MV *dst, const char *p, long n, long cap) {
