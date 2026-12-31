@@ -1,9 +1,10 @@
 // Loops over Arrays of Integers without tests (VEC_LOOPS; docs/notes/mrbbc-pathb.md, "Integer loops over Arrays, for the
 // vectorizer"). Included by mrb_lower.cpp, after mrb_lower_plans.hpp.
 //
-// A counted `while i < n` loop whose body only reads and writes Arrays at i (or at i and a constant) and computes with + - * & | ^ on small integers tests, in
-// the lowered code, the kind of each Array, the range of each index, the tag of each item and the overflow of each sum, on
-// every iteration: each is a way out of the loop, and the code generator's vectorizer (tools/pathb-cg/vec.cpp) takes loops
+// A counted `while i < n` loop whose body only reads and writes Arrays at i (or at i and a constant) and computes with
+// + - * & | ^ (and << >> by a constant) on small integers tests, in the lowered code, the kind of each Array, the range
+// of each index, the tag of each item and the overflow of each sum, on every iteration: each is a way out of the loop,
+// and the code generator's vectorizer (tools/pathb-cg/vec.cpp) takes loops
 // with one. vec_loops finds such a loop in the bytecode; emit_vec_loop writes, before its header, code that runs some of
 // its iterations ahead and then falls into the header, which runs the rest as it always did:
 //   - a guard, once: the counter and the bound are small integers, each Array is an Array (of no subclass with its own []
@@ -29,14 +30,18 @@
 bool g_vec_loops = true;
 constexpr long long kVecChunk = 512;    // iterations a chunk
 constexpr long long kVecMin = 8;        // fewer iterations than this are the header's
+constexpr long long kVecShift = 30;     // the most a << or a >> shifts by
 constexpr std::size_t kVecTerms = 8;    // terms of one reduction (kVecChunk * kVecTerms * the term's range < the word's)
 
 struct VecNode {
-  enum Kind { kIn, kConst, kElem, kByte, kLen, kAdd, kSub, kMul, kAnd, kOr, kXor, kCmp, kUnknown } kind = kUnknown;
+  enum Kind { kIn, kConst, kElem, kByte, kLen, kAdd, kSub, kMul, kAnd, kOr, kXor, kShl, kShr, kCmp, kUnknown } kind = kUnknown;
   std::uint32_t reg = 0;  // kIn: the register read; kElem, kLen: the Array's register; kByte: the String's
   long long k = 0;        // kConst; kElem, kByte: the index is the counter plus this
   int a = -1, b = -1;     // an operator's operands
-  bool binary() const { return kind == kAdd || kind == kSub || kind == kMul || kind == kAnd || kind == kOr || kind == kXor; }
+  // (kShl, kShr: b is a constant, 0 .. kVecShift)
+  bool binary() const {
+    return kind == kAdd || kind == kSub || kind == kMul || kind == kAnd || kind == kOr || kind == kXor || kind == kShl || kind == kShr;
+  }
   int op = 0;             // kCmp: the opcode
 };
 
@@ -181,9 +186,13 @@ std::map<std::size_t, VecLoop> vec_loops(Shared &sh, const mrb::Irep &irep, cons
         // Integer's & | ^ where the name is the core's (a closed-world rule, ary_operand_core): the operands are tested
         // to be small integers
         const std::string name = sym_at(irep, x.at(1), in.pc);
-        const VecNode::Kind kd = name == "&" ? VecNode::kAnd : name == "|" ? VecNode::kOr : name == "^" ? VecNode::kXor : VecNode::kUnknown;
+        // (<< and >> by a constant of 0 .. kVecShift: the left operand is tested as theirs are, so it is no Array or String)
+        const VecNode::Kind kd = name == "&" ? VecNode::kAnd : name == "|" ? VecNode::kOr : name == "^" ? VecNode::kXor
+                                 : name == "<<" ? VecNode::kShl : name == ">>" ? VecNode::kShr : VecNode::kUnknown;
         if (kd == VecNode::kUnknown || !ary_operand_core(sh, name)) { ok = false; break; }
         const int p = val(x.at(0)), q = val(x.at(0) + 1);
+        if ((kd == VecNode::kShl || kd == VecNode::kShr) &&
+            (l.nodes[q].kind != VecNode::kConst || l.nodes[q].k < 0 || l.nodes[q].k > kVecShift)) { ok = false; break; }
         cur[x.at(0)] = binary(kd, p, q);
         cur[x.at(0) + 2] = unknown();  // (the call's block register)
       } else if (in.op == mrb::OP_SEND0) {
@@ -363,6 +372,7 @@ std::map<std::size_t, VecLoop> vec_loops(Shared &sh, const mrb::Irep &irep, cons
           if (operand) l.ints.insert(n);
           return true;
         case VecNode::kAdd: case VecNode::kSub: case VecNode::kMul: case VecNode::kAnd: case VecNode::kOr: case VecNode::kXor:
+        case VecNode::kShl: case VecNode::kShr:
           return plain(m.a, true) && plain(m.b, true);
         default: return false;
       }
@@ -382,7 +392,8 @@ std::map<std::size_t, VecLoop> vec_loops(Shared &sh, const mrb::Irep &irep, cons
         const VecNode &m = l.nodes[n];
         own.insert(n);
         const VecNode::Kind family = m.kind == VecNode::kSub ? VecNode::kAdd : m.kind;
-        if (!m.binary() || m.kind == VecNode::kMul || (!red.terms.empty() && family != red.op)) {
+        const bool chain = m.kind != VecNode::kMul && m.kind != VecNode::kShl && m.kind != VecNode::kShr;
+        if (!m.binary() || !chain || (!red.terms.empty() && family != red.op)) {
           ok = false;
         } else if (m.kind != VecNode::kSub && reads_in(m.b, r) && !reads_in(m.a, r)) {  // x + s
           red.terms.emplace_back(false, m.a);
@@ -496,7 +507,9 @@ void emit_vec_loop(Ctx &c, Shared &sh, const VecLoop &l, const std::map<std::uin
     else if (nd.kind == VecNode::kIn && narrow_regs.count(nd.reg) != 0) bound[n] = 4294967296.0L;
     else if (nd.binary()) {
       const long double x = bound[nd.a], y = bound[nd.b];
-      bound[n] = nd.kind == VecNode::kMul ? x * y : nd.kind == VecNode::kAdd || nd.kind == VecNode::kSub ? x + y : 2 * (x > y ? x : y) + 1;
+      bound[n] = nd.kind == VecNode::kMul ? x * y : nd.kind == VecNode::kAdd || nd.kind == VecNode::kSub ? x + y
+                 : nd.kind == VecNode::kShl ? x * static_cast<long double>(1LL << l.nodes[nd.b].k) : nd.kind == VecNode::kShr ? x
+                 : 2 * (x > y ? x : y) + 1;
     }
   }
   auto exact = [&](int n) { return bits == 64 && l.nodes[n].kind != VecNode::kElem && l.nodes[n].kind != VecNode::kCmp && l.nodes[n].kind != VecNode::kUnknown && bound[n] < kExact; };
@@ -686,6 +699,13 @@ void emit_vec_loop(Ctx &c, Shared &sh, const VecLoop &l, const std::map<std::uin
         const std::string e = let(pt, "(offset " + at.at(nd.reg) + " " + (nd.k != 0 ? op("wadd", j, k(nd.k)) : j) + ")");
         const std::string b = let("unsigned_char", "(load unsigned_char " + e + ")");
         r = let(ty, "(iconv " + ty + " " + b + ")");
+      } else if (nd.kind == VecNode::kShl || nd.kind == VecNode::kShr) {
+        // (the low 32 bits of x >> k are those of x's own only where x is below 2^31)
+        const bool wide = narrow && nd.kind == VecNode::kShr && bound[nd.a] >= 2147483648.0L;
+        const std::string x = raw_as(nd.a, narrow && !wide), sty = wide ? wt : ty;
+        const std::string by = "(const " + sty + " " + num(l.nodes[nd.b].k) + ")";
+        r = let(sty, "(" + std::string(nd.kind == VecNode::kShl ? "wshl" : "cshr") + " " + sty + " " + x + " " + by + ")");
+        if (wide) r = cast(r);
       } else {
         const std::string x = raw_as(nd.a, narrow), y = raw_as(nd.b, narrow);
         const char *name = nd.kind == VecNode::kAdd ? "wadd" : nd.kind == VecNode::kSub ? "wsub" : nd.kind == VecNode::kMul ? "wmul" : nd.kind == VecNode::kAnd ? "and"
@@ -719,7 +739,24 @@ void emit_vec_loop(Ctx &c, Shared &sh, const VecLoop &l, const std::map<std::uin
         r = op("wadd", twice, k(1));
       } else {
         // words of small integers: x + y - 1 and x - y + 1; a sum overflows when its sign differs from both operands'
-        const std::string x = value(nd.a), y = value(nd.b);
+        const std::string x = value(nd.a);
+        if (nd.kind == VecNode::kShr) {
+          // floor(v / 2^k): the word shifted, with the tag put back (the bit under it is v's)
+          memo[n] = op("or", op("cshr", x, k(l.nodes[nd.b].k)), k(1));
+          return memo[n];
+        }
+        if (nd.kind == VecNode::kShl) {
+          // 2v << k, which is a small integer's word when shifting it back gives 2v again: the difference d is 0 then,
+          // and d | -d has no sign
+          const std::string by = k(l.nodes[nd.b].k), t = op("wsub", x, k(1)), up = op("wshl", t, by);
+          if (check) {
+            const std::string d = op("xor", op("cshr", up, by), t);
+            set(t_or, op("or", t_or, op("or", d, op("wsub", k(0), d))));
+          }
+          memo[n] = op("wadd", up, k(1));
+          return memo[n];
+        }
+        const std::string y = value(nd.b);
         if (nd.kind == VecNode::kAnd) {
           r = op("and", x, y);
         } else if (nd.kind == VecNode::kOr) {

@@ -3904,10 +3904,21 @@ no small integers at the offsets, indexes past the end and below 0, and stores t
 A stencil `c[i] = a[i - 1] + a[i] * 2 + a[i + 1]` over 4,094 items, 50,000 times: 2.48 s with the loop's own code, 0.20 s
 with the chunks and `-V -Yd`, 0.36 s where the processor has no AVX2.
 
+**Shifts by a constant** (`x >> k` and `x << k`, `k` a literal of 0 to 30; sends, so where the names are the core's,
+as `&` `|` `^` are). The left operand is tested to be a small integer as any operand is, so an Array's or a String's
+`<<` is the loop's own code. A right shift of the word with the tag put back is the floor Ruby gives and needs no
+test; a left shift is tested by shifting back (the difference `d` is 0 when nothing was lost, and `d | -d` joins the
+word of overflow signs), so one that would make a Bignum leaves the chunk to the loop's code. On bytes a left shift
+multiplies the bound, and a right shift in 32 bits is taken only of a value below 2^31 (it is done in the word
+otherwise). `vec_loops_shift.rb` runs these with operands at the edges of what `<< 30` keeps small, with other objects
+in the items and with an Array as the left operand; `vec_loops_own.rb` has an `Integer#>>` of the program's.
+`c[i] = (a[i] + b[i]) >> 1` over 4,096 items, 50,000 times: 1.60 s with the loop's own code (the shift is a call
+there), 0.13 s with the chunks and `-V -Yd`, 0.26 s where the processor has no AVX2.
+
 Not done:
 
-- Float items (a flat buffer of doubles, in place of the word 8 and `fd`), shifts, `%`, comparisons and a condition in
-  the body, `min` and `max`.
+- Float items (a flat buffer of doubles, in place of the word 8 and `fd`), a shift by more than a constant, `%`,
+  comparisons and a condition in the body, `min` and `max`.
 - Bytes and words in one vector (a byte widened to 64 bits), `getbyte` after a `setbyte` of the same String, and the
   other readers of bytes (`unpack1` of a word, `byteslice`).
 - A step other than 1, a loop that counts down, an index that is more than the counter and a constant (`a[n - i]`,
