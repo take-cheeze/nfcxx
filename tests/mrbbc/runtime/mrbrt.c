@@ -9201,11 +9201,18 @@ void mrbbc_alloc(MV *dst, const MV *cls) {
     module_sub_new(dst, cls_of(cls));
     return;
   }
+  if (!world_held() && !cls_of(cls)->is_packed && new_kind_slow(cls, 0) == 0 && new_kind_slow(cls, 1) == 0) {
+    MClass *sc;
+    int set_cls = 0;
+    if (bcls[BC_SET] != NULL) {
+      for (sc = cls_of(cls); sc != NULL; sc = sc->super)
+        if (sc == bcls[BC_SET]) { set_cls = 1; break; }
+    }
+    if (!set_cls) cls_of(cls)->alloc_plain = 1;
+  }
   o = obj_new(cls_of(cls));
   set_obj(dst, MRBBC_OBJ, o);
   if (is_set(dst)) set_new(dst, cls_of(cls)); /* (an allocated Set is an empty one, whose initialize may never run) */
-  else if (!world_held() && !cls_of(cls)->is_packed && new_kind_slow(cls, 0) == 0 && new_kind_slow(cls, 1) == 0)
-    cls_of(cls)->alloc_plain = 1;
 }
 
 /* The word of an object's inline slot that holds no instance variable (an immediate no value has, which the collector and
