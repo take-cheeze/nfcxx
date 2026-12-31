@@ -1015,6 +1015,27 @@ static void string_integer(an_expr_node_ptr e) {
 
 /* ---- modernize-use-std-print: what each argument is, for the fix ---- */
 
+/* The signed and unsigned spellings StrictMode casts between: by the typedef's
+   name where the pair has one, else by the kind of integer. */
+static std::string printed_integer(a_type_ptr written, an_integer_kind k) {
+  for (a_type_ptr t = written; t != NULL && t->kind == tk_typeref; t = t->variant.typeref.type) {
+    const char *n = tidy_name(&t->source_corresp);
+    if (n == NULL) continue;
+    const std::string name = n;
+    if (name == "size_t" || name == "ssize_t") return "ssize_t/size_t";
+    if (name == "ptrdiff_t") return "ptrdiff_t/size_t";
+    if (name.compare(0, 3, "int") == 0 && name.compare(name.size() - 2, 2, "_t") == 0) return name + "/u" + name;
+    if (name.compare(0, 4, "uint") == 0 && name.compare(name.size() - 2, 2, "_t") == 0) return name.substr(1) + "/" + name;
+  }
+  switch (k) {
+    case ik_char: case ik_signed_char: case ik_unsigned_char: return "signed char/unsigned char";
+    case ik_short: case ik_unsigned_short: return "short/unsigned short";
+    case ik_long: case ik_unsigned_long: return "long/unsigned long";
+    case ik_long_long: case ik_unsigned_long_long: return "long long/unsigned long long";
+    default: return "int/unsigned int";
+  }
+}
+
 static std::string printed_argument(an_expr_node_ptr arg) {
   arg = bp::unfold(unwrap(arg));
   while (arg != NULL && implicit_conversion(arg)) arg = bp::unfold(operands(arg));
@@ -1044,7 +1065,10 @@ static std::string printed_argument(an_expr_node_ptr arg) {
       }
       return "x";
     }
-    return k == ik_char && !t->variant.integer.wchar_t_type ? "c" : "i";
+    const std::string what = k == ik_char && !t->variant.integer.wchar_t_type ? "c" : "i";
+    /* `char` is neither signed nor unsigned: StrictMode casts it either way. */
+    const char *sign = k == ik_char ? "c" : int_kind_is_signed[(int)k] ? "s" : "u";
+    return what + ":" + printed_integer(arg->type, k) + ":" + sign;
   }
   if (t->kind == tk_float) return "n";
   if (t->kind == tk_nullptr) return "v";
@@ -1061,14 +1085,41 @@ static std::string printed_argument(an_expr_node_ptr arg) {
   return "p";
 }
 
+/* cppcoreguidelines-pro-bounds-constant-array-index on std::array, whose
+   subscript is a call. */
+static void array_index(an_expr_node_ptr e) {
+  if (!is_call(e)) return;
+  a_routine_ptr f = callee_of(e);
+  if (f == NULL || f->special_kind != sfk_operator || f->variant.opname_kind != onk_subscript) return;
+  a_type_ptr owner = f->source_corresp.is_class_member ? bp::owner_of(f) : NULL;
+  if (owner == NULL || !bp::std_class(owner, "array")) return;
+  const std::vector<an_expr_node_ptr> args = call_args(e);
+  long long v = 0;
+  if (args.empty() || bp::const_int(args.back(), &v)) return;
+  a_source_position pos = e->expr_range.start;
+  tidy_report(&pos, "cppcoreguidelines-pro-bounds-constant-array-index",
+              "do not use array subscript when the index is not an integer constant expression");
+}
+
 static void print_arguments(an_expr_node_ptr e) {
   if (!is_call(e)) return;
   a_routine_ptr f = callee_of(e);
-  if (f == NULL || (plain_name(f) != "printf" && plain_name(f) != "fprintf")) return;
+  if (f == NULL) return;
+  const char *check = NULL;
+  if (plain_name(f) == "printf" || plain_name(f) == "fprintf") {
+    check = "modernize-use-std-print";
+  } else {
+    const std::string qualified = tidy_qualified_name(&f->source_corresp);
+    for (const std::string &p :
+         tidy_option_items("modernize-use-std-format", "StrFormatLikeFunctions", "absl::StrFormat")) {
+      if (qualified == (p.compare(0, 2, "::") == 0 ? p : "::" + p)) check = "modernize-use-std-format";
+    }
+  }
+  if (check == NULL) return;
   std::string hint;
   for (an_expr_node_ptr a : call_args(e)) hint += printed_argument(a) + ";";
   a_source_position pos = e->expr_range.start;
-  tidy_report(&pos, "modernize-use-std-print", "<hint>", hint.c_str());
+  tidy_report(&pos, check, "<hint>", hint.c_str());
 }
 
 /* ---- modernize-avoid-bind: what the call binds, for the fix ---- */
@@ -1826,6 +1877,7 @@ struct Checks : bp::Visitor {
     cloexec(e);
     string_integer(e);
     print_arguments(e);
+    array_index(e);
     bind_arguments(e);
     signal_call(e);
     dangling_call(e);

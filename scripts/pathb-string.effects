@@ -32,6 +32,9 @@
 (call-effects "_ZSt16__throw_bad_castv" (returns void) (may-throw noreturn) (noescape) (closed) (args))
 (call-effects "_ZSt25__throw_bad_function_callv" (returns void) (may-throw noreturn) (noescape) (closed) (args))
 (call-effects "_ZSt28__throw_bad_array_new_lengthv" (returns void) (may-throw noreturn) (noescape) (closed) (args))
+; The same thrower of the C++ runtime (libsupc++), which `new T[n]` calls when n is too large, and <regex>'s, which takes the error code.
+(call-effects "__cxa_throw_bad_array_new_length" (returns void) (may-throw noreturn) (noescape) (closed) (args))
+(call-effects "_ZSt19__throw_regex_errorNSt15regex_constants10error_typeE" (returns void) (may-throw noreturn) (noescape) (closed) (args (value int)))
 ; Eighth batch: more throwers whose object holds no address (a system_error is built from the error number; a bad_optional_access, bad_variant_access
 ; and bad_weak_ptr carry no data). The thrown object is created inside libstdc++, as for the helpers above.
 (call-effects "_ZSt20__throw_system_errori" (returns void) (may-throw noreturn) (noescape) (closed) (args (value int)))

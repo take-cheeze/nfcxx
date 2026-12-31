@@ -20,7 +20,9 @@ module UopGen
         "colorchart" => [["rate/r", "duration/d", "sar", "patch_size", "preset"], ["gbrp"]],
         "zoneplate" => [[*COMMON, "precision", "xo", "yo", "to", "k0", "kx", "ky", "kt", "kxt", "kyt", "kxy", "kx2", "ky2",
                          "kt2", "ku", "kv"], ["yuv444p"]]
-      }.freeze
+      }.merge(
+        "nullsrc" => [COMMON, ["gray", *YUV, *RGB]],
+        "colorspectrum" => [[*COMMON, "type"], ["gbrpf32le"]]).freeze
       # the most pixels of a picture: it is a constant of the C program
       MOST = 1 << 20
 
@@ -243,6 +245,40 @@ module UopGen
         [*yuv.map { |v| (v * 255 + 0.5).to_i }, rgba[3]][0, sub.size]
       end
 
+      # vsrc_testsrc.c's colorspectrum, whose floats are single ones, every operation rounded
+      def colorspectrum(o, w, h)
+        type = { "black" => 0, "0" => 0, "white" => 1, "1" => 1, "all" => 2, "2" => 2 }[o.fetch("type", "black")]
+        raise Error, "type=#{o['type']}" if type.nil?
+        raise Error, "a picture one pixel wide or high" if w < 2 || h < 2
+
+        f = ->(x) { Vision.f32(x) }
+        wm, hm = w - 1.0, h - 1.0
+        hue = (0...w).map do |x|
+          c0 = f.(x / wm)
+          [0.0, 4.0, 2.0].map do |add|
+            m = f.(f.(f.(c0 * 6.0) + add).remainder(6.0))
+            v = f.(f.(f.(m - 3.0).abs) - 1.0).clamp(0.0, 1.0)
+            f.(f.(v * v) * f.(3.0 - f.(2.0 * v)))
+          end
+        end
+        planes = Array.new(3) { Array.new(w * h, 0.0) }
+        h.times do |y|
+          yh = f.(y / hm)
+          c1 = case type
+               when 2 then yh > 0.5 ? f.(2.0 * f.(yh - 0.5)) : f.(1.0 - f.(2.0 * yh))
+               when 1 then f.(1.0 - yh)
+               else yh
+               end
+          c3 = type == 1 ? 1.0 : type == 2 && yh <= 0.5 ? 1.0 : 0.0
+          keep = f.(1.0 - c1)
+          w.times do |x|
+            r, g, b = hue[x].map { |v| f.(f.(c3 * c1) + f.(v * keep)) }
+            planes[0][y * w + x], planes[1][y * w + x], planes[2][y * w + x] = g, b, r
+          end
+        end
+        planes.map { |d| Plane.new(d, h, w) }
+      end
+
       def picture(name, args, fmt, layout)
         o = read(name, args)
         rate(o)
@@ -278,6 +314,9 @@ module UopGen
         end
         planes = (0...sub.size).map { |p| plane.(p) }
         case name
+        when "nullsrc" # memory that was not written: only what writes all of it may follow (graph.rb)
+        when "colorspectrum"
+          planes = colorspectrum(o, w, h)
         when "color"
           planes.zip(fill(comps, sub, T.colour(o.fetch("color", "black")))) { |p, v| p.data.fill(v) }
         when "smptebars", "smptehdbars", "pal75bars", "pal100bars"

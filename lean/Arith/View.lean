@@ -375,7 +375,7 @@ theorem ravel_bounds : ∀ {ds c : List Int}, Valid ds c → 0 ≤ ravel ds c �
 theorem div_rem {p x r : Int} (h : 0 ≤ r) (h' : r < p) : (x * p + r) / p = x ∧ (x * p + r) % p = r := by
   constructor
   · rw [Int.add_comm, Int.add_mul_ediv_right _ _ (by omega), Int.ediv_eq_zero_of_lt h h', Int.zero_add]
-  · rw [Int.add_comm, Int.add_mul_emod_self, Int.emod_eq_of_lt h h']
+  · rw [Int.add_comm, Int.add_mul_emod_self_right, Int.emod_eq_of_lt h h']
 
 theorem unravel_ravel : ∀ {ds c : List Int}, Valid ds c → unravel ds (ravel ds c) = c
   | [], [], _ => rfl
@@ -399,7 +399,7 @@ theorem unravel_valid : ∀ {ds : List Int}, Pos ds → ∀ {k : Int}, 0 ≤ k �
     have ih := unravel_valid hp' hb.2.1 hb.2.2
     refine ⟨⟨hb.1, ih.1⟩, ?_⟩
     simp only [unravel, ravel, ih.2]
-    rw [Int.mul_comm]; exact Int.ediv_add_emod _ _
+    rw [Int.mul_comm]; exact Int.mul_ediv_add_emod _ _
 
 /-! ### Strided views -/
 
@@ -530,7 +530,7 @@ theorem merge_two (d e t : Int) (as : IAxes) (hd : 0 < d) (he : 0 < e) (h : Pos 
       (k % (e * prod (dims as)) / prod (dims as) * t + flat as (k % (e * prod (dims as)) % prod (dims as)))
     generalize hP : prod (dims as) = P at *
     have hk : k = k % (e * P) + P * (e * (k / (e * P))) := by
-      have := Int.emod_add_ediv k (e * P)
+      have := Int.emod_add_mul_ediv k (e * P)
       rw [Int.mul_comm e P, Int.mul_assoc] at this
       rw [Int.mul_comm e P]; exact this.symm
     generalize k / (e * P) = q at *
@@ -627,7 +627,7 @@ theorem reshapeAxes_alike {as bs : Axes} {ds : List Poly} (h : reshapeAxes as ds
 theorem perm_of_subset : ∀ (l p : List Nat), l.Nodup → (∀ j ∈ l, j ∈ p) → p.length = l.length → p.Perm l
   | [], p, _, _, h => by have := List.eq_nil_of_length_eq_zero h; subst this; exact .refl _
   | a :: l, p, hn, hs, h => by
-    have ha := hs a (List.mem_cons_self _ _)
+    have ha := hs a (List.mem_cons_self)
     have hn' := List.nodup_cons.1 hn
     refine (List.perm_cons_erase ha).trans (.cons a (perm_of_subset l _ hn'.2 (fun j hj => ?_) ?_))
     · exact (List.mem_erase_of_ne (fun e => hn'.1 (by rw [← e]; exact hj))).2 (hs j (List.mem_cons_of_mem _ hj))
@@ -635,7 +635,7 @@ theorem perm_of_subset : ∀ (l p : List Nat), l.Nodup → (∀ j ∈ l, j ∈ p
 
 theorem isPerm_perm {p : List Nat} {r : Nat} (h : isPerm p r = true) : p.Perm (List.range r) := by
   simp only [isPerm, Bool.and_eq_true, beq_iff_eq, List.all_eq_true] at h
-  exact perm_of_subset _ _ (List.nodup_range r) (fun j hj => List.mem_of_elem_eq_true (h.2 j hj)) (by simp [h.1])
+  exact perm_of_subset _ _ List.nodup_range (fun j hj => List.mem_of_elem_eq_true (h.2 j hj)) (by simp [h.1])
 
 def lsum : List Int → Int
   | [] => 0
@@ -684,8 +684,8 @@ theorem transpose_ok {as : IAxes} {p : List Nat} (h : isPerm p as.length = true)
     Valid (dims as) ((List.range as.length).map (look p c)) ∧
       dot ((List.range as.length).map (look p c)) as = dot c (p.map (fun j => as.getD j (0, 0))) := by
   have hp := isPerm_perm h
-  have hl := look_spec (fun j => as.getD j (0, 0)) p c (hp.nodup_iff.2 (List.nodup_range _))
-    (by simpa [dims, Function.comp] using hv)
+  have hl := look_spec (fun j => as.getD j (0, 0)) p c (hp.nodup_iff.2 List.nodup_range)
+    (by simpa [dims, Function.comp_def] using hv)
   have has := range_getD (0, 0) as
   constructor
   · have := valid_map (look p c) (fun j => (as.getD j (0, 0)).1) (List.range as.length)
@@ -710,7 +710,7 @@ theorem sliceRange_ok {d first last step s n : Int} (hd : 0 < d) (h : sliceRange
   have key : ∀ len k : Int, 0 < k → 0 < len → 0 < (len + k - 1) / k ∧
       ∀ x, 0 ≤ x → x < (len + k - 1) / k → 0 ≤ x * k ∧ x * k ≤ len - 1 := by
     intro len k hk hl
-    have h1 := Int.ediv_add_emod (len + k - 1) k
+    have h1 := Int.mul_ediv_add_emod (len + k - 1) k
     have h2 := Int.emod_nonneg (len + k - 1) (show k ≠ 0 by omega)
     have h3 := Int.emod_lt_of_pos (len + k - 1) hk
     refine ⟨Int.lt_of_lt_of_le Int.zero_lt_one (Int.le_ediv_of_mul_le hk (by omega)), fun x h0 hx => ⟨Int.mul_nonneg h0 (by omega), ?_⟩⟩
@@ -766,9 +766,9 @@ theorem symRange_ok {d b m : Poly} {first last step s n : Int} (hd : 0 < evalP �
       have e2 : clampTo 0 D (fromEnd D last) = D := by
         unfold clampTo fromEnd; split <;> (try split) <;> (try split) <;> omega
       unfold sliceRange at hr
-      rw [if_pos (by decide), e1, e2] at hr
+      rw [ite_eq_left (by decide), e1, e2] at hr
       unfold rangeUp at hr
-      rw [if_pos hd] at hr
+      rw [ite_eq_left hd] at hr
       simp only [Option.some.injEq, Prod.mk.injEq, Int.ediv_one] at hr
       exact ⟨by rw [← hr.1]; rfl, by omega⟩
     · split at h
@@ -782,9 +782,9 @@ theorem symRange_ok {d b m : Poly} {first last step s n : Int} (hd : 0 < evalP �
         have e2 : clampTo (-1) (D - 1) (fromEnd D last) = -1 := by
           unfold clampTo fromEnd; split <;> (try split) <;> (try split) <;> omega
         unfold sliceRange at hr
-        rw [if_neg (by decide), if_pos (by decide), e1, e2] at hr
+        rw [ite_eq_right (by decide), ite_eq_left (by decide), e1, e2] at hr
         unfold rangeDown at hr
-        rw [if_pos (by omega)] at hr
+        rw [ite_eq_left (by omega)] at hr
         simp only [Option.some.injEq, Prod.mk.injEq, Int.neg_neg, Int.ediv_one] at hr
         omega
       · cases h
@@ -884,7 +884,7 @@ theorem stretchAxes_ok : ∀ {as bs : Axes} {ns : List Poly}, stretchAxes as ns 
         · next h1 =>
           cases h
           refine go [] (fun x _ _ => ?_)
-          rw [if_pos (isOne_eval ρ h1), isOne_eval ρ h1]
+          rw [ite_eq_left (isOne_eval ρ h1), isOne_eval ρ h1]
           exact ⟨by decide, by simp [evalP]⟩
         · cases h
     · cases h
@@ -986,7 +986,7 @@ theorem step_ok {most : Int} {st st' : State} {op : Op Poly} {T T' : Tens} (hi :
             | cons a l ih =>
               intro j h
               cases j with
-              | zero => exact List.mem_cons_self _ _
+              | zero => exact List.mem_cons_self
               | succ j => exact List.mem_cons_of_mem _ (ih j (by simpa using h))
           exact hi.pos _ (this _ _ hj')
         · simp only at hv ⊢
@@ -1199,7 +1199,7 @@ theorem fold_correct {most : Int} {inp out : List Poly} {ops : List (Op Poly)} {
                 have hp := List.forall_mem_cons.1 hp
                 simp [allPos, hp.1, ih hp.2]
             exact this (by rw [← hout]; exact hi.pos)
-          refine ⟨⟨evs ρ out, _⟩, by simp only [run, start]; rw [if_pos ⟨hpos, hprod⟩], hout, fun c hv => ?_⟩
+          refine ⟨⟨evs ρ out, _⟩, by simp only [run, start]; exact ite_eq_left ⟨hpos, hprod⟩, hout, fun c hv => ?_⟩
           have hb := ravel_bounds hv
           rw [ha.2 c hv, dot_contig]
           simp only [start]
@@ -1217,7 +1217,7 @@ theorem fold_correct {most : Int} {inp out : List Poly} {ops : List (Op Poly)} {
                   have := congrArg List.length (dims_contig ρ inp); simpa [dims, evs] using this
                 unfold permuted at ha
                 rw [ev_permute] at ha
-                refine ⟨_, by simp only [run, start, hlen]; rw [if_pos hc.1], ?_, fun c hv => ?_⟩
+                refine ⟨_, by simp only [run, start, hlen]; rw [ite_eq_left hc.1], ?_, fun c hv => ?_⟩
                 · rw [← ha.1, ← dims_contig ρ inp]; simp only [dims_getD]; simp [dims, Function.comp]
                 · have ht := transpose_ok (p := p) (as := ev ρ (contig inp)) (by rw [hal]; exact hc.1)
                     (by rw [ha.1]; exact hv)

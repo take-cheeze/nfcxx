@@ -80,6 +80,8 @@ elab "pathb_proved_prog " entry:ident " as " name:ident : command => do
   liftCoreM <| addAndCompile <| .defnDecl {
     name := declName, levelParams := [], type := ty, value := progExpr fns.toList,
     hints := .abbrev, safety := .safe }
+  -- The equations of the definition (`simp [NAME]`) are made when they are first asked for.
+  liftCoreM <| enableRealizationsForConst declName
 
 /-!
 `pathb_proved_theorem FN in PROG as NAME`: state and prove, for the function `FN` of `PROG` (a list made by
@@ -377,7 +379,8 @@ elab_rules : tactic
         PathBProved.Enc.array_getElem!, PathBProved.Enc.array_getElem?, PathBProved.Enc.array_set!,
         PathBProved.Enc.array_setD,
         PathBProved.Enc.ite_one_zero, PathBProved.Enc.toNat_eq_one, PathBProved.Enc.one_sub_toNat,
-        PathBProved.Enc.toNat_true, PathBProved.Enc.toNat_false, Nat.succ_eq_add_one, $all,*])
+        PathBProved.Enc.toNat_true, PathBProved.Enc.toNat_false, Nat.succ_eq_add_one,
+        -Array.getElem?_toList, $all,*])
     let close ← `(tactic| first | done | rfl | omega | (simp_all; done) | (simp_all <;> omega))
     let budget ← IO.mkRef 600
     Tactic.withMainContext do
@@ -432,6 +435,7 @@ private def ensureFun (progName : Name) (idx : Nat) (src : Src.Fun) : CommandEla
   let funTy := mkConst ``Src.Fun
   liftCoreM <| addDecl <| .defnDecl {
     name := fname, levelParams := [], type := funTy, value := funExpr src, hints := .abbrev, safety := .safe }
+  liftCoreM <| enableRealizationsForConst fname
   let prog := rootIdent progName
   let fid := rootIdent fname
   let il := Syntax.mkNumLit (toString idx)
@@ -607,7 +611,7 @@ private def proveOne (fnName progName thmName : Name) (fns : List (Nat × Src.Fu
       let t ← `($hp.$(mkIdent (Name.mkSimple f)))
       extras := extras.push (← `(Lean.Parser.Tactic.simpLemma| $t:term))
     for f in ["int_add", "int_sub", "int_mul", "int_div", "int_mod", "int_neg", "int_toNat", "int_natAbs", "int_lt",
-        "int_le", "int_eq", "int_pow", "int_repr"] do
+        "int_le", "int_eq", "int_pow", "int_repr", "arr_get"] do
       let t ← `($(mkIdent (``PathBProved.Helpers ++ Name.mkSimple f)) $hp)
       extras := extras.push (← `(Lean.Parser.Tactic.simpLemma| $t:term))
   let fid := rootIdent fconst
@@ -655,7 +659,7 @@ private def proveOne (fnName progName thmName : Name) (fns : List (Nat × Src.Fu
     let isList := d.isAppOfArity ``List 1
     if !isNat && !isList then continue
     let xr := xs[r]!
-    let others := (xs.toList.enum.filter (·.1 != r)).map (·.2) |>.toArray
+    let others := (xs.toList.zipIdx.filter (·.2 != r)).map (·.1) |>.toArray
     let measure ← if isNat then `($xr) else `(List.length $xr)
     let bound ← if depth == 0 then pure measure else `($depthLit + $measure)
     -- The theorem at the smaller argument, as a rule for the other arguments as values of the dump.

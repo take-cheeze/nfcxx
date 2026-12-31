@@ -131,12 +131,19 @@ theorem vjp_mapDims (shp : Nat → Shape) (k : Nat) (st : St) (g : Nat) (op : Op
     | [] => rfl
     | [_] => rfl
     | [m, c] =>
-      simp only [List.map, mapDims_next, accum_mapDims, push_matmul, push_plain, Op.mapDims]
+      simp only [List.map, mapDims_next, accum_mapDims, push_matmul, push_plain f _ (.transpose _) rfl, Op.mapDims]
     | _ :: _ :: _ :: _ => rfl
   | _ =>
     simp only [Op.mapDims, vjp, mapDims_next, accum_mapDims, push_sumTo, push_sumTo0, push_expand, push_expand0,
       push_bmatmul, push_btranspose, push_reshape, push_take, push_put, push_drop, push_pad,
-      push_rmaxsel, push_plain]
+      push_rmaxsel,
+      push_plain f _ (.add _ _) rfl, push_plain f _ (.sub _ _) rfl, push_plain f _ (.mul _ _) rfl, push_plain
+      f _ (.neg _) rfl, push_plain f _ (.ident _) rfl, push_plain f _ (.exp _) rfl, push_plain f _ (.tanh _)
+      rfl, push_plain f _ (.sigmoid _) rfl, push_plain f _ (.relu _) rfl, push_plain f _ (.sign _) rfl,
+      push_plain f _ (.transpose _) rfl, push_plain f _ (.div _ _) rfl, push_plain f _ (.recip _) rfl,
+      push_plain f _ (.sqrt _) rfl, push_plain f _ (.log _) rfl, push_plain f _ (.squeeze _ _) rfl, push_plain
+      f _ (.unsqueeze _ _) rfl, push_plain f _ (.abs _) rfl, push_plain f _ (.erf _ _) rfl, push_plain f _
+      (.softplus _) rfl, push_plain f _ (.scale _ _) rfl, push_plain f _ (.shift _ _) rfl]
 
 theorem stepBack_mapDims (shp : Nat → Shape) (n : Nat) (op : Op) (st : St) :
     stepBack (fun j => (shp j).map f) n (op.mapDims f) (st.mapDims f) = (stepBack shp n op st).mapDims f := by
@@ -201,8 +208,8 @@ theorem prodv_insSorted (ρ : Nat → Nat) (x : Nat) (ys : List Nat) :
   | cons y ys ih =>
     unfold insSorted
     by_cases h : x ≤ y
-    · rw [if_pos h]; rfl
-    · rw [if_neg h]
+    · rw [ite_eq_left h]; rfl
+    · rw [ite_eq_right h]
       show ρ y * prodv ((insSorted x ys).map ρ) = ρ x * (ρ y * prodv (ys.map ρ))
       rw [ih, Nat.mul_left_comm]
 
@@ -230,7 +237,7 @@ def codeVal (B : Nat) (mono : Nat → Mono) (ρ : Nat → Nat) (n : Nat) : Nat :
 theorem codeVal_lit {B : Nat} (mono : Nat → Mono) (ρ : Nat → Nat) {n : Nat} (h : n < B) :
     codeVal B mono ρ n = n := by
   unfold codeVal codeMono
-  rw [if_pos h]
+  rw [ite_eq_left h]
   show n * 1 = n
   exact Nat.mul_one n
 
@@ -270,10 +277,10 @@ theorem moreBy_sound {B : Nat} {mono : Nat → Mono} {sh : Nat → Shift} {ρ : 
     {m n d : Nat} (h : moreBy B mono sh m n d = true) : codeVal B mono ρ m = codeVal B mono ρ n + d := by
   unfold moreBy at h
   by_cases hl : m < B ∧ n < B
-  · rw [if_pos hl] at h
+  · rw [ite_eq_left hl] at h
     rw [codeVal_lit mono ρ hl.1, codeVal_lit mono ρ hl.2]
     exact of_decide_eq_true h
-  · rw [if_neg hl] at h
+  · rw [ite_eq_right hl] at h
     split at h
     · rename_i x y hm hn
       simp only [Bool.and_eq_true, decide_eq_true_eq] at h
@@ -300,20 +307,20 @@ theorem addsUp_sound {B : Nat} {mono : Nat → Mono} {sh : Nat → Shift} {ρ : 
     codeVal B mono ρ m = codeVal B mono ρ b + codeVal B mono ρ n + codeVal B mono ρ e := by
   unfold addsUp at h
   by_cases h1 : b < B ∧ e < B
-  · rw [if_pos h1] at h
+  · rw [ite_eq_left h1] at h
     rw [moreBy_sound hρ h, codeVal_lit mono ρ h1.1, codeVal_lit mono ρ h1.2]
     omega
-  · rw [if_neg h1] at h
+  · rw [ite_eq_right h1] at h
     by_cases h2 : b < B ∧ n < B
-    · rw [if_pos h2] at h
+    · rw [ite_eq_left h2] at h
       rw [moreBy_sound hρ h, codeVal_lit mono ρ h2.1, codeVal_lit mono ρ h2.2]
       omega
-    · rw [if_neg h2] at h
+    · rw [ite_eq_right h2] at h
       by_cases h3 : n < B ∧ e < B
-      · rw [if_pos h3] at h
+      · rw [ite_eq_left h3] at h
         rw [moreBy_sound hρ h, codeVal_lit mono ρ h3.1, codeVal_lit mono ρ h3.2]
         omega
-      · rw [if_neg h3] at h
+      · rw [ite_eq_right h3] at h
         cases h
 
 /--
@@ -374,11 +381,11 @@ theorem sqShape_map (h1 : f 1 = 1) {m : List Bool} {s t : Shape} (h : sqShape m 
       | true =>
         simp only [sqShape] at h
         by_cases hd : d = 1
-        · rw [if_pos hd] at h
+        · rw [ite_eq_left hd] at h
           show (if f d = 1 then sqShape m (ds.map f) else none) = _
-          rw [hd, h1, if_pos rfl]
+          rw [hd, h1, ite_eq_left rfl]
           exact ih h
-        · rw [if_neg hd] at h; cases h
+        · rw [ite_eq_right hd] at h; cases h
       | false =>
         simp only [sqShape] at h
         cases hr : sqShape m ds with

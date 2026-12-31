@@ -10,7 +10,7 @@ trap 'rm -rf "$work"' EXIT
 mkdir -p "$work" || exit 1
 cp "$src/Real.lean" "$work/" && cd "$work" || exit 1
 command -v lean >/dev/null || { echo "SKIP bench: need lean (elan)"; exit 77; }
-LEAN_PATH_LIB="$root/lean/.lake/build/lib"
+LEAN_PATH_LIB="$root/lean/.lake/build/lib/lean"
 # 1. the LCNF dumps (the exporter runs inside a file that imports LeanPathB)
 LEAN_PATH="$LEAN_PATH_LIB" lean Real.lean >/dev/null 2>&1 || { echo "FAIL: exporter run"; exit 1; }  # writes tree/list/acc.lcnf here
 # lower_module needs the lowering tool built once (outside the loop)

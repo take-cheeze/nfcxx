@@ -406,6 +406,9 @@ says "an object of more than 65279 sections" 42 sh -c "ruby '$repo/scripts/nfld.
 says "... with --gc-sections" 42 sh -c "ruby '$repo/scripts/nfld.rb' --gc-sections -u _start -o new many.o && ./new; echo \$?"
 leaves "-r: more than 65279 sections" -r many.o
 
+# an interrupted deflate of CRuby's zlib is made again, also where closing its stream is an error (zlib before 1.3)
+says "an interrupted deflate" "codec retry: ok" ruby "$here/codec_retry.rb"
+
 # debug sections compressed with zstd (when the compiler and assembler make them)
 if command -v zstd > /dev/null; then
   says "the zstd decompressor" "zstd: 119 round trips, 0 bad" ruby "$here/zstd.rb"

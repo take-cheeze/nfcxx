@@ -97,7 +97,7 @@ theorem classes_iff (m : Array Nat) : ∀ as ts, classes m as ts = true →
         · rename_i e
           subst e
           simp only [List.map_cons, ih ts h, List.cons.injEq, and_true]
-          rw [← hx, Array.getElem?_eq_getElem?_toList]
+          rw [← hx, ← Array.getElem?_toList]
         · cases h
       · cases h
 
@@ -112,7 +112,7 @@ theorem fits_sound (table : Array (Nat × List Nat)) (m : Array Nat) (t : Nat) (
       · rename_i e
         subst e
         show m.toList[a]? = _
-        rw [← hx, Array.getElem?_eq_getElem?_toList]
+        rw [← hx, ← Array.getElem?_toList]
       · cases h
     · cases h
   | apply op args =>
@@ -145,7 +145,7 @@ theorem check_sound (table : Array (Nat × List Nat)) : ∀ (g : List (Step × N
         simpa using fits_sound table m _ _ hf
       | succ k =>
         have := ih _ h k s t (by simpa using hk)
-        simpa [Array.push_toList, List.append_assoc] using this
+        simpa [Array.toList_push, List.append_assoc] using this
     · cases h
 
 section
@@ -158,7 +158,7 @@ theorem fetch_some (vs : List V) : ∀ as, (∀ a ∈ as, a < vs.length) → ∃
   | cons a as ih =>
     intro h
     obtain ⟨xs, hxs⟩ := ih (fun b hb => h b (List.mem_cons_of_mem _ hb))
-    have ha : a < vs.length := h a (List.mem_cons_self _ _)
+    have ha : a < vs.length := h a (List.mem_cons_self)
     exact ⟨vs[a] :: xs, by simp only [fetch, hxs, List.getElem?_eq_getElem ha]⟩
 
 /-- `ws` holds the value of every step, computed from the values before it. -/
@@ -238,7 +238,7 @@ theorem run_some (f : Nat → List V → V) (table : Array (Nat × List Nat)) : 
           obtain ⟨xs, hxs⟩ := fetch_some vs args (fun a ha => hl ▸ mem_of_map_eq e a ha)
           exact ⟨f op xs, by simp only [value, hxs]⟩
       obtain ⟨v, hv⟩ := hv
-      obtain ⟨ws, hw⟩ := ih (m.push t) (vs ++ [v]) (by simp [Array.push_toList, hl]) h
+      obtain ⟨ws, hw⟩ := ih (m.push t) (vs ++ [v]) (by simp [Array.toList_push, hl]) h
       exact ⟨ws, by simp only [List.map_cons, run, hv, hw]⟩
     · cases h
 
@@ -304,7 +304,7 @@ theorem same_value (table : Array (Nat × List Nat)) (a b : List (Step × Nat)) 
           obtain ⟨s, t1⟩ := p
           obtain ⟨s', t2⟩ := q
           rw [hai] at hi; rw [hbj] at hj
-          simp only [Option.map_some', Option.some.injEq] at hi hj
+          simp only [Option.map_some, Option.some.injEq] at hi hj
           subst hi; subst hj
           have fa := check_sound table a #[] ha i s _ hai
           have fb := check_sound table b #[] h j s' _ hbj

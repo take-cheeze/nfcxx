@@ -86,8 +86,8 @@ def trunc (n : Int) (d : Nat) : Int := if n < 0 then -(-n / d) else n / d
 theorem trunc_eq (n : Int) (d : Nat) : trunc n d = n.tdiv d := by
   unfold trunc
   split
-  · next h => rw [← Int.tdiv_eq_ediv (show 0 ≤ -n by omega) (Int.ofNat_nonneg d), Int.neg_tdiv, Int.neg_neg]
-  · next h => exact (Int.tdiv_eq_ediv (show 0 ≤ n by omega) (Int.ofNat_nonneg d)).symm
+  · next h => rw [← Int.tdiv_eq_ediv_of_nonneg (show 0 ≤ -n by omega), Int.neg_tdiv, Int.neg_neg]
+  · next h => exact (Int.tdiv_eq_ediv_of_nonneg (show 0 ≤ n by omega)).symm
 
 /-- How a sum of products becomes a pixel. -/
 inductive Post
@@ -170,7 +170,7 @@ theorem getD_all {α : Type} {p : α → Bool} {l : List α} {d : α} (hp : l.al
   rw [List.getD_eq_getElem?_getD]
   cases e : l[n]? with
   | none => exact hd
-  | some v => exact List.all_eq_true.mp hp v (List.getElem?_mem e)
+  | some v => exact List.all_eq_true.mp hp v (List.mem_of_getElem? e)
 
 theorem Img.Is.h_eq {x : Img} {h w : Nat} (hx : x.Is h w) : x.h = h := by rw [hx.eq]; rfl
 theorem Img.Is.w_eq {x : Img} {h w : Nat} (hx : x.Is h w) : x.w = w := by rw [hx.eq]; rfl

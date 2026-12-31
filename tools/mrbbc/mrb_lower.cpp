@@ -43,6 +43,7 @@
 #include <charconv>
 #include <chrono>
 #include <climits>
+#include <cmath>
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
@@ -1136,6 +1137,11 @@ struct Ctx {
   std::string elem_flag, elem_rec;
   int elem_m = -1;
   bool packed_tested = false;  // PACKED_DIRECT: this send's code has tried the packed member's bytes already
+  // ATTR_SITE (lower_send): the send being lowered that may take a reader's slot in place, the label behind its code, and,
+  // while its lookup's branches are written, the site's cell and its SendIC (the reader branches teach the cell)
+  const mrb::Insn *attr_insn = nullptr;
+  std::string attr_done, attr_cell, attr_sendic;
+  bool attr_used = false;
   // IVAR_DIRECT: the bool the body's guard set (ivar_direct_guard), and the class its family is of; empty for no guard
   std::string ivar_ok, ivar_cref;
   std::string ivar_obj;  // the guard's object, or the runtime's poison object (ivar_direct_guard); empty: sites test ivar_ok
@@ -1412,6 +1418,7 @@ bool g_top_direct = true;   // TOP_DIRECT (top_direct_target)
 bool g_enter_inline = true;
 // SEND_IC_INLINE (emit_find_ic): a send site takes its inline cache's hit in place
 bool g_send_ic_inline = true;
+bool g_attr_site = true;  // ATTR_SITE (LowerOptions::no_attr_site)
 // CALL_INLINE (emit_inline_call; bc2cpp's tools/bc2cpp/codegen_call_inline.rb): a direct-bound call of a straight-line
 // callee is lowered as its body, in the caller's frame
 bool g_inline_calls = true;
@@ -5567,7 +5574,31 @@ std::vector<std::string> struct_names(const mrb::Irep &irep, const std::vector<m
   if ((in.op != mrb::OP_SEND && in.op != mrb::OP_SENDB) || sym_at(irep, in.args[1], in.pc) != "new") return {};
   const unsigned n = in.args[2] & 0x0f;
   const unsigned kws = in.args[2] >> 4;
-  if (kws > 1 || n == 0 || n == 15) return {};
+  if (kws > 1 || n == 0) return {};
+  if (n == 15) {
+    // more than fourteen arguments: the literal names are an Array made right before the call (ARRAY R[a+1] count, after
+    // the LOADSYMs of R[a+1]..R[a+count]); no block, no keywords, no String name first
+    if (kws != 0 || in.op != mrb::OP_SEND || i == 0) return {};
+    std::size_t j = i;
+    if (ext_prefix(insns[j - 1]) && --j == 0) return {};
+    const mrb::Insn &ary = insns[--j];
+    if (ary.op != mrb::OP_ARRAY || ary.args.at(0) != in.args[0] + 1 || ary.args.at(1) == 0) return {};
+    const unsigned count = ary.args.at(1);
+    std::vector<std::string> names(count);
+    for (unsigned k = count; k > 0; --k) {
+      if (j > 0 && ext_prefix(insns[j - 1])) --j;
+      if (j == 0) return {};
+      const mrb::Insn &ld = insns[--j];
+      if (ld.op != mrb::OP_LOADSYM || ld.args[0] != in.args[0] + k) return {};
+      names[k - 1] = sym_at(irep, ld.args[1], ld.pc);
+      if (!plain_symbol(names[k - 1])) return {};
+    }
+    if (j > 0 && ext_prefix(insns[j - 1])) --j;
+    if (j == 0) return {};
+    const mrb::Insn &recv = insns[--j];
+    if (recv.args.empty() || recv.args[0] != in.args[0] || !struct_factory(irep, recv)) return {};
+    return names;
+  }
   std::vector<std::string> names(n);
   std::size_t j = i;
   // with a literal block (SENDB): the BLOCK into the block register is right before the call
@@ -7170,6 +7201,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_ver_loops = options.ver_loops;
   g_vec_loops = options.vec_loops;
   g_ver_regions = options.ver_regions;
+  g_ver_kernel = options.ver_kernel;
   g_shared_dispatch = options.shared_dispatch;
   g_direct_static_sends = options.direct_static_sends;
   g_call_facts = options.call_facts;
@@ -7202,6 +7234,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_top_direct = !options.no_top_direct;
   g_enter_inline = !options.no_enter_inline;
   g_send_ic_inline = !options.no_send_ic_inline;
+  g_attr_site = !options.no_attr_site;
   g_inline_calls = !options.no_inline_calls;
   g_jump_thread = options.jump_thread;
   g_cmp_direct = options.cmp_direct && !g_compact;
@@ -8495,6 +8528,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_ver_loops = options.ver_loops;
   g_vec_loops = options.vec_loops;
   g_ver_regions = options.ver_regions;
+  g_ver_kernel = options.ver_kernel;
   g_shared_dispatch = options.shared_dispatch;
   g_direct_static_sends = options.direct_static_sends;
   g_call_facts = options.call_facts;
@@ -8527,6 +8561,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_top_direct = !options.no_top_direct;
   g_enter_inline = !options.no_enter_inline;
   g_send_ic_inline = !options.no_send_ic_inline;
+  g_attr_site = !options.no_attr_site;
   g_inline_calls = !options.no_inline_calls;
   g_jump_thread = options.jump_thread;
   g_cmp_direct = options.cmp_direct && !g_compact;

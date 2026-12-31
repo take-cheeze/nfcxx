@@ -112,6 +112,7 @@ void mrbbc_int_new(MV *dst, long long i);
 void mrbbc_flt_new(MV *dst, long long bits);
 void mrbbc_flt_lit(MV *dst, MV *cell, long long bits);
 void mrbbc_flt_box(MV *dst, double d);
+void mrbbc_flt_send0(MV *dst, double d, int m);
 /* the bits (IEEE 754 binary64) of a Float: the inverse of mrbbc_flt_new */
 long long mrbbc_flt_bits(const MV *v);
 /* the live and ever-allocated object counts of each mrb_vtype (13 entries, mruby's order), from the collector */
@@ -627,6 +628,7 @@ int mrbbc_find_ic(int finder, const MV *recv, const char *name, long argc, long 
 /* mrbbc_find_ic(1, ...) of an explicit receiver's call made in a method or block whose self is self: a protected method is
  * found when self is a kind of the method's owner (CRuby's rule, and mruby 4.1's), and is a NoMethodError otherwise. */
 int mrbbc_find_ic_self(const MV *self, const MV *recv, const char *name, long argc, long kw, void *ic);
+void mrbbc_attr_site_learn(void *site, void *ic, const MV *recv, const char *ivar, int id);
 
 /* mrbgem layers (tools/mrbbc/mrb_gems.hpp): a send site of a name a gem the build leaves out defines (NoMethodError for a
  * receiver that finds it only there; tokens lists those receivers, " C D. "); and, once at the start of the program, the

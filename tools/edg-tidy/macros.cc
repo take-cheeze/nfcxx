@@ -37,7 +37,9 @@ struct IgnoresMacros {
 const IgnoresMacros kChecks[] = {
     {"bugprone-chained-comparison", false, false},
     {"bugprone-lambda-function-name", false, false},
+    {"bugprone-narrowing-conversions", true, false},
     {"cert-dcl16-c", true, true},
+    {"cppcoreguidelines-narrowing-conversions", true, false},
     {"cppcoreguidelines-avoid-non-const-global-variables", false, false},
     {"cppcoreguidelines-use-enum-class", false, false},
     {"modernize-make-shared", true, false, false},

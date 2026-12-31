@@ -1670,6 +1670,24 @@ sound.
   `load`, `autoload`, `new`, `include`, `extend`, `prepend`, the `attr` family and `instance_variable_get`. The error is a
   NotImplementedError that names `--no-send-guard`.
 
+`LITERAL_SEND`: a send of the family with a literal name (`send(:load_frame, x)`, `o.public_send(:m)`) is the call of that
+name, and is lowered as one (`call_shape`, `lower_send_family`). It used to turn the facts off as a rebinding of methods
+(`type_class_prepare`) although a computed send did not. Now it is no rebinding site when a computed send is none and
+the name is neither a rebinder's (`send(:define_method, ...)`, `send(:extend, M)`: still off) nor one of the guard's
+names (`send(:new)`, `send(:instance_variable_set, ...)`, a nested `send(:send, n)`: still off, as there is no runtime
+check on a literal). What makes it sound is what makes a computed send sound, which may select the same name with any
+receiver and arguments: in the fixpoint the site is a `send_sites` entry of the one name, so the methods of that name the
+receiver may have take anything (also a private one, which a plain call could not reach) and the result has no kind. The
+site's register facts are dropped for its lowering, since the operands move down a register over the name. `__method__`
+given to `enum_for` or `to_enum` is read as the literal the lowering makes of it (the method's name, or nil).
+`run.sh`'s `type_flow_send` table has the rows (`literal`, `literal_public`, `literal_block`, `literal_guarded`,
+`literal_rebinder`, `literal_nested`, `method_name`); `type_flow_literal_send.rb` runs one.
+
+`Struct.new` of more than fourteen literal members passes the names in an Array (`ARRAY`, then a send of n = 15):
+`struct_names` reads that form too, so the class has static readers and writers and no run-time accessor
+(`struct_wide.rb`; an Array the program computes is still the run-time kind). DOOM Ruby's `Drawseg` has nineteen, and
+with it the program had "methods defined at run time".
+
 The check runs where the runtime looks a computed name up (`mrbbc_find_dyn`, also for a name with an id past the symbol
 table, and `mrbbc_send_splat`'s lookup), after the lookup and before the answer is kept: a refused name is never in
 DYN_SEND_CACHE, DYN_SEND_CELL or SPLAT_KEPT's answers, so a kept hit needs no check and costs what it did. A send whose
@@ -1870,7 +1888,10 @@ runtime, and both nfcast-rb tiers need nothing. Only `spec_call` calls an entry,
 `spec_farg_call`, which works as follows:
 
 - The branch passes, as the entry's block, a raw slot of the caller's frame (`farg<pc>_<m>`, which the collector does
-  not scan).
+  not scan). A call lowered into a protected region's function (the body, a clause or the ensure of a `begin`; seen for a
+  `begin` inside a block) has the slot in that function, which declares it next to its `felog`: the entry is the slot's
+  only reader, so it need not outlive the call. The region function used to leave it out, and the emitter refused the
+  IR ("slot farg... not declared"); `spec_float_args_rescue.rb` covers it.
 - Word 0 of the slot is nil's word. The entry copies it into its block register, as it would for a blockless call.
 - The double of each parameter the entry takes goes at `8 * position`.
 - An argument the caller holds unboxed gives its double, and its place in the argument vector is set to 0.
@@ -3522,6 +3543,22 @@ Not done: a Float returned through a block (for a method with a catch table, see
 instance variable to a local (that would need the variable's box to be made later, or its identity to be its bits), a
 free list of dead boxes, and the layouts whose value word is not a pointer (layout 4 on a 64-bit host, layout 8 on a 32-bit one), where
 the lowered code does not read Floats.
+
+#### Float conversions of an operator's result (FLT_CONV)
+
+`(a * b).to_i` and `(a + b).truncate` are readers of the operator's unboxed result, as a Float operator is
+(`unboxed_reader`, `fconv_code`): when the pair's flag is set the send is `mrbbc_flt_send0(dst, d, code)`, which stores
+the Integer of a value an Integer word holds (|d| < 4e18) with no box and no lookup, and boxes anything else for
+`mrbbc_send0` (a Bignum, NaN's and the infinities' FloatDomainError). When the flag is not set the register holds a
+value and the send is lowered as before. The rule holds only in a program that defines no method of the name anywhere
+(a `def to_i` on Float or on any class makes the send a lookup of the boxed value; `flt_conv_redef.rb`), which is when
+the send is the builtin's for every receiver; module mode and `--no-flt-inline` turn it off. DOOM Ruby's floor loop has
+two of them a pixel: 114.4M to 102.0M instructions a frame (`mrbbc_send0` 7.6M and `mrbbc_flt_box` 5.7M become
+`mrbbc_flt_send0` 3.3M, and the collector's sweep of the boxes goes).
+
+In the 8-byte word layout the in-range case is in the lowered code: two compares with the bounds (a NaN fails both),
+`cf2i` and the Integer's tag, with the call for the rest. `cf2i` traps out of range, which the compares exclude; the C
+emitter has the op for a long (`mrbbc_c_cf2i_l`, `abort()` out of range). 95.2M to 94.6M instructions a frame.
 
 #### Float items of Arrays
 
@@ -6059,6 +6096,22 @@ and integer fast paths:
   run-time accessor or a `define_method` body, no keyword parameters; their pending values are read only by those
   bodies, whose own lookups set them). The hit is the flag, the epoch unchanged and the same receiver word; it clears
   the alias owner. Blocks' self sends (finder 0) take it too. `--no-send-ic-inline` calls `mrbbc_find_ic` at every site.
+- ATTR_SITE: a send of no argument to an explicit receiver, of a name the program has a reader for (`attr_reader`'s or
+  a `Struct.new` member's; with a Struct whose member names are known at run time, any name), has a cell of its own
+  (the runtime's `AttrSite`) beside its SendIC. When the lookup answers a public reader for a plain object (no singleton
+  methods, no extended module, no variable outside its slots: the object's `iv` is NULL), the branch of that reader
+  teaches the cell (`mrbbc_attr_site_learn`): the class, the method epoch and the variable's slot. The site then tests
+  that the receiver is an object of that class, that the epoch is the cell's, that `iv` is NULL and that the object has
+  that many slots, and takes the slot's word as the value; an unset variable takes the lookup, and an unboxed Float is
+  given to a Float operator's site or takes the lookup. Nothing of the closed world is assumed: a method defined,
+  removed, made private or included bumps the method epoch (a collection too, which may free the class), and a
+  singleton method or an `extend` gives the object an `iv`. A Struct member read went from about 170 instructions to
+  about 20 (DOOM Ruby's frame: 146.9M to 114.4M instructions). `attr_site.rb` reads one site through each of those
+  changes. `--no-attr-site` turns it off. It needs the 8-byte word layout, RT_DIRECT and inline caches.
+  A site whose receivers are refused for their shape (an object with rarer parts, a variable with no slot) 64 times
+  since its last success rests: the cell's fifth word jumps, the lowered code counts it down a lookup and makes no
+  call, and the site tries again after 1024 lookups (`attr_site_rest.rb`; optcarrot's `CPU#run` has such a site, which
+  cost 45 instructions a call).
 - ENTER_INLINE: in the word layouts a method with only required parameters (and a frame of at most 64 values) binds its
   common call in its prologue (`root_frame`): the count and keyword flag tested, self and the arguments copied, and
   every other register made nil with one store of nil's word (4, not the zero word, which is false:
@@ -6183,6 +6236,49 @@ The block-taking builtins rpg-maker-clone's engine uses (CRuby's semantics):
   (CRuby's, as the pinned mruby has no `chomp:` and keeps every newline of a paragraph), `rterr/each_line_sep_type.rb`,
   `tests/bc2cpp/mrbbc_uv.rb`.
 
+### An unboxed body for a loop with indexing (VER_KERNEL)
+
+"Loops versioned on their operands' types" does not take a loop with a `GETIDX`, a `SETIDX` or a send, so the pixel
+loops of a renderer (`dst[off + x] = cmap[src[(py - ray * xs[x]).to_i & 63]]`) ran the generic code: each operation
+tested its operands' kinds, each Float local was read through its box. `ver_kernel_plan` (`mrb_lower_plans.hpp`) takes
+such a loop (up to 96 instructions) when every instruction is one of: the versioned loop's opcodes, `GETIDX`, `SETIDX`,
+`to_i` and `truncate` (FLT_CONV's condition: the program defines no method of the name), `& | ^ >> %` (`inline_binary`'s
+condition: the name is not the program's, a native's or a top-level method, and not in module mode), and a `GETCONST`
+that `--closed-consts` resolves to a small Integer's immediate. The layout must be the plain one (value 8, pointer 8,
+no reference counts, not compact, `flt_inline` on, `[]` and `[]=` of an Array not the program's: `ary_index_plain`).
+
+The plan gives each register that is live into the loop a guess (an Array, a small Integer, a Float; a register that
+meets a Float in an operator or is truncated is guessed a Float), runs the type facts over a copy of the loop with those
+as seeds and with a guess for each read's result (`VerFacts::results`), and repeats until the guesses hold around the
+back edge. The guard at the loop's entry tests every guess once (an Array: its kind byte; a Float: a boxed Float or
+the function's unboxed local; a register that is no input: that no unboxed local's flag is set). The body
+(`emit_ver_kernel`) is emitted by its own emitter with one IR variable per register and form (an untagged Integer, a
+double, a word, an Array's pointer), so nothing is boxed and no kind is tested again except where the body cannot know:
+
+- an Array read tests the index against the length (a negative index is added to the length first), then the item: an
+  Integer guess needs the tag bit, a Float guess the item word 8 with the double in the Floats' buffer, or a boxed Float;
+- an Array write tests the frozen bit and the index, and a Float is stored only into an Array that keeps its Floats in
+  the buffer;
+- `+ - *` test for leaving the small range (the factors of a `*` must fit 32 bits), `/` and `%` a zero or −1 divisor,
+  `to_i` that the Float is inside ±4e18 (so not an infinity and not a NaN).
+
+Whatever fails leaves **before** the instruction: the live registers are written back (Integers tagged, Floats to their
+unboxed local or boxed) and control goes to the same instruction of the loop's generic copy, whose facts at that
+landing are the original loop's restricted to the live registers. So the generic code raises the errors, makes the
+Bignums, calls a subclass's `[]`, grows the Array on a write past its end; the body never does. Nothing in the body
+calls, allocates or runs program code, so an Array's length and buffer are read again at each access and no other
+state can change under it. `--no-ver-kernel` (`BC2CPP_MRBBC_NO_VER_KERNEL=1` through bc2cpp) turns it off.
+
+`ver_kernel.rb` runs the static path and gives the guard and the middle of the body what they do not expect: Integers
+for Floats and Floats for Integers, a Float bound, items that are `nil`, a Bignum, a String, `false`; indices past the
+end (read and write), negative ones; Floats outside the Integer range, infinities and NaN; a frozen Array, a subclass
+with its own `[]`, another class with `[]` and `[]=`, a Hash, a String, `nil`; the same Array read and written; overflow
+of the counter and of a product; `break` and `next`; a Float local unboxed before the loop and used after it; a loop in
+a block. `ver_kernel_redef.rb` redefines `Integer#&`, `Integer#%` and `Float#to_i`: the loop gets no body.
+
+Not done: a loop with a send that stays a call, an instance variable or an upvalue; hoisting the tests that do not
+change (an Array's length when the loop does not write it, the bounds of `to_i`, which `cf2i` tests once more).
+
 ### DOOM Ruby's render benchmark
 
 `tests/bc2cpp/run_doom.sh` builds [DOOM Ruby](https://github.com/khasinski/doom)'s headless benchmark (`bin/doom --bench`:
@@ -6195,32 +6291,58 @@ prelude and without a `seek` of its own was refused), and `MRBBC_LOWER_UNKNOWN_S
 methods of objects the benchmark never gives it. The closed world prelude is left out: its rebinding turns the static
 rules off (190M instructions a frame with it, 170M without).
 
-Measured 2026-12-30 (a 4-core container with other suites running; three interleaved runs of 3000 frames from the
-start of the process, the same bundle on every runtime; medians):
+Measured 2026-12-31 (a 4-core container, nothing else running; three interleaved runs of 3000 frames from the start of
+the process, the same bundle on every runtime; medians):
 
 | runtime | frames/s, all 3000 | second half |
 | --- | --- | --- |
-| mrbbc (pathb-cg) | 68.5 | 73.4 |
-| Ruby 4.1 `--yjit` | 79.8 | 80.1 |
-| Ruby 4.1 `--zjit` | 75.9 | 67.6 |
-| Ruby 4.1 interpreter | 31.6 | 31.5 |
-| TruffleRuby 40.1.1 (native) | 148.3 | 223.3 |
+| mrbbc (pathb-cg) | 144.0 | 146.6 |
+| Ruby 4.1 `--yjit` | 89.2 | 88.5 |
+| Ruby 4.1 `--zjit` | 89.6 | 89.8 |
+| Ruby 4.1 interpreter | 39.3 | 38.9 |
+| TruffleRuby 40.1.1 (native) | 160.6 | 259.3 |
+| monoruby 0.3.0 | 283.3 | 293.3 |
 
-TruffleRuby's picture differs from the others' in 38 of 76,800 pixels (the others agree to the byte), so its checksum is
-its own. The native program takes 150M instructions a frame in the steady state (callgrind, a 60-frame run less a
-20-frame one), 65M of them lowered code and 85M the runtime's:
+(The day before, with other suites running: mrbbc 68.5, YJIT 79.8. With VER_KERNEL, later the same day on a busier
+machine, three interleaved runs of the build before it and the build with it: 117.4 and 134.8 frames a second over the
+3000 frames, 118.1 and 143.0 in the second half; the same runs gave YJIT 74.9, ZJIT 82.5, TruffleRuby 131.2 and 238.5
+in the second half, monoruby 238.4.) TruffleRuby's picture differs from the others' in
+38 of 76,800 pixels (the others agree to the byte), so its checksum is its own. Instructions a frame in the steady state
+(callgrind, a 60-frame run less a 20-frame one), by change:
 
-- The engine's records are `Struct.new(...)` classes, whose readers are run-time accessors: 296,000 lookups a frame
-  (`mrbbc_find_ic_self`, `find_ic_from`, `ic_hit`, `mrbbc_dyn_attr_call`, `mrbbc_getiv_ic`), about 170 instructions for
-  one `seg.v1`, some 35M a frame. A Struct of literal member names made in a class body or bound to a constant could
-  have static readers and slots.
-- `draw_span`, the floor and ceiling loop, is 25M: about 300 instructions a pixel, with two `Float#to_i` calls
-  (`mrbbc_send0`, 42 each after its short way; the full conversion was 160) whose receivers are boxed for the call
-  (`mrbbc_flt_box`, 104,000 a frame). An inline `to_i` of an unboxed Float would drop both.
-- Type flow is off: the renderer's four `@sprites.send(:load_sprite_frame, ...)` count as a rebinding of methods (a
-  literal `send` is not read as the call it is there), and behind that "methods defined at run time" (the Structs'
-  accessors).
+| change | total | lowered | runtime |
+| --- | --- | --- | --- |
+| before | 146.9M | 62.3M | 84.6M |
+| ATTR_SITE (a Struct's reader is a slot read at the site) | 114.4M | 60.7M | 53.7M |
+| FLT_CONV (`to_i` of an unboxed Float) | 102.0M | 60.3M | 41.7M |
+| LITERAL_SEND, wide Structs static, `__method__`: type flow on | 101.1M | 59.0M | 42.1M |
+| short ways for `[a, b].min`, `clamp`, a Range's `each` | 95.2M | 59.0M | 36.2M |
+| FLT_CONV in the lowered code | 94.6M | 61.6M | 33.0M |
+| VER_KERNEL (`draw_span`'s loop: 24.0M to 10.3M) | 80.9M | 47.9M | 33.0M |
+| VER_KERNEL with closed constants in the body (`draw_wall_column_ex`: 7.4M to 3.9M) | 77.5M | 44.5M | 33.0M |
 
+What is left, by size:
+
+- `draw_span` is 10.3M and `draw_wall_column_ex` 3.9M after VER_KERNEL: about 190 instructions a pixel of the span
+  loop. Its Float tables (`xs[x]`) are Arrays of boxed Floats, so each read tests the item's kind and loads through the
+  box; each Array's length is read again at each access; `to_i` tests its range twice (the body's test and `cf2i`'s) with
+  the bounds made again each time; and pathb-cg spills several of the body's values. monoruby and TruffleRuby compile
+  such a loop from the types they saw, with the invariant tests hoisted.
+- The blocks of the seg and column loops (`mrb_b93` 5.1M, `mrb_b77` 3.8M, `mrb_b80` 3.6M, `mrb_b87` 2.8M, `mrb_b95`
+  2.3M) and `draw_two_sided_seg_column` 3.3M: Struct readers through ATTR_SITE's cell (a class and an epoch test each) and `mrbbc_getiv_ic` where the object's class is not known.
+- The runtime's iteration (`mrbbc_it_next` 2.8M, `mrbbc_yield` 2.7M for `reverse_each`, `mrbbc_user_yield` 1.3M), the
+  collector (`sweep` 1.1M, `mark` 1.1M) and `mrbbc_flt_box` 1.0M (Floats passed to a block or stored in an Array).
+
+`MRBBC_LOWER_UNKNOWN_SENDS=1` is needed for 27 sends of 23 names that no class of the bundle defines
+(`platform_start`, `door_open`, `wall_depth`, `momx`, `projectiles`, `puffs`, `explosions`, `render_at`, `death_sprite`,
+`floor_clip`, ...): they are calls on the game objects (monsters, combat, doors) whose files the render benchmark does
+not load. There is nothing to bind: no method of the name exists in the program.
+
+
+A return kind is not taken from the one method of a name when a builtin row answers the name too (`send_row_name` in
+`plain_ret_name`): `Own.from_bytes` returning an Array made `Loud.from_bytes(bytes).name` an Array's `name` for a
+`Struct.packed` class (`ret_fact_builtin.rb`; `packed_struct_mixed.rb` met it once its literal `public_send` stopped
+turning the facts off).
 
 ### Complex
 

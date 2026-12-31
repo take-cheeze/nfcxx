@@ -275,6 +275,19 @@ const SendRow *send_row(const std::string &name, unsigned n, bool has_blk) {
   return nullptr;
 }
 
+// Whether a row has the name, of any count of arguments and with or without a block: a send of it that finds no method of
+// the program's may be the row's builtin (a class's from_bytes beside a `def self.from_bytes` of another class).
+bool send_row_name(const std::string &name) {
+  for (const SendRow &r : kSendRows) {
+    for (const char *p = r.names; *p != '\0'; p += std::strspn(p, " ")) {
+      const std::size_t len = std::strcspn(p, " ");
+      if (name.size() == len && name.compare(0, len, p, len) == 0) return true;
+      p += len;
+    }
+  }
+  return false;
+}
+
 // The Hash of the k keyword pairs at R[first] and after (a key and its value each), built in the frame slot NAME: its address.
 std::string emit_kw_hash(Ctx &c, const std::string &name, unsigned first, unsigned k) {
   const std::string h = "$\"" + name + "\"";
@@ -621,8 +634,108 @@ bool exact_core_send(const Shared &sh, const std::string &name, unsigned n, unsi
   return core_program_free(sh, name, native && !native_free, true, site == 1 ? "Array" : site == 2 ? "Hash" : nullptr, native_free,
                            has_blk);
 }
+// ATTR_SITE: whether a send may take a reader's slot in place: no argument, an explicit receiver, and a name the program
+// has a reader for (attr_reader's or a Struct member's; with a Struct of member names known at run time, any name). The
+// test is the cell's alone (the runtime's AttrSite): no rule of the closed world is used, so module mode has it too.
+bool attr_site_name(const Shared &sh, const std::string &name) {
+  if (sh.dyn_reader >= 0) return true;
+  for (const auto &acc : sh.accessors) {
+    if (!acc.second.second && acc.second.first.compare(1, std::string::npos, name) == 0) return true;
+  }
+  return false;
+}
+bool attr_site_wanted(const Shared &sh, const std::string &name, unsigned n, unsigned k, bool has_blk, SendMode mode) {
+  return g_attr_site && g_rt_direct && g_value_bytes == 8 && g_pointer_bytes == 8 && !g_compact && !g_no_ic && !g_rc_counts &&
+         !g_no_sym_names && !g_strip_symtab && n == 0 && k == 0 && !has_blk && mode == SendMode::kDirect && attr_site_name(sh, name);
+}
+std::string attr_site_cell(Shared &sh) {
+  const std::string item = "mrbbc_attrsite" + std::to_string(sh.ivar_ics++);
+  sh.data << "(global \"" << item << "\" (array 40 char) 40 8 (static)" << cache_cell_tls() << " (init (zero 0 40)))\n";
+  return "@\"" + item + "\"";
+}
+// ATTR_SITE's read: the receiver is an object of the cell's class, in the cell's method epoch, with none of an object's rarer
+// parts (singleton methods, extended modules, variables outside its slots) and as many slots as the cell needs: the word of
+// the cell's slot is the reader's value, and the code jumps to done. An unset variable goes on to the lookup, and so does
+// an unboxed Float, unless the reader is a Float operator's (give), which is given the double (emit_getiv's give).
+void emit_attr_site(Ctx &c, const std::string &cell, const std::string &recv, const std::string &done, bool give) {
+  const std::string P = "(ptr unsigned_char)";
+  int depth = 0;
+  auto let = [&](const std::string &type, const std::string &expr) {
+    const std::string t = c.fresh();
+    c.line("(let " + t + " " + type + " " + expr + ")");
+    return t;
+  };
+  auto when = [&](const std::string &cond) {
+    c.line("(if " + cond + " (then");
+    ++depth;
+  };
+  auto cell_word = [&](long off) { return let("long", "(load long " + let("(ptr long)", "(offset " + cell + " " + num(off) + ")") + ")"); };
+  const std::string w = load_word(c, recv);
+  const std::string low = let("long", "(and long " + w + " (const long 7))");
+  when(let("bool", "(eq long " + low + " (const long 0))"));
+  when(let("bool", "(lt.u long (const long 8) " + w + ")"));
+  const std::string p = let(P, "(i2p " + P + " " + w + ")");
+  const std::string kind = let("unsigned_char", "(load unsigned_char " + let(P, "(offset " + p + " -" + num(kKindBeforeObject) + ")") + ")");
+  when(let("bool", "(eq unsigned_char " + kind + " (const unsigned_char " + num(kGcObj) + "))"));
+  const std::string cls = let("long", "(load long " + let("(ptr long)", "(offset " + p + " 0)") + ")");
+  when(let("bool", "(eq long " + cls + " " + cell_word(0) + ")"));
+  const std::string cur = let("long", "(load long @\"mrbbc_rt_meth_epoch\")");
+  when(let("bool", "(eq long " + cur + " " + cell_word(8) + ")"));
+  const std::string iv = let("long", "(load long " + let("(ptr long)", "(offset " + p + " " + num(kObjIv) + ")") + ")");
+  when(let("bool", "(eq long " + iv + " (const long 0))"));
+  const std::string ns = let("unsigned_char", "(load unsigned_char " + let(P, "(offset " + p + " " + num(kObjNslot) + ")") + ")");
+  const std::string nsl = let("long", "(iconv long " + ns + ")");
+  const std::string few = let("bool", "(lt.u long " + nsl + " " + cell_word(24) + ")");
+  c.line("(if " + few + " (then) (else");
+  ++depth;
+  const std::string at = let("long", "(wadd long " + w + " " + cell_word(16) + ")");
+  const std::string vp = let("(ptr long)", "(i2p (ptr long) " + at + ")");
+  const std::string v = let("long", "(load long " + vp + ")");
+  std::string un;
+  if (give) {
+    const std::string isf = let("bool", "(eq long " + v + " (const long 8))");
+    const std::string fat = let("long", "(wadd long " + at + " (const long 8))");
+    c.line("(if " + isf + " (then");
+    const std::string fd = let("double", "(load double " + let("(ptr double)", "(i2p (ptr double) " + fat + ")") + ")");
+    c.line(fret_give_ir(fd) + " (goto " + done + ")))");
+    un = let("bool", "(eq long " + v + " (const long 12))");
+  } else {
+    // (the words 8, an unboxed Float, and 12, unset, are one test: getiv_direct_open's)
+    const std::string v8 = let("long", "(wsub long " + v + " (const long 8))");
+    const std::string v4 = let("long", "(and long " + v8 + " (const long -5))");
+    un = let("bool", "(eq long " + v4 + " (const long 0))");
+  }
+  c.line("(if " + un + " (then) (else");
+  ++depth;
+  c.line("(store long " + let("(ptr long)", "(offset " + recv + " 0)") + " " + v + ")");
+  c.line("(goto " + done + ")");
+  c.line(std::string(static_cast<std::size_t>(depth) * 2, ')'));
+}
+
+// ATTR_SITE's learning call after a lookup that hit a reader (args: the receiver, the variable and the method's number).
+// A resting site (mrbbc_attr_site_learn: the cell's fifth word past 64) makes no call and counts the word down.
+std::string attr_site_learn_ir(Ctx &c, const std::string &args) {
+  const std::string np = c.fresh(), nd = c.fresh(), live = c.fresh(), less = c.fresh();
+  return "(let " + np + " (ptr long) (offset " + c.attr_cell + " 32)) (let " + nd + " long (load long " + np + ")) (let " + live +
+         " bool (le.s long " + nd + " (const long 64))) (if " + live + " (then (eval (call void &\"mrbbc_attr_site_learn\" " +
+         c.attr_cell + " " + c.attr_sendic + " " + args + "))) (else (let " + less + " long (wsub long " + nd +
+         " (const long 1))) (store long " + np + " " + less + ")))";
+}
+
 void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name, unsigned a, unsigned n, unsigned k,
                 bool has_blk, SendMode mode = SendMode::kDirect, const std::string &sfx = "", bool closed_blk = false) {
+  // ATTR_SITE: this send's code ends at a label the slot's read jumps to (written where the code has the lookup, below)
+  if (c.attr_insn != &in && attr_site_wanted(sh, name, n, k, has_blk, mode)) {
+    const mrb::Insn *const was_insn = std::exchange(c.attr_insn, &in);
+    const std::string was_done = std::exchange(c.attr_done, done_label(c));
+    const bool was_used = std::exchange(c.attr_used, false);
+    lower_send(c, sh, in, name, a, n, k, has_blk, mode, sfx, closed_blk);
+    if (c.attr_used) c.line("(label " + c.attr_done + ")");
+    c.attr_insn = was_insn;
+    c.attr_done = was_done;
+    c.attr_used = was_used;
+    return;
+  }
   // PACKED_ELEM: the receiver is still the packed array and the index when the flag is set (emit_packed_elem): the member read
   // from the record, or, where the bytes alone do not do, the view made now, and the send as it is
   if (c.elem_pc == in.pc) {
@@ -1343,7 +1456,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // the class as self and its argument (mrbbc_class_new_blk, mrbbc_class_exec); a break out of the block is the call's value
   auto struct_options = [&] {
     // the class's name (struct_names): R[a+1]
-    if (sh.struct_sites.at({&c.irep, in.pc}).size() < n) c.line("(eval (call void &\"mrbbc_struct_named\" " + c.reg(a) + " " + c.reg(a + 1) + "))");
+    if (n != 15 && sh.struct_sites.at({&c.irep, in.pc}).size() < n) c.line("(eval (call void &\"mrbbc_struct_named\" " + c.reg(a) + " " + c.reg(a + 1) + "))");
     emit_struct_kwinit(c, sh, a);
   };
   // Struct.new of member names known at run time (struct_dyn_site)
@@ -1991,6 +2104,12 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
         if (mode == SendMode::kSend || mode == SendMode::kSelf) {
           emit_find_ic(c, id, c.reg(a), sym, ca.argc, ca.kw, ic);
         } else {
+          if (c.attr_insn == &in && !c.attr_used && n == 0 && k == 0 && !has_blk && mode == SendMode::kDirect && ca.argv == c.reg(a)) {
+            c.attr_used = true;
+            c.attr_cell = attr_site_cell(sh);
+            c.attr_sendic = ic;
+            emit_attr_site(c, c.attr_cell, c.reg(a), c.attr_done, c.fret_acc && c.fret_name == name && flt_inline());
+          }
           c.line("(let " + id + " int (call int &\"" + sym_ns_fn("mrbbc_find_ic_self") + "\" " + c.reg(0) + " " + c.reg(a) +
                  " " + sym + " " + ca.argc + " " + ca.kw + " " + ic + "))");
         }
@@ -2010,6 +2129,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       c.fe_defer = !has_blk;
       const bool shared_handled = emit_method_branches(c, sh, name, id, c.reg(a), ca.argv, blk, ca.argc, ca.kw, nullptr, "", va,
                                                        only);
+      c.attr_cell.clear();
       c.fe_defer = false;
       // a native method's id is not a program method's: the hook runs it (it ignores the program's ids, as the branches above do)
       if ((native || runtime_id(sh, name) || g_module_mode) && !shared_handled) emit_native_call(c, id, c.reg(a), ca.argv, blk, ca.argc, ca.kw, k);
@@ -2067,8 +2187,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   } else if (is_new && !(new_blk_args && array_new_blk)) {
     if (is_compile) c.line("(eval (call void &\"mrbbc_regexp_compile_check\" " + c.reg(a) + "))");
     const auto site = sh.struct_sites.find({&c.irep, in.pc});
-    if (site != sh.struct_sites.end() && !has_blk && (site->second.size() == n || site->second.size() + 1 == n)) {
+    if (site != sh.struct_sites.end() && !has_blk && (site->second.size() == n || site->second.size() + 1 == n || n == 15)) {
       // Struct.new of the literal members: the class, then each member's reader and writer (mrbbc_struct_member)
+      // (n == 15: the members are the literal Array's, struct_names)
       c.line("(eval (call void &\"mrbbc_struct_new\" " + c.reg(a) + " " + c.reg(a) + "))");
       for (const auto &m : site->second) {
         // (in this order: EVAL_ORDER)
@@ -2605,6 +2726,9 @@ void lower_send_family_kw(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Ir
   if (n != 15 && literal_name(irep, insns, idx, a + 1, literal) && (sh.defined.count(literal) != 0 || !sh.dyn_names || mruby_builtin_name(literal))) {
     for (unsigned r = a + 2; r <= a + n + kregs + (has_blk ? 1 : 0); ++r)
       c.line("(copy " + vsize() + " " + c.reg(r - 1) + " " + c.reg(r) + ")");
+    // (the site's facts are of the registers before the move: R[a+1] was the name)
+    c.site_facts = nullptr;
+    c.send_maybe = kTyNone;
     lower_send(c, sh, in, literal, a, n - 1, k, has_blk, mode);
     return;
   }

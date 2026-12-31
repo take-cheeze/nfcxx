@@ -220,7 +220,7 @@ def productOp : List String → String
 
 /-! ### Loops -/
 
-def unknownNumber (w : String) : Nat := match (w.drop 1).toNat? with
+def unknownNumber (w : String) : Nat := match (w.drop 1).copy.toNat? with
   | some k => k
   | none => 0
 
@@ -233,7 +233,7 @@ def readVal : Nat → List String → Option (Val × List String)
     else if w = "+" then readTwo n ws Val.add
     else if w = "-" then readTwo n ws Val.sub
     else if "c".isPrefixOf w then
-      match (w.drop 1).toNat? with
+      match (w.drop 1).copy.toNat? with
       | some j => some (.carried j, ws)
       | none => none
     else match w.toInt? with
@@ -326,7 +326,7 @@ def readShapeGo : List String → List Poly → Option (List Poly)
 def readShape (s : String) : Option (List Poly) := if s = "" then some [] else readShapeGo (s.splitOn ";") []
 
 def readOp (l : String) : Option (View.Op Poly) :=
-  let rest := l.drop 2
+  let rest := (l.drop 2).copy
   if l = "i" then some .identity
   else if "t".isPrefixOf l then match readInts (words rest) [] with
     | some p => if p.all (fun j => decide (0 ≤ j)) then some (.transpose (p.map (fun j => j.toNat))) else none
@@ -383,7 +383,7 @@ def readPairs : List Int → List (Affine.Dyad × Affine.Dyad) → Option (List 
 
 /-- `readInts (words s) []` in one pass, without a string for each word: a layer has a line of numbers for its weights.
 `n` is more than the characters left, `d` whether the word has a digit yet, `k` its value so far. -/
-def scanInts (s : String) : Nat → String.Pos → Bool → Bool → Nat → List Int → Option (List Int)
+def scanInts (s : String) : Nat → String.Pos.Raw → Bool → Bool → Nat → List Int → Option (List Int)
   | 0, _, _, _, _, _ => none
   | n + 1, p, minus, d, k, acc =>
     if s.atEnd p then

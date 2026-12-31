@@ -10,7 +10,7 @@ is the one of `PathBProved.compileFun`, and it is an error if the exporter's own
 This file is not proved. What it is trusted for is said in the note; the short of it is that `reifyDecl` must give a
 `Src.Fun` that means what the LCNF means.
 -/
-import Lean.Compiler.LCNF.Main
+import LeanPathB.Compat
 import PathBProved
 
 namespace LeanPathB
@@ -139,7 +139,7 @@ private def intOpHelper : Name → Option String
 private def isErasedInst (n : Name) : Bool :=
   n == ``instNatCastInt || n == ``instNatPowNat || n == ``Int.instNatPow || n == ``Option.instOrElse ||
     n == ``Nat.instShiftLeft || n == ``Nat.instShiftRight || n == ``Nat.instAndOp || n == ``Nat.instOrOp ||
-    n == ``Nat.instXor
+    n == ``Nat.instXorOp
 
 /-- The wrappers of the exporter that decide an equality or a bounded quantifier: called on all their arguments. -/
 private def isDecWrapper (n : Name) : Bool :=
@@ -149,7 +149,7 @@ private def isDecWrapper (n : Name) : Bool :=
 
 /-- Other instances that are no value: the operation they stand for is picked where they are applied. -/
 private def isOpInst (n : Name) : Bool :=
-  n == ``String.instAppend || n == ``List.instAppend || n == ``Int.instAdd || n == ``Int.instSub ||
+  n == ``instAppendString || n == ``List.instAppend || n == ``Int.instAdd || n == ``Int.instSub ||
     n == ``Int.instMul || n == ``Int.instDiv || n == ``Int.instMod || n == ``instDecidableEqChar
 
 /-- `instHAdd _ inst a b` and the like at an `Int` instance: the helper of the runtime. -/
@@ -182,23 +182,21 @@ private def helperOf : Name → Option (Nat × String × Bool)
   | ``Nat.blt => some (2, "leanrt_nat_declt", false)
   | ``instDecidableEqNat => some (2, "leanrt_nat_deceq", false)
   | ``String.decEq => some (2, "leanrt_string_eq", true)
-  | ``String.decLt => some (2, "leanrt_string_lt", true)
+  | ``String.decidableLT => some (2, "leanrt_string_lt", true)
   | ``instToStringNat => some (1, "leanrt_usize_repr", true)
   | ``instToStringInt => some (1, "leanrt_int_tostring", true)
   | ``instToStringChar => some (1, "leanrt_char_tostring", true)
   | ``String.toNat? => some (1, "leanrt_string_tonat", true)
   | ``String.toInt? => some (1, "leanrt_string_toint", true)
-  | ``String.startsWith => some (2, "leanrt_string_startswith", false)
-  | ``String.drop => some (2, "leanrt_string_drop", true)
+  | ``String.Internal.drop => some (2, "leanrt_string_drop", true)
   | ``String.length => some (1, "leanrt_string_length", false)
   | ``String.utf8ByteSize => some (1, "leanrt_string_bytesize", false)
-  | ``String.data => some (1, "leanrt_string_data", true)
   | ``String.toList => some (1, "leanrt_string_data", true)
-  | ``String.atEnd => some (2, "leanrt_string_atend", false)
-  | ``String.get => some (2, "leanrt_string_get", false)
-  | ``String.next => some (2, "leanrt_string_next", false)
-  | ``String.prev => some (2, "leanrt_string_prev", false)
-  | ``String.extract => some (3, "leanrt_string_extract", true)
+  | ``String.Pos.Raw.atEnd => some (2, "leanrt_string_atend", false)
+  | ``String.Pos.Raw.get => some (2, "leanrt_string_get", false)
+  | ``String.Pos.Raw.next => some (2, "leanrt_string_next", false)
+  | ``String.Pos.Raw.prev => some (2, "leanrt_string_prev", false)
+  | ``String.Pos.Raw.extract => some (3, "leanrt_string_extract", true)
   | ``String.intercalate => some (2, "leanrt_string_intercalate", true)
   | ``USize.repr => some (1, "leanrt_usize_repr", true)
   | ``Nat.gcd => some (2, "leanrt_nat_gcd", true)
@@ -211,12 +209,12 @@ an array nothing else holds in place, and that this is never seen is trusted (th
 out"). `String.push` is the same for a string. -/
 private def valueHelperOf : Name → Option (Nat × String × List Nat × Bool)
   | ``Array.mkEmpty => some (1, "leanrt_array_mk_empty", [0], true)
-  | ``mkArray => some (2, "leanrt_array_mk", [0, 1], true)
+  | ``Array.replicate => some (2, "leanrt_array_mk", [0, 1], true)
   | ``Array.push => some (2, "leanrt_array_push", [0, 1], true)
-  | ``Array.get! => some (3, "leanrt_array_get_bang", [1, 2, 0], true)
+  | ``Array.get!Internal => some (3, "leanrt_array_get_bang", [1, 2, 0], true)
   | ``Array.pop => some (1, "leanrt_array_pop", [0], true)
   | ``Array.size => some (1, "leanrt_array_size", [0], false)
-  | ``Array.get => some (2, "leanrt_array_get", [0, 1], true)
+  | ``Array.getInternal => some (2, "leanrt_array_get", [0, 1], true)
   | ``Array.getD => some (3, "leanrt_array_getd", [0, 1, 2], true)
   | ``Array.set => some (3, "leanrt_array_set", [0, 1, 2], true)
   | ``Array.set! => some (3, "leanrt_array_set", [0, 1, 2], true)
@@ -230,9 +228,7 @@ private def valueHelperOf : Name → Option (Nat × String × List Nat × Bool)
 
 /-- The comparisons of `UIntN`, numbers below 2^N: `lt`, `eq`, or the helper for `≤`. -/
 private def uintCmp : Name → Option (Option BinOp)
-  | ``instDecidableLtUInt8 | ``instDecidableLtUInt16 | ``instDecidableLtUInt32
   | ``UInt8.decLt | ``UInt16.decLt | ``UInt32.decLt => some (some .lt)
-  | ``instDecidableLeUInt8 | ``instDecidableLeUInt16 | ``instDecidableLeUInt32
   | ``UInt8.decLe | ``UInt16.decLe | ``UInt32.decLe => some none
   | ``instDecidableEqUInt8 | ``instDecidableEqUInt16 | ``instDecidableEqUInt32
   | ``UInt8.decEq | ``UInt16.decEq | ``UInt32.decEq => some (some .eq)
@@ -256,16 +252,24 @@ private def ctorOf (env : Environment) (n : Name) : Option (Nat × Nat × Nat ×
 private def specialCtor (n : Name) : Bool :=
   n == ``Int.ofNat || n == ``Int.negSucc || n == ``Nat.succ
 
+/-- A number literal (a `Nat`, or a `UIntN`, which is its number): refused beyond 62 bits. -/
+private def litNat (fvar : FVarId) (n : Nat) : ReifyM (Option Src.LetVal) := do
+  if n > (1 : Nat) <<< 62 then throw "a literal wider than 62 bits"
+  modify fun s => { s with lits := s.lits.insert fvar n }
+  return some (.lit n)
+
 /-- The value of a `let`, or `none` for a `let` that binds no value (an erased instance). -/
 private def reifyLet (env : Environment) (calls : Name → Option (Nat × Nat)) (decls : Name → Option Decl)
     (fvar : FVarId) : LetValue → ReifyM (Option Src.LetVal)
-  | .value (.natVal n) => do
-    if n > (1 : Nat) <<< 62 then throw "a literal wider than 62 bits"
-    modify fun s => { s with lits := s.lits.insert fvar n }
-    return some (.lit n)
-  | .value (.strVal str) => do
+  | .lit (.nat n) => litNat fvar n
+  | .lit (.str str) => do
     notNat
     return some (.str str)
+  | .lit (.uint8 v) => litNat fvar v.toNat
+  | .lit (.uint16 v) => litNat fvar v.toNat
+  | .lit (.uint32 v) => litNat fvar v.toNat
+  | .lit (.uint64 v) => litNat fvar v.toNat
+  | .lit (.usize v) => litNat fvar v.toNat
   | .erased => do
     modify fun s => { s with erased := s.erased.insert fvar }
     return none
@@ -384,6 +388,9 @@ private def reifyLet (env : Environment) (calls : Name → Option (Nat × Nat)) 
       if fv.size == arity && allFVars then
         if boxed then notNat
         return some (.extern helper (← fv.toList.mapM use))
+    -- `String.Internal.isPrefixOf p s` (what `String.startsWith s p` was): the helper takes the string first.
+    if n == ``String.Internal.isPrefixOf && allFVars then
+      if let #[p, s] := fv then return some (.extern "leanrt_string_startswith" [← use s, ← use p])
     if let some (arity, helper, order, boxed) := valueHelperOf n then
       if fv.size != arity then throw s!"{n} that is not on {arity} values"
       if boxed then notNat
@@ -395,7 +402,7 @@ private def reifyLet (env : Environment) (calls : Name → Option (Nat × Nat)) 
         | some op => return some (.bin op (← use a) (← use b))
         | none => return some (.extern "leanrt_nat_decle" [← use a, ← use b])
       throw s!"{n} that is not on two values"
-    if n == ``USize.ofNatCore || n == ``UInt8.ofNatCore || n == ``UInt16.ofNatCore || n == ``UInt32.ofNatCore then
+    if n == ``USize.ofNatLT || n == ``UInt8.ofNatLT || n == ``UInt16.ofNatLT || n == ``UInt32.ofNatLT then
       if fv.size == 1 || fv.size == 2 then return some (.alias (← use fv[0]!))
       throw s!"{n} that is not on one value"
     if (n == ``instDecidableEqChar || n == ``Char.instDecidableLt) && fv.size == 2 then
@@ -418,7 +425,7 @@ private def reifyLet (env : Environment) (calls : Name → Option (Nat × Nat)) 
         match st.cnames[inst]? with
         | some kind =>
           modify fun s => { s with beqInsts := s.beqInsts.insert fvar kind }
-          if isNum kind || kind == ``instDecidableEqPos then return ← closureOf ``instDecidableEqNat
+          if isNum kind || kind == ``instDecidableEqRaw then return ← closureOf ``instDecidableEqNat
           if kind == ``instDecidableEqString then return ← closureOf ``instDecidableEqString
           if kind == ``Int.instDecidableEq then return ← closureOf ``Int.instDecidableEq
           return ← erase
@@ -427,7 +434,7 @@ private def reifyLet (env : Environment) (calls : Name → Option (Nat × Nat)) 
         let kind := st.cnames[inst]?
         if kind == some ``instDecidableEqString then return ← extern "leanrt_string_eq" true [a, b]
         if kind == some ``Int.instDecidableEq then return ← extern "leanrt_int_eq" true [a, b]
-        if kind == some ``instDecidableEqPos then return ← extern "leanrt_nat_deceq" false [a, b]
+        if kind == some ``instDecidableEqRaw then return ← extern "leanrt_nat_deceq" false [a, b]
         if (kind.map isNum).getD false then return some (.bin .eq (← use a) (← use b))
         let xa ← use a
         let xb ← use b
@@ -443,7 +450,7 @@ private def reifyLet (env : Environment) (calls : Name → Option (Nat × Nat)) 
         let eq : Src.LetVal ← match st.beqInsts[inst]? with
           | some ``instDecidableEqString => notNat; pure (.extern "leanrt_string_eq" [← use a, ← use b])
           | some ``Int.instDecidableEq => notNat; pure (.extern "leanrt_int_eq" [← use a, ← use b])
-          | some ``instDecidableEqPos => pure (.extern "leanrt_nat_deceq" [← use a, ← use b])
+          | some ``instDecidableEqRaw => pure (.extern "leanrt_nat_deceq" [← use a, ← use b])
           | some ``instDecidableEqNat | some ``instDecidableEqBool | some ``instDecidableEqChar =>
             pure (.bin .eq (← use a) (← use b))
           | _ =>
@@ -474,14 +481,14 @@ private def reifyLet (env : Environment) (calls : Name → Option (Nat × Nat)) 
       | none => throw "a[i]? or a[i]! of a collection other than Array and List"
     -- The bit operations on `Nat`: a helper of the runtime on the two numbers.
     if n == ``instHShiftLeftOfShiftLeft || n == ``instHShiftRightOfShiftRight || n == ``instHAndOfAndOp ||
-        n == ``instHOrOfOrOp || n == ``instHXorOfXor then
+        n == ``instHOrOfOrOp || n == ``instHXorOfXorOp then
       if let #[inst, a, b] := fv then
         let helper? := match n, st.inames[inst]? with
           | ``instHShiftLeftOfShiftLeft, some ``Nat.instShiftLeft => some "leanrt_nat_shl"
           | ``instHShiftRightOfShiftRight, some ``Nat.instShiftRight => some "leanrt_nat_shr"
           | ``instHAndOfAndOp, some ``Nat.instAndOp => some "leanrt_nat_land"
           | ``instHOrOfOrOp, some ``Nat.instOrOp => some "leanrt_nat_lor"
-          | ``instHXorOfXor, some ``Nat.instXor => some "leanrt_nat_xor"
+          | ``instHXorOfXorOp, some ``Nat.instXorOp => some "leanrt_nat_xor"
           | _, _ => none
         if let some helper := helper? then return ← extern helper true [a, b]
       throw s!"{n} at an instance other than Nat's"
@@ -498,7 +505,7 @@ private def reifyLet (env : Environment) (calls : Name → Option (Nat × Nat)) 
         n == ``instToStringNat || n == ``instToStringInt || n == ``instToStringChar) then
       return ← closureOf n
     -- Identities: a `String` is its own `toString`, a `Char` and a `UIntN` are their number, a quotient its value.
-    if n == ``instToStringString || n == ``inferInstanceAs || n == ``Quot.mk || n == ``Quot.lcInv ||
+    if n == ``instToStringString || n == ``Quot.mk || n == ``Quot.lcInv ||
         n == ``Char.ofNatAux || n == ``Char.toNat || n == ``UInt8.toNat || n == ``UInt16.toNat ||
         n == ``UInt32.toNat then
       if let #[a] := fv then return ← alias a
@@ -558,8 +565,8 @@ private def reifyLet (env : Environment) (calls : Name → Option (Nat × Nat)) 
         if fv.size != wa then throw s!"{n} that is not on all its arguments"
         return ← wrapper n fv.toList
       | none => throw s!"no wrapper for {n}"
-    if n == ``Option.instBEq || n == ``List.instBEq then
-      let w := if n == ``Option.instBEq then ``Option.instDecidableEq else ``instDecidableEqList
+    if n == ``instBEqOption || n == ``List.instBEq then
+      let w := if n == ``instBEqOption then ``Option.instDecidableEq else ``instDecidableEqList
       match calls w, fv with
       | some (wi, wa), #[inst] => notNat; return some (.pap wi wa [some (← use inst)])
       | some _, #[inst, a, b] => return ← wrapper w [inst, a, b]
@@ -583,9 +590,9 @@ private def reifyLet (env : Environment) (calls : Name → Option (Nat × Nat)) 
         if let some helper := intInstHelper n iname then
           notNat
           return some (.extern helper [← use fv[1]!, ← use fv[2]!])
-        if n == ``instHAppendOfAppend && (iname == ``String.instAppend || iname == ``List.instAppend) then
+        if n == ``instHAppendOfAppend && (iname == ``instAppendString || iname == ``List.instAppend) then
           notNat
-          let helper := if iname == ``String.instAppend then "leanrt_string_append" else "leanrt_list_append"
+          let helper := if iname == ``instAppendString then "leanrt_string_append" else "leanrt_list_append"
           return some (.extern helper [← use fv[1]!, ← use fv[2]!])
     -- `a ++ b` at any other instance that is a value: `Append` has one field, so the instance is its function.
     if n == ``instHAppendOfAppend then
@@ -621,9 +628,9 @@ private def reifyLet (env : Environment) (calls : Name → Option (Nat × Nat)) 
       throw s!"{n} that is not on two values"
     -- `a - b` on `String.Pos`, a number: the exporter writes the subtraction. (`p + c` it writes as two
     -- operations, which is left to it.)
-    if (n == ``instHSubPos || n == ``instHAddPosChar) && args.size == 2 && fv.size == 2 &&
+    if (n == ``String.Pos.Raw.unoffsetBy || n == ``String.instHAddRawChar) && args.size == 2 && fv.size == 2 &&
         !st.erased.contains fv[0]! && !st.erased.contains fv[1]! then
-      if n == ``instHSubPos then return some (.bin .sub (← use fv[0]!) (← use fv[1]!))
+      if n == ``String.Pos.Raw.unoffsetBy then return some (.bin .sub (← use fv[0]!) (← use fv[1]!))
       if let some (_, 1) := calls ``Char.utf8Size then throw "instHAddPosChar on a position and a character"
     -- A function of the module: on all its arguments a call, on the first of them a closure, on more than it
     -- takes the closure of it applied to the rest.
@@ -654,14 +661,21 @@ private partial def reifyCode (env : Environment) (calls : Name → Option (Nat 
     let isNat := names.all fun | some n => n == ``Nat.zero || n == ``Nat.succ | none => true
     let isBool := names.all fun | some n => n == ``Bool.false || n == ``Bool.true | none => true
     if isBool && !isNat then
-      match c.alts with
-      | #[.alt c0 #[] k0, .alt c1 #[] k1] =>
-        if c0 == ``Bool.false && c1 == ``Bool.true then
-          let f ← reifyCode env calls decls k0
-          let t ← reifyCode env calls decls k1
-          return .casesBool x f t
-        else throw "a cases on Bool that is not false, true"
-      | _ => throw "a cases on Bool that is not false, true"
+      -- The two arms in either order; a `default` arm stands for the constructor that is not named.
+      let arm (ctor : Name) : Option Code := Id.run do
+        let mut dflt : Option Code := none
+        for a in c.alts do
+          match a with
+          | .alt n #[] k => if n == ctor then return some k
+          | .default k => dflt := some k
+          | _ => pure ()
+        return dflt
+      match decide (c.alts.size ≤ 2), arm ``Bool.false, arm ``Bool.true with
+      | true, some k0, some k1 =>
+        let f ← reifyCode env calls decls k0
+        let t ← reifyCode env calls decls k1
+        return .casesBool x f t
+      | _, _, _ => throw "a cases on Bool that is not false, true"
     if isNat && !isBool then
       match c.alts with
       | #[.alt c0 #[] k0, .alt c1 #[p] k1] =>
@@ -749,7 +763,7 @@ def reifyDecl (env : Environment) (calls : Name → Option (Nat × Nat)) (decls 
       | .exceptPure => modify fun s => { s with kinds := s.kinds.insert p.fvarId .pure }
       | .monadExcept => modify fun s => { s with kinds := s.kinds.insert p.fvarId .monadExcept }
       | .stateT => modify fun s => { s with stateT := s.stateT.insert p.fvarId }
-    reifyCode env calls decls d.value
+    reifyCode env calls decls d.code
   let (body, st) ← go.run {}
   return { name := toString d.name, nparams := d.params.size, unboxed := st.allNat, body }
 

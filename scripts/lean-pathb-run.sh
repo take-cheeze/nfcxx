@@ -62,7 +62,7 @@ fi
 if [ "${LEANPATHB_SKIP_LAKE:-0}" != 1 ]; then
   (cd "$root/lean" && lake build LeanPathB >/dev/null)
 fi
-lean_path="$root/lean/.lake/build/lib"
+lean_path="$root/lean/.lake/build/lib/lean"
 
 # Typecheck the source (including all proofs/theorems) and export ENTRY_DECL.
 cat "$src_file" > "$work/Run.lean"
@@ -76,12 +76,15 @@ fi
 
 # The exporter's shared library needs those of the modules it imports (the proved lowering, lean/PathBProved), which
 # are beside it: the dynamic linker finds them by name.
+# (Lake builds one library per precompiled module, in lib/lean, and one for PathBProved, in lib: in import order.)
 dynlib_flag=()
-if [ -f "$lean_path/libLeanPathB-Export-1.so" ]; then
-  dynlib_flag=(--load-dynlib="$lean_path/libLeanPathB-Export-1.so")
-fi
+lake_lib="$root/lean/.lake/build/lib"
+for lib in "$lake_lib/libnfcxx__lean_PathBProved.so" "$lean_path/nfcxx__lean_LeanPathB_Compat.so" \
+    "$lean_path/nfcxx__lean_LeanPathB_Proved.so" "$lean_path/nfcxx__lean_LeanPathB_Export.so"; do
+  if [ -f "$lib" ]; then dynlib_flag+=(--load-dynlib="$lib"); fi
+done
 # Lean reports its errors on stdout (a refusal of the exporter among them): show them when it fails.
-if ! LD_LIBRARY_PATH="$lean_path${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" LEAN_PATH="$lean_path" lean "${dynlib_flag[@]}" "$work/Run.lean" >"$work/lean.log" 2>&1; then
+if ! LD_LIBRARY_PATH="$lake_lib:$lean_path${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" LEAN_PATH="$lean_path" lean "${dynlib_flag[@]}" "$work/Run.lean" >"$work/lean.log" 2>&1; then
   cat "$work/lean.log" >&2
   exit 1
 fi
