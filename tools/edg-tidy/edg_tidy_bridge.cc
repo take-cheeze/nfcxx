@@ -5232,7 +5232,9 @@ static bool tidy_shared_sugar(an_expr_node_ptr e, a_type_ptr t, int depth, a_typ
   e = e != NULL ? tidy_as_written(e) : NULL;
   /* A converted operand does not count. */
   if (e == NULL || e->type == NULL || depth > 6 || !tidy_same_arithmetic(e->type, t)) return true;
-  for (a_type_ptr named = e->type; named->kind == tk_typeref; named = named->variant.typeref.type) {
+  /* The front end gives a conditional its first operand's name. */
+  const bool conditional = e->kind == enk_operation && e->variant.operation.kind == eok_question;
+  for (a_type_ptr named = e->type; !conditional && named->kind == tk_typeref; named = named->variant.typeref.type) {
     const char *name = tidy_name(&named->source_corresp);
     const size_t n = name != NULL ? strlen(name) : 0;
     if (n > 2 && strcmp(name + n - 2, "_t") == 0) {
@@ -5363,9 +5365,18 @@ static void tidy_check_lambda(a_type_ptr closure) {
   a_boolean sugared = FALSE;
   std::string written = rt != NULL ? tidy_type_str(rt, FALSE, &sugared) : std::string();
   /* Deduction loses the `_t` name the returned value was declared with. */
-  if (rt != NULL && rt->kind == tk_integer && fscope->assoc_block != NULL) {
+  if (rt != NULL && skip_typerefs(rt)->kind == tk_integer && fscope->assoc_block != NULL) {
     an_expr_node_ptr value = tidy_first_returned(fscope->assoc_block, 0);
-    if (a_type_ptr sugar = tidy_operand_sugar(value, rt, 0)) written = tidy_type_str(sugar, FALSE, NULL);
+    a_type_ptr found = NULL;
+    if (!tidy_shared_sugar(value, rt, 0, &found)) {
+      /* Operands that differ leave the type itself, where one gave its name. */
+      value = tidy_as_written(value);
+      if (value->kind == enk_operation && value->variant.operation.kind == eok_question) {
+        written = tidy_type_str(rt, TRUE, NULL);
+      }
+    } else if (found != NULL && rt->kind == tk_integer) {
+      written = tidy_type_str(found, FALSE, NULL);
+    }
   }
   /* A container's member typedef means nothing outside the container. */
   for (const char *member : {"value_type", "mapped_type", "key_type", "element_type", "reference", "const_reference"}) {
