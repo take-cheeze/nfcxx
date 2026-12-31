@@ -1408,6 +1408,7 @@ std::set<std::pair<const mrb::Irep *, std::size_t>> g_verified_sites;  // the se
 
 bool g_no_flt_inline = false;
 bool g_isa_inline = true;   // ISA_INLINE (class_test, emit_class_test)
+bool g_iter_range_step = true;  // ITER_RANGE_STEP (iter_range_step)
 bool g_core_consts = true;  // CORE_CONSTS (closed_const_prepare)
 bool g_core_first = true;   // CORE_FIRST (core_first_send)
 bool g_no_core_natives = false;               // LowerOptions::no_core_natives
@@ -7210,6 +7211,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_verified_sites.clear();
   g_no_flt_inline = options.no_flt_inline;
   g_isa_inline = !options.no_isa_inline;
+  g_iter_range_step = !options.no_iter_range_step;
   g_core_consts = !options.no_core_consts;
   g_core_first = !options.no_core_first;
   g_case_guard = !options.no_case_guard;
@@ -7381,6 +7383,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   g_verified_sites.clear();
   g_no_flt_inline = options.no_flt_inline;
   g_isa_inline = !options.no_isa_inline;
+  g_iter_range_step = !options.no_iter_range_step;
   g_core_consts = !options.no_core_consts;
   g_core_first = !options.no_core_first;
   g_case_guard = !options.no_case_guard;
@@ -8536,6 +8539,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_verified_sites.clear();
   g_no_flt_inline = options.no_flt_inline;
   g_isa_inline = !options.no_isa_inline;
+  g_iter_range_step = !options.no_iter_range_step;
   g_core_consts = !options.no_core_consts;
   g_core_first = !options.no_core_first;
   g_case_guard = !options.no_case_guard;

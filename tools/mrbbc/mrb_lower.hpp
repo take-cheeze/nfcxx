@@ -189,6 +189,8 @@ struct LowerOptions {
   // closed program and a word layout, a test against Array, String or Hash named by the core constant is decided inline
   // for the common receivers (an Array, String or Hash, or a small Integer); any other receiver calls the runtime.
   bool no_isa_inline = false;
+  // ITER_RANGE_STEP off (--no-iter-range-step): the step of each's loop over a Range is always the runtime's (mrbbc_it_each).
+  bool no_iter_range_step = false;
   // CORE_CONSTS off (--no-core-consts): only --closed-native's names are read once at the start. On, with closed constants,
   // the core classes and modules that every program starts with are among them unless the program assigns the name.
   bool no_core_consts = false;

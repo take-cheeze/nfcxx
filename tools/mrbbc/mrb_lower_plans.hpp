@@ -2225,6 +2225,13 @@ std::string iter_site_call(Ctx &c, Shared &sh, const std::string &slow, const st
          num(desc | (own ? 2048 : 0) | (block << 12)) + "))";
 }
 
+// ITER_RANGE_STEP: whether each's loop steps a Range of small Integers in the lowered code. The slots are the runtime's (a
+// word a value, no counts: mrbbc_it_next stores them the same way); --no-iter-range-step leaves every step to the runtime.
+constexpr int kItRangeEach = 21;  // the runtime's MRBBC_IT_RANGE_EACH
+bool iter_range_step() {
+  return g_iter_range_step && word_layout() && g_value_bytes == g_pointer_bytes && !g_rc_counts && !g_rc_heap && !g_compact && !g_shared_dispatch;
+}
+
 // The site's loop, then `slow` (the closure and lower_send's call) for a receiver that is not the builtin's. A break out of
 // the block, and any other pending exit, leave the loop for the call's block site (emit_block_site), as they leave the
 // runtime's iterator.
@@ -2285,6 +2292,7 @@ void emit_iter_inline(Ctx &c, Shared &sh, const IterSite &s, unsigned a, std::si
   emit_flt_iter_loop(c, sh, s, st, kind, argc, home, disp, l_loop, l_end);  // (Float block results)
   c.line("(label " + l_loop + ")");
   const std::string more = c.fresh(), done = c.fresh();
+  std::string l_have;
   // the step: an Array's item for the kinds that take one (mrbbc_it_ary), an Array's item or a Hash's pair or a Range's
   // Integer for each (mrbbc_it_each), the next Integer of times, upto, downto and each_index (mrbbc_it_int), and mrbbc_it_next for the
   // others
@@ -2295,11 +2303,40 @@ void emit_iter_inline(Ctx &c, Shared &sh, const IterSite &s, unsigned a, std::si
   } else if (!s.vext.empty()) {
     c.line("(let " + more + " int (call int &\"mrbbc_it_vstep\" " + st + " " + s.vext + "))");  // (vrest_iter_site)
   } else {
+    // each of a Range of small Integers below its last (mrbbc_it_next's first case, here: the value is the argument and the
+    // next one is small too); the last value, the end and every other receiver are the runtime's step
+    if (s.kind == kItEach && iter_range_step()) {
+      l_have = done_label(c);
+      const std::string l_call = done_label(c), w = wty(), k9 = c.fresh(), p9 = c.fresh(), p2 = c.fresh(), p1 = c.fresh(), p4 = c.fresh(),
+                        s2 = c.fresh(), s1 = c.fresh(), nk = c.fresh(), both = c.fresh(), bit = c.fresh(), odd = c.fresh(), lt = c.fresh(),
+                        nx = c.fresh();
+      c.line("(let " + p9 + " (ptr " + w + ") (offset " + st + " " + num(kV() * 9) + "))");
+      c.line("(let " + k9 + " " + w + " (load " + w + " " + p9 + "))");
+      c.line("(let " + nk + " bool (ne " + w + " " + k9 + " " + wconst(small_word(kItRangeEach)) + "))");
+      c.line("(if " + nk + " (then (goto " + l_call + ")))");
+      c.line("(let " + p2 + " (ptr " + w + ") (offset " + st + " " + num(kV() * 2) + "))");
+      c.line("(let " + p1 + " (ptr " + w + ") (offset " + st + " " + num(kV()) + "))");
+      c.line("(let " + s2 + " " + w + " (load " + w + " " + p2 + "))");
+      c.line("(let " + s1 + " " + w + " (load " + w + " " + p1 + "))");
+      c.line("(let " + both + " " + w + " (and " + w + " " + s2 + " " + s1 + "))");
+      c.line("(let " + bit + " " + w + " (and " + w + " " + both + " " + wconst(1) + "))");
+      c.line("(let " + odd + " bool (eq " + w + " " + bit + " " + wconst(0) + "))");
+      c.line("(if " + odd + " (then (goto " + l_call + ")))");
+      c.line("(let " + lt + " bool (lt.s " + w + " " + s2 + " " + s1 + "))");
+      c.line("(if " + lt + " (then) (else (goto " + l_call + ")))");
+      c.line("(let " + p4 + " (ptr " + w + ") (offset " + st + " " + num(kV() * 4) + "))");
+      c.line("(store " + w + " " + p4 + " " + s2 + ")");
+      c.line("(let " + nx + " " + w + " (wadd " + w + " " + s2 + " " + wconst(2) + "))");
+      c.line("(store " + w + " " + p2 + " " + nx + ")");
+      c.line("(goto " + l_have + ")");
+      c.line("(label " + l_call + ")");
+    }
     const std::string step = ary1 ? "mrbbc_it_ary" : s.kind == kItEach ? "mrbbc_it_each" : "mrbbc_it_next";
     c.line("(let " + more + " int (call int &\"" + step + "\" " + st + "))");
   }
   c.line("(let " + done + " bool (eq int " + more + " (const int 0)))");
   c.line("(if " + done + " (then (goto " + l_end + ")))");
+  if (!l_have.empty()) c.line("(label " + l_have + ")");
   const std::string argv = c.fresh(), ret = c.fresh();
   c.line("(let " + argv + " (ptr unsigned_char) (offset " + st + " " + num(kV() * 3) + "))");
   c.line("(let " + ret + " (ptr unsigned_char) (offset " + st + " " + num(kV() * 6) + "))");
