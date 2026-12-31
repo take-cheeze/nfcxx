@@ -659,3 +659,30 @@ int nfcx_modfn_nfld_relocs(MV *ret, MV *out, MV *base, MV *data, MV *at, MV *sto
   mrbbc_int_new(ret, (long long)a);
   return 1;
 }
+
+/* Where the byte at `at` of a section went when bytes were taken out of it (ObjectFile#riscv_place): `places` are where,
+ * in order, and `gone` how many bytes had gone in all after each. A RISC-V link's relaxation asks for every relocation's
+ * addend and every symbol that is in a section of code. */
+int nfcx_modfn_nfld_riscv_place(MV *ret, MV *places, MV *gone, MV *at) {
+  const MV *p, *g;
+  long count, sums, low = 0, high;
+  int64_t a, v, before = 0, after, inside;
+  if (!mrbbc_int_read(at, &a)) return 0;
+  mrbbc_ary_items(places, &p, &count);
+  mrbbc_ary_items(gone, &g, &sums);
+  high = count;
+  while (low < high) { /* (the first cut at or behind it) */
+    long mid = low + (high - low) / 2;
+    if (!mrbbc_int_read(p + mid, &v)) return 0;
+    if (v < a) low = mid + 1;
+    else high = mid;
+  }
+  if (low > 0) {
+    if (low > sums || !mrbbc_int_read(g + low - 1, &after) || !mrbbc_int_read(p + low - 1, &v)) return 0;
+    if (low > 1 && !mrbbc_int_read(g + low - 2, &before)) return 0;
+    inside = a - v;
+    a -= before + (inside < after - before ? inside : after - before);
+  }
+  mrbbc_int_new(ret, (long long)a);
+  return 1;
+}

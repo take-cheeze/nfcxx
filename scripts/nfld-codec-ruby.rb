@@ -85,6 +85,24 @@ module NfldCodec
   # (CRuby's Linker#relocate_words reads an Array of a piece's words and never asks: none is applied here)
   def self.relocs(_out, _base, _data, at, *_rest) = at
 
+  # Where the byte at `at` of a section went (ObjectFile#riscv_place): `places` are where bytes were taken out, in order, and
+  # `gone` how many had gone in all after each
+  def self.riscv_place(places, gone, at)
+    low = 0
+    high = places.size
+    while low < high # (the first cut at or behind it)
+      mid = (low + high) / 2
+      if places[mid] < at then low = mid + 1
+      else high = mid
+      end
+    end
+    return at if low == 0
+    before = low == 1 ? 0 : gone[low - 2]
+    went = gone[low - 1] - before
+    inside = at - places[low - 1]
+    at - before - (inside < went ? inside : went)
+  end
+
   # (and so no words of that table's to look a place up in: what nfld-codec.c does with them, for the record)
   def self.strs_place(places, news, at)
     count = places.unpack1("V")

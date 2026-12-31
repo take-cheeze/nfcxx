@@ -7,7 +7,7 @@ module Nfld
     # jal loses its second instruction (`calls`: by section number, the relocations that do). How much padding stays depends only
     # on the place in the section, which is aligned at least as much. The section's bytes, its relocations and what refers to a
     # place in it through its section symbol get new values here; the symbols are the linker's to move (riscv_moved).
-    # Gives [places, gone, total, bytes] by the number of each section that changed.
+    # Gives [places, gone, total, bytes, whether the places are in order] by the number of each section that changed.
     def riscv_shrink(calls)
       cuts = {}
       patches = []
@@ -36,9 +36,32 @@ module Nfld
         cut = cuts[numbers[n / 2]]
         n += 2
         text = cut[3]
+        # (riscv_place for each, without its search: the relocations are in the order of their places, and so are the cuts
+        # unless cut[4] says otherwise)
+        places = cut[0]
+        gone = cut[1]
+        low = 0 # the cuts before the relocation's place, and of the last of them: where, what had gone before it, its bytes
+        start = 0
+        before = 0
+        went = 0
         k = 0
         while k < rels.size
-          rels[k] = riscv_place(cut, rels[k])
+          at = rels[k]
+          if cut[4]
+            if low < places.size && places[low] < at
+              low += 1
+              low += 1 while low < places.size && places[low] < at
+              start = places[low - 1]
+              before = low == 1 ? 0 : gone[low - 2]
+              went = gone[low - 1] - before
+            end
+            if low > 0
+              inside = at - start
+              rels[k] = at - before - (inside < went ? inside : went)
+            end
+          else
+            rels[k] = riscv_place(cut, at)
+          end
           rels[k + 1] = rels[k + 1] >> 32 << 32 if rels[k + 1] & 0xffffffff == 43
           k += 3
         end
@@ -55,7 +78,8 @@ module Nfld
         unless cut.nil?
           value = @symtab[3 * i + 1]
           at = riscv_place(cut, value)
-          @symtab[3 * i + 2] = riscv_place(cut, value + @symtab[3 * i + 2]) - at
+          size = @symtab[3 * i + 2] # (none: a label, as nearly all of them are)
+          @symtab[3 * i + 2] = riscv_place(cut, value + size) - at if size != 0
           @symtab[3 * i + 1] = at
         end
         i += 1
@@ -65,11 +89,13 @@ module Nfld
       cuts
     end
 
-    # [places, gone, total, the new bytes] of a section; its relocations of the calls that become a jal are made that
+    # [places, gone, total, the new bytes, whether the places are in order] of a section; its relocations of the calls that
+    # become a jal are made that
     def riscv_cut(s, rels, short)
       places = []
       gone = []
       total = 0
+      ordered = true
       text = "".b
       from = 0 # (of the old bytes not yet in text)
       last = 0
@@ -92,6 +118,7 @@ module Nfld
           text << "\x01\0".b if keep % 4 == 2
           from = off + pad
           if keep < pad
+            ordered = false if !places.empty? && off + keep < places[-1]
             places << off + keep
             total += pad - keep
             gone << total
@@ -123,6 +150,7 @@ module Nfld
           end
           from = off + old
           if kept < old
+            ordered = false if !places.empty? && off + kept < places[-1]
             places << off + kept
             total += old - kept
             gone << total
@@ -131,29 +159,14 @@ module Nfld
         k += 3
       end
       text << @data.byteslice(s.pos + from, s.size - from)
-      [places, gone, total, text]
+      [places, gone, total, text, ordered]
     end
 
     # The register that the instruction of 4 bytes at `at` of s writes
     def riscv_rd(s, at) = (@data.getbyte(s.pos + at) >> 7) | (@data.getbyte(s.pos + at + 1) & 15) << 1
 
-    # Where the byte at `at` went
-    def riscv_place(cut, at)
-      places = cut[0]
-      low = 0
-      high = places.size
-      while low < high # (the first cut at or behind it)
-        mid = (low + high) / 2
-        if places[mid] < at then low = mid + 1
-        else high = mid
-        end
-      end
-      return at if low == 0
-      before = low == 1 ? 0 : cut[1][low - 2]
-      went = cut[1][low - 1] - before
-      inside = at - places[low - 1]
-      at - before - (inside < went ? inside : went)
-    end
+    # Where the byte at `at` went (the search is NfldCodec's: C in the compiled linker, which asks half a million times)
+    def riscv_place(cut, at) = NfldCodec.riscv_place(cut[0], cut[1], at)
 
     # A copy of the object's bytes of its own, that new ones can be added to (a member's are its archive's)
     def riscv_own_data
@@ -251,7 +264,23 @@ module Nfld
         found << obj.sections[i] << cut
         moved[obj.sections[i]] = cut
       end
-      obj.symbols.each_with_index { |sym, i| riscv_moved(obj, sym, moved) if i < obj.first_global && !sym.nil? } unless moved.empty?
+      return found if moved.empty?
+      # (the local symbols that something has asked for: few of a file's labels, which come section by section)
+      symbols = obj.symbols
+      count = obj.first_global < symbols.size ? obj.first_global : symbols.size
+      section = nil
+      cut = nil
+      i = 0
+      while i < count
+        sym = symbols[i]
+        i += 1
+        next if sym.nil?
+        unless sym.section.equal?(section)
+          section = sym.section
+          cut = section.nil? ? nil : moved[section]
+        end
+        riscv_move(obj, sym, cut) unless cut.nil?
+      end
       found
     rescue StandardError => e # (raised by the caller, in the objects' order: a part that fails is not run again)
       e
@@ -383,9 +412,12 @@ module Nfld
 
     def riscv_moved(obj, sym, moved)
       cut = sym.section.nil? ? nil : moved[sym.section]
-      return if cut.nil?
+      riscv_move(obj, sym, cut) unless cut.nil?
+    end
+
+    def riscv_move(obj, sym, cut)
       at = obj.riscv_place(cut, sym.value)
-      sym.size = obj.riscv_place(cut, sym.value + sym.size) - at
+      sym.size = obj.riscv_place(cut, sym.value + sym.size) - at if sym.size != 0
       sym.value = at
     end
 

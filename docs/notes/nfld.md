@@ -261,6 +261,16 @@ no `lui` or `auipc` (not in PIE or shared libraries, with `--emit-relocs`, or wi
 placed beside each other for it). GNU ld goes over the code again and again, so it still finds a few more calls in a program
 of more than a megabyte.
 
+Where a byte went once others were cut (`ObjectFile#riscv_place`, a search among the section's cuts) is asked for every
+relocation of the code, every symbol in it (an object of libstdc++ has thousands of `.L` labels) and every addend against its
+section symbols: 720 000 times for a static C++ program of 2.5 MB, a quarter of the relaxation, which is the longest stage of
+that link. The compiled linker's search is a function of `scripts/nfld-codec.c` (`NfldCodec.riscv_place`); a symbol of no size,
+as a label is, is asked for once and not for its end too (290 000 fewer); the relocations of a section, which are in the order
+of their places as the cuts are, are moved by one walk along both; and the local symbols that exist as objects (few of the
+labels) are gone through by number, the section's cut looked up when the section changes. That link's processor time went
+from 297 to 273 ms on four processors and from 239 to 213 ms on one (alternating runs on a busy machine, so the times are
+about twice a quiet one's), with the same output.
+
 **rv32** (`-m elf32lriscv`, `scripts/nfld-elf32.rb`): static programs at fixed addresses. An object is widened to ELF64 as it is
 read and the output narrowed at the end, so the linking is riscv64's; a GOT slot stays 8 bytes, of which `lw` reads the low
 word. Left to another linker: shared libraries and PIE, general-dynamic TLS (`-fPIC` objects with thread-local variables),
