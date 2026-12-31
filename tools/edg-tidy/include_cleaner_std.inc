@@ -15,8 +15,9 @@ static const struct {
     {"cfloat", "FLT_MAX FLT_MIN FLT_EPSILON FLT_DIG DBL_MAX DBL_MIN DBL_EPSILON DBL_DIG LDBL_MAX LDBL_MIN "
                "LDBL_EPSILON"},
     {"cinttypes", "imaxabs imaxdiv imaxdiv_t strtoimax strtoumax PRId8 PRId16 PRId32 PRId64 PRIu8 PRIu16 PRIu32 "
-                  "PRIu64 PRIx8 PRIx16 PRIx32 PRIx64 PRIX32 PRIX64 PRIi32 PRIi64 SCNd32 SCNd64 SCNu64 SCNx64 "
-                  "PRIdPTR PRIuPTR PRIxPTR"},
+                  "PRIu64 PRIx8 PRIx16 PRIx32 PRIx64 PRIX8 PRIX16 PRIX32 PRIX64 PRIi8 PRIi16 PRIi32 PRIi64 "
+                  "PRIo8 PRIo16 PRIo32 PRIo64 SCNd32 SCNd64 SCNu64 SCNx64 PRIdPTR PRIuPTR PRIxPTR PRIdMAX PRIuMAX "
+                  "PRIxMAX"},
     {"climits", "CHAR_BIT CHAR_MAX CHAR_MIN SCHAR_MAX SCHAR_MIN UCHAR_MAX SHRT_MAX SHRT_MIN USHRT_MAX INT_MAX "
                 "INT_MIN UINT_MAX LONG_MAX LONG_MIN ULONG_MAX LLONG_MAX LLONG_MIN ULLONG_MAX MB_LEN_MAX"},
     {"clocale", "setlocale localeconv lconv LC_ALL LC_COLLATE LC_CTYPE LC_MONETARY LC_NUMERIC LC_TIME"},
@@ -46,7 +47,7 @@ static const struct {
     {"cstring", "size_t NULL memchr memcmp memcpy memmove memset strcat strchr strcmp strcoll strcpy strcspn "
                 "strerror strlen strncat strncmp strncpy strpbrk strrchr strspn strstr strtok strxfrm"},
     {"ctime", "size_t NULL tm time_t clock_t timespec CLOCKS_PER_SEC clock difftime mktime time timespec_get "
-              "asctime ctime gmtime localtime strftime"},
+              "asctime ctime gmtime gmtime_r localtime localtime_r strftime"},
     {"cuchar", "size_t mbrtoc16 c16rtomb mbrtoc32 c32rtomb mbstate_t"},
     {"cwchar", "size_t NULL wchar_t wint_t mbstate_t WEOF WCHAR_MIN WCHAR_MAX wcslen wcscpy wcsncpy wcscmp wcsncmp "
                "wcschr wcsrchr wcsstr wmemcpy wmemset wmemcmp wmemchr wmemmove fwprintf wprintf swprintf mbrtowc "

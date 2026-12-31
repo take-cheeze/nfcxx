@@ -827,8 +827,10 @@ void check_control_flow(const SourceBuffer &buf,
     bool is_for = toks[i].is_id("for");
     bool is_while = toks[i].is_id("while") && !is_do_while(toks, i);
     bool is_else = toks[i].is_id("else");
+    /* `do stmt; while (...)`: only its braces. */
+    const bool is_do = do_braces && toks[i].is_id("do");
 
-    if (!is_if && !is_for && !is_while && !is_else) continue;
+    if (!is_if && !is_for && !is_while && !is_else && !is_do) continue;
 
     size_t head_end = i;
     size_t body_start = std::string::npos;
@@ -841,6 +843,9 @@ void check_control_flow(const SourceBuffer &buf,
       if (rp == std::string::npos || rp + 1 >= n) continue;
       head_end = rp;
       body_start = rp + 1;
+    } else if (is_do) {
+      if (i + 1 >= n) continue;
+      body_start = i + 1;
     } else {
       /* else */
       if (i + 1 >= n) continue;
@@ -871,14 +876,14 @@ void check_control_flow(const SourceBuffer &buf,
         d.message = "potentially unintended semicolon";
         out.push_back(std::move(d));
       }
-      continue;
+      /* An empty statement still wants braces. */
     }
 
     /* 2. readability-braces-around-statements */
     bool keep_primary = true, keep_google = true;
     const auto macro = macro_shapes.find(toks[body_start].text);
     const char shape = macro == macro_shapes.end() ? 0 : macro->second;
-    if (do_braces && toks[body_start].kind != EDG_TOK_SEMI) {
+    if (do_braces) {
       const bool braced = toks[body_start].kind == EDG_TOK_LBRACE || shape == '{';
       const size_t body_end = find_statement_end(toks, body_start);
       long long span = 0;
@@ -904,7 +909,7 @@ void check_control_flow(const SourceBuffer &buf,
     /* In a macro's argument clang-tidy cannot find where an `if` or a `while`
        head ends, and says nothing; a `for` it places by its body. */
     if (do_braces && toks[body_start].kind != EDG_TOK_LBRACE && shape != '{' &&
-        toks[body_start].kind != EDG_TOK_SEMI && keep_primary && (is_for || !in_argument[i])) {
+        keep_primary && (is_for || is_do || !in_argument[i])) {
       size_t body_end = find_statement_end(toks, body_start);
       Diagnostic d;
       d.file = buf.path;
@@ -928,7 +933,7 @@ void check_control_flow(const SourceBuffer &buf,
     }
 
     /* 3 & 4: branch-clone & else-after-return on `if` */
-    if (is_if && (do_clone || do_else_after_ret)) {
+    if (is_if && toks[body_start].kind != EDG_TOK_SEMI && (do_clone || do_else_after_ret)) {
       size_t then_end = find_statement_end(toks, body_start);
       if (then_end != std::string::npos && then_end + 1 < n &&
           toks[then_end + 1].is_id("else")) {

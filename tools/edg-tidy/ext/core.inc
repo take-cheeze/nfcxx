@@ -631,6 +631,17 @@ static void core_global_initializers(a_scope_ptr s) {
   auto candidate = [&](a_variable_ptr v) {
     if (v->compiler_generated || v->storage_class == sc_extern) return;
     if (v->init_kind == initk_none) return;
+    /* clang-tidy wants the variable directly in the translation unit, a
+       namespace or a class: not in a linkage specification. */
+    if (s->kind == sck_file && v->source_corresp.name_linkage == (a_name_linkage_kind)nlk_external) return;
+    for (a_source_sequence_entry_ptr e = s->source_sequence_list; e != NULL; e = e->next) {
+      if (e->entity.kind != iek_linkage_spec_block) continue;
+      const a_linkage_spec_block *b = (const a_linkage_spec_block *)e->entity.ptr;
+      if (v->source_corresp.decl_position.seq >= b->position.seq &&
+          v->source_corresp.decl_position.seq <= b->end_position.seq) {
+        return;
+      }
+    }
     /* tier2_checks.cc keeps it if the initializer names one of these. */
     tidy_report(&v->source_corresp.decl_position, "cppcoreguidelines-interfaces-global-init",
                 "initializing non-local variable", undefined.c_str());
