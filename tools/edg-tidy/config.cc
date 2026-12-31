@@ -747,6 +747,11 @@ const std::string *find_option(const std::string &check, const std::string &name
       if (const std::string *v = look(ci.name)) return v;
     }
   }
+  /* clang-tidy also reads this one without a check's name. */
+  if (name == "IncludeStyle") {
+    const auto it = g_options.find(name);
+    if (it != g_options.end()) return &it->second;
+  }
   return nullptr;
 }
 
