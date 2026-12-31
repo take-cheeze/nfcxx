@@ -323,10 +323,17 @@ static void core_check_member_init(a_routine_ptr rout) {
     an_expr_node_ptr e = s->expr;
     /* clang-tidy leaves alone a statement that makes a temporary (its
        ExprWithCleanups), which a lambda does too. */
-    if (e->kind == enk_object_lifetime) continue;
-    bool lambda = false;
-    core_walk(e, [&](an_expr_node_ptr x) { lambda = lambda || x->kind == enk_lambda; });
+    /* EDG also gives `new T[n]` a lifetime, to free it on a throw. */
+    bool lambda = false, allocates = false;
+    core_walk(e, [&](an_expr_node_ptr x) {
+      lambda = lambda || x->kind == enk_lambda;
+      allocates = allocates || x->kind == enk_new_delete;
+    });
     if (lambda) continue;
+    if (e->kind == enk_object_lifetime) {
+      if (!allocates) continue;
+      e = e->variant.object_lifetime.expr;
+    }
     /* `s = "x";` with a class operator= returns a reference that is then dropped. */
     if (e != NULL && e->kind == enk_operation && core_callee(e) == NULL &&
         e->variant.operation.kind != eok_assign && e->variant.operation.operands != NULL &&

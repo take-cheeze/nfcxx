@@ -20,6 +20,7 @@ cat > "$ctfix4/macro_parentheses.cpp" <<'CPP'
 #define B7(T) static_cast<T*>(0)
 #define C1 std::vector<int*>
 #define C4(T) void f(T& r)
+#define C6(x) total = x;
 int main() {}
 CPP
 "$BIN" --semantic --fix --checks='-*,bugprone-macro-parentheses' "$ctfix4/macro_parentheses.cpp" -- -std=c++17 > /dev/null 2>&1 || true
@@ -37,6 +38,7 @@ assert_eq "ct fix macro_parentheses" "$(cat "$ctfix4/macro_parentheses.cpp")" "$
 #define B7(T) (static_cast<T*>(0))
 #define C1 std::vector<int*>
 #define C4(T) void f(T& r)
+#define C6(x) total = x;
 int main() {}
 CPP
 )"
@@ -94,6 +96,11 @@ A::A(long) {
   for (int x : v) n = x;
   m = true;
 }
+struct V { int i; V() : i(0) {} };
+struct B { V *s; B(); };
+B::B() {
+  s = new V[8];
+}
 CPP
 "$BIN" --semantic --fix --checks='-*,cppcoreguidelines-prefer-member-initializer' "$ctfix4/member_initializer.cpp" -- -std=c++17 > /dev/null 2>&1 || true
 assert_eq "ct fix member_initializer" "$(cat "$ctfix4/member_initializer.cpp")" "$(cat <<'CPP'
@@ -118,6 +125,11 @@ A::A(int) : q(p) {
 }
 A::A(long) : m(true) {
   for (int x : v) n = x;
+  
+}
+struct V { int i; V() : i(0) {} };
+struct B { V *s; B(); };
+B::B() : s(new V[8]) {
   
 }
 CPP

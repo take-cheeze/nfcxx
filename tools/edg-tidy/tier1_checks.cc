@@ -611,6 +611,7 @@ void check_macro_parentheses(const SourceBuffer &buf,
       if (one_of(p, {"#", "##"}) || n.text == "##") continue;
       if (one_of(p, {".", "->", "::", "->*", ".*"}) || n.text == "::") continue;
       if (p.kind == EDG_TOK_STRING || n.kind == EDG_TOK_STRING) continue;
+      if (one_of(p, {"=", "return"}) && n.text == ";") continue;
       /* A template argument, a cast to a pointer, and the name in a declaration. */
       if (one_of(p, {"<", ","}) && one_of(n, {">", ","})) continue;
       if (n.text == "*" && i + 2 < b.size() && b[i + 2].text == ")") continue;
