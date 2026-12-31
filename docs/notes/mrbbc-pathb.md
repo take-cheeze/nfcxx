@@ -3934,6 +3934,21 @@ receivers, items that are no small integers, a creator that is a block and one w
 `add` (times), `dot` (each_with_index) and `total` (each) over 4,096 items, 20,000 times: 2.7 s with the block called
 for each item, 0.13 s with the chunks and `-V -Yd`, 0.21 s where the processor has no AVX2.
 
+**Blocks that make a value** (`a.map { |x| x * 2 + 1 }`, `a.sum { |x| x * x }`, `(0...n).map { |i| a[i] + b[i] }`,
+`(m..n).sum { |i| a[i] * b[i] }`). The value of the block is the tree its `RETURN` gives. For `map` the chunks store
+it at the counter in the Array the iterator is filling (the slot's value 7, which `mrbbc_it_begin` made with room for
+every item): the guard tests that this Array is as long as the counter (so the Array's item at the counter is the next
+one `mrbbc_it_push` would write; a Range that does not start at 0 leaves the chunks out), and that it has room; the
+first pass tests each value as for a store, and the commit writes the Array's new length. For `sum` the slot's
+accumulator (value 7 too) is a register of the body that the block's value is added to: a reduction, which leaves the
+chunks where the total is no small Integer (a Float, a total past the small range), so the compensation the runtime
+keeps for Floats is never theirs to update. Of a Range the slot's kind carries the runtime's `IT_SRC_RANGE`, the
+block's parameter is the counter and the limit is the slot's value 1, as for `each`. A `sum` from a value
+(`a.sum(1) { }`) is the runtime's. `vec_loops_blocks.rb` runs these as it runs the others, and with a block that both
+sums into a local and gives a value; `vec_loops_blocks_own.rb` has a `map` and a `sum` of the program's.
+`a.map { |x| x * 2 + 1 }` and `a.sum { |x| x * x }` over 4,096 items, 20,000 times: 1.84 s with the block called for
+each item, 0.11 s with the chunks and `-V -Yd`, 0.18 s where the processor has no AVX2.
+
 Not done:
 
 - Float items (a flat buffer of doubles, in place of the word 8 and `fd`), a shift by more than a constant, `%`,
@@ -3943,9 +3958,9 @@ Not done:
 - A step other than 1, a loop that counts down, an index that is more than the counter and a constant (`a[n - i]`,
   `a[i * 2]`), and a loop that starts where an index is below 0 (`a[i - 1]` from `i = 0`: the chunks are tried once,
   where the loop is entered).
-- `map`, `select`, `inject`, `sum` and the other block forms that make a value (the result is the iterator's, in its
-  slot), `downto` and `step`, a block with a condition, `break` or `next`, a block in a block that reads a local two
-  frames out (`GETUPVAR` of level 1), and `until`.
+- `select`, `inject`, `count`, `each_with_object` and a `sum` from a value, `downto` and `step`, a block with a
+  condition, `break` or `next`, a block in a block that reads a local two frames out (`GETUPVAR` of level 1), and
+  `until`.
 
 #### Float block results and Float readers
 

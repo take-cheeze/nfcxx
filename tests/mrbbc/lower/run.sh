@@ -1146,10 +1146,12 @@ x|1||    c.setbyte(i, a.getbyte(i + 2) + 1)
 0|0||    a.setbyte(i, a.getbyte(i - 1))
 x|1||    c.setbyte(i, (a.getbyte(i) >> 4) | (a.getbyte(i) << 4))
 VEC
-# The block of an inline iterator (times, upto, each, each_with_index, each_index) whose body is such a loop's: the chunks
+# The block of an inline iterator (times, upto, each, each_with_index, each_index, map, sum) whose body is such a loop's: the chunks
 # come after mrbbc_it_begin, start at the slot's index and leave it for the iterator, which calls the block for the rest.
 # each has the chunks of an Array's (the parameter is the item) and of a Range's (the counter) where both read as loops.
-# Not a block with a jump (a condition, break, next), a call, self, a local of a frame further out, or map.
+# map's items go into the slot's Array and sum's into its accumulator; of a Range, where the counter is the parameter, too.
+# Not a block with a jump (a condition, break, next), a call, self, a local of a frame further out, select, inject or a
+# sum from a value.
 # vec_loops_blocks*.rb run them with other receivers and with a times and an each_with_index of the program's.
 vec_table 'def f(a, b, c, n)\n  s = 0\n%b\n  s\nend\nf([1], [2], [3], 1)\n' << 'VEC'
 1|1||  n.times { |i| c[i] = a[i] + b[i] }
@@ -1162,14 +1164,23 @@ vec_table 'def f(a, b, c, n)\n  s = 0\n%b\n  s\nend\nf([1], [2], [3], 1)\n' << '
 1|1||  1.upto(n) { |i| c[i] = a[i - 1] + 1 }
 1|1||  a.each_with_index { |x, i| a[i] = x * 3 }
 x|1||  n.times { |i| c.setbyte(i, a.getbyte(i) ^ 90) }
+1|1||  c = a.map { |x| x * 2 + 1 }
+0|1||  c = a.map { |x| x }
+1|1||  c = (0...n).map { |i| a[i] + b[i] }
+1|0||  s = a.sum { |x| x * x }
+1|0||  s = (0...n).sum { |i| a[i] * b[i] }
+1|1||  c = a.map { |x| s += x; x >> 1 }
 0|0|--no-vec-loops|  n.times { |i| c[i] = a[i] + b[i] }
 0|0||  n.times { |i| c[i] = a[i] + b[i] if i > 2 }
 0|0||  n.times { |i| c[i] = a[i] + g(i) }
 0|0||  n.times { |i| a[i + 1] = a[i] }
 0|0||  a.each { |x| s = x - s }
 0|0||  n.times { |i| [1].each { |y| c[i] = a[i] + y } }
-0|0||  c = a.map { |x| x + 1 }
 0|0||  n.downto(1) { |i| c[i] = a[i] }
+0|0||  c = a.map { |x| x > 2 ? x : 0 }
+0|0||  c = a.select { |x| x }
+0|0||  s = a.sum(1) { |x| x * x }
+0|0||  s = a.inject(0) { |t, x| t + x }
 VEC
 
 # ARY_INCLUDE further away: the argument is an instance variable, a constant, a literal, a sum of Strings, or a call with a block.

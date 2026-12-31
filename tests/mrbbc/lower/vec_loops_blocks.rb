@@ -1,5 +1,5 @@
-# VEC_LOOPS of a block: the first iterations of times, upto, each, each_with_index and each_index run as chunks in the
-# creator's frame, and the iterator calls the block for the rest. The chunks run where the receiver is the iterator's own
+# VEC_LOOPS of a block: the first iterations of times, upto, each, each_with_index, each_index, map and sum run as chunks
+# in the creator's frame (map's items go into the iterator's Array, sum's into its accumulator), and the iterator calls the block for the rest. The chunks run where the receiver is the iterator's own
 # (an Array, an Integer, a Range of Integers) and what a `while` loop's chunks assume holds.
 
 def add(a, b, c, n)
@@ -77,6 +77,18 @@ def last_seen(a, c)   # a local the block only writes: the last iteration is the
   last = nil
   a.each_with_index { |x, i| last = x; c[i] = x - 1 }
   [last, c[-1]]
+end
+
+def twice(a) = a.map { |x| x * 2 + 1 }
+def squares(a) = a.sum { |x| x * x }
+def plus_size(a, b) = a.map { |x| x + b.size }
+def copy(a) = a.map { |x| x }
+def range_map(a, b, from, to) = (from...to).map { |i| a[i] + b[i] }   # the items start at the Array's 0: chunks from 0 only
+def range_squares(a, from, to) = (from..to).sum { |i| a[i] * a[i] }
+def map_and_sum(a)
+  s = 0
+  r = a.map { |x| s += x; x >> 1 }
+  [s, r]
 end
 
 def bytes_of(s, d)
@@ -162,6 +174,24 @@ try("in block") { in_block(N) }
 try("kept") { kept(base, Array.new(N, 0)) }
 try("with break") { with_break(base) }
 try("with self") { with_self(base, Array.new(N, 0)) }
+try("twice") { twice(base) }
+try("squares") { squares(base) }
+try("plus size") { plus_size(base, other) }
+try("copy") { r = copy(base); [r == base, r.equal?(base), r.size] }
+try("map and sum") { s, r = map_and_sum(base); [s, r.size, checksum(r)] }
+try("range map") { range_map(base, other, 0, N) }
+try("range map part") { range_map(base, other, 7, N - 7) }
+try("range map none") { range_map(base, other, 5, 5) }
+try("range map past the end") { range_map(base, other, 0, N + 2) }
+try("range squares") { range_squares(base, 0, N - 1) }
+try("range squares part") { range_squares(base, 300, 1100) }
+try("twice of none") { twice([]) }
+try("twice of one") { twice([4]) }
+try("squares of none") { squares([]) }
+try("twice of a Range") { twice(1..2000) }
+try("squares of a Range") { squares(1..2000) }
+try("twice of a Hash") { twice({ 1 => 2 }) }
+try("twice frozen") { r = twice(base.dup.freeze); [r.frozen?, r.size] }
 
 # other receivers of the same calls
 try("each of a Hash") { total({ 1 => 2 }) }                        # a pair
@@ -199,12 +229,21 @@ try("one Array") { one = base.dup; add(one, one, one, N) }
     try("range sum #{at} #{bad.inspect}") { range_sum(a, 0, N) }
     try("in place #{at} #{bad.inspect}") { in_place(a) }
     try("two sums #{at} #{bad.inspect}") { two_sums(a) } unless bad.is_a?(Float)   # (mruby takes Integer ^ Float)
+    try("twice #{at} #{bad.inspect}") { r = twice(a); [r.size, r[at], r[at - 1], r[-1]] }
+    try("squares #{at} #{bad.inspect}") { squares(a) }
+    try("copy #{at} #{bad.inspect}") { r = copy(a); [r.size, r[at], r == a] }
+    try("range map #{at} #{bad.inspect}") { r = range_map(a, other, 0, N); [r.size, r[at], r[-1]] }
+    try("range squares #{at} #{bad.inspect}") { range_squares(a, 0, N - 1) }
   end
 end
 big = Array.new(N) { |i| 2**60 + i }
 try("total big") { total(big) }
 try("dot big") { dot(big, big) }
 try("floats") { total(Array.new(N) { |i| i * 0.25 }) }
+try("twice big") { twice(big) }
+try("squares big") { squares(big) }
+try("twice floats") { twice(Array.new(N) { |i| i * 0.25 }) }
+try("squares floats") { squares(Array.new(N) { |i| i * 0.25 }) }
 
 bytes = (0...N).map { |i| (i * 7 + i / 3) % 256 }.pack("C*")
 try("bytes of") { bytes_of(bytes, "\0" * N).bytes }
