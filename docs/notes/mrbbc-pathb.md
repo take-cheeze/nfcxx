@@ -6331,6 +6331,18 @@ step of 3, an index `6 * y + x` and `i - base`, a `next` before the step and a b
 Measured on DOOM Ruby (instructions a frame, callgrind): `draw_span` 8.84M to 5.51M (about 150 to 93 instructions a
 pixel), `draw_wall_column_ex` 3.58M to 2.80M, the frame 64.4M to 60.3M.
 
+**What is left a pixel, and why the loops are not vectorized.** Of `draw_span`'s 3461 instructions a call, 84 run once a
+pixel (109 with the call's own setup spread over its pixels). Some 30 of them read the three boxed Floats of the tables
+(the unboxed-item test, the Float's kind test and the load), 16 the two `to_i & 63` (two compares each, then `cvttsd2si`),
+and the rest the texel, `cmap[color]` and the store. The counter-indexed reads of the second copy load from the items
+pointer kept in a register; only an index from an item (`cmap[color]`) still loads its Array's length and pointer, two
+loads that a register kept for them would mostly trade for spill reloads. A typed Float buffer does not help here: `fd`
+items are tagged one by one and boxed for good at the runtime's first read, and these tables are not made of them.
+`draw_wall_column_ex` lost 8 of some 76 a pixel to the QBE emitter testing a `%` divisor with one compare. Vector code would
+need gathers through the boxed Floats with a kind test a lane, and vector types that the IR, QBE and the three backends do
+not have (`vec.cpp` and VEC_LOOPS take loops of Integers without such tests), for loops that are about 7% of the frame
+together; it is not expected to pay.
+
 ### DOOM Ruby's render benchmark
 
 `tests/bc2cpp/run_doom.sh` builds [DOOM Ruby](https://github.com/khasinski/doom)'s headless benchmark (`bin/doom --bench`:
