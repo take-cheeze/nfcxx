@@ -159,7 +159,10 @@ they run side by side in one leg (`run_parallel.sh`, which prints each suite's t
   build the library objects in the same directory at once.
 - A suite may join when it works in a temporary directory, and what it builds on first use is renamed into place or locked. The
   profiler's tests share `build/prof` and some measure the machine, so they run alone at the end.
-- The long legs (`mrbc-rb`, Path B stage 3) stay as they are: one more suite there would lengthen the whole run.
+- The long legs (`mrbc-rb`, Path B stage 3) take no more suites: one more there would lengthen the whole run. Stage 3 is three
+  legs (translation validation and hosted, the JIT, the other targets with debug information and the vectorizer) and the
+  prelude's programs two shards (`MRBBC_PRELUDE_SHARD`): in one leg each they took 47 and 30 minutes of a run whose next
+  Linux leg takes 26.
 
 Do not test `matrix.name` in a step's `if:`. The step that restores Chromium for the SYCL leg did, and has not run since the leg
 was renamed; it tests the entry's `playwright` key now, and `tests/ci/scope_check.rb` refuses the other form.

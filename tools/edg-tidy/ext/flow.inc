@@ -795,7 +795,9 @@ class Analysis {
     const int cls = ot != NULL ? class_of(ot) : CLS_NONE;
     if (cls == CLS_OPTIONAL || cls == CLS_STATUSOR) {
       if (c.name == "operator*" || c.name == "operator->" || c.name == "value" || c.name == "ValueOrDie") {
-        access(e, c, cls, s);
+        if (c.name != "value" || !edg_tidy_option_bool("bugprone-unchecked-optional-access", "IgnoreValueCalls", FALSE)) {
+          access(e, c, cls, s);
+        }
       } else if (c.name == "operator=" || c.name == "reset" || c.name == "emplace" || c.name == "swap") {
         Loc l = object_loc(c);
         if (l.kind != LOC_KNOWN) return;

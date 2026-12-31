@@ -178,7 +178,13 @@ struct Concatenations : bp::Visitor {
   void expr(an_expr_node_ptr e) override { concatenation(e); }
 };
 
+/* StrictMode: concatenations outside loops count too. */
+static bool strict_concatenation() {
+  return edg_tidy_option_bool("performance-inefficient-string-concatenation", "StrictMode", FALSE);
+}
+
 static void loop_statement(a_statement_ptr s) {
+  if (strict_concatenation()) return; /* routine() sees every statement */
   if (s->kind != stmk_while && s->kind != stmk_end_test_while && s->kind != stmk_for && s->kind != stmk_range_based_for) return;
   Concatenations found;
   bp::Walker walk(found);
@@ -312,6 +318,11 @@ static void routine(a_routine_ptr r, a_type_ptr) {
   Locals locals;
   bp::Walker walk(locals);
   walk.body(r);
+  if (strict_concatenation()) {
+    Concatenations found;
+    bp::Walker all(found);
+    all.body(r);
+  }
 }
 
 static void scope_variables(a_scope_ptr s) {

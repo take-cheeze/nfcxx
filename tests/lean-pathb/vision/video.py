@@ -39,6 +39,7 @@ COMMANDS = [
     "-i hd.mp4 -vf unsharp,scale=160:90 -c:v libx264 -crf 18 OUT.mp4", "-i hd.mp4 -vf hflip -c:v ffv1 -c:a copy OUT.mkv", "-i hd.mp4 -vf scale=200:-2,format=yuv444p -c:v ffv1 -an OUT.mkv",
     "-i hd.mp4 -vf format=gbrp,curves=vintage -c:v ffv1 OUT.mkv", "-i hd.mp4 -vf format=gbrp,colorbalance=rs=.2 -pix_fmt yuv420p -c:v libx264 -preset veryfast OUT.mp4",
     "-i hd.mp4 -vf eq=contrast=1.2 -t 0.5 -c:v ffv1 OUT.mkv", "-i hd.mp4 -vf avgblur=3 -frames:v 7 -c:v ffv1 -an OUT.mkv", "-i hd.mp4 -s 100x80 -c:v ffv1 OUT.mkv",
+    "-i hd.mp4 -vf scale=640:480,pixscope=x=.2:y=.7 -frames:v 5 -c:v ffv1 -an OUT.mkv",
     "-i hd.mp4 -filter_complex split[a][b];[b]scale=iw/2:ih/2,negate[c];[a][c]overlay=W-w:H-h -c:v libx264 OUT.mp4",
     "-i sd.mkv -vf crop=100:80,transpose=1 -c:v libx264 OUT.mp4", "-i sd.mkv -vf pad=200:160:-1:-1:navy -c:v ffv1 OUT.mkv", "-i sd.mkv -vf scale=80:60 -c:v rawvideo OUT.avi",
     "-i full.mkv -vf scale=80:60 -c:v ffv1 OUT.mkv", "-i full.mkv -vf boxblur -c:v ffv1 OUT.mkv", "-i full.mkv -vf format=gbrp -c:v ffv1 OUT.mkv",
@@ -60,7 +61,7 @@ COMMANDS = [
     ,"-i hd.mp4 -vf fade=t=in:st=0:d=0.5 -c:v ffv1 -an OUT.mkv", "-i hd.mp4 -vf fade=t=out:st=0.33:d=0.4 -c:v ffv1 -an OUT.mkv", "-i sd.mkv -vf fade=in:st=0.1:d=0.5,fade=out:st=0.7:d=0.2 -c:v ffv1 OUT.mkv",
     "-i hd.mp4 -vf fade=in:5:10,fade=out:20:8 -c:v ffv1 -an OUT.mkv", "-i sd.mkv -vf fade=in:s=3:d=0.5 -c:v ffv1 OUT.mkv", "-i sd.mkv -vf fade=in:st=0.37:n=7 -c:v ffv1 OUT.mkv",
     "-i sd.mkv -vf trim=start_frame=4,fade=in:0:5 -c:v ffv1 OUT.mkv", "-i sd.mkv -vf fade=in:0:5,tmix -c:v ffv1 OUT.mkv",
-    "-i sd.mkv -vf tmidequalizer=3 -c:v ffv1 OUT.mkv", "-i sd.mkv -vf framerate=fps=60 -c:v ffv1 OUT.mkv", "-i hd.mp4 -vf framerate=fps=60000/1001 -c:v ffv1 -an OUT.mkv", "-i hd.mp4 -vf fps=10 -c:v ffv1 -an OUT.mkv", "-i hd.mp4 -vf fps=60,hflip -c:v libx264 OUT.mp4", "-i sd.mkv -vf fps=30000/1001 -c:v ffv1 OUT.mkv", "-i sd.mkv -vf fps=7:round=up -c:v ffv1 OUT.mkv",
+    "-i sd.mkv -vf tmidequalizer=3 -c:v ffv1 OUT.mkv", "-i hd.mp4 -vf bilateral=sigmaS=5:sigmaR=.2 -c:v ffv1 -an OUT.mkv", "-i sd.mkv -vf dblur=angle=60:radius=9 -c:v ffv1 OUT.mkv", "-i hd.mp4 -vf deblock=alpha=.3:beta=.2:gamma=.2:delta=.2 -c:v ffv1 -an OUT.mkv", "-i sd.mkv -vf framerate=fps=60 -c:v ffv1 OUT.mkv", "-i hd.mp4 -vf framerate=fps=60000/1001 -c:v ffv1 -an OUT.mkv", "-i hd.mp4 -vf fps=10 -c:v ffv1 -an OUT.mkv", "-i hd.mp4 -vf fps=60,hflip -c:v libx264 OUT.mp4", "-i sd.mkv -vf fps=30000/1001 -c:v ffv1 OUT.mkv", "-i sd.mkv -vf fps=7:round=up -c:v ffv1 OUT.mkv",
     "-i sd.mkv -vf fps=fps=12.5:round=down,tmix -c:v ffv1 OUT.mkv", "-i sd.mkv -vf fps=40:eof_action=pass -c:v ffv1 OUT.mkv", "-i sd.mkv -vf fps=film,fade=out:3:9 -c:v ffv1 OUT.mkv",
     "-i sd.mkv -vf deflicker -c:v ffv1 OUT.mkv", "-i hd.mp4 -vf deflicker=s=8:m=qm -c:v libx264 OUT.mp4",
     "-i sd.mkv -vf trim=start_frame=5:end_frame=20,setpts=PTS-STARTPTS -c:v ffv1 OUT.mkv", "-i hd.mp4 -vf trim=start_frame=7,setpts=PTS-STARTPTS,hflip -c:v ffv1 -an OUT.mkv",
@@ -90,6 +91,11 @@ COMMANDS = [
     "-i sd.mkv -i other.mkv -filter_complex streamselect=map=1 -c:v ffv1 OUT.mkv",
     "-i other.mkv -i sd.mkv -filter_complex [1:v][0:v]scale2ref=iw/4:ih/4[a][b];[a]format=yuv420p[c];[b][c]overlay=8:8 -c:v ffv1 OUT.mkv",
     "-i dup.mkv -vf thumbnail=12,setpts=N/FRAME_RATE/TB -c:v ffv1 -an OUT.mkv", "-i dup.mkv -vf thumbnail -frames:v 1 OUT.png", "-i hd.mp4 -vf thumbnail=10,scale=80:45 -frames:v 1 OUT.png",
+    # whole frames and fields back out of a telecine, and a histogram's column for each frame. Both write their frames again, so a
+    # filter behind them reads them at once: without one, ffmpeg's encoder may see a later state at the end of the video
+    "-i tele.mkv -vf detelecine,negate -c:v ffv1 OUT.mkv", "-i sd.mkv -vf detelecine=bottom:32,hflip -c:v ffv1 OUT.mkv",
+    "-i sd.mkv -vf thistogram=w=64,negate -c:v ffv1 OUT.mkv", "-i hd.mp4 -vf thistogram=slide=scroll:d=overlay,negate -c:v libx264 OUT.mp4",
+    "-i sd.mkv -vf format=gbrp,thistogram=w=12:slide=frame:d=parade,hflip -c:v ffv1 OUT.mkv",
     # between the frames, and fields of the frames around
     "-i sd.mkv -vf minterpolate=fps=40:mi_mode=blend:scd_threshold=2 -c:v ffv1 OUT.mkv", "-i hd.mp4 -vf minterpolate=fps=60000/1001:mi_mode=dup -c:v ffv1 -an OUT.mkv",
     # a source (vision_ffmpeg_sources) and the video
@@ -98,10 +104,17 @@ COMMANDS = [
     "-i sd.mkv -filter_complex smptehdbars=s=200x160,format=yuv420p[c];[c][0:v]overlay=12:8:shortest=1 -c:v ffv1 OUT.mkv",
     "-i sd.mkv -filter_complex color=gray:s=176x144,format=yuv420p[c];[c]fade=out:0:9[f];[0:v][f]overlay=shortest=1 -c:v ffv1 OUT.mkv",
     "-i rgb.mkv -filter_complex haldclutsrc=4:r=10,format=gbrp[h];[0:v]format=gbrp[v];[v][h]haldclut=shortest=1 -c:v ffv1 OUT.mkv",
+    # a source that moves (vision_ffmpeg_moving) and the video: each frame goes with the source's frame of its number
+    "-i sd.mkv -filter_complex testsrc2=s=88x72:alpha=160,format=yuva420p[c];[0:v][c]overlay=8:8:shortest=1 -c:v ffv1 OUT.mkv",
+    "-i sd.mkv -filter_complex testsrc=s=176x144:n=2,format=yuv420p[c];[c][0:v]hstack=shortest=1 -c:v ffv1 OUT.mkv",
+    "-i sd.mkv -filter_complex cellauto=s=176x144:seed=4,format=gray,format=yuv420p[c];[0:v][c]blend=all_mode=screen:shortest=1 -c:v ffv1 OUT.mkv",
+    "-i sd.mkv -filter_complex life=s=88x72:seed=4:mold=20:mold_color=blue,format=rgb24,format=yuv420p[c];[0:v][c]overlay=4:4:shortest=1 -c:v ffv1 OUT.mkv",
+    "-i sd.mkv -filter_complex gradients=s=176x144:c0=red:c1=blue:seed=1:speed=0.1,format=rgba,format=yuv420p[c];[0:v][c]vstack=shortest=1 -c:v ffv1 OUT.mkv",
+    "-i sd.mkv -filter_complex sierpinski=s=176x144:seed=2:type=triangle,format=rgb24,format=yuv420p[c];[0:v][c]blend=all_mode=difference:shortest=1 -c:v ffv1 OUT.mkv",
     f"-i sd.mkv -vf fieldhint=hint={HINTS}:mode=pattern -c:v ffv1 OUT.mkv", "-i tele.mkv -vf fieldmatch=order=tff:combmatch=none,realtime=speed=50,cue -c:v ffv1 OUT.mkv",
 ]
 # filters that measure: the lines that ffmpeg prints of them, by each filter, must be those that vision_run.py prints
-MEASURED = "psnr identity msad ssim blackdetect bbox cropdetect scdet freezedetect vmafmotion corr idet siti blurdetect blockdetect blackframe".split()
+MEASURED = "psnr identity msad ssim blackdetect bbox cropdetect scdet freezedetect vmafmotion corr idet siti blurdetect blockdetect blackframe vif".split()
 # ffmpeg first makes a graph once without frames, and these filters say so when they are freed
 EMPTY = (r"\[(?:Parsed_)?idet\S* @ [^\]]*\] [^\n]*(?:Neither: +0 Top: +0 Bottom: +0|TFF: +0 BFF: +0 Progressive: +0 Undetermined: +0)\n"
          r"|\[(?:Parsed_)?siti\S* @ [^\]]*\] SITI Summary:\nTotal frames: 0\n(?s:.*?)Temporal Information:\n(?s:.*?)Min: [^\n]*\n")
@@ -111,6 +124,7 @@ STATS = [*(f"-i sd.mkv -i other.mkv -lavfi {m}" for m in MEASURED[:4]), "-i sd.m
          "-i hd.mp4 -vf bbox=min_val=80", "-i hd.mp4 -vf cropdetect=limit=60:round=2:skip=0:reset=9", "-i full.mkv -vf vmafmotion",
          "-i sd.mkv -vf boxblur,bbox=100,scdet=1,cropdetect=skip=1",
          "-i sd.mkv -i other.mkv -lavfi corr", "-i rgb.mkv -i rgb.mkv -lavfi [0]split[a][b];[b]boxblur=2[c];[a][c]corr",
+         "-i sd.mkv -i other.mkv -lavfi vif", "-i hd.mp4 -i hd.mp4 -lavfi [0]split[a][b];[b]avgblur=3[c];[a][c]vif",
          "-i tele.mkv -vf idet", "-i field.mkv -vf format=gray,idet=intl_thres=1:prog_thres=1:rep_thres=1", "-i hd.mp4 -vf idet",
          "-i sd.mkv -vf siti=print_summary=1", "-i full.mkv -vf siti=print_summary=1", "-i hd.mp4 -vf blurdetect",
          "-i sd.mkv -vf blurdetect=high=0.05:low=0.01:radius=3:block_width=32:block_height=16:block_pct=30", "-i rgb.mkv -vf blockdetect=planes=7",
@@ -121,7 +135,8 @@ STATS_REFUSED = ["-i sd.mkv -vf bbox -frames:v 3", "-i sd.mkv -vf tmix,bbox", "-
 REFUSED = ["-i sd.mkv -filter_complex color,format=yuv420p -c:v ffv1 OUT.mkv", "-i sd.mkv -filter_complex color=r=10,format=yuv420p[c];[0:v][c]overlay=shortest=1 -c:v ffv1 OUT.mkv", "-i sd.mkv -vf trim=start_frame=3,fade=st=1 -c:v ffv1 OUT.mkv", "-i sd.mkv -vf yadif=1,lagfun -c:v ffv1 OUT.mkv", "-i sd.mkv -vf lagfun,framestep=2 -c:v ffv1 OUT.mkv", "-i dup.mkv -vf mpdecimate -c:v ffv1 OUT.mkv", "-i dup.mkv -vf thumbnail -c:v ffv1 OUT.mkv", "-i dup.mkv -vf decimate,setpts=N/FRAME_RATE/TB -c:v ffv1 OUT.mkv", "-i sd.mkv -vf select=not(mod(n\\,3)) -c:v ffv1 OUT.mkv", "-i sd.mkv -vf split[a][b];[a][b]interleave -c:v ffv1 OUT.mkv", "-i sd.mkv -vf delogo=20:20:30:20 -c:v ffv1 OUT.mkv", "-i sd.mkv -vf telecine -c:v ffv1 OUT.mkv", "-i sd.mkv -vf untile=2x2 -c:v ffv1 OUT.mkv", "-i field.mkv -vf yadif -c:v ffv1 OUT.mkv", "-i sd.mkv -vf tinterlace=6 -c:v ffv1 OUT.mkv", "-i rgb.mkv -vf crop=160:120,negate -c:v libx264 OUT.mp4", "-i hd.mp4 -vf hflip -c:v mjpeg -pix_fmt yuvj420p OUT.avi", "-i vfr.mkv -vf hflip OUT.mkv", "-i hd.mp4 -vf hflip -r 10 OUT.mkv", "-ss 1 -i hd.mp4 -vf hflip OUT.mkv", "-i none.mp4 -vf hflip OUT.mkv",
            "-i sd.mkv -i hd.mp4 -filter_complex vstack -c:v ffv1 OUT.mkv", "-i sd.mkv -i other.mkv -filter_complex overlay=eof_action=pass -c:v ffv1 OUT.mkv",
            "-i sd.mkv -i other.mkv -filter_complex [0:v]tmix[a];[a][1:v]hstack -c:v ffv1 OUT.mkv", "-i sd.mkv -i other.mkv -filter_complex [0:v][1:v]xfade -c:v ffv1 OUT.mkv",
-           "-i sd.mkv -i other.mkv -filter_complex framepack=sbs -c:v ffv1 OUT.mkv"]
+           "-i sd.mkv -i other.mkv -filter_complex framepack=sbs -c:v ffv1 OUT.mkv",
+           "-i sd.mkv -i other.mkv -filter_complex testsrc=s=176x144,format=yuv420p[c];[0:v][1:v]hstack[h];[c][h]vstack=shortest=1 -c:v ffv1 OUT.mkv"]
 
 
 def ff(*args):

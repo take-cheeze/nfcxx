@@ -46,6 +46,7 @@ FORWARDS = [
   %w[mrbbc_send1_more mrbbc_send1_more which],
   %w[mrbbc_blk_misc mrbbc_blk_misc which],
   %w[mrbbc_iter mrbbc_iter method],
+  %w[mrbbc_iter iter_slow method], # mrbbc_iter's own method (the general body behind its Array/Set#each fast path)
   %w[mrbbc_core_more mrbbc_core_more which],
   %w[mrbbc_reflect mrbbc_reflect_u which]
 ].freeze

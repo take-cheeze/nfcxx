@@ -194,10 +194,52 @@ def _vectorscope(g, planes, a):
     return out
 
 
+def _thistogram(g, planes, a):
+    """vf_histogram.c as thistogram. The frame's planes, then the picture so far and the column of the next frame + 1 as a low and
+    a high byte, all answered again behind the picture: at the column of this frame, 255 at the top to 0, how often each value
+    is in a component, in float32, the most frequent one being 255 and none 0 (128 in U and V). It goes into the plane of the component alone."""
+    planes, state = planes[:-5], planes[-5:]
+    width, display, slide = a["width"], a["display"], a["slide"]  # display: 0 overlay, 1 parade, 2 stack; slide: see _thistogram
+    n = len(a["order"])
+    w, h = width * (n if display == 1 else 1), 256 * (n if display == 2 else 1)
+    seen = g.add(state[3], g.mul(state[4], 256))
+    x = g.clamp(g.add(seen, -1), 0, 65535)
+    there = g.taken(seen, g.flat(h, w, 0))
+    out = [g.where("Greater", there, 0, state[p], g.flat(h, w, a["bg"][p])) for p in range(3)]
+    at = g.taken(g.clamp(x, 0, width - 1), g.flat(h, w, 0))  # 1x1 spread over the picture
+    if slide == 2:
+        at = g.flat(h, w, 0)
+    for m, p in enumerate(a["order"]):
+        c = _counts(g, planes[p])
+        most = g.clamp(_spread(g, _whole_plane(g, c, "max"), c), 1, planes[p].h * planes[p].w)
+        if planes[p].h * planes[p].w * 255 >= 2 ** 31:
+            raise ValueError("thistogram: the frame is too large")
+        start = a["start"][p]  # U and V begin at the middle
+        value = g.clamp(g.add((g.real(g.mul(c, 255 - start)) / g.real(most)).lrint(), start), 0, 255)
+        top, left = 256 * m * (display == 2), width * m * (display == 1)
+        if slide == 2:
+            out[p] = g.beside(g.pick(out[p], 3, range(1, w)), g.pick(out[p], 3, [w - 1])) if w > 1 else out[p]
+            left = w - 1
+        elif slide == 3:
+            out[p] = g.beside(g.pick(out[p], 3, [0]), g.pick(out[p], 3, range(w - 1))) if w > 1 else out[p]
+        rows = np.arange(h)
+        column = g.taken(value, g.rows(np.clip(255 - (rows - top), 0, 255), w))
+        here = g.where("Equal", g.sub(g.cols(np.arange(w) - left, h), at) if slide < 2 else g.cols(np.arange(w) - left, h), 0, column, out[p])
+        out[p] = g.where("Greater", g.rows(((rows >= top) & (rows < top + 256)).astype(int), w), 0, here, out[p])
+    following = g.add(x, 1)
+    following = g.where("Greater", following, width - 1, 0, following)
+    stored = g.add(following, 1)
+    if slide == 0:  # a new picture after the last column
+        stored = g.where("Greater", following, 0, stored, 0)
+    high = g.shr(stored, 8)
+    return [*out, *out, g.clamp(g.sub(stored, g.mul(high, 256))), g.clamp(high)]
+
+
 WRITTEN = {
     "histeq": (("strength", "intensity"), _histeq),
     "midequalizer": ((), _midequalizer),
     "histogram": (("level", "scale", "display", "order", "fg", "bg", "mid"), _histogram),
     "waveform": (("w", "h", "row", "display", "mirror", "intensity", "order", "bg", "rgb"), _waveform),
     "vectorscope": (("x", "y", "mode", "intensity", "rgb"), _vectorscope),
+    "thistogram": (("width", "display", "slide", "order", "bg", "start"), _thistogram),
 }

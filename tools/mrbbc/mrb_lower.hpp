@@ -120,6 +120,10 @@ struct LowerOptions {
   // ((dead R 8), from the liveness of the live roots), so that tools/pathb-cg makes a store to a register only where
   // something may read it. --no-frame-dead leaves both out.
   bool frame_dead = true;
+  // SLOW_RARE: the runtime's call of an operator that has an inline way in front of it starts a block that is rarely run
+  // ((unlikely)), which tools/pathb-cg puts behind the function's others and makes the stores of FRAME_DEAD in.
+  // --no-slow-rare leaves the statement out.
+  bool slow_rare = true;
   // --no-jump-thread: a conditional jump to a test of the same register keeps its target (JUMP_THREAD, mrb_lower.cpp's
   // thread_jumps). --no-cmp-direct: a comparison before a conditional jump copies its operands first (CMP_DIRECT, cmp_direct).
   bool jump_thread = true;

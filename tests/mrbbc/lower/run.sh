@@ -157,6 +157,7 @@ fi
 "$dir/build_lower.sh" "$work/lower" &
 lower_pid=$!
 nfcast_pid=
+rt_pid=
 # Naraku (the Regexp of mrbrt.c), built as a static library by naraku.sh: its include directory and the archive
 if [ "$TARGET" = armhf ]; then
   onig_out=$(MRBBC_NARAKU_HOST=arm-linux-gnueabihf CFLAGS="-O2 $ARM_ARCH" "$rt/naraku.sh" "$root/build/mrbbc-naraku-armhf") || exit 1
@@ -193,8 +194,10 @@ if [[ " $RT_CFLAGS " == *" -DMRBBC_SEPARATE_GEMS=1 "* ]]; then
   # shellcheck disable=SC2086
   $CC $TFLAGS -r -nostdlib -o "$work/mrbrt.o" "${parts[@]}" || exit 1
 else
+  # (about 12 s on one core: in the background, beside the lowerer's build and the programs' RITE; waited for before the programs)
   # shellcheck disable=SC2086
-  $CC $TFLAGS -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="$VALUE" $RT_CFLAGS -I"$onig_inc" -c -o "$work/mrbrt.o" "$rt/mrbrt.c" || exit 1
+  $CC $TFLAGS -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="$VALUE" $RT_CFLAGS -I"$onig_inc" -c -o "$work/mrbrt.o" "$rt/mrbrt.c" &
+  rt_pid=$!
 fi
 # shellcheck disable=SC2086
 $CC $TFLAGS -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="$VALUE" $RT_CFLAGS -c -o "$work/driver.o" "$rt/driver.c" || exit 1
@@ -460,11 +463,12 @@ run_err() {
 # mrbc_rb on it as before (so a refusal is reported the same way). The RITE bytes are the same as one mrbc_rb per program.
 if [ -n "$mrbc_batch" ]; then
   : > "$work/mrbc_batch.list"
+  # (the name by parameter expansion, here and in the loops below: $(basename) is two processes a program)
   for rb in "$dir"/*.rb "$wide_ok" "$wide_ext" "$wide_sym" "$wide_blob" "$wide_sdef" "$dir"/rterr/*.rb "$dir"/err/*.rb; do
     case $rb in
-      "$dir"/rterr/*) base=rterr_$(basename "$rb" .rb) ;;
-      "$dir"/err/*) base=err_$(basename "$rb" .rb) ;;
-      *) base=$(basename "$rb" .rb) ;;
+      "$dir"/rterr/*) base=${rb##*/}; base=rterr_${base%.rb} ;;
+      "$dir"/err/*) base=${rb##*/}; base=err_${base%.rb} ;;
+      *) base=${rb##*/}; base=${base%.rb} ;;
     esac
     [ -n "${MRBBC_LOWER_ONLY:-}" ] && case $base in $MRBBC_LOWER_ONLY) ;; *) continue ;; esac
     case $base in thread_ractor_*) case " $RT_CFLAGS " in *MRBBC_THREADS=1*) ;; *) continue ;; esac ;; esac  # (worker threads: mrbrt.c, "ThreadRactor")
@@ -479,6 +483,7 @@ if [ -n "$mrbc_batch" ]; then
   wait "${batch_pids[@]}"
 fi
 wait "$lower_pid" || exit 1
+[ -z "$rt_pid" ] || wait "$rt_pid" || exit 1
 # ALLOC_ORDER: the lowering's output is a function of the program: not of where the allocator puts things (the ireps are one
 # array in the file's order, mrb_rite.hpp's Module, so the many containers keyed by an irep's address iterate in program
 # order). Each program is lowered a second time under alloc_reverse.c, a malloc that hands out addresses in the opposite
@@ -495,7 +500,7 @@ fail=0
 n=0
 val_res=()
 for rb in "$dir"/*.rb "$wide_ok" "$wide_ext" "$wide_sym" "$wide_blob" "$wide_sdef"; do
-  base=$(basename "$rb" .rb)
+  base=${rb##*/}; base=${base%.rb}
   [ -n "${MRBBC_LOWER_ONLY:-}" ] && case $base in $MRBBC_LOWER_ONLY) ;; *) continue ;; esac
   case $base in thread_ractor_*) case " $RT_CFLAGS " in *MRBBC_THREADS=1*) ;; *) continue ;; esac ;; esac  # (worker threads: mrbrt.c, "ThreadRactor")
   [ "$TARGET" = cortex-m4 ] && { [ -f "${rb%.rb}.regexp" ] || [ -f "${rb%.rb}.no_m4" ]; } && continue
@@ -510,7 +515,7 @@ done
 nr=0
 rterr_res=()
 for rb in "$dir"/rterr/*.rb; do
-  base=rterr_$(basename "$rb" .rb)
+  base=${rb##*/}; base=rterr_${base%.rb}
   [ -n "${MRBBC_LOWER_ONLY:-}" ] && case $base in $MRBBC_LOWER_ONLY) ;; *) continue ;; esac
   case $base in thread_ractor_*) case " $RT_CFLAGS " in *MRBBC_THREADS=1*) ;; *) continue ;; esac ;; esac  # (worker threads: mrbrt.c, "ThreadRactor")
   [ "$TARGET" = cortex-m4 ] && { [ -f "${rb%.rb}.regexp" ] || [ -f "${rb%.rb}.no_m4" ]; } && continue
@@ -525,7 +530,7 @@ done
 ne=0
 err_res=()
 for rb in "$dir"/err/*.rb; do
-  base=err_$(basename "$rb" .rb)
+  base=${rb##*/}; base=err_${base%.rb}
   [ -n "${MRBBC_LOWER_ONLY:-}" ] && case $base in $MRBBC_LOWER_ONLY) ;; *) continue ;; esac
   case $base in thread_ractor_*) case " $RT_CFLAGS " in *MRBBC_THREADS=1*) ;; *) continue ;; esac ;; esac  # (worker threads: mrbrt.c, "ThreadRactor")
   [ "$TARGET" = cortex-m4 ] && { [ -f "${rb%.rb}.regexp" ] || [ -f "${rb%.rb}.no_m4" ]; } && continue
@@ -567,7 +572,7 @@ fi
 # the indexes of its names (mrbbc_ivl_static_k); with --ivar-slot-hints a method's own ivar names its slot there too
 # (mrbbc_getiv_s: @b is slot 1). Where the layout proves the slot, the read is mrbbc_getiv_f of it. MRBBC_LOWER_FLAGS="--no-ic --sym-ids" runs the programs in that form.
 printf 'class C\n  def initialize; @a = :x; @b = 1; end\n  def f; @b + @b + @b; end\nend\nC.new.f\n' > "$work/symids.rb"
-if "$MRBC" -o "$work/symids.rite" "$work/symids.rb" > /dev/null 2>&1 &&
+if mrbc -o "$work/symids.rite" "$work/symids.rb" > /dev/null 2>&1 &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids "$work/symids.rite" > "$work/symids.ir"; then
   if ! grep -q '&"mrbbc_getiv_\(i" %[0-9]* %[0-9]*\|f" %[0-9]* %[0-9]*\) (const int 1))' "$work/symids.ir" ||
     ! grep -q '&"mrbbc_ivl_static_k" %[0-9]* @"mrbbc_ivl0" (const long 2))' "$work/symids.ir" ||
@@ -588,7 +593,7 @@ fi
 
 # --ivar-slot-hints: an attribute accessor of a class reads and writes its slot in the class's layout (mrbbc_getiv_s,
 # mrbbc_setiv_s with the slot last); without the flag the accessors take the name lookup (ivar_attr_slots.rb)
-if "$MRBC" -o "$work/attr.rite" "$dir/ivar_attr_slots.rb" > /dev/null 2>&1 &&
+if mrbc -o "$work/attr.rite" "$dir/ivar_attr_slots.rb" > /dev/null 2>&1 &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids --ivar-slot-hints "$work/attr.rite" > "$work/attr.ir" &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids --no-ivar-slot-hints "$work/attr.rite" > "$work/attr_plain.ir" &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids --ivar-slot-hints --no-accessor-slot-hints "$work/attr.rite" > "$work/attr_noacc.ir"; then
@@ -610,8 +615,8 @@ fi
 # @tag in the module's label keeps the name lookup (mrbbc_getiv_i), the other sites stay static.
 ivar_dyn() { "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids --ivar-slot-hints "$1" 2> /dev/null |
   grep -c '&"mrbbc_\(getiv\|setiv\)_i"'; }
-if "$MRBC" -o "$work/ivmod.rite" "$dir/ivar_module_slots.rb" > /dev/null 2>&1 &&
-  "$MRBC" -o "$work/ivmod_break.rite" "$dir/ivar_module_slots_break.rb" > /dev/null 2>&1; then
+if mrbc -o "$work/ivmod.rite" "$dir/ivar_module_slots.rb" > /dev/null 2>&1 &&
+  mrbc -o "$work/ivmod_break.rite" "$dir/ivar_module_slots_break.rb" > /dev/null 2>&1; then
   static_dyn=$(ivar_dyn "$work/ivmod.rite") break_dyn=$(ivar_dyn "$work/ivmod_break.rite")
   static_s=$("$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids --ivar-slot-hints "$work/ivmod.rite" 2> /dev/null |
     grep -c '&"mrbbc_\(getiv\|setiv\)_[sf]"')
@@ -634,7 +639,7 @@ fi
 printf 'class H\n  def name = "h"\nend\nclass U\n  def self.s(l) = l.each { |x| x.name }\n  def a(l) = l.each { |x| x.name }\n  def b(l) = l.each { |x| x.name }\nend\nl = [H.new, 1]\nU.new.a(l); U.new.b(l); U.s(l)\n' > "$work/guards_in.rb"
 printf '# hot\nU#a/b0\nU.s\n' > "$work/guards_in.txt"
 guards() { "$work/lower" --value="$VALUE" --pointer="$POINTER" "$@" "$work/guards_in.rite" 2> /dev/null | grep -c '(offset @"mrbbc_clsw"'; }
-if "$MRBC" -o "$work/guards_in.rite" "$work/guards_in.rb" > /dev/null 2>&1; then
+if mrbc -o "$work/guards_in.rite" "$work/guards_in.rb" > /dev/null 2>&1; then
   all=$(guards) some=$(guards "--recv-guards-in=$work/guards_in.txt") none=$(guards --no-recv-guards)
   if [ "$all $some $none" != "5 4 2" ] ||
     "$work/lower" --value="$VALUE" --pointer="$POINTER" "$work/guards_in.rite" 2> /dev/null | grep -q '"mrbbc_clsw[0-9]'; then
@@ -651,7 +656,7 @@ fi
 # and an undef_method or an alias_method takes them all away.
 if [ "$VALUE" = 8 ] && [ "$POINTER" = 8 ]; then
   packed_uses() {
-    "$MRBC" -o "$work/packed_uses.rite" "$dir/$1.rb" > /dev/null 2>&1 || { echo mrbc; return; }
+    mrbc -o "$work/packed_uses.rite" "$dir/$1.rb" > /dev/null 2>&1 || { echo mrbc; return; }
     shift
     "$work/lower" --value=8 --pointer=8 "$@" "$work/packed_uses.rite" 2> /dev/null | grep -c '(offset @"mrbbc_pkcls"'
   }
@@ -662,7 +667,7 @@ if [ "$VALUE" = 8 ] && [ "$POINTER" = 8 ]; then
   fi
   # PACKED_ELEM: array[i].member tests for the packed arrays' class and reads the record; not where the member has another method
   packed_elem_uses() {
-    "$MRBC" -o "$work/packed_elem.rite" "$1" > /dev/null 2>&1 || { echo mrbc; return; }
+    mrbc -o "$work/packed_elem.rite" "$1" > /dev/null 2>&1 || { echo mrbc; return; }
     "$work/lower" --value=8 --pointer=8 "$work/packed_elem.rite" 2> /dev/null | grep -c '@"mrbbc_rt_pkarr"'
   }
   printf 'P = Struct.packed(a: :u8, b: :u8)\nclass Q\n  def b = 1\nend\ndef f(x, i) = [x[i].a, x[i].b]\nf(P.array(1), 0)\n' > "$work/pe1.rb"
@@ -693,11 +698,11 @@ end
 looped("a".b * 8)
 put("a".b * 4, 0, 1); put8("a".b * 8, 0, 1); other("a".b * 4, 0, 1); two("a".b * 4, 0, 1)
 RUBY
-  "$MRBC" -o "$work/word.rite" "$work/word.rb" > /dev/null 2>&1
+  mrbc -o "$work/word.rite" "$work/word.rb" > /dev/null 2>&1
   got="$(word_uses) $(word_uses --compact)"
   for own in 'class Array; def pack(f) = "mine"; end' 'class String; alias bytesplice insert; end' 'String.define_method(:bytesplice) { |*a| a }'; do
     { echo "$own"; cat "$work/word.rb"; } > "$work/word2.rb"
-    "$MRBC" -o "$work/word.rite" "$work/word2.rb" > /dev/null 2>&1
+    mrbc -o "$work/word.rite" "$work/word2.rb" > /dev/null 2>&1
     got="$got $(word_uses)"
   done
   if [ "$got" != "3 0 0 0 0" ]; then
@@ -729,12 +734,12 @@ end
 looped("a".b * 8)
 get("a".b * 4, 0); get8("a".b * 8, 0); other("a".b * 4, 0); two("a".b * 4, 0); kept("a".b * 4, 0)
 RUBY
-  "$MRBC" -o "$work/wload.rite" "$work/wload.rb" > /dev/null 2>&1
+  mrbc -o "$work/wload.rite" "$work/wload.rb" > /dev/null 2>&1
   got="$(load_uses) $(load_uses --compact) $(load_uses --module=0,0)"
   for own in 'class String; def unpack1(f) = "mine"; end' 'class String; alias byteslice slice; end' 'String.define_method(:byteslice) { |*a| a }' \
     'module Kernel; def unpack1(f) = 1; end' '[:unpack1].each { |n| String.define_method(n) { |f| 1 } }'; do
     { echo "$own"; cat "$work/wload.rb"; } > "$work/wload2.rb"
-    "$MRBC" -o "$work/wload.rite" "$work/wload2.rb" > /dev/null 2>&1
+    mrbc -o "$work/wload.rite" "$work/wload2.rb" > /dev/null 2>&1
     got="$got $(load_uses)"
   done
   if [ "$got" != "3 0 0 0 0 0 0 0" ]; then
@@ -744,7 +749,7 @@ RUBY
   # String#setbyte writes in place (the test of the frozen and static bits, 34), not in a size build
   setbyte_uses() { "$work/lower" --value=8 --pointer=8 "$@" "$work/setbyte.rite" 2> /dev/null | grep -c '(const unsigned_char 34)'; }
   printf 'def put(s, i) = s.setbyte(i, 65)\nput("a" + "b", 0)\n' > "$work/setbyte.rb"
-  "$MRBC" -o "$work/setbyte.rite" "$work/setbyte.rb" > /dev/null 2>&1
+  mrbc -o "$work/setbyte.rite" "$work/setbyte.rb" > /dev/null 2>&1
   got="$(setbyte_uses) $(setbyte_uses --compact)"
   if [ "$got" != "1 0" ]; then
     echo "FAIL setbyte in place: [$got], expected 1 0"
@@ -752,7 +757,7 @@ RUBY
   fi
 fi
 
-if "$MRBC" -o "$work/direct_self.rite" "$dir/direct_self_definition.rb" > /dev/null 2>&1 &&
+if mrbc -o "$work/direct_self.rite" "$dir/direct_self_definition.rb" > /dev/null 2>&1 &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch \
     "$work/direct_self.rite" > "$work/direct_self.ir" &&
   awk '/^\(function / { body = ($2 ~ /^"mrb_k[0-9]+"/) }
@@ -768,7 +773,7 @@ fi
 # A call of a program method without keywords or a splat passes its registers (R[a] .. R[a+n]) as the argument vector:
 # the receiver's operand is the vector's.
 printf 'class C\n  def f(a, b) = a + b\nend\ndef g(c) = c.f(1, 2)\ng(C.new)\n' > "$work/argv_reg.rb"
-if "$MRBC" -o "$work/argv_reg.rite" "$work/argv_reg.rb" > /dev/null 2>&1 &&
+if mrbc -o "$work/argv_reg.rite" "$work/argv_reg.rb" > /dev/null 2>&1 &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch --no-direct-static-sends "$work/argv_reg.rite" > "$work/argv_reg.ir" &&
   awk '/call int &"mrbbc_find_and_call_nb4"/ { n++; same++; next } /call int &"mrbbc_find_and_call_nb"/ && / %[0-9]+ %[0-9]+ (@|\(const int)/ { n++; if (match($0, / %[0-9]+ %[0-9]+ (@|\(const int)/)) { split(substr($0, RSTART + 1, RLENGTH - 2), o, " "); if (o[1] == o[2]) same++ } }
        END { exit !(n >= 1 && same == n) }' "$work/argv_reg.ir"; then
@@ -781,7 +786,7 @@ fi
 # A send of a name that is a program method and a builtin takes the pending exit from its result (NB_FOUND: -1 when no
 # method is found, else the unwind flag), with no call of mrbbc_unwinding after it.
 printf 'class C\n  def size = 1\nend\ndef f(x) = x.size\n[f(C.new), f([1, 2])]\n' > "$work/nb_found.rb"
-if "$MRBC" -o "$work/nb_found.rite" "$work/nb_found.rb" > /dev/null 2>&1 &&
+if mrbc -o "$work/nb_found.rite" "$work/nb_found.rb" > /dev/null 2>&1 &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch --no-recv-guards "$work/nb_found.rite" > "$work/nb_found.ir" &&
   awk '/^\(function / { body = ($2 ~ /^"mrb_m[0-9]+"/) }
        body && /call int &"mrbbc_find_and_call_nb4?" \(const long [0-9]+\)/ {
@@ -819,7 +824,7 @@ fi
 # A method's stack frame that mrbbc_method_enter_bind binds follows its record in the slot "gcf": the prologue calls
 # mrbbc_method_enter_bind4 with four arguments, and the function has no slot "frame".
 printf 'def f(a, b = 2) = a + b\n[f(1), f(1, 3)]\n' > "$work/enter4.rb"
-if "$MRBC" -o "$work/enter4.rite" "$work/enter4.rb" > /dev/null 2>&1 &&
+if mrbc -o "$work/enter4.rite" "$work/enter4.rb" > /dev/null 2>&1 &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" "$work/enter4.rite" > "$work/enter4.ir" &&
   awk '/^\(function / { body = ($2 ~ /^"mrb_m[0-9]+"/) }
        body && /call long &"mrbbc_method_enter_bind4" \$"gcf" %1 %[0-9]+ \(const long/ { four++ }
@@ -839,7 +844,7 @@ printf '%s\n' 'class C' '  attr_accessor :a' '  def hot(x, y) = x + y' '  def co
   '  def find(h) = h.each { |k, v| return v if k == :b }' '  def get(h) = h.dup[:b]' 'end' \
   'c = C.new' 'c.a = 1' '[c.a, c.hot(1, 2), c.cold(1, 2), c.cold("a", "b"), c.find({ a: 1, b: 2 }), c.get({ b: 3 })]' > "$work/small.rb"
 printf 'C#hot\n' > "$work/small.hot"
-if "$MRBC" -o "$work/small.rite" "$work/small.rb" > /dev/null 2>&1 &&
+if mrbc -o "$work/small.rite" "$work/small.rb" > /dev/null 2>&1 &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids --no-ivar-slot-hints --no-rt-direct --no-enter-inline --shared-dispatch \
     --no-inline-calls --no-flt-inline --int-inline-in="$work/small.hot" "$work/small.rite" > "$work/small.ir" &&
   awk -v value="$VALUE" '
@@ -858,7 +863,7 @@ fi
 
 # A method keeps its block in its frame only where something reads it from there: f copies nothing of %2, g's nested yield needs it.
 printf 'def f(x) = x\ndef g(x) = [x].map { |i| yield(i) }\n[f(1), g(2) { |v| v }]\n' > "$work/blkcopy.rb"
-if "$MRBC" -o "$work/blkcopy.rite" "$work/blkcopy.rb" > /dev/null 2>&1 &&
+if mrbc -o "$work/blkcopy.rite" "$work/blkcopy.rb" > /dev/null 2>&1 &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" $RC_COUNTS "$work/blkcopy.rite" > "$work/blkcopy.ir" &&
   awk -v rc="$RC_COUNTS" '/^\(function / { fn = $2; if (fn ~ /^"mrb_m[0-9]+"$/) reads[fn] = 0; next }
        fn ~ /^"mrb_m[0-9]+"$/ && /%2[ )]/ { reads[fn]++ }
@@ -872,7 +877,7 @@ fi
 # A method's function takes the count and the keyword flag in one word (argc << 2 | kw): its fourth and last parameter, and
 # a direct call passes the two as one constant.
 printf 'class C\n  def f(a, b = 2) = a + b\n  def g = f(1) + f(1, 3)\nend\nC.new.g\n' > "$work/argckw.rb"
-if "$MRBC" -o "$work/argckw.rite" "$work/argckw.rb" > /dev/null 2>&1 &&
+if mrbc -o "$work/argckw.rite" "$work/argckw.rb" > /dev/null 2>&1 &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch "$work/argckw.rite" > "$work/argckw.ir" &&
   awk '/^\(function "mrb_m[0-9]+"/ { fns++; if (index($0, "(param %5 \"argc_kw\" long))") && !index($0, "\"kw\"")) packed++ }
        /call void &"mrb_m[0-9]+" %[0-9]+ %[0-9]+ %[0-9]+ \(const long (4|9|8|12)\)\)/ { direct++ }
@@ -886,7 +891,7 @@ fi
 
 # A method's function returns the unwind flag, and a direct call tests it: no call of mrbbc_unwinding follows one.
 printf 'class C\n  def f(x) = x + 1\n  def g(x) = f(x) * 2\nend\nC.new.g(1)\n' > "$work/dflag.rb"
-if "$MRBC" -o "$work/dflag.rite" "$work/dflag.rb" > /dev/null 2>&1 &&
+if mrbc -o "$work/dflag.rite" "$work/dflag.rb" > /dev/null 2>&1 &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch --no-rt-direct --no-inline-calls "$work/dflag.rite" > "$work/dflag.ir" &&
   awk '/^\(function "mrb_m[0-9]+"/ { fns++; if (index($0, "(ret int)")) ints++; direct_fn = 0 }
        /^\(function / { body = ($2 ~ /^"mrb_m[0-9]+"/) }
@@ -905,7 +910,7 @@ ruby "$root/scripts/mrbbc-runtime-names.rb" --check || fail=1
 # --sym-ids: a def table's rows name their methods by symbol-table index (the info's two more bytes), with no table of
 # name addresses (mrbbc_defn): the static run (DEF_ROM) has no names table.
 printf 'class C\n  def a = 1\n  def b = 2\nend\nC.new.a + C.new.b\n' > "$work/defidx.rb"
-if "$MRBC" -o "$work/defidx.rite" "$work/defidx.rb" > /dev/null 2>&1 &&
+if mrbc -o "$work/defidx.rite" "$work/defidx.rb" > /dev/null 2>&1 &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids "$work/defidx.rite" > "$work/defidx.ir" &&
   ! grep -q '"mrbbc_defn"' "$work/defidx.ir" && grep -q '"mrbbc_drom[0-9]*" .* (scalar [0-9]* (ptr char) (null)) (addr [0-9]* (ptr char) @"mrbbc_defi"' "$work/defidx.ir"; then
   :
@@ -953,7 +958,7 @@ fi
 
 # --flat-dispatch: mrbbc_user_yield tests its six blocks in one chain, with no halving branch (lt.s) left in it.
 printf '[1].each { |x| x }\n' | sed 'p;p;p;p;p' > "$work/flat.rb"
-if "$MRBC" -o "$work/flat.rite" "$work/flat.rb" > /dev/null 2>&1 &&
+if mrbc -o "$work/flat.rite" "$work/flat.rb" > /dev/null 2>&1 &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --flat-dispatch "$work/flat.rite" > "$work/flat.ir"; then
   if sed -n '/^(function "mrbbc_user_yield"/,/^  (return))$/p' "$work/flat.ir" | grep -q '(lt\.s'; then
     echo "FAIL flat dispatch: mrbbc_user_yield still splits its blocks"
@@ -967,7 +972,7 @@ fi
 # --no-ic: a new of a class with a simple initializer has no per-site cell (mrbbc_sinitc) in static data, and no code tracks
 # the instances that do not escape (mrbbc_esc_*, mrbbc_obj_dead); without it, the new has its cell and the tracking is there.
 printf 'class P\n  def initialize(x, y)\n    @x = x\n    @y = y\n  end\n  def sum = @x + @y\nend\ndef f(n) = P.new(n, 2).sum\nf(1)\n' > "$work/sinit.rb"
-if "$MRBC" -o "$work/sinit.rite" "$work/sinit.rb" > /dev/null 2>&1 &&
+if mrbc -o "$work/sinit.rite" "$work/sinit.rb" > /dev/null 2>&1 &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" "$work/sinit.rite" > "$work/sinit.ir" &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic "$work/sinit.rite" > "$work/sinit_noic.ir"; then
   if ! grep -q '"mrbbc_sinitc' "$work/sinit.ir" || ! grep -qE '"mrbbc_(esc_|obj_dead)' "$work/sinit.ir" ||
@@ -993,7 +998,7 @@ if [ "$VALUE" != 16 ]; then
   caselit_ir() {  # NAME [flags]: the IR of caselit programs
     local name=$1
     shift
-    "$MRBC" -o "$work/$name.rite" "$work/$name.rb" > /dev/null 2>&1 &&
+    mrbc -o "$work/$name.rite" "$work/$name.rb" > /dev/null 2>&1 &&
       "$work/lower" --value="$VALUE" --pointer="$POINTER" "$@" "$work/$name.rite" 2> /dev/null
   }
   for name in caselit caselit_own; do
@@ -1042,7 +1047,7 @@ printf 'def f(x) = %%w[a bb].include?(x)\ndef g(a, x) = [a, :b].include?(x.to_s)
 aryinc_ir() {  # NAME [flags]: the IR of an aryinc program
   local name=$1
   shift
-  "$MRBC" -o "$work/$name.rite" "$work/$name.rb" > /dev/null 2>&1 &&
+  mrbc -o "$work/$name.rite" "$work/$name.rb" > /dev/null 2>&1 &&
     "$work/lower" --value="$VALUE" --pointer="$POINTER" "$@" "$work/$name.rite" 2> /dev/null
 }
 for name in aryinc aryinc_other; do
@@ -1560,6 +1565,23 @@ if [ "$VALUE" = 8 ] && [ "$TARGET" = host ] && { [ -z "${MRBBC_LOWER_ONLY:-}" ] 
     awk '/^\(function / { if (t) bad += n; n = 0; t = 0 } /^  \(own |^  \(dead / { n++ } /mrbbc_rescue_match/ { t = 1; r++ } END { if (t) bad += n; print r ? bad + 0 : "no rescue" }')
   if [ "$own" -lt 6 ] || [ "$dead" -lt 20 ] || [ "$off" != 0 ] || [ "$resc" != 0 ]; then
     echo "FAIL frame_dead: $own functions with (own \"frame\") (6 or more expected), $dead (dead ...) statements (20 or more expected), $off of either with --no-frame-dead (0 expected), $resc of either in functions with a rescue (0 expected)"
+    fail=1
+  fi
+fi
+
+# SLOW_RARE: in slow_rare.rb the runtime's call of an operator with an inline way starts a rarely run block ((unlikely) right
+# before it); the call of == does not, and --no-slow-rare says it before none.
+if [ "$VALUE" != 16 ] && { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ slow_rare == $MRBBC_LOWER_ONLY ]]; }; then
+  mrbc -o "$work/sr_slow_rare.rite" "$dir/slow_rare.rb" > /dev/null 2>&1
+  # (the calls of mrbbc_binop_at behind an (unlikely): all, and those of == and !=, which are operators 8 and 9)
+  sr_count() {
+    "$work/lower" --value="$VALUE" --pointer="$POINTER" ${1:-} "$work/sr_slow_rare.rite" 2> /dev/null |
+      awk 'p ~ /^ *\(unlikely\)$/ && /"mrbbc_binop_at"/ { n++; if ($0 ~ /\(const int [89]\)/) e++ } /"mrbbc_binop_at" \(const int 8\)/ { q++ } { p = $0 } END { print n + 0, e + 0, q + 0 }'
+  }
+  read -r rare rare_eq eqs <<< "$(sr_count)"
+  read -r off _ _ <<< "$(sr_count --no-slow-rare)"
+  if [ "$rare" -lt 20 ] || [ "$rare_eq" != 0 ] || [ "$eqs" -lt 2 ] || [ "$off" != 0 ]; then
+    echo "FAIL slow_rare: $rare calls of mrbbc_binop_at behind (unlikely) (20 or more expected), $rare_eq of them of == or != (0 expected) among $eqs calls of == (2 or more expected), $off with --no-slow-rare (0 expected)"
     fail=1
   fi
 fi

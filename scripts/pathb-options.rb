@@ -198,7 +198,22 @@ module PathbOptions
 
     # zmm registers only where asked for, as GCC's default for the processors that have them is 32 bytes
     wide = isa.reverse.find { |x| x.start_with?("-mprefer-vector-width=") } == "-mprefer-vector-width=512"
-    wide ? ["--avx2", "--avx512", "--zmm"] : ["--avx2", "--avx512"]
+    return ["--avx2", "--avx512"] unless wide
+
+    ["--avx2", "--avx512", avx512bw?(isa) ? "--zmmbw" : "--zmm"]
+  end
+
+  # And instructions on bytes and halves at 64 bytes (AVX-512 BW), where avx512? says yes: -mavx512bw, or a -march= name of AVX512_ARCH
+  # (all of which have it).
+  def avx512bw?(isa)
+    said = isa.reverse.find { |o| o == "-mavx512bw" || o == "-mno-avx512bw" }
+    return said == "-mavx512bw" if said
+
+    arch = isa.reverse.find { |x| x.start_with?("-march=") }
+    return false unless arch
+
+    name = arch.delete_prefix("-march=")
+    name == "native" ? host_flags.include?("avx512bw") : match?(AVX512_ARCH, name)
   end
 
   REFUSED = %w[

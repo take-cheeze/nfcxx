@@ -1,5 +1,4 @@
 // EXPECT: 0
-// MACOS-XFAIL-gcc: macOS arm64 gcc backend: EDG's C generator writes a vector's ?: (line 27) only when gcc compiles its output, and fails an assertion with clang (c_gen_be.c, dump_expr); Path B passes here.
 // GNU vector types (vector_size): arithmetic with a scalar broadcast, comparisons, ?:, subscripts (read and write),
 // compound assignment through a struct member, by-value parameters and results, bit casts between
 // element types. Path B keeps a vector as a memory object and calls a helper compiled by the host's GNU C++ for each

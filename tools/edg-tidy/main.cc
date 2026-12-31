@@ -1770,6 +1770,35 @@ std::string find_database(const std::string &file) {
 
 }  // namespace
 
+/* The front end builds hundreds of megabytes of tables, and faulting them in
+   4 KiB at a time is a good part of the run.  Where transparent huge pages are
+   given only on request (`madvise`), glibc asks for them when told to, and it
+   reads that only at startup: so start again, once, with the tunable set.  A
+   GLIBC_TUNABLES of the user's own stands. */
+void use_huge_pages(char **argv) {
+  if (std::getenv("EDG_TIDY_HUGE_PAGES") != nullptr) {
+    /* The second start: glibc has read it, and the compilers run from here need not. */
+    unsetenv("EDG_TIDY_HUGE_PAGES");
+    unsetenv("GLIBC_TUNABLES");
+    return;
+  }
+  if (std::getenv("GLIBC_TUNABLES") != nullptr) return;
+  std::ifstream thp("/sys/kernel/mm/transparent_hugepage/enabled");
+  std::string modes;
+  if (!std::getline(thp, modes) || modes.find("[madvise]") == std::string::npos) return;
+  /* By its path, so that the process keeps its name. */
+  char self[4096];
+  const ssize_t length = readlink("/proc/self/exe", self, sizeof(self) - 1);
+  if (length <= 0) return;
+  self[length] = '\0';
+  setenv("GLIBC_TUNABLES", "glibc.malloc.hugetlb=1", 1);
+  setenv("EDG_TIDY_HUGE_PAGES", "1", 1);
+  execv(self, argv);
+  /* Not started again: go on as we are. */
+  unsetenv("EDG_TIDY_HUGE_PAGES");
+  unsetenv("GLIBC_TUNABLES");
+}
+
 int main(int argc, char **argv) {
   CliOptions opts;
   if (const int status = parse_args(expand_args(argc, argv), opts)) return status - 1;
@@ -1777,6 +1806,7 @@ int main(int argc, char **argv) {
   if (opts.dump_config) return dump_config(opts);
   if (opts.verify_config) return verify_config(opts);
   if (opts.explain_config) return explain_config(opts);
+  use_huge_pages(argv);
 
   ClangTidyConfig cfg;
   std::string config_error;

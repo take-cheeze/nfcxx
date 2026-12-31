@@ -262,6 +262,7 @@ struct Options {
   int32_t avxsym = -1;           // that symbol (Module::syms), which optimize sets for the vectorizer
   bool avx512 = false;           // -Yq: and products and signed shifts of l lanes (AVX-512 DQ and VL: vpmullq, vpsraq)
   bool zmm = false;              // -Yz: loops with 64-bit lanes have vectors of 64 bytes for them (AVX-512, -mprefer-vector-width=512)
+  bool zmmbw = false;            // -Yw: and loops of smaller lanes have all their vectors of 64 bytes (AVX-512 BW too)
   bool rvv = false;              // -Y on riscv64: the V extension, 16 bytes of its registers
   bool neon = false;             // -V on arm64: Advanced SIMD, which every processor has; the vectorizer's operations are RVV's
   bool report = false;           // -R: say which loops are vectorized, and why the others are not
