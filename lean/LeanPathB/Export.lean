@@ -3332,9 +3332,35 @@ private def aliasOf : Name → Option Name
   | ``String.prev => some ``String.Pos.Raw.prev
   -- `String.extract {s} b e` on valid positions (byte offsets): the same bytes as the checked one
   | ``String.extract => some ``String.Pos.Raw.extract
+  -- The one field of `instBEqOfDecidableEq inst`, as the library's instances come with it inlined (the `BEq String`
+  -- inside `String.instLinearOrderPackage`): `fun a b => decide (a = b)` over `inst`, which is the dictionary.
+  | `instBEqOfDecidableEq._redArg._lam_0 => some ``instBEqOfDecidableEq
   | _ => none
 
+/-- A `cases` on a `Bool` with its two arms named, `false` first. The compiler gives them in either order, and one of
+them as a `default`; the slots are numbered in the order the arms are lowered, which the proved lowering
+(`PathBProved.compileCode`, `casesBool`) fixes as `false`, `true`. -/
+private partial def boolCasesCode : Code → Code
+  | .let d k => .let d (boolCasesCode k)
+  | .fun d k => .fun (d.withValue (boolCasesCode d.value)) (boolCasesCode k)
+  | .jp d k => .jp (d.withValue (boolCasesCode d.value)) (boolCasesCode k)
+  | .cases c =>
+    let alts := c.alts.map fun
+      | .alt ctor ps k => .alt ctor ps (boolCasesCode k)
+      | .default k => .default (boolCasesCode k)
+    let arm (ctor : Name) : Option Code :=
+      (alts.findSome? fun | .alt n #[] k => if n == ctor then some k else none | _ => none) <|>
+        (alts.findSome? fun | .default k => some k | _ => none)
+    let isBool := alts.size ≤ 2 && alts.any (fun | .alt n _ _ => n == ``Bool.false || n == ``Bool.true | _ => false) &&
+      alts.all fun | .alt n ps _ => (n == ``Bool.false || n == ``Bool.true) && ps.isEmpty | .default _ => true
+    match isBool, arm ``Bool.false, arm ``Bool.true with
+    | true, some f, some t =>
+      .cases (c.withAlts #[.alt ``Bool.false #[] f, .alt ``Bool.true #[] t])
+    | _, _, _ => .cases (c.withAlts alts)
+  | c => c
+
 private def csimpDecls (decls : Array Decl) : CoreM (Array Decl) := do
+  let decls := decls.map fun d => d.withCode (boolCasesCode d.code)
   let map := (Lean.Compiler.CSimp.ext.getState (← getEnv)).map
   let decls := if (← IO.getEnv "LEAN_PATHB_NOCSIMP").isSome then decls
     else
