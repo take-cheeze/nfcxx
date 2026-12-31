@@ -3993,7 +3993,8 @@ void check_wave4_rules(const SourceBuffer &buf,
           out.push_back({buf.path, t.line, t.col, "readability-container-contains",
                          "use 'contains' to check for membership", {}, false});
         } else if (t.is_id("count") &&
-                   (toks[rp + 1].kind == EDG_TOK_GT || toks[rp + 1].kind == EDG_TOK_EXCLAIM_EQ) &&
+                   (toks[rp + 1].kind == EDG_TOK_GT || toks[rp + 1].kind == EDG_TOK_EXCLAIM_EQ ||
+                    toks[rp + 1].kind == EDG_TOK_EQ_EQ) &&
                    toks[rp + 2].text == "0") {
           out.push_back({buf.path, t.line, t.col, "readability-container-contains",
                          "use 'contains' to check for membership", {}, false});
@@ -4723,7 +4724,8 @@ void check_wave5_rules(const SourceBuffer &buf,
       }
     }
 
-    if (do_index && (t.kind == EDG_TOK_NUMBER || t.kind == EDG_TOK_STRING) &&
+    /* `"abc"[i]` indexes the literal, as it should. */
+    if (do_index && t.kind == EDG_TOK_NUMBER &&
         kind(i + 1) == EDG_TOK_LBRACKET && !id(i ? i - 1 : n, "operator")) {
       report(t, "readability-misplaced-array-index",
              "confusing array subscript expression, usually the index is inside the []");
