@@ -270,7 +270,20 @@ What the DSP's time was after the renders, and what became of it (the 30 steps, 
   tables with addresses (a class's virtual table, `__device__ const` arrays of pointers to functions or of structs with them):
   such a table is a struct of its words in the generated C, which the C compiler fills in, and a call through one counts as a
   call of every function it names. A virtual table's word for the type information is null (no `typeid`, no `dynamic_cast`).
-- Not supported: addresses in a table that is not constant, and inline PTX other than the Vulkan target's.
+- The C library in kernels (`cuda-rewrite`'s builtins under `__NFCXX_CPU__`, which the driver defines for these two targets;
+  `tests/cuda/cpu/library.cu`): its math in both precisions (`exp`, `log`, `sin`, `atan2`, `lgamma`, `fmod`, `frexp`,
+  `lround` and the rest, with the float overloads of the double names), which the header's `nfc_` functions pass to the
+  compiler's builtins; CUDA's own (`rsqrt`, `sinpi`, `cospi`, `exp10`, `sincos`, `normcdf`, `__dmul_rn` and its kin) from
+  those; `malloc`, `free`, `new` and `delete` (the C library's heap, on a DSP the DSP's). A DSP's C library gave the host's
+  results within the test's bounds (1e-13 relative in double, 2e-6 in float). For every target: `memcmp`, `memmove`,
+  `strlen`, `strcmp`, `strncmp`, `labs`, `llabs`, `atomicXor`, `atomicInc`, `atomicDec`, `atomicAdd` of doubles,
+  `atomicMin` and `atomicMax` of `long long`, `atomicExch` of floats, `__brev`, `__mulhi`, `__mul64hi`, `__umul64hi`, the
+  halved sums, `__sad`, `__usad`, `__umul24`, `umin` and its kin, `__activemask`, and the conversions between doubles,
+  floats and integers (`__double2int_rz`, `__hiloint2double`, ...). Those are C++ in the device unit, so a GPU has them too
+  (not run on one here).
+- Not supported: addresses in a table that is not constant, inline PTX other than the Vulkan target's, struct arguments or
+  results in a call through a pointer, `__int128` and `long double`, `alloca`, the Bessel functions, `erfinv`, `erfcx`,
+  `normcdfinv`, the standard library's headers (`std::array`, `std::complex`, ...) and class templates in device code.
 - An `hfma` of three halves is rounded twice where its exact value needs more than a float's 24 bits.
 
 ## Tests

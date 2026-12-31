@@ -343,6 +343,8 @@ static inline unsigned atomicMin(unsigned *p, unsigned v) { return (unsigned)__n
 extern "C" long long __nfcxx_atomic_umin_l(long long *, long long);
 static inline unsigned long long atomicMin(unsigned long long *p, unsigned long long v) { return (unsigned long long)__nfcxx_atomic_umin_l((long long *)p, (long long)v); }
 static inline unsigned long atomicMin(unsigned long *p, unsigned long v) { return (unsigned long)__nfcxx_atomic_umin_l((long long *)p, (long long)v); }
+extern "C" long long __nfcxx_atomic_cas_l(long long *, long long, long long);
+static inline long long atomicMin(long long *p, long long v) { long long o = *p; for (;;) { if (o <= v) return o; const long long c = __nfcxx_atomic_cas_l(p, o, v); if (c == o) return o; o = c; } }
 )NFCXX"},
 {"atomicMax", R"NFCXX(extern "C" int __nfcxx_atomic_max_i(int *, int);
 extern "C" int __nfcxx_atomic_umax_i(int *, int);
@@ -351,6 +353,8 @@ static inline unsigned atomicMax(unsigned *p, unsigned v) { return (unsigned)__n
 extern "C" long long __nfcxx_atomic_umax_l(long long *, long long);
 static inline unsigned long long atomicMax(unsigned long long *p, unsigned long long v) { return (unsigned long long)__nfcxx_atomic_umax_l((long long *)p, (long long)v); }
 static inline unsigned long atomicMax(unsigned long *p, unsigned long v) { return (unsigned long)__nfcxx_atomic_umax_l((long long *)p, (long long)v); }
+extern "C" long long __nfcxx_atomic_cas_l(long long *, long long, long long);
+static inline long long atomicMax(long long *p, long long v) { long long o = *p; for (;;) { if (o >= v) return o; const long long c = __nfcxx_atomic_cas_l(p, o, v); if (c == o) return o; o = c; } }
 )NFCXX"},
 {"atomicOr", R"NFCXX(extern "C" int __nfcxx_atomic_or_i(int *, int);
 static inline int atomicOr(int *p, int v) { return __nfcxx_atomic_or_i(p, v); }
@@ -433,6 +437,9 @@ static inline int atomicExch(int *p, int v) { return __nfcxx_atomic_exch_i(p, v)
 static inline unsigned atomicExch(unsigned *p, unsigned v) { return (unsigned)__nfcxx_atomic_exch_i((int *)p, (int)v); }
 static inline unsigned long long atomicExch(unsigned long long *p, unsigned long long v) { return (unsigned long long)__nfcxx_atomic_exch_l((long long *)p, (long long)v); }
 static inline unsigned long atomicExch(unsigned long *p, unsigned long v) { return (unsigned long)__nfcxx_atomic_exch_l((long long *)p, (long long)v); }
+extern "C" int __nfcxx_atomic_exch_i(int *, int);
+static inline float atomicExch(float *p, float v) { union { float f; int i; } a, b; a.f = v; b.i = __nfcxx_atomic_exch_i((int *)p, a.i); return b.f; }
+static inline long long atomicExch(long long *p, long long v) { return __nfcxx_atomic_exch_l(p, v); }
 )NFCXX"},
 {"h2rcp", R"NFCXX(static inline float __nfcxx_rcp_approx(float x) { float y; asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x)); return y; }
 static inline __half2 h2rcp(__half2 a) { const unsigned u = __nfcxx_h2_bits(a); return __nfcxx_h2_from_bits(__nfcxx_f22h2_rn(__nfcxx_rcp_approx(__nfcxx_h2_lo(u)), __nfcxx_rcp_approx(__nfcxx_h2_hi(u)))); }
@@ -589,6 +596,13 @@ static inline float atomicAdd(float *p, float v) { return __nfcxx_atomic_add_f(p
 extern "C" long long __nfcxx_atomic_add_l(long long *, long long);
 static inline unsigned long long atomicAdd(unsigned long long *p, unsigned long long v) { return (unsigned long long)__nfcxx_atomic_add_l((long long *)p, (long long)v); }
 static inline unsigned long atomicAdd(unsigned long *p, unsigned long v) { return (unsigned long)__nfcxx_atomic_add_l((long long *)p, (long long)v); }
+extern "C" long long __nfcxx_atomic_cas_l(long long *, long long, long long);
+static inline double atomicAdd(double *p, double v) {
+  union { double d; long long l; } o, n;
+  long long *q = (long long *)p;
+  o.l = *q;
+  for (;;) { n.d = o.d + v; const long long c = __nfcxx_atomic_cas_l(q, o.l, n.l); if (c == o.l) return o.d; o.l = c; }
+}
 )NFCXX"},
 {"atomic_ref", R"NFCXX(// cuda::atomic_ref of <cuda/atomic>, for 4-byte objects: loads, stores and additions. A release fences before the access,
 // an acquire after it, with the fence of the scope.
@@ -650,4 +664,728 @@ public:
 {"INT64_MIN", R"NFCXX(#define INT64_MIN (-9223372036854775807L-1)
 )NFCXX"},
 {"UINT64_MAX", R"NFCXX(#define UINT64_MAX 18446744073709551615UL
+)NFCXX"},
+{"exp", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_exp(double);
+extern "C" float __nfcxx_c_expf(float);
+static inline double exp(double x) { return __nfcxx_exp(x); }
+static inline float exp(float x) { return __nfcxx_c_expf(x); }
+#endif
+)NFCXX"},
+{"exp2", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_exp2(double);
+extern "C" float __nfcxx_c_exp2f(float);
+static inline double exp2(double x) { return __nfcxx_exp2(x); }
+static inline float exp2(float x) { return __nfcxx_c_exp2f(x); }
+#endif
+)NFCXX"},
+{"expm1", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_expm1(double);
+extern "C" float __nfcxx_expm1f(float);
+static inline double expm1(double x) { return __nfcxx_expm1(x); }
+static inline float expm1(float x) { return __nfcxx_expm1f(x); }
+#endif
+)NFCXX"},
+{"log", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_log(double);
+extern "C" float __nfcxx_c_logf(float);
+static inline double log(double x) { return __nfcxx_log(x); }
+static inline float log(float x) { return __nfcxx_c_logf(x); }
+#endif
+)NFCXX"},
+{"log2", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_log2(double);
+extern "C" float __nfcxx_c_log2f(float);
+static inline double log2(double x) { return __nfcxx_log2(x); }
+static inline float log2(float x) { return __nfcxx_c_log2f(x); }
+#endif
+)NFCXX"},
+{"log10", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_log10(double);
+extern "C" float __nfcxx_log10f(float);
+static inline double log10(double x) { return __nfcxx_log10(x); }
+static inline float log10(float x) { return __nfcxx_log10f(x); }
+#endif
+)NFCXX"},
+{"log1p", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_log1p(double);
+extern "C" float __nfcxx_log1pf(float);
+static inline double log1p(double x) { return __nfcxx_log1p(x); }
+static inline float log1p(float x) { return __nfcxx_log1pf(x); }
+#endif
+)NFCXX"},
+{"sin", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_sin(double);
+extern "C" float __nfcxx_sinf(float);
+static inline double sin(double x) { return __nfcxx_sin(x); }
+static inline float sin(float x) { return __nfcxx_sinf(x); }
+#endif
+)NFCXX"},
+{"cos", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_cos(double);
+extern "C" float __nfcxx_cosf(float);
+static inline double cos(double x) { return __nfcxx_cos(x); }
+static inline float cos(float x) { return __nfcxx_cosf(x); }
+#endif
+)NFCXX"},
+{"tan", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_tan(double);
+extern "C" float __nfcxx_tanf(float);
+static inline double tan(double x) { return __nfcxx_tan(x); }
+static inline float tan(float x) { return __nfcxx_tanf(x); }
+#endif
+)NFCXX"},
+{"asin", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_asin(double);
+extern "C" float __nfcxx_asinf(float);
+static inline double asin(double x) { return __nfcxx_asin(x); }
+static inline float asin(float x) { return __nfcxx_asinf(x); }
+#endif
+)NFCXX"},
+{"acos", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_acos(double);
+extern "C" float __nfcxx_acosf(float);
+static inline double acos(double x) { return __nfcxx_acos(x); }
+static inline float acos(float x) { return __nfcxx_acosf(x); }
+#endif
+)NFCXX"},
+{"atan", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_atan(double);
+extern "C" float __nfcxx_atanf(float);
+static inline double atan(double x) { return __nfcxx_atan(x); }
+static inline float atan(float x) { return __nfcxx_atanf(x); }
+#endif
+)NFCXX"},
+{"sinh", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_sinh(double);
+extern "C" float __nfcxx_sinhf(float);
+static inline double sinh(double x) { return __nfcxx_sinh(x); }
+static inline float sinh(float x) { return __nfcxx_sinhf(x); }
+#endif
+)NFCXX"},
+{"cosh", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_cosh(double);
+extern "C" float __nfcxx_coshf(float);
+static inline double cosh(double x) { return __nfcxx_cosh(x); }
+static inline float cosh(float x) { return __nfcxx_coshf(x); }
+#endif
+)NFCXX"},
+{"tanh", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_tanh(double);
+extern "C" float __nfcxx_tanhf(float);
+static inline double tanh(double x) { return __nfcxx_tanh(x); }
+static inline float tanh(float x) { return __nfcxx_tanhf(x); }
+#endif
+)NFCXX"},
+{"asinh", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_asinh(double);
+extern "C" float __nfcxx_asinhf(float);
+static inline double asinh(double x) { return __nfcxx_asinh(x); }
+static inline float asinh(float x) { return __nfcxx_asinhf(x); }
+#endif
+)NFCXX"},
+{"acosh", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_acosh(double);
+extern "C" float __nfcxx_acoshf(float);
+static inline double acosh(double x) { return __nfcxx_acosh(x); }
+static inline float acosh(float x) { return __nfcxx_acoshf(x); }
+#endif
+)NFCXX"},
+{"atanh", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_atanh(double);
+extern "C" float __nfcxx_atanhf(float);
+static inline double atanh(double x) { return __nfcxx_atanh(x); }
+static inline float atanh(float x) { return __nfcxx_atanhf(x); }
+#endif
+)NFCXX"},
+{"cbrt", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_cbrt(double);
+extern "C" float __nfcxx_cbrtf(float);
+static inline double cbrt(double x) { return __nfcxx_cbrt(x); }
+static inline float cbrt(float x) { return __nfcxx_cbrtf(x); }
+#endif
+)NFCXX"},
+{"erf", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_erf(double);
+extern "C" float __nfcxx_erff(float);
+static inline double erf(double x) { return __nfcxx_erf(x); }
+static inline float erf(float x) { return __nfcxx_erff(x); }
+#endif
+)NFCXX"},
+{"erfc", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_erfc(double);
+extern "C" float __nfcxx_erfcf(float);
+static inline double erfc(double x) { return __nfcxx_erfc(x); }
+static inline float erfc(float x) { return __nfcxx_erfcf(x); }
+#endif
+)NFCXX"},
+{"lgamma", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_lgamma(double);
+extern "C" float __nfcxx_lgammaf(float);
+static inline double lgamma(double x) { return __nfcxx_lgamma(x); }
+static inline float lgamma(float x) { return __nfcxx_lgammaf(x); }
+#endif
+)NFCXX"},
+{"tgamma", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_tgamma(double);
+extern "C" float __nfcxx_tgammaf(float);
+static inline double tgamma(double x) { return __nfcxx_tgamma(x); }
+static inline float tgamma(float x) { return __nfcxx_tgammaf(x); }
+#endif
+)NFCXX"},
+{"fabs", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_fabs(double);
+extern "C" float __nfcxx_c_fabsf(float);
+static inline double fabs(double x) { return __nfcxx_fabs(x); }
+static inline float fabs(float x) { return __nfcxx_c_fabsf(x); }
+#endif
+)NFCXX"},
+{"floor", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_floor(double);
+extern "C" float __nfcxx_c_floorf(float);
+static inline double floor(double x) { return __nfcxx_floor(x); }
+static inline float floor(float x) { return __nfcxx_c_floorf(x); }
+#endif
+)NFCXX"},
+{"ceil", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_ceil(double);
+extern "C" float __nfcxx_c_ceilf(float);
+static inline double ceil(double x) { return __nfcxx_ceil(x); }
+static inline float ceil(float x) { return __nfcxx_c_ceilf(x); }
+#endif
+)NFCXX"},
+{"rint", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_rint(double);
+extern "C" float __nfcxx_c_rintf(float);
+static inline double rint(double x) { return __nfcxx_rint(x); }
+static inline float rint(float x) { return __nfcxx_c_rintf(x); }
+#endif
+)NFCXX"},
+{"nearbyint", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_nearbyint(double);
+extern "C" float __nfcxx_c_rintf(float);
+static inline double nearbyint(double x) { return __nfcxx_nearbyint(x); }
+static inline float nearbyint(float x) { return __nfcxx_c_rintf(x); }
+#endif
+)NFCXX"},
+{"logb", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_logb(double);
+extern "C" float __nfcxx_logbf(float);
+static inline double logb(double x) { return __nfcxx_logb(x); }
+static inline float logb(float x) { return __nfcxx_logbf(x); }
+#endif
+)NFCXX"},
+{"atan2", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_atan2(double, double);
+extern "C" float __nfcxx_atan2f(float, float);
+static inline double atan2(double x, double y) { return __nfcxx_atan2(x, y); }
+static inline float atan2(float x, float y) { return __nfcxx_atan2f(x, y); }
+#endif
+)NFCXX"},
+{"hypot", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_hypot(double, double);
+extern "C" float __nfcxx_hypotf(float, float);
+static inline double hypot(double x, double y) { return __nfcxx_hypot(x, y); }
+static inline float hypot(float x, float y) { return __nfcxx_hypotf(x, y); }
+#endif
+)NFCXX"},
+{"fmod", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_fmod(double, double);
+extern "C" float __nfcxx_fmodf(float, float);
+static inline double fmod(double x, double y) { return __nfcxx_fmod(x, y); }
+static inline float fmod(float x, float y) { return __nfcxx_fmodf(x, y); }
+#endif
+)NFCXX"},
+{"copysign", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_copysign(double, double);
+extern "C" float __nfcxx_copysignf(float, float);
+static inline double copysign(double x, double y) { return __nfcxx_copysign(x, y); }
+static inline float copysign(float x, float y) { return __nfcxx_copysignf(x, y); }
+#endif
+)NFCXX"},
+{"fmin", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_fmin(double, double);
+extern "C" float __nfcxx_c_fminf(float, float);
+static inline double fmin(double x, double y) { return __nfcxx_fmin(x, y); }
+static inline float fmin(float x, float y) { return __nfcxx_c_fminf(x, y); }
+#endif
+)NFCXX"},
+{"fmax", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_fmax(double, double);
+extern "C" float __nfcxx_c_fmaxf(float, float);
+static inline double fmax(double x, double y) { return __nfcxx_fmax(x, y); }
+static inline float fmax(float x, float y) { return __nfcxx_c_fmaxf(x, y); }
+#endif
+)NFCXX"},
+{"fdim", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_fdim(double, double);
+extern "C" float __nfcxx_fdimf(float, float);
+static inline double fdim(double x, double y) { return __nfcxx_fdim(x, y); }
+static inline float fdim(float x, float y) { return __nfcxx_fdimf(x, y); }
+#endif
+)NFCXX"},
+{"remainder", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_remainder(double, double);
+extern "C" float __nfcxx_remainderf(float, float);
+static inline double remainder(double x, double y) { return __nfcxx_remainder(x, y); }
+static inline float remainder(float x, float y) { return __nfcxx_remainderf(x, y); }
+#endif
+)NFCXX"},
+{"nextafter", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_nextafter(double, double);
+extern "C" float __nfcxx_nextafterf(float, float);
+static inline double nextafter(double x, double y) { return __nfcxx_nextafter(x, y); }
+static inline float nextafter(float x, float y) { return __nfcxx_nextafterf(x, y); }
+#endif
+)NFCXX"},
+{"acosf", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" float __nfcxx_acosf(float);
+static inline float acosf(float x) { return __nfcxx_acosf(x); }
+#endif
+)NFCXX"},
+{"acoshf", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" float __nfcxx_acoshf(float);
+static inline float acoshf(float x) { return __nfcxx_acoshf(x); }
+#endif
+)NFCXX"},
+{"asinf", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" float __nfcxx_asinf(float);
+static inline float asinf(float x) { return __nfcxx_asinf(x); }
+#endif
+)NFCXX"},
+{"asinhf", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" float __nfcxx_asinhf(float);
+static inline float asinhf(float x) { return __nfcxx_asinhf(x); }
+#endif
+)NFCXX"},
+{"atanf", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" float __nfcxx_atanf(float);
+static inline float atanf(float x) { return __nfcxx_atanf(x); }
+#endif
+)NFCXX"},
+{"atanhf", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" float __nfcxx_atanhf(float);
+static inline float atanhf(float x) { return __nfcxx_atanhf(x); }
+#endif
+)NFCXX"},
+{"cbrtf", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" float __nfcxx_cbrtf(float);
+static inline float cbrtf(float x) { return __nfcxx_cbrtf(x); }
+#endif
+)NFCXX"},
+{"coshf", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" float __nfcxx_coshf(float);
+static inline float coshf(float x) { return __nfcxx_coshf(x); }
+#endif
+)NFCXX"},
+{"erfcf", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" float __nfcxx_erfcf(float);
+static inline float erfcf(float x) { return __nfcxx_erfcf(x); }
+#endif
+)NFCXX"},
+{"lgammaf", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" float __nfcxx_lgammaf(float);
+static inline float lgammaf(float x) { return __nfcxx_lgammaf(x); }
+#endif
+)NFCXX"},
+{"log10f", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" float __nfcxx_log10f(float);
+static inline float log10f(float x) { return __nfcxx_log10f(x); }
+#endif
+)NFCXX"},
+{"logbf", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" float __nfcxx_logbf(float);
+static inline float logbf(float x) { return __nfcxx_logbf(x); }
+#endif
+)NFCXX"},
+{"sinhf", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" float __nfcxx_sinhf(float);
+static inline float sinhf(float x) { return __nfcxx_sinhf(x); }
+#endif
+)NFCXX"},
+{"tanf", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" float __nfcxx_tanf(float);
+static inline float tanf(float x) { return __nfcxx_tanf(x); }
+#endif
+)NFCXX"},
+{"tgammaf", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" float __nfcxx_tgammaf(float);
+static inline float tgammaf(float x) { return __nfcxx_tgammaf(x); }
+#endif
+)NFCXX"},
+{"atan2f", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" float __nfcxx_atan2f(float, float);
+static inline float atan2f(float x, float y) { return __nfcxx_atan2f(x, y); }
+#endif
+)NFCXX"},
+{"copysignf", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" float __nfcxx_copysignf(float, float);
+static inline float copysignf(float x, float y) { return __nfcxx_copysignf(x, y); }
+#endif
+)NFCXX"},
+{"fdimf", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" float __nfcxx_fdimf(float, float);
+static inline float fdimf(float x, float y) { return __nfcxx_fdimf(x, y); }
+#endif
+)NFCXX"},
+{"fmodf", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" float __nfcxx_fmodf(float, float);
+static inline float fmodf(float x, float y) { return __nfcxx_fmodf(x, y); }
+#endif
+)NFCXX"},
+{"hypotf", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" float __nfcxx_hypotf(float, float);
+static inline float hypotf(float x, float y) { return __nfcxx_hypotf(x, y); }
+#endif
+)NFCXX"},
+{"nextafterf", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" float __nfcxx_nextafterf(float, float);
+static inline float nextafterf(float x, float y) { return __nfcxx_nextafterf(x, y); }
+#endif
+)NFCXX"},
+{"remainderf", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" float __nfcxx_remainderf(float, float);
+static inline float remainderf(float x, float y) { return __nfcxx_remainderf(x, y); }
+#endif
+)NFCXX"},
+{"fma", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_fma(double, double, double);
+static inline double fma(double x, double y, double z) { return __nfcxx_fma(x, y, z); }
+#endif
+)NFCXX"},
+{"ilogb", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" int __nfcxx_ilogb(double);
+static inline int ilogb(double x) { return __nfcxx_ilogb(x); }
+#endif
+)NFCXX"},
+{"ilogbf", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" int __nfcxx_ilogbf(float);
+static inline int ilogbf(float x) { return __nfcxx_ilogbf(x); }
+#endif
+)NFCXX"},
+{"scalbn", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_scalbn(double, int);
+static inline double scalbn(double x, int n) { return __nfcxx_scalbn(x, n); }
+#endif
+)NFCXX"},
+{"scalbnf", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" float __nfcxx_scalbnf(float, int);
+static inline float scalbnf(float x, int n) { return __nfcxx_scalbnf(x, n); }
+#endif
+)NFCXX"},
+{"lround", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_round(double);
+static inline long lround(double x) { return (long)__nfcxx_round(x); }
+#endif
+)NFCXX"},
+{"lroundf", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" float __nfcxx_roundf(float);
+static inline long lroundf(float x) { return (long)__nfcxx_roundf(x); }
+#endif
+)NFCXX"},
+{"llround", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_round(double);
+static inline long long llround(double x) { return (long long)__nfcxx_round(x); }
+#endif
+)NFCXX"},
+{"llroundf", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" float __nfcxx_roundf(float);
+static inline long long llroundf(float x) { return (long long)__nfcxx_roundf(x); }
+#endif
+)NFCXX"},
+{"lrint", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_rint(double);
+static inline long lrint(double x) { return (long)__nfcxx_rint(x); }
+#endif
+)NFCXX"},
+{"lrintf", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" float __nfcxx_c_rintf(float);
+static inline long lrintf(float x) { return (long)__nfcxx_c_rintf(x); }
+#endif
+)NFCXX"},
+{"llrint", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_rint(double);
+static inline long long llrint(double x) { return (long long)__nfcxx_rint(x); }
+#endif
+)NFCXX"},
+{"llrintf", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" float __nfcxx_c_rintf(float);
+static inline long long llrintf(float x) { return (long long)__nfcxx_c_rintf(x); }
+#endif
+)NFCXX"},
+{"signbit", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_copysign(double, double);
+extern "C" float __nfcxx_copysignf(float, float);
+static inline bool signbit(double x) { return __nfcxx_copysign(1.0, x) < 0.0; }
+static inline bool signbit(float x) { return __nfcxx_copysignf(1.0f, x) < 0.0f; }
+#endif
+)NFCXX"},
+{"frexp", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" int __nfcxx_ilogb(double);
+extern "C" double __nfcxx_scalbn(double, int);
+static inline double frexp(double x, int *e) { if (x == 0.0 || x != x || x - x != 0.0) { *e = 0; return x; } const int k = __nfcxx_ilogb(x) + 1; *e = k; return __nfcxx_scalbn(x, -k); }
+#endif
+)NFCXX"},
+{"frexpf", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" int __nfcxx_ilogbf(float);
+extern "C" float __nfcxx_scalbnf(float, int);
+static inline float frexpf(float x, int *e) { if (x == 0.0f || x != x || x - x != 0.0f) { *e = 0; return x; } const int k = __nfcxx_ilogbf(x) + 1; *e = k; return __nfcxx_scalbnf(x, -k); }
+#endif
+)NFCXX"},
+{"modf", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_trunc(double);
+extern "C" double __nfcxx_copysign(double, double);
+static inline double modf(double x, double *i) { const double t = __nfcxx_trunc(x); *i = t; return x - x != 0.0 && x == x ? __nfcxx_copysign(0.0, x) : __nfcxx_copysign(x - t, x); }
+#endif
+)NFCXX"},
+{"modff", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_trunc(double);
+extern "C" float __nfcxx_copysignf(float, float);
+static inline float modff(float x, float *i) { const float t = (float)__nfcxx_trunc((double)x); *i = t; return x - x != 0.0f && x == x ? __nfcxx_copysignf(0.0f, x) : __nfcxx_copysignf(x - t, x); }
+#endif
+)NFCXX"},
+{"malloc", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" void *__nfcxx_malloc(unsigned long long);
+static inline void *malloc(size_t n) { return __nfcxx_malloc((unsigned long long)n); }
+#endif
+)NFCXX"},
+{"free", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" void __nfcxx_free(void *);
+static inline void free(void *p) { __nfcxx_free(p); }
+#endif
+)NFCXX"},
+{"memcmp", R"NFCXX(static inline int memcmp(const void *x, const void *y, size_t n) { const unsigned char *a = (const unsigned char *)x, *b = (const unsigned char *)y; for (size_t i = 0; i < n; i++) if (a[i] != b[i]) return a[i] < b[i] ? -1 : 1; return 0; }
+)NFCXX"},
+{"memmove", R"NFCXX(static inline void *memmove(void *d, const void *s, size_t n) { unsigned char *a = (unsigned char *)d; const unsigned char *b = (const unsigned char *)s; if (a < b) for (size_t i = 0; i < n; i++) a[i] = b[i]; else for (size_t i = n; i > 0; i--) a[i - 1] = b[i - 1]; return d; }
+)NFCXX"},
+{"strlen", R"NFCXX(static inline size_t strlen(const char *s) { size_t n = 0; while (s[n]) n++; return n; }
+)NFCXX"},
+{"strcmp", R"NFCXX(static inline int strcmp(const char *a, const char *b) { for (;; a++, b++) { const unsigned char x = (unsigned char)*a, y = (unsigned char)*b; if (x != y) return x < y ? -1 : 1; if (!x) return 0; } }
+)NFCXX"},
+{"strncmp", R"NFCXX(static inline int strncmp(const char *a, const char *b, size_t n) { for (; n; a++, b++, n--) { const unsigned char x = (unsigned char)*a, y = (unsigned char)*b; if (x != y) return x < y ? -1 : 1; if (!x) return 0; } return 0; }
+)NFCXX"},
+{"labs", R"NFCXX(static inline long labs(long x) { return x < 0 ? -x : x; }
+)NFCXX"},
+{"llabs", R"NFCXX(static inline long long llabs(long long x) { return x < 0 ? -x : x; }
+)NFCXX"},
+{"atomicXor", R"NFCXX(extern "C" int __nfcxx_atomic_cas_i(int *, int, int);
+extern "C" long long __nfcxx_atomic_cas_l(long long *, long long, long long);
+static inline int atomicXor(int *p, int v) { int o = *p; for (;;) { const int c = __nfcxx_atomic_cas_i(p, o, o ^ v); if (c == o) return o; o = c; } }
+static inline unsigned atomicXor(unsigned *p, unsigned v) { return (unsigned)atomicXor((int *)p, (int)v); }
+static inline unsigned long long atomicXor(unsigned long long *p, unsigned long long v) { long long *q = (long long *)p; long long o = *q; for (;;) { const long long c = __nfcxx_atomic_cas_l(q, o, o ^ (long long)v); if (c == o) return (unsigned long long)o; o = c; } }
+)NFCXX"},
+{"atomicInc", R"NFCXX(extern "C" int __nfcxx_atomic_cas_i(int *, int, int);
+static inline unsigned atomicInc(unsigned *p, unsigned v) { int *q = (int *)p; int o = *q; for (;;) { const int c = __nfcxx_atomic_cas_i(q, o, (unsigned)o >= v ? 0 : o + 1); if (c == o) return (unsigned)o; o = c; } }
+)NFCXX"},
+{"atomicDec", R"NFCXX(extern "C" int __nfcxx_atomic_cas_i(int *, int, int);
+static inline unsigned atomicDec(unsigned *p, unsigned v) { int *q = (int *)p; int o = *q; for (;;) { const int c = __nfcxx_atomic_cas_i(q, o, o == 0 || (unsigned)o > v ? (int)v : o - 1); if (c == o) return (unsigned)o; o = c; } }
+)NFCXX"},
+{"__brev", R"NFCXX(extern "C" unsigned __nfcxx_brev(unsigned);
+static inline unsigned __brev(unsigned x) { return __nfcxx_brev(x); }
+)NFCXX"},
+{"__brevll", R"NFCXX(extern "C" unsigned __nfcxx_brev(unsigned);
+static inline unsigned long long __brevll(unsigned long long x) { return ((unsigned long long)__nfcxx_brev((unsigned)x) << 32) | __nfcxx_brev((unsigned)(x >> 32)); }
+)NFCXX"},
+{"__mulhi", R"NFCXX(static inline int __mulhi(int x, int y) { return (int)(((long long)x * (long long)y) >> 32); }
+)NFCXX"},
+{"__umul64hi", R"NFCXX(static inline unsigned long long __umul64hi(unsigned long long x, unsigned long long y) {
+  const unsigned long long a = x >> 32, b = x & 0xffffffffull, c = y >> 32, d = y & 0xffffffffull;
+  const unsigned long long bd = b * d, ad = a * d, bc = b * c, mid = (bd >> 32) + (ad & 0xffffffffull) + (bc & 0xffffffffull);
+  return a * c + (ad >> 32) + (bc >> 32) + (mid >> 32);
+}
+)NFCXX"},
+{"__mul64hi", R"NFCXX(static inline long long __mul64hi(long long x, long long y) {
+  unsigned long long h = __umul64hi((unsigned long long)x, (unsigned long long)y);
+  if (x < 0) h -= (unsigned long long)y;
+  if (y < 0) h -= (unsigned long long)x;
+  return (long long)h;
+}
+)NFCXX"},
+{"__rhadd", R"NFCXX(static inline int __rhadd(int x, int y) { return (int)(((long long)x + (long long)y + 1) >> 1); }
+)NFCXX"},
+{"__uhadd", R"NFCXX(static inline unsigned __uhadd(unsigned x, unsigned y) { return (unsigned)(((unsigned long long)x + y) >> 1); }
+)NFCXX"},
+{"__urhadd", R"NFCXX(static inline unsigned __urhadd(unsigned x, unsigned y) { return (unsigned)(((unsigned long long)x + y + 1) >> 1); }
+)NFCXX"},
+{"__sad", R"NFCXX(static inline unsigned __sad(int x, int y, unsigned z) { return z + (x > y ? (unsigned)x - (unsigned)y : (unsigned)y - (unsigned)x); }
+)NFCXX"},
+{"__usad", R"NFCXX(static inline unsigned __usad(unsigned x, unsigned y, unsigned z) { return z + (x > y ? x - y : y - x); }
+)NFCXX"},
+{"__umul24", R"NFCXX(static inline unsigned __umul24(unsigned x, unsigned y) { return (x & 0xffffffu) * (y & 0xffffffu); }
+)NFCXX"},
+{"umin", R"NFCXX(static inline unsigned umin(unsigned x, unsigned y) { return x < y ? x : y; }
+)NFCXX"},
+{"umax", R"NFCXX(static inline unsigned umax(unsigned x, unsigned y) { return x > y ? x : y; }
+)NFCXX"},
+{"llmin", R"NFCXX(static inline long long llmin(long long x, long long y) { return x < y ? x : y; }
+)NFCXX"},
+{"llmax", R"NFCXX(static inline long long llmax(long long x, long long y) { return x > y ? x : y; }
+)NFCXX"},
+{"ullmin", R"NFCXX(static inline unsigned long long ullmin(unsigned long long x, unsigned long long y) { return x < y ? x : y; }
+)NFCXX"},
+{"ullmax", R"NFCXX(static inline unsigned long long ullmax(unsigned long long x, unsigned long long y) { return x > y ? x : y; }
+)NFCXX"},
+{"__activemask", R"NFCXX(extern "C" unsigned __nfcxx_ballot_sync(unsigned, int);
+static inline unsigned __activemask(void) { return __nfcxx_ballot_sync(0xffffffffu, 1); }
+)NFCXX"},
+{"__double_as_longlong", R"NFCXX(static inline long long __double_as_longlong(double x) { union { double d; long long l; } u; u.d = x; return u.l; }
+)NFCXX"},
+{"__longlong_as_double", R"NFCXX(static inline double __longlong_as_double(long long x) { union { double d; long long l; } u; u.l = x; return u.d; }
+)NFCXX"},
+{"__double2hiint", R"NFCXX(static inline int __double2hiint(double x) { return (int)(__double_as_longlong(x) >> 32); }
+)NFCXX"},
+{"__double2loint", R"NFCXX(static inline int __double2loint(double x) { return (int)__double_as_longlong(x); }
+)NFCXX"},
+{"__hiloint2double", R"NFCXX(static inline double __hiloint2double(int hi, int lo) { return __longlong_as_double((long long)(((unsigned long long)(unsigned)hi << 32) | (unsigned)lo)); }
+)NFCXX"},
+{"__double2float_rn", R"NFCXX(static inline float __double2float_rn(double x) { return (float)x; }
+)NFCXX"},
+{"__double2int_rz", R"NFCXX(static inline int __double2int_rz(double x) { return (int)x; }
+)NFCXX"},
+{"__double2uint_rz", R"NFCXX(static inline unsigned __double2uint_rz(double x) { return (unsigned)x; }
+)NFCXX"},
+{"__double2ll_rz", R"NFCXX(static inline long long __double2ll_rz(double x) { return (long long)x; }
+)NFCXX"},
+{"__double2ull_rz", R"NFCXX(static inline unsigned long long __double2ull_rz(double x) { return (unsigned long long)x; }
+)NFCXX"},
+{"__float2ull_rz", R"NFCXX(static inline unsigned long long __float2ull_rz(float x) { return (unsigned long long)x; }
+)NFCXX"},
+{"__int2double_rn", R"NFCXX(static inline double __int2double_rn(int x) { return (double)x; }
+)NFCXX"},
+{"__uint2double_rn", R"NFCXX(static inline double __uint2double_rn(unsigned x) { return (double)x; }
+)NFCXX"},
+{"__ll2double_rn", R"NFCXX(static inline double __ll2double_rn(long long x) { return (double)x; }
+)NFCXX"},
+{"__ull2double_rn", R"NFCXX(static inline double __ull2double_rn(unsigned long long x) { return (double)x; }
+)NFCXX"},
+{"__int2float_rn", R"NFCXX(static inline float __int2float_rn(int x) { return (float)x; }
+)NFCXX"},
+{"__uint2float_rn", R"NFCXX(static inline float __uint2float_rn(unsigned x) { return (float)x; }
+)NFCXX"},
+{"__ll2float_rn", R"NFCXX(static inline float __ll2float_rn(long long x) { return (float)x; }
+)NFCXX"},
+{"__ull2float_rn", R"NFCXX(static inline float __ull2float_rn(unsigned long long x) { return (float)x; }
+)NFCXX"},
+{"__dadd_rn", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+static inline double __dadd_rn(double x, double y) { return x + y; }
+#endif
+)NFCXX"},
+{"__dsub_rn", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+static inline double __dsub_rn(double x, double y) { return x - y; }
+#endif
+)NFCXX"},
+{"__dmul_rn", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_fma(double, double, double);
+static inline double __dmul_rn(double x, double y) { return __nfcxx_fma(x, y, -0.0); }
+#endif
+)NFCXX"},
+{"__ddiv_rn", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+static inline double __ddiv_rn(double x, double y) { return x / y; }
+#endif
+)NFCXX"},
+{"__fma_rn", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_fma(double, double, double);
+static inline double __fma_rn(double x, double y, double z) { return __nfcxx_fma(x, y, z); }
+#endif
+)NFCXX"},
+{"__dsqrt_rn", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_sqrt(double);
+static inline double __dsqrt_rn(double x) { return __nfcxx_sqrt(x); }
+#endif
+)NFCXX"},
+{"__drcp_rn", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+static inline double __drcp_rn(double x) { return 1.0 / x; }
+#endif
+)NFCXX"},
+{"rsqrt", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_sqrt(double);
+static inline double rsqrt(double x) { return 1.0 / __nfcxx_sqrt(x); }
+#endif
+)NFCXX"},
+{"rcbrt", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_cbrt(double);
+static inline double rcbrt(double x) { return 1.0 / __nfcxx_cbrt(x); }
+#endif
+)NFCXX"},
+{"rcbrtf", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" float __nfcxx_cbrtf(float);
+static inline float rcbrtf(float x) { return 1.0f / __nfcxx_cbrtf(x); }
+#endif
+)NFCXX"},
+{"sinpi", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_fmod(double, double);
+extern "C" double __nfcxx_sin(double);
+static inline double sinpi(double x) { const double r = __nfcxx_fmod(x, 2.0); return r == 0.0 ? x * 0.0 : r == 1.0 || r == -1.0 ? (r > 0.0 ? 0.0 : -0.0) : __nfcxx_sin(3.14159265358979323846 * r); }
+#endif
+)NFCXX"},
+{"sinpif", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+static inline float sinpif(float x) { return (float)sinpi((double)x); }
+#endif
+)NFCXX"},
+{"cospi", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_fmod(double, double);
+extern "C" double __nfcxx_cos(double);
+static inline double cospi(double x) { const double r = __nfcxx_fmod(x, 2.0); return r == 0.5 || r == -0.5 || r == 1.5 || r == -1.5 ? 0.0 : __nfcxx_cos(3.14159265358979323846 * r); }
+#endif
+)NFCXX"},
+{"cospif", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+static inline float cospif(float x) { return (float)cospi((double)x); }
+#endif
+)NFCXX"},
+{"exp10", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_pow(double, double);
+static inline double exp10(double x) { return __nfcxx_pow(10.0, x); }
+#endif
+)NFCXX"},
+{"exp10f", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_pow(double, double);
+static inline float exp10f(float x) { return (float)__nfcxx_pow(10.0, (double)x); }
+#endif
+)NFCXX"},
+{"fdivide", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+static inline double fdivide(double x, double y) { return x / y; }
+#endif
+)NFCXX"},
+{"fdividef", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+static inline float fdividef(float x, float y) { return x / y; }
+#endif
+)NFCXX"},
+{"sincos", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_sin(double);
+extern "C" double __nfcxx_cos(double);
+static inline void sincos(double x, double *s, double *c) { *s = __nfcxx_sin(x); *c = __nfcxx_cos(x); }
+#endif
+)NFCXX"},
+{"sincosf", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_sin(double);
+extern "C" double __nfcxx_cos(double);
+static inline void sincosf(float x, float *s, float *c) { *s = (float)__nfcxx_sin((double)x); *c = (float)__nfcxx_cos((double)x); }
+#endif
+)NFCXX"},
+{"sincospi", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+static inline void sincospi(double x, double *s, double *c) { *s = sinpi(x); *c = cospi(x); }
+#endif
+)NFCXX"},
+{"sincospif", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+static inline void sincospif(float x, float *s, float *c) { *s = sinpif(x); *c = cospif(x); }
+#endif
+)NFCXX"},
+{"normcdf", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" double __nfcxx_erfc(double);
+static inline double normcdf(double x) { return 0.5 * __nfcxx_erfc(-x * 0.70710678118654752440); }
+#endif
+)NFCXX"},
+{"normcdff", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+static inline float normcdff(float x) { return (float)normcdf((double)x); }
+#endif
+)NFCXX"},
+{"__float2int_rd", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" float __nfcxx_c_floorf(float);
+static inline int __float2int_rd(float x) { return (int)__nfcxx_c_floorf(x); }
+#endif
+)NFCXX"},
+{"__float2int_ru", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
+extern "C" float __nfcxx_c_ceilf(float);
+static inline int __float2int_ru(float x) { return (int)__nfcxx_c_ceilf(x); }
+#endif
 )NFCXX"},

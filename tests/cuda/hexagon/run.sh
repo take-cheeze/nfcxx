@@ -51,7 +51,7 @@ build_own() {   # NAME
   fi
   echo "ok   $1.cu builds"
 }
-build target & build_own warp & build_own rounding & build_own language & build_native cub "$root/lib/cuda/cub/device.cu" & build fmad NFCXX_CUDA_FMAD=0 & build_native native & build_native lanes "$out/lanes_expect.o" &
+build target & build_own warp & build_own rounding & build_own language & build_own library & build_native cub "$root/lib/cuda/cub/device.cu" & build fmad NFCXX_CUDA_FMAD=0 & build_native native & build_native lanes "$out/lanes_expect.o" &
 build_halves floats NFCXX_UNUSED=1 & build_halves bits NFCXX_CPU_HALF_FLOATS=0 & wait
 [ -x "$out/target" ] && [ -x "$out/fmad" ] && [ -x "$out/native" ] && [ -x "$out/lanes" ] && [ -x "$out/halves-floats" ] && [ -x "$out/halves-bits" ] && [ -x "$out/warp" ] && [ -x "$out/rounding" ] && [ -x "$out/cub" ] || exit 1
 [ -n "${NFCXX_HEXAGON_WORKER:-}" ] || { echo "SKIP: cuda hexagon: no NFCXX_HEXAGON_WORKER for the runs"; exit 0; }
@@ -84,6 +84,16 @@ if [ -x "$out/language" ]; then
   done
 else
   echo "FAIL language.cu does not build for hexagon"; rc=1
+fi
+# The C library in kernels (tests/cuda/cpu/library.cu): math in both precisions, strings and memory, the heap, more atomics.
+if [ -x "$out/library" ]; then
+  for threads in 1 4; do
+    got=$(NFCXX_HEXAGON_THREADS=$threads timeout 120 "$out/library" 2>&1)
+    [ "$got" = "library: 0 wrong" ] && echo "ok   library.cu: the C library's math, strings and heap, CUDA's integer and atomic functions on $threads threads of the DSP" ||
+      { echo "$got" | tail -n 5; echo "FAIL library.cu on $threads threads of the DSP"; rc=1; }
+  done
+else
+  echo "FAIL library.cu does not build"; rc=1
 fi
 run "cub.cu: sort, sums and selection are the host's, compiled, on the DSP" "$out/cub"
 for threads in 1 4; do   # written by hand (lib/cuda/cpu/native/cub.c): the report has to name all eight kernels

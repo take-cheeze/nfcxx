@@ -319,6 +319,23 @@ NFC_F1(log1pf, __builtin_log1pf(a)) NFC_F1(cbrtf, __builtin_cbrtf(a)) NFC_F1(erf
 NFC_F1(roundf, __builtin_roundf(a))
 NFC_F2(powf, __builtin_powf(a, b)) NFC_F2(atan2f, __builtin_atan2f(a, b)) NFC_F2(hypotf, __builtin_hypotf(a, b)) NFC_F2(fmodf, __builtin_fmodf(a, b))
 NFC_F2(copysignf, __builtin_copysignf(a, b))
+// and what a kernel may call of it besides (cuda-rewrite's builtins under __NFCXX_CPU__)
+NFC_D1(asinh, __builtin_asinh(a)) NFC_D1(acosh, __builtin_acosh(a)) NFC_D1(atanh, __builtin_atanh(a)) NFC_D1(lgamma, __builtin_lgamma(a))
+NFC_D1(tgamma, __builtin_tgamma(a)) NFC_D1(logb, __builtin_logb(a)) NFC_D1(nearbyint, __builtin_nearbyint(a))
+NFC_D2(fdim, __builtin_fdim(a, b)) NFC_D2(remainder, __builtin_remainder(a, b)) NFC_D2(nextafter, __builtin_nextafter(a, b))
+NFC_F1(asinhf, __builtin_asinhf(a)) NFC_F1(acoshf, __builtin_acoshf(a)) NFC_F1(atanhf, __builtin_atanhf(a)) NFC_F1(lgammaf, __builtin_lgammaf(a))
+NFC_F1(tgammaf, __builtin_tgammaf(a)) NFC_F1(logbf, __builtin_logbf(a))
+NFC_F2(fdimf, __builtin_fdimf(a, b)) NFC_F2(remainderf, __builtin_remainderf(a, b)) NFC_F2(nextafterf, __builtin_nextafterf(a, b))
+NFC_F1(c_expf, __builtin_expf(a)) NFC_F1(c_logf, __builtin_logf(a)) NFC_F1(c_log2f, __builtin_log2f(a)) NFC_F1(c_fabsf, __builtin_fabsf(a))
+NFC_F1(c_floorf, __builtin_floorf(a)) NFC_F1(c_ceilf, __builtin_ceilf(a)) NFC_F1(c_rintf, __builtin_rintf(a))
+NFC_F2(c_fminf, __builtin_fminf(a, b)) NFC_F2(c_fmaxf, __builtin_fmaxf(a, b))
+NFC_INLINE i32 nfc_ilogb(nfc_thr *T, f64 a) { (void)T; return __builtin_ilogb(a); }
+NFC_INLINE i32 nfc_ilogbf(nfc_thr *T, f32 a) { (void)T; return __builtin_ilogbf(a); }
+NFC_INLINE f64 nfc_scalbn(nfc_thr *T, f64 a, i32 n) { (void)T; return __builtin_scalbn(a, n); }
+NFC_INLINE f32 nfc_scalbnf(nfc_thr *T, f32 a, i32 n) { (void)T; return __builtin_scalbnf(a, n); }
+// the C library's heap: a kernel's malloc and free, new and delete (on a DSP the DSP's)
+NFC_INLINE void *nfc_malloc(nfc_thr *T, u64 n) { (void)T; return __builtin_malloc((__SIZE_TYPE__)n); }
+NFC_INLINE void nfc_free(nfc_thr *T, void *p) { (void)T; __builtin_free(p); }
 NFC_INLINE u32 nfc_rmi_u32(nfc_thr *T, f32 a) { (void)T; return nfc_f2u32((f64)nfc_floor1(a)); }
 NFC_INLINE i32 nfc_rni_s32(nfc_thr *T, f32 a) { (void)T; return nfc_f2i32((f64)nfc_rint1(a)); }
 // Directed rounding: the nearest float f of the exact value d + e (d the nearest double), moved down where it is above.

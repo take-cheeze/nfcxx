@@ -766,6 +766,9 @@ struct Fn {
       line(r + " = (u8 *)__builtin_" + n + "(" + pval(*a[0]) + ", " + (n == "memset" ? val(*a[1], kS32) : pval(*a[1])) + ", (size_t)(" + operand(*a[2]).e + "));");
       return {r, kPtr};
     }
+    // new and delete: the C library's heap, as a kernel's malloc and free
+    if ((n == "_Znwm" || n == "_Znam") && a.size() == 1) return builtin("__nfcxx_malloc", a, ty);
+    if ((n == "_ZdlPv" || n == "_ZdaPv" || n == "_ZdlPvm" || n == "_ZdaPvm") && !a.empty()) return builtin("__nfcxx_free", {a[0]}, nullptr);
     auto it = m.fns.find(n);
     if (it == m.fns.end()) throw Refused("call of " + n + " (not a function of this module)");
     Fn &f = *it->second;
