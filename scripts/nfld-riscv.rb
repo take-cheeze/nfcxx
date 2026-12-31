@@ -481,6 +481,61 @@ module Nfld
       0
     end
 
+    # The kinds that NfldCodec.riscv_relocs applies (nfld-codec.c), by number: those that write nothing whatever the symbol
+    # (NONE, TPREL_ADD, ALIGN, RELAX), and 32, 64, BRANCH, JAL, ADD8 to SUB64, RVC_BRANCH, RVC_JUMP, SUB6 to 32_PCREL and
+    # SET_ULEB128 (which waits for its SUB_ULEB128)
+    RISCV_SILENT = 1 << 0 | 1 << 32 | 1 << 43 | 1 << 51
+    RISCV_PLAIN = RISCV_SILENT | 3 << 1 | 3 << 16 | 0xff << 33 | 3 << 44 | 0x3f << 52 | 1 << 60
+
+    # riscv_relocate for the compiled linker, which reads the table where it is (at: the relocation's place in the file) and
+    # has the plain ones done in runs by NfldCodec.riscv_relocs: more than two in three of a program's. That function takes a
+    # symbol's address from the object's table, which gets it here the first time, when it is what both a jump and a word
+    # are to have (riscv_reach, address): the symbol is defined, is no merged string, and has no PLT entry that is not its
+    # address. The places of a part of a table are to be in order (in_order).
+    def riscv_relocate_words(out, base, s, from, to)
+      obj = s.obj
+      data = obj.data
+      at = s.rela[0] + from
+      stop = s.rela[0] + to
+      sorted = to - from != s.rela[1]
+      order = sorted ? 1 : 0
+      last = 0
+      addresses = obj.addresses
+      addr = s.addr
+      while at < stop
+        off, info, addend = data.byteslice(at, 24).unpack("q<q<q<")
+        type = info & 0xffffffff
+        if type < 64 && RISCV_PLAIN >> type & 1 == 1
+          known = RISCV_SILENT >> type & 1 == 1 || !addresses[info >> 32].nil?
+          unless known
+            sym = obj.symbol(info >> 32)
+            if (sym.canonical || (sym.kind >= WEAK && sym.plt < 0)) && !merged?(sym)
+              addresses[info >> 32] = address(sym)
+              known = true
+            end
+          end
+          if known
+            got = NfldCodec.riscv_relocs(out, base, data, at, stop, addresses, addr, order, last)
+            if got > at
+              last = data.byteslice(got - 24, 8).unpack1("q<") if sorted
+              at = got
+              next
+            end
+          end
+        end
+        if sorted
+          raise Unsorted if off < last
+          last = off
+        end
+        unless type == 0 || type == 51 || type == 32 || type == 43
+          sym = obj.symbol(info >> 32)
+          addend = string_addend(sym, addend) if merged?(sym)
+          riscv_apply(out, base + off, addr + off, type, sym, addend, s)
+        end
+        at += 24
+      end
+    end
+
     # What a %pcrel_hi (or %got_pcrel_hi) at `place` computes, for it and for the %pcrel_lo that names it
     def riscv_hi(type, sym, addend, place)
       case type
@@ -643,7 +698,7 @@ module Nfld
     end
 
     # An instruction keeps the bits of `keep` and takes `bits`
-    def riscv_bits(out, at, keep, bits) = riscv_put(out, at, 4, riscv_get(out, at, 4) & keep | bits)
+    def riscv_bits(out, at, keep, bits) = put32(out, at, out.byteslice(at, 4).unpack1("V") & keep | bits)
     def riscv_half(out, at, keep, bits) = riscv_put(out, at, 2, riscv_get(out, at, 2) & keep | bits)
     def riscv_u(out, at, v) = riscv_bits(out, at, 0xfff, (v + 0x800 >> 12 & 0xfffff) << 12)
     def riscv_i(out, at, v) = riscv_bits(out, at, 0xfffff, (v & 0xfff) << 20)

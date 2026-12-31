@@ -4206,6 +4206,7 @@ module Nfld
     # Applies s's relocations from ... to (bytes of its table) to its copy, whose start is or would be out[base]
     def relocate(out, base, s, from, to)
       return relocate_words(out, base, s, from, to) if words_in_place?
+      return riscv_relocate_words(out, base, s, from, to) if IN_PLACE && @riscv
       data = s.obj.data
       at = s.rela[0] + from
       stop = s.rela[0] + to

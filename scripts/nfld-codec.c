@@ -686,3 +686,138 @@ int nfcx_modfn_nfld_riscv_place(MV *ret, MV *places, MV *gone, MV *at) {
   mrbbc_int_new(ret, (long long)a);
   return 1;
 }
+
+static uint32_t word_at(const char *p) {
+  uint32_t w;
+  memcpy(&w, p, 4);
+  return w;
+}
+
+/* The plain relocations of a RISC-V table, applied where they are (Linker#riscv_relocate_words; nfld_relocs is x86-64's):
+ * from `at` of `data`, 24 bytes each, up to `stop`, for a section at `addr` whose byte 0 is out[base]. One is plain when
+ * nothing is written for it (NONE, RELAX, TPREL_ADD, ALIGN), or when it is one of the kinds below against a symbol whose
+ * address `addresses` has (SET_ULEB128 too, which is applied with the SUB_ULEB128 after it): the caller puts there only
+ * the address that is also what a jump goes to, of a symbol that is defined and no merged string. The answer is where the
+ * first relocation is that is not plain, or that the caller is to look at: one before `last` when `sorted` is not 0, a
+ * place outside `out`, a distance that does not fit. */
+int nfcx_modfn_nfld_riscv_relocs(MV *ret, MV *out, MV *base, MV *data, MV *at, MV *stop, MV *addresses, MV *addr,
+                                 MV *sorted, MV *last) {
+  /* the bytes written for each kind (9 and 10: none; 0: not plain) */
+  static const unsigned char widths[64] = {
+      [0] = 9,  [32] = 9, [43] = 9, [51] = 9,                               /* NONE, TPREL_ADD, ALIGN, RELAX */
+      [60] = 10,                                                            /* SET_ULEB128: none either, of a known symbol */
+      [1] = 4,  [2] = 8,                                                    /* 32, 64 */
+      [16] = 4, [17] = 4, [44] = 2, [45] = 2,                               /* BRANCH, JAL, RVC_BRANCH, RVC_JUMP */
+      [33] = 1, [34] = 2, [35] = 4, [36] = 8,                               /* ADD8 .. ADD64 */
+      [37] = 1, [38] = 2, [39] = 4, [40] = 8,                               /* SUB8 .. SUB64 */
+      [52] = 1, [53] = 1, [54] = 1, [55] = 2, [56] = 4, [57] = 4,           /* SUB6, SET6, SET8, SET16, SET32, 32_PCREL */
+  };
+  const char *d, *o;
+  char *to;
+  const MV *items;
+  long have, room, count;
+  int64_t b, a, e, start, check, prev;
+  if (!mrbbc_str_view(out, &o, &room) || !mrbbc_str_view(data, &d, &have)) return 0;
+  if (!mrbbc_int_read(base, &b) || !mrbbc_int_read(at, &a) || !mrbbc_int_read(stop, &e) || !mrbbc_int_read(addr, &start) ||
+      !mrbbc_int_read(sorted, &check) || !mrbbc_int_read(last, &prev))
+    return 0;
+  mrbbc_ary_items(addresses, &items, &count);
+  mrbbc_int_new(ret, (long long)a);
+  if (a < 0 || e > have || a >= e) return 1;
+  mrbbc_str_modify(out);
+  to = (char *)mrbbc_str_cstr_inplace(out);
+  if (to == NULL) return 1;
+  for (; a + 24 <= e; a += 24) {
+    int64_t off, info, addend, v, pos, reach;
+    uint64_t type, sym, u, old;
+    unsigned width;
+    uint32_t w;
+    uint16_t h;
+    char *p;
+    memcpy(&off, d + a, 8);
+    memcpy(&info, d + a + 8, 8);
+    memcpy(&addend, d + a + 16, 8);
+    if ((check != 0 && off < prev) || info < 0) break;
+    type = (uint64_t)info & 0xffffffffu;
+    sym = (uint64_t)info >> 32;
+    width = type < 64 ? widths[type] : 0;
+    if (width == 0) break;
+    if (width == 9) {
+      prev = off;
+      continue;
+    }
+    if (sym >= (uint64_t)count || !mrbbc_int_read(items + sym, &v)) break;
+    if (width == 10) {
+      prev = off;
+      continue;
+    }
+    if (off < 0 || __builtin_add_overflow(b, off, &pos) || pos < 0 || pos > (int64_t)room - (int64_t)width) break;
+    if (__builtin_add_overflow(v, addend, &v)) break;
+    p = to + pos;
+    reach = 0;
+    switch (type) {
+    case 16: reach = 0x1000; break;
+    case 17: reach = 0x100000; break;
+    case 44: reach = 0x100; break;
+    case 45: reach = 0x800; break;
+    case 57: reach = (int64_t)1 << 31; break;
+    default: break;
+    }
+    if (reach != 0) { /* (a distance from the place) */
+      int64_t place;
+      if (__builtin_add_overflow(start, off, &place) || __builtin_sub_overflow(v, place, &v)) break;
+      if (v < -reach || v > reach - 1) break;
+    }
+    u = (uint64_t)v;
+    switch (type) {
+    case 1: case 56: case 57:
+      w = (uint32_t)u;
+      memcpy(p, &w, 4);
+      break;
+    case 2:
+      memcpy(p, &u, 8);
+      break;
+    case 16:
+      w = (word_at(p) & 0x01fff07fu) |
+          (uint32_t)((u >> 12 & 1) << 31 | (u >> 5 & 0x3f) << 25 | (u >> 1 & 15) << 8 | (u >> 11 & 1) << 7);
+      memcpy(p, &w, 4);
+      break;
+    case 17:
+      w = (word_at(p) & 0xfffu) |
+          (uint32_t)((u >> 20 & 1) << 31 | (u >> 1 & 0x3ff) << 21 | (u >> 11 & 1) << 20 | (u >> 12 & 0xff) << 12);
+      memcpy(p, &w, 4);
+      break;
+    case 44:
+      memcpy(&h, p, 2);
+      h = (uint16_t)((h & 0xe383u) |
+                     ((u >> 8 & 1) << 12 | (u >> 3 & 3) << 10 | (u >> 6 & 3) << 5 | (u >> 1 & 3) << 3 | (u >> 5 & 1) << 2));
+      memcpy(p, &h, 2);
+      break;
+    case 45:
+      memcpy(&h, p, 2);
+      h = (uint16_t)((h & 0xe003u) |
+                     ((u >> 11 & 1) << 12 | (u >> 4 & 1) << 11 | (u >> 8 & 3) << 9 | (u >> 10 & 1) << 8 | (u >> 6 & 1) << 7 |
+                      (u >> 7 & 1) << 6 | (u >> 1 & 7) << 3 | (u >> 5 & 1) << 2));
+      memcpy(p, &h, 2);
+      break;
+    case 52: /* SUB6, SET6: the low six bits of a byte */
+      *p = (char)((*p & 0xc0) | (((uint64_t)(*p & 0x3f) - u) & 0x3f));
+      break;
+    case 53:
+      *p = (char)((*p & 0xc0) | (u & 0x3f));
+      break;
+    case 54: case 55: /* SET8, SET16 */
+      memcpy(p, &u, width);
+      break;
+    default: /* ADD8 .. SUB64: what is there, and the address more or less */
+      old = 0;
+      memcpy(&old, p, width);
+      old = type < 37 ? old + u : old - u;
+      memcpy(p, &old, width);
+      break;
+    }
+    prev = off;
+  }
+  mrbbc_int_new(ret, (long long)a);
+  return 1;
+}

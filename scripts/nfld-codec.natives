@@ -11,6 +11,7 @@ NfldCodec strs_take nfld_strs_take 1
 NfldCodec strs_place nfld_strs_place 3
 NfldCodec relocs nfld_relocs 13
 NfldCodec riscv_place nfld_riscv_place 3
+NfldCodec riscv_relocs nfld_riscv_relocs 9
 NfldCodec out_map nfld_out_map 2
 NfldCodec out_copy nfld_out_copy 5
 NfldCodec out_cut nfld_out_cut 2

@@ -271,6 +271,20 @@ labels) are gone through by number, the section's cut looked up when the section
 from 297 to 273 ms on four processors and from 239 to 213 ms on one (alternating runs on a busy machine, so the times are
 about twice a quiet one's), with the same output.
 
+The compiled linker reads a RISC-V table where it is, as x86-64's, and has the plain relocations applied in runs by a function
+of `scripts/nfld-codec.c` (`Linker#riscv_relocate_words`, `NfldCodec.riscv_relocs`): those that write nothing (`RELAX`, `ALIGN`,
+`TPREL_ADD`, `NONE`, and `SET_ULEB128`, which waits for its `SUB_ULEB128`), and `32`, `64`, `BRANCH`, `JAL`, `RVC_BRANCH`,
+`RVC_JUMP`, `ADD8` to `SUB64`, `SUB6`, `SET6` to `SET32` and `32_PCREL` against a symbol whose address the object's table has.
+The Ruby loop puts an address there the first time, and only when it is what a word and a jump both take: the symbol is
+defined, is no merged string and has no PLT entry that is not its address. The function stops at any other relocation, at a
+distance that does not fit and at a place outside the bytes, and the Ruby code does that one as before (`riscv_apply`, with
+its errors); they come in the table's order either way, so an `ADD32` and its `SUB32` on the same word do too. What is left
+to Ruby are the relocations that need another one or the GOT: `PCREL_LO12` and `SUB_ULEB128` (their pair), `GOT_HI20`,
+`PCREL_HI20`, calls, TLS. Of the static C++ program's 161 000 relocations the function takes 118 000 (50 000 of them `RELAX`);
+that program has no debug information, whose `32` against merged strings would stay in Ruby. The write's samples on one processor went from 1 870 to 1 470 and
+the link's processor time from 202 to 197 ms (272 to 263 on four), with the same output; CRuby keeps the Array of a piece's
+words. An instruction's bits are read and written as one word (`riscv_bits`), not byte by byte.
+
 **rv32** (`-m elf32lriscv`, `scripts/nfld-elf32.rb`): static programs at fixed addresses. An object is widened to ELF64 as it is
 read and the output narrowed at the end, so the linking is riscv64's; a GOT slot stays 8 bytes, of which `lw` reads the low
 word. Left to another linker: shared libraries and PIE, general-dynamic TLS (`-fPIC` objects with thread-local variables),

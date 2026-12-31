@@ -103,6 +103,9 @@ module NfldCodec
     at - before - (inside < went ? inside : went)
   end
 
+  # (nor does its riscv_relocate)
+  def self.riscv_relocs(_out, _base, _data, at, *_rest) = at
+
   # (and so no words of that table's to look a place up in: what nfld-codec.c does with them, for the record)
   def self.strs_place(places, news, at)
     count = places.unpack1("V")
