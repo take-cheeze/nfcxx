@@ -9352,6 +9352,8 @@ static int obj_has_ivars(const MObj *o) { return o->hi > 0 || (o->iv != NULL && 
 #if RC_ZCT_ON
 static void rc_free_cell(GCHdr *h);
 #endif
+/* the times an object's list moved (obj_iv_room): the part of the ivar epoch that says nothing of the classes (IVAR_KEPOCH) */
+static unsigned long ivar_list_moves;
 static IvList *obj_iv_room(MObj *o, long need, long oneed) {
   IvList *old = o->iv, *l;
   long n = old != NULL ? old->n : 0, cap = old != NULL ? old->cap : 0;
@@ -9379,6 +9381,7 @@ static IvList *obj_iv_room(MObj *o, long need, long oneed) {
   o->iv = l;
   if (old != NULL) {
     ivar_epoch++;
+    ivar_list_moves++; /* (the cells' own hits are dropped; what they know of a class's slots stays) */
 #if RC_ZCT_ON
     rc_free_cell(HDR(old));
 #endif
@@ -9539,13 +9542,16 @@ static const MV *ivar_val(MV *v) {
   return v;
 }
 
-/* the node of name on the ivar list at head (a class's), or NULL, through the ivar cache (see "lookup caches") */
+/* the node of name on the ivar list at head (a class's), or NULL, through the ivar cache (see "lookup caches"). Its entries
+ * are nodes of classes' lists, which a move of an object's list leaves where they are: the epoch is the one of the cells'
+ * class half (IVAR_NODE_EPOCH, as IVAR_KEPOCH below). */
+#define IVAR_NODE_EPOCH (ivar_epoch - ivar_list_moves)
 static MIvar *ivar_node(MIvar **head, const char *name) {
   MIvar *v;
   long sym;
 #ifndef MRBBC_NO_IVAR_CACHE
   IvarCache *e = &ivar_cache[lookup_slot(head, name, IVAR_CACHE_SIZE)];
-  if (e->owner == head && e->name == name && e->epoch == ivar_epoch) return e->node;
+  if (e->owner == head && e->name == name && e->epoch == IVAR_NODE_EPOCH) return e->node;
 #endif
   if (*head == NULL) return NULL;
   for (v = *head; v != NULL; v = v->next) {
@@ -9554,7 +9560,7 @@ static MIvar *ivar_node(MIvar **head, const char *name) {
       e->owner = head;
       e->name = name;
       e->node = v;
-      e->epoch = ivar_epoch;
+      e->epoch = IVAR_NODE_EPOCH;
 #endif
       return v;
     }
@@ -9828,7 +9834,11 @@ static void ivar_ic_fill(IvarIC *ic, const MV *self, MV *v) {
 static inline long ivar_ic_lkey(const MClass *c, long j) {
   return c->ivl_rom ? -1 - ivl_key(c, j) : ((const long *)c->ivl)[j];
 }
-#define IVAR_KEPOCH ((unsigned long long)ivar_epoch & 0xffffffffffffffull)
+/* The epoch of the class half: the ivar epoch less the moves of objects' lists. A list that moves frees no class and changes
+ * no layout, and the slot of an object is in the object itself, so the class half holds over it; a server's objects grow
+ * such lists thousands of times a request, and every site then looked its name up again. Both counts only grow and a move
+ * bumps both, so the difference never falls, and it grows with each other bump (a collection, a removal, a freeze). */
+#define IVAR_KEPOCH ((unsigned long long)(ivar_epoch - ivar_list_moves) & 0x7fffffffffffffull)
 /* IVAR_CLASS: the cell learns that o's class keeps its variable in slot j */
 static inline void ivar_ic_klearn(IvarIC *ic, const MObj *o, long j) {
   ic->kcls = o->cls;
