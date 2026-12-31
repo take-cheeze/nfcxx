@@ -3551,6 +3551,10 @@ the send is the builtin's for every receiver; module mode and `--no-flt-inline` 
 two of them a pixel: 114.4M to 102.0M instructions a frame (`mrbbc_send0` 7.6M and `mrbbc_flt_box` 5.7M become
 `mrbbc_flt_send0` 3.3M, and the collector's sweep of the boxes goes).
 
+In the 8-byte word layout the in-range case is in the lowered code: two compares with the bounds (a NaN fails both),
+`cf2i` and the Integer's tag, with the call for the rest. `cf2i` traps out of range, which the compares exclude; the C
+emitter has the op for a long (`mrbbc_c_cf2i_l`, `abort()` out of range). 95.2M to 94.6M instructions a frame.
+
 #### Float items of Arrays
 
 In `w[j] += 0.01 * err * row[j]`, a Float that an

@@ -682,8 +682,26 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
     if (const auto u = unboxed.find(x[0]); u != unboxed.end() && in.pc != pend_leave) {
       if (const int code = fconv_code(sh, irep, in); code >= 0) {  // (FLT_CONV)
         fnew_done = done_label(c);
-        c.line("(if " + u->second.flag + " (then (eval (call void &\"mrbbc_flt_send0\" " + c.reg(x[0]) + " " + u->second.d +
-               " (const int " + num(code) + "))) (goto " + fnew_done + ")))");
+        c.line("(if " + u->second.flag + " (then");
+        // In range (well inside the small Integers; a NaN fails both tests), the truncation is done here: cf2i's own
+        // trap cannot fire. The runtime's call has the rest: a Bignum, and the error of a NaN or an infinity.
+        if (g_value_bytes == 8 && g_pointer_bytes == 8 && !g_rc_counts && !g_compact) {
+          const std::string lo = c.fresh(), hi = c.fresh(), a = c.fresh(), b = c.fresh(), v = c.fresh(), w = c.fresh(),
+                            t = c.fresh(), q = c.fresh();
+          c.line("(let " + lo + " double (i2f double (const long -4000000000000000000)))");
+          c.line("(let " + hi + " double (i2f double (const long 4000000000000000000)))");
+          c.line("(let " + a + " bool (lt.f double " + lo + " " + u->second.d + "))");
+          c.line("(let " + b + " bool (lt.f double " + u->second.d + " " + hi + "))");
+          c.line("(if " + a + " (then (if " + b + " (then");
+          c.line("(let " + v + " long (cf2i long " + u->second.d + "))");
+          c.line("(let " + w + " long (wshl long " + v + " (const long 1)))");
+          c.line("(let " + t + " long (or long " + w + " (const long 1)))");
+          c.line("(let " + q + " (ptr long) (offset " + c.reg(x[0]) + " 0))");
+          c.line("(store long " + q + " " + t + ")");
+          c.line("(goto " + fnew_done + ")))))");
+        }
+        c.line("(eval (call void &\"mrbbc_flt_send0\" " + c.reg(x[0]) + " " + u->second.d + " (const int " + num(code) +
+               "))) (goto " + fnew_done + ")))");
         unboxed.erase(u);
       }
     }
