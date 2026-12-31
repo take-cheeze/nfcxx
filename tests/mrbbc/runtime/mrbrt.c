@@ -9120,6 +9120,7 @@ static int ivl_static_keys; /* (it was mrbbc_ivl_static_k's) */
  * of its flags (3 before it, with the rest of the header word) says frozen, and every word from it on is 12, the word of an
  * unset slot, so each read and write the lowered code makes of a slot of it goes to the runtime's call instead, which takes
  * the real self. It has the 255 slots a guard may count (24 + 16 * 254 is its last slot's offset). Nothing writes it. */
+#ifdef IVL_DIRECT_OK
 #define IV_POISON8 12ul, 12ul, 12ul, 12ul, 12ul, 12ul, 12ul, 12ul
 #define IV_POISON64 IV_POISON8, IV_POISON8, IV_POISON8, IV_POISON8, IV_POISON8, IV_POISON8, IV_POISON8, IV_POISON8
 #define IV_POISON512 IV_POISON64, IV_POISON64, IV_POISON64, IV_POISON64, IV_POISON64, IV_POISON64, IV_POISON64, IV_POISON64
@@ -9128,6 +9129,9 @@ static const struct {
   unsigned long w[512];
 } iv_poison = {~0ul, {IV_POISON512}};
 unsigned char *mrbbc_rt_iv_poison = (unsigned char *)iv_poison.w;
+#else
+unsigned char *mrbbc_rt_iv_poison = NULL;
+#endif
 static void ivl_family(const MV *cls, int fam, int by_id) {
 #ifdef IVL_DIRECT_OK
   if (IVL_DIRECT_OK && tag_of(cls) == MRBBC_CLS && cls_of(cls) == ivl_static_last) {
@@ -16733,6 +16737,7 @@ void mrbbc_binop(int op, MV *dst, const MV *a, const MV *b) {
  * def, removal, include and collection bumps. Without it, a nil, Symbol or true operand of == searched Object's list of every
  * top-level method of the program at each comparison. */
 static const MDef *object_op_def(int op, MDef *buf) {
+#if !MRBBC_SMALL_SYMBOLS
   static RT_TLS unsigned long epochs[32];
   static RT_TLS MHit hits[32];
   if (op < 0 || op >= 32) return find_def(object_cls()->defs, op_method(op), buf);
@@ -16742,6 +16747,9 @@ static const MDef *object_op_def(int op, MDef *buf) {
     epochs[op] = meth_epoch;
   }
   return hit_def(hits[op], buf);
+#else
+  return find_def(object_cls()->defs, op_method(op), buf);
+#endif
 }
 
 /* An Integer or a Float on the left and an object on the right whose class defines coerce at run time (a native class of a
@@ -16785,8 +16793,10 @@ static void hash_order(int op, MV *dst, const MV *a, const MV *b) {
  * none, or this is the builtin's own run (super, an alias of it). The lookup is kept for the method epoch, as object_op_def's. Two
  * Strings come here for the comparisons (STR_OWN_OP): the pinned mruby calls a program's String#==, #!= and #< of two Strings. */
 static int core_own_op(int op, MV *dst, const MV *a, const MV *b) {
+#if !MRBBC_SMALL_SYMBOLS
   static RT_TLS unsigned long epochs[5][32];
   static RT_TLS MHit hits[5][32];
+#endif
   const int tag = tag_of(a), k = tag == MRBBC_TIME ? 0 : tag == MRBBC_ARY ? 1 : tag == MRBBC_HASH ? 2 : tag == MRBBC_RANGE ? 3 : 4;
   const char *name;
   MDef buf;
@@ -16794,12 +16804,17 @@ static int core_own_op(int op, MV *dst, const MV *a, const MV *b) {
   if ((k == 4 && tag != MRBBC_STR) || op < 0 || op >= 32) return 0;
   /* (two Strings: the comparisons only; mruby's VM adds two Strings itself, whatever String#+ the program has) */
   if (k == 4 && tag_of(b) == MRBBC_STR && op != MRBBC_OP_EQ && op != MRBBC_OP_NEQ && !(op >= MRBBC_OP_LT && op <= MRBBC_OP_GE)) return 0;
+#if !MRBBC_SMALL_SYMBOLS
   if (epochs[k][op] != meth_epoch) {
     long sym = -2;
     hits[k][op] = find_hit(class_of_value(a)->defs, op_method(op), &sym);
     epochs[k][op] = meth_epoch;
   }
-  if ((d = hit_def(hits[k][op], &buf)) == NULL) {
+  d = hit_def(hits[k][op], &buf);
+#else
+  d = find_def(class_of_value(a)->defs, op_method(op), &buf);
+#endif
+  if (d == NULL) {
     /* String#!= by the program's String#== (STR_OWN_OP) */
     if (k != 4 || op != MRBBC_OP_NEQ || !core_own_op(MRBBC_OP_EQ, dst, a, b)) return 0;
     if (!mrbbc_unwinding()) rc_fput(dst, bool_value(!mrbbc_truthy_ptr(dst)));
@@ -22247,7 +22262,9 @@ void mrbbc_instance_exec(MV *dst, MV *argv, long argc, const MV *blk) {
  * (mrbbc_user_call_kw); -1 when the block has run. */
 static const char *shape_line(const char *shapes, long id);
 static void method_def(const Clo *c, MDef *d);
+#if !MRBBC_SMALL_SYMBOLS
 static RT_TLS struct { const char *bshapes; int id; unsigned char kind; } kw_shape_cache[256];
+#endif
 
 static int kw_block_run(MV *dst, MV *argv, long argc, const MV *blk, long kw, const char *bshapes, int rebind) {
   int keywords = 0;
@@ -22261,11 +22278,14 @@ static int kw_block_run(MV *dst, MV *argv, long argc, const MV *blk, long kw, co
   }
   if (tag_of(blk) == MRBBC_BLK && !clo_of(blk)->collect && !clo_of(blk)->spread) {
     const int bid = clo_of(blk)->id;
-    const unsigned slot = (unsigned)bid & 255u;
     unsigned char kind;
+#if !MRBBC_SMALL_SYMBOLS
+    const unsigned slot = (unsigned)bid & 255u;
     if (kw_shape_cache[slot].bshapes == bshapes && kw_shape_cache[slot].id == bid && kw_shape_cache[slot].kind != 0) {
       kind = kw_shape_cache[slot].kind;
-    } else {
+    } else
+#endif
+    {
       const char *line = shape_line(bshapes, bid);
       if (line == NULL || line[0] == 'U') {
         kind = 1;
@@ -22284,9 +22304,11 @@ static int kw_block_run(MV *dst, MV *argv, long argc, const MV *blk, long kw, co
         }
         kind = has_kw ? 3 : 2;
       }
+#if !MRBBC_SMALL_SYMBOLS
       kw_shape_cache[slot].bshapes = bshapes;
       kw_shape_cache[slot].id = bid;
       kw_shape_cache[slot].kind = kind;
+#endif
     }
     if (kind == 1) mrbbc_raise("NotImplementedError", "a call with keyword arguments of this block is not lowered yet");
     keywords = (kind == 3);
@@ -24018,11 +24040,13 @@ int mrbbc_find_ic(int finder, const MV *recv, const char *name, long argc, long 
 /* DYN_ATTR_IC: a run-time reader's variable through an inline cache cell of its own, as a lowered @x has (mrbbc_getiv_ic):
  * the cells are by the name's text, which a definition keeps for as long as it lives (a cell another name takes starts
  * anew) */
+#if !defined(MRBBC_NO_IVAR_CACHE) && !MRBBC_SMALL_SYMBOLS
 typedef struct DynAttrCell { const char *name; IvarIC ic; } DynAttrCell;
 static RT_TLS DynAttrCell dyn_attr_cells[64];
 static inline DynAttrCell *dyn_attr_cell(const char *ivar) {
   return &dyn_attr_cells[(size_t)(((uintptr_t)ivar >> 3) * 0x9E3779B1u) >> 8 & 63];
 }
+#endif
 
 int mrbbc_find_ic_self(const MV *self, const MV *recv, const char *name, long argc, long kw, void *cell) {
   SendIC *ic = cell;
@@ -24050,6 +24074,7 @@ int mrbbc_find_ic_self(const MV *self, const MV *recv, const char *name, long ar
      * a reader: mrbbc_attr_dyn's, or its copy from an image). The hit above proves the method (this receiver,
      * this method epoch, this call); the cell proves the variable (mrbbc_getiv_ic's own hit: the object and the epoch that
      * moves with anything that frees or moves a variable). */
+#if !defined(MRBBC_NO_IVAR_CACHE) && !MRBBC_SMALL_SYMBOLS
     if (d->ivar != NULL && d->min == 0 && d->max == 0 && argc == 0 && d->alias_owner == NULL && !d->has_proc) {
       DynAttrCell *const c = dyn_attr_cell(d->ivar);
       if (c->name == d->ivar && c->ic.epoch == (long)ivar_epoch && same_value(&c->ic.self, recv)) {
@@ -24059,6 +24084,7 @@ int mrbbc_find_ic_self(const MV *self, const MV *recv, const char *name, long ar
         return d->id;
       }
     }
+#endif
     return def_pending(d);
   }
   if (ic_kept_miss(ic, recv)) return -1;
@@ -24305,7 +24331,12 @@ void mrbbc_send_fail_i(const MV *recv, int sym, int pub) {
  * hit): only for an object with no singleton methods and no extended modules, whose class's method of the name is the one
  * found, needs nothing of def_pending but a cleared alias owner (def_plain) and, for public_send, is public. A hit is what
  * the lookup would answer: the epoch moves with every change of a method list, include list or superclass. */
-#if MRBBC_VALUE != 16
+#if MRBBC_VALUE != 16 && !MRBBC_SMALL_SYMBOLS
+#define DYN_SEND_CACHE 1
+#else
+#define DYN_SEND_CACHE 0
+#endif
+#if DYN_SEND_CACHE
 #define DYN_SENDS 512
 typedef struct DynSend {
   const MClass *cls;
@@ -24402,7 +24433,7 @@ int mrbbc_find_dyn(const MV *recv, const MV *name, long argc, long kw, int pub) 
  * answer DYN_SEND_CACHE kept for the site, by the receiver's class, the Symbol's word, the call and the method epoch, and a
  * plain instance of the class (no singleton methods, no extended modules) takes it without the table. Only an answer the
  * table holds goes into the cell, so a hit here is a hit there. */
-#if MRBBC_VALUE != 16
+#if DYN_SEND_CACHE
 typedef struct DynCell {
   const MClass *cls;
   MRBBC_WORD name;
@@ -24410,12 +24441,10 @@ typedef struct DynCell {
   int call, id;
 } DynCell;
 typedef char dyn_cell_fits[sizeof(DynCell) <= MRBBC_SEND_IC_BYTES ? 1 : -1];
-#endif
-#if MRBBC_VALUE != 16
 static __attribute__((noinline)) int find_dyn_fill(const MV *recv, const MV *name, long argc, long kw, int pub, DynCell *c);
 #endif
 int mrbbc_find_dyn_c(const MV *recv, const MV *name, long argc, long kw, int pub, void *cell) {
-#if MRBBC_VALUE != 16
+#if DYN_SEND_CACHE
   DynCell *c = cell;
   const MRBBC_WORD w = recv->w;
   const int call = IC_CALL(argc, kw) * 2 + (pub != 0);
@@ -24433,7 +24462,7 @@ int mrbbc_find_dyn_c(const MV *recv, const MV *name, long argc, long kw, int pub
   return mrbbc_find_dyn(recv, name, argc, kw, pub);
 #endif
 }
-#if MRBBC_VALUE != 16
+#if DYN_SEND_CACHE
 static int find_dyn_fill(const MV *recv, const MV *name, long argc, long kw, int pub, DynCell *c) {
   const int call = IC_CALL(argc, kw) * 2 + (pub != 0);
   const int id = mrbbc_find_dyn(recv, name, argc, kw, pub);
@@ -27709,6 +27738,7 @@ static void dyn_attr_call_rest(MV *ret, MV *argv, int writer, const char *ivar) 
   if (ivar == NULL) mrbbc_raise("NotImplementedError", "a run-time accessor was called without its lookup");
   if (writer) mrbbc_setiv(&argv[0], ivar, &argv[1]);
   else {
+#if !defined(MRBBC_NO_IVAR_CACHE) && !MRBBC_SMALL_SYMBOLS
     /* (DYN_ATTR_IC) */
     DynAttrCell *const c = dyn_attr_cell(ivar);
     if (c->name != ivar) {
@@ -27717,6 +27747,7 @@ static void dyn_attr_call_rest(MV *ret, MV *argv, int writer, const char *ivar) 
     }
     mrbbc_getiv_ic(ret, &argv[0], ivar, &c->ic);
     return;
+#endif
   }
   mrbbc_getiv(ret, &argv[0], ivar);
 }
