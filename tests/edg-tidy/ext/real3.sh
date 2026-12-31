@@ -57,3 +57,17 @@ void flat(int n) { run([&] { (void)n; }); }
 SRC
 assert_eq "no-recursion: through templates and lambdas" "$(real3_run misc-no-recursion real3_rec.cc)" \
   "3:25 5:27 6:8 6:39 8:6 8:23 10:6 11:52 "
+
+cat > "$TMP/real3_sign.cc" <<'SRC'
+struct S { unsigned align, value; unsigned char z; };
+bool a(S s, bool r) { return s.align > (r ? 1 : 4); }
+bool b(S s, int op) { return s.value == op; }
+bool d(unsigned long n, unsigned long o, int big) { return n - o >= big; }
+bool e(unsigned long n, int align) { return align <= n / 2; }
+bool f(unsigned char z, int aligned) { return z > aligned; }
+bool n2(unsigned long x, unsigned char y) { return x > y - 1; }
+SRC
+assert_eq "sign comparison: both sides converted or read" \
+  "$("$BIN" --semantic --checks='-*,modernize-use-integer-sign-comparison' "$TMP/real3_sign.cc" -- -std=c++20 2>/dev/null |
+     sed -n 's/^[^:]*:\([0-9]*:[0-9]*\): warning: .*/\1/p' | tr '\n' ' ')" "2:30 3:30 6:47 7:52 "
+assert_eq "sign comparison: nothing before C++20" "$(real3_run modernize-use-integer-sign-comparison real3_sign.cc)" ""
