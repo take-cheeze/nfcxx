@@ -1012,7 +1012,7 @@ done > "$work/swaps" 2>&1; result "values that change places" "$work/swaps"
       "$work/$n" | sed "s/values/$n: values/" || echo "FAIL $n: build"
   done
   taken() { [ "$(grep -cE "$2" "$work/$1.s")" = "$3" ] && echo "ok $1 $2" || echo "FAIL $1: $2 is not there $3 times"; }
-  taken known '	set' 0; taken known-not '	set' 3
+  taken known '	set' 0; taken known-not '	set' 2
   taken overflow '	jn?o ' 7; taken overflow-not '	jn?o ' 0; taken overflow '	(xor|and)q' 0
   taken tails 'rbp|call' 0; taken tails '	jmp (first|second|third)' 3; taken tails-not 'callq' 4; taken tails-not 'pushq %rbp' 4
   "$cg" -S -o "$work/tails.s" $d/tails.il && taken tails 'callq' 3

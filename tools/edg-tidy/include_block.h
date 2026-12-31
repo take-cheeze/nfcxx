@@ -22,6 +22,7 @@ struct IncludeBlock {
   /* Every include the compile reaches, wherever it stands: IncludeInserter,
      unlike HeaderIncludes, looks at all of them. */
   std::vector<Line> every;
+  std::string stem;
 
   static int priority_of(const std::string &name) {
     for (const char *p : {"\"llvm/", "\"llvm-c/", "\"clang/", "\"clang-c/"}) {
@@ -35,9 +36,10 @@ struct IncludeBlock {
   }
 
   IncludeBlock(const std::string &path, const std::string &text) {
-    const std::string stem = std::filesystem::path(path).stem().string();
+    stem = std::filesystem::path(path).stem().string();
     int depth = 0, guard = 0;
-    bool comment = false, began = false, guarding = false;
+    /* `over`: a directive ended the run of includes HeaderIncludes adds to. */
+    bool comment = false, began = false, guarding = false, over = false;
     for (size_t at = 0; at < text.size();) {
       size_t eol = text.find('\n', at);
       eol = eol == std::string::npos ? text.size() : eol;
@@ -70,6 +72,9 @@ struct IncludeBlock {
         size_t e = w;
         while (e < eol && (std::isalnum(static_cast<unsigned char>(text[e])) != 0 || text[e] == '_')) ++e;
         const std::string word = text.substr(w, e - w);
+        const bool opening = (word == "ifndef" && !began) || (word == "define" && guarding && depth == 1) ||
+                             (word == "pragma" && text.substr(e, eol - e).find("once") != std::string::npos);
+        over |= word != "include" && !opening;
         if (word.rfind("if", 0) == 0) {
           guarding = !began && word == "ifndef";
           ++depth;
@@ -81,7 +86,7 @@ struct IncludeBlock {
           guarding = false;
         } else if (word == "pragma" && text.substr(e, eol - e).find("once") != std::string::npos) {
           first = next;
-        } else if (word == "include" && depth == guard) {
+        } else if (word == "include" && depth == guard && !over) {
           size_t q = e;
           while (q < eol && text[q] != '"' && text[q] != '<') ++q;
           const size_t close = q < eol ? text.find(text[q] == '<' ? '>' : '"', q + 1) : std::string::npos;
@@ -176,7 +181,7 @@ struct IncludeBlock {
   }
 
   size_t offset_for(const std::string &name) const {
-    const int priority = priority_of(name);
+    const int priority = line_of(stem, name, 0, 0).priority;
     for (const Line &l : lines) {
       if (l.priority == priority && name < l.name) return l.begin;
     }

@@ -1,5 +1,6 @@
 #include "macros.h"
 
+#include <set>
 #include <algorithm>
 #include <cctype>
 #include <map>
@@ -142,6 +143,18 @@ void note_macro_range(const std::string &path, uint32_t line, uint32_t col, uint
 
 void ignore_macros(const SourceBuffer &buf, std::vector<Diagnostic> &diags) {
   drop_short_lived(buf, diags);
+  /* "@private-new" marks a `new` whose constructor the smart-pointer factories cannot call. */
+  std::set<uint32_t> private_news;
+  for (const Diagnostic &d : diags) {
+    if (d.check == "@private-new") private_news.insert(d.line);
+  }
+  diags.erase(std::remove_if(diags.begin(), diags.end(),
+                             [&](const Diagnostic &d) {
+                               return d.check == "@private-new" ||
+                                      ((d.check == "modernize-make-shared" || d.check == "modernize-make-unique") &&
+                                       private_news.count(d.line) != 0);
+                             }),
+              diags.end());
   bool read = false;
   std::vector<Span> uses, bodies;
   auto holds = [](const std::vector<Span> &spans, size_t at, bool body_only) {

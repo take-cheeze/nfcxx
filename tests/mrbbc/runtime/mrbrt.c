@@ -2186,6 +2186,50 @@ static MStr *new_str_storage_big(long n) {
   return s;
 }
 
+/* Smallest inline-buffer capacity that fills one allocator granule: every String with n < STR_TINY_MAX shares one
+ * compile-time size class (k, need, cap all constant) and copies its bytes inline without calling memcpy@plt. */
+#define STR_TINY_CAP (((sizeof(GCHdr) + sizeof(MStr) + 1 + POOL_G - 1) & ~(POOL_G - 1)) - sizeof(GCHdr) - sizeof(MStr))
+#define STR_TINY_MAX (STR_TINY_CAP <= 16 ? STR_TINY_CAP : 16)
+
+static inline __attribute__((always_inline)) void str_copy_tiny(char *d, const char *p, size_t n) {
+  if (__builtin_expect(n == 1, 1)) {
+    d[0] = p[0];
+  } else if (n >= 4) {
+    if (n >= 8) {
+      memcpy(d, p, 8);
+      memcpy(d + n - 8, p + n - 8, 8);
+    } else {
+      memcpy(d, p, 4);
+      memcpy(d + n - 4, p + n - 4, 4);
+    }
+  } else if (n >= 2) {
+    memcpy(d, p, 2);
+    d[n - 1] = p[n - 1];
+  }
+}
+
+static MStr *new_str_other(const char *p, long n) __attribute__((noinline));
+static MStr *new_str_other(const char *p, long n) {
+  MStr *s = new_str_storage(n);
+  if (n > 0) memcpy(s->p, p, (size_t)n);
+  return s;
+}
+
+static inline __attribute__((always_inline)) MStr *new_str_inline(const char *p, long n) {
+  MStr *s;
+  if (__builtin_expect((unsigned long)n >= STR_TINY_MAX, 0)) return new_str_other(p, n);
+  s = gc_alloc_dirty(GC_STR, sizeof(MStr) + STR_TINY_CAP);
+  s->enc = MRBBC_ENC_UTF8;
+  s->sub = 0;
+  s->ascii_len = 0;
+  s->cap = STR_TINY_CAP;
+  s->p = s->inline_buf;
+  s->len = n;
+  str_copy_tiny(s->inline_buf, p, (size_t)n);
+  s->inline_buf[n] = '\0';
+  return s;
+}
+
 /* A String of the n bytes at p, in the object with room for cap in all (the lowering's STR_ROOM bounds it). */
 static MStr *new_str_room(const char *p, long n, long cap) {
   const size_t room = ((sizeof(GCHdr) + sizeof(MStr) + (size_t)(n > cap ? n : cap) + 1 + POOL_G - 1) & ~(POOL_G - 1)) - sizeof(GCHdr) - sizeof(MStr);
@@ -2196,8 +2240,11 @@ static MStr *new_str_room(const char *p, long n, long cap) {
   s->cap = room;
   s->p = s->inline_buf;
   s->len = n;
-  if (n > 0) memcpy(s->p, p, (size_t)n);
-  s->p[n] = '\0';
+  if (n > 0) {
+    if (__builtin_expect((unsigned long)n <= 16, 1)) str_copy_tiny(s->inline_buf, p, (size_t)n);
+    else memcpy(s->inline_buf, p, (size_t)n);
+  }
+  s->inline_buf[n] = '\0';
   return s;
 }
 
@@ -2227,11 +2274,7 @@ const char *mrbbc_str_cstr_inplace(const MV *v) {
 }
 
 RT_SHARED MV new_str_value(const char *p, long n) {
-  MStr *s = new_str_storage(n);
-  MV v;
-  if (n > 0) memcpy(s->p, p, (size_t)n);
-  v = ptr_value(MRBBC_STR, s);
-  return v;
+  return ptr_value(MRBBC_STR, new_str_inline(p, n));
 }
 
 /* A new String of the bytes, tagged enc: the derived Strings (slices, case mappings, splits) take their receiver's tag */
@@ -2675,8 +2718,7 @@ RT_SHARED void range_other_values(MV *dst, const MV *rv) {
 }
 
 void mrbbc_str_new(MV *dst, const char *p, long n) {
-  MV v = new_str_value(p, n);
-  rc_fput(dst, v);
+  rc_fput(dst, ptr_value(MRBBC_STR, new_str_inline(p, n)));
 }
 
 void mrbbc_str_new_room(MV *dst, const char *p, long n, long cap) {
@@ -56686,11 +56728,37 @@ static int is_set(const MV *v) {
   return 0;
 }
 
-static MHash *set_table(const MV *set) {
-  MV h = nil_value();
-  mrbbc_getiv(&h, set, "set");
-  if (tag_of(&h) != MRBBC_HASH) mrbbc_raise("TypeError", "uninitialized Set");
-  return hash_of(&h);
+static long set_iv_sym = -1;
+static MHash *set_table_slow(const MV *set) {
+  if (tag_of(set) == MRBBC_OBJ) {
+    MObj *o = obj_of(set);
+    long sym = set_iv_sym;
+    if (sym < 0) sym = set_iv_sym = intern_lookup("set");
+    if (sym >= 0) {
+      const MV *v = obj_ivar(o, sym);
+      if (v != NULL && tag_of(v) == MRBBC_HASH) return hash_of(v);
+    }
+  }
+  {
+    MV h = nil_value();
+    mrbbc_getiv(&h, set, "set");
+    if (tag_of(&h) != MRBBC_HASH) mrbbc_raise("TypeError", "uninitialized Set");
+    return hash_of(&h);
+  }
+}
+static inline MHash *set_table(const MV *set) {
+  const long sym = set_iv_sym;
+  if (sym >= 0 && tag_of(set) == MRBBC_OBJ) {
+    const MObj *o = obj_of(set);
+    const MV *v = NULL;
+    if (o->nslot > 0 && o->cls != NULL && o->cls->ivl_n > 0 && ivl_sym(o->cls, 0) == sym) {
+      v = &o->slot[0].val;
+    } else if (o->nslot == 0 && o->iv != NULL && o->iv->n > 0 && o->iv->e[0].sym == sym) {
+      v = &o->iv->e[0].val;
+    }
+    if (v != NULL && tag_of(v) == MRBBC_HASH) return hash_of(v);
+  }
+  return set_table_slow(set);
 }
 
 /* a new empty Set of the class cls (Set when NULL) */
@@ -56717,9 +56785,9 @@ static int set_member(const MV *set, const MV *v) { return hash_index(set_table(
 
 /* adds v (no check of the frozen state); 1 when it was not there */
 static int set_put(const MV *set, const MV *v) {
-  MV h, t = bool_value(1);
-  mrbbc_getiv(&h, set, "set");
-  if (hash_index(hash_of(&h), v) >= 0) return 0;
+  MHash *ht = set_table(set);
+  MV h = ptr_value(MRBBC_HASH, ht), t = bool_value(1);
+  if (hash_index(ht, v) >= 0) return 0;
   mrbbc_hash_set(&h, v, &t);
   return 1;
 }
@@ -56746,15 +56814,22 @@ static void set_clear(const MV *set) {
 static void set_elements(MV *dst, const MV *set) {
   MV r[2];
   MrbbcGCFrame frame;
-  long i;
+  MHash *h;
+  MAry *a;
+  long i, n;
   if (enumobj_value(set)) {
     enumobj_collect(dst, set);
     return;
   }
   mrbbc_gc_enter(&frame, r, 2);
   rc_fput(&r[0], *set);
-  rc_fput(&r[1], new_ary_value(set_table(&r[0])->len));
-  for (i = 0; i < set_table(&r[0])->len; i++) mrbbc_ary_push(&r[1], &set_table(&r[0])->keys[i]);
+  h = set_table(&r[0]);
+  n = h->len;
+  rc_fput(&r[1], new_ary_value(n));
+  if (n > 0) {
+    a = ary_of(&r[1]);
+    for (i = 0; i < n; i++) rc_push_item(&a->items[a->len++], h->keys[i]);
+  }
   rc_fput(dst, r[1]);
   mrbbc_gc_leave(&frame);
 }
@@ -58598,19 +58673,18 @@ int mrbbc_worker_join(MrbbcWorker *w, MV *ret, MrbbcCallError *error) {
  * constants, must be shareable, and it must not assign those variables; neither is checked. What it may not do raises: define
  * a class, a method or a constant, set a global variable. Until every one's value is taken the starting thread is held to the
  * same, and runs no collection. Without worker threads in the build, ThreadRactor.new raises NotImplementedError. */
+#if WORKERS_ON
 static const char ractor_domain;
 typedef struct RactorRec {
   MV blk;
-#if WORKERS_ON
   MrbbcWorker *w;
-#endif
   int done, failed;
   char kind[MRBBC_ERROR_KIND_BYTES], message[MRBBC_ERROR_MESSAGE_BYTES];
 } RactorRec;
-#if WORKERS_ON
 static void ractor_release(void *data) { free(data); }
 #endif
 
+#if WORKERS_ON || !MRBBC_SMALL_SYMBOLS
 #define RACTOR_DEPTH 10000
 /* v, and every object it refers to, is frozen and ready to be read by several threads: a Hash has its index, an Array its
  * Floats as objects, a String its count of ASCII bytes. make 0 only asks. */
@@ -58673,22 +58747,36 @@ static int ractor_share(const MV *v, int make, int depth) {
       return 0;
   }
 }
+#endif
 
 static void ractor_class_check(const MV *recv, const char *name) {
   if (tag_of(recv) != MRBBC_CLS || cls_of(recv) != builtin_cls(BC_RACTOR)) no_method(name, recv);
 }
 void mrbbc_ractor_make_shareable(MV *dst, const MV *recv, const MV *v) {
+#if WORKERS_ON || !MRBBC_SMALL_SYMBOLS
   MV kept = *v;
   ractor_class_check(recv, "make_shareable");
   (void)ractor_share(&kept, 1, 0);
   rc_fput(dst, kept);
+#else
+  (void)dst; (void)v;
+  ractor_class_check(recv, "make_shareable");
+  mrbbc_raise("NotImplementedError", "ThreadRactor needs a runtime with worker threads (MRBBC_THREADS=1, the 8-byte layout)");
+#endif
 }
 void mrbbc_ractor_shareable(MV *dst, const MV *recv, const MV *v) {
+#if WORKERS_ON || !MRBBC_SMALL_SYMBOLS
   MV kept = *v;
   ractor_class_check(recv, "shareable?");
   rc_fput(dst, bool_value(ractor_share(&kept, 0, 0)));
+#else
+  (void)dst; (void)v;
+  ractor_class_check(recv, "shareable?");
+  mrbbc_raise("NotImplementedError", "ThreadRactor needs a runtime with worker threads (MRBBC_THREADS=1, the 8-byte layout)");
+#endif
 }
 
+#if WORKERS_ON
 static RactorRec *ractor_of(const MV *v) {
   if (tag_of(v) == MRBBC_OBJ && obj_of(v)->cls == builtin_cls(BC_RACTOR)) {
     MV rec;
@@ -58698,7 +58786,6 @@ static RactorRec *ractor_of(const MV *v) {
   return NULL;
 }
 
-#if WORKERS_ON
 /* the worker: the block's value (as a fiber's body takes it) */
 static void ractor_run(MV *ret, void *data) {
   RactorRec *rec = data;
@@ -58749,21 +58836,35 @@ static void ractor_new(MV *dst, const MV *blk) {
 #endif
 }
 
+#if WORKERS_ON
 static void ractor_take(MV *dst, const MV *r, RactorRec *rec);
+#endif
 /* ThreadRactor.value_of(r) */
 void mrbbc_ractor_value_of(MV *dst, const MV *recv, const MV *r) {
+#if WORKERS_ON
   RactorRec *rec;
   ractor_class_check(recv, "value_of");
   rec = ractor_of(r);
   if (rec == NULL) mrbbc_raise("TypeError", "not a ThreadRactor");
   ractor_take(dst, r, rec);
+#else
+  (void)dst; (void)r;
+  ractor_class_check(recv, "value_of");
+  mrbbc_raise("TypeError", "not a ThreadRactor");
+#endif
 }
 /* r.value, where the program has no `value` of its own (mrb_lower_send.hpp) */
 void mrbbc_ractor_value(MV *dst, const MV *recv) {
+#if WORKERS_ON
   RactorRec *rec = ractor_of(recv);
   if (rec == NULL) no_method("value", recv);
   ractor_take(dst, recv, rec);
+#else
+  (void)dst;
+  no_method("value", recv);
+#endif
 }
+#if WORKERS_ON
 static void ractor_take(MV *dst, const MV *r, RactorRec *rec) {
   MV roots[3];
   MrbbcGCFrameFull frame;
@@ -58771,7 +58872,6 @@ static void ractor_take(MV *dst, const MV *r, RactorRec *rec) {
   mrbbc_gc_enter((MrbbcGCFrame *)&frame, roots, 3);
   mrbbc_error_roots((MrbbcGCFrame *)&frame, &error, &error);
   rc_fput(&roots[0], *r);
-#if WORKERS_ON
   if (!rec->done) {
     MrbbcWorker *w = rec->w;
     rec->w = NULL;
@@ -58785,7 +58885,6 @@ static void ractor_take(MV *dst, const MV *r, RactorRec *rec) {
       mrbbc_setiv(&roots[0], "value", &roots[1]);
     }
   }
-#endif
   if (rec->failed) {
     memcpy(error.kind, rec->kind, sizeof error.kind);
     memcpy(error.message, rec->message, sizeof error.message);
@@ -58796,3 +58895,4 @@ static void ractor_take(MV *dst, const MV *r, RactorRec *rec) {
   rc_fput(dst, roots[1]);
   mrbbc_gc_leave((MrbbcGCFrame *)&frame);
 }
+#endif

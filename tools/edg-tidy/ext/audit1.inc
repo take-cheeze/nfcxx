@@ -1145,13 +1145,46 @@ static bool is_const_type(a_type_ptr t) { return (f_get_type_qualifiers(t, TRUE)
 
 /* ---- C++ signal handlers before C++17 ---- */
 
-static const char *unsafe_in_handler(const std::string &n) {
-  static const char *const kList[] = {"printf", "fprintf", "sprintf", "snprintf", "puts", "putchar", "fputs",
-                                      "malloc", "calloc", "realloc", "free", "exit", "scanf", "fopen", "fclose"};
-  for (const char *u : kList) {
-    if (n == u) return u;
-  }
-  return NULL;
+/* AsyncSafeFunctionSet: C's four functions, or (the default) POSIX's list. */
+static bool safe_in_handler(const std::string &n) {
+  static const std::unordered_set<std::string> minimal = {"signal", "abort", "_Exit", "quick_exit"};
+  static const std::unordered_set<std::string> posix = {
+      "abort", "accept", "access", "aio_error", "aio_return", "aio_suspend", "alarm", "bind", "cfgetispeed",
+      "cfgetospeed", "cfsetispeed", "cfsetospeed", "chdir", "chmod", "chown", "clock_gettime", "close",
+      "connect", "creat", "dup", "dup2", "execl", "execle", "execv", "execve", "faccessat", "fchdir",
+      "fchmod", "fchmodat", "fchown", "fchownat", "fcntl", "fdatasync", "fexecve", "ffs", "fork", "fstat",
+      "fstatat", "fsync", "ftruncate", "futimens", "getegid", "geteuid", "getgid", "getgroups", "getpeername",
+      "getpgrp", "getpid", "getppid", "getsockname", "getsockopt", "getuid", "htonl", "htons", "kill", "link",
+      "linkat", "listen", "longjmp", "lseek", "lstat", "memccpy", "memchr", "memcmp", "memcpy", "memmove",
+      "memset", "mkdir", "mkdirat", "mkfifo", "mkfifoat", "mknod", "mknodat", "ntohl", "ntohs", "open",
+      "openat", "pause", "pipe", "poll", "posix_trace_event", "pselect", "pthread_kill", "pthread_self",
+      "pthread_sigmask", "quick_exit", "raise", "read", "readlink", "readlinkat", "recv", "recvfrom",
+      "recvmsg", "rename", "renameat", "rmdir", "select", "sem_post", "send", "sendmsg", "sendto", "setgid",
+      "setpgid", "setsid", "setsockopt", "setuid", "shutdown", "sigaction", "sigaddset", "sigdelset",
+      "sigemptyset", "sigfillset", "sigismember", "siglongjmp", "signal", "sigpause", "sigpending",
+      "sigprocmask", "sigqueue", "sigset", "sigsuspend", "sleep", "sockatmark", "socket", "socketpair",
+      "stat", "stpcpy", "stpncpy", "strcat", "strchr", "strcmp", "strcpy", "strcspn", "strlen", "strncat",
+      "strncmp", "strncpy", "strnlen", "strpbrk", "strrchr", "strspn", "strstr", "strtok_r", "symlink",
+      "symlinkat", "tcdrain", "tcflow", "tcflush", "tcgetattr", "tcgetpgrp", "tcsendbreak", "tcsetattr",
+      "tcsetpgrp", "time", "timer_getoverrun", "timer_gettime", "timer_settime", "times", "umask", "uname",
+      "unlink", "unlinkat", "utime", "utimensat", "utimes", "wait", "waitpid", "wcpcpy", "wcpncpy", "wcscat",
+      "wcschr", "wcscmp", "wcscpy", "wcscspn", "wcslen", "wcsncat", "wcsncmp", "wcsncpy", "wcsnlen",
+      "wcspbrk", "wcsrchr", "wcsspn", "wcsstr", "wcstok", "wmemchr", "wmemcmp", "wmemcpy", "wmemmove",
+      "wmemset", "write", "_Exit", "_exit",
+  };
+  const char *set = edg_tidy_option("bugprone-signal-handler", "AsyncSafeFunctionSet");
+  return (set != NULL && std::string(set) == "minimal" ? minimal : posix).count(n) != 0;
+}
+
+/* The system's own functions are named; another body that is not seen cannot be told. */
+static bool declared_by_system(a_routine_ptr f) {
+  a_const_char *file_name = NULL, *full_name = NULL;
+  a_line_number line = 0;
+  a_boolean at_end = FALSE;
+  const a_source_position &p = f->source_corresp.decl_position;
+  if (p.seq == 0) return false;
+  a_source_file_ptr file = conv_seq_to_file_and_line(p.seq, &file_name, &full_name, &line, &at_end);
+  return file != NULL && (file->from_system_include_dir || file->included_by_system_include);
 }
 
 static void handler_body(a_routine_ptr r, std::unordered_set<const void *> &seen) {
@@ -1169,12 +1202,16 @@ static void handler_body(a_routine_ptr r, std::unordered_set<const void *> &seen
       if (!is_call(e)) return;
       a_routine_ptr f = callee_of(e);
       if (f == NULL) return;
-      if (global_or_std(f) && !f->defined && unsafe_in_handler(plain_name(f)) != NULL) {
+      if (f->defined) {
+        handler_body(f, *seen);
+      } else if (!declared_by_system(f)) {
+        report(&e->expr_range.start, "bugprone-signal-handler",
+               "cannot verify that external function '" + plain_name(f) +
+                   "' is asynchronous-safe; calling it from a signal handler may be dangerous");
+      } else if (!global_or_std(f) || !safe_in_handler(plain_name(f))) {
         report(&e->expr_range.start, "bugprone-signal-handler",
                "standard function '" + plain_name(f) +
                    "' may not be asynchronous-safe; calling it from a signal handler may be dangerous");
-      } else {
-        handler_body(f, *seen);
       }
     }
   } find;
