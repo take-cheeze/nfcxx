@@ -1015,6 +1015,27 @@ static void string_integer(an_expr_node_ptr e) {
 
 /* ---- modernize-use-std-print: what each argument is, for the fix ---- */
 
+/* The signed and unsigned spellings StrictMode casts between: by the typedef's
+   name where the pair has one, else by the kind of integer. */
+static std::string printed_integer(a_type_ptr written, an_integer_kind k) {
+  for (a_type_ptr t = written; t != NULL && t->kind == tk_typeref; t = t->variant.typeref.type) {
+    const char *n = tidy_name(&t->source_corresp);
+    if (n == NULL) continue;
+    const std::string name = n;
+    if (name == "size_t" || name == "ssize_t") return "ssize_t/size_t";
+    if (name == "ptrdiff_t") return "ptrdiff_t/size_t";
+    if (name.compare(0, 3, "int") == 0 && name.compare(name.size() - 2, 2, "_t") == 0) return name + "/u" + name;
+    if (name.compare(0, 4, "uint") == 0 && name.compare(name.size() - 2, 2, "_t") == 0) return name.substr(1) + "/" + name;
+  }
+  switch (k) {
+    case ik_char: case ik_signed_char: case ik_unsigned_char: return "signed char/unsigned char";
+    case ik_short: case ik_unsigned_short: return "short/unsigned short";
+    case ik_long: case ik_unsigned_long: return "long/unsigned long";
+    case ik_long_long: case ik_unsigned_long_long: return "long long/unsigned long long";
+    default: return "int/unsigned int";
+  }
+}
+
 static std::string printed_argument(an_expr_node_ptr arg) {
   arg = bp::unfold(unwrap(arg));
   while (arg != NULL && implicit_conversion(arg)) arg = bp::unfold(operands(arg));
@@ -1044,7 +1065,10 @@ static std::string printed_argument(an_expr_node_ptr arg) {
       }
       return "x";
     }
-    return k == ik_char && !t->variant.integer.wchar_t_type ? "c" : "i";
+    const std::string what = k == ik_char && !t->variant.integer.wchar_t_type ? "c" : "i";
+    /* `char` is neither signed nor unsigned: StrictMode casts it either way. */
+    const char *sign = k == ik_char ? "c" : int_kind_is_signed[(int)k] ? "s" : "u";
+    return what + ":" + printed_integer(arg->type, k) + ":" + sign;
   }
   if (t->kind == tk_float) return "n";
   if (t->kind == tk_nullptr) return "v";

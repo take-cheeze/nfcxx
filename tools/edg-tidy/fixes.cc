@@ -1929,7 +1929,8 @@ void format_text(char c, std::string &out) {
    argument of the call is. */
 void std_print(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
   const auto q = quoted(d.message);
-  if (d.hint.empty() || q.size() < 2 || option_bool(d.check, "StrictMode", false)) return;
+  if (d.hint.empty() || q.size() < 2) return;
+  const bool strict = option_bool(d.check, "StrictMode", false);
   std::vector<std::string> kinds;
   for (size_t at = 0, semi; (semi = d.hint.find(';', at)) != npos; at = semi + 1) {
     kinds.push_back(d.hint.substr(at, semi - at));
@@ -2026,16 +2027,22 @@ void std_print(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
     if (alt && std::strchr("aAeEfFgGxXo", c)) spec += '#';
     if (zero) spec += '0';
     spec += width + precision;
+    /* An integer's kind is `i:signed/unsigned:sign`. */
+    const bool integer = kind.size() > 1 && kind[1] == ':';
     if (c == 's') {
       if (kind == "S") unwrap[at] = true;
       else if (kind == "u") casts[at] = "reinterpret_cast<const char *>(";
     } else if (c == 'c') {
-      if (kind != "c") spec += 'c';
+      if (kind[0] != 'c') spec += 'c';
     } else if (c == 'd' || c == 'i' || c == 'u') {
       if (kind[0] == 'e') {
         const size_t slash = kind.find('/');
         casts[at] = "static_cast<" + (c == 'u' ? kind.substr(slash + 1) : kind.substr(1, slash - 1)) + ">(";
-      } else if (kind != "i") {
+      } else if (strict && integer && kind.back() != (c == 'u' ? 'u' : 's')) {
+        const size_t slash = kind.find('/');
+        casts[at] = "static_cast<" +
+                    (c == 'u' ? kind.substr(slash + 1, kind.rfind(':') - slash - 1) : kind.substr(2, slash - 2)) + ">(";
+      } else if (!integer || kind[0] != 'i') {
         spec += 'd';
       }
     } else if (c == 'p') {
@@ -2085,8 +2092,10 @@ void std_print(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
     }
     out.push_back({s.begin(args[k].first), s.end(args[k].second) - s.begin(args[k].first), value});
   }
-  const std::string header = option_string(d.check, "PrintHeader", "<print>");
-  if (!header.empty()) include(s, header.c_str(), out);
+  std::string header = option_string(d.check, "PrintHeader", "<print>");
+  if (header.empty()) return;
+  if (header[0] != '<') header = "\"" + header + "\"";
+  include(s, header.c_str(), out);
 }
 
 /* `std::bind(f, _1, x)` -> `[x](auto && PH1) { return f(std::forward<decltype(PH1)>(PH1), x); }`. The hint says

@@ -62,6 +62,36 @@ bool f(int a, unsigned b, int c, long d, unsigned short us) {
   return r || static_cast<int>(b) == c;
 }
 XEOF
+cat > "$TMP/options9/src/strict.cc" <<'XEOF'
+#include <cstdio>
+#include <cstddef>
+#include <cstdint>
+enum E { A };
+typedef unsigned U;
+void f(int i, unsigned u, long l, unsigned long ul, short sh, unsigned short us, signed char sc, unsigned char uc, char c, bool b, size_t z, ptrdiff_t pt, int32_t i32, uint64_t u64, U w, long long ll, E e) {
+  printf("%u %d\n", i, u);
+  printf("%lu %ld %llu\n", l, ul, ll);
+  printf("%u %u %u %u %u %u\n", sh, us, sc, uc, c, b);
+  printf("%d %d %d %d %d %d\n", sh, us, sc, uc, c, b);
+  printf("%d %u %d %u %d %u\n", z, pt, i32, i32, u64, w);
+  printf("%x %o %X %i\n", i, i, i, u);
+  printf("%u %d %c\n", e, e, i);
+}
+XEOF
+cat > "$TMP/options9/src/print.cc" <<'XEOF'
+#include <cstdio>
+#include <string>
+void f(const char* n, std::string s) {
+  printf("hi %s %d\n", n, 1);
+  fprintf(stderr, "%5.2f %s", 1.0, s.c_str());
+  std::printf("x");
+  int r = printf("y\n");
+  printf("%*d|%c|%x\n", 3, 4, 'a', 5u);
+}
+XEOF
+cat > "$TMP/options9/src/my.h" <<'XEOF'
+
+XEOF
 options9_case "startswith" abseil-string-find-startswith find.cc c++17 "" "" "1" <<'XEOF'
 find.cc:10:7: warning: use absl::StartsWith instead of find() == 0
 find.cc:11:7: warning: use !absl::StartsWith instead of find() != 0
@@ -241,4 +271,47 @@ bool f(int a, unsigned b, int c, long d, unsigned short us) {
 XEOF
 options9_case "sign no Qt c++17" modernize-use-integer-sign-comparison cmp.cc c++17 "" "" "" <<'XEOF'
 
+XEOF
+options9_case "print strict" modernize-use-std-print strict.cc c++23 "modernize-use-std-print.StrictMode: true" "" "1" <<'XEOF'
+strict.cc:10:3: warning: use 'std::println' instead of 'printf'
+strict.cc:11:3: warning: use 'std::println' instead of 'printf'
+strict.cc:12:3: warning: use 'std::println' instead of 'printf'
+strict.cc:13:3: warning: use 'std::println' instead of 'printf'
+strict.cc:7:3: warning: use 'std::println' instead of 'printf'
+strict.cc:8:3: warning: use 'std::println' instead of 'printf'
+strict.cc:9:3: warning: use 'std::println' instead of 'printf'
+--- fixed
+#include <cstdio>
+#include <cstddef>
+#include <cstdint>
+#include <print>
+enum E { A };
+typedef unsigned U;
+void f(int i, unsigned u, long l, unsigned long ul, short sh, unsigned short us, signed char sc, unsigned char uc, char c, bool b, size_t z, ptrdiff_t pt, int32_t i32, uint64_t u64, U w, long long ll, E e) {
+  std::println("{} {}", static_cast<unsigned int>(i), static_cast<int>(u));
+  std::println("{} {} {}", static_cast<unsigned long>(l), static_cast<long>(ul), static_cast<unsigned long long>(ll));
+  std::println("{} {} {} {} {} {:d}", static_cast<unsigned short>(sh), us, static_cast<unsigned char>(sc), uc, static_cast<unsigned char>(c), b);
+  std::println("{} {} {} {} {} {:d}", sh, static_cast<short>(us), sc, static_cast<signed char>(uc), static_cast<signed char>(c), b);
+  std::println("{} {} {} {} {} {}", static_cast<ssize_t>(z), static_cast<size_t>(pt), i32, static_cast<uint32_t>(i32), static_cast<int64_t>(u64), w);
+  std::println("{:x} {:o} {:X} {}", i, i, i, static_cast<int>(u));
+  std::println("{} {} {:c}", static_cast<unsigned int>(e), static_cast<int>(e), i);
+}
+XEOF
+options9_case "print header" modernize-use-std-print print.cc c++23 "modernize-use-std-print.PrintHeader: 'my.h', modernize-use-std-print.IncludeStyle: google" "" "1" <<'XEOF'
+print.cc:4:3: warning: use 'std::println' instead of 'printf'
+print.cc:5:3: warning: use 'std::print' instead of 'fprintf'
+print.cc:6:3: warning: use 'std::print' instead of 'printf'
+print.cc:8:3: warning: use 'std::println' instead of 'printf'
+--- fixed
+#include <cstdio>
+#include <string>
+
+#include "my.h"
+void f(const char* n, std::string s) {
+  std::println("hi {} {}", n, 1);
+  std::print(stderr, "{:5.2f} {}", 1.0, s);
+  std::print("x");
+  int r = printf("y\n");
+  std::println("{:{}}|{}|{:x}", 4, 3, 'a', 5u);
+}
 XEOF
