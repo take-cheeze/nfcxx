@@ -76,5 +76,5 @@ a = Array.new(N) { |i| i % 97 }
 b = Array.new(N) { |i| i % 89 - 40 }
 c = add(a, b, Array.new(N * 2, 0), N)
 t = twice(a)
-[c.size, c.inject(0) { |s, x| s + x }, c[0, 6], c[-6, 6], dot(a, b), total(a), total(Bag.new(5)), total(1..9),
- t.size, t[0, 5], squares(a), twice(1..5), squares(1..5)]
+first = [c.size, c.inject(0) { |s, x| s + x }, c[0, 6], c[-6, 6], dot(a, b), total(a), total(Bag.new(5)), total(1..9)]
+first + [t.size, t[0, 5], squares(a), twice(1..5), squares(1..5)]
