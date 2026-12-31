@@ -690,6 +690,10 @@ typedef struct MObj {
   unsigned char kept : 1;   /* a call site's cell may hold this very object (SendIC, OpIC): its first extend ends them (extend_native) */
   IvSlot slot[];
 } MObj;
+/* A call site keeps o. kept shares its byte with pk_ref, so a store to it is a store to that byte: an object that several
+ * threads send to (a ThreadRactor block's self, a shareable object) has the bit set before the threads run (ractor_new,
+ * ractor_share), and a site that keeps it again only reads it. ThreadSanitizer saw eight Ractors store it for the main object. */
+#define OBJ_KEEP(o) do { if (!(o)->kept) (o)->kept = 1; } while (0)
 /* PACKED_STRUCT: what a view (an instance of a packed class whose members' bytes are in another object) and a packed array
  * (Klass.array) have in place of inline slots. The object's nslot is 1 and its pk_ref set: slot[0] is the owner of the bytes,
  * a String no one writes through its own methods (a frozen one, or an array's own buffer, which the program never sees), whose

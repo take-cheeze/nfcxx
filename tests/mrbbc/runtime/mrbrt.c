@@ -24080,7 +24080,7 @@ static __attribute__((noinline)) int find_ic_from(int finder, const MV *caller, 
     if (ic->row == IC_OBJ_MISS && plain && ic->cls == obj_of(recv)->cls) return -1;
   } else if (ic->epoch == meth_epoch && ((plain && ic->cls == obj_of(recv)->cls) || (prim && ic->cls != NULL && ic->cls == class_of_value(recv)))) {
     ic->recv = *recv;
-    if (plain) obj_of(recv)->kept = 1;
+    if (plain) OBJ_KEEP(obj_of(recv));
     if (ic->fast && ic->checked == IC_CALL(argc, kw)) {
       pending_alias_owner = NULL;
       return ic->fid;
@@ -24110,7 +24110,7 @@ static __attribute__((noinline)) int find_ic_from(int finder, const MV *caller, 
         return -1;
       }
       ic->recv = *recv;
-      if (plain) obj_of(recv)->kept = 1;
+      if (plain) OBJ_KEEP(obj_of(recv));
       if (ic->fast) {
         pending_alias_owner = NULL;
         return ic->fid;
@@ -24132,7 +24132,7 @@ static __attribute__((noinline)) int find_ic_from(int finder, const MV *caller, 
       ic->row = h.row;
       ic->epoch = meth_epoch;
       ic->recv = *recv;
-      obj_of(recv)->kept = 1;
+      OBJ_KEEP(obj_of(recv));
       /* the finder checked the count (and the visibility) of the method it found, which is d */
       ic->checked = d->id == id ? IC_CALL(argc, kw) : 0;
       ic_fast(ic, finder, d);
@@ -24208,7 +24208,7 @@ static __attribute__((noinline)) int find_ic_from(int finder, const MV *caller, 
         ic->epoch = meth_epoch;
         ic->recv = *recv;
         ic->checked = IC_CALL(argc, kw);
-        o->kept = 1;
+        OBJ_KEEP(o);
         ic_fast(ic, finder, d);
       }
     }
@@ -24269,7 +24269,7 @@ int mrbbc_find_ic(int finder, const MV *recv, const char *name, long argc, long 
       o = obj_of(recv);
       if (ic->cls != o->cls || obj_sdefs(o) != NULL || obj_ext(o) != NULL) return find_ic_from(finder, NULL, recv, name, argc, kw, cell);
       ic->recv = *recv;
-      o->kept = 1;
+      OBJ_KEEP(o);
     }
     pending_alias_owner = NULL;
     return ic->fid;
@@ -24298,7 +24298,7 @@ int mrbbc_find_ic_self(const MV *self, const MV *recv, const char *name, long ar
       o = obj_of(recv);
       if (ic->cls != o->cls || obj_sdefs(o) != NULL || obj_ext(o) != NULL) return find_ic_from(1, self, recv, name, argc, kw, cell);
       ic->recv = *recv;
-      o->kept = 1;
+      OBJ_KEEP(o);
     }
     pending_alias_owner = NULL;
     return ic->fid;
@@ -45909,7 +45909,7 @@ int mrbbc_find_op(const MV *recv, const char *name, void *cell) {
   o = obj_of(recv);
   if (obj_ext(o) == NULL && obj_sdefs(o) == NULL && ic->ok && ic->cls == o->cls && ic->epoch == meth_epoch) {
     ic->recv = *recv;
-    o->kept = 1;
+    OBJ_KEEP(o);
     return ic->id;
   }
   id = user_method(recv, name, 1);
@@ -45919,7 +45919,7 @@ int mrbbc_find_op(const MV *recv, const char *name, void *cell) {
     ic->cls = o->cls;
     ic->epoch = meth_epoch;
     ic->recv = *recv;
-    o->kept = 1;
+    OBJ_KEEP(o);
     ic->id = id;
     ic->ok = 1;
   }
@@ -59081,7 +59081,10 @@ static int ractor_share(const MV *v, int make, int depth) {
         return 0;
       }
       if (!make && !value_frozen(v)) return 0;
-      if (make) freeze_object(v);
+      if (make) {
+        freeze_object(v);
+        OBJ_KEEP(o); /* (no thread that only reads it stores the bit) */
+      }
       for (k = 0; k < o->hi; k++)
         if (!ractor_share(&o->slot[k].val, make, depth + 1)) return 0;
       if (o->iv != NULL)
@@ -59173,6 +59176,12 @@ static void ractor_new(MV *dst, const MV *blk) {
     const MV none = nil_value();
     mrbbc_setiv(&roots[2], "value", &none);
     mrbbc_setiv(&roots[2], "error", &none);
+  }
+  {
+    /* the block's self is an object of this thread and of the Ractor's (the top level's, or the one whose method starts
+     * it): its kept bit is set before the thread runs (OBJ_KEEP) */
+    const MV *self = &clo_of(blk)->self;
+    if (tag_of(self) == MRBBC_OBJ) OBJ_KEEP(obj_of(self)); /* (a store beside an earlier Ractor's reads would race too) */
   }
   rec->w = mrbbc_worker_start(ractor_run, rec);
   rc_fput(dst, roots[2]);
