@@ -1050,6 +1050,12 @@ std::vector<Diagnostic> include_cleaner(const std::string &path, const std::stri
       if (before.text == "define" || (before.text == "," && (next == ";" || next == "[" || next == "="))) {
         own.insert(t.text);
       }
+      /* A later declarator of `int a, b, c;`: the first one follows a type. */
+      if (before.text == "," && next == ",") {
+        size_t k = i - 1;
+        while (k >= 4 && plain_name(raw[k - 1]) && raw[k - 2].text == ",") k -= 2;
+        if (k >= 2 && variables.count(raw[k - 1].text) != 0 && raw[k - 2].id) own.insert(t.text);
+      }
     }
   }
 

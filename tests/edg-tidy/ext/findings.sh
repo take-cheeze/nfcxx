@@ -65,3 +65,10 @@ void z() { apply<0>(1); uses([](auto...) {}); }
 SRC
 assert_eq "const-correctness: if constexpr, and calls an instantiation resolves" \
   "$(findings_run misc-const-correctness findings_const.cc)" "2:27 6:3 6:27 7:3 "
+
+printf '#include <cmath>\n' > "$TMP/findings_m2.h"
+printf '#include "findings_m2.h"\nint f() { int c, round, sh; c = 1; sh = 2; round = c; return round + sh; }\n' > "$TMP/findings_decl.cc"
+assert_eq "include-cleaner: a later declarator is the file's own" "$(findings_run misc-include-cleaner findings_decl.cc)" ""
+
+printf '#include <ctime>\nvoid f(time_t n, struct tm *t) { gmtime_r(&n, t); localtime_r(&n, t); }\n' > "$TMP/findings_time.cc"
+assert_eq "include-cleaner: <ctime> provides gmtime_r" "$(findings_run misc-include-cleaner findings_time.cc)" ""

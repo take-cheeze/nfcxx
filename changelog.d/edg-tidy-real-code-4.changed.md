@@ -3,3 +3,5 @@
   `misc-const-correctness` reports the lambdas of function templates and takes `v.p->x` through a `unique_ptr`
   to write `v`.
   It also looks into `if constexpr` and into instantiations.
+- `misc-include-cleaner` takes `<ctime>` to provide `gmtime_r` and `localtime_r`, knows more `PRI` macros, and leaves
+  the later names of `int a, b, c;`.
