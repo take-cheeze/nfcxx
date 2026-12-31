@@ -20024,6 +20024,18 @@ void mrbbc_vals_minmax(MV *dst, const MV *src, long n, int max) {
     return;
   }
 #endif
+#if MRBBC_VALUE != 16
+  if (n == 2 && (word_is_flt(src[0].w) || (src[0].w & 1)) && (word_is_flt(src[1].w) || (src[1].w & 1))) {
+    /* a Float and a Float or a small Integer (the loop's case of two numbers, with no NaN), on the words: DOOM Ruby's
+     * `[ds.scale1, ds.scale2].max` */
+    const double x = (src[1].w & 1) ? (double)((SWord)src[1].w >> 1) : flt_of(&src[1]);
+    const double y = (src[0].w & 1) ? (double)((SWord)src[0].w >> 1) : flt_of(&src[0]);
+    if (x == x && y == y) {
+      rc_fput(dst, src[max ? x > y : x < y]);
+      return;
+    }
+  }
+#endif
   r = vals_minmax(src, n, max, 1);
   rc_fput(dst, r);
 }
@@ -50530,6 +50542,16 @@ static void core_clamp(MV *dst, const MV *recv, const MV *args, long nargs) {
   if (nargs == 2 && (recv->w & args[0].w & args[1].w & 1) && (SWord)args[0].w <= (SWord)args[1].w) {
     rc_fput(dst, (SWord)recv->w < (SWord)args[0].w ? args[0] : (SWord)recv->w > (SWord)args[1].w ? args[1] : *recv);
     return;
+  }
+#endif
+#if MRBBC_VALUE != 16
+  if (nargs == 2 && word_is_flt(recv->w) && word_is_flt(args[0].w) && word_is_flt(args[1].w)) {
+    /* Float#clamp(lo, hi) of Floats with lo <= hi and no NaN (the comparisons below, on the doubles) */
+    const double x = flt_of(recv), lo_d = flt_of(&args[0]), hi_d = flt_of(&args[1]);
+    if (lo_d <= hi_d && x == x) {
+      rc_fput(dst, x < lo_d ? args[0] : x > hi_d ? args[1] : *recv);
+      return;
+    }
   }
 #endif
   if (tag_of(recv) == MRBBC_OBJ) {

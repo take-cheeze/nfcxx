@@ -6056,6 +6056,10 @@ VerLoops ver_loops(const Shared &sh, const mrb::Irep &irep, std::vector<mrb::Ins
     const auto hit = index.find(hpc);
     if (hpc >= bk.pc || hit == index.end()) continue;
     const std::size_t h = hit->second;
+    // MRBBC_VER_WHY: on stderr, each loop that gets no copy with the first instruction that rules it out (its opcode's
+    // number, and the name of a send)
+    static const bool why = std::getenv("MRBBC_VER_WHY") != nullptr;
+    if (why && h != 0 && b - h + 1 > 96) std::fprintf(stderr, "ver_why: body of %zu bytes: loop pc %zu..%zu: %zu instructions\n", irep.iseq.size(), hpc, bk.pc, b - h + 1);
     if (h == 0 || b - h + 1 > 96) continue;
     // the loop's last back edge (a `next` jumps to the header too)
     bool last = true;
@@ -6074,6 +6078,12 @@ VerLoops ver_loops(const Shared &sh, const mrb::Irep &irep, std::vector<mrb::Ins
       else if (!ver_op(in.op)) ok = false;
       // innermost: no other loop inside
       if (ok && is_jump_op(in.op) && target_of(in) > hpc && target_of(in) <= in.pc) ok = false;
+      if (why && !ok) {
+        const bool send = (in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0 || in.op == mrb::OP_SSEND || in.op == mrb::OP_SSEND0 ||
+                           in.op == mrb::OP_SENDB) && in.args.size() > 1 && in.args[1] < irep.syms.size();
+        std::fprintf(stderr, "ver_why: body of %zu bytes: loop pc %zu..%zu (%zu instructions): pc %zu op %d %s\n", irep.iseq.size(), hpc, bk.pc, b - h + 1, in.pc,
+                     static_cast<int>(in.op), send ? irep.syms[in.args[1]].c_str() : is_jump_op(in.op) ? "(an inner loop)" : "");
+      }
     }
     if (!ok || (!kern && b - h + 1 > 48)) continue;
     // the copy, its jumps out of the loop retargeted to the original code

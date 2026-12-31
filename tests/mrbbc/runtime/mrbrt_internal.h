@@ -824,6 +824,10 @@ static inline double flt_of(const MV *v) {
   memcpy(&d, (const void *)(uintptr_t)v->w, sizeof d);
   return d;
 }
+/* whether a word is a boxed Float, with no test of the other kinds (the short ways of the Float builtins) */
+static inline int word_is_flt(MRBBC_WORD w) {
+  return (w & 7) == 0 && w > MRBBC_W_TRUE && ((const GCHdr *)(uintptr_t)w - 1)->kind == GC_FLT;
+}
 static inline MV flt_value(double d) {
   double *b = gc_alloc(GC_FLT, sizeof *b);
   *b = d;
