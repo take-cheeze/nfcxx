@@ -4983,8 +4983,10 @@ void class_pools_prepare(Shared &sh, const mrb::Irep &root) {
       if (ok && any && rty != kTyNone) body_ret[body] = rty;
     }
     auto plain_ret_name = [&](const std::string &name) {
-      if (sh.native_names.count(name) != 0 || mruby_builtin_name(name) || scratch.direct_no_bind.count(name) != 0 ||
-          sh.dyn_reader >= 0 || sh.dyn_writer >= 0)
+      // (a name a builtin answers for a receiver that has no method of the program's: mruby's, or a row's of
+      // kSendRows, as Struct.packed's from_bytes; ret_fact_builtin.rb)
+      if (sh.native_names.count(name) != 0 || mruby_builtin_name(name) || send_row_name(name) ||
+          scratch.direct_no_bind.count(name) != 0 || sh.dyn_reader >= 0 || sh.dyn_writer >= 0)
         return false;
       for (const auto &al : sh.aliases) {
         if (al.first == name || al.second == name) return false;

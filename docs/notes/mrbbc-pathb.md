@@ -5918,6 +5918,10 @@ and integer fast paths:
   singleton method or an `extend` gives the object an `iv`. A Struct member read went from about 170 instructions to
   about 20 (DOOM Ruby's frame: 146.9M to 114.4M instructions). `attr_site.rb` reads one site through each of those
   changes. `--no-attr-site` turns it off. It needs the 8-byte word layout, RT_DIRECT and inline caches.
+  A site whose receivers are refused for their shape (an object with rarer parts, a variable with no slot) 64 times
+  since its last success rests: the cell's fifth word jumps, the lowered code counts it down a lookup and makes no
+  call, and the site tries again after 1024 lookups (`attr_site_rest.rb`; optcarrot's `CPU#run` has such a site, which
+  cost 45 instructions a call).
 - ENTER_INLINE: in the word layouts a method with only required parameters (and a frame of at most 64 values) binds its
   common call in its prologue (`root_frame`): the count and keyword flag tested, self and the arguments copied, and
   every other register made nil with one store of nil's word (4, not the zero word, which is false:
@@ -6101,9 +6105,10 @@ What is left, by size:
 not load. There is nothing to bind: no method of the name exists in the program.
 
 
-Known defect, older than this work and no longer masked: with the facts on, `Loud.from_bytes(bytes).name` of a subclass
-of a `Struct.packed` class whose `name` calls `super` raises NoMethodError (six lines reproduce it on the commit before
-this series). `packed_struct_mixed.rb` used to pass because its literal `public_send` turned the facts off; it fails now.
+A return kind is not taken from the one method of a name when a builtin row answers the name too (`send_row_name` in
+`plain_ret_name`): `Own.from_bytes` returning an Array made `Loud.from_bytes(bytes).name` an Array's `name` for a
+`Struct.packed` class (`ret_fact_builtin.rb`; `packed_struct_mixed.rb` met it once its literal `public_send` stopped
+turning the facts off).
 
 ### Complex
 

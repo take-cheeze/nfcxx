@@ -1,3 +1,4 @@
+std::string attr_site_learn_ir(Ctx &c, const std::string &args);  // (mrb_lower_send.hpp)
 // Part of mrb_lower.cpp (included there, inside its anonymous namespace): the whole-program passes that run before any
 // function is lowered (collect and the *_prepare family: constants, instance variable layouts, direct and static sends,
 // inlined callees) and the emitters they share.
@@ -1553,9 +1554,9 @@ bool emit_method_branches(Ctx &c, Shared &sh, const std::string &name, const std
             return made;
           // (mrbbc_method_frame of no frame: the alias's owner is taken)
           // (ATTR_SITE: the site's cell learns the reader of the receiver's class, before the value replaces the receiver)
-          const std::string learn = c.attr_cell.empty() || m != sh.dyn_reader ? std::string()
-              : "(eval (call void &\"mrbbc_attr_site_learn\" " + c.attr_cell + " " + c.attr_sendic + " " + argv +
-                " (const long 0) (const int " + num(m) + "))) ";
+          std::string learn;
+          if (!c.attr_cell.empty() && m == sh.dyn_reader)
+            learn = attr_site_learn_ir(c, argv + " (const long 0) (const int " + num(m) + ")") + " ";
           return learn + std::string(g_rt_direct ? "(store long @\"mrbbc_rt_alias_owner\" (const long 0))"
                                          : "(eval (call void &\"mrbbc_method_frame\" (const long 0)))") +
                  " (eval (call void &\"mrbbc_dyn_attr_call\" " + ret + " " + argv +
@@ -1576,8 +1577,7 @@ bool emit_method_branches(Ctx &c, Shared &sh, const std::string &name, const std
         if (sh.accessors.count(m) != 0) {
           c.line("(if " + hit + " (then");
           if (!c.attr_cell.empty() && !sh.accessors.at(m).second && sh.packed_acc.count(m) == 0) {
-            c.line("(eval (call void &\"mrbbc_attr_site_learn\" " + c.attr_cell + " " + c.attr_sendic + " " + argv + " @\"" +
-                   symbol_data(sh, sh.accessors.at(m).first) + "\" (const int " + num(m) + ")))");
+            c.line(attr_site_learn_ir(c, argv + " @\"" + symbol_data(sh, sh.accessors.at(m).first) + "\" (const int " + num(m) + ")"));
           }
           emit_accessor_inline(c, sh, m, ret, argv, c.fret_acc && c.fret_name == name);
           if (i + 1 == hi) {

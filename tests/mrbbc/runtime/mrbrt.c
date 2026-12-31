@@ -24287,7 +24287,7 @@ int mrbbc_find_ic_i(int finder, const MV *recv, int sym, long argc, long kw, voi
  * class, the epoch, the object's iv (NULL) and its slot count, and reads the slot's word; an unset variable and one
  * outside the slots take the lookup. off is the slot's offset in the object and need its number plus one (the lowering
  * reads them: mrb_lower_send.hpp has the offsets). id is the method number the site's branch is for. */
-typedef struct AttrSite { const MClass *cls; unsigned long epoch; long off; long need; } AttrSite;
+typedef struct AttrSite { const MClass *cls; unsigned long epoch; long off; long need; long refused; } AttrSite;
 void mrbbc_attr_site_learn(void *site, void *cell, const MV *recv, const char *ivar, int id) {
   AttrSite *s = site;
   SendIC *ic = cell;
@@ -24295,9 +24295,14 @@ void mrbbc_attr_site_learn(void *site, void *cell, const MV *recv, const char *i
   const MDef *d;
   MObj *o;
   long sym, j;
-  if (tag_of(recv) != MRBBC_OBJ || ic->epoch != meth_epoch || ic->def == NULL || !same_value(&ic->recv, recv)) return;
+  /* A site whose receivers keep being refused for their shape (an object with rarer parts, a variable that has no
+   * slot) rests: after 64 refusals since its last success the count jumps, and the lowered code, which tests this word
+   * before the call, counts it down one a lookup, so the site tries again every 1024 lookups. */
+  if (s->refused > 64) return;
+  if (tag_of(recv) != MRBBC_OBJ || ic->epoch != meth_epoch || ic->def == NULL || !same_value(&ic->recv, recv)) return; /* (not this receiver's lookup: nothing is known of the site) */
   o = obj_of(recv);
-  if (ic->cls != o->cls || o->iv != NULL || o->pk_ref || o->cls->is_packed) return;
+  if (ic->cls != o->cls || o->pk_ref || o->cls->is_packed) return;
+  if (o->iv != NULL) goto refused; /* (singleton methods, an extend, or variables past its slots) */
   {
     MHit h = {ic->def, ic->row};
     d = hit_def(h, &buf);
@@ -24306,11 +24311,15 @@ void mrbbc_attr_site_learn(void *site, void *cell, const MV *recv, const char *i
   if (ivar == NULL) ivar = d->ivar; /* (a run-time reader's own) */
   if (ivar == NULL || (sym = intern_lookup(ivar)) < 0) return;
   j = ivl_find(o->cls, sym);
-  if (j < 0 || j >= o->nslot) return;
+  if (j < 0 || j >= o->nslot) goto refused; /* (a variable in the object's list, not in a slot) */
   s->cls = o->cls;
   s->epoch = meth_epoch;
   s->off = (long)offsetof(MObj, slot) + j * (long)sizeof(IvSlot);
   s->need = j + 1;
+  s->refused = 0; /* (a collection moves the method epoch, so a site that reads slots must learn again) */
+  return;
+refused:
+  if (++s->refused > 64) s->refused = 64 + 1024;
 }
 
 /* FLT_CONV (mrb_lower_insn.hpp's fconv_code): the builtin of no argument m on the Float d that an operator of the lowered
@@ -34016,17 +34025,6 @@ int mrbbc_it_int(MV *st, int kind) {
 static __attribute__((noinline)) int it_next_rest(MV *st);
 int mrbbc_it_next(MV *st) {
 #if MRBBC_VALUE != 16
-  /* a Range's each, upto and each_index of small Integers (the case below, on the words: DOOM Ruby's `(x1..x2).each`) */
-  if (st[9].w & st[2].w & st[1].w & 1) {
-    const int k = (int)((SWord)st[9].w >> 1);
-    if (k == MRBBC_IT_RANGE_EACH || k == MRBBC_IT_UPTO || k == MRBBC_IT_EACH_INDEX) {
-      const int64_t at = (int64_t)((SWord)st[2].w >> 1);
-      if (at > (int64_t)((SWord)st[1].w >> 1)) return 0;
-      rc_fset(&st[4], st[2]);
-      st[2] = int_value(at + 1);
-      return 1;
-    }
-  }
   /* step's Integers when the kind, the value, the limit and the step are small Integers and the next one is too (the case
    * below, on the words: optcarrot's `341.step(589, 8)` in the PPU's loop) */
   if (st[9].w & st[2].w & st[1].w & st[8].w & 1) {
@@ -34040,6 +34038,17 @@ int mrbbc_it_next(MV *st) {
         st[2] = word_value(((MRBBC_WORD)nx << 1) | 1);
         return 1;
       }
+    }
+  }
+  /* a Range's each, upto and each_index of small Integers (it_next_rest's case, on the words, after step's so that step pays nothing for it: DOOM Ruby's `(x1..x2).each`) */
+  if (st[9].w & st[2].w & st[1].w & 1) {
+    const int k = (int)((SWord)st[9].w >> 1);
+    if (k == MRBBC_IT_RANGE_EACH || k == MRBBC_IT_UPTO || k == MRBBC_IT_EACH_INDEX) {
+      const int64_t at = (int64_t)((SWord)st[2].w >> 1);
+      if (at > (int64_t)((SWord)st[1].w >> 1)) return 0;
+      rc_fset(&st[4], st[2]);
+      st[2] = int_value(at + 1);
+      return 1;
     }
   }
 #endif

@@ -275,6 +275,19 @@ const SendRow *send_row(const std::string &name, unsigned n, bool has_blk) {
   return nullptr;
 }
 
+// Whether a row has the name, of any count of arguments and with or without a block: a send of it that finds no method of
+// the program's may be the row's builtin (a class's from_bytes beside a `def self.from_bytes` of another class).
+bool send_row_name(const std::string &name) {
+  for (const SendRow &r : kSendRows) {
+    for (const char *p = r.names; *p != '\0'; p += std::strspn(p, " ")) {
+      const std::size_t len = std::strcspn(p, " ");
+      if (name.size() == len && name.compare(0, len, p, len) == 0) return true;
+      p += len;
+    }
+  }
+  return false;
+}
+
 // The Hash of the k keyword pairs at R[first] and after (a key and its value each), built in the frame slot NAME: its address.
 std::string emit_kw_hash(Ctx &c, const std::string &name, unsigned first, unsigned k) {
   const std::string h = "$\"" + name + "\"";
@@ -637,7 +650,7 @@ bool attr_site_wanted(const Shared &sh, const std::string &name, unsigned n, uns
 }
 std::string attr_site_cell(Shared &sh) {
   const std::string item = "mrbbc_attrsite" + std::to_string(sh.ivar_ics++);
-  sh.data << "(global \"" << item << "\" (array 32 char) 32 8 (static)" << cache_cell_tls() << " (init (zero 0 32)))\n";
+  sh.data << "(global \"" << item << "\" (array 40 char) 40 8 (static)" << cache_cell_tls() << " (init (zero 0 40)))\n";
   return "@\"" + item + "\"";
 }
 // ATTR_SITE's read: the receiver is an object of the cell's class, in the cell's method epoch, with none of an object's rarer
@@ -697,6 +710,16 @@ void emit_attr_site(Ctx &c, const std::string &cell, const std::string &recv, co
   c.line("(store long " + let("(ptr long)", "(offset " + recv + " 0)") + " " + v + ")");
   c.line("(goto " + done + ")");
   c.line(std::string(static_cast<std::size_t>(depth) * 2, ')'));
+}
+
+// ATTR_SITE's learning call after a lookup that hit a reader (args: the receiver, the variable and the method's number).
+// A resting site (mrbbc_attr_site_learn: the cell's fifth word past 64) makes no call and counts the word down.
+std::string attr_site_learn_ir(Ctx &c, const std::string &args) {
+  const std::string np = c.fresh(), nd = c.fresh(), live = c.fresh(), less = c.fresh();
+  return "(let " + np + " (ptr long) (offset " + c.attr_cell + " 32)) (let " + nd + " long (load long " + np + ")) (let " + live +
+         " bool (le.s long " + nd + " (const long 64))) (if " + live + " (then (eval (call void &\"mrbbc_attr_site_learn\" " +
+         c.attr_cell + " " + c.attr_sendic + " " + args + "))) (else (let " + less + " long (wsub long " + nd +
+         " (const long 1))) (store long " + np + " " + less + ")))";
 }
 
 void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name, unsigned a, unsigned n, unsigned k,
