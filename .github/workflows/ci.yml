@@ -1341,8 +1341,8 @@ jobs:
       # The native builds of scripts/pathb-qbe-emit.rb and, for MRBBC_BACKEND=c, scripts/pathb-c-emit.rb, which
       # tests/mrbbc/lower/run.sh runs once per program (scripts/mrb.rb --which): about 8 ms against 300 ms under CRuby with
       # Bundler. The QBE emitter is restored from the test job's cache of the driver's compiled helpers when that has been
-      # saved (same key; restore only, the test job's mrbbc legs save it), else built here; the C emitter, not a driver helper, is built
-      # here (about 15 s).
+      # saved (same key; restore only, the test job's mrbbc legs save it), else built here; the C emitter, not a driver helper, is
+      # built here and kept in a cache of its own (below).
       - name: Cache key of the driver's compiled helpers
         id: mrbbc-key
         run: echo "key=mrbbc-scripts-${{ runner.os }}-${{ runner.arch }}-$(ruby scripts/setup-mrbbc-scripts.rb --cache-key)-$(c++ --version | head -n 1 | tr -cd 'A-Za-z0-9.-')" >> "$GITHUB_OUTPUT"
@@ -1362,6 +1362,18 @@ jobs:
       - uses: ./.github/actions/mrbbc-lower
         if: steps.mrbbc-scripts.outputs.cache-hit != 'true'
 
+      # The C emitter is no driver helper, so the cache above has not got it, and its build took each leg about 85 s of every
+      # run. It has a cache of its own under the same key (which covers its sources): the first leg to build it saves it, at
+      # once, and the --check below trusts a restored one by its stamp, as it does the QBE emitter.
+      - name: Restore the native C emitter
+        id: c-emit
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            build/mrbbc-scripts/pathb-c-emit
+            build/mrbbc-scripts/pathb-c-emit.stamp
+          key: ${{ steps.mrbbc-key.outputs.key }}-c-emit
+
       - name: Native QBE and C emitters
         run: |
           # pathb-c-emit first: its build (re)builds build/mrbbc/mrbbc_lower when the restored one is older than the checkout's
@@ -1372,6 +1384,15 @@ jobs:
           }
           test -n "$(scripts/mrb.rb --which scripts/pathb-qbe-emit.rb)"
           test -n "$(scripts/mrb.rb --which scripts/pathb-c-emit.rb)"
+
+      - name: Save the native C emitter
+        if: steps.c-emit.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            build/mrbbc-scripts/pathb-c-emit
+            build/mrbbc-scripts/pathb-c-emit.stamp
+          key: ${{ steps.c-emit.outputs.cache-primary-key }}
 
       - name: Install Arm cross compilers and emulators
         if: matrix.arm
