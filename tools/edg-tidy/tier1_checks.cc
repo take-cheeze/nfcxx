@@ -4939,6 +4939,12 @@ void check_wave5_rules(const SourceBuffer &buf,
 
 /* ---- Wave 7: checks that need only the tokens ---- */
 
+static bool builtin_type_word(const std::string &w);
+
+static bool is_one_of(const std::string &s, std::initializer_list<const char *> set) {
+  return std::any_of(set.begin(), set.end(), [&](const char *w) { return s == w; });
+}
+
 void check_wave7_rules(const SourceBuffer &buf, const std::vector<Tok> &toks, bool is_cpp,
                        const CheckFilter &filter, std::vector<Diagnostic> &out) {
   const bool do_pragma = filter.is_enabled("portability-avoid-pragma-once");
@@ -5235,7 +5241,10 @@ void check_wave7_rules(const SourceBuffer &buf, const std::vector<Tok> &toks, bo
       bool closed = opens && is_word(j);
       for (size_t k = 1; closed && k <= depth; ++k) closed = kind(j + k) == EDG_TOK_RPAREN;
       const size_t after = j + depth + 1;
-      if (closed && !is_word(after) && kind(after) != EDG_TOK_LPAREN &&
+      /* `(uint8_t)-5` and `(long)::getpid()` are casts. */
+      const bool cast = closed && builtin_type_word(toks[j].text) && after < n &&
+                        (is_one_of(toks[after].text, {"-", "+", "!", "~", "*", "&", "::"}));
+      if (closed && !cast && !is_word(after) && kind(after) != EDG_TOK_LPAREN &&
           kind(after) != EDG_TOK_LBRACE && !names_any(parens_allowed, toks[j].text)) {
         report(t, "readability-redundant-parentheses", "redundant parentheses around expression");
       }
