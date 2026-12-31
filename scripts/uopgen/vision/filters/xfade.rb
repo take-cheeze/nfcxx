@@ -12,7 +12,7 @@ module UopGen
       module Libm
         HANDLE = Fiddle.dlopen("libm.so.6")
 
-        { sinf: 1, atan2f: 2, hypotf: 2, powf: 2, logf: 1 }.each do |name, n|
+        { sinf: 1, cosf: 1, atan2f: 2, hypotf: 2, powf: 2, logf: 1 }.each do |name, n|
           f = Fiddle::Function.new(HANDLE[name.to_s], [Fiddle::TYPE_FLOAT] * n, Fiddle::TYPE_FLOAT)
           define_singleton_method(name) { |*x| f.call(*x) }
         end
