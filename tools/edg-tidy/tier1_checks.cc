@@ -3948,7 +3948,8 @@ void check_wave4_rules(const SourceBuffer &buf,
           out.push_back({buf.path, t.line, t.col, "readability-container-contains",
                          "use 'contains' to check for membership", {}, false});
         } else if (t.is_id("count") &&
-                   (toks[rp + 1].kind == EDG_TOK_GT || toks[rp + 1].kind == EDG_TOK_EXCLAIM_EQ) &&
+                   (toks[rp + 1].kind == EDG_TOK_GT || toks[rp + 1].kind == EDG_TOK_EXCLAIM_EQ ||
+                    toks[rp + 1].kind == EDG_TOK_EQ_EQ) &&
                    toks[rp + 2].text == "0") {
           out.push_back({buf.path, t.line, t.col, "readability-container-contains",
                          "use 'contains' to check for membership", {}, false});
