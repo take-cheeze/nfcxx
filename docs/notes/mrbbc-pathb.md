@@ -2327,7 +2327,9 @@ never in module mode), and is off where WORD_LOAD is. `tests/mrbbc/lower/word_lo
 
 A large file read whole can be mapped rather than read (`-DMRBBC_MAP_READS=1`, `map_reads: true` of a helper in
 scripts/nfcxx-mrbbc.rb): the String borrows the mapping, which stays until the end. Only for a program whose inputs do not change
-while it runs, as a mapping would show the change (or fault past the end of a file that was cut).
+while it runs, as a mapping would show the change (or fault past the end of a file that was cut). The pages are not asked
+for ahead (no `MAP_POPULATE`): a forked process gets none of the mapping's pages from its maker, so a program that leaves
+the reading to such processes, as nfld does, would pay for them twice (`docs/notes/nfld.md`, "Reading").
 
 `size` and `length` test for an Array or a String at once (their kinds are 1 and 2, and both objects start with the length), and
 `!` is the nil or false test for every receiver of the builtin.

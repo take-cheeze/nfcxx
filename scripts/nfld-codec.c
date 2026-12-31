@@ -10,6 +10,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include "mrbrt.h"
@@ -1045,5 +1046,22 @@ int nfcx_modfn_nfld_dso_at(MV *ret, MV *data, MV *syms, MV *count, MV *value, MV
       return 1;
     }
   }
+  return 1;
+}
+
+/* A whole input file is to be read by this process: the pages of the file's mapping (the runtime maps a large file that
+ * is read whole, and its pages come as they are read) are asked for at once, which costs less than a fault for every few
+ * of them. Nothing for a String that is no mapping, or where the system does not do it. */
+int nfcx_modfn_nfld_read_ahead(MV *ret, MV *data) {
+  const char *d;
+  long size;
+  mrbbc_set_nil(ret);
+  if (!mrbbc_str_view(data, &d, &size)) return 1;
+#if defined(__linux__)
+#ifndef MADV_POPULATE_READ
+#define MADV_POPULATE_READ 22
+#endif
+  if (size >= 1048576 && ((uintptr_t)d & (uintptr_t)(sysconf(_SC_PAGESIZE) - 1)) == 0) (void)madvise((void *)(uintptr_t)d, (size_t)size, MADV_POPULATE_READ);
+#endif
   return 1;
 }

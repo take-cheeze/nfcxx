@@ -77,6 +77,9 @@ module NfldCodec
   def self.dso_split(_data, _hash, _syms, _count) = nil
   def self.dso_find(_files, _places, from, _name) = -2 - from
 
+  # (nor an input that is one)
+  def self.read_ahead(_data) = nil
+
   # CRuby has no String that is a mapped file: the output is written slice by slice (Linker#write_slice).
   def self.out_map(_path, _size) = nil
 

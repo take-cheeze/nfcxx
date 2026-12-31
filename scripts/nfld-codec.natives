@@ -18,3 +18,4 @@ NfldCodec out_cut nfld_out_cut 2
 NfldCodec dso_split nfld_dso_split 4
 NfldCodec dso_find nfld_dso_find 4
 NfldCodec dso_at nfld_dso_at 5
+NfldCodec read_ahead nfld_read_ahead 1

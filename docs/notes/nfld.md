@@ -75,6 +75,17 @@ threads, iostreams, thread-local variables, IFUNCs, `dlopen`.
   30 alternating runs: the debug link's read from 19.6 to 15.7 ms and its scan from 4.1 to 2.6 ms (the Hash of a
   library's names by address is not made either), the PIE link's read from 11.6 to 7.6 ms and its scan from 8.3 to
   6.9 ms.
+- The mapped inputs' pages come as they are read. The runtime mapped a file with `MAP_POPULATE`, which put all of its
+  pages into the linker's page table at once: 45,000 for the debug link's 185 MB, a fifth of the read stage. But the
+  processes that write the output are forked, and a forked process starts without the pages of a file's mapping,
+  whatever its maker had: they ask for each again, and the linker itself reads little more than the tables at the end
+  of each object, the relocations of the code and the strings that it merges. The mapping is now made without them;
+  a link that writes by itself (`--threads=1`, one processor, `-r`) asks for an object's at once
+  (`NfldCodec.read_ahead`, `madvise(MADV_POPULATE_READ)`), which costs less than a fault for every sixteen. The debug
+  link's read went from 16.0 to 13.5 ms of processor time and the PIE link's from 7.8 to 5.8 ms; the later stages of
+  the linker's own process take 0.3 ms more each for the faults. Whole links, medians of 40 alternating runs on a busy
+  machine, three times over: the debug link 3 to 4 ms less wall time (139 to 135, 88 to 85) and 2 ms less processor
+  time of all its processes, the PIE link 2 to 3 ms less (63 to 60), `--threads=1` 3 ms less (131 to 128).
 - Thin archives, and debug sections compressed with zlib or zstd (`Nfld::Inflate`, `Nfld::Zstd` in `scripts/nfld-zstd.rb`, as
   mrbbc's runtime has neither library). Matches of the zstd text are copied in slices below 128 bytes: the runtime shares a longer
   slice of a String, and appending to the String then copies all of it, which made one link take a second more.

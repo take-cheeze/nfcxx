@@ -1951,6 +1951,7 @@ module Nfld
       @static = false
       @as_needed = false
       saved = []
+      @alone = @o.relocatable || (@o.jobs || Nfld.processors) < 2 # (no other process writes the output)
       @o.inputs.each do |kind, what|
         case kind
         when :whole then whole = what
@@ -1996,6 +1997,9 @@ module Nfld
         elsif @lazy && !whole
           add_archive(LazyObject.new(path, data), false)
         else
+          # (the compiled linker's large inputs are mapped, and their pages come when they are read: the processes that
+          # write the output ask for their own, so only a link that writes by itself asks for an object's here)
+          NfldCodec.read_ahead(data) if @alone
           add_object(ObjectFile.new(path, data, 0, data.bytesize))
         end
       else

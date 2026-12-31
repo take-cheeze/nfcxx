@@ -37431,11 +37431,14 @@ static void host_put_bytes(int fd, const char *p, long len) {
 #if defined(MRBBC_MAP_READS) && defined(__linux__)
 /* -DMRBBC_MAP_READS=1, for a program whose large input files do not change while it runs (a linker): the String of a whole
  * file of 1 MiB or more is the file mapped into memory, which is neither copied nor unmapped before the end. The bytes of the
- * last page after the file are 0, the NUL that a String has; a file that ends with its page is read as any other. */
+ * last page after the file are 0, the NUL that a String has; a file that ends with its page is read as any other.
+ * The pages come as they are read (no MAP_POPULATE): a process forked later has to ask for each page again whatever this
+ * one did, so asking for them all here is lost on a program that leaves most of the reading to such processes. A program
+ * that reads a whole file itself may ask (madvise MADV_POPULATE_READ, as nfld does: NfldCodec.read_ahead). */
 static int host_map(MV *dst, int fd, long long size) {
   void *m;
   if (size < 1048576 || size > (long long)(UINT32_MAX - sizeof(MStr) - 1) || size % sysconf(_SC_PAGESIZE) == 0) return 0;
-  m = mmap(NULL, (size_t)size, PROT_READ, MAP_PRIVATE | MAP_POPULATE, fd, 0);
+  m = mmap(NULL, (size_t)size, PROT_READ, MAP_PRIVATE, fd, 0);
   if (m == MAP_FAILED) return 0;
   rc_fput(dst, new_str_static_value((const char *)m, (long)size));
   return 1;
