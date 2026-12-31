@@ -1671,6 +1671,10 @@ SYSTEM_OWNPOS = {}
 SYSTEM_LITERAL = {}
 # name => the argument indices (two iterators) whose pointers must be owned pointers under loans of one object (std::vector<bool>'s iterator comparison and difference)
 SYSTEM_SAME = {}
+# name => the argument indices of a std::initializer_list of pointers whose elements the callee copies into storage it keeps (`ilist`
+# mode of system_effects_instance, a vector of pointers built from a list): each pointer of the list's array must be external or null
+# at the call (check_kept_list), as a pushed pointer must (`keep`).
+SYSTEM_KEPTLIST = {}
 # The pointer an init call stored in an object, as the state keeps it (see apply_call_output): external memory for a
 # transfer, unknown for a load. Never a register's value.
 INIT_POINTER = 'unknown:init'.freeze
@@ -7613,6 +7617,52 @@ class LocalLifetime
     end
   end
 
+  # A std::initializer_list of pointers at ROOT[OFF, OFF + WIDTH), passed by value to a callee that copies its elements into memory
+  # the checker does not track (a std::vector of pointers built from the list): no local address may get there (the escape rule), so
+  # each pointer of the array the list points to must be external or null, as a pushed pointer must (the `keep` check of
+  # apply_call_effects). The array is the rest of the local slot (or of the loan) the list's pointer points into, as read_through
+  # takes it. A list in memory the checker does not track (external or owned, or a list whose array is such memory) holds only
+  # such pointers already; a list's pointer of unknown provenance, an element the state has no pointer for (written by a call or a
+  # copy of unknown bytes), and one that is or may be a local's address are refused.
+  def check_kept_list(root, off, width, state)
+    prefix = 'pointer:' + @slot_info[root][0].to_s + ':'
+    seen = false
+    state.keys_in(prefix).each do |key|
+      parts = key.split(':')
+      next unless overlaps(off, width, parts[2].to_i, parts[3].to_i)
+      seen = true
+      state[key].each do |v|
+        b = base_origin(v)
+        next if b == 'external' || b == 'eh' || b.start_with?('ended:') || b.start_with?('expired:') || owned_loan(b)
+        a = address(v)
+        raise BorrowRefused, 'a pointer kept by a call has unknown provenance' unless a && !a[1].nil?
+        name, poff, own = a
+        n = own ? @loans[own][3] + @loans[own][4] - poff : @slot_info[name][1] - poff
+        next if n <= 0
+        known = []
+        state.each_in('pointer:' + @slot_info[name][0].to_s + ':') do |akey, values|
+          aparts = akey.split(':')
+          next unless overlaps(poff, n, aparts[2].to_i, aparts[3].to_i)
+          raise BorrowRefused, 'a pointer kept by a call may hold a local address' if values.any? { |e| e != 'external' }
+          known << [aparts[2].to_i, aparts[3].to_i]
+        end
+        # (every byte of the array is a pointer the state knows: the ranges, in any order, reach from its start to its end)
+        at = poff
+        more = true
+        while more
+          more = false
+          known.each do |o, w|
+            next unless o <= at && o + w > at
+            at = o + w
+            more = true
+          end
+        end
+        raise BorrowRefused, 'a pointer kept by a call has unknown provenance' unless at >= poff + n
+      end
+    end
+    raise BorrowRefused, 'a pointer kept by a call has unknown provenance' unless seen
+  end
+
   def scalar_abi_class(ty)
     return 's' if ty == 'float'
     return 'd' if ty == 'double'
@@ -8273,15 +8323,22 @@ class LocalLifetime
 
   MAX_ELEMENTS = 64
 
-  # The constructor that __cxa_vec_ctor(PLACE, N, SIZE, CTOR, DTOR) runs for each of N elements, where both are known, N is small and no
-  # destructor would run (the elements' ends are not followed); else nil.
-  def element_constructor(x)
-    return nil unless x.length == 8 && bh(x[7]) == 'null' && [x[4], x[5]].all? { |c| bh(c) == 'const' && c.length == 3 }
-    c = x[6]
+  # The function that an argument of the array helpers names: the symbol itself, or a register that is its address under a cast.
+  def element_function(c)
     d = c.is_a?(String) ? @register_defs[c] : nil
     c = d[0][3] if d && d.length == 1 && d[0].length == 4
     c = c[2] if bh(c) == 'bitcast' && c.length == 3
-    return nil unless c.is_a?(IRSym) && c.sig == '&'
+    c.is_a?(IRSym) && c.sig == '&' ? c : nil
+  end
+
+  # The constructor that __cxa_vec_ctor(PLACE, N, SIZE, CTOR, DTOR) runs for each of N elements, where both are known and N is small;
+  # else nil. The constructor does not throw, so the helper never runs DTOR (it destroys the elements made so far when a constructor
+  # throws, and nothing else): DTOR is null, or a function whose calls __cxa_vec_dtor makes at the array's end (element_destructor).
+  def element_constructor(x)
+    return nil unless x.length == 8 && [x[4], x[5]].all? { |c| bh(c) == 'const' && c.length == 3 }
+    return nil unless bh(x[7]) == 'null' || element_function(x[7])
+    c = element_function(x[6])
+    return nil unless c
     made = @call_effects.lookup(c.name)
     return nil unless made && !made[:throws] && made[:result] == 'void' && made[:args].length == 1 && %w[init write].include?(made[:args][0][0])
     n = const_int(x[4])
@@ -8293,6 +8350,29 @@ class LocalLifetime
     ctor = element_constructor(x)
     size = const_int(x[5])
     const_int(x[4]).times { |i| apply_call_effects(['call', 'void', ctor, ['offset', x[3], (i * size).to_s]], state) }
+    []
+  end
+
+  # The destructor that __cxa_vec_dtor(PLACE, N, SIZE, DTOR) runs for each of N elements, the last first (and __cxa_vec_cleanup, the
+  # same on an unwinding path), where both are known and N is small; else nil. The destructor has a summary of one argument, the
+  # element, and does not throw (the helper would destroy the remaining elements and throw again, or terminate): the call is that
+  # many calls of it, each checked as a destructor call the program wrote would be.
+  def element_destructor(x)
+    return nil unless x.length == 7 && [x[4], x[5]].all? { |c| bh(c) == 'const' && c.length == 3 }
+    c = element_function(x[6])
+    return nil unless c
+    made = @call_effects.lookup(c.name)
+    return nil unless made && !made[:throws] && made[:result] == 'void' && made[:args].length == 1 && %w[addr read write init].include?(made[:args][0][0])
+    n = const_int(x[4])
+    size = const_int(x[5])
+    n && n > 0 && n <= MAX_ELEMENTS && size == type_width(made[:args][0][1]) ? c : nil
+  end
+
+  def destroy_elements(x, state)
+    dtor = element_destructor(x)
+    size = const_int(x[5])
+    n = const_int(x[4])
+    n.times { |i| apply_call_effects(['call', 'void', dtor, ['offset', x[3], ((n - 1 - i) * size).to_s]], state) }
     []
   end
 
@@ -8316,6 +8396,7 @@ class LocalLifetime
     summary = @call_effects.lookup(x[2].name)
     unless summary
       return construct_elements(x, state) if x[2].name == '__cxa_vec_ctor' && element_constructor(x)
+      return destroy_elements(x, state) if %w[__cxa_vec_dtor __cxa_vec_cleanup].include?(x[2].name) && element_destructor(x)
       return apply_apart_call(x, state) if apart_call?(x, state)
       @no_contract = x[2].name
       raise BorrowRefused, 'calls require lifetime/effect contracts'
@@ -8599,6 +8680,10 @@ class LocalLifetime
         end
         raise BorrowRefused, 'a pointer kept by a call has unknown provenance' unless seen
       end
+    end
+    # A list of pointers whose elements the callee keeps copies of (SYSTEM_KEPTLIST): the same for each pointer of the list's array.
+    (SYSTEM_KEPTLIST[x[2].name] || []).each do |i|
+      resolved[i][2].each { |_p, root, off, width| check_kept_list(root, off, width, state) }
     end
     # A counted write into memory the checker does not track (external memory, the exception object, an owned buffer)
     # or into the caller's memory (an argument region) may copy what the call reads (memcpy's source) there. Untracked memory never holds a local's address (the escape
@@ -11904,6 +11989,7 @@ class BorrowCache
     out << ' ownpos ' << SYSTEM_OWNPOS[name].to_s if SYSTEM_OWNPOS.key?(name)
     out << ' literal ' << SYSTEM_LITERAL[name].join(',') if SYSTEM_LITERAL.key?(name)
     out << ' same ' << SYSTEM_SAME[name].join(',') if SYSTEM_SAME.key?(name)
+    out << ' keptlist ' << SYSTEM_KEPTLIST[name].join(',') if SYSTEM_KEPTLIST.key?(name)
     pure = PureReads.kind(name)
     out << ' pure ' << pure.to_s if pure
     if @takes
@@ -12919,6 +13005,11 @@ class SummaryInference
         pointee = unconst(ty[1])
         next slots << [p[1], pointee, nil, 'outside'] if @outside.include?(i)
         desc = memory_type(pointee)
+        # A struct without a record (a class that is only declared here, a pimpl's Impl or sqlite3; one of over 4096 bytes; one
+        # with a member the front end does not describe): nothing can be said of its bytes, so the one thing the argument can be
+        # is external memory, as it is to a body without a summary. An access through it is an (open) summary's, a caller
+        # passes external memory only, and a local's address stored there is refused, as for any external argument.
+        next slots << [p[1], pointee, nil, 'outside'] if desc.nil? && bh(pointee) == 'struct' && pointee.length == 2 && pointee[1].is_a?(IRStr)
         return no_type(pointee) unless desc
         # The fifth entry: a pointer to const (a const reference), which a member bound to it may not write through.
         slots << [p[1], pointee, desc, readonly.include?(p[1]) ? 'readonly' : nil, bh(ty[1]) == 'const']
@@ -14297,6 +14388,7 @@ def system_effects_instance(index, f, layouts = {})
     enters = false
     callables = []
     literals = []
+    keptlists = []
     lfunctor = nil
     args = params.each_with_index.map do |p, i|
       mode = t[:modes][i]
@@ -14332,6 +14424,8 @@ def system_effects_instance(index, f, layouts = {})
       # (uses ...) form names, so a stale or ended one is reported at the call.
       # `ilist`: a std::initializer_list passed by value, to a constructor that copies its elements into the vector that is the object: the
       # backing array is the caller's temporary, read and not kept; the element type is the vector's and must keep no local address.
+      # A pointer element is copied as a pushed pointer is kept (`keep`): each pointer of the array must be external or null at the
+      # call (SYSTEM_KEPTLIST, check_kept_list), so the vector holds no local address.
       # `rend`: the end of the range that the preceding `crange` argument begins.
       if mode == 'rend' && kind.nil? && bh(ty) == 'ptr'
         j = t[:modes][0, i].rindex('crange')
@@ -14342,7 +14436,8 @@ def system_effects_instance(index, f, layouts = {})
         arr = layouts[ty[1][1].to_s]
         elem = arr && arr.length == 2 && bh(unconst(arr[0])) == 'ptr' ? unconst(unconst(arr[0])[1]) : nil
         built = first_pointee && bh(first_pointee) == 'struct' ? system_effects_vector_element(layouts, first_pointee[1].to_s) : nil
-        break nil unless elem && built && same_system_type?(built, elem) && system_effects_copyable(layouts, elem)
+        break nil unless elem && built && same_system_type?(built, elem) && (bh(elem) == 'ptr' || system_effects_copyable(layouts, elem))
+        keptlists << i if bh(elem) == 'ptr'
         next ['byval', ty[1]]
       end
       if mode == 'byval' && kind && bh(ty) == 'byval' && bh(ty[1]) == 'struct' && ty[1][1].is_a?(IRStr) && ty[1][1].to_s.start_with?(kind)
@@ -14504,6 +14599,7 @@ def system_effects_instance(index, f, layouts = {})
     SYSTEM_ENTER[name] = true if enters
     SYSTEM_CALLABLE[name] = callables unless callables.empty?
     SYSTEM_LITERAL[name] = literals unless literals.empty?
+    SYSTEM_KEPTLIST[name] = keptlists unless keptlists.empty?
     SYSTEM_SAME[name] = [0, 1] if t[:prefix].include?('Bit_iterator_base') && params.length == 2
     SYSTEM_LFUNCTOR[name] = lfunctor if lfunctor
     tied = []
@@ -17011,6 +17107,7 @@ def main(argv)
   SYSTEM_CALLABLE.clear
   SYSTEM_LITERAL.clear
   SYSTEM_SAME.clear
+  SYSTEM_KEPTLIST.clear
   SYSTEM_LFUNCTOR.clear
   forms.each do |f|
     if bh(f) == 'borrow-held' && f.length == 3 && bh(f[1]) == 'struct' && f[1][1].is_a?(IRStr) && f[2].is_a?(String)
