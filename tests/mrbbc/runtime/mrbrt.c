@@ -56686,11 +56686,37 @@ static int is_set(const MV *v) {
   return 0;
 }
 
-static MHash *set_table(const MV *set) {
-  MV h = nil_value();
-  mrbbc_getiv(&h, set, "set");
-  if (tag_of(&h) != MRBBC_HASH) mrbbc_raise("TypeError", "uninitialized Set");
-  return hash_of(&h);
+static long set_iv_sym = -1;
+static MHash *set_table_slow(const MV *set) {
+  if (tag_of(set) == MRBBC_OBJ) {
+    MObj *o = obj_of(set);
+    long sym = set_iv_sym;
+    if (sym < 0) sym = set_iv_sym = intern_lookup("set");
+    if (sym >= 0) {
+      const MV *v = obj_ivar(o, sym);
+      if (v != NULL && tag_of(v) == MRBBC_HASH) return hash_of(v);
+    }
+  }
+  {
+    MV h = nil_value();
+    mrbbc_getiv(&h, set, "set");
+    if (tag_of(&h) != MRBBC_HASH) mrbbc_raise("TypeError", "uninitialized Set");
+    return hash_of(&h);
+  }
+}
+static inline MHash *set_table(const MV *set) {
+  const long sym = set_iv_sym;
+  if (sym >= 0 && tag_of(set) == MRBBC_OBJ) {
+    const MObj *o = obj_of(set);
+    const MV *v = NULL;
+    if (o->nslot > 0 && o->cls != NULL && o->cls->ivl_n > 0 && ivl_sym(o->cls, 0) == sym) {
+      v = &o->slot[0].val;
+    } else if (o->nslot == 0 && o->iv != NULL && o->iv->n > 0 && o->iv->e[0].sym == sym) {
+      v = &o->iv->e[0].val;
+    }
+    if (v != NULL && tag_of(v) == MRBBC_HASH) return hash_of(v);
+  }
+  return set_table_slow(set);
 }
 
 /* a new empty Set of the class cls (Set when NULL) */
@@ -56717,9 +56743,9 @@ static int set_member(const MV *set, const MV *v) { return hash_index(set_table(
 
 /* adds v (no check of the frozen state); 1 when it was not there */
 static int set_put(const MV *set, const MV *v) {
-  MV h, t = bool_value(1);
-  mrbbc_getiv(&h, set, "set");
-  if (hash_index(hash_of(&h), v) >= 0) return 0;
+  MHash *ht = set_table(set);
+  MV h = ptr_value(MRBBC_HASH, ht), t = bool_value(1);
+  if (hash_index(ht, v) >= 0) return 0;
   mrbbc_hash_set(&h, v, &t);
   return 1;
 }
@@ -56746,15 +56772,22 @@ static void set_clear(const MV *set) {
 static void set_elements(MV *dst, const MV *set) {
   MV r[2];
   MrbbcGCFrame frame;
-  long i;
+  MHash *h;
+  MAry *a;
+  long i, n;
   if (enumobj_value(set)) {
     enumobj_collect(dst, set);
     return;
   }
   mrbbc_gc_enter(&frame, r, 2);
   rc_fput(&r[0], *set);
-  rc_fput(&r[1], new_ary_value(set_table(&r[0])->len));
-  for (i = 0; i < set_table(&r[0])->len; i++) mrbbc_ary_push(&r[1], &set_table(&r[0])->keys[i]);
+  h = set_table(&r[0]);
+  n = h->len;
+  rc_fput(&r[1], new_ary_value(n));
+  if (n > 0) {
+    a = ary_of(&r[1]);
+    for (i = 0; i < n; i++) rc_push_item(&a->items[a->len++], h->keys[i]);
+  }
   rc_fput(dst, r[1]);
   mrbbc_gc_leave(&frame);
 }
