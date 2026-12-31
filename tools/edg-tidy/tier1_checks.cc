@@ -2351,6 +2351,7 @@ void check_wave2_token_rules(const SourceBuffer &buf,
   const bool do_hdr_def = is_header_path(buf.path) && filter.is_enabled("misc-definitions-in-headers");
   const bool do_hdr_global = is_cpp && is_header_path(buf.path) && filter.is_enabled("google-global-names-in-headers");
   const bool do_str_concat = is_cpp && by_token(filter, "performance-inefficient-string-concatenation");
+  const bool strict_concat = do_str_concat && option_bool("performance-inefficient-string-concatenation", "StrictMode", false);
   const bool do_const_cast = is_cpp && filter.is_enabled("cppcoreguidelines-pro-type-const-cast");
   const bool const_cast_strict = option_bool("cppcoreguidelines-pro-type-const-cast", "StrictMode", false);
   const std::vector<std::string> assert_macros =
@@ -2711,7 +2712,7 @@ void check_wave2_token_rules(const SourceBuffer &buf,
     }
 
     /* 27. performance-inefficient-string-concatenation: `s = s + ...` inside a loop */
-    if (do_str_concat && loop_depth > 0 && t.kind == EDG_TOK_IDENTIFIER && i + 4 < n &&
+    if (do_str_concat && (loop_depth > 0 || strict_concat) && t.kind == EDG_TOK_IDENTIFIER && i + 4 < n &&
         toks[i + 1].kind == EDG_TOK_ASSIGN && strings.count(t.text)) {
       /* The operands of the `+` chain on the right. */
       bool itself = false;
@@ -6649,7 +6650,12 @@ void check_declared_type_rules(const SourceBuffer &buf, const std::vector<Tok> &
                     is(k + 1, "insert") || is(k + 1, "clear") || is(k + 1, "resize")) &&
                    is(k, ".") && toks[k - 1].text == container;
         }
-        if (!grows) report(t, "modernize-loop-convert", "use range-based for loop instead");
+        /* MinConfidence safe: not one that asks the container again each time round. */
+        const bool asks_again = semi2 >= semi1 + 4 && is(semi2 - 2, "(") && is(semi2 - 1, ")") &&
+                                (is(semi2 - 3, "end") || is(semi2 - 3, "cend") || is(semi2 - 3, "size"));
+        if (!grows && !(asks_again && option_string("modernize-loop-convert", "MinConfidence", "reasonable") == "safe")) {
+          report(t, "modernize-loop-convert", "use range-based for loop instead");
+        }
       }
     }
   }

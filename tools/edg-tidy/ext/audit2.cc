@@ -1,4 +1,5 @@
 /* audit2: token checks rewritten after the per-check audit against clang-tidy; see ext.h. */
+#include <regex>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -1549,7 +1550,15 @@ bool audit2_post(const SourceBuffer &buf, size_t at, const char *, Diagnostic &d
     while (p != std::string::npos && p > 0 && text[p] == ':' && (text[p - 1] == ':' || text[p + 1] == ':')) {
       p = text.find_last_of(";{}:\n", p - 2);
     }
-    move_to(after_spaces(p == std::string::npos ? 0 : p + 1));
+    const size_t start = after_spaces(p == std::string::npos ? 0 : p + 1);
+    move_to(start);
+    /* IgnoreMacros: a `const` that only a macro writes is left alone. */
+    if (d.check == "readability-const-return-type" &&
+        option_bool("readability-const-return-type", "IgnoreMacros", true)) {
+      const size_t end = std::min(text.find_first_of(";{", start), text.size());
+      static const std::regex written("\\bconst\\b");
+      if (!std::regex_search(text.substr(start, end - start), written)) return false;
+    }
   } else if (d.check == "misc-throw-by-value-catch-by-reference" && text.compare(at, 5, "catch") == 0) {
     const size_t open = text.find('(', at);
     if (open != std::string::npos) {
