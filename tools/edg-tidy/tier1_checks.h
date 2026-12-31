@@ -14,6 +14,8 @@ namespace edgtidy {
 
 /* The C++ standard of `-std=`: some checks only apply from C++20 on. 0: none given. */
 inline int edg_tidy_cxx_year = 0;
+/* -std names a standard before C++17: static_assert takes a message. */
+inline bool edg_tidy_cxx_pre17 = false;
 /* Whether `-fopenmp` was given: without it an OpenMP pragma is ignored. */
 inline bool edg_tidy_openmp = false;
 /* Whether the semantic pass runs too. */

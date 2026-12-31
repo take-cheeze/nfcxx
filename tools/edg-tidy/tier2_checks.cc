@@ -581,7 +581,10 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
          d.check == "cppcoreguidelines-pro-type-static-cast-downcast" ||
          d.check == "performance-unnecessary-value-param" ||
          d.check == "bugprone-string-integer-assignment" ||
-         d.check == "modernize-use-structured-binding") && sd.entity_name) {
+         d.check == "modernize-use-structured-binding" ||
+         d.check == "modernize-use-integer-sign-comparison" ||
+         d.message.compare(0, 45, "constructor does not initialize these fields:") == 0 ||
+         d.message.compare(0, 26, "uninitialized record type:") == 0) && sd.entity_name) {
       d.hint = sd.entity_name;
     }
     if (d.check == "modernize-use-trailing-return-type") {
@@ -667,6 +670,23 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
             (q >= 6 && buf.text.compare(q - 6, 6, "return") == 0)) {
           d.col -= static_cast<uint32_t>(at - (p - 1));
         }
+      }
+    }
+    /* An out-of-line constructor is reported where `T::T` starts. */
+    if (d.message.compare(0, 45, "constructor does not initialize these fields:") == 0) {
+      size_t p = at;
+      while (p >= 2 && buf.text.compare(p - 2, 2, "::") == 0) {
+        p -= 2;
+        while (p > 0 && (isalnum((unsigned char)buf.text[p - 1]) || buf.text[p - 1] == '_')) --p;
+      }
+      /* `struct A::B` is the class's own head: its finding stays at `B`. */
+      size_t w = p;
+      while (w > 0 && isspace((unsigned char)buf.text[w - 1])) --w;
+      const bool head = (w >= 6 && buf.text.compare(w - 6, 6, "struct") == 0) ||
+                        (w >= 5 && buf.text.compare(w - 5, 5, "class") == 0);
+      if (!head) {
+        d.col -= static_cast<uint32_t>(at - p);
+        at = p;
       }
     }
     /* Reported at the variable's name: move to where its declaration starts. */
@@ -964,7 +984,8 @@ bool any_semantic_check(const CheckFilter &filter) {
          filter.is_enabled("modernize-min-max-use-initializer-list") || filter.is_enabled("modernize-loop-convert") ||
          filter.is_enabled("readability-avoid-return-with-void-value") ||
          filter.is_enabled("modernize-make-unique") || filter.is_enabled("modernize-make-shared") ||
-         filter.is_enabled("modernize-use-std-print") || filter.is_enabled("modernize-avoid-bind");
+         filter.is_enabled("modernize-use-std-print") || filter.is_enabled("modernize-use-std-format") ||
+         filter.is_enabled("modernize-avoid-bind") || filter.is_enabled("readability-redundant-nested-if");
 }
 
 bool run_tier2_checks(const SourceBuffer &buf,

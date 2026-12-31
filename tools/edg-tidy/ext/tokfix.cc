@@ -101,6 +101,8 @@ class Designated {
   std::unordered_map<std::string, std::vector<std::string>> classes_; /* -> the fields' types */
   std::unordered_set<size_t> done_;
   std::unordered_set<std::string> not_pod_;
+  /* the fields' names, each ending in `{` where only a list initializes it */
+  std::unordered_map<std::string, std::string> names_;
 
   bool is(size_t i, const char *s) const { return i < toks_.size() && toks_[i].text == s; }
 
@@ -114,6 +116,7 @@ class Designated {
     /* RestrictToPODTypes: a default member initializer, a standard class or
        such a member leaves the struct no POD. */
     bool pod = true;
+    std::string names;
     for (size_t k = i + 3; k < end;) {
       size_t semi = k;
       std::string type;
@@ -136,11 +139,34 @@ class Designated {
         if (type.empty() && toks_[semi].kind == EDG_TOK_IDENTIFIER && !is(semi, "const")) type = toks_[semi].text;
       }
       pod &= !not_pod_.count(type);
+      /* Each declarator's name: the last identifier before what ends it. */
+      std::string name;
+      bool array = false, done = false;
+      for (size_t j = k, depth = 0; j <= semi; ++j) {
+        if (depth == 0 && (j == semi || is(j, ","))) {
+          names += name + (array || classes_.count(type) ? "{," : ",");
+          name.clear();
+          array = done = false;
+          continue;
+        }
+        if (is(j, "<") || is(j, "[") || is(j, "{")) {
+          array |= is(j, "[");
+          done |= !is(j, "<");
+          ++depth;
+        } else if (is(j, ">") || is(j, "]") || is(j, "}")) {
+          --depth;
+        } else if (is(j, "=") || is(j, ":")) {
+          done = done || is(j, "=");
+        } else if (depth == 0 && !done && toks_[j].kind == EDG_TOK_IDENTIFIER) {
+          name = toks_[j].text;
+        }
+      }
       fields.insert(fields.end(), commas + 1, type);
       k = semi + 1;
     }
     if (!pod) not_pod_.insert(name);
     classes_[name] = std::move(fields);
+    names_[name] = std::move(names);
   }
 
   /* The class the list opening at `open` initializes, by what precedes it. */
@@ -218,6 +244,7 @@ class Designated {
         !(not_pod_.count(type) && option_bool("modernize-use-designated-initializers", "RestrictToPODTypes", false))) {
       pass_.report(toks_[open], "modernize-use-designated-initializers",
                    "use designated initializer list to initialize '" + type + "'");
+      pass_.out.back().hint = names_[type];
     }
     size_t field = 0;
     for (size_t k = open + 1; k < close && field < fields.size(); ++field) {

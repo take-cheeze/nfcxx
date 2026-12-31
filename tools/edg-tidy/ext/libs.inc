@@ -396,9 +396,21 @@ static void lib_string_find(an_expr_node_ptr expr) {
   if (!c || c.object == NULL || c.args == NULL) return;
   const char *fname = tidy_name(&c.routine->source_corresp);
   if (fname == NULL || (strcmp(fname, "find") != 0 && strcmp(fname, "rfind") != 0)) return;
-  a_type_ptr owner = c.routine->source_corresp.is_class_member ? parent_class_of(c.routine) : NULL;
-  const char *cls = owner != NULL ? tidy_name(&owner->source_corresp) : NULL;
-  if (cls == NULL || (strncmp(cls, "basic_string", 12) != 0 && strcmp(cls, "string_view") != 0)) return;
+  /* The type of the object, written before a `.`: `p->find` and an inherited
+     or implicit `this->find` are not matched. */
+  if (c.node->variant.operation.kind != eok_dot_member_call) return;
+  an_expr_node_ptr object = lib_strip(c.object);
+  if (object == NULL) return;
+  std::string cls = lib_type_name(object->type);
+  cls = "::" + cls.substr(0, cls.find('<'));
+  const a_boolean starts = bp::tidy_has_name(tidy_option_items("abseil-string-find-startswith", "StringLikeClasses",
+                                                           "::std::basic_string;::std::basic_string_view"),
+                                         cls);
+  const a_boolean contains = bp::tidy_has_name(
+      tidy_option_items("abseil-string-find-str-contains", "StringLikeClasses",
+                        "::std::basic_string;::std::basic_string_view;::absl::string_view"),
+      cls);
+  if (!starts && !contains) return;
   an_expr_node_ptr value = lib_strip(other);
   if (value == NULL) return;
   const a_boolean reverse = fname[0] == 'r';
@@ -409,15 +421,15 @@ static void lib_string_find(an_expr_node_ptr expr) {
   const std::string spec = lib_at(value->expr_range.start) + ";" +
                            (pos_const ? lib_at(pos_value->expr_range.start) : std::string("0:0"));
   const std::string cmp = op == eok_eq ? "==" : "!=";
-  /* The npos of the class searched, not of another one. */
+  /* A class's npos, of the class searched or another. */
   a_boolean npos = FALSE;
   if (value->kind == enk_variable && value->variant.variable.ptr != NULL) {
     a_variable_ptr v = value->variant.variable.ptr;
     const char *vn = tidy_name(&v->source_corresp);
-    npos = vn != NULL && strcmp(vn, "npos") == 0 && v->source_corresp.is_class_member &&
-           parent_class_of(v) == owner;
+    npos = vn != NULL && strcmp(vn, "npos") == 0 && v->source_corresp.is_class_member;
   }
-  if (reverse ? pos_const : (pos_default || pos_const)) {
+  /* C++20 has starts_with of its own: the check is off there. */
+  if (starts && std_version < 202002 && (reverse ? pos_const : (pos_default || pos_const))) {
     if (value->kind == enk_constant) {
       lib_report(expr->expr_range.start, "abseil-string-find-startswith",
                  std::string("use ") + (op == eok_eq ? "" : "!") + "absl::StartsWith instead of " + fname +
@@ -431,8 +443,12 @@ static void lib_string_find(an_expr_node_ptr expr) {
   a_param_type_ptr first = ft->kind == tk_routine && ft->variant.routine.extra_info != NULL
                                ? ft->variant.routine.extra_info->param_type_list : NULL;
   a_type_ptr needle = first != NULL ? skip_typerefs(first->type) : NULL;
-  if (!reverse && (pos_default || pos_const) && (npos || value->kind == enk_constant) && needle != NULL &&
-      (needle->kind == tk_integer ||
+  /* find(s, pos, n) is not matched, nor a lone wide character. */
+  const a_boolean counted = pos != NULL && pos->next != NULL && !pos->next->generated_default_arg;
+  if (contains && !reverse && !counted && (pos_default || pos_const) && (npos || value->kind == enk_constant) &&
+      needle != NULL &&
+      ((needle->kind == tk_integer && !needle->variant.integer.wchar_t_type && !needle->variant.integer.char8_t_type &&
+        !needle->variant.integer.char16_t_type && !needle->variant.integer.char32_t_type) ||
        (needle->kind == tk_pointer && !needle->variant.pointer.is_reference &&
         !needle->variant.pointer.is_rvalue_reference))) {
     lib_report(expr->expr_range.start, "abseil-string-find-str-contains",
@@ -897,7 +913,20 @@ static void lib_outside(a_source_correspondence *sc) {
         (sc->decl_position.seq != b->position.seq || sc->decl_position.column > b->position.column) &&
         (sc->decl_position.seq != b->end_position.seq || sc->decl_position.column < b->end_position.column)) return;
   }
-  lib_report(sc->decl_position, "llvmlibc-implementation-in-namespace",
+  /* An unnamed `struct` or `union` is where its keyword is, not its `{`. */
+  a_source_position pos = sc->decl_position;
+  if (line > 0 && (size_t)line <= g_line_starts.size()) {
+    const size_t at = g_line_starts[line - 1] + g_columns.byte_col((uint32_t)line, (uint32_t)pos.column) - 1;
+    if (at < g_text.size() && g_text[at] == '{') {
+      size_t end = g_text.find_last_not_of(" \t", at == 0 ? 0 : at - 1), from = end;
+      while (from != std::string::npos && from > 0 && isalpha((unsigned char)g_text[from - 1])) --from;
+      const std::string word = from == std::string::npos ? std::string() : g_text.substr(from, end - from + 1);
+      if (from >= g_line_starts[line - 1] && (word == "struct" || word == "union" || word == "class")) {
+        pos.column -= (a_column_number)(at - from);
+      }
+    }
+  }
+  lib_report(pos, "llvmlibc-implementation-in-namespace",
              "declaration must be enclosed within the 'LIBC_NAMESPACE_DECL' namespace", "outside");
 }
 
@@ -1570,6 +1599,26 @@ static void lib_local_statics(a_scope_ptr scope) {
   }
 }
 
+/* A default member initializer calls its constructor whether or not one is
+   ever run; `s = ""` is reported at the `""`, the braced forms where they start. */
+static void lib_field_initializers(a_type_ptr t) {
+  t = t != NULL ? skip_typerefs(t) : NULL;
+  if (t == NULL || !tidy_is_class(t)) return;
+  for (a_field_ptr f = t->variant.class_struct_union.field_list; f != NULL; f = f->next) {
+    a_dynamic_init_ptr d = f->has_initializer ? f->initializer : NULL;
+    if (d == NULL || d->kind != dik_constructor || !lib_has_default(d->variant.constructor.args)) continue;
+    a_source_position pos = f->initializer_range.start;
+    a_line_number line = 0;
+    if (pos.seq == 0 || !tidy_in_primary(&pos, &line) || line <= 0 || (size_t)line > g_line_starts.size()) continue;
+    size_t at = g_line_starts[line - 1] + g_columns.byte_col((uint32_t)line, (uint32_t)pos.column) - 1;
+    if (at < g_text.size() && g_text[at] == '=') {
+      size_t next = g_text.find_first_not_of(" \t", at + 1);
+      if (next != std::string::npos && g_text[next] != '{') pos.column += (a_column_number)(next - at);
+    }
+    lib_default_ctor(d, pos);
+  }
+}
+
 static RegisterSem lib_reg([] {
   SemExtension e;
   e.expr = [](an_expr_node_ptr x) {
@@ -1588,6 +1637,7 @@ static RegisterSem lib_reg([] {
     lib_field_callees(t);
     lib_class_instantiations(t);
     lib_type(t);
+    lib_field_initializers(t);
   };
   e.scope = lib_scope;
   e.ctor = lib_default_element;
