@@ -4,7 +4,7 @@ require_relative "warp"
 
 module UopGen
   module Vision
-    module Colour
+    module Colorspace
       T = Text
       F = FFmpeg
 
@@ -108,9 +108,9 @@ module UopGen
         [luma, *times.("to_yuv", rgb, 21, 0, 255, 128).drop(1)]
       end
 
-      Nodes.written("colorspace_yuv", %w[matrix zero]) { |g, planes, a| Colour.colorspace_yuv(g, planes, a) }
-      Nodes.written("colorspace", %w[to_rgb linear mix back to_yuv zero sub]) { |g, planes, a| Colour.colorspace(g, planes, a) }
-      Nodes.written("chromakey", %w[color key sub size]) { |g, planes, a| Colour.chromakey(g, planes, a) }
+      Nodes.written("colorspace_yuv", %w[matrix zero]) { |g, planes, a| Colorspace.colorspace_yuv(g, planes, a) }
+      Nodes.written("colorspace", %w[to_rgb linear mix back to_yuv zero sub]) { |g, planes, a| Colorspace.colorspace(g, planes, a) }
+      Nodes.written("chromakey", %w[color key sub size]) { |g, planes, a| Colorspace.chromakey(g, planes, a) }
 
       # --- chromakey
 
@@ -290,10 +290,10 @@ module UopGen
     end
 
     module FFmpeg
-      filter("chromakey", YUVA, %w[color similarity blend yuv], &one { |f, o| Colour.key_filter(f, o) })
+      filter("chromakey", YUVA, %w[color similarity blend yuv], &one { |f, o| Colorspace.key_filter(f, o) })
       filter("colorspace", %w[yuv420p yuv422p yuv444p],
              %w[all space range primaries trc format fast dither wpadapt iall ispace irange iprimaries itrc],
-             &one { |f, o| Colour.colorspace_filter(f, o) })
+             &one { |f, o| Colorspace.colorspace_filter(f, o) })
     end
   end
 end
