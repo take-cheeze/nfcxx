@@ -45,7 +45,8 @@ namespace {
 
 struct Vectorizer {
   Fn &f;
-  const Options &opt;
+  Options opt;         // (a copy: -Yd tries a loop with AVX2 and then without)
+  bool gate = false;   // -Yd: the loop being made has vectors of 32 bytes, behind a test of __pathb_avx2
   explicit Vectorizer(Fn &fn, const Options &o) : f(fn), opt(o) {}
 
   enum Kind : uint8_t { Out, Lin, Lane, Mask, Red };   // outside of the loop; steps by coef; an element; a comparison's; a reduction
@@ -1950,10 +1951,29 @@ struct Vectorizer {
   bool loop(int32_t H) {
     const size_t ntmp = f.tmp.size();
     why = nullptr;
-    const bool ok = find(H);
+    bool ok;
+    if (opt.dispatch) {
+      // with AVX2, when that gives vectors of 32 bytes (make puts the test before them); else as without
+      opt.avx = gate = true;
+      ok = find(H);
+      if (!ok) {
+        f.tmp.resize(ntmp);
+        why = nullptr, whyloc = 0;
+        opt.avx = gate = false;
+        ok = find(H);
+      }
+    } else
+      ok = find(H);
     if (opt.report) report(H, ok);
     if (ok) {
       make(H);
+      if (gate) {
+        const size_t made = f.tmp.size();
+        opt.avx = gate = false;
+        why = nullptr, whyloc = 0;
+        if (find(H)) make(H);
+        else f.tmp.resize(made);
+      }
       return true;
     }
     f.tmp.resize(ntmp);   // (those of the attempt)
@@ -2110,6 +2130,7 @@ struct Vectorizer {
       if (opt.rvv && narrow != 4 ? narrow != z : !narrows(narrow)) continue;
       for (int bytes : {64, 32, 16}) {
         if (bytes >= 32 && (!opt.avx || opt.rvv)) continue;
+        if (bytes < 32 && gate) continue;
         nb = narrow;
         for (size_t q = 0; q < acc.size(); q++) acc[q].g = was[q];
         if (plan(bytes)) return true;
@@ -2207,6 +2228,13 @@ struct Vectorizer {
         const Ref y = f.addcon(Con{g.sym, false, false, 0});
         both(test(CcAE, L, op(Add, L, op(Sub, L, y, x), f.number(g.size - 1)), op(Add, L, length(a, 0), f.number(g.size - 1))));
       }
+    if (gate) {
+      Ins i;
+      i.op = Load;
+      i.size = 4;
+      i.a = f.addcon(Con{opt.avxsym, opt.pic, false, 0});
+      both(test(CcNE, W, put(i, W), f.number(0)));
+    }
     to(C, ok, Q, H);
     // Q and V
     f.blk[Q].jt = Jjmp;
@@ -2338,12 +2366,38 @@ struct Vectorizer {
         if (d.phi == p.to) end = d.end;
       for (Redn &d : red)
         if (d.phi == p.to) end = d.end;
+      if (gate) {   // (below)
+        const Ref e = f.newtmp(p.cls);
+        Phi j{e, p.cls, {N, C, R}, {init, init, end}};
+        if (C0 != C) j.blk.push_back(C0), j.arg.push_back(init);
+        joins.push_back(j);
+        p.arg[q] = e;
+        continue;
+      }
       p.blk[q] = N;
       p.blk.push_back(C), p.arg.push_back(init);
       if (C0 != C) p.blk.push_back(C0), p.arg.push_back(init);
       p.blk.push_back(R), p.arg.push_back(end);
     }
+    if (gate) {
+      // -Yd: all that comes to H from here passes one block, E, which is H's one way in again: loop() looks at H once more
+      // for the vectors of 16 bytes, which run where __pathb_avx2 is 0 and take what the wide ones leave
+      const int32_t E = newblk();
+      f.blk[E].phi = joins;
+      joins.clear();
+      f.blk[E].jt = Jjmp, f.blk[E].s1 = H, f.blk[E].s2 = -1;
+      for (int32_t b : {N, C0, C, R}) {
+        if (f.blk[b].s1 == H) f.blk[b].s1 = E;
+        if (f.blk[b].s2 == H) f.blk[b].s2 = E;
+      }
+      for (Phi &p : f.blk[H].phi) p.blk[p.blk[0] == T ? 1 : 0] = E;
+      for (int32_t &p : f.blk[H].pred)
+        if (p == P) p = E;
+      f.blk[E].pred = {N, C, R};
+      if (C0 != C) f.blk[E].pred.push_back(C0);
+    }
   }
+  std::vector<Phi> joins;
 };
 
 }  // namespace

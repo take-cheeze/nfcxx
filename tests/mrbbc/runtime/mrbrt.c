@@ -39371,6 +39371,24 @@ void mrbbc_host_const_send_kw(MV *dst, MV *argv, long argc, const MV *kw_key, co
 }
 
 static void marshal_send(MV *dst, const MV *args, long argc, const char *name);
+/* What the loops of 32-byte vectors test before they are entered (pathb-cg -Yd, which scripts/mrbbc-codegen passes): not 0
+ * where the processor has AVX2 and the system keeps the registers' high halves. MRBBC_NO_AVX2 in the environment leaves
+ * it 0, for a run of the other loops. A build without this (another compiler, another processor) has 0: the scalar
+ * loops. */
+int __pathb_avx2;
+#if defined(__GNUC__) && defined(__x86_64__) && !defined(__TINYC__) && !defined(__EDG__)
+#include <cpuid.h>
+__attribute__((constructor)) static void pathb_avx2_first(void) {
+  unsigned a, b, c, d, lo, hi;
+  if (getenv("MRBBC_NO_AVX2") != NULL) return;
+  if (!__get_cpuid(1, &a, &b, &c, &d) || !(c >> 27 & 1) || !(c >> 28 & 1)) return; /* OSXSAVE, AVX */
+  __asm__(".byte 0x0f, 0x01, 0xd0" : "=a"(lo), "=d"(hi) : "c"(0)); /* xgetbv */
+  (void)hi;
+  if ((lo & 6) != 6) return; /* the system saves xmm and ymm */
+  if (__get_cpuid_count(7, 0, &a, &b, &c, &d) && (b >> 5 & 1)) __pathb_avx2 = 1;
+}
+#endif
+
 /* Digest::SHA256.hexdigest(string) and .digest(string) (CRuby's digest library): FIPS 180-4, no host needed. With the
  * processor's SHA instructions where the compiler and the processor have them, which is several times as fast. */
 static const uint32_t sha256_k[64] = {

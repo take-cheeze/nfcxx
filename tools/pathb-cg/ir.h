@@ -257,6 +257,9 @@ struct Options {
   bool abs = false;              // -A: the address of a symbol is an immediate (gcc's kernel model)
   bool vec = false, assoc = false;   // -V, -F: vectorize loops, also sums of floats
   bool avx = false;              // -Y: with vectors of 32 bytes (AVX2)
+  bool dispatch = false;         // -Yd: x86-64 ELF: a loop that has vectors of 32 bytes tests __pathb_avx2 (an int that a runtime sets
+                                 // where the processor and the system have AVX2) and is the scalar loop without; the others are as with -V
+  int32_t avxsym = -1;           // that symbol (Module::syms), which optimize sets for the vectorizer
   bool avx512 = false;           // -Yq: and products and signed shifts of l lanes (AVX-512 DQ and VL: vpmullq, vpsraq)
   bool zmm = false;              // -Yz: loops with 64-bit lanes have vectors of 64 bytes for them (AVX-512, -mprefer-vector-width=512)
   bool rvv = false;              // -Y on riscv64: the V extension, 16 bytes of its registers

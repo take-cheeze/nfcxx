@@ -3711,14 +3711,16 @@ is off). It is also off where an Array is not indexed in place (a value wider or
 **What the code generator makes of it.** The two loops are counted loops with one test and no call, which `pathb-cg`
 keeps in registers. With `-V` they are vectors of two words (SSE2), with `-V -Y` of four (AVX2); a product, or the
 shift of its factor, needs `-Y`. Where the stores may overlap the loads (the same Array on both sides), the vectorizer's
-own test leaves that chunk to the scalar loop. `scripts/mrbbc-codegen` passes `-V` unless `MRBBC_CODEGEN_FLAGS` says
-otherwise (empty: none; `-V -Y`: AVX2, for a program that only runs on such a machine).
+own test leaves that chunk to the scalar loop. `scripts/mrbbc-codegen` passes `-V -Yd` unless `MRBBC_CODEGEN_FLAGS` says
+otherwise (empty: none; `-V`: SSE2 alone; `-V -Y`: AVX2 without a test): a loop that gains from vectors of 32 bytes has
+them behind a test of what the runtime found the processor to have (`__pathb_avx2`, `docs/notes/pathb-cg.md`), and the
+vectors of 16 bytes behind those. `MRBBC_NO_AVX2=1` in a program's environment runs it without.
 
 4,096 items, 50,000 times `c[i] = a[i] + b[i]` and then `s += c[i]`, one core, seconds:
 
-| the loop's own code | the chunks | with `-V` | with `-V -Y` |
-| --- | --- | --- | --- |
-| 2.30 | 0.44 | 0.23 | 0.15 |
+| the loop's own code | the chunks | with `-V` | with `-V -Y` | `-V -Yd` (the default) | the same, `MRBBC_NO_AVX2` |
+| --- | --- | --- | --- | --- | --- |
+| 2.30 | 0.44 | 0.23 | 0.15 | 0.14 | 0.25 |
 
 `vec_loops.rb` and `vec_loops_ops.rb` run such loops against Arrays that break what the chunks assume at the first, a
 middle and the last item, and at a chunk's edge (a Float, `nil`, a Bignum, a sum or a product that leaves the small range
@@ -3747,9 +3749,9 @@ which the vectorizer does not do.
 
 4,096 bytes, 50,000 times `d.setbyte(i, s.getbyte(i) + k)` and then `t += d.getbyte(i)`, seconds:
 
-| the loop's own code | the chunks | with `-V` | with `-V -Y` |
-| --- | --- | --- | --- |
-| 3.29 | 0.20 | 0.034 | 0.022 |
+| the loop's own code | the chunks | with `-V` | with `-V -Y` | `-V -Yd` (the default) | the same, `MRBBC_NO_AVX2` |
+| --- | --- | --- | --- | --- | --- |
+| 3.29 | 0.20 | 0.034 | 0.022 | 0.021 | 0.034 |
 
 `vec_loops_bytes.rb` is the test: frozen Strings, a literal, a subclass with its own `getbyte`, counts past the end,
 the same String on both sides, values that are no small integers at the chunks' edges, an Array or `nil` in the

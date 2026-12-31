@@ -5253,7 +5253,9 @@ void optimize(Module &m, Fn &f) {
     loops = has_loops(f);
   }
   bool vec = false;
-  if (loops && profitable(opt, {16, 120, 1}) && vectorize(f, opt)) {
+  Options vopt = opt;
+  if (opt.dispatch) vopt.avxsym = m.sym("__pathb_avx2");   // (this module's: a thread of the compiler has its own)
+  if (loops && profitable(opt, {16, 120, 1}) && vectorize(f, vopt)) {
     repair(f);
     place(f);
     vec = true;

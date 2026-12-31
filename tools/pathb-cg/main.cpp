@@ -76,6 +76,7 @@ void usage(FILE *f) {
         "  -U           no unwind tables, but for functions with exception tables\n"
         "  -V           vectorize loops; -F: also sums of floats\n"
         "  -Y           with -V: vectors of 32 bytes (AVX2)\n"
+        "  -Yd          with -V: those only where __pathb_avx2 is not 0 when the loop is entered (x86-64 ELF)\n"
         "  -Yz          with -V: and of 64 bytes for 64-bit lanes (AVX-512 DQ and VL)\n"
         "  -R           with -V: say which loops are vectorized, and why the others are not\n"
         "  -M           fmin, fmax and sqrt are the C library's; -Me: and nothing reads errno\n"
@@ -294,6 +295,7 @@ int main(int argc, char **argv) {
     else if (a == "-p") m.opt.pic = true;
     else if (a == "-V") m.opt.vec = true;
     else if (a == "-Y") m.opt.avx = true;
+    else if (a == "-Yd") m.opt.dispatch = true;
     else if (a == "-Yq") m.opt.avx = m.opt.avx512 = true;
     else if (a == "-Yz") m.opt.avx = m.opt.avx512 = m.opt.zmm = true;
     else if (a == "-F") m.opt.assoc = true;
@@ -314,6 +316,8 @@ int main(int argc, char **argv) {
   if (code16 && !m.opt.ia32) return fputs("pathb-cg: -m16 needs an i386 target\n", stderr), 1;
   if (emit_obj && (m.opt.csky || m.opt.mips))
     return fprintf(stderr, "pathb-cg: --obj is not supported for target '%s'\n", tname.c_str()), 1;
+  // (-Y says that every processor has them: nothing is left to test)
+  m.opt.dispatch = m.opt.dispatch && m.opt.vec && !m.opt.avx && m.opt.arch == X64 && !m.opt.ia32 && !m.opt.apple && !m.opt.win;
   m.opt.avx = m.opt.avx && (m.opt.arch == X64 || (m.opt.arch == R64 && !m.opt.rv32));
   m.opt.avx512 = m.opt.avx && m.opt.avx512 && m.opt.arch == X64;
   m.opt.zmm = m.opt.zmm && m.opt.avx512;
@@ -488,6 +492,9 @@ int main(int argc, char **argv) {
   if (vectors) out = ".option arch, +v\n";
   for (size_t k = 0; k < src.files.size(); k++) out += ".file " + std::to_string(k + 1) + " " + src.files[k] + "\n";
   for (const std::string &r : refs) emit_ref(r, code, m.opt);
+  // -Yd: a definition of its own, 0, for a program without a runtime that has one (the runtime's is strong)
+  if (m.opt.dispatch)
+    code += "\t.weak __pathb_avx2\n\t.bss\n\t.p2align 2\n\t.type __pathb_avx2, @object\n\t.size __pathb_avx2, 4\n__pathb_avx2:\n\t.zero 4\n\t.text\n";
   out += data;
   out += code;
   if (!m.opt.apple && !m.opt.win) out += ".section .note.GNU-stack,\"\",@progbits\n";

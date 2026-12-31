@@ -524,6 +524,18 @@ as without `-Y`. The value numbering takes no `Y` from another loop for that rea
 read memory at any address, so loads become operands. The frame stays aligned on 16 bytes. A loop of a known length under one 32-byte vector, or with accesses less than that
 apart, gets 16-byte ones. One that turns out to have fewer iterations than a vector has lanes runs in the scalar code: there is no 16-byte loop between. There is no other effect: no fused multiply-add, no AVX outside of loops.
 
+**AVX2 where the processor has it (`-V -Yd`).** `-Y` says that every processor the code runs on has AVX2. `-Yd` leaves that
+to the run: `vec.cpp` looks at each loop twice (`Vectorizer::loop`). First with AVX2 and vectors of 32 bytes only; when that gives a
+loop, its entry test also reads `__pathb_avx2`, an `int` that is not 0 where the processor has AVX2 and the system saves the registers' high
+halves. Then again, without AVX2, at the scalar loop that is left: the vectors of 16 bytes come behind the wide ones, run where the
+flag is 0, and take the vectors of 16 bytes that the wide loop left (`make` gives the scalar loop one way in again for that, the
+block `E`, with the phis of all that comes from the wide loop). A loop that has no vectors of 32 bytes is as with `-V`. Everything
+of AVX is in the wide loop's own blocks, behind the test; `fpmath.cpp`'s instructions of `-Y` (`roundsd`) are not used.
+The object defines `__pathb_avx2` itself, weak and 0, so a program without a runtime links and runs the vectors of 16 bytes; mrbbc's
+runtime has the strong one, set before `main` from `cpuid` and `xgetbv` (`mrbrt.c`; `MRBBC_NO_AVX2` in the environment leaves it 0).
+x86-64 ELF only: elsewhere `-Yd` is nothing, and with `-Y` too. `scripts/mrbbc-codegen` passes `-V -Yd`. `tests/pathb-cg/run.sh`
+runs random loops with the flag 1 and 0.
+
 On riscv64 `-V -Y` (`--vectorize --avx2`) is the V extension, RVV 1.0; `-V` alone does nothing there. The vectorizers are the same, with vectors of 16 bytes
 whatever the length of a register is (each `vsetivli` names the lanes), and what RVV has in place of SSE2's sequences: conversions between all
 sizes, products of ints, comparisons of longs, the least and greatest, loads and stores under a condition, and `vlse`/`vsse` for each second

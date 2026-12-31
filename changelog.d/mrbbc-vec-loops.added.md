@@ -7,5 +7,5 @@
   (`getbyte`, `setbyte`, `bytesize`), computed in 32 bits without tags or tests where the values are bytes and constants:
   `d.setbyte(i, s.getbyte(i) + k)` has 16 bytes a vector and is 100 times faster with `-V` (16 times without).
   `MRBBC_VEC_STATS=1` says which loops are taken.
-- mrbbc: `scripts/mrbbc-codegen` passes `-V` to the code generator (the vectorizer, SSE2), unless `MRBBC_CODEGEN_FLAGS` is
-  set: to nothing for none, to `-V -Y` for AVX2.
+- mrbbc: `scripts/mrbbc-codegen` passes `-V -Yd` to the code generator (the vectorizer, with AVX2 where the processor has
+  it), unless `MRBBC_CODEGEN_FLAGS` is set: to nothing for none, to `-V` for SSE2 alone, to `-V -Y` for AVX2 without a test.
