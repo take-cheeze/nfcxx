@@ -266,7 +266,7 @@ theorem spread_sound (s s' lo hi : Dyad) : ∀ (ws : List (Dyad × Dyad)) (xs : 
     | nil => simp at hn
     | cons x xs =>
       obtain ⟨w1, w2⟩ := w
-      have hx := hb x (List.mem_cons_self _ _)
+      have hx := hb x (List.mem_cons_self)
       have hb' : ∀ x ∈ xs, val lo ≤ x ∧ x ≤ val hi := fun z hz => hb z (List.mem_cons_of_mem _ hz)
       have hn' : xs.length = ws.length := by simpa using hn
       simp only [spread, gaps]

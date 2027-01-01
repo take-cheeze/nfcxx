@@ -17,7 +17,7 @@ struct Error {
   explicit Error(std::string w, const char *a = nullptr) : why(std::move(w)), at(a) {}
 };
 
-enum Cls : uint8_t { W, L, S, D, X, Y, None };   // X: 16 bytes in an SSE register (block copies, vectors); Y: 32 of them (Options::avx)
+enum Cls : uint8_t { W, L, S, D, X, Y, Z, None };   // X: 16 bytes in an SSE register (block copies, vectors); Y: 32 of them (Options::avx); Z: 64 (zmm)
 inline bool isfp(uint8_t c) { return c >= S; }
 
 // The operands of an instruction: 0 none, > 0 a temporary, < 0 the constant ~r of the function.
@@ -51,10 +51,11 @@ enum Op : uint8_t {
   Fpw,                   // csky: cc: a FpOp on the bits of floats, which are words here (soften)
   Rol,                   // x86-64: rotate left by constant
   Fsqrt, Fmin, Fmax,     // x86-64: of S or D; min, max: a < b ? a : b, a > b ? a : b (b where one is a NaN)
+  Fround,                // x86-64, SSE4.1: a rounded to an integral value; cc: the mode (4 the current one, 9 down, 10 up, 11 to zero)
 };
-// The operations on vectors (classes X and Y).
+// The operations on vectors (classes X, Y and Z).
 enum VOp : uint8_t {
-  VAdd, VSub, VMul, VDiv, VAnd, VAndn, VOr, VXor, VShl, VShr, VSar, VEq, VGt,   // VMul of w: the products of the lanes 0 and 2, as l
+  VAdd, VSub, VMul, VDiv, VAnd, VAndn, VOr, VXor, VShl, VShr, VSar, VEq, VGt,   // VMul of w: the products of the lanes 0 and 2, as l (aux 1: with a sign, AVX)
   VUnpk,                 // the first lanes of a and b in turn (aux: their bytes; + 16: the last ones; a Y: of each half)
   VBcast, VShuf, VLow,   // of a scalar; of a; the lane 0 as a scalar
   VConst,                // a and b: its halves, or those of both halves of a Y
@@ -74,6 +75,10 @@ enum VOp : uint8_t {
   VNarrow,               // the lanes of a with half the bytes, which acls is
   VTurn,                 // the lanes of a the other way round
   VSlide,                // the lanes of a from the one of number aux on
+  VRound,                // as Fround (aux: the mode)
+  VShufb,                // AVX: the bytes of a at the places that b says, 0 where the top bit of b's is set (pshufb, on an X; or on each half of a Y)
+  VGather,               // AVX2: the 4 bytes at b + 4 * each lane of a (a lane of w with a sign; b: an address)
+  VBits,                 // x86-64: the top bits of the 16 bytes of a, as a w (pmovmskb)
 };
 enum : uint8_t { LaneB = None + 1, LaneH };   // lanes of one or two bytes (Ins::acls of a Vec)
 
@@ -89,7 +94,7 @@ struct Ins {
   uint8_t cc = 0;        // Cmp
   uint8_t acls = W;      // the class of the arguments, where it is not cls
   uint8_t size = 0;      // bytes of a load, store or extension; Alloc: the alignment
-  bool sign = false;     // Blit: as Arg::parts
+  bool sign = false;     // Blit: as Arg::parts; Store: a marker (the IL's `dead`): nothing reads the memory before its next store, and Opt::delay drops this one
   Ref to = 0, a = 0, b = 0;
   int32_t aux = 0;       // Call: Fn::calls, Blit: the size
   int32_t loc = 0;       // the source line (Fn::locs), or 0
@@ -210,6 +215,8 @@ struct Fn {
   int file = 0;                  // the number of its source file
   bool leaf = true;
   std::vector<Ref> again;        // temporaries with more than one definition (until make_ssa)
+  std::vector<Ref> own;          // allocs whose memory is read and written, between two calls, only through addresses made from them here (the IL's `own`)
+  std::unordered_map<int32_t, int64_t> symsize;   // of the symbols that have one (Module::symsize)
 
   bool isnum(Ref r) const { return r < 0 && con[~r].sym < 0; }
   int64_t num(Ref r) const { return con[~r].v; }
@@ -250,11 +257,20 @@ struct Options {
   bool abs = false;              // -A: the address of a symbol is an immediate (gcc's kernel model)
   bool vec = false, assoc = false;   // -V, -F: vectorize loops, also sums of floats
   bool avx = false;              // -Y: with vectors of 32 bytes (AVX2)
+  bool dispatch = false;         // -Yd: x86-64 ELF: a loop that has vectors of 32 bytes tests __pathb_avx2 (an int that a runtime sets
+                                 // where the processor and the system have AVX2) and is the scalar loop without; the others are as with -V
+  int32_t avxsym = -1;           // that symbol (Module::syms), which optimize sets for the vectorizer
+  bool avx512 = false;           // -Yq: and products and signed shifts of l lanes (AVX-512 DQ and VL: vpmullq, vpsraq)
+  bool zmm = false;              // -Yz: loops with 64-bit lanes have vectors of 64 bytes for them (AVX-512, -mprefer-vector-width=512)
+  bool zmmbw = false;            // -Yw: and loops of smaller lanes have all their vectors of 64 bytes (AVX-512 BW too)
   bool rvv = false;              // -Y on riscv64: the V extension, 16 bytes of its registers
+  bool neon = false;             // -V on arm64: Advanced SIMD, which every processor has; the vectorizer's operations are RVV's
   bool report = false;           // -R: say which loops are vectorized, and why the others are not
   bool math = false;             // -M: fmin, fmax and sqrt are the C library's functions
   bool noerrno = false;          // -Me: and nothing reads the errno that sqrt sets
   bool optsize = false;          // -z: optimize for code size
+  bool fnsec = false;            // -f: each function in a section of its own (ELF), for the linker's --gc-sections and --icf
+  bool nocet = false;            // -B: no endbr64 at the start of a function
   uint8_t arch = 0;              // Arch
   bool apple = false;            // arm64_apple and amd64_apple: Mach-O; on arm64, Apple's calling convention
   bool plain = false;            // (with apple, for tools/pathb-jit: no line numbers, and thread-local data without descriptors, whose address stays a constant)
@@ -265,7 +281,10 @@ struct Options {
   bool csky = false;             // C-SKY CK803 (ABI v2, little endian): words, no unaligned access
   bool hardfp = false;           // csky_fpu: an FPU for floats, which are in general registers
   bool mips = false;             // mips_psp: the PSP's Allegrex (EABI, little endian): words, floats in the FPU's registers, no unaligned access
-  bool words() const { return ia32 || csky || mips; }
+  bool rv32 = false;             // RV32 (ILP32): words; the arch is R64's, whose selector and emitter have both widths
+  uint8_t flen = 0;              // rv32: the bits of the FPU's registers, 0 (soft float, ilp32), 32 (ilp32f) or 64 (ilp32d)
+  bool nomul = false;            // rv32i: no M extension, so products and quotients are libgcc's
+  bool words() const { return ia32 || csky || mips || rv32; }
   bool emutls() const { return csky || mips; }   // thread-local variables are libgcc's emulated ones
   uint8_t ptr() const { return words() ? W : L; }   // the class of an address
   int guard = 0;                 // -G: a guard word above the objects of 1 the functions with one, 2 all
@@ -291,6 +310,10 @@ struct Module {
   std::vector<std::string> syms;
   std::vector<Type> types;
   Options opt;
+  // The bytes of the variables of this file alone, by their names, and how many came before each (main.cpp's workers read functions in modules of their own: SIZES is the whole file's, of which the first KNOWN came before the function)
+  std::unordered_map<std::string, std::pair<int64_t, size_t>> symsize;
+  const std::unordered_map<std::string, std::pair<int64_t, size_t>> *sizes = nullptr;
+  size_t known = SIZE_MAX;
   int32_t sym(std::string_view s);
   int32_t findtype(std::string_view s) const;   // or -1
 
@@ -318,14 +341,31 @@ void optimize(Module &m, Fn &f);
 // promote.cpp
 void promote(Fn &f, uint8_t ptr);       // slots as values
 
+// vval.cpp
+bool vector_helper(std::string_view name);     // a helper of an operation on vectors that vector_values knows
+bool vector_values(const Module &m, Fn &f);   // x86-64: vectors of 16 bytes in memory as values, before promote
+void vector_zeros(Fn &f);
+bool vector_tests(Fn &f);                     // x86-64: whether any byte of a vector of flags is set, from their top bits (optimize)
+
 // frame.cpp
 void frame(Module &m, Fn &f);         // the allocs that are left: dead stores, and places in the frame
 bool returnstwice(const Module &m, const Fn &f, Ref r);
 
 // long.cpp
 void split_longs(Module &m, Fn &f);   // of a 32-bit machine
+// rv32: whether an aggregate is passed in float registers (ilp32f, ilp32d): one or two numbers, a float among them, each fitting a register
+inline int rv32_floats(const Type &t, uint8_t flen) {
+  if (!flen || t.dark || t.uni || t.leaves.empty() || t.leaves.size() > 2) return 0;
+  bool fp = false;
+  for (const Type::Leaf &l : t.leaves) {
+    if (l.size > (l.fp ? flen / 8u : 4u)) return 0;
+    fp |= l.fp;
+  }
+  return fp ? (int)t.leaves.size() : 0;
+}
 
 // csky-lower.cpp
+void libmul(Module &m, Fn &f);        // rv32i: the products and quotients that are left become calls, after the optimizer
 void soften(Module &m, Fn &f);        // csky, mips: floats as words (mips: doubles), and what the machine has no instructions for as calls
 
 // vec.cpp
@@ -371,9 +411,15 @@ constexpr Machine Mw64{X64, {Mx64.regs[0], bits(FP0, FP0 + 15) & ~bit(FP0 + 5)},
 constexpr Machine Mi32{X64, {bits(0, 7) & ~(bit(RSP) | bit(RBP)), 0}, {6, 0}, bit(RBX) | bit(RSI) | bit(RDI), 31, 31, true, 0, 4, bits(0, 3)};
 // (x16 is the moves', x17 the emitter's, x18 the platform's)
 constexpr Machine Ma64{A64, {bits(0, 15) | bits(19, 28), bits(FP0, FP0 + 30)}, {26, 31}, bits(19, 28) | bits(FP0 + 8, FP0 + 15), 16, FP0 + 31, false};
+// (with vectors: v29 and v30 are the emitter's)
+constexpr Machine Ma64v{A64, {Ma64.regs[0], bits(FP0, FP0 + 28)}, {26, 29}, Ma64.saved, 16, FP0 + 31, false};
 // (the numbers are the machine's: t4 is the moves', t6 the emitter's, s0 the frame's when sp moves)
 constexpr Machine Mr64{R64, {bits(5, 7) | bit(9) | bits(10, 27) | bit(28) | bit(30), bits(FP0, FP0 + 30)}, {24, 31},
                        bit(9) | bits(18, 27) | bits(FP0 + 8, FP0 + 9) | bits(FP0 + 18, FP0 + 27), 29, FP0 + 31, false, bits(8, 15) | bits(FP0 + 8, FP0 + 15)};
+// rv32 with an FPU (ilp32f, ilp32d): rv64's float registers beside rv32's integer ones
+constexpr Machine Mr32f{R64, {Mr64.regs[0] & ~bit(28), Mr64.regs[1]}, {23, 31}, Mr64.saved, 29, FP0 + 31, false, Mr64.near, 4};
+// rv32 has no float registers: the second scratch of the moves is t3
+constexpr Machine Mr32{R64, {Mr64.regs[0] & ~bit(28), 0}, {23, 0}, bit(9) | bits(18, 27), 29, 28, false, bits(8, 15), 4};
 // (with vectors, which are in the v register of a float register's number: v0 is for masks and v1 the emitter's)
 constexpr Machine Mr64v{R64, {Mr64.regs[0], bits(FP0 + 2, FP0 + 30)}, {24, 29}, Mr64.saved, 29, FP0 + 31, false, Mr64.near};
 
@@ -406,6 +452,7 @@ enum MOp : uint8_t {
   MFmov,       // d = the bits of a, between the kinds of registers
   MCvt,        // d = converted a or mem
   MSqrt,
+  MRound,      // d = a or mem rounded (imm: the mode)
   MFpw,        // csky: d = alu (a FpOp) of a and b
   MCall,
   MXadd,       // d = [mem], which gets a added (x64: tied); a64, r64: cc 1: d = [mem] of size bytes, 2: [mem] = a

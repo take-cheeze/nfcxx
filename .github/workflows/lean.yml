@@ -13,7 +13,8 @@ on:
       - "tests/lean/**"
       - "tests/lean-pathb/**"
       - "scripts/lean-pathb-run.sh"
-      - "scripts/vision_*.py"
+      - "scripts/uopgen/vision.rb"
+      - "scripts/uopgen/vision/**"
       - "scripts/uopgen/targets/host_image.rb"
       - "scripts/uopgen/targets/onnx_*.rb"
       - "tools/vision-gst/**"
@@ -34,7 +35,8 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    # the vision filters' step alone takes over 30 minutes on the 4 cores here: every filter's commands, against ffmpeg
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
 
@@ -54,16 +56,28 @@ jobs:
 
       - name: Proofs and tools (lake)
         working-directory: lean
-        run: lake build NfcxxIR LeanPathB Autograd Arith Vision nfcxx_ir onnx_autograd proved_arith vision_onnx
+        run: lake build NfcxxIR PathBProved LeanPathB Autograd Arith Vision nfcxx_ir onnx_autograd onnx_autograd_check proved_arith vision_onnx
 
       - name: The IR checker on the goldens
         run: bash tests/lean/run.sh
+
+      - name: The locked theorem statements and their axioms
+        run: bash tests/lean/statements/run.sh
+
+      - name: The emitted ONNX nodes against the proved gradient
+        run: bash tests/lean-pathb/autograd/nodes.sh
 
       - name: Hand-written dumps through the lowering
         run: bash tests/lean-pathb/lower/run.sh
 
       - name: Proof-carrying programs
         run: bash tests/lean-pathb/proofs/run.sh
+
+      - name: The proved lowering against the exporter
+        run: bash tests/lean-pathb/proved/run.sh
+
+      - name: Programs run by Lean and through the lowering, output compared
+        run: bash tests/lean-pathb/diff/run.sh
 
       - name: The checker compiled by nfcxx against the lake build
         run: bash tests/lean-pathb/selfhost/run.sh
@@ -87,5 +101,5 @@ jobs:
             curl -sSfL --retry 5 --retry-delay 10 -o "$ORT_INCLUDE/onnxruntime_$f.h" "https://raw.githubusercontent.com/microsoft/onnxruntime/v1.29.0/include/onnxruntime/core/session/onnxruntime_$f.h"
           done
           python3 -m venv "$RUNNER_TEMP/vision"
-          "$RUNNER_TEMP/vision/bin/pip" install -q onnx==1.24.0 onnxruntime==1.29.0 opencv-python-headless==5.1.0.95
+          "$RUNNER_TEMP/vision/bin/pip" install -q numpy onnxruntime==1.29.0 opencv-python-headless==5.1.0.95
           PATH="$RUNNER_TEMP/vision/bin:$PATH" bash tests/lean-pathb/vision/run.sh

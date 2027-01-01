@@ -93,6 +93,15 @@ static VALUE cx_enc_buf(VALUE self, VALUE s, VALUE more) {
   return rb_ary_new_from_args(2, before, out);
 }
 
+/* a string exported to an encoding (rb_str_export_to_enc, pg's text encoder): [the result's encoding, its bytes, whether it is
+ * the argument itself, the argument's encoding afterwards] */
+static VALUE cx_export_enc(VALUE self, VALUE s, VALUE to) {
+  rb_encoding *enc = rb_enc_find(StringValueCStr(to));
+  VALUE out = rb_str_export_to_enc(s, enc);
+  return rb_ary_new_from_args(4, rb_str_new_cstr(rb_enc_get(out)->name), rb_funcall(out, rb_intern("bytes"), 0),
+                              out == s ? Qtrue : Qfalse, rb_str_new_cstr(rb_enc_get(s)->name));
+}
+
 /* ---- arrays and hashes ---- */
 static int cx_pair(VALUE key, VALUE value, VALUE acc) {
   rb_ary_push(acc, rb_ary_new_from_args(2, key, value));
@@ -377,6 +386,7 @@ void Init_cxtest(void) {
   rb_define_module_function(mCx, "upcase_in_place", cx_upcase_in_place, 1);
   rb_define_module_function(mCx, "encoding", cx_encoding, 1);
   rb_define_module_function(mCx, "enc_buf", cx_enc_buf, 2);
+  rb_define_module_function(mCx, "export_enc", cx_export_enc, 2);
   rb_define_module_function(mCx, "collections", cx_collections, 2);
   rb_define_module_function(mCx, "call", cx_call, 3);
   rb_define_module_function(mCx, "each_twice", cx_each_twice, 1);

@@ -55,7 +55,7 @@
   (slot "tmp.2" (array 16 unsigned_char) 16 16)
   (copy 16 $"tmp" %1)
   (copy 16 $"tmp.1" %1)
-  (eval (call void &"__nfcxx_vh_42a4dc4c27c12bfc" $"tmp.2" $"tmp" $"tmp.1"))
+  (eval (call void &"__nfcxx_vh_42a4dc4c27c12bfc_v16add4" $"tmp.2" $"tmp" $"tmp.1"))
   (copy 16 %0 $"tmp.2")
   (return))
 
@@ -135,11 +135,11 @@
   (copy 16 $"tmp.1" $"b")
   (copy 16 $"tmp.2" @"tmp")
   (eval (call void &"__nfcxx_vh_d9b924679164110f" $"tmp.3" $"tmp.1" $"tmp.2"))
-  (eval (call void &"__nfcxx_vh_42a4dc4c27c12bfc" $"tmp.4" $"tmp" $"tmp.3"))
+  (eval (call void &"__nfcxx_vh_42a4dc4c27c12bfc_v16add4" $"tmp.4" $"tmp" $"tmp.3"))
   (copy 16 $"tmp.5" $"b")
   (copy 16 $"tmp.6" @"tmp.1")
   (eval (call void &"__nfcxx_vh_22dbad2207ecf551" $"tmp.7" $"tmp.5" $"tmp.6"))
-  (eval (call void &"__nfcxx_vh_b2763e6822004862" $"tmp.8" $"tmp.4" $"tmp.7"))
+  (eval (call void &"__nfcxx_vh_b2763e6822004862_v16sub4" $"tmp.8" $"tmp.4" $"tmp.7"))
   (copy 16 $"c" $"tmp.8")
   (loop
     (body
@@ -168,7 +168,7 @@
       (if %16 (then) (else (break)))))
   (copy 16 $"tmp.9" $"a")
   (copy 16 $"tmp.10" @"tmp.2")
-  (eval (call void &"__nfcxx_vh_13f081cd2808b56b" $"tmp.11" $"tmp.9" $"tmp.10"))
+  (eval (call void &"__nfcxx_vh_13f081cd2808b56b_v16gt4" $"tmp.11" $"tmp.9" $"tmp.10"))
   (copy 16 $"m" $"tmp.11")
   (loop
     (body
@@ -268,7 +268,7 @@
       (if %53 (then) (else (break)))))
   (copy 16 $"tmp.19" @"kc")
   (copy 16 $"tmp.20" $"a")
-  (eval (call void &"__nfcxx_vh_42a4dc4c27c12bfc" $"tmp.21" $"tmp.20" $"tmp.19"))
+  (eval (call void &"__nfcxx_vh_42a4dc4c27c12bfc_v16add4" $"tmp.21" $"tmp.20" $"tmp.19"))
   (copy 16 $"a" $"tmp.21")
   (loop
     (body
@@ -296,7 +296,7 @@
       (let %64 bool (ne int (const int 0) (const int 0)))
       (if %64 (then) (else (break)))))
   (copy 16 $"tmp.22" $"a")
-  (eval (call void &"__nfcxx_vh_24fabd96a1ea3923" $"tmp.23" $"tmp.22"))
+  (eval (call void &"__nfcxx_vh_24fabd96a1ea3923_v16not4" $"tmp.23" $"tmp.22"))
   (copy 16 $"a" $"tmp.23")
   (loop
     (body

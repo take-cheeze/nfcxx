@@ -6,7 +6,10 @@
 # register or of an array length accepts only what Python's int() accepts (the production script is lenient); a
 # decimal with a leading zero, which int(x, 0) refuses, is an error here. One later change is ported here from the
 # production script, so both differ from the original alike: a switch of more than SWITCH_LINEAR_MAX cases dispatches
-# by binary search on the case values (the original compares them one by one).
+# by binary search on the case values (the original compares them one by one). So is a second: i2f of an integer
+# constant that the float holds exactly is a copy of that float (the original converts at run time). The production
+# script's range facts of doubles (a cf2i whose operand the tests around it keep inside a long has no trap test) are
+# not here: no IR of the comparison has that shape.
 #
 # Path B stage 3: emit QBE IL from the nfcxx mid-level IR text (docs/notes/pathb-stage2.md, sections 6 and 7).
 #
@@ -603,22 +606,69 @@ class BorrowLayouts
     end
     names = {}
     ranges = []
+    bits = {} # byte => the mask of its bits that are a bit-field's
+    ends = 0 # where the last field ends: the least data size of the struct as a base
     used = []
     pointers = []
     objects = [[0, k]]
     f.drop(4).each do |field|
-      unless head(field) == 'field' && field.length == 4 && field[1].is_a?(IRStr) && !field[1].to_s.empty?
+      unless head(field) == 'field' && (field.length == 4 || field.length == 5) && field[1].is_a?(IRStr) && !field[1].to_s.empty?
         raise @bad, 'semantic field form'
       end
       name = field[1].to_s
       raise @bad, "duplicate semantic field #{name}" if names[name]
       names[name] = true
       off = number(field[2])
+      if head(field[3]) == 'bits'
+        # (bits BIT WIDTH): a bit-field, WIDTH bits from bit BIT (0 to 7, the least significant first) of the byte at the field's
+        # offset. Bit-fields may share a byte but no bit; no other field lies in a byte that holds a bit of one.
+        raise @bad, 'semantic bit-field type' unless field[3].length == 3 && field.length == 4
+        bit = number(field[3][1])
+        width = number(field[3][2])
+        raise @bad, "invalid semantic bit-field #{name}" unless bit < 8 && width > 0 && width <= 64
+        n = (bit + width + 7) / 8
+        raise @bad, "semantic field #{name} exceeds its object" if off + n > size
+        if ranges.any? { |o, len| off < o + len && o < off + n }
+          raise @refused, 'overlapping semantic fields are unsupported'
+        end
+        (0...n).each do |i|
+          lo = i == 0 ? bit : 0
+          hi = bit + width - 8 * i
+          hi = 8 if hi > 8
+          mask = ((1 << hi) - 1) & ~((1 << lo) - 1)
+          have = bits[off + i] || 0
+          raise @refused, 'overlapping semantic fields are unsupported' if have & mask != 0
+          used << off + i if have == 0
+          bits[off + i] = have | mask
+        end
+        ends = off + n if off + n > ends
+        next
+      end
       desc = field_type(field[3], visiting + [k])
       n = desc[:size]
       raise @bad, "semantic field #{name} exceeds its object" if off + n > size
       raise @refused, 'unaligned semantic fields are unsupported' if off % desc[:align] != 0 || align < desc[:align]
-      if ranges.any? { |o, len| off < o + len && o < off + n }
+      # The least size of this struct as a base whose tail padding is reused: where its last value ends, a struct field
+      # counting as far as its own values go.
+      last = key(field[3]) ? desc[:data] : n
+      if field.length == 5
+        # (field "<base0>" OFF (struct "B") DATA): a base class whose tail padding a later field reuses (the Itanium ABI
+        # does so for a non-POD base). The object holds the first DATA bytes of a B only: every value of B ends within
+        # them, so what is cut off is padding of B, and the bytes after them are the later fields'.
+        data = number(field[4])
+        unless key(field[3]) && data > 0 && data < n && data >= desc[:data]
+          raise @bad, "semantic field #{name} has a data size that is not its type's"
+        end
+        n = data
+        last = data
+        desc[:objects].each do |o, kk|
+          next unless o + @resolved[kk][:size] > n
+          # An object of T that lies wholly in what is cut off holds nothing (an empty class), and is not described.
+          raise @refused, 'overlapping semantic fields are unsupported' if o >= n
+        end
+      end
+      ends = off + last if off + last > ends
+      if ranges.any? { |o, len| off < o + len && o < off + n } || (off...off + n).any? { |i| bits.key?(i) }
         raise @refused, 'overlapping semantic fields are unsupported'
       end
       ranges << [off, n]
@@ -626,7 +676,7 @@ class BorrowLayouts
       pointers.concat(desc[:pointers].map { |i| off + i })
       objects.concat(desc[:objects].map { |o, ty| [off + o, ty] })
     end
-    @resolved[k] = {size: size, align: align, used: used.sort, objects: objects, pointers: pointers.sort}
+    @resolved[k] = {size: size, align: align, used: used.sort, objects: objects, pointers: pointers.sort, data: ends}
   end
 end
 
@@ -863,7 +913,7 @@ class BorrowCallEffects
       # (held K OFF MODE): the object a reference member of argument K refers to is read or written. The checker
       # matches OFF against the member marks of its layouts; here the form and its argument are validated.
       held_forms.each do |form|
-        raise bad, 'held contract form' unless form.length == 4 && %w[read write].include?(form[3])
+        raise bad, 'held contract form' unless form.length == 4 && %w[read write span].include?(form[3]) # (span: the pointer is also moved, checker only)
         layouts.number(form[2])
         arg = args[layouts.number(form[1])]
         raise refused, 'held effects require a read or write argument (or a by-value one)' unless arg && %w[read write byval].include?(arg[0])
@@ -1146,6 +1196,13 @@ end
 
 LEAF_SIZE = { "b" => 1, "h" => 2, "w" => 4, "l" => 8, "s" => 4, "d" => 8 }
 
+# The padding from FROM to TO of the class F, the second half of an eightbyte that has a float in the first: it is declared as a
+# float, because bytes there would make the eightbyte INTEGER, not SSE (System V). The same as scripts/pathb-qbe-emit.rb's sse_pad?.
+def sse_pad?(f, from, to)
+  from % 8 == 4 && to == from + 4 &&
+    f.drop(4).none? { |lf| as_int(lf[1]) / 8 == from / 8 && lf[2] != "s" && lf[2] != "d" }
+end
+
 # Read an (abi-type ...) form, add it to the module and write the QBE type declaration.
 def declare_abi_type(mod, f)
   raise BadIR, "abi-type form" if f.length < 5
@@ -1176,12 +1233,12 @@ def declare_abi_type(mod, f)
       ks = LEAF_SIZE[k]
       raise BadIR, "abi-type #{name}: leaf at #{off} out of order or overlapping" if off < cur
       raise Refused, "abi-type #{name}: member at offset #{off} is not naturally aligned" if off % ks != 0
-      parts << "b #{off - cur}" if off > cur
+      parts << (sse_pad?(f, cur, off) ? "s" : "b #{off - cur}") if off > cur
       parts << k
       cur = off + ks
     end
     raise BadIR, "abi-type #{name}: leaves exceed the size" if cur > size
-    parts << "b #{size - cur}" if size > cur
+    parts << (sse_pad?(f, cur, size) ? "s" : "b #{size - cur}") if size > cur
     fields = parts.join(", ")
     shape = "leaves"
   else
@@ -1854,20 +1911,30 @@ def r_divrem(op)
     cls = arith_cls(ty, x)
     a = fn.opnd(x[2], cls)
     b = fn.opnd(x[3], cls)
-    c = fn.tmp
-    fn.emit("#{c} =w ceq#{cls} #{b.t}, 0")
-    fn.trap_if(c, :divzero)
     if int_is_signed(ty)
-      lo = int_range(ty)[0]
-      c2 = fn.tmp
-      c3 = fn.tmp
-      c4 = fn.tmp
-      fn.emit("#{c2} =w ceq#{cls} #{a.t}, #{lo}")
-      fn.emit("#{c3} =w ceq#{cls} #{b.t}, -1")
-      fn.emit("#{c4} =w and #{c2}, #{c3}")
-      fn.trap_if(c4, :div_overflow)
+      # One compare on the way through: b + 1 is above 1 (unsigned) exactly when b is neither 0 nor -1, the only two
+      # divisors a signed division checks more for.
+      rare = fn.newlab
+      ok = fn.newlab
+      n = fn.tmp
+      c = fn.tmp
+      fn.emit("#{n} =#{cls} add #{b.t}, 1")
+      fn.emit("#{c} =w cule#{cls} #{n}, 1")
+      fn.jnz(c, rare, ok)
+      fn.label(rare)
+      z = fn.tmp
+      fn.emit("#{z} =w ceq#{cls} #{b.t}, 0")
+      fn.trap_if(z, :divzero)
+      o = fn.tmp
+      fn.emit("#{o} =w ceq#{cls} #{a.t}, #{int_range(ty)[0]}")
+      fn.trap_if(o, :div_overflow) # b is -1 here
+      fn.jmp(ok)
+      fn.label(ok)
       qop = op == "div" ? "div" : "rem"
     else
+      c = fn.tmp
+      fn.emit("#{c} =w ceq#{cls} #{b.t}, 0")
+      fn.trap_if(c, :divzero)
       qop = op == "div" ? "udiv" : "urem"
     end
     t = fn.tmp
@@ -2058,6 +2125,18 @@ def r_i2f(fn, x)
   src = v.ty
   raise Refused, "i2f from #{tyrepr(src)}" if src.nil? || src[0] != "int"
   signed = int_is_signed(src) && !src[3]
+  # (ported from the production script: a constant that the float holds exactly is that float, with no conversion at run time)
+  if v.t.is_a?(String) && v.t.match?(/\A-?\d{1,9}\z/) && (signed || !v.t.start_with?("-"))
+    t = fn.tmp
+    fn.emit("#{t} =#{qcls(dst)} copy #{qcls(dst)}_#{v.t}")
+    return Val.new(t, qcls(dst), dst)
+  end
+  if v.t.is_a?(String) && v.t.match?(/\A-?\d{10,19}\z/) && signed && dst[1] == 8 && v.cls == "l" &&
+     v.t.to_i.abs < (1 << 63) && v.t.to_i.to_f.to_i == v.t.to_i
+    t = fn.tmp
+    fn.emit("#{t} =d copy d_#{py_float_repr(v.t.to_i.to_f)}")
+    return Val.new(t, "d", dst)
+  end
   op = { ["w", true] => "swtof", ["l", true] => "sltof", ["w", false] => "uwtof", ["l", false] => "ultof" }[[v.cls, signed]]
   t = fn.tmp
   fn.emit("#{t} =#{qcls(dst)} #{op} #{v.t}")

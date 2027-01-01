@@ -11,6 +11,7 @@
 #   --force rebuilds regardless. --cache-key prints a digest of every file the helpers can be built from (CI cache keys).
 #   --jobs=N builds up to N helpers at once, each in a process of its own (default: MRBBC_SCRIPTS_JOBS, else the number of
 #   processors): a build runs its steps one after another, each on one core. The paths are printed in the order given.
+#   MRBBC_KEEP_IR=1 keeps each built helper's Path B IR next to it (NAME.ir), for reading what a rule made of the code.
 require 'etc'
 require 'optparse'
 require_relative 'nfcxx-mrbbc-build'
@@ -28,7 +29,7 @@ parser = OptionParser.new do |opts|
   opts.banner = 'usage: setup-mrbbc-scripts.rb [--script=NAME... | --all | --mrb-scripts] [--check | --force | --cache-key] ' \
                 '[--jobs=N] [OUTPUT_DIR]'
   opts.on('--script=NAME', NfcxxMrbbc::BUILDS.keys) { |name| targets << name }
-  opts.on('--all', 'every helper that the driver runs') { targets.concat(NfcxxMrbbc::HELPERS.keys + NfcxxMrbbc::DRIVER_SCRIPTS) }
+  opts.on('--all', 'every helper that the driver runs, and the linker') { targets.concat(NfcxxMrbbc::HELPERS.keys + NfcxxMrbbc::DRIVER_SCRIPTS + [NfcxxMrbbc::DEFAULT_LINKER]) }
   opts.on('--mrb-scripts', 'every script of scripts/mrb.rb') { targets.concat(NfcxxMrbbc::MRB_SCRIPT_LIST.map(&:name)) }
   opts.on('--check', 'build nothing; fail when a helper is missing or stale') { mode = :check }
   opts.on('--force', 'rebuild even when the stamp says the inputs are unchanged') { mode = :force }
@@ -54,7 +55,10 @@ end
 
 # what the build of HELPER depends on besides its input files
 settings = lambda do |helper|
-  NfcxxMrbbcBuild.settings(["helper #{helper.name}", "build #{helper.build.join(' ')}", "status #{helper.status}"],
+  NfcxxMrbbcBuild.settings(["helper #{helper.name}", "build #{helper.build.join(' ')}", "status #{helper.status}",
+                            *("type-flow-in #{helper.type_flow}" if helper.type_flow),
+                            *("no-flt-inline" unless helper.float_inline),
+                            *("threads" if NfcxxMrbbcBuild.threads?(helper))],
                            runtime: NfcxxMrbbcBuild.runtime(helper))
 end
 
@@ -87,7 +91,12 @@ end
 build = lambda do |exe, helper|
   NfcxxMrbbcBuild.build(exe, sources: helper.build.map { |path| File.join(root, path) }, settings: settings.call(helper),
                         return_status: helper.status, inputs: helper.stale + helper.build + [File.expand_path(__FILE__)],
-                        runtime: NfcxxMrbbcBuild.runtime(helper), core_consts: NfcxxMrbbcBuild::CORE_CONSTS)
+                        runtime: NfcxxMrbbcBuild.runtime(helper), core_consts: NfcxxMrbbcBuild::CORE_CONSTS,
+                        extra_c: helper.natives ? [File.join(root, "#{helper.natives}.c")] : [],
+                        module_natives: helper.natives && File.join(root, "#{helper.natives}.natives"),
+                        type_flow_in: helper.type_flow, float_inline: helper.float_inline,
+                        threads: NfcxxMrbbcBuild.threads?(helper),
+                        ir_output: ("#{exe}.ir" if ENV['MRBBC_KEEP_IR']))
 end
 
 if [jobs, builds.count { |_, helper| helper }].min <= 1

@@ -61,10 +61,17 @@ check_entry runHashIterSelfhost 32
 check_entry runStateMSelfhost 46
 check_entry runHeadBang 22
 check_entry runListIndex 277
-check_entry runListIndexPanic "Error: index out of bounds
+check_entry runStrPos 5114667
+check_entry runLamAppend 242012
+check_entry runIntEdges 2489662094
+check_entry runTables 1375350
+check_entry runGenericMonad 26181639725
+check_entry runAppendInst 215419123491
+check_entry runRepr 221055061
+check_entry runListIndexPanic "PANIC at List.get!Internal Init.GetElem:333:18: invalid index
 3"
-check_entry runHeadPanic "PANIC at List.head! Init.Data.List.BasicAux:58:12: empty list
-PANIC at List.head! Init.Data.List.BasicAux:58:12: empty list
+check_entry runHeadPanic "PANIC at List.head! Init.Data.List.BasicAux:80:12: empty list
+PANIC at List.head! Init.Data.List.BasicAux:80:12: empty list
 5"
 
 for p in "${pids[@]}"; do wait "$p"; done

@@ -1,0 +1,1 @@
+- mrbbc: in the 8-byte layout most Floats are now words with no object (FLONUM), so making one allocates nothing. Equal Floats in the common range are the same object. `--no-flonum`, with the runtime built `-DMRBBC_FLONUM=0`, turns it off (`docs/notes/mrbbc-pathb.md`, "FLONUM").

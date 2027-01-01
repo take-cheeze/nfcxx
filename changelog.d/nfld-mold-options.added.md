@@ -1,0 +1,1 @@
+- nfld: more of the options that mold takes (`--require-defined`, `--init`/`--fini`, `-y`, `--retain-symbols-file`, `--package-metadata`, `-f`/`-F`, `--audit`, `--spare-dynamic-tags`, `--dynamic-list-data`, `--Bsymbolic-non-weak`, `--no-icf`, `-z nodump` and others).

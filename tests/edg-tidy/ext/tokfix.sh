@@ -638,3 +638,350 @@ assert_eq "tokfix modernize-use-designated-initializers di.cc" "$(tokfix_run mod
 21:46 use designated initializer list to initialize 'S'
 EOF
 )"
+
+# --fix needs the types: which cast a C-style cast becomes, and what a lambda returns.
+cat > "$TMP/tokfix_cast.cc" <<'SRC'
+#include <cstdint>
+#include <string>
+struct B {}; struct D : B {};
+void f(unsigned char *p, void *v, const char *cs, D *d, B *b, int i) {
+  uint64_t a = (uint64_t)p;
+  int *q = (int *)p;
+  int *r = (int *)v;
+  D *e = (D *)b;
+  char *c = (char *)cs;
+  int *w = (int *)&i;
+  float g = (float)i;
+  int64_t n = (int64_t)(p + 4);
+}
+int h(const std::string &s) { return (unsigned char)s[0]; }
+auto l1 = [](const std::string &s) { return s; };
+auto l2 = [](int x) mutable noexcept { return static_cast<std::uint64_t>(x); };
+SRC
+cp "$TMP/tokfix_cast.cc" "$TMP/tokfix_cast_fixed.cc"
+"$BIN" --semantic --fix --checks='-*,google-readability-casting,modernize-use-trailing-return-type' \
+  "$TMP/tokfix_cast_fixed.cc" -- -std=c++17 >/dev/null 2>&1 || true
+assert_eq "casts and lambda returns are written from the types" "$(cat <<'SRC'
+  int *q = reinterpret_cast<int *>(p);
+  int *r = static_cast<int *>(v);
+  D *e = static_cast<D *>(b);
+  char *c = const_cast<char *>(cs);
+  int *w = &i;
+  float g = static_cast<float>(i);
+auto h(const std::string &s) -> int { return static_cast<unsigned char>(s[0]); }
+auto l1 = [](const std::string &s) -> std::string { return s; };
+auto l2 = [](int x) mutable noexcept -> std::uint64_t { return static_cast<std::uint64_t>(x); };
+SRC
+)" "$(diff "$TMP/tokfix_cast.cc" "$TMP/tokfix_cast_fixed.cc" | sed -n 's/^> //p' | sed 's/^auto f(/void f(/')"
+
+# --fix of simplify-boolean-expr: De Morgan and the literal comparisons.
+cat > "$TMP/tokfix_demorgan.cc" <<'SRC'
+struct S { bool ok() const; bool b; };
+void f(bool a, bool c, int x, int y, S s, S *p, double d) {
+  bool r1 = !(x != 1 || y != 2);
+  if (c || !(x != 1 || !a)) {}
+  if (c && !(x == 1 || y == 2)) {}
+  bool r2 = !(x <= 1 || s.ok() || !s.b);
+  bool r3 = !(d < 1 || d > 2);
+  bool r4 = !(!(a && c) || x == 1);
+  bool r5 = !((x == 1 || y == 1) && a == c);
+  bool r6 = !(x + 1 == y * 2 || (x & 1) != 0 || !p->ok());
+}
+bool g(bool a, bool b) { return a == true || b != false; }
+SRC
+cp "$TMP/tokfix_demorgan.cc" "$TMP/tokfix_demorgan_fixed.cc"
+"$BIN" --semantic --fix --checks='-*,readability-simplify-boolean-expr' "$TMP/tokfix_demorgan_fixed.cc" -- -std=c++17 >/dev/null 2>&1 || true
+assert_eq "De Morgan is written out" "$(cat <<'SRC'
+  bool r1 = x == 1 && y == 2;
+  if (c || (x == 1 && a)) {}
+  if (c && x != 1 && y != 2) {}
+  bool r2 = x > 1 && !s.ok() && s.b;
+  bool r3 = d >= 1 && d <= 2;
+  bool r4 = (a && c) && x != 1;
+  bool r5 = (x != 1 && y != 1) || a != c;
+  bool r6 = x + 1 != y * 2 && (x & 1) == 0 && p->ok();
+bool g(bool a, bool b) { return a || b; }
+SRC
+)" "$(diff "$TMP/tokfix_demorgan.cc" "$TMP/tokfix_demorgan_fixed.cc" | sed -n 's/^> //p')"
+
+# --fix of include-cleaner: the missing header, where clang-tidy puts it.
+printf '#pragma once\nstruct Widget { int n; };\n' > "$TMP/tokfix_widget.h"
+printf '#pragma once\n#include <cstddef>\n#include <cstdint>\n#include <string>\n#include <utility>\n#include "tokfix_widget.h"\n' > "$TMP/tokfix_all.h"
+cat > "$TMP/tokfix_inc.cc" <<'SRC'
+// A leading comment.
+#include <cstdio>
+#include <vector>
+
+#include "tokfix_all.h"
+
+#ifdef __unix__
+#include <unistd.h>
+#endif
+
+std::vector<std::string> names;
+std::size_t n = 0;
+uint8_t byte = 0;
+Widget w;
+void f() { std::printf("%zu\n", std::move(n)); }
+SRC
+"$BIN" --semantic --fix --checks='-*,misc-include-cleaner' "$TMP/tokfix_inc.cc" -- -std=c++17 >/dev/null 2>&1 || true
+assert_eq "missing includes are added in order" "$(sed -n '1,/^#endif/p' "$TMP/tokfix_inc.cc" | grep -v 'tokfix_all')" "$(cat <<'SRC'
+// A leading comment.
+#include <cstdint>
+#include <cstdio>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "tokfix_widget.h"
+
+#ifdef __unix__
+#endif
+SRC
+)"
+
+# --fix: the one-token rewrites.
+cat > "$TMP/tokfix_small.cc" <<'SRC'
+#include <mutex>
+#include <string>
+namespace a {
+namespace b {
+struct B { virtual ~B() = default; };
+struct D : B {};
+struct P {};
+struct Q : P {};
+}  // namespace b
+}  // namespace a
+namespace {
+static int counter = 0;
+}
+#if defined(__linux__)
+#endif
+#if !defined LATER
+#endif
+using Lock = std::lock_guard<std::mutex>;
+std::mutex m;
+void f(a::b::B* p, a::b::P* q, const std::string& def = "") {
+  std::lock_guard<std::mutex> g(m);
+  auto l = []() { return 1; };
+  std::string s = "";
+  auto* d = static_cast<a::b::D*>(p);
+  auto* e = static_cast<a::b::Q*>(q);
+}
+SRC
+cp "$TMP/tokfix_small.cc" "$TMP/tokfix_small_fixed.cc"
+tokfix_small_checks='readability-redundant-lambda-parameter-list,readability-static-definition-in-anonymous-namespace'
+tokfix_small_checks="$tokfix_small_checks,cppcoreguidelines-pro-type-static-cast-downcast,readability-redundant-string-init"
+tokfix_small_checks="$tokfix_small_checks,modernize-use-scoped-lock,modernize-concat-nested-namespaces"
+tokfix_small_checks="$tokfix_small_checks,readability-use-concise-preprocessor-directives"
+"$BIN" --semantic --fix --checks="-*,$tokfix_small_checks" "$TMP/tokfix_small_fixed.cc" -- -std=c++17 >/dev/null 2>&1 || true
+assert_eq "small rewrites" "$(diff "$TMP/tokfix_small.cc" "$TMP/tokfix_small_fixed.cc" | sed -n 's/^> //p' | grep .)" "$(cat <<'SRC'
+namespace a::b {
+} // namespace a::b
+int counter = 0;
+#ifdef __linux__
+#ifndef LATER
+using Lock = std::scoped_lock<std::mutex>;
+  std::scoped_lock g(m);
+  auto l = [] { return 1; };
+  std::string s;
+  auto* d = dynamic_cast<a::b::D*>(p);
+SRC
+)"
+
+# --fix of boost-use-ranges: the range call and its header.
+cat > "$TMP/tokfix_boost.cc" <<'SRC'
+#include <algorithm>
+#include <numeric>
+#include <vector>
+struct S { std::vector<int> v; };
+void f(std::vector<int> &v, S *p, int x) {
+  auto a = std::find(v.begin(), v.end(), x);
+  std::sort(p->v.begin(), p->v.end());
+  bool b = std::any_of(v.cbegin(), v.cend(), [](int l) { return l > 0; });
+  int t = std::accumulate(v.begin(), v.end(), 0);
+}
+SRC
+cp "$TMP/tokfix_boost.cc" "$TMP/tokfix_boost_fixed.cc"
+"$BIN" --semantic --fix --checks='-*,boost-use-ranges' "$TMP/tokfix_boost_fixed.cc" -- -std=c++17 >/dev/null 2>&1 || true
+assert_eq "boost range calls" "$(sed 's/^  //' "$TMP/tokfix_boost_fixed.cc" | grep 'boost')" "$(cat <<'SRC'
+#include <boost/range/algorithm/find.hpp>
+#include <boost/range/algorithm/sort.hpp>
+#include <boost/algorithm/cxx11/any_of.hpp>
+#include <boost/range/numeric.hpp>
+auto a = boost::range::find(v, x);
+boost::range::sort(p->v);
+bool b = boost::algorithm::any_of(v, [](int l) { return l > 0; });
+int t = boost::accumulate(v, 0);
+SRC
+)"
+
+# --fix of use-emplace: the temporary's arguments are forwarded.
+cat > "$TMP/tokfix_emplace.cc" <<'SRC'
+#include <string>
+#include <utility>
+#include <vector>
+struct T { int a, b; T(int a, int b) : a(a), b(b) {} };
+int make(int);
+void f(std::vector<T> &v, std::vector<std::pair<int, int>> &p, std::vector<std::string> &s) {
+  v.push_back(T(1, 2));
+  v.push_back({3, 4});
+  v.push_back(T{5, 6});
+  p.push_back(std::make_pair(1, 2));
+  s.push_back("abc");
+}
+SRC
+cp "$TMP/tokfix_emplace.cc" "$TMP/tokfix_emplace_fixed.cc"
+"$BIN" --semantic --fix --checks='-*,modernize-use-emplace' "$TMP/tokfix_emplace_fixed.cc" -- -std=c++17 >/dev/null 2>&1 || true
+assert_eq "emplace forwards the arguments" "$(diff "$TMP/tokfix_emplace.cc" "$TMP/tokfix_emplace_fixed.cc" | sed -n 's/^> //p')" "$(cat <<'SRC'
+  v.emplace_back(1, 2);
+  v.emplace_back(3, 4);
+  v.emplace_back(5, 6);
+  p.emplace_back(1, 2);
+  s.emplace_back("abc");
+SRC
+)"
+
+# --fix of the member-function checks, braced returns and NAN.
+cat > "$TMP/tokfix_member.cc" <<'SRC'
+#include <string>
+#include <vector>
+class C {
+  int n;
+ public:
+  int get(int k);
+  [[nodiscard]] int twice(int k) const;
+};
+int C::get(int k) { return n + k; }
+int C::twice(int k) const { return 2 * k; }
+std::string g() { return std::string("x"); }
+std::vector<int> h() { return std::vector<int>(10, 0); }
+auto l = [](int) { return std::string("a"); };
+void i() { double d; d = 1; }
+SRC
+cp "$TMP/tokfix_member.cc" "$TMP/tokfix_member_fixed.cc"
+"$BIN" --semantic --fix --checks='-*,readability-make-member-function-const,readability-convert-member-functions-to-static,modernize-return-braced-init-list,cppcoreguidelines-init-variables' "$TMP/tokfix_member_fixed.cc" -- -std=c++17 >/dev/null 2>&1 || true
+assert_eq "member const and static, braced return, NAN" "$(diff "$TMP/tokfix_member.cc" "$TMP/tokfix_member_fixed.cc" | sed -n 's/^> //p')" "$(cat <<'SRC'
+#include <math.h>
+
+  int get(int k) const;
+  static [[nodiscard]] int twice(int k) ;
+int C::get(int k) const { return n + k; }
+int C::twice(int k) { return 2 * k; }
+std::string g() { return {"x"}; }
+void i() { double d = NAN; d = 1; }
+SRC
+)"
+
+# --fix of implicit-bool-conversion: an operand of `&&` before `?:` alone.
+cat > "$TMP/tokfix_cond.cc" <<'SRC'
+#include <string>
+struct D { int op; };
+D *f(D *d) { return d && d->op == 1 ? d : nullptr; }
+std::string g(int n, std::string a) { return {n && static_cast<long>(n) ? a : a}; }
+SRC
+cp "$TMP/tokfix_cond.cc" "$TMP/tokfix_cond_fixed.cc"
+"$BIN" --semantic --fix --checks='-*,readability-implicit-bool-conversion' "$TMP/tokfix_cond_fixed.cc" -- -std=c++17 >/dev/null 2>&1 || true
+assert_eq "the converted operand alone" "$(diff "$TMP/tokfix_cond.cc" "$TMP/tokfix_cond_fixed.cc" | sed -n 's/^> //p')" "$(cat <<'SRC'
+D *f(D *d) { return (d != nullptr) && d->op == 1 ? d : nullptr; }
+std::string g(int n, std::string a) { return {(n != 0) && (static_cast<long>(n) != 0) ? a : a}; }
+SRC
+)"
+
+# Fixes that did not compile: a const that could not be, a finding the types refute.
+cat > "$TMP/tokfix_constw.cc" <<'SRC'
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+struct N { int k; };
+N *get();
+struct A { explicit A(N *f); };
+void statics() {
+  static std::string written;
+  auto f = [] { written = "x"; };
+  static std::string read;
+  auto g = [] { return read.size(); };
+  static std::string inner;
+  static int once = [] { inner = "y"; return 0; }();
+  f(); g(); (void)once;
+}
+void forwards() {
+  N *a = get(); (void)std::make_unique<A>(a);
+  std::vector<std::pair<N *, int>> v; N *b = get(); v.push_back({b, 1});
+  N *c = get(); v.emplace_back(c, 2);
+}
+long long casts() {
+  void *d = get(); long long x = *(long long *)d;
+  void *e = get(); long long y = *reinterpret_cast<long long *>(e);
+  void *f = get(); long long z = *(const long long *)f;
+  void *g = get(); long w = (long)g;
+  return x + y + z + w;
+}
+template <class F> void bind(F &fn) { void *h = get(); fn = reinterpret_cast<F>(h); }
+int parens() { N *p = get(); if (!(p)) return 0; return p->k; }
+SRC
+cat > "$TMP/tokfix_nofix.h" <<'SRC'
+#include <cstddef>
+struct In { std::size_t at; };
+SRC
+cat > "$TMP/tokfix_nofix.cc" <<'SRC'
+#include <vector>
+#include "tokfix_nofix.h"
+struct E { const char *at; };
+struct Dim { std::size_t size() const; };
+struct S { std::size_t size() const; bool empty() const; };
+void f(In &in, E &e, const Dim &k, S s, bool first) {
+  if (first) in.at = 0;
+  if (in.at == 0) return;
+  e.at = 0;
+  if (k.size() < 1) return;
+  if (s.size() == 0) return;
+}
+std::vector<long> g(std::size_t n, long v) { return std::vector<long>(n, v); }
+using V = std::vector<long>;
+V h(std::size_t n, long v) { return V(n, v); }
+std::vector<int> i() { auto l = [] { return std::vector<int>(); }; return l(); }
+SRC
+cat > "$TMP/tokfix_move.cc" <<'SRC'
+#include <memory>
+#include <string>
+#include <vector>
+struct Src { std::string s; };
+struct V { std::shared_ptr<int> p; };
+void set(V &to, V from) { to = from; }
+std::vector<Src> all(Src a, Src b) { std::vector<Src> v{a, b}; return v; }
+SRC
+assert_eq "const: statics a lambda writes, forwarded and cast pointers" "$(tokfix_run misc-const-correctness tokfix_constw.cc -std=c++17)" "$(cat <<SRC
+10:3 variable 'f' of type '(lambda at $(realpath "$TMP")/tokfix_constw.cc:10:12)' can be declared 'const'
+11:3 variable 'read' of type 'std::string' (aka 'basic_string<char>') can be declared 'const'
+12:3 variable 'g' of type '(lambda at $(realpath "$TMP")/tokfix_constw.cc:12:12)' can be declared 'const'
+14:3 variable 'once' of type 'int' can be declared 'const'
+23:20 variable 'x' of type 'long long' can be declared 'const'
+24:20 variable 'y' of type 'long long' can be declared 'const'
+25:3 pointee of variable 'f' of type 'void *' can be declared 'const'
+25:20 variable 'z' of type 'long long' can be declared 'const'
+26:3 pointee of variable 'g' of type 'void *' can be declared 'const'
+26:20 variable 'w' of type 'long' can be declared 'const'
+30:16 pointee of variable 'p' of type 'N *' can be declared 'const'
+SRC
+)"
+assert_eq "use-nullptr: a member another header holds as a number" "$(tokfix_run modernize-use-nullptr tokfix_nofix.cc -std=c++17)" "$(cat <<SRC
+9:10 use nullptr
+SRC
+)"
+assert_eq "size-empty: a class without empty()" "$(tokfix_run readability-container-size-empty tokfix_nofix.cc -std=c++17)" "$(cat <<SRC
+11:7 the 'empty' method should be used to check for emptiness instead of 'size'
+SRC
+)"
+assert_eq "braced return: a sized container, a deduced lambda" "$(tokfix_run modernize-return-braced-init-list tokfix_nofix.cc -std=c++17)" "$(cat <<SRC
+15:37 avoid repeating the return type from the declaration; use a braced initializer list instead
+SRC
+)"
+"$BIN" --semantic --fix --checks='-*,performance-unnecessary-value-param' "$TMP/tokfix_move.cc" -- -std=c++17 >/dev/null 2>&1 || true
+assert_eq "a parameter copied once is moved" "$(sed -n '3p;7,$p' "$TMP/tokfix_move.cc")" "$(cat <<'SRC'
+#include <utility>
+void set(V &to, V from) { to = std::move(from); }
+std::vector<Src> all(Src a, Src b) { std::vector<Src> v{std::move(a), std::move(b)}; return v; }
+SRC
+)"

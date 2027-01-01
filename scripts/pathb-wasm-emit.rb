@@ -2137,8 +2137,8 @@ class Fn
       # (loc "FILE" LINE): the source position of what follows (NFCXX_IR_LOC, NFCXX_IR_SANITIZE): no code, but a
       # refusal names it (compile)
       @loc = "#{s[1]}:#{s[2]}"
-    when "likely", "unlikely"
-      # branch hints (docs/notes/ubsan.md): no code
+    when "likely", "unlikely", "own", "dead"
+      # branch hints, and what a code generator may do with a slot's stores (docs/notes/ubsan.md): no code
     when "barrier"
       # a compiler barrier: the statements keep their order, so there is no code to emit
     when "fence"

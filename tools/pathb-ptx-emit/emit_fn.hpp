@@ -56,6 +56,7 @@ class Fn : public FnCtx {
   void release();
 
   bool kernel = true;                  // an entry point (the module's kernels), else a .func
+  bool recursive = false;              // a .func in a call cycle: never inlined, and declared ahead of the functions
   std::vector<Ty> params;              // the IR types of the parameters, in order
   std::optional<Ty> ret;               // the return type, nullopt for void
   bool uses_dynshared = false;         // the dynamic shared symbol is used (the module declares it)
@@ -81,6 +82,8 @@ class Fn : public FnCtx {
   void compile();
   // The function's PTX text (the .entry or .func, with its declarations and body).
   std::string text() const;
+  // The declaration of a .func (its header and `;`), for a call that comes before the body: recursion.
+  std::string prototype() const;
 
  private:
   void stmt(const Node &s);
@@ -93,10 +96,15 @@ class Fn : public FnCtx {
   // Whether a call of callee stays a call because the callee is big and this function calls it more than once.
   bool keep_big_call(const Fn *callee) const;
   mutable std::map<const Fn *, bool> big_call_;  // keep_big_call's answers
+  // Whether callee inlines past the depth limit: a small function (--inline-small, g_inline_small).
+  bool small_callee(const Fn *callee) const;
+  mutable std::map<const Fn *, bool> small_call_;  // small_callee's answers
   // Whether x writes memory only through the function's own slots, directly or in the module functions it calls (to a
   // depth). body_writes_only_slots: the same for a whole function body.
   bool writes_only_slots(const Node &x, int depth) const;
   bool body_writes_only_slots(const Fn *f, int depth) const;
+  // The .entry or .func line and its parameter list, up to the closing parenthesis.
+  std::vector<std::string> header() const;
   // The body of the callee at the call x, with this function's state for its own registers, slots and labels; its
   // returns write dest (the call's register, or "" for a statement) and branch to the end of the inlined body.
   void inline_call(Fn *callee, const Node &x, const std::string &dest);
@@ -225,6 +233,7 @@ std::map<const void *, std::pair<size_t, std::set<std::string>>> set_targets_;  
   // runs (a root's register that a loop's preheader may test)
   std::optional<std::unordered_set<std::string>> top_lets_;
   std::map<std::string, char> param_nonnull_;  // an inlined callee's parameters: 'N' when the argument is never null
+  std::map<std::string, std::string> param_roots_;   // ... and the root of each pointer argument (Fn::null_root)
   std::set<std::string> nonnull_regs;          // the PTX registers of the lets addr_nonnull says are never null
   // The spaces of the body being compiled (computed at its first question; inline_call sets them aside for a callee's),
   // and the spaces of its parameters (a callee's: those of the arguments of the call it is inlined at).

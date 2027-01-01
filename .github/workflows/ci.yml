@@ -276,7 +276,6 @@ jobs:
         run: |
           ldconfig -p | grep -q 'libuv\.so\.1 ' || sudo apt-get install -y -qq libuv1-dev   # the helpers link libuv
           ruby scripts/setup-mrbbc-scripts.rb --all --check
-          NFCXX_DRIVER_MRBBC_REQUIRE=1 bash tests/driver-mrbbc/run.sh
 
       - name: .NET 8 SDK (the CIL backend's test programs run with dotnet)
         if: matrix.dotnet
@@ -316,6 +315,7 @@ jobs:
               tests/qbe-as/run.sh
               tests/pathb-cg/cross.sh arm64
               tests/pathb-jit/all.sh
+              bash tests/pathb-fpatch/run.sh   # --patch-state: its arm64 assembler, flags and hidden-result thunks
               if [ "$GCC_BACKEND" = 1 ]; then NFCXX_BACKEND=gcc tests/run.sh; fi
               tests/lib/run.sh
               tests/target/run.sh
@@ -393,7 +393,7 @@ jobs:
       - name: macOS cache keys
         id: mkey
         run: |
-          echo "edg=$(git rev-parse HEAD:3rd/edg)-${{ hashFiles('scripts/setup-edg.sh', 'scripts/edg-repro.*', 'be/nfcxx_repro.h') }}" >> "$GITHUB_OUTPUT"
+          echo "edg=$(git rev-parse HEAD:3rd/edg)-${{ hashFiles('scripts/setup-edg.sh', 'scripts/edg-complex.sh', 'be/nfcxx_c99_complex.c', 'scripts/edg-repro.*', 'be/nfcxx_repro.h') }}" >> "$GITHUB_OUTPUT"
           echo "pathb=$(git rev-parse HEAD:3rd/edg)-${{ hashFiles('be/**', 'scripts/edg-repro.rb', 'scripts/setup-pathb.sh') }}" >> "$GITHUB_OUTPUT"
 
       - name: Restore EDG front end
@@ -422,7 +422,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: .ccache
-          key: ccache-macos-arm64-${{ hashFiles('scripts/setup-edg.sh', 'scripts/edg-repro.*', 'be/nfcxx_repro.h', 'scripts/*.patch') }}-${{ github.run_id }}
+          key: ccache-macos-arm64-${{ hashFiles('scripts/setup-edg.sh', 'scripts/edg-complex.sh', 'be/nfcxx_c99_complex.c', 'scripts/edg-repro.*', 'be/nfcxx_repro.h', 'scripts/*.patch') }}-${{ github.run_id }}
           restore-keys: ccache-macos-arm64-
 
       - name: EDG front end
@@ -464,6 +464,20 @@ jobs:
         run: |
           tests/uop/metal/run.sh
           tests/uop/coreml/run.sh
+
+      # CUDA source on Metal (docs/notes/cuda-metal.md), on the runner's GPU
+      - name: CUDA on Metal
+        if: matrix.backend == 'pathb'
+        run: tests/cuda/metal/run.sh
+
+      # InstantGS's kernels build for Metal and their shaders compile (nothing of InstantGS is run)
+      - name: InstantGS on Metal
+        if: matrix.backend == 'pathb'
+        run: |
+          git init -q "$RUNNER_TEMP/instantgs"
+          git -C "$RUNNER_TEMP/instantgs" fetch -q --depth 1 https://github.com/jonggul2/InstantGS.git e2a14b9df502f1dc5222d28f2b1e26707de389a2
+          git -C "$RUNNER_TEMP/instantgs" checkout -q FETCH_HEAD
+          INSTANTGS_DIR="$RUNNER_TEMP/instantgs" tests/cuda/metal/instantgs.sh
 
       # The in-process JIT (docs/notes/pathb-jit.md, "macOS"), and lib/eval, which uses it
       - name: JIT suites
@@ -566,6 +580,7 @@ jobs:
             - "scripts/nfld*"
             - "scripts/nfld-bin/**"
             - "scripts/nfld-or-ld/**"
+            - "scripts/nfld-default/**"
             - "scripts/nfcxx-mrbbc*"
             - "scripts/setup-mrbbc*"
             - "scripts/pathb-qbe-emit.rb"
@@ -588,6 +603,16 @@ jobs:
             mrustc:
             - "tests/mrustc/**"
             - "tests/mrustc-borrow/**"
+            - "tests/pathb-lean/**"
+            - "scripts/pathb-to-lean.rb"
+            - "scripts/pathb-borrowck.rb"
+            - "scripts/lean-cfg.rb"
+            - "tools/pathb-proof/lib/ir_parse.rb"
+            - "tools/pathb-proof/lib/sexp.rb"
+            - "tools/pathb-proof/lib/types.rb"
+            - "lean/lean-toolchain"
+            - "lean/RustModel/**"
+            - "lean/lakefile.lean"
             - "tests/rb-migration/setup-fetch/**"
             - "scripts/mrustc-*"
             - "scripts/monomir-*"
@@ -829,6 +854,132 @@ jobs:
           MRBBC_CROSS: ${{ steps.filter.outputs.mrbbc_cross }}
         run: ruby scripts/ci-scope.rb
 
+      # The tools that many legs share, built here once when their caches miss: Path B's code generator, the mrbbc lowerer,
+      # the driver's compiled helpers and the native C emitter. The legs restore each of them and build it themselves on a
+      # miss, and they start together: after a change to tools/mrbbc, tools/pathb-cg, bc2cpp or the runtime every leg built
+      # them at once (up to 50 runner-minutes of a run on main). Every leg waits for this job already, so it is no second
+      # wait for a runner, and when the caches hit it is two restores (a few seconds). The keys, paths and commands are those of the toolchain
+      # action, the mrbbc-lower action and the test and mrbbc jobs: change them together. Nothing here gates: a step that
+      # fails leaves the legs to build as before (continue-on-error).
+      - name: Cache keys of the shared tools
+        id: shared
+        if: >-
+          github.event_name != 'schedule' && (github.event_name == 'workflow_dispatch' || steps.paths.outputs.full_ci == 'true' ||
+          steps.filter.outputs.mrbbc == 'true' || steps.filter.outputs.bc2cpp == 'true' || steps.filter.outputs.mrustc == 'true')
+        continue-on-error: true
+        run: |
+          cxx=$(c++ --version | head -n 1 | tr -cd 'A-Za-z0-9.-')
+          echo "scripts=mrbbc-scripts-${{ runner.os }}-${{ runner.arch }}-$(ruby scripts/setup-mrbbc-scripts.rb --cache-key)-$cxx" >> "$GITHUB_OUTPUT"
+          echo "cg=pathb-cg-${{ runner.os }}-${{ runner.arch }}-$cxx-${{ hashFiles('tools/pathb-cg/**', 'scripts/pathb-cg.rb', 'scripts/pathb-ldrt.rb', 'be/nfcxx_ldrt.c') }}" >> "$GITHUB_OUTPUT"
+
+      # (restored, not looked up: what is fresh by its stamp is not built again when only one of the two missed)
+      - name: Restore the driver's compiled helpers (shared)
+        id: shared-scripts
+        if: steps.shared.outputs.scripts
+        continue-on-error: true
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            build/mrbbc-scripts
+            build/mrbbc/mrbbc_lower
+            build/mrbbc/mrbbc_lower.stamp
+            build/mrbbc-naraku/naraku/include
+            build/mrbbc-naraku/naraku/build/libnaraku.a
+          key: ${{ steps.shared.outputs.scripts }}
+
+      - name: Restore the native C emitter (shared)
+        id: shared-c-emit
+        if: steps.shared.outputs.scripts
+        continue-on-error: true
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            build/mrbbc-scripts/pathb-c-emit
+            build/mrbbc-scripts/pathb-c-emit.stamp
+          key: ${{ steps.shared.outputs.scripts }}-c-emit
+
+      - name: Whether the shared tools are built here
+        id: shared-build
+        if: steps.shared.outputs.scripts && (steps.shared-scripts.outputs.cache-hit != 'true' || steps.shared-c-emit.outputs.cache-hit != 'true')
+        run: echo "run=true" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Path B's code generator
+        id: shared-cg
+        if: steps.shared-build.outputs.run
+        continue-on-error: true
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            build/pathb-cg
+            build/pathb-ldrt
+          key: ${{ steps.shared.outputs.cg }}
+
+      - name: Build Path B's code generator
+        id: shared-cg-build
+        if: steps.shared-build.outputs.run
+        continue-on-error: true
+        timeout-minutes: 10
+        run: |
+          [ ! -f build/pathb-cg/pathb-cg ] || touch build/pathb-cg/pathb-cg
+          ruby scripts/pathb-cg.rb
+
+      - name: Save Path B's code generator
+        if: steps.shared-cg-build.outcome == 'success' && steps.shared-cg.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            build/pathb-cg
+            build/pathb-ldrt
+          key: ${{ steps.shared.outputs.cg }}
+
+      # (the helpers are built by bc2cpp, which needs the Gemfile's Prism)
+      - uses: ruby/setup-ruby@v1
+        if: steps.shared-build.outputs.run
+        continue-on-error: true
+        with:
+          ruby-version: "4.0"
+          bundler-cache: true
+
+      - uses: ./.github/actions/mrbbc-lower
+        if: steps.shared-build.outputs.run
+        continue-on-error: true
+
+      - name: Build the driver's compiled helpers and the native C emitter
+        id: shared-helpers
+        if: steps.shared-build.outputs.run
+        continue-on-error: true
+        timeout-minutes: 15
+        run: |
+          git submodule update --init --depth 1 3rd/mruby-onig-regexp 3rd/mruby-json 3rd/naraku
+          sudo apt-get install -y -qq libuv1-dev pkg-config
+          scripts/setup-mrbbc-scripts.sh --require
+          bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=pathb-c-emit
+          ruby scripts/setup-mrbbc-scripts.rb --all --script=pathb-c-emit --check
+
+      - name: Save the driver's compiled helpers
+        if: steps.shared-helpers.outcome == 'success' && steps.shared-scripts.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            build/mrbbc-scripts
+            build/mrbbc/mrbbc_lower
+            build/mrbbc/mrbbc_lower.stamp
+            build/mrbbc-naraku/naraku/include
+            build/mrbbc-naraku/naraku/build/libnaraku.a
+          key: ${{ steps.shared.outputs.scripts }}
+
+      - name: Save the native C emitter
+        if: steps.shared-helpers.outcome == 'success' && steps.shared-c-emit.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            build/mrbbc-scripts/pathb-c-emit
+            build/mrbbc-scripts/pathb-c-emit.stamp
+          key: ${{ steps.shared.outputs.scripts }}-c-emit
+
   # One suite per job. Each restores the Path B harness (build/pathb) from the cache and builds it on a miss (sccache serves
   # the unchanged EDG compiles), as the test job's Path B legs do. There is no build job before them: the harness's inputs
   # (be/, scripts/setup-pathb.sh, the EDG revision) seldom change, so the cache nearly always hits, and a separate job only
@@ -856,6 +1007,8 @@ jobs:
               tests/ehshim/run.sh
               NFCXX_BACKEND=pathb tests/lib/run.sh
               ASAN_BACKEND=pathb tests/asan/run.sh
+          # Stage 3 is three legs: in one they took 47 minutes, the longest of the run by 10. The suites of each leg are in
+          # the order they had there, and each leg installs what was installed before its first suite.
           - name: Path B stage 3 (IR to QBE translation validation) and hosted Path B (NFCXX_PATH=b)
             run: |
               # tests/qbe-as and tests/pathb-cg run riscv64 programs with these, and skip them without
@@ -865,11 +1018,19 @@ jobs:
               tests/qbe-as/run.sh
               tests/pathb-cg/run.sh
               sudo apt-get install -y -q --no-install-recommends gdb clang g++-aarch64-linux-gnu
+              tests/pathb-cg/no-qbe.sh
+              ruby tests/mrustc/check-asm-cut.rb
+              tests/pathb-qbe/hosted.sh
+              tests/pathb-qbe/static_linkage.sh
+          - name: Path B JIT (x86-64, riscv64 and aarch64 Mach-O)
+            run: |
+              sudo apt-get install -y -q --no-install-recommends g++-riscv64-linux-gnu qemu-user gdb clang g++-aarch64-linux-gnu
               tests/pathb-jit/all.sh
               PATHB_JIT_ARCH=riscv64 tests/pathb-jit/all.sh
               PATHB_JIT_ARCH=aarch64 PATHB_JIT_MACHO=1 tests/pathb-jit/all.sh   # macOS's objects and calling convention
-              tests/pathb-cg/no-qbe.sh
-              ruby tests/mrustc/check-asm-cut.rb
+          - name: Path B code generator on other targets, debug information and the vectorizer
+            run: |
+              sudo apt-get install -y -q --no-install-recommends g++-riscv64-linux-gnu qemu-user gdb clang g++-aarch64-linux-gnu
               tests/pathb-cg/cross.sh arm64
               tests/pathb-cg/cross.sh rv64
               PATHB_CG_REQUIRE=1 PATHB_CG_FUZZ=100 tests/pathb-cg/cross.sh i386
@@ -880,9 +1041,14 @@ jobs:
               tests/vectorize/run.sh
               tests/vectorize/packed.sh
               tests/vectorize/options.sh
+              tests/vectorize/wide.sh
+              tests/vectorize/mulh.sh
+              tests/vectorize/window.sh
+              tests/vectorize/stride.sh
+              tests/vectorize/gather.sh
+              tests/vectorize/zmm.sh
+              tests/vectorize/fits.sh
               tests/vectorize/assoc/run.sh
-              tests/pathb-qbe/hosted.sh
-              tests/pathb-qbe/static_linkage.sh
           - name: Safe pointers (-fsafe-pointers, with the sweep of the Path B probes)
             # tests/pathb-qbe/cases/gaps_regex.cpp takes about 275 s to compile on a developer machine, so it
             # ran into the default 300 s Path B limit on the CI runner. The limit is raised for this step only.
@@ -892,11 +1058,15 @@ jobs:
             run: |
               sudo apt-get install -y -q spirv-tools libvulkan-dev mesa-vulkan-drivers
               scripts/setup-shokado.sh
+              # the SPIR-V emitter as a native program: the suites run it once per program
+              bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=pathb-spirv-emit
               [ -d "$HOME/.local/share/pw/node_modules/playwright" ] || npm install --prefix "$HOME/.local/share/pw" playwright
               # --with-deps runs apt-get update and stops on a failed source: drop the image's Microsoft ones, which answer 403
               sudo grep -lr packages.microsoft.com /etc/apt/sources.list.d | xargs -r sudo rm -f
               "$HOME/.local/share/pw/node_modules/.bin/playwright" install --with-deps chromium
               NFCXX_PLAYWRIGHT="$HOME/.local/share/pw/node_modules/playwright" tests/sycl/run.sh
+              # C++ AMP (lib/amp) over the same runtimes: host path and lavapipe.
+              tests/amp/run.sh
               # The uop WGSL cases on the same Chromium (SwiftShader); it needs no Path B, only this browser.
               NFCXX_PLAYWRIGHT="$HOME/.local/share/pw/node_modules/playwright" UOP_WGSL_RUNNER=playwright UOP_WGSL_REQUIRE=1 \
                 tests/uop/wgsl/run.sh
@@ -935,6 +1105,13 @@ jobs:
           # the runner has 4 cores and 16 GB, and the harness links with -flto, so do not oversubscribe it
           PATHB_JOBS: "4"
         run: scripts/setup-pathb.sh
+
+      # for the native SPIR-V emitter's build (the SYCL leg): the Gemfile's Prism
+      - uses: ruby/setup-ruby@v1
+        if: matrix.playwright
+        with:
+          ruby-version: "4.0"
+          bundler-cache: true
 
       - name: Restore Playwright Chromium cache
         if: matrix.playwright
@@ -1150,6 +1327,37 @@ jobs:
       - name: Suites of the Rust route
         run: tests/mrustc/run-all.sh
 
+      - name: Install Lean (elan, the toolchain of lean/lean-toolchain)
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o elan-init.sh
+          sh elan-init.sh -y --default-toolchain "$(cat lean/lean-toolchain)"
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      # Borrow-checked Path B IR as Lean definitions (scripts/pathb-to-lean.rb): C++ through the Path B harness's front
+      # end, Rust through mrustc.
+      - name: Submodule (the C++ front end)
+        run: git submodule update --init --depth 1 3rd/edg
+
+      - name: Path B harness cache key
+        id: pathb-key
+        run: echo "edg=$(git rev-parse HEAD:3rd/edg)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the Path B harness
+        id: harness
+        uses: actions/cache@v6
+        with:
+          path: build/pathb
+          key: pathb-${{ runner.os }}-${{ steps.pathb-key.outputs.edg }}-${{ hashFiles('be/**', 'scripts/edg-repro.rb', 'scripts/setup-pathb.sh') }}
+
+      - name: Build the Path B harness
+        if: steps.harness.outputs.cache-hit != 'true'
+        env:
+          PATHB_JOBS: "4"
+        run: scripts/setup-pathb.sh
+
+      - name: C++ and Rust functions as Lean definitions
+        run: tests/pathb-lean/run.sh
+
   # The linker (scripts/nfld.rb, docs/notes/nfld.md): its options and refusals, programs of gcc, clang, rustc and go, and real programs
   # (pathb-cg, Lua), each against the system's linker. On Ubuntu 24.04 with the native build, which must write what Ruby
   # writes; on 22.04 in Ruby alone, for its older compilers, C library and binutils. On arm64 (its own relocations, tests/nfld/aarch64.sh)
@@ -1258,8 +1466,8 @@ jobs:
     needs: pathb-changes
     if: github.event_name != 'schedule' && needs.pathb-changes.outputs.mrbbc_changed == 'true'
     runs-on: ubuntu-24.04
-    # the slowest leg is the value 8 runtime suite: about 20 minutes (27 on a slow runner)
-    timeout-minutes: 45
+    # the slowest leg is the value 8 runtime suite: 33 to 39 minutes, past 45 on a slow runner
+    timeout-minutes: 60
     env:
       RUBY_YJIT_ENABLE: "1"
     strategy:
@@ -1300,8 +1508,8 @@ jobs:
       # The native builds of scripts/pathb-qbe-emit.rb and, for MRBBC_BACKEND=c, scripts/pathb-c-emit.rb, which
       # tests/mrbbc/lower/run.sh runs once per program (scripts/mrb.rb --which): about 8 ms against 300 ms under CRuby with
       # Bundler. The QBE emitter is restored from the test job's cache of the driver's compiled helpers when that has been
-      # saved (same key; restore only, the test job's mrbbc legs save it), else built here; the C emitter, not a driver helper, is built
-      # here (about 15 s).
+      # saved (same key; restore only, the test job's mrbbc legs save it), else built here; the C emitter, not a driver helper, is
+      # built here and kept in a cache of its own (below).
       - name: Cache key of the driver's compiled helpers
         id: mrbbc-key
         run: echo "key=mrbbc-scripts-${{ runner.os }}-${{ runner.arch }}-$(ruby scripts/setup-mrbbc-scripts.rb --cache-key)-$(c++ --version | head -n 1 | tr -cd 'A-Za-z0-9.-')" >> "$GITHUB_OUTPUT"
@@ -1321,20 +1529,44 @@ jobs:
       - uses: ./.github/actions/mrbbc-lower
         if: steps.mrbbc-scripts.outputs.cache-hit != 'true'
 
+      # The C emitter is no driver helper, so the cache above has not got it, and its build took each leg about 85 s of every
+      # run. It has a cache of its own under the same key (which covers its sources): the first leg to build it saves it, at
+      # once, and the --check below trusts a restored one by its stamp, as it does the QBE emitter.
+      - name: Restore the native C emitter
+        id: c-emit
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            build/mrbbc-scripts/pathb-c-emit
+            build/mrbbc-scripts/pathb-c-emit.stamp
+          key: ${{ steps.mrbbc-key.outputs.key }}-c-emit
+
       - name: Native QBE and C emitters
         run: |
           # pathb-c-emit first: its build (re)builds build/mrbbc/mrbbc_lower when the restored one is older than the checkout's
           # sources, which would leave a pathb-qbe-emit checked before it stale; checked after, it is refreshed (or rebuilt)
+          # libuv's development files: the emitters' build links them, and so do suites of these legs (mrbrt_uv.c), which had
+          # them only because the C emitter was built in every run
+          sudo apt-get install -y -qq libuv1-dev pkg-config
           ruby scripts/setup-mrbbc-scripts.rb --script=pathb-c-emit --script=pathb-qbe-emit --check || {
-            sudo apt-get install -y -qq libuv1-dev pkg-config
             bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=pathb-c-emit --script=pathb-qbe-emit
           }
           test -n "$(scripts/mrb.rb --which scripts/pathb-qbe-emit.rb)"
           test -n "$(scripts/mrb.rb --which scripts/pathb-c-emit.rb)"
 
+      - name: Save the native C emitter
+        if: steps.c-emit.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            build/mrbbc-scripts/pathb-c-emit
+            build/mrbbc-scripts/pathb-c-emit.stamp
+          key: ${{ steps.c-emit.outputs.cache-primary-key }}
+
       - name: Install Arm cross compilers and emulators
-        if: matrix.arm
-        timeout-minutes: 10
+        if: matrix.arm && matrix.tools != 'nix'
+        # the install is network-bound: a slow apt mirror took 10 minutes on a main run (the apt options already retry)
+        timeout-minutes: 20
         run: |
           apt_options=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
           sudo apt-get "${apt_options[@]}" update || true
@@ -1342,12 +1574,73 @@ jobs:
             gcc-arm-linux-gnueabihf libc6-dev-armhf-cross qemu-user \
             qemu-system-arm gcc-arm-none-eabi libnewlib-arm-none-eabi
 
+      # The Cortex-M4 legs (tools: nix in .github/ci-mrbbc-matrix.yml) take arm-none-eabi-gcc with newlib and qemu-system-arm
+      # from the flake's cortexM4Tools, built from the nixpkgs its flake.lock pins, so the versions are the lock's. Nix is
+      # installed as tests/nix-package's stock-nix job does it: the single-user nix-bin package, on a store the runner owns.
+      - name: Install Nix for the Cortex-M4 tools
+        if: matrix.tools == 'nix'
+        timeout-minutes: 20
+        run: |
+          apt_options=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+          sudo apt-get "${apt_options[@]}" update || true
+          sudo apt-get "${apt_options[@]}" install -y --no-install-recommends nix-bin
+          sudo mkdir -p /nix/store /nix/var/nix && sudo chown -R "$(id -u):$(id -g)" /nix
+
+      - name: Build the Cortex-M4 tools from the flake
+        if: matrix.tools == 'nix'
+        timeout-minutes: 30
+        run: |
+          out=$(nix --extra-experimental-features 'nix-command flakes' build --no-link --print-out-paths .#cortexM4Tools)
+          echo "$out/bin" >> "$GITHUB_PATH"
+          "$out/bin/arm-none-eabi-gcc" --version | head -1
+          "$out/bin/qemu-system-arm" --version | head -1
+
+      # The Cortex-M4 legs compile the runtime trimmed to each fixture, 86% of a traced run's time. lower/run.sh keeps the
+      # objects in MRBBC_RT_OBJ_CACHE by a digest of the preprocessed source, the compiler's version and the flags, so an
+      # object from an earlier run is taken only for the same code: a run that changed nothing the runtime is made of
+      # compiles none. Each leg has its own cache (its fixtures' objects); a run saves it only when it compiled an object,
+      # after dropping the ones it did not use.
+      - name: Key of the trimmed runtimes
+        if: matrix.arm
+        id: rt-obj
+        env:
+          LEG: ${{ matrix.name }}
+        run: |
+          echo "leg=$(printf %s "$LEG" | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+          mkdir -p build/mrbbc/rt-obj-cache && touch "$RUNNER_TEMP/rt-obj-start"
+
+      - name: Restore the trimmed runtimes
+        if: matrix.arm
+        uses: actions/cache/restore@v6
+        with:
+          path: build/mrbbc/rt-obj-cache
+          key: mrbbc-rt-obj-${{ steps.rt-obj.outputs.leg }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: mrbbc-rt-obj-${{ steps.rt-obj.outputs.leg }}-
+
       - name: mrbbc ${{ matrix.name }}
+        env:
+          MRBBC_RT_OBJ_CACHE: ${{ matrix.arm && format('{0}/build/mrbbc/rt-obj-cache', github.workspace) || '' }}
         run: |
           set -o pipefail
           {
           ${{ matrix.run }}
           } 2>&1 | tee "$RUNNER_TEMP/mrbbc.log"
+
+      - name: Drop the trimmed runtimes this run did not use
+        if: matrix.arm
+        id: rt-obj-used
+        run: |
+          [ -f build/mrbbc/rt-obj-cache/.changed ] || exit 0
+          find build/mrbbc/rt-obj-cache -name '*.o' ! -newer "$RUNNER_TEMP/rt-obj-start" -delete
+          rm -f build/mrbbc/rt-obj-cache/.changed
+          echo "save=true" >> "$GITHUB_OUTPUT"
+
+      - name: Save the trimmed runtimes
+        if: matrix.arm && steps.rt-obj-used.outputs.save == 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: build/mrbbc/rt-obj-cache
+          key: mrbbc-rt-obj-${{ steps.rt-obj.outputs.leg }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Summary
         if: always()
@@ -1367,10 +1660,16 @@ jobs:
     timeout-minutes: 60
     strategy:
       fail-fast: false
-      # The prelude's programs, 436 builds of the whole prelude, took 47 of the job's 53 minutes beside the other tests on one machine.
+      # The prelude's programs, 436 builds of the whole prelude, took 47 of the job's 53 minutes beside the other tests on one machine,
+      # and 28 minutes on one of their own: they are two shards (MRBBC_PRELUDE_SHARD).
       matrix:
-        part: [prelude, rest]
-    name: mrbc-rb (${{ matrix.part }})
+        include:
+          - part: prelude
+            shard: 1/2
+          - part: prelude
+            shard: 2/2
+          - part: rest
+    name: mrbc-rb (${{ matrix.part }}${{ matrix.shard && format(' {0}', matrix.shard) || '' }})
     env:
       RUBY_YJIT_ENABLE: "1"
     steps:
@@ -1422,7 +1721,8 @@ jobs:
           git submodule update --init --depth 1 3rd/naraku
           bash tests/mrbbc/runtime/naraku.sh > /dev/null
           bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=pathb-qbe-emit  # (half the time of each build under Ruby)
-          MRBBC_PRELUDE_NATIVE=1 bundle exec ruby tests/bc2cpp/mrbbc_prelude.rb
+          MRBBC_PRELUDE_NATIVE=1 MRBBC_PRELUDE_SHARD=${{ matrix.shard }} bundle exec ruby tests/bc2cpp/mrbbc_prelude.rb
+          [ "${{ matrix.shard }}" != 1/2 ] || bundle exec ruby tests/bc2cpp/mrbbc_attr_link_default.rb
 
       - name: mrbbc backend lowering and runtime
         if: matrix.part == 'rest'
@@ -1440,6 +1740,7 @@ jobs:
           bundle exec ruby tests/bc2cpp/mrbbc_uv.rb
           NFCXX_DRIVER_MRBBC_REQUIRE=1 bash tests/driver-mrbbc/run.sh
           bundle exec ruby tests/bc2cpp/mrbbc_c_stream.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_qbe_split.rb
           bundle exec ruby tests/bc2cpp/mrbbc_eval_bake.rb
           bundle exec ruby tests/bc2cpp/mrbbc_host_io.rb
           bundle exec ruby tests/bc2cpp/mrbbc_call.rb

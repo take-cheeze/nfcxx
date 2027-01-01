@@ -23,23 +23,30 @@
     tests/cxx-driver/run.sh
     tests/nfcc/run.sh
     tests/nfcc/response-file.sh
+    tests/container/run.sh
     tests/pathb-kernel/run.sh
     tests/pathb-i386/run.sh
     tests/pathb-i386/realmode.sh
     tests/determinism/run.sh
     tests/determinism/reproducible.sh
     tests/float-to-int/run.sh
-- name: driver suites (tests/driver-*, tests/nfcxx-*, tests/pathb-cc, tests/pathb-omp, tests/pathb-nested, tests/pathb-memory, tests/pathb-cint; Path B and gcc options)
+- name: driver suites (tests/driver-*, tests/nfcxx-*, tests/pathb-cc, tests/pathb-omp, tests/pathb-nested, tests/pathb-memory, tests/pathb-float, tests/pathb-cint, tests/objcheck, tests/pathb-fpatch; Path B and gcc options)
   pathb: true
   mrbbc: true   # the driver as it is installed: with its compiled helpers
   run: |
+    # the compiled helpers' own suite (tests/driver-suites.sh leaves it out): in this leg only, on the helpers that every
+    # leg restores from the one cache
+    NFCXX_DRIVER_MRBBC_REQUIRE=1 bash tests/driver-mrbbc/run.sh
     tests/driver-suites.sh
     bash tests/pathb-cc/run.sh
     bash tests/pathb-omp/run.sh
     bash tests/pathb-nested/run.sh
     bash tests/pathb-memory/run.sh
+    bash tests/pathb-float/run.sh
     bash tests/pathb-cint/run.sh
     NFCXX_BACKEND=pathb tests/cxx-driver/run.sh
+    bash tests/objcheck/run.sh   # cached and incremental builds against clean ones (docs/notes/cxx-driver.md)
+    bash tests/pathb-fpatch/run.sh
 - name: "mruby scripts and lean-pathb (Lean LCNF to Path B: runtime, tier, Lean-generated fixtures)"
   # No Path B harness on purpose: with it, tests/mruby's pathb-qbe-emit oracle (tests/mruby/oracle) refuses file-scope asm
   # (exit 3) that scripts/pathb-qbe-emit.rb accepts (exit 0). lean-pathb does not need it either.

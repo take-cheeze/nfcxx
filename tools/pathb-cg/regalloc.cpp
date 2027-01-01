@@ -360,6 +360,10 @@ struct Alloc_ {
           if (room[c] <= 0 || remat[v] || (loops[k].call && !kept(v))) return;
         } else if (c == 1 && !kept(v) && loops[k].call && dist > 24)
           return;
+        else if (remat[v] && loops[k].call) {
+          const MIns &m = made[remat[v] - 1];
+          if (!m.fp && m.op == MLea && m.mem.slot >= 0) return;
+        }
       } else {
         if (!in) return;
         if (in < npred) {
@@ -589,15 +593,16 @@ struct Alloc_ {
           while ((int)inr[c].size() + nd > mc.count[c]) event(i, EvictAfter, farthest(c, [&](int32_t) { return true; }));
         }
         if (x.op == MCall) {
-          // mips: an address in the frame, or a small number, is one instruction wherever it is made: it takes no register over
-          // the call (which would be one that the function has to save), and is made again behind it
+          // mips / x86-64: an address in the frame (or on mips, a small number) is one instruction wherever it is made:
+          // it takes no register over the call (which would be one that the function has to save), and is made again behind it
           std::vector<int32_t> &again = sc.belady_again;
           again.clear();
           for (auto &w : inr)
             for (int32_t v : w) {
               const MIns *m = remat[v] ? &made[remat[v] - 1] : nullptr;
-              if (mc.arch == MP && m && !m->fp && v != x.d && v != x.d2 &&
-                  ((m->op == MImm && m->imm >= -32768 && m->imm < 65536) || (m->op == MLea && m->mem.slot >= 0)))
+              if (m && !m->fp && v != x.d && v != x.d2 &&
+                  ((mc.arch == MP && m->op == MImm && m->imm >= -32768 && m->imm < 65536) ||
+                   ((mc.arch == MP || mc.arch == X64) && m->op == MLea && m->mem.slot >= 0)))
                 again.push_back(v);
               else cross[v] = 1;
             }
@@ -752,7 +757,7 @@ struct Alloc_ {
     size_t nobjs = 0;
     for (size_t i = 0; i < vals.size(); i++) {
       if (find((int32_t)i) != (int32_t)i) continue;
-      uint32_t size = f.cls[vals[i]] >= X ? bytes(f.cls[vals[i]]) : mc.word;   // (a phi and its arguments are of one class)
+      uint32_t size = f.cls[vals[i]] >= X ? bytes(f.cls[vals[i]]) : f.cls[vals[i]] == D ? 8 : mc.word;   // (a phi and its arguments are of one class)
       size_t o = 0;
       size_t from = nobjs > 64 ? nobjs - 64 : 0;
       for (o = from; o < nobjs; o++)
@@ -852,14 +857,17 @@ struct Alloc_ {
     reg[v] = NoReg;
   }
 
-  static uint8_t bytes(uint8_t c) { return c == L || c == D ? 8 : c == X ? 16 : c == Y ? 32 : 4; }
+  static uint8_t bytes(uint8_t c) { return c == L || c == D ? 8 : c == X ? 16 : c == Y ? 32 : c == Z ? 64 : 4; }
+  bool rv32() const { return mc.word == 4 && mc.arch == R64; }
+  // the class of a word that goes through a float register: rv32's holds 4 bytes of it (fmv.w.x, flw, fsw), not 8
+  uint8_t infreg(uint8_t c) const { return rv32() && bytes(c) == 4 ? (uint8_t)S : (uint8_t)D; }
   void mov(int d, int s, uint8_t cls) {
     MIns i;
     bool df = isfreg(d), sf = isfreg(s);
     i.op = df == sf ? MMov : MFmov;
     i.fp = df;
     i.afp = sf;
-    i.sz = df != sf ? 8 : bytes(cls);
+    i.sz = df != sf ? rv32() ? 4 : 8 : bytes(cls);
     i.d = d + 1;
     i.a = s + 1;
     out->push_back(i);
@@ -917,7 +925,7 @@ struct Alloc_ {
       }
       if (any) continue;
       // a cycle: the first one's source aside
-      if (mc.word == 4 || (f.nofp && mem && !isfp(m[0].cls))) {   // (mc.itmp may be taken, XMM15 is not to be used)
+      if ((mc.word == 4 && mc.arch != R64) || (f.nofp && mem && !isfp(m[0].cls))) {   // (mc.itmp may be taken, XMM15 is not to be used)
         Loc d = m[0].d, s = m[0].s;
         MIns i;
         i.op = MXchg;
@@ -934,7 +942,7 @@ struct Alloc_ {
       int t = !mem && !isfreg(x.s.n) ? (int)mc.itmp : (int)mc.ftmp;
       Loc s = x.s;
       if (s.k == Loc::R) mov(t, s.n, isfp(x.cls) ? x.cls : (uint8_t)L);
-      else load(t, s.n, isfp(x.cls) ? x.cls : (uint8_t)(isfreg(t) ? D : L));
+      else load(t, s.n, isfp(x.cls) ? x.cls : isfreg(t) ? infreg(x.cls) : (uint8_t)L);
       for (Move &y : m)
         if (y.s == s) y.s = {Loc::R, t};
       held = t;
@@ -951,7 +959,7 @@ struct Alloc_ {
       return;
     }
     if (x.s.k == Loc::R) {
-      store(x.d.n, x.s.n, isfreg(x.s.n) && !isfp(x.cls) ? (uint8_t)D : x.cls);
+      store(x.d.n, x.s.n, isfreg(x.s.n) && !isfp(x.cls) ? infreg(x.cls) : x.cls);
       return;
     }
     if (x.s.k == Loc::C && made[x.s.n].op == MImm && !made[x.s.n].fp && (mc.amode ? (int32_t)made[x.s.n].imm == made[x.s.n].imm : !made[x.s.n].imm)) {
@@ -965,7 +973,7 @@ struct Alloc_ {
       out->push_back(i);
       return;
     }
-    if (mc.word == 4) {   // (without a register: the emitter's push and pop)
+    if (mc.word == 4 && mc.arch != R64) {   // (without a register: the emitter's push and pop)
       MIns i;
       if (x.s.k == Loc::C) i = made[x.s.n];
       else i.op = MMov, i.a = -(x.s.n + 1);
@@ -978,8 +986,8 @@ struct Alloc_ {
     if (x.s.k == Loc::C) remake(t, x.s.n);
     else if (t == held) {   // (through the other one, 8 bytes at a time, whatever they are)
       t = t == mc.itmp ? (int)mc.ftmp : (int)mc.itmp;
-      uint8_t c = t == mc.itmp ? L : D;
-      for (int at = 0; at < bytes(x.cls); at += 8) {
+      const uint8_t c = t == mc.itmp ? rv32() ? W : L : rv32() ? infreg(x.cls) : (uint8_t)D;
+      for (int at = 0; at < bytes(x.cls); at += bytes(c)) {
         load(t, x.s.n, c);
         out->back().mem.disp = at;
         store(x.d.n, t, c);
@@ -1030,7 +1038,7 @@ struct Alloc_ {
       if (!tied) {
         if (x.op == MAdd && x.b > 0 && !(busy & bit(x.b - 1)) && !(cross[d] && !(bit(x.b - 1) & mc.saved)) && (hintv[d] == b || (reg[hintv[d]] == NoReg && hint[d] == NoReg))) dr = x.b - 1;
         else if (x.op == MAdd && x.a > 0 && !(busy & bit(x.a - 1)) && !(cross[d] && !(bit(x.a - 1) & mc.saved)) && (hintv[d] == a || (reg[hintv[d]] == NoReg && hint[d] == NoReg))) dr = x.a - 1;
-        else dr = pick(d, 0);
+        else dr = pick(d, x.early && x.a > 0 ? bit(x.a - 1) : 0);
       }
       set(d, dr);
       x.d = dr + 1;
@@ -1429,7 +1437,7 @@ struct Alloc_ {
     for (const MBlk &b : f.blk)
       if (b.zero) succs(b, [&](int32_t s) {
         for (const Live &l : bi[s].in)
-          if (f.cls[l.v] == Y) throw Error{"a vector of 32 bytes behind its loop"};
+          if (f.cls[l.v] == Y || f.cls[l.v] == Z) throw Error{"a vector of 32 bytes or more behind its loop"};
       });
     belady();
     slots();

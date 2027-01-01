@@ -9,7 +9,6 @@
 #include <ctime>
 #include <fstream>
 #include <functional>
-#include <regex>
 #include <filesystem>
 #include <set>
 #include <sstream>
@@ -22,7 +21,9 @@
 #include <dirent.h>
 #include <sys/wait.h>
 #include <sys/stat.h>
+#include <fnmatch.h>
 #include <sys/types.h>
+#include <sys/utsname.h>
 #include <unistd.h>
 #endif
 
@@ -80,21 +81,19 @@ std::vector<std::string> list_of(Impl& I, Task& t, const std::string& var) {
   return v ? State::split_list(*v, true) : std::vector<std::string>();
 }
 
-std::regex make_regex(const std::string& re) {
-  try {
-    return std::regex(regex_syntax(re), std::regex::ECMAScript);
-  } catch (const std::regex_error&) {
-    err("Regular expression \"" + re + "\" cannot compile");
-  }
+Regex make_regex(const std::string& re) {
+  Regex r;
+  if (!r.compile(re)) err("Regular expression \"" + re + "\" cannot compile");
+  return r;
 }
 
-void set_matches(Impl& I, Task& t, const std::smatch* m) {
-  for (int k = 0; k < 10; ++k) {
+void set_matches(Impl& I, Task& t, const std::string& in, const Regex::Match* m) {
+  for (int k = 0; k < Regex::max_groups; ++k) {
     std::string n = "CMAKE_MATCH_" + std::to_string(k);
-    if (m && k < static_cast<int>(m->size()) && (*m)[k].matched) I.set_var(t, n, (*m)[k].str());
+    if (m && m->matched(k)) I.set_var(t, n, m->str(in, k));
     else if (I.var(t, n)) I.unset_var(t, n);
   }
-  I.set_var(t, "CMAKE_MATCH_COUNT", m ? std::to_string(m->size() - 1) : "0");
+  I.set_var(t, "CMAKE_MATCH_COUNT", m ? std::to_string(m->groups - 1) : "0");
 }
 
 std::string cur_source(Impl& I, Task& t) {
@@ -136,6 +135,13 @@ void b_set(Impl& I, Task& t, const Cmd&, Args& a) {
       e.type = type;
       e.doc = doc;
     } else if (it->second.type == "UNINITIALIZED") {
+      // a -D value without a type: a relative path is taken from where cmake runs
+      if ((type == "PATH" || type == "FILEPATH") && !it->second.value.empty() && it->second.value[0] != '/' &&
+          it->second.value.find(';') == std::string::npos) {
+        std::error_code ec;
+        const std::string cwd = std::filesystem::current_path(ec).string();
+        if (!ec && std::filesystem::exists(it->second.value, ec)) it->second.value = I.abs_path(cwd, it->second.value);
+      }
       it->second.type = type;
       it->second.doc = doc;
     }
@@ -357,20 +363,18 @@ void b_math(Impl& I, Task& t, const Cmd&, Args& a) {
 }
 
 // ---- string -----------------------------------------------------------------------------------------------------------
-std::string regex_replace_cmake(const std::string& in, const std::regex& re, const std::string& repl) {
+std::string regex_replace_cmake(const std::string& in, const Regex& re, const std::string& repl) {
   std::string out;
-  auto b = in.cbegin();
-  std::smatch m;
-  bool first = true;
-  while (std::regex_search(b, in.cend(), m, re, first ? std::regex_constants::match_default : std::regex_constants::match_prev_avail)) {
-    first = false;
-    out.append(b, m[0].first);
+  std::size_t b = 0;
+  Regex::Match m;
+  while (re.search(in, m, b)) {
+    out.append(in, b, m.begin() - b);
     for (std::size_t k = 0; k < repl.size(); ++k) {
       if (repl[k] == '\\' && k + 1 < repl.size()) {
         char d = repl[k + 1];
         if (std::isdigit(static_cast<unsigned char>(d))) {
           std::size_t g = static_cast<std::size_t>(d - '0');
-          if (g < m.size()) out += m[g].str();
+          if (g < Regex::max_groups) out += m.str(in, static_cast<int>(g));
           ++k;
           continue;
         }
@@ -382,18 +386,18 @@ std::string regex_replace_cmake(const std::string& in, const std::regex& re, con
       }
       out += repl[k];
     }
-    if (m[0].length() == 0) {
-      if (m[0].second == in.cend()) {
-        b = in.cend();
+    if (m.end() == m.begin()) {
+      if (m.end() == in.size()) {
+        b = in.size();
         break;
       }
-      out += *m[0].second;
-      b = m[0].second + 1;
+      out += in[m.end()];
+      b = m.end() + 1;
     } else {
-      b = m[0].second;
+      b = m.end();
     }
   }
-  out.append(b, in.cend());
+  out.append(in, b, std::string::npos);
   return out;
 }
 
@@ -679,27 +683,27 @@ void b_string(Impl& I, Task& t, const Cmd&, Args& a) {
   } else if (sub == "REGEX") {
     need(a, 4, "string");
     const std::string& mode = a[1];
-    std::regex re = make_regex(a[2]);
+    Regex re = make_regex(a[2]);
     if (mode == "MATCH") {
       std::string in = join(a, 4, std::string::npos, "");
-      std::smatch m;
-      if (std::regex_search(in, m, re)) {
-        set_matches(I, t, &m);
-        out(a[3], m[0].str());
+      Regex::Match m;
+      if (re.search(in, m)) {
+        set_matches(I, t, in, &m);
+        out(a[3], m.str(in));
       } else {
-        set_matches(I, t, nullptr);
+        set_matches(I, t, in, nullptr);
         out(a[3], "");
       }
     } else if (mode == "MATCHALL") {
       std::string in = join(a, 4, std::string::npos, "");
       std::vector<std::string> all;
-      std::smatch last;
-      for (auto it = std::sregex_iterator(in.begin(), in.end(), re); it != std::sregex_iterator(); ++it) {
-        if (it->length(0) == 0) err("string sub-command REGEX, mode MATCHALL regex \"" + a[2] + "\" matched an empty string.");
-        all.push_back(it->str());
-        last = *it;
+      Regex::Match m, last;
+      for (std::size_t from = 0; re.search(in, m, from); from = m.end()) {
+        if (m.end() == m.begin()) err("string sub-command REGEX, mode MATCHALL regex \"" + a[2] + "\" matched an empty string.");
+        all.push_back(m.str(in));
+        last = m;
       }
-      set_matches(I, t, all.empty() ? nullptr : &last);
+      set_matches(I, t, in, all.empty() ? nullptr : &last);
       out(a[3], join(all));
     } else if (mode == "REPLACE") {
       need(a, 5, "string");
@@ -935,11 +939,11 @@ void b_list(Impl& I, Task& t, const Cmd&, Args& a) {
     if (I.var(t, var)) store(L);
   } else if (sub == "FILTER") {
     if (a.size() != 5 || a[3] != "REGEX" || (a[2] != "INCLUDE" && a[2] != "EXCLUDE")) err("list sub-command FILTER requires INCLUDE|EXCLUDE REGEX <regex>");
-    std::regex re = make_regex(a[4]);
+    Regex re = make_regex(a[4]);
     bool inc = a[2] == "INCLUDE";
     std::vector<std::string> r;
     for (auto& e : L)
-      if (std::regex_search(e, re) == inc) r.push_back(e);
+      if (re.search(e) == inc) r.push_back(e);
     if (I.var(t, var)) store(r);
   } else if (sub == "TRANSFORM") {
     need(a, 3, "list");
@@ -971,14 +975,14 @@ void b_list(Impl& I, Task& t, const Cmd&, Args& a) {
         std::fill(sel.begin(), sel.end(), false);
         for (long long i = n[0]; i <= n[1] && i < sz; i += step) sel[static_cast<std::size_t>(i)] = true;
       } else if (a[k] == "REGEX" && k + 1 < a.size()) {
-        std::regex re = make_regex(a[k + 1]);
-        for (std::size_t i = 0; i < L.size(); ++i) sel[i] = std::regex_search(L[i], re);
+        Regex re = make_regex(a[k + 1]);
+        for (std::size_t i = 0; i < L.size(); ++i) sel[i] = re.search(L[i]);
         k += 2;
       } else {
         err("list sub-command TRANSFORM, '" + a[k] + "': unexpected argument(s).");
       }
     }
-    std::regex rre;
+    Regex rre;
     if (action == "REPLACE") rre = make_regex(aa[0]);
     for (std::size_t i = 0; i < L.size(); ++i) {
       if (!sel[i]) continue;
@@ -1029,7 +1033,8 @@ void b_cmake_parse_arguments(Impl& I, Task& t, const Cmd&, Args& a) {
       in.push_back(v ? *v : "");
     }
   } else {
-    in.assign(a.begin() + static_cast<long>(k) + 4, a.end());
+    for (std::size_t i = k + 4; i < a.size(); ++i)
+      for (std::string& item : State::split_list(a[i])) in.push_back(std::move(item));
   }
   std::map<std::string, std::vector<std::string>> vals;
   std::map<std::string, bool> seen;
@@ -1175,6 +1180,21 @@ bool try_keyword(const std::string& k) {
 }
 
 // The keyword sections of try_compile / try_run, from a[first].
+// One item of try_compile's LINK_LIBRARIES on the compiler's command line.
+void try_library(Impl& I, std::vector<std::string>& out, const std::string& l, int depth) {
+  if (l.empty() || depth > 8 || l == "debug" || l == "optimized" || l == "general") return;
+  if (Target* tg = I.find_target(l)) {
+    if (!tg->alias_of.empty()) return try_library(I, out, tg->alias_of, depth + 1);
+    if (const std::string at = imported_location(*tg, ""); !at.empty()) out.push_back(sh_quote(at));
+    for (const char* p : {"INTERFACE_LINK_OPTIONS", "INTERFACE_LINK_LIBRARIES"})
+      if (auto it = tg->props.find(p); it != tg->props.end())
+        for (const std::string& x : State::split_list(it->second)) try_library(I, out, x, depth + 1);
+    return;
+  }
+  if (l.compare(0, 2, "$<") == 0 || l.find("::") != std::string::npos) return;
+  out.push_back(sh_quote(l[0] == '-' || l.find('/') != std::string::npos ? l : "-l" + l));
+}
+
 TryOpts try_options(Impl& I, Task& t, Args& a, std::size_t first, const char* cmd) {
   TryOpts o;
   std::string section;
@@ -1195,14 +1215,18 @@ TryOpts try_options(Impl& I, Task& t, Args& a, std::size_t first, const char* cm
       if (name == "INCLUDE_DIRECTORIES") {
         for (const std::string& d : State::split_list(value)) o.flags.push_back("-I" + sh_quote(d));
       } else if (name == "COMPILE_DEFINITIONS") {
-        for (const std::string& d : State::split_list(value)) o.defs.push_back(d.compare(0, 2, "-D") == 0 ? d : "-D" + d);
+        for (const std::string& d : State::split_list(value)) o.defs.push_back(sh_quote(d));  // flags, as written
       } else if (name == "LINK_LIBRARIES") {
-        for (const std::string& l : State::split_list(value)) o.libs.push_back(sh_quote(l));
+        for (const std::string& l : State::split_list(value)) try_library(I, o.libs, l, 0);
       } else if (name.size() > 6 && name.compare(0, 5, "CMAKE") == 0 && name.find("FLAGS") != std::string::npos) {
         o.flags.push_back(value);
       }
-    } else if (section == "COMPILE_DEFINITIONS") o.defs.push_back(x.compare(0, 2, "-D") == 0 ? x : "-D" + x);
-    else if (section == "LINK_LIBRARIES") o.libs.push_back(sh_quote(x));
+    } else if (section == "COMPILE_DEFINITIONS") {
+      for (const std::string& d : State::split_list(x)) o.defs.push_back(sh_quote(d));
+    }
+    else if (section == "LINK_LIBRARIES") {
+      for (const std::string& l : State::split_list(x)) try_library(I, o.libs, l, 0);
+    }
     else if (section == "LINK_OPTIONS") o.link_opts.push_back(sh_quote(x));
     else if (section == "ARGS") o.run_args.push_back(sh_quote(x));
     else if (section == "OUTPUT_VARIABLE") o.out_var = x, section.clear();
@@ -1277,7 +1301,8 @@ void b_try_compile(Impl& I, Task& t, const Cmd&, Args& a) {
     std::ofstream(file, std::ios::binary) << text;
     o.srcs.insert(o.srcs.begin(), file);
   } else {
-    o = try_options(I, t, a, 3, "try_compile");
+    // SOURCES is itself a keyword section, so it is read with the others
+    o = try_options(I, t, a, a[2] == "SOURCES" ? 2 : 3, "try_compile");
     if (a[2] != "SOURCES") o.srcs.insert(o.srcs.begin(), I.abs_path(cur_source(I, t), a[2]));
     dir = try_dir(I, t, a[1]);
   }
@@ -1290,10 +1315,30 @@ void b_try_compile(Impl& I, Task& t, const Cmd&, Args& a) {
 
 void b_try_run(Impl& I, Task& t, const Cmd&, Args& a) {
   need(a, 4, "try_run");
-  TryOpts o = try_options(I, t, a, 4, "try_run");
-  o.srcs.insert(o.srcs.begin(), I.abs_path(cur_source(I, t), a[3]));
-  o.bindir = a[2];
-  std::string dir = try_dir(I, t, o.bindir);
+  // try_run(<run> <compile> [<bindir>] <srcfile> | SOURCES ... | SOURCE_FROM_VAR <name> <var> | ...)
+  auto from = [](const std::string& x) { return x == "SOURCE_FROM_VAR" || x == "SOURCE_FROM_CONTENT" || x == "SOURCE_FROM_FILE"; };
+  const std::size_t at = a[2] == "SOURCES" || from(a[2]) ? 2 : 3;
+  const std::string bindir = at == 3 ? a[2] : I.var(t, "CMAKE_CURRENT_BINARY_DIR").value_or(".");
+  TryOpts o;
+  std::string dir;
+  if (from(a[at])) {
+    need(a, at + 3, "try_run");
+    o = try_options(I, t, a, at + 3, "try_run");
+    o.bindir = bindir;
+    dir = try_dir(I, t, bindir);
+    std::string text;
+    if (a[at] == "SOURCE_FROM_VAR") text = I.var(t, a[at + 2]).value_or("");
+    else if (a[at] == "SOURCE_FROM_CONTENT") text = a[at + 2];
+    else if (!read_text(I, I.abs_path(cur_source(I, t), a[at + 2]), text)) err("try_run cannot read " + a[at + 2]);
+    const std::string file = dir + "/" + a[at + 1];
+    std::ofstream(file, std::ios::binary) << text;
+    o.srcs.insert(o.srcs.begin(), file);
+  } else {
+    o = try_options(I, t, a, a[at] == "SOURCES" ? at : at + 1, "try_run");
+    if (a[at] != "SOURCES") o.srcs.insert(o.srcs.begin(), I.abs_path(cur_source(I, t), a[at]));
+    o.bindir = bindir;
+    dir = try_dir(I, t, bindir);
+  }
   std::string exe = dir + "/cmTC_exe";
   ShellRun c = try_build(I, t, o, exe);
   bool compiled = c.status == 0;
@@ -1319,15 +1364,17 @@ void b_try_run(Impl& I, Task& t, const Cmd&, Args& a) {
 void b_export(Impl& I, Task& t, const Cmd&, Args& a) {
   need(a, 1, "export");
   if (a[0] == "PACKAGE") return;
-  if (a[0] != "TARGETS") err("export given no EXPORT option");
+  if (a[0] != "TARGETS" && a[0] != "EXPORT") err("export given no EXPORT option");
   Impl::BuildExport be;
   std::string file;
   for (std::size_t k = 1; k < a.size(); ++k) {
     if (a[k] == "NAMESPACE" && k + 1 < a.size()) be.ns = a[++k];
     else if (a[k] == "FILE" && k + 1 < a.size()) file = a[++k];
+    else if (a[0] == "EXPORT" && k == 1) be.set = a[k];
     else if (a[k] == "APPEND" || a[k] == "EXPORT_LINK_INTERFACE_LIBRARIES") {
     } else be.targets.push_back(a[k]);
   }
+  if (file.empty() && !be.set.empty()) file = be.set + ".cmake";
   if (file.empty()) err("export TARGETS requires FILE");
   be.file = I.abs_path(I.var(t, "CMAKE_CURRENT_BINARY_DIR").value_or("."), file);
   I.build_exports.push_back(std::move(be));
@@ -1364,7 +1411,10 @@ void b_add_subdirectory(Impl& I, Task& t, const Cmd& c, Args& a) {
   d->source = src;
   d->binary = bin;
   d->parent = parent;
-  for (const char* p : {"INCLUDE_DIRECTORIES", "COMPILE_DEFINITIONS", "COMPILE_OPTIONS", "LINK_OPTIONS", "LINK_DIRECTORIES"}) {
+  if (std::find(a.begin() + 1, a.end(), "EXCLUDE_FROM_ALL") != a.end() || parent->props.count("EXCLUDE_FROM_ALL"))
+    d->props["EXCLUDE_FROM_ALL"] = "1";
+  for (const char* p : {"INCLUDE_DIRECTORIES", "SYSTEM_INCLUDE_DIRECTORIES", "COMPILE_DEFINITIONS", "COMPILE_OPTIONS", "LINK_OPTIONS",
+                        "LINK_DIRECTORIES"}) {
     auto it = parent->props.find(p);
     if (it != parent->props.end()) d->props[p] = it->second;
   }
@@ -1415,6 +1465,39 @@ void b_cmake_language(Impl& I, Task& t, const Cmd& c, Args& a) {
 }
 
 // ---- policies and project ------------------------------------------------------------------------------------------
+// A policy the policy version ("<min>[...<max>]") reaches is NEW; a later one is unset. The version is kept in a variable,
+// so per directory, and so is CMP0128 (how -std is chosen).
+void policy_version(Impl& I, Task& t, const std::string& v) {
+  const std::size_t dots = v.find("...");
+  const std::string version = dots == std::string::npos ? v : v.substr(dots + 3);
+  I.set_var(t, "__nfcast_policy_version", version);
+  I.set_var(t, "__CMP0128", compare_versions(version, "3.22") >= 0 ? "NEW" : "OLD");
+}
+
+// The CMake version that introduced policy <number>, as `cmake --help-policy` says.
+const char* policy_introduced(int number) {
+  static const struct {
+    int first;
+    const char* version;
+  } table[] = {{0, "2.6"},    {12, "2.8"},   {24, "3.0"},   {51, "3.1"},   {55, "3.2"},   {57, "3.3"},   {64, "3.4"},   {66, "3.7"},
+               {67, "3.8"},   {68, "3.9"},   {70, "3.10"},  {72, "3.11"},  {73, "3.12"},  {76, "3.13"},  {82, "3.14"},  {89, "3.15"},
+               {95, "3.16"},  {98, "3.17"},  {103, "3.18"}, {109, "3.19"}, {115, "3.20"}, {121, "3.21"}, {127, "3.22"}, {129, "3.23"},
+               {130, "3.24"}, {140, "3.25"}, {143, "3.26"}, {144, "3.27"}, {152, "3.28"}};
+  const char* out = table[0].version;
+  for (const auto& row : table)
+    if (number >= row.first) out = row.version;
+  return out;
+}
+
+// cmake_policy(GET): what was SET, else CMAKE_POLICY_DEFAULT_<id>, else NEW if the policy version reaches it, else unset.
+std::string policy_value(Impl& I, Task& t, const std::string& id) {
+  if (auto it = I.policies.find(id); it != I.policies.end()) return it->second;
+  if (std::optional<std::string> d = I.var(t, "CMAKE_POLICY_DEFAULT_" + id); d && (*d == "NEW" || *d == "OLD")) return *d;
+  const std::string version = I.var(t, "__nfcast_policy_version").value_or("");
+  if (version.empty() || id.size() != 7) return "";
+  return compare_versions(version, policy_introduced(std::atoi(id.c_str() + 3))) >= 0 ? "NEW" : "";
+}
+
 void b_cmake_minimum_required(Impl& I, Task& t, const Cmd&, Args& a) {
   for (std::size_t k = 0; k + 1 < a.size(); ++k)
     if (a[k] == "VERSION") {
@@ -1422,6 +1505,7 @@ void b_cmake_minimum_required(Impl& I, Task& t, const Cmd&, Args& a) {
       std::size_t dots = v.find("...");
       std::string min = dots == std::string::npos ? v : v.substr(0, dots);
       I.set_var(t, "CMAKE_MINIMUM_REQUIRED_VERSION", min);
+      policy_version(I, t, v);
       return;
     }
   err("cmake_minimum_required called with incorrect arguments");
@@ -1432,11 +1516,24 @@ void b_cmake_policy(Impl& I, Task& t, const Cmd&, Args& a) {
   if (a[0] == "SET") {
     need(a, 3, "cmake_policy");
     I.policies[a[1]] = a[2];
+    if (a[1] == "CMP0128") I.set_var(t, "__CMP0128", a[2]);
+  } else if (a[0] == "VERSION" && a.size() > 1) {
+    policy_version(I, t, a[1]);
   } else if (a[0] == "GET") {
     need(a, 3, "cmake_policy");
-    auto it = I.policies.find(a[1]);
-    I.set_var(t, a[2], it == I.policies.end() ? "NEW" : it->second);
-  } else if (a[0] != "PUSH" && a[0] != "POP" && a[0] != "VERSION" && a[0] != "GET_WARNING") {
+    I.set_var(t, a[2], policy_value(I, t, a[1]));
+  } else if (a[0] == "PUSH") {
+    I.policy_stack.push_back({I.policies, I.var(t, "__nfcast_policy_version"), I.var(t, "__CMP0128")});
+  } else if (a[0] == "POP") {
+    if (I.policy_stack.empty()) err("cmake_policy POP without matching PUSH");
+    const Impl::PolicyScope saved = I.policy_stack.back();  // restored as saved: recomputing would undo a SET
+    I.policy_stack.pop_back();
+    I.policies = saved.set;
+    for (const auto& [name, value] : {std::pair{"__nfcast_policy_version", &saved.version}, std::pair{"__CMP0128", &saved.cmp0128}}) {
+      if (*value) I.set_var(t, name, **value);
+      else I.unset_var(t, name);
+    }
+  } else if (a[0] != "VERSION" && a[0] != "GET_WARNING") {
     err("given unknown first argument \"" + a[0] + "\"");
   }
 }
@@ -1447,6 +1544,9 @@ void enable_library_arch(Impl& I, Task& t, bool c_lang, bool cxx_lang) {
   // CMAKE_<LANG>_COMPILER_LOADED: the language is enabled (the Find modules test it)
   if (c_lang) I.set_var(t, "CMAKE_C_COMPILER_LOADED", "1");
   if (cxx_lang) I.set_var(t, "CMAKE_CXX_COMPILER_LOADED", "1");
+  // only for an enabled language: GenerateExportHeader takes CMAKE_COMPILER_IS_GNUCC with no version for an old GCC
+  if (c_lang && I.var(t, "CMAKE_C_COMPILER_ID").value_or("") == "GNU") I.set_var(t, "CMAKE_COMPILER_IS_GNUCC", "1");
+  if (cxx_lang && I.var(t, "CMAKE_CXX_COMPILER_ID").value_or("") == "GNU") I.set_var(t, "CMAKE_COMPILER_IS_GNUCXX", "1");
   // the GLOBAL property ENABLED_LANGUAGES, which the Check* modules test
   std::string& enabled = I.global_props["ENABLED_LANGUAGES"];
   for (const char* lang : {"C", "CXX"}) {
@@ -1479,16 +1579,29 @@ void enable_library_arch(Impl& I, Task& t, bool c_lang, bool cxx_lang) {
 #endif
 }
 
+// ASM: the C compiler assembles (CMake's default), and projects compare the two variables to see that it does
+void enable_asm(Impl& I, Task& t) {
+  auto put = [&](const char* name, const std::string& v) {
+    if (!I.cache.count(name)) I.cache[name] = CacheEntry{v, "INTERNAL", "ASM", {}};
+  };
+  put("CMAKE_ASM_COMPILER", I.var(t, "CMAKE_C_COMPILER").value_or("cc"));
+  put("CMAKE_ASM_COMPILER_ARG1", I.var(t, "CMAKE_C_COMPILER_ARG1").value_or(""));
+  put("CMAKE_ASM_COMPILER_ID", I.var(t, "CMAKE_C_COMPILER_ID").value_or(""));
+  put("__ASM_ENABLED", "1");
+}
+
 void b_enable_language(Impl& I, Task& t, const Cmd&, Args& a) {
-  for (const std::string& l : a)
+  for (const std::string& l : a) {
     if (l == "C" || l == "CXX") enable_library_arch(I, t, l == "C", l == "CXX");
+    if (l == "ASM") enable_asm(I, t);
+  }
 }
 
 void b_project(Impl& I, Task& t, const Cmd&, Args& a) {
   need(a, 1, "project");
   std::string name = a[0], version, desc, url;
   // the languages: the words after the name that are not keywords (LANGUAGES may precede them), C and CXX by default
-  bool c_lang = false, cxx_lang = false, any_lang = false;
+  bool c_lang = false, cxx_lang = false, any_lang = false, asm_lang = false;
   for (std::size_t k = 1; k < a.size(); ++k) {
     if ((a[k] == "VERSION" || a[k] == "DESCRIPTION" || a[k] == "HOMEPAGE_URL") && k + 1 < a.size()) {
       if (a[k] == "VERSION") version = a[k + 1];
@@ -1500,10 +1613,12 @@ void b_project(Impl& I, Task& t, const Cmd&, Args& a) {
       any_lang = true;
       if (a[k] == "C") c_lang = true;
       if (a[k] == "CXX") cxx_lang = true;
+      if (a[k] == "ASM") asm_lang = true;
     }
   }
   if (!any_lang) c_lang = cxx_lang = true;  // CMake enables C and CXX by default
   if (c_lang || cxx_lang) enable_library_arch(I, t, c_lang, cxx_lang);
+  if (asm_lang) enable_asm(I, t);
   Dir* d = I.dir_of(t);
   bool top = d == I.top_dir;
   auto both = [&](const std::string& suffix, const std::string& v) {
@@ -1554,7 +1669,7 @@ Props* props_for(Impl& I, Task* t, int scope, const std::string& obj, Dir* dir, 
       return &tg->props;
     }
     case SS: {
-      std::string p = I.abs_path(t ? cur_source(I, *t) : dir->source, obj);
+      std::string p = I.source_path(t ? cur_source(I, *t) : dir->source, obj);
       if (!create && !dir->sources.count(p)) return nullptr;
       return &dir->sources[p];
     }
@@ -1760,7 +1875,7 @@ std::optional<std::string> Impl::prop_get(int scope, Dir* d, const std::string& 
       return from_dirs(tg->dir);
     }
     case SS: {
-      auto it = d->sources.find(abs_path(d->source, obj));
+      auto it = d->sources.find(source_path(d->source, obj));
       if (it != d->sources.end()) {
         auto p = it->second.find(name);
         if (p != it->second.end()) return p->second;
@@ -1976,7 +2091,7 @@ void b_set_source_files_properties(Impl& I, Task& t, const Cmd&, Args& a) {
   if (dirs.empty()) dirs.push_back(I.dir_of(t));
   for (Dir* d : dirs)
     for (auto& f : files) {
-      Props& pr = d->sources[I.abs_path(cur_source(I, t), f)];
+      Props& pr = d->sources[I.source_path(cur_source(I, t), f)];
       for (auto k = p + 1; k != a.end(); k += 2) pr[*k] = *(k + 1);
     }
 }
@@ -2005,6 +2120,180 @@ void b_set_tests_properties(Impl& I, Task& t, const Cmd&, Args& a) {
   }
 }
 
+// source_group() only sorts files in IDE project trees.
+void b_source_group(Impl&, Task&, const Cmd&, Args&) {}
+
+// target_precompile_headers(): the PRECOMPILE_HEADERS properties, which the generator turns into one header per target and
+// language. REUSE_FROM names the target whose precompiled header this one takes.
+void b_target_precompile_headers(Impl& I, Task& t, const Cmd&, Args& a) {
+  need(a, 3, "target_precompile_headers");
+  Target* tg = I.find_target(a[0]);
+  if (!tg) err("Cannot specify precompile headers for target \"" + a[0] + "\" which is not built by this project.");
+  if (a[1] == "REUSE_FROM") {
+    if (!I.find_target(a[2])) err("REUSE_FROM target \"" + a[2] + "\" does not exist.");
+    tg->props["PRECOMPILE_HEADERS_REUSE_FROM"] = a[2];
+    return;
+  }
+  std::string scope;
+  for (std::size_t k = 1; k < a.size(); ++k) {
+    if (a[k] == "PUBLIC" || a[k] == "PRIVATE" || a[k] == "INTERFACE") {
+      scope = a[k];
+      continue;
+    }
+    if (scope.empty()) err("target_precompile_headers called with invalid arguments");
+    std::string h = a[k];  // <name> and "name" stay as they are; a path is made absolute
+    if (!h.empty() && h.front() != '<' && h.front() != '"' && h.compare(0, 2, "$<") != 0) h = I.abs_path(cur_source(I, t), h);
+    auto add = [&](const char* prop) { tg->props[prop] += (tg->props[prop].empty() ? "" : ";") + h; };
+    if (scope != "INTERFACE") add("PRECOMPILE_HEADERS");
+    if (scope != "PRIVATE") add("INTERFACE_PRECOMPILE_HEADERS");
+  }
+}
+
+// cmake_host_system_information(RESULT <var> QUERY <key>...): the keys that configure scripts ask for.
+void b_cmake_host_system_information(Impl& I, Task& t, const Cmd&, Args& a) {
+  need(a, 4, "cmake_host_system_information");
+  if (a[0] != "RESULT" || a[2] != "QUERY") err("cmake_host_system_information: expected RESULT <variable> QUERY <key>...");
+  std::string out;
+  for (std::size_t k = 3; k < a.size(); ++k) {
+    const std::string& q = a[k];
+    std::string v;
+#if defined(__unix__) || defined(__APPLE__)
+    struct utsname u;
+    bool have = uname(&u) == 0;
+    if (q == "NUMBER_OF_LOGICAL_CORES" || q == "NUMBER_OF_PHYSICAL_CORES") v = std::to_string(sysconf(_SC_NPROCESSORS_ONLN));
+    else if (q == "HOSTNAME" || q == "FQDN") v = have ? u.nodename : "";
+    else if (q == "OS_NAME") v = have ? u.sysname : "";
+    else if (q == "OS_RELEASE") v = have ? u.release : "";
+    else if (q == "OS_VERSION") v = have ? u.version : "";
+    else if (q == "OS_PLATFORM") v = have ? u.machine : "";
+    else if (q == "TOTAL_PHYSICAL_MEMORY" || q == "AVAILABLE_PHYSICAL_MEMORY")
+      v = std::to_string(static_cast<long long>(sysconf(q[0] == 'T' ? _SC_PHYS_PAGES : _SC_AVPHYS_PAGES)) * sysconf(_SC_PAGESIZE) >> 20);
+    else
+#endif
+    if (q == "IS_64BIT") v = sizeof(void*) == 8 ? "1" : "0";
+    else err("cmake_host_system_information does not recognize <key> " + q);
+    out += (k > 3 ? ";" : "") + v;
+  }
+  I.set_var(t, a[1], out);
+}
+
+// file(DOWNLOAD <url> [<file>] [STATUS v] [LOG v] [EXPECTED_HASH ALGO=hex] ...): the host's curl fetches it (no network
+// code of our own). The server's certificate is always checked, also where the script says TLS_VERIFY OFF.
+void file_download(Impl& I, Task& t, Args& a) {
+  need(a, 2, "file");
+  const std::string url = a[1];
+  std::string file, status_var, log_var, tool, expected, timeout;
+  std::size_t k = 2;
+  auto keyword = [](const std::string& x) {
+    static const std::set<std::string> kw = {"STATUS", "LOG", "EXPECTED_HASH", "EXPECTED_MD5", "SHOW_PROGRESS", "TIMEOUT",
+                                             "INACTIVITY_TIMEOUT", "TLS_VERIFY", "TLS_CAINFO", "HTTPHEADER", "USERPWD", "NETRC",
+                                             "NETRC_FILE", "RANGE_START", "RANGE_END", "TLS_VERSION"};
+    return kw.count(x) != 0;
+  };
+  if (k < a.size() && !keyword(a[k])) file = I.abs_path(I.var(t, "CMAKE_CURRENT_BINARY_DIR").value_or("."), a[k++]);
+  for (; k < a.size(); ++k) {
+    const std::string& s = a[k];
+    if (s == "SHOW_PROGRESS") continue;
+    if (!keyword(s) || k + 1 >= a.size()) err("file DOWNLOAD given unknown argument \"" + s + "\"");
+    const std::string& v = a[++k];
+    if (s == "STATUS") status_var = v;
+    else if (s == "LOG") log_var = v;
+    else if (s == "TIMEOUT") timeout = v;
+    else if (s == "INACTIVITY_TIMEOUT" || s == "TLS_VERIFY" || s == "TLS_VERSION") continue;
+    else if (s == "EXPECTED_MD5") tool = "md5sum", expected = lower(v);
+    else if (s == "EXPECTED_HASH") {
+      const std::size_t eq = v.find('=');
+      const std::string algo = v.substr(0, eq);
+      if (eq == std::string::npos || (algo != "MD5" && algo != "SHA1" && algo != "SHA224" && algo != "SHA256" && algo != "SHA384" && algo != "SHA512"))
+        err("file DOWNLOAD given unsupported EXPECTED_HASH \"" + v + "\"");
+      tool = lower(algo) + "sum";
+      expected = lower(v.substr(eq + 1));
+    } else err("file DOWNLOAD does not support " + s);
+  }
+  auto digest = [&](const std::string& path) {
+    ShellRun r = run_shell(tool + " < " + sh_quote(path) + " | cut -d' ' -f1");
+    while (!r.out.empty() && (r.out.back() == '\n' || r.out.back() == '\r')) r.out.pop_back();
+    return r.out;
+  };
+  auto finish = [&](int code, const std::string& message) {
+    if (!status_var.empty()) I.set_var(t, status_var, std::to_string(code) + ";\"" + message + "\"");
+    else if (code != 0) err("file DOWNLOAD of " + url + " failed: " + message);
+  };
+  std::error_code ec;
+  if (!file.empty() && !expected.empty() && std::filesystem::is_regular_file(file, ec) && digest(file) == expected) {
+    finish(0, "returning early; file already exists with expected " + tool.substr(0, tool.size() - 3) + " hash");
+    return;
+  }
+  std::string cmd = "curl -fsSL --proto =http,https,file --proto-redir =http,https";
+  if (!timeout.empty()) cmd += " --max-time " + sh_quote(timeout);
+  if (!file.empty()) cmd += " --create-dirs -o " + sh_quote(file);
+  else cmd += " -o /dev/null";
+  ShellRun r = run_shell(cmd + " -- " + sh_quote(url));
+  while (!r.out.empty() && r.out.back() == '\n') r.out.pop_back();
+  if (!log_var.empty()) I.set_var(t, log_var, r.out);
+  if (r.status != 0) return finish(r.status, r.out);
+  if (!expected.empty() && !file.empty()) {
+    const std::string got = digest(file);
+    if (got != expected) {
+      std::remove(file.c_str());
+      if (status_var.empty()) err("file DOWNLOAD HASH mismatch\n\n    for file: [" + file + "]\n      expected hash: [" + expected + "]\n        actual hash: [" + got + "]");
+      return finish(1, "HASH mismatch");
+    }
+  }
+  finish(0, "No error");
+}
+
+// file(COPY <file>... DESTINATION <dir> [FILES_MATCHING] [PATTERN <p> [EXCLUDE]]... [NO_SOURCE_PERMISSIONS]): a directory
+// is copied with its contents (with a trailing slash, the contents only).
+void file_copy(Impl& I, Task& t, Args& a) {
+  namespace fs = std::filesystem;
+  std::vector<std::string> items, include, exclude;
+  std::string dest;
+  bool matching = false;
+  std::size_t k = 1;
+  for (; k < a.size() && a[k] != "DESTINATION" && a[k] != "FILES_MATCHING" && a[k] != "PATTERN"; ++k) items.push_back(a[k]);
+  for (; k < a.size(); ++k) {
+    if (a[k] == "DESTINATION" && k + 1 < a.size()) dest = a[++k];
+    else if (a[k] == "FILES_MATCHING") matching = true;
+    else if (a[k] == "PATTERN" && k + 1 < a.size()) {
+      std::string p = a[++k];
+      if (k + 1 < a.size() && a[k + 1] == "EXCLUDE") { exclude.push_back(p); ++k; }
+      else include.push_back(p);
+    } else if (a[k] == "FOLLOW_SYMLINK_CHAIN" || a[k] == "NO_SOURCE_PERMISSIONS" || a[k] == "USE_SOURCE_PERMISSIONS") {
+    } else err("file COPY option " + a[k] + " is not supported");
+  }
+  if (dest.empty()) err("file COPY given no DESTINATION");
+  fs::path to = I.abs_path(I.var(t, "CMAKE_CURRENT_BINARY_DIR").value_or("."), dest);
+  auto hit = [](const std::vector<std::string>& pats, const fs::path& p) {
+#if defined(__unix__) || defined(__APPLE__)
+    for (const std::string& x : pats)
+      if (fnmatch(x.c_str(), p.filename().c_str(), 0) == 0) return true;
+#endif
+    return false;
+  };
+  std::error_code ec;
+  std::function<void(const fs::path&, const fs::path&)> copy = [&](const fs::path& from, const fs::path& into) {
+    if (hit(exclude, from)) return;
+    if (fs::is_directory(from)) {
+      if (!matching) fs::create_directories(into, ec);
+      for (const auto& e : fs::directory_iterator(from)) copy(e.path(), into / e.path().filename());
+      return;
+    }
+    if (matching && !hit(include, from)) return;
+    fs::create_directories(into.parent_path(), ec);
+    fs::copy_file(from, into, fs::copy_options::overwrite_existing, ec);
+    if (ec) err("file COPY cannot copy \"" + from.string() + "\" to \"" + into.string() + "\": " + ec.message() + ".");
+    fs::last_write_time(into, fs::last_write_time(from), ec);
+  };
+  for (const std::string& item : items) {
+    std::string p = I.abs_path(cur_source(I, t), item);
+    bool contents = !p.empty() && p.back() == '/';
+    if (contents) p.pop_back();
+    if (!fs::exists(p)) err("file COPY cannot find \"" + p + "\": No such file or directory.");
+    copy(p, contents ? to : to / fs::path(p).filename());
+  }
+}
+
 void b_get_test_property(Impl& I, Task& t, const Cmd&, Args& a) {
   need(a, 3, "get_test_property");
   Dir* d = I.dir_of(t);
@@ -2021,7 +2310,8 @@ const char* init_from_var[] = {"CXX_STANDARD", "CXX_STANDARD_REQUIRED", "CXX_EXT
                                "C_EXTENSIONS", "CUDA_STANDARD", "CUDA_STANDARD_REQUIRED", "CUDA_EXTENSIONS",
                                "POSITION_INDEPENDENT_CODE", "C_VISIBILITY_PRESET", "CXX_VISIBILITY_PRESET",
                                "VISIBILITY_INLINES_HIDDEN", "RUNTIME_OUTPUT_DIRECTORY", "LIBRARY_OUTPUT_DIRECTORY",
-                               "ARCHIVE_OUTPUT_DIRECTORY", "BUILD_RPATH", "INSTALL_RPATH", "SKIP_BUILD_RPATH",
+                               "ARCHIVE_OUTPUT_DIRECTORY", "BUILD_RPATH", "INSTALL_RPATH", "SKIP_BUILD_RPATH", "BUILD_WITH_INSTALL_RPATH",
+                               "INSTALL_RPATH_USE_LINK_PATH",
                                "INTERPROCEDURAL_OPTIMIZATION", "EXPORT_COMPILE_COMMANDS", "C_COMPILER_LAUNCHER",
                                "CXX_COMPILER_LAUNCHER", "UNITY_BUILD", "LINK_WHAT_YOU_USE", "CXX_CLANG_TIDY",
                                "DEBUG_POSTFIX", "MSVC_RUNTIME_LIBRARY"};
@@ -2036,8 +2326,10 @@ Target* Impl::add_target(Task& t, const std::string& name, const std::string& ty
   tg->name = name;
   tg->type = type;
   tg->dir = dir_of(t);
+  if (tg->dir->props.count("EXCLUDE_FROM_ALL")) tg->props["EXCLUDE_FROM_ALL"] = "1";
   if (type != "INTERFACE_LIBRARY" && type != "UTILITY") {
-    for (const char* p : {"INCLUDE_DIRECTORIES", "COMPILE_DEFINITIONS", "COMPILE_OPTIONS", "LINK_OPTIONS", "LINK_DIRECTORIES"}) {
+    for (const char* p : {"INCLUDE_DIRECTORIES", "SYSTEM_INCLUDE_DIRECTORIES", "COMPILE_DEFINITIONS", "COMPILE_OPTIONS", "LINK_OPTIONS",
+                          "LINK_DIRECTORIES"}) {
       auto it = tg->dir->props.find(p);
       if (it != tg->dir->props.end() && !it->second.empty()) tg->props[p] = it->second;
     }
@@ -2170,7 +2462,12 @@ void b_add_custom_target(Impl& I, Task& t, const Cmd&, Args& a) {
       for (++k; k < a.size(); ++k) srcs.push_back(a[k]);
   if (!srcs.empty()) tg->props["SOURCES"] = join(srcs);
   CustomCmd c;
-  parse_custom(a, 1, c);
+  std::size_t from = a.size() > 1 && a[1] == "ALL" ? 2 : 1;
+  static const std::set<std::string> keys = {"COMMAND", "DEPENDS", "BYPRODUCTS", "WORKING_DIRECTORY", "COMMENT", "JOB_POOL",
+                                             "JOB_SERVER_AWARE", "VERBATIM", "USES_TERMINAL", "COMMAND_EXPAND_LISTS", "SOURCES"};
+  Args spelled(a.begin() + static_cast<std::ptrdiff_t>(from), a.end());
+  if (!spelled.empty() && !keys.count(spelled[0])) spelled.insert(spelled.begin(), "COMMAND");
+  parse_custom(spelled, 0, c);
   if (!c.commands.empty() || !c.deps.empty() || !c.comment.empty()) tg->custom.push_back(std::move(c));
 }
 
@@ -2188,6 +2485,17 @@ void b_add_custom_command(Impl& I, Task& t, const Cmd&, Args& a) {
   }
   parse_custom(a, 0, c);
   if (c.outputs.empty()) err("add_custom_command called with no OUTPUT or TARGET");
+  if (std::find(a.begin(), a.end(), "APPEND") != a.end()) {  // more commands and dependencies for the rule of that output
+    Dir* d = I.dir_of(t);
+    const std::string out = I.abs_path(d->binary, c.outputs[0]);
+    for (CustomCmd& had : d->custom)
+      if (had.when.empty() && !had.outputs.empty() && I.abs_path(d->binary, had.outputs[0]) == out) {
+        for (auto& cmd : c.commands) had.commands.push_back(std::move(cmd));
+        for (auto& dep : c.deps) had.deps.push_back(std::move(dep));
+        return;
+      }
+    err("given APPEND option with output\n\n  " + out + "\n\n  which is not already a custom command output.");
+  }
   I.dir_of(t)->custom.push_back(std::move(c));
 }
 
@@ -2231,7 +2539,7 @@ struct InstallOpts {
   std::string component;
   bool exclude = false, optional = false;
   bool files_matching = false;
-  std::vector<std::string> include_patterns, exclude_patterns;
+  std::vector<std::string> include_patterns, exclude_patterns, include_regexes, exclude_regexes;
   std::string rename;
 };
 
@@ -2258,9 +2566,14 @@ std::size_t install_options(const Args& a, std::size_t k, InstallOpts& o, bool& 
       (ex ? o.exclude_patterns : o.include_patterns).push_back(a[k + 1]);
       k += ex ? 3 : 2;
     }
+    else if (s == "REGEX" && k + 1 < a.size()) {  // REGEX r [EXCLUDE]
+      bool ex = k + 2 < a.size() && a[k + 2] == "EXCLUDE";
+      (ex ? o.exclude_regexes : o.include_regexes).push_back(a[k + 1]);
+      k += ex ? 3 : 2;
+    }
     else if (s == "RENAME" && k + 1 < a.size()) { o.rename = a[k + 1]; k += 2; }
     else if (s == "NAMELINK_ONLY" || s == "FILE_PERMISSIONS" || s == "DIRECTORY_PERMISSIONS" || s == "RENAME" ||
-             s == "PATTERN" || s == "REGEX" || s == "EXCLUDE") {
+             s == "PATTERN" || s == "EXCLUDE") {
       if (why.empty()) why = s;
       std::vector<std::string> skipped;
       k = install_values(a, k + 1, skipped);
@@ -2292,8 +2605,22 @@ void b_install(Impl& I, Task& t, const Cmd&, Args& a) {
       const std::string& s = a[k];
       if (is_install_group(s)) {
         group = s;
-        if (!groups.count(s)) { groups[s]; named.push_back(s); }
         ++k;
+        if (s == "INCLUDES") {  // INCLUDES DESTINATION dir...: what the installed target's users include
+          if (k < a.size() && a[k] == "DESTINATION") {
+            std::vector<std::string> dirs;
+            k = install_values(a, k + 1, dirs);
+            for (const std::string& name : targets)
+              if (Target* tg = I.find_target(name))
+                for (const std::string& dir : dirs) {
+                  std::string& p = tg->props["INTERFACE_INCLUDE_DIRECTORIES"];
+                  p += (p.empty() ? "" : ";") + ("$<INSTALL_INTERFACE:" + dir + ">");
+                }
+          }
+          group.clear();
+          continue;
+        }
+        if (!groups.count(s)) { groups[s]; named.push_back(s); }
         continue;
       }
       if (s == "EXPORT" && k + 1 < a.size()) {
@@ -2301,7 +2628,13 @@ void b_install(Impl& I, Task& t, const Cmd&, Args& a) {
         k += 2;
         continue;
       }
-      if (s == "FILE_SET" || s == "RUNTIME_DEPENDENCY_SET" || s == "NAMELINK_ONLY") {
+      if (s == "FILE_SET" && k + 1 < a.size()) {  // FILE_SET <name> [DESTINATION d] ...: a group of its own
+        group = "FILE_SET:" + a[k + 1];
+        k += 2;
+        if (!groups.count(group)) { groups[group]; named.push_back(group); }
+        continue;
+      }
+      if (s == "RUNTIME_DEPENDENCY_SET" || s == "NAMELINK_ONLY") {
         if (why.empty()) why = s;
         std::vector<std::string> skipped;
         k = install_values(a, k + 1, skipped);
@@ -2318,7 +2651,9 @@ void b_install(Impl& I, Task& t, const Cmd&, Args& a) {
       d->install.push_back(r);
       return;
     }
-    if (named.empty()) named = {"RUNTIME", "LIBRARY", "ARCHIVE"};
+    // a file set alone leaves the artifacts their defaults
+    if (std::all_of(named.begin(), named.end(), [](const std::string& g) { return g.compare(0, 9, "FILE_SET:") == 0; }))
+      for (const char* g : {"RUNTIME", "LIBRARY", "ARCHIVE"}) named.push_back(g);
     for (const std::string& g : named) {
       InstallOpts o = groups.count(g) ? groups[g] : InstallOpts();
       if (!o.has_destination) { o.destination = common.destination; o.has_destination = common.has_destination; }
@@ -2328,12 +2663,19 @@ void b_install(Impl& I, Task& t, const Cmd&, Args& a) {
       o.exclude = o.exclude || common.exclude;
       o.optional = o.optional || common.optional;
       if (!o.has_destination) {  // as CMake: the default directory of the artifact type
-        o.destination = g == "RUNTIME" ? "bin" : g == "PUBLIC_HEADER" || g == "PRIVATE_HEADER" ? "include" : "lib";
+        o.destination = g == "RUNTIME" ? "bin" : g == "PUBLIC_HEADER" || g == "PRIVATE_HEADER" || g.compare(0, 9, "FILE_SET:") == 0 ? "include" : "lib";
         o.has_destination = true;
       }
       // BUNDLE and FRAMEWORK are Apple-only artifacts: elsewhere CMake installs nothing for them
       if ((g == "BUNDLE" || g == "FRAMEWORK") && I.var(t, "CMAKE_SYSTEM_NAME").value_or("") != "Darwin") continue;
-      if (g != "RUNTIME" && g != "LIBRARY" && g != "ARCHIVE" && g != "PUBLIC_HEADER" && g != "PRIVATE_HEADER") {
+      if (g.compare(0, 9, "FILE_SET:") == 0)  // what the installed target's users include
+        for (const std::string& name : targets)
+          if (Target* tg = I.find_target(name)) {
+            std::string& p = tg->props["INTERFACE_INCLUDE_DIRECTORIES"];
+            p += (p.empty() ? "" : ";") + ("$<INSTALL_INTERFACE:" + o.destination + ">");
+          }
+      if (g != "RUNTIME" && g != "LIBRARY" && g != "ARCHIVE" && g != "PUBLIC_HEADER" && g != "PRIVATE_HEADER" && g != "OBJECTS" &&
+          g.compare(0, 9, "FILE_SET:") != 0) {
         InstallRule r;
         r.unsupported = "install(TARGETS) " + g + " is not generated by the Ninja generator";
         d->install.push_back(r);
@@ -2383,8 +2725,27 @@ void b_install(Impl& I, Task& t, const Cmd&, Args& a) {
     InstallOpts o;
     bool src_perms = false;
     std::string why;
-    std::size_t k = install_values(a, 1, items);
+    std::size_t k = 1;
+    for (; k < a.size() && !is_install_keyword(a[k]) && a[k] != "TYPE"; ++k) items.push_back(a[k]);
+    std::string type;
+    if (k + 1 < a.size() && a[k] == "TYPE") {
+      type = a[k + 1];
+      k += 2;
+    }
     k = install_options(a, k, o, src_perms, why);
+    if (!type.empty()) {  // the GNUInstallDirs variable of the type, else its default
+      static const std::map<std::string, std::string> dirs = {
+          {"BIN", "bin"}, {"SBIN", "sbin"}, {"LIB", "lib"}, {"INCLUDE", "include"}, {"SYSCONF", "etc"},
+          {"SHAREDSTATE", "com"}, {"LOCALSTATE", "var"}, {"RUNSTATE", "var/run"}, {"DATA", "share"},
+          {"INFO", "share/info"}, {"LOCALE", "share/locale"}, {"MAN", "share/man"}, {"DOC", "share/doc"},
+          {"LIBEXEC", "libexec"}};
+      auto it = dirs.find(type);
+      if (it == dirs.end()) err("install " + mode + " given non-type \"" + type + "\" with TYPE argument.");
+      if (o.has_destination) err("install " + mode + " given both TYPE and DESTINATION arguments.  You may only specify one.");
+      std::string dir = I.var(t, "CMAKE_INSTALL_" + type + "DIR").value_or("");
+      o.destination = dir.empty() ? it->second : dir;
+      o.has_destination = true;
+    }
     if (k < a.size()) err("install " + mode + " given unknown argument \"" + a[k] + "\"");
     if (!o.has_destination) err("install " + mode + " given no DESTINATION");
     if (!o.rename.empty() && (mode == "DIRECTORY" || items.size() != 1))
@@ -2412,6 +2773,8 @@ void b_install(Impl& I, Task& t, const Cmd&, Args& a) {
       r.files_matching = o.files_matching;
       r.include_patterns = o.include_patterns;
       r.exclude_patterns = o.exclude_patterns;
+      r.include_regexes = o.include_regexes;
+      r.exclude_regexes = o.exclude_regexes;
       d->install.push_back(r);
     }
     return;
@@ -2448,22 +2811,43 @@ void b_install(Impl& I, Task& t, const Cmd&, Args& a) {
   d->install.push_back(r);
 }
 
+void b_enable_testing(Impl& I, Task& t, const Cmd&, Args&) { I.set_var(t, "CMAKE_TESTING_ENABLED", "1"); }
+
 void b_add_test(Impl& I, Task& t, const Cmd&, Args& a) {
   need(a, 2, "add_test");
-  std::string name;
-  std::vector<std::string> cmd;
-  if (a[0] == "NAME") {
+  std::string name, wd;
+  std::vector<std::string> cmd, configs;
+  bool expand = false;
+  const bool named = a[0] == "NAME";
+  if (named) {
     name = a[1];
-    for (std::size_t k = 2; k < a.size(); ++k)
-      if (a[k] == "COMMAND")
-        for (++k; k < a.size() && a[k] != "CONFIGURATIONS" && a[k] != "WORKING_DIRECTORY" && a[k] != "COMMAND_EXPAND_LISTS"; ++k)
-          cmd.push_back(a[k]);
+    std::vector<std::string>* into = nullptr;
+    for (std::size_t k = 2; k < a.size(); ++k) {
+      if (a[k] == "COMMAND") into = &cmd;
+      else if (a[k] == "CONFIGURATIONS") into = &configs;
+      else if (a[k] == "WORKING_DIRECTORY" && k + 1 < a.size()) wd = a[++k], into = nullptr;
+      else if (a[k] == "COMMAND_EXPAND_LISTS") expand = true, into = nullptr;
+      else if (into) into->push_back(a[k]);
+    }
   } else {
     name = a[0];
     cmd.assign(a.begin() + 1, a.end());
   }
-  Props& p = I.dir_of(t)->tests[name];
-  p["__COMMAND"] = join(cmd);
+  Dir* d = I.dir_of(t);
+  if (!d->tests.count(name)) d->test_order.push_back(name);
+  Props& p = d->tests[name];
+  std::string joined;  // \x1f keeps empty arguments and the semicolons inside one
+  for (std::size_t k = 0; k < cmd.size(); ++k) joined += (k ? "\x1f" : "") + cmd[k];
+  p["__COMMAND"] = joined;
+  if (named) p["__NAMED"] = "1";
+  if (expand) p["__EXPAND_LISTS"] = "1";
+  if (!configs.empty()) p["__CONFIGURATIONS"] = join(configs);
+  if (!wd.empty()) p["WORKING_DIRECTORY"] = wd;
+}
+
+// An include directory as CMake writes it: a relative one follows the source directory, its "." and ".." kept.
+std::string include_path(const std::string& base, const std::string& p) {
+  return p.empty() || p[0] == '/' ? p : base + "/" + p;
 }
 
 // target_* commands: keyword sections (PRIVATE / PUBLIC / INTERFACE) to the property and its INTERFACE_ twin.
@@ -2473,10 +2857,11 @@ void usage(Impl& I, Task& t, Args& a, const char* prop, bool paths, bool strip_d
   if (!tg) err("Cannot specify " + std::string(what + 7) + " for target \"" + a[0] + "\" which is not built by this project.");
   if (!tg->alias_of.empty()) err("can not be used on an ALIAS target.");
   std::string iface = std::string("INTERFACE_") + prop;
-  bool before = false;
+  bool before = false, system = false;
   std::size_t k = 1;
   while (k < a.size() && (a[k] == "BEFORE" || a[k] == "AFTER" || a[k] == "SYSTEM")) {
     if (a[k] == "BEFORE") before = true;
+    if (a[k] == "SYSTEM") system = true;
     ++k;
   }
   std::string mode;
@@ -2490,15 +2875,26 @@ void usage(Impl& I, Task& t, Args& a, const char* prop, bool paths, bool strip_d
     std::string v = s;
     if (strip_d && v.compare(0, 2, "-D") == 0) v = v.substr(2);
     if (strip_d && v.empty()) continue;
-    if (paths && v.compare(0, 2, "$<") != 0) v = I.abs_path(cur_source(I, t), v);
+    if (paths && v.compare(0, 2, "$<") != 0) v = std::string(what) == "target_include_directories" ? include_path(cur_source(I, t), v) : I.abs_path(cur_source(I, t), v);
+    if (system) {  // the generator writes these with -isystem
+      auto mark = [&](const char* p) { tg->props[p] += (tg->props[p].empty() ? "" : ";") + v; };
+      if (mode != "INTERFACE") mark("SYSTEM_INCLUDE_DIRECTORIES");
+      if (mode != "PRIVATE") mark("INTERFACE_SYSTEM_INCLUDE_DIRECTORIES");
+    }
+    // A source added from the target's own directory keeps its name (CMP0076): a relative one may be what a custom
+    // command there generates.
+    const bool own_source = std::string(prop) == "SOURCES" && tg->dir == I.dir_of(t) && s.compare(0, 2, "$<") != 0;
     auto add = [&](const std::string& p) {
+      const std::string& item = own_source && p == prop ? s : v;
       std::string& cur = tg->props[p];
-      if (cur.empty()) cur = v;
-      else if (before) cur = v + ";" + cur;
-      else cur += ";" + v;
+      if (cur.empty()) cur = item;
+      else if (before) cur = item + ";" + cur;
+      else cur += ";" + item;
     };
     if (mode != "INTERFACE") {
-      if (tg->type == "INTERFACE_LIBRARY") err("INTERFACE library can only be used with the INTERFACE keyword of " + std::string(what) + " and the PUBLIC keyword is not allowed.");
+      // (target_sources also takes PRIVATE there, for what an IDE shows)
+      if (tg->type == "INTERFACE_LIBRARY" && !(mode == "PRIVATE" && std::string(prop) == "SOURCES"))
+        err("INTERFACE library can only be used with the INTERFACE keyword of " + std::string(what) + " and the PUBLIC keyword is not allowed.");
       add(prop);
     }
     if (mode != "PRIVATE") add(iface);
@@ -2512,8 +2908,43 @@ void b_target_compile_features(Impl& I, Task& t, const Cmd&, Args& a) { usage(I,
 void b_target_link_options(Impl& I, Task& t, const Cmd&, Args& a) { usage(I, t, a, "LINK_OPTIONS", false, false, "target_link_options"); }
 void b_target_link_directories(Impl& I, Task& t, const Cmd&, Args& a) { usage(I, t, a, "LINK_DIRECTORIES", true, false, "target_link_directories"); }
 void b_target_sources(Impl& I, Task& t, const Cmd&, Args& a) {
-  // FILE_SET is not modelled: its arguments go to the sources
-  usage(I, t, a, "SOURCES", true, false, "target_sources");
+  // FILE_SET HEADERS: the base directories are include directories, and the files are what install() copies
+  Args plain;
+  std::string mode;
+  for (std::size_t k = 0; k < a.size(); ++k) {
+    if (a[k] == "PRIVATE" || a[k] == "PUBLIC" || a[k] == "INTERFACE") mode = a[k];
+    if (a[k] != "FILE_SET" || k + 1 >= a.size()) {
+      plain.push_back(a[k]);
+      continue;
+    }
+    need(a, 1, "target_sources");
+    Target* tg = I.find_target(a[0]);
+    if (!tg) err("Cannot specify sources for target \"" + a[0] + "\" which is not built by this project.");
+    const std::string set = a[++k];
+    std::string type = set, section;
+    std::vector<std::string> bases, files;
+    for (++k; k < a.size() && a[k] != "PRIVATE" && a[k] != "PUBLIC" && a[k] != "INTERFACE" && a[k] != "FILE_SET"; ++k) {
+      if (a[k] == "TYPE" || a[k] == "BASE_DIRS" || a[k] == "FILES") section = a[k];
+      else if (section == "TYPE") type = a[k];
+      else if (section == "BASE_DIRS") bases.push_back(I.source_path(cur_source(I, t), a[k]));
+      else if (section == "FILES") files.push_back(I.source_path(cur_source(I, t), a[k]));
+      else err("target_sources FILE_SET given unknown argument \"" + a[k] + "\"");
+    }
+    --k;
+    if (type != "HEADERS") err("target_sources FILE_SET of type " + type + " is not supported");
+    if (bases.empty()) bases.push_back(cur_source(I, t));
+    auto add = [&](const std::string& p, const std::string& v) {
+      std::string& cur = tg->props[p];
+      cur += (cur.empty() ? "" : ";") + v;
+    };
+    for (const std::string& f : files) add("__FILE_SET_FILES_" + set, f);
+    for (const std::string& b : bases) {
+      add("__FILE_SET_BASES_" + set, b);
+      if (mode != "INTERFACE") add("INCLUDE_DIRECTORIES", "$<BUILD_INTERFACE:" + b + ">");
+      if (mode != "PRIVATE") add("INTERFACE_INCLUDE_DIRECTORIES", "$<BUILD_INTERFACE:" + b + ">");
+    }
+  }
+  usage(I, t, plain, "SOURCES", true, false, "target_sources");
 }
 
 void b_target_link_libraries(Impl& I, Task& t, const Cmd&, Args& a) {
@@ -2557,15 +2988,34 @@ void dir_append(Impl& I, Task& t, const char* prop, const std::vector<std::strin
   else cur = before ? v + ";" + cur : cur + ";" + v;
 }
 
+// The directory's definitions are those at its end: the targets it has already get them too.
+void dir_define(Impl& I, Task& t, const char* prop, const std::vector<std::string>& vals) {
+  dir_append(I, t, prop, vals);
+  const std::string add = join(vals);
+  if (add.empty()) return;
+  for (Target* tg : I.dir_of(t)->targets) {
+    if (tg->imported || !tg->alias_of.empty() || tg->type == "INTERFACE_LIBRARY" || tg->type == "UTILITY") continue;
+    std::string& cur = tg->props[prop];
+    cur += (cur.empty() ? "" : ";") + add;
+  }
+}
+
 void b_include_directories(Impl& I, Task& t, const Cmd&, Args& a) {
-  bool before = false;
+  bool before = false, system = false;
   std::vector<std::string> v;
   for (auto& s : a) {
     if (s == "BEFORE") before = true;
-    else if (s == "AFTER" || s == "SYSTEM") {
-    } else v.push_back(s.compare(0, 2, "$<") == 0 ? s : I.abs_path(cur_source(I, t), s));
+    else if (s == "SYSTEM") system = true;
+    else if (s == "AFTER") {
+    } else v.push_back(s.compare(0, 2, "$<") == 0 ? s : include_path(cur_source(I, t), s));
   }
   dir_append(I, t, "INCLUDE_DIRECTORIES", v, before);
+  if (system) {
+    dir_append(I, t, "SYSTEM_INCLUDE_DIRECTORIES", v);
+    for (Target* tg : I.dir_of(t)->targets)
+      if (!tg->imported && tg->alias_of.empty())
+        tg->props["SYSTEM_INCLUDE_DIRECTORIES"] += (tg->props["SYSTEM_INCLUDE_DIRECTORIES"].empty() ? "" : ";") + join(v);
+  }
   // the targets of this directory get them too
   std::string add = join(v);
   if (add.empty()) return;
@@ -2575,7 +3025,7 @@ void b_include_directories(Impl& I, Task& t, const Cmd&, Args& a) {
     cur = cur.empty() ? add : before ? add + ";" + cur : cur + ";" + add;
   }
 }
-void b_add_compile_definitions(Impl& I, Task& t, const Cmd&, Args& a) { dir_append(I, t, "COMPILE_DEFINITIONS", a); }
+void b_add_compile_definitions(Impl& I, Task& t, const Cmd&, Args& a) { dir_define(I, t, "COMPILE_DEFINITIONS", a); }
 void b_add_compile_options(Impl& I, Task& t, const Cmd&, Args& a) { dir_append(I, t, "COMPILE_OPTIONS", a); }
 void b_add_link_options(Impl& I, Task& t, const Cmd&, Args& a) { dir_append(I, t, "LINK_OPTIONS", a); }
 void b_link_directories(Impl& I, Task& t, const Cmd&, Args& a) {
@@ -2592,11 +3042,10 @@ void b_add_definitions(Impl& I, Task& t, const Cmd&, Args& a) {
       defs.push_back(s.substr(2));
     else opts.push_back(s);
   }
-  dir_append(I, t, "COMPILE_DEFINITIONS", defs);
-  dir_append(I, t, "COMPILE_OPTIONS", opts);
+  dir_define(I, t, "COMPILE_DEFINITIONS", defs);
+  dir_define(I, t, "COMPILE_OPTIONS", opts);  // a flag of add_definitions() reaches them too
 }
 void b_link_libraries(Impl& I, Task& t, const Cmd&, Args& a) { dir_append(I, t, "LINK_LIBRARIES", a); }
-void b_noop(Impl&, Task&, const Cmd&, Args&) {}
 
 // ---- files and paths -------------------------------------------------------------------------------------------------
 std::string dirname_of(const std::string& p) {
@@ -2754,7 +3203,41 @@ void b_file(Impl& I, Task& t, const Cmd&, Args& a) {
   need(a, 1, "file");
   const std::string& sub = a[0];
   std::string base = cur_source(I, t);
-  if (sub == "READ") {
+  if (sub == "MD5" || sub == "SHA1" || sub == "SHA224" || sub == "SHA256" || sub == "SHA384" || sub == "SHA512") {
+    // file(<HASH> <file> <out>): the digest, from the host's <hash>sum tool
+    need(a, 3, "file");
+    const std::string path = I.abs_path(base, a[1]);
+    const std::string tool = sub == "MD5" ? "md5sum" : sub == "SHA1" ? "sha1sum" : "sha" + sub.substr(3) + "sum";
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec)) err("file " + sub + " failed to read file \"" + path + "\"");
+    ShellRun r = run_shell(tool + " < " + sh_quote(path) + " | cut -d' ' -f1");
+    if (r.status != 0) err("file " + sub + " failed: " + r.out);
+    while (!r.out.empty() && (r.out.back() == '\n' || r.out.back() == '\r')) r.out.pop_back();
+    I.set_var(t, a[2], r.out);
+  } else if (sub == "RENAME") {  // file(RENAME <old> <new> [RESULT <v>] [NO_REPLACE])
+    need(a, 3, "file");
+    const std::string from = I.abs_path(base, a[1]), to = I.abs_path(base, a[2]);
+    std::string result_var;
+    bool no_replace = false;
+    for (std::size_t k = 3; k < a.size(); ++k) {
+      if (a[k] == "NO_REPLACE") no_replace = true;
+      else if (a[k] == "RESULT" && k + 1 < a.size()) result_var = a[++k];
+      else err("file RENAME given unknown argument \"" + a[k] + "\"");
+    }
+    std::error_code ec;
+    std::string why;
+    if (no_replace && std::filesystem::exists(to, ec)) why = "NO_REPLACE";
+    else {
+      std::filesystem::rename(from, to, ec);
+      if (ec) why = ec.message();
+    }
+    if (!result_var.empty()) I.set_var(t, result_var, why.empty() ? "0" : why);
+    else if (!why.empty()) err("file RENAME failed to rename\n\n  " + from + "\n\nto\n\n  " + to + "\n\nbecause: " + why + "\n");
+  } else if (sub == "DOWNLOAD") {
+    file_download(I, t, a);
+  } else if (sub == "COPY") {
+    file_copy(I, t, a);
+  } else if (sub == "READ") {
     need(a, 3, "file");
     std::string data;
     if (!read_text(I, I.abs_path(base, a[1]), data)) err("file failed to open for reading (" + std::string(std::strerror(errno)) + "):\n  " + I.abs_path(base, a[1]));
@@ -2787,12 +3270,12 @@ void b_file(Impl& I, Task& t, const Cmd&, Args& a) {
     std::vector<std::string> lines;
     std::stringstream ss(data);
     std::string line;
-    std::regex re;
+    Regex re;
     if (!regex.empty()) re = make_regex(regex);
     while (std::getline(ss, line)) {
       if (!line.empty() && line.back() == '\r') line.pop_back();
       if (line.empty()) continue;
-      if (!regex.empty() && !std::regex_search(line, re)) continue;
+      if (!regex.empty() && !re.search(line)) continue;
       std::string e;
       for (char c : line) {
         if (c == ';') e += '\\';
@@ -2820,7 +3303,7 @@ void b_file(Impl& I, Task& t, const Cmd&, Args& a) {
       if (!read_text(I, src, data)) err("file(GENERATE) cannot read INPUT:\n  " + src);
       content = data;
     }
-    I.generated_files.push_back({I.abs_path(base, out), content});
+    I.generated_files.push_back({I.abs_path(I.dir_of(t)->binary, out), content});
   } else if (sub == "WRITE" || sub == "APPEND") {
     need(a, 2, "file");
     std::string p = I.abs_path(I.dir_of(t)->binary, a[1]);
@@ -3243,7 +3726,7 @@ void find_into_cache(Impl& I, Task& t, Args& a, const char* what, bool library) 
         }
         if (found.empty() && n.find('.') != std::string::npos && is_regular_file(d + "/" + n)) found = d + "/" + n;
       } else if (is_regular_file(d + "/" + n) || is_directory(d + "/" + n)) {
-        found = d;  // find_path gives the directory that holds the header
+        found = std::string(what) == "find_file" ? d + "/" + n : d;  // find_path gives the directory that holds the header
       }
       if (!found.empty()) break;
     }
@@ -3261,6 +3744,7 @@ void find_into_cache(Impl& I, Task& t, Args& a, const char* what, bool library) 
 
 void b_find_library(Impl& I, Task& t, const Cmd&, Args& a) { find_into_cache(I, t, a, "find_library", true); }
 void b_find_path(Impl& I, Task& t, const Cmd&, Args& a) { find_into_cache(I, t, a, "find_path", false); }
+void b_find_file(Impl& I, Task& t, const Cmd&, Args& a) { find_into_cache(I, t, a, "find_file", false); }
 
 // find_package() in module mode: the Find<Name>.cmake on CMAKE_MODULE_PATH is included in the caller's scope, and a
 // check command appended to it reads <Name>_FOUND once it has run (REQUIRED fails there). CONFIG mode (<Name>Config.cmake
@@ -3277,12 +3761,310 @@ bool is_true_value(const std::string& v) {
 
 }  // namespace
 
+// ---- find_package, config mode ----------------------------------------------------------------------------------------
+// The package configuration files (<Name>Config.cmake, <name>-config.cmake) under the prefixes CMake searches. The files
+// that qualify are listed here; a script then checks their version files and loads the first compatible one.
+struct PackageSearch {
+  std::string name;
+  std::vector<std::string> names, configs, hints, paths, suffixes;
+  bool config_only = false;  // an argument only config mode has
+  bool no_default = false, no_root = false, no_cmake = false, no_env = false, no_system_env = false, no_system = false, no_registry = false;
+};
+
+std::string lower_of(std::string s) {
+  for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  return s;
+}
+
+// The entries of DIR whose name starts with one of PREFIXES (case ignored), sorted; EXACT: the whole name.
+std::vector<std::string> entries(const std::string& dir, const std::vector<std::string>& prefixes, bool exact) {
+  std::vector<std::string> out;
+  std::error_code ec;
+  for (std::filesystem::directory_iterator it(dir.empty() ? "/" : dir, ec), end; !ec && it != end; it.increment(ec)) {
+    const std::string n = lower_of(it->path().filename().string());
+    for (const std::string& p : prefixes) {
+      const std::string want = lower_of(p);
+      // the name before the type: only a matching entry is stat'ed (a library directory holds thousands of files)
+      if (exact ? n == want : n.compare(0, want.size(), want) == 0) {
+        if (!it->is_directory(ec)) break;
+        out.push_back(dir + "/" + it->path().filename().string());
+        break;
+      }
+    }
+  }
+  std::sort(out.begin(), out.end());
+  return out;
+}
+
+// The directories below a prefix that may hold a configuration file (find_package's "Config Mode Search Procedure").
+std::vector<std::string> package_dirs(const std::string& prefix, const PackageSearch& s, const std::string& arch) {
+  std::vector<std::string> out{prefix};
+  auto add = [&](const std::vector<std::string>& v) { out.insert(out.end(), v.begin(), v.end()); };
+  add(entries(prefix, {"cmake"}, true));
+  for (const std::string& d : entries(prefix, s.names, false)) {
+    out.push_back(d);
+    for (const std::string& c : entries(d, {"cmake"}, true)) {
+      out.push_back(c);
+      add(entries(c, s.names, false));
+    }
+  }
+  std::vector<std::string> libs;
+  if (!arch.empty()) libs.push_back(prefix + "/lib/" + arch);
+  for (const char* l : {"lib64", "lib32", "libx32", "lib", "share"}) libs.push_back(prefix + "/" + l);
+  for (const std::string& l : libs) {
+    for (const std::string& c : entries(l, {"cmake"}, true)) add(entries(c, s.names, false));
+    for (const std::string& d : entries(l, s.names, false)) {
+      out.push_back(d);
+      for (const std::string& c : entries(d, {"cmake"}, true)) out.push_back(c);
+    }
+  }
+  return out;
+}
+
+struct Candidate {
+  std::string config, version_file;
+};
+
+std::vector<Candidate> package_candidates(Impl& I, Task& t, const PackageSearch& s) {
+  std::vector<std::string> names = s.configs;
+  if (names.empty())
+    for (const std::string& n : s.names) names.push_back(n + "Config.cmake"), names.push_back(lower_of(n) + "-config.cmake");
+  std::vector<Candidate> out;
+  std::set<std::string> seen;
+  std::error_code ec;
+  auto look = [&](const std::string& dir) {
+    for (const std::string& f : names) {
+      const std::string path = dir + "/" + f;
+      if (!std::filesystem::is_regular_file(path, ec) || !seen.insert(path).second) continue;
+      Candidate c{path, ""};
+      const std::string stem = path.size() > 6 && path.compare(path.size() - 6, 6, ".cmake") == 0 ? path.substr(0, path.size() - 6) : path;
+      for (const char* suffix : {"Version.cmake", "-version.cmake"})
+        if (std::filesystem::is_regular_file(stem + suffix, ec)) {
+          c.version_file = stem + suffix;
+          break;
+        }
+      out.push_back(c);
+    }
+  };
+  auto absolute_of = [&](const std::string& p) {
+    std::string a = I.abs_path(cur_source(I, t), p);
+    while (a.size() > 1 && a.back() == '/') a.pop_back();
+    return a == "/" ? std::string() : a;
+  };
+  auto env_list = [](const std::string& name, char sep) {
+    std::vector<std::string> v;
+    const char* e = std::getenv(name.c_str());
+    const std::string all = e ? e : "";
+    for (std::size_t from = 0; from < all.size();) {
+      std::size_t to = all.find(sep, from);
+      if (to == std::string::npos) to = all.size();
+      if (to > from) v.push_back(all.substr(from, to - from));
+      from = to + 1;
+    }
+    return v;
+  };
+  const std::string arch = I.var(t, "CMAKE_LIBRARY_ARCHITECTURE").value_or("");
+  std::set<std::string> searched;
+  auto search = [&](const std::vector<std::string>& prefixes) {
+    for (const std::string& p : prefixes) {
+      if (p.empty()) continue;
+      const std::string prefix = absolute_of(p);
+      if (!searched.insert(prefix).second) continue;
+      for (const std::string& dir : package_dirs(prefix, s, arch)) {
+        look(dir.empty() ? "/" : dir);
+        for (const std::string& suffix : s.suffixes) look(dir + "/" + suffix);
+      }
+    }
+  };
+  // FetchContent's redirected packages, then <Name>_DIR
+  if (const std::string r = I.var(t, "CMAKE_FIND_PACKAGE_REDIRECTS_DIR").value_or(""); !r.empty()) look(r);
+  if (const std::string d = I.var(t, s.name + "_DIR").value_or(""); !d.empty() && d.find("-NOTFOUND") == std::string::npos)
+    look(absolute_of(d));
+  if (!s.no_default && !s.no_root) {
+    for (const std::string& v : {s.name + "_ROOT", upper(s.name) + "_ROOT"}) search(list_of(I, t, v));
+    for (const std::string& v : {s.name + "_ROOT", upper(s.name) + "_ROOT"}) search(env_list(v, ':'));
+  }
+  if (!s.no_default && !s.no_cmake) search(list_of(I, t, "CMAKE_PREFIX_PATH"));
+  if (!s.no_default && !s.no_env) {
+    for (const std::string& d : env_list(s.name + "_DIR", ':')) look(absolute_of(d));
+    search(env_list("CMAKE_PREFIX_PATH", ':'));
+  }
+  search(s.hints);
+  if (!s.no_default && !s.no_system_env)
+    for (std::string d : env_list("PATH", ':')) {
+      for (const char* tail : {"/bin", "/sbin"}) {
+        const std::size_t n = std::strlen(tail);
+        if (d.size() >= n && d.compare(d.size() - n, n, tail) == 0) {
+          d.erase(d.size() - n);
+          break;
+        }
+      }
+      search({d.empty() ? "/" : d});
+    }
+  // the user package registry: each file of ~/.cmake/packages/<Name> names a directory (export(PACKAGE) writes them)
+  const std::string use = I.var(t, "CMAKE_FIND_USE_PACKAGE_REGISTRY").value_or("");
+  const char* home = std::getenv("HOME");
+  if (!s.no_default && !s.no_registry && home && (use.empty() || is_true_value(use)) &&
+      !is_true_value(I.var(t, "CMAKE_FIND_PACKAGE_NO_PACKAGE_REGISTRY").value_or(""))) {
+    std::vector<std::string> files, dirs;
+    std::error_code walk;
+    for (std::filesystem::directory_iterator it(std::string(home) + "/.cmake/packages/" + s.name, walk), end; !walk && it != end;
+         it.increment(walk))
+      files.push_back(it->path().string());
+    std::sort(files.begin(), files.end());
+    for (const std::string& f : files) {
+      std::ifstream in(f);
+      std::string line;
+      if (std::getline(in, line) && !line.empty() && line[0] == '/') dirs.push_back(line);
+    }
+    search(dirs);
+  }
+  if (!s.no_default && !s.no_system) {
+    std::vector<std::string> system = list_of(I, t, "CMAKE_SYSTEM_PREFIX_PATH");
+    if (system.empty()) system = {"/usr/local", "/usr", "/", "/opt"};
+    search(system);
+  }
+  search(s.paths);
+  return out;
+}
+
+// [==[text]==], with as many "=" as the text needs
+std::string bracketed(const std::string& text) {
+  std::string eq = "==";
+  while (text.find("]" + eq + "]") != std::string::npos) eq += "=";
+  return "[" + eq + "[" + text + "]" + eq + "]";
+}
+
+// The script that checks each candidate's version file, loads the first compatible one and reports the result.
+std::string config_script(const std::string& name, const std::vector<Candidate>& found, const std::string& version,
+                          bool exact, bool required, bool quiet) {
+  std::vector<std::string> parts;  // of the requested version
+  for (std::size_t from = 0; !version.empty() && from <= version.size();) {
+    std::size_t to = version.find('.', from);
+    if (to == std::string::npos) to = version.size();
+    parts.push_back(version.substr(from, to - from));
+    from = to + 1;
+  }
+  std::string s = "set(_nfcast_cfg \"\")\nset(_nfcast_ver \"\")\nset(_nfcast_considered \"\")\n";
+  for (const Candidate& c : found) {
+    s += "if(NOT _nfcast_cfg)\n";
+    if (c.version_file.empty()) {
+      if (version.empty()) s += "  set(_nfcast_cfg " + bracketed(c.config) + ")\n";
+      else s += "  list(APPEND _nfcast_considered " + bracketed(c.config + ", version: unknown") + ")\n";
+    } else {
+      s += "  block(SCOPE_FOR VARIABLES PROPAGATE _nfcast_cfg _nfcast_ver _nfcast_considered)\n";
+      s += "    set(PACKAGE_FIND_NAME " + bracketed(name) + ")\n";
+      s += "    set(PACKAGE_FIND_VERSION " + bracketed(version.substr(0, version.find("..."))) + ")\n";
+      if (const std::size_t dots = version.find("..."); dots != std::string::npos)
+        s += "    set(PACKAGE_FIND_VERSION_RANGE " + bracketed(version) + ")\n    set(PACKAGE_FIND_VERSION_MIN " +
+             bracketed(version.substr(0, dots)) + ")\n    set(PACKAGE_FIND_VERSION_MAX " + bracketed(version.substr(dots + 3)) + ")\n";
+      static const char* const keys[] = {"MAJOR", "MINOR", "PATCH", "TWEAK"};
+      for (std::size_t k = 0; k < 4; ++k)
+        s += std::string("    set(PACKAGE_FIND_VERSION_") + keys[k] + " " + bracketed(k < parts.size() ? parts[k] : "0") + ")\n";
+      s += "    set(PACKAGE_FIND_VERSION_COUNT " + std::to_string(std::min<std::size_t>(parts.size(), 4)) + ")\n";
+      s += "    include(" + bracketed(c.version_file) + ")\n";
+      const std::string ok = version.empty() ? "" : exact ? " AND PACKAGE_VERSION_EXACT" : " AND (PACKAGE_VERSION_COMPATIBLE OR PACKAGE_VERSION_EXACT)";
+      s += "    if(NOT PACKAGE_VERSION_UNSUITABLE" + ok + ")\n";
+      s += "      set(_nfcast_cfg " + bracketed(c.config) + ")\n      set(_nfcast_ver \"${PACKAGE_VERSION}\")\n";
+      s += "    else()\n      set(_nfcast_entry " + bracketed(c.config) + ")\n";
+      s += "      list(APPEND _nfcast_considered \"${_nfcast_entry}, version: ${PACKAGE_VERSION}\")\n";
+      s += "    endif()\n  endblock()\n";
+    }
+    s += "endif()\n";
+  }
+  const std::string dir_var = name + "_DIR";
+  s += "if(_nfcast_cfg)\n"
+       "  get_filename_component(_nfcast_dir \"${_nfcast_cfg}\" PATH)\n"
+       "  set(" + dir_var + " \"${_nfcast_dir}\" CACHE PATH \"The directory containing a CMake configuration file for " + name + ".\" FORCE)\n"
+       "  set(" + name + "_CONFIG \"${_nfcast_cfg}\")\n"
+       "  set(" + name + "_CONSIDERED_CONFIGS \"${_nfcast_cfg}\")\n"
+       "  if(_nfcast_ver)\n"
+       "    set(" + name + "_VERSION \"${_nfcast_ver}\")\n"
+       "    string(REPLACE \".\" \";\" _nfcast_parts \"${_nfcast_ver}\")\n"
+       "    list(LENGTH _nfcast_parts " + name + "_VERSION_COUNT)\n"
+       "    set(_nfcast_i 0)\n"
+       "    foreach(_nfcast_key MAJOR MINOR PATCH TWEAK)\n"
+       "      set(" + name + "_VERSION_${_nfcast_key} 0)\n"
+       "      if(_nfcast_i LESS " + name + "_VERSION_COUNT)\n"
+       "        list(GET _nfcast_parts ${_nfcast_i} " + name + "_VERSION_${_nfcast_key})\n"
+       "      endif()\n"
+       "      math(EXPR _nfcast_i \"${_nfcast_i} + 1\")\n"
+       "    endforeach()\n"
+       "  endif()\n"
+       "  unset(" + name + "_FOUND)\n"
+       "  set(_nfcast_outer \"${CMAKE_FIND_PACKAGE_NAME}\")\n"
+       "  set(CMAKE_FIND_PACKAGE_NAME " + bracketed(name) + ")\n"
+       "  include(\"${_nfcast_cfg}\")\n"
+       "  set(CMAKE_FIND_PACKAGE_NAME \"${_nfcast_outer}\")\n"
+       "  if(NOT DEFINED " + name + "_FOUND)\n    set(" + name + "_FOUND 1)\n  endif()\n"
+       "else()\n"
+       "  set(" + name + "_FOUND 0)\n"
+       "  set(" + dir_var + " \"" + dir_var + "-NOTFOUND\" CACHE PATH \"The directory containing a CMake configuration file for " + name + ".\" FORCE)\n"
+       "endif()\n";
+  s += "_nfcast_find_package_config_check(" + bracketed(name) + " " + (required ? "1" : "0") + " " + (quiet ? "1" : "0") + " " +
+       bracketed(version) + " ${_nfcast_considered})\n";
+  return s;
+}
+
+std::string no_config_text(const std::string& name, bool module_too, const std::string& version) {
+  const std::string lower = lower_of(name);
+  std::string text = module_too ? "By not providing \"Find" + name + ".cmake\" in CMAKE_MODULE_PATH this project has asked CMake to find a "
+                                  "package configuration file provided by \"" + name + "\", but CMake did not find one.\n\n"
+                                : std::string();
+  text += "Could not find a package configuration file provided by \"" + name + "\"" +
+          (version.empty() ? std::string() : " (requested version " + version + ")") + " with any of the following names:\n\n"
+          "  " + name + "Config.cmake\n  " + lower + "-config.cmake\n\n"
+          "Add the installation prefix of \"" + name + "\" to CMAKE_PREFIX_PATH or set \"" + name + "_DIR\" to a directory "
+          "containing one of the above files.  If \"" + name + "\" provides a separate development package or SDK, be sure it "
+          "has been installed.";
+  return text;
+}
+
+// After the script of config mode: <Name>_FOUND, else the message CMake gives (an error when REQUIRED).
+void b_find_package_config_check(Impl& I, Task& t, const Cmd& c, Args& a) {
+  need(a, 4, "find_package");
+  const std::string name = a[0], version = a[3];
+  const bool required = a[1] == "1", quiet = a[2] == "1";
+  std::vector<std::string> considered;
+  for (std::size_t k = 4; k < a.size(); ++k)
+    if (!a[k].empty()) considered.push_back(a[k]);
+  for (const char* v : {"_nfcast_cfg", "_nfcast_ver", "_nfcast_considered", "_nfcast_dir", "_nfcast_parts", "_nfcast_i", "_nfcast_entry", "_nfcast_outer"})
+    I.unset_var(t, v);
+  if (I.var(t, "CMAKE_FIND_PACKAGE_NAME").value_or("x").empty()) I.unset_var(t, "CMAKE_FIND_PACKAGE_NAME");
+  if (is_true_value(I.var(t, name + "_FOUND").value_or(""))) return;
+  I.set_var(t, name + "_FOUND", "0");
+  std::string text;
+  const std::string config = I.var(t, name + "_CONFIG").value_or("");
+  const std::string said = I.var(t, name + "_NOT_FOUND_MESSAGE").value_or("");
+  const bool loaded = I.var(t, name + "_DIR").value_or("").find("-NOTFOUND") == std::string::npos;
+  if (loaded)
+    text = "Found package configuration file:\n\n  " + config + "\n\nbut it set " + name + "_FOUND to FALSE so package \"" + name +
+           "\" is considered to be NOT FOUND." + (said.empty() ? std::string() : "  Reason given by package:\n\n" + said + "\n");
+  else if (!considered.empty()) {
+    text = "Could not find a configuration file for package \"" + name + "\" that is compatible with requested version \"" + version +
+           "\".\n\nThe following configuration files were considered but not accepted:\n\n";
+    for (const std::string& x : considered) text += "  " + x + "\n";
+  } else {
+    const bool config_asked = I.var(t, name + "_FIND_NO_MODULE").value_or("") == "1";
+    if (config_asked && !required) {  // CONFIG (or an argument only config mode has): CMake says it in one status line
+      if (!quiet) I.emit(MessageLevel::Status, &t, "find_package", "Could NOT find " + name + " (missing: " + name + "_DIR)");
+      return;
+    }
+    text = no_config_text(name, !config_asked, version);
+  }
+  if (required) err(text);
+  if (!quiet) I.emit(MessageLevel::Warning, &t, c.orig, text);
+}
+
 void b_find_package(Impl& I, Task& t, const Cmd& c, Args& a) {
   need(a, 1, "find_package");
   const std::string name = a[0];
   bool required = false, quiet = false, exact = false, config = false;
   std::string version;
   std::vector<std::string> comps, opt_comps;
+  PackageSearch search;
+  search.name = name;
+  std::vector<std::string>* into = nullptr;  // the list of the keyword before
   int list = 0;  // 1: COMPONENTS, 2: OPTIONAL_COMPONENTS
   for (std::size_t k = 1; k < a.size(); ++k) {
     const std::string& s = a[k];
@@ -3292,20 +4074,56 @@ void b_find_package(Impl& I, Task& t, const Cmd& c, Args& a) {
     else if (s == "EXACT") exact = true;
     else if (s == "CONFIG" || s == "NO_MODULE") config = true;
     else if (s == "MODULE") config = false;
-    else if (s == "COMPONENTS") list = 1;
-    else if (s == "OPTIONAL_COMPONENTS") list = 2;
-    else if (s == "NAMES" || s == "CONFIGS" || s == "HINTS" || s == "PATHS" || s == "PATH_SUFFIXES" ||
-             s == "REGISTRY_VIEW" || s == "GLOBAL") list = 0;
+    else if (s == "COMPONENTS") list = 1, into = nullptr;
+    else if (s == "OPTIONAL_COMPONENTS") list = 2, into = nullptr;
+    else if (s == "NAMES" || s == "CONFIGS" || s == "HINTS" || s == "PATHS" || s == "PATH_SUFFIXES") {
+      list = 0, search.config_only = true;
+      into = s == "NAMES" ? &search.names : s == "CONFIGS" ? &search.configs : s == "HINTS" ? &search.hints
+             : s == "PATHS" ? &search.paths : &search.suffixes;
+    } else if (s == "REGISTRY_VIEW") list = 0, into = nullptr, ++k;
+    else if (s.compare(0, 3, "NO_") == 0 && s != "NO_POLICY_SCOPE") {
+      list = 0, into = nullptr, search.config_only = true;
+      if (s == "NO_DEFAULT_PATH") search.no_default = true;
+      else if (s == "NO_PACKAGE_ROOT_PATH") search.no_root = true;
+      else if (s == "NO_CMAKE_PATH") search.no_cmake = true;
+      else if (s == "NO_CMAKE_ENVIRONMENT_PATH") search.no_env = true;
+      else if (s == "NO_SYSTEM_ENVIRONMENT_PATH") search.no_system_env = true;
+      else if (s == "NO_CMAKE_SYSTEM_PATH") search.no_system = true;
+      else if (s == "NO_CMAKE_PACKAGE_REGISTRY") search.no_registry = true;
+    } else if (s == "GLOBAL" || s == "NO_POLICY_SCOPE" || s == "UNWIND_INCLUDE" || s == "BYPASS_PROVIDER") list = 0, into = nullptr;
+    else if (into) into->push_back(s);
     else if (list == 1) comps.push_back(s);
     else if (list == 2) opt_comps.push_back(s);
   }
+  if (search.names.empty()) search.names = {name};
+  if (is_true_value(I.var(t, "CMAKE_DISABLE_FIND_PACKAGE_" + name).value_or(""))) {
+    I.set_var(t, name + "_FOUND", "0");
+    return;
+  }
+  if (is_true_value(I.var(t, "CMAKE_REQUIRE_FIND_PACKAGE_" + name).value_or(""))) required = true;
   // the variables the find module reads (set in the caller's scope, as CMake does); a call clears the last call's
   std::string base = name + "_FIND_";
-  for (const char* v : {"REQUIRED", "QUIETLY", "VERSION", "VERSION_EXACT", "COMPONENTS"}) I.unset_var(t, base + v);
+  for (const char* v : {"REQUIRED", "QUIETLY", "VERSION", "VERSION_EXACT", "COMPONENTS", "VERSION_MAJOR", "VERSION_MINOR",
+                        "VERSION_PATCH", "VERSION_TWEAK", "VERSION_COUNT"})
+    I.unset_var(t, base + v);
   if (required) I.set_var(t, base + "REQUIRED", "1");
   if (quiet) I.set_var(t, base + "QUIETLY", "1");
   if (exact) I.set_var(t, base + "VERSION_EXACT", "1");
-  if (!version.empty()) I.set_var(t, base + "VERSION", version);
+  if (!version.empty()) {
+    I.set_var(t, base + "VERSION", version);
+    static const char* const keys[] = {"MAJOR", "MINOR", "PATCH", "TWEAK"};
+    std::size_t from = 0, count = 0;
+    for (std::size_t k = 0; k < 4; ++k) {
+      std::string part = "0";
+      if (from <= version.size()) {
+        std::size_t to = std::min(version.find('.', from), version.size());
+        part = version.substr(from, to - from);
+        from = to + 1, ++count;
+      }
+      I.set_var(t, base + "VERSION_" + keys[k], part);
+    }
+    I.set_var(t, base + "VERSION_COUNT", std::to_string(count));
+  }
   std::string all;
   for (const std::string& x : comps) {
     all += (all.empty() ? "" : ";") + x;
@@ -3315,7 +4133,30 @@ void b_find_package(Impl& I, Task& t, const Cmd& c, Args& a) {
   if (!all.empty()) I.set_var(t, base + "COMPONENTS", all);
 
   std::string path;
+  config = config || search.config_only;
+  const bool module_too = !config;
+  std::vector<Candidate> found;
+  auto run = [&](const std::string& script) {  // in the caller's scope, as if find_package's own file
+    auto code = std::make_shared<Code>();
+    std::string perr;
+    if (!parse(script, "find_package", *code, perr)) err(perr);
+    for (Cmd& x : code->cmds) x.line = c.line, x.shown = "find_package";  // as messages name the caller
+    code->file = t.frames.back().code->file;
+    enter_file(I, t, code, Frame::Include, t.frames.back().scope, I.dir_of(t), I.var(t, "CMAKE_CURRENT_LIST_FILE").value_or(""), c.line);
+    t.frames.back().call_at.clear();  // the script is no entry of its own in a call stack
+  };
+  // FetchContent's redirect, and CMAKE_FIND_PACKAGE_PREFER_CONFIG, take config mode first
+  bool config_first = config;
   if (!config) {
+    const std::string redirects = I.var(t, "CMAKE_FIND_PACKAGE_REDIRECTS_DIR").value_or("");
+    std::error_code ec;
+    config_first = (!redirects.empty() && (std::filesystem::exists(redirects + "/" + lower_of(name) + "-config.cmake", ec) ||
+                                           std::filesystem::exists(redirects + "/" + name + "Config.cmake", ec))) ||
+                   is_true_value(I.var(t, "CMAKE_FIND_PACKAGE_PREFER_CONFIG").value_or(""));
+    if (config_first) found = package_candidates(I, t, search);
+    config_first = !found.empty();
+  }
+  if (!config_first) {
     for (const std::string& m : list_of(I, t, "CMAKE_MODULE_PATH")) {
       std::string p = I.abs_path(cur_source(I, t), m + "/Find" + name + ".cmake");
       std::string tmp;
@@ -3332,19 +4173,10 @@ void b_find_package(Impl& I, Task& t, const Cmd& c, Args& a) {
     }
   }
   if (path.empty()) {
-    I.set_var(t, name + "_FOUND", "0");
-    // the text CMake gives when no module or config file is found (config files are not searched here)
-    std::string lower;
-    for (char ch : name) lower += static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-    std::string text = "By not providing \"Find" + name + ".cmake\" in CMAKE_MODULE_PATH this project has asked CMake to find a "
-        "package configuration file provided by \"" + name + "\", but CMake did not find one.\n\n"
-        "Could not find a package configuration file provided by \"" + name + "\" with any of the following names:\n\n"
-        "  " + name + "Config.cmake\n  " + lower + "-config.cmake\n\n"
-        "Add the installation prefix of \"" + name + "\" to CMAKE_PREFIX_PATH or set \"" + name + "_DIR\" to a directory "
-        "containing one of the above files.  If \"" + name + "\" provides a separate development package or SDK, be sure it "
-        "has been installed.";
-    if (required) err(text);
-    if (!quiet) I.emit(MessageLevel::Warning, &t, c.orig, text);
+    if (found.empty()) found = package_candidates(I, t, search);
+    if (module_too) I.unset_var(t, name + "_FIND_NO_MODULE");
+    else I.set_var(t, name + "_FIND_NO_MODULE", "1");
+    run(config_script(name, found, version, exact, required, quiet));
     return;
   }
   std::string e;
@@ -3353,7 +4185,9 @@ void b_find_package(Impl& I, Task& t, const Cmd& c, Args& a) {
   auto code = std::make_shared<Code>(*loaded);
   Code check;
   std::string perr;
-  if (!parse("_nfcast_find_package_check([[" + name + "]] " + (required ? "1" : "0") + ")", "find_package", check, perr))
+  const std::string outer = I.var(t, "CMAKE_FIND_PACKAGE_NAME").value_or("");
+  I.set_var(t, "CMAKE_FIND_PACKAGE_NAME", name);
+  if (!parse("_nfcast_find_package_check([[" + name + "]] " + (required ? "1" : "0") + " [[" + outer + "]])", "find_package", check, perr))
     err(perr);
   for (Cmd& x : check.cmds) {
     x.line = c.line;
@@ -3366,12 +4200,24 @@ void b_find_package(Impl& I, Task& t, const Cmd& c, Args& a) {
 void b_find_package_check(Impl& I, Task& t, const Cmd&, Args& a) {
   need(a, 2, "find_package");
   const std::string& name = a[0];
+  if (a.size() > 2 && !a[2].empty()) I.set_var(t, "CMAKE_FIND_PACKAGE_NAME", a[2]);
+  else I.unset_var(t, "CMAKE_FIND_PACKAGE_NAME");
   bool found = false;
   for (const std::string& key : {name + "_FOUND", upper(name) + "_FOUND"}) {
     std::optional<std::string> v = I.var(t, key);
     if (v && is_true_value(*v)) found = true;
   }
   if (!found && a[1] == "1") err("Could not find " + name + " (the Find" + name + ".cmake module did not set " + name + "_FOUND).");
+}
+
+// cmake_initialize_per_config_variable(<PREFIX> <doc>): the cache entries <PREFIX> and <PREFIX>_<CONFIG> from <PREFIX>_INIT
+// (CMake's own modules call it; FindCUDA does).
+void b_initialize_per_config(Impl& I, Task& t, const Cmd&, Args& a) {
+  need(a, 2, "cmake_initialize_per_config_variable");
+  for (const char* config : {"", "_DEBUG", "_RELEASE", "_MINSIZEREL", "_RELWITHDEBINFO"}) {
+    const std::string name = a[0] + config;
+    if (!I.cache.count(name)) I.set_var(t, name, I.var(t, name + "_INIT").value_or(""));
+  }
 }
 
 void b_separate_arguments(Impl& I, Task& t, const Cmd&, Args& a) {
@@ -3383,6 +4229,10 @@ void b_separate_arguments(Impl& I, Task& t, const Cmd&, Args& a) {
       std::replace(s.begin(), s.end(), ' ', ';');
       I.set_var(t, a[0], s);
     }
+    return;
+  }
+  if (a.size() == 2 && (a[1] == "UNIX_COMMAND" || a[1] == "WINDOWS_COMMAND" || a[1] == "NATIVE_COMMAND")) {
+    I.set_var(t, a[0], "");  // the arguments to separate were empty
     return;
   }
   need(a, 3, "separate_arguments");
@@ -3480,6 +4330,9 @@ void register_builtins(Impl& I) {
   b["string"] = b_string;
   b["list"] = b_list;
   b["cmake_parse_arguments"] = b_cmake_parse_arguments;
+  b["source_group"] = b_source_group;
+  b["target_precompile_headers"] = b_target_precompile_headers;
+  b["cmake_host_system_information"] = b_cmake_host_system_information;
   b["include"] = b_include;
   b["try_compile"] = b_try_compile;
   b["export"] = b_export;
@@ -3508,7 +4361,7 @@ void register_builtins(Impl& I) {
   b["add_custom_command"] = b_add_custom_command;
   b["add_dependencies"] = b_add_dependencies;
   b["add_test"] = b_add_test;
-  b["enable_testing"] = b_noop;
+  b["enable_testing"] = b_enable_testing;
   b["enable_language"] = b_enable_language;
   b["install"] = b_install;
   b["target_include_directories"] = b_target_include_directories;
@@ -3532,9 +4385,12 @@ void register_builtins(Impl& I) {
   b["find_program"] = b_find_program;
   b["find_library"] = b_find_library;
   b["find_path"] = b_find_path;
+  b["find_file"] = b_find_file;
   b["find_package"] = b_find_package;
   b["_nfcast_find_package_check"] = b_find_package_check;
+  b["_nfcast_find_package_config_check"] = b_find_package_config_check;
   b["separate_arguments"] = b_separate_arguments;
+  b["cmake_initialize_per_config_variable"] = b_initialize_per_config;
   b["site_name"] = b_site_name;
   register_process_builtins(I);
 }

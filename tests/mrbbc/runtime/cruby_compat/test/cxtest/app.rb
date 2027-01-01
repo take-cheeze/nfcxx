@@ -149,3 +149,51 @@ end
 show('a time out of range') { Cx.time(0, 0, 90_000) }
 show('a buffer takes an encoding') { [["a", "b"], ["\u2026", "x"], ["x", "\u00e9"], ["\xff".b, "x"]].flat_map { |a, b| Cx.enc_buf(a, b).map { |s| [s.encoding.to_s, s.bytes, s.valid_encoding?] } } }
 show('incompatible bytes') { Cx.enc_buf("\u2026", "\xff".b) }
+show('export to an encoding') do
+  ["abc".dup.force_encoding("US-ASCII"), "abc", "\u00e9x", "\xff\x41".b, "abc".b].flat_map do |v|
+    %w[UTF-8 ASCII-8BIT US-ASCII].map { |to| (Cx.export_enc(v, to) rescue $!.class) }
+  end
+end
+
+# A heap of linked and nested objects, with C objects whose mark functions keep their labels, read again after each of a few
+# collections (run.sh runs this program once more with the marking on helper threads)
+class CxNode
+  attr_accessor :v, :nxt, :kids, :tag
+  def initialize(v)
+    @v = v
+  end
+end
+show('a heap read after collections') do
+  head = nil
+  3000.times do |i|
+    n = CxNode.new(i)
+    n.nxt = head
+    n.tag = "t#{i}"
+    n.kids = [i, i.to_s, { i => [i.to_f, :leaf] }] if i % 3 == 0
+    head = n
+  end
+  counters = Array.new(300) { |i| Cx::Counter.new(i, "label #{i}") }
+  table = {}
+  2000.times { |i| table["k#{i}"] = [i, :sym, "v#{i}", counters[i % 300]] }
+  sums = []
+  4.times do |round|
+    garbage = Array.new(2000) { |i| [i.to_s, { i => i }] }
+    GC.start
+    s = 0
+    n = head
+    while n
+      s += n.v + n.tag.size
+      s += n.kids[1].size + n.kids[2][n.v][0].to_i if n.kids
+      n = n.nxt
+    end
+    counters.each { |c| s += c.to_s.size + c.count }
+    table.each { |k, v| s += k.size + v[0] + v[2].size + v[3].count }
+    sums << s << garbage.size
+    extra = CxNode.new(-round)
+    extra.nxt = head
+    extra.tag = "r"
+    head = extra
+    counters[round] = Cx::Counter.new(1000 + round, "late #{round}")
+  end
+  sums
+end

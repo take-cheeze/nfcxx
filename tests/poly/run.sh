@@ -35,7 +35,7 @@ rblibs=(-Lbuild/poly-rb -lnfcrb "-Wl,-rpath,$PWD/build/poly-rb")
 astsrcs=(lib/ast/nfcast_core.cpp lib/ast/nfcast_ops.cpp lib/ast/nfcast_parse.cpp lib/ast/nfcast_nodes.cpp lib/ast/nfcast_lib.cpp lib/ast/nfcast_tier.cpp lib/ast/nfcast_jit.cpp lib/ast/nfcast_jitprof.cpp lib/ast/nfcast_bytecode.cpp tools/lua54bc/lua54_chunk.cpp)
 naraku=3rd/naraku/src/encoding/charset/generated/char_prop_range_unicode.h
 fail=0; tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
-cmakesrcs=(lib/ast/cmake/nfcast_cmake_parse.cpp lib/ast/cmake/nfcast_cmake_vm.cpp lib/ast/cmake/nfcast_cmake_cmds.cpp lib/ast/cmake/nfcast_cmake_proc.cpp lib/ast/cmake/nfcast_cmake_graph.cpp lib/ast/cmake/nfcast_cmake_gen.cpp)
+cmakesrcs=(lib/ast/cmake/nfcast_cmake_parse.cpp lib/ast/cmake/nfcast_cmake_vm.cpp lib/ast/cmake/nfcast_cmake_cmds.cpp lib/ast/cmake/nfcast_cmake_proc.cpp lib/ast/cmake/nfcast_cmake_graph.cpp lib/ast/cmake/nfcast_cmake_gen.cpp lib/ast/cmake/nfcast_cmake_regex.cpp)
 # The ffi test reads C declarations through the libclang-edg front end (lib/ffi/nfcffi.cpp runs scripts/libclang-cursors.rb):
 # build it once when it is missing, as tests/ffi/run.sh does.
 case " ${POLY_PROGRAMS:-host ops capi sys json ffi protobuf flatbuffers} " in
@@ -163,7 +163,7 @@ for be in $backends; do
     [ -z "${POLY_OUT:-}" ] || { mkdir -p "$POLY_OUT" && cp "$tmp/$t-$be" "$POLY_OUT/$t-$be"; }
     # (a failure until the job has written its result: a job that is killed must not go unnoticed)
     echo "the job ended without a result" > "$tmp/run-$t.out"; echo 1 > "$tmp/run-$t.rc"
-    (if out=$("$tmp/$t-$be" tests/poly/sql 2>&1); then printf '%s\n' "$out" > "$tmp/run-$t.out"; echo 0 > "$tmp/run-$t.rc"; else echo 1 > "$tmp/run-$t.rc"; printf '%s\n' "$out" > "$tmp/run-$t.out"; fi) &
+    (rc=0; out=$("$tmp/$t-$be" tests/poly/sql 2>&1) || rc=$?; printf '%s\n' "$out" > "$tmp/run-$t.out"; echo "$rc" > "$tmp/run-$t.rc") &
     pids+=($!)
   done
   for p in "${pids[@]}"; do wait "$p" 2>/dev/null || true; done
@@ -172,7 +172,11 @@ for be in $backends; do
     if [ "$(cat "$tmp/run-$t.rc")" = 0 ]; then
       echo "ok   $be poly/$t [${built[*]}]: $(tail -1 "$tmp/run-$t.out")"
     else
-      echo "FAIL $be poly/$t [${built[*]}]"; head -60 "$tmp/run-$t.out"; fail=1
+      # A test's section lines ("-- ...") alone can be more than the log shows: the failed checks and the messages of a crash are
+      # the other lines, and the last lines say how far the program came. Above 128, the status is 128 + the signal.
+      echo "FAIL $be poly/$t [${built[*]}] (exit status $(cat "$tmp/run-$t.rc"))"; fail=1
+      grep -v '^-- ' "$tmp/run-$t.out" | head -60
+      echo "     last lines:"; tail -20 "$tmp/run-$t.out"
     fi
   done
 done

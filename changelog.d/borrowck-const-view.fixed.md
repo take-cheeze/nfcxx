@@ -1,0 +1,1 @@
+- The borrow checker no longer reports `loan-conflict` for two references into one container that are only read through `const` (`const T &x = v[i]; ... v[j] == y`): a non-const library accessor whose result is only viewed as const is checked as the const overload.

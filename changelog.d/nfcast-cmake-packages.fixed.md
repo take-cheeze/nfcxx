@@ -1,0 +1,1 @@
+- nfcast-cmake: link packages that set only `IMPORTED_LOCATION_<CONFIG>` (every CMake-installed one); export files have a `-<config>.cmake` part and namespace `$<LINK_ONLY:>` members; `find_package` reads the user package registry; `cmake_policy(GET)` answers as CMake does, with `PUSH`/`POP`.

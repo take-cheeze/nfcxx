@@ -1,4 +1,5 @@
 # frozen_string_literal: true
+require_relative "../../parallel_map"
 require "zlib"
 
 # A zip of stored files whose sizes are known: the contents are written at their places by several processes.
@@ -24,20 +25,11 @@ class StoredZip
     raise "two entries of one name" if index.size != all.size
     parts = Array.new(jobs) { [] }
     groups.sort_by { |g| -g.sum(&:size) }.each { |g| parts.min_by { |p| p.sum { |x| x.sum(&:size) } } << g }
-    pipes = parts.reject(&:empty?).map do |part|
-      r, w = IO.pipe(binmode: true)
-      pid = fork do
-        r.close
-        w.write(Marshal.dump(File.open(path, "r+b") { |f| part.flatten(1).map { |e| [index[e.name], put(f, e)] } }))
-        w.close
-        exit!(0)
-      end
-      w.close
-      [pid, r]
+    # (put writes an entry at its own place: made again after a worker failed, it is the same bytes)
+    made = ParallelMap.map(parts.reject(&:empty?), jobs) do |part|
+      File.open(path, "r+b") { |f| part.flatten(1).map { |e| [index[e.name], put(f, e)] } }
     end
-    done = pipes.map { |pid, r| [r.read, Process.wait2(pid)[1]] }
-    raise "a worker failed" unless done.all? { |_, s| s.success? }
-    done.each { |d, _| Marshal.load(d).each { |i, crc| all[i].crc = crc } }
+    made.each { |done| done.each { |i, crc| all[i].crc = crc } }
     File.open(path, "r+b") do |f|
       f.seek(at)
       all.each { |e| f << ["PK\x01\x02", 20, *fields(e), 0, 0, 0, 0, e.header].pack("a4vv5V3v5VV") << e.name }

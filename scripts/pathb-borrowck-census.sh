@@ -12,11 +12,11 @@
 # Output: OUTDIR/summary.tsv, one line per file:
 #   file  dump_rc  check_rc  inferred  checked  refused  errors      (rc 124 = timeout, dump_rc != 0 = skipped)
 # plus OUTDIR/NAME.err (the FNREFUSED/FNERROR lines, tab separated) for each file, and OUTDIR/totals.txt.
-# CENSUS_INC (env): the -I flags added to every dump.
+# CENSUS_INC (env): the -I flags added to every dump. CENSUS_CACHE (env): a directory for the checker's --cache.
 # check_rc other than 0, 1, 3 is a crash of the checker (NAME.err has the backtrace).
 set -u
 cd "$(dirname "$0")/.."
-jobs=4; tmo=900; out=build/borrowck-census; list=""; export CENSUS_WARN=
+jobs=4; tmo=900; out=build/borrowck-census; list=""; export CENSUS_WARN=; export CENSUS_CACHE="${CENSUS_CACHE:-}"
 while getopts "wj:t:o:l:" o; do case $o in w) CENSUS_WARN=1;; j) jobs=$OPTARG;; t) tmo=$OPTARG;; o) out=$OPTARG;; l) list=$OPTARG;; *) exit 2;; esac; done
 shift $((OPTIND-1))
 mkdir -p "$out"; out=$(cd "$out" && pwd)
@@ -40,6 +40,9 @@ one() {
     --effects scripts/pathb-runtime.effects --effects scripts/pathb-libc.effects --effects scripts/pathb-string.effects \
     --effects scripts/pathb-heap.effects --effects scripts/pathb-containers.effects --effects scripts/pathb-stdlib.effects \
     --effects scripts/pathb-stdio.effects --effects scripts/pathb-sqlite.effects --heap-use --emitted-only "$ir"
+  # CENSUS_CACHE=DIR: keep the results of searches and checks there (the checker's --cache, "Kept results" in the note). A second
+  # census over the same files then runs few searches; the directory belongs to one version of the checker and its effects files.
+  [ -z "$CENSUS_CACHE" ] || { mkdir -p "$CENSUS_CACHE"; set -- --cache "$CENSUS_CACHE" "$@"; }   # (the checker keeps nothing in a directory that is not there)
   timeout "$tmo" scripts/mrb.rb scripts/pathb-borrowck.rb --per-function "$@" > "$out/$n.out" 2> "$out/$n.err"; crc=$?
   if [ -n "$CENSUS_WARN" ]; then
     timeout "$tmo" scripts/mrb.rb scripts/pathb-borrowck.rb --assume-calls --lenient-init --effects scripts/pathb-optional.effects "$@" > "$out/$n.warn" 2> /dev/null; wrc=$?
@@ -60,6 +63,9 @@ export CENSUS_INC="${CENSUS_INC:--Ilib/ast -Ilib/ast/rb -Ilib/ast/cmake -Ilib/as
 extra_inc() {
   case $1 in
     lib/poly/nfcpoly_php.cpp) echo "-Itools/phpfe/runtime";;
+    lib/poly/nfcpoly_js.cpp|tools/nfcast-js-aot/*) echo "-Ilib/ast/js";;
+    tools/edg-tidy/ext/*) echo "-Itools/edg-tidy";;
+    tools/battlesim/rpg2k_bench.cpp) echo "-DBATTLESIM_XORSHIFT32";;   # the generator the benchmark's build picks
     lib/poly/nfcpoly_python.cpp) python3 -c 'import sysconfig; print("-I" + sysconfig.get_paths()["include"])' 2>/dev/null;;
     tools/onnx-remote-workers/hexagon/*) echo "-I3rd/onnx-remote-transport -Itools/onnx-remote-workers/hexagon/test/stub";;
     tools/mrbbc/mrb_lower.cpp) echo "--pending_instantiations=200";;   # a std::tuple of 64+ lambdas (std::tie): EDG's default is 64

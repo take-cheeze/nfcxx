@@ -211,8 +211,11 @@ bool may_inherit(const Shared &sh, const std::string &start, const std::string &
 // top-level def), is answered only by K's instances: a receiver whose m1 returned normally is one (g_cf_answer). The rule
 // is off for the whole program when it can give an instance a singleton method or a module's methods (sclass bodies, SDEF,
 // include, prepend, extend, singleton_class sites), when it can rebind a method (direct_disabled), or method_missing.
+bool core_method_name(const std::string &name);  // (mrb_lower.cpp)
 bool cf_plain_name(const Shared &sh, const Shared &scratch, const std::string &name) {
-  if (sh.native_names.count(name) != 0 || mruby_builtin_name(name) || sh.top.count(name) != 0) return false;
+  // (core_method_name: a name a core class answers proves nothing of the receiver, and the runtime has some that mruby
+  // lacks, Array#sum: tests/mrbbc/lower/call_facts_core_name.rb)
+  if (sh.native_names.count(name) != 0 || core_method_name(name) || sh.top.count(name) != 0) return false;
   if (scratch.direct_no_bind.count(name) != 0 || sh.dyn_reader >= 0 || sh.dyn_writer >= 0) return false;
   for (const auto &al : sh.aliases) {
     if (al.first == name || al.second == name) return false;
@@ -271,7 +274,7 @@ void call_facts_prepare(const Shared &sh, const mrb::Irep &root) {
 // name, whose method bodies in a program class off K's chain are never the method the lookup finds (K has no subclass),
 // keeps only the arms of the bodies on the chain (emit_method_branches' `only`). A module, a top-level def and an owner
 // it cannot name keep their arm.
-void call_facts_send_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const std::map<std::uint32_t, int> &facts) {
+void call_facts_send_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const RegFacts &facts) {
   c.cf_insn = nullptr;
   c.cf_keep.clear();
   if (!g_call_facts || (in.op != mrb::OP_SEND && in.op != mrb::OP_SEND0 && in.op != mrb::OP_SENDB)) return;
@@ -516,39 +519,94 @@ bool self_builtin(const std::string &name, unsigned n, bool has_blk = false) {
   return (name == "start_with?" || name == "end_with?");
 }
 
+// The passes below read a body's IR again, a line at a time. They take the lines as views of the text (no stream, no string
+// per line) and write the lines they leave alone a run at a time. The text they return is the one a getline loop that
+// writes each line and a newline returns: a last line with no newline gets one.
+namespace {
+// the end of the line that starts at `at`: its newline, or the text's end
+std::size_t line_end(std::string_view text, std::size_t at) {
+  const std::size_t e = text.find('\n', at);
+  return e == std::string_view::npos ? text.size() : e;
+}
+// the first line at or after the line start `at` that begins with head, npos when there is none; nl_head is "\n" + head
+std::size_t line_starting(std::string_view text, std::size_t at, std::string_view nl_head) {
+  if (text.compare(at, nl_head.size() - 1, nl_head.substr(1)) == 0) return at;
+  const std::size_t hit = text.find(nl_head, at);
+  return hit == std::string_view::npos ? hit : hit + 1;
+}
+// the rest of the text from `done`, as the lines of a getline loop
+void append_rest(std::string &out, std::string_view text, std::size_t done) {
+  if (done >= text.size()) return;
+  out.append(text.substr(done));
+  if (out.back() != '\n') out += '\n';
+}
+// Lines of a text written as they are: adjacent ones are appended as one run.
+struct LineRun {
+  std::string_view text;
+  std::string &out;
+  std::size_t from = 0, to = 0;  // the run not written yet
+  void flush() {
+    out.append(text.substr(from, to - from));
+    from = to;
+  }
+  // the line [bol, eol), eol its newline or the text's end
+  void keep(std::size_t bol, std::size_t eol) {
+    if (from == to) {
+      from = bol;
+    } else if (to != bol) {
+      flush();
+      from = bol;
+    }
+    if (eol < text.size()) {
+      to = eol + 1;
+    } else {
+      to = eol;
+      flush();
+      out += '\n';
+    }
+  }
+};
+}  // namespace
+
 // A copy of one value, `(copy N DST SRC)` on a line of its own, becomes loads and stores of its words: the emitter makes a
 // memmove call of a copy, and a value is one word (two for the 16-byte layout).
 std::string expand_copies(Ctx &c, const std::string &body) {
-  std::istringstream in(body);
-  std::ostringstream out;
-  std::string line;
-  const std::string head = "  (copy " + vsize() + " ";
+  const std::string head = "  (copy " + vsize() + " ", nl_head = "\n" + head;
   const int words = word_layout() ? 1 : 2;
   const std::string ty = word_layout() ? wty() : i64ty();
-  while (std::getline(in, line)) {
-    std::size_t sp = line.find(' ', head.size());
-    if (line.compare(0, head.size(), head) != 0 || line.empty() || line.back() != ')' || sp == std::string::npos ||
-        line.find(' ', sp + 1) != std::string::npos) {
-      out << line << "\n";
-      continue;
-    }
-    const std::string dst = line.substr(head.size(), sp - head.size());
-    const std::string src = line.substr(sp + 1, line.size() - sp - 2);
+  const std::string_view text(body);
+  std::string out;
+  out.reserve(body.size() + body.size() / 8);
+  std::size_t done = 0;  // the text before it is written
+  for (std::size_t at = 0; at < text.size();) {
+    const std::size_t bol = line_starting(text, at, nl_head);
+    if (bol == std::string_view::npos) break;
+    const std::size_t eol = line_end(text, bol);
+    const std::string_view line = text.substr(bol, eol - bol);
+    at = eol < text.size() ? eol + 1 : eol;
+    const std::size_t sp = line.find(' ', head.size());
+    if (line.back() != ')' || sp == std::string_view::npos || line.find(' ', sp + 1) != std::string_view::npos) continue;
+    out.append(text.substr(done, bol - done));
+    done = at;
+    const std::string_view dst = line.substr(head.size(), sp - head.size());
+    const std::string_view src = line.substr(sp + 1, line.size() - sp - 2);
     std::vector<std::string> vals;
     for (int k = 0; k < words; ++k) {
       std::string p = c.fresh(), v = c.fresh();
-      out << "  (let " << p << " (ptr " << ty << ") (offset " << src << " " << 8 * k << "))\n";
-      out << "  (let " << v << " " << ty << " (load " << ty << " " << p << "))\n";
+      out.append("  (let ").append(p).append(" (ptr ").append(ty).append(") (offset ").append(src).append(" ").append(std::to_string(8 * k)).append("))\n");
+      out.append("  (let ").append(v).append(" ").append(ty).append(" (load ").append(ty).append(" ").append(p).append("))\n");
       vals.push_back(v);
     }
     for (int k = 0; k < words; ++k) {
       std::string p = c.fresh();
-      if (g_rc_counts && g_value_bytes != 16) out << "  (eval (call void &\"mrbbc_rc_inc_word\" " << vals[static_cast<std::size_t>(k)] << "))\n";
-      out << "  (let " << p << " (ptr " << ty << ") (offset " << dst << " " << 8 * k << "))\n";
-      out << "  (store " << ty << " " << p << " " << vals[static_cast<std::size_t>(k)] << ")\n";
+      const std::string &v = vals[static_cast<std::size_t>(k)];
+      if (g_rc_counts && g_value_bytes != 16) out.append("  (eval (call void &\"mrbbc_rc_inc_word\" ").append(v).append("))\n");
+      out.append("  (let ").append(p).append(" (ptr ").append(ty).append(") (offset ").append(dst).append(" ").append(std::to_string(8 * k)).append("))\n");
+      out.append("  (store ").append(ty).append(" ").append(p).append(" ").append(v).append(")\n");
     }
   }
-  return out.str();
+  append_rest(out, text, done);
+  return out;
 }
 
 // Register overwrites under --rc-counts: the frame's registers hold counted values (mrbbc_rc_leave releases what they hold
@@ -578,7 +636,7 @@ std::string token_at(const std::string &s, std::size_t at) {
 std::string rc_overwrites(Ctx &c, const std::string &text) {
   if (!g_rc_counts || g_value_bytes == 16) return text;
   std::istringstream in(text);
-  std::ostringstream out;
+  IrText out;
   std::string line, base;
   long regbytes = 0;
   bool on = false;
@@ -694,6 +752,12 @@ std::string rc_overwrites(Ctx &c, const std::string &text) {
   return out.str();
 }
 
+// (a text that is not rewritten is passed on, not copied)
+std::string rc_overwrites(Ctx &c, std::string &&text) {
+  if (!g_rc_counts || g_value_bytes == 16) return std::move(text);
+  return rc_overwrites(c, static_cast<const std::string &>(text));
+}
+
 // The values of a function's slots (argument vectors, temporaries; every slot holds values).
 std::size_t slot_values(const Ctx &c) {
   std::size_t n = 0;
@@ -706,7 +770,7 @@ std::size_t slot_values(const Ctx &c) {
 // which it takes), own, clo, error and saved_error; gc_top becomes the record.
 // take_alias false is mrbbc_gc_enter's record (a block's frame): no alias owner, and the pending one left as it is.
 std::string frame_link_ir(Ctx &c, unsigned long n, bool take_alias = true) {
-  std::ostringstream o;
+  IrText o;
   const long P = g_pointer_bytes;
   auto field = [&](int k) {
     const std::string f = c.fresh();
@@ -759,39 +823,66 @@ std::string frame_unlink_ir(Ctx &c) {
 std::string fuse_symbol_operands(const Ctx &c, const std::string &body) {
   const std::string load = "  (eval (call void &\"mrbbc_sym_i\" ", idx = "  (eval (call void &\"mrbbc_getidx_at\" ",
                     eq = "  (eval (call void &\"mrbbc_binop_at\" (const int " + num(kOpEq) + ") ", label = "  (label ", flag = " bool (const bool 0))";
-  std::istringstream in(body);
-  std::ostringstream out;
-  std::string line, held;  // held: a load not written yet
-  while (std::getline(in, line)) {
-    if (line.find_first_not_of(' ') == std::string::npos) continue;  // (between two instructions)
-    // the label of an instruction that no jump lands on is no way past the load
-    if (!held.empty() && line.compare(0, label.size(), label) == 0 &&
-        body.find("(goto " + line.substr(label.size(), line.size() - label.size() - 1) + ")") == std::string::npos)
-      continue;
-    // a comparison's flag (Fused) starts before the load as well as after it
-    if (!held.empty() && line.compare(0, 7, "  (let ") == 0 && line.size() > flag.size() &&
-        line.compare(line.size() - flag.size(), flag.size(), flag) == 0) {
-      out << line << "\n";
+  const std::string_view text(body);
+  auto starts = [](std::string_view l, const std::string &what) { return l.compare(0, what.size(), what) == 0; };
+  std::string out;
+  out.reserve(body.size());
+  LineRun run{text, out};
+  bool held = false;  // a load not written yet: the line [held_bol, held_eol)
+  std::size_t held_bol = 0, held_eol = 0, next = 0;
+  for (std::size_t bol = 0; bol < text.size(); bol = next) {
+    const std::size_t eol = line_end(text, bol);
+    next = eol < text.size() ? eol + 1 : eol;
+    const std::string_view line = text.substr(bol, eol - bol);
+    std::size_t ink = 0;  // the first character that is no space
+    while (ink < line.size() && line[ink] == ' ') ++ink;
+    if (ink == line.size()) continue;  // (between two instructions)
+    if (!held) {  // (most lines: with no load held, a line is kept unless it is a load)
+      if (line.size() > 3 && line[3] == load[3] && starts(line, load)) {
+        held = true;
+        held_bol = bol;
+        held_eol = eol;
+      } else {
+        run.keep(bol, eol);
+      }
       continue;
     }
-    const std::string *call = line.compare(0, idx.size(), idx) == 0 ? &idx : line.compare(0, eq.size(), eq) == 0 ? &eq : nullptr;
-    if (!held.empty() && call != nullptr) {
-      const std::string a = line.substr(call->size(), line.size() - call->size() - 2);  // (the line ends "))")
-      const std::size_t sp = held.find(' ', load.size());
+    // the label of an instruction that no jump lands on is no way past the load
+    if (held && starts(line, label) &&
+        body.find("(goto " + std::string(line.substr(label.size(), line.size() - label.size() - 1)) + ")") == std::string::npos)
+      continue;
+    // a comparison's flag (Fused) starts before the load as well as after it
+    if (held && line.compare(0, 7, "  (let ") == 0 && line.size() > flag.size() &&
+        line.compare(line.size() - flag.size(), flag.size(), flag) == 0) {
+      run.keep(bol, eol);
+      continue;
+    }
+    const std::string *call = starts(line, idx) ? &idx : starts(line, eq) ? &eq : nullptr;
+    if (held && call != nullptr) {
+      const std::string a(line.substr(call->size(), line.size() - call->size() - 2));  // (the line ends "))")
+      const std::string held_line(text.substr(held_bol, held_eol - held_bol));
+      const std::size_t sp = held_line.find(' ', load.size());
       const int ra = c.reg_index(a);
-      if (ra >= 0 && c.reg_index(held.substr(load.size(), sp - load.size())) == ra + 1) {
-        out << "  (eval (call void &\"" << (call == &idx ? "mrbbc_getidx_sym_i" : "mrbbc_eq_sym_i") << "\" " << a << held.substr(sp) << "\n";
-        held.clear();
+      if (ra >= 0 && c.reg_index(held_line.substr(load.size(), sp - load.size())) == ra + 1) {
+        run.flush();
+        out.append("  (eval (call void &\"").append(call == &idx ? "mrbbc_getidx_sym_i" : "mrbbc_eq_sym_i").append("\" ").append(a).append(held_line.substr(sp)).append("\n");
+        held = false;
         continue;
       }
     }
-    if (!held.empty()) out << held << "\n";
-    held.clear();
-    if (line.compare(0, load.size(), load) == 0) held = line;
-    else out << line << "\n";
+    if (held) run.keep(held_bol, held_eol);
+    held = false;
+    if (starts(line, load)) {
+      held = true;
+      held_bol = bol;
+      held_eol = eol;
+    } else {
+      run.keep(bol, eol);
+    }
   }
-  if (!held.empty()) out << held << "\n";
-  return out.str();
+  if (held) run.keep(held_bol, held_eol);
+  run.flush();
+  return out;
 }
 
 // LINE_ONCE: a function's body without the stores of its line register (lower_code's store of a call's line) that write the
@@ -892,7 +983,8 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
     where["$\"" + s.first + "\""] = off;
     off += s.second;
   }
-  std::ostringstream out;
+  IrText out;
+  out.reserve(body.size() + body.size() / 8 + 1024);  // (the body with its slots' addresses, and the entry and exit code)
   // a multi_ret method takes the caller's request first, before anything can raise or call (and clears it)
   if (c.kind == Kind::Method && !c.mret.empty() && region_data.empty()) {
     out << "  (let " << c.mret << " long (call long &\"mrbbc_mret_take\"))\n";
@@ -943,7 +1035,7 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
       // is one word (word_of_tag), so after self and the arguments each register is one store; mrbbc_frame_link registers the
       // frame. Any other call (another count, keywords) takes mrbbc_method_enter_bind, which binds it in full.
       const std::string w = wty();
-      const std::string ok = c.fresh(), kz = c.fresh(), same = c.fresh();
+      const std::string ok = c.fresh();
       out << "  (let " << c.enter_given << " long (const long 0))\n";
       if (spec_bind(c)) {
         // FAST_ENTRY in an entry specialized by its arguments' types, when none is a Float (which its callers may pass
@@ -964,9 +1056,7 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
         const std::string fast = fast_entry_ir(c, req, bail);
         if (!fast.empty()) out << fast << "  (label " << bail << ")\n";
       }
-      out << "  (let " << ok << " bool (const bool 0))\n";
-      out << "  (let " << kz << " bool (eq long %4 (const long 0)))\n";
-      out << "  (if " << kz << " (then (let " << same << " bool (eq long %3 (const long " << req << "))) (set " << ok << " " << same << ")))\n";
+      out << "  (let " << ok << " bool (eq long %5 (const long " << (req << 2) << ")))\n";
       }
       out << "  (if " << ok << " (then\n";
       for (unsigned long i = 0; i < n; ++i) {
@@ -1002,9 +1092,39 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
       }
       if (!c.enter_given.empty()) {
         const std::string r1 = c.fresh();
-        out << "  (let " << r1 << " (ptr unsigned_char) (offset $\"frame\" " << kV() << "))\n"
-            << "  (let " << c.enter_given << " long (call long &\"mrbbc_bind\" " << r1 << " %1 %3 %4 (const long "
-            << c.enter_shape << ")))\n";
+        const std::string w = wty();
+        out << "  (let " << r1 << " (ptr unsigned_char) (offset $\"frame\" " << kV() << "))\n";
+        if (g_enter_inline && word_layout() && !g_rc_counts && !g_rc_heap && ((c.enter_shape >> 6) & 0x3fffUL) == 0 && req <= 8) {
+          // BIND_INLINE: mrbbc_bind's two first cases in place, for a body whose frame mrbbc_method_enter makes (one with
+          // a rescue or an ensure): only required parameters and no keywords given. As many arguments are copied; a body
+          // of no parameters takes any count. Any other call is the runtime's.
+          const std::string ok = c.fresh(), full = c.fresh();
+          out << "  (let " << c.enter_given << " long (const long 0))\n";
+          if (req != 0) {
+            // (one test: the keyword flag and the count's difference are both zero)
+            const std::string diff = c.fresh(), any = c.fresh();
+            out << "  (let " << diff << " long (wsub long %3 (const long " << req << ")))\n"
+                << "  (let " << any << " long (or long %4 " << diff << "))\n"
+                << "  (let " << ok << " bool (eq long " << any << " (const long 0)))\n";
+          } else {
+            out << "  (let " << ok << " bool (eq long %4 (const long 0)))\n";
+          }
+          out << "  (if " << ok << " (then\n";
+          for (unsigned long i = 1; i <= req; ++i) {
+            const std::string sp = c.fresh(), v = c.fresh(), dp = c.fresh();
+            out << "    (let " << sp << " (ptr " << w << ") (offset %1 " << i * g_value_bytes << "))\n"
+                << "    (let " << v << " " << w << " (load " << w << " " << sp << "))\n"
+                << "    (let " << dp << " (ptr " << w << ") (offset $\"frame\" " << i * g_value_bytes << "))\n"
+                << "    (store " << w << " " << dp << " " << v << ")\n";
+          }
+          out << "  ) (else\n"
+              << "    (let " << full << " long (call long &\"mrbbc_bind\" " << r1 << " %1 %3 %4 (const long " << c.enter_shape
+              << ")))\n"
+              << "    (set " << c.enter_given << " " << full << ")))\n";
+        } else {
+          out << "  (let " << c.enter_given << " long (call long &\"mrbbc_bind\" " << r1 << " %1 %3 %4 (const long "
+              << c.enter_shape << ")))\n";
+        }
       }
     }
   } else if (block_bind && c.frame_in_gcf) {
@@ -1056,11 +1176,40 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
   if (g_rc_counts && g_value_bytes != 16) out << "  (rc_body " << base << " " << kV() * (frame_regs + slot_values(c)) << ")\n";
   std::string code = g_sym_ids && !g_rc_counts ? fuse_symbol_operands(c, body) : body;
   if (g_source_positions && word_layout() && !g_rc_counts) code = drop_same_lines(code, c.reg(c.nregs - 1));
-  std::istringstream in(code);
-  std::string line;
-  const std::string ret = "(return)", leave = "(goto \"gc_leave\")";
-  while (std::getline(in, line)) {
-    if (block_bind && line == std::string("  ") + kBlockBindMark) {
+  const std::string ret = "(return)", leave = "(goto \"gc_leave\")", bind_mark = std::string("  ") + kBlockBindMark;
+  // Only a line that names a slot (or the frame), returns, or is the block's bind mark changes: the text between two of
+  // those is written as one piece, and they are found by a search of the text, not line by line.
+  const std::string_view text(code);
+  constexpr std::size_t none = std::string_view::npos;
+  const std::boyer_moore_horspool_searcher<const char *> find_ret(ret.data(), ret.data() + ret.size()),
+      find_mark(bind_mark.data(), bind_mark.data() + bind_mark.size());
+  auto found = [&](const char *hit) { return hit == text.data() + text.size() ? none : static_cast<std::size_t>(hit - text.data()); };
+  // the first of each at or after a place
+  auto slot_from = [&](std::size_t from) { return text.find("$\"", from); };
+  auto ret_from = [&](std::size_t from) { return found(std::search(text.data() + from, text.data() + text.size(), find_ret)); };
+  auto mark_from = [&](std::size_t from) {  // (a whole line)
+    if (!block_bind) return none;
+    for (std::size_t at = from; (at = found(std::search(text.data() + at, text.data() + text.size(), find_mark))) != none; ++at) {
+      const std::size_t end = at + bind_mark.size();
+      if ((at == 0 || text[at - 1] == '\n') && (end == text.size() || text[end] == '\n')) return at;
+    }
+    return none;
+  };
+  std::size_t next_slot = slot_from(0), next_ret = ret_from(0), next_mark = mark_from(0);
+  std::size_t kept = 0;  // the text from there to the line read is not written yet
+  for (;;) {
+    const std::size_t hit = std::min({next_slot, next_ret, next_mark});
+    if (hit == none) break;
+    const std::size_t bol = text.rfind('\n', hit) + 1, eol = line_end(text, hit);  // (npos + 1 is 0)
+    const std::size_t next = eol < text.size() ? eol + 1 : eol;
+    if (next_slot < next) next_slot = slot_from(next);
+    if (next_ret < next) next_ret = ret_from(next);
+    if (next_mark < next) next_mark = mark_from(next);
+    out.write(text.data() + kept, static_cast<std::streamsize>(bol - kept));
+    kept = next;
+    const std::string_view as_is = text.substr(bol, eol - bol);
+    std::string line(as_is);
+    if (block_bind && line == bind_mark) {
       if (c.frame_in_gcf) continue;  // (bound at the entry)
       out << "  (copy " << vsize() << " " << c.reg(0) << " %1)\n  (let " << c.enter_given << " long (call long &\"mrbbc_bind\" " << c.reg(1)
           << " %1 %2 (const long 0) (const long " << c.enter_shape << ")))\n";
@@ -1087,6 +1236,10 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
     }
     out << line << "\n";
   }
+  if (kept < text.size()) {
+    out.write(text.data() + kept, static_cast<std::streamsize>(text.size() - kept));
+    if (text.back() != '\n') out << "\n";  // (the last line, with no newline)
+  }
   out << "  (label \"gc_leave\")\n";
   if (region_data.empty()) {
     std::string leave_fargs = spec_farg_leave(c);  // (Float arguments passed unboxed)
@@ -1095,6 +1248,9 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
         leave_fargs.replace(at, 8, base);
     }
     out << leave_fargs;
+    // FRAME_REUSE: a heap frame that no closure took (the BLOCKs it ran were records, or it ran none) goes back to the
+    // runtime for the next heap frame of its size (mrbbc_frame_done), instead of waiting for a collection
+    if (c.heap && g_frame_reuse) out << "  (eval (call void &\"mrbbc_frame_done\" $\"gcf\"))\n";
   }
   if (!region_data.empty()) {
     {
@@ -1123,12 +1279,12 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
   if (region_data.empty() && leave_takes_unwind(c)) {
     const std::string u = c.fresh();
     out << "  (let " << u << " int (call int &\"mrbbc_gc_leave_take\" $\"gcf\" %0))\n  (return" << (flag ? " " + u : "") << ")\n";
-    return out.str();
+    return out.take();
   }
   if (flag && !g_rt_direct && !c.open_frame) {
     const std::string u = c.fresh();
     out << "  (let " << u << " int (call int &\"mrbbc_gc_leave_u\" $\"gcf\"))\n  (return " << u << ")\n";
-    return out.str();
+    return out.take();
   }
   if (g_rt_direct && !c.open_frame) {
     out << frame_unlink_ir(c);
@@ -1139,15 +1295,15 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
     // (mrbbc_unwinding's flag, read in place, as emit_unwind_check does)
     const std::string u = c.fresh();
     out << "  (let " << u << " int (load int @\"mrbbc_rt_unwind_pending\"))\n  (return " << u << ")\n";
-    return out.str();
+    return out.take();
   }
   if (flag) {
     const std::string u = c.fresh();
     out << "  (let " << u << " int (call int &\"mrbbc_unwinding\"))\n  (return " << u << ")\n";
-    return out.str();
+    return out.take();
   }
   out << "  (return)\n";
-  return out.str();
+  return out.take();
 }
 
 // A method, the main program or a block whose catch table is one `rescue` (type 0) or `ensure` (type 1) handler is lowered
@@ -1464,8 +1620,10 @@ bool lambda_is_strict(const mrb::Irep &body) {
 enum IterKind : int {
   kItEach = 0, kItMap = 1, kItTimes = 2, kItUpto = 3, kItDownto = 4, kItEachWithIndex = 5, kItSelect = 6, kItReject = 7,
   kItInjectInit = 8, kItInject = 9, kItSum = 10, kItCount = 11, kItAny = 12, kItAll = 13, kItEachWithObject = 14,
-  kItStep1 = 15, kItStep2 = 16, kItEachPair = 17, kItEachKey = 18, kItEachValue = 19, kItEachIndex = 22
+  kItStep1 = 15, kItStep2 = 16, kItEachPair = 17, kItEachKey = 18, kItEachValue = 19, kItEachIndex = 22,
+  kItReverseEach = 23
 };
+constexpr int kItRangeEach = 21;      // the runtime's MRBBC_IT_RANGE_EACH: the kind a Range's each gives the slot
 constexpr int kItPairs2 = 256;        // the runtime's MRBBC_IT_PAIRS2
 constexpr int kItArgs = 512, kItDrops = 1024;  // mrbbc_it_run: an argument in R[a+1], and pvf_drops of a pvf_ret block
 constexpr int kItGuard = 2048;        // the runtime's MRBBC_IT_GUARD
@@ -1487,8 +1645,12 @@ struct IterSite {
   // of R(rest), and whether the call's value (each's receiver) is read
   std::string vext, vrest;
   bool vval = false;
+  // ITER_RANGE_TEMP: the receiver is the Range the instruction before the block made, a temporary nothing else reads: the
+  // loop's slots are set from the bounds (mrbbc_it_begin_range, at the RANGE) and the Range is made for the other path only
+  bool range_temp = false;
 };
 
+bool iter_range_temp();
 // The kind of a builtin iterator call of n arguments with a block, -1 for none.
 int iter_kind_of(const std::string &name, unsigned n) {
   if (n == 0) {
@@ -1497,6 +1659,7 @@ int iter_kind_of(const std::string &name, unsigned n) {
     if (name == "times") return kItTimes;
     if (name == "each_with_index") return kItEachWithIndex;
     if (name == "each_index") return kItEachIndex;
+    if (name == "reverse_each") return kItReverseEach;
     if (name == "select" || name == "filter") return kItSelect;
     if (name == "reject") return kItReject;
     if (name == "inject" || name == "reduce") return kItInject;
@@ -1620,7 +1783,7 @@ bool iter_block_ok(const Shared &sh, const mrb::Irep &body) {
   if (makes_frame_closure(body) && !iter_stack_frame(body, iter_inline_sites(sh, body, decode_lowered(body), Kind::Block)) &&
       !iter_open_whole(sh, body))
     return false;
-  const std::vector<mrb::Insn> b = decode_lowered(body);
+  const std::vector<mrb::Insn> &b = decode_lowered(body);
   if (!b.empty() && b[0].op == mrb::OP_ENTER) {
     Params lp;
     if (!body_params(body, lp) || lp.blk || lp.noblock || lp.kd != 0 || lp.kdict) return false;
@@ -1686,6 +1849,11 @@ std::map<std::size_t, IterSite> iter_inline_sites(const Shared &sh, const mrb::I
     s.pairs2 = (ik == kItEach || ik == kItEachPair || ik == kItMap || ik == kItSelect || ik == kItReject || ik == kItSum ||
                 ik == kItCount || ik == kItAny || ik == kItAll) && body_params(body, lp) && lp.req == 2 && lp.opt == 0 && lp.rest == 0 &&
                lp.post == 0;
+    // ITER_RANGE_TEMP: `(a..b).each { }` whose Range is R[a] of the RANGE just before the block, a temporary that is dead
+    // after the call (each's value, the Range, is not read). The site runs the builtin with no lookup already (no guard).
+    s.range_temp = iter_range_temp() && ik == kItEach && !guard && n == 0 && j >= 2 && landing.count(prev.pc) == 0 &&
+                   (insns[j - 2].op == mrb::OP_RANGE_INC || insns[j - 2].op == mrb::OP_RANGE_EXC) && insns[j - 2].ext == 0 &&
+                   insns[j - 2].args.at(0) == a && a >= irep.nlocals && def_value_dead(insns, j + 1, a, irep.nlocals);
     out[in.pc] = s;
   }
   return out;
@@ -1714,7 +1882,7 @@ const FltBlk &flt_blk(Shared &sh, const mrb::Irep &body) {
                    : sh.method_ids.count(&cre) != 0 ? Kind::Method
                    : sh.class_ids.count(&cre) != 0  ? Kind::Class
                                                     : Kind::Main;
-    const std::vector<mrb::Insn> ci = decode_lowered(cre);
+    const std::vector<mrb::Insn> &ci = decode_lowered(cre);
     for (const auto &e : iter_inline_sites(sh, cre, ci, k)) {
       const int ik = e.second.kind;
       if (e.second.body != &body || (ik != kItSum && ik != kItInject && ik != kItInjectInit && ik != kItMap)) continue;
@@ -1730,7 +1898,7 @@ const FltBlk &flt_blk(Shared &sh, const mrb::Irep &body) {
     }
   }
   if (f.kind >= 0) {
-    const std::vector<mrb::Insn> insns = decode_lowered(body);
+    const std::vector<mrb::Insn> &insns = decode_lowered(body);
     auto arith = [](const mrb::Insn &m) { return arith_op(m.op); };
     std::set<std::uint32_t> locals;  // the locals an operator's result is moved into right after it
     for (std::size_t i = 1; i < insns.size(); ++i) {
@@ -1797,7 +1965,7 @@ const std::map<const mrb::Irep *, std::set<std::uint32_t>> &pvf_all(Shared &sh) 
     const mrb::Irep &b = *e.first;
     const auto dt = sh.depth.find(&b);
     const unsigned d = dt != sh.depth.end() && dt->second > 0 ? static_cast<unsigned>(dt->second) : 0;
-    const std::vector<mrb::Insn> insns = decode_lowered(b);
+    const std::vector<mrb::Insn> &insns = decode_lowered(b);
     bool flt_lit = false;
     for (const mrb::Insn &in : insns) {
       flt_lit = flt_lit || (in.op == mrb::OP_LOADL && pool_at(b, in.args.at(1), in.pc).kind == mrb::Pool::Kind::Float);
@@ -1890,7 +2058,7 @@ bool pvf_ret(Shared &sh, const mrb::Irep &body) {
   if (found != sh.pvf_ret.end()) return found->second;
   bool ok = false;
   if (flt_inline() && body.catches.empty() && sh.block_ids.count(&body) != 0) {
-    const std::vector<mrb::Insn> insns = decode_lowered(body);
+    const std::vector<mrb::Insn> &insns = decode_lowered(body);
     for (std::size_t i = 1; i + 1 < insns.size() && !ok; ++i) {
       const mrb::Insn &in = insns[i], &p = insns[i - 1], &r = insns[i + 1];
       ok = arith_op(p.op) && p.args.at(0) == in.args.at(0) && r.op == mrb::OP_RETURN && r.args.at(0) == in.args.at(0) &&
@@ -1995,7 +2163,7 @@ void emit_flt_iter_loop(Ctx &c, Shared &sh, const IterSite &s, const std::string
 bool pvf_drops(int kind) {
   return kind == kItEach || kind == kItTimes || kind == kItUpto || kind == kItDownto || kind == kItEachWithIndex ||
          kind == kItEachWithObject || kind == kItStep1 || kind == kItStep2 || kind == kItEachPair || kind == kItEachKey ||
-         kind == kItEachValue || kind == kItEachIndex;
+         kind == kItEachValue || kind == kItEachIndex || kind == kItReverseEach;
 }
 
 // For size, the whole of an iterator site that makes its closure from this frame alone, up to and with its mrbbc_block_site,
@@ -2069,11 +2237,22 @@ std::string iter_site_call(Ctx &c, Shared &sh, const std::string &slow, const st
          num(desc | (own ? 2048 : 0) | (block << 12)) + "))";
 }
 
+// ITER_RANGE_STEP: whether each's loop steps a Range of small Integers in the lowered code. The slots are the runtime's (a
+// word a value, no counts: mrbbc_it_next stores them the same way); --no-iter-range-step leaves every step to the runtime.
+bool iter_range_step() {
+  return g_iter_range_step && word_layout() && g_value_bytes == g_pointer_bytes && !g_rc_counts && !g_rc_heap && !g_compact && !g_shared_dispatch;
+}
+
+// ITER_RANGE_TEMP: whether the Range of `(a..b).each { }` that nothing else reads is not made (IterSite::range_temp).
+// --no-iter-range-temp makes every Range.
+bool iter_range_temp() { return g_iter_range_temp && iter_range_step(); }
+
 // The site's loop, then `slow` (the closure and lower_send's call) for a receiver that is not the builtin's. A break out of
 // the block, and any other pending exit, leave the loop for the call's block site (emit_block_site), as they leave the
 // runtime's iterator.
+// ahead: code for the loop's first iterations (VEC_LOOPS of a block), which leaves the slot where the loop goes on.
 void emit_iter_inline(Ctx &c, Shared &sh, const IterSite &s, unsigned a, std::size_t next_pc,
-                      const std::function<void()> &slow) {
+                      const std::function<void()> &slow, const std::function<void(const std::string &)> &ahead = nullptr) {
   const std::string slot = "it" + std::to_string(s.block_pc), st = "$\"" + slot + "\"";
   c.add_slot(slot, kV() * kItSlots);
   const std::string kind = "(const int " + num(s.kind | (s.pairs2 ? kItPairs2 : 0)) + ")";
@@ -2085,7 +2264,7 @@ void emit_iter_inline(Ctx &c, Shared &sh, const IterSite &s, unsigned a, std::si
     const bool drops = pvf_ret(sh, *s.body) && pvf_drops(s.kind);
     const int desc = s.kind | (s.pairs2 ? kItPairs2 : 0) | (s.nargs != 0 ? kItArgs : 0) | (drops ? kItDrops : 0);
     const int block = number_of(sh.block_ids, *s.body, "block");
-    std::ostringstream outer;
+    IrText outer;
     std::swap(c.body, outer);
     slow();
     std::swap(c.body, outer);
@@ -2107,9 +2286,15 @@ void emit_iter_inline(Ctx &c, Shared &sh, const IterSite &s, unsigned a, std::si
   }
   const std::string l_slow = done_label(c), l_loop = done_label(c), l_end = done_label(c), l_site = done_label(c),
                     l_after = done_label(c);
-  const std::string argc = c.fresh(), no = c.fresh();
-  c.line("(let " + argc + " long (call long &\"" + (s.vext.empty() ? "mrbbc_it_begin" : "mrbbc_it_vbegin") + "\" " + st + " " +
-         c.reg(a) + " " + args + " " + c.reg(0) + " " + begin_kind + (s.vext.empty() ? "" : " " + s.vext) + "))");
+  std::string argc = c.fresh();
+  const std::string no = c.fresh();
+  if (const auto rt = c.range_temp_argc.find(next_pc); s.range_temp && rt != c.range_temp_argc.end()) {
+    argc = rt->second;  // (ITER_RANGE_TEMP: the RANGE began the loop, or made the Range for the other path)
+    c.range_temp_argc.erase(rt);
+  } else {
+    c.line("(let " + argc + " long (call long &\"" + (s.vext.empty() ? "mrbbc_it_begin" : "mrbbc_it_vbegin") + "\" " + st + " " +
+           c.reg(a) + " " + args + " " + c.reg(0) + " " + begin_kind + (s.vext.empty() ? "" : " " + s.vext) + "))");
+  }
   c.line("(let " + no + " bool (eq long " + argc + " (const long 0)))");
   c.line("(if " + no + " (then (goto " + l_slow + ")))");
   // the frames the closure would give the block: this frame, and the home (a method's or the main program's frame, or the
@@ -2124,9 +2309,11 @@ void emit_iter_inline(Ctx &c, Shared &sh, const IterSite &s, unsigned a, std::si
     disp = "$\"" + d + "\"";
     c.line("(eval (call void &\"mrbbc_it_disp\" " + disp + " %3 %5 (const long " + num(sh.depth.at(&c.irep) - 1) + ")))");
   }
+  if (ahead) ahead(st);
   emit_flt_iter_loop(c, sh, s, st, kind, argc, home, disp, l_loop, l_end);  // (Float block results)
   c.line("(label " + l_loop + ")");
   const std::string more = c.fresh(), done = c.fresh();
+  std::string l_have;
   // the step: an Array's item for the kinds that take one (mrbbc_it_ary), an Array's item or a Hash's pair or a Range's
   // Integer for each (mrbbc_it_each), the next Integer of times, upto, downto and each_index (mrbbc_it_int), and mrbbc_it_next for the
   // others
@@ -2137,11 +2324,40 @@ void emit_iter_inline(Ctx &c, Shared &sh, const IterSite &s, unsigned a, std::si
   } else if (!s.vext.empty()) {
     c.line("(let " + more + " int (call int &\"mrbbc_it_vstep\" " + st + " " + s.vext + "))");  // (vrest_iter_site)
   } else {
-    const std::string step = ary1 ? "mrbbc_it_ary" : s.kind == kItEach ? "mrbbc_it_each" : "mrbbc_it_next";
+    // each of a Range of small Integers below its last (mrbbc_it_next's first case, here: the value is the argument and the
+    // next one is small too); the last value, the end and every other receiver are the runtime's step
+    if (s.kind == kItEach && iter_range_step()) {
+      l_have = done_label(c);
+      const std::string l_call = done_label(c), w = wty(), k9 = c.fresh(), p9 = c.fresh(), p2 = c.fresh(), p1 = c.fresh(), p4 = c.fresh(),
+                        s2 = c.fresh(), s1 = c.fresh(), nk = c.fresh(), both = c.fresh(), bit = c.fresh(), odd = c.fresh(), lt = c.fresh(),
+                        nx = c.fresh();
+      c.line("(let " + p9 + " (ptr " + w + ") (offset " + st + " " + num(kV() * 9) + "))");
+      c.line("(let " + k9 + " " + w + " (load " + w + " " + p9 + "))");
+      c.line("(let " + nk + " bool (ne " + w + " " + k9 + " " + wconst(small_word(kItRangeEach)) + "))");
+      c.line("(if " + nk + " (then (goto " + l_call + ")))");
+      c.line("(let " + p2 + " (ptr " + w + ") (offset " + st + " " + num(kV() * 2) + "))");
+      c.line("(let " + p1 + " (ptr " + w + ") (offset " + st + " " + num(kV()) + "))");
+      c.line("(let " + s2 + " " + w + " (load " + w + " " + p2 + "))");
+      c.line("(let " + s1 + " " + w + " (load " + w + " " + p1 + "))");
+      c.line("(let " + both + " " + w + " (and " + w + " " + s2 + " " + s1 + "))");
+      c.line("(let " + bit + " " + w + " (and " + w + " " + both + " " + wconst(1) + "))");
+      c.line("(let " + odd + " bool (eq " + w + " " + bit + " " + wconst(0) + "))");
+      c.line("(if " + odd + " (then (goto " + l_call + ")))");
+      c.line("(let " + lt + " bool (lt.s " + w + " " + s2 + " " + s1 + "))");
+      c.line("(if " + lt + " (then) (else (goto " + l_call + ")))");
+      c.line("(let " + p4 + " (ptr " + w + ") (offset " + st + " " + num(kV() * 4) + "))");
+      c.line("(store " + w + " " + p4 + " " + s2 + ")");
+      c.line("(let " + nx + " " + w + " (wadd " + w + " " + s2 + " " + wconst(2) + "))");
+      c.line("(store " + w + " " + p2 + " " + nx + ")");
+      c.line("(goto " + l_have + ")");
+      c.line("(label " + l_call + ")");
+    }
+    const std::string step = ary1 ? "mrbbc_it_ary" : s.kind == kItEach ? "mrbbc_it_each" : s.kind == kItReverseEach ? "mrbbc_it_rev" : "mrbbc_it_next";
     c.line("(let " + more + " int (call int &\"" + step + "\" " + st + "))");
   }
   c.line("(let " + done + " bool (eq int " + more + " (const int 0)))");
   c.line("(if " + done + " (then (goto " + l_end + ")))");
+  if (!l_have.empty()) c.line("(label " + l_have + ")");
   const std::string argv = c.fresh(), ret = c.fresh();
   c.line("(let " + argv + " (ptr unsigned_char) (offset " + st + " " + num(kV() * 3) + "))");
   c.line("(let " + ret + " (ptr unsigned_char) (offset " + st + " " + num(kV() * 6) + "))");
@@ -2334,7 +2550,7 @@ std::set<std::size_t> landing_pcs(const mrb::Irep &irep, const std::vector<mrb::
 
 // The small integer constant a LOADI instruction gives, if it is one the layout holds unboxed.
 bool loadi_value(const mrb::Insn &in, long long &v) {
-  const std::vector<std::uint32_t> &x = in.args;
+  const auto &x = in.args;
   switch (in.op) {
     case mrb::OP_LOADI__1: v = -1; break;
     case mrb::OP_LOADI_0: case mrb::OP_LOADI_1: case mrb::OP_LOADI_2: case mrb::OP_LOADI_3:
@@ -2375,13 +2591,13 @@ bool rom_consts_stable(Shared &sh) {
   while (ok && !todo.empty()) {
     const mrb::Irep *irep = todo.back();
     todo.pop_back();
-    const std::vector<mrb::Insn> insns = decode_lowered(*irep);
+    const std::vector<mrb::Insn> &insns = decode_lowered(*irep);
     for (std::size_t i = 0; i < insns.size(); ++i) ok = ok && const_rebind(*irep, insns, i).empty();
     for (const mrb::Irep &child : irep->reps) todo.push_back(&child);
   }
   if (ok) {
     for (const auto &[site, full] : sh.def_site)
-      if (full != "?" && sh.def_nonclass.count(full) != 0 && sh.def_count[full] == 1) sh.rom_def_at[full] = site;
+      if (full != "?" && sh.def_nonclass.count(full) != 0 && sh.def_count[full] == 1 && !const_dynamic(sh, full)) sh.rom_def_at[full] = site;
   }
   sh.rom_consts_ok = ok ? 1 : 0;
   return ok;
@@ -2506,7 +2722,7 @@ bool rom_eval(Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &i
         const auto site = sh.rom_def_at.find(def);
         if (def.empty() || site == sh.rom_def_at.end()) return false;
         const mrb::Irep &direp = *site->second.first;
-        const std::vector<mrb::Insn> dins = decode_lowered(direp);
+        const std::vector<mrb::Insn> &dins = decode_lowered(direp);
         std::size_t k = 0;
         while (k < dins.size() && dins[k].pc != site->second.second) ++k;
         if (k >= dins.size() || dins[k].op != mrb::OP_SETCONST) return false;
@@ -2537,7 +2753,7 @@ bool rom_build(Shared &sh, const std::string &cname, const RomVal &c, int d, Sha
     } else if (hash && j % 2 == 0 && x.kind == RomVal::Str) {
       return false;  // (a String key is a frozen copy of the literal)
     } else if (x.kind == RomVal::Str) {
-      if (!x.frozen && !(d == 0 && const_rom_strings_kept(sh, cname))) return false;
+      if (!x.frozen && !(d == 0 && const_rom_strings_kept(sh, cname, hash))) return false;
       it = x.item;
       it.str_frozen = x.frozen;
     } else {
@@ -2623,20 +2839,27 @@ KnownInts known_ints(const std::vector<mrb::Insn> &insns, const std::set<std::si
 // - Something lands where the bytecode shows no edge: a catch handler and the begin and end of its range, an entry ENTER
 //   picks, a JMPUW target (the ensure clause runs on the way), and a jump into or out of a protected range (an ensure
 //   clause may run on the way, see pend_targets). These start with nothing proved, as does the function's entry.
-using TypeFacts = std::vector<std::map<std::uint32_t, int>>;
+using TypeFacts = std::vector<RegFacts>;
 // Loops versioned on their operands' types (ver_loops, below): what type_facts takes of them. seeds: the first instruction
 // of a loop's copy, entered only from the guard before the loop, with the facts the guard tested (and those before the
 // loop); exits: the + - * of a copy (ADD, SUB, MUL, ADDI, SUBI, ADDILV, SUBILV) whose slow path leaves the copy for the
 // original loop (lower_irep emits the jump when both operands are proved small integers), so that on the path that stays
 // their result is a small integer.
 struct VerFacts {
-  std::map<std::size_t, std::map<std::uint32_t, int>> seeds;
+  std::map<std::size_t, RegFacts> seeds;
   std::set<std::size_t> exits;
+  // VER_KERNEL: an instruction of a loop's unboxed copy (its index) -> the kind its result has where the copy stays (kTyNone:
+  // no kind). The copy leaves for the slow copy before the instruction otherwise (ver_kernel, below).
+  std::map<std::size_t, int> results;
 };
 // seed: the facts of the parameters after the ENTER of a body with required parameters only (a specialized entry, spec_call):
 // that ENTER's next instruction is then reached from it alone.
 int flow_ivar(int id, const std::string &iv);
-int flow_result(const Shared &sh, int recv, const std::string &name);
+int flow_result(const Shared &sh, int recv, const std::string &name, long argc = -1);
+int flow_core_result(const Shared &sh, int recv, const std::string &name, long argc);
+int flow_compare_result(const Shared &sh, const std::string &name, int a, int b);
+int flow_unpack_kind(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t at,
+                     const std::set<std::size_t> &landing, const std::set<std::uint32_t> &captured, const std::vector<RegFacts> &facts);
 bool flow_mm_reach(const Shared &sh, int recv, const std::string &name);
 const Shared *g_flow_sh = nullptr;
 
@@ -2646,7 +2869,7 @@ bool arrs_core_name(const Shared &sh, const std::string &name, bool hash = false
   const bool native = sh.native_names.count(name) != 0;
   if (!native && sh.defined.count(name) == 0) return true;
   if (native && (!g_no_core_natives || g_no_sym_names)) return false;
-  return core_program_free(sh, name, native, true, hash ? "Hash" : "Array");
+  return core_program_free(sh, name, native, true, hash ? "Hash" : "Array", false, false, true);
 }
 // What Array's builtin of a name does with its receiver, an Array of a site. n: the count of arguments; index: the first
 // one is a number.
@@ -2740,17 +2963,20 @@ ArrUse arrs_use(const Shared &sh, const std::string &name, unsigned n, unsigned 
 }
 const std::vector<std::vector<bool>> &arrs_liveness(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns);
 
+// from: the facts of the instructions from that index on alone, for a tail of insns that only ver's seeds enter (a copy
+// ver_version appended: no instruction before it jumps or falls into it). The instructions of the tail are taken in the
+// order the whole body's pass takes them, so their facts are the same; the others have none. insns may then be that tail
+// after one instruction that stands for the others: a jump out of it has no target here, and an edge to none is dropped.
 TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, bool no_complex, const VerFacts *ver,
-                         const std::map<std::uint32_t, int> *seed, std::vector<bool> *reached_out) {
-  using Facts = std::map<std::uint32_t, int>;
+                         const RegFacts *seed, std::vector<bool> *reached_out, std::size_t from = 0) {
+  using Facts = RegFacts;
   const std::size_t n = insns.size();
   if (n == 0) return {};
-  std::map<std::size_t, std::size_t> index;
-  for (std::size_t i = 0; i < n; ++i) index[insns[i].pc] = i;
+  const PcIndex index(insns);
   const std::set<std::size_t> landing = landing_pcs(irep, insns);  // (a MOVE before a send reaches it only on a fallthrough)
   // what every entry of the body starts with: self (register 0) when the body is a class's instance method. Self does not
   // change in a frame, so this holds at a pc that starts with nothing else proved too.
-  std::map<std::uint32_t, int> entry0;
+  RegFacts entry0;
   int self_kind = kTyNone;
   if (const auto sf = g_self_fact.find(&irep); sf != g_self_fact.end()) self_kind = sf->second;
   else if (const auto bs = g_flow.block_self.find(&irep); g_flow.on && bs != g_flow.block_self.end()) self_kind = bs->second;
@@ -2775,7 +3001,18 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
     if (g_arrs.stats) g_arrs.op = "facts, rule " + std::to_string(rule);
     arrs_lose(k);
   };
-  const bool arrs = g_arrs.on && !g_arrs.frozen;
+  bool arrs = g_arrs.on && !g_arrs.frozen && g_report == nullptr;
+  if (arrs) {
+    bool has_container = false;
+    for (const mrb::Insn &in : insns) {
+      if (in.op == mrb::OP_ARRAY || in.op == mrb::OP_ARRAY2 || in.op == mrb::OP_HASH) {
+        has_container = true;
+        break;
+      }
+    }
+    // (STRUCT_FLOW: a struct's class may reach any body)
+    if (!has_container && g_sflow.classes.empty()) arrs = false;
+  }
   const std::vector<std::vector<bool>> *alive = arrs ? &arrs_liveness(irep, insns) : nullptr;
   auto arrs_live = [&](std::size_t j, std::uint32_t r) {
     return alive == nullptr || r >= (*alive)[j].size() || (*alive)[j][r];
@@ -2835,12 +3072,15 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
   std::vector<Facts> in_facts(n);
   // the entries: the first instruction and every pc that starts with nothing proved (a handler, an entry ENTER picks),
   // so that what follows them is joined in even where no modeled edge reaches them
-  std::vector<std::size_t> work = {0};
-  reached[0] = true;
-  in_facts[0] = entry0;
+  std::vector<std::size_t> work;
+  if (from == 0) {
+    work.push_back(0);
+    reached[0] = true;
+    in_facts[0] = entry0;
+  }
   for (std::size_t i = 0; i < n; ++i) {
     forced[i] = top.count(insns[i].pc) != 0;
-    if (forced[i] && !reached[i]) {
+    if (forced[i] && !reached[i] && i >= from) {
       reached[i] = true;
       in_facts[i] = entry0;
       work.push_back(i);
@@ -2848,7 +3088,7 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
   }
   if (ver != nullptr) {
     for (const auto &e : ver->seeds) {
-      if (e.first >= n || reached[e.first]) continue;
+      if (e.first >= n || e.first < from || reached[e.first]) continue;
       reached[e.first] = true;
       in_facts[e.first] = e.second;
       work.push_back(e.first);
@@ -2858,11 +3098,12 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
   auto stays_small = [&](std::size_t i, int A, int B) {
     return ver != nullptr && A == kTySmall && B == kTySmall && ver->exits.count(i) != 0;
   };
+  // (with no ensure, no pc is in a range: ranges gives nothing for every pc)
+  const bool has_ensure = std::any_of(irep.catches.begin(), irep.catches.end(), [](const mrb::Catch &h) { return h.type != 0; });
   auto merge = [&](std::size_t from_pc, std::size_t to_pc, const Facts &f) {
-    const auto it = index.find(to_pc);
-    if (it == index.end()) return;
-    const std::size_t j = it->second;
-    const bool force = forced[j] || ranges(from_pc) != ranges(to_pc);
+    const std::size_t j = index.find(to_pc);
+    if (j == PcIndex::npos || j < from) return;
+    const bool force = forced[j] || (has_ensure && ranges(from_pc) != ranges(to_pc));
     if (arrs) {
       // (what the join below does not see: a kind of f the target drops, or never had)
       for (const auto &e : f) {
@@ -2879,25 +3120,53 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
       work.push_back(j);
       return;
     }
-    Facts joined = force ? entry0 : Facts();
-    if (!force) {
-      for (const auto &e : in_facts[j]) {
-        // (a site's kind in a register nothing reads again is dropped, not joined: the join would lose the site)
-        if (arrs && !arrs_live(j, e.first) && (arrs_class(e.second) >= 0 || arrs_class(kind_of(f, e.first)) >= 0)) continue;
-        const int k = join(e.second, kind_of(f, e.first));
-        if (k != kTyNone) joined[e.first] = k;
+    if (force) {
+      if (entry0 != in_facts[j]) {
+        in_facts[j] = entry0;
+        work.push_back(j);
       }
+      return;
     }
-    if (joined != in_facts[j]) {
+    // The join with what the target has, register by register in the target's order (the same joins as ever, in the same
+    // order: one of two sites' kinds changes the sites). Both are in register order, so f is read along with the target,
+    // and nothing is copied while the join leaves the target's facts as they are, as most arrivals after the first do:
+    // joined is made from the first register whose fact changes or goes.
+    const Facts &cur = in_facts[j];
+    Facts joined;
+    bool differs = false;
+    auto fi = f.begin();
+    for (auto ci = cur.begin(); ci != cur.end(); ++ci) {
+      const auto &e = *ci;
+      while (fi != f.end() && fi->first < e.first) ++fi;
+      const int fk = fi != f.end() && fi->first == e.first ? fi->second : static_cast<int>(kTyNone);  // (kind_of(f, e.first))
+      bool keep = false;
+      int k = kTyNone;
+      // (a site's kind in a register nothing reads again is dropped, not joined: the join would lose the site)
+      if (!(arrs && !arrs_live(j, e.first) && (arrs_class(e.second) >= 0 || arrs_class(fk) >= 0))) {
+        k = join(e.second, fk);
+        keep = k != kTyNone;
+      }
+      if (!differs) {
+        if (keep && k == e.second) continue;
+        differs = true;
+        joined.reserve(cur.size());
+        joined.insert(cur.begin(), ci);
+      }
+      if (keep) joined[e.first] = k;
+    }
+    if (differs) {
       in_facts[j] = std::move(joined);
       work.push_back(j);
     }
   };
+  // (asked at every send: the program's set of names does not change here)
+  const bool no_mm = g_flow_sh == nullptr || g_flow_sh->defined.count("method_missing") == 0;
+  Facts f;  // (one array for every instruction's facts: the copy below reuses its room)
   while (!work.empty()) {
     const std::size_t i = work.back();
     work.pop_back();
     const mrb::Insn &in = insns[i];
-    Facts f = in_facts[i];
+    f = in_facts[i];
     const std::uint32_t a = in.args.empty() ? 0 : in.args[0];
     auto forget_captured = [&] {
       for (std::uint32_t r : captured) f.erase(r);
@@ -2936,13 +3205,22 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
       else f.erase(a);
     } else if (in.op == mrb::OP_LOADNIL) {
       f[a] = kTyNil;
-    } else if (in.op == mrb::OP_LOADSYM || in.op == mrb::OP_GETUPVAR || in.op == mrb::OP_GETGV || in.op == mrb::OP_AREF ||
+    } else if (in.op == mrb::OP_LOADSYM || in.op == mrb::OP_GETUPVAR || in.op == mrb::OP_AREF ||
                in.op == mrb::OP_BLOCK || in.op == mrb::OP_LAMBDA) {
       f.erase(a);  // runs no program code: only the written register changes
+      if (in.op == mrb::OP_AREF && g_flow.on && g_flow_sh != nullptr) {
+        if (const int k = flow_unpack_kind(*g_flow_sh, irep, insns, i, landing, captured, in_facts); k != kTyNone) f[a] = k;
+      }
       // BLOCK_UPVARS: a register of the body this block is in, as it is while the builtin the block was given to runs it
       if (in.op == mrb::OP_GETUPVAR && g_arrs.on && in.args.at(2) == 0) {
         const auto up = g_arrs.upval.find({&irep, in.args.at(1)});
         if (up != g_arrs.upval.end() && up->second != kTyNone) f[a] = up->second;
+      }
+    } else if (in.op == mrb::OP_GETGV) {
+      f.erase(a);
+      if (in.args.at(1) < irep.syms.size()) {
+        const auto gv = g_global_val_pool.find(sym_at(irep, in.args.at(1), in.pc));
+        if (gv != g_global_val_pool.end() && gv->second != kTyNone) f[a] = gv->second;
       }
     } else if (in.op == mrb::OP_GETIV) {
       f.erase(a);
@@ -2962,7 +3240,11 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
       if (g_flow.on && f.count(a) == 0 && ty_is_inst(self_kind) && in.args.at(1) < irep.syms.size()) {
         const int k = flow_ivar((self_kind - kTyObj) / 2, sym_at(irep, in.args.at(1), in.pc));
         // (initialize reads it before it is set, too)
-        if (k != kTyNone) f[a] = g_flow.init.count(&irep) != 0 ? ty_maybe(k) : k;
+        // (a body an initialize runs reads nil until the variable is set: INIT_HELPERS knows where it is)
+        bool unset = g_flow.init.count(&irep) != 0;
+        if (const auto walked = g_flow.init_read.find(&irep); unset && walked != g_flow.init_read.end())
+          unset = walked->second.count(in.pc) != 0;
+        if (k != kTyNone) f[a] = unset ? ty_maybe(k) : k;
       }
     } else if (in.op == mrb::OP_STRING || in.op == mrb::OP_FSTRING) {
       f[a] = kTyStr;
@@ -2979,7 +3261,9 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
       const int A = kind_of(f, a), B = kind_of(f, a + 1);
       if ((!ty_num(A) && A != kTyBot) || (!ty_num(B) && B != kTyBot)) forget_captured();
       const bool math = arith_op(in.op);
-      const int r = stays_small(i, A, B) ? kTySmall : math ? arith(A, B) : kTyNone;
+      int r = stays_small(i, A, B) ? kTySmall : math ? arith(A, B) : kTyNone;
+      if (r == kTyNone && !math && g_flow.on && g_flow_sh != nullptr)
+        r = flow_compare_result(*g_flow_sh, in.op == mrb::OP_EQ ? "==" : in.op == mrb::OP_LT ? "<" : in.op == mrb::OP_LE ? "<=" : in.op == mrb::OP_GT ? ">" : ">=", A, B);
       if (r != kTyNone) f[a] = r;
       else f.erase(a);
     } else if (in.op == mrb::OP_ADDI || in.op == mrb::OP_SUBI || in.op == mrb::OP_ADDILV || in.op == mrb::OP_SUBILV) {
@@ -2989,6 +3273,32 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
       const int r = stays_small(i, A, kTySmall) ? kTySmall : arith(A, kTySmall);
       if (r != kTyNone) f[a] = r;
       else f.erase(a);
+    } else if ((in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0) && g_sflow.new_sites.count({&irep, in.pc}) != 0) {
+      // STRUCT_FLOW: a followed Struct class's `new`
+      const int k = struct_kind(g_sflow.new_sites.at({&irep, in.pc}));
+      forget_captured();
+      forget_from(a);
+      if (k != kTyNone) f[a] = k;
+    } else if ((is_send(in.op) || in.op == mrb::OP_GETIDX || in.op == mrb::OP_GETIDX0 || in.op == mrb::OP_SETIDX) &&
+               in.op != mrb::OP_SSEND && in.op != mrb::OP_SSEND0 && in.op != mrb::OP_SSENDB && in.op != mrb::OP_SUPER &&
+               g_flow_sh != nullptr &&
+               struct_of(kind_of(f, in.op == mrb::OP_GETIDX0 ? in.args.at(1) : a)) >= 0 &&
+               struct_send(*g_flow_sh, irep, insns, i, kind_of(f, in.op == mrb::OP_GETIDX0 ? in.args.at(1) : a)).handled) {
+      // STRUCT_FLOW: a member read or written, and the builtins that keep the instance in view (struct_send)
+      const int recv_k = kind_of(f, in.op == mrb::OP_GETIDX0 ? in.args.at(1) : a);
+      const StructSend how = struct_send(*g_flow_sh, irep, insns, i, recv_k);
+      int result = kTyNone;
+      if (how.use == kStRead && how.member >= 0) result = struct_member_kind(struct_of(recv_k), static_cast<std::size_t>(how.member));
+      else if (how.use == kStWrite) result = kind_of(f, how.value);
+      else if (how.use == kStSelf) result = ty_strip_nil(recv_k);
+      forget_captured();
+      if (in.op == mrb::OP_GETIDX0) {
+        f.erase(a);
+        f.erase(a + 1);
+      } else {
+        forget_from(a);
+      }
+      if (result != kTyNone && in.op != mrb::OP_SETIDX) f[a] = result;
     } else if ((in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0 || in.op == mrb::OP_SENDB) && g_new_safe &&
                (ty_is_cls(kind_of(f, a)) || ty_is_cls_sub(kind_of(f, a))) && sym_at(irep, in.args[1], in.pc) == "new") {
       // Class#new of a class object: an instance of that class (see type_class_prepare), of exactly it when neither
@@ -3001,12 +3311,17 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
     } else if (is_send(in.op) || in.op == mrb::OP_GETIDX || in.op == mrb::OP_SETIDX) {
       const bool has_blk = in.op == mrb::OP_SENDB || in.op == mrb::OP_SSENDB;
       const bool self_send = in.op == mrb::OP_SSEND || in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB;
-      const int recv_k = self_send ? self_kind : kind_of(f, a);
+      int recv_k = self_send ? self_kind : kind_of(f, a);
+      if (struct_of(recv_k) >= 0) recv_k = kTyNone;  // (STRUCT_FLOW: a struct's instance is nothing to the rules below)
       const std::string sname =
           (in.op != mrb::OP_GETIDX && in.op != mrb::OP_SETIDX && in.args.at(1) < irep.syms.size())
               ? sym_at(irep, in.args.at(1), in.pc)
               : std::string();
       const int index_k = kind_of(f, a + 1);
+      // (the count of positional arguments, -1 with a splat or keywords: flow_result's RUNTIME_READERS)
+      const bool send0 = in.op == mrb::OP_SEND0 || in.op == mrb::OP_SSEND0;
+      const long flow_argc = !is_send(in.op) ? -1 : send0 ? 0
+                             : (in.args.at(2) >> 4) != 0 || (in.args[2] & 0x0f) == 15 ? -1 : static_cast<long>(in.args[2] & 0x0f);
       forget_captured();
       forget_from(a);
       // x.m1 with x copied from the local L just before (MOVE): when m1 returns, L holds an instance of m1's one class
@@ -3017,10 +3332,9 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
           captured.count(insns[i - 1].args.at(1)) == 0 && g_cf_answer.count(sname) != 0)
         f[insns[i - 1].args.at(1)] = g_cf_answer.at(sname);
       // (METHOD_MISSING: a receiver that answers no method of the name may give anything, whatever the one method of it returns)
-      if (!has_blk && !sname.empty() && (g_flow_sh == nullptr || g_flow_sh->defined.count("method_missing") == 0 ||
-                                         (g_flow.on && !flow_mm_reach(*g_flow_sh, recv_k, sname)))) {
-        if (ty_is_inst(recv_k)) {
-          const int cid = (recv_k - kTyObj) / 2;
+      if (!has_blk && !sname.empty() && (no_mm || (g_flow.on && !flow_mm_reach(*g_flow_sh, recv_k, sname)))) {
+        const int cid = ty_is_inst(recv_k) ? (recv_k - kTyObj) / 2 : ty_is_inst_x(recv_k) ? inst_x_id(recv_k) : -1;
+        if (cid >= 0) {
           const auto cr = g_class_ret_fact.find({cid, sname});
           if (cr != g_class_ret_fact.end() && cr->second != kTyNone) f[a] = cr->second;
         }
@@ -3029,11 +3343,12 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
           if (ur != g_unique_ret_fact.end() && ur->second != kTyNone) f[a] = ur->second;
         }
         if (g_flow.on && f.count(a) == 0) {
-          const int k = flow_result(*g_flow_sh, recv_k, sname);
+          const int k = flow_result(*g_flow_sh, recv_k, sname, flow_argc);
           if (k != kTyNone) f[a] = k;
+          else if (const int c = flow_core_result(*g_flow_sh, recv_k, sname, flow_argc); c != kTyNone) f[a] = c;
         } else if (g_flow.on && g_arrs.on && (kind_of(f, a) == kTyArr || kind_of(f, a) == kTyHsh)) {
           // (ARRAY_ELEMS: a pool proves an Array or a Hash and never nil; the flow has its site)
-          const int fk = flow_result(*g_flow_sh, recv_k, sname);
+          const int fk = flow_result(*g_flow_sh, recv_k, sname, flow_argc);
           if (const int c = arrs_class(fk); c >= 0 && arrs_plain(fk) == kind_of(f, a)) f[a] = kTyArrS + c;
           else if (ty_strip_nil(fk) == kTyBot) f[a] = kTyBot;
         }
@@ -3043,20 +3358,29 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
           (recv_k == kTyArr || recv_k == kTyStr || recv_k == kTyHsh) && g_flow_sh->native_names.count("freeze") == 0 &&
           core_freeze_ok(*g_flow_sh))
         f[a] = recv_k;
+      // (STRUCT_FLOW: what a push on a receiver not known yet gives is not known yet either: the next push of a chain would
+      // otherwise lose a struct it stores, for good)
+      if (recv_k == kTyBot && !g_arrs.frozen && !g_sflow.classes.empty() && (sname == "<<" || sname == "push" || sname == "concat" || struct_member_name(sname)))
+        f[a] = kTyBot;
+      // (and a member of what is nil so far, an element not stored yet: the send raises)
+      if (recv_k == kTyNil && !g_arrs.frozen && g_sflow.nil_free.count(sname) != 0) f[a] = kTyBot;
       // ARRAY_ELEMS: the builtin's result on an Array of a site (arrs_use; type_flow_prepare has the stores)
-      if (g_arrs.on && !self_send && in.op != mrb::OP_SUPER && arrs_class(recv_k) >= 0 && g_flow_sh != nullptr) {
+      if (g_arrs.on && !self_send && in.op != mrb::OP_SUPER && arrs_class(recv_k) >= 0 && struct_of(recv_k) < 0 &&
+          g_flow_sh != nullptr) {
         const bool zero = in.op == mrb::OP_SEND0;
         const unsigned c = in.op == mrb::OP_GETIDX ? 1 : in.op == mrb::OP_SETIDX ? 2 : zero ? 0 : in.args.at(2);
         const std::string name = in.op == mrb::OP_GETIDX ? "[]" : in.op == mrb::OP_SETIDX ? "[]=" : sname;
         const int plain = ty_strip_nil(recv_k);
         f.erase(a);
-        switch (site_use(*g_flow_sh, recv_k, name, c & 0x0f, (c >> 4) & 0x0f, has_blk, ty_num(index_k))) {
+        switch (site_use(*g_flow_sh, recv_k, name, c & 0x0f, (c >> 4) & 0x0f, has_blk,
+                         ty_num(struct_elems(recv_k) ? ty_strip_nil(index_k) : index_k))) {
           case kArrElem:
             if (const int e = arrs_read(recv_k); e != kTyNone) f[a] = e;
             break;
           case kArrSelf: f[a] = recv_k; break;
           case kArrSelfNil: f[a] = ty_maybe(plain); break;
-          case kArrPush: case kArrInsert: case kArrConcat: f[a] = plain; break;
+          // (STRUCT_FLOW: the Array a push gives back is the receiver itself, followed: a chain of pushes stores structs)
+          case kArrPush: case kArrInsert: case kArrConcat: f[a] = g_sflow.classes.empty() ? plain : recv_k; break;
           default: break;
         }
         if (in.op == mrb::OP_SETIDX) f.erase(a);
@@ -3166,6 +3490,13 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
       if (arrs) arrs_lose_all();
       f.clear();
     }
+    if (ver != nullptr && !ver->results.empty()) {
+      if (const auto vr = ver->results.find(i); vr != ver->results.end()) {
+        if (arrs && arrs_class(kind_of(f, a)) >= 0) arrs_lose_in(kind_of(f, a), 7);
+        if (vr->second == kTyNone) f.erase(a);
+        else f[a] = vr->second;
+      }
+    }
     if (few_regs && !f.empty() && f.rbegin()->first >= kFactRegs) {
       const auto from = f.lower_bound(kFactRegs);
       if (arrs) {
@@ -3223,12 +3554,12 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
     }
     // a handler starts with nothing proved: what it may read of the registers of its range holds its Array unseen
     for (const mrb::Catch &h : irep.catches) {
-      const auto to = index.find(h.target);
-      if (to == index.end()) continue;
+      const std::size_t to = index.find(h.target);
+      if (to == PcIndex::npos) continue;
       for (std::size_t i = 0; i < n; ++i) {
         if (insns[i].pc < h.begin || insns[i].pc >= h.end) continue;
         for (const auto &e : in_facts[i]) {
-          if (arrs_class(e.second) >= 0 && arrs_live(to->second, e.first)) arrs_lose_in(e.second, 5);
+          if (arrs_class(e.second) >= 0 && arrs_live(to, e.first)) arrs_lose_in(e.second, 5);
         }
       }
     }
@@ -3243,9 +3574,9 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
 // maybe: the kinds of the registers that hold nil or a value of one kind (NIL_SPLIT reads them)
 // sites: the registers that hold (or nil) an Array (1) or a Hash (2) of a site none of whose values left the flow's view
 TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, bool no_complex,
-                     const VerFacts *ver = nullptr, const std::map<std::uint32_t, int> *seed = nullptr,
-                     TypeFacts *maybe = nullptr, TypeFacts *sites = nullptr, TypeFacts *raw = nullptr) {
-  TypeFacts out = type_facts_raw(irep, insns, no_complex, ver, seed, nullptr);
+                     const VerFacts *ver = nullptr, const RegFacts *seed = nullptr,
+                     TypeFacts *maybe = nullptr, TypeFacts *sites = nullptr, TypeFacts *raw = nullptr, std::size_t from = 0) {
+  TypeFacts out = type_facts_raw(irep, insns, no_complex, ver, seed, nullptr, from);
   if (raw != nullptr) *raw = out;  // (as type_facts_raw has them: seed_extras)
   if (maybe != nullptr) maybe->assign(out.size(), {});
   if (sites != nullptr) {
@@ -3253,12 +3584,13 @@ TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
     for (std::size_t i = 0; i < out.size(); ++i) {
       for (const auto &e : out[i]) {
         const int c = arrs_class(e.second);
-        if (c >= 0 && !g_arrs.escaped[static_cast<std::size_t>(c)]) (*sites)[i][e.first] = arrs_is_hash(e.second) ? 2 : 1;
+        if (c >= 0 && !g_arrs.escaped[static_cast<std::size_t>(c)] && struct_of(e.second) < 0)
+          (*sites)[i][e.first] = arrs_is_hash(e.second) ? 2 : 1;
       }
     }
   }
   for (std::size_t i = 0; i < out.size(); ++i) {
-    std::map<std::uint32_t, int> &f = out[i];
+    RegFacts &f = out[i];
     for (auto it = f.begin(); it != f.end();) {
       // (CLASS_JOIN: the lowering has no use for a class object of one of several classes)
       if (it->second != kTyBot && ty_is_cls_sub(ty_strip_nil(it->second))) {
@@ -3266,6 +3598,10 @@ TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
         continue;
       }
       // (ARRAY_ELEMS: a site's Array is an Array to the lowering)
+      if (struct_of(it->second) >= 0) {
+        it = f.erase(it);  // (STRUCT_FLOW: no struct kind outside the flow)
+        continue;
+      }
       if (arrs_class(it->second) >= 0) it->second = (ty_has_nil(it->second) ? kTyMaybe : 0) + arrs_plain(it->second);
       if (ty_has_nil(it->second) || it->second == kTyBot) {
         if (maybe != nullptr && it->second != kTyBot && it->second != kTyNil && ty_strip_nil(it->second) != kTyNone)
@@ -3304,7 +3640,7 @@ bool fe_self_object(const mrb::Irep &irep) {
 // The body: at most kFastEntryMax instructions of register moves, constants (closed ones too), readers of self's variables and of
 // other objects', items of Arrays, comparisons, + - * / of small integers, &, |, ^ and >>, jumps, and calls of methods that have
 // fast code themselves (fe_function): that code is as free of effects, so a caller that leaves after it has still done nothing.
-// A word is made a pointer by adding it to a null pointer loaded from mrbbc_fe_null (the IR has no conversion).
+// A word is made a pointer by `i2p`.
 // An empty string: the method has none.
 constexpr int kFastEntryMax = 200;
 // The fast code of the methods that other fast code calls: a function mrb_mN_fe(self, arguments) of words that returns the
@@ -3313,10 +3649,20 @@ std::map<int, std::string> g_fe_fns;
 std::set<int> g_fe_writes;     // those that write: they take the caller's undo log as a last argument
 std::set<int> g_fe_open;       // (being made: a method that calls itself has none)
 std::string g_fe_text;         // their definitions (lower_program appends them)
-bool g_fe_null = false;        // mrbbc_fe_null, eight zero bytes: the base that makes a word a pointer
 std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::string &bail, const std::string &logp, bool &writes);
 std::map<int, unsigned> g_fe_args;  // (the count of arguments each takes)
 bool g_fe_counted = false;  // the entry being made needs no test of the count (a specialized entry: fast_entry_ir)
+// FE_INLINE: the fast code being made is a call site's own copy (fe_inline): its registers are the words of the call's vector
+// at argv, its value goes to ret and it goes on at the label done
+// (ok, self, cref, need: the caller's IVAR_DIRECT guard, the word of its self, its class and the slots the guard counted)
+struct FeInline {
+  std::string argv, ret, done, ok, self, cref;
+  long need = 0;
+  bool recv_self = false;  // FE_SELF_SITE: the call's receiver is that self (a call on self of the function's own code)
+  std::string gate, gate_ok, gate_cell;  // (FE_GATE: the function's registers and cell, and this site's bit)
+  int bit = -1;
+};
+const FeInline *g_fe_inline = nullptr;
 // --world-enter: each method reports its start, so no method's fast code is called but through the method (g_fe_calls false)
 std::string fe_function(Shared &sh, int m, unsigned n) {
   if (!g_fe_calls) return {};
@@ -3343,7 +3689,7 @@ std::string fe_function(Shared &sh, int m, unsigned n) {
     const std::string text = fast_body(fc, n, true, "(return (const long 8))", "%" + std::to_string(n + 1), writes);
     if (!text.empty()) {
       name = "mrb_m" + std::to_string(m) + "_fe";
-      std::ostringstream f;
+      IrText f;
       f << "(function \"" << name << "\" (ret long) (params";
       for (unsigned i = 0; i <= n; ++i) f << " (param %" << i << " \"a" << i << "\" long)";
       if (writes) {
@@ -3359,8 +3705,21 @@ std::string fe_function(Shared &sh, int m, unsigned n) {
   return g_fe_fns[m] = name;
 }
 
+struct RegUse {
+  mrb::SmallVec<unsigned, 6> use, def;
+  bool all = false, ptr = true;
+};
+
+RegUse reg_use(const mrb::Insn &in);  // (below)
+constexpr long long kFeBudget = 256, kFeLeave = 2, kFeRetry = 8192, kFeAgain = 192;  // (fast_body's budget)
 constexpr int kFeLog = 16;  // the writes one call of fast code may make (its undo log's entries)
-std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::string &bail, const std::string &logp, bool &writes) {
+int g_fe_budgets = 0;  // (the fast codes' budget cells, mrbbc_febN)
+std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::string &bail_out, const std::string &logp, bool &writes) {
+  const FeInline *const inl = g_fe_inline;  // (this body's alone: the fast code of the methods it calls is their functions')
+  g_fe_inline = nullptr;
+  // Leaving goes through `bail`, which charges the body's budget cell before it leaves by bail_out (below)
+  const std::string bail_tag = c.fresh().substr(1);
+  const std::string bail = "(goto \"fe" + bail_tag + "x\")";
     if (!g_fast_entry || !g_rt_direct || !word_layout() || g_value_bytes != 8 || g_pointer_bytes != 8 || g_rc_counts || g_rc_heap) return {};
   const mrb::Irep &irep = c.irep;
   Shared &sh = c.sh;
@@ -3376,11 +3735,12 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
   if (const auto mn = sh.method_names.find(&irep); mn != sh.method_names.end() && mn->second == "initialize") return {};
   // required parameters only: a block parameter (&b) is a register that ENTER fills
   if (insns[0].args.at(0) != static_cast<std::uint32_t>(req << 18)) return {};
-  std::ostringstream o;
+  IrText o;
   auto fresh = [&] { return c.fresh(); };
   std::vector<std::string> names;  // the registers: a temporary each
   for (std::uint32_t r = 0; r < irep.nregs; ++r) names.push_back(fresh());
   auto reg = [&](std::uint32_t r) { return names.at(r); };
+  std::vector<char> rawreg(irep.nregs, 0);  // (RAW_SLOT, below)
   auto to_bail = [&](const std::string &ok) { o << "  (if " << ok << " (then) (else " << bail << "))\n"; };
   auto let = [&](const std::string &type, const std::string &expr) {
     const std::string t = fresh();
@@ -3402,19 +3762,34 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
     else if (kb) ints(names.at(ra), names.at(ra));
     else ints(names.at(ra), names.at(rb));
   };
+  // (the truth a comparison just gave its register: the jump right after it branches on the comparison itself)
+  std::string bool_cond;
+  std::size_t bool_at = SIZE_MAX, step_at = 0;
+  std::uint32_t bool_reg = 0;
   auto set_bool = [&](std::uint32_t r, const std::string &cond) {
     o << "  (if " << cond << " (then (set " << reg(r) << " (const long 20))) (else (set " << reg(r) << " (const long 0))))\n";
+    bool_cond = cond, bool_at = step_at, bool_reg = r;
   };
   const std::string tag = c.fresh().substr(1);
   auto label = [&](std::size_t pc) { return "\"fe" + tag + "p" + std::to_string(pc) + "\""; };
   auto new_label = [&] { return "\"fe" + tag + "l" + c.fresh().substr(1) + "\""; };
   // the word w as a pointer; obj: of an object of the collector's kind, or bail
-  std::string null;
-  auto deref = [&](const std::string &w) { return let(P, "(offset " + null + " " + w + ")"); };
+  auto deref = [&](const std::string &w) { return let(P, "(i2p " + P + " " + w + ")"); };
+  // the index ix of an Array of len items, counted from the end when negative, or bail: an index in 0...len is one test
+  auto index_in = [&](const std::string &ix, const std::string &len) {
+    const std::string j = fresh(), within = let("bool", "(lt.u long " + ix + " " + len + ")");
+    o << "  (let " << j << " long " << ix << ")\n";
+    o << "  (if " << within << " (then) (else\n";
+    const std::string back = let("long", "(wadd long " + ix + " " + len + ")");
+    o << "  (set " << j << " " << back << ")\n";
+    to_bail(let("bool", "(lt.u long " + j + " " + len + ")"));
+    o << "  ))\n";
+    return j;
+  };
   auto obj = [&](const std::string &w, int kind) {
     const std::string m = let("long", "(and long " + w + " (const long 7))");
     to_bail(let("bool", "(eq long " + m + " (const long 0))"));
-    to_bail(let("bool", "(ne long " + w + " (const long 0))"));
+    to_bail(let("bool", "(lt.u long (const long 8) " + w + ")"));  // (not null, nor a slot's word for a Float kept unboxed)
     const std::string p = deref(w), kp = let(P, "(offset " + p + " -" + std::to_string(kKindBeforeObject) + ")");
     const std::string k = let("unsigned_char", "(load unsigned_char " + kp + ")");
     to_bail(let("bool", "(eq unsigned_char " + k + " (const unsigned_char " + num(kind) + "))"));
@@ -3428,9 +3803,18 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
       o << "  (set " << names.at(dst) << " " << val << ")\n";
       return;
     }
-    to_bail(let("bool", "(ne long " + val + " (const long 8))"));
-    const std::string un = let("bool", "(eq long " + val + " (const long 12))");
-    o << "  (if " << un << " (then (set " << reg(dst) << " (const long 4))) (else (set " << reg(dst) << " " << val << ")))\n";
+    // RAW_SLOT: the register takes the slot's word as it is, 8 (a Float kept unboxed) and 12 (unset) too. A use that tests
+    // for a small integer or for an object leaves on both, as it would on the Float and on nil; before any other use, a
+    // jump or a label, `settle` makes it the value (below).
+    o << "  (set " << reg(dst) << " " << val << ")\n";
+    rawreg.at(dst) = 1;
+  };
+  auto settle = [&](std::uint32_t r) {
+    if (!rawreg.at(r)) return;
+    rawreg[r] = 0;
+    to_bail(let("bool", "(ne long " + names.at(r) + " (const long 8))"));
+    const std::string un = let("bool", "(eq long " + names.at(r) + " (const long 12))");
+    o << "  (if " << un << " (then (set " << names.at(r) << " (const long 4))))\n";
   };
   auto plain_op = [&](const std::string &name) { return sh.defined.count(name) == 0 && sh.native_names.count(name) == 0; };
   // The type facts of the body. They hold here as in the body's own code: the fast code keeps each register as the body would,
@@ -3463,12 +3847,15 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
   // Leaving undoes them all, last first (fast_entry_ir), so the body's own code starts from what the call found.
   auto put = [&](const std::string &addr, const std::string &word) {
     writes = true;
+    // (the word it had is read before the log is written: the read is then the one of the test before it)
+    const std::string old = let("long", "(load long " + addr + ")");
     const std::string cp = let("(ptr long)", "(offset " + logp + " 0)"), n = let("long", "(load long " + cp + ")");
     to_bail(let("bool", "(lt.u long " + n + " (const long " + num(kFeLog) + "))"));
-    const std::string e = let(P, "(offset " + let(P, "(offset " + logp + " 8)") + " " + let("long", "(wmul long " + n + " (const long 16))") + ")");
+    const std::string off = let("long", "(wmul long " + n + " (const long 16))"), base = let(P, "(offset " + logp + " 8)");  // (in this order: EVAL_ORDER)
+    const std::string e = let(P, "(offset " + base + " " + off + ")");
     const std::string ea = let("(ptr (ptr long))", "(offset " + e + " 0)");
     o << "  (store (ptr long) " << ea << " " << addr << ")\n";
-    const std::string old = let("long", "(load long " + addr + ")"), eo = let("(ptr long)", "(offset " + e + " 8)");
+    const std::string eo = let("(ptr long)", "(offset " + e + " 8)");
     o << "  (store long " << eo << " " << old << ")\n";
     const std::string n1 = let("long", "(wadd long " + n + " (const long 1))");
     o << "  (store long " << cp << " " << n1 << ")\n  (store long " << addr << " " << word << ")\n";
@@ -3508,42 +3895,116 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
     self_slot[in.pc] = j;
     need = std::max(need, j + 1);
   }
-  if (!g_fe_null) {
-    g_fe_null = true;
-    sh.data << "(global \"mrbbc_fe_null\" (array 8 char) 8 8 (static) (init (zero 0 8)))\n";
+  // The budget: fast code that leaves costs what it ran, and a body may leave every time (a test that its values never pass,
+  // an instruction the fast code has not). The body's cell is 0 while it does not leave, which is all a call that returns
+  // tests. A leave adds kFeLeave; a call that finds the cell above 0 takes one off first (label "a", rarely run), so a body
+  // that leaves no more than every other time comes back to 0. Past kFeBudget the fast code is not tried: the calls count
+  // on from there, and after kFeRetry of them the cell is set back below the budget for another kFeBudget - kFeAgain
+  // leaves, so a body that left for a while (a mode of the program) gets its fast code back.
+  // FE_GATE: a call site's own copy tests its bit of the function's word, which the function read at its entry: no load
+  // at the site. The bit is set while the cell is not 0, and every store of the cell (all of them rarely run) keeps the
+  // word so; the function's registers are as old as its entry, which only decides how soon a site follows its budget (a
+  // body with a loop has no word). Where the receiver's tests are the caller's guard (via_guard, below) the site reads the
+  // word that has every bit set when that guard failed, and makes no test of the guard either.
+  const std::string budget = "@\"mrbbc_feb" + std::to_string(g_fe_budgets++) + "\"";
+  const bool gated = inl != nullptr && inl->bit >= 0;
+  // FE_SELF_SITE: the receiver is the caller's self by the call's form (a call on self), so the caller's guard is this
+  // code's with no test that the two are one object; a body whose self the type flow knows (fe_self_object) has it too.
+  bool via_guard = false, via_self = false;
+  if (need > 0 && inl != nullptr && !inl->ok.empty() && g_ivar_fam.count(inl->cref) != 0) {
+    const IvarFam &f = g_ivar_fam.at(self_cls->second);
+    const bool inside = f.id <= g_ivar_fam.at(inl->cref).id && g_ivar_fam.at(inl->cref).hi <= f.hi;
+    via_self = inside && inl->recv_self;
+    via_guard = inside && (via_self || !fe_self_object(irep));
   }
-  null = let(P, "(load " + P + " " + let("(ptr " + P + ")", "(offset @\"mrbbc_fe_null\" 0)") + ")");
-  if (!standalone && !g_fe_counted) to_bail(let("bool", "(eq long %5 (const long " + num(static_cast<long long>(req << 2)) + "))"));
+  std::string spent;
+  if (gated) {
+    const std::string mine = let("long", "(and long " + (via_guard ? inl->gate_ok : inl->gate) + " (const long " + num(1LL << inl->bit) + "))");
+    const std::string clean = let("bool", "(eq long " + mine + " (const long 0))");
+    o << "  (if " << clean << " (then) (else (goto \"fe" << bail_tag << "a\")))\n  (label \"fe" << bail_tag << "g\")\n";
+  } else {
+    spent = let("long", "(load long " + budget + ")");
+    const std::string clean = let("bool", "(eq long " + spent + " (const long 0))");
+    o << "  (if " << clean << " (then) (else (goto \"fe" << bail_tag << "a\")))\n  (label \"fe" << bail_tag << "g\")\n";
+  }
+  // the site's bit set or cleared in the function's cell and registers
+  auto gate_sync = [&](bool on) {
+    const std::string m = let("long", "(load long " + inl->gate_cell + ")");
+    const std::string m2 = let("long", on ? "(or long " + m + " (const long " + num(1LL << inl->bit) + "))"
+                                          : "(and long " + m + " (const long " + num(~(1LL << inl->bit)) + "))");
+    o << "  (store long " << inl->gate_cell << " " << m2 << ")\n";
+  };
+  if (!standalone && !g_fe_counted && inl == nullptr) to_bail(let("bool", "(eq long %5 (const long " + num(static_cast<long long>(req << 2)) + "))"));
   for (std::uint32_t r = 0; r < irep.nregs; ++r) {
     if (r > req) {
       o << "  (let " << reg(r) << " long (const long 4))\n";
     } else if (standalone) {
       o << "  (let " << reg(r) << " long (and long %" << r << " %" << r << "))\n";
     } else {
-      const std::string p = let("(ptr long)", "(offset %1 " + num(r * 8) + ")");
+      const std::string p = let("(ptr long)", "(offset " + (inl != nullptr ? inl->argv : std::string("%1")) + " " + num(r * 8) + ")");
       o << "  (let " << reg(r) << " long (load long " << p << "))\n";
     }
   }
   std::string self;
   if (need > 0) {
     const IvarFam &f = g_ivar_fam.at(self_cls->second);
-    self = fe_self_object(irep) ? deref(reg(0)) : obj(reg(0), kGcObj);
-    const std::string cl = let(P, "(load " + P + " " + let("(ptr " + P + ")", "(offset " + self + " 0)") + ")");
-    const std::string fam = let("int", "(load int " + let("(ptr int)", "(offset " + cl + " " + num(kClsFam) + ")") + ")");
-    to_bail(let("bool", "(le.s int (const int " + num(f.id) + ") " + fam + ")"));
-    to_bail(let("bool", "(le.s int " + fam + " (const int " + num(f.hi) + "))"));
-    const std::string ns = let("unsigned_char", "(load unsigned_char " + let(P, "(offset " + self + " " + num(kObjNslot) + ")") + ")");
-    to_bail(let("bool", "(le.u unsigned_char (const unsigned_char " + num(need) + ") " + ns + ")"));
+    // (a call site's own copy, FE_INLINE: where the receiver is the caller's self and the caller's guard holds for a family
+    // inside this one's and as many slots, the tests below have been made)
+    std::string tested;
+    const bool no_tests = via_self && gated;  // (FE_SELF_SITE past its bit: the guard held, of this very object)
+    if (via_guard && !no_tests) {
+      tested = new_label();
+      if (via_self) {
+        o << "  (if " << inl->ok << " (then (goto " << tested << ")))\n";
+      } else {
+        const std::string same = let("bool", "(eq long " + reg(0) + " " + inl->self + ")");
+        // (FE_GATE: a site that came past its bit has the guard)
+        if (gated) o << "  (if " << same << " (then (goto " << tested << ")))\n";
+        else o << "  (if " << inl->ok << " (then (if " << same << " (then (goto " << tested << ")))))\n";
+      }
+    }
+    if (no_tests) {
+      self = deref(reg(0));
+      if (inl->need < need) {  // (more slots than the caller's guard counted)
+        const std::string ns2 = let("unsigned_char", "(load unsigned_char " + let(P, "(offset " + self + " " + num(kObjNslot) + ")") + ")");
+        to_bail(let("bool", "(le.u unsigned_char (const unsigned_char " + num(need) + ") " + ns2 + ")"));
+      }
+    } else {
+      self = fe_self_object(irep) ? deref(reg(0)) : obj(reg(0), kGcObj);
+      const std::string cl = let(P, "(load " + P + " " + let("(ptr " + P + ")", "(offset " + self + " 0)") + ")");
+      const std::string fam = let("int", "(load int " + let("(ptr int)", "(offset " + cl + " " + num(kClsFam) + ")") + ")");
+      if (f.id == f.hi) {
+        to_bail(let("bool", "(eq int " + fam + " (const int " + num(f.id) + "))"));
+      } else {  // (one test: the distance from the family's first number)
+        const std::string d = let("int", "(wsub int " + fam + " (const int " + num(f.id) + "))");
+        to_bail(let("bool", "(le.u int " + d + " (const int " + num(f.hi - f.id) + "))"));
+      }
+      const std::string ns = let("unsigned_char", "(load unsigned_char " + let(P, "(offset " + self + " " + num(kObjNslot) + ")") + ")");
+      to_bail(let("bool", "(le.u unsigned_char (const unsigned_char " + num(need) + ") " + ns + ")"));
+      if (!tested.empty()) {
+        o << "  (label " << tested << ")\n";
+        self = deref(reg(0));
+        if (inl->need < need) {  // (more slots than the caller's guard counted)
+          const std::string ns2 = let("unsigned_char", "(load unsigned_char " + let(P, "(offset " + self + " " + num(kObjNslot) + ")") + ")");
+          to_bail(let("bool", "(le.u unsigned_char (const unsigned_char " + num(need) + ") " + ns2 + ")"));
+        }
+      }
+    }
   }
   auto leave = [&](const std::string &value) {
     if (standalone) {
       o << "  (return " << value << ")\n";
       return;
     }
-    o << "  (store long @\"mrbbc_rt_alias_owner\" (const long 0))\n";  // (as the frame's record takes it: frame_link_ir)
+    if (inl != nullptr) {
+      const std::string rp = let("(ptr long)", "(offset " + inl->ret + " 0)");
+      o << "  (store long " << rp << " " << value << ")\n  (goto " << inl->done << ")\n";
+      return;
+    }
+    o << "  " << alias_owner_clear_ir() << "\n";  // (as the frame's record takes it: frame_link_ir)
     const std::string rp = let("(ptr long)", "(offset %0 0)");
     o << "  (store long " << rp << " " << value << ")\n";
-    const std::string u = let("int", "(load int @\"mrbbc_rt_unwind_pending\")");
+    const std::string u = let("int", g_rt_direct ? "(load int @\"mrbbc_rt_unwind_pending\")" : "(call int &\"mrbbc_unwinding\")");
     o << "  (return " << u << ")\n";
   };
   // the fast code of method m with the arguments R[a+1..a+n] and the receiver word recv, its value in R[a]; false: m has none
@@ -3568,38 +4029,36 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
     targets.insert(t);
   }
   bool returns = false, open = true;  // (open: the instruction is reached by falling in)
-  for (std::size_t i = 1; i < insns.size(); ++i) {
+  // One instruction's fast code; false: the fast code has none for it. Such an instruction leaves (the body's own code runs it),
+  // as a failed test does, so a body keeps its fast code for the ways that do not reach it (`Fiber.yield if @target <= @clock`).
+  std::vector<char> left(insns.size(), 0);
+  auto step = [&](std::size_t i) -> bool {
     const mrb::Insn &in = insns[i];
     const auto &x = in.args;
-    if (targets.count(in.pc) != 0) {
-      o << "  (label " << label(in.pc) << ")\n";
-      open = true;
-    }
-    if (!open && in.op != mrb::OP_STOP) continue;  // (after a return or a jump, with no label)
     const std::uint32_t a = x.empty() ? 0 : x[0];
-    if (!x.empty() && in.op != mrb::OP_JMP && a >= irep.nregs) return {};
+    if (!x.empty() && in.op != mrb::OP_JMP && a >= irep.nregs) return false;
     small_fact = [&, i](std::uint32_t r) { return kind(i, r) == kTySmall; };
     long long v = 0;
     if (loadi_value(in, v) || in.op == mrb::OP_LOADI8 || in.op == mrb::OP_LOADINEG || in.op == mrb::OP_LOADI16) {
       if (in.op == mrb::OP_LOADI8) v = x.at(1);
       else if (in.op == mrb::OP_LOADINEG) v = -static_cast<long long>(x.at(1));
       else if (in.op == mrb::OP_LOADI16) v = s16(x.at(1));
-      o << "  (set " << reg(a) << " (const long " << ((v << 1) | 1) << "))\n";
-      continue;
+      o << "  (set " << reg(a) << " (const long " << small_word(v) << "))\n";
+      return true;
     }
     switch (in.op) {
       case mrb::OP_NOP:
         break;
       case mrb::OP_MOVE:
-        if (x.at(1) >= irep.nregs) return {};
+        if (x.at(1) >= irep.nregs) return false;
         o << "  (set " << reg(a) << " " << reg(x[1]) << ")\n";
         break;
       case mrb::OP_LOADL: {
         const mrb::Pool &k = pool_at(irep, x.at(1), in.pc);
         std::int64_t value = k.kind == mrb::Pool::Kind::Int ? k.i : 0;  // (or a BigInt that fits: mrbc's form of 0xffffffff)
-        if (k.kind != mrb::Pool::Kind::Int && !(k.kind == mrb::Pool::Kind::BigInt && bigint_value(k, value))) return {};
-        if (value < small_min() || value > small_max()) return {};
-        o << "  (set " << reg(a) << " (const long " << ((value << 1) | 1) << "))\n";
+        if (k.kind != mrb::Pool::Kind::Int && !(k.kind == mrb::Pool::Kind::BigInt && bigint_value(k, value))) return false;
+        if (value < small_min() || value > small_max()) return false;
+        o << "  (set " << reg(a) << " (const long " << small_word(value) << "))\n";
         break;
       }
       case mrb::OP_LOADNIL: o << "  (set " << reg(a) << " (const long 4))\n"; break;
@@ -3614,8 +4073,8 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
           o << "  (set " << reg(a) << " " << v << ")\n";
           break;
         }
-        if (cr.kind != 1 || cr.imm_kind == 4 || (cr.imm_kind == 0 && (cr.word < small_min() || cr.word > small_max()))) return {};
-        o << "  (set " << reg(a) << " (const long " << (cr.imm_kind == 0 ? (cr.word << 1) | 1 : cr.imm_kind == 1 ? 4 : cr.imm_kind == 2 ? 20 : 0)
+        if (cr.kind != 1 || cr.imm_kind == 4 || (cr.imm_kind == 0 && (cr.word < small_min() || cr.word > small_max()))) return false;
+        o << "  (set " << reg(a) << " (const long " << (cr.imm_kind == 0 ? small_word(cr.word) : cr.imm_kind == 1 ? 4 : cr.imm_kind == 2 ? 20 : 0)
           << "))\n";
         break;
       }
@@ -3627,7 +4086,7 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
         break;
       case mrb::OP_SETIDX: {
         // an item in range of an Array that is not frozen (emit_ary_set); the value is left in R[a]
-        if (!ary_index_plain(sh, "[]=") || a + 2 >= irep.nregs) return {};
+        if (!ary_index_plain(sh, "[]=") || a + 2 >= irep.nregs) return false;
         const bool exact = is_ary(kind(i, a));
         const std::string p = exact ? deref(reg(a)) : obj(reg(a), kGcAry);
         const std::string f = let("unsigned_char", "(load unsigned_char " + let(P, "(offset " + p + " -" + std::to_string(kFlagsBeforeObject) + ")") + ")");
@@ -3640,9 +4099,7 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
         ints_of(a + 1, a + 1);
         const std::string len = let("long", "(load long " + let("(ptr long)", "(offset " + p + " 0)") + ")");
         const std::string ix = let("long", "(cshr long " + reg(a + 1) + " (const long 1))");
-        const std::string sg = let("long", "(cshr long " + ix + " (const long 63))");
-        const std::string j = let("long", "(wadd long " + ix + " " + let("long", "(and long " + sg + " " + len + ")") + ")");
-        to_bail(let("bool", "(lt.u long " + j + " " + len + ")"));
+        const std::string j = index_in(ix, len);
         const std::string items = let(P, "(load " + P + " " + let("(ptr " + P + ")", "(offset " + p + " 16)") + ")");
         put(let("(ptr long)", "(offset " + items + " " + let("long", "(wmul long " + j + " (const long 8))") + ")"), reg(a + 2));
         o << "  (set " << reg(a) << " " << reg(a + 2) << ")\n";
@@ -3651,7 +4108,7 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
       case mrb::OP_GETIDX: case mrb::OP_GETIDX0: {
         // an item of an Array in range (emit_ary_get); nil for an index out of it is the body's own
         const bool zero = in.op == mrb::OP_GETIDX0;
-        if (!ary_index_plain(sh, "[]") || (zero ? x.at(1) >= irep.nregs : a + 1 >= irep.nregs)) return {};
+        if (!ary_index_plain(sh, "[]") || (zero ? x.at(1) >= irep.nregs : a + 1 >= irep.nregs)) return false;
         const int ak = kind(i, zero ? x[1] : a);
         const std::uint32_t ar = zero ? x[1] : a;
         const bool maybe_nil = ak == kTyNone && i < maybe.size() && maybe[i].count(ar) != 0 && maybe[i].at(ar) == kTyArr;  // (an Array or nil: nil leaves)
@@ -3668,12 +4125,11 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
         if (!zero) {
           ints_of(a + 1, a + 1);
           const std::string ix = let("long", "(cshr long " + reg(a + 1) + " (const long 1))");
-          const std::string s = let("long", "(cshr long " + ix + " (const long 63))");
-          j = let("long", "(wadd long " + ix + " " + let("long", "(and long " + s + " " + len + ")") + ")");
+          j = index_in(ix, len);
         } else {
           j = let("long", j);
+          to_bail(let("bool", "(lt.u long " + j + " " + len + ")"));
         }
-        to_bail(let("bool", "(lt.u long " + j + " " + len + ")"));
         const std::string items = let(P, "(load " + P + " " + let("(ptr " + P + ")", "(offset " + p + " 16)") + ")");
         const std::string e = let("(ptr long)", "(offset " + items + " " + let("long", "(wmul long " + j + " (const long 8))") + ")");
         const std::string val = let("long", "(load long " + e + ")");
@@ -3681,8 +4137,20 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
         o << "  (set " << reg(a) << " " << val << ")\n";
         break;
       }
+      case mrb::OP_AREF: {
+        // item c of the Array in R[b] (`a, b = ary`), in range: the bytecode's own read, whatever [] the Array's class has
+        if (x.at(1) >= irep.nregs) return false;
+        const std::string p = obj(reg(x[1]), kGcAry);
+        const std::string len = let("long", "(load long " + let("(ptr long)", "(offset " + p + " 0)") + ")");
+        to_bail(let("bool", "(lt.s long (const long " + num(static_cast<long long>(x.at(2))) + ") " + len + ")"));
+        const std::string items = let(P, "(load " + P + " " + let("(ptr " + P + ")", "(offset " + p + " 16)") + ")");
+        const std::string val = let("long", "(load long " + let("(ptr long)", "(offset " + items + " " + num(static_cast<long long>(x.at(2)) * 8) + ")") + ")");
+        to_bail(let("bool", "(ne long " + val + " (const long 8))"));  // (an unboxed Float item)
+        o << "  (set " << reg(a) << " " << val << ")\n";
+        break;
+      }
       case mrb::OP_EQ: case mrb::OP_LT: case mrb::OP_LE: case mrb::OP_GT: case mrb::OP_GE: {
-        if (a + 1 >= irep.nregs) return {};
+        if (a + 1 >= irep.nregs) return false;
         ints_of(a, a + 1);
         const bool swap = in.op == mrb::OP_GT || in.op == mrb::OP_GE;
         const char *cmp = in.op == mrb::OP_EQ ? "eq" : in.op == mrb::OP_LT || in.op == mrb::OP_GT ? "lt.s" : "le.s";
@@ -3694,21 +4162,26 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
         // (ADDILV a b c: the local a, working space b, the immediate c)
         const bool lv = in.op == mrb::OP_ADDILV || in.op == mrb::OP_SUBILV, imm = lv || in.op == mrb::OP_ADDI || in.op == mrb::OP_SUBI;
         const bool add = in.op == mrb::OP_ADD || in.op == mrb::OP_ADDI || in.op == mrb::OP_ADDILV;
-        if (!imm && a + 1 >= irep.nregs) return {};
+        if (!imm && a + 1 >= irep.nregs) return false;
         ints_of(a, imm ? a : a + 1);
         const std::string d = imm ? let("long", "(const long " + num(static_cast<long long>(x.at(lv ? 2 : 1)) << 1) + ")")
                                   : let("long", "(wsub long " + reg(a + 1) + " (const long 1))");
         const std::string r = let("long", std::string("(") + (add ? "wadd" : "wsub") + " long " + reg(a) + " " + d + ")");
-        const std::string t1 = let("long", "(xor long " + reg(a) + " " + r + ")");
-        const std::string t2 = let("long", "(xor long " + (add ? d + " " + r : reg(a) + " " + d) + ")");
-        const std::string t3 = let("long", "(and long " + t1 + " " + t2 + ")");
-        to_bail(let("bool", "(le.s long (const long 0) " + t3 + ")"));
+        if (imm) {
+          // (the immediate is not negative: the sum grew or stayed, the difference shrank or stayed, unless it wrapped)
+          to_bail(let("bool", "(le.s long " + (add ? reg(a) + " " + r : r + " " + reg(a)) + ")"));
+        } else {
+          const std::string t1 = let("long", "(xor long " + reg(a) + " " + r + ")");
+          const std::string t2 = let("long", "(xor long " + (add ? d + " " + r : reg(a) + " " + d) + ")");
+          const std::string t3 = let("long", "(and long " + t1 + " " + t2 + ")");
+          to_bail(let("bool", "(le.s long (const long 0) " + t3 + ")"));
+        }
         o << "  (set " << reg(a) << " " << r << ")\n";
         break;
       }
       case mrb::OP_MUL: case mrb::OP_DIV: {
         // factors of at most 31 bits, whose product is a small integer; a quotient of a dividend >= 0 and a divisor > 0
-        if (a + 1 >= irep.nregs) return {};
+        if (a + 1 >= irep.nregs) return false;
         ints_of(a, a + 1);
         const std::string p = let("long", "(cshr long " + reg(a) + " (const long 1))"), q = let("long", "(cshr long " + reg(a + 1) + " (const long 1))");
         std::string r;
@@ -3739,22 +4212,22 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
       case mrb::OP_SSEND: case mrb::OP_SSEND0: {
         // a call of self's method that the program binds (direct_self_target): a reader's slot, or the method's fast code
         const unsigned n = in.op == mrb::OP_SSEND0 ? 0 : x.at(2);
-        if (n >= 15 || a + n >= irep.nregs) return {};
+        if (n >= 15 || a + n >= irep.nregs) return false;
         if (const auto sl = self_slot.find(in.pc); sl != self_slot.end()) {
           const auto acc = sh.accessors.find(direct_self_target(sh, c, sym_at(irep, x.at(1), in.pc), 0, 0, false));
           slot(self, sl->second, a, self_cid >= 0 && acc != sh.accessors.end() && solid(self_cid, acc->second.first));
           break;
         }
         const int m = direct_self_target(sh, c, sym_at(irep, x.at(1), in.pc), n, 0, false);
-        if (m < 0 || !call_fe(m, reg(0), a, n)) return {};
+        if (m < 0 || !call_fe(m, reg(0), a, n)) return false;
         break;
       }
       case mrb::OP_SEND: case mrb::OP_SEND0: {
         const std::string name = sym_at(irep, x.at(1), in.pc);
         const unsigned n = in.op == mrb::OP_SEND0 ? 0 : x.at(2);
-        if (n >= 15 || a + n >= irep.nregs) return {};
+        if (n >= 15 || a + n >= irep.nregs) return false;
         if (n == 0 && name == "-@") {  // (of a small integer but the least: 2 - w)
-          if (!plain_op(name)) return {};
+          if (!plain_op(name)) return false;
           ints_of(a, a);
           to_bail(let("bool", "(ne long " + reg(a) + " (const long " + num(static_cast<long long>((static_cast<unsigned long long>(small_min()) << 1) | 1)) + "))"));
           const std::string neg = let("long", "(wsub long (const long 2) " + reg(a) + ")");
@@ -3762,15 +4235,70 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
           break;
         }
         if (n == 0 && name == "!") {
-          if (!plain_op(name)) return {};
+          if (!plain_op(name)) return false;
           const std::string t = let("long", "(and long " + reg(a) + " (const long -5))");
           set_bool(a, let("bool", "(eq long " + t + " (const long 0))"));
           break;
         }
-        if (n == 1 && (name == "&" || name == "|" || name == "^" || name == "!=" || name == ">>" || name == "<<")) {
+        if (n == 1 && (name == "&" || name == "|" || name == "^" || name == "!=" || name == ">>" || name == "<<" || name == "%")) {
           // an operator of two small integers that the program does not define (lower_send's `binary`)
-          if (!plain_op(name)) return {};
+          if (!plain_op(name)) return false;
+          // `ary << v`: a push onto an Array with room (mrbbc_ary_push's common case: not frozen, boxed items). The item is
+          // written past the length, which the undo log takes back. Told from the shift by the receiver's word.
+          std::string push_done;
+          if (name == "<<" && a + 1 < irep.nregs && !small_fact(a) && ary_index_plain(sh, "<<")) {
+            const bool exact = is_ary(kind(i, a));
+            std::string shift;
+            if (!exact) {
+              shift = new_label();
+              push_done = new_label();
+              const std::string t = let("long", "(and long " + reg(a) + " (const long 1))");
+              const std::string small = let("bool", "(eq long " + t + " (const long 1))");
+              o << "  (if " << small << " (then (goto " << shift << ")))\n";
+            }
+            const std::string p = exact ? deref(reg(a)) : obj(reg(a), kGcAry);
+            const std::string f = let("unsigned_char", "(load unsigned_char " + let(P, "(offset " + p + " -" + std::to_string(kFlagsBeforeObject) + ")") + ")");
+            // (ary_index_core's: no subclass of Array that has the name)
+            if (!exact && !(g_ary_sub_unknown || !sh.sdef_consts.empty() ? !sh.dyn_names : g_ary_sub_names.count("<<") == 0)) {
+              const std::string m = let("unsigned_char", "(and unsigned_char " + f + " (const unsigned_char 12))");
+              to_bail(let("bool", "(ne unsigned_char " + m + " (const unsigned_char 12))"));
+            }
+            const std::string fm = let("unsigned_char", "(and unsigned_char " + f + " (const unsigned_char 18))");  // (frozen, fitems)
+            to_bail(let("bool", "(eq unsigned_char " + fm + " (const unsigned_char 0))"));
+            const std::string lp = let("(ptr long)", "(offset " + p + " 0)"), len = let("long", "(load long " + lp + ")");
+            const std::string cap = let("long", "(load long " + let("(ptr long)", "(offset " + p + " 8)") + ")");
+            to_bail(let("bool", "(lt.s long " + len + " " + cap + ")"));
+            const std::string items = let(P, "(load " + P + " " + let("(ptr " + P + ")", "(offset " + p + " 16)") + ")");
+            const std::string e = let("(ptr long)", "(offset " + items + " " + let("long", "(wmul long " + len + " (const long 8))") + ")");
+            o << "  (store long " << e << " " << reg(a + 1) << ")\n";
+            put(lp, let("long", "(wadd long " + len + " (const long 1))"));
+            if (exact) return true;
+            o << "  (goto " << push_done << ")\n  (label " << shift << ")\n";
+          }
           ints_of(a, a + 1);
+          if (name == "%") {
+            // a divisor that is a power of two: the low bits (2p+1 & 2q-1 is 2(p & q-1)+1, for a negative p too); else the
+            // remainder of a dividend >= 0 and a divisor > 0
+            const std::string q = let("long", "(cshr long " + reg(a + 1) + " (const long 1))");
+            to_bail(let("bool", "(lt.s long (const long 0) " + q + ")"));
+            const std::string q1 = let("long", "(wsub long " + q + " (const long 1))");
+            const std::string pow2 = let("bool", "(eq long " + let("long", "(and long " + q + " " + q1 + ")") + " (const long 0))");
+            const std::string other = new_label(), done = new_label(), r = fresh();
+            o << "  (let " << r << " long (const long 1))\n";
+            o << "  (if " << pow2 << " (then) (else (goto " << other << ")))\n";
+            const std::string mask = let("long", "(wsub long " + reg(a + 1) + " (const long 2))");
+            const std::string low = let("long", "(and long " + reg(a) + " " + mask + ")");
+            o << "  (set " << r << " " << low << ")\n";
+            o << "  (goto " << done << ")\n  (label " << other << ")\n";
+            const std::string pv = let("long", "(cshr long " + reg(a) + " (const long 1))");
+            to_bail(let("bool", "(le.s long (const long 0) " + pv + ")"));
+            const std::string rem = let("long", "(crem long " + pv + " " + q + ")");
+            const std::string rem2 = let("long", "(wshl long " + rem + " (const long 1))");
+            const std::string remw = let("long", "(or long " + rem2 + " (const long 1))");
+            o << "  (set " << r << " " << remw << ")\n";
+            o << "  (label " << done << ")\n  (set " << reg(a) << " " << r << ")\n";
+            return true;
+          }
           if (name == "<<") {  // (a shift that loses no bit and stays a small integer)
             const std::string k = let("long", "(cshr long " + reg(a + 1) + " (const long 1))");
             to_bail(let("bool", "(lt.u long " + k + " (const long 62))"));
@@ -3781,6 +4309,7 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
             to_bail(let("bool", "(eq long " + let("long", "(cshr long " + w + " (const long 1))") + " " + r + ")"));
             const std::string tagged = let("long", "(or long " + w + " (const long 1))");
             o << "  (set " << reg(a) << " " << tagged << ")\n";
+            if (!push_done.empty()) o << "  (label " << push_done << ")\n";
           } else if (name == "!=") {
             set_bool(a, let("bool", "(ne long " + reg(a) + " " + reg(a + 1) + ")"));
           } else if (name == ">>") {  // (2i+1 >> k is 2(i >> k) or that plus 1)
@@ -3798,7 +4327,7 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
         }
         // a method of the receiver's class, told by its class word as RECV_GUARD tells it: a reader's slot or the method's
         // fast code; a receiver of no such class bails
-        if (!ivar_direct_on() || g_shared_dispatch) return {};
+        if (!ivar_direct_on() || g_shared_dispatch) return false;
         // slot j of an accessor of the classes (emit_accessor_guarded's: one slot in each layout), or -1
         auto acc_slot = [&](const std::pair<std::string, bool> &acc, const std::vector<std::string> &classes) {
           long j = 0;
@@ -3857,7 +4386,7 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
           }
         }
         const auto arms = recv_guard_arms(sh, name, n);
-        if (arms.empty() || guard_table_mode()) return {};
+        if (arms.empty() || guard_table_mode()) return false;
         const std::string p = obj(reg(a), kGcObj), done = new_label();
         const std::string clp = let(P, "(load " + P + " " + let("(ptr " + P + ")", "(offset " + p + " 0)") + ")");
         const std::string cl = let("long", "(load long " + let("(ptr long)", "(offset " + p + " 0)") + ")");
@@ -3884,7 +4413,7 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
           }
           o << "  (label " << next << ")\n";
         }
-        if (!any) return {};
+        if (!any) return false;
         o << "  " << bail << "\n  (label " << done << ")\n";
         break;
       }
@@ -3897,8 +4426,27 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
         std::string cnd;
         if (in.op == mrb::OP_JMPNIL) {
           cnd = let("bool", "(eq long " + reg(a) + " (const long 4))");
-        } else {  // (nil is 4 and false 0)
-          const std::string t = let("long", "(and long " + reg(a) + " (const long -5))");
+        } else if (bool_at + 1 == step_at && bool_reg == a && targets.count(in.pc) == 0) {
+          rawreg[a] = 0;
+          o << "  (if " << bool_cond << (in.op == mrb::OP_JMPIF ? " (then (goto " + l + ")))\n" : " (then) (else (goto " + l + ")))\n");
+          break;
+        } else {  // (nil is 4 and false 0; a slot's word that nothing reads again, RAW_SLOT: unset is 12, and a Float leaves)
+          const bool rawa = rawreg.at(a) != 0;
+          rawreg[a] = 0;
+          const std::string t = let("long", "(and long " + reg(a) + " (const long " + (rawa ? "-13" : "-5") + "))");
+          if (rawa) {
+            // (one test where the word is true: only a word of 0, 4, 8 or 12 is then looked at for the Float's 8)
+            const std::string tr = let("bool", "(ne long " + t + " (const long 0))");
+            if (in.op == mrb::OP_JMPIF) {
+              o << "  (if " << tr << " (then (goto " << l << ")))\n";
+              to_bail(let("bool", "(ne long " + reg(a) + " (const long 8))"));
+            } else {
+              o << "  (if " << tr << " (then) (else\n";
+              to_bail(let("bool", "(ne long " + reg(a) + " (const long 8))"));
+              o << "  (goto " << l << ")))\n";
+            }
+            break;
+          }
           cnd = let("bool", std::string("(") + (in.op == mrb::OP_JMPIF ? "ne" : "eq") + " long " + t + " (const long 0))");
         }
         o << "  (if " << cnd << " (then (goto " << l << ")))\n";
@@ -3913,34 +4461,301 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
       case mrb::OP_STOP:
         break;
       default:
-        return {};
+        return false;
+    }
+    return true;
+  };
+  // RAW_SLOT: before instruction i, the registers that hold a slot's word and are read later are settled, but where the
+  // instruction's own use is a test that leaves on 8 and 12 (a small integer's, an object's) or, for a jump on a register
+  // nothing reads again, the truth of the word. A jump and an instruction with reads not listed here settle them all.
+  const std::vector<std::vector<bool>> &raw_live = arrs_liveness(irep, insns);
+  std::map<std::size_t, std::size_t> raw_at;
+  for (std::size_t i = 0; i < insns.size(); ++i) raw_at[insns[i].pc] = i;
+  auto raw_use = [&](const mrb::Insn &in) {
+    RegUse u = reg_use(in);
+    if (in.op == mrb::OP_SSEND || in.op == mrb::OP_SSEND0) u.use.erase(std::remove(u.use.begin(), u.use.end(), in.args.at(0)), u.use.end());
+    return u;
+  };
+  auto raw_prep = [&](std::size_t i) {
+    if (std::find(rawreg.begin(), rawreg.end(), 1) == rawreg.end()) return;
+    const mrb::Insn &in = insns[i];
+    const auto &x = in.args;
+    const std::uint32_t a = x.empty() ? 0 : x[0];
+    small_fact = [&, i](std::uint32_t r) { return kind(i, r) == kTySmall; };
+    long long lv = 0;
+    bool listed = loadi_value(in, lv), jump = false;
+    std::set<std::uint32_t> safe;
+    auto int_use = [&](std::uint32_t r) {
+      if (r < irep.nregs && !small_fact(r)) safe.insert(r);
+    };
+    switch (in.op) {
+      case mrb::OP_NOP: case mrb::OP_LOADI8: case mrb::OP_LOADINEG: case mrb::OP_LOADI16: case mrb::OP_LOADL: case mrb::OP_LOADNIL:
+      case mrb::OP_LOADTRUE: case mrb::OP_LOADFALSE: case mrb::OP_LOADSELF: case mrb::OP_GETCONST: case mrb::OP_GETIV:
+      case mrb::OP_MOVE: case mrb::OP_SETIV:
+        listed = true;
+        break;
+      case mrb::OP_SSEND0:
+        listed = self_slot.count(in.pc) != 0;  // (a reader of self)
+        break;
+      case mrb::OP_EQ: case mrb::OP_LT: case mrb::OP_LE: case mrb::OP_GT: case mrb::OP_GE: case mrb::OP_ADD: case mrb::OP_SUB:
+      case mrb::OP_MUL: case mrb::OP_DIV:
+        listed = true;
+        int_use(a);
+        int_use(a + 1);
+        break;
+      case mrb::OP_ADDI: case mrb::OP_SUBI:
+        listed = true;
+        int_use(a);
+        break;
+      case mrb::OP_GETIDX:
+        listed = true;
+        if (kind(i, a) == kTyNone && !(i < maybe.size() && maybe[i].count(a) != 0)) safe.insert(a);
+        int_use(a + 1);
+        break;
+      case mrb::OP_AREF:
+        listed = true;
+        safe.insert(x.at(1));
+        break;
+      case mrb::OP_SEND: {
+        // the operators of two small integers; `ary << v` tells its receiver by the word and tests it as an object
+        const std::string name = sym_at(irep, x.at(1), in.pc);
+        if (x.at(2) != 1 || !(name == "&" || name == "|" || name == "^" || name == "!=" || name == ">>" || name == "<<" || name == "%")) break;
+        listed = true;
+        if (name == "<<" && a + 1 < irep.nregs && !small_fact(a) && ary_index_plain(sh, "<<")) {
+          if (!is_ary(kind(i, a))) safe.insert(a);
+        } else {
+          int_use(a);
+          int_use(a + 1);
+        }
+        break;
+      }
+      case mrb::OP_JMPIF: case mrb::OP_JMPNOT: {
+        listed = jump = true;
+        const auto to = raw_at.find(jump_target(in, s16(x.at(1))));
+        if (to != raw_at.end() && a < irep.nregs && !raw_live[i + 1][a] && !raw_live[to->second][a]) safe.insert(a);
+        break;
+      }
+      default:
+        if (!listed) jump = true;  // (a jump, a return, or reads not listed: all are settled)
+        break;
+    }
+    const RegUse u = raw_use(in);
+    if (u.all) jump = true;
+    for (std::uint32_t r = 0; r < irep.nregs; ++r) {
+      if (!rawreg[r]) continue;
+      const bool read = std::find(u.use.begin(), u.use.end(), r) != u.use.end();
+      if (!raw_live[i][r] && !read) rawreg[r] = 0;  // (nothing reads it again)
+      else if (safe.count(r) != 0) continue;
+      else if (jump || read) settle(r);
+    }
+  };
+  for (std::size_t i = 1; i < insns.size(); ++i) {
+    const mrb::Insn &in = insns[i];
+    if (targets.count(in.pc) != 0) {
+      // (RAW_SLOT: every way to a label has the values; the one that falls in settles them here)
+      for (std::uint32_t r = 0; r < irep.nregs; ++r) {
+        if (open && raw_live[i][r]) settle(r);
+        rawreg[r] = 0;
+      }
+      o << "  (label " << label(in.pc) << ")\n";
+      open = true;
+    }
+    step_at = i;
+    if (!open && in.op != mrb::OP_STOP) continue;  // (after a return or a jump, with no label)
+    const std::streampos mark = o.tellp();
+    const bool was = writes;
+    raw_prep(i);
+    // (what the instruction writes is a value, but a slot's word that its own code reads: slot marks it)
+    for (const std::uint32_t r : raw_use(in).def) {
+      if (r < irep.nregs && !(cond_jump(in.op) && r == (in.args.empty() ? 0 : in.args[0]))) rawreg[r] = 0;
+    }
+    if (!step(i)) {
+      std::string kept = o.str();
+      kept.resize(static_cast<std::size_t>(mark));
+      o.str(kept);
+      o.seekp(0, std::ios_base::end);
+      writes = was;
+      o << "  " << bail << "\n";
+      open = false;
+      left[i] = 1;
     }
   }
+  // (fast code that leaves on every way to a return would only cost: some return is reached past no such instruction)
+  {
+    std::map<std::size_t, std::size_t> at;
+    for (std::size_t i = 0; i < insns.size(); ++i) at[insns[i].pc] = i;
+    std::vector<char> seen(insns.size(), 0);
+    std::vector<std::size_t> work{1};
+    bool reached = false;
+    while (!work.empty()) {
+      const std::size_t i = work.back();
+      work.pop_back();
+      if (i >= insns.size() || seen[i]) continue;
+      seen[i] = 1;
+      if (left[i]) continue;
+      const mrb::Insn &in = insns[i];
+      if (in.op == mrb::OP_RETURN || in.op == mrb::OP_RETURN_BLK || in.op == mrb::OP_RETSELF || in.op == mrb::OP_RETNIL ||
+          in.op == mrb::OP_RETTRUE || in.op == mrb::OP_RETFALSE) {
+        reached = true;
+        continue;
+      }
+      if (in.op == mrb::OP_STOP) continue;
+      if (in.op == mrb::OP_JMP) {
+        work.push_back(at.at(jump_target(in, s16(in.args.at(0)))));
+        continue;
+      }
+      if (cond_jump(in.op)) work.push_back(at.at(jump_target(in, s16(in.args.at(1)))));
+      work.push_back(i + 1);
+    }
+    if (!reached) return {};
+  }
+  {
+    // (what comes here from above leaves, as before the cell's own code stood here)
+    o << "  (goto \"fe" << bail_tag << "x\")\n  (label \"fe" << bail_tag << "a\")\n  (unlikely)\n";
+    if (gated) {
+      // (the caller's guard failed: the call, and nothing is counted; a bit another activation left set: fast code)
+      if (via_guard) o << "  (if " << inl->ok << " (then) (else (goto \"fe" << bail_tag << "o\")))\n";
+      spent = let("long", "(load long " + budget + ")");
+      const std::string none = let("bool", "(eq long " + spent + " (const long 0))");
+      o << "  (if " << none << " (then\n";
+      gate_sync(false);
+      o << "  (goto \"fe" << bail_tag << "g\")))\n";
+    }
+    const std::string over = let("bool", "(lt.s long (const long " + num(kFeBudget) + ") " + spent + ")");
+    const std::string on = let("long", "(wadd long " + spent + " (const long 1))");
+    const std::string again = let("bool", "(lt.s long (const long " + num(kFeBudget + kFeRetry) + ") " + on + ")");
+    o << "  (if " << over << " (then (if " << again << " (then (store long " << budget << " (const long " << num(kFeAgain)
+      << "))) (else (store long " << budget << " " << on << "))) (goto \"fe" << bail_tag << "o\")))\n";
+    const std::string less = let("long", "(wsub long " + spent + " (const long 1))");
+    o << "  (store long " << budget << " " << less << ")\n";
+    if (gated) {
+      const std::string back = let("bool", "(eq long " + less + " (const long 0))");
+      o << "  (if " << back << " (then\n";
+      gate_sync(false);
+      o << "  ))\n";
+    }
+    o << "  (goto \"fe" << bail_tag << "g\")\n";
+    o << "  (label \"fe" << bail_tag << "x\")\n";
+    const std::string now = let("long", "(load long " + budget + ")");
+    const std::string more = let("long", "(wadd long " + now + " (const long " + num(kFeLeave) + "))");
+    o << "  (store long " << budget << " " << more << ")\n";
+    if (gated) gate_sync(true);
+    o << "  (label \"fe" << bail_tag << "o\")\n  " << bail_out << "\n";
+  }
   if (!returns || open) return {};
+  sh.data << "(global " << budget.substr(1) << " (array 8 char) 8 8 (static)" << cache_cell_tls() << " (init (zero 0 8)))\n";
   return o.str();
 }
 
+std::string fe_inline(Ctx &c, int m, const std::string &ret, const std::string &argv, long n, const std::string &call);
+// the function's undo log (a slot outside the frame), made once
+void fe_log_slot(Ctx &c) {
+  if (std::find_if(c.raw_slots.begin(), c.raw_slots.end(), [](const auto &r) { return r.first == "felog"; }) == c.raw_slots.end())
+    c.raw_slots.emplace_back("felog", 8 + 16 * kFeLog);
+}
+
 // A call of method m from a body's own code (its vector at argv, the value to ret): the method's fast code first, on the words of
-// the vector, and `call` (the call as it was, with what it asks of the callee) where that leaves. Only fast code that writes
-// nothing: this caller has no undo log. The value is the one the callee's entry would give, since that entry starts with the
-// same code.
+// the vector, and `call` (the call as it was, with what it asks of the callee) where that leaves. Fast code that writes takes
+// an undo log of this function. The value is the one the callee's entry would give, since that entry starts with the same code.
 std::string fe_wrap(Ctx &c, int m, const std::string &ret, const std::string &argv, const std::string &argc, const std::string &kw,
                     const std::string &call) {
   if (!g_fast_entry || kw != "(const long 0)" || argc.compare(0, 12, "(const long ") != 0 || c.sh.accessors.count(m) != 0) return call;
   const long n = std::atol(argc.c_str() + 12);
   if (n < 0 || n > 8 || argc != "(const long " + num(n) + ")") return call;
+  if (const std::string own = fe_inline(c, m, ret, argv, n, call); !own.empty()) return own;
   const std::string fn = fe_function(c.sh, m, static_cast<unsigned>(n));
-  if (fn.empty() || g_fe_writes.count(m) != 0) return call;
-  std::string s, args;
+  if (fn.empty()) return call;
+  std::string s, args, undo;
   for (long i = 0; i <= n; ++i) {
     const std::string p = c.fresh(), w = c.fresh();
     s += "(let " + p + " (ptr long) (offset " + argv + " " + num(i * 8) + "))\n  (let " + w + " long (load long " + p + "))\n  ";
     args += " " + w;
   }
+  if (g_fe_writes.count(m) != 0) {
+    // fast code that writes: an undo log of this function (the one its own fast code has), emptied before the call; where
+    // the fast code leaves, mrbbc_fe_undo takes its writes back before the call is made
+    fe_log_slot(c);
+    const std::string lp = c.fresh(), cp = c.fresh();
+    s += "(let " + lp + " (ptr unsigned_char) (offset $\"felog\" 0))\n  (let " + cp + " (ptr long) (offset " + lp + " 0))\n  (store long " + cp +
+         " (const long 0))\n  ";
+    args += " " + lp;
+    undo = "(eval (call void &\"mrbbc_fe_undo\" " + lp + ")) ";
+  }
   const std::string r = c.fresh(), ok = c.fresh(), rp = c.fresh();
   s += "(let " + r + " long (call long &\"" + fn + "\"" + args + "))\n  (let " + ok + " bool (ne long " + r + " (const long 8)))\n  ";
-  s += "(let " + rp + " (ptr long) (offset " + ret + " 0))\n  (if " + ok + " (then (store long " + rp + " " + r + ")) (else " + call + "))";
+  const std::string done = "\"fe" + c.fresh().substr(1) + "d\"";
+  c.fe_done.push_back(done);
+  s += "(let " + rp + " (ptr long) (offset " + ret + " 0))\n  (if " + ok + " (then (store long " + rp + " " + r + ") (goto " + done + ")))\n  (unlikely)\n  " + undo + call;
   return s;
+}
+
+// FE_INLINE: the fast code of method m at a call of it from a body's own code, in place of a call of its function (fe_wrap):
+// the same code on the words of the call's vector, with the call as it was where it leaves (after mrbbc_fe_undo, when it
+// writes). Small bodies only, and so many a function. "" where the call keeps the function.
+constexpr int kFeInlineInsns = 100, kFeInlineSites = 32;
+constexpr int kFeGateBits = 31;  // (FE_GATE: a site's bit is a 32-bit immediate of the test)
+bool g_fe_gate = true;  // (no switch of its own: --no-fast-entry has no fast code and no word)
+int g_fe_gates = 0;     // (the functions' words, mrbbc_fegN)
+bool g_fe_inline_on = true;
+std::string fe_inline(Ctx &c, int m, const std::string &ret, const std::string &argv, long n, const std::string &call) {
+  Shared &sh = c.sh;
+  if (!g_fe_inline_on || !g_fe_calls || c.fe_inlines >= kFeInlineSites || m < g_method_base ||
+      static_cast<std::size_t>(m - g_method_base) >= sh.methods.size() || g_fe_open.count(m) != 0)
+    return {};
+  if (const auto it = g_fe_fns.find(m); it != g_fe_fns.end() && it->second.empty()) return {};  // (it has no fast code)
+  const mrb::Irep *body = method_body(sh, m);
+  if (body == nullptr || sh.pruned.count(body) != 0 || sh.instance_defs.count(body) == 0) return {};
+  std::vector<mrb::Insn> head;
+  try {
+    head = decode_lowered(*body);
+  } catch (const std::exception &) {
+    return {};
+  }
+  if (head.empty() || head[0].op != mrb::OP_ENTER || head[0].args.at(0) != static_cast<std::uint32_t>(n) << 18 ||
+      static_cast<int>(head.size()) > kFeInlineInsns)
+    return {};
+  const std::string tag = c.fresh().substr(1), logp = c.fresh();
+  FeInline fi;
+  fi.argv = argv, fi.ret = ret, fi.done = "\"fe" + tag + "d\"";
+  std::string pre;
+  if (!c.ivar_ok.empty()) {
+    // (the function's own self, R(0): the guard is about it, whatever register an inlined body calls its self)
+    const std::string sp = c.fresh(), sw = c.fresh();
+    pre = "(let " + sp + " (ptr long) (offset %" + std::to_string(kFirstReg) + " 0))\n  (let " + sw + " long (load long " + sp + "))\n  ";
+    fi.ok = c.ivar_ok;
+    fi.self = sw;
+    fi.cref = c.ivar_cref;
+    fi.need = c.ivar_need;
+    fi.recv_self = g_fe_self_site && c.fe_recv_self;
+    if (!c.fe_gate.empty() && c.fe_inlines < kFeGateBits) {
+      fi.gate = c.fe_gate, fi.gate_ok = c.fe_gate_ok, fi.gate_cell = c.fe_gate_cell;
+      fi.bit = c.fe_inlines;
+    }
+  }
+  const std::string left = "\"fe" + tag + "b\"";
+  Ctx fc(sh, *body, Kind::Method, body->nregs);
+  fc.next = c.next;
+  bool writes = false;
+  g_fe_open.insert(m);
+  g_fe_inline = &fi;
+  const std::string text = fast_body(fc, static_cast<unsigned long>(n), false, "(goto " + left + ")", logp, writes);
+  g_fe_inline = nullptr;
+  g_fe_open.erase(m);
+  c.next = fc.next;
+  if (text.empty()) return {};
+  ++c.fe_inlines;
+  std::string s = pre, undo;
+  if (writes) {
+    fe_log_slot(c);
+    const std::string cp = c.fresh();
+    s += "(let " + logp + " (ptr unsigned_char) (offset $\"felog\" 0))\n  (let " + cp + " (ptr long) (offset " + logp + " 0))\n  (store long " + cp +
+         " (const long 0))\n  ";
+    undo = "(eval (call void &\"mrbbc_fe_undo\" " + logp + ")) ";
+  }
+  // (the text's lines are indented but the first, which follows what is here or the caller's own indent)
+  // (the fast code's way out is the caller's to place, fe_done: behind its test for an unwinding, which that way needs not)
+  c.fe_done.push_back(fi.done);
+  return s + text.substr(text.compare(0, 2, "  ") == 0 ? 2 : 0) + "  (label " + left + ")\n  (unlikely)\n  " + undo + call;
 }
 
 std::string fast_entry_ir(Ctx &c, unsigned long req, const std::string &bail, bool counted) {
@@ -3952,9 +4767,9 @@ std::string fast_entry_ir(Ctx &c, unsigned long req, const std::string &bail, bo
   const std::string text = fast_body(c, req, false, "(goto " + undo + ")", logp, writes);
   g_fe_counted = false;
   if (text.empty()) return {};
-  std::ostringstream o;
+  IrText o;
   if (writes) {
-    c.raw_slots.emplace_back("felog", 8 + 16 * kFeLog);
+    fe_log_slot(c);
     o << "  (let " << logp << " " << P << " (offset $\"felog\" 0))\n";
     const std::string cp = c.fresh();
     o << "  (let " << cp << " (ptr long) (offset " << logp << " 0))\n  (store long " << cp << " (const long 0))\n";
@@ -3977,7 +4792,7 @@ std::string fast_entry_ir(Ctx &c, unsigned long req, const std::string &bail, bo
 
 // What a loop's copy starts with beside the facts the lowering reads (seed): the kinds of raw that type_facts leaves out, a
 // value that may be nil and a site's Array or Hash, so that NIL_SPLIT and ARRAY_ELEMS hold in the copy as in the loop
-void seed_extras(std::map<std::uint32_t, int> &seed, const std::map<std::uint32_t, int> &raw) {
+void seed_extras(RegFacts &seed, const RegFacts &raw) {
   for (const auto &e : raw) {
     if (seed.count(e.first) == 0 && e.second != kTyBot && e.second != kTyNone && (ty_has_nil(e.second) || arrs_class(e.second) >= 0))
       seed[e.first] = e.second;
@@ -3999,14 +4814,61 @@ bool block_returns(const mrb::Irep &body) {
 // - g_const_val_pool: bare constants assigned by OP_SETCONST whose sites all agree on a TyK.
 // - g_ivar_pool: (class_id, ivar) pairs assured by initialize before self escapes and whose SETIVs all agree on a TyK.
 // - g_unique_ret_fact / g_class_ret_fact: return TyK of direct-resolvable program methods.
+int flow_owner(const Shared &sh, int m);
+
 void class_pools_prepare(Shared &sh, const mrb::Irep &root) {
   g_flow_sh = &sh;  // (type_facts_raw asks it of freeze)
   g_ivar_pool.clear();
   g_init_ireps.clear();
   g_const_val_pool.clear();
+  g_global_val_pool.clear();
   g_unique_ret_fact.clear();
   g_class_ret_fact.clear();
   if (g_module_mode || sh.direct_disabled || g_self_fact.empty()) return;
+
+  // Global variables set unconditionally at top level (root) before any send could read them, with no conflicting SETGV.
+  // A global read before its top-level assignment (or after any send in root that could call a reader) is excluded.
+  std::set<std::string> root_setgv;
+  {
+    const std::vector<mrb::Insn> &rinsns = decode_lowered(root);
+    std::vector<std::pair<std::size_t, std::size_t>> skips;
+    for (const mrb::Insn &in : rinsns) {
+      if (!is_jump_op(in.op)) continue;
+      const std::uint32_t off = (in.op == mrb::OP_JMP || in.op == mrb::OP_JMPUW) ? in.args.at(0) : in.args.at(1);
+      const std::size_t to = jump_target(in, s16(off));
+      if (to > in.pc) skips.push_back({in.pc, to});
+    }
+    for (const mrb::Catch &h : root.catches) {
+      if (h.target > h.begin) skips.push_back({h.begin, h.target});
+    }
+    std::set<std::string> read_before;
+    std::size_t send_count = 0;
+    for (std::size_t i = 0; i < rinsns.size(); ++i) {
+      const mrb::Insn &in = rinsns[i];
+      if (in.op == mrb::OP_GETGV && in.args.at(1) < root.syms.size()) {
+        read_before.insert(sym_at(root, in.args.at(1), in.pc));
+      } else if (is_send(in.op)) {
+        ++send_count;
+      } else if (in.op == mrb::OP_SETGV && in.args.at(1) < root.syms.size()) {
+        const bool only_own_new = send_count == 0 ||
+            (send_count == 1 && i > 0 && (rinsns[i - 1].op == mrb::OP_SEND0 || rinsns[i - 1].op == mrb::OP_SEND) &&
+             rinsns[i - 1].args.at(0) == in.args.at(0) && rinsns[i - 1].args.at(1) < root.syms.size() &&
+             sym_at(root, rinsns[i - 1].args.at(1), rinsns[i - 1].pc) == "new");
+        if (!only_own_new) continue;
+        bool skipped = false;
+        for (const auto &s : skips) {
+          if (s.first < in.pc && in.pc < s.second) { skipped = true; break; }
+        }
+        const std::string gname = sym_at(root, in.args.at(1), in.pc);
+        if (!skipped && read_before.count(gname) == 0) root_setgv.insert(gname);
+      }
+    }
+  }
+  auto special_gvar = [](const std::string &g) {
+    if (g.size() < 2 || g[0] != '$') return true;
+    const unsigned char ch = static_cast<unsigned char>(g[1]);
+    return !((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch == '_');
+  };
 
   bool no_complex = false;
   if (sh.gems != nullptr) {
@@ -4014,7 +4876,6 @@ void class_pools_prepare(Shared &sh, const mrb::Irep &root) {
   }
 
   bool ivar_safe = sh.dyn_writer < 0 && sh.native_names.count("instance_variable_set") == 0 &&
-                   sh.native_names.count("instance_variable_get") == 0 &&
                    sh.native_names.count("remove_instance_variable") == 0;
   std::set<std::string> blacklisted_ivars;
   for (const auto &acc : sh.accessors) {
@@ -4039,7 +4900,7 @@ void class_pools_prepare(Shared &sh, const mrb::Irep &root) {
         if (g_self_fact.count(irep) == 0) blacklisted_ivars.insert(sym_at(*irep, in.args.at(1), in.pc));
       } else if (is_send(in.op) && in.args.at(1) < irep->syms.size()) {
         const std::string sname = sym_at(*irep, in.args.at(1), in.pc);
-        if (sname == "instance_variable_set" || sname == "instance_variable_get" || sname == "remove_instance_variable")
+        if (sname == "instance_variable_set" || sname == "remove_instance_variable")
           ivar_safe = false;
       }
     }
@@ -4056,6 +4917,8 @@ void class_pools_prepare(Shared &sh, const mrb::Irep &root) {
       const int cid = (g_self_fact.at(init) - kTyObj) / 2;
       const std::string &scope = g_fact_classes.at(static_cast<std::size_t>(cid));
       if (has_subclass.count(scope) != 0 || g_class_chain.count(scope) == 0) continue;
+      // (a store that a rescue or an ensure of the body may skip is not assured)
+      if (!init->catches.empty()) continue;
       std::set<std::string> seen_get;
       for (const mrb::Insn &in : decode_lowered(*init)) {
         if (in.op == mrb::OP_ENTER || in.op == mrb::OP_NOP || in.op == mrb::OP_MOVE || in.op == mrb::OP_LOADNIL ||
@@ -4092,16 +4955,43 @@ void class_pools_prepare(Shared &sh, const mrb::Irep &root) {
   scratch.static_mixins = sh.static_mixins;
   direct_static_prepare(scratch, root);
 
-  for (int iter = 0; iter < 3; ++iter) {
+  for (int iter = 0; iter < 6; ++iter) {
     // 1. Constant value pools
     std::map<std::string, int> next_consts;
     std::set<std::string> bad_consts;
+    std::map<std::string, int> next_globals;
+    std::set<std::string> bad_globals;
     for (const mrb::Irep *irep : all) {
       if (sh.pruned.count(irep) != 0) continue;
-      const std::vector<mrb::Insn> insns = decode_lowered(*irep);
+      if (!body_notes(*irep).has(mrb::OP_SETCONST)) continue;  // (BODY_NOTES: its facts are asked at a SETCONST only)
+      const std::vector<mrb::Insn> &insns = decode_lowered(*irep);
       const TypeFacts tf = type_facts(*irep, insns, no_complex, nullptr, nullptr);
       for (std::size_t i = 0; i < insns.size(); ++i) {
         const mrb::Insn &in = insns[i];
+        if (in.op == mrb::OP_SETGV && in.args.at(1) < irep->syms.size()) {
+          const std::string gname = sym_at(*irep, in.args.at(1), in.pc);
+          if (special_gvar(gname) || root_setgv.count(gname) == 0 || bad_globals.count(gname) != 0) continue;
+          const auto rf = tf[i].find(in.args.at(0));
+          const int vk = rf == tf[i].end() ? static_cast<int>(kTyNone) : rf->second;
+          if (vk == kTyNone || vk == kTyNil || ty_has_nil(vk)) {
+            bad_globals.insert(gname);
+            next_globals.erase(gname);
+            continue;
+          }
+          const auto cur = next_globals.find(gname);
+          if (cur == next_globals.end()) {
+            next_globals[gname] = vk;
+          } else {
+            const int j = ty_join(cur->second, vk);
+            if (j == kTyNone || ty_has_nil(j)) {
+              bad_globals.insert(gname);
+              next_globals.erase(gname);
+            } else {
+              cur->second = j;
+            }
+          }
+          continue;
+        }
         if (in.op != mrb::OP_SETCONST || in.args.at(1) >= irep->syms.size()) continue;
         const std::string cname = sym_at(*irep, in.args.at(1), in.pc);
         if (non_val_consts.count(cname) != 0 || mruby_builtin_name(cname) || bad_consts.count(cname) != 0) continue;
@@ -4138,7 +5028,8 @@ void class_pools_prepare(Shared &sh, const mrb::Irep &root) {
         if (sh.pruned.count(irep) != 0 || g_self_fact.count(irep) == 0) continue;
         const int cid = (g_self_fact.at(irep) - kTyObj) / 2;
         const std::string &scope = g_fact_classes.at(static_cast<std::size_t>(cid));
-        const std::vector<mrb::Insn> insns = decode_lowered(*irep);
+        if (!body_notes(*irep).has(mrb::OP_SETIV)) continue;  // (BODY_NOTES: its facts are asked at a SETIV only)
+        const std::vector<mrb::Insn> &insns = decode_lowered(*irep);
         const TypeFacts tf = type_facts(*irep, insns, no_complex, nullptr, nullptr);
         for (std::size_t i = 0; i < insns.size(); ++i) {
           const mrb::Insn &in = insns[i];
@@ -4199,7 +5090,11 @@ void class_pools_prepare(Shared &sh, const mrb::Irep &root) {
     std::map<const mrb::Irep *, int> body_ret;
     for (const mrb::Irep *body : sh.methods) {
       if (body == nullptr || sh.pruned.count(body) != 0 || !body->catches.empty() || block_returns(*body)) continue;
-      const std::vector<mrb::Insn> insns = decode_lowered(*body);
+      // (BODY_NOTES: a RETNIL leaves the body without a fact whatever its other returns give, and so does no return at all)
+      const BodyNotes &notes = body_notes(*body);
+      if (notes.has(mrb::OP_RETNIL) || !(notes.has(mrb::OP_RETURN) || notes.has(mrb::OP_RETSELF) || notes.has(mrb::OP_RETTRUE) || notes.has(mrb::OP_RETFALSE)))
+        continue;
+      const std::vector<mrb::Insn> &insns = decode_lowered(*body);
       const TypeFacts tf = type_facts(*body, insns, no_complex, nullptr, nullptr);
       int rty = kTyNone;
       bool any = false, ok = true;
@@ -4230,8 +5125,10 @@ void class_pools_prepare(Shared &sh, const mrb::Irep &root) {
       if (ok && any && rty != kTyNone) body_ret[body] = rty;
     }
     auto plain_ret_name = [&](const std::string &name) {
-      if (sh.native_names.count(name) != 0 || mruby_builtin_name(name) || scratch.direct_no_bind.count(name) != 0 ||
-          sh.dyn_reader >= 0 || sh.dyn_writer >= 0)
+      // (a name a builtin answers for a receiver that has no method of the program's: mruby's, or a row's of
+      // kSendRows, as Struct.packed's from_bytes; ret_fact_builtin.rb)
+      if (sh.native_names.count(name) != 0 || mruby_builtin_name(name) || send_row_name(name) ||
+          scratch.direct_no_bind.count(name) != 0 || sh.dyn_reader >= 0 || sh.dyn_writer >= 0)
         return false;
       for (const auto &al : sh.aliases) {
         if (al.first == name || al.second == name) return false;
@@ -4241,6 +5138,40 @@ void class_pools_prepare(Shared &sh, const mrb::Irep &root) {
       }
       return true;
     };
+    auto join_class_ret = [&](std::set<std::pair<int, std::string>> &bad, int cid, const std::string &mname, int ty) {
+      const auto key = std::make_pair(cid, mname);
+      if (bad.count(key) != 0) return;
+      if (ty == kTyNone) {
+        bad.insert(key);
+        next_class_ret.erase(key);
+        return;
+      }
+      const auto cur = next_class_ret.find(key);
+      if (cur == next_class_ret.end()) {
+        next_class_ret[key] = ty;
+      } else {
+        const int j = ty_join(cur->second, ty);
+        if (j == kTyNone) {
+          bad.insert(key);
+          next_class_ret.erase(key);
+        } else {
+          cur->second = j;
+        }
+      }
+    };
+    auto reader_ret_ty = [&](int id, int &out_cid) -> int {
+      const auto acc = sh.accessors.find(id);
+      if (acc == sh.accessors.end() || acc->second.second) return kTyNone;
+      const int cid = flow_owner(sh, id);
+      if (cid < 0 || static_cast<std::size_t>(cid) >= g_fact_classes.size()) return kTyNone;
+      const std::string &scope = g_fact_classes[static_cast<std::size_t>(cid)];
+      if (has_subclass.count(scope) != 0 || g_prepends.count(scope) != 0) return kTyNone;
+      const auto iv = next_ivars.find({cid, acc->second.first});
+      if (iv == next_ivars.end() || iv->second == kTyNone) return kTyNone;
+      out_cid = cid;
+      return iv->second;
+    };
+    std::set<std::pair<int, std::string>> bad_class_ret;
     for (const auto &[name, ids] : sh.methods_named) {
       if (ids.size() == 1 && plain_ret_name(name)) {
         const int id = ids[0];
@@ -4248,6 +5179,18 @@ void class_pools_prepare(Shared &sh, const mrb::Irep &root) {
           const mrb::Irep *b = sh.methods[static_cast<std::size_t>(id - g_method_base)];
           const auto it = body_ret.find(b);
           if (it != body_ret.end()) next_unique_ret[name] = it->second;
+          else {
+            int cid = -1;
+            const int rty = reader_ret_ty(id, cid);
+            if (rty != kTyNone) next_unique_ret[name] = rty;
+          }
+        }
+      }
+      if (!g_subclass_unknown && sh.dm_id < 0 && sh.top.count(name) == 0 && plain_ret_name(name)) {
+        for (const int id : ids) {
+          int cid = -1;
+          const int rty = reader_ret_ty(id, cid);
+          if (rty != kTyNone) join_class_ret(bad_class_ret, cid, name, rty);
         }
       }
     }
@@ -4257,22 +5200,20 @@ void class_pools_prepare(Shared &sh, const mrb::Irep &root) {
         const auto mn = sh.method_names.find(body);
         if (mn == sh.method_names.end()) continue;
         const std::string &mname = mn->second;
-        if (mruby_builtin_name(mname) || sh.native_names.count(mname) != 0 || sh.direct_no_bind.count(mname) != 0 ||
-            sh.dm_id >= 0 || sh.dyn_reader >= 0 || sh.dyn_writer >= 0 || sh.top.count(mname) != 0)
-          continue;
-        const auto it = body_ret.find(body);
-        if (it == body_ret.end()) continue;
+        if (!plain_ret_name(mname) || sh.dm_id >= 0 || sh.top.count(mname) != 0) continue;
         const int cid = (g_self_fact.at(body) - kTyObj) / 2;
         const std::string &scope = g_fact_classes.at(static_cast<std::size_t>(cid));
-        if (has_subclass.count(scope) != 0 || sh.methods_named[mname].size() != 1) continue;
-        next_class_ret[{cid, mname}] = it->second;
+        if (has_subclass.count(scope) != 0 || g_prepends.count(scope) != 0) continue;
+        const auto it = body_ret.find(body);
+        join_class_ret(bad_class_ret, cid, mname, it == body_ret.end() ? static_cast<int>(kTyNone) : it->second);
       }
     }
 
-    if (next_consts == g_const_val_pool && next_ivars == g_ivar_pool && next_unique_ret == g_unique_ret_fact &&
-        next_class_ret == g_class_ret_fact)
+    if (next_consts == g_const_val_pool && next_globals == g_global_val_pool && next_ivars == g_ivar_pool &&
+        next_unique_ret == g_unique_ret_fact && next_class_ret == g_class_ret_fact)
       break;
     g_const_val_pool = std::move(next_consts);
+    g_global_val_pool = std::move(next_globals);
     g_ivar_pool = std::move(next_ivars);
     g_unique_ret_fact = std::move(next_unique_ret);
     g_class_ret_fact = std::move(next_class_ret);
@@ -4297,7 +5238,7 @@ unsigned multi_ret(Shared &sh, const mrb::Irep &body) {
   unsigned n = 0;
   bool ok = body.catches.empty() && body.reps.empty() && sh.pruned.count(&body) == 0;
   if (ok) {
-    const std::vector<mrb::Insn> insns = decode_lowered(body);
+    const std::vector<mrb::Insn> &insns = decode_lowered(body);
     const std::set<std::size_t> landing = landing_pcs(body, insns);
     for (std::size_t i = 0; ok && i < insns.size(); ++i) {
       const mrb::Insn &in = insns[i];
@@ -4336,14 +5277,9 @@ bool g_live_roots = true;
 // The registers an instruction reads (use) and writes (def; a subset is enough, a missed write only keeps a register live
 // longer), and whether it may put an object into def (ptr; the loads of immediates, the comparisons and ADDI/SUBI do not).
 // all: it reads every register (an opcode this table does not model).
-struct RegUse {
-  std::vector<unsigned> use, def;
-  bool all = false, ptr = true;
-};
-
 RegUse reg_use(const mrb::Insn &in) {
   RegUse u;
-  const std::vector<std::uint32_t> &x = in.args;
+  const auto &x = in.args;
   auto range = [&](unsigned lo, unsigned hi) {
     for (unsigned r = lo; r <= hi; ++r) u.use.push_back(r);
   };
@@ -4448,11 +5384,18 @@ RegUse reg_use(const mrb::Insn &in) {
 
 // ARRAY_ELEMS: the registers read later, before each instruction of a body without handlers (backward over the CFG, with
 // each opcode's reads: reg_use). Kept per body: the bytecode does not change.
+// (no_blk: a send without a block does not read the register after its arguments, as flt_reg_use has it: VER_KERNEL's)
+RegUse flt_reg_use(const mrb::Insn &in);  // (below)
+void reg_liveness(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::vector<std::vector<bool>> &live, bool no_blk);
 const std::vector<std::vector<bool>> &arrs_liveness(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns) {
   const auto have = g_arrs.live.find(&irep);
   if (have != g_arrs.live.end() && have->second.size() == insns.size() + 1) return have->second;
-  const std::size_t n = insns.size(), N = irep.nregs;
   std::vector<std::vector<bool>> &live = g_arrs.live[&irep];
+  reg_liveness(irep, insns, live, false);
+  return live;
+}
+void reg_liveness(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::vector<std::vector<bool>> &live, bool no_blk) {
+  const std::size_t n = insns.size(), N = irep.nregs;
   live.assign(n + 1, std::vector<bool>(N, false));
   std::map<std::size_t, std::size_t> at;
   for (std::size_t i = 0; i < n; ++i) at[insns[i].pc] = i;
@@ -4462,7 +5405,7 @@ const std::vector<std::vector<bool>> &arrs_liveness(const mrb::Irep &irep, const
     const mrb::Insn &in = insns[i];
     // (a jump, and the reads of a keyword: reg_use has them with the opcodes it does not model)
     uses[i] = in.op == mrb::OP_JMPUW || in.op == mrb::OP_KARG || in.op == mrb::OP_KEY_P || in.op == mrb::OP_KEYEND ? RegUse{}
-                                                                                                                : reg_use(in);
+              : no_blk && (in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0) ? flt_reg_use(in) : reg_use(in);
     if (in.op == mrb::OP_KARG || in.op == mrb::OP_KEY_P) uses[i].def.push_back(in.args.at(0));
     // (a send to self reads its arguments, not the register its result goes to)
     if (in.op == mrb::OP_SSEND || in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB)
@@ -4544,7 +5487,6 @@ const std::vector<std::vector<bool>> &arrs_liveness(const mrb::Irep &irep, const
       }
     }
   }
-  return live;
 }
 
 CmpDirect cmp_direct(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, const std::set<std::size_t> &landing, std::size_t i,
@@ -4620,6 +5562,8 @@ void emit_cmp_direct(Ctx &c, const CmpDirect &d, const std::function<void(bool)>
   c.line("))");
   edge(false);
   if (test_a || test_b) c.line("))");
+  // SLOW_RARE: what follows is the way of operands that are no small integers (their copies, the runtime's call, the jump)
+  if ((test_a || test_b) && d.op != kOpEq && g_slow_rare) c.line("(unlikely)");
 }
 
 // CMP_DIRECT in a body CALL_INLINE lowers (emit_inline_call): the group that starts at qi, if one does.
@@ -4750,6 +5694,8 @@ struct VerLoop {
   std::size_t copy = 0;              // the index of the copy's header
   std::vector<std::pair<std::uint32_t, int>> guard;  // the registers tested before the loop, and for what (kTySmall, kTyFlt)
   bool region = false;  // a run of arithmetic, not a loop (ver_regions): its guard is not emitted while a Float is unboxed
+  bool kernel = false;  // VER_KERNEL: the copy is an unboxed body (emit_ver_kernel), of len instructions; slow: its slow copy
+  std::size_t len = 0, slow = 0;
 };
 struct VerLoops {
   std::vector<VerLoop> loops;
@@ -4764,6 +5710,7 @@ struct VerLoops {
   }
 };
 
+struct ClosedRes;
 // The opcodes a versioned loop may have (none runs program code).
 bool ver_op(int op) {
   switch (op) {
@@ -4808,6 +5755,363 @@ bool ver_no_complex(const Shared &sh) {
   return no_complex;
 }
 
+// VER_KERNEL (docs/notes/mrbbc-pathb.md, "An unboxed body for a loop with indexing"): a loop of ver_loops' shape that also
+// reads or writes Arrays by index (GETIDX, SETIDX), truncates a Float (to_i, truncate: FLT_CONV's sends) or uses the Integer
+// operators & | ^ % >> gets, as its fast copy, a body of its own (emit_ver_kernel) in place of the generic lowering: the
+// registers the loop names are IR variables for its whole run (a small integer untagged, a Float a double, an Array its
+// address, anything else its word), and the frame's slots are not read or written until the body is left. The guard tests,
+// once, the kinds the body starts with; an instruction whose operands are not what the body was made for (an index out of
+// range, a frozen Array, an item of another kind, an overflow, a Float out of the small range) leaves BEFORE it runs: the
+// live registers are written back (a Float boxed, or put in its unboxed local's pair) and the slow copy runs the same
+// instruction, generically. Nothing in the body calls the runtime or runs program code, so nothing else reads the frame
+// while its slots are stale. --no-ver-kernel turns it off.
+bool g_ver_kernel = true;
+int fconv_code(const Shared &sh, const mrb::Irep &irep, const mrb::Insn &in);  // (below)
+enum { kVkNo = 0, kVkPlain, kVkGet, kVkSet, kVkConv, kVkBin, kVkConst };
+enum { kVW = 0, kVS, kVF, kVA };  // a register's form in the body: its word, an untagged integer, a double, an Array
+int vk_kind(int fact) { return fact == kTySmall ? kVS : fact == kTyFlt ? kVF : fact == kTyArr ? kVA : kVW; }
+bool ver_kernel_layout(const Shared &sh) {
+  return g_ver_kernel && g_value_bytes == 8 && g_pointer_bytes == 8 && !g_rc_counts && !g_rc_heap && !g_compact &&
+         !g_shared_dispatch && flt_inline() && ary_index_plain(sh, "[]") && ary_index_plain(sh, "[]=");
+}
+// What an instruction is to the body (kVkNo: the loop gets no body). bin: the operator of a kVkBin. konst: the value of a
+// kVkConst, a constant read that --closed-consts makes a small integer's immediate (closed_const; `in` is the original
+// loop's instruction: the read is resolved at its pc).
+ClosedRes closed_const(Shared &sh, const mrb::Irep &irep, std::size_t pc, const std::string &name);
+int ver_kop(const Shared &sh, const mrb::Irep &irep, const mrb::Insn &in, int *bin = nullptr, long long *konst = nullptr) {
+  if (in.ext != 0) return kVkNo;
+  if (ver_op(in.op)) return kVkPlain;
+  if (in.op == mrb::OP_GETIDX) return kVkGet;
+  if (in.op == mrb::OP_SETIDX) return kVkSet;
+  if (in.op == mrb::OP_GETCONST) {
+    if (sh.closed.empty() || in.args.at(1) >= irep.syms.size()) return kVkNo;
+    const ClosedRes cr = closed_const(const_cast<Shared &>(sh), irep, in.pc, sym_at(irep, in.args[1], in.pc));
+    if (cr.kind != 1 || cr.imm_kind != 0 || cr.word < small_min() || cr.word > small_max()) return kVkNo;
+    if (konst != nullptr) *konst = cr.word;
+    return kVkConst;
+  }
+  if (in.op != mrb::OP_SEND && in.op != mrb::OP_SEND0) return kVkNo;
+  if (fconv_code(sh, irep, in) >= 0) return kVkConv;
+  const int op = inline_binary(sh, irep, in);
+  if (op != kOpAnd && op != kOpOr && op != kOpXor && op != kOpMod && op != kOpShr) return kVkNo;
+  if (bin != nullptr) *bin = op;
+  return kVkBin;
+}
+// A Float literal as m * 2^e with an integer m the IR's i2f takes exactly (no -0.0, infinity or NaN).
+bool vk_float_lit(double f, long long &m, int &e) {
+  if (!std::isfinite(f) || (f == 0 && std::signbit(f))) return false;
+  int x = 0;
+  const double fr = std::frexp(f, &x);
+  m = static_cast<long long>(std::ldexp(fr, 53));
+  e = x - 53;
+  if (m == 0) e = 0;
+  return std::ldexp(static_cast<double>(m), e) == f;
+}
+// Whether the body takes the instruction with the kinds f of its operands, and the kind of its result there (defs: it has
+// one that the facts take from here, VerFacts::results). expect: a GETIDX's result as planned (kTyFlt: a Float item).
+struct VkRule {
+  bool ok = false, defs = false;
+  int res = kTyNone;
+};
+VkRule vk_rule(const Shared &sh, const mrb::Irep &irep, const mrb::Insn &in, const RegFacts &f, int expect) {
+  auto K = [&](std::uint32_t r) {
+    const auto it = f.find(r);
+    return vk_kind(it == f.end() ? static_cast<int>(kTyNone) : it->second);
+  };
+  auto intish = [&](std::uint32_t r) { return K(r) == kVS || K(r) == kVW; };  // (a word is tested where it is read)
+  VkRule o;
+  const std::uint32_t a = in.args.empty() ? 0 : in.args[0];
+  switch (ver_kop(sh, irep, in)) {
+    case kVkNo: return o;
+    case kVkGet:
+      o.ok = K(a) == kVA && intish(a + 1);
+      o.defs = true;
+      o.res = expect == kTyFlt ? kTyFlt : kTyNone;
+      return o;
+    case kVkSet:
+      o.ok = K(a) == kVA && intish(a + 1);
+      o.defs = true;
+      return o;
+    case kVkConv:
+      o.ok = K(a) == kVF || K(a) == kVS;
+      o.defs = true;
+      o.res = kTySmall;
+      return o;
+    case kVkBin:
+      o.ok = intish(a) && intish(a + 1);
+      o.defs = true;
+      o.res = kTySmall;
+      return o;
+    case kVkConst:
+      o.ok = o.defs = true;
+      o.res = kTySmall;
+      return o;
+    default: break;
+  }
+  switch (in.op) {
+    case mrb::OP_ADD: case mrb::OP_SUB: case mrb::OP_MUL: case mrb::OP_DIV:
+      o.ok = K(a) != kVA && K(a + 1) != kVA;
+      o.defs = true;
+      o.res = K(a) == kVF || K(a + 1) == kVF ? kTyFlt : kTySmall;
+      return o;
+    case mrb::OP_LT: case mrb::OP_LE: case mrb::OP_GT: case mrb::OP_GE:
+      o.ok = K(a) != kVA && K(a + 1) != kVA;
+      return o;
+    case mrb::OP_EQ:
+      o.ok = K(a) != kVA && K(a + 1) != kVA && !(K(a) == kVF && K(a + 1) == kVW) && !(K(a) == kVW && K(a + 1) == kVF);
+      return o;
+    case mrb::OP_ADDI: case mrb::OP_SUBI: case mrb::OP_ADDILV: case mrb::OP_SUBILV:
+      o.ok = K(a) != kVA;
+      o.defs = true;
+      o.res = K(a) == kVF ? kTyFlt : kTySmall;
+      return o;
+    case mrb::OP_LOADL: {
+      if (in.args.at(1) >= irep.pool.size()) return o;
+      const mrb::Pool &k = irep.pool[in.args[1]];
+      long long m = 0;
+      int e = 0;
+      o.ok = k.kind == mrb::Pool::Kind::Float ? vk_float_lit(k.f, m, e)
+                                              : k.kind == mrb::Pool::Kind::Int && small_min() <= k.i && k.i <= small_max();
+      return o;
+    }
+    case mrb::OP_LOADI8: case mrb::OP_LOADINEG: case mrb::OP_LOADI16: case mrb::OP_LOADI32: {
+      long long v = 0;
+      o.ok = loadi_value(in, v);
+      return o;
+    }
+    default:
+      o.ok = true;
+      return o;
+  }
+}
+// Whether the body may leave before the instruction (its slow copy's is then a landing pc).
+bool vk_may_exit(const Shared &sh, const mrb::Irep &irep, const mrb::Insn &in) {
+  if (ver_kop(sh, irep, in) == kVkConst) return false;
+  if (ver_kop(sh, irep, in) != kVkPlain) return true;
+  return arith_op(in.op) || comparison_op(in.op) || in.op == mrb::OP_ADDI || in.op == mrb::OP_SUBI || in.op == mrb::OP_ADDILV ||
+         in.op == mrb::OP_SUBILV;
+}
+
+// Plans the unboxed body of the loop insns[h .. b] (ver_loops found its shape; copy: its instructions at their new pcs) and
+// appends the copy and its slow copy to insns. live0: the registers the loop reads before it writes them; entry: the facts
+// the loop is entered with.
+bool ver_kernel_plan(const Shared &sh, const mrb::Irep &irep, std::vector<mrb::Insn> &insns, VerLoops &out, const TypeFacts &gen,
+                     const TypeFacts &gen_raw, std::size_t h, std::size_t b, const std::vector<mrb::Insn> &copy,
+                     const std::set<std::uint32_t> &live0, const RegFacts &entry, bool no_complex, const RegFacts *pseed,
+                     std::size_t &base) {
+  auto fact = [](const RegFacts &f, std::uint32_t r) {
+    const auto it = f.find(r);
+    return it == f.end() ? static_cast<int>(kTyNone) : it->second;
+  };
+  auto target_of = [](const mrb::Insn &in) {
+    return jump_target(in, s16(in.op == mrb::OP_JMP || in.op == mrb::OP_JMPUW ? in.args.at(0) : in.args.at(1)));
+  };
+  const std::size_t hpc = insns[h].pc, last_pc = insns[b].pc, c0 = insns.size();
+  auto cidx = [&](std::size_t k) { return c0 + (k - h); };
+  constexpr std::uint32_t kSite = 1u << 30;  // the origin of a GETIDX's result: kSite + its index
+  using Origins = std::map<std::uint32_t, std::set<std::uint32_t>>;
+  // One walk of the body in order with, per register, the origins of its value (the registers the loop starts with and the
+  // GETIDX results it came from, through MOVEs and the results of + - * /): at(k, in, from) sees each instruction first.
+  auto walk = [&](const std::function<void(std::size_t, const mrb::Insn &, Origins &)> &at) {
+    Origins from;
+    for (std::uint32_t r : live0) from[r].insert(r);
+    for (std::size_t k = h; k <= b; ++k) {
+      const mrb::Insn &in = insns[k];
+      const std::uint32_t a = in.args.empty() ? 0 : in.args[0];
+      at(k, in, from);
+      const int kop = ver_kop(sh, irep, in);
+      if (in.op == mrb::OP_MOVE) {
+        const std::set<std::uint32_t> s = from[in.args.at(1)];
+        from[a] = s;
+      } else if (kop == kVkGet) {
+        from[a] = {kSite + static_cast<std::uint32_t>(k)};
+      } else if (kop == kVkPlain && (arith_op(in.op) || in.op == mrb::OP_ADDI || in.op == mrb::OP_SUBI)) {
+        std::set<std::uint32_t> got;
+        for (std::uint32_t r : ver_operands(in)) got.insert(from[r].begin(), from[r].end());
+        from[a] = got;
+      } else if (in.op == mrb::OP_ADDILV || in.op == mrb::OP_SUBILV) {
+        from.erase(in.args.at(1));  // (the local keeps its origins)
+      } else {
+        const RegUse u = reg_use(in);
+        for (unsigned r : u.def) from.erase(r);
+      }
+    }
+  };
+  // the roles: an Array (indexed), a number (an operand), and among the numbers those that are Integers by their use (an
+  // index, an operand of & | ^ % >>, a counter, or added to or compared with one)
+  std::set<std::uint32_t> arr, num, ints;
+  for (bool more = true; more;) {
+    const std::size_t before = arr.size() + num.size() + ints.size();
+    walk([&](std::size_t, const mrb::Insn &in, Origins &from) {
+      const std::uint32_t a = in.args.empty() ? 0 : in.args[0];
+      auto mark = [&](std::uint32_t r, std::set<std::uint32_t> &into) { into.insert(from[r].begin(), from[r].end()); };
+      auto all_ints = [&](std::uint32_t r) {
+        if (from[r].empty()) return false;
+        for (std::uint32_t o : from[r]) {
+          if (ints.count(o) == 0) return false;
+        }
+        return true;
+      };
+      switch (ver_kop(sh, irep, in)) {
+        case kVkGet: case kVkSet:
+          mark(a, arr);
+          mark(a + 1, num);
+          mark(a + 1, ints);
+          break;
+        case kVkConv: mark(a, num); break;
+        case kVkBin:
+          for (std::uint32_t r : {a, a + 1}) mark(r, num), mark(r, ints);
+          break;
+        default:
+          for (std::uint32_t r : ver_operands(in)) mark(r, num);
+          if (in.op == mrb::OP_ADDI || in.op == mrb::OP_SUBI || in.op == mrb::OP_ADDILV || in.op == mrb::OP_SUBILV) mark(a, ints);
+          if (in.op == mrb::OP_ADD || in.op == mrb::OP_SUB || comparison_op(in.op)) {
+            if (all_ints(a)) mark(a + 1, ints);
+            if (all_ints(a + 1)) mark(a, ints);
+          }
+          break;
+      }
+    });
+    more = arr.size() + num.size() + ints.size() != before;
+  }
+  for (std::uint32_t r : arr) {
+    if (num.count(r) != 0 || r == 0 || (r < kSite && r >= irep.nregs)) return false;
+  }
+  RegFacts cand;
+  std::set<std::uint32_t> unknown;  // no kind on entry: a small integer unless it meets Floats
+  for (std::uint32_t r : live0) {
+    if (r == 0 || r >= irep.nregs) continue;
+    const int g = fact(gen[h], r), e = fact(entry, r);
+    if (arr.count(r) != 0) {
+      cand[r] = kTyArr;
+    } else if (num.count(r) != 0 && g != kTySmall && g != kTyFlt) {
+      cand[r] = e == kTyFlt ? kTyFlt : kTySmall;
+      if (e == kTyNone && ints.count(r) == 0) unknown.insert(r);
+    }
+  }
+  std::vector<mrb::Insn> trial = insns;
+  trial.insert(trial.end(), copy.begin(), copy.end());
+  VerFacts vf = out.facts;
+  TypeFacts tf, tf_raw;
+  bool good = false;
+  for (int round = 0; round < 16 && !good; ++round) {
+    RegFacts seed = gen[h];
+    for (const auto &e : cand) seed[e.first] = e.second;
+    seed_extras(seed, gen_raw[h]);
+    vf.seeds[c0] = seed;
+    tf = type_facts(irep, trial, no_complex, &vf, pseed, nullptr, nullptr, &tf_raw);
+    bool changed = false, valid = true;
+    // the guesses: what meets a Float in an operator, or is truncated, is a Float unless its use says Integer
+    auto promote = [&](const std::set<std::uint32_t> &os) {
+      for (std::uint32_t o : os) {
+        if (ints.count(o) != 0) continue;
+        if (o >= kSite) {
+          const std::size_t ci = cidx(o - kSite);
+          const auto it = vf.results.find(ci);
+          if (it == vf.results.end() || it->second != kTyFlt) {
+            vf.results[ci] = kTyFlt;
+            changed = true;
+          }
+        } else if (unknown.count(o) != 0 && fact(cand, o) == kTySmall) {
+          cand[o] = kTyFlt;
+          changed = true;
+        }
+      }
+    };
+    walk([&](std::size_t k, const mrb::Insn &in, Origins &from) {
+      const RegFacts &f = tf[cidx(k)];
+      const std::uint32_t a = in.args.empty() ? 0 : in.args[0];
+      const int kop = ver_kop(sh, irep, in);
+      const std::vector<std::uint32_t> ops = ver_operands(in);
+      if (kop == kVkPlain && ops.size() == 2) {
+        for (int s = 0; s < 2; ++s) {
+          if (fact(f, ops[s]) == kTyFlt && fact(f, ops[1 - s]) != kTyFlt) promote(from[ops[1 - s]]);
+        }
+      }
+      if (kop == kVkConv && fact(f, a) != kTyFlt) promote(from[a]);
+    });
+    for (std::size_t k = h; k <= b; ++k) {
+      const auto ex = vf.results.find(cidx(k));
+      const VkRule r = vk_rule(sh, irep, insns[k], tf[cidx(k)], ex == vf.results.end() ? static_cast<int>(kTyNone) : ex->second);
+      if (!r.ok) {
+        valid = false;
+      } else if (r.defs && (ex == vf.results.end() || ex->second != r.res)) {
+        vf.results[cidx(k)] = r.res;
+        changed = true;
+      }
+    }
+    if (changed) continue;
+    // (once the results and the guesses rest: before that a counter's + gives an Integer, not a small one)
+    // a guarded kind must survive the back edge (an Array's always does: a register that is one is not written)
+    for (auto it = cand.begin(); it != cand.end();) {
+      if (fact(tf[c0], it->first) == it->second) {
+        ++it;
+        continue;
+      }
+      if (it->second == kTyArr) return false;
+      it = cand.erase(it);
+      changed = true;
+    }
+    if (changed) continue;
+    if (!valid) return false;
+    good = true;
+  }
+  if (!good) return false;
+  // the slow copy, where the body's exits go: its back edge (or a `next`) goes to the original header
+  const std::size_t delta2 = copy.back().pc + copy.back().len + 1 - hpc;
+  std::vector<mrb::Insn> slow;
+  for (std::size_t k = h; k <= b; ++k) {
+    mrb::Insn d = insns[k];
+    if (d.op == mrb::OP_JMPUW) d.op = mrb::OP_JMP;
+    d.pc += delta2;
+    if (is_jump_op(d.op)) {
+      const std::size_t t = target_of(insns[k]);
+      if (t <= hpc || t > last_pc) {
+        const long long off = static_cast<long long>(t) - static_cast<long long>(d.pc + d.len);
+        if (off < -32768 || off > 32767) return false;
+        d.args.at(d.op == mrb::OP_JMP ? 0 : 1) = static_cast<std::uint16_t>(static_cast<std::int16_t>(off));
+      }
+    }
+    slow.push_back(d);
+  }
+  const std::size_t s0 = c0 + copy.size();
+  // An exit lands before the same instruction of the slow copy with the live registers written back, as an execution of the
+  // bytecode has them there: what the original loop's facts say of them holds. (A register that is dead there keeps an older
+  // value: nothing is said of it.)
+  std::vector<std::vector<bool>> lv;
+  reg_liveness(irep, insns, lv, true);
+  for (std::size_t k = h; k <= b; ++k) {
+    if (!vk_may_exit(sh, irep, insns[k])) continue;
+    auto alive = [&](std::uint32_t r) { return k < lv.size() && r < lv[k].size() && lv[k][r]; };
+    RegFacts at;
+    for (const auto &e : gen[k]) {
+      if (alive(e.first)) at[e.first] = e.second;
+    }
+    for (const auto &e : gen_raw[k]) {
+      if (alive(e.first) && at.count(e.first) == 0 && e.second != kTyBot && e.second != kTyNone &&
+          (ty_has_nil(e.second) || arrs_class(e.second) >= 0))
+        at[e.first] = e.second;
+    }
+    vf.seeds[s0 + (k - h)] = at;
+    out.exit_pcs.insert(slow[k - h].pc);
+  }
+  // the guard: the planned kinds, and no unboxed Float local among the other registers the body starts with (kTyNone)
+  std::vector<std::pair<std::uint32_t, int>> guard(cand.begin(), cand.end());
+  for (std::uint32_t r : live0) {
+    if (r != 0 && r < irep.nregs && cand.count(r) == 0 && fact(tf[c0], r) != kTyFlt) guard.emplace_back(r, kTyNone);
+  }
+  out.facts = vf;
+  VerLoop l{h, c0, guard};
+  l.kernel = true;
+  l.len = copy.size();
+  l.slow = s0;
+  out.loops.push_back(l);
+  insns = std::move(trial);
+  insns.insert(insns.end(), slow.begin(), slow.end());
+  base = slow.back().pc + slow.back().len + 1;
+  return true;
+}
+
 // Plans the versioned loops of a function and appends their copies to insns (see above).
 VerLoops ver_loops(const Shared &sh, const mrb::Irep &irep, std::vector<mrb::Insn> &insns) {
   VerLoops out;
@@ -4815,15 +6119,16 @@ VerLoops ver_loops(const Shared &sh, const mrb::Irep &irep, std::vector<mrb::Ins
   if (!ends_op(insns.back().op)) return out;
   const bool no_complex = ver_no_complex(sh);
   const std::size_t n0 = insns.size();
+  const bool kernel_layout = ver_kernel_layout(sh);
   std::map<std::size_t, std::size_t> index;
   for (std::size_t i = 0; i < n0; ++i) index[insns[i].pc] = i;
   // a specialized entry's parameters' facts (spec_call) hold here too
-  const std::map<std::uint32_t, int> *pseed = sh.spec.seed_irep == &irep ? &sh.spec.seed : nullptr;
+  const RegFacts *pseed = sh.spec.seed_irep == &irep ? &sh.spec.seed : nullptr;
   // (made for the first loop that can be versioned: a table of a map per instruction, gigabytes for the largest top-level
   // bodies of a whole program, most of which have no such loop. insns is the body's own until then)
   TypeFacts gen, gen_raw;
   bool have_gen = false;
-  auto fact = [](const std::map<std::uint32_t, int> &f, std::uint32_t r) {
+  auto fact = [](const RegFacts &f, std::uint32_t r) {
     const auto it = f.find(r);
     return it == f.end() ? static_cast<int>(kTyNone) : it->second;
   };
@@ -4838,7 +6143,11 @@ VerLoops ver_loops(const Shared &sh, const mrb::Irep &irep, std::vector<mrb::Ins
     const auto hit = index.find(hpc);
     if (hpc >= bk.pc || hit == index.end()) continue;
     const std::size_t h = hit->second;
-    if (h == 0 || b - h + 1 > 48) continue;
+    // MRBBC_VER_WHY: on stderr, each loop that gets no copy with the first instruction that rules it out (its opcode's
+    // number, and the name of a send)
+    static const bool why = std::getenv("MRBBC_VER_WHY") != nullptr;
+    if (why && h != 0 && b - h + 1 > 96) std::fprintf(stderr, "ver_why: body of %zu bytes: loop pc %zu..%zu: %zu instructions\n", irep.iseq.size(), hpc, bk.pc, b - h + 1);
+    if (h == 0 || b - h + 1 > 96) continue;
     // the loop's last back edge (a `next` jumps to the header too)
     bool last = true;
     for (std::size_t k = b + 1; k < n0; ++k) {
@@ -4848,14 +6157,22 @@ VerLoops ver_loops(const Shared &sh, const mrb::Irep &irep, std::vector<mrb::Ins
     const mrb::Insn &prev = insns[h - 1];
     if (is_jump_op(prev.op) || ends_op(prev.op) || prev.op == mrb::OP_ENTER || ext_prefix(prev) || prev.op == mrb::OP_ERR) continue;
     const std::size_t last_pc = bk.pc;
-    bool ok = true;
+    bool ok = true, kern = false;  // (kern: VER_KERNEL's instructions among them, an unboxed body or nothing)
     for (std::size_t k = h; ok && k <= b; ++k) {
       const mrb::Insn &in = insns[k];
-      if (!ver_op(in.op) || in.ext != 0) ok = false;
+      if (in.ext != 0) ok = false;
+      else if (!ver_op(in.op) && kernel_layout && ver_kop(sh, irep, in) != kVkNo) kern = true;
+      else if (!ver_op(in.op)) ok = false;
       // innermost: no other loop inside
       if (ok && is_jump_op(in.op) && target_of(in) > hpc && target_of(in) <= in.pc) ok = false;
+      if (why && !ok) {
+        const bool send = (in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0 || in.op == mrb::OP_SSEND || in.op == mrb::OP_SSEND0 ||
+                           in.op == mrb::OP_SENDB) && in.args.size() > 1 && in.args[1] < irep.syms.size();
+        std::fprintf(stderr, "ver_why: body of %zu bytes: loop pc %zu..%zu (%zu instructions): pc %zu op %d %s\n", irep.iseq.size(), hpc, bk.pc, b - h + 1, in.pc,
+                     static_cast<int>(in.op), send ? irep.syms[in.args[1]].c_str() : is_jump_op(in.op) ? "(an inner loop)" : "");
+      }
     }
-    if (!ok) continue;
+    if (!ok || (!kern && b - h + 1 > 48)) continue;
     // the copy, its jumps out of the loop retargeted to the original code
     const std::size_t delta = base - hpc;
     std::vector<mrb::Insn> copy;
@@ -4913,8 +6230,8 @@ VerLoops ver_loops(const Shared &sh, const mrb::Irep &irep, std::vector<mrb::Ins
     // the operator tests the facts at the copy take out (an operand proved a small integer or a Float there, not in the
     // original), with `cand` guarded (register -> kTySmall or kTyFlt)
     TypeFacts tf, tf_raw;
-    auto gain_of = [&](const std::map<std::uint32_t, int> &cand) {
-      std::map<std::uint32_t, int> seed = gen[h];
+    auto gain_of = [&](const RegFacts &cand) {
+      RegFacts seed = gen[h];
       for (const auto &e : cand) seed[e.first] = e.second;
       seed_extras(seed, gen_raw[h]);
       vf.seeds[c0] = seed;
@@ -4930,7 +6247,7 @@ VerLoops ver_loops(const Shared &sh, const mrb::Irep &irep, std::vector<mrb::Ins
     };
     // what the loop is entered with, a guess for the guard's kinds (the guard tests them, so a wrong guess costs only the
     // copy): the facts before the instruction ahead of the header, with what it writes
-    std::map<std::uint32_t, int> entry = gen[h - 1];
+    RegFacts entry = gen[h - 1];
     {
       long long v = 0;
       const std::uint32_t a = prev.args.empty() ? 0 : prev.args[0];
@@ -4947,7 +6264,11 @@ VerLoops ver_loops(const Shared &sh, const mrb::Irep &irep, std::vector<mrb::Ins
         entry.erase(a);
       }
     }
-    std::map<std::uint32_t, int> cand;
+    if (kern) {  // (VER_KERNEL: an unboxed body, or the loop as it is)
+      ver_kernel_plan(sh, irep, insns, out, gen, gen_raw, h, b, copy, live[0], entry, no_complex, pseed, base);
+      continue;
+    }
+    RegFacts cand;
     std::set<std::uint32_t> unknown;  // no kind on entry: a small integer unless it meets Floats (below)
     for (std::uint32_t r : live[0]) {
       const int g = fact(gen[h], r), e = fact(entry, r);
@@ -4982,7 +6303,7 @@ VerLoops ver_loops(const Shared &sh, const mrb::Irep &irep, std::vector<mrb::Ins
         for (unsigned r : u.def) from[r] = (ops.empty() && in.op != mrb::OP_MOVE) ? std::set<std::uint32_t>() : got;
       }
     }
-    auto stable = [&](const std::map<std::uint32_t, int> &m) {
+    auto stable = [&](const RegFacts &m) {
       for (const auto &e : m) {
         if (fact(tf[c0], e.first) != e.second) return false;
       }
@@ -5005,7 +6326,7 @@ VerLoops ver_loops(const Shared &sh, const mrb::Irep &irep, std::vector<mrb::Ins
     // each guarded register must take out a test
     int gain = gain_of(cand);
     for (auto it = cand.begin(); it != cand.end();) {
-      std::map<std::uint32_t, int> less = cand;
+      RegFacts less = cand;
       less.erase(it->first);
       const int g = less.empty() ? 0 : gain_of(less);
       if (!less.empty() && stable(less) && g >= gain) {
@@ -5048,7 +6369,7 @@ VerLoops ver_loops(const Shared &sh, const mrb::Irep &irep, std::vector<mrb::Ins
         out.exit_pcs.insert(slow[k + 1 - h].pc);
         // what holds there: the fast copy's facts before the operator, and an Integer in its result (the runtime's
         // result of two Integers)
-        std::map<std::uint32_t, int> at = tf[cidx(k)];
+        RegFacts at = tf[cidx(k)];
         seed_extras(at, tf_raw[cidx(k)]);
         at[insns[k].args.at(0)] = kTyInt;
         if (insns[k].op == mrb::OP_ADDILV || insns[k].op == mrb::OP_SUBILV) at.erase(insns[k].args.at(1));
@@ -5075,6 +6396,18 @@ void emit_ver_guard(Ctx &c, const VerLoop &l, std::size_t copy_pc, const std::ma
   for (const auto &g : l.guard) {
     const auto f = flags.find(g.first);
     const std::string addr = c.reg(g.first);
+    if (g.second == kTyNone || g.second == kTyArr) {  // (VER_KERNEL: no unboxed Float; an Array)
+      if (f != flags.end()) c.line("(if " + f->second + " (then (set " + ok + " (const bool 0))))");
+      if (g.second == kTyNone) continue;
+      const std::string is = c.fresh();
+      c.line("(let " + is + " bool (const bool 0))");
+      int opened = 0;
+      open_if_ary(c, addr, opened);
+      c.line("(set " + is + " (const bool 1))");
+      close_ifs(c, opened);
+      c.line("(if " + is + " (then) (else (set " + ok + " (const bool 0))))");
+      continue;
+    }
     if (g.second == kTySmall) {
       if (f != flags.end()) c.line("(if " + f->second + " (then (set " + ok + " (const bool 0))))");
       c.line("(if " + word_is_int(c, load_word(c, addr)) + " (then) (else (set " + ok + " (const bool 0))))");
@@ -5088,6 +6421,762 @@ void emit_ver_guard(Ctx &c, const VerLoop &l, std::size_t copy_pc, const std::ma
     if (f != flags.end()) c.line("))");
   }
   c.line("(if " + ok + " (then (goto " + lbl(copy_pc) + ")))");
+}
+
+// VER_KERNEL: whether the facts the lowering has (tyf) still give the body ver_kernel_plan planned: every instruction is
+// taken with its operands' kinds, and gives the kind the facts were told (VerFacts::results). Otherwise the guard is not
+// emitted and the loop runs as it was.
+bool ver_kernel_valid(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, const VerLoop &l,
+                      const VerLoops &ver, const TypeFacts &tyf) {
+  if (!l.kernel || l.copy + l.len > insns.size() || l.slow + l.len > insns.size() || tyf.size() < insns.size()) return false;
+  for (const auto &g : l.guard) {
+    const auto it = tyf[l.copy].find(g.first);
+    if (g.second != kTyNone && (it == tyf[l.copy].end() || it->second != g.second)) return false;
+  }
+  for (std::size_t i = l.copy; i < l.copy + l.len; ++i) {
+    const auto ex = ver.facts.results.find(i);
+    const VkRule r = vk_rule(sh, irep, insns[l.head + (i - l.copy)], tyf[i],
+                             ex == ver.facts.results.end() ? static_cast<int>(kTyNone) : ex->second);
+    if (!r.ok || (r.defs && (ex == ver.facts.results.end() || ex->second != r.res))) return false;
+    if (!r.defs && ex != ver.facts.results.end()) return false;
+  }
+  return true;
+}
+
+// VER_HOIST (docs/notes/mrbbc-pathb.md, "Tests a loop's unboxed body makes once"): what emit_ver_kernel may know of the
+// Integers of an unboxed body without testing them at each use. A value is `m * ctr + s * inv + [lo, hi]`: ctr is the loop's
+// counter (a loop that starts `ctr <= lim` or `ctr < lim` and ends `ctr += step`, nothing else writing either), inv a
+// register the body does not write, and the rest a range of constants (a literal, the result of `& mask`, of `% literal`).
+// A value with no counter and no register in it holds wherever the body runs; the others hold in the body's second copy,
+// which is entered when the tests of vk_hoist's users pass once, before the loop (emit_ver_kernel). Nothing in a body
+// changes an Array's length, its items' address or its frozen bit (it calls nothing but the box of a Float, after which
+// the second copy is left), so a test of an index against a length that held at the entry holds for the run.
+// --no-ver-hoist turns it off.
+bool g_ver_hoist = true;
+struct VkSym {
+  bool known = false;
+  long long m = 0;       // the counter's factor (0 <= m <= kVkMMax)
+  int s = 0;             // the invariant register's sign (0: none)
+  unsigned inv = 0;
+  long long lo = 0, hi = 0;  // (within +-kVkCMax)
+  bool pure() const { return known && m == 0 && s == 0; }
+};
+constexpr long long kVkMMax = 1LL << 20, kVkCMax = 1LL << 40, kVkBase = 1LL << 31;
+struct VkAt {
+  VkSym a, b, res;       // the operands (registers a and a + 1) before the instruction, and its Integer result
+  unsigned arr = ~0u;    // a GETIDX's or a SETIDX's Array: the register the body does not write that it was copied from
+};
+struct VkHoist {
+  bool counter = false;  // the loop has the counter's shape
+  bool strict = false;   // `ctr < lim`
+  unsigned ctr = 0, lim = 0;
+  std::map<std::size_t, VkAt> at;
+};
+VkSym vk_sym_range(long long lo, long long hi) {
+  VkSym o;
+  if (lo > hi || lo < -kVkCMax || hi > kVkCMax) return o;
+  o.known = true;
+  o.lo = lo;
+  o.hi = hi;
+  return o;
+}
+// p + sign * q
+VkSym vk_sym_add(const VkSym &p, const VkSym &q, int sign) {
+  VkSym o;
+  if (!p.known || !q.known) return o;
+  o.m = p.m + sign * q.m;
+  o.lo = p.lo + (sign > 0 ? q.lo : -q.hi);
+  o.hi = p.hi + (sign > 0 ? q.hi : -q.lo);
+  const int qs = sign * q.s;
+  if (p.s != 0 && qs != 0) {
+    if (p.inv != q.inv || p.s == qs) return o;  // (two registers, or one twice)
+  } else if (p.s != 0) {
+    o.s = p.s, o.inv = p.inv;
+  } else if (qs != 0) {
+    o.s = qs, o.inv = q.inv;
+  }
+  o.known = o.m >= 0 && o.m <= kVkMMax && o.lo >= -kVkCMax && o.hi <= kVkCMax;
+  return o;
+}
+VkSym vk_sym_mul(const VkSym &p, const VkSym &q) {
+  VkSym o;
+  if (!p.known || !q.known) return o;
+  if (p.pure() && q.pure()) {
+    if (p.lo < -kVkMMax || p.hi > kVkMMax || q.lo < -kVkMMax || q.hi > kVkMMax) return o;
+    const long long c[4] = {p.lo * q.lo, p.lo * q.hi, p.hi * q.lo, p.hi * q.hi};
+    return vk_sym_range(*std::min_element(c, c + 4), *std::max_element(c, c + 4));
+  }
+  const VkSym &k = p.pure() ? p : q, &x = p.pure() ? q : p;
+  if (!k.pure() || k.lo != k.hi || k.lo < 0 || k.lo > kVkMMax || (x.s != 0 && k.lo != 1)) return o;
+  o = x;
+  o.m = x.m * k.lo;
+  o.lo = x.lo * k.lo;
+  o.hi = x.hi * k.lo;
+  if (k.lo == 0) o.s = 0;
+  o.known = o.m <= kVkMMax && o.lo >= -kVkCMax && o.hi <= kVkCMax;
+  return o;
+}
+VkHoist vk_hoist_plan(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, const VerLoop &l,
+                      const TypeFacts &tyf, const std::set<std::size_t> &targets) {
+  VkHoist h;
+  if (!g_ver_hoist) return h;
+  const std::size_t c0 = l.copy, n = l.len, last = c0 + n - 1;
+  auto K = [&](std::size_t idx, unsigned r) {
+    const auto it = tyf[idx].find(r);
+    return vk_kind(it == tyf[idx].end() ? static_cast<int>(kTyNone) : it->second);
+  };
+  auto target_of = [&](const mrb::Insn &in) { return jump_target(in, s16(in.op == mrb::OP_JMP ? in.args.at(0) : in.args.at(1))); };
+  std::map<unsigned, int> defs;  // the registers the body writes, and how many instructions do
+  for (std::size_t i = c0; i <= last; ++i) {
+    for (unsigned r : reg_use(insns[i]).def) ++defs[r];
+    if (ver_kop(sh, irep, insns[l.head + (i - c0)]) == kVkSet) ++defs[insns[i].args.at(0)];  // (the assignment's value)
+  }
+  auto fixed = [&](unsigned r) { return defs.count(r) == 0; };
+  // the counter's shape: MOVE t ctr; MOVE t+1 lim; LE|LT t; JMPNOT t (out) ... ADDI|ADDILV ctr step; JMP (the header)
+  if (n >= 7) {
+    const mrb::Insn &m0 = insns[c0], &m1 = insns[c0 + 1], &cmp = insns[c0 + 2], &br = insns[c0 + 3], &inc = insns[last - 1], &back = insns[last];
+    bool ok = m0.op == mrb::OP_MOVE && m1.op == mrb::OP_MOVE && (cmp.op == mrb::OP_LE || cmp.op == mrb::OP_LT) &&
+              br.op == mrb::OP_JMPNOT && back.op == mrb::OP_JMP && (inc.op == mrb::OP_ADDI || inc.op == mrb::OP_ADDILV);
+    if (ok) {
+      const unsigned t = m0.args.at(0), ctr = m0.args.at(1), lim = m1.args.at(1);
+      const long long step = inc.op == mrb::OP_ADDI ? inc.args.at(1) : inc.args.at(2);
+      ok = m1.args.at(0) == t + 1 && cmp.args.at(0) == t && br.args.at(0) == t && inc.args.at(0) == ctr && ctr != lim && step >= 1 &&
+           target_of(back) == insns[c0].pc && fixed(lim) && defs.count(ctr) != 0 && defs[ctr] == 1 && K(c0, ctr) == kVS &&
+           K(c0, lim) == kVS && K(c0 + 2, t) == kVS && K(c0 + 2, t + 1) == kVS && K(last - 1, ctr) == kVS;
+      const std::size_t out = target_of(br);
+      ok = ok && (out < insns[c0].pc || out > insns[last].pc);
+      // the header runs once an iteration, first: no jump goes into it, and only the last instruction goes to its start
+      for (std::size_t i = c0; ok && i < last; ++i) {
+        if (!is_jump_op(insns[i].op)) continue;
+        const std::size_t to = target_of(insns[i]);
+        if (to >= insns[c0].pc && to <= insns[c0 + 3].pc) ok = false;
+      }
+      if (ok) h.counter = true, h.ctr = ctr, h.lim = lim, h.strict = cmp.op == mrb::OP_LT;
+    }
+  }
+  std::map<unsigned, VkSym> T;      // the registers the body writes whose value it knows
+  std::map<unsigned, unsigned> A;   // those that are a copy of an Array register it does not write
+  for (std::size_t idx = c0; idx <= last; ++idx) {
+    const mrb::Insn &in = insns[idx];
+    const auto &x = in.args;
+    const unsigned a = x.empty() ? 0 : x[0];
+    if (idx == c0 || targets.count(idx) != 0) T.clear(), A.clear();
+    auto sym = [&](unsigned r) {
+      VkSym o;
+      if (K(idx, r) != kVS) return o;
+      if (h.counter && r == h.ctr) {
+        // (between the header's test and the step: ctr <= lim there)
+        if (idx <= c0 + 3 || idx >= last) return o;
+        o.known = true;
+        o.m = 1;
+        return o;
+      }
+      if (fixed(r)) {
+        o.known = K(c0, r) == kVS;  // (a register's range is tested with the counter's, before the loop)
+        o.s = 1;
+        o.inv = r;
+        return o;
+      }
+      const auto it = T.find(r);
+      return it == T.end() ? o : it->second;
+    };
+    auto arr = [&](unsigned r) {
+      if (K(idx, r) != kVA) return ~0u;
+      if (fixed(r)) return K(c0, r) == kVA ? r : ~0u;
+      const auto it = A.find(r);
+      return it == A.end() ? ~0u : it->second;
+    };
+    VkAt e;
+    int bin = 0;
+    long long konst = 0, imm = 0;
+    unsigned copy_arr = ~0u;
+    const int kop = ver_kop(sh, irep, insns[l.head + (idx - c0)], &bin, &konst);
+    if (kop == kVkGet || kop == kVkSet) {
+      e.arr = arr(a);
+      e.b = sym(a + 1);
+    } else if (kop == kVkBin) {
+      e.a = sym(a), e.b = sym(a + 1);
+      const VkSym &p = e.a, &q = e.b;
+      const bool pn = p.pure() && p.lo >= 0, qn = q.pure() && q.lo >= 0;
+      if (bin == kOpAnd && (pn || qn)) {
+        e.res = vk_sym_range(0, pn && qn ? std::min(p.hi, q.hi) : pn ? p.hi : q.hi);
+      } else if ((bin == kOpOr || bin == kOpXor) && pn && qn) {
+        long long top = 1;
+        while (top <= std::max(p.hi, q.hi)) top <<= 1;
+        e.res = vk_sym_range(0, top - 1);
+      } else if (bin == kOpShr && pn) {
+        e.res = vk_sym_range(0, p.hi);
+      } else if (bin == kOpMod && q.pure() && q.lo >= 1) {
+        e.res = vk_sym_range(0, q.hi - 1);
+      }
+    } else if (kop == kVkConst) {
+      e.res = vk_sym_range(konst, konst);
+    } else if (kop == kVkConv) {
+      if (K(idx, a) == kVS) e.res = sym(a);
+    } else if (in.op == mrb::OP_MOVE) {
+      e.res = sym(x.at(1));
+      copy_arr = arr(x[1]);
+    } else if (loadi_value(in, imm)) {
+      e.res = vk_sym_range(imm, imm);
+    } else if (in.op == mrb::OP_LOADL) {
+      if (x.at(1) < irep.pool.size() && irep.pool[x[1]].kind == mrb::Pool::Kind::Int) e.res = vk_sym_range(irep.pool[x[1]].i, irep.pool[x[1]].i);
+    } else if (in.op == mrb::OP_ADD || in.op == mrb::OP_SUB) {
+      e.a = sym(a), e.b = sym(a + 1);
+      e.res = vk_sym_add(e.a, e.b, in.op == mrb::OP_ADD ? 1 : -1);
+    } else if (in.op == mrb::OP_MUL) {
+      e.a = sym(a), e.b = sym(a + 1);
+      e.res = vk_sym_mul(e.a, e.b);
+    } else if (in.op == mrb::OP_ADDI || in.op == mrb::OP_SUBI || in.op == mrb::OP_ADDILV || in.op == mrb::OP_SUBILV) {
+      const long long iv = in.op == mrb::OP_ADDI || in.op == mrb::OP_SUBI ? x.at(1) : x.at(2);
+      const bool add = in.op == mrb::OP_ADDI || in.op == mrb::OP_ADDILV;
+      e.a = sym(a);
+      if (h.counter && a == h.ctr && idx == last - 1) e.a.known = true, e.a.m = 1;  // (the step itself)
+      e.res = vk_sym_add(e.a, vk_sym_range(iv, iv), add ? 1 : -1);
+    }
+    for (unsigned r : reg_use(in).def) T.erase(r), A.erase(r);
+    if (kop == kVkSet) T.erase(a), A.erase(a);
+    if (e.res.known && !fixed(a) && !(h.counter && a == h.ctr)) T[a] = e.res;
+    if (copy_arr != ~0u && !fixed(a)) A[a] = copy_arr;
+    h.at[idx] = e;
+  }
+  return h;
+}
+
+// VER_KERNEL: the unboxed body of a loop (see ver_kernel_plan), at the copy's header, which only the guard jumps to.
+void emit_ver_kernel(Ctx &c, const Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, const VerLoop &l,
+                     const VerLoops &ver, const TypeFacts &tyf, const std::map<std::uint32_t, Unboxed> &flt_local) {
+  const std::size_t c0 = l.copy, n = l.len;
+  std::vector<std::vector<bool>> live;
+  reg_liveness(irep, insns, live, true);
+  const PcIndex index(insns);
+  auto K = [&](std::size_t idx, unsigned r) {
+    const auto it = tyf[idx].find(r);
+    return vk_kind(it == tyf[idx].end() ? static_cast<int>(kTyNone) : it->second);
+  };
+  auto alive = [&](std::size_t idx, unsigned r) { return idx < live.size() && r < live[idx].size() && live[idx][r]; };
+  int variant = 0;  // VER_HOIST: 1 while the body's second copy is emitted
+  auto klblv = [&](std::size_t idx, int var) { return "\"vk" + std::to_string(insns[idx].pc) + (var != 0 ? "h" : "") + "\""; };
+  auto klbl = [&](std::size_t idx) { return klblv(idx, variant); };
+  auto xlbl = [&](std::size_t idx) { return "\"vx" + std::to_string(insns[idx].pc) + "\""; };
+  auto L = [&](long long v) { return "(const long " + num(v) + ")"; };
+  auto let = [&](const std::string &ty, const std::string &expr) {
+    const std::string t = c.fresh();
+    c.line("(let " + t + " " + ty + " " + expr + ")");
+    return t;
+  };
+  // the registers the loop names, each with its variables
+  struct V {
+    std::string i, d, w, p;
+  };
+  std::map<unsigned, V> v;
+  std::set<std::size_t> targets;  // the instructions of the body a jump goes to
+  for (std::size_t i = c0; i < c0 + n; ++i) {
+    const mrb::Insn &in = insns[i];
+    RegUse u = reg_use(in);
+    if (u.all) throw std::runtime_error("internal: an instruction of an unboxed loop body reads the whole frame");
+    for (unsigned r : u.use) v[r];
+    for (unsigned r : u.def) v[r];
+    if (is_jump_op(in.op)) {
+      const std::size_t t = index.find(jump_target(in, s16(in.op == mrb::OP_JMP ? in.args.at(0) : in.args.at(1))));
+      if (t == PcIndex::npos) throw std::runtime_error("internal: a jump of an unboxed loop body to no instruction");
+      targets.insert(t);
+    }
+  }
+  for (auto &e : v) {
+    const unsigned r = e.first;
+    V &x = e.second;
+    const std::string pp = let("(ptr long)", "(offset " + c.reg(r) + " 0)");
+    x.w = let("long", "(load long " + pp + ")");
+    x.i = let("long", "(cshr long " + x.w + " " + L(1) + ")");
+    x.d = let("double", "(i2f double " + L(0) + ")");
+    x.p = let("(ptr unsigned_char)", "(i2p (ptr unsigned_char) " + x.w + ")");
+    if (K(c0, r) != kVF || !alive(c0, r)) continue;
+    // a Float the body starts with: its unboxed local's pair when the flag is set, else the box in the slot
+    const auto fl = flt_local.find(r);
+    if (fl != flt_local.end()) c.line("(if " + fl->second.flag + " (then (set " + x.d + " " + fl->second.d + ")) (else");
+    if (g_flonum) {
+      c.line(known_flt_text(c, x.w, x.d));
+    } else {
+      const std::string q = let("(ptr double)", "(offset " + x.p + " 0)"), dd = let("double", "(load double " + q + ")");
+      c.line("(set " + x.d + " " + dd + ")");
+    }
+    if (fl != flt_local.end()) c.line("))");
+  }
+  // the Float literals, made once: m * 2^e by exact steps
+  std::map<std::uint32_t, std::string> lits;
+  for (std::size_t i = c0; i < c0 + n; ++i) {
+    const mrb::Insn &in = insns[i];
+    if (in.op != mrb::OP_LOADL || in.args.at(1) >= irep.pool.size() || lits.count(in.args[1]) != 0) continue;
+    const mrb::Pool &k = irep.pool[in.args[1]];
+    long long m = 0;
+    int e = 0;
+    if (k.kind != mrb::Pool::Kind::Float || !vk_float_lit(k.f, m, e)) continue;
+    std::string d = let("double", "(i2f double " + L(m) + ")");
+    while (e != 0) {
+      const int step = std::min(std::abs(e), 60);
+      const std::string s = let("double", "(i2f double " + L(1LL << step) + ")");
+      d = let("double", std::string(e > 0 ? "(fmul" : "(fdiv") + " double " + d + " " + s + ")");
+      e += e > 0 ? -step : step;
+    }
+    lits[in.args[1]] = d;
+  }
+  const auto tagged = [&](const std::string &i) {
+    const std::string t = let("long", "(wshl long " + i + " " + L(1) + ")");
+    return let("long", "(or long " + t + " " + L(1) + ")");
+  };
+  auto store_word = [&](unsigned r, const std::string &w) {
+    const std::string p = let("(ptr long)", "(offset " + c.reg(r) + " 0)");
+    c.line("(store long " + p + " " + w + ")");
+  };
+  // The registers alive before insns[at] written back, each in the form `kind` gives: the words first, then the Floats
+  // (a box is an allocation: every other value is in its slot by then).
+  auto write_back = [&](std::size_t at, const std::function<int(unsigned)> &kind, bool floats) {
+    for (const auto &e : v) {
+      const unsigned r = e.first;
+      if (!alive(at, r) || kind(r) == kVF) continue;
+      store_word(r, kind(r) == kVS ? tagged(e.second.i) : e.second.w);
+      if (const auto fl = flt_local.find(r); fl != flt_local.end()) c.line("(set " + fl->second.flag + " (const bool 0))");
+    }
+    for (const auto &e : v) {
+      const unsigned r = e.first;
+      if (!floats || !alive(at, r) || kind(r) != kVF) continue;
+      if (const auto fl = flt_local.find(r); fl != flt_local.end()) {
+        c.line("(set " + fl->second.d + " " + e.second.d + ") (set " + fl->second.flag + " (const bool 1))");
+      } else {
+        c.line("(eval (call void &\"mrbbc_flt_box\" " + c.reg(r) + " " + e.second.d + "))");
+      }
+    }
+  };
+  std::set<std::size_t> exits;  // the instructions the body leaves before
+  // VER_HOIST: what the body knows of its Integers (vk_hoist_plan), and the second copy's tests, made here once: each
+  // counter and register a value is made of within +-2^31 (so no value leaves the small range), each index that is such a
+  // value inside its Array for the counter's first and last value, an Array that is written not frozen.
+  const VkHoist hoist = vk_hoist_plan(sh, irep, insns, l, tyf, targets);
+  auto hat = [&](std::size_t idx) -> const VkAt & {
+    static const VkAt none;
+    const auto it = hoist.at.find(idx);
+    return it == hoist.at.end() ? none : it->second;
+  };
+  // an index: 2 when the second copy needs no test of it, 1 when it is known not to be negative
+  auto access = [&](std::size_t idx) {
+    const VkAt &e = hat(idx);
+    if (!e.b.known) return 0;
+    if (e.arr != ~0u && (!e.b.pure() || e.b.lo >= 0)) return 2;
+    return e.b.pure() && e.b.lo >= 0 ? 1 : 0;
+  };
+  auto plain_set = [&](std::size_t idx) { return K(idx, insns[idx].args.at(0) + 2) != kVF; };
+  std::map<unsigned, std::pair<std::string, std::string>> harr;  // an Array register -> its length and its items' address
+  bool two = false;
+  {
+    std::set<unsigned> base;
+    std::vector<std::size_t> acc;
+    auto needs = [&](const VkSym &y) {
+      if (!y.known || y.pure()) return;
+      two = true;
+      if (y.m != 0) base.insert(hoist.ctr), base.insert(hoist.lim);
+      if (y.s != 0) base.insert(y.inv);
+    };
+    for (std::size_t idx = c0; idx < c0 + n; ++idx) {
+      const int kop = ver_kop(sh, irep, insns[l.head + (idx - c0)]);
+      if (kop == kVkGet || kop == kVkSet) {
+        if (access(idx) != 2 || (kop == kVkSet && !plain_set(idx) && !sh.fitems)) continue;
+        two = true;
+        acc.push_back(idx);
+        needs(hat(idx).b);
+      } else if (kop == kVkPlain && (arith_op(insns[idx].op) || ver_math(insns[idx].op))) {
+        needs(hat(idx).res);  // (a sum or a product whose test the second copy leaves out)
+      }
+    }
+    if (two) {
+      const std::string pre = let("bool", "(const bool 1)");
+      auto must = [&](const std::string &ok) { c.line("(if " + ok + " (then) (else (set " + pre + " (const bool 0))))"); };
+      std::map<unsigned, std::string> bv;  // (the values as the loop is entered with them)
+      for (unsigned r : base) {
+        bv[r] = let("long", v.at(r).i);
+        const std::string t = let("long", "(wadd long " + bv[r] + " " + L(kVkBase) + ")");
+        must(let("bool", "(lt.u long " + t + " " + L(2 * kVkBase) + ")"));
+      }
+      // m * ctr + s * inv + k at the counter's value `at`
+      auto lin = [&](const VkSym &y, const std::string &at, long long k) {
+        std::string t = L(k);
+        if (y.m != 0) t = let("long", "(wadd long " + let("long", "(wmul long " + at + " " + L(y.m) + ")") + " " + t + ")");
+        if (y.s != 0) t = let("long", std::string(y.s > 0 ? "(wadd" : "(wsub") + " long " + t + " " + bv.at(y.inv) + ")");
+        return t;
+      };
+      std::string top;  // the counter's last value
+      if (base.count(hoist.lim) != 0 && hoist.counter)
+        top = hoist.strict ? let("long", "(wsub long " + bv.at(hoist.lim) + " " + L(1) + ")") : bv.at(hoist.lim);
+      std::set<std::string> seen;
+      for (std::size_t idx : acc) {
+        const VkAt &e = hat(idx);
+        if (harr.count(e.arr) == 0) {
+          const std::string p = v.at(e.arr).p, lp = let("(ptr long)", "(offset " + p + " 0)"), len = let("long", "(load long " + lp + ")"),
+                            ip = let("(ptr (ptr unsigned_char))", "(offset " + p + " " + num(2 * g_pointer_bytes) + ")"),
+                            items = let("(ptr unsigned_char)", "(load (ptr unsigned_char) " + ip + ")");
+          harr[e.arr] = {len, items};
+        }
+        const bool set = ver_kop(sh, irep, insns[l.head + (idx - c0)]) == kVkSet && plain_set(idx);
+        const std::string key = std::to_string(e.arr) + "/" + std::to_string(e.b.m) + "/" + std::to_string(e.b.s * static_cast<int>(e.b.inv + 1)) +
+                                "/" + std::to_string(e.b.lo) + "/" + std::to_string(e.b.hi);
+        if (set && seen.insert("f" + std::to_string(e.arr)).second) {
+          const std::string fp = let("(ptr unsigned_char)", "(offset " + v.at(e.arr).p + " -" + std::to_string(kFlagsBeforeObject) + ")"),
+                            f = let("unsigned_char", "(load unsigned_char " + fp + ")"),
+                            fm = let("unsigned_char", "(and unsigned_char " + f + " (const unsigned_char 2))");
+          must(let("bool", "(eq unsigned_char " + fm + " (const unsigned_char 0))"));
+        }
+        if (!seen.insert(key).second) continue;
+        const std::string &len = harr.at(e.arr).first;
+        if (e.b.pure()) {
+          must(let("bool", "(lt.s long " + L(e.b.hi) + " " + len + ")"));
+        } else {
+          const std::string first = e.b.m != 0 ? bv.at(hoist.ctr) : L(0), lastv = e.b.m != 0 ? top : L(0);
+          must(let("bool", "(le.s long " + L(0) + " " + lin(e.b, first, e.b.lo) + ")"));
+          must(let("bool", "(lt.s long " + lin(e.b, lastv, e.b.hi) + " " + len + ")"));
+        }
+      }
+      c.line("(if " + pre + " (then (goto " + klblv(c0, 1) + ")))");
+    }
+  }
+  // whether the instruction's Integer result is known to be a small one (so its tests are left out)
+  auto res_known = [&](std::size_t idx) { return variant == 1 ? hat(idx).res.known : hat(idx).res.pure(); };
+  // The address of item i of the Array p (open_if_element), without the tests the plan has made
+  auto element = [&](std::size_t idx, const std::string &p, const std::string &i, int &opened, std::string *off) {
+    const int a = access(idx);
+    if (variant == 1 && a == 2 && harr.count(hat(idx).arr) != 0) {
+      const std::string o = let("long", "(wmul long " + i + " " + L(8) + ")"),
+                        e = let("(ptr unsigned_char)", "(offset " + harr.at(hat(idx).arr).second + " " + o + ")");
+      if (off != nullptr) *off = o;
+      return e;
+    }
+    return open_if_element(c, p, i, a >= 1 && hat(idx).b.pure(), opened, off);
+  };
+  std::size_t cmp_at = SIZE_MAX;  // a comparison's answer for the jump right after it
+  unsigned cmp_reg = 0;
+  std::string cmp_bool;
+  for (variant = 0; variant < (two ? 2 : 1); ++variant) {
+  c.line("(label " + klbl(c0) + ")");
+  cmp_at = SIZE_MAX;
+  for (std::size_t idx = c0; idx < c0 + n; ++idx) {
+    const mrb::Insn &in = insns[idx];
+    const auto &x = in.args;
+    const unsigned a = x.empty() ? 0 : x[0];
+    if (idx != c0) c.line("(label " + klbl(idx) + ")");
+    const std::string out = "(goto " + xlbl(idx) + ")";
+    auto leave = [&]() {
+      exits.insert(idx);
+      return out;
+    };
+    // an operand as an untagged integer: a word is tested, and the body left when it is no small integer
+    auto as_int = [&](unsigned r) {
+      const int k = K(idx, r);
+      if (k == kVS) return v.at(r).i;
+      if (k != kVW) throw std::runtime_error("internal: an unboxed loop body reads a number of the wrong kind");
+      const std::string m = let("long", "(and long " + v.at(r).w + " " + L(1) + ")"), is = let("bool", "(ne long " + m + " " + L(0) + ")");
+      c.line("(if " + is + " (then) (else " + leave() + "))");
+      return let("long", "(cshr long " + v.at(r).w + " " + L(1) + ")");
+    };
+    auto as_dbl = [&](unsigned r) {
+      if (K(idx, r) == kVF) return v.at(r).d;
+      return let("double", "(i2f double " + as_int(r) + ")");
+    };
+    // r, an integer result, when it is a small one; else the body is left
+    auto small_or_leave = [&](const std::string &r) {
+      const std::string s = let("long", "(wshl long " + r + " " + L(1) + ")"), bk = let("long", "(cshr long " + s + " " + L(1) + ")"),
+                        ok = let("bool", "(eq long " + bk + " " + r + ")");
+      c.line("(if " + ok + " (then) (else " + leave() + "))");
+    };
+    std::map<unsigned, int> after;  // the forms this instruction leaves its results in
+    auto def_int = [&](unsigned r, const std::string &t) {
+      c.line("(set " + v.at(r).i + " " + t + ")");
+      after[r] = kVS;
+    };
+    auto def_dbl = [&](unsigned r, const std::string &t) {
+      c.line("(set " + v.at(r).d + " " + t + ")");
+      after[r] = kVF;
+    };
+    auto def_word = [&](unsigned r, const std::string &t) {
+      c.line("(set " + v.at(r).w + " " + t + ")");
+      after[r] = kVW;
+    };
+    auto copy_reg = [&](unsigned to, unsigned from, int k) {
+      if (k == kVS) c.line("(set " + v.at(to).i + " " + v.at(from).i + ")");
+      else if (k == kVF) c.line("(set " + v.at(to).d + " " + v.at(from).d + ")");
+      else c.line("(set " + v.at(to).w + " " + v.at(from).w + ")");
+      if (k == kVA) c.line("(set " + v.at(to).p + " " + v.at(from).p + ")");
+      after[to] = k;
+    };
+    auto after_kind = [&](unsigned r) {
+      const auto it = after.find(r);
+      return it != after.end() ? it->second : K(idx, r);
+    };
+    // The forms on the way to insns[to] of the body: a live register whose form the facts lose there (a join, a register
+    // the facts forget) is put in its word, and one they refine (a value proved not nil on this edge) is taken out of it.
+    auto convert = [&](std::size_t to) {
+      bool boxed = false;
+      for (const auto &e : v) {
+        const unsigned r = e.first;
+        const int R = after_kind(r), T = K(to, r);
+        if (!alive(to, r) || R == T) continue;
+        if (T == kVW && R == kVS) {
+          c.line("(set " + e.second.w + " " + tagged(e.second.i) + ")");
+        } else if (T == kVW && R == kVF) {
+          if (!boxed) write_back(to, after_kind, false);
+          boxed = true;
+          c.line("(eval (call void &\"mrbbc_flt_box\" " + c.reg(r) + " " + e.second.d + "))");
+          const std::string pp = let("(ptr long)", "(offset " + c.reg(r) + " 0)");
+          c.line("(set " + e.second.w + " " + let("long", "(load long " + pp + ")") + ")");
+        } else if (T == kVW && R == kVA) {
+        } else if (R == kVW && T == kVS) {
+          c.line("(set " + e.second.i + " " + let("long", "(cshr long " + e.second.w + " " + L(1) + ")") + ")");
+        } else if (R == kVW && T == kVA) {
+          c.line("(set " + e.second.p + " " + let("(ptr unsigned_char)", "(i2p (ptr unsigned_char) " + e.second.w + ")") + ")");
+        } else if (R == kVW && T == kVF) {
+          c.line(known_flt_text(c, e.second.w, e.second.d));
+        } else {
+          throw std::runtime_error("internal: an unboxed loop body's register changes its form on an edge");
+        }
+      }
+      return boxed;  // (a call: the second copy's tests hold no more, VER_HOIST)
+    };
+    // The code on the edge to insns[to]: inside the body, a live register whose form the facts lose there (a join, a
+    // register the facts forget) is put in its word; outside it, the live registers are written back.
+    auto edge = [&](std::size_t to) {
+      if (to < c0 || to >= c0 + n) {
+        write_back(to, after_kind, true);
+        c.line("(goto " + lbl(insns[to].pc) + ")");
+        return;
+      }
+      const bool boxed = convert(to);
+      c.line("(goto " + klblv(to, boxed ? 0 : variant) + ")");
+    };
+    auto target = [&]() {
+      return index.find(jump_target(in, s16(in.op == mrb::OP_JMP ? in.args.at(0) : in.args.at(1))));
+    };
+    int bin = 0;
+    long long konst = 0;
+    const int kop = ver_kop(sh, irep, insns[l.head + (idx - c0)], &bin, &konst);  // (the original's: a constant's pc)
+    const auto ex = ver.facts.results.find(idx);
+    const int expect = ex == ver.facts.results.end() ? static_cast<int>(kTyNone) : ex->second;
+    long long imm = 0;
+    bool jumped = false;
+    if (kop == kVkGet) {
+      const std::string p = v.at(a).p, i = as_int(a + 1), ok = "\"vg" + c.fresh().substr(1) + "\"";
+      int opened = 0;
+      ary_index_core(c, sh, "[]", p, opened);
+      std::string off;
+      const std::string e = element(idx, p, i, opened, &off), w = load_word(c, e);
+      const std::string isf = let("bool", "(eq long " + w + " " + L(8) + ")");
+      if (expect == kTyFlt) {
+        // a Float item: unboxed in the Array (the word 8), or a box
+        c.line("(if " + isf + " (then");
+        if (sh.fitems) {
+          const std::string dp = ary_fd_addr(c, p, off);
+          c.line("(set " + v.at(a).d + " " + let("double", "(load double " + dp + ")") + ") (goto " + ok + ")");
+        }
+        c.line(") (else");
+        const std::string x0 = let("double", "(i2f double " + L(0) + ")"), is = word_flt(c, e, w, x0);
+        c.line("(if " + is + " (then (set " + v.at(a).d + " " + x0 + ") (goto " + ok + ")))");
+        c.line("))");
+        after[a] = kVF;
+      } else {
+        c.line("(if " + isf + " (then) (else (set " + v.at(a).w + " " + w + ") (goto " + ok + ")))");
+        after[a] = kVW;
+      }
+      close_ifs(c, opened);
+      c.line(leave());
+      c.line("(label " + ok + ")");
+    } else if (kop == kVkSet) {
+      const int kv = K(idx, a + 2);
+      const std::string p = v.at(a).p, i = as_int(a + 1), ok = "\"vs" + c.fresh().substr(1) + "\"";
+      int opened = 0;
+      ary_index_core(c, sh, "[]=", p, opened);
+      const std::string fp = let("(ptr unsigned_char)", "(offset " + p + " -" + std::to_string(kFlagsBeforeObject) + ")"),
+                        f = let("unsigned_char", "(load unsigned_char " + fp + ")");
+      if (kv == kVF && sh.fitems) {
+        // (as emit_ary_set_flt: an Array with the fitems bit, not frozen, whose doubles are there already)
+        const std::string fm = let("unsigned_char", "(and unsigned_char " + f + " (const unsigned_char 18))"),
+                          fok = let("bool", "(eq unsigned_char " + fm + " (const unsigned_char 16))");
+        c.line("(if " + fok + " (then");
+        ++opened;
+        std::string off;
+        const std::string e = element(idx, p, i, opened, &off);
+        const std::string fwp = let("(ptr long)", "(offset " + p + " " + num(3 * g_pointer_bytes) + ")"),
+                          fw = let("long", "(load long " + fwp + ")"), have = let("bool", "(ne long " + fw + " " + L(0) + ")");
+        c.line("(if " + have + " (then");
+        const std::string dp = ary_fd_addr(c, p, off), ep = let("(ptr long)", "(offset " + e + " 0)");
+        c.line("(store double " + dp + " " + v.at(a + 2).d + ")");
+        c.line("(store long " + ep + " " + L(8) + ")");
+        c.line("(goto " + ok + ")))");
+      } else if (kv != kVF) {
+        const std::string fm = let("unsigned_char", "(and unsigned_char " + f + " (const unsigned_char 2))"),
+                          fok = let("bool", "(eq unsigned_char " + fm + " (const unsigned_char 0))");
+        // (VER_HOIST: the second copy tested the frozen bit before the loop)
+        if (!(variant == 1 && access(idx) == 2 && harr.count(hat(idx).arr) != 0)) {
+          c.line("(if " + fok + " (then");
+          ++opened;
+        }
+        const std::string e = element(idx, p, i, opened, nullptr), ep = let("(ptr long)", "(offset " + e + " 0)");
+        const std::string w = kv == kVS ? tagged(v.at(a + 2).i) : v.at(a + 2).w;
+        c.line("(store long " + ep + " " + w + ")");
+        c.line("(goto " + ok + ")");
+      }
+      close_ifs(c, opened);
+      c.line(leave());
+      c.line("(label " + ok + ")");
+      copy_reg(a, a + 2, kv);  // (the value of the assignment)
+    } else if (kop == kVkConv) {
+      if (K(idx, a) == kVF) {
+        // (FLT_CONV's range: well inside the small integers; a NaN fails both tests)
+        const std::string d = v.at(a).d, lo = let("double", "(i2f double " + L(-4000000000000000000LL) + ")"),
+                          hi = let("double", "(i2f double " + L(4000000000000000000LL) + ")"),
+                          b1 = let("bool", "(lt.f double " + lo + " " + d + ")"), b2 = let("bool", "(lt.f double " + d + " " + hi + ")");
+        c.line("(if " + b1 + " (then) (else " + leave() + "))");
+        c.line("(if " + b2 + " (then) (else " + leave() + "))");
+        def_int(a, let("long", "(cf2i long " + d + ")"));
+      } else {
+        def_int(a, as_int(a));
+      }
+    } else if (kop == kVkBin) {
+      const std::string p = as_int(a), q = as_int(a + 1);
+      if (bin == kOpAnd || bin == kOpOr || bin == kOpXor) {
+        def_int(a, let("long", std::string(bin == kOpAnd ? "(and" : bin == kOpOr ? "(or" : "(xor") + " long " + p + " " + q + ")"));
+      } else if (bin == kOpShr) {
+        const std::string g1 = let("bool", "(le.s long " + L(0) + " " + q + ")"), g2 = let("bool", "(lt.s long " + q + " " + L(63) + ")");
+        c.line("(if " + g1 + " (then) (else " + leave() + "))");
+        c.line("(if " + g2 + " (then) (else " + leave() + "))");
+        def_int(a, let("long", "(cshr long " + p + " " + q + ")"));
+      } else {
+        // Integer#% floors: the truncating remainder, moved when its sign is not the divisor's (0 and -1 leave)
+        const std::string g0 = let("bool", "(ne long " + q + " " + L(0) + ")"), g1 = let("bool", "(ne long " + q + " " + L(-1) + ")");
+        c.line("(if " + g0 + " (then) (else " + leave() + "))");
+        c.line("(if " + g1 + " (then) (else " + leave() + "))");
+        const std::string r = let("long", "(crem long " + p + " " + q + ")"), nz = let("bool", "(ne long " + r + " " + L(0) + ")"),
+                          sx = let("long", "(xor long " + r + " " + q + ")"), neg = let("bool", "(lt.s long " + sx + " " + L(0) + ")"),
+                          r1 = let("long", "(wadd long " + r + " " + q + ")");
+        c.line("(if " + nz + " (then (if " + neg + " (then (set " + r + " " + r1 + ")))))");
+        def_int(a, r);
+      }
+    } else if (kop == kVkConst) {
+      def_int(a, L(konst));
+    } else if (in.op == mrb::OP_MOVE) {
+      copy_reg(a, x.at(1), K(idx, x[1]));
+    } else if (loadi_value(in, imm)) {
+      def_int(a, L(imm));
+    } else if (in.op == mrb::OP_LOADL) {
+      const mrb::Pool &k = irep.pool.at(x.at(1));
+      if (k.kind == mrb::Pool::Kind::Float) def_dbl(a, lits.at(x[1]));
+      else def_int(a, L(k.i));
+    } else if (in.op == mrb::OP_LOADNIL || in.op == mrb::OP_LOADTRUE || in.op == mrb::OP_LOADFALSE) {
+      def_word(a, L(word_of_tag(in.op == mrb::OP_LOADNIL ? kTagNil : in.op == mrb::OP_LOADTRUE ? kTagTrue : kTagFalse)));
+    } else if (in.op == mrb::OP_ADD || in.op == mrb::OP_SUB || in.op == mrb::OP_MUL || in.op == mrb::OP_DIV ||
+               in.op == mrb::OP_ADDI || in.op == mrb::OP_SUBI || in.op == mrb::OP_ADDILV || in.op == mrb::OP_SUBILV) {
+      const bool immediate = in.op == mrb::OP_ADDI || in.op == mrb::OP_SUBI || in.op == mrb::OP_ADDILV || in.op == mrb::OP_SUBILV;
+      const long long iv = !immediate ? 0 : in.op == mrb::OP_ADDI || in.op == mrb::OP_SUBI ? x.at(1) : x.at(2);
+      const int op = in.op == mrb::OP_ADD || in.op == mrb::OP_ADDI || in.op == mrb::OP_ADDILV ? kOpAdd
+                     : in.op == mrb::OP_SUB || in.op == mrb::OP_SUBI || in.op == mrb::OP_SUBILV ? kOpSub
+                     : in.op == mrb::OP_MUL ? kOpMul : kOpDiv;
+      if (K(idx, a) == kVF || (!immediate && K(idx, a + 1) == kVF)) {
+        const std::string p = as_dbl(a), q = immediate ? let("double", "(i2f double " + L(iv) + ")") : as_dbl(a + 1);
+        const char *fop = op == kOpAdd ? "(fadd" : op == kOpSub ? "(fsub" : op == kOpMul ? "(fmul" : "(fdiv";
+        def_dbl(a, let("double", std::string(fop) + " double " + p + " " + q + ")"));
+      } else {
+        const std::string p = as_int(a), q = immediate ? L(iv) : as_int(a + 1);
+        if (op == kOpAdd || op == kOpSub) {
+          // (two small integers: the sum is in the word's range)
+          const std::string r = let("long", std::string(op == kOpAdd ? "(wadd" : "(wsub") + " long " + p + " " + q + ")");
+          if (!res_known(idx)) small_or_leave(r);
+          def_int(a, r);
+        } else if (op == kOpMul) {
+          // (factors within 32 bits: the product is a small integer)
+          for (const std::string &t : {p, q}) {
+            if (res_known(idx)) break;
+            const std::string s = let("long", "(wadd long " + t + " " + L(2147483648LL) + ")"),
+                              ok = let("bool", "(lt.u long " + s + " " + L(4294967296LL) + ")");
+            c.line("(if " + ok + " (then) (else " + leave() + "))");
+          }
+          def_int(a, let("long", "(wmul long " + p + " " + q + ")"));
+        } else {
+          // Integer#/ floors (0 and -1 leave)
+          const std::string g0 = let("bool", "(ne long " + q + " " + L(0) + ")"), g1 = let("bool", "(ne long " + q + " " + L(-1) + ")");
+          c.line("(if " + g0 + " (then) (else " + leave() + "))");
+          c.line("(if " + g1 + " (then) (else " + leave() + "))");
+          const std::string qq = let("long", "(cdiv long " + p + " " + q + ")"), r = let("long", "(crem long " + p + " " + q + ")"),
+                            nz = let("bool", "(ne long " + r + " " + L(0) + ")"), sx = let("long", "(xor long " + r + " " + q + ")"),
+                            neg = let("bool", "(lt.s long " + sx + " " + L(0) + ")"), q1 = let("long", "(wsub long " + qq + " " + L(1) + ")");
+          c.line("(if " + nz + " (then (if " + neg + " (then (set " + qq + " " + q1 + ")))))");
+          def_int(a, qq);
+        }
+      }
+    } else if (comparison_op(in.op)) {
+      std::string t;
+      const int ka = K(idx, a), kb = K(idx, a + 1);
+      if (in.op == mrb::OP_EQ && ka != kVF && kb != kVF) {
+        // (a word that is no small integer may answer == itself: the body is left)
+        const std::string p = ka == kVS ? tagged(v.at(a).i) : v.at(a).w, q = kb == kVS ? tagged(v.at(a + 1).i) : v.at(a + 1).w;
+        if (ka != kVS || kb != kVS) {
+          const std::string both = let("long", "(and long " + p + " " + q + ")"), m = let("long", "(and long " + both + " " + L(1) + ")"),
+                            is = let("bool", "(ne long " + m + " " + L(0) + ")");
+          c.line("(if " + is + " (then) (else " + leave() + "))");
+        }
+        t = let("bool", "(eq long " + p + " " + q + ")");
+      } else if (ka == kVF || kb == kVF) {
+        const std::string p = as_dbl(a), q = as_dbl(a + 1);
+        if (in.op == mrb::OP_EQ) {
+          const std::string le = let("bool", "(le.f double " + p + " " + q + ")"), ge = let("bool", "(le.f double " + q + " " + p + ")");
+          t = let("bool", "(const bool 0)");
+          c.line("(if " + le + " (then (if " + ge + " (then (set " + t + " (const bool 1))))))");
+        } else {
+          const bool swap = in.op == mrb::OP_GT || in.op == mrb::OP_GE, strict = in.op == mrb::OP_LT || in.op == mrb::OP_GT;
+          t = let("bool", std::string(strict ? "(lt.f" : "(le.f") + " double " + (swap ? q : p) + " " + (swap ? p : q) + ")");
+        }
+      } else {
+        const std::string p = as_int(a), q = as_int(a + 1);
+        const bool swap = in.op == mrb::OP_GT || in.op == mrb::OP_GE, strict = in.op == mrb::OP_LT || in.op == mrb::OP_GT;
+        t = let("bool", std::string(strict ? "(lt.s" : "(le.s") + " long " + (swap ? q : p) + " " + (swap ? p : q) + ")");
+      }
+      c.line("(if " + t + " (then (set " + v.at(a).w + " " + L(word_of_tag(kTagTrue)) + ")) (else (set " + v.at(a).w + " " +
+             L(word_of_tag(kTagFalse)) + ")))");
+      after[a] = kVW;
+      if (idx + 1 < c0 + n && targets.count(idx + 1) == 0) cmp_at = idx + 1, cmp_reg = a, cmp_bool = t;
+    } else if (in.op == mrb::OP_JMP) {
+      edge(target());
+      jumped = true;
+    } else if (cond_jump(in.op)) {
+      // whether the jump is taken (or, with `neg`, not taken): a number or an Array is neither nil nor false
+      std::string take;
+      bool neg = false;
+      const int k = K(idx, a);
+      if (cmp_at == idx && cmp_reg == a && in.op != mrb::OP_JMPNIL) {
+        take = cmp_bool;
+        neg = in.op == mrb::OP_JMPNOT;
+      } else if (k != kVW) {
+        take = let("bool", in.op == mrb::OP_JMPIF ? "(const bool 1)" : "(const bool 0)");
+      } else if (in.op == mrb::OP_JMPNIL) {
+        take = let("bool", "(eq long " + v.at(a).w + " " + L(word_of_tag(kTagNil)) + ")");
+      } else {
+        const std::string m = let("long", "(and long " + v.at(a).w + " " + L(-5) + ")");
+        take = let("bool", std::string(in.op == mrb::OP_JMPIF ? "(ne" : "(eq") + " long " + m + " " + L(0) + ")");
+      }
+      c.line("(if " + take + (neg ? " (then) (else" : " (then"));
+      edge(target());
+      c.line("))");
+    } else if (in.op != mrb::OP_NOP) {
+      throw std::runtime_error("internal: an unboxed loop body has an instruction it does not lower");
+    }
+    if (!jumped) {
+      if (idx + 1 >= c0 + n) throw std::runtime_error("internal: an unboxed loop body does not end in its back edge");
+      // (the fall-through: the next instruction's label follows)
+      if (convert(idx + 1) && variant == 1) c.line("(goto " + klblv(idx + 1, 0) + ")");
+    }
+  }
+  }
+  // the exits: the live registers as the instruction's facts have them, then the slow copy's same instruction
+  for (std::size_t idx : exits) {
+    c.line("(label " + xlbl(idx) + ")");
+    const std::size_t to = l.slow + (idx - c0);
+    write_back(to, [&](unsigned r) { return K(idx, r); }, true);
+    c.line("(goto " + lbl(insns[to].pc) + ")");
+  }
 }
 
 // The landing pcs of a function with versioned loops: the instructions of the slow copies the exits go to.
@@ -5148,7 +7237,8 @@ RegUse flt_reg_use(const mrb::Insn &in) {
 }
 
 // whether r is among the registers of list
-bool reg_in(const std::vector<unsigned> &list, unsigned r) { return std::find(list.begin(), list.end(), r) != list.end(); }
+template <class List>
+bool reg_in(const List &list, unsigned r) { return std::find(list.begin(), list.end(), r) != list.end(); }
 
 // Puts `text` before everything the body holds so far: the function-wide variables of values kept out of their registers
 void prepend_body(Ctx &c, const std::string &text) {
@@ -5218,8 +7308,8 @@ std::size_t str_room(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
 // `x.kind_of?(C)`, `x.instance_of?(C)` or `C === x` (a case's `when C`) with C the constant Integer or Float. x is the
 // register a MOVE copies into the call's register, and the registers that MOVEs before copied it from (a case's
 // temporary). Only a guess: whatever the program's is_a? or === do, the guard tests the value's own tag.
-std::map<std::uint32_t, int> ver_type_test(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t p) {
-  std::map<std::uint32_t, int> out;
+RegFacts ver_type_test(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t p) {
+  RegFacts out;
   if (p < 2 || insns[p - 1].op != mrb::OP_JMPNOT || insns[p - 2].op != mrb::OP_SEND) return out;
   const mrb::Insn &snd = insns[p - 2];
   const std::uint32_t a = snd.args.at(0);
@@ -5268,7 +7358,7 @@ std::map<std::uint32_t, int> ver_type_test(const mrb::Irep &irep, const std::vec
 struct VerPlan {
   const mrb::Irep &irep;
   bool no_complex = false;
-  const std::map<std::uint32_t, int> *pseed = nullptr;
+  const RegFacts *pseed = nullptr;
   TypeFacts gen, gen_raw;  // (gen_raw: as type_facts_raw has them, for seed_extras)
   std::size_t n0 = 0;      // the original instructions
   std::size_t copied = 0;  // the instructions the regions copied, at most 2 * n0 + 64
@@ -5283,10 +7373,10 @@ struct VerPlan {
 // it did not, and -1 when the region must be cut before an instruction that reads a register not proved a number (e is
 // then the last instruction to keep).
 int ver_version(VerPlan &vp, std::vector<mrb::Insn> &insns, VerLoops &out, std::size_t p, std::size_t &e, bool loop,
-                bool second, const std::map<std::uint32_t, int> &hint) {
+                bool second, const RegFacts &hint) {
   const mrb::Irep &irep = vp.irep;
   const TypeFacts &gen = vp.gen;
-  auto fact = [](const std::map<std::uint32_t, int> &f, std::uint32_t r) {
+  auto fact = [](const RegFacts &f, std::uint32_t r) {
     const auto it = f.find(r);
     return it == f.end() ? static_cast<int>(kTyNone) : it->second;
   };
@@ -5358,30 +7448,62 @@ int ver_version(VerPlan &vp, std::vector<mrb::Insn> &insns, VerLoops &out, std::
       }
     }
   }
-  std::vector<mrb::Insn> trial = insns;
-  trial.insert(trial.end(), copy.begin(), copy.end());
   VerFacts vf = out.facts;
   for (std::size_t k = p; k <= e; ++k) {
     if (ver_math(insns[k].op)) vf.exits.insert(cidx(k));
   }
+  // The trials read the facts of the copy alone, and only its seed enters it: nothing before it jumps there, and the
+  // instruction before it is a jump or an end. So each trial computes the copy's facts and no others (type_facts_raw's
+  // from), unless the facts' pass still changes what it reads (ARRAY_ELEMS before its sites are final): then, and in a
+  // body of so many registers that the pass's rules depend on its length, the trial is the whole body with the copy.
+  // Otherwise it is `part`: the copy after a NOP in the gap before it (which stands for the instruction before the copy:
+  // a first instruction would be an entry of the pass), with the copy's exits and seed at its indices (part_vf).
+  const mrb::Insn &before_copy = insns.back();
+  const bool copy_alone = !(g_arrs.on && !g_arrs.frozen) && irep.nregs <= 256 &&
+                          (before_copy.op == mrb::OP_JMP || before_copy.op == mrb::OP_JMPUW || ends_op(before_copy.op));
+  std::vector<mrb::Insn> trial, part;
+  VerFacts part_vf;
+  if (copy_alone) {
+    part.reserve(copy.size() + 1);
+    mrb::Insn gap;
+    gap.op = mrb::OP_NOP;
+    gap.name = "NOP";
+    gap.len = 1;
+    gap.pc = copy.front().pc - 1;
+    part.push_back(gap);
+    part.insert(part.end(), copy.begin(), copy.end());
+    for (std::size_t k = p; k <= e; ++k) {
+      if (ver_math(insns[k].op)) part_vf.exits.insert(1 + (k - p));
+    }
+  } else {
+    trial = insns;
+    trial.insert(trial.end(), copy.begin(), copy.end());
+  }
+  // the index of the copy of insns[k] in a trial's facts
+  auto fidx = [&](std::size_t k) { return copy_alone ? 1 + (k - p) : cidx(k); };
   TypeFacts tf, tf_raw;
-  auto gain_of = [&](const std::map<std::uint32_t, int> &cand) {
-    std::map<std::uint32_t, int> seed = gen[p];
+  auto gain_of = [&](const RegFacts &cand) {
+    RegFacts seed = gen[p];
     for (const auto &g : cand) seed[g.first] = g.second;
     if (p < vp.gen_raw.size()) seed_extras(seed, vp.gen_raw[p]);
     vf.seeds[c0] = seed;
-    tf = type_facts(irep, trial, vp.no_complex, &vf, vp.pseed, nullptr, nullptr, &tf_raw);
+    if (copy_alone) {
+      part_vf.seeds[1] = seed;
+      tf = type_facts(irep, part, vp.no_complex, &part_vf, vp.pseed, nullptr, nullptr, &tf_raw, 1);
+    } else {
+      tf = type_facts(irep, trial, vp.no_complex, &vf, vp.pseed, nullptr, nullptr, &tf_raw);
+    }
     int gain = 0;
     for (std::size_t k = p; k <= e; ++k) {
       for (std::uint32_t r : ver_operands(insns[k])) {
-        const int g = fact(gen[k], r), v = fact(tf[cidx(k)], r);
+        const int g = fact(gen[k], r), v = fact(tf[fidx(k)], r);
         if ((v == kTySmall || v == kTyFlt) && v != g) ++gain;
       }
     }
     return gain;
   };
   // what each register is when [p, e] is entered: a loop's, the facts after the instruction before its header
-  std::map<std::uint32_t, int> entry = gen[p];
+  RegFacts entry = gen[p];
   if (loop) {
     const mrb::Insn &prev = insns[p - 1];
     entry = gen[p - 1];
@@ -5402,7 +7524,7 @@ int ver_version(VerPlan &vp, std::vector<mrb::Insn> &insns, VerLoops &out, std::
   }
   // the guesses: the type test before a region, what a register is on entry, a Float met in an operator, else a small
   // integer (no evidence: `bare`)
-  std::map<std::uint32_t, int> cand;
+  RegFacts cand;
   std::set<std::uint32_t> unknown, bare, met_int;
   for (std::uint32_t r : live[0]) {
     const int g = fact(gen[p], r), en = fact(entry, r);
@@ -5433,7 +7555,7 @@ int ver_version(VerPlan &vp, std::vector<mrb::Insn> &insns, VerLoops &out, std::
       const bool mul = in.op == mrb::OP_MUL || in.op == mrb::OP_DIV;
       if (ops.size() == 2 && !mul) {
         for (int s = 0; s < 2; ++s) {
-          const int other = fact(tf[cidx(k)], ops[s]);
+          const int other = fact(tf[fidx(k)], ops[s]);
           for (std::uint32_t r : from[ops[1 - s]]) {
             if (other == kTyFlt && flt_inline()) {
               if (cand[r] != kTyFlt) changed = true;
@@ -5449,7 +7571,7 @@ int ver_version(VerPlan &vp, std::vector<mrb::Insn> &insns, VerLoops &out, std::
       std::set<std::uint32_t> got;
       for (std::uint32_t r : ops) got.insert(from[r].begin(), from[r].end());
       if (in.op == mrb::OP_MOVE) got = from[in.args.at(1)];
-      if (ops.size() == 2 && mul && (fact(tf[cidx(k)], ops[0]) == kTyFlt || fact(tf[cidx(k)], ops[1]) == kTyFlt)) got.clear();
+      if (ops.size() == 2 && mul && (fact(tf[fidx(k)], ops[0]) == kTyFlt || fact(tf[fidx(k)], ops[1]) == kTyFlt)) got.clear();
       const RegUse u = reg_use(in);
       for (unsigned r : u.def) {
         from[r] = (ops.empty() && in.op != mrb::OP_MOVE) ? std::set<std::uint32_t>() : got;
@@ -5473,7 +7595,7 @@ int ver_version(VerPlan &vp, std::vector<mrb::Insn> &insns, VerLoops &out, std::
     changed = false;
     gain_of(cand);
     for (auto it = cand.begin(); it != cand.end();) {
-      if (fact(tf[c0], it->first) != it->second) {
+      if (fact(tf[fidx(p)], it->first) != it->second) {
         it = cand.erase(it);
         changed = true;
       } else {
@@ -5482,16 +7604,16 @@ int ver_version(VerPlan &vp, std::vector<mrb::Insn> &insns, VerLoops &out, std::
     }
   }
   if (cand.empty()) return 0;
-  auto stable = [&](const std::map<std::uint32_t, int> &m) {
+  auto stable = [&](const RegFacts &m) {
     for (const auto &g : m) {
-      if (fact(tf[c0], g.first) != g.second) return false;
+      if (fact(tf[fidx(p)], g.first) != g.second) return false;
     }
     return true;
   };
   // each guarded register takes out a test (in a region two for a bare guess, which a wrong guess pays for each time)
   int gain = gain_of(cand);
   for (auto it = cand.begin(); it != cand.end();) {
-    std::map<std::uint32_t, int> less = cand;
+    RegFacts less = cand;
     less.erase(it->first);
     const int g = less.empty() ? 0 : gain_of(less);
     const int need = !loop && bare.count(it->first) != 0 ? 2 : 1;
@@ -5512,7 +7634,7 @@ int ver_version(VerPlan &vp, std::vector<mrb::Insn> &insns, VerLoops &out, std::
     const mrb::Insn &in = insns[k];
     for (std::uint32_t r : ver_reads(in)) {
       if (cond_jump(in.op) && k > p && comparison_op(insns[k - 1].op) && insns[k - 1].args.at(0) == r) continue;
-      if (ty_num(fact(tf[cidx(k)], r))) continue;
+      if (ty_num(fact(tf[fidx(k)], r))) continue;
       if (loop || k <= p + 1) return 0;
       e = k - 1;
       return -1;
@@ -5527,12 +7649,12 @@ int ver_version(VerPlan &vp, std::vector<mrb::Insn> &insns, VerLoops &out, std::
   for (std::size_t k = p; k <= e; ++k) {
     if (!ver_math(insns[k].op)) continue;
     bool both = true;
-    for (std::uint32_t r : ver_operands(insns[k])) both = both && fact(tf[cidx(k)], r) == kTySmall;
+    for (std::uint32_t r : ver_operands(insns[k])) both = both && fact(tf[fidx(k)], r) == kTySmall;
     if (both) {
       out.exit_to[cidx(k)] = slow[k + 1 - p].pc;
       out.exit_pcs.insert(slow[k + 1 - p].pc);
-      std::map<std::uint32_t, int> fs = tf[cidx(k)];
-      seed_extras(fs, tf_raw[cidx(k)]);
+      RegFacts fs = tf[fidx(k)];
+      seed_extras(fs, tf_raw[fidx(k)]);
       fs[insns[k].args.at(0)] = kTyInt;
       if (insns[k].op == mrb::OP_ADDILV || insns[k].op == mrb::OP_SUBILV) fs.erase(insns[k].args.at(1));
       vf.seeds[s0 + (k + 1 - p)] = std::move(fs);
@@ -5545,7 +7667,8 @@ int ver_version(VerPlan &vp, std::vector<mrb::Insn> &insns, VerLoops &out, std::
   VerLoop l{p, c0, std::vector<std::pair<std::uint32_t, int>>(cand.begin(), cand.end())};
   l.region = !loop;
   out.loops.push_back(l);
-  insns = std::move(trial);
+  if (copy_alone) insns.insert(insns.end(), copy.begin(), copy.end());
+  else insns = std::move(trial);
   insns.insert(insns.end(), slow.begin(), slow.end());
   vp.copied += copy.size() + slow.size();
   return 1;
@@ -5564,7 +7687,7 @@ VerLoops ver_regions(const Shared &sh, const mrb::Irep &irep, std::vector<mrb::I
   if (n0 < 3 || n0 > 4000 || !ends_op(insns[n0 - 1].op)) return out;
   vp.no_complex = ver_no_complex(sh);
   vp.pseed = sh.spec.seed_irep == &irep ? &sh.spec.seed : nullptr;
-  auto fact = [](const std::map<std::uint32_t, int> &f, std::uint32_t r) {
+  auto fact = [](const RegFacts &f, std::uint32_t r) {
     const auto it = f.find(r);
     return it == f.end() ? static_cast<int>(kTyNone) : it->second;
   };
@@ -5651,7 +7774,7 @@ VerLoops ver_regions(const Shared &sh, const mrb::Irep &irep, std::vector<mrb::I
       }
       return n;
     };
-    const std::map<std::uint32_t, int> hint = ver_type_test(irep, insns, p);
+    const RegFacts hint = ver_type_test(irep, insns, p);
     // (a test the facts decide already: the branch is not taken, or there is nothing to guard)
     bool decided = false;
     for (const auto &h : hint) {
@@ -5687,7 +7810,7 @@ bool flt_ret(Shared &sh, const mrb::Irep &body) {
   if (e != sh.esc.end() && e->second.producer) ok = false;
   bool any = false;
   if (ok) {
-    const std::vector<mrb::Insn> insns = decode_lowered(body);
+    const std::vector<mrb::Insn> &insns = decode_lowered(body);
     const std::set<std::size_t> landing = landing_pcs(body, insns);
     auto arith = [](const mrb::Insn &m) { return arith_op(m.op); };
     std::set<std::uint32_t> locals;  // the locals an operator's result is moved into right after it
@@ -5938,7 +8061,7 @@ bool vrest_tree_clean(const mrb::Irep &irep, unsigned r, bool nested) {
 // operand).
 bool vrest_writes(const mrb::Insn &in, unsigned r) {
   if (in.args.empty() || ext_prefix(in)) return false;
-  const std::vector<std::uint32_t> &x = in.args;
+  const auto &x = in.args;
   switch (in.op) {
     case mrb::OP_ENTER: case mrb::OP_JMP: case mrb::OP_JMPUW: case mrb::OP_JMPIF: case mrb::OP_JMPNOT: case mrb::OP_JMPNIL:
     case mrb::OP_SETGV: case mrb::OP_SETSV: case mrb::OP_SETIV: case mrb::OP_SETCV: case mrb::OP_SETCONST:
@@ -6107,7 +8230,7 @@ VrestPlan vrest_plan(Shared &sh, const mrb::Irep &irep, Kind kind, const Params 
   if (kind != Kind::Method || p.rest == 0 || p.noblock || !irep.catches.empty()) return v;
   const unsigned R = static_cast<unsigned>(1 + p.req + p.opt);
   if (!vrest_tree_clean(irep, R, false)) return v;
-  const std::vector<mrb::Insn> insns = decode_lowered(irep);
+  const std::vector<mrb::Insn> &insns = decode_lowered(irep);
   // the pcs a jump lands on (and the entries ENTER picks for the optional parameters): a pattern does not span one
   std::set<std::size_t> targets;
   for (std::size_t i = 0; i < insns.size(); ++i) {
@@ -6119,7 +8242,7 @@ VrestPlan vrest_plan(Shared &sh, const mrb::Irep &irep, Kind kind, const Params 
   auto builtin = [&](const std::string &name) {
     return sh.defined.count(name) == 0 && sh.native_names.count(name) == 0 && (!sh.gems || sh.gems->tokens(name).empty());
   };
-  auto has = [](const std::vector<unsigned> &regs, unsigned r) { return std::find(regs.begin(), regs.end(), r) != regs.end(); };
+  auto has = [](const auto &regs, unsigned r) { return std::find(regs.begin(), regs.end(), r) != regs.end(); };
   // the instructions between a copy of R(rest) into d and its use: no jump lands on them, and they neither touch d nor read
   // R(rest)
   auto quiet = [&](const mrb::Insn &m, unsigned d) {
@@ -6199,7 +8322,7 @@ VrestPlan vrest_plan(Shared &sh, const mrb::Irep &irep, Kind kind, const Params 
 // as an Array makes it first; a forwarding call whose lowering read the splat register another way (failed) makes the
 // splat's Array instead.
 bool emit_vrest(Ctx &c, const VrestPlan &v, const mrb::Insn &in, bool failed) {
-  const std::vector<std::uint32_t> &x = in.args;
+  const auto &x = in.args;
   const std::string ext = c.reg(v.ext);
   if (v.force.count(in.pc) != 0) {
     c.line("(eval (call void &\"mrbbc_vrest_force\" " + c.reg(v.reg) + " " + ext + "))");
@@ -6327,7 +8450,7 @@ const VargsBody &vargs_body(Shared &sh, const mrb::Irep &body) {
   if (vb.done) return vb;
   vb.done = true;
   if (!body.catches.empty() || !body.reps.empty() || sh.pruned.count(&body) != 0) return vb;
-  const std::vector<mrb::Insn> insns = decode_lowered(body);
+  const std::vector<mrb::Insn> &insns = decode_lowered(body);
   if (insns.empty() || insns[0].op != mrb::OP_ENTER) return vb;
   const std::uint32_t aspec = insns[0].args.at(0);
   const unsigned req = (aspec >> 18) & 0x1f, post = (aspec >> 7) & 0x1f, key = (aspec >> 2) & 0x1f, kd = (aspec >> 1) & 1;
@@ -6703,7 +8826,12 @@ std::string emit_vargs_getidx(Ctx &c, Shared &sh, const mrb::Irep &irep, const m
 // before it; `taken` on the jump edge of the JMP, JMPIF, JMPNOT or JMPNIL at pc. Empty when the irep is not handled.
 struct LiveClears {
   std::map<std::size_t, std::vector<unsigned>> fall, taken;
+  // FRAME_DEAD: by pc, the registers that are dead before the instruction and that an instruction right before it (on any
+  // way to it) read or wrote: what nothing reads until it is written again, so the code generator need not store it
+  std::map<std::size_t, std::vector<unsigned>> dead;
 };
+// --no-frame-dead: no (own "frame") and no (dead ...) statements (FRAME_DEAD)
+bool g_frame_dead = true;
 
 // Where the nil stores go. Liveness (backward) gives the dead registers at each pc; a forward pass tracks the registers that
 // may hold an object (held: written by an instruction whose ptr is set, or a MOVE of such a register, and not cleared
@@ -6768,7 +8896,7 @@ LiveClears live_clears(const mrb::Irep &irep, const std::vector<mrb::Insn> &insn
     const mrb::Insn &in = insns[i];
     uses[i] = reg_use(in);
     // the registers past nregs are never cleared, so their liveness is not needed
-    auto inside = [N](std::vector<unsigned> &v) { v.erase(std::remove_if(v.begin(), v.end(), [N](unsigned r) { return r >= N; }), v.end()); };
+    auto inside = [N](auto &v) { v.erase(std::remove_if(v.begin(), v.end(), [N](unsigned r) { return r >= N; }), v.end()); };
     inside(uses[i].use);
     inside(uses[i].def);
     auto edge = [&](std::size_t pc, int kind) {
@@ -6883,6 +9011,19 @@ LiveClears live_clears(const mrb::Irep &irep, const std::vector<mrb::Insn> &insn
       loops.push_back(std::move(body));
     }
   }
+  if (g_frame_dead) {
+    for (std::size_t i = 0; i < n; ++i) {
+      std::vector<unsigned> regs;
+      for (std::size_t p : pred[i]) {
+        for (const auto *v : {&uses[p].use, &uses[p].def}) {
+          for (unsigned r : *v) {
+            if (r < N && clearable[r] && !live[i][r] && std::find(regs.begin(), regs.end(), r) == regs.end()) regs.push_back(r);
+          }
+        }
+      }
+      if (!regs.empty()) out.dead[insns[i].pc] = std::move(regs);
+    }
+  }
   std::vector<long> inner(n + 1, -1);
   for (std::size_t i = 0; i < n; ++i) {
     for (std::size_t l = 0; l < loops.size(); ++l) {
@@ -6970,10 +9111,9 @@ void emit_reflect_site(Ctx &c, Shared &sh, const mrb::Irep &irep, const mrb::Ins
   auto it = sh.reflect_sites.find({&irep, in.pc});
   if (it == sh.reflect_sites.end()) return;
   const unsigned a = in.args.at(0), n = in.args.at(2) & 0x0fu;
-  c.line("(eval (call void &\"mrbbc_world_site\" (const int " + num(it->second.first) + ") @\"" +
-         symbol_data(sh, it->second.second) + "\" (const long " + num(static_cast<long long>(in.pc)) + ") @\"" +
-         symbol_data(sh, sym_at(irep, in.args.at(1), in.pc)) + "\" " + c.reg(a + 1) + " (const int " + num(n == 15 ? 1 : 0) +
-         ")))");
+  const std::string sym = symbol_data(sh, sym_at(irep, in.args.at(1), in.pc)), site = symbol_data(sh, it->second.second);  // (in this order: EVAL_ORDER)
+  c.line("(eval (call void &\"mrbbc_world_site\" (const int " + num(it->second.first) + ") @\"" + site + "\" (const long " +
+         num(static_cast<long long>(in.pc)) + ") @\"" + sym + "\" " + c.reg(a + 1) + " (const int " + num(n == 15 ? 1 : 0) + ")))");
 }
 
 // Objects that do not escape (docs/notes/mrbbc-pathb.md, "Objects that do not escape"; MMC's escape analysis, plan item 3 of
@@ -7001,7 +9141,7 @@ bool simple_init(const mrb::Irep &body, SimpleInit &si) {
   Params p;
   if (!body.catches.empty() || !body.reps.empty() || !body_params(body, p)) return false;
   if (p.opt != 0 || p.rest != 0 || p.post != 0 || p.kd != 0 || p.blk || p.noblock || p.req > 15) return false;
-  const std::vector<mrb::Insn> insns = decode_lowered(body);
+  const std::vector<mrb::Insn> &insns = decode_lowered(body);
   std::map<std::uint32_t, unsigned> holds;  // a register -> the parameter it holds (0-based)
   for (long r = 1; r <= p.req; ++r) holds[static_cast<std::uint32_t>(r)] = static_cast<unsigned>(r - 1);
   si = SimpleInit{};
@@ -7125,7 +9265,7 @@ struct EscFlow {
 // guarded calls, the moves and the reads of self's ivars or of a truth value let nothing out.
 std::vector<unsigned> esc_leaks(const mrb::Insn &in, const EscCall &call) {
   std::vector<unsigned> out;
-  const std::vector<std::uint32_t> &x = in.args;
+  const auto &x = in.args;
   switch (in.op) {
     case mrb::OP_MOVE: case mrb::OP_LOADSELF: case mrb::OP_JMPIF: case mrb::OP_JMPNOT: case mrb::OP_JMPNIL:
     case mrb::OP_RETURN: case mrb::OP_RETSELF:
@@ -7185,7 +9325,7 @@ bool esc_modeled(int op) {
 // working space too; the others their one destination (reg_use's).
 std::vector<unsigned> esc_writes(const mrb::Insn &in, unsigned N) {
   std::vector<unsigned> out;
-  const std::vector<std::uint32_t> &x = in.args;
+  const auto &x = in.args;
   switch (in.op) {
     case mrb::OP_SSEND: case mrb::OP_SSEND0: case mrb::OP_SSENDB: case mrb::OP_SEND: case mrb::OP_SEND0: case mrb::OP_SENDB:
     case mrb::OP_SUPER:
@@ -7196,8 +9336,11 @@ std::vector<unsigned> esc_writes(const mrb::Insn &in, unsigned N) {
       out.push_back(x[1]);
       out.push_back(x[1] + 1);
       return out;
-    default:
-      return reg_use(in).def;
+    default: {
+      const RegUse u = reg_use(in);
+      out.assign(u.def.begin(), u.def.end());
+      return out;
+    }
   }
 }
 
@@ -7235,9 +9378,8 @@ EscFlow esc_flow(const Shared &sh, const mrb::Irep &irep, std::uint64_t params) 
   const unsigned N = irep.nregs;
   f.N = N;
   if (n == 0 || N == 0) return f;
-  std::map<std::size_t, std::size_t> at;
-  for (std::size_t i = 0; i < n; ++i) at[insns[i].pc] = i;
-  at[irep.iseq.size()] = n;
+  const PcIndex index(insns);  // (the end of the code, irep.iseq.size(), is index n: edge)
+  std::vector<RegUse> uses(n);  // reg_use of each instruction, made once (the loops below ask it on every round)
   f.succ.assign(n, {});
   f.bit.assign(n, -1);
   f.call.assign(n, EscCall{});
@@ -7254,9 +9396,9 @@ EscFlow esc_flow(const Shared &sh, const mrb::Irep &irep, std::uint64_t params) 
     if (source && next_bit < 64 && cl.a < N) f.bit[i] = static_cast<int>(next_bit++);
     if (f.bit[i] >= 0 && opsend_name(in.op) != nullptr) opbits |= std::uint64_t{1} << f.bit[i];  // (an operator's: opsend_*)
     auto edge = [&](std::size_t pc) {
-      const auto it = at.find(pc);
-      if (it == at.end()) throw std::runtime_error("malformed: an edge to pc " + std::to_string(pc) + ", not an instruction");
-      f.succ[i].push_back(it->second);
+      const std::size_t to = pc == irep.iseq.size() ? n : index.find(pc);
+      if (to == PcIndex::npos) throw std::runtime_error("malformed: an edge to pc " + std::to_string(pc) + ", not an instruction");
+      f.succ[i].push_back(to);
     };
     const std::size_t next = i + 1 < n ? insns[i + 1].pc : irep.iseq.size();
     switch (in.op) {
@@ -7275,7 +9417,8 @@ EscFlow esc_flow(const Shared &sh, const mrb::Irep &irep, std::uint64_t params) 
         break;
       default: edge(next); break;
     }
-    for (std::uint32_t r : reg_use(in).use) {
+    uses[i] = reg_use(in);
+    for (std::uint32_t r : uses[i].use) {
       if (r >= N) return f;
     }
   }
@@ -7284,12 +9427,13 @@ EscFlow esc_flow(const Shared &sh, const mrb::Irep &irep, std::uint64_t params) 
   for (unsigned r = 0; r < N && r < 16; ++r) {
     if ((params >> r) & 1) f.in[0][r] = std::uint64_t{1} << r;
   }
+  std::vector<std::uint64_t> s(N);  // (one array for every instruction: the copy reuses its room)
   for (bool changed = true; changed;) {
     changed = false;
     for (std::size_t i = 0; i < n; ++i) {
       const mrb::Insn &in = insns[i];
-      std::vector<std::uint64_t> s = f.in[i];
-      const std::vector<std::uint32_t> &x = in.args;
+      s.assign(f.in[i].begin(), f.in[i].end());
+      const auto &x = in.args;
       if (in.op == mrb::OP_MOVE) {
         if (x[0] < N && x[1] < N) s[x[0]] = f.in[i][x[1]];
       } else if (in.op == mrb::OP_LOADSELF) {
@@ -7301,7 +9445,7 @@ EscFlow esc_flow(const Shared &sh, const mrb::Irep &irep, std::uint64_t params) 
       } else if (in.op == mrb::OP_ADDILV || in.op == mrb::OP_SUBILV) {
         s[x[0]] = 0;
       } else {
-        for (unsigned r : reg_use(in).def) {
+        for (unsigned r : uses[i].def) {
           if (r < N) s[r] = 0;
         }
       }
@@ -7317,22 +9461,35 @@ EscFlow esc_flow(const Shared &sh, const mrb::Irep &irep, std::uint64_t params) 
     }
   }
   // liveness, backward (reg_use's reads; a call reads its block register too, to be safe)
-  f.live.assign(n + 1, std::vector<bool>(N, false));
+  // (computed in one array of bytes, a row an instruction, and stored as f.live afterwards)
+  std::vector<unsigned char> live((n + 1) * N, 0), ls(N);
   for (bool changed = true; changed;) {
     changed = false;
     for (std::size_t i = n; i-- > 0;) {
-      std::vector<bool> s = f.live_out(i);
-      const RegUse u = reg_use(insns[i]);
-      for (unsigned r : u.def) {
-        if (r < N) s[r] = false;
+      std::fill(ls.begin(), ls.end(), 0);  // (live_out(i))
+      for (std::size_t j : f.succ[i]) {
+        const unsigned char *const row = &live[j * N];
+        for (unsigned r = 0; r < N; ++r) ls[r] |= row[r];
       }
-      for (unsigned r : u.use) s[r] = true;
+      const RegUse &u = uses[i];
+      for (unsigned r : u.def) {
+        if (r < N) ls[r] = 0;
+      }
+      for (unsigned r : u.use) ls[r] = 1;
+      unsigned char *const mine = &live[i * N];
       for (unsigned r = 0; r < N; ++r) {
-        if (s[r] && !f.live[i][r]) {
-          f.live[i][r] = true;
+        if (ls[r] != 0 && mine[r] == 0) {
+          mine[r] = 1;
           changed = true;
         }
       }
+    }
+  }
+  f.live.assign(n + 1, std::vector<bool>(N, false));
+  for (std::size_t i = 0; i < n; ++i) {
+    const unsigned char *const row = &live[i * N];
+    for (unsigned r = 0; r < N; ++r) {
+      if (row[r] != 0) f.live[i][r] = true;
     }
   }
   // what the uses let out, and what the returns give
@@ -7566,7 +9723,7 @@ EscPlan esc_plan(Shared &sh, const mrb::Irep &irep, Ctx &oc) {
   bool any = false;
   for (std::size_t i = 0; i < n; ++i) {
     const mrb::Insn &in = f.insns[i];
-    const std::vector<std::uint32_t> &x = in.args;
+    const auto &x = in.args;
     const EscCall &cl = f.call[i];
     std::string pre, post;
     // a use that may let a value out: its flags go first
@@ -7764,7 +9921,7 @@ bool esc_new_fast(Ctx &c, unsigned a, unsigned n, unsigned k) {
   if (k != 0 || n >= 15 || !esc_has_sinit(sh, n)) return false;
   sh.sinit_used = true;
   const std::string cell = "mrbbc_sinitc" + std::to_string(sh.ivar_ics++);
-  sh.data << "(global \"" << cell << "\" (array 128 char) 128 8 (static) (init (zero 0 128)))\n";
+  sh.data << "(global \"" << cell << "\" (array 128 char) 128 8 (static)" << cache_cell_tls() << " (init (zero 0 128)))\n";
   const std::string ok = c.fresh(), okb = c.fresh();
   const std::string rec = stk_new_rec(c, a, n);  // (objects kept on the stack)
   c.line("(let " + ok + " int (call int &\"" + (rec.empty() ? "mrbbc_new_simple" : "mrbbc_new_stack") + "\" " + c.reg(a) + " " +
@@ -7819,15 +9976,37 @@ std::vector<unsigned> stk_leaks(const mrb::Insn &in, const EscCall &cl) {
 
 std::uint64_t stk_deep_bad(const Shared &sh, const EscFlow &f, std::size_t i, std::uint64_t params);
 
+// The flows of the bodies while stk_prepare runs: esc_flow(sh, body, esc_param_bits(body)), made once a body. stk_prepare's
+// steps each asked esc_flow for it again (stk_deep_sealed on every round of its fixpoint). What esc_flow reads of the
+// program is settled before stk_prepare starts and is not written by it: the pruned bodies, the methods and their names,
+// the accessors, the operators (op_sends), the simple initializers (sinits) and the summaries (esc; esc_named is null
+// again), all of esc_prepare or before it. stk_main is the exception: stk_blocks sets it, and it matters to the flow of the
+// main program only, which is therefore never kept here.
+struct StkFlows {
+  const Shared &sh;
+  const mrb::Irep &root;
+  std::unordered_map<const mrb::Irep *, EscFlow> made;
+  EscFlow main;  // the main program's, made at every call
+  const EscFlow &of(const mrb::Irep &body) {
+    if (&body == &root) {
+      main = esc_flow(sh, body, esc_param_bits(body));
+      return main;
+    }
+    auto it = made.find(&body);
+    if (it == made.end()) it = made.emplace(&body, esc_flow(sh, body, esc_param_bits(body))).first;
+    return it->second;
+  }
+};
+
 // The parameter positions of a body (0 is self) that a stack object may be passed at: no use lets the value out (a store,
 // an operator, an index, a return, an argument of any call), and every call it is passed to has it as the receiver and a
 // name some accessor of the program has (the body escapes it there for any other method).
-std::set<unsigned> stk_sealed_of(const Shared &sh, const mrb::Irep &body) {
+std::set<unsigned> stk_sealed_of(const Shared &sh, const mrb::Irep &body, StkFlows &flows) {
   std::set<unsigned> out;
   const auto e = sh.esc.find(&body);
   if (e == sh.esc.end() || !e->second.ok || sh.pruned.count(&body) != 0) return out;
   const std::uint64_t params = esc_param_bits(body);
-  const EscFlow f = esc_flow(sh, body, params);
+  const EscFlow &f = flows.of(body);
   if (!f.ok) return out;
   std::uint64_t bad = 0;
   for (std::size_t i = 0; i < f.insns.size(); ++i) {
@@ -7886,13 +10065,13 @@ void stk_safe(const Shared &sh, const std::string &name, const std::set<unsigned
 
 // The news of a body that are its last act: a new of a simple initializer's arity (esc_flow's source) followed only by
 // MOVEs of its value and the RETURN of it.
-std::set<std::size_t> sret_body_news(Shared &sh, const mrb::Irep &body) {
+std::set<std::size_t> sret_body_news(Shared &sh, const mrb::Irep &body, StkFlows &flows) {
   std::set<std::size_t> out;
   const auto e = sh.esc.find(&body);
   if (e == sh.esc.end() || !e->second.ok || sh.pruned.count(&body) != 0 || sh.dm_bodies.count(&body) != 0 ||
       !body.reps.empty())
     return out;
-  const EscFlow f = esc_flow(sh, body, esc_param_bits(body));
+  const EscFlow &f = flows.of(body);
   if (!f.ok) return out;
   for (std::size_t i = 0; i < f.insns.size(); ++i) {
     const EscCall &cl = f.call[i];
@@ -7905,9 +10084,9 @@ std::set<std::size_t> sret_body_news(Shared &sh, const mrb::Irep &body) {
   return out;
 }
 
-void sret_prepare(Shared &sh, const std::set<const mrb::Irep *> &bodies) {
+void sret_prepare(Shared &sh, const std::set<const mrb::Irep *> &bodies, StkFlows &flows) {
   for (const mrb::Irep *b : bodies) {
-    std::set<std::size_t> n = sret_body_news(sh, *b);
+    std::set<std::size_t> n = sret_body_news(sh, *b, flows);
     if (!n.empty()) sh.sret_news[b] = std::move(n);
   }
 }
@@ -7955,7 +10134,7 @@ std::uint64_t stk_deep_bad(const Shared &sh, const EscFlow &f, std::size_t i, st
   return safe.empty() ? bits : 0;
 }
 
-void stk_deep_sealed(Shared &sh, const std::set<const mrb::Irep *> &bodies) {
+void stk_deep_sealed(Shared &sh, const std::set<const mrb::Irep *> &bodies, StkFlows &flows) {
   for (const mrb::Irep *b : bodies) {
     const auto e = sh.esc.find(b);
     if (e == sh.esc.end() || !e->second.ok) continue;
@@ -7969,7 +10148,7 @@ void stk_deep_sealed(Shared &sh, const std::set<const mrb::Irep *> &bodies) {
     for (const mrb::Irep *b : bodies) {
       const auto it = sh.stk_sealed.find(b);
       if (it == sh.stk_sealed.end()) continue;
-      std::set<unsigned> s = stk_sealed_of(sh, *b);
+      std::set<unsigned> s = stk_sealed_of(sh, *b, flows);
       if (s != it->second) {
         it->second = std::move(s);
         changed = true;
@@ -7983,7 +10162,7 @@ void stk_deep_sealed(Shared &sh, const std::set<const mrb::Irep *> &bodies) {
 }
 
 // The callees' own callees: the bodies a callee may pass its sealed parameters to, to a fixpoint.
-void stk_deep_callees(Shared &sh) {
+void stk_deep_callees(Shared &sh, StkFlows &flows) {
   std::vector<const mrb::Irep *> work(sh.stk_callees.begin(), sh.stk_callees.end());
   while (!work.empty()) {
     const mrb::Irep *b = work.back();
@@ -7992,7 +10171,7 @@ void stk_deep_callees(Shared &sh) {
     if (sl == sh.stk_sealed.end()) continue;
     std::uint64_t cb = 0;
     for (unsigned p : sl->second) cb |= std::uint64_t{1} << p;
-    const EscFlow f = esc_flow(sh, *b, esc_param_bits(*b));
+    const EscFlow &f = flows.of(*b);
     if (!f.ok) continue;
     for (std::size_t i = 0; i < f.insns.size(); ++i) {
       if (!f.call[i].guarded) continue;
@@ -8015,8 +10194,8 @@ void stk_deep_callees(Shared &sh) {
 // Before the lowering: the sealed positions of every body, then the new sites of each body that keep their instance on the
 // stack (some call it is passed to has a method that keeps it, and no register live after the site may hold the instance
 // made before), and the bodies those calls may pass it to.
-void sret_more(Shared &sh, const std::set<const mrb::Irep *> &bodies, const mrb::Irep &root);
-std::set<const mrb::Irep *> stk_blocks(Shared &sh, const std::set<const mrb::Irep *> &bodies, const mrb::Irep &root);
+void sret_more(Shared &sh, const std::set<const mrb::Irep *> &bodies, const mrb::Irep &root, StkFlows &made);
+std::set<const mrb::Irep *> stk_blocks(Shared &sh, const std::set<const mrb::Irep *> &bodies, const mrb::Irep &root, StkFlows &flows);
 
 void stk_prepare(Shared &sh, const mrb::Irep &root) {
   if (g_module_mode || (g_value_bytes == 4 && g_pointer_bytes == 8)) return;  // (a 4-byte value holds no stack address)
@@ -8031,14 +10210,22 @@ void stk_prepare(Shared &sh, const mrb::Irep &root) {
   for (const mrb::Irep *b : sh.methods) {
     if (b != nullptr && sh.pruned.count(b) == 0) bodies.insert(b);
   }
-  sret_prepare(sh, bodies);
-  stk_deep_sealed(sh, bodies);  // (the sealed positions, to a fixpoint over the calls that pass parameters on)
-  sret_more(sh, bodies, root);  // (news used before their return, and calls that pass the slot on)
-  const std::set<const mrb::Irep *> all = stk_blocks(sh, bodies, root);  // (and the blocks' news: stk_blocks)
+  StkFlows flows{sh, root, {}, {}};
+  sret_prepare(sh, bodies, flows);
+  stk_deep_sealed(sh, bodies, flows);  // (the sealed positions, to a fixpoint over the calls that pass parameters on)
+  sret_more(sh, bodies, root, flows);  // (news used before their return, and calls that pass the slot on)
+  const std::set<const mrb::Irep *> all = stk_blocks(sh, bodies, root, flows);  // (and the blocks' news: stk_blocks)
+  // BODY_NOTES: a site below is a `new` or a call of a name that sret_site takes, so a body whose sends name neither has
+  // none and its flow is not made
+  std::uint64_t site_names = name_note("new");
+  for (const auto &named : sh.methods_named) {
+    if (std::any_of(named.second.begin(), named.second.end(), [&](int m) { return sret_target(sh, m); })) site_names |= name_note(named.first);
+  }
   for (const mrb::Irep *b : all) {
     const auto e = sh.esc.find(b);
     if ((e == sh.esc.end() || !e->second.ok) && sh.stk_blocks.count(b) == 0) continue;
-    const EscFlow f = esc_flow(sh, *b, esc_param_bits(*b));
+    if ((body_notes(*b).sends & site_names) == 0) continue;
+    const EscFlow &f = flows.of(*b);
     if (!f.ok) continue;
     std::vector<std::pair<std::size_t, std::size_t>> loops;  // the instructions from a back edge's target to its source
     for (std::size_t i = 0; i < f.insns.size(); ++i) {
@@ -8075,7 +10262,7 @@ void stk_prepare(Shared &sh, const mrb::Irep &root) {
       sh.stk_callees.insert(callees.begin(), callees.end());
     }
   }
-  stk_deep_callees(sh);  // (the bodies the callees pass them on to)
+  stk_deep_callees(sh, flows);  // (the bodies the callees pass them on to)
 }
 
 // A call site of a body's plan: the methods that keep what it passes, the registers escaped for any other method and the
@@ -8331,20 +10518,20 @@ bool sret_late_ok(const EscFlow &f, std::size_t i, const std::vector<unsigned> &
   return false;
 }
 
-void sret_more(Shared &sh, const std::set<const mrb::Irep *> &bodies, const mrb::Irep &root) {
+void sret_more(Shared &sh, const std::set<const mrb::Irep *> &bodies, const mrb::Irep &root, StkFlows &made) {
   bool prot = false;
   for (const mrb::Irep *r : irep_tree(root))
     for (const std::string &sym : r->syms) prot = prot || sym == "protected";
-  std::map<const mrb::Irep *, EscFlow> flows;
+  std::vector<std::pair<const mrb::Irep *, const EscFlow *>> flows;  // (in the order of bodies, a map's by body)
   for (const mrb::Irep *b : bodies) {
     const auto e = sh.esc.find(b);
     if (e == sh.esc.end() || !e->second.ok || sh.dm_bodies.count(b) != 0 || !b->reps.empty()) continue;
-    EscFlow f = esc_flow(sh, *b, esc_param_bits(*b));
-    if (f.ok) flows.emplace(b, std::move(f));
+    const EscFlow &f = made.of(*b);
+    if (f.ok) flows.emplace_back(b, &f);
   }
   for (const auto &bf : flows) {
     const mrb::Irep *b = bf.first;
-    const EscFlow &f = bf.second;
+    const EscFlow &f = *bf.second;
     std::vector<unsigned> preds(f.insns.size() + 1, 0);
     for (std::size_t i = 0; i < f.insns.size(); ++i) {
       for (std::size_t k : f.succ[i]) ++preds[k];
@@ -8375,7 +10562,7 @@ void sret_more(Shared &sh, const std::set<const mrb::Irep *> &bodies, const mrb:
     changed = false;
     for (const auto &bf : flows) {
       const mrb::Irep *b = bf.first;
-      const EscFlow &f = bf.second;
+      const EscFlow &f = *bf.second;
       for (std::size_t i = 0; i < f.insns.size(); ++i) {
         if (!sret_site(sh, f.call[i]) || f.bit[i] < 0) continue;
         if (sh.sret_news.count(b) != 0 && sh.sret_news.at(b).count(f.insns[i].pc) != 0) continue;
@@ -8396,7 +10583,7 @@ void sret_more(Shared &sh, const std::set<const mrb::Irep *> &bodies, const mrb:
 // closure), and its plan escapes the objects before any use that might keep them, a store into an upvar (SETUPVAR), a
 // return to its yielder (`next`) and a call that does not keep them included. A block is analyzed when it has no nested
 // block and no catch table (esc_flow), and is not a class body's, a define_method's body or a Class.new block.
-std::set<const mrb::Irep *> stk_blocks(Shared &sh, const std::set<const mrb::Irep *> &bodies, const mrb::Irep &root) {
+std::set<const mrb::Irep *> stk_blocks(Shared &sh, const std::set<const mrb::Irep *> &bodies, const mrb::Irep &root, StkFlows &flows) {
   std::set<const mrb::Irep *> all = bodies;
   // the main program: its reps are the methods and classes it defines, which do not see its registers; it makes no closure
   // (BLOCK, LAMBDA and METHOD are not modeled), and its class bodies (EXEC) are passed only the class
@@ -8412,7 +10599,7 @@ std::set<const mrb::Irep *> stk_blocks(Shared &sh, const std::set<const mrb::Ire
     if (b == nullptr || !b->reps.empty() || !b->catches.empty() || sh.class_blocks.count(b) != 0 ||
         sh.dm_bodies.count(b) != 0 || sh.pruned.count(b) != 0 || all.count(b) != 0)
       continue;
-    if (!esc_flow(sh, *b, esc_param_bits(*b)).ok) continue;
+    if (!flows.of(*b).ok) continue;
     sh.stk_blocks.insert(b);
     all.insert(b);
   }
@@ -8506,13 +10693,16 @@ bool opsend_call(Ctx &c, int op, const std::string &dst, const std::string &lhs,
   const CallArgs ca = emit_call_args(c, key, c.reg(a), a, 1, 0);
   const std::string blk = nil_block(c, "onil" + std::to_string(c.pc) + "_" + c.fresh().substr(1));
   const std::string cell = "mrbbc_opic" + std::to_string(sh.ivar_ics++);
-  sh.data << "(global \"" << cell << "\" (array 48 char) 48 8 (static) (init (zero 0 48)))\n";
+  sh.data << "(global \"" << cell << "\" (array 48 char) 48 8 (static)" << cache_cell_tls() << " (init (zero 0 48)))\n";
   const std::string id = c.fresh(), neg = c.fresh();
   opsend_find(c, id, c.reg(a), "@\"" + symbol_data(sh, name) + "\"", "@\"" + cell + "\"");
   esc_send_hook(c, id, name, a, 1);
   stk_send_hook(c, id, name, a, 1, ca.argv);
+  c.fe_defer = true;
   emit_method_branches(c, sh, name, id, c.reg(a), ca.argv, blk, ca.argc, ca.kw);
+  c.fe_defer = false;
   emit_unwind_check(c);
+  fe_place_done(c);
   c.line("(let " + neg + " bool (lt.s int " + id + " (const int 0)))");
   c.line("(if " + neg + " (then");
   call_binop(c, op, dst, lhs, rhs);
@@ -8549,12 +10739,12 @@ const PblkBody &pblk_body(Shared &sh, const mrb::Irep &body) {
     if (sees_block.count(s) != 0) return pb;
   }
   if (pr.blk && sh.defined.count("call") != 0) return pb;
-  const std::vector<mrb::Insn> insns = decode_lowered(body);
+  const std::vector<mrb::Insn> &insns = decode_lowered(body);
   const BlockFlow flow = block_flow(body, pr);
   std::set<std::size_t> yields, calls;
   for (std::size_t i = 1; i < insns.size(); ++i) {
     const mrb::Insn &in = insns[i];
-    const std::vector<std::uint32_t> &x = in.args;
+    const auto &x = in.args;
     if (in.op == mrb::OP_SUPER || in.op == mrb::OP_ARGARY) return pb;
     if (in.op == mrb::OP_BLKPUSH) {
       if (in.ext != 0 || (x[1] & 0xf) != 0 || i + 1 >= insns.size() || insns[i + 1].op != mrb::OP_BLKCALL ||
@@ -8618,9 +10808,16 @@ const PblkBody &pblk_body(Shared &sh, const mrb::Irep &body) {
 // arguments and no keywords, right after the BLOCK that writes its block register (a temporary), that no jump lands on,
 // whose block the second entry can call as mrbbc_yield would (iter_block_ok: depth 1, no closure of its own, no &b), and
 // whose name has a method that pblk_body accepts. Each such method's second entry calls the site's block directly.
-void pblk_sites(Shared &sh, const mrb::Irep &irep) {
-  if (!irep.catches.empty()) return;
-  const std::vector<mrb::Insn> insns = decode_lowered(irep);
+// BLK_REC_WIDE adds two kinds of site. In a body with a catch table the record is a slot of the function the site's code is
+// in, which may be a region's: the block register is made nil after every protect call of the body (pblk_region_drop), since
+// the region's C frame is gone then and the register is still a root. In a block body (nested) the record is filled as
+// mrbbc_block_nested fills a closure (mrbbc_block_rec_nested); a second entry calls a block as a method's own (pblk_direct),
+// so such a site has no methods of its own and is a compact send's (BLK_REC_DYN) or none.
+void pblk_sites(Shared &sh, const mrb::Irep &irep, bool nested = false) {
+  const bool wide = g_blk_rec_wide && !g_module_mode;
+  if (!irep.catches.empty() && !wide) return;
+  if (nested && !(wide && g_blk_rec_dyn && compact_sends())) return;
+  const std::vector<mrb::Insn> &insns = decode_lowered(irep);
   const std::set<std::size_t> landing = landing_pcs(irep, insns);
   std::map<std::size_t, PblkSite> out;
   for (std::size_t j = 1; j < insns.size(); ++j) {
@@ -8642,7 +10839,10 @@ void pblk_sites(Shared &sh, const mrb::Irep &irep) {
         continue;
       if (pblk_body(sh, *sh.methods[m]).ok) s.ids.insert(m);
     }
-    if (s.ids.empty()) continue;
+    // BLK_REC_DYN: with none, the site still makes a record when its call may be a compact send, whose runtime call keeps
+    // the record for a callee of mrbbc_yield_only and moves it to the heap for any other (pblk_fallback, yield_only_data)
+    if (nested) s.ids.clear();
+    if (s.ids.empty() && !(g_blk_rec_dyn && compact_sends())) continue;
     s.block_pc = prev.pc;
     s.call_pc = in.pc;
     s.reg = prev.args[0];
@@ -8663,6 +10863,20 @@ void pblk_prepare(Shared &sh, const mrb::Irep &root) {
     if (sh.methods[m] != nullptr && sh.pruned.count(sh.methods[m]) == 0 && static_cast<int>(m) != sh.dm_id)
       pblk_sites(sh, *sh.methods[m]);
   }
+  for (const mrb::Irep *b : sh.blocks) {
+    if (b != nullptr && sh.pruned.count(b) == 0 && sh.dm_bodies.count(b) == 0) pblk_sites(sh, *b, true);
+  }
+}
+
+// After a protect call of the function being lowered (BLK_REC_WIDE): the block registers of the body's sites are made nil
+// when they hold a record, which may be a slot of the region function that has just returned or was left by a raise. No
+// record of the body is live here: a site's BLOCK is the instruction before its call, and neither is a region's edge.
+void pblk_region_drop(Ctx &c) {
+  const auto it = c.sh.pb.sites.find(&c.irep);
+  if (it == c.sh.pb.sites.end()) return;
+  std::set<unsigned> regs;
+  for (const auto &e : it->second) regs.insert(e.second.reg);
+  for (unsigned r : regs) c.line("(eval (call void &\"mrbbc_blk_rec_drop\" " + c.reg(r) + "))");
 }
 
 // The instruction at pc of the function being lowered: its site, which the call's emit_method_branches takes.
@@ -8693,6 +10907,14 @@ bool pblk_block(Ctx &c, std::size_t pc, unsigned dst) {
     const std::string rec = "pbrec";
     if (std::find_if(c.raw_slots.begin(), c.raw_slots.end(), [&](const auto &r) { return r.first == rec; }) == c.raw_slots.end())
       c.raw_slots.emplace_back(rec, blk_rec_bytes());
+    if (c.kind == Kind::Block) {
+      // a block's site: the record's level 1 is this block's creator (%3) and its disp that and this block's (%5), as
+      // mrbbc_block_nested's closure; its owners are the running closure's when this frame is on the heap
+      c.line("(eval (call void &\"mrbbc_block_rec_nested\" " + c.reg(dst) + " $\"" + rec + "\" (const long " + num(s.bid) + ") " +
+             c.reg(0) + " $\"frame\" %4 %3 %5 (const long " + num(c.sh.depth.at(&c.irep) - 1) + ") (const int " +
+             (c.owns ? "1" : "0") + ")))");
+      return true;
+    }
     c.line("(eval (call void &\"mrbbc_block_rec\" " + c.reg(dst) + " $\"" + rec + "\" (const long " + num(s.bid) + ") " +
            c.reg(0) + " $\"frame\" $\"frame\"))");
     return true;
@@ -8736,6 +10958,125 @@ std::string pblk_call(const PblkSite *s, int m, const std::string &args, std::st
   return "(eval (call void &\"mrb_m" + std::to_string(m) + "_y\" " + args + "))";
 }
 
+// BLK_REC_DYN: whether the code of a site's call, from mark on, may be handed the record. Its first use of the block
+// register reg is a compact send with a block (mrbbc_send_ic_blk), a statement of the call's own level (in no branch) that
+// no jump before it passes over; that send leaves a record only after a method that only yields ran or when no method
+// answered and the site runs the name's builtins itself, and has moved it to the heap otherwise. Every later statement that
+// names the register or calls anything (the builtins of the name) gets a promotion before it, which does nothing to a
+// closure of the heap, and must be a plain statement (eval or let) for that.
+// The code with those promotions is put in out.
+bool blk_rec_dyn_code(const std::string &s, std::size_t mark, const std::string &reg, std::string &out) {
+  auto names = [&](const std::string &line) {
+    for (std::size_t at = line.find(reg); at != std::string::npos; at = line.find(reg, at + reg.size())) {
+      const std::size_t end = at + reg.size();
+      if (end >= line.size() || std::isdigit(static_cast<unsigned char>(line[end])) == 0) return true;  // (not %12 in %123)
+    }
+    return false;
+  };
+  std::vector<std::string> lines;
+  for (std::size_t at = mark; at < s.size();) {
+    const std::size_t nl = s.find('\n', at);
+    lines.push_back(s.substr(at, (nl == std::string::npos ? s.size() : nl) - at));
+    at = nl == std::string::npos ? s.size() : nl + 1;
+  }
+  const std::string send = "&\"mrbbc_send_ic_blk\"";
+  std::size_t first = lines.size();
+  long depth = 0;
+  for (std::size_t k = 0; k < lines.size(); ++k) {
+    if (names(lines[k])) {
+      if (lines[k].find(send) == std::string::npos || depth != 0) return false;
+      first = k;
+      break;
+    }
+    bool quoted = false;
+    for (char ch : lines[k]) {
+      if (ch == '"') quoted = !quoted;
+      else if (!quoted && ch == '(') ++depth;
+      else if (!quoted && ch == ')') --depth;
+    }
+  }
+  if (first == lines.size()) return false;
+  // a jump before the send to a label after it would reach the later uses with the record
+  for (std::size_t k = first + 1; k < lines.size(); ++k) {
+    const std::size_t lab = lines[k].find("(label ");
+    if (lab == std::string::npos) continue;
+    const std::size_t q = lines[k].find(')', lab);
+    const std::string target = "(goto " + lines[k].substr(lab + 7, q - lab - 7) + ")";
+    for (std::size_t b = 0; b < first; ++b)
+      if (lines[b].find(target) != std::string::npos) return false;
+  }
+  out = s.substr(0, mark);
+  for (std::size_t k = 0; k < lines.size(); ++k) {
+    // (a call that does not name the register may still read it through the argument registers before it; the landing of
+    // a pending exit, mrbbc_block_site, reads no block)
+    const bool reads = names(lines[k]) || (lines[k].find("(call ") != std::string::npos &&
+                                           lines[k].find("&\"mrbbc_block_site\"") == std::string::npos);
+    if (k > first && reads && lines[k].find(send) == std::string::npos) {
+      const std::size_t text = lines[k].find_first_not_of(' ');
+      if (text == std::string::npos || (lines[k].compare(text, 6, "(eval ") != 0 && lines[k].compare(text, 5, "(let ") != 0))
+        return false;
+      // the runtime's iterators that only yield take the record: Integer#times and fetch's block as they are, the iter
+      // family (mrbbc_iter) for a plain Array or a Hash, which the runtime tests (mrbbc_blk_promote_iter)
+      const std::string iter = "(eval (call void &\"mrbbc_iter\" ";
+      const std::string times = "(eval (call void &\"mrbbc_int_times\" ", fetch = "(eval (call void &\"mrbbc_hash_fetch_blk\" ";
+      const bool pure = lines[k].compare(text, times.size(), times) == 0 || lines[k].compare(text, fetch.size(), fetch) == 0;
+      std::string recv, code;
+      if (lines[k].compare(text, iter.size(), iter) == 0) {
+        std::istringstream words(lines[k].substr(text + iter.size()));
+        std::string dst, blk, rest;
+        words >> dst >> recv >> blk;
+        std::getline(words, rest);
+        const std::size_t close = rest.find("))");
+        if (blk == reg && recv != reg && dst != reg && close != std::string::npos && rest.compare(0, 12, " (const int ") == 0)
+          code = rest.substr(1, close);
+      }
+      if (!code.empty()) out += "  (eval (call void &\"mrbbc_blk_promote_iter\" " + reg + " " + recv + " " + code + "))\n";
+      else if (!pure) out += "  (eval (call void &\"mrbbc_blk_promote\" " + reg + "))\n";
+    }
+    out += lines[k];
+    if (k + 1 < lines.size() || (!s.empty() && s.back() == '\n')) out += "\n";
+  }
+  return true;
+}
+
+// The data item mrbbc_yield_only (BLK_REC_DYN): a character per method number, '1' for a body that only yields its block
+// (pblk_body, and no &b parameter: the method's first entry runs with the record as its block), '0' for any other. The
+// runtime's compact send reads it for a record it is handed.
+void yield_only_data(Shared &sh) {
+  if (!(g_blk_rec_dyn && compact_sends()) || (g_value_bytes == 4 && g_pointer_bytes == 8)) return;
+  std::string bits(static_cast<std::size_t>(g_method_base) + sh.methods.size(), '0');
+  for (std::size_t m = 0; m < sh.methods.size(); ++m) {
+    const int id = g_method_base + static_cast<int>(m);
+    if (sh.methods[m] == nullptr || id == sh.dm_id || id == sh.dyn_reader || id == sh.dyn_writer) continue;
+    Params pr;
+    if (!body_params(*sh.methods[m], pr) || pr.blk) continue;
+    if (pblk_body(sh, *sh.methods[m]).ok) bits[static_cast<std::size_t>(id)] = '1';
+  }
+  add_data(sh, "mrbbc_yield_only", bits);
+}
+
+// The data item mrbbc_kw_direct_names (KW_REC): "ID:R:a,b,c;" for each method whose body takes its keywords from a record
+// (kw_direct_body): its number, the count of its required keywords, and its keywords' names with the required ones first.
+// The main program hands it to the runtime (mrbbc_kw_direct, as mrbbc_reqkw its table), whose compact send of literal
+// keywords (mrbbc_send_ic_kw) gives such a method the record when the call's keys are names of that list, and the Hash to
+// any other callee.
+std::string kw_direct_table(const Shared &sh) {
+  std::string t;
+  if (!kw_rec_on()) return t;
+  for (std::size_t m = 0; m < sh.methods.size(); ++m) {
+    const int id = g_method_base + static_cast<int>(m);
+    if (sh.methods[m] == nullptr || id == sh.dm_id || id == sh.dyn_reader || id == sh.dyn_writer) continue;
+    if (sh.pruned.count(sh.methods[m]) != 0 || sh.dm_bodies.count(sh.methods[m]) != 0) continue;
+    std::vector<std::string> names;
+    std::size_t nreq = 0;
+    if (!kw_direct_body(*sh.methods[m], &names, &nreq)) continue;
+    t += std::to_string(id) + ":" + std::to_string(nreq) + ":";
+    for (std::size_t i = 0; i < names.size(); ++i) t += (i != 0 ? "," : "") + names[i];
+    t += ";";
+  }
+  return t;
+}
+
 // After the instruction at mark: a site whose call another path lowered (a builtin of the name, send, the shared dispatcher's
 // find_and_call, ...) moves its record to the heap at the start of the call's code.
 void pblk_fallback(Ctx &c, std::streamoff mark) {
@@ -8744,6 +11085,15 @@ void pblk_fallback(Ctx &c, std::streamoff mark) {
     std::string s = c.body.str();
     const std::string blk = site.fwd ? std::string("%2") : c.reg(site.reg);
     std::string add = "  (eval (call void &\"mrbbc_blk_promote\" " + blk + "))\n";
+    // BLK_REC_DYN: the call is compact sends and nothing else reads the block register: mrbbc_send_ic_blk moves the record
+    // to the heap unless the method it finds only yields its block (mrbbc_yield_only), so no promotion here
+    std::string kept;
+    if (!site.fwd && g_blk_rec_dyn && compact_sends() && blk_rec_dyn_code(s, static_cast<std::size_t>(mark), blk, kept)) {
+      c.body.str("");
+      c.body << kept;
+      c.pb_site = nullptr;
+      return;
+    }
     if (site.fwd && c.sh.defined.count(site.name) == 0 && c.sh.native_names.count(site.name) == 0) {
       // a name only the runtime defines (the closed world of lower_send's builtins): its iterator, which on a plain
       // receiver keeps no reference to the block
@@ -8811,11 +11161,84 @@ bool pblk_direct(Ctx &c, std::size_t pc, unsigned a, unsigned n, bool call) {
 // arguments in args that an operator left unboxed staged as doubles (mrbbc_flt_stage) for their instance variables to keep
 // (mrbbc_new_simple_flt). When it applies, the code jumps to the returned label, past the call's lowering; otherwise those
 // arguments are boxed into their registers and the call's own lowering follows.
+// FLT_CONV: the code (zero_arg_method's) of a send of no argument that takes its receiver, an operator's result, as an
+// unboxed Float (mrbbc_flt_send0), or -1: to_i or truncate, in a program that defines no method of the name (a `def to_i`
+// anywhere, Float's included, makes the send a lookup of the boxed value, as before). The send is then the builtin's for
+// every receiver (lower_send's `zero`), and a register whose flag is set holds a Float. --no-flt-inline turns it off.
+int fconv_code(const Shared &sh, const mrb::Irep &irep, const mrb::Insn &in) {
+  if (!flt_inline() || g_module_mode || (in.op != mrb::OP_SEND && in.op != mrb::OP_SEND0)) return -1;
+  if (in.op == mrb::OP_SEND && in.args.at(2) != 0) return -1;
+  if (in.args.at(1) >= irep.syms.size()) return -1;
+  const std::string name = sym_at(irep, in.args.at(1), in.pc);
+  if ((name != "to_i" && name != "truncate") || sh.defined.count(name) != 0 || sh.native_names.count(name) != 0 ||
+      sh.methods_named.count(name) != 0)
+    return -1;
+  return name == "to_i" ? kMToI : kMTruncate;
+}
+
+// FLT_ROUND: abs (1), ceil (2) or floor (3) with no argument, a send that takes its receiver, an operator's result, as an
+// unboxed Float, or 0; under FLT_CONV's conditions (no method of the name anywhere in the program, not module mode), in the
+// 8-byte word layout without counts. abs is the double's (its result stays unboxed for a reader that takes it so, else it
+// is boxed once); ceil and floor of a value well inside the small Integers are the Integer. A register whose flag is not
+// set, and a value out of that range (boxed first), take the send as before. --no-flt-round turns it off.
+int fround_kind(const Shared &sh, const mrb::Irep &irep, const mrb::Insn &in) {
+  if (!g_flt_round || !flt_inline() || !num_short() || g_module_mode || (in.op != mrb::OP_SEND && in.op != mrb::OP_SEND0)) return 0;
+  if (in.ext != 0 || (in.op == mrb::OP_SEND && in.args.at(2) != 0)) return 0;
+  if (in.args.at(1) >= irep.syms.size()) return 0;
+  const std::string name = sym_at(irep, in.args.at(1), in.pc);
+  const int kind = name == "abs" ? 1 : name == "ceil" ? 2 : name == "floor" ? 3 : 0;
+  if (kind == 0 || sh.defined.count(name) != 0 || sh.native_names.count(name) != 0 || sh.methods_named.count(name) != 0) return 0;
+  return kind;
+}
+
+// FLT_ROUND's code for the unboxed receiver u of R[a] (inside the test of its flag): abs into `keep` (the result stays
+// unboxed) or a box in R[a]; ceil and floor in range as the Integer in R[a]. Each of these ends at `done`; a ceil or floor
+// out of range (or of a NaN) leaves the box in R[a] for the send's code, which follows.
+void emit_fround(Ctx &c, int kind, unsigned a, const Unboxed &u, const Unboxed *keep, const std::string &done) {
+  c.line("(if " + u.flag + " (then");
+  if (kind == 1) {
+    // |d|: 0.0 - d below zero, else d + 0.0 (which makes -0.0 the 0.0 that fabs gives, and leaves a NaN one)
+    const std::string z = c.fresh(), neg = c.fresh(), r = c.fresh(), n = c.fresh();
+    c.line("(let " + z + " double (i2f double (const long 0)))");
+    c.line("(let " + neg + " bool (lt.f double " + u.d + " " + z + "))");
+    c.line("(let " + r + " double (fadd double " + u.d + " " + z + "))");
+    c.line("(if " + neg + " (then (let " + n + " double (fsub double " + z + " " + u.d + ")) (set " + r + " " + n + ")))");
+    if (keep != nullptr) {
+      c.line("(set " + keep->d + " " + r + ")");
+      c.line("(set " + keep->flag + " (const bool 1))");
+    } else {
+      c.line("(eval (call void &\"mrbbc_flt_box\" " + c.reg(a) + " " + r + "))");
+    }
+    c.line("(goto " + done + ")))");
+    return;
+  }
+  const std::string lo = c.fresh(), hi = c.fresh(), x = c.fresh(), y = c.fresh(), t = c.fresh(), f = c.fresh(), off = c.fresh(),
+                    v = c.fresh(), w = c.fresh(), tg = c.fresh(), q = c.fresh(), adj = c.fresh();
+  c.line("(let " + lo + " double (i2f double (const long -4000000000000000000)))");
+  c.line("(let " + hi + " double (i2f double (const long 4000000000000000000)))");
+  c.line("(let " + x + " bool (lt.f double " + lo + " " + u.d + "))");
+  c.line("(let " + y + " bool (lt.f double " + u.d + " " + hi + "))");
+  c.line("(if " + x + " (then (if " + y + " (then");
+  // the truncation, then one more away from it when it is on the wrong side of the value
+  c.line("(let " + t + " long (cf2i long " + u.d + "))");
+  c.line("(let " + f + " double (i2f double " + t + "))");
+  c.line("(let " + off + " bool (lt.f double " + (kind == 2 ? f + " " + u.d : u.d + " " + f) + "))");
+  c.line("(let " + v + " long (wadd long " + t + " (const long 0)))");
+  c.line("(if " + off + " (then (let " + adj + " long (" + (kind == 2 ? "wadd" : "wsub") + " long " + t + " (const long 1))) (set " + v +
+         " " + adj + ")))");
+  c.line("(let " + w + " long (wshl long " + v + " (const long 1)))");
+  c.line("(let " + tg + " long (or long " + w + " (const long 1)))");
+  c.line("(let " + q + " (ptr long) (offset " + c.reg(a) + " 0))");
+  c.line("(store long " + q + " " + tg + ")");
+  c.line("(goto " + done + ")))))");
+  c.line("(eval (call void &\"mrbbc_flt_box\" " + c.reg(a) + " " + u.d + "))))");
+}
+
 std::string emit_fnew_fast(Ctx &c, unsigned a, unsigned n, const std::vector<std::pair<unsigned, Unboxed>> &args) {
   Shared &sh = c.sh;
   sh.sinit_used = true;
   const std::string cell = "mrbbc_sinitc" + std::to_string(sh.ivar_ics++);
-  sh.data << "(global \"" << cell << "\" (array 128 char) 128 8 (static) (init (zero 0 128)))\n";
+  sh.data << "(global \"" << cell << "\" (array 128 char) 128 8 (static)" << cache_cell_tls() << " (init (zero 0 128)))\n";
   const std::string mask = c.fresh(), ok = c.fresh(), okb = c.fresh(), done = "\"fnew" + c.fresh().substr(1) + "\"";
   c.line("(let " + mask + " long (const long 0))");
   for (const auto &f : args) {
@@ -8917,15 +11340,15 @@ long spec_body(Shared &sh, int m) {
 // Whether the facts tys of the parameters prove something more at one of body's operators (an operand) or calls (an
 // argument, for the entries of the methods it calls) than the body's own facts.
 bool spec_useful(Shared &sh, const mrb::Irep &body, const std::vector<int> &tys) {
-  std::map<std::uint32_t, int> seed;
+  RegFacts seed;
   for (std::size_t i = 0; i < tys.size(); ++i) {
     if (tys[i] != kTyNone) seed[static_cast<std::uint32_t>(i + 1)] = tys[i];
   }
   if (seed.empty()) return false;
-  const std::vector<mrb::Insn> insns = decode_lowered(body);
+  const std::vector<mrb::Insn> &insns = decode_lowered(body);
   const bool nc = spec_no_complex(sh);
   const TypeFacts plain = type_facts(body, insns, nc), with = type_facts(body, insns, nc, nullptr, &seed);
-  auto kind = [](const std::map<std::uint32_t, int> &f, std::uint32_t r) {
+  auto kind = [](const RegFacts &f, std::uint32_t r) {
     const auto it = f.find(r);
     return it == f.end() ? static_cast<int>(kTyNone) : it->second;
   };
@@ -8952,7 +11375,7 @@ bool spec_useful(Shared &sh, const mrb::Irep &body, const std::vector<int> &tys)
 
 // The call site being lowered (each instruction): a SEND or SSEND of 1 to 14 positional arguments and no keywords, some of
 // whose arguments have facts, gives emit_method_branches its name and those facts (spec_call).
-void spec_site(Ctx &c, const mrb::Insn &in, const std::map<std::uint32_t, int> &facts) {
+void spec_site(Ctx &c, const mrb::Insn &in, const RegFacts &facts) {
   c.spec_name.clear();
   c.spec_tys.clear();
   if (g_compact) return;  // (entries of their own, and a call through them at each site, are what COMPACT saves)
@@ -9057,7 +11480,7 @@ bool spec_farg_param(const mrb::Irep &body, unsigned i) {
 // straight-line code after it, is a + - * / or an ordering (which consume it). A box such a parameter gets in the entry
 // (spec_farg_materialize) then reaches nothing else, so the caller needs none of it back (spec_farg_call).
 bool spec_farg_pure(const mrb::Irep &body, unsigned i) {
-  const std::vector<mrb::Insn> insns = decode_lowered(body);
+  const std::vector<mrb::Insn> &insns = decode_lowered(body);
   auto opr = [](int op) {
     return arith_op(op) || op == mrb::OP_LT || op == mrb::OP_LE || op == mrb::OP_GT || op == mrb::OP_GE;
   };
@@ -9106,7 +11529,7 @@ std::vector<unsigned> spec_farg_params(Shared &sh, const mrb::Irep &irep, Kind k
 }
 
 // The facts of the arguments of a call (spec_site's), or none
-std::vector<int> spec_arg_tys(const mrb::Irep &irep, const mrb::Insn &in, const std::map<std::uint32_t, int> &facts) {
+std::vector<int> spec_arg_tys(const mrb::Irep &irep, const mrb::Insn &in, const RegFacts &facts) {
   std::vector<int> t;
   if (in.op != mrb::OP_SEND && in.op != mrb::OP_SSEND) return t;
   const unsigned n = in.args.at(2) & 0x0f, k = in.args.at(2) >> 4;
@@ -9124,7 +11547,7 @@ std::vector<int> spec_arg_tys(const mrb::Irep &irep, const mrb::Insn &in, const 
 // Whether the call in (a blockless SEND or SSEND; facts are its facts) may pass R unboxed: R is one of its arguments, a
 // Float, and some method of the name has an entry for the call's facts that takes that parameter unboxed (spec_pick, which
 // makes the entry as the call's branch would)
-bool spec_farg_site(Ctx &c, const mrb::Insn &in, const std::map<std::uint32_t, int> &facts, unsigned R) {
+bool spec_farg_site(Ctx &c, const mrb::Insn &in, const RegFacts &facts, unsigned R) {
   if (!flt_inline() || g_shared_dispatch) return false;
   const std::vector<int> t = spec_arg_tys(c.irep, in, facts);
   const unsigned a = in.args.empty() ? 0 : in.args[0];
@@ -9172,9 +11595,10 @@ void spec_farg_prelude(Ctx &c, const std::string &name, const std::string &id, c
       if (spec_farg_takes(c.sh, m, spec_pick(c, m, c.spec_tys, c.pc), f.pos)) takes.push_back(m);
     }
     emit_id_in(c, id, takes, "(set " + hit + " (const bool 1))");
-    c.line("(if " + f.flag + " (then (if " + hit + " (then) (else " + spec_farg_box(c, f) + " (let " + p +
+    const std::string copy = spec_word_copy(c, p, c.reg(f.reg)), box = spec_farg_box(c, f);  // (in this order: EVAL_ORDER)
+    c.line("(if " + f.flag + " (then (if " + hit + " (then) (else " + box + " (let " + p +
            " (ptr unsigned_char) (offset " + argv + " " + num(static_cast<long long>(kV() * f.pos)) + ")) " +
-           spec_word_copy(c, p, c.reg(f.reg)) + " (set " + f.flag + " (const bool 0))))))");
+           copy + " (set " + f.flag + " (const bool 0))))))");
   }
 }
 
@@ -9202,10 +11626,14 @@ std::string spec_farg_call(Ctx &c, int m, int k, const std::string &args, std::s
     const std::string p = c.fresh(), dp = c.fresh(), bp = c.fresh(), b = c.fresh(), bdp = c.fresh(), d = c.fresh();
     pre += "(let " + p + " (ptr " + wty() + ") (offset " + argv + " " + num(static_cast<long long>(kV() * pos)) + ")) (let " +
            dp + " (ptr double) (offset " + fs + " " + num(8LL * pos) + ")) ";
-    const std::string boxed = "(let " + bp + " (ptr (ptr unsigned_char)) (offset " + p + " 0)) (let " + b +
-                              " (ptr unsigned_char) (load (ptr unsigned_char) " + bp + ")) (let " + bdp +
-                              " (ptr double) (offset " + b + " 0)) (let " + d + " double (load double " + bdp +
-                              ")) (store double " + dp + " " + d + ")";
+    std::string boxed = "(let " + bp + " (ptr (ptr unsigned_char)) (offset " + p + " 0)) (let " + b +
+                        " (ptr unsigned_char) (load (ptr unsigned_char) " + bp + ")) (let " + bdp + " (ptr double) (offset " + b +
+                        " 0)) (let " + d + " double (load double " + bdp + ")) (store double " + dp + " " + d + ")";
+    if (g_flonum) {
+      const std::string bw = c.fresh();
+      boxed = "(let " + bw + " " + wty() + " (load " + wty() + " " + p + ")) (let " + d + " double (i2f double (const long 0))) " +
+              known_flt_text(c, bw, d) + " (store double " + dp + " " + d + ")";
+    }
     if (f == nullptr) {
       pre += boxed + " ";
       continue;
@@ -9216,10 +11644,12 @@ std::string spec_farg_call(Ctx &c, int m, int k, const std::string &args, std::s
     const std::string w = c.fresh(), nz = c.fresh(), bp2 = c.fresh(), b2 = c.fresh(), bdp2 = c.fresh(), d2 = c.fresh(),
                       same = c.fresh(), yes = c.fresh(), q = c.fresh();
     post += " (if " + f->src_flag + " (then (let " + w + " " + wty() + " (load " + wty() + " " + p + ")) (let " + nz +
-            " bool (ne " + wty() + " " + w + " " + wconst(0) + ")) (if " + nz + " (then (let " + bp2 +
-            " (ptr (ptr unsigned_char)) (offset " + p + " 0)) (let " + b2 + " (ptr unsigned_char) (load (ptr unsigned_char) " +
-            bp2 + ")) (let " + bdp2 + " (ptr double) (offset " + b2 + " 0)) (let " + d2 + " double (load double " + bdp2 +
-            ")) (let " + same + " long (call long &\"mrbbc_flt_same\" " + d2 + " " + f->src_d + ")) (let " + yes +
+            " bool (ne " + wty() + " " + w + " " + wconst(0) + ")) (if " + nz + " (then " +
+            (g_flonum ? "(let " + d2 + " double (i2f double (const long 0))) " + known_flt_text(c, w, d2)
+                      : "(let " + bp2 + " (ptr (ptr unsigned_char)) (offset " + p + " 0)) (let " + b2 +
+                            " (ptr unsigned_char) (load (ptr unsigned_char) " + bp2 + ")) (let " + bdp2 + " (ptr double) (offset " +
+                            b2 + " 0)) (let " + d2 + " double (load double " + bdp2 + "))") +
+            " (let " + same + " long (call long &\"mrbbc_flt_same\" " + d2 + " " + f->src_d + ")) (let " + yes +
             " bool (ne long " + same + " (const long 0))) (if " + yes + " (then (let " + q + " (ptr " + wty() + ") (offset " +
             c.reg(static_cast<unsigned>(f->src)) + " 0)) " + rc_count(w) + "(store " + wty() + " " + q + " " + w + ") (set " + f->src_flag +
             " (const bool 0))))))))";

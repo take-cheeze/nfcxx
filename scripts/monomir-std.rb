@@ -1406,12 +1406,17 @@ module MonomirStd
   #   (*b.0 .0 .0)   what a Box points to, through its Unique and NonNull: field 0 of the model's record
   #   vec![a, b]     an allocation, a store of the array through it and a transmute to a Box: Box::new of the array
   #   {{{MAKEDST b.0 .0 .0, n}}, b.1}   Box<[T; N]> as Box<[T]>: a call of UNSIZE
+  # Returns the body and whether it still says what the program computes: a Box of a sized value does, as that value;
+  # a boxed slice or a recursive type is a model.
   def self.rewrite_boxes(body, types, locals, params)
     body = allocated_boxes(body, types, locals)
+    sized = body
     body = unsize_boxes(body, types, locals)
     body = slice_places(body, types, locals, params)
+    exact = body == sized
     body = body.each_line.map { |ln| ln.include?('.0 .0)') ? box_places(ln, types, locals, params) : ln }.join if body.include?('.0 .0)')
-    MonomirRecursive.rewrite(body, types, locals, params)
+    rewritten = MonomirRecursive.rewrite(body, types, locals, params)
+    [rewritten, exact && rewritten == body]
   end
 
   # The innermost `(*P.0 .0 .0)` of LINE with P a modelled Box becomes `P.0`, until none is left.

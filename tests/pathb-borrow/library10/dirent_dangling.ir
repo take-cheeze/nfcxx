@@ -1,0 +1,68 @@
+(ir-module "dirent_dangling.cpp" (layout (short 2) (int 4) (long 8) (long_long 8) (pointer 8) (float 4) (double 8) (long_double 16)))
+(borrow-layout (struct "dirent") 280 8 (field "d_ino" 0 unsigned_long) (field "d_off" 8 long) (field "d_reclen" 16 unsigned_short) (field "d_type" 18 unsigned_char) (field "d_name" 19 (array 256 char)))
+(data "const" (const (array 2 (const char))) (string "/\000"))
+
+(function "main"
+  (ret int)
+  (params)
+  (slot "d" (ptr (struct "__dirstream")) 8 8)
+  (slot "p" (ptr (const char)) 8 8)
+  (slot "e" (ptr (struct "dirent")) 8 8)
+  (slot "name" (array 2 char) 2 1)
+  (decl $"d" val)
+  (let %0 (ptr (struct "__dirstream")) (call (ptr (struct "__dirstream")) &"opendir" @"const"))
+  (store (ptr (struct "__dirstream")) $"d" %0)
+  (let %1 (ptr (struct "__dirstream")) (load (ptr (struct "__dirstream")) $"d"))
+  (let %2 bool (eq (ptr (struct "__dirstream")) %1 (null (ptr (struct "__dirstream")))))
+  (if %2
+    (then
+      (block
+        (scope-end $"d")
+        (return (const int 0)))))
+  (decl $"p" val)
+  (store (ptr (const char)) $"p" (null (ptr (const char))))
+  (block
+    (decl $"e" val)
+    (let %3 (ptr (struct "__dirstream")) (load (ptr (struct "__dirstream")) $"d"))
+    (let %4 (ptr (struct "dirent")) (call (ptr (struct "dirent")) &"readdir" %3))
+    (store (ptr (struct "dirent")) $"e" %4)
+    (let %5 (ptr (struct "dirent")) (load (ptr (struct "dirent")) $"e"))
+    (let %6 bool (ne (ptr (struct "dirent")) %5 (null (ptr (struct "dirent")))))
+    (if %6
+      (then
+        (block
+          (decl $"name" val)
+          (store char $"name" (const char 0))
+          (let %7 (ptr char) (offset $"name" 1))
+          (store char %7 (const char 0))
+          (let %8 (ptr (struct "dirent")) (load (ptr (struct "dirent")) $"e"))
+          (nonnull %8)
+          (let %9 (ptr (array 256 char)) (offset %8 19))
+          (let %10 (ptr char) (bitcast (ptr char) %9))
+          (bounds (const int 0) 256)
+          (let %11 (ptr char) (index %10 (const int 0) 1))
+          (let %12 char (load char %11))
+          (let %13 (ptr char) (bitcast (ptr char) $"name"))
+          (store char %13 %12)
+          (let %14 (ptr char) (bitcast (ptr char) $"name"))
+          (let %15 (ptr (const char)) (bitcast (ptr (const char)) %14))
+          (store (ptr (const char)) $"p" %15)
+          (scope-end $"name"))))
+    (scope-end $"e"))
+  (let %16 (ptr (struct "__dirstream")) (load (ptr (struct "__dirstream")) $"d"))
+  (let %17 int (call int &"closedir" %16))
+  (let %18 (ptr (const char)) (load (ptr (const char)) $"p"))
+  (let %19 bool (ne (ptr (const char)) %18 (null (ptr (const char)))))
+  (let %20 int (const int 0))
+  (if %19
+    (then
+      (let %21 (ptr (const char)) (load (ptr (const char)) $"p"))
+      (nonnull %21)
+      (let %22 char (load char %21))
+      (let %23 int (iconv int %22))
+      (set %20 %23))
+    (else
+      (set %20 (const int 0))))
+  (scope-end $"p")
+  (scope-end $"d")
+  (return %20))

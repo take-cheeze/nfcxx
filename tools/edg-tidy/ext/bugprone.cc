@@ -1,4 +1,6 @@
 /* bugprone: see ext.h. */
+#include <cstdlib>
+#include <cstring>
 #include "ext.h"
 
 #include <cctype>
@@ -38,10 +40,163 @@ std::string comparable(const std::string &n) {
 }
 
 /* `at` is an argument; the check is about the `name=` comment before it. */
+/* The Comment*Literals and Comment*InitLists options: the argument at `at` has no
+   comment naming its parameter. */
+bool missing_comment(const SourceBuffer &buf, size_t at, const char *param, Diagnostic &d) {
+  const std::string &s = buf.text;
+  const char *check = "bugprone-argument-comment";
+  auto on = [&](const char *option) { return option_bool(check, option, false); };
+  auto quoted_end = [&](size_t q) {
+    const char quote = s[q];
+    for (++q; q < s.size() && s[q] != quote; ++q) {
+      if (s[q] == '\\') ++q;
+    }
+    return q + 1;
+  };
+  size_t p = at;
+  if (p < s.size() && (s[p] == '-' || s[p] == '+')) p = skip_space(s, p + 1);
+  size_t word = p;
+  while (word < s.size() && word_char(s[word])) ++word;
+  const std::string head = s.substr(p, word - p);
+  const char *kind = nullptr;
+  bool literal = true;
+  size_t end = word;
+  if (p >= s.size()) return false;
+  if (head == "true" || head == "false") kind = "CommentBoolLiterals";
+  else if (head == "nullptr") kind = "CommentNullPtrs";
+  else if (isdigit(static_cast<unsigned char>(s[p])) || (s[p] == '.' && isdigit(static_cast<unsigned char>(s[p + 1])))) {
+    while (end < s.size() && (word_char(s[end]) || s[end] == '.' || s[end] == '\'' ||
+                              ((s[end] == '+' || s[end] == '-') && strchr("eEpP", s[end - 1]) != nullptr))) {
+      ++end;
+    }
+    const std::string number = s.substr(p, end - p);
+    const bool hex = number.compare(0, 2, "0x") == 0 || number.compare(0, 2, "0X") == 0;
+    if (number.find('_') != std::string::npos) kind = "CommentUserDefinedLiterals";
+    else if (number.find('.') != std::string::npos || (!hex && number.find_first_of("eE") != std::string::npos)) {
+      kind = "CommentFloatLiterals";
+    } else {
+      kind = "CommentIntegerLiterals";
+    }
+  } else if (s[p] == '\'' || ((head == "L" || head == "u" || head == "U" || head == "u8") && s[word] == '\'')) {
+    kind = "CommentCharacterLiterals";
+    end = quoted_end(s[p] == '\'' ? p : word);
+  } else if (s[p] == '"' || ((head == "L" || head == "u" || head == "U" || head == "u8") && s[word] == '"')) {
+    kind = "CommentStringLiterals";
+    end = quoted_end(s[p] == '"' ? p : word);
+  } else if ((head == "R" || head == "LR" || head == "uR" || head == "UR" || head == "u8R") && s[word] == '"') {
+    kind = "CommentStringLiterals";
+    const size_t open = s.find('(', word);
+    if (open == std::string::npos) return false;
+    const size_t close = s.find(")" + s.substr(word + 1, open - word - 1) + "\"", open);
+    if (close == std::string::npos) return false;
+    end = close + open - word + 1;
+  } else {
+    literal = false;
+    size_t q = word;
+    while (q + 1 < s.size() && s[q] == ':' && s[q + 1] == ':') {
+      for (q += 2; q < s.size() && word_char(s[q]); ++q) {
+      }
+    }
+    q = skip_space(s, q);
+    if (q >= s.size() || s[q] != '{') return false;
+    kind = q == p ? "CommentAnonymousInitLists" : "CommentTypedInitLists";
+    int depth = 0;
+    for (end = q; end < s.size(); ++end) {
+      if (s[end] == '{') ++depth;
+      else if (s[end] == '}' && --depth == 0) break;
+    }
+    ++end;
+  }
+  end = skip_space(s, end);
+  if (end >= s.size() || (s[end] != ',' && s[end] != ')') || !on(kind)) return false;
+  const size_t before = skip_space_back(s, at);
+  if (before == 0 || (s[before - 1] != '(' && s[before - 1] != ',' && s[before - 1] != '{')) return false;
+  if (s[end] == ')' && s[before - 1] != ',' && on("IgnoreSingleArgument")) return false;
+  /* `f((1))`: the argument is the parenthesized expression. */
+  if (s[before - 1] == '(') {
+    const size_t outer = skip_space_back(s, before - 1);
+    if (outer > 0 && (s[outer - 1] == '(' || s[outer - 1] == ',')) return false;
+  }
+  d.message = std::string("argument comment missing for ") + (literal ? "literal " : "") + "argument '" + param + "'";
+  return true;
+}
+
+/* Argument `index` of the call whose '(' is the first at or after `at`. */
+size_t argument_start(const std::string &s, size_t at, int index) {
+  size_t p = s.find('(', at);
+  if (p == std::string::npos) return p;
+  int depth = 0;
+  for (++p; p < s.size() && index > 0; ++p) {
+    const char c = s[p];
+    if (c == '(' || c == '{' || c == '[') ++depth;
+    else if (c == ')' || c == '}' || c == ']') --depth;
+    else if (c == ',' && depth == 0) --index;
+  }
+  /* The comment written for it comes first. */
+  for (p = skip_space(s, p); s.compare(p, 2, "/*") == 0;) {
+    const size_t end = s.find("*/", p + 2);
+    if (end == std::string::npos) return end;
+    p = skip_space(s, end + 2);
+  }
+  return p;
+}
+
+/* `T()` or `T(a, b)` at `at`: the comment a parenthesized temporary lacks. */
+bool missing_temporary_comment(const SourceBuffer &buf, size_t at, const char *param, Diagnostic &d) {
+  const std::string &s = buf.text;
+  if (!option_bool("bugprone-argument-comment", "CommentParenthesizedTemporaries", false)) return false;
+  size_t p = at;
+  while (p < s.size() && (word_char(s[p]) || s[p] == ':')) ++p;
+  if (p == at) return false;
+  p = skip_space(s, p);
+  int angle = 0;
+  if (p < s.size() && s[p] == '<') {
+    do {
+      if (s[p] == '<') ++angle;
+      else if (s[p] == '>') --angle;
+      ++p;
+    } while (p < s.size() && angle > 0);
+    p = skip_space(s, p);
+  }
+  if (p >= s.size() || s[p] != '(') return false;
+  int depth = 0;
+  bool comma = false, empty = skip_space(s, p + 1) < s.size() && s[skip_space(s, p + 1)] == ')';
+  for (; p < s.size(); ++p) {
+    if (s[p] == '(' || s[p] == '{' || s[p] == '[' || s[p] == '<') ++depth;
+    else if (s[p] == ')' || s[p] == '}' || s[p] == ']' || s[p] == '>') {
+      if (--depth == 0 && s[p] == ')') break;
+    } else if (s[p] == ',' && depth == 1) comma = true;
+  }
+  if (!empty && !comma) return false;
+  p = skip_space(s, p + 1);
+  const size_t before = skip_space_back(s, at);
+  if (p >= s.size() || (s[p] != ',' && s[p] != ')') || before == 0 || (s[before - 1] != '(' && s[before - 1] != ',')) {
+    return false;
+  }
+  if (s[p] == ')' && s[before - 1] != ',' && option_bool("bugprone-argument-comment", "IgnoreSingleArgument", false)) {
+    return false;
+  }
+  d.message = std::string("argument comment missing for argument '") + param + "'";
+  return true;
+}
+
 bool argument_comment(const SourceBuffer &buf, size_t at, const char *param, Diagnostic &d) {
   const std::string &s = buf.text;
+  if (param == nullptr) return false;
+  if (*param == '\001') {
+    char *name = nullptr;
+    const long index = std::strtol(param + 1, &name, 10);
+    at = argument_start(s, at, static_cast<int>(index));
+    if (at == std::string::npos || at >= s.size() || s[at] != '{') return false;
+    move_to(buf, at, d);
+    param = name + 1;
+  }
+  const bool temporary = *param == '\002';
+  if (temporary) ++param;
   const size_t end = skip_space_back(s, at);
-  if (param == nullptr || end < 4 || s.compare(end - 2, 2, "*/") != 0) return false;
+  if (end < 4 || s.compare(end - 2, 2, "*/") != 0) {
+    return temporary && missing_temporary_comment(buf, at, param, d) ? true : missing_comment(buf, at, param, d);
+  }
   const size_t open = s.rfind("/*", end - 2);
   if (open == std::string::npos) return false;
   size_t p = skip_space(s, open + 2);
@@ -50,7 +205,10 @@ bool argument_comment(const SourceBuffer &buf, size_t at, const char *param, Dia
   const std::string word = s.substr(from, p - from);
   p = skip_space(s, p);
   if (word.empty() || p >= end - 2 || s[p] != '=' || skip_space(s, p + 1) != end - 2) return false;
-  if (comparable(word) == comparable(param)) return false;
+  if (option_bool("bugprone-argument-comment", "StrictMode", false) ? word == param
+                                                                    : comparable(word) == comparable(param)) {
+    return false;
+  }
   d.message = "argument name '" + word + "' in comment does not match parameter name '" + param +
               "'";
   move_to(buf, open, d);
@@ -95,7 +253,11 @@ long list_length(const std::string &s, size_t open) {
 /* `at` is a variable's name; `entity` is "array bound:enum name". */
 bool enum_initializer(const SourceBuffer &buf, size_t at, const char *entity, Diagnostic &d) {
   if (entity == nullptr) return false;
-  const std::string e = entity;
+  std::string e = entity;
+  /* A member's initializer may also be `name()` or `name{}`. */
+  const bool member = !e.empty() && (e[0] == 'm' || e[0] == 'n');
+  const bool parens = member && e[0] == 'm'; /* a struct needs braces */
+  if (member) e.erase(0, 1);
   const size_t colon = e.find(':');
   const std::string bound = e.substr(0, colon), type = e.substr(colon + 1);
   const std::string &s = buf.text;
@@ -110,15 +272,21 @@ bool enum_initializer(const SourceBuffer &buf, size_t at, const char *entity, Di
   const bool assigned = p < s.size() && s[p] == '=';
   if (assigned) p = skip_space(s, p + 1);
   if (p >= s.size()) return false;
-  if (s[p] == '{') {
+  if (member && ((s[p] == '(' && parens) || (s[p] == '{' && !assigned))) {
+    /* `name(Enum())` and `name{Enum{}}` are reported at the inner value. */
+    const size_t q = skip_space(s, p + 1);
+    if (s.compare(q, type.size(), type) == 0) p = q;
+  }
+  if (s[p] == '{' || (parens && s[p] == '(')) {
     const long n = list_length(s, p);
     if (n < 0 || (bound.empty() ? n != 0 : n >= atol(bound.c_str()))) return false;
-  } else if (assigned && s.compare(p, type.size(), type) == 0) {
+  } else if ((assigned || member) && s.compare(p, type.size(), type) == 0) {
     const size_t q = skip_space(s, p + type.size());
     const size_t r = q < s.size() ? skip_space(s, q + 1) : q;
     if (r >= s.size() || !((s[q] == '(' && s[r] == ')') || (s[q] == '{' && s[r] == '}'))) {
       return false;
     }
+    if (s[q] == '{') p = q; /* `Enum{}` is at its brace */
   } else {
     return false;
   }
@@ -128,6 +296,10 @@ bool enum_initializer(const SourceBuffer &buf, size_t at, const char *entity, Di
 
 bool post(const SourceBuffer &buf, size_t at, const char *entity, Diagnostic &d) {
   if (d.check == "bugprone-argument-comment") return argument_comment(buf, at, entity, d);
+  if (d.check == "bugprone-multi-level-implicit-pointer-conversion" &&
+      !option_bool(d.check, "EnableInC", true) && buf.path.size() > 2 && buf.path.compare(buf.path.size() - 2, 2, ".c") == 0) {
+    return false;
+  }
   if (d.check == "bugprone-misleading-setter-of-reference") return declaration_start(buf, at, d);
   if (d.check == "bugprone-invalid-enum-default-initialization") {
     return enum_initializer(buf, at, entity, d);
@@ -295,8 +467,17 @@ void moves_of(const TokenPass &pass, size_t open, size_t close, const std::strin
       }
       continue;
     }
-    if (is(t, i, "std") && is(t, i + 1, "::") && is(t, i + 2, "move") && is(t, i + 3, "(") &&
-        i + 5 < t.size() && t[i + 4].text == name && is(t, i + 5, ")")) {
+    /* `move(x)` after `using std::move;` or `using namespace std;` too. */
+    bool bare = false;
+    if (is(t, i, "move") && is(t, i + 1, "(") && i > 0 && !is(t, i - 1, "::") && !is(t, i - 1, ".") &&
+        !is(t, i - 1, "->") && i + 3 < t.size() && t[i + 2].text == name && is(t, i + 3, ")")) {
+      for (size_t u = 0; u + 3 < i && !bare; ++u) {
+        bare = is(t, u, "using") && ((is(t, u + 1, "std") && is(t, u + 2, "::") && is(t, u + 3, "move")) ||
+                                     (is(t, u + 1, "namespace") && is(t, u + 2, "std")));
+      }
+    }
+    if (bare || (is(t, i, "std") && is(t, i + 1, "::") && is(t, i + 2, "move") && is(t, i + 3, "(") &&
+                 i + 5 < t.size() && t[i + 4].text == name && is(t, i + 5, ")"))) {
       pass.report(t[i], "bugprone-move-forwarding-reference",
                   "forwarding reference passed to std::move(), which may unexpectedly cause "
                   "lvalues to be moved; use std::forward() instead");
@@ -449,15 +630,18 @@ void forward_declarations(const TokenPass &pass) {
       referenced = referenced || u == d.ns || declared_in.count(u) == 0;
     }
     if (referenced) continue;
-    const Record *o = def != nullptr ? def : twin;
-    const std::string other_ns = o->ns.empty() ? "(global)" : o->ns;
-    pass.report(t[d.tok], "bugprone-forward-declaration-namespace",
-                def != nullptr
-                    ? "no definition found for '" + name + "', but a definition with the same name '" +
-                          name + "' found in another namespace '" + other_ns + "'"
-                    : "declaration '" + name +
-                          "' is never referenced, but a declaration with the same name found in "
-                          "another namespace '" + other_ns + "'");
+    const auto say = [&](const Record *o, bool definition) {
+      const std::string other_ns = o->ns.empty() ? "(global)" : o->ns;
+      pass.report(t[d.tok], "bugprone-forward-declaration-namespace",
+                  definition ? "no definition found for '" + name + "', but a definition with the same name '" +
+                                   name + "' found in another namespace '" + other_ns + "'"
+                             : "declaration '" + name +
+                                   "' is never referenced, but a declaration with the same name found in "
+                                   "another namespace '" + other_ns + "'");
+    };
+    /* A namespace that declares and defines the name gets both messages. */
+    if (twin != nullptr && (def == nullptr || def->ns == twin->ns)) say(twin, false);
+    if (def != nullptr) say(def, true);
   }
 }
 

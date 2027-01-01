@@ -45,6 +45,7 @@ tests/ffi/run.sh          # nfcffi (lib/ffi): C compiled at run time, called thr
 ./nfcxx --bundle-libs x.cpp -o x # copy libstdc++, libgcc_s and the program's own .so files into x (also -shared, nfcc; docs/notes/bundle.md)
 ./nfcxx nix develop       # a user-space Nix for flakes: build, run, shell, develop, flake ... without root, daemon or /nix (docs/notes/nix.md)
 tests/nix/run.sh          # nfcxx nix: language, store paths, sandboxed builds, flakes; compared with stock nix when it is there
+./nfcxx container --wayland foot # on a Mac: a Linux program in an Apple container VM, --x11 or --wayland for windows (docs/notes/container.md)
 tests/bundle/run.sh       # nfcbundle: bundled executables and shared objects run without their libraries (both backends)
 LIBTORCH=dir tests/bundle/torch.sh # libtorch with CUDA bundled into one 2.4 GB program, plugins through --bundle-stubs (by hand)
 ./nfcc app.c -lcuda -o app   # -lcuda (or CMake's CUDA::cuda_driver) goes through libcudart: no libcuda.so.1 to link or start (docs/notes/cuda-driver.md)
@@ -64,8 +65,10 @@ tests/ast/tier_jit.sh     # nfcast's tier on its pathb-jit route (NFCAST_TIER_JI
 tests/ast/tier_il.sh      # nfcast's tier on its IL route (NFCAST_TIER_JIT=il: the tier writes a hot kernel's IL itself and tools/pathb-jit compiles it in the host, no child process at all); run by tests/ast/run.sh
 tests/nfcast-py/run.sh    # nfcast-py (lib/ast/py): a Python subset on heap frames whose calls a host function can suspend and resume, checked against CPython 3.14 and through its host API (docs/notes/nfcast-py.md)
 tests/nfcast-js/run.sh    # nfcast-js (lib/ast/js): a JavaScript subset on heap frames for rpg-maker-clone's MV / MZ engine, checked against Node.js 22 and through its host API (docs/notes/nfcast-js.md)
-tests/nfcast-cmake/run.sh # nfcast-cmake (lib/ast/cmake): the CMake language with a dependency graph (concurrent processes, inferred from their paths), layered variables and shared properties, checked against CMake 3.28 (docs/notes/nfcast-cmake.md)
+tests/nfcast-cmake/run.sh # nfcast-cmake (lib/ast/cmake) and its command line, nfcxx cmake (tools/cmake): the CMake language with a dependency graph (concurrent processes, inferred from their paths), layered variables and shared properties, checked against CMake 3.28 (docs/notes/nfcast-cmake.md)
 tests/nfcast-nix/run.sh   # nfcast-nix (lib/ast/nix): the Nix language, evaluated lazily, checked through its host API; "nfcxx nix" evaluates with it (docs/notes/nfcast-nix.md)
+scripts/sycl-build.rb --amp --backend=vulkan --cxx=./nfcxx prog.cpp -o prog # C++ AMP (<amp.h>, lib/amp) as SYCL kernels; --cpu for plain loops (docs/notes/amp.md)
+tests/amp/run.sh          # C++ AMP programs on the host path and on a Vulkan device (lavapipe will do)
 scripts/sycl-build.rb prog.cpp -o prog  # SYCL 2020 subset (lib/sycl): kernels to WGSL, run through WebGPU; --cpu for plain loops (docs/notes/sycl-webgpu.md)
 tests/sycl/run.sh         # SYCL programs on the host path and on WebGPU (Chromium/SwiftShader through Playwright), traps and refusals
 scripts/elvm-build.rb prog.cpp -o prog.eir  # C/C++ to ELVM's EIR (Brainfuck, Whitespace, sed, TeX, ... through ELVM's elc); integers only (docs/notes/elvm.md)

@@ -1,0 +1,2 @@
+3
+refused: bit-field access outside the bit-fields of the semantic layout

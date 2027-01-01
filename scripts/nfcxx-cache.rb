@@ -4,7 +4,7 @@
 # tests/nfcxx-cache/run.sh). Without a cache directory nfcxx starts no Ruby.
 #
 #   ruby scripts/nfcxx-cache.rb lookup --cache-dir=DIR [--cache-log=FILE] --out=OUT --src=SRC --cwd=DIR
-#                                      [--cpp=ARG]... [--arg=ARG]... [--var=NAME=VALUE]...
+#                                      [--cpp=ARG]... [--arg=ARG]... [--var=NAME=VALUE]... [--fe=WORD]...
 #   ruby scripts/nfcxx-cache.rb hit --out=OUT --entry=DIR
 #   ruby scripts/nfcxx-cache.rb store --out=OUT --entry=DIR
 #
@@ -13,6 +13,9 @@
 # "$NFCXX_CXX -M ARG... SRC" (--cpp gives the ARGs; stderr is dropped), its header list is hashed with the rest of the key,
 # and the key is the first 40 hex digits of the SHA-256 of the key inputs. stdout is the --cache-log block when --cache-log
 # is given (the text nfcxx's cache_log appends: the key inputs, the key, hit or miss), then one line "hit KEY" or "miss KEY".
+# The host preprocessor is not the front end (__EDG__, the front end's flags, __has_include), so the --fe words, the
+# front end's own preprocessing command for this compile, run too: the key takes its output and every file its line
+# markers name. A unit whose asm has .incbin or .include is not cached: the assembler reads that file, unseen here.
 # Nothing is printed when the compile is not cached or its headers cannot be listed.
 # hit: exit 0 when the entry holds an object: the object goes to OUT, and the entry's .ti and .ii beside it (OUT's own .ti and
 # .ii are removed first). Exit 1 when the entry holds no object, with nothing changed.
@@ -32,6 +35,7 @@ require "digest"
 require "fileutils"
 require "find"
 require "open3"
+require "tempfile"
 
 ROOT = File.expand_path("..", __dir__)
 
@@ -43,7 +47,8 @@ ROOT = File.expand_path("..", __dir__)
 KEY_ENV_LEFT_OUT = %w[NFCXX_CACHE_LOG NFCXX_CACHE_REMOTE NFCXX_TIME_LOG NFCXX_TRACE NFCXX_TRACE_OWNER NFCXX_TRACE_UNIT
                       NFCXX_TRACE_PENDING NFCXX_TMP_OWNED NFCXX_FALLBACK_MARKER NFCXX_OWNED_CUDATMP NFCXX_OWNED_TMP
                       NFCXX_OWNED_CTMP NFCXX_OWNED_PTMP NFCXX_OWNED_ECCP NFCXX_LOOP_STATUS NFCXX_LOOP_STATE
-                      NFCXX_BORROWCK_CACHE NFCXX_BORROWCK_JOBS].freeze
+                      NFCXX_BORROWCK_CACHE NFCXX_BORROWCK_JOBS
+                      NFCXX_BORROWCK_HEAP_CACHE].freeze
 # the handoff prefixes: the setup records the Ruby driver passes the body (NFCXX_SETUP_*), unset by the body when it reads them
 KEY_ENV_LEFT_OUT_PREFIXES = %w[NFCXX_SETUP_].freeze
 
@@ -205,13 +210,48 @@ rescue SystemCallError
   nil
 end
 
+# The front end's preprocessing command started, its stdout in a file, so that it runs while the lookup hashes:
+# [pid, file], or nil without a command or when it cannot run.
+def frontend_start(opt)
+  return nil if opt[:fe].empty?
+
+  out = Tempfile.new("nfcxx-fe")
+  [Process.spawn(*opt[:fe], out: out.path, err: File::NULL), out]
+rescue SystemCallError
+  nil
+end
+
+# The key lines of the front end's preprocessing: its output's hash and each file the line markers name. [] without
+# a command; nil when the unit cannot be cached.
+def frontend_lines(opt, job)
+  return [] if opt[:fe].empty?
+  return nil unless job
+
+  pid, file = job
+  return nil unless Process.wait2(pid)[1].success?
+
+  out = File.binread(file.path)
+  return nil if out.match?(/\.incbin\b|\.include\s+\\?"/n)
+
+  files = out.scan(/^# *(?:line )?\d+ "((?:[^"\\\n]|\\.)*)"/n).map { |m| m[0].gsub(/\\(.)/n) { Regexp.last_match(1) } }.uniq
+  ["front end: #{sha_line(out)}"] + files.filter_map do |f|
+    path = File.expand_path(f.dup.force_encoding(Encoding::UTF_8), opt[:cwd])
+    "#{path} #{sha_line(File.binread(path))}" if File.file?(path)
+  end
+rescue SystemCallError
+  nil
+end
+
 def lookup(opt)
   return unless eligible?(opt)
 
+  job = frontend_start(opt)
   deps = dependency_text(opt)
-  return if deps.nil?
+  inputs = deps && key_inputs(opt, deps)
+  fe = frontend_lines(opt, job)
+  return if inputs.nil? || fe.nil?
 
-  inputs = key_inputs(opt, deps)
+  inputs = [inputs, *fe].join("\n")
   key = Digest::SHA256.hexdigest(inputs + "\n")[0, 40]
   state = File.file?(File.join(opt[:cache_dir], "objects", key, "obj")) ? "hit" : "miss"
   puts "== #{opt[:out]} (#{opt[:src]})\n#{inputs}\nkey #{key}\n#{state}" unless opt[:cache_log].empty?
@@ -256,7 +296,7 @@ end
 
 def parse(argv)
   cmd, *rest = argv
-  opt = { args: [], cpp: [], vars: {}, cache_dir: "", cache_log: "", out: "", src: "", cwd: Dir.pwd, entry: "" }
+  opt = { args: [], cpp: [], fe: [], vars: {}, cache_dir: "", cache_log: "", out: "", src: "", cwd: Dir.pwd, entry: "" }
   rest.each do |a|
     case a
     when /\A--cache-dir=(.*)\z/m then opt[:cache_dir] = Regexp.last_match(1)
@@ -267,6 +307,7 @@ def parse(argv)
     when /\A--entry=(.*)\z/m then opt[:entry] = Regexp.last_match(1)
     when /\A--arg=(.*)\z/m then opt[:args] << Regexp.last_match(1)
     when /\A--cpp=(.*)\z/m then opt[:cpp] << Regexp.last_match(1)
+    when /\A--fe=(.*)\z/m then opt[:fe] << Regexp.last_match(1)
     when /\A--var=([^=]*)=(.*)\z/m then opt[:vars][Regexp.last_match(1)] = Regexp.last_match(2)
     else raise Fatal, "usage: nfcxx-cache.rb lookup|hit|store [options] (got #{a})"
     end

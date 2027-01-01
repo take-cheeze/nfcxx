@@ -10,6 +10,9 @@
 (borrow-layout (struct "_Z3OptIlE") 16 8 (field "<base0>" 0 (struct "_Z8Opt_baseIlE")))
 (borrow-layout (struct "Holder") 32 8 (field "a" 0 int) (field "o" 4 (struct "_Z3OptIiE")) (field "p" 16 (struct "_Z3OptIlE")))
 (borrow-layout (struct "Reuse_base") 16 8 (field "x" 0 long) (field "c" 8 char))
+(borrow-layout (struct "Reuse") 16 8 (field "<base0>" 0 (struct "Reuse_base") 9) (field "d" 9 char))
+(borrow-layout (union "_ZN12Payload_baseIiE7StorageE") 4 4 (field "<union0>" 0 (union-of 4 4 (struct "Empty_byte") int)))
+(borrow-layout (union "_ZN12Payload_baseIlE7StorageE") 8 8 (field "<union0>" 0 (union-of 8 8 (struct "Empty_byte") long)))
 
 (function "_Z3useP6HolderP5Reuse"
   (ret int)

@@ -4,7 +4,7 @@
 #   tests/driver-suites.sh [NAME...]    all of them, or tests/NAME only
 #   JOBS=N                              how many run at a time (default: the number of CPUs)
 # A suite is a directory's run.sh; a directory without one is named in the table below, so a new directory cannot be missed.
-# tests/driver-mrbbc is left out: it checks the compiled helpers and has its own steps in CI.
+# tests/driver-mrbbc is left out: it checks the compiled helpers and has its own line in CI (the driver suites' leg).
 set -u
 cd "$(dirname "$0")/.." || exit 1
 command_of() {  # command_of NAME: the suite's command, or nothing for a directory that holds only data

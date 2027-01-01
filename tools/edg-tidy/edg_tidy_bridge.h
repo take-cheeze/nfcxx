@@ -132,8 +132,11 @@ typedef enum {
 typedef struct {
   int check_kind;      /* EdgSemanticCheckKind */
   const char *check;   /* static check name string */
-  uint32_t line;       /* 1-based line in primary file */
-  uint32_t col;        /* 1-based column in primary file */
+  uint32_t line;       /* 1-based line in its file */
+  uint32_t col;        /* 1-based column in its file */
+  int header;          /* -1 for the primary file, else an index into the
+                          headers of edg_tidy_analyze_file.  An entry with a
+                          NULL check says the analysis of that header crashed. */
   char *message;       /* heap-allocated diagnostic message */
   char *entity_name;   /* optional entity name (heap-allocated or NULL) */
 } EdgSemanticDiag;
@@ -146,9 +149,11 @@ int edg_tidy_lex_file(const char *path, int is_cpp, int is_cuda,
 void edg_tidy_free_tokens(EdgRawToken *tokens, size_t count);
 
 /* Tier 2: Runs full EDG front end with `argc`/`argv` and collects semantic IL
-   diagnostics for declarations/definitions in the primary source file only.
+   diagnostics for declarations/definitions in the primary source file and in
+   the `headers` (absolute paths) that the translation unit reads.
    Returns EDG_MAIN exit status (0 on clean parse, non-zero if parse errors). */
 int edg_tidy_analyze_file(int argc, char **argv,
+                          const char *const *headers, size_t header_count,
                           EdgSemanticDiag **out_diags, size_t *out_count);
 
 void edg_tidy_free_diags(EdgSemanticDiag *diags, size_t count);
@@ -156,6 +161,7 @@ void edg_tidy_free_diags(EdgSemanticDiag *diags, size_t count);
 /* CheckOptions, for checks in the EDG tree (defined in config.cc). The string
    form returns NULL when the option is not set. */
 const char *edg_tidy_option(const char *check, const char *name);
+int edg_tidy_option_exact(const char *name, const char *option, int def);
 long long edg_tidy_option_int(const char *check, const char *name, long long def);
 int edg_tidy_option_bool(const char *check, const char *name, int def);
 /* Regex search, for option values (the EDG tree is built without exceptions). */
@@ -164,5 +170,8 @@ int edg_tidy_regex_found(const char *pattern, const char *text);
 #ifdef __cplusplus
 }
 #endif
+
+/* False under -fno-threadsafe-statics. */
+extern bool edg_tidy_threadsafe_statics;
 
 #endif /* EDG_TIDY_BRIDGE_H */

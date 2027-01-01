@@ -1714,6 +1714,18 @@
     (scalar 0 bool (const bool 0x0))))
 (global "_ZSt16is_convertible_vIRKbbE" (const bool) 1 1 (weak) (init
     (scalar 0 bool (const bool 1))))
+(global "_ZSt20is_copy_assignable_vIKbE" (const bool) 1 1 (weak) (init
+    (scalar 0 bool (const bool 0))))
+(global "_ZSt15is_assignable_vIRbRKbE" (const bool) 1 1 (weak) (init
+    (scalar 0 bool (const bool 1))))
+(global "_ZSt15is_assignable_vIRmRKmE" (const bool) 1 1 (weak) (init
+    (scalar 0 bool (const bool 1))))
+(global "_ZSt15is_assignable_vIRKbbE" (const bool) 1 1 (weak) (init
+    (scalar 0 bool (const bool 0))))
+(global "_ZSt15is_assignable_vIRbbE" (const bool) 1 1 (weak) (init
+    (scalar 0 bool (const bool 1))))
+(global "_ZSt15is_assignable_vIRmmE" (const bool) 1 1 (weak) (init
+    (scalar 0 bool (const bool 1))))
 (global "_ZSt18is_constructible_vIbJbEE" (const bool) 1 1 (weak) (init
     (scalar 0 bool (const bool 1))))
 (global "_ZSt18is_constructible_vIbJRKbEE" (const bool) 1 1 (weak) (init
@@ -1977,6 +1989,9 @@
 (global "_ZN6__pstl9execution2v19par_unseqE" (const (struct "_ZN6__pstl9execution2v127parallel_unsequenced_policyE")) 1 1 (weak) (init))
 (global "_ZN6__pstl9execution2v15unseqE" (const (struct "_ZN6__pstl9execution2v118unsequenced_policyE")) 1 1 (weak) (init))
 (global "__dso_handle" (ptr void) 8 8 (extern))
+(global "c" (const (array 2 (const int))) 8 4 (static) (init
+    (scalar 0 int (const int 10))
+    (scalar 4 int (const int 20))))
 (global "tmp.16" (struct "_ZSt15strong_ordering") 1 1 (static) (init
     (scalar 0 signed_char (const signed_char -1))))
 (global "tmp.17" (struct "_ZSt15strong_ordering") 1 1 (static) (init
@@ -2799,20 +2814,21 @@
   (slot "x.1" int 4 4)
   (slot "x.2" int 4 4)
   (slot "x.3" int 4 4)
+  (slot "tmp" (ptr (const (array 2 (const int)))) 8 8)
   (slot "x.4" int 4 4)
   (slot "x.5" int 4 4)
-  (slot "tmp" (struct "P") 12 4)
-  (slot "tmp.1" int 4 4)
+  (slot "tmp.1" (struct "P") 12 4)
+  (slot "tmp.2" int 4 4)
   (slot "sz" (const (ptr void)) 8 8)
   (slot "letters" int 4 4)
   (slot "p" (ptr int) 8 8)
-  (slot "tmp.2" (ptr (const (struct "_ZNSt4meta6__impl15replicator_typeIJ__REFL__L5Color0E__ENDREFL____REFL__LS2_1E__ENDREFL____REFL__LS2_2E__ENDREFL__EEE"))) 8 8)
-  (slot "tmp.3" (struct "_ZZ4mainEUlvE_") 8 8)
+  (slot "tmp.3" (ptr (const (struct "_ZNSt4meta6__impl15replicator_typeIJ__REFL__L5Color0E__ENDREFL____REFL__LS2_1E__ENDREFL____REFL__LS2_2E__ENDREFL__EEE"))) 8 8)
   (slot "tmp.4" (struct "_ZZ4mainEUlvE_") 8 8)
-  (slot "tmp.5" (struct "P") 12 4)
-  (slot "tmp.6" (struct "Holder") 12 4)
-  (slot "tmp.7" (struct "P") 12 4)
-  (slot "tmp.8" int 4 4)
+  (slot "tmp.5" (struct "_ZZ4mainEUlvE_") 8 8)
+  (slot "tmp.6" (struct "P") 12 4)
+  (slot "tmp.7" (struct "Holder") 12 4)
+  (slot "tmp.8" (struct "P") 12 4)
+  (slot "tmp.9" int 4 4)
   (store int $"r" (const int 0))
   (store int $"a" (const int 1))
   (let %0 (ptr int) (offset $"a" 4))
@@ -2911,100 +2927,113 @@
   (eh-state 0)
   (block
     (block
+      (store (ptr (const (array 2 (const int)))) $"tmp" @"c")
       (block
-        (store int $"x.4" (const int 10))
+        (let %31 (ptr (const (array 2 (const int)))) (load (ptr (const (array 2 (const int)))) $"tmp"))
+        (nonnull %31)
+        (let %32 (ptr (const int)) (bitcast (ptr (const int)) %31))
+        (bounds (const unsigned_long 0) 2)
+        (let %33 (ptr int) (index %32 (const unsigned_long 0) 4))
+        (let %34 int (load int %33))
+        (store int $"x.4" %34)
         (block
-          (let %31 int (load int $"x.4"))
-          (let %32 int (load int $"r"))
-          (let %33 int (wadd int %32 %31))
-          (store int $"r" %33)))
+          (let %35 int (load int $"x.4"))
+          (let %36 int (load int $"r"))
+          (let %37 int (wadd int %36 %35))
+          (store int $"r" %37)))
       (block
-        (store int $"x.5" (const int 20))
+        (let %38 (ptr (const (array 2 (const int)))) (load (ptr (const (array 2 (const int)))) $"tmp"))
+        (nonnull %38)
+        (let %39 (ptr (const int)) (bitcast (ptr (const int)) %38))
+        (bounds (const unsigned_long 1) 2)
+        (let %40 (ptr int) (index %39 (const unsigned_long 1) 4))
+        (let %41 int (load int %40))
+        (store int $"x.5" %41)
         (block
-          (let %34 int (load int $"x.5"))
-          (let %35 int (load int $"r"))
-          (let %36 int (wadd int %35 %34))
-          (store int $"r" %36)))))
+          (let %42 int (load int $"x.5"))
+          (let %43 int (load int $"r"))
+          (let %44 int (wadd int %43 %42))
+          (store int $"r" %44)))))
   (block
-    (store int $"tmp" (const int 1))
-    (let %37 (ptr int) (offset $"tmp" 4))
-    (store int %37 (const int 2))
-    (let %38 (ptr int) (offset $"tmp" 8))
-    (store int %38 (const int 3))
-    (let %39 (ptr (const (struct "P"))) (bitcast (ptr (const (struct "P"))) $"tmp"))
-    (let %40 int (call int &"_Z11sum_membersI1PEiRKT_" %39))
-    (store int $"tmp.1" %40)
-    (let %41 int (load int $"tmp.1"))
-    (let %42 int (load int $"r"))
-    (let %43 int (wadd int %42 %41))
-    (store int $"r" %43))
-  (let %44 int (load int $"r"))
-  (let %45 bool (ne int %44 (const int 40)))
-  (if %45
+    (store int $"tmp.1" (const int 1))
+    (let %45 (ptr int) (offset $"tmp.1" 4))
+    (store int %45 (const int 2))
+    (let %46 (ptr int) (offset $"tmp.1" 8))
+    (store int %46 (const int 3))
+    (let %47 (ptr (const (struct "P"))) (bitcast (ptr (const (struct "P"))) $"tmp.1"))
+    (let %48 int (call int &"_Z11sum_membersI1PEiRKT_" %47))
+    (store int $"tmp.2" %48)
+    (let %49 int (load int $"tmp.2"))
+    (let %50 int (load int $"r"))
+    (let %51 int (wadd int %50 %49))
+    (store int $"r" %51))
+  (let %52 int (load int $"r"))
+  (let %53 bool (ne int %52 (const int 40)))
+  (if %53
     (then
       (block
         (block
           (return (const int 1))))))
   (store (ptr void) $"sz" (null (ptr void)))
-  (let %46 int (call int &"_ZN6detail4sizeIdEEiv"))
-  (let %47 bool (ne int %46 (const int 8)))
-  (if %47
+  (let %54 int (call int &"_ZN6detail4sizeIdEEiv"))
+  (let %55 bool (ne int %54 (const int 8)))
+  (if %55
     (then
       (block
         (block
           (return (const int 2))))))
-  (let %48 unsigned_long (call unsigned_long &"_Z11name_lengthI7DerivedEmv"))
-  (let %49 bool (ne unsigned_long %48 (const unsigned_long 7)))
-  (if %49
+  (let %56 unsigned_long (call unsigned_long &"_Z11name_lengthI7DerivedEmv"))
+  (let %57 bool (ne unsigned_long %56 (const unsigned_long 7)))
+  (if %57
     (then
       (block
         (block
           (return (const int 3))))))
   (store int $"letters" (const int 0))
   (store (ptr int) $"p" $"letters")
-  (let %50 (ptr (const (struct "_ZNSt4meta6__impl15replicator_typeIJ__REFL__L5Color0E__ENDREFL____REFL__LS2_1E__ENDREFL____REFL__LS2_2E__ENDREFL__EEE"))) (bitcast (ptr (const (struct "_ZNSt4meta6__impl15replicator_typeIJ__REFL__L5Color0E__ENDREFL____REFL__LS2_1E__ENDREFL____REFL__LS2_2E__ENDREFL__EEE"))) @"_ZNSt4meta6__impl10replicatorIJ__REFL__L5Color0E__ENDREFL____REFL__LS2_1E__ENDREFL____REFL__LS2_2E__ENDREFL__EEE"))
-  (store (ptr (const (struct "_ZNSt4meta6__impl15replicator_typeIJ__REFL__L5Color0E__ENDREFL____REFL__LS2_1E__ENDREFL____REFL__LS2_2E__ENDREFL__EEE"))) $"tmp.2" %50)
-  (let %51 (ptr (const (struct "_ZNSt4meta6__impl15replicator_typeIJ__REFL__L5Color0E__ENDREFL____REFL__LS2_1E__ENDREFL____REFL__LS2_2E__ENDREFL__EEE"))) (load (ptr (const (struct "_ZNSt4meta6__impl15replicator_typeIJ__REFL__L5Color0E__ENDREFL____REFL__LS2_1E__ENDREFL____REFL__LS2_2E__ENDREFL__EEE"))) $"tmp.2"))
-  (store (ptr (ptr int)) $"tmp.3" $"p")
-  (copy 8 $"tmp.4" $"tmp.3")
-  (eval (call void &"_ZNKSt4meta6__impl15replicator_typeIJ__REFL__L5Color0E__ENDREFL____REFL__LS2_1E__ENDREFL____REFL__LS2_2E__ENDREFL__EErsIZ4mainEUlvE_EEvT_" %51 (byval (struct "_ZZ4mainEUlvE_") $"tmp.4")))
-  (let %52 int (load int $"letters"))
-  (let %53 bool (ne int %52 (const int 12)))
-  (if %53
+  (let %58 (ptr (const (struct "_ZNSt4meta6__impl15replicator_typeIJ__REFL__L5Color0E__ENDREFL____REFL__LS2_1E__ENDREFL____REFL__LS2_2E__ENDREFL__EEE"))) (bitcast (ptr (const (struct "_ZNSt4meta6__impl15replicator_typeIJ__REFL__L5Color0E__ENDREFL____REFL__LS2_1E__ENDREFL____REFL__LS2_2E__ENDREFL__EEE"))) @"_ZNSt4meta6__impl10replicatorIJ__REFL__L5Color0E__ENDREFL____REFL__LS2_1E__ENDREFL____REFL__LS2_2E__ENDREFL__EEE"))
+  (store (ptr (const (struct "_ZNSt4meta6__impl15replicator_typeIJ__REFL__L5Color0E__ENDREFL____REFL__LS2_1E__ENDREFL____REFL__LS2_2E__ENDREFL__EEE"))) $"tmp.3" %58)
+  (let %59 (ptr (const (struct "_ZNSt4meta6__impl15replicator_typeIJ__REFL__L5Color0E__ENDREFL____REFL__LS2_1E__ENDREFL____REFL__LS2_2E__ENDREFL__EEE"))) (load (ptr (const (struct "_ZNSt4meta6__impl15replicator_typeIJ__REFL__L5Color0E__ENDREFL____REFL__LS2_1E__ENDREFL____REFL__LS2_2E__ENDREFL__EEE"))) $"tmp.3"))
+  (store (ptr (ptr int)) $"tmp.4" $"p")
+  (copy 8 $"tmp.5" $"tmp.4")
+  (eval (call void &"_ZNKSt4meta6__impl15replicator_typeIJ__REFL__L5Color0E__ENDREFL____REFL__LS2_1E__ENDREFL____REFL__LS2_2E__ENDREFL__EErsIZ4mainEUlvE_EEvT_" %59 (byval (struct "_ZZ4mainEUlvE_") $"tmp.5")))
+  (let %60 int (load int $"letters"))
+  (let %61 bool (ne int %60 (const int 12)))
+  (if %61
     (then
       (block
         (block
           (return (const int 4))))))
   (block
-    (store int $"tmp.5" (const int 1))
-    (let %54 (ptr int) (offset $"tmp.5" 4))
-    (store int %54 (const int 2))
-    (let %55 (ptr int) (offset $"tmp.5" 8))
-    (store int %55 (const int 3))
-    (copy 12 $"tmp.7" $"tmp.5")
-    (eval (call void &"_ZN6HolderC1E1P" $"tmp.6" (byval (struct "P") $"tmp.7")))
-    (let %56 (ptr int) (offset $"tmp.6" 8))
-    (let %57 int (load int %56))
-    (let %58 bool (ne int %57 (const int 3)))
-    (let %59 bool (const bool 1))
-    (if %58
+    (store int $"tmp.6" (const int 1))
+    (let %62 (ptr int) (offset $"tmp.6" 4))
+    (store int %62 (const int 2))
+    (let %63 (ptr int) (offset $"tmp.6" 8))
+    (store int %63 (const int 3))
+    (copy 12 $"tmp.8" $"tmp.6")
+    (eval (call void &"_ZN6HolderC1E1P" $"tmp.7" (byval (struct "P") $"tmp.8")))
+    (let %64 (ptr int) (offset $"tmp.7" 8))
+    (let %65 int (load int %64))
+    (let %66 bool (ne int %65 (const int 3)))
+    (let %67 bool (const bool 1))
+    (if %66
       (then)
       (else
-        (let %60 int (load int @"_ZN6Holder4madeE"))
-        (let %61 bool (ne int %60 (const int 1)))
-        (set %59 %61)))
-    (if %59
+        (let %68 int (load int @"_ZN6Holder4madeE"))
+        (let %69 bool (ne int %68 (const int 1)))
+        (set %67 %69)))
+    (if %67
       (then
         (block
           (block
             (return (const int 5)))))))
   (block
-    (let %62 int (load int $"r"))
-    (let %63 int (wadd int %62 (const int 2)))
-    (store int $"tmp.8" %63)
+    (let %70 int (load int $"r"))
+    (let %71 int (wadd int %70 (const int 2)))
+    (store int $"tmp.9" %71)
     (block
-      (let %64 int (load int $"tmp.8"))
-      (return %64))))
+      (let %72 int (load int $"tmp.9"))
+      (return %72))))
 
 (function "_Z11sum_membersI1PEiRKT_"
   (ret int)
@@ -19427,6 +19456,22 @@
   (return (const bool 0x0)))
 
 (function "_ZNSt4pairIbmE14_S_convertibleIRKbRKmEEbv"
+  (ret bool)
+  (params)
+  (weak)
+  (block
+    (return (const bool 1)))
+  (return (const bool 0x0)))
+
+(function "_ZNSt4pairIbmE13_S_assignableIRKbRKmEEbv"
+  (ret bool)
+  (params)
+  (weak)
+  (block
+    (return (const bool 1)))
+  (return (const bool 0x0)))
+
+(function "_ZNSt4pairIbmE13_S_assignableIbmEEbv"
   (ret bool)
   (params)
   (weak)

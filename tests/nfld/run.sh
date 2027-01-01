@@ -7,13 +7,15 @@ set -u
 here=$(cd "$(dirname "$0")" && pwd -P); repo=$(cd "$here/../.." && pwd -P)
 case "$(uname -sm)" in "Linux x86_64" | "Linux aarch64") ;; *) echo "nfld: skipped (Linux x86-64 and arm64 only)"; exit 0 ;; esac
 . "$here/lib.sh"
-# the options' tests, those of what GNU ld does and the linker scripts' at the same time (options.sh, gnu.sh, script.sh, riscv.sh, compress.sh)
+# the options' tests, those of what GNU ld does and the linker scripts' at the same time (options.sh, gnu.sh, script.sh, riscv.sh, compress.sh, emit.sh, mold-options.sh)
 bash "$here/options.sh" > options.log 2>&1 & options=$!
 bash "$here/gnu.sh" > gnu.log 2>&1 & gnu=$!
 own=""; if [ "$arch" = aarch64 ]; then bash "$here/aarch64.sh" > own.log 2>&1 & own=$!; fi # (what is AArch64's only)
 bash "$here/script.sh" > script.log 2>&1 & script=$!
 bash "$here/riscv.sh" > riscv.log 2>&1 & riscv=$!
 bash "$here/compress.sh" > compress.log 2>&1 & compress=$!
+bash "$here/emit.sh" > emit.log 2>&1 & emit=$!
+bash "$here/mold-options.sh" > mold.log 2>&1 & mold=$!
 
 compilers=(g++); command -v clang++ > /dev/null && compilers+=(clang++)
 for cxx in "${compilers[@]}"; do
@@ -49,6 +51,22 @@ echo 'int first(void), second(void); int main(void) { return first() + second() 
 gcc -c both.c again.c two.c && rm -f libtwice.a && ar rcs libtwice.a both.o again.o
 same "a member for two names" gcc -static two.o -L. -ltwice
 says "no second member for a name that is defined" "0" sh -c "nm new | grep -c only_here"
+# -static: -lNAME in AS_NEEDED of a script is the archive, in its place (the archive before it in the order defines the
+# name first: what the driver's own script of libraries relies on, scripts/pathb-ldrt.rb)
+echo 'int which(void) { return 1; }' > w1.c; echo 'int which(void) { return 2; }' > w2.c
+echo 'int which(void); int main(void) { return which(); }' > wm.c
+gcc -c w1.c w2.c wm.c && rm -f libw1.a libw2.a && ar rcs libw1.a w1.o && ar rcs libw2.a w2.o
+echo "INPUT ( AS_NEEDED ( -lw1 ) $PWD/libw2.a )" > order.a
+same "an archive in AS_NEEDED of a script" gcc -static wm.o -L. order.a
+./new; says "... is read in its place" "1" echo $?
+# an object aligned to more than a page: its PT_LOAD says so, which is what places a position-independent image there
+echo 'struct big { char b[64]; } __attribute__((aligned(16384))); struct big one; struct big two = { { 1 } };
+int main(void) { return ((unsigned long)&one % 16384 != 0) + 2 * ((unsigned long)&two % 16384 != 0); }' > wide.c
+gcc -c -fPIE wide.c
+for mode in -pie -no-pie -static-pie; do
+  same "an object aligned to more than a page" gcc $mode wide.o
+  for n in 1 2 3 4 5 6 7 8; do ./new || { bad "an object aligned to more than a page, $mode: run $n says $?"; break; }; done
+done
 
 # A shared library and its program, each linked by the system's linker and by nfld, in every combination
 mkdir -p by-sys by-new
@@ -114,6 +132,11 @@ for args in "-static main.o other.o" "-pie main.o other.o" "-no-pie shmain.o -Lb
   same_bytes $args
 done
 
+# the native build has mrbbc's type flow (tests/nfld/typeflow.rb; the lowering needs the gems of the Gemfile)
+if [ -n "$native" ] && (cd "$repo" && ruby -e 'require "bundler/setup"' > /dev/null 2>&1); then
+  if (cd "$repo" && bundle exec ruby tests/nfld/typeflow.rb); then ok; else bad "type flow of the native build"; fi
+fi
+
 if [ -n "$native" ]; then # (what depends on the backend, but is in no comparison: the machine without -m, and a random build ID)
   echo 'void _start(void) { for (;;) {} }' > alone.c; gcc -c alone.c
   ruby "$repo/scripts/nfld.rb" -o ruby.out alone.o; "$repo/build/mrbbc-scripts/nfld" -o out alone.o
@@ -140,6 +163,11 @@ refuses "no version NONE in a --version-script" -shared symver.o
 refuses "missing is not defined in an object" -shared --defsym=a=missing t1.o
 gcc -flto -c -o lto.o t2.c && leaves "lto.o: an object of link-time optimization" lto.o
 refuses "undefined symbol missing" -pie u.o s.so
+# a name that many places use is one line, so that the others are named too
+{ echo 'extern int often(int), seldom(int);'; for n in $(seq 30); do echo "int f$n(int x) { return often(x + $n); }"; done; echo 'int _start(void) { return seldom(1); }'; } > many.c
+gcc -c -ffunction-sections many.c
+refuses "undefined symbol seldom, used in many.o" many.o
+says "a missing name is said once" "1" sh -c 'grep -c "undefined symbol often" err'
 refuses "undefined symbol missing" -shared -z defs u.o
 echo 'int near = 1; int get(void) { return near; }' > np2.c; gcc -O2 -fno-pic -fno-section-anchors -c np2.c
 refuses "needs an object compiled with -fPIC" -shared np2.o
@@ -169,5 +197,9 @@ wait $riscv; rc=$?; cat riscv.log
 [ $rc = 0 ] || bad "riscv.sh"
 wait $compress; rc=$?; cat compress.log
 [ $rc = 0 ] || bad "compress.sh"
+wait $emit; rc=$?; cat emit.log
+[ $rc = 0 ] || bad "emit.sh"
+wait $mold; rc=$?; cat mold.log
+[ $rc = 0 ] || bad "mold-options.sh"
 echo "nfld: $pass passed, $fail failed"
 [ "$fail" = 0 ]

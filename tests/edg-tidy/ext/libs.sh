@@ -975,3 +975,250 @@ om.c:16:1: warning: OpenMP directive 'target teams distribute parallel for' does
 om.c:18:1: warning: OpenMP directive 'taskloop' does not specify 'default' clause, consider specifying 'default(none)' clause [openmp-use-default-none]
 om.c:22:1: warning: OpenMP directive 'parallel' specifies 'default(private)' clause, consider using 'default(none)' clause instead [openmp-use-default-none]
 EOF
+
+# Default arguments of braced, thrown and member constructions.
+cat > "$TMP/libs/dflt.cpp" <<'EOF'
+#include <string>
+#include <vector>
+struct Error { Error(std::string s, int c = 0) {} };
+struct D { D(int a, int b = 1) {} D(std::initializer_list<int>, int = 0) {} };
+struct Agg { std::string a; std::vector<int> b; int c; };
+struct Arg { std::string name; int n; };
+struct B { std::string cond; bool neg; };
+struct Fr { bool a; B b; };
+void call(int, std::vector<int> v);
+void call2(const std::vector<std::string> &v);
+void take(std::vector<Arg> a);
+void err(Error e);
+void line(const std::string &a, const std::string &b);
+void f(int x) {
+  call(1, {x});
+  call(1, {x, x});
+  call2({"a", "b"});
+  if (x) throw Error{"x"};
+  if (x > 1) throw Error("y");
+  std::vector<std::vector<std::string>> t = {{"||"}, {"&&"}, {"==", "!="}};
+  Agg g{"", {}, 1};
+  std::vector<Error> es{Error{"q"}, {"r"}};
+  err({"x"});
+  err(Error{"x"});
+  Error e{"z"};
+  Error h = {"z"};
+  D d{1};
+  D d2{{1, 2}};
+  take({{"As", 1}, {"Bs", 2}});
+  take({Arg{"As", 1}});
+  take({{std::to_string(x), x}});
+  take({{"As" + std::to_string(x), 1}});
+  Fr last{false, B{"", false}};
+  Fr l2{false, {"", false}};
+  int out = 0;
+  out = 1, line("texkill", "void");
+  std::string s = std::string(1, (char)x);
+}
+struct S { std::vector<int> a; D d; std::string s; Error e;
+  S(int n) : a{n, n}, d(n), s("x"), e{"m"} {}
+  S() : a({1}), d{2}, e("n") {}
+};
+std::vector<int> r(int x) { return {x}; }
+D r2(int x) { return {x}; }
+Error r3() { return {"e"}; }
+EOF
+echo "=== libs: default arguments of braced constructions ==="
+libs_case "braced defaults" 'fuchsia-default-arguments-calls' dflt.cpp -std=c++17 <<'EOF'
+dflt.cpp:15:11: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:16:11: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:17:9: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:17:10: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:17:15: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:18:16: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:18:22: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:19:20: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:19:26: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:20:45: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:20:46: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:20:47: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:20:54: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:20:55: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:20:62: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:20:63: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:20:69: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:21:9: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:22:22: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:22:25: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:22:31: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:22:37: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:22:38: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:23:7: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:23:8: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:24:7: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:24:13: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:25:9: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:25:11: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:26:13: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:26:14: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:27:5: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:28:5: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:29:8: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:29:10: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:29:21: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:30:8: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:30:13: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:31:8: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:32:8: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:33:20: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:34:17: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:36:17: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:36:28: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:37:19: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:40:14: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:40:23: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:40:29: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:40:37: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:40:39: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:41:9: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:41:17: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:41:23: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:41:25: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:43:36: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:44:22: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:45:21: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+dflt.cpp:45:22: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+EOF
+
+# A file-scope using directive is a declaration outside the namespace too.
+mkdir -p "$TMP/usingdir"
+printf 'using namespace std;\nnamespace n {}\nint v;\n' > "$TMP/usingdir/y.cpp"
+echo "=== using directive outside the libc namespace ==="
+out="$("$BIN" --checks='-*,llvmlibc-implementation-in-namespace' "$TMP/usingdir/y.cpp" -- -std=c++17 |
+  sed -n 's#^.*/y.cpp:\([0-9]*:[0-9]*\): warning: .*#\1#p' | LC_ALL=C sort -t: -k1n -k2n | tr '\n' ' ')"
+assert_eq "libc using directive" "$out" '1:17 2:11 3:5 '
+
+# what is outside every linkage block is outside the namespace.
+{
+  cat >"$TMP/nsblock.cpp" <<'X'
+#ifdef __cplusplus
+extern "C" {
+#endif
+void from_header(int);
+extern int hv;
+struct HS { int a; };
+#ifdef __cplusplus
+}
+#endif
+void from_header(int) {}
+int hv = 1;
+extern "C" void braceless(void) {}
+extern "C" {
+void braced(void) {}
+int bv;
+struct In { int x; };
+}
+void braced2(void);
+extern "C" void d2(void);
+void d2(void) {}
+struct Fwd;
+static void s() {}
+template <class E, class C> struct T {};
+template <int N> void t() {}
+void lam(int n) { auto l = [](const auto &kv) { return kv; }; l(n); }
+struct jit { jit *next, *prev; };
+extern "C" { struct jit2 { jit2 *next; struct Inner *in; }; }
+extern const char al __asm__("zz");
+extern "C" const char al2 __asm__("zz2");
+X
+  out=$("$BIN" --semantic --checks='-*,llvmlibc-implementation-in-namespace' "$TMP/nsblock.cpp" -- -std=c++17 2>&1 |
+    grep -o '[0-9]*:[0-9]*: warning:' | sed 's/: warning://' | tr '\n' ' ')
+  assert_eq "what is outside every linkage block is outside the namespace" "$out" "10:6 11:5 18:6 20:6 21:8 22:13 23:36 24:23 25:6 26:8 28:19 "
+}
+
+# llvmlibc-callee-namespace: static members named for their address, calls a
+# template or a generic lambda resolves only in its instantiations, members of
+# std defined in the file, default member initializers.  Expected lines are
+# clang-tidy 23's.
+echo "=== libs: callee namespace in templates ==="
+mkdir -p "$TMP/callee"
+cat > "$TMP/callee/a.cpp" <<'END'
+#include <memory>
+#include <vector>
+#include <map>
+struct St { St* (*f)(int); explicit St(St* (*g)(int)) : f(g) {} };
+struct M : St { M() : St(&run) {} static St* run(int) { return nullptr; } };
+template <class E> struct T : St {
+  E e;
+  T() : St(&run) {}
+  static St* run(int) { return nullptr; }
+  static int bits(double x) { return (int)x; }
+  template <int O> static int apply(int x) { return x + O; }
+  int eval(double x) { return apply<1>(bits(x + 1)); }
+  std::unique_ptr<E> a[4];
+  int get(int i) { return a[i]->v; }
+};
+struct V { int v; int get(int) { return v; } };
+template <int N> struct U { V a[N]; int f() { int s = 0; for (int i = 0; i < N; ++i) s += a[i].get(i); return s; } };
+int g(std::vector<int>& v, int i) { v[i] = 1; int x = v[i] + v.at(0); auto self = [](auto& s) -> int { return 0; }; return self(self) + x; }
+int h(const std::map<int, int>& m) { auto it = m.find(1); return it == m.end() ? 0 : it->second; }
+struct R { static void on(int) {} };
+void (*gp)(int) = &R::on;
+void k() { void (*p)(int) = &R::on; p = R::on; R::on(1); }
+struct W { std::vector<int> items_; int f(int i) { return items_[i]; } int* p(int i) { return &items_[i]; } };
+int* op = static_cast<int*>(operator new(4));
+int use() { U<2> u; T<V> t; return u.f() + t.eval(1) + t.get(0); }
+END
+out=$("$BIN" --semantic --checks='-*,llvmlibc-callee-namespace' "$TMP/callee/a.cpp" -- -std=c++17 2>&1) || true
+got=$(sed -n 's/^.*\.cpp:\([0-9]*:[0-9]*\): warning:.*$/\1/p' <<<"$out" | sort -u -t: -k1,1n -k2,2n | tr '\n' ' ')
+assert_eq "libs: callee lines of a.cpp" "$got" "5:27 8:13 12:31 12:40 14:31 18:38 18:56 18:128 19:69 19:88 21:20 22:30 22:41 22:48 23:65 23:102 24:29 "
+cat > "$TMP/callee/b.cpp" <<'END'
+#include <vector>
+#include <string>
+#include <utility>
+template <class V> struct T {
+  std::vector<std::pair<std::string, V>> items_;
+  std::vector<int> ints_;
+  V* p(int i) { return &items_[i].second; }
+  int q(int i) { return ints_[i]; }
+  int w(std::vector<V>& v, int i) { v[i] = V(); ints_[i] += 1; v[i](1); return v[i] == v[0]; }
+  auto it(typename std::vector<V>::iterator a) { return a == a ? *a : a[1]; }
+};
+template <class V> int f(std::vector<V>& v, std::vector<int>& u, int i) { auto self = [](auto& s, int) {}; self(self, 0); return u[i] + v[i] + u.at(0); }
+struct F { int operator()(int) { return 0; } int operator[](int) { return 0; } };
+int use(std::vector<F>& fs, std::vector<int>& u) { T<int> t; t.p(0); t.q(0); T<F> g; g.p(0); g.q(0); return f(u, u, 0); }
+END
+out=$("$BIN" --semantic --checks='-*,llvmlibc-callee-namespace' "$TMP/callee/b.cpp" -- -std=c++17 2>&1) || true
+got=$(sed -n 's/^.*\.cpp:\([0-9]*:[0-9]*\): warning:.*$/\1/p' <<<"$out" | sort -u -t: -k1,1n -k2,2n | tr '\n' ' ')
+assert_eq "libs: callee lines of b.cpp" "$got" "7:25 8:30 9:54 12:108 12:131 12:137 14:109 "
+cat > "$TMP/callee/c.cpp" <<'END'
+#include <map>
+#include <algorithm>
+#include <vector>
+double bits(double x) { return x; }
+template <int O> struct F { double e(double x, double y) { return bits(x + y); } };
+struct B { B(int (*f)(int)) {} };
+template <class E> struct S : B { S() : B(&run) {} static int run(int) { return 0; } E e; };
+bool gm(int, int);
+void g(std::map<int, int>& m, std::vector<std::pair<int,int>>& v, int name) { std::find_if(m.begin(), m.end(), [&](const auto& kv) { return kv.first == name || gm(kv.second, name); }); }
+void h(std::vector<int>& seen, int x) { auto f = [&](auto& s) { if (seen[x]) return; seen[x] = 1; }; f(f); }
+namespace std { struct Ep { void add() noexcept; }; }
+extern "C" void __eh_pin(void*);
+static bool have_hooks() { return true; }
+void std::Ep::add() noexcept { __eh_pin(nullptr); if (have_hooks()) bits(1); }
+int use() { F<1> f; S<int> s; return f.e(1, 2); }
+struct D { int v = gi(); static int gi(); }; D dd;
+END
+out=$("$BIN" --semantic --checks='-*,llvmlibc-callee-namespace' "$TMP/callee/c.cpp" -- -std=c++17 2>&1) || true
+got=$(sed -n 's/^.*\.cpp:\([0-9]*:[0-9]*\): warning:.*$/\1/p' <<<"$out" | sort -u -t: -k1,1n -k2,2n | tr '\n' ' ')
+assert_eq "libs: callee lines of c.cpp" "$got" "5:67 7:44 9:79 9:161 10:73 10:90 10:103 14:32 14:55 14:69 16:20 "
+cat > "$TMP/callee/d.cpp" <<'END'
+double bits(double x) { return x; }
+int gi(int x) { return x; }
+struct V { virtual double e(double x, double y) = 0; };
+template <int O> struct F final : V { double e(double x, double y) override { return bits(x + y); } };
+struct B { B(int (*f)(int)) {} };
+template <class E> struct S : B { S() : B(&run) {} static int run(int) { return 0; } E e; int q() { return gi(1); } };
+template <int O> static int apply(int r) { return r; }
+template <class E> struct T { E e; int q(int r) { return apply<1>(r) + gi(e); } int w(int r) { return apply<sizeof(E)>(r); } };
+V* use() { S<int> s; T<int> t; t.q(1); return new F<1>(); }
+END
+out=$("$BIN" --semantic --checks='-*,llvmlibc-callee-namespace' "$TMP/callee/d.cpp" -- -std=c++17 2>&1) || true
+got=$(sed -n 's/^.*\.cpp:\([0-9]*:[0-9]*\): warning:.*$/\1/p' <<<"$out" | sort -u -t: -k1,1n -k2,2n | tr '\n' ' ')
+assert_eq "libs: callee lines of d.cpp" "$got" "4:86 6:44 6:108 8:58 8:72 "

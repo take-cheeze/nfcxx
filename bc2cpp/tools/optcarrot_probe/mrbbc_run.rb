@@ -77,7 +77,9 @@ run = ->(label, command, env = {}, count = frames) { report.call(label, measure.
 cruby_job = Thread.new { measure.call([RbConfig.ruby, '--disable-gems', bundle]) }
 if exe.nil? || exe.empty?
   started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-  exe = ScriptWorldMrbbcBuild.build(sources: [bundle], output: File.join(root, 'build/mrbbc-worlds/optcarrot/optcarrot'))
+  # (the native bundle has every file of optcarrot inlined; its `require "zlib"` and `require "stackprof"` name none of them)
+  exe = ScriptWorldMrbbcBuild.build(sources: [bundle], output: File.join(root, 'build/mrbbc-worlds/optcarrot/optcarrot'),
+                                    closed_requires: true)
   puts format('mrbbc build to executable: %.1f s; %d bytes', Process.clock_gettime(Process::CLOCK_MONOTONIC) - started,
               File.size(exe))
 end

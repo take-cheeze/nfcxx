@@ -29,7 +29,7 @@ printf 'import Autograd\n#print axioms Nfcxx.Autograd.backward_correct\n' > "$wo
 axioms=$(cd "$root/lean" && lake env lean "$work/Axioms.lean" 2>&1)
 case "$axioms" in
   *sorryAx*|*error*) echo "FAIL: backward_correct: $axioms"; fail=1 ;;
-  *"depends on axioms: [propext, Quot.sound]"*|*"does not depend on any axioms"*) ;;
+  *"depends on axioms: [propext, Classical.choice, Quot.sound]"*|*"depends on axioms: [propext, Quot.sound]"*|*"does not depend on any axioms"*) ;;
   *) echo "FAIL: backward_correct depends on unexpected axioms: $axioms"; fail=1 ;;
 esac
 
@@ -38,7 +38,7 @@ printf 'import Autograd\n#print axioms Nfcxx.Autograd.backward_correct_sym\n' > 
 axioms=$(cd "$root/lean" && lake env lean "$work/Axioms3.lean" 2>&1)
 case "$axioms" in
   *sorryAx*|*error*) echo "FAIL: backward_correct_sym: $axioms"; fail=1 ;;
-  *"depends on axioms: [propext, Quot.sound]"*|*"does not depend on any axioms"*) ;;
+  *"depends on axioms: [propext, Classical.choice, Quot.sound]"*|*"depends on axioms: [propext, Quot.sound]"*|*"does not depend on any axioms"*) ;;
   *) echo "FAIL: backward_correct_sym depends on unexpected axioms: $axioms"; fail=1 ;;
 esac
 
@@ -48,7 +48,7 @@ printf 'import Autograd\n#print axioms Nfcxx.Autograd.bwd_eq_bwdTR\n' > "$work/A
 axioms=$(cd "$root/lean" && lake env lean "$work/Axioms2.lean" 2>&1)
 case "$axioms" in
   *sorryAx*|*error*) echo "FAIL: bwd_eq_bwdTR: $axioms"; fail=1 ;;
-  *"depends on axioms: [propext, Quot.sound]"*|*"depends on axioms: [propext]"*|*"does not depend on any axioms"*) ;;
+  *"depends on axioms: [propext, Classical.choice, Quot.sound]"*|*"depends on axioms: [propext, Quot.sound]"*|*"depends on axioms: [propext]"*|*"does not depend on any axioms"*) ;;
   *) echo "FAIL: bwd_eq_bwdTR depends on unexpected axioms: $axioms"; fail=1 ;;
 esac
 

@@ -7,6 +7,7 @@
 #include "build.hpp"
 #include "profile.hpp"
 #include "shell.hpp"
+#include "side.hpp"
 #include "storecmd.hpp"
 
 OldOpts O;
@@ -90,6 +91,7 @@ bool oldFlag(const Str &command, const Str &a, const std::function<Str(const Str
     if (is("--show-progress")) return warnMsg("'--show-progress' is not implemented"), true;
   }
   if (commonFlag(a)) return false;
+  if ((build || inst) && is("--eval-store")) return false;
   if (is("--readonly-mode")) return true;
   if (conf.flag(a, val)) return true;
   throw Error("unrecognised flag '" + a + "' of " + command);
@@ -252,14 +254,21 @@ int buildAll(const std::vector<Found> &found) {
     if (!store.readDrv(f.drv).outputs.count(f.output)) throw Error("derivation '" + f.drv + "' does not have an output '" + f.output + "'");
     want.insert(f.drv + "!" + f.output);
   }
-  realise(want, {O.dryRun, O.check});
+  // with --eval-store the derivations are here, and are built in the other store
+  const bool there = !elsewhere.empty();
+  if (there) {
+    if (O.dryRun || O.check) throw Error("'--dry-run' and '--check' do not go with '--eval-store'");
+    buildElsewhere(Strs(want.begin(), want.end()));
+  } else realise(want, {O.dryRun, O.check});
   if (O.dryRun) return 0;
   std::map<Str, size_t> number;   // outputs of one derivation share it
   Strs outs;
   for (auto &f : found) {
-    const Str out = store.builtPath(f.drv, f.output);
+    const Str out = there ? store.readDrv(f.drv).outputs.at(f.output).path : store.builtPath(f.drv, f.output);
+    if (out.empty()) throw Error("'--eval-store' does not work with a content-addressed derivation: only its build shows the path");
     const size_t n = number.emplace(f.drv, number.size() + 1).first->second;
-    if (!O.noLink) store.addRoot(O.link + (n > 1 ? "-" + std::to_string(n) : "") + (f.output == "out" ? "" : "-" + f.output), out);
+    const Str link = O.link + (n > 1 ? "-" + std::to_string(n) : "") + (f.output == "out" ? "" : "-" + f.output);
+    if (!O.noLink) there ? rootElsewhere(absPath(link), out) : store.addRoot(link, out);
     outs.push_back(out);
   }
   for (auto &p : outs) puts(p.c_str());

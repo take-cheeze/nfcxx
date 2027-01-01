@@ -89,9 +89,24 @@ static int calc_width(an_expr_node_ptr e, int depth) {
   return int_width(e->type);
 }
 
+/* CheckImplicitCasts: the computation itself is converted to the wider type. */
+static void check_implicit_widening(an_expr_node_ptr w) {
+  if (w == NULL || !is_op(w, eok_cast) || !is_implicit_cast(w)) return;
+  an_expr_node_ptr in = operands(w);
+  if (in == NULL || !is_plain_int(w->type) || !is_plain_int(in->type)) return;
+  if (int_width(w->type) <= int_width(in->type)) return;
+  if (!(is_op(in, eok_add) || is_op(in, eok_multiply) || is_op(in, eok_shiftl))) return;
+  if (calc_width(in, 0) <= int_width(in->type)) return;
+  report(in, "bugprone-misplaced-widening-cast",
+         "either cast from " + quoted(in->type) + " to " + quoted(w->type) +
+             " is ineffective, or there is loss of precision before the conversion");
+}
+
 static void check_widening(an_expr_node_ptr e) {
   an_expr_node_ptr w = e;
   if (w != NULL && w->kind == enk_object_lifetime) w = w->variant.object_lifetime.expr;
+  static const bool implicit = edg_tidy_option_bool("bugprone-misplaced-widening-cast", "CheckImplicitCasts", FALSE);
+  if (implicit) check_implicit_widening(w);
   /* An implicit conversion may sit on top of the written cast. */
   while (w != NULL && is_implicit_cast(w)) w = operands(w);
   while (w != NULL && is_op(w, eok_parens)) w = operands(w);
@@ -101,6 +116,8 @@ static void check_widening(an_expr_node_ptr e) {
   if (int_width(w->type) <= int_width(in->type)) return;
   if (!(is_op(in, eok_add) || is_op(in, eok_multiply) || is_op(in, eok_shiftl))) return;
   if (calc_width(in, 0) <= int_width(in->type)) return;
+  /* Converted straight back, the cast is not what the value is widened by. */
+  if (e->type != NULL && is_plain_int(e->type) && int_width(e->type) <= int_width(in->type)) return;
   report(w, "bugprone-misplaced-widening-cast",
          "either cast from " + quoted(in->type) + " to " + quoted(w->type) +
              " is ineffective, or there is loss of precision before the conversion");
@@ -126,16 +143,70 @@ static bool enum_range(a_type_ptr t, long long *lo, long long *hi) {
   return any;
 }
 
+/* StrictMode: an operand of `+`, `|`, `+=` or `|=` whose enum looks like a
+   bitmask (not a plain sequence, one or two literals, fewer than half, that are
+   no power of two). */
+static void check_enum_bitmask(an_expr_node_ptr side) {
+  if (side == NULL || !is_enum(side->type)) return;
+  /* A typedef's name is not the enum's to the matcher. */
+  if (side->type->kind == tk_typeref && side->type->source_corresp.name != NULL) return;
+  a_type_ptr t = skip(side->type);
+  long long lo = 0, hi = 0;
+  if (!enum_range(t, &lo, &hi)) return;
+  long long length = 0, odd = 0;
+  auto power_of_two = [](a_constant_ptr c) {
+    a_host_large_integer v = 0;
+    a_boolean err = FALSE;
+    conv_integer_value_to_host_large_integer(
+        &c->variant.integer_value, int_kind_is_signed[(int)skip(c->type)->variant.integer.int_kind], &v, &err);
+    return !err && (v & (v - 1)) == 0;
+  };
+  a_constant_ptr used = NULL;
+  const char *name = side->kind == enk_constant ? tidy_name(&side->variant.constant.ptr->source_corresp) : NULL;
+  for (a_constant_ptr c = enumerators(t); c != NULL; c = c->next) {
+    ++length;
+    odd += !power_of_two(c);
+    const char *n = tidy_name(&c->source_corresp);
+    if (name != NULL && n != NULL && strcmp(name, n) == 0) used = c;
+  }
+  if (hi - lo == length - 1 || odd < 1 || odd > 2 || odd >= length / 2) return;
+  if (used != NULL) {
+    if (!power_of_two(used)) {
+      tidy_report(&used->source_corresp.decl_position, "bugprone-suspicious-enum-usage",
+                  "enum type seems like a bitmask (contains mostly power-of-2 literals), but this literal is not a "
+                  "power-of-2");
+    }
+    return;
+  }
+  a_decl_position_supplement_ptr d = t->source_corresp.decl_pos_info;
+  tidy_report(d != NULL && d->specifiers_range.start.seq != 0 ? &d->specifiers_range.start
+                                                              : &t->source_corresp.decl_position,
+              "bugprone-suspicious-enum-usage",
+              odd == 1 ? "enum type seems like a bitmask (contains mostly power-of-2 literals) but a literal is not "
+                         "power-of-2"
+                       : "enum type seems like a bitmask (contains mostly power-of-2 literals) but some literals are "
+                         "not power-of-2");
+}
+
 static void check_enum_or(an_expr_node_ptr e) {
-  if (!is_op(e, eok_or)) return;
+  if (e == NULL || e->kind != enk_operation) return;
+  const an_expr_operator_kind k = e->variant.operation.kind;
+  const bool assign = k == eok_or_assign || k == eok_add_assign;
+  if (!assign && k != eok_or && k != eok_add) return;
   an_expr_node_ptr l = strip(operands(e)), r = operands(e) ? strip(operands(e)->next) : NULL;
-  if (l == NULL || r == NULL || !is_enum(l->type) || !is_enum(r->type)) return;
-  if (skip(l->type) == skip(r->type)) return;
-  long long a = 0, b = 0, c = 0, d = 0;
-  if (!enum_range(l->type, &a, &b) || !enum_range(r->type, &c, &d)) return;
-  if (b < c || d < a) return;
-  tidy_report(&e->position, "bugprone-suspicious-enum-usage",
-              "enum values are from different enum types");
+  if (l == NULL || r == NULL) return;
+  /* Operands of two enum types are only compared with each other. */
+  if (!assign && is_enum(l->type) && is_enum(r->type) && skip(l->type) != skip(r->type)) {
+    if (k != eok_or) return;
+    long long a = 0, b = 0, c = 0, d = 0;
+    if (!enum_range(l->type, &a, &b) || !enum_range(r->type, &c, &d) || b < c || d < a) return;
+    tidy_report(&e->position, "bugprone-suspicious-enum-usage", "enum values are from different enum types");
+    return;
+  }
+  static const bool strict = edg_tidy_option_bool("bugprone-suspicious-enum-usage", "StrictMode", FALSE);
+  if (!strict) return;
+  if (!assign) check_enum_bitmask(l);
+  check_enum_bitmask(r);
 }
 
 /* ---- multi-level-implicit-pointer-conversion ---- */
@@ -154,6 +225,21 @@ static void check_multilevel(an_expr_node_ptr e) {
 }
 
 /* ---- pointer-arithmetic-on-polymorphic-object ---- */
+
+/* Whether the class itself writes `virtual` on a member function. */
+static bool writes_virtual(a_type_ptr cls) {
+  a_class_type_supplement_ptr supp = class_type_supp(cls);
+  if (supp == NULL) return false;
+  for (an_il_entity_list_entry_ptr m = supp->member_declarations; m != NULL; m = m->next) {
+    if (m->entity.kind != iek_routine) continue;
+    a_routine_ptr r = (a_routine_ptr)m->entity.ptr;
+    if (r != NULL && r->is_virtual && !r->compiler_generated &&
+        tidymod::declaration_says(&r->source_corresp.decl_position, "virtual")) {
+      return true;
+    }
+  }
+  return false;
+}
 
 static void check_poly_arithmetic(an_expr_node_ptr e) {
   if (e->kind != enk_operation) return;
@@ -179,6 +265,9 @@ static void check_poly_arithmetic(an_expr_node_ptr e) {
   an_expr_node_ptr written = strip(ptr);
   if (written == NULL || is_op(written, eok_array_to_pointer)) return;
   a_type_ptr cls = skip(pointee(written->type));
+  static const bool own = edg_tidy_option_bool("bugprone-pointer-arithmetic-on-polymorphic-object",
+                                               "IgnoreInheritedVirtualFunctions", FALSE);
+  if (own && cls != NULL && is_class(cls) && !writes_virtual(cls)) return;
   if (cls == NULL || !(cls->kind == tk_class || cls->kind == tk_struct) ||
       !cls->variant.class_struct_union.any_virtual_functions_including_in_base_classes ||
       cls->variant.class_struct_union.final) {
@@ -194,6 +283,11 @@ static void check_poly_arithmetic(an_expr_node_ptr e) {
 
 static a_routine_ptr pmf_constant(an_expr_node_ptr e) {
   e = strip(e);
+  while (e != NULL && e->kind == enk_operation &&
+         (e->variant.operation.kind == eok_pm_derived_class_cast ||
+          e->variant.operation.kind == eok_pm_base_class_cast)) {
+    e = strip(e->variant.operation.operands);
+  }
   if (e == NULL || e->kind != enk_constant) return NULL;
   a_constant_ptr c = e->variant.constant.ptr;
   if (c == NULL || c->kind != ck_ptr_to_member || !c->variant.ptr_to_member.is_function_ptr) {
@@ -243,14 +337,23 @@ static void check_pmf_compare(an_expr_node_ptr e) {
 
 /* ---- missing-end-comparison ---- */
 
+static bool is_extra_algorithm(a_routine_ptr r) {
+  static const std::vector<std::string> extra =
+      tidy_option_items("bugprone-missing-end-comparison", "ExtraAlgorithms", "");
+  return r != NULL && !extra.empty() && tidy_has_name(extra, tidy_qualified_name(&r->source_corresp));
+}
+
 static bool is_end_algorithm(a_routine_ptr r) {
-  if (r == NULL || !in_std(&r->source_corresp)) return false;
+  if (r == NULL) return false;
+  if (is_extra_algorithm(r)) return true;
+  if (!in_std(&r->source_corresp)) return false;
   static const std::unordered_set<std::string> names = {
       "find",        "find_if",     "find_if_not", "search",          "search_n",
       "find_end",    "find_first_of", "lower_bound", "upper_bound",   "partition_point",
       "min_element", "max_element", "adjacent_find", "is_sorted_until"};
   return names.count(name_of(&r->source_corresp)) != 0;
 }
+
 
 static void check_bool_use(an_expr_node_ptr e) {
   e = strip(e);
@@ -300,7 +403,7 @@ static void check_fold(an_expr_node_ptr call) {
   an_expr_node_ptr a = args_of(call);
   int count = 0;
   for (an_expr_node_ptr p = a; p != NULL; p = p->next) ++count;
-  if (n == "accumulate" && count >= 3) {
+  if (n == "accumulate" && count == 3) {
     it_index = 0;
     init_index = 2;
   } else if (n == "reduce" && count >= 3) {
@@ -372,12 +475,19 @@ static void check_char_ostream(an_expr_node_ptr call) {
     return;
   }
   const bool plain = t->kind != tk_typeref || t->source_corresp.name == NULL;
-  if (plain && (v->kind == enk_variable || is_op(v, eok_cast))) return;
+  /* AllowedTypes: the types, as written, that are meant to print characters. */
+  const std::vector<std::string> allowed = tidy_option_items(
+      "bugprone-unintended-char-ostream-output", "AllowedTypes", "unsigned char;signed char");
+  const std::string written = !plain ? std::string(t->source_corresp.name)
+                              : c->variant.integer.int_kind == ik_signed_char ? "signed char" : "unsigned char";
+  const bool listed = std::find(allowed.begin(), allowed.end(), written) != allowed.end();
+  if (!plain && listed) return;
+  if (plain && listed && (v->kind == enk_variable || is_op(v, eok_cast))) return;
   an_expr_node_ptr raw = rhs;
   while (raw != NULL && (raw->kind == enk_object_lifetime || is_implicit_cast(raw))) {
     raw = raw->kind == enk_object_lifetime ? raw->variant.object_lifetime.expr : operands(raw);
   }
-  if (plain && raw != NULL && raw->kind == enk_constant && raw->variant.constant.ptr->expr != NULL &&
+  if (plain && listed && raw != NULL && raw->kind == enk_constant && raw->variant.constant.ptr->expr != NULL &&
       raw->variant.constant.ptr->expr->kind == enk_variable) {
     return;
   }
@@ -441,7 +551,12 @@ static an_expr_node_ptr view_data_object(an_expr_node_ptr e, const char *member)
   a_routine_ptr r = callee_of(e);
   if (r == NULL || strcmp(name_of(&r->source_corresp), member) != 0) return NULL;
   a_type_ptr o = owner_of(r);
-  if (o == NULL || !(is_string_view(o) || std_class(o, "span"))) return NULL;
+  static const std::vector<std::string> views = tidy_option_items(
+      "bugprone-suspicious-stringview-data-usage", "StringViewTypes", "::std::basic_string_view;::llvm::StringRef");
+  if (o == NULL) return NULL;
+  /* `size` and `length` of any of them, and std::span, pair with data(). */
+  const std::string owner = tidy_qualified_name(&skip(o)->source_corresp);
+  if (!tidy_has_name(views, owner) && !std_class(o, "span")) return NULL;
   return object_of(e);
 }
 
@@ -455,7 +570,7 @@ static a_variable_ptr named_variable(an_expr_node_ptr e) {
   return (e != NULL && e->kind == enk_variable) ? e->variant.variable.ptr : NULL;
 }
 
-static void check_view_data(an_expr_node_ptr args) {
+static void check_view_data(an_expr_node_ptr args, a_routine_ptr callee) {
   for (an_expr_node_ptr a = args; a != NULL; a = a->next) {
     an_expr_node_ptr obj = view_data_object(a, "data");
     if (obj == NULL) continue;
@@ -468,6 +583,10 @@ static void check_view_data(an_expr_node_ptr args) {
     }
     if (sized) continue;
     an_expr_node_ptr call = strip(a);
+    static const std::vector<std::string> callees =
+        tidy_option_items("bugprone-suspicious-stringview-data-usage", "AllowedCallees", "");
+    a_routine_ptr to = callee != NULL ? callee : NULL;
+    if (to != NULL && !callees.empty() && tidy_has_name(callees, tidy_qualified_name(&to->source_corresp))) continue;
     tidy_report(&operands(call)->position, "bugprone-suspicious-stringview-data-usage",
                 "result of a `data()` call may not be null terminated, provide size information to "
                 "the callee to prevent potential issues");
@@ -476,7 +595,12 @@ static void check_view_data(an_expr_node_ptr args) {
 
 /* ---- optional-value-conversion ---- */
 
-static bool is_optional(a_type_ptr t) { return std_class(t, "optional"); }
+static bool is_optional(a_type_ptr t) {
+  static const std::vector<std::string> types = tidy_option_items(
+      "bugprone-optional-value-conversion", "OptionalTypes", "::std::optional;::absl::optional;::boost::optional");
+  t = skip(t);
+  return t != NULL && is_class(t) && tidy_has_name(types, tidy_qualified_name(&t->source_corresp));
+}
 
 /* `o.value()` or `*o` on an optional: the optional's type, else NULL. */
 static a_type_ptr optional_unwrap(an_expr_node_ptr e) {
@@ -492,26 +616,38 @@ static a_type_ptr optional_unwrap(an_expr_node_ptr e) {
   if (ot != NULL && ot->kind == tk_pointer) ot = skip(ot->variant.pointer.type);
   if (!(o != NULL && is_optional(o)) && !(ot != NULL && is_optional(ot))) return NULL;
   const bool star = r->special_kind == sfk_operator && r->variant.opname_kind == onk_star;
-  if (!star && strcmp(name_of(&r->source_corresp), "value") != 0) return NULL;
+  static const std::vector<std::string> methods =
+      tidy_option_items("bugprone-optional-value-conversion", "ValueMethods", "::value$;::get$");
+  if (!star && !tidy_matches_any(methods, tidy_qualified_name(&r->source_corresp))) return NULL;
   return (ot != NULL && is_optional(ot)) ? ot : skip(o);
 }
 
 /* `d` builds an optional out of the value taken from another one of the same type. */
-static void check_optional_init(a_dynamic_init_ptr d) {
+static void check_optional_init(a_dynamic_init_ptr d, const a_source_position *start = NULL) {
   if (d == NULL || d->kind != dik_constructor) return;
   a_routine_ptr ctor = d->variant.constructor.ptr;
   if (ctor == NULL || owner_of(ctor) == NULL || !is_optional(owner_of(ctor))) return;
   an_expr_node_ptr a = d->variant.constructor.args;
   if (a == NULL || a->next != NULL) return;
-  an_expr_node_ptr e = a;
+  an_expr_node_ptr e = a, moved = NULL;
   for (int guard = 0; e != NULL && guard < 8; ++guard) {
     if (e->kind == enk_object_lifetime) {
       e = e->variant.object_lifetime.expr;
-    } else if (is_op(e, eok_reference_to) || is_op(e, eok_cast) || is_op(e, eok_lvalue_adjust)) {
+    } else if (is_op(e, eok_reference_to) || is_op(e, eok_cast) || is_op(e, eok_lvalue_adjust) ||
+               (is_op(e, eok_ref_indirect) && callee_of(operands(e)) != NULL &&
+                strcmp(name_of(&callee_of(operands(e))->source_corresp), "move") == 0)) {
       if (tidy_as_written(e) == e && is_op(e, eok_cast)) break;
       e = operands(e);
     } else {
       break;
+    }
+  }
+  if (callee_of(strip(e)) != NULL && in_std(&callee_of(strip(e))->source_corresp) &&
+      strcmp(name_of(&callee_of(strip(e))->source_corresp), "move") == 0) {
+    moved = strip(e);
+    e = args_of(moved);
+    for (int guard = 0; e != NULL && guard < 4 && (is_op(e, eok_reference_to) || is_op(e, eok_lvalue_adjust)); ++guard) {
+      e = operands(e);
     }
   }
   a_type_ptr from = optional_unwrap(e);
@@ -521,10 +657,13 @@ static void check_optional_init(a_dynamic_init_ptr d) {
   if (w != NULL && is_op(w, eok_ref_indirect)) w = strip(operands(w));
   a_type_ptr value = first_type_arg(to);
   if (value == NULL) return;
-  const std::string opt = "std::optional<" + type_str(value) + ">";
-  report(w, "bugprone-optional-value-conversion",
-         "conversion from '" + opt + "' into '" + type_str(value) + "' and back into '" + opt +
-             "', remove potentially error-prone optional dereference");
+  std::string opt = tidy_qualified_name(&to->source_corresp).substr(2) + "<" + type_str(value) + ">";
+  const std::string msg = "conversion from '" + opt + "' into '" + type_str(value) + "' and back into '" + opt +
+                          "', remove potentially error-prone optional dereference";
+  /* clang points at where the construction starts. */
+  a_source_position pos = start != NULL ? *start : moved != NULL ? moved->expr_range.start : w->expr_range.start;
+  if (pos.seq == 0) pos = w->position;
+  tidy_report(&pos, "bugprone-optional-value-conversion", msg.c_str());
 }
 
 /* ---- bitwise-pointer-cast ---- */
@@ -671,23 +810,38 @@ static void check_two_news(an_expr_node_ptr args) {
 /* ---- argument-comment ---- */
 
 /* Every named argument is a candidate; bugprone.cc keeps those with a comment. */
-static void argument_candidates(a_routine_ptr r, an_expr_node_ptr a) {
+static void argument_candidates(a_routine_ptr r, an_expr_node_ptr a, an_expr_node_ptr call = NULL) {
   static std::unordered_set<unsigned long long> seen;
   if (r == NULL || r->compiler_generated) return;
   a_param_type_ptr p = param_types(r);
-  for (; p != NULL && a != NULL; p = p->next, a = a->next) {
-    if (p->name == NULL) continue;
+  for (int index = 0; p != NULL && a != NULL; p = p->next, a = a->next, ++index) {
+    /* A comment does not name one element of a pack. */
+    if (p->name == NULL || p->is_parameter_pack || p->is_pack_element) continue;
     an_expr_node_ptr e = strip(a);
     if (e == NULL) continue;
     a_line_number line = 0;
     a_source_position *pos = at(e);
+    if (pos->seq == 0) pos = &e->position; /* a literal the front end converted */
     if (!tidy_in_primary(pos, &line)) pos = at(a);
-    if (!tidy_in_primary(pos, &line)) continue;
-    if (!seen.insert(((unsigned long long)line << 24) | (unsigned long long)pos->column).second) {
+    /* A converted `{}` has no position: bugprone.cc finds argument `index`
+       after the call's. */
+    std::string entity = p->name;
+    if (!tidy_in_primary(pos, &line)) {
+      if (call == NULL || pos->seq != 0) continue;
+      pos = &call->position;
+      if (!tidy_in_primary(pos, &line)) pos = at(call);
+      if (!tidy_in_primary(pos, &line)) continue;
+      entity = "\001" + std::to_string(index) + ":" + entity;
+    } else if (e->kind == enk_temp_init && is_class(skip(e->type))) {
+      /* A temporary of a class, as opposed to what a function returns. */
+      entity = "\002" + entity;
+    }
+    const unsigned long long where = ((unsigned long long)line << 24) | (unsigned long long)pos->column;
+    if (!seen.insert(entity[0] == '\001' ? where ^ ((unsigned long long)(index + 1) << 56) : where).second) {
       continue;
     }
     push_sem_diag(EDG_SEM_PLAIN, "bugprone-argument-comment", (uint32_t)line,
-                  (uint32_t)pos->column, "", p->name);
+                  (uint32_t)pos->column, "", entity.c_str());
   }
 }
 
@@ -696,8 +850,9 @@ static void argument_candidates(a_routine_ptr r, an_expr_node_ptr a) {
 static bool captures_this(a_lambda_ptr l) {
   if (l == NULL) return false;
   for (a_lambda_capture_ptr c = l->capture_list; c != NULL; c = c->next) {
-    if (!c->is_init_capture && c->captured.variable != NULL &&
-        c->captured.variable->is_this_parameter) {
+    /* A member's default initializer has no `this` variable to name. */
+    if (c->is_param_ref_capture ||
+        (!c->is_init_capture && c->captured.variable != NULL && c->captured.variable->is_this_parameter)) {
       return true;
     }
   }
@@ -718,42 +873,75 @@ struct ThisLambda : Visitor {
   }
 };
 
-/* A copy or move of the object would take the stored `this` along. */
-static bool declares_copy_or_move(a_type_ptr t) {
+/* A class that declares its own move takes care of the stored `this`. */
+static bool moves_itself(a_type_ptr t) {
   a_class_type_supplement_ptr supp = class_type_supp(t);
   for (an_il_entity_list_entry_ptr m = supp != NULL ? supp->member_declarations : NULL; m != NULL;
        m = m->next) {
     if (m->entity.kind != iek_routine) continue;
     a_routine_ptr r = (a_routine_ptr)m->entity.ptr;
-    if (r == NULL || r->special_kind != sfk_constructor || r->compiler_generated) continue;
+    if (r == NULL || r->compiler_generated || r->is_defaulted) continue;
+    if (r->special_kind != sfk_constructor &&
+        !(r->special_kind == sfk_operator && r->variant.opname_kind == onk_assign)) {
+      continue;
+    }
     a_param_type_ptr p = param_types(r);
-    if (p != NULL && p->next == NULL && is_ref(p->type) && skip(deref(p->type)) == t) return true;
+    a_type_ptr pt = p != NULL && p->next == NULL ? skip(p->type) : NULL;
+    if (pt != NULL && pt->kind == tk_pointer && pt->variant.pointer.is_rvalue_reference &&
+        skip(pt->variant.pointer.type) == t) {
+      return true;
+    }
   }
   return false;
 }
 
-static void check_captured_this(a_routine_ptr r) {
-  if (r->special_kind != sfk_constructor || owner_of(r) == NULL || !r->defined ||
-      r->function_def_number == NULL_function_def_number || r->is_defaulted || r->is_deleted) {
-    return;
+static bool stored_function(a_type_ptr t) {
+  const char *check = "bugprone-capturing-this-in-member-variable";
+  if (edg_tidy_option(check, "FunctionWrapperTypes") != NULL) {
+    return tidy_type_allowed(check, t, "FunctionWrapperTypes");
   }
-  a_scope_ptr f = scope_for_routine_or_null(r);
-  if (f == NULL || declares_copy_or_move(skip(owner_of(r)))) return;
-  for (a_constructor_init_ptr ci = f->variant.routine.constructor_inits; ci != NULL;
-       ci = ci->next) {
-    if (ci->kind != cik_field || ci->initializer == NULL) continue;
-    a_type_ptr ft = skip(ci->variant.field->type);
-    if (!(std_class(ft, "function") || std_class(ft, "move_only_function"))) continue;
-    ThisLambda find;
-    Walker w(find);
-    /* The lambda's own body is not searched: it was not stored by it. */
-    w.seen.insert(r);
-    w.dynamic(ci->initializer);
-    if (find.found == NULL) continue;
-    report(find.found, "bugprone-capturing-this-in-member-variable",
-           "'this' captured by a lambda and stored in a class member variable; disable implicit "
-           "class copying/moving to prevent potential use-after-free");
+  t = skip(t);
+  return std_class(t, "function") || std_class(t, "move_only_function");
+}
+
+static an_expr_node_ptr this_lambda(a_dynamic_init_ptr d, const void *within) {
+  ThisLambda find;
+  Walker w(find);
+  /* The lambda's own body is not searched: it was not stored by it. */
+  w.seen.insert(within);
+  w.dynamic(d);
+  return find.found;
+}
+
+/* One finding a class: a constructor's initializer, else a member's default. */
+static void check_captured_this(a_type_ptr t) {
+  a_class_type_supplement_ptr supp = class_type_supp(t);
+  a_scope_ptr scope = supp != NULL ? supp->assoc_scope : NULL;
+  if (scope == NULL || moves_itself(t)) return;
+  an_expr_node_ptr found = NULL;
+  for (a_routine_ptr r = scope->routines; r != NULL && found == NULL; r = r->next) {
+    if (r->special_kind != sfk_constructor || r->compiler_generated || !r->defined ||
+        r->function_def_number == NULL_function_def_number || r->is_defaulted || r->is_deleted) {
+      continue;
+    }
+    a_scope_ptr f = scope_for_routine_or_null(r);
+    for (a_constructor_init_ptr ci = f != NULL ? f->variant.routine.constructor_inits : NULL;
+         ci != NULL && found == NULL; ci = ci->next) {
+      if (ci->kind == cik_field && ci->initializer != NULL && !ci->use_field_initializer &&
+          stored_function(ci->variant.field->type)) {
+        found = this_lambda(ci->initializer, r);
+      }
+    }
   }
+  for (a_field_ptr f = t->variant.class_struct_union.field_list; f != NULL && found == NULL; f = f->next) {
+    if (f->has_initializer && f->initializer != NULL && stored_function(f->type)) {
+      found = this_lambda(f->initializer, t);
+    }
+  }
+  if (found == NULL) return;
+  report(found, "bugprone-capturing-this-in-member-variable",
+         "'this' captured by a lambda and stored in a class member variable; disable implicit "
+         "class copying/moving to prevent potential use-after-free");
 }
 
 /* ---- misleading-setter-of-reference ---- */
@@ -801,6 +989,9 @@ static void check_setter(a_routine_ptr r) {
 static a_type_ptr zeroless_enum(a_type_ptr t) {
   t = skip(t);
   if (t == NULL || !is_enum(t) || enumerators(t) == NULL) return NULL;
+  static const std::vector<std::string> ignored =
+      tidy_option_items("bugprone-invalid-enum-default-initialization", "IgnoredEnums", "::std::errc");
+  if (tidy_matches_any(ignored, tidy_qualified_name(&t->source_corresp))) return NULL;
   for (a_constant_ptr c = enumerators(t); c != NULL; c = c->next) {
     if (c->kind != ck_integer) return NULL;
     a_host_large_integer v = 0;
@@ -841,6 +1032,297 @@ static void enum_candidates(a_variable_ptr v) {
               msg.c_str(), entity.c_str());
 }
 
+static void enum_member(a_type_ptr t, const a_source_position &name) {
+  t = skip(t);
+  char bound[24] = "";
+  if (t->kind == tk_array) {
+    if (t->variant.array.variant.number_of_elements > 0) {
+      snprintf(bound, sizeof(bound), "%llu",
+               (unsigned long long)t->variant.array.variant.number_of_elements);
+    }
+    t = skip(t->variant.array.element_type);
+  }
+  a_type_ptr e = zeroless_enum(t);
+  if (e == NULL && t->kind == tk_struct) {
+    for (a_field_ptr f = t->variant.class_struct_union.field_list; f != NULL && e == NULL; f = f->next) {
+      if (!f->has_initializer) e = zeroless_enum(f->type);
+    }
+    bound[0] = '\0';
+  }
+  if (e == NULL) return;
+  const std::string msg = "enum value of type '" + std::string(name_of(&e->source_corresp)) +
+                          "' initialized with invalid value of 0, enum doesn't have a zero-value "
+                          "enumerator";
+  const std::string entity = std::string(t->kind == tk_struct ? "n" : "m") + bound + ":" + name_of(&e->source_corresp);
+  a_source_position pos = name;
+  tidy_report(&pos, "bugprone-invalid-enum-default-initialization", msg.c_str(), entity.c_str());
+}
+
+static void check_enum_inits(a_routine_ptr r) {
+  if (r->special_kind != sfk_constructor || r->function_def_number == NULL_function_def_number) return;
+  a_scope_ptr f = scope_for_routine_or_null(r);
+  for (a_constructor_init_ptr ci = f != NULL ? f->variant.routine.constructor_inits : NULL; ci != NULL;
+       ci = ci->next) {
+    if (ci->kind == cik_field && !ci->compiler_generated && !ci->use_field_initializer) {
+      enum_member(ci->variant.field->type, ci->ctor_init_range.start);
+    }
+  }
+}
+
+/* performance-no-int-to-ptr in a constant initializer, which the bridge's own
+   walk does not enter: a named constant is not a literal address. */
+static void check_named_address(an_expr_node_ptr e) {
+  if (!is_op(e, eok_cast)) return;
+  a_type_ptr to = skip(e->type);
+  an_expr_node_ptr in = operands(e);
+  if (to == NULL || to->kind != tk_pointer || to->variant.pointer.is_reference || in == NULL) return;
+  if (in->kind == enk_constant && in->variant.constant.ptr != NULL) in = in->variant.constant.ptr->expr;
+  if (in == NULL || in->kind != enk_variable || skip(in->type)->kind != tk_integer) return;
+  a_source_position pos = e->expr_range.start;
+  tidy_report(&pos, "performance-no-int-to-ptr", "integer to pointer cast pessimizes optimization opportunities");
+}
+
+/* ---- sizeof-expression (and cert-arr39-c, the same with other defaults) ---- */
+
+struct SizeofOptions {
+  const char *check;
+  bool constant, integer, self, compare, loop, aggregate, pointer;
+};
+
+static const SizeofOptions *sizeof_options() {
+  static SizeofOptions all[2];
+  static bool read = false;
+  if (!read) {
+    read = true;
+    int i = 0;
+    for (const char *check : {"bugprone-sizeof-expression", "cert-arr39-c"}) {
+      const bool cert = i == 1;
+      auto on = [&](const char *name, bool def) {
+        return edg_tidy_option_bool(check, name, def ? TRUE : FALSE) != 0;
+      };
+      all[i++] = {check, on("WarnOnSizeOfConstant", !cert), on("WarnOnSizeOfIntegerExpression", false),
+                  on("WarnOnSizeOfThis", !cert), on("WarnOnSizeOfCompareToConstant", !cert),
+                  on("WarnOnSizeOfInLoopTermination", true), on("WarnOnSizeOfPointerToAggregate", !cert),
+                  on("WarnOnSizeOfPointer", false)};
+    }
+  }
+  return all;
+}
+
+static void sizeof_report(const a_source_position &pos, const char *msg, bool SizeofOptions::*option = NULL) {
+  const SizeofOptions *o = sizeof_options();
+  for (int i = 0; i < 2; ++i) {
+    if (option != NULL && !(o[i].*option)) continue;
+    a_source_position p = pos;
+    tidy_report(&p, o[i].check, msg);
+  }
+}
+
+/* The operand without the casts, parentheses and temporaries around it. */
+static an_expr_node_ptr sizeof_bare(an_expr_node_ptr e) {
+  while (e != NULL) {
+    if (e->kind == enk_object_lifetime) e = e->variant.object_lifetime.expr;
+    else if (e->kind == enk_operation &&
+             (is_op(e, eok_parens) || is_op(e, eok_cast) || is_op(e, eok_lvalue_adjust))) e = operands(e);
+    else break;
+  }
+  return e;
+}
+
+/* The `sizeof` node `e` is, however it is wrapped: a folded constant keeps it. */
+static an_expr_node_ptr as_sizeof(an_expr_node_ptr e) {
+  e = sizeof_bare(e);
+  if (e != NULL && e->kind == enk_constant && e->variant.constant.ptr != NULL) {
+    e = sizeof_bare(e->variant.constant.ptr->expr);
+  }
+  return e != NULL && e->kind == enk_sizeof ? e : NULL;
+}
+
+/* The type a sizeof measures. */
+static a_type_ptr sizeof_type(an_expr_node_ptr s) {
+  if (s->variant.sizeof_info.is_type) return skip(s->variant.sizeof_info.variant.type);
+  an_expr_node_ptr e = s->variant.sizeof_info.variant.expr;
+  while (e != NULL && is_op(e, eok_parens)) e = operands(e);
+  if (e == NULL) return NULL;
+  a_type_ptr t = skip(e->type);
+  return t;
+}
+
+/* A literal, or arithmetic on literals: not the name of a constant. */
+static bool literal_value(an_expr_node_ptr e, int depth) {
+  e = sizeof_bare(e);
+  if (e == NULL || depth > 8) return false;
+  if (e->kind == enk_constant) {
+    a_constant_ptr c = e->variant.constant.ptr;
+    if (c == NULL || c->kind != ck_integer || c->source_corresp.name != NULL) return false;
+    return c->expr == NULL || c->expr->kind == enk_constant || literal_value(c->expr, depth + 1);
+  }
+  if (e->kind != enk_operation) return false;
+  an_expr_node_ptr o = operands(e);
+  for (; o != NULL; o = o->next) {
+    if (!literal_value(o, depth + 1)) return false;
+  }
+  return true;
+}
+
+static bool is_record(a_type_ptr t) {
+  return t != NULL && (t->kind == tk_struct || t->kind == tk_class || t->kind == tk_union);
+}
+
+static void check_sizeof(an_expr_node_ptr s) {
+  if (s->variant.sizeof_info.is_type) return;
+  an_expr_node_ptr e = s->variant.sizeof_info.variant.expr;
+  while (e != NULL && (e->kind == enk_object_lifetime || is_op(e, eok_parens))) {
+    e = e->kind == enk_object_lifetime ? e->variant.object_lifetime.expr : operands(e);
+  }
+  if (e == NULL) return;
+  const a_source_position &pos = s->position;
+  an_expr_node_ptr bare = sizeof_bare(e);
+  if (literal_value(e, 0) && as_sizeof(e) == NULL) {
+    sizeof_report(pos, "suspicious usage of 'sizeof(K)'; did you mean 'K'?", &SizeofOptions::constant);
+  }
+  if (bare != NULL && bare->kind == enk_variable && bare->variant.variable.ptr != NULL &&
+      bare->variant.variable.ptr->is_this_parameter) {
+    sizeof_report(pos, "suspicious usage of 'sizeof(this)'; did you mean 'sizeof(*this)'", &SizeofOptions::self);
+    return;
+  }
+  if (callee_of(bare) != NULL && bare->type != NULL && is_plain_int(bare->type)) {
+    sizeof_report(pos, "suspicious usage of 'sizeof()' on an expression of integer type", &SizeofOptions::integer);
+  }
+  an_expr_node_ptr comma = e;
+  const bool is_comma = is_op(e, eok_comma);
+  if (is_op(comma, eok_comma)) {
+    sizeof_report(comma->position, "suspicious usage of 'sizeof(..., ...)'");
+    comma = operands(comma) != NULL ? operands(comma)->next : NULL;
+    if (comma == NULL) return;
+    e = comma;
+  }
+  a_type_ptr t = e->type != NULL ? skip(e->type) : NULL;
+  a_type_ptr to = t != NULL ? pointee(t) : NULL;
+  /* An array named last in a comma has decayed. */
+  if (t != NULL && t->kind == tk_array && is_comma) {
+    const SizeofOptions *decayed = sizeof_options();
+    for (int i = 0; i < 2; ++i) {
+      a_source_position p = pos;
+      if (decayed[i].aggregate && !decayed[i].pointer) {
+        tidy_report(&p, decayed[i].check, "suspicious usage of 'sizeof()' on an expression of pointer type");
+      }
+    }
+    return;
+  }
+  if (to == NULL || t->variant.pointer.is_reference || t->variant.pointer.is_rvalue_reference) return;
+  to = skip(to);
+  /* `sizeof(*p)` and `sizeof(p[i])` are how an element is measured. */
+  if (is_op(e, eok_ref_indirect)) return;
+  if (is_op(e, eok_indirect) || is_op(e, eok_subscript)) return;
+  if (to->kind == tk_integer && !to->variant.integer.bool_type && !to->variant.integer.enum_type &&
+      to->variant.integer.int_kind == ik_char && !to->variant.integer.wchar_t_type) {
+    sizeof_report(pos, "suspicious usage of 'sizeof(char*)'; do you mean 'strlen'?");
+    return;
+  }
+  /* The address of a record or an array, arithmetic on an array, or a pointer
+     to a record or an array. */
+  bool aggregate = is_record(to) || to->kind == tk_array || is_op(e, eok_array_to_pointer);
+  if (e->kind == enk_operation) {
+    for (an_expr_node_ptr o = operands(e); o != NULL; o = o->next) {
+      an_expr_node_ptr x = o;
+      if (is_op(x, eok_array_to_pointer)) aggregate = true;
+    }
+  }
+  const SizeofOptions *opts = sizeof_options();
+  for (int i = 0; i < 2; ++i) {
+    if (!opts[i].pointer && !(opts[i].aggregate && aggregate)) continue;
+    a_source_position p = pos;
+    tidy_report(&p, opts[i].check, "suspicious usage of 'sizeof()' on an expression of pointer type");
+  }
+}
+
+static bool integer_constant(an_expr_node_ptr e, long long *v) {
+  e = sizeof_bare(e);
+  return e != NULL && e->kind == enk_constant && literal_value(e, 0) && const_int(e, v);
+}
+
+static void check_sizeof_operation(an_expr_node_ptr e) {
+  an_expr_node_ptr l = operands(e), r = l != NULL ? l->next : NULL;
+  if (l == NULL || r == NULL) return;
+  switch (e->variant.operation.kind) {
+    case eok_lt:
+    case eok_gt:
+    case eok_le:
+    case eok_ge: {
+      long long v = 0;
+      if (((as_sizeof(l) != NULL && integer_constant(r, &v)) || (as_sizeof(r) != NULL && integer_constant(l, &v))) &&
+          (v == 0 || v > 0x80000)) {
+        sizeof_report(e->position, "suspicious comparison of 'sizeof(expr)' to a constant", &SizeofOptions::compare);
+      }
+      break;
+    }
+    case eok_multiply:
+      if (as_sizeof(l) != NULL && as_sizeof(r) != NULL) {
+        sizeof_report(e->position, "suspicious 'sizeof' by 'sizeof' multiplication");
+      }
+      break;
+    case eok_divide: {
+      an_expr_node_ptr ls = as_sizeof(l), rs = as_sizeof(r);
+      if (ls == NULL || rs == NULL) break;
+      a_type_ptr num = sizeof_type(ls), den = sizeof_type(rs);
+      if (num == NULL || den == NULL || den->size == 0) break;
+      a_type_ptr element = num->kind == tk_array ? skip(num->variant.array.element_type) : NULL;
+      a_type_ptr np = pointee(num), dp = pointee(den);
+      const bool pointers = sizeof_options()[0].pointer || sizeof_options()[1].pointer;
+      const char *what = NULL;
+      if (num->size % den->size != 0) what = "numerator is not a multiple of denominator";
+      else if (element != NULL && (is_record(element) || element->kind == tk_pointer) && element->size != den->size)
+        what = "denominator differs from the size of array elements";
+      else if (np != NULL && skip(np) == den && !pointers) what = "size of pointer is divided by size of pointed type";
+      else if (np != NULL && dp != NULL && !pointers) what = "both expressions have pointer types";
+      else if (num == den) what = "both expressions have the same type";
+      if (what != NULL) {
+        const std::string msg = std::string("suspicious usage of 'sizeof(...)/sizeof(...)'; ") + what;
+        sizeof_report(e->position, msg.c_str());
+      }
+      break;
+    }
+    default: break;
+  }
+}
+
+/* `i < sizeof(array)` as a loop's condition counts bytes, not elements. */
+static void on_sizeof_loop(a_statement_ptr s) {
+  if (s->kind != stmk_for && s->kind != stmk_while && s->kind != stmk_end_test_while) return;
+  an_expr_node_ptr c = s->expr;
+  while (c != NULL && (c->kind == enk_object_lifetime || is_op(c, eok_bool_cast) || is_op(c, eok_parens))) {
+    c = c->kind == enk_object_lifetime ? c->variant.object_lifetime.expr : operands(c);
+  }
+  if (c == NULL || !(is_op(c, eok_lt) || is_op(c, eok_le) || is_op(c, eok_gt) || is_op(c, eok_ge) ||
+                     is_op(c, eok_eq) || is_op(c, eok_ne))) {
+    return;
+  }
+  for (an_expr_node_ptr o = operands(c); o != NULL; o = o->next) {
+    an_expr_node_ptr z = as_sizeof(o);
+    if (z == NULL) continue;
+    a_type_ptr t = sizeof_type(z);
+    if (t == NULL || t->kind != tk_array || skip(t->variant.array.element_type)->size <= 1) continue;
+    sizeof_report(z->position, "suspicious usage of 'sizeof' in the loop", &SizeofOptions::loop);
+    return;
+  }
+}
+
+/* Every node of an expression a constant was folded from. */
+static void sizeof_tree(an_expr_node_ptr e, int depth) {
+  if (e == NULL || depth > 32) return;
+  if (e->kind == enk_sizeof) {
+    check_sizeof(e);
+  } else if (e->kind == enk_object_lifetime) {
+    sizeof_tree(e->variant.object_lifetime.expr, depth + 1);
+  } else if (e->kind == enk_constant) {
+    if (e->variant.constant.ptr != NULL) sizeof_tree(e->variant.constant.ptr->expr, depth + 1);
+  } else if (e->kind == enk_operation) {
+    check_sizeof_operation(e);
+    for (an_expr_node_ptr o = operands(e); o != NULL; o = o->next) sizeof_tree(o, depth + 1);
+  }
+}
+
 /* ---- the visitor ---- */
 
 struct BodyChecks : Visitor {
@@ -873,14 +1355,14 @@ struct BodyChecks : Visitor {
 
   void call(an_expr_node_ptr e) {
     a_routine_ptr r = callee_of(e);
-    if (r != NULL && r->special_kind != sfk_operator) argument_candidates(r, args_of(e));
+    if (r != NULL && r->special_kind != sfk_operator) argument_candidates(r, args_of(e), e);
     check_swapped(e);
     check_fold(e);
     check_char_ostream(e);
     check_memcpy_cast(e);
     check_string_to_number(e);
     an_expr_node_ptr a = args_of(e);
-    check_view_data(a);
+    check_view_data(a, r);
     if (bad_alloc_caught()) check_two_news(a);
     const bool oper = r != NULL && r->special_kind == sfk_operator;
     for (an_expr_node_ptr p = a; p != NULL; p = p->next) {
@@ -892,6 +1374,10 @@ struct BodyChecks : Visitor {
       } else if (oper && (r->variant.opname_kind == onk_eq || r->variant.opname_kind == onk_ne)) {
         view_context(p, "comparing basic_string_view to null is undefined; replace with the "
                         "emptiness query", e);
+      } else if (oper && (r->variant.opname_kind == onk_lt || r->variant.opname_kind == onk_gt ||
+                          r->variant.opname_kind == onk_le || r->variant.opname_kind == onk_ge)) {
+        view_context(p, "comparing basic_string_view to null is undefined; replace with the empty "
+                        "string", e);
       } else {
         view_context(p, "passing null as basic_string_view is undefined; replace with the empty "
                         "string");
@@ -900,10 +1386,19 @@ struct BodyChecks : Visitor {
   }
 
   void expr(an_expr_node_ptr e) override {
+    if (e->kind == enk_sizeof) check_sizeof(e);
+    else if (e->kind == enk_constant && e->variant.constant.ptr != NULL) sizeof_tree(e->variant.constant.ptr->expr, 0);
+    else if (e->kind == enk_operation) check_sizeof_operation(e);
+    /* `take(std::optional<int>{*o})` is reported where the temporary starts. */
+    if (e->kind == enk_temp_init && e->variant.init.dynamic_init != NULL &&
+        e->variant.init.dynamic_init->is_explicit_cast && e->expr_range.start.seq != 0 &&
+        converted.insert(e->variant.init.dynamic_init).second) {
+      check_optional_init(e->variant.init.dynamic_init, &e->expr_range.start);
+    }
     if (e->kind == enk_new_delete) {
       if (routine != NULL && is_throwing_new(e) && !e->variant.new_delete->placement_new &&
           !bad_alloc_caught() && declared_noexcept(routine) != -1 &&
-          (declared_noexcept(routine) == 1 || must_not_throw(routine))) {
+          (declared_noexcept(routine) == 1 || routine->special_kind == sfk_destructor)) {
         report(e, "bugprone-unhandled-exception-at-new",
                "missing exception handler for allocation failure at 'new'");
       }
@@ -911,6 +1406,7 @@ struct BodyChecks : Visitor {
     }
     if (e->kind != enk_operation) return;
     an_expr_node_ptr l = operands(e), r = l != NULL ? l->next : NULL;
+    check_named_address(e);
     check_enum_or(e);
     check_poly_arithmetic(e);
     check_pmf_compare(e);
@@ -924,12 +1420,17 @@ struct BodyChecks : Visitor {
         check_multilevel(r);
         check_widening(r);
         break;
-      case eok_eq:
-      case eok_ne:
       case eok_lt:
       case eok_gt:
       case eok_le:
       case eok_ge:
+        view_context(l, "comparing basic_string_view to null is undefined; replace with the empty string", e);
+        view_context(r, "comparing basic_string_view to null is undefined; replace with the empty string", e);
+        check_widening(l);
+        check_widening(r);
+        break;
+      case eok_eq:
+      case eok_ne:
         check_widening(l);
         check_widening(r);
         break;
@@ -939,10 +1440,16 @@ struct BodyChecks : Visitor {
     }
   }
 
+  std::unordered_set<const void *> converted;
+
+  void element(a_dynamic_init_ptr d) override {
+    if (d != NULL && !d->is_explicit_cast && null_view(d) != NULL) handled.insert(d);
+  }
+
   void construct(a_dynamic_init_ptr d) override {
     argument_candidates(d->variant.constructor.ptr, d->variant.constructor.args);
-    check_optional_init(d);
-    check_view_data(d->variant.constructor.args);
+    if (converted.count(d) == 0) check_optional_init(d);
+    check_view_data(d->variant.constructor.args, d->variant.constructor.ptr);
     if (bad_alloc_caught() && !d->is_braced_initializer) {
       check_two_news(d->variant.constructor.args);
     }
@@ -961,6 +1468,15 @@ struct BodyChecks : Visitor {
     a_line_number line = 0;
     if (v->compiler_generated || !tidy_in_primary(&v->source_corresp.decl_position, &line)) return;
     enum_candidates(v);
+    /* Direct initialization is reported at the variable's name. */
+    if (d != NULL && d->kind == dik_constructor &&
+        (v->has_parenthesized_initializer || v->has_direct_braced_initializer)) {
+      converted.insert(d);
+      check_optional_init(d, &v->source_corresp.decl_position);
+    }
+    if (d != NULL && d->kind == dik_constant && d->variant.constant.ptr != NULL) {
+      sizeof_tree(d->variant.constant.ptr->expr, 0);
+    }
     if (d != NULL && d->kind == dik_expression) {
       check_multilevel(d->variant.expression);
       check_widening(d->variant.expression);
@@ -1012,13 +1528,15 @@ struct BodyChecks : Visitor {
     }
     const int var_bits = magnitude(var->type);
     /* clang's MagnitudeBitsUpperLimit: wider loop variables are left alone. */
-    if (var_bits > 16) return;
+    if (var_bits > (int)edg_tidy_option_int("bugprone-too-small-loop-variable", "MagnitudeBitsUpperLimit", 16)) return;
     an_expr_node_ptr b = strip(bound);
+    /* The variable is the lesser side: `i < n` or `n > i`. */
+    if ((is_op(c, eok_gt) || is_op(c, eok_ge)) ? use != r : ((is_op(c, eok_lt) || is_op(c, eok_le)) && use != l)) return;
     if (b == NULL || named_variable(b) == var) return;
     if (bound_bits(b, 0) <= var_bits) return;
     report(strip(use), "bugprone-too-small-loop-variable",
            "loop variable has narrower type " + quoted(var->type) +
-               " than iteration's upper bound " + quoted(b->type));
+               " than iteration's upper bound " + (spells_sizeof(b, 0) ? "'__size_t'" : quoted(b->type)));
   }
 
   static int magnitude(a_type_ptr t) {
@@ -1028,11 +1546,32 @@ struct BodyChecks : Visitor {
     return int_kind_is_signed[(int)t->variant.integer.int_kind] ? w - 1 : w;
   }
 
+  /* clang keeps the type of `sizeof` as `__size_t`. */
+  static bool spells_sizeof(an_expr_node_ptr e, int depth) {
+    e = strip(e);
+    if (e == NULL || depth > 8) return false;
+    if (e->kind == enk_sizeof || e->kind == enk_alignof) return true;
+    if (e->kind == enk_constant) {
+      return e->variant.constant.ptr != NULL && spells_sizeof(e->variant.constant.ptr->expr, depth + 1);
+    }
+    if (e->kind != enk_operation || is_op(e, eok_cast)) return false;
+    for (an_expr_node_ptr o = operands(e); o != NULL; o = o->next) {
+      if (spells_sizeof(o, depth + 1)) return true;
+    }
+    return false;
+  }
+
   static int bound_bits(an_expr_node_ptr e, int depth) {
     e = strip(e);
     if (e == NULL || depth > 8) return 0;
-    long long v;
-    if (const_int(e, &v)) return significant_bits(v);
+    if (e->kind == enk_constant) {
+      /* A constant's name or literal is left alone; `sizeof` and casts have
+         their type's width. */
+      an_expr_node_ptr from = e->variant.constant.ptr != NULL ? e->variant.constant.ptr->expr : NULL;
+      if (from == NULL) return 0;
+      if (from->kind == enk_sizeof || from->kind == enk_alignof) return is_plain_int(e->type) ? magnitude(e->type) : 0;
+      return from->kind == enk_operation ? bound_bits(from, depth + 1) : 0;
+    }
     if (is_op(e, eok_add) || is_op(e, eok_subtract) || is_op(e, eok_multiply) ||
         is_op(e, eok_divide) || is_op(e, eok_remainder)) {
       an_expr_node_ptr l = operands(e);
@@ -1090,8 +1629,27 @@ struct BodyChecks : Visitor {
   }
 
   void stmt(a_statement_ptr s) override {
+    on_sizeof_loop(s);
     switch (s->kind) {
-      case stmk_if:
+      case stmk_if: {
+        a_statement_ptr other = s->variant.if_stmt.else_statement;
+        /* An `else if` is in a block no brace was written for. */
+        if (other != NULL && other->kind == stmk_block && other->variant.block.statements != NULL &&
+            other->variant.block.statements->next == NULL) {
+          a_statement_ptr only = other->variant.block.statements;
+          if (other->position.seq == 0 || (only->position.seq == other->position.seq &&
+                                           only->position.column == other->position.column)) {
+            other = only;
+          }
+        }
+        if (other != NULL && other->kind == stmk_if && other->variant.if_stmt.else_statement == NULL &&
+            edg_tidy_option_bool("bugprone-unhandled-code-paths", "WarnOnMissingElse", FALSE)) {
+          tidy_report(&other->position, "bugprone-unhandled-code-paths",
+                      "potentially uncovered codepath; add an ending else statement");
+        }
+        condition(s->expr);
+        break;
+      }
       case stmk_while:
       case stmk_end_test_while: condition(s->expr); break;
       case stmk_for:

@@ -1,4 +1,5 @@
 /* core: see ext.h. */
+#include "../tier1_checks.h"
 #include "ext.h"
 
 #include <algorithm>
@@ -9,6 +10,7 @@
 #include <cstring>
 #include <map>
 #include <regex>
+#include "textscan.h"
 #include <set>
 
 namespace edgtidy {
@@ -113,6 +115,8 @@ void check_include_order(const TokenPass &pass) {
     uint32_t line, col;
     std::string file;
     bool angled, main_module;
+    uint32_t arg_col;
+    std::string spec; /* the name as written, with its quotes or brackets */
   };
   std::vector<Inc> incs;
   bool look_for_main = true;
@@ -129,7 +133,7 @@ void check_include_order(const TokenPass &pass) {
     const bool angled = d.arg[0] == '<';
     const size_t close = d.arg.find(angled ? '>' : '"', 1);
     if (close == std::string::npos) continue;
-    Inc inc{d.line, d.col, d.arg.substr(1, close - 1), angled, false};
+    Inc inc{d.line, d.col, d.arg.substr(1, close - 1), angled, false, d.arg_col, d.arg.substr(0, close + 1)};
     if (look_for_main && !angled) {
       inc.main_module = true;
       look_for_main = false;
@@ -157,6 +161,13 @@ void check_include_order(const TokenPass &pass) {
       if (order[i - begin] != i && incs[order[i - begin]].file != incs[i].file) {
         pass.report(incs[i].line, incs[i].col, "llvm-include-order",
                     "#includes are not sorted properly");
+        /* One edit for the block: each name moves to the line it sorts to. */
+        for (size_t k = i; k < end; ++k) {
+          const Inc &to = incs[k], &from = incs[order[k - begin]];
+          if (to.spec == from.spec) continue;
+          pass.out.back().fixes.push_back(
+              {pass.buf.offset_of(to.line, to.arg_col), to.spec.size(), from.spec});
+        }
         break;
       }
     }
@@ -691,6 +702,69 @@ void check_type_switch(const TokenPass &pass, const Toks &k) {
 
 /* ---- llvm-use-ranges, llvm-use-vector-utils ---- */
 
+}  // namespace
+
+/* The nearest declaration of `name` before `use`, else any: 1 a raw pointer,
+   2 an array, 0 something else or not found. */
+static int declared_shape(const std::vector<Tok> &t, size_t use, const std::string &name) {
+  const auto shape = [&](size_t j) -> int {
+    if (j == 0 || j + 1 >= t.size() || t[j].text != name) return -1;
+    const std::string &prev = t[j - 1].text, &next = t[j + 1].text;
+    static const std::set<std::string> not_types = {"return", "else", "delete", "co_return", "case",
+                                                    "goto", "throw", "co_yield"};
+    const bool word = !prev.empty() && (std::isalpha(static_cast<unsigned char>(prev[0])) || prev[0] == '_') &&
+                      !not_types.count(prev);
+    if (!word && prev != "*" && prev != "&" && prev != "&&" && prev != ">") return -1;
+    if (next != "=" && next != ";" && next != ")" && next != "," && next != ":" && next != "{" && next != "[") {
+      return -1;
+    }
+    if (prev == "*") {
+      /* `T *x` declares a pointer; `f(*x, ...)` reads through one. */
+      const std::string &before = j >= 2 ? t[j - 2].text : prev;
+      const bool type = before == "*" || before == ">" ||
+                        (!before.empty() && (std::isalpha(static_cast<unsigned char>(before[0])) || before[0] == '_') &&
+                         !not_types.count(before));
+      return type ? 1 : -1;
+    }
+    return next == "[" ? 2 : 0;
+  };
+  for (size_t j = use; j-- > 1;) {
+    const int s = shape(j);
+    if (s >= 0) return s;
+  }
+  for (size_t j = use; j < t.size(); ++j) {
+    const int s = shape(j);
+    if (s >= 0) return s;
+  }
+  return 0;
+}
+
+bool plain_range(const std::vector<Tok> &t, size_t from, size_t to) {
+  for (size_t i = from; i < to && i < t.size(); ++i) {
+    const int k = t[i].kind;
+    if (k != EDG_TOK_LPAREN && k != EDG_TOK_LBRACKET && k != EDG_TOK_ARROW) continue;
+    if (i == from) {
+      /* `(*x).begin()` calls operator* unless x is a pointer. */
+      if (k == EDG_TOK_LPAREN && i + 2 < to && t[i + 1].text == "*" && declared_shape(t, i, t[i + 2].text) != 1) {
+        return false;
+      }
+      continue;
+    }
+    const Tok &p = t[i - 1];
+    const bool named = p.kind == EDG_TOK_IDENTIFIER;
+    if (k == EDG_TOK_LPAREN) {
+      if (named || p.kind == EDG_TOK_GT || p.kind == EDG_TOK_RPAREN || p.kind == EDG_TOK_RBRACKET) return false;
+    } else if (k == EDG_TOK_LBRACKET) {
+      if (!named || declared_shape(t, i - 1, p.text) == 0) return false;
+    } else if (p.text != "this" && (!named || declared_shape(t, i - 1, p.text) != 1)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+namespace {
+
 void check_use_ranges(const TokenPass &pass, const Toks &k) {
   static const std::set<std::string> one = {
       "all_of", "any_of", "none_of", "for_each", "find", "find_if", "find_if_not", "fill",
@@ -732,7 +806,17 @@ void check_use_ranges(const TokenPass &pass, const Toks &k) {
     if (args.size() < 2) continue;
     auto same_range = [&](size_t a) {
       const std::string b = range_end(args[a].first, args[a].second, "begin", "cbegin");
-      return !b.empty() && b == range_end(args[a + 1].first, args[a + 1].second, "end", "cend");
+      if (b.empty() || b != range_end(args[a + 1].first, args[a + 1].second, "end", "cend")) return false;
+      /* The object, without the trailing `.begin()` or `std::begin(`. */
+      size_t from = args[a].first, to = args[a].second;
+      if (k.kind(to - 3) == EDG_TOK_IDENTIFIER && (k.kind(to - 4) == EDG_TOK_DOT || k.kind(to - 4) == EDG_TOK_ARROW)) {
+        to -= k.kind(to - 4) == EDG_TOK_ARROW ? 3 : 4;
+      } else {
+        while (from < to && k.kind(from) != EDG_TOK_LPAREN) ++from;
+        ++from;
+        --to;
+      }
+      return plain_range(pass.toks, from, to);
     };
     if (!same_range(0) || (is_two && (args.size() < 4 || !same_range(2)))) continue;
     pass.report(k.t[start], "llvm-use-ranges", "use an LLVM range-based algorithm");
@@ -789,8 +873,18 @@ void check_simd(const TokenPass &pass, const Toks &k) {
                       (k.id(start - 1) && !k.is(start - 1, "return")))) {
       continue;
     }
-    pass.report(k.t[start], "portability-simd-intrinsics",
-                "'" + name + "' is a non-portable x86_64 intrinsic function");
+    std::string message = "'" + name + "' is a non-portable x86_64 intrinsic function";
+    if (option_bool("portability-simd-intrinsics", "Suggest", false)) {
+      std::string std_name = option_string("portability-simd-intrinsics", "Std", "");
+      if (std_name.empty()) std_name = edg_tidy_cxx_year >= 2020 ? "std" : "std::experimental";
+      std_name += "::simd";
+      const std::string by = op == "add_"   ? "operator+ on " + std_name + " objects"
+                             : op == "sub_" ? "operator- on " + std_name + " objects"
+                             : op == "mul_" ? "operator* on " + std_name + " objects"
+                                            : std_name + "::" + op.substr(0, 3);
+      message = "'" + name + "' can be replaced by " + by;
+    }
+    pass.report(k.t[start], "portability-simd-intrinsics", message);
   }
 }
 
@@ -802,6 +896,7 @@ struct Param {
   std::string name;
   bool forwarding = false;
   bool moveable = false;  /* a non-const rvalue reference */
+  bool dependent = false; /* a template parameter's type, not deduced */
 };
 
 struct Function {
@@ -846,6 +941,7 @@ std::vector<Function> functions_with_rvalue_params(const Toks &k) {
   /* The template type parameters in force for the declarator that follows. */
   std::vector<std::set<std::string>> heads;
   std::vector<std::pair<size_t, std::string>> classes; /* closing brace, name */
+  std::map<size_t, std::set<std::string>> class_params; /* by closing brace */
   auto type_params = [&](size_t lt, size_t gt) {
     std::set<std::string> names;
     for (const auto &a : k.split(lt, gt)) {
@@ -876,7 +972,10 @@ std::vector<Function> functions_with_rvalue_params(const Toks &k) {
       for (size_t j = i + 2; j < k.size(); ++j) {
         const int kind = k.kind(j);
         if (kind == EDG_TOK_LBRACE) {
-          if (k.match[j] != npos) classes.push_back({k.match[j], k.t[i + 1].text});
+          if (k.match[j] != npos) {
+            classes.push_back({k.match[j], k.t[i + 1].text});
+            if (!heads.empty()) class_params[k.match[j]] = heads.back();
+          }
           heads.clear();
           i = j;
           break;
@@ -974,6 +1073,10 @@ std::vector<Function> functions_with_rvalue_params(const Toks &k) {
       bool deduced_auto = false;
       for (size_t q = a; q < amp; ++q) deduced_auto |= k.is(q, "auto");
       pm.moveable = !constant && !pm.forwarding && !deduced_auto;
+      for (size_t q = a; q < amp; ++q) {
+        pm.dependent |= own.count(k.t[q].text) != 0;
+        for (const auto &c : classes) pm.dependent |= class_params[c.first].count(k.t[q].text) != 0;
+      }
       /* Move constructors and move assignment are left alone. */
       if (pm.moveable && !lambda) {
         std::string cls;
@@ -1006,13 +1109,20 @@ std::vector<Function> functions_with_rvalue_params(const Toks &k) {
 }
 
 /* Whether `std::fn(name)` or `std::fn<...>(name)` is evaluated in (from, to). */
-bool passed_to(const Toks &k, size_t from, size_t to, const char *fn, const std::string &name) {
+bool passed_to(const Toks &k, size_t from, size_t to, const std::string &function,
+               const std::string &name, bool partial = false) {
+  /* `::ns::fn` */
+  const size_t colon = function.rfind("::");
+  const std::string fn = colon == std::string::npos ? function : function.substr(colon + 2);
+  std::string ns = colon == std::string::npos ? "" : function.substr(0, colon);
+  const size_t outer = ns.rfind("::");
+  if (outer != std::string::npos) ns = ns.substr(outer + 2);
   for (size_t i = from; i < to; ++i) {
     if (k.is(i, "decltype") || k.is(i, "sizeof") || k.is(i, "noexcept")) {
       if (k.kind(i + 1) == EDG_TOK_LPAREN && k.match[i + 1] != npos) i = k.match[i + 1];
       continue;
     }
-    if (!k.is(i, fn) || k.qualified_start(i, "std") == npos) continue;
+    if (!k.is(i, fn.c_str()) || k.qualified_start(i, ns.c_str()) == npos) continue;
     size_t open = i + 1;
     if (k.kind(open) == EDG_TOK_LT) {
       const size_t c = k.angle(open);
@@ -1023,6 +1133,10 @@ bool passed_to(const Toks &k, size_t from, size_t to, const char *fn, const std:
     size_t a = open + 1, b = k.match[open];
     while (a < b && k.kind(a) == EDG_TOK_LPAREN && k.match[a] == b - 1) ++a, --b;
     if (b == a + 1 && k.t[a].text == name) return true;
+    /* A part of it: `name.a`, `name->a`, `name[0]`. */
+    if (partial && b > a + 1 && k.t[a].text == name &&
+        (k.kind(a + 1) == EDG_TOK_DOT || k.kind(a + 1) == EDG_TOK_ARROW ||
+         k.kind(a + 1) == EDG_TOK_LBRACKET)) return true;
   }
   return false;
 }
@@ -1030,15 +1144,31 @@ bool passed_to(const Toks &k, size_t from, size_t to, const char *fn, const std:
 void check_rvalue_params(const TokenPass &pass, const Toks &k) {
   const bool forward = pass.filter.is_enabled("cppcoreguidelines-missing-std-forward");
   const bool moved = pass.filter.is_enabled("cppcoreguidelines-rvalue-reference-param-not-moved");
+  const char *const check = "cppcoreguidelines-rvalue-reference-param-not-moved";
+  const bool partial = option_bool(check, "AllowPartialMove", false);
+  const bool unnamed_ok = option_bool(check, "IgnoreUnnamedParams", false);
+  const bool implicit_ok = option_bool(check, "AllowImplicitMove", false);
+  const bool non_deduced_ok = option_bool(check, "IgnoreNonDeducedTemplateTypes", false);
+  const std::string move_fn = option_string(check, "MoveFunction", "::std::move");
+  const std::string forward_fn =
+      option_string("cppcoreguidelines-missing-std-forward", "ForwardFunction", "::std::forward");
+  const auto returned = [&](const Function &f, const std::string &name) {
+    for (size_t i = f.from; i + 2 < f.to; ++i) {
+      if (k.is(i, "return") && k.t[i + 1].text == name && k.kind(i + 2) == EDG_TOK_SEMI) return true;
+    }
+    return false;
+  };
   for (const Function &f : functions_with_rvalue_params(k)) {
     for (const Param &p : f.params) {
       if (forward && p.forwarding && !p.name.empty() &&
-          !passed_to(k, f.from, f.to, "forward", p.name)) {
+          !passed_to(k, f.from, f.to, forward_fn, p.name)) {
         pass.report(k.t[p.at], "cppcoreguidelines-missing-std-forward",
                     "forwarding reference parameter '" + p.name +
                         "' is never forwarded inside the function body");
       }
-      if (moved && p.moveable && (p.name.empty() || !passed_to(k, f.from, f.to, "move", p.name))) {
+      if (moved && p.moveable && !(unnamed_ok && p.name.empty()) &&
+          !(non_deduced_ok && p.dependent) && !(implicit_ok && !p.name.empty() && returned(f, p.name)) &&
+          (p.name.empty() || !passed_to(k, f.from, f.to, move_fn, p.name, partial))) {
         pass.report(k.t[p.at], "cppcoreguidelines-rvalue-reference-param-not-moved",
                     "rvalue reference parameter '" + p.name +
                         "' is never moved from inside the function body");
@@ -1068,6 +1198,8 @@ void token_checks(const TokenPass &pass) {
 /* ---- semantic diagnostics (ext/core.inc) ---- */
 
 bool post(const SourceBuffer &buf, size_t at, const char *entity, Diagnostic &d) {
+  /* `static_cast<T>(x)` and `T(x)` start with a name. */
+  if (d.check == "cppcoreguidelines-pro-type-cstyle-cast") return at < buf.text.size() && buf.text[at] == '(';
   const std::string &t = buf.text;
   auto is_word = [](char c) { return isalnum(static_cast<unsigned char>(c)) || c == '_'; };
   auto move_to = [&](size_t to) {
@@ -1085,13 +1217,14 @@ bool post(const SourceBuffer &buf, size_t at, const char *entity, Diagnostic &d)
   };
   /* clang's matchers do not see through `using llvm::X;`. */
   auto by_using = [&](const char *name) {
+    if (t.find(std::string("llvm::") + name) == std::string::npos) return false;
     return std::regex_search(t.substr(0, at),
                              std::regex(std::string("\\busing\\s+(::)?llvm::") + name + "\\s*;"));
   };
   if (d.check == "llvm-twine-local") {
     const std::string h = head();
-    if (std::regex_search(h, std::regex("\\bdecltype\\b"))) return false;
-    if (by_using("Twine") && !std::regex_search(h, std::regex("llvm::Twine|\\bauto\\b"))) {
+    if (has_word(h, "decltype")) return false;
+    if (by_using("Twine") && h.find("llvm::Twine") == std::string::npos && !has_word(h, "auto")) {
       return false;
     }
   } else if (d.check == "llvm-prefer-register-over-unsigned") {
@@ -1107,7 +1240,32 @@ bool post(const SourceBuffer &buf, size_t at, const char *entity, Diagnostic &d)
       d.col = col;
     }
   } else if (d.check == "llvm-prefer-static-over-anonymous-namespace") {
-    if (std::regex_search(head(), std::regex("\\bstatic\\b")) && entity != nullptr) {
+    /* clang-tidy passes over a declaration that starts in a macro.  Its first
+       word is past the directives and comments before it. */
+    const std::string before = head();
+    size_t p = 0;
+    for (;;) {
+      p = before.find_first_not_of(" \t\r\n", p);
+      if (p == std::string::npos) break;
+      if (before.compare(p, 2, "/*") == 0) {
+        p = before.find("*/", p + 2);
+        if (p != std::string::npos) p += 2;
+      } else if (before.compare(p, 2, "//") == 0 || before[p] == '#') {
+        p = before.find('\n', p);
+        while (p != std::string::npos && before[p - 1] == '\\') p = before.find('\n', p + 1);
+      } else {
+        break;
+      }
+      if (p == std::string::npos) break;
+    }
+    if (p != std::string::npos) {
+      size_t q = p;
+      while (q < before.size() && (isalnum((unsigned char)before[q]) || before[q] == '_')) ++q;
+      if (q > p && defines_macro(t, std::string_view(before).substr(p, q - p))) {
+        return false;
+      }
+    }
+    if (has_word(head(), "static") && entity != nullptr) {
       d.message = std::string("place static function '") + entity +
                   "' outside of an anonymous namespace";
     }
@@ -1120,7 +1278,7 @@ bool post(const SourceBuffer &buf, size_t at, const char *entity, Diagnostic &d)
   } else if (d.check == "cppcoreguidelines-misleading-capture-default-by-value") {
     const size_t close = t.find(']', at), eq = t.find('=', at);
     if (close == std::string::npos || eq == std::string::npos || eq > close) return false;
-    if (std::regex_search(t.substr(at, close - at), std::regex("\\bthis\\b"))) {
+    if (has_word(std::string_view(t).substr(at, close - at), "this")) {
       d.message.replace(d.message.find("implicitly capture"), 18, "capture");
     }
     move_to(eq);
@@ -1185,7 +1343,9 @@ RegisterExtension reg({
      {"cppcoreguidelines-pro-bounds-avoid-unchecked-container-access", 2, false, nullptr},
      {"cppcoreguidelines-misleading-capture-default-by-value", 2, false, nullptr},
      {"cppcoreguidelines-interfaces-global-init", 2, false, nullptr},
-     {"cppcoreguidelines-prefer-member-initializer", 2, false, nullptr}},
+     {"cppcoreguidelines-prefer-member-initializer", 2, false, nullptr},
+     {"cppcoreguidelines-pro-type-cstyle-cast", 2, false, nullptr},
+     {"cert-err33-c", 2, false, nullptr}},
     {"llvm-header-guard", "llvm-include-order", "llvm-prefer-static-over-anonymous-namespace",
      "cppcoreguidelines-pro-bounds-avoid-unchecked-container-access"},
     {},

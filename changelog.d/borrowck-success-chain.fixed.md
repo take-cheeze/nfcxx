@@ -1,0 +1,2 @@
+- The borrow checker no longer reports `uninitialized` for an out-parameter after a chain of tests that each run only when the one before held: `stat(a, &x) == 0 && stat(b, &y) == 0 && x.st_ino == y.st_ino`, and `if (a || b || !get(v, i)) return false;` followed by a read of `i` (`tools/nix/store.cpp`, `lib/ast/js/nfcast_js_aot.cpp`).
+- A success call that runs again takes what an earlier run's result was known to imply with it.

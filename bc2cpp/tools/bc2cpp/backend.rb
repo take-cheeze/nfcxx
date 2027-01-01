@@ -128,6 +128,9 @@ module Bc2cppBackend
     if rt_cflags.include?('MRBBC_RC_DEFERRED=1') then lower_args << '--rc-heap-counts'
     elsif rt_cflags.match?(/MRBBC_RC_VERIFY|MRBBC_RC=1/) then lower_args << '--rc-counts'
     end
+    # a runtime with worker threads (RT_CFLAGS=-DMRBBC_THREADS=1, docs/notes/mrbbc-thread-ractor.md): its state is each thread's
+    # own, and so are the cache cells of the lowered code's sites
+    lower_args << '--thread-state' if rt_cflags.include?('MRBBC_THREADS=1')
     # a moving collector keeps no global that holds an object: no constant slots, no closed constants
     lower_args.push('--no-static-const', '--no-closed-consts') if rt_cflags.include?('MRBBC_GC_MMTK=1')
     # a runtime with source positions (RT_CFLAGS=-DMRBBC_SOURCE_POSITIONS=1) needs the lowering's: each frame keeps the file and
@@ -141,14 +144,97 @@ module Bc2cppBackend
     # mrbgem layers (docs/notes/mrbbc-pathb.md): BC2CPP_MRBBC_GEMS=gem,gem the build's gems (set, even empty: only those and
     # their dependencies), BC2CPP_MRBBC_WITHOUT_GEMS=gem,gem the gems taken out (the lowerer's --gems and --without-gem)
     lower_args << "--gems=#{ENV['BC2CPP_MRBBC_GEMS']}" if ENV.key?('BC2CPP_MRBBC_GEMS')
+    # BC2CPP_MRBBC_MODULE_NATIVES=FILE: module functions that C does (the lowerer's --module-natives)
+    table = ENV['BC2CPP_MRBBC_MODULE_NATIVES'].to_s
+    unless table.empty?
+      lower_args << "--module-natives=#{table}"
+      File.foreach(table) { |line| lower_args << "--native-method=#{line.split[1]}" unless line.start_with?('#') || line.strip.empty? }
+    end
+    # BC2CPP_MRBBC_NO_FLT_INLINE=1: the lowerer's --no-flt-inline
+    lower_args << '--no-flt-inline' if ENV['BC2CPP_MRBBC_NO_FLT_INLINE'] == '1'
+    # RT_CFLAGS=-DMRBBC_FLONUM=0 (a runtime with every Float an object) and BC2CPP_MRBBC_NO_FLONUM=1: the lowerer's --no-flonum
+    lower_args << '--no-flonum' if rt_cflags.include?('-DMRBBC_FLONUM=0') || ENV['BC2CPP_MRBBC_NO_FLONUM'] == '1'
+    # BC2CPP_MRBBC_NO_VER_KERNEL=1: the lowerer's --no-ver-kernel (no unboxed loop bodies)
+    lower_args << '--no-ver-kernel' if ENV['BC2CPP_MRBBC_NO_VER_KERNEL'] == '1'
+    # BC2CPP_MRBBC_NO_VER_HOIST=1: the lowerer's --no-ver-hoist (an unboxed loop body tests each index and sum where it is used)
+    lower_args << '--no-ver-hoist' if ENV['BC2CPP_MRBBC_NO_VER_HOIST'] == '1'
+    # BC2CPP_MRBBC_NO_ITER_RANGE_STEP=1: the lowerer's --no-iter-range-step (each's Range step is always the runtime's)
+    lower_args << '--no-iter-range-step' if ENV['BC2CPP_MRBBC_NO_ITER_RANGE_STEP'] == '1'
+    # BC2CPP_MRBBC_NO_ITER_RANGE_TEMP=1: the lowerer's --no-iter-range-temp (the Range of `(a..b).each { }` is always made)
+    lower_args << '--no-iter-range-temp' if ENV['BC2CPP_MRBBC_NO_ITER_RANGE_TEMP'] == '1'
+    # BC2CPP_MRBBC_NO_NUM_SHORT=1: the lowerer's --no-num-short (to_i and a two-item literal min/max always call the runtime)
+    lower_args << '--no-num-short' if ENV['BC2CPP_MRBBC_NO_NUM_SHORT'] == '1'
+    # BC2CPP_MRBBC_NO_FLT_ROUND=1: the lowerer's --no-flt-round (abs, ceil and floor of an unboxed Float box it and send)
+    lower_args << '--no-flt-round' if ENV['BC2CPP_MRBBC_NO_FLT_ROUND'] == '1'
+    # BC2CPP_MRBBC_NO_FLOW_CORE_RESULTS=1: the lowerer's --no-flow-core-results (no kinds for comparisons and core-only sends)
+    lower_args << '--no-flow-core-results' if ENV['BC2CPP_MRBBC_NO_FLOW_CORE_RESULTS'] == '1'
+    # BC2CPP_MRBBC_NO_STRUCT_FLOW=1: the lowerer's --no-struct-flow (the members of Struct classes have no kinds)
+    lower_args << '--no-struct-flow' if ENV['BC2CPP_MRBBC_NO_STRUCT_FLOW'] == '1'
+    # BC2CPP_MRBBC_NO_UNPACK_KINDS=1: the lowerer's --no-unpack-kinds (no kinds for what a multiple assignment reads)
+    lower_args << '--no-unpack-kinds' if ENV['BC2CPP_MRBBC_NO_UNPACK_KINDS'] == '1'
+    lower_args.concat(type_flow_args(ENV['BC2CPP_MRBBC_TYPE_FLOW_IN'].to_s, table, natives))
     lower_args.concat(ENV.fetch('BC2CPP_MRBBC_WITHOUT_GEMS', '').split(',').reject(&:empty?).map { |g| "--without-gem=#{g}" })
     # BC2CPP_MRBBC_UNUSED_GEMS=1: the gems the program cannot name are taken out too (the lowerer's --without-unused-gems)
     lower_args << '--without-unused-gems' if ENV['BC2CPP_MRBBC_UNUSED_GEMS'] == '1'
+    # BC2CPP_MRBBC_NO_CONST_FINAL=1: the program may reassign and remove constants (the lowerer's --no-const-final)
+    lower_args << '--no-const-final' if ENV['BC2CPP_MRBBC_NO_CONST_FINAL'] == '1'
+    # BC2CPP_MRBBC_ALLOW_CORE_REDEF=1: a program that defines a core class's method again is lowered, not refused (the
+    # lowerer's --allow-core-redef)
+    lower_args << '--allow-core-redef' if ENV['BC2CPP_MRBBC_ALLOW_CORE_REDEF'] == '1'
+    # BC2CPP_MRBBC_NO_CONST_NARROW=1: the lowerer's --no-const-narrow (one const_get, const_set or remove_const switches every
+    # closed constant off)
+    lower_args << '--no-const-narrow' if ENV['BC2CPP_MRBBC_NO_CONST_NARROW'] == '1'
     # BC2CPP_MRBBC_CLOSED_NATIVE=FILE: core constants, one per line, that the program reads once at its start (the lowerer's
     # --closed-native)
     core = ENV['BC2CPP_MRBBC_CLOSED_NATIVE'].to_s
     lower_args << "--closed-native=#{core}" unless core.empty? || rt_cflags.include?('MRBBC_GC_MMTK=1')
+    lower_args.concat(attr_link_args(input == 'ruby' ? sources : []))
     lower_and_emit(lower, lower_args + [bytecode], emit)
+  end
+
+  # ATTR_LINK (docs/notes/mrbbc-pathb.md): the lowerer's --attr-link. BC2CPP_MRBBC_ATTR_LINK=FILE names the link; without it,
+  # a program with model files (under an app/models directory) below a db/structure.sql or db/schema.rb gets the one
+  # scripts/mrbbc-attr-link.rb writes from them. BC2CPP_MRBBC_NO_ATTR_LINK=1 turns both off.
+  def attr_link_args(sources)
+    return [] if ENV['BC2CPP_MRBBC_NO_ATTR_LINK'] == '1'
+
+    given = ENV['BC2CPP_MRBBC_ATTR_LINK'].to_s
+    return ["--attr-link=#{given}"] unless given.empty?
+    return [] unless sources.any? { |path| path.include?('/app/models/') }
+
+    dir = ENV['OUT_DIR'] || File.dirname(sources.first)
+    FileUtils.mkdir_p(dir)
+    list = File.join(dir, 'attr-link.sources')
+    link = File.join(dir, 'attr.link')
+    File.write(list, sources.map { |path| "#{File.expand_path(path)}\n" }.join)
+    FileUtils.rm_f(link)
+    # (without the caller's Bundler: the script needs only Ruby's own Prism)
+    env = { 'RUBYOPT' => nil, 'BUNDLE_GEMFILE' => nil, 'RUBYLIB' => nil }
+    errors, status = Open3.capture2e(env, RbConfig.ruby, File.join(ROOT, 'scripts/mrbbc-attr-link.rb'), "--sources=#{list}", '-o', link)
+    raise Error, "scripts/mrbbc-attr-link.rb: #{errors}" unless status.success?
+
+    File.file?(link) ? ["--attr-link=#{link}"] : []
+  end
+
+  # BC2CPP_MRBBC_TYPE_FLOW_IN=SCOPE: type flow for the classes under SCOPE (the lowerer's --type-flow-in). Natives turn it off
+  # unless the lowerer is told all that they spell, which only a module-natives TABLE's contract gives: its C functions call
+  # no method and touch no instance variable, so they spell their own names and modules alone. With any other native
+  # (NATIVES) nothing is told, and the flow stays off.
+  def type_flow_args(scope, table, natives)
+    return [] if scope.empty?
+
+    args = ["--type-flow-in=#{scope}"]
+    return args if table.empty? || !natives.empty?
+
+    rows = File.readlines(table).map(&:split).reject { |row| row.empty? || row[0].start_with?('#') }
+    dir = ENV.fetch('OUT_DIR')
+    FileUtils.mkdir_p(dir)
+    { 'native-names' => rows.map { |row| row[1] }, 'native-owners' => rows.map { |row| row[0] } }.each do |option, words|
+      path = File.join(dir, "#{option}.txt")
+      File.write(path, words.uniq.map { |word| "#{word}\n" }.join)
+      args << "--#{option}=#{path}"
+    end
+    args
   end
 
   def compile_ruby(sources)

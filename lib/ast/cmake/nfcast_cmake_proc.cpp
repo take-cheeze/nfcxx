@@ -281,9 +281,10 @@ Effects process_effects(Impl& I, const std::vector<ProcArg>& args, const std::st
       }
     }
   }
-  if (s.has_in) s.input_file ? rf(I.abs_path(bin, *s.input_file)) : rf(std::string());
-  if (s.has_out_file) s.output_file ? wf(I.abs_path(bin, *s.output_file)) : wf(std::string());
-  if (s.has_err_file) s.error_file ? wf(I.abs_path(bin, *s.error_file)) : wf(std::string());
+  const std::string& files_in = wd.empty() ? bin : wd;  // a relative file name is in the working directory
+  if (s.has_in) s.input_file ? rf(I.abs_path(files_in, *s.input_file)) : rf(std::string());
+  if (s.has_out_file) s.output_file ? wf(I.abs_path(files_in, *s.output_file)) : wf(std::string());
+  if (s.has_err_file) s.error_file ? wf(I.abs_path(files_in, *s.error_file)) : wf(std::string());
   e.reads = e.run_reads;
   e.writes = e.run_writes;
   auto wv = [&](bool has, const std::optional<std::string>& v) {
@@ -333,6 +334,7 @@ bool Impl::start_process(Entry& e, const std::vector<std::string>& a, std::strin
   std::string base = e.dir->binary;
   std::string wd = s.wd ? *s.wd : std::string();
   if (!wd.empty()) wd = abs_path(base, wd);
+  if (!wd.empty()) base = wd;  // as cmake, relative INPUT_, OUTPUT_ and ERROR_FILE are in the working directory
   std::string input_file = s.input_file.value_or(""), output_file = s.output_file.value_or(""), error_file = s.error_file.value_or("");
   int out_pipe[2] = {-1, -1}, err_pipe[2] = {-1, -1};
   int in_fd = -1, out_file_fd = -1, err_file_fd = -1;

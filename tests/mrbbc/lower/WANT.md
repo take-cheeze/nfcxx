@@ -7,7 +7,7 @@ for an uncaught error, its last stderr line after the "file:line: " prefix) inst
 program the pinned mruby build cannot run: that build has no send, public_send or instance_variable_get (mruby-metaprog
 is not in its gem set). Each .want is the pinned run of the same file with send and public_send rewritten to __send__ (the
 same result for a public method; send_splat, the splat forms, too), checked by hand where the rewrite does not apply. Two more kinds: a program whose
-value the runtime takes from CRuby where mruby differs or lacks the method (int_invert_big, sclass_object_const_own, sclass_attr_computed, sclass_dyn_attr, module_self_initialize, alias_in_block, method_missing_blocks, builtin_block_forms, each_object, to_enum_splat, sclass_ivar, sclass_body_vars, kernel_hash, format_keywords, lambda_block_return, send_own_method, global_aliases, hash_eql_keys, attr_const_names, key_error_class, exception_unraised_backtrace, array_min_by_count, max_by_array, splat_set, regexp_u_flag, ary_splice, format_more,
+value the runtime takes from CRuby where mruby differs or lacks the method (int_invert_big, sort_block_result, sclass_object_const_own, sclass_attr_computed, sclass_dyn_attr, module_self_initialize, alias_in_block, method_missing_blocks, builtin_block_forms, each_object, to_enum_splat, sclass_ivar, sclass_body_vars, kernel_hash, format_keywords, lambda_block_return, send_own_method, global_aliases, hash_eql_keys, attr_const_names, key_error_class, exception_unraised_backtrace, array_min_by_count, max_by_array, splat_set, regexp_u_flag, ary_splice, format_more,
 float_to_s, module_function_mode, def_table_runs, def_rom_chain, builtins_qbe, sym_block_more, struct_inspect, pack_hex, respond_b, allocate_class, global_variables_defined, setmcnst_colon3, respond_object_methods, object_inspect_default, remove_const_value, visibility_method_defined, cmp_float_array, range_string, range_generic, module_eval_any_receiver, math_fns, math_two_args, regexp_match_at, sort_by_arrays,
 bool_ops_struct_keys, regex_block_forms, ary_fill, int_bitref, complex_ops, complex_palette, int_shift_floor, obj_opsend
 (its `1 + n` with an object whose coerce returns an N: CRuby's N, where the pinned mruby raises TypeError): CRuby's value;
@@ -38,6 +38,7 @@ private_constant, const_rom_chain, const_rom_objects, const_rom_strings, scoped_
 rterr/sclass_protected_call is the runtime's NoMethodError in mruby's wording (the pinned mruby does not check the
 visibility of a singleton method).
 sdef_send_cache and tenured_objects are CRuby's runs (the pinned mruby has no singleton_class).
+const_rom_strings_core_include is CRuby's run (the pinned mruby has no `include` at the top level).
 digest_sha256 and digest_program_defined are CRuby's run (the pinned mruby has no Digest and no require).
 scoped_included_class is CRuby's run (mruby does not find a nested class of an included module through A::Name).
 visibility_protected_inside is mruby 4.1's and CRuby's value: a protected method is callable with an explicit receiver
@@ -167,4 +168,30 @@ packed_struct_array, packed_struct_array_mixed (its arrays and views), packed_at
 the errors of rterr/packed_struct_view_set, rterr/packed_struct_view_unfrozen and rterr/packed_struct_array_other.
 string_bytesplice, word_store, word_store_redefined, word_store_own_splice, word_store_other_class and pack_bignum are CRuby's: mruby's
 bytesplice counts characters in its errors, and its pack refuses an Integer past 64 bits.
+word_load is CRuby's: mruby's unpack1 refuses an unsigned 64-bit Integer past 2^63 (RangeError).
 sort_large and sym_block_kept are CRuby's: mruby has no tally or each_cons in this build, and its sort is not stable.
+fast_entry_inline, const_site, dyn_attr_ic and dyn_send_cache are CRuby's: this build of mruby has no send, instance_variable_set, remove_const or
+const_set.
+send_splat_self, dyn_attr_kept and bind_any_count are CRuby's too: mruby has no send, instance_variable_set or public_send here, and it gives
+a lambda any count of arguments.
+attr_link is CRuby's run (the pinned mruby has no `instance_method`).
+type_flow_method_literal is CRuby's run (the pinned mruby has no `method`).
+type_flow_send_guard and rterr/type_flow_send_guarded are the closed world's own answers: the values are CRuby's, and the
+refusals of a computed send of a guarded name (COMPUTED_SEND_GUARD) are the runtime's NotImplementedError.
+type_flow_ivar_set, type_flow_ivar_set_other, type_flow_runtime_readers, type_flow_method_builtin and
+type_flow_method_computed are CRuby's runs
+(the pinned mruby has no instance_variable_set and no `method`).
+type_flow_alias_send is CRuby's run (the pinned mruby has no `send`).
+rterr/type_flow_method_guarded is the runtime's NotImplementedError, as rterr/type_flow_send_guarded.
+float_to_i_short is CRuby's run (the pinned mruby rounds a large Float's digits differently and gives nil for NaN and the infinities).
+attr_site is CRuby's run (the pinned mruby has no Struct).
+flt_conv is CRuby's run (the pinned mruby rounds a large Float's digits differently and gives nil for NaN and the infinities).
+type_flow_literal_send is CRuby's run (the pinned mruby has no `send`).
+struct_wide is CRuby's run (the pinned mruby has no Struct).
+int_short_ways is CRuby's run (the pinned mruby has no clamp).
+ret_fact_builtin is written by hand (Struct.packed is this runtime's; the values are the ones the layout gives).
+attr_site_rest is CRuby's run (kept beside attr_site's).
+
+attr_self_site is CRuby's run (the pinned mruby has no Struct).
+
+flonum is CRuby's run: the pinned mruby prints 15 digits and answers 0.0 and -0.0 as Hash keys differently.

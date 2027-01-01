@@ -368,14 +368,28 @@ int main(int argc, char** argv) {
       options.rc_heap_counts = true;
     } else if (arg == "--no-live-roots") {
       options.live_roots = false;
+    } else if (arg == "--no-frame-dead") {
+      options.frame_dead = false;
+    } else if (arg == "--no-slow-rare") {
+      options.slow_rare = false;
+    } else if (arg == "--no-accessor-cell") {
+      options.accessor_cell = false;
     } else if (arg == "--no-jump-thread") {
       options.jump_thread = false;
+    } else if (arg == "--no-kw-rebuild-elide") {
+      options.kw_rebuild_elide = false;
     } else if (arg == "--no-cmp-direct") {
       options.cmp_direct = false;
     } else if (arg == "--no-ver-loops") {
       options.ver_loops = false;
+    } else if (arg == "--no-vec-loops") {
+      options.vec_loops = false;
     } else if (arg == "--no-ver-regions") {
       options.ver_regions = false;
+    } else if (arg == "--no-ver-kernel") {
+      options.ver_kernel = false;
+    } else if (arg == "--no-ver-hoist") {
+      options.ver_hoist = false;
     } else if (arg == "--sym-ids") {
       options.sym_ids = true;
       options.strip_symtab = false;
@@ -430,12 +444,16 @@ int main(int argc, char** argv) {
       options.call_facts = false;
     } else if (arg == "--no-fast-entry") {
       options.fast_entry = false;
+    } else if (arg == "--no-struct-flow") {
+      options.struct_flow = false;
     } else if (arg == "--no-array-elems") {
       options.array_elems = false;
     } else if (arg == "--no-type-flow") {
       options.type_flow = false;
     } else if (arg == "--no-static-dynamic-sends") {
       options.static_dynamic_sends = false;
+    } else if (arg == "--no-send-guard") {
+      options.send_guard = false;
     } else if (arg == "--static-mixins") {
       options.static_mixins = true;  // (the default; kept so existing command lines still work)
     } else if (arg == "--no-static-mixins") {
@@ -444,10 +462,16 @@ int main(int argc, char** argv) {
       options.world_enter = true;
     } else if (arg == "--trace-reflection") {
       options.trace_reflection = true;
+    } else if (arg == "--no-flonum") {
+      options.no_flonum = true;
     } else if (arg == "--no-flt-inline") {
       options.no_flt_inline = true;
     } else if (arg == "--no-isa-inline") {
       options.no_isa_inline = true;
+    } else if (arg == "--no-iter-range-step") {
+      options.no_iter_range_step = true;
+    } else if (arg == "--no-iter-range-temp") {
+      options.no_iter_range_temp = true;
     } else if (arg == "--no-top-direct") {
       options.no_top_direct = true;
     } else if (arg == "--no-case-guard") {
@@ -456,32 +480,72 @@ int main(int argc, char** argv) {
       options.no_core_first = true;
     } else if (arg == "--no-core-natives") {
       options.no_core_natives = true;
+    } else if (arg == "--no-const-narrow") {
+      options.no_const_narrow = true;
     } else if (arg == "--no-core-consts") {
       options.no_core_consts = true;
     } else if (arg == "--no-enter-inline") {
       options.no_enter_inline = true;
     } else if (arg == "--no-send-ic-inline") {
       options.no_send_ic_inline = true;
+    } else if (arg == "--no-attr-site") {
+      options.no_attr_site = true;
+    } else if (arg == "--no-attr-self-site") {
+      options.no_attr_self_site = true;
+    } else if (arg == "--no-fe-self-site") {
+      options.no_fe_self_site = true;
+    } else if (arg == "--allow-core-redef") {
+      options.allow_core_redef = true;
+    } else if (arg == "--no-num-short") {
+      options.no_num_short = true;
+    } else if (arg == "--no-flt-round") {
+      options.no_flt_round = true;
+    } else if (arg == "--no-flow-core-results") {
+      options.no_flow_core_results = true;
+    } else if (arg == "--no-unpack-kinds") {
+      options.no_unpack_kinds = true;
     } else if (arg == "--no-def-rom") {
       options.no_def_rom = true;
+    } else if (arg == "--no-um-plain") {
+      options.no_um_plain = true;
+    } else if (arg == "--attr-link-count") {
+      options.attr_link_count = true;
+    } else if (arg.rfind("--attr-link=", 0) == 0) {
+      options.attr_link = arg.substr(12);
+    } else if (arg == "--no-const-final") {
+      options.no_const_final = true;
     } else if (arg == "--no-const-rom") {
       options.no_const_rom = true;
     } else if (arg == "--no-inline-calls") {
       options.no_inline_calls = true;
     } else if (arg == "--no-rt-direct") {
       options.no_rt_direct = true;
+    } else if (arg == "--no-frame-reuse") {
+      options.no_frame_reuse = true;
+    } else if (arg == "--no-blk-rec-dyn") {
+      options.no_blk_rec_dyn = true;
+    } else if (arg == "--no-blk-rec-wide") {
+      options.no_blk_rec_wide = true;
+    } else if (arg == "--no-kw-rec") {
+      options.no_kw_rec = true;
+    } else if (arg == "--thread-state") {
+      options.thread_state = true;
     } else if (arg == "--no-mul-inline") {
       options.no_mul_inline = true;
     } else if (arg == "--compact") {
       options.compact = 1;
     } else if (arg == "--no-compact") {
       options.compact = 0;
+    } else if (arg == "--big-endian") {
+      options.big_endian = true;
     } else if (arg == "--def-rows3") {
       options.def_rows3 = true;
     } else if (arg.rfind("--sym-map=", 0) == 0) {
       options.sym_map = arg.substr(10);
     } else if (arg == "--ivar-slot-hints") {
-      options.ivar_slot_hints = true;
+      options.ivar_slot_hints = true;  // (the default; kept so existing command lines still work)
+    } else if (arg == "--no-ivar-slot-hints") {
+      options.ivar_slot_hints = false;
     } else if (arg == "--no-ivar-direct") {
       options.no_ivar_direct = true;
     } else if (arg == "--no-accessor-slot-hints") {
@@ -644,7 +708,7 @@ int main(int argc, char** argv) {
   if (!dump_layer.empty() && !usage)
     return dump_gem_layer(dump_layer);
   if (usage || path == nullptr) {
-    std::fprintf(stderr, "usage: %s [--value=8|4|16] [--pointer=8|4] [--no-ic] [--literal-respond-to] [--no-private-names] [--no-static-const] [--static-const-only=FILE] [--static-const-list=FILE] [--static-const-report] [--call-error-bytes=N] [--no-live-roots] [--no-jump-thread] [--no-cmp-direct] [--no-ver-loops] [--no-ver-regions] [--shared-dispatch] [--flat-dispatch] [--no-direct-static-sends] [--no-closed-consts] [--no-recv-guards] [--no-static-mixins] [--recv-guards-in=FILE] [--int-inline-in=FILE] [--no-flt-inline] [--no-enter-inline] [--no-send-ic-inline] [--no-inline-calls] [--no-def-rom] [--no-const-rom] [--no-rt-direct] [--no-mul-inline] [--compact|--no-compact] [--ivar-slot-hints] [--no-ivar-direct] [--no-isa-inline] [--no-core-consts] [--no-core-first] [--no-case-guard] [--no-top-direct] [--no-accessor-slot-hints] [--def-rows3] [--sym-ids|--strip-symtab|--sym-names|--no-sym-names|--no-symtab] [--world-enter] [--export-i64=NAME ...] [--native-method=NAME ...] [--native-methods=FILE] [--module-natives=FILE] [--native-owners=FILE] [--native-names=FILE] [--no-type-flow] [--no-array-elems] [--type-flow-in=SCOPE ...] [--type-flow-apart=SCOPE ...] [--typed-natives=FILE] [--untyped-natives=FILE] [--module=METHOD_BASE,BLOCK_BASE] [--prune-uncalled[=strict]|--no-prune-uncalled] [--entry-point=OWNER#METHOD[/ARGC] ...] [--keep-name=NAME ...] [--keep-names=FILE] [--gems=GEM,...] [--without-gem=GEM ...] [--without-unused-gems] [--trace-reflection] [--report-all|--report-owners] [--world-methods=FILE] program.rite\n"
+    std::fprintf(stderr, "usage: %s [--value=8|4|16] [--pointer=8|4] [--no-ic] [--literal-respond-to] [--no-private-names] [--no-static-const] [--static-const-only=FILE] [--static-const-list=FILE] [--static-const-report] [--call-error-bytes=N] [--no-live-roots] [--no-frame-dead] [--no-slow-rare] [--no-accessor-cell] [--no-jump-thread] [--no-kw-rebuild-elide] [--no-cmp-direct] [--no-ver-loops] [--no-vec-loops] [--no-ver-regions] [--no-ver-kernel] [--no-ver-hoist] [--shared-dispatch] [--flat-dispatch] [--no-direct-static-sends] [--no-closed-consts] [--no-recv-guards] [--no-static-mixins] [--recv-guards-in=FILE] [--int-inline-in=FILE] [--no-flt-inline] [--no-flonum] [--no-enter-inline] [--no-send-ic-inline] [--no-attr-site] [--no-num-short] [--no-flt-round] [--no-flow-core-results] [--no-unpack-kinds] [--no-iter-range-temp] [--allow-core-redef] [--no-attr-self-site] [--no-fe-self-site] [--no-inline-calls] [--no-def-rom] [--no-const-rom] [--no-const-final] [--no-um-plain] [--no-send-guard] [--attr-link=FILE] [--attr-link-count] [--no-rt-direct] [--no-frame-reuse] [--no-blk-rec-dyn] [--no-blk-rec-wide] [--no-kw-rec] [--thread-state] [--no-mul-inline] [--compact|--no-compact] [--big-endian] [--ivar-slot-hints] [--no-ivar-direct] [--no-isa-inline] [--no-iter-range-step] [--no-core-consts] [--no-const-narrow] [--no-core-first] [--no-case-guard] [--no-top-direct] [--no-accessor-slot-hints] [--def-rows3] [--sym-ids|--strip-symtab|--sym-names|--no-sym-names|--no-symtab] [--world-enter] [--export-i64=NAME ...] [--native-method=NAME ...] [--native-methods=FILE] [--module-natives=FILE] [--native-owners=FILE] [--native-names=FILE] [--no-type-flow] [--no-array-elems] [--no-struct-flow] [--type-flow-in=SCOPE ...] [--type-flow-apart=SCOPE ...] [--typed-natives=FILE] [--untyped-natives=FILE] [--module=METHOD_BASE,BLOCK_BASE] [--prune-uncalled[=strict]|--no-prune-uncalled] [--entry-point=OWNER#METHOD[/ARGC] ...] [--keep-name=NAME ...] [--keep-names=FILE] [--gems=GEM,...] [--without-gem=GEM ...] [--without-unused-gems] [--trace-reflection] [--report-all|--report-owners] [--world-methods=FILE] program.rite\n"
                  "       %s [--gems=GEM,...] [--without-gem=GEM ...] --list-gems\n"
                  "       %s [--gems=GEM,...] [--without-gem=GEM ...] (--unused-gems | --without-unused-gems --list-gems) program.rite\n"
                  "       %s --dump-layer=core|GEM\n", argv[0], argv[0], argv[0], argv[0]);

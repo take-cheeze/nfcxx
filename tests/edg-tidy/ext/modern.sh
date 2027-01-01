@@ -748,3 +748,94 @@ modern_c.c:1:5: warning: variable 'g' can be made static to enforce internal lin
 modern_c.c:2:5: warning: function 'f' can be made static to enforce internal linkage [misc-use-internal-linkage]
 modern_c.c:2:12: warning: pointer parameter 'p' can be pointer to const [readability-non-const-parameter]
 EOF
+
+# Every declaration of a function, not only its definition.
+mkdir -p "$TMP/redecl"
+cat > "$TMP/redecl/r.cpp" <<'EOF'
+#include <vector>
+#define FN(name) static int name(int a)
+namespace n {
+FN(map_set);
+FN(set_add) { return a; }
+static bool shadow_wrap(int v);
+void f() {
+  extern int binop_builtin(int op);
+  binop_builtin(1);
+}
+struct R {
+  int run(int);
+  int dim(const int* n) const;
+  std::vector<int> dims(const int* n) const;
+};
+int R::run(int x) { return x; }
+static bool shadow_wrap(int v) { return v; }
+}
+EOF
+echo "=== trailing return type on redeclarations ==="
+out="$("$BIN" --checks='-*,modernize-use-trailing-return-type' "$TMP/redecl/r.cpp" -- -std=c++17 |
+  sed -n 's#^.*/r.cpp:\([0-9]*:[0-9]*\): warning: .*#\1#p' | LC_ALL=C sort -t: -k1n -k2n | tr '\n' ' ')"
+assert_eq "trailing return redeclarations" "$out" '4:4 5:4 6:13 8:14 12:7 13:7 14:20 16:8 17:13 '
+
+# `extern "C" {` in a comment or a literal opens no block.
+mkdir -p "$TMP/externc"
+cat > "$TMP/externc/e.cpp" <<'END'
+// The braces of an `extern "C" {` piece are skipped.
+const char *const kOpen = "extern \"C\" {";
+int usage() { return 2; }
+extern "C" {
+int c_name() { return 0; }
+}
+int after() { return 1; }
+END
+echo "=== internal linkage past extern C in text ==="
+out="$("$BIN" --checks='-*,misc-use-internal-linkage' "$TMP/externc/e.cpp" -- -std=c++17 |
+  sed -n 's#^.*/e.cpp:\([0-9]*:[0-9]*\): warning: .*#\1#p' | LC_ALL=C sort -t: -k1n -k2n | tr '\n' ' ')"
+assert_eq "internal linkage past extern C in text" "$out" '3:5 7:5 '
+
+# Value-initialized returns, and defaults of lambdas and delegating constructors.
+mkdir -p "$TMP/retdef"
+cat > "$TMP/retdef/t.cpp" <<'EOF'
+#include <string>
+#include <vector>
+struct Result { Result(); Result(int); int v; };
+struct R {
+  explicit R(bool a, bool b = false, bool c = false) {}
+  R(int a, const char *m = nullptr) : R(a != 0) {}
+};
+void f() {
+  auto def = [&](int o, void *data = nullptr) {};
+  auto bin = [](bool neg2 = false, int x = 1) {};
+}
+Result r1() { return Result(); }
+std::string r2() { return std::string(); }
+std::vector<int> r3(int x) { if (x) return std::vector<int>(); return std::vector<int>(x); }
+Result r4() { return Result{}; }
+Result r5(int x) { return Result(x); }
+struct A { int a, b; };
+A r6() { return A(); }
+int r7() { return int(); }
+EOF
+echo "=== value-initialized returns and lambda defaults ==="
+out="$("$BIN" --checks='-*,fuchsia-default-arguments-declarations' "$TMP/retdef/t.cpp" -- -std=c++17 |
+  sed -n 's#^.*/t.cpp:\([0-9]*:[0-9]*\): warning: .*#\1#p' | LC_ALL=C sort -u -t: -k1n -k2n | tr '\n' ' ')"
+assert_eq "fuchsia-default-arguments-declarations" "$out" '5:22 5:38 6:12 9:25 10:17 10:36 '
+out="$("$BIN" --checks='-*,modernize-return-braced-init-list' "$TMP/retdef/t.cpp" -- -std=c++17 |
+  sed -n 's#^.*/t.cpp:\([0-9]*:[0-9]*\): warning: .*#\1#p' | LC_ALL=C sort -u -t: -k1n -k2n | tr '\n' ' ')"
+assert_eq "modernize-return-braced-init-list" "$out" '12:22 13:27 14:44 16:27 18:17 '
+
+# A variable of an alias of lock_guard is a lock too.
+{
+  cat >"$TMP/lock.cpp" <<'X'
+#include <mutex>
+using Lock = std::lock_guard<std::mutex>;
+typedef std::lock_guard<std::mutex> L2;
+std::mutex m, m2;
+void f() { Lock g(m); }
+void h() { L2 g{m}; }
+void i() { Lock g(m); Lock g2(m2); }
+struct S { Lock *p; void k(Lock &l); };
+X
+  out=$("$BIN" --checks='-*,modernize-use-scoped-lock' "$TMP/lock.cpp" -- -std=c++17 2>&1 |
+    grep -o '[0-9]*:[0-9]*: warning:' | sed 's/: warning://' | tr '\n' ' ')
+  assert_eq "scoped lock through an alias" "$out" "2:14 3:9 5:12 6:12 7:12 "
+}

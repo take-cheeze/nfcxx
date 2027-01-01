@@ -15,7 +15,7 @@ A request is `H W` and then a filter a line, in the order they are applied to an
     cv.erode R, cv.dilate R               with a rectangle of `2R + 1`
 
 KIND of a border: `reflect101`, `reflect`, `replicate`, `wrap`, `ffmpeg`. ffmpeg's `convolution` has the last by its source
-(6.1.1), but there are builds with `reflect101`: one pixel at the right edge tells (`tests/lean-pathb/vision/check.py`).
+(6.1.1), but there are builds with `reflect101`: one pixel at the right edge tells (`tests/lean-pathb/vision/check.rb`).
 
 The answer is `error: REASON`, or `ok H W` with the size of
 the result and lines in the order of the graph. The input is `v0`, a uint8 tensor of shape `[1, 1, H, W]`, and the result
@@ -117,8 +117,8 @@ def readOps : Nat → Nat → List String → List Op → Except String (List Op
   | _, _, [], out => .ok out.reverse
   | h, w, l :: ls, out => match readLine h w l with
     | some o => if okOp h w o then readOps (outH h w o) (outW h w o) ls (o :: out)
-        else .error ("does not apply to this size: " ++ l.take 60)
-    | none => .error ("not a filter: " ++ l.take 60)
+        else .error ("does not apply to this size: " ++ (l.take 60).copy)
+    | none => .error ("not a filter: " ++ (l.take 60).copy)
 
 /-! ### Printing -/
 

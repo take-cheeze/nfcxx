@@ -44,11 +44,12 @@ once), and the flag wins when both are given. Tool and host locations stay varia
 | `--ir-opt=LIST` | `NFCXX_IR_OPT` | the Path B IR passes (`docs/notes/pathb-ir-passes.md`); `--ir-opt=off` turns the .cu device passes off |
 | `--eh-unwind`, `--no-eh-unwind` | `NFCXX_EH_UNWIND=1` | cleanups of unwound frames run in the system unwinder (gcc and qbe backends) |
 | `--no-eh-shim` | `NFCXX_EHSHIM=0` | link without the EH shim |
+| `--patch-state=DIR` | `NFCXX_PATCH_STATE` | experimental: unoptimized `-c` objects, only changed functions recompiled (`docs/notes/pathb-function-patch.md`) |
 | `--instantiate=used\|auto` | `NFCXX_INSTANTIATE` | where templates are instantiated |
 | `--cache=DIR`, `--cache-log=FILE` | `NFCXX_CACHE`, `NFCXX_CACHE_LOG` | the compile cache, below |
 | `--keep-intermediates` | `NFCXX_KEEP_INTERMEDIATES=1` | keep the temporary directory of a compile and link |
 | `--trace=FILE`, `--time-log=FILE` | `NFCXX_TRACE`, `NFCXX_TIME_LOG` | `docs/notes/tracing.md` |
-| `-fuse-ld=NAME` | `NFCXX_LD=NAME` | the linker (`ld.NAME` on PATH), or `nfld`, this repository's (`docs/notes/nfld.md`) |
+| `-fuse-ld=NAME` | `NFCXX_LD=NAME` | the linker (`ld.NAME` on PATH), `nfld`, this repository's, or `system`, the host compiler's own. Default: nfld's native build (`docs/notes/nfld.md`, "The default linker") |
 | `--promote-slots=on\|off`, `--unroll=on\|off`, `--struct-slots=on\|off` | `NFCXX_PROMOTE_SLOTS`, `NFCXX_UNROLL`, `NFCXX_STRUCT_SLOTS` (0 or 1) | optimizations of .cu device code (`docs/notes/gpu.md`) |
 | | `NFCXX_SM`, `NFCXX_SM_DETECT` (0 or 1) | the SM of .cu device code (`120a`, `86`); unset, the machine's GPU's from `nvidia-smi` (75 without a GPU, or with `NFCXX_SM_DETECT=0`) (`docs/notes/gpu.md`) |
 | | `NFCXX_CUDA_FMAD`, `NFCXX_CUDA_FAST_MATH`, `NFCXX_CUDA_CHECKS`, `NFCXX_CUDA_CHECK_MERGE`, `NFCXX_CUDA_CHECK_PROVE`, `NFCXX_CUDA_NSW`, `NFCXX_CUDA_OCCUPANCY` (0 or 1) | float contraction (default on), nvcc's `-use_fast_math` (default off), device null and bounds checks (default on), one trap per run of checked loads (default on), the removal of checks a range analysis proves (default on) signed arithmetic that does not overflow, as C++ and nvcc assume (default on; 0: it wraps, as host code's) and a register cap for a kernel with `__launch_bounds__` one allocation step over an occupancy step, kept when nothing spills (default on; `scripts/ptxas-occupancy.rb`) of .cu device code (`docs/notes/gpu.md`) |
@@ -69,7 +70,12 @@ Opt-in: with `--cache=DIR` (or `NFCXX_CACHE=DIR`; the flag wins), a `-c` compile
 compile later copies the object back with its `<stem>.ti` and `<stem>.ii` (the link reads those records beside the object). The key
 covers the command as given, the absolute output path (the prelinker records it in the `.ti`), the working directory, the source
 and each header the host preprocessor lists (hashed), every `NFCXX_*` variable, the driver and `scripts/` (and `tools/weak-symbols`, `tools/qbe-prep`), the EDG and QBE binaries,
-and the host compilers' versions. Not cached: `.cu` (its device image is, below) and C inputs, `-E`, `-MD`, several sources in one command, and an `-o` without
+and the host compilers' versions.
+The host preprocessor is not the front end (`__EDG__`, flags such as `-funsigned-char`, `__has_include`), so EDG also
+preprocesses the source with the compile's own command (`pathb-cc --fe-preprocess`, or `eccp -E`): the key takes that
+output (which also expands `__TIME__`) and every file its line markers name. A unit whose asm has `.incbin` or
+`.include` is not cached. It runs while the lookup hashes the toolchain, so on a multi-core machine it adds no measurable time.
+Not cached: `.cu` (its device image is, below) and C inputs, `-E`, `-MD`, several sources in one command, and an `-o` without
 an extension. A header whose path has a space is not tracked, so its change would not invalidate the key. Test 15 of
 `tests/cxx-driver/run.sh` covers a hit that links, and a changed header.
 The same cache serves the Path B route (the default on x86-64 Linux, `scripts/pathb-cc`): a Path B key adds `backend: pathb` and
@@ -86,6 +92,23 @@ machine) mmvq.cu went from 249 s to 23 s (ptxas was 222 s of it), while binbcast
 covers a miss, a hit whose program runs, and a changed kernel.
 
 With `--cache-log=FILE` (or `NFCXX_CACHE_LOG=FILE`) as well, each lookup appends its key inputs (the bytes that are hashed, one block per compile headed by `== OUT (SRC)`), then `key KEY`, then `hit` or `miss`. Diff the input blocks of a miss against the last hit for the same output to see which input changed. The cache and log options (and `--time-log`, `--trace`) are left out of the key, so logging never causes a miss.
+
+#### Checking the caches against a clean build
+
+`scripts/objcheck.rb A.o B.o` compares two x86-64 ELF objects function by function (Clangwerk's `bench/objcheck.cpp`
+and `objsame.py`): placement, label names and relocation form are tolerated; instructions, references (anonymous data by
+its bytes), data, symbol attributes, `.init_array` and the unwind tables are not. `scripts/objcheck-edits.rb` makes
+scripted random edits of a program and compares, after each, this cache (both back ends), the Path B function and object
+caches and a precompiled header with the clean build. `tests/objcheck/run.sh` runs both (CI: the driver suites leg).
+
+The object cache's output differs from the whole-module build in alignment NOPs inside functions (a split function
+starts its own object, so its `.p2align 6` loops get other padding). `--padding` tolerates that and nothing else, and
+`objcheck-edits.rb` counts the comparisons that needed it.
+
+Known stale hits of this cache (asserted by the test): the key hashes the headers that `$NFCXX_CXX -M` lists, which are
+not all the front end reads. A header included only under `__EDG__`, `_OPENMP` (`-fopenmp`) or `__CHAR_UNSIGNED__`
+(`-funsigned-char`), a `__has_include` of a header that appears, a file named by `.incbin`, and `__TIME__` without
+`SOURCE_DATE_EPOCH`.
 
 #### Remote tier: the GitHub Actions cache (`NFCXX_CACHE_REMOTE=gha`)
 

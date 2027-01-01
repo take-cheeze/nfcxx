@@ -1,0 +1,12 @@
+const out = (l, v) => console.log(l + ' ' + JSON.stringify(v));
+const ms = require(process.env.NFCAST_NM + '/ms');
+out('ms', [ms('2 days'), ms('1h'), ms(60000), ms('-3 days'), ms(ms('10 hours'), {long: true})]);
+const LRU = require(process.env.NFCAST_NM + '/lru-cache').LRUCache;
+const c = new LRU({ max: 2 }); c.set('a', 1); c.set('b', 2); c.get('a'); c.set('c', 3);
+out('lru', [c.has('a'), c.has('b'), c.has('c'), c.size]);
+const diff = require(process.env.NFCAST_NM + '/diff');
+out('diff', diff.diffChars('abc', 'abd').map(p => [p.value, !!p.added, !!p.removed]));
+const tt = require(process.env.NFCAST_NM + '/text-table');
+out('text-table', tt([['a', 'bb'], ['ccc', 'd']]));
+const sv = require(process.env.NFCAST_NM + '/spdx-expression-parse');
+out('spdx', sv('MIT OR (Apache-2.0 AND BSD-3-Clause)'));

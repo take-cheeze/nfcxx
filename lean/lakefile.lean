@@ -8,9 +8,18 @@ package nfcxx_lean where
 lean_lib NfcxxIR where
   roots := #[`NfcxxIR]
 
+-- The proved lowering of a fragment of the Lean front end (docs/notes/lean-pathb.md, "A proved lowering"): no
+-- meta code. LeanPathB imports it, so Lake builds its modules as shared libraries too.
+lean_lib PathBProved where
+  roots := #[`PathBProved]
+
 lean_lib LeanPathB where
   roots := #[`LeanPathB]
   precompileModules := true
+
+-- What the Rust programs translated by scripts/pathb-to-lean.rb import (docs/notes/pathb-lean.md).
+lean_lib RustModel where
+  roots := #[`RustModel]
 
 lean_exe nfcxx_ir where
   root := `Main
@@ -36,3 +45,7 @@ lean_exe proved_arith where
 
 lean_exe vision_onnx where
   root := `VisionMain
+
+-- The emitted ONNX nodes against the proved gradient, by running both (AutogradCheck.lean; a test, not in any answer).
+lean_exe onnx_autograd_check where
+  root := `AutogradCheck

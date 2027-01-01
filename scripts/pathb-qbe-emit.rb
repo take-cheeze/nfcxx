@@ -3,6 +3,7 @@
 # Usage: scripts/mrb.rb scripts/pathb-qbe-emit.rb [--safe] [FILE.ir | -]   QBE IL on stdout (reads stdin for '-' or no argument)
 #          --safe: the checks of -fsafe-pointers (docs/notes/safe-pointers.md)
 #          --string-data (before --extern-data-got and the flags after it): string data as `b "..."` items
+#          --dispatch-tables (after --string-data): mrbbc's two dispatchers as tables of functions (emit_dispatch_table)
 #        scripts/mrb.rb scripts/pathb-qbe-emit.rb --append-weak IL.ssa ASM.s [TARGET]
 #                                                              append `.weak` lines for the IR (weak) definitions
 #
@@ -568,22 +569,69 @@ class BorrowLayouts
     end
     names = {}
     ranges = []
+    bits = {} # byte => the mask of its bits that are a bit-field's
+    ends = 0 # where the last field ends: the least data size of the struct as a base
     used = []
     pointers = []
     objects = [[0, k]]
     f.drop(4).each do |field|
-      unless head(field) == 'field' && field.length == 4 && field[1].is_a?(IRStr) && !field[1].to_s.empty?
+      unless head(field) == 'field' && (field.length == 4 || field.length == 5) && field[1].is_a?(IRStr) && !field[1].to_s.empty?
         raise @bad, 'semantic field form'
       end
       name = field[1].to_s
       raise @bad, "duplicate semantic field #{name}" if names[name]
       names[name] = true
       off = number(field[2])
+      if head(field[3]) == 'bits'
+        # (bits BIT WIDTH): a bit-field, WIDTH bits from bit BIT (0 to 7, the least significant first) of the byte at the field's
+        # offset. Bit-fields may share a byte but no bit; no other field lies in a byte that holds a bit of one.
+        raise @bad, 'semantic bit-field type' unless field[3].length == 3 && field.length == 4
+        bit = number(field[3][1])
+        width = number(field[3][2])
+        raise @bad, "invalid semantic bit-field #{name}" unless bit < 8 && width > 0 && width <= 64
+        n = (bit + width + 7) / 8
+        raise @bad, "semantic field #{name} exceeds its object" if off + n > size
+        if ranges.any? { |o, len| off < o + len && o < off + n }
+          raise @refused, 'overlapping semantic fields are unsupported'
+        end
+        (0...n).each do |i|
+          lo = i == 0 ? bit : 0
+          hi = bit + width - 8 * i
+          hi = 8 if hi > 8
+          mask = ((1 << hi) - 1) & ~((1 << lo) - 1)
+          have = bits[off + i] || 0
+          raise @refused, 'overlapping semantic fields are unsupported' if have & mask != 0
+          used << off + i if have == 0
+          bits[off + i] = have | mask
+        end
+        ends = off + n if off + n > ends
+        next
+      end
       desc = field_type(field[3], visiting + [k])
       n = desc[:size]
       raise @bad, "semantic field #{name} exceeds its object" if off + n > size
       raise @refused, 'unaligned semantic fields are unsupported' if off % desc[:align] != 0 || align < desc[:align]
-      if ranges.any? { |o, len| off < o + len && o < off + n }
+      # The least size of this struct as a base whose tail padding is reused: where its last value ends, a struct field
+      # counting as far as its own values go.
+      last = key(field[3]) ? desc[:data] : n
+      if field.length == 5
+        # (field "<base0>" OFF (struct "B") DATA): a base class whose tail padding a later field reuses (the Itanium ABI
+        # does so for a non-POD base). The object holds the first DATA bytes of a B only: every value of B ends within
+        # them, so what is cut off is padding of B, and the bytes after them are the later fields'.
+        data = number(field[4])
+        unless key(field[3]) && data > 0 && data < n && data >= desc[:data]
+          raise @bad, "semantic field #{name} has a data size that is not its type's"
+        end
+        n = data
+        last = data
+        desc[:objects].each do |o, kk|
+          next unless o + @resolved[kk][:size] > n
+          # An object of T that lies wholly in what is cut off holds nothing (an empty class), and is not described.
+          raise @refused, 'overlapping semantic fields are unsupported' if o >= n
+        end
+      end
+      ends = off + last if off + last > ends
+      if ranges.any? { |o, len| off < o + len && o < off + n } || (off...off + n).any? { |i| bits.key?(i) }
         raise @refused, 'overlapping semantic fields are unsupported'
       end
       ranges << [off, n]
@@ -591,7 +639,7 @@ class BorrowLayouts
       pointers.concat(desc[:pointers].map { |i| off + i })
       objects.concat(desc[:objects].map { |o, ty| [off + o, ty] })
     end
-    @resolved[k] = {size: size, align: align, used: used.sort, objects: objects, pointers: pointers.sort}
+    @resolved[k] = {size: size, align: align, used: used.sort, objects: objects, pointers: pointers.sort, data: ends}
   end
 end
 
@@ -833,7 +881,7 @@ class BorrowCallEffects
       # matches OFF against the member marks of its layouts; here the form and its argument are validated.
       raise refused, 'variadic calls cannot reach reference members' if variadic && !held_forms.empty?
       held_forms.each do |form|
-        raise bad, 'held contract form' unless form.length == 4 && %w[read write].include?(form[3])
+        raise bad, 'held contract form' unless form.length == 4 && %w[read write span].include?(form[3]) # (span: the pointer is also moved, checker only)
         layouts.number(form[2])
         arg = args[layouts.number(form[1])]
         raise refused, 'held effects require a read or write argument (or a by-value one)' unless arg && %w[read write byval].include?(arg[0])
@@ -1231,9 +1279,10 @@ UB_KIND = { trap: 0, overflow: 1, divzero: 2, shift: 3, bounds: 4, null: 5, unre
 
 # One function body. Statements are emitted into body; registers and slots into allocs.
 class Fn
+  attr_reader :fl_run
   attr_accessor :mod, :name, :ret_ty, :body, :allocs, :inits, :returns_twice, :dead, :regs, :slots, :nslot,
                 :breaks, :conts, :case_labels, :abort_used, :nvla, :sret_buf, :loc, :escaped, :slot_sizes,
-                :sp_safe, :cur_let, :sp_extra
+                :sp_safe, :cur_let, :sp_extra, :all_forms
 
   def initialize(mod, name, ret_ty)
     @mod = mod
@@ -1262,6 +1311,14 @@ class Fn
     @slot_sizes = {}        # IR slot name -> size in bytes
     @sp_safe = {}           # safe pointers: registers that are in-bounds offsets of a slot, used only for accesses in it
     @cur_let = nil          # the register the (let ...) being emitted assigns
+    # Range facts of doubles (r_cf2i): in a run of statements without a label, a loop or a (set ...) (@fl_run counts the
+    # runs), the registers that are a constant double, the bool registers that compare a double register with one, and the
+    # tests that hold in the then-arms being emitted.
+    @fl_run = 0
+    @fl_next = 0            # the last run's number (a run that an else-arm's goto ends gives way to the one before it)
+    @fl_const = {}          # register -> [run, Float]
+    @fl_cmp = {}            # bool register -> [run, double register, :gt or :lt, Float]
+    @fl_facts = []          # [run, double register, :gt or :lt, Float]
     @sp_extra = []          # [QBE temporary, size]: frame storage that is not a slot (by-value parameters, the C sret buffer)
     @no_escape = false
   end
@@ -1275,6 +1332,9 @@ class Fn
     @ntmp += 1
     "%t#{@ntmp}"
   end
+
+  # (unlikely) as a statement of its own starts a block that tools/pathb-cg takes for cold (the IL's `rare`)
+  def rare_blocks? = true
 
   def newlab
     @nlab += 1
@@ -1599,6 +1659,60 @@ class Fn
     Val.new(t, cls, ty)
   end
 
+  # Range facts of doubles: see @fl_run. A (let ...) of an exact constant double:
+  def fl_const_let(f)
+    @fl_const["%#{@cur_let}"] = [@fl_run, f] unless @cur_let.nil?
+  end
+
+  # a (let ...) of `a < b` on doubles, one of them such a constant of this run and the other a register
+  def fl_cmp_let(a, b)
+    return if @cur_let.nil? || !reg?(a) || !reg?(b)
+    ca = @fl_const[a]
+    cb = @fl_const[b]
+    if !ca.nil? && ca[0] == @fl_run
+      @fl_cmp["%#{@cur_let}"] = [@fl_run, b, :gt, ca[1]]
+    elsif !cb.nil? && cb[0] == @fl_run
+      @fl_cmp["%#{@cur_let}"] = [@fl_run, a, :lt, cb[1]]
+    end
+  end
+
+  # the then-arm of a test of such a register begins (the fact, or nil) and ends
+  def fl_then(c)
+    f = reg?(c) ? @fl_cmp[c] : nil
+    return nil if f.nil? || f[0] != @fl_run
+    @fl_facts << f
+    f
+  end
+
+  def fl_end(f)
+    return if f.nil?
+    i = @fl_facts.rindex { |g| g.equal?(f) }
+    @fl_facts.delete_at(i) unless i.nil?
+  end
+
+  def fl_new_run
+    @fl_next += 1
+    @fl_run = @fl_next
+  end
+
+  def fl_keep(run, f)
+    @fl_run = run
+    @fl_facts << f
+  end
+
+  # whether the double register d is above -2^63 and below 2^63 here, by the tests of this run that hold
+  def fl_in_long?(d)
+    return false unless reg?(d)
+    lo = false
+    hi = false
+    @fl_facts.each do |f|
+      next if f[0] != @fl_run || f[1] != d
+      lo = true if f[2] == :gt && f[3] >= -9223372036854775808.0
+      hi = true if f[2] == :lt && f[3] <= 9223372036854775808.0
+    end
+    lo && hi
+  end
+
   def set_reg(n, v)
     raise BadIR, "assignment to undeclared register %#{n} in #{@name}" unless @regs.key?(n)
     ty, cls = @regs[n]
@@ -1796,7 +1910,132 @@ class Fn
   end
 
   def stmts(xs)
-    xs.each { |s| stmt(s) }
+    i = 0
+    while i < xs.length
+      n = dispatch_arm?(xs, i).nil? ? 0 : dispatch_run(xs, i)
+      if n.zero?
+        stmt(xs[i])
+        i += 1
+      else
+        i += n
+      end
+    end
+  end
+
+  # A dispatch on a number: a run of `(let %n bool (eq T V (const T K))) (if %n (then BODY... (return ...)))`, or halves of
+  # one behind `(let %n bool (lt.s T V (const T P))) (if %n (then LOW...) (else HIGH...))` (mrbbc_lower's dispatchers of
+  # methods and blocks by their numbers, a tree of comparisons). Where the numbers are dense it is a jump table (the IL's
+  # jtab): the index V - lowest below the span jumps to the arm, any other value goes on behind the run, as a number no
+  # arm has does. Each test's register is read by its `if` alone (reg_counts), each arm leaves the function, the low
+  # half's numbers are below P and the high half's are not, and no number is there twice.
+  DISPATCH_MIN = 8
+
+  # [kind, type, operand, constant] where xs[i], xs[i + 1] are a test of the forms above and its `if`
+  def dispatch_arm?(xs, i)
+    l = xs[i]
+    return nil unless l.is_a?(Array) && l.length == 4 && l[0] == "let" && l[2] == "bool" && l[1].is_a?(String)
+    t = l[3]
+    return nil unless t.is_a?(Array) && t.length == 4 && (t[0] == "eq" || t[0] == "lt.s") && (t[1] == "int" || t[1] == "long")
+    return nil unless t[2].is_a?(String) && reg?(t[2]) && t[3].is_a?(Array) && t[3].length == 3 && t[3][0] == "const" && t[3][1] == t[1]
+    k = as_int(t[3][2])
+    b = xs[i + 1]
+    return nil if k.nil? || !b.is_a?(Array) || b[0] != "if" || b[1] != l[1] || head_of(b[2]) != "then"
+    if t[0] == "eq"
+      return nil unless b.length == 3 && b[2].length >= 2 && head_of(b[2][-1]) == "return"
+    else
+      return nil unless b.length == 4 && head_of(b[3]) == "else"
+    end
+    [t[0], t[1], t[2], k]
+  end
+
+  # The arms of the run at xs[i] onward as [number, body], or nil where a statement is no part of one; with tests, the
+  # registers of the tests. lo..hi: the numbers the tests before allow (nil: any).
+  def dispatch_arms(xs, ty, v, lo, hi, arms, tests)
+    i = 0
+    while i < xs.length
+      a = dispatch_arm?(xs, i)
+      return false if a.nil? || a[1] != ty || a[2] != v
+      tests << xs[i][1]
+      b = xs[i + 1]
+      k = a[3]
+      if a[0] == "eq"
+        return false if (!lo.nil? && k < lo) || (!hi.nil? && k > hi)
+        arms << [k, b[2].drop(1)]
+      else
+        return false if (!lo.nil? && k <= lo) || (!hi.nil? && k > hi)
+        return false unless dispatch_arms(b[2].drop(1), ty, v, lo, k - 1, arms, tests)
+        return false unless dispatch_arms(b[3].drop(1), ty, v, k, hi, arms, tests)
+      end
+      i += 2
+    end
+    true
+  end
+
+  # How often each register is named in the function (once where it is made).
+  def reg_counts
+    return @reg_counts unless @reg_counts.nil?
+    counts = Hash.new(0)
+    work = [@all_forms]
+    until work.empty?
+      x = work.pop
+      if x.is_a?(Array)
+        x.each { |y| work << y if y.is_a?(Array) || y.is_a?(String) }
+      elsif reg?(x)
+        counts[x] += 1
+      end
+    end
+    @reg_counts = counts
+  end
+
+  # The statements of xs from i that are one dispatch, written as a jump table; 0 where they are none.
+  def dispatch_run(xs, i)
+    return 0 if @all_forms.nil?
+    first = dispatch_arm?(xs, i)
+    n = 0
+    n += 2 while (a = dispatch_arm?(xs, i + n)) && a[1] == first[1] && a[2] == first[2]
+    arms = []
+    tests = []
+    return 0 unless dispatch_arms(xs[i, n], first[1], first[2], nil, nil, arms, tests)
+    return 0 if arms.length < DISPATCH_MIN
+    keys = arms.map { |k, _| k }
+    lo = keys.min
+    span = keys.max - lo + 1
+    bits = first[1] == "int" ? 31 : 63
+    return 0 if keys.uniq.length != keys.length || span > 4 * arms.length || span > 16384 || lo < -(1 << bits) || keys.max >= (1 << bits)
+    counts = reg_counts
+    return 0 unless tests.all? { |r| counts[r] == 2 }
+    val = opnd(first[2])
+    return 0 if val.cls != "w" && val.cls != "l"
+    miss = newlab
+    idx = tmp
+    if val.cls == "l"
+      # (the range test in 64 bits, unsigned: a value below the lowest is out of range too; then 32 bits index the table)
+      wide = tmp
+      inside = tmp
+      tab = newlab
+      emit("#{wide} =l sub #{val.t}, #{lo}")
+      emit("#{inside} =w cultl #{wide}, #{span}")
+      jnz(inside, tab, miss)
+      label(tab)
+      emit("#{idx} =w copy #{wide}")
+    else
+      emit("#{idx} =w sub #{val.t}, #{lo}")
+    end
+    slots = Array.new(span) { newlab }
+    eh_edge(miss)
+    slots.each { |lab| eh_edge(lab) }
+    put("jtab #{idx}, #{miss}, #{slots.join(", ")}")
+    @dead = true
+    by_key = {}
+    arms.each { |k, body| by_key[k - lo] = body }
+    slots.each_with_index do |lab, k|
+      label(lab)
+      body = by_key[k]
+      stmts(body) unless body.nil?
+      jmp(miss) unless @dead
+    end
+    label(miss)
+    n
   end
 end
 
@@ -1888,20 +2127,30 @@ def r_divrem(op)
     cls = arith_cls(ty, x)
     a = fn.opnd(x[2], cls)
     b = fn.opnd(x[3], cls)
-    c = fn.tmp
-    fn.emit("#{c} =w ceq#{cls} #{b.t}, 0")
-    fn.trap_if(c, :divzero)
     if int_is_signed(ty)
-      lo = int_range(ty)[0]
-      c2 = fn.tmp
-      c3 = fn.tmp
-      c4 = fn.tmp
-      fn.emit("#{c2} =w ceq#{cls} #{a.t}, #{lo}")
-      fn.emit("#{c3} =w ceq#{cls} #{b.t}, -1")
-      fn.emit("#{c4} =w and #{c2}, #{c3}")
-      fn.trap_if(c4, :div_overflow)
+      # One compare on the way through: b + 1 is above 1 (unsigned) exactly when b is neither 0 nor -1, the only two
+      # divisors a signed division checks more for.
+      rare = fn.newlab
+      ok = fn.newlab
+      n = fn.tmp
+      c = fn.tmp
+      fn.emit("#{n} =#{cls} add #{b.t}, 1")
+      fn.emit("#{c} =w cule#{cls} #{n}, 1")
+      fn.jnz(c, rare, ok)
+      fn.label(rare)
+      z = fn.tmp
+      fn.emit("#{z} =w ceq#{cls} #{b.t}, 0")
+      fn.trap_if(z, :divzero)
+      o = fn.tmp
+      fn.emit("#{o} =w ceq#{cls} #{a.t}, #{int_range(ty)[0]}")
+      fn.trap_if(o, :div_overflow) # b is -1 here
+      fn.jmp(ok)
+      fn.label(ok)
       qop = op == "div" ? "div" : "rem"
     else
+      c = fn.tmp
+      fn.emit("#{c} =w ceq#{cls} #{b.t}, 0")
+      fn.trap_if(c, :divzero)
       qop = op == "div" ? "udiv" : "urem"
     end
     t = fn.tmp
@@ -2015,6 +2264,7 @@ def r_cmp(op)
     cls = qcls(ty)
     a = fn.opnd(x[2], cls)
     b = fn.opnd(x[3], cls)
+    fn.fl_cmp_let(x[2], x[3]) if op == "lt.f" && cls == "d"
     if CMP_INT.key?(op)
       raise Refused, "#{op} on non-integer type" if ty[0] != "int" && ty[0] != "ptr"
       name = CMP_INT[op] + cls
@@ -2103,6 +2353,21 @@ def r_i2f(fn, x)
   src = v.ty
   raise Refused, "i2f from #{tyrepr(src)}" if src.nil? || src[0] != "int"
   signed = int_is_signed(src) && !src[3]
+  # (a small constant is the float it converts to, with no conversion at run time)
+  if v.t.is_a?(String) && v.t.match?(/\A-?\d{1,9}\z/) && (signed || !v.t.start_with?("-"))
+    t = fn.tmp
+    fn.emit("#{t} =#{qcls(dst)} copy #{qcls(dst)}_#{v.t}")
+    fn.fl_const_let(v.t.to_i.to_f) if dst[1] == 8
+    return Val.new(t, qcls(dst), dst)
+  end
+  # (and so is a larger signed one that a double holds exactly: the bounds of a range test)
+  if v.t.is_a?(String) && v.t.match?(/\A-?\d{10,19}\z/) && signed && dst[1] == 8 && v.cls == "l" &&
+     v.t.to_i.abs < (1 << 63) && v.t.to_i.to_f.to_i == v.t.to_i
+    t = fn.tmp
+    fn.emit("#{t} =d copy d_#{py_float_repr(v.t.to_i.to_f)}")
+    fn.fl_const_let(v.t.to_i.to_f)
+    return Val.new(t, "d", dst)
+  end
   op = { ["w", true] => "swtof", ["l", true] => "sltof", ["w", false] => "uwtof", ["l", false] => "ultof" }[[v.cls, signed]]
   t = fn.tmp
   fn.emit("#{t} =#{qcls(dst)} #{op} #{v.t}")
@@ -2134,6 +2399,12 @@ def r_cf2i(fn, x)
   if v.cls == "s"
     d = fn.tmp
     fn.emit("#{d} =d exts #{v.t}")
+  end
+  # the tests around this conversion already keep the double inside a long (fl_in_long?): no trap to test for
+  if v.cls == "d" && dst[1] == 8 && int_is_signed(dst) && fn.fl_in_long?(x[2])
+    t = fn.tmp
+    fn.emit("#{t} =l dtosi #{d}")
+    return fn.narrow(Val.new(t, "l", dst), dst)
   end
   lo, hi = cf2i_bounds(dst)
   c1 = fn.tmp
@@ -2251,6 +2522,7 @@ end
 $safe = false
 $inline_copies = false
 $string_data = false
+$dispatch_tables = false
 SP_LEAVE = "#sp-leave"
 
 # A load or store at a slot or a global needs no check: the address is the object's own, the type its own.
@@ -2577,6 +2849,7 @@ def s_let(fn, x)
 end
 
 def s_set(fn, x)
+  fn.fl_new_run
   n = x[1].byteslice(1, x[1].bytesize - 1).to_i
   v = fn.opnd(x[2])
   fn.set_reg(n, v)
@@ -2968,12 +3241,17 @@ def s_if(fn, x)
     fn.jnz(c.t, lt, other)
   end
   fn.label(lt)
-  fn.stmts(then_)
+  fact = fn.fl_then(x[1])
+  fn.stmts(hint.(then_, "likely") || hint.(then_, "unlikely") ? then_.drop(1) : then_)
+  fn.fl_end(fact)
   fn.jmp(lend)
   unless els.nil?
+    run = fn.fl_run
     fn.label(le)
-    fn.stmts(els)
+    fn.stmts(hint.(els, "likely") || hint.(els, "unlikely") ? els.drop(1) : els)
     fn.jmp(lend)
+    # `(if c (then) (else ... (goto L)))`: what follows runs only when c holds, in the run the test is in
+    fn.fl_keep(run, fact) if then_.empty? && !fact.nil? && head_of(els[-1]) == "goto"
   end
   fn.label(lend)
 end
@@ -2995,6 +3273,7 @@ def s_loop(fn, x)
   head = fn.newlab
   lstep = fn.newlab
   lexit = fn.newlab
+  fn.fl_new_run
   fn.label(head)
   fn.breaks << lexit  # a do-while test in step may break too, so the target covers body and step
   fn.conts << lstep
@@ -3123,6 +3402,7 @@ def s_goto(fn, x)
 end
 
 def s_label(fn, x)
+  fn.fl_new_run
   fn.label(fn.lab_for(pstr(x[1])))
 end
 
@@ -3193,6 +3473,27 @@ end
 # and for the other consumers of the IR, it is a note.
 def s_hint(fn, x)
   raise BadIR, "branch hint form" if x.length != 1
+  return unless x[0] == "unlikely" && fn.rare_blocks?
+  fn.label(fn.newlab)
+  fn.emit("rare")
+end
+
+# (own "SLOT"): the slot's memory is read and written, between two calls, only through addresses made from the slot in this
+# function (what a callee does with an address it was given is the call's). tools/pathb-cg lets the stores to it wait for
+# what may read them (the IL's `own`).
+def s_own(fn, x)
+  raise BadIR, "own form" if x.length != 2
+  q, = fn.slots[pstr(x[1])]
+  raise BadIR, "own of #{pstr(x[1])}, which is no slot" if q.nil?
+  fn.emit("own #{q}") if fn.rare_blocks?
+end
+
+# (dead ADDR BYTES VALUE): the BYTES (1, 2, 4 or 8) at ADDR are read by nothing until they are stored again, and may hold the
+# integer VALUE or anything that was stored there before (the IL's `dead`).
+def s_dead(fn, x)
+  raise BadIR, "dead form" if x.length != 4 || ![1, 2, 4, 8].include?(as_int(x[2]))
+  addr = fn.opnd(x[1])
+  fn.emit("dead #{addr.t}, #{as_int(x[2])}, #{as_int(x[3])}") if fn.rare_blocks?
 end
 
 # (barrier): a compiler barrier, from an empty asm statement with a "memory" clobber. A call of an empty function
@@ -3222,6 +3523,7 @@ STMT = {
   "eh-state-outer" => ->(fn, x) { s_eh_inline(fn, x) }, "eh-resume-outer" => ->(fn, x) { s_eh_resume_outer(fn, x) },
   "return" => ->(fn, x) { s_return(fn, x) }, "unreachable" => ->(fn, x) { s_unreachable(fn, x) },
   "loc" => ->(fn, x) { s_loc(fn, x) }, "likely" => ->(fn, x) { s_hint(fn, x) }, "unlikely" => ->(fn, x) { s_hint(fn, x) },
+  "own" => ->(fn, x) { s_own(fn, x) }, "dead" => ->(fn, x) { s_dead(fn, x) },
   "barrier" => ->(fn, x) { s_barrier(fn, x) }, "trap" => ->(fn, x) { s_trap(fn, x) }, "fence" => ->(fn, x) { s_fence(fn, x) },
   "decl" => ->(fn, x) { s_decl(fn, x) }, "scope-end" => ->(fn, x) { s_scope_end(fn, x) },
   "rref-arg" => ->(fn, x) { s_rref_arg(fn, x) },
@@ -3972,6 +4274,7 @@ def emit_function(mod, f)
   end
   fn.sp_safe = sp_safe_regs(fn, body_forms) if $safe
   fn.eh_init unless eh_header.empty? && eh_pads.empty?
+  fn.all_forms = body_forms
   fn.stmts(body_forms)
   unless fn.dead
     if ret == VOID
@@ -4288,12 +4591,208 @@ def emit_module_head(mod, forms)
   forms.drop(1).each { |f| emit_global(mod, f) if head_of(f) == "global" }
 end
 
+# --dispatch-tables: mrbbc's two dispatchers (tools/mrbbc: mrbbc_user_call_kw takes a method's number, mrbbc_user_yield a
+# block's) as a table of the functions and one indirect call, as scripts/pathb-c-emit.rb writes them. The lowering tests the
+# number in halves and then one by one, a compare and a branch per level, which a code generator without jump tables keeps:
+# seventeen levels for a hundred thousand methods. Opt-in, as --inline-copies. A dispatcher of another shape is emitted as it is.
+
+# A dispatcher's branches as one run (pathb-c-emit.rb's flat_branches): `(let %n bool (lt.s TY REG ...)) (if %n (then LOW)
+# (else HIGH))` is LOW's and then HIGH's.
+def dispatch_flat(stmts, ty, reg)
+  out = []
+  i = 0
+  while i < stmts.length
+    l = stmts[i]
+    b = i + 1 < stmts.length ? stmts[i + 1] : nil
+    if head_of(l) == "let" && l.length == 4 && l[2] == "bool" && head_of(l[3]) == "lt.s" && l[3].length == 4 && l[3][1] == ty &&
+       l[3][2] == reg && head_of(b) == "if" && b.length == 4 && b[1] == l[1] && head_of(b[2]) == "then" && head_of(b[3]) == "else"
+      out.concat(dispatch_flat(b[2].drop(1), ty, reg))
+      out.concat(dispatch_flat(b[3].drop(1), ty, reg))
+      i += 2
+    else
+      out << l
+      i += 1
+    end
+  end
+  out
+end
+
+# The function that a branch's statement `(eval (call void &"F" ARGS))` calls with exactly the registers args, or nil.
+def dispatch_callee(stmt, args)
+  return nil unless head_of(stmt) == "eval" && stmt.length == 2
+  call = stmt[1]
+  return nil unless head_of(call) == "call" && call.length == 3 + args.length && call[2].is_a?(IRSym) && call[2].sig == "&"
+  return nil unless call.drop(3) == args
+  call[2].name
+end
+
+# Is s `(let %N TY (call TY &"NAME" %1))`, a block's field?
+def dispatch_field?(s, reg, name)
+  head_of(s) == "let" && s.length == 4 && s[1] == reg && head_of(s[3]) == "call" && s[3].length == 4 && s[3][2].is_a?(IRSym) &&
+    s[3][2].sig == "&" && s[3][2].name == name && s[3][3] == "%1"
+end
+
+# The parameters of f are the registers %0, %1, ... of these kinds ("int", "long", "ptr").
+def dispatch_params?(f, kinds)
+  return false if head_of(f[3]) != "params" || f[3].length != kinds.length + 1
+  kinds.each_with_index do |kind, i|
+    p = f[3][i + 1]
+    return false unless head_of(p) == "param" && p.length == 4 && p[1] == "%#{i}"
+    return false unless kind == "ptr" ? head_of(p[3]) == "ptr" : p[3] == kind
+  end
+  true
+end
+
+def dispatch_table_data(mod, name, fns)
+  mod.out << "data $#{name} = align 8 { #{fns.map { |fn| fn.nil? ? "l 0" : "l $#{qsym(fn)}" }.join(", ")} }"
+end
+
+# mrbbc_user_call_kw(id, ret, argv, blk, argc, kw): branch k is `(let %n bool (eq int %0 (const int k))) (if %n (then (eval
+# (call void &"mrb_mK" ...)) (return)))`. A branch that calls with the dispatcher's own arguments is a table entry; the others
+# (a body that --prune-uncalled left out) and a number past the table go to NAME__rest, the function without those branches.
+def emit_call_dispatch(mod, f)
+  return false unless dispatch_params?(f, %w[int ptr ptr ptr long long])
+  stmts = f.drop(4)
+  packed = stmts.length >= 2 && stmts[0] == ["let", "%6", "long", ["wshl", "long", "%4", ["const", "int", "2"]]] &&
+           stmts[1] == ["let", "%7", "long", ["or", "long", "%6", "%5"]]
+  pk = packed ? 2 : 0
+  flat = dispatch_flat(stmts.drop(pk), "int", "%0")
+  return false if flat.length < 2 || (flat.length - 2).odd? || flat[flat.length - 1] != ["return"]
+  n = (flat.length - 2) / 2
+  want = packed ? %w[%1 %2 %3 %7] : %w[%1 %2 %3 %4 %5]
+  fns = []
+  rest = []
+  n.times do |k|
+    l = flat[2 * k]
+    b = flat[2 * k + 1]
+    return false unless head_of(l) == "let" && l.length == 4 && l[3] == ["eq", "int", "%0", ["const", "int", k.to_s]]
+    return false unless head_of(b) == "if" && b.length == 3 && b[1] == l[1] && head_of(b[2]) == "then" && b[2].length == 3 &&
+                        b[2][2] == ["return"] && head_of(b[2][1]) == "eval" && head_of(b[2][1][1]) == "call"
+    fn = dispatch_callee(b[2][1], want)
+    fns << fn
+    rest << l << b if fn.nil?
+  end
+  return false if fns.all?(&:nil?)
+  q = qsym(pstr(f[1]))
+  args = "w %p0, l %p1, l %p2, l %p3, l %p4, l %p5"
+  mod.out << "#{f.drop(4).any? { |s| head_of(s) == "static" } ? "" : "export "}function $#{q}(#{args}) {"
+  mod.out << "@start"
+  mod.out << "\t%dtin =w cultw %p0, #{n}"
+  mod.out << "\tjnz %dtin, @dttbl, @dtrest"
+  mod.out << "@dttbl"
+  mod.out << "\t%dti =l extuw %p0"
+  mod.out << "\t%dto =l shl %dti, 3"
+  mod.out << "\t%dta =l add $#{q}__tbl, %dto"
+  mod.out << "\t%dtf =l loadl %dta"
+  unless rest.empty?
+    mod.out << "\tjnz %dtf, @dtgo, @dtrest"
+    mod.out << "@dtgo"
+  end
+  if packed
+    mod.out << "\t%dtk =l shl %p4, 2"
+    mod.out << "\t%dtw =l or %dtk, %p5"
+    mod.out << "\tcall %dtf(l %p1, l %p2, l %p3, l %dtw)"
+  else
+    mod.out << "\tcall %dtf(l %p1, l %p2, l %p3, l %p4, l %p5)"
+  end
+  mod.out << "\tret"
+  mod.out << "@dtrest"
+  mod.out << "\tcall $#{q}__rest(#{args})"
+  mod.out << "\tret"
+  mod.out << "}"
+  dispatch_table_data(mod, "#{q}__tbl", fns)
+  emit_function(mod, [f[0], "#{pstr(f[1])}__rest", f[2], f[3], ["static"], *stmts[0, pk], *rest, flat[2 * n], flat[2 * n + 1]])
+  true
+end
+
+# mrbbc_user_yield(ret, blk, argv, argc): the block's number and three more of its fields, then branch k, `(let %n bool (eq
+# long %4 (const long k))) (if %n (then [(eval (call void &"mrbbc_blk_enter" %1))] (eval (call void &"mrb_bK" %0 %2 %3 %5 %6
+# %7)) [(return)]))`. Every branch is a table entry, and a bit says which of them enter the block first.
+def emit_yield_dispatch(mod, f)
+  return false unless dispatch_params?(f, %w[ptr ptr ptr long])
+  stmts = f.drop(4)
+  return false if stmts.length < 5
+  return false unless dispatch_field?(stmts[0], "%4", "mrbbc_blk_id") && dispatch_field?(stmts[1], "%5", "mrbbc_blk_frame") &&
+                      dispatch_field?(stmts[2], "%6", "mrbbc_blk_home") && dispatch_field?(stmts[3], "%7", "mrbbc_blk_disp")
+  flat = dispatch_flat(stmts.drop(4), "long", "%4")
+  return false if flat.empty? || (flat.length - 1).odd? || flat[flat.length - 1] != ["return"]
+  n = (flat.length - 1) / 2
+  return false if n == 0
+  want = %w[%0 %2 %3 %5 %6 %7]
+  fns = []
+  heap = []
+  n.times do |k|
+    l = flat[2 * k]
+    b = flat[2 * k + 1]
+    return false unless head_of(l) == "let" && l.length == 4 && l[3] == ["eq", "long", "%4", ["const", "long", k.to_s]]
+    return false unless head_of(b) == "if" && b.length == 3 && b[1] == l[1] && head_of(b[2]) == "then"
+    body = b[2].drop(1)
+    body = body[0, body.length - 1] if !body.empty? && body[body.length - 1] == ["return"]
+    if body.length == 2 && dispatch_callee(body[0], %w[%1]) == "mrbbc_blk_enter"
+      heap << k
+      body = body.drop(1)
+    end
+    return false unless body.length == 1
+    fn = dispatch_callee(body[0], want)
+    return false if fn.nil?
+    fns << fn
+  end
+  q = qsym(pstr(f[1]))
+  mod.out << "#{f.drop(4).any? { |s| head_of(s) == "static" } ? "" : "export "}function $#{q}(l %p0, l %p1, l %p2, l %p3) {"
+  mod.out << "@start"
+  mod.out << "\t%dtid =l call $mrbbc_blk_id(l %p1)"
+  mod.out << "\t%dtfr =l call $mrbbc_blk_frame(l %p1)"
+  mod.out << "\t%dtho =l call $mrbbc_blk_home(l %p1)"
+  mod.out << "\t%dtdi =l call $mrbbc_blk_disp(l %p1)"
+  mod.out << "\t%dtin =w cultl %dtid, #{n}"
+  mod.out << "\tjnz %dtin, @dttbl, @dtrest"
+  mod.out << "@dttbl"
+  mod.out << "\t%dto =l shl %dtid, 3"
+  mod.out << "\t%dta =l add $#{q}__tbl, %dto"
+  mod.out << "\t%dtf =l loadl %dta"
+  unless heap.empty?
+    mod.out << "\t%dthb =l shr %dtid, 3"
+    mod.out << "\t%dtha =l add $#{q}__heap, %dthb"
+    mod.out << "\t%dthv =l loadub %dtha"
+    mod.out << "\t%dthm =l and %dtid, 7"
+    mod.out << "\t%dths =l shr %dthv, %dthm"
+    mod.out << "\t%dth1 =l and %dths, 1"
+    mod.out << "\t%dthw =w cnel %dth1, 0"
+    mod.out << "\tjnz %dthw, @dtenter, @dtcall"
+    mod.out << "@dtenter"
+    mod.out << "\tcall $mrbbc_blk_enter(l %p1)"
+    mod.out << "@dtcall"
+  end
+  mod.out << "\tcall %dtf(l %p0, l %p2, l %p3, l %dtfr, l %dtho, l %dtdi)"
+  mod.out << "\tret"
+  mod.out << "@dtrest"
+  mod.out << "\tret"
+  mod.out << "}"
+  dispatch_table_data(mod, "#{q}__tbl", fns)
+  unless heap.empty?
+    bits = Array.new((n + 7) / 8, 0)
+    heap.each { |k| bits[k >> 3] |= 1 << (k & 7) }
+    mod.out << "data $#{q}__heap = { #{bits.map { |b| "b #{b}" }.join(", ")} }"
+  end
+  true
+end
+
+# Was f, one of the two dispatchers, emitted as a table?
+def emit_dispatch_table(mod, f)
+  return false unless f.length > 4 && head_of(f[2]) == "ret" && f[2][1] == "void"
+  return false unless f.drop(4).all? { |s| %w[let if eval return].include?(head_of(s)) }
+  name = pstr(f[1])
+  return emit_call_dispatch(mod, f) if name == "mrbbc_user_call_kw"
+  return emit_yield_dispatch(mod, f) if name == "mrbbc_user_yield"
+  false
+end
+
 # A top-level form's code: a function's, an asm-decl's or an alias's.
 def emit_top_form(mod, f)
     h = head_of(f)
     if h == "function"
       begin
-        emit_function(mod, f)
+        emit_function(mod, f) unless $dispatch_tables && emit_dispatch_table(mod, f)
       rescue Refused => e
         raise Refused, "#{e.message} [in #{pstr(f[1])}]"   # which function holds the unsupported node
       end
@@ -4427,6 +4926,11 @@ def main(argv)
     # each): the same bytes, a fraction of the IL and assembly. Opt-in, as --inline-copies: the PHP front end's
     # build (scripts/php-build.sh) passes it; the default output stays byte-identical to the oracle's.
     $string_data = true
+    args = args.drop(1)
+  end
+  if !args.empty? && args[0] == "--dispatch-tables"
+    # mrbbc's dispatchers as tables (emit_dispatch_table). Opt-in, as --inline-copies.
+    $dispatch_tables = true
     args = args.drop(1)
   end
   if !args.empty? && args[0] == "--extern-data-got"

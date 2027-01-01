@@ -20,6 +20,9 @@ module NfcxxFreestanding
     ruby = env["RUBY"] || ENV["RUBY"] || (defined?(RbConfig) ? RbConfig.ruby : "ruby")   # (a compiled build has no RbConfig)
     # (the compiled host-sys when it is built and fresh, scripts/nfcxx-mrbbc.rb)
     cmd = NfcxxMrbbc.script_command("host-sys.rb", ruby, ENV.to_h.merge(env.to_h), root: root)
+    ahead = defined?(NfcxxHostProbe) ? NfcxxHostProbe.take(cmd, command, ENV.to_h.merge(env.to_h)) : nil   # (scripts/nfcxx-host-probe.rb)
+    return ahead if ahead
+
     out = IO.popen(env.to_h, [*cmd, command], err: File::NULL, &:read)
     out.to_s
   end

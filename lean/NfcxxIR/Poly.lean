@@ -68,15 +68,15 @@ theorem split?_spec (x : Inst) : ∀ (l p q : List Inst), split? x l = some (p, 
   | y :: ys, p, q, h => by
     unfold split? at h
     by_cases hy : y = x
-    · simp only [hy, if_true, Option.some.injEq, Prod.mk.injEq] at h
+    · simp only [hy, ite_true, Option.some.injEq, Prod.mk.injEq] at h
       obtain ⟨hp, hq⟩ := h
       subst hp; subst hq; subst hy; simp
-    · simp only [hy, if_false] at h
+    · simp only [hy, ite_false] at h
       cases hs : split? x ys with
       | none => rw [hs] at h; simp at h
       | some pq =>
         rw [hs] at h
-        simp only [Option.map_some', Option.some.injEq, Prod.mk.injEq] at h
+        simp only [Option.map_some, Option.some.injEq, Prod.mk.injEq] at h
         obtain ⟨hp, hq⟩ := h
         subst hp; subst hq
         have := split?_spec x ys pq.1 pq.2 hs

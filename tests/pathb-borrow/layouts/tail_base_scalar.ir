@@ -1,0 +1,6 @@
+(ir-module "semantic" (layout (pointer 8) (int 4)))
+(borrow-layout (struct "D") 16 8 (field "a" 0 long 4) (field "y" 4 int))
+(function "test" (ret int) (params)
+(slot "d" (struct "D") 16 8)
+(decl $"d" val) (return (const int 0))
+)

@@ -287,7 +287,7 @@ EXIT_CODEGEN = 98   # (scripts/pathb-cc.rb passes it on, and the drivers do not 
 EXIT_NOFP = 5   # --no-fp: the code QBE wrote uses SSE or x87 (nfcc's -mno-sse; scripts/pathb-cc.rb does not retry this one)
 
 def usage_exit
-  warn "usage: pathb-ssa-build [-o OUT.s] [--obj] [--qbe=PATH] [--no-opt] [--no-fp] [--no-unwind] [--no-sibling-calls] [--stack-protector=strong|all] [--vectorize] [--vectorize-assoc] [--avx2] [--math=lib|noerrno] [--vec-report=optimized|missed|all] [--function-sections] [--data-sections] [--gc-data] [--trap-checks] [--no-pie] [--safe | --asan] [--pic] [--debug-lines] [--target=i386|i386_regparm3|csky|csky_fpu|mips_psp] [--m16] [--il=OUT.ssa [--il-only]] FILE.ir"
+  warn "usage: pathb-ssa-build [-o OUT.s] [--obj] [--qbe=PATH] [--no-opt] [--no-fp] [--no-unwind] [--no-sibling-calls] [--stack-protector=strong|all] [--vectorize] [--vectorize-assoc] [--avx2] [--avx512] [--zmm] [--zmmbw] [--math=lib|noerrno] [--vec-report=optimized|missed|all] [--function-sections] [--data-sections] [--gc-data] [--trap-checks] [--no-pie] [--safe | --asan] [--pic] [--debug-lines] [--target=i386|i386_regparm3|rv32|rv32i|rv32f|rv32d|csky|csky_fpu|mips_psp] [--m16] [--il=OUT.ssa [--il-only]] FILE.ir"
   exit EXIT_USAGE
 end
 
@@ -499,6 +499,17 @@ MIPS_HELPERS = {
   "vasink_d" => ["__pathb_vasink_d", ["jr\t$31"]],
   "vasink_s" => ["__pathb_vasink_s", ["jr\t$31"]],
 }.freeze
+# RISC-V's (rv32, rv32i): one hart, so fence is a compiler barrier, which the call already is, as on C-SKY.
+RV32_HELPERS = {
+  "barrier" => ["__pathb_barrier", ["ret"]],
+  "escape" => ["__pathb_escape", ["ret"]],
+  "fence" => ["__pathb_fence", ["fence", "ret"]],
+  "check" => ["__pathb_check", ["beqz a0, 1f", "call abort", "1:", "ret"]],
+  "vasink_w" => ["__pathb_vasink_w", ["ret"]],
+  "vasink_l" => ["__pathb_vasink_l", ["ret"]],
+  "vasink_d" => ["__pathb_vasink_d", ["ret"]],
+  "vasink_s" => ["__pathb_vasink_s", ["ret"]],
+}.freeze
 # x86-64 macOS: the lines of a helper of ASM_HELPERS, or of the thunks for long double (x87_thunks_asm), in Mach-O's terms: no symbol types or
 # sizes, .weak_definition, .private_extern, and names with an underscore.
 def macho_lines(lines)
@@ -516,6 +527,13 @@ end
 
 # The assembly lines of the helper NAME for TARGET: the x86-64 text of ASM_HELPERS, or the arm64 one (ELF, or Apple's form).
 def asm_helper(name, target)
+  if target.start_with?("rv32")
+    return [] if name == "retaddr" || name == "frameaddr"   # (pathb-cg writes these two in the calling function)
+
+    sym, body = RV32_HELPERS.fetch(name) { error_exit("no assembly helper for #{name} on #{target}") }
+    return ["\t.section .text.#{sym},\"axG\",@progbits,#{sym},comdat", "\t.weak #{sym}", "\t.type #{sym}, @function", "#{sym}:"] +
+           body.map { |l| l.end_with?(":") ? l : "\t#{l}" } + ["\t.size #{sym}, .-#{sym}"]
+  end
   if target.start_with?("csky")
     # QBE's csky back end writes these two in the calling function itself, whose frame they read
     return [] if name == "retaddr" || name == "frameaddr"
@@ -1157,7 +1175,7 @@ def assemble(il)
   [$function_sections ? with_table_sections(asm) : asm, nil]
 end
 
-DIRECT_OBJ_TARGETS = %w[amd64_sysv i386 i386_regparm3 arm64 rv64].freeze
+DIRECT_OBJ_TARGETS = %w[amd64_sysv i386 i386_regparm3 arm64 rv64 rv32 rv32i rv32f rv32d].freeze
 
 def direct_obj_ineligible(no_fp, target)
   return "custom code generator" if $qbe_path || !ENV["NFCXX_QBE"].to_s.empty?
@@ -1323,6 +1341,9 @@ while args.first&.start_with?("-") && args.first != "-"
   when "--vectorize" then $qbe_flags << "-V"
   when "--vectorize-assoc" then $qbe_flags << "-F"
   when "--avx2" then $qbe_flags << "-Y"
+  when "--avx512" then $qbe_flags << "-Yq"
+  when "--zmm" then $qbe_flags << "-Yz"
+  when "--zmmbw" then $qbe_flags << "-Yw"
   when "--math=lib" then $math = nil         # sqrt, fmin and fmax stay calls
   when "--math=noerrno" then $math = "-Me"   # and sqrt sets no errno
   when "--vec-report=optimized" then $qbe_flags << "-R"; $vec_report = /: loop vectorized/
@@ -1342,7 +1363,7 @@ while args.first&.start_with?("-") && args.first != "-"
   when "--pic" then pic = true
   when "--no-pie" then no_pie = true   # -fno-PIE: a function address is the symbol, not a cell
   when "--trap-checks" then trap_checks = true   # a failed check is the trap instruction, not a call of abort (no libc)
-  when /\A--target=(i386|i386_regparm3|csky|csky_fpu|mips_psp)\z/ then $target32 = $1
+  when /\A--target=(i386|i386_regparm3|rv32|rv32i|rv32f|rv32d|csky|csky_fpu|mips_psp)\z/ then $target32 = $1
   when "--target=amd64_win" then $target_win = true
   when "--m16" then m16 = true
   when /\A--il=(.+)\z/ then $il_path = $1   # keep the QBE IL (debugging)
@@ -1377,6 +1398,7 @@ Qbe.got_extern = Qbe.darwin || Qbe.aarch64 || Qbe.win64 || rv64
 # Where a plain load is no acquire and a plain store no release
 Qbe.weak_order = arm64_target?(qbe_target) || rv64
 Qbe.xadd = Qbe.cmpxchg = Qbe.jtab = true
+Qbe.memcpy_max = 64 if qbe_target.start_with?("amd64_")
 
 file = args.first
 # A 32-bit module (the front end's --target=linux_i686: its layout has (pointer 4)) goes to QBE's i386 targets: pointers are of class w
@@ -1387,8 +1409,9 @@ $ilp32 = first_line.include?("(pointer 4)")
 $llp64 = first_line.include?("(long 4)") && first_line.include?("(pointer 8)")
 csky = $target32 == "csky" || $target32 == "csky_fpu"
 mips = $target32 == "mips_psp"
-$uchar = csky
-$word_structs = csky || mips
+rv32 = %w[rv32 rv32i rv32f rv32d].include?($target32)
+$uchar = csky || rv32
+$word_structs = csky || mips || rv32
 error_exit("an LLP64 IR (pathb-dump --target=mingw64) is for Windows x64: --target=amd64_win or PATHB_QBE_TARGET=amd64_win") if $llp64 && qbe_target != "amd64_win"
 if $ilp32 != !$target32.nil?
   error_exit($ilp32 ? "a 32-bit IR needs --target=i386 or --target=i386_regparm3" : "--target=#{$target32} needs a 32-bit IR (pathb-dump --target=linux_i686)")
@@ -1402,9 +1425,10 @@ if $ilp32
   # QBE's csky target has jump tables and unwind tables; CK803 has no atomic instructions, so those are libatomic calls
   Qbe.csky = csky
   Qbe.mips = mips
+  Qbe.rv32 = rv32
   Qbe.hardfp = $target32 == "csky_fpu"
   Qbe.xadd = Qbe.cmpxchg = false if Qbe.strict
-  Qbe.jtab = true if mips
+  Qbe.jtab = true if mips || rv32
   $qbe_flags << "-m16" if m16
 end
 # The x87 ABI thunks (`(x87-thunk ...)` forms: long double through the x87 helpers) are generated by scripts/
@@ -1444,7 +1468,7 @@ if keep_file
   end
 end
 direct = !no_opt && !$ssa_form_hooks   # each function is optimized as it is converted
-ssa_forms = convert(ld_trap ? stub_long_double(ir_forms) : ir_forms, live, file, !csky && !mips, direct, later)
+ssa_forms = convert(ld_trap ? stub_long_double(ir_forms) : ir_forms, live, file, !csky && !mips && !rv32, direct, later)
 later&.call if keep_file   # (no function was left to ask for: the second prune, and the writer, still need it read)
 phase_lap("SSA convert", direct ? "egraph" : nil)
 x87_forms = ir_forms.select { |f| head(f) == "x87-thunk" }
@@ -1508,20 +1532,26 @@ phase_lap("prune")
 # call (PREFIX.facts: name, risky, callees, tab-separated), and waits for PREFIX.good, the functions of the other parts
 # that let no exception out, which the caller computes from every part's facts. An empty PREFIX.good is the answer when
 # another part failed (the result is then not used).
+scan = nil
 if nothrow_exchange
   facts = Qbe.nothrow_facts(globals + fns)
   File.write("#{nothrow_exchange}.facts.tmp", facts.map { |name, risky, callees| [name, risky ? "1" : "0", *callees].join("\t") + "\n" }.join)
   File.rename("#{nothrow_exchange}.facts.tmp", "#{nothrow_exchange}.facts")
-  waited = 0
-  until File.exist?("#{nothrow_exchange}.good")
-    sleep 0.02
-    waited += 1
-    abort("pathb-ssa-build: no answer to the nothrow exchange (#{nothrow_exchange}.good)") if waited > 30_000   # 10 minutes
+  # The answer is read only for a function with exception tables (Qbe::Fn#eh_nothrow_line). A part that has none, as every
+  # part of a C unit, goes on at once: the parts' times differ, and a part that waits for the slowest one's facts is idle.
+  scan = Qbe.scan_functions(globals + fns)
+  if scan[0].any? { |_, fact| fact.exception_tables }
+    waited = 0
+    until File.exist?("#{nothrow_exchange}.good")
+      sleep 0.002
+      waited += 1
+      abort("pathb-ssa-build: no answer to the nothrow exchange (#{nothrow_exchange}.good)") if waited > 300_000   # 10 minutes
+    end
+    File.read("#{nothrow_exchange}.good").each_line { |l| Qbe.extern_nothrow[l.chomp] = true unless l.chomp.empty? }
   end
-  File.read("#{nothrow_exchange}.good").each_line { |l| Qbe.extern_nothrow[l.chomp] = true unless l.chomp.empty? }
   phase_lap("nothrow exchange")
 end
-ctx = Qbe.module_context(globals + fns)
+ctx = Qbe.module_context(globals + fns, scan)
 phase_lap("QBE module context")
 data_text = ctx[:data].join("\n\n").strip
 bodies = []
@@ -1571,7 +1601,7 @@ else
   x87_asm = x87_thunks_asm(x87_forms, il)
 end
 if $ilp32 && (!x87_asm.empty? || il.include?("$__nfcxx_x87") || il.include?("__nfcxx_ldr_"))
-  warn "pathb-ssa-build: refused: #{File.basename(file)}: long double is not supported on the 32-bit targets"
+  warn "pathb-ssa-build: refused: #{File.basename(file)}: this use of long double is not supported on the 32-bit targets"
   return EXIT_PARTIAL
 end
 thunk_refs = il.scan(/\$(__nfcxx_x87\w*)\(/).flatten.uniq

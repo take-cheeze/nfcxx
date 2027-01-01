@@ -7,8 +7,8 @@ BIN := $(EDG_OUT)/edg-tidy
 CXX ?= g++
 CXXFLAGS := -O2 -std=c++17 -Wall -Wextra -Wno-unused-parameter
 
-SRCS := main.cc config.cc tier1_checks.cc tier2_checks.cc $(wildcard ext/*.cc)
-HDRS := $(wildcard *.h)
+SRCS := main.cc config.cc tier1_checks.cc tier2_checks.cc include_cycle.cc macros.cc include_cleaner.cc fixes.cc $(wildcard ext/*.cc)
+HDRS := $(wildcard *.h) include_cleaner_std.inc fixes_more.inc
 CXXFLAGS += -I.
 OBJS := $(patsubst %.cc,$(EDG_OUT)/obj/%.o,$(SRCS))
 
@@ -22,7 +22,7 @@ $(EDG_OUT)/obj/%.o: %.cc $(HDRS)
 
 $(BIN): $(OBJS) $(EDG_FE_LIB)
 	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) $(OBJS) $(EDG_FE_LIB) $(EDG_SOFTFLOAT) -lm -lpthread -o $@
+	$(CXX) $(CXXFLAGS) $(OBJS) $(EDG_FE_LIB) $(EDG_SOFTFLOAT) -lm -lpthread $(EDG_TIDY_LDFLAGS) -o $@
 
 clean:
 	rm -rf $(EDG_OUT)/obj $(BIN)

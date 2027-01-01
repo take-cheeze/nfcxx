@@ -1,0 +1,1 @@
+- mrbbc: an inline Array or String index works out `i + size` only when `i` is not in `0...size`.

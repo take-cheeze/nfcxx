@@ -1142,7 +1142,7 @@ class Program
       e "store A, #{R_D}"
       addr_to("A", [:bp, 2 + 8 * @nparams])
       call_rt("rt_w2b")
-    when "vaend", "barrier", "fence", "loc", "likely", "unlikely", "decl", "scope-end", "eh-state", "eh-state-outer",
+    when "vaend", "barrier", "fence", "loc", "likely", "unlikely", "own", "dead", "decl", "scope-end", "eh-state", "eh-state-outer",
          "eh-inline-begin", "eh-inline-end"
     when "vlaalloc"
       dyn_alloc(s[2])

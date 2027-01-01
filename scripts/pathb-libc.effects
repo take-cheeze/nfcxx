@@ -39,6 +39,19 @@
 ; is a pointer or an integer by request, which no fixed contract states), poll and select (an array of descriptors the kernel
 ; writes, whose extent is a count argument and whose callers' structs vary), and signal and sigaction (they keep a handler
 ; function that the checker cannot summarise).
+; More calls over scalars: flock (an advisory lock on a descriptor) and sysconf (a limit of the system).
+(call-effects "flock" (returns int) (nothrow) (noescape) (closed) (args (value int) (value int)))
+(call-effects "sysconf" (returns long) (nothrow) (noescape) (closed) (args (value int)))
+; pipe2 is pipe with flags: both descriptors are written where it returns zero.
+(call-effects "pipe2" (returns int (success zero)) (nothrow) (noescape) (closed) (args (init (array 2 int)) (value int)))
+; A directory stream, as a FILE in scripts/pathb-stdio.effects: opendir's DIR is libc's allocation (external memory), closedir takes
+; it back, and readdir gives an entry in the stream's own buffer (external, or null at the end). A use of the stream or of an entry
+; after closedir is not found, as a use of a FILE after fclose is not.
+(call-effects "opendir" (returns (ptr (struct "__dirstream")) (external)) (nothrow) (noescape) (closed) (args (cstr char)))
+(call-effects "fdopendir" (returns (ptr (struct "__dirstream")) (external)) (nothrow) (noescape) (closed) (args (value int)))
+(call-effects "readdir" (returns (ptr (struct "dirent")) (external)) (nothrow) (noescape) (closed) (args (external void)))
+(call-effects "closedir" (returns int) (nothrow) (noescape) (closed) (args (external void)))
+(call-effects "dirfd" (returns int) (nothrow) (noescape) (closed) (args (external void)))
 (call-effects "setpgid" (returns int) (nothrow) (noescape) (closed) (args (value int) (value int)))
 (call-effects "getpgid" (returns int) (nothrow) (noescape) (closed) (args (value int)))
 (call-effects "setsid" (returns int) (nothrow) (noescape) (closed) (args))
@@ -154,6 +167,11 @@
 (call-effects "_exit" (returns void) (nothrow noreturn) (noescape) (closed) (args (value int)))
 ; abort and _Exit end the process at once; quick_exit runs the at_quick_exit handlers first (global state only, open).
 (call-effects "abort" (returns void) (nothrow noreturn) (noescape) (closed) (args))
+; assert's failure: it prints the expression, the file, the line and the function (three strings, read to their NUL) and aborts.
+(call-effects "__assert_fail" (returns void) (nothrow noreturn) (noescape) (open) (args (cstr char) (cstr char) (value unsigned_int) (cstr char)))
+; glibc's sign tests behind std::signbit: pure.
+(call-effects "__signbit" (returns int) (nothrow) (noescape) (closed) (args (value double)))
+(call-effects "__signbitf" (returns int) (nothrow) (noescape) (closed) (args (value float)))
 (call-effects "_Exit" (returns void) (nothrow noreturn) (noescape) (closed) (args (value int)))
 (call-effects "quick_exit" (returns void) (nothrow noreturn) (noescape) (open) (args (value int)))
 ; GCC's sized atomic builtins on a counter in memory the caller does not keep as a local: libstdc++'s reference counts and

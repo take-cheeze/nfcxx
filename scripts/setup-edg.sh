@@ -88,8 +88,16 @@ if [ "$(uname -s)" = Darwin ] || [ "${NFCXX_EDG_TARGET:-}" = macos-arm64 ]; then
 #define HOST_COMPILER_SUPPORTS_BFLOAT16 FALSE
 DEFS
   fi
+  # AArch64's guard variable of a local static is 64 bits (the Itanium ABI's; the Linux targets have that). EDG's default for
+  # any ARM64 target is an int (targ_def.h). An executable links EDG's own guard functions, which agree, but a shared library
+  # takes libc++abi's, which write 8 bytes: into the next guard, whose static was then taken as already constructed.
+  echo '#define TARG_IA64_ABI_USE_INT_STATIC_INIT_GUARD 0' >> "$out/src/includes/cmake_defines.h"
+  # GNU vector types (__attribute__((vector_size))): EDG's Linux base has them and its macOS base does not, so the front end
+  # called the attribute unknown and took the type as its element. clang, which compiles the generated C, has the types.
+  echo '#define GNU_VECTOR_TYPES_ALLOWED 1' >> "$out/src/includes/cmake_defines.h"
   cd "$out"
   ninja bin/cpfe bin/edg_prelink lib/libC.a
+  "$root/scripts/edg-complex.sh" "$([ "${NFCXX_EDG_TARGET:-}" = macos-arm64 ] && echo "${NFCXX_CC:-$root_cc}" || echo "${NFCXX_CC:-gcc}")"
   rm -f "$out/eh-tls"   # macOS: the runtime's EH state is not thread-local (lib_src/config.h, RUNTIME_EH_TLS)
   echo "EDG built: $out/bin/eccp"
   exit 0
@@ -155,6 +163,7 @@ case "$(uname -m)" in
 esac
 cd "$out"
 ninja bin/cpfe bin/edg_prelink lib/libC.a
+"$root/scripts/edg-complex.sh"
 # eh-tls: the runtime defines its exception handling state thread-local (lib_src/config.h, RUNTIME_EH_TLS), so the driver
 # passes --nfcxx_eh_thread_local to the front end and the generated code declares it the same way.
 # (grep -c reads to the end: with -q, readelf could die of SIGPIPE and pipefail would fail the test)

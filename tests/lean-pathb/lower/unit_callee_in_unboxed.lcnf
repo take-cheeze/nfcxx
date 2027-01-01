@@ -1,0 +1,14 @@
+(lcnf test)
+; An (unboxed) function that calls a small function holding a unit constant (`pure ()` of a state monad). The small
+; function is not inlined there: the raw twin has no form for a unit, and the dump would be refused.
+(fun main (params) (locals 4) (unboxed)
+  (const 0 5)
+  (call 1 1 0)
+  (const 2 37)
+  (add 3 1 2)
+  (return 3))
+(fun second (params 0) (locals 4)
+  (const 1 0 unit)
+  (ctor 2 0 1 0)
+  (proj 3 2 1)
+  (return 3))

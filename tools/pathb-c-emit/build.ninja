@@ -1,0 +1,21 @@
+# Builds build/pathb-c-emit (Path B IR to C for processors that are not GPUs; docs/notes/cuda-cpu.md). It shares the IR
+# reader and the type helpers of tools/pathb-ptx-emit. Run: ninja -C tools/pathb-c-emit.
+ninja_required_version = 1.7
+root = ../..
+ptx = ../pathb-ptx-emit
+
+rule cxx
+  command = $${CXX:-g++} $${CXXFLAGS:--std=c++17 -O2 -Wall -Wextra} -MMD -MF $out.d -c $in -o $out
+  depfile = $out.d
+  deps = gcc
+  description = CXX $out
+
+rule link
+  command = $${CXX:-g++} $${CXXFLAGS:--std=c++17 -O2 -Wall -Wextra} -o $out.tmp $in && mv -f $out.tmp $out
+  description = LINK $out
+
+build $root/build/pathb-c-emit.o/main.o: cxx main.cpp
+build $root/build/pathb-c-emit.o/ir.o: cxx $ptx/ir.cpp
+build $root/build/pathb-c-emit.o/lower_types.o: cxx $ptx/lower_types.cpp
+build $root/build/pathb-c-emit: link $root/build/pathb-c-emit.o/main.o $root/build/pathb-c-emit.o/ir.o $root/build/pathb-c-emit.o/lower_types.o
+default $root/build/pathb-c-emit

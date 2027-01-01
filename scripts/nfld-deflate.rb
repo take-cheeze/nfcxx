@@ -1,5 +1,10 @@
 # --compress-debug-sections=zlib (docs/notes/nfld.md, "Compressed debug sections"): mrbbc's runtime has no Zlib, so this is a
 # DEFLATE compressor (RFC 1951) in Ruby: one place tried for a match, as zlib's fastest level, and Huffman codes of the block's own.
+# The system's zlib and zstd: the compiled linker's calls are C (nfld-codec.c, nfld-codec.natives), CRuby's are Ruby.
+require_relative "parallel_map"
+module NfldCodec; end
+require_relative "nfld-codec-ruby" if defined?(RubyVM)
+
 module Nfld
   class Deflate
     SHARD = 1 << 20 # bytes compressed on their own, so that processes can share them
@@ -111,12 +116,19 @@ module Nfld
       count = 0
       i = from
       stop = to - 4
+      word = 0
+      after = -1 # (where word can be had from the word before)
       while i < to
         length = 0
         if i <= stop
-          b0 = data.getbyte(i)
-          word = b0 | data.getbyte(i + 1) << 8 | data.getbyte(i + 2) << 16 | data.getbyte(i + 3) << 24
-          h = (word * 2654435761 >> 17) & 0x7fff
+          if i == after
+            word = word >> 8 | data.getbyte(i + 3) << 24
+          else
+            word = data.getbyte(i) | data.getbyte(i + 1) << 8 | data.getbyte(i + 2) << 16 | data.getbyte(i + 3) << 24
+          end
+          after = i + 1
+          b0 = word & 255
+          h = (word * 506832829 >> 17) & 0x7fff # (the product stays a small Integer: below 2^62)
           j = head[h]
           head[h] = i
           if j >= 0 && i - j <= 32768 && data.getbyte(j) == b0 && data.getbyte(j + 1) == word >> 8 & 255 &&
@@ -267,8 +279,7 @@ module Nfld
       lc = codes(ll)
       dc = codes(dl)
       tok = @tok
-      out = @out
-      at = @at
+      words = [] # the bits, 32 at a time: one pack writes them
       acc = @acc
       n = @n
       k = 0
@@ -286,11 +297,10 @@ module Nfld
           n += ll[s]
           acc |= (length - LEN_BASE[c]) << n
           n += LEN_BITS[c]
-          while n >= 8
-            out.setbyte(at, acc & 255)
-            at += 1
-            acc >>= 8
-            n -= 8
+          if n >= 32
+            words << (acc & 0xffffffff)
+            acc >>= 32
+            n -= 32
           end
           d = (t & 0xffff) - 1
           c = DIST_CODE[d < 256 ? d : 256 + (d >> 7)]
@@ -299,16 +309,18 @@ module Nfld
           acc |= (d + 1 - DIST_BASE[c]) << n
           n += DIST_BITS[c]
         end
-        while n >= 8
-          out.setbyte(at, acc & 255)
-          at += 1
-          acc >>= 8
-          n -= 8
+        if n >= 32
+          words << (acc & 0xffffffff)
+          acc >>= 32
+          n -= 32
         end
       end
-      @at = at
-      @acc = acc
-      @n = n
+      packed = words.pack("V*")
+      @out[@at, packed.bytesize] = packed
+      @at += packed.bytesize
+      @acc = 0
+      @n = 0
+      bits(acc, n)
       bits(lc[256], ll[256])
     end
   end
@@ -317,13 +329,22 @@ module Nfld
     SHF_COMPRESSED_OUT = 0x800
 
     # The debug sections of the written output are made zlib ones, and what follows the loaded part is written again
+    # false, with nothing changed, when a section that was compressed as it was made is not smaller that way
     def compress_debug
       back = @outs.select { |o| o.flags & SHF_ALLOC == 0 && o.type != SHT_NOBITS }
-      return if back.none? { |o| o.name.start_with?(".debug_") && o.size > 0 }
+      return true if back.none? { |o| o.name.start_with?(".debug_") && o.size > 0 }
+      zstd = @o.compress_debug == :zstd
+      made = {} # a streamed section -> its contents
+      (@streamed || {}).each do |o, slices|
+        chunks = []
+        slices.each { |slice| chunks.concat(slice.chunks) }
+        made[o] = compressed(o, chunks)
+        return false if made[o].bytesize >= o.size
+      end
       file = File.binread(@o.out)
       shards = [] # [section, from, to] in the file
       back.each do |o|
-        next unless o.name.start_with?(".debug_")
+        next unless o.name.start_with?(".debug_") && !made.key?(o)
         at = o.pos
         while at < o.pos + o.size
           to = at + Deflate::SHARD < o.pos + o.size ? at + Deflate::SHARD : o.pos + o.size
@@ -337,23 +358,22 @@ module Nfld
       out << file.byteslice(0, start)
       k = 0
       back.each do |o|
-        part = file.byteslice(o.pos, o.size)
-        if o.name.start_with?(".debug_") && o.size > 0
-          # Elf64_Chdr, zlib's two bytes, the shards, a last empty block and the checksum
-          packed = "".b
-          packed << [1, 0, o.size, o.align].pack("VVQ<Q<") << "\x78\x01".b
-          sum = 1
+        packed = made[o]
+        if packed.nil? && o.name.start_with?(".debug_") && o.size > 0
+          chunks = []
           while k < shards.size && shards[k][0].equal?(o)
-            packed << done[k][1]
-            sum = Deflate.adler32_join(sum, done[k][0], shards[k][2] - shards[k][1])
+            chunks << [done[k][0], done[k][1], shards[k][2] - shards[k][1]]
             k += 1
           end
-          packed << "\x03\0".b << [sum].pack("N")
-          if packed.bytesize < o.size
-            part = packed
-            o.flags |= SHF_COMPRESSED_OUT
-            o.align = 8
-          end
+          packed = compressed(o, chunks)
+          packed = nil if packed.bytesize >= o.size
+        end
+        if packed.nil?
+          part = file.byteslice(o.pos, o.size)
+        else
+          part = packed
+          o.flags |= SHF_COMPRESSED_OUT
+          o.align = 8
         end
         at = Nfld.align(out.bytesize, o.align)
         out << "\0".b * (at - out.bytesize)
@@ -368,65 +388,64 @@ module Nfld
       out.bytesplice(0, head.bytesize, head)
       out << tail
       File.binwrite(@o.out, out)
+      true
+    end
+
+    # A section's contents from its chunks, [checksum, compressed bytes, length]: Elf64_Chdr; then for zlib its two bytes, the
+    # chunks, a last empty block and the checksum, for zstd the frames
+    def compressed(o, chunks)
+      zstd = @o.compress_debug == :zstd
+      packed = "".b
+      packed << [zstd ? 2 : 1, 0, o.size, o.align].pack("VVQ<Q<")
+      packed << "\x78\x01".b unless zstd
+      sum = 1
+      chunks.each do |checksum, bytes, length|
+        packed << bytes
+        sum = Deflate.adler32_join(sum, checksum, length) unless zstd
+      end
+      packed << "\x03\0".b << [sum].pack("N") unless zstd
+      packed
+    end
+
+    # [checksum, compressed bytes, length] of each Deflate::SHARD of a streamed slice's bytes, with the zeros around them
+    def chunks_of(slice, bytes)
+      run = bytes
+      if slice.lead > 0 || slice.room != bytes.bytesize
+        run = "".b
+        run << "\0".b * slice.lead
+        run << bytes
+        run << "\0".b * (slice.room - run.bytesize)
+      end
+      z = (@compressor ||= compressor)
+      chunks = []
+      at = 0
+      while at < run.bytesize
+        to = at + Deflate::SHARD < run.bytesize ? at + Deflate::SHARD : run.bytesize
+        sum, packed_bytes = packed(z, run, [nil, at, to])
+        chunks << [sum, packed_bytes, to - at]
+        at = to
+      end
+      chunks
     end
 
     # [checksum, bytes] of each shard, by as many processes as there are processors
     def deflate_shards(file, shards)
-      done = Array.new(shards.size)
-      jobs = [@o.jobs || Nfld.processors, shards.size].min
-      others = []
-      (1...jobs).each do |j|
-        other = deflate_elsewhere(file, shards, j, jobs)
-        break if other.nil?
-        others << other
-      end
-      deflate_some(file, shards, 0, jobs) { |i, sum, bytes| done[i] = [sum, bytes] }
-      others.each do |pid, pipe|
-        text = pipe.read.b
-        pipe.close
-        Process.wait(pid)
-        next unless $?.success?
-        at = 0
-        while at < text.bytesize
-          i, sum, size = text.byteslice(at, 12).unpack("VVV")
-          done[i] = [sum, text.byteslice(at + 12, size)]
-          at += 12 + size
-        end
-      end
-      missing = (0...shards.size).select { |i| done[i].nil? } # (a process that failed, or none to be had)
-      z = Deflate.new
-      missing.each { |i| done[i] = [Deflate.adler32(file, shards[i][1], shards[i][2]), z.shard(file, shards[i][1], shards[i][2])] }
-      done
+      # (no compressor is kept across shards here: the block may run on threads, which share what it would assign)
+      ParallelMap.map(shards, @o.jobs || Nfld.processors) { |shard| packed(nil, file, shard) }
     end
 
-    def deflate_some(file, shards, first, step)
-      z = Deflate.new
-      i = first
-      while i < shards.size
-        _, from, to = shards[i]
-        yield i, Deflate.adler32(file, from, to), z.shard(file, from, to)
-        i += step
-      end
+    def compressor = @o.compress_debug == :zstd ? ZstdOut.new : Deflate.new
+
+    # [checksum, bytes] of a shard, by the system's library as mold does, at its levels; by z, this linker's own compressor
+    # (a new one without z), when there is none. A zstd frame has no checksum here.
+    def packed(z, file, shard)
+      from = shard[1]
+      to = shard[2]
+      zstd = @o.compress_debug == :zstd
+      bytes = zstd ? NfldCodec.z_zstd(file, from, to, 3) : NfldCodec.z_deflate(file, from, to, 1)
+      sum = zstd ? 0 : NfldCodec.z_adler32(file, from, to) || Deflate.adler32(file, from, to)
+      [sum, bytes.nil? ? (z || compressor).shard(file, from, to) : bytes.b]
     end
 
-    def deflate_elsewhere(file, shards, first, step)
-      pipe, answer = IO.pipe
-      pid = fork do
-        done = false
-        begin
-          text = "".b
-          deflate_some(file, shards, first, step) { |i, sum, bytes| text << [i, sum, bytes.bytesize].pack("VVV") << bytes }
-          answer.write(text)
-          done = true
-        rescue Error, SystemCallError
-          done = false
-        end
-        exit!(done ? 0 : 1)
-      end
-      answer.close
-      [pid, pipe]
-    rescue SystemCallError, NotImplementedError
-      nil
-    end
   end
 end

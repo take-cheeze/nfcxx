@@ -46,4 +46,19 @@ rescue => e
   r << e.class
 end
 r << f
+# the item of an index is i or, for a negative i, i + size (open_if_element): the edges on both sides, and []= before the
+# start; a String's bytes the same way
+def gb(s, i) = s.getbyte(i)
+def sb(s, i, v) = s.setbyte(i, v)
+c = [1, 2, 3]
+early = begin
+  set(c, -4, 0)
+rescue IndexError => x
+  x.class
+end
+set(c, -3, :first)
+r << [early, c, get(c, -3), get(c, -4), get(c, 3), get([], -1)]
+s = "abc".dup
+sb(s, -1, 90)
+r << [gb(s, -1), gb(s, -3), gb(s, -4), gb(s, 2), gb(s, 3), s]
 r

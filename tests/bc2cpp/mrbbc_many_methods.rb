@@ -54,7 +54,7 @@ Dir.mktmpdir('mrbbc-many') do |dir|
   expected, err, st = Open3.capture3(RbConfig.ruby, '--disable-gems', program)
   raise "reference: #{err}" unless st.success?
 
-  # (through the C in several files: QBE needs more memory than a CI machine has for the dispatch of so many methods)
+  # (the IL in several files, scripts/pathb-qbe-split.rb, as a program of this size is built)
   build = ScriptWorldMrbbcBuild
   runtime = File.join(build::ROOT, 'tests/mrbbc/runtime')
   uv = MrbbcRuntimeCache.host_libraries(build.method(:capture))
@@ -62,7 +62,7 @@ Dir.mktmpdir('mrbbc-many') do |dir|
   cflags = ['-std=c99', '-O2', '-DMRBBC_VALUE=8', '-DMRBBC_LIBUV=1', "-I#{onig_inc}", *uv.grep(/\A-I/)]
   File.binwrite(ir = File.join(dir, 'many.ir'), build.lower_ir(sources: [File.join(runtime, 'closed_world_prelude.rb'), program], dir: dir, value: '8'))
   FileUtils.mkdir_p(split = File.join(dir, 'split'))
-  build.capture(RbConfig.ruby, File.join(build::ROOT, 'scripts/pathb-c-split.rb'), "--cc=cc -std=gnu99 -O0 -w -DMRBBC_VALUE=8 -I#{runtime}", ir, split)
+  build.capture(RbConfig.ruby, File.join(build::ROOT, 'scripts/pathb-qbe-split.rb'), "--cg=#{build.ensure_codegen}", ir, split)
   exe = File.join(dir, 'many')
   build.capture('cc', *cflags, "@#{split}/objects.txt", *MrbbcRuntimeCache.runtime_objects('cc', cflags, removed: []),
                 *MrbbcRuntimeCache.host_objects('cc', cflags), File.join(runtime, 'uv_driver.c'), onig_lib, *uv, '-lm', '-o', exe)

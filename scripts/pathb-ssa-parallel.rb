@@ -1,5 +1,6 @@
 # Rust driver only. Optimize independent functions after module conversion,
 # preserving their original order for pruning, layout and code generation.
+require_relative "parallel_map"
 require "etc"
 
 module PathbSsaParallel
@@ -28,47 +29,16 @@ module PathbSsaParallel
 
   private
 
-  # Children only send results through their own private pipes. A failed
-  # fork or incomplete result leaves the serial implementation in charge.
+  # The groups' functions converted by processes beside each other; nil, for the serial implementation, when one is missing.
   def parallel_results(forms, groups)
-    children = []
+    done, missing = ParallelMap.run(groups, groups.size, here: false) { |indices| indices.map { |i| optimize_ssa_function(forms[i]) } }
+    return nil unless missing.empty?
+
     output = forms.map { |form| [form] }
-    groups.drop(1).each do |indices|
-      reader, writer = IO.pipe
-      begin
-        pid = Process.fork do
-          status = 1
-          reader.close
-          children.each { |_, pipe, _| pipe.close }
-          # Batch a whole group so Marshal can share atoms across functions
-          # and the parent reads bytes from the pipe in bulk.
-          writer.write(Marshal.dump(indices.map { |i| optimize_ssa_function(forms[i]) }))
-          writer.close
-          status = 0
-        ensure
-          # The driver's exit handlers belong to the parent.
-          exit! status
-        end
-        children << [pid, reader, indices]
-      ensure
-        writer.close
-        reader.close unless pid
-      end
-    end
-    groups.first.each { |i| output[i] = optimize_ssa_function(forms[i]) }
-    children.each do |_, pipe, indices|
-      batch = Marshal.load(pipe.read)
-      indices.each_with_index { |i, j| output[i] = batch[j] }
-    rescue ArgumentError
-      # Marshal raises ArgumentError on a truncated record.
-      return nil
+    groups.each_with_index do |indices, g|
+      indices.each_with_index { |i, j| output[i] = done[g][j] }
     end
     output.flatten(1)
-  rescue SystemCallError, EOFError
-    nil
-  ensure
-    children.each { |_, pipe, _| pipe.close }
-    children.each { |pid, _, _| Process.wait(pid) }
   end
 end
 $ssa_form_hooks = true   # the converted functions are passed on as forms (scripts/pathb-ssa-build)

@@ -24,11 +24,15 @@ static bool has_shared_from_this(a_type_ptr t, int depth) {
 }
 
 static void check_shared_from_this(a_type_ptr t) {
+  /* The finding, and the name in it, come from the specializations. */
+  if (t->variant.class_struct_union.is_prototype_instantiation) return;
   for (a_base_class_ptr b = direct_bases(t); b != NULL; b = b->next) {
     if (!b->direct || b->derivation == NULL || b->derivation->access == as_public) continue;
     a_type_ptr base = skip(b->type);
     if (!has_shared_from_this(base, 0)) continue;
-    std::string msg = "'" + std::string(name_of(&t->source_corresp)) +
+    const std::string self = t->variant.class_struct_union.is_template_class
+                                 ? tidymod::type_text(t) : std::string(name_of(&t->source_corresp));
+    std::string msg = "'" + self +
                       "' is not publicly inheriting from ";
     if (std_class(base, "enable_shared_from_this")) {
       msg += "'std::enable_shared_from_this'";
@@ -130,23 +134,49 @@ static void check_tagged_union(a_type_ptr t) {
   }
   size_t tags = values.size();
   /* A trailing `Count` enumerator only counts the others. */
+  const char *const check = "bugprone-tagged-union-member-count";
   for (char &ch : last) ch = (char)tolower((unsigned char)ch);
-  if (tags > 0 && last.size() >= 5 && last.compare(last.size() - 5, 5, "count") == 0) --tags;
-  if (members <= tags) return;
+  bool counter = false;
+  if (edg_tidy_option_bool(check, "EnableCountingEnumHeuristic", TRUE)) {
+    for (std::string p : tidy_option_items(check, "CountingEnumPrefixes", "")) {
+      for (char &ch : p) ch = (char)tolower((unsigned char)ch);
+      counter = counter || (!p.empty() && last.compare(0, p.size(), p) == 0);
+    }
+    for (std::string p : tidy_option_items(check, "CountingEnumSuffixes", "count")) {
+      for (char &ch : p) ch = (char)tolower((unsigned char)ch);
+      counter = counter || (!p.empty() && last.size() >= p.size() &&
+                            last.compare(last.size() - p.size(), p.size(), p) == 0);
+    }
+  }
+  if (tags > 0 && counter) --tags;
+  if (members == tags ||
+      (members < tags && !edg_tidy_option_bool(check, "StrictMode", FALSE))) {
+    return;
+  }
   char msg[160];
-  snprintf(msg, sizeof(msg), "tagged union has more data members (%zu) than tags (%zu)!", members,
-           tags);
+  snprintf(msg, sizeof(msg), "tagged union has %s data members (%zu) than tags (%zu)!",
+           members > tags ? "more" : "fewer", members, tags);
   tidy_report(&t->source_corresp.decl_position, "bugprone-tagged-union-member-count", msg);
 }
 
 static void on_type(a_type_ptr t) {
   if (!is_class(t) || class_type_supp(t) == NULL) return;
+  for (a_field_ptr f = t->variant.class_struct_union.field_list; f != NULL; f = f->next) {
+    if (f->has_initializer) enum_member(f->type, f->source_corresp.decl_position);
+  }
+  check_captured_this(t);
+  /* Out-of-class definitions of static members. */
+  a_scope_ptr members = class_type_supp(t)->assoc_scope;
+  for (a_variable_ptr v = members != NULL ? members->variables : NULL; v != NULL; v = v->next) {
+    tidy_check_static_object(v);
+  }
+  /* clang's finding, and the class name in it, are the specialization's. */
+  check_shared_from_this(t);
   if (t->variant.class_struct_union.is_template_class &&
       !t->variant.class_struct_union.is_prototype_instantiation) {
     return;
   }
   /* Positions in other files are dropped when reported. */
-  check_shared_from_this(t);
   check_crtp(t);
   check_tagged_union(t);
 }

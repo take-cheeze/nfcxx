@@ -73,11 +73,14 @@
 #                  CUDA driver API through libcudart instead (default auto; scripts/wrap.rb,
 #                  docs/notes/cuda-driver.md); NFCXX_CUDA_DRIVER= for every command.
 #   -c / *.o:      separate compilation: `nfcxx -c a.cpp -o a.o`, then `nfcxx a.o b.o -o x` links objects (docs/notes/multi-tu.md).
-#   -fuse-ld=NAME (NFCXX_LD=NAME): link with that linker (mold, lld, gold, bfd; needs ld.NAME on PATH), or
-#     with nfld, this repository's (docs/notes/nfld.md). Default: the system linker.
+#   -fuse-ld=NAME (NFCXX_LD=NAME): link with that linker (mold, lld, gold, bfd; needs ld.NAME on PATH), with nfld, this
+#     repository's (docs/notes/nfld.md), or with the host compiler's own (system). Default: nfld's native build, and the
+#     system's linker when that build is missing or stale and for what nfld does not do (scripts/nfcxx-default-ld.rb).
 #   --cache=DIR (NFCXX_CACHE=DIR): keeps each -c compile in DIR and takes it back when nothing it depends on changed (docs/notes/cxx-driver.md).
 #                  For a .cu file it keeps the device images (DIR/cu-device): an unchanged device unit skips the device
 #                  front end, the PTX emitter and ptxas; the rewriter and the host compile still run.
+#   --patch-state=DIR (NFCXX_PATCH_STATE=DIR): experimental, unoptimized objects: a -c compile after an edit recompiles only the changed
+#                  functions (docs/notes/pathb-function-patch.md). Not with the compile cache, which it replaces.
 #   --cache-log=FILE (NFCXX_CACHE_LOG=FILE): with --cache, appends each lookup's key inputs, its key, and hit or miss to FILE, to diff a miss against a hit.
 #   NFCXX_CACHE_REMOTE=gha: with the cache, objects are also kept in the GitHub Actions cache (scripts/nfcxx-cache-gha.rb), like sccache's GHA backend.
 #   -fsanitize=address: AddressSanitizer (heap/stack/global overflow, use-after-free, double free, leaks). Path B (the default
@@ -99,8 +102,9 @@
 #   -ffile-prefix-map=OLD=NEW, -fmacro-prefix-map=, -fdebug-prefix-map=: the file names in the program and its debug information;
 #                  SOURCE_DATE_EPOCH: __DATE__ and __TIME__ (docs/notes/reproducible.md).
 #   -fborrowck: the local borrow checker beside each Path B compile (docs/notes/pathb-borrowck.md, "Driver"): a lifetime
-#                  error fails the build with its diagnostic; a construct the checker refuses is a note. -fno-borrowck is the
-#                  default. -fborrowck-init also reports a local that some path to a read leaves uninitialized
+#                  error fails the build with its diagnostic; a construct the checker refuses is a note. A command that names a
+#                  C++ source and says nothing about it gets -fborrowck=warn; -fno-borrowck or NFCXX_BORROWCK=0 turn it off.
+#                  -fborrowck-init also reports a local that some path to a read leaves uninitialized
 #                  (-fborrowck: only one that every path does). -fborrowck=warn prints the errors as warnings and
 #                  builds, without the notes. With --cache a unit is checked when it is compiled, not
 #                  again when its object is taken back. A function marked
@@ -134,8 +138,10 @@ borrowck_flags = %w[-fborrowck -fborrowck=warn -fborrowck-init -fno-borrowck]
 borrowck = ARGV.reverse.find { |a| borrowck_flags.include?(a) }
 ARGV.reject! { |a| borrowck_flags.include?(a) }
 if borrowck
-  ENV["NFCXX_BORROWCK"] = { "-fno-borrowck" => nil, "-fborrowck=warn" => "warn" }.fetch(borrowck, "1")
+  ENV["NFCXX_BORROWCK"] = { "-fno-borrowck" => "0", "-fborrowck=warn" => "warn" }.fetch(borrowck, "1")
   ENV["NFCXX_BORROWCK_INIT"] = borrowck == "-fborrowck-init" ? "1" : nil
+elsif ENV["NFCXX_BORROWCK"].to_s.empty? && ARGV.any? { |a| a.end_with?(".cpp", ".cc", ".cxx", ".C") }
+  ENV["NFCXX_BORROWCK"] = "warn"   # C++ sources are checked unless the command says otherwise; C is not
 end
 # The checker keeps its results beside the compile cache's objects (scripts/pathb-cc.rb, borrowck_cache): --cache=DIR is told here.
 if %w[1 warn].include?(ENV["NFCXX_BORROWCK"]) && ENV["NFCXX_BORROWCK_CACHE"].to_s.empty?
@@ -162,6 +168,12 @@ unless prefix_maps.empty?
   ENV["NFCXX_PREFIX_MAP"] = [*ENV["NFCXX_PREFIX_MAP"].to_s.split("\n"), *prefix_maps].join("\n")   # the variable's first: the last match wins
   ARGV.reject! { |a| prefix_maps.include?(a) } unless ARGV.include?("-E")
 end
+# --patch-state=DIR (NFCXX_PATCH_STATE): a Path B -c compile keeps its state in DIR and, after an edit, compiles only the
+# functions that changed (scripts/pathb-fpatch.rb, docs/notes/pathb-function-patch.md). Taken off the command line here.
+patch_flag = ARGV.reverse.find { |a| a.start_with?("--patch-state=") }
+ENV["NFCXX_PATCH_STATE"] = patch_flag.delete_prefix("--patch-state=") if patch_flag
+ARGV.reject! { |a| a.start_with?("--patch-state=") }
+ENV["NFCXX_PATCH_STATE"] = File.absolute_path(ENV["NFCXX_PATCH_STATE"]) unless ENV["NFCXX_PATCH_STATE"].to_s.empty?
 proof_flag = ARGV.reverse.find { |a| a == "-fproof" || a == "-fno-proof" }
 ARGV.reject! { |a| a == "-fproof" || a == "-fno-proof" }
 if proof_flag
@@ -171,11 +183,17 @@ require_relative "nfcxx-iseq-cache"
 ENV["RUBYOPT"] = [*ENV["RUBYOPT"].to_s.split.reject { |opt| opt.match?(%r{\A-r\S*bundler/setup\z}) || opt == NfcxxIseqCacheOpt::RUBYOPT },
                   "--disable=gems", *NfcxxIseqCacheOpt.encoding(ENV["RUBYOPT"]), *NfcxxIseqCacheOpt::RUBYOPT].join(" ")
 
+require "rbconfig"
+require_relative "nfcxx-mrbbc"
+require_relative "nfcxx-host-probe"
+require_relative "nfcxx-default-ld"
+NfcxxDefaultLd.apply(ARGV, ENV)   # (before the probes: they are answers for this environment)
+# (before the rest is loaded: the probes run while it is)
+NfcxxHostProbe.start(NfcxxMrbbc.script_command("host-sys.rb", ENV["RUBY"] || RbConfig.ruby))
 require "tempfile"
 require "tmpdir"
 require "fileutils"
 require "open3"
-require "rbconfig"
 require_relative "nfcxx-loop"
 require_relative "nfcxx-setup-args"
 require_relative "nfcxx-second-pass"
@@ -467,9 +485,23 @@ trace_route("bash")
 require_relative "nfcxx-body"
 
 keep = ENV["NFCXX_KEEP_INTERMEDIATES"] == "1" || ARGV.include?("--keep-intermediates")
+# Only the first SIGTERM or SIGHUP raises. `timeout` sends one to its child and another to the process group, and the second
+# must not cut the removal below short; nor may one that arrives while the root is being made leave it behind.
+caught = nil
+armed = false
+%w[TERM HUP].each do |name|
+  before = trap(name) do
+    next if caught
+    caught = name
+    raise SignalException, name if armed
+  end
+  trap(name, before) if before == "IGNORE" # under nohup, say
+end
 tmproot = Dir.mktmpdir("nfcxx-tmp.")
 status_code = 1
 begin
+  armed = true
+  raise SignalException, caught if caught
   ENV["NFCXX_TMP_OWNED"] = "1"
   ENV["TMPDIR"] = tmproot
   input, setup = driver_refusals
@@ -491,6 +523,10 @@ begin
     end
   end
 ensure
-  FileUtils.rm_rf(tmproot) unless keep
+  begin
+    armed = false
+  ensure
+    FileUtils.rm_rf(tmproot) unless keep
+  end
 end
 exit status_code

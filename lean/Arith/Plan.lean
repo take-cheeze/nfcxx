@@ -261,7 +261,7 @@ theorem groups_ok : ∀ ts gs, (∀ g ∈ gs, g.Ok) → ∀ g ∈ groups ts gs, 
 
 theorem plan_ok (ts : List Tensor) : ∀ b ∈ plan ts, b.group.Ok := by
   intro b hb
-  have h1 : b.group ∈ (plan ts).map Block.group := List.mem_map_of_mem _ hb
+  have h1 : b.group ∈ (plan ts).map Block.group := List.mem_map_of_mem hb
   have h2 := (place_perm _ []).mem_iff.1 h1
   simp only [List.map_nil, List.append_nil] at h2
   have h3 := (sortSize_perm _ []).mem_iff.1 h2
@@ -330,7 +330,7 @@ theorem fit_ok (g : Group) : ∀ (bs : List Block) (cur : Int) (best : Option (I
               fun c hc => ?_⟩
             have := hp.1 c hc; omega
           · have h := hb o w ho
-            exact ⟨h.1, List.forall_mem_cons.2 ⟨fun _ => Or.inr (h.2.2 b (List.mem_cons_self _ _)), h.2.1⟩,
+            exact ⟨h.1, List.forall_mem_cons.2 ⟨fun _ => Or.inr (h.2.2 b (List.mem_cons_self)), h.2.1⟩,
               fun c hc => h.2.2 c (List.mem_cons_of_mem _ hc)⟩)
       exact ⟨ih.1, regroup ih.2⟩
 
@@ -356,7 +356,7 @@ theorem insertOff_sorted {b : Block} : ∀ {cs acc : List Block}, acc.Pairwise (
     have h2' := List.pairwise_cons.1 h2
     unfold insertOff
     split
-    · refine insertOff_sorted (List.pairwise_cons.2 ⟨fun a ha => h4 a ha c (List.mem_cons_self _ _), h1⟩) h2'.2
+    · refine insertOff_sorted (List.pairwise_cons.2 ⟨fun a ha => h4 a ha c (List.mem_cons_self), h1⟩) h2'.2
         (List.forall_mem_cons.2 ⟨by omega, h3⟩)
         (List.forall_mem_cons.2 ⟨h2'.1, fun a ha x hx => h4 a ha x (List.mem_cons_of_mem _ hx)⟩)
     · refine back_sorted h1 (List.pairwise_cons.2 ⟨List.forall_mem_cons.2 ⟨by omega, fun x hx => ?_⟩, h2⟩)

@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# The linker of nfcc and nfcxx when none was chosen (scripts/nfcxx-default-ld.rb): nfld's native build, and the system's
+# linker when that build is missing or stale and for what nfld does not do (scripts/nfld-or-ld/ld; docs/notes/nfld.md).
+# NFLD_FALLBACK_LOG=FILE: a line is added to FILE for each link that the system's linker made, with the reason.
+. "${0%/*}/../nfld-launch.sh" || exit 1
+nfld_launch default "$@"

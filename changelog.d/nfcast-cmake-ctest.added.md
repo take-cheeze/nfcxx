@@ -1,0 +1,2 @@
+- `nfcxx ctest`: runs the tests of an nfcast-cmake build, which now writes `CTestTestfile.cmake` files (CMake's format) and a `test` target (`docs/notes/nfcast-cmake.md`, "The command line").
+- nfcast-cmake: `compile_commands.json` with `CMAKE_EXPORT_COMPILE_COMMANDS`; `execute_process` resolves relative `INPUT_FILE`, `OUTPUT_FILE` and `ERROR_FILE` in the working directory.

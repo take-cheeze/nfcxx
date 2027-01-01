@@ -194,9 +194,9 @@ module Qbe
     # a symbol of a shared object (R_X86_64_PC32 "can not be used when making a shared object").
     # darwin: the module is for a Darwin target (the builder sets it from the host; a closed script world has no RbConfig).
     # win64: the QBE target is amd64_win (docs/notes/pathb-windows.md).
-    attr_accessor :ptr32, :csky, :mips, :hardfp, :regparm3, :xadd, :cmpxchg, :jtab, :weak_order, :safe, :asan, :prof, :darwin, :got_extern, :pic, :win64
+    attr_accessor :ptr32, :csky, :mips, :rv32, :hardfp, :regparm3, :xadd, :cmpxchg, :jtab, :weak_order, :safe, :asan, :prof, :darwin, :got_extern, :pic, :win64
     attr_accessor :ubsan, :module_has_data, :sp_objects, :sp_funcs, :asan_objects, :aarch64, :hidden_thunks, :trap_checks, :no_pie, :weak_funcs, :nothrow, :extern_nothrow, :debug_lines, :cxx, :guard
-    attr_accessor :dbg_files
+    attr_accessor :dbg_files, :memcpy_max
   end
   # --asan, milestone 2: the redzone on each side of a slot that stays in memory (poisoned at the function's entry, unpoisoned
   # before its return). 32 bytes, as the qbe backend's (docs/notes/asan.md).
@@ -215,11 +215,13 @@ module Qbe
   # --i386 (the 32-bit targets, i386 and i386_regparm3): pointers are 32-bit, of class w; `long` is read as `int` by the driver
   # (scripts/pathb-ssa-build renames the IR's tokens), long long stays class l. docs/notes/nfcc-pathb.md, docs/il/i386.txt.
   self.ptr32 = false
+  self.memcpy_max = 16   # the most constant bytes of a memcpy that is written as loads and stores (small_memcpy)
   self.csky = false      # the 32-bit C-SKY target (--target=csky)
   self.mips = false      # the PSP's Allegrex (--target=mips_psp): as csky, but a long long and a double are aligned on 8
   # csky and mips_psp: a 32-bit target of tools/pathb-cg that traps an access off its alignment, and has exception tables, jump tables
   # and emulated thread-local storage
-  def self.strict = csky || mips
+  def self.strict = csky || mips || rv32
+  self.rv32 = false      # bare-metal 32-bit RISC-V (--target=rv32, rv32i): aligned as mips_psp, with native thread-local objects
   self.hardfp = false    # csky_fpu: an FPU that computes single precision only
   self.regparm3 = false   # the 32-bit target passes the first three word arguments in registers (-mregparm=3)
   # --asan (NFCXX_PATHB_ASAN=1, docs/notes/asan-plan.md): a call of libasan's check before each access through a computed address.
@@ -1673,7 +1675,7 @@ end
       fsec = @form.drop(2).find { |p| p.is_a?(Array) && head(p) == "section" }
       sect = fsec && ops.any? { |o| %w[sym msym].include?(o[:kind]) } ? fsec[1].raw.delete('"') : nil
       raise QbeUnsupported, "an asm block on mips_psp" if Qbe.mips
-      name, text = Qbe.csky ? Qbe.asm_block_csky(item[1].raw.delete('"'), ops, clobbers, labels) : Qbe.ptr32 ? Qbe.asm_block32(item[1].raw.delete('"'), ops, clobbers, labels) : Qbe.asm_block(item[1].raw.delete('"'), ops, clobbers, labels, sect)
+      name, text = Qbe.rv32 ? Qbe.asm_block_rv32(item[1].raw.delete('"'), ops, clobbers, labels) : Qbe.csky ? Qbe.asm_block_csky(item[1].raw.delete('"'), ops, clobbers, labels) : Qbe.ptr32 ? Qbe.asm_block32(item[1].raw.delete('"'), ops, clobbers, labels) : Qbe.asm_block(item[1].raw.delete('"'), ops, clobbers, labels, sect)
       # `%=` is a number of the helper's own: two templates of a unit can define labels of one name with it (gmp's asm_%=_top)
       text = text.split(Qbe::ASM_UNIQUE, -1).join(name[-12..].to_i(16).to_s) if text.include?(Qbe::ASM_UNIQUE)
       (@link[:asm_texts] ||= {})[name] ||= text
@@ -2621,7 +2623,7 @@ end
       when "fence" then fence_lines
       # A branch-likelihood hint (likely/unlikely) changes only the layout the optimiser would choose, never the
       # meaning of the code; QBE has no such hint, so the hint emits nothing.
-      when "likely", "unlikely" then nil
+      when "likely", "unlikely", "own", "dead" then nil
       # (vastart ADDR): the va_list at ADDR starts reading the variadic arguments (the function has an ellipsis).
       when "vastart" then @lines << "  vastart #{op(item[1])}"
       # An `unsupported` statement carries the lowering's reason, which is reported as the form itself (as pathb-qbe-emit.rb does).
@@ -3911,6 +3913,7 @@ end
       return false if Qbe.safe || !f.is_a?(Ref) || f.sigil != "&"
       return false unless ATOMIC_LOAD.include?(f.raw.delete('"')) && c.length == 5
       return false if Qbe.weak_order && !Qbe.xadd && !atomic_relaxed?(c[4])
+      return false if Qbe.rv32 && !atomic_relaxed?(c[4]) # RISC-V reorders: the call fences (be/nfcxx_atomic32.c)
 
       # A load is plain for every order (x86 loads are acquire), so a non-constant order (a std::atomic member function
       # emitted out of line, whose order is a parameter) is a plain load too, unless the order holds a call: the order is not
@@ -4094,10 +4097,12 @@ end
     end
 
     # csky and x86-64: memcpy of a few constant bytes is a blit (loads and stores, as gcc writes it), not a call. The destination
-    # operand, or nil when C is no such call.
+    # operand, or nil when C is no such call. Up to Qbe.memcpy_max bytes: 16, and 64 on x86-64 (pathb-ssa-build), which copies 16
+    # with one load and one store (the assignment of a structure of 17 bytes was a call of libc for each capture of a match
+    # in scept:re).
     def small_memcpy(c)
       return nil unless (Qbe.strict || (!Qbe.ptr32 && !Qbe.aarch64)) && !Qbe.safe && !Qbe.asan && c.size == 6 && c[2].is_a?(Ref) && c[2].raw == '"memcpy"'
-      return nil unless head(c[5]) == "const" && (n = Qbe.int_lit(c[5][2])) > 0 && n <= 16
+      return nil unless head(c[5]) == "const" && (n = Qbe.int_lit(c[5][2])) > 0 && n <= Qbe.memcpy_max
 
       src = op(c[4])
       dst = op(c[3])
@@ -4799,6 +4804,139 @@ end
     [sym, lines.join("\n") + "\n"]
   end
 
+  RV32_ABI = %w[zero ra sp gp tp t0 t1 t2 s0 s1 a0 a1 a2 a3 a4 a5 a6 a7 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 t3 t4 t5 t6].freeze
+  RV32_ASM_POOL = %w[t0 t1 t2 t3 t4 t5 t6 a1 a2 a3 a4 a5 a6 a7 a0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s0].freeze
+  RV32_SAVED = %w[s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11].freeze
+
+  # The rv32 helper of an asm block: a0 has the operand block (a word each). The block's address is kept on the stack, so that
+  # every register but ra, sp, gp and tp can hold an operand; after the template ra reads it back. An "x10"-style code is a
+  # register variable's register (be/nfcxx_ir.c), "m" (and "A") an address in a register.
+  def self.asm_block_rv32(hex, ops, clobbers = [], labels = [])
+    tpl = [hex].pack("H*")
+    abi = ->(c) { c =~ /\Ax(\d+)\z/ ? RV32_ABI[$1.to_i] : c }
+    clob = {}
+    clobbers.each do |c|
+      r = abi.call(c)
+      raise QbeUnsupported, "asm: clobber of #{r}" if %w[sp gp tp].include?(r)
+
+      clob[r] = true unless r == "zero" || r == "ra" # (the helper saves ra itself)
+    end
+    regs = Array.new(ops.size)
+    used = {}
+    fixed = ops.map { |o| o[:code] =~ /\Ax\d+\z/ ? abi.call(o[:code]) : nil }
+    fixed.each_with_index do |r, i|
+      next if r.nil?
+      raise QbeUnsupported, "asm: an operand in #{r}" if %w[zero ra sp gp tp].include?(r)
+
+      regs[i] = r
+      used[r] = true
+    end
+    ops.each_with_index do |o, i|
+      raise QbeUnsupported, "asm: a flag output on rv32" if o[:kind] == "flag"
+      next if regs[i] || tied_code?(o[:code]) || ASM_NOREG.include?(o[:kind])
+      raise QbeUnsupported, "asm: constraint #{o[:code]} on rv32" unless %w[mem gsel].include?(o[:kind]) || o[:code] == "r"
+
+      regs[i] = RV32_ASM_POOL.find { |r| !used[r] && !clob[r] }
+      raise QbeUnsupported, "asm: more operands than registers" if regs[i].nil?
+
+      used[regs[i]] = true
+    end
+    ops.each_with_index do |o, i|
+      next unless tied_code?(o[:code])
+
+      src = o[:code].to_i
+      raise QbeUnsupported, "asm: a tied operand names an operand with no register" if src >= ops.size || regs[src].nil?
+
+      regs[i] = regs[src]
+    end
+    nreal = ops.count { |o| o[:kind] != "gsel" }
+    parts = []
+    body = +""
+    i = 0
+    while i < tpl.size
+      if tpl[i] != "%"
+        body << tpl[i]
+        i += 1
+        next
+      end
+      if tpl[i + 1] == "%" || tpl[i + 1] == "="
+        body << (tpl[i + 1] == "%" ? "%" : ASM_UNIQUE)
+        i += 2
+        next
+      end
+      mod = %w[l z i c n].include?(tpl[i + 1]) ? tpl[i + 1] : nil
+      j = mod ? i + 2 : i + 1
+      if tpl[j] == "["
+        close = tpl.index("]", j + 1)
+        raise QbeUnsupported, "asm template: an unterminated %[name]" if close.nil?
+
+        name = tpl[(j + 1)...close]
+        idx = mod == "l" ? labels.index(name)&.+(nreal) : ops.index { |o| o[:name] == name }
+        k = close + 1
+      else
+        k = j
+        k += 1 while k < tpl.size && DIGITS.include?(tpl[k])
+        idx = k > j ? tpl[j...k].to_i : nil
+      end
+      if mod == "l"
+        raise QbeUnsupported, "asm template: a %l that names no label" if idx.nil? || idx < nreal || idx - nreal >= labels.size
+
+        parts << body << (idx - nreal + 1)
+        body = +""
+        i = k
+        next
+      end
+      raise QbeUnsupported, "asm template: a % that is not an operand (#{tpl[i, 3].inspect})" if idx.nil? || idx >= ops.size
+
+      o = ops[idx]
+      imm = o[:kind] == "imm"
+      body << case mod
+              when "i" then imm ? "i" : ""
+              when "c", "n"
+                raise QbeUnsupported, "asm template: %#{mod} of an operand that is not an immediate" unless imm
+
+                (mod == "n" ? -o[:imm] : o[:imm]).to_s
+              else
+                case o[:kind]
+                when "imm" then mod == "z" && o[:imm] == 0 ? "zero" : o[:imm].to_s
+                when "sym", "msym" then o[:off] && o[:off] != 0 ? "#{o[:sym]}+#{o[:off]}" : o[:sym].to_s
+                when "mem" then "0(#{regs[idx]})"
+                else regs[idx]
+                end
+              end
+      i = k
+    end
+    parts << body
+    saved = ["ra"] + RV32_SAVED.select { |r| used[r] || clob[r] }
+    slot = 4 * saved.size # the operand block's address
+    frame = (slot + 4 + 15) / 16 * 16
+    digest = sha1_hex("rv32|#{hex}|#{ops.map { |o| [o[:kind], o[:code], o[:size], o[:sym], o[:off], o[:imm]].join(",") }.join(";")}|#{clobbers.join(",")}|#{labels.join(",")}")[0, 12]
+    sym = "__pathb_asm_#{digest}"
+    body = parts.map { |x| x.is_a?(Integer) ? ".L#{sym}_#{x}" : x }.join
+    lines = [".section .text.#{sym},\"axG\",@progbits,#{sym},comdat", ".weak #{sym}", ".type #{sym}, @function", "#{sym}:",
+             "\taddi sp, sp, -#{frame}"]
+    saved.each_with_index { |r, n| lines << "\tsw #{r}, #{4 * n}(sp)" }
+    lines << "\tsw a0, #{slot}(sp)"
+    loads = ops.each_index.select { |n| %w[in inout mem].include?(ops[n][:kind]) }
+    # (a0 last: it is the base of the others)
+    loads.sort_by { |n| regs[n] == "a0" ? 1 : 0 }.each { |n| lines << "\tlw #{regs[n]}, #{4 * n}(a0)" }
+    gi = ops.index { |o| o[:kind] == "gsel" }
+    lines << "\tli #{regs[gi]}, 0" if gi
+    lines << body.chomp
+    lines << ".L#{sym}_exit:" unless labels.empty?
+    lines << "\tlw ra, #{slot}(sp)"
+    ops.each_with_index do |o, n|
+      lines << "\tsw #{regs[n]}, #{4 * n}(ra)" if %w[out inout gsel].include?(o[:kind])
+    end
+    saved.each_with_index { |r, n| lines << "\tlw #{r}, #{4 * n}(sp)" }
+    lines << "\taddi sp, sp, #{frame}" << "\tret"
+    labels.each_with_index do |_, n|
+      lines << ".L#{sym}_#{n + 1}:" << "\tli #{regs[gi]}, #{n + 1}" << "\tj .L#{sym}_exit"
+    end
+    lines << ".size #{sym}, .-#{sym}"
+    [sym, lines.join("\n") + "\n"]
+  end
+
   # A code may also be a register's own name (r8, xmm3, ymm3: Rust's operands name them), or Q, one of the four registers
   # that have a name for their second byte. An operand of 16 or 32 bytes is a vector, in a register of code x, and the block
   # has its address.
@@ -5036,12 +5174,12 @@ end
   # The helpers' text, emitted once in a module that has a volatile access: those of the operations the module uses.
   # (All of them would put SSE loads of float and double into every unit, which -mno-sse refuses.)
   def volatile_helpers(used)
-    loads = VOLATILE_LOADS.keys.select { |op_name| used.key?("ld " + op_name) && (csky || op_name == "loadl") }.flat_map do |op_name|
+    loads = VOLATILE_LOADS.keys.select { |op_name| used.key?("ld " + op_name) && (csky || rv32 || op_name == "loadl") }.flat_map do |op_name|
       cls = { "loads" => "s", "loadd" => "d" }.fetch(op_name, "l")
       ["function #{cls} $#{volatile_name("ld", op_name)}(#{kp} %p) {", "@start", "\t%v =#{cls} #{op_name} %p",
        "\tret %v", "}", ""]
     end
-    stores = VOLATILE_STORES.select { |op_name| used.key?("st " + op_name) && !(ptr32 && !csky && %w[stores stored].include?(op_name)) }.flat_map do |op_name|
+    stores = VOLATILE_STORES.select { |op_name| used.key?("st " + op_name) && !(ptr32 && !csky && !rv32 && %w[stores stored].include?(op_name)) }.flat_map do |op_name|
       cls = store_class(op_name)
       ["function $#{volatile_name("st", op_name)}(#{kp} %p, #{cls} %v) {", "@start", "\t#{op_name} %v, %p", "\tret", "}", ""]
     end
@@ -5313,8 +5451,9 @@ end
     out
   end
 
-  def module_context(forms)
-    facts, mod = scan_functions(forms)
+  # scan: scan_functions of forms, when the caller has it already
+  def module_context(forms, scan = nil)
+    facts, mod = scan || scan_functions(forms)
     self.nothrow = nothrow_callees(forms, facts)
     gs = forms.select { |g| head(g) == "global" }
     self.module_has_data = forms.any? { |f| %w[global data].include?(head(f)) }

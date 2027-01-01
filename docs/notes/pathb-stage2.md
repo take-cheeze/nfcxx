@@ -173,7 +173,9 @@ Pointer and aggregate addressing has no C-level expression:
   `goto`, `break` or `continue` that leaves it. A scalar slot that is only named by them is still promoted, and the facts of a promoted slot are
   dropped (`scripts/pathb-ssa.rb`); AddressSanitizer's use after scope reads the rest (`docs/notes/asan.md`). No other borrow fact is printed.
   `(likely)`/`(unlikely)` is the first statement of an `if` arm that has `[[likely]]`/`[[unlikely]]`; a consumer may use it for
-  block layout and must otherwise ignore it. `(unreachable missing-return)` is `(unreachable)` for a function left without a
+  block layout and must otherwise ignore it. `(unlikely)` as a statement anywhere else (the mrbbc lowering writes it before a
+  slow way, `docs/notes/mrbbc-pathb.md`) says the same of the statements behind it up to the next label:
+  `pathb-qbe-emit.rb` starts a block there that it marks `rare` for `tools/pathb-cg`. `(unreachable missing-return)` is `(unreachable)` for a function left without a
   value, printed under the same variable. See `ubsan.md`.
 
 All sizes and offsets come from EDG's layout (`a_field.offset`, `f_size_of_type`), not recomputed.

@@ -159,7 +159,9 @@ Three things make a part differ from a module:
   after its SSA stage each part writes, for each of its functions, whether an exception may leave it whatever it calls
   and which functions it calls, and waits; the link step computes the fixed point over all the parts and answers each
   with the functions that let nothing out. The result is the whole module's analysis: the functions have the same sizes
-  as in the whole compile and the tables are the same size.
+  as in the whole compile and the tables are the same size. Only a function with exception tables reads the answer, so
+  a part that has none (every part of a C unit) writes its facts and goes on without waiting: the parts reach that point
+  0.43 to 0.70 s after their start on `sqlite3.c`, and each waited for the slowest.
 
 There are more parts than processors (three times as many, at most 16; `NFCXX_LTO_PARTITIONS=N`, 0 for none;
 `NFCXX_LTO_JOBS` for the processors), all started at once, because every part must reach the exchange before any goes on,
@@ -181,7 +183,9 @@ are 1 MiB of IR text or more after the passes (`NFCXX_PARTS_MIN_IR`, 0 for never
 themselves (`pathb-ir-flat.rb --parts=N`, the same files as the splitter's; then `--cut=N` tells `pathb-lto.rb` that they
 are there), so the module is not written, read and cut as text. The splitter is for what `pathb-ir-flat.rb` does not take
 and for a link's module. A build runs several compiles
-at once, so a unit gets fewer parts than a link's module (twice the processors, at most 8). Not on the other targets, with
+at once, so a unit gets fewer parts than a link's module (twice the processors, at most 8; 16 from 16 processors, which
+takes `sqlite3.c` from 2.15 s to 1.96 s for 3% more processor time, and is no slower beside 16 busy processes). The objects
+of the parts are joined by one `ld -r` after their `objcopy` steps, which run side by side. Not on the other targets, with
 the sanitizers or the profilers, or when the assembly is kept (`-S`); when a part does not compile, the unit is compiled
 whole.
 

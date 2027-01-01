@@ -1,0 +1,1 @@
+- `scripts/pathb-borrowck-census.sh` passes the include directory or macro that `lib/poly/nfcpoly_js.cpp`, `tools/nfcast-js-aot/`, `tools/edg-tidy/ext/` and `tools/battlesim/rpg2k_bench.cpp` need, so they are checked and no longer recorded as not dumped.

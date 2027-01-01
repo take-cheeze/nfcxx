@@ -32,4 +32,20 @@ r << shared << part << literal << "a literal that is never changed"
 sum = 0
 200.times { |i| sum += put8(buf, i % 9, i * 0x0101010101010101 % (1 << 62)).getbyte(i % 16) }
 r << sum << buf.bytes
+# a store written in a loop that holds Floats unboxed: the Floats beside it, and a Float that is what is stored
+def looped(s, n)
+  i = 0
+  f = 0.5
+  w = 1.5
+  while i < n
+    v = i * 3 + 7
+    s.bytesplice(i * 8, 8, [v].pack("Q<"))
+    f = f * 1.5 + i
+    w = w + 2.25
+    s.bytesplice(i * 8 + 4, 4, [w].pack("V"))
+    i += 1
+  end
+  [f, w, s.bytes]
+end
+r << looped("\0".b * 64, 8)
 r

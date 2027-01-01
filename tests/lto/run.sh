@@ -193,6 +193,29 @@ C
            "$nfcc" -O2 -c big.c -o big-fail.o 2>&1) && grep -q "one piece (part" <<<"$out" && cmp big-fail.o big-whole.o; then
     ok "C: a unit whose parts do not compile is compiled whole"
   else bad "C: a unit whose parts do not compile" "$out"; fi
+  # a part's exception tables use the other parts' functions that let no exception out (the nothrow exchange; a part with
+  # no table does not wait for the answer): user's only call is of quiet, which another part defines, so its table has no
+  # call site, as in the unit compiled whole
+  cat > eh-part.cpp <<'C'
+#include <cstdio>
+struct Guard { int *p; ~Guard() { ++*p; } };
+int may_throw(int x);
+int quiet(int x);
+int deeper(int x);
+__attribute__((noinline)) int user(int x, int *n) { Guard g{n}; return quiet(x) + 1; }
+__attribute__((noinline)) int thrower(int x, int *n) { Guard g{n}; return may_throw(x) + 1; }
+__attribute__((noinline)) int may_throw(int x) { if (x > 100) throw x; return x + 1; }
+__attribute__((noinline)) int deeper(int x) { return x ^ 5; }
+__attribute__((noinline)) int quiet(int x) { return deeper(x) * 3 + 1; }
+int main() { int n = 0; int r = user(2, &n) + thrower(3, &n); try { thrower(200, &n); } catch (int e) { r += e; } std::printf("%d %d\n", r, n); return 0; }
+C
+  table() { readelf -SW "$1" | awk '/gcc_except_table/ && !/rela/ { sub(/.*PROGBITS */, ""); n += strtonum("0x" $3) } END { print n + 0 }'; }
+  if out=$(NFCXX_PARTS_MIN_IR=1 NFCXX_LTO_PART_MIN=1 NFCXX_LTO_PARTITIONS=6 NFCXX_LTO_JOBS=2 NFCXX_LTO_VERBOSE=1 "$nfcxx" -O2 -c eh-part.cpp -o eh-part.o 2>&1) &&
+     ! grep -q "one piece" <<<"$out" && "$nfcxx" eh-part.o -o eh-part 2>/dev/null && [ "$(./eh-part)" = "228 3" ] &&
+     NFCXX_LTO_PARTITIONS=0 "$nfcxx" -O2 -c eh-part.cpp -o eh-whole.o 2>/dev/null && ! cmp -s eh-part.o eh-whole.o &&
+     [ "$(table eh-part.o)" != 0 ] && [ "$(table eh-part.o)" = "$(table eh-whole.o)" ]; then
+    ok "C++: a unit compiled in parts: the exception tables of the unit compiled whole"
+  else bad "C++: a unit compiled in parts: exception tables ($(table eh-part.o) bytes, whole $(table eh-whole.o))" "$out"; fi
   # an object that ld -r joined from two units, and a thin archive (its member is a file of its own)
   if ld -r c1.o c2.o -o c12.o && out=$(NFCXX_LTO_VERBOSE=1 "$nfcc" -flto c12.o c3.o -o c-r 2>&1) && [ "$(./c-r)" = "c1 8 101 7" ] &&
      grep -q 'c12.o\[2\]: merged' <<<"$out" && [ "$(calls c-r main twice)" = 0 ]; then ok "C: an object joined by ld -r has its two units merged"
@@ -259,7 +282,7 @@ C
   # a link that fails by itself is not compiled for: a missing file, an undefined name
   for l in "c1.o c2.o c3.o nothere.o" "c1.o c3.o"; do
     if out=$(NFCXX_LTO_VERBOSE=1 "$nfcc" -flto $l -o c-no 2>&1); then bad "C: a link that must fail ($l)" "$out"
-    elif grep -q 'the link fails without -flto too' <<<"$out" && grep -q 'nothere.o\|undefined reference to .twice' <<<"$out"; then ok "C: a link that fails by itself is reported at once ($l)"
+    elif grep -q 'the link fails without -flto too' <<<"$out" && grep -q 'nothere.o\|undefined reference to .twice\|undefined symbol twice' <<<"$out"; then ok "C: a link that fails by itself is reported at once ($l)"
     else bad "C: a failing link ($l)" "$out"; fi
   done
   # slim objects (-fno-fat-lto-objects): the IR and the unit's symbols, no code; the link compiles them, merged or alone

@@ -5,7 +5,8 @@
 # Exit status is the checker's: 0 accepted, 1 a borrow or initialization error, 2 malformed IR,
 # 3 refused (outside the supported subset). 4 means mrustc or the translator failed.
 #   MRUSTC=<bin>, MRUSTC_STD=<dir>  as for scripts/mrustc-monomir.sh
-#   MRUSTC_BORROWCK_KEEP=<dir>      keep the dump (prog.mir) and the checker input (prog.ir) there
+#   MRUSTC_BORROWCK_KEEP=<dir>      keep the dump (prog.mir), the checker input (prog.ir) and the functions it only
+#                                   approximates (prog.abstracted) there
 # Ported from scripts/mrustc-borrowck.sh; the output and the exit status are the same.
 
 require "fileutils"
@@ -86,6 +87,7 @@ def check(src, extra, mrustc, std, tmp, root)
 
   ok = system("ruby", File.join(root, "scripts/monomir-to-pathb.rb"), "--borrow",
               "--hir", File.join(tmp, "prog_2_hir.rs"), "--ast", File.join(tmp, "prog_1_ast.rs"),
+              "--abstracted", File.join(tmp, "prog.abstracted"),
               File.join(tmp, "prog.mir"), File.join(tmp, "prog.ir"))
   return 1 if $?.exitstatus == 5 # Rust error diagnosed while lowering MIR
   fail_with("mrustc-borrowck: monomir-to-pathb failed", 4) unless ok

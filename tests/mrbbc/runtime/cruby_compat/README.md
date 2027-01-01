@@ -13,9 +13,10 @@ host). The word encodes values the way CRuby's does:
 - `false`, `nil` and `true` are the words `0x00`, `0x04` and `0x14`.
 - A zero-filled `VALUE` is `false`, as under CRuby.
 - `RTEST`, `NIL_P`, `FIXNUM_P`, `INT2FIX` and `FIX2LONG` are the usual bit tests.
-- A symbol is `(index << 2) | 2`.
+- A symbol is `(index << 3) | 2`.
 - Any other word is the address of a runtime object.
-- Floats are objects: there are no flonums.
+- Most Floats are the word itself (bits `110`, not CRuby's flonum encoding; `FLONUM_P` is true for them); the rest are objects.
+  With `-DMRBBC_FLONUM=0` every Float is an object and a symbol is `(index << 2) | 2`.
 
 An `ID` is the symbol's index plus 129, so 0 is no ID and no name's ID is below 129. A one-character punctuation name's ID
 is its char code, as under CRuby: `rb_funcall(x, '-', ...)` and `rb_intern("-")` are the same ID (45).
@@ -77,7 +78,8 @@ the program (`test/NAME/app.rb`) under CRuby and lowered, and the two outputs mu
 A test directory may also hold (see `test/run.sh`): `inline`, the gem's own Ruby files (relative to the gem's root) that go before
 `app.rb` in the lowered program and are on CRuby's load path (`date_rb`, `bigdecimal_rb`, `digest`: `require 'date'` runs date.rb, whose
 `require 'date_core'` loads the extension); `natives`, more method names the lowering takes as dynamic sends; `features`, `FEATURE INIT`
-lines for the extension's other `require` features (`CX_FEATURE_MAP`: `digest/md5` is `Init_md5`); and `system`, which runs the CRuby
+lines for the extension's other `require` features (`CX_FEATURE_MAP`: `digest/md5` is `Init_md5`); `allow_core_redef`, which lowers
+the program with `--allow-core-redef` (`date`: its `app.rb` has a Rational stand-in); and `system`, which runs the CRuby
 side on the system's copy of the extension. `scripts/mrbbc-cx-ext.rb --build` links the same extensions into a closed program.
 
 An extension's source is compiled with `-Werror=implicit-function-declaration`: a function or macro the layer lacks is

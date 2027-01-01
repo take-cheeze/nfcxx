@@ -1,0 +1,625 @@
+theorem Nfcxx.IR.CxxInt.iconv_converts {n : Nat} (hn : 0 < n) (s : Bool) (x : Int) :
+  Nfcxx.IR.CxxInt.Converts n s x (Nfcxx.IR.Sem.wrapTo n s x)
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: e3e04f4ab243b53b
+
+theorem Nfcxx.IR.CxxInt.converts_unique {n : Nat} (hn : 0 < n) {s : Bool} {x r : Int} (h : Nfcxx.IR.CxxInt.Converts n s x r) :
+  r = Nfcxx.IR.Sem.wrapTo n s x
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: 276fee052b36e233
+
+theorem Nfcxx.IR.CxxInt.checked_agrees {t : Nfcxx.IR.Ty} {n : Nat} (ht : Nfcxx.IR.Sem.infoOf t = Option.some (n, Bool.true))
+  (a b : Int) :
+  Nfcxx.IR.CxxInt.Agrees (Nfcxx.IR.Sem.evalBin Nfcxx.IR.BinOp.cadd t a b) (Nfcxx.IR.CxxInt.stdSigned n (a + b)) ∧
+    Nfcxx.IR.CxxInt.Agrees (Nfcxx.IR.Sem.evalBin Nfcxx.IR.BinOp.csub t a b) (Nfcxx.IR.CxxInt.stdSigned n (a - b)) ∧
+      Nfcxx.IR.CxxInt.Agrees (Nfcxx.IR.Sem.evalBin Nfcxx.IR.BinOp.cmul t a b) (Nfcxx.IR.CxxInt.stdSigned n (a * b))
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: cc2903518cba841e
+
+theorem Nfcxx.IR.CxxInt.cneg_agrees {t : Nfcxx.IR.Ty} {n : Nat} (ht : Nfcxx.IR.Sem.infoOf t = Option.some (n, Bool.true))
+  (hn : 0 < n) {a : Int} (ha : Nfcxx.IR.CxxInt.Rep n Bool.true a) :
+  Nfcxx.IR.CxxInt.Agrees (Nfcxx.IR.Sem.evalUn Nfcxx.IR.UnOp.cneg t a) (Nfcxx.IR.CxxInt.stdSigned n (-a))
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: 68e791377717dd21
+
+theorem Nfcxx.IR.CxxInt.wrapping_unsigned {t : Nfcxx.IR.Ty} {n : Nat}
+  (ht : Nfcxx.IR.Sem.infoOf t = Option.some (n, Bool.false)) (a b : Int) :
+  Nfcxx.IR.Sem.evalBin Nfcxx.IR.BinOp.wadd t a b = Except.ok ((a + b) % 2 ^ n) ∧
+    Nfcxx.IR.Sem.evalBin Nfcxx.IR.BinOp.wsub t a b = Except.ok ((a - b) % 2 ^ n) ∧
+      Nfcxx.IR.Sem.evalBin Nfcxx.IR.BinOp.wmul t a b = Except.ok (a * b % 2 ^ n)
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: b4067dc3486fd423
+
+theorem Nfcxx.IR.CxxInt.wneg_unsigned {t : Nfcxx.IR.Ty} {n : Nat} (ht : Nfcxx.IR.Sem.infoOf t = Option.some (n, Bool.false))
+  (a : Int) : Nfcxx.IR.Sem.evalUn Nfcxx.IR.UnOp.wneg t a = Except.ok ((2 ^ n - a) % 2 ^ n)
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: a3667b265f9ec5e5
+
+theorem Nfcxx.IR.CxxInt.wrapping_refines {t : Nfcxx.IR.Ty} {n : Nat} {s : Bool}
+  (ht : Nfcxx.IR.Sem.infoOf t = Option.some (n, s)) (hn : 0 < n) (a b : Int) :
+  (Nfcxx.IR.CxxInt.Rep n s (a + b) → Nfcxx.IR.Sem.evalBin Nfcxx.IR.BinOp.wadd t a b = Except.ok (a + b)) ∧
+    (Nfcxx.IR.CxxInt.Rep n s (a - b) → Nfcxx.IR.Sem.evalBin Nfcxx.IR.BinOp.wsub t a b = Except.ok (a - b)) ∧
+      (Nfcxx.IR.CxxInt.Rep n s (a * b) → Nfcxx.IR.Sem.evalBin Nfcxx.IR.BinOp.wmul t a b = Except.ok (a * b))
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: 43e17e3f01b60c0d
+
+theorem Nfcxx.IR.CxxInt.wneg_refines {t : Nfcxx.IR.Ty} {n : Nat} {s : Bool} (ht : Nfcxx.IR.Sem.infoOf t = Option.some (n, s))
+  (hn : 0 < n) {a : Int} (h : Nfcxx.IR.CxxInt.Rep n s (-a)) :
+  Nfcxx.IR.Sem.evalUn Nfcxx.IR.UnOp.wneg t a = Except.ok (-a)
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: cfd0350ef97c5eec
+
+theorem Nfcxx.IR.CxxInt.cdiv_agrees {t : Nfcxx.IR.Ty} {n : Nat} {s : Bool} (ht : Nfcxx.IR.Sem.infoOf t = Option.some (n, s))
+  (hn : 0 < n) {a b : Int} (ha : Nfcxx.IR.CxxInt.Rep n s a) (hb : Nfcxx.IR.CxxInt.Rep n s b) :
+  Nfcxx.IR.CxxInt.Agrees (Nfcxx.IR.Sem.evalBin Nfcxx.IR.BinOp.cdiv t a b) (Nfcxx.IR.CxxInt.stdDiv n s a b)
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: 16ddf57b46eafc04
+
+theorem Nfcxx.IR.CxxInt.crem_agrees {t : Nfcxx.IR.Ty} {n : Nat} {s : Bool} (ht : Nfcxx.IR.Sem.infoOf t = Option.some (n, s))
+  (hn : 0 < n) {a b : Int} (ha : Nfcxx.IR.CxxInt.Rep n s a) (hb : Nfcxx.IR.CxxInt.Rep n s b) :
+  Nfcxx.IR.CxxInt.Agrees (Nfcxx.IR.Sem.evalBin Nfcxx.IR.BinOp.crem t a b) (Nfcxx.IR.CxxInt.stdRem n s a b)
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: 83944677251b6e4a
+
+theorem Nfcxx.IR.CxxInt.quot_rep_iff {n : Nat} (hn : 0 < n) {s : Bool} {a b : Int} (ha : Nfcxx.IR.CxxInt.Rep n s a)
+  (hb : Nfcxx.IR.CxxInt.Rep n s b) (hb0 : b ≠ 0) :
+  Nfcxx.IR.CxxInt.Rep n s (a.tdiv b) ↔ ¬(s = Bool.true ∧ a = Nfcxx.IR.Sem.minOf n ∧ b = -1)
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: 7b57a6268ac51dcc
+
+theorem Nfcxx.IR.CxxInt.shift_traps {t : Nfcxx.IR.Ty} {n : Nat} {s : Bool} (ht : Nfcxx.IR.Sem.infoOf t = Option.some (n, s))
+  (a b : Int) (h : ¬Nfcxx.IR.CxxInt.ShiftDefined n b) :
+  Nfcxx.IR.CxxInt.Agrees (Nfcxx.IR.Sem.evalBin Nfcxx.IR.BinOp.cshl t a b) Nfcxx.IR.CxxInt.Std.undefined ∧
+    Nfcxx.IR.CxxInt.Agrees (Nfcxx.IR.Sem.evalBin Nfcxx.IR.BinOp.cshr t a b) Nfcxx.IR.CxxInt.Std.undefined
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: 1ee1b1d517fb56a6
+
+theorem Nfcxx.IR.CxxInt.cshl_spec {t : Nfcxx.IR.Ty} {n : Nat} {s : Bool} (ht : Nfcxx.IR.Sem.infoOf t = Option.some (n, s))
+  (hn : 0 < n) (a b : Int) (h : Nfcxx.IR.CxxInt.ShiftDefined n b) :
+  ∃ r, Nfcxx.IR.Sem.evalBin Nfcxx.IR.BinOp.cshl t a b = Except.ok r ∧ Nfcxx.IR.CxxInt.Converts n s (a * 2 ^ b.toNat) r
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: 53596af44ea733f9
+
+theorem Nfcxx.IR.CxxInt.cshr_spec {t : Nfcxx.IR.Ty} {n : Nat} {s : Bool} (ht : Nfcxx.IR.Sem.infoOf t = Option.some (n, s))
+  (hn : 0 < n) {a : Int} (b : Int) (ha : Nfcxx.IR.CxxInt.Rep n s a) (h : Nfcxx.IR.CxxInt.ShiftDefined n b) :
+  Nfcxx.IR.Sem.evalBin Nfcxx.IR.BinOp.cshr t a b = Except.ok (a.fdiv (2 ^ b.toNat))
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: 58b018a1140a50ba
+
+theorem Nfcxx.IR.CxxInt.bnot_spec {t : Nfcxx.IR.Ty} {n : Nat} {s : Bool} (ht : Nfcxx.IR.Sem.infoOf t = Option.some (n, s))
+  (hn : 0 < n) {a : Int} (ha : Nfcxx.IR.CxxInt.Rep n s a) :
+  ∃ r,
+    Nfcxx.IR.Sem.evalUn Nfcxx.IR.UnOp.bnot t a = Except.ok r ∧
+      Nfcxx.IR.CxxInt.Rep n s r ∧ a + r = if s = Bool.true then -1 else 2 ^ n - 1
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: 8575c5fa420c8a22
+
+theorem Nfcxx.IR.CxxInt.bitwise_spec {t : Nfcxx.IR.Ty} {n : Nat} {s : Bool} (ht : Nfcxx.IR.Sem.infoOf t = Option.some (n, s))
+  (hn : 0 < n) (a b : Int) :
+  (∃ r,
+      Nfcxx.IR.Sem.evalBin Nfcxx.IR.BinOp.band t a b = Except.ok r ∧
+        Nfcxx.IR.CxxInt.Rep n s r ∧
+          ∀ (i : Nat),
+            (Nfcxx.IR.CxxInt.pattern n r).testBit i =
+              ((Nfcxx.IR.CxxInt.pattern n a).testBit i && (Nfcxx.IR.CxxInt.pattern n b).testBit i)) ∧
+    (∃ r,
+        Nfcxx.IR.Sem.evalBin Nfcxx.IR.BinOp.bor t a b = Except.ok r ∧
+          Nfcxx.IR.CxxInt.Rep n s r ∧
+            ∀ (i : Nat),
+              (Nfcxx.IR.CxxInt.pattern n r).testBit i =
+                ((Nfcxx.IR.CxxInt.pattern n a).testBit i || (Nfcxx.IR.CxxInt.pattern n b).testBit i)) ∧
+      ∃ r,
+        Nfcxx.IR.Sem.evalBin Nfcxx.IR.BinOp.bxor t a b = Except.ok r ∧
+          Nfcxx.IR.CxxInt.Rep n s r ∧
+            ∀ (i : Nat),
+              (Nfcxx.IR.CxxInt.pattern n r).testBit i =
+                ((Nfcxx.IR.CxxInt.pattern n a).testBit i ^^ (Nfcxx.IR.CxxInt.pattern n b).testBit i)
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: d064b941e57d047a
+
+theorem Nfcxx.IR.CxxInt.cmp_spec (a b : Int) :
+  Nfcxx.IR.Sem.evalCmp Nfcxx.IR.CmpOp.eq a b = Except.ok (if a = b then 1 else 0) ∧
+    Nfcxx.IR.Sem.evalCmp Nfcxx.IR.CmpOp.ne a b = Except.ok (if a ≠ b then 1 else 0) ∧
+      Nfcxx.IR.Sem.evalCmp Nfcxx.IR.CmpOp.lts a b = Except.ok (if a < b then 1 else 0) ∧
+        Nfcxx.IR.Sem.evalCmp Nfcxx.IR.CmpOp.ltu a b = Except.ok (if a < b then 1 else 0) ∧
+          Nfcxx.IR.Sem.evalCmp Nfcxx.IR.CmpOp.les a b = Except.ok (if a ≤ b then 1 else 0) ∧
+            Nfcxx.IR.Sem.evalCmp Nfcxx.IR.CmpOp.leu a b = Except.ok (if a ≤ b then 1 else 0)
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: 52d20679b4d760d3
+
+theorem Nfcxx.IR.CxxInt.evalBin_rep {op : Nfcxx.IR.BinOp} {t : Nfcxx.IR.Ty} {n : Nat} {s : Bool}
+  (ht : Nfcxx.IR.Sem.infoOf t = Option.some (n, s)) {a b r : Int} (h : Nfcxx.IR.Sem.evalBin op t a b = Except.ok r) :
+  Nfcxx.IR.CxxInt.Rep n s r
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: 66cbd6752a6c33d7
+
+theorem Nfcxx.IR.CxxInt.evalUn_rep {op : Nfcxx.IR.UnOp} {t : Nfcxx.IR.Ty} {n : Nat} {s : Bool}
+  (ht : Nfcxx.IR.Sem.infoOf t = Option.some (n, s)) {a r : Int} (ha : Nfcxx.IR.CxxInt.Rep n s a)
+  (h : Nfcxx.IR.Sem.evalUn op t a = Except.ok r) : Nfcxx.IR.CxxInt.Rep n s r
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: 5e6217c7d24640c2
+
+theorem Nfcxx.Poly.valid_sound {V : Type} (S : Nfcxx.Poly.Sem V) (src tgt : List Nfcxx.Poly.Inst)
+  (h : Nfcxx.Poly.valid src tgt = Bool.true) (σ : Nat → V) : Nfcxx.Poly.exec S tgt σ = Nfcxx.Poly.exec S src σ
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: 316376836c0ed218
+
+theorem Nfcxx.JitInt.jit_correct (s : Nfcxx.JitInt.Stmt) (ρ : Nfcxx.JitInt.Env) :
+  Option.map (fun m => m.fst) (Nfcxx.JitInt.exec s.compile (ρ, [])) = s.eval ρ ∧
+    (Nfcxx.JitInt.exec s.compile (ρ, [])).isNone = (s.eval ρ).isNone
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: 46b2607cceee2413
+
+theorem Nfcxx.JitTyped.jit_correct (s : Nfcxx.JitTyped.Stmt) (ρ : Nfcxx.JitTyped.Env) :
+  Except.map (fun m => m.fst) (Nfcxx.JitTyped.exec s.compile (ρ, [])) = s.eval ρ ∧
+    ∀ (e : Nfcxx.JitTyped.Err), Nfcxx.JitTyped.exec s.compile (ρ, []) = Except.error e ↔ s.eval ρ = Except.error e
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: ec6ba520b389224e
+
+theorem Nfcxx.JitTyped.jit_guard_correct (Γ : Nat → Nfcxx.JitTyped.Ty) (s : Nfcxx.JitTyped.Stmt)
+  (hs : Nfcxx.JitTyped.Stmt.typed Γ s = Bool.true) (ρ : Nfcxx.JitTyped.Env) (hρ : Nfcxx.JitTyped.Guard Γ ρ) :
+  Except.map (fun m => m.fst) (Nfcxx.JitTyped.exec s.compile (ρ, [])) = s.eval ρ ∧
+    (∀ (e : Nfcxx.JitTyped.Err), Nfcxx.JitTyped.exec s.compile (ρ, []) = Except.error e ↔ s.eval ρ = Except.error e) ∧
+      ∀ (ρ' : Nfcxx.JitTyped.Env), s.eval ρ = Except.ok ρ' → Nfcxx.JitTyped.Guard Γ ρ'
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: 15d3471583e11ea4
+
+theorem Nfcxx.Spec.guard_sound (op : Nfcxx.Spec.BinOp) (x y : Nfcxx.Spec.Val) (m n : Int)
+  (h : Nfcxx.Spec.guardInt x y = Option.some (m, n)) :
+  Nfcxx.Spec.binGeneric op x y = Except.ok (Nfcxx.Spec.specInt op m n)
+  axioms: propext, Classical.choice
+  statement hash: 9fa8f1d75e915e4d
+
+theorem Nfcxx.Spec.guard_sound_neg (x : Nfcxx.Spec.Val) (m : Int) (h : Nfcxx.Spec.guardNeg x = Option.some m) :
+  Nfcxx.Spec.negGeneric x = Except.ok (Nfcxx.Spec.specNeg m)
+  axioms: propext
+  statement hash: 39a3e5d825671b29
+
+theorem Nfcxx.Spec.spec_eq_generic (p : Nfcxx.Spec.Profile) (ρ : Nfcxx.Spec.Env) (e : Nfcxx.Spec.Expr) :
+  Nfcxx.Spec.specEval p ρ e = Nfcxx.Spec.eval ρ e
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: 69cb70071f92ceb5
+
+theorem Nfcxx.Spec.never_stuck (p : Nfcxx.Spec.Profile) (ρ : Nfcxx.Spec.Env) (e : Nfcxx.Spec.Expr) :
+  (∃ v, Nfcxx.Spec.specEval p ρ e = Except.ok v) ∨ ∃ s, Nfcxx.Spec.specEval p ρ e = Except.error s
+  axioms: propext, Classical.choice
+  statement hash: 278f05fc274a00df
+
+theorem Nfcxx.Spec.stuck_is_generic (p : Nfcxx.Spec.Profile) (ρ : Nfcxx.Spec.Env) (e : Nfcxx.Spec.Expr) (s : Nfcxx.Spec.Stuck)
+  (h : Nfcxx.Spec.specEval p ρ e = Except.error s) : Nfcxx.Spec.eval ρ e = Except.error s
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: 94a5f19f2df54fab
+
+theorem PathBProved.compileProg_correct (ext : PathBProved.Ext) (prim : PathBProved.Prim) {sp : PathBProved.Src.Prog}
+  {ip : PathBProved.IR.Prog} (h : PathBProved.Compiled sp ip) (fuel i : Nat) (args : List (Option PathBProved.Val)) :
+  PathBProved.IR.Prog.run ext prim ip fuel i args = PathBProved.Src.Prog.run ext prim sp fuel i args
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: 12a5385ca0a3e5d6
+
+theorem Nfcxx.Autograd.backward_correct {R : Type} [Nfcxx.Autograd.CRing R] (F : Nfcxx.Autograd.Fns R)
+  (shp : Nat → Nfcxx.Autograd.Shape) (nin : Nat) (ops : List Nfcxx.Autograd.Op) (out : Nat)
+  (hwf : Nfcxx.Autograd.wfProg shp ops nin = Bool.true) (hout : out < nin + ops.length)
+  (env denv : Nat → Nfcxx.Autograd.T R) (seed : Nfcxx.Autograd.T R) :
+  (Nfcxx.Autograd.sum nin fun j =>
+      Nfcxx.Autograd.dot (shp j) (Nfcxx.Autograd.grad F shp nin ops out env seed j) (denv j)) =
+    Nfcxx.Autograd.dot (shp out) seed (Nfcxx.Autograd.runT F ops nin env denv out)
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: 63bcdedac1e27024
+
+theorem Nfcxx.Autograd.backward_correct_sym (B : Nat) (mono : Nat → Nfcxx.Autograd.Mono) (sh : Nat → Nfcxx.Autograd.Shift)
+  (ρ : Nat → Nat) {R : Type} [Nfcxx.Autograd.CRing R] (F : Nfcxx.Autograd.Fns R) (hB : 1 < B)
+  (hρ : Nfcxx.Autograd.ShiftsHold sh ρ) (shp : Nat → Nfcxx.Autograd.Shape) (nin : Nat) (ops : List Nfcxx.Autograd.Op)
+  (out : Nat) (hwf : Nfcxx.Autograd.wfProgS B mono sh shp ops nin = Bool.true) (hout : out < nin + ops.length)
+  (env denv : Nat → Nfcxx.Autograd.T R) (seed : Nfcxx.Autograd.T R) :
+  have val := Nfcxx.Autograd.codeVal B mono ρ;
+  have shp' := fun j => List.map val (shp j);
+  have ops' := List.map (Nfcxx.Autograd.Op.mapDims val) ops;
+  Nfcxx.Autograd.backward shp' nin ops' out =
+      Nfcxx.Autograd.St.mapDims val (Nfcxx.Autograd.backward shp nin ops out) ∧
+    (Nfcxx.Autograd.sum nin fun j =>
+        Nfcxx.Autograd.dot (shp' j) (Nfcxx.Autograd.grad F shp' nin ops' out env seed j) (denv j)) =
+      Nfcxx.Autograd.dot (shp' out) seed (Nfcxx.Autograd.runT F ops' nin env denv out)
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: 44e45fc07c5d906e
+
+theorem Nfcxx.Autograd.bwd_eq_bwdTR : Nfcxx.Autograd.bwd = Nfcxx.Autograd.bwdTR
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: e5fe3266ff7509bd
+
+theorem Nfcxx.Vision.lower_correct (rt : Bool) {ops : List Nfcxx.Vision.Op} {x : Nfcxx.Vision.Img} {h w : Nat}
+  {ns : List Nfcxx.Vision.Node} :
+  x.Is h w →
+    Nfcxx.Vision.lower h w ops = Option.some ns →
+      ∃ env, Nfcxx.Vision.run rt ns [x.ten] = (Nfcxx.Vision.evalOps ops x).ten :: env
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: 712d73b76bf9702b
+
+theorem Nfcxx.Vision.fuse_correct {ops : List Nfcxx.Vision.Op} {x : Nfcxx.Vision.Img} {h w : Nat} (hx : x.Is h w) :
+  Nfcxx.Vision.evalOps (Nfcxx.Vision.fuse h w ops) x = Nfcxx.Vision.evalOps ops x
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: e27e5851061f6791
+
+theorem Nfcxx.Vision.compile_correct (rt : Bool) {ops : List Nfcxx.Vision.Op} {x : Nfcxx.Vision.Img} {h w : Nat}
+  {ns : List Nfcxx.Vision.Node} (hx : x.Is h w) (e : Nfcxx.Vision.compile h w ops = Option.some ns) :
+  ∃ env, Nfcxx.Vision.run rt ns [x.ten] = (Nfcxx.Vision.evalOps ops x).ten :: env
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: f5c1d16fea5ddefc
+
+theorem Nfcxx.Vision.calls_correct (rt : Bool) {ops : List Nfcxx.Vision.Op} {x : Nfcxx.Vision.Img} {h w : Nat}
+  {Y : Nfcxx.Vision.Ten} :
+  x.Is h w → Nfcxx.Vision.calls rt h w ops x.ten = Option.some Y → Y = (Nfcxx.Vision.evalOps ops x).ten
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: abc24bbaa6f1fd21
+
+theorem Nfcxx.Arith.add_correct (ρ : Nat → Int) (p q : Nfcxx.Arith.Poly) :
+  Nfcxx.Arith.evalP ρ (Nfcxx.Arith.add p q) = Nfcxx.Arith.evalP ρ p + Nfcxx.Arith.evalP ρ q
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: b30c31e25e03e526
+
+theorem Nfcxx.Arith.sub_correct (ρ : Nat → Int) (p q : Nfcxx.Arith.Poly) :
+  Nfcxx.Arith.evalP ρ (Nfcxx.Arith.sub p q) = Nfcxx.Arith.evalP ρ p - Nfcxx.Arith.evalP ρ q
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: 5c5d7e310fec83f8
+
+theorem Nfcxx.Arith.mul_correct (ρ : Nat → Int) (p q : Nfcxx.Arith.Poly) :
+  Nfcxx.Arith.evalP ρ (Nfcxx.Arith.mul p q) = Nfcxx.Arith.evalP ρ p * Nfcxx.Arith.evalP ρ q
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: 73069d4cce62fceb
+
+theorem Nfcxx.Arith.divide_correct (ρ : Nat → Int) (p q r : Nfcxx.Arith.Poly) (h : Nfcxx.Arith.divide p q = Option.some r) :
+  Nfcxx.Arith.evalP ρ r * Nfcxx.Arith.evalP ρ q = Nfcxx.Arith.evalP ρ p
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: 22cb92fd8322233d
+
+theorem Nfcxx.Arith.equal_correct (ρ : Nat → Int) (p q : Nfcxx.Arith.Poly) :
+  (Nfcxx.Arith.equal p q = Option.some Bool.true → Nfcxx.Arith.evalP ρ p = Nfcxx.Arith.evalP ρ q) ∧
+    (Nfcxx.Arith.equal p q = Option.some Bool.false → Nfcxx.Arith.evalP ρ p ≠ Nfcxx.Arith.evalP ρ q)
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: e76ee4e1997c8b78
+
+theorem Nfcxx.Arith.nonneg_correct {ρ : Nat → Int} (hρ : ∀ (i : Nat), 1 ≤ ρ i) (p : Nfcxx.Arith.Poly)
+  (h : Nfcxx.Arith.nonneg p = Bool.true) : 0 ≤ Nfcxx.Arith.evalP ρ p
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: 4b74a14426724e0b
+
+theorem Nfcxx.Arith.compare_correct {ρ : Nat → Int} (hρ : ∀ (i : Nat), 1 ≤ ρ i) (p q : Nfcxx.Arith.Poly) :
+  match Nfcxx.Arith.compare p q with
+  | Nfcxx.Arith.Cmp.le => Nfcxx.Arith.evalP ρ p ≤ Nfcxx.Arith.evalP ρ q
+  | Nfcxx.Arith.Cmp.eq => Nfcxx.Arith.evalP ρ p = Nfcxx.Arith.evalP ρ q
+  | Nfcxx.Arith.Cmp.ge => Nfcxx.Arith.evalP ρ q ≤ Nfcxx.Arith.evalP ρ p
+  | Nfcxx.Arith.Cmp.unknown => True
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: 8821c9a8caf131a2
+
+theorem Nfcxx.Arith.machine_eq (b : Int) (ws ds : List Int) :
+  Nfcxx.Arith.machine b ws ds = b + Nfcxx.Arith.dot ws ds ↔
+    Nfcxx.Arith.int32Min ≤ b + Nfcxx.Arith.dot ws ds ∧ b + Nfcxx.Arith.dot ws ds ≤ Nfcxx.Arith.int32Max
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: f5a0e7d3781143b6
+
+theorem Nfcxx.Arith.range_sound (lo hi b : Int) (ws ds : List Int) :
+  Nfcxx.Arith.InBox lo hi ws ds →
+    (Nfcxx.Arith.accRange (Nfcxx.Arith.posSum ws) (Nfcxx.Arith.negSum ws) lo hi b).fst ≤ b + Nfcxx.Arith.dot ws ds ∧
+      b + Nfcxx.Arith.dot ws ds ≤ (Nfcxx.Arith.accRange (Nfcxx.Arith.posSum ws) (Nfcxx.Arith.negSum ws) lo hi b).snd
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: c3a34049202e8e33
+
+theorem Nfcxx.Arith.range_attained {lo hi : Int} (h : lo ≤ hi) (b : Int) (ws : List Int) :
+  (∃ ds,
+      Nfcxx.Arith.InBox lo hi ws ds ∧
+        b + Nfcxx.Arith.dot ws ds =
+          (Nfcxx.Arith.accRange (Nfcxx.Arith.posSum ws) (Nfcxx.Arith.negSum ws) lo hi b).fst) ∧
+    ∃ ds,
+      Nfcxx.Arith.InBox lo hi ws ds ∧
+        b + Nfcxx.Arith.dot ws ds = (Nfcxx.Arith.accRange (Nfcxx.Arith.posSum ws) (Nfcxx.Arith.negSum ws) lo hi b).snd
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: bb2070ab375c04c5
+
+theorem Nfcxx.Arith.noWrap_iff {lo hi : Int} (h : lo ≤ hi) (b : Int) (ws : List Int) :
+  Nfcxx.Arith.noWrap (Nfcxx.Arith.posSum ws) (Nfcxx.Arith.negSum ws) lo hi b = Bool.true ↔
+    ∀ (ds : List Int), Nfcxx.Arith.InBox lo hi ws ds → Nfcxx.Arith.machine b ws ds = b + Nfcxx.Arith.dot ws ds
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: 5f3cb8ffa5291938
+
+theorem Nfcxx.Arith.padded_sound (lo hi b : Int) (ws ds : List Int) (h : Nfcxx.Arith.InBoxOrPad lo hi ws ds) :
+  (Nfcxx.Arith.paddedRange (Nfcxx.Arith.posSum ws) (Nfcxx.Arith.negSum ws) lo hi b).fst ≤ b + Nfcxx.Arith.dot ws ds ∧
+    b + Nfcxx.Arith.dot ws ds ≤ (Nfcxx.Arith.paddedRange (Nfcxx.Arith.posSum ws) (Nfcxx.Arith.negSum ws) lo hi b).snd
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: 4cb82bf8a4f82168
+
+theorem Nfcxx.Arith.padded_min_attained {lo hi : Int} (h : lo ≤ hi) (b : Int) (ws : List Int)
+  (ha : Nfcxx.Arith.minAttained (Nfcxx.Arith.posSum ws) (Nfcxx.Arith.negSum ws) lo hi = Bool.true) :
+  ∃ ds,
+    Nfcxx.Arith.InBox lo hi ws ds ∧
+      b + Nfcxx.Arith.dot ws ds =
+        (Nfcxx.Arith.paddedRange (Nfcxx.Arith.posSum ws) (Nfcxx.Arith.negSum ws) lo hi b).fst
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: 7a774007657c6728
+
+theorem Nfcxx.Arith.padded_max_attained {lo hi : Int} (h : lo ≤ hi) (b : Int) (ws : List Int)
+  (ha : Nfcxx.Arith.maxAttained (Nfcxx.Arith.posSum ws) (Nfcxx.Arith.negSum ws) lo hi = Bool.true) :
+  ∃ ds,
+    Nfcxx.Arith.InBox lo hi ws ds ∧
+      b + Nfcxx.Arith.dot ws ds =
+        (Nfcxx.Arith.paddedRange (Nfcxx.Arith.posSum ws) (Nfcxx.Arith.negSum ws) lo hi b).snd
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: c2ad474b3b5235f9
+
+theorem Nfcxx.Arith.dynamic_sound (top zl zh z b : Int) (ws ds : List Int) (hz : zl ≤ z ∧ z ≤ zh)
+  (h : Nfcxx.Arith.InBox (0 - z) (top - z) ws ds) :
+  (Nfcxx.Arith.dynamicRange (Nfcxx.Arith.posSum ws) (Nfcxx.Arith.negSum ws) top zl zh b).fst.fst ≤
+      b + Nfcxx.Arith.dot ws ds ∧
+    b + Nfcxx.Arith.dot ws ds ≤
+      (Nfcxx.Arith.dynamicRange (Nfcxx.Arith.posSum ws) (Nfcxx.Arith.negSum ws) top zl zh b).snd.fst
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: ae920ccd495957b6
+
+theorem Nfcxx.Arith.dynamic_attained {top zl zh : Int} (ht : 0 ≤ top) (b : Int) (ws : List Int) :
+  have r := Nfcxx.Arith.dynamicRange (Nfcxx.Arith.posSum ws) (Nfcxx.Arith.negSum ws) top zl zh b;
+  (∃ ds, Nfcxx.Arith.InBox (0 - r.fst.snd) (top - r.fst.snd) ws ds ∧ b + Nfcxx.Arith.dot ws ds = r.fst.fst) ∧
+    ∃ ds, Nfcxx.Arith.InBox (0 - r.snd.snd) (top - r.snd.snd) ws ds ∧ b + Nfcxx.Arith.dot ws ds = r.snd.fst
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: 3960b899bc03c059
+
+theorem Nfcxx.Arith.maxDepth_safe {W D : Int} (hW : 0 < W) (hD : 0 < D) (ws ds : List Int) (hl : ds.length = ws.length)
+  (hw : Nfcxx.Arith.Bounded W ws) (hd : Nfcxx.Arith.Bounded D ds) (hk : ↑ws.length ≤ Nfcxx.Arith.maxDepth W D) :
+  Nfcxx.Arith.machine 0 ws ds = Nfcxx.Arith.dot ws ds
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: 2b79e57d04696145
+
+theorem Nfcxx.Arith.maxDepth_tight {W D : Int} (hW : 0 < W) (hD : 0 < D) (k : Nat) (hk : Nfcxx.Arith.maxDepth W D < ↑k) :
+  Nfcxx.Arith.machine 0 (List.replicate k W) (List.replicate k D) ≠
+    Nfcxx.Arith.dot (List.replicate k W) (List.replicate k D)
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: 7d13fa269499433a
+
+theorem Nfcxx.Arith.maxDepth_u8s8 : Nfcxx.Arith.maxDepth 127 255 = 66311
+  axioms: none
+  statement hash: a6934cbb36a9a4ab
+
+theorem Nfcxx.Arith.trips_correct {L : Nfcxx.Arith.Loop} {n : Int} (h : Nfcxx.Arith.trips L = Option.some n)
+  (u : Nat → Nat → Int) : 0 ≤ n ∧ Nfcxx.Arith.Runs L u n.toNat
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: f05c168915cc8191
+
+theorem Nfcxx.Arith.runs_unique {L : Nfcxx.Arith.Loop} {u : Nat → Nat → Int} {m n : Nat} (hm : Nfcxx.Arith.Runs L u m)
+  (hn : Nfcxx.Arith.Runs L u n) : m = n
+  axioms: propext, Classical.choice
+  statement hash: 48f9ecec016c7730
+
+theorem Nfcxx.Arith.plan_covers (ts : List Nfcxx.Arith.Tensor) : (Nfcxx.Arith.planned (Nfcxx.Arith.plan ts)).Perm ts
+  axioms: propext, Quot.sound
+  statement hash: 53dd4f72cf7fa138
+
+theorem Nfcxx.Arith.plan_member {ts : List Nfcxx.Arith.Tensor} {b : Nfcxx.Arith.Block} (hb : b ∈ Nfcxx.Arith.plan ts)
+  {t : Nfcxx.Arith.Tensor} (ht : t ∈ b.group.members) :
+  t.size = b.group.size ∧ b.group.first ≤ t.first ∧ t.last ≤ b.group.last
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: 6e6252148ce78878
+
+theorem Nfcxx.Arith.plan_handover {ts : List Nfcxx.Arith.Tensor} {b : Nfcxx.Arith.Block} (hb : b ∈ Nfcxx.Arith.plan ts) :
+  List.Pairwise Nfcxx.Arith.Follows b.group.members
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: 783ed572ac3575c5
+
+theorem Nfcxx.Arith.plan_apart (ts : List Nfcxx.Arith.Tensor) :
+  List.Pairwise
+    (fun b c =>
+      ∀ (x : Nfcxx.Arith.Tensor),
+        x ∈ b.group.members →
+          ∀ (y : Nfcxx.Arith.Tensor),
+            y ∈ c.group.members →
+              x.first ≤ y.last → y.first ≤ x.last → b.off + x.size ≤ c.off ∨ c.off + y.size ≤ b.off)
+    (Nfcxx.Arith.plan ts)
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: 36ff9ec0bf5a4c00
+
+theorem Nfcxx.Arith.arena_bounds {ts : List Nfcxx.Arith.Tensor} {b : Nfcxx.Arith.Block} (hb : b ∈ Nfcxx.Arith.plan ts) :
+  0 ≤ b.off ∧ b.off + b.group.size ≤ Nfcxx.Arith.arena (Nfcxx.Arith.plan ts) 0
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: c402f98a06eaca6a
+
+theorem Nfcxx.Arith.View.fold_correct (ρ : Nat → Int) {most : Int} {inp out : List Nfcxx.Arith.Poly}
+  {ops : List (Nfcxx.Arith.View.Op Nfcxx.Arith.Poly)} {r : Nfcxx.Arith.View.Outcome} {T : Nfcxx.Arith.View.Tens}
+  (hin : Nfcxx.Arith.View.Pos (Nfcxx.Arith.View.evs ρ inp))
+  (h : Nfcxx.Arith.View.fold most inp ops = Option.some (out, r))
+  (hr :
+    Nfcxx.Arith.View.runAll (List.map (Nfcxx.Arith.View.Op.at ρ) ops)
+        (Nfcxx.Arith.View.start (Nfcxx.Arith.View.evs ρ inp)) =
+      Option.some T) :
+  T.shape = Nfcxx.Arith.View.evs ρ out ∧
+    Nfcxx.Arith.View.Equals (Nfcxx.Arith.View.evs ρ inp) (Nfcxx.Arith.View.evs ρ out) T r
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: 3145dad92e7a364a
+
+theorem Nfcxx.Arith.Requant.rnd_spec (n : Int) {d : Int} (hd : 0 < d) :
+  Nfcxx.Arith.Requant.IsRnd n d (Nfcxx.Arith.Requant.rnd n d)
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: 9b450ec236f1d606
+
+theorem Nfcxx.Arith.Requant.rnd_unique {n d q : Int} (hd : 0 < d) (h : Nfcxx.Arith.Requant.IsRnd n d q) :
+  q = Nfcxx.Arith.Requant.rnd n d
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: be75da14b32a35cd
+
+theorem Nfcxx.Arith.Requant.fl_float (x : Int) : Nfcxx.Arith.Requant.IsFloat (Nfcxx.Arith.Requant.fl x)
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: d2a0458ff3504c6f
+
+theorem Nfcxx.Arith.Requant.fl_nearest (x : Int) {y : Int} (hy : Nfcxx.Arith.Requant.IsFloat y) :
+  Nfcxx.Arith.Requant.dist (Nfcxx.Arith.Requant.fl x) x ≤ Nfcxx.Arith.Requant.dist y x
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: d6e40b07ed58f00a
+
+theorem Nfcxx.Arith.Requant.fl_even (x : Int)
+  (h :
+    2 * x = 2 * Nfcxx.Arith.Requant.fl x - Nfcxx.Arith.Requant.unit x ∨
+      2 * x = 2 * Nfcxx.Arith.Requant.fl x + Nfcxx.Arith.Requant.unit x) :
+  ∃ m, m % 2 = 0 ∧ Nfcxx.Arith.Requant.fl x = m * Nfcxx.Arith.Requant.unit x
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: 489da0bc03112943
+
+theorem Nfcxx.Arith.Requant.fl_error (x : Int) :
+  16777216 * Nfcxx.Arith.Requant.dist (Nfcxx.Arith.Requant.fl x) x ≤ Nfcxx.Arith.Requant.dist 0 x
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: dfab35958165324d
+
+theorem Nfcxx.Arith.Requant.product_error {top : Nat} {acc : Int} (h : acc.natAbs ≤ top) (s : Int) :
+  Nfcxx.Arith.Requant.Within (Nfcxx.Arith.Requant.productError top).fst (Nfcxx.Arith.Requant.productError top).snd
+    (Nfcxx.Arith.Requant.fl (Nfcxx.Arith.Requant.fl acc * Nfcxx.Arith.Requant.fl s)) (acc * s)
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: ac0dc470087edf9f
+
+theorem Nfcxx.Arith.Requant.differ_iff {c : Nfcxx.Arith.Requant.Scale} (hc : c.Ok) {lo hi : Int} (h : lo ≤ hi) {x : Int}
+  (h1 : lo ≤ x) (h2 : x ≤ hi) :
+  Nfcxx.Arith.Requant.InGaps x (Nfcxx.Arith.Requant.compare c lo hi).fst ↔
+    Nfcxx.Arith.Requant.runtime c x ≠ Nfcxx.Arith.Requant.ideal c x
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: 7e553e70157d9e3f
+
+theorem Nfcxx.Arith.Requant.within_one_iff {c : Nfcxx.Arith.Requant.Scale} (hc : c.Ok) {lo hi : Int} (h : lo ≤ hi) :
+  (Nfcxx.Arith.Requant.compare c lo hi).snd = Bool.true ↔
+    ∀ (x : Int),
+      lo ≤ x →
+        x ≤ hi →
+          Nfcxx.Arith.Requant.runtime c x ≤ Nfcxx.Arith.Requant.ideal c x + 1 ∧
+            Nfcxx.Arith.Requant.ideal c x ≤ Nfcxx.Arith.Requant.runtime c x + 1
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: fd5b970b3172afae
+
+theorem Nfcxx.Arith.Graph.same_value {V : Type} (table : Array (Nat × List Nat)) (a b : List (Nfcxx.Arith.Graph.Step × Nat))
+  (h : Nfcxx.Arith.Graph.checkBoth table a b = Bool.true) (f : Nat → List V → V) :
+  ∃ vs ws,
+    Nfcxx.Arith.Graph.run f (List.map Prod.fst a) [] = Option.some vs ∧
+      Nfcxx.Arith.Graph.run f (List.map Prod.fst b) [] = Option.some ws ∧
+        ∀ (i j t : Nat),
+          (List.map Prod.snd a)[i]? = Option.some t →
+            (List.map Prod.snd b)[j]? = Option.some t → ∃ x, vs[i]? = Option.some x ∧ ws[j]? = Option.some x
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: 18c0c23df31840f4
+
+theorem Nfcxx.Arith.Affine.near_correct {R : Type} [Nfcxx.Arith.Affine.Reals R] (tol : Nfcxx.Arith.Affine.Dyad)
+  (box : Option (Nfcxx.Arith.Affine.Dyad × Nfcxx.Arith.Affine.Dyad)) (p : Nfcxx.Arith.Affine.Pair)
+  (h : Nfcxx.Arith.Affine.near tol box p = Bool.true) (xs : List R) (hn : xs.length = p.weights.length)
+  (hb :
+    ∀ (lo hi : Nfcxx.Arith.Affine.Dyad),
+      box = Option.some (lo, hi) →
+        ∀ (x : R), x ∈ xs → Nfcxx.Arith.Affine.val lo ≤ x ∧ x ≤ Nfcxx.Arith.Affine.val hi) :
+  -Nfcxx.Arith.Affine.val tol ≤ Nfcxx.Arith.Affine.output p xs + -Nfcxx.Arith.Affine.output' p xs ∧
+    Nfcxx.Arith.Affine.output p xs + -Nfcxx.Arith.Affine.output' p xs ≤ Nfcxx.Arith.Affine.val tol
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: c72aa778f397415a
+
+theorem Nfcxx.Arith.Affine.layer_holds {R : Type} [Nfcxx.Arith.Affine.Reals R] {F G : Nfcxx.Arith.Affine.Fact}
+  {ps : List Nfcxx.Arith.Affine.Pair} (h : Nfcxx.Arith.Affine.layer F ps = Option.some G)
+  (p : Nfcxx.Arith.Affine.Pair) (hp : p ∈ ps) (zs : List (R × R)) (hn : zs.length = p.weights.length)
+  (hz : ∀ (z : R × R), z ∈ zs → Nfcxx.Arith.Affine.Holds F z) :
+  Nfcxx.Arith.Affine.Holds G
+    (Nfcxx.Arith.Affine.output p (List.map Prod.fst zs), Nfcxx.Arith.Affine.output' p (List.map Prod.snd zs))
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: 13c12d1726049c40
+
+theorem Nfcxx.Arith.Affine.floorAt_holds {R : Type} [Nfcxx.Arith.Affine.Reals R] {c : Nfcxx.Arith.Affine.Dyad}
+  {F G : Nfcxx.Arith.Affine.Fact} (h : Nfcxx.Arith.Affine.floorAt c F = Option.some G) {z y : R × R}
+  (hz : Nfcxx.Arith.Affine.Holds F z) (h1 : Nfcxx.Arith.Affine.IsMax z.fst (Nfcxx.Arith.Affine.val c) y.fst)
+  (h2 : Nfcxx.Arith.Affine.IsMax z.snd (Nfcxx.Arith.Affine.val c) y.snd) : Nfcxx.Arith.Affine.Holds G y
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: b620b22307cdfd6e
+
+theorem Nfcxx.Arith.Affine.ceilAt_holds {R : Type} [Nfcxx.Arith.Affine.Reals R] {c : Nfcxx.Arith.Affine.Dyad}
+  {F G : Nfcxx.Arith.Affine.Fact} (h : Nfcxx.Arith.Affine.ceilAt c F = Option.some G) {z y : R × R}
+  (hz : Nfcxx.Arith.Affine.Holds F z) (h1 : Nfcxx.Arith.Affine.IsMin z.fst (Nfcxx.Arith.Affine.val c) y.fst)
+  (h2 : Nfcxx.Arith.Affine.IsMin z.snd (Nfcxx.Arith.Affine.val c) y.snd) : Nfcxx.Arith.Affine.Holds G y
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: ec80866aaa9be4e9
+
+theorem Nfcxx.Arith.Affine.negate_holds {R : Type} [Nfcxx.Arith.Affine.Reals R] {F : Nfcxx.Arith.Affine.Fact} {z : R × R}
+  (h : Nfcxx.Arith.Affine.Holds F z) : Nfcxx.Arith.Affine.Holds (Nfcxx.Arith.Affine.negate F) (-z.fst, -z.snd)
+  axioms: propext
+  statement hash: 413f41e90453ba0a
+
+theorem Nfcxx.Arith.Affine.add_holds {R : Type} [Nfcxx.Arith.Affine.Reals R] {F G : Nfcxx.Arith.Affine.Fact} {z y : R × R}
+  (hz : Nfcxx.Arith.Affine.Holds F z) (hy : Nfcxx.Arith.Affine.Holds G y) :
+  Nfcxx.Arith.Affine.Holds (Nfcxx.Arith.Affine.add F G) (z.fst + y.fst, z.snd + y.snd)
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: e4597b5e1e488aad
+
+theorem Nfcxx.Arith.Affine.join_holds {R : Type} [Nfcxx.Arith.Affine.Reals R] {F G : Nfcxx.Arith.Affine.Fact} {z : R × R}
+  (h : Nfcxx.Arith.Affine.Holds F z ∨ Nfcxx.Arith.Affine.Holds G z) :
+  Nfcxx.Arith.Affine.Holds (Nfcxx.Arith.Affine.join F G) z
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: 5eb09a78c7991fc8
+
+theorem Nfcxx.Arith.Affine.max_holds {R : Type} [Nfcxx.Arith.Affine.Reals R] {F : Nfcxx.Arith.Affine.Fact} {zs : List (R × R)}
+  {y : R × R} (hz : ∀ (z : R × R), z ∈ zs → Nfcxx.Arith.Affine.Holds F z)
+  (h1 : Nfcxx.Arith.Affine.Greatest (List.map Prod.fst zs) y.fst)
+  (h2 : Nfcxx.Arith.Affine.Greatest (List.map Prod.snd zs) y.snd) : Nfcxx.Arith.Affine.Holds F y
+  axioms: propext, Quot.sound
+  statement hash: 00f3591bffb592be
+
+theorem Nfcxx.Arith.Affine.mean_holds {R : Type} [Nfcxx.Arith.Affine.Reals R]
+  (cancel :
+    ∀ (n : Nat) (a b : R),
+      0 < n → Nfcxx.Arith.Affine.Reals.cast ↑n * a ≤ Nfcxx.Arith.Affine.Reals.cast ↑n * b → a ≤ b)
+  {F : Nfcxx.Arith.Affine.Fact} {zs : List (R × R)} {y : R × R}
+  (hz : ∀ (z : R × R), z ∈ zs → Nfcxx.Arith.Affine.Holds F z) (hn : 0 < zs.length)
+  (h1 : Nfcxx.Arith.Affine.Reals.cast ↑zs.length * y.fst = Nfcxx.Arith.Affine.total (List.map Prod.fst zs))
+  (h2 : Nfcxx.Arith.Affine.Reals.cast ↑zs.length * y.snd = Nfcxx.Arith.Affine.total (List.map Prod.snd zs)) :
+  Nfcxx.Arith.Affine.Holds F y
+  axioms: propext
+  statement hash: 7db726df74e39cc2
+
+theorem Nfcxx.Arith.Affine.within_holds {R : Type} [Nfcxx.Arith.Affine.Reals R] {F : Nfcxx.Arith.Affine.Fact} {z : R × R}
+  (hz : Nfcxx.Arith.Affine.Holds F z) {tol : Nfcxx.Arith.Affine.Dyad}
+  (h : Nfcxx.Arith.Affine.atMost F.err tol = Bool.true) :
+  -Nfcxx.Arith.Affine.val tol ≤ z.fst + -z.snd ∧ z.fst + -z.snd ≤ Nfcxx.Arith.Affine.val tol
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: 2793948dfb9a312f
+
+theorem Nfcxx.Arith.Affine.rounded_holds {R : Type} [Nfcxx.Arith.Affine.Reals R] {r : Nfcxx.Arith.Affine.Dyad}
+  {p : Nfcxx.Arith.Affine.Pair} (h : Nfcxx.Arith.Affine.rounded r p = Bool.true) {xs as : List R}
+  (hu : Nfcxx.Arith.Affine.Under xs as) :
+  -(Nfcxx.Arith.Affine.val r * Nfcxx.Arith.Affine.output (Nfcxx.Arith.Affine.magnitudes p) as) ≤
+      Nfcxx.Arith.Affine.output p xs + -Nfcxx.Arith.Affine.output' p xs ∧
+    Nfcxx.Arith.Affine.output p xs + -Nfcxx.Arith.Affine.output' p xs ≤
+      Nfcxx.Arith.Affine.val r * Nfcxx.Arith.Affine.output (Nfcxx.Arith.Affine.magnitudes p) as
+  axioms: propext, Classical.choice, Quot.sound
+  statement hash: 3ff47af80c56b591
+
+theorem Nfcxx.Arith.Affine.close_self {R : Type} [Nfcxx.Arith.Affine.Reals R] {t r : R} (ht : 0 ≤ t) (hr : 0 ≤ r) {c y : R}
+  (h : Nfcxx.Arith.Affine.IsAbs c y) : Nfcxx.Arith.Affine.Close t r c c
+  axioms: none
+  statement hash: 0ee92fe718e8caee
+
+theorem Nfcxx.Arith.Affine.close_neg {R : Type} [Nfcxx.Arith.Affine.Reals R] {t r a b : R}
+  (h : Nfcxx.Arith.Affine.Close t r a b) : Nfcxx.Arith.Affine.Close t r (-a) (-b)
+  axioms: none
+  statement hash: 3b8d20766a935122
+
+theorem Nfcxx.Arith.Affine.greatest_close {R : Type} [Nfcxx.Arith.Affine.Reals R] {t r : R} (hr : 0 ≤ r) (h1 : r ≤ 1)
+  {zs : List (R × R)} {a b : R} (hz : ∀ (z : R × R), z ∈ zs → Nfcxx.Arith.Affine.Close t r z.fst z.snd)
+  (ha : Nfcxx.Arith.Affine.Greatest (List.map Prod.fst zs) a)
+  (hb : Nfcxx.Arith.Affine.Greatest (List.map Prod.snd zs) b) : Nfcxx.Arith.Affine.Close t r a b
+  axioms: propext, Quot.sound
+  statement hash: 0d73bf6ed93dd5c7
+
+theorem Nfcxx.Arith.Affine.least_close {R : Type} [Nfcxx.Arith.Affine.Reals R] {t r : R} (hr : 0 ≤ r) (h1 : r ≤ 1)
+  {zs : List (R × R)} {a b : R} (hz : ∀ (z : R × R), z ∈ zs → Nfcxx.Arith.Affine.Close t r z.fst z.snd)
+  (ha : Nfcxx.Arith.Affine.Least (List.map Prod.fst zs) a) (hb : Nfcxx.Arith.Affine.Least (List.map Prod.snd zs) b) :
+  Nfcxx.Arith.Affine.Close t r a b
+  axioms: propext, Quot.sound
+  statement hash: 4f5f82e884fc5f1a
+
+theorem Nfcxx.Arith.Affine.gentle_holds {R : Type} [Nfcxx.Arith.Affine.Reals R] {lo hi : Nfcxx.Arith.Affine.Dyad}
+  {F : Nfcxx.Arith.Affine.Fact} {f : List R → R} {zs : List (R × R)}
+  (hz : ∀ (z : R × R), z ∈ zs → Nfcxx.Arith.Affine.Holds F z)
+  (range : ∀ (xs : List R), Nfcxx.Arith.Affine.val lo ≤ f xs ∧ f xs ≤ Nfcxx.Arith.Affine.val hi)
+  (slow :
+    ∀ (e : R) (zs : List (R × R)),
+      (∀ (z : R × R), z ∈ zs → -e ≤ z.fst + -z.snd ∧ z.fst + -z.snd ≤ e) →
+        -e ≤ f (List.map Prod.fst zs) + -f (List.map Prod.snd zs) ∧
+          f (List.map Prod.fst zs) + -f (List.map Prod.snd zs) ≤ e) :
+  Nfcxx.Arith.Affine.Holds (Nfcxx.Arith.Affine.gentle lo hi F) (f (List.map Prod.fst zs), f (List.map Prod.snd zs))
+  axioms: propext
+  statement hash: 79d92d79d60e5db6
+

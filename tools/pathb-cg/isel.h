@@ -64,7 +64,7 @@ struct Sel {
   static MIns make(uint8_t op, uint8_t c, int32_t d = 0) {
     MIns i;
     i.op = op;
-    i.sz = c == L || c == D ? 8 : c == X ? 16 : c == Y ? 32 : 4;
+    i.sz = c == L || c == D ? 8 : c == X ? 16 : c == Y ? 32 : c == Z ? 64 : 4;
     i.fp = isfp(c);
     i.d = d;
     return i;
@@ -281,7 +281,7 @@ struct Sel {
       made.push_back(ld);
       return ld.d;
     }
-    if (!fp && ((mf.mc->arch == R64 && (n == 3 || n > 4) && n != 8) || (word == 4 && (mf.mc->arch == CK || mf.mc->arch == MP)))) {   // (no unaligned loads: of 4, 2 and 1)
+    if (!fp && ((mf.mc->arch == R64 && (n == 3 || n > 4) && n != 8) || (word == 4 && mf.mc->arch != X64))) {   // (no unaligned loads: of 4, 2 and 1)
       int32_t v = 0;
       std::vector<MIns> seq;
       for (uint32_t at = 0; at < n;) {
@@ -422,7 +422,7 @@ struct Sel {
         Place rp = result(*rt);
         for (int k = 0; k < rp.n; k++) {
           bool fp = isfp(rp.p[k].cls);
-          uint32_t sz = word == 4 ? 4 : rp.p[k].cls == W || (fp && rp.p[k].size == 4) ? rp.p[k].size : 8;
+          uint32_t sz = word == 4 ? fp && rp.p[k].size == 8 ? 8 : 4 : rp.p[k].cls == W || (fp && rp.p[k].size == 4) ? rp.p[k].size : 8;   // (ilp32d: a double of a structure)
           if (!two) {   // (up to four of them, more than an instruction here defines: they are stored behind the call)
             ci.into.push_back({rp.p[k].r, slot, (int32_t)rp.p[k].off, (uint8_t)sz});
             continue;
@@ -580,7 +580,7 @@ struct Sel {
       ci.plt = f.con[~i.a].ext;
     } else if ((mf.mc->arch == CK || mf.mc->arch == MP) && !c.env)
       ci.uses.emplace_back(use(i.a, L), rg->env);
-    else if (word == 4)
+    else if (word == 4 && mf.mc->arch == X64)
       o.a = use(i.a, L), o.amem = true;
     else
       ci.uses.emplace_back(use(i.a, L), mf.mc->itmp);
@@ -730,7 +730,7 @@ struct Sel {
     for (Param &p : f.params)
       if (p.env) env = p.r;
       else ps.push_back(p), at.push_back({p.cls, p.type, p.narrow, p.pair});
-    if (word == 4 && f.variadic) named = 0;
+    if (word == 4 && f.variadic && mf.mc->arch != R64) named = 0;
     std::vector<Place> pl = places(at, hidden, &tk);
     named = INT32_MAX;
     for (size_t k = 0; k < ps.size(); k++)
@@ -742,6 +742,26 @@ struct Sel {
       for (const CallInfo &c : f.calls) mf.guard = mf.guard || c.rettype >= 0;
     }
     if (mf.guard || mf.nofp) f.leaf = false;   // (an exchange of slots uses the stack: they are relative to rbp)
+    // x64: a function all of whose calls are jumps to the function called (tailcall, with a result that is returned or
+    // not read) calls nothing itself and needs no frame pointer: a dispatcher is the moves of the arguments and the jump
+    if (!f.leaf && m.opt.arch == X64 && !m.opt.ia32 && !m.opt.win && !f.variadic && !f.ehtab && !allocs && !mf.guard && !mf.nofp &&
+        !mf.dynamic && !mf.twice) {
+      bool all = true, any = false;
+      for (int32_t bi : f.order) {
+        const Blk &b = f.blk[bi];
+        size_t n = b.ins.size();
+        while (n && b.ins[n - 1].op == Nop) n--;
+        for (size_t k = 0; k < n && all; k++) {
+          const Ins &i = b.ins[k];
+          if (i.op == Tlv || i.op == Vastart || i.op == Alloc) all = false;
+          if (i.op != Call) continue;
+          any = true;
+          all = k + 1 == n && (b.jarg ? b.jarg == i.to : i.to == 0 || f.tmp[i.to].nuse == 0) && tailcall(b);
+        }
+        if (!all) break;
+      }
+      if (all && any) f.leaf = true;
+    }
     if (f.variadic && !f.leaf) {
       if (rg->vasize) {
         mf.vafp = tk.ns;

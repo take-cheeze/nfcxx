@@ -207,7 +207,7 @@ theorem magnitude_sound (s e : Dyad) : ∀ (ws : List (Dyad × Dyad)) (zs : List
     cases zs with
     | nil => simp at hn
     | cons z zs =>
-      have h0 := hz z (List.mem_cons_self _ _)
+      have h0 := hz z (List.mem_cons_self)
       simp only [magnitude, moved, List.map_cons, weighted]
       generalize hd : times s w.2 = d
       have hd' : (val d : R) = val s * val w.2 := by rw [← hd, val_times]
@@ -496,7 +496,7 @@ theorem mean_holds (cancel : ∀ (n : Nat) (a b : R), 0 < n → Reals.cast (n : 
     rwa [h, rmul_one] at h3
   have step : ∀ (n : Nat) (t : R), Reals.cast ((n + 1 : Nat) : Int) * t = t + Reals.cast (n : Int) * t := by
     intro n t
-    rw [Int.ofNat_succ, cast_add, c1, radd_mul, rone_mul, radd_comm]
+    rw [Int.natCast_succ, cast_add, c1, radd_mul, rone_mul, radd_comm]
   have low : ∀ (g : R × R → R) (t : R) (zs : List (R × R)), (∀ z ∈ zs, t ≤ g z) →
       Reals.cast (zs.length : Int) * t ≤ total (zs.map g) := by
     intro g t zs
@@ -506,7 +506,7 @@ theorem mean_holds (cancel : ∀ (n : Nat) (a b : R), 0 < n → Reals.cast (n : 
       intro h
       simp only [List.length_cons, List.map_cons, total]
       rw [step]
-      exact add_le (h z (List.mem_cons_self _ _)) (ih (fun z hz => h z (List.mem_cons_of_mem _ hz)))
+      exact add_le (h z (List.mem_cons_self)) (ih (fun z hz => h z (List.mem_cons_of_mem _ hz)))
   have high : ∀ (g : R × R → R) (t : R) (zs : List (R × R)), (∀ z ∈ zs, g z ≤ t) →
       total (zs.map g) ≤ Reals.cast (zs.length : Int) * t := by
     intro g t zs
@@ -516,7 +516,7 @@ theorem mean_holds (cancel : ∀ (n : Nat) (a b : R), 0 < n → Reals.cast (n : 
       intro h
       simp only [List.length_cons, List.map_cons, total]
       rw [step]
-      exact add_le (h z (List.mem_cons_self _ _)) (ih (fun z hz => h z (List.mem_cons_of_mem _ hz)))
+      exact add_le (h z (List.mem_cons_self)) (ih (fun z hz => h z (List.mem_cons_of_mem _ hz)))
   have diff : total (zs.map (fun z => z.1 + -z.2)) = total (zs.map Prod.fst) + -total (zs.map Prod.snd) := by
     clear hz hn h1 h2
     induction zs with

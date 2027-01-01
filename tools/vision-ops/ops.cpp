@@ -1,9 +1,9 @@
-// Native kernels, by OpenCV, for the operators of the domains nfcxx.opencv and nfcxx.ffmpeg (scripts/vision_onnx.py,
+// Native kernels, by OpenCV, for the operators of the domains nfcxx.opencv and nfcxx.ffmpeg (scripts/uopgen/vision/nodes.rb,
 // docs/notes/vision-onnx.md): a library for ONNX Runtime's SessionOptions.register_custom_ops_library.
 //
 // It is optional. A model carries each operator's definition as a function of standard operators, the proved one, and what
 // this library does not register runs by that: nfcxx.ffmpeg's convolution, whose rounding is not OpenCV's. The kernels are
-// not proved; tests/lean-pathb/vision/custom.py compares them with the functions, pixel by pixel.
+// not proved; tests/lean-pathb/vision/custom.rb compares them with the functions, pixel by pixel.
 #define ORT_API_MANUAL_INIT
 #include "onnxruntime_cxx_api.h"
 

@@ -904,3 +904,196 @@ printf '#ifndef LLVM_ADT_GOOD_H\n#define LLVM_ADT_GOOD_H\n#endif // LLVM_ADT_GOO
 core_case llvm-header-guard "$TMP/core/llvm/include/llvm/ADT/no.h" "" "1:1"
 core_case llvm-header-guard "$TMP/core/llvm/include/llvm/ADT/wrong.h" "" "1:9 3:2"
 core_case llvm-header-guard "$TMP/core/llvm/include/llvm/ADT/good.h" "" ""
+
+# Union members: anonymous aggregates count through `->` too, named unions only through `.`.
+cat > "$TMP/union_access.cpp" <<'UEOF'
+union U { int i; float f; };
+struct S { union { int a; float b; }; int k; };
+struct Anon { union { int q; struct { int lo, hi; }; }; int f() { return q + this->hi; } };
+int g(U u, U *p, S *s, Anon *a) { return u.i + p->i + (*p).i + s->a + s->k + a->lo; }
+UEOF
+out=$("$BIN" --semantic --checks='-*,cppcoreguidelines-pro-type-union-access' "$TMP/union_access.cpp" -- -std=c++17)
+for at in 3:74 3:84 4:44 4:60 4:67 4:81; do
+  assert_contains "union access $at" "$out" "union_access.cpp:$at:"
+done
+assert_eq "union access count" "6" "$(grep -c 'union-access' <<<"$out")"
+
+# Members defined outside their class but inside an anonymous namespace.
+mkdir -p "$TMP/anonmem"
+cat > "$TMP/anonmem/p.cpp" <<'EOF'
+namespace {
+class R {
+ public:
+  R(); ~R();
+  int run(int);
+  int inl() { return 1; }
+  R &operator=(const R &);
+  operator int() const;
+  static void s();
+  template <class T> void t(T);
+};
+R::R() {}
+R::~R() {}
+int R::run(int x) { return x; }
+R &R::operator=(const R &) { return *this; }
+R::operator int() const { return 0; }
+void R::s() {}
+template <class T> void R::t(T) {}
+struct O { struct I { void m(); }; };
+void O::I::m() {}
+template <class T> struct C { void f(); };
+template <class T> void C<T>::f() {}
+int free_fn() { return 0; }
+}
+namespace x { struct S { void m(); }; namespace { void S_free(); } void S::m() {} }
+struct G { void m(); };
+void G::m() {}
+EOF
+echo "=== members inside anonymous namespaces ==="
+out="$("$BIN" --checks='-*,llvm-prefer-static-over-anonymous-namespace' "$TMP/anonmem/p.cpp" -- -std=c++17 |
+  sed -n 's#^.*/p.cpp:\([0-9]*:[0-9]*\): warning: .*#\1#p' | LC_ALL=C sort -t: -k1n -k2n | tr '\n' ' ')"
+assert_eq "members inside anonymous namespaces" "$out" '12:4 13:4 14:8 15:7 16:4 17:9 18:28 20:12 22:31 23:5 '
+
+# A `static` that a macro wrote exempts the function.
+cp /dev/null "$TMP/anonmem/q.cpp"
+printf '#define FN(n) static int n()\n#define ST static\nnamespace {\nstatic int a() { return 0; }\nFN(b) { return 0; }\nST int c() { return 0; }\nint d() { return 0; }\nstatic void e();\n}\n' > "$TMP/anonmem/q.cpp"
+echo "=== macro static inside anonymous namespaces ==="
+out="$("$BIN" --checks='-*,llvm-prefer-static-over-anonymous-namespace' "$TMP/anonmem/q.cpp" -- -std=c++17 |
+  sed -n 's#^.*/q.cpp:\([0-9]*:[0-9]*\): warning: .*#\1#p' | LC_ALL=C sort -t: -k1n -k2n | tr '\n' ' ')"
+assert_eq "macro static inside anonymous namespaces" "$out" '4:12 7:5 '
+
+# A declaration that a macro starts is passed over; a name in its argument is not.
+printf '#define FN(n) int n()\n#define T int\n#define ARG(n) n\nnamespace {\nFN(b) { return 0; }\nT c() { return 0; }\nint ARG(d)() { return 0; }\n}\n' > "$TMP/anonmem/r.cpp"
+echo "=== macros starting declarations inside anonymous namespaces ==="
+out="$("$BIN" --checks='-*,llvm-prefer-static-over-anonymous-namespace' "$TMP/anonmem/r.cpp" -- -std=c++17 |
+  sed -n 's#^.*/r.cpp:\([0-9]*:[0-9]*\): warning: .*#\1#p' | tr '\n' ' ')"
+assert_eq "macro-started declarations" "$out" '7:9 '
+
+# Tuple-like bindings, later declarators and member templates.
+mkdir -p "$TMP/idlen"
+cat > "$TMP/idlen/s.cpp" <<'EOF'
+#include <map>
+#include <string>
+#include <utility>
+struct P { int first_; int second_; };
+void f(std::map<int, int> m, P p) {
+  const auto [base, k0] = p;
+  for (const auto& [e, st] : m) {}
+  for (auto [hs, le] : m) {}
+  auto [it, first] = m.emplace(1, 2);
+}
+namespace n { constexpr int AT = 2, A2 = 7, ENV = 16; }
+struct S {
+  template <class F> void edge(int s, F fit) { int v = s; }
+  static int eval(const int &in, const int &get) { return in; }
+};
+template <class T> void g(T t) { T v; auto it = t; }
+EOF
+echo "=== identifier length of bindings and later declarators ==="
+out="$("$BIN" --checks='-*,readability-identifier-length' "$TMP/idlen/s.cpp" -- -std=c++17 |
+  sed -n 's#^.*/s.cpp:\([0-9]*:[0-9]*\): warning: .*#\1#p' | LC_ALL=C sort -u -t: -k1n -k2n | tr '\n' ' ')"
+assert_eq "identifier length" "$out" '5:27 5:32 7:21 7:24 8:14 8:18 9:9 11:29 11:37 13:36 13:52 14:30 16:29 16:36 16:44 '
+
+# Neither check of clang-tidy 23 sees an array through a reference, the index in
+# a lambda, or a union through a typedef's name.
+{
+  cat >"$TMP/bounds.cpp" <<'X'
+typedef union W { long i; double d; } W;
+union U { int a; float f; };
+struct S { int (&m)[3]; int o[3]; };
+int g[3];
+int (&gr)[3] = g;
+void f(int (&r)[3], int i, S &s, W w, U u) {
+  r[i] = 0;
+  s.m[i] = 0;
+  s.o[i] = 0;
+  gr[i] = 0;
+  g[i] = 0;
+  w.i = 1;
+  u.a = 1;
+  [&] { g[i] = 0; };
+}
+X
+  out=$("$BIN" --semantic --checks='-*,cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-type-union-access' \
+    "$TMP/bounds.cpp" -- -std=c++17 2>&1 | grep -o '[0-9]*:[0-9]*: warning:' | sed 's/: warning://' | tr '\n' ' ')
+  assert_eq "array through a reference or in a lambda, union through a typedef" "$out" "9:3 11:3 13:5 "
+}
+
+# A static member through an object, data too; not what a template may mean.
+{
+  cat >"$TMP/static.cpp" <<'X'
+struct S { static int v; static void f(); int m; };
+void g(S s, S *p) {
+  s.v = 1;
+  s.f();
+  p->f();
+  (void)p->v;
+  s.m = 1;
+  (void)S::v;
+}
+template <class T> struct W : S { void a(T *q) { q->next->step(1); q->e.T::eval(); } };
+X
+  out=$("$BIN" --semantic --checks='-*,readability-static-accessed-through-instance' "$TMP/static.cpp" -- -std=c++17 2>&1 |
+    grep -o '[0-9]*:[0-9]*: warning:' | sed 's/: warning://' | tr '\n' ' ')
+  assert_eq "static members through an instance" "$out" "3:3 4:3 5:3 6:9 "
+}
+
+# static calls through an instance are placed at the object.
+{
+  cat >"$TMP/statobj.cpp" <<'X'
+struct L { static void fail(int); static int v; };
+L *get();
+void f(L lx, L *p, L a[3]) {
+  lx.fail(1);
+  if (p) p->fail(2);
+  (*p).fail(3);
+  a[1].fail(4);
+  get()->fail(5);
+  (lx).v = 1;
+  int n = (*p).v + a[2].v;
+}
+X
+  out=$("$BIN" --semantic --checks='-*,readability-static-accessed-through-instance' "$TMP/statobj.cpp" -- -std=c++17 2>&1 |
+    grep -o '[0-9]*:[0-9]*: warning:' | sed 's/: warning://' | tr '\n' ' ')
+  assert_eq "static calls through an instance are placed at the object" "$out" "4:3 5:10 6:3 7:3 8:3 9:3 10:11 10:20 "
+}
+
+# A reference, or a member named without this->, is still placed at the object.
+{
+  cat >"$TMP/statref.cpp" <<'X'
+struct L { void fail(int); static void fail(int, int); };
+struct P { L lx; L &r;
+ void g(int i) {
+  lx.fail(i, i);
+  r.fail(i, i);
+  this->lx.fail(1, 2);
+ } };
+X
+  out=$("$BIN" --semantic --checks='-*,readability-static-accessed-through-instance' "$TMP/statref.cpp" -- -std=c++17 2>&1 |
+    grep -o '[0-9]*:[0-9]*: warning:' | sed 's/: warning://' | tr '\n' ' ')
+  assert_eq "static calls through a reference or an implicit member" "$out" "4:3 5:3 6:3 "
+}
+
+# A typedef name hides a union from the rule; an anonymous member is none.
+{
+  cat >"$TMP/unions.cpp" <<'X'
+#include <vector>
+typedef union W { int i; float f; } W;
+union V { int i; float f; };
+typedef V Vt;
+struct C { union { int n; char *p; }; int t; };
+typedef C Ct;
+int a(W &w, V &v, Vt &x, Ct &c, std::vector<C> &cs, std::vector<V> &vs) {
+  int r = w.i;
+  r += v.i;
+  r += x.i;
+  r += c.n;
+  r += cs[0].n;
+  r += vs[0].i;
+  return r;
+}
+X
+  out=$("$BIN" --semantic --checks='-*,cppcoreguidelines-pro-type-union-access' "$TMP/unions.cpp" -- -std=c++17 2>&1 |
+    grep -o '[0-9]*:[0-9]*: warning:' | sed 's/: warning://' | tr '\n' ' ')
+  assert_eq "union access through typedefs" "$out" "9:10 11:10 12:14 "
+}

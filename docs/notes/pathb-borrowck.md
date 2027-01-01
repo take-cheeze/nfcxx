@@ -464,11 +464,32 @@ is derived from a loan of such a slot. Ranged pointers have these rules (a `cons
 - A read through one requires every byte of that range to be initialized, unmoved, and alive.
 - A write is a *weak update*. It must be allowed on every byte, and live loans over any part of the
   range conflict with it, but it initializes nothing. So `for (int &x : a) x = 0;` does not make
-  `a` initialized. Initializing an array element by element needs constant indices.
+  `a` initialized. Initializing an array element by element needs constant indices, or a counted
+  loop (below).
 - A pointer store through one, a borrow or reborrow from one, and a store into drop-obligated
   storage other than a C++ object are refused. A non-pointer store through one makes pointer values held in the range unknown.
 - At a CFG join, different offsets from one array base widen to that base's ranged pointer. A
   pointer advanced in a loop, such as the iterators of a range-based `for`, therefore converges.
+
+**Counted loops.** `for (int i = 0; i < N; i++) a[i] = ...;` fills the first `N` elements: where the loop's own test
+ends it, rounds 0 to `N-1` have all run and each stored its element, so those bytes are initialized on that exit
+(`counted_fill`, an `array-filled` node on the edge of the test's `break`; any other way out of the loop keeps the weak
+updates' state). The shape is read off the text, and each part of it is needed:
+
+- `(store T $i 0)` is the statement before the loop, the body starts with the test `i < N` (a constant `N`, `lt.s` or
+  `lt.u`, the else arm a `break`), and the step is `i = i + 1`. Nothing else in the function stores to `i` inside the loop
+  or takes its address, so `i` counts the rounds.
+- The store `a[i] = V` is a statement of the body itself (or of a block of it), and nothing before it in the body has a
+  `break`, `continue`, `goto` or label; the loop has no label or `goto` at all. So every round that reaches the step has
+  stored its element. A round that leaves by a `return`, a throw, or a `break` after the store does not take the test's
+  exit, and a loop with such a `break` of its own is not taken as one.
+- The loop names the array nowhere else (but for the end of its scope on a `return`), and the registers of the store's
+  address have no other use. The elements are scalars that are not pointers.
+
+Only bytes that are stored or not yet set become initialized: one that ended, was moved or dropped stays as it is.
+`members/fill_loop_ok.cpp` is accepted; the eleven `members/fill_loop_*.cpp` beside it are each one part missing (a
+`break`, a `continue` before the store, a store in an `if`, a shorter count, a changed counter, its address taken,
+another index, a start at 1, a step of 2, a `goto` into the body, a throw caught in the function) and stay `uninitialized`.
 
 A pointer loaded through a dynamic index from a local array of pointers is one of the pointers stored in the array: the
 union of every element's. Every element must hold a pointer the checker knows (one stored as a pointer and not made
@@ -506,7 +527,8 @@ as struct fields. The
 same types describe call-effect arguments, such as `(read (array 16 unsigned_char))`. Pointers do not recursively embed their pointee, so self-referential pointer
 types are valid. By-value cycles, missing nested layouts, duplicate fields/layouts, and out-of-bounds
 fields are errors. Overlapping or unaligned fields, empty arrays, and union descriptors are refused.
-This excludes packed layouts and overlapping empty subobjects for now.
+This excludes packed layouts and overlapping empty subobjects for now. The one overlap that is described is a base
+whose tail padding a later field reuses ("Tail padding of a base" below).
 
 A union is a field type of its own, `(union-of SIZE ALIGN ALT...)`: its alternatives overlap at the
 union's offset (an alternative larger than the union is an error). No byte of it is required, so a
@@ -517,8 +539,224 @@ its bytes are required as a scalar field's are (`union_of_scalar*.ir`). If the f
 out (below), the rule sees only the listed ones. Each alternative's struct subobjects are declared at the union's offset, so a borrow of
 one of them matches, and requires that alternative's own fields
 (`tests/pathb-borrow/layouts/union_of_*.ir`). The list may be empty: the C++ frontend leaves out a
-member it does not describe (a bit-field, an `__int128`, a struct without a record), so a borrow of
+member it does not describe (a bit-field, a `_Float16`, a struct without a record), so a borrow of
 that member there is refused (`union_of_omitted.ir`).
+
+**Union objects.** A union that a slot holds or points to (a parameter `std::_Any_data &`, a local `union Cell`) has a record
+too: `(borrow-layout (union "N") SIZE ALIGN (field "<union0>" 0 (union-of ...)))`, one field that is the `(union-of ...)` a union
+member of a struct is, with the marks of its pointer members. The checker reads `(union "N")` of such a name as `(struct "N")`
+wherever the module says it (`union_objects`, before the forms are read), so the object is a struct of one field and every rule
+above holds as it is: no byte is required unless the alternatives are scalars or pointers that fill it. Before, a function with
+such a parameter had no summary (`no layout of (union "_ZSt9_Any_data")`, the most frequent reason in the census: 1744 of 26913).
+A record with `(union "N")` of any other shape is refused as before (`layouts/union_layout.ir`), and so is a `(union "U")` field
+type. A template's `addr` argument still names a union object as `void` (the contracts of `_Any_data::_M_access` and
+`_M_get_pointer` say only whose address the result is). `tests/pathb-borrow/members/union_object_*.cpp`. What it does not give:
+a read of a member through the reference needs the bytes, so with an array or a struct among the alternatives the argument can
+only be external memory, as for a union member of a struct.
+
+**Sixteen-byte scalar members.** A member of type `__int128`, `unsigned __int128`, `long double` (the x87 format) or `_Float128` is
+the field `(array 16 unsigned_char)`: the IR holds such a value as an object of 16 bytes (`docs/notes/pathb-int128.md`,
+`pathb-longdouble.md`), every slot and copy of one has that type, and the validators accept the field as it is (no new primitive).
+The 16 bytes are required when the struct is borrowed whole. That is what the IR writes: a store of one is a 16-byte copy, and the
+runtime helpers write all 16 bytes of their result (a `long double`'s six bytes of padding as zero, see `scripts/pathb-runtime.effects`).
+No pointer field lies in them, as in a `long`. A union member of such a type is now an alternative of its `(union-of ...)` (an
+array, so the union's bytes stay unrequired). In the census this was the reason behind 24 of the 31 structs refused for a field's
+type (14 with an `__int128` member, 10 that hold one of those by value: `std::pair<std::string, GlobalRec>`), 187 functions.
+`_Float16` and `std::bfloat16_t` members are still refused (their IR type is no primitive of the layout validators; no first-party
+struct has one). `tests/pathb-borrow/members/int128_field_*.cpp`, `longdouble_field_*.cpp`.
+
+The IR reads and writes such a member by copies (`a.total += v` is a copy out, a helper call, a copy back), which summary
+inference did not handle: with the argument tried as `init`, the copy out takes unset bytes without a diagnostic, and the use of
+the copy is reported under the local's name (`uninitialized: tmp.1`), which blames no argument, so the search ended there. The
+checker now records the argument regions a copy took unset bytes out of (`LocalLifetime#uninit_copied`), and the search moves
+such an `init` argument on to its next mode (`write`). The same holds for a struct member copied out and back
+(`P t = a.sum; ...; a.sum = t;`). The candidate is verified like any other. `members/copy_update_ok.cpp`, `copy_update_uninit.cpp`.
+
+**Flexible array members.** A last member `T v[];` (or `T v[0]`) has no byte in the object, so the record lists the members
+before it and nothing for the array: `struct Str { size_t len; char c[]; }` is `(borrow-layout (struct "Str") 8 8 (field "len" 0
+unsigned_long))`. What the checker knows of the struct is its `sizeof` bytes. An element lies outside them: a constant index is
+`local access is outside its storage range` and a computed one `pointer arithmetic requires a local array object`, both refusals,
+so a function that touches an element still has no summary and only those that keep to the header get one (four structs of
+`lib/ast/nix`, 59 functions named them). `members/flexible_array_header_ok.cpp`, `flexible_array_ret_local.cpp`,
+`flexible_array_element_refused.cpp`.
+
+**Bit-fields.** A named bit-field is a field of type `(bits BIT WIDTH)`: `WIDTH` bits (1 to 64) from bit `BIT` (0 to 7, the least
+significant first) of the byte at the field's offset, so `unsigned cap : 31; unsigned inside : 1;` at byte 12 are
+`(field "cap" 12 (bits 0 31)) (field "inside" 15 (bits 7 1))`. The record names the bits of the member, not the storage unit an
+access goes through: `(bfstore T UNIT PTR BOFF WIDTH V)` reads and writes `UNIT` bytes, which may hold other bit-fields, padding,
+or an ordinary member (`struct { unsigned kind : 8; char tag; }` on x86-64), and writes all of them back as they were but its own
+bits. So bit-fields may share a byte but no bit, no other field lies in a byte that holds a bit of one (both are refused,
+`overlapping semantic fields`), and a byte with a bit of a bit-field is one a whole-object borrow requires; its other bits are
+padding. An unnamed bit-field is padding and is not listed (a zero-width one only ends the unit). A record with a bit-field is
+the same in the three validators (`BorrowLayouts` in `scripts/pathb-borrowck.rb`, in `scripts/pathb-qbe-emit.rb` and in
+`tests/mruby/oracle/pathb-qbe-emit.rb`).
+
+The checker keeps a state for each byte, and a byte of a bit-field's has one more: `bits:M`, some of its bits set (the mask `M`)
+and the others not. A `bfstore` on a local or an argument sets its own bits: the byte goes from `uninitialized` to `bits:M`, from
+`bits:M` to the union, and to `initialized` once every bit of it that the layout gives to a bit-field is set. A `bfload` requires
+its own bits (an `initialized` byte, or a `bits:M` that holds them), and any other read of the byte (a load of the unit, a borrow
+of the struct) takes `bits:M` as uninitialized. A copy of the struct carries each byte's state over, `bits:M` too, and a join
+keeps both states, as for any byte. This is
+the precise rule, not "a `bfstore` needs its unit initialized" (the unit is read by the machine code, not by the program:
+`Bits() : cap(0), inside(0) {}` would be a false `uninitialized`) and not "a `bfstore` initializes its unit" (a read of
+`inside` after a store to `cap` alone would be missed: `members/bit_field_unset.cpp` reports it). It is sound for initialization
+because a bit is taken as set only after a store of the bytes or a `bfstore` whose range holds it, on every path. No pointer
+lies in a bit-field, so no provenance is involved: the value stored must be a scalar, and the bytes hold no pointer field.
+The loans of the object are asked about the bytes that hold the access's bits, not about the unit, so `char *t = &m.tag;
+m.kind = 1; *t = 'y';` is no conflict. With `--lenient-init` a `bfload` is an error only where a byte's bits are unset on every
+path, as other reads are. What stays refused: a bit-field access to a local without a record or to bits its record does not give
+to a bit-field (a bit-field member of a union, which `(union-of ...)` leaves out; `layouts/bits_field_undescribed.ir`), a
+`bfload` through a dynamic index (`a[i].flag` of a local array; the store is taken as a store at a dynamic index is, and a local
+array of such structs has no record of its own so far), a derived class whose bit-field lies in its base's tail padding
+("Tail padding of a base" below is for other members), the volatile forms, and in the frontend a bit-field wider than 64 bits or of a 128-bit type (they are not read with `bfload`) and one
+that EDG lays out where `ir_bf_layout` finds no unit. Before, a struct with a bit-field had no record: `nfcast::js::PropList` and
+`nfcast::js::Object` (`lib/ast/js/nfcast_js_impl.hpp`) kept every function with such a parameter without a summary.
+`tests/pathb-borrow/members/bit_field_*.cpp`, `tests/pathb-borrow/layouts/bits_field*.ir`.
+
+**Tail padding of a base.** The Itanium ABI places a derived class's member in the tail padding of a non-POD base:
+`struct Expr { virtual ~Expr(); uint32_t pos; }` has size 16 and 12 bytes of data, and `struct ExprVar : Expr { uint32_t name; }`
+has `name` at offset 12, inside the 16 bytes of its `Expr`. Such a base is a field of five elements,
+`(field "<base0>" 0 (struct "Expr") 12)`: the base's own type, of which this object holds the first 12 bytes (its data size, the
+size of EDG's `__b_N` copy of the base). The front end writes it only where a later field does start inside the base's size, and
+only for a base (a `[[no_unique_address]]` member's padding stays refused). The validator (the same in the checker and both
+emitters) accepts the form for a struct type whose values all end within the data size (every scalar, pointer, array and union of
+the base, at any depth; a wrong size is malformed IR), counts the field as that many bytes, and refuses every other overlap as before
+(`layouts/overlap.ir`, `layouts/tail_base*.ir`). So the bytes cut off are padding of the base and nothing else, and they belong to the
+later fields.
+What changes is what a base object *is*. A class that is cut somewhere in the module, and every base of it that ends where
+it ends, has an **extent** (`BorrowLayouts#extent`, the least data size it is cut to), and wherever such a type is reached by its
+type it is its extent, not its size: a parameter's region `*%N` is 12 bytes, so is a loan of `(struct "Expr")`, a `read`, `write`
+or `init` argument of a call, a returned alias of the whole argument, and the receiver of a virtual call's join. A slot of the type
+keeps its 16 bytes; the other 4 are padding no typed access reaches. This is the object model of C++ itself (a base subobject
+is potentially overlapping, and `*a = *b` through `Expr *` is lowered to a `memcpy` of 12 bytes), and it is what keeps both
+directions right: the base constructor's `init` leaves `name` unset and a derived constructor's store sets it
+(`members/tail_padding_uninit.cpp`: a read of it before is still `uninitialized`), a reference to `name` may be held across a call of a
+base method (`members/tail_padding_ok.cpp`, `tail_padding_virtual_ok.cpp`), while a reference to a member of the base still
+conflicts with it (`tail_padding_conflict.cpp`) and a pointer into an ended object is still reported
+(`tail_padding_dangling.cpp`). It is sound for the callee because its region is 12 bytes: a body that touches the bytes after
+them through a pointer to the base (`memset(this, 0, sizeof *this)`, a cast down to the derived class) is outside its storage
+range, so a summary of the base's bytes is never given to it and never claims less than it does (a cast down has the summary of the derived class since "A summary of the
+class a body casts its argument down to": `tail_padding_downcast_ok.cpp`, `tail_padding_downcast_conflict.cpp`). Two copies do pass the data size, because the front end
+copies `sizeof` bytes out of an lvalue (`Expr t = *p;`) and into a return slot (`return t;`): the first reads the region's 12
+bytes and leaves the 4 it puts in `t`'s padding unset, the second writes the region's 12 bytes, and a call whose return slot is
+not a complete object (a later field of its root has a value in those 4 bytes) is refused (`result written into a base whose
+tail padding is reused`; EDG itself builds such a base in a temporary and copies its data size). A copy reads no more than it
+writes, and a copy of `sizeof` bytes into a whole object of such a class (`Expr t = v;`, an `ExprVar` sliced) reads the class's
+own bytes only: the rest lands in `t`'s padding and is left unset, so a live reference to `v.name` is no conflict
+(`members/tail_padding_copy_ok.cpp`). Where the destination is not a described local (`new Expr(v)`: heap memory), the IR does
+not tell that slice from a copy of the whole `ExprVar`, so with a live exclusive loan of nothing but `v.name` the copy is refused
+(`copy of a class or of its base, whose tail padding holds a borrowed member`, `tail_padding_slice_heap_refused.cpp`), not
+reported as a conflict that may be false. A counted argument (`(counted T K)`) of such a class is refused, since array elements
+are whole objects at their size apart. Extents are per module: a
+class no record of the module cuts is its whole size, as before, so a module without such a class is checked exactly as it was.
+
+**Arguments without a record (large and undefined classes).** A struct has no record when the front end does not describe it: a
+class that is only declared in the file (`sizeof` 0: a pimpl's `nfcpoly::detail::Impl`, `sqlite3`, `MV`), a class of
+over 4096 bytes (`nfcast::js::StateImpl`, 11904 bytes with `int_atoms[1024]`; `nfcast::nix::Heap`, 10928), or one with a member
+that is not described. Before, summary inference gave a function with a pointer or reference to one no summary at all
+(`no layout of (struct "N")`, 285 functions of the census, 13 structs). Of those 13, 10 are only declared where the function is and
+2 are over 4096 bytes; `NFCXX_LAYOUT_DEBUG=1` now prints `layout-size (struct "N") size S align A` beside the `layout-reject` line of
+the size check, so the two are told apart. Such an argument is now the one thing it can be, **external memory**: the search gives
+it the single mode `(external T)` (`SummaryInference#search_plain`, the slot kind `outside` that `--assume-calls` already tries
+for it in `search_outside`), and the candidate is verified as any other. It is sound by the rules `external` has everywhere
+("Open summaries", "Helpers that reach external memory only"): in the body the pointer is external memory, as it is to a body
+checked without a summary, so reads and writes through it are not followed and make the summary `(open)`; a caller may pass
+external memory only (the heap, a global, what an external pointer reaches, null), and a local's address under that type is
+`external-only call argument may name local storage`, a refusal; a caller that has a summary itself passes its own argument on
+only as external memory in turn; and a pointer stored there must be external (the escape rule), so a function that stores its
+pointer argument into such an object has no summary and the caller whose local would dangle there is refused. A function with a
+by-value parameter or a result slot of such a type has no summary, and a local of one is refused, as before.
+
+The limit of 4096 bytes itself stays, for records as for locals (`MAX_SLOT`). What it protects is the cost of the state: the
+checker keeps one entry for each byte of every local and of every argument region (`SlotKeys#storage`, a hash of the object's
+size), copies it when a byte changes, and asks every required byte at each return (`check_contract_exit`). Raising the limit of
+records, arrays and unions to 65536 while locals stay at 4096 was measured on the 12 files with such a struct: on top of the
+external rule one function gained a summary (the destructor of a nested class) and three lost theirs (the modes are `read`/`write` and the summaries `(closed)` instead of
+`external` and `(open)`, which changes nothing for a caller, since a local of the type is refused either way),
+and the checker took 44 s instead of 24 s (`nfcast_nix_gc.cpp` 1.6 s to 12.6 s, 56 MB to 113 MB, half of it in
+`check_contract_exit` and the byte keys past `MAX_SLOT`). So a large struct is described by no record, and what a function does
+to one is not followed, as for a global. In the census (267 files, gate view): inferred 27813 to 27895, checked 31801 to 31835,
+refused 20031 to 19997, no error, no file worse; the checker's time on the 34 files that named such a struct 95.1 s to 97.9 s.
+`tests/pathb-borrow/members/no_record_arg_ok.cpp`, `no_record_arg_local.cpp`, `big_record_arg_ok.cpp`,
+`big_record_local_refused.cpp`, `big_record_store_local.cpp`.
+
+**A derived object passed by value to a parameter of its base.** `int k(B b); D d; k(d);` copies the `B` of `d`. When `B` is at
+offset 0 and as large as the whole `D` (the member `D` adds is in `B`'s tail padding), the front end does not cast the lvalue to the
+base, it adjusts it (`eok_lvalue_adjust`, the node that otherwise changes qualifiers only), and `be/nfcxx_ir.c` gave the operand's
+type on: the temporary was `(slot "tmp" (struct "D"))` and the argument `(byval (struct "D") $"tmp")` for a parameter
+`(byval (struct "B"))`. The checker compares the two types and stopped the whole module (`by-value call argument disagrees with
+its effect contract`, exit 2), which is right for IR that disagrees with itself: the IR was wrong, and not only for the checker.
+The code generators classify a by-value argument by its type, so `struct C { double d; }; struct E : C { float f; };
+struct F : E { int y; };` passed an `F` (second eightbyte: a float and an int, an integer register) where the callee reads an `E`
+(a float, an SSE register), and `ke(f)` returned another value (`tests/cases/byval_base_slice.cpp`). The adjusted lvalue of a class
+is now of the adjusted type when the class differs (`ir_adjusted_agg`), so the temporary is a `B` built by the copy of `sizeof(B)`
+bytes described above, and the call is checked as any by-value call: `members/byval_base_ok.cpp` (a reference to `d.y` is held
+across the call), `members/byval_base_dangling.cpp` (a `D` whose scope ended is `use-after-scope` at the copy).
+
+**A summary of a base of the argument.** `int f(D &r) { return k(r); }` with `k(B)` uses nothing of `*r` but its `B`, yet the
+summary of `f` was `(read (struct "D"))`: a mode names the whole argument, so a caller whose `d.y` was unset got a false
+`uninitialized: d`, and a reference to `d.y` held across a function that writes the base only was a false `loan-conflict`. The copy
+itself was already right (it reads the `B`'s bytes, see "Tail padding of a base"); the over-read was the search, which had no
+candidate smaller than the parameter's type. It now first tries each pointer argument as the largest base class at its offset 0
+(the layout's `<baseN>` fields, at any depth; a first member is not tried) that
+is less than the whole object and that the body names (`SummaryInference#base_views`: a cast to it, a temporary or by-value
+argument of it, or a function of the module that takes a pointer to it, since a derived object is passed to a base's function
+without a cast): `(read (struct "B"))` for a parameter `D &`. Only the plain search and its members run with that view, never the
+external one. It is sound because the candidate is verified like any other, with the region `*%N` the `B`'s bytes (its extent):
+a body that reaches a byte of the derived class is `outside its storage range`, the view gives no summary, and the search goes on
+with the whole type as before; and a caller checks `(read (struct "B"))` as for a callee that takes a `B *`, so the base's bytes
+are still required, borrowed and alive (`members/base_view_ok.cpp`; `base_view_uninit.cpp`: a body that also reads `d.y` keeps
+the whole `D`; `base_view_base_uninit.cpp`, `base_view_dangling.cpp`, `base_view_conflict.cpp`). The variants: a base whose tail
+padding holds the member, a base smaller than the object, a base without a virtual function, the base of a base, and a base
+passed on by reference (`k(const B &)`). Not covered: a base at another offset than 0 (the pointer would have to move), and a
+virtual base. The view's summary is taken only where it says that the body reads, writes or initializes the base
+(`base_view_form?`): an argument that is only addressed, or that is external memory, keeps the summary of its whole type (a
+getter of a member's address needs no byte of either), and so does a result that is memory the argument `owned`, since a pointer
+just past the base's bytes is not checked against an owned source and names the
+rest of the caller's object, which only the whole type can name by its offset. Constructors and destructors are not tried
+(`SPECIAL_MEMBERS`): they make or end the whole object whatever their body touches. So the summaries that change are those of
+ordinary functions that read or write a base only (`std::__detail::_Scanner<char>::_M_get_token() const` reads its
+`_ScannerBase`; 1 of 1058 summaries in two first-party files), and the search costs one more pass for a function whose body names
+such a base, which ends at the first access past it (`tests/borrowck/run.sh` bounds the runs of three searches, whose
+arguments have no base: unchanged).
+
+**A summary of the class a body casts its argument down to.** `std::_Rb_tree<...>::_S_key(const _Rb_tree_node_base *)` casts
+its argument to `_Rb_tree_node<T>`, a CRTP base (an empty class: one byte, no record of its own in the derived class's layout)
+casts `this` to the class that derives from it, and a first-party base's method may `static_cast<Derived *>(this)`. The body
+reaches past the bytes of the parameter's type, so it had no summary (`local access is outside its storage range`; 62 lines of
+the census for `_S_key`).
+When the plain search gives nothing, the search now tries each such argument as the largest struct that the body casts a
+pointer to, where the parameter's type is an empty class or lies at offset 0 of that struct (`SummaryInference#search_derived`,
+`derived_views`), before any external candidate: `(read (struct "Leaf"))` for a parameter `const Node *`. The cast is **not
+trusted**. The summary is the one the function would have with the parameter declared `Leaf *`, and both sides are checked
+against it as against any summary: the body with the region `*%N` the `Leaf`'s bytes, and each caller as for a callee that takes
+a `Leaf *` (which is what a caller that wrote the cast itself would be checked as). So a caller whose object is the base alone
+is `outside its storage range` (`members/derived_view_base_refused.cpp`, `derived_view_empty_refused.cpp`,
+`derived_view_addr_refused.cpp`: a function that only returns a reference into the derived class), a base inside an object of
+another class is `semantic aggregate borrow does not match a declared subobject` (`derived_view_other_refused.cpp`), and a
+function that has only a `Node &` itself and passes it on has no summary, since its own region is the `Node`'s bytes
+(`derived_view_relay_refused.cpp`). All three are refusals. A caller that does have the derived object is checked for it:
+`derived_view_ok.cpp`, `derived_view_uninit.cpp` (the member the callee reads is unset), `derived_view_dangling.cpp` (the
+returned reference outlives the object). `members/tail_padding_downcast_refused.cpp` became `tail_padding_downcast_ok.cpp`: the
+base's `clear()` that writes the derived member is a write of the `D`, and a borrow of that member live across the call is a
+`loan-conflict` (`tail_padding_downcast_conflict.cpp`). A class that holds a union whose active member is not known is never
+the view (`derived_views`, `desc[:unions]`): no byte of such a union is required or followed, so the pointer into it that the
+summary returned would read as set a value that nobody stored. That is `std::optional`: `_Optional_base_impl<T, D>::_M_get`
+(89 lines of the census) is this cast, and with a summary for it `*o` of an empty optional passed, which
+`library4/optional_disengaged_deref_refused.cpp` and `functions/optional_refused.cpp` keep refused until the engaged flag is a
+fact the check follows (`members/derived_view_union_refused.cpp` is the shape without the library). A root without a record of its own (an array of the base, raw bytes) is untyped,
+as for any typed argument: `a[0].key()` on `Node a[2]` reads initialized, live bytes of `a[1]` as the `Leaf`'s member, a wrong
+cast in C++ but no lifetime error. Not done: a `void *` parameter cast to a struct (a callback's context; the same argument
+would hold), a node pointer that is loaded from a member rather than passed (`_Hashtable::begin`), and a flexible array member
+(`nfcast::nix::StrData::sv`), which stays refused. What else has the reason `local access is outside its storage range` in the
+census (1037 lines, 532 functions): loops over a pointer range (`std::__copy_move`, `__do_uninit_copy`, the sorts and heaps: 246
+functions, a pointer moved past the one element its region is), a range `for` over a reference to an array, and virtual calls
+that the module cannot resolve (the load of the table's slot is past the 8 bytes a vtable pointer's object is known to have:
+`nfcpoly::detail::handle_unref`, `Callable::min_arity`); these stay refused. Census with the two views and the call
+operator's rule below (267 files, 249 dumped, the gate view): inferred 28504 to 28627, checked 32638 to 32665, refused 18855 to
+18828, errors 0 and 0; no file has more refusals, and no function that had a summary is without one. Lines with this reason go
+from 1037 to 1117 although none of `_S_key`'s 62 remain: `_Rb_tree::_M_get_insert_hint_unique_pos`, `_M_insert_node` and the
+others that stopped at the call of `_S_key` now get as far as their own access past a node base.
 
 A slot using a known layout must match its size and provide sufficient alignment. Known aggregate
 borrows must identify the root object or a declared nested subobject of the requested type at the
@@ -554,20 +792,20 @@ within its object. A direct non-virtual base is such a member: it is listed as `
 offset, with its own record, as the record of the struct that derives from it. An empty member or base
 takes no bytes and is not listed. A union member is a `(union-of ...)` field of its members' types,
 named `<unionN>` when the union is anonymous; this is how `std::string`'s inline buffer and
-`std::vector<T>::_Temporary_value`'s storage for a `T` are described. A struct with a virtual base, a
-bit-field, a `long double` member, an unnamed member other than a union, or two members of one name
+`std::vector<T>::_Temporary_value`'s storage for a `T` are described. A bit-field is a `(bits BIT WIDTH)`
+field ("Bit-fields" above). A struct with a virtual base, a `_Float16` member, an unnamed member other than a union, or two members of one name
 (a lambda's captured pack) gets none, and the checker keeps
 requiring all of its bytes. A class from a system header with a virtual base, directly or through a
 base (`std::ostream`, `std::ostringstream`), gets an opaque record instead: one field `<bytes>`, an
 `unsigned_char` array over the whole object. The checker treats such a record as it treats a struct
 without one (its bytes are untyped, so its `std::ostream` base may be borrowed at offset 0 as its own
 type), but the struct now has a size, so a contract may name it (`scripts/pathb-stdio.effects`, "C++
-output streams"). A first-party class with a virtual base still gets no record. So does a class whose own member reuses the tail padding of a non-POD base. A non-POD
+output streams"). A first-party class with a virtual base still gets no record. A non-POD
 base (one with a user-provided constructor or destructor, such as `std::_Optional_payload_base<T>`) is stored by EDG as a
 field of a copy of the base "without its tail padding" (`__b_N`), a type of its own and smaller than the base. When no
 member of the derived class reuses that padding, the base's real object fits in its place, so the record lists the real
-base type at that offset (`<baseN>`); if a member does reuse it, that member overlaps the base's field and the class gets
-no record (`tests/pathb-ir/borrow/optional_layout.cpp`, `Reuse`). This is what gives `std::optional<T>`, its bases
+base type at that offset (`<baseN>`); if a member does reuse it, the base's field says how many bytes are the base's
+(`(field "<base0>" 0 (struct "B") 12)`, see "Tail padding of a base" above; `tests/pathb-ir/borrow/optional_layout.cpp`, `Reuse`). This is what gives `std::optional<T>`, its bases
 `_Optional_base` and `_Optional_payload`, and any struct that holds one a record: `_Optional_payload_base<T>` is
 `(field "_M_payload" 0 (union-of ...)) (field "_M_engaged" N bool)`. The union's alternatives are an empty struct and `T`, so
 it is never the scalar-only union whose bytes are required: the payload is padding to a whole-object borrow, and the
@@ -578,7 +816,8 @@ refusal, because the inferred summaries of its members take the object as an ext
 cannot pass (`external-only call argument may name local storage`); a contract for `std::optional` is separate work.
 What the layout buys is that every contract naming a struct that holds an optional can be stated, so a
 `std::vector<S>`'s construction, destruction, `operator[]` and `resize` check. `NFCXX_LAYOUT_DEBUG=1` prints, on standard
-error, the source line of `ir_layout_record` that rejected each struct (`layout-reject (struct "N") line L`). Distinct types that
+error, the source line of `ir_layout_record` that rejected each struct (`layout-reject (struct "N") line L`), and for a field whose
+type is not described the field and the type (`layout-field (struct "N") field "F" size S type T`). Distinct types that
 print under one name, such as a local struct in each instance of a function template, share a
 record when their records agree. Otherwise neither gets one, and neither does any struct that
 holds one. A record the frontend prints therefore never makes the checker refuse. Before bases and
@@ -1057,8 +1296,11 @@ the pointer names, reads only, and keeps nothing.
   or loan from the pointer, every byte of which must be initialized (else the call is refused, `string or counted argument
   may read bytes not known to be initialized`, as for a string), and the rest is conflict-checked as any read. Unlike `cstr`,
   a string window (`counted-write-str`) does not bound it: the callee is not known to stop at a terminator. External and owned
-  memory are accepted as for `read`. Passing the callee's own moved pointer on to a `cstr`, `counted` or `span` argument is
-  refused (`string or counted argument of unknown extent`). The count does not enter the call: a count too large for a
+  memory are accepted as for `read`. The callee's own moved pointer (`memcmp(s + i, ...)`, `strlen(s + 1)`) may be passed on to
+  a `cstr`, `counted` or `span` argument, which only reads: it points into the rest that the callee's caller checked, so it is
+  read as the body's own reads through the view are (the span's loan must be live; no byte is checked again). To an argument
+  that writes (`memset(s + i, ...)`), and for a ranged view of anything else, it is refused (`string or counted argument of
+  unknown extent`; `members/span_pass_on_*.cpp`). The count does not enter the call: a count too large for a
   buffer is not reported, and neither is a buffer whose tail is uninitialized: the first is the callee's own bound, the second
   a refusal.
 - *In a body* checked against `(span T)`, the argument is the usual `read` region (a shared loan that lasts the call) and its
@@ -1325,6 +1567,15 @@ each flag implied where it is nonzero, and the else arm each flag implied where 
 `if (stat(d, &st) != 0 || !S_ISDIR(st.st_mode)) return ...;` the struct is filled (`success/stat_or.cpp`). `fread(h, 1, n, f) == n && h[0] == 1` is checked, while the same read after `||`
 (`success/fread_or.cpp`) or with the result unused (`success/fread_unchecked.cpp`) is `uninitialized`. Any change to
 the snapshots' bytes drops them, as for a guard flag's object.
+
+A register also implies what its own value tests. In `stat(a, &x) == 0 && stat(b, &y) == 0 && ...` the second call runs
+in the then arm of the first test, and the `&&` register is set there to `(eq %R2 0)`, before anything tested it: that
+value is nonzero only where the second call succeeded, so the register implies its flag too (`success_implies_own`).
+The result of a `(success nonzero)` call is its own test, a register handed on keeps what it implied, and `(eq R 0)`
+(`!ok`) has the two sets the other way round: `if (a || b || !get(v, i)) return false;` leaves `i` written. A success
+call that has not run has not succeeded, so its flag starts at 0 and a path that never reaches the call joins as one
+where it failed. When a call runs again, its flag is taken out of every register's sets: what a register said of the
+earlier run says nothing of this one. Tests `success/stat_and_chain*.cpp`, `out_not_or*.cpp`, `stat_loop_again.cpp`.
 
 ### Out-parameters written on success
 
@@ -1813,8 +2064,10 @@ allocation. Template modes (the checker only: `system-effects` is never seen by 
   stateful allocator is copied into the vector and may hold a local address: `allocator_*_refused.cpp`), and the element must be the
   vector's own type T, a scalar that is not a pointer (a `span`), a `std::string`, a plain struct or a `std::vector` of those. A pointer
   element, a `std::string_view`, and a source of another type (a `reference_wrapper<const long>` built from a `const long *`) get no
-  contract (`vector_ptr_ilist_refused.cpp`, `vector_ptr_range_refused.cpp`, `vector_string_view_range_refused.cpp`,
-  `vector_refwrapper_range_refused.cpp`). A struct is plain when its members are, **and** no copy or move constructor or assignment
+  contract (`vector_ptr_range_refused.cpp`, `vector_string_view_range_refused.cpp`,
+  `vector_refwrapper_range_refused.cpp`; a pointer element of an initializer list is taken as `push_back` takes one since
+  "Locales, hashing and the smaller library callees", and `vector_ptr_ilist_refused.cpp`, a list with the address of a local, is
+  refused at the call). A struct is plain when its members are, **and** no copy or move constructor or assignment
   defined in the module does more than copy members (`SYSTEM_EFFECTS_BAD_COPIERS`, for any constructor or assignment of the module that takes the struct itself first, by reference or by value, with any further parameters: `S(const S &, int = 0)`, `S(S &&, int = 0)`, `operator=(S)`; `copyctor_defarg_refused.cpp`, `copyctor_defarg_n_refused.cpp`, `movector_defarg_refused.cpp`, `assign_byval_refused.cpp`; the harmless `copyctor_defarg_ok.cpp` stays accepted: a body that refers to global data, or calls a
   function that is not a copy/move/assignment/destructor that is itself such, makes the struct non-plain), since the library copies
   through it unseen (`copyctor_leak_refused.cpp`, `copyctor_ilist_refused.cpp`, and `copyctor_pushback_refused.cpp`, which `push_back`
@@ -2265,6 +2518,18 @@ this is not guarded at all (`this_*` closures only: a `std::function` over a ref
 library calls). Not covered: an explicit destructor
 call of a class whose destructor is trivial (no call is emitted, nothing is freed), and an object freed through a global owner by a callee the module cannot see.
 
+**The call operator is not a frame that makes the closure.** The guard is for a frame that owns a closure object: a local or
+temporary of the closure type, or its own copy of a by-value parameter. `this_closure_frame?` also counted the region of a pointer
+argument (`*%N`), which is what the closure is to its own call operator (and to a library wrapper that takes it by reference), but
+only while a summary candidate was verified: the check of the same body without a summary has no region and never applied the
+guard. So a call operator that calls anything not provably free-free (`v.push_back(x)`, `s + "x"`, `vector<MBlk>::size`) had no
+summary for the guard's reason, and its maker was refused for `a call of ...clE..., which has no contract`. The region no longer
+counts. Nothing is accepted that was not: the closure is a local of the frame that made it, which is guarded for as long as the
+closure lives and judges the operator by the call graph (`MayFree`) at each call that can reach it, so the maker is refused by
+its own guard (`closures2/this_operator_body_called_refused.cpp` pins that message), and in the operator's own body the object
+is what `this` is to a member function (the plain-reference gap, as before). What changes is that the operator has a summary and
+the maker's refusal names the guard.
+
 **Not covered, still refused.** The common first-party shape `S->def_command("x", [this](Call& c) { ... })` hands the closure to a function that
 stores it: refused, correctly. `[*this]` (a copy of the object, an unnamed field of class type) keeps no layout. A lambda with a captured
 pack or a second unnamed pointer field (none exists in the front end's output) keeps no layout. `delete this` in a function with no closure local is not caught (`delete this; return v;`, as before), and a callee that deletes the object is the plain-reference gap above.
@@ -2445,6 +2710,91 @@ its exit status (83 exit 3, 8 exit 0), and no file gained a refusal. The drop is
 (`std::string::_M_disjunct`) and the error categories. `tests/pathb-borrow/run.sh` passes 1922 (after merging #2730), `tests/pathb-ir/run.sh` and `tests/borrowck/run.sh`
 pass, and the mrbbc closed-world build of the checker gives 3412 of 3413 cases the same stdout, stderr and status as CRuby (the other is the
 `no_such_file.ir` stderr difference).
+
+### Library contracts, tenth batch (`tests/pathb-borrow/library10/`)
+
+Chosen from a census of 236 first-party files (the ones under 60 KB that the front end lowers), by the number of functions
+each missing summary blocks through its callers.
+
+- `_Base_bitset<N>::_M_getword(pos) const`: a read of the bitset's words, by value (`bitset::operator[] const`, `test`).
+  The non-const one returns a reference into the bitset and has no contract.
+
+**Not added.** `__copy_move<..>::__copy_m` and `__copy_move_backward<..>::__copy_move_b` are still the largest library
+group of this census. A template `(args heap heap heap)` for them was tried and makes the callers of `std::copy` over a
+vector's elements check, but it accepts what the fifth batch refused on purpose: a copy into raw storage that is too
+small or freed (`library5/uninit_copy_heap_refused.cpp` then stops at another diagnostic only because its source is a
+local). It was taken out again; the sound form is still a count taken from `last - first` (the ninth batch's note).
+Also open: `vector::insert` of a range, `std::u16string` (the `char_traits<char16_t>` bodies are defined, and a counted
+contract is not checked against a defined function), and `std::function` (`no layout of (union "_ZSt9_Any_data")`; the layout is there since "Union objects", the callables' managers still call functions without contracts).
+
+**Census** (`scripts/pathb-borrowck-census.sh -j 4 -t 300`, CRuby, the gate view; the 267 first-party files under 60 KB, before and
+after the changes of this branch: success through an `&&` chain, arrays filled by a counted loop, the pointers handed over by reference
+and this batch). The 236 files both runs lowered: inferred 23549 -> 24259, checked 27436 -> 27942, refused 18198 -> 17682, errors 4 -> 0
+(the four were false: a value set under a success chain, and arrays filled by a loop); no file gained a refusal, and the three files
+that ended with exit 1 now end with 3. Not dumped 31 -> 18: the census's include directories, and `tools/cmake/presets.cpp`, which
+failed an assertion of the front end (a thrown aggregate with constants, fixed in `3rd/edg`). Of the 13 files checked for the first
+time, one has errors: `tools/edg-tidy/ext/misses.cc`, two `loan-conflict`s in `macro_shapes` (`out` and `t`). The one on `t` was
+false and is gone with "Const views of a non-const accessor" (249 files: errors 2 -> 1, every other count and every exit status
+unchanged). The one on `out` stays: `out.find(w)` while the loop's mutable iterator over `out` is live, and the two references the
+body then holds (`entry.second` written, `used->second` read) are the same object when a macro mentions itself.
+`tests/pathb-borrow/run.sh` passes 2562, and `tests/borrowck/run.sh`, `tests/pathb-ir/run.sh`, `tests/pathb/run.sh` and `tests/run.sh`
+(Path B, 104 cases) pass.
+
+**System calls and clocks** (added after the batch, from the census's list of library callees without a contract that a
+first-party function calls): `std::chrono::steady_clock::now()` and `system_clock::now()` (the result is one integer, written
+whole), `std::thread::hardware_concurrency()`, `flock`, `sysconf`, `pipe2` (as `pipe`: the descriptors are written where it returns
+zero), and a directory stream (`opendir`, `fdopendir`, `readdir`, `closedir`, `dirfd`), which is external memory as a `FILE` is: a
+use of the stream or of an entry after `closedir` is not found. Still without one: `fcntl` and `ioctl` (variadic, the third argument
+is a pointer or an integer by request); `std::ctype<char>::tolower` (an inline virtual call) has one since the next paragraph. `library10/system_ok.cpp`,
+`pipe2_unchecked.cpp`, `dirent_dangling.cpp`.
+
+**Locales, hashing and the smaller library callees** (from the same list of a later census, `c14`: 267 first-party files).
+- *A vector of pointers built from an initializer list* (`std::vector<const UOp *>{x, y}`, 32 callers in `lib/uop`). The `ilist` mode
+  took elements whose copy keeps no address, and so no pointer. A pointer element is now taken as `push_back` takes one (`keep`): the
+  constructor copies the list's pointers into storage the checker does not track, so each pointer of the list's array must be external
+  or null at the call (`check_kept_list`: the array is the local the list's pointer points into, every one of its bytes must be a
+  pointer the state knows, and a list's pointer of unknown provenance is refused). That is all the vector machinery can say: the
+  vector's elements are external memory when they are read back, so a list with the address of a local is refused (`a pointer kept
+  by a call may hold a local address`), not followed. A function that puts its own pointer parameters in the list is checked, and
+  gets no summary in the gate view (a summary's pointer argument is the caller's memory, which may be a local), as with `push_back`.
+  `library10/ilist_ptr_ok.cpp`, `ilist_ptr_dangling.cpp`, `library5/vector_ptr_ilist_refused.cpp`.
+- *Arrays of a class with a destructor.* `__cxa_vec_ctor(array, N, size, ctor, dtor)` was N calls of the constructor only where
+  `dtor` was null. The helper runs `dtor` only when a constructor throws, and the constructor must not, so a destructor argument is
+  accepted. `__cxa_vec_dtor(array, N, size, dtor)` at the array's end, and `__cxa_vec_cleanup` on the unwinding path, are N calls
+  of the destructor (`element_destructor`: N and the size constant, N at most 64, a destructor with a summary of one argument that
+  does not throw), each applied with the destructor's own summary as a call the program wrote would be: a destructor that writes
+  through a pointer the element holds is checked against what the pointer names at the array's end. An array has no drop
+  obligation, so nothing is asked of the order of the calls. A count that is not a constant (`new T[n]`: `__cxa_vec_new`), a
+  destructor without a summary or one that may throw stay refused. `library10/array_dtor_ok.cpp`, `array_dtor_dangling.cpp`,
+  `array_dtor_element_dangling.cpp`.
+- *Locales.* `std::locale`'s copy constructor (it shares the implementation and counts the reference), `std::locale::id::_M_id()`,
+  `std::use_facet` of `std::ctype<char>` and `std::collate<char>`, and the ctype facet's `tolower`, `toupper`, `narrow`, `widen` (of one character: an inline call of the
+  virtual `do_*`, so may-throw and open) and `is`. A facet is a reference counted object of the locale's
+  implementation, external memory as what a `shared_ptr`'s `get()` gives is: the members take it as external memory only, and a use
+  of a facet after the last locale that holds it ended is not found. `library10/locale_ok.cpp`, `locale_dangling.cpp`,
+  `locale_copy_dangling.cpp`, `locale_id_local_refused.cpp`.
+- *Others.* `std::_Hash_bytes` and `std::_Hash_impl::hash` (a counted read: `std::hash<std::string>`; `hash_dangling.cpp`),
+  `_Prime_rehash_policy::_M_need_rehash` and `_M_next_bkt` (libstdc++.so; they set the policy's threshold through a const object, so
+  the policy is written; `rehash_dangling.cpp`), `std::thread::join` (`thread_join_dangling.cpp`), `__assert_fail`, `__signbit`
+  and `__signbitf`, `__cxa_throw_bad_array_new_length` and `std::__throw_regex_error` (`regex_error_ok.cpp`).
+
+Not described. `std::_Optional_base_impl<T, ...>::_M_get` is the body of `operator*`, `operator->` and `emplace`: it casts the
+(empty) base down to the optional that holds it, which no body check follows (`local access is outside its storage range`), and a
+contract for it would be the one `scripts/pathb-optional.effects` gives `operator*`: the address of the payload, with nothing said
+of the engaged flag. The gate view claims that each read is of an initialized object and leaves that file out for this reason
+("Spans, optionals and erased iterators"); the driver view has the file, where `operator*` and the others are trusted and `_M_get`
+is not reached. `fcntl` and `ioctl` stay out (variadic, the argument's meaning depends on the request). `__dynamic_cast` returns a
+pointer into its argument at an offset the contract language cannot state, `std::_Rb_tree_rebalance_for_erase` relinks nodes
+through pointers no argument names, and `__cxa_vec_new`/`__cxa_vec_delete` allocate and release the array as well (with a count
+that is seldom a constant). Most of the
+frequent callees without a contract are not library functions at all but functions of the program, or inline library templates
+(`<regex>`'s `_State`, `_Compiler` and `_Executor`), whose own body got no summary for another reason.
+
+**Census** (`scripts/pathb-borrowck-census.sh -j 4 -t 300`, CRuby, the gate view, the same 267 first-party files before and after;
+249 lower): inferred 27813 -> 28395, checked 31801 -> 32572, refused 20031 -> 18838, errors 0 -> 0. No file gained a refusal or an
+error or changed its exit status, and 47 files have fewer refusals. Of the callees a function was refused for, the list's
+`std::vector<const UOp *>` constructor (32), `__cxa_vec_dtor` (21), the locale and facet functions (about 370 lines of `<regex>`'s
+instantiations name one of them) and the others above are gone; `_Optional_base_impl<std::string, ...>::_M_get` (39) stays.
 
 ### Library contracts, ninth batch (`tests/pathb-borrow/library9/`)
 
@@ -2982,6 +3332,19 @@ as before: the call reads only the vector's header, which no element reference r
 The same index twice in one expression (`lines[i] = f(lines[i])`) is the same element and still conflicts. An element reference alive across a call of an element source with an
 index of another shape is still `loan-conflict`: write the two indices as one variable plus constants.
 
+#### Const views of a non-const accessor (`tests/pathb-borrow/members/const_view_*.cpp`)
+
+`const std::string &x = t[i];` on a non-const vector calls the non-const `operator[]`, whose result is an exclusive loan, of the
+whole element range when the index is not a constant. A second `t[j]` while `x` is live was then `loan-conflict`, though both
+are only read (`macro_shapes` in `tools/edg-tidy/ext/misses.cc`). Before the templates are applied, a call of a library member
+`_ZN...` whose result register has one use, a `bitcast` to a pointer to const, is renamed to the const member `_ZNK...` when a
+template describes that one (a declaration is made for it when the module has none). The two overloads of a library accessor
+(`operator[]`, `at`, `front`, `back`, `data`, `begin`, `find`) differ in the constness of what they return and in nothing they do,
+so the caller holds the shared loan the const one states. It stays a loan: a `push_back` under it, a mutable reference to an
+element beside it, and a use after the vector ended are reported as before. A first-party class keeps its own summaries (its
+non-const accessor may do what the const one does not: `const_view_own_class.cpp`), as does a library function with a
+`call-effects` form of its own.
+
 ### Header reads
 
 `v.size()`, `v.empty()` and `v.capacity()` read the container object's header (the begin, end and capacity pointers, or a
@@ -3093,6 +3456,17 @@ template's mode may be written `(MODE "PREFIX")`, which instantiates only for a 
 so it is not held to the rule for arguments after the first. An argument that a `loaded` source reads is not either:
 what the function keeps of it is described. A template's `(sret %N T)` parameter takes the mode `init`, and the rule's
 first argument is then the first other parameter.
+
+**Raw pointers that the library moves.** `std::move_iterator<T *>` (a vector's reallocation, `std::make_move_iterator`) holds one
+pointer at offset 0 as `__normal_iterator` does, and `std::advance<T *, N>` with the `std::__advance<T *, long>` it calls
+(`std::next`, `std::prev`) is `__i += __n` through a reference to a raw pointer. Their bodies load a pointer from argument memory,
+move it and store it back, which no inferred summary describes (`projection requires known local pointer provenance` for `++`,
+`pointer arithmetic requires a local array object` for `+=`): 111 of the 1412 functions with those two reasons in the census of
+"Fifth round" below. `scripts/pathb-containers.effects` gives `++`, `--`, `+=` and `-=` of `move_iterator<T *>` and the two
+`advance` functions the `advance` mode: the pointer keeps its provenance and becomes what arithmetic on it gives, so one into
+a local array is a ranged view of that array, one to a single local object is refused at the call as `p + n` is, and a use
+after the array's scope is reported (`library10/ptr_advance_*.cpp`, `ptr_move_iterator_*.cpp`). A `move_iterator` over any
+other iterator type is not matched.
 
 An implicit loan needs a direct place as its source. A range-based `for` reaches the vector through its `__range`
 temporary, a pointer slot stored once with `&v`; for an owned source, a register loaded from such a slot gets the loan
@@ -3331,6 +3705,14 @@ calls (`tests/pathb-borrow/summaries/loaded_*.ir`, `tests/pathb-borrow/members/b
   caller's pointer unknown.
 - A copy constructor copies the pointers: `(into K OFF (loaded J OFF))` for each pointer member. A container's
   `begin()` copies those of the iterator it holds at byte BASE: `(into K OFF (loaded J BASE+OFF))`.
+- A pointer handed over by reference (`tests/pathb-borrow/members/ref_pointer_*.cpp`): a getter `N *get(N *&q)` returns
+  `(loaded K 0)`, the pointer the argument refers to; a constructor `H(N *&q) : p(q)`, `std::pair<N *, N *>(x, y)` and
+  libstdc++'s `_Head_base(T *&)` put it in a member, `(into K OFF (loaded J 0))`, the pointer members and the arguments
+  that refer to a pointer of the member's type taken in order; a swap of two pointers (`std::swap<char *>`) is
+  `(into K 0 (loaded J 0))` with `(into J 0 (loaded K 0))`. Each is a candidate the search checks against the body, as
+  the others are. Before, such a function had no summary (`return with unknown pointer provenance`, `store of unknown
+  pointer provenance into argument memory`) and every caller was refused. A move constructor that also nulls its source
+  (`__shared_ptr(__shared_ptr &&)`) is still refused: `store into a reference member of argument memory`.
 - A constructor binds a member to an argument: `(into K OFF (from-arg J OFF2 KIND))`, the address of byte OFF2 of
   argument J. The caller lends that place (an implicit loan, as for a returned alias) for as long as the object holds
   the pointer: a write to the place while the object is still used is `loan-conflict`, as is an exclusive binding
@@ -3424,8 +3806,8 @@ makes a plain pointer different is checked by the body's verification:
 - The pointee is one object of its type. A string or counted argument of a call that runs on past it (`strlen(s)` or a `memcpy` of
   several bytes from a `char *s` member) reaches bytes the caller would not check: refused (`string or counted argument through a
   pointer member`; `bad_strlen.cpp`, `bad_memcpy.cpp`). The same holds for an out-of-range constant offset (`check_range`).
-- Only one level is a region. A pointer loaded from the pointee (`head->next->v`), a pointer moved by arithmetic (`p[i]`) and a
-  reference member of the pointee have no region: they are refused as before.
+- Only one level is a region. A pointer loaded from the pointee (`head->next->v`) and a reference member of the pointee have no
+  region: they are refused as before. A pointer moved by arithmetic (`p[i]`) is read under `(held K OFF span)`, below.
 
 **The caller** checks the pointee at the call exactly as for a reference member (see "Reference members"), through the pointer
 that its own state holds in the member:
@@ -3456,10 +3838,49 @@ pointer capture is not described by it.
 Fixtures: `tests/pathb-borrow/ptrmembers/` (`*_ok.cpp`, and the must-reject `bad_*.cpp`: null, uninitialized member, uninitialized and
 dangling pointee, a struct holding a local's address returned, a callee that rebinds the member (store, aggregate copy, a nested
 call before or after the read), frees it (`delete`, `free`), stores it into another argument, aliasing (the pointee as an argument,
-two members, two objects, the object itself), a second-level pointer, pointer arithmetic, a vector that grew), and `declared/`, the
+two members, two objects, the object itself), a second-level pointer, a vector that grew), and `declared/`, the
 form declared by hand: the checker verifies the body, and the QBE emitter and its oracle parse it.
 
-Not covered: a pointee reached through a second pointer, arithmetic on the member (an array member's elements), a by-value
+#### Pointer members that a method indexes (`(held K OFF span)`)
+
+`unsigned char byte() { return p[pos++]; }`, `int at(long i) const { return p[i]; }`: the member's pointer is moved by a dynamic
+index and read. A pointer loaded from argument memory had no provenance, so the index was `pointer arithmetic requires a local array
+object`, and under `(held K OFF read)` the pointee is one object, which the index leaves. This was the most frequent first-party
+shape behind that refusal (a byte reader over a buffer, a table of rows).
+
+```
+(call-effects "Reader::byte()" (returns unsigned_char (held 0 0 span)) (nothrow) (noescape) (closed) (args (write (struct "Reader"))))
+```
+
+`(held K OFF span)` is `(held K OFF read)` whose pointer may also be moved: the callee reads elements anywhere from the member's
+pointer to the end of the object it points into, reads only, keeps nothing and does not rebind the member. It is to a pointer
+member what `(span T)` is to a pointer argument, and it is for a plain pointer member with a scalar pointee only.
+
+- *The body* gets the held region with the span's rule: a pointer moved from it is a ranged view that may be read with no bound;
+  a write through it is `write-through-shared-loan` or a refusal, a returned view matches no source, and everything else that
+  holds for a held plain pointer still does (the member as it was on entry at every return, no free, no escape). So `*p++` on the
+  member itself (`bad_index_walk.cpp`) and `p[pos++] = v` (`bad_index_write.cpp`) still get no summary.
+- *The caller* checks the rest of the object from the pointer that its member holds, as for a `(span T)` argument
+  (`held_span_width`): of a local, every byte from there to the end of the object or loan must be initialized (else the call is
+  refused, `string or counted argument may read bytes not known to be initialized`: the callee may stop before it), the object
+  must be live (`use-after-scope`) and the rest is conflict-checked as a read; external and owned memory are as for any held
+  member (the owner's loan must be live: `bad_index_vector_grow.cpp`); a null or unknown member is refused. In the caller's own
+  argument memory the rest is known only for a `(span T)` argument, whose caller checked it: for any other argument the call is
+  refused, and the refusal names the argument, so inference tries `(span T)` for it (`first(const unsigned char *d, n) { Reader
+  r{d, n, 0}; return r.byte(); }` is `(span unsigned_char)`: `index_arg_ok.cpp`, `bad_index_one.cpp`). A wrapper cannot hide the
+  extent behind a `read` of one element this way.
+- *Inference* runs the second search (the one that offers `held` for plain pointer members) also when the first one's refusal
+  was arithmetic on a pointer of unknown provenance. There, arithmetic on the object of a held scalar member is retried once
+  with `span` for that member, whatever the member's constness; the candidate is verified as every one is. Nothing else
+  changes: a function that had a summary keeps it.
+
+Why this is sound: the body's reads through the view are covered by the caller's check of the whole rest, which uses the pointer
+the caller's own state holds (so a dangling, null or unknown one is caught there); the one fact that is trusted is the one every
+`span` and every pointer parameter relies on, that the callee's reads stay inside the object the pointer points into. The form is
+parsed by the checker (`span` is `read` plus the mark) and accepted by the QBE emitter and its oracle, which only validate it.
+Fixtures: `ptrmembers/index_*.cpp`, `ptrmembers/bad_index_*.cpp`, `ptrmembers/declared/declared_span.ir`.
+
+Not covered: a pointee reached through a second pointer, a write through an indexed member, an array member's elements, a by-value
 argument's pointer members, and the loop that walks a chain (`owner_proto(Frame &)`: `r = r->prev` reads `prev` of an object that
 is itself reached through `prev`); `Node::adopt(Node *&)` stores the address of its own argument into the pointee, which is
 `contract-escape`. Those callers stay refused. A pointer-result getter whose pointee has no layout (`Var::src()` returning `Lang *`)
@@ -4056,6 +4477,150 @@ requires a local array object"); a null pointer passed to a parameter whose infe
 (`map::lower_bound(key)` on an empty hint, `Lexer::bracket(i, nullptr)`) is still `memory call arguments require known local
 provenance`; `shared_ptr`'s `_Sp_counted_ptr_inplace` allocator constructors still need a library contract.
 
+#### Fifth round: pointers that are moved (`projection requires ...`, `pointer arithmetic requires ...`)
+
+In a census of 267 first-party files (249 lower; each function on its own, the gate's flags) the two most frequent reasons for a
+function without a summary, after `local access is outside its storage range`, were `pointer arithmetic requires a local array
+object` (851 functions) and `projection requires known local pointer provenance` (561). A function is listed once for each file
+that instantiates it, so 909 of the 1412 are libstdc++ instances. Classified on 64 of them from 20 files, by the pointer that is
+moved (the checker was made to name it):
+
+| Moved pointer (sample count) | Shape | Now |
+| --- | --- | --- |
+| loaded from a member of `*this` and indexed (11) | `p[pos++]` in a byte reader, `t->data + row * w` (10, a scalar pointee, read); `argv[k]` (1, a struct pointee) | the scalar ones: `(held K OFF span)`, "Pointer members that a method indexes"; a struct pointee is left |
+| loaded from a closure's capture (11) | `[&]` or `[this]`: the capture is a pointer to a pointer, or to the enclosing object whose member is then moved | left: two levels |
+| a `T *` behind a reference or in an iterator, stored back (7) | `std::__advance`, `move_iterator::operator++`, `(*pp)++` in `read_uleb` | the two library ones have contracts ("Raw pointers that the library moves"); a first-party `T **` cursor is left |
+| the vtable pointer of an argument's object (7) | a virtual call on an argument: the slot's offset is a projection of a loaded pointer | left: the call would be refused next (`contracted calls require direct function symbols`) |
+| loaded from a pointer member, then a field of the pointee at an offset the region does not hold (5) | `s->sec->off`, a member of a class that owns memory | left |
+| a local that holds a call's result or an unknown pointer (5) | `as_obj(v)->field` | left: the provenance is not known |
+| a scalar pointer argument, moved and written through or returned (8) | `std::__copy_move::__copy_m` (`__result + n`), `out[i] = v` | left: a span is read only |
+| a struct pointer argument, indexed (3), an array member of `*this`, indexed (4) | `p[i].x`, `_M_local_buf`, `_M_w[i]` | left: `(span T)` is for a scalar `T`, and a ranged view is of a whole local array |
+| a pointer argument moved and stored or cast (2), other (1) | `end = data + size` in a constructor, `(header *)obj - 1` | left |
+
+With a moved pointer accepted, the next statement is often a call that takes it (`memcpy(dst, p + pos, n)`,
+`out.assign(p + pos, p + pos + n)`): the read-only ones are accepted now (see "Spans"); a destination, or a pair of pointers
+that a library range constructor takes, is still refused.
+
+Measured on the same lowered IR of the 249 files, the checker before and after, under CRuby: functions without a summary for
+`projection requires known local pointer provenance` 561 -> 502 and for `pointer arithmetic requires a local array object`
+851 -> 780; refused functions 18855 -> 18701 (50 of the 154 are instances of the two `advance` functions, whose bodies are no
+longer checked since they have a contract; 104 are checked whole now, 17 of them first-party and the rest libstdc++ instances
+that reach `move_iterator` or `advance`); summaries inferred 28504 -> 28570; errors 0 -> 0; 79 files have fewer refusals, none
+has more, and every file keeps its exit status. The search runs a few more candidates (eight files measured: 0.98 to 1.21
+times as many runs of a candidate, 6322 -> 6617 in all; a profile of `tools/pathb-jit/jit.cpp` has 2% more samples, all of them
+under `search_members`), which is within the noise of the elapsed time of the census (289 to 400 s for the old checker, 338 to
+421 s for the new one, four files at a time on a shared machine).
+
+Two gaps that this work found, older than it, are closed in the next section.
+
+#### Sixth round: two soundness gaps (owned memory for an external argument, a pointer passed on to a span)
+
+`tests/pathb-borrow/members/external_owned_*.cpp`, `span_forward_*.cpp`, `string_view_cstr_*.cpp`; `tests/borrowck/cases/released_bad.cpp`
+(`kept::bad_set`), `helpers_ok.cpp` (`say`, the form on the driver's IR, which has source locations) and `released_ok.cpp` (`kept::ok_set`, `ok_alive`). Both programs below were accepted, in the gate's view and the
+driver's.
+
+**An inferred `(external T)` argument took memory that a local owns.**
+
+```cpp
+struct V { [[nfcxx::external]] G *o; };
+void set(V &v, G *g) { v.o = g; }             // inferred: (args (init V) (external G))
+V v; { std::vector<G> a(3); set(v, a.data()); } return v.o->x;
+```
+
+The store of `g` into the external field makes `g` an external argument (`external-argument`, `check_marked_store`). At a call, the
+`external` branch of `apply_call_effects` accepted memory that a place owns (`a.data()` is `owned:LOAN`) with the owner's loan live
+at the call. That rule was written for a declared contract, whose callee does not keep the pointer (printf's format, `operator
+delete`); an inferred external argument is one that the body may keep, and after the call the field holds `external`, which nothing
+ends. The direct store, `v.o = a.data()`, was already `external-field`. Now:
+
+- A call that gives owned memory to an inferred external argument is refused: `external-only call argument that the callee may keep
+  names memory a place owns`. The use may be fine (the owner still alive, `external_owned_alive_refused.cpp`): the kept pointer
+  carries no loan that could say so, so it is a refusal and not an error.
+- Unless the summary says `(passed K shared)` or `(passed K exclusive)`: the body only passes argument `K` on to callees that do
+  not keep it. Inference adds the form (`SummaryInference#tell_passed`): the body is run once more with its external arguments as
+  regions (a span for a scalar, a read for a struct with a record, address only for `void`), and where all that is reported is
+  `external-argument` for those regions, each from a call whose callee is known not to keep the pointer, the argument is passed on
+  only. A region's pointer that is stored anywhere, returned or written through is reported by that run, and a refusal ends it, so
+  what is left is passing it on. The callees known not to keep one are `operator delete` and `free` (exclusive: they end the
+  memory), a variadic callee's named pointer (shared: the format), and a function whose inferred summary says `passed` itself. Any
+  other declared external argument may keep the pointer (the constructor of a `std::unique_ptr`, `__cxa_atexit`):
+  `external_owned_kept_refused.cpp`. A function that calls itself gets the form only when every external argument is passed on
+  only: the run takes the self call as its own hypothesis, so `f(h, g)` in `f(g, h)` would hide that `g` is kept where `h` is
+  (`external_owned_recursive_refused.cpp`). With the form a caller's owned memory is checked as for those callees: the owner's loan live,
+  and exclusive where one frees (`external_owned_passed_ok.cpp`, `external_owned_freed.cpp`). Like `(outside K)`, the form is
+  written by inference and read by the checker only, not by the QBE emitter.
+- What an external argument takes otherwise is unchanged: a pointer the caller was given itself, a global's address, the heap, null
+  (`external_owned_param_ok.cpp`); a local is `external-only call argument may name local storage` as before.
+
+The same program with a `std::unique_ptr<G>` passes `a.get()`, which is external memory by its contract (the heap), so the call is
+accepted; the use after the `unique_ptr` ended is `HeapWalk`'s to find ("Heap memory after its release"), and it did not, because
+the end of a `unique_ptr` forgot every place that another name reaches (`v`, whose address `set` was given): the destructor of the
+managed object may write there. Where `default_delete<T>::operator()` in the module is one call of `operator delete` and nothing
+else (`HeapUse#plain_deleter?`: `T` has no destructor), the end or `reset()` of a local `unique_ptr<T>` writes its own
+pointer only, and nothing is forgotten: `use-after-free: a` in `kept::bad_set`. With a destructor that writes the field
+(`kept::ok_set`) the place is forgotten as before. With `new` and `delete` the error was found already.
+
+Not closed: a declared external argument still takes owned memory whatever its callee does with it (`std::unique_ptr<G> u(v.data())`
+passes; the contract is trusted), and `drop(v.data())` with a `drop` that frees is accepted as `operator delete(v.data())` is, when
+no other loan of `v` is live (the vector's own second release is not seen). These are older limits of the walk for released
+heap memory, and a pointer that an inferred external argument takes as heap memory meets them: `std::shared_ptr::get()`,
+`std::unique_ptr<T[]>::get()` and `up->data()` of a `unique_ptr<std::vector<T>>` given to `set` are accepted where the owner ends
+before the use (the first two are reported with a direct store), and so is a use after `a = nullptr` or
+`a.reset(new T)` once `v`'s address has been given away, with or without `set`.
+
+**A pointer argument passed on, unmoved, where the callee reads or writes on.**
+
+```cpp
+unsigned f(const char *s, unsigned long n) { return hash_bytes(s, n); }   // hash_bytes: (span char); f was (read char)
+char b[8]; b[0] = 1; return f(b, 8);                                       // reads b[1..7]
+```
+
+In the body of `f`, `s` is a region of one `char`, and the extent of a string, span or counted argument was taken to be the rest of
+the object the pointer names (`extent_width`), here that one element, which the caller of `f` checked. Now a string, span or
+counted argument of unknown extent (`cstr`, `span`, a count that is not a constant) that names argument memory without a `(span T)`
+contract is refused, `string or counted argument of unknown extent` (`lone_region?`), when the region is one scalar or one pointer,
+or a struct or union of which the byte is in no array member (`(const char *)s` of a `const S *s`, `memcpy(d, s, n * sizeof(S))`: the
+caller may have an array of `S`; `span_forward_struct_refused.cpp`, `span_forward_union_refused.cpp`). For a callee that only reads, the refusal names the argument
+and inference tries `(span T)` for it, as it does for pointer arithmetic, so `f` is `(span char)` and its caller must show the rest
+of the buffer initialized (`span_forward_refused.cpp`; two wrappers and one that calls itself, `span_forward_two_refused.cpp`,
+`span_forward_ok.cpp`; `strlen`, `span_forward_cstr_refused.cpp`). Kept as they were: a string or count that starts in an array
+member of a struct argument (`strlen(s->name)`: it ends in the struct, `span_forward_struct_ok.cpp`), a constant count that fits the
+region (`memcpy(d, s, sizeof(S))`), and a span argument passed on.
+
+- A wrapper of a callee that **writes** as far as a count goes (`memcpy`'s destination, `memset`, `read`) has no summary: a span is
+  read only (`span_forward_count_refused.cpp`). Before, its argument was `(write T)`, one element that the caller had to have
+  initialized: a false `uninitialized` for `char c[8]; copy(c, b, 8);`, and an overflow unseen.
+- `std::string::_S_copy`, `_S_move` and `_S_assign` have contracts (`(counted-init char K)`: exactly `n` characters, `memcpy`'s
+  form). Their inferred summaries took one `char` for `n` of them, which this rule refuses. `_S_copy_chars`, which computes its
+  count from two iterators, has no summary any more.
+- A null constant for a `(span T)` argument of an inferred summary is accepted as it is for a read one.
+- An argument that a run finds passed on as external memory after a refusal's hint made it a span becomes external (span is the
+  last choice of the search; the move back was missing).
+- `std::string_view(const char *)` has a contract now (`pathb-string.effects`: a `cstr` source, `(into 0 8 (from-arg 1 0
+  shared))`). Its inferred summary read one character (the body calls `char_traits::length`); as a wrapper it would need a span
+  source for an `into` effect, which the contract forms do not have. A string's window ends the read, as for `strlen`
+  (`string_view_cstr_ok.cpp`, `string_view_cstr_uninit_refused.cpp`). A first-party constructor of that shape (`p(s), n(strlen(s))`)
+  has no summary any more.
+- A wrapper of a string function is a span, which is stricter than the callee's own `cstr`: a local buffer that `snprintf` filled
+  must be initialized to its end to be passed to the wrapper, where the string function itself takes the string's window. A
+  `cstr` contract is trusted at calls only and not inferred.
+
+With mutual recursion neither function has a summary in the gate's view, as before; with `--assume-calls` both get `(external T)`
+and a local buffer is `external-only call argument may name local storage` (partly checked).
+
+Measured on the lowered IR of the same 249 files, the checker before and after (gate view, CRuby): no lifetime error before or
+after, and the same 18701 refused functions, none newly refused. Inferred summaries go from 28570 to 28437: 112 are of functions
+that have a contract now (84 `std::string_view(const char *)`, 23 `_S_copy`, 5 `_S_move`), 20 of `_S_copy_chars`, and one is of a
+lambda that gives a vector element to the copy constructor of a `std::optional<std::string>`, whose inferred source is external
+(a conservative refusal: that constructor keeps no pointer). Of the summaries that changed, 720 gain `(passed K ...)`, 690 have a
+`span` where they had a `read`, and 23 (all `std::string::_M_destroy`) take their string as `write`, since the deallocator they
+reach now asks for the owner's loan exclusively. On the ten files that cost the most, the runs of a candidate go from 15679 to
+16049 (454 of them `tell_passed`'s) and the checker's CPU time from 116 to 120 s.
+
+A wrapper that copies a count of bytes to a plain `char *` (`char *copy(char *d, const char *s, unsigned long n) { return (char *)
+memcpy(d, s, n); }`) had a summary and has none; `tests/pathb-borrow/provenance2/memcpy_return_{ok,dangling}.cpp` use array
+members now.
+
 ## Rust frontend boundary
 
 Rust programs are checked through mrustc's monomorphised MIR: `scripts/mrustc-borrowck.rb prog.rs`
@@ -4200,6 +4765,10 @@ An apt or distribution Ruby is usually older than 4.0; building 4.0 from source 
 
 ## Driver
 
+A command that names a C++ source and has neither a flag nor `NFCXX_BORROWCK` gets `-fborrowck=warn`; `-fno-borrowck` and
+`NFCXX_BORROWCK=0` turn it off. A C source is checked only when asked. A check of 10 s or more under CRuby names the missing native
+checker (`NFCXX_BORROWCK_NOTES=1`: every check under CRuby does).
+
 `nfcxx -fborrowck` runs the checker on each Path B compile, in the mode the tally measures (inferred loan ends and
 summaries, the runtime, libc, string, heap, stdio, container and stdlib effects, emitted functions only), with `--lenient-init`
 ("Valid C++", below). The driver takes the flag in `scripts/nfcxx.rb` and exports `NFCXX_BORROWCK=1`, which
@@ -4236,7 +4805,7 @@ file as without the flag. It is written beside the output and renamed once the c
   `scripts/`, the checker and its effects among them, and only a build that succeeds is stored, so an object that it gives back was
   checked by the same checker. The notes of that check are not printed again.
 
-`tests/borrowck/run.sh` covers the clean, dangling, uninitialized, refused, `-c`, default-off, cache, driver-route, valid-C++, unchecked-attribute
+`tests/borrowck/run.sh` covers the clean, dangling, uninitialized, refused, `-c`, default, cache, driver-route, valid-C++, unchecked-attribute
 and refusal-does-not-hide-error cases, and the counted writes and stdio calls (`memcpy_ok.cpp`, `memcpy_uninit.cpp`).
 
 ### Valid C++
@@ -4354,8 +4923,11 @@ Calls and places that need no contract, in the same mode:
   external pointers.
 - A null constant for an argument that an inferred summary reads or writes. The body was checked for an argument that is there, which
   is all that it can touch.
-- `__cxa_vec_ctor` of at most 64 elements, with a constructor that has a summary, does not throw, and no destructor: that many calls of it.
-- A bit-field of external memory. One of a local is still refused, since the layout does not describe it.
+- `__cxa_vec_ctor` of at most 64 elements, with a constructor that has a summary and does not throw: that many calls of it (in both
+  views; with a destructor too, and `__cxa_vec_dtor` as that many calls of the destructor, since "Locales, hashing and the smaller
+  library callees").
+- A bit-field of external memory. (One of a local was refused then, since the layout did not describe it; it is checked since
+  "Bit-fields" in "Semantic struct layouts".)
 
 A `closed` candidate whose only fault is that it touches external memory is taken as the `open` one without a second run. The search costs
 more all the same: on the 14 files below the native checker takes about 1.5 to 4.5 times as long as before (`nfcast_nodes.cpp` 21 and 86 s,
@@ -4373,7 +4945,7 @@ take 1590 s in all, two at a time, 2762 s without them, and 1019 s before this s
 
 No file has a new report. What is left, by size: external functions that are given the address of a local (a summary would have to come from
 another translation unit); classes whose destructor releases memory (a summary would have to say what it releases, and the caller to
-know which pointers came from the object); pointers of unknown value; bit-fields of locals; an object that holds a pointer into itself.
+know which pointers came from the object); pointers of unknown value; bit-fields of locals (checked since "Bit-fields" in "Semantic struct layouts"); an object that holds a pointer into itself.
 `--per-function` prints `FNNOSUMMARY`, the function and why each candidate was refused, for a function that got no summary.
 
 ### Speed
@@ -4462,17 +5034,32 @@ A function of more than 20000 statements that has an opaque one is refused (`ASS
 
 #### Kept results
 
-With a compile cache (`--cache=DIR`, `NFCXX_CACHE`) or `NFCXX_BORROWCK_CACHE=DIR` (`0`: none) the checker keeps what it found of each
-function in `borrowck/VERSION` there (its own `--cache DIR`; VERSION is a digest of the checker). An object that the compile cache
+The checker keeps what it found of each function (its own `--cache DIR`), in a directory named VERSION, a digest of the checker:
+under `NFCXX_BORROWCK_CACHE=DIR` (`0`: keep nothing), else under `borrowck/` of a compile cache (`--cache=DIR`, `NFCXX_CACHE`),
+else under `nfcxx/borrowck/` of the user's cache directory (`XDG_CACHE_HOME`, else `~/.cache`). From that last one, a version that
+no compile used for 14 days is removed; a directory that was named is left as it is. Its size: 14 MB of entries for a 26 MB IR dump,
+56 MB for an 89 MB one. An object that the compile cache
 gives back needs no check at all; this is for a file that was edited, whose other functions are as they were.
 
 The key of a function (`BorrowCache`) is a digest of all that its search and check read: its text, what the module says of each name
 that the text reaches (layouts, marks, contracts, the facts of a library function, the call operators of a closure type, the targets of
 a virtual call), and the summaries of the functions among them. A callee's body is not in it: a change that leaves the callee's summary
-as it was leaves its callers' results too. The `(loc ...)` statements are not in it either, so lines may move. Therefore a result with a
+as it was leaves its callers' results too. One fact of a callee's body is no part of its summary and is in the key by itself: the
+arguments whose containers' elements a call of it moves to another owner (`TakesBuffer`, asked with `--lenient-init`; with one cache,
+`hand(k, v)` that does `k = std::move(v)` and one that copies had the same summary, and the caller of the second got the answer kept
+of the first). Where that fact rests on more than 3000 bodies, so that the checker may give up on it, nothing of the caller is kept.
+The `(loc ...)` statements are not in it either, so lines may move. Therefore a result with a
 diagnostic, which names a line, is not kept and is found again each time. Neither is one that asked `MayFree`, which looks at the whole
 module. Anything new that the checker reads must be in the key: `tests/borrowck/run.sh` runs programs that use the same names for
 different things on one cache.
+
+With `NFCXX_BORROWCK_HEAP_CACHE=1` (the checker's `--cache-heap`; off by default) the walk that looks for released memory
+(`HeapUse`) is kept too, one walk of a function at a time (of more than 200 forms: a smaller
+one costs about as much to read back), under its text and the offsets of
+the optionals' flags. It asks other functions for their summaries while it goes, so each question and its answer are kept with the
+result, which is used only when every question is answered the same now. A walk that found an error is not kept. Anything else that
+`HeapWalk` comes to read must be in the key or asked through `HeapUse#ask`. On an 89 MB IR dump it made a native recheck no faster
+(10.15 s without, 10.46 s with) and the entries 56 to 70 MB.
 
 Files share few results: the library functions that are searched are mostly instances for a file's own types (nfcast_js_regex and
 nfcuop_hir have 9 functions in common, of 726 and 576).
@@ -4610,9 +5197,15 @@ locals hold, and the outcome of earlier tests of the same values. An arm (or a `
 error that both runs find is reported. What is known of a local ends at each write of it, and, once its address was given away (other
 than to a callee that only reads it and gives no pointer back), at each call and each store through a pointer. Where a statement would get more
 than 24 copies (4 on a second try), a function has over 20,000 statements or the graph 60,000, or the second run is refused, the first
-run's errors stand. So a test of a value in memory that is reached through a pointer is not known to go with another, and
-these valid programs are still reported: a test that calls a function again (`if (big(n)) p = &k; ... if (!big(n)) use(p);`), a flag that is an
-element of an array or of a `vector<bool>`, and `if (v.capacity() == before) use(p);` after a `push_back`.
+run's errors stand. A read through a pointer, or a call of a function that writes nothing, asked a second time of the same operands
+gives the same value again, so `if (big(n)) p = &k; ... if (!big(n)) use(p);` goes together, as do a flag in an array or a
+`vector<bool>`. What depends on memory is forgotten at whatever may write (a store that is not to a scalar local whose address is
+never taken, a call of a function that may write, a copy); a variable that holds the value keeps it. A function writes nothing
+(`PureReads`) where its whole body is loads, operations, stores to its own locals by name and calls of such functions, so one
+that reads `volatile`, copies an aggregate or has a handler does not count; nor does one without a body, except the read-only
+members of the standard sequences (`size`, `empty`, `capacity`, `data`, `front`, `back`, `[]`, `at`, all `const`)
+(`tests/borrowck/cases/paths_again_ok.cpp`, `paths_again_bad.cpp`). These valid programs are still reported:
+`if (v.capacity() == before) use(p);` after a `push_back`, and a test repeated after a write to unrelated memory.
 
 **Storage that is used again.** Placement new in the storage of a local whose object was destroyed (also `std::construct_at`, or another
 function that is given the address and is no other member of the class) gives the local an object again, whose destructor is due at the end of the scope.
@@ -4622,8 +5215,26 @@ References to the storage are good for the new object. Pointers to what the old 
 their kin move the elements' memory, so a pointer to an element goes with it: it is of a loan of the new owner from there on, and an error when
 that dies or grows. Where the container is moved inside a callee (`take()`, `push_back(std::move(v))`, a class with a vector member),
 found over the bodies in the module, the new owner is not known, and only `HeapWalk` may still find an error. That loses real errors that
-were found before, when every such pointer counted as dead: a vector moved into an `optional` that dies first, or into an element of
-a `vector<vector<int>>` that grows. `std::string` is left out, as the characters of a short string are in the string itself, and so are `std::pmr` containers.
+were found before, when every such pointer counted as dead. Two owners are followed (`tests/borrowck/cases/moved_held_bad.cpp`,
+`moved_held_ok.cpp`): a `std::optional` of a container, which holds the one object its constructor, `emplace` or assignment was
+given (`TakesBuffer.holder?`; `reset()`, `emplace` and `= std::nullopt` end the elements' pointers), and a local vector of
+containers that a container is pushed into (`NEST_PUSH`), whose `clear()` and end release them while growth does not. The
+latter only where the function does nothing with the outer vector that hands out an element (`NEST_USES`), so that none was
+moved out again. Elsewhere, as for a callee's move or an element of a container of containers that is used, the new owner is not known. `std::string` is left out, as the characters of a short string are in the string itself, and so are `std::pmr` containers.
+
+**A callee that gives a container a new array** (`ElementMoves`). With `--lenient-init` a pointer to an element ends at a call of a
+member that may move the elements (`MOVES_ELEMENTS`: `push_back`, `insert`, `reserve`, `assign`, `clear` and the like of a `vector` or
+a `std::string`), and until now only where the function itself made that call: `void grow(std::vector<int> &v) { v.push_back(0); }`
+followed by a read through a pointer taken before `grow(v)` was built without a word, and so was a callee that copies a vector and then
+does `clear()` and `shrink_to_fit()` on it. Now the parameters of a function of the program whose containers it may do that to are found
+over the bodies in the module, as for `TakesBuffer` and with its map from a callee's arguments to the caller's parameters: a parameter
+that is the container, or that the container is loaded or reached through (a class with a vector member). A call that hands a local
+at such a parameter ends the pointers into that local's containers, as the member itself would; a pointer that is not used again, or
+is taken again, is no error, as before. The bodies of `vector` and `std::string` members are not read (they are judged by name), and
+the rule about `reserve` and `pop_back` holds on both sides: a body that calls one of them is taken to push without a move, and so
+is a caller that does. A name that reaches more than 3000 bodies has no answer and its callers are not told.
+`tests/borrowck/cases/regrow_bad.cpp` (five callers, each reported) and `regrow_ok.cpp` (a callee that writes elements, reads, grows
+another vector; a pointer taken again or not used). The fact is in the key of a kept result, next to `TakesBuffer`'s.
 
 ### What a vector's elements point to
 

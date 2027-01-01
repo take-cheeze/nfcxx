@@ -41,7 +41,8 @@ Dir.mktmpdir('mrbbc-autoload') do |tmp|
   raise File.read(waiting) unless File.read(waiting).include?(%(MRBBC_DEFERRED_FEATURES["named/part"] = "#{dir}/lib/named/part.rb"))
 
   %w[8 4].each do |value|
-    exe = ScriptWorldMrbbcBuild.build(sources: files, output: File.join(tmp, "autoload-#{value}"), value: value)
+    # main.rb wraps Kernel#require as Zeitwerk does, which the closed world refuses without --allow-core-redef
+    exe = ScriptWorldMrbbcBuild.build(sources: files, output: File.join(tmp, "autoload-#{value}"), value: value, allow_core_redef: true)
     [nil, '1'].each do |threshold|
       out, err, st = Open3.capture3({ 'MRBBC_GC_THRESHOLD' => threshold }, exe)
       raise "layout=#{value} GC=#{threshold.inspect}:\n#{out}#{err}\nwant:\n#{expected}" unless st.success? && err.empty? && out == expected

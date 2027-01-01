@@ -1,6 +1,6 @@
 // The float operations of a SYCL kernel round one by one, as the source says: a*b - c*d and a*b + c are each computed with
 // a rounded product. A device compiler may fuse the product into the add or subtract (a fused multiply-add rounds once), which
-// differs from the source by an ulp. The SPIR-V emitter marks the OpenCL kernel ContractionOff (tools/pathb-spirv-emit), and
+// differs from the source by an ulp. The SPIR-V emitter marks the OpenCL kernel ContractionOff (scripts/pathb-spirv-emit.rb), and
 // this test checks the device results bit for bit against the host's two-rounding values (the host is compiled without
 // FMA contraction: the default x86-64 target has none). Output: "mismatches: N of M" (N must be 0), and the device name.
 #include <sycl/sycl.hpp>
