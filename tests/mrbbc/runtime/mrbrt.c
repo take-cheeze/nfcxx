@@ -13563,13 +13563,30 @@ RT_SHARED void ary_reserve(MAry *a, long need) {
 }
 
 RT_SHARED MV new_ary_value(long cap) {
-  /* few items are inline, as a literal's: one allocation, and nothing to free with the Array */
-  const long in = cap > 0 && cap <= ARY_INLINE_MAX ? cap : 0;
-  MAry *a = gc_alloc(GC_ARY, sizeof(MAry) + (size_t)in * sizeof(MV));
+  MAry *a;
+  if (cap <= 0) {
+    a = gc_alloc_dirty(GC_ARY, sizeof(MAry));
+    a->len = 0;
+    a->cap = 0;
+    a->items = NULL;
+    a->fd = NULL;
+    return ptr_value(MRBBC_ARY, a);
+  }
+  if (cap <= ARY_INLINE_MAX) {
+    /* few items are inline, as a literal's: one allocation, and nothing to free with the Array */
+    a = gc_alloc_dirty(GC_ARY, sizeof(MAry) + (size_t)cap * sizeof(MV));
+    a->len = 0;
+    a->cap = cap;
+    a->items = (MV *)(void *)(a + 1);
+    a->fd = NULL;
+    return ptr_value(MRBBC_ARY, a);
+  }
+  a = gc_alloc_dirty(GC_ARY, sizeof(MAry));
   a->len = 0;
-  a->cap = in;
-  a->items = in > 0 ? (MV *)(void *)(a + 1) : NULL;
-  if (cap > in) ary_reserve(a, cap);
+  a->cap = 0;
+  a->items = NULL;
+  a->fd = NULL;
+  ary_reserve(a, cap);
   return ptr_value(MRBBC_ARY, a);
 }
 
@@ -13758,50 +13775,62 @@ static MClass *ary_cls(const MV *v) {
   return HDR(a)->multi == MULTI_SUBCLASS ? *(MClass *const *)(const void *)(a + 1) : NULL;
 }
 
+static __attribute__((noinline)) void ary_lit_slow(MV *dst, const MV *src, long n) {
+  MV v = new_ary_value(n);
+  MAry *a = ary_of(&v);
+  if (n > 0) {
+#if RC_COUNT_ON
+    long k;
+    for (k = 0; k < n; k++) rc_inc_value(src[k]);
+#endif
+    memcpy(a->items, src, (size_t)n * sizeof(MV));
+    a->len = n;
+#if MRBBC_VALUE != 16
+    /* the lowered code may keep Float items of it unboxed until the runtime reads it (ary_flt_seen); only where it reads
+     * Floats itself, a value word as wide as a pointer (mrb_lower.cpp's flt_inline) */
+    if (sizeof(MV) == sizeof(void *)) HDR(a)->fitems = 1;
+#endif
+  }
+  rc_fput(dst, v);
+}
+
 /* An array literal [src[0], ..., src[n-1]] (OP_ARRAY): one allocation of the exact size, with the items inline when there
  * are few of them. dst may be one of the sources. */
 void mrbbc_ary_lit(MV *dst, const MV *src, long n) {
   MAry *a;
-  MV v;
-  if (n >= 0 && n <= ARY_INLINE_MAX) {
+  if (n == 0) {
+    a = gc_alloc_dirty(GC_ARY, sizeof(MAry));
+    a->len = 0;
+    a->cap = 0;
+    a->items = NULL;
+    a->fd = NULL;
+    rc_fput(dst, ptr_value(MRBBC_ARY, a));
+    return;
+  }
+  if (__builtin_expect((unsigned long)(n - 1) < (unsigned long)ARY_INLINE_MAX, 1)) {
     MV *it;
-    long k;
     a = gc_alloc_dirty(GC_ARY, sizeof(MAry) + (size_t)n * sizeof(MV));
     it = (MV *)(void *)(a + 1);
+    a->len = n;
+    a->cap = n;
     a->items = it;
     a->fd = NULL;
-    a->cap = n;
-    a->len = n;
-    for (k = 0; k < n; k++) {
-#if RC_COUNT_ON
-      rc_inc_value(src[k]);
-#endif
-      it[k] = src[k];
+    if (n == 2) {
+      rc_push_item(&it[0], src[0]);
+      rc_push_item(&it[1], src[1]);
+    } else if (n == 1) {
+      rc_push_item(&it[0], src[0]);
+    } else {
+      long k;
+      for (k = 0; k < n; k++) rc_push_item(&it[k], src[k]);
     }
-    v = ptr_value(MRBBC_ARY, a);
 #if MRBBC_VALUE != 16
     if (sizeof(MV) == sizeof(void *)) HDR(a)->fitems = 1;
 #endif
-    rc_fput(dst, v);
+    rc_fput(dst, ptr_value(MRBBC_ARY, a));
     return;
   }
-  v = new_ary_value(n);
-  a = ary_of(&v);
-  if (n > 0) {
-#if RC_COUNT_ON
-    long k;
-    for (k = 0; k < n; k++) rc_inc_value(src[k]);  /* the Array's new items */
-    for (k = 0; k < a->len; k++) rc_dec_value(a->items[k]);  /* the items it held (none for a new Array) */
-#endif
-    memcpy(a->items, src, (size_t)n * sizeof(MV));
-  }
-  a->len = n;
-#if MRBBC_VALUE != 16
-  /* the lowered code may keep Float items of it unboxed until the runtime reads it (ary_flt_seen); only where it reads
-   * Floats itself, a value word as wide as a pointer (mrb_lower.cpp's flt_inline) */
-  if (sizeof(MV) == sizeof(void *)) HDR(a)->fitems = 1;
-#endif
-  rc_fput(dst, v);
+  ary_lit_slow(dst, src, n);
 }
 
 /* Float items of Arrays (mrb_lower.cpp's emit_ary_get and emit_ary_set_flt, "Float items of Arrays" in mrbbc-pathb.md). An
@@ -14254,35 +14283,84 @@ void mrbbc_ruby2_keywords_singleton(MV *dst, const MV *self, const MV *argv, lon
   rc_fput(dst, nil_value());
 }
 
+static __attribute__((noinline)) const MAry *splat_ary_slow(const MV *ary) {
+  if (tag_of(ary) != MRBBC_ARY) mrbbc_raise("TypeError", "expected Array");
+  return ary_of(ary);
+}
+
+static inline MV *splat_vec_alloc(size_t bytes) {
+#if MRBBC_NARROW_HDR
+  /* under MRBBC_NARROW_HDR, hdr_payload rounds up to the cell size, so GC_VEC must be zeroed to the end of the cell */
+  return gc_alloc(GC_VEC, bytes);
+#else
+  return gc_alloc_dirty(GC_VEC, bytes);
+#endif
+}
+
+static inline const MAry *splat_ary_fast(const MV *ary) {
+#if MRBBC_VALUE == 16
+  if (__builtin_expect(ary->tag == MRBBC_ARY && !HDR(ptr_of(ary))->fitems, 1))
+    return (const MAry *)ptr_of(ary);
+#else
+  MRBBC_WORD w = ary->w;
+  if (__builtin_expect((w & 3) == 0 && w > MRBBC_W_TRUE, 1)) {
+    const GCHdr *h = (const GCHdr *)(uintptr_t)w - 1;
+    if (__builtin_expect(h->kind == GC_ARY && !h->fitems, 1))
+      return (const MAry *)(uintptr_t)w;
+  }
+#endif
+  return splat_ary_slow(ary);
+}
+
 /* The argument vector of a splat call: self, then the elements of the array (its length is the count). A collected object of
  * its own (GC_VEC, traced as its elements): the caller's pointer is its address, and it is unreachable once the call is made. */
 MV *mrbbc_splat_argv(const MV *self, const MV *ary) {
-  const MAry *a;
-  MV *argv;
-  long k, n;
-  if (tag_of(ary) != MRBBC_ARY) mrbbc_raise("TypeError", "expected Array");
-  a = ary_of(ary);
-  n = a->len;
-  argv = gc_alloc(GC_VEC, (size_t)(n + 1) * sizeof(MV));
+  const MAry *a = splat_ary_fast(ary);
+  long n = a->len;
+  MV *argv = splat_vec_alloc((size_t)(n + 1) * sizeof(MV));
   rc_push_item(&argv[0], *self);
-  for (k = 0; k < n; k++) rc_push_item(&argv[k + 1], a->items[k]);
+  if (n == 0) {
+    if (gc_top != NULL) gc_top->pin = argv;
+    return argv;
+  }
+  if (n == 1) {
+    rc_push_item(&argv[1], a->items[0]);
+  } else if (n == 2) {
+    rc_push_item(&argv[1], a->items[0]);
+    rc_push_item(&argv[2], a->items[1]);
+  } else {
+#if RC_COUNT_ON
+    long k;
+    for (k = 0; k < n; k++) rc_push_item(&argv[k + 1], a->items[k]);
+#else
+    memcpy(&argv[1], a->items, (size_t)n * sizeof(MV));
+#endif
+  }
   /* the caller holds the vector only in a register: it is a root of the caller's frame until the frame's next splat call
    * (a frame makes one call at a time) or its return */
   if (gc_top != NULL) gc_top->pin = argv;
-  if (n > 0 && r2k_flagged(&argv[n])) r2k_copy(&argv[n], 0);
+  if (__builtin_expect(r2k_flagged(&argv[n]), 0)) r2k_copy(&argv[n], 0);
   return argv;
 }
 
 MV *mrbbc_splat_argv_kw(const MV *self, const MV *ary, const MV *kw) {
-  const MAry *a;
-  MV *argv;
-  long k, n;
-  if (tag_of(ary) != MRBBC_ARY) mrbbc_raise("TypeError", "expected Array");
-  a = ary_of(ary);
-  n = a->len;
-  argv = gc_alloc(GC_VEC, (size_t)(n + 2) * sizeof(MV));
+  const MAry *a = splat_ary_fast(ary);
+  long n = a->len;
+  MV *argv = splat_vec_alloc((size_t)(n + 2) * sizeof(MV));
   rc_push_item(&argv[0], *self);
-  for (k = 0; k < n; k++) rc_push_item(&argv[k + 1], a->items[k]);
+  if (n == 1) {
+    rc_push_item(&argv[1], a->items[0]);
+  } else if (n == 2) {
+    rc_push_item(&argv[1], a->items[0]);
+    rc_push_item(&argv[2], a->items[1]);
+  } else if (n > 2) {
+#if RC_COUNT_ON
+    long k;
+    for (k = 0; k < n; k++) rc_push_item(&argv[k + 1], a->items[k]);
+#else
+    memcpy(&argv[1], a->items, (size_t)n * sizeof(MV));
+#endif
+  }
   rc_push_item(&argv[n + 1], *kw);
   if (gc_top != NULL) gc_top->pin = argv;
   return argv;
@@ -35479,52 +35557,61 @@ int mrbbc_new_make(MV *at, long argc) {
   return 0;
 }
 
-/* Array.new, Array.new(size) and Array.new(size, value): size copies of the value (nil by default; the same object each
- * time, as in Ruby). Array.new(array) is a copy of the array. The lowering calls it only for the builtin Array class. */
-void mrbbc_array_new(MV *dst, long argc, const MV *size, const MV *val) {
-  MV out, v = argc == 2 ? *val : nil_value();
-  long i, n;
-  if (argc == 0) { rc_fput(dst, new_ary_value(0)); return; }
-  if (argc == 1 && tag_of(size) == MRBBC_ARY) {
-    n = ary_of(size)->len;
-    out = new_ary_value(n);
-    {
-      MAry *da = ary_of(&out);
-      MV *items = da->items;
-      const MV *src = ary_of(size)->items;
-#if RC_COUNT_ON
-      for (i = 0; i < n; i++) rc_push_item(&items[i], src[i]);
-#else
-      if (n > 0) memcpy(items, src, (size_t)n * sizeof(MV));
-#endif
-      da->len = n;
-    }
-    rc_fput(dst, out);
-    return;
-  }
-  size = conv_arg(size, MRBBC_INT);
-  if (int_of(size) < 0) mrbbc_raise("ArgumentError", "negative array size");
-  if (int_of(size) > (1LL << 26)) mrbbc_raise("NotImplementedError", "Array.new of this size is not lowered yet");
-  n = (long)int_of(size);
-  {
-    int mark = gc_protect(&v);
-    out = new_ary_value(n);
-    gc_unprotect(mark);
-  }
-  {
-    MAry *da = ary_of(&out);
+static __attribute__((noinline)) void array_new_copy(MV *dst, const MV *size) {
+  const MAry *sa = ary_of(size);
+  long n = sa->len;
+  MV out = new_ary_value(n);
+  if (n > 0) {
+    MAry *da = (MAry *)ptr_of(&out);
     MV *items = da->items;
 #if RC_COUNT_ON
-    for (i = 0; i < n; i++) rc_push_item(&items[i], v);
+    long i;
+    for (i = 0; i < n; i++) rc_push_item(&items[i], sa->items[i]);
 #else
-    for (i = 0; i < n; i++) items[i] = v;
+    memcpy(items, sa->items, (size_t)n * sizeof(MV));
 #endif
     da->len = n;
   }
+  rc_fput(dst, out);
+}
+
+/* Array.new, Array.new(size) and Array.new(size, value): size copies of the value (nil by default; the same object each
+ * time, as in Ruby). Array.new(array) is a copy of the array. The lowering calls it only for the builtin Array class. */
+void mrbbc_array_new(MV *dst, long argc, const MV *size, const MV *val) {
+  MV v, out;
+  MAry *da;
+  MV *items;
+  long i, n;
+  if (argc == 0) { rc_fput(dst, new_ary_value(0)); return; }
+  if (argc == 1 && tag_of(size) == MRBBC_ARY) { array_new_copy(dst, size); return; }
+  if (__builtin_expect(tag_of(size) != MRBBC_INT, 0)) size = conv_arg(size, MRBBC_INT);
+  if (int_of(size) < 0) mrbbc_raise("ArgumentError", "negative array size");
+  if (int_of(size) > (1LL << 26)) mrbbc_raise("NotImplementedError", "Array.new of this size is not lowered yet");
+  n = (long)int_of(size);
+  v = argc == 2 ? *val : nil_value();
+  if (n == 0) { rc_fput(dst, new_ary_value(0)); return; }
+  {
+    int mark = -1;
+#if MRBBC_VALUE == 16
+    if (argc == 2) mark = gc_protect(&v);
+#else
+    if (argc == 2 && (v.w & 3) == 0 && v.w > MRBBC_W_TRUE) mark = gc_protect(&v);
+#endif
+    out = new_ary_value(n);
+    if (mark >= 0) gc_unprotect(mark);
+  }
+  da = (MAry *)ptr_of(&out);
+  items = da->items;
+#if RC_COUNT_ON
+  for (i = 0; i < n; i++) rc_push_item(&items[i], v);
+#else
+  for (i = 0; i < n; i++) items[i] = v;
+#endif
+  da->len = n;
 #if MRBBC_VALUE != 16
   /* Array.new(n, 0.0) hands its Array straight to the lowered code (its only caller), as mrbbc_ary_lit does: the lowered
    * code may store Float items of it unboxed until the runtime reads it ("Float items of Arrays", ary_flt_seen) */
-  if (sizeof(MV) == sizeof(void *) && tag_of(&v) == MRBBC_FLT) HDR(ary_of(&out))->fitems = 1;
+  if (sizeof(MV) == sizeof(void *) && tag_of(&v) == MRBBC_FLT) HDR(da)->fitems = 1;
 #endif
   rc_fput(dst, out);
 }
