@@ -3,6 +3,7 @@
 // lookaround nests a run). Then RegExp objects and the natives the prelude's RegExp methods are built on.
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <set>
 
 #include "nfcast_js_impl.hpp"
@@ -1592,6 +1593,17 @@ static inline bool head_at(const RegexProg& p, std::u16string_view s, std::size_
   return ways && (ways & (at + 2 < s.size() ? h[258 + unit(at + 2)] : p.head_ends[2]));
 }
 
+#if defined(__SSE2__)
+// An unaligned load of eight units. It is a memcpy, not _mm_loadu_si128: on the gcc back end the intrinsic compiled to
+// an aligned movdqa, which faults on a misaligned address (the JavaScript host test segfaulted so). The memcpy is an
+// unaligned load on both back ends.
+static inline __m128i load_units(const char16_t* p) {
+  __m128i v;
+  std::memcpy(&v, p, sizeof v);
+  return v;
+}
+#endif
+
 // The first NEEDLE in S at or after AT, or npos. Eight positions at a time by its first and last unit where the processor can.
 static std::size_t needle_at(std::u16string_view s, std::u16string_view needle, std::size_t at) {
   const std::size_t m = needle.size(), n = s.size();
@@ -1602,8 +1614,8 @@ static std::size_t needle_at(std::u16string_view s, std::u16string_view needle, 
 #if defined(__SSE2__)
   const __m128i va = _mm_set1_epi16(static_cast<short>(a)), vb = _mm_set1_epi16(static_cast<short>(b));
   for (; last - at >= 7; at += 8) {
-    const __m128i x = _mm_cmpeq_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(t + at)), va);
-    const __m128i y = _mm_cmpeq_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(t + at + m - 1)), vb);
+    const __m128i x = _mm_cmpeq_epi16(load_units(t + at), va);
+    const __m128i y = _mm_cmpeq_epi16(load_units(t + at + m - 1), vb);
     int hits = _mm_movemask_epi8(_mm_and_si128(x, y));
     if (hits)
       for (std::size_t k = 0; k < 8; k++)
