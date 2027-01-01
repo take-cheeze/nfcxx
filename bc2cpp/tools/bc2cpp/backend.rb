@@ -164,6 +164,8 @@ module Bc2cppBackend
     lower_args << '--no-num-short' if ENV['BC2CPP_MRBBC_NO_NUM_SHORT'] == '1'
     # BC2CPP_MRBBC_NO_FLT_ROUND=1: the lowerer's --no-flt-round (abs, ceil and floor of an unboxed Float box it and send)
     lower_args << '--no-flt-round' if ENV['BC2CPP_MRBBC_NO_FLT_ROUND'] == '1'
+    # BC2CPP_MRBBC_NO_FLOW_CORE_RESULTS=1: the lowerer's --no-flow-core-results (no kinds for comparisons and core-only sends)
+    lower_args << '--no-flow-core-results' if ENV['BC2CPP_MRBBC_NO_FLOW_CORE_RESULTS'] == '1'
     lower_args.concat(type_flow_args(ENV['BC2CPP_MRBBC_TYPE_FLOW_IN'].to_s, table, natives))
     lower_args.concat(ENV.fetch('BC2CPP_MRBBC_WITHOUT_GEMS', '').split(',').reject(&:empty?).map { |g| "--without-gem=#{g}" })
     # BC2CPP_MRBBC_UNUSED_GEMS=1: the gems the program cannot name are taken out too (the lowerer's --without-unused-gems)

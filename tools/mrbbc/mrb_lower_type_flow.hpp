@@ -233,6 +233,37 @@ int flow_result(const Shared &sh, int recv, const std::string &name, long argc) 
   return any ? k : static_cast<int>(kTyNone);
 }
 
+// CORE_RESULTS (docs/notes/mrbbc-pathb.md, "Type flow"): the kind a send gives whatever its receiver is, when only core has a
+// method of the name: the program defines none (a method, an accessor, a Struct member, an alias) and no native of the
+// program's spells it. `!` and `!=` give true or false, to_f a Float and to_i an Integer (String, Integer, Float and nil),
+// sin, cos and atan2 (Math's) a Float. A receiver that may have readers made at run time, which may have any name, is not one;
+// the caller keeps method_missing out (flow_mm_reach).
+bool core_alone(const Shared &sh, const std::string &name) {
+  return sh.defined.count(name) == 0 && sh.native_names.count(name) == 0 && sh.methods_named.count(name) == 0;
+}
+int flow_core_result(const Shared &sh, int recv, const std::string &name, long argc) {
+  if (!g_flow_core_results) return kTyNone;
+  static const std::map<std::string, std::pair<long, int>> kinds = {
+      {"!", {0, kTyBool}}, {"!=", {1, kTyBool}}, {"to_f", {0, kTyFlt}}, {"to_i", {0, kTyInt}},
+      {"sin", {1, kTyFlt}}, {"cos", {1, kTyFlt}}, {"atan2", {2, kTyFlt}}};
+  const auto at = kinds.find(name);
+  if (at == kinds.end() || at->second.first != argc || !core_alone(sh, name) || (argc == 0 && flow_dyn_reach(recv))) return kTyNone;
+  return recv == kTyBot ? static_cast<int>(kTyBot) : at->second.second;
+}
+
+// CORE_RESULTS for ==, <, <=, > and >=: two numbers compare to true or false. Of other operands, == of a name only core has
+// is true or false; an ordered comparison may be nil too (Module#< of unrelated classes), and a program with method_missing
+// may answer it for a receiver that has none.
+int flow_compare_result(const Shared &sh, const std::string &name, int a, int b) {
+  if (!g_flow_core_results) return kTyNone;
+  if (a == kTyBot || b == kTyBot) return kTyBot;
+  if (ty_num(a) && ty_num(b)) return kTyBool;
+  if (!core_alone(sh, name)) return kTyNone;
+  if (name == "==") return kTyBool;
+  return sh.defined.count("method_missing") == 0 && sh.native_names.count("method_missing") == 0 ? ty_maybe(kTyBool)
+                                                                                                  : static_cast<int>(kTyNone);
+}
+
 // BLOCK_UPVARS, the parameters of a block a builtin runs and INIT_HELPERS: the builtins of Array, Hash, String, Integer and
 // Range that call their block before they return and keep it nowhere
 const std::set<std::string> kFlowRunsNow = {

@@ -2115,6 +2115,45 @@ fi
 
 # TYPE_FLOW and require: with --closed-requires every file a require names is compiled in, so a require leaves type flow on; Kernel's
 # load still turns it off (a program's own load is not Kernel's).
+# CORE_RESULTS: a comparison and a send only core answers (to_f, to_i, !, !=, Math.cos) have a kind in type flow; not when the
+# program has a method of the name (an own one, a Struct member, an alias, a reader) and not with --no-flow-core-results
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ type_flow_core_results == $MRBBC_LOWER_ONLY ]]; then
+  while IFS='|' read -r label want expr defs; do
+    cat > "$work/type_flow_core_results.rb" <<RUBY
+$defs
+class H
+  def initialize(v) = @x = $expr
+  def go = @x.tag
+end
+H.new(3).go
+H.new("s").go
+RUBY
+    mrbc -o "$work/type_flow_core_results.rite" "$work/type_flow_core_results.rb" > /dev/null 2>&1
+    for flags in "" --no-flow-core-results; do
+      got=$("$work/lower" --value="$VALUE" $flags --report-facts "$work/type_flow_core_results.rite" 2> /dev/null | sed -n 's/.*\/go pc .* tag recv //p')
+      expect=$want
+      [ -n "$flags" ] && expect=none
+      if [ "$got" != "$expect" ]; then
+        echo "FAIL type_flow_core_results $label $flags: the receiver is '$got' ('$expect' expected)"
+        fail=1
+      fi
+    done
+  done <<'TABLE'
+to_f|flt|v.to_f|
+to_i|int|v.to_i|
+not|bool|!v|
+ne|bool|v != 1|
+eq|bool|v == 1|
+cos|flt|Math.cos(v)|
+own_to_f|none|v.to_f|class B; def to_f = 1; end
+own_eq|none|v == 1|class B; def ==(o) = 1; end
+own_not|none|!v|class B; def ! = 1; end
+member|none|v.to_f|S = Struct.new(:to_f)
+alias|none|v.to_f|class B; def z = 1; alias to_f z; end
+reader|none|v.to_f|class B; attr_reader :to_f; end
+TABLE
+fi
+
 if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ type_flow_require == $MRBBC_LOWER_ONLY ]]; then
   while read -r want closed loader; do
     cat > "$work/type_flow_require.rb" <<RUBY

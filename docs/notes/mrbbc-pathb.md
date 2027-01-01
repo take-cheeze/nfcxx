@@ -1764,6 +1764,14 @@ names, another receiver: "an alias of a computed name"), which may be one and na
 computed send may not select `alias_method` (the guard's strict names). `method(:send)`, `public_method`,
 `instance_method`, `:send.to_proc` and `&:send` turn type flow off by the rules above.
 
+`CORE_RESULTS`: a send of a name only core has (no method, accessor, Struct member or alias of the program's, and no native
+spells it) has a kind whatever its receiver is: `!` and `!=` give true or false, `to_f` a Float, `to_i` an Integer, `sin`,
+`cos` and `atan2` a Float. `==` of two kinds the flow does not know is true or false by the same rule; `<`, `<=`, `>` and
+`>=` may also be nil (`Module#<`), and have no kind in a program with `method_missing`; two numbers compare to true or
+false. A receiver that may have readers made at run time is not covered, nor is one that may reach `method_missing`.
+`--no-flow-core-results` turns it off. Variables with a kind: optcarrot's PPU 23 of 70 before, 35 after; DOOM's Renderer
+10 of 47 before, 13 after.
+
 With `--type-flow-in`, a note says why there is no type flow. `--no-type-flow` turns it off, and `--report-facts` lists the kinds.
 
 What a kind covers:

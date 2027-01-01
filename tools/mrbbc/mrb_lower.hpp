@@ -234,6 +234,8 @@ struct LowerOptions {
   bool no_num_short = false;
   // FLT_ROUND off (--no-flt-round): abs, ceil and floor of an unboxed Float box it and send
   bool no_flt_round = false;
+  // CORE_RESULTS off (--no-flow-core-results): a send only core answers, and a comparison, have no kind in type flow
+  bool no_flow_core_results = false;
   bool no_def_rom = false;         // DEF_ROM off: a def table's run is made on the heap (mrbbc_def_table_slice)
   // Constant slots (on by default; --no-static-const turns them off): a GETCONST of a constant the program defines at a site
   // the lowering knows reads a slot that the site's CLASS, MODULE or SETCONST writes (mrbbc_getconst_ds), the lookup only while
