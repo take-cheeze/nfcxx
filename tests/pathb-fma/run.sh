@@ -30,6 +30,12 @@ grep -q 'vfmadd213pd' "$work/vfma.s"; check "vector loop contracts to vfmadd213p
 "$cg" -V -Y -o "$work/vplain.s" "$here/vfma.ssa"; check "-V -Y compiles" $?
 ! grep -q 'vfmadd213' "$work/vplain.s" && grep -q 'vmulpd' "$work/vplain.s"; check "without --fma the vector loop keeps vmulpd" $?
 cc -c "$work/vfma.s" -o "$work/vfma.o" && cc "$here/vfma-main.c" "$work/vfma.o" -lm -o "$work/vfma-test" && "$work/vfma-test"; check "vector FMA computes fma values" $?
+# 64-byte double vectors with -Yz (compile-only: this host may lack AVX-512, so no execution here)
+"$cg" -V -Yz -o "$work/vz.s" "$here/vfma.ssa"; check "-V -Yz compiles" $?
+grep -q '%zmm0' "$work/vz.s" && ! grep -q '%ymm' "$work/vz.s"; check "double loop vectorizes to zmm" $?
+"$cg" -V -Yz --fma -o "$work/vzf.s" "$here/vfma.ssa"; check "-V -Yz --fma compiles" $?
+grep -q 'vfmadd213pd %zmm' "$work/vzf.s"; check "vector FMA on zmm" $?
+cc -c "$work/vzf.s" -o "$work/vzf.o"; check "zmm FMA assembles" $?
 # The driver's -m options: -mfma (and -march= with FMA) yield --fma; -mno-fma and a plain -mavx2 do not
 ruby -I"$repo/scripts" -e '
 require "pathb-options"
